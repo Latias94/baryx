@@ -22,34 +22,10 @@ pub use world::{World2d, World2dSnapshot, WorldRayHit2d};
 #[cfg(feature = "f64-world")]
 pub use world::{World2dF64, World2dF64Snapshot, WorldRayHit2dF64};
 
-use baryx_core::dim::DimSpec;
-use baryx_foundation::math::{Rot2, Vec2};
-
+pub use baryx_core::dim::Dim2f32;
 #[cfg(feature = "f64-world")]
-use baryx_foundation::math::DVec2;
-
-/// Dimension layout marker for `f32` 2D simulation.
-#[derive(Copy, Clone, Debug, Default)]
-pub struct Dim2f32;
-
-impl DimSpec for Dim2f32 {
-    type Pos = Vec2;
-    type Vec = Vec2;
-    type Rot = Rot2;
-}
-
-/// Additive hybrid double-precision (`f64` world position, `f32` local solver) 2D marker.
-#[cfg(feature = "f64-world")]
-#[derive(Copy, Clone, Debug, Default)]
-pub struct Dim2f64;
-
-#[cfg(feature = "f64-world")]
-impl DimSpec for Dim2f64 {
-    type Pos = DVec2;
-    type Vec = Vec2;
-    type Rot = Rot2;
-}
-
+pub use baryx_core::dim::Dim2f64;
+pub use baryx_core::rollback::DigestMode;
 // Keep each import independent so exposing any single record fails its own test.
 #[cfg(doctest)]
 /// ```compile_fail

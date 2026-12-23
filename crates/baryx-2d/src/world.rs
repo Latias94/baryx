@@ -228,7 +228,7 @@ impl World2d {
 
     /// Replaces the configuration only after validating all numeric fields.
     /// Returns [`PhysicsError::NonFinite`] for NaN or infinity and
-    /// [`PhysicsError::DegenerateShape`] for finite values outside their allowed ranges.
+    /// [`PhysicsError::InvalidParameter`] for finite values outside their allowed ranges.
     pub fn set_config(&mut self, config: SolverConfig) -> Result<(), PhysicsError> {
         validate_solver_config(&config)?;
         if self.config.speculative_distance != config.speculative_distance
@@ -316,10 +316,11 @@ impl World2d {
             || !desc.linear_damping.is_finite()
             || !desc.angular_damping.is_finite()
             || !desc.gravity_scale.is_finite()
-            || desc.linear_damping < 0.0
-            || desc.angular_damping < 0.0
         {
             return Err(PhysicsError::NonFinite);
+        }
+        if desc.linear_damping < 0.0 || desc.angular_damping < 0.0 {
+            return Err(PhysicsError::InvalidParameter);
         }
 
         let (index, generation) = self.body_ids.try_alloc()?;
@@ -508,7 +509,7 @@ impl World2d {
             || !(0.0..=1.0).contains(&desc.restitution)
             || desc.rolling_resistance < 0.0
         {
-            return Err(PhysicsError::DegenerateShape);
+            return Err(PhysicsError::InvalidParameter);
         }
         let b_idx = body_id.index as usize;
         let body_type = self
@@ -592,7 +593,7 @@ impl World2d {
             return Err(PhysicsError::NonFinite);
         }
         if desc.hertz < 0.0 || desc.damping_ratio < 0.0 {
-            return Err(PhysicsError::DegenerateShape);
+            return Err(PhysicsError::InvalidParameter);
         }
         validate_joint_kind(&desc.kind)?;
 
@@ -872,8 +873,11 @@ impl World2d {
         filter: &dyn PureParallelContactFilter,
         positions: Option<WorldPositions<'_>>,
     ) -> Result<(), PhysicsError> {
-        if !dt.is_finite() || dt <= 0.0 || !self.gravity.is_finite() {
+        if !dt.is_finite() || !self.gravity.is_finite() {
             return Err(PhysicsError::NonFinite);
+        }
+        if dt <= 0.0 {
+            return Err(PhysicsError::InvalidParameter);
         }
         validate_solver_config(&self.config)?;
         let _fp_guard = DeterministicFpGuard::enter();
@@ -1225,7 +1229,7 @@ impl World2d {
                 return Err(PhysicsError::NonFinite);
             }
             if mp.mass <= 0.0 || mp.inertia <= 0.0 {
-                return Err(PhysicsError::DegenerateShape);
+                return Err(PhysicsError::InvalidParameter);
             }
             let mass = f64::from(mp.mass);
             total += mass;
@@ -1235,7 +1239,7 @@ impl World2d {
         // A zero-density fixture may decorate a massive compound, but cannot
         // supply the first physical mass of a dynamic body.
         if total == 0.0 {
-            return Err(PhysicsError::DegenerateShape);
+            return Err(PhysicsError::InvalidParameter);
         }
         b.mass = total as f32;
         b.inv_mass = 1.0 / b.mass;
@@ -2218,7 +2222,7 @@ fn validate_solver_config(config: &SolverConfig) -> Result<(), PhysicsError> {
         || config.sleep_angular_threshold < 0.0
         || config.sleep_time_threshold < 0.0
     {
-        return Err(PhysicsError::DegenerateShape);
+        return Err(PhysicsError::InvalidParameter);
     }
     Ok(())
 }
@@ -2247,7 +2251,7 @@ fn validate_joint_kind(kind: &JointKind2d) -> Result<(), PhysicsError> {
                 return Err(PhysicsError::NonFinite);
             }
             if max_motor_torque < 0.0 || (enable_limit && lower_angle > upper_angle) {
-                return Err(PhysicsError::DegenerateShape);
+                return Err(PhysicsError::InvalidParameter);
             }
         }
         JointKind2d::Distance {
@@ -2266,7 +2270,7 @@ fn validate_joint_kind(kind: &JointKind2d) -> Result<(), PhysicsError> {
                 return Err(PhysicsError::NonFinite);
             }
             if length < 0.0 || min_length < 0.0 || max_length < min_length {
-                return Err(PhysicsError::DegenerateShape);
+                return Err(PhysicsError::InvalidParameter);
             }
         }
         JointKind2d::Weld {
@@ -2308,7 +2312,7 @@ fn validate_joint_kind(kind: &JointKind2d) -> Result<(), PhysicsError> {
                 || max_motor_force < 0.0
                 || (enable_limit && lower_translation > upper_translation)
             {
-                return Err(PhysicsError::DegenerateShape);
+                return Err(PhysicsError::InvalidParameter);
             }
         }
         JointKind2d::Motor {
@@ -2327,7 +2331,7 @@ fn validate_joint_kind(kind: &JointKind2d) -> Result<(), PhysicsError> {
                 return Err(PhysicsError::NonFinite);
             }
             if max_force < 0.0 || max_torque < 0.0 || !(0.0..=1.0).contains(&correction_factor) {
-                return Err(PhysicsError::DegenerateShape);
+                return Err(PhysicsError::InvalidParameter);
             }
         }
     }

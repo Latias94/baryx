@@ -13,11 +13,6 @@ f64-world = []
 detlog = ["baryx-foundation/detlog", "baryx-core/detlog"]
 glam = ["baryx-foundation/glam", "baryx-core/glam", "baryx-geom3d/glam"]
 bytemuck = ["baryx-foundation/bytemuck", "baryx-core/bytemuck", "baryx-geom3d/bytemuck"]
-one-way = []
-character = []
-vehicle = []
-ragdoll = []
-areas = []
 
 [dependencies]
 baryx-foundation = { workspace = true }

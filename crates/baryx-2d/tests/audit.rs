@@ -369,9 +369,9 @@ fn infallible_constructor_recovers_but_strict_configuration_is_atomic() {
     ] {
         assert_eq!(
             World2d::try_with_config(Vec2::ZERO, config).unwrap_err(),
-            PhysicsError::DegenerateShape
+            PhysicsError::InvalidParameter
         );
-        assert_eq!(w.set_config(config), Err(PhysicsError::DegenerateShape));
+        assert_eq!(w.set_config(config), Err(PhysicsError::InvalidParameter));
         assert_eq!(*w.config(), SolverConfig::default());
     }
     w.step(DT, &InlineScheduler).unwrap();
@@ -721,4 +721,21 @@ fn dropped_and_persisting_contacts_share_one_transition_pass() {
     assert_eq!(ends.len(), 2);
     assert_eq!([ends[0].body_b, ends[1].body_b], [bodies[0], bodies[2]]);
     assert!(ends.iter().all(|e| e.kind == ContactEventKind::End));
+}
+
+#[test]
+fn finite_parameter_ranges_have_a_distinct_error() {
+    let mut w = world();
+    assert_eq!(
+        w.step(0., &InlineScheduler),
+        Err(PhysicsError::InvalidParameter)
+    );
+    assert_eq!(
+        w.step(f32::NAN, &InlineScheduler),
+        Err(PhysicsError::NonFinite)
+    );
+    let b = w.create_body(BodyDesc2d::default()).unwrap();
+    let mut sh = circle(1.);
+    sh.restitution = 2.;
+    assert_eq!(w.attach_shape(b, sh), Err(PhysicsError::InvalidParameter));
 }

@@ -83,41 +83,95 @@ impl<P: WorldPos3> World3dCore<P> {
             return Err(PhysicsError::DuplicateOrderKey);
         }
         let mut count = self.body_count();
+        let mut base = self.s.ids.body.high_water_mark();
+        self.pools.writes.clear();
+        self.pools.writes.resize(base, None);
         for b in buffers.iter() {
             count = count.saturating_add(b.creates.len());
             for d in &b.creates {
-                validate_body(d)?;
+                let rotation = validate_body(d)?;
+                let bits = d.locked_axes.0 | if d.fixed_rotation { 56 } else { 0 };
+                let sim = BodySim3d {
+                    position: d.position,
+                    rotation,
+                    ..Default::default()
+                };
+                self.pools
+                    .writes
+                    .push(Some((sim, BodyState3d::default(), bits)));
             }
             for &(id, op) in &b.writes {
-                let ty = match id {
+                let (ty, k) = match id {
                     BodyRef3d::Live(i) => {
-                        let s = self.s.slot(i)?;
+                        let s = self.s.editable(i)?;
                         check(s.set_index != SET_DISABLED)?;
-                        s.body_type()
+                        self.preflight_wake(i)?;
+                        if matches!(op, Pose(..)) {
+                            if s.set_index == SET_STATIC {
+                                self.preflight_body(i)?;
+                            }
+                            self.plan_dependents(i)?;
+                        }
+                        let k = i.index as usize;
+                        self.pools.writes[k].get_or_insert((
+                            *self.s.sim(s),
+                            self.s.state(s),
+                            s.locked_axes().0,
+                        ));
+                        (s.body_type(), k)
                     }
-                    BodyRef3d::Deferred(i) => b.creates.get(i).ok_or(BAD)?.body_type,
+                    BodyRef3d::Deferred(i) => (b.creates.get(i).ok_or(BAD)?.body_type, base + i),
                 };
+                let (mut sim, mut state, bits) = self.pools.writes[k].ok_or(BAD)?;
                 match op {
                     Pose(p, q) | Target(p, q) => {
                         finite(valid_pos(p))?;
-                        rotation(q)?;
+                        let q = rotation(q)?;
+                        if matches!(op, Pose(..)) {
+                            self.validate_pose(&sim, p, q)?;
+                            sim.position = p;
+                            sim.rotation = q;
+                            if ty == BodyType::Static {
+                                self.plan_static_body(sim)?;
+                            }
+                        } else {
+                            finite(p.sub_to_f32(sim.position).is_finite())?;
+                        }
                         check(!matches!(op, Target(..)) || ty == BodyType::Kinematic)?;
                     }
                     Velocity(v, w) => {
                         finite(v.is_finite() && w.is_finite())?;
                         check(ty != BodyType::Static)?;
+                        state.lin_vel = mask(v, bits);
+                        state.ang_vel = mask(w, bits >> 3);
                     }
                     Force(v) | Torque(v) | Impulse(v) | AngularImpulse(v) => {
                         finite(v.is_finite())?;
                         check(ty == BodyType::Dynamic)?;
+                        match op {
+                            Force(v) => sim.force += v,
+                            Torque(v) => sim.torque += v,
+                            Impulse(v) => state.lin_vel += product(v, sim.rigid(bits).inv_mass),
+                            AngularImpulse(v) => state.ang_vel += sim.rigid(bits).inv_i.mul_vec3(v),
+                            _ => {}
+                        }
+                        finite(
+                            sim.force.is_finite()
+                                && sim.torque.is_finite()
+                                && state.lin_vel.is_finite()
+                                && state.ang_vel.is_finite(),
+                        )?;
                     }
                     Wake => {}
                 }
+                self.pools.writes[k] = Some((sim, state, bits));
             }
+            base += b.creates.len();
         }
         if self.limits.is_some_and(|l| count > l.0) {
             return Err(PhysicsError::CapacityExceeded);
         }
+        self.preflight_creates(count - self.body_count())?;
         for b in buffers {
             b.resolved.clear();
             for d in b.creates.drain(..) {

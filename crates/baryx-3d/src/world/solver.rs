@@ -42,17 +42,19 @@ struct Contact {
     tangent_mass: SymMat2,
     roll_mass: SymMat2,
     spin_mass: f32,
+    measure: bool,
     balanced: bool,
+    paired: bool,
+    coupling: [f32; 2],
 }
 fn plane_mass(u: Vec3, v: Vec3, k: impl Fn(Vec3) -> Vec3) -> SymMat2 {
     let x = k(u);
     let y = k(v);
-    SymMat2 {
+    crate::mass::solve_spd2(SymMat2 {
         xx: u.dot(x),
         xy: v.dot(x),
         yy: v.dot(y),
-    }
-    .inverse_or_zero()
+    })
 }
 fn project(x: Vec3, n: Vec3) -> Vec3 {
     (x - n * n.dot(x)).flush_subnormal()
@@ -69,15 +71,20 @@ impl Contact {
         h: f32,
         base: Vec3,
         config: SolverConfig,
+        static_contact: bool,
     ) {
         let n = self.normal;
         self.base = n.dot(base);
-        let factor = if a.inv_mass == Vec3::ZERO || b.inv_mass == Vec3::ZERO {
-            config.static_hertz_multiplier
+        self.soft = if static_contact {
+            Softness::from_hertz_zeta_with_cap(
+                self.hertz * config.static_hertz_multiplier,
+                self.zeta,
+                h,
+                0.25,
+            )
         } else {
-            1.0
+            Softness::from_hertz_zeta(self.hertz, self.zeta, h)
         };
-        self.soft = Softness::from_hertz_zeta(self.hertz * factor, self.zeta, h);
         let mut sum = 0.0;
         let mut ra = Vec3::ZERO;
         let mut rb = Vec3::ZERO;
@@ -85,12 +92,23 @@ impl Contact {
             p.ra = a.rotation.rotate(p.local[0]);
             p.rb = b.rotation.rotate(p.local[1]);
             p.mass = inv(n.dot(response(a, b, p.ra, p.rb, n)));
+            if p.mass == 0. {
+                p.lambda = 0.;
+            }
             let gap = self.base + n.dot(p.rb - p.ra);
             // Continuous positive tail avoids a discontinuity when the last point lifts off.
             let weight = 1.0 / (1.0 + max_f32(0.0, gap) * 1000.0);
             sum += weight;
             ra += p.ra * weight;
             rb += p.rb * weight;
+        }
+        if self.paired {
+            let linear = n.dot(product(n, a.inv_mass + b.inv_mass));
+            for (k, [p, q]) in self.points.as_chunks::<2>().0.iter().enumerate() {
+                self.coupling[k] = linear
+                    + p.ra.cross(n).dot(a.inv_i.mul_vec3(q.ra.cross(n)))
+                    + p.rb.cross(n).dot(b.inv_i.mul_vec3(q.rb.cross(n)));
+            }
         }
         ra = ra * (1.0 / sum);
         rb = rb * (1.0 / sum);
@@ -115,11 +133,36 @@ impl Contact {
         (self.u, self.v) = build_orthonormal_basis(n);
         self.tangent_mass = plane_mass(self.u, self.v, |x| response(a, b, ra, rb, x));
         let k = a.inv_i + b.inv_i;
-        self.roll_mass = plane_mass(self.u, self.v, |x| k.mul_vec3(x));
+        if self.rolling > 0. || self.roll != Vec3::ZERO {
+            self.roll_mass = plane_mass(self.u, self.v, |x| k.mul_vec3(x));
+        }
         self.spin_mass = inv(n.dot(k.mul_vec3(n)));
-        self.tangent = project(self.tangent, n);
-        self.roll = project(self.roll, n);
-        self.balanced = self.count == 4
+        let project_range = |p: Vec3, m: SymMat2| {
+            let p = project(p, n);
+            if p == Vec3::ZERO {
+                return p;
+            }
+            let [a, b, d] = [m.xx, m.xy, m.yy].map(f64::from);
+            let trace = a + d;
+            if trace <= 0. {
+                return Vec3::ZERO;
+            }
+            if a * d - b * b > 8. * f32::EPSILON as f64 * trace * trace {
+                return p;
+            }
+            // For rank one M / tr(M) is the projector onto the free axis.
+            let x = f64::from(self.u.dot(p));
+            let y = f64::from(self.v.dot(p));
+            (self.u * (((a * x + b * y) / trace) as f32)
+                + self.v * (((b * x + d * y) / trace) as f32))
+                .flush_subnormal()
+        };
+        self.tangent = project_range(self.tangent, self.tangent_mass);
+        self.roll = project_range(self.roll, self.roll_mass);
+        if self.spin_mass == 0. {
+            self.spin = 0.;
+        }
+        self.balanced = self.paired
             && a.inv_i.mul_vec3(ra.cross(n)) == Vec3::ZERO
             && b.inv_i.mul_vec3(rb.cross(n)) == Vec3::ZERO;
     }
@@ -177,8 +220,11 @@ struct Patch<const W: usize> {
     spin: Column<W>,
     spin_mass: Column<W>,
     balanced: Column<W>,
+    paired: Column<W>,
+    coupling: [Column<W>; 2],
     count: Column<W>,
     max_points: usize,
+    measure: bool,
     has_balanced: bool,
     resistance: bool,
     soft_bias_rate: Column<W>,
@@ -209,9 +255,14 @@ impl<const W: usize> Patch<W> {
         self.spin.0[i] = c.spin;
         self.spin_mass.0[i] = c.spin_mass;
         self.balanced.0[i] = if c.balanced { 1. } else { 0. };
+        self.paired.0[i] = if c.paired { 1. } else { 0. };
+        for (col, v) in self.coupling.iter_mut().zip(c.coupling) {
+            col.0[i] = v;
+        }
         self.count.0[i] = c.count as f32;
         self.max_points = self.max_points.max(c.count);
         self.has_balanced |= c.balanced;
+        self.measure |= c.measure || c.restitution > 0.;
         self.resistance |= c.rolling != 0. || c.twist != 0. || c.spin != 0. || c.roll != Vec3::ZERO;
         self.soft_bias_rate.0[i] = c.soft.bias_rate;
         self.soft_mass_scale.0[i] = c.soft.mass_scale;
@@ -232,7 +283,9 @@ impl<const W: usize> Patch<W> {
         for (p, v) in self.points.iter_mut().zip(c.points) {
             p.ra.set(i, v.ra);
             p.rb.set(i, v.rb);
-            p.mass.0[i] = v.mass;
+            // Paired rows consume K, point rows consume its inverse. Form
+            // the same reciprocal as the lab once, outside the substep loop.
+            p.mass.0[i] = if c.paired { inv(v.mass) } else { v.mass };
             p.lambda.0[i] = v.lambda;
         }
     }
@@ -497,8 +550,39 @@ fn spherical<S: Simd, const W: usize>(
     };
     impulse(a, b, ra, rb, p);
 }
-#[allow(clippy::too_many_arguments)]
+// Scale before taking minors so the rank test remains relative to trace.
+// Every choice, including the two single-row active sets, is lane-local.
+#[inline(always)]
+fn normal_block<S: Simd>(s: S, x: X<S>, c: X<S>, y: X<S>, r: X<S>, t: X<S>) -> [X<S>; 2] {
+    let z = X::splat(s, 0.);
+    let one = X::splat(s, 1.);
+    let safe = |v: X<S>| v.when(v.gt(z), one);
+    let scale = one / safe(x.max(y));
+    let (a, b, d) = (x * scale, c * scale, y * scale);
+    let trace = a + d;
+    let det = a * d - b * b;
+    let full = det.gt(X::splat(s, 8. * f32::EPSILON) * trace * trace);
+    let inv = one / safe(det.when(full, trace * trace));
+    let off = (-b).when(full, b) * inv;
+    let (rx, ty) = (r * scale, t * scale);
+    let u = d.when(full, a) * inv * rx + off * ty;
+    let v = off * rx + a.when(full, d) * inv * ty;
+    let l = (r / safe(x)).when(x.gt(z), z);
+    let h = (t / safe(y)).when(y.gt(z), z);
+    let left = s.mask_and(l.gt(z), (c * l).gt(t));
+    let right = s.mask_and(h.gt(z), (c * h).gt(r));
+    let empty = s.mask_and(s.mask_not(r.gt(z)), s.mask_not(t.gt(z)));
+    [
+        z.when(empty, l.when(left, z.when(right, u.max(z))))
+            .when(x.gt(z), z)
+            .flush(),
+        z.when(empty, z.when(left, h.when(right, v.max(z))))
+            .when(y.gt(z), z)
+            .flush(),
+    ]
+}
 #[cfg_attr(not(debug_assertions), inline(always))]
+#[allow(clippy::too_many_arguments)]
 fn patch<S: Simd, const W: usize>(
     s: S,
     c: &mut Patch<W>,
@@ -567,6 +651,8 @@ fn patch<S: Simd, const W: usize>(
         b.w = b.w + wb * delta;
         return;
     }
+    // Warming a pair uses its combined linear and angular impulses, just as
+    // the paired push/relax sweep does. Keep the uniform centre path first.
     let mut uniform = c.balanced.read(s).gt(z);
     let da = a.rotate(n, true);
     let db = b.rotate(n, true);
@@ -576,7 +662,13 @@ fn patch<S: Simd, const W: usize>(
     // Off-centre patches can never take the balanced four-point path.
     // Avoid a second walk over their velocities and gaps in Push and Relax.
     let (mut speed, mut d, mut approach) = (z, z, z);
-    if pass == Pass::Warm || c.has_balanced {
+    if pass == Pass::Warm && !c.measure {
+        if c.has_balanced {
+            for l in &lambda[1..] {
+                uniform = s.mask_and(uniform, l.eq(lambda[0]));
+            }
+        }
+    } else if pass == Pass::Warm || c.has_balanced {
         let (x, y) = arm(0);
         speed = n.dot(b.vel(y) - a.vel(x));
         d = gap(x, y);
@@ -596,12 +688,37 @@ fn patch<S: Simd, const W: usize>(
     // execute both paths under masks with the same per-lane operation order.
     let all_uniform = !s.any_true(s.mask_and(c.count.read(s).gt(z), s.mask_not(uniform)));
     if pass == Pass::Warm {
-        impulse(a, b, ra, rb, n * ((four * lambda[0]).when(uniform, z)));
+        if c.has_balanced {
+            impulse(a, b, ra, rb, n * ((four * lambda[0]).when(uniform, z)));
+        }
         if !all_uniform {
-            for (k, &l) in lambda.iter().enumerate().take(count) {
-                let (x, y) = arm(k);
-                impulse(a, b, x, y, n * z.when(uniform, l));
+            let paired = c.paired.read(s).gt(z);
+            let block = s.mask_and(paired, s.mask_not(uniform));
+            if s.any_true(block) {
+                let mut sum = z;
+                let (mut moment_a, mut moment_b) = (zero, zero);
+                for (k, l) in lambda.iter().enumerate() {
+                    let (x, y) = arm(k);
+                    let l = l.when(block, z);
+                    sum = sum + l;
+                    moment_a = moment_a + x * l;
+                    moment_b = moment_b + y * l;
+                }
+                let force = n * sum;
+                a.v = a.v - a.mass.had(force);
+                b.v = b.v + b.mass.had(force);
+                a.w = a.w - a.inertia.mul(moment_a.cross(n));
+                b.w = b.w + b.inertia.mul(moment_b.cross(n));
             }
+            if s.any_true(s.mask_and(c.count.read(s).gt(z), s.mask_not(paired))) {
+                for (k, &l) in lambda.iter().enumerate().take(count) {
+                    let (x, y) = arm(k);
+                    impulse(a, b, x, y, n * z.when(paired, l));
+                }
+            }
+        }
+        if !c.measure {
+            return;
         }
         let inc = approach.lanes::<W>();
         for i in 0..W {
@@ -631,32 +748,84 @@ fn patch<S: Simd, const W: usize>(
         let mass = one.when(spec, sm);
         (old - (one / (mass + decay)) * (mass * m * (v + bias) + decay * old))
             .max(z)
+            .when(m.gt(z), z)
             .flush()
     };
     let old = four * lambda[0];
-    let next = update(
-        speed,
-        d,
-        one / inv_mass.when(inv_mass.gt(z), one),
-        old,
-        four,
-    );
-    impulse(a, b, ra, rb, n * (next - old).when(uniform, z));
-    let mut load = z;
-    if all_uniform {
-        lambda.fill(next * X::splat(s, 0.25));
-        for l in lambda {
-            load = load + l;
-        }
+    let next = if c.has_balanced {
+        update(
+            speed,
+            d,
+            (one / inv_mass.when(inv_mass.gt(z), one)).when(inv_mass.gt(z), z),
+            old,
+            four,
+        )
     } else {
-        for (k, l) in lambda.iter_mut().enumerate().take(count) {
-            let (x, y) = arm(k);
-            let mass = c.points[k].mass.read(s);
-            let new = update(n.dot(b.vel(y) - a.vel(x)), gap(x, y), mass, *l, one);
-            impulse(a, b, x, y, n * z.when(uniform, new - *l));
-            *l = (next * X::splat(s, 0.25)).when(uniform, new);
-            load = load + *l;
+        z
+    };
+    if c.has_balanced {
+        impulse(a, b, ra, rb, n * (next - old).when(uniform, z));
+    }
+    let mut load = z;
+    let share = next * X::splat(s, 0.25);
+    if all_uniform {
+        lambda.fill(share);
+    } else {
+        let paired = c.paired.read(s).gt(z);
+        let block = s.mask_and(paired, s.mask_not(uniform));
+        if s.any_true(block) {
+            let gamma = inv_mass * si * (one / sm.when(sm.gt(z), one));
+            for k in [0, 2] {
+                let cross = c.coupling[k / 2].read(s);
+                // Both rows see the same pre-impulse velocities.
+                let row = |i: usize, other: X<S>| {
+                    let (x, y) = arm(i);
+                    let diag = c.points[i].mass.read(s);
+                    let d = gap(x, y);
+                    let bias = (d / h).when(
+                        d.gt(z),
+                        (d * rate).max(X::splat(s, -cfg.max_contact_push_speed)),
+                    );
+                    let gamma = z.when(d.gt(z), gamma);
+                    let rhs =
+                        diag * lambda[i] + cross * other - (n.dot(b.vel(y) - a.vel(x)) + bias);
+                    (
+                        (diag + gamma).when(diag.gt(z), z),
+                        rhs.when(diag.gt(z), z),
+                        x,
+                        y,
+                    )
+                };
+                let (xx, r, x0, y0) = row(k, lambda[k + 1]);
+                let (yy, t, x1, y1) = row(k + 1, lambda[k]);
+                let [l0, l1] = normal_block(s, xx, cross, yy, r, t);
+                let u = (l0 - lambda[k]).when(block, z);
+                let v = (l1 - lambda[k + 1]).when(block, z);
+                let force = n * (u + v);
+                a.v = a.v - a.mass.had(force);
+                b.v = b.v + b.mass.had(force);
+                a.w = a.w - a.inertia.mul((x0 * u + x1 * v).cross(n));
+                b.w = b.w + b.inertia.mul((y0 * u + y1 * v).cross(n));
+                lambda[k] = l0.when(block, lambda[k]);
+                lambda[k + 1] = l1.when(block, lambda[k + 1]);
+            }
         }
+        let point = s.mask_and(c.count.read(s).gt(z), s.mask_not(paired));
+        if s.any_true(point) {
+            for (k, l) in lambda.iter_mut().enumerate().take(count) {
+                let (x, y) = arm(k);
+                let mass = c.points[k].mass.read(s);
+                let new = update(n.dot(b.vel(y) - a.vel(x)), gap(x, y), mass, *l, one);
+                impulse(a, b, x, y, n * (new - *l).when(point, z));
+                *l = new.when(point, *l);
+            }
+        }
+        for l in &mut lambda {
+            *l = share.when(uniform, *l);
+        }
+    }
+    for l in lambda {
+        load = load + l;
     }
     let values = lambda.map(|l| l.lanes::<W>());
     let loads = load.lanes::<W>();
@@ -680,10 +849,16 @@ fn patch<S: Simd, const W: usize>(
         let dy = v.dot(speed);
         let x = u.dot(old) - (xx * dx + xy * dy);
         let y = v.dot(old) - (xy * dx + yy * dy);
-        let len = X(s, s.sqrt((x * x + y * y).1));
-        let k = (cap / len.when(len.gt(z), one)).when(len.gt(cap), one);
-        (u * (x * k) + v * (y * k)).flush()
+        let scale = x.max(-x).max(y.max(-y));
+        let denom = scale.when(scale.gt(z), one);
+        let (sx, sy) = (x / denom, y / denom);
+        let len = X(s, s.sqrt((sx * sx + sy * sy).1));
+        let limit = cap / len.when(len.gt(z), one);
+        let clamp = scale.gt(limit);
+        let component = |v: X<S>, unit: X<S>| (unit * limit).when(clamp, v).when(cap.gt(z), z);
+        (u * component(x, sx) + v * component(y, sy)).flush()
     };
+    let budget = |coefficient: X<S>| (load * coefficient).when(load.gt(z), z);
     let t = plane(
         tangent,
         b.vel(rb) - a.vel(ra) - u * c.speed.read(s),
@@ -692,7 +867,7 @@ fn patch<S: Simd, const W: usize>(
             c.tangent_mass_xy.read(s),
             c.tangent_mass_yy.read(s),
         ],
-        load * c.friction.read(s),
+        budget(c.friction.read(s)),
     );
     impulse(a, b, ra, rb, t - tangent);
     if !c.resistance {
@@ -704,7 +879,7 @@ fn patch<S: Simd, const W: usize>(
         }
         return;
     }
-    let cap = load * c.twist.read(s);
+    let cap = budget(c.twist.read(s));
     let twist = (spin - c.spin_mass.read(s) * n.dot(b.w - a.w))
         .min(cap)
         .max(-cap)
@@ -720,7 +895,7 @@ fn patch<S: Simd, const W: usize>(
             c.roll_mass_xy.read(s),
             c.roll_mass_yy.read(s),
         ],
-        load * c.rolling.read(s),
+        budget(c.rolling.read(s)),
     );
     a.w = a.w - a.inertia.mul(r - roll);
     b.w = b.w + b.inertia.mul(r - roll);
@@ -762,31 +937,6 @@ enum Kind {
     Spherical,
     Joint,
 }
-#[derive(Clone, Copy, Default)]
-struct Terms {
-    inv_mass: Vec3,
-    inv_i: SymMat3,
-    rotation: Quat,
-}
-impl Terms {
-    fn rigid(self, state: BodyState3d) -> Rigid {
-        Rigid {
-            inv_mass: self.inv_mass,
-            inv_i: self.inv_i,
-            rotation: self.rotation,
-            state,
-        }
-    }
-}
-impl From<Rigid> for Terms {
-    fn from(r: Rigid) -> Self {
-        Self {
-            inv_mass: r.inv_mass,
-            inv_i: r.inv_i,
-            rotation: r.rotation,
-        }
-    }
-}
 // Mutually exclusive prepared data. The high-volume spherical path keeps
 // only the coupled mass block, lever arms, bias and three impulse columns.
 #[derive(Default)]
@@ -825,6 +975,22 @@ struct Mass<const W: usize> {
     angular: [Column<W>; 6],
 }
 impl<const W: usize> Mass<W> {
+    fn rigid(&self, i: usize, rotation: Quat, state: BodyState3d) -> Rigid {
+        let [xx, xy, xz, yy, yz, zz] = self.angular.each_ref().map(|c| c.0[i]);
+        Rigid {
+            inv_mass: self.linear.get(i),
+            inv_i: SymMat3 {
+                xx,
+                xy,
+                xz,
+                yy,
+                yz,
+                zz,
+            },
+            rotation,
+            state,
+        }
+    }
     fn set(&mut self, i: usize, r: &Rigid) {
         self.linear.set(i, r.inv_mass);
         let m = r.inv_i;
@@ -844,15 +1010,15 @@ struct Patches<const W: usize> {
 }
 struct Joints<const W: usize> {
     joint: [Joint; W],
-    a: [Terms; W],
-    b: [Terms; W],
+    a: [Quat; W],
+    b: [Quat; W],
 }
 impl<const W: usize> Default for Joints<W> {
     fn default() -> Self {
         Self {
             joint: [Joint::default(); W],
-            a: [Terms::default(); W],
-            b: [Terms::default(); W],
+            a: [Quat::IDENTITY; W],
+            b: [Quat::IDENTITY; W],
         }
     }
 }
@@ -899,6 +1065,7 @@ struct Batch<const W: usize, D> {
     rate: [Rate; W],
     uniform: bool,
     bounce: bool,
+    invalid: [bool; W],
     ids: [usize; W],
     states: ([u32; W], [u32; W]),
     error: Option<PhysicsError>,
@@ -914,6 +1081,7 @@ impl<const W: usize, D: Default> Default for Batch<W, D> {
             rate: [Rate::default(); W],
             uniform: true,
             bounce: false,
+            invalid: [false; W],
             ids: [0; W],
             states: ([0; W], [0; W]),
             error: None,
@@ -939,11 +1107,13 @@ struct Run {
 }
 #[derive(Default)]
 struct Storage<const W: usize, D> {
+    active: usize,
     items: Vec<Batch<W, D>>,
     len: usize,
 }
 impl<const W: usize, D: Rows<W>> Storage<W, D> {
     fn push(&mut self, id: usize, new: bool) -> usize {
+        self.active += 1;
         if new {
             if self.len == self.items.len() {
                 self.items.push(Default::default());
@@ -1011,9 +1181,9 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                 _ => return,
             };
             for i in 0..self.len {
-                if active[i] {
-                    let mut a = j.a[i].rigid(x[i]);
-                    let mut b = j.b[i].rigid(y[i]);
+                if active[i] && !self.invalid[i] {
+                    let mut a = self.a.rigid(i, j.a[i], x[i]);
+                    let mut b = self.b.rigid(i, j.b[i], y[i]);
                     j.joint[i].solve(&mut a, &mut b, self.h.0[i], phase);
                     x[i] = a.state;
                     y[i] = b.state;
@@ -1075,6 +1245,7 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
         let batch = self;
         let kind = D::KIND;
         batch.states = ([0; W], [0; W]);
+        batch.invalid.fill(false);
         batch.uniform = true;
         batch.bounce = false;
         if let View::Contact(p) = batch.data.view() {
@@ -1131,11 +1302,23 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                     joint.rows = l.cache.rows;
                 }
                 joint.prepare(base, &a, &b, rate.h);
+                if !joint.ra.length_squared().is_finite()
+                    || !joint.rb.length_squared().is_finite()
+                    || !(base + joint.rb - joint.ra).length_squared().is_finite()
+                    || !finite_tensor(joint.mass)
+                    || !finite_tensor(joint.angular_mass)
+                    || !joint.soft.mass_scale.is_finite()
+                    || !joint.soft.bias_rate.is_finite()
+                    || !joint.soft.impulse_scale.is_finite()
+                {
+                    batch.invalid[i] = true;
+                    joint = Joint::default();
+                }
                 match batch.data.view() {
                     View::Joint(j) => {
                         j.joint[i] = joint;
-                        j.a[i] = a.into();
-                        j.b[i] = b.into();
+                        j.a[i] = a.rotation;
+                        j.b[i] = b.rotation;
                     }
                     View::Spherical(j) => j.set(i, &joint),
                     _ => return Err(BAD),
@@ -1149,19 +1332,27 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                 let m = broad.manifold(p.start + t);
                 let mut c = Contact {
                     normal: m.normal,
-                    friction: sqrt_f32(da.friction * db.friction),
+                    measure: da.enable_hit_events || db.enable_hit_events,
+                    friction: sqrt_f32(da.friction) * sqrt_f32(db.friction),
                     restitution: max_f32(da.restitution, db.restitution),
                     rolling: max_f32(da.rolling_resistance, db.rolling_resistance),
                     twist: max_f32(da.twist_resistance, db.twist_resistance),
                     speed: da.tangent_speed - db.tangent_speed,
                     hertz: s.config.contact_hertz,
                     zeta: s.config.contact_damping_ratio,
+                    paired: m.point_count == 4
+                        && matches!((&da.shape, &db.shape), (Shape3d::Box(_), Shape3d::Box(_)))
+                        && m.points
+                            .iter()
+                            .enumerate()
+                            .all(|(i, p)| p.feature_id.0 & 0xffff00ff == 0x100f0 + i as u32),
                     count: m.point_count as usize,
                     tangent: w.slide,
                     roll: w.roll,
                     spin: w.spin,
                     ..Default::default()
                 };
+                finite(c.friction.is_finite() && c.speed.is_finite())?;
                 let local = |d: &ShapeDesc3d, x: Vec3, center: Vec3| {
                     d.local_transform.p + d.local_transform.q.rotate(x) - center
                 };
@@ -1172,7 +1363,14 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                     ];
                     c.points[l].lambda = w.lambda[l];
                 }
-                c.prepare(&a, &b, rate.h, base, s.config);
+                c.prepare(
+                    &a,
+                    &b,
+                    rate.h,
+                    base,
+                    s.config,
+                    sa.body_type() == BodyType::Static || sb.body_type() == BodyType::Static,
+                );
                 batch.bounce |= c.restitution > 0.;
                 if let View::Contact(p) = batch.data.view() {
                     if t == 0 {
@@ -1201,8 +1399,11 @@ impl<const W: usize> Pack<W> {
         self.indices.clear();
         self.runs.clear();
         self.contacts.len = 0;
+        self.contacts.active = 0;
         self.spherical.len = 0;
+        self.spherical.active = 0;
         self.joints.len = 0;
+        self.joints.active = 0;
         for (idx, (stage, bucket)) in graph.ordered_color_stages().enumerate() {
             let overflow = matches!(
                 stage,
@@ -1271,6 +1472,7 @@ impl<const W: usize> Pack<W> {
                     scheduler,
                     &mut self.prepare_proof,
                     &self.dummy[..batches.len()],
+                    self.$storage.active,
                 )?;
                 for r in self.runs.iter().filter(|r| r.kind == Kind::$kind) {
                     let start = self.stages[r.stage].start + r.offset;
@@ -1291,6 +1493,7 @@ impl<const W: usize> Pack<W> {
         fill!(joints, Joint);
         Ok(())
     }
+    #[allow(clippy::too_many_arguments)]
     fn prepare<P: WorldPos3, D: Rows<W>>(
         batches: &mut [Batch<W, D>],
         s: &State<P>,
@@ -1299,8 +1502,8 @@ impl<const W: usize> Pack<W> {
         scheduler: &dyn TaskScheduler,
         proof: &mut DisjointVerifier,
         indices: &[([u32; W], [u32; W])],
+        active: usize,
     ) -> Res {
-        let len = batches.len();
         // Preparation only reads the world. No dynamic state may be scattered
         // until every batch has computed its endpoint indices and Jacobians.
         run_disjoint_color_stage(
@@ -1308,7 +1511,7 @@ impl<const W: usize> Pack<W> {
             &[()],
             indices,
             batches,
-            len * W,
+            active,
             proof,
             scheduler,
             s.config.min_parallel_color_constraints,
@@ -1332,9 +1535,9 @@ impl<const W: usize, D: Rows<W>> Storage<W, D> {
             for i in 0..b.len {
                 let k = b.ids[i];
                 if let View::Contact(data) = b.data.view() {
-                    let p = s.contacts.pairs[k];
                     let mut peak = 0.;
                     let mut speed = 0.;
+                    let mut valid = true;
                     for (w, c) in s
                         .contacts
                         .warm_mut(k)
@@ -1345,15 +1548,34 @@ impl<const W: usize, D: Rows<W>> Storage<W, D> {
                         w.slide = c.tangent.get(i);
                         w.spin = c.spin.0[i];
                         w.roll = c.roll.get(i);
+                        valid &= w.lambda.iter().all(|v| v.is_finite())
+                            && w.slide.is_finite()
+                            && w.roll.is_finite()
+                            && w.spin.is_finite();
                         peak = max_f32(peak, c.peak.0[i]);
                         speed = max_f32(speed, c.approach.0[i]);
                     }
+                    if !valid || !peak.is_finite() || !speed.is_finite() {
+                        for w in s.contacts.warm_mut(k) {
+                            w.lambda = [0.; 4];
+                            w.slide = Vec3::ZERO;
+                            w.roll = Vec3::ZERO;
+                            w.spin = 0.;
+                        }
+                        quarantine_pair(s, s.contacts.pairs[k].bodies)?;
+                        continue;
+                    }
                     if peak > 0.0
                         && speed > s.config.restitution_threshold
-                        && (s.shape(p.shapes[0])?.data().enable_hit_events
-                            || s.shape(p.shapes[1])?.data().enable_hit_events)
+                        && (s
+                            .shape(s.contacts.pairs[k].shapes[0])?
+                            .data()
+                            .enable_hit_events
+                            || s.shape(s.contacts.pairs[k].shapes[1])?
+                                .data()
+                                .enable_hit_events)
                     {
-                        p.event(
+                        s.contacts.pairs[k].event(
                             events,
                             ContactEventKind::Hit {
                                 normal_impulse: peak,
@@ -1361,15 +1583,33 @@ impl<const W: usize, D: Rows<W>> Storage<W, D> {
                             },
                         );
                     }
-                } else if let View::Spherical(j) = b.data.view() {
-                    s.links[k].cache.linear = j.linear.get(i);
-                } else if let View::Joint(joints) = b.data.view() {
-                    let j = joints.joint[i];
-                    s.links[k].cache = Cache {
-                        linear: j.linear,
-                        angular: j.angular,
-                        rows: j.rows,
+                } else {
+                    let cache = match b.data.view() {
+                        View::Spherical(j) => Cache {
+                            linear: j.linear.get(i),
+                            ..Default::default()
+                        },
+                        View::Joint(joints) => {
+                            let j = joints.joint[i];
+                            Cache {
+                                linear: j.linear,
+                                angular: j.angular,
+                                rows: j.rows,
+                            }
+                        }
+                        _ => return Err(BAD),
                     };
+                    let d = s.links[k].desc;
+                    if b.invalid[i]
+                        || !cache.linear.is_finite()
+                        || !cache.angular.is_finite()
+                        || !cache.rows.iter().all(|v| v.is_finite())
+                    {
+                        s.links[k].cache = Default::default();
+                        quarantine_pair(s, [d.body_a, d.body_b])?;
+                    } else {
+                        s.links[k].cache = cache;
+                    }
                 }
             }
         }
@@ -1638,6 +1878,9 @@ impl<P: WorldPos3> Context<'_, P> {
                 v.ang_vel = w.flush_subnormal();
             }
             run(&mut awake.states, read, Pass::Warm, 0)?;
+            if step == 0 {
+                sanitize(&mut awake.states);
+            }
             if step == 0 && cfg.enable_determinism_log {
                 log_state(
                     self.log,
@@ -1659,7 +1902,11 @@ impl<P: WorldPos3> Context<'_, P> {
                 if speed > 1e-20 {
                     let dq = Quat::from_axis_angle(
                         w * (1. / speed),
-                        min_f32(speed * r.h, ::core::f32::consts::FRAC_PI_2),
+                        if r.kinematic {
+                            speed * r.h
+                        } else {
+                            min_f32(speed * r.h, ::core::f32::consts::FRAC_PI_2)
+                        },
                     );
                     v.delta_rot = (dq * v.delta_rot).normalize();
                     if r.offset != Vec3::ZERO {
@@ -1676,6 +1923,10 @@ impl<P: WorldPos3> Context<'_, P> {
             }
             run(&mut awake.states, read, Pass::Finish, 0)?;
         }
+        self.profile.mark(5);
+        pack.store(s, self.events)?;
+        let awake = &mut s.sets.awake_set;
+        sanitize(&mut awake.states);
         if cfg.enable_determinism_log {
             if steps == 0 {
                 log_state(self.log, epoch, DeterminismStage::PostWarmStart, &[])?;
@@ -1687,10 +1938,35 @@ impl<P: WorldPos3> Context<'_, P> {
                 &awake.states,
             )?;
         }
-        self.profile.mark(5);
-        pack.store(s, self.events)?;
         self.profile.mark(6);
         Ok(())
+    }
+}
+fn quarantine_pair<P: WorldPos3>(s: &mut State<P>, bodies: [BodyId; 2]) -> Res {
+    for id in bodies {
+        let slot = s.slot(id)?;
+        if slot.body_type() == BodyType::Dynamic && slot.set_index == SET_AWAKE {
+            quarantine(&mut s.sets.awake_set.states[slot.local_index as usize]);
+        }
+    }
+    Ok(())
+}
+fn quarantine(v: &mut BodyState3d) {
+    *v = BodyState3d {
+        flags: 1,
+        ..Default::default()
+    };
+}
+fn sanitize(states: &mut [BodyState3d]) {
+    for v in states {
+        if v.flags != 0
+            || !v.lin_vel.is_finite()
+            || !v.ang_vel.is_finite()
+            || !v.delta_pos.is_finite()
+            || !v.delta_rot.is_finite()
+        {
+            quarantine(v);
+        }
     }
 }
 fn log_state(
@@ -1799,12 +2075,49 @@ impl<P: WorldPos3> World3dCore<P> {
         graph.sort_mesh_contacts();
         if cfg.enable_determinism_log {
             let mut h = CanonicalHasher::new("colors");
-            for &m in graph
-                .body_color_masks()
-                .iter()
-                .take(s.sets.awake_set.sims.len())
-            {
-                h.push_u32(m);
+            // Canonicalize allocation-local island IDs by their lowest live body.
+            let awake = &s.sets.awake_set.sims;
+            let labels = &mut self.broad.members;
+            labels.clear();
+            labels.resize(awake.len(), NULL_INDEX);
+            h.push_u64(awake.len() as u64);
+            for (i, b) in awake.iter().enumerate() {
+                let root = g.island_of(b.id.index).ok_or(BAD)?;
+                if labels[i] == NULL_INDEX {
+                    let mut first = NULL_INDEX;
+                    g.visit_bodies(root, |k| first = first.min(k));
+                    g.visit_bodies(root, |k| {
+                        if let Some(slot) = s.slots.get(k as usize) {
+                            labels[slot.local_index as usize] = first;
+                        }
+                    });
+                }
+                let (_, _, steps, iters) = g.state(root).ok_or(BAD)?;
+                h.push_u64(b.id.raw());
+                h.push_u32(labels[i]);
+                h.push_u32(steps + cfg.substeps);
+                h.push_u32(iters + 1);
+                h.push_u32(graph.body_color_masks().get(i).copied().unwrap_or(0));
+            }
+            for (stage, (_, bucket)) in graph.ordered_color_stages().enumerate() {
+                h.push_u32(stage as u32);
+                h.push_u64(bucket.contacts.len() as u64);
+                h.push_u64(bucket.mesh_contacts.len() as u64);
+                for &k in bucket
+                    .contacts
+                    .iter()
+                    .chain(bucket.mesh_contacts.iter().map(|m| &m.0))
+                {
+                    let p = s.contacts.pairs[k as usize];
+                    for id in p.shapes {
+                        h.push_u64(id.raw());
+                    }
+                    h.push_u32(p.count as u32);
+                }
+                h.push_u64(bucket.joints.len() as u64);
+                for &k in &bucket.joints {
+                    h.push_u64(s.links[k as usize].id.raw());
+                }
             }
             self.log.record(
                 s.tick + 1,
@@ -1856,5 +2169,71 @@ impl<P: WorldPos3> World3dCore<P> {
                 scheduler,
             },
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn static_and_dynamic_nyquist_caps() {
+        let cfg = SolverConfig::default();
+        let h = 1. / 240.;
+        let dynamic = Rigid {
+            inv_mass: Vec3::splat(1.),
+            ..Default::default()
+        };
+        let mut c = Contact {
+            hertz: cfg.contact_hertz,
+            zeta: cfg.contact_damping_ratio,
+            normal: Vec3::Y,
+            count: 1,
+            ..Default::default()
+        };
+        c.prepare(&dynamic, &dynamic, h, Vec3::ZERO, cfg, false);
+        let soft = c.soft;
+        assert_eq!(
+            soft,
+            Softness::from_hertz_zeta_with_cap(c.hertz, c.zeta, h, 0.125)
+        );
+        c.prepare(&Rigid::default(), &dynamic, h, Vec3::ZERO, cfg, false);
+        assert_eq!(c.soft, soft);
+        c.prepare(&Rigid::default(), &dynamic, h, Vec3::ZERO, cfg, true);
+        assert_eq!(
+            c.soft,
+            Softness::from_hertz_zeta_with_cap(c.hertz * 2., c.zeta, h, 0.25)
+        );
+        assert_ne!(soft, c.soft);
+    }
+    #[test]
+    fn complementary_sets_are_lane_local() {
+        let s = Scalar4Token;
+        let cols = |v: [f32; 4]| X::load::<4>(s, |i| v[i]);
+        let [x, y] = normal_block(
+            s,
+            cols([2.; 4]),
+            cols([1.; 4]),
+            cols([2.; 4]),
+            cols([-1., 2., 0., 3.]),
+            cols([0., 0., 2., 3.]),
+        );
+        assert_eq!(x.lanes::<4>(), [0., 1., 0., 1.]);
+        assert_eq!(y.lanes::<4>(), [0., 0., 1., 1.]);
+        let one = X::splat(s, 1.);
+        let [x, y] = normal_block(s, one, one, one, one, one);
+        assert_eq!(x.lanes::<4>(), [0.5; 4]);
+        assert_eq!(y.lanes::<4>(), [0.5; 4]);
+    }
+    #[test]
+    fn prepare_counts_logical_rows_including_overflow() {
+        fn counts<const W: usize>() -> (usize, usize) {
+            let mut storage = Storage::<W, Anchors<W>>::default();
+            for i in 0..9 {
+                storage.push(i, i % W == 0 || i >= 7);
+            }
+            (storage.active, storage.len)
+        }
+        assert_eq!(counts::<4>(), (9, 4));
+        assert_eq!(counts::<8>(), (9, 3));
     }
 }

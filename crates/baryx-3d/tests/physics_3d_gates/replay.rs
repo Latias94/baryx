@@ -94,10 +94,20 @@ fn mixed(mode: SimdMode, scheduler: &dyn TaskScheduler) -> [u8; 32] {
 #[test]
 fn simd_and_thread_count_parity() {
     let reference = mixed(SimdMode::Scalar4, &InlineScheduler);
-    for m in [SimdMode::Wide4, SimdMode::Auto] {
+    for m in [
+        SimdMode::Wide4,
+        SimdMode::Auto,
+        #[cfg(target_arch = "x86_64")]
+        SimdMode::Avx2,
+    ] {
         assert_eq!(mixed(m, &InlineScheduler), reference);
     }
     for n in 1..=16 {
+        #[cfg(target_arch = "x86_64")]
+        assert_eq!(
+            mixed(SimdMode::Avx2, &ResidentThreadPool::new(n)),
+            reference
+        );
         assert_eq!(
             mixed(SimdMode::Auto, &ResidentThreadPool::new(n)),
             reference,

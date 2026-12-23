@@ -83,6 +83,10 @@ impl QueryFilter3d {
         exclude_body: None,
         body_types: 7,
     };
+    fn validated(self) -> Res<Self> {
+        check(self.body_types & !Self::ALL.body_types == 0)?;
+        Ok(self)
+    }
     fn accepts(self, sh: &ShapeSlot3d, s: BodySlot) -> bool {
         s.set_index != SET_DISABLED
             && self.exclude_body != Some(sh.owner)
@@ -164,13 +168,18 @@ impl<P: WorldPos3> World3dCore<P> {
     /// Mount solid axis-aligned slab leaves. Leaf IDs must be unique within the chunk.
     pub fn mount_static_chunk(&mut self, blas: StaticChunkBvh4_3d) -> Res<StaticChunkId> {
         finite(valid_pos(P::from_dvec3(blas.origin)))?;
-        check(blas.tree.leaf_count() > 0)?;
+        check(blas.is_static_blas() && blas.tree.leaf_count() > 0)?;
+        self.broad.static_wakes.clear();
         let mut leaves = Vec::new();
         for l in blas.tree.leaves() {
             Box3d::try_new((l.bounds.max - l.bounds.min) * 0.5)?;
             finite(l.bounds.center().is_finite())?;
+            let area = Aabb3::from_f64_offset(l.bounds, blas.origin);
+            finite(area.min.is_finite() && area.max.is_finite())?;
+            self.collect_overlaps(area, l.filter);
             leaves.push((l.leaf_id, ShapeId::NULL));
         }
+        self.plan_wakes()?;
         leaves.sort_unstable();
         if leaves.windows(2).any(|a| a[0].0 == a[1].0) {
             return Err(PhysicsError::DuplicateOrderKey);
@@ -180,6 +189,11 @@ impl<P: WorldPos3> World3dCore<P> {
             .is_some_and(|v| self.s.ids.shape.live_count() + leaves.len() > v.1)
         {
             return Err(PhysicsError::CapacityExceeded);
+        }
+        if self.limits.is_some() {
+            for i in next_indices(&self.s.ids.shape).take(leaves.len()) {
+                pooled(&mut self.s.shapes, i, &mut self.pools.shape, true)?;
+            }
         }
         let body = self.create_body(BodyDesc3d::static_at(P::from_dvec3(blas.origin)))?;
         for l in blas.tree.leaves() {
@@ -195,6 +209,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 .map_err(|_| BAD)?;
             leaves[k].1 = id;
         }
+        self.commit_wakes()?;
         let slot = self.slot_mut(body.index)?;
         slot.set_flags(slot.flags() | MOUNTED);
         let c = Arc::make_mut(&mut self.s.chunks);
@@ -213,8 +228,18 @@ impl<P: WorldPos3> World3dCore<P> {
     }
     /// Remove a complete chunk at the next publication boundary.
     pub fn unmount_static_chunk(&mut self, id: StaticChunkId) -> Res {
+        let k = self
+            .s
+            .chunks
+            .entries
+            .iter()
+            .position(|v| v.id == id)
+            .ok_or(BAD)?;
+        let body = self.s.chunks.entries[k].body;
+        self.preflight_body(body)?;
+        self.preflight_swap(self.s.slot(body)?)?;
+        self.plan_dependents(body)?;
         let c = Arc::make_mut(&mut self.s.chunks);
-        let k = c.entries.iter().position(|v| v.id == id).ok_or(BAD)?;
         let body = c.entries.remove(k).body;
         c.ids.free(id.0, id.1);
         c.rebuild();
@@ -259,9 +284,9 @@ impl<P: WorldPos3> World3dCore<P> {
             }
         };
         if self.dirty {
-            for i in 0..self.s.shapes.len() {
+            for i in 0..self.s.ids.shape.high_water_mark() {
                 let sh = self.s.by_index(i as u32);
-                if sh.proxy.is_some() && self.s.bounds(sh).intersects(a) {
+                if self.proxies_by_shape[i].is_some() && self.s.bounds(sh).intersects(a) {
                     visit(i as u32);
                 }
             }
@@ -278,8 +303,9 @@ impl<P: WorldPos3> World3dCore<P> {
     pub fn query_aabb(&self, a: Aabb3, f: impl Into<QueryFilter3d>, out: &mut Vec<ShapeId>) -> Res {
         finite(a.min.is_finite() && a.max.is_finite())?;
         check(a.intersects(a))?;
+        let f = f.into().validated()?;
         out.clear();
-        self.visit(a, f.into(), true, |sh, b| {
+        self.visit(a, f, true, |sh, b| {
             let d = sh.data();
             if b.position
                 .conservative_world_aabb(d.shape.compute_aabb(pose(b, b.position, d)))
@@ -294,10 +320,11 @@ impl<P: WorldPos3> World3dCore<P> {
     /// Replace output with instances containing a point.
     pub fn overlap_point(&self, p: P, f: impl Into<QueryFilter3d>, out: &mut Vec<ShapeId>) -> Res {
         finite(valid_pos(p))?;
+        let f = f.into().validated()?;
         out.clear();
         self.visit(
             p.conservative_world_aabb(Aabb3::new(Vec3::ZERO, Vec3::ZERO)),
-            f.into(),
+            f,
             true,
             |sh, b| {
                 let d = sh.data();
@@ -329,7 +356,7 @@ impl<P: WorldPos3> World3dCore<P> {
         check(dir.length_squared() > 0.0 && max_t >= 0.0 && max_t <= f32::MAX as f64)?;
         let area = segment(o, dir, max_t);
         finite(area.min.is_finite() && area.max.is_finite())?;
-        let f = f.into();
+        let f = f.into().validated()?;
         let mode = self.s.config.simd_mode;
         let mut best = None;
         let mut record = |sh: &ShapeSlot3d, t: f64, normal: Vec3, subshape_id: u32| {
@@ -348,19 +375,35 @@ impl<P: WorldPos3> World3dCore<P> {
             }
         };
         self.visit(area, f, false, |sh, b| {
-            if sh.proxy.is_none() {
+            if self.proxies_by_shape[sh.id.index as usize].is_none() {
                 return;
             }
             let d = sh.data();
-            let ray = Ray3d {
-                origin: o.sub_to_f32(b.position.to_dvec3()),
-                dir,
-                max_t: max_t as f32,
+            let tf = pose(b, b.position, d);
+            let bounds = d.shape.compute_aabb(tf);
+            let origin = b.position.to_dvec3();
+            let Some((entry, _)) = slab_entry(o, dir, max_t, origin, bounds) else {
+                return;
             };
-            if let Some(hit) = geom::raycast_shape_3d(&d.shape, pose(b, b.position, d), ray, mode) {
+            // Back off by a few local ulps to keep the ray outside convex solids.
+            let span = (bounds.max - bounds.min).abs();
+            let radius = max_f32(span.x, max_f32(span.y, span.z));
+            let speed = max_f32(abs_f32(dir.x), max_f32(abs_f32(dir.y), abs_f32(dir.z)));
+            let offset = max_f64(
+                0.,
+                entry - f64::from(radius * (16. * f32::EPSILON)) / f64::from(speed),
+            );
+            let ray = Ray3d {
+                origin: end(o, dir, offset).sub_to_f32(origin),
+                dir,
+                max_t: min_f32(((max_t - offset) as f32).next_up(), f32::MAX),
+            };
+            if let Some(hit) = geom::raycast_shape_3d(&d.shape, tf, ray, mode)
+                && offset + f64::from(hit.t) <= max_t
+            {
                 record(
                     sh,
-                    hit.t as f64,
+                    offset + f64::from(hit.t),
                     hit.normal,
                     hit.triangle_index.unwrap_or(0),
                 );
@@ -413,33 +456,33 @@ fn toi(
     tb: Transform3,
     d: Vec3,
     limit: f32,
-) -> f32 {
+) -> Option<f32> {
     let start = ta.p;
     let mut t = 0.;
     for _ in 0..32 {
         let Some((x, y)) = geom::closest_points(a, ta, b, tb) else {
-            return limit;
+            return (t > 0.).then_some(t);
         };
         let gap = y - x;
         let dist = gap.length();
-        if dist < 1e-5 {
-            return if t == 0. { limit } else { t };
-        }
         let closing = d.dot(gap);
+        if dist < 1e-5 {
+            return (t > 0. || (dist > 0. && closing > 0.)).then_some(t);
+        }
         if closing <= 0. {
-            return limit;
+            return None;
         }
         let next = t + dist * dist / closing;
-        if next >= limit {
-            return limit;
+        if next > limit {
+            return None;
         }
         if next <= t {
-            return t;
+            return Some(t);
         }
         t = next;
         ta.p = start + d * t;
     }
-    t
+    Some(t)
 }
 impl<P: WorldPos3> World3dCore<P> {
     pub(super) fn sweep(
@@ -504,9 +547,17 @@ impl<P: WorldPos3> World3dCore<P> {
                     return;
                 }
                 let tb = pose(self.s.sim(s), b.position, dc);
-                let previous = fraction;
+                let mut consider = |target: &dyn geom::ConvexSupport3d, subshape| {
+                    let key = (id, sh.id, subshape);
+                    if let Some(t) = toi(support, ta, target, tb, d, fraction)
+                        && (t < fraction || (t == fraction && impact.is_none_or(|old| key < old)))
+                    {
+                        fraction = t;
+                        impact = Some(key);
+                    }
+                };
                 if let Some(target) = convex(&dc.shape) {
-                    fraction = toi(support, ta, target, tb, d, fraction);
+                    consider(target, 0);
                 } else if let Shape3d::TriMesh(mesh) = &dc.shape {
                     let t = Transform3 {
                         p: tb.q.inv_rotate(ta.p - tb.p),
@@ -521,12 +572,9 @@ impl<P: WorldPos3> World3dCore<P> {
                         |k| {
                             let tri =
                                 mesh.indices()[k as usize].map(|i| mesh.vertices()[i as usize]);
-                            fraction = toi(support, ta, &tri, tb, d, fraction);
+                            consider(&tri, k);
                         },
                     );
-                }
-                if fraction < previous {
-                    impact = Some((id, sh.id));
                 }
             };
             self.inactive
@@ -534,7 +582,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 .query_aabb_with(area, da.filter, mode, &mut test);
             self.s.chunks.visit(area, da.filter, mode, test);
         }
-        if let Some((moving, target)) = impact {
+        if let Some((moving, target, _)) = impact {
             v.delta_pos = d * fraction;
             let a = self.s.shape(moving)?;
             let bsh = self.s.shape(target)?;

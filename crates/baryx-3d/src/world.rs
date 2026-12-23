@@ -44,7 +44,9 @@ struct ShapeSlot3d {
     id: ShapeId,
     owner: BodyId,
     next: Option<ShapeId>,
-    proxy: Option<DynamicProxyId>,
+    // Runtime BVH handles live outside snapshot pages. Track cold membership
+    // here so page sharing remains a valid shortcut for sparse restore.
+    cold_proxy: bool,
 }
 impl ShapeSlot3d {
     fn data(&self) -> &ShapeDesc3d {
@@ -171,6 +173,8 @@ fn pose<P: WorldPos3>(s: &BodySim3d<P>, o: P, d: &ShapeDesc3d) -> Transform3 {
 #[derive(Default)]
 struct Pools<P> {
     roots: Vec<Arc<SleepDirectory<P>>>,
+    extension_backup: Vec<Vec<u8>>,
+    writes: Vec<Option<(BodySim3d<P>, BodyState3d, u8)>>,
     body: CowPagePool<BodySlot, 256>,
     shape: CowPagePool<ShapeSlot3d, 256>,
     user: CowPagePool<u64, 512>,
@@ -181,9 +185,9 @@ struct Pools<P> {
 pub struct World3dCore<P: WorldPos3> {
     s: State<P>,
     pools: Pools<P>,
+    proxies_by_shape: Vec<Option<DynamicProxyId>>,
     awake: DynamicBvh4_3d,
     inactive: DynamicBvh4_3d,
-    vacant: alloc::collections::BinaryHeap<::core::cmp::Reverse<u32>>,
     broad: Broad,
     islands: PersistentIslandGraph,
     events: StepEvents,
@@ -195,6 +199,7 @@ pub struct World3dCore<P: WorldPos3> {
     dirty: bool,
     epoch: u64,
     limits: Option<(usize, usize, usize)>,
+    pages: usize,
 }
 impl<P: WorldPos3> ::core::fmt::Debug for World3dCore<P> {
     fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
@@ -212,9 +217,9 @@ impl<P: WorldPos3> Default for World3dCore<P> {
                 ..Default::default()
             },
             pools: Default::default(),
+            proxies_by_shape: Vec::new(),
             awake: DynamicBvh4_3d::new(0.04),
             inactive: Default::default(),
-            vacant: Default::default(),
             broad: Default::default(),
             islands: Default::default(),
             events: Default::default(),
@@ -226,6 +231,7 @@ impl<P: WorldPos3> Default for World3dCore<P> {
             dirty: false,
             epoch: 0,
             limits: None,
+            pages: 0,
         }
     }
 }
@@ -271,11 +277,20 @@ impl<P: WorldPos3> World3dCore<P> {
         finite(a.iter().all(|v| v.is_finite()))?;
         check(
             a.iter().all(|&v| (0.0..=1e8).contains(&v))
+                && c.static_hertz_multiplier > 0.
                 && c.linear_slop > 0.0
                 && (1..=64).contains(&c.substeps)
                 && c.extra_substeps <= 64
                 && c.extra_solver_iterations <= 64,
         )?;
+        if self.limits.is_some() && self.s.config.speculative_distance != c.speculative_distance {
+            for i in 0..self.s.ids.shape.high_water_mark() {
+                let sh = self.s.by_index(i as u32);
+                if sh.cold_proxy {
+                    self.shape_mut(sh.id)?;
+                }
+            }
+        }
         if !c.enable_sleeping && self.s.config.enable_sleeping {
             self.wake_all()?;
         }
@@ -360,16 +375,68 @@ impl<P: WorldPos3> World3dCore<P> {
         self.s.shape(id).ok()?.desc.as_ref()
     }
     fn slot_mut(&mut self, i: u32) -> Res<&mut BodySlot> {
-        self.s
-            .slots
-            .get_mut_pooled(i as usize, &mut self.pools.body)
-            .ok_or(BAD)
+        pooled(
+            &mut self.s.slots,
+            i as usize,
+            &mut self.pools.body,
+            self.limits.is_some(),
+        )
     }
     fn shape_mut(&mut self, id: ShapeId) -> Res<&mut ShapeSlot3d> {
-        self.s
-            .shapes
-            .get_mut_pooled(id.index as usize, &mut self.pools.shape)
-            .ok_or(BAD)
+        pooled(
+            &mut self.s.shapes,
+            id.index as usize,
+            &mut self.pools.shape,
+            self.limits.is_some(),
+        )
+    }
+    // Split every required shared page before editing topology. A failed split
+    // can leave an identical private page, but never a partially edited record.
+    fn preflight_body(&mut self, id: BodyId) -> Res {
+        if self.limits.is_none() {
+            return Ok(());
+        }
+        let s = self.s.slot(id)?;
+        let mut cursor = self.s.sim(s).head;
+        self.slot_mut(id.index)?;
+        while let Some(sh) = cursor {
+            cursor = self.shape_mut(sh)?.next;
+        }
+        Ok(())
+    }
+    fn preflight_swap(&mut self, s: BodySlot) -> Res {
+        if self.limits.is_none() {
+            return Ok(());
+        }
+        let last = match s.set_index {
+            SET_STATIC => self.s.cold.static_set.sims.last(),
+            SET_DISABLED => self.s.cold.disabled_set.sims.last(),
+            SET_AWAKE => self.s.sets.awake_set.sims.last(),
+            _ => None,
+        };
+        if let Some(b) = last {
+            self.slot_mut(b.id.index)?;
+        }
+        Ok(())
+    }
+    fn preflight_creates(&mut self, count: usize) -> Res {
+        if self.limits.is_none() || count == 0 {
+            return Ok(());
+        }
+        for i in next_indices(&self.s.ids.body).take(count) {
+            pooled(&mut self.s.slots, i, &mut self.pools.body, true)?;
+            pooled(&mut self.s.users, i, &mut self.pools.user, true)?;
+        }
+        Ok(())
+    }
+    fn preflight_attach(&mut self, id: BodyId) -> Res {
+        if self.limits.is_none() {
+            return Ok(());
+        }
+        self.slot_mut(id.index)?;
+        let i = next_indices(&self.s.ids.shape).next().ok_or(BAD)?;
+        pooled(&mut self.s.shapes, i, &mut self.pools.shape, true)?;
+        Ok(())
     }
     fn put(&mut self, mut s: BodySlot, b: BodySim3d<P>, state: BodyState3d) -> Res {
         let i = b.id.index;
@@ -408,6 +475,7 @@ impl<P: WorldPos3> World3dCore<P> {
         if self.limits.is_some_and(|v| self.body_count() >= v.0) {
             return Err(PhysicsError::CapacityExceeded);
         }
+        self.preflight_creates(1)?;
         let (i, g) = Arc::make_mut(&mut self.s.ids).body.try_alloc()?;
         let id = BodyId::from_raw(i, g);
         let k = i as usize;
@@ -415,11 +483,12 @@ impl<P: WorldPos3> World3dCore<P> {
             self.s.slots.push(Default::default());
             self.s.users.push(0);
         }
-        *self
-            .s
-            .users
-            .get_mut_pooled(k, &mut self.pools.user)
-            .ok_or(BAD)? = d.user_data;
+        *pooled(
+            &mut self.s.users,
+            k,
+            &mut self.pools.user,
+            self.limits.is_some(),
+        )? = d.user_data;
         let mut slot = BodySlot::default();
         slot.set_body_type(d.body_type);
         slot.set_alive(true);
@@ -460,7 +529,8 @@ impl<P: WorldPos3> World3dCore<P> {
         let slot = self.s.slot(sh.owner)?;
         let awake = slot.set_index == SET_AWAKE;
         let filter = sh.data().filter;
-        let p = sh.proxy;
+        let p = self.proxies_by_shape[id.index as usize];
+        let was_cold = sh.cold_proxy;
         let bounds = if insert {
             self.s.bounds(sh)
         } else {
@@ -474,15 +544,33 @@ impl<P: WorldPos3> World3dCore<P> {
         } else {
             &mut self.inactive
         };
-        if let Some(p) = p {
-            tree.remove_proxy(p);
-        }
-        let new = if insert && slot.set_index != SET_DISABLED {
+        // An escaped proxy is already queued for rediscovery. A contained
+        // edit must requeue it too because invalidation retired its pair edges.
+        let keep = if let Some(p) = p {
+            if insert
+                && tree.proxy(p).is_some_and(|old| old.filter == filter)
+                && tree.try_update_proxy(p, bounds, Vec3::ZERO)?
+            {
+                true
+            } else {
+                tree.remove_proxy(p);
+                false
+            }
+        } else {
+            false
+        };
+        let new = if keep {
+            p
+        } else if insert && slot.set_index != SET_DISABLED {
             Some(tree.insert_proxy(bounds, Vec3::ZERO, filter, id.index, id.raw())?)
         } else {
             None
         };
-        self.shape_mut(id)?.proxy = new;
+        self.proxies_by_shape[id.index as usize] = new;
+        if was_cold || (!awake && new.is_some()) {
+            self.shape_mut(id)?.cold_proxy = !awake && new.is_some();
+        }
+
         self.dirty = true;
         Ok(())
     }
@@ -504,40 +592,115 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         Ok(())
     }
-    fn mass(&mut self, s: BodySlot) -> Res {
-        if s.body_type() != BodyType::Dynamic {
-            let b = self.s.sim_mut(s);
-            b.inv_mass = 0.;
-            b.inertia = SymMat3::ZERO;
-            b.center = Vec3::ZERO;
-            return Ok(());
+    // Evaluate the proposed list in its final traversal order, without publishing
+    // handles or changing the old mass, cached contacts or proxy tree.
+    fn proposed_mass(
+        &self,
+        s: BodySlot,
+        ty: BodyType,
+        replace: Option<ShapeId>,
+        new: Option<&ShapeDesc3d>,
+    ) -> Res<(Vec3, f32, SymMat3)> {
+        if ty != BodyType::Dynamic {
+            return Ok((Vec3::ZERO, 0., SymMat3::ZERO));
         }
-        let mut m = 0.0;
+        let mut m = 0.;
         let mut center = Vec3::ZERO;
         let mut inertia = SymMat3::ZERO;
-        let mut next = self.s.sim(s).head;
-        while let Some(id) = next {
-            let sh = self.s.shape(id)?;
-            next = sh.next;
-            let d = sh.data();
-            if d.is_sensor {
-                continue;
+        let mut include = |d: &ShapeDesc3d| -> Res {
+            if d.shape.is_concave() {
+                return Err(PhysicsError::ConcaveDynamicBody);
             }
             let props = d.shape.compute_mass_properties(d.density);
+            finite(
+                props.mass.is_finite() && finite_tensor(props.inertia) && props.center.is_finite(),
+            )?;
+            check(props.mass > 0. && props.inv_mass.is_finite())?;
+            if d.is_sensor {
+                return Ok(());
+            }
             let q = d.local_transform.q;
             let c = d.local_transform.p + q.rotate(props.center);
             let total = m + props.mass;
+            finite(total.is_finite())?;
             let delta = c - center;
-            inertia = inertia
-                + SymMat3::rotate_sym(Mat3::from_quat(q), props.inertia)
-                + parallel(delta, m * props.mass / total);
-            center += delta * (props.mass / total);
+            let ratio = props.mass / total;
+            inertia = inertia + SymMat3::rotate_sym(Mat3::from_quat(q), props.inertia);
+            if m > 0. {
+                inertia = inertia + parallel(delta, m * ratio);
+            }
+            center += delta * ratio;
             m = total;
+            Ok(())
+        };
+        if replace.is_none()
+            && let Some(d) = new
+        {
+            include(d)?;
         }
+        let mut cursor = self.s.sim(s).head;
+        while let Some(id) = cursor {
+            let sh = self.s.shape(id)?;
+            cursor = sh.next;
+            if replace == Some(id) {
+                if let Some(d) = new {
+                    include(d)?;
+                }
+            } else {
+                include(sh.data())?;
+            }
+        }
+        if m == 0. {
+            return Ok((center, 0., inertia));
+        }
+        let inv = 1. / m;
+        finite(center.is_finite() && finite_tensor(inertia) && inv.is_finite())?;
+        let sim = self.s.sim(s);
+        finite(valid_pos(sim.position.add_f32(sim.rotation.rotate(center))))?;
+        let inverse = inertia.inverse_or_zero();
+        finite(finite_tensor(inverse))?;
+        check(
+            inv > 0.
+                && [inertia, inverse]
+                    .into_iter()
+                    .all(|i| i.xx > 0. && i.yy > 0. && i.zz > 0.),
+        )?;
+        Ok((center, inv, inertia))
+    }
+    fn reset_links(&mut self, id: BodyId) {
+        for l in &mut self.s.links {
+            if l.desc.body_a == id || l.desc.body_b == id {
+                l.cache = Default::default();
+            }
+        }
+    }
+    fn commit_mass(&mut self, s: BodySlot, mass: (Vec3, f32, SymMat3)) {
         let b = self.s.sim_mut(s);
-        b.center = center;
-        b.inv_mass = if m > 0.0 { 1.0 / m } else { 0.0 };
-        b.inertia = inertia;
+        (b.center, b.inv_mass, b.inertia) = mass;
+        let id = b.id;
+        self.reset_links(id);
+    }
+    fn validate_bounds(&self, b: &BodySim3d<P>, d: &ShapeDesc3d) -> Res {
+        let bounds = proxy_bounds(b, d, self.s.config.speculative_distance);
+        finite(bounds.min.is_finite() && bounds.max.is_finite())?;
+        if !bounds.intersects(bounds) {
+            return Err(PhysicsError::DegenerateShape);
+        }
+        Ok(())
+    }
+    fn validate_pose(&self, b: &BodySim3d<P>, p: P, q: Quat) -> Res {
+        let next = BodySim3d {
+            position: p,
+            rotation: q,
+            ..*b
+        };
+        finite(valid_pos(next.com()))?;
+        let mut cursor = b.head;
+        while let Some(i) = cursor {
+            let sh = self.s.shape(i)?;
+            self.validate_bounds(&next, sh.data())?;
+            cursor = sh.next;
+        }
         Ok(())
     }
     /// Attach an independently filtered shape.
@@ -558,12 +721,27 @@ impl<P: WorldPos3> World3dCore<P> {
         {
             return Err(PhysicsError::CapacityExceeded);
         }
+        self.validate_bounds(self.s.sim(s), &d)?;
+        let mass = self.proposed_mass(s, s.body_type(), None, Some(&d))?;
+        if standalone && s.set_index == SET_STATIC {
+            self.plan_static_shape(*self.s.sim(s), &d)?;
+        }
+        self.preflight_attach(owner)?;
+        if standalone && s.set_index == SET_STATIC {
+            self.commit_wakes()?;
+        }
         self.wake_body(owner)?;
+        if standalone && s.set_index != SET_STATIC {
+            self.wake_dependents(owner)?;
+        }
         let s = self.s.slot(owner)?;
         let (i, g) = Arc::make_mut(&mut self.s.ids).shape.try_alloc()?;
         let id = ShapeId::from_raw(i, g);
         if i as usize >= self.s.shapes.len() {
             self.s.shapes.push(Default::default());
+        }
+        if self.proxies_by_shape.len() <= i as usize {
+            self.proxies_by_shape.resize(i as usize + 1, None);
         }
         let next = self.s.sim(s).head;
         *self.shape_mut(id)? = ShapeSlot3d {
@@ -571,12 +749,12 @@ impl<P: WorldPos3> World3dCore<P> {
             id,
             owner,
             next,
-            proxy: None,
+            cold_proxy: false,
         };
         self.s.sim_mut(s).head = Some(id);
         self.slot_mut(owner.index)?.shape_count += 1;
         if standalone {
-            self.mass(s)?;
+            self.commit_mass(s, mass);
             self.proxy(id, true)?;
         }
         Ok(id)
@@ -584,6 +762,12 @@ impl<P: WorldPos3> World3dCore<P> {
     /// Remove a shape and enqueue its final lifecycle transitions.
     pub fn detach_shape(&mut self, id: ShapeId) -> Res {
         let owner = self.s.shape(id)?.owner;
+        let s = self.s.editable(owner)?;
+        let mass = self.proposed_mass(s, s.body_type(), Some(id), None)?;
+        if s.set_index == SET_STATIC {
+            self.broad.static_wakes.clear();
+        }
+        self.preflight_body(owner)?;
         self.invalidate(owner, Some(id))?;
         let s = self.s.slot(owner)?;
         self.proxy(id, false)?;
@@ -605,17 +789,25 @@ impl<P: WorldPos3> World3dCore<P> {
             .shape
             .free(id.index, id.generation);
         self.slot_mut(owner.index)?.shape_count -= 1;
-        self.mass(s)
+        self.commit_mass(s, mass);
+        Ok(())
     }
     fn edit(&mut self, id: ShapeId, f: impl FnOnce(&mut ShapeDesc3d)) -> Res {
         let sh = self.s.shape(id)?;
         let owner = sh.owner;
         let mut d = sh.data().clone();
         f(&mut d);
-        validate_shape(&mut d, self.s.slot(owner)?.body_type())?;
+        let s = self.s.editable(owner)?;
+        validate_shape(&mut d, s.body_type())?;
+        self.validate_bounds(self.s.sim(s), &d)?;
+        let mass = self.proposed_mass(s, s.body_type(), Some(id), Some(&d))?;
+        if s.set_index == SET_STATIC {
+            self.plan_static_shape(*self.s.sim(s), &d)?;
+        }
+        self.preflight_body(owner)?;
         self.invalidate(owner, Some(id))?;
         self.shape_mut(id)?.desc = Some(d);
-        self.mass(self.s.slot(owner)?)?;
+        self.commit_mass(self.s.slot(owner)?, mass);
         self.proxy(id, true)
     }
     /// Replace geometry while preserving the handle.
@@ -656,6 +848,8 @@ impl<P: WorldPos3> World3dCore<P> {
     }
     /// Retire a body, its joints, and every attached instance.
     pub fn destroy_body(&mut self, id: BodyId) -> Res {
+        self.preflight_body(id)?;
+        self.preflight_swap(self.s.editable(id)?)?;
         self.invalidate(id, None)?;
         while let Some(sh) = self.s.sim(self.s.slot(id)?).head {
             self.detach_shape(sh)?;
@@ -676,18 +870,19 @@ impl<P: WorldPos3> World3dCore<P> {
         Ok(())
     }
     fn migrate(&mut self, id: BodyId, ty: BodyType, enabled: bool) -> Res {
-        let s = self.s.slot(id)?;
-        let mut next = self.s.sim(s).head;
-        while let Some(sh) = next {
-            let sh = self.s.shape(sh)?;
-            if ty == BodyType::Dynamic && sh.data().shape.is_concave() {
-                return Err(PhysicsError::ConcaveDynamicBody);
-            }
-            next = sh.next;
+        let s = self.s.editable(id)?;
+        let b = self.s.sim(s);
+        self.validate_pose(b, b.position, b.rotation)?;
+        let mass = self.proposed_mass(s, ty, None, None)?;
+        if enabled && ty == BodyType::Static {
+            self.plan_static_body(*b)?;
         }
+        self.preflight_body(id)?;
+        self.preflight_swap(s)?;
         self.invalidate(id, None)?;
         let mut s = self.s.slot(id)?;
-        let b = *self.s.sim(s);
+        let mut b = *self.s.sim(s);
+        b.target = None;
         let st = self.s.state(s);
         self.proxies(s, false)?;
         self.take(s)?;
@@ -701,7 +896,10 @@ impl<P: WorldPos3> World3dCore<P> {
         s.set_body_type(ty);
         self.put(s, b, st)?;
         let s = self.s.slot(id)?;
-        self.mass(s)?;
+        self.commit_mass(s, mass);
+        if s.set_index == SET_STATIC {
+            self.commit_wakes()?;
+        }
         self.proxies(s, true)
     }
     /// Change mobility, preserving the enabled flag.
@@ -723,10 +921,19 @@ impl<P: WorldPos3> World3dCore<P> {
     /// Set the six world-space velocity locks.
     pub fn set_body_locked_axes(&mut self, id: BodyId, locks: LockedAxes3d) -> Res {
         check(locks.0 < 64)?;
+        if self.s.editable(id)?.locked_axes() == locks {
+            return Ok(());
+        }
+        if self.limits.is_some() {
+            self.slot_mut(id.index)?;
+        }
         self.wake_body(id)?;
+        self.wake_dependents(id)?;
+        self.reset_links(id);
         self.slot_mut(id.index)?.set_locked_axes(locks);
         let s = self.s.slot(id)?;
         if s.set_index == SET_AWAKE {
+            self.s.sim_mut(s).target = None;
             let v = &mut self.s.sets.awake_set.states[s.local_index as usize];
             v.lin_vel = mask(v.lin_vel, locks.0);
             v.ang_vel = mask(v.ang_vel, locks.0 >> 3);
@@ -737,12 +944,26 @@ impl<P: WorldPos3> World3dCore<P> {
     pub fn set_body_transform(&mut self, id: BodyId, p: P, q: Quat) -> Res {
         finite(valid_pos(p))?;
         let q = rotation(q)?;
+        let old = self.s.editable(id)?;
+        let sim = *self.s.sim(old);
+        self.validate_pose(&sim, p, q)?;
+        if old.set_index == SET_STATIC {
+            self.plan_static_body(BodySim3d {
+                position: p,
+                rotation: q,
+                ..sim
+            })?;
+            self.preflight_body(id)?;
+        }
         self.invalidate(id, None)?;
         let s = self.s.slot(id)?;
         let b = self.s.sim_mut(s);
         b.position = p;
         b.rotation = q;
         b.target = None;
+        if s.set_index == SET_STATIC {
+            self.commit_wakes()?;
+        }
         self.proxies(s, true)
     }
     fn movable(&mut self, id: BodyId) -> Res<BodySlot> {
@@ -795,6 +1016,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 b.rotation
             }
         };
+        finite(valid_pos(p) && p.sub_to_f32(b.position).is_finite())?;
         b.target = Some((p, q));
         Ok(())
     }
@@ -872,6 +1094,8 @@ impl<P: WorldPos3> World3dCore<P> {
         d.validate()?;
         self.s.slot(d.body_a)?;
         self.s.slot(d.body_b)?;
+        self.preflight_wake(d.body_a)?;
+        self.preflight_wake(d.body_b)?;
         self.wake_body(d.body_a)?;
         self.wake_body(d.body_b)?;
         let (i, g) = Arc::make_mut(&mut self.s.ids).joint.try_alloc()?;
@@ -948,6 +1172,7 @@ impl<P: WorldPos3> World3dCore<P> {
     ) -> Res {
         finite(dt.is_finite())?;
         check((1e-8..=1e3).contains(&dt))?;
+        self.preflight_sleep(dt)?;
 
         self.profile.begin();
         self.events.clear_preserving_capacity();
@@ -1009,7 +1234,7 @@ pub struct StepProfile3d {
     last: u64,
     /// Wall time in nanoseconds indexed by [Self::PHASES].
     pub nanos: [u64; 10],
-    /// Fat proxy pairs before narrow phase.
+    /// Tight proxy pairs including the speculative margin before narrow phase.
     pub candidates: usize,
     /// Pairs reaching geometry tests.
     pub tight: usize,
@@ -1098,14 +1323,7 @@ fn validate_shape(d: &mut ShapeDesc3d, ty: BodyType) -> Res {
     )?;
     if ty == BodyType::Dynamic {
         let m = d.shape.compute_mass_properties(d.density);
-        finite(
-            (m.inertia.xx
-                + m.inertia.yy
-                + m.inertia.zz
-                + m.mass
-                + d.local_transform.p.length_squared() * m.mass)
-                .is_finite(),
-        )?;
+        finite(finite_tensor(m.inertia) && m.mass.is_finite() && m.center.is_finite())?;
         check(m.mass > 0.0 && (1.0 / m.mass).is_finite())?;
     }
     Ok(())
@@ -1128,4 +1346,171 @@ fn validate_body<P: WorldPos3>(d: &BodyDesc3d<P>) -> Res<Quat> {
             && d.extra_solver_iterations <= 64,
     )?;
     rotation(d.rotation)
+}
+
+fn finite_tensor(i: SymMat3) -> bool {
+    [i.xx, i.xy, i.xz, i.yy, i.yz, i.zz]
+        .iter()
+        .all(|v| v.is_finite())
+}
+
+fn next_indices(ids: &IdPool) -> impl Iterator<Item = usize> + '_ {
+    let start = if ids.live_count() == ids.high_water_mark() {
+        ids.high_water_mark()
+    } else {
+        0
+    };
+    ids.generations()
+        .iter()
+        .enumerate()
+        .skip(start)
+        .filter_map(|(i, &g)| (g != 0 && g & 1 == 0).then_some(i))
+        .chain(ids.high_water_mark()..)
+}
+fn pooled<'a, T: Clone + Default, const N: usize>(
+    v: &'a mut PagedCowVec<T, N>,
+    i: usize,
+    pool: &mut CowPagePool<T, N>,
+    hard: bool,
+) -> Res<&'a mut T> {
+    if hard {
+        v.try_get_mut_pooled(i, pool)?
+            .ok_or(PhysicsError::CapacityExceeded)
+    } else {
+        v.get_mut_pooled(i, pool).ok_or(BAD)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn equal_time_hits_ignore_opposite_leaf_orders() {
+        let mut w = World3d::try_with_config(Vec3::ZERO, SolverConfig::default()).unwrap();
+        let sphere = ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap()));
+        let mut targets = Vec::new();
+        for i in 0..12 {
+            let p = match i {
+                0 => Vec3::Y * 20.,
+                1 => -Vec3::Y * 20.,
+                _ => Vec3::Y * (i as f32 * 2. - 13.) + Vec3::Z * 5.,
+            };
+            let b = w.create_body(BodyDesc3d::static_at(p)).unwrap();
+            let mut d = sphere.clone();
+            d.restitution = if i == 1 { 1. } else { 0. };
+            let sh = w.attach_shape(b, d).unwrap();
+            targets.push((b, sh));
+        }
+        w.sync_queries().unwrap();
+        for &(b, _) in &targets[..2] {
+            w.set_body_transform(b, Vec3::ZERO, Quat::IDENTITY).unwrap();
+        }
+        let mut d = BodyDesc3d::dynamic_at(-Vec3::X * 2.);
+        d.linear_velocity = Vec3::X * 240.;
+        d.is_bullet = true;
+        let bullet = w.create_body(d).unwrap();
+        w.attach_shape(bullet, sphere).unwrap();
+        w.sync_queries().unwrap();
+        let mut snap = World3dSnapshot::default();
+        w.capture_snapshot(&mut snap);
+        let mut other = World3d::new();
+        other.restore_snapshot(&snap).unwrap();
+        let order = |world: &World3d| {
+            let mut ids = Vec::new();
+            world.inactive.snapshot().query_aabb_with(
+                Aabb3::new(-Vec3::splat(1.), Vec3::splat(1.)),
+                CollisionFilter::ALL,
+                SimdMode::Scalar4,
+                |i| ids.push(i),
+            );
+            ids
+        };
+        assert_eq!(order(&w).len(), 2);
+        assert_ne!(order(&w), order(&other));
+        for world in [&mut w, &mut other] {
+            world.step(1. / 60.).unwrap();
+            assert_eq!(world.events().contacts[0].shape_a, targets[0].1);
+            assert!(abs_f32(world.body_velocity(bullet).unwrap().0.x) < 0.001);
+        }
+        assert_eq!(
+            w.state_digest(DigestMode::ExactInternal).unwrap(),
+            other.state_digest(DigestMode::ExactInternal).unwrap()
+        );
+    }
+    #[test]
+    fn kinematic_half_turn_is_integrated_before_finalize() {
+        let mut w = World3d::try_with_config(
+            Vec3::ZERO,
+            SolverConfig {
+                substeps: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let id = w.create_body(BodyDesc3d::kinematic_at(Vec3::ZERO)).unwrap();
+        let q = Quat::from_axis_angle(Vec3::Z, ::core::f32::consts::PI);
+        w.set_kinematic_target(id, Vec3::ZERO, q).unwrap();
+        w.solve(1. / 60., &InlineScheduler).unwrap();
+        let st = w.s.state(w.s.slot(id).unwrap());
+        assert!(abs_f32(st.delta_rot.dot(q)) > 0.99999);
+        assert!(abs_f32(st.ang_vel.length() / 60. - ::core::f32::consts::PI) < 1e-5);
+    }
+    #[test]
+    fn edits_retire_joint_warm_cache() {
+        let mut w = World3d::new();
+        let a = w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+        let b = w.create_body(BodyDesc3d::default()).unwrap();
+        let sh = w
+            .attach_shape(
+                b,
+                ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(1.).unwrap())),
+            )
+            .unwrap();
+        w.create_joint(JointDesc3d::fixed(a, b, Default::default()))
+            .unwrap();
+        for edit in 0..7 {
+            w.s.links[0].cache = Cache {
+                linear: Vec3::X,
+                angular: Vec3::Y,
+                rows: [1.; 7],
+            };
+            match edit {
+                0 => w.set_body_transform(b, Vec3::Z, Quat::IDENTITY),
+                1 => w.set_shape_density(sh, 2.),
+                2 => w.set_body_locked_axes(b, LockedAxes3d(1)),
+                3 => w.set_body_enabled(b, false),
+                4 => w.set_body_enabled(b, true),
+                5 => w.set_body_type(b, BodyType::Kinematic),
+                _ => w.detach_shape(sh),
+            }
+            .unwrap();
+            let c = w.s.links[0].cache;
+            assert_eq!(
+                (c.linear, c.angular, c.rows),
+                (Vec3::ZERO, Vec3::ZERO, [0.; 7])
+            );
+        }
+    }
+    #[test]
+    fn dynamic_tree_rejected_before_mount() {
+        let mut w = World3d::new();
+        let mut tree = DynamicBvh4_3d::default();
+        tree.insert_proxy(
+            Aabb3::new(-Vec3::X, Vec3::splat(1.)),
+            Vec3::ZERO,
+            CollisionFilter::ALL,
+            1,
+            1,
+        )
+        .unwrap();
+        tree.commit_updates(1.);
+        assert!(
+            w.mount_static_chunk(StaticChunkBvh4_3d {
+                origin: DVec3::ZERO,
+                tree: tree.snapshot()
+            })
+            .is_err()
+        );
+        assert_eq!(w.body_count(), 0);
+    }
 }

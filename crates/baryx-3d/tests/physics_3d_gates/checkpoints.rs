@@ -177,3 +177,44 @@ fn capacity_failures_are_typed() {
     assert_eq!(w.step(DT), Err(PhysicsError::CapacityExceeded));
     assert_eq!(w.step_index(), 0);
 }
+
+#[test]
+fn second_extension_failure_restores_both() {
+    struct Reject(u32, Arc<AtomicU32>);
+    impl WorldExtension for Reject {
+        fn extension_id(&self) -> u32 {
+            self.0
+        }
+        fn capture_tier1(&self, out: &mut Vec<u8>) {
+            out.push(self.1.load(Ordering::Relaxed) as u8);
+        }
+        fn restore_tier1(&mut self, data: &[u8]) -> Result<(), PhysicsError> {
+            self.1.store(data[0] as u32, Ordering::Relaxed);
+            if self.0 == 2 && data[0] == 1 {
+                Err(PhysicsError::InvalidParameter)
+            } else {
+                Ok(())
+            }
+        }
+        fn encode_deterministic(&self, h: &mut CanonicalHasher) {
+            h.push_u32(self.1.load(Ordering::Relaxed));
+        }
+    }
+    let mut w = World3d::new();
+    let a = Arc::new(AtomicU32::new(1));
+    let b = Arc::new(AtomicU32::new(1));
+    for (id, v) in [(1, &a), (2, &b)] {
+        w.register_extension(Box::new(Reject(id, v.clone())))
+            .unwrap();
+    }
+    let mut snap = World3dSnapshot::default();
+    w.capture_snapshot(&mut snap);
+    a.store(2, Ordering::Relaxed);
+    b.store(3, Ordering::Relaxed);
+    let before = digest(&w);
+    assert_eq!(
+        w.restore_snapshot(&snap),
+        Err(PhysicsError::InvalidParameter)
+    );
+    assert_eq!(before, digest(&w));
+}

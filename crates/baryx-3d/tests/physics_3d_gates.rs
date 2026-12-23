@@ -87,3 +87,6 @@ mod replay;
 mod checkpoints;
 #[path = "physics_3d_gates/lifecycle.rs"]
 mod lifecycle;
+
+#[path = "physics_3d_gates/audit.rs"]
+mod audit;
