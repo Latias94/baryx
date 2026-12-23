@@ -7,7 +7,7 @@ use baryx_geom2d::Manifold2d;
 /// Canonical ordered shape-index pair (`shape_a < shape_b`) used for $O(N)$ sorted merge-join
 /// persistence without any hash map.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
-pub struct ContactKey2d {
+pub(crate) struct ContactKey2d {
     /// Smaller shape slot index.
     pub shape_a: u32,
     /// Larger shape slot index.
@@ -34,7 +34,7 @@ impl ContactKey2d {
 
 /// Persistent Tier-1 POD 2D contact entry storing warm-start manifolds and rollback-safe latch.
 #[derive(Copy, Clone, Debug, PartialEq)]
-pub struct ContactRecord2d {
+pub(crate) struct ContactRecord2d {
     /// Canonical pair key (`shape_a.index < shape_b.index`).
     pub key: ContactKey2d,
     /// First shape handle.
@@ -51,13 +51,13 @@ pub struct ContactRecord2d {
     pub friction: f32,
     /// Combined maximum restitution.
     pub restitution: f32,
-    /// Combined geometric-mean rolling resistance.
+    /// Combined maximum rolling resistance.
     pub rolling_resistance: f32,
     /// Combined surface conveyor tangent speed.
     pub tangent_speed: f32,
     /// Whether the narrowphase produced an active manifold (including speculative contacts).
     pub has_manifold: bool,
-    /// Currently physically overlapping/touching (`min_sep <= 0.0` or resolved impulse this step).
+    /// Within the configured slop (`min_sep <= slop` or resolved impulse this step).
     pub touching: bool,
     /// Touched on the previous step (for Begin/End transitions).
     pub was_touching: bool,
@@ -79,7 +79,7 @@ impl ContactRecord2d {
     /// Combines surface friction deterministically via `sqrt(f_a * f_b)` (Box2D standard).
     #[inline(always)]
     pub fn mix_friction(a: f32, b: f32) -> f32 {
-        sqrt_f32(max_f32(a * b, 0.0))
+        sqrt_f32(a) * sqrt_f32(b)
     }
 
     /// Combines surface restitution via `max(r_a, r_b)`.
