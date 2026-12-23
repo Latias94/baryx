@@ -1,0 +1,452 @@
+//! Validated shape descriptors, world bounds and center-of-mass inertia tensors.
+use crate::{ConvexHull3d, TriMesh3d, valid_tf, world};
+use alloc::sync::Arc;
+use baryx_foundation::error::PhysicsError;
+use baryx_foundation::math::Vec3;
+use baryx_foundation::math::{Aabb3, SymMat3, Transform3, max_f32, sqrt_f32};
+use core::f32::consts::PI;
+
+/// Maximum vertex count for fast 8-bit Zero-EPA SIMD SAT hulls (`V/F/E <= 128`, ADR-0006).
+pub const MAX_FAST_HULL_VERTICES: usize = 128;
+
+/// Maximum face count for fast 8-bit Zero-EPA SIMD SAT hulls (`V/F/E <= 128`, ADR-0006).
+pub const MAX_FAST_HULL_FACES: usize = 128;
+
+/// Maximum edge count for fast 8-bit Zero-EPA SIMD SAT hulls (`V/F/E <= 128`, ADR-0006).
+pub const MAX_FAST_HULL_EDGES: usize = 128;
+
+/// Absolute minimum thickness (`2 * linear_slop`, 0.005 m) used for thin-shape validation (ADR-0006).
+pub const MIN_SHAPE_THICKNESS_3D: f32 = 0.005;
+
+/// Dispatch tier for convex polyhedra based on Euler triple limits `(V, F, E) <= 128`.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum HullDispatchTier {
+    /// Eligible for Zero-EPA SIMD SAT with 7-bit mantissa support tags and 8-bit edge indices.
+    FastSimdSat,
+    /// Exceeds any of `(V, F, E) <= 128`; routes to Shrunken-Core GJK + bounded EPA.
+    LargeGjkEpa,
+}
+
+/// Classifies a convex hull's dispatch tier using all three Euler caps (`V`, `F`, `E`).
+#[inline(always)]
+pub const fn classify_hull_tier(vertices: usize, faces: usize, edges: usize) -> HullDispatchTier {
+    if vertices <= MAX_FAST_HULL_VERTICES
+        && faces <= MAX_FAST_HULL_FACES
+        && edges <= MAX_FAST_HULL_EDGES
+    {
+        HullDispatchTier::FastSimdSat
+    } else {
+        HullDispatchTier::LargeGjkEpa
+    }
+}
+
+/// Mass and inertia about the center of mass, in shape-local coordinates.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MassProperties3d {
+    /// Total mass in kilograms.
+    pub mass: f32,
+    /// Reciprocal mass, zero for static geometry.
+    pub inv_mass: f32,
+    /// Central inertia tensor in kg m².
+    pub inertia: SymMat3,
+    /// Inverse central tensor, zero for static geometry.
+    pub inv_inertia: SymMat3,
+    /// Local center of mass.
+    pub center: Vec3,
+}
+fn scaled(t: SymMat3, s: f32) -> SymMat3 {
+    SymMat3 {
+        xx: t.xx * s,
+        yy: t.yy * s,
+        zz: t.zz * s,
+        xy: t.xy * s,
+        xz: t.xz * s,
+        yz: t.yz * s,
+    }
+}
+impl MassProperties3d {
+    pub(crate) fn new(mass: f32, center: Vec3, inertia: SymMat3) -> Self {
+        // Normalize before taking cofactors so small but valid bodies remain invertible.
+        let scale = max_f32(inertia.xx, max_f32(inertia.yy, inertia.zz));
+        if mass <= 0.0
+            || !mass.is_finite()
+            || scale <= 0.0
+            || !scale.is_finite()
+            || !center.is_finite()
+        {
+            return Self::default();
+        }
+        let inv_inertia = scaled(scaled(inertia, 1.0 / scale).inverse_or_zero(), 1.0 / scale);
+        Self {
+            mass,
+            inv_mass: 1.0 / mass,
+            center,
+            inertia,
+            inv_inertia,
+        }
+    }
+}
+fn half_size(x: f32) -> Result<(), PhysicsError> {
+    if !x.is_finite() {
+        Err(PhysicsError::NonFinite)
+    } else if x < MIN_SHAPE_THICKNESS_3D * 0.5 {
+        Err(PhysicsError::DegenerateShape)
+    } else {
+        Ok(())
+    }
+}
+/// Sphere with an optional local offset.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sphere3d {
+    /// Local center.
+    pub center: Vec3,
+    /// Outer radius.
+    pub radius: f32,
+}
+impl Sphere3d {
+    /// Constructs a centered sphere.
+    pub fn try_new(radius: f32) -> Result<Self, PhysicsError> {
+        Self::try_new_at(Vec3::ZERO, radius)
+    }
+    /// Constructs a sphere at a finite local center.
+    pub fn try_new_at(center: Vec3, radius: f32) -> Result<Self, PhysicsError> {
+        let s = Self { center, radius };
+        s.validate()?;
+        Ok(s)
+    }
+    /// Checks the current center and diameter.
+    pub fn validate(&self) -> Result<(), PhysicsError> {
+        if !self.center.is_finite() {
+            return Err(PhysicsError::NonFinite);
+        }
+        half_size(self.radius)
+    }
+}
+/// Validated 3D box half-extents checked by absolute thickness rather than aspect ratio.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct Box3d {
+    /// Half-extents along local `+X`, `+Y`, and `+Z`.
+    pub half_extents: Vec3,
+}
+
+impl Box3d {
+    /// Constructs a validated 3D box checking finite coordinates and [`MIN_SHAPE_THICKNESS_3D`].
+    pub fn try_new(half_extents: Vec3) -> Result<Self, PhysicsError> {
+        let b = Self { half_extents };
+        b.validate()?;
+        Ok(b)
+    }
+    /// Rechecks all three full widths, independent of aspect ratio.
+    pub fn validate(&self) -> Result<(), PhysicsError> {
+        let h = self.half_extents;
+        if !h.is_finite() {
+            return Err(PhysicsError::NonFinite);
+        }
+        half_size(h.x)?;
+        half_size(h.y)?;
+        half_size(h.z)
+    }
+}
+/// Minkowski sum of a line segment and a ball.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Capsule3d {
+    /// First cap center.
+    pub a: Vec3,
+    /// Second cap center.
+    pub b: Vec3,
+    /// Radius of both caps and the barrel.
+    pub radius: f32,
+}
+impl Capsule3d {
+    /// Builds a capsule along local Y. A zero half-height gives a sphere.
+    pub fn try_vertical(half_height: f32, radius: f32) -> Result<Self, PhysicsError> {
+        if !half_height.is_finite() || !radius.is_finite() {
+            return Err(PhysicsError::NonFinite);
+        }
+        if half_height < 0.0 {
+            return Err(PhysicsError::DegenerateShape);
+        }
+        Self::try_from_segment(-Vec3::Y * half_height, Vec3::Y * half_height, radius)
+    }
+    /// Builds a capsule between local endpoints.
+    pub fn try_from_segment(a: Vec3, b: Vec3, radius: f32) -> Result<Self, PhysicsError> {
+        let c = Self { a, b, radius };
+        c.validate()?;
+        Ok(c)
+    }
+    /// Rechecks both endpoints and diameter.
+    pub fn validate(&self) -> Result<(), PhysicsError> {
+        if !(self.b - self.a).is_finite() {
+            return Err(PhysicsError::NonFinite);
+        }
+        half_size(self.radius)
+    }
+}
+/// Centered right circular cylinder along local Y.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Cylinder3d {
+    /// Distance from the center to either planar cap.
+    pub half_height: f32,
+    /// Barrel radius.
+    pub radius: f32,
+}
+impl Cylinder3d {
+    /// Checks the full height and diameter against the absolute minimum.
+    pub fn try_new(half_height: f32, radius: f32) -> Result<Self, PhysicsError> {
+        let c = Self {
+            half_height,
+            radius,
+        };
+        c.validate()?;
+        Ok(c)
+    }
+    /// Rechecks both dimensions.
+    pub fn validate(&self) -> Result<(), PhysicsError> {
+        if !self.radius.is_finite() {
+            return Err(PhysicsError::NonFinite);
+        }
+        half_size(self.half_height)?;
+        half_size(self.radius)
+    }
+}
+/// User-defined convex core for support-mapped queries.
+pub trait CustomConvexShape3d: Send + Sync {
+    /// Extreme point on the local core in the given direction.
+    fn support(&self, dir: Vec3) -> Vec3;
+    /// Nonnegative spherical margin around the core.
+    fn radius(&self) -> f32;
+    /// World bounds including the spherical margin.
+    fn compute_aabb(&self, tf: Transform3) -> Aabb3;
+}
+/// Built-in 3D geometry. Cooked geometry is immutable and shared.
+#[derive(Clone, Debug)]
+pub enum Shape3d {
+    /// Ball.
+    Sphere(Sphere3d),
+    /// Oriented box.
+    Box(Box3d),
+    /// Swept ball.
+    Capsule(Capsule3d),
+    /// Right circular cylinder.
+    Cylinder(Cylinder3d),
+    /// Closed convex polyhedron.
+    ConvexHull(Arc<ConvexHull3d>),
+    /// Static triangle surface.
+    TriMesh(Arc<TriMesh3d>),
+}
+impl Shape3d {
+    /// Revalidates mutable descriptors. Cooked shapes are valid by construction.
+    pub fn validate(&self) -> Result<(), PhysicsError> {
+        match self {
+            Self::Sphere(s) => s.validate(),
+            Self::Box(s) => s.validate(),
+            Self::Cylinder(s) => s.validate(),
+            Self::Capsule(s) => s.validate(),
+            Self::ConvexHull(_) | Self::TriMesh(_) => Ok(()),
+        }
+    }
+    /// Whether the geometry requires static mesh traversal.
+    pub fn is_concave(&self) -> bool {
+        matches!(self, Self::TriMesh(_))
+    }
+    /// Conservative world bounds including the collision margin. Invalid input yields empty bounds.
+    pub fn compute_aabb(&self, tf: Transform3) -> Aabb3 {
+        if self.validate().is_err() || !valid_tf(tf) {
+            return Aabb3::EMPTY;
+        }
+        let around = |p: Vec3, e: Vec3| Aabb3::new(p - e, p + e);
+        let ext = |h: Vec3| {
+            tf.q.rotate(Vec3::X).abs() * h.x
+                + tf.q.rotate(Vec3::Y).abs() * h.y
+                + tf.q.rotate(Vec3::Z).abs() * h.z
+        };
+        match self {
+            Self::Sphere(s) => around(world(tf, s.center), Vec3::splat(s.radius)),
+            Self::Box(b) => around(tf.p, ext(b.half_extents)),
+            Self::Capsule(c) => {
+                let a = world(tf, c.a);
+                let b = world(tf, c.b);
+                let r = Vec3::splat(c.radius);
+                Aabb3::new(a.min(b) - r, a.max(b) + r)
+            }
+            Self::Cylinder(c) => {
+                let y = tf.q.rotate(Vec3::Y).abs();
+                let e =
+                    |a: f32, b: f32, d: f32| c.half_height * a + c.radius * sqrt_f32(b * b + d * d);
+                around(
+                    tf.p,
+                    Vec3::new(e(y.x, y.y, y.z), e(y.y, y.x, y.z), e(y.z, y.x, y.y)),
+                )
+            }
+            Self::ConvexHull(h) => {
+                let mut bounds = Aabb3::EMPTY;
+                for &v in h.vertices() {
+                    bounds = bounds.union(around(world(tf, v), Vec3::splat(h.radius())))
+                }
+                bounds
+            }
+            Self::TriMesh(m) => {
+                let b = m.bvh().root_bounds();
+                around(world(tf, b.center()), ext((b.max - b.min) * 0.5))
+            }
+        }
+    }
+    /// Integrates uniform density over the solid core. Meshes and invalid densities return zero.
+    pub fn compute_mass_properties(&self, density: f32) -> MassProperties3d {
+        if density <= 0.0 || !density.is_finite() || self.validate().is_err() {
+            return MassProperties3d::default();
+        }
+        match self {
+            Self::Sphere(s) => {
+                let r = s.radius;
+                let m = density * (4.0 / 3.0) * PI * r * r * r;
+                MassProperties3d::new(
+                    m,
+                    s.center,
+                    SymMat3::from_diagonal(Vec3::splat(0.4 * m * r * r)),
+                )
+            }
+            Self::Box(b) => {
+                let h = b.half_extents;
+                let m = 8.0 * density * h.x * h.y * h.z;
+                let (x, y, z) = (h.x * h.x, h.y * h.y, h.z * h.z);
+                MassProperties3d::new(
+                    m,
+                    Vec3::ZERO,
+                    SymMat3::from_diagonal(Vec3::new(y + z, x + z, x + y) * (m / 3.0)),
+                )
+            }
+            Self::Cylinder(c) => axial_mass(
+                Vec3::ZERO,
+                Vec3::Y,
+                2.0 * c.half_height,
+                c.radius,
+                density,
+                false,
+            ),
+            Self::Capsule(c) => axial_mass(
+                c.a + (c.b - c.a) * 0.5,
+                (c.b - c.a).normalize_or_zero(),
+                (c.b - c.a).length(),
+                c.radius,
+                density,
+                true,
+            ),
+            Self::ConvexHull(h) => {
+                let u = h.unit_mass();
+                MassProperties3d::new(u.mass * density, u.center, scaled(u.inertia, density))
+            }
+            Self::TriMesh(_) => MassProperties3d::default(),
+        }
+    }
+}
+fn axial_mass(
+    center: Vec3,
+    u: Vec3,
+    h: f32,
+    r: f32,
+    density: f32,
+    rounded: bool,
+) -> MassProperties3d {
+    let area = PI * r * r * density;
+    let barrel = area * h;
+    let caps = if rounded { area * (4.0 / 3.0) * r } else { 0.0 };
+    let axial = (barrel * 0.5 + caps * 0.4) * r * r;
+    // Each hemisphere's center lies 3r/8 beyond the end of the barrel.
+    let transverse = barrel * (r * r * 0.25 + h * h / 12.0)
+        + caps * (0.4 * r * r + 0.25 * h * h + 0.375 * h * r);
+    // Avoid subtracting two large transverse moments on a long, thin rod.
+    let diag = |t: f32| {
+        let w = t * t;
+        transverse * (1.0 - w) + axial * w
+    };
+    let d = axial - transverse;
+    MassProperties3d::new(
+        barrel + caps,
+        center,
+        SymMat3 {
+            xx: diag(u.x),
+            yy: diag(u.y),
+            zz: diag(u.z),
+            xy: d * u.x * u.y,
+            xz: d * u.x * u.z,
+            yz: d * u.y * u.z,
+        },
+    )
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use baryx_foundation::math::{Quat, abs_f32};
+    #[test]
+    fn mutation_is_revalidated_at_public_boundaries() {
+        let mut s = Sphere3d::try_new(1.0).unwrap();
+        s.center.y = f32::NAN;
+        let mut c = Capsule3d::try_vertical(1.0, 0.25).unwrap();
+        c.b.x = f32::INFINITY;
+        let mut y = Cylinder3d::try_new(0.4, 1.0).unwrap();
+        y.half_height = 0.001;
+        let mut b = Box3d::try_new(Vec3::splat(1.0)).unwrap();
+        b.half_extents.z = -1.0;
+        for shape in [
+            Shape3d::Sphere(s),
+            Shape3d::Capsule(c),
+            Shape3d::Cylinder(y),
+            Shape3d::Box(b),
+        ] {
+            assert!(shape.validate().is_err());
+            assert_eq!(
+                shape.compute_mass_properties(1.0),
+                MassProperties3d::default()
+            );
+            assert_eq!(shape.compute_aabb(Transform3::default()), Aabb3::EMPTY);
+            assert_eq!(
+                crate::collide_shapes_3d(
+                    &shape,
+                    Transform3::default(),
+                    &shape,
+                    Transform3::default(),
+                    0.01,
+                    baryx_foundation::simd::SimdMode::Auto
+                )
+                .point_count,
+                0
+            )
+        }
+        assert!(Capsule3d::try_vertical(-0.1, 1.0).is_err());
+        assert!(Sphere3d::try_new(0.001).is_err());
+        assert!(Cylinder3d::try_new(1.0, f32::NAN).is_err());
+    }
+    #[test]
+    fn oblique_capsule_tensor_and_zero_length_limit() {
+        let u = Vec3::new(0.6, 0.8, 0.0);
+        let v = Vec3::new(-0.8, 0.6, 0.0);
+        let c = Shape3d::Capsule(Capsule3d::try_from_segment(-u, u, 1.0).unwrap());
+        let p = c.compute_mass_properties(1.0);
+        let axial = PI * (1.0 + 8.0 / 15.0);
+        let transverse = PI * (7.0 / 6.0 + 4.0 / 3.0 * (0.4 + 1.0 + 0.75));
+        assert!((p.inertia.mul_vec3(u) - u * axial).length() < 1.0e-5);
+        assert!((p.inertia.mul_vec3(v) - v * transverse).length() < 1.0e-5);
+        assert!((p.inv_inertia.mul_vec3(p.inertia.mul_vec3(u)) - u).length() < 1.0e-5);
+        let ball = Shape3d::Sphere(Sphere3d::try_new(0.0025).unwrap()).compute_mass_properties(1.0);
+        let short = Shape3d::Capsule(Capsule3d::try_vertical(0.0, 0.0025).unwrap())
+            .compute_mass_properties(1.0);
+        assert!(abs_f32(short.mass / ball.mass - 1.0) < 1.0e-6);
+        assert!(abs_f32(ball.inv_inertia.xx * short.inertia.xx - 1.0) < 1.0e-6);
+    }
+    #[test]
+    fn cylinder_bounds_and_inertia() {
+        let s = Shape3d::Cylinder(Cylinder3d::try_new(2.0, 1.0).unwrap());
+        let p = s.compute_mass_properties(2.0);
+        assert_eq!(p.mass, 8.0 * PI);
+        assert_eq!(p.inertia.yy, p.mass * 0.5);
+        assert!(abs_f32(p.inertia.xx / p.mass - 19.0 / 12.0) < 1.0e-6);
+        let tf = Transform3 {
+            p: Vec3::Z,
+            q: Quat::from_axis_angle(Vec3::Z, core::f32::consts::FRAC_PI_2),
+        };
+        let a = s.compute_aabb(tf);
+        assert!((a.max - Vec3::new(2.0, 1.0, 2.0)).length() < 1.0e-5);
+        assert!((a.min - Vec3::new(-2.0, -1.0, 0.0)).length() < 1.0e-5)
+    }
+}

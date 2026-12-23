@@ -1,0 +1,1491 @@
+//! Analytic primitive contacts, polyhedral SAT, clipping and active-edge mesh traversal.
+use crate::{
+    Box3d, ConvexHull3d, ConvexSupport3d, HullDispatchTier, Shape3d, TriMesh3d,
+    gjk::{collide_convex_gjk_epa, convex},
+    hull::{BOX_FACES, box_vertex},
+    local, perpendicular, unit_or, valid_tf, world,
+};
+use alloc::vec::Vec;
+use baryx_foundation::{
+    bvh::CollisionFilter,
+    math::{Aabb3, Transform3, Vec3, abs_f32, clamp_f32, max_f32, min_f32},
+    simd::{Simd, SimdDispatch, SimdLevel, SimdMode, dispatch_simd},
+};
+
+/// Persistent key identifying the features responsible for a contact.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FeatureId3d(pub u32);
+impl FeatureId3d {
+    /// Packs a contact class, two feature indices and the reference-shape flip bit.
+    pub const fn new(kind: u8, a: u8, b: u8, flip: bool) -> Self {
+        Self(((flip as u32) << 31) | ((kind as u32) << 16) | ((a as u32) << 8) | b as u32)
+    }
+}
+/// One contact with a surface witness on each body.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ManifoldPoint3d {
+    /// Surface witness in A's frame.
+    pub local_anchor_a: Vec3,
+    /// Surface witness in B's frame.
+    pub local_anchor_b: Vec3,
+    /// World midpoint of the witnesses.
+    pub point: Vec3,
+    /// Signed gap along the manifold normal. Penetration is negative.
+    pub separation: f32,
+    /// Accumulated normal impulse.
+    pub normal_impulse: f32,
+    /// Stable topological key.
+    pub feature_id: FeatureId3d,
+}
+/// A contact patch with up to four surface pairs.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Manifold3d {
+    /// World unit normal from A toward B.
+    pub normal: Vec3,
+    /// Active prefix length.
+    pub point_count: u8,
+    /// Fixed-capacity contact storage.
+    pub points: [ManifoldPoint3d; 4],
+    /// World-space tangential impulse.
+    pub friction_impulse: Vec3,
+    /// Accumulated twist impulse.
+    pub twist_impulse: f32,
+    /// World-space rolling resistance impulse.
+    pub rolling_impulse: Vec3,
+}
+impl Manifold3d {
+    /// Active points, clamped even if the count was externally modified.
+    pub fn points(&self) -> &[ManifoldPoint3d] {
+        &self.points[..usize::from(self.point_count).min(4)]
+    }
+    /// Mutable active points with the same defensive bound.
+    pub fn points_mut(&mut self) -> &mut [ManifoldPoint3d] {
+        &mut self.points[..usize::from(self.point_count).min(4)]
+    }
+    /// Restores patch impulses and transfers normal impulses by feature, independent of order.
+    pub fn match_warm_start(&mut self, prev: &Self) {
+        let active = self.point_count != 0 && prev.point_count != 0;
+        self.friction_impulse = if active {
+            prev.friction_impulse
+        } else {
+            Vec3::ZERO
+        };
+        self.twist_impulse = if active { prev.twist_impulse } else { 0.0 };
+        self.rolling_impulse = if active {
+            prev.rolling_impulse
+        } else {
+            Vec3::ZERO
+        };
+        for p in self.points_mut() {
+            p.normal_impulse = prev
+                .points()
+                .iter()
+                .find(|old| old.feature_id == p.feature_id)
+                .map_or(0.0, |old| old.normal_impulse)
+        }
+    }
+    /// Exchanges shape order and reverses all oriented patch quantities.
+    pub fn flip(mut self) -> Self {
+        self.normal = (-self.normal).flush_subnormal();
+        self.friction_impulse = -self.friction_impulse;
+        self.twist_impulse = -self.twist_impulse;
+        self.rolling_impulse = -self.rolling_impulse;
+        for p in self.points_mut() {
+            core::mem::swap(&mut p.local_anchor_a, &mut p.local_anchor_b);
+            p.feature_id.0 ^= 1 << 31
+        }
+        self
+    }
+    fn with_normal(n: Vec3) -> Self {
+        Self {
+            normal: n.flush_subnormal(),
+            ..Self::default()
+        }
+    }
+    pub(crate) fn add(
+        &mut self,
+        ta: Transform3,
+        tb: Transform3,
+        a: Vec3,
+        b: Vec3,
+        id: FeatureId3d,
+        limit: f32,
+    ) {
+        let separation = (b - a).dot(self.normal);
+        if separation > limit || !separation.is_finite() || !a.is_finite() || !b.is_finite() {
+            return;
+        }
+        self.insert(ManifoldPoint3d {
+            local_anchor_a: local(ta, a),
+            local_anchor_b: local(tb, b),
+            point: a + (b - a) * 0.5,
+            separation: separation + 0.0,
+            normal_impulse: 0.0,
+            feature_id: id,
+        })
+    }
+    fn insert(&mut self, p: ManifoldPoint3d) {
+        for old in self.points_mut() {
+            if (p.point - old.point).length_squared() < 1.0e-12 {
+                if p.separation < old.separation {
+                    *old = p
+                }
+                return;
+            }
+        }
+        if self.point_count < 4 {
+            self.points[self.point_count as usize] = p;
+            self.point_count += 1;
+            return;
+        }
+        // For each possible omission score the largest projected diagonal cross product.
+        // The deepest sample is mandatory even when it lies inside the other four.
+        let deepest = self
+            .points
+            .iter()
+            .fold(f32::MAX, |d, q| min_f32(d, q.separation));
+        let mut score = if p.separation >= deepest {
+            area(&self.points, self.normal)
+        } else {
+            -1.0
+        };
+        let mut choice = None;
+        for i in 0..4 {
+            if self.points[i].separation == deepest
+                && p.separation > deepest
+                && self
+                    .points
+                    .iter()
+                    .filter(|v| v.separation == deepest)
+                    .count()
+                    == 1
+            {
+                continue;
+            }
+            let mut quad = self.points;
+            quad[i] = p;
+            let a = area(&quad, self.normal);
+            if a > score {
+                score = a;
+                choice = Some(i)
+            }
+        }
+        if let Some(i) = choice {
+            self.points[i] = p
+        }
+    }
+    fn depth(&self) -> f32 {
+        self.points()
+            .iter()
+            .fold(f32::MAX, |d, p| min_f32(d, p.separation))
+    }
+}
+fn area(q: &[ManifoldPoint3d; 4], n: Vec3) -> f32 {
+    let [a, b, c, d] = q.map(|p| p.point);
+    let score = |x: Vec3, y: Vec3| abs_f32(x.cross(y).dot(n));
+    max_f32(
+        score(a - b, c - d),
+        max_f32(score(a - c, b - d), score(a - d, b - c)),
+    )
+}
+
+pub(crate) fn segment_point(a: Vec3, b: Vec3, p: Vec3) -> Vec3 {
+    let u = b - a;
+    let d = u.length_squared();
+    if d <= 1.0e-20 {
+        a
+    } else {
+        a + u * clamp_f32((p - a).dot(u) / d, 0.0, 1.0)
+    }
+}
+fn closest_segments([a, b]: [Vec3; 2], [c, d]: [Vec3; 2]) -> (Vec3, Vec3) {
+    let u = b - a;
+    let v = d - c;
+    let n = u.cross(v);
+    let det = n.length_squared();
+    if det > 1.0e-12 * u.length_squared() * v.length_squared() {
+        let s = (c - a).cross(v).dot(n) / det;
+        let t = (c - a).cross(u).dot(n) / det;
+        if (0.0..=1.0).contains(&s) && (0.0..=1.0).contains(&t) {
+            return (a + u * s, c + v * t);
+        }
+    }
+    let mut best = (a, segment_point(c, d, a));
+    for (x, y) in [
+        (b, segment_point(c, d, b)),
+        (segment_point(a, b, c), c),
+        (segment_point(a, b, d), d),
+    ] {
+        if (x - y).length_squared() < (best.0 - best.1).length_squared() {
+            best = (x, y)
+        }
+    }
+    best
+}
+#[derive(Clone, Copy)]
+struct Sweep {
+    line: [Vec3; 2],
+    r: f32,
+    tf: Transform3,
+}
+impl Sweep {
+    fn new(s: &Shape3d, tf: Transform3) -> Option<Self> {
+        let (line, r) = match s {
+            Shape3d::Sphere(x) => ([x.center; 2], x.radius),
+            Shape3d::Capsule(x) => ([x.a, x.b], x.radius),
+            _ => return None,
+        };
+        Some(Self {
+            line: line.map(|v| world(tf, v)),
+            r,
+            tf,
+        })
+    }
+}
+fn sweeps(a: Sweep, b: Sweep, limit: f32) -> Manifold3d {
+    let (x, y) = closest_segments(a.line, b.line);
+    let [p, q] = a.line;
+    let [r, s] = b.line;
+    let u = q - p;
+    let v = s - r;
+    let n = unit_or(
+        y - x,
+        unit_or(
+            u.cross(v),
+            perpendicular(if u != Vec3::ZERO { u } else { v }),
+        ),
+    );
+    let mut m = Manifold3d::with_normal(n);
+    if u.length_squared() > 0.0
+        && v.length_squared() > 0.0
+        && u.cross(v).length_squared() <= 1.0e-8 * u.length_squared() * v.length_squared()
+    {
+        let axis = u.normalize_or_zero();
+        let t = axis.dot(r - p);
+        let w = axis.dot(s - p);
+        let lo = max_f32(0.0, min_f32(t, w));
+        let hi = min_f32(u.length(), max_f32(t, w));
+        if hi > lo + 1.0e-6 {
+            for (i, h) in [lo, hi].into_iter().enumerate() {
+                let z = p + axis * h;
+                m.add(
+                    a.tf,
+                    b.tf,
+                    z + n * a.r,
+                    segment_point(r, s, z) - n * b.r,
+                    FeatureId3d::new(1, i as u8, 0, false),
+                    limit,
+                )
+            }
+            return m;
+        }
+    }
+    m.add(
+        a.tf,
+        b.tf,
+        x + n * a.r,
+        y - n * b.r,
+        FeatureId3d::new(1, 0, 0, false),
+        limit,
+    );
+    m
+}
+
+#[derive(Clone, Copy)]
+enum Core<'a> {
+    Box(Box3d),
+    Hull(&'a ConvexHull3d),
+    Triangle([Vec3; 3], Vec3),
+}
+#[derive(Clone, Copy)]
+struct Poly<'a> {
+    core: Core<'a>,
+    tf: Transform3,
+    mode: SimdMode,
+}
+const AXES: [Vec3; 3] = [Vec3::X, Vec3::Y, Vec3::Z];
+#[derive(Clone, Copy, Default)]
+struct Edge {
+    line: [Vec3; 2],
+    normals: [Vec3; 2],
+    id: usize,
+}
+impl<'a> Poly<'a> {
+    fn new(s: &'a Shape3d, tf: Transform3, mode: SimdMode) -> Option<Self> {
+        let core = match s {
+            Shape3d::Box(b) => Core::Box(*b),
+            Shape3d::ConvexHull(h) if h.tier() == HullDispatchTier::FastSimdSat => Core::Hull(h),
+            _ => return None,
+        };
+        Some(Self { core, tf, mode })
+    }
+    fn margin(self) -> f32 {
+        if let Core::Hull(h) = self.core {
+            h.radius()
+        } else {
+            0.0
+        }
+    }
+    fn ball(self) -> (Vec3, f32) {
+        match self.core {
+            Core::Box(b) => {
+                let h = b.half_extents;
+                (self.tf.p, min_f32(h.x, min_f32(h.y, h.z)))
+            }
+            Core::Hull(h) => (world(self.tf, h.centroid()), h.inscribed_radius()),
+            Core::Triangle(v, _) => (world(self.tf, v[0]), 0.0),
+        }
+    }
+    fn support(self, n: Vec3) -> Vec3 {
+        let d = self.tf.q.inv_rotate(n);
+        world(
+            self.tf,
+            match self.core {
+                Core::Box(b) => b.support(d),
+                Core::Hull(h) => h.support_vertex_simd(d, self.mode).1,
+                Core::Triangle(v, _) => v.support(d),
+            },
+        )
+    }
+    fn face_count(self) -> usize {
+        match self.core {
+            Core::Box(_) => 6,
+            Core::Hull(h) => h.faces().len(),
+            Core::Triangle(..) => 2,
+        }
+    }
+    fn normal(self, i: usize) -> Vec3 {
+        self.tf.q.rotate(match self.core {
+            Core::Box(_) => AXES[i / 2] * if i.is_multiple_of(2) { -1.0 } else { 1.0 },
+            Core::Hull(h) => h.planes()[i].normal,
+            Core::Triangle(_, n) => {
+                if i == 0 {
+                    n
+                } else {
+                    -n
+                }
+            }
+        })
+    }
+    fn sides(self, i: usize) -> usize {
+        match self.core {
+            Core::Box(_) => 4,
+            Core::Hull(h) => h.faces()[i].edge_count as usize,
+            Core::Triangle(..) => 3,
+        }
+    }
+    fn vertex(self, i: usize, j: usize) -> Vec3 {
+        world(
+            self.tf,
+            match self.core {
+                Core::Box(b) => box_vertex(b.half_extents, BOX_FACES[i][j]),
+                Core::Hull(h) => {
+                    let e = h.half_edges()[h.faces()[i].first_edge as usize + j];
+                    h.vertices()[e.origin as usize]
+                }
+                Core::Triangle(v, _) => v[if i == 0 { j } else { 2 - j }],
+            },
+        )
+    }
+    fn edge_count(self) -> usize {
+        match self.core {
+            Core::Box(_) => 12,
+            Core::Hull(h) => h.half_edges().len(),
+            Core::Triangle(..) => 3,
+        }
+    }
+    fn edge(self, i: usize) -> Option<Edge> {
+        let (line, normals) = match self.core {
+            Core::Box(b) => {
+                let axis = i / 4;
+                let j = (axis + 1) % 3;
+                let k = (axis + 2) % 3;
+                let bits = ((i & 1) << j) | (((i >> 1) & 1) << k);
+                (
+                    [
+                        box_vertex(b.half_extents, bits),
+                        box_vertex(b.half_extents, bits | (1 << axis)),
+                    ],
+                    [
+                        self.normal(2 * j + (i & 1)),
+                        self.normal(2 * k + ((i >> 1) & 1)),
+                    ],
+                )
+            }
+            Core::Hull(h) => {
+                let e = h.half_edges()[i];
+                if i > e.twin as usize {
+                    return None;
+                }
+                let twin = h.half_edges()[e.twin as usize];
+                (
+                    [
+                        h.vertices()[e.origin as usize],
+                        h.vertices()[twin.origin as usize],
+                    ],
+                    [
+                        self.normal(e.face as usize),
+                        self.normal(twin.face as usize),
+                    ],
+                )
+            }
+            Core::Triangle(v, _) => {
+                let n = self.normal(0);
+                ([v[i], v[(i + 1) % 3]], [n, -n])
+            }
+        };
+        Some(Edge {
+            line: line.map(|p| world(self.tf, p)),
+            normals,
+            id: i,
+        })
+    }
+    fn edges(self) -> impl Iterator<Item = Edge> + 'a {
+        (0..self.edge_count()).filter_map(move |i| self.edge(i))
+    }
+}
+impl ConvexSupport3d for [Vec3; 3] {
+    fn support(&self, d: Vec3) -> Vec3 {
+        let mut p = self[0];
+        for &q in &self[1..] {
+            if q.dot(d) > p.dot(d) {
+                p = q
+            }
+        }
+        p
+    }
+}
+#[derive(Clone, Copy)]
+struct FaceAxis {
+    index: usize,
+    n: Vec3,
+    gap: f32,
+}
+fn face_axis(a: Poly<'_>, b: Poly<'_>, limit: f32) -> Option<FaceAxis> {
+    let mut best = FaceAxis {
+        index: 0,
+        n: Vec3::ZERO,
+        gap: f32::NEG_INFINITY,
+    };
+    let (center, r) = b.ball();
+    for i in 0..a.face_count() {
+        let n = a.normal(i);
+        let p = a.vertex(i, 0);
+        if (center - p).dot(n) - r < best.gap - 1.0e-6 {
+            continue;
+        }
+        let gap = (b.support(-n) - p).dot(n);
+        if gap > limit {
+            return None;
+        }
+        if gap > best.gap {
+            best = FaceAxis { index: i, n, gap }
+        }
+    }
+    Some(best)
+}
+#[derive(Clone, Copy, Default)]
+struct Clip {
+    p: Vec3,
+    key: u8,
+    side: u8,
+}
+fn clip_faces(a: Poly<'_>, b: Poly<'_>, face: FaceAxis, limit: f32) -> Manifold3d {
+    let FaceAxis { index, n, .. } = face;
+    let mut incident = 0;
+    for j in 1..b.face_count() {
+        if b.normal(j).dot(n) < b.normal(incident).dot(n) {
+            incident = j
+        }
+    }
+    // Convex polygon intersection has at most the sum of the two vertex counts.
+    let mut buffers = [[Clip::default(); 256]; 2];
+    let mut count = b.sides(incident);
+    for (j, c) in buffers[0][..count].iter_mut().enumerate() {
+        *c = Clip {
+            p: b.vertex(incident, j),
+            key: j as u8,
+            side: 255,
+        }
+    }
+    let mut src = 0;
+    let sides = a.sides(index);
+    for i in 0..sides {
+        if count == 0 {
+            break;
+        }
+        let p = a.vertex(index, i);
+        let side = (a.vertex(index, (i + 1) % sides) - p)
+            .cross(n)
+            .normalize_or_zero();
+        let mut prev = buffers[src][count - 1];
+        let mut x = side.dot(prev.p - p);
+        let mut len = 0;
+        for j in 0..count {
+            let cur = buffers[src][j];
+            let y = side.dot(cur.p - p);
+            if (x < 0.0 && y > 0.0 || x > 0.0 && y < 0.0) && len < 256 {
+                buffers[1 - src][len] = Clip {
+                    p: prev.p + (cur.p - prev.p) * (x / (x - y)),
+                    key: cur.key,
+                    side: i as u8,
+                };
+                len += 1
+            }
+            if y <= 0.0 && len < 256 {
+                buffers[1 - src][len] = cur;
+                len += 1
+            }
+            prev = cur;
+            x = y;
+        }
+        src = 1 - src;
+        count = len
+    }
+    let mut m = Manifold3d::with_normal(n);
+    let origin = a.vertex(index, 0);
+    let mut valid = 0;
+    let mut deepest = 0;
+    let mut min_gap = f32::MAX;
+    for i in 0..count {
+        let c = buffers[src][i];
+        let gap = n.dot(c.p - origin);
+        if gap <= limit + a.margin() + b.margin() {
+            buffers[src][valid] = c;
+            if gap < min_gap {
+                deepest = valid;
+                min_gap = gap
+            }
+            valid += 1;
+        }
+    }
+    let polygon = &mut buffers[src][..valid];
+    if valid > 4 {
+        polygon.rotate_left(deepest);
+        // For a fixed diagonal, the two maximum-area triangles are independent.
+        // Polygon order partitions the candidates into its two open half-planes.
+        let mut best = -1.0;
+        let mut quad = [Clip::default(); 4];
+        for k in 2..valid - 1 {
+            let side = n.cross(polygon[k].p - polygon[0].p);
+            let farthest = |arc: &[Clip]| {
+                let mut pick = arc[0];
+                let mut height = -1.0;
+                for &c in arc {
+                    let h = abs_f32(side.dot(c.p - polygon[0].p));
+                    if h > height {
+                        height = h;
+                        pick = c
+                    }
+                }
+                (pick, height)
+            };
+            let (x, hx) = farthest(&polygon[1..k]);
+            let (y, hy) = farthest(&polygon[k + 1..]);
+            if hx + hy > best {
+                best = hx + hy;
+                quad = [polygon[0], x, polygon[k], y]
+            }
+        }
+        polygon[..4].copy_from_slice(&quad);
+    }
+    for c in &polygon[..valid.min(4)] {
+        let gap = n.dot(c.p - origin);
+        let mut id = FeatureId3d::new(1, c.side, c.key, false);
+        id.0 |= (index as u32) << 24;
+        id.0 |= (incident as u32) << 17;
+        m.add(
+            a.tf,
+            b.tf,
+            c.p + n * (a.margin() - gap),
+            c.p - n * b.margin(),
+            id,
+            limit,
+        )
+    }
+    m
+}
+// A direction belongs to an edge's Gauss arc exactly when it lies between its
+// two outward normals in the plane perpendicular to the edge.
+fn on_arc(e: Edge, n: Vec3) -> bool {
+    let [u, v] = e.normals;
+    if u == -v {
+        return (e.line[1] - e.line[0]).cross(u).dot(n) > 0.0;
+    }
+    let axis = u.cross(v);
+    u.cross(n).dot(axis) > 0.0 && n.cross(v).dot(axis) > 0.0
+}
+#[derive(Clone, Copy)]
+struct EdgeAxis {
+    gap: f32,
+    n: Vec3,
+    a: Edge,
+    b: Edge,
+}
+fn box_edge(p: Poly<'_>, axis: usize, n: Vec3) -> Option<Edge> {
+    let d = p.tf.q.inv_rotate(n);
+    let c = [d.x, d.y, d.z];
+    p.edge(
+        4 * axis + usize::from(c[(axis + 1) % 3] > 0.0) + 2 * usize::from(c[(axis + 2) % 3] > 0.0),
+    )
+}
+fn edge_axis(a: Poly<'_>, b: Poly<'_>, threshold: f32) -> Option<EdgeAxis> {
+    let mut best = None;
+    let mut highest = threshold;
+    let mut consider = |ea: Edge, eb: Edge, n: Vec3| {
+        let gap = (eb.line[0] - ea.line[0]).dot(n);
+        if gap > highest {
+            highest = gap;
+            best = Some(EdgeAxis {
+                gap,
+                n,
+                a: ea,
+                b: eb,
+            })
+        }
+    };
+    if let (Core::Box(_), Core::Box(_)) = (a.core, b.core) {
+        // Six face directions and these nine cross products are the complete OBB SAT.
+        for (i, x) in AXES.into_iter().enumerate() {
+            for (j, y) in AXES.into_iter().enumerate() {
+                let cross = a.tf.q.rotate(x).cross(b.tf.q.rotate(y));
+                if cross.length_squared() < 1.0e-12 {
+                    continue;
+                }
+                let mut n = cross.normalize_or_zero();
+                if (b.tf.p - a.tf.p).dot(n) < 0.0 {
+                    n = -n
+                }
+                consider(box_edge(a, i, n)?, box_edge(b, j, -n)?, n)
+            }
+        }
+    } else {
+        return dispatch_simd(SimdLevel::resolve(a.mode), EdgeQuery { a, b, threshold });
+    }
+    best
+}
+// Pack B once per pair. Both great-circle straddles are tested in parallel, then
+// surviving arcs are examined in increasing edge order regardless of SIMD width.
+struct EdgeQuery<'a> {
+    a: Poly<'a>,
+    b: Poly<'a>,
+    threshold: f32,
+}
+const EDGE_CAP: usize = crate::MAX_FAST_HULL_EDGES;
+struct Directions([[f32; EDGE_CAP]; 3]);
+impl Directions {
+    fn set(&mut self, i: usize, d: Vec3) {
+        self.0[0][i] = d.x;
+        self.0[1][i] = d.y;
+        self.0[2][i] = d.z
+    }
+    #[inline(always)]
+    fn dot<S: Simd>(&self, s: S, i: usize, d: Vec3) -> S::F32s {
+        let x = s.mul(s.load_f32s(&self.0[0][i..]), s.splat_f32(d.x));
+        let y = s.mul(s.load_f32s(&self.0[1][i..]), s.splat_f32(d.y));
+        let z = s.mul(s.load_f32s(&self.0[2][i..]), s.splat_f32(d.z));
+        s.add(s.add(x, y), z)
+    }
+}
+impl SimdDispatch for EdgeQuery<'_> {
+    type Output = Option<EdgeAxis>;
+    #[inline(always)]
+    fn call<S: Simd>(self, s: S) -> Self::Output {
+        let mut edges = [Edge::default(); EDGE_CAP];
+        let mut count = 0;
+        let [mut dirs, mut left, mut right] =
+            core::array::from_fn(|_| Directions([[0.0; EDGE_CAP]; 3]));
+        for edge in self.b.edges() {
+            edges[count] = edge;
+            dirs.set(count, edge.line[1] - edge.line[0]);
+            left.set(count, edge.normals[0]);
+            right.set(count, edge.normals[1]);
+            count += 1;
+        }
+        let mut best = None;
+        let mut highest = self.threshold;
+        let zero = s.splat_f32(0.0);
+        for ea in self.a.edges() {
+            let u = ea.line[1] - ea.line[0];
+            for i in (0..count).step_by(S::LANES) {
+                let x = s.mul(dirs.dot(s, i, ea.normals[0]), dirs.dot(s, i, ea.normals[1]));
+                let y = s.mul(left.dot(s, i, u), right.dot(s, i, u));
+                let mut hits = s.bitmask(s.mask_and(s.cmp_lt(x, zero), s.cmp_lt(y, zero)));
+                while hits != 0 {
+                    let eb = edges[i + hits.trailing_zeros() as usize];
+                    hits &= hits - 1;
+                    let v = eb.line[1] - eb.line[0];
+                    let cross = u.cross(v);
+                    if cross.length_squared() <= 1.0e-12 * u.length_squared() * v.length_squared() {
+                        continue;
+                    }
+                    let mut n = cross.normalize_or_zero();
+                    if !on_arc(ea, n) {
+                        n = -n
+                    }
+                    if on_arc(ea, n) && on_arc(eb, -n) {
+                        let gap = (eb.line[0] - ea.line[0]).dot(n);
+                        if gap > highest {
+                            highest = gap;
+                            best = Some(EdgeAxis {
+                                gap,
+                                n,
+                                a: ea,
+                                b: eb,
+                            })
+                        }
+                    }
+                }
+            }
+        }
+        best
+    }
+}
+fn polys(a: Poly<'_>, b: Poly<'_>, limit: f32) -> Manifold3d {
+    let max_gap = limit + a.margin() + b.margin();
+    let Some(fa) = face_axis(a, b, max_gap) else {
+        return Manifold3d::default();
+    };
+    let Some(fb) = face_axis(b, a, max_gap) else {
+        return Manifold3d::default();
+    };
+    let gap = max_f32(fa.gap, fb.gap);
+    if let Some(edge) = edge_axis(a, b, min_f32(gap + 1.0e-5, max_gap)) {
+        if edge.gap > max_gap {
+            return Manifold3d::default();
+        }
+        let (x, y) = closest_segments(edge.a.line, edge.b.line);
+        let n = edge.n;
+        let mut m = Manifold3d::with_normal(n);
+        m.add(
+            a.tf,
+            b.tf,
+            x + n * a.margin(),
+            y - n * b.margin(),
+            FeatureId3d::new(3, edge.a.id as u8, edge.b.id as u8, false),
+            limit,
+        );
+        return m;
+    }
+    let patch = if fb.gap > fa.gap + 1.0e-6 {
+        clip_faces(b, a, fb, limit).flip()
+    } else {
+        clip_faces(a, b, fa, limit)
+    };
+    if patch.point_count != 0 || max_gap == 0.0 || gap <= 0.0 {
+        return patch;
+    }
+    // An offset corner can touch without any overlap of the planar face projections.
+    // For separated cores the remaining candidates are pairs of boundary segments.
+    let mut best = max_gap * max_gap;
+    let mut result = Manifold3d::default();
+    for ea in a.edges() {
+        for eb in b.edges() {
+            let (x, y) = closest_segments(ea.line, eb.line);
+            let d = (y - x).length_squared();
+            if d < best || (d == best && result.point_count == 0) {
+                best = d;
+                let n = unit_or(y - x, fa.n);
+                result = Manifold3d::with_normal(n);
+                result.add(
+                    a.tf,
+                    b.tf,
+                    x + n * a.margin(),
+                    y - n * b.margin(),
+                    FeatureId3d::new(7, ea.id as u8, eb.id as u8, false),
+                    limit,
+                )
+            }
+        }
+    }
+    result
+}
+
+fn clip_line(a: Poly<'_>, face: FaceAxis, [p, q]: [Vec3; 2]) -> Option<[Vec3; 2]> {
+    let mut lo = 0.0;
+    let mut hi = 1.0;
+    let f = face.index;
+    let count = a.sides(f);
+    for i in 0..count {
+        let v = a.vertex(f, i);
+        let side = (a.vertex(f, (i + 1) % count) - v).cross(face.n);
+        let x = side.dot(p - v);
+        let y = side.dot(q - v);
+        if x > 0.0 && y > 0.0 {
+            return None;
+        }
+        if x > 0.0 {
+            lo = max_f32(lo, x / (x - y))
+        } else if y > 0.0 {
+            hi = min_f32(hi, x / (x - y))
+        }
+        if lo > hi {
+            return None;
+        }
+    }
+    Some([p + (q - p) * lo, p + (q - p) * hi])
+}
+fn box_sphere(a: Poly<'_>, h: Vec3, b: Sweep, limit: f32) -> Manifold3d {
+    let p = local(a.tf, b.line[0]);
+    let mut x = p.max(-h).min(h);
+    let d = p - x;
+    let n = if d == Vec3::ZERO {
+        // Inside the box, push toward the nearest face. Ties use X, Y, Z order.
+        let gap = h - p.abs();
+        let (axis, depth) = if gap.x <= gap.y && gap.x <= gap.z {
+            (Vec3::X, gap.x)
+        } else if gap.y <= gap.z {
+            (Vec3::Y, gap.y)
+        } else {
+            (Vec3::Z, gap.z)
+        };
+        let n = if p.dot(axis) < 0.0 { -axis } else { axis };
+        x += n * depth;
+        n
+    } else {
+        unit_or(d, Vec3::X)
+    };
+    let n = a.tf.q.rotate(n);
+    let mut m = Manifold3d::with_normal(n);
+    let code = |v: f32, e: f32| {
+        if v <= -e {
+            1
+        } else if v >= e {
+            2
+        } else {
+            0
+        }
+    };
+    let feature = code(x.x, h.x) + 3 * code(x.y, h.y) + 9 * code(x.z, h.z);
+    m.add(
+        a.tf,
+        b.tf,
+        world(a.tf, x),
+        b.line[0] - n * b.r,
+        FeatureId3d::new(6, feature, 0, false),
+        limit,
+    );
+    m
+}
+fn poly_sweep(a: Poly<'_>, b: Sweep, limit: f32) -> Manifold3d {
+    let [p, q] = b.line;
+    if let Core::Box(bx) = a.core
+        && p == q
+    {
+        return box_sphere(a, bx.half_extents, b, limit);
+    }
+    let u = q - p;
+    let max_gap = limit + a.margin() + b.r;
+    let mut face = FaceAxis {
+        gap: f32::NEG_INFINITY,
+        n: Vec3::ZERO,
+        index: 0,
+    };
+    for i in 0..a.face_count() {
+        let n = a.normal(i);
+        let v = a.vertex(i, 0);
+        let gap = min_f32((p - v).dot(n), (q - v).dot(n));
+        if gap > max_gap {
+            return Manifold3d::default();
+        }
+        if gap > face.gap {
+            face = FaceAxis { gap, n, index: i }
+        }
+    }
+    let mut best_gap = face.gap;
+    let mut edge_axis = None;
+    if u != Vec3::ZERO {
+        for edge in a.edges() {
+            let [x, y] = edge.normals;
+            let s = x.dot(u);
+            let t = y.dot(u);
+            if s * t >= 0.0 {
+                continue;
+            }
+            // Intersect the hull's Gauss arc with the segment's great circle.
+            let n = if x == -y {
+                let axis = (edge.line[1] - edge.line[0]).cross(u).normalize_or_zero();
+                if on_arc(edge, axis) { axis } else { -axis }
+            } else {
+                (x + (y - x) * (s / (s - t))).normalize_or_zero()
+            };
+            if n == Vec3::ZERO {
+                continue;
+            }
+            let gap = (p - edge.line[0]).dot(n);
+            if gap > max_gap {
+                return Manifold3d::default();
+            }
+            if gap > best_gap + 1.0e-6 {
+                best_gap = gap;
+                edge_axis = Some((edge, n))
+            }
+        }
+    }
+    let clipped = clip_line(a, face, b.line);
+    if edge_axis.is_none()
+        && let Some(points) = clipped
+    {
+        let n = face.n;
+        let mut m = Manifold3d::with_normal(n);
+        let v = a.vertex(face.index, 0);
+        for (j, z) in points.into_iter().enumerate() {
+            let gap = n.dot(z - v);
+            m.add(
+                a.tf,
+                b.tf,
+                z + n * (a.margin() - gap),
+                z - n * b.r,
+                FeatureId3d::new(4, face.index as u8, j as u8, false),
+                limit,
+            )
+        }
+        if m.point_count > 0 && (p == q || best_gap <= 0.0 || abs_f32(n.dot(u)) < 1.0e-6) {
+            return m;
+        }
+        if m.point_count > 0
+            && ((points[0] == p && n.dot(u) > 0.0) || (points[1] == q && n.dot(u) < 0.0))
+        {
+            return m;
+        }
+    }
+    if best_gap <= 0.0
+        && let Some((edge, n)) = edge_axis
+    {
+        let (x, y) = closest_segments(edge.line, b.line);
+        let mut m = Manifold3d::with_normal(n);
+        m.add(
+            a.tf,
+            b.tf,
+            x + n * a.margin(),
+            y - n * b.r,
+            FeatureId3d::new(5, edge.id as u8, 0, false),
+            limit,
+        );
+        return m;
+    }
+    // Outside a face Voronoi region, the true closest feature can be a vertex.
+    let mut dist = f32::INFINITY;
+    let mut closest = None;
+    for edge in a.edges() {
+        let (x, y) = closest_segments(edge.line, b.line);
+        let d = (x - y).length_squared();
+        if d < dist {
+            dist = d;
+            closest = Some((x, y, edge.id))
+        }
+    }
+    let mut m = Manifold3d::default();
+    if let Some((x, y, i)) = closest {
+        let n = unit_or(y - x, face.n);
+        m.normal = n;
+        m.add(
+            a.tf,
+            b.tf,
+            x + n * a.margin(),
+            y - n * b.r,
+            FeatureId3d::new(5, i as u8, 0, false),
+            limit,
+        )
+    }
+    m
+}
+/// Returns the contact patch from A toward B, retaining speculative gaps up to the limit.
+/// For a mesh pair this returns the deepest patch. Use [collide_shape_trimesh_3d] for all patches.
+pub fn collide_shapes_3d(
+    shape_a: &Shape3d,
+    tf_a: Transform3,
+    shape_b: &Shape3d,
+    tf_b: Transform3,
+    speculative_distance: f32,
+    simd_mode: SimdMode,
+) -> Manifold3d {
+    let (a, b, ta, tb, limit, mode) = (
+        shape_a,
+        shape_b,
+        tf_a,
+        tf_b,
+        speculative_distance,
+        simd_mode,
+    );
+    if !valid_tf(ta)
+        || !valid_tf(tb)
+        || !limit.is_finite()
+        || limit < 0.0
+        || a.validate().is_err()
+        || b.validate().is_err()
+    {
+        return Manifold3d::default();
+    }
+    if let Shape3d::TriMesh(mesh) = b {
+        let mut result = Manifold3d::default();
+        visit_mesh(a, ta, mesh, tb, limit, mode, |m| {
+            if m.depth() < result.depth() {
+                result = m
+            }
+        });
+        return result;
+    }
+    if a.is_concave() {
+        return collide_shapes_3d(b, tb, a, ta, limit, mode).flip();
+    }
+    let m = match (
+        Sweep::new(a, ta),
+        Sweep::new(b, tb),
+        Poly::new(a, ta, mode),
+        Poly::new(b, tb, mode),
+    ) {
+        (Some(x), Some(y), _, _) => sweeps(x, y, limit),
+        (_, Some(y), Some(x), _) => poly_sweep(x, y, limit),
+        (Some(x), _, _, Some(y)) => poly_sweep(y, x, limit).flip(),
+        (_, _, Some(x), Some(y)) => polys(x, y, limit),
+        _ => {
+            if let (Some(x), Some(y)) = (convex(a), convex(b)) {
+                collide_convex_gjk_epa(x, ta, y, tb, limit)
+            } else {
+                Manifold3d::default()
+            }
+        }
+    };
+    if m.point_count == 0 {
+        Manifold3d::default()
+    } else {
+        m
+    }
+}
+/// Replaces the output with up to eight clustered patches, oriented from shape A toward mesh B.
+/// Reuse an output vector of capacity eight to keep traversal allocation-free.
+pub fn collide_shape_trimesh_3d(
+    shape_a: &Shape3d,
+    tf_a: Transform3,
+    mesh_b: &TriMesh3d,
+    tf_b: Transform3,
+    speculative_distance: f32,
+    simd_mode: SimdMode,
+    out: &mut Vec<Manifold3d>,
+) {
+    out.clear();
+    visit_mesh(
+        shape_a,
+        tf_a,
+        mesh_b,
+        tf_b,
+        speculative_distance,
+        simd_mode,
+        |m| out.push(m),
+    )
+}
+fn octant(n: Vec3) -> u8 {
+    u8::from(n.x < 0.0) | u8::from(n.y < 0.0) << 1 | u8::from(n.z < 0.0) << 2
+}
+fn visit_mesh(
+    a: &Shape3d,
+    ta: Transform3,
+    mesh: &TriMesh3d,
+    tb: Transform3,
+    limit: f32,
+    mode: SimdMode,
+    mut visit: impl FnMut(Manifold3d),
+) {
+    if !valid_tf(ta) || !valid_tf(tb) || !limit.is_finite() || limit < 0.0 || a.validate().is_err()
+    {
+        return;
+    }
+    let Some(support) = convex(a) else { return };
+    let relative = Transform3 {
+        p: local(tb, ta.p),
+        q: tb.q.conjugate() * ta.q,
+    };
+    let bounds = a.compute_aabb(relative);
+    let pad = Vec3::splat(limit);
+    let mut patches = [Manifold3d::default(); 8];
+    let mut len = 0;
+    mesh.bvh().query_aabb_with(
+        Aabb3::new(bounds.min - pad, bounds.max + pad),
+        CollisionFilter::ALL,
+        mode,
+        |id| {
+            let i = id as usize;
+            let v = mesh.triangle(i);
+            let normal = mesh.normals()[i];
+            let tri = Poly {
+                core: Core::Triangle(v, normal),
+                tf: tb,
+                mode,
+            };
+            let mut m = if let Some(s) = Sweep::new(a, ta) {
+                poly_sweep(tri, s, limit).flip()
+            } else if let Some(poly) = Poly::new(a, ta, mode) {
+                polys(poly, tri, limit)
+            } else {
+                collide_convex_gjk_epa(support, ta, &v, tb, limit)
+            };
+            if m.point_count == 0 {
+                return;
+            }
+            let mut n = tb.q.rotate(normal);
+            if n.dot(m.normal) < 0.0 {
+                n = -n
+            }
+            if m.points()
+                .iter()
+                .any(|p| mesh.on_inactive_edge(i, p.local_anchor_b))
+            {
+                // On an internal seam the face, not the diagonal, supplies the separating
+                // direction. Recompute the gap as well as the normal for rounded contacts.
+                let mut fixed = Manifold3d::with_normal(n);
+                let extreme = world(ta, support.support(ta.q.inv_rotate(n))) + n * support.radius();
+                for p in m.points() {
+                    let y = world(tb, p.local_anchor_b);
+                    let (x, y) = if m.normal.dot(n) > 0.999999 {
+                        (world(ta, p.local_anchor_a), y)
+                    } else {
+                        // Project the true support onto the neighboring plane. This also
+                        // welds duplicated sphere contacts as the center crosses a seam.
+                        (extreme, extreme - n * (extreme - y).dot(n))
+                    };
+                    fixed.add(ta, tb, x, y, p.feature_id, limit)
+                }
+                m = fixed;
+            }
+            if m.point_count == 0 {
+                return;
+            }
+            for p in m.points_mut() {
+                p.feature_id.0 ^= id.wrapping_mul(0x9e37_79b9) & 0x7fff_ffff
+            }
+            if let Some(old) = patches[..len]
+                .iter_mut()
+                .find(|p| p.normal.dot(m.normal) > 0.996)
+            {
+                for &point in m.points() {
+                    old.insert(point)
+                }
+            } else if len < 8 {
+                patches[len] = m;
+                len += 1
+            } else {
+                let sector = octant(m.normal);
+                let mut counts = [0; 8];
+                for p in patches {
+                    counts[octant(p.normal) as usize] += 1
+                }
+                let mut replace = None;
+                let mut shallow = f32::NEG_INFINITY;
+                for (j, p) in patches.iter().enumerate() {
+                    let o = octant(p.normal);
+                    if (o == sector || counts[o as usize] > 1) && p.depth() > shallow {
+                        shallow = p.depth();
+                        replace = Some(j)
+                    }
+                }
+                if let Some(j) = replace
+                    && (counts[sector as usize] == 0 || m.depth() < shallow)
+                {
+                    patches[j] = m
+                }
+            }
+        },
+    );
+    for &m in &patches[..len] {
+        visit(m)
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Capsule3d, Sphere3d};
+    use alloc::{sync::Arc, vec};
+    use baryx_foundation::math::Quat;
+    const I: Transform3 = Transform3 {
+        p: Vec3::ZERO,
+        q: Quat::IDENTITY,
+    };
+    const AUTO: SimdMode = SimdMode::Auto;
+    fn at(p: Vec3) -> Transform3 {
+        Transform3 { p, ..I }
+    }
+    fn cube() -> Shape3d {
+        Shape3d::Box(Box3d::try_new(Vec3::splat(1.0)).unwrap())
+    }
+    fn hull(h: Vec3) -> Shape3d {
+        Shape3d::ConvexHull(Arc::new(ConvexHull3d::from_box(h).unwrap()))
+    }
+    fn assert_patch(m: Manifold3d, n: Vec3, gap: f32, count: u8) {
+        assert_eq!(m.point_count, count, "{m:?}");
+        assert!((m.normal - n).length() < 1.0e-4, "{m:?}");
+        for (i, p) in m.points().iter().enumerate() {
+            assert!(abs_f32(p.separation - gap) < 1.0e-5, "{m:?}");
+            assert!(
+                m.points()[..i].iter().all(|q| q.feature_id != p.feature_id),
+                "{m:?}"
+            )
+        }
+    }
+    #[test]
+    fn face_clipping_rotated_stacks_and_warm_start() {
+        for angle in [0.0, 0.2, core::f32::consts::FRAC_PI_4] {
+            let tb = Transform3 {
+                p: Vec3::Y * 1.875,
+                q: Quat::from_axis_angle(Vec3::Y, angle),
+            };
+            let mut m = collide_shapes_3d(&cube(), I, &cube(), tb, 0.0, AUTO);
+            assert_patch(m, Vec3::Y, -0.125, 4);
+            assert!(area(&m.points, m.normal) > 4.0, "{angle} {m:?}");
+            for (i, p) in m.points_mut().iter_mut().enumerate() {
+                p.normal_impulse = i as f32 + 1.0;
+                assert!(abs_f32(p.local_anchor_a.y - 1.0) < 1.0e-5);
+                assert!(abs_f32(p.local_anchor_b.y + 1.0) < 1.0e-5)
+            }
+            m.friction_impulse = Vec3::X;
+            m.rolling_impulse = Vec3::Z;
+            m.twist_impulse = 3.0;
+            let mut next = m;
+            next.points.reverse();
+            for p in next.points_mut() {
+                p.normal_impulse = 0.0
+            }
+            next.match_warm_start(&m);
+            assert_eq!(next.points[0].normal_impulse, 4.0);
+            assert_eq!(next.flip().friction_impulse, -Vec3::X);
+            assert_eq!(next.flip().twist_impulse, -3.0);
+            assert_eq!(next.flip().rolling_impulse, -Vec3::Z);
+            assert_eq!(next.flip().flip(), next);
+            next.point_count = 255;
+            assert_eq!(next.points().len(), 4);
+            assert_eq!(next.points_mut().len(), 4);
+        }
+    }
+    #[test]
+    fn skew_rods_select_the_common_perpendicular_and_edge_witnesses() {
+        let h = Vec3::new(2.0, 0.15, 0.15);
+        let rod = Shape3d::Box(Box3d::try_new(h).unwrap());
+        let poly = hull(h);
+        let rot = Quat::from_axis_angle(Vec3::new(1.0, 2.0, 3.0).normalize_or_zero(), 1.1);
+        let n = Vec3::X.cross(rot.rotate(Vec3::X)).normalize_or_zero();
+        let gap = n.abs().dot(h) + rot.inv_rotate(n).abs().dot(h);
+        for a in [&rod, &poly] {
+            for b in [&rod, &poly] {
+                let mut tb = Transform3 {
+                    p: n * (gap - 0.02),
+                    q: rot,
+                };
+                let m = collide_shapes_3d(a, I, b, tb, 0.0, AUTO);
+                assert_patch(m, n, -0.02, 1);
+                let pt = m.points[0];
+                assert!(
+                    (world(tb, pt.local_anchor_b) - pt.local_anchor_a + n * 0.02).length() < 1.0e-5
+                );
+                tb.p = n * (gap + 0.02);
+                assert_eq!(collide_shapes_3d(a, I, b, tb, 0.0, AUTO).point_count, 0)
+            }
+        }
+    }
+    #[test]
+    fn hull_sat_is_bit_exact_across_widths() {
+        let h = hull(Vec3::splat(1.0));
+        let bits = |v: Vec3| [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()];
+        for i in 0..40 {
+            let tb = Transform3 {
+                p: Vec3::new(0.3, 1.92, -0.13),
+                q: Quat::from_axis_angle(
+                    Vec3::new(0.1, 1.0, 0.2).normalize_or_zero(),
+                    i as f32 * 0.15,
+                ),
+            };
+            let scalar = collide_shapes_3d(&h, I, &h, tb, 0.01, SimdMode::Scalar4);
+            assert!(scalar.point_count > 0);
+            for mode in [SimdMode::Wide4, AUTO] {
+                let m = collide_shapes_3d(&h, I, &h, tb, 0.01, mode);
+                assert_eq!(scalar, m);
+                assert_eq!(bits(scalar.normal), bits(m.normal));
+                for (p, q) in m.points().iter().zip(scalar.points()) {
+                    assert_eq!(bits(p.point), bits(q.point));
+                    assert_eq!(bits(p.local_anchor_a), bits(q.local_anchor_a));
+                    assert_eq!(bits(p.local_anchor_b), bits(q.local_anchor_b));
+                    assert_eq!(p.separation.to_bits(), q.separation.to_bits())
+                }
+            }
+        }
+    }
+    #[test]
+    fn parallel_capsules_skew_crossings_and_polyhedron_features() {
+        let cap = Shape3d::Capsule(Capsule3d::try_vertical(1.0, 0.5).unwrap());
+        let side = at(Vec3::new(0.875, 0.25, 0.0));
+        assert_patch(
+            collide_shapes_3d(&cap, I, &cap, side, 0.0, AUTO),
+            Vec3::X,
+            -0.125,
+            2,
+        );
+        let skew = Shape3d::Capsule(Capsule3d::try_from_segment(-Vec3::X, Vec3::X, 0.5).unwrap());
+        assert_patch(
+            collide_shapes_3d(&cap, I, &skew, at(Vec3::Z * 0.75), 0.0, AUTO),
+            Vec3::Z,
+            -0.25,
+            1,
+        );
+        let sphere = Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap());
+        for (is_cap, s) in [(false, &sphere), (true, &cap)] {
+            assert_patch(
+                collide_shapes_3d(&sphere, I, s, side, 0.1, AUTO),
+                if is_cap {
+                    Vec3::X
+                } else {
+                    side.p.normalize_or_zero()
+                },
+                if is_cap {
+                    -0.125
+                } else {
+                    side.p.length() - 1.0
+                },
+                1,
+            )
+        }
+        for p in [cube(), hull(Vec3::splat(1.0))] {
+            assert_patch(
+                collide_shapes_3d(&p, I, &cap, at(Vec3::X * 1.375), 0.0, AUTO),
+                Vec3::X,
+                -0.125,
+                2,
+            );
+            let n = Vec3::new(1.0, 1.0, 1.0).normalize_or_zero();
+            assert_patch(
+                collide_shapes_3d(&p, I, &sphere, at(Vec3::splat(1.0) + n * 0.375), 0.0, AUTO),
+                n,
+                -0.125,
+                1,
+            );
+            let n = (Vec3::Y + Vec3::Z).normalize_or_zero();
+            let c = Shape3d::Capsule(
+                Capsule3d::try_from_segment(
+                    Vec3::new(-1.0, 0.4, -0.4),
+                    Vec3::new(1.0, -0.4, 0.4),
+                    0.5,
+                )
+                .unwrap(),
+            );
+            assert_patch(
+                collide_shapes_3d(&p, I, &c, at(Vec3::Y + Vec3::Z + n * 0.375), 0.0, AUTO),
+                n,
+                -0.125,
+                1,
+            )
+        }
+    }
+    #[test]
+    fn rounded_hull_corners_and_contained_ball() {
+        let core = ConvexHull3d::from_box(Vec3::splat(1.0)).unwrap();
+        let rounded = Shape3d::ConvexHull(Arc::new(
+            ConvexHull3d::try_from_points(core.vertices(), 0.25).unwrap(),
+        ));
+        let n = Vec3::splat(1.0).normalize_or_zero();
+        for gap in [0.375, 0.625] {
+            let t = at(Vec3::splat(2.0) + n * gap);
+            let m = collide_shapes_3d(&rounded, I, &rounded, t, 0.0, AUTO);
+            if gap < 0.5 {
+                assert_patch(m, n, gap - 0.5, 1)
+            } else {
+                assert_eq!(m.point_count, 0)
+            }
+        }
+        let sphere = Shape3d::Sphere(Sphere3d::try_new(0.25).unwrap());
+        assert_patch(
+            collide_shapes_3d(&cube(), I, &sphere, at(Vec3::Z * 0.75), 0.0, AUTO),
+            Vec3::Z,
+            -0.5,
+            1,
+        );
+    }
+    #[test]
+    fn sliding_over_a_diagonal_has_no_horizontal_impulse() {
+        let v = vec![
+            Vec3::new(-5.0, 0.0, -5.0),
+            Vec3::new(-5.0, 0.0, 5.0),
+            Vec3::new(5.0, 0.0, 5.0),
+            Vec3::new(5.0, 0.0, -5.0),
+        ];
+        let mesh = Arc::new(TriMesh3d::try_new(v, vec![[0, 1, 2], [0, 2, 3]]).unwrap());
+        assert!(!mesh.is_edge_active(0, 2));
+        assert!(!mesh.is_edge_active(1, 0));
+        assert!(mesh.is_edge_active(1, 1));
+        let floor = Shape3d::TriMesh(mesh.clone());
+        let mut out = Vec::with_capacity(8);
+        let ptr = out.as_ptr();
+        for s in [
+            Shape3d::Sphere(Sphere3d::try_new(1.0).unwrap()),
+            cube(),
+            hull(Vec3::splat(1.0)),
+            Shape3d::Capsule(Capsule3d::try_from_segment(-Vec3::X, Vec3::X, 1.0).unwrap()),
+        ] {
+            for i in -25..=25 {
+                let t = at(Vec3::new(i as f32 * 0.05, 0.95, 0.0));
+                collide_shape_trimesh_3d(&s, t, &mesh, I, 0.01, AUTO, &mut out);
+                assert_eq!(out.len(), 1, "{i} {s:?} {out:?}");
+                assert_eq!(out[0].normal, -Vec3::Y);
+                assert!(abs_f32(out[0].depth() + 0.05) < 1.0e-5);
+                assert_eq!(out.as_ptr(), ptr);
+                if matches!(s, Shape3d::Sphere(_)) {
+                    assert_eq!(out[0].point_count, 1);
+                    assert_eq!(out[0].points[0].local_anchor_a, -Vec3::Y)
+                }
+                let m = collide_shapes_3d(&floor, I, &s, t, 0.01, AUTO);
+                assert_eq!(m.normal, Vec3::Y);
+                assert_eq!(m, out[0].flip());
+                if matches!(s, Shape3d::Box(_) | Shape3d::ConvexHull(_)) {
+                    assert_eq!(m.point_count, 4);
+                    assert!(area(&m.points, m.normal) > 7.99, "{i} {m:?}")
+                }
+            }
+        }
+    }
+}
+#[cfg(test)]
+mod oracle_tests {
+    use super::*;
+    use alloc::sync::Arc;
+    use baryx_foundation::math::{Quat, sin_cos};
+    #[test]
+    fn box_and_hull_dispatch_agree_with_full_projection_sat() {
+        let h = Vec3::new(1.25, 0.4, 0.7);
+        let box_shape = Shape3d::Box(Box3d::try_new(h).unwrap());
+        let hull = Shape3d::ConvexHull(Arc::new(ConvexHull3d::from_box(h).unwrap()));
+        let ta = Transform3::default();
+        for i in 1..=300 {
+            let f = i as f32;
+            let (s, c) = sin_cos(f * 1.715);
+            let (u, v) = sin_cos(f * 0.41);
+            let tb = Transform3 {
+                p: Vec3::new(s, u, c) * (1.3 + 0.65 * v),
+                q: Quat::from_axis_angle(Vec3::new(c, v, s).normalize_or_zero(), f * 0.337),
+            };
+            let axes = AXES.map(|a| tb.q.rotate(a));
+            let mut sep = f32::NEG_INFINITY;
+            for axis in AXES
+                .into_iter()
+                .chain(axes)
+                .chain(AXES.into_iter().flat_map(|a| axes.map(move |b| a.cross(b))))
+            {
+                if axis.length_squared() < 1.0e-12 {
+                    continue;
+                }
+                let n = axis.normalize_or_zero();
+                let gap = abs_f32(n.dot(tb.p)) - h.dot(n.abs()) - h.dot(tb.q.inv_rotate(n).abs());
+                sep = max_f32(sep, gap);
+            }
+            for (a, b) in [
+                (&box_shape, &box_shape),
+                (&box_shape, &hull),
+                (&hull, &hull),
+            ] {
+                let m = collide_shapes_3d(a, ta, b, tb, 0.0, SimdMode::Auto);
+                assert_eq!(m.point_count > 0, sep <= 0.0, "{i} {sep} {m:?}");
+                if sep < 0.0 {
+                    assert!(abs_f32(m.depth() - sep) < 2.0e-4, "{i} {sep} {m:?}");
+                    assert!(m.normal.dot(tb.p) > 0.0)
+                }
+            }
+        }
+    }
+}
