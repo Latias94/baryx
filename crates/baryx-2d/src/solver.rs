@@ -172,7 +172,7 @@ impl Default for ScratchSolver2d {
 
 /// Deterministic trig-free 2D rotation integration (Box2D v3 `b2IntegrateRotation`).
 #[inline(always)]
-fn integrate_rotation_2d(q: Rot2, delta_angle: f32) -> Rot2 {
+pub(crate) fn integrate_rotation_2d(q: Rot2, delta_angle: f32) -> Rot2 {
     let c = q.cos - (delta_angle * q.sin);
     let s = q.sin + (delta_angle * q.cos);
     let len = sqrt_f32((c * c) + (s * s));

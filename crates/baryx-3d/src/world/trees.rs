@@ -39,6 +39,12 @@ pub(super) struct Policy<'a> {
     pub pairs: usize,
 }
 
+#[derive(Default)]
+pub(super) struct EmptyTopology {
+    links: crate::articulation::EmptyLinks,
+    shapes: Arc<Vec<Collider>>,
+}
+
 struct Entry<P> {
     id: ArticulationId,
     origin: P,
@@ -114,6 +120,12 @@ pub(super) struct Trees<P> {
     late: Vec<(BodyId, BodyState3d)>,
 }
 impl<P: WorldPos3> Trees<P> {
+    pub(super) fn release_checkpoint_roots(&mut self, empty: &EmptyTopology) {
+        for entry in &mut self.entries {
+            entry.shapes.clone_from(&empty.shapes);
+            entry.tree.release_checkpoint_links(&empty.links);
+        }
+    }
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }

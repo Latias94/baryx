@@ -230,6 +230,11 @@ impl<P: WorldPos3> World3dCore<P> {
         {
             return Err(BAD);
         }
+        let next = self.prepare_restore_pools(snap)?;
+        self.restore_extensions(snap)?;
+        self.restore_core(snap, next)
+    }
+    fn prepare_restore_pools(&mut self, snap: &Snapshot<P>) -> Res<Option<Pools<P>>> {
         let mut next = None;
         if snap.limits.is_some() && (self.limits.is_none() || self.pages != snap.pages) {
             let mut pools = Pools::default();
@@ -249,6 +254,9 @@ impl<P: WorldPos3> World3dCore<P> {
                 self.pools.cow_widths = (b.max(widths.0), s.max(widths.1), u.max(widths.2));
             }
         }
+        Ok(next)
+    }
+    fn restore_extensions(&mut self, snap: &Snapshot<P>) -> Res {
         // The extension interface accepts opaque bytes. Journal each original
         // payload, including the failing extension in case it partially wrote.
         let undo = &mut self.pools.extension_backup;
@@ -265,12 +273,12 @@ impl<P: WorldPos3> World3dCore<P> {
                 return Err(err);
             }
         }
+        Ok(())
+    }
+    fn restore_core(&mut self, snap: &Snapshot<P>, next: Option<Pools<P>>) -> Res {
         if let Some(pools) = next {
             self.pools.install_cow(pools);
         }
-        self.restore_core(snap)
-    }
-    fn restore_core(&mut self, snap: &Snapshot<P>) -> Res {
         let same = self.s.shapes.shares_directory_with(&snap.s.shapes)
             && Arc::ptr_eq(&self.s.chunks, &snap.s.chunks);
         for &i in &self.s.sets.awake_set.body_indices {
@@ -792,41 +800,96 @@ pub(super) fn hash_shape(h: &mut CanonicalHasher, shape: &Shape3d) -> Res {
     Ok(())
 }
 
-// No host extension participates in an internal transaction. Keep warm hot buffers,
-// but release all cold references immediately so they cannot force another split.
+/// Single-precision scratch for [World3dCore::try_core_transaction].
+pub type World3dCoreCheckpoint = CoreCheckpoint3d<Vec3>;
+/// Hybrid-precision scratch for [World3dCore::try_core_transaction].
+#[cfg(feature = "f64-world")]
+pub type World3dF64CoreCheckpoint = CoreCheckpoint3d<DVec3>;
+
+/// Reusable core-only undo buffer. After each transaction the checkpoint releases
+/// shared page directories and cold roots while retaining hot buffer capacity.
 #[derive(Default)]
-pub(super) struct Journal<P: WorldPos3> {
+pub struct CoreCheckpoint3d<P: WorldPos3> {
     before: Snapshot<P>,
     empty: State<P>,
+    #[cfg(feature = "articulation")]
+    empty_topology: trees::EmptyTopology,
     events: StepEvents,
     log: DeterminismLog,
 }
 impl<P: WorldPos3> World3dCore<P> {
     pub(super) fn transaction(&mut self, run: impl FnOnce(&mut Self) -> Res) -> Res {
         let mut j = self.journal.take().unwrap_or_default();
+        let result = self.run_transaction(&mut j, run, false);
+        self.journal = Some(j);
+        result
+    }
+
+    /// Commit the closure's value on success, or restore core state, event streams,
+    /// determinism log and query publication on error. Reuse the checkpoint across calls.
+    ///
+    /// Registered [WorldExtension]s are neither captured nor restored. Any external
+    /// effects of the closure, including changes to extensions, remain the caller's responsibility.
+    pub fn try_core_transaction<T>(
+        &mut self,
+        scratch: &mut CoreCheckpoint3d<P>,
+        f: impl FnOnce(&mut Self) -> Res<T>,
+    ) -> Res<T> {
+        let result = self.run_transaction(scratch, f, true);
+        // A host can repeatedly republish a moved pair without ever stepping.
+        // Retire duplicate keys here instead of accumulating them until detection.
+        if self.broad.keys.len() > self.broad.table.len() {
+            self.broad.compact_keys();
+        }
+        result
+    }
+
+    fn run_transaction<T>(
+        &mut self,
+        j: &mut CoreCheckpoint3d<P>,
+        run: impl FnOnce(&mut Self) -> Res<T>,
+        preserve_reads: bool,
+    ) -> Res<T> {
         let snap = &mut j.before;
         self.s.copy_to(&mut snap.s, &mut self.pools);
         snap.limits = self.limits;
         snap.pages = self.pages;
         snap.cold_changed = self.broad.cold_changed;
         let (epoch, dirty) = (self.epoch, self.dirty);
-        ::core::mem::swap(&mut j.events, &mut self.events);
-        ::core::mem::swap(&mut j.log, &mut self.log);
+        if preserve_reads {
+            // Public closures can inspect the previous publication. Internal steps
+            // only need spare output buffers and can avoid copying it.
+            j.events.contacts.clone_from(&self.events.contacts);
+            j.events.sensors.clone_from(&self.events.sensors);
+            j.events.quarantined.clone_from(&self.events.quarantined);
+            j.log.clear();
+            for entry in self.log.entries() {
+                j.log.record(entry.step_index, entry.stage, entry.digest);
+            }
+        } else {
+            ::core::mem::swap(&mut j.events, &mut self.events);
+            ::core::mem::swap(&mut j.log, &mut self.log);
+        }
         let mut result = run(self);
         if result.is_err() {
-            if let Err(e) = self.restore_core(snap) {
+            if let Err(e) = self
+                .prepare_restore_pools(snap)
+                .and_then(|next| self.restore_core(snap, next))
+            {
                 result = Err(e);
             }
             self.epoch = epoch;
             self.dirty = dirty;
         }
-        if result.is_err() || self.s.tick == snap.s.tick {
+        if result.is_err() || (!preserve_reads && self.s.tick == snap.s.tick) {
             ::core::mem::swap(&mut j.events, &mut self.events);
             ::core::mem::swap(&mut j.log, &mut self.log);
         }
         let d = &mut snap.s;
         let empty = &j.empty;
         d.queue.clear();
+        #[cfg(feature = "articulation")]
+        d.trees.release_checkpoint_roots(&j.empty_topology);
         d.chunks.clone_from(&empty.chunks);
         d.ids.clone_from(&empty.ids);
         d.cold.clone_from(&empty.cold);
@@ -839,7 +902,53 @@ impl<P: WorldPos3> World3dCore<P> {
             &mut self.pools.roots,
             &mut self.pools.sleep,
         );
-        self.journal = Some(j);
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn completed_checkpoints_leave_all_directories_writable_without_spares() {
+        let mut w = World3d::new();
+        w.reserve_rollback_capacity(8, 8, 8, 1).unwrap();
+        let id = w.create_body(BodyDesc3d::dynamic_at(Vec3::ZERO)).unwrap();
+        let mut scratch = World3dCoreCheckpoint::default();
+        for result in [Ok(()), Err(BAD)] {
+            assert_eq!(
+                w.try_core_transaction(&mut scratch, |w| {
+                    w.set_body_locked_axes(id, LockedAxes3d(if result.is_ok() { 1 } else { 2 }))?;
+                    w.s.users.try_get_mut_pooled(0, &mut w.pools.user)?;
+                    w.s.shapes.try_get_mut_pooled(0, &mut w.pools.shape)?;
+                    result
+                }),
+                result
+            );
+            let s = &mut w.s;
+            assert!(Arc::get_mut(&mut s.ids).is_some());
+            assert!(Arc::get_mut(&mut s.cold).is_some());
+            assert!(Arc::get_mut(&mut s.chunks).is_some());
+            assert_eq!(Arc::strong_count(&s.sets.sleeping_sets), 1);
+            assert!(
+                s.slots
+                    .try_get_mut_pooled(0, &mut CowPagePool::default())
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(
+                s.users
+                    .try_get_mut_pooled(0, &mut CowPagePool::default())
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(
+                s.shapes
+                    .try_get_mut_pooled(0, &mut CowPagePool::default())
+                    .unwrap()
+                    .is_some()
+            );
+        }
     }
 }

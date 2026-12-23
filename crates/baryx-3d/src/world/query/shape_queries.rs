@@ -83,6 +83,11 @@ pub struct WorldPointProjection3d<P = Vec3> {
     /// Input lies inside a solid.
     pub inside: bool,
 }
+/// Reusable spill storage for linear and rotating sweeps with more than 16 raw hits.
+#[derive(Default, Clone)]
+pub struct ShapeCastScratch3d {
+    spill: Vec<(ShapeCastHit3d, u16, u32)>,
+}
 /// Reusable workspace for a moving query. Flush once across all instances.
 #[derive(Default)]
 pub struct ContactCollector3d {
@@ -118,7 +123,19 @@ impl<P: WorldPos3> World3dCore<P> {
         f: impl Into<QueryFilter3d>,
         accept: impl FnMut(&WorldShapeCastHit3d<P>) -> bool,
     ) -> Res<Option<WorldShapeCastHit3d<P>>> {
-        self.cast_filtered(a, t.into(), d, Vec3::ZERO, f.into(), accept)
+        self.cast_shape_with_scratch(a, t, d, f, &mut ShapeCastScratch3d::default(), accept)
+    }
+    /// Filter a linear sweep, reusing storage for raw hits beyond the inline buffer.
+    pub fn cast_shape_with_scratch(
+        &self,
+        a: &Shape3d,
+        t: impl Into<BodyPose3d<P>>,
+        d: Vec3,
+        f: impl Into<QueryFilter3d>,
+        scratch: &mut ShapeCastScratch3d,
+        accept: impl FnMut(&WorldShapeCastHit3d<P>) -> bool,
+    ) -> Res<Option<WorldShapeCastHit3d<P>>> {
+        self.cast_shape_nonlinear_with_scratch(a, t, d, Vec3::ZERO, f, scratch, accept)
     }
     /// Sweep with a world rotation vector in radians about the query origin.
     pub fn cast_shape_nonlinear(
@@ -129,7 +146,7 @@ impl<P: WorldPos3> World3dCore<P> {
         angular: Vec3,
         f: impl Into<QueryFilter3d>,
     ) -> Res<Option<WorldShapeCastHit3d<P>>> {
-        self.cast_filtered(a, t.into(), d, angular, f.into(), |_| true)
+        self.cast_shape_nonlinear_with_collector(a, t, d, angular, f, |_| true)
     }
     /// Reject individual primitives during a rotating sweep.
     pub fn cast_shape_nonlinear_with_collector(
@@ -141,17 +158,29 @@ impl<P: WorldPos3> World3dCore<P> {
         f: impl Into<QueryFilter3d>,
         accept: impl FnMut(&WorldShapeCastHit3d<P>) -> bool,
     ) -> Res<Option<WorldShapeCastHit3d<P>>> {
-        self.cast_filtered(a, t.into(), d, angular, f.into(), accept)
+        self.cast_shape_nonlinear_with_scratch(
+            a,
+            t,
+            d,
+            angular,
+            f,
+            &mut ShapeCastScratch3d::default(),
+            accept,
+        )
     }
-    fn cast_filtered(
+    /// Filter a rotating sweep, reusing the same storage as a linear sweep.
+    #[allow(clippy::too_many_arguments)]
+    pub fn cast_shape_nonlinear_with_scratch(
         &self,
         a: &Shape3d,
-        t: BodyPose3d<P>,
+        t: impl Into<BodyPose3d<P>>,
         d: Vec3,
         angular: Vec3,
-        f: QueryFilter3d,
+        f: impl Into<QueryFilter3d>,
+        scratch: &mut ShapeCastScratch3d,
         mut accept: impl FnMut(&WorldShapeCastHit3d<P>) -> bool,
     ) -> Res<Option<WorldShapeCastHit3d<P>>> {
+        let (t, f) = (t.into(), f.into());
         let ta = start(a, t)?;
         finite(d.is_finite() && angular.length_squared().is_finite())?;
         let mut bounds = a.compute_aabb(ta);
@@ -166,7 +195,8 @@ impl<P: WorldPos3> World3dCore<P> {
         let mut best = None;
         let mut result = None;
         let mut local = [None; 16];
-        let mut spill = Vec::new();
+        let spill = &mut scratch.spill;
+        spill.clear();
         let mut len = 0;
         let origin = t.p.to_dvec3();
         self.visit(area, f.validated()?, true, |sh, b| {
@@ -220,7 +250,7 @@ impl<P: WorldPos3> World3dCore<P> {
             Shape3d::Sphere(s) => s.radius,
             _ => (bounds.max - bounds.min).length() * 0.5,
         };
-        let hits = || local.iter().flatten().chain(&spill).copied();
+        let hits = || local.iter().flatten().chain(spill.iter()).copied();
         for (hit, m, l) in hits() {
             if hit.contact_normal.dot(hit.surface_normal) < 0.99999
                 && hits().any(|(face, mat, layer)| {

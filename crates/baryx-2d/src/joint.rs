@@ -244,7 +244,7 @@ pub(crate) struct PreparedJoint2d {
 
 /// Computes signed relative angle from `q_a` to `q_b` in `[-PI, PI]`.
 #[inline(always)]
-fn relative_angle(q_a: Rot2, q_b: Rot2) -> f32 {
+pub(crate) fn relative_angle(q_a: Rot2, q_b: Rot2) -> f32 {
     // q_rel = inv(q_a) * q_b
     let cos = (q_a.cos * q_b.cos) + (q_a.sin * q_b.sin);
     let sin = (q_a.cos * q_b.sin) - (q_a.sin * q_b.cos);

@@ -86,6 +86,18 @@ impl World2d {
         if !exact {
             return Ok(());
         }
+        // Preserve the existing encoding for worlds without target-driven motion.
+        if !self.targets.is_empty() {
+            h.push_u64(u64::MAX);
+            h.push_u64(self.targets.len() as u64);
+            for target in &self.targets {
+                h.push_u64(target.id.raw());
+                h.push_dvec2(target.world)?;
+                h.push_vec2(target.local.p)?;
+                h.push_rot2(target.local.q)?;
+                h.push_vec2(target.displacement)?;
+            }
+        }
         for (idx, s) in self.shapes.iter().enumerate().filter(|(_, s)| s.alive) {
             h.push_u32(idx as u32);
             h.push_u64(s.body_id.raw());

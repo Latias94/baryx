@@ -80,6 +80,9 @@ mod joints;
 #[path = "physics_3d_gates/spatial.rs"]
 mod spatial;
 
+#[path = "physics_3d_gates/prediction.rs"]
+mod prediction;
+
 #[path = "physics_3d_gates/replay.rs"]
 mod replay;
 

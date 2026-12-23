@@ -22,6 +22,7 @@ mod custom;
 pub use custom::*;
 mod hooks;
 pub use hooks::*;
+mod prediction;
 mod query;
 mod rollback;
 mod solver;
@@ -209,7 +210,7 @@ struct Pools<P> {
 pub struct World3dCore<P: WorldPos3> {
     s: State<P>,
     pools: Pools<P>,
-    journal: Option<Box<rollback::Journal<P>>>,
+    journal: Option<Box<CoreCheckpoint3d<P>>>,
     proxies_by_shape: Vec<Option<DynamicProxyId>>,
     awake: DynamicBvh4_3d,
     inactive: DynamicBvh4_3d,

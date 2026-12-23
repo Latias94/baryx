@@ -6,6 +6,8 @@ mod ccd;
 pub(crate) mod extension;
 mod hooks;
 mod lifecycle;
+mod prediction;
+use prediction::KinematicTarget;
 mod query;
 mod trial;
 pub use extension::*;
@@ -114,6 +116,7 @@ pub struct World2dSnapshot {
     shape_ids: IdPool,
     joint_ids: IdPool,
     bodies: Vec<BodyData2d>,
+    targets: Vec<KinematicTarget>,
     // Geometry and descriptors change only at topology boundaries. AABB caches
     // are rebuilt on restore and never participate in a snapshot digest.
     shape_revision: Arc<()>,
@@ -150,6 +153,7 @@ pub struct World2d {
     joint_ids: IdPool,
     /// Tier-1 flat POD arrays.
     bodies: Vec<BodyData2d>,
+    targets: Vec<KinematicTarget>,
     // Geometry and descriptors change only at topology boundaries. AABB caches
     // are rebuilt on restore and never participate in a snapshot digest.
     shape_revision: Arc<()>,
@@ -222,6 +226,7 @@ impl World2d {
             shape_ids: IdPool::new(),
             joint_ids: IdPool::new(),
             bodies: Vec::new(),
+            targets: Vec::new(),
             shape_revision: Arc::default(),
             shapes: Vec::new(),
             joints: Vec::new(),
@@ -455,6 +460,7 @@ impl World2d {
                 && self.shapes[l.b.index as usize].body_id != body_id
         });
         self.extensions.destroy(body_id);
+        self.cancel_target(body_id);
         Arc::make_mut(&mut self.shape_revision);
         // Detach owned shapes in O(k) via intrusive per-body shape list.
         let mut s_cursor = self.bodies[b_idx].first_shape;
@@ -757,6 +763,7 @@ impl World2d {
         b.transform = tf;
         b.world_center = center;
         b.teleported = true;
+        self.cancel_target(body_id);
         self.wake_body_internal(idx);
 
         // Wake any sleeping dynamic bodies currently touching this body (e.g. moving a static
@@ -866,6 +873,13 @@ impl World2d {
             return Err(PhysicsError::NonFinite);
         }
         // Pre-validate finiteness so an extreme shift never leaves half-shifted NaN/Inf state.
+        if self
+            .targets
+            .iter()
+            .any(|t| !(t.local.p - delta).is_finite())
+        {
+            return Err(PhysicsError::NonFinite);
+        }
         for idx in 0..self.bodies.len() {
             if self.body_slots.get(idx).is_some_and(|s| s.is_alive())
                 && !self.bodies[idx].quarantined
@@ -888,6 +902,11 @@ impl World2d {
                 b.prev_transform.p -= delta;
                 b.world_center -= delta;
             }
+        }
+        for t in &mut self.targets {
+            t.local.p -= delta;
+            t.world = DVec2::ZERO.offset(t.local.p);
+            t.displacement = t.local.p - self.bodies[t.id.index as usize].transform.p;
         }
         self.extensions.shift(delta);
         self.static_bvh_dirty = true;
@@ -948,9 +967,12 @@ impl World2d {
         let _fp_guard = DeterministicFpGuard::enter();
 
         if hooks.is_some() || self.extensions.has_blocks() {
-            return self.step_trial(dt, scheduler, filter, hooks, positions);
+            self.step_trial(dt, scheduler, filter, hooks, positions)?;
+        } else {
+            self.advance(dt, scheduler, filter, hooks, positions, &[])?;
         }
-        self.advance(dt, scheduler, filter, hooks, positions, &[])
+        self.targets.clear();
+        Ok(())
     }
     fn advance(
         &mut self,
@@ -961,6 +983,9 @@ impl World2d {
         positions: Option<WorldPositions<'_>>,
         isolated: &[BodyId],
     ) -> Result<(), PhysicsError> {
+        if !self.targets.is_empty() {
+            self.drive_targets(dt)?;
+        }
         copy_events(&self.pending_lifecycle_events, &mut self.events);
 
         self.moved_bodies.clear();
@@ -1111,6 +1136,7 @@ impl World2d {
 
         dst.bodies.clear();
         dst.bodies.extend_from_slice(&self.bodies);
+        dst.targets.clone_from(&self.targets);
         if !Arc::ptr_eq(&dst.shape_revision, &self.shape_revision) {
             dst.shapes.clone_from(&self.shapes);
             dst.shape_revision.clone_from(&self.shape_revision);
@@ -1149,6 +1175,7 @@ impl World2d {
 
         self.bodies.clear();
         self.bodies.extend_from_slice(&snapshot.bodies);
+        self.targets.clone_from(&snapshot.targets);
         if !Arc::ptr_eq(&self.shape_revision, &snapshot.shape_revision) {
             self.shapes.clone_from(&snapshot.shapes);
             self.shape_revision.clone_from(&snapshot.shape_revision);
@@ -2077,7 +2104,15 @@ impl World2d {
                 BodyState2d::default()
             };
             let b = &mut self.bodies[idx];
-            if !commit_motion(b, idx, ro.delta_pos, ro.delta_rot, positions.as_mut()) {
+            if let Some(target) = prediction::target_for(&self.targets, idx) {
+                b.transform = target.local;
+                b.world_center = target.local.p;
+                b.lin_vel = Vec2::ZERO;
+                b.ang_vel = 0.;
+                if let Some(world) = positions.as_mut() {
+                    world.positions[idx] = target.world;
+                }
+            } else if !commit_motion(b, idx, ro.delta_pos, ro.delta_rot, positions.as_mut()) {
                 b.lin_vel = Vec2::ZERO;
                 b.ang_vel = 0.0;
                 b.awake = false;
@@ -2754,6 +2789,17 @@ impl World2dF64 {
         let delta = new_origin.sub_to_f32(self.origin);
         if !delta.is_finite() {
             return Err(PhysicsError::NonFinite);
+        }
+        if self
+            .inner
+            .targets
+            .iter()
+            .any(|t| !t.world.sub_to_f32(new_origin).is_finite())
+        {
+            return Err(PhysicsError::NonFinite);
+        }
+        for t in &mut self.inner.targets {
+            t.local.p = t.world.sub_to_f32(new_origin);
         }
         self.inner.extensions.shift(delta);
         for idx in 0..self.inner.bodies.len() {

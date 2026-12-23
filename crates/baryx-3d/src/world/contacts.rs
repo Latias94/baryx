@@ -390,6 +390,15 @@ impl NarrowBlock {
     }
 }
 impl Broad {
+    #[inline(always)]
+    pub(super) fn compact_keys(&mut self) {
+        if self.dirty_keys {
+            self.keys.retain(|k| self.table.find(*k).is_some());
+            self.keys.sort_unstable();
+            self.keys.dedup();
+            self.dirty_keys = false;
+        }
+    }
     pub(super) fn partition(&mut self, pairs: usize) -> Res<usize> {
         let n = pairs.div_ceil(BLOCK);
         if n >= 1 << 31 {
@@ -992,12 +1001,7 @@ impl<P: WorldPos3> World3dCore<P> {
             self.publish()?;
             unchanged = true;
             let b = &mut self.broad;
-            if b.dirty_keys {
-                b.keys.retain(|k| b.table.find(*k).is_some());
-                b.keys.sort_unstable();
-                b.keys.dedup();
-                b.dirty_keys = false;
-            }
+            b.compact_keys();
             // Fat bounds only accelerate discovery. Expose the same tight pairs
             // to capacity checks, filters, scheduling and logging after a refit.
             let mut tight = |i| {

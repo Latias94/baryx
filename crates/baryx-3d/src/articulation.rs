@@ -683,6 +683,11 @@ impl Work {
     }
 }
 
+// A transaction can drop its reference to the live topology without discarding
+// the four per-link state and work buffers needed by the next clone_from.
+#[derive(Default)]
+pub(crate) struct EmptyLinks(Arc<Vec<Link>>);
+
 /// Dense, parent-before-child tree. State and scratch capacity grow only on insertion.
 /// Mutations build a candidate state and commit only after successful validation.
 pub struct ArticulationTree {
@@ -695,6 +700,9 @@ pub struct ArticulationTree {
     min_mass_moment: f64,
 }
 impl ArticulationTree {
+    pub(crate) fn release_checkpoint_links(&mut self, empty: &EmptyLinks) {
+        self.links.clone_from(&empty.0);
+    }
     /// Creates a tree at rest. The base always has index zero.
     pub fn new(base: Base, world: Transform3) -> Checked<Self> {
         let mut root = Link::default();

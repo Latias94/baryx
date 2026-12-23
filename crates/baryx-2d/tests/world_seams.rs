@@ -17,6 +17,8 @@ use baryx_2d::{
     *,
 };
 const DT: f32 = 1. / 60.;
+#[path = "world_seams/prediction.rs"]
+mod prediction;
 fn ball() -> Shape2d {
     Shape2d::Scaled(
         ScaledShape2d::try_new(

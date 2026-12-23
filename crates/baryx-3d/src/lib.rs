@@ -69,14 +69,15 @@ pub use body::{BodyDesc3d, ShapeDesc3d, WorldPos3};
 pub use joint::{JointAxis3d, JointDesc3d, JointDrive3d, JointFrame3d, JointKind3d};
 pub use world::{
     BodyPose3d, BodyRef3d, BodyWrite3d, CommandBuffer3d, ConstraintRow, ConstraintStageContext,
-    ContactCollector3d, ContactImpulse3d, OneWaySurface3d, PhysicsHooks3d, QueryEpoch3d,
-    QueryFilter3d, QueryView3d, Snapshot, SolverContact3d, StaticChunkBlob3d, StaticChunkId,
-    StaticMeshSource3d, StepProfile3d, UserConstraint, UserConstraint3d, UserConstraintId, World3d,
-    World3dCore, World3dSnapshot, WorldPointProjection3d, WorldRayHit3d, WorldShapeCastHit3d,
+    ContactCollector3d, ContactImpulse3d, CoreCheckpoint3d, OneWaySurface3d, PhysicsHooks3d,
+    QueryEpoch3d, QueryFilter3d, QueryView3d, ShapeCastScratch3d, Snapshot, SolverContact3d,
+    StaticChunkBlob3d, StaticChunkId, StaticMeshSource3d, StepProfile3d, UserConstraint,
+    UserConstraint3d, UserConstraintId, World3d, World3dCore, World3dCoreCheckpoint,
+    World3dSnapshot, WorldPointProjection3d, WorldRayHit3d, WorldShapeCastHit3d,
     prepare_static_chunk_heightfield, prepare_static_chunk_mesh,
 };
 #[cfg(feature = "f64-world")]
-pub use world::{World3dF64, World3dF64Snapshot};
+pub use world::{World3dF64, World3dF64CoreCheckpoint, World3dF64Snapshot};
 #[cfg(doctest)]
 /// ```compile_fail
 /// use baryx_3d::BodyState3d;
