@@ -7,11 +7,33 @@ determinism verification suites (isolated from the root `Cargo.lock`).
 
 - Fixed timestep `dt = 1/60 s`, default `4` TGS Soft substeps.
 - Warmup `300` ticks; measure at least `1,800` ticks across `3` independent runs.
-- Report `p50_ms`, `p95_ms`, `p99_ms`, `max_ms`, and `core_ms = p50_ms * active_cores` on both
-  `InlineScheduler` (1T) and a resident multi-threaded pool (8T), recording the active runtime SIMD
-  backend (`provenance()`).
-- Stability gates run before speed rankings; any run failing penetration, drift, energy, or
-  determinism bounds is marked `StabilityVerdict::Invalid`.
+- Use `--soak --profile` for one full-length run on the reference scheduler. Use `--full` for
+  three runs on both the inline scheduler and the resident pool. `--lab-grid` selects only B6.
+- Percentiles measure wall time. `configured_threads` describes the scheduler, and `worker_limit`
+  caps the operation at one thread for serial capture and restore. `wall_budget_core_ms` multiplies
+  median wall time by this limit. `loop_mean_cpu_core_ms` uses process CPU time across the entire
+  measured loop, including checks, scheduler spin and any replay steps, divided by iterations.
+  Coarse or unavailable CPU samples can yield `unavailable`.
+- Each run reports physical, performance and coverage outcomes independently. `N/A` denotes an
+  inapplicable check. Execution errors fail the run. Only passing runs qualify for rankings.
+- B1 and B2 track peak X and Z displacement and horizontal distance from each box's starting
+  center across all layers. Top height and drop also cover settling. Initial settlement measures
+  peak absolute vertical displacement of the top centers at the first committed tail pose.
+  Tail drift uses horizontal distance plus absolute vertical motion from that same pose. The
+  tail starts at tick 3,001 for soak/full and tick 1 for quick. Penetration is sampled before
+  integration, with an independent AABB sweep and geometry check after the final commit.
+  The first crossing includes warmup. The 10 mm gate covers the tail and final recheck.
+
+## Cross-host parity
+
+Run `cargo run --locked --release --manifest-path bench/Cargo.toml -- --dump-parity`.
+Compare lines starting with `parity_v1 ` by gate, branch and checkpoint. The two 64-character
+lowercase hex fields encode canonical BLAKE3 digests. D1 and D2 emit the same six mixed-world
+states, with tick six labeled `final`. D9 and D10 emit three world states per coordinate sign.
+Their final digests cover both signed branches in order, including all D10 ray witnesses and the
+tie query. Compare matching versions only. Solver, narrowphase and BVH resolution appear separately
+from the digest records. Unsupported backends are uncovered. D2's resident worker matrix requires
+a threaded host. A local pass covers only the verified host backends.
 
 ## Physics & Throughput Gates (B1–B12)
 

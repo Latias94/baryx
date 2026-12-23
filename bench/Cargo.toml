@@ -12,6 +12,9 @@ description = "Isolated cross-engine benchmark arena with mandatory stability ga
 [dependencies]
 baryx = { path = "..", features = ["2d", "3d", "f64-world", "std"] }
 
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+sysinfo = { version = "0.39.6", default-features = false, features = ["system"] }
+
 [[bin]]
 name = "baryx-bench"
 path = "src/main.rs"
@@ -27,3 +30,6 @@ unsafe_op_in_unsafe_fn = "deny"
 [lints.clippy]
 all = { level = "warn", priority = -1 }
 undocumented_unsafe_blocks = "deny"
+
+[profile.release]
+lto = "thin"

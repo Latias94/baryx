@@ -61,14 +61,25 @@ fn scene(cold: usize, awake: usize, churn: bool, mode: SimdMode, s: &dyn TaskSch
         ground,
     }
 }
-fn latency(w: &mut World3d, s: &dyn TaskScheduler, warm: usize, n: usize, profile: bool) -> bool {
+fn latency(
+    w: &mut World3d,
+    s: &dyn TaskScheduler,
+    warm: usize,
+    n: usize,
+    profile: bool,
+) -> Outcome {
     let mut ring = RollbackRing::<World3dSnapshot>::with_capacity(16);
     let mut capture = Vec::with_capacity(n);
     let mut restore = Vec::with_capacity(n);
     let mut replay = Vec::with_capacity(n);
     let mut samples = arena::Profile::default();
     let mut ok = true;
+    let mut perf = true;
+    let mut cpu = None;
     for i in 0..warm + n {
+        if i == warm {
+            cpu = cpu_ms();
+        }
         let tick = w.step_index();
         let t = Instant::now();
         w.capture_snapshot(ring.capture_slot_for_step(tick));
@@ -93,6 +104,7 @@ fn latency(w: &mut World3d, s: &dyn TaskScheduler, warm: usize, n: usize, profil
             }
         }
     }
+    report_cpu(cpu, n);
     if profile {
         println!("phase_sample=last_replay_step");
         samples.report();
@@ -103,23 +115,34 @@ fn latency(w: &mut World3d, s: &dyn TaskScheduler, warm: usize, n: usize, profil
         ("restore+8", replay.as_mut_slice(), 12.),
     ] {
         print!("{label} ");
-        ok &= stats(times, s.worker_count()).1 <= bar;
+        perf &= stats(
+            times,
+            if label == "restore+8" {
+                s.worker_count()
+            } else {
+                1
+            },
+        )
+        .1 <= bar;
     }
-    ok && w.awake_dynamic_body_count() == 490
+    Outcome::timed(ok && w.awake_dynamic_body_count() == 490, Some(perf))
 }
-pub(super) fn run(g: &str, opt: Options, mode: SimdMode, s: &dyn TaskScheduler) -> bool {
+pub(super) fn run(g: &str, opt: Options, mode: SimdMode, s: &dyn TaskScheduler) -> Outcome {
     let (warm, n) = if opt.full || opt.soak {
         (300, 1800)
     } else {
         (10, 90)
     };
     let mut ok = true;
+    let mut perf = true;
     let mut base = 0.;
     let mut bytes = 0;
+    let mut isolation = true;
+    let mut touches = None;
     let sizes: &[usize] = match g {
         "b4" => &[0, 5000, 20000, 50000],
         "d4" | "d5" => &[4410],
-        "d6" => &[5000, 50000],
+        "b3" | "d6" => &[5000, 50000],
         _ => &[50000],
     };
     for &cold in sizes {
@@ -137,18 +160,29 @@ pub(super) fn run(g: &str, opt: Options, mode: SimdMode, s: &dyn TaskScheduler) 
             w.set_profile_clock(Some(arena::clock));
         }
         if g == "d5" {
-            ok &= latency(&mut w, s, warm, n, opt.profile);
-            continue;
+            return latency(&mut w, s, warm, n, opt.profile);
         }
         let mut samples = arena::Profile::default();
         let builds = w.broadphase_rebuilds();
         let mut times = Vec::with_capacity(n);
-        let mut slot = World3dSnapshot::default();
+        let check_cold = matches!(g, "b3" | "d6");
+        let mut baseline = World3dSnapshot::default();
+        if check_cold {
+            w.capture_snapshot(&mut baseline);
+        }
+        let mut ring = RollbackRing::<World3dSnapshot>::with_capacity(16);
+        let scans = w.cold_directory_scans();
+        let mut churn = 0;
+        let mut peak_touches = 0;
         let mut peak = 0;
         let mut publish = 0;
         let mut republish = 0;
         let mut wakes = 0;
+        let mut cpu = None;
         for t in 0..warm + n {
+            if t == warm {
+                cpu = cpu_ms();
+            }
             let wake = g == "b5" && t % 30 == 0;
             let start = (t / 30 * 100) % 50000;
             if wake {
@@ -170,11 +204,25 @@ pub(super) fn run(g: &str, opt: Options, mode: SimdMode, s: &dyn TaskScheduler) 
             let now = Instant::now();
             w.step_with_scheduler(DT, s).unwrap();
             let mut elapsed = now.elapsed() + cost;
-            if g.starts_with('d') {
+            if check_cold || g == "d4" {
+                let tick = w.step_index();
+                let slot = ring.capture_slot_for_step(tick);
                 let now = Instant::now();
-                w.capture_snapshot(&mut slot);
-                elapsed = now.elapsed();
-                peak = peak.max(slot.estimated_tier1_bytes());
+                w.capture_snapshot(slot);
+                if g.starts_with('d') {
+                    elapsed = now.elapsed();
+                    peak = peak.max(slot.estimated_tier1_bytes());
+                }
+                if check_cold {
+                    churn += usize::from(!slot.shares_cold_roots(&baseline));
+                    peak_touches = peak_touches.max(w.step_profile().inactive_touches);
+                    if t >= 16 {
+                        isolation &= ring.find_step(tick - 16).is_none()
+                            && ring
+                                .find_step(tick - 15)
+                                .is_some_and(|old| old.shares_cold_roots(&baseline));
+                    }
+                }
             }
             if t >= warm {
                 times.push(elapsed.as_secs_f64() * 1000.);
@@ -206,16 +254,36 @@ pub(super) fn run(g: &str, opt: Options, mode: SimdMode, s: &dyn TaskScheduler) 
                 ok &= w.awake_dynamic_body_count() == awake;
             }
         }
+        report_cpu(cpu, n);
         let end = w.broadphase_rebuilds();
         println!(
             "full_builds awake={} inactive={}",
             end.0 - builds.0,
             end.1 - builds.1
         );
+        if check_cold {
+            let scans = w.cold_directory_scans() - scans;
+            println!(
+                "cold_scans={scans} directory_churn={churn} peak_inactive_touches={peak_touches} ring_overwrites={}",
+                warm + n - 16
+            );
+            isolation &= scans == 0
+                && churn == 0
+                && builds == end
+                && peak_touches <= awake
+                && peak_touches == *touches.get_or_insert(peak_touches);
+        }
         if g == "b3" || g == "b4" {
             ok &= builds == end;
         }
-        let (p50, p99) = stats(&mut times, s.worker_count());
+        let (p50, p99) = stats(
+            &mut times,
+            if g.starts_with('d') {
+                1
+            } else {
+                s.worker_count()
+            },
+        );
         if opt.profile {
             samples.report();
             println!(
@@ -227,7 +295,7 @@ pub(super) fn run(g: &str, opt: Options, mode: SimdMode, s: &dyn TaskScheduler) 
         if peak > 0 {
             println!("slot_bytes={peak} ring_bytes={}", peak * 16);
         }
-        ok &= match g {
+        perf &= match g {
             "b3" => s.worker_count() != 1 || (p50 <= 0.5 && p99 <= 1.),
             "b4" => {
                 if cold == 5000 {
@@ -246,5 +314,9 @@ pub(super) fn run(g: &str, opt: Options, mode: SimdMode, s: &dyn TaskScheduler) 
             _ => unreachable!(),
         };
     }
-    ok
+    Outcome {
+        physical: Some(ok),
+        perf: Some(perf),
+        coverage: matches!(g, "b3" | "d6").then_some(isolation),
+    }
 }

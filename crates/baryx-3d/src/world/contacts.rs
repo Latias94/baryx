@@ -3,10 +3,24 @@ use super::*;
 pub(super) struct Warm {
     pub normal: Vec3,
     pub ids: [u32; 4],
+    pub anchors: [[Vec3; 2]; 4],
+    pub count: usize,
     pub lambda: [f32; 4],
     pub slide: Vec3,
     pub roll: Vec3,
     pub spin: f32,
+}
+impl Warm {
+    // Populate only live witnesses. The rest of a fresh cache stays zero
+    // even if geometry used the tail as scratch during clipping.
+    fn set_geometry(&mut self, m: &Manifold3d) {
+        self.count = m.point_count as usize;
+        self.normal = m.normal;
+        for (i, p) in m.points().iter().enumerate() {
+            self.ids[i] = p.feature_id.0;
+            self.anchors[i] = [p.local_anchor_a, p.local_anchor_b];
+        }
+    }
 }
 #[derive(Clone, Copy)]
 enum Storage {
@@ -138,7 +152,10 @@ impl Contacts {
         };
         &mut a[..p.count as usize]
     }
-    fn add(&mut self, mut p: Pair, w: &[Warm]) {
+    fn add(&mut self, p: Pair, w: &[Warm]) {
+        self.allocate(p).copy_from_slice(w);
+    }
+    fn allocate(&mut self, mut p: Pair) -> &mut [Warm] {
         p.storage = match p.count {
             0 | 1 => Storage::Inline1(Warm::default()),
             2 => {
@@ -156,7 +173,7 @@ impl Contacts {
         };
         let i = self.pairs.len();
         self.pairs.push(p);
-        self.warm_mut(i).copy_from_slice(w)
+        self.warm_mut(i)
     }
 }
 // Each block owns a contiguous run of canonical keys, independent of SIMD
@@ -167,6 +184,7 @@ const BLOCK: usize = 128;
 const BLOCK_STRIDE: usize = BLOCK * 8;
 #[derive(Default)]
 struct NarrowBlock {
+    persistent: bool,
     manifolds: Vec<Manifold3d>,
     mesh: Vec<Manifold3d>,
     hits: Vec<(PairKey, usize)>,
@@ -176,12 +194,63 @@ struct NarrowBlock {
     penetration: f32,
     error: Option<PhysicsError>,
 }
+fn is_touching(m: &Manifold3d, persisted: bool) -> bool {
+    let limit = if persisted { 1e-5 } else { 0. };
+    m.points().iter().any(|p| p.separation <= limit)
+}
 impl NarrowBlock {
+    // An unchanged sequence of single manifolds has no new endpoints or
+    // sleeping proxies. Verify the whole sequence before updating in place.
+    fn persistent_pairs(&self, previous: &[Pair]) -> bool {
+        self.hits.len() == previous.len()
+            && self
+                .hits
+                .iter()
+                .zip(previous)
+                .all(|(&(key, n), p)| n == 1 && p.count == 1 && key == p.key)
+    }
+    fn refresh(&self, start: usize, pairs: &mut [Pair], events: &mut StepEvents) {
+        for (i, (p, m)) in pairs.iter_mut().zip(&self.manifolds).enumerate() {
+            p.start = start + i;
+            let touching = is_touching(m, p.touching && p.sensor.is_none());
+            if touching != p.touching {
+                p.event(
+                    events,
+                    if touching {
+                        ContactEventKind::Begin
+                    } else {
+                        ContactEventKind::End
+                    },
+                );
+                p.touching = touching;
+            }
+            if let Storage::Inline1(w) = &mut p.storage {
+                let aligned = w.normal.dot(m.normal) > 0.9;
+                if !aligned
+                    || w.count != 4
+                    || m.point_count != 4
+                    || w.ids != m.points.map(|p| p.feature_id.0)
+                {
+                    let mut next = Warm::default();
+                    if aligned {
+                        next.slide = w.slide;
+                        next.roll = w.roll;
+                        next.spin = w.spin;
+                        transfer_loads(w, m, &mut next);
+                    }
+                    next.set_geometry(m);
+                    *w = next;
+                    continue;
+                }
+                w.normal = m.normal;
+                w.anchors = m.points.map(|p| [p.local_anchor_a, p.local_anchor_b]);
+            }
+        }
+    }
     fn collide<P: WorldPos3>(
         &mut self,
         s: &State<P>,
         keys: &[PairKey],
-        awake: &DynamicBvh4_3d,
         suppressed: &[(BodyId, BodyId)],
         filter: &dyn PureParallelContactFilter,
         clock: Option<fn() -> u64>,
@@ -217,20 +286,6 @@ impl NarrowBlock {
             {
                 continue;
             }
-            // The live proxy already includes half the speculative margin.
-            // Only reject clearly separated pairs here. Repeat the precise
-            // rebased test below for nearby and far-coordinate pairs.
-            if sa.set_index == SET_AWAKE
-                && sc.set_index == SET_AWAKE
-                && let Some(x) = a.proxy.and_then(|p| awake.proxy(p))
-                && let Some(y) = c.proxy.and_then(|p| awake.proxy(p))
-            {
-                let r = x.tight_aabb;
-                let pad = (r.min.abs() + r.max.abs() + Vec3::splat(1.)) * (8. * f32::EPSILON);
-                if !Aabb3::new(r.min - pad, r.max + pad).intersects(y.tight_aabb) {
-                    continue;
-                }
-            }
             let ba = s.sim(sa);
             let bc = s.sim(sc);
             let ta = pose(ba, ba.position, da);
@@ -240,11 +295,17 @@ impl NarrowBlock {
             } else {
                 s.config.speculative_distance
             };
-            // Work in the same rebased coordinates as geometry (including f64 worlds).
-            let aabb = da.shape.compute_aabb(ta);
-            let pad = Vec3::splat(limit);
-            if !Aabb3::new(aabb.min - pad, aabb.max + pad).intersects(dc.shape.compute_aabb(tc)) {
-                continue;
+            // The box SAT starts with three face tests in the relative frame.
+            // Recomputing both world AABBs first duplicates the candidate test.
+            let boxes = matches!((&da.shape, &dc.shape), (Shape3d::Box(_), Shape3d::Box(_)));
+            if !boxes {
+                // Work in the same rebased coordinates as geometry (including f64 worlds).
+                let aabb = da.shape.compute_aabb(ta);
+                let pad = Vec3::splat(limit);
+                if !Aabb3::new(aabb.min - pad, aabb.max + pad).intersects(dc.shape.compute_aabb(tc))
+                {
+                    continue;
+                }
             }
             self.tight += 1;
             let start = self.manifolds.len();
@@ -259,7 +320,7 @@ impl NarrowBlock {
                     self.manifolds.extend_from_slice(&self.mesh);
                 }
                 _ => {
-                    let m =
+                    let mut m =
                         aligned_faces(&da.shape, ta, &dc.shape, tc, limit).unwrap_or_else(|| {
                             let time = clock.filter(|_| {
                                 matches!((&da.shape, &dc.shape), (Shape3d::Box(_), Shape3d::Box(_)))
@@ -273,6 +334,11 @@ impl NarrowBlock {
                             }
                             result
                         });
+                    if m.point_count == 4
+                        && matches!((&da.shape, &dc.shape), (Shape3d::Box(_), Shape3d::Box(_)))
+                    {
+                        m.points.sort_unstable_by_key(|p| p.feature_id);
+                    }
                     if m.point_count != 0 {
                         self.manifolds.push(m);
                     }
@@ -346,7 +412,12 @@ fn finish_body<P: WorldPos3>(
         .position
         .add_f32(v.delta_pos + b.rotation.rotate(b.center) - q.rotate(b.center));
     let mut sim = b;
-    if valid_pos(p) && q.is_finite() && v.ang_vel.is_finite() && v.lin_vel.is_finite() {
+    if v.flags == 0
+        && valid_pos(p)
+        && q.is_finite()
+        && v.ang_vel.is_finite()
+        && v.lin_vel.is_finite()
+    {
         sim.position = p;
         sim.rotation = q;
         v.ang_vel = mask(v.ang_vel.flush_subnormal(), slot.locked_axes().0 >> 3);
@@ -385,6 +456,7 @@ pub(super) struct Broad {
     finalized: Vec<Finalized>,
     pub table: PersistentPairTable,
     pub keys: Vec<PairKey>,
+    pub candidates: Vec<PairKey>,
     pub found: Vec<(u32, u32)>,
     pub moved: Vec<u32>,
     blocks: Vec<NarrowBlock>,
@@ -393,6 +465,8 @@ pub(super) struct Broad {
     verifier: DisjointVerifier,
     pub next: Contacts,
     pub wake: Vec<BodyId>,
+    pub static_wakes: Vec<BodyId>,
+    pub supports: Vec<Vec<BodyId>>,
     pub members: Vec<u32>,
     pub sleep: Vec<u32>,
     pub suppressed: Vec<(BodyId, BodyId)>,
@@ -420,26 +494,120 @@ impl<P: WorldPos3> World3dCore<P> {
             block.mesh.clear();
         }
     }
+    // Reverse edges include suspended joints whose anchors may be far outside
+    // either shape. Geometry additions use the inactive BVH separately.
+    pub(super) fn index_slab(&mut self, slab: &SleepingIslandSlab3d<P>, insert: bool) {
+        let key = slab.bodies[0].id;
+        for id in slab.contacts.pairs.iter().flat_map(|p| p.bodies).chain(
+            slab.joints
+                .iter()
+                .flat_map(|j| [j.desc.body_a, j.desc.body_b]),
+        ) {
+            if self
+                .s
+                .slot(id)
+                .is_ok_and(|s| s.body_type() == BodyType::Dynamic && s.set_index != SET_DISABLED)
+            {
+                continue;
+            }
+            let i = id.index as usize;
+            let lists = &mut self.broad.supports;
+            if i >= lists.len() {
+                lists.resize_with(i + 1, Vec::new);
+            }
+            let list = &mut lists[i];
+            match (list.binary_search(&key), insert) {
+                (Ok(k), false) => {
+                    list.remove(k);
+                }
+                (Err(k), true) => list.insert(k, key),
+                _ => {}
+            }
+        }
+    }
+    pub(super) fn plan_static_shape(&mut self, b: BodySim3d<P>, shape: &ShapeDesc3d) -> Res {
+        self.broad.static_wakes.clear();
+        self.collect_overlaps(
+            proxy_bounds(&b, shape, self.s.config.speculative_distance),
+            shape.filter,
+        );
+        self.plan_wakes()
+    }
+    pub(super) fn plan_static_body(&mut self, b: BodySim3d<P>) -> Res {
+        self.broad.static_wakes.clear();
+        let mut cursor = b.head;
+        while let Some(id) = cursor {
+            let sh = self.s.shape(id)?;
+            cursor = sh.next;
+            self.collect_overlaps(
+                proxy_bounds(&b, sh.data(), self.s.config.speculative_distance),
+                sh.data().filter,
+            );
+        }
+        self.plan_wakes()
+    }
+    pub(super) fn collect_overlaps(&mut self, area: Aabb3, filter: CollisionFilter) {
+        if self.s.sets.sleeping_sets.is_empty() {
+            return;
+        }
+        self.inactive
+            .snapshot()
+            .query_aabb_with(area, filter, self.s.config.simd_mode, |i| {
+                let sh = self.s.by_index(i);
+                if let Ok(slot) = self.s.slot(sh.owner)
+                    && slot.set_index >= FIRST_SLEEPING_SET
+                    && filter.matches(sh.data().filter)
+                    && self.s.bounds(sh).intersects(area)
+                {
+                    self.broad.static_wakes.push(sh.owner);
+                }
+            });
+    }
+    pub(super) fn plan_wakes(&mut self) -> Res {
+        self.broad.static_wakes.sort_unstable();
+        self.broad.static_wakes.dedup();
+        for i in 0..self.broad.static_wakes.len() {
+            self.preflight_wake(self.broad.static_wakes[i])?;
+        }
+        Ok(())
+    }
+    pub(super) fn commit_wakes(&mut self) -> Res {
+        for i in 0..self.broad.static_wakes.len() {
+            self.wake_body(self.broad.static_wakes[i])?;
+        }
+        self.broad.static_wakes.clear();
+        Ok(())
+    }
+    pub(super) fn preflight_wake(&mut self, id: BodyId) -> Res {
+        if self.limits.is_none() {
+            return Ok(());
+        }
+        let slot = self.s.slot(id)?;
+        if slot.set_index >= FIRST_SLEEPING_SET {
+            let slab = self.s.sets.sleeping_sets[(slot.set_index - FIRST_SLEEPING_SET) as usize]
+                .clone()
+                .ok_or(BAD)?;
+            for b in &slab.bodies {
+                self.preflight_body(b.id)?;
+            }
+        }
+        Ok(())
+    }
     pub(super) fn wake_all(&mut self) -> Res {
+        self.cold_scans += 1;
+        if self.limits.is_some() {
+            for i in 0..self.s.sets.sleeping_sets.len() {
+                if let Some(s) = &self.s.sets.sleeping_sets[i] {
+                    self.preflight_wake(s.bodies[0].id)?;
+                }
+            }
+        }
         for i in 0..self.s.sets.sleeping_sets.len() {
             if let Some(s) = &self.s.sets.sleeping_sets[i] {
                 self.wake_body(s.bodies[0].id)?;
             }
         }
         Ok(())
-    }
-    // Pool both the directory and its slabs. The heap is a derived index,
-    // so checkpoint writes never detach a shared BinaryHeap allocation.
-    fn directory(&mut self) -> Res<&mut SleepDirectory<P>> {
-        let root = &mut self.s.sets.sleeping_sets;
-        if Arc::get_mut(root).is_none() {
-            let mut spare = self.pools.roots.pop().unwrap_or_default();
-            Arc::get_mut(&mut spare)
-                .ok_or(BAD)?
-                .clone_from(root.as_ref());
-            *root = spare;
-        }
-        Arc::get_mut(root).ok_or(BAD)
     }
     /// Restore every member and cached constraint in the sleeping component.
     pub fn wake_body(&mut self, id: BodyId) -> Res {
@@ -450,13 +618,10 @@ impl<P: WorldPos3> World3dCore<P> {
             }
             return Ok(());
         }
-        let index = slot.set_index - FIRST_SLEEPING_SET;
-        let slab = self
-            .directory()?
-            .get_mut(index as usize)
-            .and_then(Option::take)
-            .ok_or(BAD)?;
-        self.vacant.push(::core::cmp::Reverse(index));
+        self.preflight_wake(id)?;
+        self.s.sets.prepare_sleeping_write(&mut self.pools.roots);
+        let slab = self.s.sets.take_sleeping_set(slot.set_index).ok_or(BAD)?;
+        self.index_slab(&slab, false);
         for &b in &slab.bodies {
             let mut s = self.s.slot(b.id)?;
             let mut cur = b.head;
@@ -499,26 +664,45 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         b.dirty_keys = true;
     }
-    pub(super) fn invalidate(&mut self, id: BodyId, shape: Option<ShapeId>) -> Res {
-        self.s.editable(id)?;
-        self.wake_body(id)?;
-        // Retiring an immovable support must not activate unrelated islands.
-        // A disabled endpoint can also have a suspended joint.
-        let slot = self.s.slot(id)?;
-        if slot.body_type() != BodyType::Dynamic || slot.set_index == SET_DISABLED {
-            for i in 0..self.s.sets.sleeping_sets.len() {
-                if let Some(slab) = &self.s.sets.sleeping_sets[i]
-                    && (slab.contacts.pairs.iter().any(|p| {
-                        p.bodies.contains(&id) && shape.is_none_or(|s| p.shapes.contains(&s))
-                    }) || slab
-                        .joints
-                        .iter()
-                        .any(|j| j.desc.body_a == id || j.desc.body_b == id))
-                {
-                    self.wake_body(slab.bodies[0].id)?;
-                }
+    pub(super) fn plan_dependents(&mut self, id: BodyId) -> Res {
+        if self.limits.is_some()
+            && let Some(list) = self.broad.supports.get(id.index as usize)
+        {
+            for i in 0..list.len() {
+                self.preflight_wake(self.broad.supports[id.index as usize][i])?;
             }
         }
+        Ok(())
+    }
+    pub(super) fn wake_dependents(&mut self, id: BodyId) -> Res {
+        self.plan_dependents(id)?;
+        while let Some(other) = self
+            .broad
+            .supports
+            .get(id.index as usize)
+            .and_then(|list| list.first())
+            .copied()
+        {
+            self.wake_body(other)?;
+        }
+        Ok(())
+    }
+    pub(super) fn invalidate(&mut self, id: BodyId, shape: Option<ShapeId>) -> Res {
+        let slot = self.s.editable(id)?;
+        if let Some(shape) = shape
+            && slot.set_index == SET_STATIC
+        {
+            // A compound static body may support many unrelated islands. Merge
+            // the old footprint with any proposed footprint before waking.
+            let old = self.s.shape(shape)?;
+            self.collect_overlaps(self.s.bounds(old), old.data().filter);
+            self.plan_wakes()?;
+            self.commit_wakes()?;
+        } else {
+            self.wake_body(id)?;
+            self.wake_dependents(id)?;
+        }
+        self.reset_links(id);
         self.forget(id.index, shape);
         let s = &mut self.s;
         let islands = &mut self.islands;
@@ -586,7 +770,7 @@ impl<P: WorldPos3> World3dCore<P> {
         let awake = &self.awake;
         let fat = |i| {
             let sh = s.by_index(i);
-            let Some(p) = sh.proxy else {
+            let Some(p) = self.proxies_by_shape[i as usize] else {
                 return Some(s.bounds(sh));
             };
             let tree = if s.slot(sh.owner).ok()?.set_index == SET_AWAKE {
@@ -646,8 +830,11 @@ impl<P: WorldPos3> World3dCore<P> {
         scheduler: &dyn TaskScheduler,
         filter: &dyn PureParallelContactFilter,
     ) -> Res {
+        let mut unchanged;
+        let mut persistent;
         loop {
             self.publish()?;
+            unchanged = true;
             let b = &mut self.broad;
             if b.dirty_keys {
                 b.keys.retain(|k| b.table.find(*k).is_some());
@@ -655,10 +842,33 @@ impl<P: WorldPos3> World3dCore<P> {
                 b.keys.dedup();
                 b.dirty_keys = false;
             }
-            if self.limits.is_some_and(|v| b.keys.len() > v.2) {
-                return Err(PhysicsError::CapacityExceeded);
+            // Fat bounds only accelerate discovery. Expose the same tight pairs
+            // to capacity checks, filters, scheduling and logging after a refit.
+            let mut tight = |i| {
+                let sh = self.s.by_index(i);
+                let tree = if sh.cold_proxy {
+                    self.profile.inactive_touches += 1;
+                    &self.inactive
+                } else {
+                    &self.awake
+                };
+                self.proxies_by_shape[i as usize]
+                    .and_then(|p| tree.proxy(p))
+                    .map_or_else(|| self.s.bounds(sh), |p| p.tight_aabb)
+            };
+            b.candidates.clear();
+            let limit = self.limits.map_or(usize::MAX, |v| v.2);
+            for &key in &b.keys {
+                let (x, y) = key.shapes();
+                if tight(x).intersects(tight(y)) {
+                    if b.candidates.len() == limit {
+                        return Err(PhysicsError::CapacityExceeded);
+                    }
+                    b.candidates.push(key);
+                }
             }
 
+            b.wake.clear();
             b.next.clear();
             b.suppressed.clear();
             let s = &mut self.s;
@@ -666,17 +876,16 @@ impl<P: WorldPos3> World3dCore<P> {
                 s.contacts.pairs.sort_unstable_by_key(|p| p.key);
             }
             s.links.sort_unstable_by_key(|j| j.id);
-            if !b.keys.is_empty() {
-                for j in &s.links {
-                    if !j.desc.collide_connected {
-                        b.suppressed.push(sorted(j.desc.body_a, j.desc.body_b));
-                    }
+            for j in &s.links {
+                if !j.desc.collide_connected {
+                    b.suppressed.push(sorted(j.desc.body_a, j.desc.body_b));
                 }
-                b.suppressed.sort_unstable();
             }
-            let n = b.partition(b.keys.len())?;
-            let keys = &b.keys;
+            b.suppressed.sort_unstable();
+            let n = b.partition(b.candidates.len())?;
+            let keys = &b.candidates;
             let suppressed = &b.suppressed;
+            let reuse = s.config.enable_warm_starting && keys.len() == s.contacts.pairs.len();
             let clock = self.profile.clock;
             run_disjoint_color_stage(
                 &mut [],
@@ -690,18 +899,15 @@ impl<P: WorldPos3> World3dCore<P> {
                 |mut chunk| {
                     chunk.for_each_batch(|block, lo, hi| {
                         block.error = block
-                            .collide(
-                                s,
-                                &keys[lo[0]..hi[0]],
-                                &self.awake,
-                                suppressed,
-                                filter,
-                                clock,
-                            )
+                            .collide(s, &keys[lo[0]..hi[0]], suppressed, filter, clock)
                             .err();
+                        block.persistent = reuse
+                            && block.error.is_none()
+                            && block.persistent_pairs(&s.contacts.pairs[lo[0]..hi[0]]);
                     })
                 },
             )?;
+            persistent = reuse && b.blocks[..n].iter().all(|block| block.persistent);
             self.profile.mark(1);
             self.profile.candidates = keys.len();
             self.profile.active = 0;
@@ -718,6 +924,16 @@ impl<P: WorldPos3> World3dCore<P> {
                 self.profile.penetration = max_f32(self.profile.penetration, block.penetration);
                 if let Some(err) = block.error {
                     return Err(err);
+                }
+                if persistent {
+                    let lo = b.offsets[index];
+                    let hi = b.offsets[index + 1];
+                    block.refresh(
+                        index * BLOCK_STRIDE,
+                        &mut s.contacts.pairs[lo..hi],
+                        &mut self.events,
+                    );
+                    continue;
                 }
                 let mut cursor = 0;
                 for &(key, count) in &block.hits {
@@ -749,43 +965,9 @@ impl<P: WorldPos3> World3dCore<P> {
                     }
                     let old = s.contacts.pairs.get(prev).filter(|p| p.key == key);
                     b.relink |= old.is_none_or(|p| p.count == 0);
-                    let mut warm = [Warm::default(); 8];
-                    for (m, w) in ms.iter().zip(&mut warm) {
-                        if s.config.enable_warm_starting
-                            && let Some(o) = old.and_then(|p| {
-                                s.contacts
-                                    .warm(p)
-                                    .iter()
-                                    .filter(|o| o.normal.dot(m.normal) > 0.9)
-                                    .max_by(|a, b| {
-                                        a.normal.dot(m.normal).total_cmp(&b.normal.dot(m.normal))
-                                    })
-                            })
-                        {
-                            w.slide = o.slide;
-                            w.roll = o.roll;
-                            w.spin = o.spin;
-                            for (i, p) in m.points().iter().enumerate() {
-                                if let Some(j) = o.ids.iter().position(|&f| f == p.feature_id.0) {
-                                    w.lambda[i] = o.lambda[j];
-                                }
-                            }
-                        }
-                        w.normal = m.normal;
-                        for (i, p) in m.points().iter().enumerate() {
-                            w.ids[i] = p.feature_id.0;
-                        }
-                    }
-                    let touching = ms.iter().any(|m| {
-                        m.points().iter().any(|p| {
-                            p.separation
-                                <= if old.is_some_and(|p| p.touching) && sensor.is_none() {
-                                    1e-5
-                                } else {
-                                    0.0
-                                }
-                        })
-                    });
+                    let was_touching = old.is_some_and(|p| p.touching) && sensor.is_none();
+                    let touching = ms.iter().any(|m| is_touching(m, was_touching));
+                    unchanged &= old.is_some_and(|o| o.touching == touching);
                     let p = Pair {
                         key,
                         shapes: [a.id, c.id],
@@ -796,62 +978,125 @@ impl<P: WorldPos3> World3dCore<P> {
                         start,
                         storage: Storage::Inline1(Default::default()),
                     };
-                    b.next.add(p, &warm[..ms.len()]);
+                    if let [m] = ms
+                        && let Some(Pair {
+                            storage: Storage::Inline1(o),
+                            count: 1,
+                            ..
+                        }) = old
+                        && m.point_count == 4
+                        && o.count == 4
+                        && o.ids == m.points.map(|p| p.feature_id.0)
+                        && s.config.enable_warm_starting
+                        && o.normal.dot(m.normal) > 0.9
+                    {
+                        let w = Warm {
+                            normal: m.normal,
+                            anchors: m.points.map(|p| [p.local_anchor_a, p.local_anchor_b]),
+                            ..*o
+                        };
+                        b.next.pairs.push(Pair {
+                            storage: Storage::Inline1(w),
+                            ..p
+                        });
+                        continue;
+                    }
+                    let warm = b.next.allocate(p);
+                    let mut used = 0u8;
+                    for (m, w) in ms.iter().zip(warm) {
+                        if s.config.enable_warm_starting
+                            && let Some((index, o)) = old.and_then(|p| {
+                                s.contacts
+                                    .warm(p)
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(i, o)| {
+                                        used & (1 << i) == 0 && o.normal.dot(m.normal) > 0.9
+                                    })
+                                    .max_by(|(_, a), (_, b)| {
+                                        a.normal.dot(m.normal).total_cmp(&b.normal.dot(m.normal))
+                                    })
+                            })
+                        {
+                            used |= 1 << index;
+                            w.slide = o.slide;
+                            w.roll = o.roll;
+                            w.spin = o.spin;
+                            transfer_loads(o, m, w);
+                            if old.is_some_and(|p| p.count as usize != ms.len())
+                                && w.lambda.iter().any(|&l| l > 0.)
+                            {
+                                self.profile.warm_transfers += 1;
+                            }
+                        }
+                        w.set_geometry(m);
+                    }
                 }
             }
             if b.wake.is_empty() {
                 break;
             }
             self.profile.mark(2);
+            self.broad
+                .wake
+                .sort_unstable_by_key(|id| ::core::cmp::Reverse(*id));
+            self.broad.wake.dedup();
+            for i in 0..self.broad.wake.len() {
+                self.preflight_wake(self.broad.wake[i])?;
+            }
             while let Some(id) = self.broad.wake.pop() {
                 self.wake_body(id)?;
             }
         }
         let b = &mut self.broad;
         let s = &mut self.s;
-        let mut prev = 0;
-        for p in &b.next.pairs {
-            while prev < s.contacts.pairs.len() && s.contacts.pairs[prev].key < p.key {
-                prev += 1;
+        if !persistent && (!unchanged || s.contacts.pairs.len() != b.next.pairs.len()) {
+            let mut prev = 0;
+            for p in &b.next.pairs {
+                while prev < s.contacts.pairs.len() && s.contacts.pairs[prev].key < p.key {
+                    prev += 1;
+                }
+                if p.touching
+                    && !s
+                        .contacts
+                        .pairs
+                        .get(prev)
+                        .is_some_and(|o| o.key == p.key && o.touching)
+                {
+                    p.event(&mut self.events, ContactEventKind::Begin);
+                }
             }
-            if p.touching
-                && !s
-                    .contacts
-                    .pairs
-                    .get(prev)
-                    .is_some_and(|o| o.key == p.key && o.touching)
-            {
-                p.event(&mut self.events, ContactEventKind::Begin);
+            let mut next = 0;
+            for p in &s.contacts.pairs {
+                while next < b.next.pairs.len() && b.next.pairs[next].key < p.key {
+                    next += 1;
+                }
+                let q = b.next.pairs.get(next).filter(|q| q.key == p.key);
+                if p.touching && !q.is_some_and(|p| p.touching) {
+                    p.event(&mut self.events, ContactEventKind::End);
+                }
+                if q.is_none()
+                    && let Some(i) = p
+                        .bodies
+                        .iter()
+                        .find_map(|b| self.islands.island_of(b.index))
+                {
+                    self.islands.mark_edge_removed(i);
+                }
             }
         }
-        let mut next = 0;
-        for p in &s.contacts.pairs {
-            while next < b.next.pairs.len() && b.next.pairs[next].key < p.key {
-                next += 1;
-            }
-            let q = b.next.pairs.get(next).filter(|q| q.key == p.key);
-            if p.touching && !q.is_some_and(|p| p.touching) {
-                p.event(&mut self.events, ContactEventKind::End);
-            }
-            if q.is_none()
-                && let Some(i) = p
-                    .bodies
-                    .iter()
-                    .find_map(|b| self.islands.island_of(b.index))
-            {
-                self.islands.mark_edge_removed(i);
-            }
+        if !persistent {
+            ::core::mem::swap(&mut s.contacts, &mut b.next);
         }
-        ::core::mem::swap(&mut s.contacts, &mut b.next);
         if s.config.enable_determinism_log {
             let mut h = CanonicalHasher::new("pairs");
-            for k in &b.keys {
+            for k in &b.candidates {
                 h.push_u32(k.shapes().0);
                 h.push_u32(k.shapes().1);
             }
             self.log
                 .record(s.tick + 1, DeterminismStage::BroadPhasePairs, h.finalize());
-            for m in b.blocks[..b.keys.len().div_ceil(BLOCK)]
+            for m in b.blocks[..b.candidates.len().div_ceil(BLOCK)]
                 .iter()
                 .flat_map(|block| &block.manifolds)
             {
@@ -881,6 +1126,7 @@ impl<P: WorldPos3> World3dCore<P> {
         let awake = &mut self.s.sets.awake_set;
         let slots = &self.s.slots;
         let shapes = &self.s.shapes;
+        let proxies = &self.proxies_by_shape;
         let output = &mut self.broad.finalized;
         output.resize(awake.sims.len(), Finalized::Pending);
         for_each_dense_range(
@@ -897,7 +1143,9 @@ impl<P: WorldPos3> World3dCore<P> {
                     let Some(sh) = sim.head.and_then(|id| shapes.get(id.index as usize)) else {
                         continue;
                     };
-                    let Some(proxy) = sh.proxy else { continue };
+                    let Some(proxy) = proxies[sh.id.index as usize] else {
+                        continue;
+                    };
                     if sh.next.is_some() {
                         continue;
                     }
@@ -981,9 +1229,42 @@ impl<P: WorldPos3> World3dCore<P> {
                 while let Some(id) = next {
                     let sh = self.s.shape(id)?;
                     next = sh.next;
-                    self.dirty |=
-                        self.awake
-                            .update_proxy(sh.proxy.ok_or(BAD)?, self.s.bounds(sh), movement);
+                    self.dirty |= self.awake.update_proxy(
+                        self.proxies_by_shape[sh.id.index as usize].ok_or(BAD)?,
+                        self.s.bounds(sh),
+                        movement,
+                    );
+                }
+            }
+        }
+        if c.enable_sleeping {
+            for k in 0..self.s.links.len() {
+                let d = self.s.links[k].desc;
+                let sa = self.s.slot(d.body_a)?;
+                let sb = self.s.slot(d.body_b)?;
+                if sa.set_index >= SET_DISABLED || sb.set_index >= SET_DISABLED {
+                    continue;
+                }
+                let a = self.s.sim(sa);
+                let b = self.s.sim(sb);
+                if d.prevents_sleep(
+                    b.position.sub_to_f32(a.position),
+                    a.rotation,
+                    b.rotation,
+                    c.linear_slop,
+                ) {
+                    for slot in [sa, sb] {
+                        if slot.set_index != SET_AWAKE {
+                            continue;
+                        }
+                        let sim = self.s.sim_mut(slot);
+                        sim.sleep = 0.;
+                        if let Some(id) = self.islands.island_of(sim.id.index)
+                            && let Some((_, _, x, y)) = self.islands.state(id)
+                        {
+                            self.islands.set_state(id, true, 0., x, y);
+                        }
+                    }
                 }
             }
         }
@@ -998,6 +1279,33 @@ impl<P: WorldPos3> World3dCore<P> {
         });
         if !self.broad.sleep.is_empty() {
             self.freeze_ready()?;
+        }
+        Ok(())
+    }
+    // A body can accumulate at most dt of quiet time. Reserve writes for
+    // every possible migration and swap-remove tail before integrating.
+    // Bodies woken during detection already have private pages.
+    pub(super) fn preflight_sleep(&mut self, dt: f32) -> Res {
+        let cfg = self.s.config;
+        if self.limits.is_none() || !cfg.enable_sleeping {
+            return Ok(());
+        }
+        let count = self.s.sets.awake_set.sims.len();
+        let mut eligible = 0;
+        for i in 0..count {
+            let b = &self.s.sets.awake_set.sims[i];
+            if b.sleep + dt < cfg.sleep_time_threshold {
+                continue;
+            }
+            let slot = self.s.slot(b.id)?;
+            if slot.body_type() == BodyType::Dynamic && slot.flags() & body_flags::ENABLE_SLEEP != 0
+            {
+                self.preflight_body(b.id)?;
+                eligible += 1;
+            }
+        }
+        for i in count - eligible..count {
+            self.slot_mut(self.s.sets.awake_set.sims[i].id.index)?;
         }
         Ok(())
     }
@@ -1058,6 +1366,7 @@ impl<P: WorldPos3> World3dCore<P> {
         });
         jobs.sort_unstable_by_key(|s| ::core::cmp::Reverse(s.bodies[0].id));
         while let Some(slab) = self.pools.freezing.pop() {
+            self.index_slab(&slab, true);
             members_for_slab(&slab, &mut self.broad.members);
             for b in &slab.bodies {
                 let s = self.s.slot(b.id)?;
@@ -1065,18 +1374,11 @@ impl<P: WorldPos3> World3dCore<P> {
                 self.proxies(s, false)?;
                 self.take(s)?;
             }
-            let index = if let Some(::core::cmp::Reverse(i)) = self.vacant.pop() {
-                self.directory()?[i as usize] = Some(slab);
-                i
-            } else {
-                let slots = self.directory()?;
-                let i = slots.len() as u32;
-                slots.push(Some(slab));
-                i
-            };
+            self.s.sets.prepare_sleeping_write(&mut self.pools.roots);
+            let set = self.s.sets.alloc_sleeping_set(slab);
             for k in 0..self.broad.members.len() {
                 let s = self.slot_mut(self.broad.members[k])?;
-                s.set_index = FIRST_SLEEPING_SET + index;
+                s.set_index = set;
                 s.local_index = k as u32;
                 let s = *s;
                 self.proxies(s, true)?;
@@ -1126,6 +1428,92 @@ impl<P: WorldPos3> World3dCore<P> {
     }
 }
 
+// Boxes extruded along a common Z axis reduce to planar SAT and a Z interval.
+// For opposing local Y faces, clip the incident edge once and duplicate its
+// endpoints along the extrusion. Compute both Z intervals in their own frames
+// so a large support cannot round away the symmetry of the smaller box.
+fn extruded_faces(
+    a: Vec3,
+    ta: Transform3,
+    b: Vec3,
+    tb: Transform3,
+    limit: f32,
+) -> Option<Manifold3d> {
+    if ta.q.x != 0. || ta.q.y != 0. || tb.q.x != 0. || tb.q.y != 0. {
+        return None;
+    }
+    let d = tb.p - ta.p;
+    let za = d.z.abs() - a.z - b.z;
+    if za > limit {
+        return Some(Default::default());
+    }
+    let t = ta.q.inv_rotate(d);
+    let r = ta.q.inv_rotate(tb.q.rotate(Vec3::X));
+    if r.x <= r.y.abs() {
+        return None;
+    }
+    let u = tb.q.inv_rotate(-d);
+    let gx = t.x.abs() - a.x - (r.x * b.x + r.y.abs() * b.y);
+    let gy = t.y.abs() - a.y - (r.y.abs() * b.x + r.x * b.y);
+    let hx = u.x.abs() - b.x - (r.x * a.x + r.y.abs() * a.y);
+    let hy = u.y.abs() - b.y - (r.y.abs() * a.x + r.x * a.y);
+    let best = max_f32(max_f32(gx, gy), max_f32(hx, hy));
+    if best > limit {
+        return Some(Default::default());
+    }
+    if za >= best || za >= 0. || gx >= best || hx >= best {
+        return None;
+    }
+    let swap = hy > gy + 1e-6;
+    let (h, k, tr, c, s) = if swap {
+        (b, a, tb, u, -r.y)
+    } else {
+        (a, b, ta, t, r.y)
+    };
+    let sign = if c.y > 0. { 1. } else { -1. };
+    let x = c.x + s * sign * k.y;
+    let lo = max_f32(-k.x, (-h.x - x) / r.x);
+    let hi = min_f32(k.x, (h.x - x) / r.x);
+    if lo >= hi {
+        return None;
+    }
+    let n = tr.q.rotate(Vec3::Y * sign);
+    let mut m = Manifold3d {
+        normal: if swap { -n } else { n },
+        point_count: 4,
+        ..Default::default()
+    };
+    // Canonical local face codes for +Y/-Y and -Y/+Y in input order.
+    let face = if (sign > 0.) != swap {
+        8 * 3 + 2
+    } else {
+        8 * 2 + 3
+    };
+    for (i, p) in m.points.iter_mut().enumerate() {
+        let z = if i & 1 == 0 {
+            [max_f32(-a.z, d.z - b.z), max_f32(-b.z, -d.z - a.z)]
+        } else {
+            [min_f32(a.z, d.z + b.z), min_f32(b.z, -d.z + a.z)]
+        };
+        let q = if i < 2 { lo } else { hi };
+        let gap = (c.y + s * q) * sign - r.x * k.y - h.y;
+        if gap > limit {
+            return None;
+        }
+        let first = Vec3::new(x + r.x * q, sign * h.y, z[usize::from(swap)]);
+        let second = Vec3::new(q, -sign * k.y, z[usize::from(!swap)]);
+        (p.local_anchor_a, p.local_anchor_b) = if swap {
+            (second, first)
+        } else {
+            (first, second)
+        };
+        p.separation = gap;
+        p.point = tr.p + tr.q.rotate(first) + n * (gap * 0.5);
+        p.feature_id = geom::FeatureId3d::new(1, face, 0xf0 | i as u8, false);
+    }
+    Some(m)
+}
+
 // For parallel world-axis faces SAT reduces to three interval gaps. Keep
 // edge/corner degeneracies on the general geometry path.
 fn aligned_faces(
@@ -1139,7 +1527,7 @@ fn aligned_faces(
         return None;
     };
     if ta.q != Quat::IDENTITY || tb.q != Quat::IDENTITY {
-        return None;
+        return extruded_faces(a.half_extents, ta, b.half_extents, tb, limit);
     }
     let (a, b) = (a.half_extents, b.half_extents);
     let d = tb.p - ta.p;
@@ -1171,10 +1559,142 @@ fn aligned_faces(
         let tangent = u * u.dot(if i & 1 == 0 { lo } else { hi })
             + v * v.dot(if i & 2 == 0 { lo } else { hi });
         p.local_anchor_a = tangent + product(n, a);
-        p.local_anchor_b = tangent - (d - axis * axis.dot(d)) - product(n, b);
+        let lo_b = (-b).max(-d - a);
+        let hi_b = b.min(-d + a);
+        p.local_anchor_b = u * u.dot(if i & 1 == 0 { lo_b } else { hi_b })
+            + v * v.dot(if i & 2 == 0 { lo_b } else { hi_b })
+            - product(n, b);
         p.point = ta.p + p.local_anchor_a + n * (gap * 0.5);
         p.separation = gap;
-        p.feature_id = geom::FeatureId3d::new(254, face, i as u8, n != axis);
+        p.feature_id = geom::FeatureId3d::new(
+            1,
+            8 * (2 * face + u8::from(n == axis)) + (2 * face + u8::from(n != axis)),
+            0xf0 | i as u8,
+            false,
+        );
     }
     Some(m)
+}
+
+// Give exact features first choice, then match unused local witnesses on both bodies.
+fn transfer_loads(old: &Warm, m: &Manifold3d, new: &mut Warm) {
+    if old.count == 4 && m.point_count == 4 && old.ids == m.points.map(|p| p.feature_id.0) {
+        new.lambda = old.lambda;
+        return;
+    }
+    let mut used = 0u8;
+    let mut matched = 0u8;
+    for (i, p) in m.points().iter().enumerate() {
+        if let Some(j) =
+            (0..old.count).find(|&j| used & (1 << j) == 0 && old.ids[j] == p.feature_id.0)
+        {
+            used |= 1 << j;
+            matched |= 1 << i;
+            new.lambda[i] = old.lambda[j];
+        }
+    }
+    if old.normal.dot(m.normal) < 0.999 || used.count_ones() as usize == old.count {
+        return;
+    }
+    for (i, p) in m.points().iter().enumerate() {
+        if matched & (1 << i) != 0 {
+            continue;
+        }
+        let mut best = 0.005 * 0.005;
+        let mut index = None;
+        for (j, [x, y]) in old.anchors[..old.count].iter().enumerate() {
+            let dist = max_f32(
+                (*x - p.local_anchor_a).length_squared(),
+                (*y - p.local_anchor_b).length_squared(),
+            );
+            if used & (1 << j) == 0 && dist < best {
+                best = dist;
+                index = Some(j)
+            }
+        }
+        if let Some(j) = index {
+            used |= 1 << j;
+            new.lambda[i] = old.lambda[j];
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn planar_box_clip_matches_sat_and_preserves_shared_axis() {
+        let h = Vec3::splat(0.5);
+        let shape = Shape3d::Box(Box3d::try_new(h).unwrap());
+        for angle in [-0.01, 0.01] {
+            for dx in [-0.525, 0.525] {
+                let a = Transform3::default();
+                let b = Transform3 {
+                    p: Vec3::new(dx, 0.998, 0.),
+                    q: Quat::from_axis_angle(Vec3::Z, angle),
+                };
+                for (a, b) in [(a, b), (b, a)] {
+                    let fast = extruded_faces(h, a, h, b, 0.02).unwrap();
+                    let mut sat =
+                        geom::collide_shapes_3d(&shape, a, &shape, b, 0.02, SimdMode::Scalar4);
+                    sat.points.sort_unstable_by_key(|p| p.feature_id);
+                    assert_eq!(fast.point_count, sat.point_count);
+                    assert!((fast.normal - sat.normal).length() < 1e-5);
+                    for (x, y) in fast.points.iter().zip(sat.points) {
+                        assert_eq!(x.feature_id, y.feature_id);
+                        assert_eq!(x.local_anchor_b.z.abs(), 0.5);
+                        assert!((x.separation - y.separation).abs() < 1e-5);
+                        assert!((x.local_anchor_a - y.local_anchor_a).length() < 1e-5);
+                        assert!((x.local_anchor_b - y.local_anchor_b).length() < 1e-5);
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn box_warm_round_trip_and_unique_fallback() {
+        let shape = Shape3d::Box(Box3d::try_new(Vec3::splat(0.5)).unwrap());
+        let ta = Transform3::default();
+        let tb = Transform3 {
+            p: Vec3::Y,
+            q: Quat::IDENTITY,
+        };
+        let flat = aligned_faces(&shape, ta, &shape, tb, 0.02).unwrap();
+        let cache = |m: &Manifold3d| Warm {
+            normal: m.normal,
+            ids: m.points.map(|p| p.feature_id.0),
+            anchors: m.points.map(|p| [p.local_anchor_a, p.local_anchor_b]),
+            lambda: [1., 2., 3., 4.],
+            count: 4,
+            ..Default::default()
+        };
+        for angle in [1e-7, 1e-5, 1e-3] {
+            let q = Quat::from_axis_angle(Vec3::X, angle);
+            let mut tilted = geom::collide_shapes_3d(
+                &shape,
+                ta,
+                &shape,
+                Transform3 { q, ..tb },
+                0.02,
+                SimdMode::Scalar4,
+            );
+            tilted.points.sort_unstable_by_key(|p| p.feature_id);
+            assert_eq!(tilted.point_count, 4);
+            for (a, b) in [(&flat, &tilted), (&tilted, &flat)] {
+                let mut old = cache(a);
+                let mut warm = Warm::default();
+                transfer_loads(&old, b, &mut warm);
+                assert_eq!(warm.lambda, old.lambda);
+                old.ids.fill(0);
+                warm.lambda.fill(0.);
+                transfer_loads(&old, b, &mut warm);
+                assert_eq!(warm.lambda, old.lambda);
+                let mut duplicate = *b;
+                duplicate.points[1] = duplicate.points[0];
+                warm.lambda.fill(0.);
+                transfer_loads(&old, &duplicate, &mut warm);
+                assert_eq!(warm.lambda[1], 0.);
+            }
+        }
+    }
 }

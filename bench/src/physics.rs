@@ -163,47 +163,77 @@ pub(super) fn mesh_patches_and_seam(mode: SimdMode) {
         w.clear_triangle_cache();
         assert_eq!(hash, w.state_digest(DigestMode::ExactInternal).unwrap());
     }
+    let mut reference = Vec::new();
     for scale in [1., -1., 2., -2.] {
-        let mut w = world(-Vec3::Y * 9.81, mode);
-        let mut v = vec![
-            Vec3::new(-5., 0., -5.),
-            Vec3::new(-5., 0., 5.),
-            Vec3::new(5., 0., 5.),
-            Vec3::new(5., 0., -5.),
-        ];
-        for p in &mut v {
-            p.x *= scale;
-        }
-        let mesh = TriMesh3d::try_new(v, vec![[0, 1, 2], [0, 2, 3]]).unwrap();
-        add(
-            &mut w,
-            BodyDesc3d::static_at(Vec3::ZERO),
-            ShapeDesc3d::new(Shape3d::TriMesh(mesh.into())),
-        );
-        let mut d = ball();
-        d.friction = 0.;
-        let mut b = BodyDesc3d::dynamic_at(Vec3::new(-1., 0.5, 0.));
-        b.linear_velocity = Vec3::X * 2.;
-        let (id, _) = add(&mut w, b, d);
-        let mut begins = 0;
-        for _ in 0..60 {
-            tick(&mut w, 1);
-            assert!(finite(&w, id));
-            for e in &w.events().contacts {
-                assert_eq!(e.kind, ContactEventKind::Begin);
-                begins += 1;
+        for reverse in [false, true] {
+            let mut w = world(-Vec3::Y * 9.81, mode);
+            let mut faces = vec![[0, 1, 2], [0, 2, 3]];
+            if reverse {
+                for f in &mut faces {
+                    f.swap(1, 2);
+                }
             }
-            let h = digest(&w);
-            w.clear_triangle_cache();
-            assert_eq!(digest(&w), h);
+            let x = 5. * scale;
+            let mesh = TriMesh3d::try_new(
+                vec![
+                    Vec3::new(-x, 0., -5.),
+                    Vec3::new(-x, 0., 5.),
+                    Vec3::new(x, 0., 5.),
+                    Vec3::new(x, 0., -5.),
+                ],
+                faces,
+            )
+            .unwrap();
+            let mut shape = ShapeDesc3d::new(Shape3d::TriMesh(mesh.into()));
+            // A half turn about Z reflects X on this planar instance. Keep the
+            // same world-space diagonal and traverse it in mirrored directions.
+            let sign = if scale < 0. { -1. } else { 1. };
+            if sign < 0. {
+                shape.local_transform.q = Quat::from_xyzw(0., 0., 1., 0.);
+            }
+            shape.local_transform.p = -Vec3::Y;
+            let (_, ground) = add(&mut w, BodyDesc3d::static_at(Vec3::Y), shape);
+            let mut d = ball();
+            d.friction = 0.;
+            let mut b = BodyDesc3d::dynamic_at(Vec3::new(-sign, 0.5, 0.));
+            b.linear_velocity = Vec3::X * (2. * sign);
+            let (id, slider) = add(&mut w, b, d);
+            tick(&mut w, 1);
+            assert_eq!(w.events().contacts.len(), 1);
+            assert_eq!(w.events().contacts[0].kind, ContactEventKind::Begin);
+            let mut snap = World3dSnapshot::default();
+            w.capture_snapshot(&mut snap);
+            let mut cold = World3d::new();
+            cold.restore_snapshot(&snap).unwrap();
+            assert_eq!(digest(&w), digest(&cold));
+            for i in 0..59 {
+                cold.clear_triangle_cache();
+                tick(&mut cold, 1);
+                tick(&mut w, 1);
+                assert!(finite(&w, id));
+                assert_eq!(digest(&w), digest(&cold));
+                assert!(w.events().contacts.is_empty());
+                assert_eq!(w.events().contacts, cold.events().contacts);
+                assert_eq!(w.events().sensors, cold.events().sensors);
+                let contact = |world: &World3d| {
+                    assert_eq!(world.manifold_count(ground, slider), 1);
+                    let c = world.contact_impulse(ground, slider, 0).unwrap();
+                    assert!(c.load > 0. && c.normal.y > 0.999);
+                    (c.normal, c.load, c.friction, c.rolling, c.twist)
+                };
+                assert_eq!(contact(&w), contact(&cold));
+                let p = pos(&w, id);
+                let mirror = Vec3::new(p.x * sign, p.y, p.z);
+                if reference.len() == i {
+                    reference.push(mirror);
+                } else {
+                    assert!((mirror - reference[i]).length() < 1e-5);
+                }
+            }
+            assert!((pos(&w, id) - Vec3::new(sign, 0.5, 0.)).length() < 0.01);
         }
-        assert_eq!(begins, 1);
-        assert!(
-            (pos(&w, id) - Vec3::new(1., 0.5, 0.)).length() < 0.01,
-            "{:?}",
-            pos(&w, id)
-        );
     }
+    println!("patches=1,2,4,8,4,2,1 mirrored_winding_cases=8 branch_ticks=472");
 }
 
 pub(super) fn friction(mode: SimdMode) {
@@ -359,4 +389,19 @@ pub(super) fn sweeps(mode: SimdMode) {
     }
     println!("sweeps=10000 misses={bad} duplicates={duplicates}");
     assert_eq!((bad, duplicates), (0, 0));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn restored_mesh_branch_matches_warm_seam_motion() {
+        mesh_patches_and_seam(SimdMode::Scalar4);
+    }
+    #[test]
+    fn coupled_rolling_and_friction_stay_passive() {
+        for mode in backend_modes() {
+            friction(mode);
+        }
+    }
 }

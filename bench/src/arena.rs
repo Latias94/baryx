@@ -60,6 +60,8 @@ struct Scene {
     w: World3d,
     bodies: Vec<BodyId>,
     tops: Vec<(BodyId, Vec3)>,
+    initial: Vec<Vec3>,
+    ground: Option<BodyId>,
     joints: Vec<(BodyId, BodyId, Vec3)>,
 }
 fn build(g: &str, mode: SimdMode) -> Scene {
@@ -68,7 +70,7 @@ fn build(g: &str, mode: SimdMode) -> Scene {
         ..Default::default()
     };
     if g != "b6" {
-        floor(&mut a.w);
+        a.ground = Some(floor(&mut a.w).0);
     }
     match g {
         "b1" => {
@@ -80,8 +82,12 @@ fn build(g: &str, mode: SimdMode) -> Scene {
                             i as f32 + 0.5,
                             (z as f32 - 17. + i as f32) * 1.05,
                         );
-                        a.bodies
-                            .push(add(&mut a.w, BodyDesc3d::dynamic_at(p), unit()).0);
+                        let id = add(&mut a.w, BodyDesc3d::dynamic_at(p), unit()).0;
+                        a.bodies.push(id);
+                        a.initial.push(p);
+                        if i == 15 {
+                            a.tops.push((id, p));
+                        }
                     }
                 }
             }
@@ -93,6 +99,7 @@ fn build(g: &str, mode: SimdMode) -> Scene {
                         let p = Vec3::new(x as f32 * 2., i as f32 + 0.5, z as f32 * 2.);
                         let id = add(&mut a.w, BodyDesc3d::dynamic_at(p), unit()).0;
                         a.bodies.push(id);
+                        a.initial.push(p);
                         if i == 49 {
                             a.tops.push((id, p));
                         }
@@ -147,7 +154,59 @@ fn build(g: &str, mode: SimdMode) -> Scene {
     a
 }
 
-pub(super) fn throughput(g: &str, opt: Options, mode: SimdMode, s: &dyn TaskScheduler) -> bool {
+// Sweep fresh AABBs from the committed poses, including newly overlapping pairs.
+fn final_penetration(w: &World3d, ground: BodyId, bodies: &[BodyId], mode: SimdMode) -> f32 {
+    let floor = cube(Vec3::new(256., 0.5, 256.)).shape;
+    let block = unit().shape;
+    let mut items: Vec<_> = std::iter::once(ground)
+        .chain(bodies.iter().copied())
+        .map(|id| {
+            let pose = w.body_transform(id).unwrap();
+            let tr = Transform3 {
+                p: pose.p,
+                q: pose.q,
+            };
+            let shape = if id == ground { &floor } else { &block };
+            (shape.compute_aabb(tr), id, tr, shape)
+        })
+        .collect();
+    items.sort_unstable_by(|a, b| a.0.min.x.total_cmp(&b.0.min.x));
+    let mut peak = 0.;
+    for (i, a) in items.iter().enumerate() {
+        for b in &items[i + 1..] {
+            if b.0.min.x > a.0.max.x {
+                break;
+            }
+            if !a.0.intersects(b.0) {
+                continue;
+            }
+            let (a, b) = if a.1 < b.1 { (a, b) } else { (b, a) };
+            let m = geom::collide_shapes_3d(
+                a.3,
+                Transform3 {
+                    p: Vec3::ZERO,
+                    ..a.2
+                },
+                b.3,
+                Transform3 {
+                    p: b.2.p - a.2.p,
+                    ..b.2
+                },
+                0.,
+                mode,
+            );
+            for p in m.points() {
+                if !p.separation.is_finite() {
+                    return f32::INFINITY;
+                }
+                peak = max_f32(peak, -p.separation);
+            }
+        }
+    }
+    peak
+}
+
+pub(super) fn throughput(g: &str, opt: Options, mode: SimdMode, s: &dyn TaskScheduler) -> Outcome {
     let mut a = build(g, mode);
     let w = &mut a.w;
     println!(
@@ -168,8 +227,18 @@ pub(super) fn throughput(g: &str, opt: Options, mode: SimdMode, s: &dyn TaskSche
     };
     let (mut pen, mut drift, mut max, mut rms, mut prior) = (0f32, 0f32, 0f32, 0f64, 0f64);
     let mut ok = true;
-    let mut compression = 0f32;
+    let mut settlement = 0f32;
+    let mut min_top = f32::INFINITY;
+    let mut spread = Vec3::ZERO;
+    let mut horizontal = 0.;
+    let mut first = None;
+    let mut origins = Vec::with_capacity(a.tops.len());
+    let tail_start = (warm + n).saturating_sub(600);
+    let mut cpu = None;
     for t in 0..warm + n {
+        if t == warm {
+            cpu = cpu_ms();
+        }
         let start = Instant::now();
         w.step_with_scheduler(DT, s).unwrap();
         let elapsed = start.elapsed().as_secs_f64() * 1000.;
@@ -183,13 +252,25 @@ pub(super) fn throughput(g: &str, opt: Options, mode: SimdMode, s: &dyn TaskSche
         ok &= w.events().quarantined.is_empty()
             && p.penetration.is_finite()
             && a.bodies.iter().all(|&b| finite(w, b));
+        if p.penetration > 0.01 {
+            first.get_or_insert(t + 1);
+        }
+        for (id, initial) in a.bodies.iter().zip(&a.initial) {
+            let d = pos(w, *id) - *initial;
+            spread = spread.max(d.abs());
+            horizontal = max_f32(horizontal, Vec2::new(d.x, d.z).length());
+        }
+        for &(id, initial) in &a.tops {
+            let current = pos(w, id);
+            min_top = baryx::foundation::math::min_f32(min_top, current.y);
+            if t == tail_start {
+                settlement = max_f32(settlement, (initial.y - current.y).abs());
+                origins.push(current);
+            }
+        }
         if opt.profile && (t == 0 || (t + 1) % 600 == 0) {
-            if g == "b1" {
-                let top = a.bodies[a.bodies.len() - 30..]
-                    .iter()
-                    .map(|&id| pos(w, id).y)
-                    .fold(f32::MAX, baryx::foundation::math::min_f32);
-                print!("lowest_top_m={top:.4} ");
+            if !a.tops.is_empty() {
+                print!("min_top_y_m={min_top:.5} ");
             }
             println!(
                 "tick={} pen_m={} active={} last_ms={elapsed:.3}",
@@ -201,13 +282,8 @@ pub(super) fn throughput(g: &str, opt: Options, mode: SimdMode, s: &dyn TaskSche
         let tail = t + 600 >= warm + n;
         if tail {
             pen = max_f32(pen, p.penetration);
-            for (id, origin) in &mut a.tops {
-                let p = pos(w, *id);
-                if t == (warm + n).saturating_sub(600) {
-                    compression = max_f32(compression, (origin.y - p.y).abs());
-                    origin.y = p.y;
-                }
-                let d = p - *origin;
+            for (&(id, _), &origin) in a.tops.iter().zip(&origins) {
+                let d = pos(w, id) - origin;
                 drift = max_f32(drift, Vec2::new(d.x, d.z).length() + d.y.abs());
             }
         }
@@ -230,8 +306,25 @@ pub(super) fn throughput(g: &str, opt: Options, mode: SimdMode, s: &dyn TaskSche
             }
         }
     }
+    report_cpu(cpu, n);
     if opt.profile {
         samples.report();
+    }
+    if let Some(ground) = a.ground {
+        let post = final_penetration(w, ground, &a.bodies, mode);
+        if post > 0.01 {
+            first.get_or_insert(warm + n);
+        }
+        let exceed = first.map_or_else(|| "none".to_owned(), |t| t.to_string());
+        let drop = a.tops[0].1.y - min_top;
+        println!(
+            "tops={} tail_start_tick={} initial_settlement_m={settlement:.7} tail_drift_m={drift:.7} min_top_y_m={min_top:.7} max_top_drop_m={drop:.7} spread_x_m={:.7} spread_z_m={:.7} max_horizontal_spread_m={horizontal:.7} first_exceed_tick={exceed} tail_pre_integration_pen_m={pen:.8} final_post_integration_pen_m={post:.8}",
+            a.tops.len(),
+            tail_start + 1,
+            spread.x,
+            spread.z
+        );
+        ok &= post <= 0.01 && origins.len() == a.tops.len();
     }
     ok &= match g {
         "b1" => pen <= 0.01,
@@ -246,10 +339,37 @@ pub(super) fn throughput(g: &str, opt: Options, mode: SimdMode, s: &dyn TaskSche
             _ => stats.1 <= 16.67,
         };
     println!(
-        "{g} {:?} ticks={} pen_m={pen:.7} drift_m={drift:.7} initial_compression_m={compression:.7} rms_m={rms:.7} max_m={max:.7} prior_rms_m={prior:.7} verdict={:?} speed={speed}",
-        w.provenance().simd_level,
-        w.step_index(),
-        verdict(ok)
+        "{g} ticks={} rms_m={rms:.7} max_m={max:.7} prior_rms_m={prior:.7}",
+        w.step_index()
     );
-    ok && speed
+    Outcome::timed(ok, (s.worker_count() == 8).then_some(speed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn final_check_discovers_new_pairs_and_floor_overlap() {
+        let mut w = world(Vec3::ZERO, SimdMode::Scalar4);
+        let ground = floor(&mut w).0;
+        let a = add(&mut w, BodyDesc3d::dynamic_at(Vec3::Y), unit()).0;
+        let b = add(&mut w, BodyDesc3d::dynamic_at(Vec3::Y * 3.), unit()).0;
+        w.step(DT).unwrap();
+        assert_eq!(
+            final_penetration(&w, ground, &[a, b], SimdMode::Scalar4),
+            0.
+        );
+        w.set_body_transform(b, Vec3::Y * 1.75, Quat::IDENTITY)
+            .unwrap();
+        assert_eq!(
+            final_penetration(&w, ground, &[a, b], SimdMode::Scalar4),
+            0.25
+        );
+        w.set_body_transform(a, Vec3::Y * 0.375, Quat::IDENTITY)
+            .unwrap();
+        assert_eq!(
+            final_penetration(&w, ground, &[a, b], SimdMode::Scalar4),
+            0.125
+        );
+    }
 }

@@ -1,20 +1,4 @@
 use super::*;
-/// Select the public or replay-sensitive digest.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DigestMode {
-    /// Pose, velocity and sleep status.
-    PublicCanonical,
-    /// All simulation inputs, topology and persistent caches.
-    ExactInternal,
-}
-impl From<baryx_core::rollback::DigestMode> for DigestMode {
-    fn from(v: baryx_core::rollback::DigestMode) -> Self {
-        match v {
-            baryx_core::rollback::DigestMode::Semantic => Self::PublicCanonical,
-            _ => Self::ExactInternal,
-        }
-    }
-}
 /// Single precision rollback slot.
 pub type World3dSnapshot = Snapshot<Vec3>;
 /// Hybrid precision rollback slot.
@@ -34,6 +18,7 @@ pub struct Snapshot<P: WorldPos3> {
     valid: bool,
     cold_changed: bool,
     limits: Option<(usize, usize, usize)>,
+    pages: usize,
 }
 impl<P: WorldPos3> RollbackSnapshot for Snapshot<P> {
     fn step_index(&self) -> u64 {
@@ -41,6 +26,19 @@ impl<P: WorldPos3> RollbackSnapshot for Snapshot<P> {
     }
 }
 impl<P: WorldPos3> Snapshot<P> {
+    /// Whether both captures share every cold root, without walking individual pages.
+    pub fn shares_cold_roots(&self, other: &Self) -> bool {
+        let (a, b) = (&self.s, &other.s);
+        self.valid
+            && other.valid
+            && Arc::ptr_eq(&a.ids, &b.ids)
+            && Arc::ptr_eq(&a.cold, &b.cold)
+            && Arc::ptr_eq(&a.chunks, &b.chunks)
+            && Arc::ptr_eq(&a.sets.sleeping_sets, &b.sets.sleeping_sets)
+            && a.slots.shares_directory_with(&b.slots)
+            && a.shapes.shares_directory_with(&b.shapes)
+            && a.users.shares_directory_with(&b.users)
+    }
     /// Live Tier-1 payload, excluding shared directories and unused capacity.
     pub fn estimated_tier1_bytes(&self) -> usize {
         self.s.bytes() + self.extensions.iter().map(|e| e.bytes.len()).sum::<usize>()
@@ -67,18 +65,8 @@ impl<P: WorldPos3> State<P> {
         ::core::mem::replace(&mut d.slots, self.slots.clone()).recycle_into(&mut pools.body);
         ::core::mem::replace(&mut d.users, self.users.clone()).recycle_into(&mut pools.user);
         ::core::mem::replace(&mut d.shapes, self.shapes.clone()).recycle_into(&mut pools.shape);
-        if !Arc::ptr_eq(&self.sets.sleeping_sets, &d.sets.sleeping_sets) {
-            let mut old =
-                ::core::mem::replace(&mut d.sets.sleeping_sets, self.sets.sleeping_sets.clone());
-            if let Some(slots) = Arc::get_mut(&mut old) {
-                for slab in slots.drain(..).flatten() {
-                    if Arc::strong_count(&slab) == 1 {
-                        pools.sleep.push(slab);
-                    }
-                }
-                pools.roots.push(old);
-            }
-        }
+        self.sets
+            .copy_sleeping_into_pooled(&mut d.sets, &mut pools.roots, &mut pools.sleep);
         let a = &self.sets.awake_set;
         let b = &mut d.sets.awake_set;
         b.sims.clone_from(&a.sims);
@@ -88,6 +76,25 @@ impl<P: WorldPos3> State<P> {
         d.links.clone_from(&self.links);
         d.pending.contacts.clone_from(&self.pending.contacts);
         d.pending.sensors.clone_from(&self.pending.sensors);
+    }
+}
+impl<P> Pools<P> {
+    fn reserve_cow(&mut self, bodies: usize, shapes: usize, pages: usize) -> Res {
+        self.body.try_reserve_pages(pages)?;
+        self.shape.try_reserve_pages(pages)?;
+        self.user.try_reserve_pages(pages)?;
+        self.body
+            .try_reserve_directories(17, bodies.div_ceil(256))?;
+        self.shape
+            .try_reserve_directories(17, shapes.div_ceil(256))?;
+        self.user
+            .try_reserve_directories(17, bodies.div_ceil(512))?;
+        Ok(())
+    }
+    fn install_cow(&mut self, other: Self) {
+        self.body = other.body;
+        self.shape = other.shape;
+        self.user = other.user;
     }
 }
 impl<P: WorldPos3> World3dCore<P> {
@@ -115,26 +122,28 @@ impl<P: WorldPos3> World3dCore<P> {
         pairs: usize,
         pages: usize,
     ) -> Res {
-        if bodies < self.body_count()
-            || shapes < self.s.ids.shape.live_count()
-            || pairs < self.broad.table.len()
-            || [bodies, shapes, pairs].into_iter().any(|v| v > 16_777_216)
-            || pages > 8192
-        {
-            return Err(PhysicsError::CapacityExceeded);
-        }
+        check(
+            bodies >= self.body_count()
+                && shapes >= self.s.ids.shape.live_count()
+                && pairs >= self.broad.candidates.len()
+                && [bodies, shapes, pairs].into_iter().all(|v| v <= 16_777_216)
+                && pages <= 8192,
+        )?;
         let a = &mut self.s.sets.awake_set;
         reserve(&mut a.sims, bodies)?;
         reserve(&mut a.states, bodies)?;
         reserve(&mut a.body_indices, bodies)?;
+        reserve(&mut self.proxies_by_shape, shapes)?;
         let b = &mut self.broad;
         reserve(&mut b.found, pairs)?;
         reserve(&mut b.keys, pairs)?;
+        reserve(&mut b.candidates, pairs)?;
         reserve(&mut b.moved, shapes)?;
         reserve(&mut b.members, bodies)?;
         reserve(&mut b.sleep, bodies)?;
         reserve(&mut self.pools.freezing, bodies)?;
         reserve(&mut b.wake, bodies)?;
+        reserve(&mut b.static_wakes, bodies)?;
         b.partition(pairs)?;
         reserve(&mut b.next.pairs, pairs)?;
         reserve(&mut self.s.contacts.pairs, pairs)?;
@@ -143,28 +152,35 @@ impl<P: WorldPos3> World3dCore<P> {
             reserve(&mut e.sensors, pairs)?;
             reserve(&mut e.quarantined, bodies)?;
         }
-        self.pools.body.reserve_pages(pages);
-        self.pools.shape.reserve_pages(pages);
-        self.pools.user.reserve_pages(pages);
-        self.pools
-            .body
-            .reserve_directories(17, bodies.div_ceil(256));
-        self.pools
-            .shape
-            .reserve_directories(17, shapes.div_ceil(256));
-        self.pools
-            .user
-            .reserve_directories(17, bodies.div_ceil(512));
-        self.vacant
-            .try_reserve(bodies)
-            .map_err(|_| PhysicsError::CapacityExceeded)?;
+        self.s.sets.try_reserve_sleeping_vacancies(bodies)?;
+        reserve(&mut self.pools.roots, 17)?;
+        reserve(&mut self.pools.sleep, pages)?;
         while self.pools.roots.len() < 17 {
-            self.pools.roots.push(Arc::new(Vec::with_capacity(bodies)));
+            let mut root = Vec::new();
+            reserve(&mut root, bodies)?;
+            self.pools.roots.push(Arc::new(root));
         }
         while self.pools.sleep.len() < pages {
             self.pools.sleep.push(Arc::default());
         }
+        // The foundation cache only grows. A new hard budget must not
+        // inherit spare pages (or a recycling limit) from the old one.
+        let widths = (
+            bodies.max(self.s.slots.len()),
+            shapes.max(self.s.shapes.len()),
+        );
+        if pages != self.pages || self.limits.is_none() {
+            let mut next = Pools::default();
+            next.reserve_cow(widths.0, widths.1, pages)?;
+            self.pools.install_cow(next);
+        } else {
+            self.pools.reserve_cow(widths.0, widths.1, pages)?;
+        }
+        self.s.slots.resize_default(bodies);
+        self.s.shapes.resize_default(shapes);
+        self.s.users.resize_default(bodies);
         self.limits = Some((bodies, shapes, pairs));
+        self.pages = pages;
         Ok(())
     }
     /// Reuse an existing ring slot, returning obsolete unique pages to the pools.
@@ -172,6 +188,7 @@ impl<P: WorldPos3> World3dCore<P> {
         self.s.copy_to(&mut out.s, &mut self.pools);
         out.valid = true;
         out.limits = self.limits;
+        out.pages = self.pages;
         out.cold_changed = self.broad.cold_changed;
         out.extensions
             .resize_with(self.extensions.len(), Default::default);
@@ -194,27 +211,42 @@ impl<P: WorldPos3> World3dCore<P> {
         {
             return Err(BAD);
         }
-        for (e, x) in self.extensions.iter_mut().zip(&snap.extensions) {
-            e.restore_tier1(&x.bytes)?;
+        let mut next = None;
+        if snap.limits.is_some() && (self.limits != snap.limits || self.pages != snap.pages) {
+            let mut pools = Pools::default();
+            pools.reserve_cow(snap.s.slots.len(), snap.s.shapes.len(), snap.pages)?;
+            next = Some(pools);
+        }
+        // The extension interface accepts opaque bytes. Journal each original
+        // payload, including the failing extension in case it partially wrote.
+        let undo = &mut self.pools.extension_backup;
+        undo.resize_with(self.extensions.len(), Vec::new);
+        for (e, old) in self.extensions.iter().zip(undo.iter_mut()) {
+            old.clear();
+            e.capture_tier1(old);
+        }
+        for (i, x) in snap.extensions.iter().enumerate() {
+            if let Err(err) = self.extensions[i].restore_tier1(&x.bytes) {
+                for (e, old) in self.extensions[..=i].iter_mut().zip(&undo[..=i]).rev() {
+                    let _ = e.restore_tier1(old);
+                }
+                return Err(err);
+            }
+        }
+        if let Some(pools) = next {
+            self.pools.install_cow(pools);
         }
         let same = self.s.shapes.shares_directory_with(&snap.s.shapes)
             && Arc::ptr_eq(&self.s.chunks, &snap.s.chunks);
         for &i in &self.s.sets.awake_set.body_indices {
             self.islands.remove_body(i);
         }
-        if !Arc::ptr_eq(&self.s.sets.sleeping_sets, &snap.s.sets.sleeping_sets) {
-            self.vacant.clear();
-            for (i, slab) in snap.s.sets.sleeping_sets.iter().enumerate() {
-                if slab.is_none() {
-                    self.vacant.push(::core::cmp::Reverse(i as u32));
-                }
-            }
-        }
         // BVHs are runtime caches. Only changed cold instance pages can own
         // different inactive proxies. Never pin published trees in ring slots.
         let mut cold_changed = self.broad.cold_changed || snap.cold_changed;
         self.broad.moved.clear();
         if !same {
+            self.cold_scans += 1;
             let current = &self.s;
             let target = &snap.s;
             for page in 0..current.shapes.page_count().max(target.shapes.page_count()) {
@@ -224,21 +256,19 @@ impl<P: WorldPos3> World3dCore<P> {
                 for i in page * 256..(page + 1) * 256 {
                     let cold = |s: &State<P>| {
                         let sh = s.shapes.get(i)?;
-                        let p = sh.proxy?;
-                        (s.slot(sh.owner).ok()?.set_index != SET_AWAKE).then_some((
-                            sh.id,
-                            p,
-                            s.bounds(sh),
-                            sh.data().filter,
-                        ))
+                        if !sh.cold_proxy {
+                            return None;
+                        }
+                        Some((sh.id, s.bounds(sh), sh.data().filter))
                     };
                     let from = cold(current);
                     let to = cold(target);
                     if from == to {
                         continue;
                     }
-                    if let Some((_, p, _, _)) = from {
-                        self.inactive.remove_proxy(p);
+                    if from.is_some() {
+                        self.inactive
+                            .remove_proxy(self.proxies_by_shape[i].take().ok_or(BAD)?);
                         cold_changed = true;
                     }
                     if to.is_some() {
@@ -251,13 +281,28 @@ impl<P: WorldPos3> World3dCore<P> {
                 self.broad.table.remove_pair(k);
             }
             while let Some(p) = self.awake.active_proxy(0) {
+                if let Some(sh) = self.awake.proxy(p) {
+                    self.proxies_by_shape[sh.leaf_id as usize] = None;
+                }
                 self.awake.remove_proxy(p);
             }
             self.broad.chunks_changed = true;
         }
+        let reindex = !Arc::ptr_eq(&self.s.sets.sleeping_sets, &snap.s.sets.sleeping_sets);
         snap.s.copy_to(&mut self.s, &mut self.pools);
+        if reindex {
+            self.cold_scans += 1;
+            for list in &mut self.broad.supports {
+                list.clear();
+            }
+            for slab in snap.s.sets.sleeping_sets.iter().flatten() {
+                self.index_slab(slab, true);
+            }
+        }
         self.broad.relink = true;
+        self.proxies_by_shape.resize(self.s.shapes.len(), None);
         self.limits = snap.limits;
+        self.pages = snap.pages;
         self.events.clear_preserving_capacity();
         self.log.clear();
         for k in 0..self.broad.moved.len() {
@@ -271,9 +316,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 i,
                 id.raw(),
             )?;
-            if sh.proxy != Some(proxy) {
-                self.shape_mut(id)?.proxy = Some(proxy);
-            }
+            self.proxies_by_shape[i as usize] = Some(proxy);
         }
         self.broad.cold_changed = cold_changed;
         self.dirty = true;
@@ -286,8 +329,11 @@ impl<P: WorldPos3> World3dCore<P> {
                 next = sh.next;
                 let bounds = self.s.bounds(sh);
                 if same {
-                    self.awake
-                        .update_proxy(sh.proxy.ok_or(BAD)?, bounds, Vec3::ZERO);
+                    self.awake.try_update_proxy(
+                        self.proxies_by_shape[id.index as usize].ok_or(BAD)?,
+                        bounds,
+                        Vec3::ZERO,
+                    )?;
                 } else {
                     let p = self.awake.insert_proxy(
                         bounds,
@@ -296,9 +342,7 @@ impl<P: WorldPos3> World3dCore<P> {
                         id.index,
                         id.raw(),
                     )?;
-                    if sh.proxy != Some(p) {
-                        self.shape_mut(id)?.proxy = Some(p);
-                    }
+                    self.proxies_by_shape[id.index as usize] = Some(p);
                 }
             }
         }
@@ -341,8 +385,8 @@ impl<P: WorldPos3> World3dCore<P> {
         Ok(h.finalize())
     }
     /// Compute a canonical, width-independent BLAKE3 state digest.
-    pub fn state_digest(&self, mode: impl Into<DigestMode>) -> Res<[u8; 32]> {
-        let exact = mode.into() == DigestMode::ExactInternal;
+    pub fn state_digest(&self, mode: DigestMode) -> Res<[u8; 32]> {
+        let exact = mode == DigestMode::ExactInternal;
         let mut h = CanonicalHasher::new("baryx.world3d.v1");
         let s = &self.s;
         h.push_u64(s.tick);
@@ -384,14 +428,14 @@ impl<P: WorldPos3> World3dCore<P> {
             }
             if let Some((a, b, c)) = self.limits {
                 h.push_u32(1);
-                for n in [a, b, c] {
+                for n in [a, b, c, self.pages] {
                     h.push_u64(n as u64)
                 }
             } else {
                 h.push_u32(0);
             }
         }
-        for i in 0..s.slots.len() {
+        for i in 0..s.ids.body.high_water_mark() {
             let slot = *s.slots.get(i).ok_or(BAD)?;
             if !slot.is_alive() {
                 continue;
@@ -442,7 +486,7 @@ impl<P: WorldPos3> World3dCore<P> {
         if !exact {
             return Ok(h.finalize());
         }
-        for i in 0..s.shapes.len() {
+        for i in 0..s.ids.shape.high_water_mark() {
             let sh = s.by_index(i as u32);
             if sh.id.is_null() {
                 continue;
@@ -584,6 +628,11 @@ fn constraints(h: &mut CanonicalHasher, contacts: &Contacts, links: &[Link]) -> 
             h.push_vec3(w.slide)?;
             h.push_vec3(w.roll)?;
             h.push_f32(w.spin)?;
+            h.push_u32(w.count as u32);
+            for [x, y] in w.anchors {
+                h.push_vec3(x)?;
+                h.push_vec3(y)?;
+            }
             for v in w.ids {
                 h.push_u32(v);
             }

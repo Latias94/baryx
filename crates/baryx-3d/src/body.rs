@@ -145,7 +145,7 @@ impl ShapeDesc3d {
 /// One cache line of mutable solver state. Deltas are in the world frame.
 #[derive(Clone, Copy, Debug, Default)]
 #[repr(C, align(64))]
-pub struct BodyState3d {
+pub(crate) struct BodyState3d {
     /// Centre-of-mass velocity in m/s.
     pub lin_vel: Vec3,
     /// Reserved solver flags.
@@ -232,7 +232,7 @@ pub(crate) fn check(x: bool) -> Result<(), PhysicsError> {
     if x {
         Ok(())
     } else {
-        Err(PhysicsError::DegenerateShape)
+        Err(PhysicsError::InvalidParameter)
     }
 }
 pub(crate) fn finite(x: bool) -> Result<(), PhysicsError> {
@@ -345,7 +345,7 @@ pub(crate) fn anchor_mass(a: &Rigid, b: &Rigid, ra: Vec3, rb: Vec3) -> SymMat3 {
     let x = response(a, b, ra, rb, Vec3::X);
     let y = response(a, b, ra, rb, Vec3::Y);
     let z = response(a, b, ra, rb, Vec3::Z);
-    let mut k = SymMat3 {
+    let k = SymMat3 {
         xx: x.x,
         xy: x.y,
         xz: x.z,
@@ -353,27 +353,7 @@ pub(crate) fn anchor_mass(a: &Rigid, b: &Rigid, ra: Vec3, rb: Vec3) -> SymMat3 {
         yz: y.z,
         zz: z.z,
     };
-    if k.xx > 0.0 && k.yy > 0.0 && k.zz > 0.0 {
-        return k.inverse_or_zero();
-    }
-    // A locked direction through the COM can have an exactly zero response
-    // row. Invert the remaining block by padding only those empty rows with
-    // independent pivots at the block's scale, then discard their impulses.
-    let scale = max_f32(k.xx, max_f32(k.yy, k.zz));
-    let mut empty = 0;
-    if x == Vec3::ZERO {
-        k.xx = scale;
-        empty |= 1;
-    }
-    if y == Vec3::ZERO {
-        k.yy = scale;
-        empty |= 2;
-    }
-    if z == Vec3::ZERO {
-        k.zz = scale;
-        empty |= 4;
-    }
-    locked(k.inverse_or_zero(), empty)
+    crate::mass::solve_spd3(k)
 }
 
 pub(crate) fn gyro(i: SymMat3, w0: Vec3, h: f32) -> Vec3 {

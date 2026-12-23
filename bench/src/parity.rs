@@ -1,5 +1,55 @@
 use super::*;
-fn mixed(mode: SimdMode, scheduler: &dyn TaskScheduler) -> [[u8; 32]; 6] {
+use baryx::foundation::hash::CanonicalHasher;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) struct Checkpoint([[u8; 32]; 2]);
+impl Checkpoint {
+    pub fn read<P: WorldPos3>(w: &World3dCore<P>) -> Self {
+        Self([DigestMode::ExactInternal, DigestMode::Semantic].map(|m| w.state_digest(m).unwrap()))
+    }
+    pub fn print(self, gate: &str, branch: &str, step: usize) {
+        let [exact, semantic] = self
+            .0
+            .map(|bytes| bytes.map(|x| format!("{x:02x}")).concat());
+        println!(
+            "parity_v1 gate={gate} branch={branch} checkpoint={step} ExactInternal={exact} Semantic={semantic}"
+        );
+    }
+}
+
+// Bind both signed coordinate scenes and all query results into the final record.
+pub(super) struct Transcript([CanonicalHasher; 2]);
+impl Transcript {
+    pub fn new(scene: &str) -> Self {
+        Self([CanonicalHasher::new(scene), CanonicalHasher::new(scene)])
+    }
+    pub fn hit(&mut self, hit: &WorldRayHit3d<DVec3>) {
+        for h in &mut self.0 {
+            h.push_f64(hit.t).unwrap();
+            h.push_dvec3(hit.point).unwrap();
+            h.push_vec3(hit.normal).unwrap();
+            h.push_u64(hit.body_id.raw());
+            h.push_u64(hit.shape_id.raw());
+            h.push_u32(hit.subshape_id);
+        }
+    }
+    pub fn record(&mut self, w: &World3dF64, gate: &str, sign: f64, step: usize) {
+        let state = Checkpoint::read(w);
+        state.print(gate, if sign < 0. { "negative" } else { "positive" }, step);
+        for (h, bytes) in self.0.iter_mut().zip(state.0) {
+            h.push_f64(sign).unwrap();
+            h.push_u64(step as u64);
+            for word in bytes.as_chunks::<4>().0 {
+                h.push_u32(u32::from_le_bytes(*word));
+            }
+        }
+    }
+    pub fn finish(self, gate: &str, step: usize) {
+        Checkpoint(self.0.map(|h| h.finalize())).print(gate, "final", step);
+    }
+}
+
+fn mixed(mode: SimdMode, scheduler: &dyn TaskScheduler) -> [Checkpoint; 6] {
     let mut w = world(-Vec3::Y * 9.81, mode);
     let mut c = *w.config();
     c.simd_mode = mode;
@@ -62,37 +112,69 @@ fn mixed(mode: SimdMode, scheduler: &dyn TaskScheduler) -> [[u8; 32]; 6] {
         d.angular_velocity = Vec3::new(0.01, 0.02, 0.03);
         add(&mut w, d, unit());
     }
-    let mut history = [[0; 32]; 6];
+    let mut history = [Checkpoint::default(); 6];
     for (i, state) in history.iter_mut().enumerate() {
         w.step_with_scheduler(DT, scheduler).unwrap();
         assert!(w.events().quarantined.is_empty());
         if i == 0 {
             assert_eq!(w.manifold_count(a, b), 8);
         }
-        *state = digest(&w);
+        *state = Checkpoint::read(&w);
     }
     history
 }
 
-pub(super) fn verify(workers: bool) {
+pub(super) fn verify(gate: &str) -> Outcome {
     let oracle = mixed(SimdMode::Scalar4, &InlineScheduler);
-    for mode in [SimdMode::Scalar4, SimdMode::Wide4, WIDE] {
-        let provenance = world(Vec3::ZERO, mode).provenance();
-        let measured = mixed(mode, &InlineScheduler);
-        println!(
-            "backend={:?} ticks={} final_digest={:02x?}",
-            provenance.simd_level,
-            measured.len(),
-            measured[5]
+    for (i, state) in oracle.iter().enumerate() {
+        state.print(
+            gate,
+            if i + 1 == oracle.len() {
+                "final"
+            } else {
+                "mixed"
+            },
+            i + 1,
         );
-        assert_eq!(measured, oracle);
-        if workers {
+    }
+    let mut verified = Vec::new();
+    for mode in backend_modes() {
+        let (solver, geometry) = provenance(mode);
+        if verified.contains(&solver) || !available(mode, solver) {
+            println!("requested={mode:?} solver={solver:?} coverage_status=Uncovered");
+            continue;
+        }
+        assert_eq!(mixed(mode, &InlineScheduler), oracle, "{mode:?} inline");
+        if gate == "d2" && !cfg!(target_arch = "wasm32") {
             for n in 1..=16 {
                 let pool = ResidentThreadPool::new(n);
                 assert_eq!(pool.worker_count(), n);
                 assert_eq!(mixed(mode, &pool), oracle, "{mode:?} {n}T");
             }
         }
+        verified.push(solver);
+        println!(
+            "requested={mode:?} solver={solver:?} narrowphase={geometry:?} bvh={geometry:?} ticks=6 workers={} digest_match=true",
+            if gate == "d2" && !cfg!(target_arch = "wasm32") {
+                "1..16"
+            } else {
+                "inline"
+            }
+        );
+    }
+    for name in ["Scalar4", "Sse2", "Avx2", "Neon", "Wasm128"] {
+        if !verified.iter().any(|x| format!("{x:?}") == name) {
+            println!("backend={name} coverage_status=Uncovered");
+        }
+    }
+    println!("verified_backends={} coverage_scope=host", verified.len());
+    Outcome {
+        coverage: Some(if gate == "d2" {
+            !cfg!(target_arch = "wasm32")
+        } else {
+            verified.len() > 1
+        }),
+        ..Default::default()
     }
 }
 fn setup(mode: SimdMode) -> (World3d, BodyId) {

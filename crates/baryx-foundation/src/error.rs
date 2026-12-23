@@ -9,6 +9,8 @@ pub enum PhysicsError {
     NonFinite,
     /// A generational handle is stale, null, or out of bounds.
     InvalidHandle,
+    /// A finite parameter is outside its allowed range.
+    InvalidParameter,
     /// A shape failed absolute-thickness or geometric validity checks.
     DegenerateShape,
     /// A concave shape (e.g. `TriMesh` or `HeightField`) was attached to a dynamic body.
@@ -24,6 +26,7 @@ impl fmt::Display for PhysicsError {
         match self {
             Self::NonFinite => f.write_str("non-finite floating-point input"),
             Self::InvalidHandle => f.write_str("invalid or stale physics handle"),
+            Self::InvalidParameter => f.write_str("invalid physics parameter"),
             Self::DegenerateShape => f.write_str("degenerate shape geometry"),
             Self::ConcaveDynamicBody => {
                 f.write_str("concave shape cannot be attached to a dynamic body")

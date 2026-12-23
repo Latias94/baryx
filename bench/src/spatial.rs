@@ -1,5 +1,6 @@
 use super::*;
 pub(super) fn islands(mode: SimdMode) {
+    let mut log = parity::Transcript::new("baryx.bench.d9.v1");
     let mut drift = 0.;
     for sign in [-1., 1.] {
         let mut w = World3dF64::try_with_config(
@@ -28,6 +29,9 @@ pub(super) fn islands(mode: SimdMode) {
         for _ in 0..600 {
             w.step(DT).unwrap();
             assert!(w.events().quarantined.is_empty());
+            if matches!(w.step_index(), 1 | 300 | 600) {
+                log.record(&w, "d9", sign, w.step_index() as usize);
+            }
             let origin = w.body_transform(bodies[0].1).unwrap().p;
             let impulse = |a, b| {
                 assert_eq!(w.manifold_count(a, b), 1);
@@ -52,9 +56,11 @@ pub(super) fn islands(mode: SimdMode) {
             assert!((p.x - x - 0.6).abs() <= 0.0001 && p.y == y, "{p:?} {y}");
         }
     }
+    log.finish("d9", 600);
     println!("ticks=600 peak_drift_m={drift}");
 }
 pub(super) fn ray(mode: SimdMode) {
+    let mut log = parity::Transcript::new("baryx.bench.d10.v1");
     let mut error = 0.;
     for sign in [-1., 1.] {
         let x = sign * 1e8;
@@ -82,9 +88,13 @@ pub(super) fn ray(mode: SimdMode) {
                 .cast_ray_f64(o, Vec3::X, 50001., QueryFilter3d::ALL)
                 .unwrap()
                 .unwrap();
+            log.hit(&h);
+            if matches!(i, 0 | 99 | 199) {
+                log.record(&w, "d10", sign, i + 1);
+            }
             error = max_f64(error, (h.t - (49999.5 + i as f64 * 0.001)).abs());
             assert!((h.t - (49999.5 + i as f64 * 0.001)).abs() <= 0.00025 && h.subshape_id == 7);
-            assert_eq!(h.shape_id.index, 199 - i);
+            assert_eq!(h.shape_id.index, 199 - i as u32);
             if i == 0 {
                 let tie = w
                     .cast_ray_f64(o, Vec3::X, 50001., {
@@ -94,6 +104,7 @@ pub(super) fn ray(mode: SimdMode) {
                     })
                     .unwrap()
                     .unwrap();
+                log.hit(&tie);
                 assert_eq!(h.t, tie.t);
                 assert!(tie.shape_id > h.shape_id);
             }
@@ -103,5 +114,6 @@ pub(super) fn ray(mode: SimdMode) {
             w.unmount_static_chunk(ids.pop().unwrap()).unwrap();
         }
     }
+    log.finish("d10", 200);
     println!("chunks=201 peak_error_m={error}");
 }

@@ -72,12 +72,6 @@ bytemuck = [
     "baryx-2d?/bytemuck",
     "baryx-3d?/bytemuck",
 ]
-one-way = ["baryx-2d?/one-way", "baryx-3d?/one-way"]
-character = ["baryx-2d?/character", "baryx-3d?/character"]
-vehicle = ["baryx-3d?/vehicle"]
-ragdoll = ["baryx-3d?/ragdoll"]
-areas = ["baryx-2d?/areas", "baryx-3d?/areas"]
-tilemap = ["baryx-2d?/tilemap"]
 
 [dependencies]
 baryx-foundation = { workspace = true }

@@ -29,31 +29,10 @@ pub use baryx_core as core;
 pub use baryx_foundation as foundation;
 pub use baryx_geom3d as geom;
 
-use baryx_core::dim::DimSpec;
-pub use baryx_foundation::math::{Aabb3, DVec3, Quat, Transform3, Vec3};
-
-/// Dimension layout marker for `f32` 3D simulation.
-#[derive(Copy, Clone, Debug, Default)]
-pub struct Dim3f32;
-
-impl DimSpec for Dim3f32 {
-    type Pos = Vec3;
-    type Vec = Vec3;
-    type Rot = Quat;
-}
-
-/// Additive hybrid double-precision (`f64` world position, `f32` local solver) 3D world.
+pub use baryx_core::dim::Dim3f32;
 #[cfg(feature = "f64-world")]
-#[derive(Copy, Clone, Debug, Default)]
-pub struct Dim3f64;
-
-#[cfg(feature = "f64-world")]
-impl DimSpec for Dim3f64 {
-    type Pos = DVec3;
-    type Vec = Vec3;
-    type Rot = Quat;
-}
-
+pub use baryx_core::dim::Dim3f64;
+pub use baryx_core::rollback::DigestMode;
 pub use baryx_core::{
     events::*,
     extension::WorldExtension,
@@ -70,7 +49,32 @@ pub use foundation::{
 pub use geom::{Box3d, Capsule3d, ConvexHull3d, Cylinder3d, Shape3d, Sphere3d, TriMesh3d};
 mod body;
 mod joint;
+mod mass;
 mod world;
-pub use body::*;
+pub use baryx_foundation::math::{Aabb3, DVec3, Quat, Transform3, Vec3};
+pub use body::{BodyDesc3d, ShapeDesc3d, WorldPos3};
 pub use joint::{JointAxis3d, JointDesc3d, JointDrive3d, JointFrame3d, JointKind3d};
-pub use world::*;
+pub use world::{
+    BodyPose3d, BodyRef3d, BodyWrite3d, CommandBuffer3d, ContactImpulse3d, QueryEpoch3d,
+    QueryFilter3d, QueryView3d, Snapshot, StaticChunkId, StepProfile3d, World3d, World3dCore,
+    World3dSnapshot, WorldRayHit3d,
+};
+#[cfg(feature = "f64-world")]
+pub use world::{World3dF64, World3dF64Snapshot};
+#[cfg(doctest)]
+/// ```compile_fail
+/// use baryx_3d::BodyState3d;
+/// ```
+/// ```compile_fail
+/// use baryx_3d::BodySim3d;
+/// ```
+/// ```compile_fail
+/// use baryx_3d::ShapeSlot3d;
+/// ```
+/// ```compile_fail
+/// use baryx_3d::Link;
+/// ```
+/// ```compile_fail
+/// use baryx_3d::Rigid;
+/// ```
+mod private_records {}

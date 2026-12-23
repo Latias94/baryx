@@ -39,7 +39,7 @@ fn set_config_validates_before_replacing_any_field() {
             assert_eq!(*hybrid.config(), valid);
         }
     };
-    let invalid = PhysicsError::DegenerateShape;
+    let invalid = PhysicsError::InvalidParameter;
     reject(
         SolverConfig {
             substeps: 0,

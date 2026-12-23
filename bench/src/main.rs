@@ -11,6 +11,7 @@ fn main() -> ExitCode {
                 options.full = a == "--full";
                 options.soak = a == "--soak";
             }
+            "--dump-parity" => options.dump_parity = true,
             "--lab-grid" => options.lab_grid = true,
             "--profile" => options.profile = true,
             "--simd-compare" => options.compare = true,
@@ -23,7 +24,7 @@ fn main() -> ExitCode {
             }
             _ => {
                 eprintln!(
-                    "baryx-bench [--quick|--soak|--full] [--gate b1 ...] [--profile] [--simd-compare] [--lab-grid]"
+                    "baryx-bench [--quick|--soak|--full] [--gate b1 ...] [--profile] [--simd-compare] [--lab-grid|--dump-parity]"
                 );
                 return ExitCode::from(if a == "--help" { 0 } else { 2 });
             }
