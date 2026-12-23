@@ -139,7 +139,7 @@ pub(super) fn verify(gate: &str) -> Outcome {
     }
     let mut verified = Vec::new();
     for mode in backend_modes() {
-        let (solver, geometry) = provenance(mode);
+        let (solver, geometry, bvh) = provenance(mode);
         if verified.contains(&solver) || !available(mode, solver) {
             println!("requested={mode:?} solver={solver:?} coverage_status=Uncovered");
             continue;
@@ -154,7 +154,7 @@ pub(super) fn verify(gate: &str) -> Outcome {
         }
         verified.push(solver);
         println!(
-            "requested={mode:?} solver={solver:?} narrowphase={geometry:?} bvh={geometry:?} ticks=6 workers={} digest_match=true",
+            "requested={mode:?} solver={solver:?} narrowphase={geometry:?} bvh={bvh:?} ticks=6 workers={} digest_match=true",
             if gate == "d2" && !cfg!(target_arch = "wasm32") {
                 "1..16"
             } else {

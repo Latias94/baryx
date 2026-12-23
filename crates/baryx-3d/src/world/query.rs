@@ -24,6 +24,17 @@ pub(super) struct Chunks {
     pub entries: Vec<Chunk>,
     tree: Bvh4Tree3d,
 }
+// The stored BLAS has no speculative padding. Account for the other
+// half of the margin before either level of traversal can reject a leaf.
+pub(super) fn chunk_search(area: Aabb3, distance: f32) -> Aabb3 {
+    let pad = Vec3::splat(distance * 0.5);
+    let lo = area.min - pad;
+    let hi = area.max + pad;
+    Aabb3::new(
+        Vec3::new(lo.x.next_down(), lo.y.next_down(), lo.z.next_down()),
+        Vec3::new(hi.x.next_up(), hi.y.next_up(), hi.z.next_up()),
+    )
+}
 impl Chunks {
     fn rebuild(&mut self) {
         self.revision = self.revision.wrapping_add(1);
@@ -50,10 +61,7 @@ impl Chunks {
         self.tree.query_aabb_with(area, f, mode, |i| {
             let c = &self.entries[i as usize];
             let o = c.blas.origin;
-            let local = Aabb3::new(
-                area.min.to_dvec3().sub_to_f32(o),
-                area.max.to_dvec3().sub_to_f32(o),
-            );
+            let local = Aabb3::from_f64_offset(area, DVec3::new(-o.x, -o.y, -o.z));
             c.blas.tree.query_aabb_with(local, f, mode, |k| {
                 if let Some(id) = c.shape(k) {
                     visit(id.index)
@@ -236,16 +244,12 @@ impl<P: WorldPos3> World3dCore<P> {
             .position(|v| v.id == id)
             .ok_or(BAD)?;
         let body = self.s.chunks.entries[k].body;
-        self.preflight_body(body)?;
-        self.preflight_swap(self.s.slot(body)?)?;
-        self.plan_dependents(body)?;
+        self.teardown(body)?;
         let c = Arc::make_mut(&mut self.s.chunks);
-        let body = c.entries.remove(k).body;
+        c.entries.remove(k);
         c.ids.free(id.0, id.1);
         c.rebuild();
-        let slot = self.slot_mut(body.index)?;
-        slot.set_flags(slot.flags() & !MOUNTED);
-        self.destroy_body(body)
+        Ok(())
     }
     /// Explicit same-tick spatial publication.
     pub fn sync_queries(&mut self) -> Res<QueryView3d<'_, P>> {
@@ -382,9 +386,15 @@ impl<P: WorldPos3> World3dCore<P> {
             let tf = pose(b, b.position, d);
             let bounds = d.shape.compute_aabb(tf);
             let origin = b.position.to_dvec3();
-            let Some((entry, _)) = slab_entry(o, dir, max_t, origin, bounds) else {
+            let Some((entry, normal)) = slab_entry(o, dir, max_t, origin, bounds) else {
                 return;
             };
+            // For axis-aligned boxes the f64 slab is already the exact hit.
+            if matches!(d.shape, Shape3d::Box(_)) && tf.q == Quat::IDENTITY && normal != Vec3::ZERO
+            {
+                record(sh, entry, normal, 0);
+                return;
+            }
             // Back off by a few local ulps to keep the ray outside convex solids.
             let span = (bounds.max - bounds.min).abs();
             let radius = max_f32(span.x, max_f32(span.y, span.z));
@@ -466,23 +476,33 @@ fn toi(
         let gap = y - x;
         let dist = gap.length();
         let closing = d.dot(gap);
-        if dist < 1e-5 {
-            return (t > 0. || (dist > 0. && closing > 0.)).then_some(t);
+        // A small gap is a convergence criterion only after advancing. The
+        // response manifold below independently confirms surface contact.
+        if dist <= 8. * f32::EPSILON && t > 0. {
+            return Some(t);
         }
         if closing <= 0. {
             return None;
         }
         let next = t + dist * dist / closing;
-        if next > limit {
+        if next > limit || next <= t {
             return None;
-        }
-        if next <= t {
-            return Some(t);
         }
         t = next;
         ta.p = start + d * t;
     }
-    Some(t)
+    None
+}
+fn instance<P: WorldPos3>(b: &BodySim3d<P>, d: &ShapeDesc3d) -> DVec3 {
+    b.position
+        .to_dvec3()
+        .offset(b.rotation.rotate(d.local_transform.p))
+}
+fn relative_instance<P: WorldPos3>(b: &BodySim3d<P>, d: &ShapeDesc3d, origin: DVec3) -> Transform3 {
+    Transform3 {
+        p: instance(b, d).sub_to_f32(origin),
+        q: b.rotation * d.local_transform.q,
+    }
 }
 impl<P: WorldPos3> World3dCore<P> {
     pub(super) fn sweep(
@@ -499,6 +519,7 @@ impl<P: WorldPos3> World3dCore<P> {
         let mut next = b.head;
         let mut fraction = 1.;
         let mut impact = None;
+        let mut normal = Vec3::ZERO;
         while let Some(id) = next {
             let a = self.s.shape(id)?;
             next = a.next;
@@ -509,16 +530,18 @@ impl<P: WorldPos3> World3dCore<P> {
             let Some(support) = convex(&da.shape) else {
                 continue;
             };
-            let ta = pose(b, b.position, da);
+            let origin = instance(b, da);
+            let ta = relative_instance(b, da, origin);
             let bounds = da.shape.compute_aabb(ta);
             let size = bounds.max - bounds.min;
             let width = min_f32(size.x, min_f32(size.y, size.z));
             if !bullet && d.length_squared() < width * width * 0.0625 {
                 continue;
             }
-            let area = b
-                .position
-                .conservative_world_aabb(bounds.union(Aabb3::new(bounds.min + d, bounds.max + d)));
+            let area = Aabb3::from_f64_offset(
+                bounds.union(Aabb3::new(bounds.min + d, bounds.max + d)),
+                origin,
+            );
             let mode = self.s.config.simd_mode;
             let mut test = |i| {
                 let sh = self.s.by_index(i);
@@ -546,14 +569,28 @@ impl<P: WorldPos3> World3dCore<P> {
                 ) {
                     return;
                 }
-                let tb = pose(self.s.sim(s), b.position, dc);
+                let tb = relative_instance(self.s.sim(s), dc, origin);
                 let mut consider = |target: &dyn geom::ConvexSupport3d, subshape| {
                     let key = (id, sh.id, subshape);
                     if let Some(t) = toi(support, ta, target, tb, d, fraction)
                         && (t < fraction || (t == fraction && impact.is_none_or(|old| key < old)))
                     {
-                        fraction = t;
-                        impact = Some(key);
+                        // Only confirmed hits may narrow the search. An earlier
+                        // near miss must not hide a later collision.
+                        let at = Transform3 { p: d * t, ..ta };
+                        let m = geom::collide_shapes_3d(
+                            &da.shape,
+                            at,
+                            &dc.shape,
+                            tb,
+                            8. * f32::EPSILON,
+                            mode,
+                        );
+                        if m.point_count > 0 {
+                            normal = m.normal;
+                            fraction = t;
+                            impact = Some(key);
+                        }
                     }
                 };
                 if let Some(target) = convex(&dc.shape) {
@@ -583,55 +620,52 @@ impl<P: WorldPos3> World3dCore<P> {
             self.s.chunks.visit(area, da.filter, mode, test);
         }
         if let Some((moving, target, _)) = impact {
-            v.delta_pos = d * fraction;
+            let displacement = d * fraction;
             let a = self.s.shape(moving)?;
             let bsh = self.s.shape(target)?;
             let da = a.data();
             let db = bsh.data();
-            let mut ta = pose(b, b.position, da);
-            ta.p += v.delta_pos;
-            let tb = pose(self.s.sim(self.s.slot(bsh.owner)?), b.position, db);
-            let manifold = geom::collide_shapes_3d(
-                &da.shape,
-                ta,
-                &db.shape,
-                tb,
-                0.0001,
-                self.s.config.simd_mode,
-            );
-            if manifold.point_count > 0 {
-                let n = manifold.normal;
-                let speed = n.dot(v.lin_vel);
-                let inv = mask(Vec3::splat(b.inv_mass), self.s.slot(b.id)?.locked_axes().0);
-                let response = product(inv, n);
-                let mass = n.dot(response);
-                if speed > 0.0 && mass > 0.0 {
-                    let e = if speed > self.s.config.restitution_threshold {
-                        max_f32(da.restitution, db.restitution)
-                    } else {
-                        0.0
-                    };
-                    let impulse = (1.0 + e) * speed / mass;
-                    v.lin_vel -= response * impulse;
-                    let hit = (da.enable_hit_events || db.enable_hit_events)
-                        && speed > self.s.config.restitution_threshold;
-                    let ids = if moving < target {
-                        [moving, target]
-                    } else {
-                        [target, moving]
-                    };
-                    let bodies = if moving < target {
-                        [b.id, bsh.owner]
-                    } else {
-                        [bsh.owner, b.id]
-                    };
-                    self.s.contacts.impact(
-                        ids,
-                        bodies,
-                        &mut self.events,
-                        hit.then_some((speed, impulse)),
-                    );
+            let n = normal;
+            let speed = n.dot(v.lin_vel);
+            let inv = mask(Vec3::splat(b.inv_mass), self.s.slot(b.id)?.locked_axes().0);
+            let response = product(inv, n);
+            let mass = n.dot(response);
+            if !speed.is_finite() || !mass.is_finite() {
+                v.flags = 1;
+                return Ok(());
+            }
+            if speed > 0.0 && mass > 0.0 {
+                let e = if speed > self.s.config.restitution_threshold {
+                    max_f32(da.restitution, db.restitution)
+                } else {
+                    0.0
+                };
+                let impulse = (1.0 + e) * speed / mass;
+                let velocity = v.lin_vel - response * impulse;
+                if !impulse.is_finite() || !velocity.is_finite() {
+                    v.flags = 1;
+                    return Ok(());
                 }
+                v.delta_pos = displacement;
+                v.lin_vel = velocity;
+                let hit = (da.enable_hit_events || db.enable_hit_events)
+                    && speed > self.s.config.restitution_threshold;
+                let ids = if moving < target {
+                    [moving, target]
+                } else {
+                    [target, moving]
+                };
+                let bodies = if moving < target {
+                    [b.id, bsh.owner]
+                } else {
+                    [bsh.owner, b.id]
+                };
+                self.s.contacts.impact(
+                    ids,
+                    bodies,
+                    &mut self.events,
+                    hit.then_some((speed, impulse)),
+                );
             }
         }
         Ok(())

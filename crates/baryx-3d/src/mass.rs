@@ -8,7 +8,7 @@ use core::hint::select_unpredictable as select;
 // Allow for roundoff when a rank-deficient K = J M^-1 J^T was formed in f32.
 const TOL: f64 = 8.0 * f32::EPSILON as f64;
 
-// Each conditional is a lane select. Guard divisions even on inactive lanes.
+// Guard the zero-rank denominator.
 fn reciprocal(x: f64, active: bool) -> f64 {
     1.0 / select(active, x, 1.0)
 }
@@ -16,53 +16,110 @@ fn narrow(x: f64) -> f32 {
     flush_subnormal_f32(x as f32)
 }
 
+// Refine the foundation square root in f64 before evaluating the minors.
+fn diagonal(x: f64) -> f64 {
+    if x <= 0. {
+        return 0.;
+    }
+    let mut d = 1. / f64::from(sqrt_f32(x as f32));
+    for _ in 0..2 {
+        d *= 1.5 - 0.5 * x * d * d;
+    }
+    d
+}
+
 /// Returns the Moore-Penrose inverse of a finite PSD tangent response.
 pub(crate) fn solve_spd2(k: SymMat2) -> SymMat2 {
     let [a, b, d] = [k.xx, k.xy, k.yy].map(f64::from);
-    let t = a + d;
-    let det = a * d - b * b;
-    let full = det > TOL * t * t;
-    // Rank one: K = t u u^T, hence K+ = K / t². Zero maps to zero.
-    let scale = reciprocal(select(full, det, t * t), t > 0.0);
-    let entry = |x, adj| narrow(select(full, adj, x) * scale);
-    SymMat2 {
-        xx: entry(a, d),
-        xy: entry(b, -b),
-        yy: entry(d, a),
+    // With independent rows equilibration gives a diagonal of ones and zeros.
+    if b == 0. {
+        let inverse = |x: f64| if x > 0. { narrow(1. / x) } else { 0. };
+        return SymMat2 {
+            xx: inverse(a),
+            xy: 0.,
+            yy: inverse(d),
+        };
     }
+    let [u, v] = [a, d].map(diagonal);
+    let (x, y, z) = (a * u * u, b * u * v, d * v * v);
+    let det = x * z - y * y;
+    let t = x + z;
+    let [xx, xy, yy] = if det > TOL * t * t {
+        [z * u * u / det, -y * u * v / det, x * v * v / det]
+    } else {
+        // Congruence changes the minimum-norm metric on an oblique nullspace.
+        // Reproject in the original coordinates: K+ = K / tr(K)^2.
+        let inv = reciprocal((a + d) * (a + d), a + d > 0.);
+        [a * inv, b * inv, d * inv]
+    }
+    .map(narrow);
+    SymMat2 { xx, xy, yy }
 }
 
-/// Returns the Moore-Penrose inverse of a finite PSD spatial response.
-pub(crate) fn solve_spd3(k: SymMat3) -> SymMat3 {
-    let [a, b, c, d, e, f] = [k.xx, k.xy, k.xz, k.yy, k.yz, k.zz].map(f64::from);
-    let adj = [
+fn adjugate([a, b, c, d, e, f]: [f64; 6]) -> [f64; 6] {
+    [
         d * f - e * e,
         c * e - b * f,
         b * e - c * d,
         a * f - c * c,
         b * c - a * e,
         a * d - b * b,
-    ];
-    let t = a + d + f;
+    ]
+}
+
+/// Returns the Moore-Penrose inverse of a finite PSD spatial response.
+pub(crate) fn solve_spd3(k: SymMat3) -> SymMat3 {
+    let raw = [k.xx, k.xy, k.xz, k.yy, k.yz, k.zz].map(f64::from);
+    let [u, v, w] = [raw[0], raw[3], raw[5]].map(diagonal);
+    let scale = [u * u, u * v, u * w, v * v, v * w, w * w];
+    let eq = core::array::from_fn(|i| raw[i] * scale[i]);
+    let adj = adjugate(eq);
+    let t = eq[0] + eq[3] + eq[5];
     let s = adj[0] + adj[3] + adj[5];
-    let det = a * adj[0] + b * adj[1] + c * adj[2];
-    let plane = s > TOL * t * t;
-    let full = plane & (det > TOL * t * s);
-    // Rank two: adj(K)/s projects onto the null axis. On the range,
-    // Cayley-Hamilton gives K+ = (t P_range - K)/s, even for oblique locks.
-    let null_scale = reciprocal(s, plane);
-    let scale = reciprocal(select(full, det, select(plane, s, t * t)), t > 0.0);
-    let entry = |x: f64, cofactor: f64, identity: f64| {
-        let rank2 = t * (identity - cofactor * null_scale) - x;
-        narrow(select(full, cofactor, select(plane, rank2, x)) * scale)
+    let det = eq[0] * adj[0] + eq[1] * adj[1] + eq[2] * adj[2];
+    let result: [f64; 6] = if s <= TOL * t * t {
+        let tr = raw[0] + raw[3] + raw[5];
+        raw.map(|x| x * reciprocal(tr * tr, tr > 0.))
+    } else if det > TOL * t * s {
+        core::array::from_fn(|i| adj[i] * scale[i] / det)
+    } else {
+        // D K_eq+ D is a generalized inverse. Project both sides onto the
+        // original range to retain the Euclidean minimum-norm solution.
+        let null = adjugate(raw);
+        let trace = null[0] + null[3] + null[5];
+        let id = [1., 0., 0., 1., 0., 1.];
+        let g: [f64; 6] =
+            core::array::from_fn(|i| (t * (id[i] - adj[i] / s) - eq[i]) * scale[i] / s);
+        let p: [f64; 6] = core::array::from_fn(|i| id[i] - null[i] / trace);
+        let row = |i| match i {
+            0 => [p[0], p[1], p[2]],
+            1 => [p[1], p[3], p[4]],
+            _ => [p[2], p[4], p[5]],
+        };
+        let entry = |i, j| {
+            let [x, y, z] = row(i);
+            let [a, b, c] = row(j);
+            x * (g[0] * a + g[1] * b + g[2] * c)
+                + y * (g[1] * a + g[3] * b + g[4] * c)
+                + z * (g[2] * a + g[4] * b + g[5] * c)
+        };
+        [
+            entry(0, 0),
+            entry(0, 1),
+            entry(0, 2),
+            entry(1, 1),
+            entry(1, 2),
+            entry(2, 2),
+        ]
     };
+    let [xx, xy, xz, yy, yz, zz] = result.map(narrow);
     SymMat3 {
-        xx: entry(a, adj[0], 1.),
-        xy: entry(b, adj[1], 0.),
-        xz: entry(c, adj[2], 0.),
-        yy: entry(d, adj[3], 1.),
-        yz: entry(e, adj[4], 0.),
-        zz: entry(f, adj[5], 1.),
+        xx,
+        xy,
+        xz,
+        yy,
+        yz,
+        zz,
     }
 }
 
@@ -72,6 +129,29 @@ mod tests {
 
     const SCALES: [f32; 5] = [1e-6, 1e-3, 1., 1e4, 1e8];
 
+    #[test]
+    fn high_condition_responses_preserve_independent_axes() {
+        for b in [0., 1e8] {
+            let k = SymMat2 {
+                xx: 1e6,
+                xy: b,
+                yy: 5.40001e11,
+            };
+            let m = solve_spd2(k);
+            assert!((m.xx * k.xx + m.xy * k.xy - 1.).abs() < 1e-6);
+            assert!((m.yy * k.yy + m.xy * k.xy - 1.).abs() < 1e-6);
+        }
+        let k = SymMat3 {
+            xx: 1e6,
+            yy: 5.40001e11,
+            zz: 5.40001e11,
+            ..SymMat3::ZERO
+        };
+        let m = solve_spd3(k);
+        for axis in [Vec3::X, Vec3::Y, Vec3::Z] {
+            assert!((m.mul_vec3(k.mul_vec3(axis)) - axis).length() < 1e-6);
+        }
+    }
     #[test]
     fn tangent_ranks_and_null_loads() {
         assert_eq!(solve_spd2(SymMat2::default()), SymMat2::default());

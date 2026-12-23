@@ -89,9 +89,15 @@ impl<P> Pools<P> {
             .try_reserve_directories(17, shapes.div_ceil(256))?;
         self.user
             .try_reserve_directories(17, bodies.div_ceil(512))?;
+        self.cow_widths = (
+            bodies.div_ceil(256),
+            shapes.div_ceil(256),
+            bodies.div_ceil(512),
+        );
         Ok(())
     }
     fn install_cow(&mut self, other: Self) {
+        self.cow_widths = other.cow_widths;
         self.body = other.body;
         self.shape = other.shape;
         self.user = other.user;
@@ -145,8 +151,8 @@ impl<P: WorldPos3> World3dCore<P> {
         reserve(&mut b.wake, bodies)?;
         reserve(&mut b.static_wakes, bodies)?;
         b.partition(pairs)?;
-        reserve(&mut b.next.pairs, pairs)?;
-        reserve(&mut self.s.contacts.pairs, pairs)?;
+        b.next.reserve(pairs)?;
+        self.s.contacts.reserve(pairs)?;
         for e in [&mut self.s.pending, &mut self.events] {
             reserve(&mut e.contacts, pairs)?;
             reserve(&mut e.sensors, pairs)?;
@@ -212,10 +218,23 @@ impl<P: WorldPos3> World3dCore<P> {
             return Err(BAD);
         }
         let mut next = None;
-        if snap.limits.is_some() && (self.limits != snap.limits || self.pages != snap.pages) {
+        if snap.limits.is_some() && (self.limits.is_none() || self.pages != snap.pages) {
             let mut pools = Pools::default();
             pools.reserve_cow(snap.s.slots.len(), snap.s.shapes.len(), snap.pages)?;
             next = Some(pools);
+        } else if snap.limits.is_some() {
+            let (b, s, u) = self.pools.cow_widths;
+            let widths = (
+                snap.s.slots.page_count(),
+                snap.s.shapes.page_count(),
+                snap.s.users.page_count(),
+            );
+            if widths.0 > b || widths.1 > s || widths.2 > u {
+                self.pools.body.try_reserve_directories(17, widths.0)?;
+                self.pools.shape.try_reserve_directories(17, widths.1)?;
+                self.pools.user.try_reserve_directories(17, widths.2)?;
+                self.pools.cow_widths = (b.max(widths.0), s.max(widths.1), u.max(widths.2));
+            }
         }
         // The extension interface accepts opaque bytes. Journal each original
         // payload, including the failing extension in case it partially wrote.
@@ -245,6 +264,7 @@ impl<P: WorldPos3> World3dCore<P> {
         // different inactive proxies. Never pin published trees in ring slots.
         let mut cold_changed = self.broad.cold_changed || snap.cold_changed;
         self.broad.moved.clear();
+        self.broad.candidates.clear();
         if !same {
             self.cold_scans += 1;
             let current = &self.s;
@@ -256,7 +276,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 for i in page * 256..(page + 1) * 256 {
                     let cold = |s: &State<P>| {
                         let sh = s.shapes.get(i)?;
-                        if !sh.cold_proxy {
+                        if sh.proxy_owner != ProxyOwner::Inactive {
                             return None;
                         }
                         Some((sh.id, s.bounds(sh), sh.data().filter))
@@ -398,7 +418,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 c.substeps,
                 c.extra_substeps,
                 c.extra_solver_iterations,
-                c.enable_determinism_log as u32,
+                0, // Reserved v1 word. Diagnostic tracing does not affect simulation state.
                 c.enable_warm_starting as u32,
                 c.enable_sleeping as u32,
             ] {
@@ -612,7 +632,7 @@ impl<P: WorldPos3> World3dCore<P> {
         Ok(h.finalize())
     }
 }
-fn reserve<T>(v: &mut Vec<T>, n: usize) -> Res {
+pub(super) fn reserve<T>(v: &mut Vec<T>, n: usize) -> Res {
     v.try_reserve(n.saturating_sub(v.len()))
         .map_err(|_| PhysicsError::CapacityExceeded)
 }
