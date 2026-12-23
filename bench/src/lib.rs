@@ -131,10 +131,15 @@ fn status(value: Option<bool>) -> &'static str {
         None => "N/A",
     }
 }
-fn provenance(mode: SimdMode) -> (SimdLevel, SimdLevel) {
+fn provenance(mode: SimdMode) -> (SimdLevel, SimdLevel, SimdLevel) {
     (
         world(Vec3::ZERO, mode).provenance().simd_level,
         SimdLevel::resolve(mode),
+        SimdLevel::resolve(if mode == SimdMode::Scalar4 {
+            mode
+        } else {
+            SimdMode::Wide4
+        }),
     )
 }
 fn backend_modes() -> impl Iterator<Item = SimdMode> {
@@ -227,10 +232,16 @@ fn select(opt: Options, mut gates: Vec<String>) -> Option<Vec<String>> {
     if gates.is_empty() {
         gates.extend(allowed.iter().map(|g| g.to_string()));
     }
-    gates
-        .iter()
-        .all(|g| allowed.contains(&g.as_str()))
-        .then_some(gates)
+    let mut unique = Vec::with_capacity(allowed.len());
+    for g in gates {
+        if !allowed.contains(&g.as_str()) {
+            return None;
+        }
+        if !unique.contains(&g) {
+            unique.push(g);
+        }
+    }
+    Some(unique)
 }
 fn execute(g: &str, opt: Options, mode: SimdMode, cores: usize) -> Outcome {
     let pool;
@@ -244,12 +255,12 @@ fn execute(g: &str, opt: Options, mode: SimdMode, cores: usize) -> Outcome {
     match g {
         "b1" | "b2" | "b6" => return arena::throughput(g, opt, mode, s),
         "b3" | "b4" | "b5" | "d4" | "d5" | "d6" => return cold::run(g, opt, mode, s),
-        "b7" => physics::heavy_on_light(mode),
-        "b8" => physics::flat_restitution(mode),
-        "b9" => physics::spinning_rigid_body(mode),
-        "b10" => physics::friction(mode),
-        "b11" => physics::mesh_patches_and_seam(mode),
-        "b12" => physics::sweeps(mode),
+        "b7" => return Outcome::timed(physics::heavy_on_light(mode), None),
+        "b8" => return Outcome::timed(physics::flat_restitution(mode), None),
+        "b9" => return Outcome::timed(physics::spinning_rigid_body(mode), None),
+        "b10" => return Outcome::timed(physics::friction(mode), None),
+        "b11" => return Outcome::timed(physics::mesh_patches_and_seam(mode), None),
+        "b12" => return Outcome::timed(physics::sweeps(mode), None),
         "d1" | "d2" => return parity::verify(g),
         "d3" => parity::replay(mode),
         "d7" | "d8" => {
@@ -262,13 +273,9 @@ fn execute(g: &str, opt: Options, mode: SimdMode, cores: usize) -> Outcome {
         "d10" => spatial::ray(mode),
         _ => unreachable!(),
     }
-    if g.starts_with('b') {
-        Outcome::timed(true, None)
-    } else {
-        Outcome {
-            coverage: Some(true),
-            ..Default::default()
-        }
+    Outcome {
+        coverage: Some(true),
+        ..Default::default()
     }
 }
 /// Execute the selected gates. Failures do not suppress subsequent gates.
@@ -303,7 +310,7 @@ pub fn run(opt: Options, gates: Vec<String>) -> bool {
             "quick"
         };
         for mode in modes {
-            let (solver, geometry) = provenance(mode);
+            let (solver, geometry, bvh) = provenance(mode);
             if !available(mode, solver) {
                 println!("{g} requested={mode:?} solver={solver:?} coverage_status=Uncovered");
                 success = false;
@@ -312,7 +319,7 @@ pub fn run(opt: Options, gates: Vec<String>) -> bool {
             for run in 1..=if opt.full && timed { 3 } else { 1 } {
                 for &cores in threads {
                     println!(
-                        "{g} run={run} protocol={protocol} configured_threads={cores} requested={mode:?} solver={solver:?} narrowphase={geometry:?} bvh={geometry:?}"
+                        "{g} run={run} protocol={protocol} configured_threads={cores} requested={mode:?} solver={solver:?} narrowphase={geometry:?} bvh={bvh:?}"
                     );
                     match std::panic::catch_unwind(|| execute(g, opt, mode, cores)) {
                         Ok(o) => {
@@ -342,7 +349,11 @@ pub fn run(opt: Options, gates: Vec<String>) -> bool {
         passed += usize::from(success);
         println!("{g} result={}", status(Some(success)));
     }
-    println!("gates_passed={passed}/{}", gates.len());
+    println!(
+        "gates_passed={passed}/{} (suite={})",
+        gates.len(),
+        GATES.len()
+    );
     passed == gates.len()
 }
 fn chunk(o: DVec3, h: Vec3) -> StaticChunkBvh4_3d {
@@ -387,6 +398,33 @@ fn digest(w: &World3d) -> [u8; 32] {
 mod tests {
     use super::*;
 
+    #[test]
+    fn gate_selection_is_unique_and_preserves_first_occurrence() {
+        assert_eq!(
+            select(
+                Options::default(),
+                ["b3", "b1", "b3"].map(String::from).into()
+            )
+            .unwrap(),
+            ["b3", "b1"]
+        );
+        assert_eq!(select(Options::default(), vec![]).unwrap().len(), 22);
+    }
+    #[test]
+    fn bvh_uses_four_lanes_even_for_wide_geometry() {
+        for mode in backend_modes().chain([SimdMode::Auto]) {
+            let (_, _, bvh) = provenance(mode);
+            assert_eq!(
+                bvh,
+                if mode == SimdMode::Scalar4 {
+                    SimdLevel::Scalar4
+                } else {
+                    SimdLevel::resolve(SimdMode::Wide4)
+                }
+            );
+            assert_eq!(bvh.lanes(), 4);
+        }
+    }
     #[test]
     fn aliases_and_fallbacks_do_not_expand_coverage() {
         let lab = Options {

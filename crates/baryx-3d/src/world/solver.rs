@@ -153,7 +153,8 @@ impl Contact {
             if trace <= 0. {
                 return Vec3::ZERO;
             }
-            if a * d - b * b > 8. * f32::EPSILON as f64 * trace * trace {
+            // The equilibrated 2x2 determinant is 1 - b*b/(a*d).
+            if a * d - b * b > 32. * f32::EPSILON as f64 * a * d {
                 return p;
             }
             // For rank one M / tr(M) is the projector onto the free axis.
@@ -230,7 +231,8 @@ struct Patch<const W: usize> {
     coupling: [Column<W>; 2],
     count: Column<W>,
     max_points: usize,
-    measure: bool,
+    measure: Column<W>,
+    any_measure: bool,
     has_balanced: bool,
     resistance: bool,
     soft_bias_rate: Column<W>,
@@ -268,7 +270,9 @@ impl<const W: usize> Patch<W> {
         self.count.0[i] = c.count as f32;
         self.max_points = self.max_points.max(c.count);
         self.has_balanced |= c.balanced;
-        self.measure |= c.measure || c.restitution > 0.;
+        let measure = c.measure || c.restitution > 0.;
+        self.measure.0[i] = if measure { 1. } else { 0. };
+        self.any_measure |= measure;
         self.resistance |= c.rolling != 0. || c.twist != 0. || c.spin != 0. || c.roll != Vec3::ZERO;
         self.soft_bias_rate.0[i] = c.soft.bias_rate;
         self.soft_mass_scale.0[i] = c.soft.mass_scale;
@@ -574,16 +578,39 @@ fn normal_block<S: Simd>(s: S, x: X<S>, c: X<S>, y: X<S>, r: X<S>, t: X<S>) -> [
     let v = off * rx + a.when(full, d) * inv * ty;
     let l = (r / safe(x)).when(x.gt(z), z);
     let h = (t / safe(y)).when(y.gt(z), z);
-    let left = s.mask_and(l.gt(z), (c * l).gt(t));
-    let right = s.mask_and(h.gt(z), (c * h).gt(r));
-    let empty = s.mask_and(s.mask_not(r.gt(z)), s.mask_not(t.gt(z)));
+    let ge = |a: X<S>, b: X<S>| s.mask_or(a.gt(b), a.eq(b));
+    let left = s.mask_and(l.gt(z), ge(c * l, t));
+    let right = s.mask_and(h.gt(z), ge(c * h, r));
+    let both = s.mask_and(left, right);
+    let mut minimum = s.mask_and(both, s.mask_and(c.gt(z), s.mask_not(full)));
+    if s.any_true(minimum) {
+        // A rank-truncated candidate must still satisfy both active equations.
+        let residual = |p: X<S>, q: X<S>, rhs: X<S>| {
+            let abs = |v: X<S>| v.max(-v);
+            ge(
+                X::splat(s, 16. * f32::EPSILON) * (abs(p) + abs(q) + abs(rhs)),
+                abs(p + q - rhs),
+            )
+        };
+        minimum = s.mask_and(
+            minimum,
+            s.mask_and(residual(a * u, b * v, rx), residual(b * u, d * v, ty)),
+        );
+    }
+    let empty = s.mask_and(ge(z, r), ge(z, t));
+    let interior = s.mask_and(ge(u, z), ge(v, z));
+    let single = s.mask_or(left, right);
+    let use_pair = s.mask_and(
+        interior,
+        s.mask_or(minimum, s.mask_and(full, s.mask_not(single))),
+    );
     [
-        z.when(empty, l.when(left, z.when(right, u.max(z))))
-            .when(x.gt(z), z)
-            .flush(),
-        z.when(empty, z.when(left, h.when(right, v.max(z))))
-            .when(y.gt(z), z)
-            .flush(),
+        z.when(empty, u.when(use_pair, l.when(left, z))).flush(),
+        z.when(
+            empty,
+            v.when(use_pair, h.when(s.mask_and(right, s.mask_not(left)), z)),
+        )
+        .flush(),
     ]
 }
 #[cfg_attr(not(debug_assertions), inline(always))]
@@ -657,7 +684,7 @@ fn patch<S: Simd, const W: usize>(
     // Off-centre patches can never take the balanced four-point path.
     // Avoid a second walk over their velocities and gaps in Push and Relax.
     let (mut speed, mut d, mut approach) = (z, z, z);
-    if pass == Pass::Warm && !c.measure {
+    if pass == Pass::Warm && !c.any_measure {
         if c.has_balanced {
             for l in &lambda[1..] {
                 uniform = s.mask_and(uniform, l.eq(lambda[0]));
@@ -719,12 +746,12 @@ fn patch<S: Simd, const W: usize>(
             a.w = a.w - a.inertia.mul(p);
             b.w = b.w + b.inertia.mul(p);
         }
-        if !c.measure {
+        if !c.any_measure {
             return;
         }
         let inc = approach.lanes::<W>();
         for i in 0..W {
-            if active[i] {
+            if active[i] && c.measure.0[i] != 0. {
                 c.incoming.0[i] = inc[i];
                 c.approach.0[i] = max_f32(c.approach.0[i], inc[i]);
             }
@@ -1328,6 +1355,12 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
             let p = &s.contacts.pairs[k];
             let da = s.shape(p.shapes[0])?.data();
             let db = s.shape(p.shapes[1])?.data();
+            // A mesh may promote from one to eight patches at the next tick.
+            if (da.shape.is_concave() || db.shape.is_concave())
+                && let View::Contact(data) = batch.data.view()
+            {
+                reserve(&mut data.extra, 7)?;
+            }
             for (t, w) in s.contacts.warm(p).iter().enumerate() {
                 let m = broad.manifold(p.start + t);
                 let mut c = Contact {
@@ -2205,6 +2238,17 @@ mod tests {
             Softness::from_hertz_zeta_with_cap(c.hertz * 2., c.zeta, h, 0.25)
         );
         assert_ne!(soft, c.soft);
+    }
+    #[test]
+    fn locked_cube_opposite_levers_have_inclusive_boundary() {
+        // Unit inverse inertia about X, translation locked, opposing Z levers.
+        let s = Scalar4Token;
+        let one = X::splat(s, 1.);
+        let [x, y] = normal_block(s, one, -one, one, one, -one);
+        for (a, b) in x.lanes::<4>().into_iter().zip(y.lanes::<4>()) {
+            assert_eq!((a, b), (1., 0.));
+            assert_eq!((a - b - 1., b - a + 1.), (0., 0.));
+        }
     }
     #[test]
     fn complementary_sets_are_lane_local() {

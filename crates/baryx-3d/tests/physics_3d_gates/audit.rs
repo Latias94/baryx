@@ -675,3 +675,403 @@ fn dirty_queries_skip_reserved_slots_and_reject_unknown_type_bits() {
         Err(PhysicsError::InvalidParameter)
     ));
 }
+
+#[test]
+fn restore_reconciles_both_enabled_transitions() {
+    for enabled in [true, false] {
+        let mut w = logged();
+        let (id, sh) = add(&mut w, BodyDesc3d::default(), unit());
+        w.set_body_enabled(id, enabled).unwrap();
+        w.sync_queries().unwrap();
+        let mut snap = World3dSnapshot::default();
+        w.capture_snapshot(&mut snap);
+        let before = digest(&w);
+        w.set_body_enabled(id, !enabled).unwrap();
+        w.sync_queries().unwrap();
+        w.restore_snapshot(&snap).unwrap();
+        assert_eq!(before, digest(&w));
+        let mut hits = Vec::new();
+        w.query_view()
+            .unwrap()
+            .overlap_point(Vec3::ZERO, CollisionFilter::ALL, &mut hits)
+            .unwrap();
+        assert_eq!(hits, if enabled { vec![sh] } else { vec![] });
+        w.set_body_enabled(id, true).unwrap();
+        tick(&mut w, 1);
+        w.overlap_point(Vec3::ZERO, CollisionFilter::ALL, &mut hits)
+            .unwrap();
+        assert_eq!(hits, [sh]);
+    }
+}
+#[test]
+fn chunk_speculation_is_independent_of_fat_proxy_history() {
+    let mut w = logged();
+    w.set_config(SolverConfig {
+        speculative_distance: 0.02,
+        ..*w.config()
+    })
+    .unwrap();
+    w.reserve_rollback_capacity(2, 2, 0, 2).unwrap();
+    w.mount_static_chunk(chunk(DVec3::ZERO, Vec3::splat(0.5)))
+        .unwrap();
+    add(
+        &mut w,
+        bullet(Vec3::X * 1.052, -Vec3::X * (0.036 / DT)),
+        unit(),
+    );
+    tick(&mut w, 1);
+    let mut branch = restored(&mut w);
+    for expected in [Err(PhysicsError::CapacityExceeded), Ok(())] {
+        if expected.is_ok() {
+            for world in [&mut w, &mut branch] {
+                world.reserve_rollback_capacity(2, 2, 1, 2).unwrap();
+            }
+        }
+        assert_eq!(w.step(DT), expected);
+        assert_eq!(branch.step(DT), expected);
+        assert_eq!(
+            w.last_determinism_log().entries(),
+            branch.last_determinism_log().entries()
+        );
+        assert_eq!(digest(&w), digest(&branch));
+    }
+}
+#[test]
+fn five_independent_pairs_do_not_share_hit_measurement() {
+    let run = |mode| {
+        let mut w = logged();
+        w.set_config(SolverConfig {
+            simd_mode: mode,
+            ..*w.config()
+        })
+        .unwrap();
+        for i in 0..5 {
+            let p = Vec3::X * (i as f32 * 10.);
+            let mut base = BodyDesc3d::kinematic_at(p + Vec3::new(0.7, 0.7, 0.));
+            if i == 0 {
+                base.linear_velocity = Vec3::new(-3e38, -3e38, 0.);
+            }
+            let mut sphere = ball();
+            sphere.friction = 0.;
+            sphere.enable_hit_events = i == 4;
+            add(&mut w, base, sphere.clone());
+            let mut d = BodyDesc3d::dynamic_at(p);
+            d.locked_axes = LockedAxes3d(59);
+            d.linear_velocity = Vec3::Z;
+            add(&mut w, d, sphere);
+        }
+        tick(&mut w, 1);
+        assert_eq!(w.step_profile().active, 5);
+        assert!(w.events().quarantined.is_empty());
+        (w.events().quarantined.clone(), digest(&w))
+    };
+    let oracle = run(SimdMode::Scalar4);
+    assert_eq!(oracle, run(SimdMode::Wide4));
+    #[cfg(target_arch = "x86_64")]
+    assert_eq!(oracle, run(SimdMode::Avx2));
+}
+#[test]
+fn locked_cube_resolves_opposite_corner_velocities() {
+    let mut w = logged();
+    floor(&mut w);
+    let mut shape = unit();
+    shape.density = 1.5;
+    shape.friction = 0.;
+    let mut d = BodyDesc3d::dynamic_at(Vec3::Y * 0.5);
+    d.angular_velocity = Vec3::X * 2.;
+    d.locked_axes = LockedAxes3d(55);
+    let (id, _) = add(&mut w, d, shape);
+    tick(&mut w, 1);
+    assert_eq!(w.body_velocity(id).unwrap().1, Vec3::ZERO);
+    assert_eq!(w.body_transform(id).unwrap().q, Quat::IDENTITY);
+}
+#[test]
+fn eccentric_centimetre_joint_keeps_free_translation() {
+    let mut w = logged();
+    let a = w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+    let (b, _) = add(&mut w, BodyDesc3d::default(), cube(Vec3::splat(0.005)));
+    w.set_body_linear_velocity(b, Vec3::X).unwrap();
+    w.create_joint(JointDesc3d::spherical(
+        a,
+        b,
+        JointFrame3d {
+            local_anchor_a: Vec3::X * 3.,
+            local_anchor_b: Vec3::X * 3.,
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+    tick(&mut w, 3);
+    assert!(w.body_velocity(b).unwrap().0.x.abs() < 0.01);
+    assert!(pos(&w, b).x.abs() < 0.001);
+    assert!(w.events().quarantined.is_empty());
+}
+fn zero_margin() -> World3d {
+    let mut w = logged();
+    w.set_config(SolverConfig {
+        speculative_distance: 0.,
+        ..*w.config()
+    })
+    .unwrap();
+    w
+}
+#[test]
+fn eccentric_ccd_preserves_microscopic_gap() {
+    let mut w = zero_margin();
+    add(&mut w, BodyDesc3d::static_at(Vec3::X * 1.000005), ball());
+    let mut sh = ball();
+    sh.local_transform.p = Vec3::X * 128.;
+    let (id, _) = add(&mut w, bullet(-Vec3::X * 128., Vec3::X * 240.), sh);
+    tick(&mut w, 1);
+    assert!(pos(&w, id).x < -127.99);
+    assert!(w.body_velocity(id).unwrap().0.x.abs() < 0.001);
+    assert_eq!(w.events().contacts.len(), 1);
+}
+#[test]
+fn microscopic_grazing_gap_is_not_contact() {
+    let mut w = zero_margin();
+    add(&mut w, BodyDesc3d::static_at(Vec3::ZERO), ball());
+    let (id, _) = add(
+        &mut w,
+        bullet(-Vec3::X * 1.000005, Vec3::new(0.002, 1., 0.) * (1. / DT)),
+        ball(),
+    );
+    tick(&mut w, 1);
+    assert!((pos(&w, id).y - 1.).abs() < 1e-6);
+    assert!(w.events().contacts.is_empty());
+}
+#[test]
+fn ray_keeps_exact_f32_endpoint_only() {
+    let mut w = logged();
+    add(
+        &mut w,
+        BodyDesc3d::static_at(Vec3::ZERO),
+        cube(Vec3::splat(0.7)),
+    );
+    w.sync_queries().unwrap();
+    let ray = |t| {
+        w.cast_ray_f64(DVec3::new(-1., 0., 0.), Vec3::X, t, CollisionFilter::ALL)
+            .unwrap()
+    };
+    let t = 0.3_f32 as f64;
+    assert_eq!(ray(t).unwrap().t, t);
+    assert!(ray(t.next_down()).is_none());
+}
+#[test]
+fn ccd_overflow_is_quarantined_with_or_without_tracing() {
+    let run = |trace| {
+        let mut w = zero_margin();
+        w.set_config(SolverConfig {
+            enable_determinism_log: trace,
+            ..*w.config()
+        })
+        .unwrap();
+        add(&mut w, BodyDesc3d::static_at(Vec3::ZERO), ball());
+        let mut sh = ball();
+        sh.density = 1e20;
+        sh.enable_hit_events = true;
+        let (id, _) = add(&mut w, bullet(-Vec3::X * 2., Vec3::X * 1e19), sh);
+        w.step(DT).unwrap();
+        assert!(w.events().contacts.is_empty());
+        assert_eq!(w.events().quarantined.len(), 1);
+        assert_eq!(w.events().quarantined[0].body_id, id);
+        digest(&w)
+    };
+    assert_eq!(run(false), run(true));
+}
+#[test]
+fn unmount_preflights_separated_geometric_sleeper() {
+    let mut w = logged();
+    w.reserve_rollback_capacity(300, 4, 1, 1).unwrap();
+    let mount = w
+        .mount_static_chunk(chunk(DVec3::ZERO, Vec3::splat(0.5)))
+        .unwrap();
+    for _ in 1..256 {
+        w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+    }
+    let (id, _) = add(
+        &mut w,
+        BodyDesc3d::dynamic_at(Vec3::new(0.9, 0.9, 0.)),
+        ball(),
+    );
+    tick(&mut w, 60);
+    assert_eq!(w.is_body_awake(id), Some(false));
+    let mut snap = World3dSnapshot::default();
+    w.capture_snapshot(&mut snap);
+    let before = (digest(&w), w.static_revision());
+    assert_eq!(
+        w.unmount_static_chunk(mount),
+        Err(PhysicsError::CapacityExceeded)
+    );
+    assert_eq!(before, (digest(&w), w.static_revision()));
+    let mut hits = Vec::new();
+    w.query_view()
+        .unwrap()
+        .overlap_point(Vec3::ZERO, CollisionFilter::ALL, &mut hits)
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    w.reserve_rollback_capacity(300, 4, 1, 2).unwrap();
+    w.unmount_static_chunk(mount).unwrap();
+    assert_eq!(w.is_body_awake(id), Some(true));
+}
+#[test]
+fn separated_sleeping_sensor_retires_its_cached_contact() {
+    let mut w = zero_margin();
+    w.set_config(SolverConfig {
+        sleep_time_threshold: DT,
+        ..*w.config()
+    })
+    .unwrap();
+    let mut sensor = unit();
+    sensor.is_sensor = true;
+    let (_, sh) = add(&mut w, BodyDesc3d::static_at(Vec3::ZERO), sensor);
+    let mut d = BodyDesc3d::dynamic_at(Vec3::X * 0.9999);
+    d.linear_velocity = Vec3::X * 0.03;
+    let (id, other) = add(&mut w, d, unit());
+    tick(&mut w, 1);
+    assert!(w.events().sensors[0].entered);
+    assert_eq!(w.is_body_awake(id), Some(false));
+    assert!(pos(&w, id).x > 1.);
+    w.detach_shape(sh).unwrap();
+    assert_eq!(w.is_body_awake(id), Some(true));
+    tick(&mut w, 1);
+    assert_eq!(w.events().sensors.len(), 1);
+    let exit = w.events().sensors[0];
+    assert!(!exit.entered);
+    assert_eq!(exit.sensor_shape, sh);
+    assert_eq!(w.manifold_count(sh, other), 0);
+    let mut branch = restored(&mut w);
+    branch.wake_body(id).unwrap();
+    tick(&mut branch, 1);
+    assert!(branch.events().sensors.is_empty());
+}
+#[test]
+fn detection_budget_fails_before_waking_two_box_island() {
+    let mut w = logged();
+    w.reserve_rollback_capacity(3, 3, 1, 3).unwrap();
+    let (a, _) = add(&mut w, BodyDesc3d::default(), unit());
+    let (b, _) = add(&mut w, BodyDesc3d::dynamic_at(Vec3::X), unit());
+    tick(&mut w, 60);
+    let (c, _) = add(&mut w, BodyDesc3d::dynamic_at(Vec3::X * 2.), unit());
+    let before = digest(&w);
+    assert_eq!(w.step(DT), Err(PhysicsError::CapacityExceeded));
+    assert_eq!(before, digest(&w));
+    assert_eq!(
+        [a, b, c].map(|id| w.is_body_awake(id).unwrap()),
+        [false, false, true]
+    );
+    w.reserve_rollback_capacity(3, 3, 2, 3).unwrap();
+    tick(&mut w, 1);
+    assert_eq!(w.awake_dynamic_body_count(), 3);
+}
+#[test]
+fn batch_rejects_overflow_in_locked_reconstruction() {
+    let mut w = logged();
+    let mut desc = BodyDesc3d::kinematic_at(Vec3::X * (f32::MAX / 10.));
+    desc.locked_axes = LockedAxes3d(2);
+    let id = w.create_body(desc).unwrap();
+    let before = digest(&w);
+    let mut buf = CommandBuffer3d::default();
+    buf.create_body(BodyDesc3d::default());
+    buf.push(id, BodyWrite3d::Target(Vec3::X * f32::MAX, Quat::IDENTITY));
+    assert_eq!(
+        w.apply_batch_ordered(&mut [buf]),
+        Err(PhysicsError::NonFinite)
+    );
+    assert_eq!(digest(&w), before);
+}
+#[test]
+fn destroy_skips_degenerate_intermediate_mass() {
+    let mut w = logged();
+    let sphere = ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(1.).unwrap()));
+    let (id, a) = add(&mut w, BodyDesc3d::default(), sphere.clone());
+    let b = w.attach_shape(id, sphere.clone()).unwrap();
+    let c = w.attach_shape(id, sphere).unwrap();
+    w.set_shape_density(a, 1e-22).unwrap();
+    w.destroy_body(id).unwrap();
+    assert_eq!(w.body_count(), 0);
+    for sh in [a, b, c] {
+        assert!(w.shape(sh).is_none());
+    }
+    tick(&mut w, 1);
+}
+#[test]
+fn target_checks_bounds_and_cannot_escape_quarantine() {
+    let mut w = logged();
+    let mut sh = ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(1.).unwrap()));
+    let p = Vec3::X * 2e38;
+    sh.local_transform.p = p;
+    let (id, _) = add(&mut w, BodyDesc3d::kinematic_at(Vec3::ZERO), sh);
+    let before = digest(&w);
+    assert_eq!(
+        w.set_kinematic_target(id, p, Quat::IDENTITY),
+        Err(PhysicsError::NonFinite)
+    );
+    let mut buf = CommandBuffer3d::default();
+    buf.push(id, BodyWrite3d::Target(p, Quat::IDENTITY));
+    assert_eq!(
+        w.apply_batch_ordered(&mut [buf]),
+        Err(PhysicsError::NonFinite)
+    );
+    assert_eq!(digest(&w), before);
+    w.set_kinematic_target(id, -p, Quat::IDENTITY).unwrap();
+    tick(&mut w, 1);
+    assert_eq!(w.events().quarantined.len(), 1);
+    assert_eq!(pos(&w, id), Vec3::ZERO);
+    tick(&mut w, 1);
+    assert!(w.events().quarantined.is_empty());
+}
+#[test]
+fn invalid_batch_preserves_last_spare_page() {
+    let mut w = logged();
+    w.reserve_rollback_capacity(257, 0, 0, 1).unwrap();
+    let ids: Vec<_> = (0..257)
+        .map(|_| w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap())
+        .collect();
+    let mut snap = World3dSnapshot::default();
+    w.capture_snapshot(&mut snap);
+    for p in [f32::NAN, 1.] {
+        let mut buf = CommandBuffer3d::default();
+        for &id in &[ids[0], ids[256]] {
+            buf.push(id, BodyWrite3d::Pose(Vec3::X * p, Quat::IDENTITY));
+        }
+        assert_eq!(
+            w.apply_batch_ordered(&mut [buf]),
+            Err(if p.is_nan() {
+                PhysicsError::NonFinite
+            } else {
+                PhysicsError::CapacityExceeded
+            })
+        );
+    }
+    w.set_body_locked_axes(ids[256], LockedAxes3d(1)).unwrap();
+}
+#[test]
+fn restore_sizes_spares_for_wider_directories() {
+    let mut w = logged();
+    w.reserve_rollback_capacity(8192, 0, 0, 1).unwrap();
+    let id = w.create_body(BodyDesc3d::default()).unwrap();
+    w.reserve_rollback_capacity(1, 0, 0, 1).unwrap();
+    let mut snap = World3dSnapshot::default();
+    w.capture_snapshot(&mut snap);
+    let mut other = logged();
+    other.reserve_rollback_capacity(1, 0, 0, 1).unwrap();
+    other.restore_snapshot(&snap).unwrap();
+    other.set_body_locked_axes(id, LockedAxes3d(1)).unwrap();
+}
+#[test]
+fn restored_or_invalidated_pairs_do_not_block_shrink() {
+    let mut w = logged();
+    let mut snap = World3dSnapshot::default();
+    w.capture_snapshot(&mut snap);
+    let (a, _) = add(&mut w, BodyDesc3d::default(), ball());
+    add(&mut w, BodyDesc3d::dynamic_at(Vec3::X), ball());
+    tick(&mut w, 1);
+    w.set_body_enabled(a, false).unwrap();
+    w.reserve_rollback_capacity(2, 2, 0, 1).unwrap();
+    w.set_body_enabled(a, true).unwrap();
+    w.reserve_rollback_capacity(2, 2, 1, 1).unwrap();
+    tick(&mut w, 1);
+    w.restore_snapshot(&snap).unwrap();
+    w.reserve_rollback_capacity(0, 0, 0, 0).unwrap();
+}

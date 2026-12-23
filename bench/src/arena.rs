@@ -227,6 +227,7 @@ pub(super) fn throughput(g: &str, opt: Options, mode: SimdMode, s: &dyn TaskSche
     };
     let (mut pen, mut drift, mut max, mut rms, mut prior) = (0f32, 0f32, 0f32, 0f64, 0f64);
     let mut ok = true;
+    let mut baseline_drift = 0.;
     let mut settlement = 0f32;
     let mut min_top = f32::INFINITY;
     let mut spread = Vec3::ZERO;
@@ -282,9 +283,10 @@ pub(super) fn throughput(g: &str, opt: Options, mode: SimdMode, s: &dyn TaskSche
         let tail = t + 600 >= warm + n;
         if tail {
             pen = max_f32(pen, p.penetration);
-            for (&(id, _), &origin) in a.tops.iter().zip(&origins) {
-                let d = pos(w, id) - origin;
-                drift = max_f32(drift, Vec2::new(d.x, d.z).length() + d.y.abs());
+            for (&(id, initial), &origin) in a.tops.iter().zip(&origins) {
+                let (base, tail) = top_drift(pos(w, id), initial, origin);
+                baseline_drift = max_f32(baseline_drift, base);
+                drift = max_f32(drift, tail);
             }
         }
         if !a.joints.is_empty() {
@@ -318,7 +320,7 @@ pub(super) fn throughput(g: &str, opt: Options, mode: SimdMode, s: &dyn TaskSche
         let exceed = first.map_or_else(|| "none".to_owned(), |t| t.to_string());
         let drop = a.tops[0].1.y - min_top;
         println!(
-            "tops={} tail_start_tick={} initial_settlement_m={settlement:.7} tail_drift_m={drift:.7} min_top_y_m={min_top:.7} max_top_drop_m={drop:.7} spread_x_m={:.7} spread_z_m={:.7} max_horizontal_spread_m={horizontal:.7} first_exceed_tick={exceed} tail_pre_integration_pen_m={pen:.8} final_post_integration_pen_m={post:.8}",
+            "tops={} tail_start_tick={} initial_settlement_m={settlement:.7} baseline_drift_m={baseline_drift:.7} tail_drift_m={drift:.7} min_top_y_m={min_top:.7} max_top_drop_m={drop:.7} spread_x_m={:.7} spread_z_m={:.7} max_horizontal_spread_m={horizontal:.7} first_exceed_tick={exceed} tail_pre_integration_pen_m={pen:.8} final_post_integration_pen_m={post:.8}",
             a.tops.len(),
             tail_start + 1,
             spread.x,
@@ -328,7 +330,7 @@ pub(super) fn throughput(g: &str, opt: Options, mode: SimdMode, s: &dyn TaskSche
     }
     ok &= match g {
         "b1" => pen <= 0.01,
-        "b2" => pen <= 0.01 && drift <= 0.1,
+        "b2" => pen <= 0.01 && drift <= 0.1 && baseline_drift <= 0.1,
         _ => rms <= 0.01 && max <= 0.05 && (!(opt.full || opt.soak) || rms <= prior + 0.0005),
     };
     let stats = stats(&mut times, s.worker_count());
@@ -345,9 +347,23 @@ pub(super) fn throughput(g: &str, opt: Options, mode: SimdMode, s: &dyn TaskSche
     Outcome::timed(ok, (s.worker_count() == 8).then_some(speed))
 }
 
+fn top_drift(p: Vec3, initial: Vec3, tail: Vec3) -> (f32, f32) {
+    let distance =
+        |from: Vec3| Vec2::new(p.x - from.x, p.z - from.z).length() + (p.y - tail.y).abs();
+    (distance(initial), distance(tail))
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn b2_preserves_initial_horizontal_and_both_tail_checks() {
+        let initial = Vec3::Y;
+        let tail = Vec3::X * 0.12;
+        let (base, local) = top_drift(tail, initial, tail);
+        assert!(base > 0.1 && local == 0.);
+        let (base, local) = top_drift(Vec3::Y * 0.02, initial, tail);
+        assert!(base < 0.1 && local > 0.1);
+    }
     #[test]
     fn final_check_discovers_new_pairs_and_floor_overlap() {
         let mut w = world(Vec3::ZERO, SimdMode::Scalar4);

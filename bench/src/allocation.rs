@@ -10,6 +10,8 @@ pub fn allocation_gate(lifecycle: bool, mode: SimdMode) -> bool {
     let mut valid = pool.worker_count() == 8;
     for s in [&InlineScheduler as &dyn TaskScheduler, &pool] {
         if lifecycle {
+            valid &= alternating_limits(mode);
+            valid &= first_promotion(mode, s);
             valid &= continuous(mode, s);
         }
         let mut w = World3d::try_with_config(
@@ -133,6 +135,74 @@ pub fn allocation_gate(lifecycle: bool, mode: SimdMode) -> bool {
         );
     }
     valid
+}
+
+fn alternating_limits(mode: SimdMode) -> bool {
+    let snapshots = [8, 16].map(|limit| {
+        let mut w = world(Vec3::ZERO, mode);
+        w.reserve_rollback_capacity(limit, limit, limit, 1).unwrap();
+        add(&mut w, BodyDesc3d::default(), unit());
+        let mut snap = World3dSnapshot::default();
+        w.capture_snapshot(&mut snap);
+        snap
+    });
+    let mut w = world(Vec3::ZERO, mode);
+    let mut cycle = || {
+        for snap in &snapshots {
+            w.restore_snapshot(snap).unwrap();
+        }
+    };
+    for _ in 0..8 {
+        cycle();
+    }
+    let before = ALLOCATOR.counts();
+    for _ in 0..128 {
+        cycle();
+    }
+    let after = ALLOCATOR.counts();
+    println!(
+        "d8 alternating_limits restores=256 alloc={} realloc={}",
+        after.0 - before.0,
+        after.1 - before.1
+    );
+    before == after
+}
+
+fn first_promotion(mode: SimdMode, s: &dyn TaskScheduler) -> bool {
+    let mut w = world(Vec3::ZERO, mode);
+    let groups = [1, 2, 4, 8].map(|n| (Vec3::X * (3. * n as f32), n));
+    let (_, mesh) = add(
+        &mut w,
+        BodyDesc3d::static_at(Vec3::ZERO),
+        ShapeDesc3d::new(plane_groups(&groups)),
+    );
+    let (id, sh) = add(&mut w, BodyDesc3d::dynamic_at(groups[0].0), ball());
+    w.reserve_rollback_capacity(2, 2, 1, 1).unwrap();
+    let mut place = |p, n| {
+        w.set_body_transform(id, p, Quat::IDENTITY).unwrap();
+        w.set_body_linear_velocity(id, Vec3::ZERO).unwrap();
+        w.step_with_scheduler(DT, s).unwrap();
+        w.manifold_count(sh, mesh) == n && w.events().quarantined.is_empty()
+    };
+    // Warm the scheduler, BVH and inline path only. Neither contact buffer
+    // has held a slab at the start of the measured window.
+    let mut valid = true;
+    for i in 0..16 {
+        // Move along the same triangle to exercise BVH refit as well as rebuild.
+        valid &= place(groups[0].0 + Vec3::Y * (0.08 * (i % 2) as f32), 1);
+    }
+    let before = ALLOCATOR.counts();
+    for &(p, n) in &groups[1..] {
+        valid &= place(p, n);
+    }
+    let after = ALLOCATOR.counts();
+    println!(
+        "d8 first-promotion {}T slabs=2,4,8 alloc={} realloc={}",
+        s.worker_count(),
+        after.0 - before.0,
+        after.1 - before.1
+    );
+    valid && before == after
 }
 
 // A loaded axial rail persists while seven staggered faces enter and leave

@@ -19,8 +19,10 @@ determinism verification suites (isolated from the root `Cargo.lock`).
 - B1 and B2 track peak X and Z displacement and horizontal distance from each box's starting
   center across all layers. Top height and drop also cover settling. Initial settlement measures
   peak absolute vertical displacement of the top centers at the first committed tail pose.
-  Tail drift uses horizontal distance plus absolute vertical motion from that same pose. The
-  tail starts at tick 3,001 for soak/full and tick 1 for quick. Penetration is sampled before
+  Tail drift uses horizontal distance plus absolute vertical motion from that same pose.
+  B2 also measures horizontal distance from the initial XZ position plus the same tail Y motion.
+  Both drift measurements must stay within 0.1 m. The tail starts at tick 3,001 for soak/full
+  and tick 1 for quick. Penetration is sampled before
   integration, with an independent AABB sweep and geometry check after the final commit.
   The first crossing includes warmup. The 10 mm gate covers the tail and final recheck.
 
@@ -63,7 +65,7 @@ a threaded host. A local pass covers only the verified host backends.
 | **D5 — GGPO Latency** | D4 `capture p99 <= 0.5 ms`, `restore p99 <= 0.5 ms`, `restore + 8 steps + 8 captures p99 <= 12 ms`. |
 | **D6 — Cold-State Slope** | Fixed 200 awake, `5k -> 50k` sleeping: per-slot copy delta `<= 16 KiB`, O(1) Tier-0 capture. |
 | **D7 — Zero Steady-State Alloc** | `1,000` steady ticks (`Inline` & resident 8T): `alloc == 0`, `realloc == 0` on `step/capture/restore/queries`. |
-| **D8 — Lifecycle Zero-Alloc** | Repeated sleep/wake, slab promotions/demotions, contact churn, and ring wrap inside reserved capacity: 0 allocs; over-capacity returns typed `PhysicsError`. |
+| **D8 — Lifecycle Zero-Alloc** | First entry into Slab2/4/8, alternating snapshot limits, repeated sleep/wake, slab promotions/demotions, contact churn, and ring wrap inside reserved capacity: 0 allocs; over-capacity returns typed `PhysicsError`. |
 | **D9 — `World3dF64` Dual Islands** | Two islands 50 km apart at `+-1e8 m` moving `1 mm/tick` for 600 ticks: drift `<= 0.1 mm`, local contact matches origin. |
 | **D10 — Far Chunk Raycast** | 50 km ray distinguishing `1 mm`-spaced surfaces across `>= 200` chunks (incl. negative coords & ties): error `<= 0.25 mm`. |
 | **D11 — Miri Soundness** | `cargo +nightly miri` passes mini-step solver, duplicate-index rejection, static dummy lanes, and concurrent batch scatter. |

@@ -75,6 +75,41 @@ impl<P: WorldPos3> CommandBuffer3d<P> {
     }
 }
 impl<P: WorldPos3> World3dCore<P> {
+    fn preflight_batch(&mut self, buffers: &[CommandBuffer3d<P>], creates: usize) -> Res {
+        let mut plan = ::core::mem::take(&mut self.pools.plan);
+        plan.clear();
+        for i in next_indices(&self.s.ids.body).take(creates) {
+            plan.bodies.push(i / 256);
+            plan.users.push(i / 512);
+        }
+        for buffer in buffers {
+            for &(id, op) in &buffer.writes {
+                let BodyRef3d::Live(id) = id else { continue };
+                let slot = self.s.slot(id)?;
+                plan.wake(&self.s, slot)?;
+                if let BodyWrite3d::Pose(p, q) = op {
+                    if let Some(list) = self.broad.supports.get(id.index as usize) {
+                        for &key in list {
+                            plan.wake(&self.s, self.s.slot(key)?)?;
+                        }
+                    }
+                    if slot.set_index == SET_STATIC {
+                        let mut sim = *self.s.sim(slot);
+                        plan.body(&self.s, &sim)?;
+                        sim.position = p;
+                        sim.rotation = rotation(q)?;
+                        self.collect_static_body(sim)?;
+                        for &key in &self.broad.static_wakes {
+                            plan.wake(&self.s, self.s.slot(key)?)?;
+                        }
+                    }
+                }
+            }
+        }
+        let result = plan.check(self);
+        self.pools.plan = plan;
+        result
+    }
     /// Prevalidate streams, then consume writes in (tick, phase, producer, sequence) order.
     pub fn apply_batch_ordered(&mut self, buffers: &mut [CommandBuffer3d<P>]) -> Res {
         use BodyWrite3d::*;
@@ -105,13 +140,6 @@ impl<P: WorldPos3> World3dCore<P> {
                     BodyRef3d::Live(i) => {
                         let s = self.s.editable(i)?;
                         check(s.set_index != SET_DISABLED)?;
-                        self.preflight_wake(i)?;
-                        if matches!(op, Pose(..)) {
-                            if s.set_index == SET_STATIC {
-                                self.preflight_body(i)?;
-                            }
-                            self.plan_dependents(i)?;
-                        }
                         let k = i.index as usize;
                         self.pools.writes[k].get_or_insert((
                             *self.s.sim(s),
@@ -124,20 +152,17 @@ impl<P: WorldPos3> World3dCore<P> {
                 };
                 let (mut sim, mut state, bits) = self.pools.writes[k].ok_or(BAD)?;
                 match op {
-                    Pose(p, q) | Target(p, q) => {
+                    Pose(p, q) => {
                         finite(valid_pos(p))?;
                         let q = rotation(q)?;
-                        if matches!(op, Pose(..)) {
-                            self.validate_pose(&sim, p, q)?;
-                            sim.position = p;
-                            sim.rotation = q;
-                            if ty == BodyType::Static {
-                                self.plan_static_body(sim)?;
-                            }
-                        } else {
-                            finite(p.sub_to_f32(sim.position).is_finite())?;
-                        }
-                        check(!matches!(op, Target(..)) || ty == BodyType::Kinematic)?;
+                        self.validate_pose(&sim, p, q)?;
+                        sim.position = p;
+                        sim.rotation = q;
+                        sim.target = None;
+                    }
+                    Target(p, q) => {
+                        check(ty == BodyType::Kinematic)?;
+                        sim.target = Some(self.locked_target(&sim, bits, p, q)?);
                     }
                     Velocity(v, w) => {
                         finite(v.is_finite() && w.is_finite())?;
@@ -171,7 +196,9 @@ impl<P: WorldPos3> World3dCore<P> {
         if self.limits.is_some_and(|l| count > l.0) {
             return Err(PhysicsError::CapacityExceeded);
         }
-        self.preflight_creates(count - self.body_count())?;
+        if self.limits.is_some() {
+            self.preflight_batch(buffers, count - self.body_count())?;
+        }
         for b in buffers {
             b.resolved.clear();
             for d in b.creates.drain(..) {
@@ -197,4 +224,76 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         Ok(())
     }
+}
+
+#[derive(Default)]
+pub(super) struct WritePlan {
+    bodies: Vec<usize>,
+    shapes: Vec<usize>,
+    users: Vec<usize>,
+}
+impl WritePlan {
+    pub(super) fn clear(&mut self) {
+        self.bodies.clear();
+        self.shapes.clear();
+        self.users.clear();
+    }
+    pub(super) fn slot(&mut self, id: BodyId) {
+        self.bodies.push(id.index as usize / 256);
+    }
+    pub(super) fn body<P: WorldPos3>(&mut self, s: &State<P>, b: &BodySim3d<P>) -> Res {
+        self.slot(b.id);
+        let mut cursor = b.head;
+        while let Some(id) = cursor {
+            self.shapes.push(id.index as usize / 256);
+            cursor = s.shape(id)?.next;
+        }
+        Ok(())
+    }
+    pub(super) fn wake<P: WorldPos3>(&mut self, s: &State<P>, slot: BodySlot) -> Res {
+        if slot.set_index >= FIRST_SLEEPING_SET {
+            let slab = s.sets.sleeping_sets[(slot.set_index - FIRST_SLEEPING_SET) as usize]
+                .as_ref()
+                .ok_or(BAD)?;
+            for b in &slab.bodies {
+                self.body(s, b)?;
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn check<P: WorldPos3>(&mut self, w: &mut World3dCore<P>) -> Res {
+        check_pages(&mut self.bodies, &mut w.s.slots, &mut w.pools.body, w.pages)?;
+        check_pages(
+            &mut self.shapes,
+            &mut w.s.shapes,
+            &mut w.pools.shape,
+            w.pages,
+        )?;
+        check_pages(&mut self.users, &mut w.s.users, &mut w.pools.user, w.pages)
+    }
+}
+// An empty cache accepts only unique writes. Probe the remaining, distinct
+// pages on a disposable directory so an exhausted pool never detaches live data.
+fn check_pages<T: Clone + Default, const N: usize>(
+    pages: &mut Vec<usize>,
+    data: &mut PagedCowVec<T, N>,
+    pool: &mut CowPagePool<T, N>,
+    limit: usize,
+) -> Res {
+    pages.sort_unstable();
+    pages.dedup();
+    let mut empty = CowPagePool::default();
+    pages.retain(|&p| !matches!(data.try_get_mut_pooled(p * N, &mut empty), Ok(Some(_))));
+    if pages.is_empty() {
+        return Ok(());
+    }
+    if pages.len() > limit {
+        return Err(PhysicsError::CapacityExceeded);
+    }
+    let mut probe = data.clone();
+    let result = pages
+        .iter()
+        .try_for_each(|p| pooled(&mut probe, p * N, pool, true).map(|_| ()));
+    probe.recycle_into(pool);
+    result
 }

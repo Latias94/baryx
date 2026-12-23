@@ -38,15 +38,22 @@ pub type World3d = World3dCore<Vec3>;
 /// Hybrid precision physics world.
 #[cfg(feature = "f64-world")]
 pub type World3dF64 = World3dCore<DVec3>;
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum ProxyOwner {
+    #[default]
+    Disabled,
+    Awake,
+    Inactive,
+}
 #[derive(Clone, Default)]
 struct ShapeSlot3d {
     desc: Option<ShapeDesc3d>,
     id: ShapeId,
     owner: BodyId,
     next: Option<ShapeId>,
-    // Runtime BVH handles live outside snapshot pages. Track cold membership
+    // Runtime BVH handles live outside snapshot pages. Track tree membership
     // here so page sharing remains a valid shortcut for sparse restore.
-    cold_proxy: bool,
+    proxy_owner: ProxyOwner,
 }
 impl ShapeSlot3d {
     fn data(&self) -> &ShapeDesc3d {
@@ -175,6 +182,8 @@ struct Pools<P> {
     roots: Vec<Arc<SleepDirectory<P>>>,
     extension_backup: Vec<Vec<u8>>,
     writes: Vec<Option<(BodySim3d<P>, BodyState3d, u8)>>,
+    plan: WritePlan,
+    cow_widths: (usize, usize, usize),
     body: CowPagePool<BodySlot, 256>,
     shape: CowPagePool<ShapeSlot3d, 256>,
     user: CowPagePool<u64, 512>,
@@ -288,7 +297,7 @@ impl<P: WorldPos3> World3dCore<P> {
         if self.limits.is_some() && self.s.config.speculative_distance != c.speculative_distance {
             for i in 0..self.s.ids.shape.high_water_mark() {
                 let sh = self.s.by_index(i as u32);
-                if sh.cold_proxy {
+                if sh.proxy_owner == ProxyOwner::Inactive {
                     self.shape_mut(sh.id)?;
                 }
             }
@@ -532,7 +541,7 @@ impl<P: WorldPos3> World3dCore<P> {
         let awake = slot.set_index == SET_AWAKE;
         let filter = sh.data().filter;
         let p = self.proxies_by_shape[id.index as usize];
-        let was_cold = sh.cold_proxy;
+        let old_owner = sh.proxy_owner;
         let bounds = if insert {
             self.s.bounds(sh)
         } else {
@@ -569,10 +578,16 @@ impl<P: WorldPos3> World3dCore<P> {
             None
         };
         self.proxies_by_shape[id.index as usize] = new;
-        if was_cold || (!awake && new.is_some()) {
-            self.shape_mut(id)?.cold_proxy = !awake && new.is_some();
+        let owner = if new.is_none() {
+            ProxyOwner::Disabled
+        } else if awake {
+            ProxyOwner::Awake
+        } else {
+            ProxyOwner::Inactive
+        };
+        if owner != old_owner || owner == ProxyOwner::Inactive {
+            self.shape_mut(id)?.proxy_owner = owner;
         }
-
         self.dirty = true;
         Ok(())
     }
@@ -752,7 +767,7 @@ impl<P: WorldPos3> World3dCore<P> {
             id,
             owner,
             next,
-            cold_proxy: false,
+            proxy_owner: ProxyOwner::Disabled,
         };
         self.s.sim_mut(s).head = Some(id);
         self.slot_mut(owner.index)?.shape_count += 1;
@@ -851,19 +866,69 @@ impl<P: WorldPos3> World3dCore<P> {
     }
     /// Retire a body, its joints, and every attached instance.
     pub fn destroy_body(&mut self, id: BodyId) -> Res {
-        self.preflight_body(id)?;
-        self.preflight_swap(self.s.editable(id)?)?;
-        self.invalidate(id, None)?;
-        while let Some(sh) = self.s.sim(self.s.slot(id)?).head {
-            self.detach_shape(sh)?;
+        self.s.editable(id)?;
+        self.teardown(id)
+    }
+    // Also used by chunk unmount. Gather the complete write set before
+    // changing ownership, waking supports or retiring a single handle.
+    fn teardown(&mut self, id: BodyId) -> Res {
+        let slot = self.s.slot(id)?;
+        if slot.set_index == SET_STATIC {
+            self.collect_static_body(*self.s.sim(slot))?;
+        } else {
+            self.broad.static_wakes.clear();
         }
-        while let Some(j) = self
-            .s
-            .links
-            .iter()
-            .find(|j| j.desc.body_a == id || j.desc.body_b == id)
-        {
-            self.destroy_joint(j.id)?;
+        if let Some(keys) = self.broad.supports.get(id.index as usize) {
+            self.broad.static_wakes.extend_from_slice(keys);
+        }
+        self.broad.static_wakes.sort_unstable();
+        self.broad.static_wakes.dedup();
+        if self.limits.is_some() {
+            let mut plan = ::core::mem::take(&mut self.pools.plan);
+            plan.clear();
+            plan.body(&self.s, self.s.sim(slot))?;
+            plan.wake(&self.s, slot)?;
+            for &key in &self.broad.static_wakes {
+                plan.wake(&self.s, self.s.slot(key)?)?;
+            }
+            let tail = match slot.set_index {
+                SET_STATIC => self.s.cold.static_set.sims.last(),
+                SET_DISABLED => self.s.cold.disabled_set.sims.last(),
+                SET_AWAKE => self.s.sets.awake_set.sims.last(),
+                // Waking appends the entire island, including the swap tail.
+                _ => None,
+            };
+            if let Some(b) = tail {
+                plan.slot(b.id);
+            }
+            let result = plan.check(self);
+            self.pools.plan = plan;
+            result?;
+        }
+        if slot.flags() & MOUNTED != 0 {
+            self.slot_mut(id.index)?.set_flags(slot.flags() & !MOUNTED);
+        }
+        self.commit_wakes()?;
+        self.invalidate(id, None)?;
+        // No intermediate compound mass needs to be invertible during teardown.
+        let mut cursor = self.s.sim(self.s.slot(id)?).head;
+        while let Some(sh) = cursor {
+            cursor = self.s.shape(sh)?.next;
+            self.proxy(sh, false)?;
+            *self.shape_mut(sh)? = Default::default();
+            Arc::make_mut(&mut self.s.ids)
+                .shape
+                .free(sh.index, sh.generation);
+        }
+        for i in (0..self.s.links.len()).rev() {
+            let j = self.s.links[i];
+            if j.desc.body_a == id || j.desc.body_b == id {
+                self.s.links.swap_remove(i);
+                self.unlink(j.desc.body_a, j.desc.body_b);
+                Arc::make_mut(&mut self.s.ids)
+                    .joint
+                    .free(j.id.index, j.id.generation);
+            }
         }
         self.take(self.s.slot(id)?)?;
         *self.slot_mut(id.index)? = Default::default();
@@ -994,12 +1059,15 @@ impl<P: WorldPos3> World3dCore<P> {
     }
     /// Set the end pose of the next kinematic step.
     pub fn set_kinematic_target(&mut self, id: BodyId, p: P, q: Quat) -> Res {
-        finite(valid_pos(p))?;
-        let q = rotation(q)?;
         let s = self.s.slot(id)?;
         check(s.body_type() == BodyType::Kinematic && s.set_index == SET_AWAKE)?;
-        let b = self.s.sim_mut(s);
-        let bits = s.locked_axes().0;
+        let target = self.locked_target(self.s.sim(s), s.locked_axes().0, p, q)?;
+        self.s.sim_mut(s).target = Some(target);
+        Ok(())
+    }
+    fn locked_target(&self, b: &BodySim3d<P>, bits: u8, p: P, q: Quat) -> Res<(P, Quat)> {
+        finite(valid_pos(p))?;
+        let q = rotation(q)?;
         let p = if bits & 7 == 0 {
             p
         } else {
@@ -1020,8 +1088,8 @@ impl<P: WorldPos3> World3dCore<P> {
             }
         };
         finite(valid_pos(p) && p.sub_to_f32(b.position).is_finite())?;
-        b.target = Some((p, q));
-        Ok(())
+        self.validate_pose(b, p, q)?;
+        Ok((p, q))
     }
     fn load(&mut self, id: BodyId, v: Vec3, t: Vec3, point: Option<P>, instant: bool) -> Res {
         finite(v.is_finite() && t.is_finite() && point.is_none_or(valid_pos))?;

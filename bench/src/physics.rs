@@ -1,13 +1,16 @@
 use super::*;
 use baryx::foundation::math::{abs_f32, sqrt_f32};
-fn tick(w: &mut World3d, n: usize) {
+fn tick(w: &mut World3d, n: usize) -> bool {
+    let mut valid = true;
     for _ in 0..n {
         w.step(DT).unwrap();
-        assert!(w.events().quarantined.is_empty());
+        valid &= w.events().quarantined.is_empty();
     }
+    valid
 }
 
-pub(super) fn flat_restitution(mode: SimdMode) {
+pub(super) fn flat_restitution(mode: SimdMode) -> bool {
+    let mut valid = true;
     let mut peak = 0f32;
     let mut spin_peak = 0f32;
     let mut error = 0f32;
@@ -26,7 +29,7 @@ pub(super) fn flat_restitution(mode: SimdMode) {
                 let mut desc = BodyDesc3d::dynamic_at(Vec3::Y * h.y);
                 desc.linear_velocity = -Vec3::Y * v;
                 let (id, _) = add(&mut w, desc, d);
-                tick(&mut w, 1);
+                valid &= tick(&mut w, 1);
                 let (u, spin) = w.body_velocity(id).unwrap();
                 let i = Shape3d::Box(Box3d { half_extents: h }).compute_mass_properties(1.);
                 spin_peak = max_f32(spin_peak, spin.length());
@@ -34,26 +37,24 @@ pub(super) fn flat_restitution(mode: SimdMode) {
                 let ratio = (u.length_squared() + spin.dot(i.inertia.mul_vec3(spin)) * i.inv_mass)
                     / (v * v);
                 peak = max_f32(peak, ratio);
-                assert!(ratio <= 1.001);
-                assert!(
-                    spin.length() <= 0.01 && abs_f32(u.y / v - e) <= 0.01,
-                    "{h:?} {e} {v} {u:?} {spin:?}"
-                );
-                assert_eq!(
+                valid &= rebound_passes(
+                    ratio,
+                    spin.length(),
+                    abs_f32(u.y / v - e),
                     w.events()
                         .contacts
                         .iter()
                         .filter(|e| matches!(e.kind, ContactEventKind::Hit { .. }))
                         .count(),
-                    1
                 );
             }
         }
     }
     println!("cases=27 peak_ratio={peak} rebound_error={error} spin={spin_peak}");
+    valid
 }
 
-pub(super) fn heavy_on_light(mode: SimdMode) {
+pub(super) fn heavy_on_light(mode: SimdMode) -> bool {
     let mut valid = true;
     for (m, extra, limit) in [(100., 0, 0.01), (1000., 12, 0.02)] {
         let mut w = world(-Vec3::Y * 9.81, mode);
@@ -72,7 +73,7 @@ pub(super) fn heavy_on_light(mode: SimdMode) {
         let mut peak = 0f32;
         let mut tail = 0f32;
         for t in 0..3600 {
-            tick(&mut w, 1);
+            valid &= tick(&mut w, 1);
             let (x, y) = (pos(&w, a), pos(&w, b));
             let pen = max_f32(
                 w.step_profile().penetration,
@@ -89,10 +90,11 @@ pub(super) fn heavy_on_light(mode: SimdMode) {
         );
         valid &= tail <= limit && peak <= 2.5 * limit;
     }
-    assert!(valid);
+    valid
 }
 
-pub(super) fn spinning_rigid_body(mode: SimdMode) {
+pub(super) fn spinning_rigid_body(mode: SimdMode) -> bool {
+    let mut valid = true;
     for (h, spin) in [
         (Vec3::new(1., 1., 0.57735026), Vec3::new(2., 0., 24.)),
         (Vec3::new(1.5, 1., 0.5), Vec3::new(0.05, 10., 0.)),
@@ -109,7 +111,7 @@ pub(super) fn spinning_rigid_body(mode: SimdMode) {
         let mut momentum = 0f32;
         let mut amplitude = 0f32;
         for _ in 0..600 {
-            tick(&mut w, 1);
+            valid &= tick(&mut w, 1);
             let local = w
                 .body_transform(id)
                 .unwrap()
@@ -118,21 +120,21 @@ pub(super) fn spinning_rigid_body(mode: SimdMode) {
             let m = inertia.mul_vec3(local);
             energy = max_f32(energy, abs_f32(m.dot(local) / l.dot(spin) - 1.));
             momentum = max_f32(momentum, abs_f32(m.length() / l.length() - 1.));
-            assert!(abs_f32(m.length() / l.length() - 1.) < 0.01);
-            assert!(abs_f32(m.dot(local) / l.dot(spin) - 1.) < 0.01);
+            valid &= abs_f32(m.length() / l.length() - 1.) < 0.01;
+            valid &= abs_f32(m.dot(local) / l.dot(spin) - 1.) < 0.01;
             if spin.z > 0. {
                 amplitude = max_f32(
                     amplitude,
                     abs_f32(sqrt_f32(local.x * local.x + local.y * local.y) / 2. - 1.),
                 );
-                assert!(abs_f32(sqrt_f32(local.x * local.x + local.y * local.y) / 2. - 1.) < 0.02);
+                valid &= abs_f32(sqrt_f32(local.x * local.x + local.y * local.y) / 2. - 1.) < 0.02;
             }
             flip |= local.y < -9.;
         }
         println!(
             "energy_drift={energy} momentum_drift={momentum} amplitude_error={amplitude} flip={flip}"
         );
-        assert!(spin.z > 0. || flip);
+        valid &= spin.z > 0. || flip;
     }
 
     let mut w = world(Vec3::ZERO, mode);
@@ -140,12 +142,14 @@ pub(super) fn spinning_rigid_body(mode: SimdMode) {
     d.angular_velocity = Vec3::new(1., 1000., 2.);
     let (id, _) = add(&mut w, d, cube(Vec3::new(1.5, 1., 0.5)));
     for _ in 0..600 {
-        tick(&mut w, 1);
-        assert!(finite(&w, id));
+        valid &= tick(&mut w, 1);
+        valid &= finite(&w, id);
     }
+    valid
 }
 
-pub(super) fn mesh_patches_and_seam(mode: SimdMode) {
+pub(super) fn mesh_patches_and_seam(mode: SimdMode) -> bool {
+    let mut valid = true;
     let mut w = world(Vec3::ZERO, mode);
     let (_, s) = add(
         &mut w,
@@ -157,11 +161,11 @@ pub(super) fn mesh_patches_and_seam(mode: SimdMode) {
         w.replace_shape(s, planes(n)).unwrap();
         w.set_body_transform(id, Vec3::ZERO, Quat::IDENTITY)
             .unwrap();
-        tick(&mut w, 1);
-        assert_eq!(w.manifold_count(a, s), n);
+        valid &= tick(&mut w, 1);
+        valid &= w.manifold_count(a, s) == n;
         let hash = w.state_digest(DigestMode::ExactInternal).unwrap();
         w.clear_triangle_cache();
-        assert_eq!(hash, w.state_digest(DigestMode::ExactInternal).unwrap());
+        valid &= hash == w.state_digest(DigestMode::ExactInternal).unwrap();
     }
     let mut reference = Vec::new();
     for scale in [1., -1., 2., -2.] {
@@ -198,45 +202,54 @@ pub(super) fn mesh_patches_and_seam(mode: SimdMode) {
             let mut b = BodyDesc3d::dynamic_at(Vec3::new(-sign, 0.5, 0.));
             b.linear_velocity = Vec3::X * (2. * sign);
             let (id, slider) = add(&mut w, b, d);
-            tick(&mut w, 1);
-            assert_eq!(w.events().contacts.len(), 1);
-            assert_eq!(w.events().contacts[0].kind, ContactEventKind::Begin);
+            valid &= tick(&mut w, 1);
+            valid &= w.events().contacts.len() == 1;
+            valid &= w
+                .events()
+                .contacts
+                .first()
+                .is_some_and(|e| e.kind == ContactEventKind::Begin);
             let mut snap = World3dSnapshot::default();
             w.capture_snapshot(&mut snap);
             let mut cold = World3d::new();
             cold.restore_snapshot(&snap).unwrap();
-            assert_eq!(digest(&w), digest(&cold));
+            valid &= digest(&w) == digest(&cold);
             for i in 0..59 {
                 cold.clear_triangle_cache();
-                tick(&mut cold, 1);
-                tick(&mut w, 1);
-                assert!(finite(&w, id));
-                assert_eq!(digest(&w), digest(&cold));
-                assert!(w.events().contacts.is_empty());
-                assert_eq!(w.events().contacts, cold.events().contacts);
-                assert_eq!(w.events().sensors, cold.events().sensors);
+                valid &= tick(&mut cold, 1);
+                valid &= tick(&mut w, 1);
+                valid &= finite(&w, id);
+                valid &= digest(&w) == digest(&cold);
+                valid &= w.events().contacts.is_empty();
+                valid &= w.events().contacts == cold.events().contacts;
+                valid &= w.events().sensors == cold.events().sensors;
                 let contact = |world: &World3d| {
-                    assert_eq!(world.manifold_count(ground, slider), 1);
-                    let c = world.contact_impulse(ground, slider, 0).unwrap();
-                    assert!(c.load > 0. && c.normal.y > 0.999);
-                    (c.normal, c.load, c.friction, c.rolling, c.twist)
+                    if world.manifold_count(ground, slider) != 1 {
+                        return None;
+                    }
+                    let c = world.contact_impulse(ground, slider, 0)?;
+                    (c.load > 0. && c.normal.y > 0.999)
+                        .then_some((c.normal, c.load, c.friction, c.rolling, c.twist))
                 };
-                assert_eq!(contact(&w), contact(&cold));
+                let branch = contact(&cold);
+                valid &= branch.is_some() && contact(&w) == branch;
                 let p = pos(&w, id);
                 let mirror = Vec3::new(p.x * sign, p.y, p.z);
                 if reference.len() == i {
                     reference.push(mirror);
                 } else {
-                    assert!((mirror - reference[i]).length() < 1e-5);
+                    valid &= (mirror - reference[i]).length() < 1e-5;
                 }
             }
-            assert!((pos(&w, id) - Vec3::new(sign, 0.5, 0.)).length() < 0.01);
+            valid &= (pos(&w, id) - Vec3::new(sign, 0.5, 0.)).length() < 0.01;
         }
     }
     println!("patches=1,2,4,8,4,2,1 mirrored_winding_cases=8 branch_ticks=472");
+    valid
 }
 
-pub(super) fn friction(mode: SimdMode) {
+pub(super) fn friction(mode: SimdMode) -> bool {
+    let mut valid = true;
     let base = Vec3::new(0., -0.5, 0.);
     let triangle = ConvexHull3d::try_from_points(
         &[
@@ -249,7 +262,6 @@ pub(super) fn friction(mode: SimdMode) {
     )
     .unwrap();
     let mut covered = 0u8;
-    let mut valid = true;
     for (name, mut sh, y, v, spin, gravity, ticks) in [
         ("slider", unit(), 0.5, 8., Vec3::ZERO, 0., 60),
         ("incline", unit(), 0.5, 0., Vec3::ZERO, 0.8, 60),
@@ -320,9 +332,9 @@ pub(super) fn friction(mode: SimdMode) {
         for _ in 0..ticks {
             let prev = pos(&w, id);
             let before = energy(&w);
-            tick(&mut w, 1);
+            valid &= tick(&mut w, 1);
             let after = energy(&w);
-            assert!(after.is_finite());
+            valid &= after.is_finite();
             // Remove external work down the incline before the passivity check.
             let work = props.mass * gravity * (pos(&w, id).x - prev.x);
             gain = max_f32(gain, after - before - work);
@@ -343,10 +355,11 @@ pub(super) fn friction(mode: SimdMode) {
         // Absolute f32 roundoff budget for kinetic energy, in joules.
         valid &= gain <= 1e-6 && (!matches!(name, "top" | "incline") || drift <= 0.01);
     }
-    assert!(valid && covered & 30 == 30);
+    valid && covered & 30 == 30
 }
 
-pub(super) fn sweeps(mode: SimdMode) {
+pub(super) fn sweeps(mode: SimdMode) -> bool {
+    let mut valid = true;
     let mut bad = 0;
     let mut duplicates = 0;
     for ratio in [250., 500., 2000., 3000.] {
@@ -371,7 +384,7 @@ pub(super) fn sweeps(mode: SimdMode) {
                 .unwrap();
             w.set_body_linear_velocity(id, Vec3::new(-120. * sign, 0., 120. * z))
                 .unwrap();
-            tick(&mut w, 1);
+            valid &= tick(&mut w, 1);
             let hits = |w: &World3d| {
                 w.events()
                     .contacts
@@ -382,26 +395,41 @@ pub(super) fn sweeps(mode: SimdMode) {
             let n = hits(&w);
             bad += usize::from(!(0.059..=0.061).contains(&(pos(&w, id).x * sign)) || n == 0);
             duplicates += n.saturating_sub(1);
-            tick(&mut w, 1);
+            valid &= tick(&mut w, 1);
             duplicates += hits(&w);
             bad += usize::from(pos(&w, id).x * sign <= 0.);
         }
     }
     println!("sweeps=10000 misses={bad} duplicates={duplicates}");
-    assert_eq!((bad, duplicates), (0, 0));
+    valid && bad == 0 && duplicates == 0
+}
+fn rebound_passes(ratio: f32, spin: f32, error: f32, hits: usize) -> bool {
+    ratio <= 1.001 && spin <= 0.01 && error <= 0.01 && hits == 1
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
+    fn numerical_failure_has_a_physical_verdict() {
+        for ok in [
+            rebound_passes(1.002, 0., 0., 1),
+            rebound_passes(1., 0.02, 0., 1),
+            rebound_passes(1., 0., 0., 0),
+        ] {
+            let outcome = Outcome::timed(ok, None);
+            assert_eq!(outcome.physical, Some(false));
+            assert!(!outcome.passed());
+        }
+    }
+    #[test]
     fn restored_mesh_branch_matches_warm_seam_motion() {
-        mesh_patches_and_seam(SimdMode::Scalar4);
+        assert!(mesh_patches_and_seam(SimdMode::Scalar4));
     }
     #[test]
     fn coupled_rolling_and_friction_stay_passive() {
         for mode in backend_modes() {
-            friction(mode);
+            assert!(friction(mode));
         }
     }
 }

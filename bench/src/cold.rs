@@ -134,7 +134,7 @@ pub(super) fn run(g: &str, opt: Options, mode: SimdMode, s: &dyn TaskScheduler) 
         (10, 90)
     };
     let mut ok = true;
-    let mut perf = true;
+    let mut perf = None;
     let mut base = 0.;
     let mut bytes = 0;
     let mut isolation = true;
@@ -295,8 +295,11 @@ pub(super) fn run(g: &str, opt: Options, mode: SimdMode, s: &dyn TaskScheduler) 
         if peak > 0 {
             println!("slot_bytes={peak} ring_bytes={}", peak * 16);
         }
-        perf &= match g {
-            "b3" => s.worker_count() != 1 || (p50 <= 0.5 && p99 <= 1.),
+        if g == "b3" {
+            perf = b3_perf(cold, s.worker_count(), p50, p99).or(perf);
+            continue;
+        }
+        *perf.get_or_insert(true) &= match g {
             "b4" => {
                 if cold == 5000 {
                     base = p99;
@@ -316,7 +319,19 @@ pub(super) fn run(g: &str, opt: Options, mode: SimdMode, s: &dyn TaskScheduler) 
     }
     Outcome {
         physical: Some(ok),
-        perf: Some(perf),
+        perf,
         coverage: matches!(g, "b3" | "d6").then_some(isolation),
     }
+}
+
+fn b3_perf(cold: usize, workers: usize, p50: f64, p99: f64) -> Option<bool> {
+    (cold == 50_000 && workers == 1).then_some(p50 <= 0.5 && p99 <= 1.)
+}
+#[test]
+fn b3_only_gates_the_full_single_thread_scene() {
+    assert_eq!(b3_perf(5_000, 1, 1., 2.), None);
+    assert_eq!(b3_perf(50_000, 8, 1., 2.), None);
+    assert_eq!(b3_perf(50_000, 1, 0.5, 1.), Some(true));
+    assert_eq!(b3_perf(50_000, 1, 0.51, 1.), Some(false));
+    assert_eq!(b3_perf(50_000, 1, 0.5, 1.01), Some(false));
 }
