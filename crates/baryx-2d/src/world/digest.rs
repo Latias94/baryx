@@ -8,7 +8,7 @@ impl World2d {
     pub fn canonical_digest(&self, mode: DigestMode) -> Result<[u8; 32], PhysicsError> {
         let mut h = CanonicalHasher::new(match mode {
             DigestMode::Semantic => "baryx.world2d.v1",
-            DigestMode::ExactInternal => "baryx.world2d.exact.v2",
+            DigestMode::ExactInternal => "baryx.world2d.exact.v3",
         });
         self.hash_state(&mut h, mode, None)?;
         Ok(h.finalize())
@@ -24,6 +24,7 @@ impl World2d {
         h.push_u64(self.step_index);
         h.push_vec2(self.gravity)?;
         if exact {
+            self.extensions.hash(h)?;
             hash_config(h, &self.config)?;
             for pool in [&self.body_ids, &self.shape_ids, &self.joint_ids] {
                 // Nonzero even generations are the free list in ascending reuse order.
@@ -90,6 +91,12 @@ impl World2d {
             h.push_u64(s.body_id.raw());
             h.push_u32(s.next_body_shape);
             hash_geometry(h, &s.shape)?;
+            h.push_u32(s.material.into());
+            h.push_u32(s.one_way.is_some().into());
+            if let Some(p) = s.one_way {
+                h.push_vec2(p.normal)?;
+                h.push_f32(p.tolerance)?;
+            }
             h.push_vec2(s.local_transform.p)?;
             h.push_rot2(s.local_transform.q)?;
             h.push_f32(s.density)?;
@@ -102,6 +109,12 @@ impl World2d {
             h.push_u32(u32::from(s.is_sensor));
             h.push_u32(u32::from(s.enable_hit_events));
             h.push_u64(s.user_data);
+        }
+        h.push_u64(self.passages.len() as u64);
+        for p in &self.passages {
+            h.push_u64(p.body.raw());
+            h.push_u64(p.surface.raw());
+            h.push_u32(p.pending.into());
         }
         h.push_u64(self.contacts.len() as u64);
         for c in &self.contacts {
@@ -159,7 +172,7 @@ impl World2dF64 {
     pub fn canonical_digest(&self, mode: DigestMode) -> Result<[u8; 32], PhysicsError> {
         let mut h = CanonicalHasher::new(match mode {
             DigestMode::Semantic => "baryx.world2d.f64.v1",
-            DigestMode::ExactInternal => "baryx.world2d.f64.exact.v1",
+            DigestMode::ExactInternal => "baryx.world2d.f64.exact.v2",
         });
         if mode == DigestMode::ExactInternal {
             h.push_dvec2(self.origin)?;
@@ -264,6 +277,11 @@ fn hash_contact(h: &mut CanonicalHasher, c: &ContactRecord2d) -> Result<(), Phys
 
 fn hash_geometry(h: &mut CanonicalHasher, shape: &Shape2d) -> Result<(), PhysicsError> {
     match shape {
+        Shape2d::Scaled(s) => {
+            h.push_u32(6);
+            h.push_vec2(s.scale())?;
+            hash_geometry(h, s.shape())?;
+        }
         Shape2d::Circle(s) => {
             h.push_u32(0);
             h.push_vec2(s.center)?;

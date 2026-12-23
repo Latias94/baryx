@@ -436,8 +436,10 @@ impl ConvexPolygon2d {
 }
 
 /// Closed 2D core collision shape enum (ADR-0006).
-#[derive(Copy, Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Shape2d {
+    /// Shared immutable, pre-scaled local geometry.
+    Scaled(alloc::sync::Arc<crate::ScaledShape2d>),
     /// Circle shape.
     Circle(Circle2d),
     /// Oriented box shape.
@@ -453,9 +455,26 @@ pub enum Shape2d {
 }
 
 impl Shape2d {
+    /// Returns the baked primitive. Scaled assets cannot contain other scaled assets.
+    pub fn primitive(&self) -> &Self {
+        if let Self::Scaled(s) = self {
+            s.shape()
+        } else {
+            self
+        }
+    }
+    /// Tight bounds at a world transform.
+    pub fn world_aabb(&self, tf: Transform2) -> Aabb2 {
+        self.compute_aabb(tf)
+    }
+    /// Mass and local inertia for the supplied area density.
+    pub fn mass_properties(&self, density: f32) -> MassProperties2d {
+        self.compute_mass_properties(density)
+    }
     /// Validates geometry invariants (catches mutated public fields before world attachment).
     pub fn validate(&self) -> Result<(), PhysicsError> {
         match *self {
+            Self::Scaled(ref s) => s.shape().validate(),
             Self::Circle(c) => c.validate(),
             Self::Box(b) => b.validate(),
             Self::Capsule(c) => c.validate(),
@@ -468,6 +487,7 @@ impl Shape2d {
     /// Computes a tight world-space [`Aabb2`] under `tf`.
     pub fn compute_aabb(&self, tf: Transform2) -> Aabb2 {
         match *self {
+            Self::Scaled(ref s) => s.world_aabb(tf),
             Self::Circle(c) => {
                 let wc = tf.p + tf.q.rotate(c.center);
                 let r = Vec2::splat(c.radius);
@@ -525,6 +545,7 @@ impl Shape2d {
             return MassProperties2d::default();
         }
         match *self {
+            Self::Scaled(ref s) => s.mass_properties(density),
             Self::Circle(c) => {
                 let area = core::f32::consts::PI * c.radius * c.radius;
                 let mass = density * area;

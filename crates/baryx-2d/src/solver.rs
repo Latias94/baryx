@@ -1098,6 +1098,7 @@ pub(crate) fn solve_2d_step(
     joints: &mut [JointRecord2d],
     graph: &ConstraintGraph,
     scratch: &mut ScratchSolver2d,
+    extensions: &mut crate::world::extension::Extensions,
     scheduler: &dyn TaskScheduler,
 ) -> Result<[u8; 32], PhysicsError> {
     let substeps = config.substeps + config.extra_substeps;
@@ -1323,6 +1324,8 @@ pub(crate) fn solve_2d_step(
     let min_par_constraints = config.min_parallel_color_constraints;
     let mut post_warm_digest = [0u8; 32];
 
+    use crate::world::extension::Stage;
+    extensions.run(Stage::Step, step_index, 0, h, scratch, bodies)?;
     // 2. Substep loop (TGS Soft: IntVel -> WarmStartNormal -> Push -> IntPos -> WarmStartFriction -> Solve).
     for substep in 0..substeps {
         // When warm-starting is disabled, reset per-substep impulses at the start of each substep
@@ -1367,6 +1370,7 @@ pub(crate) fn solve_2d_step(
             st.ang_vel = flush_subnormal_f32((st.ang_vel * ang_damp) + dw);
         }
 
+        extensions.run(Stage::Substep, step_index, substep, h, scratch, bodies)?;
         // 2b. Normal WarmStart on every substep (cancels per-substep gravity so `normal_impulse`
         // stays 1h; tangential/rolling warm-start is deferred until after `IntegratePositions`).
         if config.enable_warm_starting {
@@ -1410,6 +1414,7 @@ pub(crate) fn solve_2d_step(
                 write_scalar_state(pj.encoded_a, sa, &mut scratch.awake_states);
                 write_scalar_state(pj.encoded_b, sb, &mut scratch.awake_states);
             }
+            extensions.run(Stage::Warm, step_index, substep, h, scratch, bodies)?;
         }
         if config.enable_determinism_log && substep == 0 {
             let mut h_warm = CanonicalHasher::new("baryx.stage2d.v1");
@@ -1493,6 +1498,7 @@ pub(crate) fn solve_2d_step(
                 write_scalar_state(pj.encoded_a, sa, &mut scratch.awake_states);
                 write_scalar_state(pj.encoded_b, sb, &mut scratch.awake_states);
             }
+            extensions.run(Stage::Push, step_index, substep, h, scratch, bodies)?;
         }
         // 2d. IntegratePositions (trig-free 2D delta position & rotation).
         for st in &mut scratch.awake_states {
@@ -1597,8 +1603,10 @@ pub(crate) fn solve_2d_step(
                 write_scalar_state(pj.encoded_a, sa, &mut scratch.awake_states);
                 write_scalar_state(pj.encoded_b, sb, &mut scratch.awake_states);
             }
+            extensions.run(Stage::Relax, step_index, substep, h, scratch, bodies)?;
         }
     }
+    extensions.run(Stage::Store, step_index, substeps - 1, h, scratch, bodies)?;
 
     // 2f. Post-substep Poisson energy-bounded restitution (runs once after substeps complete).
     for c in 0..(GRAPH_COLOR_COUNT - 1) {

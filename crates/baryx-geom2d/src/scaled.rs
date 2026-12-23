@@ -13,7 +13,7 @@ use baryx_foundation::{
 /// Scaled geometry ready for use by ordinary 2D queries. Uniform magnitudes are
 /// required for circular skins. Reflections reverse segment and ghost order and
 /// rebuild polygon normals from the transformed CCW boundary.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ScaledShape2d {
     shape: Shape2d,
     scale: Vec2,
@@ -26,6 +26,9 @@ impl ScaledShape2d {
             return Err(NonFinite);
         }
         if s.x < 1e-4 || s.y < 1e-4 {
+            return Err(InvalidParameter);
+        }
+        if matches!(shape, Shape2d::Scaled(_)) {
             return Err(InvalidParameter);
         }
         shape.validate()?;

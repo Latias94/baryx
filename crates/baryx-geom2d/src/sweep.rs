@@ -270,6 +270,16 @@ impl InternalEdgeRemovingCollector2d {
     /// a supporting patch. The normal tolerance is 0.1 mm. Reuses all scratch.
     pub fn flush(&mut self, radius: f32, out: &mut Vec<ShapeCastHit2d>) {
         out.clear();
+        self.drain_with(radius, |hit| out.push(hit));
+        out.sort_unstable_by(cmp_cast_hit_2d);
+    }
+    /// Discard an unfinished batch while retaining capacity.
+    pub fn clear(&mut self) {
+        self.faces.clear();
+        self.edges.clear();
+    }
+    /// Visit surviving samples before sorting, allowing a world to lift their coordinates.
+    pub fn drain_with(&mut self, radius: f32, mut emit: impl FnMut(ShapeCastHit2d)) {
         for (edge, mat, layer) in self.edges.drain(..) {
             let hidden = self.faces.iter().any(|&(face, m, l)| {
                 let delta = edge.witness_target - face.witness_target;
@@ -309,11 +319,12 @@ impl InternalEdgeRemovingCollector2d {
                     && edge.status != ShapeCastStatus2d::IterationCap
             });
             if !hidden {
-                out.push(edge)
+                emit(edge)
             }
         }
-        out.extend(self.faces.drain(..).map(|x| x.0));
-        out.sort_unstable_by(cmp_cast_hit_2d);
+        for (hit, _, _) in self.faces.drain(..) {
+            emit(hit)
+        }
     }
 }
 
@@ -385,6 +396,7 @@ impl Core {
     fn new(s: &Shape2d, t: Transform2) -> Self {
         let mut v = [Vec2::ZERO; 8];
         let (len, r) = match *s {
+            Shape2d::Scaled(ref scaled) => return Self::new(scaled.shape(), t),
             Shape2d::Circle(c) => {
                 v[0] = c.center;
                 (1, c.radius)
@@ -488,8 +500,40 @@ pub fn cast_shape_nonlinear_2d(
     target: Transform2,
     end: f32,
     iterations: u32,
+    mode: SimdMode,
+) -> Option<ShapeCastHit2d> {
+    cast_shape_about_2d(
+        a,
+        start,
+        Vec2::ZERO,
+        d,
+        angle,
+        b,
+        target,
+        end,
+        iterations,
+        mode,
+    )
+}
+/// Like the nonlinear cast, with a query-local offset from a translating
+/// rotation pivot to the shape origin. Used for compound bullet fixtures.
+#[allow(clippy::too_many_arguments)]
+pub fn cast_shape_about_2d(
+    a: &Shape2d,
+    start: Transform2,
+    arm: Vec2,
+    d: Vec2,
+    angle: f32,
+    b: &Shape2d,
+    target: Transform2,
+    end: f32,
+    iterations: u32,
     _mode: SimdMode,
 ) -> Option<ShapeCastHit2d> {
+    if !arm.is_finite() {
+        return None;
+    }
+    let (a, b) = (a.primitive(), b.primitive());
     if !valid(start)
         || !valid(target)
         || !d.is_finite()
@@ -505,7 +549,7 @@ pub fn cast_shape_nonlinear_2d(
     let spin = Core::new(a, Transform2::default())
         .points()
         .iter()
-        .map(|v| v.length() as f64)
+        .map(|v| (*v + arm).length() as f64)
         .fold(0., max_f64)
         * angle.abs() as f64;
     let end = end as f64;
@@ -529,7 +573,7 @@ pub fn cast_shape_nonlinear_2d(
         let shift = motion.scale(time);
         let origin = wide(start.p).add(shift);
         let relative = offset.sub(shift);
-        let ta = Transform2 {
+        let mut ta = Transform2 {
             p: Vec2::ZERO,
             q: if angle == 0. || time == 0. {
                 start.q
@@ -537,6 +581,7 @@ pub fn cast_shape_nonlinear_2d(
                 (Rot2::from_radians((angle as f64 * time) as f32) * start.q).normalize()
             },
         };
+        ta.p = ta.q.rotate(arm);
         let tb = Transform2 {
             p: relative.narrow(),
             ..target
@@ -671,6 +716,7 @@ pub fn project_point_2d(
     if !point.is_finite() || !valid(tf) || shape.validate().is_err() {
         return PointProjection2d::invalid();
     }
+    let shape = shape.primitive();
     let p = tf.q.inv_rotate(point - tf.p);
     if let Shape2d::Capsule(c) = shape {
         let ab = wide(c.b).sub(wide(c.a));

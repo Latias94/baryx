@@ -87,10 +87,12 @@ impl BodyDesc2d {
 }
 
 /// Builder descriptor for attaching a shape to a 2D rigid body (`1:N` topology).
-#[derive(Copy, Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ShapeDesc2d {
     /// Validated collision shape geometry.
     pub shape: Shape2d,
+    /// Stable host material for surface selection and seam welding.
+    pub material: u16,
     /// Shape offset in body-local coordinates.
     pub local_transform: Transform2,
     /// Area density (`kg / m^2`, default `1.0`).
@@ -120,6 +122,7 @@ impl ShapeDesc2d {
         Self {
             shape,
             local_transform: Transform2::default(),
+            material: 0,
             density: 1.0,
             friction: 0.6,
             restitution: 0.0,
@@ -240,15 +243,18 @@ impl Default for BodyData2d {
     }
 }
 
-/// Flat Tier-1 POD shape attachment record indexed by `ShapeId.index`.
-#[derive(Copy, Clone, Debug, PartialEq)]
+/// Versioned fixture and derived broadphase bounds indexed by `ShapeId.index`.
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ShapeRecord2d {
+    pub one_way: Option<crate::OneWaySurface2d>,
     /// Whether this shape slot is currently attached to a live body.
     pub alive: bool,
     /// Owning rigid body handle.
     pub body_id: BodyId,
     /// Validated collision geometry.
     pub shape: Shape2d,
+    /// Stable host material for surface selection and seam welding.
+    pub material: u16,
     /// Shape offset in body-local coordinates.
     pub local_transform: Transform2,
     /// Area density (`kg / m^2`).
@@ -279,12 +285,14 @@ impl Default for ShapeRecord2d {
     fn default() -> Self {
         Self {
             alive: false,
+            one_way: None,
             body_id: BodyId::NULL,
             shape: Shape2d::Circle(baryx_geom2d::Circle2d {
                 center: Vec2::ZERO,
                 radius: 0.5,
             }),
             local_transform: Transform2::default(),
+            material: 0,
             density: 1.0,
             friction: 0.6,
             restitution: 0.0,

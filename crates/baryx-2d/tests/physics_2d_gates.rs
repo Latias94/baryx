@@ -79,10 +79,10 @@ fn build_chaotic_scene(simd_mode: SimdMode, min_parallel: usize) -> World2d {
             desc.linear_velocity = Vec2::new(((col as f32) - 3.5) * 0.35, -0.5);
             let b = world.create_body(desc).unwrap();
             let shape = match (row + col) % 4 {
-                0 => box_shape,
-                1 => circle_shape,
-                2 => cap_shape,
-                _ => tri_shape,
+                0 => box_shape.clone(),
+                1 => circle_shape.clone(),
+                2 => cap_shape.clone(),
+                _ => tri_shape.clone(),
             };
             let mut sdesc = ShapeDesc2d::new(shape);
             sdesc.restitution = if (row + col) % 3 == 0 { 0.35 } else { 0.0 };
@@ -149,7 +149,7 @@ fn pyramid_8_layers_stacks_stably_sleeps_and_wakes_on_impact() {
             let b = world
                 .create_body(BodyDesc2d::dynamic_at(Vec2::new(x, y)))
                 .unwrap();
-            let mut sdesc = ShapeDesc2d::new(box_shape);
+            let mut sdesc = ShapeDesc2d::new(box_shape.clone());
             sdesc.friction = 0.7;
             world.attach_shape(b, sdesc).unwrap();
             if row == layers - 1 {
@@ -633,7 +633,7 @@ fn compound_offset_shapes_and_poisson_restitution_energy_bound() {
             .create_body(BodyDesc2d::dynamic_at(Vec2::new(0.0, 1.5)))
             .unwrap();
         let foot_shape = Shape2d::Box(Box2d::try_new(Vec2::new(0.4, 0.25)).unwrap());
-        let mut left_foot = ShapeDesc2d::new(foot_shape);
+        let mut left_foot = ShapeDesc2d::new(foot_shape.clone());
         left_foot.local_transform.p = Vec2::new(-1.0, -0.75);
         let mut right_foot = ShapeDesc2d::new(foot_shape);
         right_foot.local_transform.p = Vec2::new(1.0, -0.75);

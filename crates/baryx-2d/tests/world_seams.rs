@@ -1,0 +1,596 @@
+//! Public integration gates for the 2D open-world and rollback contracts.
+#![forbid(unsafe_code)]
+use baryx_2d::{
+    core::{
+        scheduler::{InlineScheduler, ResidentThreadPool},
+        solver_sets::SolverConfig,
+    },
+    foundation::{
+        bvh::CollisionFilter,
+        error::PhysicsError,
+        hash::CanonicalHasher,
+        id::{BodyId, ShapeId},
+        math::{Transform2 as T, Vec2 as V},
+        simd::SimdMode,
+    },
+    geom::{Box2d, Circle2d, Shape2d},
+    *,
+};
+const DT: f32 = 1. / 60.;
+fn ball() -> Shape2d {
+    Shape2d::Scaled(
+        ScaledShape2d::try_new(
+            Shape2d::Circle(Circle2d::try_new(0.25).unwrap()),
+            V::splat(2.),
+        )
+        .unwrap()
+        .into(),
+    )
+}
+fn platform() -> ShapeDesc2d {
+    let mut s = ShapeDesc2d::new(Shape2d::Scaled(
+        ScaledShape2d::try_new(
+            Shape2d::Box(Box2d::try_new(V::splat(0.5)).unwrap()),
+            V::new(-8., 0.5),
+        )
+        .unwrap()
+        .into(),
+    ));
+    s.material = 12;
+    s
+}
+fn policy() -> Option<OneWaySurface2d> {
+    Some(OneWaySurface2d {
+        normal: V::Y,
+        tolerance: 0.01,
+    })
+}
+fn exact(w: &World2d) -> [u8; 32] {
+    w.canonical_digest(DigestMode::ExactInternal).unwrap()
+}
+macro_rules! query_suite {
+    ($world:expr,$pose:expr,$snap:ty) => {{
+        let mut w = $world;
+        let at = $pose;
+        let ground = w.create_body(BodyDesc2d::static_at(V::ZERO)).unwrap();
+        let floor = w.attach_shape(ground, platform()).unwrap();
+        let k = w.create_body(BodyDesc2d::kinematic_at(V::Y * 2.)).unwrap();
+        let mut sensor = platform();
+        sensor.is_sensor = true;
+        let trigger = w.attach_shape(k, sensor).unwrap();
+        w.set_body_velocity(k, V::Y, 2.).unwrap();
+        let body = w.create_body(BodyDesc2d::dynamic_at(V::X * 6.)).unwrap();
+        w.attach_shape(body, ShapeDesc2d::new(ball())).unwrap();
+        assert!(w.query_view().is_err());
+        w.sync_queries();
+        let view = w.query_view().unwrap();
+        let epoch = view.epoch;
+        let all = QueryFilter2d::ALL;
+        let d = -V::Y * 6.;
+        let start = at(V::Y * 4.);
+        let a = ball();
+        let hit = view.cast_shape(&a, start, d, all).unwrap().unwrap();
+        assert_eq!(hit.shape, trigger);
+        assert_eq!(hit.body, k);
+        assert_eq!(hit.surface_normal, V::Y);
+        let accepted = view
+            .cast_shape_with_collector(&a, start, d, all, |h| h.body != k)
+            .unwrap()
+            .unwrap();
+        assert_eq!(accepted.shape, floor);
+        assert_eq!(accepted.material, 12);
+        assert_eq!(accepted.witness_target, at(V::Y * 0.25).p);
+        for f in [
+            QueryFilter2d {
+                exclude_sensors: true,
+                ..all
+            },
+            QueryFilter2d {
+                exclude_body: Some(k),
+                ..all
+            },
+            QueryFilter2d {
+                body_types: 1,
+                ..all
+            },
+        ] {
+            assert_eq!(
+                view.cast_shape_nonlinear(&a, start, d, 0.5, f)
+                    .unwrap()
+                    .unwrap()
+                    .shape,
+                floor
+            )
+        }
+        assert!(
+            view.cast_shape(&a, start, d, CollisionFilter::NONE.into())
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            view.cast_shape(
+                &a,
+                start,
+                d,
+                QueryFilter2d {
+                    body_types: 8,
+                    ..all
+                }
+            )
+            .is_err()
+        );
+        let mut hits = Vec::new();
+        view.collide_shape(&a, at(V::Y * 0.8), 0.1, all, &mut hits)
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].separation > 0.);
+        view.collide_shape_with_collector(
+            &a,
+            at(V::Y * 0.6),
+            0.,
+            all,
+            &mut InternalEdgeRemovingCollector2d::new(),
+            0.5,
+            &mut hits,
+        )
+        .unwrap();
+        assert!(hits[0].separation < 0.);
+        let mut ids = Vec::new();
+        view.overlap_shape(&a, at(V::Y * 0.6), all, &mut ids)
+            .unwrap();
+        assert_eq!(ids, [floor]);
+        let p = view.project_point(at(V::Y * 0.1).p, all).unwrap().unwrap();
+        assert!(p.inside);
+        assert_eq!(p.shape, floor);
+        assert_eq!(p.normal, V::Y);
+        assert_eq!(
+            view.velocity_at_point(k, at(V::Y * 2. + V::X).p),
+            Some(V::Y * 3.)
+        );
+        assert_eq!(view.inverse_mass_at_point(k, start.p, V::X), Some(0.));
+        assert!(
+            view.inverse_mass_at_point(body, at(V::X * 7.).p, V::Y)
+                .unwrap()
+                > view
+                    .inverse_mass_at_point(body, at(V::X * 6.).p, V::Y)
+                    .unwrap()
+        );
+        let mut snapshot = <$snap>::default();
+        w.capture_snapshot(&mut snapshot);
+        let hash = w.canonical_digest(DigestMode::ExactInternal).unwrap();
+        w.detach_shape(floor).unwrap();
+        w.try_restore_snapshot(&snapshot).unwrap();
+        assert!(w.query_view().unwrap().epoch > epoch);
+        assert_eq!(hash, w.canonical_digest(DigestMode::ExactInternal).unwrap());
+    }};
+}
+#[test]
+fn coherent_queries() {
+    query_suite!(World2d::new(), |p| T { p, ..T::default() }, World2dSnapshot);
+}
+#[cfg(feature = "f64-world")]
+#[test]
+fn authoritative_queries() {
+    use baryx_2d::foundation::math::{DVec2, WorldTransform2F64};
+    let origin = DVec2::new(1e8, -1e8);
+    query_suite!(
+        World2dF64::with_origin(origin, V::ZERO, SolverConfig::default()),
+        |p| WorldTransform2F64 {
+            p: origin.offset(p),
+            ..Default::default()
+        },
+        World2dF64Snapshot
+    );
+}
+fn scene(y: f32, v: f32, bullet: bool) -> (World2d, BodyId, ShapeId) {
+    let mut w = World2d::new();
+    let floor = w.create_body(BodyDesc2d::static_at(V::ZERO)).unwrap();
+    let shape = w.attach_shape(floor, platform()).unwrap();
+    w.set_one_way_surface(shape, policy()).unwrap();
+    let body = w
+        .create_body(BodyDesc2d {
+            is_bullet: bullet,
+            linear_velocity: V::Y * v,
+            ..BodyDesc2d::dynamic_at(V::Y * y)
+        })
+        .unwrap();
+    w.attach_shape(body, ShapeDesc2d::new(ball())).unwrap();
+    (w, body, shape)
+}
+fn advance(w: &mut World2d, n: usize) {
+    for _ in 0..n {
+        w.step(DT, &InlineScheduler).unwrap()
+    }
+}
+#[test]
+fn jump_land_sleep_drop_and_rewind() {
+    for bullet in [false, true] {
+        let (mut w, b, s) = scene(-1.5, 9., bullet);
+        advance(&mut w, 22);
+        assert!(w.body_transform(b).unwrap().p.y > 1.);
+        advance(&mut w, 180);
+        let y = w.body_transform(b).unwrap().p.y;
+        assert!((y - 0.75).abs() < 0.02, "{y}");
+        let before = exact(&w);
+        w.request_drop_through(b, s).unwrap();
+        assert_ne!(before, exact(&w));
+        advance(&mut w, 12);
+        let mut snap = World2dSnapshot::default();
+        w.capture_snapshot(&mut snap);
+        let hash = exact(&w);
+        advance(&mut w, 44);
+        let end = exact(&w);
+        assert!(w.body_transform(b).unwrap().p.y < -1.);
+        w.try_restore_snapshot(&snap).unwrap();
+        assert_eq!(hash, exact(&w));
+        advance(&mut w, 44);
+        assert_eq!(end, exact(&w));
+        w.replace_shape(s, platform()).unwrap();
+        assert!(w.request_drop_through(b, s).is_err());
+        w.detach_shape(s).unwrap();
+        assert!(w.set_one_way_surface(s, policy()).is_err());
+    }
+}
+#[test]
+fn first_ccd_crossing_survives_reversal_and_rollback() {
+    let (mut w, b, _) = scene(-1.5, 115., true);
+    advance(&mut w, 1);
+    let y = w.body_transform(b).unwrap().p.y;
+    assert!(y > 0.25 && y < 0.75, "{y}");
+    w.set_body_velocity(b, -V::Y * 4., 0.).unwrap();
+    let mut snap = World2dSnapshot::default();
+    w.capture_snapshot(&mut snap);
+    advance(&mut w, 24);
+    let after = exact(&w);
+    assert!(w.body_transform(b).unwrap().p.y < -0.8);
+    w.restore_snapshot(&snap);
+    advance(&mut w, 24);
+    assert_eq!(after, exact(&w));
+    let (mut w, b, _) = scene(2., -240., true);
+    advance(&mut w, 1);
+    assert!(w.body_transform(b).unwrap().p.y >= 0.749);
+}
+struct Belt;
+impl PhysicsHooks2d for Belt {
+    fn modify_solver_contacts(&self, _: ContactContext2d, out: &mut SolverContact2d) {
+        out.friction = 1.;
+        out.tangent_velocity = 2.;
+        out.restitution = 0.;
+    }
+    fn ordered_pre_solve(&self, _: ContactContext2d, out: &mut SolverContact2d, latch: &mut u32) {
+        assert_eq!(out.friction, 1.);
+        *latch += 1;
+    }
+}
+#[test]
+fn conveyor_drives_locked_body() {
+    let (mut w, b, _) = scene(0.75, 0., false);
+    w.destroy_body(b).unwrap();
+    let id = w
+        .create_body(BodyDesc2d {
+            fixed_rotation: true,
+            ..BodyDesc2d::dynamic_at(V::Y * 0.75)
+        })
+        .unwrap();
+    let mut s = ShapeDesc2d::new(ball());
+    s.friction = 0.;
+    w.attach_shape(id, s).unwrap();
+    assert_eq!(
+        w.inverse_mass_at_point(id, V::X, V::Y),
+        w.inverse_mass_at_point(id, V::ZERO, V::Y)
+    );
+    for _ in 0..30 {
+        w.step_with_hooks(DT, &InlineScheduler, &Belt).unwrap()
+    }
+    assert!(w.body_velocity(id).unwrap().0.x.abs() > 1.);
+}
+
+#[derive(Clone)]
+struct Module {
+    id: u32,
+    body: [BodyId; 1],
+    state: u32,
+    fail: bool,
+}
+impl WorldExtension for Module {
+    fn extension_id(&self) -> u32 {
+        self.id
+    }
+    fn on_shift_origin_2d(&mut self, _: V) {
+        self.state += 1000
+    }
+    fn capture_tier1(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.state.to_le_bytes())
+    }
+    fn restore_tier1(&mut self, data: &[u8]) -> Result<(), PhysicsError> {
+        self.state = u32::from_le_bytes(
+            data.try_into()
+                .map_err(|_| PhysicsError::InvalidParameter)?,
+        );
+        if self.fail {
+            return Err(PhysicsError::InvalidParameter);
+        }
+        Ok(())
+    }
+    fn encode_deterministic(&self, h: &mut CanonicalHasher) {
+        h.push_u32(self.state)
+    }
+}
+impl UserConstraint for Module {
+    fn bodies(&self) -> &[BodyId] {
+        &self.body
+    }
+    fn collect_dependencies(&self, o: &mut Vec<SolverOwner>) {
+        o.push(SolverOwner::Articulation(3))
+    }
+    fn prepare_step(&mut self, c: &mut ConstraintStageContext<'_>) {
+        assert_eq!(c.block_order, 7);
+        assert_eq!(c.rows.len(), 1);
+        self.state += 1;
+    }
+    fn prepare_substep(&mut self, c: &mut ConstraintStageContext<'_>) {
+        c.rows[0].impulse = 0.;
+        self.state += 2;
+    }
+    fn warm_start(&mut self, _: &mut ConstraintStageContext<'_>) {
+        self.state += 4;
+    }
+    fn solve_rows(&mut self, c: &mut ConstraintStageContext<'_>) {
+        if c.use_bias {
+            c.rows[0].impulse = 0.1;
+            self.state += 8;
+        } else {
+            self.state += 16;
+        }
+    }
+    fn store_impulses(&mut self, _: &ConstraintStageContext<'_>) {
+        self.state += 32;
+    }
+    fn on_removed(&mut self) {
+        self.state = 0;
+    }
+}
+fn module(id: u32, b: BodyId) -> Module {
+    Module {
+        id,
+        body: [b],
+        state: 0,
+        fail: false,
+    }
+}
+#[test]
+fn atomic_failure_and_constraint_replay() {
+    let (mut w, b, _) = scene(3., 0., false);
+    w.register_extension(module(1, b)).unwrap();
+    w.register_extension(Module {
+        fail: true,
+        ..module(2, b)
+    })
+    .unwrap();
+    let mut snap = World2dSnapshot::default();
+    w.capture_snapshot(&mut snap);
+    w.shift_origin(V::X).unwrap();
+    advance(&mut w, 1);
+    let hash = exact(&w);
+    assert!(w.try_restore_snapshot(&snap).is_err());
+    assert_eq!(hash, exact(&w));
+    let (mut w, b, _) = scene(3., 0., false);
+    w.register_constraint_rows(
+        module(2, b),
+        1,
+        7,
+        &[Jacobian2d {
+            body: b,
+            row: 0,
+            linear: V::X,
+            angular: 0.,
+        }],
+    )
+    .unwrap();
+    advance(&mut w, 1);
+    assert!(w.body_velocity(b).unwrap().0.x > 0.);
+    let expected = 1 + (2 + 4 + 8 + 16) * w.config().substeps + 32;
+    assert_eq!(w.extension::<Module>(2).unwrap().state, expected);
+    w.capture_snapshot(&mut snap);
+    advance(&mut w, 2);
+    let end = exact(&w);
+    w.destroy_body(b).unwrap();
+    w.try_restore_snapshot(&snap).unwrap();
+    advance(&mut w, 2);
+    assert_eq!(end, exact(&w));
+    w.remove_user_constraint(2).unwrap();
+    assert!(w.extension::<Module>(2).is_none());
+    assert_ne!(end, exact(&w));
+}
+#[test]
+fn parity_across_widths_and_workers() {
+    let mut expected = None;
+    for n in 1..=16 {
+        let pool = ResidentThreadPool::new(n);
+        for simd_mode in [
+            SimdMode::Scalar4,
+            SimdMode::Wide4,
+            SimdMode::Auto,
+            #[cfg(target_arch = "x86_64")]
+            SimdMode::Avx2,
+        ] {
+            let (mut w, b, s) = scene(0.75, 0., true);
+            w.set_config(SolverConfig {
+                simd_mode,
+                min_parallel_color_constraints: 1,
+                ..Default::default()
+            })
+            .unwrap();
+            // Enough independent contacts to exercise full native and wide batches.
+            for col in 1..=16 {
+                let x = col as f32 * 10.;
+                let floor = w.create_body(BodyDesc2d::static_at(V::X * x)).unwrap();
+                w.attach_shape(floor, platform()).unwrap();
+                let ball_id = w
+                    .create_body(BodyDesc2d::dynamic_at(V::new(x, 0.75)))
+                    .unwrap();
+                w.attach_shape(ball_id, ShapeDesc2d::new(ball())).unwrap();
+            }
+            w.register_user_constraint(module(4, b), 1, 7).unwrap();
+            for i in 0..12 {
+                if i == 4 {
+                    w.request_drop_through(b, s).unwrap()
+                }
+                w.step_with_hooks(DT, &pool, &Belt).unwrap()
+            }
+            let h = exact(&w);
+            assert_eq!(*expected.get_or_insert(h), h)
+        }
+    }
+}
+
+#[test]
+fn translating_platform_sweeps_a_stationary_body_and_fast_nonbullet_lands() {
+    let (mut w, b, _) = scene(2., -240., false);
+    advance(&mut w, 1);
+    assert!(w.body_transform(b).unwrap().p.y >= 0.749);
+    let mut w = World2d::with_config(V::ZERO, SolverConfig::default());
+    let k = w.create_body(BodyDesc2d::kinematic_at(-V::Y * 2.)).unwrap();
+    w.set_body_velocity(k, V::Y * 180., 0.).unwrap();
+    let s = w.attach_shape(k, platform()).unwrap();
+    w.set_one_way_surface(s, policy()).unwrap();
+    let body = w.create_body(BodyDesc2d::default()).unwrap();
+    w.attach_shape(body, ShapeDesc2d::new(ball())).unwrap();
+    advance(&mut w, 1);
+    assert!((w.body_transform(body).unwrap().p.y - 1.75).abs() < 1e-4);
+    assert_eq!(w.body_velocity(body).unwrap().0.y, 180.);
+}
+#[test]
+fn shared_geometry_revision_survives_replacement_and_slot_reuse() {
+    let (mut w, b, s) = scene(0.75, 0., true);
+    let mut snap = World2dSnapshot::default();
+    w.capture_snapshot(&mut snap);
+    let first = exact(&w);
+    w.replace_shape(s, ShapeDesc2d::new(ball())).unwrap();
+    let second = exact(&w);
+    assert_ne!(first, second);
+    let mut newer = World2dSnapshot::default();
+    w.capture_snapshot(&mut newer);
+    w.restore_snapshot(&snap);
+    assert_eq!(first, exact(&w));
+    w.request_drop_through(b, s).unwrap();
+    w.detach_shape(s).unwrap();
+    w.restore_snapshot(&newer);
+    assert_eq!(second, exact(&w));
+    assert!(w.request_drop_through(b, s).is_err());
+}
+#[cfg(feature = "f64-world")]
+#[test]
+fn hybrid_platform_extension_and_constraint_replay() {
+    use baryx_2d::foundation::math::DVec2;
+    let origin = DVec2::new(1e8, 1e8);
+    let mut w = World2dF64::with_origin(origin, -V::Y * 10., Default::default());
+    let k = w.create_body(BodyDesc2d::kinematic_at(V::ZERO)).unwrap();
+    let s = w.attach_shape(k, platform()).unwrap();
+    w.set_one_way_surface(s, policy()).unwrap();
+    let b = w
+        .create_body(BodyDesc2d {
+            is_bullet: true,
+            ..BodyDesc2d::dynamic_at(V::Y * 0.75)
+        })
+        .unwrap();
+    w.attach_shape(b, ShapeDesc2d::new(ball())).unwrap();
+    w.register_extension(module(1, b)).unwrap();
+    w.register_user_constraint(module(2, b), 1, 7).unwrap();
+    w.step_with_hooks(DT, &InlineScheduler, &Belt).unwrap();
+    w.request_drop_through(b, s).unwrap();
+    for _ in 0..10 {
+        w.step(DT, &InlineScheduler).unwrap()
+    }
+    let mut snap = World2dF64Snapshot::default();
+    w.capture_snapshot(&mut snap);
+    let replay = |w: &mut World2dF64| {
+        w.shift_origin(origin.offset(V::X)).unwrap();
+        for _ in 0..36 {
+            w.step(DT, &InlineScheduler).unwrap()
+        }
+        assert!(w.body_transform(b).unwrap().p.y < origin.y - 1.);
+        w.canonical_digest(DigestMode::ExactInternal).unwrap()
+    };
+    let hash = replay(&mut w);
+    w.try_restore_snapshot(&snap).unwrap();
+    assert_eq!(hash, replay(&mut w));
+    w.register_extension(Module {
+        fail: true,
+        ..module(3, b)
+    })
+    .unwrap();
+    w.capture_snapshot(&mut snap);
+    w.shift_origin(origin).unwrap();
+    let state = w.canonical_digest(DigestMode::ExactInternal).unwrap();
+    assert!(w.try_restore_snapshot(&snap).is_err());
+    assert_eq!(
+        state,
+        w.canonical_digest(DigestMode::ExactInternal).unwrap()
+    );
+    assert_eq!(w.origin(), origin);
+}
+
+#[test]
+fn query_ties_and_hook_disable_are_stable() {
+    struct Disable;
+    impl PhysicsHooks2d for Disable {
+        fn modify_solver_contacts(&self, _: ContactContext2d, out: &mut SolverContact2d) {
+            out.enabled = false;
+        }
+    }
+    let (mut w, b, s) = scene(2., -240., true);
+    let k = w.create_body(BodyDesc2d::kinematic_at(V::ZERO)).unwrap();
+    w.attach_shape(k, platform()).unwrap();
+    w.sync_queries();
+    let f = QueryFilter2d {
+        exclude_body: Some(b),
+        ..Default::default()
+    };
+    let tf = T {
+        p: V::Y * 2.,
+        ..Default::default()
+    };
+    assert_eq!(w.query_view().unwrap().kind, QueryEpoch2d::Synced);
+    assert_eq!(
+        w.cast_shape(&ball(), tf, -V::Y * 4., f)
+            .unwrap()
+            .unwrap()
+            .shape,
+        s
+    );
+    assert_eq!(
+        w.cast_ray(
+            foundation::bvh::Ray2d {
+                origin: tf.p,
+                dir: -V::Y,
+                max_t: 4.
+            },
+            f
+        )
+        .unwrap()
+        .shape_id,
+        s
+    );
+    w.step_with_hooks(DT, &InlineScheduler, &Disable).unwrap();
+    assert_eq!(w.query_view().unwrap().kind, QueryEpoch2d::Committed);
+    assert!(w.body_transform(b).unwrap().p.y < -1.);
+}
+
+#[test]
+fn drop_request_precedes_first_sweep_and_expires_on_separation() {
+    let (mut w, b, s) = scene(2., -240., true);
+    w.request_drop_through(b, s).unwrap();
+    advance(&mut w, 1);
+    assert!(w.body_transform(b).unwrap().p.y < -1.);
+    w.set_body_transform(
+        b,
+        T {
+            p: V::Y * 2.,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    advance(&mut w, 1);
+    assert!(w.body_transform(b).unwrap().p.y >= 0.749);
+}

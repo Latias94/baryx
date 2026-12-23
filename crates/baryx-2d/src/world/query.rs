@@ -1,0 +1,566 @@
+//! Epoch-coherent queries. Narrowphase coordinates are relative to the query origin.
+use super::*;
+use baryx_geom2d::{
+    FeatureId, InternalEdgeRemovingCollector2d, ShapeCastHit2d, ShapeCastStatus2d,
+    cast_shape_nonlinear_2d, cmp_cast_hit_2d, collide_shape_2d, overlap_shape_2d, project_point_2d,
+};
+type Res<T> = Result<T, PhysicsError>;
+
+/// Bilateral collision masks and additional instance selection.
+#[derive(Clone, Copy, Debug)]
+pub struct QueryFilter2d {
+    /// Bilateral category masks.
+    pub collision: CollisionFilter,
+
+    /// Skip triggers.
+    pub exclude_sensors: bool,
+
+    /// Ignore every fixture of this body.
+    pub exclude_body: Option<BodyId>,
+    /// Static = 1, kinematic = 2, dynamic = 4.
+    pub body_types: u8,
+}
+impl QueryFilter2d {
+    pub(super) fn accepts(&self, w: &World2d, s: &ShapeRecord2d) -> bool {
+        self.body_types & !7 == 0
+            && self.exclude_body != Some(s.body_id)
+            && !(self.exclude_sensors && s.is_sensor)
+            && s.filter.matches(self.collision)
+            && w.body_slots
+                .get(s.body_id.index as usize)
+                .is_some_and(|b| self.body_types & (1 << b.body_type() as u8) != 0)
+    }
+    /// Include all body types and sensors.
+    pub const ALL: Self = Self {
+        collision: CollisionFilter::ALL,
+        exclude_sensors: false,
+        exclude_body: None,
+        body_types: 7,
+    };
+}
+impl Default for QueryFilter2d {
+    fn default() -> Self {
+        Self::ALL
+    }
+}
+impl From<CollisionFilter> for QueryFilter2d {
+    fn from(collision: CollisionFilter) -> Self {
+        Self {
+            collision,
+            ..Self::ALL
+        }
+    }
+}
+
+/// Publication point for a coherent read guard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueryEpoch2d {
+    /// Completed step or restored snapshot.
+    Committed,
+    /// Explicit spatial synchronization outside a step.
+    Synced,
+}
+/// A read guard over a published spatial index. Mutation requires releasing the guard.
+pub struct QueryView2d<'a, W = World2d> {
+    world: &'a W,
+    /// Monotonic publication number.
+    pub epoch: u64,
+    /// How the current epoch was published.
+    pub kind: QueryEpoch2d,
+}
+impl<W> core::ops::Deref for QueryView2d<'_, W> {
+    type Target = W;
+    fn deref(&self) -> &W {
+        self.world
+    }
+}
+
+/// A sweep sample or a single point of a predictive manifold. Normals face the query.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct WorldShapeCastHit2d<P = Vec2> {
+    /// Owning body.
+    pub body: BodyId,
+    /// Target fixture.
+    pub shape: ShapeId,
+    /// Primitive index within the target.
+    pub subshape: u32,
+    /// Persistent feature pair.
+    pub feature: FeatureId,
+    /// Host material identifier.
+    pub material: u16,
+
+    /// Fraction of the displacement.
+    pub fraction: f32,
+    /// Query surface point.
+    pub witness_query: P,
+    /// Target surface point.
+    pub witness_target: P,
+    /// Normal pointing toward the query.
+    pub contact_normal: Vec2,
+    /// Oriented target surface normal.
+    pub surface_normal: Vec2,
+
+    /// Signed gap, negative for penetration.
+    pub separation: f32,
+    /// Cast termination reason.
+    pub status: ShapeCastStatus2d,
+    /// Reverse-side hit.
+    pub back_face: bool,
+}
+/// Closest point on a boundary, including for interior queries.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct WorldPointProjection2d<P = Vec2> {
+    /// Owning body.
+    pub body: BodyId,
+    /// Target fixture.
+    pub shape: ShapeId,
+    /// Primitive index within the target.
+    pub subshape: u32,
+    /// Host material identifier.
+    pub material: u16,
+    /// Closest boundary point.
+    pub point: P,
+    /// Outward normal.
+    pub normal: Vec2,
+    /// Solid containment.
+    pub inside: bool,
+    /// Unsigned distance to the boundary.
+    pub distance: f32,
+}
+
+struct Frame<'a> {
+    world: &'a World2d,
+    anchor: DVec2,
+    local: Vec2,
+    positions: Option<&'a [DVec2]>,
+}
+impl World2d {
+    fn frame(&self, p: Vec2) -> Frame<'_> {
+        Frame {
+            world: self,
+            anchor: DVec2::ZERO.offset(p),
+            local: p,
+            positions: None,
+        }
+    }
+}
+#[cfg(feature = "f64-world")]
+impl World2dF64 {
+    fn frame(&self, p: DVec2) -> Frame<'_> {
+        Frame {
+            world: &self.inner,
+            anchor: p,
+            local: p.sub_to_f32(self.origin),
+            positions: Some(&self.world_positions),
+        }
+    }
+}
+trait Offset: Copy {
+    fn shifted(self, d: Vec2) -> Self;
+}
+impl Offset for Vec2 {
+    fn shifted(self, d: Vec2) -> Self {
+        self + d
+    }
+}
+#[cfg(feature = "f64-world")]
+impl Offset for DVec2 {
+    fn shifted(self, d: Vec2) -> Self {
+        self.offset(d)
+    }
+}
+impl Frame<'_> {
+    fn ready(&self) -> Res<()> {
+        if self.world.dynamic_bvh_dirty || self.world.static_bvh_dirty {
+            return Err(PhysicsError::InvalidParameter);
+        }
+        if !self.local.is_finite() {
+            return Err(PhysicsError::NonFinite);
+        }
+        Ok(())
+    }
+    fn position(&self, i: usize) -> Vec2 {
+        self.positions.map_or_else(
+            || self.world.bodies[i].transform.p - self.local,
+            |p| p[i].sub_to_f32(self.anchor),
+        )
+    }
+    fn arm(&self, id: BodyId) -> Option<(&BodyData2d, Vec2)> {
+        let w = self.world;
+        if !w.body_ids.is_valid(id.index, id.generation) {
+            return None;
+        }
+        let i = id.index as usize;
+        let b = &w.bodies[i];
+        let r = -self.position(i) - b.transform.q.rotate(b.local_center);
+        (r.is_finite() && !b.quarantined).then_some((b, r))
+    }
+    fn visit(
+        &self,
+        bounds: Option<Aabb2>,
+        filter: QueryFilter2d,
+        mut f: impl FnMut(ShapeId, &ShapeRecord2d, Transform2),
+    ) -> Res<()> {
+        self.ready()?;
+        if filter.body_types & !7 != 0 {
+            return Err(PhysicsError::InvalidParameter);
+        }
+        let w = self.world;
+        let area = if let Some(a) = bounds {
+            // Cover rounding of both the stored local position and the query's origin.
+            let pad = (self.local.abs() + a.min.abs() + a.max.abs() + Vec2::splat(1.))
+                * (4. * f32::EPSILON);
+            let b = Aabb2::new(self.local + a.min - pad, self.local + a.max + pad);
+            if !b.min.is_finite() || !b.max.is_finite() {
+                return Err(PhysicsError::NonFinite);
+            }
+            b
+        } else {
+            Aabb2::new(Vec2::splat(-f32::MAX), Vec2::splat(f32::MAX))
+        };
+        let mut test = |index: u32| {
+            let s = &w.shapes[index as usize];
+            let i = s.body_id.index as usize;
+            if !filter.accepts(w, s) {
+                return;
+            }
+            if let Some(generation) = w.shape_ids.generation_of(index) {
+                let tf = Transform2 {
+                    p: self.position(i),
+                    q: w.bodies[i].transform.q,
+                };
+                f(
+                    ShapeId::from_raw(index, generation),
+                    s,
+                    compose_transform_2d(tf, s.local_transform),
+                );
+            }
+        };
+        for tree in [&w.static_bvh, &w.dynamic_bvh] {
+            tree.query_aabb_with(area, filter.collision, w.config.simd_mode, &mut test)
+        }
+        Ok(())
+    }
+}
+fn start(shape: &Shape2d, q: Rot2) -> Res<Transform2> {
+    shape.validate()?;
+    if !q.is_finite() {
+        return Err(PhysicsError::NonFinite);
+    }
+    if abs_f32(q.cos * q.cos + q.sin * q.sin - 1.) >= 0.001 {
+        return Err(PhysicsError::InvalidParameter);
+    }
+    Ok(Transform2 { p: Vec2::ZERO, q })
+}
+fn lift<P: Offset>(
+    origin: P,
+    id: ShapeId,
+    s: &ShapeRecord2d,
+    h: ShapeCastHit2d,
+) -> WorldShapeCastHit2d<P> {
+    WorldShapeCastHit2d {
+        body: s.body_id,
+        shape: id,
+        material: s.material,
+        subshape: h.subshape,
+        feature: h.feature,
+        fraction: h.fraction,
+        witness_query: origin.shifted(h.witness_query),
+        witness_target: origin.shifted(h.witness_target),
+        contact_normal: h.contact_normal,
+        surface_normal: h.surface_normal,
+        separation: h.separation,
+        status: h.status,
+        back_face: h.back_face,
+    }
+}
+fn face(shape: &Shape2d, tf: Transform2, n: Vec2) -> bool {
+    let n = tf.q.inv_rotate(n);
+    let parallel = |v: Vec2| abs_f32(v.dot(n)) >= 0.99999;
+    let flat = |a: Vec2, b: Vec2| abs_f32((b - a).normalize_or_zero().dot(n)) < 1e-5;
+    match shape.primitive() {
+        Shape2d::Box(_) => parallel(Vec2::X) || parallel(Vec2::Y),
+        Shape2d::Polygon(p) => p.normals().iter().copied().any(parallel),
+        Shape2d::ChainSegment(c) => flat(c.a, c.b),
+        Shape2d::Segment(s) => flat(s.a, s.b),
+        Shape2d::Capsule(c) => flat(c.a, c.b),
+        _ => false,
+    }
+}
+macro_rules! queries {
+    ($world:ty,$point:ty,$transform:ty) => {
+        impl $world {
+            /// Obtain a guard after step, restore or sync_queries. Dirty trees are rejected.
+            pub fn query_view(&self) -> Res<QueryView2d<'_, Self>> {
+                let frame = self.frame(<$point>::ZERO);
+                frame.ready()?;
+                Ok(QueryView2d {
+                    world: self,
+                    epoch: frame.world.epoch,
+                    kind: frame.world.epoch_kind,
+                })
+            }
+            /// Linear velocity at a world point, including rotation around the center of mass.
+            pub fn velocity_at_point(&self, id: BodyId, point: $point) -> Option<Vec2> {
+                let frame = self.frame(point);
+                let (b, r) = frame.arm(id)?;
+                if frame.world.body_slots.get(id.index as usize)?.body_type() == BodyType::Static {
+                    return Some(Vec2::ZERO);
+                }
+                let v = b.lin_vel + Vec2::new(-r.y, r.x) * b.ang_vel;
+                v.is_finite().then_some(v)
+            }
+            /// Effective inverse mass along a unit direction. Fixed rotation has zero inverse inertia.
+            pub fn inverse_mass_at_point(
+                &self,
+                id: BodyId,
+                point: $point,
+                dir: Vec2,
+            ) -> Option<f32> {
+                if !dir.is_finite() || abs_f32(dir.length_squared() - 1.) > 0.001 {
+                    return None;
+                }
+                let frame = self.frame(point);
+                let (b, r) = frame.arm(id)?;
+                if b.inv_inertia == 0. {
+                    return Some(b.inv_mass);
+                }
+                let cross = r.x * dir.y - r.y * dir.x;
+                let m = b.inv_mass + b.inv_inertia * cross * cross;
+                m.is_finite().then_some(m)
+            }
+            /// Cast through the full displacement.
+            pub fn cast_shape(
+                &self,
+                a: &Shape2d,
+                tf: $transform,
+                d: Vec2,
+                filter: QueryFilter2d,
+            ) -> Res<Option<WorldShapeCastHit2d<$point>>> {
+                self.cast_shape_with_collector(a, tf, d, filter, |_| true)
+            }
+            /// Reject unwanted candidates during the same BVH walk. Predicate order is unspecified.
+            pub fn cast_shape_with_collector(
+                &self,
+                a: &Shape2d,
+                tf: $transform,
+                d: Vec2,
+                filter: QueryFilter2d,
+                accept: impl FnMut(&WorldShapeCastHit2d<$point>) -> bool,
+            ) -> Res<Option<WorldShapeCastHit2d<$point>>> {
+                self.sweep(a, tf, d, 0., filter, accept)
+            }
+            /// Signed counterclockwise rotation about the query origin, bounded to 64 samples.
+            pub fn cast_shape_nonlinear(
+                &self,
+                a: &Shape2d,
+                tf: $transform,
+                d: Vec2,
+                angle: f32,
+                filter: QueryFilter2d,
+            ) -> Res<Option<WorldShapeCastHit2d<$point>>> {
+                self.sweep(a, tf, d, angle, filter, |_| true)
+            }
+            fn sweep(
+                &self,
+                a: &Shape2d,
+                tf: $transform,
+                d: Vec2,
+                angle: f32,
+                filter: QueryFilter2d,
+                mut accept: impl FnMut(&WorldShapeCastHit2d<$point>) -> bool,
+            ) -> Res<Option<WorldShapeCastHit2d<$point>>> {
+                let frame = self.frame(tf.p);
+                let ta = start(a, tf.q)?;
+                if !angle.is_finite() || !d.is_finite() {
+                    return Err(PhysicsError::NonFinite);
+                }
+                if matches!(
+                    a.primitive(),
+                    Shape2d::Segment(_) | Shape2d::ChainSegment(_)
+                ) {
+                    return Err(PhysicsError::InvalidParameter);
+                }
+                let mut bounds = a.compute_aabb(ta);
+                if angle != 0. {
+                    let r = Vec2::splat((bounds.min.abs() + bounds.max.abs()).length());
+                    bounds = Aabb2::new(-r, r)
+                }
+                let bounds = bounds.union(Aabb2::new(bounds.min + d, bounds.max + d));
+                let mut best = None;
+                let mut result = None;
+                frame.visit(Some(bounds), filter, |id, s, tb| {
+                    if let Some(mut h) = cast_shape_nonlinear_2d(
+                        a,
+                        ta,
+                        d,
+                        angle,
+                        &s.shape,
+                        tb,
+                        1.,
+                        64,
+                        frame.world.config.simd_mode,
+                    ) {
+                        h.target_id = id.raw();
+                        let candidate = lift(tf.p, id, s, h);
+                        if accept(&candidate)
+                            && best
+                                .as_ref()
+                                .is_none_or(|old| cmp_cast_hit_2d(&h, old).is_lt())
+                        {
+                            best = Some(h);
+                            result = Some(candidate)
+                        }
+                    }
+                })?;
+                Ok(result)
+            }
+            /// Collect every manifold point, sorted by signed separation then stable identity.
+            pub fn collide_shape(
+                &self,
+                a: &Shape2d,
+                tf: $transform,
+                margin: f32,
+                filter: QueryFilter2d,
+                out: &mut Vec<WorldShapeCastHit2d<$point>>,
+            ) -> Res<()> {
+                self.contacts_for(a, tf, margin, filter, None, out)
+            }
+            /// Weld across all targets of this query. Radius bounds the supporting patch.
+            #[allow(clippy::too_many_arguments)]
+            pub fn collide_shape_with_collector(
+                &self,
+                a: &Shape2d,
+                tf: $transform,
+                margin: f32,
+                filter: QueryFilter2d,
+                collector: &mut InternalEdgeRemovingCollector2d,
+                radius: f32,
+                out: &mut Vec<WorldShapeCastHit2d<$point>>,
+            ) -> Res<()> {
+                if !radius.is_finite() || radius < 0. {
+                    return Err(PhysicsError::InvalidParameter);
+                }
+                collector.clear();
+                self.contacts_for(a, tf, margin, filter, Some((collector, radius)), out)
+            }
+            fn contacts_for(
+                &self,
+                a: &Shape2d,
+                tf: $transform,
+                margin: f32,
+                filter: QueryFilter2d,
+                mut collector: Option<(&mut InternalEdgeRemovingCollector2d, f32)>,
+                out: &mut Vec<WorldShapeCastHit2d<$point>>,
+            ) -> Res<()> {
+                let frame = self.frame(tf.p);
+                let ta = start(a, tf.q)?;
+                if !margin.is_finite() || margin < 0. {
+                    return Err(PhysicsError::InvalidParameter);
+                }
+                let b = a.compute_aabb(ta);
+                let pad = Vec2::splat(margin);
+                out.clear();
+                frame.visit(
+                    Some(Aabb2::new(b.min - pad, b.max + pad)),
+                    filter,
+                    |id, s, tb| {
+                        let m = collide_shape_2d(
+                            a,
+                            ta,
+                            &s.shape,
+                            tb,
+                            margin,
+                            frame.world.config.simd_mode,
+                        );
+                        for i in 0..m.points().len() {
+                            if let Some(mut h) = ShapeCastHit2d::from_manifold(&m, i, ta, tb, 0) {
+                                h.target_id = id.raw();
+                                if let Some((c, _)) = &mut collector {
+                                    if face(&s.shape, tb, h.contact_normal) {
+                                        c.add_face(h, s.material, s.filter.memberships)
+                                    } else {
+                                        c.add_edge(h, s.material, s.filter.memberships)
+                                    }
+                                } else {
+                                    out.push(lift(tf.p, id, s, h))
+                                }
+                            }
+                        }
+                    },
+                )?;
+                if let Some((c, r)) = collector {
+                    c.drain_with(r, |h| {
+                        let id = ShapeId::from_raw((h.target_id >> 32) as u32, h.target_id as u32);
+                        out.push(lift(tf.p, id, &frame.world.shapes[id.index as usize], h))
+                    })
+                }
+                out.sort_unstable_by(|a, b| {
+                    a.separation
+                        .total_cmp(&b.separation)
+                        .then(a.shape.raw().cmp(&b.shape.raw()))
+                        .then(a.subshape.cmp(&b.subshape))
+                        .then(a.feature.cmp(&b.feature))
+                });
+                Ok(())
+            }
+            /// Collect touching or penetrating handles in canonical order.
+            pub fn overlap_shape(
+                &self,
+                a: &Shape2d,
+                tf: $transform,
+                filter: QueryFilter2d,
+                out: &mut Vec<ShapeId>,
+            ) -> Res<()> {
+                let frame = self.frame(tf.p);
+                let ta = start(a, tf.q)?;
+                out.clear();
+                frame.visit(Some(a.compute_aabb(ta)), filter, |id, s, tb| {
+                    if overlap_shape_2d(a, ta, &s.shape, tb, frame.world.config.simd_mode) {
+                        out.push(id)
+                    }
+                })?;
+                out.sort_unstable_by_key(|id| id.raw());
+                Ok(())
+            }
+            /// Nearest boundary across all matching shapes.
+            pub fn project_point(
+                &self,
+                p: $point,
+                filter: QueryFilter2d,
+            ) -> Res<Option<WorldPointProjection2d<$point>>> {
+                let frame = self.frame(p);
+                let mut best: Option<WorldPointProjection2d<$point>> = None;
+                frame.visit(None, filter, |id, s, tf| {
+                    let h =
+                        project_point_2d(&s.shape, tf, Vec2::ZERO, frame.world.config.simd_mode);
+                    if h.distance.is_finite()
+                        && best.is_none_or(|old| {
+                            h.distance
+                                .total_cmp(&old.distance)
+                                .then(id.raw().cmp(&old.shape.raw()))
+                                .is_lt()
+                        })
+                    {
+                        best = Some(WorldPointProjection2d {
+                            body: s.body_id,
+                            shape: id,
+                            subshape: h.subshape,
+                            material: s.material,
+                            point: p.shifted(h.point),
+                            normal: h.normal,
+                            inside: h.inside,
+                            distance: h.distance,
+                        })
+                    }
+                })?;
+                Ok(best)
+            }
+        }
+    };
+}
+queries!(World2d, Vec2, Transform2);
+#[cfg(feature = "f64-world")]
+queries!(World2dF64, DVec2, WorldTransform2F64);

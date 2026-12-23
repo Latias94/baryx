@@ -3,11 +3,19 @@
 //! (ADR-0002, ADR-0004, ADR-0005, ADR-0008).
 
 mod ccd;
+pub(crate) mod extension;
+mod hooks;
+mod lifecycle;
+mod query;
+pub use extension::*;
+use hooks::Passage;
+pub use hooks::*;
+pub use query::*;
 mod digest;
 #[cfg(test)]
 mod tests;
 
-use alloc::vec::Vec;
+use alloc::{sync::Arc, vec::Vec};
 
 use baryx_core::disjoint::{
     STATIC_DUMMY_ENCODED, decode_state_index, encode_dynamic_state, encode_readonly_state,
@@ -93,6 +101,7 @@ struct WorldPositions<'a> {
 /// Two-Tier CoW zero-allocation rollback snapshot of [`World2d`] (ADR-0008).
 #[derive(Clone, Debug, Default)]
 pub struct World2dSnapshot {
+    extensions: Vec<extension::Payload>,
     step_index: u64,
     gravity: Vec2,
     config: SolverConfig,
@@ -104,9 +113,13 @@ pub struct World2dSnapshot {
     shape_ids: IdPool,
     joint_ids: IdPool,
     bodies: Vec<BodyData2d>,
+    // Geometry and descriptors change only at topology boundaries. AABB caches
+    // are rebuilt on restore and never participate in a snapshot digest.
+    shape_revision: Arc<()>,
     shapes: Vec<ShapeRecord2d>,
     joints: Vec<JointRecord2d>,
     contacts: Vec<ContactRecord2d>,
+    passages: Vec<Passage>,
     pending_lifecycle_events: StepEvents,
     graph: ConstraintGraph,
     islands: IslandTracker,
@@ -124,6 +137,7 @@ impl RollbackSnapshot for World2dSnapshot {
 /// Enabling `feature = "f64-world"` never mutates `World2d`; it additively exposes `World2dF64`.
 #[derive(Clone, Debug)]
 pub struct World2d {
+    extensions: Extensions,
     step_index: u64,
     gravity: Vec2,
     config: SolverConfig,
@@ -135,13 +149,21 @@ pub struct World2d {
     joint_ids: IdPool,
     /// Tier-1 flat POD arrays.
     bodies: Vec<BodyData2d>,
+    // Geometry and descriptors change only at topology boundaries. AABB caches
+    // are rebuilt on restore and never participate in a snapshot digest.
+    shape_revision: Arc<()>,
     shapes: Vec<ShapeRecord2d>,
     joints: Vec<JointRecord2d>,
     contacts: Vec<ContactRecord2d>,
+    passages: Vec<Passage>,
     pending_lifecycle_events: StepEvents,
     graph: ConstraintGraph,
     islands: IslandTracker,
-    /// Broadphase trees (`static_bvh` rebuilt lazily only when static shapes change).
+    passage_scratch: Vec<(BodyId, ShapeId)>,
+    one_way_count: usize,
+    epoch: u64,
+    epoch_kind: QueryEpoch2d,
+    /// Static trees rebuild lazily when static fixtures change.
     static_bvh: Bvh4Tree2d,
     dynamic_bvh: Bvh4Tree2d,
     static_bvh_dirty: bool,
@@ -152,6 +174,7 @@ pub struct World2d {
     bvh_scratch: Bvh4BuildScratch2d,
     candidate_pairs: Vec<(u32, u32)>,
     next_contacts: Vec<ContactRecord2d>,
+    disabled_pairs: Vec<ContactKey2d>,
     solver_scratch: ScratchSolver2d,
     moved_bodies: Vec<BodyMoveRecord2d>,
     events: StepEvents,
@@ -195,12 +218,20 @@ impl World2d {
             shape_ids: IdPool::new(),
             joint_ids: IdPool::new(),
             bodies: Vec::new(),
+            shape_revision: Arc::default(),
             shapes: Vec::new(),
             joints: Vec::new(),
             contacts: Vec::new(),
+            passages: Vec::new(),
+            disabled_pairs: Vec::new(),
             pending_lifecycle_events: StepEvents::default(),
             graph: ConstraintGraph::new(),
             islands: IslandTracker::new(),
+            extensions: Extensions::default(),
+            epoch: 0,
+            epoch_kind: QueryEpoch2d::Committed,
+            one_way_count: 0,
+            passage_scratch: Vec::new(),
             static_bvh: Bvh4Tree2d::default(),
             dynamic_bvh: Bvh4Tree2d::default(),
             static_bvh_dirty: true,
@@ -248,6 +279,7 @@ impl World2d {
     /// freshly spawned, destroyed, or teleported shapes prior to calling [`Self::step`].
     pub fn sync_queries(&mut self) {
         self.rebuild_broadphase(false);
+        self.epoch_kind = QueryEpoch2d::Synced;
     }
 
     /// Runtime provenance metadata reflecting the active SIMD backend.
@@ -409,14 +441,19 @@ impl World2d {
             .get(b_idx)
             .is_some_and(|s| s.body_type() == BodyType::Static);
 
+        self.passages.retain(|p| {
+            p.body != body_id && self.shapes[p.surface.index as usize].body_id != body_id
+        });
+        self.extensions.destroy(body_id);
+        Arc::make_mut(&mut self.shape_revision);
         // Detach owned shapes in O(k) via intrusive per-body shape list.
         let mut s_cursor = self.bodies[b_idx].first_shape;
         while s_cursor != u32::MAX {
             let s_idx = s_cursor as usize;
             let next = self.shapes[s_idx].next_body_shape;
             if self.shapes[s_idx].alive {
-                self.shapes[s_idx].alive = false;
-                self.shapes[s_idx].next_body_shape = u32::MAX;
+                self.one_way_count -= usize::from(self.shapes[s_idx].one_way.is_some());
+                self.shapes[s_idx] = ShapeRecord2d::default();
                 if let Some(gen_val) = self.shape_ids.generation_of(s_cursor) {
                     self.shape_ids.free(s_cursor, gen_val);
                 }
@@ -483,13 +520,11 @@ impl World2d {
         Ok(())
     }
 
-    /// Attaches a shape to `body_id` (`1:N` topology) and recomputes body mass properties.
-    /// The first non-sensor shape on a dynamic body must supply positive mass.
-    pub fn attach_shape(
-        &mut self,
+    fn prepare_shape(
+        &self,
         body_id: BodyId,
         desc: ShapeDesc2d,
-    ) -> Result<ShapeId, PhysicsError> {
+    ) -> Result<(ShapeRecord2d, BodyType), PhysicsError> {
         if !self.body_ids.is_valid(body_id.index, body_id.generation) {
             return Err(PhysicsError::InvalidHandle);
         }
@@ -518,7 +553,10 @@ impl World2d {
             .map(|s| s.body_type())
             .unwrap_or(BodyType::Static);
         if body_type == BodyType::Dynamic
-            && matches!(desc.shape, Shape2d::Segment(_) | Shape2d::ChainSegment(_))
+            && matches!(
+                desc.shape.primitive(),
+                Shape2d::Segment(_) | Shape2d::ChainSegment(_)
+            )
         {
             return Err(PhysicsError::DegenerateShape);
         }
@@ -534,11 +572,13 @@ impl World2d {
         if !aabb.min.is_finite() || !aabb.max.is_finite() {
             return Err(PhysicsError::NonFinite);
         }
-        let mut body = self.bodies[b_idx];
+        let body = self.bodies[b_idx];
         let shape = ShapeRecord2d {
+            one_way: None,
             alive: true,
             body_id,
             shape: desc.shape,
+            material: desc.material,
             local_transform: local_tf,
             density: desc.density,
             friction: desc.friction,
@@ -552,8 +592,20 @@ impl World2d {
             aabb,
             next_body_shape: body.first_shape,
         };
+        Ok((shape, body_type))
+    }
+    /// Attaches a shape to `body_id` (`1:N` topology) and recomputes body mass properties.
+    /// The first non-sensor shape on a dynamic body must supply positive mass.
+    pub fn attach_shape(
+        &mut self,
+        body_id: BodyId,
+        desc: ShapeDesc2d,
+    ) -> Result<ShapeId, PhysicsError> {
+        let (shape, body_type) = self.prepare_shape(body_id, desc)?;
+        let b_idx = body_id.index as usize;
+        let mut body = self.bodies[b_idx];
         if body_type == BodyType::Dynamic && !shape.is_sensor {
-            self.recompute_body_mass(&mut body, &shape)?;
+            self.recompute_body_mass(&mut body, &shape, false)?;
         }
         let (index, generation) = self.shape_ids.try_alloc()?;
         let s_idx = index as usize;
@@ -562,6 +614,7 @@ impl World2d {
         }
         body.first_shape = index;
         self.bodies[b_idx] = body;
+        Arc::make_mut(&mut self.shape_revision);
         self.shapes[s_idx] = shape;
 
         if let Some(slot) = self.body_slots.get_mut(b_idx) {
@@ -826,6 +879,7 @@ impl World2d {
                 b.world_center -= delta;
             }
         }
+        self.extensions.shift(delta);
         self.static_bvh_dirty = true;
         self.dynamic_bvh_dirty = true;
         Ok(())
@@ -863,7 +917,7 @@ impl World2d {
         scheduler: &dyn TaskScheduler,
         filter: &dyn PureParallelContactFilter,
     ) -> Result<(), PhysicsError> {
-        self.step_internal(dt, scheduler, filter, None)
+        self.step_internal(dt, scheduler, filter, None, None)
     }
 
     fn step_internal(
@@ -871,6 +925,7 @@ impl World2d {
         dt: f32,
         scheduler: &dyn TaskScheduler,
         filter: &dyn PureParallelContactFilter,
+        hooks: Option<&dyn PhysicsHooks2d>,
         positions: Option<WorldPositions<'_>>,
     ) -> Result<(), PhysicsError> {
         if !dt.is_finite() || !self.gravity.is_finite() {
@@ -951,14 +1006,21 @@ impl World2d {
         self.record_stage_digest(tick, DeterminismStage::BroadPhasePairs);
 
         // Stage 2: Narrowphase & sorted $O(C + P)$ merge-join persistence with warm-start matching.
+        self.prune_passages(true);
         self.update_contacts_narrowphase(filter);
+        if let Some(hooks) = hooks {
+            self.modify_contacts(hooks)?;
+        }
         self.record_stage_digest(tick, DeterminismStage::NarrowPhaseManifolds);
 
         // Stage 3: Persistent island connectivity & wake propagation across touching contacts/joints.
+        self.extensions
+            .dependencies(&self.body_ids, &mut self.bodies, &self.body_slots)?;
         self.build_islands_and_propagate_wake();
 
         // Stage 4: Build awake solver states + 32-color `ConstraintGraph`.
         self.build_constraint_graph_and_states();
+        self.extensions.reserve(&mut self.graph)?;
         self.record_stage_digest(tick, DeterminismStage::IslandsAndColoring);
 
         // Stage 5: TGS Soft wide-SIMD substep solver.
@@ -972,6 +1034,7 @@ impl World2d {
             &mut self.joints,
             &self.graph,
             &mut self.solver_scratch,
+            &mut self.extensions,
             scheduler,
         )?;
         if self.config.enable_determinism_log {
@@ -980,7 +1043,8 @@ impl World2d {
         }
 
         // Stage 6: Finalize transforms, CCD, output quarantine, sleep timers, events, MovedBodies.
-        self.finalize_step(tick, dt, filter, positions);
+        self.finalize_step(tick, dt, filter, hooks, positions);
+        self.prune_passages(false);
         // Refresh dynamic BVH after final post-step transforms so immediate queries are exact.
         self.dynamic_bvh_dirty = true;
         self.rebuild_broadphase(false);
@@ -991,6 +1055,7 @@ impl World2d {
 
     /// Captures a Two-Tier CoW rollback snapshot in-place into `dst` (**0 steady-state allocations**).
     pub fn capture_snapshot(&self, dst: &mut World2dSnapshot) {
+        self.extensions.capture(&mut dst.extensions);
         dst.step_index = self.step_index;
         dst.gravity = self.gravity;
         dst.config = self.config;
@@ -1002,10 +1067,13 @@ impl World2d {
 
         dst.bodies.clear();
         dst.bodies.extend_from_slice(&self.bodies);
-        dst.shapes.clear();
-        dst.shapes.extend_from_slice(&self.shapes);
+        if !Arc::ptr_eq(&dst.shape_revision, &self.shape_revision) {
+            dst.shapes.clone_from(&self.shapes);
+            dst.shape_revision.clone_from(&self.shape_revision);
+        }
         dst.joints.clear();
         dst.joints.extend_from_slice(&self.joints);
+        dst.passages.clone_from(&self.passages);
         dst.contacts.clear();
         dst.contacts.extend_from_slice(&self.contacts);
         copy_events(
@@ -1017,7 +1085,14 @@ impl World2d {
     }
 
     /// Restores the world state bit-for-bit from `snapshot` (**0 steady-state allocations**).
+    /// Incompatible extension payloads leave the world unchanged. Use
+    /// [Self::try_restore_snapshot] to inspect a rejection.
     pub fn restore_snapshot(&mut self, snapshot: &World2dSnapshot) {
+        let _ = self.try_restore_snapshot(snapshot);
+    }
+    /// Decode all extensions before committing any state. Registration schemas must match.
+    pub fn try_restore_snapshot(&mut self, snapshot: &World2dSnapshot) -> Result<(), PhysicsError> {
+        self.extensions.restore(&snapshot.extensions)?;
         self.step_index = snapshot.step_index;
         self.gravity = snapshot.gravity;
         self.config = snapshot.config;
@@ -1029,10 +1104,18 @@ impl World2d {
 
         self.bodies.clear();
         self.bodies.extend_from_slice(&snapshot.bodies);
-        self.shapes.clear();
-        self.shapes.extend_from_slice(&snapshot.shapes);
+        if !Arc::ptr_eq(&self.shape_revision, &snapshot.shape_revision) {
+            self.shapes.clone_from(&snapshot.shapes);
+            self.shape_revision.clone_from(&snapshot.shape_revision);
+        }
+        self.one_way_count = self
+            .shapes
+            .iter()
+            .filter(|s| s.alive && s.one_way.is_some())
+            .count();
         self.joints.clear();
         self.joints.extend_from_slice(&snapshot.joints);
+        self.passages.clone_from(&snapshot.passages);
         self.contacts.clear();
         self.contacts.extend_from_slice(&snapshot.contacts);
         copy_events(
@@ -1051,10 +1134,11 @@ impl World2d {
         self.static_bvh_dirty = true;
         self.dynamic_bvh_dirty = true;
         self.rebuild_broadphase(false);
+        Ok(())
     }
 
     /// Deterministic nearest 2D raycast across both static and dynamic trees (**0 allocations**).
-    pub fn cast_ray(&self, ray: Ray2d, filter: CollisionFilter) -> Option<WorldRayHit2d> {
+    pub fn cast_ray(&self, ray: Ray2d, filter: impl Into<QueryFilter2d>) -> Option<WorldRayHit2d> {
         self.cast_ray_with_predicate(ray, filter, |_, _| true)
     }
 
@@ -1062,61 +1146,67 @@ impl World2d {
     pub fn cast_ray_with_predicate<P>(
         &self,
         ray: Ray2d,
-        filter: CollisionFilter,
+        filter: impl Into<QueryFilter2d>,
         mut predicate: P,
     ) -> Option<WorldRayHit2d>
     where
         P: FnMut(ShapeId, BodyId) -> bool,
     {
+        let filter = filter.into();
         let mut best: Option<WorldRayHit2d> = None;
         let mut cur_ray = ray;
 
         let mut test_tree = |tree: &Bvh4Tree2d| {
             let mut local_best: Option<WorldRayHit2d> = None;
-            let _ = tree.cast_ray(cur_ray, filter, self.config.simd_mode, |leaf, _, max_t| {
-                let s_idx = leaf.leaf_id as usize;
-                let srec = self.shapes.get(s_idx)?;
-                if !srec.alive {
-                    return None;
-                }
-                let b_idx = srec.body_id.index as usize;
-                let bdata = self.bodies.get(b_idx)?;
-                if bdata.quarantined {
-                    return None;
-                }
-                let gen_val = self.shape_ids.generation_of(leaf.leaf_id)?;
-                let sid = ShapeId::from_raw(leaf.leaf_id, gen_val);
-                if !predicate(sid, srec.body_id) {
-                    return None;
-                }
-                let w_tf = compose_transform_2d(bdata.transform, srec.local_transform);
-                let sub_ray = Ray2d {
-                    origin: cur_ray.origin,
-                    dir: cur_ray.dir,
-                    max_t,
-                };
-                let hit = raycast_shape_2d(&srec.shape, w_tf, sub_ray)?;
-                let candidate = WorldRayHit2d {
-                    t: hit.t,
-                    point: hit.point,
-                    normal: hit.normal,
-                    shape_id: sid,
-                    body_id: srec.body_id,
-                    user_data: srec.user_data,
-                };
-                let take = match local_best {
-                    None => true,
-                    Some(prev) => {
-                        candidate.t < prev.t
-                            || (candidate.t == prev.t
-                                && candidate.shape_id.raw() < prev.shape_id.raw())
+            let _ = tree.cast_ray(
+                cur_ray,
+                filter.collision,
+                self.config.simd_mode,
+                |leaf, _, max_t| {
+                    let s_idx = leaf.leaf_id as usize;
+                    let srec = self.shapes.get(s_idx)?;
+                    if !srec.alive || !filter.accepts(self, srec) {
+                        return None;
                     }
-                };
-                if take {
-                    local_best = Some(candidate);
-                }
-                Some(hit.t)
-            });
+                    let b_idx = srec.body_id.index as usize;
+                    let bdata = self.bodies.get(b_idx)?;
+                    if bdata.quarantined {
+                        return None;
+                    }
+                    let gen_val = self.shape_ids.generation_of(leaf.leaf_id)?;
+                    let sid = ShapeId::from_raw(leaf.leaf_id, gen_val);
+                    if !predicate(sid, srec.body_id) {
+                        return None;
+                    }
+                    let w_tf = compose_transform_2d(bdata.transform, srec.local_transform);
+                    let sub_ray = Ray2d {
+                        origin: cur_ray.origin,
+                        dir: cur_ray.dir,
+                        max_t,
+                    };
+                    let hit = raycast_shape_2d(&srec.shape, w_tf, sub_ray)?;
+                    let candidate = WorldRayHit2d {
+                        t: hit.t,
+                        point: hit.point,
+                        normal: hit.normal,
+                        shape_id: sid,
+                        body_id: srec.body_id,
+                        user_data: srec.user_data,
+                    };
+                    let take = match local_best {
+                        None => true,
+                        Some(prev) => {
+                            candidate.t < prev.t
+                                || (candidate.t == prev.t
+                                    && candidate.shape_id.raw() < prev.shape_id.raw())
+                        }
+                    };
+                    if take {
+                        local_best = Some(candidate);
+                    }
+                    Some(hit.t)
+                },
+            );
 
             if let Some(cand) = local_best {
                 let take = match best {
@@ -1140,8 +1230,14 @@ impl World2d {
 
     /// Queries all shapes whose exact AABB overlaps `aabb` and matches `filter` (**0 allocations**
     /// once caller's `out` buffer has capacity).
-    pub fn query_aabb(&self, aabb: Aabb2, filter: CollisionFilter, out: &mut Vec<ShapeId>) {
+    pub fn query_aabb(
+        &self,
+        aabb: Aabb2,
+        filter: impl Into<QueryFilter2d>,
+        out: &mut Vec<ShapeId>,
+    ) {
         out.clear();
+        let filter = filter.into();
         if !aabb.min.is_finite() || !aabb.max.is_finite() {
             return;
         }
@@ -1149,7 +1245,7 @@ impl World2d {
             let Some(srec) = self.shapes.get(idx as usize) else {
                 return;
             };
-            if !srec.alive || !srec.aabb.intersects(aabb) {
+            if !srec.alive || !filter.accepts(self, srec) || !srec.aabb.intersects(aabb) {
                 return;
             }
             let b_idx = srec.body_id.index as usize;
@@ -1160,17 +1256,30 @@ impl World2d {
                 out.push(ShapeId::from_raw(idx, gen_val));
             }
         };
-        self.static_bvh
-            .query_aabb_with(aabb, filter, self.config.simd_mode, &mut push_if_exact);
-        self.dynamic_bvh
-            .query_aabb_with(aabb, filter, self.config.simd_mode, &mut push_if_exact);
+        self.static_bvh.query_aabb_with(
+            aabb,
+            filter.collision,
+            self.config.simd_mode,
+            &mut push_if_exact,
+        );
+        self.dynamic_bvh.query_aabb_with(
+            aabb,
+            filter.collision,
+            self.config.simd_mode,
+            &mut push_if_exact,
+        );
         out.sort_unstable_by_key(|sid| sid.raw());
         out.dedup();
     }
 
     /// Returns all shapes containing `point` and matching `filter` (**0 allocations** once `out`
     /// has capacity).
-    pub fn overlap_point(&self, point: Vec2, filter: CollisionFilter, out: &mut Vec<ShapeId>) {
+    pub fn overlap_point(
+        &self,
+        point: Vec2,
+        filter: impl Into<QueryFilter2d>,
+        out: &mut Vec<ShapeId>,
+    ) {
         out.clear();
         if !point.is_finite() {
             return;
@@ -1214,6 +1323,7 @@ impl World2d {
         &self,
         b: &mut BodyData2d,
         head: &ShapeRecord2d,
+        allow_empty: bool,
     ) -> Result<(), PhysicsError> {
         let parts =
             core::iter::successors(Some(head), |s| self.shapes.get(s.next_body_shape as usize))
@@ -1239,6 +1349,20 @@ impl World2d {
         // A zero-density fixture may decorate a massive compound, but cannot
         // supply the first physical mass of a dynamic body.
         if total == 0.0 {
+            if allow_empty {
+                let shift = b.transform.p - b.world_center;
+                b.lin_vel += Vec2::new(-b.ang_vel * shift.y, b.ang_vel * shift.x);
+                if !b.lin_vel.is_finite() {
+                    return Err(PhysicsError::NonFinite);
+                }
+                b.local_center = Vec2::ZERO;
+                b.world_center = b.transform.p;
+                b.mass = 0.;
+                b.inv_mass = 0.;
+                b.inertia = 0.;
+                b.inv_inertia = 0.;
+                return Ok(());
+            }
             return Err(PhysicsError::InvalidParameter);
         }
         b.mass = total as f32;
@@ -1277,6 +1401,8 @@ impl World2d {
     }
 
     fn rebuild_broadphase(&mut self, force_dynamic: bool) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.epoch_kind = QueryEpoch2d::Committed;
         let spec_pad = Vec2::splat(max_f32(
             self.config.speculative_distance,
             self.config.linear_slop,
@@ -1435,6 +1561,34 @@ impl World2d {
             } else {
                 max_f32(self.config.speculative_distance, self.config.linear_slop)
             };
+            if !is_sensor && (sa.one_way.is_some() || sb.one_way.is_some()) {
+                let (surface, id, ts, moving, tm) = if sa.one_way.is_some() {
+                    (sa, sid_a, tf_a, sb, tf_b)
+                } else {
+                    (sb, sid_b, tf_b, sa, tf_a)
+                };
+                if hooks::passing(&self.passages, moving.body_id, id) {
+                    continue;
+                }
+                if let Some(policy) = surface.one_way
+                    && hooks::behind(surface, ts, moving, tm, policy)
+                {
+                    let body = moving.body_id;
+                    if collide_shapes_2d(
+                        &moving.shape,
+                        tm,
+                        &hooks::two_sided(&surface.shape),
+                        ts,
+                        0.,
+                    )
+                    .point_count
+                        != 0
+                    {
+                        self.latch(body, id, false);
+                    }
+                    continue;
+                }
+            }
             let mut manifold = collide_shapes_2d(&sa.shape, tf_a, &sb.shape, tf_b, spec);
             // Lift contact anchors from shape-local into body-local coordinates so 1:N compound
             // and offset shapes compute exact solver lever arms (`r = q * (anchor_body - local_center)`).
@@ -1466,6 +1620,7 @@ impl World2d {
 
             let keep = if is_sensor { touching } else { has_manifold };
             if keep {
+                let mixed = SolverContact2d::mixed(sa, sb);
                 self.next_contacts.push(ContactRecord2d {
                     key,
                     shape_a: sid_a,
@@ -1473,17 +1628,13 @@ impl World2d {
                     body_a: sa.body_id,
                     body_b: sb.body_id,
                     manifold,
-                    friction: ContactRecord2d::mix_friction(sa.friction, sb.friction),
-                    restitution: ContactRecord2d::mix_restitution(sa.restitution, sb.restitution),
+                    friction: mixed.friction,
+                    restitution: mixed.restitution,
                     rolling_resistance: ContactRecord2d::mix_rolling(
                         sa.rolling_resistance,
                         sb.rolling_resistance,
                     ),
-                    tangent_speed: baryx_foundation::math::clamp_f32(
-                        sa.tangent_speed + sb.tangent_speed,
-                        -f32::MAX,
-                        f32::MAX,
-                    ),
+                    tangent_speed: mixed.tangent_velocity,
                     has_manifold,
                     touching,
                     was_touching,
@@ -1497,6 +1648,16 @@ impl World2d {
             }
         }
 
+        // A later fixture in the same compound can establish a passage. Apply
+        // that decision to earlier pairs as well, independent of shape order.
+        if !self.passages.is_empty() {
+            let passages = &self.passages;
+            self.next_contacts.retain(|c| {
+                c.is_sensor
+                    || !(hooks::passing(passages, c.body_a, c.shape_b)
+                        || hooks::passing(passages, c.body_b, c.shape_a))
+            });
+        }
         core::mem::swap(&mut self.contacts, &mut self.next_contacts);
     }
 
@@ -1561,6 +1722,8 @@ impl World2d {
                 .register_dynamic(idx as u32, b.awake, can_sleep);
         }
 
+        self.extensions
+            .connect(&mut self.islands, &self.body_slots, &self.bodies);
         for c in &self.contacts {
             if c.is_sensor || !c.has_manifold {
                 continue;
@@ -1760,6 +1923,7 @@ impl World2d {
         tick: u64,
         dt: f32,
         filter: &dyn PureParallelContactFilter,
+        hooks: Option<&dyn PhysicsHooks2d>,
         mut positions: Option<WorldPositions<'_>>,
     ) {
         let lin_sq_thresh = self.config.sleep_linear_threshold * self.config.sleep_linear_threshold;
@@ -1768,7 +1932,16 @@ impl World2d {
             b.lin_vel.length_squared() <= lin_sq_thresh && abs_f32(b.ang_vel) <= ang_thresh
         };
 
-        // 1. Write back awake dynamic transforms (with M1 Tier-1 Dynamic-vs-Static CCD for bullets),
+        // Include kinematic motion even when the platform starts outside the swept AABB.
+        let kinematic_pad = Vec2::splat(
+            self.solver_scratch
+                .readonly_states
+                .iter()
+                .skip(1)
+                .map(|s| s.delta_pos.length())
+                .fold(0., max_f32),
+        );
+        // 1. Write back awake dynamic transforms, apply continuous collision detection,
         // clear forces, check output quarantine, and update rest timers.
         for slot_i in 0..self.solver_scratch.dynamic_awake_bodies.len() {
             let body_idx = self.solver_scratch.dynamic_awake_bodies[slot_i];
@@ -1784,17 +1957,18 @@ impl World2d {
             let next_w = flush_subnormal_f32(st.ang_vel);
 
             let mut delta_rot = st.delta_rot;
-            if slot.flags() & body_flags::IS_BULLET != 0
+            let bullet = slot.flags() & body_flags::IS_BULLET != 0;
+            if (bullet || self.one_way_count > 0)
                 && delta_pos.is_finite()
-                && (delta_pos != Vec2::ZERO || st.angular_travel > 0.0)
-                && let Some((toi, normal)) = self.bullet_hit(idx, st, filter)
+                && let Some((toi, normal, target)) =
+                    self.bullet_hit(idx, st, filter, hooks, bullet, kinematic_pad)
             {
-                // The angular envelope contains the starting orientation at every TOI.
+                // Stop rotation conservatively on a partial sweep.
                 if toi < 1.0 {
                     delta_rot = Rot2::IDENTITY;
                 }
-                delta_pos = delta_pos * toi;
-                let vn = next_v.dot(normal);
+                delta_pos = delta_pos * toi + normal * (target.delta_pos.dot(normal) * (1. - toi));
+                let vn = (next_v - target.lin_vel).dot(normal);
                 if vn < 0.0 {
                     next_v -= normal * vn;
                 }
@@ -2543,6 +2717,11 @@ impl World2dF64 {
                 }
             }
         }
+        let delta = new_origin.sub_to_f32(self.origin);
+        if !delta.is_finite() {
+            return Err(PhysicsError::NonFinite);
+        }
+        self.inner.extensions.shift(delta);
         for idx in 0..self.inner.bodies.len() {
             if self.inner.body_slots.get(idx).is_some_and(|s| s.is_alive())
                 && !self.inner.bodies[idx].quarantined
@@ -2559,7 +2738,7 @@ impl World2dF64 {
         self.origin = new_origin;
         self.inner.static_bvh_dirty = true;
         self.inner.dynamic_bvh_dirty = true;
-        self.inner.rebuild_broadphase(false);
+        self.inner.sync_queries();
         Ok(())
     }
 
@@ -2575,7 +2754,7 @@ impl World2dF64 {
         world_origin: DVec2,
         dir: Vec2,
         max_t: f32,
-        filter: CollisionFilter,
+        filter: impl Into<QueryFilter2d>,
     ) -> Option<WorldRayHit2dF64> {
         if !world_origin.is_finite() {
             return None;
@@ -2609,11 +2788,19 @@ impl World2dF64 {
 
     /// Restores this `World2dF64` bit-for-bit from `snapshot`.
     pub fn restore_snapshot(&mut self, snapshot: &World2dF64Snapshot) {
+        let _ = self.try_restore_snapshot(snapshot);
+    }
+    /// Restore authoritative positions only after successful extension decoding.
+    pub fn try_restore_snapshot(
+        &mut self,
+        snapshot: &World2dF64Snapshot,
+    ) -> Result<(), PhysicsError> {
+        self.inner.try_restore_snapshot(&snapshot.inner)?;
         self.origin = snapshot.origin;
         self.world_positions.clear();
         self.world_positions
             .extend_from_slice(&snapshot.world_positions);
-        self.inner.restore_snapshot(&snapshot.inner);
+        Ok(())
     }
 
     /// Advances the hybrid-precision 2D world by `dt` and updates authoritative `DVec2` positions.
@@ -2622,6 +2809,7 @@ impl World2dF64 {
             dt,
             scheduler,
             &AllowAllContactFilter,
+            None,
             Some(WorldPositions {
                 origin: self.origin,
                 positions: &mut self.world_positions,

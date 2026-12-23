@@ -160,7 +160,7 @@ fn exact_internal_distinguishes_descriptors_and_free_generations() {
     };
     let body = BodyDesc2d::default();
     let shape = circle(0.5);
-    let base = build(body, shape, 1.0);
+    let base = build(body, shape.clone(), 1.0);
     let check = |other: &World2d| {
         assert_eq!(
             base.canonical_digest(DigestMode::Semantic),
@@ -173,7 +173,7 @@ fn exact_internal_distinguishes_descriptors_and_free_generations() {
             gravity_scale: 0.5,
             ..body
         },
-        shape,
+        shape.clone(),
         1.0,
     ));
     check(&build(
@@ -181,7 +181,7 @@ fn exact_internal_distinguishes_descriptors_and_free_generations() {
             user_data: 33,
             ..body
         },
-        shape,
+        shape.clone(),
         1.0,
     ));
     check(&build(
@@ -189,7 +189,7 @@ fn exact_internal_distinguishes_descriptors_and_free_generations() {
             is_bullet: true,
             ..body
         },
-        shape,
+        shape.clone(),
         1.0,
     ));
     check(&build(body, circle(0.6), 1.0));
@@ -197,7 +197,7 @@ fn exact_internal_distinguishes_descriptors_and_free_generations() {
         body,
         ShapeDesc2d {
             density: 3.0,
-            ..shape
+            ..shape.clone()
         },
         1.0,
     ));
@@ -205,7 +205,7 @@ fn exact_internal_distinguishes_descriptors_and_free_generations() {
         body,
         ShapeDesc2d {
             enable_hit_events: true,
-            ..shape
+            ..shape.clone()
         },
         1.0,
     ));
@@ -213,7 +213,7 @@ fn exact_internal_distinguishes_descriptors_and_free_generations() {
         body,
         ShapeDesc2d {
             user_data: 44,
-            ..shape
+            ..shape.clone()
         },
         1.0,
     ));

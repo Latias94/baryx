@@ -45,6 +45,7 @@ pub fn raycast_shape_2d(shape: &Shape2d, tf: Transform2, ray: Ray2d) -> Option<S
     let local_dir = tf.q.inv_rotate(unit_world_dir);
 
     let local_hit = match *shape {
+        Shape2d::Scaled(ref s) => return raycast_shape_2d(s.shape(), tf, ray),
         Shape2d::Circle(c) => raycast_circle(c, local_origin, local_dir, scaled_max_t),
         Shape2d::Box(b) => raycast_polygon(&b.to_polygon(), local_origin, local_dir, scaled_max_t),
         Shape2d::Polygon(p) => raycast_polygon(&p, local_origin, local_dir, scaled_max_t),
@@ -88,6 +89,7 @@ pub fn point_in_shape_2d(shape: &Shape2d, tf: Transform2, point: Vec2) -> bool {
             let closest = c.a + ab * t;
             (p - closest).length_squared() <= c.radius * c.radius
         }
+        Shape2d::Scaled(ref s) => point_in_shape_2d(s.shape(), tf, point),
         Shape2d::Segment(_) | Shape2d::ChainSegment(_) => false,
     }
 }

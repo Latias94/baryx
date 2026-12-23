@@ -144,7 +144,7 @@ fn offset_compound_sweeps_each_convex_shape() {
     ] {
         let (mut w, b, _) = bullet_scene(1.0);
         w.attach_shape(b, circle(0.05)).unwrap();
-        let mut s = ShapeDesc2d::new(shape);
+        let mut s = ShapeDesc2d::new(shape.clone());
         s.local_transform.p = -Vec2::Y;
         s.density = 0.0;
         w.attach_shape(b, s).unwrap();
