@@ -1,5 +1,5 @@
 //! Validated shape descriptors, world bounds and center-of-mass inertia tensors.
-use crate::{ConvexHull3d, TriMesh3d, valid_tf, world};
+use crate::{ConvexHull3d, TriMesh3d, precision::wide, valid_tf};
 use alloc::sync::Arc;
 use baryx_foundation::error::PhysicsError;
 use baryx_foundation::math::Vec3;
@@ -260,36 +260,47 @@ impl Shape3d {
                 + tf.q.rotate(Vec3::Y).abs() * h.y
                 + tf.q.rotate(Vec3::Z).abs() * h.z
         };
-        match self {
-            Self::Sphere(s) => around(world(tf, s.center), Vec3::splat(s.radius)),
-            Self::Box(b) => around(tf.p, ext(b.half_extents)),
+        let q = tf.q;
+        let mut bounds = match self {
+            Self::Sphere(s) => around(q.rotate(s.center), Vec3::splat(s.radius)),
+            Self::Box(b) => around(Vec3::ZERO, ext(b.half_extents)),
             Self::Capsule(c) => {
-                let a = world(tf, c.a);
-                let b = world(tf, c.b);
+                let a = q.rotate(c.a);
+                let b = q.rotate(c.b);
                 let r = Vec3::splat(c.radius);
                 Aabb3::new(a.min(b) - r, a.max(b) + r)
             }
             Self::Cylinder(c) => {
-                let y = tf.q.rotate(Vec3::Y).abs();
+                let [x, y, z] = [Vec3::X, Vec3::Y, Vec3::Z].map(|v| q.rotate(v).abs());
                 let e =
-                    |a: f32, b: f32, d: f32| c.half_height * a + c.radius * sqrt_f32(b * b + d * d);
+                    |a: f32, b: f32, d: f32| c.half_height * b + c.radius * sqrt_f32(a * a + d * d);
                 around(
-                    tf.p,
-                    Vec3::new(e(y.x, y.y, y.z), e(y.y, y.x, y.z), e(y.z, y.x, y.y)),
+                    Vec3::ZERO,
+                    Vec3::new(e(x.x, y.x, z.x), e(x.y, y.y, z.y), e(x.z, y.z, z.z)),
                 )
             }
             Self::ConvexHull(h) => {
                 let mut bounds = Aabb3::EMPTY;
                 for &v in h.vertices() {
-                    bounds = bounds.union(around(world(tf, v), Vec3::splat(h.radius())))
+                    bounds = bounds.union(around(q.rotate(v), Vec3::splat(h.radius())))
                 }
                 bounds
             }
             Self::TriMesh(m) => {
                 let b = m.bvh().root_bounds();
-                around(world(tf, b.center()), ext((b.max - b.min) * 0.5))
+                around(q.rotate(b.center()), ext((b.max - b.min) * 0.5))
             }
+        };
+        // Rotating an individual vertex rounds differently from summing rotated
+        // basis vectors. Budget the two cross products and extent accumulation
+        // at the shape's scale, including axes with near-total cancellation.
+        if q.x != 0.0 || q.y != 0.0 || q.z != 0.0 {
+            let e = bounds.min.abs().max(bounds.max.abs());
+            let pad = Vec3::splat(12.0 * f32::EPSILON * max_f32(e.x, max_f32(e.y, e.z)));
+            bounds.min -= pad;
+            bounds.max += pad;
         }
+        Aabb3::from_f64_offset(bounds, wide(tf.p))
     }
     /// Integrates uniform density over the solid core. Meshes and invalid densities return zero.
     pub fn compute_mass_properties(&self, density: f32) -> MassProperties3d {

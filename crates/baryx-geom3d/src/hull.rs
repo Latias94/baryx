@@ -1,6 +1,7 @@
 //! Incremental convex hull cooking, closed half-edge topology and SIMD support queries.
 use crate::{
     Box3d, HullDispatchTier, MIN_SHAPE_THICKNESS_3D, MassProperties3d, classify_hull_tier,
+    precision::{Vector64, wide},
 };
 use PhysicsError::{CapacityExceeded, DegenerateShape, NonFinite};
 use alloc::{collections::BTreeMap, vec, vec::Vec};
@@ -133,11 +134,15 @@ impl ConvexHull3d {
                 return Err(DegenerateShape);
             }
             let origin = vertices[poly[0]];
-            let mut area = Vec3::ZERO;
+            let mut area = wide(Vec3::ZERO);
             for (i, &a) in poly.iter().enumerate() {
                 let j = (i + 1) % n;
                 let b = poly[j];
-                area += (vertices[a] - origin).cross(vertices[b] - origin);
+                area = area.add(
+                    wide(vertices[a])
+                        .sub(wide(origin))
+                        .cross(wide(vertices[b]).sub(wide(origin))),
+                );
                 if directed.insert((a, b), half_edges.len()).is_some() {
                     return Err(DegenerateShape);
                 }
@@ -148,13 +153,15 @@ impl ConvexHull3d {
                     face: face as u16,
                 });
             }
-            let normal = area.normalize_or_zero().flush_subnormal();
+            let inv_area = 1.0 / crate::precision::sqrt(area.norm2());
+            let normal = area.scale(inv_area).narrow();
             if normal == Vec3::ZERO || !normal.is_finite() {
                 return Err(DegenerateShape);
             }
             let mut width = 0.0;
             for &p in &vertices {
-                let d = normal.dot(origin - p);
+                // Test against the unrounded plane, including its defining vertices.
+                let d = (area.dot(wide(origin).sub(wide(p))) * inv_area) as f32;
                 if d < -2.0e-5 {
                     return Err(DegenerateShape);
                 }
@@ -697,6 +704,9 @@ mod cloud_tests {
                 ..t
             };
             let m = collide_shapes_3d(&a, t, &a, b, 0.01, SimdMode::Auto);
+            for mode in [SimdMode::Scalar4, SimdMode::Wide4] {
+                assert_eq!(collide_shapes_3d(&a, t, &a, b, 0.01, mode), m);
+            }
             if y > 2.0 {
                 assert_eq!(m.point_count, 0)
             } else {

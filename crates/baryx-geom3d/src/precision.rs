@@ -1,0 +1,67 @@
+//! Double-precision intermediates for cancellation-sensitive geometric predicates.
+use baryx_foundation::math::{DVec3, Vec3, sqrt_f32};
+
+pub(crate) fn wide(v: Vec3) -> DVec3 {
+    DVec3::new(v.x as f64, v.y as f64, v.z as f64)
+}
+
+pub(crate) trait Vector64: Sized {
+    fn sub(self, rhs: Self) -> Self;
+    fn add(self, rhs: Self) -> Self;
+    fn scale(self, k: f64) -> Self;
+    fn dot(self, rhs: Self) -> f64;
+    fn cross(self, rhs: Self) -> Self;
+    fn norm2(self) -> f64;
+    fn narrow(self) -> Vec3;
+    fn unit(self) -> Vec3;
+}
+impl Vector64 for DVec3 {
+    fn sub(self, v: Self) -> Self {
+        Self::new(self.x - v.x, self.y - v.y, self.z - v.z)
+    }
+    fn add(self, v: Self) -> Self {
+        Self::new(self.x + v.x, self.y + v.y, self.z + v.z)
+    }
+    fn scale(self, k: f64) -> Self {
+        Self::new(self.x * k, self.y * k, self.z * k)
+    }
+    fn dot(self, v: Self) -> f64 {
+        self.x * v.x + self.y * v.y + self.z * v.z
+    }
+    fn cross(self, v: Self) -> Self {
+        Self::new(
+            self.y * v.z - self.z * v.y,
+            self.z * v.x - self.x * v.z,
+            self.x * v.y - self.y * v.x,
+        )
+    }
+    fn norm2(self) -> f64 {
+        self.dot(self)
+    }
+    fn narrow(self) -> Vec3 {
+        self.sub_to_f32(Self::ZERO).flush_subnormal()
+    }
+    fn unit(self) -> Vec3 {
+        let len = sqrt(self.norm2());
+        if len > 0.0 {
+            self.scale(1.0 / len).narrow()
+        } else {
+            Vec3::ZERO
+        }
+    }
+}
+
+// Scale by an even power of two to keep the Route-A seed in [1, 4), even
+// for squared areas outside the f32 range. Two Newton steps recover f64 precision.
+pub(crate) fn sqrt(x: f64) -> f64 {
+    if x == 0.0 || !x.is_finite() {
+        return x;
+    }
+    let exp = ((x.to_bits() >> 52) as i32 - 1023) >> 1;
+    let scale = f64::from_bits(((exp + 1023) as u64) << 52);
+    let mut y = scale * sqrt_f32((x / scale / scale) as f32) as f64;
+    for _ in 0..2 {
+        y = (y + x / y) * 0.5;
+    }
+    y
+}

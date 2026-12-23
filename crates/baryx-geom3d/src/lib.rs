@@ -8,6 +8,7 @@ extern crate alloc;
 pub mod gjk;
 pub mod hull;
 pub mod manifold;
+mod precision;
 pub mod query;
 pub mod shape;
 pub mod trimesh;
@@ -28,6 +29,13 @@ fn valid_tf(t: Transform3) -> bool {
     t.p.is_finite()
         && q.is_finite()
         && abs_f32(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w - 1.0) < 0.001
+}
+// Preserve orientations and express both translations relative to the first body.
+fn relative_pair(a: Transform3, b: Transform3) -> (Transform3, Transform3) {
+    (
+        Transform3 { p: Vec3::ZERO, ..a },
+        Transform3 { p: b.p - a.p, ..b },
+    )
 }
 fn world(t: Transform3, v: Vec3) -> Vec3 {
     t.p + t.q.rotate(v)

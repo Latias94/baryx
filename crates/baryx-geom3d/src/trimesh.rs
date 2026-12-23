@@ -1,4 +1,5 @@
 //! Indexed triangle surfaces with baked active edges and a local-space BVH4.
+use crate::precision::{Vector64, wide};
 use alloc::{vec, vec::Vec};
 use baryx_foundation::{
     bvh::{Bvh4Leaf3d, Bvh4Tree3d, CHILD_INDEX_MASK, CollisionFilter},
@@ -36,7 +37,15 @@ impl TriMesh3d {
         let mut edges = Vec::new();
         indices.retain(|&ids| {
             let [a, b, c] = ids.map(|i| vertices[i as usize]);
-            let normal = (b - a).cross(c - a).normalize_or_zero().flush_subnormal();
+            // Canonical cyclic order makes the arithmetic independent of the first index.
+            let mut cyclic = ids;
+            if ids[1] < ids[0] && ids[1] <= ids[2] {
+                cyclic.rotate_left(1);
+            } else if ids[2] < ids[0] && ids[2] < ids[1] {
+                cyclic.rotate_left(2);
+            }
+            let [x, y, z] = cyclic.map(|id| wide(vertices[id as usize]));
+            let normal = y.sub(x).cross(z.sub(x)).unit();
             if normal == Vec3::ZERO {
                 return false;
             }
@@ -79,10 +88,13 @@ impl TriMesh3d {
                     }
                     nearest = cos;
                     let concave = normals[i].cross(normals[j]).dot(dir) < 0.0;
-                    edge_angles[i][e] = if cos >= 0.996 || (concave && cos > -0.999848) {
-                        -((acos(cos) * (126.0 / core::f32::consts::PI)) as i8 + 1)
-                    } else {
+                    edge_angles[i][e] = if cos >= 0.996 {
+                        -1 // Smooth on both sides.
+                    } else if cos <= -0.999848 {
                         0
+                    } else {
+                        let angle = (acos(cos) * (126.0 / core::f32::consts::PI)) as i8 + 1;
+                        if concave { -angle } else { angle }
                     };
                 }
             }
@@ -107,7 +119,8 @@ impl TriMesh3d {
     pub fn normals(&self) -> &[Vec3] {
         &self.normals
     }
-    /// Per-edge codes for 01, 12, 20. Zero is active, negative values encode inactive folds.
+    /// Per-edge codes for 01, 12, 20. Zero denotes an open or reversed edge,
+    /// -1 a smooth seam, and larger magnitudes encode convex (+) or concave (-) front folds.
     pub fn edge_angles(&self) -> &[[i8; 3]] {
         &self.edge_angles
     }
@@ -115,40 +128,41 @@ impl TriMesh3d {
     pub fn bvh(&self) -> &Bvh4Tree3d {
         &self.bvh
     }
-    /// Whether this edge may contribute a distinct collision normal. Invalid indices return false.
+    /// Whether the front side of this edge may contribute a distinct collision normal. Invalid indices return false.
     pub fn is_edge_active(&self, tri_idx: usize, edge_idx: usize) -> bool {
         self.edge_angles
             .get(tri_idx)
             .and_then(|row| row.get(edge_idx))
-            == Some(&0)
+            .is_some_and(|&code| code >= 0)
     }
     pub(crate) fn triangle(&self, i: usize) -> [Vec3; 3] {
         self.indices[i].map(|id| self.vertices[id as usize])
     }
-    /// Returns whether `p` lies exclusively on inactive edge(s)/vertex of triangle `i`
-    /// (following Jolt's barycentric active-edge mask: a vertex with any active incident edge is active).
-    pub(crate) fn on_inactive_edge(&self, i: usize, p: Vec3) -> bool {
-        let active_mask = u8::from(self.is_edge_active(i, 0))
-            | (u8::from(self.is_edge_active(i, 1)) << 1)
-            | (u8::from(self.is_edge_active(i, 2)) << 2);
+    fn barycentric(&self, i: usize, p: Vec3) -> [f64; 3] {
+        let [a, b, c] = self.triangle(i).map(wide);
+        let n = wide(self.normals[i]);
+        let p = wide(p);
+        let area = b.sub(a).cross(c.sub(a)).dot(n);
+        [(b, c), (c, a), (a, b)].map(|(x, y)| y.sub(x).cross(p.sub(x)).dot(n) / area)
+    }
+    pub(crate) fn contains_projection(&self, i: usize, p: Vec3) -> bool {
+        self.barycentric(i, p).iter().all(|&w| w >= -1.0e-6)
+    }
+    // A vertex with any active incident edge remains active. Only folds reverse
+    // their classification on the back side, never boundaries or smooth seams.
+    pub(crate) fn on_inactive_edge(&self, i: usize, p: Vec3, backside: bool) -> bool {
+        let mut active_mask = 0;
+        for (edge, code) in self.edge_angles[i].into_iter().enumerate() {
+            if code != -1 && (if backside { code <= 0 } else { code >= 0 }) {
+                active_mask |= 1 << edge;
+            }
+        }
         if active_mask == 0b111 {
             return false;
         }
-        if active_mask == 0 {
-            return true;
-        }
-        let [v0, v1, v2] = self.triangle(i);
-        let tri_n = self.normals[i];
-        let area2 = (v1 - v0).cross(v2 - v0).dot(tri_n);
-        if area2 <= 1.0e-20 {
-            return false;
-        }
-        let inv_area2 = 1.0 / area2;
-        let u = (v2 - v1).cross(p - v1).dot(tri_n) * inv_area2;
-        let v = (v0 - v2).cross(p - v2).dot(tri_n) * inv_area2;
-        let w = (v1 - v0).cross(p - v0).dot(tri_n) * inv_area2;
-        const EPS: f32 = 1.0e-4;
-        const ONE_MINUS_EPS: f32 = 1.0 - EPS;
+        let [u, v, w] = self.barycentric(i, p);
+        const EPS: f64 = 1.0e-4;
+        const ONE_MINUS_EPS: f64 = 1.0 - EPS;
         let colliding_mask = if u > ONE_MINUS_EPS {
             0b101
         } else if v > ONE_MINUS_EPS {

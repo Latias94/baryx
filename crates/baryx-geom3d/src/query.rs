@@ -1,8 +1,13 @@
 //! Scale-invariant raycasts and local point predicates for built-in shapes.
-use crate::{ConvexHull3d, Shape3d, local, manifold::segment_point, unit_or, valid_tf};
+use crate::{
+    ConvexHull3d, Shape3d, local,
+    manifold::segment_point,
+    precision::{Vector64, sqrt, wide},
+    unit_or, valid_tf,
+};
 use baryx_foundation::{
     bvh::{CollisionFilter, Ray3d},
-    math::{Transform3, Vec3, abs_f32, max_f32, min_f32, sqrt_f32},
+    math::{DVec3, Transform3, Vec3, abs_f32, max_f32, min_f32, min_f64},
     simd::SimdMode,
 };
 
@@ -111,15 +116,21 @@ pub fn raycast_shape_3d(
     let scaled = Vec3::new(ray.dir.x / scale, ray.dir.y / scale, ray.dir.z / scale);
     let len = scaled.length();
     let dir = scaled * (1.0 / len);
-    let o = local(tf, ray.origin);
-    let d = tf.q.inv_rotate(dir);
-    let max_t = min_f32(ray.max_t * scale * len, f32::MAX);
+    // Preserve the original parameterization. Rounding a unit direction
+    // before projection can move a distant ray by more than the shape radius.
+    let inv_rotate = |v: DVec3| {
+        let q = wide(Vec3::new(-tf.q.x, -tf.q.y, -tf.q.z));
+        let t = q.cross(v).scale(2.0);
+        v.add(t.scale(tf.q.w as f64)).add(q.cross(t))
+    };
+    let o = inv_rotate(wide(ray.origin).sub(wide(tf.p)));
+    let d = inv_rotate(wide(ray.dir));
     let mut triangle_index = None;
-    let (distance, n) = if point_in_shape_3d(shape, tf, ray.origin) {
-        (0.0, -d)
+    let (t, n) = if point_in_shape_3d(shape, tf, ray.origin) {
+        (0.0, -tf.q.inv_rotate(dir))
     } else {
         match shape {
-            Shape3d::Sphere(s) => sphere(o - s.center, d, s.radius)?,
+            Shape3d::Sphere(s) => sphere(o.sub(wide(s.center)), d, s.radius)?,
             Shape3d::Box(b) => {
                 let h = b.half_extents;
                 slabs(
@@ -137,15 +148,15 @@ pub fn raycast_shape_3d(
             }
             Shape3d::Capsule(c) => capsule(o, d, c.a, c.b, c.radius)?,
             Shape3d::Cylinder(c) => {
-                let h = c.half_height;
+                let h = c.half_height as f64;
                 let r = c.radius;
-                let mut best = barrel(o, d, Vec3::Y, -h, h, r);
+                let mut best = barrel(o, d, wide(Vec3::Y), -h, h, r);
                 if d.y != 0.0 {
                     let sign = if d.y < 0.0 { 1.0 } else { -1.0 };
                     let t = (sign * h - o.y) / d.y;
-                    let p = o + d * t;
-                    if t >= 0.0 && p.x * p.x + p.z * p.z <= r * r {
-                        keep(&mut best, Some((t, Vec3::Y * sign)))
+                    let p = o.add(d.scale(t));
+                    if t >= 0.0 && p.x * p.x + p.z * p.z <= r as f64 * r as f64 {
+                        keep(&mut best, Some((t, Vec3::Y * sign as f32)))
                     }
                 }
                 best?
@@ -157,10 +168,11 @@ pub fn raycast_shape_3d(
                     // Offset face interiors, cylindrical edges and spherical vertex patches.
                     let mut best = None;
                     for (i, p) in h.planes().iter().enumerate() {
-                        let denom = p.normal.dot(d);
+                        let normal = wide(p.normal);
+                        let denom = normal.dot(d);
                         if denom < 0.0 {
-                            let t = (h.radius() - p.separation(o)) / denom;
-                            if t >= 0.0 && in_face(h, i, o + d * t) {
+                            let t = (h.radius() as f64 + p.offset as f64 - normal.dot(o)) / denom;
+                            if t >= 0.0 && in_face(h, i, o.add(d.scale(t)).narrow()) {
                                 keep(&mut best, Some((t, p.normal)))
                             }
                         }
@@ -172,6 +184,10 @@ pub fn raycast_shape_3d(
                 }
             }
             Shape3d::TriMesh(m) => {
+                // BVH traversal operates in normalized f32 distance units.
+                let o = local(tf, ray.origin);
+                let d = tf.q.inv_rotate(dir);
+                let max_t = min_f32(ray.max_t * scale * len, f32::MAX);
                 let hit = m.bvh().cast_ray(
                     Ray3d {
                         origin: o,
@@ -199,22 +215,24 @@ pub fn raycast_shape_3d(
                 )?;
                 triangle_index = Some(hit.leaf_id);
                 let n = m.normals()[hit.leaf_id as usize];
-                (hit.t, if n.dot(d) > 0.0 { -n } else { n })
+                (
+                    min_f32((hit.t / len) / scale, ray.max_t) as f64,
+                    if n.dot(d) > 0.0 { -n } else { n },
+                )
             }
         }
     };
-    if !distance.is_finite() || distance < 0.0 || distance > max_t {
+    if !t.is_finite() || t < 0.0 || t > ray.max_t as f64 {
         return None;
     }
-    let t = min_f32((distance / len) / scale, ray.max_t) + 0.0;
     Some(ShapeRayHit3d {
-        t,
+        t: t as f32 + 0.0,
         normal: unit_or(tf.q.rotate(n), -dir),
-        point: ray.origin + ray.dir * t,
+        point: wide(ray.origin).add(wide(ray.dir).scale(t)).narrow(),
         triangle_index,
     })
 }
-type Hit = Option<(f32, Vec3)>;
+type Hit = Option<(f64, Vec3)>;
 fn keep(best: &mut Hit, candidate: Hit) {
     if let Some((t, _)) = candidate
         && t >= 0.0
@@ -223,13 +241,13 @@ fn keep(best: &mut Hit, candidate: Hit) {
         *best = candidate
     }
 }
-fn slabs(o: Vec3, d: Vec3, planes: impl IntoIterator<Item = (Vec3, f32)>) -> Hit {
+fn slabs(o: DVec3, d: DVec3, planes: impl IntoIterator<Item = (Vec3, f32)>) -> Hit {
     let mut near = 0.0;
-    let mut far = f32::MAX;
-    let mut normal = -d;
+    let mut far = f64::MAX;
+    let mut normal = -d.unit();
     for (n, offset) in planes {
-        let speed = n.dot(d);
-        let gap = offset - n.dot(o);
+        let speed = wide(n).dot(d);
+        let gap = offset as f64 - wide(n).dot(o);
         if speed < 0.0 {
             let t = gap / speed;
             if t > near {
@@ -237,7 +255,7 @@ fn slabs(o: Vec3, d: Vec3, planes: impl IntoIterator<Item = (Vec3, f32)>) -> Hit
                 normal = n
             }
         } else if speed > 0.0 {
-            far = min_f32(far, gap / speed)
+            far = min_f64(far, gap / speed)
         } else if gap < 0.0 {
             return None;
         }
@@ -248,40 +266,34 @@ fn slabs(o: Vec3, d: Vec3, planes: impl IntoIterator<Item = (Vec3, f32)>) -> Hit
     Some((near, normal))
 }
 // Project first to avoid subtracting the two large squared lengths in the discriminant.
-fn sphere(o: Vec3, d: Vec3, r: f32) -> Hit {
-    let speed2 = d.length_squared();
+fn sphere(o: DVec3, d: DVec3, r: f32) -> Hit {
+    let speed2 = d.norm2();
     if speed2 == 0.0 {
         return None;
     }
     let t = -o.dot(d) / speed2;
-    let perp = o + d * t;
-    let chord2 = r * r - perp.length_squared();
+    let perp = o.add(d.scale(t));
+    let chord2 = r as f64 * r as f64 - perp.norm2();
     if chord2 < 0.0 {
         return None;
     }
-    let dt = sqrt_f32(chord2 / speed2);
-    (t >= dt).then_some((t - dt, unit_or(perp - d * dt, -d)))
+    let dt = sqrt(chord2 / speed2);
+    (t >= dt).then(|| (t - dt, perp.sub(d.scale(dt)).unit()))
 }
-fn barrel(o: Vec3, d: Vec3, axis: Vec3, lo: f32, hi: f32, r: f32) -> Hit {
-    let (t, n) = sphere(o - axis * o.dot(axis), d - axis * d.dot(axis), r)?;
-    let height = axis.dot(o + d * t);
+fn barrel(o: DVec3, d: DVec3, axis: DVec3, lo: f64, hi: f64, r: f32) -> Hit {
+    // An unnormalized axis keeps the capsule end tests in squared-length units.
+    let radial = |v: DVec3| v.sub(axis.scale(v.dot(axis) / axis.norm2()));
+    let (t, n) = sphere(radial(o), radial(d), r)?;
+    let height = axis.dot(o.add(d.scale(t)));
     (height >= lo && height <= hi).then_some((t, n))
 }
-fn capsule(o: Vec3, d: Vec3, a: Vec3, b: Vec3, r: f32) -> Hit {
-    let mut best = sphere(o - a, d, r);
-    keep(&mut best, sphere(o - b, d, r));
+fn capsule(o: DVec3, d: DVec3, a: Vec3, b: Vec3, r: f32) -> Hit {
+    let [a, b] = [a, b].map(wide);
+    let mut best = sphere(o.sub(a), d, r);
+    keep(&mut best, sphere(o.sub(b), d, r));
     if a != b {
-        keep(
-            &mut best,
-            barrel(
-                o - a,
-                d,
-                (b - a).normalize_or_zero(),
-                0.0,
-                (b - a).length(),
-                r,
-            ),
-        )
+        let axis = b.sub(a);
+        keep(&mut best, barrel(o.sub(a), d, axis, 0.0, axis.norm2(), r));
     }
     best
 }

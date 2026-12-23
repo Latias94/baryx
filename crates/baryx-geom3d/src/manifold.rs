@@ -3,12 +3,14 @@ use crate::{
     Box3d, ConvexHull3d, ConvexSupport3d, HullDispatchTier, Shape3d, TriMesh3d,
     gjk::{collide_convex_gjk_epa, convex},
     hull::{BOX_FACES, box_vertex},
-    local, perpendicular, unit_or, valid_tf, world,
+    local, perpendicular,
+    precision::{Vector64, wide},
+    unit_or, valid_tf, world,
 };
 use alloc::vec::Vec;
 use baryx_foundation::{
     bvh::CollisionFilter,
-    math::{Aabb3, Transform3, Vec3, abs_f32, clamp_f32, max_f32, min_f32},
+    math::{Aabb3, DVec3, Transform3, Vec3, abs_f32, clamp_f64, max_f32, min_f32},
     simd::{Simd, SimdDispatch, SimdLevel, SimdMode, dispatch_simd},
 };
 
@@ -94,6 +96,12 @@ impl Manifold3d {
         for p in self.points_mut() {
             core::mem::swap(&mut p.local_anchor_a, &mut p.local_anchor_b);
             p.feature_id.0 ^= 1 << 31
+        }
+        self
+    }
+    pub(crate) fn translated(mut self, origin: Vec3) -> Self {
+        for point in self.points_mut() {
+            point.point += origin;
         }
         self
     }
@@ -191,37 +199,43 @@ fn area(q: &[ManifoldPoint3d; 4], n: Vec3) -> f32 {
 }
 
 pub(crate) fn segment_point(a: Vec3, b: Vec3, p: Vec3) -> Vec3 {
-    let u = b - a;
-    let d = u.length_squared();
-    if d <= 1.0e-20 {
-        a
+    project(wide(p), wide(a), wide(b).sub(wide(a))).narrow()
+}
+fn project(x: DVec3, origin: DVec3, dir: DVec3) -> DVec3 {
+    let d = dir.norm2();
+    if d == 0.0 {
+        origin
     } else {
-        a + u * clamp_f32((p - a).dot(u) / d, 0.0, 1.0)
+        origin.add(dir.scale(clamp_f64(x.sub(origin).dot(dir) / d, 0.0, 1.0)))
     }
 }
-fn closest_segments([a, b]: [Vec3; 2], [c, d]: [Vec3; 2]) -> (Vec3, Vec3) {
-    let u = b - a;
-    let v = d - c;
+fn closest_segments(a: [Vec3; 2], b: [Vec3; 2]) -> (Vec3, Vec3) {
+    let [p, q] = a.map(wide);
+    let [r, s] = b.map(wide);
+    let u = q.sub(p);
+    let v = s.sub(r);
     let n = u.cross(v);
-    let det = n.length_squared();
-    if det > 1.0e-12 * u.length_squared() * v.length_squared() {
-        let s = (c - a).cross(v).dot(n) / det;
-        let t = (c - a).cross(u).dot(n) / det;
-        if (0.0..=1.0).contains(&s) && (0.0..=1.0).contains(&t) {
-            return (a + u * s, c + v * t);
+    let det = n.norm2();
+    // Tiny crossing angles can still produce a well-defined interior minimum.
+    if det > 0.0 {
+        let delta = r.sub(p);
+        let x = delta.cross(v).dot(n) / det;
+        let y = delta.cross(u).dot(n) / det;
+        if (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y) {
+            return (p.add(u.scale(x)).narrow(), r.add(v.scale(y)).narrow());
         }
     }
-    let mut best = (a, segment_point(c, d, a));
+    let mut best = (p, project(p, r, v));
     for (x, y) in [
-        (b, segment_point(c, d, b)),
-        (segment_point(a, b, c), c),
-        (segment_point(a, b, d), d),
+        (q, project(q, r, v)),
+        (project(r, p, u), r),
+        (project(s, p, u), s),
     ] {
-        if (x - y).length_squared() < (best.0 - best.1).length_squared() {
-            best = (x, y)
+        if x.sub(y).norm2() < best.0.sub(best.1).norm2() {
+            best = (x, y);
         }
     }
-    best
+    (best.0.narrow(), best.1.narrow())
 }
 #[derive(Clone, Copy)]
 struct Sweep {
@@ -266,7 +280,9 @@ fn sweeps(a: Sweep, b: Sweep, limit: f32) -> Manifold3d {
         let w = axis.dot(s - p);
         let lo = max_f32(0.0, min_f32(t, w));
         let hi = min_f32(u.length(), max_f32(t, w));
-        if hi > lo + 1.0e-6 {
+        // Bound the transverse drift over the actual shared interval.
+        let drift = (hi - lo) * axis.cross(v).length();
+        if hi > lo + 1.0e-6 && drift <= 0.01 * (a.r + b.r) * abs_f32(axis.dot(v)) {
             for (i, h) in [lo, hi].into_iter().enumerate() {
                 let z = p + axis * h;
                 m.add(
@@ -1033,6 +1049,9 @@ pub fn collide_shapes_3d(
     if a.is_concave() {
         return collide_shapes_3d(b, tb, a, ta, limit, mode).flip();
     }
+    // Keep all witness arithmetic and patch reduction relative to A.
+    let origin = ta.p;
+    let (ta, tb) = crate::relative_pair(ta, tb);
     let m = match (
         Sweep::new(a, ta),
         Sweep::new(b, tb),
@@ -1044,8 +1063,8 @@ pub fn collide_shapes_3d(
         (Some(x), _, _, Some(y)) => poly_sweep(y, x, limit).flip(),
         (_, _, Some(x), Some(y)) => polys(x, y, limit),
         _ => {
-            if let (Some(x), Some(y)) = (convex(a), convex(b)) {
-                collide_convex_gjk_epa(x, ta, y, tb, limit)
+            if let (Some(x), Some(y)) = (convex(a, mode), convex(b, mode)) {
+                collide_convex_gjk_epa(&x, ta, &y, tb, limit)
             } else {
                 Manifold3d::default()
             }
@@ -1054,7 +1073,7 @@ pub fn collide_shapes_3d(
     if m.point_count == 0 {
         Manifold3d::default()
     } else {
-        m
+        m.translated(origin)
     }
 }
 /// Replaces the output with up to eight clustered patches, oriented from shape A toward mesh B.
@@ -1095,7 +1114,11 @@ fn visit_mesh(
     {
         return;
     }
-    let Some(support) = convex(a) else { return };
+    let Some(support) = convex(a, mode) else {
+        return;
+    };
+    let origin = ta.p;
+    let (ta, tb) = crate::relative_pair(ta, tb);
     let relative = Transform3 {
         p: local(tb, ta.p),
         q: tb.q.conjugate() * ta.q,
@@ -1122,35 +1145,34 @@ fn visit_mesh(
             } else if let Some(poly) = Poly::new(a, ta, mode) {
                 polys(poly, tri, limit)
             } else {
-                collide_convex_gjk_epa(support, ta, &v, tb, limit)
+                collide_convex_gjk_epa(&support, ta, &v, tb, limit)
             };
             if m.point_count == 0 {
                 return;
             }
             let mut n = tb.q.rotate(normal);
+            // The patch points from the shape to the mesh, opposite the
+            // triangle-to-shape direction used for sidedness.
+            let backside = n.dot(-m.normal) < 0.0;
             if n.dot(m.normal) < 0.0 {
                 n = -n
             }
             if n.dot(m.normal) <= 0.999848
                 && m.points()
                     .iter()
-                    .any(|p| mesh.on_inactive_edge(i, p.local_anchor_b))
+                    .any(|p| mesh.on_inactive_edge(i, p.local_anchor_b, backside))
             {
                 // On an internal seam the face, not the diagonal, supplies the separating
                 // direction. Recompute the gap as well as the normal for rounded contacts.
                 let mut fixed = Manifold3d::with_normal(n);
                 let extreme = world(ta, support.support(ta.q.inv_rotate(n))) + n * support.radius();
-                for p in m.points() {
-                    let y = world(tb, p.local_anchor_b);
-                    let (x, y) = if m.normal.dot(n) > 0.999999 {
-                        (world(ta, p.local_anchor_a), y)
-                    } else {
-                        // Project the true support onto the neighboring plane. This also
-                        // welds duplicated sphere contacts as the center crosses a seam.
-                        (extreme, extreme - n * (extreme - y).dot(n))
-                    };
-                    fixed.add(ta, tb, x, y, p.feature_id, limit)
+                let plane_point = world(tb, v[0]);
+                let projected = extreme - n * (extreme - plane_point).dot(n);
+                // A projection across the seam belongs to the neighboring triangle.
+                if !mesh.contains_projection(i, local(tb, projected)) {
+                    return;
                 }
+                fixed.add(ta, tb, extreme, projected, m.points[0].feature_id, limit);
                 m = fixed;
             }
             if m.point_count == 0 {
@@ -1193,7 +1215,7 @@ fn visit_mesh(
         },
     );
     for &m in &patches[..len] {
-        visit(m)
+        visit(m.translated(origin))
     }
 }
 #[cfg(test)]

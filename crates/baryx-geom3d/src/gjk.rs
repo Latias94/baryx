@@ -1,10 +1,12 @@
 //! Support-mapped core distance and bounded expanding polytope contacts.
 use crate::{
     Box3d, Capsule3d, ConvexHull3d, CustomConvexShape3d, Cylinder3d, FeatureId3d, Manifold3d,
-    Shape3d, Sphere3d, perpendicular, unit_or, valid_tf,
+    Shape3d, Sphere3d, perpendicular,
+    precision::{Vector64, wide},
+    unit_or, valid_tf,
 };
 use baryx_foundation::{
-    math::{Transform3, Vec3, max_f32, min_f32},
+    math::{DVec3, Transform3, Vec3, max_f32, max_f64, min_f32, min_f64},
     simd::SimdMode,
 };
 
@@ -76,7 +78,8 @@ impl ConvexSupport3d for Cylinder3d {
 }
 impl ConvexSupport3d for ConvexHull3d {
     fn support(&self, d: Vec3) -> Vec3 {
-        self.support_vertex_simd(d, SimdMode::Auto).1
+        // Standalone queries have no backend argument. Shape dispatch binds one below.
+        ShapeSupport::Hull(self, SimdMode::Auto).support(d)
     }
     fn radius(&self) -> f32 {
         self.radius()
@@ -90,15 +93,34 @@ impl ConvexSupport3d for &dyn CustomConvexShape3d {
         CustomConvexShape3d::radius(*self)
     }
 }
-pub(crate) fn convex(s: &Shape3d) -> Option<&dyn ConvexSupport3d> {
-    Some(match s {
+// Bind the caller's backend once, including all EPA and mesh support calls.
+pub(crate) enum ShapeSupport<'a> {
+    Primitive(&'a dyn ConvexSupport3d),
+    Hull(&'a ConvexHull3d, SimdMode),
+}
+impl ConvexSupport3d for ShapeSupport<'_> {
+    fn support(&self, d: Vec3) -> Vec3 {
+        match self {
+            Self::Primitive(p) => p.support(d),
+            Self::Hull(h, mode) => h.support_vertex_simd(d, *mode).1,
+        }
+    }
+    fn radius(&self) -> f32 {
+        match self {
+            Self::Primitive(p) => p.radius(),
+            Self::Hull(h, _) => h.radius(),
+        }
+    }
+}
+pub(crate) fn convex(s: &Shape3d, mode: SimdMode) -> Option<ShapeSupport<'_>> {
+    Some(ShapeSupport::Primitive(match s {
         Shape3d::Sphere(x) => x,
         Shape3d::Capsule(x) => x,
         Shape3d::Box(x) => x,
         Shape3d::Cylinder(x) => x,
-        Shape3d::ConvexHull(x) => x.as_ref(),
+        Shape3d::ConvexHull(x) => return Some(ShapeSupport::Hull(x, mode)),
         Shape3d::TriMesh(_) => return None,
-    })
+    }))
 }
 
 // The Minkowski difference and both witnesses share A's translated world frame.
@@ -133,14 +155,28 @@ impl Pair<'_> {
         };
         let mut closest = start;
         for _ in 0..40 {
-            let d2 = closest.p.length_squared();
-            if d2 <= 1.0e-12 || simplex.n == 4 {
+            let v = wide(closest.p);
+            let d2 = v.norm2();
+            let scale2 = simplex.v[..simplex.n]
+                .iter()
+                .map(|s| wide(s.p).norm2())
+                .fold(0.0, max_f64);
+            let tol2 = (32.0 * f64::EPSILON) * (32.0 * f64::EPSILON) * scale2;
+            if d2 <= tol2 || simplex.n == 4 {
+                closest.p = Vec3::ZERO;
                 break;
             }
             let next = self.sample(-closest.p)?;
-            if d2 - next.p.dot(closest.p) <= 1.0e-6 * d2
-                || simplex.v[..simplex.n].iter().any(|v| v.p == next.p)
-            {
+            // A repeated support only proves separation when the supporting
+            // plane has a positive minimum projection along the closest vector.
+            let lower = v.dot(wide(next.p));
+            if lower > tol2 && d2 - lower <= 1.0e-6 * d2 {
+                break;
+            }
+            if simplex.v[..simplex.n].iter().any(|s| s.p == next.p) {
+                if lower <= tol2 {
+                    closest.p = Vec3::ZERO;
+                }
                 break;
             }
             simplex.v[simplex.n] = next;
@@ -155,28 +191,45 @@ struct Simplex {
     v: [Vertex; 4],
     n: usize,
 }
-fn tetra_weights([a, b, c, d]: [Vec3; 4]) -> Option<[f32; 4]> {
-    let (u, v, w) = (b - a, c - a, d - a);
+fn tetra_weights(p: [Vec3; 4]) -> Option<[f64; 4]> {
+    let [a, b, c, d] = p.map(wide);
+    let (u, v, w) = (b.sub(a), c.sub(a), d.sub(a));
     let det = u.dot(v.cross(w));
-    // Near-coplanar support samples (common on a cylinder generator) do not
-    // define a reliable inside point for orienting an EPA tetrahedron.
-    let scale2 = max_f32(
-        u.length_squared(),
-        max_f32(v.length_squared(), w.length_squared()),
-    );
-    if det * det <= 1.0e-12 * scale2 * scale2 * scale2 {
+    // Normalize by the individual edge lengths. A long axis alone says
+    // nothing about coplanarity. Compute each signed sub-volume directly.
+    let eps = 32.0 * f64::EPSILON;
+    if det * det <= eps * eps * u.norm2() * v.norm2() * w.norm2() {
         return None;
     }
-    let x = (-a).dot(v.cross(w)) / det;
-    let y = u.dot((-a).cross(w)) / det;
-    let z = u.dot(v.cross(-a)) / det;
-    Some([1.0 - x - y - z, x, y, z])
+    let cd = c.cross(d);
+    let ab = a.cross(b);
+    Some([
+        b.dot(cd) / det,
+        -a.dot(cd) / det,
+        d.dot(ab) / det,
+        -c.dot(ab) / det,
+    ])
 }
 impl Simplex {
+    fn basis(&self) -> [Vec3; 3] {
+        let axis = if self.n > 1 {
+            unit_or(self.v[1].p - self.v[0].p, Vec3::X)
+        } else {
+            Vec3::X
+        };
+        let u = if self.n >= 3 {
+            unit_or(axis.cross(self.v[2].p - self.v[0].p), perpendicular(axis))
+        } else {
+            perpendicular(axis)
+        };
+        let w = unit_or(axis.cross(u), perpendicular(axis));
+        [axis, u, w]
+    }
     // Project onto each affine subspace. Nonnegative barycentrics select the Voronoi
     // region and give the same interpolation weights for both surface witnesses.
     fn reduce(&mut self) -> Vertex {
         let mut best = self.v[0];
+        let mut best_d2 = wide(best.p).norm2();
         let mut kept = *self;
         kept.n = 1;
         for mask in 1..(1 << self.n) {
@@ -188,41 +241,49 @@ impl Simplex {
                 }
             }
             let p = sub.v.map(|v| v.p);
-            let [a, b, c, _] = p;
-            let u = b - a;
-            let v = c - a;
-            let weights = match sub.n {
-                1 => [1.0, 0.0, 0.0, 0.0],
+            let [a, b, c, _] = p.map(wide);
+            let u = b.sub(a);
+            let v = c.sub(a);
+            let (p, weights) = match sub.n {
+                1 => (a, [1.0, 0.0, 0.0, 0.0]),
                 2 => {
-                    let t = -a.dot(u) / u.length_squared();
-                    [1.0 - t, t, 0.0, 0.0]
+                    let t = -a.dot(u) / u.norm2();
+                    // Project perpendicular to the line directly: summing nearly
+                    // cancelling endpoints can leave a spurious axial component.
+                    (
+                        u.cross(a.cross(u)).scale(1.0 / u.norm2()),
+                        [1.0 - t, t, 0.0, 0.0],
+                    )
                 }
                 3 => {
                     let n = u.cross(v);
-                    let d = n.length_squared();
+                    let d = n.norm2();
                     let x = v.cross(a).dot(n) / d;
                     let y = a.cross(u).dot(n) / d;
-                    [1.0 - x - y, x, y, 0.0]
+                    (n.scale(n.dot(a) / d), [1.0 - x - y, x, y, 0.0])
                 }
                 _ => {
                     let Some(w) = tetra_weights(p) else { continue };
-                    w
+                    (DVec3::ZERO, w)
                 }
             };
             if weights.iter().any(|&w| w < 0.0 || !w.is_finite()) {
                 continue;
             }
-            let mut q = Vertex::default();
-            for (s, w) in sub.v.iter().zip(weights) {
-                q.a += s.a * w;
-                q.b += s.b * w;
-                q.p += s.p * w
-            }
-            if sub.n == 4 {
-                q.p = Vec3::ZERO
-            }
-            if q.p.length_squared() < best.p.length_squared() {
-                best = q;
+            let interpolate = |field: fn(&Vertex) -> Vec3| {
+                sub.v
+                    .iter()
+                    .zip(weights)
+                    .take(sub.n)
+                    .fold(DVec3::ZERO, |sum, (s, w)| sum.add(wide(field(s)).scale(w)))
+            };
+            if p.norm2() < best_d2 {
+                best_d2 = p.norm2();
+                best = Vertex {
+                    p: p.narrow(),
+                    a: interpolate(|s| s.a).narrow(),
+                    b: interpolate(|s| s.b).narrow(),
+                };
                 kept = sub
             }
         }
@@ -241,10 +302,10 @@ pub fn closest_points(
     let len = v.p.length();
     let n = unit_or(-v.p, Vec3::X);
     if len <= a.radius() + b.radius() {
-        let p = ta.p + v.a + n * min_f32(len, a.radius());
+        let p = ta.p + (v.a + n * min_f32(len, a.radius()));
         Some((p, p))
     } else {
-        Some((ta.p + v.a + n * a.radius(), ta.p + v.b - n * b.radius()))
+        Some((ta.p + (v.a + n * a.radius()), ta.p + (v.b - n * b.radius())))
     }
 }
 /// Unsigned surface distance. Invalid support data yields infinity.
@@ -269,18 +330,18 @@ struct Face {
 impl Face {
     fn build(v: &[Vertex], mut ids: [usize; 3], inside: Vec3) -> Option<Self> {
         let [a, b, c] = ids.map(|i| v[i].p);
-        let mut n = (b - a).cross(c - a).normalize_or_zero();
+        let mut n = wide(b).sub(wide(a)).cross(wide(c).sub(wide(a))).unit();
         if n == Vec3::ZERO {
             return None;
         }
-        if n.dot(inside - a) > 0.0 {
+        if wide(n).dot(wide(inside).sub(wide(a))) > 0.0 {
             n = -n;
             ids.swap(0, 1)
         }
         Some(Self {
             ids,
             n,
-            d: n.dot(a),
+            d: wide(n).dot(wide(a)) as f32,
         })
     }
     fn witness(self, v: &[Vertex]) -> Vertex {
@@ -301,17 +362,7 @@ fn seed(pair: &Pair<'_>, s: Simplex) -> Option<[Vertex; 4]> {
     let mut candidates = [Vertex::default(); 16];
     candidates[..s.n].copy_from_slice(&s.v[..s.n]);
     let mut count = s.n;
-    let axis = if s.n > 1 {
-        unit_or(s.v[1].p - s.v[0].p, Vec3::X)
-    } else {
-        Vec3::X
-    };
-    let u = if s.n == 3 {
-        unit_or(axis.cross(s.v[2].p - s.v[0].p), perpendicular(axis))
-    } else {
-        perpendicular(axis)
-    };
-    let w = axis.cross(u);
+    let [axis, u, w] = s.basis();
     for dir in [
         u,
         -u,
@@ -331,15 +382,15 @@ fn seed(pair: &Pair<'_>, s: Simplex) -> Option<[Vertex; 4]> {
         count += 1;
     }
     let mut best = None;
-    let mut score = -1.0e-6;
+    let mut score = 0.0;
     for i in 0..count {
         for j in 0..i {
             for k in 0..j {
                 for l in 0..k {
                     let tet = [i, j, k, l].map(|x| candidates[x]);
                     if let Some(weights) = tetra_weights(tet.map(|x| x.p)) {
-                        let min = weights.into_iter().fold(1.0, min_f32);
-                        if min > score {
+                        let min = weights.into_iter().fold(1.0, min_f64);
+                        if min > score || (best.is_none() && min == 0.0) {
                             score = min;
                             best = Some(tet);
                             if min > 0.01 {
@@ -352,6 +403,53 @@ fn seed(pair: &Pair<'_>, s: Simplex) -> Option<[Vertex; 4]> {
         }
     }
     best
+}
+// For lower-dimensional cores or an ill-conditioned seed, bound penetration
+// by the shallowest sampled support plane. A simplex normal also covers
+// oblique planar cores, where the core depth should be exactly zero.
+fn support_depth(pair: &Pair<'_>, s: Simplex) -> Option<(Vec3, Vertex)> {
+    let [line, normal, side] = s.basis();
+    let mut best = None;
+    let mut depth = f32::INFINITY;
+    for axis in [
+        unit_or(pair.tb.p - pair.ta.p, Vec3::X),
+        normal,
+        side,
+        line,
+        Vec3::X,
+        Vec3::Y,
+        Vec3::Z,
+    ] {
+        for n in [axis, -axis] {
+            let v = pair.sample(n)?;
+            let d = n.dot(v.p);
+            if d < depth {
+                depth = d;
+                best = Some((n, v));
+            }
+        }
+    }
+    best
+}
+// Smooth, symmetric cores can exhaust the budget approximating a circle by
+// chords. Use a tighter support plane only if moving B to it actually brings
+// the witnesses into coincidence. The shifted query never recurses into EPA.
+fn refine_depth(pair: &Pair<'_>, s: Simplex, lower: f32, upper: f32) -> Option<(Vec3, Vertex)> {
+    let (n, sample) = support_depth(pair, s)?;
+    let depth = n.dot(sample.p);
+    if !(lower..=upper).contains(&depth) {
+        return None;
+    }
+    let shift = n * depth;
+    let (ta, mut tb) = crate::relative_pair(pair.ta, pair.tb);
+    tb.p += shift;
+    let (_, mut contact) = Pair { ta, tb, ..*pair }.gjk()?;
+    if contact.p != Vec3::ZERO {
+        return None;
+    }
+    contact.b -= shift;
+    contact.p = shift;
+    Some((n, contact))
 }
 fn epa(pair: &Pair<'_>, s: Simplex) -> Option<(Vec3, Vertex)> {
     let initial = seed(pair, s)?;
@@ -366,6 +464,7 @@ fn epa(pair: &Pair<'_>, s: Simplex) -> Option<(Vec3, Vertex)> {
     {
         faces[i] = Face::build(&v, ids, inside)?
     }
+    let mut upper = f32::INFINITY;
     for i in 4..=MAX_POINTS {
         let mut face = *faces[..count].first()?;
         for &f in &faces[..count] {
@@ -375,9 +474,12 @@ fn epa(pair: &Pair<'_>, s: Simplex) -> Option<(Vec3, Vertex)> {
         }
         let next = pair.sample(face.n)?;
         let result = || Some((face.n, face.witness(&v)));
-        if i == MAX_POINTS
-            || next.p.dot(face.n) - face.d <= 1.0e-6 * max_f32(1.0, face.d)
-            || v[..i].iter().any(|x| x.p == next.p)
+        let height = next.p.dot(face.n);
+        upper = min_f32(upper, height);
+        if i == MAX_POINTS {
+            return refine_depth(pair, s, face.d, upper).or_else(result);
+        }
+        if height - face.d <= 1.0e-6 * max_f32(1.0, face.d) || v[..i].iter().any(|x| x.p == next.p)
         {
             return result();
         }
@@ -436,26 +538,63 @@ pub fn collide_convex_gjk_epa(
     let Some((simplex, closest)) = pair.gjk() else {
         return m;
     };
-    let (n, v) = if closest.p.length_squared() > 1.0e-12 {
+    let (n, v) = if closest.p != Vec3::ZERO {
         (unit_or(-closest.p, Vec3::X), closest)
     } else {
-        epa(&pair, simplex).unwrap_or((unit_or(tb.p - ta.p, Vec3::X), closest))
+        let Some(hit) = epa(&pair, simplex).or_else(|| support_depth(&pair, simplex)) else {
+            return m;
+        };
+        hit
     };
-    m.normal = n;
+    m.normal = n.flush_subnormal();
+    let (a_tf, b_tf) = crate::relative_pair(ta, tb);
     m.add(
-        ta,
-        tb,
-        ta.p + v.a + n * a.radius(),
-        ta.p + v.b - n * b.radius(),
+        a_tf,
+        b_tf,
+        v.a + n * a.radius(),
+        v.b - n * b.radius(),
         FeatureId3d::new(8, 0, 0, false),
         speculative_distance,
     );
-    m
+    m.translated(ta.p)
 }
 #[cfg(test)]
 mod tests {
     use super::*;
     use baryx_foundation::math::{Aabb3, abs_f32};
+    #[test]
+    fn hull_adapter_keeps_requested_backend() {
+        let hull = alloc::sync::Arc::new(ConvexHull3d::from_box(Vec3::splat(1.0)).unwrap());
+        let shape = Shape3d::ConvexHull(hull.clone());
+        for mode in [SimdMode::Scalar4, SimdMode::Wide4, SimdMode::Auto] {
+            let adapter = convex(&shape, mode).unwrap();
+            assert!(matches!(adapter,ShapeSupport::Hull(_,selected) if selected==mode));
+            for d in [Vec3::Y, Vec3::new(-0.1, 0.7, 0.4)] {
+                assert_eq!(adapter.support(d), hull.support_vertex_simd(d, mode).1);
+            }
+        }
+    }
+    #[test]
+    fn slender_core_seeds_epa_with_an_interior_tetrahedron() {
+        let c = Cylinder3d::try_new(1000.0, 0.1).unwrap();
+        let t = Transform3::default();
+        let pair = Pair {
+            a: &c,
+            b: &c,
+            ta: t,
+            tb: t,
+        };
+        let (simplex, _) = pair.gjk().unwrap();
+        let tet = seed(&pair, simplex).unwrap();
+        assert!(
+            tetra_weights(tet.map(|v| v.p))
+                .unwrap()
+                .iter()
+                .all(|&w| w > 0.0)
+        );
+        let (n, v) = support_depth(&pair, simplex).unwrap();
+        assert!((v.p.dot(n) - 0.2).abs() < 1.0e-6);
+    }
     #[test]
     fn cylinder_face_barrel_and_separated_witnesses() {
         let c = Cylinder3d::try_new(1.0, 1.0).unwrap();
