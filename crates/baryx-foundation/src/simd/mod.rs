@@ -1,0 +1,413 @@
+//! Zero-dependency deterministic 5-backend SIMD layer (`Scalar4`, `Sse2`, `Avx2`, `Neon`, `Wasm128`).
+//!
+//! Adopts `fearless_simd`'s capability-token and whole-stage `dispatch_simd` pattern while
+//! guaranteeing bit-exact `Avx2 (W8) == Sse2 (W4) == Neon (W4) == Wasm128 (W4) == Scalar4`
+//! semantics: zero FMA, exact IEEE `div`/`sqrt`, canonical `min`/`max`/`abs`/`neg`, software
+//! subnormal flush at `1e-20`, 7-bit mantissa index embedding, and magic-constant RNE rounding.
+
+#[cfg(target_arch = "aarch64")]
+mod neon;
+mod scalar;
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+mod wasm;
+#[cfg(target_arch = "x86_64")]
+mod x86;
+
+#[cfg(test)]
+mod tests;
+
+#[cfg(target_arch = "aarch64")]
+pub use neon::NeonToken;
+pub use scalar::{F32x4Scalar, Mask4Scalar, Scalar4Token, U32x4Scalar};
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+pub use wasm::Wasm128Token;
+#[cfg(target_arch = "x86_64")]
+pub use x86::{Avx2Token, Sse2Token};
+
+use core::fmt::Debug;
+
+/// Maximum SIMD lane width supported across all targets (`Avx2` = 8 lanes).
+pub const MAX_SIMD_LANES: usize = 8;
+
+/// IEEE-754 magic constant (`1.5 * 2^23 = 12582912.0`) for branchless RNE rounding on `[-2^22+1, 2^22-1]`.
+pub(crate) const RNE_MAGIC_F32: f32 = 12_582_912.0;
+/// Bit representation of [`RNE_MAGIC_F32`] (`0x4B40_0000`).
+pub(crate) const RNE_MAGIC_BITS: u32 = 0x4B40_0000;
+
+/// Selectable SIMD execution mode for callers and in-process differential verification.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum SimdMode {
+    /// Selects the fastest bit-exact backend available on the current CPU.
+    Auto,
+    /// Forces 4-wide native SIMD (`Sse2` / `Neon` / `Wasm128`) or `Scalar4`.
+    Wide4,
+    /// Forces portable 4-lane scalar execution (Miri and oracle baseline).
+    Scalar4,
+}
+
+/// Concrete hardware SIMD backend tier.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum SimdLevel {
+    /// Portable 4-lane scalar backend (all targets, Miri-clean).
+    Scalar4,
+    /// 4-lane `x86_64` SSE2 backend.
+    #[cfg(target_arch = "x86_64")]
+    Sse2,
+    /// 8-lane `x86_64` AVX2 backend (strictly no `+fma`).
+    #[cfg(target_arch = "x86_64")]
+    Avx2,
+    /// 4-lane `aarch64` NEON backend.
+    #[cfg(target_arch = "aarch64")]
+    Neon,
+    /// 4-lane `wasm32` SIMD128 backend.
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    Wasm128,
+}
+
+impl SimdLevel {
+    /// Detects the fastest available bit-exact backend for the current CPU and target.
+    #[inline]
+    pub fn detect() -> Self {
+        Self::resolve(SimdMode::Auto)
+    }
+
+    /// Resolves a requested [`SimdMode`] onto an available backend for this machine.
+    #[inline]
+    pub fn resolve(mode: SimdMode) -> Self {
+        match mode {
+            SimdMode::Scalar4 => Self::Scalar4,
+            SimdMode::Wide4 => {
+                #[cfg(all(target_arch = "x86_64", not(miri)))]
+                {
+                    Self::Sse2
+                }
+                #[cfg(all(target_arch = "aarch64", not(miri)))]
+                {
+                    Self::Neon
+                }
+                #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+                {
+                    Self::Wasm128
+                }
+                #[cfg(not(any(
+                    all(target_arch = "x86_64", not(miri)),
+                    all(target_arch = "aarch64", not(miri)),
+                    all(target_arch = "wasm32", target_feature = "simd128", not(miri))
+                )))]
+                {
+                    Self::Scalar4
+                }
+            }
+            SimdMode::Auto => {
+                #[cfg(all(target_arch = "x86_64", not(miri)))]
+                {
+                    if Avx2Token::try_new().is_some() {
+                        Self::Avx2
+                    } else {
+                        Self::Sse2
+                    }
+                }
+                #[cfg(all(target_arch = "aarch64", not(miri)))]
+                {
+                    Self::Neon
+                }
+                #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+                {
+                    Self::Wasm128
+                }
+                #[cfg(not(any(
+                    all(target_arch = "x86_64", not(miri)),
+                    all(target_arch = "aarch64", not(miri)),
+                    all(target_arch = "wasm32", target_feature = "simd128", not(miri))
+                )))]
+                {
+                    Self::Scalar4
+                }
+            }
+        }
+    }
+
+    /// Number of `f32` lanes processed per vector in this backend (`4` or `8`).
+    #[inline(always)]
+    pub const fn lanes(self) -> usize {
+        match self {
+            Self::Scalar4 => 4,
+            #[cfg(target_arch = "x86_64")]
+            Self::Sse2 => 4,
+            #[cfg(target_arch = "x86_64")]
+            Self::Avx2 => 8,
+            #[cfg(target_arch = "aarch64")]
+            Self::Neon => 4,
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            Self::Wasm128 => 4,
+        }
+    }
+}
+
+/// Build and runtime provenance for deterministic replay headers and host diagnostics.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct Provenance {
+    /// Engine semantic version string.
+    pub version: &'static str,
+    /// Active SIMD lane width (`4` or `8`).
+    pub simd_lanes: u8,
+    /// Active SIMD backend level.
+    pub simd_level: SimdLevel,
+    /// Whether bit-exact cross-platform determinism is active (always `true` by contract).
+    pub deterministic: bool,
+}
+
+/// Returns the default compile-time provenance snapshot (`Scalar4` const baseline).
+#[inline(always)]
+pub const fn default_provenance() -> Provenance {
+    Provenance {
+        version: env!("CARGO_PKG_VERSION"),
+        simd_lanes: 4,
+        simd_level: SimdLevel::Scalar4,
+        deterministic: true,
+    }
+}
+
+/// Returns the runtime-detected provenance snapshot for the current host.
+#[inline]
+pub fn runtime_provenance(mode: SimdMode) -> Provenance {
+    let simd_level = SimdLevel::resolve(mode);
+    Provenance {
+        version: env!("CARGO_PKG_VERSION"),
+        simd_lanes: simd_level.lanes() as u8,
+        simd_level,
+        deterministic: true,
+    }
+}
+
+mod sealed {
+    pub trait Sealed {}
+}
+
+/// Sealed deterministic wide-SIMD capability token trait (ADR-0001, ADR-0002).
+///
+/// Every method guarantees bit-identical lane results across `Scalar4`, `Sse2`, `Avx2`, `Neon`,
+/// and `Wasm128`: zero FMA, exact IEEE `div`/`sqrt`, canonical `min`/`max`/`abs`/`neg`, and
+/// width-invariant index/rounding primitives.
+pub trait Simd: sealed::Sealed + Copy + Clone + Send + Sync + Debug + 'static {
+    /// Lane count (`4` or `8`).
+    const LANES: usize;
+    /// Runtime backend level represented by this token.
+    const LEVEL: SimdLevel;
+
+    /// Wide `f32` vector register (`4` or `8` lanes).
+    type F32s: Copy + Clone + Debug;
+    /// Wide `u32` vector register (`4` or `8` lanes).
+    type U32s: Copy + Clone + Debug;
+    /// Canonical per-lane mask (`0x0000_0000` or `0xFFFF_FFFF` per lane).
+    type Mask: Copy + Clone + Debug;
+
+    /// Broadcasts a single `f32` across all lanes.
+    fn splat_f32(self, value: f32) -> Self::F32s;
+    /// Loads `Self::LANES` `f32` values from `slice[..Self::LANES]`.
+    fn load_f32s(self, slice: &[f32]) -> Self::F32s;
+    /// Stores `Self::LANES` `f32` values into `slice[..Self::LANES]`.
+    fn store_f32s(self, v: Self::F32s, slice: &mut [f32]);
+
+    /// Broadcasts a single `u32` across all lanes.
+    fn splat_u32(self, value: u32) -> Self::U32s;
+    /// Loads `Self::LANES` `u32` values from `slice[..Self::LANES]`.
+    fn load_u32s(self, slice: &[u32]) -> Self::U32s;
+    /// Stores `Self::LANES` `u32` values into `slice[..Self::LANES]`.
+    fn store_u32s(self, v: Self::U32s, slice: &mut [u32]);
+
+    /// Bitwise reinterprets `F32s` as `U32s`.
+    fn f32_to_bits(self, v: Self::F32s) -> Self::U32s;
+    /// Bitwise reinterprets `U32s` as `F32s`.
+    fn bits_to_f32(self, v: Self::U32s) -> Self::F32s;
+
+    /// IEEE-754 exact lane-wise `a + b`.
+    fn add(self, a: Self::F32s, b: Self::F32s) -> Self::F32s;
+    /// IEEE-754 exact lane-wise `a - b`.
+    fn sub(self, a: Self::F32s, b: Self::F32s) -> Self::F32s;
+    /// IEEE-754 exact lane-wise `a * b`.
+    fn mul(self, a: Self::F32s, b: Self::F32s) -> Self::F32s;
+    /// IEEE-754 exact lane-wise `a / b` (never approximate `rcp`).
+    fn div(self, a: Self::F32s, b: Self::F32s) -> Self::F32s;
+    /// IEEE-754 exact lane-wise `sqrt(a)` (never approximate `rsqrt`).
+    fn sqrt(self, a: Self::F32s) -> Self::F32s;
+
+    /// Strictly non-fused `(a * b) + c` (two IEEE roundings; hardware FMA is forbidden).
+    #[inline(always)]
+    fn mul_add(self, a: Self::F32s, b: Self::F32s, c: Self::F32s) -> Self::F32s {
+        self.add(self.mul(a, b), c)
+    }
+
+    /// Sign-bit flip (`neg(+0.0) == -0.0`, `neg(-0.0) == +0.0`).
+    fn neg(self, a: Self::F32s) -> Self::F32s;
+    /// Sign-bit clear (`abs(-0.0) == +0.0`).
+    fn abs(self, a: Self::F32s) -> Self::F32s;
+
+    /// Canonicalizes `-0.0 -> +0.0` (`a + 0.0`).
+    #[inline(always)]
+    fn canonicalize_zero(self, a: Self::F32s) -> Self::F32s {
+        self.add(a, self.splat_f32(0.0))
+    }
+
+    /// Branchless deterministic software subnormal flush (`|a| < 1e-20 -> +0.0`).
+    #[inline(always)]
+    fn flush_subnormal(self, a: Self::F32s) -> Self::F32s {
+        let tiny = self.cmp_lt(
+            self.abs(a),
+            self.splat_f32(crate::math::SUBNORMAL_FLUSH_THRESHOLD),
+        );
+        self.select(tiny, self.splat_f32(0.0), a)
+    }
+
+    /// Canonical minimum matching `(a < b) ? a : b` bit-for-bit across all 5 backends.
+    fn min(self, a: Self::F32s, b: Self::F32s) -> Self::F32s;
+    /// Canonical maximum matching `(a > b) ? a : b` bit-for-bit across all 5 backends.
+    fn max(self, a: Self::F32s, b: Self::F32s) -> Self::F32s;
+    /// Single-instruction `(a > +0.0) ? a : +0.0` returning `+0.0` on both `+0.0` and `-0.0`.
+    fn max_zero(self, a: Self::F32s) -> Self::F32s;
+    /// Single-instruction minimum for strictly distinct finite non-negative SAT inputs.
+    fn min_distinct(self, a: Self::F32s, b: Self::F32s) -> Self::F32s;
+
+    /// Lane-wise `a < b`.
+    fn cmp_lt(self, a: Self::F32s, b: Self::F32s) -> Self::Mask;
+    /// Lane-wise `a <= b`.
+    fn cmp_le(self, a: Self::F32s, b: Self::F32s) -> Self::Mask;
+    /// Lane-wise `a > b`.
+    fn cmp_gt(self, a: Self::F32s, b: Self::F32s) -> Self::Mask;
+    /// Lane-wise `a >= b`.
+    fn cmp_ge(self, a: Self::F32s, b: Self::F32s) -> Self::Mask;
+    /// Lane-wise `a == b`.
+    fn cmp_eq(self, a: Self::F32s, b: Self::F32s) -> Self::Mask;
+
+    /// Mask bitwise AND.
+    fn mask_and(self, a: Self::Mask, b: Self::Mask) -> Self::Mask;
+    /// Mask bitwise OR.
+    fn mask_or(self, a: Self::Mask, b: Self::Mask) -> Self::Mask;
+    /// Mask bitwise `(!a) & b`.
+    fn mask_andnot(self, a: Self::Mask, b: Self::Mask) -> Self::Mask;
+    /// Mask bitwise NOT.
+    fn mask_not(self, a: Self::Mask) -> Self::Mask;
+    /// Returns a bitmask with bit `i` set iff lane `i` of `m` is true.
+    fn bitmask(self, m: Self::Mask) -> u32;
+    /// Returns `true` if any lane in `m` is true.
+    #[inline(always)]
+    fn any_true(self, m: Self::Mask) -> bool {
+        self.bitmask(m) != 0
+    }
+    /// Selects `if_true` where `m` is set and `if_false` elsewhere.
+    fn select(self, m: Self::Mask, if_true: Self::F32s, if_false: Self::F32s) -> Self::F32s;
+    /// Selects `if_true` where `m` is set and `if_false` elsewhere for `U32s`.
+    fn select_u32(self, m: Self::Mask, if_true: Self::U32s, if_false: Self::U32s) -> Self::U32s;
+
+    /// Lane-wise `U32s` bitwise AND.
+    fn bit_and_u32(self, a: Self::U32s, b: Self::U32s) -> Self::U32s;
+    /// Lane-wise `U32s` bitwise OR.
+    fn bit_or_u32(self, a: Self::U32s, b: Self::U32s) -> Self::U32s;
+    /// Lane-wise `U32s` bitwise XOR.
+    fn bit_xor_u32(self, a: Self::U32s, b: Self::U32s) -> Self::U32s;
+    /// Lane-wise wrapping `u32` addition.
+    fn add_u32(self, a: Self::U32s, b: Self::U32s) -> Self::U32s;
+    /// Lane-wise wrapping `u32` subtraction.
+    fn sub_u32(self, a: Self::U32s, b: Self::U32s) -> Self::U32s;
+    /// Lane-wise logical left shift by compile-time constant `N` (`0..32`).
+    fn shl_u32<const N: i32>(self, a: Self::U32s) -> Self::U32s;
+    /// Lane-wise logical right shift by compile-time constant `N` (`0..32`).
+    fn shr_u32<const N: i32>(self, a: Self::U32s) -> Self::U32s;
+    /// Lane-wise `U32s` equality comparison producing a [`Self::Mask`].
+    fn cmp_eq_u32(self, a: Self::U32s, b: Self::U32s) -> Self::Mask;
+
+    /// Embeds `(base_index + lane) & 0x7F` into the low 7 mantissa bits of a non-negative `F32s`.
+    ///
+    /// Precondition: every lane of `positive_val` is finite and `>= +0.0` (ensuring float ordering
+    /// matches unsigned bit ordering without sign inversion, ADR-0006).
+    fn embed_index(self, positive_val: Self::F32s, base_index: u32) -> Self::F32s;
+
+    /// Horizontally extracts the winning 7-bit embedded index from the minimum lane of `embedded`.
+    fn min_index(self, embedded: Self::F32s) -> u32;
+
+    /// Rounds each finite lane in `[-4_194_303.0, +4_194_303.0]` to nearest integer (RNE) via the
+    /// 2-instruction IEEE-754 magic-constant trick, returning `(rounded_f32, rounded_i32_as_u32)`.
+    #[inline(always)]
+    fn round_rne_magic(self, clamped_x: Self::F32s) -> (Self::F32s, Self::U32s) {
+        let magic = self.splat_f32(RNE_MAGIC_F32);
+        let shifted = self.add(clamped_x, magic);
+        let rounded_f32 = self.sub(shifted, magic);
+        let rounded_i32_bits =
+            self.sub_u32(self.f32_to_bits(shifted), self.splat_u32(RNE_MAGIC_BITS));
+        (rounded_f32, rounded_i32_bits)
+    }
+}
+
+/// Fixed 4-wide SIMD operations (`Bvh4` ray/AABB traversal and 4×4 AoS↔SoA transposes).
+pub trait Simd4: Simd {
+    /// Transposes four 4-lane rows `(r0, r1, r2, r3)` in place.
+    fn transpose_4x4(
+        self,
+        r0: Self::F32s,
+        r1: Self::F32s,
+        r2: Self::F32s,
+        r3: Self::F32s,
+    ) -> (Self::F32s, Self::F32s, Self::F32s, Self::F32s);
+}
+
+/// Whole-stage generic dispatch functor invoked inside a single target-feature boundary.
+///
+/// Implementations **must** annotate [`SimdDispatch::call`] (and inner SIMD helpers) with
+/// `#[inline(always)]` so LLVM inlines the entire stage into `#[target_feature(enable = "avx2")]`
+/// without emitting out-of-line intrinsic shims.
+pub trait SimdDispatch {
+    /// Return value of the dispatched kernel.
+    type Output;
+
+    /// Runs the kernel with capability token `simd`.
+    fn call<S: Simd>(self, simd: S) -> Self::Output;
+}
+
+/// Dispatches `f` once at the stage boundary onto `level`'s concrete hardware token.
+#[inline]
+pub fn dispatch_simd<F: SimdDispatch>(level: SimdLevel, f: F) -> F::Output {
+    match level {
+        SimdLevel::Scalar4 => f.call(Scalar4Token),
+        #[cfg(target_arch = "x86_64")]
+        SimdLevel::Sse2 => f.call(Sse2Token),
+        #[cfg(target_arch = "x86_64")]
+        SimdLevel::Avx2 => {
+            if let Some(token) = Avx2Token::try_new() {
+                x86::dispatch_avx2(token, f)
+            } else {
+                f.call(Sse2Token)
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        SimdLevel::Neon => f.call(NeonToken),
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        SimdLevel::Wasm128 => f.call(Wasm128Token),
+    }
+}
+
+/// Whole-stage dispatch functor restricted to fixed 4-wide backends (`Bvh4` traversal).
+pub trait Simd4Dispatch {
+    /// Return value of the dispatched 4-wide kernel.
+    type Output;
+
+    /// Runs the 4-wide kernel with capability token `simd`.
+    fn call<S: Simd4>(self, simd: S) -> Self::Output;
+}
+
+/// Dispatches a fixed 4-wide kernel onto the best 4-wide backend (`Sse2`/`Neon`/`Wasm128`/`Scalar4`).
+#[inline]
+pub fn dispatch_simd4<F: Simd4Dispatch>(mode: SimdMode, f: F) -> F::Output {
+    let level = match mode {
+        SimdMode::Scalar4 => SimdLevel::Scalar4,
+        SimdMode::Auto | SimdMode::Wide4 => SimdLevel::resolve(SimdMode::Wide4),
+    };
+    match level {
+        SimdLevel::Scalar4 => f.call(Scalar4Token),
+        #[cfg(target_arch = "x86_64")]
+        SimdLevel::Sse2 | SimdLevel::Avx2 => f.call(Sse2Token),
+        #[cfg(target_arch = "aarch64")]
+        SimdLevel::Neon => f.call(NeonToken),
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        SimdLevel::Wasm128 => f.call(Wasm128Token),
+    }
+}

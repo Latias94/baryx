@@ -1,0 +1,1104 @@
+//! Route-A `#[repr(C)]` deterministic POD math value types (ADR-0001, ADR-0002).
+
+use core::ops::{Add, AddAssign, Mul, Neg, Sub, SubAssign};
+
+use super::scalar::{
+    abs_f32, canonicalize_zero_f32, flush_subnormal_f32, max_f32, min_f32, narrow_down_f32,
+    narrow_up_f32, sqrt_f32,
+};
+use super::trig::sin_cos;
+
+/// 2D single-precision vector (`#[repr(C)]` layout matching `glam::Vec2`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "bytemuck", derive(bytemuck::Pod, bytemuck::Zeroable))]
+pub struct Vec2 {
+    /// X coordinate.
+    pub x: f32,
+    /// Y coordinate.
+    pub y: f32,
+}
+
+impl Vec2 {
+    /// Zero vector `(0.0, 0.0)`.
+    pub const ZERO: Self = Self { x: 0.0, y: 0.0 };
+    /// Unit `+X` axis.
+    pub const X: Self = Self { x: 1.0, y: 0.0 };
+    /// Unit `+Y` axis.
+    pub const Y: Self = Self { x: 0.0, y: 1.0 };
+
+    /// Creates a new 2D vector.
+    #[inline(always)]
+    pub const fn new(x: f32, y: f32) -> Self {
+        Self { x, y }
+    }
+
+    /// Broadcasts `v` across both lanes.
+    #[inline(always)]
+    pub const fn splat(v: f32) -> Self {
+        Self { x: v, y: v }
+    }
+
+    /// Canonical dot product `(a.x * b.x) + (a.y * b.y)`.
+    #[inline(always)]
+    pub fn dot(self, rhs: Self) -> f32 {
+        (self.x * rhs.x) + (self.y * rhs.y)
+    }
+
+    /// 2D scalar cross product `(a.x * b.y) - (a.y * b.x)`.
+    #[inline(always)]
+    pub fn perp_dot(self, rhs: Self) -> f32 {
+        (self.x * rhs.y) - (self.y * rhs.x)
+    }
+
+    /// Squared Euclidean length.
+    #[inline(always)]
+    pub fn length_squared(self) -> f32 {
+        self.dot(self)
+    }
+
+    /// Exact IEEE-754 Euclidean length.
+    #[inline(always)]
+    pub fn length(self) -> f32 {
+        sqrt_f32(self.length_squared())
+    }
+
+    /// Returns a unit vector or [`Self::ZERO`] when length is below `1e-20`.
+    #[inline(always)]
+    pub fn normalize_or_zero(self) -> Self {
+        let len = self.length();
+        if len > 1.0e-20 {
+            let inv = 1.0 / len;
+            Self::new(self.x * inv, self.y * inv)
+        } else {
+            Self::ZERO
+        }
+    }
+
+    /// Component-wise deterministic minimum.
+    #[inline(always)]
+    pub fn min(self, rhs: Self) -> Self {
+        Self::new(min_f32(self.x, rhs.x), min_f32(self.y, rhs.y))
+    }
+
+    /// Component-wise deterministic maximum.
+    #[inline(always)]
+    pub fn max(self, rhs: Self) -> Self {
+        Self::new(max_f32(self.x, rhs.x), max_f32(self.y, rhs.y))
+    }
+
+    /// Component-wise sign-bit-clear absolute value.
+    #[inline(always)]
+    pub const fn abs(self) -> Self {
+        Self::new(abs_f32(self.x), abs_f32(self.y))
+    }
+
+    /// Flushes subnormal components (`< 1e-20`) to `+0.0`.
+    #[inline(always)]
+    pub fn flush_subnormal(self) -> Self {
+        Self::new(flush_subnormal_f32(self.x), flush_subnormal_f32(self.y))
+    }
+
+    /// Returns `true` if both components are finite.
+    #[inline(always)]
+    pub fn is_finite(self) -> bool {
+        self.x.is_finite() && self.y.is_finite()
+    }
+}
+
+impl Add for Vec2 {
+    type Output = Self;
+    #[inline(always)]
+    fn add(self, rhs: Self) -> Self {
+        Self::new(self.x + rhs.x, self.y + rhs.y)
+    }
+}
+
+impl AddAssign for Vec2 {
+    #[inline(always)]
+    fn add_assign(&mut self, rhs: Self) {
+        self.x += rhs.x;
+        self.y += rhs.y;
+    }
+}
+
+impl Sub for Vec2 {
+    type Output = Self;
+    #[inline(always)]
+    fn sub(self, rhs: Self) -> Self {
+        Self::new(self.x - rhs.x, self.y - rhs.y)
+    }
+}
+
+impl SubAssign for Vec2 {
+    #[inline(always)]
+    fn sub_assign(&mut self, rhs: Self) {
+        self.x -= rhs.x;
+        self.y -= rhs.y;
+    }
+}
+
+impl Mul<f32> for Vec2 {
+    type Output = Self;
+    #[inline(always)]
+    fn mul(self, rhs: f32) -> Self {
+        Self::new(self.x * rhs, self.y * rhs)
+    }
+}
+
+impl Neg for Vec2 {
+    type Output = Self;
+    #[inline(always)]
+    fn neg(self) -> Self {
+        Self::new(-self.x, -self.y)
+    }
+}
+
+/// 3D single-precision vector (`#[repr(C)]` layout matching `glam::Vec3`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "bytemuck", derive(bytemuck::Pod, bytemuck::Zeroable))]
+pub struct Vec3 {
+    /// X coordinate.
+    pub x: f32,
+    /// Y coordinate.
+    pub y: f32,
+    /// Z coordinate.
+    pub z: f32,
+}
+
+impl Vec3 {
+    /// Zero vector `(0.0, 0.0, 0.0)`.
+    pub const ZERO: Self = Self {
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+    };
+    /// Unit `+X` axis.
+    pub const X: Self = Self {
+        x: 1.0,
+        y: 0.0,
+        z: 0.0,
+    };
+    /// Unit `+Y` axis.
+    pub const Y: Self = Self {
+        x: 0.0,
+        y: 1.0,
+        z: 0.0,
+    };
+    /// Unit `+Z` axis.
+    pub const Z: Self = Self {
+        x: 0.0,
+        y: 0.0,
+        z: 1.0,
+    };
+
+    /// Creates a new 3D vector.
+    #[inline(always)]
+    pub const fn new(x: f32, y: f32, z: f32) -> Self {
+        Self { x, y, z }
+    }
+
+    /// Broadcasts `v` across all three lanes.
+    #[inline(always)]
+    pub const fn splat(v: f32) -> Self {
+        Self { x: v, y: v, z: v }
+    }
+
+    /// Canonical left-associated dot product `((a.x * b.x) + (a.y * b.y)) + (a.z * b.z)`.
+    #[inline(always)]
+    pub fn dot(self, rhs: Self) -> f32 {
+        ((self.x * rhs.x) + (self.y * rhs.y)) + (self.z * rhs.z)
+    }
+
+    /// Right-handed 3D cross product without FMA.
+    #[inline(always)]
+    pub fn cross(self, rhs: Self) -> Self {
+        Self::new(
+            (self.y * rhs.z) - (self.z * rhs.y),
+            (self.z * rhs.x) - (self.x * rhs.z),
+            (self.x * rhs.y) - (self.y * rhs.x),
+        )
+    }
+
+    /// Squared Euclidean length.
+    #[inline(always)]
+    pub fn length_squared(self) -> f32 {
+        self.dot(self)
+    }
+
+    /// Exact IEEE-754 Euclidean length.
+    #[inline(always)]
+    pub fn length(self) -> f32 {
+        sqrt_f32(self.length_squared())
+    }
+
+    /// Returns a unit vector or [`Self::ZERO`] when length is below `1e-20`.
+    #[inline(always)]
+    pub fn normalize_or_zero(self) -> Self {
+        let len = self.length();
+        if len > 1.0e-20 {
+            let inv = 1.0 / len;
+            Self::new(self.x * inv, self.y * inv, self.z * inv)
+        } else {
+            Self::ZERO
+        }
+    }
+
+    /// Component-wise deterministic minimum.
+    #[inline(always)]
+    pub fn min(self, rhs: Self) -> Self {
+        Self::new(
+            min_f32(self.x, rhs.x),
+            min_f32(self.y, rhs.y),
+            min_f32(self.z, rhs.z),
+        )
+    }
+
+    /// Component-wise deterministic maximum.
+    #[inline(always)]
+    pub fn max(self, rhs: Self) -> Self {
+        Self::new(
+            max_f32(self.x, rhs.x),
+            max_f32(self.y, rhs.y),
+            max_f32(self.z, rhs.z),
+        )
+    }
+
+    /// Component-wise sign-bit-clear absolute value.
+    #[inline(always)]
+    pub const fn abs(self) -> Self {
+        Self::new(abs_f32(self.x), abs_f32(self.y), abs_f32(self.z))
+    }
+
+    /// Flushes subnormal components (`< 1e-20`) to `+0.0`.
+    #[inline(always)]
+    pub fn flush_subnormal(self) -> Self {
+        Self::new(
+            flush_subnormal_f32(self.x),
+            flush_subnormal_f32(self.y),
+            flush_subnormal_f32(self.z),
+        )
+    }
+
+    /// Returns `true` if all three components are finite.
+    #[inline(always)]
+    pub fn is_finite(self) -> bool {
+        self.x.is_finite() && self.y.is_finite() && self.z.is_finite()
+    }
+}
+
+impl Add for Vec3 {
+    type Output = Self;
+    #[inline(always)]
+    fn add(self, rhs: Self) -> Self {
+        Self::new(self.x + rhs.x, self.y + rhs.y, self.z + rhs.z)
+    }
+}
+
+impl AddAssign for Vec3 {
+    #[inline(always)]
+    fn add_assign(&mut self, rhs: Self) {
+        self.x += rhs.x;
+        self.y += rhs.y;
+        self.z += rhs.z;
+    }
+}
+
+impl Sub for Vec3 {
+    type Output = Self;
+    #[inline(always)]
+    fn sub(self, rhs: Self) -> Self {
+        Self::new(self.x - rhs.x, self.y - rhs.y, self.z - rhs.z)
+    }
+}
+
+impl SubAssign for Vec3 {
+    #[inline(always)]
+    fn sub_assign(&mut self, rhs: Self) {
+        self.x -= rhs.x;
+        self.y -= rhs.y;
+        self.z -= rhs.z;
+    }
+}
+
+impl Mul<f32> for Vec3 {
+    type Output = Self;
+    #[inline(always)]
+    fn mul(self, rhs: f32) -> Self {
+        Self::new(self.x * rhs, self.y * rhs, self.z * rhs)
+    }
+}
+
+impl Neg for Vec3 {
+    type Output = Self;
+    #[inline(always)]
+    fn neg(self) -> Self {
+        Self::new(-self.x, -self.y, -self.z)
+    }
+}
+
+/// 2D double-precision world position (`#[repr(C)]` matching `glam::DVec2`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "bytemuck", derive(bytemuck::Pod, bytemuck::Zeroable))]
+pub struct DVec2 {
+    /// X world coordinate.
+    pub x: f64,
+    /// Y world coordinate.
+    pub y: f64,
+}
+
+impl DVec2 {
+    /// Zero 2D world position.
+    pub const ZERO: Self = Self { x: 0.0, y: 0.0 };
+
+    /// Creates a new `DVec2`.
+    #[inline(always)]
+    pub const fn new(x: f64, y: f64) -> Self {
+        Self { x, y }
+    }
+
+    /// Subtracts `origin` in `f64` and demotes the local displacement to `Vec2`.
+    #[inline(always)]
+    pub fn sub_to_f32(self, origin: Self) -> Vec2 {
+        Vec2::new((self.x - origin.x) as f32, (self.y - origin.y) as f32)
+    }
+
+    /// Offsets a world position by a local `f32` vector.
+    #[inline(always)]
+    pub fn offset(self, delta: Vec2) -> Self {
+        Self::new(self.x + (delta.x as f64), self.y + (delta.y as f64))
+    }
+
+    /// Returns `true` if both coordinates are finite.
+    #[inline(always)]
+    pub fn is_finite(self) -> bool {
+        self.x.is_finite() && self.y.is_finite()
+    }
+}
+
+/// 3D double-precision world position (`#[repr(C)]` matching `glam::DVec3`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "bytemuck", derive(bytemuck::Pod, bytemuck::Zeroable))]
+pub struct DVec3 {
+    /// X world coordinate.
+    pub x: f64,
+    /// Y world coordinate.
+    pub y: f64,
+    /// Z world coordinate.
+    pub z: f64,
+}
+
+impl DVec3 {
+    /// Zero 3D world position.
+    pub const ZERO: Self = Self {
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+    };
+
+    /// Creates a new `DVec3`.
+    #[inline(always)]
+    pub const fn new(x: f64, y: f64, z: f64) -> Self {
+        Self { x, y, z }
+    }
+
+    /// Subtracts `origin` in `f64` and demotes the local displacement to `Vec3`.
+    #[inline(always)]
+    pub fn sub_to_f32(self, origin: Self) -> Vec3 {
+        Vec3::new(
+            (self.x - origin.x) as f32,
+            (self.y - origin.y) as f32,
+            (self.z - origin.z) as f32,
+        )
+    }
+
+    /// Offsets a world position by a local `f32` vector.
+    #[inline(always)]
+    pub fn offset(self, delta: Vec3) -> Self {
+        Self::new(
+            self.x + (delta.x as f64),
+            self.y + (delta.y as f64),
+            self.z + (delta.z as f64),
+        )
+    }
+
+    /// Returns `true` if all three coordinates are finite.
+    #[inline(always)]
+    pub fn is_finite(self) -> bool {
+        self.x.is_finite() && self.y.is_finite() && self.z.is_finite()
+    }
+}
+
+/// 2D unit complex rotation `(cos, sin)`.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "bytemuck", derive(bytemuck::Pod, bytemuck::Zeroable))]
+pub struct Rot2 {
+    /// Cosine component.
+    pub cos: f32,
+    /// Sine component.
+    pub sin: f32,
+}
+
+impl Default for Rot2 {
+    #[inline(always)]
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
+impl Rot2 {
+    /// Identity 2D rotation `(1.0, 0.0)`.
+    pub const IDENTITY: Self = Self { cos: 1.0, sin: 0.0 };
+
+    /// Constructs a deterministic 2D rotation from radians using Cephes `sin_cos`.
+    #[inline]
+    pub fn from_radians(angle: f32) -> Self {
+        let (sin, cos) = sin_cos(angle);
+        Self { cos, sin }
+    }
+
+    /// Rotates `v` by `self`.
+    #[inline(always)]
+    pub fn rotate(self, v: Vec2) -> Vec2 {
+        Vec2::new(
+            (self.cos * v.x) - (self.sin * v.y),
+            (self.sin * v.x) + (self.cos * v.y),
+        )
+    }
+
+    /// Rotates `v` by the inverse of `self`.
+    #[inline(always)]
+    pub fn inv_rotate(self, v: Vec2) -> Vec2 {
+        Vec2::new(
+            (self.cos * v.x) + (self.sin * v.y),
+            (-self.sin * v.x) + (self.cos * v.y),
+        )
+    }
+
+    /// Renormalizes `(cos, sin)` or returns [`Self::IDENTITY`].
+    #[inline(always)]
+    pub fn normalize(self) -> Self {
+        let len = sqrt_f32((self.cos * self.cos) + (self.sin * self.sin));
+        if len > 1.0e-20 {
+            let inv = 1.0 / len;
+            Self {
+                cos: canonicalize_zero_f32(self.cos * inv),
+                sin: canonicalize_zero_f32(self.sin * inv),
+            }
+        } else {
+            Self::IDENTITY
+        }
+    }
+
+    /// Returns `true` if both components are finite.
+    #[inline(always)]
+    pub fn is_finite(self) -> bool {
+        self.cos.is_finite() && self.sin.is_finite()
+    }
+}
+
+impl Mul for Rot2 {
+    type Output = Self;
+
+    /// Composes two 2D rotations (`self * rhs`).
+    #[inline(always)]
+    fn mul(self, rhs: Self) -> Self {
+        Self {
+            cos: (self.cos * rhs.cos) - (self.sin * rhs.sin),
+            sin: (self.sin * rhs.cos) + (self.cos * rhs.sin),
+        }
+    }
+}
+
+/// 3D unit quaternion with `#[repr(C)]` `(x, y, z, w)` layout matching `glam::Quat`.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "bytemuck", derive(bytemuck::Pod, bytemuck::Zeroable))]
+pub struct Quat {
+    /// Imaginary `x` component.
+    pub x: f32,
+    /// Imaginary `y` component.
+    pub y: f32,
+    /// Imaginary `z` component.
+    pub z: f32,
+    /// Real `w` component.
+    pub w: f32,
+}
+
+impl Default for Quat {
+    #[inline(always)]
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
+impl Quat {
+    /// Identity 3D rotation `(0, 0, 0, 1)`.
+    pub const IDENTITY: Self = Self {
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+        w: 1.0,
+    };
+
+    /// Creates a quaternion from raw `(x, y, z, w)` components.
+    #[inline(always)]
+    pub const fn from_xyzw(x: f32, y: f32, z: f32, w: f32) -> Self {
+        Self { x, y, z, w }
+    }
+
+    /// Constructs a unit quaternion from a unit axis and angle in radians using Cephes `sin_cos`.
+    #[inline]
+    pub fn from_axis_angle(axis: Vec3, angle: f32) -> Self {
+        let (s, c) = sin_cos(0.5 * angle);
+        Self {
+            x: axis.x * s,
+            y: axis.y * s,
+            z: axis.z * s,
+            w: c,
+        }
+    }
+
+    /// Returns the conjugate (inverse for unit quaternions).
+    #[inline(always)]
+    pub const fn conjugate(self) -> Self {
+        Self {
+            x: -self.x,
+            y: -self.y,
+            z: -self.z,
+            w: self.w,
+        }
+    }
+
+    /// Renormalizes `self` using exact IEEE `sqrt`, falling back to [`Self::IDENTITY`].
+    #[inline(always)]
+    pub fn normalize(self) -> Self {
+        let len_sq =
+            ((self.x * self.x) + (self.y * self.y)) + ((self.z * self.z) + (self.w * self.w));
+        let len = sqrt_f32(len_sq);
+        if len > 1.0e-20 {
+            let inv = 1.0 / len;
+            Self {
+                x: canonicalize_zero_f32(self.x * inv),
+                y: canonicalize_zero_f32(self.y * inv),
+                z: canonicalize_zero_f32(self.z * inv),
+                w: canonicalize_zero_f32(self.w * inv),
+            }
+        } else {
+            Self::IDENTITY
+        }
+    }
+
+    /// Trig-free quaternion integration `normalize(q + 0.5 * h * (0, omega) * q)` (Box3D style).
+    #[inline(always)]
+    pub fn integrate_angular_velocity(self, omega: Vec3, dt: f32) -> Self {
+        let half_dt = 0.5 * dt;
+        let wx = omega.x * half_dt;
+        let wy = omega.y * half_dt;
+        let wz = omega.z * half_dt;
+        let dq = Self {
+            x: ((wx * self.w) + (wy * self.z)) - (wz * self.y),
+            y: ((wy * self.w) + (wz * self.x)) - (wx * self.z),
+            z: ((wz * self.w) + (wx * self.y)) - (wy * self.x),
+            w: ((-wx * self.x) - (wy * self.y)) - (wz * self.z),
+        };
+        Self {
+            x: self.x + dq.x,
+            y: self.y + dq.y,
+            z: self.z + dq.z,
+            w: self.w + dq.w,
+        }
+        .normalize()
+    }
+
+    /// Rotates `v` by unit quaternion `self`.
+    #[inline(always)]
+    pub fn rotate(self, v: Vec3) -> Vec3 {
+        let qv = Vec3::new(self.x, self.y, self.z);
+        let t = qv.cross(v) * 2.0;
+        v + (t * self.w) + qv.cross(t)
+    }
+
+    /// Rotates `v` by `self.conjugate()`.
+    #[inline(always)]
+    pub fn inv_rotate(self, v: Vec3) -> Vec3 {
+        self.conjugate().rotate(v)
+    }
+
+    /// Canonical hemisphere representative (`w > 0`, breaking `w == 0` ties lexicographically)
+    /// with `-0.0` canonicalized to `+0.0`.
+    #[inline(always)]
+    pub fn canonical_hemisphere(self) -> Self {
+        let neg = if self.w < 0.0 {
+            true
+        } else if self.w > 0.0 {
+            false
+        } else if self.x < 0.0 {
+            true
+        } else if self.x > 0.0 {
+            false
+        } else if self.y < 0.0 {
+            true
+        } else if self.y > 0.0 {
+            false
+        } else {
+            self.z < 0.0
+        };
+        let q = if neg {
+            Self::from_xyzw(-self.x, -self.y, -self.z, -self.w)
+        } else {
+            self
+        };
+        Self::from_xyzw(
+            canonicalize_zero_f32(q.x),
+            canonicalize_zero_f32(q.y),
+            canonicalize_zero_f32(q.z),
+            canonicalize_zero_f32(q.w),
+        )
+    }
+
+    /// Returns `true` if all four components are finite.
+    #[inline(always)]
+    pub fn is_finite(self) -> bool {
+        self.x.is_finite() && self.y.is_finite() && self.z.is_finite() && self.w.is_finite()
+    }
+}
+
+impl Mul for Quat {
+    type Output = Self;
+
+    /// Hamilton product `self * rhs`.
+    #[inline(always)]
+    fn mul(self, rhs: Self) -> Self {
+        Self {
+            x: (((self.w * rhs.x) + (self.x * rhs.w)) + (self.y * rhs.z)) - (self.z * rhs.y),
+            y: (((self.w * rhs.y) - (self.x * rhs.z)) + (self.y * rhs.w)) + (self.z * rhs.x),
+            z: (((self.w * rhs.z) + (self.x * rhs.y)) - (self.y * rhs.x)) + (self.z * rhs.w),
+            w: (((self.w * rhs.w) - (self.x * rhs.x)) - (self.y * rhs.y)) - (self.z * rhs.z),
+        }
+    }
+}
+
+/// Column-major 2×2 matrix (`#[repr(C)]` matching `glam::Mat2`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "bytemuck", derive(bytemuck::Pod, bytemuck::Zeroable))]
+pub struct Mat2 {
+    /// First column.
+    pub x_axis: Vec2,
+    /// Second column.
+    pub y_axis: Vec2,
+}
+
+impl Default for Mat2 {
+    #[inline(always)]
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
+impl Mat2 {
+    /// Identity 2×2 matrix.
+    pub const IDENTITY: Self = Self {
+        x_axis: Vec2::X,
+        y_axis: Vec2::Y,
+    };
+
+    /// Multiplies `self * v`.
+    #[inline(always)]
+    pub fn mul_vec2(self, v: Vec2) -> Vec2 {
+        Vec2::new(
+            (self.x_axis.x * v.x) + (self.y_axis.x * v.y),
+            (self.x_axis.y * v.x) + (self.y_axis.y * v.y),
+        )
+    }
+}
+
+/// Column-major 3×3 matrix (`#[repr(C)]` matching `glam::Mat3`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "bytemuck", derive(bytemuck::Pod, bytemuck::Zeroable))]
+pub struct Mat3 {
+    /// First column.
+    pub x_axis: Vec3,
+    /// Second column.
+    pub y_axis: Vec3,
+    /// Third column.
+    pub z_axis: Vec3,
+}
+
+impl Default for Mat3 {
+    #[inline(always)]
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
+impl Mat3 {
+    /// Identity 3×3 matrix.
+    pub const IDENTITY: Self = Self {
+        x_axis: Vec3::X,
+        y_axis: Vec3::Y,
+        z_axis: Vec3::Z,
+    };
+
+    /// Builds a rotation matrix from unit quaternion `q`.
+    #[inline]
+    pub fn from_quat(q: Quat) -> Self {
+        let x2 = q.x + q.x;
+        let y2 = q.y + q.y;
+        let z2 = q.z + q.z;
+        let xx = q.x * x2;
+        let xy = q.x * y2;
+        let xz = q.x * z2;
+        let yy = q.y * y2;
+        let yz = q.y * z2;
+        let zz = q.z * z2;
+        let wx = q.w * x2;
+        let wy = q.w * y2;
+        let wz = q.w * z2;
+        Self {
+            x_axis: Vec3::new(1.0 - (yy + zz), xy + wz, xz - wy),
+            y_axis: Vec3::new(xy - wz, 1.0 - (xx + zz), yz + wx),
+            z_axis: Vec3::new(xz + wy, yz - wx, 1.0 - (xx + yy)),
+        }
+    }
+
+    /// Multiplies `self * v`.
+    #[inline(always)]
+    pub fn mul_vec3(self, v: Vec3) -> Vec3 {
+        Vec3::new(
+            ((self.x_axis.x * v.x) + (self.y_axis.x * v.y)) + (self.z_axis.x * v.z),
+            ((self.x_axis.y * v.x) + (self.y_axis.y * v.y)) + (self.z_axis.y * v.z),
+            ((self.x_axis.z * v.x) + (self.y_axis.z * v.y)) + (self.z_axis.z * v.z),
+        )
+    }
+}
+
+/// Compact symmetric 2×2 matrix (`3` floats: `xx, xy, yy`) for coupled 2D tangent effective mass.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "bytemuck", derive(bytemuck::Pod, bytemuck::Zeroable))]
+pub struct SymMat2 {
+    /// `(0, 0)` entry.
+    pub xx: f32,
+    /// Off-diagonal `(0, 1) == (1, 0)` entry.
+    pub xy: f32,
+    /// `(1, 1)` entry.
+    pub yy: f32,
+}
+
+impl SymMat2 {
+    /// Multiplies `self * v`.
+    #[inline(always)]
+    pub fn mul_vec2(self, v: Vec2) -> Vec2 {
+        Vec2::new(
+            (self.xx * v.x) + (self.xy * v.y),
+            (self.xy * v.x) + (self.yy * v.y),
+        )
+    }
+
+    /// Computes exact inverse or zero matrix when singular.
+    #[inline(always)]
+    pub fn inverse_or_zero(self) -> Self {
+        let det = (self.xx * self.yy) - (self.xy * self.xy);
+        if abs_f32(det) > 1.0e-20 {
+            let inv = 1.0 / det;
+            Self {
+                xx: self.yy * inv,
+                xy: -self.xy * inv,
+                yy: self.xx * inv,
+            }
+        } else {
+            Self::default()
+        }
+    }
+}
+
+/// Compact symmetric 3×3 matrix (`6` floats) for 3D world-space inverse inertia and rolling mass.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "bytemuck", derive(bytemuck::Pod, bytemuck::Zeroable))]
+pub struct SymMat3 {
+    /// `(0, 0)` entry.
+    pub xx: f32,
+    /// `(1, 1)` entry.
+    pub yy: f32,
+    /// `(2, 2)` entry.
+    pub zz: f32,
+    /// `(0, 1) == (1, 0)` entry.
+    pub xy: f32,
+    /// `(0, 2) == (2, 0)` entry.
+    pub xz: f32,
+    /// `(1, 2) == (2, 1)` entry.
+    pub yz: f32,
+}
+
+impl SymMat3 {
+    /// Diagonal symmetric matrix `diag(xx, yy, zz)`.
+    #[inline(always)]
+    pub const fn from_diagonal(d: Vec3) -> Self {
+        Self {
+            xx: d.x,
+            yy: d.y,
+            zz: d.z,
+            xy: 0.0,
+            xz: 0.0,
+            yz: 0.0,
+        }
+    }
+
+    /// Multiplies `self * v`.
+    #[inline(always)]
+    pub fn mul_vec3(self, v: Vec3) -> Vec3 {
+        Vec3::new(
+            ((self.xx * v.x) + (self.xy * v.y)) + (self.xz * v.z),
+            ((self.xy * v.x) + (self.yy * v.y)) + (self.yz * v.z),
+            ((self.xz * v.x) + (self.yz * v.y)) + (self.zz * v.z),
+        )
+    }
+
+    /// Computes `R * diag(d) * R^T` for world-space inverse inertia tensor rotation.
+    #[inline]
+    pub fn rotate_diagonal(rot: Mat3, d: Vec3) -> Self {
+        let rx = rot.x_axis;
+        let ry = rot.y_axis;
+        let rz = rot.z_axis;
+        Self {
+            xx: ((rx.x * rx.x * d.x) + (ry.x * ry.x * d.y)) + (rz.x * rz.x * d.z),
+            yy: ((rx.y * rx.y * d.x) + (ry.y * ry.y * d.y)) + (rz.y * rz.y * d.z),
+            zz: ((rx.z * rx.z * d.x) + (ry.z * ry.z * d.y)) + (rz.z * rz.z * d.z),
+            xy: ((rx.x * rx.y * d.x) + (ry.x * ry.y * d.y)) + (rz.x * rz.y * d.z),
+            xz: ((rx.x * rx.z * d.x) + (ry.x * ry.z * d.y)) + (rz.x * rz.z * d.z),
+            yz: ((rx.y * rx.z * d.x) + (ry.y * ry.z * d.y)) + (rz.y * rz.z * d.z),
+        }
+    }
+}
+
+/// 2D rigid transform (`f32` position + `Rot2`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "bytemuck", derive(bytemuck::Pod, bytemuck::Zeroable))]
+pub struct Transform2 {
+    /// Translation.
+    pub p: Vec2,
+    /// Orientation.
+    pub q: Rot2,
+}
+
+/// 3D rigid transform (`f32` position + `Quat`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "bytemuck", derive(bytemuck::Pod, bytemuck::Zeroable))]
+pub struct Transform3 {
+    /// Translation.
+    pub p: Vec3,
+    /// Orientation.
+    pub q: Quat,
+}
+
+/// Hybrid double-precision 2D world transform (`f64` position + `f32` `Rot2`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct WorldTransform2F64 {
+    /// World translation in `f64`.
+    pub p: DVec2,
+    /// Orientation in `f32`.
+    pub q: Rot2,
+}
+
+/// Hybrid double-precision 3D world transform (`f64` position + `f32` `Quat`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct WorldTransform3F64 {
+    /// World translation in `f64`.
+    pub p: DVec3,
+    /// Orientation in `f32`.
+    pub q: Quat,
+}
+
+/// 2D axis-aligned bounding box (`f32`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "bytemuck", derive(bytemuck::Pod, bytemuck::Zeroable))]
+pub struct Aabb2 {
+    /// Lower corner.
+    pub min: Vec2,
+    /// Upper corner.
+    pub max: Vec2,
+}
+
+impl Default for Aabb2 {
+    #[inline(always)]
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
+
+impl Aabb2 {
+    /// Inverted empty bounding box (`[+INF, -INF]`).
+    pub const EMPTY: Self = Self {
+        min: Vec2::splat(f32::INFINITY),
+        max: Vec2::splat(f32::NEG_INFINITY),
+    };
+
+    /// Constructs a bounding box from `min` and `max`.
+    #[inline(always)]
+    pub const fn new(min: Vec2, max: Vec2) -> Self {
+        Self { min, max }
+    }
+
+    /// Union of two 2D AABBs.
+    #[inline(always)]
+    pub fn union(self, rhs: Self) -> Self {
+        Self::new(self.min.min(rhs.min), self.max.max(rhs.max))
+    }
+
+    /// Returns `true` if `self` and `rhs` overlap (inclusive boundaries).
+    #[inline(always)]
+    pub fn intersects(self, rhs: Self) -> bool {
+        self.min.x <= rhs.max.x
+            && self.max.x >= rhs.min.x
+            && self.min.y <= rhs.max.y
+            && self.max.y >= rhs.min.y
+    }
+
+    /// Half-perimeter (`w + h`) used for 2D SAH costs.
+    #[inline(always)]
+    pub fn half_perimeter(self) -> f32 {
+        let e = self.max - self.min;
+        e.x + e.y
+    }
+
+    /// Conservative `f32` AABB enclosing `local` translated by `origin: DVec2`.
+    #[inline(always)]
+    pub fn from_f64_offset(local: Self, origin: DVec2) -> Self {
+        Self::new(
+            Vec2::new(
+                narrow_down_f32(origin.x + (local.min.x as f64)),
+                narrow_down_f32(origin.y + (local.min.y as f64)),
+            ),
+            Vec2::new(
+                narrow_up_f32(origin.x + (local.max.x as f64)),
+                narrow_up_f32(origin.y + (local.max.y as f64)),
+            ),
+        )
+    }
+}
+
+/// 3D axis-aligned bounding box (`f32`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "bytemuck", derive(bytemuck::Pod, bytemuck::Zeroable))]
+pub struct Aabb3 {
+    /// Lower corner.
+    pub min: Vec3,
+    /// Upper corner.
+    pub max: Vec3,
+}
+
+impl Default for Aabb3 {
+    #[inline(always)]
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
+
+impl Aabb3 {
+    /// Inverted empty bounding box (`[+INF, -INF]`).
+    pub const EMPTY: Self = Self {
+        min: Vec3::splat(f32::INFINITY),
+        max: Vec3::splat(f32::NEG_INFINITY),
+    };
+
+    /// Constructs a bounding box from `min` and `max`.
+    #[inline(always)]
+    pub const fn new(min: Vec3, max: Vec3) -> Self {
+        Self { min, max }
+    }
+
+    /// Union of two 3D AABBs.
+    #[inline(always)]
+    pub fn union(self, rhs: Self) -> Self {
+        Self::new(self.min.min(rhs.min), self.max.max(rhs.max))
+    }
+
+    /// Returns `true` if `self` and `rhs` overlap (inclusive boundaries).
+    #[inline(always)]
+    pub fn intersects(self, rhs: Self) -> bool {
+        self.min.x <= rhs.max.x
+            && self.max.x >= rhs.min.x
+            && self.min.y <= rhs.max.y
+            && self.max.y >= rhs.min.y
+            && self.min.z <= rhs.max.z
+            && self.max.z >= rhs.min.z
+    }
+
+    /// Half surface area (`xy + yz + zx`) used for 3D SAH costs.
+    #[inline(always)]
+    pub fn half_area(self) -> f32 {
+        let e = self.max - self.min;
+        ((e.x * e.y) + (e.y * e.z)) + (e.z * e.x)
+    }
+
+    /// Center point `(min + max) * 0.5`.
+    #[inline(always)]
+    pub fn center(self) -> Vec3 {
+        (self.min + self.max) * 0.5
+    }
+
+    /// Conservative `f32` AABB enclosing `local` translated by `origin: DVec3`.
+    #[inline(always)]
+    pub fn from_f64_offset(local: Self, origin: DVec3) -> Self {
+        Self::new(
+            Vec3::new(
+                narrow_down_f32(origin.x + (local.min.x as f64)),
+                narrow_down_f32(origin.y + (local.min.y as f64)),
+                narrow_down_f32(origin.z + (local.min.z as f64)),
+            ),
+            Vec3::new(
+                narrow_up_f32(origin.x + (local.max.x as f64)),
+                narrow_up_f32(origin.y + (local.max.y as f64)),
+                narrow_up_f32(origin.z + (local.max.z as f64)),
+            ),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quat_rotation_and_hemisphere_canonicalization_work() {
+        let q = Quat::from_axis_angle(Vec3::Z, core::f32::consts::FRAC_PI_2);
+        let v = q.rotate(Vec3::X);
+        assert!(abs_f32(v.x) < 1.0e-5);
+        assert!(abs_f32(v.y - 1.0) < 1.0e-5);
+        assert!(abs_f32(v.z) < 1.0e-5);
+
+        let neg_q = Quat::from_xyzw(-q.x, -q.y, -q.z, -q.w);
+        assert_eq!(q.canonical_hemisphere(), neg_q.canonical_hemisphere());
+    }
+
+    #[test]
+    fn sym_mat3_diagonal_rotation_matches_mat3() {
+        let q = Quat::from_axis_angle(Vec3::new(0.0, 1.0, 0.0), 0.7);
+        let r = Mat3::from_quat(q);
+        let diag = Vec3::new(2.0, 3.0, 5.0);
+        let world_i = SymMat3::rotate_diagonal(r, diag);
+        let v = Vec3::new(1.0, -2.0, 0.5);
+        let a = world_i.mul_vec3(v);
+        let local = q.inv_rotate(v);
+        let b = q.rotate(Vec3::new(
+            local.x * diag.x,
+            local.y * diag.y,
+            local.z * diag.z,
+        ));
+        assert!((a - b).length() < 1.0e-5);
+    }
+}

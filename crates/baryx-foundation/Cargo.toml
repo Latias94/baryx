@@ -4,12 +4,19 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Zero-dependency deterministic math, SIMD backends, Bvh4, IdPool, and hashing primitives for Baryx."
+description = "Zero-dependency deterministic math, SIMD backends, Bvh4, PagedCowVec, IdPool, and hashing primitives for Baryx."
 
 [features]
 default = ["std"]
 std = []
 detlog = []
+glam = ["dep:glam"]
+bytemuck = ["dep:bytemuck"]
+
+[dependencies]
+blake3 = { workspace = true }
+bytemuck = { workspace = true, optional = true }
+glam = { workspace = true, optional = true }
 
 [lints]
 workspace = true

@@ -49,6 +49,9 @@ baryx-geom2d = { version = "0.1.0", path = "crates/baryx-geom2d", default-featur
 baryx-geom3d = { version = "0.1.0", path = "crates/baryx-geom3d", default-features = false }
 baryx-2d = { version = "0.1.0", path = "crates/baryx-2d", default-features = false }
 baryx-3d = { version = "0.1.0", path = "crates/baryx-3d", default-features = false }
+blake3 = { version = "1.8", default-features = false, features = ["pure"] }
+bytemuck = { version = "1.25", default-features = false, features = ["derive"] }
+glam = { version = "0.34", default-features = false, features = ["libm", "f64"] }
 
 [features]
 default = ["std", "2d", "3d"]
@@ -61,6 +64,8 @@ std = [
 "2d" = ["dep:baryx-2d"]
 "3d" = ["dep:baryx-3d"]
 f64-world = ["baryx-2d?/f64-world", "baryx-3d?/f64-world"]
+glam = ["baryx-foundation/glam"]
+bytemuck = ["baryx-foundation/bytemuck"]
 
 [dependencies]
 baryx-foundation = { workspace = true }

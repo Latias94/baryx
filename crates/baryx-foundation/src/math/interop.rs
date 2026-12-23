@@ -1,0 +1,127 @@
+//! Optional zero-cost `glam` public boundary conversions (ADR-0001).
+
+use super::types::*;
+
+impl From<glam::Vec2> for Vec2 {
+    #[inline(always)]
+    fn from(v: glam::Vec2) -> Self {
+        Self::new(v.x, v.y)
+    }
+}
+
+impl From<Vec2> for glam::Vec2 {
+    #[inline(always)]
+    fn from(v: Vec2) -> Self {
+        Self::new(v.x, v.y)
+    }
+}
+
+impl From<glam::Vec3> for Vec3 {
+    #[inline(always)]
+    fn from(v: glam::Vec3) -> Self {
+        Self::new(v.x, v.y, v.z)
+    }
+}
+
+impl From<Vec3> for glam::Vec3 {
+    #[inline(always)]
+    fn from(v: Vec3) -> Self {
+        Self::new(v.x, v.y, v.z)
+    }
+}
+
+impl From<glam::DVec2> for DVec2 {
+    #[inline(always)]
+    fn from(v: glam::DVec2) -> Self {
+        Self::new(v.x, v.y)
+    }
+}
+
+impl From<DVec2> for glam::DVec2 {
+    #[inline(always)]
+    fn from(v: DVec2) -> Self {
+        Self::new(v.x, v.y)
+    }
+}
+
+impl From<glam::DVec3> for DVec3 {
+    #[inline(always)]
+    fn from(v: glam::DVec3) -> Self {
+        Self::new(v.x, v.y, v.z)
+    }
+}
+
+impl From<DVec3> for glam::DVec3 {
+    #[inline(always)]
+    fn from(v: DVec3) -> Self {
+        Self::new(v.x, v.y, v.z)
+    }
+}
+
+impl From<glam::Quat> for Quat {
+    #[inline(always)]
+    fn from(q: glam::Quat) -> Self {
+        let [x, y, z, w] = q.to_array();
+        Self::from_xyzw(x, y, z, w)
+    }
+}
+
+impl From<Quat> for glam::Quat {
+    #[inline(always)]
+    fn from(q: Quat) -> Self {
+        Self::from_xyzw(q.x, q.y, q.z, q.w)
+    }
+}
+
+impl From<glam::Mat2> for Mat2 {
+    #[inline(always)]
+    fn from(m: glam::Mat2) -> Self {
+        Self {
+            x_axis: m.x_axis.into(),
+            y_axis: m.y_axis.into(),
+        }
+    }
+}
+
+impl From<Mat2> for glam::Mat2 {
+    #[inline(always)]
+    fn from(m: Mat2) -> Self {
+        Self::from_cols(m.x_axis.into(), m.y_axis.into())
+    }
+}
+
+impl From<glam::Mat3> for Mat3 {
+    #[inline(always)]
+    fn from(m: glam::Mat3) -> Self {
+        Self {
+            x_axis: m.x_axis.into(),
+            y_axis: m.y_axis.into(),
+            z_axis: m.z_axis.into(),
+        }
+    }
+}
+
+impl From<Mat3> for glam::Mat3 {
+    #[inline(always)]
+    fn from(m: Mat3) -> Self {
+        Self::from_cols(m.x_axis.into(), m.y_axis.into(), m.z_axis.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn glam_roundtrip_is_bit_exact() {
+        let gv = glam::Vec3::new(1.25, -2.5, 3.75);
+        let bv: Vec3 = gv.into();
+        let back: glam::Vec3 = bv.into();
+        assert_eq!(gv, back);
+
+        let gq = glam::Quat::from_xyzw(0.1, 0.2, 0.3, 0.927_361_85);
+        let bq: Quat = gq.into();
+        let back_q: glam::Quat = bq.into();
+        assert_eq!(gq, back_q);
+    }
+}

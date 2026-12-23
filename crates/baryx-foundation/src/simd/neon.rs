@@ -1,0 +1,323 @@
+//! `aarch64` NEON (`W4`) deterministic SIMD backend (zero FMA, canonical `min`/`max`).
+
+use core::arch::aarch64::*;
+
+use super::{Simd, Simd4, SimdLevel, sealed};
+
+/// Zero-sized capability token for baseline `aarch64` NEON (`W4`).
+#[derive(Copy, Clone, Debug, Default)]
+pub struct NeonToken;
+
+impl sealed::Sealed for NeonToken {}
+
+impl Simd for NeonToken {
+    const LANES: usize = 4;
+    const LEVEL: SimdLevel = SimdLevel::Neon;
+
+    type F32s = float32x4_t;
+    type U32s = uint32x4_t;
+    type Mask = uint32x4_t;
+
+    #[inline(always)]
+    fn splat_f32(self, value: f32) -> Self::F32s {
+        // SAFETY: NEON is baseline on all `aarch64` targets.
+        unsafe { vdupq_n_f32(value) }
+    }
+
+    #[inline(always)]
+    fn load_f32s(self, slice: &[f32]) -> Self::F32s {
+        assert!(
+            slice.len() >= 4,
+            "NEON load requires at least 4 f32 elements"
+        );
+        // SAFETY: Bounds asserted above; NEON `vld1q_f32` supports unaligned pointers.
+        unsafe { vld1q_f32(slice.as_ptr()) }
+    }
+
+    #[inline(always)]
+    fn store_f32s(self, v: Self::F32s, slice: &mut [f32]) {
+        assert!(
+            slice.len() >= 4,
+            "NEON store requires at least 4 f32 elements"
+        );
+        // SAFETY: Bounds asserted above; NEON `vst1q_f32` supports unaligned pointers.
+        unsafe { vst1q_f32(slice.as_mut_ptr(), v) }
+    }
+
+    #[inline(always)]
+    fn splat_u32(self, value: u32) -> Self::U32s {
+        // SAFETY: NEON is baseline on all `aarch64` targets.
+        unsafe { vdupq_n_u32(value) }
+    }
+
+    #[inline(always)]
+    fn load_u32s(self, slice: &[u32]) -> Self::U32s {
+        assert!(
+            slice.len() >= 4,
+            "NEON load requires at least 4 u32 elements"
+        );
+        // SAFETY: Bounds asserted above; NEON `vld1q_u32` supports unaligned pointers.
+        unsafe { vld1q_u32(slice.as_ptr()) }
+    }
+
+    #[inline(always)]
+    fn store_u32s(self, v: Self::U32s, slice: &mut [u32]) {
+        assert!(
+            slice.len() >= 4,
+            "NEON store requires at least 4 u32 elements"
+        );
+        // SAFETY: Bounds asserted above; NEON `vst1q_u32` supports unaligned pointers.
+        unsafe { vst1q_u32(slice.as_mut_ptr(), v) }
+    }
+
+    #[inline(always)]
+    fn f32_to_bits(self, v: Self::F32s) -> Self::U32s {
+        // SAFETY: NEON is baseline on all `aarch64` targets.
+        unsafe { vreinterpretq_u32_f32(v) }
+    }
+
+    #[inline(always)]
+    fn bits_to_f32(self, v: Self::U32s) -> Self::F32s {
+        // SAFETY: NEON is baseline on all `aarch64` targets.
+        unsafe { vreinterpretq_f32_u32(v) }
+    }
+
+    #[inline(always)]
+    fn add(self, a: Self::F32s, b: Self::F32s) -> Self::F32s {
+        // SAFETY: NEON is baseline on all `aarch64` targets.
+        unsafe { vaddq_f32(a, b) }
+    }
+
+    #[inline(always)]
+    fn sub(self, a: Self::F32s, b: Self::F32s) -> Self::F32s {
+        // SAFETY: NEON is baseline on all `aarch64` targets.
+        unsafe { vsubq_f32(a, b) }
+    }
+
+    #[inline(always)]
+    fn mul(self, a: Self::F32s, b: Self::F32s) -> Self::F32s {
+        // SAFETY: NEON is baseline on all `aarch64` targets.
+        unsafe { vmulq_f32(a, b) }
+    }
+
+    #[inline(always)]
+    fn div(self, a: Self::F32s, b: Self::F32s) -> Self::F32s {
+        // SAFETY: AArch64 NEON `vdivq_f32` is IEEE-754 exact.
+        unsafe { vdivq_f32(a, b) }
+    }
+
+    #[inline(always)]
+    fn sqrt(self, a: Self::F32s) -> Self::F32s {
+        // SAFETY: AArch64 NEON `vsqrtq_f32` is IEEE-754 exact.
+        unsafe { vsqrtq_f32(a) }
+    }
+
+    #[inline(always)]
+    fn neg(self, a: Self::F32s) -> Self::F32s {
+        // SAFETY: NEON `vnegq_f32` flips the sign bit identically to SSE XOR -0.0.
+        unsafe { vnegq_f32(a) }
+    }
+
+    #[inline(always)]
+    fn abs(self, a: Self::F32s) -> Self::F32s {
+        // SAFETY: NEON `vabsq_f32` clears the sign bit (`abs(-0.0) == +0.0`).
+        unsafe { vabsq_f32(a) }
+    }
+
+    #[inline(always)]
+    fn min(self, a: Self::F32s, b: Self::F32s) -> Self::F32s {
+        // SAFETY: Uses `vcltq + vbslq` to match exact `(a < b) ? a : b` on `-0.0` and NaN.
+        unsafe { vbslq_f32(vcltq_f32(a, b), a, b) }
+    }
+
+    #[inline(always)]
+    fn max(self, a: Self::F32s, b: Self::F32s) -> Self::F32s {
+        // SAFETY: Uses `vcgtq + vbslq` to match exact `(a > b) ? a : b` on `-0.0` and NaN.
+        unsafe { vbslq_f32(vcgtq_f32(a, b), a, b) }
+    }
+
+    #[inline(always)]
+    fn max_zero(self, a: Self::F32s) -> Self::F32s {
+        // SAFETY: NEON `vmaxq_f32(a, +0.0)` returns `+0.0` on `±0.0` in 1 instruction.
+        unsafe { vmaxq_f32(a, vdupq_n_f32(0.0)) }
+    }
+
+    #[inline(always)]
+    fn min_distinct(self, a: Self::F32s, b: Self::F32s) -> Self::F32s {
+        // SAFETY: Precondition guarantees distinct finite non-negative lanes; 1 instruction.
+        unsafe { vminq_f32(a, b) }
+    }
+
+    #[inline(always)]
+    fn cmp_lt(self, a: Self::F32s, b: Self::F32s) -> Self::Mask {
+        // SAFETY: NEON is baseline on all `aarch64` targets.
+        unsafe { vcltq_f32(a, b) }
+    }
+
+    #[inline(always)]
+    fn cmp_le(self, a: Self::F32s, b: Self::F32s) -> Self::Mask {
+        // SAFETY: NEON is baseline on all `aarch64` targets.
+        unsafe { vcleq_f32(a, b) }
+    }
+
+    #[inline(always)]
+    fn cmp_gt(self, a: Self::F32s, b: Self::F32s) -> Self::Mask {
+        // SAFETY: NEON is baseline on all `aarch64` targets.
+        unsafe { vcgtq_f32(a, b) }
+    }
+
+    #[inline(always)]
+    fn cmp_ge(self, a: Self::F32s, b: Self::F32s) -> Self::Mask {
+        // SAFETY: NEON is baseline on all `aarch64` targets.
+        unsafe { vcgeq_f32(a, b) }
+    }
+
+    #[inline(always)]
+    fn cmp_eq(self, a: Self::F32s, b: Self::F32s) -> Self::Mask {
+        // SAFETY: NEON is baseline on all `aarch64` targets.
+        unsafe { vceqq_f32(a, b) }
+    }
+
+    #[inline(always)]
+    fn mask_and(self, a: Self::Mask, b: Self::Mask) -> Self::Mask {
+        // SAFETY: NEON is baseline on all `aarch64` targets.
+        unsafe { vandq_u32(a, b) }
+    }
+
+    #[inline(always)]
+    fn mask_or(self, a: Self::Mask, b: Self::Mask) -> Self::Mask {
+        // SAFETY: NEON is baseline on all `aarch64` targets.
+        unsafe { vorrq_u32(a, b) }
+    }
+
+    #[inline(always)]
+    fn mask_andnot(self, a: Self::Mask, b: Self::Mask) -> Self::Mask {
+        // SAFETY: NEON `vbicq_u32(b, a)` computes `b & !a`.
+        unsafe { vbicq_u32(b, a) }
+    }
+
+    #[inline(always)]
+    fn mask_not(self, a: Self::Mask) -> Self::Mask {
+        // SAFETY: NEON is baseline on all `aarch64` targets.
+        unsafe { vmvnq_u32(a) }
+    }
+
+    #[inline(always)]
+    fn bitmask(self, m: Self::Mask) -> u32 {
+        // SAFETY: NEON horizontal weighted sum extracts 4-bit lane mask in 2 instructions.
+        unsafe {
+            let weights = vld1q_u32([1u32, 2, 4, 8].as_ptr());
+            vaddvq_u32(vandq_u32(m, weights))
+        }
+    }
+
+    #[inline(always)]
+    fn select(self, m: Self::Mask, if_true: Self::F32s, if_false: Self::F32s) -> Self::F32s {
+        // SAFETY: NEON is baseline on all `aarch64` targets.
+        unsafe { vbslq_f32(m, if_true, if_false) }
+    }
+
+    #[inline(always)]
+    fn select_u32(self, m: Self::Mask, if_true: Self::U32s, if_false: Self::U32s) -> Self::U32s {
+        // SAFETY: NEON is baseline on all `aarch64` targets.
+        unsafe { vbslq_u32(m, if_true, if_false) }
+    }
+
+    #[inline(always)]
+    fn bit_and_u32(self, a: Self::U32s, b: Self::U32s) -> Self::U32s {
+        // SAFETY: NEON is baseline on all `aarch64` targets.
+        unsafe { vandq_u32(a, b) }
+    }
+
+    #[inline(always)]
+    fn bit_or_u32(self, a: Self::U32s, b: Self::U32s) -> Self::U32s {
+        // SAFETY: NEON is baseline on all `aarch64` targets.
+        unsafe { vorrq_u32(a, b) }
+    }
+
+    #[inline(always)]
+    fn bit_xor_u32(self, a: Self::U32s, b: Self::U32s) -> Self::U32s {
+        // SAFETY: NEON is baseline on all `aarch64` targets.
+        unsafe { veorq_u32(a, b) }
+    }
+
+    #[inline(always)]
+    fn add_u32(self, a: Self::U32s, b: Self::U32s) -> Self::U32s {
+        // SAFETY: NEON is baseline on all `aarch64` targets.
+        unsafe { vaddq_u32(a, b) }
+    }
+
+    #[inline(always)]
+    fn sub_u32(self, a: Self::U32s, b: Self::U32s) -> Self::U32s {
+        // SAFETY: NEON is baseline on all `aarch64` targets.
+        unsafe { vsubq_u32(a, b) }
+    }
+
+    #[inline(always)]
+    fn shl_u32<const N: i32>(self, a: Self::U32s) -> Self::U32s {
+        // SAFETY: NEON variable shift by splatted positive constant `N`.
+        unsafe { vshlq_u32(a, vdupq_n_s32(N)) }
+    }
+
+    #[inline(always)]
+    fn shr_u32<const N: i32>(self, a: Self::U32s) -> Self::U32s {
+        // SAFETY: NEON variable shift by splatted negative constant `-N`.
+        unsafe { vshlq_u32(a, vdupq_n_s32(-N)) }
+    }
+
+    #[inline(always)]
+    fn cmp_eq_u32(self, a: Self::U32s, b: Self::U32s) -> Self::Mask {
+        // SAFETY: NEON is baseline on all `aarch64` targets.
+        unsafe { vceqq_u32(a, b) }
+    }
+
+    #[inline(always)]
+    fn embed_index(self, positive_val: Self::F32s, base_index: u32) -> Self::F32s {
+        // SAFETY: NEON is baseline on all `aarch64` targets.
+        unsafe {
+            let bits = vreinterpretq_u32_f32(positive_val);
+            let cleared = vandq_u32(bits, vdupq_n_u32(!0x7F));
+            let lanes = vld1q_u32(
+                [
+                    base_index & 0x7F,
+                    (base_index + 1) & 0x7F,
+                    (base_index + 2) & 0x7F,
+                    (base_index + 3) & 0x7F,
+                ]
+                .as_ptr(),
+            );
+            vreinterpretq_f32_u32(vorrq_u32(cleared, lanes))
+        }
+    }
+
+    #[inline(always)]
+    fn min_index(self, embedded: Self::F32s) -> u32 {
+        // SAFETY: NEON `vminvq_f32` across distinct positive lanes extracts the minimum value.
+        unsafe { vminvq_f32(embedded).to_bits() & 0x7F }
+    }
+}
+
+impl Simd4 for NeonToken {
+    #[inline(always)]
+    fn transpose_4x4(
+        self,
+        r0: Self::F32s,
+        r1: Self::F32s,
+        r2: Self::F32s,
+        r3: Self::F32s,
+    ) -> (Self::F32s, Self::F32s, Self::F32s, Self::F32s) {
+        // SAFETY: NEON is baseline on all `aarch64` targets.
+        unsafe {
+            let t0 = vzip1q_f32(r0, r2);
+            let t1 = vzip2q_f32(r0, r2);
+            let t2 = vzip1q_f32(r1, r3);
+            let t3 = vzip2q_f32(r1, r3);
+            (
+                vzip1q_f32(t0, t2),
+                vzip2q_f32(t0, t2),
+                vzip1q_f32(t1, t3),
+                vzip2q_f32(t1, t3),
+            )
+        }
+    }
+}
