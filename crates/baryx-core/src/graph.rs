@@ -20,11 +20,59 @@ const DYNAMIC_COLOR_MASK: u32 = (1u32 << DYNAMIC_COLOR_COUNT) - 1;
 /// Bitmask covering dynamic–static/kinematic parallel colors `24..=30`.
 const STATIC_COLOR_MASK: u32 = 0x7F00_0000;
 
+/// Exclusive write domain used by graph coloring.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SolverOwner {
+    /// Independent dynamic body.
+    Rigid(u32),
+    /// Whole reduced-coordinate tree.
+    Articulation(u32),
+}
+/// Solver operand with explicit access semantics.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SolverParticipant {
+    /// Independent dynamic body.
+    Rigid(u32),
+    /// A link writes shared articulation state.
+    Link {
+        /// Tree slot.
+        articulation: u32,
+        /// Link within the tree.
+        link: u32,
+    },
+    /// Static or kinematic operand.
+    ReadOnly(u32),
+}
+impl SolverParticipant {
+    /// Returns the write domain, if any.
+    pub fn owner(self) -> Option<SolverOwner> {
+        match self {
+            Self::Rigid(i) => Some(SolverOwner::Rigid(i)),
+            Self::Link { articulation, .. } => Some(SolverOwner::Articulation(articulation)),
+            Self::ReadOnly(_) => None,
+        }
+    }
+}
+/// Physical solver pass in strict ground-last order.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ColorStage {
+    /// Parallel dynamic color.
+    Dynamic(usize),
+    /// Serial dynamic spill.
+    DynamicOverflow,
+    /// Parallel ground color.
+    Static(usize),
+    /// Serial ground spill.
+    StaticOverflow,
+}
+
 /// Single color bucket storing indices of mutually body-disjoint constraints.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ColorBucket {
     /// Contact constraint indices assigned to this color.
     pub contacts: Vec<u32>,
+    /// Mesh pairs and their manifold counts, separate from convex batches.
+    pub mesh_contacts: Vec<(u32, u8)>,
     /// Joint constraint indices assigned to this color.
     pub joints: Vec<u32>,
 }
@@ -34,13 +82,40 @@ impl ColorBucket {
     #[inline]
     pub fn clear_preserving_capacity(&mut self) {
         self.contacts.clear();
+        self.mesh_contacts.clear();
         self.joints.clear();
+    }
+
+    /// Stable counting sort using reusable storage. Counts above eight sort to the end.
+    pub fn sort_mesh_contacts(&mut self, scratch: &mut Vec<(u32, u8)>) {
+        let mut starts = [0usize; 10];
+        for &(_, count) in &self.mesh_contacts {
+            starts[count.min(9) as usize] += 1;
+        }
+        let mut offset = 0;
+        for n in &mut starts {
+            let len = *n;
+            *n = offset;
+            offset += len;
+        }
+        scratch.resize(offset, (0, 0));
+        for &item in &self.mesh_contacts {
+            let start = &mut starts[item.1.min(9) as usize];
+            scratch[*start] = item;
+            *start += 1;
+        }
+        self.mesh_contacts.copy_from_slice(scratch);
+    }
+    fn copy_into(&self, dst: &mut Self) {
+        dst.contacts.clone_from(&self.contacts);
+        dst.joints.clone_from(&self.joints);
+        dst.mesh_contacts.clone_from(&self.mesh_contacts);
     }
 
     /// Total constraints in this color.
     #[inline(always)]
     pub fn total_count(&self) -> usize {
-        self.contacts.len() + self.joints.len()
+        self.contacts.len() + self.joints.len() + self.mesh_contacts.len()
     }
 }
 
@@ -49,6 +124,10 @@ impl ColorBucket {
 pub struct ConstraintGraph {
     /// Transposed color occupancy bitmask per body index (`bit c == 1` iff occupied in color `c`).
     body_color_masks: Vec<u32>,
+    articulation_masks: Vec<u32>,
+    dynamic_overflow: ColorBucket,
+    static_overflow: ColorBucket,
+    mesh_scratch: Vec<(u32, u8)>,
     /// 31 parallel colors (`0..=30`) + 1 serial scalar overflow color (`31`).
     colors: [ColorBucket; GRAPH_COLOR_COUNT],
 }
@@ -64,6 +143,10 @@ impl ConstraintGraph {
     pub fn new() -> Self {
         Self {
             body_color_masks: Vec::new(),
+            articulation_masks: Vec::new(),
+            dynamic_overflow: ColorBucket::default(),
+            static_overflow: ColorBucket::default(),
+            mesh_scratch: Vec::new(),
             colors: core::array::from_fn(|_| ColorBucket::default()),
         }
     }
@@ -80,6 +163,9 @@ impl ConstraintGraph {
     /// Clears all color buckets and per-body occupancy masks while preserving all heap buffers.
     pub fn clear_preserving_capacity(&mut self) {
         self.body_color_masks.fill(0);
+        self.articulation_masks.fill(0);
+        self.dynamic_overflow.clear_preserving_capacity();
+        self.static_overflow.clear_preserving_capacity();
         for bucket in &mut self.colors {
             bucket.clear_preserving_capacity();
         }
@@ -90,88 +176,141 @@ impl ConstraintGraph {
         dst.body_color_masks.clear();
         dst.body_color_masks
             .extend_from_slice(&self.body_color_masks);
-        for (src_b, dst_b) in self.colors.iter().zip(dst.colors.iter_mut()) {
-            dst_b.contacts.clear();
-            dst_b.contacts.extend_from_slice(&src_b.contacts);
-            dst_b.joints.clear();
-            dst_b.joints.extend_from_slice(&src_b.joints);
+        dst.articulation_masks.clone_from(&self.articulation_masks);
+        self.dynamic_overflow.copy_into(&mut dst.dynamic_overflow);
+        self.static_overflow.copy_into(&mut dst.static_overflow);
+        for (src, target) in self.colors.iter().zip(&mut dst.colors) {
+            src.copy_into(target);
         }
     }
-
-    /// Finds and marks a conflict-free color for `dynamic_body_indices` (`&[u32]` slice supporting
-    /// 1-body static/kinematic contacts, 2-body dynamic constraints, and K-body `UserConstraint`s).
-    ///
-    /// Returns the assigned color index in `0..32` (`OVERFLOW_COLOR_INDEX` if saturated).
-    #[inline]
-    pub fn reserve_color(&mut self, dynamic_body_indices: &[u32]) -> usize {
-        if dynamic_body_indices.is_empty() {
+    /// Reserves a rigid-only color without constructing a temporary owner list.
+    pub fn reserve_color(&mut self, bodies: &[u32]) -> usize {
+        self.reserve(bodies.iter().copied().map(SolverOwner::Rigid))
+    }
+    /// Reserves a conflict-free color across both independent owner namespaces.
+    pub fn reserve_color_owners(&mut self, owners: &[SolverOwner]) -> usize {
+        self.reserve(owners.iter().copied())
+    }
+    fn reserve(&mut self, owners: impl ExactSizeIterator<Item = SolverOwner> + Clone) -> usize {
+        if owners.len() == 0 {
             return OVERFLOW_COLOR_INDEX;
         }
-        // Any constraint referencing the same dynamic body more than once cannot safely execute in
-        // a parallel disjoint color and must route to serial overflow color 31.
-        for i in 0..dynamic_body_indices.len() {
-            for j in (i + 1)..dynamic_body_indices.len() {
-                if dynamic_body_indices[i] == dynamic_body_indices[j] {
-                    return OVERFLOW_COLOR_INDEX;
-                }
+        let mut used = 0;
+        for (pos, owner) in owners.clone().enumerate() {
+            if owners.clone().take(pos).any(|prev| prev == owner) {
+                return OVERFLOW_COLOR_INDEX;
             }
+            let (masks, id) = match owner {
+                SolverOwner::Rigid(i) => (&mut self.body_color_masks, i),
+                SolverOwner::Articulation(i) => (&mut self.articulation_masks, i),
+            };
+            if id == u32::MAX {
+                return OVERFLOW_COLOR_INDEX;
+            }
+            let i = id as usize;
+            if masks.len() <= i {
+                masks.resize(i + 1, 0);
+            }
+            used |= masks[i];
         }
-
-        let max_idx = dynamic_body_indices.iter().copied().max().unwrap_or(0) as usize;
-        self.ensure_body_capacity(max_idx + 1);
-
-        let color_index = if dynamic_body_indices.len() == 1 {
-            // Dynamic-static / dynamic-kinematic: search descending `30..=24` so ground solves last.
-            let mask = self.body_color_masks[dynamic_body_indices[0] as usize];
-            let free = (!mask) & STATIC_COLOR_MASK;
-            if free != 0 {
-                (31 - free.leading_zeros()) as usize
+        let ground = owners.len() == 1;
+        let free = !used
+            & if ground {
+                STATIC_COLOR_MASK
             } else {
-                OVERFLOW_COLOR_INDEX
-            }
+                DYNAMIC_COLOR_MASK
+            };
+        if free == 0 {
+            return OVERFLOW_COLOR_INDEX;
+        }
+        let color = if ground {
+            31 - free.leading_zeros()
         } else {
-            // Dynamic-dynamic (or K-body custom constraint): search ascending `0..24`.
-            let mut combined = 0u32;
-            for &idx in dynamic_body_indices {
-                combined |= self.body_color_masks[idx as usize];
-            }
-            let free = (!combined) & DYNAMIC_COLOR_MASK;
-            if free != 0 {
-                free.trailing_zeros() as usize
-            } else {
-                OVERFLOW_COLOR_INDEX
-            }
+            free.trailing_zeros()
         };
-
-        if color_index != OVERFLOW_COLOR_INDEX {
-            let bit = 1u32 << (color_index as u32);
-            for &idx in dynamic_body_indices {
-                self.body_color_masks[idx as usize] |= bit;
-            }
+        for owner in owners {
+            let mask = match owner {
+                SolverOwner::Rigid(i) => &mut self.body_color_masks[i as usize],
+                SolverOwner::Articulation(i) => &mut self.articulation_masks[i as usize],
+            };
+            *mask |= 1 << color;
         }
-        color_index
+        color as usize
     }
-
-    /// Assigns a contact index into a conflict-free color for the given dynamic body indices.
-    #[inline]
-    pub fn add_contact(&mut self, contact_index: u32, dynamic_body_indices: &[u32]) -> usize {
-        let color = self.reserve_color(dynamic_body_indices);
-        self.colors[color].contacts.push(contact_index);
+    // Retain logical bucket 31 for existing 2D callers.
+    fn insert(&mut self, color: usize, ground: bool, mut add: impl FnMut(&mut ColorBucket)) {
+        add(&mut self.colors[color]);
+        if color == OVERFLOW_COLOR_INDEX {
+            add(if ground {
+                &mut self.static_overflow
+            } else {
+                &mut self.dynamic_overflow
+            });
+        }
+    }
+    /// Assigns a convex contact to a rigid-only color.
+    pub fn add_contact(&mut self, index: u32, bodies: &[u32]) -> usize {
+        let color = self.reserve_color(bodies);
+        self.insert(color, bodies.len() == 1, |b| b.contacts.push(index));
         color
     }
-
-    /// Assigns a joint index into a conflict-free color for the given dynamic body indices.
-    #[inline]
-    pub fn add_joint(&mut self, joint_index: u32, dynamic_body_indices: &[u32]) -> usize {
-        let color = self.reserve_color(dynamic_body_indices);
-        self.colors[color].joints.push(joint_index);
+    /// Assigns a joint to a rigid-only color.
+    pub fn add_joint(&mut self, index: u32, bodies: &[u32]) -> usize {
+        let color = self.reserve_color(bodies);
+        self.insert(color, bodies.len() == 1, |b| b.joints.push(index));
         color
     }
+    /// Adds a mesh pair as one lane irrespective of its manifold count.
+    pub fn add_mesh_contact(
+        &mut self,
+        index: u32,
+        count: u8,
+        owners: &[SolverOwner],
+    ) -> Option<usize> {
+        if !(1..=8).contains(&count) {
+            return None;
+        }
+        let color = self.reserve_color_owners(owners);
+        self.insert(color, owners.len() == 1, |b| {
+            b.mesh_contacts.push((index, count))
+        });
+        Some(color)
+    }
+    /// Groups mesh pairs after coloring while retaining insertion order within each count.
+    pub fn sort_mesh_contacts(&mut self) {
+        for b in self
+            .colors
+            .iter_mut()
+            .chain([&mut self.dynamic_overflow, &mut self.static_overflow])
+        {
+            b.sort_mesh_contacts(&mut self.mesh_scratch);
+        }
+    }
+    /// Serial dynamic constraints.
+    pub fn dynamic_overflow(&self) -> &ColorBucket {
+        &self.dynamic_overflow
+    }
+    /// Serial ground constraints.
+    pub fn static_overflow(&self) -> &ColorBucket {
+        &self.static_overflow
+    }
+    /// Visits each physical bucket once, including empty passes.
+    pub fn ordered_color_stages(&self) -> impl Iterator<Item = (ColorStage, &ColorBucket)> {
+        (0..DYNAMIC_COLOR_COUNT)
+            .map(|i| (ColorStage::Dynamic(i), &self.colors[i]))
+            .chain([(ColorStage::DynamicOverflow, &self.dynamic_overflow)])
+            .chain(
+                (DYNAMIC_COLOR_COUNT..OVERFLOW_COLOR_INDEX)
+                    .map(|i| (ColorStage::Static(i), &self.colors[i])),
+            )
+            .chain([(ColorStage::StaticOverflow, &self.static_overflow)])
+    }
 
+    /// Out-of-range indices route to serial overflow. Use get_color to detect invalid inputs.
     /// Returns a read-only reference to color bucket `color_index` (`0..32`).
     #[inline(always)]
     pub fn color(&self, color_index: usize) -> &ColorBucket {
-        &self.colors[color_index]
+        &self.colors[color_index.min(OVERFLOW_COLOR_INDEX)]
     }
 
     /// Checked read-only accessor for color bucket `color_index` (`0..32`).
@@ -251,5 +390,42 @@ mod tests {
             static_graph.add_joint(100, &[1, 2, 1]),
             OVERFLOW_COLOR_INDEX
         );
+    }
+
+    #[test]
+    fn tree_conflicts_and_ground_last_overflow() {
+        let mut g = ConstraintGraph::new();
+        for link in 0..2 {
+            let tree = SolverParticipant::Link {
+                articulation: 0,
+                link,
+            }
+            .owner()
+            .unwrap();
+            assert_eq!(
+                g.reserve_color_owners(&[tree, SolverOwner::Rigid(link)]),
+                link as usize
+            );
+        }
+        g.clear_preserving_capacity();
+        for i in 0..25 {
+            g.add_contact(i, &[0, i + 1]);
+        }
+        for i in 25..33 {
+            g.add_contact(i, &[0]);
+        }
+        let stages: Vec<_> = g.ordered_color_stages().collect();
+        assert_eq!(
+            stages[24],
+            (ColorStage::DynamicOverflow, g.dynamic_overflow())
+        );
+        assert_eq!(stages[24].1.contacts, [24]);
+        assert_eq!(stages[25].0, ColorStage::Static(24));
+        assert_eq!(stages[32].1.contacts, [32]);
+        for (i, n) in [(1, 8), (2, 2), (3, 4), (4, 2)] {
+            g.add_mesh_contact(i, n, &[SolverOwner::Articulation(i)]);
+        }
+        g.sort_mesh_contacts();
+        assert_eq!(g.color(30).mesh_contacts, [(2, 2), (4, 2), (3, 4), (1, 8)]);
     }
 }

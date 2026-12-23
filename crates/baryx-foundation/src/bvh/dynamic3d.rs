@@ -1,0 +1,978 @@
+//! Incremental fat bounds with immutable Mode-A publication (ADR-0005).
+#![warn(missing_docs)]
+use super::{
+    Bvh4BuildScratch3d, Bvh4Leaf3d, Bvh4Node3d, CHILD_INDEX_MASK, CollisionFilter, EMPTY_SLOT,
+    IS_LEAF_BIT, Ray3d, RayHit3d, tree3d::Bvh4Tree3d as SahTree,
+};
+use super::{RayHit3dF64, tree3d::StaticChunkBvh4_3d as SahChunk};
+use crate::math::DVec3;
+use crate::{
+    error::PhysicsError,
+    math::{Aabb3, Vec3, abs_f32, canonicalize_zero_f32, max_f32, min_f32},
+    simd::{Simd4, Simd4Dispatch, SimdMode, dispatch_simd4},
+};
+use alloc::{sync::Arc, vec::Vec};
+
+/// Immutable chunk with a double-precision world origin and a local query tree.
+#[derive(Clone, Debug)]
+pub struct StaticChunkBvh4_3d {
+    /// Chunk anchor in world space.
+    pub origin: DVec3,
+    /// Local hierarchy, usable directly by moved-proxy queries.
+    pub tree: Arc<Bvh4Tree3d>,
+}
+impl StaticChunkBvh4_3d {
+    /// Builds a static BLAS from chunk-local bounds.
+    pub fn prepare(origin: DVec3, local_leaves: Vec<Bvh4Leaf3d>) -> Self {
+        let chunk = SahChunk::prepare(origin, local_leaves);
+        Self {
+            origin,
+            tree: Arc::new(Bvh4Tree3d {
+                storage: Storage::Static(chunk),
+            }),
+        }
+    }
+    /// Conservative world bounds for TLAS insertion.
+    pub fn world_bounds_f32(&self) -> Aabb3 {
+        if let Storage::Static(chunk) = &self.tree.storage
+            && chunk.origin == self.origin
+        {
+            return chunk.world_bounds_f32();
+        }
+        Aabb3::from_f64_offset(self.tree.root_bounds(), self.origin)
+    }
+    /// Evaluates a nearby ray in chunk-local coordinates.
+    pub fn cast_ray_f64(
+        &self,
+        world_origin: DVec3,
+        dir: Vec3,
+        max_t: f32,
+        filter: CollisionFilter,
+        mode: SimdMode,
+        leaf_eval: impl FnMut(&Bvh4Leaf3d, f32, f32) -> Option<f32>,
+    ) -> Option<RayHit3d> {
+        if let Storage::Static(chunk) = &self.tree.storage
+            && chunk.origin == self.origin
+        {
+            return chunk.cast_ray_f64(world_origin, dir, max_t, filter, mode, leaf_eval);
+        }
+        self.tree.cast_ray(
+            Ray3d {
+                origin: world_origin.sub_to_f32(self.origin),
+                dir,
+                max_t,
+            },
+            filter,
+            mode,
+            leaf_eval,
+        )
+    }
+    /// Clips and rebases distant rays at the chunk boundary in double precision.
+    /// Requires a static BLAS built by prepare or build_sah.
+    pub fn cast_ray_f64_rebased(
+        &self,
+        world_origin: DVec3,
+        dir: Vec3,
+        max_t: f64,
+        filter: CollisionFilter,
+        mode: SimdMode,
+        leaf_eval: impl FnMut(&Bvh4Leaf3d, Vec3, f32, f32) -> Option<f32>,
+    ) -> Option<RayHit3dF64> {
+        let Storage::Static(chunk) = &self.tree.storage else {
+            return None;
+        };
+        if chunk.origin == self.origin {
+            return chunk.cast_ray_f64_rebased(world_origin, dir, max_t, filter, mode, leaf_eval);
+        }
+        SahChunk {
+            origin: self.origin,
+            tree: chunk.tree.clone(),
+        }
+        .cast_ray_f64_rebased(world_origin, dir, max_t, filter, mode, leaf_eval)
+    }
+}
+
+/// Immutable query tree. Static builds use the compact SAH implementation directly.
+/// Dynamic publications retain its DFS layout and support sparse ancestor refits.
+#[derive(Clone, Debug, Default)]
+pub struct Bvh4Tree3d {
+    storage: Storage,
+}
+#[derive(Clone, Debug)]
+enum Storage {
+    Static(SahChunk),
+    Dynamic(RefitTree),
+}
+impl Default for Storage {
+    fn default() -> Self {
+        Self::Static(SahChunk {
+            origin: DVec3::ZERO,
+            tree: Arc::default(),
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct RefitTree {
+    nodes: Vec<Bvh4Node3d>,
+    leaves: Vec<Bvh4Leaf3d>,
+    bounds: Aabb3,
+    filter: CollisionFilter,
+    filters: Vec<[u32; 4]>,
+}
+fn bounds(n: &Bvh4Node3d, s: usize) -> Aabb3 {
+    Aabb3::new(
+        Vec3::new(n.min_x[s], n.min_y[s], n.min_z[s]),
+        Vec3::new(n.max_x[s], n.max_y[s], n.max_z[s]),
+    )
+}
+impl RefitTree {
+    fn refit(&mut self, leaf: usize, updated: Aabb3, links: &Topology) {
+        self.leaves[leaf].bounds = updated;
+        let mut parent = links.leaf_parent[leaf];
+        let mut next = updated;
+        loop {
+            let i = parent.node as usize;
+            let slot = parent.slot as usize;
+            let node = &mut self.nodes[i];
+            if bounds(node, slot) == next {
+                return;
+            }
+            node.min_x[slot] = next.min.x;
+            node.min_y[slot] = next.min.y;
+            node.min_z[slot] = next.min.z;
+            node.max_x[slot] = next.max.x;
+            node.max_y[slot] = next.max.y;
+            node.max_z[slot] = next.max.z;
+            next = (0..4).fold(Aabb3::EMPTY, |b, j| b.union(bounds(node, j)));
+            if i == 0 {
+                self.bounds = next;
+                break;
+            }
+            parent = links.node_parent[i];
+        }
+    }
+    fn cast(
+        &self,
+        ray: Ray3d,
+        filter: CollisionFilter,
+        mut eval: impl FnMut(&Bvh4Leaf3d, f32, f32) -> Option<f32>,
+    ) -> Option<RayHit3d> {
+        if self.nodes.is_empty()
+            || !ray.origin.is_finite()
+            || !ray.dir.is_finite()
+            || !ray.max_t.is_finite()
+            || ray.max_t < 0.0
+        {
+            return None;
+        }
+        let mut best: Option<RayHit3d> = None;
+        let mut limit = ray.max_t;
+        let mut stack = [0usize; 128];
+        let mut sp = 1;
+        while sp != 0 {
+            sp -= 1;
+            let i = stack[sp];
+            let node = &self.nodes[i];
+            for (slot, &child) in node.child_id.iter().enumerate() {
+                if child == EMPTY_SLOT
+                    || !CollisionFilter::new(node.memberships[slot], self.filters[i][slot])
+                        .matches(filter)
+                {
+                    continue;
+                }
+                let Some(entry) = ray_entry(ray, bounds(node, slot), limit) else {
+                    continue;
+                };
+                let index = (child & CHILD_INDEX_MASK) as usize;
+                if child & IS_LEAF_BIT == 0 {
+                    stack[sp] = index;
+                    sp += 1;
+                    continue;
+                }
+                let leaf = &self.leaves[index];
+                if let Some(t) = eval(leaf, entry, limit)
+                    && t >= 0.0
+                    && t <= limit
+                    && best.is_none_or(|hit| {
+                        t < limit || (leaf.tie_key, leaf.leaf_id) < (hit.tie_key, hit.leaf_id)
+                    })
+                {
+                    limit = canonicalize_zero_f32(t);
+                    best = Some(RayHit3d {
+                        t: limit,
+                        leaf_id: leaf.leaf_id,
+                        tie_key: leaf.tie_key,
+                    });
+                }
+            }
+        }
+        best
+    }
+}
+fn ray_entry(ray: Ray3d, b: Aabb3, limit: f32) -> Option<f32> {
+    let mut entry = 0.0;
+    let mut exit = limit + limit * (4.0 * f32::EPSILON);
+    for (o, d, lo, hi) in [
+        (ray.origin.x, ray.dir.x, b.min.x, b.max.x),
+        (ray.origin.y, ray.dir.y, b.min.y, b.max.y),
+        (ray.origin.z, ray.dir.z, b.min.z, b.max.z),
+    ] {
+        if abs_f32(d) <= 1.0e-20 {
+            if o < lo || o > hi {
+                return None;
+            }
+            continue;
+        }
+        let a = (lo - o) * (1.0 / d);
+        let z = (hi - o) * (1.0 / d);
+        let far = max_f32(a, z);
+        entry = max_f32(entry, min_f32(a, z));
+        exit = min_f32(exit, far + abs_f32(far) * (4.0 * f32::EPSILON));
+        if entry > exit {
+            return None;
+        }
+    }
+    Some(entry)
+}
+struct Overlap<'a, F> {
+    tree: &'a RefitTree,
+    area: Aabb3,
+    filter: CollisionFilter,
+    visit: F,
+}
+impl<F: FnMut(u32)> Simd4Dispatch for Overlap<'_, F> {
+    type Output = ();
+    fn call<S: Simd4>(mut self, s: S) {
+        // Same bounded depth as the SAH builder. Refit never changes connectivity.
+        let mut stack = [0usize; 128];
+        let mut sp = 1;
+        let q = self.area;
+        while sp != 0 {
+            sp -= 1;
+            let i = stack[sp];
+            let n = &self.tree.nodes[i];
+            let axis = |lo, hi, min: &[f32; 4], max: &[f32; 4]| {
+                s.mask_and(
+                    s.cmp_ge(s.load_f32s(max), s.splat_f32(lo)),
+                    s.cmp_le(s.load_f32s(min), s.splat_f32(hi)),
+                )
+            };
+            let xy = s.mask_and(
+                axis(q.min.x, q.max.x, &n.min_x, &n.max_x),
+                axis(q.min.y, q.max.y, &n.min_y, &n.max_y),
+            );
+            let mut mask = s.bitmask(s.mask_and(xy, axis(q.min.z, q.max.z, &n.min_z, &n.max_z)));
+            while mask != 0 {
+                let slot = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let child = n.child_id[slot];
+                if child == EMPTY_SLOT
+                    || !CollisionFilter::new(n.memberships[slot], self.tree.filters[i][slot])
+                        .matches(self.filter)
+                {
+                    continue;
+                }
+                let index = (child & CHILD_INDEX_MASK) as usize;
+                if child & IS_LEAF_BIT != 0 {
+                    (self.visit)(self.tree.leaves[index].leaf_id);
+                } else {
+                    stack[sp] = index;
+                    sp += 1;
+                }
+            }
+        }
+    }
+}
+
+impl Bvh4Tree3d {
+    /// Builds an immutable static hierarchy using the binned SAH builder.
+    pub fn build_sah(leaves: Vec<Bvh4Leaf3d>) -> Self {
+        Self {
+            storage: Storage::Static(SahChunk::prepare(DVec3::ZERO, leaves)),
+        }
+    }
+    /// Rebuilds a static hierarchy with reusable buffers.
+    pub fn rebuild_sah_with_scratch(
+        &mut self,
+        leaves: &[Bvh4Leaf3d],
+        scratch: &mut Bvh4BuildScratch3d,
+    ) {
+        if !matches!(self.storage, Storage::Static(_)) {
+            self.storage = Storage::default();
+        }
+        if let Storage::Static(tree) = &mut self.storage {
+            Arc::make_mut(&mut tree.tree).rebuild_sah_with_scratch(leaves, scratch);
+        }
+    }
+    /// Number of active leaves.
+    pub fn leaf_count(&self) -> usize {
+        match &self.storage {
+            Storage::Static(t) => t.tree.leaf_count(),
+            Storage::Dynamic(t) => t.leaves.len(),
+        }
+    }
+    /// Number of internal nodes.
+    pub fn node_count(&self) -> usize {
+        match &self.storage {
+            Storage::Static(t) => t.tree.node_count(),
+            Storage::Dynamic(t) => t.nodes.len(),
+        }
+    }
+    /// DFS leaf data.
+    pub fn leaves(&self) -> &[Bvh4Leaf3d] {
+        match &self.storage {
+            Storage::Static(t) => t.tree.leaves(),
+            Storage::Dynamic(t) => &t.leaves,
+        }
+    }
+    /// DFS node data.
+    pub fn nodes(&self) -> &[Bvh4Node3d] {
+        match &self.storage {
+            Storage::Static(t) => t.tree.nodes(),
+            Storage::Dynamic(t) => &t.nodes,
+        }
+    }
+    /// Conservative world bounds.
+    pub fn root_bounds(&self) -> Aabb3 {
+        match &self.storage {
+            Storage::Static(t) => t.tree.root_bounds(),
+            Storage::Dynamic(t) => t.bounds,
+        }
+    }
+    /// Bilateral filter union.
+    pub fn root_filter(&self) -> CollisionFilter {
+        match &self.storage {
+            Storage::Static(t) => t.tree.root_filter(),
+            Storage::Dynamic(t) => t.filter,
+        }
+    }
+    /// Visits every matching leaf without allocation.
+    pub fn query_aabb_with(
+        &self,
+        area: Aabb3,
+        filter: CollisionFilter,
+        mode: SimdMode,
+        visit: impl FnMut(u32),
+    ) {
+        match &self.storage {
+            Storage::Static(t) => t.tree.query_aabb_with(area, filter, mode, visit),
+            Storage::Dynamic(tree) => {
+                if !tree.nodes.is_empty()
+                    && area.min.is_finite()
+                    && area.max.is_finite()
+                    && tree.filter.matches(filter)
+                    && tree.bounds.intersects(area)
+                {
+                    dispatch_simd4(
+                        mode,
+                        Overlap {
+                            tree,
+                            area,
+                            filter,
+                            visit,
+                        },
+                    );
+                }
+            }
+        }
+    }
+    /// Appends matching leaf IDs.
+    pub fn query_aabb(
+        &self,
+        area: Aabb3,
+        filter: CollisionFilter,
+        mode: SimdMode,
+        out: &mut Vec<u32>,
+    ) {
+        if let Storage::Static(t) = &self.storage {
+            return t.tree.query_aabb(area, filter, mode, out);
+        }
+        self.query_aabb_with(area, filter, mode, |id| out.push(id));
+    }
+    /// Finds the nearest refined hit with deterministic tie breaking.
+    pub fn cast_ray(
+        &self,
+        ray: Ray3d,
+        filter: CollisionFilter,
+        mode: SimdMode,
+        eval: impl FnMut(&Bvh4Leaf3d, f32, f32) -> Option<f32>,
+    ) -> Option<RayHit3d> {
+        match &self.storage {
+            Storage::Static(t) => t.tree.cast_ray(ray, filter, mode, eval),
+            Storage::Dynamic(t) => t.cast(ray, filter, eval),
+        }
+    }
+    /// Appends all unordered overlapping pairs.
+    pub fn query_self_pairs(&self, out: &mut Vec<(u32, u32)>) {
+        if let Storage::Static(t) = &self.storage {
+            return t.tree.query_self_pairs(out);
+        }
+        for leaf in self.leaves() {
+            self.query_aabb_with(leaf.bounds, leaf.filter, SimdMode::Auto, |id| {
+                if id > leaf.leaf_id {
+                    out.push((leaf.leaf_id, id));
+                }
+            });
+        }
+    }
+    /// Appends all overlapping pairs in tree order.
+    pub fn query_cross_pairs(&self, other: &Self, out: &mut Vec<(u32, u32)>) {
+        if let (Storage::Static(a), Storage::Static(b)) = (&self.storage, &other.storage) {
+            return a.tree.query_cross_pairs(&b.tree, out);
+        }
+        for leaf in self.leaves() {
+            other.query_aabb_with(leaf.bounds, leaf.filter, SimdMode::Auto, |id| {
+                out.push((leaf.leaf_id, id))
+            });
+        }
+    }
+}
+/// Manager-local proxy slot. Invalid after removal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DynamicProxyId(pub u32);
+/// Persistent fat bounds and user metadata for an active proxy.
+#[derive(Clone, Copy, Debug)]
+pub struct DynamicProxy3d {
+    /// Latest validated tight bounds.
+    pub tight_aabb: Aabb3,
+    /// Conservative swept bounds at last insertion or escape.
+    pub fat_aabb: Aabb3,
+    /// Bilateral layer mask.
+    pub filter: CollisionFilter,
+    /// Caller-owned shape slot, unique within the tree.
+    pub leaf_id: u32,
+    /// Stable ray tie key.
+    pub tie_key: u64,
+    /// Queued for the next publication.
+    pub moved: bool,
+    active: usize,
+    leaf: usize,
+}
+#[derive(Clone, Copy, Debug, Default)]
+struct Parent {
+    node: u32,
+    slot: u8,
+}
+#[derive(Clone, Debug, Default)]
+struct Topology {
+    node_parent: Vec<Parent>,
+    leaf_parent: Vec<Parent>,
+    leaf_proxy: Vec<DynamicProxyId>,
+}
+#[derive(Clone, Debug, Default)]
+struct Build {
+    scratch: Bvh4BuildScratch3d,
+    tree: SahTree,
+    input: Vec<Bvh4Leaf3d>,
+    filters: Vec<u32>,
+}
+
+/// Persistent proxy manager. Mutations affect the next commit only. Readers hold an Arc
+/// to the last publication, including its leaf metadata, independently of live slot reuse.
+#[derive(Clone, Debug, Default)]
+pub struct DynamicBvh4_3d {
+    margin: f32,
+    proxies: Vec<Option<DynamicProxy3d>>,
+    active: Vec<DynamicProxyId>,
+    free: Vec<DynamicProxyId>,
+    pending: Vec<DynamicProxyId>,
+    moved: Vec<DynamicProxyId>,
+    moved_leaves: Vec<usize>,
+    topology_dirty: bool,
+    links: Topology,
+    build: Build,
+    front: Arc<Bvh4Tree3d>,
+    // The idle buffer trails the front by exactly one dirty path list. Neither is modified
+    // while a reader holds it. A rollback invalidates this optional acceleration cache.
+    back: Option<Arc<Bvh4Tree3d>>,
+    back_dirty: Vec<usize>,
+}
+fn fatten(tight: Aabb3, d: Vec3, margin: f32) -> Option<Aabb3> {
+    let pad = Vec3::splat(margin);
+    let fat = Aabb3::new(
+        tight.min - pad + d.min(Vec3::ZERO),
+        tight.max + pad + d.max(Vec3::ZERO),
+    );
+    (fat.min.is_finite() && fat.max.is_finite()).then_some(fat)
+}
+impl DynamicBvh4_3d {
+    /// Creates an empty manager. Negative or nonfinite margins are treated as zero.
+    pub fn new(margin: f32) -> Self {
+        Self {
+            margin: if margin.is_finite() && margin > 0.0 {
+                margin
+            } else {
+                0.0
+            },
+            ..Self::default()
+        }
+    }
+    /// Immutable Mode-A capture in O(1).
+    pub fn snapshot(&self) -> Arc<Bvh4Tree3d> {
+        self.front.clone()
+    }
+    /// Returns the current live proxy, including uncommitted changes.
+    pub fn proxy(&self, id: DynamicProxyId) -> Option<&DynamicProxy3d> {
+        self.proxies.get(id.0 as usize)?.as_ref()
+    }
+    /// Returns the proxy at a dense active index.
+    pub fn active_proxy(&self, index: usize) -> Option<DynamicProxyId> {
+        self.active.get(index).copied()
+    }
+    /// Dense index for a live proxy.
+    pub fn active_index(&self, id: DynamicProxyId) -> Option<usize> {
+        Some(self.proxy(id)?.active)
+    }
+    /// Proxy at a DFS leaf in the last publication.
+    pub fn proxy_for_leaf(&self, index: usize) -> Option<DynamicProxyId> {
+        let id = *self.links.leaf_proxy.get(index)?;
+        (self.leaf_for_proxy(id) == Some(index)).then_some(id)
+    }
+    /// Published DFS leaf for a live proxy, if it was already committed.
+    pub fn leaf_for_proxy(&self, id: DynamicProxyId) -> Option<usize> {
+        let slot = self.proxy(id)?.leaf;
+        (slot != usize::MAX).then_some(slot)
+    }
+    /// Inserts a new shape and queues it for pair discovery. Shape IDs must be unique.
+    pub fn insert_proxy(
+        &mut self,
+        tight_aabb: Aabb3,
+        displacement: Vec3,
+        filter: CollisionFilter,
+        leaf_id: u32,
+        tie_key: u64,
+    ) -> Result<DynamicProxyId, PhysicsError> {
+        if self.active.len() >= (CHILD_INDEX_MASK / 2) as usize {
+            return Err(PhysicsError::CapacityExceeded);
+        }
+        if !tight_aabb.min.is_finite() || !tight_aabb.max.is_finite() || !displacement.is_finite() {
+            return Err(PhysicsError::NonFinite);
+        }
+        if !tight_aabb.intersects(tight_aabb) {
+            return Err(PhysicsError::DegenerateShape);
+        }
+        let fat_aabb =
+            fatten(tight_aabb, displacement, self.margin).ok_or(PhysicsError::NonFinite)?;
+        let id = self.free.pop().unwrap_or_else(|| {
+            let id = DynamicProxyId(self.proxies.len() as u32);
+            self.proxies.push(None);
+            id
+        });
+        self.proxies[id.0 as usize] = Some(DynamicProxy3d {
+            tight_aabb,
+            fat_aabb,
+            filter,
+            leaf_id,
+            tie_key,
+            moved: true,
+            active: self.active.len(),
+            leaf: usize::MAX,
+        });
+        self.active.push(id);
+        self.pending.push(id);
+        self.topology_dirty = true;
+        Ok(id)
+    }
+    /// Unlinks in O(1) and repairs the reverse active index after swap removal.
+    pub fn remove_proxy(&mut self, id: DynamicProxyId) -> bool {
+        let Some(p) = self.proxies.get_mut(id.0 as usize).and_then(Option::take) else {
+            return false;
+        };
+        self.active.swap_remove(p.active);
+        if let Some(moved) = self.active.get(p.active)
+            && let Some(proxy) = &mut self.proxies[moved.0 as usize]
+        {
+            proxy.active = p.active;
+        }
+        self.free.push(id);
+        self.topology_dirty = true;
+        true
+    }
+    /// Returns true only on escape. A contained update changes only tight bounds.
+    pub fn update_proxy(&mut self, id: DynamicProxyId, tight: Aabb3, displacement: Vec3) -> bool {
+        let Some(p) = self.proxies.get_mut(id.0 as usize).and_then(Option::as_mut) else {
+            return false;
+        };
+        if !tight.min.is_finite()
+            || !tight.max.is_finite()
+            || !tight.intersects(tight)
+            || !displacement.is_finite()
+        {
+            return false;
+        }
+        if p.fat_aabb.union(tight) == p.fat_aabb {
+            p.tight_aabb = tight;
+            return false;
+        }
+        let Some(fat) = fatten(tight, displacement, self.margin) else {
+            return false;
+        };
+        p.tight_aabb = tight;
+        p.fat_aabb = fat;
+        if !p.moved {
+            self.pending.push(id);
+            p.moved = true;
+        }
+        true
+    }
+    fn rebuild(&mut self) {
+        let b = &mut self.build;
+        b.input.clear();
+        for &id in &self.active {
+            if let Some(p) = self.proxies[id.0 as usize] {
+                // Carry the proxy through the SAH permutation without a reverse hash lookup.
+                b.input.push(Bvh4Leaf3d {
+                    bounds: p.fat_aabb,
+                    filter: p.filter,
+                    tie_key: p.tie_key,
+                    leaf_id: id.0,
+                });
+            }
+        }
+        b.tree.rebuild_sah_with_scratch(&b.input, &mut b.scratch);
+        let Storage::Dynamic(t) = Self::writable_tree(&mut self.front) else {
+            return;
+        };
+        t.nodes.clear();
+        t.nodes.extend_from_slice(b.tree.nodes());
+        t.bounds = b.tree.root_bounds();
+        t.filter = b.tree.root_filter();
+        t.leaves.clear();
+        self.links.leaf_proxy.clear();
+        for (i, &leaf) in b.tree.leaves().iter().enumerate() {
+            if let Some(p) = &mut self.proxies[leaf.leaf_id as usize] {
+                p.leaf = i;
+                self.links.leaf_proxy.push(DynamicProxyId(leaf.leaf_id));
+                t.leaves.push(Bvh4Leaf3d {
+                    leaf_id: p.leaf_id,
+                    ..leaf
+                });
+            }
+        }
+        self.links
+            .leaf_parent
+            .resize(t.leaves.len(), Parent::default());
+        self.links
+            .node_parent
+            .resize(t.nodes.len(), Parent::default());
+        t.filters.resize(t.nodes.len(), [0; 4]);
+        b.filters.resize(t.nodes.len(), 0);
+        // DFS children have larger indices. Recover the cold filter union bottom up once.
+        for (i, node) in t.nodes.iter().enumerate().rev() {
+            let mut union = 0;
+            for (slot, &child) in node.child_id.iter().enumerate() {
+                if child == EMPTY_SLOT {
+                    continue;
+                }
+                let idx = (child & CHILD_INDEX_MASK) as usize;
+                let parent = Parent {
+                    node: i as u32,
+                    slot: slot as u8,
+                };
+                let mask = if child & IS_LEAF_BIT != 0 {
+                    self.links.leaf_parent[idx] = parent;
+                    t.leaves[idx].filter.filters
+                } else {
+                    self.links.node_parent[idx] = parent;
+                    b.filters[idx]
+                };
+                t.filters[i][slot] = mask;
+                union |= mask;
+            }
+            b.filters[i] = union;
+        }
+        let Storage::Dynamic(other) =
+            Self::writable_tree(self.back.get_or_insert_with(Arc::default))
+        else {
+            return;
+        };
+        other.bounds = t.bounds;
+        other.filter = t.filter;
+        other.nodes.clone_from(&t.nodes);
+        other.leaves.clone_from(&t.leaves);
+        other.filters.clone_from(&t.filters);
+        self.back_dirty.clear();
+    }
+    fn writable_tree(buffer: &mut Arc<Bvh4Tree3d>) -> &mut Storage {
+        if Arc::get_mut(buffer).is_none() || !matches!(buffer.storage, Storage::Dynamic(_)) {
+            *buffer = Arc::new(Bvh4Tree3d {
+                storage: Storage::Dynamic(RefitTree::default()),
+            });
+        }
+        &mut Arc::make_mut(buffer).storage
+    }
+    fn refit_pending(&mut self) {
+        let back = self
+            .back
+            .get_or_insert_with(|| Arc::new((*self.front).clone()));
+        // A reader retaining two or more generations can pin both buffers. Detach from the
+        // newer publication in that case, avoiding a stale-path replay on the new copy.
+        if Arc::get_mut(back).is_none() {
+            *back = Arc::new((*self.front).clone());
+            self.back_dirty.clear();
+        }
+        let Storage::Dynamic(t) = Self::writable_tree(back) else {
+            return;
+        };
+        for slot in self.back_dirty.drain(..) {
+            t.refit(slot, self.front.leaves()[slot].bounds, &self.links);
+        }
+        for id in &self.pending {
+            if let Some(p) = self.proxies[id.0 as usize] {
+                t.refit(p.leaf, p.fat_aabb, &self.links);
+                self.back_dirty.push(p.leaf);
+            }
+        }
+        core::mem::swap(&mut self.front, back);
+    }
+    /// Rebuilds on topology changes or high churn. Otherwise refits only dirty paths, detaching
+    /// only when readers pin both buffers.
+    pub fn commit_updates(&mut self, full_rebuild_fraction: f32) {
+        self.pending.sort_unstable();
+        self.pending.dedup();
+        self.pending
+            .retain(|id| self.proxies[id.0 as usize].is_some());
+        let threshold =
+            crate::math::clamp_f32(full_rebuild_fraction, 0.0, 1.0) * self.active.len() as f32;
+        if self.topology_dirty || self.pending.len() as f32 > threshold {
+            self.rebuild();
+        } else if !self.pending.is_empty() {
+            self.refit_pending();
+        }
+        self.topology_dirty = false;
+        self.moved_leaves.clear();
+        self.moved.clear();
+        for id in self.pending.drain(..) {
+            if let Some(p) = &mut self.proxies[id.0 as usize] {
+                p.moved = false;
+                self.moved.push(id);
+                self.moved_leaves.push(p.leaf);
+            }
+        }
+    }
+    /// Unique dirty proxy slots at the last commit, sorted by slot.
+    pub fn moved_proxies(&self) -> &[DynamicProxyId] {
+        &self.moved
+    }
+    /// Replaces output with canonical sorted pairs involving at least one moved leaf.
+    pub fn query_moved_self_pairs(&self, mode: SimdMode, out: &mut Vec<(u32, u32)>) {
+        self.query(&self.front, mode, true, out);
+    }
+    /// Replaces output with sorted pairs (moved shape, other shape), preserving tree order.
+    pub fn query_moved_vs_tree(
+        &self,
+        other: &Bvh4Tree3d,
+        mode: SimdMode,
+        out: &mut Vec<(u32, u32)>,
+    ) {
+        self.query(other, mode, false, out);
+    }
+    fn query(&self, other: &Bvh4Tree3d, mode: SimdMode, same: bool, out: &mut Vec<(u32, u32)>) {
+        out.clear();
+        for &slot in &self.moved_leaves {
+            let leaf = &self.front.leaves()[slot];
+            let a = leaf.leaf_id;
+            other.query_aabb_with(leaf.bounds, leaf.filter, mode, |b| {
+                if !same {
+                    out.push((a, b));
+                } else if a != b {
+                    out.push((a.min(b), a.max(b)));
+                }
+            });
+        }
+        out.sort_unstable();
+        out.dedup();
+    }
+    /// Shares the published tree and copies mutable metadata into prewarmed rollback buffers.
+    pub fn copy_into(&self, dst: &mut Self) {
+        dst.margin = self.margin;
+        dst.topology_dirty = self.topology_dirty;
+        dst.front.clone_from(&self.front);
+        dst.back = None;
+        dst.back_dirty.clear();
+        dst.proxies.clone_from(&self.proxies);
+        dst.free.clone_from(&self.free);
+        dst.active.clone_from(&self.active);
+        dst.pending.clone_from(&self.pending);
+        dst.moved.clone_from(&self.moved);
+        dst.moved_leaves.clone_from(&self.moved_leaves);
+        dst.links.node_parent.clone_from(&self.links.node_parent);
+        dst.links.leaf_parent.clone_from(&self.links.leaf_parent);
+        dst.links.leaf_proxy.clone_from(&self.links.leaf_proxy);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn area(x: f32) -> Aabb3 {
+        Aabb3::new(Vec3::new(x, 0., 0.), Vec3::new(x + 1., 1., 1.))
+    }
+    #[test]
+    fn sparse_escape_and_rebuild_match_brute_force() {
+        let mut tree = DynamicBvh4_3d::new(0.2);
+        let mut ids = Vec::new();
+        for i in 0..100 {
+            let filter = CollisionFilter::new(1 << (i % 3), if i % 5 == 0 { 1 } else { 7 });
+            ids.push(
+                tree.insert_proxy(area(i as f32 * 0.6), Vec3::ZERO, filter, 100 - i, i as u64)
+                    .unwrap(),
+            );
+        }
+        tree.commit_updates(0.35);
+        let first = tree.snapshot();
+        let old_nodes = first.nodes().to_vec();
+        let mut pairs = Vec::new();
+        for frame in 0..20 {
+            let n = if frame % 5 == 0 { 60 } else { 7 };
+            for i in 0..n {
+                let id = ids[(frame + 7 * i) % 100];
+                let tight = area(((frame * 17 + i * 13) % 100) as f32 * 0.45);
+                tree.update_proxy(id, tight, Vec3::new(-0.4, 0., 0.));
+                assert!(!tree.update_proxy(id, tight, Vec3::ZERO));
+            }
+            tree.commit_updates(0.35);
+            let snap = tree.snapshot();
+            let mut expected = Vec::new();
+            for &id in tree.moved_proxies() {
+                let a = tree.proxy(id).unwrap();
+                assert_eq!(
+                    tree.proxy_for_leaf(tree.leaf_for_proxy(id).unwrap()),
+                    Some(id)
+                );
+                for &other in &ids {
+                    let b = tree.proxy(other).unwrap();
+                    if id != other
+                        && a.filter.matches(b.filter)
+                        && a.fat_aabb.intersects(b.fat_aabb)
+                    {
+                        expected.push((a.leaf_id.min(b.leaf_id), a.leaf_id.max(b.leaf_id)));
+                    }
+                }
+            }
+            expected.sort_unstable();
+            expected.dedup();
+            for mode in [SimdMode::Scalar4, SimdMode::Auto] {
+                tree.query_moved_self_pairs(mode, &mut pairs);
+                assert_eq!(pairs, expected);
+            }
+            let rebuilt = Bvh4Tree3d::build_sah(snap.leaves().to_vec());
+            assert_eq!(snap.root_bounds(), rebuilt.root_bounds());
+            let ray = Ray3d {
+                origin: Vec3::new(-1., 0.5, 0.5),
+                dir: Vec3::X,
+                max_t: 100.,
+            };
+            let cast = |t: &Bvh4Tree3d| {
+                t.cast_ray(ray, CollisionFilter::ALL, SimdMode::Auto, |_, t, _| Some(t))
+            };
+            assert_eq!(cast(&snap), cast(&rebuilt));
+        }
+        assert_eq!(first.nodes(), old_nodes);
+        assert!(tree.remove_proxy(ids[0]));
+        assert!(!tree.remove_proxy(ids[0]));
+        assert_eq!(tree.active_index(ids[99]), Some(0));
+        let mut saved = DynamicBvh4_3d::default();
+        tree.copy_into(&mut saved);
+        tree.commit_updates(0.35);
+        saved.commit_updates(0.35);
+        assert_eq!(tree.snapshot().leaf_count(), 99);
+        assert_eq!(tree.snapshot().leaves(), saved.snapshot().leaves());
+        assert!(tree.moved_proxies().is_empty());
+    }
+    #[test]
+    fn fifty_thousand_sleepers_only_two_hundred_query_seeds() {
+        let mut tree = DynamicBvh4_3d::new(0.1);
+        for i in 0..50200 {
+            tree.insert_proxy(
+                area(i as f32 * 4.),
+                Vec3::ZERO,
+                CollisionFilter::ALL,
+                i,
+                i as u64,
+            )
+            .unwrap();
+        }
+        tree.commit_updates(0.35);
+        let spare = Arc::as_ptr(tree.back.as_ref().unwrap());
+        let sleeping = tree.snapshot();
+        let captured = tree.snapshot();
+        assert!(Arc::ptr_eq(&sleeping, &captured));
+        assert_eq!(Arc::strong_count(&sleeping), 3);
+        for i in 0..200 {
+            let id = DynamicProxyId(50000 + i);
+            assert!(tree.update_proxy(id, area(i as f32 * 4.), Vec3::ZERO));
+        }
+        tree.commit_updates(0.35);
+        assert_eq!(Arc::as_ptr(&tree.front), spare);
+        assert_eq!(tree.moved_proxies().len(), 200);
+        assert_eq!(tree.moved_leaves.len(), 200);
+        let mut out = Vec::new();
+        tree.query_moved_self_pairs(SimdMode::Auto, &mut out);
+        assert_eq!(out, (0..200).map(|i| (i, i + 50000)).collect::<Vec<_>>());
+        tree.query_moved_vs_tree(&sleeping, SimdMode::Auto, &mut out);
+        assert_eq!(out, (0..200).map(|i| (i + 50000, i)).collect::<Vec<_>>());
+        tree.commit_updates(0.35);
+        tree.query_moved_self_pairs(SimdMode::Auto, &mut out);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn static_chunk_remains_a_cross_query_target() {
+        let chunk = StaticChunkBvh4_3d::prepare(
+            DVec3::new(100_000_000.0, 0.0, 0.0),
+            alloc::vec![Bvh4Leaf3d {
+                leaf_id: 3,
+                tie_key: 1,
+                bounds: area(2.),
+                filter: CollisionFilter::ALL
+            }],
+        );
+        let hit = chunk
+            .cast_ray_f64_rebased(
+                DVec3::new(99_950_000.0, 0.0, 0.0),
+                Vec3::X,
+                60_000.0,
+                CollisionFilter::ALL,
+                SimdMode::Auto,
+                |_, _, t, _| Some(t),
+            )
+            .unwrap();
+        assert!(crate::math::abs_f64(hit.t - 50_002.0) < 1.0e-4);
+        let mut tree = DynamicBvh4_3d::new(0.1);
+        tree.insert_proxy(area(2.), Vec3::ZERO, CollisionFilter::ALL, 7, 1)
+            .unwrap();
+        tree.commit_updates(0.35);
+        let mut out = Vec::new();
+        tree.query_moved_vs_tree(&chunk.tree, SimdMode::Auto, &mut out);
+        assert_eq!(out, [(7, 3)]);
+    }
+
+    #[test]
+    fn containment_and_reused_slots_preserve_published_metadata() {
+        let mut tree = DynamicBvh4_3d::new(0.25);
+        let id = tree
+            .insert_proxy(area(1.), Vec3::X, CollisionFilter::ALL, 5, 5)
+            .unwrap();
+        tree.commit_updates(0.35);
+        let snapshot = tree.snapshot();
+        let fat = tree.proxy(id).unwrap().fat_aabb;
+        assert!(!tree.update_proxy(id, area(2.), Vec3::X));
+        assert_eq!(tree.proxy(id).unwrap().tight_aabb, area(2.));
+        assert_eq!(tree.proxy(id).unwrap().fat_aabb, fat);
+        assert!(!tree.update_proxy(id, area(f32::NAN), Vec3::ZERO));
+        tree.commit_updates(0.35);
+        assert!(Arc::ptr_eq(&snapshot, &tree.snapshot()));
+        assert!(tree.moved_proxies().is_empty());
+        tree.remove_proxy(id);
+        let replacement = tree
+            .insert_proxy(area(7.), Vec3::ZERO, CollisionFilter::ALL, 9, 9)
+            .unwrap();
+        assert_eq!(replacement, id);
+        assert_eq!(tree.proxy_for_leaf(0), None);
+        tree.commit_updates(0.35);
+        assert_eq!(snapshot.leaves()[0].leaf_id, 5);
+        assert_eq!(tree.snapshot().leaves()[0].leaf_id, 9);
+    }
+}
