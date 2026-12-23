@@ -186,8 +186,11 @@ impl RefitTree {
                 };
                 let index = (child & CHILD_INDEX_MASK) as usize;
                 if child & IS_LEAF_BIT == 0 {
-                    stack[sp] = index;
-                    sp += 1;
+                    debug_assert!(sp < stack.len(), "BVH4 stack overflow");
+                    if sp < stack.len() {
+                        stack[sp] = index;
+                        sp += 1;
+                    }
                     continue;
                 }
                 let leaf = &self.leaves[index];
@@ -243,6 +246,7 @@ struct Overlap<'a, F> {
 }
 impl<F: FnMut(u32)> Simd4Dispatch for Overlap<'_, F> {
     type Output = ();
+    #[inline(always)]
     fn call<S: Simd4>(mut self, s: S) {
         // Same bounded depth as the SAH builder. Refit never changes connectivity.
         let mut stack = [0usize; 128];
@@ -277,8 +281,11 @@ impl<F: FnMut(u32)> Simd4Dispatch for Overlap<'_, F> {
                 if child & IS_LEAF_BIT != 0 {
                     (self.visit)(self.tree.leaves[index].leaf_id);
                 } else {
-                    stack[sp] = index;
-                    sp += 1;
+                    debug_assert!(sp < stack.len(), "BVH4 stack overflow");
+                    if sp < stack.len() {
+                        stack[sp] = index;
+                        sp += 1;
+                    }
                 }
             }
         }

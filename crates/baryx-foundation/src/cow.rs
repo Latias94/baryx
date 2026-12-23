@@ -184,7 +184,9 @@ impl<T: Clone + Default, const PAGE_SIZE: usize> PagedCowVec<T, PAGE_SIZE> {
         }
         if Arc::get_mut(&mut self.pages).is_none() {
             let mut root = pool.roots.pop().unwrap_or_default();
-            Arc::get_mut(&mut root)?.extend(self.pages.iter().cloned());
+            let entries = Arc::get_mut(&mut root)?;
+            entries.clear();
+            entries.extend(self.pages.iter().cloned());
             self.pages = root;
         }
         let page = &mut Arc::get_mut(&mut self.pages)?[index / PAGE_SIZE];
