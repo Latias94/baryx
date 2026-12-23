@@ -1,0 +1,1039 @@
+//! Dense awake storage and immutable cold topology.
+use crate::body::*;
+use crate::*;
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
+use baryx_core::{
+    disjoint::*,
+    graph::{ColorStage, ConstraintGraph, SolverOwner},
+    island::PersistentIslandGraph,
+    pair_table::{PairKey, PersistentPairTable},
+    solver_sets::*,
+};
+use foundation::{bvh::*, cow::*, hash::*, id::IdPool, math::*, simd::*};
+use geom::Manifold3d;
+mod commands;
+pub use commands::*;
+mod contacts;
+mod query;
+mod rollback;
+mod solver;
+pub use contacts::ContactImpulse3d;
+use contacts::*;
+pub use query::*;
+pub use rollback::*;
+type Res<T = ()> = Result<T, PhysicsError>;
+const MOUNTED: u32 = 1 << 12;
+const BAD: PhysicsError = PhysicsError::InvalidHandle;
+/// Single precision physics world.
+pub type World3d = World3dCore<Vec3>;
+/// Hybrid precision physics world.
+#[cfg(feature = "f64-world")]
+pub type World3dF64 = World3dCore<DVec3>;
+#[derive(Clone, Default)]
+struct ShapeSlot3d {
+    desc: Option<ShapeDesc3d>,
+    id: ShapeId,
+    owner: BodyId,
+    next: Option<ShapeId>,
+    proxy: Option<DynamicProxyId>,
+}
+impl ShapeSlot3d {
+    fn data(&self) -> &ShapeDesc3d {
+        self.desc.as_ref().expect("live shape")
+    }
+}
+#[derive(Clone, Default)]
+struct Ids {
+    body: IdPool,
+    shape: IdPool,
+    joint: IdPool,
+}
+#[derive(Clone, Copy, Debug, Default)]
+struct Cache {
+    linear: Vec3,
+    angular: Vec3,
+    rows: [f32; 7],
+}
+#[derive(Clone, Copy, Debug)]
+struct Link {
+    id: JointId,
+    desc: JointDesc3d,
+    cache: Cache,
+}
+#[derive(Default, Clone)]
+struct SleepingIslandSlab3d<P> {
+    bodies: Vec<BodySim3d<P>>,
+    contacts: Contacts,
+    joints: Vec<Link>,
+}
+type SleepDirectory<P> = Vec<Option<Arc<SleepingIslandSlab3d<P>>>>;
+type Sets<P> = SolverSets<BodySim3d<P>, BodyState3d, SleepingIslandSlab3d<P>>;
+#[derive(Default)]
+struct State<P> {
+    tick: u64,
+    gravity: Vec3,
+    config: SolverConfig,
+    ids: Arc<Ids>,
+    slots: PagedCowVec<BodySlot, 256>,
+    shapes: PagedCowVec<ShapeSlot3d, 256>,
+    users: PagedCowVec<u64, 512>,
+    sets: Sets<P>,
+    cold: Arc<Sets<P>>,
+
+    chunks: Arc<Chunks>,
+    links: Vec<Link>,
+    contacts: Contacts,
+    pending: StepEvents,
+}
+impl<P: WorldPos3> State<P> {
+    fn editable(&self, id: BodyId) -> Res<BodySlot> {
+        let s = self.slot(id)?;
+        if s.flags() & MOUNTED != 0 {
+            return Err(BAD);
+        }
+        Ok(s)
+    }
+    fn slot(&self, id: BodyId) -> Res<BodySlot> {
+        if !self.ids.body.is_valid(id.index, id.generation) {
+            return Err(BAD);
+        }
+        self.slots.get(id.index as usize).copied().ok_or(BAD)
+    }
+    fn shape(&self, id: ShapeId) -> Res<&ShapeSlot3d> {
+        self.shapes
+            .get(id.index as usize)
+            .filter(|s| s.id == id && !id.is_null())
+            .ok_or(BAD)
+    }
+    fn by_index(&self, i: u32) -> &ShapeSlot3d {
+        self.shapes.get(i as usize).expect("live proxy")
+    }
+    fn sim(&self, s: BodySlot) -> &BodySim3d<P> {
+        let i = s.local_index as usize;
+        match s.set_index {
+            SET_AWAKE => &self.sets.awake_set.sims[i],
+            SET_DISABLED => &self.cold.disabled_set.sims[i],
+            SET_STATIC => &self.cold.static_set.sims[i],
+            k => {
+                &self.sets.sleeping_sets[(k - FIRST_SLEEPING_SET) as usize]
+                    .as_ref()
+                    .expect("live island")
+                    .bodies[i]
+            }
+        }
+    }
+    fn sim_mut(&mut self, s: BodySlot) -> &mut BodySim3d<P> {
+        let i = s.local_index as usize;
+        match s.set_index {
+            SET_AWAKE => &mut self.sets.awake_set.sims[i],
+            SET_DISABLED => &mut Arc::make_mut(&mut self.cold).disabled_set.sims[i],
+            _ => &mut Arc::make_mut(&mut self.cold).static_set.sims[i],
+        }
+    }
+    fn state(&self, s: BodySlot) -> BodyState3d {
+        if s.set_index == SET_AWAKE {
+            self.sets.awake_set.states[s.local_index as usize]
+        } else {
+            BodyState3d::default()
+        }
+    }
+    fn bounds(&self, sh: &ShapeSlot3d) -> Aabb3 {
+        let sim = self.sim(
+            *self
+                .slots
+                .get(sh.owner.index as usize)
+                .expect("shape owner"),
+        );
+        let d = sh.data();
+        let a = d.shape.compute_aabb(pose(sim, sim.position, d));
+        let pad = Vec3::splat(self.config.speculative_distance * 0.5);
+        sim.position
+            .conservative_world_aabb(Aabb3::new(a.min - pad, a.max + pad))
+    }
+}
+fn pose<P: WorldPos3>(s: &BodySim3d<P>, o: P, d: &ShapeDesc3d) -> Transform3 {
+    Transform3 {
+        p: s.position.sub_to_f32(o) + s.rotation.rotate(d.local_transform.p),
+        q: s.rotation * d.local_transform.q,
+    }
+}
+#[derive(Default)]
+struct Pools<P> {
+    roots: Vec<Arc<SleepDirectory<P>>>,
+    body: CowPagePool<BodySlot, 256>,
+    shape: CowPagePool<ShapeSlot3d, 256>,
+    user: CowPagePool<u64, 512>,
+    sleep: Vec<Arc<SleepingIslandSlab3d<P>>>,
+    freezing: Vec<Arc<SleepingIslandSlab3d<P>>>,
+}
+/// Shared implementation for the two supported position types.
+pub struct World3dCore<P: WorldPos3> {
+    s: State<P>,
+    pools: Pools<P>,
+    awake: DynamicBvh4_3d,
+    inactive: DynamicBvh4_3d,
+    vacant: alloc::collections::BinaryHeap<::core::cmp::Reverse<u32>>,
+    broad: Broad,
+    islands: PersistentIslandGraph,
+    events: StepEvents,
+    log: DeterminismLog,
+    extensions: Vec<Box<dyn WorldExtension + Send + Sync>>,
+    session: StepSession,
+    solver: solver::Scratch,
+    dirty: bool,
+    epoch: u64,
+    limits: Option<(usize, usize, usize)>,
+}
+impl<P: WorldPos3> ::core::fmt::Debug for World3dCore<P> {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("World3d")
+            .field("tick", &self.s.tick)
+            .field("bodies", &self.body_count())
+            .finish_non_exhaustive()
+    }
+}
+impl<P: WorldPos3> Default for World3dCore<P> {
+    fn default() -> Self {
+        Self {
+            s: State {
+                gravity: Vec3::Y * (-9.81),
+                ..Default::default()
+            },
+            pools: Default::default(),
+            awake: DynamicBvh4_3d::new(0.04),
+            inactive: Default::default(),
+            vacant: Default::default(),
+            broad: Default::default(),
+            islands: Default::default(),
+            events: Default::default(),
+            log: Default::default(),
+            extensions: Vec::new(),
+            session: StepSession::default(),
+            solver: Default::default(),
+            dirty: false,
+            epoch: 0,
+            limits: None,
+        }
+    }
+}
+/// Body origin and orientation in the world's position precision.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct BodyPose3d<P = Vec3> {
+    /// World position.
+    pub p: P,
+    /// Orientation.
+    pub q: Quat,
+}
+impl<P: WorldPos3> World3dCore<P> {
+    /// Empty world with Earth gravity along negative Y.
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Build a world with validated parameters.
+    pub fn try_with_config(gravity: Vec3, c: SolverConfig) -> Res<Self> {
+        let mut w = Self::new();
+        w.set_gravity(gravity)?;
+        w.set_config(c)?;
+        Ok(w)
+    }
+    /// Current step settings.
+    pub fn config(&self) -> &SolverConfig {
+        &self.s.config
+    }
+    /// Validate and apply solver settings.
+    pub fn set_config(&mut self, c: SolverConfig) -> Res {
+        let a = [
+            c.contact_hertz,
+            c.contact_damping_ratio,
+            c.static_hertz_multiplier,
+            c.max_contact_push_speed,
+            c.restitution_threshold,
+            c.speculative_distance,
+            c.linear_slop,
+            c.sleep_linear_threshold,
+            c.sleep_angular_threshold,
+            c.sleep_time_threshold,
+        ];
+        finite(a.iter().all(|v| v.is_finite()))?;
+        check(
+            a.iter().all(|&v| (0.0..=1e8).contains(&v))
+                && c.linear_slop > 0.0
+                && (1..=64).contains(&c.substeps)
+                && c.extra_substeps <= 64
+                && c.extra_solver_iterations <= 64,
+        )?;
+        if !c.enable_sleeping && self.s.config.enable_sleeping {
+            self.wake_all()?;
+        }
+        let changed = self.s.config.speculative_distance != c.speculative_distance;
+        self.s.config = c;
+        if changed {
+            self.refresh_all()?;
+        }
+        Ok(())
+    }
+    /// Gravity acceleration.
+    pub fn gravity(&self) -> Vec3 {
+        self.s.gravity
+    }
+    /// Update world gravity.
+    pub fn set_gravity(&mut self, v: Vec3) -> Res {
+        finite(v.is_finite())?;
+        if self.s.gravity != v {
+            self.wake_all()?;
+            self.s.gravity = v;
+        }
+        Ok(())
+    }
+    /// Runtime backend and width.
+    pub fn provenance(&self) -> Provenance {
+        runtime_provenance(self.s.config.simd_mode)
+    }
+    /// Completed fixed ticks.
+    pub fn step_index(&self) -> u64 {
+        self.s.tick
+    }
+    /// Number of live bodies.
+    pub fn body_count(&self) -> usize {
+        self.s.ids.body.live_count()
+    }
+    /// Number of dynamic awake bodies.
+    pub fn awake_dynamic_body_count(&self) -> usize {
+        self.s
+            .sets
+            .awake_set
+            .sims
+            .iter()
+            .filter(|b| {
+                self.s
+                    .slot(b.id)
+                    .is_ok_and(|s| s.body_type() == BodyType::Dynamic)
+            })
+            .count()
+    }
+    /// Last completed event stream.
+    pub fn events(&self) -> &StepEvents {
+        &self.events
+    }
+    /// Last diagnostic checkpoints, empty when tracing is off.
+    pub fn last_determinism_log(&self) -> &DeterminismLog {
+        &self.log
+    }
+    /// Current pose of a live body.
+    pub fn body_transform(&self, id: BodyId) -> Option<BodyPose3d<P>> {
+        let b = self.s.sim(self.s.slot(id).ok()?);
+        Some(BodyPose3d {
+            p: b.position,
+            q: b.rotation,
+        })
+    }
+    /// Linear and angular velocity.
+    pub fn body_velocity(&self, id: BodyId) -> Option<(Vec3, Vec3)> {
+        let v = self.s.state(self.s.slot(id).ok()?);
+        Some((v.lin_vel, v.ang_vel))
+    }
+    /// Host metadata.
+    pub fn body_user_data(&self, id: BodyId) -> Option<u64> {
+        self.s.slot(id).ok()?;
+        self.s.users.get(id.index as usize).copied()
+    }
+    /// Membership of the awake set.
+    pub fn is_body_awake(&self, id: BodyId) -> Option<bool> {
+        Some(self.s.slot(id).ok()?.set_index == SET_AWAKE)
+    }
+    /// Read an instance without exposing proxy internals.
+    pub fn shape(&self, id: ShapeId) -> Option<&ShapeDesc3d> {
+        self.s.shape(id).ok()?.desc.as_ref()
+    }
+    fn slot_mut(&mut self, i: u32) -> Res<&mut BodySlot> {
+        self.s
+            .slots
+            .get_mut_pooled(i as usize, &mut self.pools.body)
+            .ok_or(BAD)
+    }
+    fn shape_mut(&mut self, id: ShapeId) -> Res<&mut ShapeSlot3d> {
+        self.s
+            .shapes
+            .get_mut_pooled(id.index as usize, &mut self.pools.shape)
+            .ok_or(BAD)
+    }
+    fn put(&mut self, mut s: BodySlot, b: BodySim3d<P>, state: BodyState3d) -> Res {
+        let i = b.id.index;
+        s.local_index = match s.set_index {
+            SET_STATIC => Arc::make_mut(&mut self.s.cold).static_set.push(i, b),
+            SET_DISABLED => Arc::make_mut(&mut self.s.cold).disabled_set.push(i, b),
+            _ => {
+                // Moving kinematic endpoints share the component time grid,
+                // but remain read-only during impulse scatter.
+                self.islands.add_body(i, true);
+                self.s.sets.awake_set.push(i, b, state)
+            }
+        };
+        *self.slot_mut(i)? = s;
+        Ok(())
+    }
+    fn take(&mut self, s: BodySlot) -> Res {
+        let i = s.local_index;
+        let swap = match s.set_index {
+            SET_STATIC => Arc::make_mut(&mut self.s.cold).static_set.swap_remove(i),
+            SET_DISABLED => Arc::make_mut(&mut self.s.cold).disabled_set.swap_remove(i),
+            _ => {
+                self.islands.remove_body(self.s.sim(s).id.index);
+                self.s.sets.awake_set.swap_remove(i)
+            }
+        };
+        if let Some((id, k)) = swap {
+            self.slot_mut(id)?.local_index = k;
+        }
+        Ok(())
+    }
+    /// Allocate a generational body handle.
+    pub fn create_body(&mut self, d: BodyDesc3d<P>) -> Res<BodyId> {
+        let rotation = validate_body(&d)?;
+        if self.limits.is_some_and(|v| self.body_count() >= v.0) {
+            return Err(PhysicsError::CapacityExceeded);
+        }
+        let (i, g) = Arc::make_mut(&mut self.s.ids).body.try_alloc()?;
+        let id = BodyId::from_raw(i, g);
+        let k = i as usize;
+        if k >= self.s.slots.len() {
+            self.s.slots.push(Default::default());
+            self.s.users.push(0);
+        }
+        *self
+            .s
+            .users
+            .get_mut_pooled(k, &mut self.pools.user)
+            .ok_or(BAD)? = d.user_data;
+        let mut slot = BodySlot::default();
+        slot.set_body_type(d.body_type);
+        slot.set_alive(true);
+        slot.set_flags(
+            (u32::from(d.enable_sleep) * body_flags::ENABLE_SLEEP)
+                | (u32::from(d.is_bullet) * body_flags::IS_BULLET),
+        );
+        let bits = d.locked_axes.0 | if d.fixed_rotation { 56 } else { 0 };
+        slot.set_locked_axes(LockedAxes3d(bits));
+        slot.set_index = if d.body_type == BodyType::Static {
+            SET_STATIC
+        } else {
+            SET_AWAKE
+        };
+        self.put(
+            slot,
+            BodySim3d {
+                id,
+                position: d.position,
+                rotation,
+                gravity_scale: d.gravity_scale,
+                linear_damping: d.linear_damping,
+                angular_damping: d.angular_damping,
+                steps: d.extra_substeps,
+                iters: d.extra_solver_iterations,
+                ..Default::default()
+            },
+            BodyState3d {
+                lin_vel: mask(d.linear_velocity, bits),
+                ang_vel: mask(d.angular_velocity, bits >> 3),
+                ..Default::default()
+            },
+        )?;
+        Ok(id)
+    }
+    fn proxy(&mut self, id: ShapeId, insert: bool) -> Res {
+        let sh = self.s.shape(id)?;
+        let slot = self.s.slot(sh.owner)?;
+        let awake = slot.set_index == SET_AWAKE;
+        let filter = sh.data().filter;
+        let p = sh.proxy;
+        let bounds = if insert {
+            self.s.bounds(sh)
+        } else {
+            Aabb3::EMPTY
+        };
+        if !awake {
+            self.broad.cold_changed = true;
+        }
+        let tree = if awake {
+            &mut self.awake
+        } else {
+            &mut self.inactive
+        };
+        if let Some(p) = p {
+            tree.remove_proxy(p);
+        }
+        let new = if insert && slot.set_index != SET_DISABLED {
+            Some(tree.insert_proxy(bounds, Vec3::ZERO, filter, id.index, id.raw())?)
+        } else {
+            None
+        };
+        self.shape_mut(id)?.proxy = new;
+        self.dirty = true;
+        Ok(())
+    }
+    fn proxies(&mut self, slot: BodySlot, insert: bool) -> Res {
+        let mut next = self.s.sim(slot).head;
+        while let Some(id) = next {
+            next = self.s.shape(id)?.next;
+            self.proxy(id, insert)?;
+        }
+        Ok(())
+    }
+    fn refresh_all(&mut self) -> Res {
+        for i in 0..self.s.shapes.len() {
+            let id = self.s.by_index(i as u32).id;
+            if !id.is_null() && self.s.slot(self.s.by_index(i as u32).owner)?.flags() & MOUNTED == 0
+            {
+                self.proxy(id, true)?;
+            }
+        }
+        Ok(())
+    }
+    fn mass(&mut self, s: BodySlot) -> Res {
+        if s.body_type() != BodyType::Dynamic {
+            let b = self.s.sim_mut(s);
+            b.inv_mass = 0.;
+            b.inertia = SymMat3::ZERO;
+            b.center = Vec3::ZERO;
+            return Ok(());
+        }
+        let mut m = 0.0;
+        let mut center = Vec3::ZERO;
+        let mut inertia = SymMat3::ZERO;
+        let mut next = self.s.sim(s).head;
+        while let Some(id) = next {
+            let sh = self.s.shape(id)?;
+            next = sh.next;
+            let d = sh.data();
+            if d.is_sensor {
+                continue;
+            }
+            let props = d.shape.compute_mass_properties(d.density);
+            let q = d.local_transform.q;
+            let c = d.local_transform.p + q.rotate(props.center);
+            let total = m + props.mass;
+            let delta = c - center;
+            inertia = inertia
+                + SymMat3::rotate_sym(Mat3::from_quat(q), props.inertia)
+                + parallel(delta, m * props.mass / total);
+            center += delta * (props.mass / total);
+            m = total;
+        }
+        let b = self.s.sim_mut(s);
+        b.center = center;
+        b.inv_mass = if m > 0.0 { 1.0 / m } else { 0.0 };
+        b.inertia = inertia;
+        Ok(())
+    }
+    /// Attach an independently filtered shape.
+    pub fn attach_shape(&mut self, owner: BodyId, d: ShapeDesc3d) -> Res<ShapeId> {
+        self.attach_instance(owner, d, true)
+    }
+    fn attach_instance(
+        &mut self,
+        owner: BodyId,
+        mut d: ShapeDesc3d,
+        standalone: bool,
+    ) -> Res<ShapeId> {
+        let s = self.s.editable(owner)?;
+        validate_shape(&mut d, s.body_type())?;
+        if self
+            .limits
+            .is_some_and(|v| self.s.ids.shape.live_count() >= v.1)
+        {
+            return Err(PhysicsError::CapacityExceeded);
+        }
+        self.wake_body(owner)?;
+        let s = self.s.slot(owner)?;
+        let (i, g) = Arc::make_mut(&mut self.s.ids).shape.try_alloc()?;
+        let id = ShapeId::from_raw(i, g);
+        if i as usize >= self.s.shapes.len() {
+            self.s.shapes.push(Default::default());
+        }
+        let next = self.s.sim(s).head;
+        *self.shape_mut(id)? = ShapeSlot3d {
+            desc: Some(d),
+            id,
+            owner,
+            next,
+            proxy: None,
+        };
+        self.s.sim_mut(s).head = Some(id);
+        self.slot_mut(owner.index)?.shape_count += 1;
+        if standalone {
+            self.mass(s)?;
+            self.proxy(id, true)?;
+        }
+        Ok(id)
+    }
+    /// Remove a shape and enqueue its final lifecycle transitions.
+    pub fn detach_shape(&mut self, id: ShapeId) -> Res {
+        let owner = self.s.shape(id)?.owner;
+        self.invalidate(owner, Some(id))?;
+        let s = self.s.slot(owner)?;
+        self.proxy(id, false)?;
+        let next = self.s.shape(id)?.next;
+        let mut cursor = self.s.sim(s).head;
+        if cursor == Some(id) {
+            self.s.sim_mut(s).head = next;
+        } else {
+            while let Some(i) = cursor {
+                cursor = self.s.shape(i)?.next;
+                if cursor == Some(id) {
+                    self.shape_mut(i)?.next = next;
+                    break;
+                }
+            }
+        }
+        *self.shape_mut(id)? = Default::default();
+        Arc::make_mut(&mut self.s.ids)
+            .shape
+            .free(id.index, id.generation);
+        self.slot_mut(owner.index)?.shape_count -= 1;
+        self.mass(s)
+    }
+    fn edit(&mut self, id: ShapeId, f: impl FnOnce(&mut ShapeDesc3d)) -> Res {
+        let sh = self.s.shape(id)?;
+        let owner = sh.owner;
+        let mut d = sh.data().clone();
+        f(&mut d);
+        validate_shape(&mut d, self.s.slot(owner)?.body_type())?;
+        self.invalidate(owner, Some(id))?;
+        self.shape_mut(id)?.desc = Some(d);
+        self.mass(self.s.slot(owner)?)?;
+        self.proxy(id, true)
+    }
+    /// Replace geometry while preserving the handle.
+    pub fn replace_shape(&mut self, id: ShapeId, shape: Shape3d) -> Res {
+        self.edit(id, |d| d.shape = shape)
+    }
+    /// Update local pose.
+    pub fn set_shape_local_transform(&mut self, id: ShapeId, t: Transform3) -> Res {
+        self.edit(id, |d| d.local_transform = t)
+    }
+    /// Update layer masks.
+    pub fn set_shape_filter(&mut self, id: ShapeId, f: CollisionFilter) -> Res {
+        self.edit(id, |d| d.filter = f)
+    }
+    /// Toggle sensor response.
+    pub fn set_shape_sensor(&mut self, id: ShapeId, v: bool) -> Res {
+        self.edit(id, |d| d.is_sensor = v)
+    }
+    /// Update friction, restitution and resistance lengths.
+    pub fn set_shape_material(
+        &mut self,
+        id: ShapeId,
+        friction: f32,
+        restitution: f32,
+        twist: f32,
+        rolling: f32,
+    ) -> Res {
+        self.edit(id, |d| {
+            d.friction = friction;
+            d.restitution = restitution;
+            d.twist_resistance = twist;
+            d.rolling_resistance = rolling
+        })
+    }
+    /// Set volumetric density and recompute inertia.
+    pub fn set_shape_density(&mut self, id: ShapeId, v: f32) -> Res {
+        self.edit(id, |d| d.density = v)
+    }
+    /// Retire a body, its joints, and every attached instance.
+    pub fn destroy_body(&mut self, id: BodyId) -> Res {
+        self.invalidate(id, None)?;
+        while let Some(sh) = self.s.sim(self.s.slot(id)?).head {
+            self.detach_shape(sh)?;
+        }
+        while let Some(j) = self
+            .s
+            .links
+            .iter()
+            .find(|j| j.desc.body_a == id || j.desc.body_b == id)
+        {
+            self.destroy_joint(j.id)?;
+        }
+        self.take(self.s.slot(id)?)?;
+        *self.slot_mut(id.index)? = Default::default();
+        Arc::make_mut(&mut self.s.ids)
+            .body
+            .free(id.index, id.generation);
+        Ok(())
+    }
+    fn migrate(&mut self, id: BodyId, ty: BodyType, enabled: bool) -> Res {
+        let s = self.s.slot(id)?;
+        let mut next = self.s.sim(s).head;
+        while let Some(sh) = next {
+            let sh = self.s.shape(sh)?;
+            if ty == BodyType::Dynamic && sh.data().shape.is_concave() {
+                return Err(PhysicsError::ConcaveDynamicBody);
+            }
+            next = sh.next;
+        }
+        self.invalidate(id, None)?;
+        let mut s = self.s.slot(id)?;
+        let b = *self.s.sim(s);
+        let st = self.s.state(s);
+        self.proxies(s, false)?;
+        self.take(s)?;
+        s.set_index = if !enabled {
+            SET_DISABLED
+        } else if ty == BodyType::Static {
+            SET_STATIC
+        } else {
+            SET_AWAKE
+        };
+        s.set_body_type(ty);
+        self.put(s, b, st)?;
+        let s = self.s.slot(id)?;
+        self.mass(s)?;
+        self.proxies(s, true)
+    }
+    /// Change mobility, preserving the enabled flag.
+    pub fn set_body_type(&mut self, id: BodyId, ty: BodyType) -> Res {
+        let s = self.s.slot(id)?;
+        if s.body_type() == ty {
+            return Ok(());
+        }
+        self.migrate(id, ty, s.set_index != SET_DISABLED)
+    }
+    /// Park or reactivate a body.
+    pub fn set_body_enabled(&mut self, id: BodyId, v: bool) -> Res {
+        let s = self.s.slot(id)?;
+        if v == (s.set_index != SET_DISABLED) {
+            return Ok(());
+        }
+        self.migrate(id, s.body_type(), v)
+    }
+    /// Set the six world-space velocity locks.
+    pub fn set_body_locked_axes(&mut self, id: BodyId, locks: LockedAxes3d) -> Res {
+        check(locks.0 < 64)?;
+        self.wake_body(id)?;
+        self.slot_mut(id.index)?.set_locked_axes(locks);
+        let s = self.s.slot(id)?;
+        if s.set_index == SET_AWAKE {
+            let v = &mut self.s.sets.awake_set.states[s.local_index as usize];
+            v.lin_vel = mask(v.lin_vel, locks.0);
+            v.ang_vel = mask(v.ang_vel, locks.0 >> 3);
+        }
+        Ok(())
+    }
+    /// Teleport an origin and clear its previous contact cache.
+    pub fn set_body_transform(&mut self, id: BodyId, p: P, q: Quat) -> Res {
+        finite(valid_pos(p))?;
+        let q = rotation(q)?;
+        self.invalidate(id, None)?;
+        let s = self.s.slot(id)?;
+        let b = self.s.sim_mut(s);
+        b.position = p;
+        b.rotation = q;
+        b.target = None;
+        self.proxies(s, true)
+    }
+    fn movable(&mut self, id: BodyId) -> Res<BodySlot> {
+        self.wake_body(id)?;
+        let s = self.s.slot(id)?;
+        if s.set_index != SET_AWAKE {
+            return Err(BAD);
+        }
+        Ok(s)
+    }
+    /// Set velocity at the centre of mass.
+    pub fn set_body_linear_velocity(&mut self, id: BodyId, v: Vec3) -> Res {
+        finite(v.is_finite())?;
+        let s = self.movable(id)?;
+        self.s.sets.awake_set.states[s.local_index as usize].lin_vel = mask(v, s.locked_axes().0);
+        Ok(())
+    }
+    /// Set world angular velocity.
+    pub fn set_body_angular_velocity(&mut self, id: BodyId, v: Vec3) -> Res {
+        finite(v.is_finite())?;
+        let s = self.movable(id)?;
+        self.s.sets.awake_set.states[s.local_index as usize].ang_vel =
+            mask(v, s.locked_axes().0 >> 3);
+        Ok(())
+    }
+    /// Set the end pose of the next kinematic step.
+    pub fn set_kinematic_target(&mut self, id: BodyId, p: P, q: Quat) -> Res {
+        finite(valid_pos(p))?;
+        let q = rotation(q)?;
+        let s = self.s.slot(id)?;
+        check(s.body_type() == BodyType::Kinematic && s.set_index == SET_AWAKE)?;
+        let b = self.s.sim_mut(s);
+        let bits = s.locked_axes().0;
+        let p = if bits & 7 == 0 {
+            p
+        } else {
+            b.position.add_f32(mask(p.sub_to_f32(b.position), bits))
+        };
+        let q = if bits & 56 == 0 {
+            q
+        } else {
+            let a = mask(
+                b.rotation
+                    .rotate(crate::joint::angular_error(b.rotation, q)),
+                bits >> 3,
+            );
+            if a.length_squared() > 1e-20 {
+                rotation(Quat::from_axis_angle(a.normalize_or_zero(), a.length()) * b.rotation)?
+            } else {
+                b.rotation
+            }
+        };
+        b.target = Some((p, q));
+        Ok(())
+    }
+    fn load(&mut self, id: BodyId, v: Vec3, t: Vec3, point: Option<P>, instant: bool) -> Res {
+        finite(v.is_finite() && t.is_finite() && point.is_none_or(valid_pos))?;
+        let s = self.s.slot(id)?;
+        check(s.body_type() == BodyType::Dynamic)?;
+        let torque = point.map_or(t, |p| p.sub_to_f32(self.s.sim(s).com()).cross(v));
+        finite(torque.is_finite())?;
+        let s = self.movable(id)?;
+        let b = self.s.sim_mut(s);
+        if instant {
+            let r = b.rigid(s.locked_axes().0);
+            let st = &mut self.s.sets.awake_set.states[s.local_index as usize];
+            let l = st.lin_vel + product(v, r.inv_mass);
+            let a = st.ang_vel + r.inv_i.mul_vec3(torque);
+            finite(l.is_finite() && a.is_finite())?;
+            st.lin_vel = l;
+            st.ang_vel = a;
+        } else {
+            finite((b.force + v).is_finite() && (b.torque + torque).is_finite())?;
+            b.force += v;
+            b.torque += torque;
+        }
+        Ok(())
+    }
+    /// Apply force in world coordinates.
+    pub fn apply_force(&mut self, id: BodyId, v: Vec3) -> Res {
+        self.load(id, v, Vec3::ZERO, None, false)
+    }
+    /// Apply force at point in world coordinates.
+    pub fn apply_force_at_point(&mut self, id: BodyId, v: Vec3, p: P) -> Res {
+        self.load(id, v, Vec3::ZERO, Some(p), false)
+    }
+    /// Apply torque in world coordinates.
+    pub fn apply_torque(&mut self, id: BodyId, v: Vec3) -> Res {
+        self.load(id, Vec3::ZERO, v, None, false)
+    }
+    /// Apply impulse in world coordinates.
+    pub fn apply_impulse(&mut self, id: BodyId, v: Vec3) -> Res {
+        self.load(id, v, Vec3::ZERO, None, true)
+    }
+    /// Apply impulse at point in world coordinates.
+    pub fn apply_impulse_at_point(&mut self, id: BodyId, v: Vec3, p: P) -> Res {
+        self.load(id, v, Vec3::ZERO, Some(p), true)
+    }
+    /// Apply angular impulse in world coordinates.
+    pub fn apply_angular_impulse(&mut self, id: BodyId, v: Vec3) -> Res {
+        self.load(id, Vec3::ZERO, v, None, true)
+    }
+    /// World velocity at a point.
+    pub fn velocity_at_point(&self, id: BodyId, p: P) -> Res<Vec3> {
+        finite(valid_pos(p))?;
+        let s = self.s.slot(id)?;
+        let st = self.s.state(s);
+        let v = st.lin_vel + st.ang_vel.cross(p.sub_to_f32(self.s.sim(s).com()));
+        finite(v.is_finite())?;
+        Ok(v)
+    }
+    /// Effective inverse mass along a direction at a point.
+    pub fn inverse_mass_at_point(&self, id: BodyId, p: P, n: Vec3) -> Res<f32> {
+        finite(valid_pos(p) && n.is_finite())?;
+        let n = n.normalize_or_zero();
+        check(n != Vec3::ZERO)?;
+        let s = self.s.slot(id)?;
+        let b = self.s.sim(s);
+        let r = b.rigid(s.locked_axes().0);
+        let t = p.sub_to_f32(b.com()).cross(n);
+        let x = n.dot(product(n, r.inv_mass)) + t.dot(r.inv_i.mul_vec3(t));
+        finite(x.is_finite())?;
+        Ok(x)
+    }
+    /// Validate both endpoints and insert a joint.
+    pub fn create_joint(&mut self, mut d: JointDesc3d) -> Res<JointId> {
+        d.validate()?;
+        self.s.slot(d.body_a)?;
+        self.s.slot(d.body_b)?;
+        self.wake_body(d.body_a)?;
+        self.wake_body(d.body_b)?;
+        let (i, g) = Arc::make_mut(&mut self.s.ids).joint.try_alloc()?;
+        let id = JointId::from_raw(i, g);
+        self.s.links.push(Link {
+            id,
+            desc: d,
+            cache: Default::default(),
+        });
+        Ok(id)
+    }
+    fn joint_index(&mut self, id: JointId) -> Res<usize> {
+        if !self.s.ids.joint.is_valid(id.index, id.generation) {
+            return Err(BAD);
+        }
+        if let Some(b) = self
+            .s
+            .sets
+            .sleeping_sets
+            .iter()
+            .flatten()
+            .find_map(|s| s.joints.iter().find(|j| j.id == id).map(|_| s.bodies[0].id))
+        {
+            self.wake_body(b)?;
+        }
+        self.s.links.iter().position(|j| j.id == id).ok_or(BAD)
+    }
+    /// Retire a joint.
+    pub fn destroy_joint(&mut self, id: JointId) -> Res {
+        let i = self.joint_index(id)?;
+        let j = self.s.links.swap_remove(i);
+        self.unlink(j.desc.body_a, j.desc.body_b);
+        Arc::make_mut(&mut self.s.ids)
+            .joint
+            .free(id.index, id.generation);
+        Ok(())
+    }
+    /// Toggle endpoint collision suppression.
+    pub fn set_joint_collide_connected(&mut self, id: JointId, v: bool) -> Res {
+        let i = self.joint_index(id)?;
+        self.s.links[i].desc.collide_connected = v;
+        Ok(())
+    }
+    /// Step synchronously on the calling thread.
+    pub fn step(&mut self, dt: f32) -> Res {
+        self.step_with_scheduler(dt, &InlineScheduler)
+    }
+    /// Step using a host scheduler.
+    pub fn step_with_scheduler(&mut self, dt: f32, scheduler: &dyn TaskScheduler) -> Res {
+        self.step_with_filter(dt, scheduler, &AllowAllContactFilter)
+    }
+    /// Step with a pure pair filter and host scheduler.
+    pub fn step_with_filter(
+        &mut self,
+        dt: f32,
+        scheduler: &dyn TaskScheduler,
+        filter: &dyn PureParallelContactFilter,
+    ) -> Res {
+        finite(dt.is_finite())?;
+        check((1e-8..=1e3).contains(&dt))?;
+
+        self.events.clear_preserving_capacity();
+
+        self.log.clear();
+        let mut session = ::core::mem::take(&mut self.session);
+        session.begin_step(
+            self.s.tick,
+            &[
+                TaskKind::BroadPhasePairs,
+                TaskKind::NarrowPhaseCollide,
+                TaskKind::SolverGang,
+                TaskKind::FinalizeBodies,
+            ]
+            .map(|kind| StepStage { kind, units: 1 }),
+        );
+        let mut result = Ok(());
+        while let StepPoll::Work(work) = session.poll_work() {
+            work.execute(|kind, _, _| {
+                result = match kind {
+                    TaskKind::BroadPhasePairs => self.publish(),
+                    TaskKind::NarrowPhaseCollide => self.detect(scheduler, filter),
+                    TaskKind::SolverGang => self.solve(dt, scheduler),
+                    _ => self.finalize(dt, filter).and_then(|_| self.publish()),
+                }
+            });
+            if result.is_err() {
+                break;
+            }
+        }
+        self.session = session;
+        result?;
+        self.events.contacts.append(&mut self.s.pending.contacts);
+        self.events.sensors.append(&mut self.s.pending.sensors);
+        self.events.sort_canonical();
+        self.epoch = self.epoch.wrapping_add(1);
+        self.s.tick = self.s.tick.wrapping_add(1);
+        if self.s.config.enable_determinism_log {
+            self.log.record(
+                self.s.tick,
+                DeterminismStage::PostSleepAndEvents,
+                self.final_stage_digest()?,
+            );
+        }
+        Ok(())
+    }
+}
+fn valid_pos<P: WorldPos3>(p: P) -> bool {
+    p.to_dvec3().sub_to_f32(DVec3::ZERO).is_finite()
+}
+fn parallel(v: Vec3, m: f32) -> SymMat3 {
+    let Vec3 { x, y, z } = v;
+    SymMat3 {
+        xx: m * (y * y + z * z),
+        yy: m * (x * x + z * z),
+        zz: m * (x * x + y * y),
+        xy: -m * x * y,
+        xz: -m * x * z,
+        yz: -m * y * z,
+    }
+}
+fn validate_shape(d: &mut ShapeDesc3d, ty: BodyType) -> Res {
+    d.shape.validate()?;
+    if ty == BodyType::Dynamic && d.shape.is_concave() {
+        return Err(PhysicsError::ConcaveDynamicBody);
+    }
+    d.local_transform.q = rotation(d.local_transform.q)?;
+    finite(
+        d.local_transform.p.is_finite()
+            && [
+                d.density,
+                d.restitution,
+                d.friction,
+                d.rolling_resistance,
+                d.twist_resistance,
+                d.tangent_speed,
+            ]
+            .iter()
+            .all(|x| x.is_finite()),
+    )?;
+    check(
+        d.density > 0.0
+            && (0.0..=1.0).contains(&d.restitution)
+            && d.friction >= 0.0
+            && d.rolling_resistance >= 0.0
+            && d.twist_resistance >= 0.0,
+    )?;
+    if ty == BodyType::Dynamic {
+        let m = d.shape.compute_mass_properties(d.density);
+        finite(
+            (m.inertia.xx
+                + m.inertia.yy
+                + m.inertia.zz
+                + m.mass
+                + d.local_transform.p.length_squared() * m.mass)
+                .is_finite(),
+        )?;
+        check(m.mass > 0.0 && (1.0 / m.mass).is_finite())?;
+    }
+    Ok(())
+}
+
+fn validate_body<P: WorldPos3>(d: &BodyDesc3d<P>) -> Res<Quat> {
+    finite(
+        valid_pos(d.position)
+            && d.linear_velocity.is_finite()
+            && d.angular_velocity.is_finite()
+            && d.linear_damping.is_finite()
+            && d.angular_damping.is_finite()
+            && d.gravity_scale.is_finite(),
+    )?;
+    check(
+        d.linear_damping >= 0.0
+            && d.angular_damping >= 0.0
+            && d.locked_axes.0 < 64
+            && d.extra_substeps <= 64
+            && d.extra_solver_iterations <= 64,
+    )?;
+    rotation(d.rotation)
+}

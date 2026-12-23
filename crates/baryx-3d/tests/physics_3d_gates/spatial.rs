@@ -1,0 +1,173 @@
+use super::*;
+#[test]
+fn swept_thin_walls() {
+    for ratio in [250., 2000., 3000.] {
+        for z in [0., 1., 12.] {
+            for streamed in [true, false] {
+                let mut w = world(Vec3::ZERO);
+                let h = Vec3::new(0.005, 1.25, 0.005 * ratio);
+                if streamed {
+                    w.mount_static_chunk(chunk(DVec3::ZERO, h)).unwrap();
+                } else {
+                    add(&mut w, BodyDesc3d::static_at(Vec3::ZERO), cube(h));
+                }
+                let mut b = BodyDesc3d::dynamic_at(Vec3::new(-1., 0., -z));
+                b.linear_velocity = Vec3::new(120., 0., 120. * z);
+                b.is_bullet = true;
+                let mut d = ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.05).unwrap()));
+                d.enable_hit_events = true;
+                let (id, _) = add(&mut w, b, d);
+                tick(&mut w, 1);
+                let p = pos(&w, id);
+                assert_eq!(
+                    w.events()
+                        .contacts
+                        .iter()
+                        .filter(|e| matches!(e.kind, ContactEventKind::Hit { .. }))
+                        .count(),
+                    1,
+                    "{ratio} {z} {p:?}"
+                );
+                assert!(
+                    p.x <= -0.054 && p.x >= -0.06,
+                    "{streamed} {ratio} {z} {p:?}"
+                );
+                tick(&mut w, 1);
+                assert!(pos(&w, id).x < 0.);
+                assert!(
+                    w.events()
+                        .contacts
+                        .iter()
+                        .filter(|e| matches!(e.kind, ContactEventKind::Hit { .. }))
+                        .count()
+                        == 0
+                );
+            }
+        }
+    }
+}
+#[cfg(feature = "f64-world")]
+#[test]
+fn far_islands_and_rays() {
+    for sign in [-1., 1.] {
+        let mut w = World3dF64::new();
+        let mut bodies = vec![];
+        for x in [0., sign * 1e8, sign * (1e8 + 50000.)] {
+            let base = w
+                .create_body(BodyDesc3d::static_at(DVec3::new(x, -0.5, 0.)))
+                .unwrap();
+            w.attach_shape(base, cube(Vec3::new(5., 0.5, 5.))).unwrap();
+            let mut d = BodyDesc3d::dynamic_at(DVec3::new(x, 0.5, 0.));
+            d.linear_velocity = Vec3::X * 0.06;
+            d.enable_sleep = false;
+            let b = w.create_body(d).unwrap();
+            let mut sh = unit();
+            sh.friction = 0.;
+            w.attach_shape(b, sh).unwrap();
+            bodies.push((x, b));
+        }
+        for _ in 0..600 {
+            w.step(DT).unwrap();
+        }
+        let y = w.body_transform(bodies[0].1).unwrap().p.y;
+        for (x, id) in bodies {
+            let p = w.body_transform(id).unwrap().p;
+            assert!((p.x - x - 0.6).abs() <= 0.0001 && p.y == y, "{p:?} {y}");
+        }
+        let mut w = World3dF64::new();
+        let x = sign * 1e8;
+        for i in (0..200).rev() {
+            w.mount_static_chunk(chunk(
+                DVec3::new(x + i as f64 * 0.001, 0., 0.),
+                Vec3::splat(0.5),
+            ))
+            .unwrap();
+        }
+        let hit = w
+            .cast_ray_f64(
+                DVec3::new(x - 50000., 0., 0.),
+                Vec3::X,
+                50001.,
+                QueryFilter3d::ALL,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(
+            (hit.t - 49999.5).abs() <= 0.00025 && hit.subshape_id == 7,
+            "{hit:?}"
+        );
+    }
+}
+#[test]
+fn queries_and_locks() {
+    let mut w = world(Vec3::ZERO);
+    let (id, sh) = add(&mut w, BodyDesc3d::dynamic_at(Vec3::ZERO), unit());
+    w.set_body_locked_axes(id, LockedAxes3d::LOCK_LIN_X | LockedAxes3d::ROTATION_LOCKED)
+        .unwrap();
+    w.apply_impulse_at_point(id, Vec3::new(1., 2., 3.), Vec3::X)
+        .unwrap();
+    assert_eq!(
+        w.velocity_at_point(id, Vec3::Y).unwrap(),
+        Vec3::new(0., 2., 3.)
+    );
+    assert_eq!(w.inverse_mass_at_point(id, Vec3::Y, Vec3::X).unwrap(), 0.);
+    let view = w.sync_queries().unwrap();
+    let ray = Ray3d {
+        origin: -Vec3::X * 3.,
+        dir: Vec3::X,
+        max_t: 10.,
+    };
+    let hit = view.cast_ray(ray, QueryFilter3d::ALL).unwrap().unwrap();
+    assert_eq!(hit.shape_id, sh);
+    assert_eq!(hit.t, 2.5);
+    let mut nearby = Vec::new();
+    view.overlap_point(Vec3::ZERO, CollisionFilter::ALL, &mut nearby)
+        .unwrap();
+    assert_eq!(nearby, [sh]);
+    w.set_body_enabled(id, false).unwrap();
+    assert!(
+        w.sync_queries()
+            .unwrap()
+            .cast_ray(ray, QueryFilter3d::ALL)
+            .unwrap()
+            .is_none()
+    );
+    w.set_body_enabled(id, true).unwrap();
+    w.set_body_type(id, BodyType::Kinematic).unwrap();
+    w.set_body_locked_axes(id, LockedAxes3d::NONE).unwrap();
+    w.set_kinematic_target(id, Vec3::Y, Quat::IDENTITY).unwrap();
+    tick(&mut w, 1);
+    assert_eq!(pos(&w, id), Vec3::Y);
+}
+#[test]
+fn soak_ccd_cross_chunk() {
+    let mut w = world(Vec3::ZERO);
+    for x in [-0.005, 0.005] {
+        w.mount_static_chunk(chunk(DVec3::new(x, 0., 0.), Vec3::new(0.005, 1.25, 15.)))
+            .unwrap();
+    }
+    let mut d = ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.05).unwrap()));
+    d.enable_hit_events = true;
+    let (id, _) = add(&mut w, BodyDesc3d::dynamic_at(Vec3::ZERO), d);
+    for i in 0..10_000 {
+        let sign = if i % 2 == 0 { 1. } else { -1. };
+        let z = (i % 100) as f32 * 0.2 - 10.;
+        let y = (i / 100) as f32 * 0.02 - 1.;
+        w.set_body_transform(id, Vec3::new(sign, y, -z), Quat::IDENTITY)
+            .unwrap();
+        w.set_body_linear_velocity(id, Vec3::new(-120. * sign, 0., 120. * z))
+            .unwrap();
+        tick(&mut w, 1);
+        let p = pos(&w, id);
+        assert!(p.x * sign > 0.059 && p.x * sign < 0.061, "{i} {p:?}");
+        assert_eq!(
+            w.events()
+                .contacts
+                .iter()
+                .filter(|e| matches!(e.kind, ContactEventKind::Hit { .. }))
+                .count(),
+            1,
+            "{i}"
+        );
+    }
+}

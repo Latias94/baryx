@@ -1,0 +1,179 @@
+use super::*;
+use foundation::hash::CanonicalHasher;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU32, Ordering},
+};
+struct Counter(Arc<AtomicU32>);
+impl WorldExtension for Counter {
+    fn extension_id(&self) -> u32 {
+        42
+    }
+    fn capture_tier1(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.0.load(Ordering::Relaxed).to_le_bytes());
+    }
+    fn restore_tier1(&mut self, bytes: &[u8]) -> Result<(), PhysicsError> {
+        self.0.store(
+            u32::from_le_bytes(bytes.try_into().map_err(|_| PhysicsError::InvalidHandle)?),
+            Ordering::Relaxed,
+        );
+        Ok(())
+    }
+    fn encode_deterministic(&self, h: &mut CanonicalHasher) {
+        h.push_u32(self.0.load(Ordering::Relaxed));
+    }
+}
+#[test]
+fn pending_generation_and_extension_restore() {
+    let mut w = World3d::new();
+    let n = Arc::new(AtomicU32::new(8));
+    w.register_extension(Box::new(Counter(n.clone()))).unwrap();
+    assert!(w.register_extension(Box::new(Counter(n.clone()))).is_err());
+    floor(&mut w);
+    let (b, old) = add(&mut w, BodyDesc3d::dynamic_at(Vec3::Y * 0.5), unit());
+    tick(&mut w, 1);
+    w.detach_shape(old).unwrap();
+    let new = w.attach_shape(b, unit()).unwrap();
+    assert_ne!(old, new);
+    let mut snap = World3dSnapshot::default();
+    w.capture_snapshot(&mut snap);
+    let before = digest(&w);
+    n.store(11, Ordering::Relaxed);
+    assert_ne!(digest(&w), before);
+    tick(&mut w, 1);
+    w.restore_snapshot(&snap).unwrap();
+    assert_eq!(n.load(Ordering::Relaxed), 8);
+    assert_eq!(digest(&w), before);
+    tick(&mut w, 1);
+    let events = &w.events().contacts;
+    assert!(
+        events
+            .iter()
+            .any(|e| e.shape_b == old && e.kind == ContactEventKind::End)
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e.shape_b == new && e.kind == ContactEventKind::Begin)
+    );
+}
+#[test]
+fn equal_revision_static_branches() {
+    let mut w = World3d::new();
+    let mut base = World3dSnapshot::default();
+    w.capture_snapshot(&mut base);
+    let mut snapshots = [World3dSnapshot::default(), World3dSnapshot::default()];
+    let ray = Ray3d {
+        origin: Vec3::ZERO,
+        dir: Vec3::X,
+        max_t: 20.,
+    };
+    let mut hashes = Vec::new();
+    for (i, snapshot) in snapshots.iter_mut().enumerate() {
+        w.restore_snapshot(&base).unwrap();
+        let id = w
+            .mount_static_chunk(chunk(DVec3::new(4. + i as f64, 0., 0.), Vec3::splat(0.5)))
+            .unwrap();
+        w.sync_queries().unwrap();
+        assert_eq!(w.static_revision(), 1);
+        hashes.push(digest(&w));
+        w.capture_snapshot(snapshot);
+        let h = w.cast_ray(ray, QueryFilter3d::ALL).unwrap().unwrap();
+        assert!(w.destroy_body(h.body_id).is_err());
+        assert!(w.detach_shape(h.shape_id).is_err());
+        w.unmount_static_chunk(id).unwrap();
+        assert!(w.cast_ray(ray, QueryFilter3d::ALL).unwrap().is_none());
+    }
+    assert_ne!(hashes[0], hashes[1]);
+    for i in [1, 0, 1, 0] {
+        w.restore_snapshot(&snapshots[i]).unwrap();
+        assert_eq!(digest(&w), hashes[i]);
+        assert_eq!(
+            w.cast_ray(ray, QueryFilter3d::ALL).unwrap().unwrap().t,
+            3.5 + i as f64
+        );
+    }
+}
+#[test]
+fn multiple_sleeping_components_restore() {
+    let mut w = World3d::new();
+    let mut bases = vec![];
+    let mut ids = vec![];
+    for i in 0..5 {
+        let p = Vec3::X * (i as f32 * 4.);
+        bases.push(add(&mut w, BodyDesc3d::static_at(p), unit()).0);
+        for j in 1..=3 {
+            ids.push(
+                add(
+                    &mut w,
+                    BodyDesc3d::dynamic_at(p + Vec3::Y * (j as f32)),
+                    unit(),
+                )
+                .0,
+            );
+        }
+    }
+    let mut snap = World3dSnapshot::default();
+    tick(&mut w, 12);
+    w.capture_snapshot(&mut snap);
+    tick(&mut w, 80);
+    assert_eq!(w.awake_dynamic_body_count(), 0);
+    let expected = digest(&w);
+    w.destroy_body(bases[1]).unwrap();
+    assert_eq!(w.awake_dynamic_body_count(), 3);
+    w.restore_snapshot(&snap).unwrap();
+    tick(&mut w, 80);
+    assert_eq!(digest(&w), expected);
+    w.wake_body(ids[4]).unwrap();
+    assert_eq!(w.awake_dynamic_body_count(), 3);
+    tick(&mut w, 1);
+    assert!(w.events().contacts.is_empty());
+}
+#[test]
+fn cold_state_budget() {
+    let cfg = SolverConfig {
+        sleep_time_threshold: 0.01,
+        ..Default::default()
+    };
+    let mut w = World3d::try_with_config(Vec3::ZERO, cfg).unwrap();
+    for i in 0..4900 {
+        let mut d = BodyDesc3d::dynamic_at(Vec3::X * (i as f32 * 2.));
+        d.enable_sleep = i >= 490;
+        add(&mut w, d, unit());
+    }
+    tick(&mut w, 2);
+    assert_eq!(w.awake_dynamic_body_count(), 490);
+    let mut snap = World3dSnapshot::default();
+    w.capture_snapshot(&mut snap);
+    assert!(snap.estimated_tier1_bytes() <= 750_000);
+    let initial = snap.estimated_tier1_bytes();
+    for i in 4900..9900 {
+        add(
+            &mut w,
+            BodyDesc3d::dynamic_at(Vec3::X * (i as f32 * 2.)),
+            unit(),
+        );
+    }
+    tick(&mut w, 2);
+    assert_eq!(w.awake_dynamic_body_count(), 490);
+    w.capture_snapshot(&mut snap);
+    assert_eq!(snap.estimated_tier1_bytes(), initial);
+}
+#[test]
+fn capacity_failures_are_typed() {
+    let mut w = World3d::new();
+    assert!(w.reserve_rollback_capacity(usize::MAX, 0, 0, 0).is_err());
+    w.reserve_rollback_capacity(2, 2, 0, 2).unwrap();
+    floor(&mut w);
+    let (b, _) = add(&mut w, BodyDesc3d::dynamic_at(Vec3::Y * 0.5), unit());
+    assert_eq!(
+        w.create_body(BodyDesc3d::default()),
+        Err(PhysicsError::CapacityExceeded)
+    );
+    assert_eq!(
+        w.attach_shape(b, unit()),
+        Err(PhysicsError::CapacityExceeded)
+    );
+    assert_eq!(w.step(DT), Err(PhysicsError::CapacityExceeded));
+    assert_eq!(w.step_index(), 0);
+}
