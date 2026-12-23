@@ -15,12 +15,13 @@ pub mod joint;
 mod solver;
 pub mod world;
 
+pub use baryx_geom2d::{
+    ConstraintPlane2d, InternalEdgeRemovingCollector2d, ScaledShape2d, ShapeCastHit2d,
+    ShapeCastStatus2d, solve_planes_2d,
+};
 pub use body::{BodyDesc2d, BodyMoveRecord2d, ShapeDesc2d};
 pub use joint::{JointDesc2d, JointKind2d};
-pub use world::{World2d, World2dSnapshot, WorldRayHit2d};
-
-#[cfg(feature = "f64-world")]
-pub use world::{World2dF64, World2dF64Snapshot, WorldRayHit2dF64};
+pub use world::*;
 
 pub use baryx_core::dim::Dim2f32;
 #[cfg(feature = "f64-world")]

@@ -238,7 +238,7 @@ fn chain_ghost_and_mirror_orientation() {
         V::new(1., -1.),
         V::splat(-1.),
     ] {
-        let scaled = ScaledShape2d::try_new(chain, s).unwrap();
+        let scaled = ScaledShape2d::try_new(chain.clone(), s).unwrap();
         let n = if s.y < 0. { -V::Y } else { V::Y };
         let q = V::X * s.x * 0.5;
         let Shape2d::ChainSegment(c) = scaled.shape() else {
@@ -277,7 +277,7 @@ fn chain_ghost_and_mirror_orientation() {
 #[test]
 fn mirrored_polygon_and_segment_targets() {
     let poly = Shape2d::Polygon(Box2d::try_new(V::splat(0.5)).unwrap().to_polygon());
-    let p = ScaledShape2d::try_new(poly, V::new(-2., 1.)).unwrap();
+    let p = ScaledShape2d::try_new(poly.clone(), V::new(-2., 1.)).unwrap();
     near(p.mass_properties(1.).mass, 2.);
     p.shape().validate().unwrap();
     let segment = Shape2d::Segment(Segment2d::try_new(-V::X, V::X).unwrap());
@@ -344,3 +344,44 @@ fn far_origin_preserves_fraction_and_manifold_witnesses() {
 
 #[path = "open_world/audit.rs"]
 mod audit;
+
+#[test]
+fn shared_scaled_variants_match_explicit_reflections() {
+    let original = Box2d::try_new(V::new(1., 0.25)).unwrap().to_polygon();
+    let mut reflected = original;
+    for v in &mut reflected.vertices[..4] {
+        v.x = -v.x;
+    }
+    reflected.vertices[1..4].reverse();
+    for i in 0..4 {
+        let d = reflected.vertices[(i + 1) % 4] - reflected.vertices[i];
+        reflected.normals[i] = V::new(d.y, -d.x).normalize_or_zero();
+    }
+    let segment = |a, b| Shape2d::Segment(Segment2d::try_new(a, b).unwrap());
+    for (src, explicit) in [
+        (Shape2d::Polygon(original), Shape2d::Polygon(reflected)),
+        (segment(-V::X, V::X * 2.), segment(-V::X * 2., V::X)),
+    ] {
+        let s = Shape2d::Scaled(ScaledShape2d::try_new(src, V::new(-1., 1.)).unwrap().into());
+        assert!(ScaledShape2d::try_new(s.clone(), V::splat(2.)).is_err());
+        let t = T::default();
+        let q = at(V::Y * 0.3);
+        let r = Ray2d {
+            origin: V::Y * 3.,
+            dir: -V::Y,
+            max_t: 5.,
+        };
+        assert_eq!(s.world_aabb(t), explicit.world_aabb(t));
+        assert_eq!(s.mass_properties(1.), explicit.mass_properties(1.));
+        let sample = |b: &Shape2d| {
+            (
+                raycast_shape_2d(b, t, r).unwrap(),
+                collide_shapes_2d(&ball(), q, b, t, 0.),
+                cast_shape_2d(&ball(), at(r.origin), r.dir * 4., b, t, 1., MODE).unwrap(),
+                project_point_2d(b, t, r.origin, MODE),
+            )
+        };
+        assert_eq!(sample(&s), sample(&explicit));
+        assert!(overlap_shape_2d(&ball(), q, &s, t, MODE));
+    }
+}

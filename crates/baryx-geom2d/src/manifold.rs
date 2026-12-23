@@ -108,7 +108,7 @@ pub fn collide_shapes_2d(
     tf_b: Transform2,
     speculative_distance: f32,
 ) -> Manifold2d {
-    match (*shape_a, *shape_b) {
+    match (shape_a.primitive().clone(), shape_b.primitive().clone()) {
         (Shape2d::Circle(a), Shape2d::Circle(b)) => {
             collide_circles(a, tf_a, b, tf_b, speculative_distance)
         }

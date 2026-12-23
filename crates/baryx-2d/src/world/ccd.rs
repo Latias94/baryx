@@ -1,18 +1,29 @@
-//! Continuous dynamic-vs-static collision for compound bullets.
+//! Convex compound sweeps and passage detection share the shape query kernel.
 use super::*;
-use baryx_geom2d::Capsule2d;
-
+use baryx_foundation::math::atan2;
+use baryx_geom2d::{ShapeCastStatus2d, cast_shape_about_2d, cmp_cast_hit_2d};
 impl World2d {
     pub(super) fn bullet_hit(
-        &self,
+        &mut self,
         idx: usize,
         state: BodyState2d,
         filter: &dyn PureParallelContactFilter,
-    ) -> Option<(f32, Vec2)> {
-        let body = &self.bodies[idx];
+        hooks: Option<&dyn PhysicsHooks2d>,
+        bullet: bool,
+        kinematic_pad: Vec2,
+    ) -> Option<(f32, Vec2, BodyState2d)> {
+        let body = self.bodies[idx];
         let delta = state.delta_pos;
-        let mut best: Option<(f32, Vec2)> = None;
+        let angle = if state.angular_travel > core::f32::consts::PI {
+            state.angular_travel.copysign(state.ang_vel)
+        } else {
+            atan2(state.delta_rot.sin, state.delta_rot.cos)
+        };
+        let mut best = None;
+        let mut target_motion = BodyState2d::default();
         let mut cursor = body.first_shape;
+        let mut pending = core::mem::take(&mut self.passage_scratch);
+        pending.clear();
         while let Some(moving) = self.shapes.get(cursor as usize) {
             let id = cursor;
             cursor = moving.next_body_shape;
@@ -20,138 +31,132 @@ impl World2d {
                 continue;
             }
             let start = compose_transform_2d(body.transform, moving.local_transform);
-            // A vertex travels at most radius * angle (and at most one diameter
-            // from its start). The solver accumulates an upper bound on the angle.
-            let mut pad = 0.0;
-            if state.angular_travel > 0.0 {
-                vertices(&moving.shape, |p| {
-                    let arm = moving.local_transform.p + moving.local_transform.q.rotate(p)
-                        - body.local_center;
-                    pad = max_f32(pad, arm.length() * min_f32(state.angular_travel, 2.0));
-                });
-            }
-            let r = Vec2::splat(pad);
-            let bounds = Aabb2::new(moving.aabb.min - r, moving.aabb.max + r);
+            let arm = moving
+                .local_transform
+                .q
+                .inv_rotate(moving.local_transform.p - body.local_center);
+            let pivot = Transform2 {
+                p: body.world_center,
+                q: start.q,
+            };
+            let b = moving.aabb;
+            let r = Vec2::splat(
+                ((b.max - body.world_center).abs() + (b.min - body.world_center).abs()).length()
+                    * min_f32(2., state.angular_travel),
+            );
+            let bounds = Aabb2::new(b.min - r, b.max + r);
             let swept = bounds.union(Aabb2::new(bounds.min + delta, bounds.max + delta));
-            // Query each subshape directly, so even the broadphase uses its own mask.
-            self.static_bvh
-                .query_aabb_with(swept, moving.filter, self.config.simd_mode, |other| {
-                    let target = &self.shapes[other as usize];
-                    if target.is_sensor
-                        || !target.aabb.intersects(swept)
-                        || self
-                            .allowed_pair(ContactKey2d::new(id, other), filter)
-                            .is_none()
-                    {
+            let mut visit = |other: u32| {
+                let target = &self.shapes[other as usize];
+                let ti = target.body_id.index as usize;
+                if target.is_sensor
+                    || (!bullet && target.one_way.is_none())
+                    || self
+                        .body_slots
+                        .get(ti)
+                        .is_none_or(|s| s.body_type() == BodyType::Dynamic)
+                {
+                    return;
+                }
+                let key = ContactKey2d::new(id, other);
+                let Some((a, b)) = self.allowed_pair(key, filter) else {
+                    return;
+                };
+                let surface = if other == key.shape_a { a } else { b };
+                let end = compose_transform_2d(self.bodies[ti].transform, target.local_transform);
+                if let Some(p) = target.one_way {
+                    if hooks::passing(&self.passages, moving.body_id, surface) {
                         return;
                     }
-                    let end = compose_transform_2d(
-                        self.bodies[target.body_id.index as usize].transform,
-                        target.local_transform,
+                    if hooks::behind(target, end, moving, start, p) {
+                        pending.push((moving.body_id, surface));
+                        return;
+                    }
+                }
+                if hooks.is_some() && self.disabled_pairs.binary_search(&key).is_ok() {
+                    return;
+                }
+                let enc = self.solver_scratch.body_to_encoded[ti];
+                let motion = self.solver_scratch.readonly_states[decode_state_index(enc)];
+                let relative = delta - motion.delta_pos;
+                // Persist ordinary resting contacts through the discrete solver.
+                if !bullet
+                    && moving.aabb.intersects(target.aabb)
+                    && collide_shapes_2d(&moving.shape, start, &target.shape, end, 0.).point_count
+                        > 0
+                {
+                    return;
+                }
+                let Some(mut hit) = cast_shape_about_2d(
+                    &moving.shape,
+                    pivot,
+                    arm,
+                    relative,
+                    angle,
+                    &target.shape,
+                    end,
+                    1.,
+                    64,
+                    self.config.simd_mode,
+                ) else {
+                    return;
+                };
+                if matches!(
+                    hit.status,
+                    ShapeCastStatus2d::Separating | ShapeCastStatus2d::ZeroMotion
+                ) {
+                    return;
+                }
+                let n = hit.contact_normal;
+                if hit.fraction == 0.
+                    && relative.dot(n) + angle * (hit.witness_query - body.world_center).perp_dot(n)
+                        >= 0.
+                {
+                    return;
+                }
+                if let Some(h) = hooks {
+                    let sa = &self.shapes[a.index as usize];
+                    let sb = &self.shapes[b.index as usize];
+                    let mut out = SolverContact2d::mixed(sa, sb);
+                    h.modify_solver_contacts(
+                        ContactContext2d {
+                            a: (a, sa.body_id),
+                            b: (b, sb.body_id),
+                            normal: if a == surface { n } else { -n },
+                            continuous: true,
+                        },
+                        &mut out,
                     );
-                    if let Shape2d::ChainSegment(chain) = target.shape
-                        && end.q.rotate(chain.outward_normal()).dot(delta) >= 0.0
-                    {
+                    if !out.enabled {
                         return;
                     }
-                    // Initial overlaps belong to the discrete solver. Do not pin separating bullets.
-                    if moving.aabb.intersects(target.aabb) {
-                        let m = collide_shapes_2d(&moving.shape, start, &target.shape, end, 0.0);
-                        if m.point_count > 0 {
-                            if delta.dot(m.normal) > 0.0 {
-                                best = Some((0.0, -m.normal));
-                            }
-                            return;
-                        }
-                    }
-                    // A first contact between translating convex cores has a vertex on
-                    // at least one side. Sweep in both frames for edge-vs-vertex hits.
-                    let mut cast =
-                        |a: &Shape2d, ta: Transform2, b: &Shape2d, tb: Transform2, sign: f32| {
-                            let inflated = inflate(*b, radius(a) + pad);
-                            vertices(a, |p| {
-                                let ray = Ray2d {
-                                    origin: ta.p + ta.q.rotate(p),
-                                    dir: delta * sign,
-                                    max_t: best.map_or(1.0, |v| v.0),
-                                };
-                                if let Some(hit) = raycast_shape_2d(&inflated, tb, ray)
-                                    && best.is_none_or(|v| hit.t < v.0)
-                                {
-                                    best = Some((hit.t, hit.normal * sign));
-                                }
-                            });
-                        };
-                    cast(&moving.shape, start, &target.shape, end, 1.0);
-                    if !matches!(moving.shape, Shape2d::Circle(_)) {
-                        cast(&target.shape, end, &moving.shape, start, -1.0);
-                    }
-                });
+                }
+                hit.target_id = surface.raw();
+                if best
+                    .as_ref()
+                    .is_none_or(|old| cmp_cast_hit_2d(&hit, old).is_lt())
+                {
+                    target_motion = motion;
+                    best = Some(hit)
+                }
+            };
+            self.static_bvh.query_aabb_with(
+                swept,
+                moving.filter,
+                self.config.simd_mode,
+                &mut visit,
+            );
+            self.dynamic_bvh.query_aabb_with(
+                Aabb2::new(swept.min - kinematic_pad, swept.max + kinematic_pad),
+                moving.filter,
+                self.config.simd_mode,
+                visit,
+            );
         }
-        best
-    }
-}
-
-fn vertices(shape: &Shape2d, mut visit: impl FnMut(Vec2)) {
-    match shape {
-        Shape2d::Circle(s) => visit(s.center),
-        Shape2d::Box(s) => s.to_polygon().vertices().iter().copied().for_each(visit),
-        Shape2d::Polygon(s) => s.vertices().iter().copied().for_each(visit),
-        Shape2d::Capsule(s) => {
-            visit(s.a);
-            visit(s.b);
+        for &(body, surface) in &pending {
+            self.latch(body, surface, false)
         }
-        Shape2d::Segment(s) => {
-            visit(s.a);
-            visit(s.b);
-        }
-        Shape2d::ChainSegment(s) => {
-            visit(s.a);
-            visit(s.b);
-        }
-    }
-}
-
-fn radius(shape: &Shape2d) -> f32 {
-    match shape {
-        Shape2d::Circle(s) => s.radius,
-        Shape2d::Capsule(s) => s.radius,
-        Shape2d::Polygon(s) => s.radius,
-        _ => 0.0,
-    }
-}
-
-fn inflate(shape: Shape2d, r: f32) -> Shape2d {
-    if r == 0.0 {
-        return shape;
-    }
-    match shape {
-        Shape2d::Circle(mut s) => {
-            s.radius += r;
-            Shape2d::Circle(s)
-        }
-        Shape2d::Capsule(mut s) => {
-            s.radius += r;
-            Shape2d::Capsule(s)
-        }
-        Shape2d::Polygon(mut s) => {
-            s.radius += r;
-            Shape2d::Polygon(s)
-        }
-        Shape2d::Box(s) => {
-            let mut p = s.to_polygon();
-            p.radius = r;
-            Shape2d::Polygon(p)
-        }
-        Shape2d::Segment(s) => Shape2d::Capsule(Capsule2d {
-            a: s.a,
-            b: s.b,
-            radius: r,
-        }),
-        Shape2d::ChainSegment(s) => Shape2d::Capsule(Capsule2d {
-            a: s.a,
-            b: s.b,
-            radius: r,
-        }),
+        self.passage_scratch = pending;
+        best.map(|h| (h.fraction, h.contact_normal, target_motion))
     }
 }
