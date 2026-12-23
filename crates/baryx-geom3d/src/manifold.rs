@@ -1421,6 +1421,61 @@ pub fn collide_shape_trimesh_3d(
 fn octant(n: Vec3) -> u8 {
     u8::from(n.x < 0.0) | u8::from(n.y < 0.0) << 1 | u8::from(n.z < 0.0) << 2
 }
+pub(crate) fn triangle_patch(
+    a: &Shape3d,
+    ta: Transform3,
+    face: crate::trimesh::SurfaceTriangle,
+    tb: Transform3,
+    limit: f32,
+    mode: SimdMode,
+) -> Manifold3d {
+    let Some(support) = convex(a, mode) else {
+        return Manifold3d::default();
+    };
+    let v = face.vertices;
+    let normal = face.normal;
+    let tri = Poly {
+        core: Core::Triangle(v, normal),
+        tf: tb,
+        mode,
+    };
+    let mut m = if let Some(s) = Sweep::new(a, ta) {
+        poly_sweep(tri, s, limit).flip()
+    } else if let Some(poly) = Poly::new(a, ta, mode) {
+        polys(poly, tri, limit)
+    } else {
+        collide_convex_gjk_epa(&support, ta, &v, tb, limit)
+    };
+    if m.point_count == 0 {
+        return Manifold3d::default();
+    }
+    let mut n = tb.q.rotate(normal);
+    // The patch points from the shape to the mesh, opposite the
+    // triangle-to-shape direction used for sidedness.
+    let backside = n.dot(-m.normal) < 0.0;
+    if n.dot(m.normal) < 0.0 {
+        n = -n
+    }
+    if n != m.normal
+        && m.points()
+            .iter()
+            .any(|p| face.on_inactive_edge(p.local_anchor_b, backside))
+    {
+        // On an internal seam the face, not the diagonal, supplies the separating
+        // direction. Recompute the gap as well as the normal for rounded contacts.
+        let mut fixed = Manifold3d::with_normal(n);
+        let extreme = world(ta, support.support(ta.q.inv_rotate(n))) + n * support.radius();
+        let plane_point = world(tb, v[0]);
+        let projected = extreme - n * (extreme - plane_point).dot(n);
+        // A projection across the seam belongs to the neighboring triangle.
+        if !face.contains_projection(local(tb, projected)) {
+            return Manifold3d::default();
+        }
+        fixed.add(ta, tb, extreme, projected, m.points[0].feature_id, limit);
+        m = fixed;
+    }
+    m
+}
 fn visit_mesh(
     a: &Shape3d,
     ta: Transform3,
@@ -1434,9 +1489,9 @@ fn visit_mesh(
     {
         return;
     }
-    let Some(support) = convex(a, mode) else {
+    if a.is_concave() {
         return;
-    };
+    }
     let origin = ta.p;
     let (ta, tb) = crate::relative_pair(ta, tb);
     let relative = Transform3 {
@@ -1452,49 +1507,7 @@ fn visit_mesh(
         CollisionFilter::ALL,
         mode,
         |id| {
-            let i = id as usize;
-            let v = mesh.triangle(i);
-            let normal = mesh.normals()[i];
-            let tri = Poly {
-                core: Core::Triangle(v, normal),
-                tf: tb,
-                mode,
-            };
-            let mut m = if let Some(s) = Sweep::new(a, ta) {
-                poly_sweep(tri, s, limit).flip()
-            } else if let Some(poly) = Poly::new(a, ta, mode) {
-                polys(poly, tri, limit)
-            } else {
-                collide_convex_gjk_epa(&support, ta, &v, tb, limit)
-            };
-            if m.point_count == 0 {
-                return;
-            }
-            let mut n = tb.q.rotate(normal);
-            // The patch points from the shape to the mesh, opposite the
-            // triangle-to-shape direction used for sidedness.
-            let backside = n.dot(-m.normal) < 0.0;
-            if n.dot(m.normal) < 0.0 {
-                n = -n
-            }
-            if n.dot(m.normal) <= 0.999848
-                && m.points()
-                    .iter()
-                    .any(|p| mesh.on_inactive_edge(i, p.local_anchor_b, backside))
-            {
-                // On an internal seam the face, not the diagonal, supplies the separating
-                // direction. Recompute the gap as well as the normal for rounded contacts.
-                let mut fixed = Manifold3d::with_normal(n);
-                let extreme = world(ta, support.support(ta.q.inv_rotate(n))) + n * support.radius();
-                let plane_point = world(tb, v[0]);
-                let projected = extreme - n * (extreme - plane_point).dot(n);
-                // A projection across the seam belongs to the neighboring triangle.
-                if !mesh.contains_projection(i, local(tb, projected)) {
-                    return;
-                }
-                fixed.add(ta, tb, extreme, projected, m.points[0].feature_id, limit);
-                m = fixed;
-            }
+            let mut m = triangle_patch(a, ta, mesh.face(id as usize), tb, limit, mode);
             if m.point_count == 0 {
                 return;
             }

@@ -1,0 +1,343 @@
+//! Open-world geometry contracts.
+use baryx_foundation::{
+    bvh::Ray2d,
+    error::PhysicsError,
+    math::{Transform2 as T, Vec2 as V},
+    simd::SimdMode as M,
+};
+use baryx_geom2d::*;
+const MODE: M = M::Scalar4;
+fn at(p: V) -> T {
+    T { p, ..T::default() }
+}
+fn ball() -> Shape2d {
+    Shape2d::Circle(Circle2d::try_new(0.5).unwrap())
+}
+fn cube() -> Shape2d {
+    Shape2d::Box(Box2d::try_new(V::splat(0.5)).unwrap())
+}
+fn near(a: f32, b: f32) {
+    assert!((a - b).abs() < 0.00005, "{a} != {b}")
+}
+fn direct(x: f32, y: f32, d: V) -> Option<ShapeCastHit2d> {
+    cast_shape_2d(
+        &ball(),
+        at(V::X * x + V::Y * y),
+        d,
+        &cube(),
+        T::default(),
+        1.,
+        MODE,
+    )
+}
+#[test]
+fn cast_status_and_witnesses() {
+    let h = direct(-3., 0., V::X * 4.).unwrap();
+    assert_eq!(h.status, ShapeCastStatus2d::Hit);
+    near(h.fraction, 0.5);
+    assert_eq!(h.contact_normal, -V::X);
+    near(h.witness_target.x, -0.5);
+    near(h.witness_query.x, -0.5);
+    assert!(direct(-3., 1.002, V::X * 6.).is_none());
+    assert!(direct(-3., 0., -V::X).is_none());
+    assert!(direct(-3., 0., V::ZERO).is_none());
+    let deep = direct(-0.6, 0., V::X).unwrap();
+    let light = direct(-0.9, 0., V::X).unwrap();
+    assert_eq!(deep.status, ShapeCastStatus2d::InitialOverlap);
+    assert!(cmp_cast_hit_2d(&deep, &light).is_lt());
+    near(deep.separation, -0.4);
+    assert_eq!(
+        direct(-1., 0., -V::X).unwrap().status,
+        ShapeCastStatus2d::Separating
+    );
+    assert_eq!(
+        direct(-1., 0., V::ZERO).unwrap().status,
+        ShapeCastStatus2d::ZeroMotion
+    );
+    assert!(overlap_shape_2d(
+        &cube(),
+        T::default(),
+        &ball(),
+        at(V::Y * 0.9),
+        MODE
+    ));
+    let m = collide_shape_2d(&cube(), T::default(), &ball(), at(V::Y * 1.01), 0.02, MODE);
+    near(m.points()[0].separation, 0.01);
+    assert!(
+        cast_shape_2d(
+            &ball(),
+            at(-V::X * 3.),
+            V::X * 4.,
+            &cube(),
+            T::default(),
+            0.49,
+            MODE
+        )
+        .is_none()
+    );
+    assert!(direct(0., 0., V::splat(f32::NAN)).is_none());
+}
+#[test]
+fn rotation_corner_and_simd_agreement() {
+    let rod = Shape2d::Box(Box2d::try_new(V::splat(0.08) + V::X * 1.92).unwrap());
+    let target = at(V::Y * 1.4 + V::X * 1.4);
+    let run = |mode, iterations| {
+        cast_shape_nonlinear_2d(
+            &rod,
+            T::default(),
+            V::ZERO,
+            core::f32::consts::FRAC_PI_2,
+            &cube(),
+            target,
+            1.,
+            iterations,
+            mode,
+        )
+        .unwrap()
+    };
+    let h = run(MODE, 80);
+    assert_eq!(h.status, ShapeCastStatus2d::Hit, "{h:?}");
+    assert!(h.fraction > 0.2 && h.fraction < 0.5);
+    assert_eq!(run(MODE, 1).status, ShapeCastStatus2d::IterationCap);
+    let linear = |mode| {
+        cast_shape_2d(
+            &ball(),
+            at(V::X * 3.),
+            -V::X * 4.,
+            &rod,
+            T::default(),
+            1.,
+            mode,
+        )
+        .unwrap()
+    };
+    let check = |mode| {
+        assert_eq!(run(mode, 80), h);
+        assert_eq!(linear(mode), linear(MODE));
+        assert_eq!(run(mode, 80).fraction.to_bits(), h.fraction.to_bits());
+    };
+    check(M::Wide4);
+    #[cfg(target_arch = "x86_64")]
+    check(M::Avx2);
+}
+#[test]
+fn projections_and_signed_scaling() {
+    let p = project_point_2d(&cube(), T::default(), V::X * 0.3, MODE);
+    assert!(p.inside);
+    near(p.distance, 0.2);
+    assert_eq!(p.normal, V::X);
+    assert_eq!(p.point, V::X * 0.5);
+    let s = ScaledShape2d::try_new(cube(), -V::X * 3. + V::splat(1.)).unwrap();
+    assert!(s.is_mirrored());
+    assert!(!s.is_uniform());
+    near(s.mass_properties(1.).mass, 2.);
+    near(s.world_aabb(T::default()).max.x, 1.);
+    let ray = Ray2d {
+        origin: V::X * 3.,
+        dir: -V::X,
+        max_t: 5.,
+    };
+    let r = s.raycast(T::default(), ray).unwrap();
+    near(r.t, 2.);
+    assert_eq!(r.normal, V::X);
+    let h = s
+        .cast(
+            &ball(),
+            at(ray.origin),
+            ray.dir * 3.,
+            T::default(),
+            1.,
+            MODE,
+        )
+        .unwrap();
+    near(h.fraction, 0.5);
+    assert_eq!(h.contact_normal, V::X);
+    let m = s.collide(&ball(), at(V::X * 1.4), T::default(), 0., MODE);
+    assert_eq!(m.normal, -V::X);
+    assert!(
+        !ScaledShape2d::try_new(cube(), V::splat(1.) - V::X * 2. - V::Y * 2.)
+            .unwrap()
+            .is_mirrored()
+    );
+    assert!(
+        ScaledShape2d::try_new(ball(), -V::splat(2.))
+            .unwrap()
+            .is_uniform()
+    );
+    for (s, e) in [
+        (V::ZERO, PhysicsError::InvalidParameter),
+        (V::splat(1e-5), PhysicsError::InvalidParameter),
+        (V::splat(0.001), PhysicsError::DegenerateShape),
+        (V::splat(f32::NAN), PhysicsError::NonFinite),
+        (V::splat(1.) + V::X, PhysicsError::InvalidParameter),
+    ] {
+        assert_eq!(ScaledShape2d::try_new(ball(), s).unwrap_err(), e)
+    }
+}
+#[test]
+fn plane_active_sets() {
+    let wall = ConstraintPlane2d::fixed;
+    let cap = V::splat(10.);
+    let v = -V::X - V::Y;
+    assert_eq!(solve_planes_2d(&[wall(V::Y)], v, cap), v + V::Y);
+    assert_eq!(solve_planes_2d(&[wall(V::X), wall(V::Y)], v, cap), V::ZERO);
+    assert_eq!(
+        solve_planes_2d(&[wall(V::X), wall(-V::X)], v, cap),
+        v + V::X
+    );
+
+    let floor = ConstraintPlane2d {
+        normal: V::Y,
+        offset: 0.75,
+    };
+    assert_eq!(
+        solve_planes_2d(&[floor, wall(V::Y - V::X)], V::X, V::splat(0.8)),
+        V::Y * 0.75 + V::X * 0.75
+    );
+}
+#[test]
+fn moving_collector_retains_steps_and_distinct_layers() {
+    let cast = |x: f32, y: f32| {
+        cast_shape_2d(
+            &ball(),
+            at(V::Y * 2.),
+            -V::Y * 3.,
+            &cube(),
+            at(V::X * x + V::Y * y),
+            1.,
+            MODE,
+        )
+        .unwrap()
+    };
+    let face = cast(-0.4, 0.);
+    let edge = cast(0.6, 0.);
+    let step = cast(0.6, 0.2);
+    let mut c = InternalEdgeRemovingCollector2d::new();
+    c.add_edge(edge, 1, 1);
+    c.add_edge(step, 1, 1);
+    c.add_face(face, 1, 1);
+    let mut out = vec![];
+    c.flush(0.5, &mut out);
+    assert_eq!(out, [step, face]);
+    c.add_face(face, 1, 1);
+    c.add_edge(edge, 2, 1);
+    c.add_edge(edge, 1, 2);
+    c.flush(0.5, &mut out);
+    assert_eq!(out.len(), 3);
+    c.flush(0.5, &mut out);
+    assert!(out.is_empty());
+}
+
+#[test]
+fn chain_ghost_and_mirror_orientation() {
+    let chain =
+        Shape2d::ChainSegment(ChainSegment2d::try_new(-V::X, V::ZERO, V::X, V::X * 2.).unwrap());
+    for s in [
+        V::new(1., 1.),
+        V::new(-1., 2.),
+        V::new(1., -1.),
+        V::splat(-1.),
+    ] {
+        let scaled = ScaledShape2d::try_new(chain, s).unwrap();
+        let n = if s.y < 0. { -V::Y } else { V::Y };
+        let q = V::X * s.x * 0.5;
+        let Shape2d::ChainSegment(c) = scaled.shape() else {
+            panic!()
+        };
+        assert_eq!(c.outward_normal(), n);
+        assert!((c.a - c.ghost1).dot(c.b - c.a) > 0.);
+        let r = Ray2d {
+            origin: q + n * 2.,
+            dir: -n,
+            max_t: 4.,
+        };
+        assert_eq!(scaled.raycast(T::default(), r).unwrap().normal, n);
+        assert!(
+            scaled
+                .cast(&ball(), at(q - n * 2.), n * 3., T::default(), 1., MODE)
+                .is_none()
+        );
+        for x in [-0.01, 0., 0.5, 0.99, 1.01] {
+            let h = scaled
+                .cast(
+                    &ball(),
+                    at(n * 2. + V::X * (x * s.x)),
+                    -n * 3.,
+                    T::default(),
+                    1.,
+                    MODE,
+                )
+                .unwrap();
+            assert_eq!(h.contact_normal, n);
+            assert_eq!(h.surface_normal, n);
+            near(h.fraction, 0.5);
+        }
+    }
+}
+#[test]
+fn mirrored_polygon_and_segment_targets() {
+    let poly = Shape2d::Polygon(Box2d::try_new(V::splat(0.5)).unwrap().to_polygon());
+    let p = ScaledShape2d::try_new(poly, V::new(-2., 1.)).unwrap();
+    near(p.mass_properties(1.).mass, 2.);
+    p.shape().validate().unwrap();
+    let segment = Shape2d::Segment(Segment2d::try_new(-V::X, V::X).unwrap());
+    for a in [
+        cube(),
+        poly,
+        ball(),
+        Shape2d::Capsule(Capsule2d::try_vertical(0.2, 0.3).unwrap()),
+    ] {
+        let h = cast_shape_2d(
+            &a,
+            at(V::Y * 2.),
+            -V::Y * 3.,
+            &segment,
+            T::default(),
+            1.,
+            MODE,
+        )
+        .unwrap();
+        near(h.fraction, 0.5);
+        assert_eq!(h.contact_normal, V::Y);
+        assert!(!h.back_face)
+    }
+}
+#[test]
+fn oblique_sphere_box_matches_rounded_boundary() {
+    for i in 0..100 {
+        let y = 0.5 + i as f32 * 0.005;
+        let h = direct(-3., y, V::X * 6.).unwrap();
+        assert_eq!(h.status, ShapeCastStatus2d::Hit, "{i} {h:?}");
+        let dx = baryx_foundation::math::sqrt_f32(0.25 - (y - 0.5) * (y - 0.5));
+        near(h.fraction, (2.5 - dx) / 6.);
+    }
+}
+
+#[test]
+fn far_origin_preserves_fraction_and_manifold_witnesses() {
+    let cast = |origin: V| {
+        cast_shape_2d(
+            &ball(),
+            at(origin + V::X * 3.),
+            -V::X * 3.,
+            &cube(),
+            at(origin),
+            1.,
+            MODE,
+        )
+        .unwrap()
+    };
+    let far = V::splat(100_000.);
+    let h = cast(far);
+    assert_eq!(cast(V::ZERO).fraction.to_bits(), h.fraction.to_bits());
+    let ta = at(V::Y * 0.95);
+    let tb = T::default();
+    let m = collide_shape_2d(&ball(), ta, &cube(), tb, 0., MODE);
+    let sample = ShapeCastHit2d::from_manifold(&m, 0, ta, tb, 9).unwrap();
+    assert_eq!(sample.contact_normal, V::Y);
+    near(sample.witness_query.y, 0.45);
+    near(sample.witness_target.y, 0.5);
+    near(sample.separation, -0.05);
+    assert_eq!(sample.subshape, 9);
+    assert!(ShapeCastHit2d::from_manifold(&m, usize::MAX, ta, tb, 9).is_none());
+}

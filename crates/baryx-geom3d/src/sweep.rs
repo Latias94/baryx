@@ -1,0 +1,663 @@
+//! Bounded conservative advancement, geometric projections and moving-query contacts.
+use crate::{
+    FeatureId3d, HeightField3d, Manifold3d, Shape3d, collide_shapes_3d,
+    gjk::{ConvexSupport3d, cast_core, convex},
+    local,
+    manifold::{segment_point, triangle_patch},
+    point_in_shape_3d, relative_pair,
+    trimesh::SurfaceTriangle,
+    unit_or, valid_tf, world,
+};
+use alloc::vec::Vec;
+use baryx_foundation::{
+    bvh::CollisionFilter,
+    math::{Aabb3, Quat, Transform3, Vec3, abs_f32, clamp_f32, flush_subnormal_f32, min_f32},
+    simd::SimdMode,
+};
+use core::cmp::Ordering;
+/// Outcome at the returned fraction. Separated misses return None.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ShapeCastStatus {
+    /// First contact during motion or approaching at time zero.
+    Hit,
+    /// Already penetrating at the start.
+    InitialOverlap,
+    /// Starting in contact and moving away.
+    Separating,
+    /// Stationary touching or overlapping pair.
+    ZeroMotion,
+    /// Last conservative sample, not a confirmed impact.
+    IterationCap,
+}
+/// World-space witnesses for a cast. A positive separation indicates a gap.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShapeCastHit3d {
+    /// Fraction of the full motion.
+    pub fraction: f32,
+    /// Moving shape surface point.
+    pub witness_query: Vec3,
+    /// Target surface point.
+    pub witness_target: Vec3,
+    /// Unit direction from target toward query.
+    pub contact_normal: Vec3,
+    /// Oriented geometric normal after seam filtering.
+    pub surface_normal: Vec3,
+    /// Signed distance along the contact normal.
+    pub separation: f32,
+    /// Stable target primitive ID.
+    pub subshape: u32,
+    /// Persistent narrowphase feature key.
+    pub feature: FeatureId3d,
+    /// Impact or termination reason.
+    pub status: ShapeCastStatus,
+    /// True for a reverse-side surface hit.
+    pub back_face: bool,
+}
+impl ShapeCastHit3d {
+    /// Converts a predictive or penetrating manifold point to a stationary sample
+    /// for the moving-body seam collector. A is the query and B is the target.
+    pub fn from_manifold(
+        m: &Manifold3d,
+        index: usize,
+        query: Transform3,
+        target: Transform3,
+        subshape: u32,
+    ) -> Option<Self> {
+        let p = m.points().get(index)?;
+        let n = (-m.normal).normalize_or_zero().flush_subnormal();
+        let x = world(query, p.local_anchor_a);
+        let y = world(target, p.local_anchor_b);
+        if !valid_tf(query)
+            || !valid_tf(target)
+            || !x.is_finite()
+            || !y.is_finite()
+            || !p.separation.is_finite()
+            || n == Vec3::ZERO
+            || !n.is_finite()
+        {
+            return None;
+        }
+        Some(Self {
+            fraction: 0.,
+            witness_query: x.flush_subnormal(),
+            witness_target: y.flush_subnormal(),
+            contact_normal: n,
+            surface_normal: n,
+            separation: flush_subnormal_f32(p.separation),
+            subshape,
+            feature: p.feature_id,
+            status: ShapeCastStatus::ZeroMotion,
+            back_face: false,
+        })
+    }
+}
+/// Earlier fractions then deeper contacts then stable primitive and feature IDs.
+pub fn cmp_cast_hit_3d(a: &ShapeCastHit3d, b: &ShapeCastHit3d) -> Ordering {
+    (a.fraction + 0.)
+        .total_cmp(&(b.fraction + 0.))
+        .then((a.separation + 0.).total_cmp(&(b.separation + 0.)))
+        .then(a.subshape.cmp(&b.subshape))
+        .then(a.feature.cmp(&b.feature))
+}
+/// Closest boundary point, including when the input lies inside a solid.
+/// Invalid inputs yield infinite distance and a zero normal.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PointProjection3d {
+    /// World surface point.
+    pub point: Vec3,
+    /// Unsigned Euclidean distance.
+    pub distance: f32,
+    /// Solid containment including the boundary.
+    pub inside: bool,
+    /// World outward normal.
+    pub normal: Vec3,
+    /// Original primitive ID.
+    pub subshape: u32,
+}
+impl PointProjection3d {
+    fn invalid() -> Self {
+        Self {
+            point: Vec3::ZERO,
+            distance: f32::INFINITY,
+            inside: false,
+            normal: Vec3::ZERO,
+            subshape: 0,
+        }
+    }
+}
+/// Velocity half-space: dot(normal, velocity) >= offset.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ConstraintPlane3d {
+    /// Outward direction. Need not have unit length.
+    pub normal: Vec3,
+    /// Minimum normal speed times normal length, zero for a fixed wall.
+    pub offset: f32,
+}
+impl ConstraintPlane3d {
+    /// Stationary plane.
+    pub fn fixed(normal: Vec3) -> Self {
+        Self { normal, offset: 0. }
+    }
+}
+/// Euclidean projection onto the feasible velocity region with absolute per-axis
+/// speed caps. Enumerates independent active sets, including the cap planes, so
+/// a later slide cannot reintroduce motion into an earlier wall. Infeasible
+/// systems and invalid inputs stop the body. Use finite caps.
+pub fn solve_planes_3d(planes: &[ConstraintPlane3d], velocity: Vec3, max_velocity: Vec3) -> Vec3 {
+    if !velocity.is_finite()
+        || !max_velocity.is_finite()
+        || planes
+            .iter()
+            .any(|p| !p.normal.is_finite() || !p.offset.is_finite())
+    {
+        return Vec3::ZERO;
+    }
+    let cap = max_velocity.abs();
+    let limits = [(Vec3::X, cap.x), (Vec3::Y, cap.y), (Vec3::Z, cap.z)];
+    let constraints = || {
+        planes
+            .iter()
+            .copied()
+            .chain(limits.into_iter().flat_map(|(n, c)| {
+                [
+                    ConstraintPlane3d {
+                        normal: n,
+                        offset: -c,
+                    },
+                    ConstraintPlane3d {
+                        normal: -n,
+                        offset: -c,
+                    },
+                ]
+            }))
+    };
+    let mut best = Vec3::ZERO;
+    let mut cost = f32::INFINITY;
+    let feasible =
+        |v: Vec3| constraints().all(|p| v.dot(p.normal) >= p.offset - 1.0e-6 * p.normal.length());
+    if feasible(velocity) {
+        return velocity.min(cap).max(-cap).flush_subnormal();
+    }
+    let mut consider = |v: Vec3| {
+        let d = (v - velocity).length_squared();
+        if d < cost && v.is_finite() && feasible(v) {
+            best = v;
+            cost = d;
+        }
+    };
+    for (i, a) in constraints().enumerate() {
+        let n = a.normal;
+        let nn = n.length_squared();
+        if nn == 0. {
+            continue;
+        }
+        let u = velocity + n * ((a.offset - velocity.dot(n)) / nn);
+        consider(u);
+        for (j, b) in constraints().take(i).enumerate() {
+            let m = b.normal;
+            let line = n.cross(m);
+            let denom = line.length_squared();
+            if denom <= 1.0e-12 * nn * m.length_squared() {
+                continue;
+            }
+            let v = u + line.cross(n) * ((b.offset - m.dot(u)) / denom);
+            consider(v);
+            for c in constraints().take(j) {
+                let k = line.dot(c.normal);
+                if abs_f32(k) > 1.0e-6 * line.length() * c.normal.length() {
+                    consider(v + line * ((c.offset - c.normal.dot(v)) / k))
+                }
+            }
+        }
+    }
+    best.min(cap).max(-cap).flush_subnormal()
+}
+/// Moving-query scratch. Retain across all target bodies and flush once. The caller
+/// identifies supporting face hits and candidate edge/vertex hits explicitly.
+/// Welding requires equal material and layer, a nearby coplanar witness and an
+/// oblique normal in the face's outward hemisphere. Vertical steps survive.
+#[derive(Default, Debug)]
+pub struct InternalEdgeRemovingCollector3d {
+    faces: Vec<(ShapeCastHit3d, u16, u32)>,
+    edges: Vec<(ShapeCastHit3d, u16, u32)>,
+}
+impl InternalEdgeRemovingCollector3d {
+    /// Empty moving-body collector.
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Record a supporting face, regardless of which body provided it.
+    pub fn add_face(&mut self, hit: ShapeCastHit3d, material: u16, layer: u32) {
+        self.faces.push((hit, material, layer))
+    }
+    /// Defer an edge or vertex until all adjacent faces have been visited.
+    pub fn add_edge(&mut self, hit: ShapeCastHit3d, material: u16, layer: u32) {
+        self.edges.push((hit, material, layer))
+    }
+    /// Replace output with surviving hits. Radius bounds the tangential extent of
+    /// a supporting patch. The normal tolerance is 0.1 mm. Reuses all scratch.
+    pub fn flush(&mut self, radius: f32, out: &mut Vec<ShapeCastHit3d>) {
+        out.clear();
+        for (edge, mat, layer) in self.edges.drain(..) {
+            let hidden = self.faces.iter().any(|&(face, m, l)| {
+                let delta = edge.witness_target - face.witness_target;
+                let n = face.surface_normal;
+                let cos = n.dot(edge.contact_normal);
+                // A buried edge leans back into the supporting patch. A normal
+                // pointing away from it can be a genuine outside corner.
+                let tangent = edge.contact_normal - n * cos;
+                mat == m
+                    && layer == l
+                    && radius.is_finite()
+                    && radius >= 0.
+                    && face.fraction <= edge.fraction + 1.0e-5
+                    && abs_f32(delta.dot(n)) <= 1.0e-4
+                    && delta.length_squared() <= radius * radius
+                    && cos > 1.0e-5
+                    && tangent.length_squared() > 1.0e-12
+                    && tangent.dot(delta) <= 1.0e-6
+                    && face.status != ShapeCastStatus::IterationCap
+                    && edge.status != ShapeCastStatus::IterationCap
+            });
+            if !hidden {
+                out.push(edge)
+            }
+        }
+        out.extend(self.faces.drain(..).map(|x| x.0));
+        out.sort_unstable_by(cmp_cast_hit_3d);
+    }
+}
+
+/// Deepest predictive patch with the standard manifold orientation (A to B).
+pub fn collide_shape_3d(
+    a: &Shape3d,
+    ta: Transform3,
+    b: &Shape3d,
+    tb: Transform3,
+    margin: f32,
+    mode: SimdMode,
+) -> Manifold3d {
+    collide_shapes_3d(a, ta, b, tb, margin, mode)
+}
+/// Tests for penetrating or touching surfaces, including convex versus mesh.
+pub fn overlap_shape_3d(
+    a: &Shape3d,
+    ta: Transform3,
+    b: &Shape3d,
+    tb: Transform3,
+    mode: SimdMode,
+) -> bool {
+    collide_shapes_3d(a, ta, b, tb, 0., mode).point_count != 0
+}
+/// Linear convex cast against a solid or a two-sided mesh. Time is a fraction,
+/// independent of displacement length. Static meshes cannot be moving queries.
+pub fn cast_shape_3d(
+    a: &Shape3d,
+    ta: Transform3,
+    d: Vec3,
+    b: &Shape3d,
+    tb: Transform3,
+    max_fraction: f32,
+    mode: SimdMode,
+) -> Option<ShapeCastHit3d> {
+    cast_shape_nonlinear_3d(a, ta, d, Vec3::ZERO, b, tb, max_fraction, 64, mode)
+}
+/// Cast with a world-space rotation vector in radians about the moving local origin.
+/// Each step uses a support-plane lower bound and the maximum angular point speed.
+#[allow(clippy::too_many_arguments)]
+pub fn cast_shape_nonlinear_3d(
+    a: &Shape3d,
+    ta: Transform3,
+    d: Vec3,
+    angular: Vec3,
+    b: &Shape3d,
+    tb: Transform3,
+    max_fraction: f32,
+    max_iterations: u32,
+    mode: SimdMode,
+) -> Option<ShapeCastHit3d> {
+    b.validate().ok()?;
+    let motion = Motion::new(a, ta, d, angular, tb, max_fraction, max_iterations, mode)?;
+    if let Shape3d::TriMesh(m) = b {
+        let mut best = None;
+        m.bvh()
+            .query_aabb_with(motion.bounds(), CollisionFilter::ALL, mode, |i| {
+                motion.test_face(m.face(i as usize), &mut best)
+            });
+        best
+    } else {
+        motion.advance(&convex(b, mode)?, Some(b), None)
+    }
+}
+/// Linear convex cast against non-hole terrain triangles.
+pub fn cast_shape_heightfield_3d(
+    a: &Shape3d,
+    ta: Transform3,
+    d: Vec3,
+    hf: &HeightField3d,
+    tb: Transform3,
+    max_fraction: f32,
+    mode: SimdMode,
+) -> Option<ShapeCastHit3d> {
+    let motion = Motion::new(a, ta, d, Vec3::ZERO, tb, max_fraction, 64, mode)?;
+    let mut best = None;
+    hf.visit(motion.bounds(), mode, |f| motion.test_face(f, &mut best));
+    best
+}
+const EPS: f32 = 2.0e-6;
+struct Motion<'a> {
+    shape: &'a Shape3d,
+    start: Transform3,
+    d: Vec3,
+    angular: Vec3,
+    target: Transform3,
+    end: f32,
+    iterations: u32,
+    mode: SimdMode,
+    radius: f32,
+}
+impl<'a> Motion<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        shape: &'a Shape3d,
+        start: Transform3,
+        d: Vec3,
+        angular: Vec3,
+        target: Transform3,
+        end: f32,
+        iterations: u32,
+        mode: SimdMode,
+    ) -> Option<Self> {
+        if shape.is_concave()
+            || shape.validate().is_err()
+            || !valid_tf(start)
+            || !valid_tf(target)
+            || !d.is_finite()
+            || !angular.is_finite()
+            || !(0.0..=1.).contains(&end)
+            || iterations == 0
+        {
+            return None;
+        }
+        let b = shape.compute_aabb(Transform3::default());
+        let radius = b.min.abs().max(b.max.abs()).length();
+        if !(angular.length() * radius).is_finite() {
+            return None;
+        }
+        Some(Self {
+            shape,
+            start,
+            d,
+            angular,
+            target,
+            end,
+            iterations: iterations.min(4096),
+            mode,
+            radius,
+        })
+    }
+    fn bounds(&self) -> Aabb3 {
+        let p = local(self.target, self.start.p);
+        let delta = self.target.q.inv_rotate(self.d * self.end);
+        let b = if self.angular == Vec3::ZERO {
+            self.shape.compute_aabb(Transform3 {
+                p,
+                q: self.target.q.conjugate() * self.start.q,
+            })
+        } else {
+            let e = Vec3::splat(self.radius);
+            Aabb3::new(p - e, p + e)
+        };
+        let pad = Vec3::splat(EPS);
+        Aabb3::new(
+            b.min + delta.min(Vec3::ZERO) - pad,
+            b.max + delta.max(Vec3::ZERO) + pad,
+        )
+    }
+    fn test_face(&self, f: SurfaceTriangle, best: &mut Option<ShapeCastHit3d>) {
+        if let Some(h) = self.advance(&f.vertices, None, Some(f))
+            && best
+                .as_ref()
+                .is_none_or(|old| cmp_cast_hit_3d(&h, old).is_lt())
+        {
+            *best = Some(h)
+        }
+    }
+    fn advance(
+        &self,
+        b: &dyn ConvexSupport3d,
+        solid: Option<&Shape3d>,
+        face: Option<SurfaceTriangle>,
+    ) -> Option<ShapeCastHit3d> {
+        let a = convex(self.shape, self.mode)?;
+        let angle = self.angular.length();
+        let spin = angle * self.radius;
+        let mut time = 0.;
+        let mut last = None;
+        for _ in 0..self.iterations {
+            let mut ta = self.start;
+            ta.p += self.d * time;
+            if angle > 0. && time > 0. {
+                ta.q = (Quat::from_axis_angle(self.angular.normalize_or_zero(), angle * time)
+                    * ta.q)
+                    .normalize()
+            }
+            // Subtract the origins before applying motion to preserve local
+            // gaps at large world translations.
+            let (mut qa, mut tb) = relative_pair(self.start, self.target);
+            qa.q = ta.q;
+            tb.p -= self.d * time;
+            let (delta, core_a, core_b) = cast_core(&a, qa, b, tb)?;
+            let mut gap = delta.length() - a.radius() - b.radius();
+            if !gap.is_finite() {
+                return None;
+            }
+            let mut n = unit_or(delta, unit_or(-self.d, Vec3::Y));
+            let mut x = core_a - n * a.radius();
+            let mut y = core_b + n * b.radius();
+            let mut feature = FeatureId3d::new(8, 0, 0, false);
+            if gap <= EPS * 4. {
+                let m = if let Some(f) = face {
+                    triangle_patch(self.shape, qa, f, tb, EPS * 4., self.mode)
+                } else {
+                    collide_shapes_3d(self.shape, qa, solid?, tb, EPS * 4., self.mode)
+                };
+                if let Some(p) = m.points().iter().min_by(|p, q| {
+                    p.separation
+                        .total_cmp(&q.separation)
+                        .then(p.feature_id.cmp(&q.feature_id))
+                }) {
+                    x = world(qa, p.local_anchor_a);
+                    y = world(tb, p.local_anchor_b);
+                    n = -m.normal;
+                    feature = p.feature_id;
+                    gap = p.separation;
+                } else if face.is_some() {
+                    return None;
+                }
+            }
+            let back = face.is_some_and(|f| tb.q.rotate(f.normal).dot(n) < 0.);
+            let surface = face.map_or(n, |f| {
+                let r = tb.q.rotate(f.normal);
+                if back { -r } else { r }
+            });
+            let status = if gap > EPS * 4. {
+                ShapeCastStatus::IterationCap
+            } else if angle == 0. && self.d == Vec3::ZERO {
+                ShapeCastStatus::ZeroMotion
+            } else if time == 0. && gap < -EPS {
+                ShapeCastStatus::InitialOverlap
+            } else if time == 0. && n.dot(self.d + self.angular.cross(x)) > 0. {
+                ShapeCastStatus::Separating
+            } else {
+                ShapeCastStatus::Hit
+            };
+            let hit = ShapeCastHit3d {
+                fraction: flush_subnormal_f32(time),
+                witness_query: (ta.p + x).flush_subnormal(),
+                witness_target: (ta.p + y).flush_subnormal(),
+                contact_normal: n.flush_subnormal(),
+                surface_normal: surface.flush_subnormal(),
+                separation: flush_subnormal_f32(gap),
+                subshape: face.map_or(0, |f| f.id),
+                feature,
+                status,
+                back_face: back,
+            };
+            if !hit.witness_query.is_finite()
+                || !hit.witness_target.is_finite()
+                || !gap.is_finite()
+                || !n.is_finite()
+            {
+                return None;
+            }
+            if status != ShapeCastStatus::IterationCap {
+                return Some(hit);
+            }
+            let speed = spin - self.d.dot(n);
+            if speed <= 0. || time >= self.end {
+                return None;
+            }
+            // The GJK simplex gives an upper bound. Re-sample the separating support
+            // plane for the conservative lower bound, including both rounded margins.
+            let near = qa.q.rotate(a.support(qa.q.inv_rotate(-n)));
+            let far = world(tb, b.support(tb.q.inv_rotate(n)));
+            let lower = (near - far).dot(n) - a.radius() - b.radius();
+            let step = min_f32(gap, lower) / speed;
+            if step > self.end - time + EPS / speed {
+                return None;
+            }
+            let next = min_f32(time + step, self.end);
+            last = Some(hit);
+            if next <= time {
+                break;
+            }
+            time = next;
+        }
+        last
+    }
+}
+
+/// Projects onto the nearest boundary. Triangle soups are two-sided with no interior.
+pub fn project_point_3d(
+    shape: &Shape3d,
+    tf: Transform3,
+    point: Vec3,
+    _mode: SimdMode,
+) -> PointProjection3d {
+    if !valid_tf(tf) || !point.is_finite() || shape.validate().is_err() {
+        return PointProjection3d::invalid();
+    }
+    let p = local(tf, point);
+    let inside = point_in_shape_3d(shape, tf, point);
+    let mut subshape = 0;
+    let rounded = |q: Vec3, r: f32, fallback: Vec3| {
+        let n = unit_or(p - q, fallback);
+        (q + n * r, n)
+    };
+    let (q, n) = match shape {
+        Shape3d::Sphere(s) => rounded(s.center, s.radius, Vec3::Y),
+        Shape3d::Capsule(c) => rounded(
+            segment_point(c.a, c.b, p),
+            c.radius,
+            crate::perpendicular(c.b - c.a),
+        ),
+        Shape3d::Box(b) => {
+            let h = b.half_extents;
+            let q = p.min(h).max(-h);
+            let v = h - p.abs();
+            let axis = if v.x <= v.y && v.x <= v.z {
+                Vec3::X
+            } else if v.y <= v.z {
+                Vec3::Y
+            } else {
+                Vec3::Z
+            };
+            let n = if axis.dot(p) < 0. { -axis } else { axis };
+            if inside {
+                (p + n * axis.dot(v), n)
+            } else {
+                (q, unit_or(p - q, n))
+            }
+        }
+        Shape3d::Cylinder(c) => {
+            let radial = Vec3::new(p.x, 0., p.z);
+            let axis = unit_or(radial, Vec3::X);
+            let side = c.radius - radial.length();
+            let cap = c.half_height - abs_f32(p.y);
+            let up = if p.y < 0. { -Vec3::Y } else { Vec3::Y };
+            if inside {
+                if cap <= side {
+                    (p + up * cap, up)
+                } else {
+                    (p + axis * side, axis)
+                }
+            } else {
+                let q = axis * min_f32(radial.length(), c.radius)
+                    + Vec3::Y * clamp_f32(p.y, -c.half_height, c.half_height);
+                (q, unit_or(p - q, axis))
+            }
+        }
+        Shape3d::ConvexHull(h) => {
+            let mut best = (f32::NEG_INFINITY, 0, Vec3::Y);
+            for (i, plane) in h.planes().iter().enumerate() {
+                let d = plane.separation(p);
+                if d > best.0 {
+                    best = (d, i, plane.normal)
+                }
+            }
+            let (d, i, n) = best;
+            if d <= 0. || crate::query::in_face(h, i, p) {
+                (p + n * (h.radius() - d), n)
+            } else {
+                let mut closest = p;
+                let mut dist = f32::INFINITY;
+                for (a, b) in crate::query::hull_edges(h) {
+                    let q = segment_point(a, b, p);
+                    let d = (q - p).length_squared();
+                    if d < dist {
+                        dist = d;
+                        closest = q
+                    }
+                }
+                rounded(closest, h.radius(), n)
+            }
+        }
+        Shape3d::TriMesh(m) => {
+            let mut best = (f32::INFINITY, p, Vec3::Y);
+            for i in 0..m.indices().len() {
+                let f = m.face(i);
+                let [a, b, c] = f.vertices;
+                let n = f.normal;
+                let mut test = |q: Vec3| {
+                    let d = (q - p).length_squared();
+                    if (d, f.id) < (best.0, subshape) {
+                        best = (d, q, unit_or(p - q, n));
+                        subshape = f.id
+                    }
+                };
+                if f.contains_projection(p) {
+                    test(p - n * (p - a).dot(n))
+                } else {
+                    for (u, v) in [(a, b), (b, c), (c, a)] {
+                        test(segment_point(u, v, p))
+                    }
+                }
+            }
+            (best.1, best.2)
+        }
+    };
+    let distance = (q - p).length();
+    let q = world(tf, q);
+    if !q.is_finite() || !distance.is_finite() {
+        return PointProjection3d::invalid();
+    }
+    PointProjection3d {
+        point: q.flush_subnormal(),
+        normal: unit_or(tf.q.rotate(n), Vec3::Y),
+        distance: flush_subnormal_f32(distance),
+        inside,
+        subshape,
+    }
+}

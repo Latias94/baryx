@@ -1,0 +1,307 @@
+//! Little-endian mesh interchange. V1 has a 52-byte header and a directory of
+//! (tag, byte offset, byte length, alignment) u32 tuples. All offsets are absolute.
+//! Payload starts with the literal BARYXMSH.v1 and a NUL, followed by 4-byte aligned
+//! sections in tag order. BLAKE3 covers the entire payload including zero padding.
+//! Empty BVH lanes encode zero bounds and EMPTY_SLOT. All filters are open.
+use crate::TriMesh3d;
+use alloc::{vec, vec::Vec};
+use baryx_foundation::{
+    bvh::{CHILD_INDEX_MASK, EMPTY_SLOT},
+    error::PhysicsError::{self, *},
+    hash::CanonicalHasher,
+    math::Vec3,
+};
+const HEADER: usize = 52;
+const DOMAIN: &str = "BARYXMSH.v1";
+const MAGIC: &[u8; 8] = b"BARYXMSH";
+// Schema 1, little endian, 4-byte alignment, cook parameters 1.
+const VERSION: [u8; 8] = [1, 0, 0, 0, 0, 4, 1, 0];
+const TAGS: [[u8; 4]; 8] = [
+    *b"VERT", *b"TRIS", *b"ORIG", *b"NORM", *b"EDGE", *b"NODE", *b"LEAF", *b"HALO",
+];
+fn word(b: &[u8]) -> u32 {
+    u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+}
+fn digest(payload: &[u8]) -> [u8; 32] {
+    let mut hash = CanonicalHasher::new(DOMAIN);
+    for w in payload[DOMAIN.len() + 1..].as_chunks::<4>().0.iter() {
+        hash.push_u32(word(w))
+    }
+    hash.finalize()
+}
+fn push(b: &mut Vec<u8>, v: u32) {
+    b.extend(v.to_le_bytes())
+}
+fn point(b: &mut Vec<u8>, v: Vec3) {
+    for x in [v.x, v.y, v.z] {
+        push(b, (x + 0.).to_bits())
+    }
+}
+fn read_vec(b: &[u8]) -> Vec3 {
+    Vec3::new(
+        f32::from_bits(word(b)),
+        f32::from_bits(word(&b[4..])),
+        f32::from_bits(word(&b[8..])),
+    )
+}
+/// Immutable validated mesh bytes. The loader replays the deterministic cook to
+/// verify derived data before exposing any tree to traversal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CookedMeshBlob(Vec<u8>);
+impl CookedMeshBlob {
+    /// Serializes the complete asset, omitting the halo entry when empty.
+    pub fn cook(m: &TriMesh3d) -> Self {
+        let count = if m.ghosts.is_empty() { 7 } else { 8 };
+        let start = HEADER + 16 * count;
+        let mut b = vec![0; start];
+        b[..8].copy_from_slice(MAGIC);
+        b[8..16].copy_from_slice(&VERSION);
+        b[48..52].copy_from_slice(&(count as u32).to_le_bytes());
+        b.extend(DOMAIN.as_bytes());
+        b.push(0);
+        for (i, tag) in TAGS.iter().take(count).enumerate() {
+            let offset = b.len();
+            match i {
+                0 => {
+                    for &v in m.vertices() {
+                        point(&mut b, v)
+                    }
+                }
+                1 => {
+                    for &j in m.indices().iter().flatten() {
+                        push(&mut b, j)
+                    }
+                }
+                2 => {
+                    for &j in &m.originals {
+                        push(&mut b, j)
+                    }
+                }
+                3 => {
+                    for &v in m.normals() {
+                        point(&mut b, v)
+                    }
+                }
+                4 => {
+                    for &c in m.edge_angles().iter().flatten() {
+                        b.push(c as u8)
+                    }
+                }
+                5 => {
+                    for n in m.bvh().nodes() {
+                        for lane in 0..4 {
+                            let id = n.child_id[lane];
+                            push(&mut b, id);
+                            push(&mut b, n.memberships[lane]);
+                            for axis in [&n.min_x, &n.min_y, &n.min_z, &n.max_x, &n.max_y, &n.max_z]
+                            {
+                                push(
+                                    &mut b,
+                                    if id == EMPTY_SLOT {
+                                        0
+                                    } else {
+                                        (axis[lane] + 0.).to_bits()
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+                6 => {
+                    for l in m.bvh().leaves() {
+                        point(&mut b, l.bounds.min);
+                        point(&mut b, l.bounds.max);
+                        push(&mut b, l.leaf_id);
+                        b.extend(l.tie_key.to_le_bytes());
+                        push(&mut b, l.filter.memberships);
+                        push(&mut b, l.filter.filters)
+                    }
+                }
+                _ => {
+                    for &p in m.ghosts.iter().flatten() {
+                        point(&mut b, p)
+                    }
+                }
+            }
+            let len = b.len() - offset;
+            let d = HEADER + i * 16;
+            b[d..d + 4].copy_from_slice(tag);
+            for (dst, v) in b[d + 4..d + 16].as_chunks_mut::<4>().0.iter_mut().zip([
+                offset as u32,
+                len as u32,
+                4,
+            ]) {
+                dst.copy_from_slice(&v.to_le_bytes())
+            }
+            while !b.len().is_multiple_of(4) {
+                b.push(0)
+            }
+        }
+        let sum = digest(&b[start..]);
+        b[16..48].copy_from_slice(&sum);
+        Self(b)
+    }
+    /// Borrows the canonical wire image.
+    pub fn to_bytes(&self) -> &[u8] {
+        &self.0
+    }
+    /// Validates even authenticated inputs for bad geometry and inconsistent caches.
+    pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, PhysicsError> {
+        let blob = Self(bytes);
+        blob.verify_and_load()?;
+        Ok(blob)
+    }
+    /// Checks header, lengths, directory, digest, geometry, adjacency and BLAS.
+    pub fn verify_and_load(&self) -> Result<TriMesh3d, PhysicsError> {
+        Self::load_bytes(&self.0)
+    }
+    /// One-pass verification and reconstruction for streaming callers that only
+    /// need the mesh. The input buffer can be released as soon as this returns.
+    pub fn load_bytes(b: &[u8]) -> Result<TriMesh3d, PhysicsError> {
+        if b.len() < HEADER
+            || b.len() > u32::MAX as usize
+            || !b.len().is_multiple_of(4)
+            || &b[..8] != MAGIC
+            || b[8..16] != VERSION
+        {
+            return Err(InvalidParameter);
+        }
+        let count = word(&b[48..]) as usize;
+        if !(7..=8).contains(&count) {
+            return Err(InvalidParameter);
+        }
+        let start = HEADER + 16 * count;
+        let mut cursor = start + DOMAIN.len() + 1;
+        if b.len() < cursor
+            || &b[start..cursor] != b"BARYXMSH.v1\0"
+            || digest(&b[start..]) != b[16..48]
+        {
+            return Err(InvalidParameter);
+        }
+        let mut sections: [&[u8]; 8] = [&[]; 8];
+        for (i, d) in b[HEADER..start].as_chunks::<16>().0.iter().enumerate() {
+            let offset = word(&d[4..]) as usize;
+            let len = word(&d[8..]) as usize;
+            if d[..4] != TAGS[i]
+                || offset != cursor
+                || word(&d[12..]) != 4
+                || len == 0
+                || !len.is_multiple_of([12, 12, 4, 12, 3, 128, 44, 36][i])
+            {
+                return Err(InvalidParameter);
+            }
+            let end = offset.checked_add(len).ok_or(InvalidParameter)?;
+            sections[i] = b.get(offset..end).ok_or(InvalidParameter)?;
+            cursor = end.checked_next_multiple_of(4).ok_or(InvalidParameter)?;
+        }
+        let [verts, faces, ids, normals, edges, _, leaves, halo] = sections;
+        let n = faces.len() / 12;
+        if cursor != b.len()
+            || ids.len() / 4 != n
+            || normals.len() / 12 != n
+            || edges.len() / 3 != n
+            || leaves.len() / 44 != n
+        {
+            return Err(InvalidParameter);
+        }
+        if normals
+            .as_chunks::<12>()
+            .0
+            .iter()
+            .any(|p| !read_vec(p).is_finite())
+        {
+            return Err(NonFinite);
+        }
+        let originals: Vec<_> = ids.as_chunks::<4>().0.iter().map(|v| word(v)).collect();
+        if originals.windows(2).any(|p| p[0] >= p[1])
+            || originals.iter().any(|&i| i >= CHILD_INDEX_MASK)
+        {
+            return Err(InvalidParameter);
+        }
+        let vertices = verts
+            .as_chunks::<12>()
+            .0
+            .iter()
+            .map(|v| read_vec(v))
+            .collect();
+        let indices = faces
+            .as_chunks::<12>()
+            .0
+            .iter()
+            .map(|p| [word(p), word(&p[4..]), word(&p[8..])])
+            .collect();
+        let ghosts = halo
+            .as_chunks::<36>()
+            .0
+            .iter()
+            .map(|p| [read_vec(p), read_vec(&p[12..]), read_vec(&p[24..])])
+            .collect();
+        let mut mesh = TriMesh3d::try_new_with_ghost_halo(vertices, indices, ghosts)?;
+        if mesh.indices().len() != n {
+            return Err(DegenerateShape);
+        }
+        mesh.originals = originals;
+        if Self::cook(&mesh).to_bytes() != b {
+            return Err(InvalidParameter);
+        }
+        Ok(mesh)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn valid_digest_does_not_authorize_invalid_geometry_or_tree() {
+        let mesh = TriMesh3d::try_new_with_ghost_halo(
+            vec![Vec3::ZERO, Vec3::X, Vec3::Z],
+            vec![[0, 2, 1]],
+            vec![[Vec3::X, Vec3::Z, Vec3::X + Vec3::Z]],
+        )
+        .unwrap();
+        let bytes = CookedMeshBlob::cook(&mesh).0;
+        let start = HEADER + 16 * 8;
+        for (section, bits, error) in [
+            (0, f32::NAN.to_bits(), NonFinite),
+            (1, u32::MAX, DegenerateShape),
+            (2, u32::MAX, InvalidParameter),
+            (3, f32::INFINITY.to_bits(), NonFinite),
+            (4, 0x12345678, InvalidParameter),
+            (5, u32::MAX, InvalidParameter),
+            (6, f32::NAN.to_bits(), InvalidParameter),
+            (7, f32::NEG_INFINITY.to_bits(), NonFinite),
+        ] {
+            let mut bad = bytes.clone();
+            let i = word(&bad[HEADER + 16 * section + 4..]) as usize;
+            bad[i..i + 4].copy_from_slice(&bits.to_le_bytes());
+            let sum = digest(&bad[start..]);
+            bad[16..48].copy_from_slice(&sum);
+            assert_eq!(
+                CookedMeshBlob::from_bytes(bad),
+                Err(error),
+                "section {section}"
+            );
+        }
+        for offset in [48, 56, 60, 64, 72, 76] {
+            let mut bad = bytes.clone();
+            bad[offset..offset + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+            assert_eq!(CookedMeshBlob::from_bytes(bad), Err(InvalidParameter));
+        }
+    }
+    #[test]
+    fn multi_node_blas_and_absent_halo_roundtrip() {
+        let mut v = Vec::new();
+        let mut faces = Vec::new();
+        for i in 0..64 {
+            let a = Vec3::X * (i as f32 * 2.);
+            v.extend([a, a + Vec3::Z, a + Vec3::X]);
+            faces.push([3 * i, 3 * i + 1, 3 * i + 2]);
+        }
+        let mesh = TriMesh3d::try_new(v, faces).unwrap();
+        let blob = CookedMeshBlob::cook(&mesh);
+        let copy = blob.verify_and_load().unwrap();
+        assert!(copy.bvh().node_count() > 1);
+        assert_eq!(copy.bvh().nodes(), mesh.bvh().nodes());
+        assert_eq!(copy.bvh().leaves(), mesh.bvh().leaves());
+    }
+}

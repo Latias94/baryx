@@ -20,8 +20,10 @@ pub struct ShapeRayHit3d {
     pub normal: Vec3,
     /// World intersection point.
     pub point: Vec3,
-    /// Compacted triangle index for mesh hits.
+    /// Compacted mesh index or packed heightfield triangle ID.
     pub triangle_index: Option<u32>,
+    /// Stable original triangle ordinal or packed heightfield triangle ID. Zero for solids.
+    pub subshape_id: u32,
 }
 /// Tests containment including boundaries. Open triangle surfaces have no solid interior.
 pub fn point_in_shape_3d(shape: &Shape3d, tf: Transform3, point: Vec3) -> bool {
@@ -61,7 +63,7 @@ pub fn point_in_shape_3d(shape: &Shape3d, tf: Transform3, point: Vec3) -> bool {
         Shape3d::TriMesh(_) => false,
     }
 }
-fn hull_edges(h: &ConvexHull3d) -> impl Iterator<Item = (Vec3, Vec3)> + '_ {
+pub(crate) fn hull_edges(h: &ConvexHull3d) -> impl Iterator<Item = (Vec3, Vec3)> + '_ {
     h.half_edges()
         .iter()
         .enumerate()
@@ -73,7 +75,7 @@ fn hull_edges(h: &ConvexHull3d) -> impl Iterator<Item = (Vec3, Vec3)> + '_ {
             )
         })
 }
-fn in_face(h: &ConvexHull3d, i: usize, p: Vec3) -> bool {
+pub(crate) fn in_face(h: &ConvexHull3d, i: usize, p: Vec3) -> bool {
     let f = h.faces()[i];
     let mut j = f.first_edge;
     for _ in 0..f.edge_count {
@@ -111,6 +113,7 @@ pub fn raycast_shape_3d(
             t: 0.0,
             normal: Vec3::Y,
             triangle_index: None,
+            subshape_id: 0,
         });
     }
     let scaled = Vec3::new(ray.dir.x / scale, ray.dir.y / scale, ray.dir.z / scale);
@@ -229,6 +232,10 @@ pub fn raycast_shape_3d(
         t: t as f32 + 0.0,
         normal: unit_or(tf.q.rotate(n), -dir),
         point: wide(ray.origin).add(wide(ray.dir).scale(t)).narrow(),
+        subshape_id: match (shape, triangle_index) {
+            (Shape3d::TriMesh(m), Some(i)) => m.original_subshape_id(i)?,
+            _ => 0,
+        },
         triangle_index,
     })
 }

@@ -5,21 +5,29 @@
 
 extern crate alloc;
 
+pub mod cooked;
 pub mod gjk;
+pub mod heightfield;
 pub mod hull;
 pub mod manifold;
 mod precision;
 pub mod query;
+pub mod scaled;
 pub mod shape;
+pub mod sweep;
 pub mod trimesh;
 
+pub use cooked::*;
 pub use gjk::{ConvexSupport3d, closest_points, collide_convex_gjk_epa, distance};
+pub use heightfield::*;
 pub use hull::{ConvexHull3d, HullFace, HullHalfEdge, Plane3};
 pub use manifold::{
     FeatureId3d, Manifold3d, ManifoldPoint3d, collide_shape_trimesh_3d, collide_shapes_3d,
 };
 pub use query::{ShapeRayHit3d, point_in_shape_3d, raycast_shape_3d};
+pub use scaled::*;
 pub use shape::*;
+pub use sweep::*;
 pub use trimesh::TriMesh3d;
 
 use baryx_foundation::math::{Transform3, Vec3, abs_f32};
