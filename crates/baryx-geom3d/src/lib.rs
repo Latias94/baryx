@@ -1,71 +1,63 @@
-//! Stateless 3D collision geometry, Zero-EPA SIMD SAT bounds, and `StaticScene3d` (ADR-0003, ADR-0006).
-
+//! Deterministic 3D narrowphase and queries on immutable cooked geometry (ADR-0006).
 #![no_std]
 #![forbid(unsafe_code)]
+#![warn(missing_docs)]
 
 extern crate alloc;
 
-use baryx_foundation::error::PhysicsError;
-use baryx_foundation::math::Vec3;
+pub mod gjk;
+pub mod hull;
+pub mod manifold;
+pub mod query;
+pub mod shape;
+pub mod trimesh;
 
-/// Maximum vertex count for fast 8-bit Zero-EPA SIMD SAT hulls (`V/F/E <= 128`, ADR-0006).
-pub const MAX_FAST_HULL_VERTICES: usize = 128;
+pub use gjk::{ConvexSupport3d, closest_points, collide_convex_gjk_epa, distance};
+pub use hull::{ConvexHull3d, HullFace, HullHalfEdge, Plane3};
+pub use manifold::{
+    FeatureId3d, Manifold3d, ManifoldPoint3d, collide_shape_trimesh_3d, collide_shapes_3d,
+};
+pub use query::{ShapeRayHit3d, point_in_shape_3d, raycast_shape_3d};
+pub use shape::*;
+pub use trimesh::TriMesh3d;
 
-/// Maximum face count for fast 8-bit Zero-EPA SIMD SAT hulls (`V/F/E <= 128`, ADR-0006).
-pub const MAX_FAST_HULL_FACES: usize = 128;
+use baryx_foundation::math::{Transform3, Vec3, abs_f32};
 
-/// Maximum edge count for fast 8-bit Zero-EPA SIMD SAT hulls (`V/F/E <= 128`, ADR-0006).
-pub const MAX_FAST_HULL_EDGES: usize = 128;
-
-/// Absolute minimum thickness (`2 * linear_slop`, 0.005 m) used for thin-shape validation (ADR-0006).
-pub const MIN_SHAPE_THICKNESS_3D: f32 = 0.005;
-
-/// Dispatch tier for convex polyhedra based on Euler triple limits `(V, F, E) <= 128`.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub enum HullDispatchTier {
-    /// Eligible for Zero-EPA SIMD SAT with 7-bit mantissa support tags and 8-bit edge indices.
-    FastSimdSat,
-    /// Exceeds any of `(V, F, E) <= 128`; routes to Shrunken-Core GJK + bounded EPA.
-    LargeGjkEpa,
+fn valid_tf(t: Transform3) -> bool {
+    let q = t.q;
+    t.p.is_finite()
+        && q.is_finite()
+        && abs_f32(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w - 1.0) < 0.001
 }
-
-/// Classifies a convex hull's dispatch tier using all three Euler caps (`V`, `F`, `E`).
-#[inline(always)]
-pub const fn classify_hull_tier(vertices: usize, faces: usize, edges: usize) -> HullDispatchTier {
-    if vertices <= MAX_FAST_HULL_VERTICES
-        && faces <= MAX_FAST_HULL_FACES
-        && edges <= MAX_FAST_HULL_EDGES
-    {
-        HullDispatchTier::FastSimdSat
+fn world(t: Transform3, v: Vec3) -> Vec3 {
+    t.p + t.q.rotate(v)
+}
+fn local(t: Transform3, v: Vec3) -> Vec3 {
+    t.q.inv_rotate(v - t.p)
+}
+fn unit_or(v: Vec3, fallback: Vec3) -> Vec3 {
+    let n = v.normalize_or_zero();
+    if n == Vec3::ZERO || !n.is_finite() {
+        fallback
     } else {
-        HullDispatchTier::LargeGjkEpa
+        n.flush_subnormal()
     }
 }
-
-/// Validated 3D box half-extents checked by absolute thickness rather than aspect ratio.
-#[derive(Copy, Clone, Debug, PartialEq)]
-pub struct Box3d {
-    /// Half-extents along local `+X`, `+Y`, and `+Z`.
-    pub half_extents: Vec3,
+fn perpendicular(v: Vec3) -> Vec3 {
+    let a = v.abs();
+    let axis = if a.x <= a.y && a.x <= a.z {
+        Vec3::X
+    } else if a.y <= a.z {
+        Vec3::Y
+    } else {
+        Vec3::Z
+    };
+    unit_or(v.cross(axis), Vec3::X)
 }
-
-impl Box3d {
-    /// Constructs a validated 3D box checking finite coordinates and [`MIN_SHAPE_THICKNESS_3D`].
-    pub fn try_new(half_extents: Vec3) -> Result<Self, PhysicsError> {
-        if !half_extents.is_finite() {
-            return Err(PhysicsError::NonFinite);
-        }
-        let min_half = MIN_SHAPE_THICKNESS_3D * 0.5;
-        if half_extents.x < min_half || half_extents.y < min_half || half_extents.z < min_half {
-            return Err(PhysicsError::DegenerateShape);
-        }
-        Ok(Self { half_extents })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use baryx_foundation::error::PhysicsError;
 
     #[test]
     fn hull_tier_enforces_edge_cap_before_vertex_cap() {

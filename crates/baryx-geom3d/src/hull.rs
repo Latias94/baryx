@@ -1,0 +1,743 @@
+//! Incremental convex hull cooking, closed half-edge topology and SIMD support queries.
+use crate::{
+    Box3d, HullDispatchTier, MIN_SHAPE_THICKNESS_3D, MassProperties3d, classify_hull_tier,
+};
+use PhysicsError::{CapacityExceeded, DegenerateShape, NonFinite};
+use alloc::{collections::BTreeMap, vec, vec::Vec};
+use baryx_foundation::{
+    error::PhysicsError,
+    math::{SymMat3, Vec3, abs_f32, max_f32, min_f32},
+    simd::{Simd, SimdDispatch, SimdLevel, SimdMode, dispatch_simd},
+};
+
+/// Outward unit plane bounding the half-space n·x ≤ offset.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Plane3 {
+    /// Unit outward normal.
+    pub normal: Vec3,
+    /// Signed displacement from the local origin.
+    pub offset: f32,
+}
+impl Plane3 {
+    /// Signed distance, positive outside.
+    pub fn separation(self, p: Vec3) -> f32 {
+        self.normal.dot(p) - self.offset
+    }
+}
+/// Directed edge in a closed, counterclockwise face loop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HullHalfEdge {
+    /// Next edge around this face.
+    pub next: u16,
+    /// Oppositely directed edge on the adjacent face.
+    pub twin: u16,
+    /// Start vertex index.
+    pub origin: u16,
+    /// Owning face index.
+    pub face: u16,
+}
+/// One planar polygon, viewed from outside the hull.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HullFace {
+    /// Entry into the half-edge loop.
+    pub first_edge: u16,
+    /// Number of boundary edges.
+    pub edge_count: u16,
+}
+/// Immutable polyhedral core plus a spherical collision margin.
+#[derive(Clone, Debug)]
+pub struct ConvexHull3d {
+    vertices: Vec<Vec3>,
+    soa_x: Vec<f32>,
+    soa_y: Vec<f32>,
+    soa_z: Vec<f32>,
+    planes: Vec<Plane3>,
+    faces: Vec<HullFace>,
+    half_edges: Vec<HullHalfEdge>,
+    centroid: Vec3,
+    inscribed_radius: f32,
+    radius: f32,
+    tier: HullDispatchTier,
+    unit_mass: MassProperties3d,
+}
+impl ConvexHull3d {
+    /// Exact box with six quadrilateral faces and no rounding.
+    pub fn from_box(half_extents: Vec3) -> Result<Self, PhysicsError> {
+        let h = Box3d::try_new(half_extents)?.half_extents;
+        let vertices = (0..8).map(|i| box_vertex(h, i)).collect();
+        let mut hull = Self::assemble(
+            vertices,
+            BOX_FACES.iter().map(|f| f.to_vec()).collect(),
+            0.0,
+        )?;
+        hull.unit_mass = crate::Shape3d::Box(Box3d { half_extents }).compute_mass_properties(1.0);
+        hull.centroid = Vec3::ZERO;
+        Ok(hull)
+    }
+    /// Cooks a point cloud in canonical order, dropping duplicate and interior points.
+    /// The radius expands the result for contacts but does not change the solid's mass.
+    pub fn try_from_points(points: &[Vec3], radius: f32) -> Result<Self, PhysicsError> {
+        if !radius.is_finite() || points.iter().any(|p| !p.is_finite()) {
+            return Err(NonFinite);
+        }
+        if radius < 0.0 || points.len() < 4 {
+            return Err(DegenerateShape);
+        }
+        let mut v = points.to_vec();
+        v.sort_unstable_by(|a, b| {
+            a.x.total_cmp(&b.x)
+                .then(a.y.total_cmp(&b.y))
+                .then(a.z.total_cmp(&b.z))
+        });
+        v.dedup();
+        if v.len() < 4 {
+            return Err(DegenerateShape);
+        }
+        let mut polygons = quick_hull(&v)?;
+        let mut remap = vec![usize::MAX; v.len()];
+        for &i in polygons.iter().flatten() {
+            remap[i] = 0
+        }
+        let mut vertices = Vec::new();
+        for (i, p) in v.into_iter().enumerate() {
+            if remap[i] == 0 {
+                remap[i] = vertices.len();
+                vertices.push(p)
+            }
+        }
+        for i in polygons.iter_mut().flatten() {
+            *i = remap[*i]
+        }
+        Self::assemble(vertices, polygons, radius)
+    }
+    fn assemble(
+        vertices: Vec<Vec3>,
+        polygons: Vec<Vec<usize>>,
+        radius: f32,
+    ) -> Result<Self, PhysicsError> {
+        let count: usize = polygons.iter().map(Vec::len).sum();
+        if count > u16::MAX as usize {
+            return Err(CapacityExceeded);
+        }
+        if vertices.len() < 4 || vertices.len() + polygons.len() != count / 2 + 2 {
+            return Err(DegenerateShape);
+        }
+        let mut faces = Vec::new();
+        let mut planes = Vec::new();
+        let mut half_edges = Vec::with_capacity(count);
+        let mut directed = BTreeMap::new();
+        for (face, poly) in polygons.iter().enumerate() {
+            let first = half_edges.len();
+            let n = poly.len();
+            if n < 3 {
+                return Err(DegenerateShape);
+            }
+            let origin = vertices[poly[0]];
+            let mut area = Vec3::ZERO;
+            for (i, &a) in poly.iter().enumerate() {
+                let j = (i + 1) % n;
+                let b = poly[j];
+                area += (vertices[a] - origin).cross(vertices[b] - origin);
+                if directed.insert((a, b), half_edges.len()).is_some() {
+                    return Err(DegenerateShape);
+                }
+                half_edges.push(HullHalfEdge {
+                    origin: a as u16,
+                    next: (first + j) as u16,
+                    twin: 0,
+                    face: face as u16,
+                });
+            }
+            let normal = area.normalize_or_zero().flush_subnormal();
+            if normal == Vec3::ZERO || !normal.is_finite() {
+                return Err(DegenerateShape);
+            }
+            let mut width = 0.0;
+            for &p in &vertices {
+                let d = normal.dot(origin - p);
+                if d < -2.0e-5 {
+                    return Err(DegenerateShape);
+                }
+                width = max_f32(width, d)
+            }
+            if width < MIN_SHAPE_THICKNESS_3D {
+                return Err(DegenerateShape);
+            }
+            planes.push(Plane3 {
+                normal,
+                offset: normal.dot(origin),
+            });
+            faces.push(HullFace {
+                first_edge: first as u16,
+                edge_count: n as u16,
+            });
+        }
+        for (&(a, b), &i) in &directed {
+            half_edges[i].twin = *directed.get(&(b, a)).ok_or(DegenerateShape)? as u16
+        }
+        let unit_mass = integrate(&vertices, &polygons);
+        if unit_mass.mass <= 0.0 {
+            return Err(DegenerateShape);
+        }
+        let centroid = unit_mass.center;
+        let inscribed_radius = planes.iter().zip(&polygons).fold(f32::MAX, |r, (p, f)| {
+            min_f32(r, p.normal.dot(vertices[f[0]] - centroid))
+        });
+        // Face widths alone miss antipodal skew edges (e.g. a regular tetrahedron).
+        // A sufficiently large interior ball already certifies every possible width.
+        if inscribed_radius * 2.0 < MIN_SHAPE_THICKNESS_3D {
+            check_edge_widths(&vertices, &half_edges, &planes)?;
+        }
+        let tier = classify_hull_tier(vertices.len(), faces.len(), count / 2);
+        let padded = vertices.len().next_multiple_of(8);
+        let pack = |get: fn(Vec3) -> f32| {
+            let mut data: Vec<_> = vertices.iter().copied().map(get).collect();
+            data.resize(padded, data[0]);
+            data
+        };
+        Ok(Self {
+            soa_x: pack(|v| v.x),
+            soa_y: pack(|v| v.y),
+            soa_z: pack(|v| v.z),
+            vertices,
+            planes,
+            faces,
+            half_edges,
+            centroid,
+            inscribed_radius,
+            radius,
+            tier,
+            unit_mass,
+        })
+    }
+    /// Unique core vertices, without padding.
+    pub fn vertices(&self) -> &[Vec3] {
+        &self.vertices
+    }
+    /// Bounding planes in face order.
+    pub fn planes(&self) -> &[Plane3] {
+        &self.planes
+    }
+    /// Polygon loops in the half-edge table.
+    pub fn faces(&self) -> &[HullFace] {
+        &self.faces
+    }
+    /// All directed edges, including twins.
+    pub fn half_edges(&self) -> &[HullHalfEdge] {
+        &self.half_edges
+    }
+    /// Volume centroid.
+    pub fn centroid(&self) -> Vec3 {
+        self.centroid
+    }
+    /// Largest sphere centered on the centroid contained in the core.
+    pub fn inscribed_radius(&self) -> f32 {
+        self.inscribed_radius
+    }
+    /// Spherical margin.
+    pub fn radius(&self) -> f32 {
+        self.radius
+    }
+    /// Dispatch tier including the undirected edge limit.
+    pub fn tier(&self) -> HullDispatchTier {
+        self.tier
+    }
+    /// Cached solid mass properties at unit density.
+    pub fn unit_mass(&self) -> MassProperties3d {
+        self.unit_mass
+    }
+    /// Maximizes the local dot product, taking the first vertex on exact ties.
+    pub fn support_vertex_simd(&self, dir: Vec3, mode: SimdMode) -> (usize, Vec3) {
+        let i = if !dir.is_finite() {
+            0
+        } else if self.vertices.len() > 128 {
+            let mut best = 0;
+            for i in 1..self.vertices.len() {
+                if self.vertices[i].dot(dir) > self.vertices[best].dot(dir) {
+                    best = i
+                }
+            }
+            best
+        } else {
+            dispatch_simd(SimdLevel::resolve(mode), Support(self, dir))
+        };
+        (i, self.vertices[i])
+    }
+}
+fn check_edge_widths(
+    v: &[Vec3],
+    edges: &[HullHalfEdge],
+    planes: &[Plane3],
+) -> Result<(), PhysicsError> {
+    let unique = edges
+        .iter()
+        .enumerate()
+        .filter(|(i, e)| *i < e.twin as usize)
+        .map(|(_, e)| {
+            let twin = edges[e.twin as usize];
+            let a = v[e.origin as usize];
+            (
+                a,
+                v[twin.origin as usize] - a,
+                planes[e.face as usize].normal,
+                planes[twin.face as usize].normal,
+            )
+        })
+        .collect::<Vec<_>>();
+    for (i, &(a, u, x, y)) in unique.iter().enumerate() {
+        for &(b, w, r, s) in &unique[..i] {
+            if x.dot(w) * y.dot(w) >= 0.0 || r.dot(u) * s.dot(u) >= 0.0 {
+                continue;
+            }
+            let n = u.cross(w).normalize_or_zero();
+            if n == Vec3::ZERO || abs_f32((a - b).dot(n)) >= MIN_SHAPE_THICKNESS_3D {
+                continue;
+            }
+            // Check the actual support interval, avoiding a rejection for edges on
+            // the same side or a pair whose supporting arcs do not intersect.
+            let (mut lo, mut hi) = (0.0, 0.0);
+            for &p in v {
+                let d = (p - a).dot(n);
+                lo = min_f32(lo, d);
+                hi = max_f32(hi, d);
+                if hi - lo >= MIN_SHAPE_THICKNESS_3D {
+                    break;
+                }
+            }
+            if hi - lo < MIN_SHAPE_THICKNESS_3D {
+                return Err(DegenerateShape);
+            }
+        }
+    }
+    Ok(())
+}
+struct Support<'a>(&'a ConvexHull3d, Vec3);
+impl SimdDispatch for Support<'_> {
+    type Output = usize;
+    #[inline(always)]
+    fn call<S: Simd>(self, s: S) -> usize {
+        let Self(h, d) = self;
+        let mut best = s.splat_f32(f32::NEG_INFINITY);
+        // Compare full projections before tagging. Embedding directly into a projection
+        // would discard seven significant bits for nearly coplanar support vertices.
+        let bias = s.splat_f32(1.0 + 16.0 * f32::EPSILON);
+        let mut tags = s.embed_index(bias, 0);
+        for i in (0..h.soa_x.len()).step_by(S::LANES) {
+            let x = s.mul(s.load_f32s(&h.soa_x[i..]), s.splat_f32(d.x));
+            let y = s.mul(s.load_f32s(&h.soa_y[i..]), s.splat_f32(d.y));
+            let z = s.mul(s.load_f32s(&h.soa_z[i..]), s.splat_f32(d.z));
+            let dot = s.add(s.add(x, y), z);
+            let take = s.cmp_gt(dot, best);
+            tags = s.select(take, s.embed_index(bias, i as u32), tags);
+            best = s.select(take, dot, best);
+        }
+        let mut lanes = [0.0; 8];
+        s.store_f32s(best, &mut lanes);
+        let max = lanes[..S::LANES]
+            .iter()
+            .copied()
+            .fold(f32::NEG_INFINITY, max_f32);
+        s.min_index(s.select(
+            s.cmp_eq(best, s.splat_f32(max)),
+            tags,
+            s.splat_f32(f32::INFINITY),
+        )) as usize
+    }
+}
+
+pub(crate) const BOX_FACES: [[usize; 4]; 6] = [
+    [0, 4, 6, 2],
+    [1, 3, 7, 5],
+    [0, 1, 5, 4],
+    [2, 6, 7, 3],
+    [0, 2, 3, 1],
+    [4, 5, 7, 6],
+];
+pub(crate) fn box_vertex(h: Vec3, i: usize) -> Vec3 {
+    Vec3::new(
+        if i & 1 == 0 { -h.x } else { h.x },
+        if i & 2 == 0 { -h.y } else { h.y },
+        if i & 4 == 0 { -h.z } else { h.z },
+    )
+}
+
+// Accumulate determinants and moments in double precision during cooking only.
+fn triple(a: Vec3, b: Vec3, c: Vec3) -> f64 {
+    let [x, y, z] = [a.x as f64, a.y as f64, a.z as f64];
+    let [u, v, w] = [b.x as f64, b.y as f64, b.z as f64];
+    x * (v * c.z as f64 - w * c.y as f64)
+        + y * (w * c.x as f64 - u * c.z as f64)
+        + z * (u * c.y as f64 - v * c.x as f64)
+}
+#[derive(Clone, Copy)]
+struct Triangle {
+    ids: [usize; 3],
+    normal: Vec3,
+    inv_area: f64,
+}
+impl Triangle {
+    fn new(v: &[Vec3], ids: [usize; 3]) -> Result<Self, PhysicsError> {
+        let [a, b, c] = ids.map(|i| v[i]);
+        let n = (b - a).cross(c - a);
+        let len = n.length();
+        if !len.is_finite() || len <= 1.0e-20 {
+            return Err(DegenerateShape);
+        }
+        Ok(Self {
+            ids,
+            normal: n * (1.0 / len),
+            inv_area: 1.0 / len as f64,
+        })
+    }
+    fn distance(self, v: &[Vec3], p: Vec3) -> f32 {
+        let [a, b, c] = self.ids.map(|i| v[i]);
+        (triple(b - a, c - a, p - a) * self.inv_area) as f32
+    }
+    fn toggle(self, edges: &mut BTreeMap<(usize, usize), ()>) {
+        let [a, b, c] = self.ids;
+        for (i, j) in [(a, b), (b, c), (c, a)] {
+            if edges.remove(&(j, i)).is_none() {
+                edges.insert((i, j), ());
+            }
+        }
+    }
+}
+fn quick_hull(v: &[Vec3]) -> Result<Vec<Vec<usize>>, PhysicsError> {
+    const EPS: f32 = 1.0e-6;
+    let farthest = |score: &dyn Fn(Vec3) -> f32| {
+        let mut best = (0, 0.0);
+        for (i, &p) in v.iter().enumerate() {
+            let d = score(p);
+            if d > best.1 {
+                best = (i, d)
+            }
+        }
+        best
+    };
+    let a = 0;
+    let (b, _) = farthest(&|p| (p - v[a]).length_squared());
+    let (c, _) = farthest(&|p| (p - v[a]).cross(v[b] - v[a]).length_squared());
+    let base = Triangle::new(v, [a, b, c])?;
+    let (d, height) = farthest(&|p| abs_f32(base.distance(v, p)));
+    if height < EPS {
+        return Err(DegenerateShape);
+    }
+    let mut tris = Vec::new();
+    for [i, j, k, other] in [[a, b, c, d], [a, d, b, c], [a, c, d, b], [b, d, c, a]] {
+        let mut t = Triangle::new(v, [i, j, k])?;
+        if t.distance(v, v[other]) > 0.0 {
+            t = Triangle::new(v, [j, i, k])?
+        }
+        tris.push(t);
+    }
+    // A face with no outside points remains final under all later expansions.
+    let mut cursor = 0;
+    let mut used = vec![false; v.len()];
+    for i in [a, b, c, d] {
+        used[i] = true
+    }
+    while cursor < tris.len() {
+        let face = tris[cursor];
+        let (eye, gap) = farthest(&|p| face.distance(v, p));
+        if gap <= EPS {
+            cursor += 1;
+            continue;
+        }
+        if used[eye] {
+            return Err(DegenerateShape);
+        }
+        used[eye] = true;
+        let mut horizon = BTreeMap::new();
+        tris.retain(|t| {
+            if t.distance(v, v[eye]) > EPS {
+                t.toggle(&mut horizon);
+                false
+            } else {
+                true
+            }
+        });
+        for ((i, j), ()) in horizon {
+            tris.push(Triangle::new(v, [i, j, eye])?)
+        }
+        if tris.len() > u16::MAX as usize {
+            return Err(CapacityExceeded);
+        }
+    }
+    // Cancel internal diagonals in each supporting plane, then follow its single boundary.
+    let mut polygons = Vec::new();
+    while let Some(seed) = tris.pop() {
+        let mut edges = BTreeMap::new();
+        seed.toggle(&mut edges);
+        tris.retain(|t| {
+            if seed.normal.dot(t.normal) > 0.99999
+                && t.ids
+                    .iter()
+                    .all(|&i| abs_f32(seed.distance(v, v[i])) <= EPS)
+            {
+                t.toggle(&mut edges);
+                false
+            } else {
+                true
+            }
+        });
+        let mut next = BTreeMap::new();
+        for ((i, j), ()) in edges {
+            if next.insert(i, j).is_some() {
+                return Err(DegenerateShape);
+            }
+        }
+        let mut p = *next.keys().next().ok_or(DegenerateShape)?;
+        let mut poly = Vec::new();
+        while let Some(q) = next.remove(&p) {
+            poly.push(p);
+            p = q
+        }
+        if !next.is_empty() || p != poly[0] {
+            return Err(DegenerateShape);
+        }
+        let n = poly.len();
+        let mut corners = Vec::new();
+        for i in 0..n {
+            let x = v[poly[(i + n - 1) % n]];
+            let y = v[poly[i]];
+            let z = v[poly[(i + 1) % n]];
+            if (y - x).cross(z - x).length() > EPS * (z - x).length() {
+                corners.push(poly[i])
+            }
+        }
+        polygons.push(corners)
+    }
+    Ok(polygons)
+}
+fn integrate(v: &[Vec3], polys: &[Vec<usize>]) -> MassProperties3d {
+    let origin = v[0];
+    let mut volume = 0.0;
+    let mut first = [0.0; 3];
+    let mut second = [0.0; 6];
+    let pairs = [(0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2)];
+    for f in polys {
+        for i in 2..f.len() {
+            let vs = [f[0], f[i - 1], f[i]].map(|j| v[j] - origin);
+            let dv = triple(vs[0], vs[1], vs[2]) / 6.0;
+            volume += dv;
+            let coords = vs.map(|p| [p.x as f64, p.y as f64, p.z as f64]);
+            let sum =
+                core::array::from_fn::<_, 3, _>(|k| coords[0][k] + coords[1][k] + coords[2][k]);
+            for k in 0..3 {
+                first[k] += dv * sum[k] / 4.0
+            }
+            // Integral of barycentric products: V/10 on the diagonal, V/20 elsewhere.
+            for (k, (r, c)) in pairs.into_iter().enumerate() {
+                let diag = coords.iter().map(|p| p[r] * p[c]).sum::<f64>();
+                second[k] += dv * (sum[r] * sum[c] + diag) / 20.0;
+            }
+        }
+    }
+    if volume <= 0.0 {
+        return MassProperties3d::default();
+    }
+    let mean = first.map(|x| x / volume);
+    for (k, (r, c)) in pairs.into_iter().enumerate() {
+        second[k] -= volume * mean[r] * mean[c]
+    }
+    let [x, y, z, xy, xz, yz] = second;
+    let center = origin + Vec3::new(mean[0] as f32, mean[1] as f32, mean[2] as f32);
+    MassProperties3d::new(
+        volume as f32,
+        center,
+        SymMat3 {
+            xx: (y + z) as f32,
+            yy: (x + z) as f32,
+            zz: (x + y) as f32,
+            xy: -xy as f32,
+            xz: -xz as f32,
+            yz: -yz as f32,
+        },
+    )
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Shape3d;
+    use baryx_foundation::math::sin_cos;
+    fn prism(n: usize) -> ConvexHull3d {
+        let mut points = Vec::new();
+        for i in 0..n {
+            let (s, c) = sin_cos(core::f32::consts::TAU * i as f32 / n as f32);
+            for y in [-1.0, 1.0] {
+                points.push(Vec3::new(c, y, s))
+            }
+        }
+        ConvexHull3d::try_from_points(&points, 0.0).unwrap()
+    }
+    #[test]
+    fn translated_box_cloud_merges_faces_and_preserves_central_tensor() {
+        let h = Vec3::new(2.0, 3.0, 4.0);
+        let t = Vec3::new(32768.0, -1024.0, 4096.0);
+        let mut v = Vec::new();
+        for x in -2..=2 {
+            for y in -3..=3 {
+                for z in [-4.0, 0.0, 4.0] {
+                    v.push(t + Vec3::new(x as f32, y as f32, z))
+                }
+            }
+        }
+        v.push(v[0]);
+        let hull = ConvexHull3d::try_from_points(&v, 0.0).unwrap();
+        v.reverse();
+        let reversed = ConvexHull3d::try_from_points(&v, 0.0).unwrap();
+        assert_eq!(hull.half_edges(), reversed.half_edges());
+        assert_eq!(hull.vertices(), reversed.vertices());
+        assert_eq!(
+            (
+                hull.vertices().len(),
+                hull.faces().len(),
+                hull.half_edges().len()
+            ),
+            (8, 6, 24)
+        );
+        for (i, e) in hull.half_edges().iter().enumerate() {
+            let t = hull.half_edges()[e.twin as usize];
+            assert_eq!(t.twin as usize, i);
+            assert_eq!(t.origin, hull.half_edges()[e.next as usize].origin)
+        }
+        let expected = Shape3d::Box(Box3d::try_new(h).unwrap()).compute_mass_properties(1.0);
+        assert_eq!(hull.centroid(), t);
+        assert_eq!(hull.inscribed_radius(), 2.0);
+        assert_eq!(hull.unit_mass().mass, expected.mass);
+        assert_eq!(hull.unit_mass().inertia, expected.inertia);
+        assert_eq!(ConvexHull3d::from_box(h).unwrap().unit_mass(), expected);
+    }
+    #[test]
+    fn support_is_exact_with_padding_near_ties_and_large_indices() {
+        for n in [11, 42, 43, 67] {
+            let h = prism(n);
+            assert_eq!(h.vertices().len(), 2 * n);
+            assert_eq!(h.faces().len(), n + 2);
+            assert_eq!(h.half_edges().len(), 6 * n);
+            assert_eq!(
+                h.tier(),
+                if n > 42 {
+                    HullDispatchTier::LargeGjkEpa
+                } else {
+                    HullDispatchTier::FastSimdSat
+                }
+            );
+            for i in 0..80 {
+                let (x, z) = sin_cos(i as f32 * 0.3);
+                let d = Vec3::new(x, 1.0e-7, z);
+                let expected = (0..2 * n).fold(0, |a, b| {
+                    if h.vertices()[b].dot(d) > h.vertices()[a].dot(d) {
+                        b
+                    } else {
+                        a
+                    }
+                });
+                for mode in [SimdMode::Scalar4, SimdMode::Wide4, SimdMode::Auto] {
+                    assert_eq!(
+                        h.support_vertex_simd(d, mode),
+                        (expected, h.vertices()[expected])
+                    );
+                    assert_eq!(h.support_vertex_simd(Vec3::ZERO, mode).0, 0)
+                }
+            }
+        }
+    }
+    #[test]
+    fn rejects_nonfinite_coplanar_and_thin_clouds() {
+        let tetra = [
+            Vec3::splat(1.0),
+            Vec3::new(1.0, -1.0, -1.0),
+            Vec3::new(-1.0, 1.0, -1.0),
+            Vec3::new(-1.0, -1.0, 1.0),
+        ];
+        for size in [0.0023, 0.0025, 0.003] {
+            assert_eq!(
+                ConvexHull3d::try_from_points(&tetra.map(|p| p * size), 0.0).is_ok(),
+                size >= 0.0025
+            );
+        }
+        assert!(matches!(
+            ConvexHull3d::try_from_points(&[Vec3::splat(f32::NAN); 5], 0.0),
+            Err(NonFinite)
+        ));
+        for h in [0.0, 0.001, 0.0025, 0.005] {
+            let points: Vec<_> = (0..8)
+                .map(|i| box_vertex(Vec3::new(15.0, h, 5.0), i))
+                .collect();
+            assert_eq!(
+                ConvexHull3d::try_from_points(&points, 0.0).is_ok(),
+                h >= 0.0025
+            )
+        }
+    }
+}
+#[cfg(test)]
+mod cloud_tests {
+    use super::*;
+    use crate::{Shape3d, Sphere3d, collide_shapes_3d};
+    use alloc::sync::Arc;
+    use baryx_foundation::math::{Transform3, sin_cos};
+    #[test]
+    fn large_solid_dispatches_to_epa_and_keeps_witness_depth() {
+        let mut points = Vec::new();
+        for i in 0..48 {
+            let (s, c) = sin_cos(core::f32::consts::TAU * i as f32 / 48.0);
+            for y in [-1.0, 1.0] {
+                points.push(Vec3::new(c, y, s))
+            }
+        }
+        let h = ConvexHull3d::try_from_points(&points, 0.0).unwrap();
+        assert_eq!(h.tier(), HullDispatchTier::LargeGjkEpa);
+        let a = Shape3d::ConvexHull(Arc::new(h));
+        let t = Transform3::default();
+        for y in [1.75, 2.0, 2.25] {
+            let b = Transform3 {
+                p: Vec3::Y * y,
+                ..t
+            };
+            let m = collide_shapes_3d(&a, t, &a, b, 0.01, SimdMode::Auto);
+            if y > 2.0 {
+                assert_eq!(m.point_count, 0)
+            } else {
+                assert_eq!(m.point_count, 1);
+                assert!(m.normal.y > 0.9999, "{m:?}");
+                assert!(
+                    abs_f32(m.points[0].separation - (y - 2.0)) < 1.0e-5,
+                    "{m:?}"
+                )
+            }
+        }
+        let ball = Shape3d::Sphere(Sphere3d::try_new(0.25).unwrap());
+        let b = Transform3 {
+            p: Vec3::Y * 1.125,
+            ..t
+        };
+        let m = collide_shapes_3d(&a, t, &ball, b, 0.0, SimdMode::Scalar4);
+        assert_eq!(m.point_count, 1);
+        assert!(abs_f32(m.points[0].separation + 0.125) < 1.0e-5)
+    }
+    #[test]
+    fn irregular_cloud_is_enclosed_and_euler_closed() {
+        let mut state = 123456u32;
+        let mut random = || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (state >> 8) as f32 / 8388608.0 - 1.0
+        };
+        for _ in 0..12 {
+            let v: Vec<_> = (0..80)
+                .map(|_| Vec3::new(random(), random(), random()))
+                .collect();
+            let h = ConvexHull3d::try_from_points(&v, 0.0).unwrap();
+            assert_eq!(
+                h.vertices().len() + h.faces().len(),
+                h.half_edges().len() / 2 + 2
+            );
+            assert!(
+                h.planes()
+                    .iter()
+                    .all(|p| v.iter().all(|&x| p.separation(x) < 1.0e-5))
+            );
+        }
+    }
+}

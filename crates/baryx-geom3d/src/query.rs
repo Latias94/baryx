@@ -1,0 +1,383 @@
+//! Scale-invariant raycasts and local point predicates for built-in shapes.
+use crate::{ConvexHull3d, Shape3d, local, manifold::segment_point, unit_or, valid_tf};
+use baryx_foundation::{
+    bvh::{CollisionFilter, Ray3d},
+    math::{Transform3, Vec3, abs_f32, max_f32, min_f32, sqrt_f32},
+    simd::SimdMode,
+};
+
+/// Closest confirmed surface intersection, in world coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShapeRayHit3d {
+    /// Parameter in units of the original ray direction.
+    pub t: f32,
+    /// Outward unit normal. Mesh normals face the incoming ray.
+    pub normal: Vec3,
+    /// World intersection point.
+    pub point: Vec3,
+    /// Compacted triangle index for mesh hits.
+    pub triangle_index: Option<u32>,
+}
+/// Tests containment including boundaries. Open triangle surfaces have no solid interior.
+pub fn point_in_shape_3d(shape: &Shape3d, tf: Transform3, point: Vec3) -> bool {
+    if !point.is_finite() || !valid_tf(tf) || shape.validate().is_err() {
+        return false;
+    }
+    let p = local(tf, point);
+    match shape {
+        Shape3d::Sphere(s) => (p - s.center).length_squared() <= s.radius * s.radius,
+        Shape3d::Box(b) => {
+            let d = p.abs() - b.half_extents;
+            d.x <= 0.0 && d.y <= 0.0 && d.z <= 0.0
+        }
+        Shape3d::Capsule(c) => {
+            (p - segment_point(c.a, c.b, p)).length_squared() <= c.radius * c.radius
+        }
+        Shape3d::Cylinder(c) => {
+            abs_f32(p.y) <= c.half_height && p.x * p.x + p.z * p.z <= c.radius * c.radius
+        }
+        Shape3d::ConvexHull(h) => {
+            let mut worst = (0, 0.0);
+            for (i, plane) in h.planes().iter().enumerate() {
+                let d = plane.separation(p);
+                if d > h.radius() {
+                    return false;
+                }
+                if d > worst.1 {
+                    worst = (i, d)
+                }
+            }
+            worst.1 == 0.0
+                || in_face(h, worst.0, p)
+                || hull_edges(h).any(|(a, b)| {
+                    (p - segment_point(a, b, p)).length_squared() <= h.radius() * h.radius()
+                })
+        }
+        Shape3d::TriMesh(_) => false,
+    }
+}
+fn hull_edges(h: &ConvexHull3d) -> impl Iterator<Item = (Vec3, Vec3)> + '_ {
+    h.half_edges()
+        .iter()
+        .enumerate()
+        .filter(|(i, e)| *i < (e.twin as usize))
+        .map(|(_, e)| {
+            (
+                h.vertices()[e.origin as usize],
+                h.vertices()[h.half_edges()[e.twin as usize].origin as usize],
+            )
+        })
+}
+fn in_face(h: &ConvexHull3d, i: usize, p: Vec3) -> bool {
+    let f = h.faces()[i];
+    let mut j = f.first_edge;
+    for _ in 0..f.edge_count {
+        let e = h.half_edges()[j as usize];
+        let a = h.vertices()[e.origin as usize];
+        j = e.next;
+        let b = h.vertices()[h.half_edges()[j as usize].origin as usize];
+        if (b - a).cross(p - a).dot(h.planes()[i].normal) < 0.0 {
+            return false;
+        }
+    }
+    true
+}
+/// Casts against a solid or two-sided triangle mesh. A solid containing the origin hits at zero.
+pub fn raycast_shape_3d(
+    shape: &Shape3d,
+    tf: Transform3,
+    ray: Ray3d,
+    simd_mode: SimdMode,
+) -> Option<ShapeRayHit3d> {
+    if !ray.origin.is_finite()
+        || !ray.dir.is_finite()
+        || !ray.max_t.is_finite()
+        || ray.max_t < 0.0
+        || !valid_tf(tf)
+        || shape.validate().is_err()
+    {
+        return None;
+    }
+    let abs = ray.dir.abs();
+    let scale = max_f32(abs.x, max_f32(abs.y, abs.z));
+    if scale == 0.0 {
+        return point_in_shape_3d(shape, tf, ray.origin).then_some(ShapeRayHit3d {
+            point: ray.origin,
+            t: 0.0,
+            normal: Vec3::Y,
+            triangle_index: None,
+        });
+    }
+    let scaled = Vec3::new(ray.dir.x / scale, ray.dir.y / scale, ray.dir.z / scale);
+    let len = scaled.length();
+    let dir = scaled * (1.0 / len);
+    let o = local(tf, ray.origin);
+    let d = tf.q.inv_rotate(dir);
+    let max_t = min_f32(ray.max_t * scale * len, f32::MAX);
+    let mut triangle_index = None;
+    let (distance, n) = if point_in_shape_3d(shape, tf, ray.origin) {
+        (0.0, -d)
+    } else {
+        match shape {
+            Shape3d::Sphere(s) => sphere(o - s.center, d, s.radius)?,
+            Shape3d::Box(b) => {
+                let h = b.half_extents;
+                slabs(
+                    o,
+                    d,
+                    [
+                        (Vec3::X, h.x),
+                        (-Vec3::X, h.x),
+                        (Vec3::Y, h.y),
+                        (-Vec3::Y, h.y),
+                        (Vec3::Z, h.z),
+                        (-Vec3::Z, h.z),
+                    ],
+                )?
+            }
+            Shape3d::Capsule(c) => capsule(o, d, c.a, c.b, c.radius)?,
+            Shape3d::Cylinder(c) => {
+                let h = c.half_height;
+                let r = c.radius;
+                let mut best = barrel(o, d, Vec3::Y, -h, h, r);
+                if d.y != 0.0 {
+                    let sign = if d.y < 0.0 { 1.0 } else { -1.0 };
+                    let t = (sign * h - o.y) / d.y;
+                    let p = o + d * t;
+                    if t >= 0.0 && p.x * p.x + p.z * p.z <= r * r {
+                        keep(&mut best, Some((t, Vec3::Y * sign)))
+                    }
+                }
+                best?
+            }
+            Shape3d::ConvexHull(h) => {
+                if h.radius() == 0.0 {
+                    slabs(o, d, h.planes().iter().map(|p| (p.normal, p.offset)))?
+                } else {
+                    // Offset face interiors, cylindrical edges and spherical vertex patches.
+                    let mut best = None;
+                    for (i, p) in h.planes().iter().enumerate() {
+                        let denom = p.normal.dot(d);
+                        if denom < 0.0 {
+                            let t = (h.radius() - p.separation(o)) / denom;
+                            if t >= 0.0 && in_face(h, i, o + d * t) {
+                                keep(&mut best, Some((t, p.normal)))
+                            }
+                        }
+                    }
+                    for (a, b) in hull_edges(h) {
+                        keep(&mut best, capsule(o, d, a, b, h.radius()))
+                    }
+                    best?
+                }
+            }
+            Shape3d::TriMesh(m) => {
+                let hit = m.bvh().cast_ray(
+                    Ray3d {
+                        origin: o,
+                        dir: d,
+                        max_t,
+                    },
+                    CollisionFilter::ALL,
+                    simd_mode,
+                    |leaf, _, limit| {
+                        let [a, b, c] = m.triangle(leaf.leaf_id as usize);
+                        let e = b - a;
+                        let f = c - a;
+                        let p = d.cross(f);
+                        let det = e.dot(p);
+                        if det == 0.0 {
+                            return None;
+                        }
+                        let q = o - a;
+                        let u = q.dot(p) / det;
+                        let v = d.dot(q.cross(e)) / det;
+                        let t = f.dot(q.cross(e)) / det;
+                        (u >= 0.0 && v >= 0.0 && u + v <= 1.0 && t >= 0.0 && t <= limit)
+                            .then_some(t)
+                    },
+                )?;
+                triangle_index = Some(hit.leaf_id);
+                let n = m.normals()[hit.leaf_id as usize];
+                (hit.t, if n.dot(d) > 0.0 { -n } else { n })
+            }
+        }
+    };
+    if !distance.is_finite() || distance < 0.0 || distance > max_t {
+        return None;
+    }
+    let t = min_f32((distance / len) / scale, ray.max_t) + 0.0;
+    Some(ShapeRayHit3d {
+        t,
+        normal: unit_or(tf.q.rotate(n), -dir),
+        point: ray.origin + ray.dir * t,
+        triangle_index,
+    })
+}
+type Hit = Option<(f32, Vec3)>;
+fn keep(best: &mut Hit, candidate: Hit) {
+    if let Some((t, _)) = candidate
+        && t >= 0.0
+        && best.is_none_or(|(b, _)| t < b)
+    {
+        *best = candidate
+    }
+}
+fn slabs(o: Vec3, d: Vec3, planes: impl IntoIterator<Item = (Vec3, f32)>) -> Hit {
+    let mut near = 0.0;
+    let mut far = f32::MAX;
+    let mut normal = -d;
+    for (n, offset) in planes {
+        let speed = n.dot(d);
+        let gap = offset - n.dot(o);
+        if speed < 0.0 {
+            let t = gap / speed;
+            if t > near {
+                near = t;
+                normal = n
+            }
+        } else if speed > 0.0 {
+            far = min_f32(far, gap / speed)
+        } else if gap < 0.0 {
+            return None;
+        }
+        if near > far {
+            return None;
+        }
+    }
+    Some((near, normal))
+}
+// Project first to avoid subtracting the two large squared lengths in the discriminant.
+fn sphere(o: Vec3, d: Vec3, r: f32) -> Hit {
+    let speed2 = d.length_squared();
+    if speed2 == 0.0 {
+        return None;
+    }
+    let t = -o.dot(d) / speed2;
+    let perp = o + d * t;
+    let chord2 = r * r - perp.length_squared();
+    if chord2 < 0.0 {
+        return None;
+    }
+    let dt = sqrt_f32(chord2 / speed2);
+    (t >= dt).then_some((t - dt, unit_or(perp - d * dt, -d)))
+}
+fn barrel(o: Vec3, d: Vec3, axis: Vec3, lo: f32, hi: f32, r: f32) -> Hit {
+    let (t, n) = sphere(o - axis * o.dot(axis), d - axis * d.dot(axis), r)?;
+    let height = axis.dot(o + d * t);
+    (height >= lo && height <= hi).then_some((t, n))
+}
+fn capsule(o: Vec3, d: Vec3, a: Vec3, b: Vec3, r: f32) -> Hit {
+    let mut best = sphere(o - a, d, r);
+    keep(&mut best, sphere(o - b, d, r));
+    if a != b {
+        keep(
+            &mut best,
+            barrel(
+                o - a,
+                d,
+                (b - a).normalize_or_zero(),
+                0.0,
+                (b - a).length(),
+                r,
+            ),
+        )
+    }
+    best
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Box3d, Capsule3d, Cylinder3d, Sphere3d, TriMesh3d};
+    use alloc::{sync::Arc, vec};
+    use baryx_foundation::math::Quat;
+    fn cast(s: &Shape3d, o: Vec3, d: Vec3, max_t: f32) -> Option<ShapeRayHit3d> {
+        raycast_shape_3d(
+            s,
+            Transform3::default(),
+            Ray3d {
+                origin: o,
+                dir: d,
+                max_t,
+            },
+            SimdMode::Auto,
+        )
+    }
+    #[test]
+    fn distant_tiny_sphere_scale_and_input_checks() {
+        let s = Shape3d::Sphere(Sphere3d::try_new(1.0 / 64.0).unwrap());
+        let o = -Vec3::X * 128.0;
+        for scale in [0.0009765625, 1.0, 16.0, 65536.0] {
+            let h = cast(&s, o, Vec3::X * scale, 129.0 / scale).unwrap();
+            assert_eq!(h.t * scale, 128.0 - 1.0 / 64.0);
+            assert_eq!(h.point, -Vec3::X * (1.0 / 64.0));
+            assert_eq!(h.normal, -Vec3::X)
+        }
+        assert!(cast(&s, o + Vec3::Z * 0.016, Vec3::X, 130.0).is_none());
+        assert!(cast(&s, o, Vec3::X, 127.0).is_none());
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(cast(&s, Vec3::splat(bad), Vec3::X, 1.0).is_none());
+            assert!(cast(&s, o, Vec3::splat(bad), 1.0).is_none());
+            assert!(cast(&s, o, Vec3::X, bad).is_none())
+        }
+        assert!(cast(&s, o, Vec3::X, -1.0).is_none());
+        assert!(cast(&s, o, Vec3::ZERO, 100.0).is_none());
+    }
+    #[test]
+    fn convex_interiors_sides_caps_and_rounded_corners() {
+        let h = Vec3::new(0.5, 1.0, 0.5);
+        let tf = Transform3::default();
+        for s in [
+            Shape3d::Box(Box3d::try_new(h).unwrap()),
+            Shape3d::Cylinder(Cylinder3d::try_new(1.0, 0.5).unwrap()),
+            Shape3d::Capsule(Capsule3d::try_vertical(0.5, 0.5).unwrap()),
+            Shape3d::ConvexHull(Arc::new(ConvexHull3d::from_box(h).unwrap())),
+        ] {
+            assert!(point_in_shape_3d(&s, tf, Vec3::ZERO));
+            assert!(!point_in_shape_3d(&s, tf, Vec3::Z));
+            assert_eq!(cast(&s, Vec3::Y * 0.25, Vec3::X, 1.0).unwrap().t, 0.0);
+            for (n, t) in [(Vec3::X, 1.5), (-Vec3::Y, 1.0), (Vec3::Z, 1.5)] {
+                let hit = cast(&s, n * 2.0, -n, 2.0).unwrap();
+                assert_eq!(hit.t, t);
+                assert_eq!(hit.normal, n);
+                assert_eq!(hit.triangle_index, None)
+            }
+        }
+        let v = ConvexHull3d::from_box(h).unwrap();
+        let rounded = Shape3d::ConvexHull(Arc::new(
+            ConvexHull3d::try_from_points(v.vertices(), 0.25).unwrap(),
+        ));
+        assert!(!point_in_shape_3d(&rounded, tf, h + Vec3::splat(0.2)));
+        let n = Vec3::splat(1.0).normalize_or_zero();
+        let hit = cast(&rounded, h + n, -n, 2.0).unwrap();
+        assert!(abs_f32(hit.t - 0.75) < 1.0e-5);
+        assert!(hit.normal.dot(n) > 0.99999)
+    }
+    #[test]
+    fn bvh_refines_aabbs_and_breaks_triangle_ties() {
+        let v = vec![Vec3::ZERO, Vec3::Z, Vec3::X, Vec3::Z + Vec3::X];
+        let mesh = Shape3d::TriMesh(Arc::new(
+            TriMesh3d::try_new(v, vec![[0, 0, 1], [0, 1, 2], [2, 1, 3]]).unwrap(),
+        ));
+        for (x, idx) in [(0.25, 0), (0.5, 0), (0.75, 1)] {
+            let o = Vec3::new(x, 2.0, x);
+            let hit = cast(&mesh, o, -Vec3::Y * 2.0, 1.0).unwrap();
+            assert_eq!(hit.t, 1.0);
+            assert_eq!(hit.triangle_index, Some(idx));
+            assert_eq!(hit.normal, Vec3::Y)
+        }
+        let tf = Transform3 {
+            p: Vec3::X * 4.0,
+            q: Quat::from_axis_angle(Vec3::X, 0.6),
+        };
+        let n = tf.q.rotate(Vec3::Y);
+        let ray = Ray3d {
+            origin: crate::world(tf, Vec3::new(0.2, 2.0, 0.2)),
+            dir: -n,
+            max_t: 3.0,
+        };
+        let hit = raycast_shape_3d(&mesh, tf, ray, SimdMode::Scalar4).unwrap();
+        assert!(hit.normal.dot(n) > 0.99999);
+        assert!(abs_f32(hit.t - 2.0) < 1.0e-5);
+    }
+}
