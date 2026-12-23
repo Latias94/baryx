@@ -111,6 +111,33 @@ impl ConvexHull3d {
         }
         Self::assemble(vertices, polygons, radius)
     }
+    // An invertible diagonal map preserves incidence. Reuse the exact face loops
+    // instead of reclassifying nearly coplanar points with QuickHull tolerances.
+    pub(crate) fn scaled(
+        &self,
+        vertices: Vec<Vec3>,
+        radius: f32,
+        mirrored: bool,
+    ) -> Result<Self, PhysicsError> {
+        if !radius.is_finite() || vertices.iter().any(|v| !v.is_finite()) {
+            return Err(NonFinite);
+        }
+        let mut polygons = Vec::with_capacity(self.faces.len());
+        for face in &self.faces {
+            let mut edge = face.first_edge;
+            let mut polygon = Vec::with_capacity(face.edge_count as usize);
+            for _ in 0..face.edge_count {
+                let half = self.half_edges[edge as usize];
+                polygon.push(half.origin as usize);
+                edge = half.next;
+            }
+            if mirrored {
+                polygon[1..].reverse()
+            }
+            polygons.push(polygon);
+        }
+        Self::assemble(vertices, polygons, radius)
+    }
     fn assemble(
         vertices: Vec<Vec3>,
         polygons: Vec<Vec<usize>>,

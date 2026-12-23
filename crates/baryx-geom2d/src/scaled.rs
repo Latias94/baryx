@@ -1,0 +1,157 @@
+//! Validated diagonal transforms with baked local winding and normals.
+use crate::{
+    Box2d, Capsule2d, ChainSegment2d, Circle2d, MIN_SHAPE_THICKNESS_2D, Manifold2d,
+    MassProperties2d, Segment2d, Shape2d, ShapeCastHit2d, ShapeRayHit2d, cast_shape_2d,
+    collide_shape_2d, raycast_shape_2d,
+};
+use baryx_foundation::{
+    bvh::Ray2d,
+    error::PhysicsError::{self, *},
+    math::{Aabb2, Transform2, Vec2},
+    simd::SimdMode,
+};
+/// Scaled geometry ready for use by ordinary 2D queries. Uniform magnitudes are
+/// required for circular skins. Reflections reverse segment and ghost order and
+/// rebuild polygon normals from the transformed CCW boundary.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScaledShape2d {
+    shape: Shape2d,
+    scale: Vec2,
+}
+impl ScaledShape2d {
+    /// Validates the input and the final absolute thickness.
+    pub fn try_new(shape: Shape2d, scale: Vec2) -> Result<Self, PhysicsError> {
+        let s = scale.abs();
+        if !s.is_finite() {
+            return Err(NonFinite);
+        }
+        if s.x < 1e-4 || s.y < 1e-4 {
+            return Err(InvalidParameter);
+        }
+        shape.validate()?;
+        let mul = |v: Vec2| Vec2::new(v.x * scale.x, v.y * scale.y).flush_subnormal();
+        let mirror = (scale.x < 0.) ^ (scale.y < 0.);
+        let segment = |a: Vec2, b: Vec2| {
+            let mut ends = [mul(a), mul(b)];
+            if mirror {
+                ends.reverse()
+            }
+            if (ends[1] - ends[0]).length() < MIN_SHAPE_THICKNESS_2D {
+                return Err(DegenerateShape);
+            }
+            Ok(ends)
+        };
+        let shape = match shape {
+            Shape2d::Circle(c) if s.x == s.y => {
+                Shape2d::Circle(Circle2d::try_new_at(mul(c.center), c.radius * s.x)?)
+            }
+            Shape2d::Capsule(c) if s.x == s.y => Shape2d::Capsule(Capsule2d::try_from_segment(
+                mul(c.a),
+                mul(c.b),
+                c.radius * s.x,
+            )?),
+            Shape2d::Box(b) => Shape2d::Box(Box2d::try_new(mul(b.half_extents).abs())?),
+            Shape2d::Polygon(p) if p.radius == 0. || s.x == s.y => {
+                // Keep every source edge, including very shallow corners which
+                // a new hull search might merge after anisotropic scaling.
+                let mut poly = p;
+                let count = p.count as usize;
+                poly.radius *= s.x;
+                for v in &mut poly.vertices[..count] {
+                    *v = mul(*v)
+                }
+                if mirror {
+                    poly.vertices[1..count].reverse()
+                }
+                for i in 0..count {
+                    let e = poly.vertices[(i + 1) % count] - poly.vertices[i];
+                    poly.normals[i] = Vec2::new(e.y, -e.x).normalize_or_zero().flush_subnormal();
+                }
+                poly.validate()?;
+                Shape2d::Polygon(poly)
+            }
+            Shape2d::Segment(c) => {
+                let [a, b] = segment(c.a, c.b)?;
+                Shape2d::Segment(Segment2d::try_new(a, b)?)
+            }
+            Shape2d::ChainSegment(c) => {
+                let [a, b] = segment(c.a, c.b)?;
+                let mut g = [mul(c.ghost1), mul(c.ghost2)];
+                if mirror {
+                    g.reverse()
+                }
+                Shape2d::ChainSegment(ChainSegment2d::try_new(g[0], a, b, g[1])?)
+            }
+            _ => return Err(InvalidParameter),
+        };
+        let b = shape.compute_aabb(Transform2::default());
+        if !b.min.is_finite() || !b.max.is_finite() || !(b.max - b.min).length_squared().is_finite()
+        {
+            return Err(NonFinite);
+        }
+        Ok(Self { shape, scale })
+    }
+    /// Signed instance scale.
+    pub fn scale(&self) -> Vec2 {
+        self.scale
+    }
+    /// Whether handedness changed.
+    pub fn is_mirrored(&self) -> bool {
+        (self.scale.x < 0.) ^ (self.scale.y < 0.)
+    }
+    /// Whether both magnitudes match exactly.
+    pub fn is_uniform(&self) -> bool {
+        let s = self.scale.abs();
+        s.x == s.y
+    }
+    /// Baked local geometry, usable on either side of a query.
+    pub fn shape(&self) -> &Shape2d {
+        &self.shape
+    }
+    /// World bounds.
+    pub fn world_aabb(&self, tf: Transform2) -> Aabb2 {
+        if crate::sweep::valid(tf) {
+            self.shape.compute_aabb(tf)
+        } else {
+            Aabb2::EMPTY
+        }
+    }
+    /// Scaled uniform-density mass properties.
+    pub fn mass_properties(&self, density: f32) -> MassProperties2d {
+        self.shape.compute_mass_properties(density)
+    }
+    /// World ray test.
+    pub fn raycast(&self, tf: Transform2, ray: Ray2d) -> Option<ShapeRayHit2d> {
+        if !crate::sweep::valid(tf) {
+            return None;
+        }
+        let mut h = raycast_shape_2d(self.shape(), tf, ray)?;
+        h.normal = h.normal.flush_subnormal();
+        h.point = h.point.flush_subnormal();
+        h.t += 0.;
+        Some(h)
+    }
+    /// Predictive patch from query to this target.
+    pub fn collide(
+        &self,
+        a: &Shape2d,
+        ta: Transform2,
+        tb: Transform2,
+        margin: f32,
+        mode: SimdMode,
+    ) -> Manifold2d {
+        collide_shape_2d(a, ta, self.shape(), tb, margin, mode)
+    }
+    /// Cast a convex query against this target.
+    pub fn cast(
+        &self,
+        a: &Shape2d,
+        ta: Transform2,
+        d: Vec2,
+        tb: Transform2,
+        end: f32,
+        mode: SimdMode,
+    ) -> Option<ShapeCastHit2d> {
+        cast_shape_2d(a, ta, d, self.shape(), tb, end, mode)
+    }
+}

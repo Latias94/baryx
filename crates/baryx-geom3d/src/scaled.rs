@@ -1,0 +1,245 @@
+//! Immutable local diagonal scaling. Baryx owns reflection and winding reversal.
+use crate::{
+    Box3d, Capsule3d, Cylinder3d, HeightField3d, MIN_SHAPE_THICKNESS_3D, Manifold3d,
+    MassProperties3d, Shape3d, ShapeCastHit3d, ShapeRayHit3d, Sphere3d, TriMesh3d, cast_shape_3d,
+    cast_shape_heightfield_3d, collide_shape_3d, collide_shape_heightfield_3d,
+    raycast_heightfield_3d, raycast_shape_3d,
+};
+use alloc::{sync::Arc, vec::Vec};
+use baryx_foundation::{
+    bvh::Ray3d,
+    error::PhysicsError::{self, *},
+    math::{Aabb3, Transform3, Vec3},
+    simd::SimdMode,
+};
+fn check(s: Vec3) -> Result<(), PhysicsError> {
+    let v = s.abs();
+    if !v.is_finite() {
+        Err(NonFinite)
+    } else if v.x < 1e-4 || v.y < 1e-4 || v.z < 1e-4 {
+        Err(InvalidParameter)
+    } else {
+        Ok(())
+    }
+}
+fn odd(s: Vec3) -> bool {
+    (s.x < 0.) ^ (s.y < 0.) ^ (s.z < 0.)
+}
+fn uniform(s: Vec3) -> bool {
+    let a = s.abs();
+    a.x == a.y && a.y == a.z
+}
+/// Bakes an exact transformed solid or surface once. Face construction from scaled
+/// vertices implements the normalized inverse-transpose normal transform. Spheres,
+/// capsules and rounded hulls require uniform absolute scale. Cylinders require
+/// matching X and Z magnitudes. No ellipsoid approximation is used.
+#[derive(Clone, Debug)]
+pub struct ScaledShape3d {
+    shape: Shape3d,
+    scale: Vec3,
+}
+impl ScaledShape3d {
+    /// Validates dimensions and rebuilds all affected topology and mass data.
+    pub fn try_new(shape: Shape3d, scale: Vec3) -> Result<Self, PhysicsError> {
+        check(scale)?;
+        shape.validate()?;
+        let s = scale.abs();
+        let mul =
+            |p: Vec3| Vec3::new(p.x * scale.x, p.y * scale.y, p.z * scale.z).flush_subnormal();
+        let shape =
+            match shape {
+                Shape3d::Sphere(c) if uniform(scale) => {
+                    Shape3d::Sphere(Sphere3d::try_new_at(mul(c.center), c.radius * s.x)?)
+                }
+                Shape3d::Box(b) => Shape3d::Box(Box3d::try_new(mul(b.half_extents).abs())?),
+                Shape3d::Capsule(c) if uniform(scale) => Shape3d::Capsule(
+                    Capsule3d::try_from_segment(mul(c.a), mul(c.b), c.radius * s.x)?,
+                ),
+                Shape3d::Cylinder(c) if s.x == s.z => {
+                    Shape3d::Cylinder(Cylinder3d::try_new(c.half_height * s.y, c.radius * s.x)?)
+                }
+                Shape3d::ConvexHull(h) if h.radius() == 0. || uniform(scale) => {
+                    let v: Vec<_> = h.vertices().iter().copied().map(mul).collect();
+                    Shape3d::ConvexHull(Arc::new(h.scaled(v, h.radius() * s.x, odd(scale))?))
+                }
+                Shape3d::TriMesh(m) => {
+                    let v: Vec<_> = m.vertices().iter().copied().map(mul).collect();
+                    let mut ids = m.indices().to_vec();
+                    let mut ghosts: Vec<_> = m.ghosts.iter().map(|t| t.map(mul)).collect();
+                    if odd(scale) {
+                        for t in &mut ids {
+                            t.swap(1, 2)
+                        }
+                        for g in &mut ghosts {
+                            g.swap(1, 2)
+                        }
+                    }
+                    for t in &ids {
+                        let [a, b, c] = t.map(|i| v[i as usize]);
+                        for (p, q, r) in [(a, b, c), (b, c, a), (c, a, b)] {
+                            if (p - crate::manifold::segment_point(q, r, p)).length()
+                                < MIN_SHAPE_THICKNESS_3D
+                            {
+                                return Err(DegenerateShape);
+                            }
+                        }
+                    }
+                    let mut baked = TriMesh3d::try_new_with_ghost_halo(v, ids, ghosts)?;
+                    if baked.indices().len() != m.indices().len() {
+                        return Err(DegenerateShape);
+                    }
+                    baked.originals.clone_from(&m.originals);
+                    Shape3d::TriMesh(Arc::new(baked))
+                }
+                _ => return Err(InvalidParameter),
+            };
+        let b = shape.compute_aabb(Transform3::default());
+        if !b.min.is_finite() || !b.max.is_finite() || !(b.max - b.min).length_squared().is_finite()
+        {
+            return Err(NonFinite);
+        }
+        Ok(Self { shape, scale })
+    }
+    /// Signed scale in the asset frame.
+    pub fn scale(&self) -> Vec3 {
+        self.scale
+    }
+    /// Whether the transform reverses handedness.
+    pub fn is_mirrored(&self) -> bool {
+        odd(self.scale)
+    }
+    /// Whether all axis magnitudes agree exactly.
+    pub fn is_uniform(&self) -> bool {
+        uniform(self.scale)
+    }
+    /// Geometry ready for any narrowphase operation, including moving casts.
+    pub fn shape(&self) -> &Shape3d {
+        &self.shape
+    }
+    /// World bounds of the baked asset.
+    pub fn world_aabb(&self, tf: Transform3) -> Aabb3 {
+        self.shape.compute_aabb(tf)
+    }
+    /// Uniform-density properties in the scaled local frame.
+    pub fn mass_properties(&self, density: f32) -> MassProperties3d {
+        self.shape.compute_mass_properties(density)
+    }
+    /// Cast a convex query against this instance.
+    pub fn cast(
+        &self,
+        a: &Shape3d,
+        ta: Transform3,
+        d: Vec3,
+        tb: Transform3,
+        end: f32,
+        mode: SimdMode,
+    ) -> Option<ShapeCastHit3d> {
+        cast_against_scaled_3d(a, ta, d, self, tb, end, mode)
+    }
+    /// Predictive contact from the query towards this instance.
+    pub fn collide(
+        &self,
+        a: &Shape3d,
+        ta: Transform3,
+        tb: Transform3,
+        margin: f32,
+        mode: SimdMode,
+    ) -> Manifold3d {
+        collide_scaled_3d(a, ta, self, tb, margin, mode)
+    }
+    /// Raycast in original world parameter units.
+    pub fn raycast(&self, tf: Transform3, ray: Ray3d, mode: SimdMode) -> Option<ShapeRayHit3d> {
+        raycast_shape_3d(self.shape(), tf, ray, mode)
+    }
+}
+/// Predictive contacts against a scaled target.
+pub fn collide_scaled_3d(
+    a: &Shape3d,
+    ta: Transform3,
+    b: &ScaledShape3d,
+    tb: Transform3,
+    margin: f32,
+    mode: SimdMode,
+) -> Manifold3d {
+    collide_shape_3d(a, ta, b.shape(), tb, margin, mode)
+}
+/// Linear sweep against a scaled target.
+pub fn cast_against_scaled_3d(
+    a: &Shape3d,
+    ta: Transform3,
+    d: Vec3,
+    b: &ScaledShape3d,
+    tb: Transform3,
+    end: f32,
+    mode: SimdMode,
+) -> Option<ShapeCastHit3d> {
+    cast_shape_3d(a, ta, d, b.shape(), tb, end, mode)
+}
+/// Instance with signed grid spacing, rebaked adjacency and unchanged cell IDs.
+#[derive(Clone, Debug)]
+pub struct ScaledHeightField3d {
+    grid: Arc<HeightField3d>,
+    scale: Vec3,
+}
+impl ScaledHeightField3d {
+    /// Bakes a possibly mirrored terrain instance.
+    pub fn try_new(grid: Arc<HeightField3d>, scale: Vec3) -> Result<Self, PhysicsError> {
+        check(scale)?;
+        Ok(Self {
+            grid: Arc::new(grid.scaled(scale)?),
+            scale,
+        })
+    }
+    /// Instance scale.
+    pub fn scale(&self) -> Vec3 {
+        self.scale
+    }
+    /// True for an odd number of reflections.
+    pub fn is_mirrored(&self) -> bool {
+        odd(self.scale)
+    }
+    /// True for equal absolute axis scales.
+    pub fn is_uniform(&self) -> bool {
+        uniform(self.scale)
+    }
+    /// Transformed terrain in instance-local space.
+    pub fn grid(&self) -> &HeightField3d {
+        &self.grid
+    }
+    /// Conservative world bounds.
+    pub fn world_aabb(&self, tf: Transform3) -> Aabb3 {
+        self.grid.world_aabb(tf)
+    }
+    /// Terrain has no solid mass.
+    pub fn mass_properties(&self, _density: f32) -> MassProperties3d {
+        MassProperties3d::default()
+    }
+    /// Intersect the transformed terrain.
+    pub fn raycast(&self, tf: Transform3, ray: Ray3d) -> Option<ShapeRayHit3d> {
+        raycast_heightfield_3d(&self.grid, tf, ray, ray.max_t)
+    }
+    /// Sweep a convex shape against the transformed terrain.
+    pub fn cast(
+        &self,
+        a: &Shape3d,
+        ta: Transform3,
+        d: Vec3,
+        tb: Transform3,
+        end: f32,
+        mode: SimdMode,
+    ) -> Option<ShapeCastHit3d> {
+        cast_shape_heightfield_3d(a, ta, d, &self.grid, tb, end, mode)
+    }
+    /// Gather transformed terrain contacts.
+    pub fn collide(
+        &self,
+        a: &Shape3d,
+        ta: Transform3,
+        tb: Transform3,
+        margin: f32,
+        mode: SimdMode,
+        out: &mut Vec<(u32, Manifold3d)>,
+    ) {
+        collide_shape_heightfield_3d(a, ta, &self.grid, tb, margin, mode, out)
+    }
+}

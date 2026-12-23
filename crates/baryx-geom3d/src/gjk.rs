@@ -291,6 +291,17 @@ impl Simplex {
         best
     }
 }
+// Preserve the simplex separation vector before subtracting rounded witnesses.
+// All three vectors use A's translated frame. Margins are handled by the cast.
+pub(crate) fn cast_core(
+    a: &dyn ConvexSupport3d,
+    ta: Transform3,
+    b: &dyn ConvexSupport3d,
+    tb: Transform3,
+) -> Option<(Vec3, Vec3, Vec3)> {
+    let (_, v) = Pair { a, ta, b, tb }.gjk()?;
+    Some((v.p, v.a, v.b))
+}
 /// Returns closest world witnesses, coincident on overlap. Invalid support data yields no pair.
 pub fn closest_points(
     a: &dyn ConvexSupport3d,

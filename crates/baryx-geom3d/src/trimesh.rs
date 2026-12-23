@@ -15,14 +15,43 @@ pub struct TriMesh3d {
     normals: Vec<Vec3>,
     edge_angles: Vec<[i8; 3]>,
     bvh: Bvh4Tree3d,
+    pub(crate) originals: Vec<u32>,
+    pub(crate) ghosts: Vec<[Vec3; 3]>,
 }
 impl TriMesh3d {
     /// Validates all references, drops zero-area faces and bakes sorted edge adjacency.
-    pub fn try_new(vertices: Vec<Vec3>, mut indices: Vec<[u32; 3]>) -> Result<Self, PhysicsError> {
-        if vertices.iter().any(|v| !v.is_finite()) {
+    pub fn try_new(vertices: Vec<Vec3>, indices: Vec<[u32; 3]>) -> Result<Self, PhysicsError> {
+        Self::try_new_with_ghost_halo(vertices, indices, Vec::new())
+    }
+    /// Bakes oppositely wound neighbors sharing exact local endpoint coordinates.
+    /// Ghost faces participate only in adjacency. At non-manifold edges the largest
+    /// normal dot product wins, with real faces then input order breaking ties.
+    pub fn try_new_with_ghost_halo(
+        mut vertices: Vec<Vec3>,
+        mut indices: Vec<[u32; 3]>,
+        mut ghosts: Vec<[Vec3; 3]>,
+    ) -> Result<Self, PhysicsError> {
+        for v in vertices.iter_mut().chain(ghosts.iter_mut().flatten()) {
+            if !v.is_finite() {
+                return Err(PhysicsError::NonFinite);
+            }
+            *v = v.flush_subnormal();
+        }
+        if vertices.iter().any(|v| !(v.abs() * 2.0).is_finite()) {
             return Err(PhysicsError::NonFinite);
         }
-        if indices.len() > CHILD_INDEX_MASK as usize {
+        if indices.len() > CHILD_INDEX_MASK as usize
+            || vertices.len() > u32::MAX as usize
+            || ghosts.len() > CHILD_INDEX_MASK as usize
+        {
+            return Err(PhysicsError::CapacityExceeded);
+        }
+        // Reserve headroom for the V1 u32 directory and 32-bit Vec limits.
+        let upper = 256
+            + vertices.len() as u64 * 12
+            + indices.len() as u64 * 256
+            + ghosts.len() as u64 * 36;
+        if upper > u32::MAX as u64 || upper > isize::MAX as u64 {
             return Err(PhysicsError::CapacityExceeded);
         }
         if indices
@@ -35,7 +64,11 @@ impl TriMesh3d {
         let mut normals = Vec::new();
         let mut leaves = Vec::new();
         let mut edges = Vec::new();
+        let mut originals = Vec::new();
+        let mut next_id = 0;
         indices.retain(|&ids| {
+            let original = next_id;
+            next_id += 1;
             let [a, b, c] = ids.map(|i| vertices[i as usize]);
             // Canonical cyclic order makes the arithmetic independent of the first index.
             let mut cyclic = ids;
@@ -51,6 +84,7 @@ impl TriMesh3d {
             }
             let tri = normals.len();
             normals.push(normal);
+            originals.push(original);
             leaves.push(Bvh4Leaf3d {
                 bounds: Aabb3::new(a.min(b).min(c), a.max(b).max(c)),
                 leaf_id: tri as u32,
@@ -70,6 +104,24 @@ impl TriMesh3d {
             return Err(PhysicsError::NonFinite);
         }
         let mut edge_angles = vec![[0; 3]; indices.len()];
+        let mut halo = alloc::collections::BTreeMap::new();
+        let key = |v: Vec3| [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()];
+        if !ghosts.is_empty() {
+            // Match endpoints by value without welding distinct real vertex indices.
+            for &points in &ghosts {
+                let normal = triangle_normal(points);
+                if normal == Vec3::ZERO {
+                    return Err(PhysicsError::DegenerateShape);
+                }
+                let j = normals.len();
+                normals.push(normal);
+                for e in 0..3 {
+                    halo.entry((key(points[(e + 1) % 3]), key(points[e])))
+                        .or_insert_with(Vec::new)
+                        .push(j);
+                }
+            }
+        }
         edges.sort_unstable();
         for group in edges.chunk_by(|a, b| a.0 == b.0) {
             for &((a, b), i, e, forward) in group {
@@ -78,34 +130,39 @@ impl TriMesh3d {
                 // Only oppositely wound neighbors bound an exterior sector. At T-junctions
                 // prefer the shallowest continuation, so a branch cannot activate a flat seam.
                 let mut nearest = -2.0;
-                for &(_, j, _, other) in group {
-                    if forward == other {
-                        continue;
-                    }
+                let local = group
+                    .iter()
+                    .filter_map(|&(_, j, _, other)| (forward != other).then_some(j));
+                let (x, y) = if forward { (a, b) } else { (b, a) };
+                let neighbors = halo.get(&(key(vertices[x as usize]), key(vertices[y as usize])));
+                for j in local.chain(neighbors.into_iter().flatten().copied()) {
                     let cos = clamp_f32(normals[i].dot(normals[j]), -1.0, 1.0);
                     if cos <= nearest {
                         continue;
                     }
                     nearest = cos;
-                    let concave = normals[i].cross(normals[j]).dot(dir) < 0.0;
-                    edge_angles[i][e] = if cos >= 0.996 {
-                        -1 // Smooth on both sides.
-                    } else if cos <= -0.999848 {
-                        0
-                    } else {
-                        let angle = (acos(cos) * (126.0 / core::f32::consts::PI)) as i8 + 1;
-                        if concave { -angle } else { angle }
-                    };
+                    edge_angles[i][e] = dihedral(normals[i], normals[j], dir);
                 }
             }
         }
+        normals.truncate(indices.len());
         Ok(Self {
+            originals,
+            ghosts,
             vertices,
             indices,
             normals,
             edge_angles,
             bvh: Bvh4Tree3d::build_sah(leaves),
         })
+    }
+    /// Original input triangle ordinal before degenerate face removal.
+    pub fn original_subshape_id(&self, compacted_tri: u32) -> Option<u32> {
+        self.originals.get(compacted_tri as usize).copied()
+    }
+    /// Non-colliding adjacency supplied at cook time.
+    pub fn ghost_halo(&self) -> &[[Vec3; 3]] {
+        &self.ghosts
     }
     /// Original vertex positions.
     pub fn vertices(&self) -> &[Vec3] {
@@ -138,21 +195,57 @@ impl TriMesh3d {
     pub(crate) fn triangle(&self, i: usize) -> [Vec3; 3] {
         self.indices[i].map(|id| self.vertices[id as usize])
     }
-    fn barycentric(&self, i: usize, p: Vec3) -> [f64; 3] {
-        let [a, b, c] = self.triangle(i).map(wide);
-        let n = wide(self.normals[i]);
+    pub(crate) fn face(&self, i: usize) -> SurfaceTriangle {
+        SurfaceTriangle {
+            vertices: self.triangle(i),
+            normal: self.normals[i],
+            angles: self.edge_angles[i],
+            id: self.originals[i],
+        }
+    }
+}
+pub(crate) fn triangle_normal(points: [Vec3; 3]) -> Vec3 {
+    let [a, b, c] = points.map(wide);
+    b.sub(a).cross(c.sub(a)).unit()
+}
+pub(crate) fn dihedral(a: Vec3, b: Vec3, dir: Vec3) -> i8 {
+    let cos = clamp_f32(a.dot(b), -1.0, 1.0);
+    if cos >= 0.996 {
+        -1
+    } else if cos <= -0.999848 {
+        0
+    } else {
+        let angle = (acos(cos) * (126.0 / core::f32::consts::PI)) as i8 + 1;
+        if a.cross(b).dot(dir) < 0.0 {
+            -angle
+        } else {
+            angle
+        }
+    }
+}
+#[derive(Clone, Copy)]
+pub(crate) struct SurfaceTriangle {
+    pub vertices: [Vec3; 3],
+    pub normal: Vec3,
+    pub angles: [i8; 3],
+    pub id: u32,
+}
+impl SurfaceTriangle {
+    fn barycentric(&self, p: Vec3) -> [f64; 3] {
+        let [a, b, c] = self.vertices.map(wide);
+        let n = wide(self.normal);
         let p = wide(p);
         let area = b.sub(a).cross(c.sub(a)).dot(n);
         [(b, c), (c, a), (a, b)].map(|(x, y)| y.sub(x).cross(p.sub(x)).dot(n) / area)
     }
-    pub(crate) fn contains_projection(&self, i: usize, p: Vec3) -> bool {
-        self.barycentric(i, p).iter().all(|&w| w >= -1.0e-6)
+    pub(crate) fn contains_projection(&self, p: Vec3) -> bool {
+        self.barycentric(p).iter().all(|&w| w >= -1.0e-6)
     }
     // A vertex with any active incident edge remains active. Only folds reverse
     // their classification on the back side, never boundaries or smooth seams.
-    pub(crate) fn on_inactive_edge(&self, i: usize, p: Vec3, backside: bool) -> bool {
+    pub(crate) fn on_inactive_edge(&self, p: Vec3, backside: bool) -> bool {
         let mut active_mask = 0;
-        for (edge, code) in self.edge_angles[i].into_iter().enumerate() {
+        for (edge, code) in self.angles.into_iter().enumerate() {
             if code != -1 && (if backside { code <= 0 } else { code >= 0 }) {
                 active_mask |= 1 << edge;
             }
@@ -160,7 +253,7 @@ impl TriMesh3d {
         if active_mask == 0b111 {
             return false;
         }
-        let [u, v, w] = self.barycentric(i, p);
+        let [u, v, w] = self.barycentric(p);
         const EPS: f64 = 1.0e-4;
         const ONE_MINUS_EPS: f64 = 1.0 - EPS;
         let colliding_mask = if u > ONE_MINUS_EPS {
