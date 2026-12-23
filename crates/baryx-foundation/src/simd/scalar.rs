@@ -26,6 +26,9 @@ pub struct Mask4Scalar(pub [u32; 4]);
 
 #[inline(always)]
 pub(crate) fn sqrt_f32_portable(x: f32) -> f32 {
+    if x < 0.0 || x.is_nan() {
+        return f32::NAN;
+    }
     #[cfg(feature = "std")]
     {
         x.sqrt()
@@ -38,17 +41,9 @@ pub(crate) fn sqrt_f32_portable(x: f32) -> f32 {
         if bits == 0 || bits == 0x8000_0000 {
             return x;
         }
-        if (bits & 0x8000_0000) != 0 {
-            return f32::NAN;
-        }
         let exp = (bits >> 23) & 0xFF;
         if exp == 0xFF {
-            // Preserve +Inf; quieten signaling NaNs to match hardware `sqrtss`/`vsqrt`.
-            return if (bits & 0x007F_FFFF) != 0 {
-                f32::from_bits(bits | 0x0040_0000)
-            } else {
-                x
-            };
+            return x; // Positive infinity.
         }
         let (mut m, mut e): (u64, i32) = if exp == 0 {
             // Subnormal: normalize leading 1 to bit 23.

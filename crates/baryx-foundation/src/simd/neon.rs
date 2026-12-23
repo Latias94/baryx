@@ -109,7 +109,8 @@ impl Simd for NeonToken {
     #[inline(always)]
     fn sqrt(self, a: Self::F32s) -> Self::F32s {
         // SAFETY: AArch64 NEON `vsqrtq_f32` is IEEE-754 exact.
-        unsafe { vsqrtq_f32(a) }
+        let result = unsafe { vsqrtq_f32(a) };
+        super::canonical_sqrt(self, a, result)
     }
 
     #[inline(always)]

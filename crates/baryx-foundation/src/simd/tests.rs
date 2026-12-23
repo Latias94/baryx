@@ -239,3 +239,67 @@ fn transpose_4x4_matches_between_scalar_and_wide4() {
     assert_eq!(f32::from_bits(wide4[0][2]), 9.0);
     assert_eq!(wide4[3][3], (-0.0_f32).to_bits());
 }
+
+struct CheckedSqrt;
+
+impl SimdDispatch for CheckedSqrt {
+    type Output = ();
+
+    #[inline(always)]
+    fn call<S: Simd>(self, s: S) {
+        use crate::error::PhysicsError::CapacityExceeded;
+        let input = [
+            0.0,
+            -0.0,
+            4.0,
+            f32::from_bits(1),
+            f32::INFINITY,
+            -1.0,
+            f32::NAN,
+            f32::from_bits(0xff80_0123),
+        ];
+        let expected = [
+            0.0,
+            -0.0,
+            2.0,
+            f32::from_bits(0x1a35_04f3),
+            f32::INFINITY,
+            f32::NAN,
+            f32::NAN,
+            f32::NAN,
+        ];
+        let mut dst = [42.0; 9];
+        for n in 0..S::LANES {
+            assert!(matches!(
+                s.try_load_f32s(&input[..n]),
+                Err(CapacityExceeded)
+            ));
+            assert_eq!(
+                s.try_store_f32s(s.splat_f32(0.0), &mut dst[..n]),
+                Err(CapacityExceeded)
+            );
+            assert_eq!(dst, [42.0; 9]);
+        }
+        for off in (0..8).step_by(S::LANES) {
+            let v = s.try_load_f32s(&input[off..]).unwrap();
+            s.try_store_f32s(s.sqrt(v), &mut dst[off..]).unwrap();
+        }
+        assert_eq!(dst[8], 42.0);
+        for i in 0..8 {
+            assert_eq!(
+                dst[i].to_bits(),
+                expected[i].to_bits(),
+                "{:?} lane {i}",
+                S::LEVEL
+            );
+        }
+    }
+}
+
+#[test]
+fn checked_slice_access_and_sqrt_edge_cases() {
+    let _guard = DeterministicFpGuard::enter();
+    for mode in [SimdMode::Scalar4, SimdMode::Wide4, SimdMode::Auto] {
+        dispatch_simd(SimdLevel::resolve(mode), CheckedSqrt);
+    }
+}

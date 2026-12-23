@@ -109,7 +109,8 @@ impl Simd for Sse2Token {
     #[inline(always)]
     fn sqrt(self, a: Self::F32s) -> Self::F32s {
         // SAFETY: SSE2 is baseline on all `x86_64` targets.
-        unsafe { _mm_sqrt_ps(a) }
+        let result = unsafe { _mm_sqrt_ps(a) };
+        super::canonical_sqrt(self, a, result)
     }
 
     #[inline(always)]
@@ -479,7 +480,8 @@ impl Simd for Avx2Token {
     #[inline(always)]
     fn sqrt(self, a: Self::F32s) -> Self::F32s {
         // SAFETY: `Avx2Token` witness guarantees `avx2`.
-        unsafe { _mm256_sqrt_ps(a) }
+        let result = unsafe { _mm256_sqrt_ps(a) };
+        super::canonical_sqrt(self, a, result)
     }
 
     #[inline(always)]

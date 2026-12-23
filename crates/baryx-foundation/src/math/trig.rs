@@ -1,79 +1,77 @@
 //! Branchless Cephes SIMD & scalar transcendentals (ADR-0002).
 //!
 //! Uses 3-step Cody-Waite range reduction with 2-instruction IEEE-754 magic-constant RNE quadrant
-//! rounding (avoiding WASM `i32x4_trunc_sat_f32x4`), pure `#![no_std]` `f64` huge-angle modular
-//! reduction preserving sign, zero hardware FMA, `(0, 0) -> +0.0` guard in `atan2`, cancellation-
+//! rounding (avoiding WASM `i32x4_trunc_sat_f32x4`), fixed-point Payne-Hanek reduction
+//! for large angles, zero hardware FMA, `(0, 0) -> +0.0` guard in `atan2`, cancellation-
 //! free `acos` near `1.0`, and strict `NaN` propagation. Bit-exact across all 5 SIMD backends.
 
 use core::f32::consts::{FRAC_2_PI, FRAC_PI_2, FRAC_PI_4, PI};
 
 use crate::simd::{MAX_SIMD_LANES, Scalar4Token, Simd};
 
-// 3-step Cody-Waite split of PI/2 (identical to Jolt Cephes `Vec4::SinCos`).
-const DP1: f32 = 1.570_312_5;
-const DP2: f32 = 0.000_483_751_3;
-const DP3: f32 = 7.549_79e-8;
+// Cody-Waite split of pi/2. Rounding the first term to 13 fraction bits
+// makes the second small enough to keep a much more accurate final tail.
+const DP1: f32 = 1.570_800_8;
+const DP2: f32 = -4.454_516e-6;
+const DP3: f32 = 6.077_100_6e-11;
 
-// Maximum magnitude directly reduced without `f64` modular wrap (keeps `quadrant <= 2^16`).
-const MAX_DIRECT_RAD: f32 = 100_000.0;
+// Below this limit the quadrant fits in ten bits and q * DP1 and q * DP2 are exact.
+const MAX_DIRECT_RAD: f32 = 1024.0;
 
-/// Pure `#![no_std]` exact IEEE-754 `f64` modular wrap of a non-negative `f32` into `[-PI, PI]`.
-///
-/// Cold path invoked only when any lane has `|angle| > 100_000.0`. Uses deterministic binary
-/// power-of-two subtraction of `f64::consts::TAU` (zero `libm` dependency, bit-exact on every ISA).
-#[inline]
-fn reduce_huge_nonneg_to_signed_pi(x: f32) -> f32 {
+/// Payne-Hanek reduction of a positive binary32 angle above MAX_DIRECT_RAD.
+/// Returns the signed residual in [-pi/4, pi/4] and the nearest quadrant mod 4.
+fn reduce_large(x: f32) -> (f32, u32) {
     if !x.is_finite() {
-        return f32::NAN;
+        return (f32::NAN, 0);
     }
-    let tau = core::f64::consts::TAU;
-    let mut rem = x as f64;
-    if rem >= tau {
-        // Find largest `2^p * tau <= rem` via IEEE exponent difference (pure integer/f64 math).
-        let mut step = tau;
-        while step * 2.0 <= rem && (step * 2.0).is_finite() {
-            step *= 2.0;
-        }
-        while rem >= tau {
-            if rem >= step {
-                rem -= step;
-            }
-            step *= 0.5;
-        }
+    // floor(2^192 * 2/pi), least significant word first. Even at f32::MAX,
+    // truncation contributes less than 2^-64 of a quadrant.
+    const TWO_OVER_PI: [u32; 6] = [
+        0x3c43_9041,
+        0xdb62_9599,
+        0xf534_ddc0,
+        0xfc27_57d1,
+        0x4e44_1529,
+        0xa2f9_836e,
+    ];
+    let bits = x.to_bits();
+    let mantissa = u64::from((bits & 0x007f_ffff) | 0x0080_0000);
+    let mut product = [0_u32; 7];
+    let mut carry = 0;
+    for (out, word) in product.iter_mut().zip(TWO_OVER_PI) {
+        let v = mantissa * u64::from(word) + carry;
+        *out = v as u32;
+        carry = v >> 32;
     }
-    if rem > core::f64::consts::PI {
-        rem -= tau;
-    }
-    rem as f32
+    product[6] = carry as u32;
+
+    // x = mantissa * 2^(exponent - 23). The binary point is at bit 88..=205.
+    let point = 192 + 23 + 127 - (bits >> 23);
+    let window = |start: u32| {
+        let i = (start / 32) as usize;
+        let pair = u64::from(product[i]) | (u64::from(product[i + 1]) << 32);
+        (pair >> (start % 32)) as u32
+    };
+    // Keep two integer bits and 62 fractional bits. Subtract the nearest
+    // integer before converting to f64 to retain tiny negative residuals.
+    let fixed = (u64::from(window(point - 30)) << 32) | u64::from(window(point - 62));
+    const UNIT: u64 = 1 << 62;
+    let fraction = fixed & (UNIT - 1);
+    let round_up = fraction >= UNIT / 2;
+    let quadrant = ((fixed >> 62) as u32 + u32::from(round_up)) & 3;
+    let offset = if round_up {
+        -((UNIT - fraction) as f64)
+    } else {
+        fraction as f64
+    };
+    (
+        (offset * (core::f64::consts::FRAC_PI_2 / UNIT as f64)) as f32,
+        quadrant,
+    )
 }
 
-/// Computes `(sin(x), cos(x))` across all lanes of `x` with ~1–2 ULP accuracy and bit-exact
-/// parity across `Scalar4`, `Sse2`, `Avx2`, `Neon`, and `Wasm128`.
 #[inline(always)]
-pub fn sin_cos_simd<S: Simd>(s: S, angle: S::F32s) -> (S::F32s, S::F32s) {
-    let sign_mask = s.splat_u32(0x8000_0000);
-    let angle_bits = s.f32_to_bits(angle);
-    let mut sin_sign_in = s.bit_and_u32(angle_bits, sign_mask);
-    let mut x = s.abs(angle);
-
-    // Cold path for huge or non-finite angles (`|x| > 100k rad` or `Inf`/`NaN`):
-    // reduces in `f64` mod `TAU` while preserving the remainder's sign bit in `sin_sign_in`.
-    let huge = s.mask_not(s.cmp_le(x, s.splat_f32(MAX_DIRECT_RAD)));
-    if s.any_true(huge) {
-        let mut buf = [0.0f32; MAX_SIMD_LANES];
-        s.store_f32s(x, &mut buf[..S::LANES]);
-        for lane in buf.iter_mut().take(S::LANES) {
-            if *lane > MAX_DIRECT_RAD || !lane.is_finite() {
-                *lane = reduce_huge_nonneg_to_signed_pi(*lane);
-            }
-        }
-        let rem = s.load_f32s(&buf[..S::LANES]);
-        let rem_sign = s.bit_and_u32(s.f32_to_bits(rem), sign_mask);
-        let flip_sin = s.select_u32(huge, rem_sign, s.splat_u32(0));
-        sin_sign_in = s.bit_xor_u32(sin_sign_in, flip_sin);
-        x = s.select(huge, s.abs(rem), x);
-    }
-
+fn reduce_small<S: Simd>(s: S, x: S::F32s) -> (S::F32s, S::U32s) {
     // Nearest quadrant via magic-constant RNE (`x * (2/PI)` rounded to nearest integer).
     let (float_q, q_bits) = s.round_rne_magic(s.mul(x, s.splat_f32(FRAC_2_PI)));
 
@@ -82,6 +80,41 @@ pub fn sin_cos_simd<S: Simd>(s: S, angle: S::F32s) -> (S::F32s, S::F32s) {
     r = s.sub(r, s.mul(float_q, s.splat_f32(DP2)));
     r = s.sub(r, s.mul(float_q, s.splat_f32(DP3)));
 
+    (r, q_bits)
+}
+
+#[cold]
+fn reduce_mixed<S: Simd>(s: S, x: S::F32s, huge: S::Mask) -> (S::F32s, S::U32s) {
+    let (r, q) = reduce_small(s, s.select(huge, s.splat_f32(0.0), x));
+    let mut angles = [0.0; MAX_SIMD_LANES];
+    let mut residuals = [0.0; MAX_SIMD_LANES];
+    let mut quadrants = [0; MAX_SIMD_LANES];
+    s.store_f32s(x, &mut angles);
+    s.store_f32s(r, &mut residuals);
+    s.store_u32s(q, &mut quadrants);
+    for i in 0..S::LANES {
+        if angles[i] > MAX_DIRECT_RAD || !angles[i].is_finite() {
+            (residuals[i], quadrants[i]) = reduce_large(angles[i]);
+        }
+    }
+    (s.load_f32s(&residuals), s.load_u32s(&quadrants))
+}
+
+/// Computes `(sin(x), cos(x))` across all lanes of `x` with ~1–2 ULP accuracy and bit-exact
+/// parity across `Scalar4`, `Sse2`, `Avx2`, `Neon`, and `Wasm128`.
+#[inline(always)]
+pub fn sin_cos_simd<S: Simd>(s: S, angle: S::F32s) -> (S::F32s, S::F32s) {
+    let sign_mask = s.splat_u32(0x8000_0000);
+    let angle_bits = s.f32_to_bits(angle);
+    let sin_sign_in = s.bit_and_u32(angle_bits, sign_mask);
+    let x = s.abs(angle);
+
+    let huge = s.mask_not(s.cmp_le(x, s.splat_f32(MAX_DIRECT_RAD)));
+    let (r, q_bits) = if s.any_true(huge) {
+        reduce_mixed(s, x, huge)
+    } else {
+        reduce_small(s, x)
+    };
     let r2 = s.mul(r, r);
     let r4 = s.mul(r2, r2);
 
@@ -120,8 +153,8 @@ pub fn sin_cos_simd<S: Simd>(s: S, angle: S::F32s) -> (S::F32s, S::F32s) {
         s.bits_to_f32(s.bit_xor_u32(s.f32_to_bits(sin_mag), s.bit_xor_u32(sin_sign_in, sin_flip)));
     let out_cos = s.bits_to_f32(s.bit_xor_u32(s.f32_to_bits(cos_mag), cos_flip));
 
-    // Propagate NaN on non-finite lanes (`x != x`).
-    let finite_lane = s.cmp_eq(x, x);
+    // Propagate NaN on non-finite lanes (`r != r`).
+    let finite_lane = s.cmp_eq(r, r);
     let nan = s.splat_f32(f32::NAN);
     let final_sin = s.select(finite_lane, s.canonicalize_zero(out_sin), nan);
     let final_cos = s.select(finite_lane, s.canonicalize_zero(out_cos), nan);
@@ -336,11 +369,37 @@ mod tests {
     }
 
     #[test]
+    fn sin_cos_full_range_regressions() {
+        // Reference values rounded to binary32 for the exact binary32 inputs.
+        for (x, sin_bits, cos_bits) in [
+            (f32::from_bits(0x4096_cbe4), 0xbf80_0000, 0x324c_de2e),
+            (f32::from_bits(0x437c_e5f1), 0x3f80_0000, 0xb18f_d1de),
+            (1024.0_f32, 0xbe22_5693, 0x3f7c_c335),
+            (1024.0_f32.next_up(), 0xbe22_36fb, 0x3f7c_c479),
+            (100_000.0, 0x3d12_6d55, 0xbf7f_d61c),
+            (1.0e20, 0x3f28_1569, 0x3f41_1723),
+            (f32::MAX, 0xbf05_99b3, 0x3f5a_5f96),
+        ] {
+            let (s, c) = sin_cos(x);
+            assert!(s.to_bits().abs_diff(sin_bits) <= 2, "sin({x}) = {s}");
+            assert!(c.to_bits().abs_diff(cos_bits) <= 2, "cos({x}) = {c}");
+            assert_eq!(sin_cos(-x), (-s, c));
+        }
+    }
+
+    #[test]
     #[allow(clippy::disallowed_methods)] // Oracle comparison against host libm f64 reference only.
     fn trig_matches_f64_oracle_and_is_bit_exact_across_backends() {
         let _guard = DeterministicFpGuard::enter();
         let angles = [
-            -100_001.0, -PI, -FRAC_PI_2, -0.0, 0.0, FRAC_PI_4, 100_002.0, 1.0e8,
+            -f32::MAX,
+            -PI,
+            -FRAC_PI_2,
+            -0.0,
+            0.0,
+            FRAC_PI_4,
+            100_000.0,
+            1.0e20,
         ];
         let unit_vals = [-1.05, -1.0, -0.75, -0.25, 0.0, 0.5, 0.999_999_94, 1.05];
         let ys = [0.0, 0.0, 1.0, -1.0, 3.0, -3.0, 0.0, -0.0];
@@ -387,35 +446,26 @@ mod tests {
         }
         assert_eq!(baseline.sin_bits[4], 0.0_f32.to_bits());
 
-        // Verify accuracy against f64 reference across gameplay AND huge angles (`100_001..1e8`).
-        for &x in &[
-            -250_000.0_f32,
-            -100_001.0,
-            100_001.0,
-            100_002.0,
-            250_000.0,
-            1.0e8,
-        ] {
+        // Sample every finite exponent, including subnormals and mantissa boundaries.
+        let samples = (0..255).flat_map(|exp| {
+            [0, 1, 0x35_79bd, 0x7f_ffff].map(move |frac| f32::from_bits((exp << 23) | frac))
+        });
+        let gameplay = (-200..=200).map(|i| i as f32 * 0.137);
+        let large = [
+            -250_000.0, -100_001.0, 100_001.0, 100_002.0, 250_000.0, 1.0e8,
+        ];
+        for x in samples.chain(gameplay).chain(large) {
             let (s, c) = sin_cos(x);
             let rs = (x as f64).sin() as f32;
             let rc = (x as f64).cos() as f32;
             assert!(
-                crate::math::abs_f32(s - rs) < 1.5e-5,
-                "huge sin({x}): got {s}, ref {rs}"
+                s.to_bits().abs_diff(rs.to_bits()) <= 2,
+                "sin({x}): {s} vs {rs}"
             );
             assert!(
-                crate::math::abs_f32(c - rc) < 1.5e-5,
-                "huge cos({x}): got {c}, ref {rc}"
+                c.to_bits().abs_diff(rc.to_bits()) <= 2,
+                "cos({x}): {c} vs {rc}"
             );
-        }
-
-        for i in -200..=200 {
-            let x = (i as f32) * 0.137;
-            let (s, c) = sin_cos(x);
-            let rs = (x as f64).sin() as f32;
-            let rc = (x as f64).cos() as f32;
-            assert!(crate::math::abs_f32(s - rs) < 1.5e-6);
-            assert!(crate::math::abs_f32(c - rc) < 1.5e-6);
         }
 
         // Verify cancellation-free `acos` near +1.0 (`0x3f7fffff` audit regression guard).

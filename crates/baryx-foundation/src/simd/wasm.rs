@@ -100,7 +100,8 @@ impl Simd for Wasm128Token {
 
     #[inline(always)]
     fn sqrt(self, a: Self::F32s) -> Self::F32s {
-        f32x4_sqrt(a)
+        let result = f32x4_sqrt(a);
+        super::canonical_sqrt(self, a, result)
     }
 
     #[inline(always)]

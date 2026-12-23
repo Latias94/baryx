@@ -1,5 +1,7 @@
 //! Shared Tier-0 directories and pooled copy-on-write pages.
 #![warn(missing_docs)]
+use crate::error::PhysicsError;
+use crate::error::PhysicsError::CapacityExceeded;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -20,28 +22,65 @@ impl<T: Clone + Default, const N: usize> CowPagePool<T, N> {
     pub fn new() -> Self {
         Self::default()
     }
-    /// Ensures count available pages and a directory of at least that capacity.
+    /// Best-effort prewarm. Use [Self::try_reserve_pages] to observe capacity errors.
     pub fn reserve_pages(&mut self, count: usize) {
-        self.page_limit = self.page_limit.max(count);
+        let _ = self.try_reserve_pages(count);
+    }
+
+    /// Ensures at least count spare pages and one directory that can hold them.
+    /// Vector capacity and allocation errors return [PhysicsError::CapacityExceeded].
+    /// Individual Arc allocations and T::default remain infallible APIs on stable Rust.
+    pub fn try_reserve_pages(&mut self, count: usize) -> Result<(), PhysicsError> {
+        core::alloc::Layout::array::<[T; N]>(count).map_err(|_| CapacityExceeded)?;
+        self.pages
+            .try_reserve(count.saturating_sub(self.pages.len()))
+            .map_err(|_| CapacityExceeded)?;
+        self.try_reserve_directories(1, count)?;
         while self.pages.len() < count {
             self.pages
                 .push(Arc::new(core::array::from_fn(|_| T::default())));
         }
-        self.reserve_directories(1, count);
+        self.page_limit = self.page_limit.max(count);
+        Ok(())
     }
-    /// Prepares directories separately for large worlds with sparse writes.
+
+    /// Best-effort prewarm. Use [Self::try_reserve_directories] to observe capacity errors.
     pub fn reserve_directories(&mut self, count: usize, width: usize) {
-        self.root_limit = self.root_limit.max(count);
-        self.root_width = self.root_width.max(width);
-        while self.roots.len() < count {
-            self.roots.push(Arc::new(Vec::with_capacity(width)));
-        }
-        for root in &mut self.roots {
-            if let Some(entries) = Arc::get_mut(root) {
-                entries.reserve(self.root_width);
-            }
-        }
+        let _ = self.try_reserve_directories(count, width);
     }
+
+    /// Prepares spare directories separately for large worlds with sparse writes.
+    /// Returns [PhysicsError::CapacityExceeded] for unrepresentable sizes or failed
+    /// vector allocations. As with [Self::try_reserve_pages], Arc creation is infallible.
+    pub fn try_reserve_directories(
+        &mut self,
+        count: usize,
+        width: usize,
+    ) -> Result<(), PhysicsError> {
+        let width = self.root_width.max(width);
+        let slots = count
+            .max(self.roots.len())
+            .max(1)
+            .checked_mul(width)
+            .ok_or(CapacityExceeded)?;
+        core::alloc::Layout::array::<Page<T, N>>(slots).map_err(|_| CapacityExceeded)?;
+        self.roots
+            .try_reserve(count.saturating_sub(self.roots.len()))
+            .map_err(|_| CapacityExceeded)?;
+        for root in &mut self.roots {
+            let entries = Arc::get_mut(root).ok_or(CapacityExceeded)?;
+            entries.try_reserve(width).map_err(|_| CapacityExceeded)?;
+        }
+        while self.roots.len() < count {
+            let mut entries = Vec::new();
+            entries.try_reserve(width).map_err(|_| CapacityExceeded)?;
+            self.roots.push(Arc::new(entries));
+        }
+        self.root_limit = self.root_limit.max(count);
+        self.root_width = width;
+        Ok(())
+    }
+
     /// Accepts only uniquely owned pages, up to the reserved limit.
     pub fn recycle(&mut self, mut page: Page<T, N>) {
         if self.pages.len() < self.page_limit && Arc::get_mut(&mut page).is_some() {
@@ -167,11 +206,60 @@ impl<T: Clone + Default, const PAGE_SIZE: usize> PagedCowVec<T, PAGE_SIZE> {
         self.len = snapshot.len;
         self.epoch = snapshot.epoch;
     }
+
+    /// Restores the shared snapshot and recycles the displaced branch's unique
+    /// directory and pages into the bounded pool without allocating.
+    pub fn restore_from_pooled(&mut self, snapshot: &Self, pool: &mut CowPagePool<T, PAGE_SIZE>) {
+        if self.shares_directory_with(snapshot) {
+            self.restore_from(snapshot);
+            return;
+        }
+        core::mem::replace(self, snapshot.clone()).recycle_into(pool);
+    }
+
     /// Whether both vectors share the directory itself.
     pub fn shares_directory_with(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.pages, &other.pages)
     }
 
+    /// Writes without allocating page or directory storage. Cloning T must also
+    /// be allocation-free for a fully allocation-free write. Out-of-range indices
+    /// return Ok(None). Insufficient scratch space leaves the vector and pool unchanged.
+    pub fn try_get_mut_pooled(
+        &mut self,
+        index: usize,
+        pool: &mut CowPagePool<T, PAGE_SIZE>,
+    ) -> Result<Option<&mut T>, PhysicsError> {
+        if index >= self.len {
+            return Ok(None);
+        }
+        // A directory split shares every copied page, including a page that
+        // currently has only one strong reference in the shared directory.
+        match Arc::get_mut(&mut self.pages) {
+            Some(root) => {
+                if pool.pages.is_empty() && Arc::get_mut(&mut root[index / PAGE_SIZE]).is_none() {
+                    return Err(CapacityExceeded);
+                }
+            }
+            None => {
+                if pool.pages.is_empty() {
+                    return Err(CapacityExceeded);
+                }
+                // Recycled directories may be wider than the requested minimum.
+                let spare = pool
+                    .roots
+                    .iter()
+                    .rposition(|root| root.capacity() >= self.pages.len())
+                    .ok_or(CapacityExceeded)?;
+                let last = pool.roots.len() - 1;
+                pool.roots.swap(spare, last);
+            }
+        }
+        // Unique allocations cannot become shared through another branch.
+        Ok(self.get_mut_pooled(index, pool))
+    }
+
+    /// Uses spare storage when available and falls back to allocating on exhaustion.
     /// Reserve one directory per branch and one page per dirty page for allocation-free writes.
     /// Cloning T itself must also be allocation-free (e.g. POD or Arc).
     pub fn get_mut_pooled(
@@ -223,6 +311,117 @@ impl<T: Clone + Default, const PAGE_SIZE: usize> PagedCowVec<T, PAGE_SIZE> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pooled_restore_reuses_the_same_page_and_directory_across_branches() {
+        let mut snapshot = PagedCowVec::<u32, 4>::new();
+        snapshot.resize_default(10);
+        let mut live = snapshot.clone();
+        let mut pool = CowPagePool::new();
+        pool.try_reserve_pages(1).unwrap();
+        pool.try_reserve_directories(1, snapshot.page_count())
+            .unwrap();
+        let root = Arc::as_ptr(&pool.roots[0]);
+        let entries = pool.roots[0].as_ptr();
+        let page = Arc::as_ptr(&pool.pages[0]);
+        for i in 0..64 {
+            let index = i % snapshot.len();
+            *live.try_get_mut_pooled(index, &mut pool).unwrap().unwrap() = 42;
+            assert_eq!(Arc::as_ptr(&live.pages), root);
+            assert_eq!(live.pages.as_ptr(), entries);
+            assert_eq!(Arc::as_ptr(&live.pages[index / 4]), page);
+            assert_eq!(snapshot.get(index), Some(&0));
+            assert!(pool.pages.is_empty() && pool.roots.is_empty());
+            live.restore_from_pooled(&snapshot, &mut pool);
+            assert!(live.shares_directory_with(&snapshot));
+            assert_eq!(live.epoch(), snapshot.epoch());
+            assert_eq!(live.get(index), Some(&0));
+            assert_eq!((pool.pages.len(), pool.roots.len()), (1, 1));
+        }
+    }
+
+    #[test]
+    fn strict_writes_preflight_splits_without_consuming_scratch() {
+        let mut live = PagedCowVec::<u32, 4>::new();
+        let mut narrow = CowPagePool::new();
+        narrow.try_reserve_pages(1).unwrap();
+        let len = (narrow.roots[0].capacity() + 1) * 4;
+        live.resize_default(len);
+        let mut pool = CowPagePool::new();
+        assert_eq!(live.try_get_mut_pooled(len, &mut pool), Ok(None));
+        *live.try_get_mut_pooled(0, &mut pool).unwrap().unwrap() = 1;
+        let snapshot = live.clone();
+        assert_eq!(live.try_get_mut_pooled(0, &mut pool), Err(CapacityExceeded));
+        pool.try_reserve_directories(1, live.page_count()).unwrap();
+        assert_eq!(live.try_get_mut_pooled(0, &mut pool), Err(CapacityExceeded));
+        assert_eq!(pool.roots.len(), 1);
+        assert!(live.shares_directory_with(&snapshot));
+        assert_eq!(live.epoch(), snapshot.epoch());
+
+        // A spare page does not compensate for an undersized directory.
+        assert_eq!(
+            live.try_get_mut_pooled(0, &mut narrow),
+            Err(CapacityExceeded)
+        );
+        assert_eq!((narrow.pages.len(), narrow.roots.len()), (1, 1));
+        assert!(live.shares_directory_with(&snapshot));
+
+        pool.try_reserve_pages(1).unwrap();
+        *live.try_get_mut_pooled(0, &mut pool).unwrap().unwrap() = 2;
+        assert!(live.try_get_mut_pooled(1, &mut pool).unwrap().is_some());
+        let epoch = live.epoch();
+        assert_eq!(live.try_get_mut_pooled(4, &mut pool), Err(CapacityExceeded));
+        assert_eq!(live.epoch(), epoch);
+        assert!(live.shares_page_with(&snapshot, 1));
+        assert_eq!(snapshot.get(0), Some(&1));
+        assert_eq!(live.get(0), Some(&2));
+    }
+
+    #[test]
+    fn strict_writes_find_a_wider_recycled_directory() {
+        let mut pool = CowPagePool::<u32, 4>::new();
+        pool.try_reserve_pages(1).unwrap();
+        pool.try_reserve_directories(2, 1).unwrap();
+        let width = pool.roots[0].capacity() + 1;
+        let mut live = PagedCowVec::new();
+        live.resize_default(width * 4);
+        let snapshot = live.clone();
+        // The flexible path grows one directory. Put it behind a narrow spare.
+        *live.get_mut_pooled(0, &mut pool).unwrap() = 42;
+        let wide = live.pages.as_ptr();
+        live.restore_from_pooled(&snapshot, &mut pool);
+        pool.roots.reverse();
+        *live.try_get_mut_pooled(0, &mut pool).unwrap().unwrap() = 24;
+        assert_eq!(live.pages.as_ptr(), wide);
+        assert_eq!(snapshot.get(0), Some(&0));
+    }
+
+    #[test]
+    fn impossible_reservations_do_not_poison_pool_limits() {
+        let mut pool = CowPagePool::<u32, 4>::new();
+        assert_eq!(pool.try_reserve_pages(usize::MAX), Err(CapacityExceeded));
+        assert_eq!(
+            pool.try_reserve_directories(usize::MAX, 1),
+            Err(CapacityExceeded)
+        );
+        assert_eq!(
+            pool.try_reserve_directories(1, usize::MAX),
+            Err(CapacityExceeded)
+        );
+        pool.reserve_directories(1, usize::MAX);
+        pool.reserve_pages(usize::MAX);
+        assert_eq!(
+            (pool.page_limit, pool.root_limit, pool.root_width),
+            (0, 0, 0)
+        );
+        pool.try_reserve_pages(2).unwrap();
+        assert_eq!((pool.pages.len(), pool.roots.len()), (2, 1));
+        assert_eq!(
+            pool.try_reserve_directories(1, usize::MAX),
+            Err(CapacityExceeded)
+        );
+        assert_eq!(pool.root_width, 2);
+    }
 
     #[test]
     fn cow_clone_shares_untouched_pages_and_isolates_mutated_page() {

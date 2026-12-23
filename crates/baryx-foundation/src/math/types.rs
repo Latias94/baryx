@@ -3,8 +3,8 @@
 use core::ops::{Add, AddAssign, Mul, Neg, Sub, SubAssign};
 
 use super::scalar::{
-    abs_f32, canonicalize_zero_f32, clamp_f32, flush_subnormal_f32, max_f32, min_f32,
-    narrow_down_f32, narrow_up_f32, sqrt_f32,
+    SUBNORMAL_FLUSH_THRESHOLD, abs_f32, abs_f64, canonicalize_zero_f32, clamp_f32,
+    flush_subnormal_f32, max_f32, min_f32, narrow_down_f32, narrow_up_f32, sqrt_f32,
 };
 use super::trig::{atan2, sin_cos};
 
@@ -63,16 +63,24 @@ impl Vec2 {
         sqrt_f32(self.length_squared())
     }
 
-    /// Returns a unit vector or [`Self::ZERO`] when length is below `1e-20`.
+    /// Returns a unit vector or [`Self::ZERO`] when length is at or below `1e-20`.
     #[inline(always)]
     pub fn normalize_or_zero(self) -> Self {
-        let len = self.length();
-        if len > 1.0e-20 {
-            let inv = 1.0 / len;
-            Self::new(self.x * inv, self.y * inv)
-        } else {
-            Self::ZERO
+        let len_sq = self.length_squared();
+        if len_sq.is_finite() && len_sq > SUBNORMAL_FLUSH_THRESHOLD {
+            return self * (1.0 / sqrt_f32(len_sq));
         }
+        let scale = max_f32(abs_f32(self.x), abs_f32(self.y));
+        if !self.is_finite() || scale == 0.0 {
+            return Self::ZERO;
+        }
+        // Divide directly: the reciprocal of a near-MAX scale can be subnormal.
+        let scaled = Self::new(self.x / scale, self.y / scale);
+        let len = scaled.length();
+        if scale <= SUBNORMAL_FLUSH_THRESHOLD / len {
+            return Self::ZERO;
+        }
+        (scaled * (1.0 / len)).flush_subnormal()
     }
 
     /// Component-wise deterministic minimum.
@@ -233,16 +241,24 @@ impl Vec3 {
         sqrt_f32(self.length_squared())
     }
 
-    /// Returns a unit vector or [`Self::ZERO`] when length is below `1e-20`.
+    /// Returns a unit vector or [`Self::ZERO`] when length is at or below `1e-20`.
     #[inline(always)]
     pub fn normalize_or_zero(self) -> Self {
-        let len = self.length();
-        if len > 1.0e-20 {
-            let inv = 1.0 / len;
-            Self::new(self.x * inv, self.y * inv, self.z * inv)
-        } else {
-            Self::ZERO
+        let len_sq = self.length_squared();
+        if len_sq.is_finite() && len_sq > SUBNORMAL_FLUSH_THRESHOLD {
+            return self * (1.0 / sqrt_f32(len_sq));
         }
+        let scale = max_f32(max_f32(abs_f32(self.x), abs_f32(self.y)), abs_f32(self.z));
+        if !self.is_finite() || scale == 0.0 {
+            return Self::ZERO;
+        }
+        // Divide directly: the reciprocal of a near-MAX scale can be subnormal.
+        let scaled = Self::new(self.x / scale, self.y / scale, self.z / scale);
+        let len = scaled.length();
+        if scale <= SUBNORMAL_FLUSH_THRESHOLD / len {
+            return Self::ZERO;
+        }
+        (scaled * (1.0 / len)).flush_subnormal()
     }
 
     /// Component-wise deterministic minimum.
@@ -626,13 +642,20 @@ impl Quat {
     /// Shortest-arc normalized linear interpolation between unit quaternions.
     #[inline]
     pub fn nlerp(self, rhs: Self, t: f32) -> Self {
-        let b = if self.dot(rhs) < 0.0 { -rhs } else { rhs };
+        let dot = self.dot(rhs);
+        let (a, b) = if dot == 0.0 {
+            (self.canonical_hemisphere(), rhs.canonical_hemisphere())
+        } else if dot < 0.0 {
+            (self, -rhs)
+        } else {
+            (self, rhs)
+        };
         let omt = 1.0 - t;
         Self {
-            x: (self.x * omt) + (b.x * t),
-            y: (self.y * omt) + (b.y * t),
-            z: (self.z * omt) + (b.z * t),
-            w: (self.w * omt) + (b.w * t),
+            x: (a.x * omt) + (b.x * t),
+            y: (a.y * omt) + (b.y * t),
+            z: (a.z * omt) + (b.z * t),
+            w: (a.w * omt) + (b.w * t),
         }
         .normalize()
     }
@@ -642,7 +665,9 @@ impl Quat {
     pub fn twist_angle(self, axis: Vec3) -> f32 {
         let q = if self.w < 0.0 { -self } else { self };
         let proj = ((q.x * axis.x) + (q.y * axis.y)) + (q.z * axis.z);
-        2.0 * atan2(proj, q.w)
+        // Both signs represent the same half-turn. Keep zero for a pure swing.
+        let twist = if q.w == 0.0 { abs_f32(proj) } else { proj };
+        2.0 * atan2(twist, q.w)
     }
 
     /// Builds a unit quaternion from a right-handed orthonormal rotation matrix [`Mat3`].
@@ -917,23 +942,46 @@ impl Mat3 {
         if scale <= 0.0 || !scale.is_finite() || !rhs.is_finite() {
             return Vec3::ZERO;
         }
-        let inv_s = 1.0 / scale;
-        let c0 = self.x_axis * inv_s;
-        let c1 = self.y_axis * inv_s;
-        let c2 = self.z_axis * inv_s;
-        let b = rhs * inv_s;
-        let c1_x_c2 = c1.cross(c2);
-        let det = c0.dot(c1_x_c2);
-        if abs_f32(det) <= 1.0e-12 || !det.is_finite() {
+        let inv_s = 1.0 / f64::from(scale);
+        let scaled =
+            |v: Vec3| DVec3::new(v.x as f64 * inv_s, v.y as f64 * inv_s, v.z as f64 * inv_s);
+        let determinant = |a: DVec3, b: DVec3, c: DVec3| {
+            let x = b.y * c.z - b.z * c.y;
+            let y = b.z * c.x - b.x * c.z;
+            let z = b.x * c.y - b.y * c.x;
+            (a.x * x + a.y * y) + a.z * z
+        };
+        let x = scaled(self.x_axis);
+        let y = scaled(self.y_axis);
+        let z = scaled(self.z_axis);
+        let det = determinant(x, y, z);
+        if abs_f64(det) <= RELATIVE_DET_TOLERANCE || !det.is_finite() {
             return Vec3::ZERO;
         }
-        let inv_det = 1.0 / det;
-        Vec3::new(
-            b.dot(c1_x_c2) * inv_det,
-            c0.dot(b.cross(c2)) * inv_det,
-            c0.dot(c1.cross(b)) * inv_det,
-        )
-        .flush_subnormal()
+        let b = scaled(rhs);
+        let [x, y, z] = narrow_matrix_result(
+            [
+                determinant(b, y, z),
+                determinant(x, b, z),
+                determinant(x, y, b),
+            ],
+            1.0 / det,
+        );
+        Vec3::new(x, y, z)
+    }
+}
+
+// Scaling in f32 can turn a zero determinant into an error of order f32::EPSILON.
+// Keep the scaled system in f64 until the entire result is ready to narrow.
+const RELATIVE_DET_TOLERANCE: f64 = 1.0e-12;
+
+#[inline]
+fn narrow_matrix_result<const N: usize>(values: [f64; N], factor: f64) -> [f32; N] {
+    let result = values.map(|v| flush_subnormal_f32((v * factor) as f32));
+    if result.iter().all(|v| v.is_finite()) {
+        result
+    } else {
+        [0.0; N]
     }
 }
 
@@ -984,21 +1032,16 @@ impl SymMat2 {
         if scale <= 0.0 || !scale.is_finite() {
             return Self::default();
         }
-        let inv_s = 1.0 / scale;
-        let xx = self.xx * inv_s;
-        let xy = self.xy * inv_s;
-        let yy = self.yy * inv_s;
+        let inv_s = 1.0 / f64::from(scale);
+        let xx = f64::from(self.xx) * inv_s;
+        let xy = f64::from(self.xy) * inv_s;
+        let yy = f64::from(self.yy) * inv_s;
         let det = (xx * yy) - (xy * xy);
-        if abs_f32(det) > 1.0e-12 && det.is_finite() {
-            let factor = inv_s / det;
-            Self {
-                xx: flush_subnormal_f32(yy * factor),
-                xy: flush_subnormal_f32(-xy * factor),
-                yy: flush_subnormal_f32(xx * factor),
-            }
-        } else {
-            Self::default()
+        if abs_f64(det) <= RELATIVE_DET_TOLERANCE || !det.is_finite() {
+            return Self::default();
         }
+        let [xx, xy, yy] = narrow_matrix_result([yy, -xy, xx], inv_s / det);
+        Self { xx, xy, yy }
     }
 }
 
@@ -1071,32 +1114,33 @@ impl SymMat3 {
         if scale <= 0.0 || !scale.is_finite() {
             return Self::ZERO;
         }
-        let inv_s = 1.0 / scale;
-        let xx = self.xx * inv_s;
-        let yy = self.yy * inv_s;
-        let zz = self.zz * inv_s;
-        let xy = self.xy * inv_s;
-        let xz = self.xz * inv_s;
-        let yz = self.yz * inv_s;
+        let inv_s = 1.0 / f64::from(scale);
+        let xx = f64::from(self.xx) * inv_s;
+        let yy = f64::from(self.yy) * inv_s;
+        let zz = f64::from(self.zz) * inv_s;
+        let xy = f64::from(self.xy) * inv_s;
+        let xz = f64::from(self.xz) * inv_s;
+        let yz = f64::from(self.yz) * inv_s;
 
         let c00 = (yy * zz) - (yz * yz);
         let c01 = (xz * yz) - (xy * zz);
         let c02 = (xy * yz) - (xz * yy);
         let det = ((xx * c00) + (xy * c01)) + (xz * c02);
-        if abs_f32(det) <= 1.0e-12 || !det.is_finite() {
+        if abs_f64(det) <= RELATIVE_DET_TOLERANCE || !det.is_finite() {
             return Self::ZERO;
         }
         let factor = inv_s / det;
         let c11 = (xx * zz) - (xz * xz);
         let c12 = (xy * xz) - (xx * yz);
         let c22 = (xx * yy) - (xy * xy);
+        let [xx, yy, zz, xy, xz, yz] = narrow_matrix_result([c00, c11, c22, c01, c02, c12], factor);
         Self {
-            xx: flush_subnormal_f32(c00 * factor),
-            yy: flush_subnormal_f32(c11 * factor),
-            zz: flush_subnormal_f32(c22 * factor),
-            xy: flush_subnormal_f32(c01 * factor),
-            xz: flush_subnormal_f32(c02 * factor),
-            yz: flush_subnormal_f32(c12 * factor),
+            xx,
+            yy,
+            zz,
+            xy,
+            xz,
+            yz,
         }
     }
 
@@ -1406,6 +1450,82 @@ mod tests {
     use super::*;
 
     #[test]
+    fn singular_before_scaling_stays_singular() {
+        let block = SymMat2 {
+            xx: 9.0,
+            xy: 3.0,
+            yy: 1.0,
+        };
+        assert_eq!(block.inverse_or_zero(), SymMat2::default());
+        let sym = SymMat3 {
+            xx: 9.0,
+            xy: 3.0,
+            yy: 1.0,
+            zz: 9.0,
+            ..SymMat3::ZERO
+        };
+        assert_eq!(sym.inverse_or_zero(), SymMat3::ZERO);
+        let m = Mat3 {
+            x_axis: Vec3::new(9.0, 3.0, 0.0),
+            y_axis: Vec3::new(3.0, 1.0, 0.0),
+            z_axis: Vec3::Z * 9.0,
+        };
+        assert_eq!(m.solve_or_zero(Vec3::X), Vec3::ZERO);
+    }
+
+    #[test]
+    fn matrix_narrowing_checks_the_whole_result() {
+        let tiny = f32::MIN_POSITIVE / 8.0;
+        assert_eq!(
+            SymMat2 {
+                xx: tiny,
+                xy: 0.0,
+                yy: tiny
+            }
+            .inverse_or_zero(),
+            SymMat2::default()
+        );
+        assert_eq!(
+            SymMat3::from_diagonal(Vec3::splat(tiny)).inverse_or_zero(),
+            SymMat3::ZERO
+        );
+        let m = Mat3 {
+            x_axis: Vec3::X * 0.5,
+            ..Mat3::IDENTITY
+        };
+        assert_eq!(m.solve_or_zero(Vec3::new(f32::MAX, 1.0, 0.0)), Vec3::ZERO);
+    }
+
+    #[test]
+    fn normalization_rescales_extreme_finite_vectors() {
+        for x in [1.0e20, f32::MAX, 1.0e-15, 1.1e-20] {
+            assert_eq!(Vec2::new(x, 0.0).normalize_or_zero(), Vec2::X);
+            assert_eq!(Vec3::new(x, 0.0, 0.0).normalize_or_zero(), Vec3::X);
+            assert!(abs_f32(Vec2::splat(x).normalize_or_zero().length() - 1.0) < 1.0e-6);
+            assert!(abs_f32(Vec3::splat(x).normalize_or_zero().length() - 1.0) < 1.0e-6);
+        }
+        for x in [0.0, 1.0e-30, f32::NAN, f32::INFINITY] {
+            assert_eq!(Vec2::new(x, 0.0).normalize_or_zero(), Vec2::ZERO);
+            assert_eq!(Vec3::new(x, 0.0, 0.0).normalize_or_zero(), Vec3::ZERO);
+        }
+    }
+
+    #[test]
+    fn half_turns_choose_the_same_twist_and_interpolation_arc() {
+        let q = Quat::from_xyzw(1.0, 0.0, 0.0, 0.0);
+        for axis in [Vec3::X, -Vec3::X] {
+            assert_eq!(q.twist_angle(axis), core::f32::consts::PI);
+            assert_eq!((-q).twist_angle(axis), core::f32::consts::PI);
+        }
+        assert_eq!(q.twist_angle(Vec3::Y).to_bits(), 0);
+        for t in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            let expected = Quat::IDENTITY.nlerp(q, t);
+            assert_eq!(Quat::IDENTITY.nlerp(-q, t), expected);
+            assert_eq!((-Quat::IDENTITY).nlerp(q, t), expected);
+        }
+    }
+
+    #[test]
     fn quat_rotation_and_hemisphere_canonicalization_work() {
         let q = Quat::from_axis_angle(Vec3::Z, core::f32::consts::FRAC_PI_2);
         let v = q.rotate(Vec3::X);
@@ -1448,8 +1568,14 @@ mod tests {
         assert!((roundtrip - v).length() < 1.0e-4);
 
         // Pre-scaled inversion works across 1 cm cubes (`1e-8`) and heavy ships (`2e-7` & `1e15`).
-        for &scale in &[1.667e-8_f32, 2.0e-7_f32, 1.0e15_f32] {
+        for &scale in &[1.0e-8, 1.667e-8_f32, 2.0e-7_f32, 1.0e15_f32] {
             let m = SymMat3::from_diagonal(Vec3::splat(scale));
+            let general = Mat3 {
+                x_axis: Vec3::X * scale,
+                y_axis: Vec3::Y * scale,
+                z_axis: Vec3::Z * scale,
+            };
+            assert_eq!(general.solve_or_zero(Vec3::splat(scale)), Vec3::splat(1.0));
             let inv = m.inverse_or_zero();
             assert!(
                 abs_f32(inv.xx * scale - 1.0) < 1.0e-5,

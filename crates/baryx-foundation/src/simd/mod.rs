@@ -24,6 +24,7 @@ pub use wasm::Wasm128Token;
 #[cfg(target_arch = "x86_64")]
 pub use x86::{Avx2Token, Sse2Token};
 
+use crate::error::PhysicsError;
 use core::fmt::Debug;
 
 /// Maximum SIMD lane width supported across all targets (`Avx2` = 8 lanes).
@@ -186,9 +187,10 @@ mod sealed {
 
 /// Sealed deterministic wide-SIMD capability token trait (ADR-0001, ADR-0002).
 ///
-/// Every method guarantees bit-identical lane results across `Scalar4`, `Sse2`, `Avx2`, `Neon`,
-/// and `Wasm128`: zero FMA, exact IEEE `div`/`sqrt`, canonical `min`/`max`/`abs`/`neg`, and
-/// width-invariant index/rounding primitives.
+/// On each operation's valid finite domain (including non-negative inputs for
+/// [Self::sqrt]), lanes are bit-identical across Scalar4, Sse2, Avx2, Neon and Wasm128.
+/// Arithmetic never fuses multiply and add. NaN payloads outside the valid domain
+/// are unspecified unless an operation explicitly canonicalizes them.
 pub trait Simd: sealed::Sealed + Copy + Clone + Send + Sync + Debug + 'static {
     /// Lane count (`4` or `8`).
     const LANES: usize;
@@ -205,9 +207,30 @@ pub trait Simd: sealed::Sealed + Copy + Clone + Send + Sync + Debug + 'static {
     /// Broadcasts a single `f32` across all lanes.
     fn splat_f32(self, value: f32) -> Self::F32s;
     /// Loads `Self::LANES` `f32` values from `slice[..Self::LANES]`.
+    /// Panics on short slices. See [Self::try_load_f32s] for checked access.
     fn load_f32s(self, slice: &[f32]) -> Self::F32s;
     /// Stores `Self::LANES` `f32` values into `slice[..Self::LANES]`.
+    /// Panics on short slices. See [Self::try_store_f32s] for checked access.
     fn store_f32s(self, v: Self::F32s, slice: &mut [f32]);
+
+    /// Loads the first vector or returns [PhysicsError::CapacityExceeded] for a short slice.
+    #[inline(always)]
+    fn try_load_f32s(&self, src: &[f32]) -> Result<Self::F32s, PhysicsError> {
+        if src.len() < Self::LANES {
+            return Err(PhysicsError::CapacityExceeded);
+        }
+        Ok(self.load_f32s(src))
+    }
+
+    /// Stores the first vector, leaving a short slice untouched on [PhysicsError::CapacityExceeded].
+    #[inline(always)]
+    fn try_store_f32s(&self, v: Self::F32s, dst: &mut [f32]) -> Result<(), PhysicsError> {
+        if dst.len() < Self::LANES {
+            return Err(PhysicsError::CapacityExceeded);
+        }
+        self.store_f32s(v, dst);
+        Ok(())
+    }
 
     /// Broadcasts a single `u32` across all lanes.
     fn splat_u32(self, value: u32) -> Self::U32s;
@@ -229,7 +252,8 @@ pub trait Simd: sealed::Sealed + Copy + Clone + Send + Sync + Debug + 'static {
     fn mul(self, a: Self::F32s, b: Self::F32s) -> Self::F32s;
     /// IEEE-754 exact lane-wise `a / b` (never approximate `rcp`).
     fn div(self, a: Self::F32s, b: Self::F32s) -> Self::F32s;
-    /// IEEE-754 exact lane-wise `sqrt(a)` (never approximate `rsqrt`).
+    /// Bit-exact IEEE square root for finite a >= 0, preserving both signed zeros.
+    /// Positive infinity is unchanged. Negative values and NaNs yield canonical [f32::NAN].
     fn sqrt(self, a: Self::F32s) -> Self::F32s;
 
     /// Strictly non-fused `(a * b) + c` (two IEEE roundings; hardware FMA is forbidden).
@@ -336,6 +360,17 @@ pub trait Simd: sealed::Sealed + Copy + Clone + Send + Sync + Debug + 'static {
             self.sub_u32(self.f32_to_bits(shifted), self.splat_u32(RNE_MAGIC_BITS));
         (rounded_f32, rounded_i32_bits)
     }
+}
+
+#[cfg(any(
+    target_arch = "x86_64",
+    target_arch = "aarch64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
+// Hardware sqrt instructions disagree on the sign and payload of invalid results.
+#[inline(always)]
+fn canonical_sqrt<S: Simd>(s: S, a: S::F32s, result: S::F32s) -> S::F32s {
+    s.select(s.cmp_ge(a, s.splat_f32(0.0)), result, s.splat_f32(f32::NAN))
 }
 
 /// Fixed 4-wide SIMD operations (`Bvh4` ray/AABB traversal and 4×4 AoS↔SoA transposes).
