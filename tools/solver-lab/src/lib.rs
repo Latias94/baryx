@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod articulation;
 pub mod body;
 pub mod contact;
 #[cfg(test)]
