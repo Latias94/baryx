@@ -216,9 +216,13 @@ impl DeterminismLog {
         self.entries.clear();
     }
 
-    /// Finds the earliest stage where `self` (expected) and `other` (actual) diverge.
+    /// Finds the earliest stage where `self` (expected) and `other` (actual) diverge,
+    /// including length mismatches when one log is truncated.
     pub fn first_divergence(&self, other: &Self) -> Option<DivergencePoint> {
-        for (idx, (&a, &b)) in self.entries.iter().zip(other.entries.iter()).enumerate() {
+        let shared = self.entries.len().min(other.entries.len());
+        for idx in 0..shared {
+            let a = self.entries[idx];
+            let b = other.entries[idx];
             if a != b {
                 return Some(DivergencePoint {
                     entry_index: idx,
@@ -226,6 +230,20 @@ impl DeterminismLog {
                     actual: b,
                 });
             }
+        }
+        if self.entries.len() != other.entries.len() {
+            let sentinel = StageDigest {
+                step_index: u64::MAX,
+                stage: DeterminismStage::PostSleepAndEvents,
+                digest: [0u8; 32],
+            };
+            let expected = self.entries.get(shared).copied().unwrap_or(sentinel);
+            let actual = other.entries.get(shared).copied().unwrap_or(sentinel);
+            return Some(DivergencePoint {
+                entry_index: shared,
+                expected,
+                actual,
+            });
         }
         None
     }

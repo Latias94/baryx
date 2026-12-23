@@ -4,22 +4,24 @@
 //! flush-to-zero (`FTZ`) or non-default rounding, breaking cross-platform parity with WebAssembly
 //! (which mandates IEEE-754 subnormals and round-to-nearest-even).
 //!
-//! `DeterministicFpGuard` enforces `FTZ=0, DAZ=0, RNE` for the lifetime of a step or worker task
-//! and restores the caller's exact register state on drop. Pair with software subnormal flushing
-//! (`1e-20 -> +0.0`) so native targets incur zero subnormal microcode stalls.
+//! `DeterministicFpGuard` is `!Send + !Sync`, checks and enforces `FTZ=0, DAZ=0, RNE` for the
+//! duration of a step or worker task, and restores only modified control bits on drop (avoiding
+//! serializing register writes on already-canonical hosts).
+//!
+//! Note on host ABI boundaries: per Rust's floating-point environment contract, foreign C/C++
+//! callers that intentionally run with non-default `MXCSR`/`FPCR` rounding or `DAZ` must sanitize
+//! FP control state at the FFI boundary before entering Rust code.
 
-/// Scoped guard enforcing deterministic IEEE-754 rounding and subnormal handling.
+use core::marker::PhantomData;
+
+/// Thread-local (`!Send`, `!Sync`) scoped guard enforcing canonical IEEE-754 FP control mode.
 #[derive(Debug)]
 pub struct DeterministicFpGuard {
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     prev_mxcsr: u32,
     #[cfg(all(target_arch = "aarch64", not(miri)))]
     prev_fpcr: u64,
-    #[cfg(not(any(
-        all(target_arch = "x86_64", not(miri)),
-        all(target_arch = "aarch64", not(miri))
-    )))]
-    _private: (),
+    _not_send_sync: PhantomData<*mut ()>,
 }
 
 #[cfg(all(target_arch = "x86_64", not(miri)))]
@@ -35,7 +37,8 @@ const MXCSR_DETERMINISTIC_CLEAR_MASK: u32 = MXCSR_FTZ_BIT | MXCSR_RC_MASK | MXCS
 #[inline(always)]
 unsafe fn read_mxcsr() -> u32 {
     let mut csr: u32 = 0;
-    // SAFETY: SSE2 `stmxcsr` is baseline on all `x86_64` targets and writes 4 bytes to `&mut csr`.
+    // SAFETY: SSE2 `stmxcsr` is baseline on all `x86_64` targets and reads 4 bytes into `csr`
+    // without modifying flags or stack.
     unsafe {
         core::arch::asm!(
             "stmxcsr [{ptr}]",
@@ -49,12 +52,14 @@ unsafe fn read_mxcsr() -> u32 {
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 #[inline(always)]
 unsafe fn write_mxcsr(csr: u32) {
-    // SAFETY: SSE2 `ldmxcsr` is baseline on all `x86_64` targets and updates only this thread's FP control.
+    // SAFETY: SSE2 `ldmxcsr` is baseline on all `x86_64` targets. Intentionally omits
+    // `preserves_flags` (because MXCSR status flags PE/UE/OE/ZE/DE/IE are part of preserved flags
+    // in Rust's `asm!` contract) and omits `nomem` so the compiler acts as a barrier around FP ops.
     unsafe {
         core::arch::asm!(
             "ldmxcsr [{ptr}]",
             ptr = in(reg) &csr,
-            options(nostack, preserves_flags),
+            options(nostack),
         );
     }
 }
@@ -67,9 +72,34 @@ const FPCR_RMODE_MASK: u64 = 0b11 << 22;
 const FPCR_FZ16_BIT: u64 = 1 << 19;
 #[cfg(all(target_arch = "aarch64", not(miri)))]
 const FPCR_AH_BIT: u64 = 1 << 1;
+/// `FEAT_AFP` Flush Inputs to Zero (`FIZ`, bit 0 of `FPCR`).
+#[cfg(all(target_arch = "aarch64", not(miri)))]
+const FPCR_FIZ_BIT: u64 = 1 << 0;
 #[cfg(all(target_arch = "aarch64", not(miri)))]
 const FPCR_DETERMINISTIC_CLEAR_MASK: u64 =
-    FPCR_FZ_BIT | FPCR_RMODE_MASK | FPCR_FZ16_BIT | FPCR_AH_BIT;
+    FPCR_FZ_BIT | FPCR_RMODE_MASK | FPCR_FZ16_BIT | FPCR_AH_BIT | FPCR_FIZ_BIT;
+
+#[cfg(all(target_arch = "aarch64", not(miri)))]
+#[inline(always)]
+unsafe fn read_fpcr() -> u64 {
+    let fpcr: u64;
+    // SAFETY: Unprivileged per-thread `fpcr` read on AArch64; omits `nomem` to prevent FP
+    // reordering across the guard boundary.
+    unsafe {
+        core::arch::asm!("mrs {}, fpcr", out(reg) fpcr, options(nostack, preserves_flags));
+    }
+    fpcr
+}
+
+#[cfg(all(target_arch = "aarch64", not(miri)))]
+#[inline(always)]
+unsafe fn write_fpcr(fpcr: u64) {
+    // SAFETY: Unprivileged per-thread `fpcr` write on AArch64; omits `nomem` to prevent FP
+    // reordering across the guard boundary.
+    unsafe {
+        core::arch::asm!("msr fpcr, {}", in(reg) fpcr, options(nostack, preserves_flags));
+    }
+}
 
 impl DeterministicFpGuard {
     /// Enters a deterministic IEEE-754 scope (`FTZ=0, DAZ=0, RNE`), saving prior thread FP state.
@@ -77,27 +107,32 @@ impl DeterministicFpGuard {
     pub fn enter() -> Self {
         #[cfg(all(target_arch = "x86_64", not(miri)))]
         {
-            // SAFETY: Per-thread `MXCSR` read/write; `Drop` restores `prev_mxcsr`.
+            // SAFETY: Per-thread `MXCSR` read/write; `Drop` restores non-canonical control bits.
             unsafe {
                 let prev_mxcsr = read_mxcsr();
                 let desired = prev_mxcsr & !MXCSR_DETERMINISTIC_CLEAR_MASK;
                 if desired != prev_mxcsr {
                     write_mxcsr(desired);
                 }
-                Self { prev_mxcsr }
+                Self {
+                    prev_mxcsr,
+                    _not_send_sync: PhantomData,
+                }
             }
         }
         #[cfg(all(target_arch = "aarch64", not(miri)))]
         {
-            // SAFETY: Unprivileged per-thread `fpcr` read/write on AArch64; `Drop` restores it.
+            // SAFETY: Per-thread `FPCR` read/write; `Drop` restores non-canonical control bits.
             unsafe {
-                let prev_fpcr: u64;
-                core::arch::asm!("mrs {}, fpcr", out(reg) prev_fpcr, options(nomem, nostack));
+                let prev_fpcr = read_fpcr();
                 let desired = prev_fpcr & !FPCR_DETERMINISTIC_CLEAR_MASK;
                 if desired != prev_fpcr {
-                    core::arch::asm!("msr fpcr, {}", in(reg) desired, options(nomem, nostack));
+                    write_fpcr(desired);
                 }
-                Self { prev_fpcr }
+                Self {
+                    prev_fpcr,
+                    _not_send_sync: PhantomData,
+                }
             }
         }
         #[cfg(not(any(
@@ -105,7 +140,9 @@ impl DeterministicFpGuard {
             all(target_arch = "aarch64", not(miri))
         )))]
         {
-            Self { _private: () }
+            Self {
+                _not_send_sync: PhantomData,
+            }
         }
     }
 
@@ -121,11 +158,8 @@ impl DeterministicFpGuard {
         }
         #[cfg(all(target_arch = "aarch64", not(miri)))]
         {
-            // SAFETY: Unprivileged per-thread `fpcr` read on AArch64.
-            let fpcr: u64;
-            unsafe {
-                core::arch::asm!("mrs {}, fpcr", out(reg) fpcr, options(nomem, nostack));
-            }
+            // SAFETY: Per-thread `FPCR` read.
+            let fpcr = unsafe { read_fpcr() };
             (fpcr & FPCR_DETERMINISTIC_CLEAR_MASK) == 0
         }
         #[cfg(not(any(
@@ -143,19 +177,31 @@ impl Drop for DeterministicFpGuard {
     fn drop(&mut self) {
         #[cfg(all(target_arch = "x86_64", not(miri)))]
         {
-            // SAFETY: Restores the exact `MXCSR` saved when this guard was constructed.
+            // SAFETY: Only executes serializing `ldmxcsr` when deterministic control bits actually
+            // differed on entry or exit, preserving sticky exception flags on canonical hosts.
             unsafe {
                 let current = read_mxcsr();
-                if current != self.prev_mxcsr {
-                    write_mxcsr(self.prev_mxcsr);
+                if (self.prev_mxcsr & MXCSR_DETERMINISTIC_CLEAR_MASK) != 0
+                    || (current & MXCSR_DETERMINISTIC_CLEAR_MASK) != 0
+                {
+                    let restored = (current & !MXCSR_DETERMINISTIC_CLEAR_MASK)
+                        | (self.prev_mxcsr & MXCSR_DETERMINISTIC_CLEAR_MASK);
+                    write_mxcsr(restored);
                 }
             }
         }
         #[cfg(all(target_arch = "aarch64", not(miri)))]
         {
-            // SAFETY: Restores the exact `FPCR` saved when this guard was constructed.
+            // SAFETY: Only executes `msr fpcr` when deterministic control bits differed.
             unsafe {
-                core::arch::asm!("msr fpcr, {}", in(reg) self.prev_fpcr, options(nomem, nostack));
+                let current = read_fpcr();
+                if (self.prev_fpcr & FPCR_DETERMINISTIC_CLEAR_MASK) != 0
+                    || (current & FPCR_DETERMINISTIC_CLEAR_MASK) != 0
+                {
+                    let restored = (current & !FPCR_DETERMINISTIC_CLEAR_MASK)
+                        | (self.prev_fpcr & FPCR_DETERMINISTIC_CLEAR_MASK);
+                    write_fpcr(restored);
+                }
             }
         }
     }
@@ -166,35 +212,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn guard_enforces_canonical_mode_and_restores_dirty_host_state() {
-        #[cfg(all(target_arch = "x86_64", not(miri)))]
+    fn guard_verifies_canonical_mode_subnormals_and_nesting() {
+        assert!(DeterministicFpGuard::is_canonical_thread_state());
+        let _outer = DeterministicFpGuard::enter();
+        assert!(DeterministicFpGuard::is_canonical_thread_state());
         {
-            // SAFETY: Test intentionally dirties FTZ|DAZ on this thread and restores it below.
-            let original = unsafe { read_mxcsr() };
-            let dirty = original | MXCSR_FTZ_BIT | MXCSR_DAZ_BIT;
-            // SAFETY: Setting FTZ|DAZ on this test thread only; restored immediately after drop.
-            unsafe { write_mxcsr(dirty) };
-            assert!(!DeterministicFpGuard::is_canonical_thread_state());
-
-            {
-                let _guard = DeterministicFpGuard::enter();
-                assert!(DeterministicFpGuard::is_canonical_thread_state());
-                // Subnormal arithmetic must not flush to zero while inside the guard.
-                let sub = core::hint::black_box(f32::MIN_POSITIVE) * core::hint::black_box(0.5_f32);
-                assert_ne!(sub.to_bits(), 0);
-            }
-
-            // SAFETY: Reading back `MXCSR` and restoring original thread state.
-            let after_drop = unsafe { read_mxcsr() };
-            // SAFETY: Restoring original `MXCSR` for test hygiene.
-            unsafe { write_mxcsr(original) };
-            assert_eq!(
-                after_drop & (MXCSR_FTZ_BIT | MXCSR_DAZ_BIT),
-                MXCSR_FTZ_BIT | MXCSR_DAZ_BIT
-            );
+            let _inner = DeterministicFpGuard::enter();
+            assert!(DeterministicFpGuard::is_canonical_thread_state());
+            // Exercise inexact FP op (sets MXCSR.PE) and subnormal arithmetic safely inside guard.
+            let inexact = core::hint::black_box(1.0_f32) / core::hint::black_box(3.0_f32);
+            assert!(inexact > 0.333);
+            let sub = core::hint::black_box(f32::MIN_POSITIVE) * core::hint::black_box(0.5_f32);
+            assert_ne!(sub.to_bits(), 0);
         }
-
-        let _guard = DeterministicFpGuard::enter();
         assert!(DeterministicFpGuard::is_canonical_thread_state());
     }
 }

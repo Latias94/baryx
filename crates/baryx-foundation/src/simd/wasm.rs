@@ -224,11 +224,13 @@ impl Simd for Wasm128Token {
 
     #[inline(always)]
     fn shl_u32<const N: i32>(self, a: Self::U32s) -> Self::U32s {
+        const { assert!(N >= 0 && N < 32, "shl_u32 shift amount must be in 0..32") };
         u32x4_shl(a, N as u32)
     }
 
     #[inline(always)]
     fn shr_u32<const N: i32>(self, a: Self::U32s) -> Self::U32s {
+        const { assert!(N >= 0 && N < 32, "shr_u32 shift amount must be in 0..32") };
         u32x4_shr(a, N as u32)
     }
 
@@ -239,12 +241,12 @@ impl Simd for Wasm128Token {
 
     #[inline(always)]
     fn embed_index(self, positive_val: Self::F32s, base_index: u32) -> Self::F32s {
-        let cleared = v128_and(positive_val, u32x4_splat(!0x7F));
+        let cleared = v128_and(positive_val, u32x4_splat(!0x8000_007F));
         let lanes = u32x4(
             base_index & 0x7F,
-            (base_index + 1) & 0x7F,
-            (base_index + 2) & 0x7F,
-            (base_index + 3) & 0x7F,
+            base_index.wrapping_add(1) & 0x7F,
+            base_index.wrapping_add(2) & 0x7F,
+            base_index.wrapping_add(3) & 0x7F,
         );
         v128_or(cleared, lanes)
     }

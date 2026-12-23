@@ -7,8 +7,15 @@
 #![no_std]
 
 extern crate alloc;
+#[cfg(feature = "std")]
+extern crate std;
 
 pub mod dim;
 pub mod disjoint;
+pub mod events;
 pub mod extension;
+pub mod graph;
+pub mod island;
+pub mod rollback;
 pub mod scheduler;
+pub mod solver_sets;

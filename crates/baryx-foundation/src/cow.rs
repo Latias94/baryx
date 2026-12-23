@@ -109,9 +109,18 @@ impl<T: Copy + Default, const PAGE_SIZE: usize> PagedCowVec<T, PAGE_SIZE> {
         }
     }
 
-    /// Restores from `snapshot`, skipping all work if `self.epoch == snapshot.epoch` and lengths match.
+    /// Restores from `snapshot`, skipping page-list copy only when every page `Arc` pointer and
+    /// logical length are already identical (immune to same-epoch diverged rollback branches).
     pub fn restore_from(&mut self, snapshot: &Self) {
-        if self.epoch == snapshot.epoch && self.len == snapshot.len {
+        if self.len == snapshot.len
+            && self.pages.len() == snapshot.pages.len()
+            && self
+                .pages
+                .iter()
+                .zip(snapshot.pages.iter())
+                .all(|(a, b)| Arc::ptr_eq(a, b))
+        {
+            self.epoch = snapshot.epoch;
             return;
         }
         self.pages.clear();
@@ -159,5 +168,14 @@ mod tests {
         assert!(live.shares_page_with(&snap, 1));
         assert_eq!(live.get(5), Some(&50));
         assert_eq!(live.epoch(), snap.epoch());
+
+        // Regression guard: diverged rollback branches with equal epoch & len must not collide.
+        let mut branch_a = snap.clone();
+        let mut branch_b = snap.clone();
+        *branch_a.get_mut(0).unwrap() = 111;
+        *branch_b.get_mut(0).unwrap() = 222;
+        assert_eq!(branch_a.epoch(), branch_b.epoch());
+        branch_a.restore_from(&branch_b);
+        assert_eq!(branch_a.get(0), Some(&222));
     }
 }

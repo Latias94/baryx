@@ -8,5 +8,5 @@ pub use node::{
     ALL_FILTERS_OPEN_BIT, Bvh4Node2d, Bvh4Node3d, CHILD_INDEX_MASK, CollisionFilter, EMPTY_SLOT,
     IS_LEAF_BIT, MOVED_BIT,
 };
-pub use tree2d::{Bvh4Leaf2d, Bvh4Tree2d, Ray2d, RayHit2d, StaticChunkBvh4_2d};
-pub use tree3d::{Bvh4Leaf3d, Bvh4Tree3d, Ray3d, RayHit3d, StaticChunkBvh4_3d};
+pub use tree2d::{Bvh4BuildScratch2d, Bvh4Leaf2d, Bvh4Tree2d, Ray2d, RayHit2d, StaticChunkBvh4_2d};
+pub use tree3d::{Bvh4BuildScratch3d, Bvh4Leaf3d, Bvh4Tree3d, Ray3d, RayHit3d, StaticChunkBvh4_3d};

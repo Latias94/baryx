@@ -138,8 +138,11 @@ impl Simd for NeonToken {
 
     #[inline(always)]
     fn max_zero(self, a: Self::F32s) -> Self::F32s {
-        // SAFETY: NEON `vmaxq_f32(a, +0.0)` returns `+0.0` on `±0.0` in 1 instruction.
-        unsafe { vmaxq_f32(a, vdupq_n_f32(0.0)) }
+        // SAFETY: Uses `vcgtq + vbslq` to match exact `(a > +0.0) ? a : +0.0` on `-0.0` and NaN.
+        unsafe {
+            let zero = vdupq_n_f32(0.0);
+            vbslq_f32(vcgtq_f32(a, zero), a, zero)
+        }
     }
 
     #[inline(always)]
@@ -255,13 +258,15 @@ impl Simd for NeonToken {
 
     #[inline(always)]
     fn shl_u32<const N: i32>(self, a: Self::U32s) -> Self::U32s {
-        // SAFETY: NEON variable shift by splatted positive constant `N`.
+        const { assert!(N >= 0 && N < 32, "shl_u32 shift amount must be in 0..32") };
+        // SAFETY: NEON variable shift by validated constant `N` in `0..32`.
         unsafe { vshlq_u32(a, vdupq_n_s32(N)) }
     }
 
     #[inline(always)]
     fn shr_u32<const N: i32>(self, a: Self::U32s) -> Self::U32s {
-        // SAFETY: NEON variable shift by splatted negative constant `-N`.
+        const { assert!(N >= 0 && N < 32, "shr_u32 shift amount must be in 0..32") };
+        // SAFETY: NEON variable shift by validated negative constant `-N`.
         unsafe { vshlq_u32(a, vdupq_n_s32(-N)) }
     }
 
@@ -273,16 +278,16 @@ impl Simd for NeonToken {
 
     #[inline(always)]
     fn embed_index(self, positive_val: Self::F32s, base_index: u32) -> Self::F32s {
-        // SAFETY: NEON is baseline on all `aarch64` targets.
+        // SAFETY: NEON is baseline; clears sign bit (`-0.0`) and low 7 mantissa bits.
         unsafe {
             let bits = vreinterpretq_u32_f32(positive_val);
-            let cleared = vandq_u32(bits, vdupq_n_u32(!0x7F));
+            let cleared = vandq_u32(bits, vdupq_n_u32(!0x8000_007F));
             let lanes = vld1q_u32(
                 [
                     base_index & 0x7F,
-                    (base_index + 1) & 0x7F,
-                    (base_index + 2) & 0x7F,
-                    (base_index + 3) & 0x7F,
+                    base_index.wrapping_add(1) & 0x7F,
+                    base_index.wrapping_add(2) & 0x7F,
+                    base_index.wrapping_add(3) & 0x7F,
                 ]
                 .as_ptr(),
             );

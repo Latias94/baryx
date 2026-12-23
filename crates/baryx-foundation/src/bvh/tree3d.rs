@@ -7,10 +7,12 @@ use alloc::vec::Vec;
 use super::node::{
     ALL_FILTERS_OPEN_BIT, Bvh4Node3d, CHILD_INDEX_MASK, CollisionFilter, EMPTY_SLOT, IS_LEAF_BIT,
 };
-use crate::math::{Aabb3, DVec3, Vec3, abs_f32, max_f32, min_f32};
+use crate::math::{Aabb3, DVec3, Vec3, abs_f32, canonicalize_zero_f32, max_f32, min_f32};
 use crate::simd::{Simd4, Simd4Dispatch, SimdMode, dispatch_simd4};
 
 const SAH_BINS: usize = 8;
+const MAX_SAH_DEPTH: usize = 12;
+const TRAVERSAL_STACK_CAP: usize = 128;
 
 /// Input leaf descriptor for building a [`Bvh4Tree3d`].
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -47,6 +49,14 @@ pub struct RayHit3d {
     pub tie_key: u64,
 }
 
+/// Reusable scratch buffers allowing zero-allocation steady-state 3D `Bvh4` rebuilds.
+#[derive(Clone, Debug, Default)]
+pub struct Bvh4BuildScratch3d {
+    indices: Vec<u32>,
+    left_buf: Vec<u32>,
+    right_buf: Vec<u32>,
+}
+
 /// Compact immutable/DFS-ordered 3D 4-wide `Bvh4` tree.
 #[derive(Clone, Debug, Default)]
 pub struct Bvh4Tree3d {
@@ -60,35 +70,61 @@ pub struct Bvh4Tree3d {
 
 impl Bvh4Tree3d {
     /// Builds a DFS-ordered 3D `Bvh4` tree using an 8-bin SAH splitter.
-    pub fn build_sah(mut leaves: Vec<Bvh4Leaf3d>) -> Self {
-        if leaves.is_empty() {
-            return Self::default();
+    pub fn build_sah(leaves: Vec<Bvh4Leaf3d>) -> Self {
+        let mut tree = Self::default();
+        let mut scratch = Bvh4BuildScratch3d::default();
+        tree.rebuild_sah_with_scratch(&leaves, &mut scratch);
+        tree
+    }
+
+    /// Rebuilds this tree in-place using reusable `scratch`, performing zero steady-state
+    /// heap allocations once capacities are warmed.
+    pub fn rebuild_sah_with_scratch(
+        &mut self,
+        input_leaves: &[Bvh4Leaf3d],
+        scratch: &mut Bvh4BuildScratch3d,
+    ) {
+        self.nodes.clear();
+        self.node_filters.clear();
+        self.leaves.clear();
+        if input_leaves.is_empty() {
+            self.root_bounds = Aabb3::EMPTY;
+            self.root_filter = CollisionFilter::NONE;
+            return;
         }
-
-        let mut nodes = Vec::with_capacity(leaves.len().div_ceil(3).max(1));
-        let mut node_filters = Vec::with_capacity(nodes.capacity());
-
-        let mut indices: Vec<u32> = (0..leaves.len() as u32).collect();
-        let (root_bounds, root_filter) =
-            build_recursive_3d(&leaves, &mut indices, &mut nodes, &mut node_filters);
-
-        // Reorder `leaves` to match DFS leaf indices so leaf fetches stay cache-local.
-        let mut ordered = Vec::with_capacity(leaves.len());
-        for &idx in &indices {
-            ordered.push(leaves[idx as usize]);
+        assert!(
+            input_leaves.len() <= (CHILD_INDEX_MASK as usize) / 2,
+            "Bvh4Tree3d leaf count exceeds 29-bit index space"
+        );
+        let est_nodes = input_leaves.len().div_ceil(3).max(1);
+        if self.nodes.capacity() < est_nodes {
+            self.nodes.reserve(est_nodes - self.nodes.len());
         }
-        leaves = ordered;
-
-        // Remap leaf slot references from original slice offset to DFS-ordered slot directly
-        // (builder already emitted leaf slots as `range_start + local_offset` into `indices`, so
-        // `ordered[slot]` matches directly!).
-        Self {
-            nodes,
-            node_filters,
-            leaves,
-            root_bounds,
-            root_filter,
+        if self.node_filters.capacity() < est_nodes {
+            self.node_filters
+                .reserve(est_nodes - self.node_filters.len());
         }
+        scratch.indices.clear();
+        scratch.indices.reserve(input_leaves.len());
+        for i in 0..input_leaves.len() {
+            scratch.indices.push(i as u32);
+        }
+        let ((root_bounds, root_filter), _) = build_node_3d(
+            input_leaves,
+            &mut scratch.indices,
+            0,
+            0,
+            &mut self.nodes,
+            &mut self.node_filters,
+            &mut scratch.left_buf,
+            &mut scratch.right_buf,
+        );
+        self.leaves.reserve(input_leaves.len());
+        for &idx in &scratch.indices {
+            self.leaves.push(input_leaves[idx as usize]);
+        }
+        self.root_bounds = root_bounds;
+        self.root_filter = root_filter;
     }
 
     /// Number of stored leaves.
@@ -127,15 +163,19 @@ impl Bvh4Tree3d {
         &self.nodes
     }
 
-    /// 4-wide SIMD AABB overlap query with internal-node bilateral 32-bit filter pruning.
-    pub fn query_aabb(
+    /// 4-wide SIMD AABB overlap query invoking `visit` for each matching `leaf_id` with zero alloc.
+    pub fn query_aabb_with<F>(
         &self,
         aabb: Aabb3,
         filter: CollisionFilter,
         mode: SimdMode,
-        out: &mut Vec<u32>,
-    ) {
+        mut visit: F,
+    ) where
+        F: FnMut(u32),
+    {
         if self.nodes.is_empty()
+            || !aabb.min.is_finite()
+            || !aabb.max.is_finite()
             || !self.root_filter.matches(filter)
             || !self.root_bounds.intersects(aabb)
         {
@@ -147,9 +187,20 @@ impl Bvh4Tree3d {
                 tree: self,
                 aabb,
                 filter,
-                out,
+                visit: &mut visit,
             },
         );
+    }
+
+    /// 4-wide SIMD AABB overlap query with internal-node bilateral 32-bit filter pruning.
+    pub fn query_aabb(
+        &self,
+        aabb: Aabb3,
+        filter: CollisionFilter,
+        mode: SimdMode,
+        out: &mut Vec<u32>,
+    ) {
+        self.query_aabb_with(aabb, filter, mode, |id| out.push(id));
     }
 
     /// 4-wide SIMD raycast against leaf AABBs with internal-node bilateral pruning and
@@ -167,7 +218,13 @@ impl Bvh4Tree3d {
     where
         F: FnMut(&Bvh4Leaf3d, f32, f32) -> Option<f32>,
     {
-        if self.nodes.is_empty() || ray.max_t < 0.0 || !self.root_filter.matches(filter) {
+        if self.nodes.is_empty()
+            || !ray.origin.is_finite()
+            || !ray.dir.is_finite()
+            || !ray.max_t.is_finite()
+            || ray.max_t < 0.0
+            || !self.root_filter.matches(filter)
+        {
             return None;
         }
         dispatch_simd4(
@@ -400,7 +457,7 @@ impl Bvh4Tree3d {
         swapped: bool,
         out: &mut Vec<(u32, u32)>,
     ) {
-        let mut stack = [0usize; 64];
+        let mut stack = [0usize; TRAVERSAL_STACK_CAP];
         let mut sp = 1usize;
         stack[0] = node_idx;
         let leaf_id = self.leaves[leaf_slot].leaf_id;
@@ -491,14 +548,14 @@ impl StaticChunkBvh4_3d {
     }
 }
 
-struct AabbQuery3d<'a> {
+struct AabbQuery3d<'a, F> {
     tree: &'a Bvh4Tree3d,
     aabb: Aabb3,
     filter: CollisionFilter,
-    out: &'a mut Vec<u32>,
+    visit: &'a mut F,
 }
 
-impl Simd4Dispatch for AabbQuery3d<'_> {
+impl<F: FnMut(u32)> Simd4Dispatch for AabbQuery3d<'_, F> {
     type Output = ();
 
     #[inline(always)]
@@ -513,7 +570,7 @@ impl Simd4Dispatch for AabbQuery3d<'_> {
         let q_memberships = s.splat_u32(self.filter.memberships);
         let zero_u = s.splat_u32(0);
 
-        let mut stack = [0usize; 128];
+        let mut stack = [0usize; TRAVERSAL_STACK_CAP];
         let mut sp = 1usize;
         stack[0] = 0;
 
@@ -554,8 +611,7 @@ impl Simd4Dispatch for AabbQuery3d<'_> {
                     }
                 }
                 if (cid & IS_LEAF_BIT) != 0 {
-                    self.out
-                        .push(self.tree.leaves[(cid & CHILD_INDEX_MASK) as usize].leaf_id);
+                    (self.visit)(self.tree.leaves[(cid & CHILD_INDEX_MASK) as usize].leaf_id);
                 } else {
                     debug_assert!(sp < stack.len(), "BVH4 stack overflow");
                     stack[sp] = (cid & CHILD_INDEX_MASK) as usize;
@@ -589,9 +645,13 @@ fn ray_axis_slab_4<S: Simd4>(
         let t1 = s.mul(s.sub(bmax, vo), inv);
         let tmin = s.min(t0, t1);
         let tmax = s.max(t0, t1);
+        // Ize (2013) robust BVH ray-box slab bound: widen `tmax` outward by 4 ULP while keeping
+        // `tmin` exact so grazing hits (e.g. `21 * (1/7)` vs `21 * (1/3)`) never false-miss.
+        let eps4 = s.splat_f32(4.0 * f32::EPSILON);
+        let hi_adj = s.add(tmax, s.mul(s.abs(tmax), eps4));
         // Valid iff non-empty slot (`bmin <= bmax`).
         let valid = s.cmp_le(bmin, bmax);
-        (tmin, tmax, valid)
+        (tmin, hi_adj, valid)
     } else {
         // Parallel ray: valid iff `bmin <= orig && orig <= bmax`.
         let inside = s.mask_and(s.cmp_le(bmin, vo), s.cmp_le(vo, bmax));
@@ -625,8 +685,10 @@ where
         while sp > 0 {
             sp -= 1;
             let (node_idx, node_t) = stack[sp];
-            // Single-pass deterministic tie-breaking: strict `>` preserves equidistant ties!
-            if node_t > best_t {
+            let best_t_pad = best_t + (abs_f32(best_t) * (4.0 * f32::EPSILON));
+            // Single-pass deterministic tie-breaking: strict `>` with conservative ULP pad preserves
+            // equidistant ties even under reciprocal rounding!
+            if node_t > best_t_pad {
                 continue;
             }
 
@@ -654,7 +716,10 @@ where
             );
 
             let t_enter = s.max(s.max(s.max(tx_min, ty_min), tz_min), zero_f);
-            let t_exit = s.min(s.min(s.min(tx_max, ty_max), tz_max), s.splat_f32(best_t));
+            let t_exit = s.min(
+                s.min(s.min(tx_max, ty_max), tz_max),
+                s.splat_f32(best_t_pad),
+            );
 
             let mem = s.load_u32s(&node.memberships);
             let mem_ok = s.mask_not(s.cmp_eq_u32(s.bit_and_u32(mem, q_filters), zero_u));
@@ -689,7 +754,7 @@ where
                     continue;
                 }
                 let entry_t = t_arr[slot];
-                if entry_t > best_t {
+                if entry_t > best_t + (abs_f32(best_t) * (4.0 * f32::EPSILON)) {
                     continue;
                 }
                 if (cid & IS_LEAF_BIT) != 0 {
@@ -708,9 +773,10 @@ where
                             }
                         };
                         if is_better {
-                            best_t = hit_t;
+                            let canon_t = canonicalize_zero_f32(hit_t);
+                            best_t = canon_t;
                             best = Some(RayHit3d {
-                                t: hit_t,
+                                t: canon_t,
                                 leaf_id: leaf.leaf_id,
                                 tie_key: leaf.tie_key,
                             });
@@ -744,21 +810,16 @@ where
     }
 }
 
-fn build_recursive_3d(
-    leaves: &[Bvh4Leaf3d],
-    indices: &mut [u32],
-    nodes: &mut Vec<Bvh4Node3d>,
-    node_filters: &mut Vec<[u32; 4]>,
-) -> (Aabb3, CollisionFilter) {
-    build_node_3d(leaves, indices, 0, nodes, node_filters).0
-}
-
+#[allow(clippy::too_many_arguments)]
 fn build_node_3d(
     leaves: &[Bvh4Leaf3d],
     indices: &mut [u32],
     base_offset: usize,
+    depth: usize,
     nodes: &mut Vec<Bvh4Node3d>,
     node_filters: &mut Vec<[u32; 4]>,
+    left_buf: &mut Vec<u32>,
+    right_buf: &mut Vec<u32>,
 ) -> ((Aabb3, CollisionFilter), u32) {
     let node_idx = nodes.len();
     nodes.push(Bvh4Node3d::EMPTY);
@@ -772,14 +833,25 @@ fn build_node_3d(
             *slot = (i, i + 1);
         }
         range_count = indices.len();
+    } else if depth >= MAX_SAH_DEPTH {
+        let n = indices.len();
+        let q1 = n / 4;
+        let q2 = n / 2;
+        let q3 = (3 * n) / 4;
+        for (a, b) in [(0, q1), (q1, q2), (q2, q3), (q3, n)] {
+            if b > a {
+                ranges[range_count] = (a, b);
+                range_count += 1;
+            }
+        }
     } else {
-        let mid = sah_partition_3d(leaves, indices);
+        let mid = sah_partition_3d(leaves, indices, left_buf, right_buf);
         let (left, right) = indices.split_at_mut(mid);
         if left.len() <= 1 {
             ranges[range_count] = (0, mid);
             range_count += 1;
         } else {
-            let lmid = sah_partition_3d(leaves, left);
+            let lmid = sah_partition_3d(leaves, left, left_buf, right_buf);
             ranges[range_count] = (0, lmid);
             ranges[range_count + 1] = (lmid, mid);
             range_count += 2;
@@ -788,7 +860,7 @@ fn build_node_3d(
             ranges[range_count] = (mid, indices.len());
             range_count += 1;
         } else {
-            let rmid = sah_partition_3d(leaves, right);
+            let rmid = sah_partition_3d(leaves, right, left_buf, right_buf);
             ranges[range_count] = (mid, mid + rmid);
             ranges[range_count + 1] = (mid + rmid, indices.len());
             range_count += 2;
@@ -815,8 +887,11 @@ fn build_node_3d(
                 leaves,
                 &mut indices[start..end],
                 base_offset + start,
+                depth + 1,
                 nodes,
                 node_filters,
+                left_buf,
+                right_buf,
             );
             let open = if f.filters == u32::MAX {
                 ALL_FILTERS_OPEN_BIT
@@ -848,7 +923,12 @@ fn build_node_3d(
     )
 }
 
-fn sah_partition_3d(leaves: &[Bvh4Leaf3d], indices: &mut [u32]) -> usize {
+fn sah_partition_3d(
+    leaves: &[Bvh4Leaf3d],
+    indices: &mut [u32],
+    left_buf: &mut Vec<u32>,
+    right_buf: &mut Vec<u32>,
+) -> usize {
     let mut centroid_bounds = Aabb3::EMPTY;
     for &idx in indices.iter() {
         let c = leaves[idx as usize].bounds.center();
@@ -928,9 +1008,9 @@ fn sah_partition_3d(leaves: &[Bvh4Leaf3d], indices: &mut [u32]) -> usize {
         return indices.len() / 2;
     }
 
-    // In-place stable-order deterministic partition preserving left/right relative ordering.
-    let mut left_buf = Vec::with_capacity(indices.len());
-    let mut right_buf = Vec::with_capacity(indices.len());
+    // In-place stable-order deterministic partition reusing caller scratch buffers.
+    left_buf.clear();
+    right_buf.clear();
     for &idx in indices.iter() {
         if bin_of(leaves[idx as usize].bounds.center()) <= best_split {
             left_buf.push(idx);
@@ -942,8 +1022,8 @@ fn sah_partition_3d(leaves: &[Bvh4Leaf3d], indices: &mut [u32]) -> usize {
         return indices.len() / 2;
     }
     let split = left_buf.len();
-    indices[..split].copy_from_slice(&left_buf);
-    indices[split..].copy_from_slice(&right_buf);
+    indices[..split].copy_from_slice(left_buf);
+    indices[split..].copy_from_slice(right_buf);
     let _ = (min_f32, max_f32);
     split
 }

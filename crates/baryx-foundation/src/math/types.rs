@@ -479,15 +479,22 @@ impl Rot2 {
         )
     }
 
-    /// Renormalizes `(cos, sin)` or returns [`Self::IDENTITY`].
+    /// Renormalizes `(cos, sin)` overflow-safely or returns [`Self::IDENTITY`].
     #[inline(always)]
     pub fn normalize(self) -> Self {
-        let len = sqrt_f32((self.cos * self.cos) + (self.sin * self.sin));
-        if len > 1.0e-20 {
+        let scale = max_f32(abs_f32(self.cos), abs_f32(self.sin));
+        if !scale.is_finite() || scale <= 1.0e-20 {
+            return Self::IDENTITY;
+        }
+        let inv_s = 1.0 / scale;
+        let sc = self.cos * inv_s;
+        let ss = self.sin * inv_s;
+        let len = sqrt_f32((sc * sc) + (ss * ss));
+        if len > 1.0e-20 && len.is_finite() {
             let inv = 1.0 / len;
             Self {
-                cos: canonicalize_zero_f32(self.cos * inv),
-                sin: canonicalize_zero_f32(self.sin * inv),
+                cos: canonicalize_zero_f32(sc * inv),
+                sin: canonicalize_zero_f32(ss * inv),
             }
         } else {
             Self::IDENTITY
@@ -574,19 +581,30 @@ impl Quat {
         }
     }
 
-    /// Renormalizes `self` using exact IEEE `sqrt`, falling back to [`Self::IDENTITY`].
+    /// Renormalizes `self` overflow-safely using exact IEEE `sqrt`, falling back to [`Self::IDENTITY`].
     #[inline(always)]
     pub fn normalize(self) -> Self {
-        let len_sq =
-            ((self.x * self.x) + (self.y * self.y)) + ((self.z * self.z) + (self.w * self.w));
+        let scale = max_f32(
+            max_f32(abs_f32(self.x), abs_f32(self.y)),
+            max_f32(abs_f32(self.z), abs_f32(self.w)),
+        );
+        if !scale.is_finite() || scale <= 1.0e-20 {
+            return Self::IDENTITY;
+        }
+        let inv_s = 1.0 / scale;
+        let sx = self.x * inv_s;
+        let sy = self.y * inv_s;
+        let sz = self.z * inv_s;
+        let sw = self.w * inv_s;
+        let len_sq = ((sx * sx) + (sy * sy)) + ((sz * sz) + (sw * sw));
         let len = sqrt_f32(len_sq);
-        if len > 1.0e-20 {
+        if len > 1.0e-20 && len.is_finite() {
             let inv = 1.0 / len;
             Self {
-                x: canonicalize_zero_f32(self.x * inv),
-                y: canonicalize_zero_f32(self.y * inv),
-                z: canonicalize_zero_f32(self.z * inv),
-                w: canonicalize_zero_f32(self.w * inv),
+                x: canonicalize_zero_f32(sx * inv),
+                y: canonicalize_zero_f32(sy * inv),
+                z: canonicalize_zero_f32(sz * inv),
+                w: canonicalize_zero_f32(sw * inv),
             }
         } else {
             Self::IDENTITY

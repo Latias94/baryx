@@ -43,7 +43,12 @@ fn sqrt_f32_portable(x: f32) -> f32 {
         }
         let exp = (bits >> 23) & 0xFF;
         if exp == 0xFF {
-            return x; // +Inf or +NaN
+            // Preserve +Inf; quieten signaling NaNs to match hardware `sqrtss`/`vsqrt`.
+            return if (bits & 0x007F_FFFF) != 0 {
+                f32::from_bits(bits | 0x0040_0000)
+            } else {
+                x
+            };
         }
         let (mut m, mut e): (u64, i32) = if exp == 0 {
             // Subnormal: normalize leading 1 to bit 23.
@@ -445,12 +450,14 @@ impl Simd for Scalar4Token {
 
     #[inline(always)]
     fn shl_u32<const N: i32>(self, a: Self::U32s) -> Self::U32s {
+        const { assert!(N >= 0 && N < 32, "shl_u32 shift amount must be in 0..32") };
         let s = N as u32;
         U32x4Scalar([a.0[0] << s, a.0[1] << s, a.0[2] << s, a.0[3] << s])
     }
 
     #[inline(always)]
     fn shr_u32<const N: i32>(self, a: Self::U32s) -> Self::U32s {
+        const { assert!(N >= 0 && N < 32, "shr_u32 shift amount must be in 0..32") };
         let s = N as u32;
         U32x4Scalar([a.0[0] >> s, a.0[1] >> s, a.0[2] >> s, a.0[3] >> s])
     }
@@ -468,12 +475,13 @@ impl Simd for Scalar4Token {
     #[inline(always)]
     fn embed_index(self, positive_val: Self::F32s, base_index: u32) -> Self::F32s {
         let bits = self.f32_to_bits(positive_val);
-        let cleared = self.bit_and_u32(bits, self.splat_u32(!0x7F));
+        // Clear both sign bit (`-0.0 -> +0.0`) and low 7 mantissa bits.
+        let cleared = self.bit_and_u32(bits, self.splat_u32(!0x8000_007F));
         let lanes = U32x4Scalar([
             base_index & 0x7F,
-            (base_index + 1) & 0x7F,
-            (base_index + 2) & 0x7F,
-            (base_index + 3) & 0x7F,
+            base_index.wrapping_add(1) & 0x7F,
+            base_index.wrapping_add(2) & 0x7F,
+            base_index.wrapping_add(3) & 0x7F,
         ]);
         self.bits_to_f32(self.bit_or_u32(cleared, lanes))
     }

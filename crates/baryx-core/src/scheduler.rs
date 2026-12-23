@@ -1,4 +1,8 @@
-//! Zero-dependency pluggable `TaskScheduler` trait and `InlineScheduler` (ADR-0007).
+//! Zero-dependency pluggable `TaskScheduler` trait, `InlineScheduler`, and `std` multi-worker
+//! `ScopedThreadScheduler` (ADR-0007).
+
+/// Upper bound on logical workers clamped by Baryx (`1..=MAX_WORKERS`).
+pub const MAX_WORKERS: usize = 16;
 
 /// Execution phase classification passed to host task schedulers.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -62,6 +66,79 @@ impl TaskScheduler for InlineScheduler {
     }
 }
 
+/// Zero-dependency multi-threaded `std::thread::scope` scheduler for native execution and
+/// deterministic `1 vs N` worker invariance verification.
+#[cfg(feature = "std")]
+#[derive(Copy, Clone, Debug)]
+pub struct ScopedThreadScheduler {
+    workers: usize,
+}
+
+#[cfg(feature = "std")]
+impl ScopedThreadScheduler {
+    /// Creates a scoped multi-worker scheduler clamped to `1..=MAX_WORKERS`.
+    #[inline]
+    pub fn new(workers: usize) -> Self {
+        Self {
+            workers: workers.clamp(1, MAX_WORKERS),
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+impl TaskScheduler for ScopedThreadScheduler {
+    #[inline(always)]
+    fn worker_count(&self) -> usize {
+        self.workers
+    }
+
+    fn scope_workers(&self, _kind: TaskKind, count: usize, f: &(dyn Fn(usize) + Send + Sync)) {
+        let actual = count.min(self.workers);
+        if actual <= 1 {
+            for worker_index in 0..count {
+                f(worker_index);
+            }
+            return;
+        }
+        std::thread::scope(|scope| {
+            // Spawn `actual - 1` helper threads and run stripe 0 on the calling thread.
+            for t in 1..actual {
+                scope.spawn(move || {
+                    let _fp = baryx_foundation::fp_guard::DeterministicFpGuard::enter();
+                    let mut worker_index = t;
+                    while worker_index < count {
+                        f(worker_index);
+                        worker_index += actual;
+                    }
+                });
+            }
+            let _fp = baryx_foundation::fp_guard::DeterministicFpGuard::enter();
+            let mut worker_index = 0usize;
+            while worker_index < count {
+                f(worker_index);
+                worker_index += actual;
+            }
+        });
+    }
+
+    fn join_overlapped(
+        &self,
+        _side_kind: TaskKind,
+        side_task: &mut (dyn FnMut() + Send),
+        foreground: &mut dyn FnMut(),
+    ) {
+        if self.workers <= 1 {
+            foreground();
+            side_task();
+            return;
+        }
+        std::thread::scope(|scope| {
+            scope.spawn(side_task);
+            foreground();
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -88,5 +165,17 @@ mod tests {
         };
         sched.join_overlapped(TaskKind::TreeRebuild, &mut side, &mut fg);
         assert_eq!(order, [1, 2]);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn scoped_thread_scheduler_runs_all_workers() {
+        let sched = ScopedThreadScheduler::new(4);
+        assert_eq!(sched.worker_count(), 4);
+        let sum = AtomicUsize::new(0);
+        sched.scope_workers(TaskKind::SolverGang, 4, &|idx| {
+            sum.fetch_add(idx + 1, Ordering::Relaxed);
+        });
+        assert_eq!(sum.load(Ordering::Relaxed), 10);
     }
 }

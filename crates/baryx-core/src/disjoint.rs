@@ -1,8 +1,20 @@
 //! Confined Miri-audited parallel disjoint-index state access primitive (ADR-0007).
 //!
-//! Milestone 1 implements `DisjointBodyStates<'a, T>` over `UnsafeCell::as_slice_of_cells()`
-//! using raw-pointer-only gather/scatter, physically separated read-only static/kinematic slices,
-//! thread-local 8-slot dummy scatter targets, and debug pairwise-distinct index assertions.
+//! Downgrades `&mut [T]` to `&[UnsafeCell<T>]` via `UnsafeCell::from_mut` before worker dispatch,
+//! performs raw-pointer-only gather/scatter without ever materializing overlapping `&mut T`, keeps
+//! static/kinematic states physically separated in read-only memory, redirects non-dynamic scatter
+//! lanes to stack-local dummy storage, validates every dynamic index in $O(N)$ with zero heap
+//! churn, enforces canonical hardware FP state on every worker, and uses overflow-proof capped
+//! chunk claiming immune to adversarial `TaskScheduler` implementations.
+
+use alloc::vec::Vec;
+use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicUsize, Ordering};
+
+use baryx_foundation::error::PhysicsError;
+use baryx_foundation::fp_guard::DeterministicFpGuard;
+
+use crate::scheduler::{MAX_WORKERS, TaskKind, TaskScheduler};
 
 /// Maximum parallel graph colors in the transposed per-body `u32` mask (`0..30`, plus `31` overflow).
 pub const GRAPH_COLOR_COUNT: usize = 32;
@@ -12,3 +24,527 @@ pub const DYNAMIC_COLOR_COUNT: usize = 24;
 
 /// Serial scalar overflow color index (`31`).
 pub const OVERFLOW_COLOR_INDEX: usize = 31;
+
+/// High-bit tag identifying a mutable awake dynamic body state index.
+pub const DYNAMIC_STATE_BIT: u32 = 1u32 << 31;
+
+/// Mask extracting the raw slot index from an encoded solver state index.
+pub const STATE_INDEX_MASK: u32 = !DYNAMIC_STATE_BIT;
+
+/// Encoded index pointing to `readonly[0]` (the zero-velocity static dummy body state).
+pub const STATIC_DUMMY_ENCODED: u32 = 0;
+
+/// Encodes an awake dynamic body slot index for [`DisjointBodyStates`].
+#[inline(always)]
+pub const fn encode_dynamic_state(awake_index: u32) -> u32 {
+    debug_assert!(awake_index < DYNAMIC_STATE_BIT);
+    DYNAMIC_STATE_BIT | awake_index
+}
+
+/// Encodes a read-only static or kinematic state index (`0` = static dummy, `1..` = kinematic).
+#[inline(always)]
+pub const fn encode_readonly_state(readonly_index: u32) -> u32 {
+    debug_assert!(readonly_index < DYNAMIC_STATE_BIT);
+    readonly_index
+}
+
+/// Returns `true` if `encoded` references a mutable awake dynamic body state.
+#[inline(always)]
+pub const fn is_dynamic_state(encoded: u32) -> bool {
+    (encoded & DYNAMIC_STATE_BIT) != 0
+}
+
+/// Extracts the underlying slice index from an encoded solver state handle.
+#[inline(always)]
+pub const fn decode_state_index(encoded: u32) -> usize {
+    (encoded & STATE_INDEX_MASK) as usize
+}
+
+/// Asserts in debug/Miri builds that all dynamic indices within a parallel batch are pairwise distinct.
+#[inline]
+pub fn debug_assert_disjoint_batch(indices: &[u32]) {
+    #[cfg(debug_assertions)]
+    {
+        for i in 0..indices.len() {
+            let a = indices[i];
+            if !is_dynamic_state(a) {
+                continue;
+            }
+            for &b in &indices[(i + 1)..] {
+                debug_assert!(
+                    a != b,
+                    "duplicate dynamic state index {} detected inside parallel graph color batch",
+                    decode_state_index(a)
+                );
+            }
+        }
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = indices;
+}
+
+/// Miri-clean concurrent gather/scatter view over dynamic awake states and read-only
+/// static/kinematic states.
+pub struct DisjointBodyStates<'a, T: Copy> {
+    dynamic: &'a [UnsafeCell<T>],
+    readonly: &'a [T],
+}
+
+// SAFETY: `DisjointBodyStates` exposes mutable writes strictly through `unsafe` methods whose
+// caller contract guarantees that all indices are in bounds, concurrent threads never write the
+// same dynamic index, and reads never race writes on the same dynamic index. Read-only
+// static/kinematic states are never mutated.
+unsafe impl<T: Copy + Send + Sync> Sync for DisjointBodyStates<'_, T> {}
+
+impl<'a, T: Copy> DisjointBodyStates<'a, T> {
+    /// Constructs a disjoint view by downgrading `&'a mut [T]` into `&'a [UnsafeCell<T>]`
+    /// before any parallel worker scope begins. Returns `Err(PhysicsError::InvalidHandle)` if
+    /// `readonly` is empty (it must hold the static dummy state at index `0`).
+    #[inline]
+    pub fn try_new(dynamic: &'a mut [T], readonly: &'a [T]) -> Result<Self, PhysicsError> {
+        if readonly.is_empty() {
+            return Err(PhysicsError::InvalidHandle);
+        }
+        let len = dynamic.len();
+        let ptr = UnsafeCell::from_mut(dynamic).get().cast::<UnsafeCell<T>>();
+        // SAFETY: `UnsafeCell<T>` is `#[repr(transparent)]` over `T`. Deriving `ptr` from
+        // `UnsafeCell::from_mut(dynamic).get()` grants interior-mutability provenance over the
+        // entire slice for lifetime `'a`, identical to `libcore`'s `Cell::as_slice_of_cells`.
+        let cells = unsafe { core::slice::from_raw_parts(ptr, len) };
+        Ok(Self {
+            dynamic: cells,
+            readonly,
+        })
+    }
+
+    /// Number of awake dynamic body state slots.
+    #[inline(always)]
+    pub fn dynamic_len(&self) -> usize {
+        self.dynamic.len()
+    }
+
+    /// Number of read-only static/kinematic state slots.
+    #[inline(always)]
+    pub fn readonly_len(&self) -> usize {
+        self.readonly.len()
+    }
+
+    /// Reads one body state by encoded index.
+    ///
+    /// # Safety
+    /// - If `is_dynamic_state(encoded)` is `true`, `decode_state_index(encoded) < self.dynamic_len()`
+    ///   must hold, and no other thread may concurrently write that dynamic slot.
+    /// - Otherwise, `decode_state_index(encoded) < self.readonly_len()` must hold.
+    #[inline(always)]
+    pub unsafe fn read(&self, encoded: u32) -> T {
+        let idx = decode_state_index(encoded);
+        if is_dynamic_state(encoded) {
+            debug_assert!(
+                idx < self.dynamic.len(),
+                "dynamic state index out of bounds"
+            );
+            // SAFETY: Caller guarantees bounds and exclusive access to this dynamic slot; pointer
+            // comes from `&[UnsafeCell<T>]` with no active `&mut T`.
+            unsafe { self.dynamic.get_unchecked(idx).get().read() }
+        } else {
+            debug_assert!(
+                idx < self.readonly.len(),
+                "readonly state index out of bounds"
+            );
+            // SAFETY: Caller guarantees `idx < self.readonly.len()`.
+            unsafe { *self.readonly.get_unchecked(idx) }
+        }
+    }
+
+    /// Writes `value` into a dynamic slot, or redirects non-dynamic writes to `dummy`.
+    ///
+    /// # Safety
+    /// If `is_dynamic_state(encoded)` is `true`, `decode_state_index(encoded) < self.dynamic_len()`
+    /// must hold, and the caller must guarantee exclusive access to that slot across all
+    /// concurrently executing workers.
+    #[inline(always)]
+    pub unsafe fn write_if_dynamic(&self, encoded: u32, value: T, dummy: &mut T) {
+        if is_dynamic_state(encoded) {
+            let idx = decode_state_index(encoded);
+            debug_assert!(
+                idx < self.dynamic.len(),
+                "dynamic state index out of bounds"
+            );
+            // SAFETY: Caller guarantees bounds and exclusive ownership; raw-pointer write derived
+            // from `&[UnsafeCell<T>]` never materializes overlapping `&mut T`.
+            unsafe {
+                self.dynamic.get_unchecked(idx).get().write(value);
+            }
+        } else {
+            *dummy = value;
+        }
+    }
+
+    /// Gathers `W` body states for a wide SIMD batch.
+    ///
+    /// # Safety
+    /// Every index in `indices` must be in bounds of its respective slice (`dynamic` or `readonly`),
+    /// and no other thread may concurrently write any dynamic index present in `indices`.
+    #[inline(always)]
+    pub unsafe fn gather_batch<const W: usize>(&self, indices: &[u32; W]) -> [T; W]
+    where
+        T: Default,
+    {
+        let mut out = [T::default(); W];
+        for lane in 0..W {
+            // SAFETY: Delegated to caller's bounds and color-disjointness guarantees.
+            out[lane] = unsafe { self.read(indices[lane]) };
+        }
+        out
+    }
+
+    /// Scatters `W` body states for a wide SIMD batch, redirecting non-dynamic/padding lanes to a
+    /// stack-local dummy buffer.
+    ///
+    /// # Safety
+    /// Every dynamic index in `indices` must be `< self.dynamic_len()`, pairwise distinct within
+    /// `indices`, and disjoint from dynamic indices accessed by any other concurrently running worker.
+    #[inline(always)]
+    pub unsafe fn scatter_batch<const W: usize>(&self, indices: &[u32; W], values: &[T; W])
+    where
+        T: Default,
+    {
+        debug_assert_disjoint_batch(indices);
+        let mut dummy = [T::default(); W];
+        for lane in 0..W {
+            // SAFETY: Bounds, pairwise distinctness, and cross-thread disjointness guaranteed by caller.
+            unsafe {
+                self.write_if_dynamic(indices[lane], values[lane], &mut dummy[lane]);
+            }
+        }
+    }
+}
+
+/// Reusable $O(N)$ zero-allocation epoch stamp table proving every dynamic index in a color
+/// batch slice is strictly unique and in bounds (sound in both Debug and Release builds).
+#[derive(Clone, Debug, Default)]
+pub struct DisjointVerifier {
+    stamps: Vec<u32>,
+    epoch: u32,
+}
+
+impl DisjointVerifier {
+    /// Ensures internal stamp capacity covers `dynamic_len` slots.
+    #[inline]
+    pub fn ensure_capacity(&mut self, dynamic_len: usize) {
+        if self.stamps.len() < dynamic_len {
+            self.stamps.resize(dynamic_len, 0);
+        }
+    }
+
+    /// Verifies that every dynamic index across `pairs` is in bounds (`< dynamic_len`), every
+    /// read-only index is in bounds (`< readonly_len`), and no dynamic index appears more than once.
+    pub fn verify_pairs<const W: usize>(
+        &mut self,
+        dynamic_len: usize,
+        readonly_len: usize,
+        pairs: &[([u32; W], [u32; W])],
+    ) -> Result<(), PhysicsError> {
+        self.ensure_capacity(dynamic_len);
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.stamps.fill(0);
+            self.epoch = 1;
+        }
+        let stamp = self.epoch;
+        for (a_arr, b_arr) in pairs {
+            for &enc in a_arr.iter().chain(b_arr.iter()) {
+                let idx = decode_state_index(enc);
+                if is_dynamic_state(enc) {
+                    if idx >= dynamic_len || self.stamps[idx] == stamp {
+                        return Err(PhysicsError::InvalidHandle);
+                    }
+                    self.stamps[idx] = stamp;
+                } else if idx >= readonly_len {
+                    return Err(PhysicsError::InvalidHandle);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Worker-owned slice of a verified graph color allowing `#![forbid(unsafe_code)]` crates
+/// (`baryx-2d`, `baryx-3d`) to run whole-stage wide-SIMD kernels safely over disjoint states
+/// and mutable constraint batches.
+pub struct DisjointColorSlice<'a, T: Copy, B, const W: usize> {
+    states: &'a DisjointBodyStates<'a, T>,
+    pairs: &'a [([u32; W], [u32; W])],
+    batches: &'a mut [B],
+    batch_start: usize,
+}
+
+impl<'a, T: Copy + Default, B, const W: usize> DisjointColorSlice<'a, T, B, W> {
+    /// Global batch range `[start, end)` owned by this worker.
+    #[inline(always)]
+    pub fn batch_range(&self) -> (usize, usize) {
+        (self.batch_start, self.batch_start + self.batches.len())
+    }
+
+    /// Iterates over every batch owned by this worker, safely gathering `[T; W]` for both bodies,
+    /// invoking `f(batch, &mut states_a, &mut states_b)`, and scattering back updated dynamic
+    /// lanes while discarding static/kinematic/padding writes.
+    #[inline(always)]
+    pub fn for_each_batch<F>(&mut self, mut f: F)
+    where
+        F: FnMut(&mut B, &mut [T; W], &mut [T; W]),
+    {
+        for (local_i, batch) in self.batches.iter_mut().enumerate() {
+            let (idx_a, idx_b) = &self.pairs[self.batch_start + local_i];
+            // SAFETY: `run_disjoint_color_stage` proved via `DisjointVerifier` that all dynamic
+            // indices across all pairs in this color are strictly unique and in bounds, and
+            // capped atomic chunk claiming guarantees each chunk is visited at most once.
+            let mut sa = unsafe { self.states.gather_batch(idx_a) };
+            // SAFETY: Same bounds and uniqueness proof covers `idx_b`.
+            let mut sb = unsafe { self.states.gather_batch(idx_b) };
+            f(batch, &mut sa, &mut sb);
+            // SAFETY: Same uniqueness proof; raw-pointer scatter never creates overlapping `&mut`.
+            unsafe {
+                self.states.scatter_batch(idx_a, &sa);
+                self.states.scatter_batch(idx_b, &sb);
+            }
+        }
+    }
+}
+
+/// Full-slice raw pointer wrapper preserving `SharedReadWrite` provenance across all `len` batches
+/// (avoids narrowing provenance to a single `UnsafeCell<B>` element under Stacked/Tree Borrows).
+struct SyncBatchPtr<B> {
+    base: *mut B,
+    len: usize,
+}
+
+// SAFETY: Access to disjoint sub-slices `[start..end)` is strictly partitioned by capped
+// `AtomicUsize::fetch_update` so each chunk index `c in 0..total_chunks` is claimed at most once.
+unsafe impl<B: Send> Sync for SyncBatchPtr<B> {}
+
+impl<B> SyncBatchPtr<B> {
+    #[inline(always)]
+    fn from_slice(batches: &mut [B]) -> Self {
+        let len = batches.len();
+        // Downgrade `&mut [B]` through `UnsafeCell::from_mut` so `base` carries full-slice
+        // `SharedReadWrite` provenance across the entire `[0..len)` range.
+        let base = UnsafeCell::from_mut(batches).get().cast::<B>();
+        Self { base, len }
+    }
+
+    /// # Safety
+    /// Caller must guarantee `[start..end)` is strictly disjoint from all other live slices
+    /// derived from `self` and that `start <= end <= self.len`.
+    #[allow(clippy::mut_from_ref)]
+    #[inline(always)]
+    unsafe fn subslice_mut(&self, start: usize, end: usize) -> &mut [B] {
+        debug_assert!(start <= end && end <= self.len);
+        // SAFETY: `self.base` retains full-slice `SharedReadWrite` provenance for `0..self.len`;
+        // caller guarantees uniqueness of `[start..end)`.
+        unsafe { core::slice::from_raw_parts_mut(self.base.add(start), end - start) }
+    }
+}
+
+/// Safely executes a single parallel graph color stage across `scheduler` workers using
+/// `DisjointBodyStates`, after proving global dynamic-index uniqueness via `verifier`.
+///
+/// Enforces canonical hardware FP control (`DeterministicFpGuard`) on every worker thread, uses
+/// overflow-proof capped `fetch_update` chunk claiming (sound even under adversarial 32-bit
+/// `TaskScheduler` implementations), and checks `total_constraints >= min_parallel_constraints`
+/// before spawning workers.
+#[allow(clippy::too_many_arguments)]
+pub fn run_disjoint_color_stage<T, B, const W: usize, F>(
+    dynamic: &mut [T],
+    readonly: &[T],
+    pairs: &[([u32; W], [u32; W])],
+    batches: &mut [B],
+    total_constraints: usize,
+    verifier: &mut DisjointVerifier,
+    scheduler: &dyn TaskScheduler,
+    min_parallel_constraints: usize,
+    worker_stage: F,
+) -> Result<(), PhysicsError>
+where
+    T: Copy + Default + Send + Sync,
+    B: Send,
+    F: Fn(DisjointColorSlice<'_, T, B, W>) + Send + Sync,
+{
+    if pairs.len() != batches.len() {
+        return Err(PhysicsError::InvalidHandle);
+    }
+    if pairs.is_empty() {
+        return Ok(());
+    }
+    verifier.verify_pairs(dynamic.len(), readonly.len(), pairs)?;
+    let view = DisjointBodyStates::try_new(dynamic, readonly)?;
+
+    let max_workers = scheduler.worker_count().clamp(1, MAX_WORKERS);
+    if max_workers <= 1 || total_constraints < min_parallel_constraints || pairs.len() <= 1 {
+        let _fp = DeterministicFpGuard::enter();
+        worker_stage(DisjointColorSlice {
+            states: &view,
+            pairs,
+            batches,
+            batch_start: 0,
+        });
+        return Ok(());
+    }
+
+    let len = batches.len();
+    let batch_ptr = SyncBatchPtr::from_slice(batches);
+    let workers = max_workers.min(len);
+    let chunk = len.div_ceil(workers);
+    let total_chunks = len.div_ceil(chunk);
+    let next_chunk = AtomicUsize::new(0);
+    let completed_chunks = AtomicUsize::new(0);
+
+    let claim_and_run = || {
+        let _fp = DeterministicFpGuard::enter();
+        while let Ok(c) = next_chunk.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+            (cur < total_chunks).then_some(cur + 1)
+        }) {
+            let start = c * chunk;
+            let end = (start + chunk).min(len);
+            // SAFETY: Capped `fetch_update` hands out each `c in 0..total_chunks` at most once
+            // without ever wrapping around, guaranteeing strictly disjoint `[start..end)` chunks.
+            let sub_batches = unsafe { batch_ptr.subslice_mut(start, end) };
+            worker_stage(DisjointColorSlice {
+                states: &view,
+                pairs,
+                batches: sub_batches,
+                batch_start: start,
+            });
+            completed_chunks.fetch_add(1, Ordering::Release);
+        }
+    };
+
+    scheduler.scope_workers(TaskKind::SolverGang, total_chunks, &|_| {
+        claim_and_run();
+    });
+    // Drain any unclaimed chunks inline if a host scheduler ran fewer workers.
+    claim_and_run();
+    if completed_chunks.load(Ordering::Acquire) != total_chunks {
+        return Err(PhysicsError::InvalidHandle);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    #[test]
+    fn disjoint_gather_scatter_isolates_static_and_updates_dynamic() {
+        let mut dyn_states = vec![10u32, 20, 30, 40, 50, 60, 70, 80];
+        let ro_states = [0u32, 999];
+        let view = DisjointBodyStates::try_new(&mut dyn_states, &ro_states).unwrap();
+
+        let indices = [
+            encode_dynamic_state(0),
+            STATIC_DUMMY_ENCODED,
+            encode_dynamic_state(3),
+            encode_readonly_state(1),
+        ];
+
+        // SAFETY: Indices 0 and 3 are distinct dynamic slots in bounds; single-threaded test.
+        unsafe {
+            let mut vals = view.gather_batch(&indices);
+            assert_eq!(vals, [10, 0, 40, 999]);
+            for v in &mut vals {
+                *v += 5;
+            }
+            view.scatter_batch(&indices, &vals);
+        }
+
+        assert_eq!(dyn_states[0], 15);
+        assert_eq!(dyn_states[3], 45);
+        assert_eq!(ro_states, [0, 999]);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn run_disjoint_color_stage_multi_element_chunks_are_miri_clean() {
+        use crate::scheduler::ScopedThreadScheduler;
+
+        // 17 batches × 4 lanes = 68 disjoint pairs across 4 workers -> multi-element chunks!
+        let mut dyn_states = vec![0u32; 136];
+        let ro_states = [0u32, 5];
+        let mut pairs = Vec::new();
+        let mut batches = Vec::new();
+        for b in 0..17u32 {
+            let base = b * 8;
+            let a = [
+                encode_dynamic_state(base),
+                encode_dynamic_state(base + 2),
+                encode_dynamic_state(base + 4),
+                encode_dynamic_state(base + 6),
+            ];
+            let c = [
+                encode_dynamic_state(base + 1),
+                encode_dynamic_state(base + 3),
+                encode_dynamic_state(base + 5),
+                encode_dynamic_state(base + 7),
+            ];
+            pairs.push((a, c));
+            batches.push(b + 1);
+        }
+
+        let mut verifier = DisjointVerifier::default();
+        let sched = ScopedThreadScheduler::new(4);
+        run_disjoint_color_stage(
+            &mut dyn_states,
+            &ro_states,
+            &pairs,
+            &mut batches,
+            68,
+            &mut verifier,
+            &sched,
+            1,
+            |mut slice| {
+                slice.for_each_batch(|batch, sa, sb| {
+                    for i in 0..4 {
+                        sa[i] = *batch;
+                        sb[i] = *batch * 10;
+                    }
+                    *batch += 100;
+                });
+            },
+        )
+        .unwrap();
+
+        for (b, &batch_val) in batches.iter().enumerate() {
+            assert_eq!(batch_val, (b as u32) + 101);
+            let base = b * 8;
+            for i in 0..4 {
+                assert_eq!(dyn_states[base + 2 * i], (b as u32) + 1);
+                assert_eq!(dyn_states[base + 2 * i + 1], ((b as u32) + 1) * 10);
+            }
+        }
+    }
+
+    #[test]
+    fn duplicate_dynamic_index_returns_typed_error_without_panicking() {
+        let mut dyn_states = vec![0u32; 4];
+        let ro_states = [0u32];
+        let pairs = [(
+            [encode_dynamic_state(1), encode_dynamic_state(1)],
+            [STATIC_DUMMY_ENCODED, STATIC_DUMMY_ENCODED],
+        )];
+        let mut batches = [0u32];
+        let mut verifier = DisjointVerifier::default();
+        let res = run_disjoint_color_stage(
+            &mut dyn_states,
+            &ro_states,
+            &pairs,
+            &mut batches,
+            2,
+            &mut verifier,
+            &crate::scheduler::InlineScheduler,
+            1,
+            |_| {},
+        );
+        assert_eq!(res, Err(PhysicsError::InvalidHandle));
+    }
+}

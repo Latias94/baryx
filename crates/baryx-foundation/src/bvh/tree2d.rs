@@ -7,10 +7,12 @@ use alloc::vec::Vec;
 use super::node::{
     ALL_FILTERS_OPEN_BIT, Bvh4Node2d, CHILD_INDEX_MASK, CollisionFilter, EMPTY_SLOT, IS_LEAF_BIT,
 };
-use crate::math::{Aabb2, DVec2, Vec2, abs_f32};
+use crate::math::{Aabb2, DVec2, Vec2, abs_f32, canonicalize_zero_f32};
 use crate::simd::{Simd4, Simd4Dispatch, SimdMode, dispatch_simd4};
 
 const SAH_BINS: usize = 8;
+const MAX_SAH_DEPTH: usize = 12;
+const TRAVERSAL_STACK_CAP: usize = 128;
 
 /// Input leaf descriptor for building a [`Bvh4Tree2d`].
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -47,6 +49,14 @@ pub struct RayHit2d {
     pub tie_key: u64,
 }
 
+/// Reusable scratch buffers allowing zero-allocation steady-state 2D `Bvh4` rebuilds.
+#[derive(Clone, Debug, Default)]
+pub struct Bvh4BuildScratch2d {
+    indices: Vec<u32>,
+    left_buf: Vec<u32>,
+    right_buf: Vec<u32>,
+}
+
 /// Compact DFS-ordered 2D 4-wide `Bvh4` tree with inline bilateral 32-bit filters.
 #[derive(Clone, Debug, Default)]
 pub struct Bvh4Tree2d {
@@ -58,24 +68,55 @@ pub struct Bvh4Tree2d {
 
 impl Bvh4Tree2d {
     /// Builds a DFS-ordered 2D `Bvh4` tree using an 8-bin SAH splitter.
-    pub fn build_sah(mut leaves: Vec<Bvh4Leaf2d>) -> Self {
-        if leaves.is_empty() {
-            return Self::default();
+    pub fn build_sah(leaves: Vec<Bvh4Leaf2d>) -> Self {
+        let mut tree = Self::default();
+        let mut scratch = Bvh4BuildScratch2d::default();
+        tree.rebuild_sah_with_scratch(&leaves, &mut scratch);
+        tree
+    }
+
+    /// Rebuilds this tree in-place using reusable `scratch`, performing zero heap allocations
+    /// once capacities are warmed.
+    pub fn rebuild_sah_with_scratch(
+        &mut self,
+        input_leaves: &[Bvh4Leaf2d],
+        scratch: &mut Bvh4BuildScratch2d,
+    ) {
+        self.nodes.clear();
+        self.leaves.clear();
+        if input_leaves.is_empty() {
+            self.root_bounds = Aabb2::EMPTY;
+            self.root_filter = CollisionFilter::NONE;
+            return;
         }
-        let mut nodes = Vec::with_capacity(leaves.len().div_ceil(3).max(1));
-        let mut indices: Vec<u32> = (0..leaves.len() as u32).collect();
-        let ((root_bounds, root_filter), _) = build_node_2d(&leaves, &mut indices, 0, &mut nodes);
-        let mut ordered = Vec::with_capacity(leaves.len());
-        for &idx in &indices {
-            ordered.push(leaves[idx as usize]);
+        assert!(
+            input_leaves.len() <= (CHILD_INDEX_MASK as usize) / 2,
+            "Bvh4Tree2d leaf count exceeds 29-bit index space"
+        );
+        let est_nodes = input_leaves.len().div_ceil(3).max(1);
+        if self.nodes.capacity() < est_nodes {
+            self.nodes.reserve(est_nodes - self.nodes.len());
         }
-        leaves = ordered;
-        Self {
-            nodes,
-            leaves,
-            root_bounds,
-            root_filter,
+        scratch.indices.clear();
+        scratch.indices.reserve(input_leaves.len());
+        for i in 0..input_leaves.len() {
+            scratch.indices.push(i as u32);
         }
+        let ((root_bounds, root_filter), _) = build_node_2d(
+            input_leaves,
+            &mut scratch.indices,
+            0,
+            0,
+            &mut self.nodes,
+            &mut scratch.left_buf,
+            &mut scratch.right_buf,
+        );
+        self.leaves.reserve(input_leaves.len());
+        for &idx in &scratch.indices {
+            self.leaves.push(input_leaves[idx as usize]);
+        }
+        self.root_bounds = root_bounds;
+        self.root_filter = root_filter;
     }
 
     /// Number of stored leaves.
@@ -90,15 +131,19 @@ impl Bvh4Tree2d {
         self.root_bounds
     }
 
-    /// 4-wide SIMD 2D AABB query with inline bilateral 32-bit filter pruning.
-    pub fn query_aabb(
+    /// 4-wide SIMD 2D AABB query invoking `visit` for each matching `leaf_id` with zero alloc.
+    pub fn query_aabb_with<F>(
         &self,
         aabb: Aabb2,
         filter: CollisionFilter,
         mode: SimdMode,
-        out: &mut Vec<u32>,
-    ) {
+        mut visit: F,
+    ) where
+        F: FnMut(u32),
+    {
         if self.nodes.is_empty()
+            || !aabb.min.is_finite()
+            || !aabb.max.is_finite()
             || !self.root_filter.matches(filter)
             || !self.root_bounds.intersects(aabb)
         {
@@ -110,9 +155,20 @@ impl Bvh4Tree2d {
                 tree: self,
                 aabb,
                 filter,
-                out,
+                visit: &mut visit,
             },
         );
+    }
+
+    /// 4-wide SIMD 2D AABB query with inline bilateral 32-bit filter pruning.
+    pub fn query_aabb(
+        &self,
+        aabb: Aabb2,
+        filter: CollisionFilter,
+        mode: SimdMode,
+        out: &mut Vec<u32>,
+    ) {
+        self.query_aabb_with(aabb, filter, mode, |id| out.push(id));
     }
 
     /// 4-wide SIMD 2D raycast with inline bilateral pruning and single-pass tie-breaking.
@@ -126,7 +182,13 @@ impl Bvh4Tree2d {
     where
         F: FnMut(&Bvh4Leaf2d, f32, f32) -> Option<f32>,
     {
-        if self.nodes.is_empty() || ray.max_t < 0.0 || !self.root_filter.matches(filter) {
+        if self.nodes.is_empty()
+            || !ray.origin.is_finite()
+            || !ray.dir.is_finite()
+            || !ray.max_t.is_finite()
+            || ray.max_t < 0.0
+            || !self.root_filter.matches(filter)
+        {
             return None;
         }
         dispatch_simd4(
@@ -144,6 +206,155 @@ impl Bvh4Tree2d {
     pub fn query_self_pairs(&self, out: &mut Vec<(u32, u32)>) {
         if !self.nodes.is_empty() {
             self.self_pairs_node(0, out);
+        }
+    }
+
+    /// Zero-duplicate cross-tree BVTT between `self` and `other` with bilateral filter pruning.
+    pub fn query_cross_pairs(&self, other: &Self, out: &mut Vec<(u32, u32)>) {
+        if self.nodes.is_empty()
+            || other.nodes.is_empty()
+            || !self.root_filter.matches(other.root_filter)
+            || !self.root_bounds.intersects(other.root_bounds)
+        {
+            return;
+        }
+        self.cross_nodes(0, other, 0, out);
+    }
+
+    fn cross_nodes(&self, idx_a: usize, other: &Self, idx_b: usize, out: &mut Vec<(u32, u32)>) {
+        let na = &self.nodes[idx_a];
+        let nb = &other.nodes[idx_b];
+        for (i, &ci) in na.child_id.iter().enumerate() {
+            if ci == EMPTY_SLOT {
+                continue;
+            }
+            let fi = self.slot_filter(idx_a, i);
+            let bi = self.slot_aabb(idx_a, i);
+            for (j, &cj) in nb.child_id.iter().enumerate() {
+                if cj == EMPTY_SLOT {
+                    continue;
+                }
+                let fj = other.slot_filter(idx_b, j);
+                if !fi.matches(fj) {
+                    continue;
+                }
+                let bj = other.slot_aabb(idx_b, j);
+                if bi.intersects(bj) {
+                    self.collide_pair_slots_cross(ci, bi, fi, other, cj, bj, fj, out);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collide_pair_slots_cross(
+        &self,
+        ci: u32,
+        bi: Aabb2,
+        fi: CollisionFilter,
+        other: &Self,
+        cj: u32,
+        bj: Aabb2,
+        fj: CollisionFilter,
+        out: &mut Vec<(u32, u32)>,
+    ) {
+        let i_leaf = (ci & IS_LEAF_BIT) != 0;
+        let j_leaf = (cj & IS_LEAF_BIT) != 0;
+        let idx_i = (ci & CHILD_INDEX_MASK) as usize;
+        let idx_j = (cj & CHILD_INDEX_MASK) as usize;
+        match (i_leaf, j_leaf) {
+            (true, true) => {
+                let a = self.leaves[idx_i].leaf_id;
+                let b = other.leaves[idx_j].leaf_id;
+                out.push((a, b));
+            }
+            (true, false) => other.collide_leaf_vs_node_ext(
+                self.leaves[idx_i].leaf_id,
+                bi,
+                fi,
+                idx_j,
+                false,
+                out,
+            ),
+            (false, true) => {
+                self.collide_leaf_vs_node_ext(other.leaves[idx_j].leaf_id, bj, fj, idx_i, true, out)
+            }
+            (false, false) => {
+                if bi.half_perimeter() >= bj.half_perimeter() {
+                    let na = &self.nodes[idx_i];
+                    for (slot, &c) in na.child_id.iter().enumerate() {
+                        if c == EMPTY_SLOT {
+                            continue;
+                        }
+                        let f = self.slot_filter(idx_i, slot);
+                        if !f.matches(fj) {
+                            continue;
+                        }
+                        let b = self.slot_aabb(idx_i, slot);
+                        if b.intersects(bj) {
+                            self.collide_pair_slots_cross(c, b, f, other, cj, bj, fj, out);
+                        }
+                    }
+                } else {
+                    let nb = &other.nodes[idx_j];
+                    for (slot, &c) in nb.child_id.iter().enumerate() {
+                        if c == EMPTY_SLOT {
+                            continue;
+                        }
+                        let f = other.slot_filter(idx_j, slot);
+                        if !fi.matches(f) {
+                            continue;
+                        }
+                        let b = other.slot_aabb(idx_j, slot);
+                        if bi.intersects(b) {
+                            self.collide_pair_slots_cross(ci, bi, fi, other, c, b, f, out);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn collide_leaf_vs_node_ext(
+        &self,
+        ext_leaf_id: u32,
+        leaf_aabb: Aabb2,
+        leaf_filter: CollisionFilter,
+        node_idx: usize,
+        swapped: bool,
+        out: &mut Vec<(u32, u32)>,
+    ) {
+        let mut stack = [0usize; TRAVERSAL_STACK_CAP];
+        let mut sp = 1usize;
+        stack[0] = node_idx;
+        while sp > 0 {
+            sp -= 1;
+            let cur = stack[sp];
+            let node = &self.nodes[cur];
+            for (slot, &cid) in node.child_id.iter().enumerate() {
+                if cid == EMPTY_SLOT {
+                    continue;
+                }
+                let f = self.slot_filter(cur, slot);
+                if !leaf_filter.matches(f) {
+                    continue;
+                }
+                if !leaf_aabb.intersects(self.slot_aabb(cur, slot)) {
+                    continue;
+                }
+                if (cid & IS_LEAF_BIT) != 0 {
+                    let other_id = self.leaves[(cid & CHILD_INDEX_MASK) as usize].leaf_id;
+                    if swapped {
+                        out.push((other_id, ext_leaf_id));
+                    } else {
+                        out.push((ext_leaf_id, other_id));
+                    }
+                } else {
+                    debug_assert!(sp < stack.len(), "BVH4 traversal stack overflow");
+                    stack[sp] = (cid & CHILD_INDEX_MASK) as usize;
+                    sp += 1;
+                }
+            }
         }
     }
 
@@ -258,7 +469,7 @@ impl Bvh4Tree2d {
         node_idx: usize,
         out: &mut Vec<(u32, u32)>,
     ) {
-        let mut stack = [0usize; 64];
+        let mut stack = [0usize; TRAVERSAL_STACK_CAP];
         let mut sp = 1usize;
         stack[0] = node_idx;
         let leaf_id = self.leaves[leaf_slot].leaf_id;
@@ -286,6 +497,7 @@ impl Bvh4Tree2d {
                         (other_id, leaf_id)
                     });
                 } else {
+                    debug_assert!(sp < stack.len(), "BVH4 traversal stack overflow");
                     stack[sp] = (cid & CHILD_INDEX_MASK) as usize;
                     sp += 1;
                 }
@@ -319,14 +531,14 @@ impl StaticChunkBvh4_2d {
     }
 }
 
-struct AabbQuery2d<'a> {
+struct AabbQuery2d<'a, F> {
     tree: &'a Bvh4Tree2d,
     aabb: Aabb2,
     filter: CollisionFilter,
-    out: &'a mut Vec<u32>,
+    visit: &'a mut F,
 }
 
-impl Simd4Dispatch for AabbQuery2d<'_> {
+impl<F: FnMut(u32)> Simd4Dispatch for AabbQuery2d<'_, F> {
     type Output = ();
 
     #[inline(always)]
@@ -339,7 +551,7 @@ impl Simd4Dispatch for AabbQuery2d<'_> {
         let q_memberships = s.splat_u32(self.filter.memberships);
         let zero_u = s.splat_u32(0);
 
-        let mut stack = [0usize; 128];
+        let mut stack = [0usize; TRAVERSAL_STACK_CAP];
         let mut sp = 1usize;
         stack[0] = 0;
 
@@ -372,9 +584,9 @@ impl Simd4Dispatch for AabbQuery2d<'_> {
                     continue;
                 }
                 if (cid & IS_LEAF_BIT) != 0 {
-                    self.out
-                        .push(self.tree.leaves[(cid & CHILD_INDEX_MASK) as usize].leaf_id);
+                    (self.visit)(self.tree.leaves[(cid & CHILD_INDEX_MASK) as usize].leaf_id);
                 } else {
+                    debug_assert!(sp < stack.len(), "BVH4 stack overflow");
                     stack[sp] = (cid & CHILD_INDEX_MASK) as usize;
                     sp += 1;
                 }
@@ -403,7 +615,13 @@ fn ray_axis_slab_2d<S: Simd4>(
         let inv = s.splat_f32(1.0 / dir);
         let t0 = s.mul(s.sub(bmin, vo), inv);
         let t1 = s.mul(s.sub(bmax, vo), inv);
-        (s.min(t0, t1), s.max(t0, t1), s.cmp_le(bmin, bmax))
+        let tmin = s.min(t0, t1);
+        let tmax = s.max(t0, t1);
+        // Ize (2013) robust BVH ray-box slab bound: widen `tmax` outward by 4 ULP while keeping
+        // `tmin` exact.
+        let eps4 = s.splat_f32(4.0 * f32::EPSILON);
+        let hi_adj = s.add(tmax, s.mul(s.abs(tmax), eps4));
+        (tmin, hi_adj, s.cmp_le(bmin, bmax))
     } else {
         let inside = s.mask_and(s.cmp_le(bmin, vo), s.cmp_le(vo, bmax));
         (
@@ -429,14 +647,15 @@ where
 
         let mut best: Option<RayHit2d> = None;
         let mut best_t = self.ray.max_t;
-        let mut stack = [(0usize, 0.0f32); 128];
+        let mut stack = [(0usize, 0.0f32); TRAVERSAL_STACK_CAP];
         let mut sp = 1usize;
         stack[0] = (0, 0.0);
 
         while sp > 0 {
             sp -= 1;
             let (node_idx, node_t) = stack[sp];
-            if node_t > best_t {
+            let best_t_pad = best_t + (abs_f32(best_t) * (4.0 * f32::EPSILON));
+            if node_t > best_t_pad {
                 continue;
             }
             let node = &self.tree.nodes[node_idx];
@@ -455,7 +674,7 @@ where
                 s.load_f32s(&node.max_y),
             );
             let t_enter = s.max(s.max(tx_min, ty_min), zero_f);
-            let t_exit = s.min(s.min(tx_max, ty_max), s.splat_f32(best_t));
+            let t_exit = s.min(s.min(tx_max, ty_max), s.splat_f32(best_t_pad));
             let mem_ok = s.mask_not(s.cmp_eq_u32(
                 s.bit_and_u32(s.load_u32s(&node.memberships), q_filters),
                 zero_u,
@@ -486,7 +705,7 @@ where
                     continue;
                 }
                 let entry_t = t_arr[slot];
-                if entry_t > best_t {
+                if entry_t > best_t + (abs_f32(best_t) * (4.0 * f32::EPSILON)) {
                     continue;
                 }
                 if (cid & IS_LEAF_BIT) != 0 {
@@ -505,9 +724,10 @@ where
                             }
                         };
                         if better {
-                            best_t = hit_t;
+                            let canon_t = canonicalize_zero_f32(hit_t);
+                            best_t = canon_t;
                             best = Some(RayHit2d {
-                                t: hit_t,
+                                t: canon_t,
                                 leaf_id: leaf.leaf_id,
                                 tie_key: leaf.tie_key,
                             });
@@ -529,6 +749,7 @@ where
             }
             for item in child_hits.iter().take(child_count) {
                 if item.1 <= best_t {
+                    debug_assert!(sp < stack.len(), "BVH4 stack overflow");
                     stack[sp] = *item;
                     sp += 1;
                 }
@@ -542,7 +763,10 @@ fn build_node_2d(
     leaves: &[Bvh4Leaf2d],
     indices: &mut [u32],
     base_offset: usize,
+    depth: usize,
     nodes: &mut Vec<Bvh4Node2d>,
+    left_buf: &mut Vec<u32>,
+    right_buf: &mut Vec<u32>,
 ) -> ((Aabb2, CollisionFilter), u32) {
     let node_idx = nodes.len();
     nodes.push(Bvh4Node2d::EMPTY);
@@ -555,14 +779,25 @@ fn build_node_2d(
             *slot = (i, i + 1);
         }
         range_count = indices.len();
+    } else if depth >= MAX_SAH_DEPTH {
+        let n = indices.len();
+        let q1 = n / 4;
+        let q2 = n / 2;
+        let q3 = (3 * n) / 4;
+        for (a, b) in [(0, q1), (q1, q2), (q2, q3), (q3, n)] {
+            if b > a {
+                ranges[range_count] = (a, b);
+                range_count += 1;
+            }
+        }
     } else {
-        let mid = sah_partition_2d(leaves, indices);
+        let mid = sah_partition_2d(leaves, indices, left_buf, right_buf);
         let (left, right) = indices.split_at_mut(mid);
         if left.len() <= 1 {
             ranges[range_count] = (0, mid);
             range_count += 1;
         } else {
-            let lmid = sah_partition_2d(leaves, left);
+            let lmid = sah_partition_2d(leaves, left, left_buf, right_buf);
             ranges[range_count] = (0, lmid);
             ranges[range_count + 1] = (lmid, mid);
             range_count += 2;
@@ -571,7 +806,7 @@ fn build_node_2d(
             ranges[range_count] = (mid, indices.len());
             range_count += 1;
         } else {
-            let rmid = sah_partition_2d(leaves, right);
+            let rmid = sah_partition_2d(leaves, right, left_buf, right_buf);
             ranges[range_count] = (mid, mid + rmid);
             ranges[range_count + 1] = (mid + rmid, indices.len());
             range_count += 2;
@@ -594,8 +829,15 @@ fn build_node_2d(
             };
             (leaf.bounds, leaf.filter, IS_LEAF_BIT | open | leaf_slot)
         } else {
-            let ((b, f), child_node) =
-                build_node_2d(leaves, &mut indices[start..end], base_offset + start, nodes);
+            let ((b, f), child_node) = build_node_2d(
+                leaves,
+                &mut indices[start..end],
+                base_offset + start,
+                depth + 1,
+                nodes,
+                left_buf,
+                right_buf,
+            );
             let open = if f.filters == u32::MAX {
                 ALL_FILTERS_OPEN_BIT
             } else {
@@ -624,7 +866,12 @@ fn build_node_2d(
     )
 }
 
-fn sah_partition_2d(leaves: &[Bvh4Leaf2d], indices: &mut [u32]) -> usize {
+fn sah_partition_2d(
+    leaves: &[Bvh4Leaf2d],
+    indices: &mut [u32],
+    left_buf: &mut Vec<u32>,
+    right_buf: &mut Vec<u32>,
+) -> usize {
     let mut centroid_bounds = Aabb2::EMPTY;
     for &idx in indices.iter() {
         let b = leaves[idx as usize].bounds;
@@ -689,8 +936,8 @@ fn sah_partition_2d(leaves: &[Bvh4Leaf2d], indices: &mut [u32]) -> usize {
         return indices.len() / 2;
     }
 
-    let mut left_buf = Vec::with_capacity(indices.len());
-    let mut right_buf = Vec::with_capacity(indices.len());
+    left_buf.clear();
+    right_buf.clear();
     for &idx in indices.iter() {
         if bin_of(leaves[idx as usize].bounds) <= best_split {
             left_buf.push(idx);
@@ -702,8 +949,8 @@ fn sah_partition_2d(leaves: &[Bvh4Leaf2d], indices: &mut [u32]) -> usize {
         return indices.len() / 2;
     }
     let split = left_buf.len();
-    indices[..split].copy_from_slice(&left_buf);
-    indices[split..].copy_from_slice(&right_buf);
+    indices[..split].copy_from_slice(left_buf);
+    indices[split..].copy_from_slice(right_buf);
     split
 }
 
@@ -761,5 +1008,102 @@ mod tests {
             .expect("expected 2D hit");
         assert_eq!(hit_s, hit_w);
         assert_eq!(hit_w.leaf_id, 0);
+    }
+
+    #[test]
+    fn bvh2d_handles_188_coincident_leaves_boundary_ray_and_nan_rejection() {
+        // 188 degenerate overlapping leaves (previously could exceed fixed traversal depth).
+        let leaves: Vec<Bvh4Leaf2d> = (0..188u32)
+            .map(|i| Bvh4Leaf2d {
+                bounds: Aabb2::new(Vec2::new(0.0, 0.0), Vec2::new(1.0, 1.0)),
+                leaf_id: i,
+                tie_key: i as u64,
+                filter: CollisionFilter::ALL,
+            })
+            .collect();
+        let tree = Bvh4Tree2d::build_sah(leaves);
+        let mut pairs = Vec::new();
+        tree.query_self_pairs(&mut pairs);
+        assert_eq!(pairs.len(), 188 * 187 / 2);
+
+        let mut aabb_hits = 0usize;
+        tree.query_aabb_with(
+            Aabb2::new(Vec2::new(0.25, 0.25), Vec2::new(0.75, 0.75)),
+            CollisionFilter::ALL,
+            SimdMode::Wide4,
+            |_| aabb_hits += 1,
+        );
+        assert_eq!(aabb_hits, 188);
+
+        // Conservative 4-ULP outward slab: grazing corner at `21 * (1/7)` must not miss due to
+        // reciprocal rounding.
+        let corner_tree = Bvh4Tree2d::build_sah(alloc::vec![Bvh4Leaf2d {
+            bounds: Aabb2::new(Vec2::new(3.0, 3.0), Vec2::new(3.0, 3.0)),
+            leaf_id: 7,
+            tie_key: 7,
+            filter: CollisionFilter::ALL,
+        }]);
+        let grazing_ray = Ray2d {
+            origin: Vec2::ZERO,
+            dir: Vec2::new(1.0 / 7.0, 1.0 / 7.0),
+            max_t: 25.0,
+        };
+        let hit = corner_tree.cast_ray(
+            grazing_ray,
+            CollisionFilter::ALL,
+            SimdMode::Wide4,
+            |_, t, _| Some(t),
+        );
+        assert!(
+            hit.is_some(),
+            "grazing 21*(1/7) ray must not miss AABB slab"
+        );
+
+        // NaN ray parameters must be rejected safely.
+        assert!(
+            corner_tree
+                .cast_ray(
+                    Ray2d {
+                        origin: Vec2::ZERO,
+                        dir: Vec2::new(f32::NAN, 1.0),
+                        max_t: 10.0,
+                    },
+                    CollisionFilter::ALL,
+                    SimdMode::Wide4,
+                    |_, t, _| Some(t),
+                )
+                .is_none()
+        );
+        assert!(
+            corner_tree
+                .cast_ray(
+                    Ray2d {
+                        origin: Vec2::ZERO,
+                        dir: Vec2::X,
+                        max_t: f32::NAN,
+                    },
+                    CollisionFilter::ALL,
+                    SimdMode::Wide4,
+                    |_, t, _| Some(t),
+                )
+                .is_none()
+        );
+
+        // Cross-tree pairs preserve `(self_id, other_id)` order even when `self_id > other_id`.
+        let tree_a = Bvh4Tree2d::build_sah(alloc::vec![Bvh4Leaf2d {
+            bounds: Aabb2::new(Vec2::ZERO, Vec2::splat(1.0)),
+            leaf_id: 99,
+            tie_key: 99,
+            filter: CollisionFilter::ALL,
+        }]);
+        let tree_b = Bvh4Tree2d::build_sah(alloc::vec![Bvh4Leaf2d {
+            bounds: Aabb2::new(Vec2::ZERO, Vec2::splat(1.0)),
+            leaf_id: 3,
+            tie_key: 3,
+            filter: CollisionFilter::ALL,
+        }]);
+        let mut cross = Vec::new();
+        tree_a.query_cross_pairs(&tree_b, &mut cross);
+        assert_eq!(cross, alloc::vec![(99, 3)]);
     }
 }

@@ -1,20 +1,51 @@
 //! Branchless Cephes SIMD & scalar transcendentals (ADR-0002).
 //!
 //! Uses 3-step Cody-Waite range reduction with 2-instruction IEEE-754 magic-constant RNE quadrant
-//! rounding (avoiding WASM `i32x4_trunc_sat_f32x4`), zero hardware FMA, `(0, 0) -> +0.0` guard
-//! in `atan2`, and `[-1, 1]` clamping on `asin`/`acos`. Bit-exact across all 5 SIMD backends.
+//! rounding (avoiding WASM `i32x4_trunc_sat_f32x4`), pure `#![no_std]` `f64` huge-angle modular
+//! reduction preserving sign, zero hardware FMA, `(0, 0) -> +0.0` guard in `atan2`, cancellation-
+//! free `acos` near `1.0`, and strict `NaN` propagation. Bit-exact across all 5 SIMD backends.
 
-use core::f32::consts::{FRAC_2_PI, FRAC_PI_2, FRAC_PI_4, PI, TAU};
+use core::f32::consts::{FRAC_2_PI, FRAC_PI_2, FRAC_PI_4, PI};
 
-use crate::simd::{Scalar4Token, Simd};
+use crate::simd::{MAX_SIMD_LANES, Scalar4Token, Simd};
 
 // 3-step Cody-Waite split of PI/2 (identical to Jolt Cephes `Vec4::SinCos`).
 const DP1: f32 = 1.570_312_5;
 const DP2: f32 = 0.000_483_751_3;
 const DP3: f32 = 7.549_79e-8;
 
-// Maximum magnitude directly reduced without pre-modulo (keeps `quadrant <= 2^16`).
+// Maximum magnitude directly reduced without `f64` modular wrap (keeps `quadrant <= 2^16`).
 const MAX_DIRECT_RAD: f32 = 100_000.0;
+
+/// Pure `#![no_std]` exact IEEE-754 `f64` modular wrap of a non-negative `f32` into `[-PI, PI]`.
+///
+/// Cold path invoked only when any lane has `|angle| > 100_000.0`. Uses deterministic binary
+/// power-of-two subtraction of `f64::consts::TAU` (zero `libm` dependency, bit-exact on every ISA).
+#[inline]
+fn reduce_huge_nonneg_to_signed_pi(x: f32) -> f32 {
+    if !x.is_finite() {
+        return f32::NAN;
+    }
+    let tau = core::f64::consts::TAU;
+    let mut rem = x as f64;
+    if rem >= tau {
+        // Find largest `2^p * tau <= rem` via IEEE exponent difference (pure integer/f64 math).
+        let mut step = tau;
+        while step * 2.0 <= rem && (step * 2.0).is_finite() {
+            step *= 2.0;
+        }
+        while rem >= tau {
+            if rem >= step {
+                rem -= step;
+            }
+            step *= 0.5;
+        }
+    }
+    if rem > core::f64::consts::PI {
+        rem -= tau;
+    }
+    rem as f32
+}
 
 /// Computes `(sin(x), cos(x))` across all lanes of `x` with ~1–2 ULP accuracy and bit-exact
 /// parity across `Scalar4`, `Sse2`, `Avx2`, `Neon`, and `Wasm128`.
@@ -22,16 +53,25 @@ const MAX_DIRECT_RAD: f32 = 100_000.0;
 pub fn sin_cos_simd<S: Simd>(s: S, angle: S::F32s) -> (S::F32s, S::F32s) {
     let sign_mask = s.splat_u32(0x8000_0000);
     let angle_bits = s.f32_to_bits(angle);
-    let sin_sign_in = s.bit_and_u32(angle_bits, sign_mask);
+    let mut sin_sign_in = s.bit_and_u32(angle_bits, sign_mask);
     let mut x = s.abs(angle);
 
-    // Pre-reduce huge angles (> 100k rad) by multiples of TAU so `quadrant <= 2^16`.
-    let huge = s.cmp_gt(x, s.splat_f32(MAX_DIRECT_RAD));
+    // Cold path for huge or non-finite angles (`|x| > 100k rad` or `Inf`/`NaN`):
+    // reduces in `f64` mod `TAU` while preserving the remainder's sign bit in `sin_sign_in`.
+    let huge = s.mask_not(s.cmp_le(x, s.splat_f32(MAX_DIRECT_RAD)));
     if s.any_true(huge) {
-        let inv_tau = s.splat_f32(1.0 / TAU);
-        let (k, _) = s.round_rne_magic(s.mul(x, inv_tau));
-        let wrapped = s.abs(s.sub(x, s.mul(k, s.splat_f32(TAU))));
-        x = s.select(huge, wrapped, x);
+        let mut buf = [0.0f32; MAX_SIMD_LANES];
+        s.store_f32s(x, &mut buf[..S::LANES]);
+        for lane in buf.iter_mut().take(S::LANES) {
+            if *lane > MAX_DIRECT_RAD || !lane.is_finite() {
+                *lane = reduce_huge_nonneg_to_signed_pi(*lane);
+            }
+        }
+        let rem = s.load_f32s(&buf[..S::LANES]);
+        let rem_sign = s.bit_and_u32(s.f32_to_bits(rem), sign_mask);
+        let flip_sin = s.select_u32(huge, rem_sign, s.splat_u32(0));
+        sin_sign_in = s.bit_xor_u32(sin_sign_in, flip_sin);
+        x = s.select(huge, s.abs(rem), x);
     }
 
     // Nearest quadrant via magic-constant RNE (`x * (2/PI)` rounded to nearest integer).
@@ -66,7 +106,6 @@ pub fn sin_cos_simd<S: Simd>(s: S, angle: S::F32s) -> (S::F32s, S::F32s) {
     // Quadrant selection bits:
     // bit0 == 1 swaps sin/cos; bit1 flips sin sign; (bit0 ^ bit1) flips cos sign.
     let one_u = s.splat_u32(1);
-    let zero_u = s.splat_u32(0);
     let bit0 = s.bit_and_u32(q_bits, one_u);
     let bit1 = s.bit_and_u32(s.shr_u32::<1>(q_bits), one_u);
     let swap_mask = s.cmp_eq_u32(bit0, one_u);
@@ -81,17 +120,21 @@ pub fn sin_cos_simd<S: Simd>(s: S, angle: S::F32s) -> (S::F32s, S::F32s) {
         s.bits_to_f32(s.bit_xor_u32(s.f32_to_bits(sin_mag), s.bit_xor_u32(sin_sign_in, sin_flip)));
     let out_cos = s.bits_to_f32(s.bit_xor_u32(s.f32_to_bits(cos_mag), cos_flip));
 
-    // Ensure `zero_u` isn't flagged unused if simplified later.
-    let _ = zero_u;
-    (s.canonicalize_zero(out_sin), s.canonicalize_zero(out_cos))
+    // Propagate NaN on non-finite lanes (`x != x`).
+    let finite_lane = s.cmp_eq(x, x);
+    let nan = s.splat_f32(f32::NAN);
+    let final_sin = s.select(finite_lane, s.canonicalize_zero(out_sin), nan);
+    let final_cos = s.select(finite_lane, s.canonicalize_zero(out_cos), nan);
+    (final_sin, final_cos)
 }
 
-/// Computes `asin(x)` clamped to `[-1, 1]` across all SIMD lanes (`[-PI/2, PI/2]`).
+/// Computes `asin(x)` clamped to `[-1, 1]` across all SIMD lanes (`[-PI/2, PI/2]`), propagating `NaN`.
 #[inline(always)]
 pub fn asin_simd<S: Simd>(s: S, input: S::F32s) -> S::F32s {
     let sign_mask = s.splat_u32(0x8000_0000);
     let in_sign = s.bit_and_u32(s.f32_to_bits(input), sign_mask);
-    let a = s.min(s.abs(input), s.splat_f32(1.0));
+    // Operand order `min(1.0, |x|)` clamps finite `|x| > 1` to `1.0` while preserving `NaN`!
+    let a = s.min(s.splat_f32(1.0), s.abs(input));
 
     let z1 = s.mul(a, a);
     let z2 = s.mul(s.splat_f32(0.5), s.sub(s.splat_f32(1.0), a));
@@ -115,16 +158,28 @@ pub fn asin_simd<S: Simd>(s: S, input: S::F32s) -> S::F32s {
 
     let high = s.sub(s.splat_f32(FRAC_PI_2), s.add(p, p));
     let mag = s.select(greater, high, p);
-    s.canonicalize_zero(s.bits_to_f32(s.bit_xor_u32(s.f32_to_bits(mag), in_sign)))
+    let valid = s.cmp_eq(input, input);
+    let signed = s.canonicalize_zero(s.bits_to_f32(s.bit_xor_u32(s.f32_to_bits(mag), in_sign)));
+    s.select(valid, signed, s.splat_f32(f32::NAN))
 }
 
-/// Computes `acos(x)` clamped to `[-1, 1]` across all SIMD lanes (`[0, PI]`).
+/// Computes `acos(x)` clamped to `[-1, 1]` across all SIMD lanes (`[0, PI]`), preserving ~1–2 ULP
+/// accuracy near `x -> +1.0` via `2 * asin(sqrt((1 - x) / 2))` and propagating `NaN`.
 #[inline(always)]
 pub fn acos_simd<S: Simd>(s: S, input: S::F32s) -> S::F32s {
-    s.canonicalize_zero(s.sub(s.splat_f32(FRAC_PI_2), asin_simd(s, input)))
+    let one = s.splat_f32(1.0);
+    let half = s.splat_f32(0.5);
+    let high_mask = s.cmp_gt(input, half);
+    // Near +1.0: `acos(x) = 2 * asin(sqrt(max(0, (1 - x) / 2)))` avoids `PI/2 - asin(x)` cancellation.
+    let half_diff = s.max_zero(s.mul(half, s.sub(one, input)));
+    let high_acos = s.mul(s.splat_f32(2.0), asin_simd(s, s.sqrt(half_diff)));
+    let std_acos = s.sub(s.splat_f32(FRAC_PI_2), asin_simd(s, input));
+    let valid = s.cmp_eq(input, input);
+    let res = s.canonicalize_zero(s.select(high_mask, high_acos, std_acos));
+    s.select(valid, res, s.splat_f32(f32::NAN))
 }
 
-/// Computes `atan(x)` across all SIMD lanes (`[-PI/2, PI/2]`).
+/// Computes `atan(x)` across all SIMD lanes (`[-PI/2, PI/2]`), propagating `NaN`.
 #[inline(always)]
 pub fn atan_simd<S: Simd>(s: S, input: S::F32s) -> S::F32s {
     let sign_mask = s.splat_u32(0x8000_0000);
@@ -157,10 +212,13 @@ pub fn atan_simd<S: Simd>(s: S, input: S::F32s) -> S::F32s {
     p = s.add(p, x);
     y = s.add(y, p);
 
-    s.canonicalize_zero(s.bits_to_f32(s.bit_xor_u32(s.f32_to_bits(y), in_sign)))
+    let valid = s.cmp_eq(input, input);
+    let signed = s.canonicalize_zero(s.bits_to_f32(s.bit_xor_u32(s.f32_to_bits(y), in_sign)));
+    s.select(valid, signed, s.splat_f32(f32::NAN))
 }
 
-/// Computes `atan2(y, x)` across all SIMD lanes (`[-PI, PI]`), returning `+0.0` for `(0, 0)`.
+/// Computes `atan2(y, x)` across all SIMD lanes (`[-PI, PI]`), returning `+0.0` for `(±0, ±0)`
+/// and propagating `NaN` when either operand is `NaN`.
 #[inline(always)]
 pub fn atan2_simd<S: Simd>(s: S, y: S::F32s, x: S::F32s) -> S::F32s {
     let sign_mask = s.splat_u32(0x8000_0000);
@@ -185,7 +243,9 @@ pub fn atan2_simd<S: Simd>(s: S, y: S::F32s, x: S::F32s) -> S::F32s {
     // Apply sign of `y`.
     angle = s.bits_to_f32(s.bit_xor_u32(s.f32_to_bits(angle), y_sign));
     // Box3D `(0, 0) -> +0.0` guard prevents `0/0 = NaN` or `±PI/2` on origin input.
-    s.canonicalize_zero(s.select(both_zero, zero, angle))
+    let finite_res = s.canonicalize_zero(s.select(both_zero, zero, angle));
+    let valid = s.mask_and(s.cmp_eq(y, y), s.cmp_eq(x, x));
+    s.select(valid, finite_res, s.splat_f32(f32::NAN))
 }
 
 /// Deterministic scalar `(sin(x), cos(x))` using the exact same Cephes path as SIMD.
@@ -195,19 +255,19 @@ pub fn sin_cos(angle: f32) -> (f32, f32) {
     (s.0[0], c.0[0])
 }
 
-/// Deterministic scalar `asin(x)` clamped to `[-1, 1]`.
+/// Deterministic scalar `asin(x)` clamped to `[-1, 1]` (propagates `NaN`).
 #[inline]
 pub fn asin(x: f32) -> f32 {
     asin_simd(Scalar4Token, Scalar4Token.splat_f32(x)).0[0]
 }
 
-/// Deterministic scalar `acos(x)` clamped to `[-1, 1]`.
+/// Deterministic scalar `acos(x)` clamped to `[-1, 1]` (propagates `NaN`).
 #[inline]
 pub fn acos(x: f32) -> f32 {
     acos_simd(Scalar4Token, Scalar4Token.splat_f32(x)).0[0]
 }
 
-/// Deterministic scalar `atan2(y, x)` returning `+0.0` on `(0.0, 0.0)`.
+/// Deterministic scalar `atan2(y, x)` returning `+0.0` on `(±0.0, ±0.0)` and propagating `NaN`.
 #[inline]
 pub fn atan2(y: f32, x: f32) -> f32 {
     atan2_simd(
@@ -220,6 +280,8 @@ pub fn atan2(y: f32, x: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec::Vec;
+
     use super::*;
     use crate::fp_guard::DeterministicFpGuard;
     use crate::simd::{SimdDispatch, SimdLevel, dispatch_simd};
@@ -277,9 +339,9 @@ mod tests {
     fn trig_matches_f64_oracle_and_is_bit_exact_across_backends() {
         let _guard = DeterministicFpGuard::enter();
         let angles = [
-            -1000.0, -PI, -FRAC_PI_2, -0.0, 0.0, FRAC_PI_4, 12.345, 250_000.0,
+            -100_001.0, -PI, -FRAC_PI_2, -0.0, 0.0, FRAC_PI_4, 100_002.0, 1.0e8,
         ];
-        let unit_vals = [-1.05, -1.0, -0.75, -0.25, 0.0, 0.5, 0.999, 1.05];
+        let unit_vals = [-1.05, -1.0, -0.75, -0.25, 0.0, 0.5, 0.999_999_94, 1.05];
         let ys = [0.0, 0.0, 1.0, -1.0, 3.0, -3.0, 0.0, -0.0];
         let xs = [0.0, -1.0, 0.0, 0.0, 4.0, -4.0, 1.0, -1.0];
 
@@ -293,10 +355,26 @@ mod tests {
             },
         );
 
+        let mut other_levels = Vec::new();
         #[cfg(all(target_arch = "x86_64", not(miri)))]
         {
-            let sse = dispatch_simd(
-                SimdLevel::Sse2,
+            other_levels.push(SimdLevel::Sse2);
+            if crate::simd::Avx2Token::try_new().is_some() {
+                other_levels.push(SimdLevel::Avx2);
+            }
+        }
+        #[cfg(all(target_arch = "aarch64", not(miri)))]
+        {
+            other_levels.push(SimdLevel::Neon);
+        }
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+        {
+            other_levels.push(SimdLevel::Wasm128);
+        }
+
+        for level in other_levels {
+            let got = dispatch_simd(
+                level,
                 TrigParityKernel {
                     angles,
                     unit_vals,
@@ -304,45 +382,63 @@ mod tests {
                     xs,
                 },
             );
-            assert_eq!(sse, baseline, "SSE2 trig diverged from Scalar4");
+            assert_eq!(got, baseline, "{level:?} trig diverged from Scalar4");
+        }
+        assert_eq!(baseline.sin_bits[4], 0.0_f32.to_bits());
 
-            if crate::simd::Avx2Token::try_new().is_some() {
-                let avx = dispatch_simd(
-                    SimdLevel::Avx2,
-                    TrigParityKernel {
-                        angles,
-                        unit_vals,
-                        ys,
-                        xs,
-                    },
-                );
-                assert_eq!(avx, baseline, "AVX2 W8 trig diverged from Scalar4");
-            }
+        // Verify accuracy against f64 reference across gameplay AND huge angles (`100_001..1e8`).
+        for &x in &[
+            -250_000.0_f32,
+            -100_001.0,
+            100_001.0,
+            100_002.0,
+            250_000.0,
+            1.0e8,
+        ] {
+            let (s, c) = sin_cos(x);
+            let rs = (x as f64).sin() as f32;
+            let rc = (x as f64).cos() as f32;
+            assert!(
+                crate::math::abs_f32(s - rs) < 1.5e-5,
+                "huge sin({x}): got {s}, ref {rs}"
+            );
+            assert!(
+                crate::math::abs_f32(c - rc) < 1.5e-5,
+                "huge cos({x}): got {c}, ref {rc}"
+            );
         }
 
-        // Verify accuracy against f64 standard reference on normal gameplay range.
         for i in -200..=200 {
             let x = (i as f32) * 0.137;
             let (s, c) = sin_cos(x);
             let rs = (x as f64).sin() as f32;
             let rc = (x as f64).cos() as f32;
-            assert!(
-                crate::math::abs_f32(s - rs) < 1.5e-6,
-                "sin({x}): got {s}, ref {rs}"
-            );
-            assert!(
-                crate::math::abs_f32(c - rc) < 1.5e-6,
-                "cos({x}): got {c}, ref {rc}"
-            );
+            assert!(crate::math::abs_f32(s - rs) < 1.5e-6);
+            assert!(crate::math::abs_f32(c - rc) < 1.5e-6);
         }
 
-        // Verify atan2(0, 0) guard and quadrant signs.
+        // Verify cancellation-free `acos` near +1.0 (`0x3f7fffff` audit regression guard).
+        let near_one = f32::from_bits(0x3f7f_ffff);
+        let ref_acos = (near_one as f64).acos() as f32;
+        let got_acos = acos(near_one);
+        let ulp_diff = got_acos.to_bits().abs_diff(ref_acos.to_bits());
+        assert!(
+            ulp_diff <= 4,
+            "acos(0x3f7fffff) ULP drift too large: got {got_acos}, ref {ref_acos}, ulp={ulp_diff}"
+        );
+
+        // Verify NaN propagation and atan2(0, 0) guard.
+        assert!(asin(f32::NAN).is_nan());
+        assert!(acos(f32::NAN).is_nan());
+        assert!(atan2(f32::NAN, 0.0).is_nan());
+        assert!(atan2(0.0, f32::NAN).is_nan());
+        assert!(sin_cos(f32::INFINITY).0.is_nan());
         assert_eq!(atan2(0.0, 0.0).to_bits(), 0.0_f32.to_bits());
         assert!(crate::math::abs_f32(atan2(1.0, 0.0) - FRAC_PI_2) < 1.0e-6);
         assert!(crate::math::abs_f32(atan2(-1.0, 0.0) + FRAC_PI_2) < 1.0e-6);
         assert!(crate::math::abs_f32(atan2(0.0, -1.0) - PI) < 1.0e-6);
 
-        // Verify asin/acos clamp outside [-1, 1] without returning NaN.
+        // Verify asin/acos finite clamp outside [-1, 1] without returning NaN.
         assert!(asin(1.05).is_finite());
         assert!(acos(-1.05).is_finite());
         for i in -100..=100 {

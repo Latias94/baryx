@@ -255,13 +255,15 @@ impl Simd for Sse2Token {
 
     #[inline(always)]
     fn shl_u32<const N: i32>(self, a: Self::U32s) -> Self::U32s {
-        // SAFETY: SSE2 is baseline; immediate shift is compile-time constant.
+        const { assert!(N >= 0 && N < 32, "shl_u32 shift amount must be in 0..32") };
+        // SAFETY: SSE2 is baseline; immediate shift is compile-time validated in `0..32`.
         unsafe { _mm_slli_epi32::<N>(a) }
     }
 
     #[inline(always)]
     fn shr_u32<const N: i32>(self, a: Self::U32s) -> Self::U32s {
-        // SAFETY: SSE2 is baseline; immediate shift is compile-time constant.
+        const { assert!(N >= 0 && N < 32, "shr_u32 shift amount must be in 0..32") };
+        // SAFETY: SSE2 is baseline; immediate shift is compile-time validated in `0..32`.
         unsafe { _mm_srli_epi32::<N>(a) }
     }
 
@@ -273,14 +275,14 @@ impl Simd for Sse2Token {
 
     #[inline(always)]
     fn embed_index(self, positive_val: Self::F32s, base_index: u32) -> Self::F32s {
-        // SAFETY: SSE2 is baseline; embeds 7-bit unique index into low mantissa bits.
+        // SAFETY: SSE2 is baseline; clears sign bit (`-0.0`) and low 7 mantissa bits.
         unsafe {
             let bits = _mm_castps_si128(positive_val);
-            let cleared = _mm_and_si128(bits, _mm_set1_epi32(!0x7F_i32));
+            let cleared = _mm_and_si128(bits, _mm_set1_epi32((!0x8000_007F_u32) as i32));
             let lanes = _mm_set_epi32(
-                ((base_index + 3) & 0x7F) as i32,
-                ((base_index + 2) & 0x7F) as i32,
-                ((base_index + 1) & 0x7F) as i32,
+                (base_index.wrapping_add(3) & 0x7F) as i32,
+                (base_index.wrapping_add(2) & 0x7F) as i32,
+                (base_index.wrapping_add(1) & 0x7F) as i32,
                 (base_index & 0x7F) as i32,
             );
             _mm_castsi128_ps(_mm_or_si128(cleared, lanes))
@@ -626,13 +628,15 @@ impl Simd for Avx2Token {
 
     #[inline(always)]
     fn shl_u32<const N: i32>(self, a: Self::U32s) -> Self::U32s {
-        // SAFETY: `Avx2Token` witness guarantees `avx2`.
+        const { assert!(N >= 0 && N < 32, "shl_u32 shift amount must be in 0..32") };
+        // SAFETY: `Avx2Token` witness guarantees `avx2`; `N` validated in `0..32`.
         unsafe { _mm256_slli_epi32::<N>(a) }
     }
 
     #[inline(always)]
     fn shr_u32<const N: i32>(self, a: Self::U32s) -> Self::U32s {
-        // SAFETY: `Avx2Token` witness guarantees `avx2`.
+        const { assert!(N >= 0 && N < 32, "shr_u32 shift amount must be in 0..32") };
+        // SAFETY: `Avx2Token` witness guarantees `avx2`; `N` validated in `0..32`.
         unsafe { _mm256_srli_epi32::<N>(a) }
     }
 
@@ -644,18 +648,18 @@ impl Simd for Avx2Token {
 
     #[inline(always)]
     fn embed_index(self, positive_val: Self::F32s, base_index: u32) -> Self::F32s {
-        // SAFETY: `Avx2Token` witness guarantees `avx2`.
+        // SAFETY: `Avx2Token` witness guarantees `avx2`; clears sign bit (`-0.0`) and low 7 bits.
         unsafe {
             let bits = _mm256_castps_si256(positive_val);
-            let cleared = _mm256_and_si256(bits, _mm256_set1_epi32(!0x7F_i32));
+            let cleared = _mm256_and_si256(bits, _mm256_set1_epi32((!0x8000_007F_u32) as i32));
             let lanes = _mm256_set_epi32(
-                ((base_index + 7) & 0x7F) as i32,
-                ((base_index + 6) & 0x7F) as i32,
-                ((base_index + 5) & 0x7F) as i32,
-                ((base_index + 4) & 0x7F) as i32,
-                ((base_index + 3) & 0x7F) as i32,
-                ((base_index + 2) & 0x7F) as i32,
-                ((base_index + 1) & 0x7F) as i32,
+                (base_index.wrapping_add(7) & 0x7F) as i32,
+                (base_index.wrapping_add(6) & 0x7F) as i32,
+                (base_index.wrapping_add(5) & 0x7F) as i32,
+                (base_index.wrapping_add(4) & 0x7F) as i32,
+                (base_index.wrapping_add(3) & 0x7F) as i32,
+                (base_index.wrapping_add(2) & 0x7F) as i32,
+                (base_index.wrapping_add(1) & 0x7F) as i32,
                 (base_index & 0x7F) as i32,
             );
             _mm256_castsi256_ps(_mm256_or_si256(cleared, lanes))

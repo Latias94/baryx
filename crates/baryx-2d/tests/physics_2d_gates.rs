@@ -1,0 +1,922 @@
+//! End-to-end Milestone 1 · Wave 2 verification gates for `baryx-2d`:
+//! - 8-layer (36-box) pyramid stacking stability & atomic island sleep/wake
+//! - Bit-exact `Avx2 (W8) == Sse2 (W4) == Scalar4` BLAKE3 digest parity
+//! - Bit-exact `1 == 2 == 4 == 8` OS worker thread-count invariance
+//! - 60 Hz GGPO Two-Tier CoW rollback exactness
+//! - Analytical physics oracles, ghost-free chain sliding, events, raycasts, and `World2dF64`
+
+#![forbid(unsafe_code)]
+
+use baryx_2d::core::events::ContactEventKind;
+use baryx_2d::core::rollback::{DigestMode, RollbackRing};
+use baryx_2d::core::scheduler::{InlineScheduler, ScopedThreadScheduler, TaskScheduler};
+use baryx_2d::core::solver_sets::SolverConfig;
+use baryx_2d::foundation::bvh::{CollisionFilter, Ray2d};
+use baryx_2d::foundation::math::{Rot2, Transform2, Vec2, abs_f32, sqrt_f32};
+use baryx_2d::foundation::simd::SimdMode;
+use baryx_2d::geom::{Box2d, Capsule2d, ChainSegment2d, Circle2d, ConvexPolygon2d, Shape2d};
+use baryx_2d::{BodyDesc2d, JointDesc2d, JointKind2d, ShapeDesc2d, World2d, World2dSnapshot};
+
+fn build_chaotic_scene(simd_mode: SimdMode, min_parallel: usize) -> World2d {
+    let config = SolverConfig {
+        simd_mode,
+        min_parallel_color_constraints: min_parallel,
+        ..SolverConfig::default()
+    };
+    let mut world = World2d::with_config(Vec2::new(0.0, -9.81), config);
+
+    // Static floor and side walls.
+    let floor = world
+        .create_body(BodyDesc2d::static_at(Vec2::new(0.0, -1.0)))
+        .unwrap();
+    world
+        .attach_shape(
+            floor,
+            ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::new(25.0, 1.0)).unwrap())),
+        )
+        .unwrap();
+
+    for side in [-12.0f32, 12.0f32] {
+        let wall = world
+            .create_body(BodyDesc2d::static_at(Vec2::new(side, 6.0)))
+            .unwrap();
+        world
+            .attach_shape(
+                wall,
+                ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::new(0.5, 8.0)).unwrap())),
+            )
+            .unwrap();
+    }
+
+    // 40 mixed dynamic shapes in a dense tumbling grid (forces wide SIMD batches & parallel colors).
+    let box_shape = Shape2d::Box(Box2d::try_new(Vec2::new(0.45, 0.45)).unwrap());
+    let circle_shape = Shape2d::Circle(Circle2d::try_new(0.42).unwrap());
+    let cap_shape = Shape2d::Capsule(Capsule2d::try_vertical(0.25, 0.25).unwrap());
+    let tri_shape = Shape2d::Polygon(
+        ConvexPolygon2d::try_from_points(
+            &[
+                Vec2::new(-0.45, -0.35),
+                Vec2::new(0.45, -0.35),
+                Vec2::new(0.0, 0.5),
+            ],
+            0.0,
+        )
+        .unwrap(),
+    );
+
+    let mut bodies = Vec::new();
+    for row in 0..5usize {
+        for col in 0..8usize {
+            let x = -4.2 + (col as f32) * 1.15 + ((row % 2) as f32) * 0.25;
+            let y = 0.7 + (row as f32) * 1.1;
+            let mut desc = BodyDesc2d::dynamic_at(Vec2::new(x, y));
+            desc.rotation = Rot2::from_radians(((row * 7 + col * 3) as f32) * 0.13);
+            desc.linear_velocity = Vec2::new(((col as f32) - 3.5) * 0.35, -0.5);
+            let b = world.create_body(desc).unwrap();
+            let shape = match (row + col) % 4 {
+                0 => box_shape,
+                1 => circle_shape,
+                2 => cap_shape,
+                _ => tri_shape,
+            };
+            let mut sdesc = ShapeDesc2d::new(shape);
+            sdesc.restitution = if (row + col) % 3 == 0 { 0.35 } else { 0.0 };
+            sdesc.friction = 0.5;
+            world.attach_shape(b, sdesc).unwrap();
+            bodies.push(b);
+        }
+    }
+
+    // Add revolute, distance, and weld joints across top bodies.
+    world
+        .create_joint(JointDesc2d::revolute(
+            bodies[0],
+            bodies[1],
+            Vec2::new(0.55, 0.0),
+            Vec2::new(-0.55, 0.0),
+        ))
+        .unwrap();
+    world
+        .create_joint(JointDesc2d::distance(
+            bodies[2],
+            bodies[3],
+            Vec2::ZERO,
+            Vec2::ZERO,
+            1.2,
+        ))
+        .unwrap();
+    world
+        .create_joint(JointDesc2d::weld(
+            bodies[4],
+            bodies[5],
+            Vec2::new(0.55, 0.0),
+            Vec2::new(-0.55, 0.0),
+        ))
+        .unwrap();
+
+    world
+}
+
+#[test]
+fn pyramid_8_layers_stacks_stably_sleeps_and_wakes_on_impact() {
+    let mut world = World2d::new();
+    let floor = world
+        .create_body(BodyDesc2d::static_at(Vec2::new(0.0, -0.5)))
+        .unwrap();
+    world
+        .attach_shape(
+            floor,
+            ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::new(30.0, 0.5)).unwrap())),
+        )
+        .unwrap();
+
+    let half = 0.5f32;
+    let box_shape = Shape2d::Box(Box2d::try_new(Vec2::splat(half)).unwrap());
+    let layers = 8usize;
+    let mut top_body = None;
+
+    for row in 0..layers {
+        let count = layers - row;
+        let y = half + (row as f32) * (2.0 * half) + 0.002;
+        let x_start = -((count as f32 - 1.0) * 1.04) * 0.5;
+        for col in 0..count {
+            let x = x_start + (col as f32) * 1.04;
+            let b = world
+                .create_body(BodyDesc2d::dynamic_at(Vec2::new(x, y)))
+                .unwrap();
+            let mut sdesc = ShapeDesc2d::new(box_shape);
+            sdesc.friction = 0.7;
+            world.attach_shape(b, sdesc).unwrap();
+            if row == layers - 1 {
+                top_body = Some(b);
+            }
+        }
+    }
+    let top_body = top_body.unwrap();
+    let sched = InlineScheduler;
+
+    // Simulate 5 seconds (300 ticks @ 60 Hz).
+    for _ in 0..300 {
+        world.step(1.0 / 60.0, &sched).unwrap();
+    }
+
+    let top_tf = world.body_transform(top_body).unwrap();
+    let expected_top_y = (layers as f32) - half; // 7.5 m
+    assert!(
+        abs_f32(top_tf.p.y - expected_top_y) < 0.12,
+        "8-layer pyramid sagged or collapsed: top y = {}, expected ~{expected_top_y}",
+        top_tf.p.y
+    );
+    assert!(
+        abs_f32(top_tf.p.x) < 0.25,
+        "pyramid drifted horizontally: top x = {}",
+        top_tf.p.x
+    );
+    assert_eq!(
+        world.awake_dynamic_body_count(),
+        0,
+        "settled 36-box pyramid should fall completely asleep"
+    );
+
+    // Drop a heavy ball onto the apex -> must atomically wake the sleeping island.
+    let mut ball_desc = BodyDesc2d::dynamic_at(Vec2::new(0.0, expected_top_y + 2.5));
+    ball_desc.linear_velocity = Vec2::new(0.0, -8.0);
+    let ball = world.create_body(ball_desc).unwrap();
+    let mut ball_shape = ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.5).unwrap()));
+    ball_shape.density = 5.0;
+    world.attach_shape(ball, ball_shape).unwrap();
+
+    for _ in 0..30 {
+        world.step(1.0 / 60.0, &sched).unwrap();
+    }
+    assert!(
+        world.awake_dynamic_body_count() > 5,
+        "impact must propagate wake through sleeping pyramid island"
+    );
+}
+
+#[test]
+fn simd_w8_w4_scalar_are_bit_exact_over_120_chaotic_frames() {
+    let sched = InlineScheduler;
+    let modes = [SimdMode::Scalar4, SimdMode::Wide4, SimdMode::Auto];
+
+    let mut digests = Vec::new();
+    let mut logs = Vec::new();
+
+    for mode in modes {
+        let mut world = build_chaotic_scene(mode, 1);
+        for _ in 0..120 {
+            world.step(1.0 / 60.0, &sched).unwrap();
+        }
+        digests.push(world.canonical_digest(DigestMode::ExactInternal).unwrap());
+        logs.push(world.last_determinism_log().clone());
+    }
+
+    for i in 1..modes.len() {
+        if digests[i] != digests[0] {
+            let div = logs[0].first_divergence(&logs[i]);
+            panic!(
+                "SIMD mode {:?} diverged from Scalar4! First diverging stage: {:?}",
+                modes[i], div
+            );
+        }
+    }
+}
+
+#[test]
+fn worker_count_invariance_1_vs_2_vs_4_vs_8_threads_is_bit_exact() {
+    let run = |sched: &dyn TaskScheduler| -> [u8; 32] {
+        // Set min_parallel_color_constraints = 1 so every color exercises real multi-thread dispatch.
+        let mut world = build_chaotic_scene(SimdMode::Auto, 1);
+        for _ in 0..80 {
+            world.step(1.0 / 60.0, sched).unwrap();
+        }
+        world.canonical_digest(DigestMode::ExactInternal).unwrap()
+    };
+
+    let d1 = run(&InlineScheduler);
+    let d2 = run(&ScopedThreadScheduler::new(2));
+    let d4 = run(&ScopedThreadScheduler::new(4));
+    let d8 = run(&ScopedThreadScheduler::new(8));
+
+    assert_eq!(d1, d2, "2 workers diverged from 1 worker");
+    assert_eq!(d1, d4, "4 workers diverged from 1 worker");
+    assert_eq!(d1, d8, "8 workers diverged from 1 worker");
+}
+
+#[test]
+fn ggpo_cow_rollback_replays_bit_identically() {
+    let sched = InlineScheduler;
+    let mut world = build_chaotic_scene(SimdMode::Auto, 8);
+    let mut ring = RollbackRing::<World2dSnapshot>::with_capacity(16);
+
+    for frame in 1..=100u64 {
+        world.step(1.0 / 60.0, &sched).unwrap();
+        if (25..=40).contains(&frame) {
+            world.capture_snapshot(ring.next_capture_slot());
+        }
+    }
+    let expected_hash = world.canonical_digest(DigestMode::ExactInternal).unwrap();
+
+    // Roll back 65 frames to frame 35 and replay to frame 100.
+    let snap35 = ring
+        .find_step(35)
+        .expect("frame 35 snapshot must be in ring");
+    world.restore_snapshot(snap35);
+    assert_eq!(world.step_index(), 35);
+
+    for _ in 36..=100 {
+        world.step(1.0 / 60.0, &sched).unwrap();
+    }
+    let replayed_hash = world.canonical_digest(DigestMode::ExactInternal).unwrap();
+    assert_eq!(
+        replayed_hash, expected_hash,
+        "GGPO rollback replay diverged from original timeline"
+    );
+}
+
+#[test]
+fn analytical_oracles_freefall_bounce_pendulum_and_ghost_free_chain() {
+    let sched = InlineScheduler;
+
+    // 1. Free-fall oracle (no contacts, zero damping, exact symplectic Euler substeps).
+    {
+        let mut world = World2d::new();
+        let b = world
+            .create_body(BodyDesc2d::dynamic_at(Vec2::new(0.0, 20.0)))
+            .unwrap();
+        world
+            .attach_shape(
+                b,
+                ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.5).unwrap())),
+            )
+            .unwrap();
+        let dt = 1.0 / 60.0;
+        for _ in 0..60 {
+            world.step(dt, &sched).unwrap();
+        }
+        // Symplectic Euler with 4 substeps per 1/60s (240 Hz) closely tracks y0 - 0.5*g*t^2.
+        let y = world.body_transform(b).unwrap().p.y;
+        let expected = 20.0 - 0.5 * 9.81 * 1.0 * 1.0;
+        assert!(
+            abs_f32(y - expected) < 0.05,
+            "free-fall oracle mismatch: got {y}, analytical {expected}"
+        );
+    }
+
+    // 2. Energy-bounded elastic bounce (`restitution = 0.8`) + Hit event.
+    {
+        let mut world = World2d::new();
+        let floor = world
+            .create_body(BodyDesc2d::static_at(Vec2::new(0.0, -0.5)))
+            .unwrap();
+        world
+            .attach_shape(
+                floor,
+                ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::new(10.0, 0.5)).unwrap())),
+            )
+            .unwrap();
+
+        let ball = world
+            .create_body(BodyDesc2d::dynamic_at(Vec2::new(0.0, 5.5)))
+            .unwrap();
+        let mut sdesc = ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.5).unwrap()));
+        sdesc.restitution = 0.8;
+        sdesc.enable_hit_events = true;
+        world.attach_shape(ball, sdesc).unwrap();
+
+        let mut saw_hit = false;
+        let mut post_bounce_peak = 0.0f32;
+        let mut touched = false;
+        for _ in 0..160 {
+            world.step(1.0 / 60.0, &sched).unwrap();
+            for ev in &world.events().contacts {
+                if matches!(ev.kind, ContactEventKind::Hit { .. }) {
+                    saw_hit = true;
+                }
+                if matches!(ev.kind, ContactEventKind::Begin) {
+                    touched = true;
+                }
+            }
+            if touched {
+                let y = world.body_transform(ball).unwrap().p.y;
+                if y > post_bounce_peak {
+                    post_bounce_peak = y;
+                }
+            }
+        }
+        assert!(
+            saw_hit,
+            "expected ContactEventKind::Hit on high-speed bounce"
+        );
+        // Drop height above contact = 5.0 m; e=0.8 -> bounce rise ~ 0.64 * 5.0 = 3.2 m (+0.5 radius = 3.7 m).
+        assert!(
+            post_bounce_peak > 2.5 && post_bounce_peak < 4.5,
+            "unexpected elastic bounce peak y = {post_bounce_peak}"
+        );
+    }
+
+    // 3. Revolute pendulum anchor fidelity.
+    {
+        let mut world = World2d::new();
+        let anchor = world
+            .create_body(BodyDesc2d::static_at(Vec2::new(0.0, 5.0)))
+            .unwrap();
+        let bob = world
+            .create_body(BodyDesc2d::dynamic_at(Vec2::new(2.0, 5.0)))
+            .unwrap();
+        world
+            .attach_shape(
+                bob,
+                ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::new(0.25, 0.25)).unwrap())),
+            )
+            .unwrap();
+        world
+            .create_joint(JointDesc2d::revolute(
+                anchor,
+                bob,
+                Vec2::ZERO,
+                Vec2::new(-2.0, 0.0),
+            ))
+            .unwrap();
+
+        for _ in 0..120 {
+            world.step(1.0 / 60.0, &sched).unwrap();
+            let tf = world.body_transform(bob).unwrap();
+            let pin_world = tf.p + tf.q.rotate(Vec2::new(-2.0, 0.0));
+            let err = (pin_world - Vec2::new(0.0, 5.0)).length();
+            assert!(err < 0.02, "revolute pin error drifted to {err} m");
+        }
+    }
+
+    // 4. Ghost-free ChainSegment2d sliding across internal seam at x = 0.
+    {
+        let mut world = World2d::new();
+        let terrain = world
+            .create_body(BodyDesc2d::static_at(Vec2::ZERO))
+            .unwrap();
+        let pts = [
+            Vec2::new(-10.0, 0.0),
+            Vec2::new(-5.0, 0.0),
+            Vec2::new(0.0, 0.0),
+            Vec2::new(5.0, 0.0),
+            Vec2::new(10.0, 0.0),
+        ];
+        for i in 1..3 {
+            let cs = ChainSegment2d::try_new(pts[i - 1], pts[i], pts[i + 1], pts[i + 2]).unwrap();
+            let mut sdesc = ShapeDesc2d::new(Shape2d::ChainSegment(cs));
+            sdesc.friction = 0.0;
+            world.attach_shape(terrain, sdesc).unwrap();
+        }
+        let mut sled_desc = BodyDesc2d::dynamic_at(Vec2::new(-2.5, 0.5));
+        sled_desc.linear_velocity = Vec2::new(6.0, 0.0);
+        sled_desc.fixed_rotation = true;
+        let sled = world.create_body(sled_desc).unwrap();
+        let mut sled_shape = ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.5).unwrap()));
+        sled_shape.friction = 0.0;
+        world.attach_shape(sled, sled_shape).unwrap();
+
+        for _ in 0..50 {
+            world.step(1.0 / 60.0, &sched).unwrap();
+            let (v, _) = world.body_velocity(sled).unwrap();
+            assert!(
+                abs_f32(v.y) < 0.08,
+                "ghost collision vertical snag detected across chain seam: vy = {}",
+                v.y
+            );
+        }
+        assert!(
+            world.body_transform(sled).unwrap().p.x > 1.5,
+            "sled failed to glide past x = 0 seam"
+        );
+    }
+
+    // 5. Spatial raycast accuracy.
+    {
+        let mut world = World2d::new();
+        let target = world
+            .create_body(BodyDesc2d::static_at(Vec2::new(5.0, 0.0)))
+            .unwrap();
+        let sid = world
+            .attach_shape(
+                target,
+                ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(1.0).unwrap())),
+            )
+            .unwrap();
+        world.step(1.0 / 60.0, &sched).unwrap();
+        let hit = world
+            .cast_ray(
+                Ray2d {
+                    origin: Vec2::ZERO,
+                    dir: Vec2::X,
+                    max_t: 20.0,
+                },
+                CollisionFilter::ALL,
+            )
+            .expect("expected world raycast hit");
+        assert_eq!(hit.shape_id, sid);
+        assert_eq!(hit.body_id, target);
+        assert!(abs_f32(hit.t - 4.0) < 1.0e-4);
+    }
+}
+
+#[cfg(feature = "f64-world")]
+#[test]
+fn world2d_f64_preserves_submillimeter_stacking_at_100000km() {
+    use baryx_2d::World2dF64;
+    use baryx_2d::foundation::math::DVec2;
+
+    let origin = DVec2::new(100_000_000.0, -50_000_000.0);
+    let mut world = World2dF64::with_origin(origin, Vec2::new(0.0, -9.81), SolverConfig::default());
+
+    let floor = world
+        .create_body_f64(
+            DVec2::new(origin.x, origin.y - 0.5),
+            BodyDesc2d::static_at(Vec2::ZERO),
+        )
+        .unwrap();
+    world
+        .attach_shape(
+            floor,
+            ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::new(20.0, 0.5)).unwrap())),
+        )
+        .unwrap();
+
+    let box_body = world
+        .create_body_f64(
+            DVec2::new(origin.x, origin.y + 0.52),
+            BodyDesc2d::dynamic_at(Vec2::ZERO),
+        )
+        .unwrap();
+    world
+        .attach_shape(
+            box_body,
+            ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::new(0.5, 0.5)).unwrap())),
+        )
+        .unwrap();
+
+    let sched = InlineScheduler;
+    for _ in 0..120 {
+        world.step(1.0 / 60.0, &sched).unwrap();
+    }
+    let tf = world.body_transform_f64(box_body).unwrap();
+    let dy = (tf.p.y - (origin.y + 0.5)).abs();
+    assert!(
+        dy < 0.01,
+        "World2dF64 box drifted at 100,000 km: dy = {dy} m"
+    );
+
+    // Lossless round-trip origin shift: 100,000 km -> 0 -> 100,000 km must have zero drift.
+    let probe = world
+        .create_body_f64(DVec2::new(0.125, 0.5), BodyDesc2d::static_at(Vec2::ZERO))
+        .unwrap();
+    world
+        .attach_shape(
+            probe,
+            ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.25).unwrap())),
+        )
+        .unwrap();
+    world.shift_origin(DVec2::ZERO).unwrap();
+    let after_zero = world.body_transform_f64(probe).unwrap();
+    assert_eq!(after_zero.p, DVec2::new(0.125, 0.5));
+    world.shift_origin(origin).unwrap();
+    world.shift_origin(DVec2::ZERO).unwrap();
+    let after_roundtrip = world.body_transform_f64(probe).unwrap();
+    assert_eq!(after_roundtrip.p, DVec2::new(0.125, 0.5));
+
+    // Snapshot & raycast_f64 round-trip.
+    let mut snap = baryx_2d::World2dF64Snapshot::default();
+    world.capture_snapshot(&mut snap);
+    world.sync_queries();
+    let hit = world
+        .cast_ray_f64(DVec2::new(-5.0, 0.5), Vec2::X, 10.0, CollisionFilter::ALL)
+        .expect("cast_ray_f64 should hit probe");
+    assert_eq!(hit.body_id, probe);
+    world.shift_origin(origin).unwrap();
+    world.restore_snapshot(&snap);
+    assert_eq!(world.origin(), DVec2::ZERO);
+    assert_eq!(
+        world.body_transform_f64(probe).unwrap().p,
+        DVec2::new(0.125, 0.5)
+    );
+}
+
+#[test]
+fn compound_offset_shapes_and_poisson_restitution_energy_bound() {
+    let sched = InlineScheduler;
+
+    // 1. 1:N compound body with offset shapes must compute exact body-local lever arms & rest flat.
+    {
+        let mut world = World2d::new();
+        let floor = world
+            .create_body(BodyDesc2d::static_at(Vec2::new(0.0, -0.5)))
+            .unwrap();
+        world
+            .attach_shape(
+                floor,
+                ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::new(20.0, 0.5)).unwrap())),
+            )
+            .unwrap();
+
+        let body = world
+            .create_body(BodyDesc2d::dynamic_at(Vec2::new(0.0, 1.5)))
+            .unwrap();
+        let foot_shape = Shape2d::Box(Box2d::try_new(Vec2::new(0.4, 0.25)).unwrap());
+        let mut left_foot = ShapeDesc2d::new(foot_shape);
+        left_foot.local_transform.p = Vec2::new(-1.0, -0.75);
+        let mut right_foot = ShapeDesc2d::new(foot_shape);
+        right_foot.local_transform.p = Vec2::new(1.0, -0.75);
+        world.attach_shape(body, left_foot).unwrap();
+        world.attach_shape(body, right_foot).unwrap();
+
+        for _ in 0..180 {
+            world.step(1.0 / 60.0, &sched).unwrap();
+        }
+        // Foot bottom is at local y = -0.75 - 0.25 = -1.0 -> body origin must rest at y ~= 1.0.
+        let tf = world.body_transform(body).unwrap();
+        assert!(
+            abs_f32(tf.p.y - 1.0) < 0.03,
+            "1:N offset compound body drifted: y = {} (expected ~1.0)",
+            tf.p.y
+        );
+        assert!(
+            abs_f32(tf.q.sin) < 0.02,
+            "symmetric compound tilted unexpectedly"
+        );
+    }
+
+    // 2. Dual-contact elastic bounce (e = 1.0) must NEVER gain kinetic energy (Poisson allowance).
+    {
+        let mut world = World2d::with_config(Vec2::ZERO, SolverConfig::default());
+        let floor = world
+            .create_body(BodyDesc2d::static_at(Vec2::new(0.0, -0.5)))
+            .unwrap();
+        let mut floor_s =
+            ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::new(10.0, 0.5)).unwrap()));
+        floor_s.restitution = 1.0;
+        world.attach_shape(floor, floor_s).unwrap();
+
+        let v0 = sqrt_f32(5.0);
+        let mut desc = BodyDesc2d::dynamic_at(Vec2::new(0.0, 1.02));
+        desc.linear_velocity = Vec2::new(0.0, -v0);
+        let tall_box = world.create_body(desc).unwrap();
+        let mut bs = ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::new(0.25, 1.0)).unwrap()));
+        bs.restitution = 1.0;
+        bs.friction = 0.0;
+        world.attach_shape(tall_box, bs).unwrap();
+
+        for _ in 0..10 {
+            world.step(1.0 / 60.0, &sched).unwrap();
+        }
+        let (v, w) = world.body_velocity(tall_box).unwrap();
+        assert!(v.y > 1.5, "elastic box failed to bounce: vy = {}", v.y);
+        // Tall box mass = 1.0, I = (0.5^2 + 2.0^2)/12 = 4.25/12 = 0.354167 -> 2*KE = |v|^2 + I*w^2.
+        let two_ke = v.length_squared() + (4.25 / 12.0) * (w * w);
+        assert!(
+            two_ke <= 5.05,
+            "Poisson restitution violated energy conservation: 2*KE = {two_ke} > 5.0 (v={v:?}, w={w})"
+        );
+        assert!(
+            abs_f32(w) < 0.05,
+            "flat bounce picked up spurious spin w = {w}"
+        );
+    }
+}
+
+#[test]
+fn joints_prismatic_motor_pi_crossing_and_limit_release() {
+    let sched = InlineScheduler;
+
+    // 1. Prismatic slider with motor + upper limit + warm-start.
+    {
+        let mut world = World2d::with_config(Vec2::ZERO, SolverConfig::default());
+        let anchor = world
+            .create_body(BodyDesc2d::static_at(Vec2::ZERO))
+            .unwrap();
+        let slider = world
+            .create_body(BodyDesc2d::dynamic_at(Vec2::new(0.0, 0.0)))
+            .unwrap();
+        world
+            .attach_shape(
+                slider,
+                ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::splat(0.5)).unwrap())),
+            )
+            .unwrap();
+        let jdesc = JointDesc2d {
+            body_a: anchor,
+            body_b: slider,
+            kind: JointKind2d::Prismatic {
+                local_anchor_a: Vec2::ZERO,
+                local_anchor_b: Vec2::ZERO,
+                local_axis_a: Vec2::X,
+                reference_angle: 0.0,
+                enable_limit: true,
+                lower_translation: -1.0,
+                upper_translation: 2.0,
+                enable_motor: true,
+                motor_speed: 4.0,
+                max_motor_force: 40.0,
+            },
+            hertz: 0.0,
+            damping_ratio: 1.0,
+            collide_connected: false,
+            user_data: 0,
+        };
+        world.create_joint(jdesc).unwrap();
+
+        for _ in 0..90 {
+            world.step(1.0 / 60.0, &sched).unwrap();
+        }
+        let tf = world.body_transform(slider).unwrap();
+        assert!(
+            abs_f32(tf.p.x - 2.0) < 0.05,
+            "prismatic slider missed upper limit 2.0: x = {}",
+            tf.p.x
+        );
+        assert!(
+            abs_f32(tf.p.y) < 0.01,
+            "prismatic slider drifted off axis: y = {}",
+            tf.p.y
+        );
+    }
+
+    // 2. Motor joint crossing ±PI branch cut takes shortest arc rather than 360-deg spin.
+    {
+        let mut world = World2d::with_config(Vec2::ZERO, SolverConfig::default());
+        let anchor = world
+            .create_body(BodyDesc2d::static_at(Vec2::ZERO))
+            .unwrap();
+        let mut desc = BodyDesc2d::dynamic_at(Vec2::ZERO);
+        desc.rotation = Rot2::from_radians(3.0);
+        let rotor = world.create_body(desc).unwrap();
+        world
+            .attach_shape(
+                rotor,
+                ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::splat(0.5)).unwrap())),
+            )
+            .unwrap();
+        let jdesc = JointDesc2d {
+            body_a: anchor,
+            body_b: rotor,
+            kind: JointKind2d::Motor {
+                linear_offset: Vec2::ZERO,
+                angular_offset: -3.0,
+                max_force: 100.0,
+                max_torque: 50.0,
+                correction_factor: 0.3,
+            },
+            hertz: 0.0,
+            damping_ratio: 1.0,
+            collide_connected: false,
+            user_data: 0,
+        };
+        world.create_joint(jdesc).unwrap();
+
+        world.step(1.0 / 60.0, &sched).unwrap();
+        let (_, w) = world.body_velocity(rotor).unwrap();
+        assert!(
+            w > 0.0,
+            "motor across +3.0 -> -3.0 must rotate positively through PI (shortest arc), got w = {w}"
+        );
+    }
+}
+
+#[test]
+fn overflow_color_31_and_1_to_16_workers_are_bit_exact() {
+    let build_hub = |mode: SimdMode| -> World2d {
+        let mut world = World2d::with_config(
+            Vec2::ZERO,
+            SolverConfig {
+                simd_mode: mode,
+                min_parallel_color_constraints: 1,
+                ..SolverConfig::default()
+            },
+        );
+        let hub = world
+            .create_body(BodyDesc2d::dynamic_at(Vec2::ZERO))
+            .unwrap();
+        world
+            .attach_shape(
+                hub,
+                ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(2.0).unwrap())),
+            )
+            .unwrap();
+        // 30 spokes overlapping the hub force > 24 dynamic-dynamic contacts -> overflow color 31!
+        for i in 0..30usize {
+            let angle = (i as f32) * (core::f32::consts::TAU / 30.0);
+            let rot = Rot2::from_radians(angle);
+            let dir = Vec2::new(rot.cos, rot.sin);
+            let mut desc = BodyDesc2d::dynamic_at(dir * 2.25);
+            desc.linear_velocity = -dir * 1.5;
+            let spoke = world.create_body(desc).unwrap();
+            world
+                .attach_shape(
+                    spoke,
+                    ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.3).unwrap())),
+                )
+                .unwrap();
+        }
+        world
+    };
+
+    let run = |mode: SimdMode, sched: &dyn TaskScheduler| -> [u8; 32] {
+        let mut w = build_hub(mode);
+        for _ in 0..30 {
+            w.step(1.0 / 60.0, sched).unwrap();
+        }
+        w.canonical_digest(DigestMode::ExactInternal).unwrap()
+    };
+
+    let ref_scalar = run(SimdMode::Scalar4, &InlineScheduler);
+    assert_eq!(ref_scalar, run(SimdMode::Wide4, &InlineScheduler));
+    assert_eq!(ref_scalar, run(SimdMode::Auto, &InlineScheduler));
+    for threads in [2usize, 4, 8, 16] {
+        assert_eq!(
+            ref_scalar,
+            run(SimdMode::Auto, &ScopedThreadScheduler::new(threads)),
+            "overflow hub diverged at {threads} workers"
+        );
+    }
+}
+
+#[test]
+fn bullet_ccd_kinematic_wake_sensor_end_and_post_rollback_queries() {
+    let sched = InlineScheduler;
+
+    // 1. 120 m/s bullet CCD must not tunnel through a 2 cm static wall.
+    {
+        let mut world = World2d::with_config(Vec2::ZERO, SolverConfig::default());
+        let wall = world
+            .create_body(BodyDesc2d::static_at(Vec2::new(1.0, 0.0)))
+            .unwrap();
+        world
+            .attach_shape(
+                wall,
+                ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::new(0.01, 5.0)).unwrap())),
+            )
+            .unwrap();
+        let mut bdesc = BodyDesc2d::dynamic_at(Vec2::new(0.0, 0.0));
+        bdesc.linear_velocity = Vec2::new(120.0, 0.0);
+        bdesc.is_bullet = true;
+        let bullet = world.create_body(bdesc).unwrap();
+        world
+            .attach_shape(
+                bullet,
+                ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.05).unwrap())),
+            )
+            .unwrap();
+        for _ in 0..5 {
+            world.step(1.0 / 60.0, &sched).unwrap();
+        }
+        let x = world.body_transform(bullet).unwrap().p.x;
+        assert!(
+            x < 1.0,
+            "120 m/s bullet tunneled through 2 cm wall: x = {x}"
+        );
+    }
+
+    // 2. Sensor End event when `shape_b` is the sensor (shape index > visitor index) + kinematic wake.
+    {
+        let mut world = World2d::with_config(Vec2::ZERO, SolverConfig::default());
+        let mut vdesc = BodyDesc2d::kinematic_at(Vec2::new(0.0, 0.0));
+        vdesc.linear_velocity = Vec2::new(10.0, 0.0);
+        let visitor_body = world.create_body(vdesc).unwrap();
+        let visitor_shape = world
+            .attach_shape(
+                visitor_body,
+                ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.5).unwrap())),
+            )
+            .unwrap();
+
+        let sensor_body = world
+            .create_body(BodyDesc2d::static_at(Vec2::ZERO))
+            .unwrap();
+        let mut sdesc = ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.5).unwrap()));
+        sdesc.is_sensor = true;
+        let sensor_shape = world.attach_shape(sensor_body, sdesc).unwrap();
+        assert!(sensor_shape.index > visitor_shape.index);
+
+        world.step(1.0 / 60.0, &sched).unwrap();
+        let enter_ev = world
+            .events()
+            .sensors
+            .iter()
+            .find(|e| e.entered)
+            .expect("expected kinematic-static sensor enter event");
+        assert_eq!(enter_ev.sensor_shape, sensor_shape);
+        assert_eq!(enter_ev.visitor_shape, visitor_shape);
+
+        // Move far away so pair drops out of broadphase -> End event must preserve sensor_shape!
+        let mut saw_exit = false;
+        for _ in 0..20 {
+            world.step(1.0 / 60.0, &sched).unwrap();
+            for ev in &world.events().sensors {
+                if !ev.entered {
+                    assert_eq!(ev.sensor_shape, sensor_shape);
+                    assert_eq!(ev.visitor_shape, visitor_shape);
+                    saw_exit = true;
+                }
+            }
+        }
+        assert!(
+            saw_exit,
+            "expected sensor exit event with preserved sensor_shape"
+        );
+    }
+
+    // 3. Post-rollback cast_ray after shrinking body count & teleporting static body (no OOB panic).
+    {
+        let mut world = World2d::with_config(Vec2::ZERO, SolverConfig::default());
+        let st = world
+            .create_body(BodyDesc2d::static_at(Vec2::new(5.0, 0.0)))
+            .unwrap();
+        world
+            .attach_shape(
+                st,
+                ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(1.0).unwrap())),
+            )
+            .unwrap();
+        world.step(1.0 / 60.0, &sched).unwrap();
+
+        let mut snap = World2dSnapshot::default();
+        world.capture_snapshot(&mut snap);
+
+        // Spawn extra shapes and teleport static body away, then step so BVH has higher leaf IDs.
+        for i in 0..8 {
+            let b = world
+                .create_body(BodyDesc2d::dynamic_at(Vec2::new(20.0 + i as f32, 0.0)))
+                .unwrap();
+            world
+                .attach_shape(
+                    b,
+                    ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.5).unwrap())),
+                )
+                .unwrap();
+        }
+        world
+            .set_body_transform(
+                st,
+                Transform2 {
+                    p: Vec2::new(50.0, 0.0),
+                    q: Rot2::IDENTITY,
+                },
+            )
+            .unwrap();
+        world.step(1.0 / 60.0, &sched).unwrap();
+
+        // Roll back -> immediately raycast (must not panic and must hit `st` back at x = 5.0!).
+        world.restore_snapshot(&snap);
+        let hit = world
+            .cast_ray(
+                Ray2d {
+                    origin: Vec2::ZERO,
+                    dir: Vec2::X,
+                    max_t: 10.0,
+                },
+                CollisionFilter::ALL,
+            )
+            .expect("post-rollback raycast must hit restored static circle at x=5");
+        assert_eq!(hit.body_id, st);
+        assert!(abs_f32(hit.t - 4.0) < 1.0e-4);
+    }
+}

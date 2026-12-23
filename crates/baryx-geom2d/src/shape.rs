@@ -1,0 +1,705 @@
+//! Validated 2D collision shapes, AABB bounds, and exact mass properties (ADR-0006).
+
+use baryx_foundation::error::PhysicsError;
+use baryx_foundation::math::{Aabb2, Transform2, Vec2, abs_f32, max_f32, min_f32, sqrt_f32};
+
+/// Absolute minimum thickness (`2 * linear_slop`, 0.005 m) used for thin-shape validation (ADR-0006).
+pub const MIN_SHAPE_THICKNESS_2D: f32 = 0.005;
+
+/// Maximum vertex count for [`ConvexPolygon2d`] (matches Box2D v3 `B2_MAX_POLYGON_VERTICES`).
+pub const MAX_POLYGON_VERTICES_2D: usize = 8;
+
+/// Rigid-body mass properties derived from a 2D shape and material density.
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct MassProperties2d {
+    /// Total mass (kg). `0.0` for zero-area shapes (`Segment2d`, `ChainSegment2d`).
+    pub mass: f32,
+    /// Inverse mass (`1 / mass`, or `0.0` if zero mass).
+    pub inv_mass: f32,
+    /// Rotational inertia about [`Self::center`] (`kg * m^2`).
+    pub inertia: f32,
+    /// Inverse rotational inertia about [`Self::center`].
+    pub inv_inertia: f32,
+    /// Center of mass in shape-local coordinates.
+    pub center: Vec2,
+}
+
+/// Validated 2D circle shape.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct Circle2d {
+    /// Local center offset.
+    pub center: Vec2,
+    /// Circle radius (`>= MIN_SHAPE_THICKNESS_2D * 0.5`).
+    pub radius: f32,
+}
+
+impl Circle2d {
+    /// Creates a centered 2D circle with validated positive radius.
+    pub fn try_new(radius: f32) -> Result<Self, PhysicsError> {
+        Self::try_new_at(Vec2::ZERO, radius)
+    }
+
+    /// Creates an offset 2D circle with validated finite center and radius.
+    pub fn try_new_at(center: Vec2, radius: f32) -> Result<Self, PhysicsError> {
+        let s = Self { center, radius };
+        s.validate()?;
+        Ok(s)
+    }
+
+    /// Re-validates this circle's fields (guards against post-construction mutation).
+    pub fn validate(&self) -> Result<(), PhysicsError> {
+        if !self.center.is_finite() || !self.radius.is_finite() {
+            return Err(PhysicsError::NonFinite);
+        }
+        if self.radius < MIN_SHAPE_THICKNESS_2D * 0.5 {
+            return Err(PhysicsError::DegenerateShape);
+        }
+        Ok(())
+    }
+}
+
+/// Validated 2D box half-extents checked by absolute thickness rather than aspect ratio.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct Box2d {
+    /// Half-extents along local `+X` and `+Y`.
+    pub half_extents: Vec2,
+}
+
+impl Box2d {
+    /// Constructs a validated 2D box, accepting high-aspect thin walls (`>= 250:1`) as long as
+    /// both dimensions meet [`MIN_SHAPE_THICKNESS_2D`].
+    pub fn try_new(half_extents: Vec2) -> Result<Self, PhysicsError> {
+        let b = Self { half_extents };
+        b.validate()?;
+        Ok(b)
+    }
+
+    /// Re-validates this box's half-extents.
+    pub fn validate(&self) -> Result<(), PhysicsError> {
+        if !self.half_extents.is_finite() {
+            return Err(PhysicsError::NonFinite);
+        }
+        let min_half = MIN_SHAPE_THICKNESS_2D * 0.5;
+        if self.half_extents.x < min_half || self.half_extents.y < min_half {
+            return Err(PhysicsError::DegenerateShape);
+        }
+        Ok(())
+    }
+
+    /// Converts this box into its exact 4-vertex CCW [`ConvexPolygon2d`] representation.
+    #[inline]
+    pub fn to_polygon(self) -> ConvexPolygon2d {
+        let hx = self.half_extents.x;
+        let hy = self.half_extents.y;
+        ConvexPolygon2d {
+            count: 4,
+            vertices: [
+                Vec2::new(-hx, -hy),
+                Vec2::new(hx, -hy),
+                Vec2::new(hx, hy),
+                Vec2::new(-hx, hy),
+                Vec2::ZERO,
+                Vec2::ZERO,
+                Vec2::ZERO,
+                Vec2::ZERO,
+            ],
+            normals: [
+                Vec2::new(0.0, -1.0),
+                Vec2::new(1.0, 0.0),
+                Vec2::new(0.0, 1.0),
+                Vec2::new(-1.0, 0.0),
+                Vec2::ZERO,
+                Vec2::ZERO,
+                Vec2::ZERO,
+                Vec2::ZERO,
+            ],
+            radius: 0.0,
+        }
+    }
+}
+
+/// Validated 2D capsule aligned along local `Y` (`(0, -half_height) .. (0, +half_height)`).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct Capsule2d {
+    /// Local endpoints `a` and `b` of the inner line segment.
+    pub a: Vec2,
+    /// Second endpoint of the inner line segment.
+    pub b: Vec2,
+    /// Capsule radius (`>= MIN_SHAPE_THICKNESS_2D * 0.5`).
+    pub radius: f32,
+}
+
+impl Capsule2d {
+    /// Creates a vertical capsule centered at the origin with half-segment length `half_height`.
+    pub fn try_vertical(half_height: f32, radius: f32) -> Result<Self, PhysicsError> {
+        if !half_height.is_finite() || !radius.is_finite() {
+            return Err(PhysicsError::NonFinite);
+        }
+        if half_height < 0.0 || radius < MIN_SHAPE_THICKNESS_2D * 0.5 {
+            return Err(PhysicsError::DegenerateShape);
+        }
+        Ok(Self {
+            a: Vec2::new(0.0, -half_height),
+            b: Vec2::new(0.0, half_height),
+            radius,
+        })
+    }
+
+    /// Creates a capsule between arbitrary finite local endpoints `a` and `b`.
+    pub fn try_from_segment(a: Vec2, b: Vec2, radius: f32) -> Result<Self, PhysicsError> {
+        let cap = Self { a, b, radius };
+        cap.validate()?;
+        Ok(cap)
+    }
+
+    /// Re-validates this capsule's endpoints and radius.
+    pub fn validate(&self) -> Result<(), PhysicsError> {
+        if !self.a.is_finite() || !self.b.is_finite() || !self.radius.is_finite() {
+            return Err(PhysicsError::NonFinite);
+        }
+        if self.radius < MIN_SHAPE_THICKNESS_2D * 0.5 {
+            return Err(PhysicsError::DegenerateShape);
+        }
+        Ok(())
+    }
+}
+
+/// Two-sided 2D line segment (static geometry).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct Segment2d {
+    /// Start point.
+    pub a: Vec2,
+    /// End point.
+    pub b: Vec2,
+}
+
+impl Segment2d {
+    /// Creates a validated non-degenerate 2D segment.
+    pub fn try_new(a: Vec2, b: Vec2) -> Result<Self, PhysicsError> {
+        let s = Self { a, b };
+        s.validate()?;
+        Ok(s)
+    }
+
+    /// Re-validates this segment's endpoints.
+    pub fn validate(&self) -> Result<(), PhysicsError> {
+        if !self.a.is_finite() || !self.b.is_finite() {
+            return Err(PhysicsError::NonFinite);
+        }
+        if (self.b - self.a).length_squared() < 1.0e-8 {
+            return Err(PhysicsError::DegenerateShape);
+        }
+        Ok(())
+    }
+}
+
+/// One-sided ghost-vertex 2D chain segment preventing internal-vertex ghost snags (ADR-0006).
+///
+/// The active solid surface faces the left-hand normal of `b - a` (`(-dy, dx)` normalized), so a
+/// floor running left-to-right (`(0, 0) -> (10, 0)`) has outward normal `(0, +1)`.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct ChainSegment2d {
+    /// Preceding neighbor vertex before `a`.
+    pub ghost1: Vec2,
+    /// Active segment start vertex.
+    pub a: Vec2,
+    /// Active segment end vertex.
+    pub b: Vec2,
+    /// Succeeding neighbor vertex after `b`.
+    pub ghost2: Vec2,
+}
+
+impl ChainSegment2d {
+    /// Creates a validated ghost-vertex chain segment.
+    pub fn try_new(ghost1: Vec2, a: Vec2, b: Vec2, ghost2: Vec2) -> Result<Self, PhysicsError> {
+        let c = Self {
+            ghost1,
+            a,
+            b,
+            ghost2,
+        };
+        c.validate()?;
+        Ok(c)
+    }
+
+    /// Re-validates all four vertices and active segment length.
+    pub fn validate(&self) -> Result<(), PhysicsError> {
+        if !self.ghost1.is_finite()
+            || !self.a.is_finite()
+            || !self.b.is_finite()
+            || !self.ghost2.is_finite()
+        {
+            return Err(PhysicsError::NonFinite);
+        }
+        if (self.b - self.a).length_squared() < 1.0e-8 {
+            return Err(PhysicsError::DegenerateShape);
+        }
+        Ok(())
+    }
+
+    /// Outward surface normal (left-hand perpendicular of `b - a`).
+    #[inline]
+    pub fn outward_normal(&self) -> Vec2 {
+        let e = self.b - self.a;
+        Vec2::new(-e.y, e.x).normalize_or_zero()
+    }
+}
+
+/// Validated CCW convex 2D polygon (`3..=8` vertices) with precomputed outward edge normals.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct ConvexPolygon2d {
+    /// Number of active vertices (`3..=8`).
+    pub count: u8,
+    /// CCW-ordered vertices (`0..count`).
+    pub vertices: [Vec2; MAX_POLYGON_VERTICES_2D],
+    /// Outward unit normals for edge `i -> (i + 1) % count`.
+    pub normals: [Vec2; MAX_POLYGON_VERTICES_2D],
+    /// Optional rounded skin radius (`>= 0.0`).
+    pub radius: f32,
+}
+
+impl ConvexPolygon2d {
+    /// Computes the CCW 2D convex hull of `points` (any slice length, up to 8 hull vertices,
+    /// zero heap allocation) with optional skin `radius >= 0.0`.
+    pub fn try_from_points(points: &[Vec2], radius: f32) -> Result<Self, PhysicsError> {
+        if !radius.is_finite() {
+            return Err(PhysicsError::NonFinite);
+        }
+        if radius < 0.0 {
+            return Err(PhysicsError::DegenerateShape);
+        }
+        if points.len() < 3 {
+            return Err(PhysicsError::DegenerateShape);
+        }
+        for p in points {
+            if !p.is_finite() {
+                return Err(PhysicsError::NonFinite);
+            }
+        }
+
+        // Allocation-free Jarvis march over the entire input slice (no 64-point truncation).
+        // Start from the lexicographically smallest `(min x, min y)` vertex, guaranteed extreme.
+        let mut start_idx = 0usize;
+        for (i, &p) in points.iter().enumerate().skip(1) {
+            let best = points[start_idx];
+            if p.x < best.x || (p.x == best.x && p.y < best.y) {
+                start_idx = i;
+            }
+        }
+
+        let mut hull = [Vec2::ZERO; MAX_POLYGON_VERTICES_2D];
+        let mut k = 0usize;
+        let mut cur_idx = start_idx;
+        let start_pt = points[start_idx];
+
+        loop {
+            if k >= MAX_POLYGON_VERTICES_2D {
+                // Hull has more than MAX_POLYGON_VERTICES_2D extreme vertices.
+                return Err(PhysicsError::DegenerateShape);
+            }
+            let cur = points[cur_idx];
+            hull[k] = cur;
+            k += 1;
+
+            let mut next_idx: Option<usize> = None;
+            for (i, &cand) in points.iter().enumerate() {
+                let e_cand = cand - cur;
+                let cand_len_sq = e_cand.length_squared();
+                if cand_len_sq <= 1.0e-12 {
+                    continue;
+                }
+                match next_idx {
+                    None => next_idx = Some(i),
+                    Some(best_i) => {
+                        let e_best = points[best_i] - cur;
+                        let best_len_sq = e_best.length_squared();
+                        let cross = e_best.perp_dot(e_cand);
+                        let tol = 1.0e-6 * sqrt_f32(best_len_sq * cand_len_sq);
+                        if cross < -tol || (abs_f32(cross) <= tol && cand_len_sq > best_len_sq) {
+                            next_idx = Some(i);
+                        }
+                    }
+                }
+            }
+
+            let Some(ni) = next_idx else {
+                return Err(PhysicsError::DegenerateShape);
+            };
+            if ni == start_idx || (points[ni] - start_pt).length_squared() <= 1.0e-12 {
+                break;
+            }
+            cur_idx = ni;
+        }
+
+        if !(3..=MAX_POLYGON_VERTICES_2D).contains(&k) {
+            return Err(PhysicsError::DegenerateShape);
+        }
+
+        let mut vertices = [Vec2::ZERO; MAX_POLYGON_VERTICES_2D];
+        let mut normals = [Vec2::ZERO; MAX_POLYGON_VERTICES_2D];
+        for i in 0..k {
+            vertices[i] = hull[i];
+            let next = hull[(i + 1) % k];
+            let edge = next - hull[i];
+            // Right-hand perpendicular of CCW edge points outward.
+            let nrm = Vec2::new(edge.y, -edge.x).normalize_or_zero();
+            if nrm.length_squared() < 0.5 {
+                return Err(PhysicsError::DegenerateShape);
+            }
+            normals[i] = nrm;
+        }
+
+        let poly = Self {
+            count: k as u8,
+            vertices,
+            normals,
+            radius,
+        };
+        poly.validate()?;
+        Ok(poly)
+    }
+
+    /// Re-validates vertex count, convexity, finite coordinates, normals, area, and thickness.
+    pub fn validate(&self) -> Result<(), PhysicsError> {
+        if !self.radius.is_finite() {
+            return Err(PhysicsError::NonFinite);
+        }
+        if self.radius < 0.0 {
+            return Err(PhysicsError::DegenerateShape);
+        }
+        let k = self.count as usize;
+        if !(3..=MAX_POLYGON_VERTICES_2D).contains(&k) {
+            return Err(PhysicsError::DegenerateShape);
+        }
+        for i in 0..k {
+            if !self.vertices[i].is_finite() || !self.normals[i].is_finite() {
+                return Err(PhysicsError::NonFinite);
+            }
+        }
+        // Translation-invariant signed area relative to `vertices[0]`.
+        let ref_p = self.vertices[0];
+        let mut area2 = 0.0f32;
+        for i in 1..(k - 1) {
+            area2 += (self.vertices[i] - ref_p).perp_dot(self.vertices[i + 1] - ref_p);
+        }
+        if area2 <= 2.0e-7 {
+            return Err(PhysicsError::DegenerateShape);
+        }
+
+        // Validate outward normals, convexity, and minimum projected thickness along each face.
+        let mut min_thickness = f32::INFINITY;
+        for i in 0..k {
+            let v0 = self.vertices[i];
+            let v1 = self.vertices[(i + 1) % k];
+            let edge = v1 - v0;
+            if edge.length_squared() < 1.0e-10 {
+                return Err(PhysicsError::DegenerateShape);
+            }
+            let expected_n = Vec2::new(edge.y, -edge.x).normalize_or_zero();
+            let n = self.normals[i];
+            let n_len_sq = n.length_squared();
+            if !(0.98..=1.02).contains(&n_len_sq) || n.dot(expected_n) < 0.999 {
+                return Err(PhysicsError::DegenerateShape);
+            }
+            let mut max_depth = 0.0f32;
+            for &v in self.vertices.iter().take(k) {
+                let d = n.dot(v - v0);
+                if d > 1.0e-4 {
+                    return Err(PhysicsError::DegenerateShape);
+                }
+                max_depth = max_f32(max_depth, -d);
+            }
+            if max_depth <= 1.0e-5 {
+                return Err(PhysicsError::DegenerateShape);
+            }
+            min_thickness = min_f32(min_thickness, max_depth + (2.0 * self.radius));
+        }
+        if min_thickness < MIN_SHAPE_THICKNESS_2D {
+            return Err(PhysicsError::DegenerateShape);
+        }
+        Ok(())
+    }
+
+    /// Active vertex slice (clamped to [`MAX_POLYGON_VERTICES_2D`] so it never panics).
+    #[inline(always)]
+    pub fn vertices(&self) -> &[Vec2] {
+        let k = (self.count as usize).min(MAX_POLYGON_VERTICES_2D);
+        &self.vertices[..k]
+    }
+
+    /// Active outward edge normal slice (clamped to [`MAX_POLYGON_VERTICES_2D`]).
+    #[inline(always)]
+    pub fn normals(&self) -> &[Vec2] {
+        let k = (self.count as usize).min(MAX_POLYGON_VERTICES_2D);
+        &self.normals[..k]
+    }
+}
+
+/// Closed 2D core collision shape enum (ADR-0006).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub enum Shape2d {
+    /// Circle shape.
+    Circle(Circle2d),
+    /// Oriented box shape.
+    Box(Box2d),
+    /// Capsule shape.
+    Capsule(Capsule2d),
+    /// Two-sided static segment.
+    Segment(Segment2d),
+    /// One-sided ghost-vertex static chain segment.
+    ChainSegment(ChainSegment2d),
+    /// Convex polygon (`3..=8` vertices).
+    Polygon(ConvexPolygon2d),
+}
+
+impl Shape2d {
+    /// Validates geometry invariants (catches mutated public fields before world attachment).
+    pub fn validate(&self) -> Result<(), PhysicsError> {
+        match *self {
+            Self::Circle(c) => c.validate(),
+            Self::Box(b) => b.validate(),
+            Self::Capsule(c) => c.validate(),
+            Self::Segment(s) => s.validate(),
+            Self::ChainSegment(c) => c.validate(),
+            Self::Polygon(p) => p.validate(),
+        }
+    }
+
+    /// Computes a tight world-space [`Aabb2`] under `tf`.
+    pub fn compute_aabb(&self, tf: Transform2) -> Aabb2 {
+        match *self {
+            Self::Circle(c) => {
+                let wc = tf.p + tf.q.rotate(c.center);
+                let r = Vec2::splat(c.radius);
+                Aabb2::new(wc - r, wc + r)
+            }
+            Self::Box(b) => {
+                let ax =
+                    abs_f32(tf.q.cos) * b.half_extents.x + abs_f32(tf.q.sin) * b.half_extents.y;
+                let ay =
+                    abs_f32(tf.q.sin) * b.half_extents.x + abs_f32(tf.q.cos) * b.half_extents.y;
+                let ext = Vec2::new(ax, ay);
+                Aabb2::new(tf.p - ext, tf.p + ext)
+            }
+            Self::Capsule(c) => {
+                let wa = tf.p + tf.q.rotate(c.a);
+                let wb = tf.p + tf.q.rotate(c.b);
+                let r = Vec2::splat(c.radius);
+                Aabb2::new(wa.min(wb) - r, wa.max(wb) + r)
+            }
+            Self::Segment(s) => {
+                let wa = tf.p + tf.q.rotate(s.a);
+                let wb = tf.p + tf.q.rotate(s.b);
+                Aabb2::new(wa.min(wb), wa.max(wb))
+            }
+            Self::ChainSegment(c) => {
+                let wa = tf.p + tf.q.rotate(c.a);
+                let wb = tf.p + tf.q.rotate(c.b);
+                Aabb2::new(wa.min(wb), wa.max(wb))
+            }
+            Self::Polygon(poly) => {
+                let verts = poly.vertices();
+                if verts.is_empty() {
+                    return Aabb2::EMPTY;
+                }
+                let mut min_x = f32::INFINITY;
+                let mut min_y = f32::INFINITY;
+                let mut max_x = f32::NEG_INFINITY;
+                let mut max_y = f32::NEG_INFINITY;
+                for &v in verts {
+                    let w = tf.p + tf.q.rotate(v);
+                    min_x = min_f32(min_x, w.x);
+                    min_y = min_f32(min_y, w.y);
+                    max_x = max_f32(max_x, w.x);
+                    max_y = max_f32(max_y, w.y);
+                }
+                let r = Vec2::splat(poly.radius);
+                Aabb2::new(Vec2::new(min_x, min_y) - r, Vec2::new(max_x, max_y) + r)
+            }
+        }
+    }
+
+    /// Computes exact 2D mass, center of mass, and rotational inertia for `density` (`kg / m^2`).
+    pub fn compute_mass_properties(&self, density: f32) -> MassProperties2d {
+        if density <= 0.0 || !density.is_finite() {
+            return MassProperties2d::default();
+        }
+        match *self {
+            Self::Circle(c) => {
+                let area = core::f32::consts::PI * c.radius * c.radius;
+                let mass = density * area;
+                let inertia = 0.5 * mass * c.radius * c.radius;
+                MassProperties2d {
+                    mass,
+                    inv_mass: if mass > 0.0 { 1.0 / mass } else { 0.0 },
+                    inertia,
+                    inv_inertia: if inertia > 0.0 { 1.0 / inertia } else { 0.0 },
+                    center: c.center,
+                }
+            }
+            Self::Box(b) => {
+                let w = 2.0 * b.half_extents.x;
+                let h = 2.0 * b.half_extents.y;
+                let mass = density * (w * h);
+                let inertia = mass * ((w * w) + (h * h)) * (1.0 / 12.0);
+                MassProperties2d {
+                    mass,
+                    inv_mass: if mass > 0.0 { 1.0 / mass } else { 0.0 },
+                    inertia,
+                    inv_inertia: if inertia > 0.0 { 1.0 / inertia } else { 0.0 },
+                    center: Vec2::ZERO,
+                }
+            }
+            Self::Capsule(c) => {
+                let d = c.b - c.a;
+                let length = d.length();
+                let r = c.radius;
+                let circle_area = core::f32::consts::PI * r * r;
+                let box_area = 2.0 * r * length;
+                let circle_mass = density * circle_area;
+                let box_mass = density * box_area;
+                let mass = circle_mass + box_mass;
+                let center = (c.a + c.b) * 0.5;
+                // Inertia about center: rectangle + two half-disks shifted by `length / 2`.
+                let half_len = 0.5 * length;
+                let box_i = box_mass * ((length * length) + (4.0 * r * r)) * (1.0 / 12.0);
+                let cap_dist = half_len + (4.0 * r / (3.0 * core::f32::consts::PI));
+                let circle_i = circle_mass
+                    * ((0.5 * r * r) + (cap_dist * cap_dist)
+                        - (16.0 * r * r / (9.0 * core::f32::consts::PI * core::f32::consts::PI)));
+                let inertia = max_f32(box_i + circle_i, 1.0e-6 * mass);
+                MassProperties2d {
+                    mass,
+                    inv_mass: if mass > 0.0 { 1.0 / mass } else { 0.0 },
+                    inertia,
+                    inv_inertia: if inertia > 0.0 { 1.0 / inertia } else { 0.0 },
+                    center,
+                }
+            }
+            Self::Segment(_) | Self::ChainSegment(_) => MassProperties2d::default(),
+            Self::Polygon(poly) => {
+                let verts = poly.vertices();
+                if verts.len() < 3 {
+                    return MassProperties2d::default();
+                }
+                let mut area = 0.0f32;
+                let mut center = Vec2::ZERO;
+                let mut i_origin = 0.0f32;
+                let ref_p = verts[0];
+                for i in 0..verts.len() {
+                    let e1 = verts[i] - ref_p;
+                    let e2 = verts[(i + 1) % verts.len()] - ref_p;
+                    let cross = e1.perp_dot(e2);
+                    let tri_area = 0.5 * cross;
+                    area += tri_area;
+                    center += (e1 + e2) * (tri_area * (1.0 / 3.0));
+                    let ix = (e1.x * e1.x) + (e1.x * e2.x) + (e2.x * e2.x);
+                    let iy = (e1.y * e1.y) + (e1.y * e2.y) + (e2.y * e2.y);
+                    i_origin += (cross * (1.0 / 12.0)) * (ix + iy);
+                }
+                if area <= 1.0e-8 {
+                    return MassProperties2d::default();
+                }
+                let local_c = center * (1.0 / area);
+                let world_c = ref_p + local_c;
+                let mass = density * area;
+                // Parallel-axis shift from `ref_p` to `world_c`.
+                let inertia = max_f32(
+                    density * i_origin - mass * local_c.length_squared(),
+                    1.0e-6 * mass,
+                );
+                MassProperties2d {
+                    mass,
+                    inv_mass: 1.0 / mass,
+                    inertia,
+                    inv_inertia: 1.0 / inertia,
+                    center: world_c,
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_thin_wall_and_rejects_sub_slop_box() {
+        // 30m x 0.01m (3000:1) thin wall must be accepted (maul2d#382 regression guard).
+        assert!(Box2d::try_new(Vec2::new(15.0, 0.005)).is_ok());
+        assert_eq!(
+            Box2d::try_new(Vec2::new(1.0, 0.001)),
+            Err(PhysicsError::DegenerateShape)
+        );
+        assert_eq!(
+            Box2d::try_new(Vec2::new(f32::NAN, 1.0)),
+            Err(PhysicsError::NonFinite)
+        );
+    }
+
+    #[test]
+    fn polygon_hull_mass_matches_box_mass_properties() {
+        let b = Box2d::try_new(Vec2::new(2.0, 1.0)).unwrap();
+        let poly = ConvexPolygon2d::try_from_points(
+            &[
+                Vec2::new(2.0, 1.0),
+                Vec2::new(-2.0, -1.0),
+                Vec2::new(0.0, 0.0), // interior point discarded
+                Vec2::new(-2.0, 1.0),
+                Vec2::new(2.0, -1.0),
+            ],
+            0.0,
+        )
+        .unwrap();
+        assert_eq!(poly.count, 4);
+        let mb = Shape2d::Box(b).compute_mass_properties(2.0);
+        let mp = Shape2d::Polygon(poly).compute_mass_properties(2.0);
+        assert!(abs_f32(mb.mass - mp.mass) < 1.0e-4);
+        assert!(abs_f32(mb.inertia - mp.inertia) < 1.0e-4);
+    }
+
+    #[test]
+    fn polygon_hull_handles_over_64_points_large_translation_and_thickness_validation() {
+        // 80 strictly interior points followed by the 4 actual corners at indices 80..84.
+        let mut pts = [Vec2::ZERO; 84];
+        for (i, slot) in pts.iter_mut().take(80).enumerate() {
+            let t = (i as f32) * 0.0008;
+            *slot = Vec2::new(1024.02 + t, 1024.02 + t * 0.5);
+        }
+        pts[80] = Vec2::new(1024.0, 1024.0);
+        pts[81] = Vec2::new(1024.125, 1024.0);
+        pts[82] = Vec2::new(1024.125, 1024.125);
+        pts[83] = Vec2::new(1024.0, 1024.125);
+
+        let poly =
+            ConvexPolygon2d::try_from_points(&pts, 0.0).expect("translated hull must succeed");
+        assert_eq!(poly.count, 4);
+
+        // Negative skin radius must return DegenerateShape, not NonFinite.
+        assert_eq!(
+            ConvexPolygon2d::try_from_points(&pts[80..84], -0.01),
+            Err(PhysicsError::DegenerateShape)
+        );
+        // Sub-slop paper-thin sliver without skin radius must be rejected.
+        assert_eq!(
+            ConvexPolygon2d::try_from_points(
+                &[
+                    Vec2::new(0.0, 0.0),
+                    Vec2::new(1.0, 0.0),
+                    Vec2::new(0.5, 0.001),
+                ],
+                0.0,
+            ),
+            Err(PhysicsError::DegenerateShape)
+        );
+        // Mutated out-of-range count must be rejected by validate() and never panic on vertices().
+        let mut corrupted = poly;
+        corrupted.count = 200;
+        assert_eq!(
+            Shape2d::Polygon(corrupted).validate(),
+            Err(PhysicsError::DegenerateShape)
+        );
+        assert_eq!(corrupted.vertices().len(), MAX_POLYGON_VERTICES_2D);
+    }
+}

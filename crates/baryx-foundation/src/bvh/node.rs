@@ -35,6 +35,12 @@ impl CollisionFilter {
         filters: u32::MAX,
     };
 
+    /// Empty filter matching nothing (`memberships = 0, filters = 0`).
+    pub const NONE: Self = Self {
+        memberships: 0,
+        filters: 0,
+    };
+
     /// Creates a new bilateral 32-bit filter.
     #[inline(always)]
     pub const fn new(memberships: u32, filters: u32) -> Self {
