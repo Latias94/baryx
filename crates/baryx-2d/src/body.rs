@@ -150,6 +150,8 @@ pub(crate) struct BodyState2d {
     pub delta_rot: Rot2,
     /// Upper bound on total angular travel for rotating bullet sweeps.
     pub angular_travel: f32,
+    /// Sum of the signed angles actually integrated.
+    pub signed_angle: f32,
 }
 
 impl Default for BodyState2d {
@@ -161,6 +163,7 @@ impl Default for BodyState2d {
             delta_pos: Vec2::ZERO,
             delta_rot: Rot2::IDENTITY,
             angular_travel: 0.0,
+            signed_angle: 0.,
         }
     }
 }

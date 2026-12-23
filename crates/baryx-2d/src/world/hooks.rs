@@ -32,6 +32,8 @@ pub struct SolverContact2d {
     pub tangent_velocity: f32,
     /// Set to false to suppress response.
     pub enabled: bool,
+    /// Exclusive per-pair state shared with the ordered callback until separation.
+    pub latch_state: u32,
 }
 impl SolverContact2d {
     pub(super) fn mixed(a: &ShapeRecord2d, b: &ShapeRecord2d) -> Self {
@@ -44,9 +46,10 @@ impl SolverContact2d {
                 f32::MAX,
             ),
             enabled: true,
+            latch_state: 0,
         }
     }
-    fn validate(self) -> Result<(), PhysicsError> {
+    pub(super) fn validate(self) -> Result<(), PhysicsError> {
         if !self.friction.is_finite()
             || !self.tangent_velocity.is_finite()
             || !self.restitution.is_finite()
@@ -77,7 +80,14 @@ pub trait PhysicsHooks2d {
     }
 }
 #[derive(Clone, Copy, Debug)]
+pub(super) struct ContactLatch {
+    pub a: ShapeId,
+    pub b: ShapeId,
+    pub value: u32,
+}
+#[derive(Clone, Copy, Debug)]
 pub(super) struct Passage {
+    pub trigger: Option<ShapeId>,
     pub body: BodyId,
     pub surface: ShapeId,
     pub pending: bool,
@@ -91,22 +101,40 @@ pub(super) fn behind(
     moving: &ShapeRecord2d,
     tm: Transform2,
     policy: OneWaySurface2d,
+    bodies: &[BodyData2d],
 ) -> bool {
-    let n = ts.q.rotate(policy.normal);
-    let align = Rot2 { cos: n.y, sin: n.x };
-    let top = surface
-        .shape
-        .compute_aabb(Transform2 {
-            p: Vec2::ZERO,
-            q: align * ts.q,
-        })
-        .max
-        .y;
-    let bounds = moving.shape.compute_aabb(Transform2 {
-        p: align.rotate(tm.p - ts.p),
-        q: align * tm.q,
-    });
-    (bounds.min.y + bounds.max.y) * 0.5 < top - policy.tolerance
+    let planes = |ts: Transform2, tm: Transform2| {
+        let n = ts.q.rotate(policy.normal);
+        let align = Rot2 { cos: n.y, sin: n.x };
+        let top = surface
+            .shape
+            .compute_aabb(Transform2 {
+                p: Vec2::ZERO,
+                q: align * ts.q,
+            })
+            .max
+            .y;
+        let bounds = moving.shape.compute_aabb(Transform2 {
+            p: align.rotate(tm.p - ts.p),
+            q: align * tm.q,
+        });
+        (n, bounds.min.y - top, bounds.max.y - top)
+    };
+    let (n, support, upper) = planes(ts, tm);
+    let m = &bodies[moving.body_id.index as usize];
+    let s = &bodies[surface.body_id.index as usize];
+    let speed = (m.lin_vel - s.lin_vel).dot(n);
+
+    let height = upper - support;
+    // Never extend the front-side tolerance through an entire small object.
+    let slop = min_f32(policy.tolerance, height * 0.25);
+    let was_above = !m.teleported && !s.teleported && {
+        let prev_s = compose_transform_2d(s.prev_transform, surface.local_transform);
+        let prev_m = compose_transform_2d(m.prev_transform, moving.local_transform);
+        planes(prev_s, prev_m).1 >= -slop
+    };
+    !was_above
+        && (upper < 0. || (support < -slop && (speed > 0. || support + height * 0.5 < -slop)))
 }
 pub(super) fn two_sided(shape: &Shape2d) -> Shape2d {
     match shape.primitive() {
@@ -120,6 +148,21 @@ pub(super) fn passing(passages: &[Passage], body: BodyId, surface: ShapeId) -> b
             (p.body.raw(), p.surface.raw())
         })
         .is_ok()
+}
+pub(super) fn latch_value(latches: &[ContactLatch], a: ShapeId, b: ShapeId) -> u32 {
+    latches
+        .binary_search_by_key(&(a.raw(), b.raw()), |l| (l.a.raw(), l.b.raw()))
+        .map_or(0, |i| latches[i].value)
+}
+pub(super) fn set_latch(latches: &mut Vec<ContactLatch>, a: ShapeId, b: ShapeId, value: u32) {
+    match latches.binary_search_by_key(&(a.raw(), b.raw()), |l| (l.a.raw(), l.b.raw())) {
+        Ok(i) if value == 0 => {
+            latches.remove(i);
+        }
+        Ok(i) => latches[i].value = value,
+        Err(i) if value != 0 => latches.insert(i, ContactLatch { a, b, value }),
+        _ => {}
+    }
 }
 impl World2d {
     /// Install, update or remove the policy of a static or kinematic shape.
@@ -178,11 +221,11 @@ impl World2d {
         {
             return Err(PhysicsError::InvalidParameter);
         }
-        self.latch(body, surface, true);
+        self.latch(body, surface, None);
         self.wake_body_internal(body.index as usize);
         Ok(())
     }
-    pub(super) fn latch(&mut self, body: BodyId, surface: ShapeId, pending: bool) {
+    pub(super) fn latch(&mut self, body: BodyId, surface: ShapeId, trigger: Option<ShapeId>) {
         if let Err(i) = self
             .passages
             .binary_search_by_key(&(body.raw(), surface.raw()), |p| {
@@ -194,7 +237,8 @@ impl World2d {
                 Passage {
                     body,
                     surface,
-                    pending,
+                    pending: trigger.is_none(),
+                    trigger,
                 },
             )
         }
@@ -241,6 +285,21 @@ impl World2d {
             near && p.pending
         });
     }
+    pub(super) fn prune_latches(&mut self) {
+        self.latches.retain(|l| {
+            let a = &self.shapes[l.a.index as usize];
+            let b = &self.shapes[l.b.index as usize];
+            let tf = |s: &ShapeRecord2d| {
+                compose_transform_2d(
+                    self.bodies[s.body_id.index as usize].transform,
+                    s.local_transform,
+                )
+            };
+            collide_shapes_2d(&two_sided(&a.shape), tf(a), &two_sided(&b.shape), tf(b), 0.)
+                .point_count
+                > 0
+        });
+    }
     pub(super) fn modify_contacts(
         &mut self,
         hooks: &dyn PhysicsHooks2d,
@@ -262,13 +321,17 @@ impl World2d {
                     restitution: c.restitution,
                     tangent_velocity: c.tangent_speed,
                     enabled: true,
+                    latch_state: latch_value(&self.latches, c.shape_a, c.shape_b),
                 };
                 if ordered {
-                    hooks.ordered_pre_solve(pair, &mut out, &mut c.latch_state)
+                    let mut latch = out.latch_state;
+                    hooks.ordered_pre_solve(pair, &mut out, &mut latch);
+                    out.latch_state = latch;
                 } else {
-                    hooks.modify_solver_contacts(pair, &mut out)
+                    hooks.modify_solver_contacts(pair, &mut out);
                 }
                 out.validate()?;
+                set_latch(&mut self.latches, c.shape_a, c.shape_b, out.latch_state);
                 c.friction = out.friction;
                 c.restitution = out.restitution;
                 c.tangent_speed = out.tangent_velocity;

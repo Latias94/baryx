@@ -8,7 +8,7 @@ impl World2d {
     pub fn canonical_digest(&self, mode: DigestMode) -> Result<[u8; 32], PhysicsError> {
         let mut h = CanonicalHasher::new(match mode {
             DigestMode::Semantic => "baryx.world2d.v1",
-            DigestMode::ExactInternal => "baryx.world2d.exact.v3",
+            DigestMode::ExactInternal => "baryx.world2d.exact.v4",
         });
         self.hash_state(&mut h, mode, None)?;
         Ok(h.finalize())
@@ -110,11 +110,18 @@ impl World2d {
             h.push_u32(u32::from(s.enable_hit_events));
             h.push_u64(s.user_data);
         }
+        h.push_u64(self.latches.len() as u64);
+        for l in &self.latches {
+            h.push_u64(l.a.raw());
+            h.push_u64(l.b.raw());
+            h.push_u32(l.value);
+        }
         h.push_u64(self.passages.len() as u64);
         for p in &self.passages {
             h.push_u64(p.body.raw());
             h.push_u64(p.surface.raw());
             h.push_u32(p.pending.into());
+            h.push_u64(p.trigger.map_or(0, |s| s.raw()));
         }
         h.push_u64(self.contacts.len() as u64);
         for c in &self.contacts {
@@ -133,10 +140,6 @@ impl World2d {
             h.push_f32(j.angular_impulse)?;
             h.push_f32(j.motor_impulse)?;
             h.push_f32(j.limit_impulse)?;
-        }
-        h.push_u64(self.graph.body_color_masks().len() as u64);
-        for &mask in self.graph.body_color_masks() {
-            h.push_u32(mask);
         }
         h.push_u64(self.islands.islands().len() as u64);
         for island in self.islands.islands() {
@@ -172,7 +175,7 @@ impl World2dF64 {
     pub fn canonical_digest(&self, mode: DigestMode) -> Result<[u8; 32], PhysicsError> {
         let mut h = CanonicalHasher::new(match mode {
             DigestMode::Semantic => "baryx.world2d.f64.v1",
-            DigestMode::ExactInternal => "baryx.world2d.f64.exact.v2",
+            DigestMode::ExactInternal => "baryx.world2d.f64.exact.v3",
         });
         if mode == DigestMode::ExactInternal {
             h.push_dvec2(self.origin)?;
@@ -247,7 +250,6 @@ fn hash_contact(h: &mut CanonicalHasher, c: &ContactRecord2d) -> Result<(), Phys
     h.push_u64(c.shape_b.raw());
     h.push_u64(c.body_a.raw());
     h.push_u64(c.body_b.raw());
-    h.push_u32(c.latch_state);
     h.push_u32(u32::from(c.touching));
     h.push_u32(u32::from(c.was_touching));
     h.push_u32(u32::from(c.has_manifold));

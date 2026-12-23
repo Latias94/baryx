@@ -98,7 +98,7 @@ fn large_finite_plane() {
 #[test]
 fn rotating_platforms_keep_later_edge() {
     // The eccentric ball leaves the first platform and returns over the second corner.
-    let cast = |x| {
+    let cast = |x, end| {
         cast_shape_nonlinear_2d(
             &round(V::X * 0.15, 0.5),
             at(V::Y - V::X * 0.15),
@@ -106,14 +106,15 @@ fn rotating_platforms_keep_later_edge() {
             TAU,
             &cube(),
             at(V::X * x),
-            1.,
+            end,
             128,
             MODE,
         )
         .unwrap()
     };
-    let face = cast(0.4);
-    let edge = cast(-0.9);
+    // Restrict the face sample to the outbound arc for the seam test.
+    let face = cast(0.4, 0.25);
+    let edge = cast(-0.9, 1.);
     assert_eq!(face.status, ShapeCastStatus2d::Separating);
     assert_eq!(edge.status, ShapeCastStatus2d::Hit);
     assert!(edge.fraction > 0.5 && edge.contact_normal.x > 0.);
@@ -204,4 +205,65 @@ fn capsule_medial_axis() {
     assert_eq!(p.point, V::new(1.4, 0.5));
     assert_eq!(p.normal, V::Y);
     near(p.distance, 0.5);
+}
+
+#[test]
+fn rotating_separation_finds_return_impact() {
+    let hit = cast_shape_nonlinear_2d(
+        &round(V::X * 0.15, 0.5),
+        at(V::Y - V::X * 0.15),
+        V::ZERO,
+        TAU,
+        &cube(),
+        at(V::X * 0.4),
+        1.,
+        64,
+        MODE,
+    )
+    .unwrap();
+    assert_eq!(hit.status, ShapeCastStatus2d::Hit);
+    assert!(hit.fraction > 0.5 && hit.fraction < 1., "{hit:?}");
+}
+#[test]
+fn malformed_polygon_against_scaled_and_polygon_is_empty() {
+    let poly = Box2d::try_new(V::splat(1.)).unwrap().to_polygon();
+    let mut bad = poly;
+    bad.count = 0;
+    let bad = Shape2d::Polygon(bad);
+    for other in [
+        Shape2d::Polygon(poly),
+        Shape2d::Scaled(ScaledShape2d::try_new(ball(), V::splat(2.)).unwrap().into()),
+    ] {
+        for (a, b) in [(&bad, &other), (&other, &bad)] {
+            assert_eq!(
+                collide_shapes_2d(a, T::default(), b, T::default(), 0.).point_count,
+                0
+            );
+        }
+    }
+}
+#[test]
+fn scaled_ray_validates_rotation_and_flushes_tiny_point() {
+    let s = Shape2d::Scaled(ScaledShape2d::try_new(ball(), V::splat(2.)).unwrap().into());
+    for dir in [V::ZERO, V::X] {
+        let mut tf = T::default();
+        tf.q.cos = 2.;
+        let ray = Ray2d {
+            origin: V::X * 1e-25,
+            dir,
+            max_t: 2.,
+        };
+        assert!(raycast_shape_2d(&s, tf, ray).is_none());
+    }
+    let hit = raycast_shape_2d(
+        &s,
+        T::default(),
+        Ray2d {
+            origin: V::X * 1e-25,
+            dir: V::ZERO,
+            max_t: 2.,
+        },
+    )
+    .unwrap();
+    assert_eq!(hit.point, V::ZERO);
 }

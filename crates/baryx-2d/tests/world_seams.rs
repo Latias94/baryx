@@ -594,3 +594,6 @@ fn drop_request_precedes_first_sweep_and_expires_on_separation() {
     advance(&mut w, 1);
     assert!(w.body_transform(b).unwrap().p.y >= 0.749);
 }
+
+#[path = "world_seams/closure.rs"]
+mod closure;
