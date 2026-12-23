@@ -359,7 +359,11 @@ impl Contact {
             - ta.dot(a.state.ang_vel)
             - k;
         let alpha = energy_scale((1.0 + e) * linear, (1.0 + e) * (1.0 + e) * k);
-        let delta = (1.0 + e) * alpha - 1.0;
+        // Clamp outward-only: restitution must never pull a separating body back into compression.
+        let delta = max_zero_f32((1.0 + e) * alpha - 1.0);
+        if delta <= 0.0 {
+            return;
+        }
         a.state.lin_vel -= n * (delta * sum * a.inv_mass);
         b.state.lin_vel += n * (delta * sum * b.inv_mass);
         a.state.ang_vel -= wa * delta;
@@ -374,5 +378,29 @@ pub fn energy_scale(linear: f32, quadratic: f32) -> f32 {
         clamp_f32(-2.0 * linear / quadratic, 0.0, 1.0)
     } else {
         1.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn energy_bounded_bounce_never_applies_attractive_impulse_when_already_separating() {
+        let mut floor = BodySim3d::new(Vec3::ZERO, 0.0, Vec3::ZERO);
+        let mut cube = BodySim3d::cuboid(Vec3::Y * 0.5, 1.0, Vec3::splat(0.5));
+        let mut c = Contact::new([0, 1], Vec3::Y, &[[Vec3::ZERO, -Vec3::Y * 0.5]]).unwrap();
+        c.restitution = 0.5;
+        c.prepare(&floor, &cube, 1.0 / 240.0);
+        c.points[0].incoming = -2.0;
+        c.points[0].lambda = 0.2;
+        // Simulate external push leaving the body already separating (`v_y > 0`).
+        cube.state.lin_vel = Vec3::Y * 5.0;
+        c.bounce(&mut floor, &mut cube);
+        assert!(
+            cube.state.lin_vel.y >= 5.0,
+            "restitution must never pull a separating body inward: {}",
+            cube.state.lin_vel.y
+        );
     }
 }
