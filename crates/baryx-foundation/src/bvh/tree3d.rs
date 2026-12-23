@@ -7,7 +7,10 @@ use alloc::vec::Vec;
 use super::node::{
     ALL_FILTERS_OPEN_BIT, Bvh4Node3d, CHILD_INDEX_MASK, CollisionFilter, EMPTY_SLOT, IS_LEAF_BIT,
 };
-use crate::math::{Aabb3, DVec3, Vec3, abs_f32, canonicalize_zero_f32, max_f32, min_f32};
+use crate::math::{
+    Aabb3, DVec3, Vec3, abs_f32, abs_f64, canonicalize_zero_f32, canonicalize_zero_f64, max_f32,
+    max_f64, min_f32, min_f64,
+};
 use crate::simd::{Simd4, Simd4Dispatch, SimdMode, dispatch_simd4};
 
 const SAH_BINS: usize = 8;
@@ -492,12 +495,25 @@ impl Bvh4Tree3d {
                     }
                 } else {
                     debug_assert!(sp < stack.len(), "BVH4 traversal stack overflow");
-                    stack[sp] = (cid & CHILD_INDEX_MASK) as usize;
-                    sp += 1;
+                    if sp < stack.len() {
+                        stack[sp] = (cid & CHILD_INDEX_MASK) as usize;
+                        sp += 1;
+                    }
                 }
             }
         }
     }
+}
+
+/// Closest deterministic 3D raycast hit with full `f64` global distance (ADR-0011).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct RayHit3dF64 {
+    /// Global distance along the caller's ray direction in `f64`.
+    pub t: f64,
+    /// Winning leaf identifier.
+    pub leaf_id: u32,
+    /// Deterministic tie-breaking key.
+    pub tie_key: u64,
 }
 
 /// Immutable `Arc`-sharable static terrain chunk BLAS in chunk-local `f32` coordinates anchored
@@ -526,7 +542,7 @@ impl StaticChunkBvh4_3d {
     }
 
     /// Executes an `f64`-origin raycast by subtracting `self.origin` in `f64` before `f32` BLAS
-    /// traversal, preserving sub-millimeter ray precision past 100,000 km.
+    /// traversal (for near-chunk rays; use [`Self::cast_ray_f64_rebased`] for far rays >1 km).
     pub fn cast_ray_f64<F>(
         &self,
         world_origin: DVec3,
@@ -545,6 +561,105 @@ impl StaticChunkBvh4_3d {
             max_t,
         };
         self.tree.cast_ray(local_ray, filter, mode, leaf_eval)
+    }
+
+    /// Executes an `f64` raycast that clips to the chunk's `f64` entry interval `t_enter`, rebases
+    /// the local ray origin near the chunk for sub-millimeter `f32` SIMD BLAS traversal, and
+    /// reconstructs `t_global = t_enter + t_local` in `f64` (ADR-0011).
+    ///
+    /// `leaf_eval` receives `(leaf, rebased_local_origin, local_entry_t, local_best_t)` and
+    /// returns the exact local hit distance relative to `rebased_local_origin`.
+    pub fn cast_ray_f64_rebased<F>(
+        &self,
+        world_origin: DVec3,
+        dir: Vec3,
+        max_t: f64,
+        filter: CollisionFilter,
+        mode: SimdMode,
+        mut leaf_eval: F,
+    ) -> Option<RayHit3dF64>
+    where
+        F: FnMut(&Bvh4Leaf3d, Vec3, f32, f32) -> Option<f32>,
+    {
+        if !world_origin.is_finite()
+            || !dir.is_finite()
+            || !max_t.is_finite()
+            || max_t < 0.0
+            || self.tree.leaves.is_empty()
+        {
+            return None;
+        }
+        let rel = DVec3::new(
+            world_origin.x - self.origin.x,
+            world_origin.y - self.origin.y,
+            world_origin.z - self.origin.z,
+        );
+        let d64 = DVec3::new(dir.x as f64, dir.y as f64, dir.z as f64);
+        let rb = self.tree.root_bounds();
+        // Pad the chunk root slightly in f64 so grazing entries never miss before rebasing.
+        let pad = 1.0e-3_f64;
+        let bmin = [
+            (rb.min.x as f64) - pad,
+            (rb.min.y as f64) - pad,
+            (rb.min.z as f64) - pad,
+        ];
+        let bmax = [
+            (rb.max.x as f64) + pad,
+            (rb.max.y as f64) + pad,
+            (rb.max.z as f64) + pad,
+        ];
+        let orig_arr = [rel.x, rel.y, rel.z];
+        let dir_arr = [d64.x, d64.y, d64.z];
+
+        let mut t_enter = 0.0_f64;
+        let mut t_exit = max_t;
+        for axis in 0..3 {
+            if abs_f64(dir_arr[axis]) > 1.0e-20 {
+                let inv = 1.0 / dir_arr[axis];
+                let t0 = (bmin[axis] - orig_arr[axis]) * inv;
+                let t1 = (bmax[axis] - orig_arr[axis]) * inv;
+                let lo = min_f64(t0, t1);
+                let hi = max_f64(t0, t1);
+                t_enter = max_f64(t_enter, lo);
+                t_exit = min_f64(t_exit, hi);
+            } else if orig_arr[axis] < bmin[axis] || orig_arr[axis] > bmax[axis] {
+                return None;
+            }
+            if t_enter > t_exit {
+                return None;
+            }
+        }
+
+        let rebased_f64 = DVec3::new(
+            rel.x + (d64.x * t_enter),
+            rel.y + (d64.y * t_enter),
+            rel.z + (d64.z * t_enter),
+        );
+        let rebased_origin = Vec3::new(
+            rebased_f64.x as f32,
+            rebased_f64.y as f32,
+            rebased_f64.z as f32,
+        );
+        let local_max_t = min_f64(max_t - t_enter, (t_exit - t_enter) + pad) as f32;
+        if !rebased_origin.is_finite() || !local_max_t.is_finite() || local_max_t < 0.0 {
+            return None;
+        }
+        let local_ray = Ray3d {
+            origin: rebased_origin,
+            dir,
+            max_t: local_max_t,
+        };
+        let hit = self
+            .tree
+            .cast_ray(local_ray, filter, mode, |leaf, entry_t, best_t| {
+                leaf_eval(leaf, rebased_origin, entry_t, best_t)
+            })?;
+        let t_global = canonicalize_zero_f64(t_enter + (hit.t as f64));
+        (t_global <= max_t).then_some(RayHit3dF64 {
+            t: t_global,
+            leaf_id: hit.leaf_id,
+            tie_key: hit.tie_key,
+        })
     }
 }
 
@@ -614,8 +729,10 @@ impl<F: FnMut(u32)> Simd4Dispatch for AabbQuery3d<'_, F> {
                     (self.visit)(self.tree.leaves[(cid & CHILD_INDEX_MASK) as usize].leaf_id);
                 } else {
                     debug_assert!(sp < stack.len(), "BVH4 stack overflow");
-                    stack[sp] = (cid & CHILD_INDEX_MASK) as usize;
-                    sp += 1;
+                    if sp < stack.len() {
+                        stack[sp] = (cid & CHILD_INDEX_MASK) as usize;
+                        sp += 1;
+                    }
                 }
             }
             let _ = q_memberships;
@@ -678,7 +795,7 @@ where
         let mut best: Option<RayHit3d> = None;
         let mut best_t = self.ray.max_t;
 
-        let mut stack = [(0usize, 0.0f32); 128];
+        let mut stack = [(0usize, 0.0f32); TRAVERSAL_STACK_CAP];
         let mut sp = 1usize;
         stack[0] = (0, 0.0);
 
@@ -801,8 +918,10 @@ where
             for item in child_hits.iter().take(child_count) {
                 if item.1 <= best_t {
                     debug_assert!(sp < stack.len(), "BVH4 stack overflow");
-                    stack[sp] = *item;
-                    sp += 1;
+                    if sp < stack.len() {
+                        stack[sp] = *item;
+                        sp += 1;
+                    }
                 }
             }
         }
@@ -1161,5 +1280,41 @@ mod tests {
         assert_eq!(hit_s, hit_w);
         assert_eq!(hit_w.leaf_id, 20, "lowest tie_key must win equidistant tie");
         assert_eq!(hit_w.t, 2.0);
+    }
+
+    #[test]
+    fn rebased_f64_ray_distinguishes_1mm_surfaces_from_50km_away() {
+        // Two leaves at x = 2.000 m and x = 2.001 m inside a chunk; put smaller tie_key on the
+        // FARTHER leaf so collapsing distances to f32(50002.0) would pick the wrong leaf!
+        let leaves = vec![
+            Bvh4Leaf3d {
+                bounds: Aabb3::new(Vec3::new(2.000, -1.0, -1.0), Vec3::new(2.0005, 1.0, 1.0)),
+                leaf_id: 1,
+                tie_key: 999,
+                filter: CollisionFilter::ALL,
+            },
+            Bvh4Leaf3d {
+                bounds: Aabb3::new(Vec3::new(2.001, -1.0, -1.0), Vec3::new(2.0015, 1.0, 1.0)),
+                leaf_id: 2,
+                tie_key: 1,
+                filter: CollisionFilter::ALL,
+            },
+        ];
+        let chunk_origin = DVec3::new(100_000_000.0, 0.0, 0.0);
+        let chunk = StaticChunkBvh4_3d::prepare(chunk_origin, leaves);
+        let ray_origin = DVec3::new(100_000_000.0 - 50_000.0, 0.0, 0.0);
+
+        let hit = chunk
+            .cast_ray_f64_rebased(
+                ray_origin,
+                Vec3::X,
+                60_000.0,
+                CollisionFilter::ALL,
+                SimdMode::Wide4,
+                |_leaf, _rebased_o, entry_t, _best| Some(entry_t),
+            )
+            .expect("expected 50 km far ray hit");
+        assert_eq!(hit.leaf_id, 1, "nearer 2.000 m leaf must beat 2.001 m leaf");
+        assert!(abs_f64(hit.t - 50_002.0) < 1.0e-4, "t={}", hit.t);
     }
 }

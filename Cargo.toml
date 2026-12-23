@@ -64,8 +64,20 @@ std = [
 "2d" = ["dep:baryx-2d"]
 "3d" = ["dep:baryx-3d"]
 f64-world = ["baryx-2d?/f64-world", "baryx-3d?/f64-world"]
-glam = ["baryx-foundation/glam"]
-bytemuck = ["baryx-foundation/bytemuck"]
+detlog = ["baryx-foundation/detlog", "baryx-core/detlog", "baryx-2d?/detlog", "baryx-3d?/detlog"]
+glam = ["baryx-foundation/glam", "baryx-core/glam", "baryx-2d?/glam", "baryx-3d?/glam"]
+bytemuck = [
+    "baryx-foundation/bytemuck",
+    "baryx-core/bytemuck",
+    "baryx-2d?/bytemuck",
+    "baryx-3d?/bytemuck",
+]
+one-way = ["baryx-2d?/one-way", "baryx-3d?/one-way"]
+character = ["baryx-2d?/character", "baryx-3d?/character"]
+vehicle = ["baryx-3d?/vehicle"]
+ragdoll = ["baryx-3d?/ragdoll"]
+areas = ["baryx-2d?/areas", "baryx-3d?/areas"]
+tilemap = ["baryx-2d?/tilemap"]
 
 [dependencies]
 baryx-foundation = { workspace = true }

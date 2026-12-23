@@ -108,6 +108,75 @@ impl From<Mat3> for glam::Mat3 {
     }
 }
 
+impl From<glam::Vec3A> for Vec3 {
+    #[inline(always)]
+    fn from(v: glam::Vec3A) -> Self {
+        Self::new(v.x, v.y, v.z)
+    }
+}
+
+impl From<Vec3> for glam::Vec3A {
+    #[inline(always)]
+    fn from(v: Vec3) -> Self {
+        Self::new(v.x, v.y, v.z)
+    }
+}
+
+impl From<Rot2> for glam::Vec2 {
+    #[inline(always)]
+    fn from(r: Rot2) -> Self {
+        Self::new(r.cos, r.sin)
+    }
+}
+
+impl From<glam::Vec2> for Rot2 {
+    #[inline(always)]
+    fn from(v: glam::Vec2) -> Self {
+        Self { cos: v.x, sin: v.y }.normalize()
+    }
+}
+
+impl From<Transform3> for (glam::Vec3, glam::Quat) {
+    #[inline(always)]
+    fn from(tf: Transform3) -> Self {
+        (tf.p.into(), tf.q.into())
+    }
+}
+
+impl From<(glam::Vec3, glam::Quat)> for Transform3 {
+    #[inline(always)]
+    fn from((p, q): (glam::Vec3, glam::Quat)) -> Self {
+        Self {
+            p: p.into(),
+            q: q.into(),
+        }
+    }
+}
+
+impl From<Transform3> for glam::Affine3A {
+    #[inline(always)]
+    fn from(tf: Transform3) -> Self {
+        Self::from_rotation_translation(tf.q.into(), tf.p.into())
+    }
+}
+
+impl From<WorldTransform3F64> for (glam::DVec3, glam::Quat) {
+    #[inline(always)]
+    fn from(tf: WorldTransform3F64) -> Self {
+        (tf.p.into(), tf.q.into())
+    }
+}
+
+impl From<(glam::DVec3, glam::Quat)> for WorldTransform3F64 {
+    #[inline(always)]
+    fn from((p, q): (glam::DVec3, glam::Quat)) -> Self {
+        Self {
+            p: p.into(),
+            q: q.into(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

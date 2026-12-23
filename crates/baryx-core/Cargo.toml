@@ -9,6 +9,9 @@ description = "Dimension-agnostic orchestration, SolverSets, 32-color Constraint
 [features]
 default = ["std"]
 std = ["baryx-foundation/std"]
+detlog = ["baryx-foundation/detlog"]
+glam = ["baryx-foundation/glam"]
+bytemuck = ["baryx-foundation/bytemuck"]
 
 [dependencies]
 baryx-foundation = { workspace = true }

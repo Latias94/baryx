@@ -351,8 +351,10 @@ impl Bvh4Tree2d {
                     }
                 } else {
                     debug_assert!(sp < stack.len(), "BVH4 traversal stack overflow");
-                    stack[sp] = (cid & CHILD_INDEX_MASK) as usize;
-                    sp += 1;
+                    if sp < stack.len() {
+                        stack[sp] = (cid & CHILD_INDEX_MASK) as usize;
+                        sp += 1;
+                    }
                 }
             }
         }
@@ -498,8 +500,10 @@ impl Bvh4Tree2d {
                     });
                 } else {
                     debug_assert!(sp < stack.len(), "BVH4 traversal stack overflow");
-                    stack[sp] = (cid & CHILD_INDEX_MASK) as usize;
-                    sp += 1;
+                    if sp < stack.len() {
+                        stack[sp] = (cid & CHILD_INDEX_MASK) as usize;
+                        sp += 1;
+                    }
                 }
             }
         }
@@ -587,8 +591,10 @@ impl<F: FnMut(u32)> Simd4Dispatch for AabbQuery2d<'_, F> {
                     (self.visit)(self.tree.leaves[(cid & CHILD_INDEX_MASK) as usize].leaf_id);
                 } else {
                     debug_assert!(sp < stack.len(), "BVH4 stack overflow");
-                    stack[sp] = (cid & CHILD_INDEX_MASK) as usize;
-                    sp += 1;
+                    if sp < stack.len() {
+                        stack[sp] = (cid & CHILD_INDEX_MASK) as usize;
+                        sp += 1;
+                    }
                 }
             }
         }
@@ -750,8 +756,10 @@ where
             for item in child_hits.iter().take(child_count) {
                 if item.1 <= best_t {
                     debug_assert!(sp < stack.len(), "BVH4 stack overflow");
-                    stack[sp] = *item;
-                    sp += 1;
+                    if sp < stack.len() {
+                        stack[sp] = *item;
+                        sp += 1;
+                    }
                 }
             }
         }

@@ -11,7 +11,7 @@ default = ["std"]
 std = []
 detlog = []
 glam = ["dep:glam"]
-bytemuck = ["dep:bytemuck"]
+bytemuck = ["dep:bytemuck", "glam?/bytemuck"]
 
 [dependencies]
 blake3 = { workspace = true }

@@ -9,6 +9,30 @@ pub const fn abs_f32(x: f32) -> f32 {
     f32::from_bits(x.to_bits() & 0x7FFF_FFFF)
 }
 
+/// Bitwise absolute value clearing the IEEE-754 sign bit (`abs_f64(-0.0) == +0.0`).
+#[inline(always)]
+pub const fn abs_f64(x: f64) -> f64 {
+    f64::from_bits(x.to_bits() & 0x7FFF_FFFF_FFFF_FFFF)
+}
+
+/// Canonical deterministic `f64` minimum matching `(a < b) ? a : b`.
+#[inline(always)]
+pub fn min_f64(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+/// Canonical deterministic `f64` maximum matching `(a > b) ? a : b`.
+#[inline(always)]
+pub fn max_f64(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+/// Canonical deterministic `f64` clamp onto `[lo, hi]`.
+#[inline(always)]
+pub fn clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
+    min_f64(max_f64(x, lo), hi)
+}
+
 /// Canonicalizes `-0.0` to `+0.0` while leaving every other finite value bit-identical.
 #[inline(always)]
 pub fn canonicalize_zero_f32(x: f32) -> f32 {
@@ -64,19 +88,10 @@ pub fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
     min_f32(max_f32(x, lo), hi)
 }
 
-/// IEEE-754 exact `f32` square root usable in `#![no_std]` without OS `libm`.
+/// IEEE-754 exact `f32` square root usable in `#![no_std]` without OS `libm` (ADR-0014).
 #[inline(always)]
 pub fn sqrt_f32(x: f32) -> f32 {
-    #[cfg(feature = "std")]
-    {
-        x.sqrt()
-    }
-    #[cfg(not(feature = "std"))]
-    {
-        use crate::simd::{Scalar4Token, Simd};
-        let v = Scalar4Token.sqrt(Scalar4Token.splat_f32(x));
-        v.0[0]
-    }
+    crate::simd::sqrt_f32_fast(x)
 }
 
 /// Rounds `x: f64` down (`-∞`) to the greatest `f32` value `<= x` for conservative AABB mins.

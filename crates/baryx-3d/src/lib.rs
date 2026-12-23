@@ -11,7 +11,7 @@ pub use baryx_geom3d as geom;
 
 use baryx_core::dim::DimSpec;
 use baryx_foundation::math::{Quat, Vec3};
-use baryx_foundation::simd::{Provenance, default_provenance};
+use baryx_foundation::simd::{Provenance, SimdMode, runtime_provenance};
 
 #[cfg(feature = "f64-world")]
 use baryx_foundation::math::DVec3;
@@ -43,8 +43,8 @@ impl World3d {
 
     /// Returns deterministic build and runtime provenance metadata.
     #[inline]
-    pub const fn provenance(&self) -> Provenance {
-        default_provenance()
+    pub fn provenance(&self) -> Provenance {
+        runtime_provenance(SimdMode::Auto)
     }
 
     /// Current fixed simulation tick index.

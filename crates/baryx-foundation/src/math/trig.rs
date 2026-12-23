@@ -336,6 +336,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::disallowed_methods)] // Oracle comparison against host libm f64 reference only.
     fn trig_matches_f64_oracle_and_is_bit_exact_across_backends() {
         let _guard = DeterministicFpGuard::enter();
         let angles = [

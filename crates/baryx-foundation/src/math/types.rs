@@ -3,10 +3,10 @@
 use core::ops::{Add, AddAssign, Mul, Neg, Sub, SubAssign};
 
 use super::scalar::{
-    abs_f32, canonicalize_zero_f32, flush_subnormal_f32, max_f32, min_f32, narrow_down_f32,
-    narrow_up_f32, sqrt_f32,
+    abs_f32, canonicalize_zero_f32, clamp_f32, flush_subnormal_f32, max_f32, min_f32,
+    narrow_down_f32, narrow_up_f32, sqrt_f32,
 };
-use super::trig::sin_cos;
+use super::trig::{atan2, sin_cos};
 
 /// 2D single-precision vector (`#[repr(C)]` layout matching `glam::Vec2`).
 #[repr(C)]
@@ -601,14 +601,96 @@ impl Quat {
         if len > 1.0e-20 && len.is_finite() {
             let inv = 1.0 / len;
             Self {
-                x: canonicalize_zero_f32(sx * inv),
-                y: canonicalize_zero_f32(sy * inv),
-                z: canonicalize_zero_f32(sz * inv),
-                w: canonicalize_zero_f32(sw * inv),
+                x: flush_subnormal_f32(sx * inv),
+                y: flush_subnormal_f32(sy * inv),
+                z: flush_subnormal_f32(sz * inv),
+                w: flush_subnormal_f32(sw * inv),
             }
         } else {
             Self::IDENTITY
         }
+    }
+
+    /// Four-component dot product `self · rhs`.
+    #[inline(always)]
+    pub fn dot(self, rhs: Self) -> f32 {
+        (((self.x * rhs.x) + (self.y * rhs.y)) + (self.z * rhs.z)) + (self.w * rhs.w)
+    }
+
+    /// Relative rotation `self.conjugate() * rhs`.
+    #[inline(always)]
+    pub fn inv_mul(self, rhs: Self) -> Self {
+        self.conjugate() * rhs
+    }
+
+    /// Shortest-arc normalized linear interpolation between unit quaternions.
+    #[inline]
+    pub fn nlerp(self, rhs: Self, t: f32) -> Self {
+        let b = if self.dot(rhs) < 0.0 { -rhs } else { rhs };
+        let omt = 1.0 - t;
+        Self {
+            x: (self.x * omt) + (b.x * t),
+            y: (self.y * omt) + (b.y * t),
+            z: (self.z * omt) + (b.z * t),
+            w: (self.w * omt) + (b.w * t),
+        }
+        .normalize()
+    }
+
+    /// Extracts the signed twist angle around unit `axis` from a relative rotation (`[-PI, PI]`).
+    #[inline]
+    pub fn twist_angle(self, axis: Vec3) -> f32 {
+        let q = if self.w < 0.0 { -self } else { self };
+        let proj = ((q.x * axis.x) + (q.y * axis.y)) + (q.z * axis.z);
+        2.0 * atan2(proj, q.w)
+    }
+
+    /// Builds a unit quaternion from a right-handed orthonormal rotation matrix [`Mat3`].
+    #[inline]
+    pub fn from_mat3(m: Mat3) -> Self {
+        let m00 = m.x_axis.x;
+        let m11 = m.y_axis.y;
+        let m22 = m.z_axis.z;
+        let trace = (m00 + m11) + m22;
+        let q = if trace > 0.0 {
+            let s = sqrt_f32(trace + 1.0) * 2.0;
+            let inv = 1.0 / s;
+            Self::from_xyzw(
+                (m.y_axis.z - m.z_axis.y) * inv,
+                (m.z_axis.x - m.x_axis.z) * inv,
+                (m.x_axis.y - m.y_axis.x) * inv,
+                0.25 * s,
+            )
+        } else if m00 >= m11 && m00 >= m22 {
+            let s = sqrt_f32(((1.0 + m00) - m11) - m22) * 2.0;
+            let inv = 1.0 / s;
+            Self::from_xyzw(
+                0.25 * s,
+                (m.x_axis.y + m.y_axis.x) * inv,
+                (m.z_axis.x + m.x_axis.z) * inv,
+                (m.y_axis.z - m.z_axis.y) * inv,
+            )
+        } else if m11 >= m22 {
+            let s = sqrt_f32(((1.0 + m11) - m00) - m22) * 2.0;
+            let inv = 1.0 / s;
+            Self::from_xyzw(
+                (m.x_axis.y + m.y_axis.x) * inv,
+                0.25 * s,
+                (m.y_axis.z + m.z_axis.y) * inv,
+                (m.z_axis.x - m.x_axis.z) * inv,
+            )
+        } else {
+            let s = sqrt_f32(((1.0 + m22) - m00) - m11) * 2.0;
+            let inv = 1.0 / s;
+            Self::from_xyzw(
+                (m.z_axis.x + m.x_axis.z) * inv,
+                (m.y_axis.z + m.z_axis.y) * inv,
+                0.25 * s,
+                (m.x_axis.y - m.y_axis.x) * inv,
+            )
+        };
+        let _ = clamp_f32;
+        q.normalize()
     }
 
     /// Trig-free quaternion integration `normalize(q + 0.5 * h * (0, omega) * q)` (Box3D style).
@@ -683,6 +765,15 @@ impl Quat {
     #[inline(always)]
     pub fn is_finite(self) -> bool {
         self.x.is_finite() && self.y.is_finite() && self.z.is_finite() && self.w.is_finite()
+    }
+}
+
+impl Neg for Quat {
+    type Output = Self;
+
+    #[inline(always)]
+    fn neg(self) -> Self {
+        Self::from_xyzw(-self.x, -self.y, -self.z, -self.w)
     }
 }
 
@@ -786,6 +877,16 @@ impl Mat3 {
         }
     }
 
+    /// Transposes `self`.
+    #[inline(always)]
+    pub const fn transpose(self) -> Self {
+        Self {
+            x_axis: Vec3::new(self.x_axis.x, self.y_axis.x, self.z_axis.x),
+            y_axis: Vec3::new(self.x_axis.y, self.y_axis.y, self.z_axis.y),
+            z_axis: Vec3::new(self.x_axis.z, self.y_axis.z, self.z_axis.z),
+        }
+    }
+
     /// Multiplies `self * v`.
     #[inline(always)]
     pub fn mul_vec3(self, v: Vec3) -> Vec3 {
@@ -795,6 +896,59 @@ impl Mat3 {
             ((self.x_axis.z * v.x) + (self.y_axis.z * v.y)) + (self.z_axis.z * v.z),
         )
     }
+
+    /// Solves the general (possibly non-symmetric) linear system `self * x = rhs` with `max_abs`
+    /// pre-scaling, returning [`Vec3::ZERO`] when singular (ADR-0014).
+    #[inline]
+    pub fn solve_or_zero(self, rhs: Vec3) -> Vec3 {
+        let sx = max_f32(
+            abs_f32(self.x_axis.x),
+            max_f32(abs_f32(self.x_axis.y), abs_f32(self.x_axis.z)),
+        );
+        let sy = max_f32(
+            abs_f32(self.y_axis.x),
+            max_f32(abs_f32(self.y_axis.y), abs_f32(self.y_axis.z)),
+        );
+        let sz = max_f32(
+            abs_f32(self.z_axis.x),
+            max_f32(abs_f32(self.z_axis.y), abs_f32(self.z_axis.z)),
+        );
+        let scale = max_f32(sx, max_f32(sy, sz));
+        if scale <= 0.0 || !scale.is_finite() || !rhs.is_finite() {
+            return Vec3::ZERO;
+        }
+        let inv_s = 1.0 / scale;
+        let c0 = self.x_axis * inv_s;
+        let c1 = self.y_axis * inv_s;
+        let c2 = self.z_axis * inv_s;
+        let b = rhs * inv_s;
+        let c1_x_c2 = c1.cross(c2);
+        let det = c0.dot(c1_x_c2);
+        if abs_f32(det) <= 1.0e-12 || !det.is_finite() {
+            return Vec3::ZERO;
+        }
+        let inv_det = 1.0 / det;
+        Vec3::new(
+            b.dot(c1_x_c2) * inv_det,
+            c0.dot(b.cross(c2)) * inv_det,
+            c0.dot(c1.cross(b)) * inv_det,
+        )
+        .flush_subnormal()
+    }
+}
+
+/// Branchless, `sqrt`-free Duff et al. (2017) orthonormal tangent basis `(t1, t2)` for unit `n`.
+///
+/// Uses an explicit `n.z >= 0.0` sign select (never `f32::copysign`, which flips sign on `-0.0`,
+/// ADR-0014). Outputs form a right-handed basis (`t1 × t2 ≈ n`) with subnormals flushed.
+#[inline(always)]
+pub fn build_orthonormal_basis(n: Vec3) -> (Vec3, Vec3) {
+    let sign = if n.z >= 0.0 { 1.0 } else { -1.0 };
+    let a = -1.0 / (sign + n.z);
+    let b = (n.x * n.y) * a;
+    let t1 = Vec3::new(1.0 + ((sign * (n.x * n.x)) * a), sign * b, -sign * n.x).flush_subnormal();
+    let t2 = Vec3::new(b, sign + ((n.y * n.y) * a), -n.y).flush_subnormal();
+    (t1, t2)
 }
 
 /// Compact symmetric 2×2 matrix (`3` floats: `xx, xy, yy`) for coupled 2D tangent effective mass.
@@ -820,16 +974,27 @@ impl SymMat2 {
         )
     }
 
-    /// Computes exact inverse or zero matrix when singular.
-    #[inline(always)]
+    /// Computes exact pre-scaled inverse or zero matrix when singular (ADR-0014).
+    #[inline]
     pub fn inverse_or_zero(self) -> Self {
-        let det = (self.xx * self.yy) - (self.xy * self.xy);
-        if abs_f32(det) > 1.0e-20 {
-            let inv = 1.0 / det;
+        let scale = max_f32(
+            abs_f32(self.xx),
+            max_f32(abs_f32(self.yy), abs_f32(self.xy)),
+        );
+        if scale <= 0.0 || !scale.is_finite() {
+            return Self::default();
+        }
+        let inv_s = 1.0 / scale;
+        let xx = self.xx * inv_s;
+        let xy = self.xy * inv_s;
+        let yy = self.yy * inv_s;
+        let det = (xx * yy) - (xy * xy);
+        if abs_f32(det) > 1.0e-12 && det.is_finite() {
+            let factor = inv_s / det;
             Self {
-                xx: self.yy * inv,
-                xy: -self.xy * inv,
-                yy: self.xx * inv,
+                xx: flush_subnormal_f32(yy * factor),
+                xy: flush_subnormal_f32(-xy * factor),
+                yy: flush_subnormal_f32(xx * factor),
             }
         } else {
             Self::default()
@@ -890,27 +1055,48 @@ impl SymMat3 {
         )
     }
 
-    /// Computes exact symmetric inverse via cofactors, or [`Self::ZERO`] when singular.
+    /// Computes exact pre-scaled symmetric inverse via cofactors, or [`Self::ZERO`] when singular
+    /// (scale-invariant across `[1e-20, 1e20]`, ADR-0014).
     #[inline]
     pub fn inverse_or_zero(self) -> Self {
-        let c00 = (self.yy * self.zz) - (self.yz * self.yz);
-        let c01 = (self.xz * self.yz) - (self.xy * self.zz);
-        let c02 = (self.xy * self.yz) - (self.xz * self.yy);
-        let det = ((self.xx * c00) + (self.xy * c01)) + (self.xz * c02);
-        if abs_f32(det) <= 1.0e-20 || !det.is_finite() {
+        let d_max = max_f32(
+            abs_f32(self.xx),
+            max_f32(abs_f32(self.yy), abs_f32(self.zz)),
+        );
+        let o_max = max_f32(
+            abs_f32(self.xy),
+            max_f32(abs_f32(self.xz), abs_f32(self.yz)),
+        );
+        let scale = max_f32(d_max, o_max);
+        if scale <= 0.0 || !scale.is_finite() {
             return Self::ZERO;
         }
-        let inv = 1.0 / det;
-        let c11 = (self.xx * self.zz) - (self.xz * self.xz);
-        let c12 = (self.xy * self.xz) - (self.xx * self.yz);
-        let c22 = (self.xx * self.yy) - (self.xy * self.xy);
+        let inv_s = 1.0 / scale;
+        let xx = self.xx * inv_s;
+        let yy = self.yy * inv_s;
+        let zz = self.zz * inv_s;
+        let xy = self.xy * inv_s;
+        let xz = self.xz * inv_s;
+        let yz = self.yz * inv_s;
+
+        let c00 = (yy * zz) - (yz * yz);
+        let c01 = (xz * yz) - (xy * zz);
+        let c02 = (xy * yz) - (xz * yy);
+        let det = ((xx * c00) + (xy * c01)) + (xz * c02);
+        if abs_f32(det) <= 1.0e-12 || !det.is_finite() {
+            return Self::ZERO;
+        }
+        let factor = inv_s / det;
+        let c11 = (xx * zz) - (xz * xz);
+        let c12 = (xy * xz) - (xx * yz);
+        let c22 = (xx * yy) - (xy * xy);
         Self {
-            xx: c00 * inv,
-            yy: c11 * inv,
-            zz: c22 * inv,
-            xy: c01 * inv,
-            xz: c02 * inv,
-            yz: c12 * inv,
+            xx: flush_subnormal_f32(c00 * factor),
+            yy: flush_subnormal_f32(c11 * factor),
+            zz: flush_subnormal_f32(c22 * factor),
+            xy: flush_subnormal_f32(c01 * factor),
+            xz: flush_subnormal_f32(c02 * factor),
+            yz: flush_subnormal_f32(c12 * factor),
         }
     }
 
@@ -921,20 +1107,30 @@ impl SymMat3 {
         let ry = rot.y_axis;
         let rz = rot.z_axis;
         Self {
-            xx: ((rx.x * rx.x * d.x) + (ry.x * ry.x * d.y)) + (rz.x * rz.x * d.z),
-            yy: ((rx.y * rx.y * d.x) + (ry.y * ry.y * d.y)) + (rz.y * rz.y * d.z),
-            zz: ((rx.z * rx.z * d.x) + (ry.z * ry.z * d.y)) + (rz.z * rz.z * d.z),
-            xy: ((rx.x * rx.y * d.x) + (ry.x * ry.y * d.y)) + (rz.x * rz.y * d.z),
-            xz: ((rx.x * rx.z * d.x) + (ry.x * ry.z * d.y)) + (rz.x * rz.z * d.z),
-            yz: ((rx.y * rx.z * d.x) + (ry.y * ry.z * d.y)) + (rz.y * rz.z * d.z),
+            xx: flush_subnormal_f32(
+                ((rx.x * rx.x * d.x) + (ry.x * ry.x * d.y)) + (rz.x * rz.x * d.z),
+            ),
+            yy: flush_subnormal_f32(
+                ((rx.y * rx.y * d.x) + (ry.y * ry.y * d.y)) + (rz.y * rz.y * d.z),
+            ),
+            zz: flush_subnormal_f32(
+                ((rx.z * rx.z * d.x) + (ry.z * ry.z * d.y)) + (rz.z * rz.z * d.z),
+            ),
+            xy: flush_subnormal_f32(
+                ((rx.x * rx.y * d.x) + (ry.x * ry.y * d.y)) + (rz.x * rz.y * d.z),
+            ),
+            xz: flush_subnormal_f32(
+                ((rx.x * rx.z * d.x) + (ry.x * ry.z * d.y)) + (rz.x * rz.z * d.z),
+            ),
+            yz: flush_subnormal_f32(
+                ((rx.y * rx.z * d.x) + (ry.y * ry.z * d.y)) + (rz.y * rz.z * d.z),
+            ),
         }
     }
 
     /// Computes `R * local * R^T` for rotating an arbitrary symmetric 3×3 tensor into world space.
     #[inline]
     pub fn rotate_sym(rot: Mat3, local: Self) -> Self {
-        // Columns of `M = R * local` where `local` is symmetric.
-        // Row vectors of R are:
         let r0 = Vec3::new(rot.x_axis.x, rot.y_axis.x, rot.z_axis.x);
         let r1 = Vec3::new(rot.x_axis.y, rot.y_axis.y, rot.z_axis.y);
         let r2 = Vec3::new(rot.x_axis.z, rot.y_axis.z, rot.z_axis.z);
@@ -942,12 +1138,12 @@ impl SymMat3 {
         let mr1 = local.mul_vec3(r1);
         let mr2 = local.mul_vec3(r2);
         Self {
-            xx: r0.dot(mr0),
-            yy: r1.dot(mr1),
-            zz: r2.dot(mr2),
-            xy: r0.dot(mr1),
-            xz: r0.dot(mr2),
-            yz: r1.dot(mr2),
+            xx: flush_subnormal_f32(r0.dot(mr0)),
+            yy: flush_subnormal_f32(r1.dot(mr1)),
+            zz: flush_subnormal_f32(r2.dot(mr2)),
+            xy: flush_subnormal_f32(r0.dot(mr1)),
+            xz: flush_subnormal_f32(r0.dot(mr2)),
+            yz: flush_subnormal_f32(r1.dot(mr2)),
         }
     }
 }
@@ -990,9 +1186,52 @@ pub struct Transform3 {
     pub q: Quat,
 }
 
+impl Transform3 {
+    /// Identity 3D rigid transform.
+    pub const IDENTITY: Self = Self {
+        p: Vec3::ZERO,
+        q: Quat::IDENTITY,
+    };
+
+    /// Transforms a local point into world space (`self.p + self.q.rotate(point)`).
+    #[inline(always)]
+    pub fn transform_point(self, point: Vec3) -> Vec3 {
+        self.p + self.q.rotate(point)
+    }
+
+    /// Transforms a world point into local space (`self.q.inv_rotate(point - self.p)`).
+    #[inline(always)]
+    pub fn inv_transform_point(self, point: Vec3) -> Vec3 {
+        self.q.inv_rotate(point - self.p)
+    }
+
+    /// Relative transform `self^{-1} * rhs`.
+    #[inline(always)]
+    pub fn inv_mul(self, rhs: Self) -> Self {
+        Self {
+            p: self.q.inv_rotate(rhs.p - self.p),
+            q: self.q.inv_mul(rhs.q).normalize(),
+        }
+    }
+}
+
+impl Mul for Transform3 {
+    type Output = Self;
+
+    /// Composes `self * rhs`.
+    #[inline(always)]
+    fn mul(self, rhs: Self) -> Self {
+        Self {
+            p: self.p + self.q.rotate(rhs.p),
+            q: (self.q * rhs.q).normalize(),
+        }
+    }
+}
+
 /// Hybrid double-precision 2D world transform (`f64` position + `f32` `Rot2`).
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "bytemuck", derive(bytemuck::Pod, bytemuck::Zeroable))]
 pub struct WorldTransform2F64 {
     /// World translation in `f64`.
     pub p: DVec2,
@@ -1003,12 +1242,16 @@ pub struct WorldTransform2F64 {
 /// Hybrid double-precision 3D world transform (`f64` position + `f32` `Quat`).
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "bytemuck", derive(bytemuck::Pod, bytemuck::Zeroable))]
 pub struct WorldTransform3F64 {
     /// World translation in `f64`.
     pub p: DVec3,
     /// Orientation in `f32`.
     pub q: Quat,
 }
+
+const _: () = assert!(core::mem::size_of::<WorldTransform2F64>() == 24);
+const _: () = assert!(core::mem::size_of::<WorldTransform3F64>() == 40);
 
 /// 2D axis-aligned bounding box (`f32`).
 #[repr(C)]
@@ -1203,5 +1446,63 @@ mod tests {
         let inv_rot = rot_full.inverse_or_zero();
         let roundtrip = inv_rot.mul_vec3(rot_full.mul_vec3(v));
         assert!((roundtrip - v).length() < 1.0e-4);
+
+        // Pre-scaled inversion works across 1 cm cubes (`1e-8`) and heavy ships (`2e-7` & `1e15`).
+        for &scale in &[1.667e-8_f32, 2.0e-7_f32, 1.0e15_f32] {
+            let m = SymMat3::from_diagonal(Vec3::splat(scale));
+            let inv = m.inverse_or_zero();
+            assert!(
+                abs_f32(inv.xx * scale - 1.0) < 1.0e-5,
+                "scale={scale} inv={inv:?}"
+            );
+            let m2 = SymMat2 {
+                xx: scale,
+                xy: 0.0,
+                yy: scale,
+            };
+            let inv2 = m2.inverse_or_zero();
+            assert!(
+                abs_f32(inv2.xx * scale - 1.0) < 1.0e-5,
+                "scale2={scale} inv2={inv2:?}"
+            );
+        }
+
+        // Non-symmetric Mat3::solve_or_zero works on tiny scales too.
+        let m3 = Mat3 {
+            x_axis: Vec3::new(2.0e-8, 1.0e-8, 0.0),
+            y_axis: Vec3::new(-1.0e-8, 3.0e-8, 0.5e-8),
+            z_axis: Vec3::new(0.0, -0.5e-8, 4.0e-8),
+        };
+        let x_expected = Vec3::new(1.5, -2.0, 0.75);
+        let rhs = m3.mul_vec3(x_expected);
+        let x_solved = m3.solve_or_zero(rhs);
+        assert!((x_solved - x_expected).length() < 1.0e-5);
+    }
+
+    #[test]
+    fn duff_orthonormal_basis_is_right_handed_and_neg_zero_invariant() {
+        let normals = [
+            Vec3::X,
+            -Vec3::X,
+            Vec3::Y,
+            -Vec3::Y,
+            Vec3::Z,
+            -Vec3::Z,
+            Vec3::new(0.6, 0.8, 0.0),
+            Vec3::new(0.6, 0.8, -0.0),
+            Vec3::new(1.0, -2.0, 3.0).normalize_or_zero(),
+        ];
+        for n in normals {
+            let (t1, t2) = build_orthonormal_basis(n);
+            assert!(abs_f32(t1.length() - 1.0) < 1.0e-5);
+            assert!(abs_f32(t2.length() - 1.0) < 1.0e-5);
+            assert!(abs_f32(t1.dot(n)) < 1.0e-5);
+            assert!(abs_f32(t2.dot(n)) < 1.0e-5);
+            assert!(abs_f32(t1.dot(t2)) < 1.0e-5);
+            assert!((t1.cross(t2) - n).length() < 1.0e-5);
+        }
+        let b_pos = build_orthonormal_basis(Vec3::new(0.6, 0.8, 0.0));
+        let b_neg = build_orthonormal_basis(Vec3::new(0.6, 0.8, -0.0));
+        assert_eq!(b_pos, b_neg);
     }
 }

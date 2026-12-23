@@ -25,7 +25,7 @@ pub struct U32x4Scalar(pub [u32; 4]);
 pub struct Mask4Scalar(pub [u32; 4]);
 
 #[inline(always)]
-fn sqrt_f32_portable(x: f32) -> f32 {
+pub(crate) fn sqrt_f32_portable(x: f32) -> f32 {
     #[cfg(feature = "std")]
     {
         x.sqrt()

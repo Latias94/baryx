@@ -394,6 +394,61 @@ pub trait Simd4Dispatch {
     fn call<S: Simd4>(self, simd: S) -> Self::Output;
 }
 
+/// Single-lane IEEE-754 exact `f32` square root using a single hardware instruction when
+/// available in `#![no_std]` and falling back to a single-lane portable loop otherwise (ADR-0014).
+#[inline(always)]
+pub(crate) fn sqrt_f32_fast(x: f32) -> f32 {
+    #[cfg(feature = "std")]
+    {
+        x.sqrt()
+    }
+    #[cfg(all(
+        not(feature = "std"),
+        target_arch = "wasm32",
+        target_feature = "simd128",
+        not(miri)
+    ))]
+    {
+        use core::arch::wasm32::{f32x4_extract_lane, f32x4_splat, f32x4_sqrt};
+        f32x4_extract_lane::<0>(f32x4_sqrt(f32x4_splat(x)))
+    }
+    #[cfg(all(
+        not(feature = "std"),
+        target_arch = "x86_64",
+        target_feature = "sse",
+        not(miri)
+    ))]
+    {
+        // SAFETY: `target_feature = "sse"` is guaranteed by the cfg predicate on `x86_64`.
+        unsafe {
+            use core::arch::x86_64::{_mm_cvtss_f32, _mm_set_ss, _mm_sqrt_ss};
+            _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(x)))
+        }
+    }
+    #[cfg(all(
+        not(feature = "std"),
+        target_arch = "aarch64",
+        target_feature = "neon",
+        not(miri)
+    ))]
+    {
+        // SAFETY: `target_feature = "neon"` is guaranteed by the cfg predicate on `aarch64`.
+        unsafe {
+            use core::arch::aarch64::{vdupq_n_f32, vgetq_lane_f32, vsqrtq_f32};
+            vgetq_lane_f32::<0>(vsqrtq_f32(vdupq_n_f32(x)))
+        }
+    }
+    #[cfg(all(
+        not(feature = "std"),
+        not(all(target_arch = "wasm32", target_feature = "simd128", not(miri))),
+        not(all(target_arch = "x86_64", target_feature = "sse", not(miri))),
+        not(all(target_arch = "aarch64", target_feature = "neon", not(miri)))
+    ))]
+    {
+        scalar::sqrt_f32_portable(x)
+    }
+}
+
 /// Dispatches a fixed 4-wide kernel onto the best 4-wide backend (`Sse2`/`Neon`/`Wasm128`/`Scalar4`).
 #[inline]
 pub fn dispatch_simd4<F: Simd4Dispatch>(mode: SimdMode, f: F) -> F::Output {

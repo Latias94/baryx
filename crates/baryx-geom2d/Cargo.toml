@@ -9,6 +9,8 @@ description = "Stateless 2D collision geometry, SAT/GJK, ChainSegment ghost cone
 [features]
 default = ["std"]
 std = ["baryx-foundation/std"]
+glam = ["baryx-foundation/glam"]
+bytemuck = ["baryx-foundation/bytemuck"]
 
 [dependencies]
 baryx-foundation = { workspace = true }

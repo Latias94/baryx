@@ -63,15 +63,17 @@ impl<S: RollbackSnapshot> RollbackRing<S> {
     }
 
     /// Acquires a reusable slot for `step_index`, invalidating any stale entries with
-    /// `slot.step_index() >= step_index` from a rolled-back predicted branch without allocating.
+    /// `slot.step_index() >= step_index` from a rolled-back predicted branch without allocating
+    /// and rewinding the write cursor so earlier valid history is preserved (ADR-0014).
     #[inline]
     pub fn capture_slot_for_step(&mut self, step_index: u64) -> &mut S {
-        self.truncate_after(step_index.saturating_sub(1));
+        self.truncate_from(step_index);
         self.next_capture_slot()
     }
 
     /// Marks all snapshots strictly newer than `step_index` as unoccupied while preserving heap
-    /// capacities (call right after rolling back to `step_index`).
+    /// capacities and rewinding the write cursor immediately past the newest surviving snapshot
+    /// (call right after rolling back to `step_index`, ADR-0014).
     #[inline]
     pub fn truncate_after(&mut self, step_index: u64) {
         for (slot, used) in self.slots.iter().zip(self.occupied.iter_mut()) {
@@ -79,6 +81,30 @@ impl<S: RollbackSnapshot> RollbackRing<S> {
                 *used = false;
             }
         }
+        self.rewind_cursor_to_newest();
+    }
+
+    #[inline]
+    fn truncate_from(&mut self, step_index: u64) {
+        for (slot, used) in self.slots.iter().zip(self.occupied.iter_mut()) {
+            if *used && slot.step_index() >= step_index {
+                *used = false;
+            }
+        }
+        self.rewind_cursor_to_newest();
+    }
+
+    #[inline]
+    fn rewind_cursor_to_newest(&mut self) {
+        let len = self.slots.len();
+        for offset in 1..=len {
+            let idx = (self.cursor + len - offset) % len;
+            if self.occupied[idx] {
+                self.cursor = (idx + 1) % len;
+                return;
+            }
+        }
+        self.cursor = 0;
     }
 
     /// Finds the most recently captured snapshot matching `step_index` (scans backwards from
@@ -140,6 +166,44 @@ mod tests {
         slot.step = 4;
         slot.data.clear();
         slot.data.push(444);
+        assert_eq!(ring.find_step(3).unwrap().data, [3]);
         assert_eq!(ring.find_step(4).unwrap().data, [444]);
+    }
+
+    #[test]
+    fn rollback_ring_rewind_twice_preserves_earlier_history() {
+        let mut ring = RollbackRing::<DummySnap>::with_capacity(16);
+        for step in 0..16u64 {
+            let slot = ring.capture_slot_for_step(step);
+            slot.step = step;
+            slot.data.clear();
+            slot.data.push(step as u32);
+        }
+        // Rewind to tick 7 and replay ticks 8..15: ticks 0..=7 must NOT be evicted!
+        ring.truncate_after(7);
+        for step in 8..16u64 {
+            let slot = ring.capture_slot_for_step(step);
+            slot.step = step;
+            slot.data.clear();
+            slot.data.push(100 + step as u32);
+        }
+        for step in 0..=7u64 {
+            assert_eq!(ring.find_step(step).unwrap().data, [step as u32]);
+        }
+        for step in 8..16u64 {
+            assert_eq!(ring.find_step(step).unwrap().data, [100 + step as u32]);
+        }
+        // Second rewind back to tick 7 must still succeed!
+        ring.truncate_after(7);
+        assert_eq!(ring.find_step(7).unwrap().data, [7]);
+        assert!(ring.find_step(8).is_none());
+
+        // Step 0 recapture overwrites existing step 0 cleanly.
+        let s0 = ring.capture_slot_for_step(0);
+        s0.step = 0;
+        s0.data.clear();
+        s0.data.push(999);
+        assert_eq!(ring.find_step(0).unwrap().data, [999]);
+        assert!(ring.find_step(1).is_none());
     }
 }
