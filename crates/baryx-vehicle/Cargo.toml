@@ -1,0 +1,26 @@
+[package]
+name = "baryx-vehicle"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Composable deterministic 3D wheeled vehicle suspension, anti-roll, and tire physics built on Baryx public seams."
+
+[features]
+default = ["std"]
+std = [
+    "baryx-foundation/std",
+    "baryx-core/std",
+    "baryx-geom3d/std",
+    "baryx-3d/std",
+]
+f64-world = ["baryx-3d/f64-world"]
+
+[dependencies]
+baryx-foundation = { workspace = true }
+baryx-core = { workspace = true }
+baryx-geom3d = { workspace = true }
+baryx-3d = { workspace = true }
+
+[lints]
+workspace = true

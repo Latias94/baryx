@@ -1,0 +1,30 @@
+[package]
+name = "baryx-character"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Composable deterministic 2D and 3D CharacterVirtual kinematic controller built on Baryx public query and extension seams."
+
+[features]
+default = ["std", "2d", "3d"]
+std = [
+    "baryx-foundation/std",
+    "baryx-core/std",
+    "baryx-2d?/std",
+    "baryx-3d?/std",
+]
+"2d" = ["dep:baryx-geom2d", "dep:baryx-2d"]
+"3d" = ["dep:baryx-geom3d", "dep:baryx-3d"]
+f64-world = ["baryx-2d?/f64-world", "baryx-3d?/f64-world"]
+
+[dependencies]
+baryx-foundation = { workspace = true }
+baryx-core = { workspace = true }
+baryx-geom2d = { workspace = true, optional = true }
+baryx-geom3d = { workspace = true, optional = true }
+baryx-2d = { workspace = true, optional = true }
+baryx-3d = { workspace = true, optional = true }
+
+[lints]
+workspace = true

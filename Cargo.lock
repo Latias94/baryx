@@ -14,8 +14,11 @@ version = "0.1.0"
 dependencies = [
  "baryx-2d",
  "baryx-3d",
+ "baryx-character",
  "baryx-core",
  "baryx-foundation",
+ "baryx-ragdoll",
+ "baryx-vehicle",
 ]
 
 [[package]]
@@ -33,6 +36,18 @@ version = "0.1.0"
 dependencies = [
  "baryx-core",
  "baryx-foundation",
+ "baryx-geom3d",
+]
+
+[[package]]
+name = "baryx-character"
+version = "0.1.0"
+dependencies = [
+ "baryx-2d",
+ "baryx-3d",
+ "baryx-core",
+ "baryx-foundation",
+ "baryx-geom2d",
  "baryx-geom3d",
 ]
 
@@ -64,6 +79,26 @@ name = "baryx-geom3d"
 version = "0.1.0"
 dependencies = [
  "baryx-foundation",
+]
+
+[[package]]
+name = "baryx-ragdoll"
+version = "0.1.0"
+dependencies = [
+ "baryx-3d",
+ "baryx-core",
+ "baryx-foundation",
+ "baryx-geom3d",
+]
+
+[[package]]
+name = "baryx-vehicle"
+version = "0.1.0"
+dependencies = [
+ "baryx-3d",
+ "baryx-core",
+ "baryx-foundation",
+ "baryx-geom3d",
 ]
 
 [[package]]

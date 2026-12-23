@@ -16,3 +16,15 @@ pub use baryx_2d as d2;
 /// 3D rigid-body physics and geometry re-exports.
 #[cfg(feature = "3d")]
 pub use baryx_3d as d3;
+
+/// Optional composable 2D/3D kinematic virtual character controller (`CharacterVirtual`).
+#[cfg(feature = "character")]
+pub use baryx_character as character;
+
+/// Optional composable 3D wheeled vehicle suspension and tire extension.
+#[cfg(feature = "vehicle")]
+pub use baryx_vehicle as vehicle;
+
+/// Optional composable 3D multi-body ragdoll and active-pose extension.
+#[cfg(feature = "ragdoll")]
+pub use baryx_ragdoll as ragdoll;

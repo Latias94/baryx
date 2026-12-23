@@ -25,7 +25,27 @@ ALLOWED_INTERNAL_DEPS: dict[str, set[str]] = {
     "baryx-geom3d": {"baryx-foundation"},
     "baryx-2d": {"baryx-foundation", "baryx-core", "baryx-geom2d"},
     "baryx-3d": {"baryx-foundation", "baryx-core", "baryx-geom3d"},
-    "baryx": {"baryx-foundation", "baryx-core", "baryx-2d", "baryx-3d"},
+    "baryx-character": {"baryx-foundation", "baryx-core", "baryx-geom2d", "baryx-geom3d", "baryx-2d", "baryx-3d"},
+    "baryx-vehicle": {"baryx-foundation", "baryx-core", "baryx-geom3d", "baryx-3d"},
+    "baryx-ragdoll": {"baryx-foundation", "baryx-core", "baryx-geom3d", "baryx-3d"},
+    "baryx": {
+        "baryx-foundation",
+        "baryx-core",
+        "baryx-2d",
+        "baryx-3d",
+        "baryx-character",
+        "baryx-vehicle",
+        "baryx-ragdoll",
+    },
+}
+
+CORE_CRATES: set[str] = {
+    "baryx-foundation",
+    "baryx-core",
+    "baryx-geom2d",
+    "baryx-geom3d",
+    "baryx-2d",
+    "baryx-3d",
 }
 
 BANNED_EXTERNAL_DEPS: set[str] = {
@@ -44,6 +64,9 @@ NO_STD_CRATES: list[pathlib.Path] = [
     ROOT / "crates" / "baryx-geom3d" / "src" / "lib.rs",
     ROOT / "crates" / "baryx-2d" / "src" / "lib.rs",
     ROOT / "crates" / "baryx-3d" / "src" / "lib.rs",
+    ROOT / "crates" / "baryx-character" / "src" / "lib.rs",
+    ROOT / "crates" / "baryx-vehicle" / "src" / "lib.rs",
+    ROOT / "crates" / "baryx-ragdoll" / "src" / "lib.rs",
 ]
 
 FORBID_UNSAFE_LIB_FILES: list[pathlib.Path] = [
@@ -52,6 +75,9 @@ FORBID_UNSAFE_LIB_FILES: list[pathlib.Path] = [
     ROOT / "crates" / "baryx-geom3d" / "src" / "lib.rs",
     ROOT / "crates" / "baryx-2d" / "src" / "lib.rs",
     ROOT / "crates" / "baryx-3d" / "src" / "lib.rs",
+    ROOT / "crates" / "baryx-character" / "src" / "lib.rs",
+    ROOT / "crates" / "baryx-vehicle" / "src" / "lib.rs",
+    ROOT / "crates" / "baryx-ragdoll" / "src" / "lib.rs",
     ROOT / "tools" / "solver-lab" / "src" / "lib.rs",
     ROOT / "bench" / "src" / "lib.rs",
 ]
@@ -121,9 +147,10 @@ def check_crate_dag(errors: list[str]) -> None:
 
     for crate in graph:
         d = depth(crate, set())
-        if d > MAX_CORE_DAG_DEPTH:
+        limit = MAX_CORE_DAG_DEPTH if crate in CORE_CRATES else MAX_CORE_DAG_DEPTH + 2
+        if d > limit:
             errors.append(
-                f"[DAG] `{crate}` dependency depth is {d}, exceeding max {MAX_CORE_DAG_DEPTH}"
+                f"[DAG] `{crate}` dependency depth is {d}, exceeding max {limit}"
             )
 
 

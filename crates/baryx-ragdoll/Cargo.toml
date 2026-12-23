@@ -1,0 +1,27 @@
+[package]
+name = "baryx-ragdoll"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Composable deterministic 3D multi-body ragdoll, active pose drive, and articulation bridge built on Baryx public seams."
+
+[features]
+default = ["std"]
+std = [
+    "baryx-foundation/std",
+    "baryx-core/std",
+    "baryx-geom3d/std",
+    "baryx-3d/std",
+]
+f64-world = ["baryx-3d/f64-world"]
+articulation = ["baryx-3d/articulation"]
+
+[dependencies]
+baryx-foundation = { workspace = true }
+baryx-core = { workspace = true }
+baryx-geom3d = { workspace = true }
+baryx-3d = { workspace = true }
+
+[lints]
+workspace = true
