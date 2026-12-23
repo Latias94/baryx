@@ -524,14 +524,14 @@ impl Extensions {
                 }
             }
             {
-                let mut ctx = ConstraintStageContext {
+                let mut ctx = ConstraintStageContext::new(
                     step,
                     substep,
                     h,
-                    block_order: s.schema.order,
-                    use_bias: matches!(stage, Stage::Push),
-                    rows: &mut candidate[..count],
-                };
+                    s.schema.order,
+                    matches!(stage, Stage::Push),
+                    &mut candidate[..count],
+                );
                 let c = s.live.constraint().ok_or(PhysicsError::InvalidHandle)?;
                 match stage {
                     Stage::Step => c.prepare_step(&mut ctx),
@@ -545,14 +545,14 @@ impl Extensions {
                     && let Some(solver) = s.live.solver()
                 {
                     validate_rows(&candidate[..count])?;
-                    let mut ctx = ConstraintStageContext {
+                    let mut ctx = ConstraintStageContext::new(
                         step,
                         substep,
                         h,
-                        block_order: s.schema.order,
-                        use_bias: false,
-                        rows: &mut candidate[..count],
-                    };
+                        s.schema.order,
+                        false,
+                        &mut candidate[..count],
+                    );
                     solver.prepare_rows(&mut ctx, &s.samples, &mut s.terms);
                     validate_terms(&s.terms, &s.schema.bodies, s.schema.count, true)?;
                 }

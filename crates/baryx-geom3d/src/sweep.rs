@@ -39,6 +39,10 @@ pub enum ShapeCastStatus {
 pub struct ShapeCastHit3d {
     /// Fraction of the full motion, rounded down from the sampled time.
     pub fraction: f32,
+    /// Advancement time before narrowing the public fraction.
+    pub precise_fraction: f64,
+    /// Query and target witnesses before narrowing relative to the cast origin.
+    pub precise_witnesses: [DVec3; 2],
     /// Moving shape surface point.
     pub witness_query: Vec3,
     /// Target surface point.
@@ -89,6 +93,8 @@ impl ShapeCastHit3d {
         }
         Some(Self {
             fraction: 0.,
+            precise_fraction: 0.,
+            precise_witnesses: [wide(x), wide(y)],
             witness_query: x.flush_subnormal(),
             witness_target: y.flush_subnormal(),
             contact_normal: n,
@@ -98,7 +104,11 @@ impl ShapeCastHit3d {
             target_id: 0,
             subshape,
             feature: p.feature_id,
-            status: ShapeCastStatus::ZeroMotion,
+            status: if p.separation < 0. {
+                ShapeCastStatus::InitialOverlap
+            } else {
+                ShapeCastStatus::ZeroMotion
+            },
             back_face: false,
         })
     }
@@ -278,6 +288,48 @@ pub struct InternalEdgeRemovingCollector3d {
     edges: Vec<(ShapeCastHit3d, u16, u32)>,
 }
 impl InternalEdgeRemovingCollector3d {
+    /// Test an edge against a supporting face with compatible material and layer.
+    pub fn hides(
+        face: ShapeCastHit3d,
+        edge: ShapeCastHit3d,
+        radius: f32,
+        compatible: bool,
+    ) -> bool {
+        let delta = edge.witness_target - face.witness_target;
+        let n = face.surface_normal;
+        let cos = n.dot(edge.contact_normal);
+        // A buried edge leans back into the supporting patch. A normal
+        // pointing away from it can be a genuine outside corner.
+        let tangent = edge.contact_normal - n * cos;
+        let dt = edge.fraction - face.fraction;
+        // A linear slide into a coplanar seam may reach the edge later.
+        // Extrapolate the same support and require it to remain on this patch.
+        let supported = dt == 0.
+            || (dt > 0.
+                && face.translation == edge.translation
+                && face.translation.is_some_and(|d| {
+                    let shift = d * dt;
+                    let centers = edge.witness_query - face.witness_query
+                        + (edge.contact_normal - face.contact_normal) * radius;
+                    shift.dot(n) <= 0.
+                        && shift.length_squared() <= radius * radius
+                        && (centers - shift).length_squared() <= 1.0e-8
+                }));
+        compatible
+            && radius.is_finite()
+            && radius >= 0.
+            && supported
+            && abs_f32(delta.dot(n)) <= 1.0e-4
+            && delta.length_squared() <= radius * radius
+            && cos > 1.0e-5
+            && tangent.length_squared() > 1.0e-12
+            && tangent.dot(delta) <= 1.0e-6
+            && !matches!(
+                face.status,
+                ShapeCastStatus::IterationCap | ShapeCastStatus::Separating
+            )
+            && edge.status != ShapeCastStatus::IterationCap
+    }
     /// Empty moving-body collector.
     pub fn new() -> Self {
         Self::default()
@@ -295,43 +347,10 @@ impl InternalEdgeRemovingCollector3d {
     pub fn flush(&mut self, radius: f32, out: &mut Vec<ShapeCastHit3d>) {
         out.clear();
         for (edge, mat, layer) in self.edges.drain(..) {
-            let hidden = self.faces.iter().any(|&(face, m, l)| {
-                let delta = edge.witness_target - face.witness_target;
-                let n = face.surface_normal;
-                let cos = n.dot(edge.contact_normal);
-                // A buried edge leans back into the supporting patch. A normal
-                // pointing away from it can be a genuine outside corner.
-                let tangent = edge.contact_normal - n * cos;
-                let dt = edge.fraction - face.fraction;
-                // A linear slide into a coplanar seam may reach the edge later.
-                // Extrapolate the same support and require it to remain on this patch.
-                let supported = dt == 0.
-                    || (dt > 0.
-                        && face.translation == edge.translation
-                        && face.translation.is_some_and(|d| {
-                            let shift = d * dt;
-                            let centers = edge.witness_query - face.witness_query
-                                + (edge.contact_normal - face.contact_normal) * radius;
-                            shift.dot(n) <= 0.
-                                && shift.length_squared() <= radius * radius
-                                && (centers - shift).length_squared() <= 1.0e-8
-                        }));
-                mat == m
-                    && layer == l
-                    && radius.is_finite()
-                    && radius >= 0.
-                    && supported
-                    && abs_f32(delta.dot(n)) <= 1.0e-4
-                    && delta.length_squared() <= radius * radius
-                    && cos > 1.0e-5
-                    && tangent.length_squared() > 1.0e-12
-                    && tangent.dot(delta) <= 1.0e-6
-                    && !matches!(
-                        face.status,
-                        ShapeCastStatus::IterationCap | ShapeCastStatus::Separating
-                    )
-                    && edge.status != ShapeCastStatus::IterationCap
-            });
+            let hidden = self
+                .faces
+                .iter()
+                .any(|&(face, m, l)| Self::hides(face, edge, radius, mat == m && layer == l));
             if !hidden {
                 out.push(edge)
             }
@@ -449,24 +468,32 @@ pub fn cast_shape_about_pivot_3d(
     end: f32,
     mode: SimdMode,
 ) -> Option<ShapeCastHit3d> {
-    let b = b.baked();
-    b.validate().ok()?;
-    let mut motion = Motion::new(a, ta, d, angular, tb, end, 128, mode)?;
-    motion.arm = arm;
-    motion.radius += arm.length();
-    if !motion.radius.is_finite() {
-        return None;
+    if angular == Vec3::ZERO {
+        return cast_shape_3d(a, ta, d, b, tb, end, mode);
     }
     let mut best = None;
-    motion.visit(b, |hit| {
-        if hit.status == ShapeCastStatus::Hit
-            && best
-                .as_ref()
-                .is_none_or(|old| cmp_cast_hit_3d(&hit, old).is_lt())
-        {
-            best = Some(hit)
-        }
-    });
+    visit_pivot_hits_3d(
+        a,
+        ta,
+        d,
+        angular,
+        arm,
+        b,
+        tb,
+        Vec3::ZERO,
+        Vec3::ZERO,
+        end,
+        mode,
+        |hit| {
+            if hit.status == ShapeCastStatus::Hit
+                && best
+                    .as_ref()
+                    .is_none_or(|old| cmp_cast_hit_3d(&hit, old).is_lt())
+            {
+                best = Some(hit)
+            }
+        },
+    );
     best
 }
 impl Motion<'_> {
@@ -517,6 +544,10 @@ struct Motion<'a> {
     d: Vec3,
     angular: Vec3,
     target: Transform3,
+    target_position: DVec3,
+    target_arm: Vec3,
+    target_angular: Vec3,
+    target_radius: f32,
     end: f32,
     iterations: u32,
     mode: SimdMode,
@@ -558,6 +589,10 @@ impl<'a> Motion<'a> {
             d,
             angular,
             target,
+            target_position: wide(target.p),
+            target_arm: Vec3::ZERO,
+            target_angular: Vec3::ZERO,
+            target_radius: 0.,
             end,
             iterations: iterations.min(4096),
             mode,
@@ -566,9 +601,14 @@ impl<'a> Motion<'a> {
         })
     }
     fn bounds(&self) -> Aabb3 {
+        if self.target_angular != Vec3::ZERO {
+            // A rotating target can expose any of its faces to this path.
+            let r = Vec3::splat(self.target_radius + self.target_arm.length());
+            return Aabb3::new(-r, r);
+        }
         let q = self.target.q.conjugate();
         let start = wide(self.start.p)
-            .sub(wide(self.target.p))
+            .sub(self.target_position)
             .sub(wide(self.arm));
         let end = start.add(wide(self.d).scale(self.end as f64));
         let bounds = if self.angular == Vec3::ZERO {
@@ -610,10 +650,12 @@ impl<'a> Motion<'a> {
     ) -> Option<ShapeCastHit3d> {
         let a = convex(self.shape, self.mode)?;
         let angle = self.angular.length();
-        let spin = angle as f64 * self.radius as f64;
+        let target_angle = self.target_angular.length();
+        let spin =
+            angle as f64 * self.radius as f64 + target_angle as f64 * self.target_radius as f64;
         let motion = wide(self.d);
         let start = wide(self.start.p);
-        let offset = wide(self.target.p).sub(start);
+        let offset = self.target_position.sub(start);
         let end = self.end as f64;
         let mut time = 0.0_f64;
         let mut last = None;
@@ -633,11 +675,21 @@ impl<'a> Motion<'a> {
                 arm = dq.rotate(self.arm);
                 shift = shift.add(wide(arm).sub(wide(self.arm)));
             }
-            let relative = offset.sub(shift);
+            let mut relative = offset.sub(shift);
+            let mut target_q = self.target.q;
+            if target_angle > 0. && time > 0. {
+                let dq = Quat::from_axis_angle(
+                    self.target_angular.normalize_or_zero(),
+                    (target_angle as f64 * time) as f32,
+                );
+                relative =
+                    relative.add(wide(dq.rotate(self.target_arm)).sub(wide(self.target_arm)));
+                target_q = (dq * target_q).normalize();
+            }
             let origin = start.add(shift);
             let tb = Transform3 {
                 p: relative.narrow(),
-                ..self.target
+                q: target_q,
             };
             // Keep the moving origins separate from the rotated support points.
             let plane = |n: Vec3| {
@@ -724,9 +776,14 @@ impl<'a> Motion<'a> {
                 ShapeCastStatus::IterationCap
             } else if time == 0. && gap < 0. {
                 ShapeCastStatus::InitialOverlap
-            } else if angle == 0. && self.d == Vec3::ZERO {
+            } else if angle == 0. && target_angle == 0. && self.d == Vec3::ZERO {
                 ShapeCastStatus::ZeroMotion
-            } else if time == 0. && n.dot(self.d + self.angular.cross(arm + x)) > 0. {
+            } else if time == 0.
+                && n.dot(
+                    self.d + self.angular.cross(arm + x)
+                        - self.target_angular.cross(y - tb.p + self.target_arm),
+                ) > 0.
+            {
                 ShapeCastStatus::Separating
             } else {
                 ShapeCastStatus::Hit
@@ -735,6 +792,8 @@ impl<'a> Motion<'a> {
                 target_id: 0,
                 translation: (angle == 0.).then_some(self.d),
                 fraction: flush_subnormal_f32(narrow_down_f32(time)),
+                precise_fraction: time,
+                precise_witnesses: [origin.add(wide(x)), origin.add(wide(y))],
                 witness_query: origin.add(wide(x)).narrow(),
                 witness_target: origin.add(wide(y)).narrow(),
                 contact_normal: n.flush_subnormal(),
@@ -926,4 +985,84 @@ pub fn project_point_3d(
         inside,
         subshape: 0,
     }
+}
+
+/// Visit each primitive in a relative compound sweep. Translation is the
+/// difference of COM displacements. Both arms run from COM to shape origin.
+#[allow(clippy::too_many_arguments)]
+pub fn visit_pivot_hits_3d(
+    a: &Shape3d,
+    ta: Transform3,
+    d: Vec3,
+    angular: Vec3,
+    arm: Vec3,
+    b: &Shape3d,
+    tb: Transform3,
+    target_angular: Vec3,
+    target_arm: Vec3,
+    end: f32,
+    mode: SimdMode,
+    emit: impl FnMut(ShapeCastHit3d),
+) {
+    let b = b.baked();
+    if b.validate().is_err() {
+        return;
+    }
+    let Some(mut motion) = Motion::new(a, ta, d, angular, tb, end, 128, mode) else {
+        return;
+    };
+    if angular != Vec3::ZERO {
+        motion.arm = arm;
+        motion.radius += arm.length();
+    }
+    if target_angular != Vec3::ZERO {
+        let bounds = b.compute_aabb(Transform3::default());
+        motion.target_arm = target_arm;
+        motion.target_angular = target_angular;
+        motion.target_radius =
+            bounds.min.abs().max(bounds.max.abs()).length() + target_arm.length();
+        if !(target_angular.length() * motion.target_radius).is_finite() {
+            return;
+        }
+    }
+    if motion.radius.is_finite() {
+        motion.visit(b, emit);
+    }
+}
+
+/// Sweep with an exact target translation in query-relative coordinates. Each
+/// advancement sample subtracts the motion in double precision before GJK.
+#[allow(clippy::too_many_arguments)]
+pub fn visit_wide_cast_hits_3d(
+    a: &Shape3d,
+    ta: Transform3,
+    d: Vec3,
+    angular: Vec3,
+    b: &Shape3d,
+    target: DVec3,
+    q: Quat,
+    mode: SimdMode,
+    emit: impl FnMut(ShapeCastHit3d),
+) {
+    let b = b.baked();
+    if b.validate().is_err() {
+        return;
+    }
+    let Some(mut motion) = Motion::new(
+        a,
+        ta,
+        d,
+        angular,
+        Transform3 {
+            p: target.narrow(),
+            q,
+        },
+        1.,
+        64,
+        mode,
+    ) else {
+        return;
+    };
+    motion.target_position = target;
+    motion.visit(b, emit);
 }

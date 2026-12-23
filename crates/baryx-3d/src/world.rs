@@ -108,9 +108,12 @@ struct State<P> {
 
     #[cfg(feature = "articulation")]
     trees: trees::Trees<P>,
+    continuous: Vec<BodyId>,
     custom: custom::Custom,
     passage: hooks::Passage,
     chunks: Arc<Chunks>,
+    queue: Vec<query::streaming::Operation>,
+    watermark: Option<(u64, u64, u64)>,
     links: Vec<Link>,
     contacts: Contacts,
     pending: StepEvents,
@@ -206,6 +209,7 @@ struct Pools<P> {
 pub struct World3dCore<P: WorldPos3> {
     s: State<P>,
     pools: Pools<P>,
+    journal: Option<Box<rollback::Journal<P>>>,
     proxies_by_shape: Vec<Option<DynamicProxyId>>,
     awake: DynamicBvh4_3d,
     inactive: DynamicBvh4_3d,
@@ -239,6 +243,7 @@ impl<P: WorldPos3> Default for World3dCore<P> {
                 ..Default::default()
             },
             pools: Default::default(),
+            journal: None,
             proxies_by_shape: Vec::new(),
             awake: DynamicBvh4_3d::new(0.04),
             inactive: Default::default(),
@@ -471,6 +476,10 @@ impl<P: WorldPos3> World3dCore<P> {
                 // but remain read-only during impulse scatter.
                 self.broad.relink = true;
                 self.islands.add_body(i, true);
+                if s.body_type() == BodyType::Kinematic || s.flags() & body_flags::IS_BULLET != 0 {
+                    let index = self.s.continuous.partition_point(|&id| id < b.id);
+                    self.s.continuous.insert(index, b.id);
+                }
                 self.s.sets.awake_set.push(i, b, state)
             }
         };
@@ -483,7 +492,11 @@ impl<P: WorldPos3> World3dCore<P> {
             SET_STATIC => Arc::make_mut(&mut self.s.cold).static_set.swap_remove(i),
             SET_DISABLED => Arc::make_mut(&mut self.s.cold).disabled_set.swap_remove(i),
             _ => {
-                self.islands.remove_body(self.s.sim(s).id.index);
+                let id = self.s.sim(s).id;
+                self.islands.remove_body(id.index);
+                if let Ok(k) = self.s.continuous.binary_search(&id) {
+                    self.s.continuous.remove(k);
+                }
                 self.s.sets.awake_set.swap_remove(i)
             }
         };
@@ -947,7 +960,7 @@ impl<P: WorldPos3> World3dCore<P> {
                     .free(j.id.index, j.id.generation);
             }
         }
-        self.s.custom.remove_body(id);
+        self.s.custom.remove_body(id, &mut self.islands);
         self.s.passage.remove_body(id);
         self.take(self.s.slot(id)?)?;
         *self.slot_mut(id.index)? = Default::default();
@@ -972,6 +985,7 @@ impl<P: WorldPos3> World3dCore<P> {
         b.target = None;
         let st = self.s.state(s);
         self.proxies(s, false)?;
+        self.broad.relink |= self.s.custom.participant_changed(id, &mut self.islands);
         self.take(s)?;
         s.set_index = if !enabled {
             SET_DISABLED
@@ -1289,14 +1303,35 @@ impl<P: WorldPos3> World3dCore<P> {
     ) -> Res {
         finite(dt.is_finite())?;
         check((1e-8..=1e3).contains(&dt))?;
+        let journaled = hooks.is_some() || !self.s.custom.is_empty();
+        #[cfg(feature = "articulation")]
+        let journaled = journaled || !self.s.trees.is_empty();
+        let run = |w: &mut Self| w.step_inner(dt, scheduler, filter, hooks, journaled);
+        if journaled {
+            self.transaction(run)
+        } else {
+            run(self)
+        }
+    }
+    fn step_inner(
+        &mut self,
+        dt: f32,
+        scheduler: &dyn TaskScheduler,
+        filter: &dyn PureParallelContactFilter,
+        hooks: Option<&dyn PhysicsHooks3d>,
+        journaled: bool,
+    ) -> Res {
         if self
             .s
-            .chunks
             .queue
             .first()
             .is_some_and(|x| x.tick() <= self.s.tick)
         {
-            self.commit_static_chunks()?;
+            self.commit_due(journaled)?;
+        }
+        #[cfg(feature = "articulation")]
+        if !self.s.trees.is_empty() {
+            self.preflight_trees(dt)?;
         }
         self.preflight_sleep(dt)?;
 
@@ -1321,18 +1356,22 @@ impl<P: WorldPos3> World3dCore<P> {
             work.execute(|kind, _, _| {
                 result = match kind {
                     TaskKind::BroadPhasePairs => self.publish().map(|_| self.profile.mark(0)),
-                    TaskKind::NarrowPhaseCollide => self.detect(scheduler, filter, hooks),
-                    TaskKind::SolverGang => self.solve(dt, scheduler),
+                    TaskKind::NarrowPhaseCollide => self.detect(dt, scheduler, filter, hooks),
+                    TaskKind::SolverGang => self.solve(
+                        dt,
+                        scheduler,
+                        #[cfg(feature = "articulation")]
+                        trees::Policy {
+                            filter,
+                            hooks,
+                            pairs: self.limits.map_or(usize::MAX, |v| {
+                                v.2.saturating_sub(self.broad.candidates.len())
+                            }),
+                        },
+                    ),
                     _ => self.finalize(dt, filter, scheduler, hooks).and_then(|_| {
                         self.profile.mark(7);
                         self.publish()?;
-                        #[cfg(feature = "articulation")]
-                        if !self.s.trees.is_empty() {
-                            self.advance_trees(dt)?;
-                            if self.dirty {
-                                self.publish()?;
-                            }
-                        }
                         self.profile.mark(8);
                         Ok(())
                     }),
@@ -1344,6 +1383,10 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         self.session = session;
         result?;
+        if hooks.is_some() {
+            self.broad.hook_cache.commit(&mut self.s.passage);
+        }
+        self.refresh_passage()?;
         self.events.contacts.append(&mut self.s.pending.contacts);
         self.events.sensors.append(&mut self.s.pending.sensors);
         self.events.sort_canonical();
@@ -1590,7 +1633,17 @@ mod tests {
         let id = w.create_body(BodyDesc3d::kinematic_at(Vec3::ZERO)).unwrap();
         let q = Quat::from_axis_angle(Vec3::Z, ::core::f32::consts::PI);
         w.set_kinematic_target(id, Vec3::ZERO, q).unwrap();
-        w.solve(1. / 60., &InlineScheduler).unwrap();
+        w.solve(
+            1. / 60.,
+            &InlineScheduler,
+            #[cfg(feature = "articulation")]
+            trees::Policy {
+                filter: &AllowAllContactFilter,
+                hooks: None,
+                pairs: usize::MAX,
+            },
+        )
+        .unwrap();
         let st = w.s.state(w.s.slot(id).unwrap());
         assert!(abs_f32(st.delta_rot.dot(q)) > 0.99999);
         assert!(abs_f32(st.ang_vel.length() / 60. - ::core::f32::consts::PI) < 1e-5);

@@ -52,6 +52,13 @@ pub struct ConstraintRow {
 }
 
 /// Execution context for one ordered block of up to six scalar rows.
+///
+/// ```compile_fail,E0616
+/// use baryx_core::extension::ConstraintStageContext;
+/// fn replace(ctx: &mut ConstraintStageContext<'_>) {
+///     ctx.rows = &mut [];
+/// }
+/// ```
 pub struct ConstraintStageContext<'a> {
     /// Simulation tick.
     pub step: u64,
@@ -64,7 +71,35 @@ pub struct ConstraintStageContext<'a> {
     /// True for biased push, false for unbiased relaxation.
     pub use_bias: bool,
     /// Reusable scalar row storage owned by the solver.
-    pub rows: &'a mut [ConstraintRow],
+    rows: &'a mut [ConstraintRow],
+}
+impl<'a> ConstraintStageContext<'a> {
+    /// Borrow the host's active rows for one callback.
+    pub fn new(
+        step: u64,
+        substep: u32,
+        h: f32,
+        block_order: u32,
+        use_bias: bool,
+        rows: &'a mut [ConstraintRow],
+    ) -> Self {
+        Self {
+            step,
+            substep,
+            h,
+            block_order,
+            use_bias,
+            rows,
+        }
+    }
+    /// Inspect the active rows.
+    pub fn rows(&self) -> &[ConstraintRow] {
+        self.rows
+    }
+    /// Edit row values without exposing the host's slice binding.
+    pub fn rows_mut(&mut self) -> &mut [ConstraintRow] {
+        self.rows
+    }
 }
 
 /// Seven-stage custom constraint lifecycle (ADR-0012).
@@ -131,14 +166,8 @@ mod tests {
         c.restore_tier1(&bytes).unwrap();
         c.on_shift_origin_2d(Vec2::ZERO);
         c.on_shift_origin_3d(Vec3::ZERO);
-        let mut ctx = ConstraintStageContext {
-            step: 0,
-            substep: 0,
-            h: 0.01,
-            block_order: 0,
-            use_bias: true,
-            rows: &mut [ConstraintRow::default(); 6],
-        };
+        let mut rows = [ConstraintRow::default(); 6];
+        let mut ctx = ConstraintStageContext::new(0, 0, 0.01, 0, true, &mut rows);
         c.collect_dependencies(&mut Vec::new());
         c.prepare_step(&mut ctx);
         c.prepare_substep(&mut ctx);

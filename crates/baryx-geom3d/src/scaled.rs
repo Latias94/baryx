@@ -137,6 +137,10 @@ impl ScaledShape3d {
         self.shape.compute_aabb(tf)
     }
     /// Uniform-density properties in the scaled local frame.
+    pub fn try_mass_properties(&self, density: f32) -> Result<MassProperties3d, PhysicsError> {
+        self.shape.try_mass_properties(density)
+    }
+    /// Returns zero when the scaled solid cannot be represented.
     pub fn mass_properties(&self, density: f32) -> MassProperties3d {
         self.shape.compute_mass_properties(density)
     }

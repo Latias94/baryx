@@ -93,5 +93,9 @@ mod lifecycle;
 mod articulated;
 #[path = "physics_3d_gates/audit.rs"]
 mod audit;
+#[path = "physics_3d_gates/custom_audit.rs"]
+mod custom_audit;
+#[path = "physics_3d_gates/motion_audit.rs"]
+mod motion_audit;
 #[path = "physics_3d_gates/open_world.rs"]
 mod open_world;

@@ -1534,6 +1534,18 @@ pub fn visit_contact_patches_3d(
     mode: SimdMode,
     mut emit: impl FnMut(u32, Manifold3d, Vec3),
 ) {
+    visit_oriented_patches_3d(a, ta, b, tb, limit, mode, |id, m, n, _| emit(id, m, n));
+}
+/// Like visit_contact_patches_3d, retaining the side before normal reorientation.
+pub fn visit_oriented_patches_3d(
+    a: &Shape3d,
+    ta: Transform3,
+    b: &Shape3d,
+    tb: Transform3,
+    limit: f32,
+    mode: SimdMode,
+    mut emit: impl FnMut(u32, Manifold3d, Vec3, bool),
+) {
     let (a, b) = (a.baked(), b.baked());
     if !b.is_concave() {
         let m = collide_shapes_3d(a, ta, b, tb, limit, mode);
@@ -1556,7 +1568,7 @@ pub fn visit_contact_patches_3d(
             } else {
                 m.normal
             };
-            emit(0, m, face)
+            emit(0, m, face, false)
         }
         return;
     }
@@ -1584,6 +1596,7 @@ pub fn visit_contact_patches_3d(
                 f.id,
                 m.translated(origin),
                 if n.dot(m.normal) < 0. { -n } else { n },
+                n.dot(m.normal) > 0.,
             )
         }
     });

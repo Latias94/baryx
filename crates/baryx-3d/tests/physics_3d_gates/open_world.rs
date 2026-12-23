@@ -315,11 +315,11 @@ fn anti_roll_three_body_rows_and_rewind() {
         }
         fn prepare_substep(&mut self, c: &mut ConstraintStageContext<'_>) {
             self.record(2);
-            c.rows[0].effective_mass = 1. / 6.;
+            c.rows_mut()[0].effective_mass = 1. / 6.;
         }
         fn solve_rows(&mut self, c: &mut ConstraintStageContext<'_>) {
             self.record(if c.use_bias { 4 } else { 5 });
-            c.rows[0].impulse -= self.v * c.rows[0].effective_mass;
+            c.rows_mut()[0].impulse -= self.v * c.rows()[0].effective_mass;
         }
         fn store_impulses(&mut self, _: &ConstraintStageContext<'_>) {
             self.record(6);
@@ -603,4 +603,344 @@ fn enabled_hook_overrides_bounce_and_rejects_nan() {
     assert_eq!(digest(&w), before);
     w.step_with_hooks(DT, &Bounce(1.)).unwrap();
     assert!(w.body_velocity(id).unwrap().0.y > 4.9);
+}
+
+#[test]
+fn one_page_chunk_pool_survives_hundred_cycles() {
+    let mut w = World3d::new();
+    w.reserve_rollback_capacity(1, 1, 4, 1).unwrap();
+    let blob = prepare_static_chunk_heightfield(grid(), DVec3::ZERO).unwrap();
+    for i in 0..100 {
+        w.queue_static_chunk_mount(0, 7, 2 * i, blob.clone())
+            .unwrap();
+        w.commit_static_chunks().unwrap();
+        assert_eq!(w.body_count(), 1);
+        w.queue_static_chunk_unmount(0, 7, 2 * i + 1).unwrap();
+        w.commit_static_chunks().unwrap();
+        assert_eq!(w.body_count(), 0);
+    }
+}
+struct RejectRestore;
+impl WorldExtension for RejectRestore {
+    fn extension_id(&self) -> u32 {
+        49
+    }
+    fn capture_tier1(&self, _: &mut Vec<u8>) {}
+    fn restore_tier1(&mut self, _: &[u8]) -> Result<(), PhysicsError> {
+        Err(PhysicsError::InvalidParameter)
+    }
+    fn encode_deterministic(&self, _: &mut foundation::hash::CanonicalHasher) {}
+}
+#[test]
+fn chunk_failure_bypasses_extension_and_preserves_publication() {
+    let mut w = world(Vec3::ZERO);
+    let mut cfg = *w.config();
+    cfg.enable_determinism_log = true;
+    w.set_config(cfg).unwrap();
+    w.register_extension(Box::new(RejectRestore)).unwrap();
+    w.reserve_rollback_capacity(3, 3, 8, 2).unwrap();
+    floor(&mut w);
+    add(&mut w, BodyDesc3d::dynamic_at(Vec3::Y * 0.49), ball());
+    tick(&mut w, 1);
+    let epoch = w.query_view().unwrap().epoch;
+    let events = w.events().contacts.clone();
+    assert!(!events.is_empty());
+    let log = w.last_determinism_log().entries().to_vec();
+    assert!(!log.is_empty());
+    for k in 0..2 {
+        w.queue_static_chunk_mount(
+            1,
+            k,
+            1,
+            prepare_static_chunk_heightfield(grid(), DVec3::ZERO).unwrap(),
+        )
+        .unwrap();
+    }
+    let h = digest(&w);
+    assert_eq!(
+        w.commit_static_chunks(),
+        Err(PhysicsError::CapacityExceeded)
+    );
+    assert_eq!(h, digest(&w));
+    assert_eq!(w.body_count(), 2);
+    assert_eq!(epoch, w.query_view().unwrap().epoch);
+    assert_eq!(events, w.events().contacts);
+    assert_eq!(log, w.last_determinism_log().entries());
+}
+#[test]
+fn streaming_watermark_rejects_retrograde_and_duplicate_after_restore() {
+    let mut w = World3d::new();
+    let before = digest(&w);
+    w.queue_static_chunk_unmount(0, 7, 2).unwrap();
+    w.commit_static_chunks().unwrap();
+    assert_ne!(before, digest(&w));
+    let mut snap = World3dSnapshot::default();
+    w.capture_snapshot(&mut snap);
+    tick(&mut w, 1);
+    w.restore_snapshot(&snap).unwrap();
+    for (key, rev) in [(7, 1), (7, 2), (6, 99)] {
+        assert_eq!(
+            w.queue_static_chunk_unmount(0, key, rev),
+            Err(PhysicsError::InvalidParameter)
+        );
+    }
+}
+#[test]
+fn unloading_neighbor_reactivates_streamed_boundary() {
+    let mut w = world(Vec3::ZERO);
+    for k in 0..2 {
+        w.queue_static_chunk_mount(
+            0,
+            k,
+            1,
+            prepare_static_chunk_mesh(tile(k == 1), DVec3::new(2. * k as f64, 0., 0.)).unwrap(),
+        )
+        .unwrap();
+    }
+    w.commit_static_chunks().unwrap();
+    let mut snap = World3dSnapshot::default();
+    w.capture_snapshot(&mut snap);
+    let h = digest(&w);
+    w.queue_static_chunk_unmount(0, 1, 2).unwrap();
+    w.commit_static_chunks().unwrap();
+    let (b, _) = add(
+        &mut w,
+        BodyDesc3d::dynamic_at(Vec3::new(2.05, 0.49, 1.)),
+        ball(),
+    );
+    tick(&mut w, 1);
+    assert!(!w.events().contacts.is_empty());
+    assert!(pos(&w, b).y > 0.49);
+    w.restore_snapshot(&snap).unwrap();
+    assert_eq!(h, digest(&w));
+}
+#[cfg(feature = "f64-world")]
+#[test]
+fn precise_grid_ray_endpoint_and_far_distance() {
+    for (height, t) in [(32., 1.), (32768., 50000.)] {
+        let mut w = World3dF64::new();
+        let grid =
+            HeightField3d::try_new(2, 2, Vec3::splat(1.), vec![height; 4], None, None).unwrap();
+        let o = DVec3::new(0., 0.001953125, 0.);
+        w.queue_static_chunk_mount(0, 2, 1, prepare_static_chunk_heightfield(grid, o).unwrap())
+            .unwrap();
+        w.commit_static_chunks().unwrap();
+        let ray = DVec3::new(0.25, height as f64 + o.y + t, 0.5);
+        let hit = w.cast_ray_f64(ray, -Vec3::Y, t, ALL).unwrap().unwrap();
+        assert_eq!(hit.t, t);
+        assert!(
+            w.cast_ray_f64(ray, -Vec3::Y, t.next_down(), ALL)
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+#[cfg(feature = "f64-world")]
+#[test]
+fn sixty_km_sweep_orders_millimeter_targets() {
+    let mut w = World3dF64::new();
+    let mut ids = vec![];
+    for x in [50000.001, 50000.0] {
+        let b = w
+            .create_body(BodyDesc3d::static_at(DVec3::new(x, 0., 0.)))
+            .unwrap();
+        ids.push(w.attach_shape(b, unit()).unwrap());
+    }
+    let hit = w
+        .cast_shape(
+            &ball().shape,
+            BodyPose3d::new(DVec3::ZERO, Quat::IDENTITY),
+            Vec3::X * 60000.,
+            ALL,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(hit.shape, ids[1]);
+    assert!((hit.witness_target.x - 49999.5).abs() < 1e-6);
+}
+#[test]
+fn flat_grid_outer_edge_uses_lateral_sat() {
+    struct Check(std::cell::Cell<bool>);
+    impl PhysicsHooks3d for Check {
+        fn modify_solver_contacts(&self, c: &mut SolverContact3d) {
+            assert!(c.normal.x.abs() > 0.9999, "{c:?}");
+            assert!((c.separation + 0.01).abs() < 1e-4);
+            self.0.set(true);
+        }
+    }
+    let mut w = world(Vec3::ZERO);
+    let hf = HeightField3d::try_new(3, 3, Vec3::splat(2.), vec![0.; 9], None, None).unwrap();
+    add(
+        &mut w,
+        BodyDesc3d::static_at(Vec3::ZERO),
+        ShapeDesc3d::new(Shape3d::HeightField(hf.into())),
+    );
+    add(
+        &mut w,
+        BodyDesc3d::dynamic_at(Vec3::new(-0.49, 0.1, 2.)),
+        unit(),
+    );
+    let h = Check(false.into());
+    w.step_with_hooks(DT, &h).unwrap();
+    assert!(h.0.get());
+}
+#[test]
+fn dynamic_grid_and_compound_seams_remove_buried_rims() {
+    for terrain in [true, false] {
+        let mut w = world(Vec3::ZERO);
+        let base = w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+        let mut ids = vec![];
+        for x in [0., 2.] {
+            let mut d = if terrain {
+                ShapeDesc3d::new(Shape3d::HeightField(grid().into()))
+            } else {
+                cube(Vec3::new(1., 0.5, 1.))
+            };
+            d.local_transform.p = if terrain {
+                Vec3::X * x
+            } else {
+                Vec3::new(x + 1., -0.5, 1.)
+            };
+            ids.push(w.attach_shape(base, d).unwrap());
+        }
+        let (_, sphere) = add(
+            &mut w,
+            BodyDesc3d::dynamic_at(Vec3::new(2.05, 0.49, 1.)),
+            ball(),
+        );
+        tick(&mut w, 1);
+        assert_eq!(w.manifold_count(ids[0], sphere), 0);
+        assert_eq!(w.manifold_count(ids[1], sphere), 1);
+    }
+}
+#[test]
+fn cast_welds_before_rejection() {
+    let mut w = world(Vec3::ZERO);
+    for x in [0., 2.] {
+        add(
+            &mut w,
+            BodyDesc3d::static_at(Vec3::X * x),
+            ShapeDesc3d::new(Shape3d::HeightField(grid().into())),
+        );
+    }
+    let mut seen = 0;
+    let hit = w
+        .cast_shape_with_collector(
+            &ball().shape,
+            BodyPose3d::new(Vec3::new(2.05, 0.49, 1.), Quat::IDENTITY),
+            -Vec3::Y,
+            ALL,
+            |h| {
+                seen += 1;
+                assert!(h.contact_normal.y > 0.99999, "{h:?}");
+                false
+            },
+        )
+        .unwrap();
+    assert!(hit.is_none() && seen > 0);
+}
+#[test]
+fn reverse_grid_contact_reports_initial_overlap() {
+    let mut w = world(Vec3::ZERO);
+    add(
+        &mut w,
+        BodyDesc3d::static_at(Vec3::ZERO),
+        ShapeDesc3d::new(Shape3d::HeightField(grid().into())),
+    );
+    let mut out = Vec::new();
+    w.collide_shape(&ball().shape, at(-0.49), 0., ALL, &mut out)
+        .unwrap();
+    assert!(!out.is_empty());
+    assert!(
+        out.iter()
+            .all(|h| h.back_face && h.status == ShapeCastStatus::InitialOverlap)
+    );
+}
+#[test]
+fn collectors_reject_first_triangle_for_ray_and_spin() {
+    let mut w = world(Vec3::ZERO);
+    let mut v = vec![];
+    for y in [1., 0.] {
+        v.extend([
+            Vec3::Y * y,
+            Vec3::Y * y + Vec3::Z * 3.,
+            Vec3::Y * y + Vec3::X * 3.,
+        ]);
+    }
+    let mesh = TriMesh3d::try_new(v, vec![[0, 1, 2], [3, 4, 5]]).unwrap();
+    add(
+        &mut w,
+        BodyDesc3d::static_at(Vec3::ZERO),
+        ShapeDesc3d::new(Shape3d::TriMesh(mesh.into())),
+    );
+    let view = w.sync_queries().unwrap();
+    let ray = Ray3d {
+        origin: at(3.).p,
+        dir: -Vec3::Y,
+        max_t: 4.,
+    };
+    let h = view
+        .cast_ray_with_collector(ray, ALL, |x| x.subshape_id == 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(h.t, 3.);
+    let h = view
+        .cast_shape_nonlinear_with_collector(
+            &ball().shape,
+            at(3.),
+            -Vec3::Y * 4.,
+            Vec3::Y * 0.01,
+            ALL,
+            |h| h.subshape == 1,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(h.subshape, 1);
+}
+#[cfg(feature = "f64-world")]
+#[test]
+fn scaled_box_exact_slab_excludes_rounding_shell() {
+    let mut w = World3dF64::new();
+    let id = w
+        .create_body(BodyDesc3d::static_at(DVec3::new(50000., 0., 0.)))
+        .unwrap();
+    let mut d = ShapeDesc3d::new(Shape3d::Scaled(
+        ScaledShape3d::try_new(unit().shape, Vec3::splat(2.))
+            .unwrap()
+            .into(),
+    ));
+    d.local_transform.p = Vec3::X * 32768.;
+    w.attach_shape(id, d).unwrap();
+    let o = DVec3::new(82769.0001, 3., 0.);
+    assert!(w.cast_ray_f64(o, -Vec3::Y, 5., ALL).unwrap().is_none());
+}
+
+#[test]
+fn ray_collector_rejects_nearest_mounted_slab() {
+    let mut w = World3d::new();
+    let leaves = [1, 2].map(|id| {
+        let p = Vec3::X * id as f32 * 2.;
+        let half = Vec3::splat(0.5);
+        Bvh4Leaf3d {
+            leaf_id: id,
+            bounds: Aabb3::new(p - half, p + half),
+            tie_key: id as u64,
+            filter: CollisionFilter::ALL,
+        }
+    });
+    w.mount_static_chunk(StaticChunkBvh4_3d::prepare(DVec3::ZERO, leaves.to_vec()))
+        .unwrap();
+    let hit = w
+        .cast_ray_with_collector(
+            Ray3d {
+                origin: Vec3::ZERO,
+                dir: Vec3::X,
+                max_t: 6.,
+            },
+            ALL,
+            |x| x.subshape_id == 2,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(hit.t, 3.5);
 }

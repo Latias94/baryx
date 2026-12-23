@@ -325,11 +325,11 @@ impl UserConstraint for Module {
     }
     fn prepare_step(&mut self, c: &mut ConstraintStageContext<'_>) {
         assert_eq!(c.block_order, 7);
-        assert_eq!(c.rows.len(), 1);
+        assert_eq!(c.rows().len(), 1);
         self.state += 1;
     }
     fn prepare_substep(&mut self, c: &mut ConstraintStageContext<'_>) {
-        c.rows[0].impulse = 0.;
+        c.rows_mut()[0].impulse = 0.;
         self.state += 2;
     }
     fn warm_start(&mut self, _: &mut ConstraintStageContext<'_>) {
@@ -337,7 +337,7 @@ impl UserConstraint for Module {
     }
     fn solve_rows(&mut self, c: &mut ConstraintStageContext<'_>) {
         if c.use_bias {
-            c.rows[0].impulse = 0.1;
+            c.rows_mut()[0].impulse = 0.1;
             self.state += 8;
         } else {
             self.state += 16;
