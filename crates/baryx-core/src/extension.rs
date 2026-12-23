@@ -1,7 +1,10 @@
 //! Zero-cost modular extension seams (`WorldExtension` & `UserConstraint`, ADR-0008).
 
+use crate::{graph::SolverOwner, solver_sets::Softness};
 use baryx_foundation::error::PhysicsError;
+use baryx_foundation::hash::CanonicalHasher;
 use baryx_foundation::id::BodyId;
+use baryx_foundation::math::{Vec2, Vec3};
 
 /// Lifecycle contract allowing external gameplay modules (`character`, `vehicle`, `ragdoll`,
 /// `one-way`, `areas`, or custom host physics) to participate automatically in Two-Tier CoW
@@ -10,15 +13,139 @@ pub trait WorldExtension {
     /// Unique stable identifier for snapshot framing.
     fn extension_id(&self) -> u32;
 
+    /// Snapshot schema, incremented whenever the payload layout changes.
+    fn schema_version(&self) -> u32 {
+        1
+    }
+
+    /// Rebase any cached 2D world coordinates.
+    fn on_shift_origin_2d(&mut self, _delta: Vec2) {}
+
+    /// Rebase any cached 3D world coordinates.
+    fn on_shift_origin_3d(&mut self, _delta: Vec3) {}
+
     /// Captures Tier-1 POD extension state into a reusable byte buffer without heap churn.
     fn capture_tier1(&self, out: &mut alloc::vec::Vec<u8>);
 
     /// Restores Tier-1 POD extension state from a previously captured byte slice.
     fn restore_tier1(&mut self, bytes: &[u8]) -> Result<(), PhysicsError>;
+
+    /// Appends all simulation-affecting state after the host's ID and schema framing.
+    fn encode_deterministic(&self, hasher: &mut CanonicalHasher);
 }
 
-/// Marker trait for custom solver constraints registered across `1..=K` bodies (ADR-0008).
+/// Scalar row coefficients. Dimension-specific implementations retain the Jacobians.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ConstraintRow {
+    /// Inverse effective inertia along the row.
+    pub effective_mass: f32,
+    /// Target velocity correction.
+    pub bias: f32,
+    /// Compliance coefficients.
+    pub softness: Softness,
+    /// Lower impulse limit.
+    pub min_impulse: f32,
+    /// Upper impulse limit.
+    pub max_impulse: f32,
+    /// Warm start and running impulse.
+    pub impulse: f32,
+}
+
+/// Execution context for one ordered block of up to six scalar rows.
+pub struct ConstraintStageContext<'a> {
+    /// Simulation tick.
+    pub step: u64,
+    /// Substep ordinal.
+    pub substep: u32,
+    /// Duration of one substep.
+    pub h: f32,
+    /// Stable block ordinal for multi-block constraints.
+    pub block_order: u32,
+    /// True for biased push, false for unbiased relaxation.
+    pub use_bias: bool,
+    /// Reusable scalar row storage owned by the solver.
+    pub rows: &'a mut [ConstraintRow],
+}
+
+/// Seven-stage custom constraint lifecycle (ADR-0012).
 pub trait UserConstraint {
     /// Returns the slice of bodies coupled by this constraint for graph coloring and islands.
     fn bodies(&self) -> &[BodyId];
+    /// Declares additional shared write domains before coloring.
+    fn collect_dependencies(&self, _owners: &mut alloc::vec::Vec<SolverOwner>) {}
+    /// Initializes the step's persistent row data.
+    fn prepare_step(&mut self, _ctx: &mut ConstraintStageContext<'_>) {}
+    /// Refreshes Jacobians, bias, softness and limits.
+    fn prepare_substep(&mut self, _ctx: &mut ConstraintStageContext<'_>) {}
+    /// Applies cached impulses.
+    fn warm_start(&mut self, _ctx: &mut ConstraintStageContext<'_>) {}
+    /// Executes the current biased or unbiased pass.
+    fn solve_rows(&mut self, _ctx: &mut ConstraintStageContext<'_>) {}
+    /// Persists impulses for the next step and rollback.
+    fn store_impulses(&mut self, _ctx: &ConstraintStageContext<'_>) {}
+    /// Releases dependencies on detach or destruction.
+    fn on_removed(&mut self) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec::Vec;
+    struct Counter(u32);
+    impl WorldExtension for Counter {
+        fn extension_id(&self) -> u32 {
+            7
+        }
+        fn capture_tier1(&self, out: &mut Vec<u8>) {
+            out.extend_from_slice(&self.0.to_le_bytes());
+        }
+        fn restore_tier1(&mut self, bytes: &[u8]) -> Result<(), PhysicsError> {
+            self.0 = u32::from_le_bytes(bytes.try_into().map_err(|_| PhysicsError::InvalidHandle)?);
+            Ok(())
+        }
+        fn encode_deterministic(&self, hasher: &mut CanonicalHasher) {
+            hasher.push_u32(self.0);
+        }
+    }
+    impl UserConstraint for Counter {
+        fn bodies(&self) -> &[BodyId] {
+            &[]
+        }
+    }
+    #[test]
+    fn versioned_extension_restores_digest_and_optional_hooks() {
+        let mut c = Counter(91);
+        let mut bytes = Vec::with_capacity(4);
+        let digest = |ext: &dyn WorldExtension| {
+            let mut h = CanonicalHasher::new("extension.test");
+            h.push_u32(ext.extension_id());
+            h.push_u32(ext.schema_version());
+            ext.encode_deterministic(&mut h);
+            h.finalize()
+        };
+        let original = digest(&c);
+        c.capture_tier1(&mut bytes);
+        c.0 = 0;
+        assert_ne!(original, digest(&c));
+        assert!(c.restore_tier1(&bytes[..3]).is_err());
+        c.restore_tier1(&bytes).unwrap();
+        c.on_shift_origin_2d(Vec2::ZERO);
+        c.on_shift_origin_3d(Vec3::ZERO);
+        let mut ctx = ConstraintStageContext {
+            step: 0,
+            substep: 0,
+            h: 0.01,
+            block_order: 0,
+            use_bias: true,
+            rows: &mut [ConstraintRow::default(); 6],
+        };
+        c.collect_dependencies(&mut Vec::new());
+        c.prepare_step(&mut ctx);
+        c.prepare_substep(&mut ctx);
+        c.warm_start(&mut ctx);
+        c.solve_rows(&mut ctx);
+        c.store_impulses(&ctx);
+        c.on_removed();
+        assert_eq!(original, digest(&c));
+    }
 }

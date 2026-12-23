@@ -1,14 +1,24 @@
 //! Unified 64-bit generational handles and deterministic min-heap `IdPool` (ADR-0004).
 
+#![warn(missing_docs)]
+use crate::error::PhysicsError;
+use core::sync::atomic::{AtomicU64, Ordering};
+
 use alloc::collections::BinaryHeap;
 use alloc::vec::Vec;
 use core::cmp::Reverse;
+
+// Execution-local cache identity only. Never serialize it or use it for simulation ordering.
+static NEXT_VERSION: AtomicU64 = AtomicU64::new(1);
 
 /// Deterministic slot allocator reusing freed indices in strictly ascending order.
 ///
 /// Never shrinks `next_index`, eliminating cross-peer LIFO freelist drift across rollback ticks.
 #[derive(Clone, Debug, Default)]
 pub struct IdPool {
+    epoch: u64,
+    version_id: u64,
+    retired: usize,
     next_index: u32,
     free_heap: BinaryHeap<Reverse<u32>>,
     generations: Vec<u32>,
@@ -21,28 +31,40 @@ impl IdPool {
         Self::default()
     }
 
-    /// Allocates the lowest available slot index paired with its odd (live) 32-bit generation.
+    /// Number of successful mutations on this branch.
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+    fn changed(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        // Saturation disables the shortcut permanently instead of reusing an identity.
+        self.version_id = NEXT_VERSION
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
+            .unwrap_or(u64::MAX);
+    }
+    /// Legacy allocation, returning a null generation upon exhaustion.
     pub fn alloc(&mut self) -> (u32, u32) {
-        if let Some(Reverse(index)) = self.free_heap.pop() {
-            let slot_gen = &mut self.generations[index as usize];
-            debug_assert!(
-                (*slot_gen & 1) == 0,
-                "freed slot must hold an even generation"
-            );
-            *slot_gen = slot_gen
-                .checked_add(1)
-                .expect("IdPool u32 generation exhausted");
-            (index, *slot_gen)
+        self.try_alloc().unwrap_or((0, 0))
+    }
+
+    /// Allocates the lowest available live slot or reports capacity exhaustion without mutation.
+    pub fn try_alloc(&mut self) -> Result<(u32, u32), PhysicsError> {
+        let pair = if let Some(Reverse(index)) = self.free_heap.pop() {
+            let generation = &mut self.generations[index as usize];
+            *generation += 1; // Every free generation is even.
+            (index, *generation)
         } else {
             let index = self.next_index;
-            self.next_index = self
-                .next_index
-                .checked_add(1)
-                .expect("IdPool u32 index space exhausted");
-            // Live generations are strictly odd (`1, 3, 5, ...`); freed slots hold even values.
+            let next = index.checked_add(1).ok_or(PhysicsError::CapacityExceeded)?;
+            self.generations
+                .try_reserve(1)
+                .map_err(|_| PhysicsError::CapacityExceeded)?;
             self.generations.push(1);
+            self.next_index = next;
             (index, 1)
-        }
+        };
+        self.changed();
+        Ok(pair)
     }
 
     /// Frees a live `(index, generation)` slot, advancing its generation to the next even (dead)
@@ -59,10 +81,14 @@ impl IdPool {
         if *slot_gen != generation {
             return false;
         }
-        *slot_gen = slot_gen
-            .checked_add(1)
-            .expect("IdPool u32 generation exhausted");
-        self.free_heap.push(Reverse(index));
+        // Zero permanently retires an exhausted slot. Never reissue generation one.
+        *slot_gen = slot_gen.checked_add(1).unwrap_or(0);
+        if *slot_gen == 0 {
+            self.retired += 1;
+        } else {
+            self.free_heap.push(Reverse(index));
+        }
+        self.changed();
         true
     }
 
@@ -79,7 +105,7 @@ impl IdPool {
     /// Number of currently allocated slots.
     #[inline]
     pub fn live_count(&self) -> usize {
-        self.next_index as usize - self.free_heap.len()
+        self.next_index as usize - self.free_heap.len() - self.retired
     }
 
     /// High-water mark of ever-allocated slots (`generations.len()`).
@@ -102,6 +128,15 @@ impl IdPool {
 
     /// Copies this pool in-place into `dst` without heap allocations when `dst` is already warmed.
     pub fn copy_into(&self, dst: &mut Self) {
+        if self.version_id != u64::MAX
+            && self.version_id == dst.version_id
+            && self.epoch == dst.epoch
+        {
+            return;
+        }
+        dst.retired = self.retired;
+        dst.epoch = self.epoch;
+        dst.version_id = self.version_id;
         dst.next_index = self.next_index;
         dst.generations.clear();
         dst.generations.extend_from_slice(&self.generations);
@@ -185,5 +220,24 @@ mod tests {
         assert_eq!(a.alloc(), (3, 3));
         assert_eq!(b.alloc(), (3, 3));
         assert_eq!(a.live_count(), 4);
+    }
+
+    #[test]
+    fn diverged_versions_and_generation_retirement() {
+        let mut a = IdPool::new();
+        a.try_alloc().unwrap();
+        a.try_alloc().unwrap();
+        let mut b = a.clone();
+        a.free(0, 1);
+        b.free(1, 1);
+        assert_eq!(a.epoch(), b.epoch());
+        a.copy_into(&mut b);
+        assert_eq!(b.alloc(), (0, 3));
+        b.generations[0] = u32::MAX;
+        assert!(b.free(0, u32::MAX));
+        assert_eq!(b.live_count(), 1);
+        assert_eq!(b.alloc(), (2, 1));
+        b.next_index = u32::MAX;
+        assert_eq!(b.try_alloc(), Err(PhysicsError::CapacityExceeded));
     }
 }

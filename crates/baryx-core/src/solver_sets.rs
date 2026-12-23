@@ -1,7 +1,9 @@
 //! Three-tier `SolverSets`, `BodySlot` metadata, `Softness`, and `SolverConfig` (ADR-0004, ADR-0007).
 
+use alloc::{collections::BinaryHeap, sync::Arc, vec::Vec};
 use baryx_foundation::math::{flush_subnormal_f32, max_zero_f32};
 use baryx_foundation::simd::SimdMode;
+use core::cmp::Reverse;
 
 /// Sentinel index indicating an absent intrusive link or unassigned solver slot.
 pub const NULL_INDEX: u32 = u32::MAX;
@@ -47,46 +49,252 @@ pub mod body_flags {
     pub const DISABLED: u32 = 1 << 5;
 }
 
-/// Flat POD body directory entry stored in `PagedCowVec<BodySlot, 256>` (Tier-0 CoW, ADR-0004).
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub struct BodySlot {
-    /// Mobility class (`Static`, `Kinematic`, `Dynamic`).
-    pub body_type: BodyType,
-    /// Active solver set (`SET_STATIC`, `SET_AWAKE`, `SET_DISABLED`, or sleeping set `>= 3`).
-    pub set_index: u32,
-    /// Dense local index inside `solver_sets[set_index]`.
-    pub local_index: u32,
-    /// Current island identifier (`NULL_INDEX` for static/kinematic or disabled bodies).
-    pub island_id: u32,
-    /// Previous body index in intrusive island doubly-linked list.
-    pub island_prev: u32,
-    /// Next body index in intrusive island doubly-linked list.
-    pub island_next: u32,
-    /// Number of shapes attached to this body (`1:N` topology).
-    pub shape_count: u32,
-    /// Behavior/state bitflags (`body_flags::*`).
-    pub flags: u32,
-    /// Caller-owned opaque 64-bit entity identifier (e.g. ECS entity bits).
-    pub user_data: u64,
-    /// Whether this body slot currently owns a live body.
-    pub alive: bool,
+/// Signed contact cache index. Negative values encode static or inactive bodies.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BodySimIdx(pub i32);
+/// Tagged gather/scatter slot, separate from signed simulation indices.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DisjointSlotIdx(pub u32);
+
+/// Six lock bits, translation in the low three bits and angular locks in the high three.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LockedAxes3d(pub u8);
+impl LockedAxes3d {
+    /// Free motion.
+    pub const NONE: Self = Self(0);
+    /// Disable all translation.
+    pub const TRANSLATION_LOCKED: Self = Self(7);
+    /// Disable all rotation.
+    pub const ROTATION_LOCKED: Self = Self(56);
+    /// Lock translation along the X axis.
+    pub const LOCK_LIN_X: Self = Self(1);
+    /// Lock translation along the Y axis.
+    pub const LOCK_LIN_Y: Self = Self(2);
+    /// Lock translation along the Z axis.
+    pub const LOCK_LIN_Z: Self = Self(4);
+    /// Lock rotation along the X axis.
+    pub const LOCK_ANG_X: Self = Self(8);
+    /// Lock rotation along the Y axis.
+    pub const LOCK_ANG_Y: Self = Self(16);
+    /// Lock rotation along the Z axis.
+    pub const LOCK_ANG_Z: Self = Self(32);
+}
+impl core::ops::BitOr for LockedAxes3d {
+    type Output = Self;
+    fn bitor(self, rhs: Self) -> Self {
+        Self(self.0 | rhs.0)
+    }
 }
 
+/// Tier-0 body directory entry. One 4 KiB page holds 256 slots.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct BodySlot {
+    /// Owning solver set.
+    pub set_index: u32,
+    /// Position in the dense set.
+    pub local_index: u32,
+    /// Mobility (2), live (1), locks (6), behavior (23), from least significant bit.
+    pub type_and_flags: u32,
+    /// Attached shapes.
+    pub shape_count: u32,
+}
+const _: () = assert!(core::mem::size_of::<BodySlot>() == 16);
 impl Default for BodySlot {
-    #[inline]
     fn default() -> Self {
         Self {
-            body_type: BodyType::Static,
             set_index: SET_STATIC,
             local_index: NULL_INDEX,
-            island_id: NULL_INDEX,
-            island_prev: NULL_INDEX,
-            island_next: NULL_INDEX,
+            type_and_flags: body_flags::ENABLE_SLEEP << 9,
             shape_count: 0,
-            flags: body_flags::ENABLE_SLEEP,
-            user_data: 0,
-            alive: false,
         }
+    }
+}
+impl BodySlot {
+    /// Decoded mobility class.
+    pub fn body_type(self) -> BodyType {
+        match self.type_and_flags & 3 {
+            1 => BodyType::Kinematic,
+            2 => BodyType::Dynamic,
+            _ => BodyType::Static,
+        }
+    }
+    /// Changes only mobility.
+    pub fn set_body_type(&mut self, value: BodyType) {
+        self.type_and_flags = (self.type_and_flags & !3) | value as u32;
+    }
+    /// Whether the slot is live.
+    pub fn is_alive(self) -> bool {
+        self.type_and_flags & 4 != 0
+    }
+    /// Marks the slot live or vacant.
+    pub fn set_alive(&mut self, value: bool) {
+        self.type_and_flags = (self.type_and_flags & !4) | ((value as u32) << 2);
+    }
+    /// Locked degrees of freedom.
+    pub fn locked_axes(self) -> LockedAxes3d {
+        LockedAxes3d(((self.type_and_flags >> 3) & 63) as u8)
+    }
+    /// Replaces the six motion locks.
+    pub fn set_locked_axes(&mut self, value: LockedAxes3d) {
+        self.type_and_flags = (self.type_and_flags & !(63 << 3)) | (((value.0 & 63) as u32) << 3);
+    }
+    /// Behavior bits in body_flags coordinates.
+    pub fn flags(self) -> u32 {
+        self.type_and_flags >> 9
+    }
+    /// Replaces the low 23 behavior bits.
+    pub fn set_flags(&mut self, value: u32) {
+        self.type_and_flags = (self.type_and_flags & 511) | (value << 9);
+    }
+    /// Encodes the set-local index for a contact cache, using -1 for inactive slots.
+    pub fn encoded_body_sim_idx(self) -> BodySimIdx {
+        if !self.is_alive() {
+            return BodySimIdx(-1);
+        }
+        let Ok(i) = i32::try_from(self.local_index) else {
+            return BodySimIdx(-1);
+        };
+        BodySimIdx(match self.set_index {
+            SET_AWAKE => i,
+            SET_STATIC => (-i).checked_sub(2).unwrap_or(-1),
+            _ => -1,
+        })
+    }
+}
+
+/// Dense awake bodies and their hot states.
+#[derive(Clone, Debug)]
+pub struct AwakeBodySet<Sim, State> {
+    /// Global body indices for local-to-global repair.
+    pub body_indices: Vec<u32>,
+    /// Dense simulation data.
+    pub sims: Vec<Sim>,
+    /// Hot solver states.
+    pub states: Vec<State>,
+}
+impl<Sim, State> Default for AwakeBodySet<Sim, State> {
+    fn default() -> Self {
+        Self {
+            body_indices: Vec::new(),
+            sims: Vec::new(),
+            states: Vec::new(),
+        }
+    }
+}
+impl<Sim, State> AwakeBodySet<Sim, State> {
+    /// Appends a body and returns its local index.
+    pub fn push(&mut self, body: u32, sim: Sim, state: State) -> u32 {
+        let local = self.body_indices.len() as u32;
+        self.body_indices.push(body);
+        self.sims.push(sim);
+        self.states.push(state);
+        local
+    }
+    /// Removes a local entry. Returns the relocated body and its new index, if any.
+    pub fn swap_remove(&mut self, local: u32) -> Option<(u32, u32)> {
+        let i = local as usize;
+        if i >= self.body_indices.len() || i >= self.sims.len() || i >= self.states.len() {
+            return None;
+        }
+        self.body_indices.swap_remove(i);
+        self.sims.swap_remove(i);
+        self.states.swap_remove(i);
+        self.body_indices.get(i).map(|&body| (body, local))
+    }
+}
+/// Dense bodies without any solver states.
+#[derive(Clone, Debug)]
+pub struct DenseBodySet<Sim> {
+    /// Global body indices for local-to-global repair.
+    pub body_indices: Vec<u32>,
+    /// Dense simulation data.
+    pub sims: Vec<Sim>,
+}
+impl<Sim> Default for DenseBodySet<Sim> {
+    fn default() -> Self {
+        Self {
+            body_indices: Vec::new(),
+            sims: Vec::new(),
+        }
+    }
+}
+impl<Sim> DenseBodySet<Sim> {
+    /// Appends a body and returns its local index.
+    pub fn push(&mut self, body: u32, sim: Sim) -> u32 {
+        let local = self.body_indices.len() as u32;
+        self.body_indices.push(body);
+        self.sims.push(sim);
+        local
+    }
+    /// Removes a local entry. Returns the relocated body and its new index, if any.
+    pub fn swap_remove(&mut self, local: u32) -> Option<(u32, u32)> {
+        let i = local as usize;
+        if i >= self.body_indices.len() || i >= self.sims.len() {
+            return None;
+        }
+        self.body_indices.swap_remove(i);
+        self.sims.swap_remove(i);
+        self.body_indices.get(i).map(|&body| (body, local))
+    }
+}
+/// Fixed dense sets and an independently shareable Tier-0 directory of frozen islands.
+#[derive(Clone, Debug)]
+pub struct SolverSets<Sim, State, SleepSlab> {
+    /// Immovable bodies.
+    pub static_set: DenseBodySet<Sim>,
+    /// Parked bodies.
+    pub disabled_set: DenseBodySet<Sim>,
+    /// Active dynamic and kinematic bodies.
+    pub awake_set: AwakeBodySet<Sim, State>,
+    /// Slots indexed by set index minus FIRST_SLEEPING_SET.
+    pub sleeping_sets: Arc<Vec<Option<Arc<SleepSlab>>>>,
+    vacant: Arc<BinaryHeap<Reverse<u32>>>,
+}
+impl<S, T, L> Default for SolverSets<S, T, L> {
+    fn default() -> Self {
+        Self {
+            static_set: Default::default(),
+            disabled_set: Default::default(),
+            awake_set: Default::default(),
+            sleeping_sets: Arc::default(),
+            vacant: Arc::default(),
+        }
+    }
+}
+impl<S, T, L> SolverSets<S, T, L> {
+    /// Shares both the immutable slabs and deterministic free index with a rollback snapshot.
+    pub fn copy_sleeping_into(&self, dst: &mut Self) {
+        dst.sleeping_sets.clone_from(&self.sleeping_sets);
+        dst.vacant.clone_from(&self.vacant);
+    }
+    /// Freezes an island into the lowest vacant set slot. Appends never scan sleeping islands.
+    pub fn alloc_sleeping_set(&mut self, slab: impl Into<Arc<L>>) -> u32 {
+        let slots = Arc::make_mut(&mut self.sleeping_sets);
+        if !self.vacant.is_empty() {
+            while let Some(Reverse(index)) = Arc::make_mut(&mut self.vacant).pop() {
+                if let Some(entry @ None) = slots.get_mut(index as usize) {
+                    *entry = Some(slab.into());
+                    return FIRST_SLEEPING_SET + index;
+                }
+            }
+        }
+        if slots.len() >= (NULL_INDEX - FIRST_SLEEPING_SET) as usize {
+            return NULL_INDEX;
+        }
+        let set = FIRST_SLEEPING_SET + slots.len() as u32;
+        slots.push(Some(slab.into()));
+        set
+    }
+    /// Detaches one frozen island, leaving existing snapshots intact.
+    pub fn take_sleeping_set(&mut self, set: u32) -> Option<Arc<L>> {
+        let i = set.checked_sub(FIRST_SLEEPING_SET)? as usize;
+        self.sleeping_sets.get(i)?.as_ref()?;
+        Arc::make_mut(&mut self.vacant).push(Reverse(i as u32));
+        Arc::make_mut(&mut self.sleeping_sets)[i].take()
     }
 }
 
@@ -153,6 +361,12 @@ impl Softness {
 pub struct SolverConfig {
     /// Number of TGS Soft substeps per fixed `step(dt)` call (default: `4`).
     pub substeps: u32,
+    /// Collect the six diagnostic stage digests.
+    pub enable_determinism_log: bool,
+    /// Additional substeps requested for a connected component.
+    pub extra_substeps: u32,
+    /// Extra solver iterations requested for a connected component.
+    pub extra_solver_iterations: u32,
     /// Dynamic–dynamic contact stiffness frequency in Hz (default: `30.0`).
     pub contact_hertz: f32,
     /// Contact damping ratio `zeta` (default: `10.0`, overdamped for rock-solid stacks).
@@ -187,6 +401,9 @@ impl Default for SolverConfig {
     fn default() -> Self {
         Self {
             substeps: 4,
+            enable_determinism_log: false,
+            extra_substeps: 0,
+            extra_solver_iterations: 0,
             contact_hertz: 30.0,
             contact_damping_ratio: 10.0,
             static_hertz_multiplier: 2.0,
@@ -218,5 +435,52 @@ mod tests {
         // Excessive frequency is capped at `1 / (8 * h)` (`30 Hz` when `h = 1/240`).
         let capped = Softness::from_hertz_zeta(10_000.0, 10.0, 1.0 / 240.0);
         assert_eq!(s, capped);
+    }
+
+    #[test]
+    fn packed_slot_and_sleep_roundtrip() {
+        assert_eq!(size_of::<BodySlot>(), 16);
+        let mut slot = BodySlot::default();
+        slot.set_body_type(BodyType::Dynamic);
+        slot.set_alive(true);
+        slot.set_locked_axes(LockedAxes3d::LOCK_LIN_Y | LockedAxes3d::ROTATION_LOCKED);
+        slot.set_flags(0x54321);
+        assert_eq!(
+            (
+                slot.body_type(),
+                slot.is_alive(),
+                slot.locked_axes().0,
+                slot.flags()
+            ),
+            (BodyType::Dynamic, true, 58, 0x54321)
+        );
+        slot.local_index = 2;
+        assert_eq!(slot.encoded_body_sim_idx(), BodySimIdx(-4));
+        slot.set_index = SET_AWAKE;
+        assert_eq!(slot.encoded_body_sim_idx(), BodySimIdx(2));
+        let mut sets = SolverSets::<u32, u32, DenseBodySet<u32>>::default();
+        for i in 1..=3 {
+            sets.awake_set.push(i, i * 2, i * 3);
+        }
+        assert_eq!(sets.awake_set.swap_remove(0), Some((3, 0)));
+        assert_eq!(sets.awake_set.states, [9, 6]);
+        let awake = core::mem::take(&mut sets.awake_set);
+        let slab = DenseBodySet {
+            sims: awake.sims,
+            body_indices: awake.body_indices,
+        };
+        let id = sets.alloc_sleeping_set(slab);
+        let mut snap = SolverSets::default();
+        sets.copy_sleeping_into(&mut snap);
+        assert!(Arc::ptr_eq(&sets.sleeping_sets, &snap.sleeping_sets));
+        let slab = sets.take_sleeping_set(id).unwrap();
+        for (&body, &sim) in slab.body_indices.iter().zip(&slab.sims) {
+            sets.awake_set.push(body, sim, 0);
+        }
+        assert_eq!(sets.awake_set.sims, [6, 4]);
+        assert_eq!(sets.awake_set.states, [0, 0]);
+        assert!(snap.sleeping_sets[0].is_some());
+        assert_eq!(sets.alloc_sleeping_set(slab), id);
+        assert_eq!(snap.alloc_sleeping_set(DenseBodySet::default()), id + 1);
     }
 }

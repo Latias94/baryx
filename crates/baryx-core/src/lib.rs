@@ -5,6 +5,7 @@
 //! and modular extension seams.
 
 #![no_std]
+#![warn(missing_docs)]
 
 extern crate alloc;
 #[cfg(feature = "std")]
@@ -16,6 +17,7 @@ pub mod events;
 pub mod extension;
 pub mod graph;
 pub mod island;
+pub mod pair_table;
 pub mod rollback;
 pub mod scheduler;
 pub mod solver_sets;

@@ -1403,7 +1403,7 @@ pub(crate) fn solve_2d_step(
                 write_scalar_state(pj.encoded_b, sb, &mut scratch.awake_states);
             }
         }
-        if substep == 0 {
+        if config.enable_determinism_log && substep == 0 {
             let mut h_warm = CanonicalHasher::new("baryx.stage2d.v1");
             h_warm.push_u64(step_index);
             for st in &scratch.awake_states {

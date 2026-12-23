@@ -65,6 +65,7 @@ pub struct World2dSnapshot {
     config: SolverConfig,
     /// Tier-0 CoW structural body slots (`Arc` pages shared unless bodies are added/removed).
     body_slots: PagedCowVec<BodySlot, 256>,
+    body_user_data: PagedCowVec<u64, 512>,
     /// Tier-1 flat POD pools and state buffers copied in-place without heap churn.
     body_ids: IdPool,
     shape_ids: IdPool,
@@ -94,6 +95,7 @@ pub struct World2d {
     config: SolverConfig,
     /// Tier-0 CoW structural directory (mutated only on create/destroy/attach/detach).
     body_slots: PagedCowVec<BodySlot, 256>,
+    body_user_data: PagedCowVec<u64, 512>,
     body_ids: IdPool,
     shape_ids: IdPool,
     joint_ids: IdPool,
@@ -140,6 +142,7 @@ impl World2d {
             gravity,
             config,
             body_slots: PagedCowVec::new(),
+            body_user_data: PagedCowVec::new(),
             body_ids: IdPool::new(),
             shape_ids: IdPool::new(),
             joint_ids: IdPool::new(),
@@ -237,8 +240,8 @@ impl World2d {
         let mut count = 0usize;
         for idx in 0..self.bodies.len() {
             if let Some(slot) = self.body_slots.get(idx)
-                && slot.alive
-                && slot.body_type == BodyType::Dynamic
+                && slot.is_alive()
+                && slot.body_type() == BodyType::Dynamic
                 && self.bodies[idx].awake
             {
                 count += 1;
@@ -283,13 +286,14 @@ impl World2d {
         }
 
         if let Some(slot) = self.body_slots.get_mut(idx) {
-            *slot = BodySlot {
-                body_type: desc.body_type,
-                flags,
-                user_data: desc.user_data,
-                alive: true,
-                ..BodySlot::default()
-            };
+            *slot = BodySlot::default();
+            slot.set_body_type(desc.body_type);
+            slot.set_flags(flags);
+            slot.set_alive(true);
+        }
+        self.body_user_data.resize_default(idx + 1);
+        if let Some(data) = self.body_user_data.get_mut(idx) {
+            *data = desc.user_data;
         }
 
         let rot = desc.rotation.normalize();
@@ -343,7 +347,7 @@ impl World2d {
         let was_static = self
             .body_slots
             .get(b_idx)
-            .is_some_and(|s| s.body_type == BodyType::Static);
+            .is_some_and(|s| s.body_type() == BodyType::Static);
 
         // Detach owned shapes in O(k) via intrusive per-body shape list.
         let mut s_cursor = self.bodies[b_idx].first_shape;
@@ -408,7 +412,7 @@ impl World2d {
             .retain(|c| c.body_a != body_id && c.body_b != body_id);
 
         if let Some(slot) = self.body_slots.get_mut(b_idx) {
-            slot.alive = false;
+            slot.set_alive(false);
             slot.shape_count = 0;
         }
         self.bodies[b_idx] = BodyData2d::default();
@@ -452,7 +456,7 @@ impl World2d {
         let body_type = self
             .body_slots
             .get(b_idx)
-            .map(|s| s.body_type)
+            .map(|s| s.body_type())
             .unwrap_or(BodyType::Static);
         if body_type == BodyType::Dynamic
             && matches!(desc.shape, Shape2d::Segment(_) | Shape2d::ChainSegment(_))
@@ -639,7 +643,7 @@ impl World2d {
         if self
             .body_slots
             .get(idx)
-            .is_some_and(|s| s.body_type == BodyType::Static)
+            .is_some_and(|s| s.body_type() == BodyType::Static)
         {
             self.static_bvh_dirty = true;
         } else {
@@ -663,12 +667,12 @@ impl World2d {
         }
         let idx = body_id.index as usize;
         let slot = self.body_slots.get(idx).copied().unwrap_or_default();
-        if slot.body_type == BodyType::Static {
+        if slot.body_type() == BodyType::Static {
             return Ok(());
         }
         let b = &mut self.bodies[idx];
         b.lin_vel = linear;
-        b.ang_vel = if (slot.flags & body_flags::FIXED_ROTATION) != 0 {
+        b.ang_vel = if (slot.flags() & body_flags::FIXED_ROTATION) != 0 {
             0.0
         } else {
             angular
@@ -691,7 +695,7 @@ impl World2d {
         if self
             .body_slots
             .get(idx)
-            .is_some_and(|s| s.body_type == BodyType::Dynamic)
+            .is_some_and(|s| s.body_type() == BodyType::Dynamic)
         {
             self.bodies[idx].force += force;
             self.wake_body_internal(idx);
@@ -711,7 +715,7 @@ impl World2d {
         if self
             .body_slots
             .get(idx)
-            .is_some_and(|s| s.body_type == BodyType::Dynamic)
+            .is_some_and(|s| s.body_type() == BodyType::Dynamic)
         {
             let inv_m = self.bodies[idx].inv_mass;
             self.bodies[idx].lin_vel += impulse * inv_m;
@@ -727,7 +731,9 @@ impl World2d {
         }
         // Pre-validate finiteness so an extreme shift never leaves half-shifted NaN/Inf state.
         for idx in 0..self.bodies.len() {
-            if self.body_slots.get(idx).is_some_and(|s| s.alive) && !self.bodies[idx].quarantined {
+            if self.body_slots.get(idx).is_some_and(|s| s.is_alive())
+                && !self.bodies[idx].quarantined
+            {
                 let b = &self.bodies[idx];
                 if !(b.transform.p - delta).is_finite()
                     || !(b.prev_transform.p - delta).is_finite()
@@ -738,7 +744,9 @@ impl World2d {
             }
         }
         for idx in 0..self.bodies.len() {
-            if self.body_slots.get(idx).is_some_and(|s| s.alive) && !self.bodies[idx].quarantined {
+            if self.body_slots.get(idx).is_some_and(|s| s.is_alive())
+                && !self.bodies[idx].quarantined
+            {
                 let b = &mut self.bodies[idx];
                 b.transform.p -= delta;
                 b.prev_transform.p -= delta;
@@ -762,7 +770,7 @@ impl World2d {
         &self.events
     }
 
-    /// Per-stage BLAKE3 pipeline telemetry log from the most recent `step`.
+    /// Empty unless SolverConfig::enable_determinism_log was enabled for the most recent `step`.
     #[inline(always)]
     pub fn last_determinism_log(&self) -> &DeterminismLog {
         &self.last_log
@@ -797,7 +805,7 @@ impl World2d {
             let Some(slot) = self.body_slots.get(idx).copied() else {
                 continue;
             };
-            if !slot.alive || self.bodies[idx].quarantined {
+            if !slot.is_alive() || self.bodies[idx].quarantined {
                 continue;
             }
             let b = &mut self.bodies[idx];
@@ -820,7 +828,7 @@ impl World2d {
                 b.torque = 0.0;
                 b.awake = false;
                 b.quarantined = true;
-                if slot.body_type == BodyType::Static {
+                if slot.body_type() == BodyType::Static {
                     self.static_bvh_dirty = true;
                 } else {
                     self.dynamic_bvh_dirty = true;
@@ -874,11 +882,13 @@ impl World2d {
             &mut self.solver_scratch,
             scheduler,
         )?;
-        self.last_log.record(
-            self.step_index,
-            DeterminismStage::PostWarmStart,
-            post_warm_digest,
-        );
+        if self.config.enable_determinism_log {
+            self.last_log.record(
+                self.step_index,
+                DeterminismStage::PostWarmStart,
+                post_warm_digest,
+            );
+        }
         self.record_stage_digest(DeterminismStage::PostIntegration);
 
         // Stage 6: Finalize transforms, CCD, output quarantine, sleep timers, events, MovedBodies.
@@ -897,6 +907,7 @@ impl World2d {
         dst.gravity = self.gravity;
         dst.config = self.config;
         dst.body_slots.restore_from(&self.body_slots);
+        dst.body_user_data.restore_from(&self.body_user_data);
         self.body_ids.copy_into(&mut dst.body_ids);
         self.shape_ids.copy_into(&mut dst.shape_ids);
         self.joint_ids.copy_into(&mut dst.joint_ids);
@@ -919,6 +930,7 @@ impl World2d {
         self.gravity = snapshot.gravity;
         self.config = snapshot.config;
         self.body_slots.restore_from(&snapshot.body_slots);
+        self.body_user_data.restore_from(&snapshot.body_user_data);
         snapshot.body_ids.copy_into(&mut self.body_ids);
         snapshot.shape_ids.copy_into(&mut self.shape_ids);
         snapshot.joint_ids.copy_into(&mut self.joint_ids);
@@ -955,12 +967,12 @@ impl World2d {
             let Some(slot) = self.body_slots.get(idx) else {
                 continue;
             };
-            if !slot.alive || self.bodies[idx].quarantined {
+            if !slot.is_alive() || self.bodies[idx].quarantined {
                 continue;
             }
             let b = &self.bodies[idx];
             h.push_u32(idx as u32);
-            h.push_u32(slot.body_type as u32);
+            h.push_u32(slot.body_type() as u32);
             h.push_u32(u32::from(b.awake));
             h.push_vec2(b.transform.p)?;
             h.push_rot2(b.transform.q)?;
@@ -1174,8 +1186,8 @@ impl World2d {
 
     fn wake_body_internal(&mut self, idx: usize) {
         if let Some(slot) = self.body_slots.get(idx)
-            && slot.alive
-            && slot.body_type != BodyType::Static
+            && slot.is_alive()
+            && slot.body_type() != BodyType::Static
             && !self.bodies[idx].quarantined
         {
             self.bodies[idx].awake = true;
@@ -1189,7 +1201,7 @@ impl World2d {
         let Some(slot) = self.body_slots.get(b_idx).copied() else {
             return;
         };
-        if slot.body_type != BodyType::Dynamic {
+        if slot.body_type() != BodyType::Dynamic {
             return;
         }
 
@@ -1241,7 +1253,7 @@ impl World2d {
         b.world_center = new_world_c;
         b.mass = total_mass;
         b.inv_mass = 1.0 / total_mass;
-        if (slot.flags & body_flags::FIXED_ROTATION) != 0 {
+        if (slot.flags() & body_flags::FIXED_ROTATION) != 0 {
             b.inertia = 0.0;
             b.inv_inertia = 0.0;
         } else {
@@ -1265,8 +1277,8 @@ impl World2d {
                 let Some(slot) = self.body_slots.get(b_idx) else {
                     continue;
                 };
-                if !slot.alive
-                    || slot.body_type != BodyType::Static
+                if !slot.is_alive()
+                    || slot.body_type() != BodyType::Static
                     || self.bodies[b_idx].quarantined
                 {
                     continue;
@@ -1297,8 +1309,8 @@ impl World2d {
                 let Some(slot) = self.body_slots.get(b_idx) else {
                     continue;
                 };
-                if !slot.alive
-                    || slot.body_type == BodyType::Static
+                if !slot.is_alive()
+                    || slot.body_type() == BodyType::Static
                     || self.bodies[b_idx].quarantined
                 {
                     continue;
@@ -1364,7 +1376,8 @@ impl World2d {
             let slot_b = self.body_slots.get(bb_idx).copied().unwrap_or_default();
             if self.bodies[ba_idx].quarantined
                 || self.bodies[bb_idx].quarantined
-                || (slot_a.body_type == BodyType::Static && slot_b.body_type == BodyType::Static)
+                || (slot_a.body_type() == BodyType::Static
+                    && slot_b.body_type() == BodyType::Static)
                 || !sa.filter.matches(sb.filter)
             {
                 if let Some(prev) = &prev_rec
@@ -1412,10 +1425,10 @@ impl World2d {
             if !filter.should_collide(
                 sid_a,
                 sa.body_id,
-                slot_a.user_data,
+                self.body_user_data.get(ba_idx).copied().unwrap_or_default(),
                 sid_b,
                 sb.body_id,
-                slot_b.user_data,
+                self.body_user_data.get(bb_idx).copied().unwrap_or_default(),
             ) {
                 if let Some(prev) = &prev_rec
                     && prev.touching
@@ -1545,22 +1558,25 @@ impl World2d {
             let bb = c.body_b.index as usize;
             let sa = self.body_slots.get(ba).copied().unwrap_or_default();
             let sb = self.body_slots.get(bb).copied().unwrap_or_default();
-            if !sa.alive || !sb.alive || self.bodies[ba].quarantined || self.bodies[bb].quarantined
+            if !sa.is_alive()
+                || !sb.is_alive()
+                || self.bodies[ba].quarantined
+                || self.bodies[bb].quarantined
             {
                 continue;
             }
-            let kin_a = sa.body_type == BodyType::Kinematic
+            let kin_a = sa.body_type() == BodyType::Kinematic
                 && (self.bodies[ba].teleported
                     || self.bodies[ba].lin_vel.length_squared() > 0.0
                     || abs_f32(self.bodies[ba].ang_vel) > 0.0);
-            let kin_b = sb.body_type == BodyType::Kinematic
+            let kin_b = sb.body_type() == BodyType::Kinematic
                 && (self.bodies[bb].teleported
                     || self.bodies[bb].lin_vel.length_squared() > 0.0
                     || abs_f32(self.bodies[bb].ang_vel) > 0.0);
-            if sa.body_type == BodyType::Dynamic && kin_b {
+            if sa.body_type() == BodyType::Dynamic && kin_b {
                 self.bodies[ba].awake = true;
                 self.bodies[ba].sleep_time = 0.0;
-            } else if sb.body_type == BodyType::Dynamic && kin_a {
+            } else if sb.body_type() == BodyType::Dynamic && kin_a {
                 self.bodies[bb].awake = true;
                 self.bodies[bb].sleep_time = 0.0;
             }
@@ -1573,22 +1589,25 @@ impl World2d {
             let bb = j.desc.body_b.index as usize;
             let sa = self.body_slots.get(ba).copied().unwrap_or_default();
             let sb = self.body_slots.get(bb).copied().unwrap_or_default();
-            if !sa.alive || !sb.alive || self.bodies[ba].quarantined || self.bodies[bb].quarantined
+            if !sa.is_alive()
+                || !sb.is_alive()
+                || self.bodies[ba].quarantined
+                || self.bodies[bb].quarantined
             {
                 continue;
             }
-            let kin_a = sa.body_type == BodyType::Kinematic
+            let kin_a = sa.body_type() == BodyType::Kinematic
                 && (self.bodies[ba].teleported
                     || self.bodies[ba].lin_vel.length_squared() > 0.0
                     || abs_f32(self.bodies[ba].ang_vel) > 0.0);
-            let kin_b = sb.body_type == BodyType::Kinematic
+            let kin_b = sb.body_type() == BodyType::Kinematic
                 && (self.bodies[bb].teleported
                     || self.bodies[bb].lin_vel.length_squared() > 0.0
                     || abs_f32(self.bodies[bb].ang_vel) > 0.0);
-            if sa.body_type == BodyType::Dynamic && kin_b {
+            if sa.body_type() == BodyType::Dynamic && kin_b {
                 self.bodies[ba].awake = true;
                 self.bodies[ba].sleep_time = 0.0;
-            } else if sb.body_type == BodyType::Dynamic && kin_a {
+            } else if sb.body_type() == BodyType::Dynamic && kin_a {
                 self.bodies[bb].awake = true;
                 self.bodies[bb].sleep_time = 0.0;
             }
@@ -1599,7 +1618,10 @@ impl World2d {
             let Some(slot) = self.body_slots.get(idx).copied() else {
                 continue;
             };
-            if !slot.alive || slot.body_type != BodyType::Dynamic || self.bodies[idx].quarantined {
+            if !slot.is_alive()
+                || slot.body_type() != BodyType::Dynamic
+                || self.bodies[idx].quarantined
+            {
                 continue;
             }
             let b = &self.bodies[idx];
@@ -1617,12 +1639,12 @@ impl World2d {
             let da = self
                 .body_slots
                 .get(ba)
-                .is_some_and(|s| s.body_type == BodyType::Dynamic)
+                .is_some_and(|s| s.body_type() == BodyType::Dynamic)
                 && !self.bodies[ba].quarantined;
             let db = self
                 .body_slots
                 .get(bb)
-                .is_some_and(|s| s.body_type == BodyType::Dynamic)
+                .is_some_and(|s| s.body_type() == BodyType::Dynamic)
                 && !self.bodies[bb].quarantined;
             if da && db {
                 let approaching = (self.bodies[ba].awake ^ self.bodies[bb].awake)
@@ -1644,12 +1666,12 @@ impl World2d {
             let da = self
                 .body_slots
                 .get(ba)
-                .is_some_and(|s| s.body_type == BodyType::Dynamic)
+                .is_some_and(|s| s.body_type() == BodyType::Dynamic)
                 && !self.bodies[ba].quarantined;
             let db = self
                 .body_slots
                 .get(bb)
-                .is_some_and(|s| s.body_type == BodyType::Dynamic)
+                .is_some_and(|s| s.body_type() == BodyType::Dynamic)
                 && !self.bodies[bb].quarantined;
             if da && db {
                 self.islands.union_dynamic(ba as u32, bb as u32);
@@ -1662,7 +1684,10 @@ impl World2d {
             let Some(slot) = self.body_slots.get(idx) else {
                 continue;
             };
-            if slot.alive && slot.body_type == BodyType::Dynamic && !self.bodies[idx].quarantined {
+            if slot.is_alive()
+                && slot.body_type() == BodyType::Dynamic
+                && !self.bodies[idx].quarantined
+            {
                 let root = self.islands.island_root(idx as u32);
                 let island_awake = self.islands.is_island_awake(idx as u32);
                 self.bodies[idx].island_root = root;
@@ -1689,11 +1714,11 @@ impl World2d {
             let Some(slot) = self.body_slots.get(idx).copied() else {
                 continue;
             };
-            if !slot.alive || self.bodies[idx].quarantined {
+            if !slot.is_alive() || self.bodies[idx].quarantined {
                 continue;
             }
             let b = &self.bodies[idx];
-            match slot.body_type {
+            match slot.body_type() {
                 BodyType::Static => {
                     scratch.body_to_encoded[idx] = STATIC_DUMMY_ENCODED;
                 }
@@ -1743,12 +1768,12 @@ impl World2d {
             let da = self
                 .body_slots
                 .get(ba)
-                .is_some_and(|s| s.body_type == BodyType::Dynamic)
+                .is_some_and(|s| s.body_type() == BodyType::Dynamic)
                 && self.bodies[ba].awake;
             let db = self
                 .body_slots
                 .get(bb)
-                .is_some_and(|s| s.body_type == BodyType::Dynamic)
+                .is_some_and(|s| s.body_type() == BodyType::Dynamic)
                 && self.bodies[bb].awake;
             match (da, db) {
                 (true, true) => {
@@ -1776,12 +1801,12 @@ impl World2d {
             let da = self
                 .body_slots
                 .get(ba)
-                .is_some_and(|s| s.body_type == BodyType::Dynamic)
+                .is_some_and(|s| s.body_type() == BodyType::Dynamic)
                 && self.bodies[ba].awake;
             let db = self
                 .body_slots
                 .get(bb)
-                .is_some_and(|s| s.body_type == BodyType::Dynamic)
+                .is_some_and(|s| s.body_type() == BodyType::Dynamic)
                 && self.bodies[bb].awake;
             match (da, db) {
                 (true, true) => {
@@ -1840,7 +1865,7 @@ impl World2d {
 
             // Tier-1 Dynamic-vs-Static Continuous CCD (`is_bullet`): prevent high-speed tunneling
             // across thin static walls by clamping displacement to conservative static TOI.
-            if (slot.flags & body_flags::IS_BULLET) != 0 && delta_pos.is_finite() {
+            if (slot.flags() & body_flags::IS_BULLET) != 0 && delta_pos.is_finite() {
                 let disp_len = delta_pos.length();
                 let (min_ext, bullet_filter) = self.bullet_extent_and_filter(idx);
                 if disp_len > max_f32(min_ext * 0.5, 0.01) && bullet_filter != CollisionFilter::NONE
@@ -1936,7 +1961,7 @@ impl World2d {
             b.torque = 0.0;
 
             let allow_sleep =
-                self.config.enable_sleeping && (slot.flags & body_flags::ENABLE_SLEEP) != 0;
+                self.config.enable_sleeping && (slot.flags() & body_flags::ENABLE_SLEEP) != 0;
             if allow_sleep
                 && b.lin_vel.length_squared() <= lin_sq_thresh
                 && abs_f32(b.ang_vel) <= ang_thresh
@@ -1953,16 +1978,16 @@ impl World2d {
             let Some(slot) = self.body_slots.get(idx).copied() else {
                 continue;
             };
-            if !slot.alive || self.bodies[idx].quarantined {
+            if !slot.is_alive() || self.bodies[idx].quarantined {
                 continue;
             }
-            if slot.body_type == BodyType::Static {
+            if slot.body_type() == BodyType::Static {
                 if self.bodies[idx].teleported {
                     let b = &mut self.bodies[idx];
                     if let Some(gen_val) = self.body_ids.generation_of(idx as u32) {
                         self.moved_bodies.push(BodyMoveRecord2d {
                             body_id: BodyId::from_raw(idx as u32, gen_val),
-                            user_data: slot.user_data,
+                            user_data: self.body_user_data.get(idx).copied().unwrap_or_default(),
                             prev_transform: b.prev_transform,
                             transform: b.transform,
                             linear_velocity: Vec2::ZERO,
@@ -1975,7 +2000,7 @@ impl World2d {
                 }
                 continue;
             }
-            if slot.body_type != BodyType::Kinematic {
+            if slot.body_type() != BodyType::Kinematic {
                 continue;
             }
             let enc = self.solver_scratch.body_to_encoded[idx];
@@ -2017,7 +2042,7 @@ impl World2d {
                 if let Some(gen_val) = self.body_ids.generation_of(idx as u32) {
                     self.moved_bodies.push(BodyMoveRecord2d {
                         body_id: BodyId::from_raw(idx as u32, gen_val),
-                        user_data: slot.user_data,
+                        user_data: self.body_user_data.get(idx).copied().unwrap_or_default(),
                         prev_transform: b.prev_transform,
                         transform: b.transform,
                         linear_velocity: b.lin_vel,
@@ -2037,14 +2062,14 @@ impl World2d {
                 let Some(slot) = self.body_slots.get(idx).copied() else {
                     continue;
                 };
-                if !slot.alive
-                    || slot.body_type != BodyType::Dynamic
+                if !slot.is_alive()
+                    || slot.body_type() != BodyType::Dynamic
                     || self.bodies[idx].quarantined
                 {
                     continue;
                 }
                 let b = &self.bodies[idx];
-                let can_sleep = (slot.flags & body_flags::ENABLE_SLEEP) != 0
+                let can_sleep = (slot.flags() & body_flags::ENABLE_SLEEP) != 0
                     && (!b.awake || b.sleep_time >= self.config.sleep_time_threshold);
                 self.islands
                     .register_dynamic(idx as u32, b.awake, can_sleep);
@@ -2058,11 +2083,11 @@ impl World2d {
                 let da = self
                     .body_slots
                     .get(ba)
-                    .is_some_and(|s| s.body_type == BodyType::Dynamic);
+                    .is_some_and(|s| s.body_type() == BodyType::Dynamic);
                 let db = self
                     .body_slots
                     .get(bb)
-                    .is_some_and(|s| s.body_type == BodyType::Dynamic);
+                    .is_some_and(|s| s.body_type() == BodyType::Dynamic);
                 if da && db {
                     self.islands.union_dynamic(ba as u32, bb as u32);
                 }
@@ -2076,11 +2101,11 @@ impl World2d {
                 let da = self
                     .body_slots
                     .get(ba)
-                    .is_some_and(|s| s.body_type == BodyType::Dynamic);
+                    .is_some_and(|s| s.body_type() == BodyType::Dynamic);
                 let db = self
                     .body_slots
                     .get(bb)
-                    .is_some_and(|s| s.body_type == BodyType::Dynamic);
+                    .is_some_and(|s| s.body_type() == BodyType::Dynamic);
                 if da && db {
                     self.islands.union_dynamic(ba as u32, bb as u32);
                 }
@@ -2094,7 +2119,6 @@ impl World2d {
             if self.bodies[idx].quarantined {
                 continue;
             }
-            let slot = self.body_slots.get(idx).copied().unwrap_or_default();
             let b = &mut self.bodies[idx];
             let fell_asleep =
                 self.config.enable_sleeping && !self.islands.is_island_awake(body_idx);
@@ -2107,7 +2131,7 @@ impl World2d {
             if let Some(gen_val) = self.body_ids.generation_of(body_idx) {
                 self.moved_bodies.push(BodyMoveRecord2d {
                     body_id: BodyId::from_raw(body_idx, gen_val),
-                    user_data: slot.user_data,
+                    user_data: self.body_user_data.get(idx).copied().unwrap_or_default(),
                     prev_transform: b.prev_transform,
                     transform: b.transform,
                     linear_velocity: b.lin_vel,
@@ -2155,6 +2179,9 @@ impl World2d {
     }
 
     fn record_stage_digest(&mut self, stage: DeterminismStage) {
+        if !self.config.enable_determinism_log {
+            return;
+        }
         let step_num = self.step_index;
         let mut h = CanonicalHasher::new("baryx.stage2d.v1");
         h.push_u64(step_num);
@@ -2538,7 +2565,7 @@ impl World2dF64 {
             return Err(PhysicsError::NonFinite);
         }
         for idx in 0..self.inner.bodies.len() {
-            if self.inner.body_slots.get(idx).is_some_and(|s| s.alive)
+            if self.inner.body_slots.get(idx).is_some_and(|s| s.is_alive())
                 && !self.inner.bodies[idx].quarantined
             {
                 let wp = self.world_positions[idx];
@@ -2549,7 +2576,7 @@ impl World2dF64 {
             }
         }
         for idx in 0..self.inner.bodies.len() {
-            if self.inner.body_slots.get(idx).is_some_and(|s| s.alive)
+            if self.inner.body_slots.get(idx).is_some_and(|s| s.is_alive())
                 && !self.inner.bodies[idx].quarantined
             {
                 let wp = self.world_positions[idx];
@@ -2628,4 +2655,43 @@ impl World2dF64 {
     pub fn inner(&self) -> &World2d {
         &self.inner
     }
+}
+
+#[cfg(test)]
+#[test]
+fn diagnostic_stage_hashes_are_opt_in() {
+    let mut world = World2d::with_config(Vec2::ZERO, SolverConfig::default());
+    let scheduler = baryx_core::scheduler::InlineScheduler;
+    for enabled in [false, true, false] {
+        world.config.enable_determinism_log = enabled;
+        world.step(1.0 / 60.0, &scheduler).unwrap();
+        assert_eq!(
+            world.last_determinism_log().entries().len(),
+            if enabled { 6 } else { 0 }
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn slot_reuse_does_not_overwrite_snapshot_user_data() {
+    let mut world = World2d::with_config(Vec2::ZERO, SolverConfig::default());
+    let mut desc = BodyDesc2d::dynamic_at(Vec2::ZERO);
+    desc.user_data = 42;
+    let original = world.create_body(desc).unwrap();
+    let mut snap = World2dSnapshot::default();
+    world.capture_snapshot(&mut snap);
+    world.destroy_body(original).unwrap();
+    desc.user_data = 77;
+    assert_eq!(world.create_body(desc).unwrap().index, original.index);
+    world.restore_snapshot(&snap);
+    world
+        .step(1.0 / 60.0, &baryx_core::scheduler::InlineScheduler)
+        .unwrap();
+    assert!(
+        world
+            .moved_bodies()
+            .iter()
+            .any(|b| b.body_id == original && b.user_data == 42)
+    );
 }

@@ -15,6 +15,34 @@ use baryx_foundation::error::PhysicsError;
 use baryx_foundation::fp_guard::DeterministicFpGuard;
 
 use crate::scheduler::{MAX_WORKERS, TaskKind, TaskScheduler};
+pub use crate::solver_sets::DisjointSlotIdx;
+
+impl DisjointSlotIdx {
+    /// Tags a dynamic slot, rejecting values already using the tag bit.
+    pub const fn dynamic(index: u32) -> Result<Self, PhysicsError> {
+        if index >= DYNAMIC_STATE_BIT {
+            Err(PhysicsError::InvalidHandle)
+        } else {
+            Ok(Self(encode_dynamic_state(index)))
+        }
+    }
+    /// Validates a read-only slot without implicitly converting a signed cache index.
+    pub const fn readonly(index: u32) -> Result<Self, PhysicsError> {
+        if index >= DYNAMIC_STATE_BIT {
+            Err(PhysicsError::InvalidHandle)
+        } else {
+            Ok(Self(index))
+        }
+    }
+    /// Underlying dense index.
+    pub const fn index(self) -> usize {
+        decode_state_index(self.0)
+    }
+    /// Whether the slot is writable.
+    pub const fn is_dynamic(self) -> bool {
+        is_dynamic_state(self.0)
+    }
+}
 
 /// Maximum parallel graph colors in the transposed per-body `u32` mask (`0..30`, plus `31` overflow).
 pub const GRAPH_COLOR_COUNT: usize = 32;
@@ -37,15 +65,13 @@ pub const STATIC_DUMMY_ENCODED: u32 = 0;
 /// Encodes an awake dynamic body slot index for [`DisjointBodyStates`].
 #[inline(always)]
 pub const fn encode_dynamic_state(awake_index: u32) -> u32 {
-    debug_assert!(awake_index < DYNAMIC_STATE_BIT);
     DYNAMIC_STATE_BIT | awake_index
 }
 
 /// Encodes a read-only static or kinematic state index (`0` = static dummy, `1..` = kinematic).
 #[inline(always)]
 pub const fn encode_readonly_state(readonly_index: u32) -> u32 {
-    debug_assert!(readonly_index < DYNAMIC_STATE_BIT);
-    readonly_index
+    readonly_index & STATE_INDEX_MASK
 }
 
 /// Returns `true` if `encoded` references a mutable awake dynamic body state.
@@ -228,7 +254,47 @@ pub struct DisjointVerifier {
     epoch: u32,
 }
 
+/// Immutable proof of bounds and exclusivity. The borrow prevents topology edits between passes.
+#[derive(Debug, Clone, Copy)]
+pub struct VerifiedColorPairs<'a, const W: usize> {
+    dynamic_len: usize,
+    readonly_len: usize,
+    pairs: &'a [([u32; W], [u32; W])],
+}
+impl<'a, const W: usize> VerifiedColorPairs<'a, W> {
+    /// Number of writable slots at verification.
+    pub fn dynamic_len(&self) -> usize {
+        self.dynamic_len
+    }
+    /// Number of read-only slots at verification.
+    pub fn readonly_len(&self) -> usize {
+        self.readonly_len
+    }
+    /// Immutable packed indices covered by the proof.
+    pub fn pairs(&self) -> &'a [([u32; W], [u32; W])] {
+        self.pairs
+    }
+}
+
 impl DisjointVerifier {
+    /// Verifies one color once for reuse across all passes with the same topology.
+    pub fn verify_into_batch_view<'a, const W: usize>(
+        &mut self,
+        dynamic_len: usize,
+        readonly_len: usize,
+        pairs: &'a [([u32; W], [u32; W])],
+    ) -> Result<VerifiedColorPairs<'a, W>, PhysicsError> {
+        if readonly_len == 0 && !pairs.is_empty() {
+            return Err(PhysicsError::InvalidHandle);
+        }
+        self.verify_pairs(dynamic_len, readonly_len, pairs)?;
+        Ok(VerifiedColorPairs {
+            dynamic_len,
+            readonly_len,
+            pairs,
+        })
+    }
+
     /// Ensures internal stamp capacity covers `dynamic_len` slots.
     #[inline]
     pub fn ensure_capacity(&mut self, dynamic_len: usize) {
@@ -245,6 +311,9 @@ impl DisjointVerifier {
         readonly_len: usize,
         pairs: &[([u32; W], [u32; W])],
     ) -> Result<(), PhysicsError> {
+        if dynamic_len > DYNAMIC_STATE_BIT as usize || readonly_len > DYNAMIC_STATE_BIT as usize {
+            return Err(PhysicsError::CapacityExceeded);
+        }
         self.ensure_capacity(dynamic_len);
         self.epoch = self.epoch.wrapping_add(1);
         if self.epoch == 0 {
@@ -254,8 +323,9 @@ impl DisjointVerifier {
         let stamp = self.epoch;
         for (a_arr, b_arr) in pairs {
             for &enc in a_arr.iter().chain(b_arr.iter()) {
-                let idx = decode_state_index(enc);
-                if is_dynamic_state(enc) {
+                let slot = DisjointSlotIdx(enc);
+                let idx = slot.index();
+                if slot.is_dynamic() {
                     if idx >= dynamic_len || self.stamps[idx] == stamp {
                         return Err(PhysicsError::InvalidHandle);
                     }
@@ -370,13 +440,46 @@ where
     B: Send,
     F: Fn(DisjointColorSlice<'_, T, B, W>) + Send + Sync,
 {
+    let proof = verifier.verify_into_batch_view(dynamic.len(), readonly.len(), pairs)?;
+    run_verified_color_stage(
+        dynamic,
+        readonly,
+        &proof,
+        batches,
+        total_constraints,
+        scheduler,
+        min_parallel_constraints,
+        worker_stage,
+    )
+}
+
+/// Runs a verified color, checking only slice lengths on each pass. Index storage remains borrowed.
+#[allow(clippy::too_many_arguments)]
+pub fn run_verified_color_stage<T, B, const W: usize, F>(
+    dynamic: &mut [T],
+    readonly: &[T],
+    verified: &VerifiedColorPairs<'_, W>,
+    batches: &mut [B],
+    total_constraints: usize,
+    scheduler: &dyn TaskScheduler,
+    min_parallel_constraints: usize,
+    worker_stage: F,
+) -> Result<(), PhysicsError>
+where
+    T: Copy + Default + Send + Sync,
+    B: Send,
+    F: Fn(DisjointColorSlice<'_, T, B, W>) + Send + Sync,
+{
+    if verified.dynamic_len != dynamic.len() || verified.readonly_len != readonly.len() {
+        return Err(PhysicsError::InvalidHandle);
+    }
+    let pairs = verified.pairs;
     if pairs.len() != batches.len() {
         return Err(PhysicsError::InvalidHandle);
     }
     if pairs.is_empty() {
         return Ok(());
     }
-    verifier.verify_pairs(dynamic.len(), readonly.len(), pairs)?;
     let view = DisjointBodyStates::try_new(dynamic, readonly)?;
 
     let max_workers = scheduler.worker_count().clamp(1, MAX_WORKERS);
@@ -430,6 +533,172 @@ where
     Ok(())
 }
 
+// The callback borrows solver scratch. Keep lifetime erasure and the entire join protocol
+// private together so safe callers cannot retain a callback or forge a completion.
+#[cfg(feature = "std")]
+pub(crate) mod resident {
+    use super::DeterministicFpGuard;
+    use alloc::{boxed::Box, sync::Arc, vec::Vec};
+    use std::{
+        panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
+        sync::{Condvar, Mutex, PoisonError},
+        thread::{self, JoinHandle},
+    };
+    type Callback<'a> = dyn Fn(usize) + Send + Sync + 'a;
+    type Panic = Box<dyn core::any::Any + Send>;
+    #[derive(Clone, Copy)]
+    struct Job {
+        callback: *const Callback<'static>,
+        count: usize,
+        stride: usize,
+    }
+    // SAFETY: Only dispatch publishes a job, under the state mutex. The callback is Sync and
+    // its owning stack frame cannot exit until every participating thread has acknowledged it.
+    unsafe impl Send for Job {}
+    #[derive(Default)]
+    struct State {
+        generation: u64,
+        job: Option<Job>,
+        remaining: usize,
+        shutdown: bool,
+        panics: [Option<Panic>; super::MAX_WORKERS],
+    }
+    #[derive(Default)]
+    struct Shared {
+        state: Mutex<State>,
+        ready: Condvar,
+        done: Condvar,
+    }
+    pub(crate) struct Pool {
+        shared: Arc<Shared>,
+        threads: Vec<JoinHandle<()>>,
+        dispatch: Mutex<()>,
+    }
+    fn run(worker: usize, shared: &Shared) {
+        let mut seen = 0;
+        loop {
+            let mut state = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+            while !state.shutdown && state.generation == seen {
+                state = shared
+                    .ready
+                    .wait(state)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+            if state.shutdown {
+                return;
+            }
+            seen = state.generation;
+            let Some(job) = state.job else {
+                continue;
+            };
+            if worker >= job.stride {
+                continue;
+            }
+            drop(state);
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                // SAFETY: This worker owes one acknowledgement for this generation. Dispatch
+                // retains the borrow through the last acknowledgement, including on unwind.
+                let callback = unsafe { &*job.callback };
+                for i in (worker..job.count).step_by(job.stride) {
+                    let _fp = DeterministicFpGuard::enter();
+                    callback(i);
+                }
+            }));
+            let mut state = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Err(payload) = result {
+                // Defer even the destruction of secondary payloads to the caller after join.
+                state.panics[worker] = Some(payload);
+            }
+            state.remaining -= 1;
+            if state.remaining == 0 {
+                shared.done.notify_one();
+            }
+        }
+    }
+    impl Pool {
+        pub(crate) fn new(count: usize) -> Self {
+            let count = count.clamp(1, super::MAX_WORKERS);
+            let shared = Arc::new(Shared::default());
+            let mut threads = Vec::with_capacity(count);
+            for worker in 0..count {
+                let shared = shared.clone();
+                let Ok(handle) = thread::Builder::new().spawn(move || run(worker, &shared)) else {
+                    break;
+                };
+                threads.push(handle);
+            }
+            Self {
+                threads,
+                shared,
+                dispatch: Mutex::new(()),
+            }
+        }
+        pub(crate) fn count(&self) -> usize {
+            self.threads.len().max(1)
+        }
+        pub(crate) fn dispatch(&self, count: usize, f: &Callback<'_>) {
+            if count == 0 {
+                return;
+            }
+            let exclusive = self.dispatch.try_lock().ok();
+            let stride = self.threads.len().min(count);
+            if exclusive.is_none() || stride == 0 {
+                // Includes recursive calls from resident workers. Never wait on our own gang.
+                for i in 0..count {
+                    let _fp = DeterministicFpGuard::enter();
+                    f(i);
+                }
+                return;
+            }
+            let mut state = self
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            // SAFETY: Erase only the trait object's lifetime, preserving the fat pointer.
+            // After publication this thread runs no user code and cannot unwind before join.
+            // Condvar wait always uses the same mutex. The dispatch guard excludes publishers.
+            let callback =
+                unsafe { core::mem::transmute::<*const Callback<'_>, *const Callback<'static>>(f) };
+            state.job = Some(Job {
+                callback,
+                count,
+                stride,
+            });
+            state.remaining = stride;
+            state.generation = state.generation.wrapping_add(1);
+            self.shared.ready.notify_all();
+            while state.remaining != 0 {
+                state = self
+                    .shared
+                    .done
+                    .wait(state)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+            state.job = None;
+            let panics = core::mem::take(&mut state.panics);
+            drop(state);
+            drop(exclusive);
+            let panic = panics.into_iter().flatten().next();
+            if let Some(payload) = panic {
+                resume_unwind(payload);
+            }
+        }
+    }
+    impl Drop for Pool {
+        fn drop(&mut self) {
+            self.shared
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .shutdown = true;
+            self.shared.ready.notify_all();
+            for t in self.threads.drain(..) {
+                let _ = t.join();
+            }
+        }
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -546,5 +815,55 @@ mod tests {
             |_| {},
         );
         assert_eq!(res, Err(PhysicsError::InvalidHandle));
+    }
+
+    #[test]
+    fn reusable_proof_rejects_changed_lengths() {
+        let mut verifier = DisjointVerifier::default();
+        let pairs = [
+            ([encode_dynamic_state(0)], [0]),
+            ([encode_dynamic_state(1)], [0]),
+        ];
+        let proof = verifier.verify_into_batch_view(2, 1, &pairs).unwrap();
+        let mut dynamic = [0, 0];
+        let mut batches = [0, 0];
+        #[cfg(feature = "std")]
+        let sched = crate::scheduler::ResidentThreadPool::new(2);
+        #[cfg(not(feature = "std"))]
+        let sched = crate::scheduler::InlineScheduler;
+        for _ in 0..17 {
+            run_verified_color_stage(
+                &mut dynamic,
+                &[2],
+                &proof,
+                &mut batches,
+                2,
+                &sched,
+                1,
+                |mut slice| {
+                    slice.for_each_batch(|batch, a, b| {
+                        a[0] += b[0];
+                        *batch += 1;
+                    })
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(verifier.epoch, 1);
+        assert_eq!(dynamic, [34, 34]);
+        assert_eq!(batches, [17, 17]);
+        assert_eq!(
+            run_verified_color_stage(
+                &mut dynamic[..1],
+                &[2],
+                &proof,
+                &mut batches,
+                2,
+                &sched,
+                1,
+                |_| {}
+            ),
+            Err(PhysicsError::InvalidHandle)
+        );
     }
 }
