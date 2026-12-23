@@ -15,6 +15,69 @@ fn at(p: Vec3) -> Transform3 {
 }
 
 #[test]
+fn box_corner_reduction_precedes_world_translation() {
+    let cube = Shape3d::Box(Box3d::try_new(Vec3::splat(0.5)).unwrap());
+    let patch = |p| collide_shapes_3d(&cube, at(p), &cube, at(p + Vec3::Y), 0.0, SimdMode::Auto);
+    let near = patch(Vec3::ZERO);
+    let far = patch(Vec3::new(1e8, 0., 1e8));
+    assert_eq!((near.point_count, far.point_count), (4, 4));
+    assert_eq!(near.normal, far.normal);
+    for (p, q) in near.points.iter().zip(far.points) {
+        assert_eq!(p.feature_id, q.feature_id);
+        assert_eq!(p.separation.to_bits(), q.separation.to_bits());
+        assert_eq!(p.local_anchor_a, q.local_anchor_a);
+        assert_eq!(p.local_anchor_b, q.local_anchor_b);
+        assert_eq!(q.point, Vec3::new(1e8, 0.5, 1e8));
+    }
+}
+
+#[test]
+fn tilted_box_corners_recover_their_own_warm_impulses() {
+    let cube = Shape3d::Box(Box3d::try_new(Vec3::splat(0.5)).unwrap());
+    for x in [0., -0.525, 0.525] {
+        let patch = |q| {
+            collide_shapes_3d(
+                &cube,
+                at(Vec3::ZERO),
+                &cube,
+                Transform3 {
+                    p: Vec3::new(x, 1., 0.),
+                    q,
+                },
+                0.002,
+                SimdMode::Scalar4,
+            )
+        };
+        let corner = |a: Vec3| u8::from(a.z > 0.) | (u8::from(a.x > x * 0.5) << 1);
+        let mut flat = patch(Quat::IDENTITY);
+        assert_eq!(flat.point_count, 4);
+        for p in flat.points_mut() {
+            let c = corner(p.local_anchor_a);
+            assert_eq!(p.feature_id, FeatureId3d::new(1, 26, 0xf0 | c, false));
+            p.normal_impulse = f32::from(c + 1);
+        }
+        for axis in [Vec3::X, Vec3::Y, Vec3::Z] {
+            for angle in [1e-7, 1e-5, 1e-3, -1e-3] {
+                let mut m = patch(Quat::from_axis_angle(axis, angle));
+                assert_eq!(m.point_count, 4, "{axis:?} {angle} {x}");
+                m.match_warm_start(&flat);
+                let mut seen = 0;
+                for p in m.points() {
+                    let c = corner(p.local_anchor_a);
+                    seen |= 1 << c;
+                    assert_eq!(
+                        p.normal_impulse,
+                        f32::from(c + 1),
+                        "{axis:?} {angle} {x} {m:?}"
+                    );
+                }
+                assert_eq!(seen, 15);
+            }
+        }
+    }
+}
+
+#[test]
 fn coaxial_cylinder_segment_contains_origin() {
     let c = Cylinder3d::try_new(100.0, 1.0).unwrap();
     let a = at(Vec3::ZERO);

@@ -15,6 +15,13 @@ use baryx_foundation::{
 };
 
 /// Persistent key identifying the features responsible for a contact.
+///
+/// For a four-corner box patch in [collide_shapes_3d], use
+/// `new(1, 8 * face_a + face_b, 0xf0 | corner, false)` in input order.
+/// Faces are -X, +X, -Y, +Y, -Z, +Z. For A's face axis k, corner bits 0 and 1
+/// select the high side of the patch along A's local (k+1)%3 and (k+2)%3.
+/// Other face clips retain reference/incident order, supporting plane mask
+/// and reference flip. Call [collide_shapes_3d] directly for the analytic OBB path.
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FeatureId3d(pub u32);
@@ -786,7 +793,7 @@ fn box_face(
     tb: Transform3,
     face: usize,
     limit: f32,
-) -> Option<Manifold3d> {
+) -> Option<(Manifold3d, usize)> {
     let k = face / 2;
     let i = (k + 1) % 3;
     let j = (k + 2) % 3;
@@ -873,7 +880,33 @@ fn box_face(
             feature_id: FeatureId3d::new(1, (face * 8 + incident) as u8, p.planes, false),
         });
     }
-    (out.point_count != 0).then_some(out)
+    (out.point_count != 0).then_some((out, incident))
+}
+
+// Coincident edges can exchange clipping planes under arbitrarily small rotations.
+// Assign IDs only after reduction and reference swapping, without reordering witnesses.
+fn box_corners(patch: &mut Manifold3d, face_a: usize, face_b: usize) {
+    if patch.point_count != 4 {
+        return;
+    }
+    let i = (face_a / 2 + 1) % 3;
+    let j = (i + 1) % 3;
+    let mut lo = patch.points[0].local_anchor_a;
+    let mut hi = lo;
+    for p in &patch.points[1..] {
+        lo = lo.min(p.local_anchor_a);
+        hi = hi.max(p.local_anchor_a);
+    }
+    let mid = coords(lo * 0.5 + hi * 0.5);
+    let corners = patch.points.map(|p| {
+        let a = coords(p.local_anchor_a);
+        u8::from(a[i] > mid[i]) | (u8::from(a[j] > mid[j]) << 1)
+    });
+    if corners.iter().fold(0u8, |mask, c| mask | (1 << c)) == 0xf {
+        for (p, c) in patch.points.iter_mut().zip(corners) {
+            p.feature_id = FeatureId3d::new(1, (8 * face_a + face_b) as u8, 0xf0 | c, false);
+        }
+    }
 }
 
 // Relative-frame OBB SAT. Expanded radii only permit conservative early
@@ -991,11 +1024,20 @@ fn collide_boxes_3d(a: Box3d, ta: Transform3, b: Box3d, tb: Transform3, limit: f
     let patch = if face < 6 {
         box_face(a, ta, b, tb, face, limit)
     } else {
-        box_face(b, tb, a, ta, face - 6, limit).map(Manifold3d::flip)
+        box_face(b, tb, a, ta, face - 6, limit)
     };
     // Degenerate clips and speculative corner distances retain the full
     // segment oracle instead of manufacturing a face contact.
-    patch.unwrap_or_else(|| polys(pa, pb, limit))
+    let Some((mut patch, incident)) = patch else {
+        return polys(pa, pb, limit);
+    };
+    if face < 6 {
+        box_corners(&mut patch, face, incident);
+    } else {
+        patch = patch.flip();
+        box_corners(&mut patch, incident, face - 6);
+    }
+    patch
 }
 fn polys(a: Poly<'_>, b: Poly<'_>, limit: f32) -> Manifold3d {
     if matches!((a.core, b.core), (Core::Box(_), Core::Box(_))) {
@@ -1312,9 +1354,6 @@ pub fn collide_shapes_3d(
     {
         return Manifold3d::default();
     }
-    if let (Shape3d::Box(x), Shape3d::Box(y)) = (a, b) {
-        return collide_boxes_3d(*x, ta, *y, tb, limit);
-    }
     if let Shape3d::TriMesh(mesh) = b {
         let mut result = Manifold3d::default();
         visit_mesh(a, ta, mesh, tb, limit, mode, |m| {
@@ -1330,6 +1369,9 @@ pub fn collide_shapes_3d(
     // Keep all witness arithmetic and patch reduction relative to A.
     let origin = ta.p;
     let (ta, tb) = crate::relative_pair(ta, tb);
+    if let (Shape3d::Box(x), Shape3d::Box(y)) = (a, b) {
+        return collide_boxes_3d(*x, ta, *y, tb, limit).translated(origin);
+    }
     let m = match (
         Sweep::new(a, ta),
         Sweep::new(b, tb),
