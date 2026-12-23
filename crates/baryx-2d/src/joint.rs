@@ -191,7 +191,7 @@ impl JointDesc2d {
 
 /// Flat Tier-1 POD persistent joint state indexed by `JointId.index`.
 #[derive(Copy, Clone, Debug, PartialEq)]
-pub struct JointRecord2d {
+pub(crate) struct JointRecord2d {
     /// Whether this joint slot is alive.
     pub alive: bool,
     /// Joint definition.
@@ -259,6 +259,11 @@ fn relative_angle_error(q_a: Rot2, q_b: Rot2, target_angle: f32) -> f32 {
     relative_angle(q_target, q_b)
 }
 
+// A unilateral cache is valid only on the side that generated its sign.
+fn active_limit(impulse: f32, value: f32, lower: f32, upper: f32) -> bool {
+    lower >= upper || (value <= lower && impulse >= 0.0) || (value >= upper && impulse <= 0.0)
+}
+
 impl PreparedJoint2d {
     #[allow(clippy::too_many_arguments)]
     pub fn prepare(
@@ -305,6 +310,11 @@ impl PreparedJoint2d {
             Softness::from_hertz_zeta(0.125 / h, 1.0, h)
         };
 
+        let warm_start_scale = if body_a.teleported || body_b.teleported {
+            0.0
+        } else {
+            warm_start_scale
+        };
         Self {
             joint_index,
             encoded_a,
@@ -335,13 +345,30 @@ impl PreparedJoint2d {
         self.limit_impulse = 0.0;
     }
 
-    pub fn warm_start(&self, sa: &mut BodyState2d, sb: &mut BodyState2d) {
+    pub fn warm_start(&mut self, sa: &mut BodyState2d, sb: &mut BodyState2d) {
         let r_a = sa.delta_rot.rotate(self.r_a0);
         let r_b = sb.delta_rot.rotate(self.r_b0);
         let dc = self.base_delta_c + (sb.delta_pos - sa.delta_pos);
         let q_a = (sa.delta_rot * self.base_q_a).normalize();
         match self.kind {
-            JointKind2d::Revolute { .. } => {
+            JointKind2d::Revolute {
+                enable_limit,
+                lower_angle,
+                upper_angle,
+                reference_angle,
+                ..
+            } => {
+                let q_b = (sb.delta_rot * self.base_q_b).normalize();
+                if !enable_limit
+                    || !active_limit(
+                        self.limit_impulse,
+                        relative_angle_error(q_a, q_b, reference_angle),
+                        lower_angle,
+                        upper_angle,
+                    )
+                {
+                    self.limit_impulse = 0.0;
+                }
                 let p = self.linear_impulse;
                 sa.lin_vel -= p * self.inv_mass_a;
                 sa.ang_vel -=
@@ -350,9 +377,20 @@ impl PreparedJoint2d {
                 sb.ang_vel +=
                     self.inv_i_b * (r_b.perp_dot(p) + self.motor_impulse + self.limit_impulse);
             }
-            JointKind2d::Distance { .. } => {
+            JointKind2d::Distance {
+                min_length,
+                max_length,
+                ..
+            } => {
                 let d = (dc + r_b) - r_a;
                 let cur_len = d.length();
+                if min_length < max_length
+                    && ((min_length..=max_length).contains(&cur_len)
+                        || !active_limit(self.linear_impulse.x, cur_len, min_length, max_length))
+                {
+                    self.linear_impulse = Vec2::ZERO;
+                    return;
+                }
                 let axis = if cur_len > 1.0e-6 {
                     d * (1.0 / cur_len)
                 } else {
@@ -371,7 +409,13 @@ impl PreparedJoint2d {
                 sb.lin_vel += p * self.inv_mass_b;
                 sb.ang_vel += self.inv_i_b * (r_b.perp_dot(p) + self.angular_impulse);
             }
-            JointKind2d::Prismatic { local_axis_a, .. } => {
+            JointKind2d::Prismatic {
+                local_axis_a,
+                enable_limit,
+                lower_translation,
+                upper_translation,
+                ..
+            } => {
                 let axis = q_a.rotate(local_axis_a).normalize_or_zero();
                 let perp = Vec2::new(-axis.y, axis.x);
                 let d = (dc + r_b) - r_a;
@@ -380,6 +424,16 @@ impl PreparedJoint2d {
                 let a1 = (d + r_a).perp_dot(axis);
                 let a2 = r_b.perp_dot(axis);
                 let perp_imp = self.linear_impulse.x;
+                if !enable_limit
+                    || !active_limit(
+                        self.limit_impulse,
+                        axis.dot(d),
+                        lower_translation,
+                        upper_translation,
+                    )
+                {
+                    self.limit_impulse = 0.0;
+                }
                 let axial_imp = self.motor_impulse + self.limit_impulse;
                 let p = (perp * perp_imp) + (axis * axial_imp);
                 sa.lin_vel -= p * self.inv_mass_a;
@@ -494,6 +548,8 @@ impl PreparedJoint2d {
                         sa.ang_vel -= i_a * imp;
                         sb.ang_vel += i_b * imp;
                     } else {
+                        sa.ang_vel += i_a * self.limit_impulse;
+                        sb.ang_vel -= i_b * self.limit_impulse;
                         self.limit_impulse = 0.0;
                     }
                 }
@@ -557,8 +613,8 @@ impl PreparedJoint2d {
                 } else if cur_len > max_length {
                     (cur_len - max_length, f32::NEG_INFINITY, 0.0)
                 } else {
-                    self.linear_impulse = Vec2::ZERO;
-                    return;
+                    // Clamp to zero through the normal delta path to undo the applied impulse.
+                    (0.0, 0.0, 0.0)
                 };
                 let (bias, ms, is) = if use_bias {
                     (
@@ -771,6 +827,12 @@ impl PreparedJoint2d {
                             sb.lin_vel += p * m_b;
                             sb.ang_vel += i_b * a2 * dp;
                         } else {
+                            let dp = -self.limit_impulse;
+                            let p = axis * dp;
+                            sa.lin_vel -= p * m_a;
+                            sa.ang_vel -= i_a * a1 * dp;
+                            sb.lin_vel += p * m_b;
+                            sb.ang_vel += i_b * a2 * dp;
                             self.limit_impulse = 0.0;
                         }
                     }
@@ -840,5 +902,97 @@ impl PreparedJoint2d {
         record.angular_impulse = flush_subnormal_f32(self.angular_impulse);
         record.motor_impulse = flush_subnormal_f32(self.motor_impulse);
         record.limit_impulse = flush_subnormal_f32(self.limit_impulse);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const H: f32 = 1.0 / 60.0;
+    fn limits() -> [JointKind2d; 3] {
+        [
+            JointKind2d::Distance {
+                local_anchor_a: Vec2::ZERO,
+                local_anchor_b: Vec2::ZERO,
+                length: 1.5,
+                min_length: 1.0,
+                max_length: 2.0,
+            },
+            JointKind2d::Revolute {
+                local_anchor_a: Vec2::ZERO,
+                local_anchor_b: Vec2::ZERO,
+                reference_angle: 0.0,
+                enable_limit: true,
+                lower_angle: 1.0,
+                upper_angle: 2.0,
+                enable_motor: false,
+                motor_speed: 0.0,
+                max_motor_torque: 0.0,
+            },
+            JointKind2d::Prismatic {
+                local_anchor_a: Vec2::ZERO,
+                local_anchor_b: Vec2::ZERO,
+                reference_angle: 0.0,
+                local_axis_a: Vec2::X,
+                enable_limit: true,
+                lower_translation: 1.0,
+                upper_translation: 2.0,
+                enable_motor: false,
+                motor_speed: 0.0,
+                max_motor_force: 0.0,
+            },
+        ]
+    }
+    fn cached(kind: JointKind2d, value: f32, teleported: bool) -> PreparedJoint2d {
+        let mut record = JointRecord2d::default();
+        record.desc.kind = kind;
+        if matches!(kind, JointKind2d::Distance { .. }) {
+            record.linear_impulse.x = -1.0;
+        } else {
+            record.limit_impulse = -1.0;
+        }
+        let mut b = BodyData2d {
+            inv_mass: 1.0,
+            inv_inertia: 1.0,
+            teleported,
+            ..Default::default()
+        };
+        if matches!(kind, JointKind2d::Revolute { .. }) {
+            b.transform.q = Rot2::from_radians(value);
+        } else {
+            b.world_center = Vec2::X * value;
+        }
+        PreparedJoint2d::prepare(0, &record, &BodyData2d::default(), &b, 0, 1, H, 1.0)
+    }
+    #[test]
+    fn inactive_or_teleported_joint_skips_stale_warm_start() {
+        for kind in limits() {
+            for (value, teleported) in [(1.5, true), (1.5, false), (2.1, true), (0.9, false)] {
+                let mut joint = cached(kind, value, teleported);
+                let mut b = BodyState2d::default();
+                joint.warm_start(&mut BodyState2d::default(), &mut b);
+                assert_eq!((b.lin_vel, b.ang_vel), (Vec2::ZERO, 0.0), "{kind:?}");
+                assert_eq!((joint.linear_impulse.x, joint.limit_impulse), (0.0, 0.0));
+            }
+        }
+    }
+    #[test]
+    fn release_after_integration_reverses_applied_warm_start() {
+        for kind in limits() {
+            let mut joint = cached(kind, 2.1, false);
+            let mut a = BodyState2d::default();
+            let mut b = BodyState2d::default();
+            joint.warm_start(&mut a, &mut b);
+            if matches!(kind, JointKind2d::Revolute { .. }) {
+                assert_eq!(b.ang_vel, -1.0);
+                b.delta_rot = Rot2::from_radians(-0.6);
+            } else {
+                assert_eq!(b.lin_vel.x, -1.0);
+                b.delta_pos = -Vec2::X * 0.6;
+            }
+            joint.solve(&mut a, &mut b, H, false);
+            assert_eq!((b.lin_vel, b.ang_vel), (Vec2::ZERO, 0.0), "{kind:?}");
+            assert_eq!((joint.linear_impulse.x, joint.limit_impulse), (0.0, 0.0));
+        }
     }
 }

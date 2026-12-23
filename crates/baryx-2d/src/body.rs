@@ -136,7 +136,7 @@ impl ShapeDesc2d {
 /// Hot solver state stored contiguously for `DisjointBodyStates` SIMD gather/scatter.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq)]
-pub struct BodyState2d {
+pub(crate) struct BodyState2d {
     /// Linear velocity of center of mass (m/s).
     pub lin_vel: Vec2,
     /// Angular velocity (rad/s).
@@ -145,8 +145,8 @@ pub struct BodyState2d {
     pub delta_pos: Vec2,
     /// Accumulated substep rotation delta within the current step.
     pub delta_rot: Rot2,
-    /// Solver status flags.
-    pub flags: u32,
+    /// Upper bound on total angular travel for rotating bullet sweeps.
+    pub angular_travel: f32,
 }
 
 impl Default for BodyState2d {
@@ -157,14 +157,14 @@ impl Default for BodyState2d {
             ang_vel: 0.0,
             delta_pos: Vec2::ZERO,
             delta_rot: Rot2::IDENTITY,
-            flags: 0,
+            angular_travel: 0.0,
         }
     }
 }
 
 /// Flat Tier-1 POD per-body simulation state indexed by `BodyId.index`.
 #[derive(Copy, Clone, Debug, PartialEq)]
-pub struct BodyData2d {
+pub(crate) struct BodyData2d {
     /// Current rigid-body world transform (origin position + rotation).
     pub transform: Transform2,
     /// Previous step world transform (for render interpolation and `MovedBodies`).
@@ -242,7 +242,7 @@ impl Default for BodyData2d {
 
 /// Flat Tier-1 POD shape attachment record indexed by `ShapeId.index`.
 #[derive(Copy, Clone, Debug, PartialEq)]
-pub struct ShapeRecord2d {
+pub(crate) struct ShapeRecord2d {
     /// Whether this shape slot is currently attached to a live body.
     pub alive: bool,
     /// Owning rigid body handle.

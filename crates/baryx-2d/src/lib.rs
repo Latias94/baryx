@@ -10,18 +10,17 @@ pub use baryx_foundation as foundation;
 pub use baryx_geom2d as geom;
 
 pub mod body;
-pub mod contact;
+mod contact;
 pub mod joint;
 mod solver;
 pub mod world;
 
-pub use body::{BodyDesc2d, BodyMoveRecord2d, BodyState2d, ShapeDesc2d};
-pub use contact::{ContactKey2d, ContactRecord2d};
+pub use body::{BodyDesc2d, BodyMoveRecord2d, ShapeDesc2d};
 pub use joint::{JointDesc2d, JointKind2d};
 pub use world::{World2d, World2dSnapshot, WorldRayHit2d};
 
 #[cfg(feature = "f64-world")]
-pub use world::{World2dF64, World2dF64Snapshot};
+pub use world::{World2dF64, World2dF64Snapshot, WorldRayHit2dF64};
 
 use baryx_core::dim::DimSpec;
 use baryx_foundation::math::{Rot2, Vec2};
@@ -50,3 +49,30 @@ impl DimSpec for Dim2f64 {
     type Vec = Vec2;
     type Rot = Rot2;
 }
+
+// Keep each import independent so exposing any single record fails its own test.
+#[cfg(doctest)]
+/// ```compile_fail
+/// use baryx_2d::body::BodyData2d;
+/// ```
+///
+/// ```compile_fail
+/// use baryx_2d::body::ShapeRecord2d;
+/// ```
+///
+/// ```compile_fail
+/// use baryx_2d::joint::JointRecord2d;
+/// ```
+///
+/// ```compile_fail
+/// use baryx_2d::contact::ContactRecord2d;
+/// ```
+///
+/// ```compile_fail
+/// use baryx_2d::contact::ContactKey2d;
+/// ```
+///
+/// ```compile_fail
+/// use baryx_2d::body::BodyState2d;
+/// ```
+mod private_records {}

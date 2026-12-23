@@ -14,7 +14,7 @@ impl World2d {
         Ok(h.finalize())
     }
 
-    fn hash_state(
+    pub(super) fn hash_state(
         &self,
         h: &mut CanonicalHasher,
         mode: DigestMode,
@@ -167,6 +167,42 @@ impl World2dF64 {
         self.inner
             .hash_state(&mut h, mode, Some(&self.world_positions))?;
         Ok(h.finalize())
+    }
+}
+
+/// StepEvents has already been sorted by the canonical key of each stream.
+pub(super) fn hash_events(h: &mut CanonicalHasher, events: &StepEvents) {
+    h.push_u64(events.contacts.len() as u64);
+    for e in &events.contacts {
+        h.push_u64(e.shape_a.raw());
+        h.push_u64(e.shape_b.raw());
+        h.push_u64(e.body_a.raw());
+        h.push_u64(e.body_b.raw());
+        match e.kind {
+            ContactEventKind::Begin => h.push_u32(0),
+            ContactEventKind::Hit {
+                normal_impulse,
+                approach_speed,
+            } => {
+                h.push_u32(1);
+                let _ = h.push_f32(normal_impulse);
+                let _ = h.push_f32(approach_speed);
+            }
+            ContactEventKind::End => h.push_u32(2),
+        }
+    }
+    h.push_u64(events.sensors.len() as u64);
+    for e in &events.sensors {
+        h.push_u64(e.sensor_shape.raw());
+        h.push_u64(e.visitor_shape.raw());
+        h.push_u64(e.sensor_body.raw());
+        h.push_u64(e.visitor_body.raw());
+        h.push_u32(u32::from(e.entered));
+    }
+    h.push_u64(events.quarantined.len() as u64);
+    for e in &events.quarantined {
+        h.push_u64(e.body_id.raw());
+        h.push_u32(e.reason as u32);
     }
 }
 
