@@ -1,0 +1,701 @@
+use alloc::{vec, vec::Vec};
+
+use baryx_3d::{BodyId, CollisionFilter, Cylinder3d, Shape3d, Sphere3d, Vec3};
+use baryx_foundation::{
+    hash::CanonicalHasher,
+    math::{abs_f32, sin_cos},
+};
+
+use crate::{Result, finite, require};
+
+pub(crate) const MAX_WHEELS: usize = 32;
+
+/// Geometry swept down the suspension axis of a wheel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WheelProbeMode {
+    /// A centerline ray, with the wheel radius subtracted from the hit distance.
+    #[default]
+    Raycast,
+    /// A sphere of the wheel's radius, suitable for rounded curb contact.
+    SphereCast,
+    /// A cylinder aligned to the steered axle, with caps at half the tire width.
+    CylinderCast,
+}
+
+/// Spring rates expressed directly or as a natural frequency of the sprung corner.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SpringSettings {
+    /// Explicit spring and separate compression/rebound damper rates.
+    Rates {
+        /// Spring stiffness in N/m.
+        stiffness: f32,
+        /// Compression damping in N·s/m.
+        bump_damping: f32,
+        /// Extension damping in N·s/m.
+        rebound_damping: f32,
+    },
+    /// Frequency and damping ratio using a prescribed corner mass.
+    Frequency {
+        /// Undamped natural frequency in Hz.
+        frequency_hz: f32,
+        /// Ratio to critical damping.
+        damping_ratio: f32,
+        /// Sprung corner mass in kg.
+        sprung_mass: f32,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SpringRates {
+    pub stiffness: f32,
+    pub bump: f32,
+    pub rebound: f32,
+}
+
+impl SpringSettings {
+    pub(crate) fn rates(self) -> Result<SpringRates> {
+        let rates = match self {
+            Self::Rates {
+                stiffness,
+                bump_damping,
+                rebound_damping,
+            } => SpringRates {
+                stiffness,
+                bump: bump_damping,
+                rebound: rebound_damping,
+            },
+            Self::Frequency {
+                frequency_hz,
+                damping_ratio,
+                sprung_mass,
+            } => {
+                positive(&[frequency_hz, damping_ratio, sprung_mass])?;
+                let omega = core::f32::consts::TAU * frequency_hz;
+                let damper = 2.0 * damping_ratio * omega * sprung_mass;
+                SpringRates {
+                    stiffness: sprung_mass * omega * omega,
+                    bump: damper,
+                    rebound: damper,
+                }
+            }
+        };
+        positive(&[rates.stiffness, rates.bump, rates.rebound])?;
+        Ok(rates)
+    }
+}
+
+/// Spring, damper and travel measured from the wheel hardpoint to the wheel center.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SuspensionSettings {
+    /// Spring and damper rates.
+    pub spring: SpringSettings,
+    /// Length in metres at which the spring contributes only preload.
+    pub rest_length: f32,
+    /// Length in metres where the progressive load from the bump stop begins.
+    pub min_length: f32,
+    /// Full droop length in metres and the end of the probe.
+    pub max_length: f32,
+    /// Spring load in newtons at rest length.
+    pub preload: f32,
+    /// Extra spring compliance in m/N below minimum length. Must be positive.
+    pub bump_stop_compliance: f32,
+}
+
+impl Default for SuspensionSettings {
+    fn default() -> Self {
+        Self {
+            spring: SpringSettings::Rates {
+                stiffness: 32_000.0,
+                bump_damping: 3_400.0,
+                rebound_damping: 4_200.0,
+            },
+            rest_length: 0.4,
+            min_length: 0.12,
+            max_length: 0.55,
+            preload: 0.0,
+            bump_stop_compliance: 1.0 / 140_000.0,
+        }
+    }
+}
+
+/// Isotropic friction budget with independent longitudinal and lateral brush curves.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TireSettings {
+    /// Total tire/surface coefficient of friction. Zero gives a frictionless tire.
+    pub friction: f32,
+    /// Initial normalized force gradient per unit longitudinal slip ratio.
+    pub longitudinal_stiffness: f32,
+    /// Initial normalized force gradient per radian of lateral slip angle.
+    pub lateral_stiffness: f32,
+    /// Speed in m/s below which the solver uses static grip. The transition to
+    /// the rolling brush model ends at twice this speed.
+    pub static_speed: f32,
+}
+
+impl Default for TireSettings {
+    fn default() -> Self {
+        Self {
+            friction: 1.0,
+            longitudinal_stiffness: 12.0,
+            lateral_stiffness: 9.0,
+            static_speed: 0.5,
+        }
+    }
+}
+
+/// Geometry and controls for one virtual wheel in chassis space.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WheelDesc3d {
+    /// Mounting hardpoint in chassis-local metres.
+    pub mount: Vec3,
+    /// Wheel radius in metres.
+    pub radius: f32,
+    /// Full wheel width in metres.
+    pub width: f32,
+    /// Spin inertia in kg·m².
+    pub inertia: f32,
+    /// Contact probe geometry.
+    pub probe: WheelProbeMode,
+    /// Suspension and damper settings.
+    pub suspension: SuspensionSettings,
+    /// Tire grip settings.
+    pub tire: TireSettings,
+    /// Whether this wheel receives steering input.
+    pub steer: bool,
+    /// Whether this wheel is assigned to a differential.
+    pub driven: bool,
+    /// Maximum service brake torque in N·m.
+    pub brake_torque: f32,
+    /// Maximum handbrake torque in N·m. Zero disables this brake on the wheel.
+    pub handbrake_torque: f32,
+}
+
+impl WheelDesc3d {
+    /// Creates a default undriven, unsteered wheel descriptor at a hardpoint.
+    pub fn new(mount: Vec3) -> Self {
+        Self {
+            mount,
+            radius: 0.35,
+            width: 0.22,
+            inertia: 1.2,
+            probe: WheelProbeMode::Raycast,
+            suspension: SuspensionSettings::default(),
+            tire: TireSettings::default(),
+            steer: false,
+            driven: false,
+            brake_torque: 1_800.0,
+            handbrake_torque: 0.0,
+        }
+    }
+
+    pub(crate) fn shape(self) -> Result<Option<Shape3d>> {
+        match self.probe {
+            WheelProbeMode::Raycast => Ok(None),
+            WheelProbeMode::SphereCast => {
+                Ok(Some(Shape3d::Sphere(Sphere3d::try_new(self.radius)?)))
+            }
+            WheelProbeMode::CylinderCast => Ok(Some(Shape3d::Cylinder(Cylinder3d::try_new(
+                self.width * 0.5,
+                self.radius,
+            )?))),
+        }
+    }
+
+    fn validate(self) -> Result {
+        let s = self.suspension;
+        let t = self.tire;
+        finite(self.mount.length_squared().is_finite())?;
+        positive(&[
+            self.radius,
+            self.width,
+            self.inertia,
+            s.rest_length,
+            s.max_length,
+            s.bump_stop_compliance,
+            t.longitudinal_stiffness,
+            t.lateral_stiffness,
+            t.static_speed,
+        ])?;
+        nonnegative(&[
+            s.min_length,
+            s.preload,
+            t.friction,
+            self.brake_torque,
+            self.handbrake_torque,
+        ])?;
+        require(
+            s.min_length < s.max_length && (s.min_length..=s.max_length).contains(&s.rest_length),
+        )?;
+        let rates = s.spring.rates()?;
+        finite(
+            (self.radius + s.max_length).is_finite()
+                && (self.radius * self.radius / self.inertia).is_finite()
+                && (rates.stiffness + 1.0 / s.bump_stop_compliance).is_finite()
+                && (2.0 * t.static_speed).is_finite()
+                && (self.brake_torque + self.handbrake_torque).is_finite(),
+        )?;
+        self.shape()?;
+        Ok(())
+    }
+}
+
+/// An anti-roll spring between two wheels on the same axle.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AntiRollBarDesc {
+    /// Index of the left wheel in the vehicle descriptor.
+    pub left: usize,
+    /// Index of the right wheel in the vehicle descriptor.
+    pub right: usize,
+    /// Load transferred per metre of compression difference, in N/m.
+    pub stiffness: f32,
+}
+
+/// Torque coupling between the two wheels on a differential.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum DifferentialKind {
+    /// Split drive torque equally and allow independent wheel speeds.
+    #[default]
+    Open,
+    /// Bias drive torque toward the slower wheel as their speeds diverge.
+    LimitedSlip {
+        /// Maximum ratio of torque sent to the slower wheel versus the faster wheel.
+        max_bias_ratio: f32,
+    },
+    /// Couple the wheel angular velocities with an internal angular impulse.
+    Locked,
+}
+
+/// Driven axle and its share of the incoming transmission torque.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DifferentialDesc {
+    /// Index of the left driven wheel.
+    pub left: usize,
+    /// Index of the right driven wheel.
+    pub right: usize,
+    /// Torque coupling mode.
+    pub kind: DifferentialKind,
+    /// Positive torque weight relative to the other differentials.
+    pub torque_share: f32,
+}
+
+/// A point on the linearly interpolated engine torque curve.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TorquePoint {
+    /// Engine speed in revolutions per minute.
+    pub rpm: f32,
+    /// Full-throttle engine torque in N·m.
+    pub torque: f32,
+}
+
+/// Virtual engine coupled to the input shaft through the transmission.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EngineSettings {
+    /// Idle speed in RPM.
+    pub idle_rpm: f32,
+    /// Speed at which the engine stops providing torque, in RPM.
+    pub redline_rpm: f32,
+    /// Strictly ascending torque samples from idle through redline, inclusive.
+    pub torque_curve: Vec<TorquePoint>,
+}
+
+impl Default for EngineSettings {
+    fn default() -> Self {
+        Self {
+            idle_rpm: 850.0,
+            redline_rpm: 6500.0,
+            torque_curve: vec![
+                TorquePoint {
+                    rpm: 850.0,
+                    torque: 180.0,
+                },
+                TorquePoint {
+                    rpm: 3200.0,
+                    torque: 330.0,
+                },
+                TorquePoint {
+                    rpm: 5300.0,
+                    torque: 270.0,
+                },
+                TorquePoint {
+                    rpm: 6500.0,
+                    torque: 0.0,
+                },
+            ],
+        }
+    }
+}
+
+/// Signed transmission selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gear {
+    /// Reverse drive.
+    Reverse,
+    /// Disconnect the engine from the driven wheels.
+    Neutral,
+    /// Forward gear number starting at one.
+    Forward(u8),
+}
+
+/// How a forward gear is selected.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TransmissionMode {
+    /// Shift forward gears using RPM thresholds and a shift interval.
+    #[default]
+    Automatic,
+    /// Hold the selected gear until explicitly changed by the driver.
+    Manual,
+}
+
+/// Forward and reverse drive ratios and automatic shifting thresholds.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TransmissionSettings {
+    /// Automatic or driver-controlled forward gears.
+    pub mode: TransmissionMode,
+    /// Finite positive ratios in descending order, starting in first gear.
+    pub forward_ratios: Vec<f32>,
+    /// Magnitude of the reverse ratio.
+    pub reverse_ratio: f32,
+    /// Multiplier applied to every engaged gear ratio.
+    pub final_drive: f32,
+    /// Upshift threshold in RPM.
+    pub upshift_rpm: f32,
+    /// Downshift threshold in RPM.
+    pub downshift_rpm: f32,
+    /// Minimum interval between automatic shifts, in seconds.
+    pub shift_interval: f32,
+}
+
+impl Default for TransmissionSettings {
+    fn default() -> Self {
+        Self {
+            mode: TransmissionMode::Automatic,
+            forward_ratios: vec![3.2, 2.05, 1.4, 1.05, 0.8],
+            reverse_ratio: 3.0,
+            final_drive: 3.4,
+            upshift_rpm: 5600.0,
+            downshift_rpm: 2200.0,
+            shift_interval: 0.25,
+        }
+    }
+}
+
+/// Angles applied to wheels with their steering flag set.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SteeringSettings {
+    /// All steerable wheels receive the same angle.
+    Direct {
+        /// Maximum absolute steering angle in radians.
+        max_angle: f32,
+    },
+    /// Correct individual angles using each wheel's lateral hardpoint offset.
+    Ackermann {
+        /// Maximum centerline steering angle in radians.
+        max_angle: f32,
+        /// Distance between the steerable and fixed axles in metres.
+        wheelbase: f32,
+    },
+}
+
+impl Default for SteeringSettings {
+    fn default() -> Self {
+        Self::Direct { max_angle: 0.55 }
+    }
+}
+
+/// Inputs for one fixed vehicle tick.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct VehicleInput {
+    /// Throttle pedal in [0, 1].
+    pub throttle: f32,
+    /// Service brake pedal in [0, 1].
+    pub brake: f32,
+    /// Parking or handbrake lever in [0, 1].
+    pub handbrake: f32,
+    /// Steering in [-1, 1]. Positive turns toward chassis +X.
+    pub steer: f32,
+    /// Optional gear selection. In automatic mode, forward selection accepts
+    /// first gear as the drive range and retains the current automatic gear
+    /// when that range is already engaged.
+    pub gear: Option<Gear>,
+}
+
+impl VehicleInput {
+    pub(crate) fn validate(self, transmission: &TransmissionSettings) -> Result {
+        finite(
+            [self.throttle, self.brake, self.handbrake, self.steer]
+                .into_iter()
+                .all(f32::is_finite),
+        )?;
+        require(
+            [self.throttle, self.brake, self.handbrake]
+                .into_iter()
+                .all(|x| (0.0..=1.0).contains(&x))
+                && (-1.0..=1.0).contains(&self.steer),
+        )?;
+        if let Some(Gear::Forward(number)) = self.gear {
+            require(
+                (1..=transmission.forward_ratios.len()).contains(&usize::from(number))
+                    && (transmission.mode == TransmissionMode::Manual || number == 1),
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// Configuration for one chassis. Descriptor order is the contact solve order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VehicleDesc3d {
+    /// Between one and 32 wheels, in stable telemetry and axle index order.
+    pub wheels: Vec<WheelDesc3d>,
+    /// Anti-roll springs. Each wheel may be on at most one bar.
+    pub anti_roll_bars: Vec<AntiRollBarDesc>,
+    /// Driven axles. Each driven wheel must appear exactly once.
+    pub differentials: Vec<DifferentialDesc>,
+    /// Engine curve and RPM limits.
+    pub engine: EngineSettings,
+    /// Gear ratios and shift settings.
+    pub transmission: TransmissionSettings,
+    /// Steering geometry.
+    pub steering: SteeringSettings,
+    /// Collision layers for the wheel probes. Sensors and the chassis are always excluded.
+    pub probe_filter: CollisionFilter,
+    /// Chassis gravity scale used by the predictive grip solve. Match the
+    /// chassis body descriptor's gravity scale. Defaults to one.
+    pub gravity_scale: f32,
+}
+
+impl VehicleDesc3d {
+    /// Builds a descriptor with default engine, gears and steering. Registering
+    /// a controller validates the descriptor before installing it in a world.
+    pub fn new(wheels: Vec<WheelDesc3d>) -> Self {
+        Self {
+            wheels,
+            anti_roll_bars: Vec::new(),
+            differentials: Vec::new(),
+            engine: EngineSettings::default(),
+            transmission: TransmissionSettings::default(),
+            steering: SteeringSettings::default(),
+            probe_filter: CollisionFilter::ALL,
+            gravity_scale: 1.0,
+        }
+    }
+
+    /// Validates numerical settings and verifies that each axle refers to an
+    /// existing, distinct pair of wheels with compatible flags.
+    pub fn validate(&self) -> Result {
+        require((1..=MAX_WHEELS).contains(&self.wheels.len()))?;
+        finite(self.gravity_scale.is_finite())?;
+        for wheel in &self.wheels {
+            wheel.validate()?;
+        }
+
+        let (angle, wheelbase) = match self.steering {
+            SteeringSettings::Direct { max_angle } => (max_angle, None),
+            SteeringSettings::Ackermann {
+                max_angle,
+                wheelbase,
+            } => (max_angle, Some(wheelbase)),
+        };
+        positive(&[angle])?;
+        require(angle < core::f32::consts::FRAC_PI_2)?;
+        if let Some(wheelbase) = wheelbase {
+            positive(&[wheelbase])?;
+            let (sin, cos) = sin_cos(angle);
+            for wheel in self.wheels.iter().filter(|wheel| wheel.steer) {
+                require(wheelbase * cos > abs_f32(wheel.mount.x) * sin)?;
+            }
+        }
+
+        let mut used = 0;
+        for bar in &self.anti_roll_bars {
+            axle(&mut used, bar.left, bar.right, self.wheels.len())?;
+            positive(&[bar.stiffness])?;
+        }
+        let mut used = 0;
+        let mut total_share = 0.0;
+        for diff in &self.differentials {
+            axle(&mut used, diff.left, diff.right, self.wheels.len())?;
+            positive(&[diff.torque_share])?;
+            total_share += diff.torque_share;
+            match diff.kind {
+                DifferentialKind::LimitedSlip { max_bias_ratio } => {
+                    finite(max_bias_ratio.is_finite())?;
+                    require(max_bias_ratio >= 1.0)?;
+                }
+                DifferentialKind::Locked => {
+                    let left = self.wheels[diff.left];
+                    let right = self.wheels[diff.right];
+                    finite(
+                        (left.inertia + right.inertia).is_finite()
+                            && ((left.brake_torque + left.handbrake_torque)
+                                + (right.brake_torque + right.handbrake_torque))
+                                .is_finite(),
+                    )?;
+                }
+                DifferentialKind::Open => {}
+            }
+        }
+        finite(total_share.is_finite())?;
+        for (index, wheel) in self.wheels.iter().enumerate() {
+            require(wheel.driven == (used & (1 << index) != 0))?;
+        }
+        self.validate_drivetrain()
+    }
+
+    fn validate_drivetrain(&self) -> Result {
+        let e = &self.engine;
+        let t = &self.transmission;
+        positive(&[e.idle_rpm, e.redline_rpm])?;
+        require(e.idle_rpm < e.redline_rpm && e.torque_curve.len() >= 2)?;
+        for point in &e.torque_curve {
+            positive(&[point.rpm])?;
+            nonnegative(&[point.torque])?;
+        }
+        require(
+            e.torque_curve.first().is_some_and(|p| p.rpm == e.idle_rpm)
+                && e.torque_curve
+                    .last()
+                    .is_some_and(|p| p.rpm == e.redline_rpm)
+                && e.torque_curve.windows(2).all(|p| p[0].rpm < p[1].rpm),
+        )?;
+        positive(&[
+            t.final_drive,
+            t.reverse_ratio,
+            t.upshift_rpm,
+            t.downshift_rpm,
+        ])?;
+        nonnegative(&[t.shift_interval])?;
+        positive(&t.forward_ratios)?;
+        require(
+            (1..=usize::from(u8::MAX)).contains(&t.forward_ratios.len())
+                && t.forward_ratios.windows(2).all(|pair| pair[0] > pair[1])
+                && e.idle_rpm <= t.downshift_rpm
+                && t.downshift_rpm < t.upshift_rpm
+                && t.upshift_rpm <= e.redline_rpm,
+        )?;
+        for ratio in t.forward_ratios.iter().copied().chain([t.reverse_ratio]) {
+            positive(&[ratio * t.final_drive])?;
+            finite(
+                e.torque_curve
+                    .iter()
+                    .all(|point| (point.torque * (ratio * t.final_drive)).is_finite()),
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn fingerprint(&self, chassis: BodyId) -> Result<[u8; 32]> {
+        let mut h = CanonicalHasher::new("baryx.vehicle.config.v1");
+        h.push_u64(chassis.raw());
+        h.push_u32(self.probe_filter.memberships);
+        h.push_u32(self.probe_filter.filters);
+        h.push_f32(self.gravity_scale)?;
+        h.push_u32(self.wheels.len() as u32);
+        for w in &self.wheels {
+            let s = w.suspension;
+            let r = s.spring.rates()?;
+            let t = w.tire;
+            h.push_vec3(w.mount)?;
+            h.push_u32(w.probe as u32);
+            h.push_u32(u32::from(w.steer));
+            h.push_u32(u32::from(w.driven));
+            for value in [
+                w.radius,
+                w.width,
+                w.inertia,
+                w.brake_torque,
+                w.handbrake_torque,
+                s.rest_length,
+                s.min_length,
+                s.max_length,
+                s.preload,
+                s.bump_stop_compliance,
+                r.stiffness,
+                r.bump,
+                r.rebound,
+                t.friction,
+                t.longitudinal_stiffness,
+                t.lateral_stiffness,
+                t.static_speed,
+            ] {
+                h.push_f32(value)?;
+            }
+        }
+        h.push_u32(self.anti_roll_bars.len() as u32);
+        for bar in &self.anti_roll_bars {
+            h.push_u32(bar.left as u32);
+            h.push_u32(bar.right as u32);
+            h.push_f32(bar.stiffness)?;
+        }
+        h.push_u32(self.differentials.len() as u32);
+        for diff in &self.differentials {
+            h.push_u32(diff.left as u32);
+            h.push_u32(diff.right as u32);
+            h.push_f32(diff.torque_share)?;
+            match diff.kind {
+                DifferentialKind::Open => h.push_u32(0),
+                DifferentialKind::LimitedSlip { max_bias_ratio } => {
+                    h.push_u32(1);
+                    h.push_f32(max_bias_ratio)?;
+                }
+                DifferentialKind::Locked => h.push_u32(2),
+            }
+        }
+        match self.steering {
+            SteeringSettings::Direct { max_angle } => {
+                h.push_u32(0);
+                h.push_f32(max_angle)?;
+            }
+            SteeringSettings::Ackermann {
+                max_angle,
+                wheelbase,
+            } => {
+                h.push_u32(1);
+                h.push_f32(max_angle)?;
+                h.push_f32(wheelbase)?;
+            }
+        }
+        h.push_f32(self.engine.idle_rpm)?;
+        h.push_f32(self.engine.redline_rpm)?;
+        h.push_u64(self.engine.torque_curve.len() as u64);
+        for point in &self.engine.torque_curve {
+            h.push_f32(point.rpm)?;
+            h.push_f32(point.torque)?;
+        }
+        let t = &self.transmission;
+        h.push_u32(t.mode as u32);
+        h.push_u32(t.forward_ratios.len() as u32);
+        for ratio in t.forward_ratios.iter().copied().chain([
+            t.reverse_ratio,
+            t.final_drive,
+            t.upshift_rpm,
+            t.downshift_rpm,
+            t.shift_interval,
+        ]) {
+            h.push_f32(ratio)?;
+        }
+        Ok(h.finalize())
+    }
+}
+
+fn positive(values: &[f32]) -> Result {
+    finite(values.iter().copied().all(f32::is_finite))?;
+    require(
+        values
+            .iter()
+            .all(|&v| v >= baryx_foundation::math::SUBNORMAL_FLUSH_THRESHOLD),
+    )
+}
+
+fn nonnegative(values: &[f32]) -> Result {
+    finite(values.iter().copied().all(f32::is_finite))?;
+    require(values.iter().all(|&v| v >= 0.0))
+}
+
+fn axle(mask: &mut u32, left: usize, right: usize, count: usize) -> Result {
+    require(left < count && right < count && left != right)?;
+    let pair = (1 << left) | (1 << right);
+    require(*mask & pair == 0)?;
+    *mask |= pair;
+    Ok(())
+}

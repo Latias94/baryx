@@ -1,0 +1,175 @@
+use super::*;
+
+fn input(tick: u64) -> VehicleInput {
+    VehicleInput {
+        throttle: if tick < 108 { 0.8 } else { 0.3 },
+        steer: if tick < 60 {
+            0.0
+        } else if tick < 122 {
+            0.29
+        } else {
+            -0.17
+        },
+        brake: if tick < 140 { 0.0 } else { 0.7 },
+        ..Default::default()
+    }
+}
+
+fn digest<P: WorldPos3>(w: &World3dCore<P>) -> [u8; 32] {
+    w.state_digest(DigestMode::ExactInternal).unwrap()
+}
+
+#[test]
+fn ggpo_mid_turn_replay_restores_every_stamp_and_telemetry_bit() {
+    let mut w = world();
+    floor(&mut w);
+    w.reserve_rollback_capacity(12, 12, 32, 12).unwrap();
+    let mut desc = settings(WheelProbeMode::CylinderCast);
+    desc.differentials[0].kind = DifferentialKind::Locked;
+    desc.anti_roll_bars.push(AntiRollBarDesc {
+        left: 0,
+        right: 1,
+        stiffness: 12_000.0,
+    });
+    let mut car = car(&mut w, BodyDesc3d::dynamic_at(Vec3::Y * RIDE), desc);
+    let mut ring = RollbackRing::<World3dSnapshot>::with_capacity(12);
+    let rewind = 84;
+    let mut trace = Vec::new();
+    for tick in 0..160 {
+        if tick <= rewind {
+            w.capture_snapshot(ring.capture_slot_for_step(tick));
+        }
+        if tick >= rewind {
+            let wheels = std::array::from_fn::<_, 4, _>(|i| car.wheel_state(i).unwrap());
+            trace.push((digest(&w), wheels, car.drivetrain_state().unwrap()));
+        }
+        car.step(&mut w, DT, input(tick)).unwrap();
+    }
+    let end = digest(&w);
+    assert!(position(&w, &car).x > 0.5);
+    w.restore_snapshot(ring.find_step(rewind).unwrap()).unwrap();
+    for (tick, (stamp, wheels, drivetrain)) in (rewind..160).zip(trace) {
+        assert_eq!(digest(&w), stamp, "tick {tick}");
+        assert_eq!(
+            std::array::from_fn::<_, 4, _>(|i| car.wheel_state(i).unwrap()),
+            wheels
+        );
+        assert_eq!(car.drivetrain_state().unwrap(), drivetrain);
+        car.step(&mut w, DT, input(tick)).unwrap();
+    }
+    assert_eq!(digest(&w), end);
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn probe_and_vehicle_digests_agree_across_backends_and_workers() {
+    let run = |mode, workers| {
+        let cfg = SolverConfig {
+            simd_mode: mode,
+            ..Default::default()
+        };
+        let mut w = World3d::try_with_config(-Vec3::Y * G, cfg).unwrap();
+        terrain(&mut w, Vec3::new(-7.0, 0.0, -10.0), 42, |row| {
+            if row == 16 { 0.04 } else { 0.0 }
+        });
+        let mut car = car(
+            &mut w,
+            BodyDesc3d::dynamic_at(Vec3::Y * RIDE),
+            settings(WheelProbeMode::SphereCast),
+        );
+        let scheduler = ScopedThreadScheduler::new(workers);
+        (0..125)
+            .map(|tick| {
+                car.step_with_scheduler(&mut w, DT, input(tick), &scheduler)
+                    .unwrap();
+                digest(&w)
+            })
+            .collect::<Vec<_>>()
+    };
+    let scalar = run(SimdMode::Scalar4, 1);
+    assert_eq!(run(SimdMode::Wide4, 4), scalar);
+    #[cfg(target_arch = "x86_64")]
+    assert_eq!(run(SimdMode::Avx2, 16), scalar);
+}
+
+#[cfg(feature = "f64-world")]
+#[test]
+fn f64_vehicle_preserves_local_travel_and_replays_at_fifty_kilometres() {
+    let origin = DVec3::new(50_000.123_456, 50_000.234_567, -50_000.345_678);
+    for mode in MODES {
+        let mut w = World3dF64::try_with_config(-Vec3::Y * G, SolverConfig::default()).unwrap();
+        let floor = box_body(
+            &mut w,
+            BodyDesc3d::static_at(origin.offset(-Vec3::Y * 0.5)),
+            Vec3::new(50.0, 0.5, 50.0),
+            0.0,
+        );
+        let mut car = car(
+            &mut w,
+            BodyDesc3d::dynamic_at(origin.offset(Vec3::Y * RIDE)),
+            settings(mode),
+        );
+        for _ in 0..90 {
+            car.step(&mut w, DT, VehicleInput::default()).unwrap();
+        }
+        let wheel = car.wheel_state(0).unwrap();
+        assert_eq!(wheel.contact_body, Some(floor));
+        assert!(
+            (wheel.contact_point.y - origin.y).abs() < 3.0e-7,
+            "{mode:?}: {wheel:?}"
+        );
+        near(wheel.compression, MASS * G / (4.0 * STIFFNESS), 2.0e-5);
+        near(
+            wheel.world_wheel_transform.p.sub_to_f32(origin).y,
+            0.35,
+            3.0e-5,
+        );
+
+        let mut snap = World3dF64Snapshot::default();
+        w.capture_snapshot(&mut snap);
+        let run = |w: &mut World3dF64, car: &mut VehicleController3d<DVec3>| {
+            for tick in 0..100 {
+                car.step(w, DT, input(tick)).unwrap();
+            }
+            (digest(w), car.wheel_state(0).unwrap())
+        };
+        let first = run(&mut w, &mut car);
+        w.restore_snapshot(&snap).unwrap();
+        assert_eq!(car.wheel_state(0).unwrap(), wheel);
+        assert_eq!(run(&mut w, &mut car), first);
+    }
+}
+
+#[test]
+fn origin_rebase_moves_only_world_space_fields_and_is_rollback_state() {
+    let mut w = world();
+    floor(&mut w);
+    let mut car = car(
+        &mut w,
+        BodyDesc3d::dynamic_at(Vec3::Y * RIDE + Vec3::Z * 10.0),
+        settings(WheelProbeMode::Raycast),
+    );
+    car.step(&mut w, DT, VehicleInput::default()).unwrap();
+    let mut snap = World3dSnapshot::default();
+    w.capture_snapshot(&mut snap);
+    let before = digest(&w);
+    let wheel = car.wheel_state(0).unwrap();
+    let delta = Vec3::new(3.25, -0.5, 8.0);
+    car.shift_origin(delta).unwrap();
+    let shifted = car.wheel_state(0).unwrap();
+    assert_eq!(shifted.contact_point, wheel.contact_point - delta);
+    assert_eq!(
+        shifted.world_wheel_transform.p,
+        wheel.world_wheel_transform.p - delta
+    );
+    assert_eq!(
+        shifted.world_wheel_transform.q,
+        wheel.world_wheel_transform.q
+    );
+    assert_eq!(shifted.contact_body, wheel.contact_body);
+    assert_eq!(shifted.compression, wheel.compression);
+    assert_ne!(digest(&w), before);
+    w.restore_snapshot(&snap).unwrap();
+    assert_eq!(car.wheel_state(0).unwrap(), wheel);
+    assert_eq!(digest(&w), before);
+}
