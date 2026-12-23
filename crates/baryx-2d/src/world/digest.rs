@@ -1,0 +1,395 @@
+//! Canonical rollback encoding. Excludes derived query caches, scratch and execution identities.
+
+use super::*;
+use baryx_foundation::math::DVec2;
+
+impl World2d {
+    /// Hashes public kinematics or the full simulation state for deterministic replay.
+    pub fn canonical_digest(&self, mode: DigestMode) -> Result<[u8; 32], PhysicsError> {
+        let mut h = CanonicalHasher::new(match mode {
+            DigestMode::Semantic => "baryx.world2d.v1",
+            DigestMode::ExactInternal => "baryx.world2d.exact.v2",
+        });
+        self.hash_state(&mut h, mode, None)?;
+        Ok(h.finalize())
+    }
+
+    fn hash_state(
+        &self,
+        h: &mut CanonicalHasher,
+        mode: DigestMode,
+        positions: Option<&[DVec2]>,
+    ) -> Result<(), PhysicsError> {
+        let exact = mode == DigestMode::ExactInternal;
+        h.push_u64(self.step_index);
+        h.push_vec2(self.gravity)?;
+        if exact {
+            hash_config(h, &self.config)?;
+            for pool in [&self.body_ids, &self.shape_ids, &self.joint_ids] {
+                // Nonzero even generations are the free list in ascending reuse order.
+                // Zero is retired. Heap layout and process-local version are irrelevant.
+                h.push_u32(pool.live_count() as u32);
+                h.push_u32(pool.high_water_mark() as u32);
+                for &generation in pool.generations() {
+                    h.push_u32(generation);
+                }
+            }
+        }
+        for (idx, b) in self.bodies.iter().enumerate() {
+            let Some(slot) = self.body_slots.get(idx) else {
+                continue;
+            };
+            if !slot.is_alive() || (!exact && b.quarantined) {
+                continue;
+            }
+            h.push_u32(idx as u32);
+            h.push_u32(slot.body_type() as u32);
+            h.push_u32(u32::from(b.awake));
+            if let Some(world) = positions {
+                h.push_dvec2(world[idx])?;
+            }
+            if exact || positions.is_none() {
+                h.push_vec2(b.transform.p)?;
+            }
+            h.push_rot2(b.transform.q)?;
+            h.push_vec2(b.lin_vel)?;
+            h.push_f32(b.ang_vel)?;
+            if exact {
+                h.push_u32(slot.flags());
+                h.push_u32(slot.shape_count);
+                h.push_u32(slot.set_index);
+                h.push_u32(slot.local_index);
+                h.push_u32(u32::from(slot.locked_axes().0));
+                h.push_u64(self.body_user_data.get(idx).copied().unwrap_or_default());
+                h.push_vec2(b.prev_transform.p)?;
+                h.push_rot2(b.prev_transform.q)?;
+                h.push_vec2(b.local_center)?;
+                h.push_vec2(b.world_center)?;
+                h.push_vec2(b.force)?;
+                h.push_f32(b.torque)?;
+                h.push_f32(b.mass)?;
+                h.push_f32(b.inv_mass)?;
+                h.push_f32(b.inertia)?;
+                h.push_f32(b.inv_inertia)?;
+                h.push_f32(b.linear_damping)?;
+                h.push_f32(b.angular_damping)?;
+                h.push_f32(b.gravity_scale)?;
+                h.push_f32(b.sleep_time)?;
+                h.push_u32(b.island_root);
+                h.push_u32(u32::from(b.teleported));
+                h.push_u32(u32::from(b.quarantined));
+                h.push_u32(b.first_shape);
+                h.push_u32(b.non_colliding_joint_count);
+            }
+        }
+        if !exact {
+            return Ok(());
+        }
+        for (idx, s) in self.shapes.iter().enumerate().filter(|(_, s)| s.alive) {
+            h.push_u32(idx as u32);
+            h.push_u64(s.body_id.raw());
+            h.push_u32(s.next_body_shape);
+            hash_geometry(h, &s.shape)?;
+            h.push_vec2(s.local_transform.p)?;
+            h.push_rot2(s.local_transform.q)?;
+            h.push_f32(s.density)?;
+            h.push_f32(s.friction)?;
+            h.push_f32(s.restitution)?;
+            h.push_f32(s.rolling_resistance)?;
+            h.push_f32(s.tangent_speed)?;
+            h.push_u32(s.filter.memberships);
+            h.push_u32(s.filter.filters);
+            h.push_u32(u32::from(s.is_sensor));
+            h.push_u32(u32::from(s.enable_hit_events));
+            h.push_u64(s.user_data);
+        }
+        h.push_u64(self.contacts.len() as u64);
+        for c in &self.contacts {
+            hash_contact(h, c)?;
+        }
+        for (idx, j) in self.joints.iter().enumerate().filter(|(_, j)| j.alive) {
+            h.push_u32(idx as u32);
+            h.push_u64(j.desc.body_a.raw());
+            h.push_u64(j.desc.body_b.raw());
+            hash_joint_kind(h, j.desc.kind)?;
+            h.push_f32(j.desc.hertz)?;
+            h.push_f32(j.desc.damping_ratio)?;
+            h.push_u32(u32::from(j.desc.collide_connected));
+            h.push_u64(j.desc.user_data);
+            h.push_vec2(j.linear_impulse)?;
+            h.push_f32(j.angular_impulse)?;
+            h.push_f32(j.motor_impulse)?;
+            h.push_f32(j.limit_impulse)?;
+        }
+        h.push_u64(self.graph.body_color_masks().len() as u64);
+        for &mask in self.graph.body_color_masks() {
+            h.push_u32(mask);
+        }
+        h.push_u64(self.islands.islands().len() as u64);
+        for island in self.islands.islands() {
+            h.push_u32(island.root_body);
+            h.push_u32(island.body_count);
+            h.push_u32(u32::from(island.awake));
+            h.push_u32(island.min_sleep_time_bits);
+        }
+        // Only contact ends and sensor exits can be queued. Each stream implies its kind.
+        let pending = &self.pending_lifecycle_events;
+        h.push_u64(pending.contacts.len() as u64);
+        for e in &pending.contacts {
+            h.push_u64(e.shape_a.raw());
+            h.push_u64(e.shape_b.raw());
+            h.push_u64(e.body_a.raw());
+            h.push_u64(e.body_b.raw());
+        }
+        h.push_u64(pending.sensors.len() as u64);
+        for e in &pending.sensors {
+            h.push_u64(e.sensor_shape.raw());
+            h.push_u64(e.visitor_shape.raw());
+            h.push_u64(e.sensor_body.raw());
+            h.push_u64(e.visitor_body.raw());
+            h.push_u32(u32::from(e.entered));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "f64-world")]
+impl World2dF64 {
+    /// Hashes authoritative world positions. Exact replay also includes origin and local state.
+    pub fn canonical_digest(&self, mode: DigestMode) -> Result<[u8; 32], PhysicsError> {
+        let mut h = CanonicalHasher::new(match mode {
+            DigestMode::Semantic => "baryx.world2d.f64.v1",
+            DigestMode::ExactInternal => "baryx.world2d.f64.exact.v1",
+        });
+        if mode == DigestMode::ExactInternal {
+            h.push_dvec2(self.origin)?;
+        }
+        self.inner
+            .hash_state(&mut h, mode, Some(&self.world_positions))?;
+        Ok(h.finalize())
+    }
+}
+
+fn hash_config(h: &mut CanonicalHasher, c: &SolverConfig) -> Result<(), PhysicsError> {
+    // Exclude SIMD selection and diagnostic logging.
+    h.push_u32(c.substeps);
+    h.push_u32(c.extra_substeps);
+    h.push_u32(c.extra_solver_iterations);
+    h.push_f32(c.contact_hertz)?;
+    h.push_f32(c.contact_damping_ratio)?;
+    h.push_f32(c.static_hertz_multiplier)?;
+    h.push_f32(c.max_contact_push_speed)?;
+    h.push_f32(c.restitution_threshold)?;
+    h.push_f32(c.speculative_distance)?;
+    h.push_f32(c.linear_slop)?;
+    h.push_f32(c.sleep_linear_threshold)?;
+    h.push_f32(c.sleep_angular_threshold)?;
+    h.push_f32(c.sleep_time_threshold)?;
+    h.push_u64(c.min_parallel_color_constraints as u64);
+    h.push_u32(u32::from(c.enable_warm_starting));
+    h.push_u32(u32::from(c.enable_sleeping));
+    Ok(())
+}
+
+fn hash_contact(h: &mut CanonicalHasher, c: &ContactRecord2d) -> Result<(), PhysicsError> {
+    h.push_u32(c.key.shape_a);
+    h.push_u32(c.key.shape_b);
+    h.push_u64(c.shape_a.raw());
+    h.push_u64(c.shape_b.raw());
+    h.push_u64(c.body_a.raw());
+    h.push_u64(c.body_b.raw());
+    h.push_u32(c.latch_state);
+    h.push_u32(u32::from(c.touching));
+    h.push_u32(u32::from(c.was_touching));
+    h.push_u32(u32::from(c.has_manifold));
+    h.push_u32(u32::from(c.is_sensor));
+    h.push_u32(u32::from(c.sensor_is_b));
+    h.push_u32(u32::from(c.enable_hit_events));
+    h.push_f32(c.friction)?;
+    h.push_f32(c.restitution)?;
+    h.push_f32(c.rolling_resistance)?;
+    h.push_f32(c.tangent_speed)?;
+    h.push_f32(c.max_approach_speed)?;
+    h.push_f32(c.total_normal_impulse)?;
+    h.push_vec2(c.manifold.normal)?;
+    h.push_u32(u32::from(c.manifold.point_count));
+    h.push_f32(c.manifold.rolling_impulse)?;
+    for pt in c.manifold.points() {
+        h.push_u32(u32::from(pt.feature_id.0));
+        h.push_vec2(pt.local_anchor_a)?;
+        h.push_vec2(pt.local_anchor_b)?;
+        h.push_vec2(pt.point)?;
+        h.push_f32(pt.separation)?;
+        h.push_f32(pt.normal_impulse)?;
+        h.push_f32(pt.tangent_impulse)?;
+    }
+    Ok(())
+}
+
+fn hash_geometry(h: &mut CanonicalHasher, shape: &Shape2d) -> Result<(), PhysicsError> {
+    match shape {
+        Shape2d::Circle(s) => {
+            h.push_u32(0);
+            h.push_vec2(s.center)?;
+            h.push_f32(s.radius)?;
+        }
+        Shape2d::Box(s) => {
+            h.push_u32(1);
+            h.push_vec2(s.half_extents)?;
+        }
+        Shape2d::Capsule(s) => {
+            h.push_u32(2);
+            h.push_vec2(s.a)?;
+            h.push_vec2(s.b)?;
+            h.push_f32(s.radius)?;
+        }
+        Shape2d::Segment(s) => {
+            h.push_u32(3);
+            h.push_vec2(s.a)?;
+            h.push_vec2(s.b)?;
+        }
+        Shape2d::ChainSegment(s) => {
+            h.push_u32(4);
+            h.push_vec2(s.ghost1)?;
+            h.push_vec2(s.a)?;
+            h.push_vec2(s.b)?;
+            h.push_vec2(s.ghost2)?;
+        }
+        Shape2d::Polygon(s) => {
+            h.push_u32(5);
+            h.push_f32(s.radius)?;
+            h.push_u32(u32::from(s.count));
+            for (&vertex, &normal) in s.vertices().iter().zip(s.normals()) {
+                h.push_vec2(vertex)?;
+                h.push_vec2(normal)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn hash_joint_kind(h: &mut CanonicalHasher, kind: JointKind2d) -> Result<(), PhysicsError> {
+    match kind {
+        JointKind2d::Revolute {
+            local_anchor_a,
+            local_anchor_b,
+            reference_angle,
+            enable_limit,
+            lower_angle,
+            upper_angle,
+            enable_motor,
+            motor_speed,
+            max_motor_torque,
+        } => {
+            h.push_u32(0);
+            h.push_vec2(local_anchor_a)?;
+            h.push_vec2(local_anchor_b)?;
+            h.push_f32(reference_angle)?;
+            h.push_u32(u32::from(enable_limit));
+            h.push_f32(lower_angle)?;
+            h.push_f32(upper_angle)?;
+            h.push_u32(u32::from(enable_motor));
+            h.push_f32(motor_speed)?;
+            h.push_f32(max_motor_torque)?;
+        }
+        JointKind2d::Distance {
+            local_anchor_a,
+            local_anchor_b,
+            length,
+            min_length,
+            max_length,
+        } => {
+            h.push_u32(1);
+            h.push_vec2(local_anchor_a)?;
+            h.push_vec2(local_anchor_b)?;
+            h.push_f32(length)?;
+            h.push_f32(min_length)?;
+            h.push_f32(max_length)?;
+        }
+        JointKind2d::Weld {
+            local_anchor_a,
+            local_anchor_b,
+            reference_angle,
+        } => {
+            h.push_u32(2);
+            h.push_vec2(local_anchor_a)?;
+            h.push_vec2(local_anchor_b)?;
+            h.push_f32(reference_angle)?;
+        }
+        JointKind2d::Prismatic {
+            local_anchor_a,
+            local_anchor_b,
+            local_axis_a,
+            reference_angle,
+            enable_limit,
+            lower_translation,
+            upper_translation,
+            enable_motor,
+            motor_speed,
+            max_motor_force,
+        } => {
+            h.push_u32(3);
+            h.push_vec2(local_anchor_a)?;
+            h.push_vec2(local_anchor_b)?;
+            h.push_vec2(local_axis_a)?;
+            h.push_f32(reference_angle)?;
+            h.push_u32(u32::from(enable_limit));
+            h.push_f32(lower_translation)?;
+            h.push_f32(upper_translation)?;
+            h.push_u32(u32::from(enable_motor));
+            h.push_f32(motor_speed)?;
+            h.push_f32(max_motor_force)?;
+        }
+        JointKind2d::Motor {
+            linear_offset,
+            angular_offset,
+            max_force,
+            max_torque,
+            correction_factor,
+        } => {
+            h.push_u32(4);
+            h.push_vec2(linear_offset)?;
+            h.push_f32(angular_offset)?;
+            h.push_f32(max_force)?;
+            h.push_f32(max_torque)?;
+            h.push_f32(correction_factor)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn pending_ends_affect_only_exact_replay() {
+    let mut world = World2d::new();
+    let semantic = world.canonical_digest(DigestMode::Semantic).unwrap();
+    let empty = world.canonical_digest(DigestMode::ExactInternal).unwrap();
+    let shape_a = ShapeId::from_raw(0, 1);
+    let shape_b = ShapeId::from_raw(1, 1);
+    let body_a = BodyId::from_raw(0, 1);
+    let body_b = BodyId::from_raw(1, 1);
+    world.pending_lifecycle_events.contacts.push(ContactEvent {
+        shape_a,
+        shape_b,
+        body_a,
+        body_b,
+        kind: ContactEventKind::End,
+    });
+    let contact = world.canonical_digest(DigestMode::ExactInternal).unwrap();
+    assert_ne!(contact, empty);
+    world.pending_lifecycle_events.sensors.push(SensorEvent {
+        sensor_shape: shape_a,
+        visitor_shape: shape_b,
+        sensor_body: body_a,
+        visitor_body: body_b,
+        entered: false,
+    });
+    assert_ne!(
+        world.canonical_digest(DigestMode::ExactInternal).unwrap(),
+        contact
+    );
+    assert_eq!(
+        world.canonical_digest(DigestMode::Semantic).unwrap(),
+        semantic
+    );
+}

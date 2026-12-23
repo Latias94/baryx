@@ -1,15 +1,20 @@
 //! End-to-end Milestone 1 · Wave 2 verification gates for `baryx-2d`:
 //! - 8-layer (36-box) pyramid stacking stability & atomic island sleep/wake
 //! - Bit-exact `Avx2 (W8) == Sse2 (W4) == Scalar4` BLAKE3 digest parity
-//! - Bit-exact `1 == 2 == 4 == 8` OS worker thread-count invariance
+//! - Bit-exact `1..=16` OS worker thread-count invariance
 //! - 60 Hz GGPO Two-Tier CoW rollback exactness
 //! - Analytical physics oracles, ghost-free chain sliding, events, raycasts, and `World2dF64`
 
 #![forbid(unsafe_code)]
 
+#[path = "physics_2d_gates/rollback.rs"]
+mod rollback;
+
 use baryx_2d::core::events::ContactEventKind;
 use baryx_2d::core::rollback::{DigestMode, RollbackRing};
-use baryx_2d::core::scheduler::{InlineScheduler, ScopedThreadScheduler, TaskScheduler};
+use baryx_2d::core::scheduler::{
+    InlineScheduler, ResidentThreadPool, ScopedThreadScheduler, TaskScheduler,
+};
 use baryx_2d::core::solver_sets::SolverConfig;
 use baryx_2d::foundation::bvh::{CollisionFilter, Ray2d};
 use baryx_2d::foundation::math::{Rot2, Transform2, Vec2, abs_f32, sqrt_f32};
@@ -223,25 +228,91 @@ fn simd_w8_w4_scalar_are_bit_exact_over_120_chaotic_frames() {
     }
 }
 
+fn resting_row(count: usize) -> (World2d, Vec<baryx_2d::foundation::id::BodyId>) {
+    let mut world = World2d::with_config(
+        Vec2::ZERO,
+        SolverConfig {
+            enable_sleeping: false,
+            min_parallel_color_constraints: count,
+            ..SolverConfig::default()
+        },
+    );
+    let ground = world
+        .create_body(BodyDesc2d::static_at(Vec2::new(0.0, -0.5)))
+        .unwrap();
+    world
+        .attach_shape(
+            ground,
+            ShapeDesc2d::new(Shape2d::Box(
+                Box2d::try_new(Vec2::new(2.0 * count as f32, 0.5)).unwrap(),
+            )),
+        )
+        .unwrap();
+    let mut ids = Vec::with_capacity(count);
+    for i in 0..count {
+        let id = world
+            .create_body(BodyDesc2d::dynamic_at(Vec2::new(i as f32 * 2.0, 0.5)))
+            .unwrap();
+        world
+            .attach_shape(
+                id,
+                ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.5).unwrap())),
+            )
+            .unwrap();
+        ids.push(id);
+    }
+    (world, ids)
+}
+
 #[test]
-fn worker_count_invariance_1_vs_2_vs_4_vs_8_threads_is_bit_exact() {
-    let run = |sched: &dyn TaskScheduler| -> [u8; 32] {
-        // Set min_parallel_color_constraints = 1 so every color exercises real multi-thread dispatch.
-        let mut world = build_chaotic_scene(SimdMode::Auto, 1);
-        for _ in 0..80 {
-            world.step(1.0 / 60.0, sched).unwrap();
-        }
+fn worker_count_invariance_all_integers_1_to_16_is_bit_exact() {
+    // 121 independent contacts fill 16 eight-lane batches with a one-lane tail.
+    let (mut wide, ids) = resting_row(121);
+    for (i, id) in ids.into_iter().enumerate() {
+        wide.set_body_velocity(id, Vec2::new(0.25, -1.0 - i as f32 / 128.0), 0.0)
+            .unwrap();
+    }
+    let wide_digest = |sched: &dyn TaskScheduler, simd_mode| {
+        let mut world = wide.clone();
+        world
+            .set_config(SolverConfig {
+                simd_mode,
+                ..*wide.config()
+            })
+            .unwrap();
+        world.step(1.0 / 60.0, sched).unwrap();
+        assert_eq!(world.events().contacts.len(), 121);
         world.canonical_digest(DigestMode::ExactInternal).unwrap()
     };
-
-    let d1 = run(&InlineScheduler);
-    let d2 = run(&ScopedThreadScheduler::new(2));
-    let d4 = run(&ScopedThreadScheduler::new(4));
-    let d8 = run(&ScopedThreadScheduler::new(8));
-
-    assert_eq!(d1, d2, "2 workers diverged from 1 worker");
-    assert_eq!(d1, d4, "4 workers diverged from 1 worker");
-    assert_eq!(d1, d8, "8 workers diverged from 1 worker");
+    let wide_expected = wide_digest(&InlineScheduler, SimdMode::Scalar4);
+    let run = |sched: &dyn TaskScheduler| {
+        let mut world = build_chaotic_scene(SimdMode::Auto, 1);
+        core::array::from_fn::<_, 80, _>(|_| {
+            world.step(1.0 / 60.0, sched).unwrap();
+            world.canonical_digest(DigestMode::ExactInternal).unwrap()
+        })
+    };
+    let expected = run(&InlineScheduler);
+    for workers in 1..=16 {
+        let pool = ResidentThreadPool::new(workers);
+        assert_eq!(pool.worker_count(), workers);
+        let scoped = ScopedThreadScheduler::new(workers);
+        for scheduler in [&pool as &dyn TaskScheduler, &scoped] {
+            for mode in [SimdMode::Scalar4, SimdMode::Wide4, SimdMode::Auto] {
+                assert_eq!(
+                    wide_digest(scheduler, mode),
+                    wide_expected,
+                    "wide color at {workers} workers on {mode:?}"
+                );
+            }
+            for (frame, actual) in run(scheduler).iter().enumerate() {
+                assert_eq!(
+                    *actual, expected[frame],
+                    "{workers} workers at frame {frame}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -770,7 +841,12 @@ fn overflow_color_31_and_1_to_16_workers_are_bit_exact() {
     let ref_scalar = run(SimdMode::Scalar4, &InlineScheduler);
     assert_eq!(ref_scalar, run(SimdMode::Wide4, &InlineScheduler));
     assert_eq!(ref_scalar, run(SimdMode::Auto, &InlineScheduler));
-    for threads in [2usize, 4, 8, 16] {
+    for threads in 1..=16 {
+        assert_eq!(
+            ref_scalar,
+            run(SimdMode::Auto, &ResidentThreadPool::new(threads)),
+            "resident overflow hub diverged at {threads} workers"
+        );
         assert_eq!(
             ref_scalar,
             run(SimdMode::Auto, &ScopedThreadScheduler::new(threads)),
@@ -918,5 +994,85 @@ fn bullet_ccd_kinematic_wake_sensor_end_and_post_rollback_queries() {
             .expect("post-rollback raycast must hit restored static circle at x=5");
         assert_eq!(hit.body_id, st);
         assert!(abs_f32(hit.t - 4.0) < 1.0e-4);
+    }
+}
+
+#[test]
+fn steady_state_reuses_event_buffers_and_queries_after_rollback() {
+    use baryx_2d::foundation::math::Aabb2;
+
+    let (mut world, ids) = resting_row(59);
+    let sensor = world
+        .create_body(BodyDesc2d::static_at(Vec2::new(1.0, 0.5)))
+        .unwrap();
+    let mut desc = ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(1.0).unwrap()));
+    desc.is_sensor = true;
+    world.attach_shape(sensor, desc).unwrap();
+    world.step(1.0 / 60.0, &InlineScheduler).unwrap();
+    let mut reverse = world.clone();
+    world.destroy_body(ids[0]).unwrap();
+    world.destroy_body(ids[1]).unwrap();
+    reverse.destroy_body(ids[1]).unwrap();
+    reverse.destroy_body(ids[0]).unwrap();
+    assert_eq!(
+        world.canonical_digest(DigestMode::ExactInternal).unwrap(),
+        reverse.canonical_digest(DigestMode::ExactInternal).unwrap()
+    );
+    // 57 remaining contacts span eight batches on the resident scheduler.
+    world
+        .set_config(SolverConfig {
+            min_parallel_color_constraints: 1,
+            ..*world.config()
+        })
+        .unwrap();
+    let mut queued = World2dSnapshot::default();
+    world.capture_snapshot(&mut queued);
+    let mut snapshot = World2dSnapshot::default();
+    let ray = Ray2d {
+        origin: Vec2::new(4.0, 2.0),
+        dir: -Vec2::Y,
+        max_t: 4.0,
+    };
+    let bounds = Aabb2::new(Vec2::new(3.5, 0.1), Vec2::new(4.5, 0.9));
+    let mut out = Vec::new();
+    let pool = ResidentThreadPool::new(8);
+    for scheduler in [&InlineScheduler as &dyn TaskScheduler, &pool] {
+        world.restore_snapshot(&queued);
+        let mut tick = |w: &mut World2d| {
+            let replay_exits = w.step_index() == 1;
+            w.capture_snapshot(&mut snapshot);
+            w.restore_snapshot(&snapshot);
+            w.step(1.0 / 60.0, scheduler).unwrap();
+            if replay_exits {
+                assert_eq!(w.events().contacts.len(), 2);
+                assert_eq!(w.events().sensors.len(), 2);
+                assert!(w.events().contacts[0].shape_b < w.events().contacts[1].shape_b);
+                assert!(w.events().sensors[0].visitor_shape < w.events().sensors[1].visitor_shape);
+            } else {
+                assert!(w.events().contacts.is_empty());
+                assert!(w.events().sensors.is_empty());
+            }
+            assert_eq!(
+                w.cast_ray(ray, CollisionFilter::ALL).unwrap().body_id,
+                ids[2]
+            );
+            w.query_aabb(bounds, CollisionFilter::ALL, &mut out);
+            assert_eq!(out.len(), 1);
+            w.overlap_point(Vec2::new(4.0, 0.5), CollisionFilter::ALL, &mut out);
+            assert_eq!(out.len(), 1);
+            (
+                w.events().contacts.as_ptr(),
+                w.events().sensors.as_ptr(),
+                out.as_ptr(),
+            )
+        };
+        let buffers = tick(&mut world);
+        assert_eq!(tick(&mut world), buffers);
+        for i in 0..1_000 {
+            if i % 16 == 0 {
+                world.restore_snapshot(&queued);
+            }
+            assert_eq!(tick(&mut world), buffers);
+        }
     }
 }
