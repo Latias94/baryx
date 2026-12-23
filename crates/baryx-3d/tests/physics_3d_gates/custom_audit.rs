@@ -40,16 +40,23 @@ impl UserConstraint for Block {
     }
     fn prepare_step(&mut self, c: &mut ConstraintStageContext<'_>) {
         if self.action == Action::Rebind {
-            c.rows = &mut [];
+            *c = ConstraintStageContext::new(0, 0, 0., 0, false, &mut []);
         }
     }
     fn prepare_substep(&mut self, c: &mut ConstraintStageContext<'_>) {
         match self.action {
             Action::Rebind => {
-                c.rows[0].bias = 2.;
-                c.rows = Box::leak(Box::new([ConstraintRow::default(); 7]));
+                c.rows_mut()[0].bias = 2.;
+                *c = ConstraintStageContext::new(
+                    0,
+                    0,
+                    0.,
+                    0,
+                    false,
+                    Box::leak(Box::new([ConstraintRow::default(); 7])),
+                );
             }
-            Action::NoWarm => c.rows[0].impulse = 3.,
+            Action::NoWarm => c.rows_mut()[0].impulse = 3.,
             _ => {}
         }
     }
@@ -57,8 +64,8 @@ impl UserConstraint for Block {
         match self.action {
             Action::NoWarm => panic!("warm start disabled"),
             Action::Rebind => {
-                assert_eq!(c.rows[0].bias, 2.);
-                c.rows = &mut [];
+                assert_eq!(c.rows()[0].bias, 2.);
+                *c = ConstraintStageContext::new(0, 0, 0., 0, false, &mut []);
             }
             _ => {}
         }
@@ -69,15 +76,22 @@ impl UserConstraint for Block {
         }
         match self.action {
             Action::Rebind => {
-                assert_eq!(c.rows.len(), 1);
-                c.rows[0].impulse = 1.;
-                c.rows = Box::leak(Box::new([ConstraintRow::default(); 7]));
+                assert_eq!(c.rows().len(), 1);
+                c.rows_mut()[0].impulse = 1.;
+                *c = ConstraintStageContext::new(
+                    0,
+                    0,
+                    0.,
+                    0,
+                    false,
+                    Box::leak(Box::new([ConstraintRow::default(); 7])),
+                );
             }
-            Action::Poison => c.rows[0].bias = f32::NAN,
-            Action::Overflow => c.rows[0].impulse = f32::MAX,
-            Action::Push => c.rows[0].impulse = 1.,
-            Action::Ground if !c.use_bias => c.rows[0].impulse += 1.,
-            Action::NoWarm => assert_eq!(c.rows[0].impulse, 0.),
+            Action::Poison => c.rows_mut()[0].bias = f32::NAN,
+            Action::Overflow => c.rows_mut()[0].impulse = f32::MAX,
+            Action::Push => c.rows_mut()[0].impulse = 1.,
+            Action::Ground if !c.use_bias => c.rows_mut()[0].impulse += 1.,
+            Action::NoWarm => assert_eq!(c.rows()[0].impulse, 0.),
             _ => {}
         }
     }
@@ -100,7 +114,7 @@ impl UserConstraint3d for Block {
         if c.use_bias {
             self.trace.lock().unwrap().push((i as u32, v));
             if i == 0 {
-                c.rows[i].impulse = 1.;
+                c.rows_mut()[i].impulse = 1.;
             }
         }
     }

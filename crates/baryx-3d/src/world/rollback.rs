@@ -393,6 +393,8 @@ impl<P: WorldPos3> World3dCore<P> {
             h.push_quat(b.rotation)?;
             h.push_f32(b.sleep)?;
         }
+        #[cfg(feature = "articulation")]
+        self.s.trees.hash(&mut h, true)?;
         for e in &self.events.contacts {
             h.push_u64(e.shape_a.raw());
             h.push_u64(e.shape_b.raw());
@@ -532,25 +534,7 @@ impl<P: WorldPos3> World3dCore<P> {
             h.push_u64(sh.id.raw());
             h.push_u64(sh.owner.raw());
             h.push_u64(sh.next.unwrap_or_default().raw());
-            let d = sh.data();
-            h.push_vec3(d.local_transform.p)?;
-            h.push_quat(d.local_transform.q)?;
-            for v in [
-                d.friction,
-                d.restitution,
-                d.rolling_resistance,
-                d.twist_resistance,
-                d.tangent_speed,
-                d.density,
-            ] {
-                h.push_f32(v)?;
-            }
-            h.push_u32(d.filter.memberships);
-            h.push_u32(d.filter.filters);
-            h.push_u32(d.is_sensor as u32);
-            h.push_u32(d.enable_hit_events as u32);
-            h.push_u64(d.user_data);
-            hash_shape(&mut h, &d.shape)?;
+            hash_descriptor(&mut h, sh.data())?;
         }
         s.custom.hash(&mut h)?;
         s.passage.hash(&mut h)?;
@@ -715,6 +699,27 @@ fn constraints(h: &mut CanonicalHasher, contacts: &Contacts, links: &[Link]) -> 
     Ok(())
 }
 
+pub(super) fn hash_descriptor(h: &mut CanonicalHasher, d: &ShapeDesc3d) -> Res {
+    h.push_vec3(d.local_transform.p)?;
+    h.push_quat(d.local_transform.q)?;
+    for v in [
+        d.friction,
+        d.restitution,
+        d.rolling_resistance,
+        d.twist_resistance,
+        d.tangent_speed,
+        d.density,
+    ] {
+        h.push_f32(v)?;
+    }
+    h.push_u32(d.filter.memberships);
+    h.push_u32(d.filter.filters);
+    h.push_u32(d.is_sensor as u32);
+    h.push_u32(d.enable_hit_events as u32);
+    h.push_u64(d.user_data);
+    hash_shape(h, &d.shape)?;
+    Ok(())
+}
 pub(super) fn hash_shape(h: &mut CanonicalHasher, shape: &Shape3d) -> Res {
     match shape {
         Shape3d::Sphere(v) => {

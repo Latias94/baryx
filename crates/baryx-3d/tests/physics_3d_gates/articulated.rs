@@ -226,3 +226,6 @@ fn far_origin_impulse_and_joint_configuration_rewind() {
     assert_eq!(w.state_digest(DigestMode::ExactInternal).unwrap(), before);
     assert_eq!(run(&mut w), after);
 }
+
+#[path = "articulation_audit.rs"]
+mod audit;

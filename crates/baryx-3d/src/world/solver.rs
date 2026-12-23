@@ -1781,6 +1781,8 @@ struct Solve<'a, P> {
     events: &'a mut StepEvents,
     log: &'a mut DeterminismLog,
     scheduler: &'a dyn TaskScheduler,
+    #[cfg(feature = "articulation")]
+    policy: trees::Policy<'a>,
 }
 impl<P: WorldPos3> SimdDispatch for Solve<'_, P> {
     type Output = Res;
@@ -1795,6 +1797,8 @@ impl<P: WorldPos3> SimdDispatch for Solve<'_, P> {
             w8,
         } = self.scratch;
         let ctx = Context {
+            #[cfg(feature = "articulation")]
+            policy: self.policy,
             tracks,
             profile: self.profile,
             s: self.s,
@@ -1815,6 +1819,8 @@ impl<P: WorldPos3> SimdDispatch for Solve<'_, P> {
     }
 }
 struct Context<'a, P> {
+    #[cfg(feature = "articulation")]
+    policy: trees::Policy<'a>,
     tracks: &'a mut Tracks,
     profile: &'a mut StepProfile3d,
     s: &'a mut State<P>,
@@ -1831,13 +1837,17 @@ impl<P: WorldPos3> Context<'_, P> {
     fn run<S: Simd, const W: usize>(self, simd: S, pack: &mut Pack<W>) -> Res {
         // Select once before entering substep and iteration loops. The rigid-only
         // specialization contains no custom constraint calls or runtime checks.
+        #[cfg(feature = "articulation")]
+        if !self.s.trees.is_empty() {
+            return self.run_stages::<S, W, true, true>(simd, pack);
+        }
         if self.s.custom.is_empty() {
-            self.run_stages::<S, W, false>(simd, pack)
+            self.run_stages::<S, W, false, false>(simd, pack)
         } else {
-            self.run_stages::<S, W, true>(simd, pack)
+            self.run_stages::<S, W, true, false>(simd, pack)
         }
     }
-    fn run_stages<S: Simd, const W: usize, const CUSTOM: bool>(
+    fn run_stages<S: Simd, const W: usize, const CUSTOM: bool, const TREES: bool>(
         self,
         simd: S,
         pack: &mut Pack<W>,
@@ -1860,82 +1870,112 @@ impl<P: WorldPos3> Context<'_, P> {
         }
         let steps = self.budget.iter().map(|r| r.steps).max().unwrap_or(0);
         let iters = self.budget.iter().map(|r| r.iters).max().unwrap_or(1);
+        #[cfg(feature = "articulation")]
+        let (steps, iters) = if TREES {
+            (s.trees.steps, iters.max(1 + cfg.extra_solver_iterations))
+        } else {
+            (steps, iters)
+        };
         self.profile.mark(4);
         let epoch = s.tick + 1;
         for step in 0..steps {
-            let mut run =
-                |states: &mut [BodyState3d], read: &[BodyState3d], pass: Pass, iter: u32| -> Res {
-                    // Scalar blocks execute serially in the matching overflow stage.
-                    let mut dynamic_done = false;
-                    let mut custom = |states: &mut [BodyState3d], ground| {
-                        s.custom.run(
-                            states,
-                            &awake.sims,
-                            s.tick,
-                            step,
-                            iter,
-                            match pass {
-                                Pass::Warm => custom::Stage::Warm,
-                                Pass::Push => custom::Stage::Push,
-                                Pass::Relax => custom::Stage::Relax,
-                                Pass::Finish => custom::Stage::Store,
-                            },
-                            cfg.enable_warm_starting,
-                            ground,
-                        )
-                    };
-                    for r in &pack.runs {
-                        if CUSTOM
-                            && !dynamic_done
-                            && r.stage > baryx_core::disjoint::DYNAMIC_COLOR_COUNT
-                        {
-                            custom(states, false)?;
-                            dynamic_done = true;
-                        }
-
-                        if pass == Pass::Finish
-                            && (r.kind != Kind::Contact
-                                || !pack.contacts.items[r.first..r.end].iter().any(|c| c.bounce))
-                        {
-                            continue;
-                        }
-                        let t = pack.stages[r.stage];
-                        let start = t.start + r.offset;
-                        let len = r.end - r.first;
-                        let indices = &pack.indices[start..start + len];
-                        let proof = verified[r.stage]
-                            .as_ref()
-                            .map(|v| v.subview(r.offset..r.offset + len))
-                            .transpose()?;
-                        let task = Task {
-                            simd,
-                            states,
-                            read,
-                            indices,
-                            proof,
-                            pass,
-                            step,
-                            iter,
-                            cfg,
-                            scheduler: self.scheduler,
-                            count: r.count,
-                        };
-                        match r.kind {
-                            Kind::Contact => task.execute(&mut pack.contacts.items[r.first..r.end]),
-                            Kind::Spherical => {
-                                task.execute(&mut pack.spherical.items[r.first..r.end])
-                            }
-                            Kind::Joint => task.execute(&mut pack.joints.items[r.first..r.end]),
-                        }?;
-                    }
-                    if CUSTOM {
-                        if !dynamic_done {
-                            custom(states, false)?;
-                        }
-                        custom(states, true)?;
+            #[cfg(feature = "articulation")]
+            if TREES {
+                if step != 0 {
+                    s.refresh_link_passage()?;
+                    s.tree_rows(self.policy, false)?;
+                }
+                s.prepare_trees(self.graph)?;
+            }
+            let awake = &mut s.sets.awake_set;
+            let mut run = |states: &mut [BodyState3d],
+                           read: &[BodyState3d],
+                           pass: Pass,
+                           iter: u32|
+             -> Res {
+                // Scalar blocks execute serially in the matching overflow stage.
+                let mut dynamic_done = false;
+                let mut custom = |states: &mut [BodyState3d], ground| {
+                    s.custom.run(
+                        states,
+                        &awake.sims,
+                        s.tick,
+                        step,
+                        iter,
+                        match pass {
+                            Pass::Warm => custom::Stage::Warm,
+                            Pass::Push => custom::Stage::Push,
+                            Pass::Relax => custom::Stage::Relax,
+                            Pass::Finish => custom::Stage::Store,
+                        },
+                        cfg.enable_warm_starting,
+                        ground,
+                    )
+                };
+                #[cfg(feature = "articulation")]
+                let mut cursor = 0;
+                #[cfg(feature = "articulation")]
+                let mut tree_pass = |states: &mut [BodyState3d], stage| -> Res {
+                    if TREES && matches!(pass, Pass::Warm | Pass::Push) {
+                        s.trees
+                            .run_until(&mut cursor, stage, states, cfg, pass == Pass::Warm)?;
                     }
                     Ok(())
                 };
+                for r in &pack.runs {
+                    #[cfg(feature = "articulation")]
+                    tree_pass(states, r.stage)?;
+                    if CUSTOM
+                        && !dynamic_done
+                        && r.stage > baryx_core::disjoint::DYNAMIC_COLOR_COUNT
+                    {
+                        custom(states, false)?;
+                        dynamic_done = true;
+                    }
+
+                    if pass == Pass::Finish
+                        && (r.kind != Kind::Contact
+                            || !pack.contacts.items[r.first..r.end].iter().any(|c| c.bounce))
+                    {
+                        continue;
+                    }
+                    let t = pack.stages[r.stage];
+                    let start = t.start + r.offset;
+                    let len = r.end - r.first;
+                    let indices = &pack.indices[start..start + len];
+                    let proof = verified[r.stage]
+                        .as_ref()
+                        .map(|v| v.subview(r.offset..r.offset + len))
+                        .transpose()?;
+                    let task = Task {
+                        simd,
+                        states,
+                        read,
+                        indices,
+                        proof,
+                        pass,
+                        step,
+                        iter,
+                        cfg,
+                        scheduler: self.scheduler,
+                        count: r.count,
+                    };
+                    match r.kind {
+                        Kind::Contact => task.execute(&mut pack.contacts.items[r.first..r.end]),
+                        Kind::Spherical => task.execute(&mut pack.spherical.items[r.first..r.end]),
+                        Kind::Joint => task.execute(&mut pack.joints.items[r.first..r.end]),
+                    }?;
+                }
+                #[cfg(feature = "articulation")]
+                tree_pass(states, usize::MAX)?;
+                if CUSTOM {
+                    if !dynamic_done {
+                        custom(states, false)?;
+                    }
+                    custom(states, true)?;
+                }
+                Ok(())
+            };
             for (i, ((b, v), r)) in awake
                 .sims
                 .iter()
@@ -1987,6 +2027,8 @@ impl<P: WorldPos3> Context<'_, P> {
             }
             if step == 0 && cfg.enable_determinism_log {
                 log_state(
+                    #[cfg(feature = "articulation")]
+                    None::<&trees::Trees<P>>,
                     self.log,
                     epoch,
                     DeterminismStage::PostWarmStart,
@@ -2031,6 +2073,10 @@ impl<P: WorldPos3> Context<'_, P> {
                 run(&mut awake.states, read, Pass::Relax, i)?;
             }
             run(&mut awake.states, read, Pass::Finish, 0)?;
+            #[cfg(feature = "articulation")]
+            if TREES {
+                s.trees.finish(self.events)?;
+            }
         }
         self.profile.mark(5);
         pack.store(s, self.events)?;
@@ -2038,9 +2084,18 @@ impl<P: WorldPos3> Context<'_, P> {
         sanitize(&mut awake.states);
         if cfg.enable_determinism_log {
             if steps == 0 {
-                log_state(self.log, epoch, DeterminismStage::PostWarmStart, &[])?;
+                log_state(
+                    #[cfg(feature = "articulation")]
+                    None::<&trees::Trees<P>>,
+                    self.log,
+                    epoch,
+                    DeterminismStage::PostWarmStart,
+                    &[],
+                )?;
             }
             log_state(
+                #[cfg(feature = "articulation")]
+                Some(&s.trees),
                 self.log,
                 epoch,
                 DeterminismStage::PostIntegration,
@@ -2079,6 +2134,7 @@ fn sanitize(states: &mut [BodyState3d]) {
     }
 }
 fn log_state(
+    #[cfg(feature = "articulation")] trees: Option<&trees::Trees<impl WorldPos3>>,
     log: &mut DeterminismLog,
     t: u64,
     stage: DeterminismStage,
@@ -2091,13 +2147,37 @@ fn log_state(
         h.push_vec3(v.delta_pos)?;
         h.push_quat(v.delta_rot)?;
     }
+    #[cfg(feature = "articulation")]
+    if let Some(trees) = trees {
+        trees.hash(&mut h, true)?;
+    }
     log.record(t, stage, h.finalize());
     Ok(())
 }
 impl<P: WorldPos3> World3dCore<P> {
-    pub(super) fn solve(&mut self, dt: f32, scheduler: &dyn TaskScheduler) -> Res {
+    pub(super) fn solve(
+        &mut self,
+        dt: f32,
+        scheduler: &dyn TaskScheduler,
+        #[cfg(feature = "articulation")] policy: trees::Policy<'_>,
+    ) -> Res {
+        #[cfg(feature = "articulation")]
+        if !self.s.trees.is_empty() {
+            self.s.tree_rows(policy, true)?;
+            self.wake_tree_contacts()?;
+            self.preflight_trees(dt)?;
+        }
         let s = &mut self.s;
         let cfg = s.config;
+        #[cfg(feature = "articulation")]
+        let cfg = if s.trees.is_empty() {
+            cfg
+        } else {
+            SolverConfig {
+                extra_substeps: s.trees.steps - cfg.substeps,
+                ..cfg
+            }
+        };
         let g = &mut self.islands;
         let graph = &mut self.solver.graph;
         graph.clear_for_awake_set(s.sets.awake_set.sims.len());
@@ -2299,9 +2379,11 @@ impl<P: WorldPos3> World3dCore<P> {
         let overflow = graph.dynamic_overflow();
         self.profile.overflow = overflow.contacts.len() + overflow.mesh_contacts.len();
         self.profile.mark(3);
-        dispatch_simd(
+        let result = dispatch_simd(
             SimdLevel::resolve(solver_mode(cfg.simd_mode)),
             Solve {
+                #[cfg(feature = "articulation")]
+                policy,
                 profile: &mut self.profile,
                 s,
                 scratch: &mut self.solver,
@@ -2310,7 +2392,13 @@ impl<P: WorldPos3> World3dCore<P> {
                 log: &mut self.log,
                 scheduler,
             },
-        )
+        );
+        result?;
+        #[cfg(feature = "articulation")]
+        if !self.s.trees.is_empty() {
+            self.commit_tree_wakes()?;
+        }
+        Ok(())
     }
 }
 

@@ -1304,6 +1304,8 @@ impl<P: WorldPos3> World3dCore<P> {
         finite(dt.is_finite())?;
         check((1e-8..=1e3).contains(&dt))?;
         let journaled = hooks.is_some() || !self.s.custom.is_empty();
+        #[cfg(feature = "articulation")]
+        let journaled = journaled || !self.s.trees.is_empty();
         let run = |w: &mut Self| w.step_inner(dt, scheduler, filter, hooks, journaled);
         if journaled {
             self.transaction(run)
@@ -1326,6 +1328,10 @@ impl<P: WorldPos3> World3dCore<P> {
             .is_some_and(|x| x.tick() <= self.s.tick)
         {
             self.commit_due(journaled)?;
+        }
+        #[cfg(feature = "articulation")]
+        if !self.s.trees.is_empty() {
+            self.preflight_trees(dt)?;
         }
         self.preflight_sleep(dt)?;
 
@@ -1351,17 +1357,21 @@ impl<P: WorldPos3> World3dCore<P> {
                 result = match kind {
                     TaskKind::BroadPhasePairs => self.publish().map(|_| self.profile.mark(0)),
                     TaskKind::NarrowPhaseCollide => self.detect(dt, scheduler, filter, hooks),
-                    TaskKind::SolverGang => self.solve(dt, scheduler),
+                    TaskKind::SolverGang => self.solve(
+                        dt,
+                        scheduler,
+                        #[cfg(feature = "articulation")]
+                        trees::Policy {
+                            filter,
+                            hooks,
+                            pairs: self.limits.map_or(usize::MAX, |v| {
+                                v.2.saturating_sub(self.broad.candidates.len())
+                            }),
+                        },
+                    ),
                     _ => self.finalize(dt, filter, scheduler, hooks).and_then(|_| {
                         self.profile.mark(7);
                         self.publish()?;
-                        #[cfg(feature = "articulation")]
-                        if !self.s.trees.is_empty() {
-                            self.advance_trees(dt)?;
-                            if self.dirty {
-                                self.publish()?;
-                            }
-                        }
                         self.profile.mark(8);
                         Ok(())
                     }),
@@ -1623,7 +1633,17 @@ mod tests {
         let id = w.create_body(BodyDesc3d::kinematic_at(Vec3::ZERO)).unwrap();
         let q = Quat::from_axis_angle(Vec3::Z, ::core::f32::consts::PI);
         w.set_kinematic_target(id, Vec3::ZERO, q).unwrap();
-        w.solve(1. / 60., &InlineScheduler).unwrap();
+        w.solve(
+            1. / 60.,
+            &InlineScheduler,
+            #[cfg(feature = "articulation")]
+            trees::Policy {
+                filter: &AllowAllContactFilter,
+                hooks: None,
+                pairs: usize::MAX,
+            },
+        )
+        .unwrap();
         let st = w.s.state(w.s.slot(id).unwrap());
         assert!(abs_f32(st.delta_rot.dot(q)) > 0.99999);
         assert!(abs_f32(st.ang_vel.length() / 60. - ::core::f32::consts::PI) < 1e-5);

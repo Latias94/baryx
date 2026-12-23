@@ -266,14 +266,14 @@ impl Custom {
                 b.clear();
             }
             let mut candidate = b.rows;
-            b.object.prepare_step(&mut ConstraintStageContext {
-                step: s.tick,
-                substep: 0,
-                h: b.h,
-                block_order: b.ordinal,
-                use_bias: false,
-                rows: &mut candidate[..b.count],
-            });
+            b.object.prepare_step(&mut ConstraintStageContext::new(
+                s.tick,
+                0,
+                b.h,
+                b.ordinal,
+                false,
+                &mut candidate[..b.count],
+            ));
             validate(&candidate[..b.count])?;
             b.rows = candidate;
         }
@@ -313,14 +313,14 @@ impl Custom {
             // Reborrow the host array for every callback. The public context can be rebound.
             macro_rules! ctx {
                 () => {
-                    ConstraintStageContext {
-                        step: tick,
-                        substep: step,
-                        h: b.h,
-                        block_order: b.ordinal,
-                        use_bias: matches!(phase, Stage::Push),
-                        rows: &mut candidate[..b.count],
-                    }
+                    ConstraintStageContext::new(
+                        tick,
+                        step,
+                        b.h,
+                        b.ordinal,
+                        matches!(phase, Stage::Push),
+                        &mut candidate[..b.count],
+                    )
                 };
             }
             match phase {

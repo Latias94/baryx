@@ -5,10 +5,15 @@ use super::*;
 pub struct SolverContact3d {
     /// Persistent host bits for this generational shape pair. Zero releases the slot.
     pub latch_state: u64,
-    /// Canonical shape pair.
+    /// Canonical shape pair. Articulation colliders use even generations
+    /// reserved for callbacks and hit events. Rigid handles have odd generations.
     pub shapes: [ShapeId; 2],
     /// Body handles in shape order.
     pub bodies: [BodyId; 2],
+    /// Link identities for articulation endpoints. Their even-generation body
+    /// and shape handles are callback keys, never live rigid handles.
+    #[cfg(feature = "articulation")]
+    pub articulation_links: [Option<ArticulationLinkId>; 2],
     /// Direction from the first instance to the second.
     pub normal: Vec3,
     /// Deepest signed gap.
@@ -33,6 +38,8 @@ impl SolverContact3d {
             latch_state: 0,
             shapes: [a.id, b.id],
             bodies: [a.owner, b.owner],
+            #[cfg(feature = "articulation")]
+            articulation_links: [None; 2],
             normal,
             separation,
             friction: sqrt_f32(x.friction) * sqrt_f32(y.friction),
@@ -70,10 +77,20 @@ pub(super) struct Passage {
     active: Vec<(ShapeId, BodyId, ShapeId)>,
     requests: Vec<(ShapeId, BodyId, ShapeId)>,
     latches: Vec<([ShapeId; 2], u64)>,
+    #[cfg(feature = "articulation")]
+    pub links: Vec<(ShapeId, ArticulationLinkId)>,
+    #[cfg(feature = "articulation")]
+    pub requested_links: Vec<(ShapeId, ArticulationLinkId)>,
 }
 impl Passage {
     pub fn bytes(&self) -> usize {
-        self.latches.len() * size_of::<([ShapeId; 2], u64)>()
+        let extra = 0;
+        #[cfg(feature = "articulation")]
+        let extra = extra
+            + (self.links.len() + self.requested_links.len())
+                * size_of::<(ShapeId, ArticulationLinkId)>();
+        extra
+            + self.latches.len() * size_of::<([ShapeId; 2], u64)>()
             + (self.active.len() + self.requests.len()) * size_of::<(ShapeId, BodyId, ShapeId)>()
             + self.surfaces.len() * size_of::<(ShapeId, BodyId, Vec3)>()
     }
@@ -82,12 +99,28 @@ impl Passage {
         self.requests.retain(|x| x.1 != id);
     }
     pub fn copy_to(&self, d: &mut Self) {
+        #[cfg(feature = "articulation")]
+        {
+            d.links.clone_from(&self.links);
+            d.requested_links.clone_from(&self.requested_links);
+        }
         d.requests.clone_from(&self.requests);
         d.latches.clone_from(&self.latches);
         d.active.clone_from(&self.active);
         d.surfaces.clone_from(&self.surfaces);
     }
     pub fn hash(&self, h: &mut CanonicalHasher) -> Res {
+        #[cfg(feature = "articulation")]
+        if !self.links.is_empty() || !self.requested_links.is_empty() {
+            h.push_u64(u64::MAX);
+            for list in [&self.links, &self.requested_links] {
+                h.push_u64(list.len() as u64);
+                for &(platform, link) in list {
+                    h.push_u64(platform.raw());
+                    link.hash(h);
+                }
+            }
+        }
         h.push_u64(self.surfaces.len() as u64);
         for &(id, b, n) in &self.surfaces {
             h.push_u64(id.raw());
@@ -115,7 +148,17 @@ impl Passage {
         }
         Ok(())
     }
+    #[cfg(feature = "articulation")]
+    pub fn remove_tree(&mut self, id: ArticulationId) {
+        self.links.retain(|x| x.1.0 != id);
+        self.requested_links.retain(|x| x.1.0 != id);
+    }
     pub fn detach(&mut self, id: ShapeId, _b: BodyId) {
+        #[cfg(feature = "articulation")]
+        {
+            self.links.retain(|x| x.0 != id);
+            self.requested_links.retain(|x| x.0 != id);
+        }
         self.requests.retain(|x| x.0 != id && x.2 != id);
         self.latches.retain(|x| !x.0.contains(&id));
         self.surfaces.retain(|x| x.0 != id);
@@ -240,10 +283,19 @@ impl<P: WorldPos3> World3dCore<P> {
     pub(super) fn refresh_passage(&mut self) -> Res {
         for i in (0..self.s.passage.latches.len()).rev() {
             let [a, b] = self.s.passage.latches[i].0;
+            #[cfg(feature = "articulation")]
+            if a.generation & 1 == 0 || b.generation & 1 == 0 {
+                if !self.s.trees.pair_overlaps(&self.s, [a, b])? {
+                    self.s.passage.latches.remove(i);
+                }
+                continue;
+            }
             if !self.s.overlaps(a, b)? {
                 self.s.passage.latches.remove(i);
             }
         }
+        #[cfg(feature = "articulation")]
+        self.s.refresh_link_passage()?;
         for i in (0..self.s.passage.active.len()).rev() {
             let (id, body, child) = self.s.passage.active[i];
             if !self.s.overlaps(id, child)? {
@@ -268,6 +320,20 @@ pub(super) struct HookCache {
     edits: Vec<(([ShapeId; 2], usize), SolverContact3d)>,
 }
 impl HookCache {
+    #[cfg(feature = "articulation")]
+    pub fn apply_link(
+        &mut self,
+        h: &dyn PhysicsHooks3d,
+        edit: SolverContact3d,
+        patch: usize,
+    ) -> Res<SolverContact3d> {
+        let count = self.edits.len();
+        let result = self.apply(h, edit, patch, edit.latch_state)?;
+        if self.edits.len() != count {
+            h.pre_solve(&result);
+        }
+        Ok(result)
+    }
     pub fn clear(&mut self) {
         self.edits.clear();
     }
@@ -296,6 +362,10 @@ impl HookCache {
                 let original = edit;
                 h.modify_solver_contacts(&mut edit);
                 edit.validate()?;
+                #[cfg(feature = "articulation")]
+                {
+                    edit.articulation_links = original.articulation_links;
+                }
                 edit.shapes = original.shapes;
                 edit.bodies = original.bodies;
                 edit.normal = original.normal;

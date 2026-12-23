@@ -315,11 +315,11 @@ fn anti_roll_three_body_rows_and_rewind() {
         }
         fn prepare_substep(&mut self, c: &mut ConstraintStageContext<'_>) {
             self.record(2);
-            c.rows[0].effective_mass = 1. / 6.;
+            c.rows_mut()[0].effective_mass = 1. / 6.;
         }
         fn solve_rows(&mut self, c: &mut ConstraintStageContext<'_>) {
             self.record(if c.use_bias { 4 } else { 5 });
-            c.rows[0].impulse -= self.v * c.rows[0].effective_mass;
+            c.rows_mut()[0].impulse -= self.v * c.rows()[0].effective_mass;
         }
         fn store_impulses(&mut self, _: &ConstraintStageContext<'_>) {
             self.record(6);

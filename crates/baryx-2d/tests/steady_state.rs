@@ -44,9 +44,9 @@ impl UserConstraint2d for Block {
         terms: &mut [Jacobian2d],
     ) {
         assert_eq!(bodies[0].id, terms[0].body);
-        ctx.rows[0].softness = baryx_2d::core::solver_sets::Softness::RIGID;
-        ctx.rows[0].min_impulse = -1.;
-        ctx.rows[0].max_impulse = 1.;
+        ctx.rows_mut()[0].softness = baryx_2d::core::solver_sets::Softness::RIGID;
+        ctx.rows_mut()[0].min_impulse = -1.;
+        ctx.rows_mut()[0].max_impulse = 1.;
     }
 }
 #[test]

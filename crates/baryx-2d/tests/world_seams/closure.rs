@@ -102,18 +102,18 @@ impl UserConstraint for Rows {
     fn prepare_step(&mut self, c: &mut ConstraintStageContext<'_>) {
         self.ticks += 1;
         if matches!(self.mode, Mode::BadPrepare) {
-            c.rows[0].bias = f32::NAN
+            c.rows_mut()[0].bias = f32::NAN
         }
     }
     fn solve_rows(&mut self, c: &mut ConstraintStageContext<'_>) {
         match self.mode {
             Mode::Take => {
-                c.rows[0].impulse = 0.1;
-                let _ = std::mem::take(&mut c.rows);
+                c.rows_mut()[0].impulse = 0.1;
+                *c = ConstraintStageContext::new(0, 0, 0., 0, false, &mut []);
             }
-            Mode::Timed if c.step == 91 => c.rows[0].impulse = 0.1,
-            Mode::Push => c.rows[0].impulse = 0.1,
-            Mode::BadSolve => c.rows[0].softness.mass_scale = f32::NAN,
+            Mode::Timed if c.step == 91 => c.rows_mut()[0].impulse = 0.1,
+            Mode::Push => c.rows_mut()[0].impulse = 0.1,
+            Mode::BadSolve => c.rows_mut()[0].softness.mass_scale = f32::NAN,
             Mode::Motor => panic!("host solves this row"),
             _ => {}
         }
@@ -133,7 +133,7 @@ impl UserConstraint2d for Rows {
         }
         t[0].linear = -V::X;
         t[1].linear = V::X;
-        let row = &mut c.rows[0];
+        let row = &mut c.rows_mut()[0];
         row.softness = Softness::RIGID;
         row.bias = 1.;
         row.min_impulse = -0.1;
@@ -141,7 +141,7 @@ impl UserConstraint2d for Rows {
     }
 }
 #[test]
-fn callback_can_take_row_slice() {
+fn replacing_context_preserves_host_rows() {
     let (mut w, a, _) = pair();
     w.register_constraint_rows(rows(&[a], Mode::Take), 1, 0, &[term(a, V::X)])
         .unwrap();
