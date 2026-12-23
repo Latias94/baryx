@@ -63,6 +63,7 @@ impl ScaledShape3d {
                     let v: Vec<_> = h.vertices().iter().copied().map(mul).collect();
                     Shape3d::ConvexHull(Arc::new(h.scaled(v, h.radius() * s.x, odd(scale))?))
                 }
+                Shape3d::HeightField(h) => Shape3d::HeightField(Arc::new(h.scaled(scale)?)),
                 Shape3d::TriMesh(m) => {
                     let v: Vec<_> = m.vertices().iter().copied().map(mul).collect();
                     let mut ids = m.indices().to_vec();

@@ -60,7 +60,8 @@ pub fn point_in_shape_3d(shape: &Shape3d, tf: Transform3, point: Vec3) -> bool {
                     (p - segment_point(a, b, p)).length_squared() <= h.radius() * h.radius()
                 })
         }
-        Shape3d::TriMesh(_) => false,
+        Shape3d::Scaled(s) => point_in_shape_3d(s.shape(), tf, point),
+        Shape3d::HeightField(_) | Shape3d::TriMesh(_) => false,
     }
 }
 pub(crate) fn hull_edges(h: &ConvexHull3d) -> impl Iterator<Item = (Vec3, Vec3)> + '_ {
@@ -182,6 +183,8 @@ pub fn raycast_shape_3d(
                     best?
                 }
             }
+            Shape3d::Scaled(s) => return s.raycast(tf, ray, simd_mode),
+            Shape3d::HeightField(h) => return crate::raycast_heightfield_3d(h, tf, ray, ray.max_t),
             Shape3d::TriMesh(m) => {
                 // BVH traversal operates in normalized f32 distance units.
                 let o = local(tf, ray.origin);

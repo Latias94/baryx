@@ -303,45 +303,48 @@ impl NarrowBlock {
             };
             // The box SAT starts with three face tests in the relative frame.
             // Recomputing both world AABBs first duplicates the candidate test.
-            let boxes = matches!((&da.shape, &dc.shape), (Shape3d::Box(_), Shape3d::Box(_)));
+            let (left, right) = (da.shape.baked(), dc.shape.baked());
+            let boxes = matches!((left, right), (Shape3d::Box(_), Shape3d::Box(_)));
             if !boxes {
                 // Work in the same rebased coordinates as geometry (including f64 worlds).
-                let aabb = da.shape.compute_aabb(ta);
+                let aabb = left.compute_aabb(ta);
                 let pad = Vec3::splat(limit);
-                if !Aabb3::new(aabb.min - pad, aabb.max + pad).intersects(dc.shape.compute_aabb(tc))
-                {
+                if !Aabb3::new(aabb.min - pad, aabb.max + pad).intersects(right.compute_aabb(tc)) {
                     continue;
                 }
             }
             self.tight += 1;
             let start = self.manifolds.len();
-            match (&da.shape, &dc.shape) {
-                (Shape3d::TriMesh(m), other) => {
-                    geom::collide_shape_trimesh_3d(other, tc, m, ta, limit, mode, &mut self.mesh);
-                    self.manifolds
-                        .extend(self.mesh.iter().copied().map(Manifold3d::flip));
+            match (left, right) {
+                (m @ (Shape3d::TriMesh(_) | Shape3d::HeightField(_)), other) => {
+                    if let Some(patch) = flat_grid(m, ta, other, tc, limit, true) {
+                        self.manifolds.push(patch);
+                    } else {
+                        geom::collide_surface_3d(other, tc, m, ta, limit, mode, &mut self.mesh);
+                        self.manifolds
+                            .extend(self.mesh.iter().copied().map(Manifold3d::flip));
+                    }
                 }
-                (other, Shape3d::TriMesh(m)) => {
-                    geom::collide_shape_trimesh_3d(other, ta, m, tc, limit, mode, &mut self.mesh);
-                    self.manifolds.extend_from_slice(&self.mesh);
+                (other, m @ (Shape3d::TriMesh(_) | Shape3d::HeightField(_))) => {
+                    if let Some(patch) = flat_grid(m, tc, other, ta, limit, false) {
+                        self.manifolds.push(patch);
+                    } else {
+                        geom::collide_surface_3d(other, ta, m, tc, limit, mode, &mut self.mesh);
+                        self.manifolds.extend_from_slice(&self.mesh);
+                    }
                 }
                 _ => {
-                    let mut m =
-                        aligned_faces(&da.shape, ta, &dc.shape, tc, limit).unwrap_or_else(|| {
-                            let time = clock.filter(|_| {
-                                matches!((&da.shape, &dc.shape), (Shape3d::Box(_), Shape3d::Box(_)))
-                            });
-                            let begin = time.map_or(0, |now| now());
-                            let result = general_contact(&da.shape, ta, &dc.shape, tc, limit, mode);
-                            if let Some(now) = time {
-                                self.box_nanos += now().saturating_sub(begin);
-                                self.box_pairs += 1;
-                            }
-                            result
-                        });
-                    if m.point_count == 4
-                        && matches!((&da.shape, &dc.shape), (Shape3d::Box(_), Shape3d::Box(_)))
-                    {
+                    let mut m = aligned_faces(left, ta, right, tc, limit).unwrap_or_else(|| {
+                        let time = clock.filter(|_| boxes);
+                        let begin = time.map_or(0, |now| now());
+                        let result = general_contact(left, ta, right, tc, limit, mode);
+                        if let Some(now) = time {
+                            self.box_nanos += now().saturating_sub(begin);
+                            self.box_pairs += 1;
+                        }
+                        result
+                    });
+                    if m.point_count == 4 && boxes {
                         m.points.sort_unstable_by_key(|p| p.feature_id);
                     }
                     if m.point_count != 0 {
@@ -386,6 +389,9 @@ impl Broad {
         self.offsets.extend((0..n).map(|i| i * BLOCK));
         self.offsets.push(pairs);
         Ok(n)
+    }
+    pub(super) fn modified(&self, index: usize) -> &SolverContact3d {
+        &self.overrides[index / BLOCK_STRIDE][index % BLOCK_STRIDE]
     }
     pub(super) fn manifold(&self, index: usize) -> &Manifold3d {
         &self.blocks[index / BLOCK_STRIDE].manifolds[index % BLOCK_STRIDE]
@@ -483,6 +489,9 @@ pub(super) struct Broad {
     pub dirty_keys: bool,
     pub relink: bool,
     pub cold_changed: bool,
+    pub passed: Vec<ShapeId>,
+    pub modified_contacts: bool,
+    pub overrides: Vec<Vec<SolverContact3d>>,
     pub chunks_changed: bool,
 }
 pub(super) fn sorted(a: BodyId, b: BodyId) -> (BodyId, BodyId) {
@@ -948,6 +957,7 @@ impl<P: WorldPos3> World3dCore<P> {
         &mut self,
         scheduler: &dyn TaskScheduler,
         filter: &dyn PureParallelContactFilter,
+        hooks: Option<&dyn PhysicsHooks3d>,
     ) -> Res {
         let mut unchanged;
         let mut persistent;
@@ -1058,6 +1068,16 @@ impl<P: WorldPos3> World3dCore<P> {
                         self.wake_body(id)?;
                     }
                     continue;
+                }
+            }
+            b.modified_contacts = hooks.is_some() || !s.passage.surfaces.is_empty();
+            if b.modified_contacts {
+                persistent = false;
+                if n > b.overrides.len() {
+                    b.overrides.resize_with(n, Vec::new);
+                }
+                for (block, overrides) in b.blocks[..n].iter_mut().zip(&mut b.overrides) {
+                    hooks::modify(s, &mut block.hits, &mut block.manifolds, overrides, hooks)?;
                 }
             }
             if !persistent && !s.contacts.pairs.is_sorted_by_key(|p| p.key) {
@@ -1243,6 +1263,7 @@ impl<P: WorldPos3> World3dCore<P> {
         dt: f32,
         filter: &dyn PureParallelContactFilter,
         scheduler: &dyn TaskScheduler,
+        hooks: Option<&dyn PhysicsHooks3d>,
     ) -> Res {
         let c = self.s.config;
         self.broad.sleep.clear();
@@ -1274,7 +1295,9 @@ impl<P: WorldPos3> World3dCore<P> {
                     }
                     let d = sh.data();
                     if slot.body_type() == BodyType::Dynamic
-                        && v.delta_pos != Vec3::ZERO
+                        && (v.delta_pos != Vec3::ZERO
+                            || (slot.flags() & body_flags::IS_BULLET != 0
+                                && v.delta_rot != Quat::IDENTITY))
                         && !d.is_sensor
                     {
                         // Same threshold as sweep(). Only skip traversal when a sweep
@@ -1322,7 +1345,7 @@ impl<P: WorldPos3> World3dCore<P> {
                     let mut v = self.s.sets.awake_set.states[i];
                     let slot = self.s.slot(b.id)?;
                     if slot.body_type() == BodyType::Dynamic {
-                        self.sweep(&b, &mut v, filter)?;
+                        self.sweep(&b, &mut v, filter, hooks)?;
                     }
                     let (sim, state, movement, quarantined) = finish_body(b, v, slot, c, dt);
                     self.s.sets.awake_set.sims[i] = sim;
@@ -1389,6 +1412,13 @@ impl<P: WorldPos3> World3dCore<P> {
                         }
                     }
                 }
+            }
+        }
+        for body in self.s.custom.bodies() {
+            if let Some(id) = self.islands.island_of(body.index)
+                && let Some((_, _, x, y)) = self.islands.state(id)
+            {
+                self.islands.set_state(id, true, 0., x, y);
             }
         }
         self.broad.sleep.sort_unstable();
@@ -1667,6 +1697,53 @@ fn extruded_faces(
     Some(m)
 }
 
+// A flat unperforated grid has one rectangular support region. Clip the box
+// footprint once so interior diagonals cannot perturb the paired normal rows.
+fn flat_grid(
+    surface: &Shape3d,
+    tf: Transform3,
+    other: &Shape3d,
+    t: Transform3,
+    limit: f32,
+    first: bool,
+) -> Option<Manifold3d> {
+    let (Shape3d::HeightField(grid), Shape3d::Box(b)) = (surface, other) else {
+        return None;
+    };
+    if tf.q != Quat::IDENTITY || t.q != Quat::IDENTITY || !grid.is_planar_rectangle() {
+        return None;
+    }
+    let bounds = grid.local_aabb();
+    let center = t.p - tf.p;
+    let h = b.half_extents;
+    let lo = (-h).max(bounds.min - center);
+    let hi = h.min(bounds.max - center);
+    let delta = center.y - bounds.min.y;
+    let gap = abs_f32(delta) - h.y;
+    if hi.x <= lo.x || hi.z <= lo.z || gap > limit {
+        return None;
+    }
+    let n = if delta >= 0. { Vec3::Y } else { -Vec3::Y };
+    let mut m = Manifold3d {
+        normal: if first { n } else { -n },
+        point_count: 4,
+        ..Default::default()
+    };
+    for (i, p) in m.points.iter_mut().enumerate() {
+        let corner = Vec3::new(
+            if i & 2 == 0 { lo.x } else { hi.x },
+            0.,
+            if i & 1 == 0 { lo.z } else { hi.z },
+        );
+        let a = Vec3::new(center.x + corner.x, bounds.min.y, center.z + corner.z);
+        let b = corner - n * h.y;
+        (p.local_anchor_a, p.local_anchor_b) = if first { (a, b) } else { (b, a) };
+        p.point = t.p + b - n * (0.5 * gap);
+        p.separation = gap;
+        p.feature_id = FeatureId3d::new(1, 0x7f, 0xf0 | i as u8, false);
+    }
+    Some(m)
+}
 // For parallel world-axis faces SAT reduces to three interval gaps. Keep
 // edge/corner degeneracies on the general geometry path.
 fn aligned_faces(

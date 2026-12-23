@@ -32,6 +32,7 @@ pub use baryx_geom3d as geom;
 pub use baryx_core::dim::Dim3f32;
 #[cfg(feature = "f64-world")]
 pub use baryx_core::dim::Dim3f64;
+pub use baryx_core::graph::SolverOwner;
 pub use baryx_core::rollback::DigestMode;
 pub use baryx_core::{
     events::*,
@@ -47,6 +48,18 @@ pub use foundation::{
     simd::SimdMode,
 };
 pub use geom::{Box3d, Capsule3d, ConvexHull3d, Cylinder3d, Shape3d, Sphere3d, TriMesh3d};
+#[cfg(feature = "articulation")]
+pub mod articulation;
+#[cfg(feature = "articulation")]
+pub use articulation::{
+    ArticulationJoint, ArticulationTree, Base, Drive, JointState, LinkBody, SpatialVec6,
+};
+pub use geom::{
+    ConstraintPlane3d, CookedMeshBlob, FeatureId3d, HeightField3d, InternalEdgeRemovingCollector3d,
+    ScaledHeightField3d, ScaledShape3d, ShapeCastHit3d, ShapeCastStatus, solve_planes_3d,
+};
+#[cfg(feature = "articulation")]
+pub use world::{ArticulationId, ArticulationLinkId};
 mod body;
 mod joint;
 mod mass;
@@ -55,9 +68,12 @@ pub use baryx_foundation::math::{Aabb3, DVec3, Quat, Transform3, Vec3};
 pub use body::{BodyDesc3d, ShapeDesc3d, WorldPos3};
 pub use joint::{JointAxis3d, JointDesc3d, JointDrive3d, JointFrame3d, JointKind3d};
 pub use world::{
-    BodyPose3d, BodyRef3d, BodyWrite3d, CommandBuffer3d, ContactImpulse3d, QueryEpoch3d,
-    QueryFilter3d, QueryView3d, Snapshot, StaticChunkId, StepProfile3d, World3d, World3dCore,
-    World3dSnapshot, WorldRayHit3d,
+    BodyPose3d, BodyRef3d, BodyWrite3d, CommandBuffer3d, ConstraintRow, ConstraintStageContext,
+    ContactCollector3d, ContactImpulse3d, OneWaySurface3d, PhysicsHooks3d, QueryEpoch3d,
+    QueryFilter3d, QueryView3d, Snapshot, SolverContact3d, StaticChunkBlob3d, StaticChunkId,
+    StaticMeshSource3d, StepProfile3d, UserConstraint, UserConstraint3d, UserConstraintId, World3d,
+    World3dCore, World3dSnapshot, WorldPointProjection3d, WorldRayHit3d, WorldShapeCastHit3d,
+    prepare_static_chunk_heightfield, prepare_static_chunk_mesh,
 };
 #[cfg(feature = "f64-world")]
 pub use world::{World3dF64, World3dF64Snapshot};

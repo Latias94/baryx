@@ -1268,7 +1268,12 @@ fn owners(a: BodySlot, b: BodySlot) -> ([u32; 2], usize) {
     (ids, n)
 }
 impl<const W: usize, D: Rows<W>> Batch<W, D> {
-    fn prepare<P: WorldPos3>(&mut self, s: &State<P>, broad: &Broad, budget: &[Budget]) -> Res {
+    fn prepare<P: WorldPos3, const CUSTOM: bool>(
+        &mut self,
+        s: &State<P>,
+        broad: &Broad,
+        budget: &[Budget],
+    ) -> Res {
         let batch = self;
         let kind = D::KIND;
         batch.states = ([0; W], [0; W]);
@@ -1374,7 +1379,10 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                     hertz: s.config.contact_hertz,
                     zeta: s.config.contact_damping_ratio,
                     paired: m.point_count == 4
-                        && matches!((&da.shape, &db.shape), (Shape3d::Box(_), Shape3d::Box(_)))
+                        && (matches!(
+                            (da.shape.baked(), db.shape.baked()),
+                            (Shape3d::Box(_), Shape3d::Box(_))
+                        ) || m.points[0].feature_id == FeatureId3d::new(1, 0x7f, 0xf0, false))
                         && m.points
                             .iter()
                             .enumerate()
@@ -1385,6 +1393,12 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                     spin: w.spin,
                     ..Default::default()
                 };
+                if CUSTOM {
+                    let edit = broad.modified(p.start + t);
+                    c.friction = edit.friction;
+                    c.speed = edit.tangent_velocity;
+                    c.restitution = edit.restitution;
+                }
                 finite(c.friction.is_finite() && c.speed.is_finite())?;
                 let local = |d: &ShapeDesc3d, x: Vec3, center: Vec3| {
                     d.local_transform.p + d.local_transform.q.rotate(x) - center
@@ -1539,6 +1553,11 @@ impl<const W: usize> Pack<W> {
     ) -> Res {
         // Preparation only reads the world. No dynamic state may be scattered
         // until every batch has computed its endpoint indices and Jacobians.
+        let prepare = if !broad.modified_contacts {
+            Batch::<W, D>::prepare::<P, false>
+        } else {
+            Batch::<W, D>::prepare::<P, true>
+        };
         run_disjoint_color_stage(
             &mut [],
             &[()],
@@ -1550,7 +1569,7 @@ impl<const W: usize> Pack<W> {
             s.config.min_parallel_color_constraints,
             |mut chunk| {
                 chunk.for_each_batch(|batch, _, _| {
-                    batch.error = batch.prepare(s, broad, budget).err();
+                    batch.error = prepare(batch, s, broad, budget).err();
                 })
             },
         )?;
@@ -1806,6 +1825,19 @@ struct Context<'a, P> {
 }
 impl<P: WorldPos3> Context<'_, P> {
     fn run<S: Simd, const W: usize>(self, simd: S, pack: &mut Pack<W>) -> Res {
+        // Select once before entering substep and iteration loops. The rigid-only
+        // specialization contains no custom constraint calls or runtime checks.
+        if self.s.custom.is_empty() {
+            self.run_stages::<S, W, false>(simd, pack)
+        } else {
+            self.run_stages::<S, W, true>(simd, pack)
+        }
+    }
+    fn run_stages<S: Simd, const W: usize, const CUSTOM: bool>(
+        self,
+        simd: S,
+        pack: &mut Pack<W>,
+    ) -> Res {
         let s = self.s;
         let cfg = s.config;
         pack.build(s, self.graph, self.broad, self.budget, self.scheduler)?;
@@ -1913,6 +1945,16 @@ impl<P: WorldPos3> Context<'_, P> {
                 v.ang_vel = w.flush_subnormal();
             }
             run(&mut awake.states, read, Pass::Warm, 0)?;
+            if CUSTOM {
+                s.custom.run(
+                    &mut awake.states,
+                    s.tick,
+                    step,
+                    0,
+                    custom::Stage::Warm,
+                    cfg.enable_warm_starting,
+                )?;
+            }
             if step == 0 {
                 sanitize(&mut awake.states);
             }
@@ -1926,6 +1968,16 @@ impl<P: WorldPos3> Context<'_, P> {
             }
             for i in 0..iters {
                 run(&mut awake.states, read, Pass::Push, i)?;
+                if CUSTOM {
+                    s.custom.run(
+                        &mut awake.states,
+                        s.tick,
+                        step,
+                        i,
+                        custom::Stage::Push,
+                        cfg.enable_warm_starting,
+                    )?;
+                }
             }
             for (i, (v, r)) in awake.states.iter_mut().zip(self.budget.iter()).enumerate() {
                 if step >= r.steps {
@@ -1954,8 +2006,28 @@ impl<P: WorldPos3> Context<'_, P> {
             }
             for i in 0..iters {
                 run(&mut awake.states, read, Pass::Relax, i)?;
+                if CUSTOM {
+                    s.custom.run(
+                        &mut awake.states,
+                        s.tick,
+                        step,
+                        i,
+                        custom::Stage::Relax,
+                        cfg.enable_warm_starting,
+                    )?;
+                }
             }
             run(&mut awake.states, read, Pass::Finish, 0)?;
+            if CUSTOM {
+                s.custom.run(
+                    &mut awake.states,
+                    s.tick,
+                    step,
+                    0,
+                    custom::Stage::Store,
+                    cfg.enable_warm_starting,
+                )?;
+            }
         }
         self.profile.mark(5);
         pack.store(s, self.events)?;
@@ -2037,6 +2109,7 @@ impl<P: WorldPos3> World3dCore<P> {
                         .iter()
                         .map(|l| (l.desc.body_a.index, l.desc.body_b.index)),
                 )
+                .chain(s.custom.edges())
         };
         self.profile.splits = 0;
         while g.next_split().is_some() {
@@ -2105,6 +2178,12 @@ impl<P: WorldPos3> World3dCore<P> {
                     request(id, d.extra_substeps, d.extra_solver_iterations);
                 }
             }
+        }
+        if !s.custom.is_empty() {
+            let mut blocks = ::core::mem::take(&mut s.custom);
+            let result = blocks.prepare(s, graph, g, dt);
+            s.custom = blocks;
+            result?;
         }
         graph.sort_mesh_contacts();
         if cfg.enable_determinism_log {

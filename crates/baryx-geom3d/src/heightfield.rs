@@ -34,6 +34,10 @@ pub struct HeightField3d {
     mirrored: bool,
 }
 impl HeightField3d {
+    /// Row-major local height samples before scaling.
+    pub fn samples(&self) -> &[f32] {
+        &self.heights
+    }
     /// Builds an immutable grid. Hole bits are least significant first, one per row-major cell.
     /// Materials, when present, contain exactly one ID per cell.
     pub fn try_new(
@@ -71,6 +75,10 @@ impl HeightField3d {
         {
             return Err(InvalidParameter);
         }
+        // Normalize unused tail bits and an empty mask. Equivalent grids must
+        // select identical support patches and contribute the same digest.
+        let holes =
+            holes.filter(|mask| (0..cells as usize).any(|i| mask[i / 8] & (1 << (i % 8)) != 0));
         for h in &mut heights {
             *h = flush_subnormal_f32(*h);
         }
@@ -197,6 +205,10 @@ impl HeightField3d {
     /// Sample spacing and height multiplier.
     pub fn scale(&self) -> Vec3 {
         self.scale
+    }
+    /// Whether the entire grid is a single, unperforated horizontal rectangle.
+    pub fn is_planar_rectangle(&self) -> bool {
+        self.holes.is_none() && self.bounds.min.y == self.bounds.max.y
     }
     /// Grid bounds including samples belonging to holes.
     pub fn local_aabb(&self) -> Aabb3 {
@@ -485,7 +497,7 @@ pub fn collide_shape_heightfield_3d(
     });
     let pad = Vec3::splat(margin);
     hf.visit(Aabb3::new(b.min - pad, b.max + pad), mode, |f| {
-        let m = triangle_patch(a, ta, f, tb, margin, mode);
+        let m = triangle_patch(a.baked(), ta, f, tb, margin, mode);
         if m.point_count > 0 {
             out.push((f.id, m.translated(origin)))
         }

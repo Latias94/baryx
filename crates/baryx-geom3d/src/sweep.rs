@@ -389,17 +389,110 @@ pub fn cast_shape_nonlinear_3d(
     max_iterations: u32,
     mode: SimdMode,
 ) -> Option<ShapeCastHit3d> {
+    let mut best = None;
+    visit_cast_hits_3d(
+        a,
+        ta,
+        d,
+        angular,
+        b,
+        tb,
+        max_fraction,
+        max_iterations,
+        mode,
+        |hit| {
+            if best
+                .as_ref()
+                .is_none_or(|old| cmp_cast_hit_3d(&hit, old).is_lt())
+            {
+                best = Some(hit);
+            }
+        },
+    );
+    best
+}
+/// Visit every candidate primitive so rejecting one triangle cannot hide its neighbors.
+#[allow(clippy::too_many_arguments)]
+pub fn visit_cast_hits_3d(
+    a: &Shape3d,
+    ta: Transform3,
+    d: Vec3,
+    angular: Vec3,
+    b: &Shape3d,
+    tb: Transform3,
+    max_fraction: f32,
+    max_iterations: u32,
+    mode: SimdMode,
+    emit: impl FnMut(ShapeCastHit3d),
+) {
+    let b = b.baked();
+    if b.validate().is_err() {
+        return;
+    }
+    let Some(motion) = Motion::new(a, ta, d, angular, tb, max_fraction, max_iterations, mode)
+    else {
+        return;
+    };
+    motion.visit(b, emit)
+}
+/// Sweep a compound child about a moving center of mass. The arm runs from the
+/// pivot to the child's initial origin, expressed in world axes.
+#[allow(clippy::too_many_arguments)]
+pub fn cast_shape_about_pivot_3d(
+    a: &Shape3d,
+    ta: Transform3,
+    d: Vec3,
+    angular: Vec3,
+    arm: Vec3,
+    b: &Shape3d,
+    tb: Transform3,
+    end: f32,
+    mode: SimdMode,
+) -> Option<ShapeCastHit3d> {
+    let b = b.baked();
     b.validate().ok()?;
-    let motion = Motion::new(a, ta, d, angular, tb, max_fraction, max_iterations, mode)?;
-    if let Shape3d::TriMesh(m) = b {
-        let mut best = None;
-        m.bvh()
-            .query_aabb_with(motion.bounds(), CollisionFilter::ALL, mode, |i| {
-                motion.test_face(m.face(i as usize), &mut best)
-            });
-        best
-    } else {
-        motion.advance(&convex(b, mode)?, Some(b), None)
+    let mut motion = Motion::new(a, ta, d, angular, tb, end, 128, mode)?;
+    motion.arm = arm;
+    motion.radius += arm.length();
+    if !motion.radius.is_finite() {
+        return None;
+    }
+    let mut best = None;
+    motion.visit(b, |hit| {
+        if hit.status == ShapeCastStatus::Hit
+            && best
+                .as_ref()
+                .is_none_or(|old| cmp_cast_hit_3d(&hit, old).is_lt())
+        {
+            best = Some(hit)
+        }
+    });
+    best
+}
+impl Motion<'_> {
+    fn visit(&self, b: &Shape3d, mut emit: impl FnMut(ShapeCastHit3d)) {
+        let mode = self.mode;
+        let mut face = |f: SurfaceTriangle| {
+            if let Some(hit) = self.advance(&f.vertices, None, Some(f)) {
+                emit(hit)
+            }
+        };
+        match b {
+            Shape3d::HeightField(h) => h.visit(self.bounds(), mode, face),
+            Shape3d::TriMesh(m) => {
+                m.bvh()
+                    .query_aabb_with(self.bounds(), CollisionFilter::ALL, mode, |i| {
+                        face(m.face(i as usize))
+                    })
+            }
+            _ => {
+                if let Some(target) = convex(b, mode)
+                    && let Some(hit) = self.advance(&target, Some(b), None)
+                {
+                    emit(hit)
+                }
+            }
+        }
     }
 }
 /// Linear convex cast against non-hole terrain triangles.
@@ -428,6 +521,7 @@ struct Motion<'a> {
     iterations: u32,
     mode: SimdMode,
     radius: f32,
+    arm: Vec3,
 }
 impl<'a> Motion<'a> {
     #[allow(clippy::too_many_arguments)]
@@ -441,6 +535,7 @@ impl<'a> Motion<'a> {
         iterations: u32,
         mode: SimdMode,
     ) -> Option<Self> {
+        let shape = shape.baked();
         if shape.is_concave()
             || shape.validate().is_err()
             || !valid_tf(start)
@@ -467,11 +562,14 @@ impl<'a> Motion<'a> {
             iterations: iterations.min(4096),
             mode,
             radius,
+            arm: Vec3::ZERO,
         })
     }
     fn bounds(&self) -> Aabb3 {
         let q = self.target.q.conjugate();
-        let start = wide(self.start.p).sub(wide(self.target.p));
+        let start = wide(self.start.p)
+            .sub(wide(self.target.p))
+            .sub(wide(self.arm));
         let end = start.add(wide(self.d).scale(self.end as f64));
         let bounds = if self.angular == Vec3::ZERO {
             self.shape.compute_aabb(Transform3 {
@@ -520,20 +618,23 @@ impl<'a> Motion<'a> {
         let mut time = 0.0_f64;
         let mut last = None;
         for _ in 0..self.iterations {
-            let shift = motion.scale(time);
-            let relative = offset.sub(shift);
-            let origin = start.add(shift);
+            let mut shift = motion.scale(time);
+            let mut arm = self.arm;
             let mut qa = Transform3 {
                 p: Vec3::ZERO,
                 ..self.start
             };
             if angle > 0. && time > 0. {
-                qa.q = (Quat::from_axis_angle(
+                let dq = Quat::from_axis_angle(
                     self.angular.normalize_or_zero(),
                     (angle as f64 * time) as f32,
-                ) * qa.q)
-                    .normalize();
+                );
+                qa.q = (dq * qa.q).normalize();
+                arm = dq.rotate(self.arm);
+                shift = shift.add(wide(arm).sub(wide(self.arm)));
             }
+            let relative = offset.sub(shift);
+            let origin = start.add(shift);
             let tb = Transform3 {
                 p: relative.narrow(),
                 ..self.target
@@ -565,7 +666,7 @@ impl<'a> Motion<'a> {
                     collide_shapes_3d(self.shape, qa, solid?, tb, EPS * 4., self.mode)
                 };
                 let speed =
-                    |anchor| (-m.normal).dot(self.d + self.angular.cross(world(qa, anchor)));
+                    |anchor| (-m.normal).dot(self.d + self.angular.cross(arm + world(qa, anchor)));
                 if let Some(p) = m.points().iter().min_by(|p, q| {
                     let initial = if time == 0. {
                         (p.separation >= 0.)
@@ -612,13 +713,20 @@ impl<'a> Motion<'a> {
                 let r = tb.q.rotate(f.normal);
                 if back { -r } else { r }
             });
-            let status = if unresolved || gap > EPS * 4. {
+            let status = if unresolved
+                || gap > EPS * 4.
+                || (time == 0.
+                    && gap > 8. * f32::EPSILON
+                    && angle == 0.
+                    && self.d != Vec3::ZERO
+                    && plane(n).0 > 0.)
+            {
                 ShapeCastStatus::IterationCap
             } else if time == 0. && gap < 0. {
                 ShapeCastStatus::InitialOverlap
             } else if angle == 0. && self.d == Vec3::ZERO {
                 ShapeCastStatus::ZeroMotion
-            } else if time == 0. && n.dot(self.d + self.angular.cross(x)) > 0. {
+            } else if time == 0. && n.dot(self.d + self.angular.cross(arm + x)) > 0. {
                 ShapeCastStatus::Separating
             } else {
                 ShapeCastStatus::Hit
@@ -750,12 +858,12 @@ pub fn project_point_3d(
                 rounded(closest, h.radius(), n)
             }
         }
-        Shape3d::TriMesh(m) => {
+        Shape3d::Scaled(s) => return project_point_3d(s.shape(), tf, point, _mode),
+        Shape3d::TriMesh(_) | Shape3d::HeightField(_) => {
             let p = crate::precision::rotate(tf.q.conjugate(), wide(point).sub(wide(tf.p)));
             let mut best = (f64::INFINITY, p, Vec3::Y);
             let mut subshape = 0;
-            for i in 0..m.indices().len() {
-                let f = m.face(i);
+            let mut project = |f: SurfaceTriangle| {
                 let [a, b, c] = f.vertices.map(wide);
                 let edges = [(a, b), (b, c), (c, a)];
                 let n = crate::trimesh::area_vector(f.vertices);
@@ -780,6 +888,15 @@ pub fn project_point_3d(
                         test(crate::precision::closest_segment(u, v, p));
                     }
                 }
+            };
+            match shape {
+                Shape3d::TriMesh(m) => {
+                    for i in 0..m.indices().len() {
+                        project(m.face(i))
+                    }
+                }
+                Shape3d::HeightField(h) => h.visit(h.local_aabb(), _mode, project),
+                _ => (),
             }
             let distance = crate::precision::sqrt(best.0) as f32;
             let point = crate::precision::rotate(tf.q, best.1)

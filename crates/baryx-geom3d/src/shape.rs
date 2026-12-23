@@ -237,8 +237,28 @@ pub enum Shape3d {
     ConvexHull(Arc<ConvexHull3d>),
     /// Static triangle surface.
     TriMesh(Arc<TriMesh3d>),
+    /// Immutable, possibly perforated terrain.
+    HeightField(Arc<crate::HeightField3d>),
+    /// Signed scale baked once into a non-scaled asset.
+    Scaled(Arc<crate::ScaledShape3d>),
 }
 impl Shape3d {
+    /// Resolves an instance to the geometry used by collision kernels.
+    #[inline]
+    pub fn baked(&self) -> &Self {
+        match self {
+            Self::Scaled(s) => s.shape(),
+            _ => self,
+        }
+    }
+    /// World-space bounds after applying the instance transform.
+    pub fn world_aabb(&self, tf: Transform3) -> Aabb3 {
+        self.compute_aabb(tf)
+    }
+    /// Mass properties of the baked geometry.
+    pub fn mass_properties(&self, density: f32) -> MassProperties3d {
+        self.compute_mass_properties(density)
+    }
     /// Revalidates mutable descriptors. Cooked shapes are valid by construction.
     pub fn validate(&self) -> Result<(), PhysicsError> {
         match self {
@@ -246,12 +266,15 @@ impl Shape3d {
             Self::Box(s) => s.validate(),
             Self::Cylinder(s) => s.validate(),
             Self::Capsule(s) => s.validate(),
-            Self::ConvexHull(_) | Self::TriMesh(_) => Ok(()),
+            Self::Scaled(_) | Self::HeightField(_) | Self::ConvexHull(_) | Self::TriMesh(_) => {
+                Ok(())
+            }
         }
     }
     /// Whether the geometry requires static mesh traversal.
+    #[inline]
     pub fn is_concave(&self) -> bool {
-        matches!(self, Self::TriMesh(_))
+        matches!(self.baked(), Self::TriMesh(_) | Self::HeightField(_))
     }
     /// Conservative world bounds including the collision margin. Invalid input yields empty bounds.
     pub fn compute_aabb(&self, tf: Transform3) -> Aabb3 {
@@ -290,6 +313,8 @@ impl Shape3d {
                 }
                 bounds
             }
+            Self::HeightField(h) => return h.world_aabb(tf),
+            Self::Scaled(s) => return s.world_aabb(tf),
             Self::TriMesh(m) => {
                 let b = m.bvh().root_bounds();
                 if q.x == 0. && q.y == 0. && q.z == 0. {
@@ -365,7 +390,8 @@ impl Shape3d {
                 let u = h.unit_mass();
                 MassProperties3d::new(u.mass * density, u.center, scaled(u.inertia, density))
             }
-            Self::TriMesh(_) => MassProperties3d::default(),
+            Self::Scaled(s) => s.mass_properties(density),
+            Self::HeightField(_) | Self::TriMesh(_) => MassProperties3d::default(),
         }
     }
 }

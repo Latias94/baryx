@@ -54,6 +54,7 @@ bytemuck = { version = "1.25", default-features = false, features = ["derive"] }
 glam = { version = "0.34", default-features = false, features = ["libm", "f64"] }
 
 [features]
+articulation = ["baryx-3d?/articulation"]
 default = ["std", "2d", "3d"]
 std = [
     "baryx-foundation/std",
