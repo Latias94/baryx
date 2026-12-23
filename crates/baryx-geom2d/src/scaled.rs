@@ -89,6 +89,17 @@ impl ScaledShape2d {
         {
             return Err(NonFinite);
         }
+        // Solid mass and both tensors must be representable at unit density.
+        if !matches!(shape, Shape2d::Segment(_) | Shape2d::ChainSegment(_)) {
+            let m = shape.compute_mass_properties(1.);
+            if !m.center.is_finite()
+                || ![m.mass, m.inv_mass, m.inertia, m.inv_inertia]
+                    .iter()
+                    .all(|&v| v.is_finite() && v > 0.)
+            {
+                return Err(NonFinite);
+            }
+        }
         Ok(Self { shape, scale })
     }
     /// Signed instance scale.

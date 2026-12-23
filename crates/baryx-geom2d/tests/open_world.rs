@@ -341,3 +341,6 @@ fn far_origin_preserves_fraction_and_manifold_witnesses() {
     assert_eq!(sample.subshape, 9);
     assert!(ShapeCastHit2d::from_manifold(&m, usize::MAX, ta, tb, 9).is_none());
 }
+
+#[path = "open_world/audit.rs"]
+mod audit;

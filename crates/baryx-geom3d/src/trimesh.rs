@@ -4,7 +4,7 @@ use alloc::{vec, vec::Vec};
 use baryx_foundation::{
     bvh::{Bvh4Leaf3d, Bvh4Tree3d, CHILD_INDEX_MASK, CollisionFilter},
     error::PhysicsError,
-    math::{Aabb3, Vec3, acos, clamp_f32},
+    math::{Aabb3, DVec3, Vec3, acos, clamp_f32},
 };
 
 /// Immutable two-sided triangle soup. Indices and leaf IDs refer to the compacted triangles.
@@ -70,15 +70,7 @@ impl TriMesh3d {
             let original = next_id;
             next_id += 1;
             let [a, b, c] = ids.map(|i| vertices[i as usize]);
-            // Canonical cyclic order makes the arithmetic independent of the first index.
-            let mut cyclic = ids;
-            if ids[1] < ids[0] && ids[1] <= ids[2] {
-                cyclic.rotate_left(1);
-            } else if ids[2] < ids[0] && ids[2] < ids[1] {
-                cyclic.rotate_left(2);
-            }
-            let [x, y, z] = cyclic.map(|id| wide(vertices[id as usize]));
-            let normal = y.sub(x).cross(z.sub(x)).unit();
+            let normal = triangle_normal([a, b, c]);
             if normal == Vec3::ZERO {
                 return false;
             }
@@ -177,7 +169,7 @@ impl TriMesh3d {
         &self.normals
     }
     /// Per-edge codes for 01, 12, 20. Zero denotes an open or reversed edge,
-    /// -1 a smooth seam, and larger magnitudes encode convex (+) or concave (-) front folds.
+    /// -1 a smooth seam, positive codes convex folds and codes below -1 concave folds.
     pub fn edge_angles(&self) -> &[[i8; 3]] {
         &self.edge_angles
     }
@@ -205,22 +197,38 @@ impl TriMesh3d {
     }
 }
 pub(crate) fn triangle_normal(points: [Vec3; 3]) -> Vec3 {
-    let [a, b, c] = points.map(wide);
-    b.sub(a).cross(c.sub(a)).unit()
+    area_vector(points).unit()
+}
+pub(crate) fn area_vector(points: [Vec3; 3]) -> DVec3 {
+    // Minimize the product of the incident lengths (largest sine). A coordinate
+    // tie break is independent of vertex indices and works for unindexed halos.
+    let v = points.map(wide);
+    let mut best = f64::INFINITY;
+    let mut key = [u32::MAX; 3];
+    let mut normal = DVec3::ZERO;
+    for (i, p) in points.into_iter().enumerate() {
+        let a = v[(i + 1) % 3].sub(v[i]);
+        let b = v[(i + 2) % 3].sub(v[i]);
+        let cost = a.norm2() * b.norm2();
+        let bits = [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()];
+        if (cost, bits) < (best, key) {
+            best = cost;
+            key = bits;
+            normal = a.cross(b);
+        }
+    }
+    normal
 }
 pub(crate) fn dihedral(a: Vec3, b: Vec3, dir: Vec3) -> i8 {
     let cos = clamp_f32(a.dot(b), -1.0, 1.0);
-    if cos >= 0.996 {
+    let turn = wide(a).cross(wide(b)).dot(wide(dir));
+    if cos >= 0.996 && turn <= 0. {
         -1
     } else if cos <= -0.999848 {
         0
     } else {
         let angle = (acos(cos) * (126.0 / core::f32::consts::PI)) as i8 + 1;
-        if a.cross(b).dot(dir) < 0.0 {
-            -angle
-        } else {
-            angle
-        }
+        if turn < 0.0 { -angle } else { angle }
     }
 }
 #[derive(Clone, Copy)]

@@ -1,8 +1,12 @@
 //! Continuous convex queries and moving-body seam filtering.
+use crate::precision::{Vector64, wide};
 use crate::{FeatureId, Manifold2d, Shape2d, collide_shapes_2d, point_in_shape_2d};
 use alloc::vec::Vec;
 use baryx_foundation::{
-    math::{Rot2, Transform2, Vec2, abs_f32, clamp_f32, flush_subnormal_f32, min_f32},
+    math::{
+        DVec2, Rot2, Transform2, Vec2, abs_f32, clamp_f32, clamp_f64, flush_subnormal_f32, max_f64,
+        min_f64, narrow_down_f32, narrow_up_f32,
+    },
     simd::SimdMode,
 };
 use core::cmp::Ordering;
@@ -15,7 +19,7 @@ pub enum ShapeCastStatus2d {
     InitialOverlap,
     /// Starting in contact and moving away.
     Separating,
-    /// Stationary touching or overlapping pair.
+    /// Stationary touching pair.
     ZeroMotion,
     /// Last conservative sample, not a confirmed impact.
     IterationCap,
@@ -24,7 +28,7 @@ pub enum ShapeCastStatus2d {
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ShapeCastHit2d {
-    /// Fraction of the full motion.
+    /// Fraction of the full motion, rounded down from the sampled time.
     pub fraction: f32,
     /// Moving shape surface point.
     pub witness_query: Vec2,
@@ -36,6 +40,11 @@ pub struct ShapeCastHit2d {
     pub surface_normal: Vec2,
     /// Signed distance along the contact normal.
     pub separation: f32,
+    // Only linear casts can extrapolate a supporting witness to a later fraction.
+    translation: Option<Vec2>,
+    /// Caller-assigned stable target identity for cross-body collection. Defaults to zero.
+    /// Set this to a unique ID per target before calling the collector's add methods.
+    pub target_id: u64,
     /// Stable target primitive ID.
     pub subshape: u32,
     /// Persistent narrowphase feature key.
@@ -76,6 +85,8 @@ impl ShapeCastHit2d {
             contact_normal: n,
             surface_normal: n,
             separation: flush_subnormal_f32(p.separation),
+            translation: None,
+            target_id: 0,
             subshape,
             feature: p.feature_id,
             status: ShapeCastStatus2d::ZeroMotion,
@@ -83,11 +94,12 @@ impl ShapeCastHit2d {
         })
     }
 }
-/// Earlier fractions then deeper contacts then stable primitive and feature IDs.
+/// Earlier fractions then deeper contacts then stable target, primitive and feature IDs.
 pub fn cmp_cast_hit_2d(a: &ShapeCastHit2d, b: &ShapeCastHit2d) -> Ordering {
     (a.fraction + 0.)
         .total_cmp(&(b.fraction + 0.))
         .then((a.separation + 0.).total_cmp(&(b.separation + 0.)))
+        .then(a.target_id.cmp(&b.target_id))
         .then(a.subshape.cmp(&b.subshape))
         .then(a.feature.cmp(&b.feature))
 }
@@ -138,9 +150,11 @@ impl ConstraintPlane2d {
 pub fn solve_planes_2d(planes: &[ConstraintPlane2d], velocity: Vec2, max_velocity: Vec2) -> Vec2 {
     if !velocity.is_finite()
         || !max_velocity.is_finite()
-        || planes
-            .iter()
-            .any(|p| !p.normal.is_finite() || !p.offset.is_finite())
+        || planes.iter().any(|p| {
+            !p.normal.is_finite()
+                || !p.offset.is_finite()
+                || (p.normal == Vec2::ZERO && p.offset > 0.)
+        })
     {
         return Vec2::ZERO;
     }
@@ -162,46 +176,76 @@ pub fn solve_planes_2d(planes: &[ConstraintPlane2d], velocity: Vec2, max_velocit
                     },
                 ]
             }))
+            .filter_map(|p| {
+                let n = wide(p.normal);
+                let scale = max_f64(n.x.abs(), n.y.abs());
+                (scale > 0.).then(|| (n.scale(1. / scale), p.offset as f64 / scale))
+            })
     };
-    let mut best = Vec2::ZERO;
-    let mut cost = f32::INFINITY;
-    let feasible =
-        |v: Vec2| constraints().all(|p| v.dot(p.normal) >= p.offset - 1.0e-6 * p.normal.length());
-    if feasible(velocity) {
-        return velocity.min(cap).max(-cap).flush_subnormal();
+    let input = wide(velocity);
+    if constraints().all(|(n, o)| n.dot(input) >= o) {
+        return velocity.flush_subnormal();
     }
-    let mut consider = |v: Vec2| {
-        let d = (v - velocity).length_squared();
-        if d < cost && v.is_finite() && feasible(v) {
+    let mut best = DVec2::ZERO;
+    let mut cost = f64::INFINITY;
+    let mut consider = |mut v: DVec2| {
+        if !v.is_finite() {
+            return;
+        }
+        // Allow only dot-product roundoff, then repair the residual in wide precision.
+        for (n, o) in constraints() {
+            let deficit = o - n.dot(v);
+            if deficit > 0. {
+                let magnitude = o.abs() + (n.x * v.x).abs() + (n.y * v.y).abs();
+                if deficit > 32. * f64::EPSILON * magnitude {
+                    return;
+                }
+                v = v.add(n.scale(deficit / n.norm2()));
+            }
+        }
+        let d = v.sub(input).norm2();
+        if d < cost {
             best = v;
             cost = d;
         }
     };
-    for (i, a) in constraints().enumerate() {
-        let n = a.normal;
-        let nn = n.length_squared();
-        if nn == 0. {
-            continue;
-        }
-        let u = velocity + n * ((a.offset - velocity.dot(n)) / nn);
-        consider(u);
-        for b in constraints().take(i) {
-            let m = b.normal;
-            let det = n.perp_dot(m);
-            if abs_f32(det) > 1.0e-6 * n.length() * m.length() {
-                consider(
-                    Vec2::new(
-                        a.offset * m.y - b.offset * n.y,
-                        b.offset * n.x - a.offset * m.x,
-                    ) * (1. / det),
-                )
+    for (i, (n, h)) in constraints().enumerate() {
+        // Build the tangent component directly to avoid cancellation near rest.
+        let tangent = DVec2::new(-n.y, n.x).scale(n.cross(input));
+        consider(tangent.add(n.scale(h)).scale(1. / n.norm2()));
+        for (m, k) in constraints().take(i) {
+            let det = n.cross(m);
+            if det != 0. {
+                consider(DVec2::new(
+                    (h * m.y - k * n.y) / det,
+                    (k * n.x - h * m.x) / det,
+                ));
             }
         }
     }
-    best.min(cap).max(-cap).flush_subnormal()
+    // Nearest rounding can put a boundary solution just outside a wall.
+    // Prefer a feasible corner of its f32 rounding cell when one exists.
+    let mut rounded = best.narrow().min(cap).max(-cap).flush_subnormal();
+    let feasible = |v| constraints().all(|(n, o)| n.dot(wide(v)) >= o);
+    if !feasible(rounded) {
+        let ends = |x| [narrow_down_f32(x), narrow_up_f32(x)];
+        let mut error = f64::INFINITY;
+        for x in ends(best.x) {
+            for y in ends(best.y) {
+                let v = Vec2::new(x, y).flush_subnormal();
+                let diff = wide(v).sub(best).norm2();
+                if diff < error && feasible(v) {
+                    rounded = v;
+                    error = diff;
+                }
+            }
+        }
+    }
+    rounded
 }
 /// Moving-query scratch. Retain across all target bodies and flush once. The caller
 /// identifies supporting face hits and candidate edge/vertex hits explicitly.
+/// Assign each hit its stable target_id before collecting across bodies.
 /// Welding requires equal material and layer, a nearby coplanar witness and an
 /// oblique normal in the face's outward hemisphere. Vertical steps survive.
 #[derive(Default, Debug)]
@@ -234,17 +278,34 @@ impl InternalEdgeRemovingCollector2d {
                 // A buried edge leans back into the supporting patch. A normal
                 // pointing away from it can be a genuine outside corner.
                 let tangent = edge.contact_normal - n * cos;
+                let dt = edge.fraction - face.fraction;
+                // A linear slide into a coplanar seam may reach the edge later.
+                // Extrapolate the same support and require it to remain on this patch.
+                let supported = dt == 0.
+                    || (dt > 0.
+                        && face.translation == edge.translation
+                        && face.translation.is_some_and(|d| {
+                            let shift = d * dt;
+                            let centers = edge.witness_query - face.witness_query
+                                + (edge.contact_normal - face.contact_normal) * radius;
+                            shift.dot(n) <= 0.
+                                && shift.length_squared() <= radius * radius
+                                && (centers - shift).length_squared() <= 1.0e-8
+                        }));
                 mat == m
                     && layer == l
                     && radius.is_finite()
                     && radius >= 0.
-                    && face.fraction <= edge.fraction + 1.0e-5
+                    && supported
                     && abs_f32(delta.dot(n)) <= 1.0e-4
                     && delta.length_squared() <= radius * radius
                     && cos > 1.0e-5
                     && tangent.length_squared() > 1.0e-12
                     && tangent.dot(delta) <= 1.0e-6
-                    && face.status != ShapeCastStatus2d::IterationCap
+                    && !matches!(
+                        face.status,
+                        ShapeCastStatus2d::IterationCap | ShapeCastStatus2d::Separating
+                    )
                     && edge.status != ShapeCastStatus2d::IterationCap
             });
             if !hidden {
@@ -285,7 +346,23 @@ pub fn collide_shape_2d(
     {
         return Manifold2d::default();
     }
-    collide_shapes_2d(a, ta, b, tb, margin)
+    let mut m = collide_shapes_2d(
+        a,
+        Transform2 {
+            p: Vec2::ZERO,
+            ..ta
+        },
+        b,
+        Transform2 {
+            p: tb.p - ta.p,
+            ..tb
+        },
+        margin,
+    );
+    for p in m.points_mut() {
+        p.point = (p.point + ta.p).flush_subnormal();
+    }
+    m
 }
 /// Tests touching or penetration, respecting chain sidedness.
 pub fn overlap_shape_2d(
@@ -424,39 +501,69 @@ pub fn cast_shape_nonlinear_2d(
     }
     a.validate().ok()?;
     b.validate().ok()?;
-    let bounds = a.compute_aabb(Transform2::default());
-    let spin = abs_f32(angle) * bounds.min.abs().max(bounds.max.abs()).length();
+    // The round skin is rotation invariant. Only the core contributes angular speed.
+    let spin = Core::new(a, Transform2::default())
+        .points()
+        .iter()
+        .map(|v| v.length() as f64)
+        .fold(0., max_f64)
+        * angle.abs() as f64;
+    let end = end as f64;
+    let offset = wide(target.p).sub(wide(start.p));
+    let motion = wide(d);
+    let target_core = Core::new(
+        b,
+        Transform2 {
+            p: Vec2::ZERO,
+            ..target
+        },
+    );
+    let mut rejected = false;
     if !spin.is_finite() {
         return None;
     }
-    let mut time = 0.;
+    let mut time = 0.0_f64;
     let mut last = None;
     const EPS: f32 = 4.0e-6;
     for _ in 0..iterations.min(4096) {
-        let origin = start.p + d * time;
+        let shift = motion.scale(time);
+        let origin = wide(start.p).add(shift);
+        let relative = offset.sub(shift);
         let ta = Transform2 {
             p: Vec2::ZERO,
             q: if angle == 0. || time == 0. {
                 start.q
             } else {
-                (Rot2::from_radians(angle * time) * start.q).normalize()
+                (Rot2::from_radians((angle as f64 * time) as f32) * start.q).normalize()
             },
         };
         let tb = Transform2 {
-            p: (target.p - start.p) - d * time,
+            p: relative.narrow(),
             ..target
         };
-        let (mut gap, mut n, mut x, mut y) = Core::new(a, ta).separate(&Core::new(b, tb));
+        let ca = Core::new(a, ta);
+        let (mut gap, mut n, mut x, mut y) = ca.separate(&Core::new(b, tb));
         if !gap.is_finite() {
             return None;
         }
         let mut feature = FeatureId::default();
         let mut status = ShapeCastStatus2d::IterationCap;
-        if gap <= EPS {
+        if gap > EPS {
+            rejected = false;
+        }
+        if gap <= EPS && !rejected {
             let m = collide_shapes_2d(a, ta, b, tb, EPS * 2.);
+            let speed = |anchor| (-m.normal).dot(d + perp(world(ta, anchor)) * angle);
             if let Some(p) = m.points().iter().min_by(|p, q| {
-                p.separation
-                    .total_cmp(&q.separation)
+                let initial = if time == 0. {
+                    (p.separation >= 0.)
+                        .cmp(&(q.separation >= 0.))
+                        .then_with(|| speed(p.local_anchor_a).total_cmp(&speed(q.local_anchor_a)))
+                } else {
+                    Ordering::Equal
+                };
+                initial
+                    .then(p.separation.total_cmp(&q.separation))
                     .then(p.feature_id.cmp(&q.feature_id))
             }) {
                 x = world(ta, p.local_anchor_a);
@@ -465,12 +572,17 @@ pub fn cast_shape_nonlinear_2d(
                 n = -m.normal;
                 feature = p.feature_id;
             } else if matches!(b, Shape2d::ChainSegment(_)) {
-                return None;
+                if spin == 0. {
+                    return None;
+                }
+                rejected = true;
             }
-            status = if angle == 0. && d == Vec2::ZERO {
-                ShapeCastStatus2d::ZeroMotion
-            } else if time == 0. && gap < -EPS {
+            status = if rejected {
+                ShapeCastStatus2d::IterationCap
+            } else if time == 0. && gap < 0. {
                 ShapeCastStatus2d::InitialOverlap
+            } else if angle == 0. && d == Vec2::ZERO {
+                ShapeCastStatus2d::ZeroMotion
             } else if time == 0. && n.dot(d + perp(x) * angle) > 0. {
                 ShapeCastStatus2d::Separating
             } else {
@@ -487,9 +599,11 @@ pub fn cast_shape_nonlinear_2d(
             _ => (n, false),
         };
         let hit = ShapeCastHit2d {
-            fraction: flush_subnormal_f32(time),
-            witness_query: (origin + x).flush_subnormal(),
-            witness_target: (origin + y).flush_subnormal(),
+            target_id: 0,
+            translation: (angle == 0.).then_some(d),
+            fraction: flush_subnormal_f32(narrow_down_f32(time)),
+            witness_query: origin.add(wide(x)).narrow(),
+            witness_target: origin.add(wide(y)).narrow(),
             contact_normal: n.flush_subnormal(),
             surface_normal: surface.flush_subnormal(),
             separation: flush_subnormal_f32(gap),
@@ -504,12 +618,42 @@ pub fn cast_shape_nonlinear_2d(
         if status != ShapeCastStatus2d::IterationCap {
             return Some(hit);
         }
-        let speed = spin - d.dot(n);
-        if speed <= 0. || time >= end || gap > (end - time) * speed + EPS {
-            return None;
-        }
         last = Some(hit);
-        let next = min_f32(time + gap / speed, end);
+        let step = if rejected {
+            if time >= end {
+                return None;
+            }
+            // Skip only this connected contact interval. Penetration divided by
+            // the maximum point speed bounds time to exit. Cross the tolerance
+            // band in bounded increments, then resume ordinary advancement.
+            max_f64(-gap as f64, 2. * EPS as f64) / (spin + d.length() as f64)
+        } else {
+            // Evaluate the support plane before adding the relative translation
+            // or rounding either skin. (1+|n|^2)/2 bounds |n| from above.
+            let axis = wide(n);
+            let len = (1. + axis.norm2()) * 0.5;
+            let near = ca
+                .points()
+                .iter()
+                .map(|&p| wide(p).dot(axis))
+                .fold(f64::INFINITY, min_f64);
+            let far = target_core
+                .points()
+                .iter()
+                .map(|&p| wide(p).dot(axis))
+                .fold(f64::NEG_INFINITY, max_f64);
+            let lower =
+                near - far - relative.dot(axis) - (ca.r as f64 + target_core.r as f64) * len;
+            let speed = spin * len - motion.dot(axis);
+            if lower <= 0. {
+                break;
+            }
+            if speed <= 0. || time >= end || lower > (end - time) * speed + EPS as f64 {
+                return None;
+            }
+            lower / speed
+        };
+        let next = min_f64((time + step).next_down(), end);
         if next <= time {
             break;
         }
@@ -528,6 +672,46 @@ pub fn project_point_2d(
         return PointProjection2d::invalid();
     }
     let p = tf.q.inv_rotate(point - tf.p);
+    if let Shape2d::Capsule(c) = shape {
+        let ab = wide(c.b).sub(wide(c.a));
+        let ap = wide(p).sub(wide(c.a));
+        let t = if ab.norm2() > 0. {
+            clamp_f64(ap.dot(ab) / ab.norm2(), 0., 1.)
+        } else {
+            0.
+        };
+        let axis = wide(c.a).add(ab.scale(t));
+        let delta = wide(p).sub(axis);
+        let mut n = if t > 0. && t < 1. {
+            // Projected residuals along a long axis can swamp a zero radial
+            // vector. Use the oriented area directly, with a stable medial tie.
+            let side = ab.cross(ap);
+            let tol = 8. * f64::EPSILON * ((ab.x * ap.y).abs() + (ab.y * ap.x).abs());
+            let left = perp(ab.narrow()).normalize_or_zero();
+            if side < -tol { -left } else { left }
+        } else {
+            delta.narrow().normalize_or_zero()
+        };
+        if n == Vec2::ZERO {
+            n = perp(ab.narrow()).normalize_or_zero();
+        }
+        if n == Vec2::ZERO {
+            n = Vec2::Y;
+        }
+        let q = axis.add(wide(n).scale(c.radius as f64));
+        let point = world(tf, q.narrow());
+        let distance = wide(p).sub(q).narrow().length();
+        if !point.is_finite() || !distance.is_finite() {
+            return PointProjection2d::invalid();
+        }
+        return PointProjection2d {
+            point: point.flush_subnormal(),
+            distance: flush_subnormal_f32(distance),
+            inside: delta.norm2() <= (c.radius as f64) * (c.radius as f64),
+            normal: tf.q.rotate(n).flush_subnormal(),
+            subshape: 0,
+        };
+    }
     let c = Core::new(shape, Transform2::default());
     let inside = point_in_shape_2d(shape, tf, point);
     let mut core_inside = c.len >= 3;
