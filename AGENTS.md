@@ -58,7 +58,8 @@ When verifying unsafe SIMD or parallel primitives, run `cargo +nightly miri next
 | Read for | Source |
 | --- | --- |
 | Enduring subsystem boundaries, 6-crate DAG, and dataflow | [ARCHITECTURE.md](ARCHITECTURE.md) |
-| Accepted architectural contracts (ADR-0001 through ADR-0008) | [docs/adr/README.md](docs/adr/README.md) |
+| Accepted architectural contracts (ADR-0001 through ADR-0014) | [docs/adr/README.md](docs/adr/README.md) |
+| Stability-gated throughput, rollback, and determinism gates | [bench/README.md](bench/README.md) |
 | Crate purity, `unsafe` confinement, and doc checks | [ci/check_boundaries.py](ci/check_boundaries.py) |
 | Determinism clippy bans and supply-chain dependency policy | [clippy.toml](clippy.toml), [deny.toml](deny.toml) |
 | Layered test profiles and anti-hang timeouts | [.config/nextest.toml](.config/nextest.toml) |
