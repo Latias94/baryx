@@ -1,5 +1,9 @@
 //! Validated shape descriptors, world bounds and center-of-mass inertia tensors.
-use crate::{ConvexHull3d, TriMesh3d, precision::wide, valid_tf};
+use crate::{
+    ConvexHull3d, TriMesh3d,
+    precision::{outward, rotate, wide},
+    valid_tf,
+};
 use alloc::sync::Arc;
 use baryx_foundation::error::PhysicsError;
 use baryx_foundation::math::Vec3;
@@ -288,7 +292,21 @@ impl Shape3d {
             }
             Self::TriMesh(m) => {
                 let b = m.bvh().root_bounds();
-                around(q.rotate(b.center()), ext((b.max - b.min) * 0.5))
+                if q.x == 0. && q.y == 0. && q.z == 0. {
+                    b
+                } else {
+                    // Avoid reconstructing endpoints via a rounded center and half extent.
+                    let mut bounds = Aabb3::EMPTY;
+                    for x in [b.min.x, b.max.x] {
+                        for y in [b.min.y, b.max.y] {
+                            for z in [b.min.z, b.max.z] {
+                                let p = rotate(q, wide(Vec3::new(x, y, z)));
+                                bounds = bounds.union(outward(p, p));
+                            }
+                        }
+                    }
+                    bounds
+                }
             }
         };
         // Rotating an individual vertex rounds differently from summing rotated

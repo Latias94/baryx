@@ -2,16 +2,18 @@
 use crate::{
     MIN_SHAPE_THICKNESS_3D, Manifold3d, Shape3d, ShapeRayHit3d, local,
     manifold::triangle_patch,
-    precision::{Vector64, wide},
+    precision::{Vector64, rotate, wide},
     relative_pair,
     trimesh::{SurfaceTriangle, dihedral, triangle_normal},
     unit_or, valid_tf,
 };
 use alloc::{vec, vec::Vec};
 use baryx_foundation::{
-    bvh::{Bvh4Leaf3d, Bvh4Tree3d, CollisionFilter, Ray3d},
+    bvh::{
+        Bvh4Leaf3d, Bvh4Tree3d, CHILD_INDEX_MASK, CollisionFilter, EMPTY_SLOT, IS_LEAF_BIT, Ray3d,
+    },
     error::PhysicsError,
-    math::{Aabb3, Transform3, Vec3, flush_subnormal_f32, min_f32},
+    math::{Aabb3, DVec3, Transform3, Vec3, flush_subnormal_f32, max_f64, min_f32, min_f64},
     simd::SimdMode,
 };
 const BLOCK: u32 = 4;
@@ -312,6 +314,84 @@ impl HeightField3d {
             });
     }
 }
+// Project along the dominant axis. Shared vertices use exactly the same shear,
+// so reversing a shared edge only negates its determinant. Defer division to
+// preserve zero edge functions for rays aimed directly at a vertex.
+struct TerrainRay {
+    origin: DVec3,
+    dir: DVec3,
+    axis: usize,
+    limit: f64,
+}
+impl TerrainRay {
+    fn triangle(&self, vertices: [Vec3; 3]) -> Option<f64> {
+        let k = self.axis;
+        let i = (k + 1) % 3;
+        let j = (k + 2) % 3;
+        let d = [self.dir.x, self.dir.y, self.dir.z];
+        let [a, b, c] = vertices.map(|v| {
+            let v = wide(v).sub(self.origin);
+            let p = [v.x, v.y, v.z];
+            [p[i] * d[k] - p[k] * d[i], p[j] * d[k] - p[k] * d[j], p[k]]
+        });
+        let edge = |a: [f64; 3], b: [f64; 3]| a[0] * b[1] - a[1] * b[0];
+        let (u, v, w) = (edge(b, c), edge(c, a), edge(a, b));
+        if (u < 0. || v < 0. || w < 0.) && (u > 0. || v > 0. || w > 0.) {
+            return None;
+        }
+        let det = u + v + w;
+        if det == 0. {
+            return None;
+        }
+        // Cancel the opposite area at a vertex so all incident triangles
+        // produce exactly the same time for the packed-ID tie break.
+        let t = match (u == 0., v == 0., w == 0.) {
+            (_, true, true) => a[2] / d[k],
+            (true, _, true) => b[2] / d[k],
+            (true, true, _) => c[2] / d[k],
+            _ => (u * a[2] + v * b[2] + w * c[2]) / (det * d[k]),
+        };
+        (t >= 0. && t <= self.limit).then_some(t)
+    }
+    // Traverse the existing BVH in f64. The f32 slab kernel treats very small
+    // components as parallel and cannot represent the rebased ray exactly.
+    fn visit(&self, tree: &Bvh4Tree3d, index: usize, visit: &mut impl FnMut(u32)) {
+        let Some(node) = tree.nodes().get(index) else {
+            return;
+        };
+        'lane: for (i, child) in node.child_id.into_iter().enumerate() {
+            if child == EMPTY_SLOT {
+                continue;
+            }
+            let (mut enter, mut exit) = (0., self.limit);
+            for (o, d, lo, hi) in [
+                (self.origin.x, self.dir.x, node.min_x[i], node.max_x[i]),
+                (self.origin.y, self.dir.y, node.min_y[i], node.max_y[i]),
+                (self.origin.z, self.dir.z, node.min_z[i], node.max_z[i]),
+            ] {
+                let a = (lo as f64 - o).next_down();
+                let b = (hi as f64 - o).next_up();
+                if d == 0. {
+                    if a > 0. || b < 0. {
+                        continue 'lane;
+                    }
+                } else {
+                    enter = max_f64(enter, min_f64(a / d, b / d).next_down());
+                    exit = min_f64(exit, max_f64(a / d, b / d).next_up());
+                    if enter > exit {
+                        continue 'lane;
+                    }
+                }
+            }
+            let index = (child & CHILD_INDEX_MASK) as usize;
+            if child & IS_LEAF_BIT != 0 {
+                visit(tree.leaves()[index].leaf_id);
+            } else {
+                self.visit(tree, index, visit);
+            }
+        }
+    }
+}
 /// Two-sided ray test bounded by both ray.max_t and max_t. Ties use the packed ID.
 pub fn raycast_heightfield_3d(
     hf: &HeightField3d,
@@ -319,54 +399,57 @@ pub fn raycast_heightfield_3d(
     ray: Ray3d,
     max_t: f32,
 ) -> Option<ShapeRayHit3d> {
-    if !valid_tf(tf) || !ray.max_t.is_finite() || !max_t.is_finite() {
+    if !valid_tf(tf)
+        || !ray.origin.is_finite()
+        || !ray.dir.is_finite()
+        || !ray.max_t.is_finite()
+        || !max_t.is_finite()
+    {
         return None;
     }
-    let o = local(tf, ray.origin);
-    let d = tf.q.inv_rotate(ray.dir);
     let max_t = min_f32(ray.max_t, max_t);
+    let inv = tf.q.conjugate();
+    let origin = rotate(inv, wide(ray.origin).sub(wide(tf.p)));
+    let dir = rotate(inv, wide(ray.dir));
+    let mag = [dir.x.abs(), dir.y.abs(), dir.z.abs()];
+    let axis = if mag[0] >= mag[1] && mag[0] >= mag[2] {
+        0
+    } else if mag[1] >= mag[2] {
+        1
+    } else {
+        2
+    };
+    let scale = mag[axis];
+    if max_t < 0. || scale == 0. {
+        return None;
+    }
+    // Accept the rounding interval of the caller's inclusive f32 endpoint.
+    let limit = max_t as f64 + (max_t as f64 - max_t.next_down() as f64) * 0.5;
+    let local = TerrainRay {
+        origin,
+        dir,
+        axis,
+        limit,
+    };
+    let traversal = TerrainRay {
+        dir: dir.scale(1. / scale),
+        limit: (limit * scale).next_up(),
+        ..local
+    };
     let mut best: Option<(f64, u32, Vec3)> = None;
-    hf.blocks.cast_ray(
-        Ray3d {
-            origin: o,
-            dir: d,
-            max_t,
-        },
-        CollisionFilter::ALL,
-        SimdMode::Scalar4,
-        |leaf, _, _| {
-            hf.visit_block(leaf.leaf_id, |f| {
-                let [a, b, c] = f.vertices.map(wide);
-                let e = b.sub(a);
-                let g = c.sub(a);
-                let p = wide(d).cross(g);
-                let det = e.dot(p);
-                if det == 0. {
-                    return;
-                }
-                let q = wide(o).sub(a);
-                let u = q.dot(p) / det;
-                let v = wide(d).dot(q.cross(e)) / det;
-                let t = g.dot(q.cross(e)) / det;
-                if u >= 0.
-                    && v >= 0.
-                    && u + v <= 1.
-                    && t >= 0.
-                    && t <= max_t as f64
-                    && best.is_none_or(|(old, i, _)| (t, f.id) < (old, i))
-                {
-                    best = Some((t, f.id, f.normal))
-                }
-            });
-            // Round the pruning limit outward so equal-time neighbors in
-            // different blocks still enter the packed-ID tie break.
-            best.map(|(t, _, _)| min_f32((t as f32).next_up(), max_t))
-        },
-    );
+    traversal.visit(&hf.blocks, 0, &mut |id| {
+        hf.visit_block(id, |f| {
+            if let Some(t) = local.triangle(f.vertices)
+                && best.is_none_or(|(old, i, _)| (t, f.id) < (old, i))
+            {
+                best = Some((t, f.id, f.normal));
+            }
+        })
+    });
     let (time, id, n) = best?;
-    let n = if n.dot(d) > 0. { -n } else { n };
+    let n = if wide(n).dot(dir) > 0. { -n } else { n };
     Some(ShapeRayHit3d {
-        t: time as f32 + 0.,
+        t: min_f32(time as f32, max_t) + 0.,
         normal: unit_or(tf.q.rotate(n), Vec3::Y),
         point: wide(ray.origin).add(wide(ray.dir).scale(time)).narrow(),
         subshape_id: id,

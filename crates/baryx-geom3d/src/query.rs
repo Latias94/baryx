@@ -121,11 +121,7 @@ pub fn raycast_shape_3d(
     let dir = scaled * (1.0 / len);
     // Preserve the original parameterization. Rounding a unit direction
     // before projection can move a distant ray by more than the shape radius.
-    let inv_rotate = |v: DVec3| {
-        let q = wide(Vec3::new(-tf.q.x, -tf.q.y, -tf.q.z));
-        let t = q.cross(v).scale(2.0);
-        v.add(t.scale(tf.q.w as f64)).add(q.cross(t))
-    };
+    let inv_rotate = |v| crate::precision::rotate(tf.q.conjugate(), v);
     let o = inv_rotate(wide(ray.origin).sub(wide(tf.p)));
     let d = inv_rotate(wide(ray.dir));
     let mut triangle_index = None;

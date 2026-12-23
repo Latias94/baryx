@@ -1,5 +1,7 @@
 //! Double-precision intermediates for cancellation-sensitive geometric predicates.
-use baryx_foundation::math::{DVec3, Vec3, sqrt_f32};
+use baryx_foundation::math::{
+    Aabb3, DVec3, Quat, Vec3, clamp_f64, narrow_down_f32, narrow_up_f32, sqrt_f32,
+};
 
 pub(crate) fn wide(v: Vec3) -> DVec3 {
     DVec3::new(v.x as f64, v.y as f64, v.z as f64)
@@ -64,4 +66,33 @@ pub(crate) fn sqrt(x: f64) -> f64 {
         y = (y + x / y) * 0.5;
     }
     y
+}
+
+pub(crate) fn rotate(q: Quat, v: DVec3) -> DVec3 {
+    let axis = wide(Vec3::new(q.x, q.y, q.z));
+    let t = axis.cross(v).scale(2.);
+    v.add(t.scale(q.w as f64)).add(axis.cross(t))
+}
+
+pub(crate) fn outward(lo: DVec3, hi: DVec3) -> Aabb3 {
+    Aabb3::new(
+        Vec3::new(
+            narrow_down_f32(lo.x),
+            narrow_down_f32(lo.y),
+            narrow_down_f32(lo.z),
+        ),
+        Vec3::new(
+            narrow_up_f32(hi.x),
+            narrow_up_f32(hi.y),
+            narrow_up_f32(hi.z),
+        ),
+    )
+}
+
+pub(crate) fn closest_segment(a: DVec3, b: DVec3, p: DVec3) -> DVec3 {
+    let ab = b.sub(a);
+    if ab.norm2() == 0. {
+        return a;
+    }
+    a.add(ab.scale(clamp_f64(p.sub(a).dot(ab) / ab.norm2(), 0., 1.)))
 }

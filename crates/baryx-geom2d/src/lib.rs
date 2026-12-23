@@ -8,6 +8,7 @@
 extern crate alloc;
 
 pub mod manifold;
+mod precision;
 pub mod query;
 pub mod scaled;
 pub mod shape;

@@ -1,4 +1,5 @@
 //! Immutable local diagonal scaling. Baryx owns reflection and winding reversal.
+use crate::precision::{Vector64, closest_segment, wide};
 use crate::{
     Box3d, Capsule3d, Cylinder3d, HeightField3d, MIN_SHAPE_THICKNESS_3D, Manifold3d,
     MassProperties3d, Shape3d, ShapeCastHit3d, ShapeRayHit3d, Sphere3d, TriMesh3d, cast_shape_3d,
@@ -77,9 +78,9 @@ impl ScaledShape3d {
                     for t in &ids {
                         let [a, b, c] = t.map(|i| v[i as usize]);
                         for (p, q, r) in [(a, b, c), (b, c, a), (c, a, b)] {
-                            if (p - crate::manifold::segment_point(q, r, p)).length()
-                                < MIN_SHAPE_THICKNESS_3D
-                            {
+                            let segment = closest_segment(wide(q), wide(r), wide(p));
+                            let min = MIN_SHAPE_THICKNESS_3D as f64;
+                            if wide(p).sub(segment).norm2() < min * min {
                                 return Err(DegenerateShape);
                             }
                         }
@@ -97,6 +98,20 @@ impl ScaledShape3d {
         if !b.min.is_finite() || !b.max.is_finite() || !(b.max - b.min).length_squared().is_finite()
         {
             return Err(NonFinite);
+        }
+        // Solid mass and both tensors must be representable at unit density.
+        if !shape.is_concave() {
+            let m = shape.compute_mass_properties(1.);
+            for t in [m.inertia, m.inv_inertia] {
+                if !m.center.is_finite()
+                    || ![m.mass, m.inv_mass, t.xx, t.yy, t.zz]
+                        .iter()
+                        .all(|&v| v.is_finite() && v > 0.)
+                    || ![t.xy, t.xz, t.yz].iter().all(|v| v.is_finite())
+                {
+                    return Err(NonFinite);
+                }
+            }
         }
         Ok(Self { shape, scale })
     }

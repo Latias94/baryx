@@ -556,7 +556,8 @@ fn nonuniform_reflection_recomputes_dihedral_and_inverse_transpose() {
         vec![[0, 1, 2], [1, 0, 3]],
     )
     .unwrap();
-    assert_eq!(mesh.edge_angles()[0][0], -1);
+    // Even a shallow convex fold must support a contact along its ridge.
+    assert!(mesh.edge_angles()[0][0] > 0);
     let scaled =
         ScaledShape3d::try_new(Shape3d::TriMesh(Arc::new(mesh)), V::new(-1., 20., 1.)).unwrap();
     let Shape3d::TriMesh(m) = scaled.shape() else {
@@ -604,3 +605,6 @@ fn valley_retains_both_slopes_and_no_internal_normal() {
     }
     assert!(left && right);
 }
+
+#[path = "open_world/audit.rs"]
+mod audit;
