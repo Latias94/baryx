@@ -24,6 +24,15 @@ pub use rollback::*;
 type Res<T = ()> = Result<T, PhysicsError>;
 const MOUNTED: u32 = 1 << 12;
 const BAD: PhysicsError = PhysicsError::InvalidHandle;
+// ADR-0014: on x86-64, four lanes keep the 3D patch kernel within the
+// register budget. Geometry and queries still select their own native width.
+fn solver_mode(mode: SimdMode) -> SimdMode {
+    #[cfg(target_arch = "x86_64")]
+    if mode == SimdMode::Auto {
+        return SimdMode::Wide4;
+    }
+    mode
+}
 /// Single precision physics world.
 pub type World3d = World3dCore<Vec3>;
 /// Hybrid precision physics world.
@@ -144,12 +153,14 @@ impl<P: WorldPos3> State<P> {
                 .get(sh.owner.index as usize)
                 .expect("shape owner"),
         );
-        let d = sh.data();
-        let a = d.shape.compute_aabb(pose(sim, sim.position, d));
-        let pad = Vec3::splat(self.config.speculative_distance * 0.5);
-        sim.position
-            .conservative_world_aabb(Aabb3::new(a.min - pad, a.max + pad))
+        proxy_bounds(sim, sh.data(), self.config.speculative_distance)
     }
+}
+fn proxy_bounds<P: WorldPos3>(sim: &BodySim3d<P>, d: &ShapeDesc3d, distance: f32) -> Aabb3 {
+    let a = d.shape.compute_aabb(pose(sim, sim.position, d));
+    let pad = Vec3::splat(distance * 0.5);
+    sim.position
+        .conservative_world_aabb(Aabb3::new(a.min - pad, a.max + pad))
 }
 fn pose<P: WorldPos3>(s: &BodySim3d<P>, o: P, d: &ShapeDesc3d) -> Transform3 {
     Transform3 {
@@ -180,6 +191,7 @@ pub struct World3dCore<P: WorldPos3> {
     extensions: Vec<Box<dyn WorldExtension + Send + Sync>>,
     session: StepSession,
     solver: solver::Scratch,
+    profile: StepProfile3d,
     dirty: bool,
     epoch: u64,
     limits: Option<(usize, usize, usize)>,
@@ -210,6 +222,7 @@ impl<P: WorldPos3> Default for World3dCore<P> {
             extensions: Vec::new(),
             session: StepSession::default(),
             solver: Default::default(),
+            profile: Default::default(),
             dirty: false,
             epoch: 0,
             limits: None,
@@ -286,9 +299,9 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         Ok(())
     }
-    /// Runtime backend and width.
+    /// Runtime solver backend and width.
     pub fn provenance(&self) -> Provenance {
-        runtime_provenance(self.s.config.simd_mode)
+        runtime_provenance(solver_mode(self.s.config.simd_mode))
     }
     /// Completed fixed ticks.
     pub fn step_index(&self) -> u64 {
@@ -366,6 +379,7 @@ impl<P: WorldPos3> World3dCore<P> {
             _ => {
                 // Moving kinematic endpoints share the component time grid,
                 // but remain read-only during impulse scatter.
+                self.broad.relink = true;
                 self.islands.add_body(i, true);
                 self.s.sets.awake_set.push(i, b, state)
             }
@@ -862,6 +876,7 @@ impl<P: WorldPos3> World3dCore<P> {
         self.wake_body(d.body_b)?;
         let (i, g) = Arc::make_mut(&mut self.s.ids).joint.try_alloc()?;
         let id = JointId::from_raw(i, g);
+        self.broad.relink = true;
         self.s.links.push(Link {
             id,
             desc: d,
@@ -905,6 +920,21 @@ impl<P: WorldPos3> World3dCore<P> {
     pub fn step(&mut self, dt: f32) -> Res {
         self.step_with_scheduler(dt, &InlineScheduler)
     }
+    /// Cumulative full broadphase builds for the awake and inactive trees.
+    pub fn broadphase_rebuilds(&self) -> (u64, u64) {
+        (self.awake.rebuild_count(), self.inactive.rebuild_count())
+    }
+    /// Enable optional wall time sampling using a monotonic nanosecond clock.
+    pub fn set_profile_clock(&mut self, clock: Option<fn() -> u64>) {
+        self.profile = StepProfile3d {
+            clock,
+            ..Default::default()
+        };
+    }
+    /// Diagnostics from the last step. Timing is disabled by default.
+    pub fn step_profile(&self) -> &StepProfile3d {
+        &self.profile
+    }
     /// Step using a host scheduler.
     pub fn step_with_scheduler(&mut self, dt: f32, scheduler: &dyn TaskScheduler) -> Res {
         self.step_with_filter(dt, scheduler, &AllowAllContactFilter)
@@ -919,6 +949,7 @@ impl<P: WorldPos3> World3dCore<P> {
         finite(dt.is_finite())?;
         check((1e-8..=1e3).contains(&dt))?;
 
+        self.profile.begin();
         self.events.clear_preserving_capacity();
 
         self.log.clear();
@@ -937,10 +968,15 @@ impl<P: WorldPos3> World3dCore<P> {
         while let StepPoll::Work(work) = session.poll_work() {
             work.execute(|kind, _, _| {
                 result = match kind {
-                    TaskKind::BroadPhasePairs => self.publish(),
+                    TaskKind::BroadPhasePairs => self.publish().map(|_| self.profile.mark(0)),
                     TaskKind::NarrowPhaseCollide => self.detect(scheduler, filter),
                     TaskKind::SolverGang => self.solve(dt, scheduler),
-                    _ => self.finalize(dt, filter).and_then(|_| self.publish()),
+                    _ => self.finalize(dt, filter, scheduler).and_then(|_| {
+                        self.profile.mark(7);
+                        self.publish()?;
+                        self.profile.mark(8);
+                        Ok(())
+                    }),
                 }
             });
             if result.is_err() {
@@ -961,7 +997,63 @@ impl<P: WorldPos3> World3dCore<P> {
                 self.final_stage_digest()?,
             );
         }
+        self.profile.mark(9);
         Ok(())
+    }
+}
+
+/// Per-step observations excluded from snapshots and deterministic state.
+#[derive(Default, Clone, Debug)]
+pub struct StepProfile3d {
+    clock: Option<fn() -> u64>,
+    last: u64,
+    /// Wall time in nanoseconds indexed by [Self::PHASES].
+    pub nanos: [u64; 10],
+    /// Fat proxy pairs before narrow phase.
+    pub candidates: usize,
+    /// Pairs reaching geometry tests.
+    pub tight: usize,
+    /// Sum of worker nanoseconds spent in the general box/box narrow phase.
+    pub box_nanos: u64,
+    /// Full box/box geometry calls, excluding the aligned-face fast path.
+    pub box_pairs: usize,
+    /// Number of components whose edges were traversed for a split.
+    pub splits: usize,
+    /// Number of edges visited to establish island connectivity.
+    pub links: usize,
+    /// Nonempty manifolds.
+    pub active: usize,
+    /// Serial dynamic contact constraints.
+    pub overflow: usize,
+    /// Deepest detected contact in metres, sampled before integration.
+    pub penetration: f32,
+}
+impl StepProfile3d {
+    /// Non-overlapping wall clock intervals, accumulated across wake retries.
+    pub const PHASES: [&'static str; 10] = [
+        "publish",
+        "narrow",
+        "merge",
+        "graph",
+        "prepare_verify",
+        "solve",
+        "store",
+        "finalize",
+        "republish",
+        "events",
+    ];
+    fn begin(&mut self) {
+        if let Some(clock) = self.clock {
+            self.nanos.fill(0);
+            self.last = clock();
+        }
+    }
+    fn mark(&mut self, i: usize) {
+        if let Some(clock) = self.clock {
+            let t = clock();
+            self.nanos[i] += t.saturating_sub(self.last);
+            self.last = t;
+        }
     }
 }
 fn valid_pos<P: WorldPos3>(p: P) -> bool {

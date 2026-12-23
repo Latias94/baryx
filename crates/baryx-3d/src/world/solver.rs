@@ -178,6 +178,9 @@ struct Patch<const W: usize> {
     spin_mass: Column<W>,
     balanced: Column<W>,
     count: Column<W>,
+    max_points: usize,
+    has_balanced: bool,
+    resistance: bool,
     soft_bias_rate: Column<W>,
     soft_mass_scale: Column<W>,
     soft_impulse_scale: Column<W>,
@@ -207,6 +210,9 @@ impl<const W: usize> Patch<W> {
         self.spin_mass.0[i] = c.spin_mass;
         self.balanced.0[i] = if c.balanced { 1. } else { 0. };
         self.count.0[i] = c.count as f32;
+        self.max_points = self.max_points.max(c.count);
+        self.has_balanced |= c.balanced;
+        self.resistance |= c.rolling != 0. || c.twist != 0. || c.spin != 0. || c.roll != Vec3::ZERO;
         self.soft_bias_rate.0[i] = c.soft.bias_rate;
         self.soft_mass_scale.0[i] = c.soft.mass_scale;
         self.soft_impulse_scale.0[i] = c.soft.impulse_scale;
@@ -372,16 +378,9 @@ impl<S: Simd> V<S> {
 struct M<S: Simd>(V<S>, V<S>, V<S>);
 impl<S: Simd> M<S> {
     #[cfg_attr(not(debug_assertions), inline(always))]
-    fn load<const W: usize>(s: S, f: impl Fn(usize) -> SymMat3) -> Self {
-        let x = |field: fn(SymMat3) -> f32| X::load::<W>(s, |i| field(f(i)));
-        let xy = x(|m| m.xy);
-        let xz = x(|m| m.xz);
-        let yz = x(|m| m.yz);
-        Self(
-            V(x(|m| m.xx), xy, xz),
-            V(xy, x(|m| m.yy), yz),
-            V(xz, yz, x(|m| m.zz)),
-        )
+    fn read<const W: usize>(s: S, cols: &[Column<W>; 6]) -> Self {
+        let [xx, xy, xz, yy, yz, zz] = cols.map(|v| v.read(s));
+        Self(V(xx, xy, xz), V(xy, yy, yz), V(xz, yz, zz))
     }
     #[cfg_attr(not(debug_assertions), inline(always))]
     fn mul(&self, x: V<S>) -> V<S> {
@@ -399,30 +398,43 @@ struct Body<S: Simd> {
 }
 impl<S: Simd> Body<S> {
     #[cfg_attr(not(debug_assertions), inline(always))]
-    fn gather<const W: usize>(s: S, r: &[Terms; W], a: &[BodyState3d; W]) -> Self {
+    fn gather<const W: usize>(s: S, r: &Mass<W>, a: &[BodyState3d; W], pose: bool) -> Self {
         Self {
             v: V::load::<W>(s, |i| a[i].lin_vel),
             w: V::load::<W>(s, |i| a[i].ang_vel),
-            p: V::load::<W>(s, |i| a[i].delta_pos),
-            q: V::load::<W>(s, |i| {
-                let q = a[i].delta_rot;
-                Vec3::new(q.x, q.y, q.z)
-            }),
-            qw: X::load::<W>(s, |i| a[i].delta_rot.w),
-            mass: V::load::<W>(s, |i| r[i].inv_mass),
-            inertia: M::load::<W>(s, |i| r[i].inv_i),
+            p: if pose {
+                V::load::<W>(s, |i| a[i].delta_pos)
+            } else {
+                let z = X::splat(s, 0.);
+                V(z, z, z)
+            },
+            q: if pose {
+                V::load::<W>(s, |i| {
+                    let q = a[i].delta_rot;
+                    Vec3::new(q.x, q.y, q.z)
+                })
+            } else {
+                let z = X::splat(s, 0.);
+                V(z, z, z)
+            },
+            qw: if pose {
+                X::load::<W>(s, |i| a[i].delta_rot.w)
+            } else {
+                X::splat(s, 1.)
+            },
+            mass: r.linear.read(s),
+            inertia: M::read(s, &r.angular),
         }
     }
     #[cfg_attr(not(debug_assertions), inline(always))]
     fn scatter<const W: usize>(&self, a: &mut [BodyState3d; W], active: &[bool; W]) {
         let v = self.v.lanes::<W>();
         let w = self.w.lanes::<W>();
-        let p = self.p.lanes::<W>();
+
         for i in 0..W {
             if active[i] {
                 a[i].lin_vel = v[i];
                 a[i].ang_vel = w[i];
-                a[i].delta_pos = p[i];
             }
         }
     }
@@ -505,22 +517,22 @@ fn patch<S: Simd, const W: usize>(
     let ra = c.center_ra.read(s);
     let rb = c.center_rb.read(s);
     let tangent = c.tangent.read(s);
-    let roll = c.roll.read(s);
-    let spin = c.spin.read(s);
+
     if pass == Pass::Slide {
         impulse(a, b, ra, rb, tangent);
-        let p = roll + n * spin;
+        if !c.resistance {
+            return;
+        }
+        let p = c.roll.read(s) + n * c.spin.read(s);
         a.w = a.w - a.inertia.mul(p);
         b.w = b.w + b.inertia.mul(p);
         return;
     }
-    let count = c.count.0.iter().copied().fold(0., max_f32) as usize;
+    let count = c.max_points;
     let arm = |k: usize| (c.points[k].ra.read(s), c.points[k].rb.read(s));
     let mut lambda = from_fn::<_, 4, _>(|k| c.points[k].lambda.read(s));
     let inv_mass = n.dot((a.mass + b.mass).had(n));
     if pass == Pass::Finish {
-        a.p = a.p - a.mass.had(tangent * h);
-        b.p = b.p + b.mass.had(tangent * h);
         if !c.restitution.0.iter().any(|&e| e > 0.0) {
             return;
         }
@@ -561,18 +573,23 @@ fn patch<S: Simd, const W: usize>(
     let translation = n.dot(b.p - a.p);
     let base = c.base.read(s);
     let gap = |x: V<S>, y: V<S>| translation + (db.dot(y) - da.dot(x)) + base;
-    let (x, y) = arm(0);
-    let speed = n.dot(b.vel(y) - a.vel(x));
-    let d = gap(x, y);
-    let mut approach = z;
-    for (k, &l) in lambda.iter().enumerate().take(count) {
-        let (x, y) = arm(k);
-        let v = n.dot(b.vel(y) - a.vel(x));
-        let live = c.count.read(s).gt(X::splat(s, k as f32));
-        approach = approach.max((-v).when(live, z));
-        uniform = s.mask_and(uniform, l.eq(lambda[0]));
-        if pass != Pass::Warm {
-            uniform = s.mask_and(uniform, s.mask_and(v.eq(speed), gap(x, y).eq(d)));
+    // Off-centre patches can never take the balanced four-point path.
+    // Avoid a second walk over their velocities and gaps in Push and Relax.
+    let (mut speed, mut d, mut approach) = (z, z, z);
+    if pass == Pass::Warm || c.has_balanced {
+        let (x, y) = arm(0);
+        speed = n.dot(b.vel(y) - a.vel(x));
+        d = gap(x, y);
+        for (k, &l) in lambda.iter().enumerate().take(count) {
+            let (x, y) = arm(k);
+            let v = n.dot(b.vel(y) - a.vel(x));
+            if pass == Pass::Warm {
+                let live = c.count.read(s).gt(X::splat(s, k as f32));
+                approach = approach.max((-v).when(live, z));
+            } else {
+                uniform = s.mask_and(uniform, s.mask_and(v.eq(speed), gap(x, y).eq(d)));
+            }
+            uniform = s.mask_and(uniform, l.eq(lambda[0]));
         }
     }
     // Tails are excluded from the uniform-mode predicate. Mixed batches
@@ -654,6 +671,8 @@ fn patch<S: Simd, const W: usize>(
     if pass != Pass::Relax {
         return;
     }
+    let roll = c.roll.read(s);
+    let spin = c.spin.read(s);
     let u = c.u.read(s);
     let v = c.v.read(s);
     let plane = |old: V<S>, speed: V<S>, [xx, xy, yy]: [X<S>; 3], cap: X<S>| {
@@ -676,6 +695,15 @@ fn patch<S: Simd, const W: usize>(
         load * c.friction.read(s),
     );
     impulse(a, b, ra, rb, t - tangent);
+    if !c.resistance {
+        let t = t.lanes::<W>();
+        for i in 0..W {
+            if active[i] {
+                c.tangent.set(i, t[i]);
+            }
+        }
+        return;
+    }
     let cap = load * c.twist.read(s);
     let twist = (spin - c.spin_mass.read(s) * n.dot(b.w - a.w))
         .min(cap)
@@ -791,64 +819,169 @@ impl<const W: usize> Anchors<W> {
         self.decay.0[i] = j.soft.impulse_scale;
     }
 }
-enum Prepared<const W: usize> {
-    Contact(Patch<W>),
-    Spherical(Anchors<W>),
-    Joint([Joint; W]),
+#[derive(Default)]
+struct Mass<const W: usize> {
+    linear: Triplet<W>,
+    angular: [Column<W>; 6],
 }
-struct ContactBatch<const W: usize> {
-    kind: Kind,
+impl<const W: usize> Mass<W> {
+    fn set(&mut self, i: usize, r: &Rigid) {
+        self.linear.set(i, r.inv_mass);
+        let m = r.inv_i;
+        for (c, v) in self
+            .angular
+            .iter_mut()
+            .zip([m.xx, m.xy, m.xz, m.yy, m.yz, m.zz])
+        {
+            c.0[i] = v;
+        }
+    }
+}
+#[derive(Default)]
+struct Patches<const W: usize> {
+    first: Patch<W>,
+    extra: Vec<Patch<W>>,
+}
+struct Joints<const W: usize> {
+    joint: [Joint; W],
     a: [Terms; W],
     b: [Terms; W],
-    budget: [Budget; W],
+}
+impl<const W: usize> Default for Joints<W> {
+    fn default() -> Self {
+        Self {
+            joint: [Joint::default(); W],
+            a: [Terms::default(); W],
+            b: [Terms::default(); W],
+        }
+    }
+}
+// Only the transient borrow is tagged. Each backing vector has its own stride.
+enum View<'a, const W: usize> {
+    Contact(&'a mut Patches<W>),
+    Spherical(&'a mut Anchors<W>),
+    Joint(&'a mut Joints<W>),
+}
+trait Rows<const W: usize>: Default + Send {
+    const KIND: Kind;
+    fn view(&mut self) -> View<'_, W>;
+}
+impl<const W: usize> Rows<W> for Patches<W> {
+    const KIND: Kind = Kind::Contact;
+    #[inline(always)]
+    fn view(&mut self) -> View<'_, W> {
+        View::Contact(self)
+    }
+}
+impl<const W: usize> Rows<W> for Anchors<W> {
+    const KIND: Kind = Kind::Spherical;
+    #[inline(always)]
+    fn view(&mut self) -> View<'_, W> {
+        View::Spherical(self)
+    }
+}
+impl<const W: usize> Rows<W> for Joints<W> {
+    const KIND: Kind = Kind::Joint;
+    #[inline(always)]
+    fn view(&mut self) -> View<'_, W> {
+        View::Joint(self)
+    }
+}
+#[derive(Clone, Copy, Default, PartialEq)]
+struct Rate {
+    steps: u32,
+    iters: u32,
+}
+struct Batch<const W: usize, D> {
+    a: Mass<W>,
+    b: Mass<W>,
+    h: Column<W>,
+    rate: [Rate; W],
+    uniform: bool,
+    bounce: bool,
     ids: [usize; W],
     states: ([u32; W], [u32; W]),
     error: Option<PhysicsError>,
     len: usize,
-    data: Prepared<W>,
-    extra: Vec<Patch<W>>,
+    data: D,
 }
-impl<const W: usize> Default for ContactBatch<W> {
+impl<const W: usize, D: Default> Default for Batch<W, D> {
     fn default() -> Self {
         Self {
-            kind: Kind::Contact,
-            a: [Default::default(); W],
-            b: [Default::default(); W],
-            budget: [Default::default(); W],
+            a: Default::default(),
+            b: Default::default(),
+            h: Column([1.; W]),
+            rate: [Rate::default(); W],
+            uniform: true,
+            bounce: false,
             ids: [0; W],
             states: ([0; W], [0; W]),
             error: None,
             len: 0,
-            data: Prepared::Contact(Default::default()),
-            extra: Vec::new(),
+            data: Default::default(),
         }
     }
 }
 #[derive(Clone, Copy, Default)]
 struct Stage {
-    contacts: bool,
     start: usize,
     end: usize,
-    count: usize,
     overflow: bool,
+}
+#[derive(Clone, Copy)]
+struct Run {
+    kind: Kind,
+    first: usize,
+    end: usize,
+    count: usize,
+    stage: usize,
+    offset: usize,
+}
+#[derive(Default)]
+struct Storage<const W: usize, D> {
+    items: Vec<Batch<W, D>>,
+    len: usize,
+}
+impl<const W: usize, D: Rows<W>> Storage<W, D> {
+    fn push(&mut self, id: usize, new: bool) -> usize {
+        if new {
+            if self.len == self.items.len() {
+                self.items.push(Default::default());
+            }
+            self.items[self.len].len = 0;
+            self.len += 1;
+        }
+        let b = &mut self.items[self.len - 1];
+        b.ids[b.len] = id;
+        b.len += 1;
+        self.len
+    }
 }
 struct Pack<const W: usize> {
     prepare_proof: DisjointVerifier,
-    batches: Vec<ContactBatch<W>>,
+    contacts: Storage<W, Patches<W>>,
+    spherical: Storage<W, Anchors<W>>,
+    joints: Storage<W, Joints<W>>,
+    dummy: Vec<([u32; W], [u32; W])>,
     indices: Vec<([u32; W], [u32; W])>,
     stages: [Stage; 33],
+    runs: Vec<Run>,
 }
 impl<const W: usize> Default for Pack<W> {
     fn default() -> Self {
         Self {
             prepare_proof: Default::default(),
-            batches: Vec::new(),
+            contacts: Default::default(),
+            spherical: Default::default(),
+            joints: Default::default(),
+            dummy: Vec::new(),
             indices: Vec::new(),
             stages: [Stage::default(); 33],
+            runs: Vec::new(),
         }
     }
 }
-impl<const W: usize> ContactBatch<W> {
+impl<const W: usize, D: Rows<W>> Batch<W, D> {
     #[allow(clippy::too_many_arguments)]
     #[cfg_attr(not(debug_assertions), inline(always))]
     fn run<S: Simd>(
@@ -861,40 +994,66 @@ impl<const W: usize> ContactBatch<W> {
         iter: u32,
         cfg: SolverConfig,
     ) {
-        let active =
-            from_fn(|i| i < self.len && step < self.budget[i].steps && iter < self.budget[i].iters);
-        if !active.contains(&true) {
-            return;
-        }
-        if self.kind != Kind::Contact {
+        let enabled = |r: Rate| step < r.steps && iter < r.iters;
+        let active = if self.uniform {
+            if !enabled(self.rate[0]) {
+                return;
+            }
+            from_fn(|i| i < self.len)
+        } else {
+            from_fn(|i| i < self.len && enabled(self.rate[i]))
+        };
+        if let View::Joint(j) = self.data.view() {
             let phase = match pass {
                 Pass::Push => Phase::Push,
                 Pass::Relax => Phase::Relax,
                 Pass::Warm => Phase::Warm,
                 _ => return,
             };
-            if let Prepared::Joint(joints) = &mut self.data {
-                for i in 0..self.len {
-                    if active[i] {
-                        let mut a = self.a[i].rigid(x[i]);
-                        let mut b = self.b[i].rigid(y[i]);
-                        joints[i].solve(&mut a, &mut b, self.budget[i].h, phase);
-                        x[i] = a.state;
-                        y[i] = b.state;
-                    }
+            for i in 0..self.len {
+                if active[i] {
+                    let mut a = j.a[i].rigid(x[i]);
+                    let mut b = j.b[i].rigid(y[i]);
+                    j.joint[i].solve(&mut a, &mut b, self.h.0[i], phase);
+                    x[i] = a.state;
+                    y[i] = b.state;
                 }
+            }
+            return;
+        }
+        if pass == Pass::Finish
+            && let View::Contact(p) = self.data.view()
+        {
+            let mut a = V::load::<W>(s, |i| x[i].delta_pos);
+            let mut b = V::load::<W>(s, |i| y[i].delta_pos);
+            for c in ::core::iter::once(&p.first).chain(&p.extra) {
+                let t = c.tangent.read(s) * self.h.read(s);
+                a = a - self.a.linear.read(s).had(t);
+                b = b + self.b.linear.read(s).had(t);
+            }
+            let a = a.lanes::<W>();
+            let b = b.lanes::<W>();
+            for i in 0..self.len {
+                if active[i] {
+                    x[i].delta_pos = a[i];
+                    y[i].delta_pos = b[i];
+                }
+            }
+            if !self.bounce {
                 return;
             }
         }
-        let mut a = Body::gather(s, &self.a, x);
-        let mut b = Body::gather(s, &self.b, y);
-        if let Prepared::Spherical(joints) = &mut self.data {
-            spherical(s, joints, &mut a, &mut b, pass, &active);
-        } else if let Prepared::Contact(first) = &mut self.data {
-            let h = X::load::<W>(s, |i| if i < self.len { self.budget[i].h } else { 1. });
-            for c in ::core::iter::once(first).chain(&mut self.extra) {
-                patch(s, c, &mut a, &mut b, pass, h, cfg, &active);
+        let pose = pass == Pass::Push || (D::KIND == Kind::Contact && pass == Pass::Relax);
+        let mut a = Body::gather(s, &self.a, x, pose);
+        let mut b = Body::gather(s, &self.b, y, pose);
+        match self.data.view() {
+            View::Spherical(j) => spherical(s, j, &mut a, &mut b, pass, &active),
+            View::Contact(p) => {
+                for c in ::core::iter::once(&mut p.first).chain(&mut p.extra) {
+                    patch(s, c, &mut a, &mut b, pass, self.h.read(s), cfg, &active);
+                }
             }
+            View::Joint(_) => return,
         }
         a.scatter(x, &active);
         b.scatter(y, &active);
@@ -911,20 +1070,16 @@ fn owners(a: BodySlot, b: BodySlot) -> ([u32; 2], usize) {
     }
     (ids, n)
 }
-impl<const W: usize> ContactBatch<W> {
+impl<const W: usize, D: Rows<W>> Batch<W, D> {
     fn prepare<P: WorldPos3>(&mut self, s: &State<P>, broad: &Broad, budget: &[Budget]) -> Res {
         let batch = self;
-        let kind = batch.kind;
+        let kind = D::KIND;
         batch.states = ([0; W], [0; W]);
-        if !matches!(
-            (kind, &batch.data),
-            (Kind::Spherical, Prepared::Spherical(_)) | (Kind::Joint, Prepared::Joint(_))
-        ) {
-            batch.data = match kind {
-                Kind::Contact => Prepared::Contact(Default::default()),
-                Kind::Spherical => Prepared::Spherical(Default::default()),
-                Kind::Joint => Prepared::Joint([Default::default(); W]),
-            };
+        batch.uniform = true;
+        batch.bounce = false;
+        if let View::Contact(p) = batch.data.view() {
+            p.first = Default::default();
+            p.extra.clear();
         }
         for i in 0..batch.len {
             let k = batch.ids[i];
@@ -951,11 +1106,16 @@ impl<const W: usize> ContactBatch<W> {
             batch.states.1[i] = encode(sb);
             let a = ba.rigid(sa.locked_axes().0);
             let b = bb.rigid(sb.locked_axes().0);
-            batch.a[i] = a.into();
-            batch.b[i] = b.into();
+            batch.a.set(i, &a);
+            batch.b.set(i, &b);
             let base = bb.com().sub_to_f32(ba.com());
             let rate = budget[owners(sa, sb).0[0] as usize];
-            batch.budget[i] = rate;
+            batch.h.0[i] = rate.h;
+            batch.rate[i] = Rate {
+                steps: rate.steps,
+                iters: rate.iters,
+            };
+            batch.uniform &= batch.rate[i] == batch.rate[0];
             if kind != Kind::Contact {
                 let l = s.links[k];
                 let d = l.desc;
@@ -971,9 +1131,13 @@ impl<const W: usize> ContactBatch<W> {
                     joint.rows = l.cache.rows;
                 }
                 joint.prepare(base, &a, &b, rate.h);
-                match &mut batch.data {
-                    Prepared::Joint(j) => j[i] = joint,
-                    Prepared::Spherical(j) => j.set(i, &joint),
+                match batch.data.view() {
+                    View::Joint(j) => {
+                        j.joint[i] = joint;
+                        j.a[i] = a.into();
+                        j.b[i] = b.into();
+                    }
+                    View::Spherical(j) => j.set(i, &joint),
                     _ => return Err(BAD),
                 }
                 continue;
@@ -1009,15 +1173,16 @@ impl<const W: usize> ContactBatch<W> {
                     c.points[l].lambda = w.lambda[l];
                 }
                 c.prepare(&a, &b, rate.h, base, s.config);
-                if t == 0 {
-                    if let Prepared::Contact(first) = &mut batch.data {
-                        first.pack(i, &c);
+                batch.bounce |= c.restitution > 0.;
+                if let View::Contact(p) = batch.data.view() {
+                    if t == 0 {
+                        p.first.pack(i, &c);
+                    } else {
+                        if p.extra.len() < t {
+                            p.extra.push(Default::default());
+                        }
+                        p.extra[t - 1].pack(i, &c);
                     }
-                } else {
-                    if batch.extra.len() < t {
-                        batch.extra.push(Default::default());
-                    }
-                    batch.extra[t - 1].pack(i, &c);
                 }
             }
         }
@@ -1034,6 +1199,10 @@ impl<const W: usize> Pack<W> {
         scheduler: &dyn TaskScheduler,
     ) -> Res {
         self.indices.clear();
+        self.runs.clear();
+        self.contacts.len = 0;
+        self.spherical.len = 0;
+        self.joints.len = 0;
         for (idx, (stage, bucket)) in graph.ordered_color_stages().enumerate() {
             let overflow = matches!(
                 stage,
@@ -1057,46 +1226,90 @@ impl<const W: usize> Pack<W> {
                     )
                 }))
             {
-                if fresh
-                    || overflow
-                    || self.batches[self.indices.len() - 1].len == W
-                    || self.batches[self.indices.len() - 1].kind != kind
-                {
-                    fresh = false;
-                    let j = self.indices.len();
-                    if j >= self.batches.len() {
-                        self.batches.push(Default::default());
-                    }
-                    let batch = &mut self.batches[j];
-                    batch.kind = kind;
-                    batch.len = 0;
-                    batch.extra.clear();
+                // Keep contiguous runs in graph order, including mixed serial overflow.
+                let next = fresh || self.runs.last().is_none_or(|r| r.kind != kind);
+                let new =
+                    next || overflow || self.runs.last().is_some_and(|r| r.count.is_multiple_of(W));
+                let end = match kind {
+                    Kind::Contact => self.contacts.push(k, new),
+                    Kind::Spherical => self.spherical.push(k, new),
+                    Kind::Joint => self.joints.push(k, new),
+                };
+                if next {
+                    self.runs.push(Run {
+                        kind,
+                        first: end - 1,
+                        end,
+                        count: 0,
+                        stage: idx,
+                        offset: self.indices.len() - start,
+                    });
+                }
+                let run = self.runs.last_mut().ok_or(BAD)?;
+                run.count += 1;
+                run.end = end;
+                fresh = false;
+                if new {
                     self.indices.push(([0; W], [0; W]));
                 }
-                let j = self.indices.len() - 1;
-                let batch = &mut self.batches[j];
-                let i = batch.len;
-                batch.len += 1;
-                batch.ids[i] = k;
             }
             self.stages[idx] = Stage {
-                contacts: !bucket.contacts.is_empty() || !bucket.mesh_contacts.is_empty(),
                 start,
                 end: self.indices.len(),
-                count: bucket.total_count(),
                 overflow,
             };
         }
-        let len = self.indices.len();
+        self.dummy.resize(self.indices.len(), ([0; W], [0; W]));
+        macro_rules! fill {
+            ($storage:ident,$kind:ident) => {{
+                let batches = &mut self.$storage.items[..self.$storage.len];
+                Self::prepare(
+                    batches,
+                    s,
+                    broad,
+                    budget,
+                    scheduler,
+                    &mut self.prepare_proof,
+                    &self.dummy[..batches.len()],
+                )?;
+                for r in self.runs.iter().filter(|r| r.kind == Kind::$kind) {
+                    let start = self.stages[r.stage].start + r.offset;
+                    for (indices, batch) in self.indices[start..]
+                        .iter_mut()
+                        .zip(&batches[r.first..r.end])
+                    {
+                        if let Some(err) = batch.error {
+                            return Err(err);
+                        }
+                        *indices = batch.states;
+                    }
+                }
+            }};
+        }
+        fill!(contacts, Contact);
+        fill!(spherical, Spherical);
+        fill!(joints, Joint);
+        Ok(())
+    }
+    fn prepare<P: WorldPos3, D: Rows<W>>(
+        batches: &mut [Batch<W, D>],
+        s: &State<P>,
+        broad: &Broad,
+        budget: &[Budget],
+        scheduler: &dyn TaskScheduler,
+        proof: &mut DisjointVerifier,
+        indices: &[([u32; W], [u32; W])],
+    ) -> Res {
+        let len = batches.len();
         // Preparation only reads the world. No dynamic state may be scattered
         // until every batch has computed its endpoint indices and Jacobians.
         run_disjoint_color_stage(
             &mut [],
             &[()],
-            &self.indices,
-            &mut self.batches[..len],
+            indices,
+            batches,
             len * W,
-            &mut self.prepare_proof,
+            proof,
             scheduler,
             s.config.min_parallel_color_constraints,
             |mut chunk| {
@@ -1105,19 +1318,20 @@ impl<const W: usize> Pack<W> {
                 })
             },
         )?;
-        for (indices, batch) in self.indices.iter_mut().zip(&self.batches) {
-            if let Some(err) = batch.error {
-                return Err(err);
-            }
-            *indices = batch.states;
-        }
         Ok(())
     }
-    fn store<P: WorldPos3>(&self, s: &mut State<P>, events: &mut StepEvents) -> Res {
-        for b in &self.batches[..self.indices.len()] {
+    fn store<P: WorldPos3>(&mut self, s: &mut State<P>, events: &mut StepEvents) -> Res {
+        self.contacts.store(s, events)?;
+        self.spherical.store(s, events)?;
+        self.joints.store(s, events)
+    }
+}
+impl<const W: usize, D: Rows<W>> Storage<W, D> {
+    fn store<P: WorldPos3>(&mut self, s: &mut State<P>, events: &mut StepEvents) -> Res {
+        for b in &mut self.items[..self.len] {
             for i in 0..b.len {
                 let k = b.ids[i];
-                if let Prepared::Contact(first) = &b.data {
+                if let View::Contact(data) = b.data.view() {
                     let p = s.contacts.pairs[k];
                     let mut peak = 0.;
                     let mut speed = 0.;
@@ -1125,9 +1339,9 @@ impl<const W: usize> Pack<W> {
                         .contacts
                         .warm_mut(k)
                         .iter_mut()
-                        .zip(::core::iter::once(first).chain(&b.extra))
+                        .zip(::core::iter::once(&data.first).chain(&data.extra))
                     {
-                        w.lambda = c.points.map(|p| p.lambda.0[i]);
+                        w.lambda = from_fn(|k| c.points[k].lambda.0[i]);
                         w.slide = c.tangent.get(i);
                         w.spin = c.spin.0[i];
                         w.roll = c.roll.get(i);
@@ -1147,10 +1361,10 @@ impl<const W: usize> Pack<W> {
                             },
                         );
                     }
-                } else if let Prepared::Spherical(j) = &b.data {
+                } else if let View::Spherical(j) = b.data.view() {
                     s.links[k].cache.linear = j.linear.get(i);
-                } else if let Prepared::Joint(joints) = &b.data {
-                    let j = joints[i];
+                } else if let View::Joint(joints) = b.data.view() {
+                    let j = joints.joint[i];
                     s.links[k].cache = Cache {
                         linear: j.linear,
                         angular: j.angular,
@@ -1164,27 +1378,111 @@ impl<const W: usize> Pack<W> {
 }
 // A worker callback is a fresh codegen boundary. Re-enter the selected
 // target-feature context here so the whole arithmetic kernel can inline.
-struct Kernel<'a, const W: usize> {
-    batch: &'a mut ContactBatch<W>,
-    x: &'a mut [BodyState3d; W],
-    y: &'a mut [BodyState3d; W],
+struct Kernel<'a, const W: usize, D> {
+    view: DisjointColorSlice<'a, BodyState3d, Batch<W, D>, W>,
     pass: Pass,
     step: u32,
     iter: u32,
     cfg: SolverConfig,
 }
-impl<const W: usize> SimdDispatch for Kernel<'_, W> {
+impl<const W: usize, D: Rows<W>> SimdDispatch for Kernel<'_, W, D> {
     type Output = ();
     #[inline(always)]
-    fn call<S: Simd>(self, simd: S) {
+    fn call<S: Simd>(mut self, simd: S) {
         if W == S::LANES {
-            self.batch.run(
-                simd, self.x, self.y, self.pass, self.step, self.iter, self.cfg,
-            );
+            // Specialize the worker loop, keeping the pass test outside the
+            // gather/scatter loop so dead fields and inactive rows disappear.
+            macro_rules! apply {
+                ($pass:expr) => {
+                    self.view.for_each_batch(
+                        #[inline(always)]
+                        |batch, x, y| batch.run(simd, x, y, $pass, self.step, self.iter, self.cfg),
+                    )
+                };
+            }
+            match self.pass {
+                Pass::Warm => apply!(Pass::Warm),
+                Pass::Slide => apply!(Pass::Slide),
+                Pass::Push => apply!(Pass::Push),
+                Pass::Relax => apply!(Pass::Relax),
+                Pass::Finish => apply!(Pass::Finish),
+            }
         }
     }
 }
+struct Task<'a, S, const W: usize> {
+    simd: S,
+    states: &'a mut [BodyState3d],
+    read: &'a [BodyState3d],
+    indices: &'a [([u32; W], [u32; W])],
+    proof: Option<VerifiedColorPairs<'a, W>>,
+    pass: Pass,
+    step: u32,
+    iter: u32,
+    cfg: SolverConfig,
+    scheduler: &'a dyn TaskScheduler,
+    count: usize,
+}
+impl<S: Simd, const W: usize> Task<'_, S, W> {
+    fn execute<D: Rows<W>>(self, batches: &mut [Batch<W, D>]) -> Res {
+        let Self {
+            simd,
+            states,
+            read,
+            indices,
+            proof,
+            pass,
+            step,
+            iter,
+            cfg,
+            scheduler,
+            count,
+        } = self;
+        if let Some(v) = proof {
+            return run_verified_color_stage(
+                states,
+                read,
+                &v,
+                batches,
+                count,
+                scheduler,
+                cfg.min_parallel_color_constraints,
+                |view| {
+                    dispatch_simd(
+                        S::LEVEL,
+                        Kernel {
+                            view,
+                            pass,
+                            step,
+                            iter,
+                            cfg,
+                        },
+                    )
+                },
+            );
+        }
+        for (batch, (x, y)) in batches.iter_mut().zip(indices) {
+            let get = |id| {
+                if is_dynamic_state(id) {
+                    states[decode_state_index(id)]
+                } else {
+                    read[decode_state_index(id)]
+                }
+            };
+            let mut a = x.map(get);
+            let mut b = y.map(get);
+            batch.run(simd, &mut a, &mut b, pass, step, iter, cfg);
+            for (id, st) in [(x[0], a[0]), (y[0], b[0])] {
+                if is_dynamic_state(id) {
+                    states[decode_state_index(id)] = st;
+                }
+            }
+        }
+        Ok(())
+    }
+}
 struct Solve<'a, P> {
+    profile: &'a mut StepProfile3d,
     s: &'a mut State<P>,
     scratch: &'a mut Scratch,
     broad: &'a Broad,
@@ -1204,6 +1502,7 @@ impl<P: WorldPos3> SimdDispatch for Solve<'_, P> {
             w8,
         } = self.scratch;
         let ctx = Context {
+            profile: self.profile,
             s: self.s,
             graph,
             proof,
@@ -1222,6 +1521,7 @@ impl<P: WorldPos3> SimdDispatch for Solve<'_, P> {
     }
 }
 struct Context<'a, P> {
+    profile: &'a mut StepProfile3d,
     s: &'a mut State<P>,
     graph: &'a ConstraintGraph,
     proof: &'a mut DisjointVerifier,
@@ -1233,7 +1533,7 @@ struct Context<'a, P> {
     scheduler: &'a dyn TaskScheduler,
 }
 impl<P: WorldPos3> Context<'_, P> {
-    fn run<S: Simd, const W: usize>(self, _simd: S, pack: &mut Pack<W>) -> Res {
+    fn run<S: Simd, const W: usize>(self, simd: S, pack: &mut Pack<W>) -> Res {
         let s = self.s;
         let cfg = s.config;
         pack.build(s, self.graph, self.broad, self.budget, self.scheduler)?;
@@ -1242,7 +1542,7 @@ impl<P: WorldPos3> Context<'_, P> {
         read.resize(awake.states.len() + 1, Default::default());
         let mut verified: [Option<VerifiedColorPairs<'_, W>>; 33] = from_fn(|_| None);
         for (v, t) in verified.iter_mut().zip(pack.stages) {
-            if !t.overflow && t.count > 0 {
+            if !t.overflow && t.end > t.start {
                 *v = Some(self.proof.verify_into_batch_view(
                     awake.states.len(),
                     read.len(),
@@ -1252,78 +1552,46 @@ impl<P: WorldPos3> Context<'_, P> {
         }
         let steps = self.budget.iter().map(|r| r.steps).max().unwrap_or(0);
         let iters = self.budget.iter().map(|r| r.iters).max().unwrap_or(1);
+        self.profile.mark(4);
         let epoch = s.tick + 1;
         for step in 0..steps {
-            let mut run = |states: &mut [BodyState3d],
-                           read: &[BodyState3d],
-                           pass: Pass,
-                           iter: u32|
-             -> Res {
-                for (v, t) in verified.iter().zip(pack.stages) {
-                    if t.count == 0 || (!t.contacts && matches!(pass, Pass::Slide | Pass::Finish)) {
-                        continue;
-                    }
-                    let batches = &mut pack.batches[t.start..t.end];
-                    if let Some(v) = v {
-                        run_verified_color_stage(
+            let mut run =
+                |states: &mut [BodyState3d], read: &[BodyState3d], pass: Pass, iter: u32| -> Res {
+                    for r in &pack.runs {
+                        if r.kind != Kind::Contact && matches!(pass, Pass::Slide | Pass::Finish) {
+                            continue;
+                        }
+                        let t = pack.stages[r.stage];
+                        let start = t.start + r.offset;
+                        let len = r.end - r.first;
+                        let indices = &pack.indices[start..start + len];
+                        let proof = verified[r.stage]
+                            .as_ref()
+                            .map(|v| v.subview(r.offset..r.offset + len))
+                            .transpose()?;
+                        let task = Task {
+                            simd,
                             states,
                             read,
-                            v,
-                            batches,
-                            t.count,
-                            self.scheduler,
-                            cfg.min_parallel_color_constraints,
-                            |mut view| {
-                                view.for_each_batch(|batch, x, y| {
-                                    dispatch_simd(
-                                        S::LEVEL,
-                                        Kernel {
-                                            batch,
-                                            x,
-                                            y,
-                                            pass,
-                                            step,
-                                            iter,
-                                            cfg,
-                                        },
-                                    )
-                                })
-                            },
-                        )?;
-                    } else {
-                        for (batch, (x, y)) in batches.iter_mut().zip(&pack.indices[t.start..t.end])
-                        {
-                            let get = |id| {
-                                if is_dynamic_state(id) {
-                                    states[decode_state_index(id)]
-                                } else {
-                                    read[decode_state_index(id)]
-                                }
-                            };
-                            let mut a = x.map(get);
-                            let mut b = y.map(get);
-                            dispatch_simd(
-                                S::LEVEL,
-                                Kernel {
-                                    batch,
-                                    x: &mut a,
-                                    y: &mut b,
-                                    pass,
-                                    step,
-                                    iter,
-                                    cfg,
-                                },
-                            );
-                            for (id, st) in [(x[0], a[0]), (y[0], b[0])] {
-                                if is_dynamic_state(id) {
-                                    states[decode_state_index(id)] = st;
-                                }
+                            indices,
+                            proof,
+                            pass,
+                            step,
+                            iter,
+                            cfg,
+                            scheduler: self.scheduler,
+                            count: r.count,
+                        };
+                        match r.kind {
+                            Kind::Contact => task.execute(&mut pack.contacts.items[r.first..r.end]),
+                            Kind::Spherical => {
+                                task.execute(&mut pack.spherical.items[r.first..r.end])
                             }
-                        }
+                            Kind::Joint => task.execute(&mut pack.joints.items[r.first..r.end]),
+                        }?;
                     }
-                }
-                Ok(())
-            };
+                    Ok(())
+                };
             for (i, ((b, v), r)) in awake
                 .sims
                 .iter()
@@ -1419,7 +1687,10 @@ impl<P: WorldPos3> Context<'_, P> {
                 &awake.states,
             )?;
         }
-        pack.store(s, self.events)
+        self.profile.mark(5);
+        pack.store(s, self.events)?;
+        self.profile.mark(6);
+        Ok(())
     }
 }
 fn log_state(
@@ -1444,7 +1715,7 @@ impl<P: WorldPos3> World3dCore<P> {
         let cfg = s.config;
         let g = &mut self.islands;
         let graph = &mut self.solver.graph;
-        graph.clear_preserving_capacity();
+        graph.clear_for_awake_set(s.sets.awake_set.sims.len());
         let edges = || {
             s.contacts
                 .pairs
@@ -1457,11 +1728,19 @@ impl<P: WorldPos3> World3dCore<P> {
                         .map(|l| (l.desc.body_a.index, l.desc.body_b.index)),
                 )
         };
+        self.profile.splits = 0;
         while g.next_split().is_some() {
             g.split_one_island(edges());
+            self.profile.splits += 1;
         }
-        for (a, b) in edges() {
-            g.link_bodies(a, b);
+        // Splits replay surviving edges internally. New endpoints, wake,
+        // restore and new constraints require a fresh ordered linking pass.
+        self.profile.links = 0;
+        if ::core::mem::take(&mut self.broad.relink) {
+            self.profile.links = s.contacts.pairs.len() + s.links.len();
+            for (a, b) in edges() {
+                g.link_bodies(a, b);
+            }
         }
         for b in &s.sets.awake_set.sims {
             if let Some(id) = g.island_of(b.id.index) {
@@ -1475,7 +1754,8 @@ impl<P: WorldPos3> World3dCore<P> {
             }
         }
         let mut request = |a: BodyId, steps: u32, iters: u32| {
-            if let Some(id) = g.island_of(a.index)
+            if (steps != 0 || iters != 0)
+                && let Some(id) = g.island_of(a.index)
                 && let Some((_, t, x, y)) = g.state(id)
             {
                 g.set_state(id, true, t, x.max(steps), y.max(iters));
@@ -1561,9 +1841,13 @@ impl<P: WorldPos3> World3dCore<P> {
                 v.ang_vel = b.rotation.rotate(angular_error(b.rotation, q)) * (1. / dt);
             }
         }
+        let overflow = graph.dynamic_overflow();
+        self.profile.overflow = overflow.contacts.len() + overflow.mesh_contacts.len();
+        self.profile.mark(3);
         dispatch_simd(
-            SimdLevel::resolve(cfg.simd_mode),
+            SimdLevel::resolve(solver_mode(cfg.simd_mode)),
             Solve {
+                profile: &mut self.profile,
                 s,
                 scratch: &mut self.solver,
                 broad: &self.broad,

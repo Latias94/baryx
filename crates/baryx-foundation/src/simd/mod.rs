@@ -44,6 +44,9 @@ pub enum SimdMode {
     Wide4,
     /// Forces portable 4-lane scalar execution (Miri and oracle baseline).
     Scalar4,
+    /// Request the 8-lane backend, falling back to the detected level on unsupported CPUs.
+    #[cfg(target_arch = "x86_64")]
+    Avx2,
 }
 
 /// Concrete hardware SIMD backend tier.
@@ -99,6 +102,8 @@ impl SimdLevel {
                     Self::Scalar4
                 }
             }
+            #[cfg(target_arch = "x86_64")]
+            SimdMode::Avx2 => Self::resolve(SimdMode::Auto),
             SimdMode::Auto => {
                 #[cfg(all(target_arch = "x86_64", not(miri)))]
                 {
@@ -489,7 +494,7 @@ pub(crate) fn sqrt_f32_fast(x: f32) -> f32 {
 pub fn dispatch_simd4<F: Simd4Dispatch>(mode: SimdMode, f: F) -> F::Output {
     let level = match mode {
         SimdMode::Scalar4 => SimdLevel::Scalar4,
-        SimdMode::Auto | SimdMode::Wide4 => SimdLevel::resolve(SimdMode::Wide4),
+        _ => SimdLevel::resolve(SimdMode::Wide4),
     };
     match level {
         SimdLevel::Scalar4 => f.call(Scalar4Token),

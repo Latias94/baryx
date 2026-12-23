@@ -256,6 +256,7 @@ impl<P: WorldPos3> World3dCore<P> {
             self.broad.chunks_changed = true;
         }
         snap.s.copy_to(&mut self.s, &mut self.pools);
+        self.broad.relink = true;
         self.limits = snap.limits;
         self.events.clear_preserving_capacity();
         self.log.clear();

@@ -1,12 +1,5 @@
-//! Strict steady-state zero-allocation verification gate for `World2d` (`AGENTS.md` / ADR-0008).
-//!
-//! Uses a custom counting `#[global_allocator]` to prove that `step()`, `capture_snapshot()`,
-//! `restore_snapshot()`, and `cast_ray()` execute with literally **0 heap allocations** once
-//! internal scratch buffers are warmed up.
-
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
+//! Strict process-wide allocation verification for both dimensions.
+#![forbid(unsafe_code)]
 use baryx::core::scheduler::InlineScheduler;
 use baryx::core::solver_sets::SolverConfig;
 use baryx::d2::geom::{Box2d, Circle2d, Shape2d};
@@ -14,38 +7,7 @@ use baryx::d2::{BodyDesc2d, ShapeDesc2d, World2d, World2dSnapshot};
 use baryx::foundation::bvh::{CollisionFilter, Ray2d};
 use baryx::foundation::id::ShapeId;
 use baryx::foundation::math::{Aabb2, Vec2};
-
-struct CountingAllocator;
-
-static TRACKING: AtomicBool = AtomicBool::new(false);
-static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
-
-// SAFETY: Delegates directly to `std::alloc::System` while incrementing an atomic counter.
-unsafe impl GlobalAlloc for CountingAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if TRACKING.load(Ordering::Relaxed) {
-            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
-        }
-        // SAFETY: Delegates unmodified layout to `System`.
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        // SAFETY: Delegates unmodified ptr/layout to `System`.
-        unsafe { System.dealloc(ptr, layout) }
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        if TRACKING.load(Ordering::Relaxed) {
-            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
-        }
-        // SAFETY: Delegates unmodified args to `System`.
-        unsafe { System.realloc(ptr, layout, new_size) }
-    }
-}
-
-#[global_allocator]
-static GLOBAL: CountingAllocator = CountingAllocator;
+use baryx_bench::{ALLOCATOR, allocation_gate};
 
 #[test]
 fn step_snapshot_restore_and_raycast_perform_zero_steady_state_allocations() {
@@ -105,9 +67,7 @@ fn step_snapshot_restore_and_raycast_perform_zero_steady_state_allocations() {
     world.overlap_point(Vec2::new(0.0, -0.5), CollisionFilter::ALL, &mut query_out);
 
     // Begin strict steady-state zero-allocation audit.
-    ALLOC_COUNT.store(0, Ordering::SeqCst);
-    TRACKING.store(true, Ordering::SeqCst);
-
+    let before = ALLOCATOR.counts();
     for _ in 0..10 {
         world.step(1.0 / 60.0, &sched).unwrap();
         let hit = world.cast_ray(ray, CollisionFilter::ALL);
@@ -128,10 +88,9 @@ fn step_snapshot_restore_and_raycast_perform_zero_steady_state_allocations() {
         world.step(1.0 / 60.0, &sched).unwrap();
     }
 
-    TRACKING.store(false, Ordering::SeqCst);
-    let allocs = ALLOC_COUNT.load(Ordering::SeqCst);
-    assert_eq!(
-        allocs, 0,
-        "steady-state step/snapshot/restore/raycast/query_aabb/overlap_point performed {allocs} heap allocation(s); expected 0"
-    );
+    assert_eq!(ALLOCATOR.counts(), before);
+    // A single test keeps libtest's process-wide allocator observations isolated.
+    for lifecycle in [false, true] {
+        assert!(allocation_gate(lifecycle, baryx::d3::SimdMode::Auto));
+    }
 }
