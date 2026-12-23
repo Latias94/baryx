@@ -53,6 +53,35 @@ impl Point {
     }
 }
 
+/// Normal sweep for the scalar contact experiments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sweep {
+    /// Point PGS in input order.
+    Forward,
+    /// Point PGS in both directions within each phase.
+    Symmetric,
+    /// Two successive two-point complementarity solves on a quadrilateral.
+    Paired,
+}
+
+/// Solve K lambda >= rhs with nonnegative complementary impulses. Select a
+/// single active row first when the other endpoint would require tension.
+fn normal_block(k: SymMat2, rhs: Vec2) -> [f32; 2] {
+    let both = crate::mass::solve_spd2(k).mul_vec2(rhs);
+    let x_only = rhs.x * inv(k.xx);
+    let y_only = rhs.y * inv(k.yy);
+    let next = if rhs.x <= 0. && rhs.y <= 0. {
+        [0., 0.]
+    } else if x_only > 0. && k.xy * x_only > rhs.y {
+        [x_only, 0.]
+    } else if y_only > 0. && k.xy * y_only > rhs.x {
+        [0., y_only]
+    } else {
+        [max_zero_f32(both.x), max_zero_f32(both.y)]
+    };
+    next.map(flush_subnormal_f32)
+}
+
 /// Scalar material and warm-start cache. Anchor pairs are body-local and feature ordered.
 pub struct Contact {
     pub(crate) pair: [usize; 2],
@@ -86,16 +115,21 @@ pub struct Contact {
     roll_mass: SymMat2,
     spin_mass: f32,
     balanced: bool,
+    /// Normal solve policy. The naive restitution control always uses point rows.
+    pub sweep: Sweep,
+    /// Maximum cycles per static contact substep. Dynamic rows retain 1/8.
+    pub static_cap: f32,
+    paired: bool,
+    coupling: [f32; 2],
 }
 fn plane_mass(u: Vec3, v: Vec3, k: impl Fn(Vec3) -> Vec3) -> SymMat2 {
     let x = k(u);
     let y = k(v);
-    SymMat2 {
+    crate::mass::solve_spd2(SymMat2 {
         xx: u.dot(x),
         xy: v.dot(x),
         yy: v.dot(y),
-    }
-    .inverse_or_zero()
+    })
 }
 fn project(x: Vec3, n: Vec3) -> Vec3 {
     (x - n * n.dot(x)).flush_subnormal()
@@ -144,6 +178,10 @@ impl Contact {
             roll_mass: SymMat2::default(),
             spin_mass: 0.0,
             balanced: false,
+            sweep: Sweep::Paired,
+            paired: false,
+            static_cap: 0.25,
+            coupling: [0.; 2],
         })
     }
     /// Frozen world-space lever arms of the separation-weighted friction centre.
@@ -176,15 +214,37 @@ impl Contact {
     pub(crate) fn prepare(&mut self, a: &BodySim3d, b: &BodySim3d, h: f32) {
         let n = self.normal;
         self.base = n.dot(b.position - a.position);
-        let factor = if a.inv_mass == 0.0 || b.inv_mass == 0.0 {
-            2.0
+        self.soft = if a.inv_mass == 0.0 || b.inv_mass == 0.0 {
+            Softness::from_hertz_zeta_with_cap(self.hertz * 2., self.zeta, h, self.static_cap)
         } else {
-            1.0
+            Softness::from_hertz_zeta(self.hertz, self.zeta, h)
         };
-        self.soft = Softness::from_hertz_zeta(self.hertz * factor, self.zeta, h);
         let mut sum = 0.0;
         let mut ra = Vec3::ZERO;
         let mut rb = Vec3::ZERO;
+        self.paired = self.mode == RestitutionMode::EnergyBounded
+            && self.sweep == Sweep::Paired
+            && self.count == 4;
+        if self.paired {
+            // The lab has no feature IDs. Recover the box corner order from
+            // A's local tangent axes before any order-dependent accumulation.
+            let d = a.rotation.inv_rotate(n).abs();
+            let k = if d.x >= d.y && d.x >= d.z {
+                0
+            } else if d.y >= d.z {
+                1
+            } else {
+                2
+            };
+            let component = |p: &Point, axis: usize| {
+                let v = p.local[0];
+                [v.x, v.y, v.z][axis % 3]
+            };
+            self.points.sort_unstable_by(|p, q| {
+                let cmp = |axis| component(p, axis).total_cmp(&component(q, axis));
+                cmp(k + 2).then(cmp(k + 1)).then(cmp(k))
+            });
+        }
         for p in &mut self.points[..self.count] {
             p.ra = a.rotation.rotate(p.local[0]);
             p.rb = b.rotation.rotate(p.local[1]);
@@ -195,6 +255,15 @@ impl Contact {
             sum += weight;
             ra += p.ra * weight;
             rb += p.rb * weight;
+        }
+        if self.paired {
+            for (k, pair) in self.points.as_chunks::<2>().0.iter().enumerate() {
+                let (p, q) = (pair[0], pair[1]);
+                self.coupling[k] = a.inv_mass
+                    + b.inv_mass
+                    + p.ra.cross(n).dot(a.inv_i.mul_vec3(q.ra.cross(n)))
+                    + p.rb.cross(n).dot(b.inv_i.mul_vec3(q.rb.cross(n)));
+            }
         }
         ra = ra * (1.0 / sum);
         rb = rb * (1.0 / sum);
@@ -214,8 +283,10 @@ impl Contact {
     }
     pub(crate) fn warm_normal(&mut self, a: &mut BodySim3d, b: &mut BodySim3d) {
         let pts = &mut self.points[..self.count];
-        for p in &mut *pts {
-            p.incoming = p.speed(a, b, self.normal);
+        if self.restitution > 0.0 {
+            for p in &mut *pts {
+                p.incoming = p.speed(a, b, self.normal);
+            }
         }
         if self.balanced && pts.iter().all(|p| p.lambda == pts[0].lambda) {
             self.center.apply(a, b, self.normal * (4.0 * pts[0].lambda));
@@ -235,14 +306,17 @@ impl Contact {
         let pts = &mut self.points[..self.count];
         let gap = |p: &Point| f.gap(p.ra, p.rb, self.base);
         let inv_mass = a.inv_mass + b.inv_mass;
-        let update = |v: f32, d: f32, m: f32, old: f32, multiplicity: f32| {
-            let (bias, s) = if d > 0.0 {
+        let softness = |d: f32| {
+            if d > 0.0 {
                 (d / h, Softness::RIGID)
             } else if push {
                 (max_f32(-5.0, d * self.soft.bias_rate), self.soft)
             } else {
                 (0.0, Softness::RIGID)
-            };
+            }
+        };
+        let update = |v: f32, d: f32, m: f32, old: f32, multiplicity: f32| {
+            let (bias, s) = softness(d);
             // Parallel contact springs use reduced translational mass per point.
             // For uniform compression the four compliances combine in parallel.
             let ratio = if self.mode == RestitutionMode::NaivePerPoint {
@@ -272,11 +346,49 @@ impl Contact {
             for p in pts {
                 p.lambda = next * 0.25;
             }
+        } else if self.paired {
+            for (pair, cross) in pts.as_chunks_mut::<2>().0.iter_mut().zip(self.coupling) {
+                // Solve (K + diag(gamma)) lambda' >= K lambda - v - bias,
+                // with complementary nonnegative impulses. The two endpoints
+                // share a velocity snapshot; neither sees a partial update.
+                let row = |p: &Point, other: f32| {
+                    let (bias, s) = softness(gap(p));
+                    let gamma = inv_mass * s.impulse_scale * inv(s.mass_scale);
+                    let diag = inv(p.mass);
+                    (
+                        diag + gamma,
+                        diag * p.lambda + cross * other - (p.speed(a, b, n) + bias),
+                    )
+                };
+                let (x, r) = row(&pair[0], pair[1].lambda);
+                let (y, s) = row(&pair[1], pair[0].lambda);
+                let next = normal_block(
+                    SymMat2 {
+                        xx: x,
+                        xy: cross,
+                        yy: y,
+                    },
+                    Vec2::new(r, s),
+                );
+                let u = next[0] - pair[0].lambda;
+                let v = next[1] - pair[1].lambda;
+                let force = n * (u + v);
+                a.state.lin_vel -= force * a.inv_mass;
+                b.state.lin_vel += force * b.inv_mass;
+                a.state.ang_vel -= a.inv_i.mul_vec3((pair[0].ra * u + pair[1].ra * v).cross(n));
+                b.state.ang_vel += b.inv_i.mul_vec3((pair[0].rb * u + pair[1].rb * v).cross(n));
+                pair[0].lambda = next[0];
+                pair[1].lambda = next[1];
+            }
         } else {
-            for p in pts {
+            let mut solve = |p: &mut Point| {
                 let next = update(p.speed(a, b, n), gap(p), p.mass, p.lambda, 1.0);
                 p.apply(a, b, n * (next - p.lambda));
                 p.lambda = next;
+            };
+            pts.iter_mut().for_each(&mut solve);
+            if self.sweep == Sweep::Symmetric {
+                pts.iter_mut().rev().for_each(solve);
             }
         }
     }
@@ -297,6 +409,9 @@ impl Contact {
         let t = solve(self.tangent, speed, self.tangent_mass, self.friction * load);
         self.center.apply(a, b, t - self.tangent);
         self.tangent = t;
+        if self.twist == 0. && self.rolling == 0. && self.spin == 0. && self.roll == Vec3::ZERO {
+            return;
+        }
         let cap = self.twist * load;
         let spin = flush_subnormal_f32(clamp_f32(
             self.spin - self.spin_mass * self.normal.dot(b.state.ang_vel - a.state.ang_vel),
@@ -384,6 +499,36 @@ pub fn energy_scale(linear: f32, quadratic: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tangent_mass_retains_the_unlocked_axis() {
+        let m = plane_mass(Vec3::X, Vec3::Z, |p| Vec3::Z * (2. * p.z));
+        assert_eq!(m.mul_vec2(Vec2::new(4., 6.)), Vec2::new(0., 3.));
+    }
+
+    #[test]
+    fn two_point_complementarity_including_redundant_rows() {
+        let k = SymMat2 {
+            xx: 2.,
+            xy: 1.,
+            yy: 2.,
+        };
+        for (rhs, expected) in [
+            (Vec2::new(-1., -1.), [0., 0.]),
+            (Vec2::new(2., 0.), [1., 0.]),
+            (Vec2::new(0., 2.), [0., 1.]),
+            (Vec2::new(3., 3.), [1., 1.]),
+        ] {
+            assert_eq!(normal_block(k, rhs), expected);
+        }
+        let duplicate = SymMat2 {
+            xx: 1.,
+            xy: 1.,
+            yy: 1.,
+        };
+        assert_eq!(normal_block(duplicate, Vec2::new(2., 2.)), [1., 1.]);
+        assert_eq!(normal_block(duplicate, Vec2::new(1., 2.)), [0., 2.]);
+    }
 
     #[test]
     fn energy_bounded_bounce_never_applies_attractive_impulse_when_already_separating() {

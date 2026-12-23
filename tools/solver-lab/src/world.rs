@@ -2,6 +2,19 @@
 use crate::{body::*, contact::Contact, joints::*};
 use baryx_foundation::math::*;
 
+/// Friction timing controls for comparing pose drift.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Drift {
+    /// Relaxation followed by the existing centre-of-mass correction.
+    #[default]
+    Com,
+    /// Relaxation only, without the correction.
+    None,
+    /// Warm and solve friction during push, integrating both velocities,
+    /// then refine the same impulse during relaxation.
+    Push,
+}
+
 /// Isolated island. Use separate instances for disconnected components.
 pub struct World {
     /// Dense body slots, stable for the lifetime of attached constraints.
@@ -14,6 +27,8 @@ pub struct World {
     pub gravity: Vec3,
     /// Local spin integrator.
     pub gyro: GyroMode,
+    /// Friction timing for all contacts in the island.
+    pub drift: Drift,
 }
 impl Default for World {
     fn default() -> Self {
@@ -23,6 +38,7 @@ impl Default for World {
             joints: vec![],
             gravity: Vec3::Y * (-9.81),
             gyro: GyroMode::default(),
+            drift: Drift::default(),
         }
     }
 }
@@ -78,6 +94,9 @@ impl World {
             for c in &mut self.contacts {
                 let (a, b) = pair(&mut self.bodies, c.pair);
                 c.warm_normal(a, b);
+                if self.drift == Drift::Push {
+                    c.warm_friction(a, b);
+                }
             }
             for j in &mut self.joints {
                 let (a, b) = pair(&mut self.bodies, j.pair);
@@ -87,6 +106,9 @@ impl World {
                 for c in &mut self.contacts {
                     let (a, b) = pair(&mut self.bodies, c.pair);
                     c.normals(a, b, h, true);
+                    if self.drift == Drift::Push {
+                        c.friction(a, b);
+                    }
                 }
                 for j in &mut self.joints {
                     let (a, b) = pair(&mut self.bodies, j.pair);
@@ -96,9 +118,11 @@ impl World {
             for b in &mut self.bodies {
                 b.positions(h);
             }
-            for c in &self.contacts {
-                let (a, b) = pair(&mut self.bodies, c.pair);
-                c.warm_friction(a, b);
+            if self.drift != Drift::Push {
+                for c in &self.contacts {
+                    let (a, b) = pair(&mut self.bodies, c.pair);
+                    c.warm_friction(a, b);
+                }
             }
             for _ in 0..iterations {
                 for c in &mut self.contacts {
@@ -113,7 +137,9 @@ impl World {
             }
             for c in &self.contacts {
                 let (a, b) = pair(&mut self.bodies, c.pair);
-                c.finish_friction(a, b, h);
+                if self.drift == Drift::Com {
+                    c.finish_friction(a, b, h);
+                }
                 c.bounce(a, b);
             }
         }

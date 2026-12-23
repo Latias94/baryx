@@ -218,13 +218,12 @@ pub(crate) fn anchor_mass(a: &BodySim3d, b: &BodySim3d, ra: Vec3, rb: Vec3) -> S
     let x = response(a, b, ra, rb, Vec3::X);
     let y = response(a, b, ra, rb, Vec3::Y);
     let z = response(a, b, ra, rb, Vec3::Z);
-    SymMat3 {
+    crate::mass::solve_spd3(SymMat3 {
         xx: x.x,
         xy: x.y,
         xz: x.z,
         yy: y.y,
         yz: y.z,
         zz: z.z,
-    }
-    .inverse_or_zero()
+    })
 }

@@ -11,6 +11,9 @@ pub mod contact;
 #[cfg(test)]
 mod gates;
 pub mod joints;
+pub mod mass;
+#[cfg(test)]
+mod pyramid;
 pub mod world;
 
 use baryx_foundation::math::{flush_subnormal_f32, min_f32};
@@ -36,10 +39,14 @@ impl Softness {
     /// Derives Soft Step parameters from frequency `hertz` (capped at `1 / (8 * h)`),
     /// damping ratio `zeta`, and substep duration `h`.
     pub fn from_hertz_zeta(hertz: f32, zeta: f32, h: f32) -> Self {
-        if hertz <= 0.0 {
+        Self::from_hertz_zeta_with_cap(hertz, zeta, h, 0.125)
+    }
+    /// As above with a maximum frequency in cycles per substep.
+    pub fn from_hertz_zeta_with_cap(hertz: f32, zeta: f32, h: f32, cap: f32) -> Self {
+        if hertz <= 0.0 || cap <= 0.0 {
             return Self::RIGID;
         }
-        let max_hertz = 0.125 / h;
+        let max_hertz = cap / h;
         let clamped_hertz = min_f32(hertz, max_hertz);
         let omega = core::f32::consts::TAU * clamped_hertz;
         let a1 = (2.0 * zeta) + (h * omega);

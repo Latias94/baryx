@@ -194,8 +194,7 @@ impl Joint {
                 self.angular
             } else {
                 let w = b.state.ang_vel - a.state.ang_vel;
-                let dp = angular_k
-                    .inverse_or_zero()
+                let dp = crate::mass::solve_spd3(angular_k)
                     .mul_vec3(w + qa.rotate(err) * s.bias_rate)
                     * (-s.mass_scale)
                     - self.angular * s.impulse_scale;
@@ -218,8 +217,7 @@ impl Joint {
                     f * h,
                 );
                 self.angular = bounded(
-                    l + angular_k
-                        .inverse_or_zero()
+                    l + crate::mass::solve_spd3(angular_k)
                         .mul_vec3(qa.rotate(w) - (b.state.ang_vel - a.state.ang_vel)),
                     t * h,
                 );
