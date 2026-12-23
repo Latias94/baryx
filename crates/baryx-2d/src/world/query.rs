@@ -2,7 +2,8 @@
 use super::*;
 use baryx_geom2d::{
     FeatureId, InternalEdgeRemovingCollector2d, ShapeCastHit2d, ShapeCastStatus2d,
-    cast_shape_nonlinear_2d, cmp_cast_hit_2d, collide_shape_2d, overlap_shape_2d, project_point_2d,
+    cast_relative_2d, cmp_cast_hit_2d, collide_shape_2d, overlap_shape_2d, project_point_2d,
+    target_surface_2d,
 };
 type Res<T> = Result<T, PhysicsError>;
 
@@ -180,6 +181,15 @@ impl Frame<'_> {
             return Err(PhysicsError::NonFinite);
         }
         Ok(())
+    }
+    fn offset(&self, s: &ShapeRecord2d) -> DVec2 {
+        let i = s.body_id.index as usize;
+        let tf = self.world.bodies[i].transform;
+        let p = self
+            .positions
+            .map_or_else(|| DVec2::ZERO.offset(tf.p), |positions| positions[i]);
+        DVec2::new(p.x - self.anchor.x, p.y - self.anchor.y)
+            .offset(tf.q.rotate(s.local_transform.p))
     }
     fn position(&self, i: usize) -> Vec2 {
         self.positions.map_or_else(
@@ -363,6 +373,18 @@ macro_rules! queries {
             ) -> Res<Option<WorldShapeCastHit2d<$point>>> {
                 self.sweep(a, tf, d, angle, filter, |_| true)
             }
+            /// Reject candidates during a sweep with signed counterclockwise rotation.
+            pub fn cast_shape_nonlinear_with_collector(
+                &self,
+                a: &Shape2d,
+                tf: $transform,
+                d: Vec2,
+                angle: f32,
+                filter: QueryFilter2d,
+                accept: impl FnMut(&WorldShapeCastHit2d<$point>) -> bool,
+            ) -> Res<Option<WorldShapeCastHit2d<$point>>> {
+                self.sweep(a, tf, d, angle, filter, accept)
+            }
             fn sweep(
                 &self,
                 a: &Shape2d,
@@ -392,16 +414,19 @@ macro_rules! queries {
                 let mut best = None;
                 let mut result = None;
                 frame.visit(Some(bounds), filter, |id, s, tb| {
-                    if let Some(mut h) = cast_shape_nonlinear_2d(
+                    if let Some(mut h) = cast_relative_2d(
                         a,
                         ta,
+                        Vec2::ZERO,
                         d,
                         angle,
                         &s.shape,
-                        tb,
+                        frame.offset(s),
+                        tb.q,
+                        Vec2::ZERO,
+                        0.,
                         1.,
                         64,
-                        frame.world.config.simd_mode,
                     ) {
                         h.target_id = id.raw();
                         let candidate = lift(tf.p, id, s, h);
@@ -477,6 +502,8 @@ macro_rules! queries {
                         );
                         for i in 0..m.points().len() {
                             if let Some(mut h) = ShapeCastHit2d::from_manifold(&m, i, ta, tb, 0) {
+                                (h.surface_normal, h.back_face) =
+                                    target_surface_2d(&s.shape, tb, h.contact_normal);
                                 h.target_id = id.raw();
                                 if let Some((c, _)) = &mut collector {
                                     if face(&s.shape, tb, h.contact_normal) {

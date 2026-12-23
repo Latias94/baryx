@@ -69,7 +69,10 @@ impl World2d {
         Arc::make_mut(&mut self.shape_revision);
         self.bodies[bi] = body;
         self.one_way_count -= usize::from(old.one_way.is_some());
-        self.passages.retain(|p| p.surface != id);
+        self.passages.retain(|p| {
+            p.surface != id && p.trigger != Some(id) && !(p.trigger.is_none() && p.body == owner)
+        });
+        self.latches.retain(|l| l.a != id && l.b != id);
         self.prune_passages(true);
         self.contacts.retain(|c| {
             if c.shape_a != id && c.shape_b != id {
