@@ -1,0 +1,64 @@
+# AGENTS.md
+
+## Verified Commands
+
+Run from the repository root with Rust `1.100.0` (pinned in `rust-toolchain.toml`). Keep one active
+Cargo invocation per target directory and leave Cargo's default multi-core build parallelism intact.
+
+```powershell
+python ci/check_boundaries.py
+cargo fmt --all -- --check
+cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+cargo nextest run --locked --workspace
+cargo test --locked --workspace --doc
+cargo check --locked --target wasm32-unknown-unknown -p baryx-2d --no-default-features
+cargo check --locked --target wasm32-unknown-unknown -p baryx-3d --no-default-features
+cargo check --locked --target wasm32-unknown-unknown -p baryx-geom2d --no-default-features
+cargo check --locked --target wasm32-unknown-unknown -p baryx-geom3d --no-default-features
+cargo nextest run --locked --manifest-path tools/solver-lab/Cargo.toml --config-file .config/nextest.toml
+cargo nextest run --locked --manifest-path bench/Cargo.toml --config-file .config/nextest.toml
+```
+
+For fast inner-loop test feedback, run `cargo nextest run --locked --workspace --profile fast`.
+When verifying unsafe SIMD or parallel primitives, run `cargo +nightly miri nextest run -p baryx-foundation -p baryx-core`.
+
+## Hard Repository Invariants
+
+- **Crate isolation & dependency purity.** Keep `baryx-2d` free of 3D crates and `baryx-3d` free of
+  2D crates; keep `baryx-foundation`, `baryx-core`, `baryx-geom2d`, and `baryx-geom3d` strictly
+  `#![no_std]` + `alloc`. Keep `nalgebra`, `simba`, `glamx`, `bevy_ecs`, and mandatory `rayon` out
+  of core crates. Enforced by `ci/check_boundaries.py` and `deny.toml`.
+- **Route-A math & always-on determinism.** Author all simulation math through `baryx-foundation`'s
+  zero-dependency deterministic math and `SimdBackend` (no FMA, no `libm` transcendentals, no
+  `HashMap`/`HashSet`, software subnormal flush at `1e-20`, canonical `-0.0 -> +0.0`). Keep `glam`
+  strictly as a zero-cost public boundary conversion via `From`/`Into` and `bytemuck`. Enforced by
+  `clippy.toml` and `ci/check_boundaries.py`.
+- **Bit-exact `W8 == W4 == Scalar` & thread-count invariance.** Every solver/narrowphase change
+  preserves bit-identical BLAKE3 state digests across `Scalar4`, `Sse2`, `Avx2 (W8)`, `Neon`, and
+  `Wasm128`, and across `1..=16` workers. Keep graph coloring, serial cutoffs, and SAT heuristics
+  independent of SIMD width and worker count; compile `Avx2` only under `target_arch = "x86_64"`.
+- **Confined, Miri-clean `unsafe`.** Enforce `#![forbid(unsafe_code)]` on `baryx-geom2d`,
+  `baryx-geom3d`, `baryx-2d`, `baryx-3d`, and the root facade. Confine `unsafe` strictly to
+  `baryx-foundation` (`simd` / `fp_guard`) and `baryx-core` (`disjoint`), with `// SAFETY:` proofs,
+  raw-pointer-only SIMD scatter from `&[UnsafeCell<T>]` (never overlapping `&mut`), and debug
+  disjoint-index assertions. Enforced by `ci/check_boundaries.py`.
+- **Additive Cargo features & zero-panic public APIs.** Keep `World2d`/`World3d` always `f32`;
+  enabling `f64-world` adds `World2dF64`/`World3dF64` without mutating existing signatures. Return
+  typed `Result<_, PhysicsError>` (or route through `Quarantine`) on invalid inputs rather than
+  panicking or aborting in library code.
+- **Steady-state zero allocations & solver-lab first.** Keep `step()`, `capture_snapshot()`,
+  `restore_snapshot()`, and `cast_ray()` allocation-free in steady state. Prototype new solver or
+  joint math in `tools/solver-lab` against analytical oracles and `Joint Grid` before porting to
+  wide SIMD.
+- **Isolated external workspaces & read-only references.** Keep `bench/` and `tools/solver-lab/`
+  out of the root `Cargo.lock`, and keep `repo-ref/` strictly read-only and untracked.
+
+## Architecture Map
+
+| Read for | Source |
+| --- | --- |
+| Enduring subsystem boundaries, 6-crate DAG, and dataflow | [ARCHITECTURE.md](ARCHITECTURE.md) |
+| Accepted architectural contracts (ADR-0001 through ADR-0008) | [docs/adr/README.md](docs/adr/README.md) |
+| Crate purity, `unsafe` confinement, and doc checks | [ci/check_boundaries.py](ci/check_boundaries.py) |
+| Determinism clippy bans and supply-chain dependency policy | [clippy.toml](clippy.toml), [deny.toml](deny.toml) |
+| Layered test profiles and anti-hang timeouts | [.config/nextest.toml](.config/nextest.toml) |

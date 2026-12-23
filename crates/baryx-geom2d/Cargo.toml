@@ -1,0 +1,17 @@
+[package]
+name = "baryx-geom2d"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Stateless 2D collision geometry, SAT/GJK, ChainSegment ghost cones, and StaticScene2d for Baryx."
+
+[features]
+default = ["std"]
+std = ["baryx-foundation/std"]
+
+[dependencies]
+baryx-foundation = { workspace = true }
+
+[lints]
+workspace = true

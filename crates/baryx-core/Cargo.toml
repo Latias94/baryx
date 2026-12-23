@@ -1,0 +1,17 @@
+[package]
+name = "baryx-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Dimension-agnostic orchestration, SolverSets, 32-color ConstraintGraph, scheduler, and CoW rollback core for Baryx."
+
+[features]
+default = ["std"]
+std = ["baryx-foundation/std"]
+
+[dependencies]
+baryx-foundation = { workspace = true }
+
+[lints]
+workspace = true

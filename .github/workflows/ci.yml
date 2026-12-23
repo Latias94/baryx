@@ -1,0 +1,154 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+
+jobs:
+  lint-and-wasm:
+    name: Lint, Boundaries, Docs & WASM
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+
+      - name: Install cargo-deny and nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny,nextest
+
+      - name: Prune older rust-cache entries on main
+        if: github.ref == 'refs/heads/main'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh cache list --limit 100 --json id,key,createdAt \
+            --jq '.[] | select(.key | startswith("v0-rust-ci-linux-lint-")) | .id' \
+            | tail -n +3 | xargs -r -n1 gh cache delete || true
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "ci-linux-lint"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+
+      - name: Check architectural boundaries
+        run: python3 ci/check_boundaries.py
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Check dependency policy
+        run: cargo deny check
+
+      - name: Build workspace documentation
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --locked --workspace --no-deps
+
+      - name: Run documentation tests
+        run: cargo test --locked --workspace --doc
+
+      - name: Check WASM32 no_std scalar targets
+        run: |
+          cargo check --locked --target wasm32-unknown-unknown -p baryx-foundation --no-default-features
+          cargo check --locked --target wasm32-unknown-unknown -p baryx-core --no-default-features
+          cargo check --locked --target wasm32-unknown-unknown -p baryx-geom2d --no-default-features
+          cargo check --locked --target wasm32-unknown-unknown -p baryx-geom3d --no-default-features
+          cargo check --locked --target wasm32-unknown-unknown -p baryx-2d --no-default-features
+          cargo check --locked --target wasm32-unknown-unknown -p baryx-3d --no-default-features
+          cargo check --locked --target wasm32-unknown-unknown -p baryx-2d --no-default-features --features f64-world
+          cargo check --locked --target wasm32-unknown-unknown -p baryx-3d --no-default-features --features f64-world
+
+      - name: Check WASM32 simd128 targets
+        env:
+          RUSTFLAGS: "-C target-feature=+simd128"
+        run: |
+          cargo check --locked --target wasm32-unknown-unknown -p baryx-2d --no-default-features
+          cargo check --locked --target wasm32-unknown-unknown -p baryx-3d --no-default-features
+
+      - name: Check auxiliary workspaces
+        run: |
+          cargo nextest run --locked --manifest-path tools/solver-lab/Cargo.toml --config-file .config/nextest.toml --profile ci
+          cargo check --locked --manifest-path bench/Cargo.toml --all-targets
+
+  test:
+    name: Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+          components: clippy
+
+      - name: Install nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+
+      - name: Prune older rust-cache entries on main
+        if: github.ref == 'refs/heads/main'
+        continue-on-error: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh cache list --limit 100 --json id,key,createdAt \
+            --jq '.[] | select(.key | startswith("v0-rust-ci-${{ runner.os }}-test-")) | .id' \
+            | tail -n +3 | xargs -r -n1 gh cache delete || true
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "ci-${{ runner.os }}-test"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+
+      - name: Clippy workspace
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+
+      - name: Nextest workspace
+        run: cargo nextest run --locked --workspace --profile ci --all-features
+
+  miri:
+    name: Miri UB Audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install nightly with miri
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+
+      - name: Run Miri on unsafe-containing foundation and core crates
+        run: cargo miri test --locked -p baryx-foundation -p baryx-core

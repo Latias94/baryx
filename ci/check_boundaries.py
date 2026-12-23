@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+"""Mechanical boundary and invariant gate for the Baryx workspace (ADR-0001..0008).
+
+Uses Python 3.9+ stdlib only (plus tomllib on 3.11+ with a lightweight fallback).
+Exits non-zero on any Enforced violation; prints Measured warnings without failing.
+"""
+
+from __future__ import annotations
+
+import pathlib
+import re
+import sys
+
+try:
+    import tomllib  # type: ignore[import-not-found]
+except ModuleNotFoundError:  # pragma: no cover - Python < 3.11 fallback
+    tomllib = None
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+ALLOWED_INTERNAL_DEPS: dict[str, set[str]] = {
+    "baryx-foundation": set(),
+    "baryx-core": {"baryx-foundation"},
+    "baryx-geom2d": {"baryx-foundation"},
+    "baryx-geom3d": {"baryx-foundation"},
+    "baryx-2d": {"baryx-foundation", "baryx-core", "baryx-geom2d"},
+    "baryx-3d": {"baryx-foundation", "baryx-core", "baryx-geom3d"},
+    "baryx": {"baryx-foundation", "baryx-core", "baryx-2d", "baryx-3d"},
+}
+
+BANNED_EXTERNAL_DEPS: set[str] = {
+    "nalgebra",
+    "simba",
+    "glamx",
+    "bevy_ecs",
+    "openssl-sys",
+}
+
+NO_STD_CRATES: list[pathlib.Path] = [
+    ROOT / "src" / "lib.rs",
+    ROOT / "crates" / "baryx-foundation" / "src" / "lib.rs",
+    ROOT / "crates" / "baryx-core" / "src" / "lib.rs",
+    ROOT / "crates" / "baryx-geom2d" / "src" / "lib.rs",
+    ROOT / "crates" / "baryx-geom3d" / "src" / "lib.rs",
+    ROOT / "crates" / "baryx-2d" / "src" / "lib.rs",
+    ROOT / "crates" / "baryx-3d" / "src" / "lib.rs",
+]
+
+FORBID_UNSAFE_LIB_FILES: list[pathlib.Path] = [
+    ROOT / "src" / "lib.rs",
+    ROOT / "crates" / "baryx-geom2d" / "src" / "lib.rs",
+    ROOT / "crates" / "baryx-geom3d" / "src" / "lib.rs",
+    ROOT / "crates" / "baryx-2d" / "src" / "lib.rs",
+    ROOT / "crates" / "baryx-3d" / "src" / "lib.rs",
+    ROOT / "tools" / "solver-lab" / "src" / "lib.rs",
+    ROOT / "bench" / "src" / "lib.rs",
+]
+
+UNSAFE_ALLOWED_PREFIXES: tuple[str, ...] = (
+    "crates/baryx-foundation/src/simd/",
+    "crates/baryx-foundation/src/simd.rs",
+    "crates/baryx-foundation/src/fp_guard/",
+    "crates/baryx-foundation/src/fp_guard.rs",
+    "crates/baryx-core/src/disjoint/",
+    "crates/baryx-core/src/disjoint.rs",
+)
+
+MAX_CORE_DAG_DEPTH = 3
+
+
+def parse_toml(path: pathlib.Path) -> dict:
+    raw = path.read_bytes()
+    if tomllib is not None:
+        return tomllib.loads(raw.decode("utf-8"))
+    raise RuntimeError("Python 3.11+ with tomllib is required to run check_boundaries.py")
+
+
+def rel(path: pathlib.Path) -> str:
+    return path.relative_to(ROOT).as_posix()
+
+
+def strip_comments(src: str) -> str:
+    src = re.sub(r"/\*.*?\*/", "", src, flags=re.DOTALL)
+    return re.sub(r"//[^\n]*", "", src)
+
+
+def check_crate_dag(errors: list[str]) -> None:
+    manifests = [ROOT / "Cargo.toml"] + sorted((ROOT / "crates").glob("*/Cargo.toml"))
+    graph: dict[str, set[str]] = {}
+
+    for manifest in manifests:
+        data = parse_toml(manifest)
+        pkg_name = data["package"]["name"]
+        deps = set(data.get("dependencies", {}).keys())
+        internal = {d for d in deps if d == "baryx" or d.startswith("baryx-")}
+        external = deps - internal
+        graph[pkg_name] = internal
+
+        if pkg_name not in ALLOWED_INTERNAL_DEPS:
+            errors.append(f"[DAG] unexpected workspace crate `{pkg_name}` in {rel(manifest)}")
+            continue
+
+        disallowed_internal = internal - ALLOWED_INTERNAL_DEPS[pkg_name]
+        if disallowed_internal:
+            errors.append(
+                f"[DAG] `{pkg_name}` has forbidden internal dependencies: {sorted(disallowed_internal)}"
+            )
+
+        banned = external & BANNED_EXTERNAL_DEPS
+        if banned:
+            errors.append(f"[DEPS] `{pkg_name}` depends on banned crates: {sorted(banned)}")
+
+    def depth(node: str, trail: set[str]) -> int:
+        if node in trail:
+            errors.append(f"[DAG] dependency cycle detected involving `{node}`")
+            return 99
+        children = graph.get(node, set())
+        if not children:
+            return 0
+        return 1 + max(depth(child, trail | {node}) for child in children)
+
+    for crate in graph:
+        d = depth(crate, set())
+        if d > MAX_CORE_DAG_DEPTH:
+            errors.append(
+                f"[DAG] `{crate}` dependency depth is {d}, exceeding max {MAX_CORE_DAG_DEPTH}"
+            )
+
+
+def check_no_std_and_forbid_unsafe(errors: list[str]) -> None:
+    for path in NO_STD_CRATES:
+        text = path.read_text(encoding="utf-8")
+        if "#![no_std]" not in text:
+            errors.append(f"[NO_STD] missing `#![no_std]` in {rel(path)}")
+
+    for path in FORBID_UNSAFE_LIB_FILES:
+        text = path.read_text(encoding="utf-8")
+        if "#![forbid(unsafe_code)]" not in text:
+            errors.append(f"[UNSAFE] missing `#![forbid(unsafe_code)]` in {rel(path)}")
+
+
+def check_source_invariants(errors: list[str]) -> None:
+    unsafe_re = re.compile(r"\bunsafe\s*(\{|fn\b|impl\b|trait\b)")
+    cfg_dim_re = re.compile(r'feature\s*=\s*"dim[23]"')
+    forbidden_tokens: list[tuple[re.Pattern[str], str]] = [
+        (re.compile(r"\bprocess::abort\b"), "library code must not call process::abort"),
+        (re.compile(r"\bmem::forget\b"), "library code must not call mem::forget"),
+        (re.compile(r"\bpub\s+mod\s+__private\b"), "forbidden `pub mod __private` escape hatch"),
+    ]
+
+    rs_files = list((ROOT / "src").rglob("*.rs")) + list((ROOT / "crates").rglob("*.rs"))
+    for path in sorted(rs_files):
+        rpath = rel(path)
+        raw = path.read_text(encoding="utf-8")
+        code = strip_comments(raw)
+
+        if cfg_dim_re.search(code):
+            errors.append(f"[DIM_SPLIT] forbidden `dim2`/`dim3` feature cfg in {rpath}")
+
+        if unsafe_re.search(code):
+            if not any(rpath == p or rpath.startswith(p) for p in UNSAFE_ALLOWED_PREFIXES):
+                errors.append(
+                    f"[UNSAFE] `unsafe` outside allowlisted modules in {rpath} "
+                    f"(allowed: {', '.join(UNSAFE_ALLOWED_PREFIXES)})"
+                )
+
+        for pat, msg in forbidden_tokens:
+            if pat.search(code):
+                errors.append(f"[HYGIENE] {msg} ({rpath})")
+
+
+def check_governance_configs(errors: list[str]) -> None:
+    gitignore = (ROOT / ".gitignore").read_text(encoding="utf-8")
+    if "/repo-ref" not in gitignore:
+        errors.append("[PRIVACY] `.gitignore` must ignore `/repo-ref`")
+
+    clippy = parse_toml(ROOT / "clippy.toml")
+    disallowed_methods = {entry["path"] for entry in clippy.get("disallowed-methods", [])}
+    disallowed_types = {entry["path"] for entry in clippy.get("disallowed-types", [])}
+    for req_method in ("f32::min", "f32::max", "f32::mul_add", "f32::sin", "f32::atan2"):
+        if req_method not in disallowed_methods:
+            errors.append(f"[DETERMINISM] clippy.toml missing disallowed method `{req_method}`")
+    for req_type in ("std::collections::HashMap", "std::collections::HashSet"):
+        if req_type not in disallowed_types:
+            errors.append(f"[DETERMINISM] clippy.toml missing disallowed type `{req_type}`")
+
+    deny = parse_toml(ROOT / "deny.toml")
+    denied_crates = {entry["name"] for entry in deny.get("bans", {}).get("deny", [])}
+    for req_ban in ("nalgebra", "simba", "glamx", "bevy_ecs"):
+        if req_ban not in denied_crates:
+            errors.append(f"[DEPS] deny.toml missing banned crate `{req_ban}`")
+
+
+def check_docs_and_privacy(errors: list[str], warnings: list[str]) -> None:
+    agents = ROOT / "AGENTS.md"
+    agent_lines = agents.read_text(encoding="utf-8").splitlines()
+    if len(agent_lines) > 150:
+        errors.append(f"[DOCS] AGENTS.md is {len(agent_lines)} lines (hard max 150)")
+    elif len(agent_lines) > 100:
+        warnings.append(f"[DOCS] AGENTS.md is {len(agent_lines)} lines (target <= 100)")
+
+    adr_dir = ROOT / "docs" / "adr"
+    adr_index = (adr_dir / "README.md").read_text(encoding="utf-8")
+    for adr in sorted(adr_dir.glob("[0-9][0-9][0-9][0-9]-*.md")):
+        if adr.name not in adr_index:
+            errors.append(f"[DOCS] ADR `{adr.name}` is not indexed in docs/adr/README.md")
+        lines = len(adr.read_text(encoding="utf-8").splitlines())
+        if lines > 150:
+            warnings.append(f"[DOCS] ADR `{adr.name}` is {lines} lines (target <= 150)")
+
+    privacy_re = re.compile(r"([A-Za-z]:\\(?:Users|_agent-scratch|_repo-ref)|/Users/|100\.\d+\.\d+\.\d+)")
+    scan_paths = (
+        [ROOT / "AGENTS.md", ROOT / "ARCHITECTURE.md", ROOT / "Cargo.toml", ROOT / ".github" / "workflows" / "ci.yml"]
+        + list((ROOT / "docs").rglob("*.md"))
+        + list((ROOT / "src").rglob("*.rs"))
+        + list((ROOT / "crates").rglob("*.rs"))
+    )
+    for path in scan_paths:
+        if not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8")
+        if privacy_re.search(text):
+            errors.append(f"[PRIVACY] host-specific path or private IP leaked in {rel(path)}")
+
+
+def main() -> int:
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    check_crate_dag(errors)
+    check_no_std_and_forbid_unsafe(errors)
+    check_source_invariants(errors)
+    check_governance_configs(errors)
+    check_docs_and_privacy(errors, warnings)
+
+    for warn in warnings:
+        print(f"WARN: {warn}")
+    if errors:
+        for err in errors:
+            print(f"ERROR: {err}", file=sys.stderr)
+        print(f"\ncheck_boundaries.py FAILED with {len(errors)} error(s).", file=sys.stderr)
+        return 1
+
+    print("check_boundaries.py OK (0 errors, {} warning(s)).".format(len(warnings)))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

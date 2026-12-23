@@ -1,0 +1,110 @@
+[package]
+name = "baryx"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Pure-Rust 2D/3D deterministic wide-SIMD physics engine."
+readme = "ARCHITECTURE.md"
+keywords = ["physics", "gamedev", "simd", "deterministic", "wasm"]
+categories = ["game-engines", "simulation", "wasm", "no-std"]
+
+[workspace]
+resolver = "3"
+members = [
+    ".",
+    "crates/baryx-foundation",
+    "crates/baryx-core",
+    "crates/baryx-geom2d",
+    "crates/baryx-geom3d",
+    "crates/baryx-2d",
+    "crates/baryx-3d",
+]
+exclude = [
+    "bench",
+    "repo-ref",
+    "tools/solver-lab",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.0"
+license = "MIT OR Apache-2.0"
+
+[workspace.lints.rust]
+missing_docs = "warn"
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "deny"
+disallowed_methods = "deny"
+disallowed_types = "deny"
+
+[workspace.dependencies]
+baryx-foundation = { version = "0.1.0", path = "crates/baryx-foundation", default-features = false }
+baryx-core = { version = "0.1.0", path = "crates/baryx-core", default-features = false }
+baryx-geom2d = { version = "0.1.0", path = "crates/baryx-geom2d", default-features = false }
+baryx-geom3d = { version = "0.1.0", path = "crates/baryx-geom3d", default-features = false }
+baryx-2d = { version = "0.1.0", path = "crates/baryx-2d", default-features = false }
+baryx-3d = { version = "0.1.0", path = "crates/baryx-3d", default-features = false }
+
+[features]
+default = ["std", "2d", "3d"]
+std = [
+    "baryx-foundation/std",
+    "baryx-core/std",
+    "baryx-2d?/std",
+    "baryx-3d?/std",
+]
+"2d" = ["dep:baryx-2d"]
+"3d" = ["dep:baryx-3d"]
+f64-world = ["baryx-2d?/f64-world", "baryx-3d?/f64-world"]
+
+[dependencies]
+baryx-foundation = { workspace = true }
+baryx-core = { workspace = true }
+baryx-2d = { workspace = true, optional = true }
+baryx-3d = { workspace = true, optional = true }
+
+[lints]
+workspace = true
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+opt-level = 3
+
+[profile.wasm-release]
+inherits = "release"
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"
+panic = "abort"
+
+[profile.wasm-release.package.baryx-foundation]
+opt-level = 3
+
+[profile.wasm-release.package.baryx-core]
+opt-level = 3
+
+[profile.wasm-release.package.baryx-geom2d]
+opt-level = 3
+
+[profile.wasm-release.package.baryx-geom3d]
+opt-level = 3
+
+[profile.wasm-release.package.baryx-2d]
+opt-level = 3
+
+[profile.wasm-release.package.baryx-3d]
+opt-level = 3

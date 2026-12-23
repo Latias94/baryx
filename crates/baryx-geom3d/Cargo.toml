@@ -1,0 +1,17 @@
+[package]
+name = "baryx-geom3d"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Stateless 3D collision geometry, Zero-EPA SIMD SAT, Shrunken-Core GJK/EPA, ActiveEdges TriMesh, and StaticScene3d."
+
+[features]
+default = ["std"]
+std = ["baryx-foundation/std"]
+
+[dependencies]
+baryx-foundation = { workspace = true }
+
+[lints]
+workspace = true

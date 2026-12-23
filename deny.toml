@@ -1,0 +1,29 @@
+[graph]
+all-features = true
+
+[advisories]
+version = 2
+yanked = "deny"
+
+[licenses]
+version = 2
+allow = [
+    "MIT",
+    "Apache-2.0",
+]
+
+[bans]
+multiple-versions = "deny"
+wildcards = "deny"
+deny = [
+    { name = "nalgebra", reason = "Keep Baryx free of dual linear-algebra stacks (ADR-0001)" },
+    { name = "simba", reason = "Keep Baryx free of nalgebra/simba SIMD wrappers (ADR-0001)" },
+    { name = "glamx", reason = "Keep Baryx free of third-party glam wrapper lag (ADR-0001)" },
+    { name = "bevy_ecs", reason = "Keep Baryx ECS-agnostic (ADR-0003)" },
+    { name = "openssl-sys", reason = "Keep Baryx free of native C/TLS libraries" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

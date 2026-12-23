@@ -1,0 +1,24 @@
+[package]
+name = "baryx-2d"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "2D rigid-body physics engine built on Baryx core, TGS Soft wide SIMD, and Two-Tier CoW rollback."
+
+[features]
+default = ["std"]
+std = ["baryx-foundation/std", "baryx-core/std", "baryx-geom2d/std"]
+f64-world = []
+one-way = []
+character = []
+areas = []
+tilemap = []
+
+[dependencies]
+baryx-foundation = { workspace = true }
+baryx-core = { workspace = true }
+baryx-geom2d = { workspace = true }
+
+[lints]
+workspace = true
