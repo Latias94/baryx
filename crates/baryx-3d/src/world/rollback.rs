@@ -46,7 +46,11 @@ impl<P: WorldPos3> Snapshot<P> {
 }
 impl<P: WorldPos3> State<P> {
     fn bytes(&self) -> usize {
+        let extra = self.custom.bytes() + self.passage.bytes();
+        #[cfg(feature = "articulation")]
+        let extra = extra + self.trees.bytes();
         size_of::<Self>()
+            + extra
             + self.sets.awake_set.sims.len()
                 * (size_of::<BodySim3d<P>>() + size_of::<BodyState3d>() + 4)
             + self.contacts.bytes()
@@ -61,6 +65,10 @@ impl<P: WorldPos3> State<P> {
         d.ids.clone_from(&self.ids);
         d.cold.clone_from(&self.cold);
 
+        #[cfg(feature = "articulation")]
+        self.trees.copy_to(&mut d.trees);
+        self.custom.copy_to(&mut d.custom);
+        self.passage.copy_to(&mut d.passage);
         d.chunks.clone_from(&self.chunks);
         ::core::mem::replace(&mut d.slots, self.slots.clone()).recycle_into(&mut pools.body);
         ::core::mem::replace(&mut d.users, self.users.clone()).recycle_into(&mut pools.user);
@@ -503,6 +511,8 @@ impl<P: WorldPos3> World3dCore<P> {
                 }
             }
         }
+        #[cfg(feature = "articulation")]
+        s.trees.hash(&mut h, exact)?;
         if !exact {
             return Ok(h.finalize());
         }
@@ -532,48 +542,11 @@ impl<P: WorldPos3> World3dCore<P> {
             h.push_u32(d.is_sensor as u32);
             h.push_u32(d.enable_hit_events as u32);
             h.push_u64(d.user_data);
-            match &d.shape {
-                Shape3d::Sphere(v) => {
-                    h.push_u32(0);
-                    h.push_vec3(v.center)?;
-                    h.push_f32(v.radius)?
-                }
-                Shape3d::Box(v) => {
-                    h.push_u32(1);
-                    h.push_vec3(v.half_extents)?
-                }
-                Shape3d::Cylinder(v) => {
-                    h.push_u32(2);
-                    h.push_f32(v.radius)?;
-                    h.push_f32(v.half_height)?
-                }
-                Shape3d::Capsule(v) => {
-                    h.push_u32(3);
-                    h.push_vec3(v.a)?;
-                    h.push_vec3(v.b)?;
-                    h.push_f32(v.radius)?
-                }
-                Shape3d::ConvexHull(v) => {
-                    h.push_u32(4);
-                    h.push_f32(v.radius())?;
-                    h.push_u64(v.vertices().len() as u64);
-                    for p in v.vertices() {
-                        h.push_vec3(*p)?;
-                    }
-                }
-                Shape3d::TriMesh(v) => {
-                    h.push_u32(5);
-                    h.push_u64(v.vertices().len() as u64);
-                    for p in v.vertices() {
-                        h.push_vec3(*p)?;
-                    }
-                    h.push_u64(v.indices().len() as u64);
-                    for i in v.indices().iter().flatten() {
-                        h.push_u32(*i);
-                    }
-                }
-            }
+            hash_shape(&mut h, &d.shape)?;
         }
+        s.custom.hash(&mut h)?;
+        s.passage.hash(&mut h)?;
+        s.chunks.hash_stream(&mut h)?;
         h.push_u64(s.chunks.revision);
         h.push_u64(s.chunks.entries.len() as u64);
         for c in &s.chunks.entries {
@@ -729,6 +702,78 @@ fn constraints(h: &mut CanonicalHasher, contacts: &Contacts, links: &[Link]) -> 
         h.push_vec3(j.cache.angular)?;
         for v in j.cache.rows {
             h.push_f32(v)?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn hash_shape(h: &mut CanonicalHasher, shape: &Shape3d) -> Res {
+    match shape {
+        Shape3d::Sphere(v) => {
+            h.push_u32(0);
+            h.push_vec3(v.center)?;
+            h.push_f32(v.radius)?
+        }
+        Shape3d::Box(v) => {
+            h.push_u32(1);
+            h.push_vec3(v.half_extents)?
+        }
+        Shape3d::Cylinder(v) => {
+            h.push_u32(2);
+            h.push_f32(v.radius)?;
+            h.push_f32(v.half_height)?
+        }
+        Shape3d::Capsule(v) => {
+            h.push_u32(3);
+            h.push_vec3(v.a)?;
+            h.push_vec3(v.b)?;
+            h.push_f32(v.radius)?
+        }
+        Shape3d::ConvexHull(v) => {
+            h.push_u32(4);
+            h.push_f32(v.radius())?;
+            h.push_u64(v.vertices().len() as u64);
+            for p in v.vertices() {
+                h.push_vec3(*p)?;
+            }
+        }
+        Shape3d::Scaled(v) => {
+            h.push_u32(7);
+            h.push_vec3(v.scale())?;
+            hash_shape(h, v.shape())?;
+        }
+        Shape3d::HeightField(v) => {
+            h.push_u32(6);
+            h.push_u32(v.rows());
+            h.push_u32(v.cols());
+            h.push_vec3(v.scale())?;
+            for &x in v.samples() {
+                h.push_f32(x)?;
+            }
+            for z in 0..v.rows() - 1 {
+                for x in 0..v.cols() - 1 {
+                    h.push_u32(v.cell_material(x, z) as u32 | ((v.is_hole(x, z) as u32) << 16));
+                }
+            }
+        }
+        Shape3d::TriMesh(v) => {
+            h.push_u32(5);
+            h.push_u64(v.ghost_halo().len() as u64);
+            for &p in v.ghost_halo().iter().flatten() {
+                h.push_vec3(p)?;
+            }
+            h.push_u64(v.indices().len() as u64);
+            for i in 0..v.indices().len() {
+                h.push_u32(v.original_subshape_id(i as u32).ok_or(BAD)?);
+            }
+            h.push_u64(v.vertices().len() as u64);
+            for p in v.vertices() {
+                h.push_vec3(*p)?;
+            }
+            h.push_u64(v.indices().len() as u64);
+            for i in v.indices().iter().flatten() {
+                h.push_u32(*i);
+            }
         }
     }
     Ok(())

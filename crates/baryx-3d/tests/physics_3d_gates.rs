@@ -88,5 +88,10 @@ mod checkpoints;
 #[path = "physics_3d_gates/lifecycle.rs"]
 mod lifecycle;
 
+#[cfg(feature = "articulation")]
+#[path = "physics_3d_gates/articulated.rs"]
+mod articulated;
 #[path = "physics_3d_gates/audit.rs"]
 mod audit;
+#[path = "physics_3d_gates/open_world.rs"]
+mod open_world;

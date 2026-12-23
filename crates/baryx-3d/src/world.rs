@@ -14,6 +14,14 @@ use geom::Manifold3d;
 mod commands;
 pub use commands::*;
 mod contacts;
+#[cfg(feature = "articulation")]
+mod trees;
+#[cfg(feature = "articulation")]
+pub use trees::*;
+mod custom;
+pub use custom::*;
+mod hooks;
+pub use hooks::*;
 mod query;
 mod rollback;
 mod solver;
@@ -98,6 +106,10 @@ struct State<P> {
     sets: Sets<P>,
     cold: Arc<Sets<P>>,
 
+    #[cfg(feature = "articulation")]
+    trees: trees::Trees<P>,
+    custom: custom::Custom,
+    passage: hooks::Passage,
     chunks: Arc<Chunks>,
     links: Vec<Link>,
     contacts: Contacts,
@@ -802,6 +814,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 }
             }
         }
+        self.s.passage.detach(id, owner);
         *self.shape_mut(id)? = Default::default();
         Arc::make_mut(&mut self.s.ids)
             .shape
@@ -830,7 +843,9 @@ impl<P: WorldPos3> World3dCore<P> {
     }
     /// Replace geometry while preserving the handle.
     pub fn replace_shape(&mut self, id: ShapeId, shape: Shape3d) -> Res {
-        self.edit(id, |d| d.shape = shape)
+        self.edit(id, |d| d.shape = shape)?;
+        self.s.passage.detach(id, self.s.shape(id)?.owner);
+        Ok(())
     }
     /// Update local pose.
     pub fn set_shape_local_transform(&mut self, id: ShapeId, t: Transform3) -> Res {
@@ -842,6 +857,7 @@ impl<P: WorldPos3> World3dCore<P> {
     }
     /// Toggle sensor response.
     pub fn set_shape_sensor(&mut self, id: ShapeId, v: bool) -> Res {
+        check(!v || !self.s.passage.surfaces.iter().any(|s| s.0 == id))?;
         self.edit(id, |d| d.is_sensor = v)
     }
     /// Update friction, restitution and resistance lengths.
@@ -915,6 +931,7 @@ impl<P: WorldPos3> World3dCore<P> {
         while let Some(sh) = cursor {
             cursor = self.s.shape(sh)?.next;
             self.proxy(sh, false)?;
+            self.s.passage.detach(sh, id);
             *self.shape_mut(sh)? = Default::default();
             Arc::make_mut(&mut self.s.ids)
                 .shape
@@ -930,6 +947,8 @@ impl<P: WorldPos3> World3dCore<P> {
                     .free(j.id.index, j.id.generation);
             }
         }
+        self.s.custom.remove_body(id);
+        self.s.passage.remove_body(id);
         self.take(self.s.slot(id)?)?;
         *self.slot_mut(id.index)? = Default::default();
         Arc::make_mut(&mut self.s.ids)
@@ -976,6 +995,7 @@ impl<P: WorldPos3> World3dCore<P> {
         if s.body_type() == ty {
             return Ok(());
         }
+        check(ty != BodyType::Dynamic || !self.s.passage.surfaces.iter().any(|x| x.1 == id))?;
         self.migrate(id, ty, s.set_index != SET_DISABLED)
     }
     /// Park or reactivate a body.
@@ -1139,7 +1159,11 @@ impl<P: WorldPos3> World3dCore<P> {
         self.load(id, Vec3::ZERO, v, None, true)
     }
     /// World velocity at a point.
-    pub fn velocity_at_point(&self, id: BodyId, p: P) -> Res<Vec3> {
+    pub fn velocity_at_point(&self, id: BodyId, p: P) -> Option<Vec3> {
+        self.try_velocity_at_point(id, p).ok()
+    }
+    /// Checked variant distinguishing bad handles and invalid points.
+    pub fn try_velocity_at_point(&self, id: BodyId, p: P) -> Res<Vec3> {
         finite(valid_pos(p))?;
         let s = self.s.slot(id)?;
         let st = self.s.state(s);
@@ -1148,7 +1172,11 @@ impl<P: WorldPos3> World3dCore<P> {
         Ok(v)
     }
     /// Effective inverse mass along a direction at a point.
-    pub fn inverse_mass_at_point(&self, id: BodyId, p: P, n: Vec3) -> Res<f32> {
+    pub fn inverse_mass_at_point(&self, id: BodyId, p: P, n: Vec3) -> Option<f32> {
+        self.try_inverse_mass_at_point(id, p, n).ok()
+    }
+    /// Checked directional inverse effective mass.
+    pub fn try_inverse_mass_at_point(&self, id: BodyId, p: P, n: Vec3) -> Res<f32> {
         finite(valid_pos(p) && n.is_finite())?;
         let n = n.normalize_or_zero();
         check(n != Vec3::ZERO)?;
@@ -1245,10 +1273,34 @@ impl<P: WorldPos3> World3dCore<P> {
         scheduler: &dyn TaskScheduler,
         filter: &dyn PureParallelContactFilter,
     ) -> Res {
+        self.step_with_options(dt, scheduler, filter, None)
+    }
+    /// Run a tick with ordered per-manifold overrides.
+    pub fn step_with_hooks(&mut self, dt: f32, hooks: &dyn PhysicsHooks3d) -> Res {
+        self.step_with_options(dt, &InlineScheduler, &AllowAllContactFilter, Some(hooks))
+    }
+    /// Combine a host scheduler, parallel pair filter and optional ordered hooks.
+    pub fn step_with_options(
+        &mut self,
+        dt: f32,
+        scheduler: &dyn TaskScheduler,
+        filter: &dyn PureParallelContactFilter,
+        hooks: Option<&dyn PhysicsHooks3d>,
+    ) -> Res {
         finite(dt.is_finite())?;
         check((1e-8..=1e3).contains(&dt))?;
+        if self
+            .s
+            .chunks
+            .queue
+            .first()
+            .is_some_and(|x| x.tick() <= self.s.tick)
+        {
+            self.commit_static_chunks()?;
+        }
         self.preflight_sleep(dt)?;
 
+        self.refresh_passage()?;
         self.profile.begin();
         self.events.clear_preserving_capacity();
 
@@ -1269,11 +1321,18 @@ impl<P: WorldPos3> World3dCore<P> {
             work.execute(|kind, _, _| {
                 result = match kind {
                     TaskKind::BroadPhasePairs => self.publish().map(|_| self.profile.mark(0)),
-                    TaskKind::NarrowPhaseCollide => self.detect(scheduler, filter),
+                    TaskKind::NarrowPhaseCollide => self.detect(scheduler, filter, hooks),
                     TaskKind::SolverGang => self.solve(dt, scheduler),
-                    _ => self.finalize(dt, filter, scheduler).and_then(|_| {
+                    _ => self.finalize(dt, filter, scheduler, hooks).and_then(|_| {
                         self.profile.mark(7);
                         self.publish()?;
+                        #[cfg(feature = "articulation")]
+                        if !self.s.trees.is_empty() {
+                            self.advance_trees(dt)?;
+                            if self.dirty {
+                                self.publish()?;
+                            }
+                        }
                         self.profile.mark(8);
                         Ok(())
                     }),

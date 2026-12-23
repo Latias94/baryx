@@ -1338,8 +1338,8 @@ pub fn collide_shapes_3d(
     simd_mode: SimdMode,
 ) -> Manifold3d {
     let (a, b, ta, tb, limit, mode) = (
-        shape_a,
-        shape_b,
+        shape_a.baked(),
+        shape_b.baked(),
         tf_a,
         tf_b,
         speculative_distance,
@@ -1354,9 +1354,9 @@ pub fn collide_shapes_3d(
     {
         return Manifold3d::default();
     }
-    if let Shape3d::TriMesh(mesh) = b {
+    if b.is_concave() {
         let mut result = Manifold3d::default();
-        visit_mesh(a, ta, mesh, tb, limit, mode, |m| {
+        visit_clustered(a, ta, b, tb, limit, mode, |m| {
             if m.depth() < result.depth() {
                 result = m
             }
@@ -1408,8 +1408,8 @@ pub fn collide_shape_trimesh_3d(
     out: &mut Vec<Manifold3d>,
 ) {
     out.clear();
-    visit_mesh(
-        shape_a,
+    visit_clustered(
+        shape_a.baked(),
         tf_a,
         mesh_b,
         tf_b,
@@ -1476,10 +1476,122 @@ pub(crate) fn triangle_patch(
     }
     m
 }
-fn visit_mesh(
+/// Collect up to eight patches for either kind of static triangle surface.
+pub fn collide_surface_3d(
     a: &Shape3d,
     ta: Transform3,
-    mesh: &TriMesh3d,
+    b: &Shape3d,
+    tb: Transform3,
+    limit: f32,
+    mode: SimdMode,
+    out: &mut Vec<Manifold3d>,
+) {
+    out.clear();
+    visit_clustered(a.baked(), ta, b.baked(), tb, limit, mode, |m| out.push(m));
+}
+trait Surface {
+    fn visit_faces(
+        &self,
+        b: Aabb3,
+        mode: SimdMode,
+        visit: impl FnMut(crate::trimesh::SurfaceTriangle),
+    );
+}
+impl Surface for TriMesh3d {
+    fn visit_faces(
+        &self,
+        b: Aabb3,
+        mode: SimdMode,
+        mut visit: impl FnMut(crate::trimesh::SurfaceTriangle),
+    ) {
+        self.bvh()
+            .query_aabb_with(b, CollisionFilter::ALL, mode, |i| {
+                visit(self.face(i as usize))
+            })
+    }
+}
+impl Surface for Shape3d {
+    fn visit_faces(
+        &self,
+        b: Aabb3,
+        mode: SimdMode,
+        visit: impl FnMut(crate::trimesh::SurfaceTriangle),
+    ) {
+        match self {
+            Shape3d::HeightField(h) => h.visit(b, mode, visit),
+            Shape3d::TriMesh(m) => m.visit_faces(b, mode, visit),
+            _ => (),
+        }
+    }
+}
+/// Visit unclustered contact patches with stable primitive IDs and supporting face normals.
+pub fn visit_contact_patches_3d(
+    a: &Shape3d,
+    ta: Transform3,
+    b: &Shape3d,
+    tb: Transform3,
+    limit: f32,
+    mode: SimdMode,
+    mut emit: impl FnMut(u32, Manifold3d, Vec3),
+) {
+    let (a, b) = (a.baked(), b.baked());
+    if !b.is_concave() {
+        let m = collide_shapes_3d(a, ta, b, tb, limit, mode);
+        if m.point_count > 0 {
+            // A radial contact at a box rim may be buried by the neighboring tile.
+            // Preserve the actual separating normal and supply the closest face axis
+            // separately so the moving-body collector can defer that rim.
+            let face = if matches!(b, Shape3d::Box(_)) {
+                let local = tb.q.inv_rotate(m.normal);
+                let v = local.abs();
+                let axis = if v.x >= v.y && v.x >= v.z {
+                    Vec3::X
+                } else if v.y >= v.z {
+                    Vec3::Y
+                } else {
+                    Vec3::Z
+                };
+                let n = tb.q.rotate(axis);
+                if n.dot(m.normal) < 0. { -n } else { n }
+            } else {
+                m.normal
+            };
+            emit(0, m, face)
+        }
+        return;
+    }
+    if a.is_concave()
+        || a.validate().is_err()
+        || !valid_tf(ta)
+        || !valid_tf(tb)
+        || !limit.is_finite()
+        || limit < 0.
+    {
+        return;
+    }
+    let origin = ta.p;
+    let (ta, tb) = crate::relative_pair(ta, tb);
+    let bounds = a.compute_aabb(Transform3 {
+        p: local(tb, ta.p),
+        q: tb.q.conjugate() * ta.q,
+    });
+    let pad = Vec3::splat(limit);
+    b.visit_faces(Aabb3::new(bounds.min - pad, bounds.max + pad), mode, |f| {
+        let m = triangle_patch(a, ta, f, tb, limit, mode);
+        if m.point_count > 0 {
+            let n = tb.q.rotate(f.normal);
+            emit(
+                f.id,
+                m.translated(origin),
+                if n.dot(m.normal) < 0. { -n } else { n },
+            )
+        }
+    });
+}
+fn visit_clustered(
+    a: &Shape3d,
+    ta: Transform3,
+    mesh: &impl Surface,
     tb: Transform3,
     limit: f32,
     mode: SimdMode,
@@ -1502,12 +1614,12 @@ fn visit_mesh(
     let pad = Vec3::splat(limit);
     let mut patches = [Manifold3d::default(); 8];
     let mut len = 0;
-    mesh.bvh().query_aabb_with(
+    mesh.visit_faces(
         Aabb3::new(bounds.min - pad, bounds.max + pad),
-        CollisionFilter::ALL,
         mode,
-        |id| {
-            let mut m = triangle_patch(a, ta, mesh.face(id as usize), tb, limit, mode);
+        |face| {
+            let id = face.id;
+            let mut m = triangle_patch(a, ta, face, tb, limit, mode);
             if m.point_count == 0 {
                 return;
             }
