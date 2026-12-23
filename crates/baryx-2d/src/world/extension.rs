@@ -18,11 +18,48 @@ pub struct Jacobian2d {
     /// Angular impulse per unit row impulse.
     pub angular: f32,
 }
+/// A declared body's current solver pose, velocity and inverse inertia.
+#[derive(Clone, Copy, Debug)]
+pub struct SolverBody2d {
+    /// Generational identity in registration order.
+    pub id: BodyId,
+    /// Body origin in the local simulation frame.
+    pub pose: Transform2,
+    /// Center of mass in the same frame.
+    pub center: Vec2,
+    /// Linear velocity of the center of mass.
+    pub linear: Vec2,
+    /// Angular velocity in radians per second.
+    pub angular: f32,
+    /// Inverse mass, zero for read-only bodies.
+    pub inv_mass: f32,
+    /// Inverse rotational inertia.
+    pub inv_inertia: f32,
+}
+/// Host-solved rows. The host samples live poses after velocity integration and
+/// runs sequential impulses after each built-in pass. Set bias to the desired
+/// Jv (including any position correction), effective_mass to zero for automatic
+/// inertia, and use Softness::RIGID for hard rows. The host owns impulse and
+/// replaces UserConstraint::solve_rows. Other lifecycle callbacks still run.
+pub trait UserConstraint2d: UserConstraint {
+    /// Fill coefficients and limits. Each term must reference a declared body.
+    /// Use at most one term per body per row. Terms reset to registration values
+    /// on each substep. The body slice follows the declared body order.
+    fn prepare_rows(
+        &mut self,
+        ctx: &mut ConstraintStageContext<'_>,
+        bodies: &[SolverBody2d],
+        terms: &mut [Jacobian2d],
+    );
+}
 trait Module: Send + Sync {
     fn state(&self) -> &dyn WorldExtension;
     fn value(&self) -> &dyn core::any::Any;
     fn state_mut(&mut self) -> &mut dyn WorldExtension;
     fn constraint(&mut self) -> Option<&mut dyn UserConstraint> {
+        None
+    }
+    fn solver(&mut self) -> Option<&mut dyn UserConstraint2d> {
         None
     }
     fn duplicate(&self) -> Box<dyn Module>;
@@ -60,6 +97,27 @@ impl<T: WorldExtension + UserConstraint + Clone + Send + Sync + 'static> Module 
         Box::new(Self(self.0.clone()))
     }
 }
+struct Solved<T>(T);
+impl<T: WorldExtension + UserConstraint2d + Clone + Send + Sync + 'static> Module for Solved<T> {
+    fn solver(&mut self) -> Option<&mut dyn UserConstraint2d> {
+        Some(&mut self.0)
+    }
+    fn value(&self) -> &dyn core::any::Any {
+        &self.0
+    }
+    fn state(&self) -> &dyn WorldExtension {
+        &self.0
+    }
+    fn state_mut(&mut self) -> &mut dyn WorldExtension {
+        &mut self.0
+    }
+    fn constraint(&mut self) -> Option<&mut dyn UserConstraint> {
+        Some(&mut self.0)
+    }
+    fn duplicate(&self) -> Box<dyn Module> {
+        Box::new(Self(self.0.clone()))
+    }
+}
 impl Clone for Box<dyn Module> {
     fn clone(&self) -> Self {
         self.duplicate()
@@ -71,6 +129,7 @@ struct Schema {
     version: u32,
     order: u32,
     count: u8,
+    solved: bool,
     bodies: Vec<BodyId>,
     terms: Vec<Jacobian2d>,
 }
@@ -79,6 +138,7 @@ pub(super) struct Payload {
     schema: Schema,
     active: bool,
     bytes: Vec<u8>,
+    owners: Vec<SolverOwner>,
     rows: [ConstraintRow; 6],
 }
 #[derive(Clone)]
@@ -89,11 +149,17 @@ struct Slot {
     active: bool,
     rows: [ConstraintRow; 6],
     owners: Vec<SolverOwner>,
+    next_owners: Vec<SolverOwner>,
+    terms: Vec<Jacobian2d>,
+    samples: Vec<SolverBody2d>,
+    applied: [f32; 6],
+    disabled: bool,
 }
 #[derive(Clone, Default)]
 pub(crate) struct Extensions {
     slots: Vec<Slot>,
     blocks: Vec<usize>,
+    pub(super) wake_requests: Vec<BodyId>,
 }
 impl core::fmt::Debug for Extensions {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -103,6 +169,12 @@ impl core::fmt::Debug for Extensions {
     }
 }
 impl Slot {
+    fn clear_impulses(&mut self) {
+        for r in &mut self.rows {
+            r.impulse = 0.
+        }
+        self.applied = [0.; 6];
+    }
     fn remove(&mut self) {
         if self.active {
             if let Some(c) = self.live.constraint() {
@@ -132,6 +204,11 @@ impl Extensions {
             active: true,
             rows: [ConstraintRow::default(); 6],
             owners: Vec::new(),
+            next_owners: Vec::new(),
+            samples: Vec::new(),
+            terms: Vec::new(),
+            applied: [0.; 6],
+            disabled: false,
         });
         Ok(())
     }
@@ -139,10 +216,26 @@ impl Extensions {
         out.resize_with(self.slots.len(), Payload::default);
         for (s, p) in self.slots.iter().zip(out) {
             if p.schema != s.schema {
-                p.schema = s.schema.clone()
+                let Schema {
+                    id,
+                    version,
+                    order,
+                    count,
+                    solved,
+                    bodies,
+                    terms,
+                } = &s.schema;
+                p.schema.id = *id;
+                p.schema.version = *version;
+                p.schema.order = *order;
+                p.schema.count = *count;
+                p.schema.solved = *solved;
+                p.schema.bodies.clone_from(bodies);
+                p.schema.terms.clone_from(terms);
             }
             p.active = s.active;
             p.rows = s.rows;
+            p.owners.clone_from(&s.owners);
             p.bytes.clear();
             if s.active {
                 s.live.state().capture_tier1(&mut p.bytes)
@@ -161,6 +254,7 @@ impl Extensions {
         }
         for (s, p) in self.slots.iter_mut().zip(src) {
             if p.active {
+                validate_rows(&p.rows[..s.schema.count as usize])?;
                 s.staging.state_mut().restore_tier1(&p.bytes)?;
                 if s.staging.state().extension_id() != s.schema.id
                     || s.staging.state().schema_version() != s.schema.version
@@ -180,6 +274,7 @@ impl Extensions {
             }
             s.active = p.active;
             s.rows = p.rows;
+            s.owners.clone_from(&p.owners);
         }
         Ok(())
     }
@@ -205,6 +300,20 @@ impl Extensions {
             h.push_u32(m.version);
             h.push_u32(m.order);
             h.push_u32(m.count.into());
+            h.push_u32(m.solved.into());
+            h.push_u64(s.owners.len() as u64);
+            for owner in &s.owners {
+                match owner {
+                    SolverOwner::Rigid(i) => {
+                        h.push_u32(0);
+                        h.push_u32(*i)
+                    }
+                    SolverOwner::Articulation(i) => {
+                        h.push_u32(1);
+                        h.push_u32(*i)
+                    }
+                }
+            }
             h.push_u32(s.active.into());
             h.push_u64(m.bodies.len() as u64);
             for b in &m.bodies {
@@ -229,12 +338,52 @@ impl Extensions {
         }
         Ok(())
     }
+    pub(super) fn has_blocks(&self) -> bool {
+        !self.blocks.is_empty()
+    }
+    pub(super) fn affected(&self, id: BodyId) -> bool {
+        self.slots
+            .iter()
+            .any(|s| s.active && !s.disabled && s.schema.bodies.contains(&id))
+    }
+    // Keep live module state in the spare slot until all fallible stages succeed.
+    pub(super) fn begin_trial(&mut self, backup: &[Payload]) -> Result<(), PhysicsError> {
+        for &i in &self.blocks {
+            let s = &mut self.slots[i];
+            if s.active {
+                s.staging.state_mut().restore_tier1(&backup[i].bytes)?;
+            }
+        }
+        for &i in &self.blocks {
+            let s = &mut self.slots[i];
+            if s.active {
+                core::mem::swap(&mut s.live, &mut s.staging)
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn abort_trial(&mut self, backup: &[Payload]) {
+        for &i in &self.blocks {
+            let s = &mut self.slots[i];
+            if s.active {
+                core::mem::swap(&mut s.live, &mut s.staging);
+                s.rows = backup[i].rows;
+                s.owners.clone_from(&backup[i].owners);
+            }
+        }
+    }
+    pub(crate) fn clear_impulses(&mut self) {
+        for &i in &self.blocks {
+            self.slots[i].clear_impulses()
+        }
+    }
     pub(super) fn dependencies(
         &mut self,
         ids: &IdPool,
         bodies: &mut [BodyData2d],
         slots: &PagedCowVec<BodySlot, 256>,
     ) -> Result<(), PhysicsError> {
+        self.wake_requests.clear();
         for &index in &self.blocks {
             let s = &mut self.slots[index];
             if !s.active {
@@ -246,29 +395,45 @@ impl Extensions {
             if c.bodies() != s.schema.bodies {
                 return Err(PhysicsError::InvalidHandle);
             }
-            s.owners.clear();
-            c.collect_dependencies(&mut s.owners);
-            for &id in &s.schema.bodies {
+            s.next_owners.clear();
+            c.collect_dependencies(&mut s.next_owners);
+            let ids_in_block = &s.schema.bodies;
+            if s.next_owners.iter().any(
+                |o| matches!(o,SolverOwner::Rigid(i) if !ids_in_block.iter().any(|b| b.index==*i)),
+            ) {
+                return Err(PhysicsError::InvalidHandle);
+            }
+            s.disabled = false;
+            for &id in ids_in_block {
                 if !ids.is_valid(id.index, id.generation) {
                     return Err(PhysicsError::InvalidHandle);
                 }
+                s.disabled |= bodies
+                    .get(id.index as usize)
+                    .ok_or(PhysicsError::InvalidHandle)?
+                    .quarantined;
                 let owner = SolverOwner::Rigid(id.index);
-                if !s.owners.contains(&owner) {
-                    s.owners.push(owner)
+                if !s.next_owners.contains(&owner) {
+                    s.next_owners.push(owner)
                 }
             }
-            for &owner in &s.owners {
-                if let SolverOwner::Rigid(i) = owner {
-                    let i = i as usize;
-                    let slot = slots
+            if s.disabled {
+                s.clear_impulses();
+                s.owners.clear();
+                continue;
+            }
+            if s.next_owners != s.owners {
+                for b in ids_in_block {
+                    let i = b.index as usize;
+                    if slots
                         .get(i)
-                        .filter(|b| b.is_alive())
-                        .ok_or(PhysicsError::InvalidHandle)?;
-                    if slot.body_type() == BodyType::Dynamic && !bodies[i].quarantined {
+                        .is_some_and(|slot| slot.body_type() == BodyType::Dynamic)
+                    {
                         bodies[i].awake = true;
                         bodies[i].sleep_time = 0.;
                     }
                 }
+                s.owners.clone_from(&s.next_owners);
             }
         }
         Ok(())
@@ -296,7 +461,7 @@ impl Extensions {
     pub(super) fn reserve(&self, graph: &mut ConstraintGraph) -> Result<(), PhysicsError> {
         for &index in &self.blocks {
             let s = &self.slots[index];
-            if s.active {
+            if s.active && !s.disabled {
                 graph.try_reserve_color_owners(&s.owners)?;
             }
         }
@@ -311,63 +476,230 @@ impl Extensions {
         substep: u32,
         h: f32,
         scratch: &mut ScratchSolver2d,
-        bodies: &[BodyData2d],
+        bodies: &mut [BodyData2d],
     ) -> Result<(), PhysicsError> {
         for &index in &self.blocks {
             let s = &mut self.slots[index];
-            if !s.active {
+            if !s.active || s.disabled {
                 continue;
             }
-            let Some(c) = s.live.constraint() else {
-                continue;
-            };
-            let previous = s.rows;
-            let mut ctx = ConstraintStageContext {
-                step,
-                substep,
-                h,
-                block_order: s.schema.order,
-                use_bias: matches!(stage, Stage::Push),
-                rows: &mut s.rows[..s.schema.count as usize],
-            };
-            match stage {
-                Stage::Step => c.prepare_step(&mut ctx),
-                Stage::Substep => c.prepare_substep(&mut ctx),
-                Stage::Warm => c.warm_start(&mut ctx),
-                Stage::Push | Stage::Relax => c.solve_rows(&mut ctx),
-                Stage::Store => c.store_impulses(&ctx),
+            // Leave non-finite solver output to the world's quarantine/replay
+            // path. Never feed it to a row builder or a healthy partner.
+            let mut invalid = false;
+            for &id in &s.schema.bodies {
+                let (_, st) = read_body(id, bodies, scratch)?;
+                invalid |= !st.lin_vel.is_finite()
+                    || !st.ang_vel.is_finite()
+                    || !st.delta_pos.is_finite()
+                    || !st.delta_rot.is_finite();
             }
-            for row in ctx.rows.iter() {
-                if values(row).iter().any(|v| !v.is_finite()) {
+            if invalid {
+                s.clear_impulses();
+                continue;
+            }
+            let count = s.schema.count as usize;
+            let mut candidate = s.rows;
+            if matches!(stage, Stage::Substep) {
+                s.applied = [0.; 6];
+                s.terms.clone_from(&s.schema.terms);
+                if s.schema.solved {
+                    s.samples.clear();
+                    for &id in &s.schema.bodies {
+                        let (b, st) = read_body(id, bodies, scratch)?;
+                        let center = b.world_center + st.delta_pos;
+                        let q = (st.delta_rot * b.transform.q).normalize();
+                        s.samples.push(SolverBody2d {
+                            id,
+                            pose: Transform2 {
+                                p: center - q.rotate(b.local_center),
+                                q,
+                            },
+                            center,
+                            linear: st.lin_vel,
+                            angular: st.ang_vel,
+                            inv_mass: b.inv_mass,
+                            inv_inertia: b.inv_inertia,
+                        });
+                    }
+                }
+            }
+            {
+                let mut ctx = ConstraintStageContext {
+                    step,
+                    substep,
+                    h,
+                    block_order: s.schema.order,
+                    use_bias: matches!(stage, Stage::Push),
+                    rows: &mut candidate[..count],
+                };
+                let c = s.live.constraint().ok_or(PhysicsError::InvalidHandle)?;
+                match stage {
+                    Stage::Step => c.prepare_step(&mut ctx),
+                    Stage::Substep => c.prepare_substep(&mut ctx),
+                    Stage::Warm => c.warm_start(&mut ctx),
+                    Stage::Push | Stage::Relax if !s.schema.solved => c.solve_rows(&mut ctx),
+                    Stage::Push | Stage::Relax => (),
+                    Stage::Store => c.store_impulses(&ctx),
+                }
+                if matches!(stage, Stage::Substep)
+                    && let Some(solver) = s.live.solver()
+                {
+                    validate_rows(&candidate[..count])?;
+                    let mut ctx = ConstraintStageContext {
+                        step,
+                        substep,
+                        h,
+                        block_order: s.schema.order,
+                        use_bias: false,
+                        rows: &mut candidate[..count],
+                    };
+                    solver.prepare_rows(&mut ctx, &s.samples, &mut s.terms);
+                    validate_terms(&s.terms, &s.schema.bodies, s.schema.count, true)?;
+                }
+            }
+            validate_rows(&candidate[..count])?;
+            if matches!(stage, Stage::Warm | Stage::Push | Stage::Relax) {
+                s.apply_rows(
+                    stage,
+                    &mut candidate[..count],
+                    scratch,
+                    bodies,
+                    &mut self.wake_requests,
+                )?;
+            }
+            s.rows = candidate;
+        }
+        Ok(())
+    }
+}
+impl Slot {
+    fn apply_rows(
+        &mut self,
+        stage: Stage,
+        rows: &mut [ConstraintRow],
+        scratch: &mut ScratchSolver2d,
+        bodies: &mut [BodyData2d],
+        wake_requests: &mut Vec<BodyId>,
+    ) -> Result<(), PhysicsError> {
+        for (j, row) in rows.iter_mut().enumerate() {
+            let terms = || self.terms.iter().filter(|t| t.row as usize == j);
+            let old = self.applied[j];
+            if self.schema.solved {
+                if !matches!(stage, Stage::Warm) {
+                    let mut jv = 0.;
+                    let mut k = 0.;
+                    for t in terms() {
+                        let (b, st) = read_body(t.body, bodies, scratch)?;
+                        jv += t.linear.dot(st.lin_vel) + t.angular * st.ang_vel;
+                        k += t.linear.length_squared() * b.inv_mass
+                            + t.angular * t.angular * b.inv_inertia;
+                    }
+                    let mass = if row.effective_mass == 0. && k > 0. {
+                        1. / k
+                    } else {
+                        row.effective_mass
+                    };
+                    let soft = row.softness;
+                    row.impulse =
+                        old + soft.mass_scale * mass * (row.bias - jv) - soft.impulse_scale * old;
+                }
+                if !row.impulse.is_finite() {
                     return Err(PhysicsError::NonFinite);
                 }
-                if row.min_impulse > row.max_impulse || row.effective_mass < 0. {
-                    return Err(PhysicsError::InvalidParameter);
-                }
+                row.impulse = baryx_foundation::math::clamp_f32(
+                    row.impulse,
+                    row.min_impulse,
+                    row.max_impulse,
+                );
             }
-            if !matches!(stage, Stage::Warm | Stage::Push | Stage::Relax) {
-                continue;
-            }
-            for t in &s.schema.terms {
+            let delta = row.impulse - old;
+            self.applied[j] = row.impulse;
+            for t in terms() {
                 let i = t.body.index as usize;
-                let enc = scratch.body_to_encoded[i];
+                let enc = *scratch
+                    .body_to_encoded
+                    .get(i)
+                    .ok_or(PhysicsError::InvalidHandle)?;
+                let b = bodies.get_mut(i).ok_or(PhysicsError::InvalidHandle)?;
                 if !is_dynamic_state(enc) {
+                    if !b.awake
+                        && b.inv_mass > 0.
+                        && abs_f32(delta) > 1e-6
+                        && !wake_requests.contains(&t.body)
+                    {
+                        wake_requests.push(t.body);
+                    }
                     continue;
                 }
-                let j = t.row as usize;
-                let delta = ctx.rows[j].impulse
-                    - if matches!(stage, Stage::Warm) {
-                        0.
-                    } else {
-                        previous[j].impulse
-                    };
-                let state = &mut scratch.awake_states[decode_state_index(enc)];
-                state.lin_vel += t.linear * (delta * bodies[i].inv_mass);
-                state.ang_vel += t.angular * (delta * bodies[i].inv_inertia);
+                let state = scratch
+                    .awake_states
+                    .get_mut(decode_state_index(enc))
+                    .ok_or(PhysicsError::InvalidHandle)?;
+                state.lin_vel += t.linear * (delta * b.inv_mass);
+                state.ang_vel += t.angular * (delta * b.inv_inertia);
+                if abs_f32(delta) > 1e-6 {
+                    b.sleep_time = 0.;
+                }
             }
         }
         Ok(())
     }
+}
+fn read_body<'a>(
+    id: BodyId,
+    bodies: &'a [BodyData2d],
+    scratch: &ScratchSolver2d,
+) -> Result<(&'a BodyData2d, BodyState2d), PhysicsError> {
+    let i = id.index as usize;
+    let b = bodies.get(i).ok_or(PhysicsError::InvalidHandle)?;
+    let enc = *scratch
+        .body_to_encoded
+        .get(i)
+        .ok_or(PhysicsError::InvalidHandle)?;
+    let states = if is_dynamic_state(enc) {
+        &scratch.awake_states
+    } else {
+        &scratch.readonly_states
+    };
+    Ok((
+        b,
+        *states
+            .get(decode_state_index(enc))
+            .ok_or(PhysicsError::InvalidHandle)?,
+    ))
+}
+fn validate_rows(rows: &[ConstraintRow]) -> Result<(), PhysicsError> {
+    for row in rows {
+        if values(row).iter().any(|v| !v.is_finite()) {
+            return Err(PhysicsError::NonFinite);
+        }
+        if row.min_impulse > row.max_impulse || row.effective_mass < 0. {
+            return Err(PhysicsError::InvalidParameter);
+        }
+    }
+    Ok(())
+}
+fn validate_terms(
+    terms: &[Jacobian2d],
+    bodies: &[BodyId],
+    rows: u8,
+    solved: bool,
+) -> Result<(), PhysicsError> {
+    if !(1..=6).contains(&rows)
+        || terms.iter().enumerate().any(|(i, t)| {
+            t.row >= rows
+                || !t.linear.is_finite()
+                || !t.angular.is_finite()
+                || !bodies.contains(&t.body)
+                || (solved
+                    && terms[..i]
+                        .iter()
+                        .any(|v| v.row == t.row && v.body == t.body))
+        })
+    {
+        return Err(PhysicsError::InvalidParameter);
+    }
+    Ok(())
 }
 fn values(r: &ConstraintRow) -> [f32; 8] {
     [
@@ -410,7 +742,7 @@ impl World2d {
         self.extensions
             .insert(Box::new(Plain(value)), Schema::default())
     }
-    /// Register a rollback-aware scalar row block with host-managed impulse application.
+    /// Register lifecycle callbacks only. No impulses are applied without Jacobians.
     pub fn register_user_constraint<
         T: WorldExtension + UserConstraint + Clone + Send + Sync + 'static,
     >(
@@ -421,7 +753,7 @@ impl World2d {
     ) -> Result<(), PhysicsError> {
         self.register_constraint_rows(value, rows, block_order, &[])
     }
-    /// Register constant world-space Jacobians. Warm impulses and solve deltas are
+    /// Register callback-solved constant world-space Jacobians. Warm impulses and solve deltas are
     /// applied to the declared bodies at the corresponding TGS barriers.
     pub fn register_constraint_rows<
         T: WorldExtension + UserConstraint + Clone + Send + Sync + 'static,
@@ -432,17 +764,49 @@ impl World2d {
         block_order: u32,
         terms: &[Jacobian2d],
     ) -> Result<(), PhysicsError> {
-        if !(1..=6).contains(&rows)
-            || terms.iter().any(|t| {
-                t.row >= rows
-                    || !t.linear.is_finite()
-                    || !t.angular.is_finite()
-                    || !value.bodies().contains(&t.body)
-            })
-        {
-            return Err(PhysicsError::InvalidParameter);
-        }
         let bodies = value.bodies().to_vec();
+        self.register_block(
+            Box::new(Block(value)),
+            bodies,
+            rows,
+            block_order,
+            terms,
+            false,
+        )
+    }
+    /// Register live coefficients for host evaluation, clamping and impulse application.
+    /// See [UserConstraint2d] for coefficient conventions. For all constraint
+    /// registrations, capture and restore must round-trip every mutable field.
+    /// The world uses a spare instance to discard failed and quarantined solves.
+    pub fn register_solved_rows<
+        T: WorldExtension + UserConstraint2d + Clone + Send + Sync + 'static,
+    >(
+        &mut self,
+        value: T,
+        rows: u8,
+        block_order: u32,
+        terms: &[Jacobian2d],
+    ) -> Result<(), PhysicsError> {
+        let bodies = value.bodies().to_vec();
+        self.register_block(
+            Box::new(Solved(value)),
+            bodies,
+            rows,
+            block_order,
+            terms,
+            true,
+        )
+    }
+    fn register_block(
+        &mut self,
+        module: Box<dyn Module>,
+        bodies: Vec<BodyId>,
+        rows: u8,
+        block_order: u32,
+        terms: &[Jacobian2d],
+        solved: bool,
+    ) -> Result<(), PhysicsError> {
+        validate_terms(terms, &bodies, rows, solved)?;
         if bodies
             .iter()
             .any(|b| !self.body_ids.is_valid(b.index, b.generation))
@@ -450,8 +814,9 @@ impl World2d {
             return Err(PhysicsError::InvalidHandle);
         }
         self.extensions.insert(
-            Box::new(Block(value)),
+            module,
             Schema {
+                solved,
                 bodies,
                 terms: terms.to_vec(),
                 count: rows,
@@ -504,8 +869,57 @@ impl World2dF64 {
     ) -> Result<(), PhysicsError> {
         self.inner.register_constraint_rows(v, n, order, terms)
     }
+    /// Register live coefficients for the local solver frame.
+    pub fn register_solved_rows<
+        T: WorldExtension + UserConstraint2d + Clone + Send + Sync + 'static,
+    >(
+        &mut self,
+        value: T,
+        rows: u8,
+        order: u32,
+        terms: &[Jacobian2d],
+    ) -> Result<(), PhysicsError> {
+        self.inner.register_solved_rows(value, rows, order, terms)
+    }
     /// Deactivate a block, retaining its rollback slot.
     pub fn remove_user_constraint(&mut self, id: u32) -> Result<(), PhysicsError> {
         self.inner.remove_user_constraint(id)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn poisoned_snapshot_row_is_rejected_before_commit() {
+    #[derive(Clone)]
+    struct Empty;
+    impl UserConstraint for Empty {
+        fn bodies(&self) -> &[BodyId] {
+            &[]
+        }
+    }
+    impl WorldExtension for Empty {
+        fn extension_id(&self) -> u32 {
+            17
+        }
+        fn capture_tier1(&self, _: &mut Vec<u8>) {}
+        fn restore_tier1(&mut self, _: &[u8]) -> Result<(), PhysicsError> {
+            Ok(())
+        }
+        fn encode_deterministic(&self, _: &mut CanonicalHasher) {}
+    }
+    let mut world = World2d::new();
+    world.register_user_constraint(Empty, 1, 0).unwrap();
+    let mut snapshot = World2dSnapshot::default();
+    world.capture_snapshot(&mut snapshot);
+    snapshot.extensions[0].rows[0].impulse = f32::NAN;
+    world.set_gravity(Vec2::X).unwrap();
+    let before = world.canonical_digest(DigestMode::ExactInternal).unwrap();
+    assert_eq!(
+        world.try_restore_snapshot(&snapshot),
+        Err(PhysicsError::NonFinite)
+    );
+    assert_eq!(
+        world.canonical_digest(DigestMode::ExactInternal).unwrap(),
+        before
+    );
 }

@@ -1325,6 +1325,9 @@ pub(crate) fn solve_2d_step(
     let mut post_warm_digest = [0u8; 32];
 
     use crate::world::extension::Stage;
+    if !config.enable_warm_starting {
+        extensions.clear_impulses()
+    }
     extensions.run(Stage::Step, step_index, 0, h, scratch, bodies)?;
     // 2. Substep loop (TGS Soft: IntVel -> WarmStartNormal -> Push -> IntPos -> WarmStartFriction -> Solve).
     for substep in 0..substeps {
@@ -1370,6 +1373,9 @@ pub(crate) fn solve_2d_step(
             st.ang_vel = flush_subnormal_f32((st.ang_vel * ang_damp) + dw);
         }
 
+        if !config.enable_warm_starting {
+            extensions.clear_impulses()
+        }
         extensions.run(Stage::Substep, step_index, substep, h, scratch, bodies)?;
         // 2b. Normal WarmStart on every substep (cancels per-substep gravity so `normal_impulse`
         // stays 1h; tangential/rolling warm-start is deferred until after `IntegratePositions`).
@@ -1500,16 +1506,21 @@ pub(crate) fn solve_2d_step(
             }
             extensions.run(Stage::Push, step_index, substep, h, scratch, bodies)?;
         }
-        // 2d. IntegratePositions (trig-free 2D delta position & rotation).
-        for st in &mut scratch.awake_states {
+        // The normalized increment (1, h*w) rotates by atan2(h*w, 1).
+        // Skip the static dummy and integrate both sides of a sweep identically.
+        for st in scratch
+            .awake_states
+            .iter_mut()
+            .chain(scratch.readonly_states.iter_mut().skip(1))
+        {
             st.delta_pos += st.lin_vel * h;
-            st.angular_travel += abs_f32(h * st.ang_vel);
-            st.delta_rot = integrate_rotation_2d(st.delta_rot, h * st.ang_vel);
-        }
-        // Kinematic bodies also advance delta_pos / delta_rot inside readonly slice (`1..`).
-        for ro in scratch.readonly_states.iter_mut().skip(1) {
-            ro.delta_pos += ro.lin_vel * h;
-            ro.delta_rot = integrate_rotation_2d(ro.delta_rot, h * ro.ang_vel);
+            let dw = h * st.ang_vel;
+            if dw != 0. {
+                let arc = baryx_foundation::math::atan2(dw, 1.);
+                st.angular_travel += abs_f32(arc);
+                st.signed_angle += arc;
+            }
+            st.delta_rot = integrate_rotation_2d(st.delta_rot, dw);
         }
 
         // 2d.5. Tangent & rolling WarmStart immediately before `SolveContacts`.
@@ -1607,6 +1618,9 @@ pub(crate) fn solve_2d_step(
         }
     }
     extensions.run(Stage::Store, step_index, substeps - 1, h, scratch, bodies)?;
+    if !config.enable_warm_starting {
+        extensions.clear_impulses()
+    }
 
     // 2f. Post-substep Poisson energy-bounded restitution (runs once after substeps complete).
     for c in 0..(GRAPH_COLOR_COUNT - 1) {

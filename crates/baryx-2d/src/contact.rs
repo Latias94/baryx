@@ -67,8 +67,6 @@ pub(crate) struct ContactRecord2d {
     pub sensor_is_b: bool,
     /// `true` if either shape requested hit events.
     pub enable_hit_events: bool,
-    /// Tier-1 rollback-safe per-contact gameplay latch (e.g. `OneWaySurface`, ADR-0008).
-    pub latch_state: u32,
     /// Maximum approach speed observed on this step.
     pub max_approach_speed: f32,
     /// Total normal impulse applied on this step.

@@ -18,6 +18,9 @@ pub struct ShapeRayHit2d {
 
 /// Performs an exact analytic raycast against `shape` positioned at `tf`.
 pub fn raycast_shape_2d(shape: &Shape2d, tf: Transform2, ray: Ray2d) -> Option<ShapeRayHit2d> {
+    if let Shape2d::Scaled(s) = shape {
+        return s.raycast(tf, ray);
+    }
     if !ray.origin.is_finite() || !ray.dir.is_finite() || !ray.max_t.is_finite() || ray.max_t < 0.0
     {
         return None;
@@ -45,7 +48,7 @@ pub fn raycast_shape_2d(shape: &Shape2d, tf: Transform2, ray: Ray2d) -> Option<S
     let local_dir = tf.q.inv_rotate(unit_world_dir);
 
     let local_hit = match *shape {
-        Shape2d::Scaled(ref s) => return raycast_shape_2d(s.shape(), tf, ray),
+        Shape2d::Scaled(ref s) => return s.raycast(tf, ray),
         Shape2d::Circle(c) => raycast_circle(c, local_origin, local_dir, scaled_max_t),
         Shape2d::Box(b) => raycast_polygon(&b.to_polygon(), local_origin, local_dir, scaled_max_t),
         Shape2d::Polygon(p) => raycast_polygon(&p, local_origin, local_dir, scaled_max_t),

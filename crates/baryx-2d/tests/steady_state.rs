@@ -36,6 +36,19 @@ impl UserConstraint for Block {
         &self.0
     }
 }
+impl UserConstraint2d for Block {
+    fn prepare_rows(
+        &mut self,
+        ctx: &mut ConstraintStageContext<'_>,
+        bodies: &[SolverBody2d],
+        terms: &mut [Jacobian2d],
+    ) {
+        assert_eq!(bodies[0].id, terms[0].body);
+        ctx.rows[0].softness = baryx_2d::core::solver_sets::Softness::RIGID;
+        ctx.rows[0].min_impulse = -1.;
+        ctx.rows[0].max_impulse = 1.;
+    }
+}
 #[test]
 fn warmed_passage_queries_extensions_and_rollback_do_not_allocate() {
     let mut w = World2d::with_config(Vec2::ZERO, Default::default());
@@ -106,6 +119,50 @@ fn warmed_passage_queries_extensions_and_rollback_do_not_allocate() {
     let before = COUNTER.counts();
     for _ in 0..32 {
         tick()
+    }
+    assert_eq!(before, COUNTER.counts());
+    alternating_schema_capture_does_not_allocate();
+}
+
+// Run under the same process-wide counter isolation as the main gate.
+fn alternating_schema_capture_does_not_allocate() {
+    let make = |axis| {
+        let mut w = World2d::new();
+        let b = w.create_body(BodyDesc2d::default()).unwrap();
+        w.attach_shape(
+            b,
+            ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.5).unwrap())),
+        )
+        .unwrap();
+        w.register_solved_rows(
+            Block([b]),
+            1,
+            0,
+            &[Jacobian2d {
+                body: b,
+                row: 0,
+                linear: axis,
+                angular: 0.,
+            }],
+        )
+        .unwrap();
+        w
+    };
+    let mut a = make(Vec2::X);
+    let mut b = make(Vec2::Y);
+    for _ in 0..8 {
+        a.step(1. / 60., &InlineScheduler).unwrap();
+        b.step(1. / 60., &InlineScheduler).unwrap();
+    }
+    let mut snap = World2dSnapshot::default();
+    a.capture_snapshot(&mut snap);
+    b.capture_snapshot(&mut snap);
+    let before = COUNTER.counts();
+    for _ in 0..32 {
+        a.step(1. / 60., &InlineScheduler).unwrap();
+        b.step(1. / 60., &InlineScheduler).unwrap();
+        a.capture_snapshot(&mut snap);
+        b.capture_snapshot(&mut snap)
     }
     assert_eq!(before, COUNTER.counts());
 }

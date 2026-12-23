@@ -339,7 +339,9 @@ pub(crate) fn valid(t: Transform2) -> bool {
 fn world(t: Transform2, p: Vec2) -> Vec2 {
     t.p + t.q.rotate(p)
 }
-/// Validated predictive contacts, with normals from A to B.
+/// Validated predictive contacts, with normals from A to B. Two segments
+/// report a zero-depth witness at their intersection (the first shared point
+/// along A for collinear overlap). Their margin is ignored.
 pub fn collide_shape_2d(
     a: &Shape2d,
     ta: Transform2,
@@ -357,6 +359,9 @@ pub fn collide_shape_2d(
     {
         return Manifold2d::default();
     }
+    if let (Shape2d::Segment(sa), Shape2d::Segment(sb)) = (a.primitive(), b.primitive()) {
+        return segment_intersection(*sa, ta, *sb, tb);
+    }
     let mut m = collide_shapes_2d(
         a,
         Transform2 {
@@ -373,6 +378,50 @@ pub fn collide_shape_2d(
     for p in m.points_mut() {
         p.point = (p.point + ta.p).flush_subnormal();
     }
+    m
+}
+// Zero-thickness query pairs have an intersection witness but no penetration depth.
+fn segment_intersection(
+    a: crate::Segment2d,
+    ta: Transform2,
+    b: crate::Segment2d,
+    tb: Transform2,
+) -> Manifold2d {
+    let x = wide(ta.q.rotate(a.a));
+    let y = wide(tb.p).sub(wide(ta.p)).add(wide(tb.q.rotate(b.a)));
+    let u = wide(ta.q.rotate(a.b)).sub(x);
+    let v = wide(tb.q.rotate(b.b)).sub(wide(tb.q.rotate(b.a)));
+    let d = y.sub(x);
+    let det = u.cross(v);
+    let unit = 0.0..=1.0;
+    let t = if det != 0. {
+        if !unit.contains(&(d.cross(u) / det)) {
+            return Manifold2d::default();
+        }
+        d.cross(v) / det
+    } else {
+        if d.cross(u) != 0. {
+            return Manifold2d::default();
+        }
+        let t0 = d.dot(u) / u.norm2();
+        let t1 = d.add(v).dot(u) / u.norm2();
+        if max_f64(t0, t1) < 0. {
+            return Manifold2d::default();
+        }
+        max_f64(0., min_f64(t0, t1))
+    };
+    if !unit.contains(&t) {
+        return Manifold2d::default();
+    }
+    let p = x.add(u.scale(t));
+    let mut m = Manifold2d {
+        normal: -perp(v.narrow()).normalize_or_zero(),
+        point_count: 1,
+        ..Default::default()
+    };
+    m.points[0].local_anchor_a = ta.q.inv_rotate(p.narrow());
+    m.points[0].local_anchor_b = tb.q.inv_rotate(p.sub(wide(tb.p).sub(wide(ta.p))).narrow());
+    m.points[0].point = wide(ta.p).add(p).narrow();
     m
 }
 /// Tests touching or penetration, respecting chain sidedness.
@@ -476,6 +525,18 @@ impl Core {
         best
     }
 }
+/// Oriented target surface and reverse-side flag for a target-to-query normal.
+pub fn target_surface_2d(shape: &Shape2d, tb: Transform2, n: Vec2) -> (Vec2, bool) {
+    match shape.primitive() {
+        Shape2d::ChainSegment(c) => (tb.q.rotate(c.outward_normal()), false),
+        Shape2d::Segment(s) => {
+            let out = tb.q.rotate(perp(s.b - s.a).normalize_or_zero());
+            let back = out.dot(n) < 0.;
+            (if back { -out } else { out }, back)
+        }
+        _ => (n, false),
+    }
+}
 /// Cast a convex solid against a solid, two-sided segment or one-sided chain.
 pub fn cast_shape_2d(
     a: &Shape2d,
@@ -530,7 +591,48 @@ pub fn cast_shape_about_2d(
     iterations: u32,
     _mode: SimdMode,
 ) -> Option<ShapeCastHit2d> {
-    if !arm.is_finite() {
+    cast_relative_2d(
+        a,
+        start,
+        arm,
+        d,
+        angle,
+        b,
+        wide(target.p).sub(wide(start.p)),
+        target.q,
+        Vec2::ZERO,
+        0.,
+        end,
+        iterations,
+    )
+}
+/// Sweep two rotating fixtures in the query pivot's translating frame. The target
+/// pivot offset is relative to the initial query pivot, in double precision.
+/// Arms are in fixture axes. Witnesses exclude the target's linear translation.
+#[allow(clippy::too_many_arguments)]
+pub fn cast_relative_2d(
+    a: &Shape2d,
+    start: Transform2,
+    arm: Vec2,
+    d: Vec2,
+    angle: f32,
+    b: &Shape2d,
+    offset: DVec2,
+    target_q: Rot2,
+    target_arm: Vec2,
+    target_angle: f32,
+    end: f32,
+    iterations: u32,
+) -> Option<ShapeCastHit2d> {
+    let target = Transform2 {
+        q: target_q,
+        p: Vec2::ZERO,
+    };
+    if !arm.is_finite()
+        || !offset.is_finite()
+        || !target_arm.is_finite()
+        || !target_angle.is_finite()
+    {
         return None;
     }
     let (a, b) = (a.primitive(), b.primitive());
@@ -546,22 +648,18 @@ pub fn cast_shape_about_2d(
     a.validate().ok()?;
     b.validate().ok()?;
     // The round skin is rotation invariant. Only the core contributes angular speed.
-    let spin = Core::new(a, Transform2::default())
-        .points()
-        .iter()
-        .map(|v| (*v + arm).length() as f64)
-        .fold(0., max_f64)
-        * angle.abs() as f64;
+    let spin_bound = |shape, arm: Vec2, angle: f32| {
+        Core::new(shape, Transform2::default())
+            .points()
+            .iter()
+            .map(|v| (*v + arm).length() as f64)
+            .fold(0., max_f64)
+            * angle.abs() as f64
+    };
+    let spin = spin_bound(a, arm, angle) + spin_bound(b, target_arm, target_angle);
     let end = end as f64;
-    let offset = wide(target.p).sub(wide(start.p));
     let motion = wide(d);
-    let target_core = Core::new(
-        b,
-        Transform2 {
-            p: Vec2::ZERO,
-            ..target
-        },
-    );
+    let mut separating = None;
     let mut rejected = false;
     if !spin.is_finite() {
         return None;
@@ -582,9 +680,19 @@ pub fn cast_shape_about_2d(
             },
         };
         ta.p = ta.q.rotate(arm);
+        let q = if target_angle == 0. || time == 0. {
+            target.q
+        } else {
+            (Rot2::from_radians((target_angle as f64 * time) as f32) * target.q).normalize()
+        };
+        let target_local = Transform2 {
+            q,
+            p: q.rotate(target_arm),
+        };
+        let target_core = Core::new(b, target_local);
         let tb = Transform2 {
-            p: relative.narrow(),
-            ..target
+            q,
+            p: relative.add(wide(target_local.p)).narrow(),
         };
         let ca = Core::new(a, ta);
         let (mut gap, mut n, mut x, mut y) = ca.separate(&Core::new(b, tb));
@@ -598,7 +706,9 @@ pub fn cast_shape_about_2d(
         }
         if gap <= EPS && !rejected {
             let m = collide_shapes_2d(a, ta, b, tb, EPS * 2.);
-            let speed = |anchor| (-m.normal).dot(d + perp(world(ta, anchor)) * angle);
+            let relative_speed =
+                |x: Vec2| d + perp(x) * angle - perp(x - relative.narrow()) * target_angle;
+            let speed = |anchor| (-m.normal).dot(relative_speed(world(ta, anchor)));
             if let Some(p) = m.points().iter().min_by(|p, q| {
                 let initial = if time == 0. {
                     (p.separation >= 0.)
@@ -626,23 +736,15 @@ pub fn cast_shape_about_2d(
                 ShapeCastStatus2d::IterationCap
             } else if time == 0. && gap < 0. {
                 ShapeCastStatus2d::InitialOverlap
-            } else if angle == 0. && d == Vec2::ZERO {
+            } else if angle == 0. && target_angle == 0. && d == Vec2::ZERO {
                 ShapeCastStatus2d::ZeroMotion
-            } else if time == 0. && n.dot(d + perp(x) * angle) > 0. {
+            } else if time == 0. && n.dot(relative_speed(x)) > 0. {
                 ShapeCastStatus2d::Separating
             } else {
                 ShapeCastStatus2d::Hit
             };
         }
-        let (surface, back_face) = match b {
-            Shape2d::ChainSegment(c) => (tb.q.rotate(c.outward_normal()), false),
-            Shape2d::Segment(s) => {
-                let out = tb.q.rotate(perp(s.b - s.a).normalize_or_zero());
-                let back = out.dot(n) < 0.;
-                (if back { -out } else { out }, back)
-            }
-            _ => (n, false),
-        };
+        let (surface, back_face) = target_surface_2d(b, tb, n);
         let hit = ShapeCastHit2d {
             target_id: 0,
             translation: (angle == 0.).then_some(d),
@@ -660,13 +762,16 @@ pub fn cast_shape_about_2d(
         if !hit.witness_query.is_finite() || !hit.witness_target.is_finite() || !gap.is_finite() {
             return None;
         }
-        if status != ShapeCastStatus2d::IterationCap {
+        if status == ShapeCastStatus2d::Separating && spin > 0. {
+            separating = Some(hit);
+            rejected = true;
+        } else if status != ShapeCastStatus2d::IterationCap {
             return Some(hit);
         }
         last = Some(hit);
         let step = if rejected {
             if time >= end {
-                return None;
+                return separating;
             }
             // Skip only this connected contact interval. Penetration divided by
             // the maximum point speed bounds time to exit. Cross the tolerance
@@ -694,7 +799,7 @@ pub fn cast_shape_about_2d(
                 break;
             }
             if speed <= 0. || time >= end || lower > (end - time) * speed + EPS as f64 {
-                return None;
+                return separating;
             }
             lower / speed
         };
@@ -704,7 +809,7 @@ pub fn cast_shape_about_2d(
         }
         time = next;
     }
-    last
+    last.or(separating)
 }
 /// Nearest world boundary point. Segments have no interior.
 pub fn project_point_2d(
