@@ -262,6 +262,13 @@ pub struct VerifiedColorPairs<'a, const W: usize> {
     pairs: &'a [([u32; W], [u32; W])],
 }
 impl<'a, const W: usize> VerifiedColorPairs<'a, W> {
+    /// Restrict a proof to a contiguous range of batches in the same color.
+    pub fn subview(&self, range: core::ops::Range<usize>) -> Result<Self, PhysicsError> {
+        Ok(Self {
+            pairs: self.pairs.get(range).ok_or(PhysicsError::InvalidHandle)?,
+            ..*self
+        })
+    }
     /// Number of writable slots at verification.
     pub fn dynamic_len(&self) -> usize {
         self.dynamic_len
@@ -416,6 +423,61 @@ impl<B> SyncBatchPtr<B> {
     }
 }
 
+/// Process corresponding dense, disjoint slices without allocating a work list.
+/// The caller also drains unclaimed ranges for cooperative host schedulers.
+pub fn for_each_dense_range<A: Send, B: Send, C: Send>(
+    a: &mut [A],
+    b: &mut [B],
+    c: &mut [C],
+    scheduler: &dyn TaskScheduler,
+    f: impl Fn(&mut [A], &mut [B], &mut [C]) + Sync,
+) -> Result<(), PhysicsError> {
+    let len = a.len();
+    if b.len() != len || c.len() != len {
+        return Err(PhysicsError::InvalidHandle);
+    }
+    let workers = scheduler
+        .worker_count()
+        .clamp(1, MAX_WORKERS)
+        .min(len.div_ceil(128));
+    if workers <= 1 {
+        let _guard = DeterministicFpGuard::enter();
+        f(a, b, c);
+        return Ok(());
+    }
+    let width = len.div_ceil(workers);
+    let a = SyncBatchPtr::from_slice(a);
+    let b = SyncBatchPtr::from_slice(b);
+    let c = SyncBatchPtr::from_slice(c);
+    let next = AtomicUsize::new(0);
+    let done = AtomicUsize::new(0);
+    let help = |_: usize| {
+        let _guard = DeterministicFpGuard::enter();
+        while let Ok(start) = next.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            (n < len).then(|| n.saturating_add(width).min(len))
+        }) {
+            let end = start.saturating_add(width).min(len);
+            // SAFETY: Three separate exclusive input slices have equal lengths.
+            // The monotone capped counter assigns each nonempty range once,
+            // independent of callback IDs. No borrow escapes the scoped call.
+            unsafe {
+                f(
+                    a.subslice_mut(start, end),
+                    b.subslice_mut(start, end),
+                    c.subslice_mut(start, end),
+                );
+            }
+            done.fetch_add(end - start, Ordering::Release);
+        }
+    };
+    scheduler.scope_workers(TaskKind::FinalizeBodies, workers, &help);
+    help(0);
+    if done.load(Ordering::Acquire) != len {
+        return Err(PhysicsError::InvalidHandle);
+    }
+    Ok(())
+}
+
 /// Safely executes a single parallel graph color stage across `scheduler` workers using
 /// `DisjointBodyStates`, after proving global dynamic-index uniqueness via `verifier`.
 ///
@@ -552,66 +614,104 @@ pub(crate) mod resident {
         count: usize,
         stride: usize,
     }
-    // SAFETY: Only dispatch publishes a job, under the state mutex. The callback is Sync and
-    // its owning stack frame cannot exit until every participating thread has acknowledged it.
-    unsafe impl Send for Job {}
+    use core::{
+        cell::UnsafeCell,
+        hint::spin_loop,
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+
+    // The publisher and waiters use the same lock when parking. Sequentially
+    // consistent registration and recheck prevent a lost notification even
+    // when the publisher takes the hot path without acquiring that lock.
     #[derive(Default)]
-    struct State {
-        generation: u64,
-        job: Option<Job>,
-        remaining: usize,
-        shutdown: bool,
-        panics: [Option<Panic>; super::MAX_WORKERS],
+    struct Signal {
+        value: AtomicUsize,
+        parked: AtomicUsize,
+        lock: Mutex<()>,
+        wake: Condvar,
+    }
+    impl Signal {
+        fn notify(&self) {
+            if self.parked.load(Ordering::SeqCst) != 0 {
+                let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+                self.wake.notify_all();
+            }
+        }
+        fn wait(&self, pending: impl Fn(usize) -> bool) -> usize {
+            for _ in 0..480 {
+                let v = self.value.load(Ordering::Acquire);
+                if !pending(v) {
+                    return v;
+                }
+                spin_loop();
+            }
+            let mut guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+            self.parked.fetch_add(1, Ordering::SeqCst);
+            loop {
+                let v = self.value.load(Ordering::SeqCst);
+                if !pending(v) {
+                    self.parked.fetch_sub(1, Ordering::SeqCst);
+                    return v;
+                }
+                guard = self
+                    .wake
+                    .wait(guard)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+        }
     }
     #[derive(Default)]
     struct Shared {
-        state: Mutex<State>,
-        ready: Condvar,
-        done: Condvar,
+        ready: Signal,
+        remaining: Signal,
+        shutdown: AtomicBool,
+        job: UnsafeCell<Option<Job>>,
+        panics: Mutex<[Option<Panic>; super::MAX_WORKERS]>,
+        failed: AtomicBool,
     }
+    // SAFETY: The exclusive dispatch guard serializes writes. Every helper
+    // acquires the epoch before reading and releases its acknowledgement
+    // after the last use. The caller joins ALL helpers before reuse, even
+    // for a short dispatch or panic. The callback is Send + Sync.
+    unsafe impl Sync for Shared {}
+    // SAFETY: Only moved behind Arc, with the same publication protocol.
+    unsafe impl Send for Shared {}
     pub(crate) struct Pool {
         shared: Arc<Shared>,
         threads: Vec<JoinHandle<()>>,
         dispatch: Mutex<()>,
     }
+    fn execute(worker: usize, shared: &Shared, job: Job) {
+        if worker >= job.stride {
+            return;
+        }
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            // SAFETY: The dispatcher's stack borrow survives the join, including unwind.
+            let callback = unsafe { &*job.callback };
+            for i in (worker..job.count).step_by(job.stride) {
+                let _fp = DeterministicFpGuard::enter();
+                callback(i);
+            }
+        }));
+        if let Err(payload) = result {
+            shared.panics.lock().unwrap_or_else(PoisonError::into_inner)[worker] = Some(payload);
+            shared.failed.store(true, Ordering::Release);
+        }
+    }
     fn run(worker: usize, shared: &Shared) {
         let mut seen = 0;
         loop {
-            let mut state = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
-            while !state.shutdown && state.generation == seen {
-                state = shared
-                    .ready
-                    .wait(state)
-                    .unwrap_or_else(PoisonError::into_inner);
-            }
-            if state.shutdown {
+            seen = shared.ready.wait(|v| v == seen);
+            if shared.shutdown.load(Ordering::Acquire) {
                 return;
             }
-            seen = state.generation;
-            let Some(job) = state.job else {
-                continue;
-            };
-            if worker >= job.stride {
-                continue;
+            // SAFETY: One read per epoch. No subsequent publication is possible
+            // until this worker decrements remaining, even if it is idle.
+            if let Some(job) = unsafe { *shared.job.get() } {
+                execute(worker, shared, job);
             }
-            drop(state);
-            let result = catch_unwind(AssertUnwindSafe(|| {
-                // SAFETY: This worker owes one acknowledgement for this generation. Dispatch
-                // retains the borrow through the last acknowledgement, including on unwind.
-                let callback = unsafe { &*job.callback };
-                for i in (worker..job.count).step_by(job.stride) {
-                    let _fp = DeterministicFpGuard::enter();
-                    callback(i);
-                }
-            }));
-            let mut state = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Err(payload) = result {
-                // Defer even the destruction of secondary payloads to the caller after join.
-                state.panics[worker] = Some(payload);
-            }
-            state.remaining -= 1;
-            if state.remaining == 0 {
-                shared.done.notify_one();
+            if shared.remaining.value.fetch_sub(1, Ordering::SeqCst) == 1 {
+                shared.remaining.notify();
             }
         }
     }
@@ -620,7 +720,7 @@ pub(crate) mod resident {
             let count = count.clamp(1, super::MAX_WORKERS);
             let shared = Arc::new(Shared::default());
             let mut threads = Vec::with_capacity(count);
-            for worker in 0..count {
+            for worker in 1..count {
                 let shared = shared.clone();
                 let Ok(handle) = thread::Builder::new().spawn(move || run(worker, &shared)) else {
                     break;
@@ -634,15 +734,15 @@ pub(crate) mod resident {
             }
         }
         pub(crate) fn count(&self) -> usize {
-            self.threads.len().max(1)
+            self.threads.len() + 1
         }
         pub(crate) fn dispatch(&self, count: usize, f: &Callback<'_>) {
             if count == 0 {
                 return;
             }
             let exclusive = self.dispatch.try_lock().ok();
-            let stride = self.threads.len().min(count);
-            if exclusive.is_none() || stride == 0 {
+            let stride = self.count().min(count);
+            if exclusive.is_none() || stride == 1 {
                 // Includes recursive calls from resident workers. Never wait on our own gang.
                 for i in 0..count {
                     let _fp = DeterministicFpGuard::enter();
@@ -650,34 +750,37 @@ pub(crate) mod resident {
                 }
                 return;
             }
-            let mut state = self
-                .shared
-                .state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            // SAFETY: Erase only the trait object's lifetime, preserving the fat pointer.
-            // After publication this thread runs no user code and cannot unwind before join.
-            // Condvar wait always uses the same mutex. The dispatch guard excludes publishers.
+            let shared = &self.shared;
+            // SAFETY: Only erase the lifetime. All callbacks, including worker
+            // zero, run under catch_unwind. No payload is dropped before join.
             let callback =
                 unsafe { core::mem::transmute::<*const Callback<'_>, *const Callback<'static>>(f) };
-            state.job = Some(Job {
+            let job = Job {
                 callback,
                 count,
                 stride,
-            });
-            state.remaining = stride;
-            state.generation = state.generation.wrapping_add(1);
-            self.shared.ready.notify_all();
-            while state.remaining != 0 {
-                state = self
-                    .shared
-                    .done
-                    .wait(state)
-                    .unwrap_or_else(PoisonError::into_inner);
+            };
+            // SAFETY: Exclusive dispatch, previous generation fully joined.
+            unsafe {
+                *shared.job.get() = Some(job);
             }
-            state.job = None;
-            let panics = core::mem::take(&mut state.panics);
-            drop(state);
+            shared
+                .remaining
+                .value
+                .store(self.threads.len(), Ordering::Relaxed);
+            shared.ready.value.fetch_add(1, Ordering::SeqCst);
+            shared.ready.notify();
+            execute(0, shared, job);
+            shared.remaining.wait(|v| v != 0);
+            // SAFETY: Acquire of zero joins the release sequence of every helper.
+            unsafe {
+                *shared.job.get() = None;
+            }
+            if !shared.failed.swap(false, Ordering::Acquire) {
+                return;
+            }
+            let panics =
+                core::mem::take(&mut *shared.panics.lock().unwrap_or_else(PoisonError::into_inner));
             drop(exclusive);
             let panic = panics.into_iter().flatten().next();
             if let Some(payload) = panic {
@@ -687,16 +790,57 @@ pub(crate) mod resident {
     }
     impl Drop for Pool {
         fn drop(&mut self) {
-            self.shared
-                .state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .shutdown = true;
-            self.shared.ready.notify_all();
+            self.shared.shutdown.store(true, Ordering::Release);
+            self.shared.ready.value.fetch_add(1, Ordering::SeqCst);
+            self.shared.ready.notify();
             for t in self.threads.drain(..) {
                 let _ = t.join();
             }
         }
+    }
+}
+/// Optional process-wide allocation counter for auditing disjoint worker stages.
+/// Only takes effect when explicitly installed as the host global allocator.
+#[cfg(feature = "std")]
+#[derive(Default)]
+pub struct CountingSystem {
+    allocations: AtomicUsize,
+    reallocations: AtomicUsize,
+}
+#[cfg(feature = "std")]
+impl CountingSystem {
+    /// Create an allocator backed by the native system allocator.
+    pub const fn new() -> Self {
+        Self {
+            allocations: AtomicUsize::new(0),
+            reallocations: AtomicUsize::new(0),
+        }
+    }
+    /// Cumulative (alloc, realloc) calls across all workers.
+    pub fn counts(&self) -> (usize, usize) {
+        (
+            self.allocations.load(Ordering::SeqCst),
+            self.reallocations.load(Ordering::SeqCst),
+        )
+    }
+}
+#[cfg(feature = "std")]
+// SAFETY: Every allocation and deallocation uses System, with the original
+// pointer, layout and size. Atomic counters cannot allocate or unwind.
+unsafe impl std::alloc::GlobalAlloc for CountingSystem {
+    unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 {
+        self.allocations.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: Forward the caller's valid layout unchanged.
+        unsafe { std::alloc::System.alloc(l) }
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: std::alloc::Layout) {
+        // SAFETY: All returned pointers originate from System with this layout.
+        unsafe { std::alloc::System.dealloc(p, l) }
+    }
+    unsafe fn realloc(&self, p: *mut u8, l: std::alloc::Layout, n: usize) -> *mut u8 {
+        self.reallocations.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: Preserve the allocation's provenance, layout and requested size.
+        unsafe { std::alloc::System.realloc(p, l, n) }
     }
 }
 #[cfg(test)]

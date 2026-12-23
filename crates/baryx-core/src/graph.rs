@@ -160,6 +160,12 @@ impl ConstraintGraph {
         }
     }
 
+    /// Reset a dense graph after migration, keeping capacity without clearing
+    /// the historical high-water mark of sleeping body indices every tick.
+    pub fn clear_for_awake_set(&mut self, awake: usize) {
+        self.body_color_masks.truncate(awake);
+        self.clear_preserving_capacity();
+    }
     /// Clears all color buckets and per-body occupancy masks while preserving all heap buffers.
     pub fn clear_preserving_capacity(&mut self) {
         self.body_color_masks.fill(0);
@@ -185,6 +191,23 @@ impl ConstraintGraph {
     }
     /// Reserves a rigid-only color without constructing a temporary owner list.
     pub fn reserve_color(&mut self, bodies: &[u32]) -> usize {
+        if let &[a, b] = bodies
+            && a != b
+            && a != u32::MAX
+            && b != u32::MAX
+        {
+            let (a, b) = (a as usize, b as usize);
+            self.ensure_body_capacity(a.max(b) + 1);
+            let masks = &mut self.body_color_masks;
+            let free = !(masks[a] | masks[b]) & DYNAMIC_COLOR_MASK;
+            if free == 0 {
+                return OVERFLOW_COLOR_INDEX;
+            }
+            let bit = free.isolate_lowest_one();
+            masks[a] |= bit;
+            masks[b] |= bit;
+            return bit.trailing_zeros() as usize;
+        }
         self.reserve(bodies.iter().copied().map(SolverOwner::Rigid))
     }
     /// Reserves a conflict-free color across both independent owner namespaces.

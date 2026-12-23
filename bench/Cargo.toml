@@ -10,7 +10,11 @@ description = "Isolated cross-engine benchmark arena with mandatory stability ga
 [workspace]
 
 [dependencies]
-baryx = { path = ".." }
+baryx = { path = "..", features = ["2d", "3d", "f64-world", "std"] }
+
+[[bin]]
+name = "baryx-bench"
+path = "src/main.rs"
 
 [profile.dev.package."*"]
 opt-level = 2

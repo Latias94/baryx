@@ -148,7 +148,8 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 pub struct ResidentThreadPool(crate::disjoint::resident::Pool);
 #[cfg(feature = "std")]
 impl ResidentThreadPool {
-    /// Starts up to MAX_WORKERS threads. If the host denies spawning, work runs inline.
+    /// Runs worker zero on the caller and spawns up to MAX_WORKERS - 1 helpers.
+    /// If the host denies spawning, work runs inline.
     pub fn new(workers: usize) -> Self {
         Self(crate::disjoint::resident::Pool::new(workers))
     }
@@ -410,6 +411,36 @@ mod tests {
             assert_eq!(sum.load(Ordering::Relaxed), 4 * 561);
         }
     }
+    #[cfg(feature = "std")]
+    #[test]
+    fn resident_short_dispatch_and_helper_panic_do_not_leak_between_epochs() {
+        let pool = ResidentThreadPool::new(4);
+        let caller = std::thread::current().id();
+        let calls = [const { AtomicUsize::new(0) }; 11];
+        for epoch in 0..if cfg!(miri) { 5 } else { 512 } {
+            let count = [2, 0, 11, 1, 3][epoch % 5];
+            pool.scope_workers(TaskKind::SolverGang, count, &|i| {
+                if i == 0 {
+                    assert_eq!(std::thread::current().id(), caller);
+                }
+                pool.scope_workers(TaskKind::Sensors, 2, &|_| {
+                    calls[i].fetch_add(1, Ordering::Relaxed);
+                });
+            });
+            for (i, n) in calls.iter().enumerate() {
+                assert_eq!(n.swap(0, Ordering::Relaxed), if i < count { 2 } else { 0 });
+            }
+        }
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pool.scope_workers(TaskKind::SolverGang, 4, &|i| assert_ne!(i, 1))
+        }));
+        assert!(result.is_err());
+        pool.scope_workers(TaskKind::SolverGang, 4, &|i| {
+            calls[i].fetch_add(1, Ordering::Relaxed);
+        });
+        assert!(calls[..4].iter().all(|n| n.load(Ordering::Relaxed) == 1));
+    }
+
     #[cfg(feature = "std")]
     #[test]
     fn callback_unwind_joins_and_releases_the_pool() {

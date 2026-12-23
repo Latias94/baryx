@@ -491,7 +491,7 @@ struct Clip {
     key: u8,
     side: u8,
 }
-fn clip_faces(a: Poly<'_>, b: Poly<'_>, face: FaceAxis, limit: f32) -> Manifold3d {
+fn clip_faces<const N: usize>(a: Poly<'_>, b: Poly<'_>, face: FaceAxis, limit: f32) -> Manifold3d {
     let FaceAxis { index, n, .. } = face;
     let mut incident = 0;
     for j in 1..b.face_count() {
@@ -500,7 +500,7 @@ fn clip_faces(a: Poly<'_>, b: Poly<'_>, face: FaceAxis, limit: f32) -> Manifold3
         }
     }
     // Convex polygon intersection has at most the sum of the two vertex counts.
-    let mut buffers = [[Clip::default(); 256]; 2];
+    let mut buffers = [[Clip::default(); N]; 2];
     let mut count = b.sides(incident);
     for (j, c) in buffers[0][..count].iter_mut().enumerate() {
         *c = Clip {
@@ -525,7 +525,7 @@ fn clip_faces(a: Poly<'_>, b: Poly<'_>, face: FaceAxis, limit: f32) -> Manifold3
         for j in 0..count {
             let cur = buffers[src][j];
             let y = side.dot(cur.p - p);
-            if (x < 0.0 && y > 0.0 || x > 0.0 && y < 0.0) && len < 256 {
+            if (x < 0.0 && y > 0.0 || x > 0.0 && y < 0.0) && len < N {
                 buffers[1 - src][len] = Clip {
                     p: prev.p + (cur.p - prev.p) * (x / (x - y)),
                     key: cur.key,
@@ -533,7 +533,7 @@ fn clip_faces(a: Poly<'_>, b: Poly<'_>, face: FaceAxis, limit: f32) -> Manifold3
                 };
                 len += 1
             }
-            if y <= 0.0 && len < 256 {
+            if y <= 0.0 && len < N {
                 buffers[1 - src][len] = cur;
                 len += 1
             }
@@ -623,47 +623,53 @@ struct EdgeAxis {
     a: Edge,
     b: Edge,
 }
-fn box_edge(p: Poly<'_>, axis: usize, n: Vec3) -> Option<Edge> {
-    let d = p.tf.q.inv_rotate(n);
+// For box SAT the first endpoint alone decides a cross-axis gap. Materialize
+// both complete edges only for the winning axis. Keep the exact endpoint,
+// transform, cross product and tie order used by the general projection.
+#[inline]
+fn box_witness(t: Transform3, h: Vec3, axis: usize, n: Vec3) -> (Vec3, usize) {
+    let d = t.q.inv_rotate(n);
     let c = [d.x, d.y, d.z];
-    p.edge(
-        4 * axis + usize::from(c[(axis + 1) % 3] > 0.0) + 2 * usize::from(c[(axis + 2) % 3] > 0.0),
-    )
+    let j = (axis + 1) % 3;
+    let k = (axis + 2) % 3;
+    let u = usize::from(c[j] > 0.);
+    let v = usize::from(c[k] > 0.);
+    let p = world(t, box_vertex(h, (u << j) | (v << k)));
+    (p, 4 * axis + u + 2 * v)
 }
-fn edge_axis(a: Poly<'_>, b: Poly<'_>, threshold: f32) -> Option<EdgeAxis> {
-    let mut best = None;
-    let mut highest = threshold;
-    let mut consider = |ea: Edge, eb: Edge, n: Vec3| {
-        let gap = (eb.line[0] - ea.line[0]).dot(n);
-        if gap > highest {
-            highest = gap;
-            best = Some(EdgeAxis {
-                gap,
-                n,
-                a: ea,
-                b: eb,
-            })
-        }
+fn box_axes(a: Poly<'_>, b: Poly<'_>, mut highest: f32) -> Option<EdgeAxis> {
+    let (Core::Box(x), Core::Box(y)) = (a.core, b.core) else {
+        return None;
     };
-    if let (Core::Box(_), Core::Box(_)) = (a.core, b.core) {
-        // Six face directions and these nine cross products are the complete OBB SAT.
-        for (i, x) in AXES.into_iter().enumerate() {
-            for (j, y) in AXES.into_iter().enumerate() {
-                let cross = a.tf.q.rotate(x).cross(b.tf.q.rotate(y));
-                if cross.length_squared() < 1.0e-12 {
-                    continue;
-                }
-                let mut n = cross.normalize_or_zero();
-                if (b.tf.p - a.tf.p).dot(n) < 0.0 {
-                    n = -n
-                }
-                consider(box_edge(a, i, n)?, box_edge(b, j, -n)?, n)
+    let axes = AXES.map(|v| b.tf.q.rotate(v));
+    let mut winner = None;
+    for (i, v) in AXES.into_iter().enumerate() {
+        let u = a.tf.q.rotate(v);
+        for (j, w) in axes.into_iter().enumerate() {
+            let cross = u.cross(w);
+            if cross.length_squared() < 1.0e-12 {
+                continue;
+            }
+            let mut n = cross.normalize_or_zero();
+            if (b.tf.p - a.tf.p).dot(n) < 0. {
+                n = -n;
+            }
+            let (p, ea) = box_witness(a.tf, x.half_extents, i, n);
+            let (q, eb) = box_witness(b.tf, y.half_extents, j, -n);
+            let gap = (q - p).dot(n);
+            if gap > highest {
+                highest = gap;
+                winner = Some((n, ea, eb));
             }
         }
-    } else {
-        return dispatch_simd(SimdLevel::resolve(a.mode), EdgeQuery { a, b, threshold });
     }
-    best
+    let (n, i, j) = winner?;
+    Some(EdgeAxis {
+        gap: highest,
+        n,
+        a: a.edge(i)?,
+        b: b.edge(j)?,
+    })
 }
 // Pack B once per pair. Both great-circle straddles are tested in parallel, then
 // surviving arcs are examined in increasing edge order regardless of SIMD width.
@@ -745,7 +751,253 @@ impl SimdDispatch for EdgeQuery<'_> {
         best
     }
 }
+// Local coordinates on the reference face, with signed normal distance.
+// Each point carries its two supporting clipping planes for warm starting.
+#[derive(Clone, Copy, Default)]
+struct Clip2d {
+    uv: [f32; 2],
+    depth: f32,
+    planes: u8,
+}
+fn coords(v: Vec3) -> [f32; 3] {
+    [v.x, v.y, v.z]
+}
+
+fn box_face(
+    a: Box3d,
+    ta: Transform3,
+    b: Box3d,
+    tb: Transform3,
+    face: usize,
+    limit: f32,
+) -> Option<Manifold3d> {
+    let k = face / 2;
+    let i = (k + 1) % 3;
+    let j = (k + 2) % 3;
+    let sign = if face & 1 == 0 { -1. } else { 1. };
+    let h = coords(a.half_extents);
+    let n = ta.q.rotate(AXES[k] * sign);
+    let d = coords(tb.q.inv_rotate(n));
+    let mut l = 0;
+    for m in 1..3 {
+        if abs_f32(d[m]) > abs_f32(d[l]) {
+            l = m;
+        }
+    }
+    let incident = 2 * l + usize::from(d[l] < 0.);
+    let mut src = [Clip2d::default(); 8];
+    let mut dst = src;
+    let delta = tb.p - ta.p;
+    for (m, &id) in BOX_FACES[incident].iter().enumerate() {
+        let p = coords(ta.q.inv_rotate(delta + tb.q.rotate(box_vertex(b.half_extents, id))));
+        src[m] = Clip2d {
+            uv: [p[i], p[j]],
+            depth: p[k] * sign - h[k],
+            planes: (1 << m) | (1 << ((m + 3) % 4)),
+        };
+    }
+    let mut count = 4;
+    for (side, (axis, slope, bound)) in
+        [(0, -1., h[i]), (0, 1., h[i]), (1, -1., h[j]), (1, 1., h[j])]
+            .into_iter()
+            .enumerate()
+    {
+        if count == 0 {
+            return None;
+        }
+        let mut prev = src[count - 1];
+        let mut x = slope * prev.uv[axis] - bound;
+        let mut len = 0;
+        for &cur in &src[..count] {
+            let y = slope * cur.uv[axis] - bound;
+            if (x < 0. && y > 0.) || (x > 0. && y < 0.) {
+                let t = x / (x - y);
+                let mix = |u: f32, v: f32| u + (v - u) * t;
+                let mut uv = [mix(prev.uv[0], cur.uv[0]), mix(prev.uv[1], cur.uv[1])];
+                uv[axis] = slope * bound;
+                *dst.get_mut(len)? = Clip2d {
+                    uv,
+                    depth: mix(prev.depth, cur.depth),
+                    planes: (prev.planes & cur.planes) | (16 << side),
+                };
+                len += 1;
+            }
+            if y <= 0. {
+                *dst.get_mut(len)? = cur;
+                len += 1;
+            }
+            prev = cur;
+            x = y;
+        }
+        core::mem::swap(&mut src, &mut dst);
+        count = len;
+    }
+    let mut out = Manifold3d::with_normal(n);
+    for p in &src[..count] {
+        if p.depth > limit {
+            continue;
+        }
+        let mut r = [0.; 3];
+        r[i] = p.uv[0];
+        r[j] = p.uv[1];
+        r[k] = sign * h[k];
+        let local_a = Vec3::new(r[0], r[1], r[2]);
+        let offset = ta.q.rotate(local_a);
+        let local_b = tb.q.inv_rotate((offset - delta) + n * p.depth);
+        let point = ta.p + (offset + n * (p.depth * 0.5));
+        if !local_b.is_finite() || !point.is_finite() || !p.depth.is_finite() {
+            return None;
+        }
+        out.insert(ManifoldPoint3d {
+            local_anchor_a: local_a,
+            local_anchor_b: local_b,
+            point,
+            separation: p.depth + 0.,
+            normal_impulse: 0.,
+            feature_id: FeatureId3d::new(1, (face * 8 + incident) as u8, p.planes, false),
+        });
+    }
+    (out.point_count != 0).then_some(out)
+}
+
+// Relative-frame OBB SAT. Expanded radii only permit conservative early
+// rejection. Rank axes by their unpadded, normalized physical separation.
+fn collide_boxes_3d(a: Box3d, ta: Transform3, b: Box3d, tb: Transform3, limit: f32) -> Manifold3d {
+    let ha = coords(a.half_extents);
+    let hb = coords(b.half_extents);
+    let delta = tb.p - ta.p;
+    let t = coords(ta.q.inv_rotate(delta));
+    let r = AXES.map(|v| coords(ta.q.inv_rotate(tb.q.rotate(v))));
+    let ar = r.map(|col| col.map(abs_f32));
+    let padded = ar.map(|col| col.map(|x| x + 1e-6));
+    let mut best = f32::NEG_INFINITY;
+    let mut face = 0;
+    for i in 0..3 {
+        let gap = abs_f32(t[i]) - ha[i] - (hb[0] * ar[0][i] + hb[1] * ar[1][i] + hb[2] * ar[2][i]);
+        if gap > limit {
+            return Manifold3d::default();
+        }
+        if gap > best {
+            best = gap;
+            face = 2 * i + usize::from(t[i] > 0.);
+        }
+    }
+    for j in 0..3 {
+        let d = t[0] * r[j][0] + t[1] * r[j][1] + t[2] * r[j][2];
+        let gap = abs_f32(d) - hb[j] - (ha[0] * ar[j][0] + ha[1] * ar[j][1] + ha[2] * ar[j][2]);
+        if gap > limit {
+            return Manifold3d::default();
+        }
+        if gap > best + 1e-6 {
+            best = gap;
+            face = 6 + 2 * j + usize::from(d < 0.);
+        }
+    }
+    let mut edge = None;
+    let mut highest = min_f32(best + 1e-5, limit);
+    for i in 0..3 {
+        let u = (i + 1) % 3;
+        let v = (i + 2) % 3;
+        for j in 0..3 {
+            let s = (j + 1) % 3;
+            let l = (j + 2) % 3;
+            let len2 = r[j][u] * r[j][u] + r[j][v] * r[j][v];
+            if len2 < 1e-12 {
+                continue;
+            }
+            let len = baryx_foundation::math::sqrt_f32(len2);
+            let dist = abs_f32(t[v] * r[j][u] - t[u] * r[j][v]);
+            let radius = |m: &[[f32; 3]; 3]| {
+                ha[u] * m[j][v] + ha[v] * m[j][u] + hb[s] * m[l][i] + hb[l] * m[s][i]
+            };
+            // Near parallel edges amplify basis roundoff. Reproject those
+            // candidate axes in world space before rejecting or ranking.
+            let gap = if len2 < 1e-5 {
+                let n =
+                    ta.q.rotate(AXES[i])
+                        .cross(tb.q.rotate(AXES[j]))
+                        .normalize_or_zero();
+                if n == Vec3::ZERO {
+                    continue;
+                }
+                abs_f32(delta.dot(n))
+                    - a.half_extents.dot(ta.q.inv_rotate(n).abs())
+                    - b.half_extents.dot(tb.q.inv_rotate(n).abs())
+            } else {
+                if dist - radius(&padded) > limit * len {
+                    return Manifold3d::default();
+                }
+                (dist - radius(&ar)) / len
+            };
+            if gap > limit {
+                return Manifold3d::default();
+            }
+            if gap > highest {
+                highest = gap;
+                edge = Some((i, j));
+            }
+        }
+    }
+    let pa = Poly {
+        core: Core::Box(a),
+        tf: ta,
+        mode: SimdMode::Scalar4,
+    };
+    let pb = Poly {
+        core: Core::Box(b),
+        tf: tb,
+        mode: SimdMode::Scalar4,
+    };
+    if let Some((i, j)) = edge {
+        let mut n =
+            ta.q.rotate(AXES[i])
+                .cross(tb.q.rotate(AXES[j]))
+                .normalize_or_zero();
+        if n.dot(delta) < 0. {
+            n = -n;
+        }
+        let (_, ea) = box_witness(ta, a.half_extents, i, n);
+        let (_, eb) = box_witness(tb, b.half_extents, j, -n);
+        if let (Some(x), Some(y)) = (pa.edge(ea), pb.edge(eb)) {
+            let (x, y) = closest_segments(x.line, y.line);
+            let mut patch = Manifold3d::with_normal(n);
+            patch.add(
+                ta,
+                tb,
+                x,
+                y,
+                FeatureId3d::new(3, ea as u8, eb as u8, false),
+                limit,
+            );
+            return patch;
+        }
+    }
+    let patch = if face < 6 {
+        box_face(a, ta, b, tb, face, limit)
+    } else {
+        box_face(b, tb, a, ta, face - 6, limit).map(Manifold3d::flip)
+    };
+    // Degenerate clips and speculative corner distances retain the full
+    // segment oracle instead of manufacturing a face contact.
+    patch.unwrap_or_else(|| polys(pa, pb, limit))
+}
 fn polys(a: Poly<'_>, b: Poly<'_>, limit: f32) -> Manifold3d {
+    if matches!((a.core, b.core), (Core::Box(_), Core::Box(_))) {
+        // Four initial vertices, at most two outputs per input for each of
+        // four planes. This bound also covers roundoff at degenerate corners.
+        poly_sat::<64>(a, b, limit, box_axes)
+    } else {
+        poly_sat::<256>(a, b, limit, |a, b, threshold| {
+            dispatch_simd(SimdLevel::resolve(a.mode), EdgeQuery { a, b, threshold })
+        })
+    }
+}
+fn poly_sat<'a, const N: usize>(
+    a: Poly<'a>,
+    b: Poly<'a>,
+    limit: f32,
+    edge_axis: impl FnOnce(Poly<'a>, Poly<'a>, f32) -> Option<EdgeAxis>,
+) -> Manifold3d {
     let max_gap = limit + a.margin() + b.margin();
     let Some(fa) = face_axis(a, b, max_gap) else {
         return Manifold3d::default();
@@ -772,9 +1024,9 @@ fn polys(a: Poly<'_>, b: Poly<'_>, limit: f32) -> Manifold3d {
         return m;
     }
     let patch = if fb.gap > fa.gap + 1.0e-6 {
-        clip_faces(b, a, fb, limit).flip()
+        clip_faces::<N>(b, a, fb, limit).flip()
     } else {
-        clip_faces(a, b, fa, limit)
+        clip_faces::<N>(a, b, fa, limit)
     };
     if patch.point_count != 0 || max_gap == 0.0 || gap <= 0.0 {
         return patch;
@@ -783,8 +1035,31 @@ fn polys(a: Poly<'_>, b: Poly<'_>, limit: f32) -> Manifold3d {
     // For separated cores the remaining candidates are pairs of boundary segments.
     let mut best = max_gap * max_gap;
     let mut result = Manifold3d::default();
+    // A speculative corner can reach the segment fallback many times per
+    // step. Cache the twelve box edges, keeping the original traversal order.
+    let mut box_edges = [Edge::default(); 12];
+    let is_box = matches!((a.core, b.core), (Core::Box(_), Core::Box(_)));
+    if is_box {
+        for (dst, e) in box_edges.iter_mut().zip(b.edges()) {
+            *dst = e;
+        }
+    }
     for ea in a.edges() {
-        for eb in b.edges() {
+        let min = ea.line[0].min(ea.line[1]);
+        let max = ea.line[0].max(ea.line[1]);
+        let cached = if is_box { &box_edges[..] } else { &[] };
+        for eb in cached
+            .iter()
+            .copied()
+            .chain(b.edges().take(if is_box { 0 } else { usize::MAX }))
+        {
+            if is_box {
+                let lower = eb.line[0].min(eb.line[1]) - max;
+                let upper = min - eb.line[0].max(eb.line[1]);
+                if lower.max(upper).max(Vec3::ZERO).length_squared() > best {
+                    continue;
+                }
+            }
             let (x, y) = closest_segments(ea.line, eb.line);
             let d = (y - x).length_squared();
             if d < best || (d == best && result.point_count == 0) {
@@ -1020,6 +1295,9 @@ pub fn collide_shapes_3d(
         || b.validate().is_err()
     {
         return Manifold3d::default();
+    }
+    if let (Shape3d::Box(x), Shape3d::Box(y)) = (a, b) {
+        return collide_boxes_3d(*x, ta, *y, tb, limit);
     }
     if let Shape3d::TriMesh(mesh) = b {
         let mut result = Manifold3d::default();
@@ -1462,6 +1740,115 @@ mod oracle_tests {
     use super::*;
     use alloc::sync::Arc;
     use baryx_foundation::math::{Quat, sin_cos};
+    // Reference path constructs every edge before comparing projections.
+    fn reference_edges(a: Poly<'_>, b: Poly<'_>, mut threshold: f32) -> Option<EdgeAxis> {
+        let mut best = None;
+        let edge = |p: Poly<'_>, i: usize, n: Vec3| {
+            let v = p.tf.q.inv_rotate(n);
+            let c = [v.x, v.y, v.z];
+            p.edge(4 * i + usize::from(c[(i + 1) % 3] > 0.) + 2 * usize::from(c[(i + 2) % 3] > 0.))
+        };
+        for (i, x) in AXES.into_iter().enumerate() {
+            for (j, y) in AXES.into_iter().enumerate() {
+                let cross = a.tf.q.rotate(x).cross(b.tf.q.rotate(y));
+                if cross.length_squared() < 1.0e-12 {
+                    continue;
+                }
+                let mut n = cross.normalize_or_zero();
+                if (b.tf.p - a.tf.p).dot(n) < 0. {
+                    n = -n;
+                }
+                let ea = edge(a, i, n)?;
+                let eb = edge(b, j, -n)?;
+                let gap = (eb.line[0] - ea.line[0]).dot(n);
+                if gap > threshold {
+                    threshold = gap;
+                    best = Some(EdgeAxis {
+                        gap,
+                        n,
+                        a: ea,
+                        b: eb,
+                    });
+                }
+            }
+        }
+        best
+    }
+    #[test]
+    fn box_fast_path_preserves_sat_witness_bits() {
+        let bits = |v: Vec3| [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()];
+        for i in 0..2048 {
+            let f = i as f32;
+            let (s, c) = sin_cos(f * 0.41);
+            let h = if i % 7 == 0 {
+                Vec3::new(256., 0.5, 256.)
+            } else {
+                Vec3::splat(0.5)
+            };
+            let angle = if i % 3 == 0 { f * 1e-8 } else { f * 0.337 };
+            let a = Poly {
+                core: Core::Box(Box3d { half_extents: h }),
+                mode: SimdMode::Auto,
+                tf: Transform3 {
+                    p: Vec3::ZERO,
+                    q: Quat::from_axis_angle(Vec3::Z, angle),
+                },
+            };
+            let b = Poly {
+                core: Core::Box(Box3d {
+                    half_extents: Vec3::splat(0.5),
+                }),
+                tf: Transform3 {
+                    p: Vec3::new(s, 0.999 + c * 0.1, c),
+                    q: Quat::from_axis_angle(Vec3::X, angle),
+                },
+                ..a
+            };
+            let x = polys(a, b, 0.02);
+            let y = poly_sat::<256>(a, b, 0.02, reference_edges);
+            assert_eq!(x, y);
+            assert_eq!(bits(x.normal), bits(y.normal));
+            for (p, q) in x.points().iter().zip(y.points()) {
+                assert_eq!(bits(p.local_anchor_a), bits(q.local_anchor_a));
+                assert_eq!(bits(p.local_anchor_b), bits(q.local_anchor_b));
+                assert_eq!(bits(p.point), bits(q.point));
+                assert_eq!(p.separation.to_bits(), q.separation.to_bits());
+            }
+        }
+    }
+    #[test]
+    fn local_box_clipping_preserves_witnesses_and_width_parity() {
+        let a = Shape3d::Box(Box3d::try_new(Vec3::splat(1.)).unwrap());
+        let b = Shape3d::Box(Box3d::try_new(Vec3::new(0.8, 0.5, 1.1)).unwrap());
+        for i in 0..512 {
+            let f = i as f32;
+            let (s, c) = sin_cos(f * 0.73);
+            let ta = Transform3 {
+                p: Vec3::new(-2., 3., 7.),
+                q: Quat::from_axis_angle(Vec3::X, f * 0.13),
+            };
+            let tb = Transform3 {
+                p: ta.p + ta.q.rotate(Vec3::new(c, 1.5 + 0.12 * s, s)),
+                q: ta.q
+                    * Quat::from_axis_angle(Vec3::Z, if i % 3 == 0 { 1e-6 * f } else { f * 0.21 }),
+            };
+            let oracle = collide_shapes_3d(&a, ta, &b, tb, 0.02, SimdMode::Scalar4);
+            for mode in [SimdMode::Wide4, SimdMode::Auto] {
+                let result = collide_shapes_3d(&a, ta, &b, tb, 0.02, mode);
+                assert_eq!(result, oracle);
+                for (k, p) in result.points().iter().enumerate() {
+                    let delta = world(tb, p.local_anchor_b) - world(ta, p.local_anchor_a);
+                    assert!(abs_f32(delta.dot(result.normal) - p.separation) < 1e-5);
+                    assert!(p.separation <= 0.02);
+                    assert!(
+                        result.points()[..k]
+                            .iter()
+                            .all(|q| q.feature_id != p.feature_id)
+                    );
+                }
+            }
+        }
+    }
     #[test]
     fn box_and_hull_dispatch_agree_with_full_projection_sat() {
         let h = Vec3::new(1.25, 0.4, 0.7);
