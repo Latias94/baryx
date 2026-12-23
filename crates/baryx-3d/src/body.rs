@@ -1,0 +1,408 @@
+use crate::*;
+use baryx_foundation::hash::CanonicalHasher;
+use baryx_foundation::math::*;
+/// Builder descriptor for creating a 3D rigid body in [`crate::World3d`].
+#[derive(Copy, Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct BodyDesc3d<P = Vec3> {
+    /// World-space locks.
+    pub locked_axes: LockedAxes3d,
+    /// Additional component substeps.
+    pub extra_substeps: u32,
+    /// Additional sweeps per solver phase.
+    pub extra_solver_iterations: u32,
+    /// Static, Kinematic, or Dynamic mobility class.
+    pub body_type: BodyType,
+    /// Initial world position.
+    pub position: P,
+    /// Initial world orientation.
+    pub rotation: Quat,
+    /// Initial linear velocity (m/s).
+    pub linear_velocity: Vec3,
+    /// Initial angular velocity (rad/s).
+    pub angular_velocity: Vec3,
+    /// Linear Padé damping rate (`>= 0.0`, 1/s).
+    pub linear_damping: f32,
+    /// Angular Padé damping rate (`>= 0.0`, 1/s).
+    pub angular_damping: f32,
+    /// Multiplier applied to world gravity (`1.0` default).
+    pub gravity_scale: f32,
+    /// Allow island sleeping when resting (`true` default).
+    pub enable_sleep: bool,
+    /// Lock body rotation (`inv_inertia = 0.0`).
+    pub fixed_rotation: bool,
+    /// Enable bullet CCD flags.
+    pub is_bullet: bool,
+    /// Opaque 64-bit host entity handle (e.g. ECS entity bits).
+    pub user_data: u64,
+}
+
+impl<P: Default> Default for BodyDesc3d<P> {
+    fn default() -> Self {
+        Self {
+            body_type: BodyType::Dynamic,
+            position: P::default(),
+            locked_axes: LockedAxes3d::NONE,
+            extra_substeps: 0,
+            extra_solver_iterations: 0,
+            rotation: Quat::IDENTITY,
+            linear_velocity: Vec3::ZERO,
+            angular_velocity: Vec3::ZERO,
+            linear_damping: 0.0,
+            angular_damping: 0.0,
+            gravity_scale: 1.0,
+            enable_sleep: true,
+            fixed_rotation: false,
+            is_bullet: false,
+            user_data: 0,
+        }
+    }
+}
+
+impl<P: Default> BodyDesc3d<P> {
+    /// Creates a static body descriptor at `position`.
+    #[inline]
+    pub fn static_at(position: P) -> Self {
+        Self {
+            body_type: BodyType::Static,
+            position,
+            ..Self::default()
+        }
+    }
+
+    /// Creates a kinematic body descriptor at `position`.
+    #[inline]
+    pub fn kinematic_at(position: P) -> Self {
+        Self {
+            body_type: BodyType::Kinematic,
+            position,
+            ..Self::default()
+        }
+    }
+
+    /// Creates a dynamic body descriptor at `position`.
+    #[inline]
+    pub fn dynamic_at(position: P) -> Self {
+        Self {
+            body_type: BodyType::Dynamic,
+            position,
+            ..Self::default()
+        }
+    }
+}
+
+/// Builder descriptor for attaching a shape to a 3D rigid body (`1:N` topology).
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct ShapeDesc3d {
+    /// Validated collision shape geometry.
+    pub shape: Shape3d,
+    /// Shape offset in body-local coordinates.
+    pub local_transform: Transform3,
+    /// Twist resistance in metres.
+    pub twist_resistance: f32,
+    /// Volume density (`kg / m^3`, default `1.0`).
+    pub density: f32,
+    /// Coulomb friction coefficient (`>= 0.0`, default `0.6`).
+    pub friction: f32,
+    /// Restitution (bounciness in `[0.0, 1.0]`, default `0.0`).
+    pub restitution: f32,
+    /// Rolling resistance coefficient (`>= 0.0`, default `0.0`).
+    pub rolling_resistance: f32,
+    /// Conveyor surface tangent speed (m/s, default `0.0`).
+    pub tangent_speed: f32,
+    /// Bilateral 32-bit collision filter.
+    pub filter: CollisionFilter,
+    /// If `true`, generates sensor events without physical collision response.
+    pub is_sensor: bool,
+    /// If `true`, emits `ContactEventKind::Hit` on impacts.
+    pub enable_hit_events: bool,
+    /// Opaque 64-bit caller metadata.
+    pub user_data: u64,
+}
+
+impl ShapeDesc3d {
+    /// Creates a default physical shape descriptor for `shape`.
+    #[inline]
+    pub fn new(shape: Shape3d) -> Self {
+        Self {
+            shape,
+            local_transform: Transform3::default(),
+            twist_resistance: 0.0,
+            density: 1.0,
+            friction: 0.6,
+            restitution: 0.0,
+            rolling_resistance: 0.0,
+            tangent_speed: 0.0,
+            filter: CollisionFilter::ALL,
+            is_sensor: false,
+            enable_hit_events: false,
+            user_data: 0,
+        }
+    }
+}
+
+/// One cache line of mutable solver state. Deltas are in the world frame.
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(C, align(64))]
+pub struct BodyState3d {
+    /// Centre-of-mass velocity in m/s.
+    pub lin_vel: Vec3,
+    /// Reserved solver flags.
+    pub flags: u32,
+    /// World angular velocity in rad/s.
+    pub ang_vel: Vec3,
+    /// Reserved padding.
+    pub pad0: u32,
+    /// Translation since preparation.
+    pub delta_pos: Vec3,
+    /// Reserved padding.
+    pub pad1: u32,
+    /// Left-multiplying rotation since preparation.
+    pub delta_rot: Quat,
+}
+const _: () = assert!(size_of::<BodyState3d>() == 64 && align_of::<BodyState3d>() == 64);
+
+/// Position component of a world pose. Implementations are sealed inside the engine.
+pub trait WorldPos3:
+    private::Sealed + Copy + Default + ::core::fmt::Debug + PartialEq + Send + Sync
+{
+    /// Integrate a local displacement.
+    fn add_f32(self, d: Vec3) -> Self;
+    /// Subtract before narrowing.
+    fn sub_to_f32(self, o: Self) -> Vec3;
+    /// Promote for chunk traversal.
+    fn to_dvec3(self) -> DVec3;
+    /// Convert a query result.
+    fn from_dvec3(v: DVec3) -> Self;
+    /// Outward-rounded bounds.
+    fn conservative_world_aabb(self, a: Aabb3) -> Aabb3;
+    /// Write active precision.
+    fn encode_canonical(self, h: &mut CanonicalHasher) -> Result<(), PhysicsError>;
+}
+mod private {
+    pub trait Sealed {}
+    impl Sealed for crate::Vec3 {}
+    #[cfg(feature = "f64-world")]
+    impl Sealed for crate::DVec3 {}
+}
+impl WorldPos3 for Vec3 {
+    fn add_f32(self, d: Vec3) -> Self {
+        (self + d).flush_subnormal()
+    }
+    fn sub_to_f32(self, o: Self) -> Vec3 {
+        self - o
+    }
+    fn to_dvec3(self) -> DVec3 {
+        DVec3::ZERO.offset(self)
+    }
+    fn from_dvec3(v: DVec3) -> Self {
+        v.sub_to_f32(DVec3::ZERO)
+    }
+    fn conservative_world_aabb(self, a: Aabb3) -> Aabb3 {
+        Aabb3::new(a.min + self, a.max + self)
+    }
+    fn encode_canonical(self, h: &mut CanonicalHasher) -> Result<(), PhysicsError> {
+        h.push_vec3(self)
+    }
+}
+#[cfg(feature = "f64-world")]
+impl WorldPos3 for DVec3 {
+    fn add_f32(self, d: Vec3) -> Self {
+        self.offset(d)
+    }
+    fn sub_to_f32(self, o: Self) -> Vec3 {
+        self.sub_to_f32(o)
+    }
+    fn to_dvec3(self) -> DVec3 {
+        self
+    }
+    fn from_dvec3(v: DVec3) -> Self {
+        v
+    }
+    fn conservative_world_aabb(self, a: Aabb3) -> Aabb3 {
+        Aabb3::from_f64_offset(a, self)
+    }
+    fn encode_canonical(self, h: &mut CanonicalHasher) -> Result<(), PhysicsError> {
+        h.push_dvec3(self)
+    }
+}
+
+pub(crate) fn check(x: bool) -> Result<(), PhysicsError> {
+    if x {
+        Ok(())
+    } else {
+        Err(PhysicsError::DegenerateShape)
+    }
+}
+pub(crate) fn finite(x: bool) -> Result<(), PhysicsError> {
+    if x {
+        Ok(())
+    } else {
+        Err(PhysicsError::NonFinite)
+    }
+}
+pub(crate) fn rotation(q: Quat) -> Result<Quat, PhysicsError> {
+    finite(q.is_finite() && q.dot(q).is_finite())?;
+    check(q.dot(q) > 1e-12)?;
+    Ok(q.normalize().canonical_hemisphere())
+}
+pub(crate) fn mask(v: Vec3, bits: u8) -> Vec3 {
+    Vec3::new(
+        if bits & 1 == 0 { v.x } else { 0.0 },
+        if bits & 2 == 0 { v.y } else { 0.0 },
+        if bits & 4 == 0 { v.z } else { 0.0 },
+    )
+}
+pub(crate) fn product(x: Vec3, y: Vec3) -> Vec3 {
+    Vec3::new(x.x * y.x, x.y * y.y, x.z * y.z)
+}
+pub(crate) fn locked(i: SymMat3, bits: u8) -> SymMat3 {
+    let m = mask(Vec3::splat(1.0), bits);
+    SymMat3 {
+        xx: i.xx * m.x,
+        yy: i.yy * m.y,
+        zz: i.zz * m.z,
+        xy: i.xy * m.x * m.y,
+        xz: i.xz * m.x * m.z,
+        yz: i.yz * m.y * m.z,
+    }
+}
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct BodySim3d<P> {
+    pub id: BodyId,
+    pub position: P,
+    pub rotation: Quat,
+    pub center: Vec3,
+    pub inv_mass: f32,
+    pub inertia: SymMat3,
+    pub head: Option<ShapeId>,
+    pub force: Vec3,
+    pub torque: Vec3,
+    pub target: Option<(P, Quat)>,
+    pub linear_damping: f32,
+    pub angular_damping: f32,
+    pub gravity_scale: f32,
+    pub sleep: f32,
+    pub steps: u32,
+    pub iters: u32,
+}
+impl<P: WorldPos3> BodySim3d<P> {
+    pub fn com(&self) -> P {
+        self.position.add_f32(self.rotation.rotate(self.center))
+    }
+    pub fn rigid(&self, bits: u8) -> Rigid {
+        let i = self.inertia;
+        let inv_i = if self.inv_mass == 0.0 {
+            SymMat3::ZERO
+        } else if i.xy == 0.0
+            && i.xz == 0.0
+            && i.yz == 0.0
+            && i.xx == i.yy
+            && i.xx == i.zz
+            && i.xx > 0.0
+        {
+            SymMat3::from_diagonal(Vec3::splat(1.0 / i.xx))
+        } else {
+            SymMat3::rotate_sym(Mat3::from_quat(self.rotation), i.inverse_or_zero())
+        };
+        Rigid {
+            rotation: self.rotation,
+            inv_mass: mask(Vec3::splat(self.inv_mass), bits),
+            inv_i: locked(inv_i, bits >> 3),
+            ..Rigid::default()
+        }
+    }
+}
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Rigid {
+    pub rotation: Quat,
+    pub state: BodyState3d,
+    pub inv_mass: Vec3,
+    pub inv_i: SymMat3,
+}
+impl Rigid {
+    pub fn orientation(&self) -> Quat {
+        self.state.delta_rot * self.rotation
+    }
+    pub(crate) fn velocity_at(&self, r: Vec3) -> Vec3 {
+        self.state.lin_vel + self.state.ang_vel.cross(r)
+    }
+    pub(crate) fn impulse(&mut self, r: Vec3, p: Vec3) {
+        self.state.lin_vel += product(p, self.inv_mass);
+        self.state.ang_vel += self.inv_i.mul_vec3(r.cross(p));
+    }
+}
+
+/// Velocity response to an impulse at a pair of frozen lever arms.
+pub(crate) fn response(a: &Rigid, b: &Rigid, ra: Vec3, rb: Vec3, p: Vec3) -> Vec3 {
+    product(p, a.inv_mass + b.inv_mass)
+        + a.inv_i.mul_vec3(ra.cross(p)).cross(ra)
+        + b.inv_i.mul_vec3(rb.cross(p)).cross(rb)
+}
+
+pub(crate) fn anchor_mass(a: &Rigid, b: &Rigid, ra: Vec3, rb: Vec3) -> SymMat3 {
+    let x = response(a, b, ra, rb, Vec3::X);
+    let y = response(a, b, ra, rb, Vec3::Y);
+    let z = response(a, b, ra, rb, Vec3::Z);
+    let mut k = SymMat3 {
+        xx: x.x,
+        xy: x.y,
+        xz: x.z,
+        yy: y.y,
+        yz: y.z,
+        zz: z.z,
+    };
+    if k.xx > 0.0 && k.yy > 0.0 && k.zz > 0.0 {
+        return k.inverse_or_zero();
+    }
+    // A locked direction through the COM can have an exactly zero response
+    // row. Invert the remaining block by padding only those empty rows with
+    // independent pivots at the block's scale, then discard their impulses.
+    let scale = max_f32(k.xx, max_f32(k.yy, k.zz));
+    let mut empty = 0;
+    if x == Vec3::ZERO {
+        k.xx = scale;
+        empty |= 1;
+    }
+    if y == Vec3::ZERO {
+        k.yy = scale;
+        empty |= 2;
+    }
+    if z == Vec3::ZERO {
+        k.zz = scale;
+        empty |= 4;
+    }
+    locked(k.inverse_or_zero(), empty)
+}
+
+pub(crate) fn gyro(i: SymMat3, w0: Vec3, h: f32) -> Vec3 {
+    let t = 0.5;
+    let r = 1.0 / (i.xx + i.yy + i.zz);
+    let inertia = SymMat3 {
+        xx: i.xx * r,
+        xy: i.xy * r,
+        xz: i.xz * r,
+        yy: i.yy * r,
+        yz: i.yz * r,
+        zz: i.zz * r,
+    };
+    let mut w = w0;
+    for _ in 0..2 {
+        let u = (w0 + w) * 0.5;
+        let l = inertia.mul_vec3(u);
+        let residual = inertia.mul_vec3(w - w0) + u.cross(l) * h;
+        // D(u x Iu)[v] = t (v x Iu + u x Iv).
+        let column = |v: Vec3| {
+            let iv = inertia.mul_vec3(v);
+            iv + (v.cross(l) + u.cross(iv)) * (t * h)
+        };
+        let jac = Mat3 {
+            x_axis: column(Vec3::X),
+            y_axis: column(Vec3::Y),
+            z_axis: column(Vec3::Z),
+        };
+        w -= jac.solve_or_zero(residual);
+    }
+    w.flush_subnormal()
+}
