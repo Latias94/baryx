@@ -1,0 +1,131 @@
+//! Run one test per process: the allocator counter is global.
+#![cfg(all(feature = "std", any(feature = "2d", feature = "3d")))]
+#![forbid(unsafe_code)]
+
+use baryx_core::disjoint::CountingSystem;
+
+#[global_allocator]
+static COUNTER: CountingSystem = CountingSystem::new();
+
+fn assert_reuses_allocations(mut tick: impl FnMut(u64)) {
+    for index in 0..8 {
+        tick(index);
+    }
+    let before = COUNTER.counts();
+    for index in 8..136 {
+        tick(index);
+    }
+    assert_eq!(COUNTER.counts(), before);
+}
+
+#[test]
+fn warmed_sweeps_pushes_and_rollback_do_not_allocate() {
+    #[cfg(feature = "2d")]
+    check_2d();
+    #[cfg(feature = "3d")]
+    check_3d();
+}
+
+#[cfg(feature = "2d")]
+fn check_2d() {
+    use baryx_2d::{
+        BodyDesc2d, ShapeDesc2d, World2d,
+        foundation::math::Vec2,
+        geom::{Box2d, Shape2d},
+    };
+    use baryx_character::{
+        CharacterCommandBuffer2d, CharacterSettings2d, CharacterVirtual2d, UpdateSettings,
+    };
+    let mut world = World2d::new();
+    let floor = world
+        .create_body(BodyDesc2d::static_at(-Vec2::Y * 0.25))
+        .unwrap();
+    let target = world
+        .create_body(BodyDesc2d::dynamic_at(Vec2::new(1.4, 0.4)))
+        .unwrap();
+    for (body, half) in [(floor, Vec2::new(4., 0.25)), (target, Vec2::new(0.25, 0.4))] {
+        world
+            .attach_shape(
+                body,
+                ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(half).unwrap())),
+            )
+            .unwrap();
+    }
+    world.sync_queries();
+    let query = world.query_view().unwrap();
+    let mut character =
+        CharacterVirtual2d::new(CharacterSettings2d::default(), Vec2::Y * 0.82).unwrap();
+    let mut commands = CharacterCommandBuffer2d::new();
+    let mut rollback = Vec::new();
+    let mut end_of_tick = Vec::new();
+    character.set_relative_velocity(Vec2::X * 4.).unwrap();
+    character.capture_state(&mut rollback);
+    assert_reuses_allocations(|_| {
+        commands.clear();
+        character.restore_state(&rollback).unwrap();
+        character
+            .extended_update(
+                0.25,
+                -Vec2::Y * 9.81,
+                UpdateSettings::default(),
+                &query,
+                &mut commands,
+            )
+            .unwrap();
+        assert_eq!(character.ground_body(), Some(floor));
+        assert!(character.position().x > 0.5 && character.position().x < 0.9);
+        assert_eq!(commands.impulses().len(), 1);
+        assert_eq!(commands.impulses()[0].body, target);
+        character.capture_state(&mut end_of_tick);
+    });
+}
+
+#[cfg(feature = "3d")]
+fn check_3d() {
+    use baryx_3d::{BodyDesc3d, Box3d, CommandBuffer3d, Shape3d, ShapeDesc3d, Vec3, World3d};
+    use baryx_character::{CharacterSettings3d, CharacterVirtual3d, UpdateSettings};
+    let mut world = World3d::new();
+    let floor = world
+        .create_body(BodyDesc3d::static_at(-Vec3::Y * 0.25))
+        .unwrap();
+    let target = world
+        .create_body(BodyDesc3d::dynamic_at(Vec3::new(1.4, 0.4, 0.)))
+        .unwrap();
+    for (body, half) in [
+        (floor, Vec3::new(4., 0.25, 4.)),
+        (target, Vec3::new(0.25, 0.4, 0.4)),
+    ] {
+        world
+            .attach_shape(
+                body,
+                ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(half).unwrap())),
+            )
+            .unwrap();
+    }
+    world.sync_queries().unwrap();
+    let mut character =
+        CharacterVirtual3d::new(CharacterSettings3d::default(), Vec3::Y * 0.82).unwrap();
+    let mut commands = [CommandBuffer3d::default()];
+    let mut rollback = Vec::new();
+    let mut end_of_tick = Vec::new();
+    character.set_relative_velocity(Vec3::X * 4.).unwrap();
+    character.capture_state(&mut rollback);
+    assert_reuses_allocations(|index| {
+        commands[0].clear(index);
+        character.restore_state(&rollback).unwrap();
+        character
+            .extended_update(
+                0.25,
+                -Vec3::Y * 9.81,
+                UpdateSettings::default(),
+                &world.query_view().unwrap(),
+                &mut commands[0],
+            )
+            .unwrap();
+        assert_eq!(character.ground_body(), Some(floor));
+        assert!(character.position().x > 0.5 && character.position().x < 0.9);
+        character.capture_state(&mut end_of_tick);
+    });
+    world.apply_batch_ordered(&mut commands).unwrap();
+    assert!(world.body_velocity(target).unwrap().0.x > 0.);
+}
