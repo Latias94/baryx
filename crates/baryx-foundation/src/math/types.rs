@@ -857,6 +857,16 @@ pub struct SymMat3 {
 }
 
 impl SymMat3 {
+    /// Zero symmetric 3×3 matrix.
+    pub const ZERO: Self = Self {
+        xx: 0.0,
+        yy: 0.0,
+        zz: 0.0,
+        xy: 0.0,
+        xz: 0.0,
+        yz: 0.0,
+    };
+
     /// Diagonal symmetric matrix `diag(xx, yy, zz)`.
     #[inline(always)]
     pub const fn from_diagonal(d: Vec3) -> Self {
@@ -880,6 +890,30 @@ impl SymMat3 {
         )
     }
 
+    /// Computes exact symmetric inverse via cofactors, or [`Self::ZERO`] when singular.
+    #[inline]
+    pub fn inverse_or_zero(self) -> Self {
+        let c00 = (self.yy * self.zz) - (self.yz * self.yz);
+        let c01 = (self.xz * self.yz) - (self.xy * self.zz);
+        let c02 = (self.xy * self.yz) - (self.xz * self.yy);
+        let det = ((self.xx * c00) + (self.xy * c01)) + (self.xz * c02);
+        if abs_f32(det) <= 1.0e-20 || !det.is_finite() {
+            return Self::ZERO;
+        }
+        let inv = 1.0 / det;
+        let c11 = (self.xx * self.zz) - (self.xz * self.xz);
+        let c12 = (self.xy * self.xz) - (self.xx * self.yz);
+        let c22 = (self.xx * self.yy) - (self.xy * self.xy);
+        Self {
+            xx: c00 * inv,
+            yy: c11 * inv,
+            zz: c22 * inv,
+            xy: c01 * inv,
+            xz: c02 * inv,
+            yz: c12 * inv,
+        }
+    }
+
     /// Computes `R * diag(d) * R^T` for world-space inverse inertia tensor rotation.
     #[inline]
     pub fn rotate_diagonal(rot: Mat3, d: Vec3) -> Self {
@@ -893,6 +927,43 @@ impl SymMat3 {
             xy: ((rx.x * rx.y * d.x) + (ry.x * ry.y * d.y)) + (rz.x * rz.y * d.z),
             xz: ((rx.x * rx.z * d.x) + (ry.x * ry.z * d.y)) + (rz.x * rz.z * d.z),
             yz: ((rx.y * rx.z * d.x) + (ry.y * ry.z * d.y)) + (rz.y * rz.z * d.z),
+        }
+    }
+
+    /// Computes `R * local * R^T` for rotating an arbitrary symmetric 3×3 tensor into world space.
+    #[inline]
+    pub fn rotate_sym(rot: Mat3, local: Self) -> Self {
+        // Columns of `M = R * local` where `local` is symmetric.
+        // Row vectors of R are:
+        let r0 = Vec3::new(rot.x_axis.x, rot.y_axis.x, rot.z_axis.x);
+        let r1 = Vec3::new(rot.x_axis.y, rot.y_axis.y, rot.z_axis.y);
+        let r2 = Vec3::new(rot.x_axis.z, rot.y_axis.z, rot.z_axis.z);
+        let mr0 = local.mul_vec3(r0);
+        let mr1 = local.mul_vec3(r1);
+        let mr2 = local.mul_vec3(r2);
+        Self {
+            xx: r0.dot(mr0),
+            yy: r1.dot(mr1),
+            zz: r2.dot(mr2),
+            xy: r0.dot(mr1),
+            xz: r0.dot(mr2),
+            yz: r1.dot(mr2),
+        }
+    }
+}
+
+impl Add for SymMat3 {
+    type Output = Self;
+
+    #[inline(always)]
+    fn add(self, rhs: Self) -> Self {
+        Self {
+            xx: self.xx + rhs.xx,
+            yy: self.yy + rhs.yy,
+            zz: self.zz + rhs.zz,
+            xy: self.xy + rhs.xy,
+            xz: self.xz + rhs.xz,
+            yz: self.yz + rhs.yz,
         }
     }
 }
@@ -1118,5 +1189,19 @@ mod tests {
             local.z * diag.z,
         ));
         assert!((a - b).length() < 1.0e-5);
+
+        // Verify `rotate_sym` + `inverse_or_zero` round-trip.
+        let full = SymMat3 {
+            xx: 4.0,
+            yy: 5.0,
+            zz: 6.0,
+            xy: 0.5,
+            xz: -0.25,
+            yz: 0.75,
+        };
+        let rot_full = SymMat3::rotate_sym(r, full);
+        let inv_rot = rot_full.inverse_or_zero();
+        let roundtrip = inv_rot.mul_vec3(rot_full.mul_vec3(v));
+        assert!((roundtrip - v).length() < 1.0e-4);
     }
 }
