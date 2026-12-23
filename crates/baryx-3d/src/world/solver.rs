@@ -130,7 +130,13 @@ impl Contact {
         }
         self.center.ra = ra;
         self.center.rb = rb;
-        (self.u, self.v) = build_orthonormal_basis(n);
+        // Preserve the extrusion axis exactly for planar motion. Conveyor speed
+        // is defined in the default basis, so keep that basis for conveyors.
+        (self.u, self.v) = if n.z == 0. && self.speed == 0. {
+            (Vec3::new(n.y, -n.x, 0.), -Vec3::Z)
+        } else {
+            build_orthonormal_basis(n)
+        };
         self.tangent_mass = plane_mass(self.u, self.v, |x| response(a, b, ra, rb, x));
         let k = a.inv_i + b.inv_i;
         if self.rolling > 0. || self.roll != Vec3::ZERO {
@@ -512,7 +518,6 @@ fn impulse<S: Simd>(a: &mut Body<S>, b: &mut Body<S>, ra: V<S>, rb: V<S>, p: V<S
 enum Pass {
     Warm,
     Push,
-    Slide,
     Relax,
     Finish,
 }
@@ -602,16 +607,6 @@ fn patch<S: Simd, const W: usize>(
     let rb = c.center_rb.read(s);
     let tangent = c.tangent.read(s);
 
-    if pass == Pass::Slide {
-        impulse(a, b, ra, rb, tangent);
-        if !c.resistance {
-            return;
-        }
-        let p = c.roll.read(s) + n * c.spin.read(s);
-        a.w = a.w - a.inertia.mul(p);
-        b.w = b.w + b.inertia.mul(p);
-        return;
-    }
     let count = c.max_points;
     let arm = |k: usize| (c.points[k].ra.read(s), c.points[k].rb.read(s));
     let mut lambda = from_fn::<_, 4, _>(|k| c.points[k].lambda.read(s));
@@ -716,6 +711,13 @@ fn patch<S: Simd, const W: usize>(
                     impulse(a, b, x, y, n * z.when(paired, l));
                 }
             }
+        }
+        // Integrate the cached angular and linear friction impulses together.
+        impulse(a, b, ra, rb, tangent);
+        if c.resistance {
+            let p = c.roll.read(s) + n * c.spin.read(s);
+            a.w = a.w - a.inertia.mul(p);
+            b.w = b.w + b.inertia.mul(p);
         }
         if !c.measure {
             return;
@@ -1191,27 +1193,8 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
             }
             return;
         }
-        if pass == Pass::Finish
-            && let View::Contact(p) = self.data.view()
-        {
-            let mut a = V::load::<W>(s, |i| x[i].delta_pos);
-            let mut b = V::load::<W>(s, |i| y[i].delta_pos);
-            for c in ::core::iter::once(&p.first).chain(&p.extra) {
-                let t = c.tangent.read(s) * self.h.read(s);
-                a = a - self.a.linear.read(s).had(t);
-                b = b + self.b.linear.read(s).had(t);
-            }
-            let a = a.lanes::<W>();
-            let b = b.lanes::<W>();
-            for i in 0..self.len {
-                if active[i] {
-                    x[i].delta_pos = a[i];
-                    y[i].delta_pos = b[i];
-                }
-            }
-            if !self.bounce {
-                return;
-            }
+        if pass == Pass::Finish && !self.bounce {
+            return;
         }
         let pose = pass == Pass::Push || (D::KIND == Kind::Contact && pass == Pass::Relax);
         let mut a = Body::gather(s, &self.a, x, pose);
@@ -1221,6 +1204,23 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
             View::Contact(p) => {
                 for c in ::core::iter::once(&mut p.first).chain(&mut p.extra) {
                     patch(s, c, &mut a, &mut b, pass, self.h.read(s), cfg, &active);
+                    // Rolling drag and the contact-plane impulse share angular DOFs.
+                    // Refine this coupled system locally before releasing the batch.
+                    if pass == Pass::Relax && c.resistance {
+                        let refine =
+                            from_fn(|i| active[i] && c.rolling.0[i] > 0. && c.count.0[i] > 1.);
+                        if refine.iter().any(|&x| x) {
+                            a.scatter(x, &active);
+                            b.scatter(y, &active);
+                            for _ in 0..3 {
+                                patch(s, c, &mut a, &mut b, pass, self.h.read(s), cfg, &refine);
+                            }
+                            a.scatter(x, &refine);
+                            b.scatter(y, &refine);
+                            a = Body::gather(s, &self.a, x, pose);
+                            b = Body::gather(s, &self.b, y, pose);
+                        }
+                    }
                 }
             }
             View::Joint(_) => return,
@@ -1642,7 +1642,6 @@ impl<const W: usize, D: Rows<W>> SimdDispatch for Kernel<'_, W, D> {
             }
             match self.pass {
                 Pass::Warm => apply!(Pass::Warm),
-                Pass::Slide => apply!(Pass::Slide),
                 Pass::Push => apply!(Pass::Push),
                 Pass::Relax => apply!(Pass::Relax),
                 Pass::Finish => apply!(Pass::Finish),
@@ -1798,7 +1797,10 @@ impl<P: WorldPos3> Context<'_, P> {
             let mut run =
                 |states: &mut [BodyState3d], read: &[BodyState3d], pass: Pass, iter: u32| -> Res {
                     for r in &pack.runs {
-                        if r.kind != Kind::Contact && matches!(pass, Pass::Slide | Pass::Finish) {
+                        if pass == Pass::Finish
+                            && (r.kind != Kind::Contact
+                                || !pack.contacts.items[r.first..r.end].iter().any(|c| c.bounce))
+                        {
                             continue;
                         }
                         let t = pack.stages[r.stage];
@@ -1917,7 +1919,6 @@ impl<P: WorldPos3> Context<'_, P> {
                     read[i + 1] = *v;
                 }
             }
-            run(&mut awake.states, read, Pass::Slide, 0)?;
             for i in 0..iters {
                 run(&mut awake.states, read, Pass::Relax, i)?;
             }

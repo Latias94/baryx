@@ -594,6 +594,7 @@ impl<P: WorldPos3> World3dCore<P> {
         Ok(())
     }
     pub(super) fn wake_all(&mut self) -> Res {
+        self.cold_scans += 1;
         if self.limits.is_some() {
             for i in 0..self.s.sets.sleeping_sets.len() {
                 if let Some(s) = &self.s.sets.sleeping_sets[i] {
@@ -843,9 +844,10 @@ impl<P: WorldPos3> World3dCore<P> {
             }
             // Fat bounds only accelerate discovery. Expose the same tight pairs
             // to capacity checks, filters, scheduling and logging after a refit.
-            let tight = |i| {
+            let mut tight = |i| {
                 let sh = self.s.by_index(i);
                 let tree = if sh.cold_proxy {
+                    self.profile.inactive_touches += 1;
                     &self.inactive
                 } else {
                     &self.awake
@@ -1021,6 +1023,11 @@ impl<P: WorldPos3> World3dCore<P> {
                             w.roll = o.roll;
                             w.spin = o.spin;
                             transfer_loads(o, m, w);
+                            if old.is_some_and(|p| p.count as usize != ms.len())
+                                && w.lambda.iter().any(|&l| l > 0.)
+                            {
+                                self.profile.warm_transfers += 1;
+                            }
                         }
                         w.set_geometry(m);
                     }
@@ -1421,6 +1428,92 @@ impl<P: WorldPos3> World3dCore<P> {
     }
 }
 
+// Boxes extruded along a common Z axis reduce to planar SAT and a Z interval.
+// For opposing local Y faces, clip the incident edge once and duplicate its
+// endpoints along the extrusion. Compute both Z intervals in their own frames
+// so a large support cannot round away the symmetry of the smaller box.
+fn extruded_faces(
+    a: Vec3,
+    ta: Transform3,
+    b: Vec3,
+    tb: Transform3,
+    limit: f32,
+) -> Option<Manifold3d> {
+    if ta.q.x != 0. || ta.q.y != 0. || tb.q.x != 0. || tb.q.y != 0. {
+        return None;
+    }
+    let d = tb.p - ta.p;
+    let za = d.z.abs() - a.z - b.z;
+    if za > limit {
+        return Some(Default::default());
+    }
+    let t = ta.q.inv_rotate(d);
+    let r = ta.q.inv_rotate(tb.q.rotate(Vec3::X));
+    if r.x <= r.y.abs() {
+        return None;
+    }
+    let u = tb.q.inv_rotate(-d);
+    let gx = t.x.abs() - a.x - (r.x * b.x + r.y.abs() * b.y);
+    let gy = t.y.abs() - a.y - (r.y.abs() * b.x + r.x * b.y);
+    let hx = u.x.abs() - b.x - (r.x * a.x + r.y.abs() * a.y);
+    let hy = u.y.abs() - b.y - (r.y.abs() * a.x + r.x * a.y);
+    let best = max_f32(max_f32(gx, gy), max_f32(hx, hy));
+    if best > limit {
+        return Some(Default::default());
+    }
+    if za >= best || za >= 0. || gx >= best || hx >= best {
+        return None;
+    }
+    let swap = hy > gy + 1e-6;
+    let (h, k, tr, c, s) = if swap {
+        (b, a, tb, u, -r.y)
+    } else {
+        (a, b, ta, t, r.y)
+    };
+    let sign = if c.y > 0. { 1. } else { -1. };
+    let x = c.x + s * sign * k.y;
+    let lo = max_f32(-k.x, (-h.x - x) / r.x);
+    let hi = min_f32(k.x, (h.x - x) / r.x);
+    if lo >= hi {
+        return None;
+    }
+    let n = tr.q.rotate(Vec3::Y * sign);
+    let mut m = Manifold3d {
+        normal: if swap { -n } else { n },
+        point_count: 4,
+        ..Default::default()
+    };
+    // Canonical local face codes for +Y/-Y and -Y/+Y in input order.
+    let face = if (sign > 0.) != swap {
+        8 * 3 + 2
+    } else {
+        8 * 2 + 3
+    };
+    for (i, p) in m.points.iter_mut().enumerate() {
+        let z = if i & 1 == 0 {
+            [max_f32(-a.z, d.z - b.z), max_f32(-b.z, -d.z - a.z)]
+        } else {
+            [min_f32(a.z, d.z + b.z), min_f32(b.z, -d.z + a.z)]
+        };
+        let q = if i < 2 { lo } else { hi };
+        let gap = (c.y + s * q) * sign - r.x * k.y - h.y;
+        if gap > limit {
+            return None;
+        }
+        let first = Vec3::new(x + r.x * q, sign * h.y, z[usize::from(swap)]);
+        let second = Vec3::new(q, -sign * k.y, z[usize::from(!swap)]);
+        (p.local_anchor_a, p.local_anchor_b) = if swap {
+            (second, first)
+        } else {
+            (first, second)
+        };
+        p.separation = gap;
+        p.point = tr.p + tr.q.rotate(first) + n * (gap * 0.5);
+        p.feature_id = geom::FeatureId3d::new(1, face, 0xf0 | i as u8, false);
+    }
+    Some(m)
+}
+
 // For parallel world-axis faces SAT reduces to three interval gaps. Keep
 // edge/corner degeneracies on the general geometry path.
 fn aligned_faces(
@@ -1434,7 +1527,7 @@ fn aligned_faces(
         return None;
     };
     if ta.q != Quat::IDENTITY || tb.q != Quat::IDENTITY {
-        return None;
+        return extruded_faces(a.half_extents, ta, b.half_extents, tb, limit);
     }
     let (a, b) = (a.half_extents, b.half_extents);
     let d = tb.p - ta.p;
@@ -1466,7 +1559,11 @@ fn aligned_faces(
         let tangent = u * u.dot(if i & 1 == 0 { lo } else { hi })
             + v * v.dot(if i & 2 == 0 { lo } else { hi });
         p.local_anchor_a = tangent + product(n, a);
-        p.local_anchor_b = tangent - (d - axis * axis.dot(d)) - product(n, b);
+        let lo_b = (-b).max(-d - a);
+        let hi_b = b.min(-d + a);
+        p.local_anchor_b = u * u.dot(if i & 1 == 0 { lo_b } else { hi_b })
+            + v * v.dot(if i & 2 == 0 { lo_b } else { hi_b })
+            - product(n, b);
         p.point = ta.p + p.local_anchor_a + n * (gap * 0.5);
         p.separation = gap;
         p.feature_id = geom::FeatureId3d::new(
@@ -1525,6 +1622,35 @@ fn transfer_loads(old: &Warm, m: &Manifold3d, new: &mut Warm) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn planar_box_clip_matches_sat_and_preserves_shared_axis() {
+        let h = Vec3::splat(0.5);
+        let shape = Shape3d::Box(Box3d::try_new(h).unwrap());
+        for angle in [-0.01, 0.01] {
+            for dx in [-0.525, 0.525] {
+                let a = Transform3::default();
+                let b = Transform3 {
+                    p: Vec3::new(dx, 0.998, 0.),
+                    q: Quat::from_axis_angle(Vec3::Z, angle),
+                };
+                for (a, b) in [(a, b), (b, a)] {
+                    let fast = extruded_faces(h, a, h, b, 0.02).unwrap();
+                    let mut sat =
+                        geom::collide_shapes_3d(&shape, a, &shape, b, 0.02, SimdMode::Scalar4);
+                    sat.points.sort_unstable_by_key(|p| p.feature_id);
+                    assert_eq!(fast.point_count, sat.point_count);
+                    assert!((fast.normal - sat.normal).length() < 1e-5);
+                    for (x, y) in fast.points.iter().zip(sat.points) {
+                        assert_eq!(x.feature_id, y.feature_id);
+                        assert_eq!(x.local_anchor_b.z.abs(), 0.5);
+                        assert!((x.separation - y.separation).abs() < 1e-5);
+                        assert!((x.local_anchor_a - y.local_anchor_a).length() < 1e-5);
+                        assert!((x.local_anchor_b - y.local_anchor_b).length() < 1e-5);
+                    }
+                }
+            }
+        }
+    }
     #[test]
     fn box_warm_round_trip_and_unique_fallback() {
         let shape = Shape3d::Box(Box3d::try_new(Vec3::splat(0.5)).unwrap());

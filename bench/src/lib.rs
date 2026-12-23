@@ -12,6 +12,7 @@ use baryx::d2::World2d;
 use baryx::d3::*;
 use baryx::foundation::bvh::Bvh4Leaf3d;
 use baryx::foundation::math::{max_f32, max_f64};
+use baryx::foundation::simd::SimdLevel;
 
 mod allocation;
 mod arena;
@@ -104,18 +105,89 @@ fn finite(w: &World3d, id: BodyId) -> bool {
     let (v, u) = w.body_velocity(id).unwrap();
     p.p.is_finite() && p.q.is_finite() && v.is_finite() && u.is_finite()
 }
-fn verdict(ok: bool) -> StabilityVerdict {
-    if ok {
-        StabilityVerdict::Pass
+#[derive(Debug, Default)]
+struct Outcome {
+    physical: Option<bool>,
+    perf: Option<bool>,
+    coverage: Option<bool>,
+}
+impl Outcome {
+    fn timed(ok: bool, perf: Option<bool>) -> Self {
+        Self {
+            physical: Some(ok),
+            perf,
+            coverage: None,
+        }
+    }
+    fn passed(&self) -> bool {
+        ![self.physical, self.perf, self.coverage].contains(&Some(false))
+    }
+}
+
+fn status(value: Option<bool>) -> &'static str {
+    match value {
+        Some(true) => "Pass",
+        Some(false) => "Fail",
+        None => "N/A",
+    }
+}
+fn provenance(mode: SimdMode) -> (SimdLevel, SimdLevel) {
+    (
+        world(Vec3::ZERO, mode).provenance().simd_level,
+        SimdLevel::resolve(mode),
+    )
+}
+fn backend_modes() -> impl Iterator<Item = SimdMode> {
+    [
+        SimdMode::Scalar4,
+        SimdMode::Wide4,
+        #[cfg(target_arch = "x86_64")]
+        SimdMode::Avx2,
+    ]
+    .into_iter()
+}
+fn available(mode: SimdMode, actual: SimdLevel) -> bool {
+    match mode {
+        SimdMode::Wide4 => actual != SimdLevel::Scalar4 && actual.lanes() == 4,
+        #[cfg(target_arch = "x86_64")]
+        SimdMode::Avx2 => actual == SimdLevel::Avx2,
+        _ => true,
+    }
+}
+// Read process CPU time only at loop boundaries. Include the entire measured
+// loop (validation and scheduler spin too), never attribute it to a suboperation.
+fn cpu_ms() -> Option<u64> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, get_current_pid};
+        let pid = get_current_pid().ok()?;
+        let mut system = System::new();
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[pid]),
+            false,
+            ProcessRefreshKind::nothing().with_cpu(),
+        );
+        Some(system.process(pid)?.accumulated_cpu_time())
+    }
+    #[cfg(target_arch = "wasm32")]
+    None
+}
+fn report_cpu(start: Option<u64>, n: usize) {
+    if let Some(ms) = start
+        .zip(cpu_ms())
+        .and_then(|(a, b)| b.checked_sub(a))
+        .filter(|v| *v > 0)
+    {
+        println!("loop_mean_cpu_core_ms={:.5}", ms as f64 / n as f64);
     } else {
-        StabilityVerdict::Invalid
+        println!("loop_mean_cpu_core_ms=unavailable");
     }
 }
 fn stats(times: &mut [f64], cores: usize) -> (f64, f64) {
     times.sort_unstable_by(f64::total_cmp);
     let p = |n: usize| times[(times.len() * n).div_ceil(100) - 1];
     println!(
-        "{cores}T samples={} p50_ms={:.5} p95_ms={:.5} p99_ms={:.5} max_ms={:.5} core_ms={:.5}",
+        "worker_limit={cores} samples={} p50_ms={:.5} p95_ms={:.5} p99_ms={:.5} max_ms={:.5} wall_budget_core_ms={:.5}",
         times.len(),
         p(50),
         p(95),
@@ -138,102 +210,140 @@ pub struct Options {
     pub compare: bool,
     /// Compatibility alias for selecting the solver-lab B6 benchmark.
     pub lab_grid: bool,
+    /// Select the versioned digest workloads by default.
+    pub dump_parity: bool,
 }
-#[cfg(target_arch = "x86_64")]
-const WIDE: SimdMode = SimdMode::Avx2;
-#[cfg(not(target_arch = "x86_64"))]
-const WIDE: SimdMode = SimdMode::Auto;
 const GATES: [&str; 22] = [
     "b1", "b2", "b3", "b4", "b5", "b6", "b7", "b8", "b9", "b10", "b11", "b12", "d1", "d2", "d3",
     "d4", "d5", "d6", "d7", "d8", "d9", "d10",
 ];
-/// Execute the selected gates. Failures do not suppress subsequent gates.
-pub fn run(opt: Options, mut gates: Vec<String>) -> bool {
+fn select(opt: Options, mut gates: Vec<String>) -> Option<Vec<String>> {
+    let allowed: &[&str] = match (opt.lab_grid, opt.dump_parity) {
+        (true, true) => return None,
+        (true, false) => &["b6"],
+        (false, true) => &["d1", "d2", "d9", "d10"],
+        _ => &GATES,
+    };
     if gates.is_empty() {
-        gates.extend(GATES.map(str::to_owned));
+        gates.extend(allowed.iter().map(|g| g.to_string()));
     }
-    if gates.iter().any(|g| !GATES.contains(&g.as_str())) {
-        eprintln!("expected b1..b12 or d1..d10");
-        return false;
+    gates
+        .iter()
+        .all(|g| allowed.contains(&g.as_str()))
+        .then_some(gates)
+}
+fn execute(g: &str, opt: Options, mode: SimdMode, cores: usize) -> Outcome {
+    let pool;
+    let s: &dyn TaskScheduler = if cores == 1 {
+        &InlineScheduler
+    } else {
+        pool = ResidentThreadPool::new(cores);
+        &pool
+    };
+    assert_eq!(s.worker_count(), cores);
+    match g {
+        "b1" | "b2" | "b6" => return arena::throughput(g, opt, mode, s),
+        "b3" | "b4" | "b5" | "d4" | "d5" | "d6" => return cold::run(g, opt, mode, s),
+        "b7" => physics::heavy_on_light(mode),
+        "b8" => physics::flat_restitution(mode),
+        "b9" => physics::spinning_rigid_body(mode),
+        "b10" => physics::friction(mode),
+        "b11" => physics::mesh_patches_and_seam(mode),
+        "b12" => physics::sweeps(mode),
+        "d1" | "d2" => return parity::verify(g),
+        "d3" => parity::replay(mode),
+        "d7" | "d8" => {
+            return Outcome {
+                coverage: Some(allocation_gate(g == "d8", mode)),
+                ..Default::default()
+            };
+        }
+        "d9" => spatial::islands(mode),
+        "d10" => spatial::ray(mode),
+        _ => unreachable!(),
     }
-    if opt.lab_grid && gates.iter().any(|g| g != "b6") {
-        eprintln!("--lab-grid requires --gate b6 alone");
-        return false;
-    }
-    let mut all = true;
-    for g in gates {
-        let g = g.as_str();
-        let timed = matches!(
-            g,
-            "b1" | "b2" | "b3" | "b4" | "b5" | "b6" | "d4" | "d5" | "d6"
-        );
-        for run in 1..=if opt.full && timed { 3 } else { 1 } {
-            for &mode in if opt.compare && !matches!(g, "d1" | "d2") {
-                &[SimdMode::Wide4, WIDE][..]
-            } else {
-                &[SimdMode::Auto][..]
-            } {
-                println!(
-                    "{g} run={run} protocol={} backend={:?}",
-                    if opt.full {
-                        "full"
-                    } else if opt.soak {
-                        "soak (diagnostic)"
-                    } else {
-                        "quick (diagnostic)"
-                    },
-                    world(Vec3::ZERO, mode).provenance().simd_level
-                );
-                let result = std::panic::catch_unwind(|| {
-                    if timed {
-                        let mut ok = true;
-                        for &cores in if opt.full || (!opt.soak && matches!(g, "b1" | "b2" | "b6"))
-                        {
-                            &[8, 1][..]
-                        } else if matches!(g, "b1" | "b2" | "b6") {
-                            &[8][..]
-                        } else {
-                            &[1][..]
-                        } {
-                            let pool;
-                            let s: &dyn TaskScheduler = if cores == 1 {
-                                &InlineScheduler
-                            } else {
-                                pool = ResidentThreadPool::new(8);
-                                &pool
-                            };
-                            assert_eq!(s.worker_count(), cores);
-                            ok &= if matches!(g, "b1" | "b2" | "b6") {
-                                arena::throughput(g, opt, mode, s)
-                            } else {
-                                cold::run(g, opt, mode, s)
-                            };
-                        }
-                        return ok;
-                    }
-                    match g {
-                        "b7" => physics::heavy_on_light(mode),
-                        "b8" => physics::flat_restitution(mode),
-                        "b9" => physics::spinning_rigid_body(mode),
-                        "b10" => physics::friction(mode),
-                        "b11" => physics::mesh_patches_and_seam(mode),
-                        "b12" => physics::sweeps(mode),
-                        "d1" | "d2" => parity::verify(g == "d2"),
-                        "d3" => parity::replay(mode),
-                        "d7" | "d8" => return allocation_gate(g == "d8", mode),
-                        "d9" => spatial::islands(mode),
-                        "d10" => spatial::ray(mode),
-                        _ => unreachable!(),
-                    }
-                    true
-                })
-                .unwrap_or(false);
-                println!("{g} result={:?}", verdict(result));
-                all &= result;
-            }
+    if g.starts_with('b') {
+        Outcome::timed(true, None)
+    } else {
+        Outcome {
+            coverage: Some(true),
+            ..Default::default()
         }
     }
-    all
+}
+/// Execute the selected gates. Failures do not suppress subsequent gates.
+pub fn run(opt: Options, gates: Vec<String>) -> bool {
+    let Some(gates) = select(opt, gates) else {
+        eprintln!("invalid gate or conflicting selection");
+        return false;
+    };
+    let mut passed = 0;
+    for g in &gates {
+        let g = g.as_str();
+        let mut success = true;
+        let throughput = matches!(g, "b1" | "b2" | "b6");
+        let timed = throughput || matches!(g, "b3" | "b4" | "b5" | "d4" | "d5" | "d6");
+        let threads: &[usize] = if timed && (opt.full || (throughput && !opt.soak)) {
+            &[8, 1]
+        } else if throughput {
+            &[8]
+        } else {
+            &[1]
+        };
+        let modes = if opt.compare && !matches!(g, "d1" | "d2") {
+            backend_modes().skip(1).collect()
+        } else {
+            vec![SimdMode::Auto]
+        };
+        let protocol = if opt.full {
+            "full"
+        } else if opt.soak {
+            "soak"
+        } else {
+            "quick"
+        };
+        for mode in modes {
+            let (solver, geometry) = provenance(mode);
+            if !available(mode, solver) {
+                println!("{g} requested={mode:?} solver={solver:?} coverage_status=Uncovered");
+                success = false;
+                continue;
+            }
+            for run in 1..=if opt.full && timed { 3 } else { 1 } {
+                for &cores in threads {
+                    println!(
+                        "{g} run={run} protocol={protocol} configured_threads={cores} requested={mode:?} solver={solver:?} narrowphase={geometry:?} bvh={geometry:?}"
+                    );
+                    match std::panic::catch_unwind(|| execute(g, opt, mode, cores)) {
+                        Ok(o) => {
+                            println!(
+                                "{g} physical_status={} perf_status={} coverage_status={} execution_error=none",
+                                status(o.physical),
+                                status(o.perf),
+                                status(o.coverage)
+                            );
+                            success &= o.passed();
+                        }
+                        Err(e) => {
+                            let msg = e
+                                .downcast_ref::<String>()
+                                .map(String::as_str)
+                                .or_else(|| e.downcast_ref::<&str>().copied())
+                                .unwrap_or("panic");
+                            println!(
+                                "{g} physical_status=Unknown perf_status=Unknown coverage_status=Unknown execution_error={msg:?}"
+                            );
+                            success = false;
+                        }
+                    }
+                }
+            }
+        }
+        passed += usize::from(success);
+        println!("{g} result={}", status(Some(success)));
+    }
+    println!("gates_passed={passed}/{}", gates.len());
+    passed == gates.len()
 }
 fn chunk(o: DVec3, h: Vec3) -> StaticChunkBvh4_3d {
     StaticChunkBvh4_3d::prepare(
@@ -276,6 +386,33 @@ fn digest(w: &World3d) -> [u8; 32] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aliases_and_fallbacks_do_not_expand_coverage() {
+        let lab = Options {
+            lab_grid: true,
+            ..Default::default()
+        };
+        assert_eq!(select(lab, vec![]).unwrap(), ["b6"]);
+        assert_eq!(
+            select(
+                Options {
+                    dump_parity: true,
+                    ..Default::default()
+                },
+                vec![]
+            )
+            .unwrap(),
+            ["d1", "d2", "d9", "d10"]
+        );
+        assert!(!available(SimdMode::Wide4, SimdLevel::Scalar4));
+        #[cfg(target_arch = "x86_64")]
+        assert!(!available(SimdMode::Avx2, SimdLevel::Sse2));
+        let slow = Outcome::timed(true, Some(false));
+        assert!(!slow.passed());
+        assert_eq!(status(slow.physical), "Pass");
+        assert_eq!(status(slow.perf), "Fail");
+    }
 
     #[test]
     fn nearest_rank_keeps_outliers_and_handles_small_samples() {

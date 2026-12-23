@@ -26,6 +26,19 @@ impl<P: WorldPos3> RollbackSnapshot for Snapshot<P> {
     }
 }
 impl<P: WorldPos3> Snapshot<P> {
+    /// Whether both captures share every cold root, without walking individual pages.
+    pub fn shares_cold_roots(&self, other: &Self) -> bool {
+        let (a, b) = (&self.s, &other.s);
+        self.valid
+            && other.valid
+            && Arc::ptr_eq(&a.ids, &b.ids)
+            && Arc::ptr_eq(&a.cold, &b.cold)
+            && Arc::ptr_eq(&a.chunks, &b.chunks)
+            && Arc::ptr_eq(&a.sets.sleeping_sets, &b.sets.sleeping_sets)
+            && a.slots.shares_directory_with(&b.slots)
+            && a.shapes.shares_directory_with(&b.shapes)
+            && a.users.shares_directory_with(&b.users)
+    }
     /// Live Tier-1 payload, excluding shared directories and unused capacity.
     pub fn estimated_tier1_bytes(&self) -> usize {
         self.s.bytes() + self.extensions.iter().map(|e| e.bytes.len()).sum::<usize>()
@@ -233,6 +246,7 @@ impl<P: WorldPos3> World3dCore<P> {
         let mut cold_changed = self.broad.cold_changed || snap.cold_changed;
         self.broad.moved.clear();
         if !same {
+            self.cold_scans += 1;
             let current = &self.s;
             let target = &snap.s;
             for page in 0..current.shapes.page_count().max(target.shapes.page_count()) {
@@ -277,6 +291,7 @@ impl<P: WorldPos3> World3dCore<P> {
         let reindex = !Arc::ptr_eq(&self.s.sets.sleeping_sets, &snap.s.sets.sleeping_sets);
         snap.s.copy_to(&mut self.s, &mut self.pools);
         if reindex {
+            self.cold_scans += 1;
             for list in &mut self.broad.supports {
                 list.clear();
             }

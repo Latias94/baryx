@@ -196,6 +196,7 @@ pub struct World3dCore<P: WorldPos3> {
     session: StepSession,
     solver: solver::Scratch,
     profile: StepProfile3d,
+    cold_scans: u64,
     dirty: bool,
     epoch: u64,
     limits: Option<(usize, usize, usize)>,
@@ -228,6 +229,7 @@ impl<P: WorldPos3> Default for World3dCore<P> {
             session: StepSession::default(),
             solver: Default::default(),
             profile: Default::default(),
+            cold_scans: 0,
             dirty: false,
             epoch: 0,
             limits: None,
@@ -583,6 +585,7 @@ impl<P: WorldPos3> World3dCore<P> {
         Ok(())
     }
     fn refresh_all(&mut self) -> Res {
+        self.cold_scans += 1;
         for i in 0..self.s.shapes.len() {
             let id = self.s.by_index(i as u32).id;
             if !id.is_null() && self.s.slot(self.s.by_index(i as u32).owner)?.flags() & MOUNTED == 0
@@ -1155,6 +1158,10 @@ impl<P: WorldPos3> World3dCore<P> {
             ..Default::default()
         };
     }
+    /// Cumulative bulk traversals of shape or sleeping directories during world maintenance.
+    pub fn cold_directory_scans(&self) -> u64 {
+        self.cold_scans
+    }
     /// Diagnostics from the last step. Timing is disabled by default.
     pub fn step_profile(&self) -> &StepProfile3d {
         &self.profile
@@ -1250,6 +1257,10 @@ pub struct StepProfile3d {
     pub active: usize,
     /// Serial dynamic contact constraints.
     pub overflow: usize,
+    /// Inactive proxy lookups during tight candidate filtering, including static supports.
+    pub inactive_touches: usize,
+    /// Loaded patches transferred to a different manifold count before solving.
+    pub warm_transfers: usize,
     /// Deepest detected contact in metres, sampled before integration.
     pub penetration: f32,
 }
@@ -1268,6 +1279,8 @@ impl StepProfile3d {
         "events",
     ];
     fn begin(&mut self) {
+        self.inactive_touches = 0;
+        self.warm_transfers = 0;
         if let Some(clock) = self.clock {
             self.nanos.fill(0);
             self.last = clock();
