@@ -38,9 +38,9 @@ fn step_snapshot_restore_and_raycast_perform_zero_steady_state_allocations() {
                 .create_body(BodyDesc2d::dynamic_at(Vec2::new(x, y)))
                 .unwrap();
             let shape = if (row + col) % 2 == 0 {
-                box_shape
+                box_shape.clone()
             } else {
-                circle_shape
+                circle_shape.clone()
             };
             world.attach_shape(b, ShapeDesc2d::new(shape)).unwrap();
         }
