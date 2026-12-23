@@ -697,6 +697,9 @@ impl SimdDispatch for EdgeQuery<'_> {
         let [mut dirs, mut left, mut right] =
             core::array::from_fn(|_| Directions([[0.0; EDGE_CAP]; 3]));
         for edge in self.b.edges() {
+            if count >= EDGE_CAP {
+                break;
+            }
             edges[count] = edge;
             dirs.set(count, edge.line[1] - edge.line[0]);
             left.set(count, edge.normals[0]);
@@ -1128,9 +1131,10 @@ fn visit_mesh(
             if n.dot(m.normal) < 0.0 {
                 n = -n
             }
-            if m.points()
-                .iter()
-                .any(|p| mesh.on_inactive_edge(i, p.local_anchor_b))
+            if n.dot(m.normal) <= 0.999848
+                && m.points()
+                    .iter()
+                    .any(|p| mesh.on_inactive_edge(i, p.local_anchor_b))
             {
                 // On an internal seam the face, not the diagonal, supplies the separating
                 // direction. Recompute the gap as well as the normal for rounded contacts.
@@ -1439,6 +1443,18 @@ mod tests {
                 }
             }
         }
+        // Active outer corner shared with an inactive diagonal must keep its outward side normal.
+        let corner_sphere = Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap());
+        let side_hit = collide_shapes_3d(
+            &floor,
+            I,
+            &corner_sphere,
+            at(Vec3::new(-5.3, 0.0, -5.0)),
+            0.0,
+            AUTO,
+        );
+        assert_eq!(side_hit.point_count, 1);
+        assert!(side_hit.normal.x < -0.99, "{side_hit:?}");
     }
 }
 #[cfg(test)]

@@ -125,13 +125,46 @@ impl TriMesh3d {
     pub(crate) fn triangle(&self, i: usize) -> [Vec3; 3] {
         self.indices[i].map(|id| self.vertices[id as usize])
     }
+    /// Returns whether `p` lies exclusively on inactive edge(s)/vertex of triangle `i`
+    /// (following Jolt's barycentric active-edge mask: a vertex with any active incident edge is active).
     pub(crate) fn on_inactive_edge(&self, i: usize, p: Vec3) -> bool {
-        let v = self.triangle(i);
-        (0..3).any(|e| {
-            let edge = v[(e + 1) % 3] - v[e];
-            !self.is_edge_active(i, e)
-                && edge.cross(p - v[e]).dot(self.normals[i]) <= 1.0e-5 * edge.length()
-        })
+        let active_mask = u8::from(self.is_edge_active(i, 0))
+            | (u8::from(self.is_edge_active(i, 1)) << 1)
+            | (u8::from(self.is_edge_active(i, 2)) << 2);
+        if active_mask == 0b111 {
+            return false;
+        }
+        if active_mask == 0 {
+            return true;
+        }
+        let [v0, v1, v2] = self.triangle(i);
+        let tri_n = self.normals[i];
+        let area2 = (v1 - v0).cross(v2 - v0).dot(tri_n);
+        if area2 <= 1.0e-20 {
+            return false;
+        }
+        let inv_area2 = 1.0 / area2;
+        let u = (v2 - v1).cross(p - v1).dot(tri_n) * inv_area2;
+        let v = (v0 - v2).cross(p - v2).dot(tri_n) * inv_area2;
+        let w = (v1 - v0).cross(p - v0).dot(tri_n) * inv_area2;
+        const EPS: f32 = 1.0e-4;
+        const ONE_MINUS_EPS: f32 = 1.0 - EPS;
+        let colliding_mask = if u > ONE_MINUS_EPS {
+            0b101
+        } else if v > ONE_MINUS_EPS {
+            0b011
+        } else if w > ONE_MINUS_EPS {
+            0b110
+        } else if u < EPS {
+            0b010
+        } else if v < EPS {
+            0b100
+        } else if w < EPS {
+            0b001
+        } else {
+            return false;
+        };
+        (active_mask & colliding_mask) == 0
     }
 }
 #[cfg(test)]

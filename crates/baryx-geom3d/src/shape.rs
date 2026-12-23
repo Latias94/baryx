@@ -15,7 +15,7 @@ pub const MAX_FAST_HULL_FACES: usize = 128;
 /// Maximum edge count for fast 8-bit Zero-EPA SIMD SAT hulls (`V/F/E <= 128`, ADR-0006).
 pub const MAX_FAST_HULL_EDGES: usize = 128;
 
-/// Absolute minimum thickness (`2 * linear_slop`, 0.005 m) used for thin-shape validation (ADR-0006).
+/// Absolute minimum shape thickness (`0.005 m`) used for thin-shape validation (ADR-0006, ADR-0011).
 pub const MIN_SHAPE_THICKNESS_3D: f32 = 0.005;
 
 /// Dispatch tier for convex polyhedra based on Euler triple limits `(V, F, E) <= 128`.
