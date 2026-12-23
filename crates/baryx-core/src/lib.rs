@@ -21,3 +21,32 @@ pub mod pair_table;
 pub mod rollback;
 pub mod scheduler;
 pub mod solver_sets;
+
+/// Maximum number of dense slots addressable by caller-supplied indices.
+pub const MAX_DENSE_SLOTS: usize = 1 << 24;
+
+use baryx_foundation::error::PhysicsError;
+
+#[inline]
+fn check_dense_len(len: usize) -> Result<(), PhysicsError> {
+    if len > MAX_DENSE_SLOTS {
+        return Err(PhysicsError::CapacityExceeded);
+    }
+    Ok(())
+}
+
+#[inline]
+fn dense_len(index: u32) -> Result<usize, PhysicsError> {
+    if index as usize >= MAX_DENSE_SLOTS {
+        return Err(PhysicsError::CapacityExceeded);
+    }
+    Ok(index as usize + 1)
+}
+
+/// Preflight growth without changing any logical lengths or contents.
+#[inline]
+fn reserve_to<T>(slots: &mut alloc::vec::Vec<T>, len: usize) -> Result<(), PhysicsError> {
+    slots
+        .try_reserve(len.saturating_sub(slots.len()))
+        .map_err(|_| PhysicsError::CapacityExceeded)
+}

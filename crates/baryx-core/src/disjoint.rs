@@ -291,6 +291,7 @@ impl DisjointVerifier {
         readonly_len: usize,
         pairs: &'a [([u32; W], [u32; W])],
     ) -> Result<VerifiedColorPairs<'a, W>, PhysicsError> {
+        crate::check_dense_len(dynamic_len)?;
         if readonly_len == 0 && !pairs.is_empty() {
             return Err(PhysicsError::InvalidHandle);
         }
@@ -305,9 +306,17 @@ impl DisjointVerifier {
     /// Ensures internal stamp capacity covers `dynamic_len` slots.
     #[inline]
     pub fn ensure_capacity(&mut self, dynamic_len: usize) {
+        let _ = self.try_ensure_capacity(dynamic_len);
+    }
+
+    /// Extends the stamp buffer without changing the proof epoch on failure.
+    pub fn try_ensure_capacity(&mut self, dynamic_len: usize) -> Result<(), PhysicsError> {
+        crate::check_dense_len(dynamic_len)?;
         if self.stamps.len() < dynamic_len {
+            crate::reserve_to(&mut self.stamps, dynamic_len)?;
             self.stamps.resize(dynamic_len, 0);
         }
+        Ok(())
     }
 
     /// Verifies that every dynamic index across `pairs` is in bounds (`< dynamic_len`), every
@@ -318,10 +327,8 @@ impl DisjointVerifier {
         readonly_len: usize,
         pairs: &[([u32; W], [u32; W])],
     ) -> Result<(), PhysicsError> {
-        if dynamic_len > DYNAMIC_STATE_BIT as usize || readonly_len > DYNAMIC_STATE_BIT as usize {
-            return Err(PhysicsError::CapacityExceeded);
-        }
-        self.ensure_capacity(dynamic_len);
+        crate::check_dense_len(readonly_len)?;
+        self.try_ensure_capacity(dynamic_len)?;
         self.epoch = self.epoch.wrapping_add(1);
         if self.epoch == 0 {
             self.stamps.fill(0);
@@ -603,7 +610,7 @@ pub(crate) mod resident {
     use alloc::{boxed::Box, sync::Arc, vec::Vec};
     use std::{
         panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
-        sync::{Condvar, Mutex, PoisonError},
+        sync::{Condvar, Mutex, PoisonError, TryLockError},
         thread::{self, JoinHandle},
     };
     type Callback<'a> = dyn Fn(usize) + Send + Sync + 'a;
@@ -740,16 +747,22 @@ pub(crate) mod resident {
             if count == 0 {
                 return;
             }
-            let exclusive = self.dispatch.try_lock().ok();
             let stride = self.count().min(count);
-            if exclusive.is_none() || stride == 1 {
+            let inline = || {
                 // Includes recursive calls from resident workers. Never wait on our own gang.
                 for i in 0..count {
                     let _fp = DeterministicFpGuard::enter();
                     f(i);
                 }
-                return;
+            };
+            if stride == 1 {
+                return inline();
             }
+            let exclusive = match self.dispatch.try_lock() {
+                Ok(guard) => guard,
+                Err(TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(TryLockError::WouldBlock) => return inline(),
+            };
             let shared = &self.shared;
             // SAFETY: Only erase the lifetime. All callbacks, including worker
             // zero, run under catch_unwind. No payload is dropped before join.
@@ -847,6 +860,28 @@ unsafe impl std::alloc::GlobalAlloc for CountingSystem {
 mod tests {
     use super::*;
     use alloc::vec;
+
+    #[test]
+    fn oversized_proofs_leave_scratch_unchanged() {
+        let mut verifier = DisjointVerifier::default();
+        verifier.verify_pairs::<1>(2, 1, &[]).unwrap();
+        let before = verifier.clone();
+        for (dynamic, readonly) in [(0x2000_0000, 1), (9, usize::MAX)] {
+            assert_eq!(
+                verifier.verify_pairs::<1>(dynamic, readonly, &[]),
+                Err(PhysicsError::CapacityExceeded)
+            );
+            assert_eq!(
+                verifier
+                    .verify_into_batch_view::<1>(dynamic, readonly, &[])
+                    .unwrap_err(),
+                PhysicsError::CapacityExceeded
+            );
+        }
+        verifier.ensure_capacity(usize::MAX);
+        assert_eq!(verifier.stamps, before.stamps);
+        assert_eq!(verifier.epoch, before.epoch);
+    }
 
     #[test]
     fn disjoint_gather_scatter_isolates_static_and_updates_dynamic() {

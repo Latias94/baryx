@@ -1,5 +1,6 @@
 //! Persistent fat-AABB overlaps with intrusive body and shape adjacency.
 use crate::solver_sets::NULL_INDEX as NIL;
+use crate::{dense_len, reserve_to};
 use alloc::vec::Vec;
 use baryx_foundation::error::PhysicsError;
 
@@ -106,12 +107,27 @@ impl PersistentPairTable {
         if key.0 == key.1 || key.1 == NIL || body_a == body_b || body_a.max(body_b) == NIL {
             return Err(PhysicsError::InvalidHandle);
         }
+        let body_len = dense_len(body_a.max(body_b))?;
+        let shape_len = dense_len(key.1)?;
         let bodies = [body_a, body_b];
         if let Some(id) = self.find(key) {
             if self.pairs[id as usize].bodies != bodies {
                 return Err(PhysicsError::InvalidHandle);
             }
             return Ok(id);
+        }
+        // Complete all fallible growth before consuming a vacancy or relinking buckets.
+        reserve_to(&mut self.body_pair_head, body_len)?;
+        reserve_to(&mut self.shape_pair_head, shape_len)?;
+        let len = self.pairs.len();
+        if self.free.is_empty() {
+            if len >= (NIL / 2) as usize {
+                return Err(PhysicsError::CapacityExceeded);
+            }
+            reserve_to(&mut self.pairs, len + 1)?;
+            if len == self.buckets.len() {
+                reserve_to(&mut self.buckets, (len * 2).max(16))?;
+            }
         }
         let pair = Pair {
             key,
@@ -125,10 +141,6 @@ impl PersistentPairTable {
             self.pairs[id as usize] = pair;
             id
         } else {
-            let len = self.pairs.len();
-            if len >= (NIL / 2) as usize {
-                return Err(PhysicsError::CapacityExceeded);
-            }
             if len == self.buckets.len() {
                 self.buckets.clear();
                 self.buckets.resize((len * 2).max(16), NIL);
@@ -257,6 +269,31 @@ impl PersistentPairTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn oversized_endpoints_preserve_adjacency_buckets_and_free_slots() {
+        let mut table = PersistentPairTable::new();
+        let live = PairKey::new(1, 2);
+        let old = PairKey::new(1, 3);
+        table.insert_or_touch(live, 0, 1).unwrap();
+        let slot = table.insert_or_touch(old, 0, 2).unwrap();
+        assert!(table.remove_pair(old));
+        let before = table.clone();
+        for (key, body) in [(PairKey::new(1, 0x2000_0000), 8), (old, u32::MAX - 1)] {
+            assert_eq!(
+                table.insert_or_touch(key, 0, body),
+                Err(PhysicsError::CapacityExceeded)
+            );
+            assert_eq!(table.find(key), None);
+            assert_eq!(table.buckets, before.buckets);
+            assert_eq!(table.free, before.free);
+            assert_eq!(table.body_pair_head, before.body_pair_head);
+            assert_eq!(table.shape_pair_head, before.shape_pair_head);
+        }
+        assert_eq!(table.insert_or_touch(old, 0, 2), Ok(slot));
+        let mut keys = Vec::new();
+        table.visit_body_pairs(0, |key| keys.push(key));
+        assert_eq!(keys, [old, live]);
+    }
     #[test]
     fn only_moved_shape_neighbors_are_pruned() {
         let mut t = PersistentPairTable::new();

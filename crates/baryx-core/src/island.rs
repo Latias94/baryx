@@ -4,8 +4,10 @@
 //! the entire island topology in-place with zero steady-state allocations.
 
 use alloc::vec::Vec;
+use baryx_foundation::error::PhysicsError;
 
 use crate::solver_sets::NULL_INDEX;
+use crate::{check_dense_len, dense_len, reserve_to};
 
 /// Persistent island metadata record.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
@@ -47,10 +49,21 @@ impl IslandTracker {
         Self::default()
     }
 
-    /// Resets scratch arrays for `body_capacity` slots without heap allocation once warmed.
+    /// Resets scratch arrays without allocating once warmed. Unsupported capacities are ignored.
     pub fn begin_frame(&mut self, body_capacity: usize) {
+        let _ = self.try_begin_frame(body_capacity);
+    }
+
+    /// Starts a frame, preserving the previous frame if the requested capacity is unavailable.
+    pub fn try_begin_frame(&mut self, body_capacity: usize) -> Result<(), PhysicsError> {
+        check_dense_len(body_capacity)?;
+        reserve_to(&mut self.parent, body_capacity)?;
+        reserve_to(&mut self.is_dynamic, body_capacity)?;
+        reserve_to(&mut self.body_island_root, body_capacity)?;
+        reserve_to(&mut self.root_can_sleep, body_capacity)?;
+        reserve_to(&mut self.root_has_awake, body_capacity)?;
+        reserve_to(&mut self.root_counts, body_capacity)?;
         self.parent.clear();
-        self.parent.reserve(body_capacity);
         for i in 0..body_capacity {
             self.parent.push(i as u32);
         }
@@ -65,15 +78,30 @@ impl IslandTracker {
         self.root_counts.clear();
         self.root_counts.resize(body_capacity, 0);
         self.islands.clear();
+        Ok(())
     }
 
-    /// Marks `body_slot` as a live dynamic body participating in island connectivity.
+    /// Marks an in-frame slot as a live dynamic body. Out-of-frame slots are ignored.
     #[inline(always)]
     pub fn register_dynamic(&mut self, body_slot: u32, awake: bool, can_sleep_now: bool) {
+        let _ = self.try_register_dynamic(body_slot, awake, can_sleep_now);
+    }
+
+    /// Registers a dynamic body or reports a slot outside the current frame.
+    pub fn try_register_dynamic(
+        &mut self,
+        body_slot: u32,
+        awake: bool,
+        can_sleep_now: bool,
+    ) -> Result<(), PhysicsError> {
         let idx = body_slot as usize;
-        self.is_dynamic[idx] = true;
+        *self
+            .is_dynamic
+            .get_mut(idx)
+            .ok_or(PhysicsError::InvalidHandle)? = true;
         self.root_has_awake[idx] = awake;
         self.root_can_sleep[idx] = can_sleep_now;
+        Ok(())
     }
 
     /// Deterministically unions two live dynamic bodies, always choosing the smaller slot index
@@ -150,13 +178,16 @@ impl IslandTracker {
     /// Returns the canonical island root (`NULL_INDEX` for non-dynamic bodies).
     #[inline(always)]
     pub fn island_root(&self, body_slot: u32) -> u32 {
-        self.body_island_root[body_slot as usize]
+        self.body_island_root
+            .get(body_slot as usize)
+            .copied()
+            .unwrap_or(NULL_INDEX)
     }
 
     /// Returns `true` if `body_slot`'s island is awake after [`Self::finalize`].
     #[inline(always)]
     pub fn is_island_awake(&self, body_slot: u32) -> bool {
-        let root = self.body_island_root[body_slot as usize];
+        let root = self.island_root(body_slot);
         root != NULL_INDEX && self.root_has_awake[root as usize]
     }
 
@@ -189,6 +220,66 @@ impl IslandTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_island_inputs_preserve_frame_and_free_list() {
+        let mut tracker = IslandTracker::new();
+        tracker.try_begin_frame(1).unwrap();
+        tracker.try_register_dynamic(0, true, false).unwrap();
+        assert_eq!(
+            tracker.try_register_dynamic(1, true, true),
+            Err(PhysicsError::InvalidHandle)
+        );
+        assert_eq!(
+            tracker.try_begin_frame(usize::MAX),
+            Err(PhysicsError::CapacityExceeded)
+        );
+        tracker.finalize(true);
+        assert!(tracker.is_island_awake(0));
+        let mut graph = PersistentIslandGraph::new();
+        graph.add_body(0, true);
+        graph.remove_body(0);
+        assert_eq!(
+            graph.try_add_body(0x2000_0000, true),
+            Err(PhysicsError::CapacityExceeded)
+        );
+        assert_eq!(graph.add_body(u32::MAX - 1, true), NULL_INDEX);
+        assert_eq!(graph.body_island.len(), 1);
+        assert_eq!(graph.free_head, Some(0));
+        assert_eq!(graph.try_add_body(1, true), Ok(0));
+    }
+
+    #[test]
+    fn tracker_ignores_unregistered_slots_outside_frame() {
+        let mut tracker = IslandTracker::new();
+        tracker.begin_frame(1);
+        tracker.register_dynamic(0, true, false);
+        for slot in [1, NULL_INDEX] {
+            tracker.register_dynamic(slot, true, false);
+            assert_eq!(tracker.island_root(slot), NULL_INDEX);
+            assert!(!tracker.is_island_awake(slot));
+        }
+        tracker.finalize(true);
+        assert!(tracker.is_island_awake(0));
+        assert_eq!(tracker.islands().len(), 1);
+    }
+
+    #[test]
+    fn split_retires_deleted_canonical_body_before_reuse() {
+        let mut g = PersistentIslandGraph::new();
+        g.add_body(0, true);
+        g.add_body(1, true);
+        assert_eq!(g.link_bodies(0, 1), Some(0));
+        g.set_state(0, false, 1.0, 2, 3);
+        assert!(g.remove_body(0));
+        assert_eq!(g.split_one_island([]), Some(0));
+        assert_eq!(g.body_count(0), 0);
+        assert_eq!(g.state(0), None);
+        g.visit_bodies(0, |_| panic!("retired island still has members"));
+        assert_eq!(g.state(1), Some((false, 1.0, 2, 3)));
+        assert_eq!(g.add_body(2, true), 0);
+        assert_eq!(g.state(0), Some((true, 0.0, 0, 0)));
+    }
 
     #[test]
     fn island_sleep_and_wake_propagation_is_atomic_and_order_independent() {
@@ -256,19 +347,53 @@ impl PersistentIslandGraph {
         Self::default()
     }
     /// Adds a singleton and returns its stable island ID. Repeated registration is idempotent.
+    /// Returns `NULL_INDEX` if the slot is invalid or exceeds capacity.
     pub fn add_body(&mut self, body: u32, awake: bool) -> u32 {
+        self.try_add_body(body, awake).unwrap_or(NULL_INDEX)
+    }
+    /// Adds a singleton if both the body slot and union node fit the dense domain.
+    pub fn try_add_body(&mut self, body: u32, awake: bool) -> Result<u32, PhysicsError> {
         if body == NULL_INDEX {
-            return NULL_INDEX;
+            return Err(PhysicsError::InvalidHandle);
+        }
+        if let Some(id) = self.island_of(body) {
+            return Ok(id);
+        }
+        let len = dense_len(body)?;
+        if self.free_head.is_none() {
+            let nodes = self.parent.len() + 1;
+            check_dense_len(nodes)?;
+            for slots in [
+                &mut self.dirty_prev,
+                &mut self.dirty_next,
+                &mut self.retired_head,
+                &mut self.retired_tail,
+                &mut self.next_free,
+                &mut self.parent,
+                &mut self.weight,
+                &mut self.canonical,
+                &mut self.island_head,
+                &mut self.island_tail,
+                &mut self.island_body_count,
+                &mut self.island_constraint_remove_count,
+                &mut self.island_extra_substeps,
+                &mut self.island_extra_iterations,
+            ] {
+                reserve_to(slots, nodes)?;
+            }
+            reserve_to(&mut self.island_awake, nodes)?;
+            reserve_to(&mut self.island_sleep_time, nodes)?;
         }
         let b = body as usize;
         if b >= self.body_island.len() {
-            self.body_island.resize(b + 1, NULL_INDEX);
-            self.body_prev.resize(b + 1, NULL_INDEX);
-            self.body_next.resize(b + 1, NULL_INDEX);
-            self.splitting.resize(b + 1, false);
-        }
-        if let Some(id) = self.island_of(body) {
-            return id;
+            reserve_to(&mut self.body_island, len)?;
+            reserve_to(&mut self.body_prev, len)?;
+            reserve_to(&mut self.body_next, len)?;
+            reserve_to(&mut self.splitting, len)?;
+            self.body_island.resize(len, NULL_INDEX);
+            self.body_prev.resize(len, NULL_INDEX);
+            self.body_next.resize(len, NULL_INDEX);
+            self.splitting.resize(len, false);
         }
         let id = if let Some(id) = self.free_head {
             let next = self.next_free[id as usize];
@@ -296,7 +421,7 @@ impl PersistentIslandGraph {
         };
         self.body_island[b] = id;
         self.singleton(body, awake, 0.0, 0, 0);
-        id
+        Ok(id)
     }
     fn singleton(&mut self, body: u32, awake: bool, sleep: f32, steps: u32, iterations: u32) {
         let b = body as usize;
@@ -467,19 +592,28 @@ impl PersistentIslandGraph {
             if self.island_constraint_remove_count[i] != 0 {
                 self.dequeue(i);
             }
-            self.island_constraint_remove_count[i] = 0;
-            self.release_retired(i);
+            self.clear_component(i);
         } else {
             self.mark_edge_removed(id);
         }
         true
     }
 
-    fn release_retired(&mut self, i: usize) {
+    // The canonical node may itself be retired and never become a singleton again.
+    fn clear_component(&mut self, i: usize) {
+        self.island_body_count[i] = 0;
+        self.island_head[i] = NULL_INDEX;
+        self.island_tail[i] = NULL_INDEX;
+        self.island_awake[i] = false;
+        self.island_sleep_time[i] = 0.0;
+        self.island_extra_substeps[i] = 0;
+        self.island_extra_iterations[i] = 0;
+        self.island_constraint_remove_count[i] = 0;
         if self.retired_head[i] != NULL_INDEX {
             self.next_free[self.retired_tail[i] as usize] = self.free_head.unwrap_or(NULL_INDEX);
             self.free_head = Some(self.retired_head[i]);
             self.retired_head[i] = NULL_INDEX;
+            self.retired_tail[i] = NULL_INDEX;
         }
     }
     fn enqueue(&mut self, i: usize) {
@@ -530,10 +664,9 @@ impl PersistentIslandGraph {
         self.dequeue(id as usize);
         let (awake, time, steps, iters) = self.state(id)?;
         let i = id as usize;
-        self.island_constraint_remove_count[i] = 0;
-        self.release_retired(i);
-        self.members.clear();
         let mut body = self.island_head[i];
+        self.clear_component(i);
+        self.members.clear();
         while body != NULL_INDEX {
             let next = self.body_next[body as usize];
             self.members.push(body);

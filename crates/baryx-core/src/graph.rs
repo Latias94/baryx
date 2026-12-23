@@ -9,10 +9,16 @@
 //!
 //! Because assignment depends solely on canonical constraint ordering and per-body bitmasks, color
 //! assignments are strictly independent of SIMD width (`W4`/`W8`) and worker thread count (`1..=16`).
+//!
+//! Out-of-domain owners leave the graph unchanged. The legacy rigid APIs return the overflow
+//! index in this case without inserting a constraint. Use the `try_*` APIs to distinguish a
+//! capacity error from a successful insertion into the overflow bucket.
 
 use alloc::vec::Vec;
+use baryx_foundation::error::PhysicsError;
 
 use crate::disjoint::{DYNAMIC_COLOR_COUNT, GRAPH_COLOR_COUNT, OVERFLOW_COLOR_INDEX};
+use crate::{check_dense_len, dense_len, reserve_to};
 
 /// Bitmask covering dynamic–dynamic parallel colors `0..24`.
 const DYNAMIC_COLOR_MASK: u32 = (1u32 << DYNAMIC_COLOR_COUNT) - 1;
@@ -155,9 +161,17 @@ impl ConstraintGraph {
     /// when capacity is already sufficient.
     #[inline]
     pub fn ensure_body_capacity(&mut self, body_capacity: usize) {
+        let _ = self.try_ensure_body_capacity(body_capacity);
+    }
+
+    /// Extends the mask array or reports an unsupported dense capacity.
+    pub fn try_ensure_body_capacity(&mut self, body_capacity: usize) -> Result<(), PhysicsError> {
+        check_dense_len(body_capacity)?;
         if self.body_color_masks.len() < body_capacity {
+            reserve_to(&mut self.body_color_masks, body_capacity)?;
             self.body_color_masks.resize(body_capacity, 0);
         }
+        Ok(())
     }
 
     /// Reset a dense graph after migration, keeping capacity without clearing
@@ -191,50 +205,68 @@ impl ConstraintGraph {
     }
     /// Reserves a rigid-only color without constructing a temporary owner list.
     pub fn reserve_color(&mut self, bodies: &[u32]) -> usize {
+        self.try_reserve_color(bodies)
+            .unwrap_or(OVERFLOW_COLOR_INDEX)
+    }
+    /// Reserves a color or rejects out-of-domain rigid owners without changing the graph.
+    pub fn try_reserve_color(&mut self, bodies: &[u32]) -> Result<usize, PhysicsError> {
         if let &[a, b] = bodies
             && a != b
-            && a != u32::MAX
-            && b != u32::MAX
         {
+            self.try_ensure_body_capacity(dense_len(a.max(b))?)?;
             let (a, b) = (a as usize, b as usize);
-            self.ensure_body_capacity(a.max(b) + 1);
             let masks = &mut self.body_color_masks;
             let free = !(masks[a] | masks[b]) & DYNAMIC_COLOR_MASK;
             if free == 0 {
-                return OVERFLOW_COLOR_INDEX;
+                return Ok(OVERFLOW_COLOR_INDEX);
             }
             let bit = free.isolate_lowest_one();
             masks[a] |= bit;
             masks[b] |= bit;
-            return bit.trailing_zeros() as usize;
+            return Ok(bit.trailing_zeros() as usize);
         }
         self.reserve(bodies.iter().copied().map(SolverOwner::Rigid))
     }
     /// Reserves a conflict-free color across both independent owner namespaces.
     pub fn reserve_color_owners(&mut self, owners: &[SolverOwner]) -> usize {
+        self.try_reserve_color_owners(owners)
+            .unwrap_or(OVERFLOW_COLOR_INDEX)
+    }
+    /// Checks both owner namespaces before growing either mask array.
+    pub fn try_reserve_color_owners(
+        &mut self,
+        owners: &[SolverOwner],
+    ) -> Result<usize, PhysicsError> {
         self.reserve(owners.iter().copied())
     }
-    fn reserve(&mut self, owners: impl ExactSizeIterator<Item = SolverOwner> + Clone) -> usize {
+    fn reserve(
+        &mut self,
+        owners: impl ExactSizeIterator<Item = SolverOwner> + Clone,
+    ) -> Result<usize, PhysicsError> {
         if owners.len() == 0 {
-            return OVERFLOW_COLOR_INDEX;
+            return Ok(OVERFLOW_COLOR_INDEX);
         }
         let mut used = 0;
+        let mut bodies = self.body_color_masks.len();
+        let mut trees = self.articulation_masks.len();
+        let mut duplicate = false;
         for (pos, owner) in owners.clone().enumerate() {
-            if owners.clone().take(pos).any(|prev| prev == owner) {
-                return OVERFLOW_COLOR_INDEX;
-            }
-            let (masks, id) = match owner {
-                SolverOwner::Rigid(i) => (&mut self.body_color_masks, i),
-                SolverOwner::Articulation(i) => (&mut self.articulation_masks, i),
+            duplicate = duplicate || owners.clone().take(pos).any(|prev| prev == owner);
+            let (masks, len, id) = match owner {
+                SolverOwner::Rigid(i) => (&self.body_color_masks, &mut bodies, i),
+                SolverOwner::Articulation(i) => (&self.articulation_masks, &mut trees, i),
             };
-            if id == u32::MAX {
-                return OVERFLOW_COLOR_INDEX;
-            }
-            let i = id as usize;
-            if masks.len() <= i {
-                masks.resize(i + 1, 0);
-            }
-            used |= masks[i];
+            *len = (*len).max(dense_len(id)?);
+            used |= masks.get(id as usize).copied().unwrap_or(0);
+        }
+        if duplicate {
+            return Ok(OVERFLOW_COLOR_INDEX);
+        }
+        if bodies > self.body_color_masks.len() || trees > self.articulation_masks.len() {
+            reserve_to(&mut self.body_color_masks, bodies)?;
+            reserve_to(&mut self.articulation_masks, trees)?;
+            self.body_color_masks.resize(bodies, 0);
+            self.articulation_masks.resize(trees, 0);
         }
         let ground = owners.len() == 1;
         let free = !used
@@ -244,7 +276,7 @@ impl ConstraintGraph {
                 DYNAMIC_COLOR_MASK
             };
         if free == 0 {
-            return OVERFLOW_COLOR_INDEX;
+            return Ok(OVERFLOW_COLOR_INDEX);
         }
         let color = if ground {
             31 - free.leading_zeros()
@@ -258,7 +290,7 @@ impl ConstraintGraph {
             };
             *mask |= 1 << color;
         }
-        color as usize
+        Ok(color as usize)
     }
     // Retain logical bucket 31 for existing 2D callers.
     fn insert(&mut self, color: usize, ground: bool, mut add: impl FnMut(&mut ColorBucket)) {
@@ -273,15 +305,25 @@ impl ConstraintGraph {
     }
     /// Assigns a convex contact to a rigid-only color.
     pub fn add_contact(&mut self, index: u32, bodies: &[u32]) -> usize {
-        let color = self.reserve_color(bodies);
+        self.try_add_contact(index, bodies)
+            .unwrap_or(OVERFLOW_COLOR_INDEX)
+    }
+    /// Adds a contact only if all body indices fit the dense domain.
+    pub fn try_add_contact(&mut self, index: u32, bodies: &[u32]) -> Result<usize, PhysicsError> {
+        let color = self.try_reserve_color(bodies)?;
         self.insert(color, bodies.len() == 1, |b| b.contacts.push(index));
-        color
+        Ok(color)
     }
     /// Assigns a joint to a rigid-only color.
     pub fn add_joint(&mut self, index: u32, bodies: &[u32]) -> usize {
-        let color = self.reserve_color(bodies);
+        self.try_add_joint(index, bodies)
+            .unwrap_or(OVERFLOW_COLOR_INDEX)
+    }
+    /// Adds a joint only if all body indices fit the dense domain.
+    pub fn try_add_joint(&mut self, index: u32, bodies: &[u32]) -> Result<usize, PhysicsError> {
+        let color = self.try_reserve_color(bodies)?;
         self.insert(color, bodies.len() == 1, |b| b.joints.push(index));
-        color
+        Ok(color)
     }
     /// Adds a mesh pair as one lane irrespective of its manifold count.
     pub fn add_mesh_contact(
@@ -290,14 +332,25 @@ impl ConstraintGraph {
         count: u8,
         owners: &[SolverOwner],
     ) -> Option<usize> {
+        self.try_add_mesh_contact(index, count, owners)
+            .ok()
+            .flatten()
+    }
+    /// Rejects unsupported owners and returns Ok(None) for invalid manifold counts.
+    pub fn try_add_mesh_contact(
+        &mut self,
+        index: u32,
+        count: u8,
+        owners: &[SolverOwner],
+    ) -> Result<Option<usize>, PhysicsError> {
         if !(1..=8).contains(&count) {
-            return None;
+            return Ok(None);
         }
-        let color = self.reserve_color_owners(owners);
+        let color = self.try_reserve_color_owners(owners)?;
         self.insert(color, owners.len() == 1, |b| {
             b.mesh_contacts.push((index, count))
         });
-        Some(color)
+        Ok(Some(color))
     }
     /// Groups mesh pairs after coloring while retaining insertion order within each count.
     pub fn sort_mesh_contacts(&mut self) {
@@ -358,6 +411,28 @@ impl ConstraintGraph {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sparse_owner_failure_keeps_masks_and_buckets_unchanged() {
+        let mut graph = ConstraintGraph::new();
+        graph.add_contact(0, &[0, 1]);
+        let before = graph.clone();
+        let huge = 0x2000_0000;
+        let owners = [SolverOwner::Rigid(9), SolverOwner::Articulation(huge)];
+        let error = PhysicsError::CapacityExceeded;
+        assert_eq!(graph.try_ensure_body_capacity(usize::MAX), Err(error));
+        assert_eq!(graph.try_reserve_color(&[0, huge]), Err(error));
+        assert_eq!(graph.try_add_contact(1, &[huge]), Err(error));
+        assert_eq!(graph.try_add_joint(2, &[9, 9, huge]), Err(error));
+        assert_eq!(graph.try_add_mesh_contact(3, 1, &owners), Err(error));
+        assert_eq!(graph.add_contact(4, &[0, huge]), OVERFLOW_COLOR_INDEX);
+        assert_eq!(graph.add_mesh_contact(5, 1, &owners), None);
+        assert_eq!(graph.body_color_masks, before.body_color_masks);
+        assert_eq!(graph.articulation_masks, before.articulation_masks);
+        assert_eq!(graph.colors, before.colors);
+        assert_eq!(graph.dynamic_overflow, before.dynamic_overflow);
+        assert_eq!(graph.static_overflow, before.static_overflow);
+    }
 
     #[test]
     fn dynamic_static_edges_fill_descending_and_dynamic_edges_fill_ascending() {

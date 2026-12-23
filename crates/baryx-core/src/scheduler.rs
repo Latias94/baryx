@@ -43,6 +43,7 @@ pub trait TaskScheduler: Send + Sync {
         side_task: &mut (dyn FnMut() + Send),
         foreground: &mut dyn FnMut(),
     ) {
+        let _fp = DeterministicFpGuard::enter();
         foreground();
         side_task();
     }
@@ -60,6 +61,7 @@ impl TaskScheduler for InlineScheduler {
 
     #[inline(always)]
     fn scope_workers(&self, _kind: TaskKind, count: usize, f: &(dyn Fn(usize) + Send + Sync)) {
+        let _fp = DeterministicFpGuard::enter();
         for worker_index in 0..count {
             f(worker_index);
         }
@@ -94,54 +96,71 @@ impl TaskScheduler for ScopedThreadScheduler {
 
     fn scope_workers(&self, _kind: TaskKind, count: usize, f: &(dyn Fn(usize) + Send + Sync)) {
         let actual = count.min(self.workers);
+        let _fp = DeterministicFpGuard::enter();
         if actual <= 1 {
             for worker_index in 0..count {
                 f(worker_index);
             }
             return;
         }
+        let stripe = |t| {
+            for index in (t..count).step_by(actual) {
+                f(index);
+            }
+        };
         std::thread::scope(|scope| {
-            // Spawn `actual - 1` helper threads and run stripe 0 on the calling thread.
-            for t in 1..actual {
-                scope.spawn(move || {
-                    let _fp = baryx_foundation::fp_guard::DeterministicFpGuard::enter();
-                    let mut worker_index = t;
-                    while worker_index < count {
-                        f(worker_index);
-                        worker_index += actual;
-                    }
-                });
-            }
-            let _fp = baryx_foundation::fp_guard::DeterministicFpGuard::enter();
-            let mut worker_index = 0usize;
-            while worker_index < count {
-                f(worker_index);
-                worker_index += actual;
-            }
+            run_stripes(actual, stripe, |t| {
+                std::thread::Builder::new()
+                    .spawn_scoped(scope, move || {
+                        let _fp = DeterministicFpGuard::enter();
+                        stripe(t);
+                    })
+                    .is_ok()
+            });
         });
     }
 
     fn join_overlapped(
         &self,
-        _side_kind: TaskKind,
+        side_kind: TaskKind,
         side_task: &mut (dyn FnMut() + Send),
         foreground: &mut dyn FnMut(),
     ) {
-        if self.workers <= 1 {
-            foreground();
-            side_task();
-            return;
+        if self.workers == 1 {
+            return InlineScheduler.join_overlapped(side_kind, side_task, foreground);
         }
-        std::thread::scope(|scope| {
-            scope.spawn(side_task);
+        let _fp = DeterministicFpGuard::enter();
+        let spawned = std::thread::scope(|scope| {
+            let spawned = std::thread::Builder::new()
+                .spawn_scoped(scope, || {
+                    let _fp = DeterministicFpGuard::enter();
+                    side_task();
+                })
+                .is_ok();
             foreground();
+            spawned
         });
+        if !spawned {
+            side_task();
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+fn run_stripes(actual: usize, run: impl Fn(usize), mut spawn: impl FnMut(usize) -> bool) {
+    let mut first_inline = 1;
+    while first_inline < actual && spawn(first_inline) {
+        first_inline += 1;
+    }
+    run(0);
+    for stripe in first_inline..actual {
+        run(stripe);
     }
 }
 
 use alloc::vec::Vec;
 use baryx_foundation::fp_guard::DeterministicFpGuard;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// Persistent native gang. Nested and concurrent calls can always drain inline.
 #[cfg(feature = "std")]
@@ -188,9 +207,13 @@ impl StageSync {
     }
 }
 /// A single-use claim bound to one generation by the session borrow. It may migrate before run.
+/// Dropping a claim or unwinding its callback aborts the generation. Already running callbacks
+/// may finish, but outstanding claims skip their callbacks once they observe the abort.
 #[must_use = "Execute each claim exactly once to release the next stage"]
 pub struct StepWork<'a> {
     sync: &'a StageSync,
+    aborted: &'a AtomicBool,
+    completed: bool,
     kind: TaskKind,
     stage: usize,
     index: usize,
@@ -210,13 +233,24 @@ impl StepWork<'_> {
         self.index
     }
     /// Enters deterministic FP mode on the executing thread and publishes completion on return.
-    pub fn execute(self, run: impl FnOnce(TaskKind, usize, usize)) {
+    pub fn execute(mut self, run: impl FnOnce(TaskKind, usize, usize)) {
+        if self.aborted.load(Ordering::Acquire) {
+            return;
+        }
         self.sync.started.fetch_add(1, Ordering::Release);
         {
             let _fp = DeterministicFpGuard::enter();
             run(self.kind, self.stage, self.index);
         }
         self.sync.completed.fetch_add(1, Ordering::Release);
+        self.completed = true;
+    }
+}
+impl Drop for StepWork<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.aborted.store(true, Ordering::Release);
+        }
     }
 }
 /// A nonblocking attempt to advance the current step.
@@ -226,6 +260,8 @@ pub enum StepPoll<'a> {
     Work(StepWork<'a>),
     /// All currently available work is in flight. Yield to the executor.
     Pending,
+    /// A claim was abandoned or unwound. Begin a new generation to resume.
+    Aborted,
     /// All stages have completed.
     Complete,
 }
@@ -235,6 +271,7 @@ pub struct StepSession {
     generation: u64,
     stages: Vec<(StepStage, StageSync)>,
     current: AtomicUsize,
+    aborted: AtomicBool,
 }
 impl StepSession {
     /// Creates a fresh session.
@@ -250,6 +287,7 @@ impl StepSession {
         self.stages
             .extend(plan.iter().map(|&stage| (stage, StageSync::default())));
         *self.current.get_mut() = 0;
+        *self.aborted.get_mut() = false;
     }
     /// Returns counters for an existing stage.
     pub fn stage_sync(&self, index: usize) -> Option<&StageSync> {
@@ -258,6 +296,9 @@ impl StepSession {
     /// Tries to claim one unit, skipping completed or empty stages with acquire ordering.
     pub fn poll_work(&self) -> StepPoll<'_> {
         loop {
+            if self.aborted.load(Ordering::Acquire) {
+                return StepPoll::Aborted;
+            }
             let stage = self.current.load(Ordering::Acquire);
             let Some((desc, sync)) = self.stages.get(stage) else {
                 return StepPoll::Complete;
@@ -270,6 +311,8 @@ impl StepSession {
             {
                 return StepPoll::Work(StepWork {
                     sync,
+                    aborted: &self.aborted,
+                    completed: false,
                     stage,
                     kind: desc.kind,
                     index,
@@ -293,7 +336,7 @@ impl StepSession {
             .iter()
             .all(|(desc, s)| s.completed.load(Ordering::Acquire) == desc.units)
     }
-    /// Helps drain a step synchronously. Returns false only if an external claim is outstanding.
+    /// Helps drain a step synchronously. Returns false for outstanding claims or an aborted step.
     pub fn drain(
         &self,
         scheduler: &dyn TaskScheduler,
@@ -339,6 +382,71 @@ mod tests {
         };
         sched.join_overlapped(TaskKind::TreeRebuild, &mut side, &mut fg);
         assert_eq!(order, [1, 2]);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn failed_spawn_runs_remaining_stripes_inline_once() {
+        let calls = [const { AtomicUsize::new(0) }; 5];
+        let run = |i: usize| {
+            calls[i].fetch_add(1, Ordering::Relaxed);
+        };
+        run_stripes(5, run, |i| {
+            assert!(i <= 2);
+            if i == 2 {
+                return false;
+            }
+            run(i);
+            true
+        });
+        assert!(calls.iter().all(|n| n.load(Ordering::Relaxed) == 1));
+        for workers in [1, 2] {
+            let scheduler = ScopedThreadScheduler::new(workers);
+            let (mut side, mut main) = (0, 0);
+            scheduler.join_overlapped(TaskKind::TreeRebuild, &mut || side += 1, &mut || main += 1);
+            assert_eq!((side, main), (1, 1));
+        }
+    }
+
+    #[test]
+    fn dropped_claim_aborts_generation_until_reset() {
+        let plan = [StepStage {
+            kind: TaskKind::SolverGang,
+            units: 3,
+        }; 2];
+        let mut session = StepSession::new(1, &plan);
+        let StepPoll::Work(first) = session.poll_work() else {
+            panic!()
+        };
+        let StepPoll::Work(second) = session.poll_work() else {
+            panic!()
+        };
+        drop(first);
+        second.execute(|_, _, _| panic!("cancelled work ran"));
+        assert!(matches!(session.poll_work(), StepPoll::Aborted));
+        assert!(!session.drain(&InlineScheduler, |_, _, _| panic!()));
+        assert_eq!(session.stage_sync(0).unwrap().progress(), (2, 0, 0));
+        session.begin_step(2, &plan);
+        assert!(session.drain(&InlineScheduler, |_, _, _| {}));
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn callback_unwind_aborts_without_publishing_completion() {
+        let session = StepSession::new(
+            1,
+            &[StepStage {
+                kind: TaskKind::SolverGang,
+                units: 1,
+            }],
+        );
+        let StepPoll::Work(work) = session.poll_work() else {
+            panic!()
+        };
+        assert!(std::panic::catch_unwind(|| work.execute(|_, _, _| panic!())).is_err());
+        assert!(matches!(session.poll_work(), StepPoll::Aborted));
+        assert!(!session.finish());
+        assert_eq!(session.stage_sync(0).unwrap().progress(), (1, 1, 0));
     }
 
     #[cfg(feature = "std")]
@@ -439,6 +547,24 @@ mod tests {
             calls[i].fetch_add(1, Ordering::Relaxed);
         });
         assert!(calls[..4].iter().all(|n| n.load(Ordering::Relaxed) == 1));
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn single_task_unwind_preserves_parallel_dispatch() {
+        let pool = ResidentThreadPool::new(4);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pool.scope_workers(TaskKind::SolverGang, 1, &|_| panic!("single task"));
+        }));
+        assert!(result.is_err());
+        let caller = std::thread::current().id();
+        let helpers = AtomicUsize::new(0);
+        pool.scope_workers(TaskKind::SolverGang, 8, &|_| {
+            if std::thread::current().id() != caller {
+                helpers.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        assert_eq!(helpers.load(Ordering::Relaxed), 6);
     }
 
     #[cfg(feature = "std")]

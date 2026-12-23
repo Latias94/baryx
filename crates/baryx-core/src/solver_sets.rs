@@ -1,6 +1,7 @@
 //! Three-tier `SolverSets`, `BodySlot` metadata, `Softness`, and `SolverConfig` (ADR-0004, ADR-0007).
 
 use alloc::{collections::BinaryHeap, sync::Arc, vec::Vec};
+use baryx_foundation::error::PhysicsError;
 use baryx_foundation::math::{flush_subnormal_f32, max_zero_f32};
 use baryx_foundation::simd::SimdMode;
 use core::cmp::Reverse;
@@ -241,6 +242,16 @@ impl<Sim> DenseBodySet<Sim> {
         self.body_indices.get(i).map(|&body| (body, local))
     }
 }
+/// Shared directory of immutable sleeping slabs, indexed relative to FIRST_SLEEPING_SET.
+pub type SleepingDirectory<L> = Arc<Vec<Option<Arc<L>>>>;
+
+/// Compatibility view for hosts that still detach and replace the directory directly.
+#[derive(Clone, Debug)]
+pub struct SleepingSlots<L> {
+    /// Slots indexed by set index minus FIRST_SLEEPING_SET.
+    pub sleeping_sets: SleepingDirectory<L>,
+}
+
 /// Fixed dense sets and an independently shareable Tier-0 directory of frozen islands.
 #[derive(Clone, Debug)]
 pub struct SolverSets<Sim, State, SleepSlab> {
@@ -250,9 +261,23 @@ pub struct SolverSets<Sim, State, SleepSlab> {
     pub disabled_set: DenseBodySet<Sim>,
     /// Active dynamic and kinematic bodies.
     pub awake_set: AwakeBodySet<Sim, State>,
-    /// Slots indexed by set index minus FIRST_SLEEPING_SET.
-    pub sleeping_sets: Arc<Vec<Option<Arc<SleepSlab>>>>,
-    vacant: Arc<BinaryHeap<Reverse<u32>>>,
+    directory: SleepingSlots<SleepSlab>,
+    vacant: BinaryHeap<Reverse<u32>>,
+    vacancies_valid: bool,
+}
+
+// Preserve existing field access while detecting even in-place edits via Arc::get_mut.
+impl<S, T, L> core::ops::Deref for SolverSets<S, T, L> {
+    type Target = SleepingSlots<L>;
+    fn deref(&self) -> &Self::Target {
+        &self.directory
+    }
+}
+impl<S, T, L> core::ops::DerefMut for SolverSets<S, T, L> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.vacancies_valid = false;
+        &mut self.directory
+    }
 }
 impl<S, T, L> Default for SolverSets<S, T, L> {
     fn default() -> Self {
@@ -260,27 +285,91 @@ impl<S, T, L> Default for SolverSets<S, T, L> {
             static_set: Default::default(),
             disabled_set: Default::default(),
             awake_set: Default::default(),
-            sleeping_sets: Arc::default(),
-            vacant: Arc::default(),
+            directory: SleepingSlots {
+                sleeping_sets: Arc::default(),
+            },
+            vacant: BinaryHeap::new(),
+            vacancies_valid: true,
         }
     }
 }
 impl<S, T, L> SolverSets<S, T, L> {
-    /// Shares both the immutable slabs and deterministic free index with a rollback snapshot.
+    /// Shares the directory in O(1). The destination keeps its own reusable vacancy buffer.
     pub fn copy_sleeping_into(&self, dst: &mut Self) {
-        dst.sleeping_sets.clone_from(&self.sleeping_sets);
-        dst.vacant.clone_from(&self.vacant);
+        if !Arc::ptr_eq(&self.sleeping_sets, &dst.sleeping_sets) {
+            dst.replace_sleeping_directory(self.sleeping_sets.clone());
+        }
     }
-    /// Freezes an island into the lowest vacant set slot. Appends never scan sleeping islands.
-    pub fn alloc_sleeping_set(&mut self, slab: impl Into<Arc<L>>) -> u32 {
-        let slots = Arc::make_mut(&mut self.sleeping_sets);
-        if !self.vacant.is_empty() {
-            while let Some(Reverse(index)) = Arc::make_mut(&mut self.vacant).pop() {
-                if let Some(entry @ None) = slots.get_mut(index as usize) {
-                    *entry = Some(slab.into());
-                    return FIRST_SLEEPING_SET + index;
+
+    /// Installs a captured directory, returning the old root for possible reuse.
+    pub fn replace_sleeping_directory(
+        &mut self,
+        root: SleepingDirectory<L>,
+    ) -> SleepingDirectory<L> {
+        self.vacancies_valid = false;
+        core::mem::replace(&mut self.directory.sleeping_sets, root)
+    }
+
+    /// Copies a snapshot and recycles uniquely owned storage from the displaced directory.
+    pub fn copy_sleeping_into_pooled(
+        &self,
+        dst: &mut Self,
+        roots: &mut Vec<SleepingDirectory<L>>,
+        slabs: &mut Vec<Arc<L>>,
+    ) {
+        if Arc::ptr_eq(&self.sleeping_sets, &dst.sleeping_sets) {
+            return;
+        }
+        let mut old = dst.replace_sleeping_directory(self.sleeping_sets.clone());
+        if let Some(slots) = Arc::get_mut(&mut old) {
+            for mut slab in slots.drain(..).flatten() {
+                if Arc::get_mut(&mut slab).is_some() {
+                    slabs.push(slab);
                 }
             }
+            roots.push(old);
+        }
+    }
+
+    /// Detaches a shared directory into a pooled root before a batch of takes or allocations.
+    pub fn prepare_sleeping_write(&mut self, roots: &mut Vec<SleepingDirectory<L>>) {
+        let root = &mut self.directory.sleeping_sets;
+        if Arc::get_mut(root).is_none() {
+            let mut spare = roots.pop().unwrap_or_default();
+            Arc::make_mut(&mut spare).clone_from(root.as_ref());
+            *root = spare;
+        }
+    }
+
+    /// Prewarms the derived vacancy heap for a directory of up to `slots` entries.
+    pub fn try_reserve_sleeping_vacancies(&mut self, slots: usize) -> Result<(), PhysicsError> {
+        crate::check_dense_len(slots)?;
+        self.vacant
+            .try_reserve(slots.saturating_sub(self.vacant.len()))
+            .map_err(|_| PhysicsError::CapacityExceeded)
+    }
+
+    fn refresh_vacancies(&mut self) {
+        if self.vacancies_valid {
+            return;
+        }
+        self.vacant.clear();
+        self.vacant.extend(
+            self.directory
+                .sleeping_sets
+                .iter()
+                .enumerate()
+                .filter_map(|(i, slot)| slot.is_none().then_some(Reverse(i as u32))),
+        );
+        self.vacancies_valid = true;
+    }
+    /// Freezes an island into the lowest vacant slot. Only external edits require a rescan.
+    pub fn alloc_sleeping_set(&mut self, slab: impl Into<Arc<L>>) -> u32 {
+        self.refresh_vacancies();
+        let slots = Arc::make_mut(&mut self.directory.sleeping_sets);
+        if let Some(Reverse(index)) = self.vacant.pop() {
+            slots[index as usize] = Some(slab.into());
+            return FIRST_SLEEPING_SET + index;
         }
         if slots.len() >= (NULL_INDEX - FIRST_SLEEPING_SET) as usize {
             return NULL_INDEX;
@@ -293,8 +382,9 @@ impl<S, T, L> SolverSets<S, T, L> {
     pub fn take_sleeping_set(&mut self, set: u32) -> Option<Arc<L>> {
         let i = set.checked_sub(FIRST_SLEEPING_SET)? as usize;
         self.sleeping_sets.get(i)?.as_ref()?;
-        Arc::make_mut(&mut self.vacant).push(Reverse(i as u32));
-        Arc::make_mut(&mut self.sleeping_sets)[i].take()
+        self.refresh_vacancies();
+        self.vacant.push(Reverse(i as u32));
+        Arc::make_mut(&mut self.directory.sleeping_sets)[i].take()
     }
 }
 
@@ -347,9 +437,20 @@ impl Softness {
             return Self::RIGID;
         }
         let a2 = (h * omega) * a1;
+        let bias_rate = flush_subnormal_f32(omega / a1);
+        if !bias_rate.is_finite() {
+            return Self::RIGID;
+        }
+        if !a2.is_finite() {
+            // Positive overflow: take the limit without evaluating infinity times zero.
+            return Self {
+                bias_rate,
+                ..Self::RIGID
+            };
+        }
         let a3 = 1.0 / (1.0 + a2);
         Self {
-            bias_rate: flush_subnormal_f32(omega / a1),
+            bias_rate,
             mass_scale: flush_subnormal_f32(a2 * a3),
             impulse_scale: flush_subnormal_f32(a3),
         }
@@ -427,8 +528,62 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sleeping_directory_replacement_recycles_only_exclusive_storage() {
+        let mut sets = SolverSets::<(), (), u32>::default();
+        sets.try_reserve_sleeping_vacancies(4).unwrap();
+        let first = FIRST_SLEEPING_SET;
+        for i in 0..4 {
+            assert_eq!(sets.alloc_sleeping_set(i), first + i);
+        }
+        sets.take_sleeping_set(first + 3);
+        Arc::get_mut(&mut sets.sleeping_sets).unwrap()[1] = None;
+        assert_eq!(sets.alloc_sleeping_set(9), first + 1);
+        let mut snap = SolverSets::default();
+        let (mut roots, mut slabs) = (Vec::new(), Vec::new());
+        let spare = Arc::as_ptr(&snap.sleeping_sets);
+        sets.copy_sleeping_into_pooled(&mut snap, &mut roots, &mut slabs);
+        sets.prepare_sleeping_write(&mut roots);
+        assert_eq!(Arc::as_ptr(&sets.sleeping_sets), spare);
+        assert_eq!(sets.alloc_sleeping_set(10), first + 3);
+        assert!(snap.sleeping_sets[3].is_none());
+        snap.copy_sleeping_into_pooled(&mut sets, &mut roots, &mut slabs);
+        assert_eq!(slabs, [Arc::new(10)]);
+        assert!(roots[0].is_empty());
+        assert_eq!(sets.alloc_sleeping_set(11), first + 3);
+        sets.replace_sleeping_directory(Arc::new(alloc::vec![None, Some(Arc::new(2)), None]));
+        assert_eq!(sets.alloc_sleeping_set(12), first);
+        assert_eq!(sets.alloc_sleeping_set(13), first + 2);
+        assert_eq!(sets.sleeping_sets[1].as_deref(), Some(&2));
+    }
+
+    #[test]
+    fn softness_overflow_uses_finite_limit() {
+        let s = Softness::from_hertz_zeta_with_cap(60.0, 1.2e38, 1.0 / 240.0, 0.25);
+        assert!(s.bias_rate.is_finite());
+        assert_eq!(s.mass_scale, 1.0);
+        assert_eq!(s.impulse_scale, 0.0);
+        // A large cap can overflow a2 while the bias remains nonzero.
+        let s = Softness::from_hertz_zeta_with_cap(1.0e19, 0., 1., 1.0e19);
+        assert_eq!(
+            s,
+            Softness {
+                bias_rate: 1.,
+                ..Softness::RIGID
+            }
+        );
+    }
+
+    #[test]
     fn softness_preserves_partition_of_unity_and_caps_frequency() {
         let s = Softness::from_hertz_zeta(30.0, 10.0, 1.0 / 240.0);
+        let h = 1.0_f32 / 240.0;
+        let omega = core::f32::consts::TAU * (0.125 / h);
+        let a1 = 20.0 + h * omega;
+        let a2 = (h * omega) * a1;
+        let a3 = 1.0 / (1.0 + a2);
+        assert_eq!(s.bias_rate.to_bits(), (omega / a1).to_bits());
+        assert_eq!(s.mass_scale.to_bits(), (a2 * a3).to_bits());
+        assert_eq!(s.impulse_scale.to_bits(), a3.to_bits());
         assert!(((s.mass_scale + s.impulse_scale) - 1.0).abs() < 1.0e-6);
         assert!(s.bias_rate > 0.0);
 
