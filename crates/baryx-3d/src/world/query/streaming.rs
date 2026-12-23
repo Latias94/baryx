@@ -71,17 +71,29 @@ impl Operation {
     }
 }
 impl Chunks {
-    pub(in crate::world) fn hash_stream(&self, h: &mut CanonicalHasher) -> Res {
+    pub(in crate::world) fn hash_stream(
+        &self,
+        h: &mut CanonicalHasher,
+        queue: &[Operation],
+        watermark: Option<(u64, u64, u64)>,
+    ) -> Res {
+        h.push_u32(watermark.is_some() as u32);
+        if let Some((t, k, r)) = watermark {
+            h.push_u64(t);
+            h.push_u64(k);
+            h.push_u64(r);
+        }
         h.push_u64(self.entries.len() as u64);
         for c in &self.entries {
             h.push_u32(c.stream.is_some() as u32);
-            if let Some((key, revision, _)) = &c.stream {
+            if let Some((key, revision, blob)) = &c.stream {
                 h.push_u64(*key);
                 h.push_u64(*revision);
+                rollback::hash_shape(h, &blob.shape)?;
             }
         }
-        h.push_u64(self.queue.len() as u64);
-        for op in &self.queue {
+        h.push_u64(queue.len() as u64);
+        for op in queue {
             let (t, k, r) = op.order;
             h.push_u64(t);
             h.push_u64(k);
@@ -123,46 +135,48 @@ impl<P: WorldPos3> World3dCore<P> {
         order: (u64, u64, u64),
         blob: Option<Arc<StaticChunkBlob3d>>,
     ) -> Res {
-        check(order.0 >= self.s.tick)?;
-        let Err(i) = self
-            .s
-            .chunks
-            .queue
-            .binary_search_by_key(&order, |op| op.order)
-        else {
+        check(order.0 >= self.s.tick && self.s.watermark.is_none_or(|last| order > last))?;
+        let Err(i) = self.s.queue.binary_search_by_key(&order, |op| op.order) else {
             return Err(PhysicsError::DuplicateOrderKey);
         };
-        Arc::make_mut(&mut self.s.chunks)
-            .queue
-            .insert(i, Operation { order, blob });
+        self.s.queue.insert(i, Operation { order, blob });
         Ok(())
     }
     /// Commit all due operations as one transaction, retaining the queue on failure.
     pub fn commit_static_chunks(&mut self) -> Res {
-        let n = self
-            .s
-            .chunks
-            .queue
-            .partition_point(|op| op.tick() <= self.s.tick);
+        self.commit_due(false)
+    }
+    pub(in crate::world) fn commit_due(&mut self, journaled: bool) -> Res {
+        let n = self.s.queue.partition_point(|op| op.tick() <= self.s.tick);
         if n == 0 {
             return Ok(());
         }
-        let mut before = Snapshot::default();
-        self.capture_snapshot(&mut before);
-        let pending = self.s.chunks.clone();
-        for op in &pending.queue[..n] {
-            if let Err(e) = self.apply_chunk(op) {
-                self.restore_snapshot(&before)?;
-                return Err(e);
+        let last = self.s.queue[n - 1].order;
+        if self.s.queue[..n]
+            .iter()
+            .any(|op| op.blob.is_some() || self.static_chunk(op.order.1).is_some())
+        {
+            let apply = |w: &mut Self| {
+                for i in 0..n {
+                    let op = w.s.queue[i].clone();
+                    w.apply_chunk(&op)?;
+                }
+                w.refresh_halos()
+            };
+            if journaled {
+                apply(self)?;
+            } else {
+                self.transaction(apply)?;
             }
         }
-        Arc::make_mut(&mut self.s.chunks).queue.drain(..n);
+        self.s.watermark = Some(last);
+        self.s.queue.drain(..n);
         Ok(())
     }
     fn apply_chunk(&mut self, op: &Operation) -> Res {
         let (_, key, rev) = op.order;
         if let Some((old, _)) = self.static_chunk(key) {
-            self.unmount_static_chunk(old)?;
+            self.remove_chunk(old)?;
         }
         let Some(blob) = &op.blob else { return Ok(()) };
         let p = P::from_dvec3(blob.blas.origin);
@@ -188,6 +202,56 @@ impl<P: WorldPos3> World3dCore<P> {
         chunks.rebuild();
         self.broad.chunks_changed = true;
         self.dirty = true;
+        Ok(())
+    }
+}
+
+impl<P: WorldPos3> World3dCore<P> {
+    // The immutable source retains the complete halo. Snapshot instance pages
+    // hold only the neighbors whose triangles are present on this timeline.
+    pub(super) fn refresh_halos(&mut self) -> Res {
+        for i in 0..self.s.chunks.entries.len() {
+            let c = &self.s.chunks.entries[i];
+            let Some((_, _, source)) = &c.stream else {
+                continue;
+            };
+            let Shape3d::TriMesh(mesh) = &source.shape else {
+                continue;
+            };
+            if mesh.ghost_halo().is_empty() {
+                continue;
+            }
+            let id = c.leaves[0].1;
+            let mut active = Vec::new();
+            for &face in mesh.ghost_halo() {
+                let vertices = face.map(|v| c.blas.origin.offset(v));
+                if self.s.chunks.entries.iter().any(|other| {
+                    if other.id == c.id {
+                        return false;
+                    }
+                    let Some((_, _, blob)) = &other.stream else {
+                        return false;
+                    };
+                    let Shape3d::TriMesh(m) = &blob.shape else {
+                        return false;
+                    };
+                    m.indices().iter().any(|tri| {
+                        tri.iter().all(|&k| {
+                            vertices.contains(&other.blas.origin.offset(m.vertices()[k as usize]))
+                        })
+                    })
+                }) {
+                    active.push(face);
+                }
+            }
+            if let Shape3d::TriMesh(current) = &self.s.shape(id)?.data().shape
+                && current.ghost_halo() == active
+            {
+                continue;
+            }
+            let mesh = mesh.with_active_halo(active)?;
+            self.shape_mut(id)?.desc.as_mut().ok_or(BAD)?.shape = Shape3d::TriMesh(Arc::new(mesh));
+        }
         Ok(())
     }
 }

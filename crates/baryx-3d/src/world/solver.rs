@@ -952,6 +952,7 @@ struct Budget {
 }
 #[derive(Default)]
 pub(super) struct Scratch {
+    pub tracks: Tracks,
     graph: ConstraintGraph,
     proof: DisjointVerifier,
     budget: Vec<Budget>,
@@ -1785,6 +1786,7 @@ impl<P: WorldPos3> SimdDispatch for Solve<'_, P> {
     type Output = Res;
     fn call<S: Simd>(self, simd: S) -> Res {
         let Scratch {
+            tracks,
             graph,
             proof,
             budget,
@@ -1793,6 +1795,7 @@ impl<P: WorldPos3> SimdDispatch for Solve<'_, P> {
             w8,
         } = self.scratch;
         let ctx = Context {
+            tracks,
             profile: self.profile,
             s: self.s,
             graph,
@@ -1812,6 +1815,7 @@ impl<P: WorldPos3> SimdDispatch for Solve<'_, P> {
     }
 }
 struct Context<'a, P> {
+    tracks: &'a mut Tracks,
     profile: &'a mut StepProfile3d,
     s: &'a mut State<P>,
     graph: &'a ConstraintGraph,
@@ -1861,7 +1865,34 @@ impl<P: WorldPos3> Context<'_, P> {
         for step in 0..steps {
             let mut run =
                 |states: &mut [BodyState3d], read: &[BodyState3d], pass: Pass, iter: u32| -> Res {
+                    // Scalar blocks execute serially in the matching overflow stage.
+                    let mut dynamic_done = false;
+                    let mut custom = |states: &mut [BodyState3d], ground| {
+                        s.custom.run(
+                            states,
+                            &awake.sims,
+                            s.tick,
+                            step,
+                            iter,
+                            match pass {
+                                Pass::Warm => custom::Stage::Warm,
+                                Pass::Push => custom::Stage::Push,
+                                Pass::Relax => custom::Stage::Relax,
+                                Pass::Finish => custom::Stage::Store,
+                            },
+                            cfg.enable_warm_starting,
+                            ground,
+                        )
+                    };
                     for r in &pack.runs {
+                        if CUSTOM
+                            && !dynamic_done
+                            && r.stage > baryx_core::disjoint::DYNAMIC_COLOR_COUNT
+                        {
+                            custom(states, false)?;
+                            dynamic_done = true;
+                        }
+
                         if pass == Pass::Finish
                             && (r.kind != Kind::Contact
                                 || !pack.contacts.items[r.first..r.end].iter().any(|c| c.bounce))
@@ -1896,6 +1927,12 @@ impl<P: WorldPos3> Context<'_, P> {
                             }
                             Kind::Joint => task.execute(&mut pack.joints.items[r.first..r.end]),
                         }?;
+                    }
+                    if CUSTOM {
+                        if !dynamic_done {
+                            custom(states, false)?;
+                        }
+                        custom(states, true)?;
                     }
                     Ok(())
                 };
@@ -1945,16 +1982,6 @@ impl<P: WorldPos3> Context<'_, P> {
                 v.ang_vel = w.flush_subnormal();
             }
             run(&mut awake.states, read, Pass::Warm, 0)?;
-            if CUSTOM {
-                s.custom.run(
-                    &mut awake.states,
-                    s.tick,
-                    step,
-                    0,
-                    custom::Stage::Warm,
-                    cfg.enable_warm_starting,
-                )?;
-            }
             if step == 0 {
                 sanitize(&mut awake.states);
             }
@@ -1968,16 +1995,6 @@ impl<P: WorldPos3> Context<'_, P> {
             }
             for i in 0..iters {
                 run(&mut awake.states, read, Pass::Push, i)?;
-                if CUSTOM {
-                    s.custom.run(
-                        &mut awake.states,
-                        s.tick,
-                        step,
-                        i,
-                        custom::Stage::Push,
-                        cfg.enable_warm_starting,
-                    )?;
-                }
             }
             for (i, (v, r)) in awake.states.iter_mut().zip(self.budget.iter()).enumerate() {
                 if step >= r.steps {
@@ -2004,30 +2021,16 @@ impl<P: WorldPos3> Context<'_, P> {
                     read[i + 1] = *v;
                 }
             }
-            for i in 0..iters {
-                run(&mut awake.states, read, Pass::Relax, i)?;
-                if CUSTOM {
-                    s.custom.run(
-                        &mut awake.states,
-                        s.tick,
-                        step,
-                        i,
-                        custom::Stage::Relax,
-                        cfg.enable_warm_starting,
-                    )?;
+            for (i, &offset) in self.tracks.offsets.iter().enumerate() {
+                if step < self.budget[i].steps {
+                    let v = awake.states[i];
+                    self.tracks.samples[offset + step as usize] = (v.delta_pos, v.delta_rot);
                 }
             }
-            run(&mut awake.states, read, Pass::Finish, 0)?;
-            if CUSTOM {
-                s.custom.run(
-                    &mut awake.states,
-                    s.tick,
-                    step,
-                    0,
-                    custom::Stage::Store,
-                    cfg.enable_warm_starting,
-                )?;
+            for i in 0..iters {
+                run(&mut awake.states, read, Pass::Relax, i)?;
             }
+            run(&mut awake.states, read, Pass::Finish, 0)?;
         }
         self.profile.mark(5);
         pack.store(s, self.events)?;
@@ -2109,7 +2112,7 @@ impl<P: WorldPos3> World3dCore<P> {
                         .iter()
                         .map(|l| (l.desc.body_a.index, l.desc.body_b.index)),
                 )
-                .chain(s.custom.edges())
+                .chain(s.custom.edges(s))
         };
         self.profile.splits = 0;
         while g.next_split().is_some() {
@@ -2239,6 +2242,12 @@ impl<P: WorldPos3> World3dCore<P> {
             );
         }
         self.solver.budget.clear();
+        let tracks = &mut self.solver.tracks;
+        tracks.offsets.clear();
+        tracks.bullets = false;
+        tracks.samples.clear();
+        tracks.kinematic = false;
+
         for (i, b) in s.sets.awake_set.sims.iter().enumerate() {
             let slot = s.slot(b.id)?;
             let bits = slot.locked_axes().0;
@@ -2267,6 +2276,26 @@ impl<P: WorldPos3> World3dCore<P> {
                 v.ang_vel = b.rotation.rotate(angular_error(b.rotation, q)) * (1. / dt);
             }
         }
+        // Only continuous scenes need per-substep trajectories. The ordinary
+        // rigid solver does no additional work in its body integration loop.
+        for &id in &s.continuous {
+            let slot = s.slot(id)?;
+            let v = s.state(slot);
+            if slot.body_type() == BodyType::Kinematic {
+                tracks.kinematic |= v.lin_vel != Vec3::ZERO || v.ang_vel != Vec3::ZERO;
+            } else {
+                tracks.bullets = true;
+            }
+        }
+        if tracks.kinematic || tracks.bullets {
+            for budget in &self.solver.budget {
+                tracks.offsets.push(tracks.samples.len());
+                tracks.samples.resize(
+                    tracks.samples.len() + budget.steps as usize,
+                    (Vec3::ZERO, Quat::IDENTITY),
+                );
+            }
+        }
         let overflow = graph.dynamic_overflow();
         self.profile.overflow = overflow.contacts.len() + overflow.mesh_contacts.len();
         self.profile.mark(3);
@@ -2282,6 +2311,23 @@ impl<P: WorldPos3> World3dCore<P> {
                 scheduler,
             },
         )
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Tracks {
+    pub bullets: bool,
+    offsets: Vec<usize>,
+    samples: Vec<(Vec3, Quat)>,
+    pub kinematic: bool,
+}
+impl Scratch {
+    pub fn path(&self, i: usize) -> &[(Vec3, Quat)] {
+        if let Some(&start) = self.tracks.offsets.get(i) {
+            &self.tracks.samples[start..start + self.budget[i].steps as usize]
+        } else {
+            &[]
+        }
     }
 }
 

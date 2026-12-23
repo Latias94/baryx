@@ -13,7 +13,9 @@ use baryx_foundation::{
         Bvh4Leaf3d, Bvh4Tree3d, CHILD_INDEX_MASK, CollisionFilter, EMPTY_SLOT, IS_LEAF_BIT, Ray3d,
     },
     error::PhysicsError,
-    math::{Aabb3, DVec3, Transform3, Vec3, flush_subnormal_f32, max_f64, min_f32, min_f64},
+    math::{
+        Aabb3, DVec3, Transform3, Vec3, flush_subnormal_f32, max_f32, max_f64, min_f32, min_f64,
+    },
     simd::SimdMode,
 };
 const BLOCK: u32 = 4;
@@ -225,10 +227,16 @@ impl HeightField3d {
         for x in [b.min.x, b.max.x] {
             for y in [b.min.y, b.max.y] {
                 for z in [b.min.z, b.max.z] {
-                    let v = tf.q.rotate(Vec3::new(x, y, z));
-                    out = out.union(Aabb3::new(v, v));
+                    let v = rotate(tf.q, wide(Vec3::new(x, y, z)));
+                    out = out.union(crate::precision::outward(v, v));
                 }
             }
+        }
+        if tf.q.x != 0. || tf.q.y != 0. || tf.q.z != 0. {
+            let e = out.min.abs().max(out.max.abs());
+            let pad = Vec3::splat(12. * f32::EPSILON * max_f32(e.x, max_f32(e.y, e.z)));
+            out.min -= pad;
+            out.max += pad;
         }
         Aabb3::from_f64_offset(out, wide(tf.p))
     }
@@ -358,6 +366,7 @@ impl TerrainRay {
         // Cancel the opposite area at a vertex so all incident triangles
         // produce exactly the same time for the packed-ID tie break.
         let t = match (u == 0., v == 0., w == 0.) {
+            _ if a[2] == b[2] && b[2] == c[2] => a[2] / d[k],
             (_, true, true) => a[2] / d[k],
             (true, _, true) => b[2] / d[k],
             (true, true, _) => c[2] / d[k],
@@ -420,49 +429,26 @@ pub fn raycast_heightfield_3d(
         return None;
     }
     let max_t = min_f32(ray.max_t, max_t);
-    let inv = tf.q.conjugate();
-    let origin = rotate(inv, wide(ray.origin).sub(wide(tf.p)));
-    let dir = rotate(inv, wide(ray.dir));
-    let mag = [dir.x.abs(), dir.y.abs(), dir.z.abs()];
-    let axis = if mag[0] >= mag[1] && mag[0] >= mag[2] {
-        0
-    } else if mag[1] >= mag[2] {
-        1
-    } else {
-        2
-    };
-    let scale = mag[axis];
-    if max_t < 0. || scale == 0. {
-        return None;
-    }
-    // Accept the rounding interval of the caller's inclusive f32 endpoint.
     let limit = max_t as f64 + (max_t as f64 - max_t.next_down() as f64) * 0.5;
-    let local = TerrainRay {
-        origin,
-        dir,
-        axis,
-        limit,
-    };
-    let traversal = TerrainRay {
-        dir: dir.scale(1. / scale),
-        limit: (limit * scale).next_up(),
-        ..local
-    };
     let mut best: Option<(f64, u32, Vec3)> = None;
-    traversal.visit(&hf.blocks, 0, &mut |id| {
-        hf.visit_block(id, |f| {
-            if let Some(t) = local.triangle(f.vertices)
-                && best.is_none_or(|(old, i, _)| (t, f.id) < (old, i))
-            {
-                best = Some((t, f.id, f.normal));
+    visit_ray(
+        None,
+        Some(hf),
+        tf,
+        wide(ray.origin),
+        ray.dir,
+        limit,
+        |t, n, id| {
+            if best.is_none_or(|(old, i, _)| (t, id) < (old, i)) {
+                best = Some((t, id, n));
             }
-        })
-    });
+        },
+    );
     let (time, id, n) = best?;
-    let n = if wide(n).dot(dir) > 0. { -n } else { n };
+
     Some(ShapeRayHit3d {
         t: min_f32(time as f32, max_t) + 0.,
-        normal: unit_or(tf.q.rotate(n), Vec3::Y),
+        normal: n,
         point: wide(ray.origin).add(wide(ray.dir).scale(time)).narrow(),
         subshape_id: id,
         triangle_index: Some(id),
@@ -503,4 +489,75 @@ pub fn collide_shape_heightfield_3d(
         }
     });
     out.sort_unstable_by_key(|p| p.0);
+}
+
+/// Visit each intersected mesh or grid primitive without narrowing the ray origin or time.
+pub fn visit_surface_ray_3d(
+    shape: &Shape3d,
+    tf: Transform3,
+    origin: DVec3,
+    dir: Vec3,
+    limit: f64,
+    emit: impl FnMut(f64, Vec3, u32),
+) {
+    match shape.baked() {
+        Shape3d::TriMesh(m) => visit_ray(Some(m), None, tf, origin, dir, limit, emit),
+        Shape3d::HeightField(h) => visit_ray(None, Some(h), tf, origin, dir, limit, emit),
+        _ => {}
+    }
+}
+fn visit_ray(
+    mesh: Option<&crate::TriMesh3d>,
+    grid: Option<&HeightField3d>,
+    tf: Transform3,
+    o: DVec3,
+    d: Vec3,
+    limit: f64,
+    mut emit: impl FnMut(f64, Vec3, u32),
+) {
+    if !valid_tf(tf) || !o.is_finite() || !d.is_finite() || !limit.is_finite() || limit < 0. {
+        return;
+    }
+    let inv = tf.q.conjugate();
+    let origin = rotate(inv, o.sub(wide(tf.p)));
+    let dir = rotate(inv, wide(d));
+    let mag = [dir.x.abs(), dir.y.abs(), dir.z.abs()];
+    let axis = if mag[0] >= mag[1] && mag[0] >= mag[2] {
+        0
+    } else if mag[1] >= mag[2] {
+        1
+    } else {
+        2
+    };
+    let scale = mag[axis];
+    if scale == 0. {
+        return;
+    }
+    let local = TerrainRay {
+        origin,
+        dir,
+        axis,
+        limit,
+    };
+    let traversal = TerrainRay {
+        dir: dir.scale(1. / scale),
+        limit: (limit * scale).next_up(),
+        ..local
+    };
+    let mut test = |f: SurfaceTriangle| {
+        if let Some(time) = local.triangle(f.vertices) {
+            let n = if wide(f.normal).dot(dir) > 0. {
+                -f.normal
+            } else {
+                f.normal
+            };
+            emit(time, unit_or(tf.q.rotate(n), Vec3::Y), f.id);
+        }
+    };
+    if let Some(h) = grid {
+        traversal.visit(&h.blocks, 0, &mut |id| h.visit_block(id, &mut test));
+    }
+    if let Some(m) = mesh {
+        traversal.visit(m.bvh(), 0, &mut |id| test(m.face(id as usize)));
+    }
 }

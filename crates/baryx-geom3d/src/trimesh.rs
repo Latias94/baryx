@@ -152,6 +152,13 @@ impl TriMesh3d {
     pub fn original_subshape_id(&self, compacted_tri: u32) -> Option<u32> {
         self.originals.get(compacted_tri as usize).copied()
     }
+    /// Rebuild edge codes for the currently resident subset of a streamed halo.
+    pub fn with_active_halo(&self, ghosts: Vec<[Vec3; 3]>) -> Result<Self, PhysicsError> {
+        let mut mesh =
+            Self::try_new_with_ghost_halo(self.vertices.clone(), self.indices.clone(), ghosts)?;
+        mesh.originals.clone_from(&self.originals);
+        Ok(mesh)
+    }
     /// Non-colliding adjacency supplied at cook time.
     pub fn ghost_halo(&self) -> &[[Vec3; 3]] {
         &self.ghosts

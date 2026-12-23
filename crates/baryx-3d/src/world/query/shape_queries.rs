@@ -131,6 +131,18 @@ impl<P: WorldPos3> World3dCore<P> {
     ) -> Res<Option<WorldShapeCastHit3d<P>>> {
         self.cast_filtered(a, t.into(), d, angular, f.into(), |_| true)
     }
+    /// Reject individual primitives during a rotating sweep.
+    pub fn cast_shape_nonlinear_with_collector(
+        &self,
+        a: &Shape3d,
+        t: impl Into<BodyPose3d<P>>,
+        d: Vec3,
+        angular: Vec3,
+        f: impl Into<QueryFilter3d>,
+        accept: impl FnMut(&WorldShapeCastHit3d<P>) -> bool,
+    ) -> Res<Option<WorldShapeCastHit3d<P>>> {
+        self.cast_filtered(a, t.into(), d, angular, f.into(), accept)
+    }
     fn cast_filtered(
         &self,
         a: &Shape3d,
@@ -148,36 +160,102 @@ impl<P: WorldPos3> World3dCore<P> {
             bounds = Aabb3::new(-r, r);
         }
         let area =
-            t.p.conservative_world_aabb(bounds.union(Aabb3::new(bounds.min + d, bounds.max + d)));
+            t.p.conservative_world_aabb(bounds)
+                .union(Aabb3::from_f64_offset(bounds, t.p.to_dvec3().offset(d)));
         finite(area.min.is_finite() && area.max.is_finite())?;
         let mut best = None;
         let mut result = None;
+        let mut local = [None; 16];
+        let mut spill = Vec::new();
+        let mut len = 0;
+        let origin = t.p.to_dvec3();
         self.visit(area, f.validated()?, true, |sh, b| {
             let desc = sh.data();
-            geom::visit_cast_hits_3d(
+            let target = instance(b, desc);
+            let delta = DVec3::new(
+                target.x - origin.x,
+                target.y - origin.y,
+                target.z - origin.z,
+            );
+            let q = b.rotation * desc.local_transform.q;
+            let tb = Transform3 { p: Vec3::ZERO, q };
+            let other = desc.shape.compute_aabb(tb);
+            if !swept_interval(delta, d, bounds, other) {
+                return;
+            }
+            geom::visit_wide_cast_hits_3d(
                 a,
                 ta,
                 d,
                 angular,
                 &desc.shape,
-                pose(b, t.p, desc),
-                1.,
-                64,
+                delta,
+                q,
                 self.s.config.simd_mode,
                 |mut hit| {
                     hit.target_id = sh.id.raw();
-                    let world = sample(t.p, sh, hit);
-                    if accept(&world)
-                        && best
-                            .as_ref()
-                            .is_none_or(|old| geom::cmp_cast_hit_3d(&hit, old).is_lt())
-                    {
-                        best = Some(hit);
-                        result = Some(world);
+                    if matches!(desc.shape.baked(), Shape3d::Box(_)) {
+                        let n = q.inv_rotate(hit.contact_normal);
+                        let v = n.abs();
+                        let axis = if v.x >= v.y && v.x >= v.z {
+                            Vec3::X
+                        } else if v.y >= v.z {
+                            Vec3::Y
+                        } else {
+                            Vec3::Z
+                        };
+                        hit.surface_normal = q.rotate(if n.dot(axis) < 0. { -axis } else { axis });
                     }
+                    let item = (hit, sample(t.p, sh, hit).material, desc.filter.memberships);
+                    if len < local.len() {
+                        local[len] = Some(item);
+                    } else {
+                        spill.push(item);
+                    }
+                    len += 1;
                 },
             );
         });
+        let radius = match a.baked() {
+            Shape3d::Sphere(s) => s.radius,
+            _ => (bounds.max - bounds.min).length() * 0.5,
+        };
+        let hits = || local.iter().flatten().chain(&spill).copied();
+        for (hit, m, l) in hits() {
+            if hit.contact_normal.dot(hit.surface_normal) < 0.99999
+                && hits().any(|(face, mat, layer)| {
+                    face.contact_normal.dot(face.surface_normal) >= 0.99999
+                        && InternalEdgeRemovingCollector3d::hides(
+                            face,
+                            hit,
+                            radius,
+                            m == mat && l == layer,
+                        )
+                })
+            {
+                continue;
+            }
+            let sh = self.s.by_index((hit.target_id >> 32) as u32);
+            let mut world = sample(t.p, sh, hit);
+            let point = |v: DVec3| {
+                P::from_dvec3(DVec3::new(origin.x + v.x, origin.y + v.y, origin.z + v.z))
+            };
+            if size_of::<P>() == size_of::<DVec3>() {
+                world.witness_query = point(hit.precise_witnesses[0]);
+                world.witness_target = point(hit.precise_witnesses[1]);
+            }
+            if accept(&world)
+                && best.as_ref().is_none_or(|old: &ShapeCastHit3d| {
+                    hit.precise_fraction
+                        .total_cmp(&old.precise_fraction)
+                        .then_with(|| geom::cmp_cast_hit_3d(&hit, old))
+                        .is_lt()
+                })
+            {
+                best = Some(hit);
+                result = Some(world);
+            }
+        }
         Ok(result)
     }
     /// Gather predictive and penetrating manifold points, removing hidden internal edges.
@@ -212,18 +290,19 @@ impl<P: WorldPos3> World3dCore<P> {
         self.visit(area, f.into().validated()?, true, |sh, b| {
             let desc = sh.data();
             let tb = pose(b, t.p, desc);
-            geom::manifold::visit_contact_patches_3d(
+            geom::manifold::visit_oriented_patches_3d(
                 a,
                 ta,
                 &desc.shape,
                 tb,
                 margin,
                 self.s.config.simd_mode,
-                |sub, m, n| {
+                |sub, m, n, back| {
                     for i in 0..m.point_count as usize {
                         if let Some(mut hit) = ShapeCastHit3d::from_manifold(&m, i, ta, tb, sub) {
                             hit.target_id = sh.id.raw();
                             hit.surface_normal = -n;
+                            hit.back_face = back;
                             let mat = sample(t.p, sh, hit).material;
                             let layer = desc.filter.memberships;
                             if hit.contact_normal.dot(-n) < 0.99999 {
@@ -323,4 +402,31 @@ impl<P: WorldPos3> World3dCore<P> {
         );
         Ok(best)
     }
+}
+
+// Minkowski slab interval. Expanding the box in f32 first can lose an
+// inclusive endpoint even when both shapes are close to their local origins.
+fn swept_interval(delta: DVec3, d: Vec3, a: Aabb3, b: Aabb3) -> bool {
+    let (mut enter, mut exit) = (0., 1.);
+    for (o, v, lo, hi, x, y) in [
+        (delta.x, d.x, b.min.x, b.max.x, a.min.x, a.max.x),
+        (delta.y, d.y, b.min.y, b.max.y, a.min.y, a.max.y),
+        (delta.z, d.z, b.min.z, b.max.z, a.min.z, a.max.z),
+    ] {
+        let l = (o + (lo as f64 - y as f64)).next_down();
+        let h = (o + (hi as f64 - x as f64)).next_up();
+        if v == 0. {
+            if l > 0. || h < 0. {
+                return false;
+            }
+        } else {
+            let (start, end) = (l / v as f64, h / v as f64);
+            enter = max_f64(enter, min_f64(start, end).next_down());
+            exit = min_f64(exit, max_f64(start, end).next_up());
+            if enter > exit {
+                return false;
+            }
+        }
+    }
+    true
 }

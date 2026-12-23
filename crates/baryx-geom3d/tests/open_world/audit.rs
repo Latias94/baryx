@@ -332,3 +332,57 @@ fn cyclic_extreme_ghost_normals() {
         v.rotate_left(1);
     }
 }
+
+#[test]
+fn rotated_tall_grid_bounds_enclose_ray() {
+    let hf =
+        HeightField3d::try_new(2, 2, V::new(0.1, 1., 0.1), vec![1000.; 4], None, None).unwrap();
+    let t = T {
+        p: V::ZERO,
+        q: baryx_foundation::math::Quat {
+            x: 0.5,
+            y: 0.5,
+            z: 0.5,
+            w: 0.5,
+        },
+    };
+    let bounds = hf.world_aabb(t);
+    assert!(bounds.max.x >= 0.1 && bounds.max.y >= 0.1);
+    let ray = Ray3d {
+        origin: V::new(0.099999, 0.05, 1001.),
+        dir: -V::Z,
+        max_t: 1.,
+    };
+    let h = raycast_heightfield_3d(&hf, t, ray, 1.).unwrap();
+    assert!(bounds.max.x >= h.point.x);
+}
+#[test]
+fn zero_spin_pivot_keeps_linear_mesh_bounds() {
+    let mesh = Shape3d::TriMesh(
+        TriMesh3d::try_new(vec![V::ZERO, V::Z * 3., V::X * 3.], vec![[0, 1, 2]])
+            .unwrap()
+            .into(),
+    );
+    let hit = cast_shape_about_pivot_3d(
+        &ball(),
+        at(V::new(0.5, 2., 0.5)),
+        -V::Y * 3.,
+        V::ZERO,
+        V::X * 100.,
+        &mesh,
+        T::default(),
+        1.,
+        MODE,
+    )
+    .unwrap();
+    near(hit.fraction, 0.5);
+}
+#[test]
+fn scaled_mass_rejects_unrepresentable_inverse() {
+    let scaled = ScaledShape3d::try_new(cube(), V::splat(0.1)).unwrap();
+    assert!(scaled.try_mass_properties(1e-36).is_err());
+    let shape = Shape3d::Scaled(scaled.into());
+    assert!(shape.try_mass_properties(1e-36).is_err());
+    let m = shape.try_mass_properties(1e-12).unwrap();
+    near(m.inertia.xx * m.inv_inertia.xx, 1.);
+}

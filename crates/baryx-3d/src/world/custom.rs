@@ -9,10 +9,20 @@ pub struct UserConstraintId(u64);
 /// Clone must independently preserve all mutable simulation state. Implement clone_from
 /// with reusable storage for heap-backed state. The body list is immutable after registration.
 /// Dynamic bodies automatically contribute graph owners. Additional rigid dependencies
-/// use body slot indices and are translated to awake indices when coloring. Implementations
+/// must name dynamic members of bodies(). Raw articulation slots are rejected. Implementations
 /// update the accumulated scalar impulse in each row, including limits and softness.
 /// The world scatters only the impulse delta through the supplied Jacobians.
 pub trait UserConstraint3d: UserConstraint + Send + Sync {
+    /// Stable execution order within a dynamic or ground pass. Ties use registration ID.
+    fn block_order(&self) -> u32 {
+        0
+    }
+    /// Opt into sequential solve_row calls instead of solve_rows.
+    fn sequential_rows(&self) -> bool {
+        false
+    }
+    /// Update one accumulated impulse using Jv after previous rows.
+    fn solve_row(&mut self, _row: usize, _velocity: f32, _ctx: &mut ConstraintStageContext<'_>) {}
     /// Number of scalar rows in this ordered block, from one to six.
     fn row_count(&self) -> usize {
         1
@@ -52,6 +62,7 @@ struct Endpoint {
 }
 struct Block {
     id: UserConstraintId,
+    ordinal: u32,
     object: Box<dyn Erased>,
     rows: [ConstraintRow; 6],
     count: usize,
@@ -65,6 +76,7 @@ impl Clone for Block {
     fn clone(&self) -> Self {
         Self {
             id: self.id,
+            ordinal: self.ordinal,
             object: self.object.duplicate(),
             rows: self.rows,
             count: self.count,
@@ -77,6 +89,7 @@ impl Clone for Block {
     }
     fn clone_from(&mut self, b: &Self) {
         self.id = b.id;
+        self.ordinal = b.ordinal;
         self.rows = b.rows;
         self.count = b.count;
         b.object.copy_into(&mut self.object);
@@ -86,7 +99,7 @@ impl Clone for Block {
 pub(super) struct Custom {
     next: u64,
     blocks: Vec<Block>,
-    order: Vec<(usize, usize)>,
+    order: Vec<(bool, u32, u64, usize)>,
 }
 impl Custom {
     pub fn bytes(&self) -> usize {
@@ -107,6 +120,7 @@ impl Custom {
         h.push_u64(self.blocks.len() as u64);
         for b in &self.blocks {
             h.push_u64(b.id.0);
+            h.push_u32(b.ordinal);
             h.push_u64(b.object.bodies().len() as u64);
             for id in b.object.bodies() {
                 h.push_u64(id.raw());
@@ -130,12 +144,25 @@ impl Custom {
         }
         Ok(())
     }
-    pub fn edges(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
-        self.blocks.iter().flat_map(|b| {
-            b.object
-                .bodies()
-                .windows(2)
-                .map(|x| (x[0].index, x[1].index))
+    pub fn edges<'a, P: WorldPos3>(
+        &'a self,
+        s: &'a State<P>,
+    ) -> impl Iterator<Item = (u32, u32)> + 'a {
+        self.blocks.iter().flat_map(move |b| {
+            let ids = b.object.bodies();
+            let enabled = ids
+                .iter()
+                .all(|&id| s.slot(id).is_ok_and(|slot| slot.set_index != SET_DISABLED));
+            let active = ids.iter().copied().filter(move |&id| {
+                enabled
+                    && s.slot(id).is_ok_and(|slot| {
+                        slot.body_type() == BodyType::Dynamic && slot.set_index == SET_AWAKE
+                    })
+            });
+            active
+                .clone()
+                .zip(active.skip(1))
+                .map(|(a, b)| (a.index, b.index))
         })
     }
     pub fn bodies(&self) -> impl Iterator<Item = BodyId> + '_ {
@@ -143,15 +170,33 @@ impl Custom {
             .iter()
             .flat_map(|b| b.object.bodies().iter().copied())
     }
-    pub fn remove_body(&mut self, id: BodyId) {
-        self.blocks.retain_mut(|b| {
-            if b.object.bodies().contains(&id) {
-                b.object.on_removed();
-                false
-            } else {
-                true
+    fn unlink_block(block: &Block, g: &mut PersistentIslandGraph) {
+        for id in block.object.bodies() {
+            if let Some(island) = g.island_of(id.index) {
+                g.mark_edge_removed(island);
             }
-        })
+        }
+    }
+    pub fn participant_changed(&self, id: BodyId, g: &mut PersistentIslandGraph) -> bool {
+        let mut changed = false;
+        for block in &self.blocks {
+            if block.object.bodies().contains(&id) {
+                Self::unlink_block(block, g);
+                changed = true;
+            }
+        }
+        changed
+    }
+    fn retire(&mut self, i: usize, g: &mut PersistentIslandGraph) {
+        Self::unlink_block(&self.blocks[i], g);
+        self.blocks.remove(i).object.on_removed();
+    }
+    pub fn remove_body(&mut self, id: BodyId, g: &mut PersistentIslandGraph) {
+        for i in (0..self.blocks.len()).rev() {
+            if self.blocks[i].object.bodies().contains(&id) {
+                self.retire(i, g);
+            }
+        }
     }
     pub fn is_empty(&self) -> bool {
         self.blocks.is_empty()
@@ -167,23 +212,21 @@ impl Custom {
         for (index, b) in self.blocks.iter_mut().enumerate() {
             b.owners.clear();
             b.ends.clear();
-            b.object.collect_dependencies(&mut b.owners);
-            for owner in &mut b.owners {
-                if let SolverOwner::Rigid(i) = owner {
-                    let slot = s.slots.get(*i as usize).ok_or(BAD)?;
-                    check(slot.set_index == SET_AWAKE)?;
-                    *i = slot.local_index;
-                }
+            if b.object
+                .bodies()
+                .iter()
+                .any(|&id| s.slot(id).is_ok_and(|x| x.set_index == SET_DISABLED))
+            {
+                continue;
             }
+            dependencies(b.object.as_ref(), s, &mut b.owners)?;
+            // Additional dependencies have already been validated as members.
+            b.owners.clear();
             let mut active = false;
             let mut steps = s.config.extra_substeps;
             let mut iters = s.config.extra_solver_iterations;
             for &body in b.object.bodies() {
                 let slot = s.slot(body)?;
-                if slot.set_index == SET_DISABLED {
-                    active = false;
-                    break;
-                }
                 if slot.body_type() == BodyType::Dynamic {
                     check(slot.set_index == SET_AWAKE)?;
                     active = true;
@@ -208,94 +251,213 @@ impl Custom {
             b.steps = s.config.substeps + steps;
             b.iters = iters + 1;
             b.h = dt / b.steps as f32;
-            let color = graph.try_reserve_color_owners(&b.owners)?;
-            self.order.push((color, index));
-            if !s.config.enable_warm_starting {
-                for row in &mut b.rows {
-                    row.impulse = 0.;
-                }
+            graph.try_reserve_color_owners(&b.owners)?;
+            if b.invalid(&s.sets.awake_set.states) {
+                b.clear();
+                continue;
             }
+            self.order
+                .push((b.owners.len() == 1, b.ordinal, b.id.0, index));
+        }
+        self.order.sort_unstable();
+        for &(_, _, _, index) in &self.order {
+            let b = &mut self.blocks[index];
+            if !s.config.enable_warm_starting {
+                b.clear();
+            }
+            let mut candidate = b.rows;
             b.object.prepare_step(&mut ConstraintStageContext {
                 step: s.tick,
                 substep: 0,
                 h: b.h,
-                block_order: index as u32,
+                block_order: b.ordinal,
                 use_bias: false,
-                rows: &mut b.rows[..b.count],
+                rows: &mut candidate[..b.count],
             });
+            validate(&candidate[..b.count])?;
+            b.rows = candidate;
         }
-        self.order.sort_unstable();
         Ok(())
     }
-    pub fn run(
+    #[allow(clippy::too_many_arguments)]
+    pub fn run<P: WorldPos3>(
         &mut self,
         states: &mut [BodyState3d],
+        sims: &[BodySim3d<P>],
         tick: u64,
         step: u32,
         iter: u32,
         phase: Stage,
         warm: bool,
+        ground: bool,
     ) -> Res {
-        for &(_, index) in &self.order {
+        for &(static_pass, _, _, index) in &self.order {
             let b = &mut self.blocks[index];
-            if step >= b.steps || iter >= b.iters {
+            if static_pass != ground || step >= b.steps || iter >= b.iters {
                 continue;
             }
-            let rows = &mut b.rows[..b.count];
-            let mut ctx = ConstraintStageContext {
-                step: tick,
-                substep: step,
-                h: b.h,
-                block_order: index as u32,
-                use_bias: matches!(phase, Stage::Push),
-                rows,
-            };
-            let mut old = [0.; 6];
+            if b.invalid(states) {
+                b.clear();
+                continue;
+            }
+            for e in &mut b.ends {
+                if e.slot.set_index == SET_AWAKE {
+                    let i = e.slot.local_index as usize;
+                    let mut sim = sims[i];
+                    sim.rotation = states[i].delta_rot * sim.rotation;
+                    e.rigid = sim.rigid(e.slot.locked_axes().0);
+                    e.rigid.state = states[i];
+                }
+            }
+            let mut candidate = b.rows;
+            // Reborrow the host array for every callback. The public context can be rebound.
+            macro_rules! ctx {
+                () => {
+                    ConstraintStageContext {
+                        step: tick,
+                        substep: step,
+                        h: b.h,
+                        block_order: b.ordinal,
+                        use_bias: matches!(phase, Stage::Push),
+                        rows: &mut candidate[..b.count],
+                    }
+                };
+            }
             match phase {
                 Stage::Warm => {
-                    b.object.prepare_substep(&mut ctx);
+                    b.object.prepare_substep(&mut ctx!());
+                    validate(&candidate[..b.count])?;
                     if !warm {
-                        for r in ctx.rows.iter_mut() {
-                            r.impulse = 0.;
-                        }
+                        b.rows = candidate;
+                        b.clear();
+                        continue;
                     }
-                    b.object.warm_start(&mut ctx);
+                    b.object.warm_start(&mut ctx!());
+                    validate(&candidate[..b.count])?;
+                    for (i, row) in candidate[..b.count].iter().enumerate() {
+                        b.scatter(i, row.impulse)?;
+                    }
+                }
+                Stage::Push | Stage::Relax if b.object.sequential_rows() => {
+                    for i in 0..b.count {
+                        let velocity = b.velocity(i)?;
+                        let before = candidate;
+                        b.object.solve_row(i, velocity, &mut ctx!());
+                        validate(&candidate[..b.count])?;
+                        check(
+                            (0..b.count)
+                                .all(|j| j == i || candidate[j].impulse == before[j].impulse),
+                        )?;
+                        b.scatter(i, candidate[i].impulse - before[i].impulse)?;
+                    }
                 }
                 Stage::Push | Stage::Relax => {
-                    for (i, r) in ctx.rows.iter().enumerate() {
-                        old[i] = r.impulse;
-                        let mut velocity = 0.;
-                        for e in &b.ends {
-                            if e.slot.set_index == SET_AWAKE {
-                                let v = states[e.slot.local_index as usize];
-                                let (j, k) = b.object.jacobian(i, e.body);
-                                velocity += j.dot(v.lin_vel) + k.dot(v.ang_vel);
-                            }
-                        }
-                        finite(velocity.is_finite())?;
-                        b.object.row_velocity(i, velocity);
+                    for i in 0..b.count {
+                        let v = b.velocity(i)?;
+                        b.object.row_velocity(i, v);
                     }
-                    b.object.solve_rows(&mut ctx);
+                    b.object.solve_rows(&mut ctx!());
+                    validate(&candidate[..b.count])?;
+                    for (i, row) in candidate[..b.count].iter().enumerate() {
+                        b.scatter(i, row.impulse - b.rows[i].impulse)?;
+                    }
                 }
                 Stage::Store => {
-                    b.object.store_impulses(&ctx);
+                    b.object.store_impulses(&ctx!());
                     continue;
                 }
             }
-            for (i, row) in ctx.rows.iter().enumerate() {
-                let impulse = row.impulse - old[i];
-                finite(impulse.is_finite())?;
-                for e in &b.ends {
-                    if e.slot.body_type() != BodyType::Dynamic {
-                        continue;
-                    }
-                    let (j, k) = b.object.jacobian(i, e.body);
-                    finite(j.is_finite() && k.is_finite())?;
-                    let v = &mut states[e.slot.local_index as usize];
-                    v.lin_vel += product(e.rigid.inv_mass, j * impulse);
-                    v.ang_vel += e.rigid.inv_i.mul_vec3(k * impulse);
+            b.rows = candidate;
+            for e in &b.ends {
+                if e.slot.body_type() == BodyType::Dynamic {
+                    states[e.slot.local_index as usize] = e.rigid.state;
                 }
             }
+        }
+        Ok(())
+    }
+}
+fn dependencies<P: WorldPos3>(
+    object: &dyn UserConstraint3d,
+    s: &State<P>,
+    owners: &mut Vec<SolverOwner>,
+) -> Res {
+    object.collect_dependencies(owners);
+    for owner in owners.iter_mut() {
+        let SolverOwner::Rigid(i) = owner else {
+            return Err(BAD);
+        };
+        let id = object
+            .bodies()
+            .iter()
+            .find(|id| id.index == *i)
+            .ok_or(BAD)?;
+        let slot = s.slot(*id)?;
+        check(slot.body_type() == BodyType::Dynamic)?;
+        *i = slot.local_index;
+    }
+    Ok(())
+}
+fn validate(rows: &[ConstraintRow]) -> Res {
+    for r in rows {
+        finite(
+            [
+                r.impulse,
+                r.effective_mass,
+                r.bias,
+                r.min_impulse,
+                r.max_impulse,
+                r.softness.mass_scale,
+                r.softness.bias_rate,
+                r.softness.impulse_scale,
+            ]
+            .into_iter()
+            .all(f32::is_finite),
+        )?;
+        check(r.min_impulse <= r.max_impulse)?;
+    }
+    Ok(())
+}
+impl Block {
+    fn invalid(&self, states: &[BodyState3d]) -> bool {
+        self.ends.iter().any(|e| {
+            e.slot.set_index == SET_AWAKE && {
+                let v = states[e.slot.local_index as usize];
+                v.flags != 0
+                    || !v.lin_vel.is_finite()
+                    || !v.ang_vel.is_finite()
+                    || !v.delta_pos.is_finite()
+                    || !v.delta_rot.is_finite()
+            }
+        })
+    }
+    fn clear(&mut self) {
+        for row in &mut self.rows {
+            row.impulse = 0.;
+        }
+    }
+    fn velocity(&self, i: usize) -> Res<f32> {
+        let mut v = 0.;
+        for e in &self.ends {
+            if e.slot.set_index == SET_AWAKE {
+                let (j, k) = self.object.jacobian(i, e.body);
+                v += j.dot(e.rigid.state.lin_vel) + k.dot(e.rigid.state.ang_vel);
+            }
+        }
+        finite(v.is_finite())?;
+        Ok(v)
+    }
+    fn scatter(&mut self, i: usize, impulse: f32) -> Res {
+        finite(impulse.is_finite())?;
+        for e in &mut self.ends {
+            if e.slot.body_type() != BodyType::Dynamic {
+                continue;
+            }
+            let (j, k) = self.object.jacobian(i, e.body);
+            let v = &mut e.rigid.state;
+            v.lin_vel += product(e.rigid.inv_mass, j * impulse);
+            v.ang_vel += e.rigid.inv_i.mul_vec3(k * impulse);
+            finite(v.lin_vel.is_finite() && v.ang_vel.is_finite())?;
         }
         Ok(())
     }
@@ -322,18 +484,38 @@ impl<P: WorldPos3> World3dCore<P> {
             dynamic |= self.s.slot(id)?.body_type() == BodyType::Dynamic;
         }
         check(dynamic)?;
+        let mut owners = Vec::new();
+        if bodies
+            .iter()
+            .all(|&id| self.s.slot(id).is_ok_and(|x| x.set_index != SET_DISABLED))
+        {
+            dependencies(&object, &self.s, &mut owners)?;
+        }
+        if self.limits.is_some() {
+            let mut plan = ::core::mem::take(&mut self.pools.plan);
+            plan.clear();
+            for &id in bodies {
+                plan.wake(&self.s, self.s.slot(id)?)?;
+            }
+            let res = plan.check(self);
+            self.pools.plan = plan;
+            res?;
+        }
+
+        let id = UserConstraintId(self.s.custom.next);
+        let next = id.0.checked_add(1).ok_or(PhysicsError::CapacityExceeded)?;
         for &id in bodies {
             self.wake_body(id)?;
         }
-        let id = UserConstraintId(self.s.custom.next);
-        self.s.custom.next = id.0.checked_add(1).ok_or(PhysicsError::CapacityExceeded)?;
+        self.s.custom.next = next;
         self.s.custom.blocks.push(Block {
             id,
+            ordinal: object.block_order(),
             object: Box::new(object),
             rows: [ConstraintRow::default(); 6],
             count,
             ends: Vec::new(),
-            owners: Vec::new(),
+            owners,
             steps: 0,
             iters: 0,
             h: 0.,
@@ -350,11 +532,7 @@ impl<P: WorldPos3> World3dCore<P> {
             .iter()
             .position(|b| b.id == id)
             .ok_or(BAD)?;
-        let mut block = self.s.custom.blocks.remove(i);
-        for pair in block.object.bodies().windows(2) {
-            self.unlink(pair[0], pair[1]);
-        }
-        block.object.on_removed();
+        self.s.custom.retire(i, &mut self.islands);
         Ok(())
     }
 }

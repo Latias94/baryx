@@ -50,6 +50,8 @@ impl<P: WorldPos3> State<P> {
         #[cfg(feature = "articulation")]
         let extra = extra + self.trees.bytes();
         size_of::<Self>()
+            + self.continuous.len() * size_of::<BodyId>()
+            + self.queue.len() * size_of::<query::streaming::Operation>()
             + extra
             + self.sets.awake_set.sims.len()
                 * (size_of::<BodySim3d<P>>() + size_of::<BodyState3d>() + 4)
@@ -60,6 +62,9 @@ impl<P: WorldPos3> State<P> {
     }
     fn copy_to(&self, d: &mut Self, pools: &mut Pools<P>) {
         d.tick = self.tick;
+        d.continuous.clone_from(&self.continuous);
+        d.queue.clone_from(&self.queue);
+        d.watermark = self.watermark;
         d.gravity = self.gravity;
         d.config = self.config;
         d.ids.clone_from(&self.ids);
@@ -263,6 +268,9 @@ impl<P: WorldPos3> World3dCore<P> {
         if let Some(pools) = next {
             self.pools.install_cow(pools);
         }
+        self.restore_core(snap)
+    }
+    fn restore_core(&mut self, snap: &Snapshot<P>) -> Res {
         let same = self.s.shapes.shares_directory_with(&snap.s.shapes)
             && Arc::ptr_eq(&self.s.chunks, &snap.s.chunks);
         for &i in &self.s.sets.awake_set.body_indices {
@@ -546,7 +554,7 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         s.custom.hash(&mut h)?;
         s.passage.hash(&mut h)?;
-        s.chunks.hash_stream(&mut h)?;
+        s.chunks.hash_stream(&mut h, &s.queue, s.watermark)?;
         h.push_u64(s.chunks.revision);
         h.push_u64(s.chunks.entries.len() as u64);
         for c in &s.chunks.entries {
@@ -777,4 +785,56 @@ pub(super) fn hash_shape(h: &mut CanonicalHasher, shape: &Shape3d) -> Res {
         }
     }
     Ok(())
+}
+
+// No host extension participates in an internal transaction. Keep warm hot buffers,
+// but release all cold references immediately so they cannot force another split.
+#[derive(Default)]
+pub(super) struct Journal<P: WorldPos3> {
+    before: Snapshot<P>,
+    empty: State<P>,
+    events: StepEvents,
+    log: DeterminismLog,
+}
+impl<P: WorldPos3> World3dCore<P> {
+    pub(super) fn transaction(&mut self, run: impl FnOnce(&mut Self) -> Res) -> Res {
+        let mut j = self.journal.take().unwrap_or_default();
+        let snap = &mut j.before;
+        self.s.copy_to(&mut snap.s, &mut self.pools);
+        snap.limits = self.limits;
+        snap.pages = self.pages;
+        snap.cold_changed = self.broad.cold_changed;
+        let (epoch, dirty) = (self.epoch, self.dirty);
+        ::core::mem::swap(&mut j.events, &mut self.events);
+        ::core::mem::swap(&mut j.log, &mut self.log);
+        let mut result = run(self);
+        if result.is_err() {
+            if let Err(e) = self.restore_core(snap) {
+                result = Err(e);
+            }
+            self.epoch = epoch;
+            self.dirty = dirty;
+        }
+        if result.is_err() || self.s.tick == snap.s.tick {
+            ::core::mem::swap(&mut j.events, &mut self.events);
+            ::core::mem::swap(&mut j.log, &mut self.log);
+        }
+        let d = &mut snap.s;
+        let empty = &j.empty;
+        d.queue.clear();
+        d.chunks.clone_from(&empty.chunks);
+        d.ids.clone_from(&empty.ids);
+        d.cold.clone_from(&empty.cold);
+        ::core::mem::replace(&mut d.slots, empty.slots.clone()).recycle_into(&mut self.pools.body);
+        ::core::mem::replace(&mut d.users, empty.users.clone()).recycle_into(&mut self.pools.user);
+        ::core::mem::replace(&mut d.shapes, empty.shapes.clone())
+            .recycle_into(&mut self.pools.shape);
+        empty.sets.copy_sleeping_into_pooled(
+            &mut d.sets,
+            &mut self.pools.roots,
+            &mut self.pools.sleep,
+        );
+        self.journal = Some(j);
+        result
+    }
 }

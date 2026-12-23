@@ -78,6 +78,7 @@ fn warmed_streamed_queries_and_replay_do_not_allocate() {
         ..QueryFilter3d::ALL
     };
     let mut advance = || {
+        w.queue_static_chunk_unmount(w.step_index(), 99, 1).unwrap();
         w.step_with_hooks(1. / 60., &Material).unwrap();
         let tick = w.step_index();
         w.capture_snapshot(slots.capture_slot_for_step(tick));

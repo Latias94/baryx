@@ -3,6 +3,8 @@ use super::*;
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
 pub struct SolverContact3d {
+    /// Persistent host bits for this generational shape pair. Zero releases the slot.
+    pub latch_state: u64,
     /// Canonical shape pair.
     pub shapes: [ShapeId; 2],
     /// Body handles in shape order.
@@ -21,9 +23,14 @@ pub struct SolverContact3d {
     pub enabled: bool,
 }
 impl SolverContact3d {
+    /// Stable identity across disabled manifolds and rollback.
+    pub fn contact_id(&self) -> [ShapeId; 2] {
+        self.shapes
+    }
     pub(super) fn new(a: &ShapeSlot3d, b: &ShapeSlot3d, normal: Vec3, separation: f32) -> Self {
         let (x, y) = (a.data(), b.data());
         Self {
+            latch_state: 0,
             shapes: [a.id, b.id],
             bodies: [a.owner, b.owner],
             normal,
@@ -47,6 +54,8 @@ impl SolverContact3d {
 pub trait PhysicsHooks3d {
     /// Override material response or disable this solver contact for one tick.
     fn modify_solver_contacts(&self, contact: &mut SolverContact3d);
+    /// Ordered pre-solve notification after material validation, including disabled patches.
+    fn pre_solve(&self, _contact: &SolverContact3d) {}
 }
 /// One-way solid side in shape-local coordinates.
 #[derive(Clone, Copy, Debug)]
@@ -58,17 +67,23 @@ pub struct OneWaySurface3d {
 pub(super) struct Passage {
     pub surfaces: Vec<(ShapeId, BodyId, Vec3)>,
     // A latch spans the whole compound, including transitions across triangles.
-    active: Vec<(ShapeId, BodyId)>,
+    active: Vec<(ShapeId, BodyId, ShapeId)>,
+    requests: Vec<(ShapeId, BodyId, ShapeId)>,
+    latches: Vec<([ShapeId; 2], u64)>,
 }
 impl Passage {
     pub fn bytes(&self) -> usize {
-        self.active.len() * size_of::<(ShapeId, BodyId)>()
+        self.latches.len() * size_of::<([ShapeId; 2], u64)>()
+            + (self.active.len() + self.requests.len()) * size_of::<(ShapeId, BodyId, ShapeId)>()
             + self.surfaces.len() * size_of::<(ShapeId, BodyId, Vec3)>()
     }
     pub fn remove_body(&mut self, id: BodyId) {
         self.active.retain(|x| x.1 != id);
+        self.requests.retain(|x| x.1 != id);
     }
     pub fn copy_to(&self, d: &mut Self) {
+        d.requests.clone_from(&self.requests);
+        d.latches.clone_from(&self.latches);
         d.active.clone_from(&self.active);
         d.surfaces.clone_from(&self.surfaces);
     }
@@ -79,29 +94,90 @@ impl Passage {
             h.push_u64(b.raw());
             h.push_vec3(n)?;
         }
+        h.push_u64(self.requests.len() as u64);
+        for &(id, b, sh) in &self.requests {
+            h.push_u64(id.raw());
+            h.push_u64(b.raw());
+            h.push_u64(sh.raw());
+        }
         h.push_u64(self.active.len() as u64);
-        for &(id, b) in &self.active {
+        h.push_u64(self.latches.len() as u64);
+        for &(pair, value) in &self.latches {
+            for id in pair {
+                h.push_u64(id.raw());
+            }
+            h.push_u64(value);
+        }
+        for &(id, b, child) in &self.active {
+            h.push_u64(child.raw());
             h.push_u64(id.raw());
             h.push_u64(b.raw());
         }
         Ok(())
     }
-    pub fn detach(&mut self, id: ShapeId, b: BodyId) {
+    pub fn detach(&mut self, id: ShapeId, _b: BodyId) {
+        self.requests.retain(|x| x.0 != id && x.2 != id);
+        self.latches.retain(|x| !x.0.contains(&id));
         self.surfaces.retain(|x| x.0 != id);
-        self.active.retain(|x| x.0 != id && x.1 != b);
+        self.active.retain(|x| x.0 != id && x.2 != id);
     }
     pub fn ignores(&self, id: ShapeId, b: BodyId) -> bool {
-        self.active.binary_search(&(id, b)).is_ok()
+        self.active
+            .binary_search_by_key(&(id, b), |x| (x.0, x.1))
+            .is_ok()
     }
     pub fn behind(&self, id: ShapeId, tf: Transform3, p: Vec3) -> bool {
         self.surfaces
             .iter()
             .any(|&(s, _, n)| s == id && tf.q.rotate(n).dot(p - tf.p) < 0.)
     }
-    pub(super) fn latch(&mut self, id: ShapeId, b: BodyId) {
-        if let Err(i) = self.active.binary_search(&(id, b)) {
-            self.active.insert(i, (id, b));
+    pub(super) fn latch(&mut self, id: ShapeId, b: BodyId, child: ShapeId) {
+        if let Err(i) = self.active.binary_search(&(id, b, child)) {
+            self.active.insert(i, (id, b, child));
         }
+    }
+    pub(super) fn get(&self, id: [ShapeId; 2]) -> u64 {
+        self.latches
+            .binary_search_by_key(&id, |x| x.0)
+            .map_or(0, |i| self.latches[i].1)
+    }
+    pub(super) fn set(&mut self, id: [ShapeId; 2], v: u64) {
+        match self.latches.binary_search_by_key(&id, |x| x.0) {
+            Ok(i) if v == 0 => {
+                self.latches.remove(i);
+            }
+            Ok(i) => self.latches[i].1 = v,
+            Err(i) if v != 0 => self.latches.insert(i, (id, v)),
+            _ => {}
+        }
+    }
+}
+/// Classify the instance geometry, including intrinsic offsets, in a shared frame.
+pub(super) fn center(shape: &Shape3d, t: Transform3) -> Vec3 {
+    shape.compute_aabb(t).center()
+}
+impl<P: WorldPos3> State<P> {
+    fn overlaps(&self, x: ShapeId, y: ShapeId) -> Res<bool> {
+        let a = self.shape(x)?;
+        let b = self.shape(y)?;
+        let sa = self.slot(a.owner)?;
+        let sb = self.slot(b.owner)?;
+        if sa.set_index == SET_DISABLED
+            || sb.set_index == SET_DISABLED
+            || a.data().is_sensor
+            || b.data().is_sensor
+        {
+            return Ok(false);
+        }
+        let ba = self.sim(sa);
+        let bb = self.sim(sb);
+        Ok(geom::overlap_shape_3d(
+            &a.data().shape,
+            pose(ba, ba.position, a.data()),
+            &b.data().shape,
+            pose(bb, ba.position, b.data()),
+            self.config.simd_mode,
+        ))
     }
 }
 impl<P: WorldPos3> World3dCore<P> {
@@ -115,6 +191,22 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         let n = surface.map(|s| s.normal.normalize_or_zero());
         check(n.is_none_or(|n| n.is_finite() && n != Vec3::ZERO))?;
+        if self.limits.is_some() {
+            let mut plan = ::core::mem::take(&mut self.pools.plan);
+            plan.clear();
+            let slot = self.s.slot(b)?;
+            plan.body(&self.s, self.s.sim(slot))?;
+            plan.wake(&self.s, slot)?;
+            if let Some(list) = self.broad.supports.get(b.index as usize) {
+                for &id in list {
+                    plan.wake(&self.s, self.s.slot(id)?)?;
+                }
+            }
+            let result = plan.check(self);
+            self.pools.plan = plan;
+            result?;
+        }
+        self.preflight_body(b)?;
         self.broad.static_wakes.clear();
         self.invalidate(b, Some(id))?;
         self.proxy(id, true)?;
@@ -132,51 +224,91 @@ impl<P: WorldPos3> World3dCore<P> {
                 && self.s.passage.surfaces.iter().any(|x| x.0 == platform),
         )?;
         self.wake_body(body)?;
-        self.s.passage.latch(platform, body);
+        let mut cursor = self.s.sim(self.s.slot(body)?).head;
+        while let Some(id) = cursor {
+            let sh = self.s.shape(id)?;
+            cursor = sh.next;
+            if !sh.data().is_sensor {
+                let entry = (platform, body, id);
+                if let Err(i) = self.s.passage.requests.binary_search(&entry) {
+                    self.s.passage.requests.insert(i, entry);
+                }
+            }
+        }
         Ok(())
     }
     pub(super) fn refresh_passage(&mut self) -> Res {
-        if self.s.passage.surfaces.is_empty() {
-            return Ok(());
+        for i in (0..self.s.passage.latches.len()).rev() {
+            let [a, b] = self.s.passage.latches[i].0;
+            if !self.s.overlaps(a, b)? {
+                self.s.passage.latches.remove(i);
+            }
         }
-        let mut i = 0;
-        while i < self.s.passage.active.len() {
-            let (id, b) = self.s.passage.active[i];
-            let surface = self.s.shape(id)?;
-            let target = self.s.sim(self.s.slot(surface.owner)?);
-            let mover = self.s.sim(self.s.slot(b)?);
-            let mut cursor = mover.head;
-            let mut keep = false;
-            while let Some(sh) = cursor {
-                let s = self.s.shape(sh)?;
-                cursor = s.next;
-                if !s.data().is_sensor
-                    && geom::collide_shape_3d(
-                        &s.data().shape,
-                        pose(mover, mover.position, s.data()),
-                        &surface.data().shape,
-                        pose(target, mover.position, surface.data()),
-                        self.s.config.speculative_distance,
-                        self.s.config.simd_mode,
-                    )
-                    .point_count
-                        != 0
-                {
-                    keep = true;
-                    break;
+        for i in (0..self.s.passage.active.len()).rev() {
+            let (id, body, child) = self.s.passage.active[i];
+            if !self.s.overlaps(id, child)? {
+                self.s.passage.active.remove(i);
+                let mut cursor = self.s.sim(self.s.slot(body)?).head;
+                while let Some(other) = cursor {
+                    cursor = self.s.shape(other)?.next;
+                    if self.s.overlaps(id, other)? {
+                        self.s.passage.latch(id, body, other);
+                    }
                 }
             }
-            if keep {
-                i += 1
-            } else {
-                self.s.passage.active.remove(i);
-            }
+        }
+        while let Some((platform, body, id)) = self.s.passage.requests.pop() {
+            self.s.passage.latch(platform, body, id);
         }
         Ok(())
     }
 }
+#[derive(Default)]
+pub(super) struct HookCache {
+    edits: Vec<(([ShapeId; 2], usize), SolverContact3d)>,
+}
+impl HookCache {
+    pub fn clear(&mut self) {
+        self.edits.clear();
+    }
+    pub fn commit(&self, passage: &mut Passage) {
+        for (_, edit) in &self.edits {
+            passage.set(edit.shapes, edit.latch_state);
+        }
+    }
+    pub fn notify(&self, h: &dyn PhysicsHooks3d) {
+        for (_, edit) in &self.edits {
+            h.pre_solve(edit);
+        }
+    }
+    pub fn apply(
+        &mut self,
+        h: &dyn PhysicsHooks3d,
+        mut edit: SolverContact3d,
+        patch: usize,
+        value: u64,
+    ) -> Res<SolverContact3d> {
+        let key = (edit.shapes, patch);
+        match self.edits.binary_search_by_key(&key, |x| x.0) {
+            Ok(i) => Ok(self.edits[i].1),
+            Err(i) => {
+                edit.latch_state = value;
+                let original = edit;
+                h.modify_solver_contacts(&mut edit);
+                edit.validate()?;
+                edit.shapes = original.shapes;
+                edit.bodies = original.bodies;
+                edit.normal = original.normal;
+                edit.separation = original.separation;
+                self.edits.insert(i, (key, edit));
+                Ok(edit)
+            }
+        }
+    }
+}
 pub(super) fn modify<P: WorldPos3>(
     s: &mut State<P>,
+    cache: &mut HookCache,
     hits: &mut Vec<(PairKey, usize)>,
     patches: &mut Vec<Manifold3d>,
     overrides: &mut Vec<SolverContact3d>,
@@ -195,21 +327,25 @@ pub(super) fn modify<P: WorldPos3>(
         if !sensor {
             for (surface, other) in [(a, b), (b, a)] {
                 if s.passage.ignores(surface.id, other.owner) {
-                    latch = Some((surface.id, other.owner));
+                    latch = Some((surface.id, other.owner, other.id));
                     break;
                 }
                 if !s.passage.surfaces.is_empty() {
                     let t = s.sim(s.slot(surface.owner)?);
-                    let p = s.sim(s.slot(other.owner)?).com();
-                    if s.passage
-                        .behind(surface.id, pose(t, p, surface.data()), Vec3::ZERO)
-                    {
-                        latch = Some((surface.id, other.owner));
+                    let mover = s.sim(s.slot(other.owner)?);
+                    let p = mover.position;
+                    if s.passage.behind(
+                        surface.id,
+                        pose(t, p, surface.data()),
+                        center(&other.data().shape, pose(mover, p, other.data())),
+                    ) {
+                        latch = Some((surface.id, other.owner, other.id));
                         break;
                     }
                 }
             }
         }
+        let mut update = None;
         let first = write;
         for m in read..read + count {
             if latch.is_some() {
@@ -222,8 +358,13 @@ pub(super) fn modify<P: WorldPos3>(
                 .fold(f32::INFINITY, |x, p| min_f32(x, p.separation));
             let mut edit = SolverContact3d::new(a, b, patch.normal, gap);
             if !sensor && let Some(h) = hooks {
-                h.modify_solver_contacts(&mut edit);
-                edit.validate()?;
+                edit = cache.apply(
+                    h,
+                    edit,
+                    m - read,
+                    update.unwrap_or_else(|| s.passage.get(edit.shapes)),
+                )?;
+                update = Some(edit.latch_state);
             }
             if edit.enabled {
                 patches[write] = patch;
@@ -231,8 +372,11 @@ pub(super) fn modify<P: WorldPos3>(
                 write += 1;
             }
         }
-        if let Some((id, body)) = latch {
-            s.passage.latch(id, body);
+
+        if let Some((id, body, child)) = latch
+            && s.overlaps(id, child)?
+        {
+            s.passage.latch(id, body, child);
         }
         if write > first {
             hits[pairs] = (key, write - first);

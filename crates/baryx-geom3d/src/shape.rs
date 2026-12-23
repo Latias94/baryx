@@ -70,7 +70,7 @@ fn scaled(t: SymMat3, s: f32) -> SymMat3 {
 }
 impl MassProperties3d {
     pub(crate) fn new(mass: f32, center: Vec3, inertia: SymMat3) -> Self {
-        // Normalize before taking cofactors so small but valid bodies remain invertible.
+        // Evaluate cofactors and the determinant in f64 before narrowing each inverse entry.
         let scale = max_f32(inertia.xx, max_f32(inertia.yy, inertia.zz));
         if mass <= 0.0
             || !mass.is_finite()
@@ -80,7 +80,38 @@ impl MassProperties3d {
         {
             return Self::default();
         }
-        let inv_inertia = scaled(scaled(inertia, 1.0 / scale).inverse_or_zero(), 1.0 / scale);
+        let [a, b, c, d, e, f] = [
+            inertia.xx, inertia.yy, inertia.zz, inertia.xy, inertia.xz, inertia.yz,
+        ]
+        .map(f64::from);
+        let cof = [
+            b * c - f * f,
+            a * c - e * e,
+            a * b - d * d,
+            e * f - d * c,
+            d * f - b * e,
+            d * e - a * f,
+        ];
+        let det = a * cof[0] + d * cof[3] + e * cof[4];
+        let inv = cof.map(|x| (x / det) as f32);
+        if det <= 0.
+            || a <= 0.
+            || cof[2] <= 0.
+            || !(1. / mass).is_finite()
+            || !inv.iter().all(|v| v.is_finite())
+            || inv[..3].iter().any(|&x| x <= 0.)
+        {
+            return Self::default();
+        }
+        let [xx, yy, zz, xy, xz, yz] = inv;
+        let inv_inertia = SymMat3 {
+            xx,
+            yy,
+            zz,
+            xy,
+            xz,
+            yz,
+        };
         Self {
             mass,
             inv_mass: 1.0 / mass,
@@ -344,6 +375,19 @@ impl Shape3d {
             bounds.max += pad;
         }
         Aabb3::from_f64_offset(bounds, wide(tf.p))
+    }
+    /// Checked solid mass and inverse tensor. Rejects unrepresentable results.
+    pub fn try_mass_properties(&self, density: f32) -> Result<MassProperties3d, PhysicsError> {
+        self.validate()?;
+        if density <= 0. || self.is_concave() {
+            return Err(PhysicsError::InvalidParameter);
+        }
+        let m = self.compute_mass_properties(density);
+        if m.mass == 0. {
+            Err(PhysicsError::NonFinite)
+        } else {
+            Ok(m)
+        }
     }
     /// Integrates uniform density over the solid core. Meshes and invalid densities return zero.
     pub fn compute_mass_properties(&self, density: f32) -> MassProperties3d {
