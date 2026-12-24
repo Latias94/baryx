@@ -59,8 +59,7 @@ impl<P: WorldPos3> State<P> {
                 * (size_of::<BodySim3d<P>>() + size_of::<BodyState3d>() + 4)
             + self.contacts.bytes()
             + self.links.len() * size_of::<Link>()
-            + ::core::mem::size_of_val(self.pending.contacts())
-            + ::core::mem::size_of_val(self.pending.sensors())
+            + self.pending.bytes()
     }
     fn copy_to(&self, d: &mut Self, pools: &mut Pools<P>) {
         d.pending_moves.clone_from(&self.pending_moves);
@@ -350,6 +349,7 @@ impl<P: WorldPos3> World3dCore<P> {
             self.pools.install_cow(pools);
         }
         snap.s.copy_to(&mut self.s, &mut self.pools);
+        self.broad.contact_index.reset();
         if reindex {
             self.cold_scans += 1;
             for list in &mut self.broad.supports {
@@ -638,8 +638,8 @@ pub(super) fn reserve<T>(v: &mut Vec<T>, n: usize) -> Res {
         .map_err(|_| PhysicsError::CapacityExceeded)
 }
 fn constraints(h: &mut CanonicalHasher, contacts: &Contacts, links: &[Link]) -> Res {
-    h.push_u64(contacts.pairs.len() as u64);
-    for p in &contacts.pairs {
+    h.push_u64(contacts.len() as u64);
+    for p in contacts.live_pairs() {
         h.push_u64(p.shapes[0].raw());
         h.push_u64(p.shapes[1].raw());
         h.push_u32(p.count as u32);

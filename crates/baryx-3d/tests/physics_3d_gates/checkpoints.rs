@@ -75,6 +75,66 @@ fn pending_generation_and_extension_restore() {
             .any(|e| e.shape_b == new && e.kind == ContactEventKind::Begin)
     );
 }
+
+#[test]
+fn replacing_touching_bodies_preserves_pending_ends_across_restore() {
+    let mut w = world(Vec3::ZERO);
+    floor(&mut w);
+    let mut sensor = cube(Vec3::new(20., 0.5, 1.));
+    sensor.is_sensor = true;
+    let (_, sensor) = add(&mut w, BodyDesc3d::static_at(Vec3::Y * 0.5), sensor);
+    let starts = [0., 2., 4., 6.].map(|x| BodyDesc3d::dynamic_at(Vec3::new(x, 0.5, 0.)));
+    let bodies = starts.map(|start| add(&mut w, start, ball()));
+    tick(&mut w, 1);
+    let mut replacements = Vec::new();
+    for i in [2, 0, 3, 1] {
+        let (body, shape) = bodies[i];
+        w.destroy_body(body).unwrap();
+        let (_, new) = add(&mut w, starts[i], ball());
+        assert_eq!(new.index, shape.index);
+        assert_ne!(new, shape);
+        assert_eq!(w.manifold_count(sensor, shape), 0);
+        replacements.push((shape, new));
+    }
+    let mut snap = World3dSnapshot::default();
+    w.capture_snapshot(&mut snap);
+    let pending = digest(&w);
+    tick(&mut w, 1);
+    let first = w.events().clone();
+    let after = digest(&w);
+    w.restore_snapshot(&snap).unwrap();
+    assert_eq!(digest(&w), pending);
+    tick(&mut w, 1);
+    assert_eq!(digest(&w), after);
+    assert_eq!(w.events().contacts, first.contacts);
+    assert_eq!(w.events().sensors, first.sensors);
+    for (old, new) in replacements {
+        assert!(
+            first
+                .contacts
+                .iter()
+                .any(|e| e.shape_b == old && e.kind == ContactEventKind::End)
+        );
+        assert!(
+            first
+                .contacts
+                .iter()
+                .any(|e| e.shape_b == new && e.kind == ContactEventKind::Begin)
+        );
+        assert!(
+            first
+                .sensors
+                .iter()
+                .any(|e| e.visitor_shape == old && !e.entered)
+        );
+        assert!(
+            first
+                .sensors
+                .iter()
+                .any(|e| e.visitor_shape == new && e.entered)
+        );
+    }
+}
 #[test]
 fn equal_revision_static_branches() {
     let mut w = World3d::new();

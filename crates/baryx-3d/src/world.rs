@@ -4,7 +4,7 @@ use crate::*;
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use baryx_core::{
     disjoint::*,
-    events::PendingEndEvents,
+    events::{ContactEvent, PendingEndEvents, SensorEvent},
     graph::{ColorStage, ConstraintGraph, SolverOwner},
     island::PersistentIslandGraph,
     pair_table::{PairKey, PersistentPairTable},
@@ -14,6 +14,7 @@ use foundation::{bvh::*, cow::*, hash::*, id::IdPool, math::*, simd::*};
 use geom::Manifold3d;
 mod commands;
 pub use commands::*;
+mod ccd;
 mod contacts;
 #[cfg(feature = "articulation")]
 mod trees;
@@ -122,7 +123,7 @@ struct State<P> {
     watermark: Option<(u64, u64, u64)>,
     links: Vec<Link>,
     contacts: Contacts,
-    pending: PendingEndEvents,
+    pending: PendingEvents,
 }
 impl<P: WorldPos3> State<P> {
     fn editable(&self, id: BodyId) -> Res<BodySlot> {
@@ -584,17 +585,20 @@ impl<P: WorldPos3> World3dCore<P> {
         Ok(id)
     }
     fn proxy(&mut self, id: ShapeId, insert: bool) -> Res {
+        self.set_proxy(id, |state, shape| insert.then(|| state.bounds(shape)))
+    }
+    fn set_proxy(
+        &mut self,
+        id: ShapeId,
+        bounds: impl FnOnce(&State<P>, &ShapeSlot3d) -> Option<Aabb3>,
+    ) -> Res {
         let sh = self.s.shape(id)?;
         let slot = self.s.slot(sh.owner)?;
         let awake = slot.set_index == SET_AWAKE;
         let filter = sh.data().filter;
         let p = self.proxies_by_shape[id.index as usize];
         let old_owner = sh.proxy_owner;
-        let bounds = if insert {
-            self.s.bounds(sh)
-        } else {
-            Aabb3::EMPTY
-        };
+        let bounds = bounds(&self.s, sh);
         if !awake {
             self.broad.cold_changed = true;
         }
@@ -606,7 +610,7 @@ impl<P: WorldPos3> World3dCore<P> {
         // An escaped proxy is already queued for rediscovery. A contained
         // edit must requeue it too because invalidation retired its pair edges.
         let keep = if let Some(p) = p {
-            if insert
+            if let Some(bounds) = bounds
                 && tree.proxy(p).is_some_and(|old| old.filter == filter)
                 && tree.try_update_proxy(p, bounds, Vec3::ZERO)?
             {
@@ -620,7 +624,9 @@ impl<P: WorldPos3> World3dCore<P> {
         };
         let new = if keep {
             p
-        } else if insert && slot.set_index != SET_DISABLED {
+        } else if let Some(bounds) = bounds
+            && slot.set_index != SET_DISABLED
+        {
             Some(tree.insert_proxy(bounds, Vec3::ZERO, filter, id.index, id.raw())?)
         } else {
             None
@@ -746,13 +752,13 @@ impl<P: WorldPos3> World3dCore<P> {
         let id = b.id;
         self.reset_links(id);
     }
-    fn validate_bounds(&self, b: &BodySim3d<P>, d: &ShapeDesc3d) -> Res {
+    fn validate_bounds(&self, b: &BodySim3d<P>, d: &ShapeDesc3d) -> Res<Aabb3> {
         let bounds = proxy_bounds(b, d, self.s.config.speculative_distance);
         finite(bounds.min.is_finite() && bounds.max.is_finite())?;
         if !bounds.intersects(bounds) {
             return Err(PhysicsError::DegenerateShape);
         }
-        Ok(())
+        Ok(bounds)
     }
     fn validate_pose(&self, b: &BodySim3d<P>, p: P, q: Quat) -> Res {
         let next = BodySim3d {
@@ -787,7 +793,7 @@ impl<P: WorldPos3> World3dCore<P> {
         {
             return Err(PhysicsError::CapacityExceeded);
         }
-        self.validate_bounds(self.s.sim(s), &d)?;
+        let bounds = self.validate_bounds(self.s.sim(s), &d)?;
         let mass = self.proposed_mass(s, s.body_type(), None, Some(&d))?;
         if standalone && s.set_index == SET_STATIC {
             self.plan_static_shape(*self.s.sim(s), &d)?;
@@ -834,7 +840,7 @@ impl<P: WorldPos3> World3dCore<P> {
             if !parked {
                 self.commit_mass(s, mass);
             }
-            self.proxy(id, true)?;
+            self.set_proxy(id, |_, _| Some(bounds))?;
         }
         Ok(id)
     }
@@ -933,13 +939,14 @@ impl<P: WorldPos3> World3dCore<P> {
     }
     /// Retire a body, its joints, and every attached instance.
     pub fn destroy_body(&mut self, id: BodyId) -> Res {
-        self.s.editable(id)?;
-        self.teardown(id)
+        self.teardown_with_slot(id, self.s.editable(id)?)
     }
     // Also used by chunk unmount. Gather the complete write set before
     // changing ownership, waking supports or retiring a single handle.
     fn teardown(&mut self, id: BodyId) -> Res {
-        let slot = self.s.slot(id)?;
+        self.teardown_with_slot(id, self.s.slot(id)?)
+    }
+    fn teardown_with_slot(&mut self, id: BodyId, slot: BodySlot) -> Res {
         self.solver.invalidate_plan();
         if slot.set_index == SET_STATIC {
             self.collect_static_body(*self.s.sim(slot))?;
@@ -977,12 +984,28 @@ impl<P: WorldPos3> World3dCore<P> {
             self.slot_mut(id.index)?.set_flags(slot.flags() & !MOUNTED);
         }
         self.commit_wakes()?;
-        self.invalidate(id, None)?;
+        let slot = if slot.set_index >= FIRST_SLEEPING_SET {
+            self.wake_body(id)?;
+            self.s.slot(id)?
+        } else {
+            slot
+        };
+        self.retire_contacts(id, None);
         // No intermediate compound mass needs to be invertible during teardown.
-        let mut cursor = self.s.sim(self.s.slot(id)?).head;
+        let mut cursor = self.s.sim(slot).head;
+        let awake = slot.set_index == SET_AWAKE;
         while let Some(sh) = cursor {
             cursor = self.s.shape(sh)?.next;
-            self.proxy(sh, false)?;
+            if let Some(proxy) = self.proxies_by_shape[sh.index as usize].take() {
+                let tree = if awake {
+                    &mut self.awake
+                } else {
+                    &mut self.inactive
+                };
+                tree.remove_proxy(proxy);
+            }
+            self.dirty = true;
+            self.broad.cold_changed |= !awake;
             self.s.passage.detach(sh, id);
             *self.shape_mut(sh)? = Default::default();
             Arc::make_mut(&mut self.s.ids)
@@ -999,11 +1022,17 @@ impl<P: WorldPos3> World3dCore<P> {
                     .free(j.id.index, j.id.generation);
             }
         }
-        self.s.pending_moves.retain(|m| m.body_id != id);
+        if let Ok(i) = self
+            .s
+            .pending_moves
+            .binary_search_by_key(&id, |m| m.body_id)
+        {
+            self.s.pending_moves.remove(i);
+        }
         self.s.ignored.retire(id);
         self.s.custom.remove_body(id, &mut self.islands);
         self.s.passage.remove_body(id);
-        self.take(self.s.slot(id)?)?;
+        self.take(slot)?;
         *self.slot_mut(id.index)? = Default::default();
         Arc::make_mut(&mut self.s.ids)
             .body
@@ -1435,7 +1464,7 @@ impl<P: WorldPos3> World3dCore<P> {
             self.broad.hook_cache.commit(&mut self.s.passage);
         }
         self.refresh_passage()?;
-        self.events.finalize_with_pending(&mut self.s.pending);
+        self.s.pending.finish(&mut self.events);
         self.epoch = self.epoch.wrapping_add(1);
         self.s.tick = self.s.tick.wrapping_add(1);
         if self.s.config.enable_determinism_log {

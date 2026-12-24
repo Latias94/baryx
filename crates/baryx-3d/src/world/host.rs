@@ -237,8 +237,7 @@ impl<P: WorldPos3> World3dCore<P> {
         let s = &self.s;
         let edges = || {
             s.contacts
-                .pairs
-                .iter()
+                .live_pairs()
                 .map(|p| (p.bodies[0].index, p.bodies[1].index))
                 .chain(
                     s.links

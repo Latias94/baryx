@@ -1,6 +1,33 @@
 use super::*;
 
 #[test]
+fn axial_capsule_cast_reports_face_and_rounded_edge_witnesses() {
+    let mut w = world(Vec3::ZERO);
+    let (_, shape) = add(&mut w, BodyDesc3d::static_at(Vec3::ZERO), unit());
+    w.sync_queries().unwrap();
+    let capsule = Shape3d::Capsule(Capsule3d::try_vertical(0.25, 0.2).unwrap());
+    for (x, reach) in [(0.3, 0.2), (0.62, 0.16)] {
+        let start = BodyPose3d::new(Vec3::new(x, 2., 0.), Quat::IDENTITY);
+        let d = -Vec3::Y * 3.;
+        let hit = w
+            .cast_shape(&capsule, start, d, QueryFilter3d::ALL)
+            .unwrap()
+            .unwrap();
+        assert_eq!(hit.shape, shape);
+        assert_eq!(hit.status, ShapeCastStatus::Hit);
+        assert!((hit.fraction - (2. - 0.25 - 0.5 - reach) / 3.).abs() < 1e-5);
+        assert!((hit.witness_query - hit.witness_target).length() < 1e-5);
+        assert_eq!(hit.surface_normal, Vec3::Y);
+        assert_eq!(
+            hit,
+            w.cast_shape_with_collector(&capsule, start, d, QueryFilter3d::ALL, |_| true)
+                .unwrap()
+                .unwrap()
+        );
+    }
+}
+
+#[test]
 fn rejected_face_does_not_hide_accepted_edge_during_cast() {
     let mut w = world(Vec3::ZERO);
     let (left, left_shape) = add(

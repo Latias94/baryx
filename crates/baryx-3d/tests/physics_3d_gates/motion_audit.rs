@@ -368,3 +368,56 @@ fn spinning_kinematic_sweep_wakes_sleeper_once() {
     assert_eq!(w.is_body_awake(ball), Some(true));
     assert!(w.body_velocity(ball).unwrap().0.y > 1.);
 }
+
+#[cfg(feature = "std")]
+#[test]
+fn parallel_ccd_matches_serial_with_moving_targets_and_hit_events() {
+    const COUNT: usize = 200;
+    let run = |simd_mode, scheduler: &dyn TaskScheduler| {
+        let mut w = World3d::try_with_config(
+            Vec3::ZERO,
+            SolverConfig {
+                simd_mode,
+                enable_sleeping: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (wall, _) = add(
+            &mut w,
+            BodyDesc3d::kinematic_at(Vec3::ZERO),
+            cube(Vec3::new(0.01, 100., 2.)),
+        );
+        let mut shots = Vec::new();
+        for i in 0..COUNT {
+            let mut shape = ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.05).unwrap()));
+            shape.enable_hit_events = true;
+            let p = Vec3::new(-1., i as f32 * 0.25, 0.);
+            shots.push(add(&mut w, shot(p, Vec3::X * 120.), shape).0);
+        }
+        w.set_kinematic_target(wall, Vec3::X * 0.125, Quat::IDENTITY)
+            .unwrap();
+        w.step_with_scheduler(DT, scheduler).unwrap();
+        assert!(
+            shots
+                .iter()
+                .all(|&id| w.body_velocity(id).unwrap().0.x < 7.6)
+        );
+        assert_eq!(
+            w.events()
+                .contacts
+                .iter()
+                .filter(|e| matches!(e.kind, ContactEventKind::Hit { .. }))
+                .count(),
+            COUNT
+        );
+        (digest(&w), w.events().contacts.clone())
+    };
+    let reference = run(SimdMode::Scalar4, &InlineScheduler);
+    for n in 1..=16 {
+        let scheduler = ResidentThreadPool::new(n);
+        assert_eq!(run(SimdMode::Wide4, &scheduler), reference);
+        #[cfg(target_arch = "x86_64")]
+        assert_eq!(run(SimdMode::Avx2, &scheduler), reference);
+    }
+}

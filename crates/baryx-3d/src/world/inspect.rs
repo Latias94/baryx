@@ -61,7 +61,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 .flatten()
                 .map(|s| &s.contacts),
         ) {
-            for pair in &c.pairs {
+            for pair in c.live_pairs() {
                 let frame = |id| {
                     let sh = self.s.shape(id).ok()?;
                     Some(pose(self.s.sim(self.s.slot(sh.owner).ok()?), o, sh.data()))

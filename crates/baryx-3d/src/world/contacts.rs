@@ -1,3 +1,4 @@
+use super::ccd::{CcdImpact, CcdScratch};
 use super::*;
 #[derive(Clone, Copy, Default)]
 pub(super) struct Warm {
@@ -41,27 +42,13 @@ pub(super) struct Pair {
     storage: Storage,
 }
 impl Pair {
+    fn is_live(&self) -> bool {
+        !self.shapes[0].is_null()
+    }
     pub(super) fn inline_warm_mut(&mut self) -> Option<&mut Warm> {
         match &mut self.storage {
             Storage::Inline1(w) if self.count == 1 => Some(w),
             _ => None,
-        }
-    }
-    pub(super) fn push_pending_end(&self, p: &mut PendingEndEvents) {
-        if let Some(i) = self.sensor {
-            p.push_sensor_exit(
-                self.shapes[i],
-                self.shapes[1 - i],
-                self.bodies[i],
-                self.bodies[1 - i],
-            );
-        } else {
-            p.push_contact_end(
-                self.shapes[0],
-                self.shapes[1],
-                self.bodies[0],
-                self.bodies[1],
-            );
         }
     }
     pub(super) fn event(&self, e: &mut StepEvents, kind: ContactEventKind) {
@@ -84,14 +71,94 @@ impl Pair {
         }
     }
 }
+
+// Keep canonical views for exact digests and snapshots while queuing lifecycle
+// events in constant payload space per removal. Only the small order indices
+// move on insertion; StepEvents sorts and merges the payload once per tick.
+#[derive(Default)]
+pub(super) struct PendingEvents {
+    events: PendingEndEvents,
+    contact_order: Vec<usize>,
+    sensor_order: Vec<usize>,
+}
+impl PendingEvents {
+    fn push(&mut self, p: &Pair) {
+        if let Some(i) = p.sensor {
+            let key = (p.shapes[i], p.shapes[1 - i]);
+            let events = self.events.sensors();
+            if let Err(index) = self
+                .sensor_order
+                .binary_search_by_key(&key, |&j| (events[j].sensor_shape, events[j].visitor_shape))
+            {
+                self.sensor_order.insert(index, events.len());
+                self.events
+                    .push_sensor_exit(key.0, key.1, p.bodies[i], p.bodies[1 - i]);
+            }
+        } else {
+            let key = (p.shapes[0], p.shapes[1]);
+            let events = self.events.contacts();
+            if let Err(index) = self
+                .contact_order
+                .binary_search_by_key(&key, |&j| (events[j].shape_a, events[j].shape_b))
+            {
+                self.contact_order.insert(index, events.len());
+                self.events
+                    .push_contact_end(key.0, key.1, p.bodies[0], p.bodies[1]);
+            }
+        }
+    }
+    pub(super) fn contacts(&self) -> impl ExactSizeIterator<Item = &ContactEvent> {
+        self.contact_order
+            .iter()
+            .map(|&i| &self.events.contacts()[i])
+    }
+    pub(super) fn sensors(&self) -> impl ExactSizeIterator<Item = &SensorEvent> {
+        self.sensor_order.iter().map(|&i| &self.events.sensors()[i])
+    }
+    pub(super) fn bytes(&self) -> usize {
+        ::core::mem::size_of_val(self.events.contacts())
+            + ::core::mem::size_of_val(self.events.sensors())
+            + (self.contact_order.len() + self.sensor_order.len()) * size_of::<usize>()
+    }
+    pub(super) fn copy_from(&mut self, source: &Self) {
+        self.events.copy_from(&source.events);
+        self.contact_order.clone_from(&source.contact_order);
+        self.sensor_order.clone_from(&source.sensor_order);
+    }
+    pub(super) fn try_reserve(&mut self, pairs: usize) -> Res {
+        self.events.try_reserve(pairs)?;
+        reserve(&mut self.contact_order, pairs)?;
+        reserve(&mut self.sensor_order, pairs)
+    }
+    pub(super) fn finish(&mut self, events: &mut StepEvents) {
+        events.finalize_with_pending(&mut self.events);
+        self.contact_order.clear();
+        self.sensor_order.clear();
+    }
+}
 #[derive(Clone, Default)]
 pub(super) struct Contacts {
     pub pairs: Vec<Pair>,
+    retired: usize,
     two: Vec<[Warm; 2]>,
     four: Vec<[Warm; 4]>,
     eight: Vec<[Warm; 8]>,
 }
 impl Contacts {
+    pub(super) fn len(&self) -> usize {
+        self.pairs.len() - self.retired
+    }
+    pub(super) fn live_pairs(&self) -> impl Iterator<Item = &Pair> {
+        self.pairs.iter().filter(|p| p.is_live())
+    }
+    fn compact(&mut self) -> bool {
+        if self.retired == 0 {
+            return false;
+        }
+        self.pairs.retain(Pair::is_live);
+        self.retired = 0;
+        true
+    }
     pub(super) fn reserve(&mut self, pairs: usize) -> Res {
         reserve(&mut self.pairs, pairs)?;
         reserve(&mut self.two, pairs)?;
@@ -102,13 +169,24 @@ impl Contacts {
     // Seed lifecycle only, never replay the time-of-impact impulse as a warm start.
     pub(super) fn impact(
         &mut self,
-        shapes: [ShapeId; 2],
-        bodies: [BodyId; 2],
+        index: &mut ContactIndex,
+        slots: usize,
+        impact: CcdImpact,
         events: &mut StepEvents,
-        hit: Option<(f32, f32)>,
     ) {
+        let CcdImpact {
+            source,
+            shapes,
+            bodies,
+            hit,
+        } = impact;
         let key = PairKey::new(shapes[0].index, shapes[1].index);
-        let p = if let Some(p) = self.pairs.iter_mut().find(|p| p.key == key) {
+        index.update(&self.pairs, slots);
+        let existing = index
+            .incident(&self.pairs, source)
+            .find(|&i| self.pairs[i].key == key);
+        let p = if let Some(i) = existing {
+            let p = &mut self.pairs[i];
             if !p.touching {
                 p.event(events, ContactEventKind::Begin);
                 p.touching = true;
@@ -130,11 +208,12 @@ impl Contacts {
             p
         };
         if let Some((approach_speed, normal_impulse)) = hit
-            && !events.contacts.iter().any(|e| {
-                e.shape_a == shapes[0]
-                    && e.shape_b == shapes[1]
-                    && matches!(e.kind, ContactEventKind::Hit { .. })
-            })
+            && (existing.is_none()
+                || !events.contacts.iter().any(|e| {
+                    e.shape_a == shapes[0]
+                        && e.shape_b == shapes[1]
+                        && matches!(e.kind, ContactEventKind::Hit { .. })
+                }))
         {
             p.event(
                 events,
@@ -147,7 +226,13 @@ impl Contacts {
     }
 
     pub fn copy_into(&self, d: &mut Self) {
-        d.pairs.clone_from(&self.pairs);
+        if self.retired == 0 {
+            d.pairs.clone_from(&self.pairs);
+        } else {
+            d.pairs.clear();
+            d.pairs.extend(self.live_pairs().copied());
+        }
+        d.retired = 0;
         d.two.clone_from(&self.two);
         d.four.clone_from(&self.four);
         d.eight.clone_from(&self.eight);
@@ -158,6 +243,7 @@ impl Contacts {
     }
     fn clear(&mut self) {
         self.pairs.clear();
+        self.retired = 0;
         self.two.clear();
         self.four.clear();
         self.eight.clear();
@@ -203,6 +289,54 @@ impl Contacts {
         let i = self.pairs.len();
         self.pairs.push(p);
         self.warm_mut(i)
+    }
+}
+
+// Reverse edges into the active cache. Retiring a pair leaves its position
+// intact until detection compacts the cache, preserving warm-start order.
+#[derive(Default)]
+pub(super) struct ContactIndex {
+    heads: Vec<usize>,
+    previous: Vec<[usize; 2]>,
+    valid: bool,
+    used_by_edits: bool,
+}
+impl ContactIndex {
+    pub(super) fn reset(&mut self) {
+        self.valid = false;
+    }
+    fn update(&mut self, pairs: &[Pair], slots: usize) {
+        const END: usize = usize::MAX;
+        if !self.valid {
+            self.previous.clear();
+            self.heads.fill(END);
+            self.valid = true;
+        }
+        self.heads.resize(slots, END);
+        for (i, p) in pairs.iter().enumerate().skip(self.previous.len()) {
+            let mut prev = [END; 2];
+            if p.is_live() {
+                for (body, prev) in p.bodies.into_iter().zip(&mut prev) {
+                    *prev = ::core::mem::replace(&mut self.heads[body.index as usize], i);
+                }
+            }
+            self.previous.push(prev);
+        }
+    }
+    fn incident<'a>(&'a self, pairs: &'a [Pair], body: BodyId) -> impl Iterator<Item = usize> + 'a {
+        let mut i = self.heads[body.index as usize];
+        ::core::iter::from_fn(move || {
+            while let Some(prev) = self.previous.get(i) {
+                let p = &pairs[i];
+                let edge = i;
+                let side = usize::from(p.bodies[0].index != body.index);
+                i = prev[side];
+                if p.is_live() && p.bodies[side] == body {
+                    return Some(edge);
+                }
+            }
+            None
+        })
     }
 }
 // Each block owns a contiguous run of canonical keys, independent of SIMD
@@ -503,9 +637,10 @@ fn finish_body<P: WorldPos3>(
 
 #[derive(Default)]
 pub(super) struct Broad {
+    pub contact_index: ContactIndex,
+    retiring: Vec<usize>,
+    pub ccd: CcdScratch,
     finalized: Vec<Finalized>,
-    swept_states: Vec<BodyState3d>,
-    pub moving: Vec<(u32, Aabb3)>,
     seams: Vec<Seam>,
     pub table: PersistentPairTable,
     pub keys: Vec<PairKey>,
@@ -530,7 +665,6 @@ pub(super) struct Broad {
     pub dirty_keys: bool,
     pub relink: bool,
     pub cold_changed: bool,
-    pub passed: Vec<(ShapeId, ShapeId)>,
     pub hook_cache: hooks::HookCache,
     pub modified_contacts: bool,
     pub overrides: Vec<Vec<SolverContact3d>>,
@@ -544,8 +678,7 @@ impl<P: WorldPos3> World3dCore<P> {
     pub fn manifold_count(&self, a: ShapeId, b: ShapeId) -> usize {
         self.s
             .contacts
-            .pairs
-            .iter()
+            .live_pairs()
             .find(|p| p.shapes == [a.min(b), a.max(b)])
             .map_or(0, |p| p.count as usize)
     }
@@ -788,26 +921,37 @@ impl<P: WorldPos3> World3dCore<P> {
             self.wake_dependents(id)?;
         }
         self.reset_links(id);
+        self.retire_contacts(id, shape);
+        Ok(())
+    }
+    pub(super) fn retire_contacts(&mut self, id: BodyId, shape: Option<ShapeId>) {
         self.forget(id.index, shape);
         let s = &mut self.s;
-        let islands = &mut self.islands;
-        s.contacts.pairs.retain(|p| {
-            if p.bodies.contains(&id) && shape.is_none_or(|v| p.shapes.contains(&v)) {
-                if p.touching {
-                    p.push_pending_end(&mut s.pending);
-                }
-                for b in p.bodies {
-                    if let Some(i) = islands.island_of(b.index) {
-                        islands.mark_edge_removed(i);
-                    }
-                }
-                false
-            } else {
-                true
+        let b = &mut self.broad;
+        if s.contacts.len() == 0 {
+            return;
+        }
+        let pairs = &mut s.contacts.pairs;
+        b.contact_index.used_by_edits = true;
+        b.contact_index.update(pairs, s.slots.len());
+        b.retiring.extend(
+            b.contact_index
+                .incident(pairs, id)
+                .filter(|&i| shape.is_none_or(|v| pairs[i].shapes.contains(&v))),
+        );
+        for i in b.retiring.drain(..).rev() {
+            let p = &mut pairs[i];
+            if p.touching {
+                s.pending.push(p);
             }
-        });
-        s.pending.sort_canonical();
-        Ok(())
+            for body in p.bodies {
+                if let Some(island) = self.islands.island_of(body.index) {
+                    self.islands.mark_edge_removed(island);
+                }
+            }
+            p.shapes[0] = ShapeId::NULL;
+            s.contacts.retired += 1;
+        }
     }
     fn ingest(&mut self) -> Res {
         let b = &mut self.broad;
@@ -1006,6 +1150,9 @@ impl<P: WorldPos3> World3dCore<P> {
         hooks: Option<&dyn PhysicsHooks3d>,
     ) -> Res {
         self.broad.hook_cache.clear();
+        if self.s.contacts.compact() {
+            self.broad.contact_index.reset();
+        }
         self.wake_swept(dt, filter, hooks)?;
         let mut unchanged;
         let mut persistent;
@@ -1321,6 +1468,7 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         if !persistent {
             ::core::mem::swap(&mut s.contacts, &mut b.next);
+            b.contact_index.reset();
         }
         if s.config.enable_determinism_log {
             let mut h = CanonicalHasher::new("pairs");
@@ -1358,56 +1506,7 @@ impl<P: WorldPos3> World3dCore<P> {
     ) -> Res {
         let c = self.s.config;
         self.broad.sleep.clear();
-        // All sweeps read the same start poses and integrated trajectories, even
-        // when target indices precede the bullet in the dense set.
-        let staged = self.solver.tracks.kinematic || self.solver.tracks.bullets;
-        self.broad.moving.clear();
-        if staged {
-            let awake = &self.s.sets.awake_set;
-            for (i, b) in awake.sims.iter().enumerate() {
-                let slot = self.s.slot(b.id)?;
-                if !self.solver.tracks.bullets && slot.body_type() != BodyType::Kinematic {
-                    continue;
-                }
-                let v = awake.states[i];
-                let mut cursor = b.head;
-                while let Some(id) = cursor {
-                    let sh = self.s.shape(id)?;
-                    cursor = sh.next;
-                    let a = self.s.bounds(sh);
-                    let d = v.delta_pos;
-                    let mut area = a.union(Aabb3::new(a.min + d, a.max + d));
-                    for &(p, _) in self.solver.path(i) {
-                        area = area.union(Aabb3::new(a.min + p, a.max + p));
-                    }
-                    if v.delta_rot != Quat::IDENTITY {
-                        let c = b.com().to_dvec3().sub_to_f32(DVec3::ZERO);
-                        let r = Vec3::splat((a.min - c).abs().max((a.max - c).abs()).length());
-                        area = area.union(Aabb3::new(
-                            c - r + d.min(Vec3::ZERO),
-                            c + r + d.max(Vec3::ZERO),
-                        ));
-                        for &(p, _) in self.solver.path(i) {
-                            area = area.union(Aabb3::new(c - r + p, c + r + p));
-                        }
-                    }
-                    self.broad.moving.push((id.index, area));
-                }
-            }
-            self.broad.swept_states.clear();
-            for i in 0..self.s.sets.awake_set.sims.len() {
-                let b = self.s.sets.awake_set.sims[i];
-                let mut v = self.s.sets.awake_set.states[i];
-                if self.s.slot(b.id)?.body_type() == BodyType::Dynamic && v.flags == 0 {
-                    self.sweep(&b, &mut v, filter, hooks)?;
-                }
-                self.broad.swept_states.push(v);
-            }
-            ::core::mem::swap(
-                &mut self.broad.swept_states,
-                &mut self.s.sets.awake_set.states,
-            );
-        }
+        let staged = self.stage_sweeps(filter, scheduler, hooks)?;
         let awake = &mut self.s.sets.awake_set;
         let slots = &self.s.slots;
         let shapes = &self.s.shapes;
@@ -1435,7 +1534,8 @@ impl<P: WorldPos3> World3dCore<P> {
                         continue;
                     }
                     let d = sh.data();
-                    if slot.body_type() == BodyType::Dynamic
+                    if !staged
+                        && slot.body_type() == BodyType::Dynamic
                         && (v.delta_pos != Vec3::ZERO
                             || (slot.flags() & body_flags::IS_BULLET != 0
                                 && v.delta_rot != Quat::IDENTITY))
@@ -1574,6 +1674,11 @@ impl<P: WorldPos3> World3dCore<P> {
         if !self.broad.sleep.is_empty() {
             self.freeze_ready()?;
         }
+        if self.broad.contact_index.used_by_edits {
+            self.broad
+                .contact_index
+                .update(&self.s.contacts.pairs, self.s.slots.len());
+        }
         Ok(())
     }
     // A body can accumulate at most dt of quiet time. Reserve writes for
@@ -1640,7 +1745,7 @@ impl<P: WorldPos3> World3dCore<P> {
         let retained = &mut self.broad.next;
         retained.clear();
         let contacts = &mut self.s.contacts;
-        for &p in &contacts.pairs {
+        for &p in contacts.live_pairs() {
             let w = contacts.warm(&p);
             if let Some(i) = p.bodies.into_iter().find_map(job) {
                 Arc::get_mut(&mut jobs[i]).ok_or(BAD)?.contacts.add(p, w);
@@ -1649,6 +1754,7 @@ impl<P: WorldPos3> World3dCore<P> {
             }
         }
         ::core::mem::swap(contacts, retained);
+        self.broad.contact_index.reset();
         self.s.links.retain(|j| {
             if let Some(i) = job(j.desc.body_a).or_else(|| job(j.desc.body_b))
                 && let Some(dst) = Arc::get_mut(&mut jobs[i])
@@ -1725,7 +1831,7 @@ impl<P: WorldPos3> World3dCore<P> {
         patch: usize,
     ) -> Option<ContactImpulse3d> {
         let c = &self.s.contacts;
-        let p = c.pairs.iter().find(|p| p.shapes == [a.min(b), a.max(b)])?;
+        let p = c.live_pairs().find(|p| p.shapes == [a.min(b), a.max(b)])?;
         let w = c.warm(p).get(patch)?;
         Some(ContactImpulse3d {
             normal: w.normal,
