@@ -12,13 +12,13 @@ readme = "README.md"
 keywords = ["physics", "gamedev", "simd", "deterministic", "wasm"]
 categories = ["game-engines", "simulation", "wasm", "no-std"]
 include = [
-    "src/**",
-    "examples/**",
-    "tests/**",
-    "README.md",
-    "CHANGELOG.md",
-    "LICENSE-APACHE",
-    "LICENSE-MIT",
+    "/src/**",
+    "/examples/**",
+    "/tests/**",
+    "/README.md",
+    "/CHANGELOG.md",
+    "/LICENSE-APACHE",
+    "/LICENSE-MIT",
 ]
 
 [package.metadata.docs.rs]
