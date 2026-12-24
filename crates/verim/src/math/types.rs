@@ -8,26 +8,6 @@ use super::scalar::{
 };
 use super::trig::{acos, atan2, sin_cos, slerp_sines};
 
-#[path = "../simd/kernels.rs"]
-pub(crate) mod kernels;
-pub use kernels::powf_simd;
-
-impl super::Mat4 {
-    /// Multiplies columns with pairwise sums, grouping X with Y and Z with W.
-    /// This rounding order can differ from the storage-order `*` operator.
-    #[inline]
-    pub fn mul_mat4(self, rhs: Self) -> Self {
-        kernels::multiply(kernels::Native4, self, rhs)
-    }
-
-    /// Returns the binary32 adjugate inverse, or zero for a singular matrix.
-    /// Uses [Self::inverse_or_zero] for poorly conditioned determinants or overflow.
-    #[inline]
-    pub fn inverse(self) -> Self {
-        kernels::inverse(kernels::Native4, self)
-    }
-}
-
 /// 2D single-precision vector (`#[repr(C)]` layout matching `glam::Vec2`).
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
@@ -1054,32 +1034,14 @@ impl Quat {
 
     /// Shortest-arc spherical interpolation between unit quaternions.
     ///
-    /// Uses [Self::nlerp] when the aligned dot product exceeds `0.9995`. Interior results
-    /// are normalized with signed zeros cleared. Both endpoints are returned verbatim.
+    /// Uses [Self::nlerp] when the aligned dot product is at least `0.9995`. Interior points
+    /// in `[0.0, 1.0]` evaluate one `sin_cos` pair and normalize the resulting blend; endpoints
+    /// are returned verbatim and signed zeros are cleared on interior results.
     #[inline(always)]
     pub fn slerp(self, rhs: Self, t: f32) -> Self {
-        self.slerp_impl::<false>(rhs, t)
-    }
-
-    /// Shortest-arc interpolation using one sine/cosine pair for interior points.
-    ///
-    /// Preserves endpoints verbatim and uses normalized linear interpolation at
-    /// aligned dots of at least 0.9995. Rounding may differ from [Self::slerp].
-    #[inline(always)]
-    pub fn slerp_fast(self, rhs: Self, t: f32) -> Self {
         if !(0.0..=1.0).contains(&t) {
             return self.slerp_extrapolate(rhs, t);
         }
-        self.slerp_impl::<true>(rhs, t)
-    }
-
-    #[cold]
-    fn slerp_extrapolate(self, rhs: Self, t: f32) -> Self {
-        self.slerp(rhs, t)
-    }
-
-    #[inline(always)]
-    fn slerp_impl<const FAST: bool>(self, rhs: Self, t: f32) -> Self {
         if t == 0.0 {
             return self;
         }
@@ -1089,16 +1051,26 @@ impl Quat {
         let dot = self.dot(rhs);
         let (a, b) = self.shortest_arc(rhs, dot);
         let aligned_dot = abs_f32(dot);
-        let (left, right) = if aligned_dot > 0.9995 || (FAST && aligned_dot == 0.9995) {
+        let (left, right) = if aligned_dot >= 0.9995 {
             (1.0 - t, t)
-        } else if FAST {
+        } else {
             let theta = Self::interpolation_angle(aligned_dot);
             let (sin_t, cos_t) = sin_cos(t * theta);
             let sin_theta = sqrt_f32(1.0 - aligned_dot * aligned_dot);
             // The common positive divisor cancels in the final normalization.
             (sin_theta * cos_t - aligned_dot * sin_t, sin_t)
+        };
+        a.normalized_blend(b, left, right)
+    }
+
+    #[cold]
+    fn slerp_extrapolate(self, rhs: Self, t: f32) -> Self {
+        let dot = self.dot(rhs);
+        let (a, b) = self.shortest_arc(rhs, dot);
+        let aligned_dot = abs_f32(dot);
+        let (left, right) = if aligned_dot > 0.9995 {
+            (1.0 - t, t)
         } else {
-            // Keep the original weights for replay compatibility and extrapolation.
             let theta = acos(aligned_dot);
             let [left, right, denom] = slerp_sines((1.0 - t) * theta, t * theta, theta);
             (left / denom, right / denom)

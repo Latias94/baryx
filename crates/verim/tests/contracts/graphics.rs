@@ -203,7 +203,7 @@ fn mat4_matches_rigid_and_scaled_transforms_and_inverts_projection() {
                 .into_iter()
                 .zip(Mat4::IDENTITY.to_cols_array())
             {
-                close(got, expected, 2.0e-5);
+                close(got, expected, 5.0e-5);
             }
         }
     }

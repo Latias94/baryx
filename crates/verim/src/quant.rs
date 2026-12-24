@@ -74,7 +74,8 @@ fn pack_quat<const BITS: u32>(q: Quat) -> u64 {
     let largest = if ax.max(ay) < az.max(aw) { zw } else { xy };
     let max_code = (1_u32 << (BITS - 1)) - 1;
     let scale = (f64::from(max_code) * SQRT_2) / quat_sqrt(length_squared);
-    let scale = scale.copysign(f64::from(values[largest]));
+    let sign = u64::from(values[largest].to_bits() & 0x8000_0000) << 32;
+    let scale = f64::from_bits(scale.to_bits() | sign);
     let encode = |v: f64| {
         // Retained magnitudes are bounded by length / sqrt(2). At this bias
         // one ULP is one code, so the low bits give the signed RNE field directly.

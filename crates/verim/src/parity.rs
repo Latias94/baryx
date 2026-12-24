@@ -151,6 +151,7 @@ impl SimdDispatch for TrigAndExp {
                 exp_simd(s, x),
                 log2_simd(s, x),
                 ln_simd(s, x),
+                powf_simd(s, x, other),
             ];
             let bits = results.map(|v| {
                 let mut bits = [0; MAX_SIMD_LANES];

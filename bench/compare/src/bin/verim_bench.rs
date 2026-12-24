@@ -542,26 +542,14 @@ impl SimdDispatch for &Transcendentals {
             #[inline(always)]
             |s, x| verim::ln_simd(s, x),
         );
-        let lane_map = format!("{label}, scalar lanes");
-        // Verim has no powf_simd entry point. Preserve its binary64 intermediates by mapping
-        // powf per lane, with the same SIMD loads/stores as the other batched operations.
         binary_wide(
             s,
             "powf",
-            &lane_map,
+            &label,
             &self.base,
             &self.exponent,
             #[inline(always)]
-            |s, a, b| {
-                let mut bases = [0.0; MAX_SIMD_LANES];
-                let mut exponents = [0.0; MAX_SIMD_LANES];
-                s.store_f32s(a, &mut bases);
-                s.store_f32s(b, &mut exponents);
-                for i in 0..S::LANES {
-                    bases[i] = verim::powf(bases[i], exponents[i]);
-                }
-                s.load_f32s(&bases)
-            },
+            |s, a, b| verim::powf_simd(s, a, b),
         );
     }
 }

@@ -425,7 +425,7 @@ fn is_finite_and_active_lanes_mask_match_contract() {
 #[test]
 fn mat4_pairwise_products_and_cofactors_match_scalar_bits() {
     use super::Scalar4Token;
-    use crate::math::{Mat4, Vec3, Vec4, kernels};
+    use crate::math::{Mat4, Vec3, Vec4};
     let _guard = DeterministicFpGuard::enter();
     let bits = |m: Mat4| m.to_cols_array().map(f32::to_bits);
     let mut seed = 0xab57_0081_u32;
@@ -438,23 +438,40 @@ fn mat4_pairwise_products_and_cofactors_match_scalar_bits() {
     };
     for _ in 0..if cfg!(miri) { 4 } else { 1024 } {
         let (a, b) = (matrix(), matrix());
-        let product = a.mul_mat4(b);
-        assert_eq!(bits(product), bits(kernels::multiply(Scalar4Token, a, b)));
+        let product = a * b;
+        assert_eq!(bits(product), bits(a.mul_mat4(b)));
+        assert_eq!(bits(product), bits(Mat4::mul_mat4_with(Scalar4Token, a, b)));
+        assert_eq!(
+            [
+                (a * b.x_axis).x,
+                (a * b.x_axis).y,
+                (a * b.x_axis).z,
+                (a * b.x_axis).w,
+            ]
+            .map(f32::to_bits),
+            [
+                product.x_axis.x,
+                product.x_axis.y,
+                product.x_axis.z,
+                product.x_axis.w,
+            ]
+            .map(f32::to_bits)
+        );
         let (lhs, rhs) = (a.to_cols_array(), b.to_cols_array());
         for (i, got) in product.to_cols_array().into_iter().enumerate() {
             let term = |k: usize| lhs[4 * k + i % 4] * rhs[i / 4 * 4 + k];
             let expected = (term(0) + term(1)) + (term(2) + term(3));
             assert_eq!(got.to_bits(), expected.to_bits());
         }
-        let inv = a.inverse();
-        assert_eq!(bits(inv), bits(kernels::inverse(Scalar4Token, a)));
-        for product in [a.mul_mat4(inv), inv.mul_mat4(a)] {
+        let inv = a.inverse_or_zero();
+        assert_eq!(bits(inv), bits(Mat4::inverse_with(Scalar4Token, a)));
+        for product in [a * inv, inv * a] {
             for (v, e) in product
                 .to_cols_array()
                 .into_iter()
                 .zip(Mat4::IDENTITY.to_cols_array())
             {
-                assert!((v - e).abs() < 1.0e-6);
+                assert!(crate::abs_f32(v - e) < 1.0e-6);
             }
         }
     }
@@ -462,10 +479,10 @@ fn mat4_pairwise_products_and_cofactors_match_scalar_bits() {
     let mixed = Mat4::from_cols_array(&[
         2.0, -2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
     ]);
-    assert_eq!(huge.mul_mat4(mixed).x_axis.x.to_bits(), f32::NAN.to_bits());
+    assert_eq!((huge * mixed).x_axis.x.to_bits(), f32::NAN.to_bits());
     assert_eq!(
-        bits(huge.mul_mat4(mixed)),
-        bits(kernels::multiply(Scalar4Token, huge, mixed))
+        bits(huge * mixed),
+        bits(Mat4::mul_mat4_with(Scalar4Token, huge, mixed))
     );
     for m in [
         Mat4::ZERO,
@@ -477,7 +494,7 @@ fn mat4_pairwise_products_and_cofactors_match_scalar_bits() {
         Mat4::from_scale(Vec3::splat(f32::INFINITY)),
         Mat4::from_scale(Vec3::splat(f32::NAN)),
     ] {
-        assert_eq!(bits(m.inverse()), bits(m.inverse_or_zero()));
+        assert_eq!(bits(m.inverse_or_zero()), bits(m.inverse_or_zero_f64()));
     }
 }
 
@@ -594,18 +611,18 @@ fn powf_simd_matches_scalar_in_mixed_lanes() {
 #[test]
 #[cfg(all(feature = "std", not(miri)))]
 #[allow(clippy::disallowed_methods)] // Independent binary64 unit-circle oracle.
-fn slerp_fast_follows_the_short_arc_and_preserves_endpoints() {
+fn slerp_follows_the_short_arc_and_preserves_endpoints() {
     use crate::Quat;
     let bits = |q: Quat| [q.x, q.y, q.z, q.w].map(f32::to_bits);
     let a = Quat::from_xyzw(-0.0, 0.0, 0.0, 1.0);
     for i in 0..=2048 {
         let theta = core::f64::consts::FRAC_PI_2 * f64::from(i) / 2048.0;
         let b = Quat::from_xyzw(theta.sin() as f32, -0.0, 0.0, theta.cos() as f32);
-        assert_eq!(bits(a.slerp_fast(-b, 0.0)), bits(a));
-        assert_eq!(bits(a.slerp_fast(-b, 1.0)), bits(-b));
+        assert_eq!(bits(a.slerp(-b, 0.0)), bits(a));
+        assert_eq!(bits(a.slerp(-b, 1.0)), bits(-b));
         for t in [0.001, 0.125, 0.25, 0.5, 0.875, 0.999] {
-            let q = a.slerp_fast(b, t);
-            assert_eq!(bits(q), bits(a.slerp_fast(-b, t)));
+            let q = a.slerp(b, t);
+            assert_eq!(bits(q), bits(a.slerp(-b, t)));
             assert_eq!([q.y.to_bits(), q.z.to_bits()], [0, 0]);
             assert!((q.dot(q) - 1.0).abs() < 4.0e-7);
             let angle = f64::from(t) * theta;
@@ -615,7 +632,7 @@ fn slerp_fast_follows_the_short_arc_and_preserves_endpoints() {
     }
     let w = 0.9995_f32;
     let b = Quat::from_xyzw((1.0 - w * w).sqrt(), 0.0, 0.0, w);
-    assert_eq!(bits(a.slerp_fast(b, 0.25)), bits(a.nlerp(b, 0.25)));
+    assert_eq!(bits(a.slerp(b, 0.25)), bits(a.nlerp(b, 0.25)));
 }
 
 #[test]
@@ -672,8 +689,8 @@ fn smallest_three_preserves_wire_codes_and_round_trip() {
         }
         if q.dot(q) > 1.0e-20 {
             let unit = q.normalize();
-            assert!(unit.dot(unpack_quat_smallest_three_u32(a)).abs() > 0.99999);
-            assert!(unit.dot(unpack_quat_smallest_three_u64(b)).abs() > 0.99999);
+            assert!(crate::abs_f32(unit.dot(unpack_quat_smallest_three_u32(a))) > 0.99999);
+            assert!(crate::abs_f32(unit.dot(unpack_quat_smallest_three_u64(b))) > 0.99999);
         }
     }
 }
@@ -681,7 +698,7 @@ fn smallest_three_preserves_wire_codes_and_round_trip() {
 #[test]
 #[cfg(all(feature = "std", not(miri)))]
 #[allow(clippy::disallowed_methods)] // Independent binary64 spherical weights.
-fn slerp_fast_matches_random_binary64_rotations() {
+fn slerp_matches_random_binary64_rotations() {
     use crate::Quat;
     let mut seed = 0x3b26_9991_u32;
     let mut next = || {
@@ -698,7 +715,7 @@ fn slerp_fast_matches_random_binary64_rotations() {
         let mut quat = || Quat::from_xyzw(next(), next(), next(), next()).normalize();
         let (a, b) = (quat(), quat());
         let t = next().abs();
-        let result = components(a.slerp_fast(b, t));
+        let result = components(a.slerp(b, t));
         let (a, b, t) = (unit(a), unit(b), f64::from(t));
         let dot = a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>();
         let theta = dot.abs().acos();

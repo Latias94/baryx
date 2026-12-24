@@ -37,7 +37,7 @@ const LOG_POLY: [f64; 7] = [
     1.000_000_000_000_000_2,
 ];
 
-#[inline]
+#[inline(always)]
 fn horner(x: f64, [leading, rest @ ..]: [f64; 7]) -> f64 {
     rest.into_iter().fold(leading, |sum, coeff| sum * x + coeff)
 }
@@ -314,4 +314,70 @@ pub fn powf(x: f32, y: f32) -> f32 {
         exp2_wide(f64::from(y) * log2_wide(magnitude))
     };
     if negative { -result } else { result }
+}
+
+#[inline(always)]
+fn pow_reduced(m: f32, exponent: f32, y: f32) -> f32 {
+    let m = f64::from(m);
+    let u = (m - 1.0) / (m + 1.0);
+    let log = f64::from(exponent) + (2.0 * LOG2_E) * (u * horner(u * u, LOG_POLY));
+    let z = f64::from(y) * log;
+    // Saturation at these exact powers also handles gradual underflow. The
+    // low bits of the biased RNE result supply the binary64 exponent directly.
+    let z = if z < -150.0 { -150.0 } else { z };
+    let z = if z > 128.0 { 128.0 } else { z };
+    const BIAS: f64 = 6_755_399_441_055_744.0;
+    let rounded = z + BIAS;
+    let f = z - (rounded - BIAS);
+    let scale = f64::from_bits(rounded.to_bits().wrapping_add(1023) << 52);
+    ((1.0 + f * horner(f, EXP2_POLY)) * scale) as f32
+}
+
+/// Applies [powf] independently to each SIMD lane with identical bits, binary64 range reduction,
+/// and IEEE-754 special cases. Dispatch the enclosing loop with [crate::simd::dispatch_simd].
+#[inline(always)]
+pub fn powf_simd<S: Simd>(s: S, x: S::F32s, y: S::F32s) -> S::F32s {
+    let normal = s.mask_and(
+        s.cmp_ge(x, s.splat_f32(f32::MIN_POSITIVE)),
+        s.cmp_lt(x, s.splat_f32(f32::INFINITY)),
+    );
+    let valid = s.mask_and(normal, s.cmp_lt(s.abs(y), s.splat_f32(f32::INFINITY)));
+    // Carry into the exponent at the first binary32 significand *above*
+    // sqrt(2). The scalar comparison promotes its operand to binary64.
+    const CUTOFF: u32 = 0x0035_04f4;
+    let shifted = s.add_u32(s.f32_to_bits(x), s.splat_u32(0x0080_0000 - CUTOFF));
+    let biased = s.shr_u32::<23>(shifted);
+    let fraction = s.bit_and_u32(shifted, s.splat_u32(0x007f_ffff));
+    let m = s.bits_to_f32(s.add_u32(fraction, s.splat_u32(0x3f00_0000 + CUTOFF)));
+    let e = s.i32_to_f32(s.sub_u32(biased, s.splat_u32(127)));
+    let lanes = |v| {
+        let mut r = [0.0; crate::simd::MAX_SIMD_LANES];
+        s.store_f32s(v, &mut r);
+        r
+    };
+    let (m, e, powers) = (lanes(m), lanes(e), lanes(y));
+    // Simd has no f64 registers. Keep this fixed-size map branch-free so
+    // LLVM packs it into two groups of four doubles on AVX2 (pairs on SSE2).
+    let mut results: [f32; crate::simd::MAX_SIMD_LANES] =
+        core::array::from_fn(|i| pow_reduced(m[i], e[i], powers[i]));
+    let exceptions = s.bitmask(s.mask_not(valid));
+    if exceptions != 0 {
+        repair_powers(&mut results, lanes(x), powers, exceptions);
+    }
+    s.load_f32s(&results)
+}
+
+#[cold]
+fn repair_powers(
+    out: &mut [f32; crate::simd::MAX_SIMD_LANES],
+    bases: [f32; crate::simd::MAX_SIMD_LANES],
+    powers: [f32; crate::simd::MAX_SIMD_LANES],
+    mut mask: u32,
+) {
+    // Only exceptional lanes need the full signed-zero, integer and NaN rules.
+    while mask != 0 {
+        let i = mask.trailing_zeros() as usize;
+        out[i] = powf(bases[i], powers[i]);
+        mask &= mask - 1;
+    }
 }
