@@ -3253,7 +3253,11 @@ impl World2dF64 {
     /// Restore authoritative positions only after successful extension decoding.
     pub fn restore_snapshot(&mut self, snapshot: &World2dF64Snapshot) -> Result<(), PhysicsError> {
         self.inner.restore_snapshot(&snapshot.inner)?;
+        self.previous.clear();
         self.moves.clear();
+        self.inner.moved_bodies.clear();
+        self.inner.events.clear_preserving_capacity();
+        self.inner.last_log.clear();
         self.origin = snapshot.origin;
         self.world_positions.clear();
         self.world_positions

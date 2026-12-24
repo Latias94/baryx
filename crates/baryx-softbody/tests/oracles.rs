@@ -230,6 +230,92 @@ fn coincident_particles_separate_and_bounds_include_radii() {
 }
 
 #[test]
+fn coincident_distance_constraint_uses_rest_direction() {
+    let mut w = World3d::new();
+    w.set_gravity(Vec3::ZERO).unwrap();
+    let asset = SoftBodyAsset3d::try_new(
+        vec![Vec3::ZERO, Vec3::ZERO],
+        vec![1.; 2],
+        vec![0.; 2],
+        vec![DistanceConstraint3d::new([0, 1], 1., 0.)],
+        vec![],
+        vec![],
+    )
+    .unwrap();
+    let mut s = sheet(
+        &mut w,
+        asset,
+        Vec3::ZERO,
+        SoftBodyConfig3d {
+            substeps: 1,
+            iterations: 1,
+            ..Default::default()
+        },
+    );
+    s.step(&mut w, DT).unwrap();
+    let delta = s.particle_positions()[1] - s.particle_positions()[0];
+    assert!(delta.is_finite() && (delta.length() - 1.).abs() < 1e-6);
+}
+
+#[test]
+fn very_large_compliance_stays_finite_for_all_constraint_families() {
+    let mut w = World3d::new();
+    w.set_gravity(Vec3::ZERO).unwrap();
+    let asset = SoftBodyAsset3d::try_new(
+        vec![Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z],
+        vec![1.; 4],
+        vec![0.; 4],
+        vec![DistanceConstraint3d::new([0, 1], 1., 1e30)],
+        vec![BendingConstraint3d::new([0, 1, 2, 3], 0., 1e30)],
+        vec![VolumeConstraint3d::new([0, 1, 2, 3], 1. / 6., 1e30)],
+    )
+    .unwrap();
+    let mut s = sheet(
+        &mut w,
+        asset,
+        Vec3::ZERO,
+        SoftBodyConfig3d {
+            substeps: 1,
+            iterations: 1,
+            ..Default::default()
+        },
+    );
+    s.step(&mut w, 1e-5).unwrap();
+    assert!(s.particle_positions().iter().all(|p| p.is_finite()));
+}
+
+#[test]
+fn one_iteration_inverted_tetrahedron_recovers_orientation_with_high_compliance() {
+    let mut w = World3d::new();
+    w.set_gravity(Vec3::ZERO).unwrap();
+    let asset = SoftBodyAsset3d::try_new(
+        vec![Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z],
+        vec![1.; 4],
+        vec![0.; 4],
+        vec![],
+        vec![],
+        vec![VolumeConstraint3d::new([0, 1, 2, 3], 1. / 6., 1e30)],
+    )
+    .unwrap();
+    let mut s = sheet(
+        &mut w,
+        asset,
+        Vec3::ZERO,
+        SoftBodyConfig3d {
+            substeps: 1,
+            iterations: 1,
+            ..Default::default()
+        },
+    );
+    s.set_particle_pin(3, -Vec3::Z).unwrap();
+    s.clear_particle_pin(3).unwrap();
+    s.step(&mut w, DT).unwrap();
+    let x = s.particle_positions();
+    let volume = (x[1] - x[0]).cross(x[2] - x[0]).dot(x[3] - x[0]);
+    assert!(volume > 0.);
+}
+
+#[test]
 fn slack_chain_settles_to_a_symmetric_catenary() {
     let mut w = World3d::new();
     let n = 17;

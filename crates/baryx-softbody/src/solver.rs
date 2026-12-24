@@ -8,13 +8,15 @@ use alloc::{vec, vec::Vec};
 use baryx_3d::{TaskScheduler, Vec3, World3dCore, WorldPos3};
 use baryx_foundation::simd::{SimdLevel, dispatch_simd};
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn project(
     x: &mut [Vec3],
     w: &[f32],
     ids: [usize; 4],
     g: [Vec3; 4],
     c: f32,
-    alpha: f32,
+    compliance: f32,
+    hh: f32,
     lambda: &mut f32,
 ) {
     let mut sum = 0.;
@@ -24,7 +26,7 @@ pub(crate) fn project(
     if sum <= 1e-30 {
         return;
     }
-    let dl = (-c - alpha * *lambda) / (sum + alpha);
+    let dl = (-c * hh - compliance * *lambda) / (sum * hh + compliance);
     *lambda += dl;
     for (i, n) in ids.into_iter().zip(g) {
         x[i] += n * (dl * w[i]);

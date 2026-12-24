@@ -123,6 +123,19 @@ impl ReconcilePolicy {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn position_limit_uses_inclusive_f64_squared_boundary() {
+        let p = ReconcilePolicy::default();
+        let d = f64::from(p.position_snap_threshold);
+        assert!(p.allows_soft(d.next_down() * d.next_down(), 0.));
+        assert!(p.allows_soft(d * d, 0.));
+        assert!(!p.allows_soft(d.next_up() * d.next_up(), 0.));
+    }
+}
+
 /// How an authoritative update was applied.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReconcileOutcome {

@@ -1,8 +1,14 @@
 use crate::{Result, finite, require, solver::project};
 use baryx_3d::Vec3;
 
-// A discrete isometric bending stencil. Weight the two altitudes by the
-// opposite rest height, so their sum vanishes on any flat rest hinge.
+/// Fixed-rest-stencil isometric bending residual.
+///
+/// For edge a-b, let h_c and h_d be the in-plane altitudes of c and d, and
+/// H_c and H_d their positive rest heights. The residual vector is
+/// r = -s (b-a) + p (c-a) + q (d-a), with p = H_d / (H_c + H_d),
+/// q = H_c / (H_c + H_d), and s = p h_c + q h_d. The opposite vertices
+/// remain coupled in-plane even for a flat hinge because these coefficients
+/// are fixed from rest geometry.
 pub(crate) fn coefficients([a, b, c, d]: [Vec3; 4]) -> Result<[f32; 4]> {
     let e = b - a;
     let len = e.length_squared();
@@ -42,7 +48,8 @@ pub(crate) fn solve(
         row.vertices,
         k.map(|v| normal * v),
         len - row.rest_length,
-        row.compliance / hh,
+        row.compliance,
+        hh,
         lambda,
     );
 }

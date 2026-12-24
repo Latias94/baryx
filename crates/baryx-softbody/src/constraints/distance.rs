@@ -71,18 +71,17 @@ impl SimdDispatch for Pass<'_> {
                     }
                     let [x, y, z, rest, w, c, old] = data.map(|v| s.load_f32s(&v));
                     let len = s.sqrt(s.add(s.add(s.mul(x, x), s.mul(y, y)), s.mul(z, z)));
-                    let alpha = s.div(c, s.splat_f32(self.hh));
-                    let den = s.add(w, alpha);
+                    let den = s.add(s.mul(w, s.splat_f32(self.hh)), c);
                     let zero = s.splat_f32(0.);
                     let one = s.splat_f32(1.);
                     let mask = s.mask_and(
                         s.active_lanes_mask(group.len()),
-                        s.mask_and(s.cmp_gt(len, s.splat_f32(1e-20)), s.cmp_gt(w, zero)),
+                        s.mask_and(s.cmp_ge(len, zero), s.cmp_gt(w, zero)),
                     );
                     let dl = s.select(
                         mask,
                         s.div(
-                            s.sub(s.sub(rest, len), s.mul(alpha, old)),
+                            s.sub(s.mul(s.sub(rest, len), s.splat_f32(self.hh)), s.mul(c, old)),
                             s.select(mask, den, one),
                         ),
                         zero,
@@ -90,7 +89,7 @@ impl SimdDispatch for Pass<'_> {
                     let mut delta = [0.; 8];
                     let mut scale = [0.; 8];
                     s.store_f32s(dl, &mut delta);
-                    s.store_f32s(s.div(dl, s.select(mask, len, one)), &mut scale);
+                    s.store_f32s(dl, &mut scale);
                     for lane in 0..group.len() {
                         let out = &self.out[batch * S::LANES + lane];
                         out.dl.store(delta[lane].to_bits(), Relaxed);
@@ -106,7 +105,23 @@ impl SimdDispatch for Pass<'_> {
             }
             for (&id, out) in ids.iter().zip(self.out) {
                 let [i, j] = self.asset.distances[id].vertices;
-                let correction = (self.x[j] - self.x[i]) * f32::from_bits(out.scale.load(Relaxed));
+                let r = self.x[j] - self.x[i];
+                let len = r.length();
+                let dl = f32::from_bits(out.scale.load(Relaxed));
+                let direction = if len > 1e-20 {
+                    r * (1. / len)
+                } else {
+                    let rest = self.asset.rest[j] - self.asset.rest[i];
+                    let rest_len = rest.length();
+                    if rest_len > 1e-20 {
+                        rest * (1. / rest_len)
+                    } else if (i ^ j) & 1 == 0 {
+                        Vec3::X
+                    } else {
+                        Vec3::Y
+                    }
+                };
+                let correction = direction * dl;
                 self.lambda[id] += f32::from_bits(out.dl.load(Relaxed));
                 self.x[i] -= correction * self.weights[i];
                 self.x[j] += correction * self.weights[j];

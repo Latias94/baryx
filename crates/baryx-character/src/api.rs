@@ -186,8 +186,7 @@ macro_rules! controller_accessors {
             use baryx_core::ReconcileOutcome;
             policy.validate()?;
             finite(Position::finite(position) && velocity.is_finite())?;
-            let delta = Position::difference(position, self.position());
-            if !policy.allows_soft(f64::from(delta.length_squared()), 0.) {
+            if !policy.allows_soft(Position::distance_squared(position, self.position()), 0.) {
                 self.set_position(position)?;
                 self.state.velocity = velocity.flush_subnormal();
                 return Ok(ReconcileOutcome::Teleported);
