@@ -410,3 +410,292 @@ fn is_finite_and_active_lanes_mask_match_contract() {
         assert_eq!(actual_finite, expected_finite, "{level:?}");
     }
 }
+
+#[test]
+fn mat4_pairwise_products_and_cofactors_match_scalar_bits() {
+    use super::Scalar4Token;
+    use crate::math::{Mat4, Vec3, Vec4, kernels};
+    let _guard = DeterministicFpGuard::enter();
+    let bits = |m: Mat4| m.to_cols_array().map(f32::to_bits);
+    let mut seed = 0xab57_0081_u32;
+    let mut matrix = || {
+        Mat4::from_cols_array(&core::array::from_fn(|i| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let value = (seed as i32 as f32) * (1.0 / 2_147_483_648.0);
+            if i % 5 == 0 { value + 5.0 } else { value }
+        }))
+    };
+    for _ in 0..if cfg!(miri) { 4 } else { 1024 } {
+        let (a, b) = (matrix(), matrix());
+        let product = a.mul_mat4(b);
+        assert_eq!(bits(product), bits(kernels::multiply(Scalar4Token, a, b)));
+        let (lhs, rhs) = (a.to_cols_array(), b.to_cols_array());
+        for (i, got) in product.to_cols_array().into_iter().enumerate() {
+            let term = |k: usize| lhs[4 * k + i % 4] * rhs[i / 4 * 4 + k];
+            let expected = (term(0) + term(1)) + (term(2) + term(3));
+            assert_eq!(got.to_bits(), expected.to_bits());
+        }
+        let inv = a.inverse();
+        assert_eq!(bits(inv), bits(kernels::inverse(Scalar4Token, a)));
+        for product in [a.mul_mat4(inv), inv.mul_mat4(a)] {
+            for (v, e) in product
+                .to_cols_array()
+                .into_iter()
+                .zip(Mat4::IDENTITY.to_cols_array())
+            {
+                assert!((v - e).abs() < 1.0e-6);
+            }
+        }
+    }
+    let huge = Mat4::from_cols_array(&[f32::MAX; 16]);
+    let mixed = Mat4::from_cols_array(&[
+        2.0, -2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    ]);
+    assert_eq!(huge.mul_mat4(mixed).x_axis.x.to_bits(), f32::NAN.to_bits());
+    assert_eq!(
+        bits(huge.mul_mat4(mixed)),
+        bits(kernels::multiply(Scalar4Token, huge, mixed))
+    );
+    for m in [
+        Mat4::ZERO,
+        Mat4::IDENTITY,
+        Mat4::from_cols(Vec4::X, Vec4::X, Vec4::Z, Vec4::W),
+        Mat4::from_scale(Vec3::splat(1.0e-32)),
+        Mat4::from_scale(Vec3::splat(1.0e32)),
+        Mat4::from_scale(Vec3::new(1.0e-25, 1.0e-25, 1.0e30)),
+        Mat4::from_scale(Vec3::splat(f32::INFINITY)),
+        Mat4::from_scale(Vec3::splat(f32::NAN)),
+    ] {
+        assert_eq!(bits(m.inverse()), bits(m.inverse_or_zero()));
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Powers([f32; 8], [f32; 8]);
+
+impl SimdDispatch for Powers {
+    type Output = [u32; 8];
+    #[inline(always)]
+    fn call<S: Simd>(self, s: S) -> Self::Output {
+        let mut out = [0; 8];
+        for i in (0..8).step_by(S::LANES) {
+            let r = crate::powf_simd(s, s.load_f32s(&self.0[i..]), s.load_f32s(&self.1[i..]));
+            s.store_u32s(s.f32_to_bits(r), &mut out[i..]);
+        }
+        out
+    }
+}
+
+#[test]
+fn powf_simd_matches_scalar_in_mixed_lanes() {
+    let _guard = DeterministicFpGuard::enter();
+    let check = |p: Powers| {
+        let expected = core::array::from_fn(|i| crate::powf(p.0[i], p.1[i]).to_bits());
+        for level in core::iter::once(SimdLevel::Scalar4).chain(native_test_levels()) {
+            assert_eq!(
+                dispatch_simd(level, p),
+                expected,
+                "{level:?} {:?} {:?}",
+                p.0,
+                p.1
+            );
+        }
+    };
+    let bases = [
+        -0.0,
+        0.0,
+        -2.0,
+        -1.0,
+        1.0,
+        f32::NEG_INFINITY,
+        f32::INFINITY,
+        f32::NAN,
+    ];
+    for y in [
+        -0.0,
+        0.0,
+        -3.0,
+        0.5,
+        2.0,
+        3.0,
+        16_777_215.0,
+        16_777_216.0,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+    ] {
+        check(Powers(bases, [y; 8]));
+    }
+    let bases = [
+        f32::from_bits(1),
+        f32::MIN_POSITIVE,
+        crate::next_down_f32(1.0),
+        crate::next_up_f32(1.0),
+        f32::from_bits(0x3fb5_04f3),
+        f32::from_bits(0x3fb5_04f4),
+        2.0,
+        f32::MAX,
+    ];
+    for y in [
+        -f32::MAX,
+        -150.0,
+        -149.0,
+        -126.0,
+        0.0,
+        0.5,
+        1.0,
+        127.0,
+        128.0,
+        1.0e8,
+        f32::MAX,
+    ] {
+        check(Powers(bases, [y; 8]));
+    }
+    let mut seed = 0x4aad_70f5_u32;
+    let mut next = || {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        seed
+    };
+    for _ in 0..if cfg!(miri) { 2 } else { 2048 } {
+        let x = core::array::from_fn(|i| {
+            if i % 2 == 0 {
+                f32::from_bits(next() & 0x7fff_ffff)
+            } else {
+                0.125 + (next() >> 8) as f32 * (7.875 / 16_777_216.0)
+            }
+        });
+        let y = core::array::from_fn(|_| next() as i32 as f32 / 268_435_456.0);
+        check(Powers(x, y));
+        #[cfg(all(feature = "std", not(miri)))]
+        #[allow(clippy::disallowed_methods)] // Independent binary64 oracle.
+        for (x, y) in x.into_iter().zip(y) {
+            if x.is_finite() && x > 0.0 {
+                let reference = f64::from(x).powf(f64::from(y)) as f32;
+                assert!(
+                    crate::powf(x, y).to_bits().abs_diff(reference.to_bits()) <= 2,
+                    "{x}^{y}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[cfg(all(feature = "std", not(miri)))]
+#[allow(clippy::disallowed_methods)] // Independent binary64 unit-circle oracle.
+fn slerp_fast_follows_the_short_arc_and_preserves_endpoints() {
+    use crate::Quat;
+    let bits = |q: Quat| [q.x, q.y, q.z, q.w].map(f32::to_bits);
+    let a = Quat::from_xyzw(-0.0, 0.0, 0.0, 1.0);
+    for i in 0..=2048 {
+        let theta = core::f64::consts::FRAC_PI_2 * f64::from(i) / 2048.0;
+        let b = Quat::from_xyzw(theta.sin() as f32, -0.0, 0.0, theta.cos() as f32);
+        assert_eq!(bits(a.slerp_fast(-b, 0.0)), bits(a));
+        assert_eq!(bits(a.slerp_fast(-b, 1.0)), bits(-b));
+        for t in [0.001, 0.125, 0.25, 0.5, 0.875, 0.999] {
+            let q = a.slerp_fast(b, t);
+            assert_eq!(bits(q), bits(a.slerp_fast(-b, t)));
+            assert_eq!([q.y.to_bits(), q.z.to_bits()], [0, 0]);
+            assert!((q.dot(q) - 1.0).abs() < 4.0e-7);
+            let angle = f64::from(t) * theta;
+            assert!((f64::from(q.x) - angle.sin()).abs() < 2.0e-6);
+            assert!((f64::from(q.w) - angle.cos()).abs() < 2.0e-6);
+        }
+    }
+    let w = 0.9995_f32;
+    let b = Quat::from_xyzw((1.0 - w * w).sqrt(), 0.0, 0.0, w);
+    assert_eq!(bits(a.slerp_fast(b, 0.25)), bits(a.nlerp(b, 0.25)));
+}
+
+#[test]
+fn smallest_three_preserves_wire_codes_and_round_trip() {
+    use crate::{Quat, quant::*};
+    // Independent reference: omit the first maximum, normalize in binary64,
+    // then emit each signed field in component order.
+    #[cfg(feature = "std")]
+    fn reference(q: Quat, width: u32) -> u64 {
+        let a = [q.x, q.y, q.z, q.w].map(f64::from);
+        let mut index = 0;
+        for i in 1..4 {
+            if a[i].abs() > a[index].abs() {
+                index = i;
+            }
+        }
+        let len = crate::sqrt_f64(a.iter().map(|v| v * v).sum());
+        let limit = (1_i32 << (width - 1)) - 1;
+        let scale = (f64::from(limit) * core::f64::consts::SQRT_2 / len).copysign(a[index]);
+        let mut bits = index as u64;
+        let mut shift = 2;
+        for (i, v) in a.into_iter().enumerate() {
+            if i != index {
+                let code = (v * scale).round_ties_even() as i32;
+                bits |= (code as u64 & ((1 << width) - 1)) << shift;
+                shift += width;
+            }
+        }
+        bits
+    }
+    let mut seed = 0x9407_3ca1_u32;
+    let mut sample = || {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        seed as i32 as f32 / 2_147_483_648.0
+    };
+    let random = (0..if cfg!(miri) { 4 } else { 4096 })
+        .map(|_| Quat::from_xyzw(sample(), sample(), sample(), sample()));
+    for q in [
+        Quat::from_xyzw(-0.5, 0.5, -0.5, 0.5),
+        Quat::from_xyzw(f32::MAX, -f32::MAX, 1.0, -0.0),
+        Quat::from_xyzw(0.0, f32::from_bits(1), -f32::from_bits(1), 0.0),
+    ]
+    .into_iter()
+    .chain(random)
+    {
+        let a = pack_quat_smallest_three_u32(q);
+        let b = pack_quat_smallest_three_u64(q);
+        assert_eq!(a, pack_quat_smallest_three_u32(-q));
+        assert_eq!(b, pack_quat_smallest_three_u64(-q));
+        #[cfg(feature = "std")]
+        {
+            assert_eq!(u64::from(a), reference(q, 10));
+            assert_eq!(b, reference(q, 20));
+        }
+        if q.dot(q) > 1.0e-20 {
+            let unit = q.normalize();
+            assert!(unit.dot(unpack_quat_smallest_three_u32(a)).abs() > 0.99999);
+            assert!(unit.dot(unpack_quat_smallest_three_u64(b)).abs() > 0.99999);
+        }
+    }
+}
+
+#[test]
+#[cfg(all(feature = "std", not(miri)))]
+#[allow(clippy::disallowed_methods)] // Independent binary64 spherical weights.
+fn slerp_fast_matches_random_binary64_rotations() {
+    use crate::Quat;
+    let mut seed = 0x3b26_9991_u32;
+    let mut next = || {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        seed as i32 as f32 / 2_147_483_648.0
+    };
+    let components = |q: Quat| [q.x, q.y, q.z, q.w].map(f64::from);
+    let unit = |q| {
+        let v = components(q);
+        let norm = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+        v.map(|x| x / norm)
+    };
+    for _ in 0..4096 {
+        let mut quat = || Quat::from_xyzw(next(), next(), next(), next()).normalize();
+        let (a, b) = (quat(), quat());
+        let t = next().abs();
+        let result = components(a.slerp_fast(b, t));
+        let (a, b, t) = (unit(a), unit(b), f64::from(t));
+        let dot = a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>();
+        let theta = dot.abs().acos();
+        let left = ((1.0 - t) * theta).sin() / theta.sin();
+        let right = (t * theta).sin().copysign(dot) / theta.sin();
+        for i in 0..4 {
+            let expected = a[i] * left + b[i] * right;
+            assert!((result[i] - expected).abs() < 2.0e-6);
+        }
+    }
+}
