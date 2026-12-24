@@ -1,0 +1,491 @@
+//! Displaced volume and first moment of convex solids below a plane.
+use crate::{
+    Shape3d,
+    hull::{BOX_FACES, box_vertex},
+    precision::{Vector64, wide},
+    valid_tf,
+};
+use baryx_foundation::{
+    error::PhysicsError,
+    math::{DQuat, DVec3, Transform3, Vec3, abs_f64, clamp_f64, sqrt_f64},
+};
+use core::f64::consts::PI;
+
+/// Fluid occupies the side where `(x - point) · normal <= 0`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FluidPlane3d<P = Vec3> {
+    /// A point on the free surface, in the same frame as the shape pose.
+    pub point: P,
+    /// Unit normal pointing out of the fluid.
+    pub normal: Vec3,
+}
+
+impl<P: Copy + Into<DVec3>> FluidPlane3d<P> {
+    /// Checks finiteness and unit length (within 1e-6 in squared length).
+    pub fn try_new(point: P, normal: Vec3) -> Result<Self, PhysicsError> {
+        if !point.into().is_finite() || !normal.is_finite() {
+            return Err(PhysicsError::NonFinite);
+        }
+        if abs_f64(wide(normal).length_squared() - 1.) > 1e-6 {
+            return Err(PhysicsError::InvalidParameter);
+        }
+        Ok(Self { point, normal })
+    }
+}
+
+/// Volume in cubic metres and centroid in metres, for uniform displacement.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SubmergedVolume3d {
+    /// Volume of the entire solid.
+    pub total_volume: f64,
+    /// Volume on the fluid side of the plane.
+    pub submerged_volume: f64,
+    /// Submerged volume divided by total volume.
+    pub submerged_fraction: f32,
+    /// Centroid of the wet part, or the whole solid's centroid when dry.
+    pub center_of_buoyancy: Vec3,
+    /// True for the actual solid (including numerical integration of exact
+    /// circular slices). False for the polyhedral core of a rounded hull.
+    pub exact: bool,
+}
+
+/// Clips a solid in shape coordinates and returns its buoyancy center in the
+/// input transform's parent frame. No allocation is needed, even for large hulls.
+///
+/// Rounded hulls exclude their spherical margin from both volumes. Scaled assets
+/// use their baked shape. Open and concave surfaces return [PhysicsError::InvalidParameter],
+/// as do non-unit normals and malformed rotations.
+///
+/// Boxes and hulls use signed tetrahedra after half-space clipping. Spheres
+/// use the analytic spherical cap. Cylinders and capsules split at slice
+/// tangencies and integrate exact disk segments with bounded, deterministic
+/// 16-point Gauss-Legendre refinement. No tessellation is involved.
+pub fn submerged_volume_3d(
+    shape: &Shape3d,
+    tf: Transform3,
+    plane_point: Vec3,
+    plane_normal: Vec3,
+) -> Result<SubmergedVolume3d, PhysicsError> {
+    let plane = FluidPlane3d::try_new(plane_point, plane_normal)?;
+    if !tf.p.is_finite() || !tf.q.is_finite() {
+        return Err(PhysicsError::NonFinite);
+    }
+    if !valid_tf(tf) {
+        return Err(PhysicsError::InvalidParameter);
+    }
+    let shape = shape.baked();
+    shape.validate()?;
+    let q = DQuat::from_f32(tf.q).normalize_or_identity();
+    let normal = wide(plane.normal).normalize_or_zero();
+    let n = (q.conjugate() * normal).normalize_or_zero();
+    let d = normal.dot(wide(plane.point) - wide(tf.p));
+    let (total, wet, center) = match shape {
+        Shape3d::Box(b) => {
+            let vertices = core::array::from_fn::<_, 8, _>(|i| wide(box_vertex(b.half_extents, i)));
+            let mut poly = Polyhedron::new(n, d, vertices.iter().copied());
+            for face in BOX_FACES {
+                poly.face(face.into_iter().map(|i| vertices[i]));
+            }
+            poly.finish()
+        }
+        Shape3d::ConvexHull(h) => {
+            let vertex = |i: u16| wide(h.vertices()[i as usize]);
+            let mut poly = Polyhedron::new(n, d, h.vertices().iter().copied().map(wide));
+            for face in h.faces() {
+                let mut edge = face.first_edge;
+                poly.face((0..face.edge_count).map(|_| {
+                    let e = h.half_edges()[edge as usize];
+                    edge = e.next;
+                    vertex(e.origin)
+                }));
+            }
+            poly.finish()
+        }
+        Shape3d::Sphere(s) => sphere(wide(s.center), s.radius as f64, n, d),
+        Shape3d::Cylinder(c) => revolution(
+            DVec3::ZERO,
+            DVec3::Y,
+            c.half_height as f64,
+            c.radius as f64,
+            false,
+            n,
+            d,
+        ),
+        Shape3d::Capsule(c) => {
+            let (a, b) = (wide(c.a), wide(c.b));
+            let axis = b - a;
+            if a == b {
+                sphere(a, c.radius as f64, n, d)
+            } else {
+                revolution(
+                    (a + b) * 0.5,
+                    axis.normalize_or_zero(),
+                    axis.length() * 0.5,
+                    c.radius as f64,
+                    true,
+                    n,
+                    d,
+                )
+            }
+        }
+        _ => return Err(PhysicsError::InvalidParameter),
+    };
+    let center_of_buoyancy = (wide(tf.p) + q * center).narrow();
+    if !center_of_buoyancy.is_finite() || !total.is_finite() || !wet.is_finite() || total <= 0. {
+        return Err(PhysicsError::NonFinite);
+    }
+    let submerged_volume = clamp_f64(wet, 0., total);
+    Ok(SubmergedVolume3d {
+        total_volume: total,
+        submerged_volume,
+        submerged_fraction: (submerged_volume / total) as f32,
+        center_of_buoyancy,
+        exact: !matches!(shape, Shape3d::ConvexHull(h) if h.radius() > 0.),
+    })
+}
+
+// Six times signed volume and 24 times first moment about a nearby apex.
+#[derive(Default)]
+struct Integral {
+    apex: DVec3,
+    volume: f64,
+    moment: DVec3,
+}
+impl Integral {
+    fn triangle(&mut self, a: DVec3, b: DVec3, c: DVec3) {
+        let [a, b, c] = [a, b, c].map(|v| v - self.apex);
+        let det = a.dot(b.cross(c));
+        self.volume += det;
+        self.moment += (a + b + c) * det;
+    }
+    fn center(&self) -> DVec3 {
+        self.apex + self.moment / (4. * self.volume)
+    }
+}
+
+// Streaming fan: only the first and most recently emitted vertices are live.
+#[derive(Default)]
+struct Fan {
+    first: Option<DVec3>,
+    last: DVec3,
+}
+impl Fan {
+    fn push(&mut self, v: DVec3, sum: &mut Integral) {
+        if let Some(a) = self.first {
+            if self.last != a && self.last != v && v != a {
+                sum.triangle(a, self.last, v);
+            }
+        } else {
+            self.first = Some(v);
+        }
+        self.last = v;
+    }
+}
+
+struct Polyhedron {
+    n: DVec3,
+    d: f64,
+    full: Integral,
+    wet: Integral,
+    cap: Option<DVec3>,
+    partial: bool,
+    immersed: bool,
+}
+impl Polyhedron {
+    fn new(n: DVec3, d: f64, vertices: impl Iterator<Item = DVec3>) -> Self {
+        let mut lo = f64::INFINITY;
+        let mut hi = f64::NEG_INFINITY;
+        let mut apex = DVec3::ZERO;
+        let mut origin = DVec3::ZERO;
+        for v in vertices {
+            origin = v;
+            let z = n.dot(v);
+            if z < lo {
+                lo = z;
+                apex = v;
+            }
+            if z > hi {
+                hi = z;
+            }
+        }
+        Self {
+            n,
+            d,
+            full: Integral {
+                apex: origin,
+                ..Default::default()
+            },
+            wet: Integral {
+                apex,
+                ..Default::default()
+            },
+            cap: None,
+            partial: lo < d && d < hi,
+            immersed: d >= hi,
+        }
+    }
+    fn face(&mut self, mut vertices: impl Iterator<Item = DVec3>) {
+        let Some(first) = vertices.next() else { return };
+        let mut full = Fan::default();
+        let mut wet = Fan::default();
+        let mut enter = None;
+        let mut exit = None;
+        let mut a = first;
+        let mut za = self.n.dot(a) - self.d;
+        for b in vertices.chain(core::iter::once(first)) {
+            full.push(a, &mut self.full);
+            if !self.partial {
+                a = b;
+                continue;
+            }
+            // One Sutherland-Hodgman pass. Classify boundary vertices as
+            // outside so a coincident edge is contributed by its wet face only.
+            let zb = self.n.dot(b) - self.d;
+            if za < 0. {
+                wet.push(a, &mut self.wet);
+            }
+            if (za < 0.) != (zb < 0.) {
+                // Always interpolate from the same endpoint on both twin edges.
+                let (out, inside, zo, zi) = if za < 0. {
+                    (b, a, zb, za)
+                } else {
+                    (a, b, za, zb)
+                };
+                let p = if zo == 0. {
+                    out
+                } else if zo < -zi {
+                    out + (inside - out) * (zo / (zo - zi))
+                } else {
+                    inside + (out - inside) * (-zi / (zo - zi))
+                };
+                wet.push(p, &mut self.wet);
+                if za < 0. {
+                    exit = Some(p);
+                } else {
+                    enter = Some(p);
+                }
+            }
+            a = b;
+            za = zb;
+        }
+        // Each clipped face closes from exit to entry. Reverse that edge
+        // for the outward cap. A common fan pole makes edge order immaterial:
+        // interior spokes cancel, including at collinear subdivisions.
+        if let (Some(u), Some(v)) = (enter, exit)
+            && u != v
+        {
+            let pole = *self.cap.get_or_insert(u);
+            if pole != u && pole != v {
+                self.wet.triangle(pole, u, v);
+            }
+        }
+    }
+    fn finish(self) -> (f64, f64, DVec3) {
+        let total = self.full.volume / 6.;
+        if self.immersed {
+            (total, total, self.full.center())
+        } else if self.wet.volume > 0. {
+            (total, self.wet.volume / 6., self.wet.center())
+        } else {
+            (total, 0., self.full.center())
+        }
+    }
+}
+
+fn sphere(center: DVec3, r: f64, n: DVec3, d: f64) -> (f64, f64, DVec3) {
+    let total = 4. * PI * r * r * r / 3.;
+    let h = (d - n.dot(center)) + r;
+    if h <= 0. {
+        return (total, 0., center);
+    }
+    if h >= 2. * r {
+        return (total, total, center);
+    }
+    // Integrate pi (r²-z²) and z times that area from -r to h-r.
+    let v = PI / 3. * h * h * (3. * r - h);
+    let offset = 0.75 * (2. * r - h) * (2. * r - h) / (3. * r - h);
+    (total, v, center - n * offset)
+}
+
+// atan(t) = t - t³ tail(t²). After octant reduction |t| <= sqrt(2)-1,
+// so the first omitted term is below 2e-17. No platform trigonometry.
+fn atan_tail(t2: f64) -> f64 {
+    let mut sum = 0.;
+    for i in (1..=20).rev() {
+        sum = 1. / (2 * i + 1) as f64 - t2 * sum;
+    }
+    sum
+}
+
+// Disk x <= cut. Return area and signed first moment along the projected
+// normal. With theta = acos(|cut|/r), the smaller segment has area
+// r²(theta - sin(theta) cos(theta)) and moment -2/3 (r²-cut²)^(3/2).
+fn segment(r: f64, cut: f64) -> (f64, f64) {
+    if cut <= -r {
+        return (0., 0.);
+    }
+    if cut >= r {
+        return (PI * r * r, 0.);
+    }
+    let a = abs_f64(cut);
+    let chord = sqrt_f64((r - a) * (r + a));
+    let t = chord / (r + a); // tan(theta/2)
+    let small = if t <= core::f64::consts::SQRT_2 - 1. {
+        // Factor out t³ to retain relative accuracy near tangency.
+        let u = t * t;
+        2. * t * u * ((3. + u) / ((1. + u) * (1. + u)) - atan_tail(u)) * r * r
+    } else {
+        let z = (1. - t) / (1. + t);
+        let theta = PI * 0.5 - 2. * (z - z * z * z * atan_tail(z * z));
+        theta * r * r - a * chord
+    };
+    (
+        if cut > 0. { PI * r * r - small } else { small },
+        -2. / 3. * chord * chord * chord,
+    )
+}
+
+// Positive abscissae and weights of the symmetric 16-point Gauss-Legendre rule.
+const GL: [(f64, f64); 8] = [
+    (0.09501250983763744, 0.1894506104550685),
+    (0.2816035507792589, 0.18260341504492358),
+    (0.45801677765722737, 0.16915651939500254),
+    (0.6178762444026438, 0.14959598881657674),
+    (0.755404408355003, 0.12462897125553388),
+    (0.8656312023878318, 0.09515851168249279),
+    (0.9445750230732326, 0.06225352393864789),
+    (0.9894009349916499, 0.027152459411754096),
+];
+
+// The components carry volume, axial moment and transverse moment. The
+// cubic substitution t²(3-2t) removes square-root endpoint singularities.
+fn gauss(lo: f64, hi: f64, f: &impl Fn(f64) -> DVec3) -> DVec3 {
+    let mut sum = DVec3::ZERO;
+    for (x, w) in GL {
+        let t = (1. - x) * 0.5;
+        let offset = (hi - lo) * t * t * (3. - 2. * t);
+        sum += (f(lo + offset) + f(hi - offset)) * (w * 3. * t * (1. - t));
+    }
+    sum * (hi - lo)
+}
+
+fn refine(
+    lo: f64,
+    hi: f64,
+    f: &impl Fn(f64) -> DVec3,
+    coarse: DVec3,
+    tolerance: DVec3,
+    depth: u8,
+) -> DVec3 {
+    let mid = (lo + hi) * 0.5;
+    let left = gauss(lo, mid, f);
+    let right = gauss(mid, hi, f);
+    let delta = (left + right - coarse).abs();
+    if depth == 0 || (delta.x <= tolerance.x && delta.y <= tolerance.y && delta.z <= tolerance.z) {
+        left + right
+    } else {
+        refine(lo, mid, f, left, tolerance, depth - 1)
+            + refine(mid, hi, f, right, tolerance, depth - 1)
+    }
+}
+
+// In axial coordinates the cut is c*y + s*x <= d. A barrel has radius
+// r, a hemisphere has radius sqrt(r²-y²). Split exactly at both roots of
+// (d-c*y)² = s² radius(y)² so no narrow wet band can fall between nodes.
+struct Slices {
+    c: f64,
+    s: f64,
+    r: f64,
+}
+impl Slices {
+    fn integrate(&self, lo: f64, hi: f64, d: f64, spherical: bool) -> DVec3 {
+        let Self { c, s, r } = *self;
+        let (a, b) = if spherical {
+            let span = s * sqrt_f64(clamp_f64((r - d) * (r + d), 0., r * r));
+            (c * d - span, c * d + span)
+        } else if c > 0. {
+            ((d - s * r) / c, (d + s * r) / c)
+        } else {
+            (lo, hi)
+        };
+        let a = clamp_f64(a, lo, hi);
+        let b = clamp_f64(b, lo, hi);
+        let radius2 = |y| if spherical { (r - y) * (r + y) } else { r * r };
+        let mut sum = DVec3::ZERO;
+        for (l, h) in [(lo, a), (a, b), (b, hi)] {
+            if h <= l {
+                continue;
+            }
+            let mid = (l + h) * 0.5;
+            let distance = d - c * mid;
+            let bound = s * sqrt_f64(radius2(mid));
+            if distance >= bound {
+                // A full slice is quadratic, its first moment cubic.
+                let v = |y| DVec3::new(1., y, 0.) * radius2(y);
+                sum += (v(l) + v(mid) * 4. + v(h)) * (PI * (h - l) / 6.);
+            } else if distance > -bound {
+                let slice = |y| {
+                    let (area, moment) = segment(sqrt_f64(radius2(y)), (d - c * y) / s);
+                    DVec3::new(area, y * area, moment)
+                };
+                let coarse = gauss(l, h, &slice);
+                let scale = DVec3::new(1., abs_f64(l) + abs_f64(h), r);
+                sum += refine(l, h, &slice, coarse, scale * (coarse.x * 2e-13), 10);
+            }
+        }
+        sum
+    }
+}
+
+fn revolution(
+    center: DVec3,
+    mut axis: DVec3,
+    half: f64,
+    r: f64,
+    rounded: bool,
+    n: DVec3,
+    d: f64,
+) -> (f64, f64, DVec3) {
+    let d = d - n.dot(center);
+    if axis.dot(n) < 0. {
+        axis = -axis;
+    }
+    let transverse = axis.cross(n).cross(axis);
+    let c = axis.dot(n);
+    let s = transverse.length();
+    let end_extent = if rounded { r } else { s * r };
+    let total = PI * r * r * (2. * half + if rounded { 4. * r / 3. } else { 0. });
+    if d + c * half <= -end_extent {
+        return (total, 0., center);
+    }
+    if d - c * half >= end_extent {
+        return (total, total, center);
+    }
+    // Below the lower equator the entire wet region is a spherical cap.
+    // Avoid quadrature on a vanishingly thin band near tangency.
+    if rounded && d + c * half <= -s * r {
+        let (_, volume, offset) = sphere(DVec3::ZERO, r, n, d + c * half);
+        return (total, volume, center - axis * half + offset);
+    }
+    let slices = Slices { c, s, r };
+    // Measure barrel coordinates from the nearer end. An almost axial cut
+    // through that end can be much thinner than one ulp of the half-height.
+    // Central symmetry preserves the first moment under complementary cuts.
+    let mut integral = slices.integrate(0., 2. * half, c * half - abs_f64(d), false);
+    integral.y -= half * integral.x;
+    if d > 0. {
+        integral.x = 2. * PI * r * r * half - integral.x;
+    }
+    if rounded {
+        for (base, lo, hi) in [(-half, -r, 0.), (half, 0., r)] {
+            let mut cap = slices.integrate(lo, hi, d - c * base, true);
+            cap.y += base * cap.x;
+            integral += cap;
+        }
+    }
+    if integral.x <= 0. {
+        return (total, 0., center);
+    }
+    let moment = axis * integral.y + transverse.normalize_or_zero() * integral.z;
+    (total, integral.x, center + moment / integral.x)
+}

@@ -114,8 +114,9 @@ pub use world::{
     WorldShapeCastHit3d, prepare_static_chunk_heightfield, prepare_static_chunk_mesh,
     prepare_static_chunk_voxels,
 };
+pub use world::{BuoyancyResult3d, BuoyancySurface3d};
 #[cfg(feature = "f64-world")]
-pub use world::{World3dF64, World3dF64CoreCheckpoint, World3dF64Snapshot};
+pub use world::{BuoyancySurface3dF64, World3dF64, World3dF64CoreCheckpoint, World3dF64Snapshot};
 #[cfg(doctest)]
 /// ```compile_fail
 /// use baryx_3d::BodyState3d;

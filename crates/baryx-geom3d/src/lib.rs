@@ -48,6 +48,7 @@ mod precision;
 pub mod query;
 pub mod scaled;
 pub mod shape;
+pub mod submerged;
 pub mod sweep;
 pub mod trimesh;
 pub mod voxels;
@@ -63,6 +64,7 @@ pub use manifold::{
 pub use query::{ShapeRayHit3d, point_in_shape_3d, raycast_shape_3d};
 pub use scaled::*;
 pub use shape::*;
+pub use submerged::{FluidPlane3d, SubmergedVolume3d, submerged_volume_3d};
 pub use sweep::*;
 pub use trimesh::TriMesh3d;
 pub use voxels::*;
