@@ -4,6 +4,9 @@
 //! and [quant] for compact network messages. You can use `verim` independently of
 //! the Baryx physics engine.
 //!
+//! For double-precision transforms, use [DVec3], [DVec4], [DQuat], [DMat3] and [DMat4].
+//! These types keep intermediate calculations in binary64 until an explicit conversion.
+//!
 //! [Determinism guide](https://frankorz.com/baryx/determinism/cross-isa-determinism/)
 //! | [README and benchmarks](https://github.com/Latias94/baryx/blob/main/crates/verim/README.md)
 //!

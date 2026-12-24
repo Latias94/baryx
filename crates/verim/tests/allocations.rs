@@ -6,7 +6,9 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::hint::black_box;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use verim::{Mat4, Quat, Transform3, Vec3, parity_digest, quant, simd::SimdMode};
+use verim::{
+    DMat4, DQuat, DVec3, Mat4, Quat, Transform3, Vec3, parity_digest, quant, simd::SimdMode,
+};
 
 struct CountingSystem(AtomicUsize);
 
@@ -46,6 +48,11 @@ fn full_feature_api_allocates_zero_bytes() {
         q: Quat::from_axis_angle(Vec3::Y, black_box(0.625)),
     };
     black_box(glam::Affine3A::from(transform));
+    let q = DQuat::from_f32(transform.q).normalize_or_identity();
+    let rotation = DQuat::from_rotation_matrix(q.to_mat3().inverse_or_zero());
+    let model = DMat4::from_rotation_translation(rotation, DVec3::from(transform.p));
+    black_box(glam::DMat4::from(model.inverse_or_zero()));
+    black_box(bytemuck::cast::<DMat4, [f64; 16]>(model));
     black_box(bytemuck::cast::<Mat4, [f32; 16]>(Mat4::from_transform3(
         transform,
     )));
