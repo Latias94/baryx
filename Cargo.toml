@@ -11,6 +11,15 @@ description = "Pure-Rust 2D/3D deterministic wide-SIMD physics engine."
 readme = "README.md"
 keywords = ["physics", "gamedev", "simd", "deterministic", "wasm"]
 categories = ["game-engines", "simulation", "wasm", "no-std"]
+include = [
+    "src/**",
+    "examples/**",
+    "tests/**",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE-APACHE",
+    "LICENSE-MIT",
+]
 
 [package.metadata.docs.rs]
 all-features = true
