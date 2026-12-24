@@ -673,6 +673,8 @@ pub(super) fn reserve<T>(v: &mut Vec<T>, n: usize) -> Res {
         .map_err(|_| PhysicsError::CapacityExceeded)
 }
 mod joint;
+#[path = "reconcile.rs"]
+mod reconcile;
 mod shape;
 
 pub(super) use shape::{hash_descriptor, hash_shape};

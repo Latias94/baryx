@@ -5,7 +5,6 @@ fn sphere(r: f32) -> Shape3d {
     Shape3d::Sphere(Sphere3d::try_new(r).unwrap())
 }
 
-#[test]
 fn soft_contact_and_sleep_survive_until_snap() {
     let mut w = World3d::new();
     let ground = w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
@@ -100,7 +99,6 @@ fn soft_contact_and_sleep_survive_until_snap() {
 }
 
 #[cfg(all(feature = "articulation", feature = "f64-world"))]
-#[test]
 fn precise_targets_at_100km() {
     let mut w = World3dF64::new();
     let center = DVec3::new(100_000.003, 0., 0.);
@@ -165,4 +163,69 @@ fn precise_targets_at_100km() {
         assert!((h.witness_target.x - center.x).abs() < 1e-4);
         assert!((h.witness_query.x - center.x).abs() < 1e-4);
     }
+}
+
+#[cfg(feature = "std")]
+#[global_allocator]
+static COUNTER: core::disjoint::CountingSystem = core::disjoint::CountingSystem::new();
+
+// Isolate the process-wide allocation counter under both cargo test and nextest.
+#[test]
+fn netcode_reconcile() {
+    soft_contact_and_sleep_survive_until_snap();
+    #[cfg(all(feature = "articulation", feature = "f64-world"))]
+    precise_targets_at_100km();
+    fixed_budget(Vec3::ZERO);
+    #[cfg(feature = "f64-world")]
+    fixed_budget(DVec3::new(100_000.003, 0., 0.));
+}
+
+fn fixed_budget<P: WorldPos3>(p: P) {
+    let mut w = World3dCore::<P>::new();
+    w.reserve_rollback_capacity(4, 4, 8, 1).unwrap();
+    let id = w.create_body(BodyDesc3d::dynamic_at(p)).unwrap();
+    w.attach_shape(id, ShapeDesc3d::new(sphere(0.5))).unwrap();
+    w.step(1. / 60.).unwrap();
+    let mut snap = Snapshot::<P>::default();
+    w.capture_snapshot(&mut snap);
+    assert_eq!(snap.tick(), 1);
+    assert_eq!(snap.body_transform(id), w.body_transform(id));
+    assert_eq!(snap.body_velocity(id), w.body_velocity(id));
+    assert_eq!(snap.is_body_awake(id), Some(true));
+    w.set_body_velocity(id, Vec3::X, Vec3::ZERO).unwrap();
+    assert_eq!(snap.body_change_flags(&w, id), BodyChangeFlags::VELOCITY);
+    w.recycle_snapshot(&mut snap);
+    let mut cycle = |enabled| {
+        w.capture_snapshot(&mut snap);
+        // Splits both the slot page and the attached collider page under a one-page budget.
+        w.set_body_can_sleep(id, enabled).unwrap();
+        w.recycle_snapshot(&mut snap);
+        assert_eq!(snap.tick(), 0);
+        assert_eq!(snap.body_transform(id), None);
+        assert!(w.restore_snapshot(&snap).is_err());
+    };
+    cycle(false);
+    #[cfg(feature = "std")]
+    let before = COUNTER.counts();
+    for i in 0..100 {
+        cycle(i % 2 == 0);
+    }
+    #[cfg(feature = "std")]
+    assert_eq!(COUNTER.counts(), before);
+    #[cfg(feature = "std")]
+    eprintln!(
+        "{}: 100 evictions with 1 page, alloc/realloc delta = (0, 0)",
+        std::any::type_name::<P>()
+    );
+    w.capture_snapshot(&mut snap);
+    w.destroy_body(id).unwrap();
+    let new = w.create_body(BodyDesc3d::dynamic_at(p)).unwrap();
+    assert_eq!(
+        snap.body_change_flags(&w, id),
+        BodyChangeFlags::TOPOLOGY | BodyChangeFlags::DESTROYED
+    );
+    assert_eq!(
+        snap.body_change_flags(&w, new),
+        BodyChangeFlags::TOPOLOGY | BodyChangeFlags::CREATED
+    );
 }

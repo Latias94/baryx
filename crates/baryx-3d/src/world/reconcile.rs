@@ -123,3 +123,73 @@ impl<P: WorldPos3> World3dCore<P> {
         Ok(ReconcileOutcome::SoftReconciled)
     }
 }
+
+impl<P: WorldPos3> Snapshot<P> {
+    fn live_slot(&self, id: BodyId) -> Option<BodySlot> {
+        if !self.valid {
+            return None;
+        }
+        self.s.slot(id).ok()
+    }
+    /// Pose of the exact generation at capture, including parked bodies.
+    pub fn body_transform(&self, id: BodyId) -> Option<BodyPose3d<P>> {
+        let sim = self.s.sim(self.live_slot(id)?);
+        Some(BodyPose3d::new(sim.position, sim.rotation))
+    }
+    /// Captured linear and angular velocity. Parked bodies are at rest.
+    pub fn body_velocity(&self, id: BodyId) -> Option<(Vec3, Vec3)> {
+        let v = self.s.state(self.live_slot(id)?);
+        Some((v.lin_vel, v.ang_vel))
+    }
+    /// Captured awake membership.
+    pub fn is_body_awake(&self, id: BodyId) -> Option<bool> {
+        Some(self.live_slot(id)?.set_index == SET_AWAKE)
+    }
+    /// Compare a single generational handle without restoring the checkpoint.
+    pub fn body_change_flags(&self, current: &World3dCore<P>, id: BodyId) -> BodyChangeFlags {
+        BodyChangeFlags::between(
+            self.body_transform(id)
+                .and_then(|p| Some((p, self.body_velocity(id)?, self.is_body_awake(id)?))),
+            current
+                .body_transform(id)
+                .and_then(|p| Some((p, current.body_velocity(id)?, current.is_body_awake(id)?))),
+        )
+    }
+}
+
+impl<P: WorldPos3> World3dCore<P> {
+    /// Invalidate an evicted checkpoint. Return exclusive CoW pages and sleeping
+    /// slabs to their originating world, retaining hot buffers for the next capture.
+    /// Warm the slot once before entering the allocation-free loop.
+    pub fn recycle_snapshot(&mut self, snap: &mut Snapshot<P>) {
+        if !snap.valid {
+            return;
+        }
+        snap.valid = false;
+        let journal = self.journal.get_or_insert_with(Default::default);
+        let d = &mut snap.s;
+        let empty = &journal.empty;
+        d.tick = 0;
+        d.queue.clear();
+        #[cfg(feature = "articulation")]
+        d.trees.release_checkpoint_roots(&journal.empty_topology);
+        d.ignored.clone_from(&empty.ignored);
+        d.chunks.clone_from(&empty.chunks);
+        d.ids.clone_from(&empty.ids);
+        d.cold.clone_from(&empty.cold);
+        d.slots
+            .restore_from_pooled(&empty.slots, &mut self.pools.cow.body);
+        d.users
+            .restore_from_pooled(&empty.users, &mut self.pools.cow.user);
+        d.shapes
+            .restore_from_pooled(&empty.shapes, &mut self.pools.cow.shape);
+        empty.sets.copy_sleeping_into_pooled(
+            &mut d.sets,
+            &mut self.pools.roots,
+            &mut self.pools.sleep,
+        );
+        for e in &mut snap.extensions {
+            e.bytes.clear();
+        }
+    }
+}

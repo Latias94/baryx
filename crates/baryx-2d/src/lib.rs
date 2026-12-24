@@ -12,7 +12,7 @@
 //!   boundary returns `t = 0` with `started_inside` set. Read `moved_bodies()` and
 //!   `events()` after each step to update the host incrementally.
 //! - [World2d] always uses f32. `f64-world` adds `World2dF64` for precise positions.
-//!   `World2dF64::shift_origin` takes a new absolute origin. The f32 world subtracts a delta.
+//!   Both worlds shift by a relative delta. Use `World2dF64::set_origin` for an absolute origin.
 //!
 //! ## First steps
 //!

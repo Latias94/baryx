@@ -33,7 +33,6 @@ mod host;
 pub use host::*;
 mod prediction;
 mod query;
-mod reconcile;
 mod rollback;
 mod solver;
 pub use contacts::ContactImpulse3d;
