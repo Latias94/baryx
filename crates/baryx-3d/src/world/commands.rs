@@ -262,14 +262,24 @@ impl WritePlan {
         Ok(())
     }
     pub(super) fn check<P: WorldPos3>(&mut self, w: &mut World3dCore<P>) -> Res {
-        check_pages(&mut self.bodies, &mut w.s.slots, &mut w.pools.body, w.pages)?;
+        check_pages(
+            &mut self.bodies,
+            &mut w.s.slots,
+            &mut w.pools.cow.body,
+            w.pages,
+        )?;
         check_pages(
             &mut self.shapes,
             &mut w.s.shapes,
-            &mut w.pools.shape,
+            &mut w.pools.cow.shape,
             w.pages,
         )?;
-        check_pages(&mut self.users, &mut w.s.users, &mut w.pools.user, w.pages)
+        check_pages(
+            &mut self.users,
+            &mut w.s.users,
+            &mut w.pools.cow.user,
+            w.pages,
+        )
     }
 }
 // An empty cache accepts only unique writes. Probe the remaining, distinct

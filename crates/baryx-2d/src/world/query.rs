@@ -334,25 +334,6 @@ macro_rules! queries {
                 }
                 Ok(velocity.flush_subnormal())
             }
-            /// Return the prescribed target exactly or advance the predicted velocity
-            /// using the solver's finite rotation increments.
-            pub fn predicted_step_pose(&self, id: BodyId, dt: f32) -> Res<$transform> {
-                let (v, w) = self.try_predicted_step_velocity(id, dt)?;
-                if let Some(target) = self.pending_kinematic_target(id) {
-                    return Ok(target);
-                }
-                let mut pose = self.body_transform(id).ok_or(PhysicsError::InvalidHandle)?;
-                if v == Vec2::ZERO && w == 0. {
-                    return Ok(pose);
-                }
-                let (offset, q) = self.predicted_motion(id, dt, v, w)?;
-                pose.p = pose.p.shifted(offset);
-                pose.q = q;
-                if !pose.p.is_finite() {
-                    return Err(PhysicsError::NonFinite);
-                }
-                Ok(pose)
-            }
             /// Linear velocity at a world point, including rotation around the center of mass.
             pub fn velocity_at_point(&self, id: BodyId, point: $point) -> Option<Vec2> {
                 let frame = self.frame(point);

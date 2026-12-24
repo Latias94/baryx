@@ -184,10 +184,8 @@ impl Row {
     }
 }
 impl<P: WorldPos3> World3dCore<P> {
-    pub(in crate::world) fn preflight_trees(&mut self, dt: f32) -> Res {
-        let s = &mut self.s;
-        let t = &mut s.trees;
-        t.late.clear();
+    pub(in crate::world) fn tree_substeps(&self, dt: f32) -> Res<u32> {
+        let s = &self.s;
         let extra = s
             .sets
             .awake_set
@@ -198,10 +196,17 @@ impl<P: WorldPos3> World3dCore<P> {
             .fold(s.config.extra_substeps, u32::max);
         let base = s.config.substeps + extra;
         let mut split = 1;
-        for e in &t.entries {
+        for e in &s.trees.entries {
             split = split.max(e.tree.subdivisions(dt / base as f32, s.gravity)? as u32);
         }
-        t.steps = base * split;
+        Ok(base * split)
+    }
+
+    pub(in crate::world) fn preflight_trees(&mut self, dt: f32) -> Res {
+        self.s.trees.late.clear();
+        let steps = self.tree_substeps(dt)?;
+        let t = &mut self.s.trees;
+        t.steps = steps;
         t.h = dt / t.steps as f32;
         reserve(&mut t.targets, t.entries.len())?;
         Ok(())

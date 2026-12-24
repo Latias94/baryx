@@ -27,41 +27,33 @@ impl<P: WorldPos3> World3dCore<P> {
         let (p, q) = self.s.sim(slot).target?;
         Some(BodyPose3d::new(p, q))
     }
-    /// Predict center-of-mass and world angular velocity for a step of duration `dt`.
-    /// Dynamics include only gravity, without damping, applied forces or constraints.
-    /// Static and disabled bodies have zero predicted velocity.
+    /// Predict end-of-step center-of-mass and world angular velocity, or the drive
+    /// from a pending kinematic target. Dynamics include gravity and gyroscopic
+    /// motion, without damping, applied forces, or constraint impulses.
+    /// Static, disabled, and sleeping bodies are assumed to stay at rest.
     pub fn try_predicted_step_velocity(&self, id: BodyId, dt: f32) -> Res<(Vec3, Vec3)> {
         self.predicted_velocity(self.s.slot(id)?, dt)
     }
-    fn predicted_velocity(&self, slot: BodySlot, dt: f32) -> Res<(Vec3, Vec3)> {
+    fn predicted_state(&self, slot: BodySlot, dt: f32) -> Res<Option<BodyState3d>> {
         finite(dt.is_finite())?;
         check((1e-8..=1e3).contains(&dt))?;
-        if slot.set_index == SET_DISABLED || slot.body_type() == BodyType::Static {
-            return Ok((Vec3::ZERO, Vec3::ZERO));
+        if slot.set_index != SET_AWAKE {
+            return Ok(None);
         }
         let b = self.s.sim(slot);
-        let v = self.s.state(slot);
-        let (linear, angular) = if slot.body_type() == BodyType::Dynamic {
-            let delta = self.s.gravity * b.gravity_scale * dt;
-            finite(delta.is_finite())?;
-            (
-                (v.lin_vel + mask(delta, slot.locked_axes().0)).flush_subnormal(),
-                v.ang_vel,
-            )
-        } else if let Some((p, q)) = b.target {
-            // locked_target has already projected the pose. Match solver initialization
-            // exactly, including the order of the angular frame conversion and scaling.
-            (
-                p.sub_to_f32(b.position) * (1. / dt),
-                b.rotation
-                    .rotate(crate::joint::angular_error(b.rotation, q))
-                    * (1. / dt),
-            )
-        } else {
-            (v.lin_vel, v.ang_vel)
-        };
-        finite(linear.is_finite() && angular.is_finite())?;
-        Ok((linear, angular))
+        let mut v = self.s.state(slot);
+        if slot.body_type() == BodyType::Kinematic
+            && let Some((p, q)) = b.target
+        {
+            (v.lin_vel, v.ang_vel) = solver::target_velocity(b, p, q, dt);
+            finite(v.lin_vel.is_finite() && v.ang_vel.is_finite())?;
+            return Ok(Some(v));
+        }
+        self.predict_unconstrained(b, v, slot, dt).map(Some)
+    }
+    fn predicted_velocity(&self, slot: BodySlot, dt: f32) -> Res<(Vec3, Vec3)> {
+        let state = self.predicted_state(slot, dt)?.unwrap_or_default();
+        Ok((state.lin_vel, state.ang_vel))
     }
     /// Predicted velocity at a world point, using the current center of mass.
     pub fn try_predicted_velocity_at_point(
@@ -80,29 +72,22 @@ impl<P: WorldPos3> World3dCore<P> {
         finite(velocity.is_finite())?;
         Ok(velocity.flush_subnormal())
     }
-    /// Return the prescribed target exactly, or advance the body origin by the
-    /// predicted center-of-mass motion and a finite world-space rotation.
+    /// Return the prescribed target exactly, or predict the body origin and rotation
+    /// from the unconstrained substep motion. Sleeping bodies keep their current pose.
     pub fn predicted_step_pose(&self, id: BodyId, dt: f32) -> Res<BodyPose3d<P>> {
         let slot = self.s.slot(id)?;
-        let (v, w) = self.predicted_velocity(slot, dt)?;
+        let state = self.predicted_state(slot, dt)?;
         let b = self.s.sim(slot);
+        let Some(state) = state else {
+            return Ok(BodyPose3d::new(b.position, b.rotation));
+        };
         if slot.body_type() == BodyType::Kinematic
             && let Some((p, q)) = b.target
         {
             return Ok(BodyPose3d::new(p, q));
         }
-        let spin = w * dt;
-        let angle = spin.length();
-        finite(angle.is_finite())?;
-        let q = if angle > 0. {
-            rotation(Quat::from_axis_angle(spin * (1. / angle), angle) * b.rotation)?
-        } else {
-            b.rotation
-        };
-        let p = b
-            .position
-            .add_f32(v * dt + (b.rotation.rotate(b.center) - q.rotate(b.center)));
-        finite(valid_pos(p))?;
+        let (p, q) = b.integrated_pose(state);
+        finite(valid_pos(p) && q.is_finite())?;
         Ok(BodyPose3d::new(p, q))
     }
 }

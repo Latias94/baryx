@@ -4,6 +4,24 @@ use std::sync::{
     Arc,
     atomic::{AtomicU32, Ordering},
 };
+
+#[test]
+fn failed_noop_transaction_preserves_pair_budget_validation() {
+    let mut w = world(Vec3::ZERO);
+    add(&mut w, BodyDesc3d::static_at(Vec3::ZERO), unit());
+    add(&mut w, BodyDesc3d::dynamic_at(Vec3::X * 0.99), unit());
+    tick(&mut w, 1);
+    let before = w.reserve_rollback_capacity(2, 2, 0, 1);
+    assert_eq!(before, Err(PhysicsError::InvalidParameter));
+
+    let mut checkpoint = World3dCoreCheckpoint::default();
+    assert_eq!(
+        w.try_core_transaction(&mut checkpoint, |_| Err::<(), _>(PhysicsError::NonFinite)),
+        Err(PhysicsError::NonFinite)
+    );
+    assert_eq!(w.reserve_rollback_capacity(2, 2, 0, 1), before);
+}
+
 struct Counter(Arc<AtomicU32>);
 impl WorldExtension for Counter {
     fn extension_id(&self) -> u32 {

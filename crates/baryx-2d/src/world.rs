@@ -1861,6 +1861,7 @@ impl World2d {
         scratch.awake_states.clear();
         scratch.readonly_states.clear();
         scratch.readonly_states.push(BodyState2d::default()); // Index 0 = static dummy.
+        scratch.target_angles.clear();
         scratch.body_to_encoded.clear();
         scratch
             .body_to_encoded
@@ -1907,6 +1908,17 @@ impl World2d {
                         scratch.body_to_encoded[idx] = STATIC_DUMMY_ENCODED;
                     }
                 }
+            }
+        }
+
+        for target in &self.targets {
+            let index = target.id.index as usize;
+            let encoded = scratch.body_to_encoded[index];
+            if encoded != STATIC_DUMMY_ENCODED && !is_dynamic_state(encoded) {
+                scratch.target_angles.push((
+                    decode_state_index(encoded),
+                    target.angle(self.bodies[index].transform.q),
+                ));
             }
         }
 
@@ -2032,7 +2044,14 @@ impl World2d {
             b.prev_transform = b.transform;
             if !next_v.is_finite()
                 || !next_w.is_finite()
-                || !commit_motion(b, idx, delta_pos, delta_rot, positions.as_mut())
+                || !commit_motion(
+                    b,
+                    delta_pos,
+                    delta_rot,
+                    positions
+                        .as_mut()
+                        .map(|world| (&mut world.positions[idx], world.origin)),
+                )
             {
                 b.lin_vel = Vec2::ZERO;
                 b.ang_vel = 0.0;
@@ -2112,7 +2131,14 @@ impl World2d {
                 if let Some(world) = positions.as_mut() {
                     world.positions[idx] = target.world;
                 }
-            } else if !commit_motion(b, idx, ro.delta_pos, ro.delta_rot, positions.as_mut()) {
+            } else if !commit_motion(
+                b,
+                ro.delta_pos,
+                ro.delta_rot,
+                positions
+                    .as_mut()
+                    .map(|world| (&mut world.positions[idx], world.origin)),
+            ) {
                 b.lin_vel = Vec2::ZERO;
                 b.ang_vel = 0.0;
                 b.awake = false;
@@ -2365,10 +2391,9 @@ impl World2d {
 // Compute the body-origin displacement before adding it to a potentially large f32 position.
 fn commit_motion(
     b: &mut BodyData2d,
-    idx: usize,
     delta: Vec2,
     rotation: Rot2,
-    positions: Option<&mut WorldPositions<'_>>,
+    world_position: Option<(&mut DVec2, DVec2)>,
 ) -> bool {
     let old_q = b.transform.q;
     let q = if rotation.cos != 1.0 || rotation.sin != 0.0 {
@@ -2377,12 +2402,12 @@ fn commit_motion(
         old_q
     };
     let arm = q.rotate(b.local_center);
-    let (p, center, update) = if let Some(world) = positions {
+    let (p, center, update) = if let Some((position, origin)) = world_position {
         let displacement = delta + (old_q.rotate(b.local_center) - arm);
-        let next = world.positions[idx].offset(displacement);
-        let p = next.sub_to_f32(world.origin);
+        let next = position.offset(displacement);
+        let p = next.sub_to_f32(origin);
         let center = p + arm;
-        (p, center, Some((&mut world.positions[idx], next)))
+        (p, center, Some((position, next)))
     } else {
         let center = b.world_center + delta;
         (center - arm, center, None)

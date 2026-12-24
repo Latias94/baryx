@@ -446,12 +446,7 @@ fn finish_body<P: WorldPos3>(
     dt: f32,
 ) -> (BodySim3d<P>, BodyState3d, Vec3, bool) {
     let mut quarantined = false;
-    let q = (v.delta_rot * b.rotation)
-        .normalize()
-        .canonical_hemisphere();
-    let p = b
-        .position
-        .add_f32(v.delta_pos + b.rotation.rotate(b.center) - q.rotate(b.center));
+    let (p, q) = b.integrated_pose(v);
     let mut sim = b;
     if v.flags == 0
         && valid_pos(p)
@@ -461,8 +456,7 @@ fn finish_body<P: WorldPos3>(
     {
         sim.position = p;
         sim.rotation = q;
-        v.ang_vel = mask(v.ang_vel.flush_subnormal(), slot.locked_axes().0 >> 3);
-        v.lin_vel = mask(v.lin_vel.flush_subnormal(), slot.locked_axes().0);
+        v.finish_velocities(slot.locked_axes().0);
     } else {
         quarantined = true;
         sim.target = None;

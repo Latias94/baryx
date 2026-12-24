@@ -950,6 +950,115 @@ struct Budget {
     bits: u8,
     kinematic: bool,
 }
+impl Budget {
+    #[inline(always)]
+    fn integrate_velocity<P>(&mut self, b: &BodySim3d<P>, v: &mut BodyState3d) {
+        let h = self.h;
+        v.lin_vel = mask(
+            ((v.lin_vel + self.linear * h) * (1.0 / (1.0 + h * b.linear_damping)))
+                .flush_subnormal(),
+            self.bits,
+        );
+        let mut w = mask(
+            (v.ang_vel + self.angular * h) * (1.0 / (1.0 + h * b.angular_damping)),
+            self.bits >> 3,
+        );
+        let cap = ::core::f32::consts::FRAC_PI_2 / h;
+        if w.length() > cap {
+            w = w * (cap / w.length());
+        }
+        let m = b.inertia;
+        self.offset = Vec3::ZERO;
+        if w != Vec3::ZERO
+            && self.bits & 56 == 0
+            && m.xx > 0.
+            && m.yy > 0.
+            && m.zz > 0.
+            && (m.xx != m.yy || m.yy != m.zz || m.xy != 0. || m.xz != 0. || m.yz != 0.)
+        {
+            let q = v.delta_rot * b.rotation;
+            let w0 = q.inv_rotate(w);
+            let w1 = gyro(m, w0, h);
+            self.offset = q.rotate((w0 - w1) * 0.5);
+            w = q.rotate(w1);
+        }
+        v.ang_vel = w.flush_subnormal();
+    }
+
+    #[inline(always)]
+    fn integrate_position(&self, v: &mut BodyState3d) {
+        v.delta_pos += v.lin_vel * self.h;
+        let w = v.ang_vel + self.offset;
+        let speed = w.length();
+        if speed > 1e-20 {
+            let dq = Quat::from_axis_angle(
+                w * (1. / speed),
+                if self.kinematic {
+                    speed * self.h
+                } else {
+                    min_f32(speed * self.h, ::core::f32::consts::FRAC_PI_2)
+                },
+            );
+            v.delta_rot = (dq * v.delta_rot).normalize();
+            if self.offset != Vec3::ZERO {
+                v.ang_vel = dq.rotate(v.ang_vel).flush_subnormal();
+            }
+        }
+    }
+}
+
+pub(super) fn target_velocity<P: WorldPos3>(
+    b: &BodySim3d<P>,
+    p: P,
+    q: Quat,
+    dt: f32,
+) -> (Vec3, Vec3) {
+    (
+        p.sub_to_f32(b.position) * (1. / dt),
+        b.rotation.rotate(angular_error(b.rotation, q)) * (1. / dt),
+    )
+}
+
+impl<P: WorldPos3> World3dCore<P> {
+    pub(super) fn predict_unconstrained(
+        &self,
+        b: &BodySim3d<P>,
+        mut v: BodyState3d,
+        slot: BodySlot,
+        dt: f32,
+    ) -> Res<BodyState3d> {
+        let cfg = self.s.config;
+        let steps = cfg.substeps + cfg.extra_substeps.max(b.steps);
+        #[cfg(feature = "articulation")]
+        let steps = if self.s.trees.is_empty() {
+            steps
+        } else {
+            self.tree_substeps(dt)?
+        };
+        let mut r = Budget {
+            h: dt / steps as f32,
+            linear: self.s.gravity * b.gravity_scale + Vec3::ZERO,
+            bits: slot.locked_axes().0,
+            kinematic: slot.body_type() == BodyType::Kinematic,
+            ..Default::default()
+        };
+        let gravity_only = BodySim3d {
+            linear_damping: 0.,
+            angular_damping: 0.,
+            ..*b
+        };
+        for _ in 0..steps {
+            if !r.kinematic {
+                r.integrate_velocity(&gravity_only, &mut v);
+            }
+            r.integrate_position(&mut v);
+        }
+        finite(v.flags == 0 && v.lin_vel.is_finite() && v.ang_vel.is_finite())?;
+        v.finish_velocities(r.bits);
+        Ok(v)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Scratch {
     pub tracks: Tracks,
@@ -1986,40 +2095,11 @@ impl<P: WorldPos3> Context<'_, P> {
                 if step >= r.steps {
                     continue;
                 }
-                let h = r.h;
                 if r.kinematic {
                     read[i + 1] = *v;
                     continue;
                 }
-                v.lin_vel = mask(
-                    ((v.lin_vel + r.linear * h) * (1.0 / (1.0 + h * b.linear_damping)))
-                        .flush_subnormal(),
-                    r.bits,
-                );
-                let mut w = mask(
-                    (v.ang_vel + r.angular * h) * (1.0 / (1.0 + h * b.angular_damping)),
-                    r.bits >> 3,
-                );
-                let cap = ::core::f32::consts::FRAC_PI_2 / h;
-                if w.length() > cap {
-                    w = w * (cap / w.length());
-                }
-                let m = b.inertia;
-                r.offset = Vec3::ZERO;
-                if w != Vec3::ZERO
-                    && r.bits & 56 == 0
-                    && m.xx > 0.
-                    && m.yy > 0.
-                    && m.zz > 0.
-                    && (m.xx != m.yy || m.yy != m.zz || m.xy != 0. || m.xz != 0. || m.yz != 0.)
-                {
-                    let q = v.delta_rot * b.rotation;
-                    let w0 = q.inv_rotate(w);
-                    let w1 = gyro(m, w0, h);
-                    r.offset = q.rotate((w0 - w1) * 0.5);
-                    w = q.rotate(w1);
-                }
-                v.ang_vel = w.flush_subnormal();
+                r.integrate_velocity(b, v);
             }
             run(&mut awake.states, read, Pass::Warm, 0)?;
             if step == 0 {
@@ -2042,23 +2122,7 @@ impl<P: WorldPos3> Context<'_, P> {
                 if step >= r.steps {
                     continue;
                 }
-                v.delta_pos += v.lin_vel * r.h;
-                let w = v.ang_vel + r.offset;
-                let speed = w.length();
-                if speed > 1e-20 {
-                    let dq = Quat::from_axis_angle(
-                        w * (1. / speed),
-                        if r.kinematic {
-                            speed * r.h
-                        } else {
-                            min_f32(speed * r.h, ::core::f32::consts::FRAC_PI_2)
-                        },
-                    );
-                    v.delta_rot = (dq * v.delta_rot).normalize();
-                    if r.offset != Vec3::ZERO {
-                        v.ang_vel = dq.rotate(v.ang_vel).flush_subnormal();
-                    }
-                }
+                r.integrate_position(v);
                 if r.kinematic {
                     read[i + 1] = *v;
                 }
@@ -2352,8 +2416,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 && kinematic
             {
                 let v = &mut s.sets.awake_set.states[i];
-                v.lin_vel = p.sub_to_f32(b.position) * (1. / dt);
-                v.ang_vel = b.rotation.rotate(angular_error(b.rotation, q)) * (1. / dt);
+                (v.lin_vel, v.ang_vel) = target_velocity(b, p, q, dt);
             }
         }
         // Only continuous scenes need per-substep trajectories. The ordinary

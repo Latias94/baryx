@@ -1,5 +1,6 @@
 //! Sparse one-step kinematic targets and read-only motion queries.
 use super::*;
+use crate::solver::{integrate_position_2d, integrate_velocity_2d};
 type Res<T> = Result<T, PhysicsError>;
 
 // Keep the solver's dense body records unchanged. The sorted list also makes
@@ -13,9 +14,13 @@ pub(super) struct KinematicTarget {
     pub displacement: Vec2,
 }
 impl KinematicTarget {
+    pub(super) fn angle(self, q: Rot2) -> f32 {
+        crate::joint::relative_angle(q, self.local.q)
+    }
+
     fn velocity(self, q: Rot2, dt: f32) -> Res<(Vec2, f32)> {
         let v = self.displacement * (1. / dt);
-        let w = crate::joint::relative_angle(q, self.local.q) * (1. / dt);
+        let w = self.angle(q) * (1. / dt);
         if !v.is_finite() || !w.is_finite() {
             return Err(PhysicsError::NonFinite);
         }
@@ -111,9 +116,16 @@ impl World2d {
         }
         Ok(())
     }
-    /// Predict center-of-mass and angular velocity, including pending targets or
-    /// gravity only. Damping, applied forces and constraint impulses are excluded.
+    /// Predict end-of-step center-of-mass and angular velocity, including gravity
+    /// or the drive from a pending target. Sleeping bodies are assumed to stay asleep.
+    /// Damping, applied forces, and constraint impulses are excluded.
     pub fn try_predicted_step_velocity(&self, id: BodyId, dt: f32) -> Res<(Vec2, f32)> {
+        let _fp_guard = DeterministicFpGuard::enter();
+        let state = self.predicted_state(id, dt)?.unwrap_or_default();
+        Ok((state.lin_vel, state.ang_vel))
+    }
+
+    fn predicted_state(&self, id: BodyId, dt: f32) -> Res<Option<BodyState2d>> {
         let kind = self.body_type(id).ok_or(PhysicsError::InvalidHandle)?;
         if !dt.is_finite() {
             return Err(PhysicsError::NonFinite);
@@ -122,49 +134,69 @@ impl World2d {
             return Err(PhysicsError::InvalidParameter);
         }
         let b = &self.bodies[id.index as usize];
-        if b.quarantined || kind == BodyType::Static {
-            return Ok((Vec2::ZERO, 0.));
+        if b.quarantined || kind == BodyType::Static || (kind == BodyType::Dynamic && !b.awake) {
+            return Ok(None);
         }
-        let v = if kind == BodyType::Dynamic {
-            (b.lin_vel + self.gravity * b.gravity_scale * dt).flush_subnormal()
-        } else if let Some(target) = self.target(id) {
-            return target.velocity(b.transform.q, dt);
-        } else {
-            b.lin_vel
+        let mut state = BodyState2d {
+            lin_vel: b.lin_vel,
+            ang_vel: b.ang_vel,
+            ..Default::default()
         };
-        if !v.is_finite() || !b.ang_vel.is_finite() {
+        if let Some(target) = self.target(id) {
+            (state.lin_vel, state.ang_vel) = target.velocity(b.transform.q, dt)?;
+            return Ok(Some(state));
+        }
+        let gravity_only = BodyData2d {
+            force: Vec2::ZERO,
+            torque: 0.,
+            linear_damping: 0.,
+            angular_damping: 0.,
+            ..*b
+        };
+        let steps = self.config.substeps + self.config.extra_substeps;
+        let h = dt / steps as f32;
+        for _ in 0..steps {
+            if kind == BodyType::Dynamic {
+                integrate_velocity_2d(&mut state, &gravity_only, self.gravity, h);
+            }
+            if !integrate_position_2d(&mut state, h).is_finite() {
+                return Err(PhysicsError::NonFinite);
+            }
+        }
+        if !state.lin_vel.is_finite() || !state.ang_vel.is_finite() {
             return Err(PhysicsError::NonFinite);
         }
-        Ok((v, b.ang_vel))
+        Ok(Some(state))
     }
-    pub(super) fn predicted_motion(
+
+    /// Return the prescribed target exactly, or predict the body origin and rotation
+    /// from the unconstrained substep motion. Sleeping bodies keep their current pose.
+    pub fn predicted_step_pose(&self, id: BodyId, dt: f32) -> Res<Transform2> {
+        self.predict_transform(id, dt, None)
+    }
+
+    fn predict_transform(
         &self,
         id: BodyId,
         dt: f32,
-        v: Vec2,
-        w: f32,
-    ) -> Res<(Vec2, Rot2)> {
-        let b = &self.bodies[id.index as usize];
-        // Match the read-only solver state, including each substep's rounding.
-        let steps = self.config.substeps + self.config.extra_substeps;
-        let h = dt / steps as f32;
-        let mut delta = Vec2::ZERO;
-        let mut spin = Rot2::IDENTITY;
-        for _ in 0..steps {
-            delta += v * h;
-            spin = crate::solver::integrate_rotation_2d(spin, h * w);
-        }
-        let old = b.transform.q;
-        let q = if spin == Rot2::IDENTITY {
-            old
-        } else {
-            (spin * old).normalize()
+        world_position: Option<(&mut DVec2, DVec2)>,
+    ) -> Res<Transform2> {
+        let _fp_guard = DeterministicFpGuard::enter();
+        let state = self.predicted_state(id, dt)?;
+        let mut b = self.bodies[id.index as usize];
+        let Some(state) = state else {
+            return Ok(b.transform);
         };
-        let offset = delta + (old.rotate(b.local_center) - q.rotate(b.local_center));
-        if !offset.is_finite() || !q.is_finite() || !(h * w).is_finite() {
+        if let Some(target) = self.target(id) {
+            if let Some((position, _)) = world_position {
+                *position = target.world;
+            }
+            return Ok(target.local);
+        }
+        if !commit_motion(&mut b, state.delta_pos, state.delta_rot, world_position) {
             return Err(PhysicsError::NonFinite);
         }
-        Ok((offset, q))
+        Ok(b.transform)
     }
 }
 #[cfg(feature = "f64-world")]
@@ -189,5 +221,17 @@ impl World2dF64 {
             p: t.world,
             q: t.local.q,
         })
+    }
+
+    /// Return the target or predicted unconstrained pose in authoritative world coordinates.
+    pub fn predicted_step_pose(&self, id: BodyId, dt: f32) -> Res<WorldTransform2F64> {
+        let mut p = self
+            .body_transform(id)
+            .ok_or(PhysicsError::InvalidHandle)?
+            .p;
+        let pose = self
+            .inner
+            .predict_transform(id, dt, Some((&mut p, self.origin)))?;
+        Ok(WorldTransform2F64 { p, q: pose.q })
     }
 }

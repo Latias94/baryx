@@ -118,14 +118,18 @@ fn one_page_transactions() {
         world.create_articulation(tree).unwrap();
     }
     let mut scratch = World3dCoreCheckpoint::default();
+    let mut nested = World3dCoreCheckpoint::default();
+    let mut before_restore = None;
     // Restoring the old budget must restore its actual page pool too.
     assert_eq!(
         world.try_core_transaction(&mut scratch, |w| {
-            w.reserve_rollback_capacity(8, 8, 8, 0)?;
+            w.try_core_transaction(&mut nested, |w| w.reserve_rollback_capacity(8, 8, 8, 0))?;
+            before_restore = Some(COUNTER.counts());
             Err::<(), _>(PhysicsError::InvalidParameter)
         }),
         Err(PhysicsError::InvalidParameter)
     );
+    assert_eq!(Some(COUNTER.counts()), before_restore);
     let mut cycle = |i: u8| {
         let locks = LockedAxes3d(1 + (i % 2));
         let value = world

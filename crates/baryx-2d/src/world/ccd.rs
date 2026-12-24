@@ -64,12 +64,11 @@ impl World2d {
             if k.quarantined || (k.lin_vel == Vec2::ZERO && k.ang_vel == 0.) {
                 continue;
             }
-            let swept = bounds(
-                s.aabb,
-                k.world_center,
-                k.lin_vel * dt,
-                abs_f32(k.ang_vel) * dt,
+            let (delta, travel) = prediction::target_for(&self.targets, i).map_or_else(
+                || (k.lin_vel * dt, abs_f32(k.ang_vel) * dt),
+                |t| (t.displacement, abs_f32(t.angle(k.transform.q))),
             );
+            let swept = bounds(s.aabb, k.world_center, delta, travel);
             self.dynamic_bvh
                 .query_aabb_with(swept, s.filter, self.config.simd_mode, |other| {
                     let o = &self.shapes[other as usize];

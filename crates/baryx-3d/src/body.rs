@@ -163,6 +163,14 @@ pub(crate) struct BodyState3d {
 }
 const _: () = assert!(size_of::<BodyState3d>() == 64 && align_of::<BodyState3d>() == 64);
 
+impl BodyState3d {
+    #[inline]
+    pub fn finish_velocities(&mut self, bits: u8) {
+        self.ang_vel = mask(self.ang_vel.flush_subnormal(), bits >> 3);
+        self.lin_vel = mask(self.lin_vel.flush_subnormal(), bits);
+    }
+}
+
 /// Position component of a world pose. Implementations are sealed inside the engine.
 pub trait WorldPos3:
     private::Sealed + Copy + Default + ::core::fmt::Debug + PartialEq + Send + Sync
@@ -291,6 +299,17 @@ impl<P: WorldPos3> BodySim3d<P> {
     pub fn com(&self) -> P {
         self.position.add_f32(self.rotation.rotate(self.center))
     }
+    #[inline]
+    pub fn integrated_pose(&self, state: BodyState3d) -> (P, Quat) {
+        let q = (state.delta_rot * self.rotation)
+            .normalize()
+            .canonical_hemisphere();
+        let p = self
+            .position
+            .add_f32(state.delta_pos + self.rotation.rotate(self.center) - q.rotate(self.center));
+        (p, q)
+    }
+
     pub fn rigid(&self, bits: u8) -> Rigid {
         let i = self.inertia;
         let inv_i = if self.inv_mass == 0.0 {

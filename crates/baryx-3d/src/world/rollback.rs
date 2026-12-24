@@ -75,9 +75,9 @@ impl<P: WorldPos3> State<P> {
         self.custom.copy_to(&mut d.custom);
         self.passage.copy_to(&mut d.passage);
         d.chunks.clone_from(&self.chunks);
-        ::core::mem::replace(&mut d.slots, self.slots.clone()).recycle_into(&mut pools.body);
-        ::core::mem::replace(&mut d.users, self.users.clone()).recycle_into(&mut pools.user);
-        ::core::mem::replace(&mut d.shapes, self.shapes.clone()).recycle_into(&mut pools.shape);
+        ::core::mem::replace(&mut d.slots, self.slots.clone()).recycle_into(&mut pools.cow.body);
+        ::core::mem::replace(&mut d.users, self.users.clone()).recycle_into(&mut pools.cow.user);
+        ::core::mem::replace(&mut d.shapes, self.shapes.clone()).recycle_into(&mut pools.cow.shape);
         self.sets
             .copy_sleeping_into_pooled(&mut d.sets, &mut pools.roots, &mut pools.sleep);
         let a = &self.sets.awake_set;
@@ -91,8 +91,8 @@ impl<P: WorldPos3> State<P> {
         d.pending.sensors.clone_from(&self.pending.sensors);
     }
 }
-impl<P> Pools<P> {
-    fn reserve_cow(&mut self, bodies: usize, shapes: usize, pages: usize) -> Res {
+impl CowPools {
+    fn reserve(&mut self, bodies: usize, shapes: usize, pages: usize) -> Res {
         self.body.try_reserve_pages(pages)?;
         self.shape.try_reserve_pages(pages)?;
         self.user.try_reserve_pages(pages)?;
@@ -102,18 +102,22 @@ impl<P> Pools<P> {
             .try_reserve_directories(17, shapes.div_ceil(256))?;
         self.user
             .try_reserve_directories(17, bodies.div_ceil(512))?;
-        self.cow_widths = (
+        self.widths = (
             bodies.div_ceil(256),
             shapes.div_ceil(256),
             bodies.div_ceil(512),
         );
         Ok(())
     }
-    fn install_cow(&mut self, other: Self) {
-        self.cow_widths = other.cow_widths;
-        self.body = other.body;
-        self.shape = other.shape;
-        self.user = other.user;
+}
+impl<P> Pools<P> {
+    fn install_cow(&mut self, next: CowPools) {
+        let original = ::core::mem::replace(&mut self.cow, next);
+        if let Some(undo) = &mut self.cow_undo
+            && undo.original.is_none()
+        {
+            undo.original = Some(original);
+        }
     }
 }
 impl<P: WorldPos3> World3dCore<P> {
@@ -189,11 +193,11 @@ impl<P: WorldPos3> World3dCore<P> {
             shapes.max(self.s.shapes.len()),
         );
         if pages != self.pages || self.limits.is_none() {
-            let mut next = Pools::default();
-            next.reserve_cow(widths.0, widths.1, pages)?;
+            let mut next = CowPools::default();
+            next.reserve(widths.0, widths.1, pages)?;
             self.pools.install_cow(next);
         } else {
-            self.pools.reserve_cow(widths.0, widths.1, pages)?;
+            self.pools.cow.reserve(widths.0, widths.1, pages)?;
         }
         self.s.slots.resize_default(bodies);
         self.s.shapes.resize_default(shapes);
@@ -234,24 +238,25 @@ impl<P: WorldPos3> World3dCore<P> {
         self.restore_extensions(snap)?;
         self.restore_core(snap, next)
     }
-    fn prepare_restore_pools(&mut self, snap: &Snapshot<P>) -> Res<Option<Pools<P>>> {
+    fn prepare_restore_pools(&mut self, snap: &Snapshot<P>) -> Res<Option<CowPools>> {
         let mut next = None;
         if snap.limits.is_some() && (self.limits.is_none() || self.pages != snap.pages) {
-            let mut pools = Pools::default();
-            pools.reserve_cow(snap.s.slots.len(), snap.s.shapes.len(), snap.pages)?;
+            let mut pools = CowPools::default();
+            pools.reserve(snap.s.slots.len(), snap.s.shapes.len(), snap.pages)?;
             next = Some(pools);
         } else if snap.limits.is_some() {
-            let (b, s, u) = self.pools.cow_widths;
+            let cow = &mut self.pools.cow;
+            let (b, s, u) = cow.widths;
             let widths = (
                 snap.s.slots.page_count(),
                 snap.s.shapes.page_count(),
                 snap.s.users.page_count(),
             );
             if widths.0 > b || widths.1 > s || widths.2 > u {
-                self.pools.body.try_reserve_directories(17, widths.0)?;
-                self.pools.shape.try_reserve_directories(17, widths.1)?;
-                self.pools.user.try_reserve_directories(17, widths.2)?;
-                self.pools.cow_widths = (b.max(widths.0), s.max(widths.1), u.max(widths.2));
+                cow.body.try_reserve_directories(17, widths.0)?;
+                cow.shape.try_reserve_directories(17, widths.1)?;
+                cow.user.try_reserve_directories(17, widths.2)?;
+                cow.widths = (b.max(widths.0), s.max(widths.1), u.max(widths.2));
             }
         }
         Ok(next)
@@ -275,10 +280,8 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         Ok(())
     }
-    fn restore_core(&mut self, snap: &Snapshot<P>, next: Option<Pools<P>>) -> Res {
-        if let Some(pools) = next {
-            self.pools.install_cow(pools);
-        }
+    fn restore_core(&mut self, snap: &Snapshot<P>, next: Option<CowPools>) -> Res {
+        self.dirty = true;
         let same = self.s.shapes.shares_directory_with(&snap.s.shapes)
             && Arc::ptr_eq(&self.s.chunks, &snap.s.chunks);
         for &i in &self.s.sets.awake_set.body_indices {
@@ -333,6 +336,9 @@ impl<P: WorldPos3> World3dCore<P> {
             self.broad.chunks_changed = true;
         }
         let reindex = !Arc::ptr_eq(&self.s.sets.sleeping_sets, &snap.s.sets.sleeping_sets);
+        if let Some(pools) = next {
+            self.pools.install_cow(pools);
+        }
         snap.s.copy_to(&mut self.s, &mut self.pools);
         if reindex {
             self.cold_scans += 1;
@@ -363,7 +369,6 @@ impl<P: WorldPos3> World3dCore<P> {
             self.proxies_by_shape[i as usize] = Some(proxy);
         }
         self.broad.cold_changed = cold_changed;
-        self.dirty = true;
         for i in 0..self.s.sets.awake_set.sims.len() {
             let b = self.s.sets.awake_set.sims[i];
             self.islands.add_body(b.id.index, true);
@@ -816,6 +821,7 @@ pub struct CoreCheckpoint3d<P: WorldPos3> {
     empty_topology: trees::EmptyTopology,
     events: StepEvents,
     log: DeterminismLog,
+    candidates: Vec<PairKey>,
 }
 impl<P: WorldPos3> World3dCore<P> {
     pub(super) fn transaction(&mut self, run: impl FnOnce(&mut Self) -> Res) -> Res {
@@ -830,6 +836,7 @@ impl<P: WorldPos3> World3dCore<P> {
     ///
     /// Registered [WorldExtension]s are neither captured nor restored. Any external
     /// effects of the closure, including changes to extensions, remain the caller's responsibility.
+    /// If rollback itself fails, its error takes precedence and queries remain dirty.
     pub fn try_core_transaction<T>(
         &mut self,
         scratch: &mut CoreCheckpoint3d<P>,
@@ -862,6 +869,7 @@ impl<P: WorldPos3> World3dCore<P> {
             j.events.contacts.clone_from(&self.events.contacts);
             j.events.sensors.clone_from(&self.events.sensors);
             j.events.quarantined.clone_from(&self.events.quarantined);
+            j.candidates.clone_from(&self.broad.candidates);
             j.log.clear();
             for entry in self.log.entries() {
                 j.log.record(entry.step_index, entry.stage, entry.digest);
@@ -870,18 +878,29 @@ impl<P: WorldPos3> World3dCore<P> {
             ::core::mem::swap(&mut j.events, &mut self.events);
             ::core::mem::swap(&mut j.log, &mut self.log);
         }
+        let mut outer = self.pools.cow_undo.replace(CowPoolUndo::default());
         let mut result = run(self);
+        let undo = self.pools.cow_undo.take().unwrap_or_default();
+        let mut restored = false;
         if result.is_err() {
-            if let Err(e) = self
-                .prepare_restore_pools(snap)
-                .and_then(|next| self.restore_core(snap, next))
-            {
-                result = Err(e);
+            match self.restore_core(snap, undo.original) {
+                Ok(()) => {
+                    self.epoch = epoch;
+                    self.dirty = dirty;
+                    restored = true;
+                    if preserve_reads {
+                        self.broad.candidates.clone_from(&j.candidates);
+                    }
+                }
+                Err(error) => result = Err(error),
             }
-            self.epoch = epoch;
-            self.dirty = dirty;
+        } else if let Some(parent) = &mut outer
+            && parent.original.is_none()
+        {
+            parent.original = undo.original;
         }
-        if result.is_err() || (!preserve_reads && self.s.tick == snap.s.tick) {
+        self.pools.cow_undo = outer;
+        if restored || (result.is_ok() && !preserve_reads && self.s.tick == snap.s.tick) {
             ::core::mem::swap(&mut j.events, &mut self.events);
             ::core::mem::swap(&mut j.log, &mut self.log);
         }
@@ -893,10 +912,12 @@ impl<P: WorldPos3> World3dCore<P> {
         d.chunks.clone_from(&empty.chunks);
         d.ids.clone_from(&empty.ids);
         d.cold.clone_from(&empty.cold);
-        ::core::mem::replace(&mut d.slots, empty.slots.clone()).recycle_into(&mut self.pools.body);
-        ::core::mem::replace(&mut d.users, empty.users.clone()).recycle_into(&mut self.pools.user);
+        ::core::mem::replace(&mut d.slots, empty.slots.clone())
+            .recycle_into(&mut self.pools.cow.body);
+        ::core::mem::replace(&mut d.users, empty.users.clone())
+            .recycle_into(&mut self.pools.cow.user);
         ::core::mem::replace(&mut d.shapes, empty.shapes.clone())
-            .recycle_into(&mut self.pools.shape);
+            .recycle_into(&mut self.pools.cow.shape);
         empty.sets.copy_sleeping_into_pooled(
             &mut d.sets,
             &mut self.pools.roots,
@@ -911,6 +932,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn failed_core_restore_does_not_republish_the_old_epoch() {
+        let mut w = World3d::new();
+        let id = w.create_body(BodyDesc3d::dynamic_at(Vec3::ZERO)).unwrap();
+        let ball = Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap());
+        let shape = w.attach_shape(id, ShapeDesc3d::new(ball)).unwrap();
+        let epoch = w.sync_queries().unwrap().epoch;
+        let mut scratch = World3dCoreCheckpoint::default();
+        let result = w.try_core_transaction(&mut scratch, |world| {
+            world.dirty = true;
+            world.sync_queries()?;
+            world.proxies_by_shape[shape.index as usize] = None;
+            Err::<(), _>(PhysicsError::NonFinite)
+        });
+
+        assert_eq!(result, Err(PhysicsError::InvalidHandle));
+        assert_ne!(w.epoch, epoch);
+        assert!(w.query_view().is_err());
+    }
+
+    #[test]
     fn completed_checkpoints_leave_all_directories_writable_without_spares() {
         let mut w = World3d::new();
         w.reserve_rollback_capacity(8, 8, 8, 1).unwrap();
@@ -920,8 +961,8 @@ mod tests {
             assert_eq!(
                 w.try_core_transaction(&mut scratch, |w| {
                     w.set_body_locked_axes(id, LockedAxes3d(if result.is_ok() { 1 } else { 2 }))?;
-                    w.s.users.try_get_mut_pooled(0, &mut w.pools.user)?;
-                    w.s.shapes.try_get_mut_pooled(0, &mut w.pools.shape)?;
+                    w.s.users.try_get_mut_pooled(0, &mut w.pools.cow.user)?;
+                    w.s.shapes.try_get_mut_pooled(0, &mut w.pools.cow.shape)?;
                     result
                 }),
                 result

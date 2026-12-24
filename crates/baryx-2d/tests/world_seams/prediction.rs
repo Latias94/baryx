@@ -2,6 +2,91 @@ use super::*;
 use baryx_2d::core::solver_sets::BodyType;
 use baryx_2d::foundation::math::Rot2;
 
+fn vec_bits(v: V) -> [u32; 2] {
+    [v.x.to_bits(), v.y.to_bits()]
+}
+
+fn pose_bits(pose: T) -> [u32; 4] {
+    [
+        pose.p.x.to_bits(),
+        pose.p.y.to_bits(),
+        pose.q.cos.to_bits(),
+        pose.q.sin.to_bits(),
+    ]
+}
+
+#[test]
+fn dynamic_prediction_matches_substep_gravity_and_offset_center_bits() {
+    for (substeps, extra_substeps) in [(1, 0), (3, 0), (4, 0), (3, 2), (4, 3)] {
+        let mut w = World2d::with_config(
+            V::new(1.315, -9.812),
+            SolverConfig {
+                substeps,
+                extra_substeps,
+                enable_sleeping: false,
+                ..Default::default()
+            },
+        );
+        let mut desc = BodyDesc2d::dynamic_at(V::new(20.1, -17.3));
+        desc.rotation = Rot2::from_radians(-0.39);
+        desc.gravity_scale = 0.87;
+        let id = w.create_body(desc).unwrap();
+        let mut shape = ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.6).unwrap()));
+        let center = V::new(0.37, 0.21);
+        shape.local_transform.p = center;
+        w.attach_shape(id, shape).unwrap();
+        w.set_body_velocity(id, V::new(0.91, 0.31), 1.23).unwrap();
+
+        let dt = 0.5;
+        let start = w.body_transform(id).unwrap();
+        let point = start.p + V::new(2.1, -1.4);
+        let arm = (point - start.p) - start.q.rotate(center);
+        let predicted = w.predicted_step_pose(id, dt).unwrap();
+        let (linear, angular) = w.try_predicted_step_velocity(id, dt).unwrap();
+        let point_velocity = w.try_predicted_velocity_at_point(id, point, dt).unwrap();
+
+        w.step(dt, &InlineScheduler).unwrap();
+        let (actual_linear, actual_angular) = w.body_velocity(id).unwrap();
+        assert_eq!(
+            pose_bits(predicted),
+            pose_bits(w.body_transform(id).unwrap())
+        );
+        assert_eq!(vec_bits(linear), vec_bits(actual_linear));
+        assert_eq!(angular.to_bits(), actual_angular.to_bits());
+        let actual_point = actual_linear + V::new(-arm.y, arm.x) * actual_angular;
+        assert_eq!(
+            vec_bits(point_velocity),
+            vec_bits(actual_point.flush_subnormal())
+        );
+    }
+}
+
+#[test]
+fn sleeping_dynamic_prediction_matches_stationary_step_bits() {
+    let mut w = World2d::with_config(-V::Y * 0.03125, SolverConfig::default());
+    let id = w.create_body(BodyDesc2d::dynamic_at(V::X)).unwrap();
+    w.step(0.5, &InlineScheduler).unwrap();
+    assert_eq!(w.is_body_awake(id), Some(false));
+    let pose = w.body_transform(id).unwrap();
+    let predicted = w.predicted_step_pose(id, 0.5).unwrap();
+    let (linear, angular) = w.try_predicted_step_velocity(id, 0.5).unwrap();
+    let point_velocity = w.try_predicted_velocity_at_point(id, V::Y, 0.5).unwrap();
+
+    w.step(0.5, &InlineScheduler).unwrap();
+    assert_eq!(w.is_body_awake(id), Some(false));
+    assert_eq!(pose_bits(predicted), pose_bits(pose));
+    assert_eq!(
+        pose_bits(predicted),
+        pose_bits(w.body_transform(id).unwrap())
+    );
+    let (actual_linear, actual_angular) = w.body_velocity(id).unwrap();
+    assert_eq!(vec_bits(linear), vec_bits(V::ZERO));
+    assert_eq!(vec_bits(linear), vec_bits(actual_linear));
+    assert_eq!(angular.to_bits(), 0);
+    assert_eq!(angular.to_bits(), actual_angular.to_bits());
+    assert_eq!(vec_bits(point_velocity), vec_bits(V::ZERO));
+}
+
 #[test]
 fn predicted_targets_survive_replay_and_drive_one_step() {
     let mut w = World2d::new();

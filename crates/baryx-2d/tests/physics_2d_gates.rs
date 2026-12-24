@@ -1,4 +1,4 @@
-//! End-to-end Milestone 1 · Wave 2 verification gates for `baryx-2d`:
+//! End-to-end verification gates for `baryx-2d`:
 //! - 8-layer (36-box) pyramid stacking stability & atomic island sleep/wake
 //! - Bit-exact `Avx2 (W8) == Sse2 (W4) == Scalar4` BLAKE3 digest parity
 //! - Bit-exact `1..=16` OS worker thread-count invariance

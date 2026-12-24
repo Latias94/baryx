@@ -1,7 +1,10 @@
 use super::*;
 use baryx_2d::{
     core::{events::ContactEventKind, solver_sets::Softness},
-    foundation::{bvh::Ray2d, math::Aabb2},
+    foundation::{
+        bvh::Ray2d,
+        math::{Aabb2, Rot2, sqrt_f32},
+    },
     geom::Segment2d,
 };
 use std::sync::{
@@ -501,6 +504,39 @@ fn rotating_kinematic_bar_transfers_contact_velocity() {
     assert!(v.y > 50. && v.x < -50., "{v:?}");
     assert!(w.body_transform(b).unwrap().p.y > 1.5);
 }
+#[test]
+fn targeted_half_turn_sweeps_eccentric_circle_past_120_degrees() {
+    let run = |substeps| {
+        let mut w = World2d::with_config(
+            V::ZERO,
+            SolverConfig {
+                substeps,
+                ..Default::default()
+            },
+        );
+        let mut eccentric = disk(0.2);
+        eccentric.local_transform.p = V::X * 2.;
+        let (kinematic, _) = add(&mut w, BodyDesc2d::kinematic_at(V::ZERO), eccentric);
+        let start = V::new(-1., sqrt_f32(3.));
+        let (dynamic, _) = add(&mut w, BodyDesc2d::dynamic_at(start), disk(0.2));
+        assert_eq!(w.body_velocity(dynamic), Some((V::ZERO, 0.)));
+        let end = Rot2 { cos: -1., sin: 0. };
+        w.set_kinematic_target(kinematic, V::ZERO, end).unwrap();
+
+        w.step(1., &InlineScheduler).unwrap();
+
+        assert_eq!(w.body_transform(kinematic).unwrap().q, end);
+        let velocity = w.body_velocity(dynamic).unwrap().0;
+        let position = w.body_transform(dynamic).unwrap().p;
+        assert!(
+            velocity.x < -1. && position.x < start.x - 0.1,
+            "{velocity:?} {position:?}"
+        );
+        (position, velocity)
+    };
+    assert_eq!(run(1), run(SolverConfig::default().substeps));
+}
+
 fn one_step() -> World2d {
     World2d::with_config(
         V::ZERO,

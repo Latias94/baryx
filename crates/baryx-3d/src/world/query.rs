@@ -204,7 +204,7 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         if self.limits.is_some() {
             for i in next_indices(&self.s.ids.shape).take(leaves.len()) {
-                pooled(&mut self.s.shapes, i, &mut self.pools.shape, true)?;
+                pooled(&mut self.s.shapes, i, &mut self.pools.cow.shape, true)?;
             }
         }
         let body = self.create_body(BodyDesc3d::static_at(P::from_dvec3(blas.origin)))?;

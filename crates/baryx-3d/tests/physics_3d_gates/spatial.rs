@@ -1,4 +1,75 @@
 use super::*;
+
+#[test]
+fn rejected_face_does_not_hide_accepted_edge_during_cast() {
+    let mut w = world(Vec3::ZERO);
+    let (left, left_shape) = add(
+        &mut w,
+        BodyDesc3d::static_at(Vec3::new(-0.5, -0.5, 0.)),
+        unit(),
+    );
+    let (right, _) = add(
+        &mut w,
+        BodyDesc3d::static_at(Vec3::new(0.5, -0.5, 0.)),
+        unit(),
+    );
+    let view = w.sync_queries().unwrap();
+    let query = ball().shape;
+    let start = BodyPose3d::new(Vec3::new(0.05, 0.49, 0.), Quat::IDENTITY);
+    let delta = -Vec3::Y;
+    let filter = QueryFilter3d::ALL;
+    let expected = view
+        .cast_shape(
+            &query,
+            start,
+            delta,
+            QueryFilter3d {
+                exclude_body: Some(right),
+                ..filter
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(expected.shape, left_shape);
+    assert_ne!(
+        view.cast_shape(&query, start, delta, filter).unwrap(),
+        Some(expected)
+    );
+    assert_eq!(
+        view.cast_shape_with_collector(&query, start, delta, filter, |hit| hit.body == left)
+            .unwrap(),
+        Some(expected)
+    );
+
+    let mut scratch = ShapeCastScratch3d::default();
+    for angular in [Vec3::ZERO, Vec3::Y] {
+        let mut visits = [0; 2];
+        let accept = |hit: &WorldShapeCastHit3d| {
+            let is_left = hit.body == left;
+            assert!(is_left || hit.body == right);
+            visits[usize::from(!is_left)] += 1;
+            is_left
+        };
+        let hit = if angular == Vec3::ZERO {
+            view.cast_shape_with_scratch(&query, start, delta, filter, &mut scratch, accept)
+        } else {
+            view.cast_shape_nonlinear_with_scratch(
+                &query,
+                start,
+                delta,
+                angular,
+                filter,
+                &mut scratch,
+                accept,
+            )
+        }
+        .unwrap()
+        .unwrap();
+        assert_eq!(hit.shape, left_shape);
+        assert_eq!(visits, [1, 1]);
+    }
+}
+
 #[test]
 fn swept_thin_walls() {
     for ratio in [250., 2000., 3000.] {

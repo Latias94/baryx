@@ -814,7 +814,7 @@ fn dynamic_grid_and_compound_seams_remove_buried_rims() {
     }
 }
 #[test]
-fn cast_welds_before_rejection() {
+fn cast_welds_only_accepted_heightfield_hits() {
     let mut w = world(Vec3::ZERO);
     for x in [0., 2.] {
         add(
@@ -823,21 +823,19 @@ fn cast_welds_before_rejection() {
             ShapeDesc3d::new(Shape3d::HeightField(grid().into())),
         );
     }
-    let mut seen = 0;
+    let query = ball().shape;
+    let start = BodyPose3d::new(Vec3::new(2.05, 0.49, 1.), Quat::IDENTITY);
+    let face = w.cast_shape(&query, start, -Vec3::Y, ALL).unwrap().unwrap();
+    assert!(face.contact_normal.y > 0.99999, "{face:?}");
+
+    let mut saw_rim = false;
     let hit = w
-        .cast_shape_with_collector(
-            &ball().shape,
-            BodyPose3d::new(Vec3::new(2.05, 0.49, 1.), Quat::IDENTITY),
-            -Vec3::Y,
-            ALL,
-            |h| {
-                seen += 1;
-                assert!(h.contact_normal.y > 0.99999, "{h:?}");
-                false
-            },
-        )
+        .cast_shape_with_collector(&query, start, -Vec3::Y, ALL, |hit| {
+            saw_rim |= hit.contact_normal.y < 0.99999;
+            false
+        })
         .unwrap();
-    assert!(hit.is_none() && seen > 0);
+    assert!(hit.is_none() && saw_rim);
 }
 #[test]
 fn reverse_grid_contact_reports_initial_overlap() {

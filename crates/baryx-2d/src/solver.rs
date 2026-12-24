@@ -144,6 +144,7 @@ pub(crate) struct ScratchSolver2d {
     pub dynamic_awake_bodies: Vec<u32>,
     pub awake_states: Vec<BodyState2d>,
     pub readonly_states: Vec<BodyState2d>,
+    pub target_angles: Vec<(usize, f32)>,
     pub body_to_encoded: Vec<u32>,
     pub pairs_by_color: [Vec<([u32; WIDE], [u32; WIDE])>; GRAPH_COLOR_COUNT - 1],
     pub batches_by_color: [Vec<SimdContactBatch2d>; GRAPH_COLOR_COUNT - 1],
@@ -159,6 +160,7 @@ impl Default for ScratchSolver2d {
             dynamic_awake_bodies: Vec::new(),
             awake_states: Vec::new(),
             readonly_states: Vec::new(),
+            target_angles: Vec::new(),
             body_to_encoded: Vec::new(),
             pairs_by_color: core::array::from_fn(|_| Vec::new()),
             batches_by_color: core::array::from_fn(|_| Vec::new()),
@@ -184,6 +186,42 @@ pub(crate) fn integrate_rotation_2d(q: Rot2, delta_angle: f32) -> Rot2 {
         }
     } else {
         Rot2::IDENTITY
+    }
+}
+
+#[inline(always)]
+pub(crate) fn integrate_velocity_2d(st: &mut BodyState2d, b: &BodyData2d, gravity: Vec2, h: f32) {
+    let lin_damp = if b.linear_damping > 0.0 {
+        1.0 / (1.0 + (h * b.linear_damping))
+    } else {
+        1.0
+    };
+    let ang_damp = if b.angular_damping > 0.0 {
+        1.0 / (1.0 + (h * b.angular_damping))
+    } else {
+        1.0
+    };
+    let dv = (b.force * (h * b.inv_mass)) + (gravity * (h * b.gravity_scale));
+    let dw = (h * b.inv_inertia) * b.torque;
+    st.lin_vel = ((st.lin_vel * lin_damp) + dv).flush_subnormal();
+    st.ang_vel = flush_subnormal_f32((st.ang_vel * ang_damp) + dw);
+}
+
+#[inline(always)]
+pub(crate) fn integrate_position_2d(st: &mut BodyState2d, h: f32) -> f32 {
+    st.delta_pos += st.lin_vel * h;
+    let dw = h * st.ang_vel;
+    st.delta_rot = integrate_rotation_2d(st.delta_rot, dw);
+    dw
+}
+
+#[inline(always)]
+fn integrate_sweep_2d(st: &mut BodyState2d, h: f32) {
+    let dw = integrate_position_2d(st, h);
+    if dw != 0. {
+        let arc = baryx_foundation::math::atan2(dw, 1.);
+        st.angular_travel += abs_f32(arc);
+        st.signed_angle += arc;
     }
 }
 
@@ -1355,22 +1393,12 @@ pub(crate) fn solve_2d_step(
 
         // 2a. Integrate velocities (gravity + forces + Padé damping + 1e-20 subnormal flush).
         for (slot_i, &body_idx) in scratch.dynamic_awake_bodies.iter().enumerate() {
-            let b = &bodies[body_idx as usize];
-            let st = &mut scratch.awake_states[slot_i];
-            let lin_damp = if b.linear_damping > 0.0 {
-                1.0 / (1.0 + (h * b.linear_damping))
-            } else {
-                1.0
-            };
-            let ang_damp = if b.angular_damping > 0.0 {
-                1.0 / (1.0 + (h * b.angular_damping))
-            } else {
-                1.0
-            };
-            let dv = (b.force * (h * b.inv_mass)) + (gravity * (h * b.gravity_scale));
-            let dw = (h * b.inv_inertia) * b.torque;
-            st.lin_vel = ((st.lin_vel * lin_damp) + dv).flush_subnormal();
-            st.ang_vel = flush_subnormal_f32((st.ang_vel * ang_damp) + dw);
+            integrate_velocity_2d(
+                &mut scratch.awake_states[slot_i],
+                &bodies[body_idx as usize],
+                gravity,
+                h,
+            );
         }
 
         if !config.enable_warm_starting {
@@ -1507,20 +1535,23 @@ pub(crate) fn solve_2d_step(
             extensions.run(Stage::Push, step_index, substep, h, scratch, bodies)?;
         }
         // The normalized increment (1, h*w) rotates by atan2(h*w, 1).
-        // Skip the static dummy and integrate both sides of a sweep identically.
-        for st in scratch
-            .awake_states
-            .iter_mut()
-            .chain(scratch.readonly_states.iter_mut().skip(1))
-        {
-            st.delta_pos += st.lin_vel * h;
-            let dw = h * st.ang_vel;
-            if dw != 0. {
-                let arc = baryx_foundation::math::atan2(dw, 1.);
-                st.angular_travel += abs_f32(arc);
-                st.signed_angle += arc;
+        for st in &mut scratch.awake_states {
+            integrate_sweep_2d(st, h);
+        }
+        let mut start = 1;
+        for &(index, angle) in &scratch.target_angles {
+            for st in &mut scratch.readonly_states[start..index] {
+                integrate_sweep_2d(st, h);
             }
-            st.delta_rot = integrate_rotation_2d(st.delta_rot, dw);
+            let st = &mut scratch.readonly_states[index];
+            st.delta_pos += st.lin_vel * h;
+            st.signed_angle = angle * ((substep + 1) as f32 / substeps as f32);
+            st.angular_travel = abs_f32(st.signed_angle);
+            st.delta_rot = Rot2::from_radians(st.signed_angle);
+            start = index + 1;
+        }
+        for st in &mut scratch.readonly_states[start..] {
+            integrate_sweep_2d(st, h);
         }
 
         // 2d.5. Tangent & rolling WarmStart immediately before `SolveContacts`.

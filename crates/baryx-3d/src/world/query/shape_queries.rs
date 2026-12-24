@@ -64,6 +64,21 @@ fn sample<P: WorldPos3>(p: P, sh: &ShapeSlot3d, h: ShapeCastHit3d) -> WorldShape
         back_face: h.back_face,
     }
 }
+fn cast_sample<P: WorldPos3>(
+    p: P,
+    origin: DVec3,
+    sh: &ShapeSlot3d,
+    hit: ShapeCastHit3d,
+) -> WorldShapeCastHit3d<P> {
+    let mut world = sample(p, sh, hit);
+    if size_of::<P>() == size_of::<DVec3>() {
+        let point =
+            |v: DVec3| P::from_dvec3(DVec3::new(origin.x + v.x, origin.y + v.y, origin.z + v.z));
+        world.witness_query = point(hit.precise_witnesses[0]);
+        world.witness_target = point(hit.precise_witnesses[1]);
+    }
+    world
+}
 /// Nearest boundary in the world's position precision.
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
@@ -83,7 +98,7 @@ pub struct WorldPointProjection3d<P = Vec3> {
     /// Input lies inside a solid.
     pub inside: bool,
 }
-/// Reusable spill storage for linear and rotating sweeps with more than 16 raw hits.
+/// Reusable spill storage for linear and rotating sweeps with more than 16 accepted hits.
 #[derive(Default, Clone)]
 pub struct ShapeCastScratch3d {
     spill: Vec<(ShapeCastHit3d, u16, u32)>,
@@ -114,7 +129,7 @@ impl<P: WorldPos3> World3dCore<P> {
     ) -> Res<Option<WorldShapeCastHit3d<P>>> {
         self.cast_shape_with_collector(a, t, d, f, |_| true)
     }
-    /// Reject individual hits, including triangles of the same mesh, during traversal.
+    /// Reject individual hits, including triangles of the same mesh, before internal-edge removal.
     pub fn cast_shape_with_collector(
         &self,
         a: &Shape3d,
@@ -125,7 +140,8 @@ impl<P: WorldPos3> World3dCore<P> {
     ) -> Res<Option<WorldShapeCastHit3d<P>>> {
         self.cast_shape_with_scratch(a, t, d, f, &mut ShapeCastScratch3d::default(), accept)
     }
-    /// Filter a linear sweep, reusing storage for raw hits beyond the inline buffer.
+    /// Filter a linear sweep, reusing storage for accepted hits beyond the inline buffer.
+    /// The predicate runs once per raw hit, before internal-edge removal.
     pub fn cast_shape_with_scratch(
         &self,
         a: &Shape3d,
@@ -148,7 +164,7 @@ impl<P: WorldPos3> World3dCore<P> {
     ) -> Res<Option<WorldShapeCastHit3d<P>>> {
         self.cast_shape_nonlinear_with_collector(a, t, d, angular, f, |_| true)
     }
-    /// Reject individual primitives during a rotating sweep.
+    /// Reject individual primitives during a rotating sweep, before internal-edge removal.
     pub fn cast_shape_nonlinear_with_collector(
         &self,
         a: &Shape3d,
@@ -169,6 +185,7 @@ impl<P: WorldPos3> World3dCore<P> {
         )
     }
     /// Filter a rotating sweep, reusing the same storage as a linear sweep.
+    /// The predicate runs once per raw hit, before internal-edge removal.
     #[allow(clippy::too_many_arguments)]
     pub fn cast_shape_nonlinear_with_scratch(
         &self,
@@ -192,8 +209,6 @@ impl<P: WorldPos3> World3dCore<P> {
             t.p.conservative_world_aabb(bounds)
                 .union(Aabb3::from_f64_offset(bounds, t.p.to_dvec3().offset(d)));
         finite(area.min.is_finite() && area.max.is_finite())?;
-        let mut best = None;
-        let mut result = None;
         let mut local = [None; 16];
         let spill = &mut scratch.spill;
         spill.clear();
@@ -236,7 +251,11 @@ impl<P: WorldPos3> World3dCore<P> {
                         };
                         hit.surface_normal = q.rotate(if n.dot(axis) < 0. { -axis } else { axis });
                     }
-                    let item = (hit, sample(t.p, sh, hit).material, desc.filter.memberships);
+                    let world = cast_sample(t.p, origin, sh, hit);
+                    if !accept(&world) {
+                        return;
+                    }
+                    let item = (hit, world.material, desc.filter.memberships);
                     if len < local.len() {
                         local[len] = Some(item);
                     } else {
@@ -251,6 +270,7 @@ impl<P: WorldPos3> World3dCore<P> {
             _ => (bounds.max - bounds.min).length() * 0.5,
         };
         let hits = || local.iter().flatten().chain(spill.iter()).copied();
+        let mut best = None;
         for (hit, m, l) in hits() {
             if hit.contact_normal.dot(hit.surface_normal) < 0.99999
                 && hits().any(|(face, mat, layer)| {
@@ -265,28 +285,19 @@ impl<P: WorldPos3> World3dCore<P> {
             {
                 continue;
             }
-            let sh = self.s.by_index((hit.target_id >> 32) as u32);
-            let mut world = sample(t.p, sh, hit);
-            let point = |v: DVec3| {
-                P::from_dvec3(DVec3::new(origin.x + v.x, origin.y + v.y, origin.z + v.z))
-            };
-            if size_of::<P>() == size_of::<DVec3>() {
-                world.witness_query = point(hit.precise_witnesses[0]);
-                world.witness_target = point(hit.precise_witnesses[1]);
-            }
-            if accept(&world)
-                && best.as_ref().is_none_or(|old: &ShapeCastHit3d| {
-                    hit.precise_fraction
-                        .total_cmp(&old.precise_fraction)
-                        .then_with(|| geom::cmp_cast_hit_3d(&hit, old))
-                        .is_lt()
-                })
-            {
+            if best.as_ref().is_none_or(|old: &ShapeCastHit3d| {
+                hit.precise_fraction
+                    .total_cmp(&old.precise_fraction)
+                    .then_with(|| geom::cmp_cast_hit_3d(&hit, old))
+                    .is_lt()
+            }) {
                 best = Some(hit);
-                result = Some(world);
             }
         }
-        Ok(result)
+        Ok(best.map(|hit| {
+            let sh = self.s.by_index((hit.target_id >> 32) as u32);
+            cast_sample(t.p, origin, sh, hit)
+        }))
     }
     /// Gather predictive and penetrating manifold points, removing hidden internal edges.
     pub fn collide_shape(

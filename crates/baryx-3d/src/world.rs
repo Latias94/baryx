@@ -199,12 +199,21 @@ struct Pools<P> {
     extension_backup: Vec<Vec<u8>>,
     writes: Vec<Option<(BodySim3d<P>, BodyState3d, u8)>>,
     plan: WritePlan,
-    cow_widths: (usize, usize, usize),
+    cow: CowPools,
+    cow_undo: Option<CowPoolUndo>,
+    sleep: Vec<Arc<SleepingIslandSlab3d<P>>>,
+    freezing: Vec<Arc<SleepingIslandSlab3d<P>>>,
+}
+#[derive(Default)]
+struct CowPools {
+    widths: (usize, usize, usize),
     body: CowPagePool<BodySlot, 256>,
     shape: CowPagePool<ShapeSlot3d, 256>,
     user: CowPagePool<u64, 512>,
-    sleep: Vec<Arc<SleepingIslandSlab3d<P>>>,
-    freezing: Vec<Arc<SleepingIslandSlab3d<P>>>,
+}
+#[derive(Default)]
+struct CowPoolUndo {
+    original: Option<CowPools>,
 }
 /// Shared implementation for the two supported position types.
 pub struct World3dCore<P: WorldPos3> {
@@ -407,7 +416,7 @@ impl<P: WorldPos3> World3dCore<P> {
         pooled(
             &mut self.s.slots,
             i as usize,
-            &mut self.pools.body,
+            &mut self.pools.cow.body,
             self.limits.is_some(),
         )
     }
@@ -415,7 +424,7 @@ impl<P: WorldPos3> World3dCore<P> {
         pooled(
             &mut self.s.shapes,
             id.index as usize,
-            &mut self.pools.shape,
+            &mut self.pools.cow.shape,
             self.limits.is_some(),
         )
     }
@@ -453,8 +462,8 @@ impl<P: WorldPos3> World3dCore<P> {
             return Ok(());
         }
         for i in next_indices(&self.s.ids.body).take(count) {
-            pooled(&mut self.s.slots, i, &mut self.pools.body, true)?;
-            pooled(&mut self.s.users, i, &mut self.pools.user, true)?;
+            pooled(&mut self.s.slots, i, &mut self.pools.cow.body, true)?;
+            pooled(&mut self.s.users, i, &mut self.pools.cow.user, true)?;
         }
         Ok(())
     }
@@ -464,7 +473,7 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         self.slot_mut(id.index)?;
         let i = next_indices(&self.s.ids.shape).next().ok_or(BAD)?;
-        pooled(&mut self.s.shapes, i, &mut self.pools.shape, true)?;
+        pooled(&mut self.s.shapes, i, &mut self.pools.cow.shape, true)?;
         Ok(())
     }
     fn put(&mut self, mut s: BodySlot, b: BodySim3d<P>, state: BodyState3d) -> Res {
@@ -523,7 +532,7 @@ impl<P: WorldPos3> World3dCore<P> {
         *pooled(
             &mut self.s.users,
             k,
-            &mut self.pools.user,
+            &mut self.pools.cow.user,
             self.limits.is_some(),
         )? = d.user_data;
         let mut slot = BodySlot::default();
