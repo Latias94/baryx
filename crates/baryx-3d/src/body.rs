@@ -310,6 +310,14 @@ impl<P: WorldPos3> BodySim3d<P> {
         (p, q)
     }
 
+    pub(crate) fn prepared(&self, bits: u8, encoded_state: u32) -> PreparedBody<P> {
+        PreparedBody {
+            com: self.com(),
+            rigid: self.rigid(bits),
+            encoded_state,
+        }
+    }
+
     pub fn rigid(&self, bits: u8) -> Rigid {
         let i = self.inertia;
         let inv_i = if self.inv_mass == 0.0 {
@@ -332,6 +340,13 @@ impl<P: WorldPos3> BodySim3d<P> {
             ..Rigid::default()
         }
     }
+}
+/// Frozen for one solve. Mutable velocities stay in the dense state array.
+#[derive(Clone, Copy)]
+pub(crate) struct PreparedBody<P> {
+    pub com: P,
+    pub rigid: Rigid,
+    pub encoded_state: u32,
 }
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Rigid {

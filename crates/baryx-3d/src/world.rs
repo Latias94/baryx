@@ -57,6 +57,8 @@ enum ProxyOwner {
 #[derive(Clone, Default)]
 struct ShapeSlot3d {
     desc: Option<ShapeDesc3d>,
+    // Derived on every descriptor write, copied with its snapshot page.
+    sqrt_friction: f32,
     id: ShapeId,
     owner: BodyId,
     next: Option<ShapeId>,
@@ -229,7 +231,7 @@ pub struct World3dCore<P: WorldPos3> {
     log: DeterminismLog,
     extensions: Vec<Box<dyn WorldExtension + Send + Sync>>,
     session: StepSession,
-    solver: solver::Scratch,
+    solver: solver::Scratch<P>,
     profile: StepProfile3d,
     cold_scans: u64,
     dirty: bool,
@@ -798,6 +800,7 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         let next = self.s.sim(s).head;
         *self.shape_mut(id)? = ShapeSlot3d {
+            sqrt_friction: sqrt_f32(d.friction),
             desc: Some(d),
             id,
             owner,
@@ -860,7 +863,9 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         self.preflight_body(owner)?;
         self.invalidate(owner, Some(id))?;
-        self.shape_mut(id)?.desc = Some(d);
+        let slot = self.shape_mut(id)?;
+        slot.sqrt_friction = sqrt_f32(d.friction);
+        slot.desc = Some(d);
         self.commit_mass(self.s.slot(owner)?, mass);
         self.proxy(id, true)
     }
@@ -912,6 +917,7 @@ impl<P: WorldPos3> World3dCore<P> {
     // changing ownership, waking supports or retiring a single handle.
     fn teardown(&mut self, id: BodyId) -> Res {
         let slot = self.s.slot(id)?;
+        self.solver.invalidate_plan();
         if slot.set_index == SET_STATIC {
             self.collect_static_body(*self.s.sim(slot))?;
         } else {
@@ -1435,6 +1441,8 @@ pub struct StepProfile3d {
     pub links: usize,
     /// Nonempty manifolds.
     pub active: usize,
+    /// The canonical coloring and packed lane plan both matched this step.
+    pub reused_solver_plan: bool,
     /// Serial dynamic contact constraints.
     pub overflow: usize,
     /// Inactive proxy lookups during tight candidate filtering, including static supports.

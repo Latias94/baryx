@@ -430,6 +430,104 @@ impl<B> SyncBatchPtr<B> {
     }
 }
 
+// Ownership follows the capped claim, never an untrusted scheduler worker ID.
+fn dense_ranges(
+    len: usize,
+    width: usize,
+    kind: TaskKind,
+    scheduler: &dyn TaskScheduler,
+    f: impl Fn(usize, usize) + Sync,
+) -> Result<(), PhysicsError> {
+    if width == 0 {
+        return Err(PhysicsError::InvalidParameter);
+    }
+    let workers = scheduler
+        .worker_count()
+        .clamp(1, MAX_WORKERS)
+        .min(len.div_ceil(width));
+    if workers <= 1 {
+        let _guard = DeterministicFpGuard::enter();
+        f(0, len);
+        return Ok(());
+    }
+    let next = AtomicUsize::new(0);
+    let done = AtomicUsize::new(0);
+    let help = |_: usize| {
+        let _guard = DeterministicFpGuard::enter();
+        while let Ok(start) = next.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            (n < len).then(|| n.saturating_add(width).min(len))
+        }) {
+            let end = start.saturating_add(width).min(len);
+            debug_assert!(start < end && end <= len);
+            f(start, end);
+            done.fetch_add(end - start, Ordering::Release);
+        }
+    };
+    scheduler.scope_workers(kind, workers, &help);
+    help(0);
+    if done.load(Ordering::Acquire) != len {
+        return Err(PhysicsError::InvalidHandle);
+    }
+    Ok(())
+}
+
+/// Visits disjoint contiguous chunks with their starting index. A serial
+/// execution may coalesce all chunks. A zero chunk size is invalid.
+pub fn for_each_dense_chunk<A: Send>(
+    a: &mut [A],
+    chunk: usize,
+    kind: TaskKind,
+    scheduler: &dyn TaskScheduler,
+    f: impl Fn(usize, &mut [A]) + Sync,
+) -> Result<(), PhysicsError> {
+    let a = SyncBatchPtr::from_slice(a);
+    dense_ranges(a.len, chunk, kind, scheduler, |start, end| {
+        // SAFETY: dense_ranges claims each in-bounds interval exactly once,
+        // joins before returning and the callback cannot retain the subslice.
+        unsafe { f(start, a.subslice_mut(start, end)) }
+    })
+}
+
+/// Processes two equally sized dense slices with the global base index.
+pub fn for_each_dense_pair<A: Send, B: Send>(
+    a: &mut [A],
+    b: &mut [B],
+    chunk: usize,
+    kind: TaskKind,
+    scheduler: &dyn TaskScheduler,
+    f: impl Fn(usize, &mut [A], &mut [B]) + Sync,
+) -> Result<(), PhysicsError> {
+    if a.len() != b.len() {
+        return Err(PhysicsError::InvalidHandle);
+    }
+    let b = SyncBatchPtr::from_slice(b);
+    for_each_dense_chunk(a, chunk, kind, scheduler, |start, a| {
+        // SAFETY: b is independently exclusively borrowed, has the same length
+        // and receives exactly the unique scoped interval assigned to a.
+        unsafe { f(start, a, b.subslice_mut(start, start + a.len())) }
+    })
+}
+
+/// Processes three equally sized dense slices with the global base index.
+pub fn for_each_dense_indexed<A: Send, B: Send, C: Send>(
+    a: &mut [A],
+    b: &mut [B],
+    c: &mut [C],
+    kind: TaskKind,
+    scheduler: &dyn TaskScheduler,
+    f: impl Fn(usize, &mut [A], &mut [B], &mut [C]) + Sync,
+) -> Result<(), PhysicsError> {
+    if a.len() != c.len() {
+        return Err(PhysicsError::InvalidHandle);
+    }
+    let c = SyncBatchPtr::from_slice(c);
+    for_each_dense_pair(a, b, 128, kind, scheduler, |start, a, b| {
+        // SAFETY: c is an independent exclusive slice with the same length.
+        // Each pair's unique interval is borrowed only for this invocation.
+        unsafe { f(start, a, b, c.subslice_mut(start, start + a.len())) }
+    })
+}
+
 /// Process corresponding dense, disjoint slices without allocating a work list.
 /// The caller also drains unclaimed ranges for cooperative host schedulers.
 pub fn for_each_dense_range<A: Send, B: Send, C: Send>(
@@ -439,50 +537,14 @@ pub fn for_each_dense_range<A: Send, B: Send, C: Send>(
     scheduler: &dyn TaskScheduler,
     f: impl Fn(&mut [A], &mut [B], &mut [C]) + Sync,
 ) -> Result<(), PhysicsError> {
-    let len = a.len();
-    if b.len() != len || c.len() != len {
-        return Err(PhysicsError::InvalidHandle);
-    }
-    let workers = scheduler
-        .worker_count()
-        .clamp(1, MAX_WORKERS)
-        .min(len.div_ceil(128));
-    if workers <= 1 {
-        let _guard = DeterministicFpGuard::enter();
-        f(a, b, c);
-        return Ok(());
-    }
-    let width = len.div_ceil(workers);
-    let a = SyncBatchPtr::from_slice(a);
-    let b = SyncBatchPtr::from_slice(b);
-    let c = SyncBatchPtr::from_slice(c);
-    let next = AtomicUsize::new(0);
-    let done = AtomicUsize::new(0);
-    let help = |_: usize| {
-        let _guard = DeterministicFpGuard::enter();
-        while let Ok(start) = next.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-            (n < len).then(|| n.saturating_add(width).min(len))
-        }) {
-            let end = start.saturating_add(width).min(len);
-            // SAFETY: Three separate exclusive input slices have equal lengths.
-            // The monotone capped counter assigns each nonempty range once,
-            // independent of callback IDs. No borrow escapes the scoped call.
-            unsafe {
-                f(
-                    a.subslice_mut(start, end),
-                    b.subslice_mut(start, end),
-                    c.subslice_mut(start, end),
-                );
-            }
-            done.fetch_add(end - start, Ordering::Release);
-        }
-    };
-    scheduler.scope_workers(TaskKind::FinalizeBodies, workers, &help);
-    help(0);
-    if done.load(Ordering::Acquire) != len {
-        return Err(PhysicsError::InvalidHandle);
-    }
-    Ok(())
+    for_each_dense_indexed(
+        a,
+        b,
+        c,
+        TaskKind::FinalizeBodies,
+        scheduler,
+        |_, a, b, c| f(a, b, c),
+    )
 }
 
 /// Safely executes a single parallel graph color stage across `scheduler` workers using
@@ -551,55 +613,30 @@ where
     }
     let view = DisjointBodyStates::try_new(dynamic, readonly)?;
 
-    let max_workers = scheduler.worker_count().clamp(1, MAX_WORKERS);
-    if max_workers <= 1 || total_constraints < min_parallel_constraints || pairs.len() <= 1 {
-        let _fp = DeterministicFpGuard::enter();
-        worker_stage(DisjointColorSlice {
-            states: &view,
-            pairs,
-            batches,
-            batch_start: 0,
-        });
-        return Ok(());
-    }
-
-    let len = batches.len();
-    let batch_ptr = SyncBatchPtr::from_slice(batches);
-    let workers = max_workers.min(len);
-    let chunk = len.div_ceil(workers);
-    let total_chunks = len.div_ceil(chunk);
-    let next_chunk = AtomicUsize::new(0);
-    let completed_chunks = AtomicUsize::new(0);
-
-    let claim_and_run = || {
-        let _fp = DeterministicFpGuard::enter();
-        while let Ok(c) = next_chunk.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-            (cur < total_chunks).then_some(cur + 1)
-        }) {
-            let start = c * chunk;
-            let end = (start + chunk).min(len);
-            // SAFETY: Capped `fetch_update` hands out each `c in 0..total_chunks` at most once
-            // without ever wrapping around, guaranteeing strictly disjoint `[start..end)` chunks.
-            let sub_batches = unsafe { batch_ptr.subslice_mut(start, end) };
+    // Short claims leave work for faster helpers. W4 and W8 both claim
+    // 32 logical constraints in a full color, regardless of worker count.
+    let chunk = if total_constraints < min_parallel_constraints {
+        batches.len()
+    } else {
+        // A partial tail does not change the full-batch width. Some callers
+        // represent an entire narrowphase block with one scalar batch.
+        let per_batch = W.max(total_constraints.div_ceil(batches.len())).max(1);
+        32usize.div_ceil(per_batch)
+    };
+    for_each_dense_chunk(
+        batches,
+        chunk,
+        TaskKind::SolverGang,
+        scheduler,
+        |batch_start, batches| {
             worker_stage(DisjointColorSlice {
                 states: &view,
                 pairs,
-                batches: sub_batches,
-                batch_start: start,
+                batches,
+                batch_start,
             });
-            completed_chunks.fetch_add(1, Ordering::Release);
-        }
-    };
-
-    scheduler.scope_workers(TaskKind::SolverGang, total_chunks, &|_| {
-        claim_and_run();
-    });
-    // Drain any unclaimed chunks inline if a host scheduler ran fewer workers.
-    claim_and_run();
-    if completed_chunks.load(Ordering::Acquire) != total_chunks {
-        return Err(PhysicsError::InvalidHandle);
-    }
-    Ok(())
+        },
+    )
 }
 
 // The callback borrows solver scratch. Keep lifetime erasure and the entire join protocol
@@ -620,6 +657,7 @@ pub(crate) mod resident {
         callback: *const Callback<'static>,
         count: usize,
         stride: usize,
+        solver: bool,
     }
     use core::{
         cell::UnsafeCell,
@@ -630,6 +668,7 @@ pub(crate) mod resident {
     // The publisher and waiters use the same lock when parking. Sequentially
     // consistent registration and recheck prevent a lost notification even
     // when the publisher takes the hot path without acquiring that lock.
+    #[repr(align(64))]
     #[derive(Default)]
     struct Signal {
         value: AtomicUsize,
@@ -644,8 +683,8 @@ pub(crate) mod resident {
                 self.wake.notify_all();
             }
         }
-        fn wait(&self, pending: impl Fn(usize) -> bool) -> usize {
-            for _ in 0..480 {
+        fn wait(&self, spins: usize, pending: impl Fn(usize) -> bool) -> usize {
+            for _ in 0..spins {
                 let v = self.value.load(Ordering::Acquire);
                 if !pending(v) {
                     return v;
@@ -669,7 +708,8 @@ pub(crate) mod resident {
     }
     #[derive(Default)]
     struct Shared {
-        ready: Signal,
+        // Short dispatches signal and join only participating helpers.
+        ready: [Signal; super::MAX_WORKERS],
         remaining: Signal,
         shutdown: AtomicBool,
         job: UnsafeCell<Option<Job>>,
@@ -678,8 +718,8 @@ pub(crate) mod resident {
     }
     // SAFETY: The exclusive dispatch guard serializes writes. Every helper
     // acquires the epoch before reading and releases its acknowledgement
-    // after the last use. The caller joins ALL helpers before reuse, even
-    // for a short dispatch or panic. The callback is Send + Sync.
+    // after the last use. Only signalled helpers can read the job. The caller
+    // joins every signalled helper before reuse, even on panic. The callback is Send + Sync.
     unsafe impl Sync for Shared {}
     // SAFETY: Only moved behind Arc, with the same publication protocol.
     unsafe impl Send for Shared {}
@@ -707,14 +747,18 @@ pub(crate) mod resident {
     }
     fn run(worker: usize, shared: &Shared) {
         let mut seen = 0;
+        let mut spins = 0;
         loop {
-            seen = shared.ready.wait(|v| v == seen);
+            seen = shared.ready[worker].wait(spins, |v| v == seen);
             if shared.shutdown.load(Ordering::Acquire) {
                 return;
             }
             // SAFETY: One read per epoch. No subsequent publication is possible
-            // until this worker decrements remaining, even if it is idle.
+            // until this signalled worker decrements remaining.
             if let Some(job) = unsafe { *shared.job.get() } {
+                // Adjacent solver colors arrive in bursts. Bound spinning so an
+                // idle pool returns to sleep after the last color.
+                spins = if job.solver && !cfg!(miri) { 2048 } else { 480 };
                 execute(worker, shared, job);
             }
             if shared.remaining.value.fetch_sub(1, Ordering::SeqCst) == 1 {
@@ -743,7 +787,7 @@ pub(crate) mod resident {
         pub(crate) fn count(&self) -> usize {
             self.threads.len() + 1
         }
-        pub(crate) fn dispatch(&self, count: usize, f: &Callback<'_>) {
+        pub(crate) fn dispatch(&self, solver: bool, count: usize, f: &Callback<'_>) {
             if count == 0 {
                 return;
             }
@@ -770,6 +814,7 @@ pub(crate) mod resident {
                 unsafe { core::mem::transmute::<*const Callback<'_>, *const Callback<'static>>(f) };
             let job = Job {
                 callback,
+                solver,
                 count,
                 stride,
             };
@@ -777,14 +822,13 @@ pub(crate) mod resident {
             unsafe {
                 *shared.job.get() = Some(job);
             }
-            shared
-                .remaining
-                .value
-                .store(self.threads.len(), Ordering::Relaxed);
-            shared.ready.value.fetch_add(1, Ordering::SeqCst);
-            shared.ready.notify();
+            shared.remaining.value.store(stride - 1, Ordering::Relaxed);
+            for ready in &shared.ready[1..stride] {
+                ready.value.fetch_add(1, Ordering::SeqCst);
+                ready.notify();
+            }
             execute(0, shared, job);
-            shared.remaining.wait(|v| v != 0);
+            shared.remaining.wait(480, |v| v != 0);
             // SAFETY: Acquire of zero joins the release sequence of every helper.
             unsafe {
                 *shared.job.get() = None;
@@ -804,8 +848,10 @@ pub(crate) mod resident {
     impl Drop for Pool {
         fn drop(&mut self) {
             self.shared.shutdown.store(true, Ordering::Release);
-            self.shared.ready.value.fetch_add(1, Ordering::SeqCst);
-            self.shared.ready.notify();
+            for ready in &self.shared.ready[1..self.count()] {
+                ready.value.fetch_add(1, Ordering::SeqCst);
+                ready.notify();
+            }
             for t in self.threads.drain(..) {
                 let _ = t.join();
             }
@@ -970,6 +1016,54 @@ mod tests {
                 assert_eq!(dyn_states[base + 2 * i + 1], ((b as u32) + 1) * 10);
             }
         }
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn indexed_ranges_cover_partial_tail_once() {
+        let pool = crate::scheduler::ResidentThreadPool::new(4);
+        let mut a = [0; 263];
+        let mut b = [0; 263];
+        let mut c = [0; 263];
+        for_each_dense_indexed(
+            &mut a,
+            &mut b,
+            &mut c,
+            TaskKind::SolverGang,
+            &pool,
+            |start, a, b, c| {
+                for i in 0..a.len() {
+                    a[i] += start + i + 1;
+                    b[i] += a[i];
+                    c[i] += b[i];
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(a, core::array::from_fn(|i| i + 1));
+        assert_eq!(a, b);
+        assert_eq!(a, c);
+        assert!(
+            for_each_dense_pair(
+                &mut a,
+                &mut b[..1],
+                1,
+                TaskKind::SolverGang,
+                &pool,
+                |_, _, _| unreachable!()
+            )
+            .is_err()
+        );
+        assert!(
+            for_each_dense_chunk(
+                &mut a,
+                0,
+                TaskKind::SolverGang,
+                &pool,
+                |_, _| unreachable!()
+            )
+            .is_err()
+        );
     }
 
     #[test]

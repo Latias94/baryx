@@ -178,8 +178,8 @@ impl TaskScheduler for ResidentThreadPool {
     fn worker_count(&self) -> usize {
         self.0.count()
     }
-    fn scope_workers(&self, _kind: TaskKind, count: usize, f: &(dyn Fn(usize) + Send + Sync)) {
-        self.0.dispatch(count, f);
+    fn scope_workers(&self, kind: TaskKind, count: usize, f: &(dyn Fn(usize) + Send + Sync)) {
+        self.0.dispatch(kind == TaskKind::SolverGang, count, f);
     }
 }
 

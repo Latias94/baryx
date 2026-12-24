@@ -325,6 +325,23 @@ impl ConstraintGraph {
         self.insert(color, bodies.len() == 1, |b| b.joints.push(index));
         Ok(color)
     }
+    /// Assign a rigid mesh with the same greedy owner rule as a convex pair.
+    /// Manifold count affects stable bucket sorting, never color selection.
+    pub fn try_add_rigid_mesh_contact(
+        &mut self,
+        index: u32,
+        count: u8,
+        bodies: &[u32],
+    ) -> Result<Option<usize>, PhysicsError> {
+        if !(1..=8).contains(&count) {
+            return Ok(None);
+        }
+        let color = self.try_reserve_color(bodies)?;
+        self.insert(color, bodies.len() == 1, |b| {
+            b.mesh_contacts.push((index, count))
+        });
+        Ok(Some(color))
+    }
     /// Adds a mesh pair as one lane irrespective of its manifold count.
     pub fn add_mesh_contact(
         &mut self,

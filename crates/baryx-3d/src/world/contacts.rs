@@ -41,6 +41,12 @@ pub(super) struct Pair {
     storage: Storage,
 }
 impl Pair {
+    pub(super) fn inline_warm_mut(&mut self) -> Option<&mut Warm> {
+        match &mut self.storage {
+            Storage::Inline1(w) if self.count == 1 => Some(w),
+            _ => None,
+        }
+    }
     pub(super) fn event(&self, e: &mut StepEvents, kind: ContactEventKind) {
         if let Some(i) = self.sensor {
             e.sensors.push(SensorEvent {
@@ -183,9 +189,8 @@ impl Contacts {
     }
 }
 // Each block owns a contiguous run of canonical keys, independent of SIMD
-// width and worker count. Only the ordered merge touches the island graph,
-// warm starts or events. Use the core disjoint runner for scoped mutable
-// output slices and worker FP guards, with read-only range endpoints.
+// width and worker count. Persistent warm starts can refresh independently.
+// Only the ordered merge touches the island graph or publishes events.
 const BLOCK: usize = 128;
 const BLOCK_STRIDE: usize = BLOCK * 8;
 #[derive(Default)]
@@ -216,21 +221,12 @@ impl NarrowBlock {
                 .zip(previous)
                 .all(|(&(key, n), p)| n == 1 && p.count == 1 && key == p.key)
     }
-    fn refresh(&self, start: usize, pairs: &mut [Pair], events: &mut StepEvents) {
+    fn refresh(&self, start: usize, pairs: &mut [Pair], transitions: &mut [bool]) {
         for (i, (p, m)) in pairs.iter_mut().zip(&self.manifolds).enumerate() {
             p.start = start + i;
             let touching = is_touching(m, p.touching && p.sensor.is_none());
-            if touching != p.touching {
-                p.event(
-                    events,
-                    if touching {
-                        ContactEventKind::Begin
-                    } else {
-                        ContactEventKind::End
-                    },
-                );
-                p.touching = touching;
-            }
+            transitions[i] = touching != p.touching;
+            p.touching = touching;
             if let Storage::Inline1(w) = &mut p.storage {
                 let aligned = w.normal.dot(m.normal) > 0.9;
                 if !aligned
@@ -503,6 +499,7 @@ pub(super) struct Broad {
     offsets: Vec<usize>,
     verifier: DisjointVerifier,
     pub next: Contacts,
+    transitions: Vec<bool>,
     pub wake: Vec<BodyId>,
     wake_sets: Vec<u32>,
     wake_pairs: Vec<PairKey>,
@@ -669,6 +666,7 @@ impl<P: WorldPos3> World3dCore<P> {
             return Ok(());
         }
         self.preflight_wake(id)?;
+        self.solver.invalidate_plan();
         self.s.sets.prepare_sleeping_write(&mut self.pools.roots);
         let slab = self.s.sets.take_sleeping_set(slot.set_index).ok_or(BAD)?;
         self.index_slab(&slab, false);
@@ -1068,9 +1066,8 @@ impl<P: WorldPos3> World3dCore<P> {
             if let Some(err) = b.blocks[..n].iter().find_map(|block| block.error) {
                 return Err(err);
             }
-            if b.blocks[..n].iter().any(|x| !x.seams.is_empty())
-                && weld(s, &mut b.blocks[..n], &mut b.seams)?
-            {
+            let seams = b.blocks[..n].iter().any(|x| !x.seams.is_empty());
+            if seams && weld(s, &mut b.blocks[..n], &mut b.seams)? {
                 persistent = false;
             }
             b.modified_contacts = hooks.is_some() || !s.passage.surfaces.is_empty();
@@ -1124,6 +1121,46 @@ impl<P: WorldPos3> World3dCore<P> {
                 s.contacts.pairs.sort_unstable_by_key(|p| p.key);
             }
             s.links.sort_unstable_by_key(|j| j.id);
+            if persistent {
+                let pairs = &mut s.contacts.pairs;
+                b.transitions.resize(pairs.len(), false);
+                let chunk =
+                    if seams || b.relink || pairs.len() < s.config.min_parallel_color_constraints {
+                        pairs.len().max(1)
+                    } else {
+                        BLOCK
+                    };
+                for_each_dense_pair(
+                    pairs,
+                    &mut b.transitions,
+                    chunk,
+                    TaskKind::NarrowPhaseCollide,
+                    scheduler,
+                    |base, pairs, flags| {
+                        // Serial execution can coalesce multiple whole blocks.
+                        for (j, (pairs, flags)) in pairs
+                            .chunks_mut(BLOCK)
+                            .zip(flags.chunks_mut(BLOCK))
+                            .enumerate()
+                        {
+                            let index = base / BLOCK + j;
+                            b.blocks[index].refresh(index * BLOCK_STRIDE, pairs, flags);
+                        }
+                    },
+                )?;
+                for (&changed, p) in b.transitions.iter().zip(pairs) {
+                    if changed {
+                        p.event(
+                            &mut self.events,
+                            if p.touching {
+                                ContactEventKind::Begin
+                            } else {
+                                ContactEventKind::End
+                            },
+                        );
+                    }
+                }
+            }
             let mut prev = 0;
             for (index, block) in b.blocks[..n].iter().enumerate() {
                 self.profile.active += block.manifolds.len();
@@ -1132,13 +1169,6 @@ impl<P: WorldPos3> World3dCore<P> {
                 self.profile.tight += block.tight;
                 self.profile.penetration = max_f32(self.profile.penetration, block.penetration);
                 if persistent {
-                    let lo = b.offsets[index];
-                    let hi = b.offsets[index + 1];
-                    block.refresh(
-                        index * BLOCK_STRIDE,
-                        &mut s.contacts.pairs[lo..hi],
-                        &mut self.events,
-                    );
                     continue;
                 }
                 let mut cursor = 0;
@@ -1556,6 +1586,7 @@ impl<P: WorldPos3> World3dCore<P> {
     // fall asleep together. Island graph node IDs are allocation-local, so
     // assign sleeping set IDs in order of the lowest member handle.
     fn freeze_ready(&mut self) -> Res {
+        self.solver.invalidate_plan();
         let graph = &self.islands;
         let members = &mut self.broad.members;
         members.clear();
