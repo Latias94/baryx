@@ -1,6 +1,6 @@
 ---
 title: Live WASM Playground
-description: Explore eight real Baryx simulations and check a rollback in your browser.
+description: Explore twelve Baryx simulations and check a rollback in your browser.
 tableOfContents: false
 ---
 import Playground from '../../../components/Playground.astro';
@@ -13,7 +13,7 @@ import Playground from '../../../components/Playground.astro';
 2. Click **Perturb** and step forward. A new sphere changes both the body count and the state.
 3. **Restore** pauses at the saved tick. Check the match, then repeat the same perturbation and number of steps with the same camera.
 
-The display shows the first 64 bits of the exact internal BLAKE3 digest. Use all 256 bits for automated comparisons. The character scene also hashes controller state. Camera motion alone leaves physics unchanged.
+The display shows the first 64 bits of the exact internal BLAKE3 digest. The WASM smoke test compares all 256 bits. The character and cloth scenes include controller state. Camera motion alone leaves physics unchanged.
 
 ## What to watch
 
@@ -27,5 +27,9 @@ The display shows the first 64 bits of the exact internal BLAKE3 digest. Use all
 | Rollback & Determinism | Compare the saved and restored fingerprints after changing topology. |
 | 3D Vehicle | Watch four virtual wheels compress over speed bumps with Ackermann steering and reverse braking. |
 | 3D Joint Bridge | Launch spheres onto the eight-plank revolute suspension bridge and inspect joint constraints. |
+| [SoftBody Cloth](?scene=8) | Watch the mesh sag and return momentum to the sphere. Amber dots mark pinned particles. Click to fire another sphere downward. |
+| [Buoyancy](?scene=9) | Drop a wooden crate beside the cork ball, barrel and raft. Green markers show centers of buoyancy as the stone sinks to the seabed. |
+| [Breakable Bridge](?scene=10) | Let the crates settle, then click the middle of the span to drop a weight. Green hinges hold and red crosses mark recent breaks. |
+| [Voxel World](?scene=11) | Fire a cannonball at the boxes, spheres and capsules. Shift-click a terrace to excavate it, then restore to bring the blocks back. |
 
 The browser runs a fixed 60 Hz simulation locally and caps catch-up work on slow frames. The demo limits each scene to 160 rigid bodies. Reset clears the snapshot and restores the original camera.
