@@ -1,4 +1,4 @@
-"""Render Benchmark v1 physics JSON as a seven-engine Markdown comparison."""
+"""Render cross-engine physics benchmark JSON as a seven-engine Markdown comparison."""
 
 import argparse
 import json
@@ -80,7 +80,7 @@ def render(rows):
     groups, failures = aggregate(rows)
     if not groups:
         raise ValueError("No physics results")
-    lines = ["# Benchmark v1", "", "Bold marks the lowest passing median when at least two engines qualify. A dash means the dimension does not apply."]
+    lines = ["# Cross-Engine Physics Benchmark", "", "Bold marks the lowest passing median when at least two engines qualify. A dash means the dimension does not apply."]
     previous = None
     for key, entries in sorted(groups.items()):
         profile, preset, threads, query, dim, name = key

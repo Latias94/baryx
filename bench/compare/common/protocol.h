@@ -5,7 +5,7 @@
 extern "C" {
 #endif
 
-/* Benchmark v1. SI units, Y up, XY in 2D. Quaternion order XYZW in 3D,
+/* Cross-engine physics benchmark protocol. SI units, Y up, XY in 2D. Quaternion order XYZW in 3D,
    (cos angle, sin angle, 0, 0) in 2D. All arrays borrowed for the run. */
 typedef enum { Box, Sphere, Capsule, ConvexHull, TriMesh, Compound } ShapeKind;
 typedef enum { Static, Dynamic, Kinematic } BodyType;

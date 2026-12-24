@@ -95,7 +95,7 @@ fn main() -> Result<(), PhysicsError> {
 
 ## Benchmarks
 
-Sequential idle-CPU release measurements from **Benchmark v1** on commit `290d78d` (Windows x64, 8C/16T AVX2, Rust 1.100.0) across seven engines sharing one C17 fixture generator and an independent double-precision stability oracle. Any engine that violates its penetration, drift, sleep, or tunnel gate is disqualified (`FAIL`).
+Sequential idle-CPU release measurements from the cross-engine benchmark suite on commit `290d78d` (Windows x64, 8C/16T AVX2, Rust 1.100.0) across seven engines sharing one C17 fixture generator and an independent double-precision stability oracle. Any engine that violates its penetration, drift, sleep, or tunnel gate is disqualified (`FAIL`).
 
 - **Tier-1 pass rate (2D)**: Baryx **8/10** (1st overall) vs Box2D 3.3.0 **6/10**, Rapier2D 0.36.1 **4/10**.
 - **Tier-1 pass rate (3D)**: Baryx **10/16** (tied 1st with Box3D 0.2.0) vs PhysX 5.1.3 TGS **9/16**, Jolt 5.7.0 **8/16**, Rapier3D 0.36.1 **8/16**.

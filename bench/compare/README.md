@@ -1,4 +1,4 @@
-# Benchmark v1
+# Cross-Engine Physics Benchmark
 
 This isolated workspace compares seven engine columns using six adapters. The C17 driver owns
 all 26 Tier-1 workloads, commands, timing, independent double-precision checks and output.
