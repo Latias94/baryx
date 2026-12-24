@@ -65,6 +65,7 @@ dependencies = [
  "baryx-3d",
  "baryx-character",
  "baryx-ragdoll",
+ "baryx-softbody",
  "baryx-vehicle",
  "verim",
 ]
@@ -93,6 +94,16 @@ dependencies = [
 
 [[package]]
 name = "baryx-ragdoll"
+version = "0.1.0"
+dependencies = [
+ "baryx-3d",
+ "baryx-core",
+ "baryx-foundation",
+ "baryx-geom3d",
+]
+
+[[package]]
+name = "baryx-softbody"
 version = "0.1.0"
 dependencies = [
  "baryx-3d",

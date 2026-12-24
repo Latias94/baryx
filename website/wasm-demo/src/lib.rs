@@ -22,7 +22,7 @@ struct Demo {
     scene: Scene,
     tick: u32,
     saved: Option<u32>,
-    digest: Option<u64>,
+    digest: Option<[u8; 32]>,
     geometry: Geometry,
     camera: [f32; 3],
 }
@@ -34,7 +34,7 @@ impl Demo {
             Scene::Space(s) => s.world.body_count(),
         }
     }
-    fn digest(&mut self) -> Res<u64> {
+    fn digest(&mut self) -> Res<[u8; 32]> {
         if let Some(d) = self.digest {
             return Ok(d);
         }
@@ -54,9 +54,8 @@ impl Demo {
                 }
             }
         };
-        let d = u64::from_be_bytes(bytes.as_chunks::<8>().0[0]);
-        self.digest = Some(d);
-        Ok(d)
+        self.digest = Some(bytes);
+        Ok(bytes)
     }
 }
 
@@ -74,7 +73,7 @@ fn edit(f: impl FnOnce(&mut Demo) -> Res) -> u32 {
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn init_scene(id: u32) -> u32 {
-    if id > 7 {
+    if id > 11 {
         return 0;
     }
     let scene = if id == 2 {
@@ -111,11 +110,21 @@ pub extern "C" fn step_scene() -> u32 {
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn spawn_object(x: f32, y: f32) -> u32 {
+    interact(x, y, false)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn excavate(x: f32, y: f32) -> u32 {
+    interact(x, y, true)
+}
+fn interact(x: f32, y: f32, dig: bool) -> u32 {
     if !x.is_finite() || !y.is_finite() {
         return 0;
     }
     edit(|d| {
-        if d.count() >= 160 {
+        if dig && d.id != 11 {
+            return Err(PhysicsError::InvalidParameter);
+        }
+        if !dig && d.count() >= 160 {
             return Err(PhysicsError::CapacityExceeded);
         }
         let [yaw, pitch, dist] = d.camera;
@@ -130,10 +139,24 @@ pub extern "C" fn spawn_object(x: f32, y: f32) -> u32 {
                 let (sy, cy) = sin_cos(yaw);
                 let (sp, cp) = sin_cos(pitch);
                 let dir = Vec3::new(-sy * cp, -sp, -cy * cp);
-                let center = [4., 10., 0., 1.5, 1., 2.3, 1.0, 2.2][d.id as usize];
+                let center = [4., 10., 0., 1.5, 1., 2.3, 1.0, 2.2, 2.4, 0., 2.2, 1.][d.id as usize];
                 let target = Vec3::Y * center
                     + (Vec3::new(cy, 0., -sy) * x + Vec3::new(-sy * sp, cp, -cy * sp) * y) * dist;
-                s.launch(Vec3::new(target.x, max_f32(target.y, 0.6), target.z), dir)
+                let eye = Vec3::Y * center - dir * dist;
+                let ray = target - eye;
+                if dig {
+                    s.excavate(eye, ray.normalize_or_zero())
+                } else if (8..=10).contains(&d.id) {
+                    // Intersect the perspective ray with the horizontal drop surface.
+                    let hit = if ray.y < -0.001 && eye.y > center {
+                        eye + ray * ((center - eye.y) / ray.y)
+                    } else {
+                        target
+                    };
+                    s.launch(hit, dir)
+                } else {
+                    s.launch(Vec3::new(target.x, max_f32(target.y, 0.6), target.z), dir)
+                }
             }
         }
     })
@@ -154,12 +177,7 @@ pub extern "C" fn capture_snapshot() -> u32 {
     read(|d| {
         match &mut d.scene {
             Scene::Plane(t) => t.world.capture_snapshot(&mut t.snapshot),
-            Scene::Space(s) => {
-                s.world.capture_snapshot(&mut s.snapshot);
-                if let Some(w) = &mut s.walker {
-                    w.actor.capture_state(&mut w.saved);
-                }
-            }
+            Scene::Space(s) => s.capture(),
         }
         d.saved = Some(d.tick);
         1
@@ -171,12 +189,7 @@ pub extern "C" fn restore_snapshot() -> u32 {
         let tick = d.saved.ok_or(PhysicsError::InvalidParameter)?;
         match &mut d.scene {
             Scene::Plane(t) => t.world.restore_snapshot(&t.snapshot)?,
-            Scene::Space(s) => {
-                s.world.restore_snapshot(&s.snapshot)?;
-                if let Some(w) = &mut s.walker {
-                    w.actor.restore_state(&w.saved)?;
-                }
-            }
+            Scene::Space(s) => s.restore()?,
         }
         d.tick = tick;
         Ok(())
@@ -199,17 +212,9 @@ pub extern "C" fn render_debug(flags: u32, yaw: f32, pitch: f32, dist: f32) {
         let g = &mut d.geometry;
         g.lines.clear();
         g.points.clear();
-        match &d.scene {
+        match &mut d.scene {
             Scene::Plane(t) => t.world.debug_draw(flags, g),
-            Scene::Space(s) => {
-                s.world.debug_draw(flags, g);
-                if let Some(w) = &s.walker {
-                    g.character(w.actor.position());
-                }
-                if let Some(car) = &s.vehicle {
-                    g.vehicle(&s.world, car);
-                }
-            }
+            Scene::Space(s) => g.space(s, d.tick, flags),
         }
     })
 }
@@ -222,12 +227,25 @@ pub extern "C" fn get_body_count() -> u32 {
     read(|d| d.count() as u32)
 }
 #[unsafe(no_mangle)]
+pub extern "C" fn get_digest_word(index: u32) -> u32 {
+    read(|d| {
+        d.digest()
+            .unwrap_or_default()
+            .as_chunks::<4>()
+            .0
+            .get(index as usize)
+            .copied()
+            .map(u32::from_be_bytes)
+            .unwrap_or_default()
+    })
+}
+#[unsafe(no_mangle)]
 pub extern "C" fn get_digest_hi() -> u32 {
-    read(|d| (d.digest().unwrap_or_default() >> 32) as u32)
+    get_digest_word(0)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn get_digest_lo() -> u32 {
-    read(|d| d.digest().unwrap_or_default() as u32)
+    get_digest_word(1)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn line_buf_ptr() -> *const u32 {
@@ -250,6 +268,185 @@ pub extern "C" fn point_count() -> u32 {
 mod tests {
     use super::*;
     use baryx_3d::BodyType;
+
+    fn dynamics(s: &Space) -> Vec<baryx_3d::BodyId> {
+        let mut ids = Vec::new();
+        s.world.visit_bodies(|id, _| {
+            if s.world.body_type(id) == Some(BodyType::Dynamic) {
+                ids.push(id);
+            }
+        });
+        ids
+    }
+
+    fn replay(s: &mut Space, tick: u32, steps: u32) {
+        let digest = |s: &Space| {
+            (
+                s.world.state_digest(DigestMode::ExactInternal).unwrap(),
+                s.cloth.as_ref().map(|c| c.state_digest()),
+            )
+        };
+        let saved = digest(s);
+        s.capture();
+        let run = |s: &mut Space| {
+            s.launch(Vec3::Y, Vec3::new(0., -0.5, -0.866)).unwrap();
+            let mut events = Vec::new();
+            for t in tick..tick + steps {
+                s.step(t).unwrap();
+                assert_all_3d_finite(s);
+                events.extend(s.world.broken_joints().iter().map(|e| (t, *e)));
+            }
+            let mut g = Geometry::default();
+            // A restored broadphase may refit its conservative BVH bounds.
+            g.space(
+                s,
+                tick + steps,
+                DebugDrawFlags {
+                    bvh: false,
+                    ..DebugDrawFlags::ALL
+                },
+            );
+            assert!(
+                !g.lines.is_empty()
+                    && g.lines
+                        .iter()
+                        .all(|line| line[..6].iter().all(|&v| f32::from_bits(v).is_finite()))
+            );
+            assert!(
+                g.points
+                    .iter()
+                    .all(|p| p[..4].iter().all(|&v| f32::from_bits(v).is_finite()))
+            );
+            (digest(s), events, g.lines, g.points)
+        };
+        let end = run(s);
+        assert_ne!(end.0, saved);
+        s.restore().unwrap();
+        assert_eq!(digest(s), saved);
+        let again = run(s);
+        assert_eq!(again.0, end.0);
+        assert_eq!(again.1, end.1);
+        assert!(again.3 == end.3);
+        assert!(again.2 == end.2);
+    }
+
+    #[test]
+    fn playground_scene_8_cloth_catches_and_replays() {
+        let mut s = Space::new(8).unwrap();
+        let ball = dynamics(&s)[0];
+        let mut low = 2.4_f32;
+        let mut rebound = 0_f32;
+        for t in 0..100 {
+            s.step(t).unwrap();
+            assert_all_3d_finite(&s);
+            let nodes = s.cloth.as_mut().unwrap().particle_positions();
+            assert!(nodes.iter().all(|p| p.is_finite()));
+            low = verim::math::min_f32(low, nodes[nodes.len() / 2].y);
+            rebound = max_f32(rebound, s.world.body_velocity(ball).unwrap().0.y);
+            let y = s.world.body_transform(ball).unwrap().p.y;
+            assert!(
+                y > nodes[nodes.len() / 2].y + 0.35,
+                "tick={t} ball={y} low={low}"
+            );
+        }
+        assert!(low < 2.15 && rebound > 0.5, "low={low} rebound={rebound}");
+        replay(&mut s, 100, 75);
+    }
+
+    #[test]
+    fn playground_scene_9_floats_and_sinks() {
+        let mut s = Space::new(9).unwrap();
+        let ids = dynamics(&s);
+        for t in 0..480 {
+            s.step(t).unwrap();
+            assert_all_3d_finite(&s);
+        }
+        for (i, &id) in ids.iter().enumerate() {
+            let p = s.world.body_transform(id).unwrap().p;
+            let displacement = s
+                .world
+                .query_buoyancy(id, &s.water.as_ref().unwrap().surface)
+                .unwrap();
+            assert!(
+                (displacement.submerged_fraction - [0.5, 0.25, 0.7, 0.42, 1.][i]).abs() < 0.05,
+                "{i} {p:?} {displacement:?}"
+            );
+            if i == 0 {
+                assert!(p.y.abs() < 0.06);
+            }
+            if i == 4 {
+                assert!((p.y + 2.5).abs() < 0.05, "stone {p:?}");
+            }
+        }
+        replay(&mut s, 480, 100);
+    }
+
+    #[test]
+    fn playground_scene_10_holds_then_fractures() {
+        let mut s = Space::new(10).unwrap();
+        let ids = dynamics(&s);
+        let mut mid = 0.;
+        for t in 0..480 {
+            s.step(t).unwrap();
+            assert!(
+                s.world.broken_joints().is_empty(),
+                "tick={t} {:?}",
+                s.world.broken_joints()
+            );
+            let y = s.world.body_transform(ids[3]).unwrap().p.y;
+            if t == 300 {
+                mid = y;
+            }
+            if t > 300 {
+                assert!((y - mid).abs() < 0.005);
+            }
+        }
+        assert!(
+            ids[8..]
+                .iter()
+                .all(|&b| s.world.body_transform(b).unwrap().p.y > 1.5)
+        );
+        replay(&mut s, 480, 100);
+        assert!(s.fractures.iter().any(|f| f.tick > s.fractures[0].tick));
+        assert!(s.fractures.len() >= 2 && s.fractures.iter().any(|f| f.position.x.abs() < 0.2));
+        assert!(s.world.body_transform(ids[3]).unwrap().p.y < 1.);
+    }
+
+    #[test]
+    fn playground_scene_11_voxel_support_and_replay() {
+        let mut s = Space::new(11).unwrap();
+        let ids = dynamics(&s);
+        for t in 0..480 {
+            s.step(t).unwrap();
+            assert_all_3d_finite(&s);
+            for &id in &ids {
+                let p = s.world.body_transform(id).unwrap().p;
+                assert!(p.y > 0.25, "fell through terrain at {t}: {p:?}");
+                if t >= 450 {
+                    let (v, w) = s.world.body_velocity(id).unwrap();
+                    assert!(
+                        v.length() < 0.05 && w.length() < 0.1,
+                        "{id:?} {p:?} {v:?} {w:?}"
+                    );
+                }
+            }
+        }
+        replay(&mut s, 480, 80);
+        let digest = |s: &Space| s.world.state_digest(DigestMode::ExactInternal).unwrap();
+        let before = digest(&s);
+        s.capture();
+        let dig = |s: &mut Space| {
+            s.excavate(Vec3::new(5., 6., 0.), -Vec3::Y).unwrap();
+            let grid = s.terrain.as_ref().unwrap().grid(&s.world).unwrap();
+            assert!(!grid.is_solid(10, 2, 5) && grid.is_solid(10, 1, 5));
+            digest(s)
+        };
+        let after = dig(&mut s);
+        assert_ne!(before, after);
+        s.restore().unwrap();
+        assert_eq!(before, digest(&s));
+        assert_eq!(after, dig(&mut s));
+    }
 
     fn assert_all_3d_finite(space: &Space) {
         let mut count = 0usize;
@@ -280,7 +477,7 @@ mod tests {
         space.world.visit_bodies(|id, pose| {
             if space.world.body_type(id) == Some(BodyType::Dynamic) {
                 assert!(pose.p.y > 0.2, "pyramid block fell through floor: {pose:?}");
-                max_y = max_y.max(pose.p.y);
+                max_y = max_f32(max_y, pose.p.y);
             }
         });
         assert!(max_y > 7.5, "9-row pyramid collapsed: max_y={max_y}");
@@ -363,7 +560,7 @@ mod tests {
         space.world.visit_bodies(|id, pose| {
             if space.world.body_type(id) == Some(BodyType::Dynamic) {
                 assert!(pose.p.y > -0.1, "stack box tunneled floor: {pose:?}");
-                max_y = max_y.max(pose.p.y);
+                max_y = max_f32(max_y, pose.p.y);
             }
         });
         assert!(max_y > 18.0, "50-box stack collapsed: max_y={max_y}");
@@ -447,13 +644,22 @@ mod tests {
             space.step(t).unwrap();
             let p = space.walker.as_ref().unwrap().actor.position();
             assert!(p.is_finite(), "character non-finite at tick {t}: {p:?}");
-            assert!(p.y > -0.2, "character fell through floor at tick {t}: {p:?}");
-            max_x = max_x.max(p.x);
-            max_y = max_y.max(p.y);
+            assert!(
+                p.y > -0.2,
+                "character fell through floor at tick {t}: {p:?}"
+            );
+            max_x = max_f32(max_x, p.x);
+            max_y = max_f32(max_y, p.y);
         }
         assert_all_3d_finite(&space);
-        assert!(max_x > 2.5, "character failed to climb stairs onto lift: max_x={max_x}");
-        assert!(max_y > 1.8, "character failed to ride lift upward: max_y={max_y}");
+        assert!(
+            max_x > 2.5,
+            "character failed to climb stairs onto lift: max_x={max_x}"
+        );
+        assert!(
+            max_y > 1.8,
+            "character failed to ride lift upward: max_y={max_y}"
+        );
     }
 
     #[test]
@@ -472,7 +678,10 @@ mod tests {
         assert_all_3d_finite(&space);
         space.world.visit_bodies(|id, pose| {
             if space.world.body_type(id) == Some(BodyType::Dynamic) {
-                assert!(pose.p.y > -0.25 && pose.p.y < 10.0, "ragdoll bone exploded: {pose:?}");
+                assert!(
+                    pose.p.y > -0.25 && pose.p.y < 10.0,
+                    "ragdoll bone exploded: {pose:?}"
+                );
             }
         });
     }
@@ -534,11 +743,17 @@ mod tests {
             assert!(pose.p.is_finite() && pose.q.is_finite());
             let up_y = pose.q.rotate(Vec3::Y).y;
             assert!(up_y > 0.7, "vehicle flipped at tick {t}: up_y={up_y}");
-            assert!(pose.p.y > 0.2, "vehicle sunk through road at tick {t}: {pose:?}");
-            max_z = max_z.max(pose.p.z);
+            assert!(
+                pose.p.y > 0.2,
+                "vehicle sunk through road at tick {t}: {pose:?}"
+            );
+            max_z = max_f32(max_z, pose.p.z);
         }
         assert_all_3d_finite(&space);
-        assert!(max_z > 0.5, "vehicle failed to drive over speed bumps: max_z={max_z}");
+        assert!(
+            max_z > 0.5,
+            "vehicle failed to drive over speed bumps: max_z={max_z}"
+        );
     }
 
     #[test]
@@ -560,8 +775,8 @@ mod tests {
             space.step(t).unwrap();
             if t >= 300 {
                 let y = space.world.body_transform(planks[3]).unwrap().p.y;
-                mid_y_min = mid_y_min.min(y);
-                mid_y_max = mid_y_max.max(y);
+                mid_y_min = verim::math::min_f32(mid_y_min, y);
+                mid_y_max = max_f32(mid_y_max, y);
             }
         }
         assert_all_3d_finite(&space);

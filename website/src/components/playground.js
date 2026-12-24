@@ -1,6 +1,12 @@
 // Camera targets are the centers of the initial stacks, in metres.
-const heights = [4, 10, 0, 1.5, 1, 2.3, 1.0, 2.2];
-const distances = [15, 30, 15, 15, 5.2, 9, 15, 14];
+const heights = [4, 10, 0, 1.5, 1, 2.3, 1.0, 2.2, 2.4, 0, 2.2, 1];
+const distances = [15, 30, 15, 15, 5.2, 9, 15, 14, 9, 14, 12, 20];
+const views = {
+  8: {yaw: 0.53, pitch: 0.56, action: 'Fire sphere', hint: 'Click the cloth to fire a sphere downward'},
+  9: {yaw: 0.25, pitch: 0.32, action: 'Drop crate', hint: 'Click the water to drop a wooden crate'},
+  10: {yaw: 0.18, pitch: 0.26, action: 'Drop weight', hint: 'Click the span to overload its hinges'},
+  11: {yaw: 0.48, pitch: 0.61, action: 'Fire cannonball', hint: 'Click to fire · Shift-click a terrace to dig'},
+};
 const hex = word => (word >>> 0).toString(16).padStart(8, '0');
 
 function paint(canvas, api, id, yaw, pitch, distance, flags) {
@@ -9,6 +15,7 @@ function paint(canvas, api, id, yaw, pitch, distance, flags) {
   const ratio = window.devicePixelRatio || 1;
   const width = Math.round(w * ratio), height = Math.round(h * ratio);
   if (!width || !height) return;
+  if (id >= 8) distance *= Math.max(1, 1.35 * Math.min(w, h) / w);
   if (width !== canvas.width || height !== canvas.height) {
     canvas.width = width;
     canvas.height = height;
@@ -34,12 +41,15 @@ function paint(canvas, api, id, yaw, pitch, distance, flags) {
     if (!path) {path = new Path2D(); paths.set(color,path);}
     path.moveTo(a[0],a[1]); path.lineTo(b[0],b[1]);
   }
-  const grid = id === 2 ? 7 : Math.min(10,Math.floor(distance*0.65));
-  for (let i=-grid; i<=grid; i++) {
-    const ink = i === 0 ? '#31535f' : '#183340';
+  // The water and voxel scenes supply their own grids.
+  if (id !== 9 && id !== 11) {
+    const grid = id === 2 ? 7 : Math.min(10,Math.floor(distance*0.65));
     const gridPoint = (x,z) => id===2 ? project(x,z,0) : project(x,0,z);
-    segment(gridPoint(-grid,i),gridPoint(grid,i),ink);
-    segment(gridPoint(i,-grid),gridPoint(i,grid),ink);
+    for (let i=-grid; i<=grid; i++) {
+      const ink = i === 0 ? '#31535f' : '#183340';
+      segment(gridPoint(-grid,i),gridPoint(grid,i),ink);
+      segment(gridPoint(i,-grid),gridPoint(i,grid),ink);
+    }
   }
   api.render_debug(flags,yaw,pitch,distance);
   // A step or a draw may grow linear memory. Only keep views for this frame.
@@ -55,7 +65,8 @@ function paint(canvas, api, id, yaw, pitch, distance, flags) {
     if (rgba === 0x57c4ffff) {
       const depth = (a[2]+b[2])/2;
       color = depth < -0.35 ? '#3094ad9c' : depth < 0 ? '#48cadfd9' : '#82f5ff';
-      if (id !== 2 && f[i+1]<=0 && f[i+4]<=0) color = '#326278';
+      if (id === 9 && f[i+1]<=0 && f[i+4]<=0) color = f[i+1]<=-3 && f[i+4]<=-3 ? '#284659' : '#6bafff';
+      else if (id !== 2 && f[i+1]<=0 && f[i+4]<=0) color = '#326278';
       if (id === 2 && i < lines+16*7) color = '#ffbc58';
     }
     segment(a,b,color);
@@ -116,14 +127,17 @@ class PhysicsLab extends HTMLElement {
         url.searchParams.set('scene', scene.value);
         history.replaceState(null, '', url);
       }
-      yaw = targetYaw = id === 3 ? -0.28 : id === 6 ? 1.15 : id === 7 ? 0.16 : 0.48;
-      pitch = targetPitch = id === 1 ? 0.14 : id === 6 ? 0.34 : 0.29;
+      const view = views[id];
+      yaw = targetYaw = view?.yaw ?? (id === 3 ? -0.28 : id === 6 ? 1.15 : id === 7 ? 0.16 : 0.48);
+      pitch = targetPitch = view?.pitch ?? (id === 1 ? 0.14 : id === 6 ? 0.34 : 0.29);
       distance = targetDistance = distances[id];
       button('pose').hidden = id !== 4;
       button('restore').disabled = true;
-      button('spawn').textContent = id === 5 ? 'Perturb' : 'Spawn';
+      button('spawn').textContent = view?.action ?? (id === 5 ? 'Perturb' : 'Spawn');
       find('output').textContent = 'No saved tick';
-      find('.hint').textContent = id === 2 ? 'Click to add a shape · Scroll to zoom' : 'Drag to orbit · Scroll to zoom · Click to launch';
+      const hint = view?.hint ?? (id === 2 ? 'Click to add a shape · Scroll to zoom' : 'Drag to orbit · Scroll to zoom · Click to launch');
+      find('.hint').textContent = hint;
+      canvas.setAttribute('aria-label', 'Live physics simulation. ' + hint);
       play(running);
     }
     if (!mini) {
@@ -171,7 +185,8 @@ class PhysicsLab extends HTMLElement {
       if (!drag || !e.isPrimary) return;
       if (!drag.moved) {
         const b = canvas.getBoundingClientRect(), f = Math.min(b.width,b.height)*1.15;
-        command(api.spawn_object((e.clientX-b.left-b.width/2)/f,(b.top+b.height/2-e.clientY)/f));
+        const action = id === 11 && e.shiftKey ? api.excavate : api.spawn_object;
+        command(action((e.clientX-b.left-b.width/2)/f,(b.top+b.height/2-e.clientY)/f));
       }
       drag = null;
     };
