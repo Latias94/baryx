@@ -11,7 +11,10 @@ use baryx_foundation::{
     math::{canonicalize_zero_f64, flush_subnormal_f32},
 };
 
-use crate::{Gear, Result, desc::MAX_WHEELS, finite, require};
+use crate::{
+    Gear, MotorcycleInput3d, Result, TrackedVehicleInput3d, desc::MAX_WHEELS, finite,
+    motorcycle::Lean, require,
+};
 
 /// Contact, suspension and mesh pose sampled for one virtual wheel.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -79,8 +82,34 @@ pub struct DrivetrainState {
     pub engine_rpm: f32,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Controls {
+    Car,
+    Motorcycle(MotorcycleInput3d, Lean),
+    Tracked(TrackedVehicleInput3d),
+}
+
+// The descriptor fingerprint selects the wire schema. Ordinary cars keep
+// their original header followed immediately by the wheel records.
+enum ControlRecord {
+    Car,
+    Motorcycle([AtomicU32; 8]),
+    Tracked([AtomicU32; 4]),
+}
+
+impl ControlRecord {
+    fn words(&self) -> &[AtomicU32] {
+        match self {
+            Self::Car => &[],
+            Self::Motorcycle(words) => words,
+            Self::Tracked(words) => words,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Frame<P> {
+    pub controls: Controls,
     pub wheels: [WheelState3d<P>; MAX_WHEELS],
     pub drivetrain: DrivetrainState,
     pub shift_time: f32,
@@ -90,6 +119,7 @@ pub(crate) struct Frame<P> {
 impl<P: WorldPos3> Frame<P> {
     pub fn new(idle_rpm: f32) -> Self {
         Self {
+            controls: Controls::Car,
             wheels: [WheelState3d::default(); MAX_WHEELS],
             drivetrain: DrivetrainState {
                 gear: Gear::Forward(1),
@@ -110,7 +140,8 @@ const WHEEL_WORDS: usize = 31;
 // callbacks run under the guard.
 pub(crate) struct SharedState<P> {
     id: u32,
-    config: [u8; 32],
+    pub config: [u8; 32],
+    controls: ControlRecord,
     gear_count: usize,
     locked: AtomicBool,
     header: [AtomicU32; HEADER_WORDS],
@@ -127,11 +158,22 @@ impl Drop for Guard<'_> {
 }
 
 impl<P: WorldPos3> SharedState<P> {
-    pub fn new(id: u32, config: [u8; 32], gear_count: usize, wheel_count: usize) -> Self {
+    pub fn new(
+        id: u32,
+        config: [u8; 32],
+        gear_count: usize,
+        wheel_count: usize,
+        initial: Controls,
+    ) -> Self {
         Self {
             id,
             config,
             gear_count,
+            controls: match initial {
+                Controls::Car => ControlRecord::Car,
+                Controls::Motorcycle(..) => ControlRecord::Motorcycle(Default::default()),
+                Controls::Tracked(_) => ControlRecord::Tracked(Default::default()),
+            },
             locked: AtomicBool::new(false),
             header: array::from_fn(|_| AtomicU32::new(0)),
             wheels: (0..wheel_count)
@@ -155,8 +197,13 @@ impl<P: WorldPos3> SharedState<P> {
     fn words(&self) -> impl Iterator<Item = u32> + '_ {
         self.header
             .iter()
+            .chain(self.controls.words())
             .chain(self.wheels.iter().flatten())
             .map(|word| word.load(Ordering::Relaxed))
+    }
+
+    fn byte_len(&self) -> usize {
+        (HEADER_WORDS + self.controls.words().len() + WHEEL_WORDS * self.wheels.len()) * 4
     }
 
     fn decode(&self, words: impl Iterator<Item = u32>) -> Result<Frame<P>> {
@@ -165,6 +212,41 @@ impl<P: WorldPos3> SharedState<P> {
         let mut frame = Frame::new(drivetrain.engine_rpm);
         frame.drivetrain = drivetrain;
         frame.shift_time = shift_time;
+        frame.controls = match self.controls {
+            ControlRecord::Car => Controls::Car,
+            ControlRecord::Tracked(_) => {
+                let input = TrackedVehicleInput3d {
+                    left_drive: reader.scalar()?,
+                    right_drive: reader.scalar()?,
+                    left_brake: reader.scalar()?,
+                    right_brake: reader.scalar()?,
+                };
+                input.validate()?;
+                Controls::Tracked(input)
+            }
+            ControlRecord::Motorcycle(_) => {
+                let input = MotorcycleInput3d {
+                    throttle: reader.scalar()?,
+                    brake: reader.scalar()?,
+                    steer: reader.scalar()?,
+                };
+                input.validate()?;
+                Controls::Motorcycle(
+                    input,
+                    Lean {
+                        angle: reader.scalar()?,
+                        target: reader.scalar()?,
+                        filtered: reader.scalar()?,
+                        torque: reader.scalar()?,
+                        active: match reader.word()? {
+                            0 => false,
+                            1 => true,
+                            _ => return Err(PhysicsError::InvalidParameter),
+                        },
+                    },
+                )
+            }
+        };
         frame.prepared_tick = prepared_tick;
         for wheel in &mut frame.wheels[..self.wheels.len()] {
             *wheel = reader.wheel()?;
@@ -214,6 +296,26 @@ impl<P: WorldPos3> SharedState<P> {
                 tick_high,
             ],
         );
+        match frame.controls {
+            Controls::Car => {}
+            Controls::Tracked(i) => write(
+                self.controls.words(),
+                [i.left_drive, i.right_drive, i.left_brake, i.right_brake].map(bits),
+            ),
+            Controls::Motorcycle(i, lean) => write(
+                self.controls.words(),
+                [
+                    bits(i.throttle),
+                    bits(i.brake),
+                    bits(i.steer),
+                    bits(lean.angle),
+                    bits(lean.target),
+                    bits(lean.filtered),
+                    bits(lean.torque),
+                    u32::from(lean.active),
+                ],
+            ),
+        }
         for (words, wheel) in self.wheels.iter().zip(&frame.wheels) {
             let body = wheel.contact_body.unwrap_or(BodyId::NULL);
             let [px, py, pz, pw, pu, pv] = position(wheel.contact_point);
@@ -294,7 +396,7 @@ impl<P: WorldPos3> WorldExtension for VehicleExtension<P> {
 
     fn capture_tier1(&self, out: &mut Vec<u8>) {
         let state = &self.0;
-        out.reserve(state.config.len() + (HEADER_WORDS + WHEEL_WORDS * state.wheels.len()) * 4);
+        out.reserve(state.config.len() + state.byte_len());
         out.extend_from_slice(&state.config);
         let _guard = state.lock();
         for word in state.words() {
@@ -307,10 +409,7 @@ impl<P: WorldPos3> WorldExtension for VehicleExtension<P> {
         let (config, bytes) = bytes
             .split_at_checked(state.config.len())
             .ok_or(PhysicsError::InvalidParameter)?;
-        require(
-            config == state.config
-                && bytes.len() == (HEADER_WORDS + WHEEL_WORDS * state.wheels.len()) * 4,
-        )?;
+        require(config == state.config && bytes.len() == state.byte_len())?;
         let words = bytes
             .as_chunks::<4>()
             .0
@@ -350,7 +449,7 @@ fn position<P: WorldPos3>(point: P) -> [u32; 6] {
     [xl, xh, yl, yh, zl, zh]
 }
 
-fn write<const N: usize>(words: &[AtomicU32; N], data: [u32; N]) {
+fn write<const N: usize>(words: &[AtomicU32], data: [u32; N]) {
     for (word, data) in words.iter().zip(data) {
         word.store(data, Ordering::Relaxed);
     }

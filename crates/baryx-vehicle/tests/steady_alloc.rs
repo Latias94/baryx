@@ -13,6 +13,7 @@ static COUNTER: CountingSystem = CountingSystem::new();
 
 #[test]
 fn warmed_vehicle_step_snapshot_and_restore_do_not_allocate() {
+    warmed_motorcycle_and_tracks();
     for mode in [
         WheelProbeMode::Raycast,
         WheelProbeMode::SphereCast,
@@ -83,4 +84,73 @@ fn warmed_vehicle_step_snapshot_and_restore_do_not_allocate() {
         assert_eq!(COUNTER.counts(), before, "{mode:?}");
         assert!(world.body_transform(id).unwrap().p.z > 1.0, "{mode:?}");
     }
+}
+
+// Run in the existing isolated allocator test process, so std's parallel
+// test runner cannot add allocations to the measurement window.
+fn warmed_motorcycle_and_tracks() {
+    let mut w = World3d::new();
+    w.reserve_rollback_capacity(8, 8, 16, 12).unwrap();
+    let mut spawn = |body, half, mass| {
+        let id = w.create_body(body).unwrap();
+        let mut hull = ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(half).unwrap()));
+        hull.density = mass / (8.0 * half.x * half.y * half.z);
+        w.attach_shape(id, hull).unwrap();
+        id
+    };
+    spawn(
+        BodyDesc3d::static_at(-Vec3::Y * 0.5),
+        Vec3::new(60.0, 0.5, 60.0),
+        1000.0,
+    );
+    let bike = spawn(
+        BodyDesc3d::dynamic_at(Vec3::new(-5.0, 0.71, 0.0)),
+        Vec3::new(0.18, 0.32, 0.76),
+        240.0,
+    );
+    let hull = spawn(
+        BodyDesc3d::dynamic_at(Vec3::new(5.0, 0.69, 0.0)),
+        Vec3::new(0.88, 0.22, 1.5),
+        1600.0,
+    );
+    let mut b = MotorcycleController3d::register(&mut w, 1, bike, Default::default()).unwrap();
+    let mut desc = TrackedVehicleDesc3d::default();
+    desc.roadwheel.probe = WheelProbeMode::SphereCast;
+    let mut t = TrackedVehicleController3d::register(&mut w, 2, hull, desc).unwrap();
+    let mut snap = World3dSnapshot::default();
+    let mut tick = || {
+        b.prepare_step(
+            &mut w,
+            1.0 / 60.0,
+            MotorcycleInput3d {
+                throttle: 0.55,
+                steer: 0.08,
+                brake: 0.0,
+            },
+        )
+        .unwrap();
+        t.prepare_step(
+            &mut w,
+            1.0 / 60.0,
+            TrackedVehicleInput3d::from_throttle_steer(0.6, 0.2),
+        )
+        .unwrap();
+        w.step(1.0 / 60.0).unwrap();
+        let bike = b.capture_state().unwrap();
+        let tank = t.capture_state().unwrap();
+        b.restore_state(&bike).unwrap();
+        t.restore_state(&tank).unwrap();
+        w.capture_snapshot(&mut snap);
+        w.restore_snapshot(&snap).unwrap();
+        assert!(b.telemetry().unwrap().balance_active);
+        assert_eq!(t.telemetry().unwrap().right.grounded_wheels, 4);
+    };
+    for _ in 0..32 {
+        tick();
+    }
+    let before = COUNTER.counts();
+    for _ in 0..64 {
+        tick();
+    }
+    assert_eq!(COUNTER.counts(), before);
 }

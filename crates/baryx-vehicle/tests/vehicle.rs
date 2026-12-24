@@ -19,6 +19,8 @@ mod fuzz;
 mod probe_regressions;
 #[path = "vehicle/replay.rs"]
 mod replay;
+#[path = "vehicle/specialized.rs"]
+mod specialized;
 #[path = "vehicle/validation.rs"]
 mod validation;
 
