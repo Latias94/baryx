@@ -1,31 +1,46 @@
 ---
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
+// [name, title, summary, features, guide, gif, playgroundSlug]
 const examples = [
-  ['hello_2d', '2D pyramid', 'Inspect position updates for a stack of boxes.', '', 'getting-started/quickstart-2d'],
-  ['hello_3d', '3D pyramid', 'Follow a stack through the fixed tick.', '', 'getting-started/quickstart-3d'],
-  ['character_virtual', 'Character traversal', 'Navigate stairs, slopes and a moving support.', 'character', 'extensions/character-virtual'],
-  ['vehicle_3d', 'Suspension and steering', 'Drive over uneven terrain and read wheel loads.', 'vehicle', 'extensions/vehicle'],
-  ['ragdoll_active', 'Active pose', 'Compare passive motion with motor targets.', 'ragdoll,articulation', 'extensions/ragdoll'],
-  ['rollback_netcode', 'Late input', 'Correct a prediction and check exact replay.', '', 'determinism/rollback-snapshots'],
-  ['large_world_f64', 'Far from zero', 'Stream terrain and compare local motion at 50 km.', 'f64-world', 'determinism/large-worlds'],
-  ['ecs_custom_scheduler', 'Host job system', 'Submit ordered commands and update moved entities.', '', 'recipes/ecs-integration'],
-  ['verim_simd_parity', 'Verim parity', 'Compare SIMD paths and compress an orientation.', '', 'determinism/verim-math'],
+  ['hello_2d', '2D pyramid & tumbler', 'Inspect sleeping stacks, contact events, and 2D motion records.', '', 'getting-started/quickstart-2d', 'tumbler-2d', 'tumbler'],
+  ['hello_3d', '3D pyramid', 'Follow a 3D box stack through fixed ticks and incremental moves.', '', 'getting-started/quickstart-3d', 'pyramid-3d', 'pyramid'],
+  ['joints_3d', 'Joints, hinges & motors', 'Combine a revolute bridge, a powered rotor, and a limited prismatic piston.', '', 'simulation/joints', 'joints-bridge', 'joints'],
+  ['scene_queries', 'Scene queries & sensors', 'Run rays, inside-solid fallback projection, convex sweeps, and sensor overlaps.', '', 'simulation/scene-queries', '', ''],
+  ['character_virtual', 'Character traversal', 'Navigate stairs, slopes, mesh seams, and a moving support.', 'character', 'extensions/character-virtual', 'character-stairs', 'character'],
+  ['vehicle_3d', 'Suspension and steering', 'Drive four virtual wheels over uneven bumps with Ackermann steering.', 'vehicle', 'extensions/vehicle', 'vehicle-3d', 'vehicle'],
+  ['ragdoll_active', 'Active pose & articulation', 'Compare passive falls with motor drives and reduced-coordinate trees.', 'ragdoll,articulation', 'extensions/ragdoll', 'ragdoll-active', 'ragdoll'],
+  ['rollback_netcode', 'Rollback & replay', 'Correct a divergent prediction and verify 0-bit exact BLAKE3 replay.', '', 'determinism/rollback-snapshots', 'rollback-replay', 'rollback'],
+  ['large_world_f64', 'Large world at 50 km', 'Stream terrain chunks and compare f64 positions far from zero.', 'f64-world', 'determinism/large-worlds', 'large-world-f64', ''],
+  ['ecs_custom_scheduler', 'Host ECS & scheduler', 'Dispatch custom workers, submit ordered commands, and update moved entities.', '', 'recipes/ecs-integration', '', ''],
+  ['verim_simd_parity', 'Verim SIMD parity', 'Verify cross-backend bit parity and compress orientations to 4 bytes.', '', 'determinism/verim-math', '', ''],
 ];
 const repo = 'https://github.com/Latias94/baryx/blob/main/';
 ---
 <div class="gallery">
-  {examples.map(([name, title, summary, features, guide], i) => {
+  {examples.map(([name, title, summary, features, guide, gif, play], i) => {
     const math = name === 'verim_simd_parity';
     const path = (math ? 'crates/verim/' : '') + 'examples/' + name + '.rs';
     const present = existsSync(resolve('..', path));
+    const hasGif = Boolean(gif) && existsSync(resolve('public/gifs', gif + '.gif'));
+    const playHref = play ? `/baryx/showcase/playground/?scene=${play}` : '';
     const command = 'cargo run --locked ' + (math ? '-p verim ' : '') + '--example ' + name + (features ? ' --features ' + features : '');
+    const index = String(i + 1).padStart(2, '0');
     return <article>
-      <span class="feature-id">0{i+1} / {math ? 'Math' : 'Physics'}</span>
+      <span class="feature-id">{index} / {math ? 'Math' : 'Physics'}</span>
+      {hasGif && (
+        <a class="card-media" href={playHref || `/baryx/${guide}/`}>
+          <img src={`/baryx/gifs/${gif}.gif`} alt={title} loading="lazy" />
+        </a>
+      )}
       <strong>{title}</strong>
       <p>{summary}</p>
       <code>{command}</code>
-      <a href={'/baryx/' + guide + '/'}>Tutorial</a> · {present ? <a href={repo+path}>Source ↗</a> : 'Source pending'}
+      <div class="card-links">
+        {playHref && <a class="play-link" href={playHref}>Play live ↗</a>}
+        <a href={`/baryx/${guide}/`}>Tutorial</a>
+        {present && <a href={repo + path}>Source ↗</a>}
+      </div>
     </article>;
   })}
 </div>

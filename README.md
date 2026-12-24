@@ -155,6 +155,8 @@ Run any facade example with `cargo run --locked --all-features --example <name>`
 | --- | --- | --- |
 | [hello_2d](examples/hello_2d.rs) | `2d` | Sleeping boxes, contact events and debug draw counts |
 | [hello_3d](examples/hello_3d.rs) | `3d` | 3D pyramid and incremental motion records |
+| [joints_3d](examples/joints_3d.rs) | `3d` | Suspended revolute bridge, motorized rotor and limited prismatic piston |
+| [scene_queries](examples/scene_queries.rs) | `3d` | Rays, inside-solid fallback projection, convex sweeps and sensor overlaps |
 | [character_virtual](examples/character_virtual.rs) | `3d,character` | Riser clearance, slope gain, moving support and a mesh seam |
 | [vehicle_3d](examples/vehicle_3d.rs) | `3d,vehicle` | Ride height, wheel load, steering and braking on uneven terrain |
 | [ragdoll_active](examples/ragdoll_active.rs) | `3d,ragdoll,articulation` | Passive fall, host-assisted recovery and articulated links |
@@ -163,8 +165,10 @@ Run any facade example with `cargo run --locked --all-features --example <name>`
 | [ecs_custom_scheduler](examples/ecs_custom_scheduler.rs) | `3d` | Custom worker dispatch, ordered commands, filtered ray and ECS updates |
 | [verim_simd_parity](crates/verim/examples/verim_simd_parity.rs) | None | `cargo run --locked -p verim --example verim_simd_parity` |
 
-| Passive fall and host-assisted pose recovery | Same kinematic target at 50 km |
+| [3D · Vehicle suspension](examples/vehicle_3d.rs) | [3D · Revolute bridge](examples/joints_3d.rs) |
 | :---: | :---: |
+| ![Four virtual wheels compress over speed bumps with Ackermann steering.](docs/assets/gifs/vehicle-3d.gif) | ![A seven-plank revolute suspension bridge flexes under a heavy sphere.](docs/assets/gifs/joints-bridge.gif) |
+| **[Passive fall and host-assisted pose recovery](examples/ragdoll_active.rs)** | **[Same kinematic target at 50 km](examples/large_world_f64.rs)** |
 | ![One ragdoll stays down while the second recovers using joint motors and a pelvis spring.](docs/assets/gifs/ragdoll-active.gif) | ![Sub-centimeter motion with f64 positions compared with an unshifted f32 world.](docs/assets/gifs/large-world-f64.gif) |
 
 ## Documentation and contributing

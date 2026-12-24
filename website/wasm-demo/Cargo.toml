@@ -15,6 +15,7 @@ baryx-2d = { path = "../../crates/baryx-2d", default-features = false }
 baryx-3d = { path = "../../crates/baryx-3d", default-features = false }
 baryx-character = { path = "../../crates/baryx-character", default-features = false, features = ["3d"] }
 baryx-ragdoll = { path = "../../crates/baryx-ragdoll", default-features = false }
+baryx-vehicle = { path = "../../crates/baryx-vehicle", default-features = false }
 verim = { path = "../../crates/verim", default-features = false }
 
 [profile.release]

@@ -74,7 +74,7 @@ fn edit(f: impl FnOnce(&mut Demo) -> Res) -> u32 {
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn init_scene(id: u32) -> u32 {
-    if id > 5 {
+    if id > 7 {
         return 0;
     }
     let scene = if id == 2 {
@@ -130,7 +130,7 @@ pub extern "C" fn spawn_object(x: f32, y: f32) -> u32 {
                 let (sy, cy) = sin_cos(yaw);
                 let (sp, cp) = sin_cos(pitch);
                 let dir = Vec3::new(-sy * cp, -sp, -cy * cp);
-                let center = [4., 10., 0., 1.5, 1., 2.3][d.id as usize];
+                let center = [4., 10., 0., 1.5, 1., 2.3, 1.0, 2.2][d.id as usize];
                 let target = Vec3::Y * center
                     + (Vec3::new(cy, 0., -sy) * x + Vec3::new(-sy * sp, cp, -cy * sp) * y) * dist;
                 s.launch(Vec3::new(target.x, max_f32(target.y, 0.6), target.z), dir)
@@ -205,6 +205,9 @@ pub extern "C" fn render_debug(flags: u32, yaw: f32, pitch: f32, dist: f32) {
                 s.world.debug_draw(flags, g);
                 if let Some(w) = &s.walker {
                     g.character(w.actor.position());
+                }
+                if let Some(car) = &s.vehicle {
+                    g.vehicle(&s.world, car);
                 }
             }
         }

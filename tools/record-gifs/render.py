@@ -12,6 +12,7 @@ TITLES = {
     'pyramid-3d': 'Pyramid impact', 'rollback-replay': 'Rollback replay',
     'character-stairs': 'Virtual character', 'tumbler-2d': 'Rotating tumbler',
     'ragdoll-active': 'Pose recovery', 'large-world-f64': 'Precision at 50 km',
+    'vehicle-3d': '3D vehicle', 'joints-bridge': 'Revolute bridge',
 }
 W, H, SS = 480, 300, 3
 BG, GRID, EDGE = '#0f172a', '#1d2e46', '#344c68'
@@ -91,6 +92,7 @@ def render(name, raw, frame, length, pal):
     tick, count, status = header.split(maxsplit=2)
     canvas = Canvas()
     lines, points, contacts = [], [], []
+    colored_lines = []
     for record in records:
         kind, ink, *coords = record.split()
         p = tuple(map(float, coords))
@@ -99,6 +101,7 @@ def render(name, raw, frame, length, pal):
                 contacts.append(p)
         elif kind == 'line':
             lines.append((p[:3], p[3:]))
+            colored_lines.append((ink, p[:3], p[3:]))
         elif ink == BODY:
             points.append(p)
 
@@ -149,6 +152,33 @@ def render(name, raw, frame, length, pal):
                 canvas.dot(project(b), 5.5, BG)
         canvas.text(120, 56, 'PASSIVE', GOLD, 12, 'mm')
         canvas.text(360, 56, 'ACTIVE + SUPPORT', MINT, 12, 'mm')
+    elif name == 'vehicle-3d':
+        def project(p):
+            # Side-three-quarter view: +Z runs right, +Y runs up, +X gives wheel-pair depth.
+            return 235 + 38 * (p[2] - 0.34 * p[0]), 214 - 38 * (p[1] - 0.16 * p[0])
+        canvas.floor(214)
+        for i, (ink, a, b) in enumerate(colored_lines):
+            if ink == '45efb5ff':
+                canvas.line(project(a), project(b), MINT, 1.8)
+            elif ink == 'ffc55cff':
+                canvas.line(project(a), project(b), GOLD, 2.2)
+            else:
+                shape = i // 12
+                c = EDGE if shape == 0 else WHITE if shape == 4 else CYAN
+                w = 1.8 if shape == 4 else 1.2
+                canvas.line(project(a), project(b), c, w)
+    elif name == 'joints-bridge':
+        def project(p):
+            return 240 + 44 * (p[0] + 0.25 * p[2]), 248 - 44 * (p[1] - 0.16 * p[2])
+        canvas.floor(248)
+        for i, (ink, a, b) in enumerate(colored_lines):
+            if ink != BODY:
+                canvas.line(project(a), project(b), GOLD, 2.0)
+                canvas.dot(project(b), 2.5, WHITE)
+            else:
+                shape = i // 12
+                c = EDGE if shape == 0 else GREY if shape in (1, 2) else GOLD if shape >= 10 else CYAN
+                canvas.line(project(a), project(b), c, 1.5)
     else:
         stairs = name == 'character-stairs'
         scale, x, y = {'pyramid-3d': (35, 236, 243), 'character-stairs': (46, 110, 244),

@@ -149,6 +149,14 @@ required-features = ["3d", "f64-world"]
 name = "ecs_custom_scheduler"
 required-features = ["3d"]
 
+[[example]]
+name = "joints_3d"
+required-features = ["3d"]
+
+[[example]]
+name = "scene_queries"
+required-features = ["3d"]
+
 [profile.dev.package."*"]
 opt-level = 2
 

@@ -326,3 +326,204 @@ pub fn precision(f: &mut Frame) -> Result {
     }
     Ok(())
 }
+
+pub fn vehicle(f: &mut Frame) -> Result {
+    let mut w = World3d::new();
+    block(
+        &mut w,
+        BodyDesc3d::static_at(-Vec3::Y * 0.2),
+        Vec3::new(6.0, 0.2, 11.0),
+    )?;
+    for z in [-1.6, 0.4, 2.4] {
+        block(
+            &mut w,
+            BodyDesc3d::static_at(Vec3::new(0.0, 0.055, z)),
+            Vec3::new(3.0, 0.055, 0.38),
+        )?;
+    }
+    let chassis = w.create_body(BodyDesc3d::dynamic_at(Vec3::new(0.0, 0.92, -3.7)))?;
+    let half = Vec3::new(0.8, 0.22, 1.45);
+    let mut hull = ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(half)?));
+    hull.density = 1200.0 / (8.0 * half.x * half.y * half.z);
+    w.attach_shape(chassis, hull)?;
+
+    let wheels = [(-0.82, 1.25), (0.82, 1.25), (-0.82, -1.25), (0.82, -1.25)].map(|(x, z)| {
+        let mut wheel = WheelDesc3d::new(Vec3::new(x, 0.0, z));
+        wheel.steer = z > 0.0;
+        wheel.driven = z < 0.0;
+        wheel
+    });
+    let mut desc = VehicleDesc3d::new(wheels.into());
+    desc.steering = SteeringSettings::Ackermann {
+        max_angle: 0.55,
+        wheelbase: 2.5,
+    };
+    desc.differentials.push(DifferentialDesc {
+        left: 2,
+        right: 3,
+        kind: DifferentialKind::Open,
+        torque_share: 1.0,
+    });
+    let mut car = VehicleController3d::register(&mut w, 1, chassis, desc)?;
+    for tick in 0..210 {
+        let input = if tick < 20 {
+            VehicleInput {
+                brake: 0.3,
+                ..Default::default()
+            }
+        } else if tick < 145 {
+            VehicleInput {
+                throttle: 0.56,
+                gear: Some(Gear::Forward(1)),
+                ..Default::default()
+            }
+        } else {
+            VehicleInput {
+                brake: 1.0,
+                ..Default::default()
+            }
+        };
+        if tick % 3 == 0 {
+            let status = if tick < 20 {
+                "SETTLE"
+            } else if tick < 145 {
+                "DRIVE  4-WHEEL SUSPENSION"
+            } else {
+                "BRAKE"
+            };
+            f.begin(tick, w.body_count(), status);
+            w.debug_draw(flags(), f);
+            let body_pose = w.body_transform(chassis).unwrap();
+            for (i, wheel) in car.descriptor().wheels.iter().enumerate() {
+                let pose = car.wheel_transform(&w, i)?;
+                let mount = body_pose.p + body_pose.q.rotate(wheel.mount);
+                DebugDraw3d::line(f, mount, pose.p, 0xffc55cff);
+                let r = wheel.radius;
+                let hw = wheel.width * 0.5;
+                for side in [-hw, hw] {
+                    let mut prev = pose.p + pose.q.rotate(Vec3::new(r, side, 0.0));
+                    for step in 1..=14 {
+                        let (s, c) =
+                            foundation::math::sin_cos(step as f32 * std::f32::consts::TAU / 14.0);
+                        let next = pose.p + pose.q.rotate(Vec3::new(c * r, side, s * r));
+                        DebugDraw3d::line(f, prev, next, 0x45efb5ff);
+                        prev = next;
+                    }
+                }
+                let ux = pose.q.rotate(Vec3::X * r);
+                let uz = pose.q.rotate(Vec3::Z * r);
+                DebugDraw3d::line(f, pose.p - ux, pose.p + ux, 0x45efb5ff);
+                DebugDraw3d::line(f, pose.p - uz, pose.p + uz, 0x45efb5ff);
+                let state = car.wheel_state(i)?;
+                if state.grounded {
+                    DebugDraw3d::point(f, state.contact_point, 4.0, 0xff4660ff);
+                }
+            }
+        }
+        car.step(&mut w, DT, input)?;
+    }
+    assert!(w.body_transform(chassis).unwrap().p.z > 1.5);
+    Ok(())
+}
+
+pub fn joints_bridge(f: &mut Frame) -> Result {
+    let mut w = World3d::new();
+    w.set_config(SolverConfig {
+        substeps: 8,
+        ..Default::default()
+    })?;
+    block(
+        &mut w,
+        BodyDesc3d::static_at(-Vec3::Y * 0.2),
+        Vec3::new(9.0, 0.2, 2.0),
+    )?;
+    let left = block(
+        &mut w,
+        BodyDesc3d::static_at(Vec3::new(-4.0, 1.15, 0.0)),
+        Vec3::new(0.5, 1.15, 0.9),
+    )?;
+    let right = block(
+        &mut w,
+        BodyDesc3d::static_at(Vec3::new(4.0, 1.15, 0.0)),
+        Vec3::new(0.5, 1.15, 0.9),
+    )?;
+    let hinge_rot = Quat::from_axis_angle(Vec3::Y, std::f32::consts::FRAC_PI_2);
+    let mut prev = left;
+    let mut center_plank = left;
+    for i in 0..7 {
+        let x = -3.0 + i as f32;
+        let plank = block(
+            &mut w,
+            BodyDesc3d::dynamic_at(Vec3::new(x, 2.22, 0.0)),
+            Vec3::new(0.47, 0.08, 0.75),
+        )?;
+        if i == 3 {
+            center_plank = plank;
+        }
+        let anchor_a = if i == 0 {
+            Vec3::new(0.5, 1.07, 0.0)
+        } else {
+            Vec3::new(0.5, 0.0, 0.0)
+        };
+        w.create_joint(JointDesc3d::revolute(
+            prev,
+            plank,
+            JointFrame3d {
+                local_anchor_a: anchor_a,
+                local_anchor_b: Vec3::new(-0.5, 0.0, 0.0),
+                local_rot_a: hinge_rot,
+                local_rot_b: hinge_rot,
+            },
+            None,
+            None,
+        ))?;
+        prev = plank;
+    }
+    w.create_joint(JointDesc3d::revolute(
+        prev,
+        right,
+        JointFrame3d {
+            local_anchor_a: Vec3::new(0.5, 0.0, 0.0),
+            local_anchor_b: Vec3::new(-0.5, 1.07, 0.0),
+            local_rot_a: hinge_rot,
+            local_rot_b: hinge_rot,
+        },
+        None,
+        None,
+    ))?;
+    let mut body = BodyDesc3d::dynamic_at(Vec3::new(-0.2, 3.65, 0.0));
+    body.gravity_scale = 0.0;
+    let ball = w.create_body(body)?;
+    let mut sphere = ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.52)?));
+    sphere.density = 4.2;
+    w.attach_shape(ball, sphere)?;
+    for tick in 0..210 {
+        if tick == 24 {
+            w.set_body_gravity_scale(ball, 1.0)?;
+            w.set_body_linear_velocity(ball, Vec3::new(0.8, -1.5, 0.0))?;
+        }
+        if tick % 3 == 0 {
+            f.begin(
+                tick,
+                w.body_count(),
+                if tick < 24 {
+                    "8 REVOLUTE HINGES"
+                } else {
+                    "LOAD + SWAY"
+                },
+            );
+            w.debug_draw(
+                DebugDrawFlags {
+                    bodies: true,
+                    joints: true,
+                    contacts: true,
+                    ..Default::default()
+                },
+                f,
+            );
+        }
+        w.step(DT)?;
+    }
+    assert!(w.body_transform(center_plank).unwrap().p.y > 1.0);
+    Ok(())
+}

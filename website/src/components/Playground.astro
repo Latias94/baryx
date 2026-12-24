@@ -5,12 +5,14 @@ const { mini = false } = Astro.props;
   <div class="lab-head">
     <span class="signal">WASM</span>
     <select aria-label="Scene">
-      <option>3D Pyramid</option>
-      <option>3D 50-High Tower</option>
-      <option>2D Tumbler</option>
-      <option>3D Character Stairs</option>
-      <option>3D Active Ragdoll</option>
-      <option>Rollback &amp; Determinism</option>
+      <option value="pyramid">3D Pyramid</option>
+      <option value="tower">3D 50-High Tower</option>
+      <option value="tumbler">2D Tumbler</option>
+      <option value="character">3D Character Stairs</option>
+      <option value="ragdoll">3D Active Ragdoll</option>
+      <option value="rollback">Rollback &amp; Determinism</option>
+      <option value="vehicle">3D Vehicle</option>
+      <option value="joints">3D Joint Bridge</option>
     </select>
     <span class="rate">60 Hz</span>
   </div>

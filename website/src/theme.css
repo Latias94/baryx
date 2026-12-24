@@ -49,7 +49,14 @@ html:has(.splash) .content-panel { border: 0; }
 .features a:hover { border-color: var(--sl-color-accent); }
 .features strong, .gallery strong { display: block; font-size: 1.2rem; letter-spacing: -.03em; color: var(--sl-color-white); margin-block: .55rem; }
 .gallery { grid-template-columns: repeat(auto-fit,minmax(min(100%,19rem),1fr)); }
-.gallery code { display: block; white-space: pre-wrap; overflow-wrap: anywhere; margin: .8rem 0; }
+.gallery article { display: flex; flex-direction: column; }
+.gallery .card-media { display: block; margin-top: .65rem; border-radius: .45rem; overflow: hidden; border: 1px solid var(--sl-color-hairline); background: #0f172a; }
+.gallery .card-media:hover { border-color: var(--sl-color-accent); }
+.gallery .card-media img { display: block; width: 100%; aspect-ratio: 16 / 10; object-fit: cover; }
+.gallery code { display: block; white-space: pre-wrap; overflow-wrap: anywhere; margin: .8rem 0; font-size: .82rem; }
+.gallery .card-links { display: flex; flex-wrap: wrap; align-items: center; gap: .65rem; margin-top: auto; padding-top: .35rem; font-size: .9rem; }
+.gallery .play-link { padding: .22rem .58rem; border-radius: .35rem; background: var(--sl-color-accent-low); border: 1px solid var(--sl-color-accent); color: var(--sl-color-accent-high); font-weight: 600; text-decoration: none; }
+.gallery .play-link:hover { filter: brightness(1.15); }
 .diagram { display: block; margin-block: 1.5rem; }
 .diagram :is(svg,img) { display: block; width: 100%; max-height: 20rem; border-radius: .6rem; background: #0b1822; object-fit: contain; }
 .diagram figcaption { font-size: .88rem; margin-top: .5rem; }

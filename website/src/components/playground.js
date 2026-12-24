@@ -1,6 +1,6 @@
 // Camera targets are the centers of the initial stacks, in metres.
-const heights = [4, 10, 0, 1.5, 1, 2.3];
-const distances = [15, 30, 15, 15, 5.2, 9];
+const heights = [4, 10, 0, 1.5, 1, 2.3, 1.0, 2.2];
+const distances = [15, 30, 15, 15, 5.2, 9, 15, 14];
 const hex = word => (word >>> 0).toString(16).padStart(8, '0');
 
 function paint(canvas, api, id, yaw, pitch, distance, flags) {
@@ -108,11 +108,16 @@ class PhysicsLab extends HTMLElement {
       if (!ok) {play(false); find('output').textContent = 'Command rejected. Reset to restart.';}
       return ok;
     }
-    function reset() {
+    function reset(syncUrl = false) {
       id = scene.selectedIndex;
       if (!command(api.init_scene(id))) return;
-      yaw = targetYaw = id === 3 ? -0.28 : 0.48;
-      pitch = targetPitch = id === 1 ? 0.14 : 0.29;
+      if (syncUrl && !mini && scene.value) {
+        const url = new URL(location.href);
+        url.searchParams.set('scene', scene.value);
+        history.replaceState(null, '', url);
+      }
+      yaw = targetYaw = id === 3 ? -0.28 : id === 6 ? 1.15 : id === 7 ? 0.16 : 0.48;
+      pitch = targetPitch = id === 1 ? 0.14 : id === 6 ? 0.34 : 0.29;
       distance = targetDistance = distances[id];
       button('pose').hidden = id !== 4;
       button('restore').disabled = true;
@@ -121,10 +126,17 @@ class PhysicsLab extends HTMLElement {
       find('.hint').textContent = id === 2 ? 'Click to add a shape · Scroll to zoom' : 'Drag to orbit · Scroll to zoom · Click to launch';
       play(running);
     }
-    scene.onchange = reset;
+    if (!mini) {
+      const requested = new URLSearchParams(location.search).get('scene');
+      if (requested) {
+        const index = [...scene.options].findIndex(o => o.value === requested);
+        if (index >= 0) scene.selectedIndex = index;
+      }
+    }
+    scene.onchange = () => reset(true);
     button('play').onclick = () => play(!running);
     button('step').onclick = () => {play(false);command(api.step_scene());};
-    button('reset').onclick = reset;
+    button('reset').onclick = () => reset(false);
     button('spawn').onclick = () => command(api.spawn_object(0,0));
     button('pose').onclick = () => command(api.toggle_pose());
     button('capture').onclick = () => {

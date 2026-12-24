@@ -12,3 +12,4 @@ baryx-2d = { path = "../../crates/baryx-2d" }
 baryx-3d = { path = "../../crates/baryx-3d", features = ["f64-world"] }
 baryx-character = { path = "../../crates/baryx-character", default-features = false, features = ["3d"] }
 baryx-ragdoll = { path = "../../crates/baryx-ragdoll" }
+baryx-vehicle = { path = "../../crates/baryx-vehicle" }

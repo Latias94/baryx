@@ -1,5 +1,6 @@
 use baryx_2d::{DebugDraw2d, Vec2};
-use baryx_3d::{DebugDraw3d, Vec3};
+use baryx_3d::{DebugDraw3d, Vec3, World3d};
+use baryx_vehicle::VehicleController3d;
 
 // One record = two xyz triples (or xyz + screen diameter) followed by packed RGBA.
 // Store f32 bits in u32 words so colors survive even when they encode NaNs.
@@ -56,6 +57,44 @@ impl Geometry {
                     DebugDraw3d::line(self, last, next, amber);
                     last = next;
                 }
+            }
+        }
+    }
+
+    // Virtual wheels live outside rigid fixtures. Trace struts, spinning rims, and tire contacts.
+    pub fn vehicle(&mut self, world: &World3d, car: &VehicleController3d) {
+        let Some(chassis) = world.body_transform(car.chassis()) else {
+            return;
+        };
+        let amber = 0xffb040ff;
+        let mint = 0x45efb5ff;
+        let coral = 0xff4660ff;
+        for (i, wheel) in car.descriptor().wheels.iter().enumerate() {
+            let Ok(pose) = car.wheel_transform(world, i) else {
+                continue;
+            };
+            let hardpoint = chassis.p + chassis.q.rotate(wheel.mount);
+            DebugDraw3d::line(self, hardpoint, pose.p, amber);
+            let r = wheel.radius;
+            let hw = wheel.width * 0.5;
+            for side in [-hw, hw] {
+                let mut prev = pose.p + pose.q.rotate(Vec3::new(r, side, 0.));
+                for step in 1..=12 {
+                    let (s, c) = verim::math::sin_cos(step as f32 * std::f32::consts::TAU / 12.);
+                    let next = pose.p + pose.q.rotate(Vec3::new(c * r, side, s * r));
+                    DebugDraw3d::line(self, prev, next, mint);
+                    prev = next;
+                }
+            }
+            // Cross spokes in the local XZ tire plane show wheel spin and steering directly.
+            let x_axis = pose.q.rotate(Vec3::X * r);
+            let z_axis = pose.q.rotate(Vec3::Z * r);
+            DebugDraw3d::line(self, pose.p - x_axis, pose.p + x_axis, mint);
+            DebugDraw3d::line(self, pose.p - z_axis, pose.p + z_axis, mint);
+            if let Ok(state) = car.wheel_state(i)
+                && state.grounded
+            {
+                DebugDraw3d::point(self, state.contact_point, 4., coral);
             }
         }
     }

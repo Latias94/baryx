@@ -21,11 +21,11 @@ function geometry() {
     assert(data.every((v,i) => i % stride === stride-1 || Number.isFinite(v)));
   }
 }
-for (let i=0; i<6; i++) {
+for (let i=0; i<8; i++) {
   assert.equal(api.init_scene(i), 1, 'scene ' + i);
   assert.equal(api.restore_snapshot(), 0);
   const count = api.get_body_count();
-  assert.equal(count, [46,51,49,8,15,16][i]);
+  assert.equal(count, [46,51,49,8,15,16,6,14][i]);
   const initial = digest();
   step(20);
   geometry();
