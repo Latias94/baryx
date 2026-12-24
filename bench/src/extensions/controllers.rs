@@ -191,7 +191,7 @@ pub(super) fn fleet(scale: Scale) -> ExtensionRecord {
             hull.density = kg / (8. * h.x * h.y * h.z);
             let mass = hull.shape.mass_properties(hull.density);
             let mut desc = BodyDesc3d::dynamic_at(Vec3::new((3 * i + lane) as f32 * 4., 0.85, 0.));
-            desc.linear_velocity = Vec3::Z * 2.;
+            desc.linear_velocity = Vec3::ZERO;
             let id = add(&mut w, desc, hull).0;
             chassis.push((id, mass));
             id
@@ -272,10 +272,15 @@ pub(super) fn fleet(scale: Scale) -> ExtensionRecord {
         .iter()
         .map(|&(id, _)| pos(&w, id).z)
         .fold(f32::INFINITY, min_f32);
+    let speed = chassis
+        .iter()
+        .map(|&(id, _)| w.body_velocity(id).unwrap().0.z)
+        .fold(f32::INFINITY, min_f32);
     m.finish(
         "E2",
         loaded.iter().all(|v| *v)
             && progress > 0.5
+            && speed > 0.5
             && upright > 0.8
             && slip < 2.
             && peak < 80000.
@@ -286,6 +291,7 @@ pub(super) fn fleet(scale: Scale) -> ExtensionRecord {
             ("max_slip", slip.into()),
             ("max_j", ke.into()),
             ("min_travel_m", progress.into()),
+            ("min_forward_m_s", speed.into()),
             ("vehicles", chassis.len() as f64),
         ],
     )
@@ -302,6 +308,12 @@ pub(super) fn ragdolls(scale: Scale) -> ExtensionRecord {
     let origin = BodyPose3d::new(Vec3::Y * 1.28, Quat::from_axis_angle(Vec3::X, 0.22));
     let mut pool = RagdollPool3d::new(&mut w, asset.clone(), n, origin).unwrap();
     let mut poses = vec![origin; asset.bones().len()];
+    // The preset's left elbow hinges about parent-local X.
+    const ELBOW: usize = 5;
+    const GOAL: f32 = -0.85;
+    let upper_arm = asset.bones()[ELBOW].parent.unwrap();
+    let mut target: Vec<_> = asset.bones().iter().map(|b| b.bind_pose).collect();
+    target[ELBOW].q = Quat::from_axis_angle(Vec3::X, GOAL);
     for j in 0..n {
         let p = origin.p + Vec3::new((j % 6) as f32 * 3., 0., (j / 6) as f32 * 4.);
         asset
@@ -316,7 +328,10 @@ pub(super) fn ragdolls(scale: Scale) -> ExtensionRecord {
                 max_torque: 80.,
             }
         };
-        pool.spawn(&mut w, mode, &poses, &poses, DT).unwrap();
+        let slot = pool.spawn(&mut w, mode, &poses, &poses, DT).unwrap();
+        if j >= n / 2 {
+            pool.set_active_target(slot, &target).unwrap();
+        }
     }
     let mut m = Meter::default();
     // Warm the pool through impact, drive impulses and contact churn, then
@@ -329,13 +344,27 @@ pub(super) fn ragdolls(scale: Scale) -> ExtensionRecord {
     }
     w.restore_snapshot(&snap).unwrap();
     drop(snap);
-    let (mut error, mut drop) = (0., 0.);
+    let mut error = 0.;
+    let mut drops = vec![0.; n];
+    let mut active_error = 0.;
+    let mut passive_error = f32::INFINITY;
     for i in 0..WARM + scale.frames() {
         m.frame(&mut w, i, |w| pool.step(w, DT).unwrap());
-        for j in 0..n {
+        for (j, drop) in drops.iter_mut().enumerate() {
             let instance = pool.instance(j).unwrap();
             instance.read_precise_world_poses(&w, &mut poses).unwrap();
-            drop = max_f32(drop, origin.p.y - poses[0].p.y);
+            *drop = max_f32(*drop, origin.p.y - poses[0].p.y);
+            // Compare every elbow at the same airborne tick, before impact can bend it.
+            if i + 1 == 15 {
+                let local = poses[upper_arm].q.inv_mul(poses[ELBOW].q);
+                let delta = (local.twist_angle(Vec3::X) - GOAL).abs();
+                m.check(delta.is_finite());
+                if j < n / 2 {
+                    passive_error = min_f32(passive_error, delta);
+                } else {
+                    active_error = max_f32(active_error, delta);
+                }
+            }
             for (k, bone) in asset.bones().iter().enumerate() {
                 let child = poses[k];
                 m.check(
@@ -350,12 +379,15 @@ pub(super) fn ragdolls(scale: Scale) -> ExtensionRecord {
             }
         }
     }
+    let drop = drops.into_iter().fold(f32::INFINITY, min_f32);
     m.finish(
         "E3",
-        error < 0.05 && drop > 0.3,
+        error < 0.05 && drop > 0.3 && active_error < 0.2 && passive_error > 0.6,
         vec![
             ("anchor_m", error.into()),
             ("drop_m", drop.into()),
+            ("max_active_error_rad", active_error.into()),
+            ("min_passive_error_rad", passive_error.into()),
             ("ragdolls", n as f64),
         ],
     )

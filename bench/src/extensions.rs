@@ -106,8 +106,12 @@ impl Meter {
         metrics: Vec<(&'static str, f64)>,
     ) -> ExtensionRecord {
         let samples = self.times.len();
-        let stable =
-            passed && !self.failed && samples > 0 && metrics.iter().all(|(_, v)| v.is_finite());
+        let allocation_free = matches!(id, "E9" | "E10") || self.peak == 0;
+        let stable = passed
+            && !self.failed
+            && allocation_free
+            && samples > 0
+            && metrics.iter().all(|(_, v)| v.is_finite());
         let (p50_ms, p99_ms, mean_ms) = if stable {
             self.times.sort_unstable_by(f64::total_cmp);
             let rank = |p: usize| self.times[(samples * p).div_ceil(100) - 1];
@@ -135,6 +139,28 @@ impl Meter {
             reallocations: self.realloc,
             peak_calls: self.peak,
         }
+    }
+}
+fn metric_number(x: f64) -> String {
+    if x.is_finite() {
+        x.to_string()
+    } else {
+        "null".into()
+    }
+}
+fn json_metric(stable: bool, name: &str, x: f64) -> String {
+    let value = if !stable && matches!(name, "encode_mib_s" | "decode_mib_s") {
+        "null".into()
+    } else {
+        metric_number(x)
+    };
+    format!(r#""{name}":{value}"#)
+}
+fn markdown_metric(stable: bool, name: &str, x: f64) -> String {
+    if !stable && matches!(name, "encode_mib_s" | "decode_mib_s") {
+        format!("{name}=—")
+    } else {
+        format!("{name}={x:.6}")
     }
 }
 const WARM: usize = 8;
@@ -217,27 +243,27 @@ pub fn run_suite(scale: Scale, json: bool, ids: &[String]) -> ExitCode {
                 r.reallocations,
                 r.peak_calls
             );
-            let number = |x: f64| {
-                if x.is_finite() {
-                    x.to_string()
-                } else {
-                    "null".into()
-                }
-            };
             for (j, (name, x)) in r.metrics.iter().enumerate() {
                 if j > 0 {
                     print!(",");
                 }
-                print!(r#""{name}":{}"#, number(*x));
+                print!("{}", json_metric(r.stable, name, *x));
             }
-            print!(r#"}},"stability_metric":{}"#, number(r.stability_metric));
+            print!(
+                r#"}},"stability_metric":{}"#,
+                metric_number(r.stability_metric)
+            );
             for (key, x) in ["p50_ms", "p99_ms", "mean_ms", "ms_times_cores"]
                 .into_iter()
                 .zip(timings)
             {
                 print!(
                     r#", "{key}":{}"#,
-                    if r.stable { number(x) } else { "null".into() }
+                    if r.stable {
+                        metric_number(x)
+                    } else {
+                        "null".into()
+                    }
                 );
             }
             print!("}}");
@@ -260,7 +286,7 @@ pub fn run_suite(scale: Scale, json: bool, ids: &[String]) -> ExitCode {
                 r.allocations, r.reallocations, r.peak_calls
             );
             for (key, x) in &r.metrics {
-                print!(" {key}={x:.6}");
+                print!(" {}", markdown_metric(r.stable, key, *x));
             }
             println!(" |");
         }
@@ -301,5 +327,48 @@ mod tests {
             run_suite(Scale::Quick, true, &["E1".into(), "E11".into()]),
             ExitCode::from(2)
         );
+    }
+
+    #[test]
+    fn allocation_in_e1_to_e8_invalidates_the_record() {
+        let mut meter = Meter::default();
+        meter.sample(|| vec![0_u8; 1]);
+        let row = meter.finish("E1", true, vec![("observation", 1.)]);
+        assert!(row.peak_calls > 0);
+        assert!(!row.stable);
+    }
+
+    #[test]
+    fn failed_e10_masks_throughput_in_json_and_markdown() {
+        let row = ExtensionRecord {
+            id: "E10",
+            stable: false,
+            metrics: vec![("encode_mib_s", 12.), ("decode_mib_s", 13.)],
+            stability_metric: 1.,
+            samples: 1,
+            active_cores: 1,
+            p50_ms: 0.,
+            p99_ms: 0.,
+            mean_ms: 0.,
+            ms_times_cores: 0.,
+            allocations: 1,
+            reallocations: 0,
+            peak_calls: 1,
+        };
+        let json = row
+            .metrics
+            .iter()
+            .map(|(key, value)| json_metric(row.stable, key, *value))
+            .collect::<Vec<_>>()
+            .join(",");
+        let markdown = row
+            .metrics
+            .iter()
+            .map(|(key, value)| markdown_metric(row.stable, key, *value))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(json.contains(r#""encode_mib_s":null"#));
+        assert!(json.contains(r#""decode_mib_s":null"#));
+        assert_eq!(markdown, "encode_mib_s=— decode_mib_s=—");
     }
 }

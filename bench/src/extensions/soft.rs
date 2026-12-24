@@ -216,7 +216,7 @@ pub(super) fn coupling(scale: Scale) -> ExtensionRecord {
     for (i, expected) in history.into_iter().enumerate() {
         m.frame(&mut w, i + WARM, |w| advance(w, &mut sheets, dt));
         mismatches += usize::from(digest(&w) != expected);
-        for (b, (id, bob, c)) in sheets.iter_mut().zip(&mut loads) {
+        for (j, (b, (id, bob, c))) in sheets.iter_mut().zip(&mut loads).enumerate() {
             m.check(finite(&w, *id) && finite(&w, *bob) && pos(&w, *id).y > -0.2);
             let vy = w.body_velocity(*id).unwrap().0.y;
             // The cloth is the only non-gravitational source of load momentum.
@@ -231,17 +231,24 @@ pub(super) fn coupling(scale: Scale) -> ExtensionRecord {
             m.check(b.particle_velocities().iter().all(|v| v.is_finite()));
             let p = b.particle_positions();
             c.deflection = max_f32(c.deflection, -p[60].y);
-            let view = w.query_view().unwrap();
             for (&x, &r) in p.iter().zip(asset.collision_radii()) {
                 m.check(x.is_finite());
-                if let Some(hit) = view.project_point(x, r, QueryFilter3d::ALL).unwrap() {
-                    let gap = if hit.inside {
-                        -hit.distance
+                let load_pose = w.body_transform(*id).unwrap();
+                let local = load_pose.q.conjugate().rotate(x - load_pose.p);
+                let penetration = if j % 2 == 0 {
+                    r + 0.21 - local.length()
+                } else {
+                    let half = Vec3::splat(0.16);
+                    let outside = (local.abs() - half).max(Vec3::ZERO);
+                    let outside_distance = outside.length();
+                    if outside_distance > 0. {
+                        r - outside_distance
                     } else {
-                        hit.distance
-                    };
-                    c.penetration = max_f32(c.penetration, r - gap);
-                }
+                        let depth = half - local.abs();
+                        r + min_f32(min_f32(depth.x, depth.y), depth.z)
+                    }
+                };
+                c.penetration = max_f32(c.penetration, max_f32(penetration, 0.));
             }
         }
     }

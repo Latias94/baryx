@@ -4,7 +4,7 @@ mod scenes;
 mod tumbler;
 use baryx::foundation::hash::CanonicalHasher;
 use baryx_2d::Vec2;
-use baryx_3d::{DebugDrawFlags, DigestMode, InlineScheduler, PhysicsError, Vec3};
+use baryx_3d::{BodyType, DebugDrawFlags, DigestMode, InlineScheduler, PhysicsError, Vec3};
 use draw::Geometry;
 use scenes::Space;
 use std::cell::RefCell;
@@ -262,6 +262,47 @@ pub extern "C" fn line_count() -> u32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn point_count() -> u32 {
     read(|d| d.geometry.points.len() as u32)
+}
+
+fn dynamic_body(s: &Space, index: usize) -> Option<baryx_3d::BodyId> {
+    let mut found = None;
+    let mut current = 0;
+    s.world.visit_bodies(|id, _| {
+        if found.is_none() && s.world.body_type(id) == Some(BodyType::Dynamic) {
+            if current == index {
+                found = Some(id);
+            }
+            current += 1;
+        }
+    });
+    found
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn get_dynamic_body_y(index: u32) -> f32 {
+    read(|d| match &d.scene {
+        Scene::Space(s) => dynamic_body(s, index as usize)
+            .and_then(|id| s.world.body_transform(id))
+            .map_or(f32::NAN, |pose| pose.p.y),
+        Scene::Plane(_) => f32::NAN,
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn get_cloth_vertex_coord(index: u32, axis: u32) -> f32 {
+    read(|d| match &mut d.scene {
+        Scene::Space(s) => s
+            .cloth
+            .as_mut()
+            .and_then(|cloth| cloth.particle_positions().get(index as usize))
+            .map_or(f32::NAN, |p| match axis {
+                0 => p.x,
+                1 => p.y,
+                2 => p.z,
+                _ => f32::NAN,
+            }),
+        Scene::Plane(_) => f32::NAN,
+    })
 }
 
 #[cfg(test)]

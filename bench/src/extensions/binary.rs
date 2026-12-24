@@ -69,6 +69,10 @@ fn build_world(scale: Scale) -> (World3d, Soft, usize) {
 }
 
 pub(super) fn codec(scale: Scale) -> ExtensionRecord {
+    let (state_a, _state_a_soft, _) = build_world(scale);
+    let state_a_digest = digest(&state_a);
+    let mut state_a_bytes = Vec::new();
+    state_a.encode_binary_state(&mut state_a_bytes).unwrap();
     let (mut src, mut src_soft, bodies) = build_world(scale);
     let warmup_ticks = scale.size(24, 40);
     for _ in 0..warmup_ticks {
@@ -87,31 +91,42 @@ pub(super) fn codec(scale: Scale) -> ExtensionRecord {
     dst.decode_binary_state(&reference_bytes).unwrap();
 
     let mut m = Meter::default();
+    m.check(state_a_digest != expected_digest);
     let mut scratch = Vec::with_capacity(byte_len);
     let mut encode_secs = 0.0f64;
     let mut decode_secs = 0.0f64;
     let iterations = scale.size(4, 16);
-    for _ in 0..iterations {
-        let (enc_s, dec_s) = m.sample(|| {
+    for i in 0..iterations {
+        let (enc_s, dec_s, expected) = m.sample(|| {
             scratch.clear();
             let t0 = Instant::now();
-            src.encode_binary_state(&mut scratch).unwrap();
+            let expected = if i % 2 == 0 {
+                state_a.encode_binary_state(&mut scratch).unwrap();
+                state_a_digest
+            } else {
+                src.encode_binary_state(&mut scratch).unwrap();
+                expected_digest
+            };
             let enc = t0.elapsed().as_secs_f64();
             let t1 = Instant::now();
             dst.decode_binary_state(&scratch).unwrap();
             let dec = t1.elapsed().as_secs_f64();
-            (enc, dec)
+            (enc, dec, expected)
         });
         encode_secs += enc_s;
         decode_secs += dec_s;
-        m.check(scratch == reference_bytes);
-        m.check(digest(&dst) == expected_digest);
+        m.check(digest(&dst) == expected);
     }
 
     // Verify canonical byte-for-byte re-encode equality from restored world.
     let mut reencoded = Vec::with_capacity(byte_len);
     dst.encode_binary_state(&mut reencoded).unwrap();
-    let reencode_diff = usize::from(reencoded != reference_bytes);
+    let reencode_diff = reencoded
+        .iter()
+        .zip(&reference_bytes)
+        .filter(|(a, b)| a != b)
+        .count()
+        + reencoded.len().abs_diff(reference_bytes.len());
 
     // Verify bit-exact forked replay after binary restoration.
     let replay_ticks = scale.size(20, 60);
@@ -128,14 +143,14 @@ pub(super) fn codec(scale: Scale) -> ExtensionRecord {
         replay_mismatches += usize::from(digest(&src) != digest(&dst));
     }
 
-    let total_mb = (byte_len as f64 * iterations as f64) / (1024.0 * 1024.0);
-    let encode_mb_s = if encode_secs > 0. {
-        total_mb / encode_secs
+    let total_mib = (byte_len as f64 * iterations as f64) / (1024.0 * 1024.0);
+    let encode_mib_s = if encode_secs > 0. {
+        total_mib / encode_secs
     } else {
         0.
     };
-    let decode_mb_s = if decode_secs > 0. {
-        total_mb / decode_secs
+    let decode_mib_s = if decode_secs > 0. {
+        total_mib / decode_secs
     } else {
         0.
     };
@@ -145,12 +160,12 @@ pub(super) fn codec(scale: Scale) -> ExtensionRecord {
         byte_len > 1024
             && reencode_diff == 0
             && replay_mismatches == 0
-            && encode_mb_s > 0.
-            && decode_mb_s > 0.,
+            && encode_mib_s > 0.
+            && decode_mib_s > 0.,
         vec![
             ("encoded_bytes", byte_len as f64),
-            ("encode_mb_s", encode_mb_s),
-            ("decode_mb_s", decode_mb_s),
+            ("encode_mib_s", encode_mib_s),
+            ("decode_mib_s", decode_mib_s),
             ("reencode_diff_bytes", reencode_diff as f64),
             ("replay_mismatches", replay_mismatches as f64),
             ("bodies", bodies as f64),
