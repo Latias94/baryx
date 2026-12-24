@@ -5,7 +5,7 @@ use baryx_foundation::{
     bvh::CollisionFilter,
     error::PhysicsError,
     id::IdPool,
-    math::{Aabb3, Mat3, SymMat3, Transform3, Vec3},
+    math::{Aabb3, DVec3, Mat3, SymMat3, Transform3, Vec3},
 };
 
 /// Stable within a compound. Reusing a vacant slot advances its generation.
@@ -215,21 +215,31 @@ impl MutableCompoundShape3d {
                 return MassProperties3d::default();
             }
             let tf = c.local_transform;
-            let delta = tf.transform_point(p.center) - center;
-            let ratio = p.mass / (mass + p.mass);
-            let m = mass * ratio;
-            let Vec3 { x, y, z } = delta;
+            let child = tf.transform_point(p.center);
+            let tensor = SymMat3::rotate_sym(Mat3::from_quat(tf.q), p.inertia);
+            if mass == 0. {
+                center = child;
+                mass = p.mass;
+                inertia = tensor;
+                continue;
+            }
+            let delta = DVec3::new(child.x as f64, child.y as f64, child.z as f64)
+                - DVec3::new(center.x as f64, center.y as f64, center.z as f64);
+            let ratio = p.mass as f64 / (mass as f64 + p.mass as f64);
+            let m = mass as f64 * ratio;
+            let (x, y, z) = (delta.x, delta.y, delta.z);
             inertia = inertia
-                + SymMat3::rotate_sym(Mat3::from_quat(tf.q), p.inertia)
+                + tensor
                 + SymMat3 {
-                    xx: m * (y * y + z * z),
-                    yy: m * (x * x + z * z),
-                    zz: m * (x * x + y * y),
-                    xy: -m * x * y,
-                    xz: -m * x * z,
-                    yz: -m * y * z,
+                    xx: (m * (y * y + z * z)) as f32,
+                    yy: (m * (x * x + z * z)) as f32,
+                    zz: (m * (x * x + y * y)) as f32,
+                    xy: (-m * x * y) as f32,
+                    xz: (-m * x * z) as f32,
+                    yz: (-m * y * z) as f32,
                 };
-            center += delta * ratio;
+            let c = DVec3::new(center.x as f64, center.y as f64, center.z as f64) + delta * ratio;
+            center = c.sub_to_f32(DVec3::ZERO);
             mass += p.mass;
         }
         MassProperties3d::new(mass, center, inertia)

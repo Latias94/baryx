@@ -1646,3 +1646,134 @@ fn ccd_wakes_target_outside_the_initial_velocity_sweep() {
     tick(&mut w, 1);
     assert!(pos(&w, target).x > 0.);
 }
+
+fn ccd_one_step(slop: f32) -> World3d {
+    World3d::try_with_config(
+        Vec3::ZERO,
+        SolverConfig {
+            substeps: 1,
+            linear_slop: slop,
+            speculative_distance: 0.,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+}
+fn frictionless_ground(w: &mut World3d) {
+    let mut ground = ShapeDesc3d::new(Shape3d::HalfSpace(
+        HalfSpace3d::try_new(Vec3::Y, 0.).unwrap(),
+    ));
+    ground.friction = 0.;
+    add(w, BodyDesc3d::static_at(Vec3::ZERO), ground);
+}
+#[test]
+fn ccd_spinning_box_switches_support_corner() {
+    let mut w = ccd_one_step(0.005);
+    frictionless_ground(&mut w);
+    let mut d = bullet(Vec3::Y * 0.66, -Vec3::Y * (0.63 / DT));
+    d.rotation = Quat::from_axis_angle(Vec3::Z, -0.6);
+    d.angular_velocity = Vec3::Z * (0.7 / DT);
+    let (id, _) = add(&mut w, d, cube(Vec3::new(1., 0.1, 0.1)));
+    tick(&mut w, 1);
+    let p = w.body_transform(id).unwrap();
+    let bottom = p.p.y - p.q.rotate(Vec3::X).y.abs() - 0.1 * p.q.rotate(Vec3::Y).y.abs();
+    assert!(
+        (-0.005..=0.005).contains(&bottom) && p.p.y < 0.66,
+        "{bottom} {p:?}"
+    );
+}
+#[test]
+fn ccd_close_impact_cannot_push_target_through_thin_wall() {
+    let mut w = ccd_one_step(0.005);
+    thin_wall(&mut w, 1.005);
+    let (id, _) = add(&mut w, BodyDesc3d::default(), ball());
+    add(&mut w, bullet(-Vec3::X * 1.003, Vec3::X * 240.), ball());
+    tick(&mut w, 1);
+    assert!(w.body_velocity(id).unwrap().0.x > 100.);
+    assert!(pos(&w, id).x <= 0.505, "{:?}", pos(&w, id));
+}
+#[test]
+fn ccd_full_turn_eccentric_kinematic_bar_strikes_mid_arc() {
+    for sign in [-1., 1.] {
+        let mut w = ccd_one_step(0.005);
+        let mut bar = BodyDesc3d::kinematic_at(Vec3::ZERO);
+        bar.angular_velocity = Vec3::Z * (sign * std::f32::consts::TAU / DT);
+        let mut shape = cube(Vec3::new(0.75, 0.05, 0.05));
+        shape.local_transform.p = Vec3::X * 1.25;
+        add(&mut w, bar, shape);
+        let (b, _) = add(&mut w, BodyDesc3d::dynamic_at(Vec3::Y * 1.5), ball());
+        tick(&mut w, 1);
+        let v = w.body_velocity(b).unwrap().0;
+        assert!(v.x * sign < -1., "{v:?}");
+    }
+}
+#[test]
+fn ccd_filtered_kinematics_do_not_correct_unrelated_penetration() {
+    let run = |filtered| {
+        let mut w = ccd_one_step(0.005);
+        let (a, _) = add(&mut w, BodyDesc3d::default(), ball());
+        let (b, _) = add(&mut w, BodyDesc3d::dynamic_at(Vec3::X * 0.8), ball());
+        if filtered {
+            let mut platform = BodyDesc3d::kinematic_at(-Vec3::X * 2.);
+            platform.linear_velocity = Vec3::X * 240.;
+            let mut sh = unit();
+            sh.filter = CollisionFilter::NONE;
+            add(&mut w, platform, sh);
+        }
+        tick(&mut w, 1);
+        [pos(&w, a), pos(&w, b)]
+    };
+    assert_eq!(run(true), run(false));
+}
+#[test]
+fn ccd_zero_slop_pure_normal_spin_preserves_rotation() {
+    let mut w = ccd_one_step(0.);
+    frictionless_ground(&mut w);
+    let mut d = bullet(Vec3::Y * 0.5, Vec3::ZERO);
+    d.angular_velocity = Vec3::Y * (0.7 / DT);
+    let (id, _) = add(&mut w, d, unit());
+    tick(&mut w, 1);
+    let pose = w.body_transform(id).unwrap();
+    assert!(
+        (pose.q.rotate(Vec3::X) - Quat::from_axis_angle(Vec3::Y, 0.7).rotate(Vec3::X)).length()
+            < 1e-5,
+        "{pose:?}"
+    );
+    assert_eq!(pose.p.y, 0.5);
+}
+
+#[test]
+fn ccd_carry_tests_sibling_shelf_in_both_creation_orders() {
+    for reverse in [false, true] {
+        let mut w = ccd_one_step(0.005);
+        let mut d = BodyDesc3d::kinematic_at(-Vec3::X * 2.);
+        d.linear_velocity = Vec3::X * 300.;
+        let pusher = w.create_body(d).unwrap();
+        let wall = cube(Vec3::new(0.1, 2., 2.));
+        let mut shelf = cube(Vec3::new(1., 0.05, 2.));
+        shelf.local_transform.p = Vec3::new(1., 1.5, 0.);
+        let mut shapes = [wall, shelf];
+        if reverse {
+            shapes.reverse();
+        }
+        for shape in shapes {
+            w.attach_shape(pusher, shape).unwrap();
+        }
+        let (b, _) = add(&mut w, bullet(Vec3::ZERO, Vec3::Y * 120.), ball());
+        tick(&mut w, 1);
+        let p = pos(&w, b);
+        assert!(p.x > 0.5 && (p.y - 0.95).abs() < 1e-4, "{p:?}");
+    }
+}
+#[test]
+fn ccd_iteration_cap_inside_slop_still_stops() {
+    let mut w = ccd_one_step(0.005);
+    thin_wall(&mut w, 0.);
+    let mut d = bullet(-Vec3::X * 0.506, Vec3::X * (0.002 / DT));
+    d.angular_velocity = Vec3::X * (1.5 / DT);
+    let (b, _) = add(&mut w, d, unit());
+    tick(&mut w, 1);
+    // Even the full displacement would fit the 2.5 mm wall budget.
+    assert!(pos(&w, b).x < -0.505, "{:?}", pos(&w, b));
+    assert!(w.events().contacts.is_empty());
+}

@@ -556,11 +556,12 @@ impl<P: WorldPos3> World3dCore<P> {
             t.p.conservative_world_aabb(Aabb3::new(bounds.min - pad, bounds.max + pad));
         self.visit(area, f.into().validated()?, true, |sh, b| {
             let desc = sh.data();
-            let tb = pose(b, t.p, desc);
+            let plane = planes::relative(b, desc, t.p.to_dvec3());
+            let (shape, tb) = relative_shape(b, t.p, desc, plane.as_ref());
             geom::manifold::visit_oriented_patches_3d(
                 a,
                 ta,
-                &desc.shape,
+                shape,
                 tb,
                 margin,
                 self.s.config.simd_mode,
@@ -613,9 +614,10 @@ impl<P: WorldPos3> World3dCore<P> {
             true,
             |sh, b| {
                 let desc = sh.data();
-                let tb = pose(b, t.p, desc);
-                if primitive_overlap(a, ta, &desc.shape, tb).unwrap_or_else(|| {
-                    geom::overlap_shape_3d(a, ta, &desc.shape, tb, self.s.config.simd_mode)
+                let plane = planes::relative(b, desc, t.p.to_dvec3());
+                let (shape, tb) = relative_shape(b, t.p, desc, plane.as_ref());
+                if primitive_overlap(a, ta, shape, tb).unwrap_or_else(|| {
+                    geom::overlap_shape_3d(a, ta, shape, tb, self.s.config.simd_mode)
                 }) {
                     out.push(sh.id)
                 }
@@ -641,12 +643,9 @@ impl<P: WorldPos3> World3dCore<P> {
             true,
             |sh, b| {
                 let desc = sh.data();
-                let x = geom::project_point_3d(
-                    &desc.shape,
-                    pose(b, p, desc),
-                    Vec3::ZERO,
-                    self.s.config.simd_mode,
-                );
+                let plane = planes::relative(b, desc, p.to_dvec3());
+                let (shape, tf) = relative_shape(b, p, desc, plane.as_ref());
+                let x = geom::project_point_3d(shape, tf, Vec3::ZERO, self.s.config.simd_mode);
                 if x.distance <= radius
                     && best.as_ref().is_none_or(|old: &WorldPointProjection3d<P>| {
                         (x.distance, sh.id, x.subshape) < (old.distance, old.shape, old.subshape)

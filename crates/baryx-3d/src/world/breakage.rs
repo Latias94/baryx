@@ -61,7 +61,7 @@ impl<P: WorldPos3> World3dCore<P> {
             let ids = Arc::make_mut(&mut next);
             // A recovered world can fracture before it has recycled a matching directory.
             ids.planes.clone_from(&self.s.ids.planes);
-            ids.compounds.clone_from(&self.s.ids.compounds);
+            self.s.ids.compounds.copy_into(&mut ids.compounds);
             self.s.ids.body.copy_into(&mut ids.body);
             self.s.ids.shape.copy_into(&mut ids.shape);
             self.s.ids.joint.copy_into(&mut ids.joint);

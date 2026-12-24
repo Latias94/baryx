@@ -184,6 +184,9 @@ impl<P: WorldPos3> World3dCore<P> {
             if desc.is_sensor || desc.shape.is_concave() {
                 continue;
             }
+            if matches!(desc.shape, Shape3d::HalfSpace(_)) {
+                continue;
+            }
             let part = geom::submerged_volume_3d(
                 &desc.shape,
                 pose(b, b.position, desc),

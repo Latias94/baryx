@@ -1088,7 +1088,15 @@ impl JointDesc3d {
 }
 
 impl JointDesc3d {
-    pub(crate) fn prevents_sleep(&self, gap: Vec3, qa: Quat, qb: Quat, tol: f32) -> bool {
+    pub(crate) fn prevents_sleep<P: WorldPos3>(
+        &self,
+        body_a: &BodySim3d<P>,
+        body_b: &BodySim3d<P>,
+        phase: f32,
+        tol: f32,
+    ) -> bool {
+        let (qa, qb) = (body_a.rotation, body_b.rotation);
+        let gap = body_b.position.sub_to_f32(body_a.position);
         use JointKind3d::*;
         let f = self.frame;
         let gap = gap + qb.rotate(f.local_anchor_b) - qa.rotate(f.local_anchor_a);
@@ -1106,7 +1114,15 @@ impl JointDesc3d {
         match self.kind {
             // Mechanical coordinates have independent world references. The
             // endpoint gap alone does not indicate an unsupported load.
-            Gear(_) | RackAndPinion(_) | Pulley(_) => false,
+            Gear(_) | RackAndPinion(_) => abs_f32(phase) > tol,
+            Pulley(p) => {
+                let da = body_a.position.to_dvec3().sub_to_f32(p.ground_anchor_a)
+                    + qa.rotate(f.local_anchor_a);
+                let db = body_b.position.to_dvec3().sub_to_f32(p.ground_anchor_b)
+                    + qb.rotate(f.local_anchor_b);
+                let error = da.length() + p.ratio * db.length() - p.max_length;
+                error > tol || (!p.allow_slack && error < -tol)
+            }
             Spherical => anchor,
             Fixed => anchor || err.length_squared() > tol * tol,
             Distance(l, u) => outside(gap.length(), l, u, false),

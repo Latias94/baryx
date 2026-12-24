@@ -120,7 +120,8 @@ struct Patches<'a> {
 impl Patches<'_> {
     fn pair(&mut self, a: Instance<'_>, b: Instance<'_>, area: Aabb3) -> Res {
         if !a.desc.filter.matches(b.desc.filter)
-            || !area.intersects(b.desc.shape.compute_aabb(b.pose))
+            || (!matches!(b.desc.shape, Shape3d::HalfSpace(_))
+                && !area.intersects(b.desc.shape.compute_aabb(b.pose)))
         {
             return Ok(());
         }
@@ -306,6 +307,28 @@ impl<P: WorldPos3> Trees<P> {
             }
             let slot = s.slot(sh.owner)?;
             if slot.set_index == SET_DISABLED {
+                continue;
+            }
+            // Infinite shapes never enter the BVH. Reuse the padded link
+            // bounds and merge plane pairs into the same canonical ordering.
+            if matches!(sh.data().shape, Shape3d::HalfSpace(_)) {
+                for (i, leaf) in broad.leaves.iter().enumerate() {
+                    if leaf.filter.matches(sh.data().filter)
+                        && planes::intersects(s.sim(slot), sh.data(), leaf.bounds, 0.)
+                    {
+                        let (tree, shape) = broad.indices[i];
+                        let link = self.entries[tree].shapes[shape].id;
+                        broad
+                            .candidates
+                            .try_reserve(1)
+                            .map_err(|_| PhysicsError::CapacityExceeded)?;
+                        broad.candidates.push((
+                            [sh.id.min(link), sh.id.max(link)],
+                            i,
+                            Other::Body(sh.id),
+                        ));
+                    }
+                }
                 continue;
             }
             let origin = s.sim(slot).position;

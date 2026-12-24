@@ -27,6 +27,7 @@ pub(super) struct CcdScratch {
     order: BinaryHeap<Reverse<SweepOrder>>,
     clamped: Vec<bool>,
     passed: Vec<(ShapeId, ShapeId)>,
+    carried_bodies: Vec<bool>,
     carried: Vec<(ShapeId, ShapeId)>,
 }
 
@@ -123,6 +124,12 @@ fn swept_shape(
     out
 }
 
+impl CcdScratch {
+    // After publication swaps the buffers these are the Relax predictions.
+    pub(super) fn predicted(&self, i: usize) -> BodyState3d {
+        self.states[i]
+    }
+}
 impl MovingShapes {
     fn clear(&mut self) {
         self.leaves.clear();
@@ -308,39 +315,108 @@ fn rotate_by(q: Quat, spin: Vec3, t: f32) -> Quat {
 type Pose = (Vec3, Quat);
 type Sample = (f32, Pose, Pose);
 
-// Follow both witnesses from contact through the merged solver grids. A sphere's
-// support follows its center, not a material point spinning around that center.
+// Support is the maximum over all material points. The same upper chord
+// bound applies to that maximum, including at a switch between features.
+struct Support<'a> {
+    shape: &'a Shape3d,
+    arm: Vec3,
+    base: Quat,
+}
+impl Support<'_> {
+    fn height(&self, q: Quat, n: Vec3) -> f32 {
+        use geom::ConvexSupport3d;
+        let axis = q.inv_rotate(n);
+        let d = self.base.inv_rotate(axis);
+        // Spherical margins are invariant and cancel from the difference.
+        let v = match self.shape.baked() {
+            Shape3d::Box(x) => x.support(d),
+            Shape3d::Sphere(x) => x.center,
+            Shape3d::Capsule(x) => x.support(d),
+            Shape3d::TaperedCapsule(x) => x.support(d),
+            Shape3d::Cylinder(x) => x.support(d),
+            Shape3d::ConvexHull(x) => x.support(d),
+            _ => return 0.,
+        };
+        self.arm.dot(axis) + v.dot(d)
+    }
+    fn radius(&self) -> f32 {
+        match self.shape.baked() {
+            Shape3d::Sphere(s) => (self.arm + self.base.rotate(s.center)).length(),
+            Shape3d::HalfSpace(_) => 0.,
+            _ => {
+                let b = self.shape.compute_aabb(Transform3 {
+                    p: self.arm,
+                    q: self.base,
+                });
+                b.min.abs().max(b.max.abs()).length()
+            }
+        }
+    }
+}
 fn fraction_plus_slop(
     mut start: Sample,
     rest: impl Iterator<Item = Sample>,
     normal: Vec3,
-    mut r: Vec3,
-    mut rt: Vec3,
+    query: Support<'_>,
+    target: Support<'_>,
     budget: f32,
+    initial_depth: f32,
 ) -> f32 {
-    let mut depth = 0.;
+    let mut depth = max_f32(0., initial_depth);
     for end in rest {
         let (t, (p, q), (tp, tq)) = start;
         let (next, (ep, eq), (etp, etq)) = end;
-        let linear = ep - p - (etp - tp);
+        if next <= t {
+            continue;
+        }
+        let linear = normal.dot(ep - p - (etp - tp));
         let a = turn(q, eq);
         let b = turn(tq, etq);
-        let error = (a.length_squared() * r.length() + b.length_squared() * rt.length()) * 0.125;
-        let intrusion = |u| {
-            let dr = rotate_by(Quat::IDENTITY, a, u).rotate(r) - r;
-            let dt = rotate_by(Quat::IDENTITY, b, u).rotate(rt) - rt;
-            depth - normal.dot(linear * u + dr - dt)
+        // |n . (w x (w x r))| <= |n x w| |w| |r|. Spin about the
+        // normal leaves support height exactly unchanged, even at zero slop.
+        let curvature = |s: &Support<'_>, spin: Vec3| {
+            let cross = normal.cross(spin).length();
+            if cross == 0. {
+                0.
+            } else {
+                cross * spin.length() * s.radius()
+            }
         };
-        // Endpoints are stored solver rotations. Only interior evaluations
-        // require an axis-angle interpolation.
-        let next_r = (eq * q.conjugate()).rotate(r);
-        let next_rt = (etq * tq.conjugate()).rotate(rt);
-        let last = depth - normal.dot(linear + (next_r - r) - (next_rt - rt));
+        let ca = curvature(&query, a);
+        let cb = curvature(&target, b);
+        // A rotating triangle soup has no single convex support feature.
+        if cb > 0. && target.shape.is_concave() {
+            return t;
+        }
+        let error = (ca + cb) * 0.125;
+        let ha = if ca == 0. {
+            0.
+        } else {
+            query.height(q, -normal)
+        };
+        let hb = if cb == 0. {
+            0.
+        } else {
+            target.height(tq, normal)
+        };
+        let intrusion = |u: f32| {
+            let da = if ca == 0. {
+                0.
+            } else {
+                query.height(if u == 1. { eq } else { rotate_by(q, a, u) }, -normal) - ha
+            };
+            let db = if cb == 0. {
+                0.
+            } else {
+                target.height(if u == 1. { etq } else { rotate_by(tq, b, u) }, normal) - hb
+            };
+            depth - linear * u + da + db
+        };
+        let last = intrusion(1.);
         if let Some(u) = first_crossing(&intrusion, budget, (0., depth), (1., last), error, 16) {
             return t + (next - t) * u;
         }
         depth = last;
-        (r, rt) = (next_r, next_rt);
         start = end;
     }
     1.
@@ -389,9 +465,6 @@ impl<P: WorldPos3> SweepScene<'_, P> {
         } else {
             self.solver.path(slot.local_index as usize)
         };
-        let pusher = push
-            .map(|h| self.s.shape(h.key.1).map(|s| s.owner))
-            .transpose()?;
         let ordered = effects.is_some();
         if !bullet && d == Vec3::ZERO && self.moving.kinematics.is_none() {
             return Ok(None);
@@ -440,7 +513,7 @@ impl<P: WorldPos3> SweepScene<'_, P> {
             let mode = self.s.config.simd_mode;
             let mut test = |i, travel: Option<f32>| {
                 let sh = self.s.by_index(i);
-                if sh.owner == b.id || Some(sh.owner) == pusher {
+                if sh.owner == b.id || Some(sh.id) == push.map(|h| h.key.1) {
                     return;
                 }
                 let Ok(s) = self.s.slot(sh.owner) else { return };
@@ -605,28 +678,35 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                 };
                             let ra = support(&da.shape, arm, ta.q, a_hit.1, r);
                             let rb = support(&dc.shape, target_arm, tb.q, b_hit.1, target_lever);
-                            let allow = fraction_plus_slop(
-                                (toi, a_hit, b_hit),
-                                ::core::iter::once(sample).chain(grid.clone()),
-                                hit.normal,
-                                ra,
-                                rb,
-                                budget,
-                            );
-                            if allow >= 1. {
-                                return;
-                            }
-                            // Preserve the common impact pose for impulse transfer. Step
-                            // just inside the contact skin so the next discrete manifold
-                            // owns the pair even if the cast rounded the TOI down.
-                            let speed = relative.length()
-                                + angular.length() * ra.length()
-                                + target_spin.length() * rb.length();
-                            let extra =
-                                min_f32((allow - toi) / (t1 - t0), 32. * f32::EPSILON / speed);
                             let u = if hit.capped {
                                 hit.fraction
                             } else {
+                                let allow = fraction_plus_slop(
+                                    (toi, a_hit, b_hit),
+                                    ::core::iter::once(sample).chain(grid.clone()),
+                                    hit.normal,
+                                    Support {
+                                        shape: &da.shape,
+                                        arm,
+                                        base: ta.q,
+                                    },
+                                    Support {
+                                        shape: &dc.shape,
+                                        arm: target_arm,
+                                        base: tb.q,
+                                    },
+                                    budget,
+                                    -hit.separation,
+                                );
+                                if allow >= 1. {
+                                    return;
+                                }
+                                // Step just inside the skin to retain the discrete pair.
+                                let speed = relative.length()
+                                    + angular.length() * ra.length()
+                                    + target_spin.length() * rb.length();
+                                let extra =
+                                    min_f32((allow - toi) / (t1 - t0), 32. * f32::EPSILON / speed);
                                 min_f32(1., hit.fraction + extra)
                             };
                             (u, rb)
@@ -672,7 +752,7 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                 && best.as_ref().is_none_or(|old: &SweepHit| key < old.key))
                         {
                             fraction = time;
-                            let (mut motion, mut target_motion) = at(advance);
+                            let (mut motion, target_motion) = at(advance);
                             if !bullet {
                                 motion.1 = v.delta_rot;
                             }
@@ -692,28 +772,9 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                 } else {
                                     free
                                 }
-                            } else if s.body_type() == BodyType::Dynamic
-                                && !hit.capped
-                                && push.is_none()
-                                && hit.normal.dot(motion.0 - target_motion.0).abs() <= budget
-                            {
-                                // Inside the skin the pair already shares a discrete contact.
-                                // Stop only further normal closure. Leave common translation
-                                // and tangential displacement intact and recast the bullet.
-                                let n = hit.normal;
-                                let ma = mask(n * b.inv_mass, slot.locked_axes().0);
-                                let mb = mask(n * self.s.sim(s).inv_mass, s.locked_axes().0);
-                                let mass = n.dot(ma + mb);
-                                let free = d - motion.0;
-                                let other = target.delta_pos - target_motion.0;
-                                let excess = max_f32(0., n.dot(other - free));
-                                if mass > 0. {
-                                    target_motion.0 = target.delta_pos - mb * (excess / mass);
-                                    free + ma * (excess / mass)
-                                } else {
-                                    Vec3::ZERO
-                                }
                             } else {
+                                // Dynamic impacts commit both bodies at the common TOI.
+                                // Impulses may transfer velocity, never unchecked travel.
                                 Vec3::ZERO
                             };
                             best = Some(SweepHit {
@@ -1048,6 +1109,8 @@ impl<P: WorldPos3> World3dCore<P> {
         // order so a second bullet cannot move an already stopped target forward.
         let scratch = &mut self.broad.ccd;
         scratch.order.clear();
+        scratch.carried_bodies.clear();
+        scratch.carried_bodies.resize(len, false);
         scratch.clamped.clear();
         scratch.clamped.resize(len, false);
         for (i, result) in scratch.hits.iter().enumerate() {
@@ -1070,6 +1133,9 @@ impl<P: WorldPos3> World3dCore<P> {
             } else {
                 None
             };
+            if !entry.secondary && hit.carry != Vec3::ZERO {
+                self.broad.ccd.carried_bodies[i] = true;
+            }
             self.commit_hit(hit, &b, &mut v)?;
             if let Some(stop) = blocker {
                 self.broad.ccd.hits[i] = Ok(Some(stop));
@@ -1101,22 +1167,25 @@ impl<P: WorldPos3> World3dCore<P> {
     ) -> Res {
         let scratch = &mut self.broad.ccd;
         let moving = &scratch.moving;
-        let Some(region) = moving.kinematics else {
+        if !scratch.carried_bodies.iter().any(|&v| v) {
             return Ok(());
         };
         let pairs = &mut scratch.carried;
         pairs.clear();
         let mode = self.s.config.simd_mode;
         let ordered = hooks.is_some() || !self.s.passage.surfaces.is_empty();
+        let carried = |id| {
+            self.s.slot(id).is_ok_and(|slot| {
+                slot.set_index == SET_AWAKE
+                    && scratch.carried_bodies.get(slot.local_index as usize) == Some(&true)
+            })
+        };
         let eligible = |id| {
             self.s.slot(id).is_ok_and(|slot| {
                 slot.body_type() == BodyType::Dynamic && slot.flags() & body_flags::IS_BULLET == 0
             })
         };
         for (leaf, &(i, _)) in moving.leaves.iter().zip(&moving.targets) {
-            if !region.intersects(leaf.bounds) {
-                continue;
-            }
             let a = self.s.by_index(i);
             if !eligible(a.owner) {
                 continue;
@@ -1132,6 +1201,7 @@ impl<P: WorldPos3> World3dCore<P> {
                     if a.id < b.id
                         && a.owner != b.owner
                         && eligible(b.owner)
+                        && (carried(a.owner) || carried(b.owner))
                         && !self.s.ignored.contains(a.owner, b.owner)
                         && self
                             .broad
@@ -1340,4 +1410,43 @@ fn sample_path(path: &[(Vec3, Quat)], index: usize, t: f32, d: Vec3) -> (Vec3, Q
     let (end, rot) = path[index - 1];
     let alpha = t * path.len() as f32 - (index - 1) as f32;
     (p + (end - p) * alpha, rotate_by(q, turn(q, rot), alpha))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn slop_tracks_opposite_corner_and_spends_initial_overlap() {
+        let box_shape = Shape3d::Box(Box3d::try_new(Vec3::new(1., 0.1, 0.1)).unwrap());
+        let ground = Shape3d::HalfSpace(HalfSpace3d::try_new(Vec3::Y, 0.).unwrap());
+        let still = (Vec3::ZERO, Quat::IDENTITY);
+        let crossing = |angle, drop, depth| {
+            fraction_plus_slop(
+                (0., still, still),
+                ::core::iter::once((
+                    1.,
+                    (-Vec3::Y * drop, Quat::from_axis_angle(Vec3::Z, angle)),
+                    still,
+                )),
+                Vec3::Y,
+                Support {
+                    shape: &box_shape,
+                    arm: Vec3::ZERO,
+                    base: Quat::from_axis_angle(Vec3::Z, -0.6),
+                },
+                Support {
+                    shape: &ground,
+                    arm: Vec3::ZERO,
+                    base: Quat::IDENTITY,
+                },
+                0.005,
+                depth,
+            )
+        };
+        // The original low corner rises away. Only the opposite corner
+        // crosses the budget as the box rotates through horizontal.
+        let t = crossing(0.7, 0.53, 0.);
+        assert!((0.86..0.95).contains(&t), "{t}");
+        assert!(abs_f32(crossing(0., 0.004, 0.003) - 0.5) < 1e-5);
+    }
 }

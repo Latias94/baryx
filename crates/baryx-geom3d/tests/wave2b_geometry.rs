@@ -233,6 +233,56 @@ fn rotation_alone_crosses_the_plane() {
     assert_eq!(hit.status, ShapeCastStatus::Hit);
     assert!((hit.fraction - 1. / 3.).abs() < 1e-5);
 }
+
+#[test]
+fn rotating_capsule_tied_support_is_conservative_for_reversed_endpoints() {
+    for (a, b) in [(-Vec3::X, Vec3::X), (Vec3::X, -Vec3::X)] {
+        let shape = Shape3d::Capsule(Capsule3d::try_from_segment(a, b, 0.01).unwrap());
+        let hit = cast_shape_nonlinear_3d(
+            &shape,
+            at(Vec3::Y * 0.011),
+            Vec3::ZERO,
+            Vec3::Z * 0.3,
+            &plane(),
+            I,
+            1.,
+            64,
+            MODE,
+        );
+        assert!(hit.is_some(), "endpoint order {a:?} -> {b:?}");
+        assert_ne!(hit.unwrap().status, ShapeCastStatus::Separating);
+    }
+}
+
+#[test]
+fn box_triangle_large_coordinate_cancellation_keeps_contact() {
+    let cube = Shape3d::Box(Box3d::try_new(Vec3::splat(0.10001)).unwrap());
+    let mesh = Shape3d::TriMesh(
+        TriMesh3d::try_new(
+            vec![
+                Vec3::new(-256., 256.2, 0.),
+                Vec3::new(256.2, -256., 0.),
+                Vec3::new(256.2, 256.2, 0.),
+            ],
+            vec![[0, 1, 2]],
+        )
+        .unwrap()
+        .into(),
+    );
+    let manifold = collide_shape_3d(&cube, I, &mesh, I, 0.1, MODE);
+    assert!(manifold.point_count > 0);
+}
+
+#[test]
+fn far_single_compound_child_retains_mass() {
+    let mut compound = MutableCompoundShape3d::new();
+    compound
+        .add_child(ball(), at(Vec3::X * 2.0e19), 1.)
+        .unwrap();
+    let mass = compound.compute_mass_properties(1.);
+    assert!(mass.mass > 0.);
+    assert!(mass.center.x.is_finite());
+}
 #[test]
 fn taper_validation_scaling_and_boundaries() {
     assert!(TaperedCapsule3d::try_vertical(1., 0.001, 0.5).is_err());

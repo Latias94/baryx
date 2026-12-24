@@ -114,7 +114,6 @@ impl<P: WorldPos3> World3dCore<P> {
             }
             let b = s.sim(slot);
             m.pose = BodyPose3d::new(b.position, b.rotation);
-            m.went_to_sleep |= slot.set_index >= FIRST_SLEEPING_SET;
             if !m.teleported && !m.woke_up && !m.went_to_sleep && m.pose == m.prev_pose {
                 return false;
             }

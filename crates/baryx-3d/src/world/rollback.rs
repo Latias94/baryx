@@ -674,6 +674,13 @@ pub(super) fn reserve<T>(v: &mut Vec<T>, n: usize) -> Res {
         .map_err(|_| PhysicsError::CapacityExceeded)
 }
 mod joint;
+fn recycle_ids(ids: &mut Arc<Ids>, empty: &Arc<Ids>, spare: &mut Option<Arc<Ids>>) {
+    let old = ::core::mem::replace(ids, empty.clone());
+    if Arc::strong_count(&old) == 1 {
+        *spare = Some(old);
+    }
+}
+
 #[path = "reconcile.rs"]
 mod reconcile;
 mod shape;
@@ -839,10 +846,7 @@ impl<P: WorldPos3> World3dCore<P> {
         d.trees.release_checkpoint_roots(&j.empty_topology);
         d.ignored.clone_from(&empty.ignored);
         d.chunks.clone_from(&empty.chunks);
-        if Arc::strong_count(&d.ids) == 1 {
-            self.spare_ids = Some(d.ids.clone());
-        }
-        d.ids.clone_from(&empty.ids);
+        recycle_ids(&mut d.ids, &empty.ids, &mut self.spare_ids);
         d.cold.clone_from(&empty.cold);
         ::core::mem::replace(&mut d.slots, empty.slots.clone())
             .recycle_into(&mut self.pools.cow.body);
