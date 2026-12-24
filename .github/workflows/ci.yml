@@ -210,7 +210,7 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         shell: bash
         run: |
-          for ex in hello_2d hello_3d character_virtual vehicle_3d ragdoll_active rollback_netcode large_world_f64 ecs_custom_scheduler; do
+          for ex in hello_2d hello_3d character_virtual vehicle_3d ragdoll_active joints_3d scene_queries rollback_netcode large_world_f64 ecs_custom_scheduler; do
             cargo run --locked --all-features --example "$ex"
           done
           cargo run --locked -p verim --example verim_simd_parity
