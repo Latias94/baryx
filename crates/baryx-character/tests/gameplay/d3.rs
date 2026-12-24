@@ -1,6 +1,8 @@
 use baryx_3d::{foundation::hash::CanonicalHasher, *};
 use baryx_character::{CharacterSettings3d, CharacterVirtual3d, GroundState3d, UpdateSettings};
 
+mod regressions;
+
 const DT: f32 = 1. / 60.;
 const GRAVITY: Vec3 = Vec3::new(0., -9.81, 0.);
 
@@ -347,10 +349,16 @@ fn carries_point_velocity_and_yaw_from_a_kinematic_platform() {
     world.set_body_angular_velocity(platform, angular).unwrap();
     world.sync_queries().unwrap();
     let expected = linear + angular.cross(controller.ground_position() - platform_origin);
-    controller.update_ground_velocity(&world.query_view().unwrap());
+    let query = world.query_view().unwrap();
+    controller.update_ground_velocity(&query);
     assert_eq!(controller.ground_velocity(), expected);
+    let pose = query.predicted_step_pose(platform, DT).unwrap();
     walk(&mut controller, &world, DT, Vec3::ZERO, &mut commands);
-    close_vec(controller.position(), start + expected * DT, 1e-5);
+    close_vec(
+        controller.position(),
+        pose.p + pose.q.rotate(start - platform_origin),
+        1e-5,
+    );
     close_vec(
         controller.rotation().rotate(Vec3::X),
         Quat::from_axis_angle(Vec3::Y, 1.2 * DT).rotate(Vec3::X),

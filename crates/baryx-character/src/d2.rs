@@ -1,21 +1,21 @@
 //! Side-scrolling and top-down character controllers over published 2D queries.
 
 use crate::{
-    motion::{self, Hit, Scene, Scratch},
+    motion::{self, Hit, Rotation, Scene, Scratch, StepMotion},
     state::*,
 };
 use alloc::{vec, vec::Vec};
 use baryx_2d::{
-    InternalEdgeRemovingCollector2d, OneWaySurface2d, QueryFilter2d, QueryView2d, World2d,
-    WorldShapeCastHit2d,
+    InternalEdgeRemovingCollector2d, OneWaySurface2d, QueryFilter2d, QueryView2d,
+    ShapeCastStatus2d, World2d, WorldShapeCastHit2d,
     geom::{Capsule2d, Shape2d},
 };
-use baryx_core::extension::WorldExtension;
+use baryx_core::{extension::WorldExtension, solver_sets::BodyType};
 use baryx_foundation::{
     error::PhysicsError,
     hash::CanonicalHasher,
     id::{BodyId, ShapeId},
-    math::{Rot2, Transform2, Vec2},
+    math::{Rot2, Transform2, Vec2, atan2},
 };
 #[cfg(feature = "f64-world")]
 use {
@@ -64,7 +64,7 @@ impl OneWaySurfaces2d {
         rule: OneWaySurface2d,
         fixture_rotation: Rot2,
     ) -> Result {
-        if shape == ShapeId::NULL {
+        if !live_shape(shape) {
             return Err(PhysicsError::InvalidHandle);
         }
         finite(
@@ -173,6 +173,29 @@ fn rotation_valid(rotation: Rot2) -> bool {
     (rotation.cos * rotation.cos + rotation.sin * rotation.sin - 1.).abs() <= 1e-4
 }
 
+impl Rotation<Vec2> for Rot2 {
+    const IDENTITY: Self = Self::IDENTITY;
+
+    fn compose(self, rhs: Self) -> Self {
+        (self * rhs).normalize()
+    }
+
+    fn inverse(self) -> Self {
+        Self {
+            cos: self.cos,
+            sin: -self.sin,
+        }
+    }
+
+    fn apply(self, vector: Vec2) -> Vec2 {
+        self.rotate(vector)
+    }
+
+    fn interpolate(self, fraction: f32) -> Self {
+        Self::from_radians(atan2(self.sin, self.cos) * fraction)
+    }
+}
+
 fn align_up(up: Vec2) -> Rot2 {
     if up == Vec2::ZERO {
         Rot2::IDENTITY
@@ -246,6 +269,7 @@ fn profile(shape: Shape2d) -> Result<Profile<Shape2d>> {
 fn lift<P: Copy>(hit: WorldShapeCastHit2d<P>) -> Hit<Vec2, P> {
     Hit {
         fraction: hit.fraction,
+        status: hit.status.into(),
         contact: CharacterContact {
             body: hit.body,
             shape: hit.shape,
@@ -263,6 +287,7 @@ fn lift<P: Copy>(hit: WorldShapeCastHit2d<P>) -> Hit<Vec2, P> {
 struct QueryScratch2d<P> {
     edges: InternalEdgeRemovingCollector2d,
     hits: Vec<WorldShapeCastHit2d<P>>,
+    candidates: Vec<Surface>,
 }
 
 impl<P> Default for QueryScratch2d<P> {
@@ -270,12 +295,36 @@ impl<P> Default for QueryScratch2d<P> {
         Self {
             edges: InternalEdgeRemovingCollector2d::default(),
             hits: Vec::new(),
+            candidates: Vec::new(),
         }
     }
 }
 
+#[derive(Clone, Copy)]
+struct DropThrough {
+    shape: ShapeId,
+    body: Option<BodyId>,
+}
+
+impl DropThrough {
+    fn read(input: &mut Read<'_>) -> Result<Option<Self>> {
+        let shape = read_shape(input.wide()?);
+        let body = read_body(input.wide()?);
+        if shape.raw() == 0 && body.raw() == 0 {
+            return Ok(None);
+        }
+        if !live_shape(shape) || (body.raw() != 0 && !live_body(body)) {
+            return Err(PhysicsError::InvalidHandle);
+        }
+        Ok(Some(Self {
+            shape,
+            body: (!body.is_null()).then_some(body),
+        }))
+    }
+}
+
 macro_rules! bind_scene {
-    ($owner:ident, $scene:ident, $query:ident, $id:expr) => {{
+    ($owner:ident, $scene:ident, $query:ident, $id:expr, $passages:ident) => {{
         let shape = &$owner
             .profiles
             .get($id.0 as usize)
@@ -292,11 +341,14 @@ macro_rules! bind_scene {
             query: $query,
             shape,
             rotation: $owner.rotation,
+            start_rotation: $owner.rotation,
             filter,
             excluded: $owner.filter.exclude_body,
             scratch: &mut $owner.query_scratch,
             surfaces: &$owner.surfaces,
             ignored: $owner.ignored_surface,
+            passages: &mut $owner.$passages,
+            margin: $owner.cfg.margin(),
             radius,
         }
     }};
@@ -317,7 +369,9 @@ macro_rules! controller2d {
             profiles: Vec<Profile<Shape2d>>,
             surfaces: OneWaySurfaces2d,
             surface_digest: [u8; 32],
-            ignored_surface: Option<ShapeId>,
+            ignored_surface: Option<DropThrough>,
+            passages: Vec<Surface>,
+            next_passages: Vec<Surface>,
             extension_id: u32,
             query_scratch: QueryScratch2d<$point>,
             scratch: Scratch<Vec2, $point>,
@@ -336,6 +390,8 @@ macro_rules! controller2d {
                     surfaces: self.surfaces.clone(),
                     surface_digest: self.surface_digest,
                     ignored_surface: self.ignored_surface,
+                    passages: self.passages.clone(),
+                    next_passages: Vec::new(),
                     extension_id: self.extension_id,
                     query_scratch: QueryScratch2d::default(),
                     scratch: Scratch::default(),
@@ -373,6 +429,8 @@ macro_rules! controller2d {
                     surfaces,
                     surface_digest,
                     ignored_surface: None,
+                    passages: Vec::new(),
+                    next_passages: Vec::new(),
                     extension_id: u32::from_le_bytes(*$id),
                     query_scratch: QueryScratch2d::default(),
                     scratch: Scratch::default(),
@@ -398,16 +456,24 @@ macro_rules! controller2d {
                 }) else {
                     return false;
                 };
-                self.ignored_surface = Some(contact.shape);
+                self.ignored_surface = Some(DropThrough {
+                    shape: contact.shape,
+                    body: Some(contact.body),
+                });
                 self.state.velocity = (self.state.velocity + self.state.carry()).flush_subnormal();
                 self.state.detach();
+                self.state.departed = None;
                 true
             }
 
             /// Refreshes the exact cached support point velocity from this query epoch.
             pub fn update_ground_velocity(&mut self, query: &QueryView2d<'_, $world>) {
                 motion::refresh_velocity(&mut self.state, |body, point| {
-                    query.velocity_at_point(body, point)
+                    if query.is_body_enabled(body) == Some(true) {
+                        query.velocity_at_point(body, point)
+                    } else {
+                        None
+                    }
                 });
             }
 
@@ -446,7 +512,8 @@ macro_rules! controller2d {
                 {
                     return Err(PhysicsError::InvalidHandle);
                 }
-                let mut scene = bind_scene!(self, $scene, query, self.state.profile);
+                self.next_passages.clone_from(&self.passages);
+                let mut scene = bind_scene!(self, $scene, query, self.state.profile, next_passages);
                 let state = motion::step(
                     self.cfg,
                     self.state,
@@ -456,13 +523,8 @@ macro_rules! controller2d {
                     &mut scene,
                     &mut self.scratch,
                 )?;
-                let mut ignored = self.ignored_surface;
-                if let Some(shape) = ignored {
-                    scene.collect(state.position, self.cfg.margin())?;
-                    if !scene.scratch.hits.iter().any(|hit| hit.shape == shape) {
-                        ignored = None;
-                    }
-                }
+                let ignored = scene.retained_drop_through(state.position, dt)?;
+                self.rotation = scene.rotation;
                 commands
                     .impulses
                     .extend(self.scratch.pushes.iter().map(|push| CharacterImpulse2d {
@@ -472,6 +534,7 @@ macro_rules! controller2d {
                     }));
                 self.state = state;
                 self.ignored_surface = ignored;
+                core::mem::swap(&mut self.passages, &mut self.next_passages);
                 Ok(())
             }
 
@@ -485,23 +548,23 @@ macro_rules! controller2d {
                 if !self.can_walk_stairs(displacement) {
                     return Ok(false);
                 }
-                let scene = bind_scene!(self, $scene, query, self.state.profile);
+                let mut scene = bind_scene!(self, $scene, query, self.state.profile, passages);
                 let Some((position, contact)) =
-                    motion::stairs(self.cfg, self.state.position, displacement, &scene)?
+                    motion::stairs(self.cfg, self.state.position, displacement, &mut scene)?
                 else {
                     return Ok(false);
                 };
                 let mut state = self.state;
                 state.position = position;
-                motion::install_ground(&mut state, contact, &scene);
+                motion::install_ground(self.cfg, &mut state, contact, &scene);
                 self.state = state;
                 Ok(true)
             }
 
             /// Tries a downward support sweep. Does nothing in top-down mode or during a jump.
             pub fn stick_to_floor(&mut self, query: &QueryView2d<'_, $world>) -> Result<bool> {
-                let scene = bind_scene!(self, $scene, query, self.state.profile);
-                motion::stick_to_floor(self.cfg, &mut self.state, &scene)
+                let mut scene = bind_scene!(self, $scene, query, self.state.profile, passages);
+                motion::stick_to_floor(self.cfg, &mut self.state, &mut scene)
             }
 
             /// Tries a registered shape, preserving foot height in platformer mode.
@@ -523,48 +586,92 @@ macro_rules! controller2d {
                         - bottom(shape, self.rotation, self.cfg.up);
                     self.state.position.shifted(self.cfg.up * change)
                 };
-                let mut scene = bind_scene!(self, $scene, query, id);
-                if !motion::clearance(self.cfg, position, &mut scene, &mut self.scratch)? {
+                let mut scene = bind_scene!(self, $scene, query, id, passages);
+                let candidate = Runtime {
+                    position,
+                    profile: id,
+                    ..self.state
+                };
+                let Some(state) =
+                    motion::swap_shape(self.cfg, candidate, &mut scene, &mut self.scratch)?
+                else {
                     return Ok(false);
-                }
-                self.state.profile = id;
-                self.state.position = position;
+                };
+                self.state = state;
                 Ok(true)
             }
 
             fn reset_support(&mut self) {
                 self.state.detach();
+                self.state.departed = None;
                 self.ignored_surface = None;
+                self.passages.clear();
             }
 
             fn write_state(&self, out: &mut impl Write) {
+                out.word(STATE_VERSION);
                 out.signature(self.config_digest);
                 out.signature(self.surface_digest);
                 out.float(self.rotation.cos);
                 out.float(self.rotation.sin);
-                out.wide(self.ignored_surface.unwrap_or(ShapeId::NULL).raw());
+                out.wide(
+                    self.ignored_surface
+                        .map_or(ShapeId::NULL, |ignored| ignored.shape)
+                        .raw(),
+                );
+                out.wide(
+                    self.ignored_surface
+                        .and_then(|ignored| ignored.body)
+                        .unwrap_or(BodyId::NULL)
+                        .raw(),
+                );
                 self.state.write(out, &self.profiles);
+                out.wide(self.passages.len() as u64);
+                for &surface in &self.passages {
+                    surface.write(out);
+                }
             }
 
             fn read_state(&mut self, bytes: &[u8]) -> Result {
                 let mut input = Read(bytes);
-                check(
-                    input.take::<32>()? == self.config_digest
-                        && input.take::<32>()? == self.surface_digest,
-                )?;
+                input.read_header(self.config_digest)?;
+                check(input.take::<32>()? == self.surface_digest)?;
                 let rotation = Rot2 {
                     cos: input.float()?,
                     sin: input.float()?,
                 };
-                check(rotation == align_up(self.cfg.up))?;
-                let ignored = read_shape(input.wide()?);
-                check(ignored == ShapeId::NULL || self.surfaces.get(ignored).is_some())?;
-                let state = Runtime::<Vec2, $point>::read(&mut input, &self.profiles)?;
+                check(rotation_valid(rotation))?;
+                let ignored = DropThrough::read(&mut input)?;
+                let state = Runtime::<Vec2, $point>::read(&mut input, &self.profiles, self.cfg)?;
+                let allowed = |shape| {
+                    state.support.is_none_or(|contact| contact.shape != shape)
+                        && state.departed.is_none_or(|surface| surface.shape != shape)
+                        && self.surfaces.get(shape).is_some()
+                };
+                check(ignored.is_none_or(|ignored| allowed(ignored.shape)))?;
+                let count =
+                    usize::try_from(input.wide()?).map_err(|_| PhysicsError::InvalidParameter)?;
+                check(count <= self.surfaces.entries.len() && count <= input.0.len() / 16)?;
+                self.next_passages.clear();
+                for _ in 0..count {
+                    let surface =
+                        Surface::read_optional(&mut input)?.ok_or(PhysicsError::InvalidHandle)?;
+                    check(
+                        allowed(surface.shape)
+                            && ignored.is_none_or(|ignored| ignored.shape != surface.shape)
+                            && self
+                                .next_passages
+                                .last()
+                                .is_none_or(|last| last.shape < surface.shape),
+                    )?;
+                    self.next_passages.push(surface);
+                }
                 finite((state.velocity + state.carry()).is_finite())?;
                 check(input.0.is_empty())?;
                 self.state = state;
                 self.rotation = rotation;
-                self.ignored_surface = (ignored != ShapeId::NULL).then_some(ignored);
+                self.ignored_surface = ignored;
+                core::mem::swap(&mut self.passages, &mut self.next_passages);
                 Ok(())
             }
         }
@@ -602,37 +709,94 @@ macro_rules! controller2d {
             query: &'a QueryView2d<'a, $world>,
             shape: &'a Shape2d,
             rotation: Rot2,
+            start_rotation: Rot2,
             filter: QueryFilter2d,
             excluded: Option<BodyId>,
             scratch: &'a mut QueryScratch2d<$point>,
             surfaces: &'a OneWaySurfaces2d,
-            ignored: Option<ShapeId>,
+            ignored: Option<DropThrough>,
+            passages: &'a mut Vec<Surface>,
+            margin: f32,
             radius: f32,
         }
 
         impl $scene<'_> {
-            fn collect(&mut self, position: $point, margin: f32) -> Result {
-                self.query.collide_shape_with_collector(
+            fn collect_raw(&mut self, position: $point, rotation: Rot2, margin: f32) -> Result {
+                self.query.collide_shape(
                     self.shape,
                     $transform {
                         p: position,
-                        q: self.rotation,
+                        q: rotation,
                     },
                     margin,
                     self.filter,
-                    &mut self.scratch.edges,
-                    self.radius,
                     &mut self.scratch.hits,
                 )
+            }
+
+            fn published_pose(
+                &self,
+                position: $point,
+                body: BodyId,
+                dt: Option<f32>,
+            ) -> Result<($point, Rot2)> {
+                if let Some(dt) = dt
+                    && let Some(motion) = self.step_motion(body, dt)?
+                {
+                    Ok((
+                        motion.rewind(position, 1.),
+                        motion.rotation.inverse().compose(self.rotation),
+                    ))
+                } else {
+                    Ok((position, self.rotation))
+                }
+            }
+
+            fn retained_drop_through(
+                &mut self,
+                position: $point,
+                dt: f32,
+            ) -> Result<Option<DropThrough>> {
+                let Some(mut ignored) = self.ignored else {
+                    return Ok(None);
+                };
+                let (p, q) = if let Some(body) = ignored.body {
+                    self.published_pose(position, body, Some(dt))?
+                } else {
+                    (position, self.rotation)
+                };
+                self.collect_raw(p, q, self.margin)?;
+                let found = self.scratch.hits.iter().find(|hit| {
+                    hit.shape == ignored.shape && ignored.body.is_none_or(|body| body == hit.body)
+                });
+                Ok(found.map(|hit| {
+                    ignored.body = Some(hit.body);
+                    ignored
+                }))
+            }
+
+            fn foot(&self, position: $point, rotation: Rot2, witness: $point, normal: Vec2) -> f32 {
+                position.difference(witness).dot(normal) + bottom(self.shape, rotation, normal)
+            }
+
+            fn ignored(&self, shape: ShapeId) -> bool {
+                self.ignored.is_some_and(|ignored| ignored.shape == shape)
             }
 
             fn solid(
                 &self,
                 position: $point,
+                rotation: Rot2,
                 hit: &WorldShapeCastHit2d<$point>,
                 sweep: Option<Vec2>,
             ) -> bool {
-                if self.excluded == Some(hit.body) || self.ignored == Some(hit.shape) {
+                if self.excluded == Some(hit.body)
+                    || self.ignored(hit.shape)
+                    || self
+                        .passages
+                        .binary_search_by_key(&hit.shape, |surface| surface.shape)
+                        .is_ok()
+                {
                     return false;
                 }
                 let Some(rule) = self.surfaces.get(hit.shape) else {
@@ -647,49 +811,220 @@ macro_rules! controller2d {
                 {
                     return false;
                 }
-                let foot = position.difference(hit.witness_target).dot(normal)
-                    + bottom(self.shape, self.rotation, normal);
+                let foot = self.foot(position, rotation, hit.witness_target, normal);
                 foot >= -rule.tolerance
             }
         }
 
         impl Scene<Vec2, $point> for $scene<'_> {
-            fn contacts(
+            type Rotation = Rot2;
+
+            fn rotation(&self) -> Rot2 {
+                self.rotation
+            }
+
+            fn foot_offset(&self, up: Vec2) -> f32 {
+                bottom(self.shape, self.rotation, up)
+            }
+
+            fn contacts_at(
                 &mut self,
                 position: $point,
+                rotation: Rot2,
                 margin: f32,
                 out: &mut Vec<Hit<Vec2, $point>>,
             ) -> Result {
-                self.collect(position, margin)?;
+                self.query.collide_shape_with_collector(
+                    self.shape,
+                    $transform {
+                        p: position,
+                        q: rotation,
+                    },
+                    margin,
+                    self.filter,
+                    &mut self.scratch.edges,
+                    self.radius,
+                    &mut self.scratch.hits,
+                )?;
                 out.clear();
                 out.extend(
                     self.scratch
                         .hits
                         .iter()
                         .copied()
-                        .filter(|hit| self.solid(position, hit, None))
+                        .filter(|hit| self.solid(position, rotation, hit, None))
                         .map(lift),
                 );
                 Ok(())
             }
 
             fn cast(
-                &self,
+                &mut self,
                 position: $point,
+                rotation: Rot2,
                 delta: Vec2,
+                _support: Option<CharacterContact<Vec2, $point>>,
                 mut accept: impl FnMut(Hit<Vec2, $point>) -> bool,
             ) -> Result<Option<Hit<Vec2, $point>>> {
                 let hit = self.query.cast_shape_with_collector(
                     self.shape,
                     $transform {
                         p: position,
-                        q: self.rotation,
+                        q: rotation,
                     },
                     delta,
                     self.filter,
-                    |hit| self.solid(position, hit, Some(delta)) && accept(lift(*hit)),
+                    |hit| self.solid(position, rotation, hit, Some(delta)) && accept(lift(*hit)),
                 )?;
                 Ok(hit.map(lift))
+            }
+
+            fn step_motion(
+                &self,
+                body: BodyId,
+                dt: f32,
+            ) -> Result<Option<StepMotion<Vec2, $point, Rot2>>> {
+                if self.query.is_body_enabled(body) != Some(true)
+                    || self.query.body_type(body) == Some(BodyType::Static)
+                {
+                    return Ok(None);
+                }
+                let start = self
+                    .query
+                    .body_transform(body)
+                    .ok_or(PhysicsError::InvalidHandle)?;
+                let end = self.query.predicted_step_pose(body, dt)?;
+                Ok(Some(StepMotion::new(start.p, end.p, start.q, end.q)))
+            }
+
+            fn follow_rotation(
+                &mut self,
+                cfg: Tuning<Vec2>,
+                position: $point,
+                body: BodyId,
+                rotation: Rot2,
+            ) -> Result {
+                let angle = atan2(rotation.sin, rotation.cos);
+                if angle != 0. {
+                    let hit = self.query.cast_shape_nonlinear_with_collector(
+                        self.shape,
+                        $transform {
+                            p: position,
+                            q: self.rotation,
+                        },
+                        Vec2::ZERO,
+                        angle,
+                        self.filter,
+                        |hit| {
+                            self.solid(position, self.rotation, hit, None)
+                                && !(hit.body == body
+                                    && hit.surface_normal.dot(cfg.up) >= cfg.slope_cos)
+                                && !matches!(
+                                    hit.status,
+                                    ShapeCastStatus2d::Separating | ShapeCastStatus2d::ZeroMotion
+                                )
+                        },
+                    )?;
+                    let applied =
+                        hit.map_or(rotation, |hit| Rot2::from_radians(angle * hit.fraction));
+                    self.rotation = applied.compose(self.rotation);
+                }
+                Ok(())
+            }
+
+            fn predicted_velocity(
+                &self,
+                body: BodyId,
+                point: $point,
+                dt: f32,
+            ) -> Result<Option<Vec2>> {
+                if self.query.is_body_enabled(body) != Some(true) {
+                    return Ok(None);
+                }
+                self.query
+                    .try_predicted_velocity_at_point(body, point, dt)
+                    .map(Some)
+            }
+
+            fn track_passages(
+                &mut self,
+                position: $point,
+                travel: Option<($point, f32)>,
+            ) -> Result {
+                if self.surfaces.entries.is_empty() {
+                    return Ok(());
+                }
+                self.collect_raw(position, self.rotation, self.margin)?;
+                if travel.is_none() {
+                    self.scratch.candidates.clear();
+                    self.scratch
+                        .candidates
+                        .extend(self.passages.iter().copied());
+                    if let Some(ignored) = &mut self.ignored
+                        && ignored.body.is_none()
+                    {
+                        ignored.body = self
+                            .scratch
+                            .hits
+                            .iter()
+                            .find(|hit| hit.shape == ignored.shape)
+                            .map(|hit| hit.body);
+                    }
+                }
+                let ignored = self.ignored.map(|ignored| ignored.shape);
+                self.scratch
+                    .candidates
+                    .extend(self.scratch.hits.iter().filter_map(|hit| {
+                        (self.excluded != Some(hit.body)
+                            && ignored != Some(hit.shape)
+                            && self.surfaces.get(hit.shape).is_some())
+                        .then_some(Surface {
+                            shape: hit.shape,
+                            body: hit.body,
+                        })
+                    }));
+                self.scratch.candidates.sort_unstable();
+                self.scratch.candidates.dedup();
+                for i in 0..self.scratch.candidates.len() {
+                    let surface = self.scratch.candidates[i];
+                    let Some(rule) = self.surfaces.get(surface.shape) else {
+                        continue;
+                    };
+                    let Some(body) = self.query.body_transform(surface.body) else {
+                        continue;
+                    };
+                    let (p, q) =
+                        self.published_pose(position, surface.body, travel.map(|(_, dt)| dt))?;
+                    self.collect_raw(p, q, 0.)?;
+                    let normal = body.q.rotate(rule.normal);
+                    let mut overlapping = false;
+                    let mut blocking_side = false;
+                    for hit in self
+                        .scratch
+                        .hits
+                        .iter()
+                        .filter(|hit| hit.shape == surface.shape && hit.body == surface.body)
+                    {
+                        overlapping = true;
+                        let foot = self.foot(p, q, hit.witness_target, normal);
+                        let before = travel.map_or(foot, |(start, _)| {
+                            self.foot(start, self.start_rotation, hit.witness_target, normal)
+                        });
+                        blocking_side |= hit.surface_normal.dot(normal) > 0.5
+                            && before >= -rule.tolerance
+                            && !(before < 0. && foot > before);
+                    }
+                    match self.passages.binary_search(&surface) {
+                        Ok(index) if !overlapping => {
+                            self.passages.remove(index);
+                        }
+                        Err(index) if overlapping && !blocking_side => {
+                            self.passages.insert(index, surface)
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(())
             }
 
             fn velocity(&self, body: BodyId, point: $point) -> Option<Vec2> {

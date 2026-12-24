@@ -14,6 +14,8 @@ use baryx_character::{
     OneWaySurfaces2d, UpdateSettings,
 };
 
+mod regressions;
+
 const DT: f32 = 1. / 60.;
 const G: Vec2 = Vec2::new(0., -9.81);
 
@@ -233,16 +235,18 @@ fn exact_moving_platform_point_velocity_includes_angular_arm() {
     world.sync_queries();
     let arm = player.ground_position() - center;
     let expected = linear + Vec2::new(-arm.y, arm.x) * angular;
-    player.update_ground_velocity(&world.query_view().unwrap());
+    let query = world.query_view().unwrap();
+    player.update_ground_velocity(&query);
     assert_eq!(player.ground_velocity(), expected);
+    let pose = query.predicted_step_pose(platform, DT).unwrap();
     walk(&mut player, &world, DT, Vec2::ZERO, &mut commands);
     assert!(
-        (player.position() - start - expected * DT).length() < 1e-6,
+        (player.position() - (pose.p + pose.q.rotate(start - center))).length() < 1e-6,
         "{:?}",
         player.position()
     );
     assert_eq!(player.ground_body(), Some(platform));
-    assert_eq!(player.rotation(), Rot2::IDENTITY);
+    assert!((player.rotation().rotate(Vec2::X) - pose.q.rotate(Vec2::X)).length() < 1e-6);
 }
 
 #[test]
@@ -273,7 +277,8 @@ fn top_down_slides_along_a_wall_and_stops_at_a_crease() {
         player.update(DT, Vec2::ZERO, &view, &mut commands).unwrap();
     }
     assert!(
-        (player.position().x - 0.73).abs() < 0.002 && (player.position().y - 1.73).abs() < 0.002,
+        (player.position().x - 0.73).abs() < 0.002
+            && (player.position().y - (1.6 + 8. * DT)).abs() < 0.002,
         "{:?}",
         player.position()
     );

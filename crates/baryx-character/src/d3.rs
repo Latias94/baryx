@@ -1,14 +1,14 @@
 //! 3D character controllers over a published Baryx query epoch.
 
 use crate::{
-    motion::{self, Hit, Scene, Scratch},
+    motion::{self, Hit, Rotation, Scene, Scratch, StepMotion},
     state::*,
 };
 use alloc::{vec, vec::Vec};
 use baryx_3d::{
-    BodyId, BodyPose3d, BodyWrite3d, Capsule3d, CommandBuffer3d, ContactCollector3d, PhysicsError,
-    Quat, QueryFilter3d, QueryView3d, Shape3d, ShapeId, Transform3, Vec3, WorldExtension,
-    WorldPos3, WorldShapeCastHit3d,
+    BodyId, BodyPose3d, BodyType, BodyWrite3d, Capsule3d, CommandBuffer3d, ContactCollector3d,
+    PhysicsError, Quat, QueryFilter3d, QueryView3d, Shape3d, ShapeCastScratch3d, ShapeId,
+    Transform3, Vec3, WorldExtension, WorldPos3, WorldShapeCastHit3d,
 };
 use baryx_foundation::{hash::CanonicalHasher, math::atan2};
 
@@ -110,7 +110,11 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
     /// Refreshes the cached support velocity using the platform's linear and angular velocity.
     pub fn update_ground_velocity(&mut self, query: &QueryView3d<'_, P>) {
         motion::refresh_velocity(&mut self.state, |body, point| {
-            query.velocity_at_point(body, point)
+            if query.is_body_enabled(body) == Some(true) {
+                query.velocity_at_point(body, point)
+            } else {
+                None
+            }
         });
     }
 
@@ -165,7 +169,7 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
             &mut scene,
             &mut self.scratch,
         )?;
-        let rotation = scene.follow_yaw(self.cfg, state, dt)?;
+        let rotation = scene.rotation;
         for push in &self.scratch.pushes {
             commands.push(push.body, BodyWrite3d::Impulse(push.impulse));
         }
@@ -183,7 +187,7 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
         if !self.can_walk_stairs(displacement) {
             return Ok(false);
         }
-        let scene = self.query_scratch.bind(
+        let mut scene = self.query_scratch.bind(
             query,
             &self.profiles[self.state.profile.0 as usize].shape,
             self.rotation,
@@ -191,25 +195,25 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
             self.proxy,
         );
         let Some((position, contact)) =
-            motion::stairs(self.cfg, self.state.position, displacement, &scene)?
+            motion::stairs(self.cfg, self.state.position, displacement, &mut scene)?
         else {
             return Ok(false);
         };
         self.state.position = position;
-        motion::install_ground(&mut self.state, contact, &scene);
+        motion::install_ground(self.cfg, &mut self.state, contact, &scene);
         Ok(true)
     }
 
-    /// Tries a downward support sweep without modifying velocity or canceling an active jump.
+    /// Tries a downward support sweep, preserving world-space velocity and active jumps.
     pub fn stick_to_floor(&mut self, query: &QueryView3d<'_, P>) -> Result<bool> {
-        let scene = self.query_scratch.bind(
+        let mut scene = self.query_scratch.bind(
             query,
             &self.profiles[self.state.profile.0 as usize].shape,
             self.rotation,
             self.filter,
             self.proxy,
         );
-        motion::stick_to_floor(self.cfg, &mut self.state, &scene)
+        motion::stick_to_floor(self.cfg, &mut self.state, &mut scene)
     }
 
     /// Tries a registered shape at the same foot height. A blocked swap changes no state.
@@ -219,36 +223,34 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
             .get(id.0 as usize)
             .ok_or(PhysicsError::InvalidHandle)?
             .shape;
-        let aligned = align_up(self.cfg.up).inv_mul(self.rotation).normalize();
-        let bottom = |shape: &Shape3d| {
-            shape
-                .compute_aabb(Transform3 {
-                    p: Vec3::ZERO,
-                    q: aligned,
-                })
-                .min
-                .y
-        };
+        let foot = |shape: &Shape3d| bottom(shape, self.rotation, self.cfg.up);
         let position = self
             .state
             .position
-            .shifted(self.cfg.up * (bottom(self.shape()) - bottom(shape)));
+            .shifted(self.cfg.up * (foot(self.shape()) - foot(shape)));
         let mut scene =
             self.query_scratch
                 .bind(query, shape, self.rotation, self.filter, self.proxy);
-        if !motion::clearance(self.cfg, position, &mut scene, &mut self.scratch)? {
+        let candidate = Runtime {
+            position,
+            profile: id,
+            ..self.state
+        };
+        let Some(state) = motion::swap_shape(self.cfg, candidate, &mut scene, &mut self.scratch)?
+        else {
             return Ok(false);
-        }
-        self.state.profile = id;
-        self.state.position = position;
+        };
+        self.state = state;
         Ok(true)
     }
 
     fn reset_support(&mut self) {
         self.state.detach();
+        self.state.departed = None;
     }
 
     fn write_state(&self, out: &mut impl Write) {
+        out.word(STATE_VERSION);
         out.signature(self.config_digest);
         let rotation = self.rotation.canonical_hemisphere();
         for value in [rotation.x, rotation.y, rotation.z, rotation.w] {
@@ -259,7 +261,7 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
 
     fn read_state(&mut self, bytes: &[u8]) -> Result {
         let mut input = Read(bytes);
-        check(input.take::<32>()? == self.config_digest)?;
+        input.read_header(self.config_digest)?;
         let rotation = Quat::from_xyzw(
             input.float()?,
             input.float()?,
@@ -270,7 +272,7 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
             (rotation.dot(rotation) - 1.).abs() <= 1e-4
                 && rotation.rotate(Vec3::Y).dot(self.cfg.up) >= 0.9999,
         )?;
-        let state = Runtime::<Vec3, P>::read(&mut input, &self.profiles)?;
+        let state = Runtime::<Vec3, P>::read(&mut input, &self.profiles, self.cfg)?;
         check(input.0.is_empty())?;
         finite((state.velocity + state.carry()).is_finite())?;
         self.state = state;
@@ -299,6 +301,16 @@ fn align_up(up: Vec3) -> Quat {
     } else {
         Quat::IDENTITY
     }
+}
+
+fn bottom(shape: &Shape3d, rotation: Quat, up: Vec3) -> f32 {
+    shape
+        .compute_aabb(Transform3 {
+            p: Vec3::ZERO,
+            q: align_up(up).inv_mul(rotation).normalize(),
+        })
+        .min
+        .y
 }
 
 fn profile(shape: Shape3d) -> Result<Profile<Shape3d>> {
@@ -363,6 +375,7 @@ fn profile(shape: Shape3d) -> Result<Profile<Shape3d>> {
 
 struct QueryScratch3d<P> {
     collector: ContactCollector3d,
+    casts: ShapeCastScratch3d,
     hits: Vec<WorldShapeCastHit3d<P>>,
 }
 
@@ -370,6 +383,7 @@ impl<P> Default for QueryScratch3d<P> {
     fn default() -> Self {
         Self {
             collector: ContactCollector3d::default(),
+            casts: ShapeCastScratch3d::default(),
             hits: Vec::new(),
         }
     }
@@ -406,51 +420,36 @@ struct Scene3d<'a, P: WorldPos3> {
     scratch: &'a mut QueryScratch3d<P>,
 }
 
-impl<P: WorldPos3> Scene3d<'_, P> {
-    fn follow_yaw(&self, cfg: Tuning<Vec3>, state: Runtime<Vec3, P>, dt: f32) -> Result<Quat> {
-        let Some(contact) = state
-            .support
-            .filter(|_| state.ground == GroundState::OnGround)
-        else {
-            return Ok(self.rotation);
-        };
-        let Some((_, angular)) = self.query.body_velocity(contact.body) else {
-            return Ok(self.rotation);
-        };
-        let angle = angular.dot(cfg.up) * dt;
-        finite((angle * angle).is_finite())?;
-        if angle == 0. {
-            return Ok(self.rotation);
+impl Rotation<Vec3> for Quat {
+    const IDENTITY: Self = Self::IDENTITY;
+
+    fn compose(self, rhs: Self) -> Self {
+        (self * rhs).normalize().canonical_hemisphere()
+    }
+
+    fn inverse(self) -> Self {
+        self.conjugate()
+    }
+
+    fn apply(self, vector: Vec3) -> Vec3 {
+        self.rotate(vector)
+    }
+
+    fn interpolate(self, fraction: f32) -> Self {
+        let axis = Vec3::new(self.x, self.y, self.z);
+        let sine = axis.length();
+        if sine > 0. {
+            Self::from_axis_angle(axis * (1. / sine), 2. * atan2(sine, self.w) * fraction)
+        } else {
+            Self::IDENTITY
         }
-        let hit = self.query.cast_shape_nonlinear_with_collector(
-            self.shape,
-            BodyPose3d::new(state.position, self.rotation),
-            Vec3::ZERO,
-            cfg.up * angle,
-            self.filter,
-            |hit| {
-                self.excluded != Some(hit.body)
-                    && !(hit.body == contact.body
-                        && hit.surface_normal.dot(cfg.up) >= cfg.slope_cos)
-                    && !matches!(
-                        hit.status,
-                        baryx_3d::ShapeCastStatus::Separating
-                            | baryx_3d::ShapeCastStatus::ZeroMotion
-                    )
-            },
-        )?;
-        let fraction = hit.map_or(1., |hit| hit.fraction);
-        Ok(
-            (Quat::from_axis_angle(cfg.up, angle * fraction) * self.rotation)
-                .normalize()
-                .canonical_hemisphere(),
-        )
     }
 }
 
 fn lift<P: Copy>(hit: WorldShapeCastHit3d<P>) -> Hit<Vec3, P> {
     Hit {
         fraction: hit.fraction,
+        status: hit.status.into(),
         contact: CharacterContact {
             body: hit.body,
             shape: hit.shape,
@@ -466,10 +465,26 @@ fn lift<P: Copy>(hit: WorldShapeCastHit3d<P>) -> Hit<Vec3, P> {
 }
 
 impl<P: WorldPos3> Scene<Vec3, P> for Scene3d<'_, P> {
-    fn contacts(&mut self, position: P, margin: f32, out: &mut Vec<Hit<Vec3, P>>) -> Result {
+    type Rotation = Quat;
+
+    fn rotation(&self) -> Quat {
+        self.rotation
+    }
+
+    fn foot_offset(&self, up: Vec3) -> f32 {
+        bottom(self.shape, self.rotation, up)
+    }
+
+    fn contacts_at(
+        &mut self,
+        position: P,
+        rotation: Quat,
+        margin: f32,
+        out: &mut Vec<Hit<Vec3, P>>,
+    ) -> Result {
         self.query.collide_shape_with_collector(
             self.shape,
-            BodyPose3d::new(position, self.rotation),
+            BodyPose3d::new(position, rotation),
             margin,
             self.filter,
             &mut self.scratch.collector,
@@ -488,19 +503,86 @@ impl<P: WorldPos3> Scene<Vec3, P> for Scene3d<'_, P> {
     }
 
     fn cast(
-        &self,
+        &mut self,
         position: P,
+        rotation: Quat,
         delta: Vec3,
+        support: Option<CharacterContact<Vec3, P>>,
         mut accept: impl FnMut(Hit<Vec3, P>) -> bool,
     ) -> Result<Option<Hit<Vec3, P>>> {
-        let hit = self.query.cast_shape_with_collector(
+        let query = self.query;
+        let hit = query.cast_shape_with_scratch(
             self.shape,
-            BodyPose3d::new(position, self.rotation),
+            BodyPose3d::new(position, rotation),
             delta,
             self.filter,
-            |hit| self.excluded != Some(hit.body) && accept(lift(*hit)),
+            &mut self.scratch.casts,
+            |hit| {
+                let hit = lift(*hit);
+                self.excluded != Some(hit.contact.body)
+                    && !support.is_some_and(|support| grazes_support(query, hit, support, delta))
+                    && accept(hit)
+            },
         )?;
         Ok(hit.map(lift))
+    }
+
+    fn step_motion(&self, body: BodyId, dt: f32) -> Result<Option<StepMotion<Vec3, P, Quat>>> {
+        if self.query.is_body_enabled(body) != Some(true)
+            || self.query.body_type(body) == Some(BodyType::Static)
+        {
+            return Ok(None);
+        }
+        let start = self
+            .query
+            .body_transform(body)
+            .ok_or(PhysicsError::InvalidHandle)?;
+        let end = self.query.predicted_step_pose(body, dt)?;
+        Ok(Some(StepMotion::new(start.p, end.p, start.q, end.q)))
+    }
+
+    fn follow_rotation(
+        &mut self,
+        cfg: Tuning<Vec3>,
+        position: P,
+        body: BodyId,
+        rotation: Quat,
+    ) -> Result {
+        let angle = rotation.twist_angle(cfg.up);
+        if angle != 0. {
+            let hit = self.query.cast_shape_nonlinear_with_scratch(
+                self.shape,
+                BodyPose3d::new(position, self.rotation),
+                Vec3::ZERO,
+                cfg.up * angle,
+                self.filter,
+                &mut self.scratch.casts,
+                |hit| {
+                    self.excluded != Some(hit.body)
+                        && !(hit.body == body && hit.surface_normal.dot(cfg.up) >= cfg.slope_cos)
+                        && !matches!(
+                            hit.status,
+                            baryx_3d::ShapeCastStatus::Separating
+                                | baryx_3d::ShapeCastStatus::ZeroMotion
+                        )
+                },
+            )?;
+            let fraction = hit.map_or(1., |hit| hit.fraction);
+            self.rotation = Quat::from_axis_angle(cfg.up, angle * fraction).compose(self.rotation);
+        }
+        Ok(())
+    }
+
+    fn predicted_velocity(&self, body: BodyId, point: P, dt: f32) -> Result<Option<Vec3>> {
+        if self.query.is_body_enabled(body) != Some(true) {
+            return Ok(None);
+        }
+        if self.query.body_type(body) == Some(BodyType::Static) {
+            return Ok(Some(Vec3::ZERO));
+        }
+        self.query
+            .try_predicted_velocity_at_point(body, point, dt)
+            .map(Some)
     }
 
     fn velocity(&self, body: BodyId, point: P) -> Option<Vec3> {
@@ -517,28 +599,36 @@ impl<P: WorldPos3> Scene<Vec3, P> for Scene3d<'_, P> {
         support: CharacterContact<Vec3, P>,
         displacement: Vec3,
     ) -> bool {
-        let contact = hit.contact;
-        let normal = support.surface_normal;
-        contact.material == support.material
-            && normal.dot(contact.surface_normal) >= 0.99999
-            && normal.dot(support.normal) >= 0.99999
-            && (0.999..0.99999).contains(&normal.dot(contact.normal))
-            && contact
-                .position
-                .difference(support.position)
-                .dot(normal)
-                .abs()
-                <= 1e-4
-            && displacement.dot(normal) >= -1e-5 * displacement.length()
-            && (contact.body == support.body
-                || support.velocity == Vec3::ZERO
-                    && self.velocity(contact.body, contact.position) == Some(Vec3::ZERO))
-            && self.query.shape(contact.shape).is_some_and(|target| {
-                target.shape.is_concave()
-                    && self
-                        .query
-                        .shape(support.shape)
-                        .is_some_and(|floor| floor.filter.memberships == target.filter.memberships)
-            })
+        grazes_support(self.query, hit, support, displacement)
     }
+}
+
+fn grazes_support<P: WorldPos3>(
+    query: &QueryView3d<'_, P>,
+    hit: Hit<Vec3, P>,
+    support: CharacterContact<Vec3, P>,
+    displacement: Vec3,
+) -> bool {
+    let contact = hit.contact;
+    let normal = support.surface_normal;
+    contact.material == support.material
+        && normal.dot(contact.surface_normal) >= 0.99999
+        && normal.dot(support.normal) >= 0.99999
+        && (0.999..0.99999).contains(&normal.dot(contact.normal))
+        && contact
+            .position
+            .difference(support.position)
+            .dot(normal)
+            .abs()
+            <= 1e-4
+        && displacement.dot(normal) >= -1e-5 * displacement.length()
+        && (contact.body == support.body
+            || support.velocity == Vec3::ZERO
+                && query.velocity_at_point(contact.body, contact.position) == Some(Vec3::ZERO))
+        && query.shape(contact.shape).is_some_and(|target| {
+            target.shape.is_concave()
+                && query
+                    .shape(support.shape)
+                    .is_some_and(|floor| floor.filter.memberships == target.filter.memberships)
+        })
 }

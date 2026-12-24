@@ -8,6 +8,7 @@ use baryx_foundation::{
 use core::ops::{Add, Mul, Neg, Sub};
 
 pub(crate) type Result<T = ()> = core::result::Result<T, PhysicsError>;
+pub(crate) const STATE_VERSION: u32 = 1;
 
 pub(crate) fn check(valid: bool) -> Result {
     valid.then_some(()).ok_or(PhysicsError::InvalidParameter)
@@ -15,6 +16,14 @@ pub(crate) fn check(valid: bool) -> Result {
 
 pub(crate) fn finite(valid: bool) -> Result {
     valid.then_some(()).ok_or(PhysicsError::NonFinite)
+}
+
+pub(crate) fn live_body(id: BodyId) -> bool {
+    !id.is_null() && id.generation & 1 == 1
+}
+
+pub(crate) fn live_shape(id: ShapeId) -> bool {
+    !id.is_null() && id.generation & 1 == 1
 }
 
 /// Optional assists for an extended update. Both are on by default.
@@ -73,6 +82,49 @@ pub struct CharacterContact<V, P = V> {
     pub separation: f32,
 }
 
+impl<V, P> CharacterContact<V, P> {
+    pub(crate) fn surface(&self) -> Surface {
+        Surface {
+            shape: self.shape,
+            body: self.body,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Surface {
+    pub(crate) shape: ShapeId,
+    pub(crate) body: BodyId,
+}
+
+impl Surface {
+    pub(crate) fn write(self, out: &mut impl Write) {
+        out.wide(self.body.raw());
+        out.wide(self.shape.raw());
+    }
+
+    pub(crate) fn write_optional(surface: Option<Self>, out: &mut impl Write) {
+        if let Some(surface) = surface {
+            surface.write(out);
+        } else {
+            out.wide(BodyId::NULL.raw());
+            out.wide(ShapeId::NULL.raw());
+        }
+    }
+
+    pub(crate) fn read_optional(input: &mut Read<'_>) -> Result<Option<Self>> {
+        let body = read_body(input.wide()?);
+        let shape = read_shape(input.wide()?);
+        if body.raw() == 0 && shape.raw() == 0 {
+            return Ok(None);
+        }
+        if !live_body(body) || !live_shape(shape) {
+            return Err(PhysicsError::InvalidHandle);
+        }
+        Ok(Some(Self { body, shape }))
+    }
+}
+
 /// Index into a character's immutable shape palette.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CharacterShapeId(pub(crate) u32);
@@ -129,6 +181,12 @@ impl Write for CanonicalHasher {
 pub(crate) struct Read<'a>(pub(crate) &'a [u8]);
 
 impl Read<'_> {
+    pub(crate) fn read_header(&mut self, signature: [u8; 32]) -> Result {
+        check(self.word()? == STATE_VERSION)?;
+        check(self.take::<32>()? == signature)?;
+        Ok(())
+    }
+
     pub(crate) fn take<const N: usize>(&mut self) -> Result<[u8; N]> {
         let (head, tail) = self
             .0
@@ -304,6 +362,7 @@ pub(crate) struct Runtime<V, P> {
     pub(crate) ground: GroundState,
     pub(crate) support: Option<CharacterContact<V, P>>,
     pub(crate) profile: CharacterShapeId,
+    pub(crate) departed: Option<Surface>,
 }
 
 impl<V: Vector, P: Position<V>> Runtime<V, P> {
@@ -314,6 +373,7 @@ impl<V: Vector, P: Position<V>> Runtime<V, P> {
             ground: GroundState::InAir,
             support: None,
             profile: CharacterShapeId(0),
+            departed: None,
         }
     }
 
@@ -359,9 +419,14 @@ impl<V: Vector, P: Position<V>> Runtime<V, P> {
             contact.velocity.write(out);
             out.float(contact.separation);
         }
+        Surface::write_optional(self.departed, out);
     }
 
-    pub(crate) fn read<S>(input: &mut Read<'_>, profiles: &[Profile<S>]) -> Result<Self> {
+    pub(crate) fn read<S>(
+        input: &mut Read<'_>,
+        profiles: &[Profile<S>],
+        cfg: Tuning<V>,
+    ) -> Result<Self> {
         let position = P::read(input)?;
         let velocity = V::read(input)?;
         let ground = match input.word()? {
@@ -381,8 +446,10 @@ impl<V: Vector, P: Position<V>> Runtime<V, P> {
         let support = if matches!(ground, GroundState::OnGround | GroundState::OnSteepGround) {
             let body = read_body(input.wide()?);
             let shape = read_shape(input.wide()?);
-            check(body != BodyId::NULL && shape != ShapeId::NULL)?;
-            Some(CharacterContact {
+            if !live_body(body) || !live_shape(shape) {
+                return Err(PhysicsError::InvalidHandle);
+            }
+            let contact = CharacterContact {
                 body,
                 shape,
                 subshape: input.word()?,
@@ -392,16 +459,29 @@ impl<V: Vector, P: Position<V>> Runtime<V, P> {
                 surface_normal: V::read(input)?,
                 velocity: V::read(input)?,
                 separation: input.float()?,
-            })
+            };
+            check(
+                [contact.normal, contact.surface_normal]
+                    .into_iter()
+                    .all(|normal| {
+                        (normal.dot(normal) - 1.).abs() <= 1e-4 && normal.dot(cfg.up) > 1e-3
+                    })
+                    && cfg.steep(contact.surface_normal) == (ground == GroundState::OnSteepGround)
+                    && cfg.in_support_band(contact.separation),
+            )?;
+            Some(contact)
         } else {
             None
         };
+        let departed = Surface::read_optional(input)?;
+        check(departed.is_none() || support.is_none())?;
         Ok(Self {
             position,
             velocity,
             ground,
             support,
             profile,
+            departed,
         })
     }
 }
@@ -493,12 +573,17 @@ impl<V: Vector> Tuning<V> {
     pub(crate) fn band(self) -> f32 {
         self.padding + self.tolerance
     }
+
+    pub(crate) fn in_support_band(self, separation: f32) -> bool {
+        separation.abs() <= self.band()
+    }
     pub(crate) fn margin(self) -> f32 {
         self.band() + self.predictive
     }
 
     pub(crate) fn steep(self, normal: V) -> bool {
-        self.up != V::ZERO && normal.dot(self.up) < self.slope_cos
+        let alignment = normal.dot(self.up);
+        self.up != V::ZERO && (alignment <= 1e-3 || alignment < self.slope_cos)
     }
 
     pub(crate) fn write(self, out: &mut impl Write) {

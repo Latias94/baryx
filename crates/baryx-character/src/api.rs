@@ -91,8 +91,11 @@ macro_rules! character_settings {
             fn tuning(&self) -> Result<Tuning<$vec>> {
                 finite(self.mass.is_finite())?;
                 check(self.mass > 0. && self.filter.body_types & !7 == 0)?;
-                if self.enable_inner_body == Some(BodyId::NULL)
-                    || self.filter.exclude_body == Some(BodyId::NULL)
+                if self.enable_inner_body.is_some_and(|body| !live_body(body))
+                    || self
+                        .filter
+                        .exclude_body
+                        .is_some_and(|body| !live_body(body))
                 {
                     return Err(PhysicsError::InvalidHandle);
                 }
