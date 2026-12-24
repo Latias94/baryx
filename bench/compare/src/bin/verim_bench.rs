@@ -320,9 +320,9 @@ impl SimdDispatch for &Transcendentals {
             },
         );
         binary_wide(s, "atan2", &label, &self.y, &self.x, verim::atan2_simd);
+        unary_wide(s, "exp", &label, &self.exponent, verim::exp_simd);
+        unary_wide(s, "ln", &label, &self.base, verim::ln_simd);
         let lane_map = format!("{label}, scalar lanes");
-        unary_wide(s, "exp", &lane_map, &self.exponent, verim::exp_simd);
-        unary_wide(s, "ln", &lane_map, &self.base, verim::ln_simd);
         // Verim has no powf_simd entry point. Preserve its binary64 intermediates by mapping
         // powf per lane, with the same SIMD loads/stores as the other batched operations.
         binary_wide(
