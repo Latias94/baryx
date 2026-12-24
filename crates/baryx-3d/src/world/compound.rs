@@ -17,6 +17,23 @@ struct Binding {
 #[derive(Clone, Default)]
 pub(super) struct Bindings(Vec<Binding>);
 impl Bindings {
+    pub(super) fn hash(&self, h: &mut CanonicalHasher) {
+        h.push_u64(self.0.len() as u64);
+        for binding in &self.0 {
+            h.push_u64(binding.handle.body.raw());
+            h.push_u32(binding.handle.ordinal);
+            h.push_u64(binding.ids.epoch());
+            h.push_u64(binding.ids.high_water_mark() as u64);
+            for &generation in binding.ids.generations() {
+                h.push_u32(generation);
+            }
+            h.push_u64(binding.shapes.len() as u64);
+            for shape in &binding.shapes {
+                h.push_u64(shape.map_or(0, |id| id.raw()));
+            }
+        }
+    }
+
     fn index(&self, h: CompoundHandle3d) -> Res<usize> {
         self.0
             .binary_search_by_key(&h, |b| b.handle)

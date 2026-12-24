@@ -34,6 +34,13 @@ impl TestPool {
             self.pool.try_alloc()
         }
     }
+
+    pub(super) fn from_binary(epoch: u64, generations: &[u32]) -> Result<Self, PhysicsError> {
+        Ok(Self {
+            pool: baryx_foundation::id::IdPool::from_binary(epoch, generations)?,
+            exhausted: false,
+        })
+    }
 }
 
 fn circle() -> ShapeDesc2d {
