@@ -1,6 +1,7 @@
 //! Typed error definitions for Baryx public APIs.
 
 use core::fmt;
+use verim::simd::SliceTooShort;
 
 /// Typed errors returned by Baryx validation, mutation, and deterministic digest APIs.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -40,3 +41,9 @@ impl fmt::Display for PhysicsError {
 }
 
 impl core::error::Error for PhysicsError {}
+
+impl From<SliceTooShort> for PhysicsError {
+    fn from(_: SliceTooShort) -> Self {
+        Self::CapacityExceeded
+    }
+}

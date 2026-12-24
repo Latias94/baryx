@@ -288,6 +288,35 @@ pub fn sin_cos(angle: f32) -> (f32, f32) {
     (s.0[0], c.0[0])
 }
 
+/// Deterministic scalar sine in radians, bit-identical to the sine from [sin_cos_simd].
+#[inline]
+pub fn sin(x: f32) -> f32 {
+    sin_cos(x).0
+}
+
+/// Deterministic scalar cosine in radians, bit-identical to the cosine from [sin_cos_simd].
+#[inline]
+pub fn cos(x: f32) -> f32 {
+    sin_cos(x).1
+}
+
+/// Computes tangent in radians as the sine divided by the cosine from [sin_cos_simd].
+///
+/// Non-finite angles return a canonical quiet NaN. Both zero signs return `+0.0`.
+#[inline(always)]
+pub fn tan_simd<S: Simd>(s: S, x: S::F32s) -> S::F32s {
+    let (sin, cos) = sin_cos_simd(s, x);
+    let finite = s.cmp_lt(s.abs(x), s.splat_f32(f32::INFINITY));
+    let tan = s.canonicalize_zero(s.div(sin, cos));
+    s.select(finite, tan, s.splat_f32(f32::NAN))
+}
+
+/// Deterministic scalar tangent in radians using the same path as [tan_simd].
+#[inline]
+pub fn tan(x: f32) -> f32 {
+    tan_simd(Scalar4Token, Scalar4Token.splat_f32(x)).0[0]
+}
+
 /// Deterministic scalar `asin(x)` clamped to `[-1, 1]` (propagates `NaN`).
 #[inline]
 pub fn asin(x: f32) -> f32 {
@@ -298,6 +327,12 @@ pub fn asin(x: f32) -> f32 {
 #[inline]
 pub fn acos(x: f32) -> f32 {
     acos_simd(Scalar4Token, Scalar4Token.splat_f32(x)).0[0]
+}
+
+/// Deterministic scalar arctangent in radians using the same path as [atan_simd].
+#[inline]
+pub fn atan(x: f32) -> f32 {
+    atan_simd(Scalar4Token, Scalar4Token.splat_f32(x)).0[0]
 }
 
 /// Deterministic scalar `atan2(y, x)` returning `+0.0` on `(±0.0, ±0.0)` and propagating `NaN`.
@@ -313,11 +348,9 @@ pub fn atan2(y: f32, x: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use alloc::vec::Vec;
-
     use super::*;
     use crate::fp_guard::DeterministicFpGuard;
-    use crate::simd::{SimdDispatch, SimdLevel, dispatch_simd};
+    use crate::simd::{SimdDispatch, SimdLevel, dispatch_simd, native_test_levels};
 
     struct TrigParityKernel {
         angles: [f32; 8],
@@ -415,24 +448,7 @@ mod tests {
             },
         );
 
-        let mut other_levels = Vec::new();
-        #[cfg(all(target_arch = "x86_64", not(miri)))]
-        {
-            other_levels.push(SimdLevel::Sse2);
-            if crate::simd::Avx2Token::try_new().is_some() {
-                other_levels.push(SimdLevel::Avx2);
-            }
-        }
-        #[cfg(all(target_arch = "aarch64", not(miri)))]
-        {
-            other_levels.push(SimdLevel::Neon);
-        }
-        #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
-        {
-            other_levels.push(SimdLevel::Wasm128);
-        }
-
-        for level in other_levels {
+        for level in native_test_levels() {
             let got = dispatch_simd(
                 level,
                 TrigParityKernel {

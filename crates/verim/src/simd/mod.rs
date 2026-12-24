@@ -24,8 +24,19 @@ pub use wasm::Wasm128Token;
 #[cfg(target_arch = "x86_64")]
 pub use x86::{Avx2Token, Sse2Token};
 
-use crate::error::PhysicsError;
-use core::fmt::Debug;
+use core::fmt::{self, Debug};
+
+/// A slice has fewer elements than the selected SIMD backend has lanes.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct SliceTooShort;
+
+impl fmt::Display for SliceTooShort {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("slice is shorter than the SIMD lane count")
+    }
+}
+
+impl core::error::Error for SliceTooShort {}
 
 /// Maximum SIMD lane width supported across all targets (`Avx2` = 8 lanes).
 pub const MAX_SIMD_LANES: usize = 8;
@@ -153,7 +164,7 @@ impl SimdLevel {
 /// Build and runtime provenance for deterministic replay headers and host diagnostics.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct Provenance {
-    /// Engine semantic version string.
+    /// Crate semantic version string.
     pub version: &'static str,
     /// Active SIMD lane width (`4` or `8`).
     pub simd_lanes: u8,
@@ -218,20 +229,20 @@ pub trait Simd: sealed::Sealed + Copy + Clone + Send + Sync + Debug + 'static {
     /// Panics on short slices. See [Self::try_store_f32s] for checked access.
     fn store_f32s(self, v: Self::F32s, slice: &mut [f32]);
 
-    /// Loads the first vector or returns [PhysicsError::CapacityExceeded] for a short slice.
+    /// Loads the first vector or returns [SliceTooShort] for a short slice.
     #[inline(always)]
-    fn try_load_f32s(&self, src: &[f32]) -> Result<Self::F32s, PhysicsError> {
+    fn try_load_f32s(&self, src: &[f32]) -> Result<Self::F32s, SliceTooShort> {
         if src.len() < Self::LANES {
-            return Err(PhysicsError::CapacityExceeded);
+            return Err(SliceTooShort);
         }
         Ok(self.load_f32s(src))
     }
 
-    /// Stores the first vector, leaving a short slice untouched on [PhysicsError::CapacityExceeded].
+    /// Stores the first vector, leaving a short slice untouched on [SliceTooShort].
     #[inline(always)]
-    fn try_store_f32s(&self, v: Self::F32s, dst: &mut [f32]) -> Result<(), PhysicsError> {
+    fn try_store_f32s(&self, v: Self::F32s, dst: &mut [f32]) -> Result<(), SliceTooShort> {
         if dst.len() < Self::LANES {
-            return Err(PhysicsError::CapacityExceeded);
+            return Err(SliceTooShort);
         }
         self.store_f32s(v, dst);
         Ok(())
@@ -505,4 +516,16 @@ pub fn dispatch_simd4<F: Simd4Dispatch>(mode: SimdMode, f: F) -> F::Output {
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         SimdLevel::Wasm128 => f.call(Wasm128Token),
     }
+}
+
+#[cfg(test)]
+pub(crate) fn native_test_levels() -> impl Iterator<Item = SimdLevel> {
+    let wide4 = SimdLevel::resolve(SimdMode::Wide4);
+    let fastest = SimdLevel::detect();
+    [
+        (wide4 != SimdLevel::Scalar4).then_some(wide4),
+        (fastest != wide4 && fastest != SimdLevel::Scalar4).then_some(fastest),
+    ]
+    .into_iter()
+    .flatten()
 }

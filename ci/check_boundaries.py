@@ -19,7 +19,8 @@ except ModuleNotFoundError:  # pragma: no cover - Python < 3.11 fallback
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 ALLOWED_INTERNAL_DEPS: dict[str, set[str]] = {
-    "baryx-foundation": set(),
+    "verim": set(),
+    "baryx-foundation": {"verim"},
     "baryx-core": {"baryx-foundation"},
     "baryx-geom2d": {"baryx-foundation"},
     "baryx-geom3d": {"baryx-foundation"},
@@ -29,6 +30,7 @@ ALLOWED_INTERNAL_DEPS: dict[str, set[str]] = {
     "baryx-vehicle": {"baryx-foundation", "baryx-core", "baryx-geom3d", "baryx-3d"},
     "baryx-ragdoll": {"baryx-foundation", "baryx-core", "baryx-geom3d", "baryx-3d"},
     "baryx": {
+        "verim",
         "baryx-foundation",
         "baryx-core",
         "baryx-2d",
@@ -40,6 +42,7 @@ ALLOWED_INTERNAL_DEPS: dict[str, set[str]] = {
 }
 
 CORE_CRATES: set[str] = {
+    "verim",
     "baryx-foundation",
     "baryx-core",
     "baryx-geom2d",
@@ -58,6 +61,7 @@ BANNED_EXTERNAL_DEPS: set[str] = {
 
 NO_STD_CRATES: list[pathlib.Path] = [
     ROOT / "src" / "lib.rs",
+    ROOT / "crates" / "verim" / "src" / "lib.rs",
     ROOT / "crates" / "baryx-foundation" / "src" / "lib.rs",
     ROOT / "crates" / "baryx-core" / "src" / "lib.rs",
     ROOT / "crates" / "baryx-geom2d" / "src" / "lib.rs",
@@ -71,6 +75,7 @@ NO_STD_CRATES: list[pathlib.Path] = [
 
 FORBID_UNSAFE_LIB_FILES: list[pathlib.Path] = [
     ROOT / "src" / "lib.rs",
+    ROOT / "crates" / "baryx-foundation" / "src" / "lib.rs",
     ROOT / "crates" / "baryx-geom2d" / "src" / "lib.rs",
     ROOT / "crates" / "baryx-geom3d" / "src" / "lib.rs",
     ROOT / "crates" / "baryx-2d" / "src" / "lib.rs",
@@ -83,10 +88,10 @@ FORBID_UNSAFE_LIB_FILES: list[pathlib.Path] = [
 ]
 
 UNSAFE_ALLOWED_PREFIXES: tuple[str, ...] = (
-    "crates/baryx-foundation/src/simd/",
-    "crates/baryx-foundation/src/simd.rs",
-    "crates/baryx-foundation/src/fp_guard/",
-    "crates/baryx-foundation/src/fp_guard.rs",
+    "crates/verim/src/simd/",
+    "crates/verim/src/simd.rs",
+    "crates/verim/src/fp_guard/",
+    "crates/verim/src/fp_guard.rs",
     "crates/baryx-core/src/disjoint/",
     "crates/baryx-core/src/disjoint.rs",
 )
@@ -118,7 +123,7 @@ def check_crate_dag(errors: list[str]) -> None:
         data = parse_toml(manifest)
         pkg_name = data["package"]["name"]
         deps = set(data.get("dependencies", {}).keys())
-        internal = {d for d in deps if d == "baryx" or d.startswith("baryx-")}
+        internal = {d for d in deps if d in {"baryx", "verim"} or d.startswith("baryx-")}
         external = deps - internal
         graph[pkg_name] = internal
 
@@ -156,19 +161,36 @@ def check_crate_dag(errors: list[str]) -> None:
 
 def check_no_std_and_forbid_unsafe(errors: list[str]) -> None:
     for path in NO_STD_CRATES:
-        text = path.read_text(encoding="utf-8")
+        text = strip_comments(path.read_text(encoding="utf-8"))
         if "#![no_std]" not in text:
             errors.append(f"[NO_STD] missing `#![no_std]` in {rel(path)}")
 
     for path in FORBID_UNSAFE_LIB_FILES:
-        text = path.read_text(encoding="utf-8")
+        text = strip_comments(path.read_text(encoding="utf-8"))
         if "#![forbid(unsafe_code)]" not in text:
             errors.append(f"[UNSAFE] missing `#![forbid(unsafe_code)]` in {rel(path)}")
+
+
+def check_verim_dependencies(errors: list[str]) -> None:
+    manifest = parse_toml(ROOT / "crates" / "verim" / "Cargo.toml")
+    workspace_deps = parse_toml(ROOT / "Cargo.toml")["workspace"]["dependencies"]
+    for table in [manifest, *manifest.get("target", {}).values()]:
+        for kind in ("dependencies", "build-dependencies", "dev-dependencies"):
+            for name, dependency in table.get(kind, {}).items():
+                if isinstance(dependency, dict):
+                    inherited = workspace_deps.get(name, {}) if dependency.get("workspace") else {}
+                    package = inherited.get("package", name) if isinstance(inherited, dict) else name
+                    if (kind == "dependencies" and name in {"bytemuck", "glam"}
+                            and dependency.get("package", package) == name
+                            and dependency.get("optional") is True):
+                        continue
+                errors.append(f"[DEPS] verim only allows optional bytemuck and glam ({kind}: {name})")
 
 
 def check_source_invariants(errors: list[str]) -> None:
     unsafe_re = re.compile(r"\bunsafe\s*(\{|fn\b|impl\b|trait\b)")
     cfg_dim_re = re.compile(r'feature\s*=\s*"dim[23]"')
+    alloc_re = re.compile(r"\bextern\s+crate\s+alloc\b")
     forbidden_tokens: list[tuple[re.Pattern[str], str]] = [
         (re.compile(r"\bprocess::abort\b"), "library code must not call process::abort"),
         (re.compile(r"\bmem::forget\b"), "library code must not call mem::forget"),
@@ -181,11 +203,14 @@ def check_source_invariants(errors: list[str]) -> None:
         raw = path.read_text(encoding="utf-8")
         code = strip_comments(raw)
 
+        if rpath.startswith("crates/verim/") and alloc_re.search(code):
+            errors.append(f"[ALLOC] verim must not link the alloc crate ({rpath})")
+
         if cfg_dim_re.search(code):
             errors.append(f"[DIM_SPLIT] forbidden `dim2`/`dim3` feature cfg in {rpath}")
 
         if unsafe_re.search(code):
-            if not any(rpath == p or rpath.startswith(p) for p in UNSAFE_ALLOWED_PREFIXES):
+            if not any(rpath == p or (p.endswith("/") and rpath.startswith(p)) for p in UNSAFE_ALLOWED_PREFIXES):
                 errors.append(
                     f"[UNSAFE] `unsafe` outside allowlisted modules in {rpath} "
                     f"(allowed: {', '.join(UNSAFE_ALLOWED_PREFIXES)})"
@@ -256,6 +281,7 @@ def main() -> int:
 
     check_crate_dag(errors)
     check_no_std_and_forbid_unsafe(errors)
+    check_verim_dependencies(errors)
     check_source_invariants(errors)
     check_governance_configs(errors)
     check_docs_and_privacy(errors, warnings)

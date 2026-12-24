@@ -1,0 +1,369 @@
+//! Column-major transforms and right-handed camera projections.
+
+use core::ops::Mul;
+
+use super::{Mat3, Quat, Transform3, Vec3, Vec4, abs_f64, tan};
+
+/// Four-by-four matrix stored as four contiguous columns of binary32 values.
+///
+/// Multiplication uses column vectors. Projection constructors use right-handed camera space
+/// looking down negative Z and clip-space depth in `[0, 1]` (WebGPU, Vulkan, Direct3D).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "bytemuck", derive(bytemuck::Pod, bytemuck::Zeroable))]
+pub struct Mat4 {
+    /// First column.
+    pub x_axis: Vec4,
+    /// Second column.
+    pub y_axis: Vec4,
+    /// Third column.
+    pub z_axis: Vec4,
+    /// Fourth column.
+    pub w_axis: Vec4,
+}
+
+impl Default for Mat4 {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
+impl Mat4 {
+    /// Identity matrix.
+    pub const IDENTITY: Self = Self::from_cols(Vec4::X, Vec4::Y, Vec4::Z, Vec4::W);
+    /// All-zero matrix.
+    pub const ZERO: Self = Self::from_cols(Vec4::ZERO, Vec4::ZERO, Vec4::ZERO, Vec4::ZERO);
+
+    /// Constructs a matrix from four columns.
+    #[inline]
+    pub const fn from_cols(x_axis: Vec4, y_axis: Vec4, z_axis: Vec4, w_axis: Vec4) -> Self {
+        Self {
+            x_axis,
+            y_axis,
+            z_axis,
+            w_axis,
+        }
+    }
+
+    /// Constructs a matrix from column-major components, with no arithmetic.
+    #[inline]
+    pub const fn from_cols_array(a: &[f32; 16]) -> Self {
+        Self::from_cols(
+            Vec4::new(a[0], a[1], a[2], a[3]),
+            Vec4::new(a[4], a[5], a[6], a[7]),
+            Vec4::new(a[8], a[9], a[10], a[11]),
+            Vec4::new(a[12], a[13], a[14], a[15]),
+        )
+    }
+
+    /// Returns column-major components, with no arithmetic.
+    #[inline]
+    pub const fn to_cols_array(self) -> [f32; 16] {
+        let Self {
+            x_axis: x,
+            y_axis: y,
+            z_axis: z,
+            w_axis: w,
+        } = self;
+        [
+            x.x, x.y, x.z, x.w, y.x, y.y, y.z, y.w, z.x, z.y, z.z, z.w, w.x, w.y, w.z, w.w,
+        ]
+    }
+
+    /// Constructs an affine translation.
+    #[inline]
+    pub const fn from_translation(translation: Vec3) -> Self {
+        Self::from_cols(Vec4::X, Vec4::Y, Vec4::Z, Vec4::extend(translation, 1.0))
+    }
+
+    /// Constructs a diagonal affine scale.
+    #[inline]
+    pub const fn from_scale(scale: Vec3) -> Self {
+        Self::from_cols(
+            Vec4::new(scale.x, 0.0, 0.0, 0.0),
+            Vec4::new(0.0, scale.y, 0.0, 0.0),
+            Vec4::new(0.0, 0.0, scale.z, 0.0),
+            Vec4::W,
+        )
+    }
+
+    /// Constructs an affine rotation from a unit quaternion.
+    #[inline]
+    pub fn from_quat(rotation: Quat) -> Self {
+        Self::from_rotation_translation(rotation, Vec3::ZERO)
+    }
+
+    /// Constructs an affine transform that rotates, then translates.
+    #[inline]
+    pub fn from_rotation_translation(rotation: Quat, translation: Vec3) -> Self {
+        let m = Mat3::from_quat(rotation);
+        Self::from_cols(
+            Vec4::extend(m.x_axis, 0.0),
+            Vec4::extend(m.y_axis, 0.0),
+            Vec4::extend(m.z_axis, 0.0),
+            Vec4::extend(translation, 1.0),
+        )
+    }
+
+    /// Constructs an affine transform that scales, rotates by a unit quaternion, then translates.
+    #[inline]
+    pub fn from_scale_rotation_translation(scale: Vec3, rotation: Quat, translation: Vec3) -> Self {
+        let m = Mat3::from_quat(rotation);
+        Self::from_cols(
+            Vec4::extend(m.x_axis * scale.x, 0.0),
+            Vec4::extend(m.y_axis * scale.y, 0.0),
+            Vec4::extend(m.z_axis * scale.z, 0.0),
+            Vec4::extend(translation, 1.0),
+        )
+    }
+
+    /// Converts a rigid transform into an affine matrix.
+    #[inline]
+    pub fn from_transform3(transform: Transform3) -> Self {
+        Self::from_rotation_translation(transform.q, transform.p)
+    }
+
+    /// Constructs a right-handed view matrix from a position, a target, and an up direction.
+    ///
+    /// The target maps onto negative camera Z. A degenerate view basis returns [Self::ZERO].
+    pub fn look_at_rh(eye: Vec3, target: Vec3, up: Vec3) -> Self {
+        let forward = (target - eye).normalize_or_zero();
+        let right = forward.cross(up).normalize_or_zero();
+        if right == Vec3::ZERO {
+            return Self::ZERO;
+        }
+        let up = right.cross(forward);
+        Self::from_cols(
+            Vec4::new(right.x, up.x, -forward.x, 0.0),
+            Vec4::new(right.y, up.y, -forward.y, 0.0),
+            Vec4::new(right.z, up.z, -forward.z, 0.0),
+            Vec4::new(-right.dot(eye), -up.dot(eye), forward.dot(eye), 1.0),
+        )
+    }
+
+    /// Constructs a right-handed perspective projection with near depth zero and far depth one.
+    ///
+    /// Use a vertical field of view in `(0, π)` radians, positive width/height aspect ratio,
+    /// and positive plane distances satisfying `z_near < z_far`.
+    pub fn perspective_rh(fov_y_radians: f32, aspect_ratio: f32, z_near: f32, z_far: f32) -> Self {
+        let focal = 1.0 / tan(0.5 * fov_y_radians);
+        let depth = z_far / (z_near - z_far);
+        Self::from_cols(
+            Vec4::new(focal / aspect_ratio, 0.0, 0.0, 0.0),
+            Vec4::new(0.0, focal, 0.0, 0.0),
+            Vec4::new(0.0, 0.0, depth, -1.0),
+            Vec4::new(0.0, 0.0, depth * z_near, 0.0),
+        )
+    }
+
+    /// Constructs a right-handed reverse-depth perspective projection with an infinite far plane.
+    ///
+    /// Depth is one at `z_near` and tends to zero with distance. Use a vertical field of view in
+    /// `(0, π)` radians, positive width/height aspect ratio, and a positive near-plane distance.
+    pub fn perspective_infinite_reverse_rh(
+        fov_y_radians: f32,
+        aspect_ratio: f32,
+        z_near: f32,
+    ) -> Self {
+        let focal = 1.0 / tan(0.5 * fov_y_radians);
+        Self::from_cols(
+            Vec4::new(focal / aspect_ratio, 0.0, 0.0, 0.0),
+            Vec4::new(0.0, focal, 0.0, 0.0),
+            Vec4::new(0.0, 0.0, 0.0, -1.0),
+            Vec4::new(0.0, 0.0, z_near, 0.0),
+        )
+    }
+
+    /// Constructs a right-handed orthographic projection with near depth zero and far depth one.
+    ///
+    /// X and Y bounds map to `[-1, 1]`. Camera-space Z bounds are `-z_near` and `-z_far`.
+    pub fn orthographic_rh(
+        left: f32,
+        right: f32,
+        bottom: f32,
+        top: f32,
+        z_near: f32,
+        z_far: f32,
+    ) -> Self {
+        let width = right - left;
+        let height = top - bottom;
+        let depth = z_near - z_far;
+        Self::from_cols(
+            Vec4::new(2.0 / width, 0.0, 0.0, 0.0),
+            Vec4::new(0.0, 2.0 / height, 0.0, 0.0),
+            Vec4::new(0.0, 0.0, 1.0 / depth, 0.0),
+            Vec4::new(
+                -(right + left) / width,
+                -(top + bottom) / height,
+                z_near / depth,
+                1.0,
+            ),
+        )
+    }
+
+    /// Multiplies a column vector, adding the scaled columns in storage order.
+    #[inline]
+    pub fn mul_vec4(self, v: Vec4) -> Vec4 {
+        ((self.x_axis * v.x + self.y_axis * v.y) + self.z_axis * v.z) + self.w_axis * v.w
+    }
+
+    /// Transforms an affine point with a homogeneous input component of one.
+    #[inline]
+    pub fn transform_point3(self, p: Vec3) -> Vec3 {
+        self.mul_vec4(Vec4::extend(p, 1.0)).truncate()
+    }
+
+    /// Transforms an affine direction with a homogeneous input component of zero.
+    #[inline]
+    pub fn transform_vector3(self, v: Vec3) -> Vec3 {
+        self.mul_vec4(Vec4::extend(v, 0.0)).truncate()
+    }
+
+    /// Transforms a point and divides X, Y, and Z by the resulting homogeneous component.
+    #[inline]
+    pub fn project_point3(self, p: Vec3) -> Vec3 {
+        let clip = self.mul_vec4(Vec4::extend(p, 1.0));
+        Vec3::new(clip.x / clip.w, clip.y / clip.w, clip.z / clip.w)
+    }
+
+    /// Swaps rows and columns.
+    #[inline]
+    pub const fn transpose(self) -> Self {
+        let Self {
+            x_axis: x,
+            y_axis: y,
+            z_axis: z,
+            w_axis: w,
+        } = self;
+        Self::from_cols(
+            Vec4::new(x.x, y.x, z.x, w.x),
+            Vec4::new(x.y, y.y, z.y, w.y),
+            Vec4::new(x.z, y.z, z.z, w.z),
+            Vec4::new(x.w, y.w, z.w, w.w),
+        )
+    }
+
+    /// Returns the determinant using binary64 intermediate products and sums.
+    pub fn determinant(self) -> f32 {
+        let [x, y, z, w] = self.wide_columns();
+        Minors::new(x, y)
+            .det_terms(Minors::new(z, w))
+            .into_iter()
+            .sum::<f64>() as f32
+    }
+
+    /// Inverts the matrix using binary64 cofactors and determinant.
+    ///
+    /// Returns [Self::ZERO] if the input or inverse is non-finite, or if determinant cancellation
+    /// makes the matrix numerically singular at binary64 precision.
+    pub fn inverse_or_zero(self) -> Self {
+        if !self.is_finite() {
+            return Self::ZERO;
+        }
+        let [x, y, z, w] = self.wide_columns();
+        let xy = Minors::new(x, y);
+        let zw = Minors::new(z, w);
+        let terms = xy.det_terms(zw);
+        let determinant = terms.into_iter().sum::<f64>();
+        let error_bound = (8.0 * f64::EPSILON) * terms.into_iter().map(abs_f64).sum::<f64>();
+        if abs_f64(determinant) <= error_bound {
+            return Self::ZERO;
+        }
+
+        let scale = 1.0 / determinant;
+        // Transpose the cofactor matrix to obtain the adjugate.
+        let inverse = Self::from_cols(
+            zw.cofactor_column(y, scale),
+            zw.cofactor_column(x, -scale),
+            xy.cofactor_column(w, scale),
+            xy.cofactor_column(z, -scale),
+        )
+        .transpose();
+        if inverse.is_finite() {
+            inverse
+        } else {
+            Self::ZERO
+        }
+    }
+
+    /// Returns whether all components are finite.
+    #[inline]
+    pub fn is_finite(self) -> bool {
+        self.x_axis.is_finite()
+            && self.y_axis.is_finite()
+            && self.z_axis.is_finite()
+            && self.w_axis.is_finite()
+    }
+
+    fn wide_columns(self) -> [[f64; 4]; 4] {
+        [self.x_axis, self.y_axis, self.z_axis, self.w_axis]
+            .map(|v| [v.x, v.y, v.z, v.w].map(f64::from))
+    }
+}
+
+impl Mul for Mat4 {
+    type Output = Self;
+
+    #[inline]
+    fn mul(self, rhs: Self) -> Self {
+        Self::from_cols(
+            self.mul_vec4(rhs.x_axis),
+            self.mul_vec4(rhs.y_axis),
+            self.mul_vec4(rhs.z_axis),
+            self.mul_vec4(rhs.w_axis),
+        )
+    }
+}
+
+impl Mul<Vec4> for Mat4 {
+    type Output = Vec4;
+
+    #[inline]
+    fn mul(self, rhs: Vec4) -> Vec4 {
+        self.mul_vec4(rhs)
+    }
+}
+
+/// The six two-row determinants of a pair of columns.
+#[derive(Copy, Clone)]
+struct Minors {
+    m01: f64,
+    m02: f64,
+    m03: f64,
+    m12: f64,
+    m13: f64,
+    m23: f64,
+}
+
+impl Minors {
+    fn new(a: [f64; 4], b: [f64; 4]) -> Self {
+        Self {
+            m01: a[0] * b[1] - a[1] * b[0],
+            m02: a[0] * b[2] - a[2] * b[0],
+            m03: a[0] * b[3] - a[3] * b[0],
+            m12: a[1] * b[2] - a[2] * b[1],
+            m13: a[1] * b[3] - a[3] * b[1],
+            m23: a[2] * b[3] - a[3] * b[2],
+        }
+    }
+
+    fn det_terms(self, rhs: Self) -> [f64; 6] {
+        [
+            self.m01 * rhs.m23,
+            -self.m02 * rhs.m13,
+            self.m03 * rhs.m12,
+            self.m12 * rhs.m03,
+            -self.m13 * rhs.m02,
+            self.m23 * rhs.m01,
+        ]
+    }
+
+    fn cofactor_column(self, [a, b, c, d]: [f64; 4], scale: f64) -> Vec4 {
+        Vec4::new(
+            (((b * self.m23 - c * self.m13) + d * self.m12) * scale) as f32,
+            (((-a * self.m23 + c * self.m03) - d * self.m02) * scale) as f32,
+            (((a * self.m13 - b * self.m03) + d * self.m01) * scale) as f32,
+            (((-a * self.m12 + b * self.m02) - c * self.m01) * scale) as f32,
+        )
+    }
+}

@@ -4,9 +4,9 @@ use core::ops::{Add, AddAssign, Mul, Neg, Sub, SubAssign};
 
 use super::scalar::{
     SUBNORMAL_FLUSH_THRESHOLD, abs_f32, abs_f64, canonicalize_zero_f32, clamp_f32,
-    flush_subnormal_f32, max_f32, min_f32, narrow_down_f32, narrow_up_f32, sqrt_f32,
+    flush_subnormal_f32, lerp_f32, max_f32, min_f32, narrow_down_f32, narrow_up_f32, sqrt_f32,
 };
-use super::trig::{atan2, sin_cos};
+use super::trig::{acos, atan2, sin, sin_cos};
 
 /// 2D single-precision vector (`#[repr(C)]` layout matching `glam::Vec2`).
 #[repr(C)]
@@ -354,6 +354,238 @@ impl Neg for Vec3 {
     }
 }
 
+/// Four single-precision components in `(x, y, z, w)` order.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "bytemuck", derive(bytemuck::Pod, bytemuck::Zeroable))]
+pub struct Vec4 {
+    /// X component.
+    pub x: f32,
+    /// Y component.
+    pub y: f32,
+    /// Z component.
+    pub z: f32,
+    /// W component.
+    pub w: f32,
+}
+
+impl Vec4 {
+    /// All-zero vector.
+    pub const ZERO: Self = Self::splat(0.0);
+    /// All-one vector.
+    pub const ONE: Self = Self::splat(1.0);
+    /// Unit X axis.
+    pub const X: Self = Self::new(1.0, 0.0, 0.0, 0.0);
+    /// Unit Y axis.
+    pub const Y: Self = Self::new(0.0, 1.0, 0.0, 0.0);
+    /// Unit Z axis.
+    pub const Z: Self = Self::new(0.0, 0.0, 1.0, 0.0);
+    /// Unit W axis.
+    pub const W: Self = Self::new(0.0, 0.0, 0.0, 1.0);
+
+    /// Creates a vector from four components.
+    #[inline]
+    pub const fn new(x: f32, y: f32, z: f32, w: f32) -> Self {
+        Self { x, y, z, w }
+    }
+
+    /// Repeats `value` in all four components.
+    #[inline]
+    pub const fn splat(value: f32) -> Self {
+        Self::new(value, value, value, value)
+    }
+
+    /// Appends a homogeneous component to a three-dimensional vector.
+    #[inline]
+    pub const fn extend(v: Vec3, w: f32) -> Self {
+        Self::new(v.x, v.y, v.z, w)
+    }
+
+    /// Returns the first three components.
+    #[inline]
+    pub const fn truncate(self) -> Vec3 {
+        Vec3::new(self.x, self.y, self.z)
+    }
+
+    /// Dot product with additions evaluated from X through W in order.
+    #[inline]
+    pub fn dot(self, rhs: Self) -> f32 {
+        (((self.x * rhs.x) + (self.y * rhs.y)) + (self.z * rhs.z)) + (self.w * rhs.w)
+    }
+
+    /// Squared Euclidean length.
+    #[inline]
+    pub fn length_squared(self) -> f32 {
+        self.dot(self)
+    }
+
+    /// Euclidean length.
+    #[inline]
+    pub fn length(self) -> f32 {
+        sqrt_f32(self.length_squared())
+    }
+
+    /// Returns a unit vector, or [Self::ZERO] on non-finite input or length at most `1e-20`.
+    #[inline]
+    pub fn normalize_or_zero(self) -> Self {
+        let len_sq = self.length_squared();
+        if len_sq.is_finite() && len_sq > SUBNORMAL_FLUSH_THRESHOLD {
+            return (self * (1.0 / sqrt_f32(len_sq))).flush_subnormal();
+        }
+        let a = self.abs();
+        let scale = max_f32(max_f32(a.x, a.y), max_f32(a.z, a.w));
+        if !self.is_finite() || scale == 0.0 {
+            return Self::ZERO;
+        }
+        let scaled = Self::new(
+            self.x / scale,
+            self.y / scale,
+            self.z / scale,
+            self.w / scale,
+        );
+        let len = scaled.length();
+        if scale <= SUBNORMAL_FLUSH_THRESHOLD / len {
+            return Self::ZERO;
+        }
+        (scaled * (1.0 / len)).flush_subnormal()
+    }
+
+    /// Interpolates component-wise with [lerp_f32], preserving exact endpoints.
+    #[inline]
+    pub fn lerp(self, rhs: Self, t: f32) -> Self {
+        Self::new(
+            lerp_f32(self.x, rhs.x, t),
+            lerp_f32(self.y, rhs.y, t),
+            lerp_f32(self.z, rhs.z, t),
+            lerp_f32(self.w, rhs.w, t),
+        )
+    }
+
+    /// Component-wise deterministic minimum with [min_f32] operand order.
+    #[inline]
+    pub fn min(self, rhs: Self) -> Self {
+        Self::new(
+            min_f32(self.x, rhs.x),
+            min_f32(self.y, rhs.y),
+            min_f32(self.z, rhs.z),
+            min_f32(self.w, rhs.w),
+        )
+    }
+
+    /// Component-wise deterministic maximum with [max_f32] operand order.
+    #[inline]
+    pub fn max(self, rhs: Self) -> Self {
+        Self::new(
+            max_f32(self.x, rhs.x),
+            max_f32(self.y, rhs.y),
+            max_f32(self.z, rhs.z),
+            max_f32(self.w, rhs.w),
+        )
+    }
+
+    /// Clears each component's sign bit.
+    #[inline]
+    pub const fn abs(self) -> Self {
+        Self::new(
+            abs_f32(self.x),
+            abs_f32(self.y),
+            abs_f32(self.z),
+            abs_f32(self.w),
+        )
+    }
+
+    /// Flushes component magnitudes below [SUBNORMAL_FLUSH_THRESHOLD] to `+0.0`.
+    #[inline]
+    pub fn flush_subnormal(self) -> Self {
+        Self::new(
+            flush_subnormal_f32(self.x),
+            flush_subnormal_f32(self.y),
+            flush_subnormal_f32(self.z),
+            flush_subnormal_f32(self.w),
+        )
+    }
+
+    /// Returns whether every component is finite.
+    #[inline]
+    pub fn is_finite(self) -> bool {
+        self.x.is_finite() && self.y.is_finite() && self.z.is_finite() && self.w.is_finite()
+    }
+}
+
+impl Add for Vec4 {
+    type Output = Self;
+
+    #[inline]
+    fn add(self, rhs: Self) -> Self {
+        Self::new(
+            self.x + rhs.x,
+            self.y + rhs.y,
+            self.z + rhs.z,
+            self.w + rhs.w,
+        )
+    }
+}
+
+impl AddAssign for Vec4 {
+    #[inline]
+    fn add_assign(&mut self, rhs: Self) {
+        *self = *self + rhs;
+    }
+}
+
+impl Sub for Vec4 {
+    type Output = Self;
+
+    #[inline]
+    fn sub(self, rhs: Self) -> Self {
+        Self::new(
+            self.x - rhs.x,
+            self.y - rhs.y,
+            self.z - rhs.z,
+            self.w - rhs.w,
+        )
+    }
+}
+
+impl SubAssign for Vec4 {
+    #[inline]
+    fn sub_assign(&mut self, rhs: Self) {
+        *self = *self - rhs;
+    }
+}
+
+impl Mul<f32> for Vec4 {
+    type Output = Self;
+
+    #[inline]
+    fn mul(self, rhs: f32) -> Self {
+        Self::new(self.x * rhs, self.y * rhs, self.z * rhs, self.w * rhs)
+    }
+}
+
+impl Mul for Vec4 {
+    type Output = Self;
+
+    #[inline]
+    fn mul(self, rhs: Self) -> Self {
+        Self::new(
+            self.x * rhs.x,
+            self.y * rhs.y,
+            self.z * rhs.z,
+            self.w * rhs.w,
+        )
+    }
+}
+
+impl Neg for Vec4 {
+    type Output = Self;
+
+    #[inline]
+    fn neg(self) -> Self {
+        Self::new(-self.x, -self.y, -self.z, -self.w)
+    }
+}
+
 /// 2D double-precision world position (`#[repr(C)]` matching `glam::DVec2`).
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
@@ -640,22 +872,65 @@ impl Quat {
     }
 
     /// Shortest-arc normalized linear interpolation between unit quaternions.
+    ///
+    /// Returns `self` and `rhs` verbatim at `t == 0.0` and `t == 1.0`, respectively.
     #[inline]
     pub fn nlerp(self, rhs: Self, t: f32) -> Self {
+        if t == 0.0 {
+            return self;
+        }
+        if t == 1.0 {
+            return rhs;
+        }
+        let (a, b) = self.shortest_arc(rhs, self.dot(rhs));
+        a.normalized_blend(b, 1.0 - t, t)
+    }
+
+    /// Shortest-arc spherical interpolation between unit quaternions.
+    ///
+    /// Uses [Self::nlerp] when the aligned dot product exceeds `0.9995`. Interior results
+    /// are normalized with signed zeros cleared. Both endpoints are returned verbatim.
+    #[inline]
+    pub fn slerp(self, rhs: Self, t: f32) -> Self {
+        if t == 0.0 {
+            return self;
+        }
+        if t == 1.0 {
+            return rhs;
+        }
         let dot = self.dot(rhs);
-        let (a, b) = if dot == 0.0 {
+        let (a, b) = self.shortest_arc(rhs, dot);
+        let aligned_dot = abs_f32(dot);
+        if aligned_dot > 0.9995 {
+            return a.normalized_blend(b, 1.0 - t, t);
+        }
+        let theta = acos(aligned_dot);
+        let denominator = sin(theta);
+        a.normalized_blend(
+            b,
+            sin((1.0 - t) * theta) / denominator,
+            sin(t * theta) / denominator,
+        )
+    }
+
+    #[inline]
+    fn shortest_arc(self, rhs: Self, dot: f32) -> (Self, Self) {
+        if dot == 0.0 {
             (self.canonical_hemisphere(), rhs.canonical_hemisphere())
         } else if dot < 0.0 {
             (self, -rhs)
         } else {
             (self, rhs)
-        };
-        let omt = 1.0 - t;
+        }
+    }
+
+    #[inline]
+    fn normalized_blend(self, rhs: Self, a: f32, b: f32) -> Self {
         Self {
-            x: (a.x * omt) + (b.x * t),
-            y: (a.y * omt) + (b.y * t),
-            z: (a.z * omt) + (b.z * t),
-            w: (a.w * omt) + (b.w * t),
+            x: (self.x * a) + (rhs.x * b),
+            y: (self.y * a) + (rhs.y * b),
+            z: (self.z * a) + (rhs.z * b),
+            w: (self.w * a) + (rhs.w * b),
         }
         .normalize()
     }
@@ -1518,7 +1793,7 @@ mod tests {
             assert_eq!((-q).twist_angle(axis), core::f32::consts::PI);
         }
         assert_eq!(q.twist_angle(Vec3::Y).to_bits(), 0);
-        for t in [0.0, 0.25, 0.5, 0.75, 1.0] {
+        for t in [0.25, 0.5, 0.75] {
             let expected = Quat::IDENTITY.nlerp(q, t);
             assert_eq!(Quat::IDENTITY.nlerp(-q, t), expected);
             assert_eq!((-Quat::IDENTITY).nlerp(q, t), expected);

@@ -5,6 +5,7 @@
 //! `1e-20`).
 
 #![no_std]
+#![forbid(unsafe_code)]
 
 extern crate alloc;
 #[cfg(feature = "std")]
@@ -13,8 +14,7 @@ extern crate std;
 pub mod bvh;
 pub mod cow;
 pub mod error;
-pub mod fp_guard;
 pub mod hash;
 pub mod id;
-pub mod math;
-pub mod simd;
+
+pub use verim::{fp_guard, math, quant, simd};

@@ -1,0 +1,21 @@
+[package]
+name = "verim"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Zero-dependency, no_std, cross-platform bit-exact deterministic math, wide SIMD, FP control guard, and netcode quantization."
+readme = "README.md"
+
+[features]
+default = ["std"]
+std = []
+glam = ["dep:glam"]
+bytemuck = ["dep:bytemuck", "glam?/bytemuck"]
+
+[dependencies]
+bytemuck = { workspace = true, optional = true }
+glam = { workspace = true, optional = true }
+
+[lints]
+workspace = true

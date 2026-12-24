@@ -13,6 +13,7 @@ categories = ["game-engines", "simulation", "wasm", "no-std"]
 resolver = "3"
 members = [
     ".",
+    "crates/verim",
     "crates/baryx-foundation",
     "crates/baryx-core",
     "crates/baryx-geom2d",
@@ -46,6 +47,7 @@ disallowed_methods = "deny"
 disallowed_types = "deny"
 
 [workspace.dependencies]
+verim = { version = "0.1.0", path = "crates/verim", default-features = false }
 baryx-foundation = { version = "0.1.0", path = "crates/baryx-foundation", default-features = false }
 baryx-core = { version = "0.1.0", path = "crates/baryx-core", default-features = false }
 baryx-geom2d = { version = "0.1.0", path = "crates/baryx-geom2d", default-features = false }
@@ -123,6 +125,9 @@ lto = "thin"
 codegen-units = 1
 strip = "debuginfo"
 panic = "abort"
+
+[profile.wasm-release.package.verim]
+opt-level = 3
 
 [profile.wasm-release.package.baryx-foundation]
 opt-level = 3

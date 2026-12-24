@@ -1,6 +1,6 @@
 //! Optional zero-cost `glam` public boundary conversions (ADR-0001).
 
-use super::types::*;
+use super::{Mat4, types::*};
 
 impl From<glam::Vec2> for Vec2 {
     #[inline(always)]
@@ -27,6 +27,21 @@ impl From<Vec3> for glam::Vec3 {
     #[inline(always)]
     fn from(v: Vec3) -> Self {
         Self::new(v.x, v.y, v.z)
+    }
+}
+
+impl From<glam::Vec4> for Vec4 {
+    #[inline]
+    fn from(v: glam::Vec4) -> Self {
+        let [x, y, z, w] = v.to_array();
+        Self::new(x, y, z, w)
+    }
+}
+
+impl From<Vec4> for glam::Vec4 {
+    #[inline]
+    fn from(v: Vec4) -> Self {
+        Self::new(v.x, v.y, v.z, v.w)
     }
 }
 
@@ -105,6 +120,30 @@ impl From<Mat3> for glam::Mat3 {
     #[inline(always)]
     fn from(m: Mat3) -> Self {
         Self::from_cols(m.x_axis.into(), m.y_axis.into(), m.z_axis.into())
+    }
+}
+
+impl From<glam::Mat4> for Mat4 {
+    #[inline]
+    fn from(m: glam::Mat4) -> Self {
+        Self::from_cols(
+            m.x_axis.into(),
+            m.y_axis.into(),
+            m.z_axis.into(),
+            m.w_axis.into(),
+        )
+    }
+}
+
+impl From<Mat4> for glam::Mat4 {
+    #[inline]
+    fn from(m: Mat4) -> Self {
+        Self::from_cols(
+            m.x_axis.into(),
+            m.y_axis.into(),
+            m.z_axis.into(),
+            m.w_axis.into(),
+        )
     }
 }
 

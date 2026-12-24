@@ -17,7 +17,7 @@ const SAH_BINS: usize = 8;
 const MAX_SAH_DEPTH: usize = 12;
 const TRAVERSAL_STACK_CAP: usize = 128;
 
-/// Input leaf descriptor for building a [`Bvh4Tree3d`].
+/// Input leaf descriptor for [`crate::bvh::Bvh4Tree3d::build_sah`].
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct Bvh4Leaf3d {
     /// Leaf world or chunk-local AABB.
@@ -41,7 +41,7 @@ pub struct Ray3d {
     pub max_t: f32,
 }
 
-/// Deterministic nearest AABB hit returned by [`Bvh4Tree3d::cast_ray`].
+/// Deterministic nearest AABB hit returned by [`crate::bvh::Bvh4Tree3d::cast_ray`].
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct RayHit3d {
     /// Entry parameter `t` in `[0.0, ray.max_t]`.

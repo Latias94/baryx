@@ -1,9 +1,8 @@
 //! In-process bit-exact differential verification across all compiled SIMD backends.
 
-use alloc::vec::Vec;
-
 use super::{
-    Simd, Simd4, Simd4Dispatch, SimdDispatch, SimdLevel, SimdMode, dispatch_simd, dispatch_simd4,
+    Simd, Simd4, Simd4Dispatch, SimdDispatch, SimdLevel, SimdMode, SliceTooShort, dispatch_simd,
+    dispatch_simd4, native_test_levels,
 };
 use crate::fp_guard::DeterministicFpGuard;
 
@@ -154,24 +153,6 @@ fn all_compiled_simd_backends_are_bit_exact() {
         2.5_f32, -2.5_f32, 3.5_f32, -3.5_f32, 0.125_f32, -7.25_f32, 0.0625_f32, 9.75_f32,
     ];
 
-    let mut levels = Vec::new();
-    levels.push(SimdLevel::Scalar4);
-    #[cfg(all(target_arch = "x86_64", not(miri)))]
-    {
-        levels.push(SimdLevel::Sse2);
-        if super::Avx2Token::try_new().is_some() {
-            levels.push(SimdLevel::Avx2);
-        }
-    }
-    #[cfg(all(target_arch = "aarch64", not(miri)))]
-    {
-        levels.push(SimdLevel::Neon);
-    }
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
-    {
-        levels.push(SimdLevel::Wasm128);
-    }
-
     let baseline = dispatch_simd(
         SimdLevel::Scalar4,
         FullOpKernel {
@@ -187,7 +168,7 @@ fn all_compiled_simd_backends_are_bit_exact() {
     assert_eq!(baseline.rne_i_bits[2] as i32, 4);
     assert_eq!(baseline.rne_i_bits[3] as i32, -4);
 
-    for level in levels.into_iter().skip(1) {
+    for level in native_test_levels() {
         let got = dispatch_simd(
             level,
             FullOpKernel {
@@ -247,7 +228,6 @@ impl SimdDispatch for CheckedSqrt {
 
     #[inline(always)]
     fn call<S: Simd>(self, s: S) {
-        use crate::error::PhysicsError::CapacityExceeded;
         let input = [
             0.0,
             -0.0,
@@ -270,13 +250,10 @@ impl SimdDispatch for CheckedSqrt {
         ];
         let mut dst = [42.0; 9];
         for n in 0..S::LANES {
-            assert!(matches!(
-                s.try_load_f32s(&input[..n]),
-                Err(CapacityExceeded)
-            ));
+            assert!(matches!(s.try_load_f32s(&input[..n]), Err(SliceTooShort)));
             assert_eq!(
                 s.try_store_f32s(s.splat_f32(0.0), &mut dst[..n]),
-                Err(CapacityExceeded)
+                Err(SliceTooShort)
             );
             assert_eq!(dst, [42.0; 9]);
         }

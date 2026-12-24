@@ -1,4 +1,4 @@
-//! Scalar deterministic IEEE-754 helpers and conservative `f64 -> f32` rounding (ADR-0001, ADR-0002).
+//! Scalar deterministic IEEE-754 helpers and conservative `f64 -> f32` rounding.
 
 /// Software subnormal flush threshold (`1e-20`), 18 orders of magnitude above `f32::MIN_POSITIVE`.
 pub const SUBNORMAL_FLUSH_THRESHOLD: f32 = 1.0e-20;
@@ -50,7 +50,7 @@ pub fn canonicalize_zero_f64(x: f64) -> f64 {
 /// Prevents native x86/ARM subnormal microcode stalls while preserving `FTZ=0` parity with WASM.
 ///
 /// ```
-/// use baryx_foundation::math::flush_subnormal_f32;
+/// use verim::flush_subnormal_f32;
 ///
 /// assert_eq!(flush_subnormal_f32(-1.0e-30).to_bits(), 0.0_f32.to_bits());
 /// assert_eq!(flush_subnormal_f32(1.5), 1.5);
@@ -92,6 +92,141 @@ pub fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
 #[inline(always)]
 pub fn sqrt_f32(x: f32) -> f32 {
     crate::simd::sqrt_f32_fast(x)
+}
+
+/// Correctly rounded IEEE-754 binary64 square root using an integer significand.
+///
+/// Preserves both zero signs and positive infinity. Negative inputs and NaNs return a canonical
+/// quiet NaN. The integer implementation always rounds to nearest, ties to even.
+pub fn sqrt_f64(x: f64) -> f64 {
+    const HIDDEN_BIT: u64 = 1 << 52;
+    const FRACTION_MASK: u64 = HIDDEN_BIT - 1;
+
+    let bits = x.to_bits();
+    let magnitude = bits & (u64::MAX >> 1);
+    if magnitude == 0 || bits == f64::INFINITY.to_bits() {
+        return x;
+    }
+    if bits != magnitude || magnitude > f64::INFINITY.to_bits() {
+        return f64::NAN;
+    }
+
+    let fraction = bits & FRACTION_MASK;
+    let exponent = (bits >> 52) as i32;
+    let (mut significand, mut exponent) = if exponent == 0 {
+        let shift = fraction.leading_zeros() - 11;
+        (fraction << shift, -1022 - shift as i32)
+    } else {
+        (fraction | HIDDEN_BIT, exponent - 1023)
+    };
+    // Make the exponent even and compute the root in units of the output significand.
+    significand <<= exponent & 1;
+    exponent &= !1;
+    let radicand = u128::from(significand) << 52;
+    let root = radicand.isqrt();
+    // (root + 0.5)^2 = root^2 + root + 0.25, so the integer radicand cannot tie.
+    let rounded = root as u64 + u64::from(radicand - root * root > root);
+    let biased_exponent = (exponent / 2 + 1023) as u64;
+    f64::from_bits((biased_exponent << 52) + (rounded - HIDDEN_BIT))
+}
+
+/// Linear interpolation or extrapolation computed as `a + (b - a) * t`.
+///
+/// At `t == 0.0` or `t == 1.0`, returns `a` or `b` bit-for-bit, respectively.
+#[inline]
+pub fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
+    if t == 0.0 {
+        a
+    } else if t == 1.0 {
+        b
+    } else {
+        a + (b - a) * t
+    }
+}
+
+/// Binary64 interpolation or extrapolation computed as `a + (b - a) * t`.
+///
+/// At `t == 0.0` or `t == 1.0`, returns `a` or `b` bit-for-bit, respectively.
+#[inline]
+pub fn lerp_f64(a: f64, b: f64, t: f64) -> f64 {
+    if t == 0.0 {
+        a
+    } else if t == 1.0 {
+        b
+    } else {
+        a + (b - a) * t
+    }
+}
+
+/// Rounds toward negative infinity, preserving signed zero and non-finite bit patterns.
+#[inline]
+pub const fn floor_f32(x: f32) -> f32 {
+    round_integral(x, Rounding::Down)
+}
+
+/// Rounds toward positive infinity, preserving the input sign of zero and non-finite bits.
+#[inline]
+pub const fn ceil_f32(x: f32) -> f32 {
+    round_integral(x, Rounding::Up)
+}
+
+/// Rounds toward zero, preserving the input sign of zero and non-finite bits.
+#[inline]
+pub const fn trunc_f32(x: f32) -> f32 {
+    round_integral(x, Rounding::TowardZero)
+}
+
+/// Rounds to the nearest integer with ties to even, preserving signed zero and non-finite bits.
+#[inline]
+pub const fn round_rne_f32(x: f32) -> f32 {
+    round_integral(x, Rounding::NearestEven)
+}
+
+#[derive(Copy, Clone)]
+enum Rounding {
+    Down,
+    Up,
+    TowardZero,
+    NearestEven,
+}
+
+#[inline]
+const fn round_integral(x: f32, rounding: Rounding) -> f32 {
+    const HIDDEN_BIT: u32 = 1 << 23;
+    let bits = x.to_bits();
+    let sign = bits & (1 << 31);
+    let magnitude = bits ^ sign;
+    let exponent = (magnitude >> 23) as i32 - 127;
+    if exponent >= 23 || magnitude == 0 {
+        return x;
+    }
+
+    let away_from_zero = match rounding {
+        Rounding::Down => sign != 0,
+        Rounding::Up => sign == 0,
+        _ => false,
+    };
+    if exponent < 0 {
+        let round_up = away_from_zero
+            || (matches!(rounding, Rounding::NearestEven) && magnitude > 0.5_f32.to_bits());
+        let rounded = if round_up { 1.0_f32.to_bits() } else { 0 };
+        return f32::from_bits(sign | rounded);
+    }
+
+    let step = HIDDEN_BIT >> exponent;
+    let fraction = magnitude & (step - 1);
+    let truncated = bits ^ fraction;
+    if fraction == 0 {
+        return x;
+    }
+    let half = step >> 1;
+    let odd = (magnitude | HIDDEN_BIT) & step != 0;
+    let nearest_up = fraction > half || (fraction == half && odd);
+    if away_from_zero || (matches!(rounding, Rounding::NearestEven) && nearest_up) {
+        f32::from_bits(truncated + step)
+    } else {
+        f32::from_bits(truncated)
+    }
 }
 
 /// Rounds `x: f64` down (`-∞`) to the greatest `f32` value `<= x` for conservative AABB mins.
