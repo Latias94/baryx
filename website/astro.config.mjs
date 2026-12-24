@@ -8,7 +8,7 @@ export default defineConfig({
     title: 'Baryx',
     description: 'Deterministic 2D and 3D physics in Rust.',
     favicon: '/mark.svg',
-    logo: { src: './src/mark.svg', replacesTitle: false },
+    logo: { dark: './src/mark-dark.svg', light: './src/mark-light.svg', replacesTitle: false },
     social: [{ icon: 'github', label: 'GitHub', href: 'https://github.com/Latias94/baryx' }],
     customCss: ['./src/theme.css'],
     routeMiddleware: './src/starlightRouteData.ts',

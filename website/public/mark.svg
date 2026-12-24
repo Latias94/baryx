@@ -1,4 +1,12 @@
-<svg viewBox="0 0 36 38" fill="none" xmlns="http://www.w3.org/2000/svg">
-  <path d="M18 2 33 10.5V27L18 36 3 27V10.5Z M3 10.5 18 19 33 10.5M18 19V36M3 19 18 27.5 33 19" stroke="#17c7d7" stroke-width="2.5" stroke-linejoin="round"/>
-  <path d="m18 2 15 8.5L18 19 3 10.5Z" fill="#fbb856"/>
+<svg viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <style>
+    .top { fill: #0c1118; }
+    .bot { fill: #00869a; }
+    @media (prefers-color-scheme: dark) {
+      .top { fill: #f4f6f8; }
+      .bot { fill: #17c7d7; }
+    }
+  </style>
+  <path class="top" d="M15.5 7H35.5A11 11 0 0 1 35.5 29H15.5Z"/>
+  <path class="bot" d="M35.5 29A14 14 0 0 1 35.5 57H15.5V41.5Z"/>
 </svg>

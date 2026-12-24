@@ -1,5 +1,11 @@
 <div align="center">
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/logo-light.svg">
+  <img alt="Baryx" src="docs/assets/logo-dark.svg" width="76">
+</picture>
+
 # Baryx
 
 **Deterministic 2D and 3D rigid-body physics in Rust**
