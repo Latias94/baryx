@@ -86,7 +86,7 @@ jobs:
           cargo deny check
           python3 tools/publish.py --plan-only --expected-version "${RELEASE_TAG#v}" |
             tee "$RUNNER_TEMP/plan.json"
-          jq -e '(.crates | length) == 11 and .crates[0] == "verim" and .crates[-1] == "baryx"' "$RUNNER_TEMP/plan.json"
+          jq -e '(.crates | length) == 13 and .crates[0] == "verim" and .crates[-1] == "baryx"' "$RUNNER_TEMP/plan.json"
 
       # Verify sources together before packaging to support unpublished path dependencies.
       - name: Check all features and assemble every crate, including on dry runs

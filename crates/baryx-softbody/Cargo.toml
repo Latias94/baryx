@@ -1,0 +1,33 @@
+[package]
+name = "baryx-softbody"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/baryx-softbody"
+description = "Deterministic pure-Rust XPBD cloth and volumetric soft-body extension with two-way rigid coupling for Baryx."
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[features]
+default = ["std"]
+std = [
+    "baryx-foundation/std",
+    "baryx-core/std",
+    "baryx-geom3d/std",
+    "baryx-3d/std",
+]
+f64-world = ["baryx-3d/f64-world"]
+
+[dependencies]
+baryx-foundation = { workspace = true }
+baryx-core = { workspace = true }
+baryx-geom3d = { workspace = true }
+baryx-3d = { workspace = true }
+
+[lints]
+workspace = true

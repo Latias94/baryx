@@ -1,0 +1,28 @@
+[package]
+name = "baryx-vhacd"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/baryx-vhacd"
+description = "Deterministic pure-Rust offline convex decomposition (VHACD) for Baryx 3D geometry."
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[features]
+default = ["std"]
+std = [
+    "baryx-foundation/std",
+    "baryx-geom3d/std",
+]
+
+[dependencies]
+baryx-foundation = { workspace = true }
+baryx-geom3d = { workspace = true }
+
+[lints]
+workspace = true

@@ -39,6 +39,8 @@ members = [
     "crates/baryx-character",
     "crates/baryx-vehicle",
     "crates/baryx-ragdoll",
+    "crates/baryx-vhacd",
+    "crates/baryx-softbody",
 ]
 exclude = [
     "bench",
@@ -77,6 +79,8 @@ baryx-3d = { version = "0.1.0", path = "crates/baryx-3d", default-features = fal
 baryx-character = { version = "0.1.0", path = "crates/baryx-character", default-features = false }
 baryx-vehicle = { version = "0.1.0", path = "crates/baryx-vehicle", default-features = false }
 baryx-ragdoll = { version = "0.1.0", path = "crates/baryx-ragdoll", default-features = false }
+baryx-vhacd = { version = "0.1.0", path = "crates/baryx-vhacd", default-features = false }
+baryx-softbody = { version = "0.1.0", path = "crates/baryx-softbody", default-features = false }
 blake3 = { version = "1.8", default-features = false, features = ["pure"] }
 bytemuck = { version = "1.25", default-features = false, features = ["derive"] }
 glam = { version = "0.34", default-features = false, features = ["nostd-libm", "f64"] }
@@ -91,6 +95,8 @@ std = [
     "baryx-character?/std",
     "baryx-vehicle?/std",
     "baryx-ragdoll?/std",
+    "baryx-vhacd?/std",
+    "baryx-softbody?/std",
 ]
 "2d" = ["dep:baryx-2d", "baryx-character?/2d"]
 "3d" = ["dep:baryx-3d", "baryx-character?/3d"]
@@ -100,11 +106,14 @@ f64-world = [
     "baryx-character?/f64-world",
     "baryx-vehicle?/f64-world",
     "baryx-ragdoll?/f64-world",
+    "baryx-softbody?/f64-world",
 ]
 articulation = ["baryx-3d?/articulation", "baryx-ragdoll?/articulation"]
 character = ["dep:baryx-character"]
 vehicle = ["dep:baryx-vehicle", "3d"]
 ragdoll = ["dep:baryx-ragdoll", "3d"]
+softbody = ["dep:baryx-softbody", "3d"]
+vhacd = ["dep:baryx-vhacd"]
 glam = ["baryx-foundation/glam", "baryx-core/glam", "baryx-2d?/glam", "baryx-3d?/glam"]
 bytemuck = [
     "baryx-foundation/bytemuck",
@@ -121,6 +130,8 @@ baryx-3d = { workspace = true, optional = true }
 baryx-character = { workspace = true, optional = true }
 baryx-vehicle = { workspace = true, optional = true }
 baryx-ragdoll = { workspace = true, optional = true }
+baryx-vhacd = { workspace = true, optional = true }
+baryx-softbody = { workspace = true, optional = true }
 
 [lints]
 workspace = true

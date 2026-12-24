@@ -46,8 +46,10 @@
 //! | `f64-world` | Add double-precision position types alongside the f32 API. |
 //! | `articulation` | Enable reduced-coordinate trees in the selected 3D crates. |
 //! | `character` | Expose virtual characters for each enabled dimension. |
-//! | `vehicle` | Include the 3D engine and wheeled vehicle controller. |
+//! | `vehicle` | Include the 3D engine and wheeled, motorcycle, and tracked vehicle controllers. |
 //! | `ragdoll` | Include the 3D engine and ragdoll pool. |
+//! | `softbody` | Include the 3D engine and deterministic XPBD cloth/soft-body extension. |
+//! | `vhacd` | Include deterministic pure-Rust offline convex decomposition (`baryx-vhacd`). |
 //! | `glam` | Provide component conversions at the math boundary. |
 //! | `bytemuck` | Implement `Pod` and `Zeroable` for supported plain data types. |
 //!
@@ -81,6 +83,14 @@ pub use baryx_vehicle as vehicle;
 /// Optional composable 3D multi-body ragdoll and active-pose extension.
 #[cfg(feature = "ragdoll")]
 pub use baryx_ragdoll as ragdoll;
+
+/// Optional deterministic XPBD cloth and volumetric soft-body extension.
+#[cfg(feature = "softbody")]
+pub use baryx_softbody as softbody;
+
+/// Optional deterministic pure-Rust offline convex decomposition (VHACD).
+#[cfg(feature = "vhacd")]
+pub use baryx_vhacd as vhacd;
 
 #[cfg(feature = "2d")]
 pub use baryx_2d::geom as geom2d;

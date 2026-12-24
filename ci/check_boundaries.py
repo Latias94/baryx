@@ -29,6 +29,8 @@ ALLOWED_INTERNAL_DEPS: dict[str, set[str]] = {
     "baryx-character": {"baryx-foundation", "baryx-core", "baryx-geom2d", "baryx-geom3d", "baryx-2d", "baryx-3d"},
     "baryx-vehicle": {"baryx-foundation", "baryx-core", "baryx-geom3d", "baryx-3d"},
     "baryx-ragdoll": {"baryx-foundation", "baryx-core", "baryx-geom3d", "baryx-3d"},
+    "baryx-vhacd": {"baryx-foundation", "baryx-geom3d"},
+    "baryx-softbody": {"baryx-foundation", "baryx-core", "baryx-geom3d", "baryx-3d"},
     "baryx": {
         "verim",
         "baryx-foundation",
@@ -38,6 +40,8 @@ ALLOWED_INTERNAL_DEPS: dict[str, set[str]] = {
         "baryx-character",
         "baryx-vehicle",
         "baryx-ragdoll",
+        "baryx-vhacd",
+        "baryx-softbody",
     },
 }
 
@@ -49,6 +53,7 @@ CORE_CRATES: set[str] = {
     "baryx-geom3d",
     "baryx-2d",
     "baryx-3d",
+    "baryx-vhacd",
 }
 
 BANNED_EXTERNAL_DEPS: set[str] = {
@@ -71,6 +76,8 @@ NO_STD_CRATES: list[pathlib.Path] = [
     ROOT / "crates" / "baryx-character" / "src" / "lib.rs",
     ROOT / "crates" / "baryx-vehicle" / "src" / "lib.rs",
     ROOT / "crates" / "baryx-ragdoll" / "src" / "lib.rs",
+    ROOT / "crates" / "baryx-vhacd" / "src" / "lib.rs",
+    ROOT / "crates" / "baryx-softbody" / "src" / "lib.rs",
 ]
 
 FORBID_UNSAFE_LIB_FILES: list[pathlib.Path] = [
@@ -83,6 +90,8 @@ FORBID_UNSAFE_LIB_FILES: list[pathlib.Path] = [
     ROOT / "crates" / "baryx-character" / "src" / "lib.rs",
     ROOT / "crates" / "baryx-vehicle" / "src" / "lib.rs",
     ROOT / "crates" / "baryx-ragdoll" / "src" / "lib.rs",
+    ROOT / "crates" / "baryx-vhacd" / "src" / "lib.rs",
+    ROOT / "crates" / "baryx-softbody" / "src" / "lib.rs",
     ROOT / "tools" / "solver-lab" / "src" / "lib.rs",
     ROOT / "bench" / "src" / "lib.rs",
 ]
