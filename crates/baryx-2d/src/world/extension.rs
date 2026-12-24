@@ -191,40 +191,119 @@ impl Extensions {
 
     pub(super) fn capture_binary(&self, out: &mut Vec<u8>) -> Result<(), PhysicsError> {
         let states: Vec<&dyn WorldExtension> = self.slots.iter().map(|s| s.live.state()).collect();
-        baryx_core::binary::encode_extensions(&states, out)
-    }
-
-    pub(super) fn restore_binary(&mut self, bytes: &[u8]) -> Result<(), PhysicsError> {
-        let records = baryx_core::binary::decode_extensions(bytes)?;
-        if records.len() != self.slots.len()
-            || self.slots.iter().zip(&records).any(|(slot, record)| {
-                slot.schema.id != record.extension_id
-                    || slot.schema.version != record.schema_version
-            })
-        {
-            return Err(PhysicsError::BinaryCapabilityMissing);
+        // Plain extension frames retain the shared v1 representation verbatim.
+        if !self.has_blocks() {
+            return baryx_core::binary::encode_extensions(&states, out);
         }
-        let mut backup = Vec::new();
-        backup
-            .try_reserve(self.slots.len())
-            .map_err(|_| PhysicsError::CapacityExceeded)?;
-        for slot in &self.slots {
-            let mut payload = Vec::new();
-            slot.live.state().capture_tier1(&mut payload);
-            backup.push(payload);
-        }
-        for (slot, record) in self.slots.iter_mut().zip(&records) {
-            if let Err(error) = slot.staging.state_mut().restore_tier1(&record.payload) {
-                for (restore_slot, old) in self.slots.iter_mut().zip(&backup) {
-                    let _ = restore_slot.staging.state_mut().restore_tier1(old);
+        let mut records = Vec::new();
+        baryx_core::binary::encode_extensions(&states, &mut records)?;
+        let mut w = baryx_foundation::binary::BinaryWriter::new(out);
+        w.u64(records.len() as u64)?;
+        w.bytes(&records)?;
+        // Hosts own Tier-1 bytes. The engine owns row caches and dependency order.
+        for slot in self.slots.iter().filter(|s| s.schema.count != 0) {
+            w.u8(slot.active as u8)?;
+            w.u8(slot.schema.count)?;
+            for row in &slot.rows[..slot.schema.count as usize] {
+                for v in values(row) {
+                    w.finite_f32(v)?;
                 }
-                return Err(error);
+            }
+            w.u64(slot.owners.len() as u64)?;
+            for owner in &slot.owners {
+                let (tag, id) = match owner {
+                    SolverOwner::Rigid(i) => (0, i),
+                    SolverOwner::Articulation(i) => (1, i),
+                };
+                w.u8(tag)?;
+                w.u32(*id)?;
             }
         }
-        for slot in &mut self.slots {
-            core::mem::swap(&mut slot.live, &mut slot.staging);
-        }
         Ok(())
+    }
+
+    pub(super) fn restore_binary(
+        &mut self,
+        bytes: &[u8],
+        ids: &IdPool,
+        limits: baryx_foundation::binary::BinaryLimits,
+    ) -> Result<(), PhysicsError> {
+        use baryx_foundation::binary::BinaryReader;
+        let mut r = BinaryReader::new(bytes);
+        let len = if self.has_blocks() {
+            binary::read_len(&mut r, limits.max_total_bytes)?
+        } else {
+            r.remaining()
+        };
+        let raw = r.bytes(len)?;
+        let n = BinaryReader::new(raw).u32()? as usize;
+        if n > raw.len() / 16 {
+            return Err(PhysicsError::BinaryMalformed);
+        }
+        if n != self.slots.len() {
+            return Err(PhysicsError::BinaryCapabilityMissing);
+        }
+        let records = baryx_core::binary::decode_extensions(raw)?;
+        // This registry is an independent clone. Restore inactive payloads too,
+        // without invoking a removal callback while validating a save.
+        self.wake_requests.clear();
+        for (slot, record) in self.slots.iter_mut().zip(records) {
+            let schema = &slot.schema;
+            if schema.id != record.extension_id || schema.version != record.schema_version {
+                return Err(PhysicsError::BinaryCapabilityMissing);
+            }
+            if schema.count != 0 {
+                let active = binary::read_bool(&mut r)?;
+                if schema.count != r.u8()? {
+                    return Err(PhysicsError::BinaryCapabilityMissing);
+                }
+                if active
+                    && schema
+                        .bodies
+                        .iter()
+                        .any(|id| !ids.is_valid(id.index, id.generation))
+                {
+                    return Err(PhysicsError::InvalidHandle);
+                }
+                slot.active = active;
+                slot.owners.clear();
+                slot.rows = Default::default();
+                let rows = &mut slot.rows[..schema.count as usize];
+                for row in rows.iter_mut() {
+                    row.effective_mass = r.finite_f32()?;
+                    row.bias = r.finite_f32()?;
+                    row.softness.bias_rate = r.finite_f32()?;
+                    row.softness.mass_scale = r.finite_f32()?;
+                    row.softness.impulse_scale = r.finite_f32()?;
+                    row.min_impulse = r.finite_f32()?;
+                    row.max_impulse = r.finite_f32()?;
+                    row.impulse = r.finite_f32()?;
+                }
+                validate_rows(rows)?;
+                let owners = binary::count(&mut r, limits.max_total_bytes / 5, 5)?;
+                for _ in 0..owners {
+                    let tag = r.u8()?;
+                    let id = r.u32()?;
+                    slot.owners.push(match tag {
+                        0 if schema.bodies.iter().any(|b| b.index == id) => SolverOwner::Rigid(id),
+                        1 => SolverOwner::Articulation(id),
+                        _ => return Err(PhysicsError::InvalidHandle),
+                    });
+                }
+            }
+            slot.live.state_mut().restore_tier1(&record.payload)?;
+            if slot.live.state().extension_id() != schema.id
+                || slot.live.state().schema_version() != schema.version
+                || slot
+                    .live
+                    .constraint()
+                    .is_some_and(|c| c.bodies() != schema.bodies)
+            {
+                return Err(PhysicsError::InvalidParameter);
+            }
+            slot.staging = slot.live.duplicate();
+        }
+        binary::finish(&r)
     }
     fn insert(&mut self, module: Box<dyn Module>, mut schema: Schema) -> Result<(), PhysicsError> {
         schema.id = module.state().extension_id();

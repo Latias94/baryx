@@ -1,8 +1,26 @@
 #![allow(missing_docs)]
 
-use baryx_2d::{DigestMode, World2d};
+use baryx_2d::core::scheduler::InlineScheduler;
+use baryx_2d::core::solver_sets::SolverConfig;
+use baryx_2d::foundation::math::Vec2;
+use baryx_2d::geom::{Box2d, Capsule2d, ChainSegment2d, ScaledShape2d, Segment2d};
+use baryx_2d::geom::{Circle2d, Shape2d};
+use baryx_2d::{BodyDesc2d, DigestMode, ShapeDesc2d, World2d};
+use baryx_2d::{
+    ContactContext2d, JointDesc2d, JointKind2d, OneWaySurface2d, PhysicsHooks2d, QueryFilter2d,
+    SolverContact2d, WorldExtension,
+};
+#[cfg(feature = "f64-world")]
+use baryx_2d::{World2dF64, foundation::math::DVec2};
 use baryx_foundation::binary::BinaryLimits;
 use baryx_foundation::error::PhysicsError;
+use baryx_foundation::{
+    binary::{WorldKind, decode_frame, encode_frame},
+    bvh::Ray2d,
+    hash::CanonicalHasher,
+    math::Rot2,
+    simd::SimdMode,
+};
 
 #[test]
 fn empty_state_roundtrips_canonically() {
@@ -18,6 +36,50 @@ fn empty_state_roundtrips_canonically() {
     let mut reencoded = Vec::new();
     b.encode_binary_state(&mut reencoded).unwrap();
     assert_eq!(bytes, reencoded);
+}
+
+#[test]
+fn non_empty_state_roundtrips_canonically() {
+    let mut a = World2d::new();
+    let floor = a
+        .create_body(BodyDesc2d::static_at(Vec2::new(0.0, -1.0)))
+        .unwrap();
+    a.attach_shape(
+        floor,
+        ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.5).unwrap())),
+    )
+    .unwrap();
+    let ball = a
+        .create_body(BodyDesc2d::dynamic_at(Vec2::new(0.0, 2.0)))
+        .unwrap();
+    a.attach_shape(
+        ball,
+        ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.5).unwrap())),
+    )
+    .unwrap();
+    for _ in 0..5 {
+        a.step_default(1.0 / 60.0).unwrap();
+    }
+    let mut bytes = Vec::new();
+    a.encode_binary_state(&mut bytes).unwrap();
+    let mut b = World2d::new();
+    b.decode_binary_state(&bytes).unwrap();
+    assert_eq!(
+        a.canonical_digest(DigestMode::ExactInternal).unwrap(),
+        b.canonical_digest(DigestMode::ExactInternal).unwrap()
+    );
+    let mut reencoded = Vec::new();
+    b.encode_binary_state(&mut reencoded).unwrap();
+    assert_eq!(bytes, reencoded);
+    let scheduler = InlineScheduler;
+    for _ in 0..20 {
+        a.step(1.0 / 60.0, &scheduler).unwrap();
+        b.step(1.0 / 60.0, &scheduler).unwrap();
+        assert_eq!(
+            a.canonical_digest(DigestMode::ExactInternal).unwrap(),
+            b.canonical_digest(DigestMode::ExactInternal).unwrap()
+        );
+    }
 }
 
 #[test]
@@ -68,8 +130,6 @@ fn malformed_frames_are_rejected_without_mutation() {
 #[cfg(feature = "f64-world")]
 #[test]
 fn f64_origin_is_part_of_the_authenticated_state() {
-    use baryx_2d::World2dF64;
-    use baryx_foundation::math::{DVec2, Vec2};
     let a = World2dF64::try_with_origin(
         DVec2::new(1.0, -2.0),
         Vec2::new(0.0, -9.81),
@@ -84,4 +144,713 @@ fn f64_origin_is_part_of_the_authenticated_state() {
         a.canonical_digest(DigestMode::ExactInternal).unwrap(),
         b.canonical_digest(DigestMode::ExactInternal).unwrap()
     );
+}
+
+const DT: f32 = 1. / 60.;
+#[derive(Clone)]
+struct Score(u64);
+impl WorldExtension for Score {
+    fn extension_id(&self) -> u32 {
+        17
+    }
+    fn capture_tier1(&self, out: &mut Vec<u8>) {
+        out.extend(self.0.to_le_bytes())
+    }
+    fn restore_tier1(&mut self, bytes: &[u8]) -> Result<(), PhysicsError> {
+        self.0 = u64::from_le_bytes(
+            bytes
+                .try_into()
+                .map_err(|_| PhysicsError::InvalidParameter)?,
+        );
+        if self.0 == u64::MAX {
+            return Err(PhysicsError::InvalidParameter);
+        }
+        Ok(())
+    }
+    fn encode_deterministic(&self, h: &mut CanonicalHasher) {
+        h.push_u64(self.0)
+    }
+}
+struct Hooks;
+impl PhysicsHooks2d for Hooks {
+    fn ordered_pre_solve(&self, _: ContactContext2d, _: &mut SolverContact2d, latch: &mut u32) {
+        *latch += 1;
+    }
+}
+fn rect(x: f32, y: f32) -> Shape2d {
+    Shape2d::Box(Box2d::try_new(Vec2::new(x, y)).unwrap())
+}
+fn ball() -> ShapeDesc2d {
+    ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.5).unwrap()))
+}
+fn config(simd_mode: SimdMode) -> SolverConfig {
+    SolverConfig {
+        simd_mode,
+        enable_determinism_log: true,
+        ..Default::default()
+    }
+}
+
+// Both world types expose the same local creation and mutation API.
+macro_rules! populate {
+    ($w:ident) => {{
+        let w = &mut $w;
+        w.register_extension(Score(123456789)).unwrap();
+        let ground = w
+            .create_body(BodyDesc2d::static_at(-Vec2::Y * 0.5))
+            .unwrap();
+        let floor = w
+            .attach_shape(ground, ShapeDesc2d::new(rect(35., 0.5)))
+            .unwrap();
+        w.set_one_way_surface(
+            floor,
+            Some(OneWaySurface2d {
+                normal: Vec2::Y,
+                tolerance: 0.01,
+            }),
+        )
+        .unwrap();
+        let deck = w
+            .create_body(BodyDesc2d::kinematic_at(Vec2::new(10., 4.)))
+            .unwrap();
+        let mut desc = ShapeDesc2d::new(rect(1., 0.1));
+        desc.material = 12;
+        desc.user_data = 88;
+        w.attach_shape(deck, desc).unwrap();
+        let sleeper = w
+            .create_body(BodyDesc2d::dynamic_at(Vec2::new(-3., 0.5)))
+            .unwrap();
+        w.attach_shape(sleeper, ball()).unwrap();
+        let active = w
+            .create_body(BodyDesc2d {
+                enable_sleep: false,
+                user_data: 42,
+                ..BodyDesc2d::dynamic_at(Vec2::new(0., 0.5))
+            })
+            .unwrap();
+        let mut solid = ShapeDesc2d::new(rect(0.5, 0.5));
+        solid.rolling_resistance = 0.05;
+        solid.enable_hit_events = true;
+        let active_shape = w.attach_shape(active, solid).unwrap();
+        let mut sensor = ball();
+        sensor.is_sensor = true;
+        sensor.local_transform.p = Vec2::Y;
+        w.attach_shape(ground, sensor).unwrap();
+        let shapes = [
+            Shape2d::Capsule(Capsule2d::try_vertical(0.2, 0.3).unwrap()),
+            Shape2d::Polygon(Box2d::try_new(Vec2::splat(0.25)).unwrap().to_polygon()),
+            Shape2d::Segment(Segment2d::try_new(-Vec2::X, Vec2::X).unwrap()),
+            Shape2d::ChainSegment(
+                ChainSegment2d::try_new(-Vec2::X * 2., -Vec2::X, Vec2::X, Vec2::X * 2.).unwrap(),
+            ),
+            Shape2d::Scaled(
+                ScaledShape2d::try_new(rect(0.35, 0.25), Vec2::new(-1.7, 2.))
+                    .unwrap()
+                    .into(),
+            ),
+        ];
+        for (i, s) in shapes.into_iter().enumerate() {
+            let mut d = ShapeDesc2d::new(s);
+            d.local_transform.p = Vec2::new(-20. + 3. * i as f32, 4.);
+            w.attach_shape(ground, d).unwrap();
+        }
+        for i in 0..5 {
+            let p = Vec2::new(4. + 2. * i as f32, 8.);
+            let body = w.create_body(BodyDesc2d::dynamic_at(p)).unwrap();
+            w.attach_shape(body, ball()).unwrap();
+            let a = p + Vec2::Y * 0.5;
+            let mut joint = match i {
+                0 => JointDesc2d::revolute(ground, body, a, Vec2::ZERO),
+                1 => JointDesc2d::distance(ground, body, a + Vec2::Y, Vec2::ZERO, 1.),
+                2 => JointDesc2d::weld(ground, body, a, Vec2::ZERO),
+                _ => JointDesc2d {
+                    kind: if i == 3 {
+                        JointKind2d::Prismatic {
+                            local_anchor_a: a,
+                            local_anchor_b: Vec2::ZERO,
+                            local_axis_a: Vec2::X,
+                            reference_angle: 0.,
+                            enable_limit: true,
+                            lower_translation: -0.5,
+                            upper_translation: 0.5,
+                            enable_motor: true,
+                            motor_speed: 0.1,
+                            max_motor_force: 5.,
+                        }
+                    } else {
+                        JointKind2d::Motor {
+                            linear_offset: a,
+                            angular_offset: 0.,
+                            max_force: 15.,
+                            max_torque: 8.,
+                            correction_factor: 0.3,
+                        }
+                    },
+                    ..JointDesc2d::weld(ground, body, a, Vec2::ZERO)
+                },
+            };
+            joint.hertz = 12.;
+            joint.user_data = i;
+            joint.collide_connected = i == 2;
+            w.create_joint(joint).unwrap();
+        }
+        // Reuse all three pools and leave a nontrivial free list at the fork.
+        for _ in 0..2 {
+            let mut ids = Vec::new();
+            for _ in 0..2 {
+                let id = w
+                    .create_body(BodyDesc2d::dynamic_at(Vec2::Y * 20.))
+                    .unwrap();
+                w.attach_shape(id, ball()).unwrap();
+                w.create_joint(JointDesc2d::revolute(ground, id, Vec2::ZERO, Vec2::ZERO))
+                    .unwrap();
+                ids.push(id);
+            }
+            for id in ids.into_iter().rev() {
+                w.destroy_body(id).unwrap();
+            }
+        }
+        for _ in 0..59 {
+            w.step(DT, &InlineScheduler).unwrap();
+        }
+        w.step_with_hooks(DT, &InlineScheduler, &Hooks).unwrap();
+        assert_eq!(w.is_body_awake(sleeper), Some(false));
+        assert_eq!(w.is_body_awake(active), Some(true));
+        let mut warm = false;
+        w.visit_contact_manifolds(|a, b, m| {
+            if a == active_shape || b == active_shape {
+                warm |= m.points().iter().any(|p| p.normal_impulse > 0.);
+            }
+        });
+        assert!(warm);
+        w.apply_force(active, Vec2::X).unwrap();
+        w.request_drop_through(active, floor).unwrap();
+        (sleeper, active, deck)
+    }};
+}
+fn scene(mode: SimdMode) -> (World2d, [baryx_foundation::id::BodyId; 2]) {
+    let mut w = World2d::try_with_config(-Vec2::Y * 9.81, config(mode)).unwrap();
+    let (s, a, k) = populate!(w);
+    w.ignore_body_pair(k, a).unwrap();
+    w.set_kinematic_target(k, Vec2::new(10.05, 4.), Rot2::IDENTITY)
+        .unwrap();
+    w.sync_queries();
+    (w, [s, a])
+}
+macro_rules! bytes {
+    ($w:expr) => {{
+        let mut v = Vec::new();
+        $w.encode_binary_state(&mut v).unwrap();
+        v
+    }};
+}
+macro_rules! compare {
+    ($a:ident,$b:ident,$ray:expr,$tick:expr) => {{
+        assert_eq!(
+            $a.canonical_digest(DigestMode::ExactInternal).unwrap(),
+            $b.canonical_digest(DigestMode::ExactInternal).unwrap(),
+            "tick {}",
+            $tick
+        );
+        assert_eq!($a.events().contacts, $b.events().contacts);
+        assert_eq!($a.events().sensors, $b.events().sensors);
+        assert_eq!($a.events().quarantined, $b.events().quarantined);
+        assert_eq!($a.events().broken_joints, $b.events().broken_joints);
+        assert_eq!($a.moved_bodies(), $b.moved_bodies());
+        let ray = $ray;
+        let hit = ray(&$a).unwrap();
+        let restored = ray(&$b).unwrap();
+        assert_eq!(hit, restored);
+        assert_eq!(hit.t.to_bits(), restored.t.to_bits());
+        assert_eq!(hit.point.x.to_bits(), restored.point.x.to_bits());
+        assert_eq!(hit.point.y.to_bits(), restored.point.y.to_bits());
+        assert_eq!(hit.normal.x.to_bits(), restored.normal.x.to_bits());
+        assert_eq!(hit.normal.y.to_bits(), restored.normal.y.to_bits());
+        // Includes signed zero in all event and move fields.
+        assert_eq!(bytes!($a), bytes!($b), "tick {}", $tick);
+    }};
+}
+macro_rules! replay {
+    ($a:ident,$b:ident,$sleep:ident,$active:ident,$delta:expr,$ray:expr) => {{
+        let frame = bytes!($a);
+        println!("{} bytes at tick {}", frame.len(), $a.step_index());
+        $b.register_extension(Score(0)).unwrap();
+        $b.decode_binary_state(&frame).unwrap();
+        assert_eq!($b.extension::<Score>(17).unwrap().0, 123456789);
+        compare!($a, $b, $ray, 0);
+        let mut spawned = None;
+        for tick in 1..=1000 {
+            if tick == 100 || tick == 700 {
+                let mut handles = Vec::new();
+                for w in [&mut $a, &mut $b] {
+                    let id = w
+                        .create_body(BodyDesc2d::dynamic_at(Vec2::new(1., 3.)))
+                        .unwrap();
+                    let shape = w.attach_shape(id, ball()).unwrap();
+                    let j = w
+                        .create_joint(JointDesc2d::distance(
+                            $sleep,
+                            id,
+                            Vec2::ZERO,
+                            Vec2::ZERO,
+                            4.,
+                        ))
+                        .unwrap();
+                    assert!(id.generation > 1 && shape.generation > 1 && j.generation > 1);
+                    handles.push((id, shape, j));
+                    w.apply_impulse($sleep, Vec2::Y * 3.).unwrap();
+                    w.apply_impulse($active, Vec2::X).unwrap();
+                }
+                assert_eq!(handles[0], handles[1]);
+                spawned = Some(handles[0]);
+            }
+            if tick == 150 || tick == 750 {
+                let (id, shape, j) = spawned.take().unwrap();
+                for w in [&mut $a, &mut $b] {
+                    w.destroy_joint(j).unwrap();
+                    w.detach_shape(shape).unwrap();
+                    w.destroy_body(id).unwrap();
+                }
+            }
+            if tick == 333 {
+                $a.shift_origin($delta).unwrap();
+                $b.shift_origin($delta).unwrap();
+            }
+            $a.step(DT, &InlineScheduler).unwrap();
+            $b.step(DT, &InlineScheduler).unwrap();
+            compare!($a, $b, $ray, tick);
+        }
+        let final_frame = bytes!($a);
+        $b.decode_binary_state(&final_frame).unwrap();
+        compare!($a, $b, $ray, 1000);
+    }};
+}
+#[test]
+fn replay_1000_f32() {
+    let (mut a, [s, m]) = scene(SimdMode::Scalar4);
+    let mut b = World2d::new();
+    replay!(a, b, s, m, Vec2::X, |w: &World2d| w.cast_ray(
+        Ray2d {
+            origin: Vec2::new(-3., 10.),
+            dir: -Vec2::Y,
+            max_t: 20.
+        },
+        QueryFilter2d::ALL
+    ));
+}
+#[cfg(feature = "f64-world")]
+fn hybrid_scene(mode: SimdMode, base: DVec2) -> (World2dF64, [baryx_foundation::id::BodyId; 2]) {
+    let mut a = World2dF64::try_with_origin(base, -Vec2::Y * 9.81, config(mode)).unwrap();
+    let (s, m, k) = populate!(a);
+    a.set_kinematic_target(k, base + DVec2::new(10.000_000_1, 4.), Rot2::IDENTITY)
+        .unwrap();
+    a.shift_origin(DVec2::new(0.125, 0.)).unwrap();
+    a.sync_queries();
+    (a, [s, m])
+}
+#[test]
+#[cfg(feature = "f64-world")]
+fn replay_1000_hybrid() {
+    let base = DVec2::new(50_000.000_000_03, 0.);
+    let (mut a, [s, m]) = hybrid_scene(SimdMode::Wide4, base);
+    let mut b = World2dF64::new();
+    replay!(a, b, s, m, DVec2::new(2.25, 0.), |w: &World2dF64| w
+        .cast_ray_f64(
+            base + DVec2::new(-3., 10.),
+            -Vec2::Y,
+            20.,
+            QueryFilter2d::ALL
+        ));
+    assert_eq!(a.moved_bodies_f64(), b.moved_bodies_f64());
+}
+#[test]
+fn same_bytes_across_backends() {
+    let baseline = bytes!(scene(SimdMode::Scalar4).0);
+    for mode in [SimdMode::Auto, SimdMode::Wide4] {
+        assert_eq!(baseline, bytes!(scene(mode).0));
+    }
+    #[cfg(feature = "f64-world")]
+    {
+        let base = DVec2::new(50_000.000_000_03, 0.);
+        let baseline = bytes!(hybrid_scene(SimdMode::Scalar4, base).0);
+        for mode in [SimdMode::Auto, SimdMode::Wide4] {
+            assert_eq!(baseline, bytes!(hybrid_scene(mode, base).0));
+        }
+    }
+}
+
+// Reframe each mutation so the checksum cannot mask a decoder error.
+fn corrupt(bytes: &[u8], kind: WorldKind, tag: &[u8; 4], edit: impl FnOnce(&mut [u8])) -> Vec<u8> {
+    let f = decode_frame(bytes, kind, BinaryLimits::default()).unwrap();
+    let mut payload = f.payload.to_vec();
+    let mut cursor = payload.as_mut_slice();
+    loop {
+        let n = u64::from_le_bytes(cursor[8..16].try_into().unwrap()) as usize;
+        if &cursor[..4] == tag {
+            edit(&mut cursor[16..16 + n]);
+            break;
+        }
+        cursor = &mut cursor[16 + n..];
+    }
+    let mut out = Vec::new();
+    encode_frame(&mut out, kind, f.required_capabilities, &payload).unwrap();
+    out
+}
+macro_rules! reject {
+    ($w:ident,$result:expr,$err:expr) => {{
+        let before = bytes!($w);
+        let digest = $w.canonical_digest(DigestMode::ExactInternal).unwrap();
+        assert_eq!($result, Err($err));
+        assert_eq!(
+            $w.canonical_digest(DigestMode::ExactInternal).unwrap(),
+            digest
+        );
+        assert_eq!(bytes!($w), before);
+    }};
+}
+#[test]
+fn nonempty_failures_are_atomic() {
+    use PhysicsError::*;
+    let bytes = bytes!(scene(SimdMode::Auto).0);
+    let mut w = World2d::new();
+    w.create_body(BodyDesc2d::dynamic_at(Vec2::X)).unwrap();
+    reject!(w, w.decode_binary_state(&bytes), BinaryCapabilityMissing);
+    w.register_extension(Score(45)).unwrap();
+    for cut in [0, 12, 56, 57, bytes.len() / 2, bytes.len() - 1] {
+        reject!(w, w.decode_binary_state(&bytes[..cut]), BinaryMalformed);
+    }
+    let mut bad = bytes.clone();
+    bad[58] ^= 1;
+    reject!(w, w.decode_binary_state(&bad), BinaryChecksum);
+    for limits in [
+        BinaryLimits {
+            max_bodies: 1,
+            ..Default::default()
+        },
+        BinaryLimits {
+            max_shapes: 1,
+            ..Default::default()
+        },
+        BinaryLimits {
+            max_joints: 1,
+            ..Default::default()
+        },
+        BinaryLimits {
+            max_vertices: 2,
+            ..Default::default()
+        },
+        BinaryLimits {
+            max_sections: 6,
+            ..Default::default()
+        },
+    ] {
+        reject!(
+            w,
+            w.decode_binary_state_with_limits(&bytes, limits),
+            CapacityExceeded
+        );
+    }
+    macro_rules! check {
+        ($tag:expr,$edit:expr,$err:expr) => {{
+            let bad = corrupt(&bytes, WorldKind::World2d, $tag, $edit);
+            reject!(w, w.decode_binary_state(&bad), $err);
+        }};
+    }
+    check!(
+        b"META",
+        |s| s[40..44].copy_from_slice(&f32::NAN.to_le_bytes()),
+        NonFinite
+    );
+    // Break a generation in each pool, including the joint pool whose live
+    // entries are addressed by slot rather than by an embedded JointId.
+    for pool in 0..3 {
+        check!(
+            b"META",
+            |s| {
+                let mut start =
+                    52 + u32::from_le_bytes(s[48..52].try_into().unwrap()) as usize + 24;
+                for _ in 0..pool {
+                    let n = u64::from_le_bytes(s[start + 8..start + 16].try_into().unwrap());
+                    start += 16 + n as usize * 4;
+                }
+                s[start + 16] ^= 2;
+            },
+            InvalidHandle
+        );
+    }
+    check!(b"BODY", |s| s[..8].fill(255), CapacityExceeded);
+    check!(b"BODY", |s| s[16] |= 3, InvalidHandle);
+    check!(
+        b"BODY",
+        |s| {
+            let n = u64::from_le_bytes(s[..8].try_into().unwrap()) as usize;
+            let link = 24 + 24 * n + 116;
+            s[link..link + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        },
+        InvalidHandle
+    );
+    check!(b"SHAP", |s| s[9..13].fill(0), InvalidHandle);
+    check!(b"SHAP", |s| s[17..21].fill(0), InvalidHandle);
+    check!(b"SHAP", |s| s[21] = 255, BinaryMalformed);
+    check!(
+        b"SHAP",
+        |s| {
+            s[21] = 6;
+            s[30] = 6;
+        },
+        BinaryMalformed
+    );
+    check!(b"CNST", |s| s[9..13].fill(0), InvalidHandle);
+    check!(b"CNST", |s| s[25] = 255, BinaryMalformed);
+    check!(b"ISLS", |s| s[12..16].fill(255), InvalidHandle);
+    check!(b"EEXT", |s| s[4] ^= 1, BinaryCapabilityMissing);
+    // The extension writes its value before returning this error.
+    check!(b"EEXT", |s| s[20..28].fill(255), InvalidParameter);
+    // Reach the final digest check after a successful extension restore.
+    check!(b"META", |s| s[0] ^= 1, BinaryMalformed);
+    assert_eq!(w.extension::<Score>(17).unwrap().0, 45);
+    #[cfg(feature = "f64-world")]
+    {
+        let mut h = World2dF64::new();
+        h.register_extension(Score(99)).unwrap();
+        h.create_body(BodyDesc2d::dynamic_at(Vec2::Y)).unwrap();
+        reject!(h, h.decode_binary_state(&bytes), BinarySchema);
+        let frame = bytes!(h);
+        let bad = corrupt(&frame, WorldKind::World2dF64, b"BODY", |s| {
+            let end = s.len();
+            s[end - 8..].copy_from_slice(&f64::INFINITY.to_le_bytes());
+        });
+        reject!(h, h.decode_binary_state(&bad), NonFinite);
+        let bad = corrupt(&frame, WorldKind::World2dF64, b"META", |s| s[0] ^= 1);
+        reject!(h, h.decode_binary_state(&bad), BinaryMalformed);
+    }
+}
+#[test]
+fn pending_exits_keep_the_retired_generation() {
+    let mut a = World2d::new();
+    let floor = a.create_body(BodyDesc2d::static_at(Vec2::ZERO)).unwrap();
+    let visitor = a
+        .create_body(BodyDesc2d::dynamic_at(Vec2::Y * 0.8))
+        .unwrap();
+    a.attach_shape(floor, ball()).unwrap();
+    let mut sensor = ball();
+    sensor.is_sensor = true;
+    a.attach_shape(floor, sensor).unwrap();
+    let old = a.attach_shape(visitor, ball()).unwrap();
+    a.step_default(DT).unwrap();
+    assert_eq!(a.events().contacts.len(), 1);
+    assert_eq!(a.events().sensors.len(), 1);
+    // No joints. Skip the joint and contact counts, retired bit and pair key.
+    let bad = corrupt(&bytes!(a), WorldKind::World2d, b"CNST", |s| {
+        s[25..29].fill(0)
+    });
+    reject!(a, a.decode_binary_state(&bad), PhysicsError::InvalidHandle);
+    a.destroy_body(visitor).unwrap();
+    let replacement = a.create_body(BodyDesc2d::dynamic_at(Vec2::Y * 5.)).unwrap();
+    let new = a.attach_shape(replacement, ball()).unwrap();
+    assert_eq!(new.index, old.index);
+    assert_ne!(new, old);
+    let mut b = World2d::new();
+    b.decode_binary_state(&bytes!(a)).unwrap();
+    assert_eq!(bytes!(a), bytes!(b));
+    for expected in [1, 0] {
+        a.step_default(DT).unwrap();
+        b.step_default(DT).unwrap();
+        assert_eq!(bytes!(a), bytes!(b));
+        assert_eq!(b.events().contacts.len(), expected);
+        assert_eq!(b.events().sensors.len(), expected);
+        if expected == 1 {
+            assert_eq!(b.events().contacts[0].shape_b, old);
+            assert_eq!(b.events().sensors[0].visitor_body, visitor);
+            assert!(!b.events().sensors[0].entered);
+        }
+    }
+}
+
+#[test]
+fn reflected_scaled_primitives_rebake_exactly() {
+    let mut a = World2d::new();
+    let ground = a.create_body(BodyDesc2d::static_at(Vec2::ZERO)).unwrap();
+    let p = Vec2::new(0.15, -0.31);
+    for shape in [
+        Shape2d::Circle(Circle2d::try_new_at(p, 0.73).unwrap()),
+        Shape2d::Capsule(Capsule2d::try_from_segment(p, Vec2::X, 0.13).unwrap()),
+        rect(0.25, 0.11),
+        Shape2d::Segment(Segment2d::try_new(p, Vec2::X).unwrap()),
+        Shape2d::ChainSegment(ChainSegment2d::try_new(-Vec2::X, p, Vec2::X, Vec2::X * 2.).unwrap()),
+        Shape2d::Polygon(Box2d::try_new(Vec2::new(1.25, 0.61)).unwrap().to_polygon()),
+    ] {
+        let scale = if matches!(shape, Shape2d::Circle(_) | Shape2d::Capsule(_)) {
+            Vec2::new(-1.3, 1.3)
+        } else {
+            Vec2::new(1.12, -2.35)
+        };
+        let scaled = ScaledShape2d::try_new(shape, scale).unwrap();
+        a.attach_shape(ground, ShapeDesc2d::new(Shape2d::Scaled(scaled.into())))
+            .unwrap();
+    }
+    let mut b = World2d::new();
+    b.decode_binary_state(&bytes!(a)).unwrap();
+    assert_eq!(bytes!(a), bytes!(b));
+}
+
+#[test]
+fn quarantine_disabled_and_unsorted_active_edits_roundtrip() {
+    let mut a = World2d::new();
+    let ground = a.create_body(BodyDesc2d::static_at(Vec2::ZERO)).unwrap();
+    let id = a.create_body(BodyDesc2d::dynamic_at(Vec2::X)).unwrap();
+    a.create_joint(JointDesc2d::distance(
+        ground,
+        id,
+        Vec2::ZERO,
+        Vec2::ZERO,
+        1.,
+    ))
+    .unwrap();
+    a.apply_force(id, Vec2::X * f32::MAX).unwrap();
+    a.step_default(16.).unwrap();
+    assert_eq!(a.events().quarantined[0].body_id, id);
+    let early = a.create_body(BodyDesc2d::dynamic_at(Vec2::X * 3.)).unwrap();
+    a.create_body(BodyDesc2d::dynamic_at(Vec2::X * 4.)).unwrap();
+    a.set_body_enabled(early, false).unwrap();
+    a.set_body_enabled(early, true).unwrap();
+    let disabled = a.create_body(BodyDesc2d::kinematic_at(Vec2::Y)).unwrap();
+    a.attach_shape(disabled, ball()).unwrap();
+    a.set_body_enabled(disabled, false).unwrap();
+    a.attach_shape(ground, ball()).unwrap();
+    let mut b = World2d::new();
+    b.decode_binary_state(&bytes!(a)).unwrap();
+    assert_eq!(bytes!(a), bytes!(b));
+    a.step_default(DT).unwrap();
+    b.step_default(DT).unwrap();
+    assert_eq!(bytes!(a), bytes!(b));
+}
+
+#[test]
+fn registered_constraint_restores_rows_and_inactive_state() {
+    use baryx_2d::{ConstraintStageContext, SolverOwner, UserConstraint, foundation::id::BodyId};
+    #[derive(Clone)]
+    struct Block([BodyId; 1], Score);
+    impl WorldExtension for Block {
+        fn extension_id(&self) -> u32 {
+            71
+        }
+        fn capture_tier1(&self, out: &mut Vec<u8>) {
+            self.1.capture_tier1(out)
+        }
+        fn restore_tier1(&mut self, bytes: &[u8]) -> Result<(), PhysicsError> {
+            self.1.restore_tier1(bytes)
+        }
+        fn encode_deterministic(&self, h: &mut CanonicalHasher) {
+            self.1.encode_deterministic(h)
+        }
+    }
+    impl UserConstraint for Block {
+        fn bodies(&self) -> &[BodyId] {
+            &self.0
+        }
+        fn collect_dependencies(&self, out: &mut Vec<SolverOwner>) {
+            out.push(SolverOwner::Articulation(7));
+        }
+        fn solve_rows(&mut self, ctx: &mut ConstraintStageContext<'_>) {
+            self.1.0 += 1;
+            ctx.rows_mut()[0].impulse += 0.125;
+        }
+        fn on_removed(&mut self) {
+            self.1.0 += 10;
+        }
+    }
+    let make = || {
+        let mut w = World2d::new();
+        let id = w.create_body(BodyDesc2d::dynamic_at(Vec2::Y)).unwrap();
+        w.register_user_constraint(Block([id], Score(0)), 1, 5)
+            .unwrap();
+        w
+    };
+    let mut a = make();
+    let mut b = make();
+    for _ in 0..10 {
+        a.step_default(DT).unwrap();
+    }
+    let live = bytes!(a);
+    b.decode_binary_state(&live).unwrap();
+    assert_eq!(live, bytes!(b));
+    a.step_default(DT).unwrap();
+    b.step_default(DT).unwrap();
+    assert_eq!(bytes!(a), bytes!(b));
+    a.remove_user_constraint(71).unwrap();
+    let mut c = make();
+    c.decode_binary_state(&bytes!(a)).unwrap();
+    assert!(c.extension::<Block>(71).is_none());
+    assert_eq!(bytes!(a), bytes!(c));
+    c.decode_binary_state(&live).unwrap();
+    assert_eq!(live, bytes!(c));
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn worker_counts_preserve_bytes_after_restore() {
+    use baryx_2d::core::scheduler::ResidentThreadPool;
+    let (mut a, _) = scene(SimdMode::Scalar4);
+    let saved = bytes!(a);
+    for _ in 0..4 {
+        a.step_default(DT).unwrap();
+    }
+    let expected = bytes!(a);
+    for workers in 1..=16 {
+        let pool = ResidentThreadPool::new(workers);
+        let mut b = World2d::new();
+        b.register_extension(Score(0)).unwrap();
+        b.decode_binary_state(&saved).unwrap();
+        for _ in 0..4 {
+            b.step(DT, &pool).unwrap();
+        }
+        assert_eq!(expected, bytes!(b), "{workers} workers");
+    }
+}
+
+#[test]
+fn original_empty_two_section_frames_remain_readable() {
+    use baryx_foundation::binary::{BinaryWriter, append_section};
+    let plain = World2d::new();
+    let mut meta = Vec::new();
+    let mut w = BinaryWriter::new(&mut meta);
+    w.bytes(&plain.canonical_digest(DigestMode::ExactInternal).unwrap())
+        .unwrap();
+    w.u64(0).unwrap();
+    w.finite_f32(plain.gravity().x).unwrap();
+    w.finite_f32(plain.gravity().y).unwrap();
+    let mut cfg = Vec::new();
+    baryx_2d::core::binary::encode_solver_config(&mut cfg, SolverConfig::default()).unwrap();
+    w.u32(cfg.len() as u32).unwrap();
+    w.bytes(&cfg).unwrap();
+    for _ in 0..9 {
+        w.u64(0).unwrap();
+    }
+    let legacy = |kind, hybrid: bool| {
+        let mut m = meta.clone();
+        m.push(hybrid as u8);
+        if hybrid {
+            m.extend(50_000.0_f64.to_le_bytes());
+            m.extend(0.0_f64.to_le_bytes());
+        }
+        let mut payload = Vec::new();
+        append_section(&mut payload, u32::from_le_bytes(*b"META"), 1, &m).unwrap();
+        append_section(&mut payload, u32::from_le_bytes(*b"EEXT"), 1, &[0; 4]).unwrap();
+        let mut bytes = Vec::new();
+        encode_frame(&mut bytes, kind, 0, &payload).unwrap();
+        bytes
+    };
+    let mut w = World2d::new();
+    w.create_body(BodyDesc2d::dynamic_at(Vec2::Y)).unwrap();
+    w.decode_binary_state(&legacy(WorldKind::World2d, false))
+        .unwrap();
+    assert_eq!(bytes!(w), bytes!(plain));
+    #[cfg(feature = "f64-world")]
+    {
+        let mut h = World2dF64::new();
+        h.decode_binary_state(&legacy(WorldKind::World2dF64, true))
+            .unwrap();
+        assert_eq!(h.origin(), DVec2::new(50_000., 0.));
+    }
 }
