@@ -91,7 +91,7 @@ jobs:
       - name: Check auxiliary workspaces
         run: |
           cargo nextest run --locked --manifest-path tools/solver-lab/Cargo.toml --config-file .config/nextest.toml --profile ci
-          cargo check --locked --manifest-path bench/Cargo.toml --all-targets
+          cargo check --locked --manifest-path bench/Cargo.toml --all-targets --all-features
           cargo test --locked --manifest-path website/wasm-demo/Cargo.toml --lib
 
   wasm:
@@ -131,6 +131,9 @@ jobs:
           cargo check --locked --target wasm32-unknown-unknown -p baryx-vehicle --no-default-features
           cargo check --locked --target wasm32-unknown-unknown -p baryx-ragdoll --no-default-features
           cargo check --locked --target wasm32-unknown-unknown -p baryx-ragdoll --no-default-features --features articulation
+          cargo check --locked --target wasm32-unknown-unknown -p baryx-vhacd --no-default-features
+          cargo check --locked --target wasm32-unknown-unknown -p baryx-softbody --no-default-features
+          cargo check --locked --target wasm32-unknown-unknown -p baryx-softbody --no-default-features --features f64-world
 
       - name: Check WASM32 simd128 targets
         env:
@@ -139,6 +142,7 @@ jobs:
           cargo check --locked --target wasm32-unknown-unknown -p verim --no-default-features
           cargo check --locked --target wasm32-unknown-unknown -p baryx-2d --no-default-features
           cargo check --locked --target wasm32-unknown-unknown -p baryx-3d --no-default-features
+          cargo check --locked --target wasm32-unknown-unknown -p baryx-softbody --no-default-features
 
       - name: Check verim on bare-metal scalar targets
         run: |
