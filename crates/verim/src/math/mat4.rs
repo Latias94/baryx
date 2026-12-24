@@ -300,7 +300,7 @@ impl Mat4 {
     /// makes the matrix numerically singular at binary64 precision.
     pub fn inverse_or_zero(self) -> Self {
         if !self.is_finite() {
-            return Self::invalid_inverse();
+            return Self::ZERO;
         }
         let [x, y, z, w] = self.wide_columns();
         let xy = Minors::new(x, y);
@@ -310,7 +310,7 @@ impl Mat4 {
         let determinant = terms.into_iter().sum::<f64>();
         let error_bound = (8.0 * f64::EPSILON) * terms.into_iter().map(abs_f64).sum::<f64>();
         if abs_f64(determinant) <= error_bound {
-            return Self::invalid_inverse();
+            return Self::ZERO;
         }
 
         let scale = 1.0 / determinant;
@@ -334,14 +334,8 @@ impl Mat4 {
         if inverse.is_finite() {
             inverse
         } else {
-            Self::invalid_inverse()
+            Self::ZERO
         }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn invalid_inverse() -> Self {
-        Self::ZERO
     }
 
     /// Returns whether all components are finite.

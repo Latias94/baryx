@@ -33,13 +33,9 @@ pub use rollback::*;
 type Res<T = ()> = Result<T, PhysicsError>;
 const MOUNTED: u32 = 1 << 12;
 const BAD: PhysicsError = PhysicsError::InvalidHandle;
-// ADR-0014: on x86-64, four lanes keep the 3D patch kernel within the
-// register budget. Geometry and queries still select their own native width.
+// Use the requested SIMD mode directly; Wave A eliminated out-of-line AVX2
+// trampolines so native 8-wide beats 4-wide across B1, B2, B3, and B6.
 fn solver_mode(mode: SimdMode) -> SimdMode {
-    #[cfg(target_arch = "x86_64")]
-    if mode == SimdMode::Auto {
-        return SimdMode::Wide4;
-    }
     mode
 }
 /// Single precision physics world.

@@ -245,15 +245,9 @@ impl Vec3 {
     #[inline(always)]
     pub fn normalize_or_zero(self) -> Self {
         let len_sq = self.length_squared();
-        if len_sq > SUBNORMAL_FLUSH_THRESHOLD && len_sq < f32::INFINITY {
+        if len_sq.is_finite() && len_sq > SUBNORMAL_FLUSH_THRESHOLD {
             return self * (1.0 / sqrt_f32(len_sq));
         }
-        self.normalize_rescaled()
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn normalize_rescaled(self) -> Self {
         let scale = max_f32(max_f32(abs_f32(self.x), abs_f32(self.y)), abs_f32(self.z));
         if !self.is_finite() || scale == 0.0 {
             return Self::ZERO;

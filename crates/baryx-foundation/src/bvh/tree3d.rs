@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 use super::node::{
     ALL_FILTERS_OPEN_BIT, Bvh4Node3d, CHILD_INDEX_MASK, CollisionFilter, EMPTY_SLOT, IS_LEAF_BIT,
 };
-use super::slab::{padded_limit, ray_axis_slab};
+use super::slab::{PreparedRay3d, padded_limit};
 use crate::math::{
     Aabb3, DVec3, Vec3, abs_f64, canonicalize_zero_f32, canonicalize_zero_f64, max_f32, max_f64,
     min_f32, min_f64,
@@ -742,45 +742,38 @@ impl<F: FnMut(u32)> Simd4Dispatch for AabbQuery3d<'_, F> {
 }
 
 #[inline(always)]
-pub(super) fn ray_node<S: Simd4>(
+pub(super) fn ray_node_prepared<S: Simd4>(
     s: S,
     node: &Bvh4Node3d,
-    ray: Ray3d,
+    ray: PreparedRay3d<S>,
     q_filters: S::U32s,
-    best_t_pad: f32,
+    best_t_pad: S::F32s,
 ) -> (u32, S::F32s) {
-    let zero_u = s.splat_u32(0);
-    let zero_f = s.splat_f32(0.0);
-    let (tx_min, tx_max, vx) = ray_axis_slab(
+    let constants = (ray.pad, ray.inf);
+    let (t_enter, t_exit, vx) = ray.x.slab(
         s,
-        ray.origin.x,
-        ray.dir.x,
         s.load_f32s(&node.min_x),
         s.load_f32s(&node.max_x),
+        (ray.zero_f, best_t_pad),
+        constants,
     );
-    let (ty_min, ty_max, vy) = ray_axis_slab(
+    let (t_enter, t_exit, vy) = ray.y.slab(
         s,
-        ray.origin.y,
-        ray.dir.y,
         s.load_f32s(&node.min_y),
         s.load_f32s(&node.max_y),
+        (t_enter, t_exit),
+        constants,
     );
-    let (tz_min, tz_max, vz) = ray_axis_slab(
+    let (t_enter, t_exit, vz) = ray.z.slab(
         s,
-        ray.origin.z,
-        ray.dir.z,
         s.load_f32s(&node.min_z),
         s.load_f32s(&node.max_z),
-    );
-
-    let t_enter = s.max(s.max(s.max(tx_min, ty_min), tz_min), zero_f);
-    let t_exit = s.min(
-        s.min(s.min(tx_max, ty_max), tz_max),
-        s.splat_f32(best_t_pad),
+        (t_enter, t_exit),
+        constants,
     );
 
     let mem = s.load_u32s(&node.memberships);
-    let mem_ok = s.mask_not(s.cmp_eq_u32(s.bit_and_u32(mem, q_filters), zero_u));
+    let mem_ok = s.mask_not(s.cmp_eq_u32(s.bit_and_u32(mem, q_filters), ray.zero_u));
     let hit = s.mask_and(
         s.mask_and(s.mask_and(vx, vy), vz),
         s.mask_and(s.cmp_le(t_enter, t_exit), mem_ok),
@@ -805,17 +798,19 @@ where
     #[inline(always)]
     fn call<S: Simd4>(self, s: S) -> Self::Output {
         let q_filters = s.splat_u32(self.filter.filters);
+        let prepared = PreparedRay3d::new(s, self.ray.origin, self.ray.dir, self.tree.root_bounds);
         let mut best: Option<RayHit3d> = None;
         let mut best_t = self.ray.max_t;
+        let mut best_t_pad = padded_limit(best_t);
+        let mut best_t_pad_v = s.splat_f32(best_t_pad);
 
-        let mut stack = [(0usize, 0.0f32); TRAVERSAL_STACK_CAP];
+        let mut stack = [(0usize, 0.0f32); 64];
         let mut sp = 1usize;
         stack[0] = (0, 0.0);
 
         while sp > 0 {
             sp -= 1;
             let (node_idx, node_t) = stack[sp];
-            let best_t_pad = padded_limit(best_t);
             // Single-pass deterministic tie-breaking: strict `>` with conservative ULP pad preserves
             // equidistant ties even under reciprocal rounding!
             if node_t > best_t_pad {
@@ -823,7 +818,7 @@ where
             }
 
             let node = &self.tree.nodes[node_idx];
-            let (mask, t_enter) = ray_node(s, node, self.ray, q_filters, best_t_pad);
+            let (mask, t_enter) = ray_node_prepared(s, node, prepared, q_filters, best_t_pad_v);
             if mask == 0 {
                 continue;
             }
@@ -849,7 +844,7 @@ where
                     continue;
                 }
                 let entry_t = t_arr[slot];
-                if entry_t > padded_limit(best_t) {
+                if entry_t > best_t_pad {
                     continue;
                 }
                 if (cid & IS_LEAF_BIT) != 0 {
@@ -870,6 +865,8 @@ where
                         if is_better {
                             let canon_t = canonicalize_zero_f32(hit_t);
                             best_t = canon_t;
+                            best_t_pad = padded_limit(canon_t);
+                            best_t_pad_v = s.splat_f32(best_t_pad);
                             best = Some(RayHit3d {
                                 t: canon_t,
                                 leaf_id: leaf.leaf_id,

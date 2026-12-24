@@ -389,54 +389,264 @@ impl<F: FnMut(u32) -> Option<f32>> Simd4Dispatch for ClosestRay<'_, F> {
     type Output = ();
     #[inline(always)]
     fn call<S: Simd4>(mut self, s: S) {
-        use super::slab::padded_limit;
+        use super::slab::{PreparedRay3d, padded_limit};
         let filters = s.splat_u32(self.filter.filters);
-        let mut limit = padded_limit(self.ray.max_t);
-        // At most three pending siblings per level of the bounded SAH tree.
-        let mut stack = [(0u32, 0.0f32); 128];
-        let mut sp = 1;
-        while sp != 0 {
-            sp -= 1;
-            let (id, entry) = stack[sp];
-            if entry > limit {
-                continue;
+        let zero_u = s.splat_u32(0);
+        let orig = self.ray.origin;
+        let dir = self.ray.dir;
+        let px = abs_f32(dir.x) <= 1.0e-20;
+        let py = abs_f32(dir.y) <= 1.0e-20;
+        let pz = abs_f32(dir.z) <= 1.0e-20;
+
+        // Fast path for axis-aligned rays (e.g. vertical ground probes): 6 SIMD compares per node,
+        // zero divisions/multiplies, dynamic active-axis bound tightening, and direct leaf eval.
+        if (px as u8 + py as u8 + pz as u8) == 2 {
+            let axis = if !px {
+                0usize
+            } else if !py {
+                1usize
+            } else {
+                2usize
+            };
+            let o_axis = [orig.x, orig.y, orig.z][axis];
+            let d_axis = [dir.x, dir.y, dir.z][axis];
+            let mut limit = self.ray.max_t;
+            let active_bounds = |t_lim: f32| -> (f32, f32, S::F32s, S::F32s) {
+                let end = f64::from(o_axis) + f64::from(d_axis) * f64::from(t_lim);
+                let (lo, hi) = if d_axis >= 0.0 {
+                    (o_axis, crate::math::narrow_up_f32(end))
+                } else {
+                    (crate::math::narrow_down_f32(end), o_axis)
+                };
+                (lo, hi, s.splat_f32(lo), s.splat_f32(hi))
+            };
+            let ox = s.splat_f32(orig.x);
+            let oy = s.splat_f32(orig.y);
+            let oz = s.splat_f32(orig.z);
+            let (mut q_min_x, mut q_max_x) = (ox, ox);
+            let (mut q_min_y, mut q_max_y) = (oy, oy);
+            let (mut q_min_z, mut q_max_z) = (oz, oz);
+            let (mut active_lo, mut active_hi, lo0, hi0) = active_bounds(limit);
+            match axis {
+                0 => {
+                    q_min_x = lo0;
+                    q_max_x = hi0;
+                }
+                1 => {
+                    q_min_y = lo0;
+                    q_max_y = hi0;
+                }
+                _ => {
+                    q_min_z = lo0;
+                    q_max_z = hi0;
+                }
             }
-            let i = (id & CHILD_INDEX_MASK) as usize;
-            if id & IS_LEAF_BIT != 0 {
+            let positive = d_axis >= 0.0;
+            let mut stack = [(0u32, 0.0f32); 64];
+            let mut sp = 0usize;
+            let mut cur_id = 0u32;
+            loop {
+                let i = (cur_id & CHILD_INDEX_MASK) as usize;
+                if cur_id & IS_LEAF_BIT != 0 {
+                    if let Some(t) = (self.refine)(self.tree.leaves[i].leaf_id)
+                        && t >= 0.0
+                        && t < limit
+                    {
+                        limit = t;
+                        let (lo, hi, vlo, vhi) = active_bounds(limit);
+                        active_lo = lo;
+                        active_hi = hi;
+                        match axis {
+                            0 => {
+                                q_min_x = vlo;
+                                q_max_x = vhi;
+                            }
+                            1 => {
+                                q_min_y = vlo;
+                                q_max_y = vhi;
+                            }
+                            _ => {
+                                q_min_z = vlo;
+                                q_max_z = vhi;
+                            }
+                        }
+                    }
+                } else {
+                    let node = &self.tree.nodes[i];
+                    let hit_x = s.mask_and(
+                        s.cmp_le(s.load_f32s(&node.min_x), q_max_x),
+                        s.cmp_ge(s.load_f32s(&node.max_x), q_min_x),
+                    );
+                    let hit_y = s.mask_and(
+                        s.cmp_le(s.load_f32s(&node.min_y), q_max_y),
+                        s.cmp_ge(s.load_f32s(&node.max_y), q_min_y),
+                    );
+                    let hit_z = s.mask_and(
+                        s.cmp_le(s.load_f32s(&node.min_z), q_max_z),
+                        s.cmp_ge(s.load_f32s(&node.max_z), q_min_z),
+                    );
+                    let mem = s.load_u32s(&node.memberships);
+                    let mem_ok = s.mask_not(s.cmp_eq_u32(s.bit_and_u32(mem, filters), zero_u));
+                    let mut mask =
+                        s.bitmask(s.mask_and(s.mask_and(hit_x, hit_y), s.mask_and(hit_z, mem_ok)));
+                    if mask != 0 {
+                        if mask & (mask - 1) == 0 {
+                            let k = mask.trailing_zeros() as usize;
+                            let child = node.child_id[k];
+                            if child != EMPTY_SLOT
+                                && (child & ALL_FILTERS_OPEN_BIT != 0
+                                    || self.tree.filters[i][k] & self.filter.memberships != 0)
+                            {
+                                cur_id = child;
+                                continue;
+                            }
+                        } else {
+                            let keys: &[f32; 4] = match (axis, positive) {
+                                (0, true) => &node.min_x,
+                                (0, false) => &node.max_x,
+                                (1, true) => &node.min_y,
+                                (1, false) => &node.max_y,
+                                (_, true) => &node.min_z,
+                                (_, false) => &node.max_z,
+                            };
+                            let start = sp;
+                            while mask != 0 {
+                                let k = mask.trailing_zeros() as usize;
+                                mask &= mask - 1;
+                                let child = node.child_id[k];
+                                if child == EMPTY_SLOT
+                                    || (child & ALL_FILTERS_OPEN_BIT == 0
+                                        && self.tree.filters[i][k] & self.filter.memberships == 0)
+                                {
+                                    continue;
+                                }
+                                let key = keys[k];
+                                if sp < stack.len() {
+                                    // Push farthest first so nearest sits on top of stack.
+                                    let mut j = sp;
+                                    while j > start
+                                        && if positive {
+                                            stack[j - 1].1 < key
+                                        } else {
+                                            stack[j - 1].1 > key
+                                        }
+                                    {
+                                        stack[j] = stack[j - 1];
+                                        j -= 1;
+                                    }
+                                    stack[j] = (child, key);
+                                    sp += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                loop {
+                    if sp == 0 {
+                        return;
+                    }
+                    sp -= 1;
+                    let (id, key) = stack[sp];
+                    if if positive {
+                        key <= active_hi
+                    } else {
+                        key >= active_lo
+                    } {
+                        cur_id = id;
+                        break;
+                    }
+                }
+            }
+        }
+
+        let prepared = PreparedRay3d::new(s, orig, dir, self.tree.bounds);
+        let mut limit = padded_limit(self.ray.max_t);
+        let mut limit_v = s.splat_f32(limit);
+        // Bounded SAH depth (<= 12) needs at most 3 pending siblings per level.
+        let mut stack = [(0u32, 0.0f32); 64];
+        let mut sp = 0usize;
+        let mut cur_id = 0u32;
+        loop {
+            let i = (cur_id & CHILD_INDEX_MASK) as usize;
+            if cur_id & IS_LEAF_BIT != 0 {
                 if let Some(t) = (self.refine)(self.tree.leaves[i].leaf_id)
                     && t >= 0.0
                     && t < limit
                 {
-                    limit = min_f32(limit, padded_limit(t));
+                    let next = padded_limit(t);
+                    if next < limit {
+                        limit = next;
+                        limit_v = s.splat_f32(limit);
+                    }
                 }
-                continue;
+            } else {
+                let node = &self.tree.nodes[i];
+                let (mut mask, t) =
+                    super::tree3d::ray_node_prepared(s, node, prepared, filters, limit_v);
+                if mask != 0 {
+                    // Single-hit fast path: avoid store_f32s, sorting, and stack traffic.
+                    if mask & (mask - 1) == 0 {
+                        let k = mask.trailing_zeros() as usize;
+                        let child = node.child_id[k];
+                        if child != EMPTY_SLOT
+                            && (child & ALL_FILTERS_OPEN_BIT != 0
+                                || self.tree.filters[i][k] & self.filter.memberships != 0)
+                        {
+                            let idx = (child & CHILD_INDEX_MASK) as usize;
+                            if child & IS_LEAF_BIT != 0 {
+                                if let Some(t) = (self.refine)(self.tree.leaves[idx].leaf_id)
+                                    && t >= 0.0
+                                    && t < limit
+                                {
+                                    let next = padded_limit(t);
+                                    if next < limit {
+                                        limit = next;
+                                        limit_v = s.splat_f32(limit);
+                                    }
+                                }
+                            } else {
+                                cur_id = child;
+                                continue;
+                            }
+                        }
+                    } else {
+                        let mut entries = [0.; 4];
+                        s.store_f32s(t, &mut entries);
+                        let start = sp;
+                        while mask != 0 {
+                            let k = mask.trailing_zeros() as usize;
+                            mask &= mask - 1;
+                            let child = node.child_id[k];
+                            if child == EMPTY_SLOT
+                                || (child & ALL_FILTERS_OPEN_BIT == 0
+                                    && self.tree.filters[i][k] & self.filter.memberships == 0)
+                            {
+                                continue;
+                            }
+                            if sp < stack.len() {
+                                // Insertion sort only this node's hits, farthest first.
+                                let mut j = sp;
+                                while j > start && stack[j - 1].1 < entries[k] {
+                                    stack[j] = stack[j - 1];
+                                    j -= 1;
+                                }
+                                stack[j] = (child, entries[k]);
+                                sp += 1;
+                            }
+                        }
+                    }
+                }
             }
-            let node = &self.tree.nodes[i];
-            let (mut mask, t) = super::tree3d::ray_node(s, node, self.ray, filters, limit);
-            if mask == 0 {
-                continue;
-            }
-            let mut entries = [0.; 4];
-            s.store_f32s(t, &mut entries);
-            let start = sp;
-            while mask != 0 {
-                let k = mask.trailing_zeros() as usize;
-                mask &= mask - 1;
-                let child = node.child_id[k];
-                if child == EMPTY_SLOT
-                    || (child & ALL_FILTERS_OPEN_BIT == 0
-                        && self.tree.filters[i][k] & self.filter.memberships == 0)
-                {
-                    continue;
+            loop {
+                if sp == 0 {
+                    return;
                 }
-                // Insertion sort only this node's hits, farthest first.
-                let mut j = sp;
-                while j > start && stack[j - 1].1 < entries[k] {
-                    stack[j] = stack[j - 1];
-                    j -= 1;
+                sp -= 1;
+                let (id, entry) = stack[sp];
+                if entry <= limit {
+                    cur_id = id;
+                    break;
                 }
-                stack[j] = (child, entries[k]);
-                sp += 1;
             }
         }
     }
