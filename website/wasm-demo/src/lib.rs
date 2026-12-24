@@ -294,6 +294,65 @@ mod tests {
     }
 
     #[test]
+    fn playground_default_camera_shot_never_hangs_in_midair() {
+        let mut space = Space::new(0).unwrap();
+        for tick in 0..240 {
+            space.step(tick).unwrap();
+        }
+        let mut cubes = Vec::new();
+        space.world.visit_bodies(|id, pose| {
+            if space.world.body_type(id) == Some(BodyType::Dynamic) {
+                cubes.push((id, pose.p));
+            }
+        });
+        let (sy, cy) = sin_cos(0.48);
+        let (sp, cp) = sin_cos(0.29);
+        let dir = Vec3::new(-sy * cp, -sp, -cy * cp);
+        space.launch(Vec3::Y * 4., dir).unwrap();
+        let mut bodies = Vec::new();
+        space.world.visit_bodies(|id, pose| {
+            if space.world.body_type(id) == Some(BodyType::Dynamic) {
+                bodies.push((id, pose.p, space.world.body_velocity(id).unwrap().0));
+            }
+        });
+        let ball = bodies
+            .iter()
+            .find(|(id, _, _)| !cubes.iter().any(|(b, _)| b == id))
+            .unwrap()
+            .0;
+        let mut landed = false;
+        for tick in 240..420 {
+            space.step(tick).unwrap();
+            assert_all_3d_finite(&space);
+            for (id, prev, velocity) in &mut bodies {
+                let p = space.world.body_transform(*id).unwrap().p;
+                let v = space.world.body_velocity(*id).unwrap().0;
+                // A newly struck cube receives its impulse at the end of the sweep.
+                let speed = verim::math::min_f32(velocity.length(), v.length());
+                if speed > 1.5 && p.y > 0.6 {
+                    assert!(
+                        (p - *prev).length() >= 0.12 * speed * DT,
+                        "stall tick={tick} id={id:?} ball={ball:?} p={p:?} prev={prev:?} v={v:?}"
+                    );
+                }
+                if *id == ball && !landed {
+                    assert!(p.y > 0.42, "missed floor at {p:?}");
+                    landed = p.y < 0.5 && p.x.abs() < 9. && p.z.abs() < 7.;
+                }
+                (*prev, *velocity) = (p, v);
+            }
+        }
+        assert!(landed, "cannonball never reached the floor");
+        assert!(
+            cubes
+                .iter()
+                .filter(|&&(id, p)| (space.world.body_transform(id).unwrap().p - p).length() > 0.3)
+                .count()
+                >= 4
+        );
+    }
+
+    #[test]
     fn playground_scene_1_tall_stack_remains_upright() {
         let mut space = Space::new(1).unwrap();
         for t in 0..300 {
@@ -313,13 +372,40 @@ mod tests {
     #[test]
     fn playground_scene_2_tumbler_keeps_bodies_contained() {
         let mut tumbler = Tumbler::new().unwrap();
-        for t in 0..300 {
+        let mut max_depth = 0.0_f32;
+        let mut bodies = Vec::new();
+        for t in 0..900 {
             if t == 60 || t == 120 {
                 tumbler.spawn(Vec2::new(0.0, 0.5)).unwrap();
             }
             tumbler.world.step(DT, &InlineScheduler).unwrap();
+            // Recompute contacts at published poses, including pairs with no solver row.
+            bodies.clear();
+            tumbler.world.visit_shapes(|_, id, desc| {
+                if tumbler.world.body_type(id) == Some(BodyType::Dynamic) {
+                    let pose = tumbler.world.body_transform(id).unwrap();
+                    assert!(pose.p.is_finite() && pose.p.length() < 6.);
+                    bodies.push((id, desc.shape.clone(), pose, desc.shape.compute_aabb(pose)));
+                }
+            });
+            for (i, (a, shape, pose, bounds)) in bodies.iter().enumerate() {
+                for (b, other, target, area) in &bodies[..i] {
+                    if bounds.intersects(*area) {
+                        let patch =
+                            baryx_2d::geom::collide_shapes_2d(shape, *pose, other, *target, 0.);
+                        for point in patch.points() {
+                            assert!(
+                                point.separation > -0.045,
+                                "tick {t}, {a:?} vs {b:?}: {point:?}"
+                            );
+                            max_depth = max_f32(max_depth, -point.separation);
+                        }
+                    }
+                }
+            }
         }
-        assert!(tumbler.world.body_count() > 20);
+        assert!(max_depth > 0. && bodies.len() == 50);
+        println!("maximum tumbler penetration: {max_depth} m");
         tumbler.world.visit_bodies(|id, pose| {
             assert!(
                 pose.p.is_finite() && pose.p.length() < 6.0,

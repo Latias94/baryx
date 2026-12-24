@@ -15,6 +15,7 @@ pub(super) struct Impact {
     material: SolverContact2d,
     frozen_target: bool,
     target_arm: Vec2,
+    support_arm: Vec2,
     arm: Vec2,
 }
 struct SweepOptions<'a> {
@@ -78,6 +79,70 @@ fn bounds(b: Aabb2, c: Vec2, d: Vec2, angle: f32) -> Aabb2 {
     let r = Vec2::splat(radius(b, c) * min_f32(2., angle));
     Aabb2::new(b.min - r + d.min(Vec2::ZERO), b.max + r + d.max(Vec2::ZERO))
 }
+fn penetration_budget(a: &Shape2d, b: &Shape2d, slop: f32) -> f32 {
+    let width = |s: &Shape2d| match s.primitive() {
+        Shape2d::Circle(c) => 2. * c.radius,
+        Shape2d::Box(b) => 2. * min_f32(b.half_extents.x, b.half_extents.y),
+        Shape2d::Capsule(c) => 2. * c.radius,
+        // Zero-thickness surfaces allow half the minimum solid thickness,
+        // still capped by a quarter of the actual moving shape's width.
+        Shape2d::Segment(_) | Shape2d::ChainSegment(_) => 2. * MIN_SHAPE_THICKNESS_2D,
+        _ => MIN_SHAPE_THICKNESS_2D,
+    };
+    min_f32(slop, 0.25 * min_f32(width(a), width(b)))
+}
+
+// Use the signed sweep angles, including any full turns. Rotating a disk
+// moves only its center for support purposes, but still affects friction.
+fn fraction_plus_slop(
+    hit: &ShapeCastHit2d,
+    relative: Vec2,
+    (arm, angle): (Vec2, f32),
+    (target_arm, target_angle): (Vec2, f32),
+    budget: f32,
+) -> f32 {
+    let rest = 1. - hit.fraction;
+    let intrusion = |u: f32| {
+        let t = u * rest;
+        let dr = Rot2::from_radians(angle * t).rotate(arm) - arm;
+        let dt = Rot2::from_radians(target_angle * t).rotate(target_arm) - target_arm;
+        -hit.contact_normal.dot(relative * t + dr - dt)
+    };
+    let error = (angle * angle * arm.length() + target_angle * target_angle * target_arm.length())
+        * rest
+        * rest
+        * 0.125;
+    first_crossing(&intrusion, budget, (0., 0.), (1., intrusion(1.)), error, 16)
+        .map_or(1., |u| hit.fraction + rest * u)
+}
+
+// First crossing of a normal displacement budget on one constant-twist arc.
+// Linear motion gives Jolt's budget / closing_distance exactly. For rotation,
+// the chord error is bounded by max |d''| / 8. Split only ambiguous arcs,
+// left first, so an excursion that returns before the endpoint still blocks.
+fn first_crossing(
+    at: &impl Fn(f32) -> f32,
+    budget: f32,
+    lo: (f32, f32),
+    hi: (f32, f32),
+    error: f32,
+    depth: u32,
+) -> Option<f32> {
+    if max_f32(lo.1, hi.1) + error <= budget {
+        return None;
+    }
+    if error == 0. {
+        return Some(lo.0 + (hi.0 - lo.0) * ((budget - lo.1) / (hi.1 - lo.1)));
+    }
+    if depth == 0 {
+        return Some(lo.0);
+    }
+    let t = (lo.0 + hi.0) * 0.5;
+    let mid = (t, at(t));
+    first_crossing(at, budget, lo, mid, error * 0.25, depth - 1)
+        .or_else(|| first_crossing(at, budget, mid, hi, error * 0.25, depth - 1))
+}
+
 impl World2d {
     pub(super) fn wake_swept_sleepers(&mut self, dt: f32) {
         if self.sleeping_bvh.leaf_count() == 0 {
@@ -135,7 +200,7 @@ impl World2d {
 
     pub(super) fn resolve_sweeps(
         &mut self,
-        dt: f32,
+        _dt: f32,
         filter: &dyn PureParallelContactFilter,
         hooks: Option<&dyn PhysicsHooks2d>,
     ) -> Result<(), PhysicsError> {
@@ -144,6 +209,7 @@ impl World2d {
         }
         // BVHs contain start poses. Include target travel even if neither
         // body's individual sweep intersects the other's starting box.
+        let mut region: Option<Aabb2> = None;
         let (mut kin_pad, mut dynamic_pad) = (0., 0.);
         for leaf in &self.awake_leaves_scratch {
             let s = &self.shapes[leaf.leaf_id as usize];
@@ -156,7 +222,9 @@ impl World2d {
                 + min_f32(travel, 2.) * radius(s.aabb, self.bodies[i].world_center);
             if is_dynamic_state(self.solver_scratch.body_to_encoded[i]) {
                 dynamic_pad = max_f32(dynamic_pad, pad);
-            } else {
+            } else if pad > 0. {
+                let area = bounds(s.aabb, self.bodies[i].world_center, st.delta_pos, travel);
+                region = Some(region.map_or(area, |r| r.union(area)));
                 kin_pad = max_f32(kin_pad, pad);
             }
         }
@@ -221,6 +289,7 @@ impl World2d {
             let slot = decode_state_index(self.solver_scratch.body_to_encoded[i]);
             let mut st = self.solver_scratch.awake_states[slot];
             let t = hit.hit.fraction;
+            let free = st.delta_pos;
             clamp_pose(&mut st, t);
             let mut target = self.motion(j).0;
             hit.apply(&self.bodies[i], &mut st, &self.bodies[j], &mut target);
@@ -233,7 +302,31 @@ impl World2d {
                 let enc = self.solver_scratch.body_to_encoded[j];
                 if is_dynamic_state(enc) {
                     if !hit.frozen_target {
+                        let other = target.delta_pos;
                         clamp_pose(&mut target, t);
+                        // At a continuing contact only the closing component is
+                        // constrained. Keep the shared and tangential translation.
+                        let a = &self.shapes[hit.trigger.index as usize].shape;
+                        let b = &self.shapes[hit.surface.index as usize].shape;
+                        let n = hit.hit.contact_normal;
+                        let budget = penetration_budget(a, b, self.config.linear_slop);
+                        if n.dot(st.delta_pos - target.delta_pos).abs() <= budget
+                            && hit.hit.status != ShapeCastStatus2d::IterationCap
+                        {
+                            let (ma, mb) = (self.bodies[i].inv_mass, self.bodies[j].inv_mass);
+                            let shift =
+                                n * (max_f32(0., n.dot(other - free)) * (1. - t) / (ma + mb));
+                            // Recast the retained translation before publishing it.
+                            let opt = SweepOptions {
+                                filter,
+                                hooks,
+                                bullet: false,
+                                pad: Vec2::splat(kin_pad),
+                                angular_travel: 0.,
+                            };
+                            self.follow_support(i, &mut st, hit, free + shift * ma, &opt)?;
+                            target.delta_pos = other - shift * mb;
+                        }
                     }
                     self.solver_scratch.awake_states[decode_state_index(enc)] = target;
                 } else {
@@ -255,7 +348,7 @@ impl World2d {
                     pad: Vec2::splat(kin_pad),
                     angular_travel: 0.,
                 };
-                self.follow_support(i, &mut st, hit, dt, &opt)?;
+                self.follow_support(i, &mut st, hit, free, &opt)?;
             }
             self.solver_scratch.awake_states[slot] = st;
             if bullets > 1 && t < 1. {
@@ -278,7 +371,120 @@ impl World2d {
                 self.sweep_hits = hits;
             }
         }
+        if let Some(region) = region {
+            self.limit_carried_pairs(
+                region,
+                2. * max_f32(dynamic_pad, kin_pad),
+                filter,
+                hooks.is_some(),
+            );
+        }
         Ok(())
+    }
+
+    // Motion of a prescribed support can close a whole chain of gaps after
+    // the discrete rows were built. Limit excess *normal* displacement at
+    // the proposed poses, distributing it by inverse mass. No second impulse
+    // or truncation of the bodies' tangential motion is needed.
+    fn limit_carried_pairs(
+        &mut self,
+        region: Aabb2,
+        pad: f32,
+        filter: &dyn PureParallelContactFilter,
+        ordered: bool,
+    ) {
+        let mut pairs = core::mem::take(&mut self.candidate_pairs);
+        let base = pairs.len();
+        let pad = Vec2::splat(pad);
+        for leaf in &self.awake_leaves_scratch {
+            let a = leaf.leaf_id;
+            let sa = &self.shapes[a as usize];
+            if sa.is_sensor || sa.one_way.is_some() {
+                continue;
+            }
+            let area = Aabb2::new(leaf.bounds.min - pad, leaf.bounds.max + pad);
+            if !region.intersects(area) {
+                continue;
+            }
+            self.awake_bvh
+                .query_aabb_with(area, sa.filter, self.config.simd_mode, |b| {
+                    if a >= b {
+                        return;
+                    }
+                    let sb = &self.shapes[b as usize];
+                    let key = ContactKey2d::new(a, b);
+                    if sb.is_sensor
+                        || [sa, sb].iter().any(|s| {
+                            self.body_slots
+                                .get(s.body_id.index as usize)
+                                .is_some_and(|slot| slot.flags() & body_flags::IS_BULLET != 0)
+                        })
+                        || sb.one_way.is_some()
+                        || self.allowed_pair(key, filter).is_none()
+                    {
+                        return;
+                    }
+                    if ordered
+                        && (self.disabled_pairs.binary_search(&key).is_ok()
+                            || self.contacts.binary_search_by_key(&key, |c| c.key).is_err())
+                    {
+                        return;
+                    }
+                    pairs.push((a, b));
+                });
+        }
+        pairs[base..].sort_unstable();
+        for _ in 0..8 {
+            let mut worst = 0.;
+            for &(a, b) in &pairs[base..] {
+                let (sa, sb) = (&self.shapes[a as usize], &self.shapes[b as usize]);
+                let pose = |s: &ShapeRecord2d| {
+                    let i = s.body_id.index as usize;
+                    let body = &self.bodies[i];
+                    let st = self.motion(i).0;
+                    let q = st.delta_rot * body.transform.q * s.local_transform.q;
+                    let tf = Transform2 {
+                        p: body.world_center + st.delta_pos + q.rotate(arm(s, body)),
+                        q,
+                    };
+                    (tf, self.solver_scratch.body_to_encoded[i], body.inv_mass)
+                };
+                let (ta, i, ma) = pose(sa);
+                let (tb, j, mb) = pose(sb);
+                if ma + mb == 0.
+                    || !sa
+                        .shape
+                        .compute_aabb(ta)
+                        .intersects(sb.shape.compute_aabb(tb))
+                {
+                    continue;
+                }
+                let patch = collide_shapes_2d(&sa.shape, ta, &sb.shape, tb, 0.);
+                let depth = patch
+                    .points()
+                    .iter()
+                    .map(|p| -p.separation)
+                    .fold(0., max_f32);
+                let excess =
+                    depth - penetration_budget(&sa.shape, &sb.shape, self.config.linear_slop);
+                if excess > 0. {
+                    worst = max_f32(worst, excess);
+                    let shift = patch.normal * (excess / (ma + mb));
+                    let states = &mut self.solver_scratch.awake_states;
+                    if is_dynamic_state(i) {
+                        states[decode_state_index(i)].delta_pos -= shift * ma;
+                    }
+                    if is_dynamic_state(j) {
+                        states[decode_state_index(j)].delta_pos += shift * mb;
+                    }
+                }
+            }
+            if worst <= self.config.linear_slop {
+                break;
+            }
+        }
+        pairs.truncate(base);
+        self.candidate_pairs = pairs;
     }
 
     // Other bullets may now strike a body that stopped short of its
@@ -397,7 +603,7 @@ impl World2d {
         i: usize,
         st: &mut BodyState2d,
         mut impact: Impact,
-        dt: f32,
+        free: Vec2,
         opt: &SweepOptions<'_>,
     ) -> Result<(), PhysicsError> {
         let mut elapsed = impact.hit.fraction;
@@ -405,13 +611,24 @@ impl World2d {
             let n = impact.hit.contact_normal;
             let j = self.shapes[impact.surface.index as usize].body_id.index as usize;
             let target = self.motion(j).0;
-            let push = (target.lin_vel + spin(impact.target_arm, target.ang_vel)).dot(n)
-                * dt
-                * (1. - elapsed);
-            if push <= 0. {
+            let turn = Rot2::from_radians(target.signed_angle * (1. - elapsed));
+            let remaining = target.delta_pos * (1. - elapsed) + turn.rotate(impact.support_arm)
+                - impact.support_arm;
+            let delta = match self.body_type(self.shapes[impact.surface.index as usize].body_id) {
+                Some(BodyType::Dynamic) => free - st.delta_pos,
+                Some(BodyType::Kinematic) => {
+                    let motion = if impact.hit.status == ShapeCastStatus2d::IterationCap {
+                        Vec2::ZERO
+                    } else {
+                        free - st.delta_pos
+                    };
+                    motion + n * max_f32(0., n.dot(remaining - motion))
+                }
+                _ => break,
+            };
+            if delta == Vec2::ZERO {
                 break;
             }
-            let delta = n * push;
             let path = Motion {
                 center: self.bodies[i].world_center + st.delta_pos,
                 rotation: st.delta_rot,
@@ -607,35 +824,38 @@ impl World2d {
         let t = hit.fraction;
         let mut r = hit.witness_query - center - rel * t;
         let mut rt = hit.witness_target - target_center;
-        let approach = (rel + spin(r, angle) - spin(rt, other_angle)).dot(n);
-        if last.is_none() && !rear {
-            let safe = 0.25 * MIN_SHAPE_THICKNESS_2D;
-            let slop_tol = min_f32(0.2 * self.config.linear_slop, safe);
-            if angle == 0. && other_angle == 0. && -approach <= slop_tol {
+        let mut support_arm = rt;
+        if rear {
+            if t == 0. && (rel + spin(r, angle) - spin(rt, other_angle)).dot(n) >= 0. {
                 return None;
             }
-            if t == 0. {
-                // The discrete solve owns resting contacts only if no point
-                // can intrude significantly. A centered disk spins in place.
-                let reach = |s: &ShapeRecord2d, arm: Vec2, c: Vec2, angle: f32| {
-                    if angle == 0. {
-                        return 0.;
-                    }
-                    let radius = match s.shape.primitive() {
-                        Shape2d::Circle(circle) => (arm + circle.center).length(),
-                        _ => radius(s.aabb, c),
-                    };
-                    radius * min_f32(abs_f32(angle), 2.)
-                };
-                let intrusion = reach(moving, offset, center, angle)
-                    + reach(target, target_arm, target_center, other_angle)
-                    - rel.dot(n);
-                if intrusion <= 0.5 * MIN_SHAPE_THICKNESS_2D {
-                    return None;
-                }
+        } else {
+            let support = |s: &ShapeRecord2d, offset: Vec2, q: Rot2, angle, lever| match s
+                .shape
+                .primitive()
+            {
+                Shape2d::Circle(c) => (Rot2::from_radians(angle * t) * q).rotate(offset + c.center),
+                _ => lever,
+            };
+            let ra = support(moving, offset, pivot.q, angle, r);
+            support_arm = support(target, target_arm, q, other_angle, rt);
+            let allow = fraction_plus_slop(
+                &hit,
+                rel,
+                (ra, angle),
+                (support_arm, other_angle),
+                penetration_budget(&moving.shape, shape, self.config.linear_slop),
+            );
+            if allow >= 1. {
+                return None;
             }
-        } else if t == 0. && approach >= 0. {
-            return None;
+            // Keep the shared TOI pose to within the discrete contact skin.
+            let speed = rel.length()
+                + abs_f32(angle) * ra.length()
+                + abs_f32(other_angle) * support_arm.length();
+            if hit.status != ShapeCastStatus2d::IterationCap {
+                hit.fraction = min_f32(allow, t + 32. * f32::EPSILON / speed);
+            }
         }
         // The cast returns one witness, often the first corner of a flat
         // face. Rebuild the patch at TOI in the query COM frame.
@@ -678,6 +898,7 @@ impl World2d {
             material,
             frozen_target,
             target_arm: rt,
+            support_arm,
             arm: r,
         })
     }
