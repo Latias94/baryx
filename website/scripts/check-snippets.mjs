@@ -15,14 +15,24 @@ writeFileSync(resolve(dir, 'Cargo.toml'), [
   'verim = { path = "../../../crates/verim" }',
 ].join('\n'));
 const modules = ['#![allow(dead_code)]'];
-for (const name of readdirSync(docs, { recursive: true }).sort()) {
-  if (!name.endsWith('.mdx')) continue;
-  const mdx = readFileSync(resolve(docs, name), 'utf8');
-  for (const [, code] of mdx.matchAll(/```rust\r?\n([\s\S]*?)```/g)) {
-    const label = name.slice(0,-4).replace(/[^a-z0-9]/g,'_');
+const seen = new Set();
+const collect = (file, label) => {
+  if (seen.has(file)) return;
+  seen.add(file);
+  const text = readFileSync(file, 'utf8');
+  for (const [, code] of text.matchAll(/```rust\r?\n([\s\S]*?)```/g)) {
     modules.push('mod ' + label + '_' + modules.length + ' {\n' +
       code.replace(/^fn main\(/m, '#[test]\nfn example(') + '\n}');
   }
+  for (const [, rel] of text.matchAll(/^\s*import\b[^'"]*from\s+['"](\.[^'"]+\.md)['"]/gm)) {
+    const target = resolve(file, '..', rel);
+    collect(target, label + '_inc');
+  }
+};
+for (const name of readdirSync(docs, { recursive: true }).sort()) {
+  if (!name.endsWith('.mdx')) continue;
+  const label = name.slice(0, -4).replace(/[^a-z0-9]/g, '_');
+  collect(resolve(docs, name), label);
 }
 if (modules.length < 2) throw Error('No Rust examples found');
 writeFileSync(resolve(dir, 'src/lib.rs'), modules.join('\n'));

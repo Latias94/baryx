@@ -13,7 +13,7 @@ Run the same fixed ticks on desktop, mobile and WebAssembly. Replay them bit for
 [![WASM](https://img.shields.io/badge/WASM-simd128-7965d6)](#features)
 [![Docs](https://img.shields.io/badge/docs-guide-0e7490)](https://latias94.github.io/baryx/)
 
-[**Guide**](https://latias94.github.io/baryx/) · [API reference](https://docs.rs/baryx) · [Quickstart](#30-second-quickstart) · [Examples](#examples) · [Benchmarks](#benchmarks)
+[**Guide**](https://latias94.github.io/baryx/) · [Host integration](docs/host-integration.md) · [API reference](https://docs.rs/baryx) · [Quickstart](#30-second-quickstart) · [Examples](#examples) · [Benchmarks](#benchmarks)
 
 </div>
 
@@ -169,7 +169,7 @@ Run any facade example with `cargo run --locked --all-features --example <name>`
 
 ## Documentation and contributing
 
-Start with the [guide](https://latias94.github.io/baryx/) or the [API reference](https://docs.rs/baryx).
+Start with the [guide](https://latias94.github.io/baryx/), [host integration best practices](docs/host-integration.md), or the [API reference](https://docs.rs/baryx).
 For implementation changes, read the [architecture map](ARCHITECTURE.md) and [decision records](docs/adr/README.md), then run the [workspace checks](AGENTS.md#verified-commands). Include the fixed input sequence, enabled features and first differing tick when [reporting a replay mismatch](https://github.com/Latias94/baryx/issues).
 
 ## License

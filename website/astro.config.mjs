@@ -11,6 +11,7 @@ export default defineConfig({
     logo: { src: './src/mark.svg', replacesTitle: false },
     social: [{ icon: 'github', label: 'GitHub', href: 'https://github.com/Latias94/baryx' }],
     customCss: ['./src/theme.css'],
+    routeMiddleware: './src/starlightRouteData.ts',
     components: { ThemeProvider: './src/components/ThemeProvider.astro' },
     sidebar: [
       { label: 'Getting Started', items: [
@@ -37,6 +38,7 @@ export default defineConfig({
         'determinism/large-worlds',
       ] },
       { label: 'Engine Recipes', items: [
+        'recipes/host-best-practices',
         'recipes/ecs-integration',
         'recipes/debug-draw',
         'recipes/troubleshooting',
@@ -52,4 +54,11 @@ export default defineConfig({
       ] },
     ],
   })],
+  vite: {
+    server: {
+      fs: {
+        allow: ['..'],
+      },
+    },
+  },
 });

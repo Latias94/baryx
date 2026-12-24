@@ -28,6 +28,7 @@
 .sl-markdown-content th { background: var(--sl-color-bg-nav); }
 .sl-markdown-content :is(h1,h2,h3), h1 { letter-spacing: -.036em; }
 .sl-markdown-content :where(table) { width: 100%; }
+.included-markdown > h1:first-child { display: none; }
 html:has(.splash) .content-panel:has(#_top):not(:has(.splash)) { display: none; }
 html:has(.splash) .sl-container { max-width: 75rem; }
 html:has(.splash) .content-panel { border: 0; }
