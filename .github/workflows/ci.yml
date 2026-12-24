@@ -80,7 +80,7 @@ jobs:
           cargo doc --locked --manifest-path tools/solver-lab/Cargo.toml --no-deps
 
       - name: Run documentation tests
-        run: cargo test --locked --workspace --doc
+        run: cargo test --locked --workspace --doc --all-features
 
       - name: Check auxiliary workspaces
         run: |
@@ -175,6 +175,15 @@ jobs:
 
       - name: Nextest workspace
         run: cargo nextest run --locked --workspace --profile ci --all-features
+
+      - name: Smoke-run workspace examples
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          for ex in hello_2d hello_3d character_virtual vehicle_3d ragdoll_active rollback_netcode large_world_f64 ecs_custom_scheduler; do
+            cargo run --locked --all-features --example "$ex"
+          done
+          cargo run --locked -p verim --example verim_simd_parity
 
   miri:
     name: Miri UB Audit

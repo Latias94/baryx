@@ -47,15 +47,21 @@ jobs:
           node-version: 22
           cache: npm
           cache-dependency-path: website/package-lock.json
-      - run: rustup target add wasm32-unknown-unknown
+      - name: Install pinned toolchain and WASM target
+        run: |
+          rustup toolchain install --profile minimal --no-self-update
+          rustup target add wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: pages-${{ runner.os }}
+          prefix-key: v0-rust
+          shared-key: pages-linux
+          cache-workspace-crates: false
+          cache-bin: false
           workspaces: |
-            . -> target
-            website/wasm-demo -> target
+            .
+            website/wasm-demo
           save-if: ${{ github.ref == 'refs/heads/main' }}
-          cache-on-failure: true
+          cache-on-failure: false
       - name: Build WASM, sync GIFs and generate Starlight pages
         working-directory: website
         run: |
