@@ -4,7 +4,14 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/baryx-geom3d"
 description = "Stateless 3D collision geometry, Zero-EPA SIMD SAT, Shrunken-Core GJK/EPA, ActiveEdges TriMesh, and StaticScene3d."
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 default = ["std"]

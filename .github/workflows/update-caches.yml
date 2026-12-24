@@ -1,0 +1,142 @@
+name: Update Rust Caches
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "**/Cargo.toml"
+      - Cargo.lock
+      - rust-toolchain.toml
+      - .config/nextest.toml
+      - .github/workflows/ci.yml
+      - .github/workflows/update-caches.yml
+  schedule:
+    - cron: "17 1 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: update-caches-${{ github.ref }}
+  cancel-in-progress: false
+
+# Keep these settings and the six shared keys in sync with ci.yml.
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  RUST_BACKTRACE: "1"
+
+jobs:
+  prune:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Keep the two newest main caches per pool
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          gh cache list --ref refs/heads/main --limit 1000 --json id,key,createdAt |
+            jq -r '
+              map(select(.key | test("^v0-rust-ci-(linux-(lint|wasm|miri|test)|windows-test|macos-test)-")))
+              | group_by(.key | split("-")[:5])[]
+              | sort_by(.createdAt) | reverse | .[2:][] | .id' |
+            xargs -r -n1 gh cache delete
+
+  warm:
+    needs: prune
+    name: Warm ${{ matrix.pool }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            pool: ci-linux-lint
+            workspaces: |
+              .
+              tools/solver-lab
+              bench
+          - os: ubuntu-latest
+            pool: ci-linux-wasm
+          - os: ubuntu-latest
+            pool: ci-linux-miri
+          - os: ubuntu-latest
+            pool: ci-linux-test
+          - os: windows-latest
+            pool: ci-windows-test
+          - os: macos-latest
+            pool: ci-macos-test
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install pinned toolchain
+        if: matrix.pool != 'ci-linux-miri'
+        run: rustup toolchain install --profile minimal --component rustfmt,clippy --no-self-update
+
+      - name: Install no_std targets
+        if: matrix.pool == 'ci-linux-wasm'
+        run: rustup target add wasm32-unknown-unknown x86_64-unknown-none aarch64-unknown-none-softfloat
+
+      - name: Install nightly with Miri
+        if: matrix.pool == 'ci-linux-miri'
+        run: |
+          rustup toolchain install nightly --profile minimal --component miri,rust-src --no-self-update
+          echo 'RUSTUP_TOOLCHAIN=nightly' >> "$GITHUB_ENV"
+
+      - name: Use lld on Linux
+        if: runner.os == 'Linux' && matrix.pool != 'ci-linux-wasm'
+        run: |
+          if ! command -v ld.lld >/dev/null; then
+            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
+            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-install-recommends lld
+          fi
+          echo 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=lld' >> "$GITHUB_ENV"
+
+      - id: cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v0-rust
+          shared-key: ${{ matrix.pool }}
+          cache-workspace-crates: false
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: false
+          workspaces: ${{ matrix.workspaces || '.' }}
+          cache-directories: ${{ matrix.pool == 'ci-linux-miri' && '~/.cache/miri' || '' }}
+
+      - name: Warm docs, doctest and auxiliary dependencies
+        if: steps.cache.outputs.cache-hit != 'true' && matrix.pool == 'ci-linux-lint'
+        run: |
+          cargo check --locked --workspace --all-features
+          cargo build --locked --workspace
+          cargo test --locked --manifest-path tools/solver-lab/Cargo.toml --no-run
+          cargo check --locked --manifest-path bench/Cargo.toml --all-targets
+
+      - name: Warm no_std dependencies
+        if: steps.cache.outputs.cache-hit != 'true' && matrix.pool == 'ci-linux-wasm'
+        run: |
+          cargo check --locked --target wasm32-unknown-unknown -p verim --no-default-features --features glam,bytemuck
+          cargo check --locked --target wasm32-unknown-unknown -p baryx-2d -p baryx-3d --no-default-features
+          RUSTFLAGS='-C target-feature=+simd128' cargo check --locked --target wasm32-unknown-unknown -p baryx-2d -p baryx-3d --no-default-features
+          cargo check --locked --target x86_64-unknown-none --target aarch64-unknown-none-softfloat -p verim --no-default-features
+
+      - name: Warm Miri sysroot and library test dependencies
+        if: steps.cache.outputs.cache-hit != 'true' && matrix.pool == 'ci-linux-miri'
+        run: cargo miri test --locked --lib -p verim -p baryx-core -- --list
+
+      - name: Warm Clippy and test dependencies
+        if: steps.cache.outputs.cache-hit != 'true' && endsWith(matrix.pool, '-test')
+        run: |
+          cargo check --locked --workspace --all-targets --all-features
+          cargo test --locked --workspace --all-features --no-run

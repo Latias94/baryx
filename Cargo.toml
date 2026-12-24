@@ -4,10 +4,17 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/baryx"
 description = "Pure-Rust 2D/3D deterministic wide-SIMD physics engine."
 readme = "ARCHITECTURE.md"
 keywords = ["physics", "gamedev", "simd", "deterministic", "wasm"]
 categories = ["game-engines", "simulation", "wasm", "no-std"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [workspace]
 resolver = "3"
@@ -35,6 +42,8 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.100.0"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/Latias94/baryx"
+homepage = "https://latias94.github.io/baryx/"
 
 [workspace.lints.rust]
 missing_docs = "warn"
