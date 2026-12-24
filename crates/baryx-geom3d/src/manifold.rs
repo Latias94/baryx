@@ -1,4 +1,5 @@
 //! Analytic primitive contacts, polyhedral SAT, clipping and active-edge mesh traversal.
+use crate::trimesh::{MeshCandidateCache3d, SurfaceTriangle};
 use crate::{
     Box3d, ConvexHull3d, ConvexSupport3d, Cylinder3d, HullDispatchTier, Shape3d, TriMesh3d,
     gjk::{collide_convex_gjk_epa, convex},
@@ -9,7 +10,6 @@ use crate::{
 };
 use alloc::vec::Vec;
 use baryx_foundation::{
-    bvh::CollisionFilter,
     math::{Aabb3, DVec3, Transform3, Vec3, abs_f32, clamp_f64, max_f32, min_f32},
     simd::{Simd, SimdDispatch, SimdLevel, SimdMode, dispatch_simd},
 };
@@ -548,7 +548,13 @@ fn clip_faces<const N: usize>(a: Poly<'_>, b: Poly<'_>, face: FaceAxis, limit: f
         for j in 0..count {
             let cur = buffers[src][j];
             let y = side.dot(cur.p - p);
-            if (x < 0.0 && y > 0.0 || x > 0.0 && y < 0.0) && len < N {
+            let crossing = x < 0.0 && y > 0.0 || x > 0.0 && y < 0.0;
+            // The exact intersection fits seven vertices. Keep the larger
+            // scratch fallback for a numerically degenerate clipped polygon.
+            if N == 8 && len + usize::from(crossing) + usize::from(y <= 0.) > N {
+                return clip_faces::<64>(a, b, face, limit);
+            }
+            if crossing && len < N {
                 buffers[1 - src][len] = Clip {
                     p: prev.p + (cur.p - prev.p) * (x / (x - y)),
                     key: cur.key,
@@ -1711,7 +1717,7 @@ pub fn collide_shapes_3d(
     }
     if b.is_concave() {
         let mut result = Manifold3d::default();
-        visit_clustered(a, ta, b, tb, limit, mode, |m| {
+        visit_clustered(a, ta, b, tb, limit, mode, None, |m| {
             if m.depth() < result.depth() {
                 result = m
             }
@@ -1799,11 +1805,251 @@ pub fn collide_shape_trimesh_3d(
         tf_b,
         speculative_distance,
         simd_mode,
+        None,
         |m| out.push(m),
     )
 }
 fn octant(n: Vec3) -> u8 {
     u8::from(n.x < 0.0) | u8::from(n.y < 0.0) << 1 | u8::from(n.z < 0.0) << 2
+}
+// The box axes and corners live in mesh coordinates rebased at the box center.
+// Only a winning edge needs a segment witness. The axes are shared by all faces.
+struct MeshBox {
+    axes: [Vec3; 3],
+    half: Vec3,
+    corners: [Vec3; 8],
+}
+impl MeshBox {
+    fn new(b: Box3d, t: Transform3) -> Self {
+        Self {
+            axes: AXES.map(|axis| t.q.rotate(axis)),
+            half: b.half_extents,
+            corners: core::array::from_fn(|i| t.q.rotate(box_vertex(b.half_extents, i))),
+        }
+    }
+    // A shared plane can support the entire incident quad. Use its four
+    // corners only when every projected witness has a real owning triangle.
+    // Folds, exposed edges, partial coverage and deep contacts stay on SAT.
+    fn welded_face(
+        &self,
+        faces: &[SurfaceTriangle],
+        bounds: Aabb3,
+        ta: Transform3,
+        tb: Transform3,
+        limit: f32,
+    ) -> Option<Manifold3d> {
+        let first = faces.first()?;
+        let origin = first.vertices[0];
+        let normal = first.normal;
+        let plane = origin + tb.p;
+        let offset = plane.dot(normal);
+        let n = if offset > 0. { normal } else { -normal };
+        let mut incident = 0;
+        let mut alignment = 0.;
+        for (i, axis) in self.axes.iter().enumerate() {
+            let d = axis.dot(n);
+            if abs_f32(d) > alignment {
+                alignment = abs_f32(d);
+                incident = 2 * i + usize::from(d > 0.);
+            }
+        }
+        if alignment < 0.9999 {
+            return None;
+        }
+        let verts = BOX_FACES[incident].map(|i| self.corners[i]);
+        // Restrict welding to narrow footprints. When both dimensions span
+        // multiple half-edges, retain the per-triangle clipping features.
+        let width2 = min_f32(
+            (verts[0] - verts[1]).length_squared(),
+            (verts[0] - verts[3]).length_squared(),
+        );
+        let gaps = verts.map(|p| (plane - p).dot(n));
+        let depth = min_f32(limit, coords(self.half)[incident / 2] * 0.01);
+        if gaps.iter().any(|&g| g > limit || g < -depth) {
+            return None;
+        }
+        for f in faces {
+            if f.normal != normal {
+                return None;
+            }
+            for (i, &v) in f.vertices.iter().enumerate() {
+                let w = f.vertices[(i + 1) % 3];
+                if (w - v).length_squared() <= 4. * width2
+                    || wide(v).sub(wide(origin)).dot(wide(normal)) != 0.
+                {
+                    return None;
+                }
+                if f.angles[i] != -1 && bounds.intersects(Aabb3::new(v.min(w), v.max(w))) {
+                    return None;
+                }
+            }
+        }
+        let mut patch = Manifold3d::with_normal(n);
+        for (j, (&a, &gap)) in verts.iter().zip(&gaps).enumerate() {
+            let b = a + n * gap;
+            let projected = b - tb.p;
+            let owner = faces.iter().find(|f| {
+                let [u, v, w] = f.vertices;
+                (v - u).cross(projected - u).dot(normal) >= 0.
+                    && (w - v).cross(projected - v).dot(normal) >= 0.
+                    && (u - w).cross(projected - w).dot(normal) >= 0.
+            })?;
+            let mut key = FeatureId3d::new(1, 255, j as u8, true);
+            key.0 |= (incident as u32) << 17;
+            key.0 ^= owner.id.wrapping_mul(0x9e37_79b9) & 0x7fff_ffff;
+            patch.add(ta, tb, a, b, key, limit);
+        }
+        (patch.point_count == 4).then_some(patch)
+    }
+    fn collide(
+        &self,
+        a: Poly<'_>,
+        b: Poly<'_>,
+        v: [Vec3; 3],
+        normal: Vec3,
+        limit: f32,
+    ) -> Manifold3d {
+        let empty = Manifold3d::default();
+        let p = v.map(|x| x + b.tf.p);
+        let side = p[0].dot(normal);
+        let n = if side > 0. { -normal } else { normal };
+        let fb = FaceAxis {
+            index: usize::from(side > 0.),
+            n,
+            gap: (a.support(-n) - p[0]).dot(n),
+        };
+        if fb.gap > limit {
+            return empty;
+        }
+        let h = coords(self.half);
+        let mut fa = FaceAxis {
+            index: 0,
+            n: Vec3::ZERO,
+            gap: f32::NEG_INFINITY,
+        };
+        for (i, &axis) in self.axes.iter().enumerate() {
+            let [x, y, z] = p.map(|v| v.dot(axis));
+            let low = min_f32(x, min_f32(y, z)) - h[i];
+            let high = -max_f32(x, max_f32(y, z)) - h[i];
+            if low > limit || high > limit {
+                return empty;
+            }
+            if high > fa.gap {
+                fa = FaceAxis {
+                    index: 2 * i,
+                    n: -axis,
+                    gap: high,
+                };
+            }
+            if low > fa.gap {
+                fa = FaceAxis {
+                    index: 2 * i + 1,
+                    n: axis,
+                    gap: low,
+                };
+            }
+        }
+        let gap = max_f32(fa.gap, fb.gap);
+        let mut highest = min_f32(gap + 1e-5, limit);
+        let mut winner = None;
+        for (j, &start) in p.iter().enumerate() {
+            let edge = p[(j + 1) % 3] - start;
+            let length = edge.length_squared();
+            if length == 0. || !length.is_finite() {
+                return polys(a, b, limit);
+            }
+            let outward = edge.cross(normal);
+            for (i, &axis) in self.axes.iter().enumerate() {
+                let mut n = axis.cross(edge);
+                let len2 = n.length_squared();
+                if len2 <= 1e-12 * length {
+                    continue;
+                }
+                // Choose the sign for which this edge supports the triangle.
+                // The opposite sign supports a vertex and is redundant with
+                // the face/edge axes of the Minkowski difference.
+                if n.dot(outward) > 0. {
+                    n = -n;
+                }
+                let u = n.dot(self.axes[(i + 1) % 3]);
+                let v = n.dot(self.axes[(i + 2) % 3]);
+                let raw = start.dot(n) - abs_f32(u) * h[(i + 1) % 3] - abs_f32(v) * h[(i + 2) % 3];
+                if raw <= 0. && (highest >= 0. || raw * raw >= highest * highest * len2) {
+                    continue;
+                }
+                let inv = 1. / baryx_foundation::math::sqrt_f32(len2);
+                let separation = raw * inv;
+                if separation > limit {
+                    return empty;
+                }
+                if separation > highest && u != 0. && v != 0. {
+                    highest = separation;
+                    winner = Some((i, j, n * inv));
+                }
+            }
+        }
+        if let Some((i, j, n)) = winner {
+            let (_, id) = box_witness(a.tf, self.half, i, n);
+            let (x, y) = closest_segments(self.edge(id), [p[j], p[(j + 1) % 3]]);
+            let mut patch = Manifold3d::with_normal(n);
+            patch.add(
+                a.tf,
+                b.tf,
+                x,
+                y,
+                FeatureId3d::new(3, id as u8, j as u8, false),
+                limit,
+            );
+            return patch;
+        }
+        let patch = if fb.gap > fa.gap + 1e-6 {
+            clip_faces::<8>(b, a, fb, limit).flip()
+        } else {
+            clip_faces::<8>(a, b, fa, limit)
+        };
+        if patch.point_count != 0 || gap <= 0. || limit == 0. {
+            return patch;
+        }
+        // Speculative corner contacts have no overlapping face projections.
+        let mut best = limit * limit;
+        let mut result = empty;
+        for i in 0..12 {
+            let e = self.edge(i);
+            let lo = e[0].min(e[1]);
+            let hi = e[0].max(e[1]);
+            for j in 0..3 {
+                let (x, y) = (p[j], p[(j + 1) % 3]);
+                if (x.min(y) - hi)
+                    .max(lo - x.max(y))
+                    .max(Vec3::ZERO)
+                    .length_squared()
+                    > best
+                {
+                    continue;
+                }
+                let (x, y) = closest_segments(e, [x, y]);
+                let d = (y - x).length_squared();
+                if d < best || (d == best && result.point_count == 0) {
+                    best = d;
+                    result = Manifold3d::with_normal(unit_or(y - x, fa.n));
+                    result.add(
+                        a.tf,
+                        b.tf,
+                        x,
+                        y,
+                        FeatureId3d::new(7, i as u8, j as u8, false),
+                        limit,
+                    );
+                }
+            }
+        }
+        result
+    }
+    fn edge(&self, id: usize) -> [Vec3; 2] {
+        let axis = id / 4;
+        let bits = ((id & 1) << ((axis + 1) % 3)) | (((id >> 1) & 1) << ((axis + 2) % 3));
+        [self.corners[bits], self.corners[bits | (1 << axis)]]
+    }
 }
 pub(crate) fn triangle_patch(
     a: &Shape3d,
@@ -1812,6 +2058,17 @@ pub(crate) fn triangle_patch(
     tb: Transform3,
     limit: f32,
     mode: SimdMode,
+) -> Manifold3d {
+    prepared_triangle_patch(a, ta, face, tb, limit, mode, None)
+}
+fn prepared_triangle_patch(
+    a: &Shape3d,
+    ta: Transform3,
+    face: crate::trimesh::SurfaceTriangle,
+    tb: Transform3,
+    limit: f32,
+    mode: SimdMode,
+    prepared: Option<&MeshBox>,
 ) -> Manifold3d {
     let Some(support) = convex(a, mode) else {
         return Manifold3d::default();
@@ -1827,7 +2084,11 @@ pub(crate) fn triangle_patch(
     let mut m = if let Some(s) = Sweep::new(a, ta) {
         poly_sweep(tri, s, limit).flip()
     } else if let Some(poly) = poly {
-        polys(poly, tri, limit)
+        if let Some(b) = prepared {
+            b.collide(poly, tri, v, normal, limit)
+        } else {
+            polys(poly, tri, limit)
+        }
     } else {
         collide_convex_gjk_epa(&support, ta, &v, tb, limit)
     };
@@ -1873,7 +2134,12 @@ pub(crate) fn triangle_patch(
                 n: -n,
                 gap: 0.,
             };
-            fixed = clip_faces::<256>(tri, poly, axis, limit).flip();
+            fixed = if prepared.is_some() {
+                clip_faces::<8>(tri, poly, axis, limit)
+            } else {
+                clip_faces::<256>(tri, poly, axis, limit)
+            }
+            .flip();
         } else if let Shape3d::Cylinder(cyl) = a {
             let ref_idx = usize::from(side <= 0.0);
             let clipped = enrich_poly_cylinder_face(
@@ -1913,9 +2179,27 @@ pub fn collide_surface_3d(
     out: &mut Vec<Manifold3d>,
 ) {
     out.clear();
-    visit_clustered(a.baked(), ta, b.baked(), tb, limit, mode, |m| out.push(m));
+    visit_clustered(a.baked(), ta, b.baked(), tb, limit, mode, None, |m| {
+        out.push(m)
+    });
+}
+/// Visit clustered contacts with optional cross-frame packet reuse. The
+/// callback sees the same order and witnesses as collide_shape_trimesh_3d.
+#[allow(clippy::too_many_arguments)]
+pub fn visit_cached_trimesh_3d(
+    a: &Shape3d,
+    ta: Transform3,
+    mesh: &TriMesh3d,
+    tb: Transform3,
+    limit: f32,
+    mode: SimdMode,
+    cache: &mut MeshCandidateCache3d,
+    emit: impl FnMut(Manifold3d),
+) {
+    visit_clustered(a.baked(), ta, mesh, tb, limit, mode, Some(cache), emit);
 }
 trait Surface {
+    fn mesh(&self) -> Option<&TriMesh3d>;
     fn visit_faces(
         &self,
         b: Aabb3,
@@ -1924,19 +2208,26 @@ trait Surface {
     );
 }
 impl Surface for TriMesh3d {
+    fn mesh(&self) -> Option<&TriMesh3d> {
+        Some(self)
+    }
     fn visit_faces(
         &self,
         b: Aabb3,
         mode: SimdMode,
-        mut visit: impl FnMut(crate::trimesh::SurfaceTriangle),
+        visit: impl FnMut(crate::trimesh::SurfaceTriangle),
     ) {
-        self.bvh()
-            .query_aabb_with(b, CollisionFilter::ALL, mode, |i| {
-                visit(self.face(i as usize))
-            })
+        self.visit_packets(b, mode, false, None, visit)
     }
 }
 impl Surface for Shape3d {
+    fn mesh(&self) -> Option<&TriMesh3d> {
+        if let Shape3d::TriMesh(m) = self {
+            Some(m)
+        } else {
+            None
+        }
+    }
     fn visit_faces(
         &self,
         b: Aabb3,
@@ -2028,6 +2319,7 @@ pub fn visit_oriented_patches_3d(
         }
     });
 }
+#[allow(clippy::too_many_arguments)]
 fn visit_clustered(
     a: &Shape3d,
     ta: Transform3,
@@ -2035,6 +2327,7 @@ fn visit_clustered(
     tb: Transform3,
     limit: f32,
     mode: SimdMode,
+    cache: Option<&mut MeshCandidateCache3d>,
     mut visit: impl FnMut(Manifold3d),
 ) {
     if !valid_tf(ta) || !valid_tf(tb) || !limit.is_finite() || limit < 0.0 || a.validate().is_err()
@@ -2054,52 +2347,109 @@ fn visit_clustered(
     let pad = Vec3::splat(limit);
     let mut patches = [Manifold3d::default(); 8];
     let mut len = 0;
-    mesh.visit_faces(
-        Aabb3::new(bounds.min - pad, bounds.max + pad),
-        mode,
-        |face| {
-            let id = face.id;
-            let mut m = triangle_patch(a, ta, face, tb, limit, mode);
-            if m.point_count == 0 {
-                return;
+    let query = Aabb3::new(bounds.min - pad, bounds.max + pad);
+    let triangles = mesh.mesh();
+    // Center the mesh-local frame on A to retain small contact offsets.
+    // The original vertex coordinates remain the B anchors used by welding.
+    let (at, bt) = if triangles.is_some() {
+        (
+            Transform3 {
+                p: Vec3::ZERO,
+                q: relative.q,
+            },
+            Transform3 {
+                p: -relative.p,
+                ..Transform3::IDENTITY
+            },
+        )
+    } else {
+        (ta, tb)
+    };
+    let prepared = match (a, triangles) {
+        (Shape3d::Box(b), Some(_)) => Some(MeshBox::new(*b, at)),
+        _ => None,
+    };
+    let mut collect = |face: crate::trimesh::SurfaceTriangle| {
+        let id = face.id;
+        let mut m = prepared_triangle_patch(a, at, face, bt, limit, mode, prepared.as_ref());
+        if m.point_count == 0 {
+            return;
+        }
+        for p in m.points_mut() {
+            p.feature_id.0 ^= id.wrapping_mul(0x9e37_79b9) & 0x7fff_ffff
+        }
+        if let Some(old) = patches[..len]
+            .iter_mut()
+            .find(|p| p.normal.dot(m.normal) > 0.996)
+        {
+            for &point in m.points() {
+                old.insert(point)
             }
-            for p in m.points_mut() {
-                p.feature_id.0 ^= id.wrapping_mul(0x9e37_79b9) & 0x7fff_ffff
+        } else if len < 8 {
+            patches[len] = m;
+            len += 1
+        } else {
+            let sector = octant(m.normal);
+            let mut counts = [0; 8];
+            for p in patches {
+                counts[octant(p.normal) as usize] += 1
             }
-            if let Some(old) = patches[..len]
-                .iter_mut()
-                .find(|p| p.normal.dot(m.normal) > 0.996)
+            let mut replace = None;
+            let mut shallow = f32::NEG_INFINITY;
+            for (j, p) in patches.iter().enumerate() {
+                let o = octant(p.normal);
+                if (o == sector || counts[o as usize] > 1) && p.depth() > shallow {
+                    shallow = p.depth();
+                    replace = Some(j)
+                }
+            }
+            if let Some(j) = replace
+                && (counts[sector as usize] == 0 || m.depth() < shallow)
             {
-                for &point in m.points() {
-                    old.insert(point)
-                }
-            } else if len < 8 {
-                patches[len] = m;
-                len += 1
+                patches[j] = m
+            }
+        }
+    };
+    if let (Some(mesh), Some(b)) = (triangles, &prepared) {
+        // Buffer a small neighborhood for welding. Overflow streams the
+        // entire original sequence through SAT, including the saved prefix.
+        let mut faces = [SurfaceTriangle::default(); 12];
+        let mut count = 0;
+        mesh.visit_packets(query, mode, true, cache, |face| {
+            if count < faces.len() {
+                faces[count] = face;
             } else {
-                let sector = octant(m.normal);
-                let mut counts = [0; 8];
-                for p in patches {
-                    counts[octant(p.normal) as usize] += 1
-                }
-                let mut replace = None;
-                let mut shallow = f32::NEG_INFINITY;
-                for (j, p) in patches.iter().enumerate() {
-                    let o = octant(p.normal);
-                    if (o == sector || counts[o as usize] > 1) && p.depth() > shallow {
-                        shallow = p.depth();
-                        replace = Some(j)
+                if count == faces.len() {
+                    for &f in &faces {
+                        collect(f);
                     }
                 }
-                if let Some(j) = replace
-                    && (counts[sector as usize] == 0 || m.depth() < shallow)
-                {
-                    patches[j] = m
+                collect(face);
+            }
+            count += 1;
+        });
+        if let Some(group) = faces.get(..count) {
+            if let Some(patch) = b.welded_face(group, query, at, bt, limit) {
+                patches[0] = patch;
+                len = 1;
+            } else {
+                for &f in group {
+                    collect(f);
                 }
             }
-        },
-    );
-    for &m in &patches[..len] {
+        }
+    } else if let Some(t) = triangles {
+        t.visit_packets(query, mode, false, cache, &mut collect);
+    } else {
+        mesh.visit_faces(query, mode, collect);
+    }
+    for mut m in patches[..len].iter().copied() {
+        if triangles.is_some() && tb.q != Transform3::IDENTITY.q {
+            m.normal = tb.q.rotate(m.normal).flush_subnormal();
+            for point in m.points_mut() {
+                point.point = tb.q.rotate(point.point);
+            }
+        }
         visit(m.translated(origin))
     }
 }

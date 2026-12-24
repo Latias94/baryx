@@ -1,11 +1,14 @@
 //! Indexed triangle surfaces with baked active edges and a local-space BVH4.
 use crate::precision::{Vector64, wide};
-use alloc::{vec, vec::Vec};
+use alloc::{sync::Arc, vec, vec::Vec};
+mod qbvh;
+mod ray;
 use baryx_foundation::{
     bvh::{Bvh4Leaf3d, Bvh4Tree3d, CHILD_INDEX_MASK, CollisionFilter},
     error::PhysicsError,
     math::{Aabb3, DVec3, Vec3, acos, clamp_f32},
 };
+pub use qbvh::MeshCandidateCache3d;
 
 /// Immutable two-sided triangle soup. Indices and leaf IDs refer to the compacted triangles.
 #[derive(Clone, Debug)]
@@ -15,6 +18,7 @@ pub struct TriMesh3d {
     normals: Vec<Vec3>,
     edge_angles: Vec<[i8; 3]>,
     bvh: Bvh4Tree3d,
+    accel: Arc<qbvh::Accel>,
     pub(crate) originals: Vec<u32>,
     pub(crate) ghosts: Vec<[Vec3; 3]>,
 }
@@ -138,6 +142,14 @@ impl TriMesh3d {
             }
         }
         normals.truncate(indices.len());
+        let bvh = Bvh4Tree3d::try_build_sah(leaves)?;
+        let accel = Arc::new(qbvh::Accel::build(
+            &bvh,
+            &vertices,
+            &indices,
+            &normals,
+            &edge_angles,
+        ));
         Ok(Self {
             originals,
             ghosts,
@@ -145,7 +157,8 @@ impl TriMesh3d {
             indices,
             normals,
             edge_angles,
-            bvh: Bvh4Tree3d::try_build_sah(leaves)?,
+            bvh,
+            accel,
         })
     }
     /// Original input triangle ordinal before degenerate face removal.
@@ -238,7 +251,7 @@ pub(crate) fn dihedral(a: Vec3, b: Vec3, dir: Vec3) -> i8 {
         if turn < 0.0 { -angle } else { angle }
     }
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct SurfaceTriangle {
     pub vertices: [Vec3; 3],
     pub normal: Vec3,

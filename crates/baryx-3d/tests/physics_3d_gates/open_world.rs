@@ -1190,3 +1190,138 @@ fn voxel_chunk_weld_respects_cell_material() {
         assert_eq!(w.manifold_count(right, sphere), 1);
     }
 }
+
+#[cfg(feature = "std")]
+#[test]
+fn mesh_candidate_cache_preserves_exact_replay_across_worker_counts() {
+    let run = |workers, simd_mode, clear| {
+        let mut w = World3d::try_with_config(
+            -Vec3::Y * 9.81,
+            SolverConfig {
+                simd_mode,
+                enable_sleeping: false,
+                min_parallel_color_constraints: 2,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let pool = ResidentThreadPool::new(workers);
+        let mut vertices = Vec::new();
+        let mut indices = Vec::new();
+        for z in 0..=12 {
+            for x in 0..=12 {
+                let i = vertices.len() as u32;
+                vertices.push(Vec3::new(x as f32, 0., z as f32));
+                if x < 12 && z < 12 {
+                    indices.extend([[i, i + 13, i + 1], [i + 1, i + 13, i + 14]]);
+                }
+            }
+        }
+        let mesh = TriMesh3d::try_new(vertices, indices).unwrap();
+        add(
+            &mut w,
+            BodyDesc3d::static_at(Vec3::ZERO),
+            ShapeDesc3d::new(Shape3d::TriMesh(mesh.into())),
+        );
+        // Span more than one canonical narrow block and leave a partial tail.
+        for i in 0..133 {
+            let mut d = BodyDesc3d::dynamic_at(Vec3::new(
+                (i % 12) as f32 + 0.42,
+                0.25,
+                (i / 12) as f32 + 0.42,
+            ));
+            d.linear_velocity = Vec3::X * 0.7;
+            add(&mut w, d, cube(Vec3::splat(0.25)));
+        }
+        let mut trace = Vec::new();
+        for _ in 0..4 {
+            if clear {
+                w.clear_triangle_cache();
+            }
+            w.step_with_scheduler(DT, &pool).unwrap();
+            assert!(w.events().quarantined.is_empty());
+            trace.push(digest(&w));
+        }
+        trace
+    };
+    let expected = run(1, SimdMode::Scalar4, true);
+    for workers in 1..=16 {
+        let mode = if workers % 2 == 0 {
+            SimdMode::Wide4
+        } else {
+            SimdMode::Auto
+        };
+        assert_eq!(run(workers, mode, false), expected, "workers={workers}");
+    }
+}
+
+#[test]
+fn closest_mesh_ray_breaks_world_and_compacted_face_ties() {
+    let mut w = world(Vec3::ZERO);
+    let mesh = TriMesh3d::try_new(
+        vec![Vec3::ZERO, Vec3::Z, Vec3::X],
+        vec![
+            [1, 1, 1],
+            [0, 1, 2],
+            [2, 1, 0],
+            [0, 1, 2],
+            [2, 1, 0],
+            [0, 1, 2],
+        ],
+    )
+    .unwrap();
+    let shape = Shape3d::TriMesh(mesh.into());
+    let ray = Ray3d {
+        origin: Vec3::new(0.25, 2., 0.25),
+        dir: -Vec3::Y * 2.,
+        max_t: 1.,
+    };
+    let (_, a) = add(
+        &mut w,
+        BodyDesc3d::static_at(Vec3::ZERO),
+        ShapeDesc3d::new(shape.clone()),
+    );
+    let (_, b) = add(
+        &mut w,
+        BodyDesc3d::static_at(Vec3::ZERO),
+        ShapeDesc3d::new(shape),
+    );
+    for synced in [false, true] {
+        if synced {
+            w.sync_queries().unwrap();
+        }
+        let fast = w.cast_ray_trimesh(ray, ALL).unwrap().unwrap();
+        let reference = w.cast_ray(ray, ALL).unwrap().unwrap();
+        assert_eq!((fast.t, fast.shape_id, fast.subshape_id), (1., a, 1));
+        assert_eq!(
+            (
+                fast.t.to_bits(),
+                fast.shape_id,
+                fast.subshape_id,
+                fast.normal
+            ),
+            (
+                reference.t.to_bits(),
+                reference.shape_id,
+                reference.subshape_id,
+                reference.normal
+            )
+        );
+        let filter = QueryFilter3d {
+            exclude_shape: Some(a),
+            ..ALL
+        };
+        assert_eq!(
+            w.cast_ray_trimesh(ray, filter).unwrap().unwrap().shape_id,
+            b
+        );
+        assert!(
+            w.cast_ray_trimesh_f64(ray.origin.to_dvec3(), ray.dir, 1_f64.next_down(), ALL)
+                .unwrap()
+                .is_none()
+        );
+    }
+    add(&mut w, BodyDesc3d::static_at(Vec3::Y), unit());
+    assert!(w.cast_ray(ray, ALL).unwrap().unwrap().t < 1.);
+    assert_eq!(w.cast_ray_trimesh(ray, ALL).unwrap().unwrap().shape_id, a);
+}
