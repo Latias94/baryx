@@ -250,3 +250,49 @@ fn predicted_target_keeps_authoritative_position() {
         Ok((Vec3::X * 0.5, Vec3::ZERO))
     );
 }
+
+#[test]
+fn fast_spinning_rod_samples_world_inertia_at_each_substep() {
+    // Four independently prepared one-step worlds sample the tensor at the
+    // same poses. The split run also re-normalizes the published orientation.
+    for locks in [0, 8, 16] {
+        let make = |substeps| {
+            let mut w = world(Vec3::ZERO);
+            w.set_config(SolverConfig {
+                substeps,
+                ..*w.config()
+            })
+            .unwrap();
+            let mut desc = BodyDesc3d::dynamic_at(Vec3::ZERO);
+            desc.locked_axes = LockedAxes3d(locks);
+            desc.rotation = Quat::from_axis_angle(Vec3::Y, 0.47);
+            desc.angular_velocity = Vec3::Z * 51.;
+            let id = add(&mut w, desc, cube(Vec3::new(1.1, 0.12, 0.18))).0;
+            (w, id)
+        };
+        let (mut w, id) = make(4);
+        let (mut reference, other) = make(1);
+        let torque = Vec3::new(0.8, 1.2, -0.3);
+        let point = Vec3::new(0.31, -0.45, 1.4);
+        w.apply_torque(id, torque).unwrap();
+        let predicted = w.try_free_velocity_at_point(id, point, DT).unwrap();
+        w.step(DT).unwrap();
+        let (v, spin) = w.body_velocity(id).unwrap();
+        assert_eq!(vec_bits(predicted), vec_bits(v + spin.cross(point)));
+        for _ in 0..4 {
+            reference.apply_torque(other, torque).unwrap();
+            reference.step(DT * 0.25).unwrap();
+        }
+        let expected = reference.body_velocity(other).unwrap().1;
+        assert!(
+            (spin - expected).length() < 0.002,
+            "{locks}: {spin:?} vs {expected:?}"
+        );
+        if locks == 8 {
+            assert_eq!(spin.x, 0.);
+        }
+        if locks == 16 {
+            assert_eq!(spin.y, 0.);
+        }
+    }
+}

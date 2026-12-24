@@ -1082,6 +1082,57 @@ fn steady_state_reuses_event_buffers_and_queries_after_rollback() {
 }
 
 #[test]
+fn small_pyramid_never_dispatches_worker_tasks() {
+    struct NoDispatch;
+    impl TaskScheduler for NoDispatch {
+        fn worker_count(&self) -> usize {
+            8
+        }
+        fn scope_workers(
+            &self,
+            kind: baryx_2d::core::scheduler::TaskKind,
+            _: usize,
+            _: &(dyn Fn(usize) + Send + Sync),
+        ) {
+            panic!("unexpected parallel stage {kind:?}");
+        }
+    }
+    let mut w = World2d::try_with_config(
+        -Vec2::Y * 9.81,
+        SolverConfig {
+            enable_sleeping: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let ground = w
+        .create_body(BodyDesc2d::static_at(-Vec2::Y * 0.5))
+        .unwrap();
+    w.attach_shape(
+        ground,
+        ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::new(32., 0.5)).unwrap())),
+    )
+    .unwrap();
+    for row in 0..32 {
+        for col in 0..32 - row {
+            let p = Vec2::new(
+                (col as f32 - 15.5 + row as f32 * 0.5) * 1.05,
+                row as f32 + 0.5,
+            );
+            let b = w.create_body(BodyDesc2d::dynamic_at(p)).unwrap();
+            w.attach_shape(
+                b,
+                ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::splat(0.5)).unwrap())),
+            )
+            .unwrap();
+        }
+    }
+    for _ in 0..12 {
+        w.step(1. / 60., &NoDispatch).unwrap();
+    }
+}
+
+#[test]
 fn pin_batches_and_mixed_joint_tails_match_across_workers() {
     // 1,921 pins fill a 16-worker dispatch with one active lane in the tail.
     // The same color contains 41 springs. A later color shares a static body.

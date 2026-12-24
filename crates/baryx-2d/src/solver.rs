@@ -224,6 +224,7 @@ pub(crate) struct OverflowContact2d {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ColorPairs {
     contacts: [Vec<([u32; WIDE], [u32; WIDE])>; OVERFLOW_COLOR_INDEX],
+    pin_pairs: Vec<([u32; WIDE], [u32; WIDE])>,
     joints: [JointPairs; OVERFLOW_COLOR_INDEX],
 }
 
@@ -243,6 +244,7 @@ pub(crate) struct ScratchSolver2d {
     pub reuse_joint_graph: bool,
     pub batches_by_color: [Vec<SimdContactBatch2d>; GRAPH_COLOR_COUNT - 1],
     pub overflow_contacts: Vec<OverflowContact2d>,
+    pins: joints::PinStorage,
     joint_colors: [JointColor; OVERFLOW_COLOR_INDEX],
     overflow_joints: Vec<PreparedJoint2d>,
     pub verifier: DisjointVerifier,
@@ -262,6 +264,7 @@ impl Default for ScratchSolver2d {
             reuse_joint_graph: false,
             batches_by_color: core::array::from_fn(|_| Vec::new()),
             overflow_contacts: Vec::new(),
+            pins: Default::default(),
             joint_colors: Default::default(),
             overflow_joints: Vec::new(),
             verifier: DisjointVerifier::default(),
@@ -1454,7 +1457,14 @@ pub(crate) fn solve_2d_step(
         h,
         warm_scale,
     };
-    let joint_proofs = stage.prepare(graph, &mut pairs_by_color.joints, scratch, bodies, joints)?;
+    let joint_proofs = stage.prepare(
+        graph,
+        &mut pairs_by_color.pin_pairs,
+        &mut pairs_by_color.joints,
+        scratch,
+        bodies,
+        joints,
+    )?;
 
     // Pairs are immutable throughout all substeps. Verify their disjointness once.
     let mut proofs: [Option<baryx_core::disjoint::VerifiedColorPairs<'_, WIDE>>;
@@ -1506,6 +1516,7 @@ pub(crate) fn solve_2d_step(
                 oc.normal_impulse = [0.0; 2];
                 oc.tangent_impulse = [0.0; 2];
             }
+            scratch.pins.clear_impulses();
             for color in &mut scratch.joint_colors {
                 color.clear_impulses();
             }
@@ -1515,15 +1526,23 @@ pub(crate) fn solve_2d_step(
         }
 
         // 2a. Integrate velocities (gravity + forces + Padé damping + 1e-20 subnormal flush).
-        for (slot_i, &body_idx) in scratch.dynamic_awake_bodies.iter().enumerate() {
-            integrate_velocity_2d(
-                &mut scratch.awake_states[slot_i],
-                &bodies[body_idx as usize],
-                gravity,
-                h,
-            );
-        }
-
+        use baryx_core::{
+            disjoint::{for_each_dense_chunk, for_each_dense_pair},
+            scheduler::TaskKind,
+        };
+        let count = scratch.awake_states.len();
+        let grain = if count < 2048 { count.max(1) } else { 256 };
+        for_each_dense_chunk(
+            &mut scratch.awake_states,
+            grain,
+            TaskKind::SolverGang,
+            scheduler,
+            |base, states| {
+                for (st, &id) in states.iter_mut().zip(&scratch.dynamic_awake_bodies[base..]) {
+                    integrate_velocity_2d(st, &bodies[id as usize], gravity, h);
+                }
+            },
+        )?;
         if !config.enable_warm_starting {
             extensions.clear_impulses()
         }
@@ -1611,17 +1630,30 @@ pub(crate) fn solve_2d_step(
         }
         // The normalized increment (1, h*w) rotates by atan2(h*w, 1).
         if sweep {
-            for (st, travel) in scratch
-                .awake_states
-                .iter_mut()
-                .zip(&mut scratch.awake_travel)
-            {
-                integrate_sweep_2d(st, travel, h);
-            }
+            for_each_dense_pair(
+                &mut scratch.awake_states,
+                &mut scratch.awake_travel,
+                grain,
+                TaskKind::SolverGang,
+                scheduler,
+                |_, states, travel| {
+                    for (st, path) in states.iter_mut().zip(travel) {
+                        integrate_sweep_2d(st, path, h);
+                    }
+                },
+            )?;
         } else {
-            for st in &mut scratch.awake_states {
-                integrate_position_2d(st, h);
-            }
+            for_each_dense_chunk(
+                &mut scratch.awake_states,
+                grain,
+                TaskKind::SolverGang,
+                scheduler,
+                |_, states| {
+                    for st in states {
+                        integrate_position_2d(st, h);
+                    }
+                },
+            )?;
         }
         let mut start = 1;
         for &(index, angle) in &scratch.target_angles {
@@ -1756,6 +1788,7 @@ pub(crate) fn solve_2d_step(
         contact.total_normal_impulse = flush_subnormal_f32(total_n);
         contact.max_approach_speed = flush_subnormal_f32(max_app);
     }
+    scratch.pins.store(joints, scheduler)?;
     for color in &scratch.joint_colors {
         color.store(joints);
     }

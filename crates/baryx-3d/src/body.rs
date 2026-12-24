@@ -342,25 +342,19 @@ impl<P: WorldPos3> BodySim3d<P> {
         }
     }
 
-    pub fn rigid(&self, bits: u8) -> Rigid {
+    pub(crate) fn rotating_inertia(&self, bits: u8) -> bool {
+        self.inv_mass != 0. && bits & 56 != 56 && !isotropic(self.inertia)
+    }
+    pub(crate) fn world_inv_i(&self, bits: u8, rotation: Quat) -> SymMat3 {
         let i = self.inertia;
         let inv_i = if self.inv_mass == 0.0 {
             SymMat3::ZERO
-        } else if i.xy == 0.0
-            && i.xz == 0.0
-            && i.yz == 0.0
-            && i.xx == i.yy
-            && i.xx == i.zz
-            && i.xx > 0.0
-        {
+        } else if isotropic(i) && i.xx > 0.0 {
             SymMat3::from_diagonal(Vec3::splat(1.0 / i.xx))
         } else if bits & 56 != 0 {
             // Restrict kinetic energy to the free world axes before inversion.
             let locks = bits >> 3;
-            let mut free = locked(
-                SymMat3::rotate_sym(Mat3::from_quat(self.rotation), i),
-                locks,
-            );
+            let mut free = locked(SymMat3::rotate_sym(Mat3::from_quat(rotation), i), locks);
             // Pad at the same scale to keep the determinant test relative.
             let pad = max_f32(free.xx, max_f32(free.yy, free.zz));
             if locks & 1 != 0 {
@@ -374,17 +368,23 @@ impl<P: WorldPos3> BodySim3d<P> {
             }
             free.inverse_or_zero()
         } else {
-            SymMat3::rotate_sym(Mat3::from_quat(self.rotation), i.inverse_or_zero())
+            SymMat3::rotate_sym(Mat3::from_quat(rotation), i.inverse_or_zero())
         };
+        locked(inv_i, bits >> 3)
+    }
+    pub fn rigid(&self, bits: u8) -> Rigid {
         Rigid {
             rotation: self.rotation,
             inv_mass: mask(Vec3::splat(self.inv_mass), bits),
-            inv_i: locked(inv_i, bits >> 3),
+            inv_i: self.world_inv_i(bits, self.rotation),
             ..Rigid::default()
         }
     }
 }
-/// Frozen for one solve. Mutable velocities stay in the dense state array.
+pub(crate) fn isotropic(i: SymMat3) -> bool {
+    i.xy == 0. && i.xz == 0. && i.yz == 0. && i.xx == i.yy && i.yy == i.zz
+}
+/// Tick-start geometry and current world inertia. Mutable velocities stay in the dense state array.
 #[derive(Clone, Copy)]
 pub(crate) struct PreparedBody<P> {
     pub com: P,

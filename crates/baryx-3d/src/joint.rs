@@ -58,7 +58,7 @@ pub enum JointKind3d {
 /// Persistent warm-start impulses and tick-local Jacobians for one joint.
 #[derive(Clone, Copy)]
 pub(crate) struct Joint {
-    frame: JointFrame3d,
+    pub(crate) frame: JointFrame3d,
     pub(crate) kind: JointKind3d,
     /// Frequency in Hz, capped at one eighth of the substep rate.
     pub hertz: f32,
@@ -131,14 +131,36 @@ impl Joint {
         self.ra = a.rotation.rotate(self.frame.local_anchor_a);
         self.rb = b.rotation.rotate(self.frame.local_anchor_b);
         self.base = base;
-        self.mass = anchor_mass(a, b, self.ra, self.rb);
+        // Spherical batches solve K at the current pose. A positive linear
+        // floor bounds the inverse. Keep full PSD validation for locked,
+        // extreme or degenerate inputs where that argument does not apply.
+        let linear = a.inv_mass + b.inv_mass;
+        let bounded = |r: Vec3, m: SymMat3| {
+            r.length_squared() < 1e12
+                && [m.xx, m.xy, m.xz, m.yy, m.yz, m.zz]
+                    .into_iter()
+                    .all(|x| abs_f32(x) < 1e12)
+        };
+        if !matches!(self.kind, JointKind3d::Spherical)
+            || ![linear.x, linear.y, linear.z]
+                .into_iter()
+                .all(|x| (1e-12..1e12).contains(&x))
+            || !bounded(self.ra, a.inv_i)
+            || !bounded(self.rb, b.inv_i)
+        {
+            self.mass = anchor_mass(a, b, self.ra, self.rb);
+        }
         if matches!(
             self.kind,
             JointKind3d::Fixed | JointKind3d::Prismatic(..) | JointKind3d::Motor(..)
         ) {
             self.angular_mass = crate::mass::solve_spd3(a.inv_i + b.inv_i);
         }
-        self.soft = Softness::from_hertz_zeta(self.hertz, self.zeta, h);
+        self.soft = if matches!(self.kind, JointKind3d::Spherical) && self.hertz == 0. {
+            Softness::from_hertz_zeta_with_cap(60., 2., h, 0.25)
+        } else {
+            Softness::from_hertz_zeta(self.hertz, self.zeta, h)
+        };
     }
     #[inline]
     pub(crate) fn solve(&mut self, a: &mut Rigid, b: &mut Rigid, h: f32, phase: Phase) {
@@ -491,7 +513,7 @@ fn limit_gaps(x: f32, l: f32, u: f32, angular: bool) -> (f32, f32) {
     (d, d - width)
 }
 // Transpose of the inverse left Jacobian of log(R_a^T R_b).
-fn log_gradient(r: Vec3, e: Vec3) -> Vec3 {
+pub(crate) fn log_gradient(r: Vec3, e: Vec3) -> Vec3 {
     let t2 = r.length_squared();
     let k = if t2 < 0.001 {
         1. / 12. + t2 / 720.
@@ -566,7 +588,9 @@ pub struct JointDesc3d {
     pub kind: JointKind3d,
     /// Allow endpoint collisions.
     pub collide_connected: bool,
-    /// Natural frequency.
+    /// Positive frequencies use the soft joint cap of one eighth cycle per substep.
+    /// Zero selects the rigid spherical preset (60 Hz, damping ratio 2, quarter-cycle
+    /// cap) for ball joints and unbiased velocity projection for other kinds.
     pub hertz: f32,
     /// Damping ratio.
     pub zeta: f32,
@@ -583,7 +607,11 @@ impl JointDesc3d {
             body_b,
             frame,
             kind,
-            hertz: 30.0,
+            hertz: if matches!(kind, JointKind3d::Spherical) {
+                0.
+            } else {
+                30.
+            },
             zeta: 1.0,
             collide_connected: false,
             extra_substeps: 0,

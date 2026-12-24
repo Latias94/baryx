@@ -629,3 +629,61 @@ fn pure_rolling_resistance_does_not_damp_twist() {
     c.friction(a, b);
     assert!((b.state.ang_vel - Vec3::new(1.9, 3.0, 0.0)).length() < 1e-6);
 }
+
+/// Vertical-first edges, greedy dynamic colors, then ground.
+#[test]
+#[cfg_attr(debug_assertions, ignore = "full-size release grid")]
+fn wave1a_grid_four_substeps() {
+    let mut world = World::default();
+    let mut masks = [0u32; 10000];
+    let mut colors: [Vec<Joint>; 5] = Default::default();
+    for i in 0..10000 {
+        let p = Vec3::new((i % 100) as f32, -((i / 100) as f32), 0.);
+        let m = if i < 100 { 0. } else { 1. };
+        world
+            .bodies
+            .push(BodySim3d::new(p, m, Vec3::splat(m * 0.064)));
+        if i < 100 {
+            continue;
+        }
+        for a in [i - 100, i - 1] {
+            if a == i - 1 && i % 100 == 0 {
+                continue;
+            }
+            let color = if a < 100 {
+                4
+            } else {
+                (masks[a] | masks[i]).trailing_ones() as usize
+            };
+            masks[a] |= 1 << color;
+            masks[i] |= 1 << color;
+            let arm = (p - world.bodies[a].position) * 0.5;
+            let frame = JointFrame3d {
+                local_anchor_a: arm,
+                local_anchor_b: -arm,
+                ..Default::default()
+            };
+            let mut joint = Joint::new([a, i], frame, JointKind::Spherical);
+            joint.hertz = 0.;
+            colors[color].push(joint);
+        }
+    }
+    assert_eq!(
+        colors.each_ref().map(Vec::len),
+        [4950, 4949, 4900, 4802, 100]
+    );
+    world.joints.extend(colors.into_iter().flatten());
+    for tick in 1..=180 {
+        world.step().unwrap();
+        if tick <= 120 {
+            continue;
+        }
+        let mut sum = 0.;
+        for joint in &world.joints {
+            let sq = joint.gap(&world.bodies).unwrap().length_squared();
+            assert!(sq <= 0.05 * 0.05);
+            sum += sq;
+        }
+        assert!(sum <= 0.01 * 0.01 * world.joints.len() as f32);
+    }
+}

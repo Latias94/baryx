@@ -264,7 +264,8 @@ fn warmed_joint_colors_do_not_allocate() {
     )
     .unwrap();
     let ground = w.create_body(BodyDesc2d::static_at(Vec2::ZERO)).unwrap();
-    for i in 0..81 {
+    // Cover parallel integration, mixed scalar/pin preparation and reverse store.
+    for i in 0..2065 {
         let p = Vec2::X * (i as f32 * 2.);
         let b = w.create_body(BodyDesc2d::dynamic_at(p)).unwrap();
         w.attach_shape(

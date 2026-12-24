@@ -205,6 +205,64 @@ fn off_center_motor_brakes_after_applying_linear_impulse() {
 }
 
 #[test]
+fn corotating_rail_tail_and_drive_edits_match_all_widths() {
+    let run = |mode| {
+        let mut w = one_step_world(mode);
+        #[cfg(target_arch = "x86_64")]
+        if mode == SimdMode::Avx2 && std::is_x86_feature_detected!("avx2") {
+            assert_eq!(w.provenance().simd_lanes, 8);
+        }
+        let mut rails = Vec::new();
+        for i in 0..9 {
+            let mut d = BodyDesc3d::dynamic_at(Vec3::X * (i as f32 * 4.));
+            d.angular_velocity = Vec3::Z;
+            let a = add(&mut w, d, unit()).0;
+            d.position += Vec3::X;
+            d.linear_velocity = Vec3::Y;
+            let b = add(&mut w, d, unit()).0;
+            let rail = w
+                .create_joint(JointDesc3d::prismatic(a, b, Default::default(), None, None))
+                .unwrap();
+            rails.push((a, b, rail));
+        }
+        tick(&mut w, 1);
+        // Only Push affects this pose. The transverse speed must include
+        // the derivative of the rail direction attached to A.
+        for &(a, b, _) in &rails {
+            assert_eq!(pos(&w, a).y, 0.);
+            assert_eq!(pos(&w, b).y, DT);
+        }
+        let mut frames = vec![digest(&w)];
+        for enabled in [true, false] {
+            for &(_, _, id) in rails.iter().step_by(2) {
+                w.set_joint_drive(
+                    id,
+                    enabled.then_some(JointDrive3d {
+                        speed: 1.,
+                        max_effort: 5.,
+                    }),
+                )
+                .unwrap();
+                w.set_joint_limits(id, enabled.then_some((-0.5, 1.)))
+                    .unwrap();
+            }
+            tick(&mut w, 2);
+            frames.push(digest(&w));
+        }
+        frames
+    };
+    let expected = run(SimdMode::Scalar4);
+    for mode in [
+        SimdMode::Wide4,
+        SimdMode::Auto,
+        #[cfg(target_arch = "x86_64")]
+        SimdMode::Avx2,
+    ] {
+        assert_eq!(run(mode), expected);
+    }
+}
+
+#[test]
 fn coincident_distance_predicts_upper_stop_along_motion() {
     let mut w = one_step_world(SimdMode::Auto);
     let a = w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
