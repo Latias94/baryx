@@ -35,5 +35,5 @@ fn parity_digest_matches_all_available_backends() {
     }
     #[cfg(target_arch = "x86_64")]
     assert_eq!(parity_digest(SimdMode::Avx2), baseline);
-    assert_eq!(baseline, 0x21d5_61a4_df32_6327);
+    assert_eq!(baseline, 0x97a7_4f31_8212_cca7);
 }

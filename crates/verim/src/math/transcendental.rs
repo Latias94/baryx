@@ -1,10 +1,19 @@
-//! Binary32 exponentials, logarithms, and powers evaluated with binary64 intermediates.
+//! Wide binary32 exponentials and logarithms, and binary64 range reduction for powers.
 
-use core::f64::consts::{LN_2, LOG2_E, SQRT_2};
+use core::f64::consts::{LOG2_E, SQRT_2};
 
 use super::scalar::{abs_f32, trunc_f32};
-use crate::simd::{MAX_SIMD_LANES, Simd};
+use crate::simd::{RNE_MAGIC_BITS, RNE_MAGIC_F32, Scalar4Token, Simd};
 
+// The high part has 15 significant bits, so k * LN2_HI is exact for |k| <= 150.
+const LN2_HI: f32 = f32::from_bits(0x3f31_7200);
+const LN2_LO: f32 = 1.428_606_8e-6;
+
+// Last binary32 argument rounding to zero and first one rounding to infinity.
+const EXP_ZERO: f32 = -103.972_084;
+const EXP_INF: f32 = 88.722_84;
+
+// The binary64 coefficients and kernels below are used by powf.
 // Remez approximation of (2^f - 1) / f over [-0.5, 0.5]. Evaluating 1 + f * P(f)
 // gives degree seven, exact powers at f = 0, and polynomial absolute error below 9e-11.
 const EXP2_POLY: [f64; 7] = [
@@ -84,16 +93,112 @@ fn log2_wide(x: f32) -> f64 {
     f64::from(exponent) + (2.0 * LOG2_E) * (u * horner(u * u, LOG_POLY))
 }
 
-// Simd carries binary32 lanes. Each lane uses the same binary64 kernel to retain accuracy
-// near one, at the underflow boundary, and after multiplying a logarithm by a large exponent.
 #[inline(always)]
-fn map_lanes<S: Simd>(s: S, x: S::F32s, f: impl Fn(f32) -> f32) -> S::F32s {
-    let mut lanes = [0.0; MAX_SIMD_LANES];
-    s.store_f32s(x, &mut lanes);
-    for lane in &mut lanes[..S::LANES] {
-        *lane = f(*lane);
-    }
-    s.load_f32s(&lanes)
+fn exp_reconstruct<S: Simd>(s: S, r: S::F32s, k: S::F32s, k_bits: S::U32s) -> S::F32s {
+    // Degree-four minimax of (exp(r) - 1 - r) / r² on |r| <= ln(2)/2 + 0.000011.
+    // The constant and linear terms of exp(r) are kept exact.
+    let r2 = s.mul(r, r);
+    let p0 = s.add(s.splat_f32(0.5), s.mul(r, s.splat_f32(0.166_665_76)));
+    let p1 = s.add(
+        s.splat_f32(0.041_666_374),
+        s.mul(r, s.splat_f32(0.008_363_177)),
+    );
+    let p1 = s.add(p1, s.mul(r2, s.splat_f32(0.001_394_111_7)));
+    let tail = s.mul(r2, s.add(p0, s.mul(r2, p1)));
+    let mantissa = s.add(s.splat_f32(1.0), s.add(r, tail));
+
+    // Use 2^k directly for -126 <= k <= 127. Outside that range split k into two
+    // halves so the first multiply is exact and the second can underflow or overflow.
+    let normal = s.cmp_lt(s.abs(s.sub(k, s.splat_f32(0.5))), s.splat_f32(127.5));
+    let biased = s.add_u32(k_bits, s.splat_u32(127));
+    let split = s.add_u32(biased, s.splat_u32(127));
+    let first = s.select_u32(normal, biased, s.shr_u32::<1>(split));
+    let second = s.sub_u32(split, first);
+    let scale = s.bits_to_f32(s.shl_u32::<23>(first));
+    let last_scale = s.bits_to_f32(s.shl_u32::<23>(second));
+    s.mul(s.mul(mantissa, scale), last_scale)
+}
+
+#[inline(always)]
+fn exp_special<S: Simd>(s: S, x: S::F32s, value: S::F32s, low: S::F32s, high: S::F32s) -> S::F32s {
+    let value = s.select(s.cmp_le(x, low), s.splat_f32(0.0), value);
+    let value = s.select(s.cmp_ge(x, high), s.splat_f32(f32::INFINITY), value);
+    s.select(s.cmp_eq(x, x), value, s.splat_f32(f32::NAN))
+}
+
+#[inline(always)]
+fn log_reduce<S: Simd>(s: S, x: S::F32s) -> (S::F32s, S::F32s) {
+    let subnormal = s.mask_and(
+        s.cmp_gt(x, s.splat_f32(0.0)),
+        s.cmp_lt(x, s.splat_f32(f32::MIN_POSITIVE)),
+    );
+    let normal = s.mul(
+        x,
+        s.select(subnormal, s.splat_f32(16_777_216.0), s.splat_f32(1.0)),
+    );
+
+    // Adding this bias carries into the exponent exactly when the significand is at
+    // least sqrt(2) rounded to binary32. Rebiasing the fraction then halves those lanes.
+    const MANTISSA_CUTOFF: u32 = 0x0035_04f3;
+    let shifted = s.add_u32(
+        s.f32_to_bits(normal),
+        s.splat_u32(0x0080_0000 - MANTISSA_CUTOFF),
+    );
+    let biased = s.shr_u32::<23>(shifted);
+    let fraction = s.bit_and_u32(shifted, s.splat_u32(0x007f_ffff));
+    let mantissa = s.bits_to_f32(s.add_u32(fraction, s.splat_u32(0x3f00_0000 + MANTISSA_CUTOFF)));
+
+    // The magic float has unit spacing, so its bit offset converts the exponent exactly.
+    let offset = s.select_u32(
+        subnormal,
+        s.splat_u32(RNE_MAGIC_BITS - 127 - 24),
+        s.splat_u32(RNE_MAGIC_BITS - 127),
+    );
+    let exponent = s.sub(
+        s.bits_to_f32(s.add_u32(biased, offset)),
+        s.splat_f32(RNE_MAGIC_F32),
+    );
+    (exponent, s.sub(mantissa, s.splat_f32(1.0)))
+}
+
+#[inline(always)]
+fn log_tail<S: Simd>(s: S, r: S::F32s) -> S::F32s {
+    // r = mantissa - 1 is exact by Sterbenz's lemma. Approximate (ln(1+r) - r) / r²
+    // with a degree-eight minimax on [sqrt(0.5)-1, sqrt(2)-1], then restore the r² term.
+    let r2 = s.mul(r, r);
+    let r4 = s.mul(r2, r2);
+    let p0 = s.add(
+        s.splat_f32(-0.499_999_97),
+        s.mul(r, s.splat_f32(0.333_333_13)),
+    );
+    let p1 = s.add(
+        s.splat_f32(-0.250_007_5),
+        s.mul(r, s.splat_f32(0.200_026_96)),
+    );
+    let p2 = s.add(
+        s.splat_f32(-0.166_289_2),
+        s.mul(r, s.splat_f32(0.141_734_54)),
+    );
+    let p3 = s.add(
+        s.splat_f32(-0.130_725_52),
+        s.mul(r, s.splat_f32(0.129_178_73)),
+    );
+    let lo = s.add(p0, s.mul(r2, p1));
+    let hi = s.add(
+        s.add(p2, s.mul(r2, p3)),
+        s.mul(r4, s.splat_f32(-0.080_646_64)),
+    );
+    s.mul(r2, s.add(lo, s.mul(r4, hi)))
+}
+
+#[inline(always)]
+fn log_special<S: Simd>(s: S, x: S::F32s, value: S::F32s) -> S::F32s {
+    let zero = s.splat_f32(0.0);
+    let infinity = s.splat_f32(f32::INFINITY);
+    let value = s.select(s.cmp_eq(x, infinity), infinity, value);
+    let value = s.select(s.cmp_eq(x, zero), s.splat_f32(f32::NEG_INFINITY), value);
+    // At x == 1 the reduced exponent and remainder already give +0.0.
+    s.select(s.cmp_ge(x, zero), value, s.splat_f32(f32::NAN))
 }
 
 /// Returns `2^x`, with gradual underflow, `+0.0` for `x <= -150`, and `+∞` for `x >= 128`.
@@ -101,25 +206,36 @@ fn map_lanes<S: Simd>(s: S, x: S::F32s, f: impl Fn(f32) -> f32) -> S::F32s {
 /// A NaN input returns a canonical quiet NaN.
 #[inline]
 pub fn exp2(x: f32) -> f32 {
-    exp2_wide(f64::from(x))
+    exp2_simd(Scalar4Token, Scalar4Token.splat_f32(x)).0[0]
 }
 
 /// Applies [exp2] independently to each SIMD lane with identical bits.
-#[inline]
+#[inline(always)]
 pub fn exp2_simd<S: Simd>(s: S, x: S::F32s) -> S::F32s {
-    map_lanes(s, x, exp2)
+    let low = s.splat_f32(-150.0);
+    let high = s.splat_f32(128.0);
+    let bounded = s.min(s.max(x, low), high);
+    let (k, k_bits) = s.round_rne_magic(bounded);
+    let r = s.mul(s.sub(bounded, k), s.splat_f32(core::f32::consts::LN_2));
+    exp_special(s, x, exp_reconstruct(s, r, k, k_bits), low, high)
 }
 
 /// Returns `e^x`, with gradual underflow and a canonical quiet NaN on NaN input.
 #[inline]
 pub fn exp(x: f32) -> f32 {
-    exp2_wide(f64::from(x) * LOG2_E)
+    exp_simd(Scalar4Token, Scalar4Token.splat_f32(x)).0[0]
 }
 
 /// Applies [exp] independently to each SIMD lane with identical bits.
-#[inline]
+#[inline(always)]
 pub fn exp_simd<S: Simd>(s: S, x: S::F32s) -> S::F32s {
-    map_lanes(s, x, exp)
+    let low = s.splat_f32(EXP_ZERO);
+    let high = s.splat_f32(EXP_INF);
+    let bounded = s.min(s.max(x, low), high);
+    let (k, k_bits) = s.round_rne_magic(s.mul(bounded, s.splat_f32(core::f32::consts::LOG2_E)));
+    let r = s.sub(bounded, s.mul(k, s.splat_f32(LN2_HI)));
+    let r = s.sub(r, s.mul(k, s.splat_f32(LN2_LO)));
+    exp_special(s, x, exp_reconstruct(s, r, k, k_bits), low, high)
 }
 
 /// Returns the base-two logarithm of `x`, including for positive subnormal inputs.
@@ -128,31 +244,34 @@ pub fn exp_simd<S: Simd>(s: S, x: S::F32s) -> S::F32s {
 /// return a canonical quiet NaN.
 #[inline]
 pub fn log2(x: f32) -> f32 {
-    if x < 0.0 || x.is_nan() {
-        return f32::NAN;
-    }
-    log2_wide(x) as f32
+    log2_simd(Scalar4Token, Scalar4Token.splat_f32(x)).0[0]
 }
 
 /// Applies [log2] independently to each SIMD lane with identical bits.
-#[inline]
+#[inline(always)]
 pub fn log2_simd<S: Simd>(s: S, x: S::F32s) -> S::F32s {
-    map_lanes(s, x, log2)
+    let (exponent, r) = log_reduce(s, x);
+    let log_mantissa = s.add(r, log_tail(s, r));
+    let value = s.add(
+        exponent,
+        s.mul(log_mantissa, s.splat_f32(core::f32::consts::LOG2_E)),
+    );
+    log_special(s, x, value)
 }
 
 /// Returns the natural logarithm of `x` with the same domain and edge cases as [log2].
 #[inline]
 pub fn ln(x: f32) -> f32 {
-    if x < 0.0 || x.is_nan() {
-        return f32::NAN;
-    }
-    (log2_wide(x) * LN_2) as f32
+    ln_simd(Scalar4Token, Scalar4Token.splat_f32(x)).0[0]
 }
 
 /// Applies [ln] independently to each SIMD lane with identical bits.
-#[inline]
+#[inline(always)]
 pub fn ln_simd<S: Simd>(s: S, x: S::F32s) -> S::F32s {
-    map_lanes(s, x, ln)
+    let (exponent, r) = log_reduce(s, x);
+    let lo = s.add(s.mul(exponent, s.splat_f32(LN2_LO)), log_tail(s, r));
+    let value = s.add(s.mul(exponent, s.splat_f32(LN2_HI)), s.add(r, lo));
+    log_special(s, x, value)
 }
 
 /// Returns `x^y` with IEEE-754 `pow` special cases and binary64 range reduction.

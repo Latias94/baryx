@@ -16,9 +16,10 @@ On WebAssembly, `-C target-feature=+simd128` enables the SIMD128 backend.
 ## Math and transforms
 
 Vectors, quaternions, matrices, scalar functions, and generic SIMD transcendentals are
-available through `verim::math` and at the crate root. Exponentials and logarithms share a
-binary64 evaluation kernel across scalar and SIMD lanes. `Mat4` uses column vectors and
-right-handed projections with depth in `[0, 1]`.
+available through `verim::math` and at the crate root. Exponentials and logarithms share
+lane-parallel binary32 kernels with bit-identical results across scalar and SIMD backends
+and at most two ULP of error for finite results.
+`Mat4` uses column vectors and right-handed projections with depth in `[0, 1]`.
 
 ```rust
 use verim::{Mat4, Quat, Vec3};

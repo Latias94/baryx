@@ -121,18 +121,10 @@ fn exp_and_log_are_within_two_ulps_across_range_and_exponent_boundaries() {
         [0, 1, 0x3504f2, 0x3504f3, 0x3504f4, 0x7f_fffe, 0x7f_ffff]
             .map(move |mantissa| f32::from_bits((exponent << 23) | mantissa))
     });
-    let transitions = (-151..=129).flat_map(|integer| {
-        let k = integer as f32;
-        let half = k + 0.5;
-        [
-            k.next_down(),
-            k,
-            k.next_up(),
-            half.next_down(),
-            half,
-            half.next_up(),
-        ]
-    });
+    let transitions = (-151..=129)
+        .flat_map(|integer| [f64::from(integer), f64::from(integer) + 0.5])
+        .flat_map(|k| [k as f32, (k * core::f64::consts::LN_2) as f32])
+        .flat_map(|x| [x.next_down(), x, x.next_up()]);
     let mut random = Samples(1234);
     let bits = (0..65_536).map(|_| f32::from_bits(random.next() as u32));
     let exp_range = (-38_912..=33_280).map(|n| n as f32 / 256.0);
@@ -162,7 +154,44 @@ fn exp_and_log_are_within_two_ulps_across_range_and_exponent_boundaries() {
     assert_eq!(exp2(-150.0).to_bits(), 0);
     assert_eq!(exp2((-150.0_f32).next_up()).to_bits(), 1);
     assert_eq!(exp2(128.0), f32::INFINITY);
-    assert_eq!(ln(1.0).to_bits(), 0);
+
+    let first_nonzero = (-150.0 * core::f64::consts::LN_2) as f32;
+    let first_infinite = (128.0 * core::f64::consts::LN_2) as f32;
+    assert_eq!(exp(first_nonzero.next_down()).to_bits(), 0);
+    assert_eq!(exp(first_nonzero).to_bits(), 1);
+    assert!(exp(first_infinite.next_down()).is_finite());
+    assert_eq!(exp(first_infinite), f32::INFINITY);
+}
+
+#[test]
+fn exp_and_log_have_exact_special_value_bits() {
+    let nan = f32::NAN.to_bits();
+    for f in [exp2, exp] {
+        for input in [0.0, -0.0] {
+            assert_eq!(f(input).to_bits(), 1.0_f32.to_bits());
+        }
+        assert_eq!(f(f32::NEG_INFINITY).to_bits(), 0);
+        assert_eq!(f(f32::INFINITY), f32::INFINITY);
+        for input in [f32::from_bits(0x7fc0_0001), f32::from_bits(0xff80_0123)] {
+            assert_eq!(f(input).to_bits(), nan);
+        }
+    }
+    for f in [log2, ln] {
+        assert_eq!(f(1.0).to_bits(), 0);
+        for input in [0.0, -0.0] {
+            assert_eq!(f(input), f32::NEG_INFINITY);
+        }
+        assert_eq!(f(f32::INFINITY), f32::INFINITY);
+        for input in [
+            -f32::from_bits(1),
+            -1.0,
+            f32::NEG_INFINITY,
+            f32::from_bits(0x7fc0_0001),
+            f32::from_bits(0xff80_0123),
+        ] {
+            assert_eq!(f(input).to_bits(), nan);
+        }
+    }
 }
 
 #[test]
@@ -262,6 +291,16 @@ impl SimdDispatch for SimdSweep {
             f32::NAN,
             f32::INFINITY,
             f32::NEG_INFINITY,
+        ]);
+        check([
+            f32::from_bits(0xff80_0123),
+            f32::MIN_POSITIVE.next_down(),
+            f32::MIN_POSITIVE,
+            1.0_f32.next_down(),
+            1.0_f32.next_up(),
+            (-150.0_f32).next_up(),
+            (-150.0 * core::f64::consts::LN_2) as f32,
+            (128.0 * core::f64::consts::LN_2) as f32,
         ]);
         for n in -1000..=1000 {
             let x = n as f32;
