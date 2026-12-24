@@ -1,19 +1,115 @@
 //! Transactional BARYXWLD v1 state framing for 2D worlds.
+
 use super::*;
 use alloc::vec::Vec;
 use baryx_foundation::{
     binary::{
-        BinaryLimits, BinaryReader, BinaryWriter, WorldKind, append_section, decode_frame,
-        encode_frame,
+        BinaryLimits, BinaryReader, BinaryWriter, WorldKind, append_section, capability,
+        decode_frame, encode_frame,
     },
     error::PhysicsError,
-    math::{DVec2, Vec2},
+    math::{DVec2, Rot2, Transform2, Vec2},
+    simd::SimdMode,
 };
-const META: u32 = 0x4154454d;
-const EXTENSIONS: u32 = 0x54584545;
+
+mod bodies;
+mod constraints;
+mod islands;
+mod outputs;
+mod shapes;
+mod validate;
+
+pub(super) fn finish(r: &BinaryReader<'_>) -> Result<(), PhysicsError> {
+    if r.remaining() != 0 {
+        return Err(PhysicsError::BinaryMalformed);
+    }
+    Ok(())
+}
+// Check available wire bytes before reserving even when callers raise the limits.
+pub(super) fn count(
+    r: &mut BinaryReader<'_>,
+    limit: usize,
+    stride: usize,
+) -> Result<usize, PhysicsError> {
+    let n = read_len(r, limit)?;
+    if n > r.remaining() / stride {
+        return Err(PhysicsError::BinaryMalformed);
+    }
+    Ok(n)
+}
+
+const META: u32 = u32::from_le_bytes(*b"META");
+const BODIES: u32 = u32::from_le_bytes(*b"BODY");
+const SHAPES: u32 = u32::from_le_bytes(*b"SHAP");
+const CONSTRAINTS: u32 = u32::from_le_bytes(*b"CNST");
+const ISLANDS: u32 = u32::from_le_bytes(*b"ISLS");
+const OUTPUTS: u32 = u32::from_le_bytes(*b"OUTP");
+const EXTENSIONS: u32 = u32::from_le_bytes(*b"EEXT");
+
+fn write_len(w: &mut BinaryWriter<'_>, len: usize) -> Result<(), PhysicsError> {
+    w.u64(u64::try_from(len).map_err(|_| PhysicsError::CapacityExceeded)?)
+}
+pub(super) fn read_len(r: &mut BinaryReader<'_>, limit: usize) -> Result<usize, PhysicsError> {
+    let len = usize::try_from(r.u64()?).map_err(|_| PhysicsError::CapacityExceeded)?;
+    if len > limit {
+        return Err(PhysicsError::CapacityExceeded);
+    }
+    Ok(len)
+}
+pub(super) fn read_bool(r: &mut BinaryReader<'_>) -> Result<bool, PhysicsError> {
+    match r.u8()? {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(PhysicsError::BinaryMalformed),
+    }
+}
+fn write_vec2(w: &mut BinaryWriter<'_>, v: Vec2) -> Result<(), PhysicsError> {
+    w.finite_f32(v.x)?;
+    w.finite_f32(v.y)
+}
+fn read_vec2(r: &mut BinaryReader<'_>) -> Result<Vec2, PhysicsError> {
+    Ok(Vec2::new(r.finite_f32()?, r.finite_f32()?))
+}
+fn write_dvec2(w: &mut BinaryWriter<'_>, v: DVec2) -> Result<(), PhysicsError> {
+    w.finite_f64(v.x)?;
+    w.finite_f64(v.y)
+}
+fn read_dvec2(r: &mut BinaryReader<'_>) -> Result<DVec2, PhysicsError> {
+    Ok(DVec2::new(r.finite_f64()?, r.finite_f64()?))
+}
+fn write_rot(w: &mut BinaryWriter<'_>, q: Rot2) -> Result<(), PhysicsError> {
+    write_vec2(w, Vec2::new(q.cos, q.sin))
+}
+fn read_rot(r: &mut BinaryReader<'_>) -> Result<Rot2, PhysicsError> {
+    let q = Rot2 {
+        cos: r.finite_f32()?,
+        sin: r.finite_f32()?,
+    };
+    if !(0.98..=1.02).contains(&(q.cos * q.cos + q.sin * q.sin)) {
+        return Err(PhysicsError::InvalidParameter);
+    }
+    Ok(q)
+}
+fn write_transform(w: &mut BinaryWriter<'_>, t: Transform2) -> Result<(), PhysicsError> {
+    write_vec2(w, t.p)?;
+    write_rot(w, t.q)
+}
+fn read_transform(r: &mut BinaryReader<'_>) -> Result<Transform2, PhysicsError> {
+    Ok(Transform2 {
+        p: read_vec2(r)?,
+        q: read_rot(r)?,
+    })
+}
+fn body_handle(raw: u64) -> BodyId {
+    BodyId::from_raw((raw >> 32) as u32, raw as u32)
+}
+fn shape_handle(raw: u64) -> ShapeId {
+    ShapeId::from_raw((raw >> 32) as u32, raw as u32)
+}
+
 fn pool(w: &mut BinaryWriter<'_>, p: &IdPool) -> Result<(), PhysicsError> {
     w.u64(p.epoch())?;
-    w.u64(p.generations().len() as u64)?;
+    write_len(w, p.generations().len())?;
     for &g in p.generations() {
         w.u32(g)?;
     }
@@ -21,10 +117,7 @@ fn pool(w: &mut BinaryWriter<'_>, p: &IdPool) -> Result<(), PhysicsError> {
 }
 fn pool_read(r: &mut BinaryReader<'_>, limit: usize) -> Result<IdPool, PhysicsError> {
     let epoch = r.u64()?;
-    let count = usize::try_from(r.u64()?).map_err(|_| PhysicsError::CapacityExceeded)?;
-    if count > limit {
-        return Err(PhysicsError::CapacityExceeded);
-    }
+    let count = count(r, limit.min(baryx_core::MAX_DENSE_SLOTS), 4)?;
     let mut generations = Vec::new();
     generations
         .try_reserve(count)
@@ -32,17 +125,37 @@ fn pool_read(r: &mut BinaryReader<'_>, limit: usize) -> Result<IdPool, PhysicsEr
     for _ in 0..count {
         generations.push(r.u32()?);
     }
+    // A retired slot consumed all 2^32 generations including its final free.
+    if epoch
+        != generations
+            .iter()
+            .map(|&g| if g == 0 { 1u64 << 32 } else { u64::from(g) })
+            .sum::<u64>()
+    {
+        return Err(PhysicsError::InvalidHandle);
+    }
     IdPool::from_binary(epoch, &generations)
 }
-fn encode_meta(w: &World2d, out: &mut Vec<u8>, origin: Option<DVec2>) -> Result<(), PhysicsError> {
+fn encode_meta(
+    w: &World2d,
+    out: &mut Vec<u8>,
+    origin: Option<DVec2>,
+    digest: [u8; 32],
+) -> Result<(), PhysicsError> {
     let mut m = Vec::new();
     let mut mw = BinaryWriter::new(&mut m);
-    mw.bytes(&w.canonical_digest(DigestMode::ExactInternal)?)?;
+    mw.bytes(&digest)?;
     mw.u64(w.step_index)?;
-    mw.finite_f32(w.gravity.x)?;
-    mw.finite_f32(w.gravity.y)?;
+    write_vec2(&mut mw, w.gravity)?;
     let mut config = Vec::new();
-    baryx_core::binary::encode_solver_config(&mut config, w.config)?;
+    // SIMD selection belongs to the host. Preserve the high cutoff bits separately.
+    baryx_core::binary::encode_solver_config(
+        &mut config,
+        SolverConfig {
+            simd_mode: SimdMode::Auto,
+            ..w.config
+        },
+    )?;
     mw.u32(config.len() as u32)?;
     mw.bytes(&config)?;
     mw.u64(w.body_ids.live_count() as u64)?;
@@ -53,138 +166,235 @@ fn encode_meta(w: &World2d, out: &mut Vec<u8>, origin: Option<DVec2>) -> Result<
     pool(&mut mw, &w.joint_ids)?;
     mw.u8(origin.is_some() as u8)?;
     if let Some(o) = origin {
-        mw.finite_f64(o.x)?;
-        mw.finite_f64(o.y)?;
+        write_dvec2(&mut mw, o)?;
     }
+    mw.u32(((w.config.min_parallel_color_constraints as u64) >> 32) as u32)?;
     append_section(out, META, 1, &m)
 }
-fn read_sections(payload: &[u8]) -> Result<(&[u8], &[u8]), PhysicsError> {
-    let mut r = BinaryReader::new(payload);
-    let mut meta = None;
-    let mut ext = None;
-    while r.remaining() != 0 {
-        let tag = r.u32()?;
-        let version = r.u16()?;
-        if version != 1 || r.u16()? != 0 {
+fn section<'a>(
+    r: &mut BinaryReader<'a>,
+    tag: u32,
+    limits: BinaryLimits,
+) -> Result<&'a [u8], PhysicsError> {
+    if r.u32()? != tag || r.u16()? != 1 || r.u16()? != 0 {
+        return Err(PhysicsError::BinaryMalformed);
+    }
+    let len = read_len(r, limits.max_total_bytes)?;
+    r.bytes(len)
+}
+
+struct Staged {
+    world: World2d,
+    digest: [u8; 32],
+    #[cfg(feature = "f64-world")]
+    legacy: bool,
+    #[cfg(feature = "f64-world")]
+    origin: Option<DVec2>,
+    #[cfg(feature = "f64-world")]
+    positions: Vec<DVec2>,
+    #[cfg(feature = "f64-world")]
+    hybrid: outputs::Hybrid,
+}
+fn decode_into(
+    receiver: &World2d,
+    bytes: &[u8],
+    limits: BinaryLimits,
+    expected: WorldKind,
+) -> Result<Staged, PhysicsError> {
+    let _guard = DeterministicFpGuard::enter();
+    let frame = decode_frame(bytes, expected, limits)?;
+    if frame.required_capabilities != capabilities(&receiver.extensions) {
+        return Err(PhysicsError::BinaryCapabilityMissing);
+    }
+    let mut sections = BinaryReader::new(frame.payload);
+    let mut r = BinaryReader::new(section(&mut sections, META, limits)?);
+    let f64_world = expected == WorldKind::World2dF64;
+    let digest: [u8; 32] = r
+        .bytes(32)?
+        .try_into()
+        .map_err(|_| PhysicsError::BinaryMalformed)?;
+    let tick = r.u64()?;
+    let gravity = read_vec2(&mut r)?;
+    let config_len = r.u32()? as usize;
+    let raw = r.bytes(config_len)?;
+    let mut config = baryx_core::binary::decode_solver_config(raw)?;
+    let mut canonical = Vec::new();
+    baryx_core::binary::encode_solver_config(&mut canonical, config)?;
+    if raw != canonical {
+        return Err(PhysicsError::BinaryMalformed);
+    }
+    let body_count = read_len(&mut r, limits.max_bodies)?;
+    let shape_count = read_len(&mut r, limits.max_shapes)?;
+    let joint_count = read_len(&mut r, limits.max_joints)?;
+    let body_ids = pool_read(&mut r, limits.max_bodies)?;
+    let shape_ids = pool_read(&mut r, limits.max_shapes)?;
+    let joint_ids = pool_read(&mut r, limits.max_joints)?;
+    let has_origin = read_bool(&mut r)?;
+    let origin = if has_origin {
+        Some(read_dvec2(&mut r)?)
+    } else {
+        None
+    };
+    // The original empty-world encoder wrote just META and EEXT. It ended
+    // META directly after the origin and hashed the inner world in both modes.
+    let legacy = r.remaining() == 0;
+    if !legacy && config.simd_mode != SimdMode::Auto {
+        return Err(PhysicsError::BinaryMalformed);
+    }
+    config.simd_mode = receiver.config.simd_mode;
+    let high = if legacy { 0 } else { u64::from(r.u32()?) };
+    config.min_parallel_color_constraints =
+        usize::try_from((high << 32) | config.min_parallel_color_constraints as u64)
+            .map_err(|_| PhysicsError::CapacityExceeded)?;
+    if tick == u64::MAX || f64_world != has_origin || r.remaining() != 0 {
+        return Err(PhysicsError::BinaryMalformed);
+    }
+    if body_count != body_ids.live_count()
+        || shape_count != shape_ids.live_count()
+        || joint_count != joint_ids.live_count()
+    {
+        return Err(PhysicsError::BinaryMalformed);
+    }
+
+    let mut world = World2d::from_validated(gravity, config);
+    world.step_index = tick;
+    world.body_ids = body_ids;
+    world.shape_ids = shape_ids;
+    world.joint_ids = joint_ids;
+    let (positions, hybrid) = if legacy {
+        if world.body_ids.high_water_mark() != 0
+            || world.shape_ids.high_water_mark() != 0
+            || world.joint_ids.high_water_mark() != 0
+            || receiver.extensions.has_blocks()
+        {
             return Err(PhysicsError::BinaryMalformed);
         }
-        let len = usize::try_from(r.u64()?).map_err(|_| PhysicsError::CapacityExceeded)?;
-        let value = r.bytes(len)?;
-        match tag {
-            META if meta.is_none() => meta = Some(value),
-            EXTENSIONS if ext.is_none() => ext = Some(value),
-            _ => return Err(PhysicsError::BinaryMalformed),
-        }
+        (Vec::new(), outputs::Hybrid::default())
+    } else {
+        restore_topology(&mut world, &mut sections, limits, origin)?
+    };
+    let ext = section(&mut sections, EXTENSIONS, limits)?;
+    finish(&sections)?;
+    world.extensions = receiver.extensions.clone();
+    world
+        .extensions
+        .restore_binary(ext, &world.body_ids, limits)?;
+    #[cfg(not(feature = "f64-world"))]
+    let _ = (positions, hybrid);
+    Ok(Staged {
+        world,
+        digest,
+        #[cfg(feature = "f64-world")]
+        legacy,
+        #[cfg(feature = "f64-world")]
+        origin,
+        #[cfg(feature = "f64-world")]
+        positions,
+        #[cfg(feature = "f64-world")]
+        hybrid,
+    })
+}
+fn restore_topology(
+    world: &mut World2d,
+    sections: &mut BinaryReader<'_>,
+    limits: BinaryLimits,
+    origin: Option<DVec2>,
+) -> Result<(Vec<DVec2>, outputs::Hybrid), PhysicsError> {
+    let f64_world = origin.is_some();
+    let positions = bodies::decode(section(sections, BODIES, limits)?, world, limits, f64_world)?;
+    shapes::decode(section(sections, SHAPES, limits)?, world, limits)?;
+    constraints::decode(section(sections, CONSTRAINTS, limits)?, world, limits)?;
+    islands::decode(section(sections, ISLANDS, limits)?, world)?;
+    validate::topology(world, origin, &positions)?;
+    world.one_way_count = world
+        .shapes
+        .iter()
+        .filter(|s| s.alive && s.one_way.is_some())
+        .count();
+    world.sleeping_bvh_dirty = true;
+    // Rebuild sorts active slots. Preserve the submitted order of pending edits.
+    let unsorted = (!world.active.is_sorted()).then(|| world.active.clone());
+    world.rebuild_broadphase();
+    if let Some(active) = unsorted {
+        world.active = active;
+        world.awake_bvh_dirty = true;
     }
-    Ok((
-        meta.ok_or(PhysicsError::BinaryMalformed)?,
-        ext.ok_or(PhysicsError::BinaryMalformed)?,
-    ))
+    let hybrid = outputs::decode(
+        section(sections, OUTPUTS, limits)?,
+        world,
+        f64_world,
+        limits,
+    )?;
+    Ok((positions, hybrid))
+}
+fn capabilities(ext: &Extensions) -> u32 {
+    if ext.is_empty() {
+        0
+    } else if ext.has_blocks() {
+        capability::EXTENSIONS | capability::CUSTOM_CONSTRAINTS
+    } else {
+        capability::EXTENSIONS
+    }
+}
+fn encode_all(
+    w: &World2d,
+    out: &mut Vec<u8>,
+    origin: Option<DVec2>,
+    #[cfg(feature = "f64-world")] hybrid: Option<&World2dF64>,
+    digest: [u8; 32],
+) -> Result<(), PhysicsError> {
+    #[cfg(feature = "f64-world")]
+    let positions = hybrid.map(|h| h.world_positions.as_slice());
+    #[cfg(not(feature = "f64-world"))]
+    let positions = None;
+    let mut payload = Vec::new();
+    encode_meta(w, &mut payload, origin, digest)?;
+    let mut section = Vec::new();
+    bodies::encode(w, &mut section, positions)?;
+    append_section(&mut payload, BODIES, 1, &section)?;
+    section.clear();
+    shapes::encode(w, &mut section)?;
+    append_section(&mut payload, SHAPES, 1, &section)?;
+    section.clear();
+    constraints::encode(w, &mut section)?;
+    append_section(&mut payload, CONSTRAINTS, 1, &section)?;
+    section.clear();
+    islands::encode(w, &mut section)?;
+    append_section(&mut payload, ISLANDS, 1, &section)?;
+    section.clear();
+    outputs::encode(
+        w,
+        &mut section,
+        #[cfg(feature = "f64-world")]
+        hybrid,
+    )?;
+    append_section(&mut payload, OUTPUTS, 1, &section)?;
+    section.clear();
+    w.extensions.capture_binary(&mut section)?;
+    append_section(&mut payload, EXTENSIONS, 1, &section)?;
+    encode_frame(
+        out,
+        if origin.is_some() {
+            WorldKind::World2dF64
+        } else {
+            WorldKind::World2d
+        },
+        capabilities(&w.extensions),
+        &payload,
+    )
 }
 impl World2d {
     /// Encodes a deterministic authenticated BARYXWLD v1 frame.
+    /// SIMD dispatch is local to the receiving world. Register matching extensions
+    /// in the same order before loading.
     pub fn encode_binary_state(&self, out: &mut Vec<u8>) -> Result<(), PhysicsError> {
-        if self.body_ids.live_count() != 0
-            || self.shape_ids.live_count() != 0
-            || self.joint_ids.live_count() != 0
-        {
-            return Err(PhysicsError::BinaryCapabilityMissing);
-        }
-        let mut payload = Vec::new();
-        encode_meta(self, &mut payload, None)?;
-        let mut ext = Vec::new();
-        self.extensions.capture_binary(&mut ext)?;
-        append_section(&mut payload, EXTENSIONS, 1, &ext)?;
-        encode_frame(
+        encode_all(
+            self,
             out,
-            WorldKind::World2d,
-            if self.extensions.is_empty() {
-                0
-            } else {
-                baryx_foundation::binary::capability::EXTENSIONS
-            },
-            &payload,
-        )
-    }
-    /// Decodes a state frame using default defensive limits.
-    pub fn decode_binary_state(&mut self, bytes: &[u8]) -> Result<(), PhysicsError> {
-        self.decode_binary_state_with_limits(bytes, BinaryLimits::default())
-    }
-    /// Decodes a state frame transactionally. Non-empty topology requires a future topology codec.
-    pub fn decode_binary_state_with_limits(
-        &mut self,
-        bytes: &[u8],
-        limits: BinaryLimits,
-    ) -> Result<(), PhysicsError> {
-        let frame = decode_frame(bytes, WorldKind::World2d, limits)?;
-        let (meta, ext) = read_sections(frame.payload)?;
-        let mut r = BinaryReader::new(meta);
-        let digest: [u8; 32] = r
-            .bytes(32)?
-            .try_into()
-            .map_err(|_| PhysicsError::BinaryMalformed)?;
-        let tick = r.u64()?;
-        let gravity = Vec2::new(r.finite_f32()?, r.finite_f32()?);
-        let config_len = usize::try_from(r.u32()?).map_err(|_| PhysicsError::CapacityExceeded)?;
-        let config = baryx_core::binary::decode_solver_config(r.bytes(config_len)?)?;
-        let bodies = usize::try_from(r.u64()?).map_err(|_| PhysicsError::CapacityExceeded)?;
-        let shapes = usize::try_from(r.u64()?).map_err(|_| PhysicsError::CapacityExceeded)?;
-        let joints = usize::try_from(r.u64()?).map_err(|_| PhysicsError::CapacityExceeded)?;
-        if bodies > limits.max_bodies || shapes > limits.max_shapes || joints > limits.max_joints {
-            return Err(PhysicsError::CapacityExceeded);
-        }
-        let body_ids = pool_read(&mut r, limits.max_bodies)?;
-        let shape_ids = pool_read(&mut r, limits.max_shapes)?;
-        let joint_ids = pool_read(&mut r, limits.max_joints)?;
-        if r.u8()? != 0 || r.remaining() != 0 {
-            return Err(PhysicsError::BinaryMalformed);
-        }
-        let current = self.canonical_digest(DigestMode::ExactInternal)?;
-        if bodies != 0 || shapes != 0 || joints != 0 {
-            if current != digest {
-                return Err(PhysicsError::InvalidParameter);
-            }
-            self.extensions.restore_binary(ext)?;
-            return Ok(());
-        }
-        let records = baryx_core::binary::decode_extensions(ext)?;
-        if !records.is_empty() {
-            self.extensions.restore_binary(ext)?;
-        }
-        self.config.validate()?;
-        self.gravity = gravity;
-        self.config = config;
-        self.step_index = tick;
-        self.body_ids = body_ids;
-        self.shape_ids = shape_ids;
-        self.joint_ids = joint_ids;
-        Ok(())
-    }
-}
-#[cfg(feature = "f64-world")]
-impl World2dF64 {
-    /// Encodes a deterministic authenticated BARYXWLD v1 frame with the authoritative origin.
-    pub fn encode_binary_state(&self, out: &mut Vec<u8>) -> Result<(), PhysicsError> {
-        if self.inner.body_ids.live_count() != 0
-            || self.inner.shape_ids.live_count() != 0
-            || self.inner.joint_ids.live_count() != 0
-        {
-            return Err(PhysicsError::BinaryCapabilityMissing);
-        }
-        let mut payload = Vec::new();
-        encode_meta(&self.inner, &mut payload, Some(self.origin))?;
-        let mut ext = Vec::new();
-        self.inner.extensions.capture_binary(&mut ext)?;
-        append_section(&mut payload, EXTENSIONS, 1, &ext)?;
-        encode_frame(
-            out,
-            WorldKind::World2dF64,
-            if self.inner.extensions.is_empty() {
-                0
-            } else {
-                baryx_foundation::binary::capability::EXTENSIONS
-            },
-            &payload,
+            None,
+            #[cfg(feature = "f64-world")]
+            None,
+            self.canonical_digest(DigestMode::ExactInternal)?,
         )
     }
     /// Decodes a state frame using default defensive limits.
@@ -197,52 +407,57 @@ impl World2dF64 {
         bytes: &[u8],
         limits: BinaryLimits,
     ) -> Result<(), PhysicsError> {
-        let frame = decode_frame(bytes, WorldKind::World2dF64, limits)?;
-        let (meta, ext) = read_sections(frame.payload)?;
-        let mut r = BinaryReader::new(meta);
-        let digest: [u8; 32] = r
-            .bytes(32)?
-            .try_into()
-            .map_err(|_| PhysicsError::BinaryMalformed)?;
-        let tick = r.u64()?;
-        let gravity = Vec2::new(r.finite_f32()?, r.finite_f32()?);
-        let config_len = usize::try_from(r.u32()?).map_err(|_| PhysicsError::CapacityExceeded)?;
-        let config = baryx_core::binary::decode_solver_config(r.bytes(config_len)?)?;
-        let bodies = usize::try_from(r.u64()?).map_err(|_| PhysicsError::CapacityExceeded)?;
-        let shapes = usize::try_from(r.u64()?).map_err(|_| PhysicsError::CapacityExceeded)?;
-        let joints = usize::try_from(r.u64()?).map_err(|_| PhysicsError::CapacityExceeded)?;
-        if bodies > limits.max_bodies || shapes > limits.max_shapes || joints > limits.max_joints {
-            return Err(PhysicsError::CapacityExceeded);
-        }
-        let body_ids = pool_read(&mut r, limits.max_bodies)?;
-        let shape_ids = pool_read(&mut r, limits.max_shapes)?;
-        let joint_ids = pool_read(&mut r, limits.max_joints)?;
-        if r.u8()? == 0 {
+        let limits = limits.validate()?;
+        let staged = decode_into(self, bytes, limits, WorldKind::World2d)?;
+        if staged.world.canonical_digest(DigestMode::ExactInternal)? != staged.digest {
             return Err(PhysicsError::BinaryMalformed);
         }
-        let origin = DVec2::new(r.finite_f64()?, r.finite_f64()?);
-        if r.remaining() != 0 {
+        *self = staged.world;
+        Ok(())
+    }
+}
+#[cfg(feature = "f64-world")]
+impl World2dF64 {
+    /// Encodes a deterministic authenticated BARYXWLD v1 frame with the authoritative origin.
+    /// SIMD dispatch is local to the receiving world. Register matching extensions
+    /// in the same order before loading.
+    pub fn encode_binary_state(&self, out: &mut Vec<u8>) -> Result<(), PhysicsError> {
+        encode_all(
+            &self.inner,
+            out,
+            Some(self.origin),
+            Some(self),
+            self.canonical_digest(DigestMode::ExactInternal)?,
+        )
+    }
+    /// Decodes a state frame using default defensive limits.
+    pub fn decode_binary_state(&mut self, bytes: &[u8]) -> Result<(), PhysicsError> {
+        self.decode_binary_state_with_limits(bytes, BinaryLimits::default())
+    }
+    /// Decodes a state frame transactionally.
+    pub fn decode_binary_state_with_limits(
+        &mut self,
+        bytes: &[u8],
+        limits: BinaryLimits,
+    ) -> Result<(), PhysicsError> {
+        let limits = limits.validate()?;
+        let decoded = decode_into(&self.inner, bytes, limits, WorldKind::World2dF64)?;
+        let staged = Self {
+            inner: decoded.world,
+            origin: decoded.origin.ok_or(PhysicsError::BinaryMalformed)?,
+            world_positions: decoded.positions,
+            previous: decoded.hybrid.previous,
+            moves: decoded.hybrid.moves,
+        };
+        let digest = if decoded.legacy {
+            staged.inner.canonical_digest(DigestMode::ExactInternal)?
+        } else {
+            staged.canonical_digest(DigestMode::ExactInternal)?
+        };
+        if digest != decoded.digest {
             return Err(PhysicsError::BinaryMalformed);
         }
-        let current = self.canonical_digest(DigestMode::ExactInternal)?;
-        if bodies != 0 || shapes != 0 || joints != 0 {
-            if current != digest {
-                return Err(PhysicsError::InvalidParameter);
-            }
-            self.inner.extensions.restore_binary(ext)?;
-            return Ok(());
-        }
-        let records = baryx_core::binary::decode_extensions(ext)?;
-        if !records.is_empty() {
-            self.inner.extensions.restore_binary(ext)?;
-        }
-        self.inner.gravity = gravity;
-        self.inner.config = config;
-        self.inner.step_index = tick;
-        self.inner.body_ids = body_ids;
-        self.inner.shape_ids = shape_ids;
-        self.inner.joint_ids = joint_ids;
-        self.origin = origin;
+        *self = staged;
         Ok(())
     }
 }
