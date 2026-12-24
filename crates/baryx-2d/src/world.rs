@@ -21,6 +21,8 @@ pub use host::JointDrive2d;
 mod prediction;
 use prediction::KinematicTarget;
 mod query;
+mod reconcile;
+pub use baryx_core::{BodyChangeFlags, ReconcileOutcome, ReconcilePolicy};
 mod trial;
 pub use extension::*;
 use hooks::Passage;
@@ -134,6 +136,7 @@ impl WorldPositions<'_> {
 /// Two-Tier CoW zero-allocation rollback snapshot of [`World2d`] (ADR-0008).
 #[derive(Clone, Debug, Default)]
 pub struct World2dSnapshot {
+    valid: bool,
     extensions: Vec<extension::Payload>,
     step_index: u64,
     gravity: Vec2,
@@ -194,6 +197,7 @@ impl RollbackSnapshot for World2dSnapshot {
 /// Reuse the world and warm its scratch buffers for allocation-free steady-state steps.
 #[derive(Clone, Debug)]
 pub struct World2d {
+    empty_roots: reconcile::EmptyRoots,
     extensions: Extensions,
     step_index: u64,
     gravity: Vec2,
@@ -280,6 +284,7 @@ impl World2d {
             step_index: 0,
             gravity,
             config,
+            empty_roots: Default::default(),
             body_slots: PagedCowVec::new(),
             body_user_data: PagedCowVec::new(),
             ignored: Default::default(),
@@ -1367,6 +1372,7 @@ impl World2d {
 
     /// Captures a Two-Tier CoW rollback snapshot in-place into `dst` (**0 steady-state allocations**).
     pub fn capture_snapshot(&self, dst: &mut World2dSnapshot) {
+        dst.valid = true;
         self.extensions.capture(&mut dst.extensions);
         dst.ignored.clone_from(&self.ignored);
         dst.step_index = self.step_index;
@@ -1403,6 +1409,9 @@ impl World2d {
     /// Restores the world state bit-for-bit from `snapshot` (**0 steady-state allocations**).
     /// Decode all extensions before committing any state. Registration schemas must match.
     pub fn restore_snapshot(&mut self, snapshot: &World2dSnapshot) -> Result<(), PhysicsError> {
+        if !snapshot.valid {
+            return Err(PhysicsError::InvalidHandle);
+        }
         self.extensions.restore(&snapshot.extensions)?;
         self.ignored.clone_from(&snapshot.ignored);
         self.step_index = snapshot.step_index;
@@ -3038,9 +3047,16 @@ impl World2dF64 {
         Some(WorldTransform2F64 { p, q: local.q })
     }
 
-    /// Rebases the internal `f32` simulation frame onto `new_origin` (`f64`) losslessly from
-    /// authoritative `DVec2` positions (zero `f32` rounding drift across repeated shifts).
-    pub fn shift_origin(&mut self, new_origin: DVec2) -> Result<(), PhysicsError> {
+    /// Advances the floating origin by a relative displacement. Local positions
+    /// move by the opposite delta. Absolute world positions remain unchanged.
+    /// Use [Self::set_origin] for an absolute destination.
+    pub fn shift_origin(&mut self, delta: DVec2) -> Result<(), PhysicsError> {
+        self.set_origin(self.origin + delta)
+    }
+
+    /// Rebase to an absolute origin, rebuilding local coordinates from the
+    /// authoritative double-precision positions without accumulating drift.
+    pub fn set_origin(&mut self, new_origin: DVec2) -> Result<(), PhysicsError> {
         if !new_origin.is_finite() {
             return Err(PhysicsError::NonFinite);
         }

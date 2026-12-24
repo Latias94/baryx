@@ -319,7 +319,7 @@ fn hybrid_sleeping_queries_tie_break_and_replay_through_rebase() {
             w.cast_ray(ray, CollisionFilter::ALL).unwrap().shape_id,
             ids[0].1
         );
-        w.shift_origin(origin.offset(Vec2::Y)).unwrap();
+        w.set_origin(origin.offset(Vec2::Y)).unwrap();
         assert_eq!(
             w.cast_ray_f64(origin.offset(start), Vec2::X, 4., CollisionFilter::ALL)
                 .unwrap()
@@ -574,9 +574,9 @@ fn shifted_manifolds_and_moves_round_trip_in_both_frames() {
             .collect();
         hybrid.inner = w.clone();
         let before = hybrid.canonical_digest(mode).unwrap();
-        hybrid.shift_origin(DVec2::ZERO.offset(delta)).unwrap();
+        hybrid.set_origin(DVec2::ZERO.offset(delta)).unwrap();
         verify(hybrid.inner());
-        hybrid.shift_origin(DVec2::ZERO).unwrap();
+        hybrid.set_origin(DVec2::ZERO).unwrap();
         assert_eq!(hybrid.canonical_digest(mode).unwrap(), before);
     }
     w.sleeping_contacts[0].manifold.points_mut()[0].point.x = f32::MAX;
@@ -616,7 +616,7 @@ fn hybrid_sub_ulp_kinematic_motion_is_published_and_logged() {
             (b, start, end)
         );
         let log = w.last_determinism_log().entries().to_vec();
-        w.shift_origin(start).unwrap();
+        w.set_origin(start).unwrap();
         assert_eq!(w.moved_bodies()[0].prev_transform.p, Vec2::ZERO);
         assert_eq!(w.moved_bodies()[0].transform.p, Vec2::X * dx as f32);
         assert_eq!(w.moved_bodies_f64(), [m]);

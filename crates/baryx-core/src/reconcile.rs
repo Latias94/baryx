@@ -1,0 +1,135 @@
+//! Dimension-independent correction policy and snapshot differences.
+use baryx_foundation::error::PhysicsError;
+use core::ops::{BitOr, BitOrAssign};
+
+/// Changes to a single generational body handle since a checkpoint.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct BodyChangeFlags(u8);
+impl BodyChangeFlags {
+    /// Translation or orientation changed.
+    pub const POSE: Self = Self(1);
+    /// Linear or angular velocity changed.
+    pub const VELOCITY: Self = Self(2);
+    /// Awake membership changed.
+    pub const SLEEP: Self = Self(4);
+    /// The handle appeared or disappeared.
+    pub const TOPOLOGY: Self = Self(8);
+    /// Only the current world contains this generation.
+    pub const CREATED: Self = Self(16);
+    /// Only the snapshot contains this generation.
+    pub const DESTROYED: Self = Self(32);
+    /// No observed differences.
+    pub const fn empty() -> Self {
+        Self(0)
+    }
+    /// Whether no bits are set.
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+    /// Whether all requested bits are set.
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+    /// Raw bit mask.
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+    /// Compare two observations in native world precision. A missing observation
+    /// represents an absent generation, including a slot reused by another body.
+    pub fn between<P: PartialEq, V: PartialEq>(
+        before: Option<(P, V, bool)>,
+        after: Option<(P, V, bool)>,
+    ) -> Self {
+        match (before, after) {
+            (None, None) => Self::empty(),
+            (None, Some(_)) => Self::TOPOLOGY | Self::CREATED,
+            (Some(_), None) => Self::TOPOLOGY | Self::DESTROYED,
+            (Some((p, v, a)), Some((q, w, b))) => {
+                let mut flags = Self::empty();
+                if p != q {
+                    flags |= Self::POSE;
+                }
+                if v != w {
+                    flags |= Self::VELOCITY;
+                }
+                if a != b {
+                    flags |= Self::SLEEP;
+                }
+                flags
+            }
+        }
+    }
+}
+impl BitOr for BodyChangeFlags {
+    type Output = Self;
+    fn bitor(self, rhs: Self) -> Self {
+        Self(self.0 | rhs.0)
+    }
+}
+impl BitOrAssign for BodyChangeFlags {
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
+/// Inclusive tolerances for applying authoritative state at a tick boundary.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ReconcilePolicy {
+    /// Maximum soft correction distance in metres.
+    pub position_snap_threshold: f32,
+    /// Maximum shortest rotation angle in radians.
+    pub rotation_snap_threshold: f32,
+    /// Largest linear (m/s) and angular (rad/s) speed change that may stay parked.
+    pub wake_velocity_threshold: f32,
+    /// Keep contact impulses on small corrections. False forces teleport semantics.
+    pub preserve_warm_start: bool,
+    /// Keep sleeping bodies parked for small corrections.
+    pub preserve_sleep: bool,
+}
+impl Default for ReconcilePolicy {
+    fn default() -> Self {
+        Self {
+            position_snap_threshold: 0.1,
+            rotation_snap_threshold: 0.1,
+            wake_velocity_threshold: 0.01,
+            preserve_warm_start: true,
+            preserve_sleep: true,
+        }
+    }
+}
+impl ReconcilePolicy {
+    /// Reject non-finite or negative tolerances before any state changes.
+    pub fn validate(self) -> Result<(), PhysicsError> {
+        for t in [
+            self.position_snap_threshold,
+            self.rotation_snap_threshold,
+            self.wake_velocity_threshold,
+        ] {
+            if !t.is_finite() {
+                return Err(PhysicsError::NonFinite);
+            }
+            if t < 0. {
+                return Err(PhysicsError::InvalidParameter);
+            }
+        }
+        Ok(())
+    }
+    /// Decide whether a validated correction can retain contact history.
+    pub fn allows_soft(self, distance_squared: f64, angle: f32) -> bool {
+        let d = f64::from(self.position_snap_threshold);
+        self.preserve_warm_start
+            && distance_squared <= d * d
+            && angle <= self.rotation_snap_threshold
+    }
+}
+
+/// How an authoritative update was applied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReconcileOutcome {
+    /// The effective state already matched.
+    Skipped,
+    /// Corrected without resetting contact history.
+    SoftReconciled,
+    /// Reset stale contacts and support after a discontinuity.
+    Teleported,
+}

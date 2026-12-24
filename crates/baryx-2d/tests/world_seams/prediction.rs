@@ -197,7 +197,7 @@ fn predicted_hybrid_target_survives_origin_shift() {
     let end = p.offset(V::X * 0.125);
     w.set_kinematic_target(id, end, Rot2::from_radians(0.25))
         .unwrap();
-    w.shift_origin(p).unwrap();
+    w.set_origin(p).unwrap();
     let view = w.query_view().unwrap();
     assert_eq!(view.body_type(id), Some(BodyType::Kinematic));
     assert_eq!(view.is_body_enabled(id), Some(true));

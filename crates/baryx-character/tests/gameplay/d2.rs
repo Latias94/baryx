@@ -240,6 +240,28 @@ fn exact_moving_platform_point_velocity_includes_angular_arm() {
     let query = world.query_view().unwrap();
     player.update_ground_velocity(&query).unwrap();
     assert_eq!(player.ground_velocity(), expected);
+    let mut bytes = Vec::new();
+    player.capture_state(&mut bytes);
+    let mut corrected = CharacterVirtual2d::new(CharacterSettings2d::default(), start).unwrap();
+    corrected.restore_state(&bytes).unwrap();
+    let target = corrected.position() + Vec2::X * 0.001;
+    let velocity = expected + Vec2::X;
+    let policy = baryx_core::ReconcilePolicy::default();
+    assert_eq!(
+        corrected.reconcile_state(target, velocity, policy),
+        Ok(baryx_core::ReconcileOutcome::SoftReconciled)
+    );
+    assert_eq!(corrected.position(), target);
+    assert_eq!(corrected.linear_velocity(), velocity);
+    assert_eq!(corrected.ground_state(), GroundState2d::OnGround);
+    assert_eq!(corrected.ground_body(), Some(platform));
+    assert_eq!(corrected.ground_velocity(), expected);
+    assert_eq!(
+        corrected.reconcile_state(target + Vec2::X, velocity, policy),
+        Ok(baryx_core::ReconcileOutcome::Teleported)
+    );
+    assert_eq!(corrected.ground_state(), GroundState2d::InAir);
+    assert_eq!(corrected.ground_body(), None);
     let pose = query.predicted_step_pose(platform, DT).unwrap();
     walk(&mut player, &world, DT, Vec2::ZERO, &mut commands);
     assert!(

@@ -1,0 +1,226 @@
+//! Authoritative corrections and read-only checkpoint queries.
+use super::*;
+use baryx_foundation::math::atan2;
+
+// Empty directory handles let expired slots detach without allocating a new Arc.
+#[derive(Clone, Debug, Default)]
+pub(super) struct EmptyRoots {
+    slots: PagedCowVec<BodySlot, 256>,
+    users: PagedCowVec<u64, 512>,
+    ignored: baryx_core::IgnoredPairs,
+}
+
+impl World2dSnapshot {
+    fn body(&self, id: BodyId) -> Option<&BodyData2d> {
+        if !self.valid || !self.body_ids.is_valid(id.index, id.generation) {
+            return None;
+        }
+        self.bodies.get(id.index as usize)
+    }
+    /// Captured simulation tick, or zero for an empty slot.
+    pub fn tick(&self) -> u64 {
+        self.step_index
+    }
+    /// Captured pose of this exact generation.
+    pub fn body_transform(&self, id: BodyId) -> Option<Transform2> {
+        Some(self.body(id)?.transform)
+    }
+    /// Captured linear and angular velocity.
+    pub fn body_velocity(&self, id: BodyId) -> Option<(Vec2, f32)> {
+        let b = self.body(id)?;
+        Some((b.lin_vel, b.ang_vel))
+    }
+    /// Captured awake membership.
+    pub fn is_body_awake(&self, id: BodyId) -> Option<bool> {
+        Some(self.body(id)?.awake)
+    }
+    /// Compare this generation with the current world without restoring it.
+    pub fn body_change_flags(&self, current: &World2d, id: BodyId) -> BodyChangeFlags {
+        BodyChangeFlags::between(
+            self.body(id)
+                .map(|b| (b.transform, (b.lin_vel, b.ang_vel), b.awake)),
+            current
+                .body_transform(id)
+                .and_then(|p| Some((p, current.body_velocity(id)?, current.is_body_awake(id)?))),
+        )
+    }
+}
+impl World2d {
+    /// Invalidate an evicted checkpoint and release shared directories. The 2D
+    /// engine uses reference-counted pages without a fixed page budget. Hot
+    /// buffers and immutable geometry remain available for the next capture.
+    pub fn recycle_snapshot(&mut self, snap: &mut World2dSnapshot) {
+        snap.valid = false;
+        snap.step_index = 0;
+        snap.body_slots.restore_from(&self.empty_roots.slots);
+        snap.body_user_data.restore_from(&self.empty_roots.users);
+        snap.ignored.clone_from(&self.empty_roots.ignored);
+        snap.bodies.clear();
+    }
+    /// Apply an authoritative pose and velocities to a live movable body. Small
+    /// corrections retain contact impulses. Call [Self::sync_queries] after edits.
+    pub fn reconcile_body_state(
+        &mut self,
+        id: BodyId,
+        pose: Transform2,
+        lin_vel: Vec2,
+        ang_vel: f32,
+        policy: ReconcilePolicy,
+    ) -> Result<ReconcileOutcome, PhysicsError> {
+        let old = self.body_transform(id).ok_or(PhysicsError::InvalidHandle)?;
+        let delta = DVec2::from(pose.p) - DVec2::from(old.p);
+        self.reconcile_local(id, pose, delta, (lin_vel, ang_vel), policy)
+    }
+    fn reconcile_local(
+        &mut self,
+        id: BodyId,
+        pose: Transform2,
+        delta: DVec2,
+        velocity: (Vec2, f32),
+        policy: ReconcilePolicy,
+    ) -> Result<ReconcileOutcome, PhysicsError> {
+        policy.validate()?;
+        let i = id.index as usize;
+        let slot = self.body_slots.get(i).ok_or(PhysicsError::InvalidHandle)?;
+        let b = &self.bodies[i];
+        if slot.body_type() == BodyType::Static || b.disabled || b.quarantined {
+            return Err(PhysicsError::InvalidParameter);
+        }
+        let (v, w) = velocity;
+        if !pose.p.is_finite() || !pose.q.is_finite() || !v.is_finite() || !w.is_finite() {
+            return Err(PhysicsError::NonFinite);
+        }
+        if Vec2::new(pose.q.cos, pose.q.sin).normalize_or_zero() == Vec2::ZERO {
+            return Err(PhysicsError::InvalidParameter);
+        }
+        let q = if pose.q == b.transform.q {
+            pose.q
+        } else {
+            pose.q.normalize()
+        };
+        let center = pose.p + q.rotate(b.local_center);
+        if !center.is_finite() {
+            return Err(PhysicsError::NonFinite);
+        }
+        let v = v.flush_subnormal();
+        let w = if slot.flags() & body_flags::FIXED_ROTATION != 0 {
+            0.
+        } else {
+            flush_subnormal_f32(w)
+        };
+        let rot = b.transform.q.inv_mul(q);
+        let moved = delta != DVec2::ZERO || q != b.transform.q;
+        if !policy.allows_soft(
+            delta.x * delta.x + delta.y * delta.y,
+            abs_f32(atan2(rot.sin, rot.cos)),
+        ) {
+            self.set_body_transform(id, pose)?;
+            self.wake_joint_neighbors(id);
+            for c in self.contacts.iter_mut().chain(&mut self.sleeping_contacts) {
+                if !c.retired && (c.body_a == id || c.body_b == id) {
+                    if c.touching {
+                        emit_pending_end(&mut self.pending_lifecycle_events, c);
+                    }
+                    c.retired = true;
+                    self.removals.retired = true;
+                }
+            }
+            self.set_body_velocity(id, v, w)?;
+            return Ok(ReconcileOutcome::Teleported);
+        }
+        let wake = !policy.preserve_sleep
+            || (v - b.lin_vel).length() > policy.wake_velocity_threshold
+            || abs_f32(w - b.ang_vel) > policy.wake_velocity_threshold;
+        if !moved
+            && v == b.lin_vel
+            && w == b.ang_vel
+            && (b.awake || !wake)
+            && self.pending_kinematic_target(id).is_none()
+        {
+            return Ok(ReconcileOutcome::Skipped);
+        }
+        if wake {
+            self.wake_body_internal(i);
+        }
+        self.cancel_target(id);
+        let b = &mut self.bodies[i];
+        if moved {
+            b.transform = Transform2 { p: pose.p, q };
+            b.world_center = center;
+            if b.awake {
+                self.awake_bvh_dirty = true;
+            } else {
+                self.sleeping_bvh_dirty = true;
+            }
+        }
+        b.lin_vel = v;
+        b.ang_vel = w;
+        Ok(ReconcileOutcome::SoftReconciled)
+    }
+}
+
+#[cfg(feature = "f64-world")]
+impl World2dF64Snapshot {
+    /// Captured tick, or zero for an empty slot.
+    pub fn tick(&self) -> u64 {
+        self.inner.tick()
+    }
+    /// Absolute position and orientation, independent of the floating origin.
+    pub fn body_transform(&self, id: BodyId) -> Option<(DVec2, Rot2)> {
+        let q = self.inner.body_transform(id)?.q;
+        Some((*self.world_positions.get(id.index as usize)?, q))
+    }
+    /// Captured linear and angular velocity.
+    pub fn body_velocity(&self, id: BodyId) -> Option<(Vec2, f32)> {
+        self.inner.body_velocity(id)
+    }
+    /// Captured awake membership.
+    pub fn is_body_awake(&self, id: BodyId) -> Option<bool> {
+        self.inner.is_body_awake(id)
+    }
+    /// Compare absolute poses, velocities and sleep state for this generation.
+    pub fn body_change_flags(&self, current: &World2dF64, id: BodyId) -> BodyChangeFlags {
+        BodyChangeFlags::between(
+            self.body_transform(id)
+                .and_then(|p| Some((p, self.body_velocity(id)?, self.is_body_awake(id)?))),
+            current.body_transform_f64(id).and_then(|p| {
+                Some((
+                    (p.p, p.q),
+                    current.body_velocity(id)?,
+                    current.is_body_awake(id)?,
+                ))
+            }),
+        )
+    }
+}
+#[cfg(feature = "f64-world")]
+impl World2dF64 {
+    /// Invalidate the checkpoint and detach its shared pages for reuse.
+    pub fn recycle_snapshot(&mut self, snap: &mut World2dF64Snapshot) {
+        self.inner.recycle_snapshot(&mut snap.inner);
+        snap.world_positions.clear();
+        snap.origin = DVec2::ZERO;
+    }
+    /// Reconcile in absolute world coordinates before converting to the local frame.
+    pub fn reconcile_body_state(
+        &mut self,
+        id: BodyId,
+        pose: WorldTransform2F64,
+        lin_vel: Vec2,
+        ang_vel: f32,
+        policy: ReconcilePolicy,
+    ) -> Result<ReconcileOutcome, PhysicsError> {
+        let old = self
+            .body_transform_f64(id)
+            .ok_or(PhysicsError::InvalidHandle)?;
+        let local = Transform2 {
+            p: pose.p.sub_to_f32(self.origin),
+            q: pose.q,
+        };
+        let outcome =
+            self.inner
+                .reconcile_local(id, local, pose.p - old.p, (lin_vel, ang_vel), policy)?;
+        self.world_positions[id.index as usize] = pose.p;
+        Ok(outcome)
+    }
+}

@@ -94,7 +94,7 @@ mod patch;
 mod state;
 mod tracked;
 
-pub use controller::VehicleController3d;
+pub use controller::{VehicleController3d, WheelCorrection3d};
 pub use desc::{
     AntiRollBarDesc, DifferentialDesc, DifferentialKind, EngineSettings, Gear, SpringSettings,
     SteeringSettings, SuspensionSettings, TireSettings, TorquePoint, TransmissionMode,

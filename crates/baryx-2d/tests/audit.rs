@@ -509,7 +509,7 @@ fn rebase_rejects_previous_position_or_center_overflow_atomically() {
         }
         let before = w.canonical_digest(DigestMode::ExactInternal).unwrap();
         assert_eq!(
-            w.shift_origin(DVec2::new(-2e38, 0.0)),
+            w.set_origin(DVec2::new(-2e38, 0.0)),
             Err(PhysicsError::NonFinite)
         );
         assert_eq!(w.origin(), DVec2::ZERO);
@@ -535,7 +535,7 @@ fn hybrid_raycast_returns_world_point_after_rebase() {
     w.attach_shape(b, circle(0.5)).unwrap();
     w.sync_queries();
     for shift in [0.0, 4.0] {
-        w.shift_origin(origin.offset(Vec2::X * shift)).unwrap();
+        w.set_origin(origin.offset(Vec2::X * shift)).unwrap();
         let hit: WorldRayHit2dF64 = w
             .cast_ray_f64(origin, Vec2::X, 5.0, CollisionFilter::ALL)
             .unwrap();

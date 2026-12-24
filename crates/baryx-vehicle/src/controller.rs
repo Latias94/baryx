@@ -20,6 +20,18 @@ use crate::{
     state::{Controls, Frame, SharedState, VehicleExtension},
 };
 
+/// Authoritative wheel coordinates in descriptor order. The solver computes
+/// damping from relative point velocity, so compression is a single sample.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct WheelCorrection3d {
+    /// Wrapped spin angle in radians.
+    pub spin_angle: f32,
+    /// Spin rate in radians per second.
+    pub angular_velocity: f32,
+    /// Nonnegative compression from rest in metres, including bump travel.
+    pub compression: f32,
+}
+
 const CONTACT_SWEEPS: usize = 24;
 // The trial uses existing host impulse responses, then asks the core journal
 // to discard them. Core restoration never attaches a dynamic shape.
@@ -193,6 +205,78 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
     /// Last wheel sample, including the pose and contact state restored by rollback.
     pub fn wheel_state(&self, index: usize) -> Result<WheelState3d<P>> {
         self.shared.wheel(index)
+    }
+
+    /// Correct the chassis and wheel samples together before preparing a tick.
+    /// Retain drivetrain and control history. The next probe uses the corrected
+    /// chassis velocity for damping and never differentiates a network jump.
+    pub fn reconcile_state(
+        &mut self,
+        world: &mut World3dCore<P>,
+        pose: BodyPose3d<P>,
+        lin_vel: Vec3,
+        ang_vel: Vec3,
+        wheels: &[WheelCorrection3d],
+        policy: baryx_3d::ReconcilePolicy,
+    ) -> Result<baryx_3d::ReconcileOutcome> {
+        use baryx_3d::ReconcileOutcome;
+        let _fp = DeterministicFpGuard::enter();
+        require(wheels.len() == self.desc.wheels.len())?;
+        let mut frame = self.shared.load()?;
+        require(frame.prepared_tick != Some(world.step_index()))?;
+        check_mobility(world, self.chassis, pose.p)?;
+        let old = world
+            .body_transform(self.chassis)
+            .ok_or(PhysicsError::InvalidHandle)?;
+        let q = if pose.q == old.q {
+            old.q
+        } else {
+            pose.q.normalize().canonical_hemisphere()
+        };
+        let mut changed = false;
+        for ((state, &desc), sample) in frame.wheels.iter_mut().zip(&self.desc.wheels).zip(wheels) {
+            finite(
+                sample.spin_angle.is_finite()
+                    && sample.angular_velocity.is_finite()
+                    && sample.compression.is_finite(),
+            )?;
+            require(sample.compression >= 0. && sample.compression <= desc.suspension.rest_length)?;
+            let before = *state;
+            state.angular_velocity = flush_subnormal_f32(sample.angular_velocity);
+            state.spin_angle = flush_subnormal_f32(sample.spin_angle % core::f32::consts::TAU);
+            state.compression = flush_subnormal_f32(sample.compression);
+            let s = desc.suspension;
+            if state.compression != before.compression {
+                state.suspension_length = clamp_f32(
+                    s.rest_length - state.compression,
+                    s.min_length,
+                    s.max_length,
+                );
+            }
+            state.world_wheel_transform =
+                patch::mesh_pose(BodyPose3d::new(pose.p, q), desc, state)?;
+            changed |= *state != before;
+        }
+        let result = world.reconcile_body_state(self.chassis, pose, lin_vel, ang_vel, policy)?;
+        if result == ReconcileOutcome::Teleported {
+            for wheel in frame.wheels.iter_mut().take(wheels.len()) {
+                *wheel = WheelState3d {
+                    angular_velocity: wheel.angular_velocity,
+                    spin_angle: wheel.spin_angle,
+                    compression: wheel.compression,
+                    suspension_length: wheel.suspension_length,
+                    steer_angle: wheel.steer_angle,
+                    world_wheel_transform: wheel.world_wheel_transform,
+                    ..Default::default()
+                };
+            }
+        }
+        self.shared.store(&frame);
+        Ok(if changed && result == ReconcileOutcome::Skipped {
+            ReconcileOutcome::SoftReconciled
+        } else {
+            result
+        })
     }
 
     /// Last engine speed and gear, including state restored by rollback.
@@ -591,6 +675,20 @@ macro_rules! controller_api {
                 index: usize,
             ) -> Result<BodyPose3d<P>> {
                 self.vehicle.wheel_transform(world, index)
+            }
+
+            /// Reconcile the chassis and wheels while retaining controller history.
+            pub fn reconcile_state(
+                &mut self,
+                world: &mut World3dCore<P>,
+                pose: BodyPose3d<P>,
+                lin_vel: Vec3,
+                ang_vel: Vec3,
+                wheels: &[crate::WheelCorrection3d],
+                policy: baryx_3d::ReconcilePolicy,
+            ) -> Result<baryx_3d::ReconcileOutcome> {
+                self.vehicle
+                    .reconcile_state(world, pose, lin_vel, ang_vel, wheels, policy)
             }
 
             /// Manually rebase cached positions when moving bodies individually.

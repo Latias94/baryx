@@ -8,7 +8,7 @@ impl<P: WorldPos3> World3dCore<P> {
         mut visit: impl FnMut(ArticulationLinkId, &Shape3d, Transform3),
     ) -> Res {
         finite(valid_pos(origin))?;
-        self.filtered_links(origin, filter.into(), |id, c, t, _| {
+        self.filtered_links(origin.to_dvec3(), filter.into(), |id, c, t, _| {
             visit(id, &c.desc.shape, t)
         })
     }
@@ -128,7 +128,7 @@ pub struct UnifiedShapeCastHit3d<P = Vec3> {
 impl<P: WorldPos3> World3dCore<P> {
     fn filtered_links(
         &self,
-        origin: P,
+        origin: DVec3,
         f: QueryFilter3d,
         mut visit: impl FnMut(ArticulationLinkId, &Collider, Transform3, DVec3),
     ) -> Res {
@@ -141,9 +141,15 @@ impl<P: WorldPos3> World3dCore<P> {
                 .iter()
                 .filter(|c| Some(c.id) != f.exclude_shape && f.collision.matches(c.desc.filter))
             {
-                let mut t = e.tree.link_world_pose(c.link)? * c.desc.local_transform;
-                let relative = host::subtract(e.origin.to_dvec3(), origin.to_dvec3()).offset(t.p);
-                t.p = relative.sub_to_f32(DVec3::ZERO);
+                let frame = e.tree.link_world_pose(c.link)?;
+                let local = c.desc.local_transform;
+                let relative = host::subtract(e.origin.to_dvec3(), origin)
+                    .offset(frame.p)
+                    .offset(frame.q.rotate(local.p));
+                let t = Transform3 {
+                    p: relative.sub_to_f32(DVec3::ZERO),
+                    q: frame.q * local.q,
+                };
                 visit(ArticulationLinkId(e.id, c.link), c, t, relative);
             }
         }
@@ -155,6 +161,18 @@ impl<P: WorldPos3> World3dCore<P> {
         ray: Ray3d,
         filter: impl Into<QueryFilter3d>,
     ) -> Res<Option<UnifiedRayHit3d<P>>> {
+        self.cast_ray_f64_all_targets(ray.origin.to_dvec3(), ray.dir, f64::from(ray.max_t), filter)
+    }
+    /// Cast a global ray against rigid bodies and links. The ray parameter and
+    /// world-space reconstruction stay in double precision, including long casts.
+    /// Exact ties use target identity followed by shape identity.
+    pub fn cast_ray_f64_all_targets(
+        &self,
+        origin: DVec3,
+        dir: Vec3,
+        max_t: f64,
+        filter: impl Into<QueryFilter3d>,
+    ) -> Res<Option<UnifiedRayHit3d<P>>> {
         let f = filter.into();
         let mut best = None;
         let mut record = |h: UnifiedRayHit3d<P>| {
@@ -164,7 +182,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 best = Some(h);
             }
         };
-        self.cast_ray_with_collector(ray, f, |h| {
+        self.cast_ray_f64_with_collector(origin, dir, max_t, f, |h| {
             record(UnifiedRayHit3d {
                 target: QueryTarget3d::RigidBody(h.body_id),
                 t: h.t,
@@ -176,24 +194,65 @@ impl<P: WorldPos3> World3dCore<P> {
             });
             true
         })?;
-        let origin = P::from_dvec3(ray.origin.to_dvec3());
-        self.filtered_links(origin, f, |id, c, t, _| {
+        self.filtered_links(origin, f, |id, c, tf, relative| {
             let target = QueryTarget3d::ArticulationLink(id);
-            if let Some(h) = geom::raycast_shape_3d(
-                &c.desc.shape,
-                t,
-                Ray3d {
-                    origin: Vec3::ZERO,
-                    ..ray
-                },
-                self.s.config.simd_mode,
-            ) {
+            let local = Transform3 {
+                p: Vec3::ZERO,
+                q: tf.q,
+            };
+            let bounds = c.desc.shape.compute_aabb(local);
+            // Move near the entry face along the ray before narrowing.
+            // Even a ray starting kilometres away now has only local roundoff.
+            let mut offset = 0.;
+            for (center, speed, lo, hi) in [
+                (relative.x, dir.x, bounds.min.x, bounds.max.x),
+                (relative.y, dir.y, bounds.min.y, bounds.max.y),
+                (relative.z, dir.z, bounds.min.z, bounds.max.z),
+            ] {
+                if speed != 0. {
+                    let face = if speed > 0. { lo } else { hi };
+                    let pad = f64::from(hi - lo) * 16. * f64::from(f32::EPSILON);
+                    offset = max_f64(
+                        offset,
+                        (center + f64::from(face)) / f64::from(speed)
+                            - pad / f64::from(abs_f32(speed)),
+                    );
+                }
+            }
+            if offset > max_t {
+                return;
+            }
+            let along = |t| {
+                DVec3::new(
+                    f64::from(dir.x) * t,
+                    f64::from(dir.y) * t,
+                    f64::from(dir.z) * t,
+                )
+            };
+            let ray = Ray3d {
+                origin: along(offset).sub_to_f32(relative),
+                dir,
+                max_t: min_f32(((max_t - offset) as f32).next_up(), f32::MAX),
+            };
+            if let Some(h) =
+                geom::raycast_shape_3d(&c.desc.shape, local, ray, self.s.config.simd_mode)
+            {
+                let t = offset + f64::from(h.t);
+                if t > max_t {
+                    return;
+                }
+                let d = along(t);
                 record(UnifiedRayHit3d {
                     target,
-                    t: h.t.into(),
-                    point: origin.add_f32(h.point),
+                    t,
+                    point: P::from_dvec3(DVec3::new(
+                        origin.x + d.x,
+                        origin.y + d.y,
+                        origin.z + d.z,
+                    )),
                     normal: h.normal,
-                    started_inside: geom::point_in_shape_3d(&c.desc.shape, t, Vec3::ZERO),
+                    started_inside: t == 0.
+                        && geom::point_in_shape_3d(&c.desc.shape, local, ray.origin),
                     shape_id: c.id,
                     user_data: c.desc.user_data,
                 });
@@ -202,6 +261,7 @@ impl<P: WorldPos3> World3dCore<P> {
         Ok(best)
     }
     /// Sweep a convex shape against all targets. Equal fractions use owner then collider order.
+    /// Supply a double-precision start pose in a hybrid world to preserve both world witnesses.
     pub fn cast_shape_all_targets(
         &self,
         shape: &Shape3d,
@@ -230,7 +290,7 @@ impl<P: WorldPos3> World3dCore<P> {
         let origin = start.p.to_dvec3();
         let point =
             |v: DVec3| P::from_dvec3(DVec3::new(origin.x + v.x, origin.y + v.y, origin.z + v.z));
-        self.filtered_links(start.p, f, |id, c, t, relative| {
+        self.filtered_links(origin, f, |id, c, t, relative| {
             let target = QueryTarget3d::ArticulationLink(id);
             geom::visit_wide_cast_hits_3d(
                 shape,

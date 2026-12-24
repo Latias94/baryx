@@ -217,3 +217,58 @@ fn probes_exclude_chassis_and_sensors_in_all_modes() {
         }
     }
 }
+
+#[test]
+fn reconciliation_changes_spin_without_differentiating_compression() {
+    let run = |compression| {
+        let mut w = world();
+        floor(&mut w);
+        let mut car = car(
+            &mut w,
+            BodyDesc3d::dynamic_at(Vec3::Y * RIDE),
+            settings(MODES[0]),
+        );
+        advance(&mut w, &mut car, 3, VehicleInput::default());
+        let mut pose = w.body_transform(car.chassis()).unwrap();
+        pose.p.x += 0.003;
+        let samples = [WheelCorrection3d {
+            compression,
+            spin_angle: 0.3,
+            angular_velocity: 0.5,
+        }; 4];
+        let gear = car.drivetrain_state().unwrap();
+        let ground = car.wheel_state(0).unwrap().contact_body;
+        assert!(ground.is_some());
+        let policy = ReconcilePolicy::default();
+        let before = w.state_digest(DigestMode::ExactInternal).unwrap();
+        let mut bad = samples;
+        bad[3].compression = f32::NAN;
+        assert!(
+            car.reconcile_state(&mut w, pose, Vec3::ZERO, Vec3::ZERO, &bad, policy)
+                .is_err()
+        );
+        assert_eq!(w.state_digest(DigestMode::ExactInternal).unwrap(), before);
+        assert_eq!(
+            car.reconcile_state(&mut w, pose, Vec3::ZERO, Vec3::ZERO, &samples, policy),
+            Ok(ReconcileOutcome::SoftReconciled)
+        );
+        assert_eq!(w.body_transform(car.chassis()), Some(pose));
+        assert_eq!(car.drivetrain_state().unwrap(), gear);
+        let wheel = car.wheel_state(0).unwrap();
+        assert_eq!(wheel.contact_body, ground);
+        assert_eq!(
+            (wheel.angular_velocity, wheel.spin_angle, wheel.compression),
+            (0.5, 0.3, compression)
+        );
+        assert_eq!(
+            wheel.world_wheel_transform,
+            car.wheel_transform(&w, 0).unwrap()
+        );
+        car.prepare_step(&mut w, DT, VehicleInput::default())
+            .unwrap();
+        car.wheel_state(0).unwrap().suspension_force
+    };
+    let load = run(0.01);
+    assert!(load > 0.);
+    assert_eq!(load, run(0.25));
+}

@@ -590,11 +590,11 @@ fn world2d_f64_preserves_submillimeter_stacking_at_100000km() {
             ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.25).unwrap())),
         )
         .unwrap();
-    world.shift_origin(DVec2::ZERO).unwrap();
+    world.set_origin(DVec2::ZERO).unwrap();
     let after_zero = world.body_transform_f64(probe).unwrap();
     assert_eq!(after_zero.p, DVec2::new(0.125, 0.5));
-    world.shift_origin(origin).unwrap();
-    world.shift_origin(DVec2::ZERO).unwrap();
+    world.set_origin(origin).unwrap();
+    world.set_origin(DVec2::ZERO).unwrap();
     let after_roundtrip = world.body_transform_f64(probe).unwrap();
     assert_eq!(after_roundtrip.p, DVec2::new(0.125, 0.5));
 
@@ -606,7 +606,7 @@ fn world2d_f64_preserves_submillimeter_stacking_at_100000km() {
         .cast_ray_f64(DVec2::new(-5.0, 0.5), Vec2::X, 10.0, CollisionFilter::ALL)
         .expect("cast_ray_f64 should hit probe");
     assert_eq!(hit.body_id, probe);
-    world.shift_origin(origin).unwrap();
+    world.set_origin(origin).unwrap();
     world.restore_snapshot(&snap).unwrap();
     assert_eq!(world.origin(), DVec2::ZERO);
     assert_eq!(
