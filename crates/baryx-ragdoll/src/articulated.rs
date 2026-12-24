@@ -1,12 +1,14 @@
 use alloc::{boxed::Box, vec, vec::Vec};
 use baryx_3d::{
     ArticulationId, ArticulationJoint, ArticulationLinkId, ArticulationTree, Base, BodyPose3d,
-    Drive, JointState, LinkBody, PhysicsError, Transform3, Vec3, World3dCore, WorldPos3,
+    CoreCheckpoint3d, Drive, JointState, LinkBody, PhysicsError, Transform3, Vec3, World3dCore,
+    WorldPos3,
 };
-use baryx_foundation::math::{Mat3, SymMat3, clamp_f32};
+use baryx_foundation::math::{Mat3, SymMat3};
 
 use crate::math::{
-    Res, check, compose, finite, read_poses, rotation, rotvec, transform, validate_position,
+    Res, check, clamp_angle, compose, finite, read_poses, rotation, rotvec, transform,
+    validate_position,
 };
 use crate::{RagdollAsset3d, RagdollBoneDesc3d, RagdollDrive3d, RagdollJointLimits3d};
 
@@ -54,14 +56,18 @@ impl ArticulatedRagdoll3d {
             let rest = bone_in_link[parent] * desc.parent_frame;
             let bind = desc.target(bone.bind_pose.q);
             let (joint, initial) = match desc.limits {
-                RagdollJointLimits3d::Revolute { angle } => (
+                RagdollJointLimits3d::Revolute { angle }
+                | RagdollJointLimits3d::SwingTwist {
+                    swing: 0.0,
+                    twist: angle,
+                } => (
                     ArticulationJoint::Revolute {
                         axis: Vec3::X,
                         limits: Some(angle),
                         drive: None,
                     },
                     JointState {
-                        position: clamp_f32(bind.twist_angle(Vec3::X), angle.0, angle.1),
+                        position: clamp_angle(bind.twist_angle(Vec3::X), angle.0, angle.1),
                         ..JointState::default()
                     },
                 ),
@@ -94,22 +100,18 @@ impl ArticulatedRagdoll3d {
             finite(bounds.min.is_finite() && bounds.max.is_finite())?;
         }
 
-        let mut before = baryx_3d::Snapshot::default();
-        world.capture_snapshot(&mut before);
-        let id = world.create_articulation_at(tree, origin.p)?;
-        let colliders = attach_colliders(world, id, bones, &bone_in_link);
-        match colliders {
-            Ok(links) => Ok(Self {
-                asset,
-                id,
-                links,
-                bone_in_link,
-            }),
-            Err(error) => {
-                world.restore_snapshot(&before)?;
-                Err(error)
-            }
-        }
+        let (id, links) =
+            world.try_core_transaction(&mut CoreCheckpoint3d::default(), |world| {
+                let id = world.create_articulation_at(tree, origin.p)?;
+                let links = attach_colliders(world, id, bones, &bone_in_link)?;
+                Ok((id, links))
+            })?;
+        Ok(Self {
+            asset,
+            id,
+            links,
+            bone_in_link,
+        })
     }
 
     /// Native world handle of the floating tree.
@@ -190,9 +192,11 @@ impl ArticulatedRagdoll3d {
             let Some(joint) = bone.joint else { continue };
             let target = joint.target(rotation(pose.q)?);
             let target_pos = match joint.limits {
-                RagdollJointLimits3d::Revolute { angle } => {
-                    Vec3::X * clamp_f32(target.twist_angle(Vec3::X), angle.0, angle.1)
-                }
+                RagdollJointLimits3d::Revolute { angle }
+                | RagdollJointLimits3d::SwingTwist {
+                    swing: 0.0,
+                    twist: angle,
+                } => Vec3::X * clamp_angle(target.twist_angle(Vec3::X), angle.0, angle.1),
                 RagdollJointLimits3d::SwingTwist { .. } => rotvec(target),
             };
             let gains = gains.limited_by(joint.drive);

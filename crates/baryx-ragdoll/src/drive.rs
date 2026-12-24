@@ -1,10 +1,10 @@
 use baryx_3d::{Quat, Vec3};
-use baryx_foundation::math::{Mat3, SymMat3, atan2};
+use baryx_foundation::math::{Mat3, SymMat3, atan2, max_f32};
 use core::f32::consts::PI;
 
 use crate::{
     RagdollDrive3d, RagdollJointDesc3d, RagdollJointLimits3d,
-    math::{Res, finite, rotvec},
+    math::{Res, finite, rotvec, wrap_pi},
 };
 
 #[derive(Clone, Copy)]
@@ -46,22 +46,32 @@ pub(crate) fn joint_impulse(
     let relative_velocity = child.angular_velocity - parent.angular_velocity;
     let response = parent.inverse_inertia + child.inverse_inertia;
     let mut impulse = Vec3::ZERO;
-    let hinge = match joint.limits {
-        RagdollJointLimits3d::Revolute { .. } => true,
-        RagdollJointLimits3d::SwingTwist { swing, .. } => swing == 0.0,
-    };
     if let Some((gains, target)) =
         drive.map(|(gains, target)| (gains.limited_by(joint.drive), target))
         && gains.max_torque > 0.0
     {
         let relative = parent_frame.inv_mul(child_frame).normalize();
-        let error = parent_frame.rotate(rotvec(target * relative.conjugate()));
+        let hinge = match joint.limits {
+            RagdollJointLimits3d::Revolute { angle }
+            | RagdollJointLimits3d::SwingTwist {
+                swing: 0.0,
+                twist: angle,
+            } => Some((parent_frame.rotate(Vec3::X), angle)),
+            _ => None,
+        };
+        let error = if let Some((axis, (lo, hi))) = hinge {
+            // The shortest arc can cross a hard stop. Stay on the interval's branch.
+            let mid = 0.5 * (lo + hi);
+            let unwrap = |q: Quat| mid + wrap_pi(q.twist_angle(Vec3::X) - mid);
+            axis * (unwrap(target) - unwrap(relative))
+        } else {
+            parent_frame.rotate(rotvec(target * relative.conjugate()))
+        };
         let damping = gains.damping + dt * gains.stiffness;
         let rhs = error * gains.stiffness - relative_velocity * damping;
         let scale = dt * damping;
         finite(rhs.is_finite() && scale.is_finite())?;
-        let torque = if hinge {
-            let axis = parent_frame.rotate(Vec3::X);
+        let torque = if let Some((axis, _)) = hinge {
             let denom = 1.0 + scale * axis.dot(response.mul_vec3(axis));
             finite(denom.is_finite())?;
             axis * (axis.dot(rhs) / denom)
@@ -76,13 +86,8 @@ pub(crate) fn joint_impulse(
             )?;
             matrix.solve_or_zero(rhs)
         };
-        let magnitude = torque.length();
-        finite(magnitude.is_finite())?;
-        impulse = if magnitude > gains.max_torque {
-            torque * (gains.max_torque / magnitude * dt)
-        } else {
-            torque * dt
-        };
+        finite(torque.is_finite())?;
+        impulse = cap_torque(torque, gains.max_torque) * dt;
     }
     if let RagdollJointLimits3d::SwingTwist { swing, .. } = joint.limits
         && swing > 0.0
@@ -112,6 +117,22 @@ pub(crate) fn joint_impulse(
     }
     finite(impulse.is_finite())?;
     Ok(impulse.flush_subnormal())
+}
+
+fn cap_torque(torque: Vec3, cap: f32) -> Vec3 {
+    let a = torque.abs();
+    let scale = max_f32(a.x, max_f32(a.y, a.z));
+    if scale <= 0.5 * cap {
+        return torque;
+    }
+    // Divide components directly so even f32::MAX needs no subnormal reciprocal.
+    let scaled = Vec3::new(torque.x / scale, torque.y / scale, torque.z / scale);
+    let limit = cap / scaled.length();
+    if scale > limit {
+        scaled * limit
+    } else {
+        torque
+    }
 }
 
 #[cfg(test)]

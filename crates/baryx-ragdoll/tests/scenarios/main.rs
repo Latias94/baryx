@@ -1,6 +1,7 @@
 //! End-to-end tests using only the two crates' public APIs.
 #![forbid(unsafe_code)]
 
+mod joints;
 mod rigid;
 mod validation;
 

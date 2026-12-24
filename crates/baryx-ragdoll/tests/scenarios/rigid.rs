@@ -415,3 +415,69 @@ fn impulses_and_contacts_match_simd_widths_and_worker_counts() {
         }
     }
 }
+
+fn offset_handoff<P: baryx_3d::WorldPos3>(origin: P) {
+    use baryx_3d::World3dCore;
+    let mut world = World3dCore::<P>::new();
+    let mut bone = RagdollAsset3d::humanoid_preset().unwrap().bones()[0].clone();
+    let center = Vec3::new(0.25, 0.0003, 0.0);
+    bone.shape_local_pose.p = center;
+    let asset = RagdollAsset3d::new(vec![bone], &[]).unwrap();
+    let delta = Vec3::new(0.0004, 0.0002, -0.0001);
+    let previous = [BodyPose3d::new(origin, Quat::IDENTITY)];
+    let current = [BodyPose3d::new(
+        origin.add_f32(delta),
+        Quat::from_xyzw(0.0, 0.0, 1.0, 0.0),
+    )];
+    let mut pool = RagdollPool3d::new(&mut world, asset, 1, previous[0]).unwrap();
+    let id = pool.instance(0).unwrap().body_ids()[0];
+    let dt = 0.125;
+    let origin_velocity = delta * (1.0 / dt);
+    let omega = Vec3::Z * (core::f32::consts::PI / dt);
+    let check = |world: &World3dCore<P>, expected: Vec3| {
+        let (v, w) = world.body_velocity(id).unwrap();
+        assert!((v - expected).length() < 1e-6, "{v:?} vs {expected:?}");
+        assert!((w - omega).length() < 1e-5, "{w:?}");
+    };
+    for mode in [
+        RagdollMode::Dynamic,
+        RagdollMode::ActiveDrive {
+            stiffness: 1.0,
+            damping: 1.0,
+            max_torque: 1.0,
+        },
+    ] {
+        pool.activate(&mut world, 0, mode, &previous, &current, dt)
+            .unwrap();
+        check(&world, (delta - center * 2.0) * (1.0 / dt));
+        pool.activate(
+            &mut world,
+            0,
+            RagdollMode::Kinematic,
+            &previous,
+            &current,
+            dt,
+        )
+        .unwrap();
+        check(&world, origin_velocity);
+        pool.set_mode(&mut world, 0, mode).unwrap();
+        check(&world, origin_velocity + omega.cross(-center));
+        pool.set_mode(&mut world, 0, RagdollMode::Kinematic)
+            .unwrap();
+        check(&world, origin_velocity);
+        pool.drive_kinematic(&mut world, 0, &previous, &current, dt)
+            .unwrap();
+        check(&world, origin_velocity);
+    }
+}
+
+#[test]
+fn offset_com_handoff_at_origin() {
+    offset_handoff(Vec3::ZERO);
+}
+
+#[cfg(feature = "f64-world")]
+#[test]
+fn offset_com_handoff_keeps_submillimeter_motion_at_50_km() {
+    offset_handoff(DVec3::new(50_000.0, -50_000.0, 50_000.0));
+}

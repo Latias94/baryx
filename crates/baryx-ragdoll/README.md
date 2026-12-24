@@ -10,7 +10,9 @@ preset as a starting point or build an asset from authored skeleton data.
   created once; parking puts limbs into the world's disabled set without releasing IDs.
   Treat pool handles and their topology as belonging to that world for its lifetime.
 - Use `activate` for an atomic animation handoff, with two world-space pose samples in bone
-  order. The sample interval determines linear and shortest-arc angular velocities. Use
+  order. Dynamic limbs inherit the sampled center-of-mass velocity. Kinematic limbs inherit
+  the bone origin velocity. Both use shortest-arc angular velocity. Changing mobility with
+  `set_mode` preserves the instantaneous velocity at the bone origin. Use
   `drive_kinematic` to sweep to an animation target on the next step or `set_active_target`
   to track parent-local rotations with torque-limited PD. These motors do not balance or pin
   the pelvis; supply a stable target stance or host balance controller if you need locomotion.
@@ -21,8 +23,12 @@ preset as a starting point or build an asset from authored skeleton data.
   impacts. Use smaller timesteps or the articulation backend for tighter constraints.
 - World snapshots include pool occupancy, mode and cached motor targets. Suppressed pairs
   are immutable and checked against the snapshot topology. Targets are joint-relative, so
-  origin shifts need no ragdoll cache update. Mode transitions use a reusable world checkpoint
-  and may incur world copy-on-write costs; steady-state pose readback and replay reuse buffers.
+  origin shifts need no ragdoll cache update. Multi-write transitions use a reusable
+  `CoreCheckpoint3d`. They leave unrelated extensions untouched, restore events and the
+  determinism log on error, and release shared pages, directories and cold roots on return.
+  Editing the disabled set inside a transaction can still copy cold storage. A single awake
+  limb can park and resume in place with unchanged mobility without that copy. Steady-state
+  pose readback and replay reuse buffers.
 
 ## Optional backends and precision
 

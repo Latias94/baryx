@@ -1,8 +1,13 @@
-//! Isolated allocation counter for warmed f64 simulation, readback and rollback.
-#![cfg(all(feature = "std", feature = "f64-world"))]
+//! One test owns the process-wide counters for pool transitions, simulation and rollback.
+#![cfg(feature = "std")]
 #![forbid(unsafe_code)]
 
-use baryx_3d::{BodyPose3d, DVec3, Quat, Transform3, Vec3, World3dF64, World3dF64Snapshot};
+use baryx_3d::{
+    BodyDesc3d, BodyPose3d, PhysicsError, Quat, Shape3d, ShapeDesc3d, SolverConfig, Sphere3d, Vec3,
+    World3d, WorldExtension,
+};
+#[cfg(feature = "f64-world")]
+use baryx_3d::{DVec3, Transform3, World3dF64, World3dF64Snapshot};
 use baryx_core::disjoint::CountingSystem;
 use baryx_ragdoll::{RagdollAsset3d, RagdollMode, RagdollPool3d};
 
@@ -10,6 +15,186 @@ use baryx_ragdoll::{RagdollAsset3d, RagdollMode, RagdollPool3d};
 static COUNTER: CountingSystem = CountingSystem::new();
 
 #[test]
+fn warmed_pool_operations_reuse_storage() {
+    one_page_transitions();
+    failed_multi_body_transitions();
+    #[cfg(feature = "f64-world")]
+    high_precision_active_ragdoll_readback_and_rollback_do_not_allocate();
+}
+
+struct RejectRestore;
+
+impl WorldExtension for RejectRestore {
+    fn extension_id(&self) -> u32 {
+        42
+    }
+    fn capture_tier1(&self, _: &mut Vec<u8>) {
+        panic!("pool operation captured an unrelated extension")
+    }
+    fn restore_tier1(&mut self, _: &[u8]) -> Result<(), PhysicsError> {
+        Err(PhysicsError::InvalidParameter)
+    }
+    fn encode_deterministic(&self, _: &mut baryx_foundation::hash::CanonicalHasher) {}
+}
+
+fn one_page_transitions() {
+    let mut world = World3d::try_with_config(
+        Vec3::ZERO,
+        SolverConfig {
+            enable_determinism_log: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    world.reserve_rollback_capacity(8, 8, 8, 1).unwrap();
+    world.register_extension(Box::new(RejectRestore)).unwrap();
+    for mut desc in [
+        BodyDesc3d::static_at(Vec3::ZERO),
+        BodyDesc3d::dynamic_at(Vec3::Y * 0.99),
+    ] {
+        // Keep the unrelated contact fixture from creating its first sleeping slab mid-run.
+        desc.enable_sleep = false;
+        let id = world.create_body(desc).unwrap();
+        world
+            .attach_shape(
+                id,
+                ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap())),
+            )
+            .unwrap();
+    }
+    let dt = 1.0 / 60.0;
+    let from = [BodyPose3d::new(Vec3::Y * 5.0, Quat::IDENTITY)];
+    let to = [BodyPose3d::new(from[0].p + Vec3::X * 0.01, Quat::IDENTITY)];
+    let root = RagdollAsset3d::humanoid_preset().unwrap().bones()[0].clone();
+    let asset = RagdollAsset3d::new(vec![root], &[]).unwrap();
+    let mut pool = RagdollPool3d::new(&mut world, asset.clone(), 1, from[0]).unwrap();
+    world.step(dt).unwrap();
+    let events = world.events().contacts.clone();
+    let log = world.last_determinism_log().entries().to_vec();
+    assert!(!events.is_empty() && !log.is_empty());
+    // Registration fails after creating and parking another body inside the transaction.
+    let count = world.body_count();
+    assert!(matches!(
+        RagdollPool3d::new(&mut world, asset, 1, from[0]),
+        Err(PhysicsError::DuplicateOrderKey)
+    ));
+    assert_eq!(world.body_count(), count);
+    assert_eq!(world.events().contacts, events);
+    assert_eq!(world.last_determinism_log().entries(), log);
+    let id = pool.instance(0).unwrap().body_ids()[0];
+    let mut cycle = |index: usize| {
+        let (from, to) = if index.is_multiple_of(2) {
+            (from, to)
+        } else {
+            (to, from)
+        };
+        pool.activate(&mut world, 0, RagdollMode::Kinematic, &to, &from, dt)
+            .unwrap();
+        assert_eq!(
+            world.body_velocity(id).unwrap().0,
+            (from[0].p - to[0].p) * (1.0 / dt)
+        );
+        pool.drive_kinematic(&mut world, 0, &from, &to, dt).unwrap();
+        pool.step(&mut world, dt).unwrap();
+        assert_eq!(world.body_transform(id), Some(to[0]));
+        pool.set_mode(&mut world, 0, RagdollMode::Dynamic).unwrap();
+        pool.set_mode(&mut world, 0, RagdollMode::Kinematic)
+            .unwrap();
+        pool.park(&mut world, 0).unwrap();
+    };
+    for i in 0..8 {
+        cycle(i);
+    }
+    let before = COUNTER.counts();
+    for i in 0..100 {
+        cycle(i);
+    }
+    assert_eq!(COUNTER.counts(), before);
+}
+
+fn failed_multi_body_transitions() {
+    let mut world = World3d::try_with_config(
+        Vec3::ZERO,
+        SolverConfig {
+            enable_determinism_log: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    world.reserve_rollback_capacity(8, 8, 8, 1).unwrap();
+    world.register_extension(Box::new(RejectRestore)).unwrap();
+    let dt = 1.0 / 60.0;
+    let from = BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY);
+    let preset = RagdollAsset3d::humanoid_preset().unwrap();
+    let pair = RagdollAsset3d::new(preset.bones()[..2].to_vec(), &[]).unwrap();
+    let mut poses = [from; 2];
+    pair.write_bind_poses(from, &mut poses).unwrap();
+    let mut pair_pool = RagdollPool3d::with_extension_id(&mut world, pair, 1, from, 43).unwrap();
+    let ids = pair_pool.instance(0).unwrap().body_ids();
+    let (first, last) = (ids[0], ids[1]);
+    for _ in 0..8 {
+        pair_pool
+            .activate(&mut world, 0, RagdollMode::Kinematic, &poses, &poses, dt)
+            .unwrap();
+        pair_pool.park(&mut world, 0).unwrap();
+        // A checkpoint retaining the disabled set would force Arc::make_mut to copy it.
+        let before = COUNTER.counts();
+        world.set_body_transform(first, from.p, from.q).unwrap();
+        assert_eq!(COUNTER.counts(), before);
+    }
+    pair_pool
+        .activate(&mut world, 0, RagdollMode::Kinematic, &poses, &poses, dt)
+        .unwrap();
+    // A one-way surface prevents only the second migration to dynamic.
+    let blocker = world
+        .attach_shape(
+            last,
+            ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.1).unwrap())),
+        )
+        .unwrap();
+    world
+        .set_one_way_surface(blocker, Some(baryx_3d::OneWaySurface3d { normal: Vec3::Y }))
+        .unwrap();
+    let prop = world
+        .create_body(BodyDesc3d::dynamic_at(Vec3::X * 0.3))
+        .unwrap();
+    world
+        .attach_shape(
+            prop,
+            ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.15).unwrap())),
+        )
+        .unwrap();
+    pair_pool.step(&mut world, dt).unwrap();
+    let events = world.events().contacts.clone();
+    let log = world.last_determinism_log().entries().to_vec();
+    assert!(!events.is_empty() && !log.is_empty());
+    let digest = world
+        .state_digest(baryx_3d::DigestMode::ExactInternal)
+        .unwrap();
+    for activate in [false, true] {
+        let result = if activate {
+            pair_pool.activate(&mut world, 0, RagdollMode::Dynamic, &poses, &poses, dt)
+        } else {
+            pair_pool.set_mode(&mut world, 0, RagdollMode::Dynamic)
+        };
+        assert_eq!(result, Err(PhysicsError::InvalidParameter));
+        assert_eq!(
+            pair_pool.instance(0).unwrap().mode(),
+            RagdollMode::Kinematic
+        );
+        assert_eq!(world.body_type(first), Some(baryx_3d::BodyType::Kinematic));
+        assert_eq!(
+            world
+                .state_digest(baryx_3d::DigestMode::ExactInternal)
+                .unwrap(),
+            digest
+        );
+        assert_eq!(world.events().contacts, events);
+        assert_eq!(world.last_determinism_log().entries(), log);
+    }
+}
+
+#[cfg(feature = "f64-world")]
 fn high_precision_active_ragdoll_readback_and_rollback_do_not_allocate() {
     const DT: f32 = 1.0 / 120.0;
     let mut world = World3dF64::new();

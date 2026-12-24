@@ -1,5 +1,6 @@
 use baryx_3d::{BodyPose3d, DVec3, PhysicsError, Quat, Transform3, Vec3, WorldPos3};
 use baryx_foundation::math::{abs_f32, atan2};
+use core::f32::consts::{PI, TAU};
 
 pub(crate) type Res<T = ()> = Result<T, PhysicsError>;
 
@@ -78,16 +79,40 @@ pub(crate) fn swing_twist(q: Quat) -> (Vec3, f32) {
     (swing, twist)
 }
 
+// Differences of two principal angles are at most one turn apart.
+pub(crate) fn wrap_pi(delta: f32) -> f32 {
+    if delta > PI {
+        delta - TAU
+    } else if delta < -PI {
+        delta + TAU
+    } else {
+        delta
+    }
+}
+
+pub(crate) fn clamp_angle(angle: f32, lo: f32, hi: f32) -> f32 {
+    if (lo..=hi).contains(&angle) {
+        angle
+    } else if abs_f32(wrap_pi(angle - lo)) <= abs_f32(wrap_pi(angle - hi)) {
+        lo
+    } else {
+        hi
+    }
+}
+
 pub(crate) fn sample_velocity<P: WorldPos3>(
     previous: BodyPose3d<P>,
     current: BodyPose3d<P>,
+    center: Vec3,
     dt: f32,
 ) -> Res<(Vec3, Vec3)> {
     validate_position(previous.p)?;
     validate_position(current.p)?;
     let previous_q = rotation(previous.q)?;
     let current_q = rotation(current.q)?;
-    let linear = (current.p.sub_to_f32(previous.p) * (1.0 / dt)).flush_subnormal();
+    // Subtract world origins before narrowing, then undo the integrator's COM correction.
+    let offset_delta = current_q.rotate(center) - previous_q.rotate(center);
+    let linear = ((current.p.sub_to_f32(previous.p) + offset_delta) * (1.0 / dt)).flush_subnormal();
     let angular = (rotvec(current_q * previous_q.conjugate()) * (1.0 / dt)).flush_subnormal();
     finite(linear.is_finite() && angular.is_finite())?;
     Ok((linear, angular))

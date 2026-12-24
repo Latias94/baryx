@@ -129,3 +129,158 @@ fn snapshots_cannot_replace_filter_topology_and_duplicate_registration_is_atomic
         second.state_digest(DigestMode::ExactInternal).unwrap()
     );
 }
+
+#[test]
+fn rotated_inertia_and_inverse_must_both_survive_world_flush() {
+    let preset = RagdollAsset3d::humanoid_preset().unwrap();
+    // The requested tiny sphere fails the minimum diameter check first. A valid
+    // sphere at lower density exercises the same sub-threshold inertia directly.
+    for (shape, density, expected) in [
+        (
+            Shape3d::Sphere(Sphere3d {
+                center: Vec3::ZERO,
+                radius: 1e-4,
+            }),
+            1e-3,
+            PhysicsError::DegenerateShape,
+        ),
+        (
+            Shape3d::Sphere(Sphere3d::try_new(0.01).unwrap()),
+            1e-12,
+            PhysicsError::InvalidParameter,
+        ),
+        (
+            Shape3d::Box(Box3d::try_new(Vec3::splat(1000.0)).unwrap()),
+            1e10,
+            PhysicsError::InvalidParameter,
+        ),
+    ] {
+        let mut bone = preset.bones()[0].clone();
+        bone.density = density;
+        bone.shape = shape.clone();
+        let mut world = World3d::new();
+        let id = world
+            .create_body(BodyDesc3d::dynamic_at(Vec3::ZERO))
+            .unwrap();
+        let mut collider = ShapeDesc3d::new(shape);
+        collider.density = density;
+        let error = world.attach_shape(id, collider).unwrap_err();
+        assert_eq!(error, expected);
+        assert_eq!(RagdollAsset3d::new(vec![bone], &[]).unwrap_err(), error);
+    }
+}
+
+#[test]
+fn overflowing_pivot_and_pivot_difference_report_nonfinite() {
+    let preset = RagdollAsset3d::humanoid_preset().unwrap();
+    for (child, parent) in [(f32::MAX, 0.0), (0.0, -f32::MAX)] {
+        let mut bones = preset.bones()[..2].to_vec();
+        bones[1].bind_pose.p.x = f32::MAX;
+        let joint = bones[1].joint.as_mut().unwrap();
+        joint.child_frame.p.x = child;
+        joint.parent_frame.p.x = parent;
+        assert_eq!(
+            RagdollAsset3d::new(bones, &[]).unwrap_err(),
+            PhysicsError::NonFinite
+        );
+    }
+}
+
+#[test]
+fn stored_limits_canonicalize_tiny_angles_and_negative_zero() {
+    use baryx_ragdoll::RagdollJointLimits3d::{Revolute, SwingTwist};
+    let preset = RagdollAsset3d::humanoid_preset().unwrap();
+    for limits in [
+        Revolute {
+            angle: (-1e-30, -0.0),
+        },
+        SwingTwist {
+            swing: 1e-30,
+            twist: (-0.0, 1e-30),
+        },
+    ] {
+        let mut bones = preset.bones()[..2].to_vec();
+        bones[1].joint.as_mut().unwrap().limits = limits;
+        let asset = RagdollAsset3d::new(bones, &[]).unwrap();
+        let (lo, hi) = match asset.bones()[1].joint.unwrap().limits {
+            Revolute { angle } => angle,
+            SwingTwist { swing, twist } => {
+                assert_eq!(swing.to_bits(), 0);
+                twist
+            }
+        };
+        assert_eq!((lo.to_bits(), hi.to_bits()), (0, 0));
+    }
+}
+
+#[test]
+fn same_mobility_mode_changes_validate_the_last_body_before_publish() {
+    let active = RagdollMode::ActiveDrive {
+        stiffness: 10.0,
+        damping: 1.0,
+        max_torque: 5.0,
+    };
+    for (from, to) in [
+        (RagdollMode::Dynamic, active),
+        (active, RagdollMode::Dynamic),
+    ] {
+        let mut world = World3d::new();
+        let asset = RagdollAsset3d::humanoid_preset().unwrap();
+        let samples = bind(&asset, drop_pose());
+        let mut pool = RagdollPool3d::new(&mut world, asset, 1, drop_pose()).unwrap();
+        pool.spawn(&mut world, from, &samples, &samples, DT)
+            .unwrap();
+        let last = *pool.instance(0).unwrap().body_ids().last().unwrap();
+        world.destroy_body(last).unwrap();
+        assert_eq!(
+            pool.set_mode(&mut world, 0, to),
+            Err(PhysicsError::InvalidHandle)
+        );
+        assert_eq!(pool.park(&mut world, 0), Err(PhysicsError::InvalidHandle));
+        assert_eq!(pool.instance(0).unwrap().mode(), from);
+    }
+}
+
+#[test]
+fn overflowing_com_velocity_does_not_change_mobility_or_slot_state() {
+    let mut root = RagdollAsset3d::humanoid_preset().unwrap().bones()[0].clone();
+    root.shape_local_pose.p = Vec3::X * 2.0;
+    let asset = RagdollAsset3d::new(vec![root], &[]).unwrap();
+    let mut world = World3d::new();
+    let sample = [BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY)];
+    let mut pool = RagdollPool3d::new(&mut world, asset, 1, sample[0]).unwrap();
+    pool.spawn(&mut world, RagdollMode::Kinematic, &sample, &sample, DT)
+        .unwrap();
+    let body = pool.instance(0).unwrap().body_ids()[0];
+    world
+        .set_body_angular_velocity(body, Vec3::Z * f32::MAX)
+        .unwrap();
+    let before = world.state_digest(DigestMode::ExactInternal).unwrap();
+    assert_eq!(
+        pool.set_mode(&mut world, 0, RagdollMode::Dynamic),
+        Err(PhysicsError::NonFinite)
+    );
+    assert_eq!(pool.instance(0).unwrap().mode(), RagdollMode::Kinematic);
+    assert_eq!(
+        world.state_digest(DigestMode::ExactInternal).unwrap(),
+        before
+    );
+}
+
+#[test]
+fn restore_rejects_an_asset_with_a_different_local_center() {
+    let mut root = RagdollAsset3d::humanoid_preset().unwrap().bones()[0].clone();
+    let mut world = World3d::new();
+    let mut other = World3d::new();
+    let mut snapshot = World3dSnapshot::default();
+    for w in [&mut world, &mut other] {
+        let asset = RagdollAsset3d::new(vec![root.clone()], &[]).unwrap();
+        let _pool = RagdollPool3d::new(w, asset, 1, drop_pose()).unwrap();
+        root.shape_local_pose.p.x += 0.1;
+    }
+    world.capture_snapshot(&mut snapshot);
+    assert_eq!(
+        other.restore_snapshot(&snapshot),
+        Err(PhysicsError::InvalidParameter)
+    );
+}

@@ -2,11 +2,11 @@ use alloc::{sync::Arc, vec::Vec};
 use baryx_3d::{
     BodyPose3d, JointFrame3d, PhysicsError, Quat, Shape3d, ShapeDesc3d, Transform3, Vec3, WorldPos3,
 };
-use baryx_foundation::math::{Mat3, SymMat3, clamp_f32, flush_subnormal_f32, min_f32};
+use baryx_foundation::math::{Mat3, SymMat3, flush_subnormal_f32, min_f32};
 use core::f32::consts::PI;
 
 use crate::math::{
-    Res, check, compose, finite, rotation, swing_twist, transform, validate_position,
+    Res, check, clamp_angle, compose, finite, rotation, swing_twist, transform, validate_position,
 };
 
 /// Surface properties used by the limb collider.
@@ -77,17 +77,27 @@ pub enum RagdollJointLimits3d {
 }
 
 impl RagdollJointLimits3d {
-    fn validate(self) -> Res {
-        let (lo, hi) = match self {
-            Self::Revolute { angle } => angle,
+    fn validated(self) -> Res<Self> {
+        fn interval((lo, hi): (f32, f32)) -> Res<(f32, f32)> {
+            finite(lo.is_finite() && hi.is_finite())?;
+            check(-PI <= lo && lo <= hi && hi <= PI)?;
+            let bounds = (flush_subnormal_f32(lo), flush_subnormal_f32(hi));
+            check(bounds.0 <= bounds.1)?;
+            Ok(bounds)
+        }
+        Ok(match self {
+            Self::Revolute { angle } => Self::Revolute {
+                angle: interval(angle)?,
+            },
             Self::SwingTwist { swing, twist } => {
                 finite(swing.is_finite())?;
                 check((0.0..=PI).contains(&swing))?;
-                twist
+                Self::SwingTwist {
+                    swing: flush_subnormal_f32(swing),
+                    twist: interval(twist)?,
+                }
             }
-        };
-        finite(lo.is_finite() && hi.is_finite())?;
-        check(-PI <= lo && lo <= hi && hi <= PI)
+        })
     }
 
     pub(crate) fn project(self, q: Quat) -> Quat {
@@ -96,7 +106,7 @@ impl RagdollJointLimits3d {
             Self::Revolute { angle } => (0.0, angle),
             Self::SwingTwist { swing, twist } => (swing, twist),
         };
-        let twist = clamp_f32(twist_angle, lo, hi);
+        let twist = clamp_angle(twist_angle, lo, hi);
         let tilt = swing_vector.length();
         if tilt <= swing && twist == twist_angle {
             return q;
@@ -182,6 +192,7 @@ impl RagdollBoneDesc3d {
 struct Asset {
     bones: Vec<RagdollBoneDesc3d>,
     bind_poses: Vec<Transform3>,
+    centers: Vec<Vec3>,
     inverse_inertias: Vec<SymMat3>,
     disabled: Vec<(usize, usize)>,
 }
@@ -201,6 +212,7 @@ impl RagdollAsset3d {
     ) -> Res<Self> {
         check(!bones.is_empty())?;
         let mut bind_poses = Vec::with_capacity(bones.len());
+        let mut centers = Vec::with_capacity(bones.len());
         let mut inverse_inertias = Vec::with_capacity(bones.len());
         let mut disabled = Vec::new();
         for (index, bone) in bones.iter_mut().enumerate() {
@@ -227,29 +239,32 @@ impl RagdollAsset3d {
             let mass = bone.shape.try_mass_properties(bone.density)?;
             let center = bone.shape_local_pose.transform_point(mass.center);
             let inertia =
-                SymMat3::rotate_sym(Mat3::from_quat(bone.shape_local_pose.q), mass.inv_inertia);
+                SymMat3::rotate_sym(Mat3::from_quat(bone.shape_local_pose.q), mass.inertia);
+            let inverse = inertia.inverse_or_zero();
             let bounds = bone.shape.compute_aabb(bone.shape_local_pose);
-            finite(
-                center.is_finite()
-                    && bounds.min.is_finite()
-                    && bounds.max.is_finite()
-                    && [
-                        inertia.xx, inertia.yy, inertia.zz, inertia.xy, inertia.xz, inertia.yz,
-                    ]
-                    .into_iter()
-                    .all(f32::is_finite),
-            )?;
-            inverse_inertias.push(inertia);
+            finite(center.is_finite() && bounds.min.is_finite() && bounds.max.is_finite())?;
+            for i in [inertia, inverse] {
+                finite(
+                    [i.xx, i.yy, i.zz, i.xy, i.xz, i.yz]
+                        .into_iter()
+                        .all(f32::is_finite),
+                )?;
+                check(i.xx > 0.0 && i.yy > 0.0 && i.zz > 0.0)?;
+            }
+            centers.push(center);
+            inverse_inertias.push(inverse);
 
             let bind = match (index, bone.parent, &mut bone.joint) {
                 (0, None, None) => bone.bind_pose,
                 (_, Some(parent), Some(joint)) if parent < index => {
                     joint.parent_frame = transform(joint.parent_frame)?;
                     joint.child_frame = transform(joint.child_frame)?;
-                    joint.limits.validate()?;
+                    joint.limits = joint.limits.validated()?;
                     joint.drive = joint.drive.validated()?;
                     let pivot = bone.bind_pose.transform_point(joint.child_frame.p);
-                    check((pivot - joint.parent_frame.p).length() <= 1e-4)?;
+                    let mismatch = pivot - joint.parent_frame.p;
+                    finite(pivot.is_finite() && mismatch.is_finite())?;
+                    check(mismatch.length() <= 1e-4)?;
                     let bind_q = joint.joint_rotation(bone.bind_pose.q);
                     let tilt_error =
                         crate::math::rotvec(bind_q * joint.limits.project(bind_q).conjugate());
@@ -270,6 +285,7 @@ impl RagdollAsset3d {
         Ok(Self(Arc::new(Asset {
             bones,
             bind_poses,
+            centers,
             inverse_inertias,
             disabled,
         })))
@@ -306,6 +322,10 @@ impl RagdollAsset3d {
             *output = pose;
         }
         Ok(())
+    }
+
+    pub(crate) fn centers(&self) -> &[Vec3] {
+        &self.0.centers
     }
 
     pub(crate) fn inverse_inertias(&self) -> &[SymMat3] {
