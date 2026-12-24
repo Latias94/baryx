@@ -115,9 +115,9 @@ Sequential idle-CPU release measurements from the cross-engine benchmark suite o
 | `3D-MeshDrop-4k` (32k-tri mesh) | 8T | **15.60 ms** | 0 escapes PASS (Jolt FAIL); Box3D 0.84, PhysX 2.50, Rapier3D 3.04 |
 | `3D-Raycast-50k` / `BoxOverlap-50k` | 1T | **576 / 684 ns** | Ray beats Rapier3D (593), Jolt (728), Box3D (819); PhysX 490 / 520 |
 
-**`verim-bench` (AVX2 8-lane)**: `sin_cos` **1.10 ns** (13.5× vs `std` libm, ≤ 1 ULP), `atan2` **1.86 ns** (10.2×, ≤ 3 ULP), `exp` **1.44 ns**, and `ln` **1.48 ns**, with cross-backend digest `0x97a74f318212cca7` and an exhaustive 2³² `f32` sweep verifying 0-bit parity across `Scalar4`, `Sse2`, and `Avx2`.
+**`verim-bench` (AVX2 8-lane & 4-lane `Mat4`)**: `sin_cos` **0.88 ns** (14.6× vs `std` libm, ≤ 1 ULP), `atan2` **1.28 ns** (13.0×, ≤ 3 ULP), `exp` **0.76 ns**, `ln` **1.07 ns**, `powf` **3.07 ns** (2.3× vs `std`, 1 ULP), `Mat4` multiply **4.71 ns** / inverse **10.32 ns** (1.7× / 3.3× vs `nalgebra`), `Quat::slerp` **26.99 ns**, and smallest-three `Quat` pack/unpack **13.1 / 6.9 ns** (`u32`), with cross-backend digest `0x3b8b5e0c68403439` and an exhaustive 2³² `f32` sweep verifying 0-bit parity across `Scalar4`, `Sse2`, and `Avx2`.
 
-**Transparent roadmap (`v0.2` focus)**: `3D-JointGrid-10k` and `3D-OneIsland-4k` (porting the 8-wide SIMD rigid joint path from `baryx-2d` to `baryx-3d`), dense `TriMesh` narrowphase throughput (`3D-MeshDrop-4k` / `3D-RayMesh-128k`), 8-thread scaling & p99 tail latency, and SIMD acceleration for scalar `verim::Mat4`.
+**Transparent roadmap (`v0.2` focus)**: `3D-JointGrid-10k` and `3D-OneIsland-4k` (porting the 8-wide SIMD rigid joint path from `baryx-2d` to `baryx-3d`), dense `TriMesh` narrowphase throughput (`3D-MeshDrop-4k` / `3D-RayMesh-128k`), and 8-thread scaling & p99 tail latency.
 
 [Full benchmark methodology](website/src/content/docs/benchmarks/overview.mdx) · [`verim` math benchmarks](crates/verim/README.md#performance) · [Fixtures & gates](bench/README.md) · [Cross-engine harness](bench/compare/README.md)
 

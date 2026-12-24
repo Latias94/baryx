@@ -54,7 +54,7 @@ assert_eq!(reference, parity_digest(SimdMode::Wide4));
 assert_eq!(reference, parity_digest(SimdMode::Auto));
 ```
 
-The measured digest was `0x97a74f318212cca7`. Parity compares the bits from verim
+The measured digest was `0x3b8b5e0c68403439`. Parity compares the bits from verim
 backends. Other libraries may round differently. The parity digest uses FNV-1a and
 is separate from the physics world's BLAKE3 state digest.
 
@@ -82,15 +82,18 @@ Median **ns per item** (batch mode, 16,384 items per batch, lower is faster) fro
 
 | f32 kernel | verim | std (libm) | glam 0.34.4 | nalgebra 0.35.0 | Max ULP (all 2³² `f32`) |
 | --- | ---: | ---: | ---: | ---: | --- |
-| Vec3 `dot + cross + normalize_or_zero` | **3.478** | — | 3.926 | 2.239 (`normalize`) | — |
-| Quat `multiply + rotate Vec3` | **4.617** | — | 5.037 | 2.971 | — |
-| Quat `slerp` | 38.163 | — | 20.438 | 31.540 | — |
-| Mat4 `multiply` | 9.628 | — | 4.972 | 8.232 | — |
-| Mat4 `inverse` | 31.382 | — | 8.255 | 37.163 | — |
-| `sin_cos` (AVX2 8-lane) | **1.102** | 14.827 | — | — | ≤ 2 (1 on bench set) |
-| `atan2` (AVX2 8-lane) | **1.864** | 18.956 | — | — | ≤ 3 |
-| `exp` (AVX2 8-lane) | **1.442** | 2.626 | — | — | ≤ 1 |
-| `ln` (AVX2 8-lane) | **1.475** | 2.963 | — | — | ≤ 1 |
+| Vec3 `dot + cross + normalize_or_zero` | 3.557 | — | 2.254 | 1.885 (`normalize`) | — |
+| Quat `multiply + rotate Vec3` | **2.927** | — | 4.555 | 2.560 | — |
+| Quat `slerp` | **26.989** | — | 18.074 | 27.835 | — |
+| Mat4 `multiply` | **4.710** | — | 3.685 | 7.835 | — |
+| Mat4 `inverse` | **10.315** | — | 6.894 | 34.429 | — |
+| `sin_cos` (AVX2 8-lane) | **0.880** | 12.831 | — | — | ≤ 2 (1 on bench set) |
+| `atan2` (AVX2 8-lane) | **1.282** | 16.654 | — | — | ≤ 3 |
+| `exp` (AVX2 8-lane) | **0.761** | 2.567 | — | — | ≤ 1 |
+| `ln` (AVX2 8-lane) | **1.074** | 2.914 | — | — | ≤ 1 |
+| `powf` (AVX2 8-lane) | **3.069** | 7.181 | — | — | 1 on bench set |
+| `Quat` smallest-three pack / unpack (`u32`) | **13.119 / 6.917** | — | — | — | — |
+| `Quat` smallest-three pack / unpack (`u64`) | **12.796 / 6.772** | — | — | — | — |
 
 An exhaustive 16-thread release sweep over all 2³² (4,294,967,296) binary32 inputs verified **0-bit difference** across `Scalar4`, `Sse2`, and `Avx2` on all 11 unary SIMD kernels (`sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `exp`, `exp2`, `ln`, `log2`, `sqrt`), with proven worst-case bounds `sqrt_f32 = 0 ULP`, `acos`/`exp`/`exp2`/`ln` ≤ 1 ULP, `sin`/`cos`/`asin`/`log2` ≤ 2 ULP, and `atan` ≤ 3 ULP.
 
