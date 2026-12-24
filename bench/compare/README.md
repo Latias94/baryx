@@ -39,8 +39,8 @@ whose source trees are absent. PhysX is optional. Without `--features physx` the
 reports `missing` for PhysX. Default Cargo features enable Rapier parallelism and SIMD8. Disabling
 parallelism emits a missing 8T row. Baryx uses the inline scheduler or a resident pool. Rapier
 steps in a dedicated Rayon pool. Jolt counts the calling thread in its job budget. Box2D and
-Box3D verify the SDK worker count and use four substeps. PhysX uses its default solver with an
-inline dispatcher for 1T or eight dispatcher workers for 8T. The default preset uses each
+Box3D verify the SDK worker count and use four substeps. PhysX uses its TGS solver (`PxSolverType::Tgs`)
+with an inline dispatcher for 1T or eight dispatcher workers for 8T. The default preset uses each
 engine's normal joint settings with no extra grid solver budget.
 
 All physics executables accept `--suite core|quick|queries|sim`, `--scenario NAME`, `--quick`,

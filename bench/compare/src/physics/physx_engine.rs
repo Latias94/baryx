@@ -105,6 +105,7 @@ pub fn build(f: &Fixture, t: u32) -> Result<Box<dyn Engine>> {
         }
         let mut desc = PxSceneDesc_new(PxPhysics_getTolerancesScale(physics));
         desc.gravity = vec3([0., f.gravity, 0.]);
+        desc.solverType = PxSolverType::Tgs;
         desc.cpuDispatcher = w.dispatcher.cast();
         enable_custom_filter_shader(&mut desc, filter, 0);
         if f.bullets != 0 {
