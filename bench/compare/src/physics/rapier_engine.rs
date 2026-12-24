@@ -1,117 +1,202 @@
-use super::protocol::{BoxSpec, Engine, Error, FRICTION, GRAVITY, Ray, Scene, State};
+use super::protocol as p;
 
-pub const MAX_THREADS: u32 = if cfg!(feature = "parallel") { 8 } else { 1 };
-pub const LABEL: &str = if cfg!(feature = "simd8") {
-    "Rapier 0.36.1 (simd8)"
-} else {
-    "Rapier 0.36.1 (default SIMD)"
-};
-
-pub fn build(scene: &Scene, specs: &[BoxSpec], _: u32) -> Result<Box<dyn Engine>, Error> {
-    Ok(if scene.dimensions == 3 {
-        d3::build(scene, specs)
+pub fn build(f: &p::Fixture, t: u32) -> p::Result<Box<dyn p::Engine>> {
+    if f.dimension == 3 {
+        d3::build(f, t)
     } else {
-        d2::build(scene, specs)
-    })
-}
-
-pub fn with_pool<T: Send>(
-    threads: u32,
-    run: impl FnOnce() -> Result<T, Error> + Send,
-) -> Result<T, Error> {
-    #[cfg(feature = "parallel")]
-    {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(threads as usize)
-            .build()?
-            .install(run)
-    }
-    #[cfg(not(feature = "parallel"))]
-    {
-        let _ = threads;
-        run()
+        d2::build(f, t)
     }
 }
-
-// Rapier publishes the same world API from dimension-specific crates. Only the
-// boundary conversions differ, so keep the simulation options in one adapter.
 macro_rules! adapter {
-    ($module:ident, $rapier:ident, $vector:expr, $collider:expr, $position:expr, $rotation:expr, $angular_finite:expr) => {
+    ($module:ident,$rapier:ident,$vec:expr,$array:expr,$rot:expr,$outrot:expr,$ang:expr,$outang:expr,$joint:ident) => {
         mod $module {
-            use super::*;
-            use $rapier::prelude::*;
-
-            pub fn build(scene: &Scene, specs: &[BoxSpec]) -> Box<dyn Engine> {
-                let mut world = PhysicsWorld::new();
-                world.gravity = Vector::Y * GRAVITY;
-                let mut ids = Vec::with_capacity(specs.len());
-                for spec in specs {
-                    let body = if spec.fixed() {
-                        RigidBodyBuilder::fixed()
-                    } else {
-                        RigidBodyBuilder::dynamic()
-                    }
-                    .translation(($vector)(spec.position))
-                    .can_sleep(spec.cold())
-                    .sleeping(spec.cold());
-                    let collider = ($collider)(spec.half)
-                        .friction(FRICTION)
-                        .restitution(0.0)
-                        .density(1.0);
-                    ids.push(world.insert(body, collider).0);
+            use super::p;
+            use $rapier::{parry::query::ShapeCastOptions, prelude::*};
+            fn vector(v: [f32; 3]) -> Vector {
+                ($vec)(v)
+            }
+            fn pose(t: p::Pose) -> Pose {
+                Pose::from_parts(vector(t.position), ($rot)(t.rotation))
+            }
+            fn add(w: &mut PhysicsWorld, d: &p::Body) -> p::Result<RigidBodyHandle> {
+                let builder = match d.body_type {
+                    p::STATIC => RigidBodyBuilder::fixed(),
+                    p::KINEMATIC => RigidBodyBuilder::kinematic_position_based(),
+                    _ => RigidBodyBuilder::dynamic(),
+                };
+                let id = w.insert_body(
+                    builder
+                        .pose(pose(d.pose))
+                        .linvel(vector(d.linear))
+                        .angvel(($ang)(d.angular))
+                        .user_data(d.id.into())
+                        .can_sleep(d.start_asleep != 0)
+                        .sleeping(d.start_asleep != 0)
+                        .ccd_enabled(d.is_bullet != 0),
+                );
+                for g in d.shapes() {
+                    let [x, y, _] = g.half;
+                    let shape = match g.kind {
+                        p::BOX => SharedShape::new(Cuboid::new(vector(g.half))),
+                        p::SPHERE => SharedShape::ball(x),
+                        p::CAPSULE => SharedShape::capsule_y(y, x),
+                        p::HULL | p::MESH => {
+                            let points: Vec<_> = g.vertices().iter().copied().map(vector).collect();
+                            if g.kind == p::HULL {
+                                SharedShape::convex_hull(&points).ok_or("hull cooking failed")?
+                            } else {
+                                SharedShape::trimesh(points, g.indices().to_vec())
+                                    .map_err(|_| "mesh cooking failed")?
+                            }
+                        }
+                        _ => return Err("missing: unsupported shape".into()),
+                    };
+                    let groups = InteractionGroups::new(
+                        Group::from_bits_retain(d.group),
+                        Group::from_bits_retain(d.mask),
+                        Default::default(),
+                    );
+                    w.insert_collider(
+                        ColliderBuilder::new(shape)
+                            .translation(vector(g.offset))
+                            .user_data(d.id.into())
+                            .friction(d.friction)
+                            .restitution(d.restitution)
+                            .density(d.density)
+                            .collision_groups(groups),
+                        Some(id),
+                    );
                 }
-                if scene.ray_count != 0 {
+                Ok(id)
+            }
+            pub fn build(f: &p::Fixture, t: u32) -> p::Result<Box<dyn p::Engine>> {
+                #[cfg(not(feature = "parallel"))]
+                if t > 1 {
+                    return Err("missing: Rapier parallel feature disabled".into());
+                }
+                let mut world = PhysicsWorld::new();
+                world.gravity = Vector::Y * f.gravity;
+                let ids = f
+                    .bodies()
+                    .iter()
+                    .map(|d| add(&mut world, d))
+                    .collect::<p::Result<Vec<_>>>()?;
+                for j in f.joints() {
+                    world.insert_impulse_joint(
+                        ids[j.a as usize],
+                        ids[j.b as usize],
+                        $joint::new()
+                            .local_anchor1(vector(j.anchor_a))
+                            .local_anchor2(vector(j.anchor_b))
+                            .contacts_enabled(j.collide != 0),
+                    );
+                }
+                #[cfg(feature = "parallel")]
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(t as usize)
+                    .build()?;
+                if f.queries.kind != 0 {
                     world.detect_collisions(&(), &());
                 }
-                Box::new(Rapier { world, ids })
+                Ok(Box::new(Rapier {
+                    world,
+                    ids,
+                    #[cfg(feature = "parallel")]
+                    pool,
+                }))
             }
-
             struct Rapier {
                 world: PhysicsWorld,
                 ids: Vec<RigidBodyHandle>,
+                #[cfg(feature = "parallel")]
+                pool: rayon::ThreadPool,
             }
-
-            impl Engine for Rapier {
-                fn step(&mut self, dt: f32) -> Result<(), Error> {
+            impl p::Engine for Rapier {
+                fn step(&mut self, dt: f32) -> p::Result {
                     self.world.integration_parameters.dt = dt;
+                    #[cfg(feature = "parallel")]
+                    self.pool.install(|| self.world.step());
+                    #[cfg(not(feature = "parallel"))]
                     self.world.step();
                     if !self.world.quarantine().is_empty() {
-                        return Err("Rapier quarantined a body".into());
+                        return Err("Rapier quarantine".into());
                     }
                     Ok(())
                 }
-
-                fn read(&mut self, states: &mut [State]) {
-                    for (&id, state) in self.ids.iter().zip(states) {
-                        if let Some(body) = self.world.bodies.get(id) {
-                            *state = State {
-                                position: ($position)(body.translation()),
-                                rotation: ($rotation)(body.rotation()),
-                                alive_finite: u32::from(
-                                    body.is_enabled()
-                                        && body.linvel().is_finite()
-                                        && ($angular_finite)(body.angvel()),
-                                ),
-                                awake: u32::from(!body.is_sleeping()),
-                            };
+                fn read(&mut self, out: &mut [p::State]) -> p::Result {
+                    if self.world.bodies.len() != out.len() {
+                        return Err("live count mismatch".into());
+                    }
+                    for (&id, s) in self.ids.iter().zip(out) {
+                        let b = self
+                            .world
+                            .bodies
+                            .get(id)
+                            .filter(|b| b.is_enabled())
+                            .ok_or("body missing")?;
+                        *s = p::State {
+                            pose: p::Pose {
+                                position: ($array)(b.translation()),
+                                rotation: ($outrot)(b.rotation()),
+                            },
+                            linear: ($array)(b.linvel()),
+                            angular: ($outang)(b.angvel()),
+                            id: b.user_data as u32,
+                            awake: (!b.is_sleeping()).into(),
+                        };
+                    }
+                    Ok(())
+                }
+                fn command(&mut self, c: &p::Command) -> p::Result {
+                    let first = c.first as usize;
+                    match c.kind {
+                        p::TARGET => self.world.bodies[self.ids[first]]
+                            .set_next_kinematic_position(pose(c.target)),
+                        p::DESTROY => {
+                            for &id in &self.ids[first..first + c.count as usize] {
+                                self.world.remove_body(id).ok_or("destroy failed")?;
+                            }
+                        }
+                        _ => {
+                            for (i, d) in c.bodies().iter().enumerate() {
+                                self.ids[first + i] = add(&mut self.world, d)?;
+                            }
                         }
                     }
+                    Ok(())
                 }
-
-                fn cast(
-                    &mut self,
-                    rays: &[super::Ray],
-                    distances: &mut [f32],
-                ) -> Result<(), Error> {
-                    let query = self.world.query_pipeline();
-                    for (ray, distance) in rays.iter().zip(distances) {
-                        let query_ray = $rapier::prelude::Ray::new(
-                            ($vector)(ray.origin),
-                            ($vector)(ray.direction),
-                        );
-                        *distance = query
-                            .cast_ray(&query_ray, ray.length, true)
-                            .map_or(-1.0, |(_, t)| t);
+                fn query(&mut self, b: &p::Batch, hits: &mut [p::Hit]) -> p::Result {
+                    let pipeline = self.world.query_pipeline();
+                    for (q, h) in b.items().iter().zip(hits) {
+                        let origin = vector(q.origin);
+                        let dir = vector(q.direction);
+                        let tf = Pose::from_translation(origin);
+                        match b.kind {
+                            p::RAY => {
+                                h.distance = pipeline
+                                    .cast_ray(&Ray::new(origin, dir), q.length, true)
+                                    .map_or(-1., |(_, t)| t)
+                            }
+                            p::SWEEP => {
+                                let cap = Capsule::new_y(q.half[1], q.half[0]);
+                                h.distance = pipeline
+                                    .cast_shape(
+                                        &tf,
+                                        dir,
+                                        &cap,
+                                        ShapeCastOptions::with_max_time_of_impact(q.length),
+                                    )
+                                    .map_or(-1., |(_, hit)| hit.time_of_impact);
+                            }
+                            _ => {
+                                let cuboid = Cuboid::new(vector(q.half));
+                                h.collect(
+                                    pipeline
+                                        .intersect_shape(tf, &cuboid)
+                                        .map(|(_, c)| c.user_data as u32),
+                                );
+                            }
+                        }
                     }
                     Ok(())
                 }
@@ -119,22 +204,25 @@ macro_rules! adapter {
         }
     };
 }
-
 adapter!(
     d3,
     rapier3d,
     Vector::from_array,
-    |[x, y, z]: [f32; 3]| ColliderBuilder::cuboid(x, y, z),
-    |p: Vector| p.to_array(),
+    |v: Vector| v.to_array(),
+    Rotation::from_array,
     |q: &Rotation| q.to_array(),
-    |w: Vector| w.is_finite()
+    Vector::from_array,
+    |v: Vector| v.to_array(),
+    SphericalJointBuilder
 );
 adapter!(
     d2,
     rapier2d,
     |[x, y, _]: [f32; 3]| Vector::new(x, y),
-    |[x, y, _]: [f32; 3]| ColliderBuilder::cuboid(x, y),
-    |p: Vector| [p.x, p.y, 0.0],
-    |q: &Rotation| [q.re, q.im, 0.0, 0.0],
-    f32::is_finite
+    |v: Vector| [v.x, v.y, 0.],
+    |[c, s, _, _]: [f32; 4]| Rotation::from_cos_sin_unchecked(c, s),
+    |q: &Rotation| [q.re, q.im, 0., 0.],
+    |v: [f32; 3]| v[2],
+    |w| [0., 0., w],
+    RevoluteJointBuilder
 );

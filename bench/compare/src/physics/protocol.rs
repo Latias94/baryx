@@ -1,235 +1,306 @@
-use std::ffi::{CStr, c_char, c_int, c_void};
-use std::slice;
-
+//! Borrowed C17 descriptors. The driver owns the input arrays until destroy.
+use std::ffi::{CString, c_char, c_void};
+use std::{ptr, slice};
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
-pub const GRAVITY: f32 = -9.81;
-pub const FRICTION: f32 = 0.6;
-
-// Mirrors common/protocol.h. The C driver owns the fixtures, timer and quality checks.
+pub type Result<T = ()> = std::result::Result<T, Error>;
+pub const BOX: u32 = 0;
+pub const SPHERE: u32 = 1;
+pub const CAPSULE: u32 = 2;
+pub const HULL: u32 = 3;
+pub const MESH: u32 = 4;
+pub const STATIC: u32 = 0;
+pub const KINEMATIC: u32 = 2;
+pub const TARGET: u32 = 0;
+pub const DESTROY: u32 = 1;
+pub const RAY: u32 = 1;
+pub const SWEEP: u32 = 2;
 #[repr(C)]
-pub struct Scene {
-    name: *const c_char,
-    pub dimensions: u32,
-    box_count: u32,
-    pub sleeping: u32,
-    pub ray_count: u32,
-    pub max_threads: u32,
-}
-
-impl Scene {
-    pub fn all() -> &'static [Self] {
-        let mut count = 0;
-        // SAFETY: C returns its immutable, process-lifetime array and sets its length.
-        unsafe { slice::from_raw_parts(bench_scenes(&mut count), count) }
-    }
-
-    pub fn name(&self) -> &str {
-        // SAFETY: Every Scene comes from the C table of NUL-terminated names.
-        unsafe { CStr::from_ptr(self.name) }
-            .to_str()
-            .expect("ASCII scene name")
-    }
-
-    pub fn boxes(&self) -> Vec<BoxSpec> {
-        let mut boxes = vec![BoxSpec::default(); self.box_count as usize];
-        // SAFETY: The destination contains exactly box_count writable entries.
-        unsafe { bench_boxes(self, boxes.as_mut_ptr()) };
-        boxes
-    }
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub struct BoxSpec {
+#[derive(Clone, Copy)]
+pub struct Pose {
     pub position: [f32; 3],
-    pub half: [f32; 3],
-    flags: u32,
+    pub rotation: [f32; 4],
 }
-
-impl BoxSpec {
-    pub fn fixed(self) -> bool {
-        self.flags & 1 != 0
-    }
-    pub fn cold(self) -> bool {
-        self.flags & 2 != 0
-    }
-}
-
 #[repr(C)]
-pub struct Ray {
+pub struct Geometry {
+    pub kind: u32,
+    pub half: [f32; 3],
+    pub offset: [f32; 3],
+    vertices: *const [f32; 3],
+    indices: *const [u32; 3],
+    vertex_count: u32,
+    triangle_count: u32,
+}
+#[repr(C)]
+pub struct Body {
+    pub pose: Pose,
+    pub linear: [f32; 3],
+    pub angular: [f32; 3],
+    pub mass: f32,
+    pub density: f32,
+    pub friction: f32,
+    pub restitution: f32,
+    pub body_type: u32,
+    pub start_asleep: u32,
+    pub is_bullet: u32,
+    pub group: u32,
+    pub mask: u32,
+    pub id: u32,
+    pub kind: u32,
+    shape_count: u32,
+    shapes: *const Geometry,
+}
+#[repr(C)]
+pub struct Joint {
+    pub kind: u32,
+    pub a: u32,
+    pub b: u32,
+    pub collide: u32,
+    pub anchor_a: [f32; 3],
+    pub anchor_b: [f32; 3],
+}
+#[repr(C)]
+pub struct Command {
+    pub kind: u32,
+    pub first: u32,
+    pub count: u32,
+    pub target: Pose,
+    bodies: *const Body,
+}
+#[repr(C)]
+pub struct Query {
     pub origin: [f32; 3],
     pub direction: [f32; 3],
     pub length: f32,
-    expected_distance: f32,
+    pub half: [f32; 3],
 }
-
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+pub struct Batch {
+    pub kind: u32,
+    count: u32,
+    items: *const Query,
+}
+#[repr(C)]
+pub struct Fixture {
+    pub dimension: u32,
+    pub body_count: u32,
+    joint_count: u32,
+    pub sleeping: u32,
+    pub bullets: u32,
+    pub gravity: f32,
+    bodies: *const Body,
+    joints: *const Joint,
+    pub queries: Batch,
+}
+#[repr(C)]
 pub struct State {
-    pub position: [f32; 3],
-    pub rotation: [f32; 4],
-    pub alive_finite: u32,
+    pub pose: Pose,
+    pub linear: [f32; 3],
+    pub angular: [f32; 3],
+    pub id: u32,
     pub awake: u32,
 }
-
 #[repr(C)]
-struct Operations {
-    step: extern "C" fn(*mut c_void, f32) -> c_int,
-    read: extern "C" fn(*mut c_void, *mut State, usize),
-    cast: extern "C" fn(*mut c_void, *const Ray, *mut f32, usize) -> c_int,
+pub struct Hit {
+    pub distance: f32,
+    count: u32,
+    capacity: u32,
+    ids: *mut u32,
 }
-
-#[repr(C)]
-#[derive(Default)]
-struct ResultRow {
-    p50_ms: f64,
-    p99_ms: f64,
-    mean_ms: f64,
-    total_ms: f64,
-    ns_per_ray: f64,
-    top_y: f32,
-    tail_drift_m: f32,
-    max_top_drop_m: f32,
-    max_penetration_mm: f32,
-    alive_finite: u32,
-    min_awake: u32,
-    max_awake: u32,
-    hit_count: u32,
-    ray_mismatches: u32,
-    passed: u32,
-}
-
-#[link(name = "compare_protocol", kind = "static")]
-unsafe extern "C" {
-    fn bench_scenes(count: *mut usize) -> *const Scene;
-    fn bench_boxes(scene: *const Scene, boxes: *mut BoxSpec);
-    fn bench_measure(
-        scene: *const Scene,
-        boxes: *const BoxSpec,
-        soak: c_int,
-        world: *mut c_void,
-        ops: Operations,
-        result: *mut ResultRow,
-    ) -> c_int;
-    fn bench_output_begin(json: c_int, soak: c_int);
-    fn bench_output_row(
-        json: c_int,
-        first: c_int,
-        scene: *const Scene,
-        engine: *const c_char,
-        threads: u32,
-        result: *const ResultRow,
-    );
-    fn bench_output_end(json: c_int);
-}
-
-pub trait Engine {
-    fn step(&mut self, dt: f32) -> Result<(), Error>;
-    fn read(&mut self, state: &mut [State]);
-    fn cast(&mut self, rays: &[Ray], distances: &mut [f32]) -> Result<(), Error>;
-}
-
-struct Run<'a> {
-    engine: &'a mut dyn Engine,
-    error: Option<Error>,
-}
-
-extern "C" fn step(ctx: *mut c_void, dt: f32) -> c_int {
-    // SAFETY: bench_measure calls synchronously and passes the only pointer to Run.
-    let run = unsafe { &mut *ctx.cast::<Run<'_>>() };
-    run.error = run.engine.step(dt).err();
-    i32::from(run.error.is_none())
-}
-
-extern "C" fn read(ctx: *mut c_void, states: *mut State, count: usize) {
-    // SAFETY: The C driver lends its destination (allocated for count states) and Run.
-    let run = unsafe { &mut *ctx.cast::<Run<'_>>() };
-    // Initialize the C buffer before forming a Rust reference to it.
-    unsafe { states.write_bytes(0, count) };
-    run.engine
-        .read(unsafe { slice::from_raw_parts_mut(states, count) });
-}
-
-extern "C" fn cast(ctx: *mut c_void, rays: *const Ray, distances: *mut f32, count: usize) -> c_int {
-    // SAFETY: The C driver lends disjoint buffers of count entries and a unique Run.
-    let run = unsafe { &mut *ctx.cast::<Run<'_>>() };
-    run.error = run
-        .engine
-        .cast(unsafe { slice::from_raw_parts(rays, count) }, unsafe {
-            slice::from_raw_parts_mut(distances, count)
-        })
-        .err();
-    i32::from(run.error.is_none())
-}
-
-pub struct Output {
-    json: c_int,
-    soak: c_int,
-    first: bool,
-}
-
-impl Output {
-    pub fn new(json: bool, soak: bool) -> Self {
-        let out = Self {
-            json: json.into(),
-            soak: soak.into(),
-            first: true,
-        };
-        // SAFETY: No pointers. Measurements write to the stream sequentially.
-        unsafe { bench_output_begin(out.json, out.soak) };
-        out
-    }
-
-    pub fn measure(
-        &mut self,
-        scene: &Scene,
-        boxes: &[BoxSpec],
-        label: &CStr,
-        threads: u32,
-        engine: &mut dyn Engine,
-    ) -> Result<bool, Error> {
-        assert_eq!(boxes.len(), scene.box_count as usize);
-        let mut run = Run {
-            engine,
-            error: None,
-        };
-        let mut row = ResultRow::default();
-        // SAFETY: The scene and full box slice are valid throughout the synchronous call.
-        // C invokes the callbacks serially and does not retain the Run or row pointers.
-        let measured = unsafe {
-            bench_measure(
-                scene,
-                boxes.as_ptr(),
-                self.soak,
-                (&mut run as *mut Run<'_>).cast(),
-                Operations { step, read, cast },
-                &mut row,
-            )
-        };
-        if measured == 0 {
-            return Err(run
-                .error
-                .unwrap_or_else(|| "could not allocate measurement workspace".into()));
+macro_rules! array {
+    ($ty:ty,$name:ident,$n:ident,$item:ty) => {
+        impl $ty {
+            pub fn $name(&self) -> &[$item] {
+                if self.$name.is_null() {
+                    return &[];
+                }
+                // SAFETY: C owns the contiguous array for the lifetime of this descriptor.
+                unsafe { slice::from_raw_parts(self.$name, self.$n as usize) }
+            }
         }
-        // SAFETY: All three pointers remain valid during output, including the NUL-terminated label.
-        unsafe {
-            bench_output_row(
-                self.json,
-                self.first.into(),
-                scene,
-                label.as_ptr(),
-                threads,
-                &row,
-            )
-        };
-        self.first = false;
-        Ok(row.passed != 0)
+    };
+}
+array!(Fixture, bodies, body_count, Body);
+array!(Fixture, joints, joint_count, Joint);
+array!(Body, shapes, shape_count, Geometry);
+array!(Command, bodies, count, Body);
+array!(Batch, items, count, Query);
+array!(Geometry, vertices, vertex_count, [f32; 3]);
+array!(Geometry, indices, triangle_count, [u32; 3]);
+impl Hit {
+    pub fn collect(&mut self, ids: impl Iterator<Item = u32>) {
+        self.count = 0;
+        for id in ids {
+            if self.count < self.capacity {
+                // SAFETY: each output owns capacity writable ID slots, disjoint from the other outputs.
+                unsafe { self.ids.add(self.count as usize).write(id) };
+            }
+            self.count += 1;
+        }
     }
 }
-
-impl Drop for Output {
-    fn drop(&mut self) {
-        // SAFETY: No pointers. See Output::new for the stream contract.
-        unsafe { bench_output_end(self.json) };
+pub trait Engine {
+    fn step(&mut self, dt: f32) -> Result;
+    fn read(&mut self, out: &mut [State]) -> Result;
+    fn command(&mut self, c: &Command) -> Result;
+    fn query(&mut self, b: &Batch, hits: &mut [Hit]) -> Result;
+}
+type Context = *mut c_void;
+#[repr(C)]
+pub struct Adapter {
+    name: *const c_char,
+    dimension: u32,
+    create: extern "C" fn(&Fixture, u32, *mut u8) -> Context,
+    destroy: extern "C" fn(Context),
+    command: extern "C" fn(Context, &Command) -> i32,
+    step: extern "C" fn(Context, f32) -> i32,
+    read: extern "C" fn(Context, *mut State, u32) -> i32,
+    query: extern "C" fn(Context, &Batch, *mut Hit) -> i32,
+}
+unsafe extern "C" {
+    fn benchmark_main(
+        argc: i32,
+        argv: *const *const c_char,
+        adapters: *const Adapter,
+        n: usize,
+    ) -> i32;
+}
+pub fn run(adapters: &[Adapter]) -> i32 {
+    let args: Vec<_> = std::env::args().map(|s| CString::new(s).unwrap()).collect();
+    let ptrs: Vec<_> = args.iter().map(|s| s.as_ptr()).collect();
+    // SAFETY: the synchronous runner borrows these arrays and never retains them.
+    unsafe {
+        benchmark_main(
+            args.len() as i32,
+            ptrs.as_ptr(),
+            adapters.as_ptr(),
+            adapters.len(),
+        )
+    }
+}
+pub fn create(result: Result<Box<dyn Engine>>, reason: *mut u8) -> Context {
+    match result {
+        Ok(world) => Box::into_raw(Box::new(world)).cast(),
+        Err(error) => {
+            let msg = error.to_string();
+            let n = msg.len().min(255);
+            // SAFETY: create receives a writable REASON_SIZE byte buffer from C.
+            unsafe {
+                ptr::copy_nonoverlapping(msg.as_ptr(), reason, n);
+                *reason.add(n) = 0;
+            }
+            ptr::null_mut()
+        }
+    }
+}
+// SAFETY: all callbacks are synchronous, serialized by benchmark_main and use
+// the unique double-boxed context returned by create, until the single destroy.
+extern "C" fn destroy(p: Context) {
+    unsafe { drop(Box::from_raw(p.cast::<Box<dyn Engine>>())) }
+}
+fn invoke(p: Context, call: impl FnOnce(&mut dyn Engine) -> Result) -> i32 {
+    let world = unsafe { &mut *p.cast::<Box<dyn Engine>>() };
+    match call(world.as_mut()) {
+        Ok(()) => 1,
+        Err(e) => {
+            eprintln!("{e}");
+            0
+        }
+    }
+}
+extern "C" fn command(p: Context, c: &Command) -> i32 {
+    invoke(p, |w| w.command(c))
+}
+extern "C" fn step(p: Context, dt: f32) -> i32 {
+    invoke(p, |w| w.step(dt))
+}
+extern "C" fn read(p: Context, s: *mut State, n: u32) -> i32 {
+    invoke(p, |w| {
+        w.read(unsafe { slice::from_raw_parts_mut(s, n as usize) })
+    })
+}
+extern "C" fn query(p: Context, b: &Batch, h: *mut Hit) -> i32 {
+    invoke(p, |w| {
+        w.query(b, unsafe { slice::from_raw_parts_mut(h, b.count as usize) })
+    })
+}
+pub fn make(
+    name: &'static std::ffi::CStr,
+    dimension: u32,
+    create: extern "C" fn(&Fixture, u32, *mut u8) -> Context,
+) -> Adapter {
+    Adapter {
+        name: name.as_ptr(),
+        dimension,
+        create,
+        destroy,
+        command,
+        step,
+        read,
+        query,
+    }
+}
+macro_rules! adapter {
+    ($name:expr,$dim:expr,$build:path) => {{
+        extern "C" fn init(f: &protocol::Fixture, t: u32, r: *mut u8) -> *mut std::ffi::c_void {
+            protocol::create($build(f, t), r)
+        }
+        protocol::make($name, $dim, init)
+    }};
+}
+pub(crate) use adapter;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::mem::offset_of;
+    unsafe extern "C" {
+        fn compare_layout(sizes: *const usize, count: usize) -> i32;
+        fn compare_fixtures() -> i32;
+        fn compare_queries() -> i32;
+        fn compare_quality() -> i32;
+    }
+    #[test]
+    fn c_layout_matches_rust() {
+        let layout = [
+            size_of::<Pose>(),
+            size_of::<Geometry>(),
+            size_of::<Body>(),
+            size_of::<Joint>(),
+            size_of::<Command>(),
+            size_of::<Query>(),
+            size_of::<Batch>(),
+            size_of::<Fixture>(),
+            size_of::<State>(),
+            size_of::<Hit>(),
+            size_of::<Adapter>(),
+            offset_of!(Geometry, vertices),
+            offset_of!(Body, shapes),
+            offset_of!(Fixture, queries),
+            offset_of!(Adapter, query),
+            BOX as usize,
+            SPHERE as usize,
+            CAPSULE as usize,
+            HULL as usize,
+            MESH as usize,
+            STATIC as usize,
+            KINEMATIC as usize,
+            TARGET as usize,
+            DESTROY as usize,
+            RAY as usize,
+            SWEEP as usize,
+        ];
+        // SAFETY: the slice remains live until the layout comparison returns.
+        assert_eq!(unsafe { compare_layout(layout.as_ptr(), layout.len()) }, 0);
+    }
+    #[test]
+    fn fixture_counts_topologies_and_generations() {
+        assert_eq!(unsafe { compare_fixtures() }, 0, "common/tests.c line");
+    }
+    #[test]
+    fn query_tolerances_duplicates_and_overflow() {
+        assert_eq!(unsafe { compare_queries() }, 0, "common/tests.c line");
+    }
+    #[test]
+    fn reject_bad_physical_states() {
+        assert_eq!(unsafe { compare_quality() }, 0, "common/tests.c line");
     }
 }

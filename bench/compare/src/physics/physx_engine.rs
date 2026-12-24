@@ -1,216 +1,426 @@
-use std::ptr::{NonNull, null, null_mut};
-
-use physx::foundation::DefaultAllocator;
-use physx::prelude::PhysicsFoundation;
-use physx::traits::Class;
+use super::protocol::*;
+use physx::{foundation::DefaultAllocator, prelude::PhysicsFoundation, traits::Class};
 use physx_sys::*;
-
-use super::protocol::{BoxSpec, Engine, Error, FRICTION, GRAVITY, Ray, Scene, State};
-
-pub const LABEL: &str = "PhysX 5.1.3 (TGS)";
+use std::ptr::{self, NonNull, null, null_mut};
 type Shape = physx::shape::PxShape<(), physx::material::PxMaterial<()>>;
 type Foundation = PhysicsFoundation<DefaultAllocator, Shape>;
-
 struct Actor {
     ptr: NonNull<PxRigidActor>,
     dynamic: bool,
 }
-
-struct Physx {
-    actors: Vec<Actor>,
-    scene: Option<NonNull<PxScene>>,
-    dispatcher: Option<NonNull<PxDefaultCpuDispatcher>>,
-    // The foundation must outlive every SDK object owned by this world.
-    foundation: Foundation,
+impl Drop for Actor {
+    fn drop(&mut self) {
+        // SAFETY: owns the unique creator reference, also removes the actor from its scene.
+        unsafe { PxActor_release_mut(self.ptr.as_ptr().cast()) }
+    }
 }
-
-fn vector([x, y, z]: [f32; 3]) -> PxVec3 {
+struct World {
+    actors: Vec<Option<Actor>>,
+    joints: Vec<NonNull<PxJoint>>,
+    scene: *mut PxScene,
+    dispatcher: *mut PxDefaultCpuDispatcher,
+    foundation: Foundation,
+    scratch: Vec<PxOverlapHit>,
+}
+impl Drop for World {
+    fn drop(&mut self) {
+        // SAFETY: updates are synchronous. Release joints before actors and their scene before the SDK.
+        unsafe {
+            for j in self.joints.drain(..) {
+                PxJoint_release_mut(j.as_ptr())
+            }
+            self.actors.clear();
+            if !self.scene.is_null() {
+                PxScene_release_mut(self.scene)
+            }
+            if !self.dispatcher.is_null() {
+                PxDefaultCpuDispatcher_release_mut(self.dispatcher)
+            }
+        }
+    }
+}
+fn vec3([x, y, z]: [f32; 3]) -> PxVec3 {
     PxVec3 { x, y, z }
 }
-
-pub fn build(scene: &Scene, boxes: &[BoxSpec], threads: u32) -> Result<Box<dyn Engine>, Error> {
-    let mut world = Physx {
-        actors: Vec::with_capacity(boxes.len()),
-        scene: None,
-        dispatcher: None,
+fn array(v: PxVec3) -> [f32; 3] {
+    [v.x, v.y, v.z]
+}
+fn pose(p: Pose) -> PxTransform {
+    let [x, y, z, w] = p.rotation;
+    PxTransform {
+        p: vec3(p.position),
+        q: PxQuat { x, y, z, w },
+    }
+}
+fn at(position: [f32; 3]) -> PxTransform {
+    pose(Pose {
+        position,
+        rotation: [0., 0., 0., 1.],
+    })
+}
+fn sideways() -> PxQuat {
+    let v = std::f32::consts::FRAC_1_SQRT_2;
+    PxQuat {
+        x: 0.,
+        y: 0.,
+        z: v,
+        w: v,
+    }
+}
+unsafe extern "C" fn filter(info: *mut FilterShaderCallbackInfo) -> PxFilterFlags {
+    // SAFETY: SDK supplies a valid pair and writable flags for this callback.
+    unsafe {
+        let f = &*info;
+        let (a, b) = (f.filterData0, f.filterData1);
+        if a.word0 & b.word1 == 0 || b.word0 & a.word1 == 0 {
+            return PxFilterFlags::Suppress;
+        }
+        *f.pairFlags = PxPairFlags::ContactDefault;
+        if a.word2 | b.word2 != 0 {
+            *f.pairFlags |= PxPairFlags::DetectCcdContact;
+        }
+        PxFilterFlags::empty()
+    }
+}
+pub fn build(f: &Fixture, t: u32) -> Result<Box<dyn Engine>> {
+    let mut w = World {
+        actors: Vec::with_capacity(f.body_count as usize),
+        joints: vec![],
+        scene: null_mut(),
+        dispatcher: null_mut(),
         foundation: Foundation::default(),
+        scratch: vec![unsafe { std::mem::zeroed() }; 4096],
     };
-    let physics: *mut PxPhysics = world.foundation.physics_mut().as_mut_ptr();
-    // SAFETY: The SDK objects belong to this world. An inline dispatcher runs on the caller
-    // for 1T; in the 8T run the dispatcher has eight workers and fetchResults waits for them.
-    let material = unsafe {
-        let cpu_threads = if threads == 1 { 0 } else { threads };
-        let dispatcher = NonNull::new(phys_PxDefaultCpuDispatcherCreate(
-            cpu_threads,
+    let physics: *mut PxPhysics = w.foundation.physics_mut().as_mut_ptr();
+    // SAFETY: physics, dispatcher and scene stay live until World::drop. All descriptors are copied.
+    unsafe {
+        w.dispatcher = phys_PxDefaultCpuDispatcherCreate(
+            if t == 1 { 0 } else { t },
             null_mut(),
             PxDefaultCpuDispatcherWaitForWorkMode::WaitForWork,
             0,
-        ))
-        .ok_or("PhysX dispatcher creation failed")?;
-        world.dispatcher = Some(dispatcher);
-        let mut desc = PxSceneDesc_new(PxPhysics_getTolerancesScale(physics));
-        desc.gravity = vector([0.0, GRAVITY, 0.0]);
-        desc.cpuDispatcher = dispatcher.as_ptr().cast();
-        desc.filterShader = get_default_simulation_filter_shader();
-        desc.solverType = PxSolverType::Tgs;
-        world.scene = Some(
-            NonNull::new(PxPhysics_createScene_mut(physics, &desc))
-                .ok_or("PhysX scene creation failed")?,
         );
-        NonNull::new(PxPhysics_createMaterial_mut(
-            physics, FRICTION, FRICTION, 0.0,
-        ))
-        .ok_or("PhysX material creation failed")?
-    };
-    let result = world.populate(scene, physics, material, boxes);
-    // SAFETY: Each attached shape retains its own reference. Release the creator's reference.
-    unsafe { PxBase_release_mut(material.as_ptr().cast()) };
-    result?;
-    Ok(Box::new(world))
+        if w.dispatcher.is_null() {
+            return Err("dispatcher creation failed".into());
+        }
+        let mut desc = PxSceneDesc_new(PxPhysics_getTolerancesScale(physics));
+        desc.gravity = vec3([0., f.gravity, 0.]);
+        desc.cpuDispatcher = w.dispatcher.cast();
+        enable_custom_filter_shader(&mut desc, filter, 0);
+        if f.bullets != 0 {
+            desc.flags |= PxSceneFlags::EnableCcd;
+        }
+        w.scene = PxPhysics_createScene_mut(physics, &desc);
+        if w.scene.is_null() {
+            return Err("scene creation failed".into());
+        }
+        for d in f.bodies() {
+            let actor = w.add(d)?;
+            w.actors.push(Some(actor));
+        }
+        for j in f.joints() {
+            let ptr = phys_PxSphericalJointCreate(
+                physics,
+                w.actor(j.a)?,
+                &at(j.anchor_a),
+                w.actor(j.b)?,
+                &at(j.anchor_b),
+            );
+            let joint = NonNull::new(ptr.cast::<PxJoint>()).ok_or("spherical joint rejected")?;
+            PxJoint_setConstraintFlag_mut(
+                joint.as_ptr(),
+                PxConstraintFlag::CollisionEnabled,
+                j.collide != 0,
+            );
+            w.joints.push(joint);
+        }
+    }
+    Ok(Box::new(w))
 }
-
-impl Physx {
-    fn populate(
-        &mut self,
-        scene: &Scene,
-        physics: *mut PxPhysics,
-        material: NonNull<PxMaterial>,
-        boxes: &[BoxSpec],
-    ) -> Result<(), Error> {
-        let native = self.scene.ok_or("PhysX scene missing")?.as_ptr();
-        let identity = PxQuat {
-            x: 0.0,
-            y: 0.0,
-            z: 0.0,
-            w: 1.0,
-        };
-        // SAFETY: The scene and material are live. These SDK geometry/transform calls copy
-        // their inputs. PxRigidStatic/PxRigidDynamic have PxRigidActor at offset zero.
+fn data<T>(src: &[T]) -> PxBoundedData {
+    // SAFETY: POD with integer, padding and pointer fields only.
+    let mut d: PxBoundedData = unsafe { std::mem::zeroed() };
+    d.stride = size_of::<T>() as u32;
+    d.count = src.len() as u32;
+    d.data = src.as_ptr().cast();
+    d
+}
+impl World {
+    fn actor(&self, slot: u32) -> Result<*mut PxRigidActor> {
+        Ok(self.actors[slot as usize]
+            .as_ref()
+            .ok_or("missing actor")?
+            .ptr
+            .as_ptr())
+    }
+    fn add(&mut self, d: &Body) -> Result<Actor> {
+        let physics: *mut PxPhysics = self.foundation.physics_mut().as_mut_ptr();
+        // SAFETY: geometry is copied at creation, exclusive shapes retain mesh and material references.
+        // Static and dynamic actors share the PxRigidActor base at offset zero.
         unsafe {
-            let local = PxTransform {
-                p: vector([0.0; 3]),
-                q: identity,
+            let dynamic = d.body_type != STATIC;
+            let raw: *mut PxRigidActor = if dynamic {
+                PxPhysics_createRigidDynamic_mut(physics, &pose(d.pose)).cast()
+            } else {
+                PxPhysics_createRigidStatic_mut(physics, &pose(d.pose)).cast()
             };
-            for spec in boxes {
-                let [x, y, z] = spec.half;
-                let geometry = PxBoxGeometry_new(x, y, z);
-                let base_geometry = (&geometry as *const PxBoxGeometry).cast::<PxGeometry>();
-                let pose = PxTransform {
-                    p: vector(spec.position),
-                    q: identity,
-                };
-                let dynamic = !spec.fixed();
-                let ptr = if dynamic {
-                    let ptr = phys_PxCreateDynamic(
-                        physics,
-                        &pose,
-                        base_geometry,
-                        material.as_ptr(),
-                        1.0,
-                        &local,
-                    );
-                    if !ptr.is_null() {
-                        PxRigidBody_setLinearDamping_mut(ptr.cast(), 0.0);
-                        PxRigidBody_setAngularDamping_mut(ptr.cast(), 0.0);
-                        PxRigidDynamic_setSolverIterationCounts_mut(ptr, 4, 1);
-                        if !spec.cold() {
-                            PxRigidDynamic_setSleepThreshold_mut(ptr, 0.0);
-                            PxRigidDynamic_setWakeCounter_mut(ptr, 10_000.0);
+            let actor = Actor {
+                ptr: NonNull::new(raw).ok_or("actor creation failed")?,
+                dynamic,
+            };
+            (*raw).userData = d.id as usize as _;
+            let mat = PxPhysics_createMaterial_mut(physics, d.friction, d.friction, d.restitution);
+            if mat.is_null() {
+                return Err("material creation failed".into());
+            }
+            let attach = |geometry: *const PxGeometry| {
+                PxRigidActorExt_createExclusiveShape_1(
+                    raw,
+                    geometry,
+                    mat,
+                    PxShapeFlags::SimulationShape | PxShapeFlags::SceneQueryShape,
+                )
+            };
+            for g in d.shapes() {
+                let [x, y, z] = g.half;
+                let mut local = at(g.offset);
+                let shape = match g.kind {
+                    BOX => attach(ptr::from_ref(&PxBoxGeometry_new(x, y, z)).cast()),
+                    SPHERE => attach(ptr::from_ref(&PxSphereGeometry_new(x)).cast()),
+                    CAPSULE => {
+                        local.q = sideways();
+                        attach(ptr::from_ref(&PxCapsuleGeometry_new(x, y)).cast())
+                    }
+                    HULL | MESH => {
+                        let params = PxCookingParams_new(PxPhysics_getTolerancesScale(physics));
+                        let cb = PxPhysics_getPhysicsInsertionCallback_mut(physics);
+                        let scale = PxMeshScale_new();
+                        if g.kind == HULL {
+                            let mut desc = PxConvexMeshDesc_new();
+                            desc.points = data(g.vertices());
+                            desc.flags = PxConvexFlags::ComputeConvex;
+                            let mesh = phys_PxCreateConvexMesh(&params, &desc, cb, null_mut());
+                            if mesh.is_null() {
+                                null_mut()
+                            } else {
+                                let shape = attach(
+                                    ptr::from_ref(&PxConvexMeshGeometry_new(
+                                        mesh,
+                                        &scale,
+                                        PxConvexMeshGeometryFlags::empty(),
+                                    ))
+                                    .cast(),
+                                );
+                                PxConvexMesh_release_mut(mesh);
+                                shape
+                            }
+                        } else {
+                            let mut desc = PxTriangleMeshDesc_new();
+                            desc.points = data(g.vertices());
+                            desc.triangles = data(g.indices());
+                            let mesh = phys_PxCreateTriangleMesh(&params, &desc, cb, null_mut());
+                            if mesh.is_null() {
+                                null_mut()
+                            } else {
+                                let shape = attach(
+                                    ptr::from_ref(&PxTriangleMeshGeometry_new(
+                                        mesh,
+                                        &scale,
+                                        PxMeshGeometryFlags::empty(),
+                                    ))
+                                    .cast(),
+                                );
+                                PxTriangleMesh_release_mut(mesh);
+                                shape
+                            }
                         }
                     }
-                    ptr.cast()
-                } else {
-                    phys_PxCreateStatic(physics, &pose, base_geometry, material.as_ptr(), &local)
-                        .cast()
+                    _ => null_mut(),
                 };
-                let ptr = NonNull::new(ptr).ok_or("PhysX actor creation failed")?;
-                self.actors.push(Actor { ptr, dynamic });
-                if !PxScene_addActor_mut(native, ptr.as_ptr().cast(), null()) {
-                    return Err("PhysX could not add actor".into());
+                if shape.is_null() {
+                    PxBase_release_mut(mat.cast());
+                    return Err("shape cooking or attachment failed".into());
+                }
+                PxShape_setLocalPose_mut(shape, &local);
+                PxShape_setSimulationFilterData_mut(
+                    shape,
+                    &PxFilterData {
+                        word0: d.group,
+                        word1: d.mask,
+                        word2: d.is_bullet,
+                        word3: 0,
+                    },
+                );
+            }
+            PxBase_release_mut(mat.cast());
+            if dynamic {
+                let body = raw.cast();
+                let rb = raw.cast();
+                PxRigidBody_setLinearDamping_mut(body, 0.);
+                PxRigidBody_setAngularDamping_mut(body, 0.);
+                if d.body_type == KINEMATIC {
+                    PxRigidBody_setRigidBodyFlag_mut(body, PxRigidBodyFlag::Kinematic, true);
+                } else {
+                    if !PxRigidBodyExt_updateMassAndInertia_1(body, d.density, null(), false) {
+                        return Err("mass calculation failed".into());
+                    }
+                    PxRigidBody_setRigidBodyFlag_mut(
+                        body,
+                        PxRigidBodyFlag::EnableCcd,
+                        d.is_bullet != 0,
+                    );
+                    PxRigidDynamic_setLinearVelocity_mut(rb, &vec3(d.linear), true);
+                    PxRigidDynamic_setAngularVelocity_mut(rb, &vec3(d.angular), true);
+                    if d.start_asleep == 0 {
+                        PxRigidDynamic_setSleepThreshold_mut(rb, 0.);
+                        PxRigidDynamic_setWakeCounter_mut(rb, 10000.);
+                    }
                 }
             }
-            for actor in self.actors.iter().skip(1).take(scene.sleeping as usize) {
-                PxRigidDynamic_putToSleep_mut(actor.ptr.as_ptr().cast());
+            if !PxScene_addActor_mut(self.scene, raw.cast(), null()) {
+                return Err("actor insertion failed".into());
             }
-        }
-        Ok(())
-    }
-}
-
-impl Drop for Physx {
-    fn drop(&mut self) {
-        // SAFETY: All updates complete before returning from step(). Release in dependency order
-        // even if setup stops partway through allocation or insertion.
-        unsafe {
-            for actor in self.actors.drain(..) {
-                PxActor_release_mut(actor.ptr.as_ptr().cast());
+            if d.start_asleep != 0 {
+                PxRigidDynamic_putToSleep_mut(raw.cast())
             }
-            if let Some(scene) = self.scene.take() {
-                PxScene_release_mut(scene.as_ptr());
-            }
-            if let Some(dispatcher) = self.dispatcher.take() {
-                PxDefaultCpuDispatcher_release_mut(dispatcher.as_ptr());
-            }
+            Ok(actor)
         }
     }
 }
-
-impl Engine for Physx {
-    fn step(&mut self, dt: f32) -> Result<(), Error> {
-        let scene = self.scene.ok_or("PhysX scene missing")?.as_ptr();
+impl Engine for World {
+    fn step(&mut self, dt: f32) -> Result {
         let mut error = 0;
-        // SAFETY: The scene is exclusively borrowed. Fetch blocks until SDK jobs finish.
+        // SAFETY: block for completion before any readback or mutation.
         unsafe {
-            if PxScene_simulate_mut(scene, dt, null_mut(), null_mut(), 0, true)
-                && PxScene_fetchResults_mut(scene, true, &mut error)
+            if PxScene_simulate_mut(self.scene, dt, null_mut(), null_mut(), 0, true)
+                && PxScene_fetchResults_mut(self.scene, true, &mut error)
                 && error == 0
             {
                 return Ok(());
             }
         }
-        Err(format!("PhysX simulate/fetch failed (error flags {error:#x})").into())
+        Err("PhysX simulate/fetch failed".into())
     }
-
-    fn read(&mut self, states: &mut [State]) {
-        let finite = |v: PxVec3| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
-        for (actor, state) in self.actors.iter().zip(states) {
-            // SAFETY: Actor handles remain registered and this runs after fetchResults.
-            unsafe {
-                let pose = PxRigidActor_getGlobalPose(actor.ptr.as_ptr());
-                let dynamic = actor.ptr.as_ptr().cast::<PxRigidDynamic>();
-                let velocity_ok = !actor.dynamic
-                    || (finite(PxRigidDynamic_getLinearVelocity(dynamic))
-                        && finite(PxRigidDynamic_getAngularVelocity(dynamic)));
-                *state = State {
-                    position: [pose.p.x, pose.p.y, pose.p.z],
-                    rotation: [pose.q.x, pose.q.y, pose.q.z, pose.q.w],
-                    alive_finite: velocity_ok.into(),
-                    awake: u32::from(actor.dynamic && !PxRigidDynamic_isSleeping(dynamic)),
-                };
+    fn command(&mut self, c: &Command) -> Result {
+        let first = c.first as usize;
+        match c.kind {
+            // SAFETY: target commands reference the live kinematic actor.
+            TARGET => unsafe {
+                PxRigidDynamic_setKinematicTarget_mut(self.actor(c.first)?.cast(), &pose(c.target))
+            },
+            DESTROY => {
+                for a in &mut self.actors[first..first + c.count as usize] {
+                    *a = None
+                }
+            }
+            _ => {
+                for (i, d) in c.bodies().iter().enumerate() {
+                    self.actors[first + i] = Some(self.add(d)?);
+                }
             }
         }
+        Ok(())
     }
-
-    fn cast(&mut self, rays: &[Ray], distances: &mut [f32]) -> Result<(), Error> {
-        let scene = self.scene.ok_or("PhysX scene missing")?;
-        // SAFETY: The scene is idle and contains only static actors. The hit buffer uses the
-        // SDK's POD ABI, with valid zeroed fields. An SDK hit overwrites the distance.
+    fn read(&mut self, out: &mut [State]) -> Result {
+        // SAFETY: the scene is idle. Only dynamic actors are cast to PxRigidDynamic.
+        unsafe {
+            if PxScene_getNbActors(
+                self.scene,
+                PxActorTypeFlags::RigidStatic | PxActorTypeFlags::RigidDynamic,
+            ) as usize
+                != out.len()
+            {
+                return Err("wrong actor count".into());
+            }
+            for (a, s) in self.actors.iter().zip(out) {
+                let actor = a.as_ref().ok_or("lost actor")?;
+                let raw = actor.ptr.as_ptr();
+                let t = PxRigidActor_getGlobalPose(raw);
+                let q = t.q;
+                s.pose = Pose {
+                    position: array(t.p),
+                    rotation: [q.x, q.y, q.z, q.w],
+                };
+                s.id = (*raw).userData as usize as u32;
+                if actor.dynamic {
+                    let rb = raw.cast();
+                    s.linear = array(PxRigidDynamic_getLinearVelocity(rb));
+                    s.angular = array(PxRigidDynamic_getAngularVelocity(rb));
+                    s.awake = (!PxRigidDynamic_isSleeping(rb)).into();
+                }
+            }
+        }
+        Ok(())
+    }
+    fn query(&mut self, b: &Batch, hits: &mut [Hit]) -> Result {
+        // SAFETY: hit records are POD. The SDK writes at most scratch.len() entries into the live buffer.
         unsafe {
             let filter = PxQueryFilterData_new();
-            let mut hit: PxRaycastHit = std::mem::zeroed();
-            for (ray, distance) in rays.iter().zip(distances) {
-                let found = PxSceneQueryExt_raycastSingle(
-                    scene.as_ptr(),
-                    &vector(ray.origin),
-                    &vector(ray.direction),
-                    ray.length,
-                    PxHitFlags::empty(),
-                    &mut hit,
-                    &filter,
-                    null_mut(),
-                    null(),
-                );
-                *distance = if found { hit.distance } else { -1.0 };
+            for (q, h) in b.items().iter().zip(hits) {
+                let p = at(q.origin);
+                let dir = vec3(q.direction);
+                let [x, y, z] = q.half;
+                match b.kind {
+                    RAY => {
+                        let mut hit = std::mem::zeroed();
+                        h.distance = if PxSceneQueryExt_raycastSingle(
+                            self.scene,
+                            &p.p,
+                            &dir,
+                            q.length,
+                            PxHitFlags::empty(),
+                            &mut hit,
+                            &filter,
+                            null_mut(),
+                            null(),
+                        ) {
+                            hit.distance
+                        } else {
+                            -1.
+                        }
+                    }
+                    SWEEP => {
+                        let mut hit = std::mem::zeroed();
+                        let geom = PxCapsuleGeometry_new(x, y);
+                        h.distance = if PxSceneQueryExt_sweepSingle(
+                            self.scene,
+                            ptr::from_ref(&geom).cast(),
+                            &PxTransform { q: sideways(), ..p },
+                            &dir,
+                            q.length,
+                            PxHitFlags::empty(),
+                            &mut hit,
+                            &filter,
+                            null_mut(),
+                            null(),
+                            0.,
+                        ) {
+                            hit.distance
+                        } else {
+                            -1.
+                        }
+                    }
+                    _ => {
+                        let geom = PxBoxGeometry_new(x, y, z);
+                        let n = PxSceneQueryExt_overlapMultiple(
+                            self.scene,
+                            ptr::from_ref(&geom).cast(),
+                            &p,
+                            self.scratch.as_mut_ptr(),
+                            self.scratch.len() as u32,
+                            &filter,
+                            null_mut(),
+                        );
+                        if n < 0 {
+                            return Err("overlap buffer overflow".into());
+                        }
+                        h.collect(
+                            self.scratch[..n as usize]
+                                .iter()
+                                .map(|hit| (*hit.actor).userData as usize as u32),
+                        );
+                    }
+                }
             }
         }
         Ok(())

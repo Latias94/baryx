@@ -1,181 +1,309 @@
-use baryx::d2::geom::{Box2d, Shape2d};
-use baryx::d2::{BodyDesc2d, QueryFilter2d, ShapeDesc2d, World2d};
-use baryx::d3::{BodyDesc3d, Box3d, QueryFilter3d, Shape3d, ShapeDesc3d, World3d};
-use baryx::d3::{InlineScheduler, ResidentThreadPool, SolverConfig, TaskScheduler};
-use baryx::foundation::bvh::{Ray2d, Ray3d};
-use baryx::foundation::id::BodyId;
-use baryx::foundation::math::{Vec2, Vec3};
+use super::protocol::*;
+use baryx::d2::geom::{Box2d, Capsule2d, Circle2d, Shape2d};
+use baryx::d2::{BodyDesc2d, JointDesc2d, QueryFilter2d, ShapeDesc2d, World2d};
+use baryx::d3::{
+    BodyDesc3d, Box3d, Capsule3d, ConvexHull3d, InlineScheduler, JointDesc3d, JointFrame3d,
+    QueryFilter3d, ResidentThreadPool, Shape3d, ShapeDesc3d, SolverConfig, Sphere3d, TaskScheduler,
+    TriMesh3d, World3d,
+};
+use baryx::foundation::{
+    bvh::{CollisionFilter, Ray2d, Ray3d},
+    id::{BodyId, ShapeId},
+    math::{Quat, Rot2, Transform2, Transform3, Vec2, Vec3},
+};
 
-use super::protocol::{BoxSpec, Engine, Error, FRICTION, GRAVITY, Ray, Scene, State};
-
-fn scheduler(threads: u32) -> Result<Box<dyn TaskScheduler>, Error> {
-    if threads == 1 {
-        return Ok(Box::new(InlineScheduler));
-    }
-    let pool = ResidentThreadPool::new(threads as usize);
-    if pool.worker_count() != threads as usize {
-        return Err("could not start Baryx resident workers".into());
-    }
-    Ok(Box::new(pool))
-}
-
-pub fn build(scene: &Scene, specs: &[BoxSpec], threads: u32) -> Result<Box<dyn Engine>, Error> {
-    let scheduler = scheduler(threads)?;
-    let config = SolverConfig {
-        enable_sleeping: scene.sleeping != 0,
-        ..SolverConfig::default()
-    };
-    let mut ids = Vec::with_capacity(specs.len());
-    if scene.dimensions == 3 {
-        let mut world = World3d::try_with_config(Vec3::Y * GRAVITY, config)?;
-        for spec in specs {
-            let [x, y, z] = spec.position;
-            let p = Vec3::new(x, y, z);
-            let mut body = if spec.fixed() {
-                BodyDesc3d::static_at(p)
-            } else {
-                BodyDesc3d::dynamic_at(p)
-            };
-            body.enable_sleep = spec.cold();
-            let [hx, hy, hz] = spec.half;
-            let mut shape = ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::new(hx, hy, hz))?));
-            shape.friction = FRICTION;
-            let id = world.create_body(body)?;
-            world.attach_shape(id, shape)?;
-            ids.push(id);
-        }
-        if scene.ray_count != 0 {
-            world.step_with_scheduler(1.0 / 60.0, scheduler.as_ref())?;
-        }
-        Ok(Box::new(Baryx {
-            world,
-            ids,
-            scheduler,
-        }))
+pub fn build(f: &Fixture, t: u32) -> Result<Box<dyn Engine>> {
+    let scheduler: Box<dyn TaskScheduler> = if t == 1 {
+        Box::new(InlineScheduler)
     } else {
-        let mut world = World2d::try_with_config(Vec2::Y * GRAVITY, config)?;
-        for spec in specs {
-            let [x, y, _] = spec.position;
-            let p = Vec2::new(x, y);
-            let mut body = if spec.fixed() {
-                BodyDesc2d::static_at(p)
-            } else {
-                BodyDesc2d::dynamic_at(p)
-            };
-            body.enable_sleep = spec.cold();
-            let [hx, hy, _] = spec.half;
-            let mut shape = ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::new(hx, hy))?));
-            shape.friction = FRICTION;
-            let id = world.create_body(body)?;
-            world.attach_shape(id, shape)?;
-            ids.push(id);
-        }
-        if scene.ray_count != 0 {
-            world.step(1.0 / 60.0, scheduler.as_ref())?;
-        }
-        Ok(Box::new(Baryx {
-            world,
-            ids,
-            scheduler,
-        }))
+        Box::new(ResidentThreadPool::new(t as usize))
+    };
+    if scheduler.worker_count() != t as usize {
+        return Err("resident pool worker count mismatch".into());
+    }
+    if f.dimension == 3 {
+        Baryx::<World3d>::build(f, scheduler)
+    } else {
+        Baryx::<World2d>::build(f, scheduler)
     }
 }
-
 struct Baryx<W> {
     world: W,
-    ids: Vec<BodyId>,
+    ids: Vec<(BodyId, u32)>,
+    shapes: Vec<(ShapeId, u32)>,
+    scratch: Vec<ShapeId>,
     scheduler: Box<dyn TaskScheduler>,
 }
-
-impl Engine for Baryx<World3d> {
-    fn step(&mut self, dt: f32) -> Result<(), Error> {
-        self.world
-            .step_with_scheduler(dt, self.scheduler.as_ref())?;
-        if !self.world.events().quarantined.is_empty() {
-            return Err("Baryx quarantined a body".into());
-        }
-        Ok(())
-    }
-
-    fn read(&mut self, states: &mut [State]) {
-        for (&id, state) in self.ids.iter().zip(states) {
-            if let (Some(pose), Some((linear, angular)), Some(awake)) = (
-                self.world.body_transform(id),
-                self.world.body_velocity(id),
-                self.world.is_body_awake(id),
-            ) {
-                *state = State {
-                    position: [pose.p.x, pose.p.y, pose.p.z],
-                    rotation: [pose.q.x, pose.q.y, pose.q.z, pose.q.w],
-                    alive_finite: u32::from(linear.is_finite() && angular.is_finite()),
-                    awake: awake.into(),
-                };
+fn vec3([x, y, z]: [f32; 3]) -> Vec3 {
+    Vec3::new(x, y, z)
+}
+fn vec2([x, y, _]: [f32; 3]) -> Vec2 {
+    Vec2::new(x, y)
+}
+fn array3(v: Vec3) -> [f32; 3] {
+    [v.x, v.y, v.z]
+}
+fn array2(v: Vec2) -> [f32; 3] {
+    [v.x, v.y, 0.]
+}
+fn geom3(g: &Geometry) -> Result<Shape3d> {
+    let [x, y, _] = g.half;
+    Ok(match g.kind {
+        BOX => Shape3d::Box(Box3d::try_new(vec3(g.half))?),
+        SPHERE => Shape3d::Sphere(Sphere3d::try_new(x)?),
+        CAPSULE => Shape3d::Capsule(Capsule3d::try_vertical(y, x)?),
+        HULL | MESH => {
+            let points: Vec<_> = g.vertices().iter().copied().map(vec3).collect();
+            if g.kind == MESH {
+                Shape3d::TriMesh(TriMesh3d::try_new(points, g.indices().to_vec())?.into())
+            } else {
+                Shape3d::ConvexHull(ConvexHull3d::try_from_points(&points, 0.)?.into())
             }
         }
-    }
-
-    fn cast(&mut self, rays: &[Ray], distances: &mut [f32]) -> Result<(), Error> {
-        for (ray, distance) in rays.iter().zip(distances) {
-            let [x, y, z] = ray.origin;
-            let [dx, dy, dz] = ray.direction;
-            *distance = self
-                .world
-                .cast_ray(
-                    Ray3d {
-                        origin: Vec3::new(x, y, z),
-                        dir: Vec3::new(dx, dy, dz),
-                        max_t: ray.length,
-                    },
-                    QueryFilter3d::ALL,
-                )?
-                .map_or(-1.0, |hit| hit.t as f32);
-        }
-        Ok(())
-    }
+        _ => return Err("missing: unknown 3D primitive".into()),
+    })
 }
-
-impl Engine for Baryx<World2d> {
-    fn step(&mut self, dt: f32) -> Result<(), Error> {
-        self.world.step(dt, self.scheduler.as_ref())?;
-        if !self.world.events().quarantined.is_empty() {
-            return Err("Baryx quarantined a body".into());
-        }
-        Ok(())
-    }
-
-    fn read(&mut self, states: &mut [State]) {
-        for (&id, state) in self.ids.iter().zip(states) {
-            if let (Some(pose), Some((linear, angular)), Some(awake)) = (
-                self.world.body_transform(id),
-                self.world.body_velocity(id),
-                self.world.is_body_awake(id),
-            ) {
-                *state = State {
-                    position: [pose.p.x, pose.p.y, 0.0],
-                    rotation: [pose.q.cos, pose.q.sin, 0.0, 0.0],
-                    alive_finite: u32::from(linear.is_finite() && angular.is_finite()),
-                    awake: awake.into(),
+fn geom2(g: &Geometry) -> Result<Shape2d> {
+    let [x, y, _] = g.half;
+    Ok(match g.kind {
+        BOX => Shape2d::Box(Box2d::try_new(vec2(g.half))?),
+        SPHERE => Shape2d::Circle(Circle2d::try_new(x)?),
+        CAPSULE => Shape2d::Capsule(Capsule2d::try_vertical(y, x)?),
+        _ => return Err("missing: unknown 2D primitive".into()),
+    })
+}
+fn joint3(a: BodyId, b: BodyId, j: &Joint) -> JointDesc3d {
+    JointDesc3d::spherical(
+        a,
+        b,
+        JointFrame3d {
+            local_anchor_a: vec3(j.anchor_a),
+            local_anchor_b: vec3(j.anchor_b),
+            ..Default::default()
+        },
+    )
+}
+fn joint2(a: BodyId, b: BodyId, j: &Joint) -> JointDesc2d {
+    JointDesc2d::revolute(a, b, vec2(j.anchor_a), vec2(j.anchor_b))
+}
+fn ray3(w: &World3d, r: Ray3d) -> Result<f32> {
+    Ok(w.cast_ray(r, QueryFilter3d::ALL)?
+        .map_or(-1., |h| h.t as f32))
+}
+fn ray2(w: &World2d, r: Ray2d) -> Result<f32> {
+    Ok(w.cast_ray(r, QueryFilter2d::ALL).map_or(-1., |h| h.t))
+}
+macro_rules! dimension {
+    ($world:ty,$body:ident,$desc:ident,$geom:ident,$vec:ident,$array:ident,$rot:expr,$ang:expr,$outrot:expr,$outang:expr,$joint:ident,$step:ident,$ray:ident,$cast:ident,$tf:ident,$filter:ident,$shape:ident,$box:ident,$cap:ident) => {
+        impl Baryx<$world> {
+            fn build(f: &Fixture, scheduler: Box<dyn TaskScheduler>) -> Result<Box<dyn Engine>> {
+                let config = SolverConfig {
+                    enable_sleeping: f.sleeping > 0,
+                    ..Default::default()
                 };
+                let mut this = Self {
+                    world: <$world>::try_with_config($vec([0., f.gravity, 0.]), config)?,
+                    ids: Vec::with_capacity(f.body_count as usize),
+                    shapes: Vec::new(),
+                    scratch: Vec::with_capacity(4096),
+                    scheduler,
+                };
+                for d in f.bodies() {
+                    let id = this.add(d)?;
+                    this.ids.push((id, d.id));
+                }
+                for j in f.joints() {
+                    let mut desc = $joint(this.ids[j.a as usize].0, this.ids[j.b as usize].0, j);
+                    desc.collide_connected = j.collide != 0;
+                    this.world.create_joint(desc)?;
+                }
+                if f.queries.kind != 0 {
+                    this.step(1. / 60.)?;
+                }
+                if f.sleeping > 0 {
+                    // No public forced-sleep setter. Settle outside the timer and verify every partition member.
+                    for _ in 0..180 {
+                        if this.world.awake_dynamic_body_count() == 200 {
+                            break;
+                        }
+                        this.step(1. / 60.)?;
+                    }
+                    if this.world.awake_dynamic_body_count() != 200 {
+                        return Err(
+                            "partial: no forced sleep API, initial partition did not settle".into(),
+                        );
+                    }
+                }
+                Ok(Box::new(this))
+            }
+            fn add(&mut self, d: &Body) -> Result<BodyId> {
+                let p = $vec(d.pose.position);
+                let mut b = match d.body_type {
+                    STATIC => $body::static_at(p),
+                    KINEMATIC => $body::kinematic_at(p),
+                    _ => $body::dynamic_at(p),
+                };
+                b.rotation = ($rot)(d.pose.rotation);
+                b.enable_sleep = d.start_asleep != 0;
+                b.linear_velocity = $vec(d.linear);
+                b.angular_velocity = ($ang)(d.angular);
+                b.is_bullet = d.is_bullet != 0;
+                b.user_data = d.id.into();
+                let id = self.world.create_body(b)?;
+                for g in d.shapes() {
+                    let mut shape = $desc::new($geom(g)?);
+                    shape.local_transform.p = $vec(g.offset);
+                    shape.friction = d.friction;
+                    shape.restitution = d.restitution;
+                    shape.density = d.density;
+                    shape.user_data = d.id.into();
+                    shape.filter = CollisionFilter::new(d.group, d.mask);
+                    let sh = self.world.attach_shape(id, shape)?;
+                    let index = sh.index as usize;
+                    if index >= self.shapes.len() {
+                        self.shapes.resize(index + 1, (sh, 0));
+                    }
+                    self.shapes[index] = (sh, d.id);
+                }
+                Ok(id)
             }
         }
-    }
-
-    fn cast(&mut self, rays: &[Ray], distances: &mut [f32]) -> Result<(), Error> {
-        for (ray, distance) in rays.iter().zip(distances) {
-            let [x, y, _] = ray.origin;
-            let [dx, dy, _] = ray.direction;
-            *distance = self
-                .world
-                .cast_ray(
-                    Ray2d {
-                        origin: Vec2::new(x, y),
-                        dir: Vec2::new(dx, dy),
-                        max_t: ray.length,
-                    },
-                    QueryFilter2d::ALL,
-                )
-                .map_or(-1.0, |hit| hit.t);
+        impl Engine for Baryx<$world> {
+            fn step(&mut self, dt: f32) -> Result {
+                self.world.$step(dt, self.scheduler.as_ref())?;
+                if !self.world.events().quarantined.is_empty() {
+                    return Err("body quarantined".into());
+                }
+                Ok(())
+            }
+            fn command(&mut self, c: &Command) -> Result {
+                let first = c.first as usize;
+                match c.kind {
+                    TARGET => self.world.set_kinematic_target(
+                        self.ids[first].0,
+                        $vec(c.target.position),
+                        ($rot)(c.target.rotation),
+                    )?,
+                    DESTROY => {
+                        for &(id, _) in &self.ids[first..first + c.count as usize] {
+                            self.world.destroy_body(id)?;
+                        }
+                    }
+                    _ => {
+                        for (i, d) in c.bodies().iter().enumerate() {
+                            self.ids[first + i] = (self.add(d)?, d.id);
+                        }
+                    }
+                }
+                Ok(())
+            }
+            fn read(&mut self, out: &mut [State]) -> Result {
+                if self.world.body_count() != out.len() {
+                    return Err("wrong live count".into());
+                }
+                for (&(id, key), s) in self.ids.iter().zip(out) {
+                    let t = self.world.body_transform(id).ok_or("lost pose")?;
+                    let (v, w) = self.world.body_velocity(id).ok_or("lost velocity")?;
+                    *s = State {
+                        pose: Pose {
+                            position: $array(t.p),
+                            rotation: ($outrot)(t.q),
+                        },
+                        linear: $array(v),
+                        angular: ($outang)(w),
+                        id: key,
+                        awake: self.world.is_body_awake(id).ok_or("lost body")?.into(),
+                    };
+                }
+                Ok(())
+            }
+            fn query(&mut self, b: &Batch, hits: &mut [Hit]) -> Result {
+                for (q, h) in b.items().iter().zip(hits) {
+                    let origin = $vec(q.origin);
+                    let dir = $vec(q.direction);
+                    let tf = $tf {
+                        p: origin,
+                        ..Default::default()
+                    };
+                    match b.kind {
+                        RAY => {
+                            h.distance = $cast(
+                                &self.world,
+                                $ray {
+                                    origin,
+                                    dir,
+                                    max_t: q.length,
+                                },
+                            )?
+                        }
+                        SWEEP => {
+                            let shape = $shape::Capsule($cap::try_vertical(q.half[1], q.half[0])?);
+                            h.distance = self
+                                .world
+                                .cast_shape(&shape, tf, dir * q.length, $filter::ALL)?
+                                .map_or(-1., |r| r.fraction * q.length);
+                        }
+                        _ => {
+                            let shape = $shape::Box($box::try_new($vec(q.half))?);
+                            self.world.overlap_shape(
+                                &shape,
+                                tf,
+                                $filter::ALL,
+                                &mut self.scratch,
+                            )?;
+                            h.collect(self.scratch.iter().map(|&id| {
+                                self.shapes
+                                    .get(id.index as usize)
+                                    .filter(|(saved, _)| *saved == id)
+                                    .map_or(0, |&(_, key)| key)
+                            }));
+                        }
+                    }
+                }
+                Ok(())
+            }
         }
-        Ok(())
-    }
+    };
 }
+dimension!(
+    World3d,
+    BodyDesc3d,
+    ShapeDesc3d,
+    geom3,
+    vec3,
+    array3,
+    |[x, y, z, w]: [f32; 4]| Quat::from_xyzw(x, y, z, w),
+    vec3,
+    |q: Quat| [q.x, q.y, q.z, q.w],
+    array3,
+    joint3,
+    step_with_scheduler,
+    Ray3d,
+    ray3,
+    Transform3,
+    QueryFilter3d,
+    Shape3d,
+    Box3d,
+    Capsule3d
+);
+dimension!(
+    World2d,
+    BodyDesc2d,
+    ShapeDesc2d,
+    geom2,
+    vec2,
+    array2,
+    |[cos, sin, _, _]: [f32; 4]| Rot2 { cos, sin },
+    |a: [f32; 3]| a[2],
+    |q: Rot2| [q.cos, q.sin, 0., 0.],
+    |w| [0., 0., w],
+    joint2,
+    step,
+    Ray2d,
+    ray2,
+    Transform2,
+    QueryFilter2d,
+    Shape2d,
+    Box2d,
+    Capsule2d
+);

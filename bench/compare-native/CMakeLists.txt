@@ -9,7 +9,9 @@ if(NOT CMAKE_CONFIGURATION_TYPES AND NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
 
-add_library(compare_native_protocol STATIC native.c ../compare/common/protocol.c)
+file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/../compare/common/sources.txt" sources)
+list(TRANSFORM sources PREPEND "../compare/common/")
+add_library(compare_native_protocol STATIC ${sources})
 target_include_directories(compare_native_protocol PUBLIC . ../compare/common)
 set_target_properties(compare_native_protocol PROPERTIES C_STANDARD 17 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
 if(NOT MSVC)
@@ -23,7 +25,6 @@ function(compare_engine target file library)
     set_target_properties(${target} PROPERTIES
         C_STANDARD 17 C_STANDARD_REQUIRED YES C_EXTENSIONS NO
         CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
-    target_compile_definitions(${target} PRIVATE BENCH_BUILD_CONFIG="$<CONFIG>")
 endfunction()
 
 if(EXISTS "${JOLT_DIR}/Build/CMakeLists.txt")

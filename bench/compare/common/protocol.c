@@ -1,116 +1,14 @@
 #ifndef _WIN32
 #define _POSIX_C_SOURCE 200809L
 #endif
-
-#include "protocol.h"
-
-#include <float.h>
-#include <math.h>
+#include "internal.h"
 #include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #else
 #include <time.h>
 #endif
-
-enum SceneIndex { PYRAMID_3D, STACKS_3D, SLEEP_3D, RAY_3D, PYRAMID_2D, SLEEP_2D, RAY_2D };
-
-static const BenchScene scenes[] = {
-    { "3D-Pyramid-5k", 3, 5001, 0, 0, 8 },
-    { "3D-Stacks-5k", 3, 5001, 0, 0, 8 },
-    { "3D-Sleeping-50k", 3, 50201, 50000, 0, 1 },
-    { "3D-Raycast-50k", 3, 50000, 0, 10000, 1 },
-    { "2D-Pyramid-500", 2, 529, 0, 0, 8 },
-    { "2D-Sleeping-10k", 2, 10201, 10000, 0, 1 },
-    { "2D-Raycast-10k", 2, 10000, 0, 10000, 1 },
-};
-
-const BenchScene *bench_scenes(size_t *count) {
-    *count = sizeof scenes / sizeof scenes[0];
-    return scenes;
-}
-
-static BenchBox box(float x, float y, float z, uint32_t flags) {
-    return (BenchBox){ { x, y, z }, { 0.5f, 0.5f, 0.5f }, flags };
-}
-
-void bench_boxes(const BenchScene *scene, BenchBox *boxes) {
-    size_t next = 0;
-    if (!scene->ray_count) {
-        boxes[next++] = (BenchBox){ { 0, -0.5f, 0 },
-            { scene->sleeping && scene->dimensions == 2 ? 2048.0f : 256.0f, 0.5f, 256.0f }, BENCH_FIXED };
-    }
-
-    switch (scene - scenes) {
-        case PYRAMID_3D:
-            /* Same order and centers as bench/src/arena.rs B1. */
-            for (int y = 0; y < 16; ++y)
-                for (int x = 0; x < 21 - y; ++x)
-                    for (int z = 0; z < 35 - 2 * y; ++z)
-                        boxes[next++] = box(((float)x - 10.0f + (float)y * 0.5f) * 1.05f,
-                                            (float)y + 0.5f,
-                                            ((float)z - 17.0f + (float)y) * 1.05f,
-                                            y == 15 ? BENCH_TOP : 0);
-            break;
-        case STACKS_3D:
-            for (int x = 0; x < 10; ++x)
-                for (int z = 0; z < 10; ++z)
-                    for (int y = 0; y < 50; ++y)
-                        boxes[next++] = box((float)x * 2.0f, (float)y + 0.5f, (float)z * 2.0f,
-                                            y == 49 ? BENCH_TOP : 0);
-            break;
-        case SLEEP_3D:
-        case SLEEP_2D:
-            for (uint32_t i = 0; i < scene->sleeping + 200; ++i) {
-                uint32_t stack = i / 10;
-                float x = scene->dimensions == 3 ? (float)(stack % 100) * 2.0f - 100.0f
-                                                : (float)stack * 2.0f - 1000.0f;
-                float z = scene->dimensions == 3 ? (float)(stack / 100) * 2.0f : 0.0f;
-                uint32_t flags = i < scene->sleeping ? BENCH_COLD : 0;
-                if (i % 10 == 9) flags |= BENCH_TOP;
-                boxes[next++] = box(x, (float)(i % 10) + 0.5f, z, flags);
-            }
-            break;
-        case PYRAMID_2D:
-            for (int y = 0; y < 32; ++y)
-                for (int x = 0; x < 32 - y; ++x)
-                    boxes[next++] = box(((float)x - (float)(31 - y) * 0.5f) * 1.05f,
-                                        (float)y + 0.5f, 0, y == 31 ? BENCH_TOP : 0);
-            break;
-        case RAY_3D:
-        case RAY_2D:
-            for (uint32_t i = 0; i < scene->box_count; ++i) {
-                if (scene->dimensions == 3)
-                    boxes[next++] = box((float)(i % 250) * 2.0f, (float)(i % 7) * 0.25f,
-                                        (float)(i / 250) * 2.0f, BENCH_FIXED);
-                else
-                    boxes[next++] = box((float)(i % 100) * 2.0f, (float)(i / 100) * 2.0f, 0, BENCH_FIXED);
-            }
-            break;
-    }
-    if (next != scene->box_count) abort();
-}
-
-static void make_rays(const BenchScene *scene, const BenchBox *boxes, BenchRay *rays) {
-    uint32_t rng = 0x82b92d03u;
-    for (uint32_t i = 0; i < scene->ray_count; ++i) {
-        rng = rng * 1664525u + 1013904223u;
-        const BenchBox *target = &boxes[(rng >> 8) % scene->box_count];
-        float height = 1.0f + (float)(rng & 7u) * 0.0625f;
-        int miss = i % 5 == 0;
-        float jitter = (float)((rng >> 3) & 7u) * 0.0625f - 0.25f;
-        rays[i] = (BenchRay){
-            { target->position[0] + (miss ? 0.875f : jitter),
-              target->position[1] + height, target->position[2] },
-            { 0, -1, 0 }, 2.0f, miss ? -1.0f : height - 0.5f,
-        };
-    }
-}
-
 static double now_ms(void) {
 #ifdef _WIN32
     LARGE_INTEGER now, frequency;
@@ -119,283 +17,256 @@ static double now_ms(void) {
     return (double)now.QuadPart * 1000.0 / (double)frequency.QuadPart;
 #else
     struct timespec now;
-    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) abort();
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
+        abort();
     return (double)now.tv_sec * 1000.0 + (double)now.tv_nsec / 1e6;
 #endif
 }
 
 typedef struct {
-    double center[3], half[3], axis[3][3], min[3], max[3];
-} OrientedBox;
-
-static double dot(const double a[3], const double b[3]) {
-    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    Quality quality;
+    double p50, p99, mean, mutation, ns;
+    unsigned samples;
+    const char *status;
+    char reason[REASON_SIZE];
+} Row;
+static int compare_time(const void *a, const void *b) {
+    double x = *(const double *)a, y = *(const double *)b;
+    return (x > y) - (x < y);
 }
-
-static double radius(const OrientedBox *box, const double axis[3]) {
-    return box->half[0] * fabs(dot(box->axis[0], axis))
-         + box->half[1] * fabs(dot(box->axis[1], axis))
-         + box->half[2] * fabs(dot(box->axis[2], axis));
+static void summarize(Row *r, double *times, unsigned n) {
+    qsort(times, n, sizeof(double), compare_time);
+    r->samples = n;
+    for (unsigned i = 0; i < n; i++)
+        r->mean += times[i] / n;
+    r->p50 = (times[n / 2] + times[(n - 1) / 2]) / 2;
+    r->p99 = times[(99 * n - 1) / 100];
 }
-
-static OrientedBox oriented_box(const BenchBox *box, const BenchState *state, uint32_t dimensions) {
-    OrientedBox ob;
-    const double x = state->rotation[0], y = state->rotation[1];
-    const double z = state->rotation[2], w = state->rotation[3];
-    if (dimensions == 2) {
-        const double inv = 1.0 / sqrt(x*x + y*y);
-        const double columns[3][3] = { { x*inv, y*inv, 0 }, { -y*inv, x*inv, 0 }, { 0, 0, 1 } };
-        memcpy(ob.axis, columns, sizeof columns);
+static int queries(const Scene *s, const Adapter *a, void *world, Row *r, unsigned batches) {
+    const QueryBatch *batch = &s->fixture.queries;
+    Hit *hits = calloc(BATCH, sizeof *hits);
+    Expected *expected = calloc(BATCH, sizeof *expected);
+    uint32_t *ids = calloc(BATCH * 16, sizeof *ids);
+    double times[31];
+    int ok = 0;
+    if (!hits || !expected || !ids)
+        goto done;
+    query_oracle(s, expected);
+    for (unsigned j = 0; j <= batches; j++) {
+        for (unsigned i = 0; i < BATCH; i++)
+            hits[i] = (Hit){.distance = NAN, .count = UINT32_MAX, .capacity = 16, .ids = ids + i * 16};
+        double start = now_ms();
+        if (!a->query(world, batch, hits))
+            goto done;
+        if (j)
+            times[j - 1] = now_ms() - start;
+        for (unsigned i = 0; i < BATCH; i++)
+            if (!check_hit(expected + i, hits + i, batch->kind, &r->quality.error_mm))
+                r->quality.mismatches++;
+    }
+    if (r->quality.mismatches)
+        r->quality.failure = "query hit parity, distance or exact ID set mismatch";
+    summarize(r, times, batches);
+    r->ns = r->p50 * 1e6 / BATCH;
+    ok = 1;
+done:
+    free(hits);
+    free(ids);
+    free(expected);
+    return ok;
+}
+static int simulate(Scene *s, const Adapter *a, void *world, Row *r, int quick, int soak) {
+    unsigned warm = soak ? 300 : quick ? 2 : 60;
+    unsigned n = soak ? 1800 : quick ? 12 : 120;
+    unsigned tail = soak ? 600 : quick ? 6 : 60;
+    if (s->work == Rain && !quick)
+        warm = 320;
+    if (s->work == Tumbler && !quick && !soak)
+        n = 720;
+    if (s->work == Wall) {
+        warm = 0;
+        n = tail = 1;
+    }
+    const Fixture *f = &s->fixture;
+    Oracle *o = oracle_create(s);
+    State *states = calloc(f->body_count, sizeof *states);
+    int ok = 0;
+    unsigned changes = 0;
+    double times[1800];
+    Quality *q = &r->quality;
+    if (s->work == Tumbler)
+        q->moving = 1;
+    if (!o || !states)
+        goto done;
+    for (unsigned t = 1; t <= warm + n; t++) {
+        int count = commands(s, t);
+        double start = now_ms();
+        for (int i = 0; i < count; i++)
+            if (!a->command(world, s->commands + i)) {
+                q->failure = "tick command rejected";
+                goto failed;
+            }
+        if (count && t > warm) {
+            r->mutation += (now_ms() - start) * 1000;
+            changes++;
+        }
+        if (!a->step(world, DT)) {
+            q->failure = "step rejected, quarantine or update error";
+            goto failed;
+        }
+        if (t > warm)
+            times[t - warm - 1] = now_ms() - start;
+        memset(states, 0, sizeof *states * f->body_count);
+        if (!a->read(world, states, f->body_count)) {
+            q->failure = "body readback or live count mismatch";
+            goto failed;
+        }
+        observe(o, s, states, q, t, t > warm + n - tail, t == warm + n);
+        if (s->work == Rain) {
+            if (!audit(s, a, world, q)) {
+                q->failure = "proxy enumeration failed";
+                goto failed;
+            }
+            if (q->stale)
+                q->failure = "stale or missing proxy";
+        }
+    }
+    summarize(r, times, n);
+    if (changes)
+        r->mutation /= changes;
+failed:
+    ok = 1;
+done:
+    free(states);
+    oracle_free(o);
+    return ok;
+}
+static void run(Row *r, const Scenario *scenario, const Adapter *a, unsigned threads, int quick, int soak) {
+    Scene s;
+    r->status = "failed_setup";
+    if (!generate(&s, scenario)) {
+        snprintf(r->reason, REASON_SIZE, "fixture construction failed");
+        dispose(&s);
+        return;
+    }
+    void *world = a->create(&s.fixture, threads, r->reason);
+    if (!world) {
+        if (!strncmp(r->reason, "missing:", 8))
+            r->status = "missing";
+        else if (!strncmp(r->reason, "partial:", 8))
+            r->status = "partial";
+        else if (!*r->reason)
+            snprintf(r->reason, REASON_SIZE, "world construction failed");
     } else {
-        const double scale = 2.0 / (x*x + y*y + z*z + w*w);
-        const double columns[3][3] = {
-            { 1 - scale*(y*y + z*z), scale*(x*y + z*w), scale*(x*z - y*w) },
-            { scale*(x*y - z*w), 1 - scale*(x*x + z*z), scale*(y*z + x*w) },
-            { scale*(x*z + y*w), scale*(y*z - x*w), 1 - scale*(x*x + y*y) },
-        };
-        memcpy(ob.axis, columns, sizeof columns);
+        unsigned batches = soak ? 31 : quick ? 3 : 9;
+        int ok = s.fixture.queries.count ? queries(&s, a, world, r, batches)
+                                         : simulate(&s, a, world, r, quick, soak);
+        if (!ok)
+            snprintf(r->reason, REASON_SIZE, "measurement allocation or query execution failed");
+        else if (r->quality.failure) {
+            r->status = "failed_quality";
+            snprintf(r->reason, REASON_SIZE, "%s", r->quality.failure);
+        } else
+            r->status = "passed";
+        a->destroy(world);
     }
-    for (int i = 0; i < 3; ++i) {
-        ob.center[i] = state->position[i];
-        ob.half[i] = box->half[i];
-    }
-    for (int i = 0; i < 3; ++i) {
-        double extent = 0;
-        for (int j = 0; j < 3; ++j) extent += ob.half[j] * fabs(ob.axis[j][i]);
-        ob.min[i] = ob.center[i] - extent;
-        ob.max[i] = ob.center[i] + extent;
-    }
-    return ob;
+    dispose(&s);
 }
-
-static double overlap(const OrientedBox *a, const OrientedBox *b, const double delta[3], const double axis[3]) {
-    return radius(a, axis) + radius(b, axis) - fabs(dot(delta, axis));
-}
-
-static double penetration(const OrientedBox *a, const OrientedBox *b, uint32_t dimensions) {
-    const double delta[3] = { b->center[0] - a->center[0], b->center[1] - a->center[1],
-                              b->center[2] - a->center[2] };
-    double depth = DBL_MAX;
-    for (uint32_t i = 0; i < dimensions; ++i) {
-        depth = fmin(depth, overlap(a, b, delta, a->axis[i]));
-        depth = fmin(depth, overlap(a, b, delta, b->axis[i]));
-        if (depth <= 0) return 0;
+static void quoted(const char *p) {
+    putchar('"');
+    for (; *p; p++) {
+        if (*p == '"' || *p == '\\')
+            putchar('\\');
+        putchar((unsigned char)*p < 32 ? ' ' : *p);
     }
-    if (dimensions == 3) {
-        for (int i = 0; i < 3; ++i) {
-            for (int j = 0; j < 3; ++j) {
-                const double *u = a->axis[i], *v = b->axis[j];
-                double axis[3] = { u[1]*v[2] - u[2]*v[1], u[2]*v[0] - u[0]*v[2], u[0]*v[1] - u[1]*v[0] };
-                double length_sq = dot(axis, axis);
-                if (length_sq <= 1e-16) continue;
-                depth = fmin(depth, overlap(a, b, delta, axis) / sqrt(length_sq));
-                if (depth <= 0) return 0;
+    putchar('"');
+}
+static void output(const Row *r, const Scenario *s, const Adapter *a, unsigned threads, const char *profile,
+                   int json) {
+    const Quality *q = &r->quality;
+    if (!json) {
+        printf("| %s | %s | %u | %s | %.4f | %.4f | %.2f | %s |\n", a->name, s->name, threads, r->status,
+               r->p50, r->p99, r->ns, r->reason);
+        return;
+    }
+    printf("{\"version\":1,\"workload\":\"%s\",", s->work >= Rays ? "query" : "simulation");
+    printf("\"engine\":\"%s\",\"dimension\":%u,\"scenario\":\"%s\",\"threads\":%u,\"preset\":\"default\","
+           "\"profile\":\"%s\",\"status\":\"%s\",\"samples\":%u,",
+           a->name, s->dimension, s->name, threads, profile, r->status, r->samples);
+    printf("\"p50_ms\":%.9g,\"p99_ms\":%.9g,\"mean_ms\":%.9g,\"mutation_us\":%.9g,\"ns_per_query\":%.9g,",
+           r->p50, r->p99, r->mean, r->mutation, r->ns);
+    printf(
+        "\"quality\":{\"peak_pen_mm\":%.9g,\"tail_pen_mm\":%.9g,\"drift_m\":%.9g,\"top_drop_m\":%.9g,"
+        "\"awake\":%u,\"anchor_rms_mm\":%.9g,\"max_anchor_mm\":%.9g,\"escapes\":%u,\"moving_fraction\":%.9g,",
+        q->peak_mm, q->tail_mm, q->drift, q->drop, q->awake, q->rms_mm, q->anchor_mm, q->escapes, q->moving);
+    printf("\"tunnels\":%u,\"impacts\":%u,\"normal_speed\":%.9g,\"stale_proxies\":%u,\"mismatches\":%u,\"max_"
+           "error_mm\":%.9g},\"gate_reason\":",
+           q->tunnels, q->impacts, q->speed, q->stale, q->mismatches, q->error_mm);
+    quoted(r->reason);
+    putchar('}');
+}
+static int eq(const char *a, const char *b) {
+    return strcmp(a, b) == 0;
+}
+int benchmark_main(int argc, const char *const *argv, const Adapter *engines, size_t count) {
+    const char *name = NULL, *engine = "all", *suite = "core";
+    int soak = 0, json = 0, quick = 0, first = 1;
+    for (int i = 1; i < argc; i++) {
+        if (eq(argv[i], "--json"))
+            json = 1;
+        else if (eq(argv[i], "--soak"))
+            soak = 1;
+        else if (eq(argv[i], "--quick"))
+            quick = 1;
+        else if (eq(argv[i], "--scenario") && i + 1 < argc)
+            name = argv[++i];
+        else if (eq(argv[i], "--engine") && i + 1 < argc)
+            engine = argv[++i];
+        else if (eq(argv[i], "--suite") && i + 1 < argc)
+            suite = argv[++i];
+        else {
+            fprintf(stderr,
+                    "Usage: %s [--suite core|quick|queries|sim] [--scenario NAME] [--engine NAME] [--quick | "
+                    "--soak] [--json]\n",
+                    argv[0]);
+            return !eq(argv[i], "--help");
+        }
+    }
+    quick |= eq(suite, "quick");
+    if ((quick && soak) ||
+        (!eq(suite, "quick") && !eq(suite, "core") && !eq(suite, "queries") && !eq(suite, "sim"))) {
+        fprintf(stderr, "Invalid profile or suite\n");
+        return 1;
+    }
+    if (json)
+        puts("[");
+    else
+        puts("| Engine | Scenario | Threads | Status | p50 ms | p99 ms | ns/query | Reason "
+             "|\n|---|---|---:|---|---:|---:|---:|---|");
+    for (size_t i = 0; i < scenario_count; i++) {
+        const Scenario *s = scenarios + i;
+        if ((name && !eq(name, s->name)) || (eq(suite, "queries") && s->work < Rays) ||
+            (eq(suite, "sim") && s->work >= Rays))
+            continue;
+        for (size_t j = 0; j < count; j++) {
+            const Adapter *a = engines + j;
+            if (s->dimension != a->dimension || (!eq(engine, "all") && !eq(engine, a->name) &&
+                                                 !(eq(engine, "rapier") && !strncmp(a->name, "rapier", 6))))
+                continue;
+            for (unsigned threads = 1; threads <= s->threads; threads *= 8) {
+                Row r = {0};
+                run(&r, s, a, threads, quick, soak);
+                if (json && !first)
+                    puts(",");
+                first = 0;
+                output(&r, s, a, threads, quick ? "quick" : soak ? "soak" : "core", json);
+                fflush(stdout);
             }
         }
     }
-    return depth;
-}
-
-static int compare_x(const void *left, const void *right) {
-    double a = ((const OrientedBox *)left)->min[0], b = ((const OrientedBox *)right)->min[0];
-    return (a > b) - (a < b);
-}
-
-static double max_penetration(OrientedBox *ob, size_t count, uint32_t dimensions) {
-    qsort(ob, count, sizeof *ob, compare_x);
-    double peak = 0;
-    for (size_t i = 0; i < count; ++i) {
-        const OrientedBox *a = &ob[i];
-        for (size_t j = i + 1; j < count && ob[j].min[0] < a->max[0]; ++j) {
-            const OrientedBox *b = &ob[j];
-            if (a->min[1] >= b->max[1] || b->min[1] >= a->max[1]
-                || a->min[2] >= b->max[2] || b->min[2] >= a->max[2]) continue;
-            peak = fmax(peak, penetration(a, b, dimensions));
-        }
-    }
-    return peak;
-}
-
-static int state_finite(const BenchState *state, uint32_t dimensions) {
-    if (!state->alive_finite) return 0;
-    for (uint32_t i = 0; i < 3; ++i)
-        if (!isfinite(state->position[i])) return 0;
-    double norm = 0;
-    for (uint32_t i = 0; i < (dimensions == 2 ? 2u : 4u); ++i) {
-        if (!isfinite(state->rotation[i])) return 0;
-        norm += (double)state->rotation[i] * state->rotation[i];
-    }
-    return norm > 0;
-}
-
-/* Sample committed poses identically for all engines, outside the step timer. */
-static void observe(const BenchScene *scene, const BenchBox *boxes, const BenchState *states,
-                    const BenchState *tail_origin, OrientedBox *ob, BenchResult *r) {
-    uint32_t finite = 0, awake = 0, wrong_sleep_state = 0;
-    size_t used = 0;
-    float top_y = FLT_MAX;
-    for (uint32_t i = 0; i < scene->box_count; ++i) {
-        const BenchBox *box = &boxes[i];
-        const BenchState *state = &states[i];
-        if (!state_finite(state, scene->dimensions)) continue;
-        ob[used++] = oriented_box(box, state, scene->dimensions);
-        if (box->flags & BENCH_FIXED) continue;
-        ++finite;
-        awake += state->awake != 0;
-        wrong_sleep_state += (state->awake != 0) == ((box->flags & BENCH_COLD) != 0);
-        if (!(box->flags & BENCH_TOP)) continue;
-        top_y = fminf(top_y, state->position[1]);
-        r->max_top_drop_m = fmaxf(r->max_top_drop_m, box->position[1] - state->position[1]);
-        if (tail_origin && state_finite(&tail_origin[i], scene->dimensions)) {
-            float dx = state->position[0] - tail_origin[i].position[0];
-            float dy = state->position[1] - tail_origin[i].position[1];
-            float dz = state->position[2] - tail_origin[i].position[2];
-            r->tail_drift_m = fmaxf(r->tail_drift_m, hypotf(dx, dz) + fabsf(dy));
-        }
-    }
-    r->top_y = top_y;
-    if (finite < r->alive_finite) r->alive_finite = finite;
-    if (awake < r->min_awake) r->min_awake = awake;
-    if (awake > r->max_awake) r->max_awake = awake;
-    if (used != scene->box_count || wrong_sleep_state) r->passed = 0;
-    if (tail_origin)
-        r->max_penetration_mm = fmaxf(r->max_penetration_mm, (float)(max_penetration(ob, used, scene->dimensions) * 1000));
-}
-
-static int compare_time(const void *left, const void *right) {
-    double a = *(const double *)left, b = *(const double *)right;
-    return (a > b) - (a < b);
-}
-
-static int measure_rays(const BenchScene *scene, const BenchBox *boxes, void *world,
-                        BenchOperations ops, BenchResult *r) {
-    size_t count = scene->ray_count;
-    BenchRay *rays = malloc(count * sizeof *rays);
-    float *distances = malloc(count * sizeof *distances);
-    int measured = 0;
-    if (!rays || !distances) goto done;
-    make_rays(scene, boxes, rays);
-    for (size_t i = 0; i < count; ++i) distances[i] = NAN;
-    if (!ops.cast(world, rays, distances, count)) goto done;
-    for (size_t i = 0; i < count; ++i) distances[i] = NAN;
-    double start = now_ms();
-    if (!ops.cast(world, rays, distances, count)) goto done;
-    r->total_ms = now_ms() - start;
-    r->ns_per_ray = r->total_ms * 1e6 / (double)count;
-    for (size_t i = 0; i < count; ++i) {
-        float actual = distances[i], expected = rays[i].expected_distance;
-        r->hit_count += isfinite(actual) && actual >= 0;
-        r->ray_mismatches += !isfinite(actual) || (actual < 0) != (expected < 0)
-            || fabsf(actual - expected) > 1e-3f;
-    }
-    r->passed = r->ray_mismatches == 0;
-    measured = 1;
-done:
-    free(distances);
-    free(rays);
-    return measured;
-}
-
-int bench_measure(const BenchScene *scene, const BenchBox *boxes, int soak, void *world,
-                  BenchOperations ops, BenchResult *r) {
-    *r = (BenchResult){ 0 };
-    if (scene->ray_count) return measure_rays(scene, boxes, world, ops, r);
-
-    const size_t warmup = soak ? 300 : 120, ticks = soak ? 1800 : 300;
-    const size_t end = warmup + ticks, tail_start = end - (soak ? 600 : 120);
-    const size_t count = scene->box_count;
-    int measured = 0;
-    double *times = malloc(ticks * sizeof *times);
-    BenchState *state = malloc(count * sizeof *state);
-    BenchState *tail = malloc(count * sizeof *tail);
-    OrientedBox *ob = malloc(count * sizeof *ob);
-    if (!times || !state || !tail || !ob) goto done;
-
-    r->alive_finite = scene->box_count - 1;
-    r->min_awake = r->alive_finite;
-    r->passed = 1;
-    for (size_t tick = 1; tick <= end; ++tick) {
-        double start = tick > warmup ? now_ms() : 0;
-        if (!ops.step(world, 1.0f / 60.0f)) goto done;
-        if (tick > warmup) {
-            double ms = now_ms() - start;
-            times[tick - warmup - 1] = ms;
-            r->mean_ms += ms;
-        }
-        if (tick >= warmup && (tick - warmup) % 30 == 0) {
-            ops.read(world, state, count);
-            if (tick == tail_start) memcpy(tail, state, count * sizeof *tail);
-            observe(scene, boxes, state, tick >= tail_start ? tail : NULL, ob, r);
-        }
-    }
-    qsort(times, ticks, sizeof *times, compare_time);
-    r->p50_ms = times[(ticks * 50 + 99) / 100 - 1];
-    r->p99_ms = times[(ticks * 99 + 99) / 100 - 1];
-    r->mean_ms /= (double)ticks;
-    r->passed &= r->max_penetration_mm <= 10 && r->tail_drift_m <= 0.1f && r->max_top_drop_m <= 0.5f;
-    measured = 1;
-done:
-    free(ob);
-    free(tail);
-    free(state);
-    free(times);
-    return measured;
-}
-
-static const char *json_bool(int value) { return value ? "true" : "false"; }
-
-void bench_output_begin(int json, int soak) {
-    if (json) {
-        printf("{\"dt_hz\":60,\"warmup_ticks\":%d,\"measured_ticks\":%d,\"rows\":[\n",
-               soak ? 300 : 120, soak ? 1800 : 300);
-    } else {
-        printf("60 Hz, %d warmup steps, %d timed steps. Raycasts use one untimed and one timed batch.\n\n",
-               soak ? 300 : 120, soak ? 1800 : 300);
-        puts("| Scenario | Engine | Threads | p50 ms | p99 ms | Mean ms | Top Y m | Tail drift m | Max penetration mm | Alive finite | Awake range | Ray total ms | ns/ray | Hits | Gate |");
-        puts("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |");
-    }
-    fflush(stdout);
-}
-
-void bench_output_row(int json, int first, const BenchScene *s, const char *engine,
-                      uint32_t threads, const BenchResult *r) {
-    uint32_t dynamic = s->box_count - 1;
-    if (json) {
-        printf("%s{\"scenario\":\"%s\",\"engine\":\"%s\",\"threads\":%u,\"passed\":%s",
-               first ? "" : ",\n", s->name, engine, threads, json_bool(r->passed));
-        if (s->ray_count) {
-            printf(",\"box_count\":%u,\"ray_count\":%u,\"total_ms\":%.6f,\"ns_per_ray\":%.3f,"
-                   "\"hit_count\":%u,\"ray_mismatches\":%u",
-                   s->box_count, s->ray_count, r->total_ms, r->ns_per_ray, r->hit_count, r->ray_mismatches);
-        } else {
-            printf(",\"dynamic_count\":%u,\"p50_ms\":%.6f,\"p99_ms\":%.6f,\"mean_ms\":%.6f,"
-                   "\"max_penetration_mm\":%.6f,\"alive_finite\":%u,\"finite\":%s,"
-                   "\"min_awake\":%u,\"max_awake\":%u,\"expected_awake\":%u",
-                   dynamic, r->p50_ms, r->p99_ms, r->mean_ms, r->max_penetration_mm, r->alive_finite,
-                   json_bool(r->alive_finite == dynamic), r->min_awake, r->max_awake, dynamic - s->sleeping);
-            if (r->top_y != FLT_MAX)
-                printf(",\"top_y\":%.6f,\"tail_drift_m\":%.6f,\"max_top_drop_m\":%.6f",
-                       r->top_y, r->tail_drift_m, r->max_top_drop_m);
-        }
-        printf("}");
-    } else {
-        printf("| %s | %s | %u | ", s->name, engine, threads);
-        if (s->ray_count) {
-            printf("- | - | - | - | - | - | - | - | %.4f | %.2f | %u/%u | ",
-                   r->total_ms, r->ns_per_ray, r->hit_count, s->ray_count);
-        } else {
-            printf("%.4f | %.4f | %.4f | ", r->p50_ms, r->p99_ms, r->mean_ms);
-            if (r->top_y == FLT_MAX) printf("- | - | ");
-            else printf("%.4f | %.4f | ", r->top_y, r->tail_drift_m);
-            printf("%.4f | %u/%u | %u-%u | - | - | - | ", r->max_penetration_mm, r->alive_finite,
-                   dynamic, r->min_awake, r->max_awake);
-        }
-        puts(r->passed ? "Pass |" : "Fail |");
-    }
-    fflush(stdout);
-}
-
-void bench_output_end(int json) {
-    if (json) puts("\n]}");
-    fflush(stdout);
+    if (json)
+        puts("\n]");
+    if (first)
+        fprintf(stderr, "No matching engine and scenario\n");
+    return first;
 }

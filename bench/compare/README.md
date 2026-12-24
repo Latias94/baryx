@@ -1,91 +1,194 @@
-# Baryx and Verim Comparisons
+# Benchmark v1
 
-This standalone Cargo workspace has its own lockfile. It shares a small C17 physics protocol
-with the optional CMake harness in [compare-native](../compare-native/CMakeLists.txt); neither
-suite changes the dependencies of Baryx or the main benchmark workspace.
+This isolated workspace compares seven engine columns using six adapters. The C17 driver owns
+all 26 Tier-1 workloads, commands, timing, independent double-precision checks and output.
+Rust and CMake compile the same [source list](common/sources.txt). The Rust lockfile is local to
+this workspace. No root workspace features or dependencies are changed.
 
-## Run
+| Dimension | Engines |
+|---|---|
+| 3D | Baryx, Rapier3D 0.36.1, PhysX 5.1.3, Jolt 5.7.0, Box3D 0.2.0 |
+| 2D | Baryx, Rapier2D 0.36.1, Box2D 3.3.0 |
 
-Use the repository's Rust toolchain, a C compiler, and an external `CARGO_TARGET_DIR`. From the
-repository root:
+The workloads adapt ideas from Box3D and Box2D v3 joint grids, tumblers, mesh drops and rain,
+Jolt PerformanceTest mesh and high-speed scenes, Rapier stress tests and PEEL query and
+mass-ratio tests. Results describe these fixtures and settings only.
+
+## Build and run
+
+Start at the repository root with the pinned Rust toolchain, a C17 compiler, a C++17 compiler
+and CMake 3.22+. Set `CARGO_TARGET_DIR`, `NATIVE_BUILD` and `RESULTS` to separate external
+directories. Set `REF_ROOT` to the parent of the three read-only source trees if they are outside
+`repo-ref/`. Use one Cargo invocation at a time per target directory.
 
 ```powershell
-cargo run --locked --release --manifest-path bench/compare/Cargo.toml --bin verim-bench
-cargo run --locked --release --manifest-path bench/compare/Cargo.toml --bin physics-compare -- --engine all
-cargo run --locked --release --manifest-path bench/compare/Cargo.toml --features physx --bin physics-compare -- --engine physx
+$manifest = 'bench/compare/Cargo.toml'
+cargo build --release --locked --manifest-path $manifest --bins --features physx
+cmake -S bench/compare-native -B $env:NATIVE_BUILD `
+  "-DJOLT_DIR=$env:REF_ROOT/joltphysics" "-DBOX3D_DIR=$env:REF_ROOT/box3d" "-DBOX2D_DIR=$env:REF_ROOT/box2d"
+cmake --build $env:NATIVE_BUILD --config Release --target jolt_bench box3d_bench box2d_bench --parallel
+$rust = "$env:CARGO_TARGET_DIR/release"
+$native = "$env:NATIVE_BUILD/Release"
+New-Item -ItemType Directory -Force $env:RESULTS | Out-Null
+& "$rust/physics-compare" --engine baryx --scenario 3D-JointGrid-10k --quick --json
+& "$native/jolt_bench" --scenario 3D-RayMesh-128k --quick --json
 ```
 
-Add `--offline` to Cargo when the dependencies are cached. Run one Release benchmark process at
-a time, without builds or other benchmarks in the background. Physics accepts `--scenario NAME`,
-`--json`, and `--soak`; `--engine` selects `all`, `baryx`, `rapier`, or, when built in, `physx`.
-Exit status `0` means all measured rows passed, `2` means at least one quality gate failed, and
-`1` means a usage, setup, or measurement error. Keep failed rows for diagnosis, not rankings.
+For single-configuration generators use the native build directory directly. CMake skips targets
+whose source trees are absent. PhysX is optional. Without `--features physx` the Rust runner
+reports `missing` for PhysX. Default Cargo features enable Rapier parallelism and SIMD8. Disabling
+parallelism emits a missing 8T row. Baryx uses the inline scheduler or a resident pool. Rapier
+steps in a dedicated Rayon pool. Jolt counts the calling thread in its job budget. Box2D and
+Box3D verify the SDK worker count and use four substeps. PhysX uses its default solver with an
+inline dispatcher for 1T or eight dispatcher workers for 8T. The default preset uses each
+engine's normal joint settings with no extra grid solver budget.
 
-PhysX is off by default. The optional `physx` feature builds the bundled PhysX 5.1.3 SDK from
-`physx-sys 0.11.5`, so a supported C++ toolchain is required. Both the Release check and the
-full Release build/run were verified with `physx 0.19.0` on Visual Studio 18 (MSVC 19.51).
-Rapier 0.36.1 exposes `simd8` rather than `simd-stable`. The workspace defaults to `simd8`
-and `parallel` for both dimensions. Pass `--no-default-features` for Rapier's default SIMD and
-1T only, or re-enable either feature separately. Baryx still runs its full worker matrix.
+All physics executables accept `--suite core|quick|queries|sim`, `--scenario NAME`, `--quick`,
+`--soak` and `--json`. The Rust runner accepts `--engine all|baryx|rapier|physx`. A native
+executable selects its own engine. Scenario names are case sensitive. With no flags the runner
+prints the core suite in Markdown. A completed invocation returns zero even when a gate rejects
+a row. Inspect every status. Invalid options and empty selections return a nonzero exit code.
 
-## Physics Protocol
+## Timing contract
 
-| Scenario | Fixture | Threads |
-| --- | --- | --- |
-| 3D-Pyramid-5k | B1: 16 layers, `(21-i) × (35-2i)` boxes per layer | 1, 8 |
-| 3D-Stacks-5k | B2: `10 × 10` 50-high stacks | 1, 8 |
-| 3D-Sleeping-50k | B3: 50,000 cold and 200 active boxes in ten-high stacks | 1 |
-| 3D-Raycast-50k | 10,000 closest-hit rays against 50,000 static boxes | 1 |
-| 2D-Pyramid-500 | 32 layers and 528 boxes | 1, 8 |
-| 2D-Sleeping-10k | 10,000 cold and 200 active boxes in ten-high stacks | 1 |
-| 2D-Raycast-10k | 10,000 closest-hit rays against 10,000 static boxes | 1 |
+All adapters receive the [same descriptors](common/protocol.h) in metres, kilograms and seconds.
+Simulation uses f32 at 60 Hz, gravity along negative Y at 9.81 m/s², friction 0.6, zero restitution
+and zero damping. CCD uses zero gravity. Sleep and bullet flags are scenario-specific. Shape
+vertices and triangle indices are borrowed during setup. A compound uses one body with multiple
+local shapes. C issues commands against stable slots and assigns each new generation a unique ID.
 
-- All engines get the same fixture order and positions, unit boxes of mass 1, gravity of
-  `-9.81 m/s²` on Y, friction 0.6, zero restitution, zero damping, and `dt = 1/60 s`.
-  Sleep is disabled for active bodies. Baryx settles cold bodies during warmup; engines with
-  a sleep-at-creation API seed them asleep. The gate checks the intended cold/active partition.
-- Time one step at a time after 120 warmup ticks for 300 samples (300 and 1,800 with `--soak`).
-  P50 and P99 use nearest rank. Setup, pose sampling, and quality checks are not timed.
-  Thread counts are simulation budgets: Baryx, Jolt, and Box use caller + helpers when parallel;
-  Rapier runs the entire measurement on a fixed-size Rayon pool (no per-tick cross-thread
-  submission from the harness), and PhysX uses its CPU dispatcher.
-- Internal solver work is not equivalent to a fixed iteration count across engines. Baryx uses
-  its default solver (four substeps), Box2D/Box3D use four substeps, Jolt uses its default solver
-  with one collision step, Rapier uses its default integration parameters, and PhysX uses TGS
-  with 4 position and 1 velocity iterations. Read throughput together with measured quality.
-- Starting at the end of warmup, sample every 30 ticks including the final tick. A shared SAT
-  check estimates the maximum overlap of the nominal oriented boxes (including the floor) in
-  the last 120 ticks (600 with `--soak`). Pass requires overlap ≤ 10 mm, drift ≤ 0.1 m from the
-  tail-start pose (horizontal distance plus absolute vertical motion), no top box dropping more
-  than 0.5 m from its initial Y, all poses/velocities finite, and the expected sleep state.
-  `top_y` is the lowest final center Y of the designated top boxes; `alive_finite` is the minimum
-  count of live, finite dynamic bodies at the observation points. These are sampled stability
-  checks, not continuous bounds or the main benchmark's B1–B3 acceptance gates.
-- Raycasts warm up with one identical untimed batch, time the next 10,000 closest-hit queries,
-  and require all 8,000 hits and 2,000 misses to match the fixture oracle within 1 mm.
+| Profile | Warm-up ticks | Timed ticks | Tail ticks | Timed query batches |
+|---|---:|---:|---:|---:|
+| Core, sim or queries | 60 | 120 | 60 | 9 |
+| Quick | 2 | 12 | 6 | 3 |
+| Soak | 300 | 1,800 | 600 | 31 |
 
-## Native Sources
+Quick keeps the full population, geometry and thread matrix. Use it for smoke checks only.
+It may end before terrain impact or a full rotation. `--suite quick` selects the whole short
+matrix. `--quick` also works with a single scenario or suite filter. Soak and quick are mutually
+exclusive. Core Tumbler measures 720 ticks for a full turn. Core and soak RainChurn warm up for
+320 ticks to replace every slot. CCD measures one simultaneous 10,000-projectile step in every
+profile. Its p50 and p99 describe that single sample.
 
-Use CMake 3.22+ and C17/C++17 toolchains (individual upstream projects may require newer CMake).
-Set the native build directory outside the checkout and all upstream sources. See the
-[benchmark overview](../README.md#cross-engine-comparisons) for the commands. CMake looks in
-`repo-ref/{joltphysics,box3d,box2d}` at the repository root. Set `JOLT_DIR`, `BOX3D_DIR`, and
-`BOX2D_DIR` with `-D` to locate separate read-only checkouts; absent sources are skipped.
+The timer covers target submission, destruction, insertion, attachment and a completed step.
+`mutation_us` is the mean command cost on timed command frames. Setup, cooking, readback and
+Oracle work are outside the timer. Each query run validates one untimed warm-up batch and every
+timed batch. `ns_per_query` is median batch duration divided by 10,000. Run Release binaries
+serially under comparable conditions and keep different builds in separate reports.
 
-Tested source revisions are Jolt 5.7.0 (`84ee17ce`), Box3D 0.2.0 (`804557e`), and Box2D 3.3.0
-(`1b7aa84`). The Box adapters use revisions with built-in task schedulers. Jolt defaults to
-`CROSS_PLATFORM_DETERMINISTIC=ON`; configure with `-DCROSS_PLATFORM_DETERMINISTIC=OFF` for a
-separate run. The native output includes the engine version and build configuration.
+## Simulation matrix
 
-## Math Protocol
+The [fixture generator](common/fixtures.c) and [simulation Oracle](common/oracle.c) are independent
+of adapter implementations. Every tick checks identity, finite pose and velocities, rotation norm
+and static position. Stack tests use oriented-box SAT, including cross-product axes in 3D. Drift
+is the maximum Euclidean displacement from the initial centres in the tail. Joint tests transform
+both local anchors to world space, then take the worst per-frame RMS and maximum over the tail.
 
-The math workloads take `f32` inputs. Each row has 3 warmup and 11 measured rounds of 32
-batches. Input conversions and output allocation are outside timing; `black_box` protects each
-batch and its outputs. One operation is one item through the named kernel. Vector, quaternion,
-and transcendental batches have 16,384 items; matrix batches have 8,192.
+| Scenario | Threads | Fixture and gate |
+|---|---|---|
+| 3D-Pyramid-5k | 1, 8 | 16 layers, 5,000 unit boxes. Tail penetration ≤10 mm and drift ≤0.1 m |
+| 3D-Stacks-5k | 1, 8 | 10×10 stacks, 50 high. Same penetration and drift limits |
+| 3D-Sleeping-50k | 1 | 50,000 asleep and exactly 200 awake. Check each ID and stack stability |
+| 3D-JointGrid-10k | 1, 8 | 100×100 spheres, fixed top row, 19,701 spherical joints. RMS ≤10 mm, maximum ≤50 mm |
+| 3D-ManyIslands-4k | 1, 8 | 256 independent 4×4 islands, 4,096 dynamics, 256 supports, 6,400 joints. Grid limits |
+| 3D-OneIsland-4k | 1, 8 | Same nodes and joint count. Replace 255 non-bridge edges to connect one island. Grid limits |
+| 3D-Tumbler-2k | 1, 8 | 2,000 boxes, spheres and capsules in six kinematic walls. Zero escapes, wall depth ≤25 mm, ≥80% moving |
+| 3D-MixedMesh-2k | 1, 8 | 512 each of boxes, spheres, capsules and convex octahedra on 32,768 triangles. Zero fall-through, tail depth ≤20 mm |
+| 3D-MeshDrop-4k | 1, 8 | 4,096 slender boxes collide only with terrain. Zero fall-through, tail depth ≤10 mm, no sustained unsupported rest |
+| 3D-HeavyOnLight-100 | 1, 8 | 256 stacks, 100 kg over 1 kg. Tail depth ≤10 mm, peak ≤25 mm, drop ≤50 mm |
+| 3D-RainChurn-2k | 1, 8 | 2,048 dynamic slots. Replace oldest 64 every 10 ticks. Exact live IDs and zero stale proxies |
+| 3D-CCD-Wall | 1 | 10,000 spheres at 120 or 240 m/s against a 20 mm wall. All impacts required, zero tunnels, normal speed ≤0.1 m/s |
+| 2D-Pyramid-500 | 1, 8 | 32 layers, 528 unit boxes. Tail penetration ≤10 mm and drift ≤0.1 m |
+| 2D-Sleeping-10k | 1 | 10,000 asleep and exactly 200 awake. Check each ID and stack stability |
+| 2D-JointGrid-10k | 1, 8 | 100×100 circles, fixed top row, 19,701 revolute joints. RMS ≤10 mm, maximum ≤50 mm |
+| 2D-Tumbler-1k | 1, 8 | 1,024 boxes, circles and capsules in four walls. Same containment and motion limits |
+| 2D-HeavyOnLight-100 | 1, 8 | 256 stacks with the same mass ratio, depth and drop limits |
+| 2D-RainChurn-1k | 1, 8 | 1,024 slots. Replace oldest 32 every 10 ticks. Exact live IDs and zero stale proxies |
+| 2D-CCD-Wall | 1 | 10,000 circles. Same wall, speeds, impact and tunnel checks |
 
-The transcendental rows compare Verim scalar, host-supported SIMD backends, and Rust's platform
-math. Only `sin_cos` and `atan2` use Verim's vector math kernels here. `exp_simd` and `ln_simd` work
-per lane, and `powf` has no wide kernel; all three are labeled as scalar-lane measurements.
-Quaternion compression measures pack and unpack separately in M quats/s. The final parity
-line compares Verim's `Scalar4` and `Auto` digests on this host, not across unrelated libraries.
+Baryx has no forced-sleep setter. Its adapter allows up to 180 untimed settling steps, then
+reports `partial` if the requested count is unavailable. All engines must preserve the exact
+sleep partition. RainChurn enumerates the arena with a native overlap query each frame and checks
+the entire generation set. CCD requires the centre to reach the impact region, checks the final
+side of the wall and rejects energy growth. Tumbler checks the actual container pose against a
+30°/s target, projects each shape's support radius on the wall axes and requires travel in both
+world and container frames. The motion threshold is 0.5 m per rotation, scaled down for a
+measurement window shorter than one second.
+
+Simulation terrain uses 128×128 unit cells with alternating diagonals and quantized ridges
+extruded along Z. The Oracle computes vertical penetration on each intersected slope strip by
+clipping projected box or hull edges and evaluating circular support for spheres and capsules.
+A MeshDrop body resting more than 30 mm above support for 60 tail ticks fails.
+
+## Spatial queries
+
+Each row is 1T with 10,000 deterministic queries per batch. The [query Oracle](common/queries.c)
+uses double precision and fixture geometry only. Downward casts select the nearest surface across
+candidate layers. Misses, unexpected hits, non-finite distances, duplicate IDs and overflow fail.
+
+| Scenario | Targets | Acceptance |
+|---|---|---|
+| 3D-Raycast-50k | 50,000 boxes | 100% hit parity, ≤1 mm absolute distance error |
+| 3D-RayMesh-128k | 256×256 cells, 131,072 triangles | Indexed triangle barycentrics, 100% parity, ≤1 mm |
+| 3D-CapsuleSweep-50k | 50,000 boxes | Vertical segment plus radius against boxes, 100% parity, ≤10 mm |
+| 3D-BoxOverlap-50k | 50,000 boxes and spheres | Exact fixture ID set, including corner rejections |
+| 2D-Raycast-10k | 10,000 boxes | 100% hit parity, ≤1 mm |
+| 2D-CapsuleSweep-10k | 10,000 boxes | 100% hit parity, ≤10 mm |
+| 2D-BoxOverlap-10k | 10,000 boxes and circles | Exact fixture ID set |
+
+## Seven-engine report
+
+`--json` writes an array of rows with engine, dimension, scenario, threads, preset, profile,
+workload, status, sample count, p50/p99/mean milliseconds, mutation microseconds, nanoseconds
+per query, numeric quality metrics and a gate reason. Unused numeric fields are zero. A missing
+measurement has zero samples. Only `passed` qualifies. `failed_quality` records physical or query
+failures, `failed_setup` records construction or execution errors, `partial` indicates an unmet
+capability contract and `missing` indicates unavailable support.
+
+```powershell
+& "$rust/physics-compare" --engine all --suite queries --json > "$env:RESULTS/rust.json"
+& "$native/jolt_bench" --suite queries --json > "$env:RESULTS/jolt.json"
+& "$native/box3d_bench" --suite queries --json > "$env:RESULTS/box3d.json"
+& "$native/box2d_bench" --suite queries --json > "$env:RESULTS/box2d.json"
+python bench/compare/tools/report.py "$env:RESULTS/rust.json" "$env:RESULTS/jolt.json" `
+  "$env:RESULTS/box3d.json" "$env:RESULTS/box2d.json" -o "$env:RESULTS/queries.md"
+```
+
+[report.py](tools/report.py) uses Python 3.9+ and the standard library. Omit `-o` for stdout.
+It separates profiles, presets, workloads and thread counts, takes medians over repeated runs
+and excludes the whole entry if any repeat failed. Bold marks the lowest eligible value among
+at least two passing engines. An absent applicable column shows MISSING. Inapplicable dimensions
+show a dash. The excluded-results table preserves reasons, including setup failures.
+
+## Verim math
+
+```powershell
+& "$rust/verim-bench" --quick
+& "$rust/verim-bench" --mode dependency --json > "$env:RESULTS/math.json"
+```
+
+The default runs all modes. `--mode batch|dependency|cold-single|all` selects one or all.
+
+- **batch** measures throughput over 16,384 contiguous items, including matrices. Explicit
+  SIMD implementations appear only here. Wide powf maps the scalar function per lane.
+- **dependency** feeds output bits into the next input index. This serialized measurement
+  includes the dependent load, index mixing and compiler barrier.
+- **cold-single** perturbs 32 MiB of cache lines outside the timer before each isolated call.
+  The result includes clock overhead. Cache residency and clock resolution depend on hardware.
+
+Each median uses 11 rounds after 3 warm-ups, with 32 batches per throughput round. Quick uses
+3 rounds after one warm-up and one batch per round. Separate glam normalize and normalize_or_zero
+rows identify the matching Verim contract. For sin_cos, atan2, exp, ln and powf the maximum ULP
+is computed outside timing over the common input corpus against platform f64 results rounded
+to f32. Both sin_cos components count. The JSON object contains `results` and a Scalar4/Auto
+`parity` check. Math JSON is separate from the physics report.
+
+## Verification
+
+```powershell
+cargo fmt --manifest-path $manifest -- --check
+cargo clippy --locked --manifest-path $manifest --all-targets -- -D warnings
+cargo test --locked --manifest-path $manifest
+cargo check --locked --manifest-path $manifest --features physx --all-targets
+python -B -m unittest discover -s bench/compare/tools
+```
