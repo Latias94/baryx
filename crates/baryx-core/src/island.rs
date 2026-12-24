@@ -49,11 +49,6 @@ impl IslandTracker {
         Self::default()
     }
 
-    /// Resets scratch arrays without allocating once warmed. Unsupported capacities are ignored.
-    pub fn begin_frame(&mut self, body_capacity: usize) {
-        let _ = self.try_begin_frame(body_capacity);
-    }
-
     /// Starts a frame, preserving the previous frame if the requested capacity is unavailable.
     pub fn try_begin_frame(&mut self, body_capacity: usize) -> Result<(), PhysicsError> {
         check_dense_len(body_capacity)?;
@@ -79,12 +74,6 @@ impl IslandTracker {
         self.root_counts.resize(body_capacity, 0);
         self.islands.clear();
         Ok(())
-    }
-
-    /// Marks an in-frame slot as a live dynamic body. Out-of-frame slots are ignored.
-    #[inline(always)]
-    pub fn register_dynamic(&mut self, body_slot: u32, awake: bool, can_sleep_now: bool) {
-        let _ = self.try_register_dynamic(body_slot, awake, can_sleep_now);
     }
 
     /// Registers a dynamic body or reports a slot outside the current frame.
@@ -237,13 +226,16 @@ mod tests {
         tracker.finalize(true);
         assert!(tracker.is_island_awake(0));
         let mut graph = PersistentIslandGraph::new();
-        graph.add_body(0, true);
+        graph.try_add_body(0, true).unwrap();
         graph.remove_body(0);
         assert_eq!(
             graph.try_add_body(0x2000_0000, true),
             Err(PhysicsError::CapacityExceeded)
         );
-        assert_eq!(graph.add_body(u32::MAX - 1, true), NULL_INDEX);
+        assert_eq!(
+            graph.try_add_body(u32::MAX - 1, true),
+            Err(PhysicsError::CapacityExceeded)
+        );
         assert_eq!(graph.body_island.len(), 1);
         assert_eq!(graph.free_head, Some(0));
         assert_eq!(graph.try_add_body(1, true), Ok(0));
@@ -252,10 +244,13 @@ mod tests {
     #[test]
     fn tracker_ignores_unregistered_slots_outside_frame() {
         let mut tracker = IslandTracker::new();
-        tracker.begin_frame(1);
-        tracker.register_dynamic(0, true, false);
+        tracker.try_begin_frame(1).unwrap();
+        tracker.try_register_dynamic(0, true, false).unwrap();
         for slot in [1, NULL_INDEX] {
-            tracker.register_dynamic(slot, true, false);
+            assert_eq!(
+                tracker.try_register_dynamic(slot, true, false),
+                Err(PhysicsError::InvalidHandle)
+            );
             assert_eq!(tracker.island_root(slot), NULL_INDEX);
             assert!(!tracker.is_island_awake(slot));
         }
@@ -267,8 +262,8 @@ mod tests {
     #[test]
     fn split_retires_deleted_canonical_body_before_reuse() {
         let mut g = PersistentIslandGraph::new();
-        g.add_body(0, true);
-        g.add_body(1, true);
+        g.try_add_body(0, true).unwrap();
+        g.try_add_body(1, true).unwrap();
         assert_eq!(g.link_bodies(0, 1), Some(0));
         g.set_state(0, false, 1.0, 2, 3);
         assert!(g.remove_body(0));
@@ -277,20 +272,20 @@ mod tests {
         assert_eq!(g.state(0), None);
         g.visit_bodies(0, |_| panic!("retired island still has members"));
         assert_eq!(g.state(1), Some((false, 1.0, 2, 3)));
-        assert_eq!(g.add_body(2, true), 0);
+        assert_eq!(g.try_add_body(2, true).unwrap(), 0);
         assert_eq!(g.state(0), Some((true, 0.0, 0, 0)));
     }
 
     #[test]
     fn island_sleep_and_wake_propagation_is_atomic_and_order_independent() {
         let mut tracker = IslandTracker::new();
-        tracker.begin_frame(4);
+        tracker.try_begin_frame(4).unwrap();
         // Body 0 (awake, cannot sleep) touches Body 1 (sleeping, can sleep).
         // Bodies 2 & 3 (both awake, both ready to sleep) form a second island.
-        tracker.register_dynamic(0, true, false);
-        tracker.register_dynamic(1, false, true);
-        tracker.register_dynamic(2, true, true);
-        tracker.register_dynamic(3, true, true);
+        tracker.try_register_dynamic(0, true, false).unwrap();
+        tracker.try_register_dynamic(1, false, true).unwrap();
+        tracker.try_register_dynamic(2, true, true).unwrap();
+        tracker.try_register_dynamic(3, true, true).unwrap();
 
         tracker.union_dynamic(1, 0);
         tracker.union_dynamic(3, 2);
@@ -346,11 +341,7 @@ impl PersistentIslandGraph {
     pub fn new() -> Self {
         Self::default()
     }
-    /// Adds a singleton and returns its stable island ID. Repeated registration is idempotent.
-    /// Returns `NULL_INDEX` if the slot is invalid or exceeds capacity.
-    pub fn add_body(&mut self, body: u32, awake: bool) -> u32 {
-        self.try_add_body(body, awake).unwrap_or(NULL_INDEX)
-    }
+
     /// Adds a singleton if both the body slot and union node fit the dense domain.
     pub fn try_add_body(&mut self, body: u32, awake: bool) -> Result<u32, PhysicsError> {
         if body == NULL_INDEX {
@@ -722,7 +713,7 @@ impl PersistentIslandGraph {
 fn persistent_merge_split_and_slot_reuse() {
     let mut g = PersistentIslandGraph::new();
     for b in 0..7 {
-        g.add_body(b, false);
+        g.try_add_body(b, false).unwrap();
     }
     g.set_state(4, true, 0.1, 2, 4);
     g.link_bodies(4, 3);
@@ -745,14 +736,14 @@ fn persistent_merge_split_and_slot_reuse() {
         assert_eq!(graph.split_one_island([]), Some(5));
         assert_eq!(graph.body_count(5), 1);
         assert!(graph.remove_body(2));
-        graph.add_body(2, true);
+        graph.try_add_body(2, true).unwrap();
         assert_ne!(graph.island_of(2), graph.island_of(3));
         graph.split_one_island([(3, 4)]);
         assert_eq!(graph.island_of(4), Some(3));
         assert!(graph.remove_body(3));
         assert!(graph.remove_body(4));
-        graph.add_body(3, true);
-        graph.add_body(4, true);
+        graph.try_add_body(3, true).unwrap();
+        graph.try_add_body(4, true).unwrap();
         assert_ne!(graph.island_of(3), graph.island_of(4));
     }
 }
@@ -762,14 +753,14 @@ fn persistent_merge_split_and_slot_reuse() {
 fn dirty_islands_coalesce_and_unlink_before_slot_reuse() {
     let mut g = PersistentIslandGraph::default();
     for i in 0..8 {
-        g.add_body(i, true);
+        g.try_add_body(i, true).unwrap();
         g.mark_edge_removed(i);
         g.mark_edge_removed(i);
     }
     g.link_bodies(0, 7);
     g.link_bodies(6, 1);
     g.remove_body(3);
-    g.add_body(3, false);
+    g.try_add_body(3, false).unwrap();
     for expected in [0, 1, 2, 4, 5] {
         assert_eq!(g.next_split(), Some(expected));
         assert_eq!(g.split_one_island([]), Some(expected));

@@ -192,7 +192,7 @@ fn advance(w: &mut World3d, id: BodyId, input: Vec3) {
 pub(super) fn replay(mode: SimdMode) {
     let (mut w, id) = setup(mode);
     let (mut reference, other) = setup(mode);
-    let mut ring = RollbackRing::<World3dSnapshot>::with_capacity(16);
+    let mut ring = RollbackRing::<World3dSnapshot>::try_with_capacity(16).unwrap();
     let mut oracle = vec![digest(&reference)];
     let mut inputs = vec![Vec3::ZERO; 10000];
     w.capture_snapshot(ring.capture_slot_for_step(0));

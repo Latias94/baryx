@@ -144,7 +144,7 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
     /// Rebases cached world witnesses and mesh poses by subtracting the origin
     /// delta. Call this when rebasing bodies through the public pose API.
     pub fn shift_origin(&self, delta: Vec3) -> Result {
-        self.shared.shift_origin(delta)
+        self.shared.shift_origin(delta.to_dvec3())
     }
 
     /// Publishes queries, probes the wheels, and queues equal-and-opposite
@@ -278,7 +278,7 @@ impl<P: WorldPos3> ContactScratch<P> {
             dt,
             filter: QueryFilter3d {
                 collision: desc.probe_filter,
-                exclude_sensors: true,
+                sensor_mode: baryx_core::SensorMode::Exclude,
                 exclude_body: Some(chassis),
                 ..QueryFilter3d::ALL
             },

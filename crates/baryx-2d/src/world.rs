@@ -109,6 +109,17 @@ pub struct WorldRayHit2dF64 {
 struct WorldPositions<'a> {
     origin: DVec2,
     positions: &'a mut [DVec2],
+    previous: &'a mut Vec<DVec2>,
+}
+
+impl WorldPositions<'_> {
+    fn borrow(&mut self) -> WorldPositions<'_> {
+        WorldPositions {
+            origin: self.origin,
+            positions: self.positions,
+            previous: self.previous,
+        }
+    }
 }
 
 /// Two-Tier CoW zero-allocation rollback snapshot of [`World2d`] (ADR-0008).
@@ -230,24 +241,10 @@ impl Default for World2d {
 impl World2d {
     /// Creates an empty 2D world with standard downward gravity `(0.0, -9.81)`.
     pub fn new() -> Self {
-        Self::with_config(Vec2::new(0.0, -9.81), SolverConfig::default())
+        Self::from_validated(Vec2::new(0.0, -9.81), SolverConfig::default())
     }
 
-    /// Creates an empty 2D world with custom `gravity` and [`SolverConfig`].
-    /// Invalid gravity falls back to zero and invalid settings to the default configuration.
-    /// Use [`Self::try_with_config`] to reject invalid input. Base substeps must be
-    /// in 1..=64. Each of the two extra work counts has an independent maximum of 64.
-    pub fn with_config(gravity: Vec2, config: SolverConfig) -> Self {
-        let gravity = if gravity.is_finite() {
-            gravity
-        } else {
-            Vec2::ZERO
-        };
-        let config = if validate_solver_config(&config).is_ok() {
-            config
-        } else {
-            SolverConfig::default()
-        };
+    fn from_validated(gravity: Vec2, config: SolverConfig) -> Self {
         Self {
             step_index: 0,
             gravity,
@@ -314,15 +311,15 @@ impl World2d {
         if !gravity.is_finite() {
             return Err(PhysicsError::NonFinite);
         }
-        validate_solver_config(&config)?;
-        Ok(Self::with_config(gravity, config))
+        config.validate()?;
+        Ok(Self::from_validated(gravity, config))
     }
 
     /// Replaces the configuration only after validating all numeric fields.
     /// Returns [`PhysicsError::NonFinite`] for NaN or infinity and
     /// [`PhysicsError::InvalidParameter`] for finite values outside their allowed ranges.
     pub fn set_config(&mut self, config: SolverConfig) -> Result<(), PhysicsError> {
-        validate_solver_config(&config)?;
+        config.validate()?;
         if self.config.speculative_distance != config.speculative_distance
             || self.config.linear_slop != config.linear_slop
         {
@@ -420,11 +417,14 @@ impl World2d {
             return Err(PhysicsError::InvalidParameter);
         }
 
+        if self.body_ids.next_slot() >= baryx_core::MAX_DENSE_SLOTS {
+            return Err(PhysicsError::CapacityExceeded);
+        }
+        let len = self.body_ids.next_slot() + 1;
+        self.body_slots.try_resize_default(len)?;
+        self.body_user_data.try_resize_default(len)?;
         let (index, generation) = self.body_ids.try_alloc()?;
         let idx = index as usize;
-        if self.body_slots.len() <= idx {
-            self.body_slots.resize_default(idx + 1);
-        }
         if self.bodies.len() <= idx {
             self.removals.invalidate();
             self.bodies.resize(idx + 1, BodyData2d::default());
@@ -446,9 +446,6 @@ impl World2d {
             slot.set_body_type(desc.body_type);
             slot.set_flags(flags);
             slot.set_alive(true);
-        }
-        if self.body_user_data.len() <= idx {
-            self.body_user_data.resize_default(idx + 1);
         }
         if let Some(data) = self.body_user_data.get_mut(idx) {
             *data = desc.user_data;
@@ -654,6 +651,9 @@ impl World2d {
         let mut body = self.bodies[b_idx];
         if body_type == BodyType::Dynamic && !shape.is_sensor {
             self.recompute_body_mass(&mut body, &shape, false)?;
+        }
+        if self.shape_ids.next_slot() >= baryx_core::MAX_DENSE_SLOTS {
+            return Err(PhysicsError::CapacityExceeded);
         }
         let (index, generation) = self.shape_ids.try_alloc()?;
         let s_idx = index as usize;
@@ -868,7 +868,11 @@ impl World2d {
             if self.bodies[idx].quarantined {
                 return Err(PhysicsError::NonFinite);
             }
-            self.bodies[idx].force += force;
+            let next = self.bodies[idx].force + force;
+            if !next.is_finite() {
+                return Err(PhysicsError::NonFinite);
+            }
+            self.bodies[idx].force = next;
             self.wake_body_internal(idx);
         }
         Ok(())
@@ -892,8 +896,47 @@ impl World2d {
                 return Err(PhysicsError::NonFinite);
             }
             let inv_m = self.bodies[idx].inv_mass;
-            self.bodies[idx].lin_vel += impulse * inv_m;
+            let next = self.bodies[idx].lin_vel + impulse * inv_m;
+            if !next.is_finite() {
+                return Err(PhysicsError::NonFinite);
+            }
+            self.bodies[idx].lin_vel = next;
             self.wake_body_internal(idx);
+        }
+        Ok(())
+    }
+
+    // Validate all local publications before invoking a fallible extension or changing poses.
+    fn rebase_publications(
+        &mut self,
+        delta: Vec2,
+        moved: impl Fn(usize, &BodyMoveRecord2d) -> (Vec2, Vec2),
+    ) -> Result<(), PhysicsError> {
+        if self
+            .contacts
+            .iter()
+            .chain(&self.sleeping_contacts)
+            .any(|c| {
+                c.manifold
+                    .points()
+                    .iter()
+                    .any(|p| !(p.point - delta).is_finite())
+            })
+            || self.moved_bodies.iter().enumerate().any(|(i, m)| {
+                let (prev, next) = moved(i, m);
+                !prev.is_finite() || !next.is_finite()
+            })
+        {
+            return Err(PhysicsError::NonFinite);
+        }
+        self.extensions.shift(delta)?;
+        for c in self.contacts.iter_mut().chain(&mut self.sleeping_contacts) {
+            for p in c.manifold.points_mut() {
+                p.point -= delta;
+            }
+        }
+        for (i, m) in self.moved_bodies.iter_mut().enumerate() {
+            (m.prev_transform.p, m.transform.p) = moved(i, m);
         }
         Ok(())
     }
@@ -904,11 +947,11 @@ impl World2d {
             return Err(PhysicsError::NonFinite);
         }
         // Pre-validate finiteness so an extreme shift never leaves half-shifted NaN/Inf state.
-        if self
-            .targets
-            .iter()
-            .any(|t| !(t.local.p - delta).is_finite())
-        {
+        if self.targets.iter().any(|t| {
+            let p = t.local.p - delta;
+            !p.is_finite()
+                || !(p - (self.bodies[t.id.index as usize].transform.p - delta)).is_finite()
+        }) {
             return Err(PhysicsError::NonFinite);
         }
         for idx in 0..self.bodies.len() {
@@ -924,6 +967,9 @@ impl World2d {
                 }
             }
         }
+        self.rebase_publications(delta, |_, m| {
+            (m.prev_transform.p - delta, m.transform.p - delta)
+        })?;
         for idx in 0..self.bodies.len() {
             if self.body_slots.get(idx).is_some_and(|s| s.is_alive())
                 && !self.bodies[idx].quarantined
@@ -939,7 +985,6 @@ impl World2d {
             t.world = DVec2::ZERO.offset(t.local.p);
             t.displacement = t.local.p - self.bodies[t.id.index as usize].transform.p;
         }
-        self.extensions.shift(delta);
         self.static_bvh_dirty = true;
         self.sleeping_bvh_dirty = true;
         self.awake_bvh_dirty = true;
@@ -987,7 +1032,7 @@ impl World2d {
         scheduler: &dyn TaskScheduler,
         filter: Option<&dyn PureParallelContactFilter>,
         hooks: Option<&dyn PhysicsHooks2d>,
-        positions: Option<WorldPositions<'_>>,
+        mut positions: Option<WorldPositions<'_>>,
     ) -> Result<(), PhysicsError> {
         if !dt.is_finite() || !self.gravity.is_finite() {
             return Err(PhysicsError::NonFinite);
@@ -995,16 +1040,34 @@ impl World2d {
         if dt <= 0.0 {
             return Err(PhysicsError::InvalidParameter);
         }
-        validate_solver_config(&self.config)?;
+        self.config.validate()?;
         let _fp_guard = DeterministicFpGuard::enter();
 
         self.compact_contacts();
         if hooks.is_some() || self.extensions.has_blocks() {
-            self.step_trial(dt, scheduler, filter, hooks, positions)?;
+            self.step_trial(
+                dt,
+                scheduler,
+                filter,
+                hooks,
+                positions.as_mut().map(WorldPositions::borrow),
+            )?;
         } else {
-            self.advance(dt, scheduler, filter, hooks, positions, &[])?;
+            self.advance(
+                dt,
+                scheduler,
+                filter,
+                hooks,
+                positions.as_mut().map(WorldPositions::borrow),
+                &[],
+            )?;
         }
         self.targets.clear();
+        self.record_stage_digest(
+            self.step_index,
+            DeterminismStage::PostSleepAndEvents,
+            positions.as_ref(),
+        );
         Ok(())
     }
     fn advance(
@@ -1013,7 +1076,7 @@ impl World2d {
         scheduler: &dyn TaskScheduler,
         filter: Option<&dyn PureParallelContactFilter>,
         hooks: Option<&dyn PhysicsHooks2d>,
-        positions: Option<WorldPositions<'_>>,
+        mut positions: Option<WorldPositions<'_>>,
         isolated: &[BodyId],
     ) -> Result<(), PhysicsError> {
         let callbacks = filter.is_some();
@@ -1121,7 +1184,7 @@ impl World2d {
             self.rebuild_broadphase();
         }
         self.gather_pairs();
-        self.record_stage_digest(tick, DeterminismStage::BroadPhasePairs);
+        self.record_stage_digest(tick, DeterminismStage::BroadPhasePairs, positions.as_ref());
 
         // Stage 2: Narrowphase & sorted $O(C + P)$ merge-join persistence with warm-start matching.
         self.prune_passages(true);
@@ -1162,7 +1225,11 @@ impl World2d {
             self.gather_pairs();
             self.update_contacts_narrowphase(filter, scheduler)?;
         }
-        self.record_stage_digest(tick, DeterminismStage::NarrowPhaseManifolds);
+        self.record_stage_digest(
+            tick,
+            DeterminismStage::NarrowPhaseManifolds,
+            positions.as_ref(),
+        );
 
         // Stage 3: Persistent island connectivity & wake propagation across touching contacts/joints.
         self.refresh_joints();
@@ -1185,13 +1252,17 @@ impl World2d {
         let reuse = cacheable && self.joint_topology_len == Some(self.active.len());
         self.joint_topology_len = None;
         if !reuse {
-            self.connect_active(false);
+            self.connect_active(false)?;
         }
 
         // Stage 4: Build awake solver states + 32-color `ConstraintGraph`.
-        self.build_constraint_graph_and_states(reuse);
+        self.build_constraint_graph_and_states(reuse)?;
         self.extensions.reserve(&mut self.graph, &self.dense)?;
-        self.record_stage_digest(tick, DeterminismStage::IslandsAndColoring);
+        self.record_stage_digest(
+            tick,
+            DeterminismStage::IslandsAndColoring,
+            positions.as_ref(),
+        );
 
         // Stage 5: TGS Soft wide-SIMD substep solver.
         if self.undo.recording {
@@ -1225,7 +1296,13 @@ impl World2d {
         }
 
         // Stage 6: Finalize transforms, CCD, output quarantine, sleep timers, events, MovedBodies.
-        self.finalize_step(tick, dt, filter, hooks, positions)?;
+        self.finalize_step(
+            tick,
+            dt,
+            filter,
+            hooks,
+            positions.as_mut().map(WorldPositions::borrow),
+        )?;
         self.prune_passages(false);
         self.prune_latches();
         self.pending_lifecycle_events.clear_preserving_capacity();
@@ -1239,7 +1316,7 @@ impl World2d {
         }
         self.rebuild_broadphase();
         self.step_index = tick;
-        self.record_stage_digest(tick, DeterminismStage::PostSleepAndEvents);
+
         Ok(())
     }
 
@@ -1279,13 +1356,8 @@ impl World2d {
     }
 
     /// Restores the world state bit-for-bit from `snapshot` (**0 steady-state allocations**).
-    /// Incompatible extension payloads leave the world unchanged. Use
-    /// [Self::try_restore_snapshot] to inspect a rejection.
-    pub fn restore_snapshot(&mut self, snapshot: &World2dSnapshot) {
-        let _ = self.try_restore_snapshot(snapshot);
-    }
     /// Decode all extensions before committing any state. Registration schemas must match.
-    pub fn try_restore_snapshot(&mut self, snapshot: &World2dSnapshot) -> Result<(), PhysicsError> {
+    pub fn restore_snapshot(&mut self, snapshot: &World2dSnapshot) -> Result<(), PhysicsError> {
         self.extensions.restore(&snapshot.extensions)?;
         self.ignored.clone_from(&snapshot.ignored);
         self.step_index = snapshot.step_index;
@@ -1988,7 +2060,7 @@ impl World2d {
         Ok(())
     }
 
-    fn build_constraint_graph_and_states(&mut self, reuse: bool) {
+    fn build_constraint_graph_and_states(&mut self, reuse: bool) -> Result<(), PhysicsError> {
         let scratch = &mut self.solver_scratch;
         scratch.reuse_joint_graph = reuse;
         scratch.need_sweep = self.one_way_count != 0;
@@ -2057,11 +2129,11 @@ impl World2d {
         }
 
         if reuse {
-            return;
+            return Ok(());
         }
         // Populate 32-color `ConstraintGraph` in canonical contact/joint index order.
         self.graph.clear_for_awake_set(self.active.len());
-        self.graph.ensure_body_capacity(self.active.len());
+        self.graph.try_ensure_body_capacity(self.active.len())?;
 
         for (ci, c) in self.contacts.iter().enumerate() {
             if c.is_sensor || !c.has_manifold || c.manifold.point_count == 0 {
@@ -2077,13 +2149,13 @@ impl World2d {
             match (da, db) {
                 (true, true) => {
                     self.graph
-                        .add_contact(ci as u32, &[self.dense[ba], self.dense[bb]]);
+                        .try_add_contact(ci as u32, &[self.dense[ba], self.dense[bb]])?;
                 }
                 (true, false) => {
-                    self.graph.add_contact(ci as u32, &[self.dense[ba]]);
+                    self.graph.try_add_contact(ci as u32, &[self.dense[ba]])?;
                 }
                 (false, true) => {
-                    self.graph.add_contact(ci as u32, &[self.dense[bb]]);
+                    self.graph.try_add_contact(ci as u32, &[self.dense[bb]])?;
                 }
                 (false, false) => {}
             }
@@ -2104,17 +2176,18 @@ impl World2d {
             match (da, db) {
                 (true, true) => {
                     self.graph
-                        .add_joint(ji as u32, &[self.dense[ba], self.dense[bb]]);
+                        .try_add_joint(ji as u32, &[self.dense[ba], self.dense[bb]])?;
                 }
                 (true, false) => {
-                    self.graph.add_joint(ji as u32, &[self.dense[ba]]);
+                    self.graph.try_add_joint(ji as u32, &[self.dense[ba]])?;
                 }
                 (false, true) => {
-                    self.graph.add_joint(ji as u32, &[self.dense[bb]]);
+                    self.graph.try_add_joint(ji as u32, &[self.dense[bb]])?;
                 }
                 (false, false) => {}
             }
         }
+        Ok(())
     }
 
     /// Commit solver motion, then resolve sleep and contact transitions.
@@ -2132,6 +2205,12 @@ impl World2d {
             b.lin_vel.length_squared() <= lin_sq_thresh && abs_f32(b.ang_vel) <= ang_thresh
         };
 
+        if let Some(world) = &mut positions {
+            world.previous.resize(world.positions.len(), DVec2::ZERO);
+            for &i in self.active.iter().chain(&self.changed_statics) {
+                world.previous[i] = world.positions[i];
+            }
+        }
         // Include kinematic motion even when the platform starts outside the swept AABB.
         let kinematic_pad = self.kinematic_padding();
         let mut any_eligible = false;
@@ -2206,7 +2285,8 @@ impl World2d {
                 if b.sleep_time >= self.config.sleep_time_threshold {
                     // All eligibility bits were reset before the solve. Registering
                     // a member updates its flags without resetting its parent.
-                    self.islands.register_dynamic(self.dense[idx], true, true);
+                    self.islands
+                        .try_register_dynamic(self.dense[idx], true, true)?;
                     any_eligible = true;
                 }
             } else {
@@ -2289,7 +2369,12 @@ impl World2d {
                 }
                 continue;
             }
-            if b.transform != b.prev_transform || b.teleported {
+            if b.transform != b.prev_transform
+                || b.teleported
+                || positions
+                    .as_ref()
+                    .is_some_and(|world| world.positions[idx] != world.previous[idx])
+            {
                 if let Some(gen_val) = self.body_ids.generation_of(idx as u32) {
                     self.moved_bodies.push(BodyMoveRecord2d {
                         body_id: BodyId::from_raw(idx as u32, gen_val),
@@ -2325,7 +2410,7 @@ impl World2d {
                 }
             }
         }
-        self.record_stage_digest(tick, DeterminismStage::PostIntegration);
+        self.record_stage_digest(tick, DeterminismStage::PostIntegration, positions.as_ref());
 
         // The solve can promote speculative contacts. Joints and extension
         // dependencies are fixed for this trial, so only add new dynamic edges.
@@ -2347,7 +2432,7 @@ impl World2d {
         }
         if self.config.enable_sleeping && !self.events.quarantined.is_empty() {
             // Removing a quarantined member can split a component.
-            self.connect_active(true);
+            self.connect_active(true)?;
         } else if merged || any_eligible {
             self.finalize_islands(any_eligible, merged);
         }
@@ -2456,7 +2541,12 @@ impl World2d {
             .finalize_with_pending(&mut self.pending_lifecycle_events);
     }
 
-    fn record_stage_digest(&mut self, step_num: u64, stage: DeterminismStage) {
+    fn record_stage_digest(
+        &mut self,
+        step_num: u64,
+        stage: DeterminismStage,
+        positions: Option<&WorldPositions<'_>>,
+    ) {
         if !self.config.enable_determinism_log {
             return;
         }
@@ -2502,6 +2592,9 @@ impl World2d {
                 for (idx, b) in self.bodies.iter().enumerate() {
                     if self.body_slots.get(idx).is_some_and(|slot| slot.is_alive()) {
                         h.push_u32(idx as u32);
+                        if let Some(world) = positions {
+                            let _ = h.push_dvec2(world.positions[idx]);
+                        }
                         let _ = h.push_vec2(b.transform.p);
                         let _ = h.push_rot2(b.transform.q);
                         let _ = h.push_vec2(b.lin_vel);
@@ -2510,7 +2603,14 @@ impl World2d {
                 }
             }
             DeterminismStage::PostSleepAndEvents => {
-                let _ = self.hash_state(&mut h, DigestMode::ExactInternal, None);
+                if let Some(world) = positions {
+                    let _ = h.push_dvec2(world.origin);
+                }
+                let _ = self.hash_state(
+                    &mut h,
+                    DigestMode::ExactInternal,
+                    positions.map(|world| &*world.positions),
+                );
                 digest::hash_events(&mut h, &self.events);
             }
         }
@@ -2596,39 +2696,6 @@ fn emit_transition(events: &mut StepEvents, c: &ContactRecord2d, entered: bool) 
             },
         });
     }
-}
-
-fn validate_solver_config(config: &SolverConfig) -> Result<(), PhysicsError> {
-    if !config.contact_hertz.is_finite()
-        || !config.static_hertz_multiplier.is_finite()
-        || !config.contact_damping_ratio.is_finite()
-        || !config.max_contact_push_speed.is_finite()
-        || !config.linear_slop.is_finite()
-        || !config.speculative_distance.is_finite()
-        || !config.restitution_threshold.is_finite()
-        || !config.sleep_linear_threshold.is_finite()
-        || !config.sleep_angular_threshold.is_finite()
-        || !config.sleep_time_threshold.is_finite()
-    {
-        return Err(PhysicsError::NonFinite);
-    }
-    if !(1..=64).contains(&config.substeps)
-        || config.extra_substeps > 64
-        || config.extra_solver_iterations > 64
-        || config.contact_hertz < 0.0
-        || config.static_hertz_multiplier <= 0.0
-        || config.contact_damping_ratio < 0.0
-        || config.max_contact_push_speed < 0.0
-        || config.linear_slop < 0.0
-        || config.speculative_distance < 0.0
-        || config.restitution_threshold < 0.0
-        || config.sleep_linear_threshold < 0.0
-        || config.sleep_angular_threshold < 0.0
-        || config.sleep_time_threshold < 0.0
-    {
-        return Err(PhysicsError::InvalidParameter);
-    }
-    Ok(())
 }
 
 fn validate_joint_kind(kind: &JointKind2d) -> Result<(), PhysicsError> {
@@ -2777,6 +2844,8 @@ impl RollbackSnapshot for World2dF64Snapshot {
 pub struct World2dF64 {
     origin: DVec2,
     world_positions: Vec<DVec2>,
+    previous: Vec<DVec2>,
+    moves: Vec<BodyMoveRecord2d<WorldTransform2F64>>,
     inner: World2d,
 }
 
@@ -2794,22 +2863,28 @@ impl World2dF64 {
         Self {
             origin: DVec2::ZERO,
             world_positions: Vec::new(),
+            previous: Vec::new(),
+            moves: Vec::new(),
             inner: World2d::new(),
         }
     }
 
     /// Creates a hybrid 2D world anchored at `origin: DVec2` (e.g. `100_000_000.0` m).
-    /// Non-finite origins fall back to zero.
-    pub fn with_origin(origin: DVec2, gravity: Vec2, config: SolverConfig) -> Self {
-        Self {
-            origin: if origin.is_finite() {
-                origin
-            } else {
-                DVec2::ZERO
-            },
-            world_positions: Vec::new(),
-            inner: World2d::with_config(gravity, config),
+    pub fn try_with_origin(
+        origin: DVec2,
+        gravity: Vec2,
+        config: SolverConfig,
+    ) -> Result<Self, PhysicsError> {
+        if !origin.is_finite() {
+            return Err(PhysicsError::NonFinite);
         }
+        Ok(Self {
+            origin,
+            world_positions: Vec::new(),
+            previous: Vec::new(),
+            moves: Vec::new(),
+            inner: World2d::try_with_config(gravity, config)?,
+        })
     }
 
     /// Active floating world origin (`DVec2`).
@@ -2959,10 +3034,19 @@ impl World2dF64 {
         {
             return Err(PhysicsError::NonFinite);
         }
+        self.inner.rebase_publications(delta, |i, m| {
+            if let Some(record) = self.moves.get(i) {
+                (
+                    record.prev_transform.p.sub_to_f32(new_origin),
+                    record.transform.p.sub_to_f32(new_origin),
+                )
+            } else {
+                (m.prev_transform.p - delta, m.transform.p - delta)
+            }
+        })?;
         for t in &mut self.inner.targets {
             t.local.p = t.world.sub_to_f32(new_origin);
         }
-        self.inner.extensions.shift(delta);
         for idx in 0..self.inner.bodies.len() {
             if self.inner.body_slots.get(idx).is_some_and(|s| s.is_alive())
                 && !self.inner.bodies[idx].quarantined
@@ -3112,15 +3196,10 @@ impl World2dF64 {
     }
 
     /// Restores this `World2dF64` bit-for-bit from `snapshot`.
-    pub fn restore_snapshot(&mut self, snapshot: &World2dF64Snapshot) {
-        let _ = self.try_restore_snapshot(snapshot);
-    }
     /// Restore authoritative positions only after successful extension decoding.
-    pub fn try_restore_snapshot(
-        &mut self,
-        snapshot: &World2dF64Snapshot,
-    ) -> Result<(), PhysicsError> {
-        self.inner.try_restore_snapshot(&snapshot.inner)?;
+    pub fn restore_snapshot(&mut self, snapshot: &World2dF64Snapshot) -> Result<(), PhysicsError> {
+        self.inner.restore_snapshot(&snapshot.inner)?;
+        self.moves.clear();
         self.origin = snapshot.origin;
         self.world_positions.clear();
         self.world_positions
@@ -3130,16 +3209,51 @@ impl World2dF64 {
 
     /// Advances the hybrid-precision 2D world by `dt` and updates authoritative `DVec2` positions.
     pub fn step(&mut self, dt: f32, scheduler: &dyn TaskScheduler) -> Result<(), PhysicsError> {
+        self.step_hybrid(dt, scheduler, None, None)
+    }
+    /// Published moves in absolute world coordinates, independent of the floating origin.
+    pub fn moved_bodies_f64(&self) -> &[BodyMoveRecord2d<WorldTransform2F64>] {
+        &self.moves
+    }
+    fn step_hybrid(
+        &mut self,
+        dt: f32,
+        scheduler: &dyn TaskScheduler,
+        filter: Option<&dyn PureParallelContactFilter>,
+        hooks: Option<&dyn PhysicsHooks2d>,
+    ) -> Result<(), PhysicsError> {
         self.inner.step_internal(
             dt,
             scheduler,
-            None,
-            None,
+            filter,
+            hooks,
             Some(WorldPositions {
                 origin: self.origin,
                 positions: &mut self.world_positions,
+                previous: &mut self.previous,
             }),
-        )
+        )?;
+        self.moves.clear();
+        self.moves.extend(self.inner.moved_bodies().iter().map(|m| {
+            let i = m.body_id.index as usize;
+            BodyMoveRecord2d {
+                body_id: m.body_id,
+                user_data: m.user_data,
+                prev_transform: WorldTransform2F64 {
+                    p: self.previous[i],
+                    q: m.prev_transform.q,
+                },
+                transform: WorldTransform2F64 {
+                    p: self.world_positions[i],
+                    q: m.transform.q,
+                },
+                linear_velocity: m.linear_velocity,
+                angular_velocity: m.angular_velocity,
+                fell_asleep: m.fell_asleep,
+                teleported: m.teleported,
+            }
+        }));
+        Ok(())
     }
 
     /// Read-only access to the underlying `f32` local world.
@@ -3152,7 +3266,7 @@ impl World2dF64 {
 #[cfg(test)]
 #[test]
 fn diagnostic_stage_hashes_are_opt_in() {
-    let mut world = World2d::with_config(Vec2::ZERO, SolverConfig::default());
+    let mut world = World2d::try_with_config(Vec2::ZERO, SolverConfig::default()).unwrap();
     let scheduler = baryx_core::scheduler::InlineScheduler;
     for enabled in [false, true, false] {
         world.config.enable_determinism_log = enabled;
@@ -3167,7 +3281,7 @@ fn diagnostic_stage_hashes_are_opt_in() {
 #[cfg(test)]
 #[test]
 fn slot_reuse_does_not_overwrite_snapshot_user_data() {
-    let mut world = World2d::with_config(Vec2::ZERO, SolverConfig::default());
+    let mut world = World2d::try_with_config(Vec2::ZERO, SolverConfig::default()).unwrap();
     let mut desc = BodyDesc2d::dynamic_at(Vec2::ZERO);
     desc.user_data = 42;
     let original = world.create_body(desc).unwrap();
@@ -3176,7 +3290,7 @@ fn slot_reuse_does_not_overwrite_snapshot_user_data() {
     world.destroy_body(original).unwrap();
     desc.user_data = 77;
     assert_eq!(world.create_body(desc).unwrap().index, original.index);
-    world.restore_snapshot(&snap);
+    world.restore_snapshot(&snap).unwrap();
     world
         .step(1.0 / 60.0, &baryx_core::scheduler::InlineScheduler)
         .unwrap();
@@ -3194,7 +3308,7 @@ fn reused_contact_lanes_clear_old_points_and_rolling_impulses() {
     use baryx_core::scheduler::InlineScheduler;
     use baryx_geom2d::{Box2d, Circle2d};
     let dt = 1. / 60.;
-    let mut w = World2d::with_config(-Vec2::Y * 10., SolverConfig::default());
+    let mut w = World2d::try_with_config(-Vec2::Y * 10., SolverConfig::default()).unwrap();
     let ground = w
         .create_body(BodyDesc2d::static_at(-Vec2::Y * 0.5))
         .unwrap();

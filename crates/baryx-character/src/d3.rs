@@ -87,7 +87,7 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
         cfg.write(&mut digest);
         digest.word(filter.collision.memberships);
         digest.word(filter.collision.filters);
-        digest.word(u32::from(filter.exclude_sensors));
+        digest.word(filter.sensor_mode as u32);
         digest.word(u32::from(filter.body_types));
         digest.wide(filter.exclude_body.unwrap_or(BodyId::NULL).raw());
         digest.wide(proxy.unwrap_or(BodyId::NULL).raw());
@@ -284,8 +284,15 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
 impl<P: WorldPos3> WorldExtension for CharacterVirtual3d<P> {
     extension_payload!();
 
-    fn on_shift_origin_3d(&mut self, delta: Vec3) {
-        self.state.rebase(delta);
+    fn on_shift_origin_3d(&mut self, delta: baryx_3d::DVec3) -> Result {
+        self.state.rebase(|p| {
+            let p = p.to_dvec3();
+            P::from_dvec3(baryx_3d::DVec3::new(
+                p.x - delta.x,
+                p.y - delta.y,
+                p.z - delta.z,
+            ))
+        })
     }
 }
 

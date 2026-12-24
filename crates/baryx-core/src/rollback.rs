@@ -1,6 +1,7 @@
 //! Two-Tier CoW zero-allocation rollback ring buffer and canonical digest modes (ADR-0008).
 
 use alloc::vec::Vec;
+use baryx_foundation::error::PhysicsError;
 
 /// Granularity of [`baryx_foundation::hash::CanonicalHasher`] world state digests.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -29,19 +30,25 @@ pub struct RollbackRing<S: RollbackSnapshot> {
 
 impl<S: RollbackSnapshot> RollbackRing<S> {
     /// Allocates a ring buffer holding up to `capacity` pre-allocated snapshots (`>= 1`).
-    pub fn with_capacity(capacity: usize) -> Self {
+    pub fn try_with_capacity(capacity: usize) -> Result<Self, PhysicsError> {
         let cap = capacity.max(1);
-        let mut slots = Vec::with_capacity(cap);
-        for _ in 0..cap {
-            slots.push(S::default());
-        }
-        let mut occupied = Vec::with_capacity(cap);
+        core::alloc::Layout::array::<S>(cap).map_err(|_| PhysicsError::CapacityExceeded)?;
+        core::alloc::Layout::array::<bool>(cap).map_err(|_| PhysicsError::CapacityExceeded)?;
+        let mut slots = Vec::new();
+        let mut occupied = Vec::new();
+        slots
+            .try_reserve_exact(cap)
+            .map_err(|_| PhysicsError::CapacityExceeded)?;
+        occupied
+            .try_reserve_exact(cap)
+            .map_err(|_| PhysicsError::CapacityExceeded)?;
+        slots.resize_with(cap, S::default);
         occupied.resize(cap, false);
-        Self {
+        Ok(Self {
             slots,
             occupied,
             cursor: 0,
-        }
+        })
     }
 
     /// Ring capacity in snapshots.
@@ -145,8 +152,15 @@ mod tests {
     }
 
     #[test]
+    fn impossible_capacity_is_fallible() {
+        assert!(matches!(
+            RollbackRing::<DummySnap>::try_with_capacity(usize::MAX),
+            Err(PhysicsError::CapacityExceeded)
+        ));
+    }
+    #[test]
     fn rollback_ring_reuses_slots_and_evicts_oldest() {
-        let mut ring = RollbackRing::<DummySnap>::with_capacity(3);
+        let mut ring = RollbackRing::<DummySnap>::try_with_capacity(3).unwrap();
         for step in 1..=5u64 {
             let slot = ring.next_capture_slot();
             slot.step = step;
@@ -172,7 +186,7 @@ mod tests {
 
     #[test]
     fn rollback_ring_rewind_twice_preserves_earlier_history() {
-        let mut ring = RollbackRing::<DummySnap>::with_capacity(16);
+        let mut ring = RollbackRing::<DummySnap>::try_with_capacity(16).unwrap();
         for step in 0..16u64 {
             let slot = ring.capture_slot_for_step(step);
             slot.step = step;

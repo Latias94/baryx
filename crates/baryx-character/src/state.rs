@@ -390,16 +390,16 @@ impl<V: Vector, P: Position<V>> Runtime<V, P> {
         }
     }
 
-    pub(crate) fn rebase(&mut self, delta: V) {
-        let position = self.position.shifted(-delta);
+    pub(crate) fn rebase(&mut self, shift: impl Fn(P) -> P) -> Result {
+        let position = shift(self.position);
         let support = self.support.map(|mut contact| {
-            contact.position = contact.position.shifted(-delta);
+            contact.position = shift(contact.position);
             contact
         });
-        if position.finite() && support.is_none_or(|contact| contact.position.finite()) {
-            self.position = position;
-            self.support = support;
-        }
+        finite(position.finite() && support.is_none_or(|contact| contact.position.finite()))?;
+        self.position = position;
+        self.support = support;
+        Ok(())
     }
 
     pub(crate) fn write<S>(&self, out: &mut impl Write, profiles: &[Profile<S>]) {

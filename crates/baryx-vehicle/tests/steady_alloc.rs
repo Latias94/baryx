@@ -54,7 +54,7 @@ fn warmed_vehicle_step_snapshot_and_restore_do_not_allocate() {
             torque_share: 1.0,
         });
         let mut vehicle = VehicleController3d::register(&mut world, 1, id, desc).unwrap();
-        let mut ring = RollbackRing::<World3dSnapshot>::with_capacity(4);
+        let mut ring = RollbackRing::<World3dSnapshot>::try_with_capacity(4).unwrap();
         let mut advance = || {
             vehicle
                 .step(

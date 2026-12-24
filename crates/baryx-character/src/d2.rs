@@ -412,7 +412,7 @@ macro_rules! controller2d {
                 cfg.write(&mut digest);
                 digest.word(filter.collision.memberships);
                 digest.word(filter.collision.filters);
-                digest.word(u32::from(filter.exclude_sensors));
+                digest.word(filter.sensor_mode as u32);
                 digest.word(u32::from(filter.body_types));
                 digest.wide(filter.exclude_body.unwrap_or(BodyId::NULL).raw());
                 digest.wide(proxy.unwrap_or(BodyId::NULL).raw());
@@ -679,10 +679,11 @@ macro_rules! controller2d {
         impl WorldExtension for $controller {
             extension_payload!();
 
-            fn on_shift_origin_2d(&mut self, delta: Vec2) {
+            fn on_shift_origin_2d(&mut self, delta: Vec2) -> Result {
                 if $local {
-                    self.state.rebase(delta);
+                    self.state.rebase(|p| p.shifted(-delta))?;
                 }
+                Ok(())
             }
         }
 

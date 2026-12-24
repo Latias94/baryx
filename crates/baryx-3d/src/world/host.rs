@@ -272,8 +272,7 @@ impl<P: WorldPos3> World3dCore<P> {
             let s = *self.s.slots.get(i as usize).ok_or(BAD)?;
             let threshold = self.s.config.sleep_time_threshold;
             let b = self.s.sim_mut(s);
-            b.force = Vec3::ZERO;
-            b.torque = Vec3::ZERO;
+            b.clear_forces();
             b.sleep = threshold;
             let b = *self.s.sim(s);
             self.note_move(&b, true, false, false);
@@ -289,7 +288,7 @@ pub(super) fn subtract(p: DVec3, d: DVec3) -> DVec3 {
 }
 impl<P: WorldPos3> World3dCore<P> {
     /// Subtract a world displacement from all poses, pending targets and spatial frames.
-    /// The subtraction uses world precision. Extension callbacks receive the local f32 delta.
+    /// The subtraction uses world precision. Extension callbacks receive the full displacement.
     /// Queries are immediately available on success. Velocities and sleep membership are preserved.
     pub fn shift_origin(&mut self, delta: P) -> Res {
         finite(valid_pos(delta))?;
@@ -327,7 +326,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 .chain(&mut cold.static_set.sims)
                 .chain(&mut cold.disabled_set.sims)
                 .for_each(rebase);
-            for slab in Arc::make_mut(&mut s.sets.sleeping_sets)
+            for slab in Arc::make_mut(s.sets.sleeping_directory_mut())
                 .iter_mut()
                 .flatten()
             {
@@ -341,12 +340,12 @@ impl<P: WorldPos3> World3dCore<P> {
             #[cfg(feature = "articulation")]
             s.trees.rebase(d)?;
             for op in &mut s.queue {
-                op.rebase(d)?;
+                op.rebase::<P>(d)?;
             }
             if !s.chunks.entries.is_empty() {
                 let chunks = Arc::make_mut(&mut s.chunks);
                 for c in &mut chunks.entries {
-                    c.blas.origin = subtract(c.blas.origin, d);
+                    c.blas.origin = shift(P::from_dvec3(c.blas.origin)).to_dvec3();
                     let bounds = c.blas.world_bounds_f32();
                     finite(bounds.min.is_finite() && bounds.max.is_finite())?;
                 }
@@ -355,16 +354,15 @@ impl<P: WorldPos3> World3dCore<P> {
                 world.dirty = true;
             }
             world.refresh_all()?;
-            world.publish()
+            world.publish()?;
+            world.edit_extensions(|_, e| e.on_shift_origin_3d(d))
         })?;
         for m in &mut self.moves {
             m.prev_pose.p = shift(m.prev_pose.p);
             m.pose.p = shift(m.pose.p);
         }
         self.epoch = self.epoch.wrapping_add(1);
-        for e in &mut self.extensions {
-            e.on_shift_origin_3d(d.sub_to_f32(DVec3::ZERO));
-        }
+        self.epoch_kind = QueryEpoch3d::Synced;
         Ok(())
     }
 }
@@ -378,7 +376,7 @@ impl<P: WorldPos3> World3dCore<P> {
             .chain(
                 self.s
                     .sets
-                    .sleeping_sets
+                    .sleeping_directory()
                     .iter()
                     .flatten()
                     .flat_map(|slab| &slab.joints),
@@ -459,30 +457,34 @@ impl<P: WorldPos3> World3dCore<P> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ::core::sync::atomic::{AtomicU32, Ordering};
-    struct Observer(Arc<AtomicU32>);
+    use ::core::sync::atomic::{AtomicU64, Ordering};
+    struct Observer(Arc<AtomicU64>);
     impl WorldExtension for Observer {
         fn extension_id(&self) -> u32 {
             11
         }
-        fn on_shift_origin_3d(&mut self, d: Vec3) {
+        fn on_shift_origin_3d(&mut self, d: DVec3) -> Res {
             self.0.store(d.x.to_bits(), Ordering::Relaxed);
+            if d.x == -1. {
+                return Err(PhysicsError::NonFinite);
+            }
+            Ok(())
         }
         fn capture_tier1(&self, out: &mut Vec<u8>) {
             out.extend_from_slice(&self.0.load(Ordering::Relaxed).to_le_bytes());
         }
         fn restore_tier1(&mut self, bytes: &[u8]) -> Res {
             let bytes = bytes.try_into().map_err(|_| BAD)?;
-            self.0.store(u32::from_le_bytes(bytes), Ordering::Relaxed);
+            self.0.store(u64::from_le_bytes(bytes), Ordering::Relaxed);
             Ok(())
         }
         fn encode_deterministic(&self, h: &mut CanonicalHasher) {
-            h.push_u32(self.0.load(Ordering::Relaxed));
+            h.push_u64(self.0.load(Ordering::Relaxed));
         }
     }
     fn rebase<P: WorldPos3>(o: P) {
         let mut w = World3dCore::<P>::new();
-        let signal = Arc::new(AtomicU32::new(0));
+        let signal = Arc::new(AtomicU64::new(0));
         w.register_extension(Box::new(Observer(signal.clone())))
             .unwrap();
         let k = w.create_body(BodyDesc3d::kinematic_at(o)).unwrap();
@@ -498,12 +500,17 @@ mod tests {
                 .is_err()
         );
         assert_eq!(signal.load(Ordering::Relaxed), 0);
+        let epoch = w.sync_queries().unwrap().epoch;
+        assert_eq!(
+            w.shift_origin(P::from_dvec3(DVec3::new(-1., 0., 0.))),
+            Err(PhysicsError::NonFinite)
+        );
+        assert_eq!(w.state_digest(DigestMode::ExactInternal).unwrap(), before);
+        assert_eq!(w.query_view().unwrap().epoch, epoch);
+        assert_eq!(signal.load(Ordering::Relaxed), 0);
         w.shift_origin(o).unwrap();
         assert_eq!(w.body_transform(disabled).unwrap().p, P::default());
-        assert_eq!(
-            signal.load(Ordering::Relaxed),
-            (o.to_dvec3().x as f32).to_bits()
-        );
+        assert_eq!(signal.load(Ordering::Relaxed), o.to_dvec3().x.to_bits());
         w.step(1. / 60.).unwrap();
         assert_eq!(
             w.body_transform(k).unwrap().p,
@@ -521,6 +528,42 @@ mod tests {
     #[test]
     fn shift_origin_f64() {
         rebase(DVec3::new(1e10 + 0.25, 0., 0.));
+    }
+    #[test]
+    fn repeated_sync_compacts_keys_and_final_log_matches_published_state() {
+        let mut w = World3d::try_with_config(
+            Vec3::ZERO,
+            SolverConfig {
+                enable_determinism_log: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let a = w.create_body(BodyDesc3d::dynamic_at(Vec3::ZERO)).unwrap();
+        let b = w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+        for id in [a, b] {
+            w.attach_shape(
+                id,
+                ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap())),
+            )
+            .unwrap();
+        }
+        for i in 0..32 {
+            w.set_body_transform(
+                a,
+                Vec3::X * if i % 2 == 0 { 0.25 } else { 0.75 },
+                Quat::IDENTITY,
+            )
+            .unwrap();
+            w.sync_queries().unwrap();
+            assert_eq!(w.broad.keys.len(), w.broad.table.len());
+        }
+        w.step(1. / 60.).unwrap();
+        assert!(!w.moved_bodies().is_empty());
+        assert_eq!(
+            w.last_determinism_log().entries().last().unwrap().digest,
+            w.final_stage_digest().unwrap()
+        );
     }
     #[test]
     fn automatic_sleep_publishes_once() {

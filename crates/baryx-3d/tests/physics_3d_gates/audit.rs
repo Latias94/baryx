@@ -727,12 +727,20 @@ fn chunk_speculation_is_independent_of_fat_proxy_history() {
                 world.reserve_rollback_capacity(2, 2, 1, 2).unwrap();
             }
         }
+        let published = w.last_determinism_log().entries().to_vec();
+        let restored = branch.last_determinism_log().entries().to_vec();
         assert_eq!(w.step(DT), expected);
         assert_eq!(branch.step(DT), expected);
-        assert_eq!(
-            w.last_determinism_log().entries(),
-            branch.last_determinism_log().entries()
-        );
+        if expected.is_err() {
+            assert!(!published.is_empty());
+            assert_eq!(w.last_determinism_log().entries(), published);
+            assert_eq!(branch.last_determinism_log().entries(), restored);
+        } else {
+            assert_eq!(
+                w.last_determinism_log().entries(),
+                branch.last_determinism_log().entries()
+            );
+        }
         assert_eq!(digest(&w), digest(&branch));
     }
 }
@@ -965,9 +973,9 @@ fn detection_budget_fails_before_waking_two_box_island() {
     assert_eq!(w.awake_dynamic_body_count(), 3);
 }
 #[test]
-fn batch_rejects_overflow_in_locked_reconstruction() {
+fn batch_rejects_overflow_in_free_axis_displacement() {
     let mut w = logged();
-    let mut desc = BodyDesc3d::kinematic_at(Vec3::X * (f32::MAX / 10.));
+    let mut desc = BodyDesc3d::kinematic_at(-Vec3::X * (f32::MAX / 10.));
     desc.locked_axes = LockedAxes3d(2);
     let id = w.create_body(desc).unwrap();
     let before = digest(&w);
@@ -1074,4 +1082,155 @@ fn restored_or_invalidated_pairs_do_not_block_shrink() {
     tick(&mut w, 1);
     w.restore_snapshot(&snap).unwrap();
     w.reserve_rollback_capacity(0, 0, 0, 0).unwrap();
+}
+
+#[test]
+fn failed_due_mount_or_detection_preserves_publication_and_queue() {
+    let mut w = logged();
+    let (a, _) = add(&mut w, BodyDesc3d::dynamic_at(Vec3::Y), unit());
+    add(&mut w, BodyDesc3d::static_at(Vec3::ZERO), unit());
+    w.set_body_linear_velocity(a, Vec3::X).unwrap();
+    w.step(DT).unwrap();
+    assert!(!w.events().contacts.is_empty());
+    assert!(!w.moved_bodies().is_empty());
+    let terrain = HeightField3d::try_new(3, 3, Vec3::splat(1.), vec![0.; 9], None, None).unwrap();
+    let blob = prepare_static_chunk_heightfield(terrain, DVec3::new(100., 0., 0.)).unwrap();
+    let tick = w.step_index();
+    w.queue_static_chunk_mount(tick, 7, 1, blob).unwrap();
+    add(
+        &mut w,
+        BodyDesc3d::dynamic_at(Vec3::Y + Vec3::X * 0.8),
+        unit(),
+    );
+    let ray = Ray3d {
+        origin: Vec3::Y * 4.,
+        dir: -Vec3::Y,
+        max_t: 8.,
+    };
+    let epoch = w.sync_queries().unwrap().epoch;
+    assert_eq!(w.query_view().unwrap().kind, QueryEpoch3d::Synced);
+    let hit = w.cast_ray(ray, QueryFilter3d::ALL).unwrap().unwrap();
+    let events = w.events().clone();
+    let log = w.last_determinism_log().entries().to_vec();
+    let moves = w.moved_bodies().to_vec();
+    for limit in [3, 4] {
+        w.reserve_rollback_capacity(limit, limit, 1, 4).unwrap();
+        let before = digest(&w);
+        assert_eq!(w.step(DT), Err(PhysicsError::CapacityExceeded));
+        assert_eq!(w.step_index(), tick);
+        assert_eq!(digest(&w), before);
+        assert_eq!(w.static_chunk(7), None);
+        assert_eq!(w.events().contacts, events.contacts);
+        assert_eq!(w.events().sensors, events.sensors);
+        assert_eq!(w.events().quarantined, events.quarantined);
+        assert_eq!(w.last_determinism_log().entries(), log);
+        assert_eq!(w.moved_bodies(), moves);
+        let view = w.query_view().unwrap();
+        assert_eq!((view.epoch, view.kind), (epoch, QueryEpoch3d::Synced));
+        let after = view.cast_ray(ray, QueryFilter3d::ALL).unwrap().unwrap();
+        assert_eq!(
+            (after.t, after.body_id, after.shape_id, after.point),
+            (hit.t, hit.body_id, hit.shape_id, hit.point)
+        );
+    }
+    w.reserve_rollback_capacity(4, 4, 6, 4).unwrap();
+    w.step(DT).unwrap();
+    assert_eq!(w.static_chunk(7).unwrap().1, 1);
+    assert_eq!(w.query_view().unwrap().kind, QueryEpoch3d::Committed);
+}
+
+#[test]
+fn finite_large_kinematic_escape_updates_the_published_proxy() {
+    let mut w = logged();
+    let (body, shape) = add(&mut w, BodyDesc3d::kinematic_at(Vec3::ZERO), unit());
+    let p = Vec3::X * (f32::MAX * 0.75);
+    w.set_kinematic_target(body, p, Quat::IDENTITY).unwrap();
+    w.step(1.).unwrap();
+    assert_eq!(pos(&w, body), p);
+    let mut hits = Vec::new();
+    w.query_view()
+        .unwrap()
+        .overlap_point(p, CollisionFilter::ALL, &mut hits)
+        .unwrap();
+    assert_eq!(hits, [shape]);
+    w.overlap_point(Vec3::ZERO, CollisionFilter::ALL, &mut hits)
+        .unwrap();
+    assert!(hits.is_empty());
+}
+
+#[test]
+fn parked_or_converted_bodies_never_reapply_old_loads() {
+    for change in 0..4 {
+        let mut w = logged();
+        let (b, _) = add(&mut w, BodyDesc3d::default(), unit());
+        w.apply_force(b, Vec3::X).unwrap();
+        w.apply_torque(b, Vec3::Z).unwrap();
+        match change {
+            0 => w.clear_body_forces(b).unwrap(),
+            1 => {
+                w.set_body_enabled(b, false).unwrap();
+                w.set_body_enabled(b, true).unwrap();
+            }
+            _ => {
+                w.set_body_type(
+                    b,
+                    if change == 2 {
+                        BodyType::Kinematic
+                    } else {
+                        BodyType::Static
+                    },
+                )
+                .unwrap();
+                w.set_body_type(b, BodyType::Dynamic).unwrap();
+            }
+        }
+        w.step(DT).unwrap();
+        assert_eq!(w.body_velocity(b), Some((Vec3::ZERO, Vec3::ZERO)));
+    }
+}
+
+#[cfg(feature = "f64-world")]
+#[test]
+fn locked_translation_preserves_every_free_target_bit() {
+    let mut w = World3dF64::new();
+    let mut desc = BodyDesc3d::kinematic_at(DVec3::ZERO);
+    desc.locked_axes = LockedAxes3d(1);
+    let b = w.create_body(desc).unwrap();
+    let y = 1. + 1. / (1u64 << 30) as f64;
+    w.set_kinematic_target(b, DVec3::new(5., y, 0.), Quat::IDENTITY)
+        .unwrap();
+    w.step(DT).unwrap();
+    assert_eq!(w.body_transform(b).unwrap().p, DVec3::new(0., y, 0.));
+}
+
+#[test]
+fn mounted_chunk_uses_body_precision_across_rebase() {
+    fn check<P: WorldPos3>(expected: f32) {
+        let mut w = World3dCore::<P>::new();
+        w.mount_static_chunk(chunk(DVec3::new(100_000_003., 0., 0.), Vec3::splat(0.5)))
+            .unwrap();
+        w.shift_origin(P::from_dvec3(DVec3::new(100_000_000., 0., 0.)))
+            .unwrap();
+        let ray = |x| Ray3d {
+            origin: Vec3::new(x, 2., 0.),
+            dir: -Vec3::Y,
+            max_t: 4.,
+        };
+        let hit = w
+            .cast_ray(ray(expected), QueryFilter3d::ALL)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            w.body_transform(hit.body_id).unwrap().p.to_dvec3().x,
+            f64::from(expected)
+        );
+        assert!(
+            w.cast_ray(ray(3. - expected), QueryFilter3d::ALL)
+                .unwrap()
+                .is_none()
+        );
+    }
+    check::<Vec3>(0.);
+    #[cfg(feature = "f64-world")]
+    check::<DVec3>(3.);
 }

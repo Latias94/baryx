@@ -317,11 +317,11 @@ impl World2d {
             if let Some(slot) = self.body_slots.get(k)
                 && slot.body_type() == BodyType::Dynamic
             {
-                graph.register_dynamic(
+                graph.try_register_dynamic(
                     k as u32,
                     true,
                     slot.flags() & body_flags::ENABLE_SLEEP != 0,
-                );
+                )?;
             }
         }
         for j in self.joints.iter().filter(|j| j.alive) {

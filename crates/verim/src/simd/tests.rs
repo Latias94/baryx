@@ -250,6 +250,17 @@ impl SimdDispatch for CheckedSqrt {
         ];
         let mut dst = [42.0; 9];
         for n in 0..S::LANES {
+            let mut words = [42u32; 9];
+            assert!(matches!(s.try_load_u32s(&words[..n]), Err(SliceTooShort)));
+            assert_eq!(
+                s.try_store_u32s(s.splat_u32(0), &mut words[..n]),
+                Err(SliceTooShort)
+            );
+            assert_eq!(words, [42; 9]);
+            let bits = [u32::MAX, 0, 1, 1 << 31, 2, 3, 4, 5];
+            s.try_store_u32s(s.try_load_u32s(&bits).unwrap(), &mut words[1..])
+                .unwrap();
+            assert_eq!(&words[1..=S::LANES], &bits[..S::LANES]);
             assert!(matches!(s.try_load_f32s(&input[..n]), Err(SliceTooShort)));
             assert_eq!(
                 s.try_store_f32s(s.splat_f32(0.0), &mut dst[..n]),

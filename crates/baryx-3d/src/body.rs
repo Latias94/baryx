@@ -178,6 +178,8 @@ impl BodyState3d {
 pub trait WorldPos3:
     private::Sealed + Copy + Default + ::core::fmt::Debug + PartialEq + Send + Sync
 {
+    /// Select each translation component without converting its precision.
+    fn locked_translation(self, target: Self, bits: u8) -> Self;
     /// Integrate a local displacement.
     fn add_f32(self, d: Vec3) -> Self;
     /// Subtract before narrowing.
@@ -198,6 +200,13 @@ mod private {
     impl Sealed for crate::DVec3 {}
 }
 impl WorldPos3 for Vec3 {
+    fn locked_translation(self, target: Self, bits: u8) -> Self {
+        Self::new(
+            if bits & 1 != 0 { self.x } else { target.x },
+            if bits & 2 != 0 { self.y } else { target.y },
+            if bits & 4 != 0 { self.z } else { target.z },
+        )
+    }
     fn add_f32(self, d: Vec3) -> Self {
         (self + d).flush_subnormal()
     }
@@ -219,6 +228,13 @@ impl WorldPos3 for Vec3 {
 }
 #[cfg(feature = "f64-world")]
 impl WorldPos3 for DVec3 {
+    fn locked_translation(self, target: Self, bits: u8) -> Self {
+        Self::new(
+            if bits & 1 != 0 { self.x } else { target.x },
+            if bits & 2 != 0 { self.y } else { target.y },
+            if bits & 4 != 0 { self.z } else { target.z },
+        )
+    }
     fn add_f32(self, d: Vec3) -> Self {
         self.offset(d)
     }
@@ -299,6 +315,11 @@ pub(crate) struct BodySim3d<P> {
     pub iters: u32,
 }
 impl<P: WorldPos3> BodySim3d<P> {
+    pub(crate) fn clear_forces(&mut self) {
+        self.force = Vec3::ZERO;
+        self.torque = Vec3::ZERO;
+    }
+
     pub fn com(&self) -> P {
         self.position.add_f32(self.rotation.rotate(self.center))
     }

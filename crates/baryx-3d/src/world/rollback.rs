@@ -35,7 +35,7 @@ impl<P: WorldPos3> Snapshot<P> {
             && Arc::ptr_eq(&a.ids, &b.ids)
             && Arc::ptr_eq(&a.cold, &b.cold)
             && Arc::ptr_eq(&a.chunks, &b.chunks)
-            && Arc::ptr_eq(&a.sets.sleeping_sets, &b.sets.sleeping_sets)
+            && Arc::ptr_eq(a.sets.sleeping_directory(), b.sets.sleeping_directory())
             && a.slots.shares_directory_with(&b.slots)
             && a.shapes.shares_directory_with(&b.shapes)
             && a.users.shares_directory_with(&b.users)
@@ -151,11 +151,14 @@ impl<P: WorldPos3> World3dCore<P> {
             bodies >= self.body_count()
                 && shapes >= self.s.ids.shape.live_count()
                 && pairs >= self.broad.candidates.len()
-                && [bodies, shapes, pairs].into_iter().all(|v| v <= 16_777_216)
+                && [bodies, shapes, pairs]
+                    .into_iter()
+                    .all(|v| v <= baryx_core::MAX_DENSE_SLOTS)
                 && pages <= 8192,
         )?;
         reserve(&mut self.moves, bodies)?;
         reserve(&mut self.staging, bodies)?;
+        reserve(&mut self.finalized, bodies)?;
         reserve(&mut self.s.pending_moves, bodies)?;
         let a = &mut self.s.sets.awake_set;
         reserve(&mut a.sims, bodies)?;
@@ -203,9 +206,9 @@ impl<P: WorldPos3> World3dCore<P> {
         } else {
             self.pools.cow.reserve(widths.0, widths.1, pages)?;
         }
-        self.s.slots.resize_default(bodies);
-        self.s.shapes.resize_default(shapes);
-        self.s.users.resize_default(bodies);
+        self.s.slots.try_resize_default(bodies)?;
+        self.s.shapes.try_resize_default(shapes)?;
+        self.s.users.try_resize_default(bodies)?;
         self.limits = Some((bodies, shapes, pairs));
         self.pages = pages;
         Ok(())
@@ -241,6 +244,7 @@ impl<P: WorldPos3> World3dCore<P> {
         let next = self.prepare_restore_pools(snap)?;
         self.restore_extensions(snap)?;
         self.restore_core(snap, next)?;
+        self.epoch_kind = QueryEpoch3d::Committed;
         self.moves.clear();
         Ok(())
     }
@@ -268,6 +272,12 @@ impl<P: WorldPos3> World3dCore<P> {
         Ok(next)
     }
     fn restore_extensions(&mut self, snap: &Snapshot<P>) -> Res {
+        self.edit_extensions(|i, e| e.restore_tier1(&snap.extensions[i].bytes))
+    }
+    pub(super) fn edit_extensions(
+        &mut self,
+        mut edit: impl FnMut(usize, &mut dyn WorldExtension) -> Res,
+    ) -> Res {
         // The extension interface accepts opaque bytes. Journal each original
         // payload, including the failing extension in case it partially wrote.
         let undo = &mut self.pools.extension_backup;
@@ -276,10 +286,12 @@ impl<P: WorldPos3> World3dCore<P> {
             old.clear();
             e.capture_tier1(old);
         }
-        for (i, x) in snap.extensions.iter().enumerate() {
-            if let Err(err) = self.extensions[i].restore_tier1(&x.bytes) {
+        for i in 0..self.extensions.len() {
+            if let Err(mut err) = edit(i, self.extensions[i].as_mut()) {
                 for (e, old) in self.extensions[..=i].iter_mut().zip(&undo[..=i]).rev() {
-                    let _ = e.restore_tier1(old);
+                    if let Err(restore_error) = e.restore_tier1(old) {
+                        err = restore_error;
+                    }
                 }
                 return Err(err);
             }
@@ -344,7 +356,10 @@ impl<P: WorldPos3> World3dCore<P> {
             }
             self.broad.chunks_changed = true;
         }
-        let reindex = !Arc::ptr_eq(&self.s.sets.sleeping_sets, &snap.s.sets.sleeping_sets);
+        let reindex = !Arc::ptr_eq(
+            self.s.sets.sleeping_directory(),
+            snap.s.sets.sleeping_directory(),
+        );
         if let Some(pools) = next {
             self.pools.install_cow(pools);
         }
@@ -355,7 +370,7 @@ impl<P: WorldPos3> World3dCore<P> {
             for list in &mut self.broad.supports {
                 list.clear();
             }
-            for slab in snap.s.sets.sleeping_sets.iter().flatten() {
+            for slab in snap.s.sets.sleeping_directory().iter().flatten() {
                 self.index_slab(slab, true);
             }
         }
@@ -381,7 +396,7 @@ impl<P: WorldPos3> World3dCore<P> {
         self.broad.cold_changed = cold_changed;
         for i in 0..self.s.sets.awake_set.sims.len() {
             let b = self.s.sets.awake_set.sims[i];
-            self.islands.add_body(b.id.index, true);
+            self.islands.try_add_body(b.id.index, true)?;
             let mut next = b.head;
             while let Some(id) = next {
                 let sh = self.s.shape(id)?;
@@ -595,8 +610,8 @@ impl<P: WorldPos3> World3dCore<P> {
             }
         }
         constraints(&mut h, &s.contacts, &s.links)?;
-        h.push_u64(s.sets.sleeping_sets.len() as u64);
-        for slab in s.sets.sleeping_sets.iter() {
+        h.push_u64(s.sets.sleeping_directory().len() as u64);
+        for slab in s.sets.sleeping_directory().iter() {
             h.push_u32(slab.is_some() as u32);
             if let Some(b) = slab {
                 constraints(&mut h, &b.contacts, &b.joints)?;
@@ -886,15 +901,16 @@ impl<P: WorldPos3> World3dCore<P> {
         snap.limits = self.limits;
         snap.pages = self.pages;
         snap.cold_changed = self.broad.cold_changed;
-        let (epoch, dirty) = (self.epoch, self.dirty);
+        let (epoch, kind, dirty) = (self.epoch, self.epoch_kind, self.dirty);
+        j.moves.clone_from(&self.moves);
+        j.candidates.clone_from(&self.broad.candidates);
         if preserve_reads {
             // Public closures can inspect the previous publication. Internal steps
             // only need spare output buffers and can avoid copying it.
             j.events.contacts.clone_from(&self.events.contacts);
             j.events.sensors.clone_from(&self.events.sensors);
             j.events.quarantined.clone_from(&self.events.quarantined);
-            j.moves.clone_from(&self.moves);
-            j.candidates.clone_from(&self.broad.candidates);
+
             j.log.clear();
             for entry in self.log.entries() {
                 j.log.record(entry.step_index, entry.stage, entry.digest);
@@ -911,12 +927,11 @@ impl<P: WorldPos3> World3dCore<P> {
             match self.restore_core(snap, undo.original) {
                 Ok(()) => {
                     self.epoch = epoch;
+                    self.epoch_kind = kind;
                     self.dirty = dirty;
                     restored = true;
-                    if preserve_reads {
-                        self.moves.clone_from(&j.moves);
-                        self.broad.candidates.clone_from(&j.candidates);
-                    }
+                    self.moves.clone_from(&j.moves);
+                    self.broad.candidates.clone_from(&j.candidates);
                 }
                 Err(error) => result = Err(error),
             }
@@ -998,7 +1013,7 @@ mod tests {
             assert!(Arc::get_mut(&mut s.ids).is_some());
             assert!(Arc::get_mut(&mut s.cold).is_some());
             assert!(Arc::get_mut(&mut s.chunks).is_some());
-            assert_eq!(Arc::strong_count(&s.sets.sleeping_sets), 1);
+            assert_eq!(Arc::strong_count(s.sets.sleeping_directory()), 1);
             assert!(
                 s.slots
                     .try_get_mut_pooled(0, &mut CowPagePool::default())

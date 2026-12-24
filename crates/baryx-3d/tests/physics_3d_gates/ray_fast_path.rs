@@ -115,7 +115,7 @@ fn closest_matches_ordered_collector_before_and_after_publication() {
                         10.,
                         QueryFilter3d {
                             collision,
-                            exclude_sensors: true,
+                            sensor_mode: baryx_core::SensorMode::Exclude,
                             ..all
                         },
                     );

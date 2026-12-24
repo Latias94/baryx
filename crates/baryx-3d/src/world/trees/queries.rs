@@ -8,7 +8,7 @@ impl<P: WorldPos3> World3dCore<P> {
         mut visit: impl FnMut(ArticulationLinkId, &Shape3d, Transform3),
     ) -> Res {
         finite(valid_pos(origin))?;
-        self.filtered_links(origin, filter.into(), |id, c, t| {
+        self.filtered_links(origin, filter.into(), |id, c, t, _| {
             visit(id, &c.desc.shape, t)
         })
     }
@@ -130,9 +130,9 @@ impl<P: WorldPos3> World3dCore<P> {
         &self,
         origin: P,
         f: QueryFilter3d,
-        mut visit: impl FnMut(ArticulationLinkId, &Collider, Transform3),
+        mut visit: impl FnMut(ArticulationLinkId, &Collider, Transform3, DVec3),
     ) -> Res {
-        if f.body_types & 4 == 0 || !f.sensor_mode.accepts(false, f.exclude_sensors) {
+        if f.body_types & 4 == 0 || !f.sensor_mode.accepts(false) {
             return Ok(());
         }
         for e in &self.s.trees.entries {
@@ -142,8 +142,9 @@ impl<P: WorldPos3> World3dCore<P> {
                 .filter(|c| Some(c.id) != f.exclude_shape && f.collision.matches(c.desc.filter))
             {
                 let mut t = e.tree.link_world_pose(c.link)? * c.desc.local_transform;
-                t.p += e.origin.sub_to_f32(origin);
-                visit(ArticulationLinkId(e.id, c.link), c, t);
+                let relative = host::subtract(e.origin.to_dvec3(), origin.to_dvec3()).offset(t.p);
+                t.p = relative.sub_to_f32(DVec3::ZERO);
+                visit(ArticulationLinkId(e.id, c.link), c, t, relative);
             }
         }
         Ok(())
@@ -176,7 +177,7 @@ impl<P: WorldPos3> World3dCore<P> {
             true
         })?;
         let origin = P::from_dvec3(ray.origin.to_dvec3());
-        self.filtered_links(origin, f, |id, c, t| {
+        self.filtered_links(origin, f, |id, c, t, _| {
             let target = QueryTarget3d::ArticulationLink(id);
             if let Some(h) = geom::raycast_shape_3d(
                 &c.desc.shape,
@@ -226,28 +227,36 @@ impl<P: WorldPos3> World3dCore<P> {
             p: Vec3::ZERO,
             q: rotation(start.q)?,
         };
-        self.filtered_links(start.p, f, |id, c, t| {
+        let origin = start.p.to_dvec3();
+        let point =
+            |v: DVec3| P::from_dvec3(DVec3::new(origin.x + v.x, origin.y + v.y, origin.z + v.z));
+        self.filtered_links(start.p, f, |id, c, t, relative| {
             let target = QueryTarget3d::ArticulationLink(id);
-            if let Some(h) = geom::cast_shape_3d(
+            geom::visit_wide_cast_hits_3d(
                 shape,
                 a,
                 delta,
+                Vec3::ZERO,
                 &c.desc.shape,
-                t,
-                1.,
+                relative,
+                t.q,
                 self.s.config.simd_mode,
-            ) && best.is_none_or(|old| {
-                (h.precise_fraction, target, c.id) < (old.fraction, old.target, old.shape_id)
-            }) {
-                best = Some(UnifiedShapeCastHit3d {
-                    target,
-                    fraction: h.precise_fraction,
-                    witness_query: start.p.add_f32(h.witness_query),
-                    witness_target: start.p.add_f32(h.witness_target),
-                    contact_normal: h.contact_normal,
-                    shape_id: c.id,
-                });
-            }
+                |h| {
+                    if best.is_none_or(|old| {
+                        (h.precise_fraction, target, c.id)
+                            < (old.fraction, old.target, old.shape_id)
+                    }) {
+                        best = Some(UnifiedShapeCastHit3d {
+                            target,
+                            fraction: h.precise_fraction,
+                            witness_query: point(h.precise_witnesses[0]),
+                            witness_target: point(h.precise_witnesses[1]),
+                            contact_normal: h.contact_normal,
+                            shape_id: c.id,
+                        });
+                    }
+                },
+            );
         })?;
         Ok(best)
     }

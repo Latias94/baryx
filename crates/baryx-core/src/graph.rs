@@ -10,9 +10,7 @@
 //! Because assignment depends solely on canonical constraint ordering and per-body bitmasks, color
 //! assignments are strictly independent of SIMD width (`W4`/`W8`) and worker thread count (`1..=16`).
 //!
-//! Out-of-domain owners leave the graph unchanged. The legacy rigid APIs return the overflow
-//! index in this case without inserting a constraint. Use the `try_*` APIs to distinguish a
-//! capacity error from a successful insertion into the overflow bucket.
+//! Out-of-domain owners return a capacity error without inserting a constraint.
 
 use alloc::vec::Vec;
 use baryx_foundation::error::PhysicsError;
@@ -157,13 +155,6 @@ impl ConstraintGraph {
         }
     }
 
-    /// Ensures `body_color_masks` covers at least `body_capacity` body slots without reallocating
-    /// when capacity is already sufficient.
-    #[inline]
-    pub fn ensure_body_capacity(&mut self, body_capacity: usize) {
-        let _ = self.try_ensure_body_capacity(body_capacity);
-    }
-
     /// Extends the mask array or reports an unsupported dense capacity.
     pub fn try_ensure_body_capacity(&mut self, body_capacity: usize) -> Result<(), PhysicsError> {
         check_dense_len(body_capacity)?;
@@ -203,11 +194,7 @@ impl ConstraintGraph {
             src.copy_into(target);
         }
     }
-    /// Reserves a rigid-only color without constructing a temporary owner list.
-    pub fn reserve_color(&mut self, bodies: &[u32]) -> usize {
-        self.try_reserve_color(bodies)
-            .unwrap_or(OVERFLOW_COLOR_INDEX)
-    }
+
     /// Reserves a color or rejects out-of-domain rigid owners without changing the graph.
     pub fn try_reserve_color(&mut self, bodies: &[u32]) -> Result<usize, PhysicsError> {
         if let &[a, b] = bodies
@@ -227,11 +214,7 @@ impl ConstraintGraph {
         }
         self.reserve(bodies.iter().copied().map(SolverOwner::Rigid))
     }
-    /// Reserves a conflict-free color across both independent owner namespaces.
-    pub fn reserve_color_owners(&mut self, owners: &[SolverOwner]) -> usize {
-        self.try_reserve_color_owners(owners)
-            .unwrap_or(OVERFLOW_COLOR_INDEX)
-    }
+
     /// Checks both owner namespaces before growing either mask array.
     pub fn try_reserve_color_owners(
         &mut self,
@@ -303,22 +286,14 @@ impl ConstraintGraph {
             });
         }
     }
-    /// Assigns a convex contact to a rigid-only color.
-    pub fn add_contact(&mut self, index: u32, bodies: &[u32]) -> usize {
-        self.try_add_contact(index, bodies)
-            .unwrap_or(OVERFLOW_COLOR_INDEX)
-    }
+
     /// Adds a contact only if all body indices fit the dense domain.
     pub fn try_add_contact(&mut self, index: u32, bodies: &[u32]) -> Result<usize, PhysicsError> {
         let color = self.try_reserve_color(bodies)?;
         self.insert(color, bodies.len() == 1, |b| b.contacts.push(index));
         Ok(color)
     }
-    /// Assigns a joint to a rigid-only color.
-    pub fn add_joint(&mut self, index: u32, bodies: &[u32]) -> usize {
-        self.try_add_joint(index, bodies)
-            .unwrap_or(OVERFLOW_COLOR_INDEX)
-    }
+
     /// Adds a joint only if all body indices fit the dense domain.
     pub fn try_add_joint(&mut self, index: u32, bodies: &[u32]) -> Result<usize, PhysicsError> {
         let color = self.try_reserve_color(bodies)?;
@@ -342,17 +317,7 @@ impl ConstraintGraph {
         });
         Ok(Some(color))
     }
-    /// Adds a mesh pair as one lane irrespective of its manifold count.
-    pub fn add_mesh_contact(
-        &mut self,
-        index: u32,
-        count: u8,
-        owners: &[SolverOwner],
-    ) -> Option<usize> {
-        self.try_add_mesh_contact(index, count, owners)
-            .ok()
-            .flatten()
-    }
+
     /// Rejects unsupported owners and returns Ok(None) for invalid manifold counts.
     pub fn try_add_mesh_contact(
         &mut self,
@@ -432,7 +397,7 @@ mod tests {
     #[test]
     fn sparse_owner_failure_keeps_masks_and_buckets_unchanged() {
         let mut graph = ConstraintGraph::new();
-        graph.add_contact(0, &[0, 1]);
+        graph.try_add_contact(0, &[0, 1]).unwrap();
         let before = graph.clone();
         let huge = 0x2000_0000;
         let owners = [SolverOwner::Rigid(9), SolverOwner::Articulation(huge)];
@@ -442,8 +407,6 @@ mod tests {
         assert_eq!(graph.try_add_contact(1, &[huge]), Err(error));
         assert_eq!(graph.try_add_joint(2, &[9, 9, huge]), Err(error));
         assert_eq!(graph.try_add_mesh_contact(3, 1, &owners), Err(error));
-        assert_eq!(graph.add_contact(4, &[0, huge]), OVERFLOW_COLOR_INDEX);
-        assert_eq!(graph.add_mesh_contact(5, 1, &owners), None);
         assert_eq!(graph.body_color_masks, before.body_color_masks);
         assert_eq!(graph.articulation_masks, before.articulation_masks);
         assert_eq!(graph.colors, before.colors);
@@ -456,19 +419,19 @@ mod tests {
         let mut graph = ConstraintGraph::new();
 
         // Ground contacts on body 0 should land on 30, then 29, then 28.
-        assert_eq!(graph.add_contact(0, &[0]), 30);
-        assert_eq!(graph.add_contact(1, &[0]), 29);
-        assert_eq!(graph.add_contact(2, &[0]), 28);
+        assert_eq!(graph.try_add_contact(0, &[0]).unwrap(), 30);
+        assert_eq!(graph.try_add_contact(1, &[0]).unwrap(), 29);
+        assert_eq!(graph.try_add_contact(2, &[0]).unwrap(), 28);
 
         // Dynamic-dynamic contacts between bodies (0, 1) and (2, 3) both fit in color 0.
-        assert_eq!(graph.add_contact(3, &[0, 1]), 0);
-        assert_eq!(graph.add_contact(4, &[2, 3]), 0);
+        assert_eq!(graph.try_add_contact(3, &[0, 1]).unwrap(), 0);
+        assert_eq!(graph.try_add_contact(4, &[2, 3]).unwrap(), 0);
 
         // Another edge touching body 1 moves to color 1.
-        assert_eq!(graph.add_contact(5, &[1, 2]), 1);
+        assert_eq!(graph.try_add_contact(5, &[1, 2]).unwrap(), 1);
 
         // Joint touching body 0 and 1 cannot share color 0 with contact 3 -> lands on color 1 or 2.
-        let j_color = graph.add_joint(0, &[0, 1]);
+        let j_color = graph.try_add_joint(0, &[0, 1]).unwrap();
         assert_eq!(j_color, 2);
     }
 
@@ -476,7 +439,7 @@ mod tests {
     fn saturated_hub_body_spills_cleanly_into_overflow_color_31() {
         let mut graph = ConstraintGraph::new();
         for i in 0..30u32 {
-            let c = graph.add_contact(i, &[0, i + 1]);
+            let c = graph.try_add_contact(i, &[0, i + 1]).unwrap();
             if (i as usize) < DYNAMIC_COLOR_COUNT {
                 assert_eq!(c, i as usize);
             } else {
@@ -489,7 +452,7 @@ mod tests {
         // without intruding into dynamic colors `0..24`.
         let mut static_graph = ConstraintGraph::new();
         for i in 0..9u32 {
-            let c = static_graph.add_contact(i, &[0]);
+            let c = static_graph.try_add_contact(i, &[0]).unwrap();
             if i < 7 {
                 assert_eq!(c, 30 - i as usize);
             } else {
@@ -500,9 +463,12 @@ mod tests {
         assert!(static_graph.get_color(OVERFLOW_COLOR_INDEX).is_some());
 
         // Duplicate body indices in a single constraint must always spill to overflow color 31.
-        assert_eq!(static_graph.add_contact(99, &[4, 4]), OVERFLOW_COLOR_INDEX);
         assert_eq!(
-            static_graph.add_joint(100, &[1, 2, 1]),
+            static_graph.try_add_contact(99, &[4, 4]).unwrap(),
+            OVERFLOW_COLOR_INDEX
+        );
+        assert_eq!(
+            static_graph.try_add_joint(100, &[1, 2, 1]).unwrap(),
             OVERFLOW_COLOR_INDEX
         );
     }
@@ -518,16 +484,17 @@ mod tests {
             .owner()
             .unwrap();
             assert_eq!(
-                g.reserve_color_owners(&[tree, SolverOwner::Rigid(link)]),
+                g.try_reserve_color_owners(&[tree, SolverOwner::Rigid(link)])
+                    .unwrap(),
                 link as usize
             );
         }
         g.clear_preserving_capacity();
         for i in 0..25 {
-            g.add_contact(i, &[0, i + 1]);
+            g.try_add_contact(i, &[0, i + 1]).unwrap();
         }
         for i in 25..33 {
-            g.add_contact(i, &[0]);
+            g.try_add_contact(i, &[0]).unwrap();
         }
         let stages: Vec<_> = g.ordered_color_stages().collect();
         assert_eq!(
@@ -538,7 +505,8 @@ mod tests {
         assert_eq!(stages[25].0, ColorStage::Static(24));
         assert_eq!(stages[32].1.contacts, [32]);
         for (i, n) in [(1, 8), (2, 2), (3, 4), (4, 2)] {
-            g.add_mesh_contact(i, n, &[SolverOwner::Articulation(i)]);
+            g.try_add_mesh_contact(i, n, &[SolverOwner::Articulation(i)])
+                .unwrap();
         }
         g.sort_mesh_contacts();
         assert_eq!(g.color(30).mesh_contacts, [(2, 2), (4, 2), (3, 4), (1, 8)]);

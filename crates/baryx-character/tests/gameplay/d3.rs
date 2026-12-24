@@ -568,7 +568,7 @@ fn replay_motion(simd_mode: SimdMode) -> Vec<([u8; 32], [u8; 32])> {
     let position = controller.position();
     let support = controller.ground_position();
     let shift = Vec3::new(16., 1., -4.);
-    controller.on_shift_origin_3d(shift);
+    controller.on_shift_origin_3d(shift.to_dvec3()).unwrap();
     assert_eq!(controller.position(), position - shift);
     assert_eq!(controller.ground_position(), support - shift);
     expected

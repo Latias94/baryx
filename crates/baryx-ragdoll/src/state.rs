@@ -1,5 +1,5 @@
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
-use baryx_3d::{PhysicsError, Quat, Vec3, WorldExtension};
+use baryx_3d::{PhysicsError, Quat, WorldExtension};
 use baryx_foundation::hash::CanonicalHasher;
 use core::{
     hint::spin_loop,
@@ -253,6 +253,4 @@ impl WorldExtension for PoolExtension {
             slot.lock().visit(|word| hasher.push_u32(word));
         }
     }
-
-    fn on_shift_origin_3d(&mut self, _: Vec3) {}
 }

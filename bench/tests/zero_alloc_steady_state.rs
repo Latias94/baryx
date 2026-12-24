@@ -15,7 +15,7 @@ fn step_snapshot_restore_and_raycast_perform_zero_steady_state_allocations() {
         enable_sleeping: false,
         ..SolverConfig::default()
     };
-    let mut world = World2d::with_config(Vec2::new(0.0, -9.81), config);
+    let mut world = World2d::try_with_config(Vec2::new(0.0, -9.81), config).unwrap();
 
     let floor = world
         .create_body(BodyDesc2d::static_at(Vec2::new(0.0, -0.5)))
@@ -61,7 +61,7 @@ fn step_snapshot_restore_and_raycast_perform_zero_steady_state_allocations() {
         world.step(1.0 / 60.0, &sched).unwrap();
     }
     world.capture_snapshot(&mut snap);
-    world.restore_snapshot(&snap);
+    world.restore_snapshot(&snap).unwrap();
     let _ = world.cast_ray(ray, CollisionFilter::ALL);
     world.query_aabb(query_box, CollisionFilter::ALL, &mut query_out);
     world.overlap_point(Vec2::new(0.0, -0.5), CollisionFilter::ALL, &mut query_out);
@@ -81,7 +81,7 @@ fn step_snapshot_restore_and_raycast_perform_zero_steady_state_allocations() {
     for _ in 0..5 {
         world.step(1.0 / 60.0, &sched).unwrap();
     }
-    world.restore_snapshot(&snap);
+    world.restore_snapshot(&snap).unwrap();
     let post_rb_hit = world.cast_ray(ray, CollisionFilter::ALL);
     assert!(post_rb_hit.is_some());
     for _ in 0..5 {

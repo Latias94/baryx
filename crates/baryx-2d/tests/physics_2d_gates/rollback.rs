@@ -81,7 +81,7 @@ fn set_config_validates_before_replacing_any_field() {
 
 #[test]
 fn destruction_queues_both_ends_once_across_slot_reuse_and_rollback() {
-    let mut world = World2d::with_config(Vec2::ZERO, SolverConfig::default());
+    let mut world = World2d::try_with_config(Vec2::ZERO, SolverConfig::default()).unwrap();
     let solid = world.create_body(BodyDesc2d::static_at(Vec2::X)).unwrap();
     let a = world.attach_shape(solid, circle(0.5)).unwrap();
     let visitor = world.create_body(BodyDesc2d::default()).unwrap();
@@ -142,7 +142,7 @@ fn destruction_queues_both_ends_once_across_slot_reuse_and_rollback() {
         world.step(DT, &InlineScheduler).unwrap();
         assert!(world.events().contacts.is_empty());
         assert!(world.events().sensors.is_empty());
-        world.restore_snapshot(&pending);
+        world.restore_snapshot(&pending).unwrap();
     }
 }
 
@@ -289,7 +289,7 @@ fn hybrid_digest_preserves_world_precision_and_pending_exits() {
         w.step(DT, &InlineScheduler).unwrap();
         assert_eq!(w.events().sensors.len(), 1);
         assert!(!w.events().sensors[0].entered);
-        w.restore_snapshot(&saved);
+        w.restore_snapshot(&saved).unwrap();
     }
 }
 
@@ -318,7 +318,7 @@ fn nested_replay_matches_confirmed_ticks_over_10_000_steps() {
     predicted.attach_shape(id, circle(0.5)).unwrap();
     let mut oracle = predicted.clone();
     let mut confirmed = World2d::new();
-    let mut ring = RollbackRing::with_capacity(16);
+    let mut ring = RollbackRing::try_with_capacity(16).unwrap();
     predicted.capture_snapshot(ring.next_capture_slot());
     let mut inputs = vec![0.0; 10_000];
     let mut arrival = 8;
@@ -329,7 +329,9 @@ fn nested_replay_matches_confirmed_ticks_over_10_000_steps() {
         if tick == arrival {
             let delay = 1 + sequence % 8;
             inputs[(tick - delay) as usize] += 0.25;
-            predicted.restore_snapshot(ring.find_step(tick - delay).unwrap());
+            predicted
+                .restore_snapshot(ring.find_step(tick - delay).unwrap())
+                .unwrap();
             ring.truncate_after(tick - delay);
             // A second, earlier correction arrives during replay, before catching up.
             if delay > 2 && delay < 8 {
@@ -337,7 +339,9 @@ fn nested_replay_matches_confirmed_ticks_over_10_000_steps() {
                 predicted.capture_snapshot(ring.next_capture_slot());
                 let earlier = tick - delay - 1;
                 inputs[earlier as usize] += 0.125;
-                predicted.restore_snapshot(ring.find_step(earlier).unwrap());
+                predicted
+                    .restore_snapshot(ring.find_step(earlier).unwrap())
+                    .unwrap();
                 ring.truncate_after(earlier);
             }
             while predicted.step_index() < tick {
@@ -350,7 +354,9 @@ fn nested_replay_matches_confirmed_ticks_over_10_000_steps() {
         // No later packet can change inputs eight ticks behind the prediction frontier.
         if tick > 8 {
             advance(&mut oracle, id, &inputs);
-            confirmed.restore_snapshot(ring.find_step(tick - 8).unwrap());
+            confirmed
+                .restore_snapshot(ring.find_step(tick - 8).unwrap())
+                .unwrap();
             assert_eq!(
                 exact(&confirmed),
                 exact(&oracle),
@@ -361,7 +367,9 @@ fn nested_replay_matches_confirmed_ticks_over_10_000_steps() {
     }
     while oracle.step_index() < predicted.step_index() {
         advance(&mut oracle, id, &inputs);
-        confirmed.restore_snapshot(ring.find_step(oracle.step_index()).unwrap());
+        confirmed
+            .restore_snapshot(ring.find_step(oracle.step_index()).unwrap())
+            .unwrap();
         assert_eq!(exact(&confirmed), exact(&oracle));
     }
     assert_eq!(exact(&predicted), exact(&oracle));

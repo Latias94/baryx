@@ -63,7 +63,7 @@ fn filtered_queries() {
     assert!(
         cast(QueryFilter2d {
             sensor_mode: SensorMode::Only,
-            exclude_sensors: true,
+            exclude_shape: Some(shapes[1]),
             ..all
         })
         .is_none()
@@ -125,7 +125,7 @@ fn contacts_and_rollback() {
     let mut sink = Sink::default();
     w.debug_draw(DebugDrawFlags::ALL, &mut sink);
     assert!(sink.lines > 0 && sink.points.len() > 2);
-    w.try_restore_snapshot(&snap).unwrap();
+    w.restore_snapshot(&snap).unwrap();
     assert_eq!(digest(&w), initial);
     assert!(w.is_body_pair_ignored(a, b));
     w.destroy_body(b).unwrap();
@@ -209,7 +209,7 @@ fn properties_and_joints() {
     assert_eq!(w.body_velocity(a).unwrap(), (Vec2::Y, 1.));
     w.step_default(DT).unwrap();
     assert_ne!(digest(&w), before);
-    w.try_restore_snapshot(&snap).unwrap();
+    w.restore_snapshot(&snap).unwrap();
     assert_eq!(w.joint_desc(j), Some(&original));
     assert_eq!(digest(&w), before);
     w.set_body_sleeping(b, false).unwrap();
@@ -257,7 +257,7 @@ fn steady_state() {
         w.capture_snapshot(&mut snapshot);
         w.step_default(DT).unwrap();
         assert!(w.cast_ray(ray(), QueryFilter2d::ALL).is_some());
-        w.try_restore_snapshot(&snapshot).unwrap();
+        w.restore_snapshot(&snapshot).unwrap();
     };
     for _ in 0..8 {
         run();
@@ -307,7 +307,7 @@ fn dimension_specific() {
     assert!(w.body_transform(id).unwrap().p.y < 0.);
     w.set_body_type(id, BodyType::Static).unwrap();
     assert_eq!(w.awake_dynamic_body_count(), 0);
-    w.try_restore_snapshot(&snap).unwrap();
+    w.restore_snapshot(&snap).unwrap();
     assert_eq!(digest(&w), hash);
     assert_eq!(w.is_body_enabled(id), Some(false));
     assert_eq!(w.body_type(id), Some(BodyType::Dynamic));
@@ -339,7 +339,7 @@ fn static_floor_then_start_asleep_stays_asleep() {
     w.step_default(DT).unwrap();
     assert_eq!(w.is_body_awake(sleeper), Some(false));
     assert_eq!(w.awake_dynamic_body_count(), 0);
-    w.try_restore_snapshot(&snap).unwrap();
+    w.restore_snapshot(&snap).unwrap();
     assert_eq!(digest(&w), d0);
     w.step_default(DT).unwrap();
     assert_eq!(w.is_body_awake(sleeper), Some(false));

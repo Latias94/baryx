@@ -18,7 +18,7 @@ fn at(p: V) -> T {
     }
 }
 fn empty() -> World2d {
-    World2d::with_config(V::ZERO, Default::default())
+    World2d::try_with_config(V::ZERO, Default::default()).unwrap()
 }
 fn add(w: &mut World2d, d: BodyDesc2d, s: ShapeDesc2d) -> (BodyId, ShapeId) {
     let b = w.create_body(d).unwrap();
@@ -200,7 +200,7 @@ fn invalid_row_rolls_back_and_round_trips() {
         assert_eq!(w.extension::<Rows>(42).unwrap().ticks, 0);
         let mut s = World2dSnapshot::default();
         w.capture_snapshot(&mut s);
-        w.try_restore_snapshot(&s).unwrap();
+        w.restore_snapshot(&s).unwrap();
         assert_eq!(exact(&w), hash);
     }
 }
@@ -302,7 +302,7 @@ fn articulation_dependencies_are_hashed_and_rebuilt() {
         let hash = exact(&w);
         advance(&mut w, 1);
         let next = exact(&w);
-        w.try_restore_snapshot(&s).unwrap();
+        w.restore_snapshot(&s).unwrap();
         assert_eq!(exact(&w), hash);
         advance(&mut w, 1);
         assert_eq!(exact(&w), next);
@@ -418,7 +418,7 @@ fn disabled_pair_latch_survives_until_separation() {
     w.capture_snapshot(&mut snap);
     tick(&mut w, 1);
     let h = exact(&w);
-    w.try_restore_snapshot(&snap).unwrap();
+    w.restore_snapshot(&snap).unwrap();
     tick(&mut w, 1);
     assert_eq!(exact(&w), h);
     w.set_body_transform(b, at(V::X * 4.)).unwrap();
@@ -507,13 +507,14 @@ fn rotating_kinematic_bar_transfers_contact_velocity() {
 #[test]
 fn targeted_half_turn_sweeps_eccentric_circle_past_120_degrees() {
     let run = |substeps| {
-        let mut w = World2d::with_config(
+        let mut w = World2d::try_with_config(
             V::ZERO,
             SolverConfig {
                 substeps,
                 ..Default::default()
             },
-        );
+        )
+        .unwrap();
         let mut eccentric = disk(0.2);
         eccentric.local_transform.p = V::X * 2.;
         let (kinematic, _) = add(&mut w, BodyDesc2d::kinematic_at(V::ZERO), eccentric);
@@ -538,13 +539,14 @@ fn targeted_half_turn_sweeps_eccentric_circle_past_120_degrees() {
 }
 
 fn one_step() -> World2d {
-    World2d::with_config(
+    World2d::try_with_config(
         V::ZERO,
         SolverConfig {
             substeps: 1,
             ..Default::default()
         },
     )
+    .unwrap()
 }
 #[test]
 fn spinning_bar_commits_impact_pose() {
@@ -857,7 +859,8 @@ fn sleeping_block_actuates_on_requested_tick() {
 #[test]
 fn hybrid_continuous_failure_restores_earlier_body() {
     use baryx_2d::foundation::math::DVec2;
-    let mut w = World2dF64::with_origin(DVec2::new(1e8, 1e8), V::ZERO, Default::default());
+    let mut w =
+        World2dF64::try_with_origin(DVec2::new(1e8, 1e8), V::ZERO, Default::default()).unwrap();
     let first = w.create_body(BodyDesc2d::dynamic_at(V::X * 10.)).unwrap();
     w.attach_shape(first, disk(0.5)).unwrap();
     w.set_body_velocity(first, V::X, 0.).unwrap();
@@ -917,7 +920,7 @@ fn solved_motor_replays_across_widths_and_workers() {
             let mut snap = World2dSnapshot::default();
             w.capture_snapshot(&mut snap);
             for _ in 0..2 {
-                w.try_restore_snapshot(&snap).unwrap();
+                w.restore_snapshot(&snap).unwrap();
                 w.step(DT, &scheduler).unwrap();
                 let h = exact(&w);
                 assert_eq!(*reference.get_or_insert(h), h);

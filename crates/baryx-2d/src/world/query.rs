@@ -14,16 +14,13 @@ pub struct QueryFilter2d {
     /// Bilateral category masks.
     pub collision: CollisionFilter,
 
-    /// Skip triggers.
-    pub exclude_sensors: bool,
-
     /// Ignore every fixture of this body.
     pub exclude_body: Option<BodyId>,
     /// Additional whole-body exclusions.
     pub excluded_bodies: [Option<BodyId>; 4],
     /// Exclude only this shape generation.
     pub exclude_shape: Option<ShapeId>,
-    /// Trigger selection. The legacy exclusion flag takes precedence.
+    /// Trigger selection.
     pub sensor_mode: SensorMode,
     /// Static = 1, kinematic = 2, dynamic = 4.
     pub body_types: u8,
@@ -48,7 +45,7 @@ impl QueryFilter2d {
             && self.exclude_shape.is_none_or(|id| {
                 id.index != index || w.shape_ids.generation_of(index) != Some(id.generation)
             })
-            && self.sensor_mode.accepts(s.is_sensor, self.exclude_sensors)
+            && self.sensor_mode.accepts(s.is_sensor)
             && s.filter.matches(self.collision)
             && w.body_slots
                 .get(s.body_id.index as usize)
@@ -57,7 +54,6 @@ impl QueryFilter2d {
     /// Include all body types and sensors.
     pub const ALL: Self = Self {
         collision: CollisionFilter::ALL,
-        exclude_sensors: false,
         exclude_body: None,
         excluded_bodies: [None; 4],
         exclude_shape: None,
@@ -262,7 +258,6 @@ impl Frame<'_> {
         // Published leaves already exclude disabled bodies and test both
         // collision masks. Avoid chasing body metadata for unrestricted queries.
         let unrestricted = filter.body_types == 7
-            && !filter.exclude_sensors
             && filter.sensor_mode == SensorMode::Include
             && filter.exclude_body.is_none()
             && filter.exclude_shape.is_none()

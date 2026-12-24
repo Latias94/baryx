@@ -80,15 +80,13 @@ impl Chunks {
 pub struct QueryFilter3d {
     /// Bilateral layer masks.
     pub collision: CollisionFilter,
-    /// Ignore triggers.
-    pub exclude_sensors: bool,
     /// Ignore an entire compound.
     pub exclude_body: Option<BodyId>,
     /// Additional whole-body exclusions.
     pub excluded_bodies: [Option<BodyId>; 4],
     /// Exclude only this shape generation.
     pub exclude_shape: Option<ShapeId>,
-    /// Trigger selection. The legacy exclusion flag takes precedence.
+    /// Trigger selection.
     pub sensor_mode: SensorMode,
     /// Static, kinematic and dynamic bits, respectively.
     pub body_types: u8,
@@ -108,7 +106,6 @@ impl QueryFilter3d {
     /// Accept all objects.
     pub const ALL: Self = Self {
         collision: CollisionFilter::ALL,
-        exclude_sensors: false,
         exclude_body: None,
         excluded_bodies: [None; 4],
         exclude_shape: None,
@@ -125,9 +122,7 @@ impl QueryFilter3d {
             && self.body_types & (1 << s.body_type() as u8) != 0
             && !self.excluded_bodies.contains(&Some(sh.owner))
             && self.exclude_shape != Some(sh.id)
-            && self
-                .sensor_mode
-                .accepts(sh.data().is_sensor, self.exclude_sensors)
+            && self.sensor_mode.accepts(sh.data().is_sensor)
             && self.collision.matches(sh.data().filter)
     }
 }
@@ -203,9 +198,15 @@ impl<P: WorldPos3> World3dCore<P> {
     pub fn static_revision(&self) -> u64 {
         self.s.chunks.revision
     }
+    fn normalize_chunk(blas: &mut StaticChunkBvh4_3d) -> Res<P> {
+        let position = P::from_dvec3(blas.origin);
+        finite(valid_pos(position))?;
+        blas.origin = position.to_dvec3();
+        Ok(position)
+    }
     /// Mount solid axis-aligned slab leaves. Leaf IDs must be unique within the chunk.
-    pub fn mount_static_chunk(&mut self, blas: StaticChunkBvh4_3d) -> Res<StaticChunkId> {
-        finite(valid_pos(P::from_dvec3(blas.origin)))?;
+    pub fn mount_static_chunk(&mut self, mut blas: StaticChunkBvh4_3d) -> Res<StaticChunkId> {
+        let position = Self::normalize_chunk(&mut blas)?;
         check(blas.is_static_blas() && blas.tree.leaf_count() > 0)?;
         self.broad.static_wakes.clear();
         let mut leaves = Vec::new();
@@ -233,7 +234,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 pooled(&mut self.s.shapes, i, &mut self.pools.cow.shape, true)?;
             }
         }
-        let body = self.create_body(BodyDesc3d::static_at(P::from_dvec3(blas.origin)))?;
+        let body = self.create_body(BodyDesc3d::static_at(position))?;
         for l in blas.tree.leaves() {
             let mut d = ShapeDesc3d::new(Shape3d::Box(Box3d {
                 half_extents: (l.bounds.max - l.bounds.min) * 0.5,
@@ -303,11 +304,11 @@ impl<P: WorldPos3> World3dCore<P> {
     /// Explicit same-tick spatial publication.
     pub fn sync_queries(&mut self) -> Res<QueryView3d<'_, P>> {
         self.publish()?;
-        Ok(QueryView3d {
-            world: self,
-            epoch: self.epoch,
-            kind: QueryEpoch3d::Synced,
-        })
+        if self.broad.keys.len() > self.broad.table.len() {
+            self.broad.compact_keys();
+        }
+        self.epoch_kind = QueryEpoch3d::Synced;
+        self.query_view()
     }
     /// Borrow a coherent publication. Pending writes require sync_queries first.
     pub fn query_view(&self) -> Res<QueryView3d<'_, P>> {
@@ -317,7 +318,7 @@ impl<P: WorldPos3> World3dCore<P> {
         Ok(QueryView3d {
             world: self,
             epoch: self.epoch,
-            kind: QueryEpoch3d::Committed,
+            kind: self.epoch_kind,
         })
     }
     pub(super) fn visit(

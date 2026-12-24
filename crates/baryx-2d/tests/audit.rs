@@ -18,7 +18,7 @@ use baryx_2d::{BodyDesc2d, JointDesc2d, JointKind2d, ShapeDesc2d, World2d};
 const DT: f32 = 1.0 / 60.0;
 
 fn world() -> World2d {
-    World2d::with_config(Vec2::ZERO, SolverConfig::default())
+    World2d::try_with_config(Vec2::ZERO, SolverConfig::default()).unwrap()
 }
 
 fn circle(r: f32) -> ShapeDesc2d {
@@ -330,7 +330,8 @@ fn tiny_mass_has_physical_inverse() {
 #[test]
 fn sub_ulp_motion_accumulates_in_world_coordinates() {
     use baryx_2d::{World2dF64, foundation::math::DVec2};
-    let mut w = World2dF64::with_origin(DVec2::ZERO, Vec2::ZERO, SolverConfig::default());
+    let mut w =
+        World2dF64::try_with_origin(DVec2::ZERO, Vec2::ZERO, SolverConfig::default()).unwrap();
     let b = w
         .create_body_f64(
             DVec2::new(1_000_000.0, 0.0),
@@ -348,14 +349,16 @@ fn sub_ulp_motion_accumulates_in_world_coordinates() {
 }
 
 #[test]
-fn infallible_constructor_recovers_but_strict_configuration_is_atomic() {
+fn strict_configuration_is_atomic() {
     let bad = SolverConfig {
         substeps: 0,
         ..Default::default()
     };
-    let mut w = World2d::with_config(Vec2::new(f32::NAN, 0.0), bad);
-    assert_eq!(w.gravity(), Vec2::ZERO);
-    assert_eq!(*w.config(), SolverConfig::default());
+    assert_eq!(
+        World2d::try_with_config(Vec2::new(f32::NAN, 0.0), bad).unwrap_err(),
+        PhysicsError::NonFinite
+    );
+    let mut w = World2d::new();
     for config in [
         bad,
         SolverConfig {
@@ -380,14 +383,15 @@ fn infallible_constructor_recovers_but_strict_configuration_is_atomic() {
 #[test]
 fn extra_substeps_match_an_equivalent_fixed_step_count() {
     let fall = |substeps, extra_substeps| {
-        let mut w = World2d::with_config(
+        let mut w = World2d::try_with_config(
             -Vec2::Y,
             SolverConfig {
                 substeps,
                 extra_substeps,
                 ..Default::default()
             },
-        );
+        )
+        .unwrap();
         let b = w.create_body(BodyDesc2d::dynamic_at(Vec2::ZERO)).unwrap();
         w.step(1.0, &InlineScheduler).unwrap();
         w.body_transform(b).unwrap().p.y
@@ -521,7 +525,7 @@ fn rebase_rejects_previous_position_or_center_overflow_atomically() {
 fn hybrid_raycast_returns_world_point_after_rebase() {
     use baryx_2d::{World2dF64, WorldRayHit2dF64, foundation::math::DVec2};
     let origin = DVec2::new(100_000_000.125, 9.0);
-    let mut w = World2dF64::with_origin(origin, Vec2::ZERO, SolverConfig::default());
+    let mut w = World2dF64::try_with_origin(origin, Vec2::ZERO, SolverConfig::default()).unwrap();
     let b = w
         .create_body_f64(
             origin.offset(Vec2::X * 3.0),
@@ -544,7 +548,8 @@ fn hybrid_raycast_returns_world_point_after_rebase() {
 #[test]
 fn hybrid_rotation_preserves_offset_com_below_local_ulp() {
     use baryx_2d::{World2dF64, foundation::math::DVec2};
-    let mut w = World2dF64::with_origin(DVec2::ZERO, Vec2::ZERO, SolverConfig::default());
+    let mut w =
+        World2dF64::try_with_origin(DVec2::ZERO, Vec2::ZERO, SolverConfig::default()).unwrap();
     let p = DVec2::new(1_000_000.0, 0.0);
     let b = w
         .create_body_f64(
@@ -661,7 +666,7 @@ fn filtered_static_overlap_leaves_sleepers_alone() {
 fn extra_solver_work_and_stage_logs_are_width_invariant() {
     use baryx_2d::foundation::simd::SimdMode;
     let run = |simd_mode| {
-        let mut w = World2d::with_config(
+        let mut w = World2d::try_with_config(
             -Vec2::Y,
             SolverConfig {
                 simd_mode,
@@ -671,7 +676,8 @@ fn extra_solver_work_and_stage_logs_are_width_invariant() {
                 enable_determinism_log: true,
                 ..Default::default()
             },
-        );
+        )
+        .unwrap();
         let ground = w.create_body(BodyDesc2d::static_at(-Vec2::Y)).unwrap();
         w.attach_shape(
             ground,

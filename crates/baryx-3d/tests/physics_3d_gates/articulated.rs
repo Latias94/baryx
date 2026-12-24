@@ -229,3 +229,31 @@ fn far_origin_impulse_and_joint_configuration_rewind() {
 
 #[path = "articulation_audit.rs"]
 mod audit;
+
+#[cfg(feature = "f64-world")]
+#[test]
+fn unified_link_cast_keeps_sub_ulp_time_and_witness() {
+    let mut w = World3dF64::new();
+    let x = 100_000_002. + 1. / 16_777_216.;
+    let tree = ArticulationTree::new(Base::Floating(mass(1.)), Transform3::IDENTITY).unwrap();
+    let id = w
+        .create_articulation_at(tree, DVec3::new(x, 0., 0.))
+        .unwrap();
+    let link = w.articulation_link(id, 0).unwrap();
+    let shape = Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap());
+    w.attach_articulation_shape(link, ShapeDesc3d::new(shape.clone()))
+        .unwrap();
+    let start = BodyPose3d::new(DVec3::new(100_000_000., 0., 0.), Quat::IDENTITY);
+    let hit = w
+        .sync_queries()
+        .unwrap()
+        .cast_shape_all_targets(&shape, start, Vec3::X * 4., QueryFilter3d::ALL)
+        .unwrap()
+        .unwrap();
+    assert_eq!(hit.target, QueryTarget3d::ArticulationLink(link));
+    // The quadratic root can round one binary64 ULP away from the linear oracle.
+    let expected = (x - start.p.x - 1.) / 4.;
+    assert!(hit.fraction.to_bits().abs_diff(expected.to_bits()) <= 1);
+    assert_eq!(hit.witness_target.x, x - 0.5);
+    assert_eq!(hit.witness_query.x, x - 0.5);
+}

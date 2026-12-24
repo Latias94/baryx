@@ -303,12 +303,6 @@ impl DisjointVerifier {
         })
     }
 
-    /// Ensures internal stamp capacity covers `dynamic_len` slots.
-    #[inline]
-    pub fn ensure_capacity(&mut self, dynamic_len: usize) {
-        let _ = self.try_ensure_capacity(dynamic_len);
-    }
-
     /// Extends the stamp buffer without changing the proof epoch on failure.
     pub fn try_ensure_capacity(&mut self, dynamic_len: usize) -> Result<(), PhysicsError> {
         crate::check_dense_len(dynamic_len)?;
@@ -941,7 +935,7 @@ mod tests {
                 PhysicsError::CapacityExceeded
             );
         }
-        verifier.ensure_capacity(usize::MAX);
+        assert!(verifier.try_ensure_capacity(usize::MAX).is_err());
         assert_eq!(verifier.stamps, before.stamps);
         assert_eq!(verifier.epoch, before.epoch);
     }

@@ -40,7 +40,7 @@ impl<P: WorldPos3> World3dCore<P> {
         for j in self.s.links.iter().chain(
             self.s
                 .sets
-                .sleeping_sets
+                .sleeping_directory()
                 .iter()
                 .flatten()
                 .flat_map(|s| &s.joints),
@@ -56,7 +56,7 @@ impl<P: WorldPos3> World3dCore<P> {
         for c in ::core::iter::once(&self.s.contacts).chain(
             self.s
                 .sets
-                .sleeping_sets
+                .sleeping_directory()
                 .iter()
                 .flatten()
                 .map(|s| &s.contacts),

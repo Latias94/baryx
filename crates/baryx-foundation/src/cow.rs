@@ -22,10 +22,6 @@ impl<T: Clone + Default, const N: usize> CowPagePool<T, N> {
     pub fn new() -> Self {
         Self::default()
     }
-    /// Best-effort prewarm. Use [Self::try_reserve_pages] to observe capacity errors.
-    pub fn reserve_pages(&mut self, count: usize) {
-        let _ = self.try_reserve_pages(count);
-    }
 
     /// Ensures at least count spare pages and one directory that can hold them.
     /// Vector capacity and allocation errors return [PhysicsError::CapacityExceeded].
@@ -42,11 +38,6 @@ impl<T: Clone + Default, const N: usize> CowPagePool<T, N> {
         }
         self.page_limit = self.page_limit.max(count);
         Ok(())
-    }
-
-    /// Best-effort prewarm. Use [Self::try_reserve_directories] to observe capacity errors.
-    pub fn reserve_directories(&mut self, count: usize, width: usize) {
-        let _ = self.try_reserve_directories(count, width);
     }
 
     /// Prepares spare directories separately for large worlds with sparse writes.
@@ -186,16 +177,28 @@ impl<T: Clone + Default, const PAGE_SIZE: usize> PagedCowVec<T, PAGE_SIZE> {
     }
 
     /// Ensures `len >= new_len`, filling new slots with `T::default()`.
-    pub fn resize_default(&mut self, new_len: usize) {
-        while self.len < new_len {
-            let needed_pages = new_len.div_ceil(PAGE_SIZE);
-            while self.pages.len() < needed_pages {
-                Arc::make_mut(&mut self.pages)
-                    .push(Arc::new(core::array::from_fn(|_| T::default())));
-            }
-            self.len = new_len;
-            self.epoch = self.epoch.wrapping_add(1);
+    pub fn try_resize_default(&mut self, new_len: usize) -> Result<(), PhysicsError> {
+        if new_len <= self.len {
+            return Ok(());
         }
+        let count = new_len.div_ceil(PAGE_SIZE);
+        core::alloc::Layout::array::<[T; PAGE_SIZE]>(count).map_err(|_| CapacityExceeded)?;
+        if count > self.pages.len() {
+            if Arc::get_mut(&mut self.pages).is_none() {
+                let mut entries = Vec::new();
+                entries.try_reserve(count).map_err(|_| CapacityExceeded)?;
+                entries.extend_from_slice(&self.pages);
+                self.pages = Arc::new(entries);
+            }
+            let pages = Arc::make_mut(&mut self.pages);
+            pages
+                .try_reserve(count - pages.len())
+                .map_err(|_| CapacityExceeded)?;
+            pages.resize_with(count, || Arc::new(core::array::from_fn(|_| T::default())));
+        }
+        self.len = new_len;
+        self.epoch = self.epoch.wrapping_add(1);
+        Ok(())
     }
 
     /// Restores directory identity even across branches with equal mutation counters.
@@ -315,7 +318,7 @@ mod tests {
     #[test]
     fn pooled_restore_reuses_the_same_page_and_directory_across_branches() {
         let mut snapshot = PagedCowVec::<u32, 4>::new();
-        snapshot.resize_default(10);
+        snapshot.try_resize_default(10).unwrap();
         let mut live = snapshot.clone();
         let mut pool = CowPagePool::new();
         pool.try_reserve_pages(1).unwrap();
@@ -346,7 +349,7 @@ mod tests {
         let mut narrow = CowPagePool::new();
         narrow.try_reserve_pages(1).unwrap();
         let len = (narrow.roots[0].capacity() + 1) * 4;
-        live.resize_default(len);
+        live.try_resize_default(len).unwrap();
         let mut pool = CowPagePool::new();
         assert_eq!(live.try_get_mut_pooled(len, &mut pool), Ok(None));
         *live.try_get_mut_pooled(0, &mut pool).unwrap().unwrap() = 1;
@@ -384,7 +387,7 @@ mod tests {
         pool.try_reserve_directories(2, 1).unwrap();
         let width = pool.roots[0].capacity() + 1;
         let mut live = PagedCowVec::new();
-        live.resize_default(width * 4);
+        live.try_resize_default(width * 4).unwrap();
         let snapshot = live.clone();
         // The flexible path grows one directory. Put it behind a narrow spare.
         *live.get_mut_pooled(0, &mut pool).unwrap() = 42;
@@ -408,8 +411,13 @@ mod tests {
             pool.try_reserve_directories(1, usize::MAX),
             Err(CapacityExceeded)
         );
-        pool.reserve_directories(1, usize::MAX);
-        pool.reserve_pages(usize::MAX);
+        let mut values = PagedCowVec::<u64, 4>::new();
+        values.push(7);
+        let snapshot = values.clone();
+        assert_eq!(values.try_resize_default(usize::MAX), Err(CapacityExceeded));
+        assert_eq!(values.len(), 1);
+        assert_eq!(values.epoch(), snapshot.epoch());
+        assert!(values.shares_page_with(&snapshot, 0));
         assert_eq!(
             (pool.page_limit, pool.root_limit, pool.root_width),
             (0, 0, 0)
@@ -464,10 +472,10 @@ mod tests {
         let mut base = PagedCowVec::<Arc<alloc::string::String>, 4>::new();
         let value = Arc::new(alloc::string::String::from("asset"));
         base.push(value.clone());
-        base.resize_default(10);
+        base.try_resize_default(10).unwrap();
         let mut pool = CowPagePool::new();
-        pool.reserve_pages(1);
-        pool.reserve_directories(1, base.page_count());
+        pool.try_reserve_pages(1).unwrap();
+        pool.try_reserve_directories(1, base.page_count()).unwrap();
         let root = Arc::as_ptr(&pool.roots[0]);
         let entries = pool.roots[0].as_ptr();
         let spare = Arc::as_ptr(&pool.pages[0]);

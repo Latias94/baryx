@@ -170,7 +170,7 @@ pub extern "C" fn restore_snapshot() -> u32 {
     edit(|d| {
         let tick = d.saved.ok_or(PhysicsError::InvalidParameter)?;
         match &mut d.scene {
-            Scene::Plane(t) => t.world.try_restore_snapshot(&t.snapshot)?,
+            Scene::Plane(t) => t.world.restore_snapshot(&t.snapshot)?,
             Scene::Space(s) => {
                 s.world.restore_snapshot(&s.snapshot)?;
                 if let Some(w) = &mut s.walker {

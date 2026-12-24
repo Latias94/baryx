@@ -574,17 +574,13 @@ impl Broad {
         &self.blocks[index / BLOCK_STRIDE].manifolds[index % BLOCK_STRIDE]
     }
 }
-#[derive(Clone, Copy, Default)]
-enum Finalized {
-    // CCD and compound shapes need the ordered path with access to world caches.
-    #[default]
-    Pending,
-    Single {
-        proxy: DynamicProxyId,
-        bounds: Aabb3,
-        movement: Vec3,
-        quarantined: bool,
-    },
+#[derive(Clone, Copy)]
+pub(super) struct Finalized<P> {
+    sim: BodySim3d<P>,
+    state: BodyState3d,
+    single: Option<(DynamicProxyId, Aabb3)>,
+    movement: Vec3,
+    quarantined: bool,
 }
 fn finish_body<P: WorldPos3>(
     b: BodySim3d<P>,
@@ -617,8 +613,7 @@ fn finish_body<P: WorldPos3>(
         sim.rotation = q;
         v = Default::default();
     }
-    sim.force = Vec3::ZERO;
-    sim.torque = Vec3::ZERO;
+    sim.clear_forces();
     let movement = sim.position.sub_to_f32(b.position);
     v.delta_pos = Vec3::ZERO;
     v.delta_rot = Quat::IDENTITY;
@@ -640,7 +635,6 @@ pub(super) struct Broad {
     pub contact_index: ContactIndex,
     retiring: Vec<usize>,
     pub ccd: CcdScratch,
-    finalized: Vec<Finalized>,
     seams: Vec<Seam>,
     pub table: PersistentPairTable,
     pub keys: Vec<PairKey>,
@@ -745,7 +739,7 @@ impl<P: WorldPos3> World3dCore<P> {
         Ok(())
     }
     pub(super) fn collect_overlaps(&mut self, area: Aabb3, filter: CollisionFilter) {
-        if self.s.sets.sleeping_sets.is_empty() {
+        if self.s.sets.sleeping_directory().is_empty() {
             return;
         }
         self.inactive
@@ -782,7 +776,8 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         let slot = self.s.slot(id)?;
         if slot.set_index >= FIRST_SLEEPING_SET {
-            let slab = self.s.sets.sleeping_sets[(slot.set_index - FIRST_SLEEPING_SET) as usize]
+            let slab = self.s.sets.sleeping_directory()
+                [(slot.set_index - FIRST_SLEEPING_SET) as usize]
                 .clone()
                 .ok_or(BAD)?;
             for b in &slab.bodies {
@@ -794,14 +789,14 @@ impl<P: WorldPos3> World3dCore<P> {
     pub(super) fn wake_all(&mut self) -> Res {
         self.cold_scans += 1;
         if self.limits.is_some() {
-            for i in 0..self.s.sets.sleeping_sets.len() {
-                if let Some(s) = &self.s.sets.sleeping_sets[i] {
+            for i in 0..self.s.sets.sleeping_directory().len() {
+                if let Some(s) = &self.s.sets.sleeping_directory()[i] {
                     self.preflight_wake(s.bodies[0].id)?;
                 }
             }
         }
-        for i in 0..self.s.sets.sleeping_sets.len() {
-            if let Some(s) = &self.s.sets.sleeping_sets[i] {
+        for i in 0..self.s.sets.sleeping_directory().len() {
+            if let Some(s) = &self.s.sets.sleeping_directory()[i] {
                 self.wake_body(s.bodies[0].id)?;
             }
         }
@@ -901,7 +896,8 @@ impl<P: WorldPos3> World3dCore<P> {
             if let Some(list) = self.broad.supports.get(id.index as usize) {
                 for &other in list {
                     let set = self.s.slot(other)?.set_index;
-                    let slab = self.s.sets.sleeping_sets[(set - FIRST_SLEEPING_SET) as usize]
+                    let slab = self.s.sets.sleeping_directory()
+                        [(set - FIRST_SLEEPING_SET) as usize]
                         .as_ref()
                         .ok_or(BAD)?;
                     if slab
@@ -1076,7 +1072,7 @@ impl<P: WorldPos3> World3dCore<P> {
         while index < b.wake_sets.len() {
             let set = b.wake_sets[index];
             index += 1;
-            let slab = s.sets.sleeping_sets[(set - FIRST_SLEEPING_SET) as usize]
+            let slab = s.sets.sleeping_directory()[(set - FIRST_SLEEPING_SET) as usize]
                 .as_ref()
                 .ok_or(BAD)?;
             for body in &slab.bodies {
@@ -1133,7 +1129,7 @@ impl<P: WorldPos3> World3dCore<P> {
         let mut plan = ::core::mem::take(&mut self.pools.plan);
         plan.clear();
         for &set in &b.wake_sets {
-            let slab = s.sets.sleeping_sets[(set - FIRST_SLEEPING_SET) as usize]
+            let slab = s.sets.sleeping_directory()[(set - FIRST_SLEEPING_SET) as usize]
                 .as_ref()
                 .ok_or(BAD)?;
             plan.wake(s, s.slot(slab.bodies[0].id)?)?;
@@ -1257,7 +1253,7 @@ impl<P: WorldPos3> World3dCore<P> {
             }
             // Delay even canonical sorting of live constraints until every
             // capacity check succeeds. A failed retry must preserve their order.
-            if !persistent && !s.sets.sleeping_sets.is_empty() {
+            if !persistent && !s.sets.sleeping_directory().is_empty() {
                 for block in &b.blocks[..n] {
                     for &(key, _) in &block.hits {
                         let (x, y) = key.shapes();
@@ -1511,8 +1507,8 @@ impl<P: WorldPos3> World3dCore<P> {
         let slots = &self.s.slots;
         let shapes = &self.s.shapes;
         let proxies = &self.proxies_by_shape;
-        let output = &mut self.broad.finalized;
-        output.resize(awake.sims.len(), Finalized::Pending);
+        let output = &mut self.finalized;
+        output.resize(awake.sims.len(), None);
         for_each_dense_range(
             &mut awake.sims,
             &mut awake.states,
@@ -1520,7 +1516,7 @@ impl<P: WorldPos3> World3dCore<P> {
             scheduler,
             |sims, states, results| {
                 for ((sim, v), result) in sims.iter_mut().zip(states).zip(results) {
-                    *result = Finalized::Pending;
+                    *result = None;
                     let Some(slot) = slots.get(sim.id.index as usize).copied() else {
                         continue;
                     };
@@ -1553,48 +1549,84 @@ impl<P: WorldPos3> World3dCore<P> {
                         }
                     }
                     let (next, state, movement, quarantined) = finish_body(*sim, *v, slot, c, dt);
-                    *sim = next;
-                    *v = state;
-                    let bounds = proxy_bounds(sim, d, c.speculative_distance);
-                    *result = Finalized::Single {
-                        proxy,
-                        bounds,
-                        movement,
-                        quarantined,
-                    };
+                    let bounds = proxy_bounds(&next, d, c.speculative_distance);
+                    if bounds.min.is_finite()
+                        && bounds.max.is_finite()
+                        && bounds.intersects(bounds)
+                        && movement.is_finite()
+                        && valid_pos(next.com())
+                    {
+                        *result = Some(Finalized {
+                            sim: next,
+                            state,
+                            single: Some((proxy, bounds)),
+                            movement,
+                            quarantined,
+                        });
+                    }
                 }
             },
         )?;
-        // Publish changes in awake index order so proxy lists, impacts,
-        // quarantine events and sleep reductions are scheduler-independent.
-        for i in 0..self.broad.finalized.len() {
-            let (quarantined, movement) = match self.broad.finalized[i] {
-                Finalized::Single {
-                    proxy,
-                    bounds,
-                    movement,
-                    quarantined,
-                } => {
-                    self.dirty |= self.awake.try_update_proxy(proxy, bounds, movement)?;
-                    if !quarantined && !c.enable_sleeping {
-                        continue;
-                    }
-                    (quarantined, None)
+        // Complete CCD and validate every compound before publishing any pose.
+        for i in 0..self.finalized.len() {
+            if self.finalized[i].is_some() {
+                continue;
+            }
+            let b = self.s.sets.awake_set.sims[i];
+            let mut v = self.s.sets.awake_set.states[i];
+            let slot = self.s.slot(b.id)?;
+            if !staged && slot.body_type() == BodyType::Dynamic {
+                self.sweep(&b, &mut v, filter, hooks)?;
+            }
+            let (mut sim, mut state, mut movement, mut quarantined) =
+                finish_body(b, v, slot, c, dt);
+            if !movement.is_finite()
+                || self
+                    .validate_pose(&sim, sim.position, sim.rotation)
+                    .is_err()
+            {
+                sim = b;
+                sim.target = None;
+                sim.clear_forces();
+                state = BodyState3d::default();
+                movement = Vec3::ZERO;
+                quarantined = true;
+            }
+            self.finalized[i] = Some(Finalized {
+                sim,
+                state,
+                single: None,
+                movement,
+                quarantined,
+            });
+        }
+        // Publish in awake index order. Mark dirty before any fallible proxy write.
+        let mut dirty = self.dirty;
+        self.dirty = true;
+        for i in 0..self.finalized.len() {
+            let Finalized {
+                sim,
+                state,
+                single,
+                movement,
+                quarantined,
+            } = self.finalized[i].ok_or(BAD)?;
+            if let Some((proxy, bounds)) = single {
+                dirty |= self.awake.try_update_proxy(proxy, bounds, movement)?;
+            } else {
+                let mut next = sim.head;
+                while let Some(id) = next {
+                    let sh = self.s.shape(id)?;
+                    next = sh.next;
+                    dirty |= self.awake.try_update_proxy(
+                        self.proxies_by_shape[sh.id.index as usize].ok_or(BAD)?,
+                        proxy_bounds(&sim, sh.data(), c.speculative_distance),
+                        movement,
+                    )?;
                 }
-                Finalized::Pending => {
-                    let b = self.s.sets.awake_set.sims[i];
-                    let mut v = self.s.sets.awake_set.states[i];
-                    let slot = self.s.slot(b.id)?;
-                    if !staged && slot.body_type() == BodyType::Dynamic {
-                        self.sweep(&b, &mut v, filter, hooks)?;
-                    }
-                    let (sim, state, movement, quarantined) = finish_body(b, v, slot, c, dt);
-                    self.s.sets.awake_set.sims[i] = sim;
-                    self.s.sets.awake_set.states[i] = state;
-                    (quarantined, Some(movement))
-                }
-            };
-            let sim = &self.s.sets.awake_set.sims[i];
+            }
+            self.s.sets.awake_set.sims[i] = sim;
+            self.s.sets.awake_set.states[i] = state;
             if quarantined {
                 self.events.quarantined.push(QuarantineEvent {
                     body_id: sim.id,
@@ -1611,19 +1643,8 @@ impl<P: WorldPos3> World3dCore<P> {
                     self.broad.sleep.push(root);
                 }
             }
-            if let Some(movement) = movement {
-                let mut next = sim.head;
-                while let Some(id) = next {
-                    let sh = self.s.shape(id)?;
-                    next = sh.next;
-                    self.dirty |= self.awake.try_update_proxy(
-                        self.proxies_by_shape[sh.id.index as usize].ok_or(BAD)?,
-                        self.s.bounds(sh),
-                        movement,
-                    )?;
-                }
-            }
         }
+        self.dirty = dirty;
         if c.enable_sleeping {
             for k in 0..self.s.links.len() {
                 let d = self.s.links[k].desc;
@@ -2140,7 +2161,7 @@ impl<P: WorldPos3> World3dCore<P> {
         filter: &dyn PureParallelContactFilter,
         hooks: Option<&dyn PhysicsHooks3d>,
     ) -> Res {
-        if self.s.sets.sleeping_sets.is_empty() {
+        if self.s.sets.sleeping_directory().is_empty() {
             return Ok(());
         }
         self.broad.static_wakes.clear();

@@ -12,7 +12,11 @@ fn main() -> Result<(), PhysicsError> {
 
     // 1. Five-plank catenary revolute bridge with natural slack and light damping.
     let angles = [-0.22_f32, -0.11, 0.0, 0.11, 0.22];
-    let half_span: f32 = angles.iter().map(|a| a.cos()).sum::<f32>() * 0.5;
+    let half_span: f32 = angles
+        .iter()
+        .map(|a| baryx::math::sin_cos(*a).1)
+        .sum::<f32>()
+        * 0.5;
     let anchor_y = 2.4;
     let left_anchor = world.create_body(BodyDesc3d::static_at(Vec3::new(
         -half_span - 0.5,
@@ -29,7 +33,8 @@ fn main() -> Result<(), PhysicsError> {
     let mut prev = left_anchor;
     let mut cursor = Vec3::new(-half_span, anchor_y, 0.0);
     for &angle in &angles {
-        let dir = Vec3::new(angle.cos(), angle.sin(), 0.0);
+        let (sin, cos) = baryx::math::sin_cos(angle);
+        let dir = Vec3::new(cos, sin, 0.0);
         let center = cursor + dir * 0.5;
         let mut desc = BodyDesc3d::dynamic_at(center);
         desc.rotation = Quat::from_axis_angle(Vec3::Z, angle);

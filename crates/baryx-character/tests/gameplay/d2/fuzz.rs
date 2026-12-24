@@ -36,7 +36,7 @@ fn step(w: &mut World) {
 }
 
 fn restore(w: &mut World, s: &Snapshot) {
-    w.try_restore_snapshot(s).unwrap();
+    w.restore_snapshot(s).unwrap();
 }
 
 fn digest(w: &World) -> [u8; 32] {

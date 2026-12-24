@@ -145,7 +145,7 @@ impl TriMesh3d {
             indices,
             normals,
             edge_angles,
-            bvh: Bvh4Tree3d::build_sah(leaves),
+            bvh: Bvh4Tree3d::try_build_sah(leaves)?,
         })
     }
     /// Original input triangle ordinal before degenerate face removal.

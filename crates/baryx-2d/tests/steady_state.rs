@@ -51,7 +51,7 @@ impl UserConstraint2d for Block {
 }
 #[test]
 fn warmed_passage_queries_extensions_and_rollback_do_not_allocate() {
-    let mut w = World2d::with_config(Vec2::ZERO, Default::default());
+    let mut w = World2d::try_with_config(Vec2::ZERO, Default::default()).unwrap();
     let a = w.create_body(BodyDesc2d::static_at(Vec2::ZERO)).unwrap();
     let s = w
         .attach_shape(
@@ -95,7 +95,7 @@ fn warmed_passage_queries_extensions_and_rollback_do_not_allocate() {
     let mut tick = || {
         w.step(1. / 60., &InlineScheduler).unwrap();
         w.capture_snapshot(&mut snap);
-        w.try_restore_snapshot(&snap).unwrap();
+        w.restore_snapshot(&snap).unwrap();
         let pose = Transform2 {
             p: Vec2::Y * 1.4,
             ..Default::default()
@@ -178,13 +178,14 @@ fn alternating_schema_capture_does_not_allocate() {
 
 // Keep the mixed active/parked case under the same process-wide counter.
 fn sleeping_snapshot_round_trips_do_not_allocate() {
-    let mut w = World2d::with_config(
+    let mut w = World2d::try_with_config(
         Vec2::ZERO,
         baryx_2d::core::solver_sets::SolverConfig {
             sleep_time_threshold: 0.,
             ..Default::default()
         },
-    );
+    )
+    .unwrap();
     for i in 0..33 {
         let id = w
             .create_body(BodyDesc2d {
@@ -203,7 +204,7 @@ fn sleeping_snapshot_round_trips_do_not_allocate() {
         w.step(1. / 60., &InlineScheduler).unwrap();
         assert_eq!(w.awake_dynamic_body_count(), 1);
         w.capture_snapshot(&mut snap);
-        w.try_restore_snapshot(&snap).unwrap();
+        w.restore_snapshot(&snap).unwrap();
     };
     for _ in 0..4 {
         tick();
@@ -218,7 +219,7 @@ fn sleeping_snapshot_round_trips_do_not_allocate() {
 // Exercise the unsorted, inter-step pending queues with the same isolated counter.
 fn pending_removal_reads_do_not_allocate() {
     use baryx_2d::core::rollback::DigestMode;
-    let mut w = World2d::with_config(Vec2::ZERO, Default::default());
+    let mut w = World2d::try_with_config(Vec2::ZERO, Default::default()).unwrap();
     let mut bodies = Vec::new();
     for i in 0..16 {
         let body = w
@@ -245,7 +246,7 @@ fn pending_removal_reads_do_not_allocate() {
         );
     }
     assert_eq!(before, COUNTER.counts());
-    w.try_restore_snapshot(&snap).unwrap();
+    w.restore_snapshot(&snap).unwrap();
     assert_eq!(
         w.canonical_digest(DigestMode::ExactInternal).unwrap(),
         expected
@@ -253,13 +254,14 @@ fn pending_removal_reads_do_not_allocate() {
 }
 
 fn warmed_joint_colors_do_not_allocate() {
-    let mut w = World2d::with_config(
+    let mut w = World2d::try_with_config(
         Vec2::ZERO,
         baryx_2d::core::solver_sets::SolverConfig {
             enable_sleeping: false,
             ..Default::default()
         },
-    );
+    )
+    .unwrap();
     let ground = w.create_body(BodyDesc2d::static_at(Vec2::ZERO)).unwrap();
     for i in 0..81 {
         let p = Vec2::X * (i as f32 * 2.);
@@ -280,7 +282,7 @@ fn warmed_joint_colors_do_not_allocate() {
     let mut tick = || {
         w.step(1. / 60., &pool).unwrap();
         w.capture_snapshot(&mut snap);
-        w.try_restore_snapshot(&snap).unwrap();
+        w.restore_snapshot(&snap).unwrap();
         w.step(1. / 60., &InlineScheduler).unwrap();
     };
     for _ in 0..4 {

@@ -86,7 +86,7 @@ fn descending_platform_jump_continues_relative_motion_after_rollback() {
             .collect::<Vec<_>>()
     };
     let expected = run(&mut world, &mut player);
-    world.try_restore_snapshot(&snapshot).unwrap();
+    world.restore_snapshot(&snapshot).unwrap();
     let mut restored = CharacterVirtual2d::new(CharacterSettings2d::default(), Vec2::ZERO).unwrap();
     restored.restore_state(&checkpoint).unwrap();
     assert_eq!(run(&mut world, &mut restored), expected);
@@ -309,7 +309,7 @@ fn drop_through_fast_ascending_one_way_uses_the_predicted_frame_and_replays() {
     };
     let expected = run(&mut world, &mut player);
     assert!(player.position().y - world.body_transform(body).unwrap().p.y < -1.);
-    world.try_restore_snapshot(&snapshot).unwrap();
+    world.restore_snapshot(&snapshot).unwrap();
     let mut restored = CharacterVirtual2d::new(CharacterSettings2d::default(), Vec2::ZERO)
         .unwrap()
         .with_one_way_surfaces(surfaces);

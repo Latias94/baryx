@@ -283,7 +283,7 @@ impl<P: WorldPos3> Trees<P> {
         }
         broad
             .bvh
-            .rebuild_sah_with_scratch(&broad.leaves, &mut broad.scratch);
+            .try_rebuild_sah_with_scratch(&broad.leaves, &mut broad.scratch)?;
         if self.entries.len() > 1 {
             for j in 0..count {
                 let (tree, shape) = broad.indices[j];

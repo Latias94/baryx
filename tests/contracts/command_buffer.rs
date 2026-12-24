@@ -133,7 +133,7 @@ fn ordered_2d() {
                 saved = live;
             }
             if index == 4 {
-                w.try_restore_snapshot(&snapshot).unwrap();
+                w.restore_snapshot(&snapshot).unwrap();
                 live = saved;
             }
             let buffers = produce(threads, tick, |slot, mut rng| {

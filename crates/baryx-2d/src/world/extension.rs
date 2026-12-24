@@ -281,12 +281,15 @@ impl Extensions {
         }
         Ok(())
     }
-    pub(super) fn shift(&mut self, d: Vec2) {
-        for s in &mut self.slots {
-            if s.active {
-                s.live.state_mut().on_shift_origin_2d(d)
-            }
+    pub(super) fn shift(&mut self, d: Vec2) -> Result<(), PhysicsError> {
+        for s in self.slots.iter_mut().filter(|s| s.active) {
+            s.staging = s.live.duplicate();
+            s.staging.state_mut().on_shift_origin_2d(d)?;
         }
+        for s in self.slots.iter_mut().filter(|s| s.active) {
+            core::mem::swap(&mut s.live, &mut s.staging);
+        }
+        Ok(())
     }
     pub(super) fn destroy(&mut self, b: BodyId) {
         for s in &mut self.slots {
@@ -939,7 +942,7 @@ fn poisoned_snapshot_row_is_rejected_before_commit() {
     world.set_gravity(Vec2::X).unwrap();
     let before = world.canonical_digest(DigestMode::ExactInternal).unwrap();
     assert_eq!(
-        world.try_restore_snapshot(&snapshot),
+        world.restore_snapshot(&snapshot),
         Err(PhysicsError::NonFinite)
     );
     assert_eq!(

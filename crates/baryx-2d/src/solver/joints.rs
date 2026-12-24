@@ -477,7 +477,7 @@ mod tests {
                     alive: true,
                     ..Default::default()
                 });
-                assert_eq!(graph.add_joint(i / 2, &[i - 1, i]), 0);
+                assert_eq!(graph.try_add_joint(i / 2, &[i - 1, i]).unwrap(), 0);
             }
         }
         for mode in [SimdMode::Scalar4, SimdMode::Wide4, SimdMode::Auto] {

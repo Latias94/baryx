@@ -453,7 +453,7 @@ fn run_fuzz_sequence_2d(seed: u64, ops: usize, mode: SimdMode) -> [u8; 32] {
                 if !history.is_empty() {
                     let pick = rng.range(history.len());
                     let (snap, saved_shadow, expected_digest) = history[pick].clone();
-                    w.try_restore_snapshot(&snap).unwrap();
+                    w.restore_snapshot(&snap).unwrap();
                     shadow = saved_shadow;
                     assert_eq!(
                         w.canonical_digest(DigestMode::ExactInternal).unwrap(),
@@ -462,7 +462,7 @@ fn run_fuzz_sequence_2d(seed: u64, ops: usize, mode: SimdMode) -> [u8; 32] {
                     );
                     w.step_default(DT).unwrap();
                     let replay_a = w.canonical_digest(DigestMode::ExactInternal).unwrap();
-                    w.try_restore_snapshot(&snap).unwrap();
+                    w.restore_snapshot(&snap).unwrap();
                     w.step_default(DT).unwrap();
                     let replay_b = w.canonical_digest(DigestMode::ExactInternal).unwrap();
                     assert_eq!(

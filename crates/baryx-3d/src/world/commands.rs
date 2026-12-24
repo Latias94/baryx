@@ -40,6 +40,7 @@ pub struct CommandBuffer3d<P = Vec3> {
     creates: Vec<BodyDesc3d<P>>,
     writes: Vec<(BodyRef3d, BodyWrite3d<P>)>,
     resolved: Vec<BodyId>,
+    staged: Vec<BodyId>,
 }
 impl<P: WorldPos3> CommandBuffer3d<P> {
     /// Use a stable producer key independent of worker arrival order.
@@ -199,27 +200,42 @@ impl<P: WorldPos3> World3dCore<P> {
         if self.limits.is_some() {
             self.preflight_batch(buffers, count - self.body_count())?;
         }
-        for b in buffers {
-            b.resolved.clear();
-            for d in b.creates.drain(..) {
-                b.resolved.push(self.create_body(d)?);
-            }
-            for &(id, op) in &b.writes {
-                let id = b.resolve(id).ok_or(BAD)?;
-                match op {
-                    Pose(p, q) => self.set_body_transform(id, p, q)?,
-                    Target(p, q) => self.set_kinematic_target(id, p, q)?,
-                    Velocity(v, w) => {
-                        self.set_body_linear_velocity(id, v)?;
-                        self.set_body_angular_velocity(id, w)?;
+        for b in buffers.iter_mut() {
+            b.staged.clear();
+            b.staged
+                .try_reserve(b.creates.len())
+                .map_err(|_| PhysicsError::CapacityExceeded)?;
+        }
+        self.transaction(|world| {
+            for b in buffers.iter_mut() {
+                for &d in &b.creates {
+                    b.staged.push(world.create_body(d)?);
+                }
+                for &(id, op) in &b.writes {
+                    let id = match id {
+                        BodyRef3d::Live(id) => id,
+                        BodyRef3d::Deferred(i) => *b.staged.get(i).ok_or(BAD)?,
+                    };
+                    match op {
+                        Pose(p, q) => world.set_body_transform(id, p, q)?,
+                        Target(p, q) => world.set_kinematic_target(id, p, q)?,
+                        Velocity(v, w) => {
+                            world.set_body_linear_velocity(id, v)?;
+                            world.set_body_angular_velocity(id, w)?;
+                        }
+                        Force(v) => world.apply_force(id, v)?,
+                        Torque(v) => world.apply_torque(id, v)?,
+                        Impulse(v) => world.apply_impulse(id, v)?,
+                        AngularImpulse(v) => world.apply_angular_impulse(id, v)?,
+                        Wake => world.wake_body(id)?,
                     }
-                    Force(v) => self.apply_force(id, v)?,
-                    Torque(v) => self.apply_torque(id, v)?,
-                    Impulse(v) => self.apply_impulse(id, v)?,
-                    AngularImpulse(v) => self.apply_angular_impulse(id, v)?,
-                    Wake => self.wake_body(id)?,
                 }
             }
+            Ok(())
+        })?;
+        for b in buffers {
+            ::core::mem::swap(&mut b.resolved, &mut b.staged);
+            b.creates.clear();
             b.writes.clear();
         }
         Ok(())
@@ -252,7 +268,7 @@ impl WritePlan {
     }
     pub(super) fn wake<P: WorldPos3>(&mut self, s: &State<P>, slot: BodySlot) -> Res {
         if slot.set_index >= FIRST_SLEEPING_SET {
-            let slab = s.sets.sleeping_sets[(slot.set_index - FIRST_SLEEPING_SET) as usize]
+            let slab = s.sets.sleeping_directory()[(slot.set_index - FIRST_SLEEPING_SET) as usize]
                 .as_ref()
                 .ok_or(BAD)?;
             for b in &slab.bodies {
@@ -306,4 +322,38 @@ fn check_pages<T: Clone + Default, const N: usize>(
         .try_for_each(|p| pooled(&mut probe, p * N, pool, true).map(|_| ()));
     probe.recycle_into(pool);
     result
+}
+
+#[test]
+fn invalid_sleep_in_middle_preserves_entire_batch_for_retry() {
+    let mut w = World3d::new();
+    let before = w.state_digest(DigestMode::ExactInternal).unwrap();
+    let mut buffers = [CommandBuffer3d::default()];
+    let refs = [0., 1., 2.].map(|x| buffers[0].create_body(BodyDesc3d::dynamic_at(Vec3::X * x)));
+    buffers[0].push(refs[2], BodyWrite3d::Velocity(Vec3::Y, Vec3::ZERO));
+    for ty in [BodyType::Static, BodyType::Kinematic, BodyType::Dynamic] {
+        let desc = &mut buffers[0].creates[1];
+        desc.body_type = ty;
+        desc.enable_sleep = ty != BodyType::Dynamic;
+        desc.start_asleep = true;
+        assert_eq!(w.create_body(*desc), Err(PhysicsError::InvalidParameter));
+        assert_eq!(
+            w.apply_batch_ordered(&mut buffers),
+            Err(PhysicsError::InvalidParameter)
+        );
+        assert_eq!(w.body_count(), 0);
+        assert_eq!(w.state_digest(DigestMode::ExactInternal).unwrap(), before);
+        assert_eq!(buffers[0].creates.len(), 3);
+        assert_eq!(buffers[0].writes.len(), 1);
+        assert!(refs.iter().all(|r| buffers[0].resolve(*r).is_none()));
+    }
+    buffers[0].creates[1].start_asleep = false;
+    w.apply_batch_ordered(&mut buffers).unwrap();
+    assert_eq!(w.body_count(), 3);
+    assert_eq!(
+        w.body_velocity(buffers[0].resolve(refs[2]).unwrap())
+            .unwrap()
+            .0,
+        Vec3::Y
+    );
 }

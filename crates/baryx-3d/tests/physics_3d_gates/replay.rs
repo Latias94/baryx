@@ -4,7 +4,7 @@ fn nested_ring() {
     let mut w = world(-Vec3::Y * 9.81);
     floor(&mut w);
     let (id, _) = add(&mut w, BodyDesc3d::dynamic_at(Vec3::Y * 1.2), unit());
-    let mut ring = RollbackRing::<World3dSnapshot>::with_capacity(16);
+    let mut ring = RollbackRing::<World3dSnapshot>::try_with_capacity(16).unwrap();
     let mut oracle = vec![];
     for i in 0..80 {
         w.capture_snapshot(ring.capture_slot_for_step(i));
@@ -149,7 +149,7 @@ fn pooled_sleep_rewind_and_generation_reuse() {
 fn soak_nested_replay() {
     let mut w = world(Vec3::ZERO);
     let (id, _) = add(&mut w, BodyDesc3d::dynamic_at(Vec3::ZERO), unit());
-    let mut ring = RollbackRing::<World3dSnapshot>::with_capacity(16);
+    let mut ring = RollbackRing::<World3dSnapshot>::try_with_capacity(16).unwrap();
     let mut oracle = Vec::new();
     let run = |w: &mut World3d, i: u64| {
         let impulse = Vec3::new((i % 7) as f32 - 3., 0.5, -0.25) * 0.01;

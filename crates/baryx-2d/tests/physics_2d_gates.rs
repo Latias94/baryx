@@ -28,7 +28,7 @@ fn build_chaotic_scene(simd_mode: SimdMode, min_parallel: usize) -> World2d {
         min_parallel_color_constraints: min_parallel,
         ..SolverConfig::default()
     };
-    let mut world = World2d::with_config(Vec2::new(0.0, -9.81), config);
+    let mut world = World2d::try_with_config(Vec2::new(0.0, -9.81), config).unwrap();
 
     // Static floor and side walls.
     let floor = world
@@ -229,14 +229,15 @@ fn simd_w8_w4_scalar_are_bit_exact_over_120_chaotic_frames() {
 }
 
 fn resting_row(count: usize) -> (World2d, Vec<baryx_2d::foundation::id::BodyId>) {
-    let mut world = World2d::with_config(
+    let mut world = World2d::try_with_config(
         Vec2::ZERO,
         SolverConfig {
             enable_sleeping: false,
             min_parallel_color_constraints: count,
             ..SolverConfig::default()
         },
-    );
+    )
+    .unwrap();
     let ground = world
         .create_body(BodyDesc2d::static_at(Vec2::new(0.0, -0.5)))
         .unwrap();
@@ -319,7 +320,7 @@ fn worker_count_invariance_all_integers_1_to_16_is_bit_exact() {
 fn ggpo_cow_rollback_replays_bit_identically() {
     let sched = InlineScheduler;
     let mut world = build_chaotic_scene(SimdMode::Auto, 8);
-    let mut ring = RollbackRing::<World2dSnapshot>::with_capacity(16);
+    let mut ring = RollbackRing::<World2dSnapshot>::try_with_capacity(16).unwrap();
 
     for frame in 1..=100u64 {
         world.step(1.0 / 60.0, &sched).unwrap();
@@ -333,7 +334,7 @@ fn ggpo_cow_rollback_replays_bit_identically() {
     let snap35 = ring
         .find_step(35)
         .expect("frame 35 snapshot must be in ring");
-    world.restore_snapshot(snap35);
+    world.restore_snapshot(snap35).unwrap();
     assert_eq!(world.step_index(), 35);
 
     for _ in 36..=100 {
@@ -538,7 +539,9 @@ fn world2d_f64_preserves_submillimeter_stacking_at_100000km() {
     use baryx_2d::foundation::math::DVec2;
 
     let origin = DVec2::new(100_000_000.0, -50_000_000.0);
-    let mut world = World2dF64::with_origin(origin, Vec2::new(0.0, -9.81), SolverConfig::default());
+    let mut world =
+        World2dF64::try_with_origin(origin, Vec2::new(0.0, -9.81), SolverConfig::default())
+            .unwrap();
 
     let floor = world
         .create_body_f64(
@@ -604,7 +607,7 @@ fn world2d_f64_preserves_submillimeter_stacking_at_100000km() {
         .expect("cast_ray_f64 should hit probe");
     assert_eq!(hit.body_id, probe);
     world.shift_origin(origin).unwrap();
-    world.restore_snapshot(&snap);
+    world.restore_snapshot(&snap).unwrap();
     assert_eq!(world.origin(), DVec2::ZERO);
     assert_eq!(
         world.body_transform_f64(probe).unwrap().p,
@@ -658,7 +661,7 @@ fn compound_offset_shapes_and_poisson_restitution_energy_bound() {
 
     // 2. Dual-contact elastic bounce (e = 1.0) must NEVER gain kinetic energy (Poisson allowance).
     {
-        let mut world = World2d::with_config(Vec2::ZERO, SolverConfig::default());
+        let mut world = World2d::try_with_config(Vec2::ZERO, SolverConfig::default()).unwrap();
         let floor = world
             .create_body(BodyDesc2d::static_at(Vec2::new(0.0, -0.5)))
             .unwrap();
@@ -700,7 +703,7 @@ fn joints_prismatic_motor_pi_crossing_and_limit_release() {
 
     // 1. Prismatic slider with motor + upper limit + warm-start.
     {
-        let mut world = World2d::with_config(Vec2::ZERO, SolverConfig::default());
+        let mut world = World2d::try_with_config(Vec2::ZERO, SolverConfig::default()).unwrap();
         let anchor = world
             .create_body(BodyDesc2d::static_at(Vec2::ZERO))
             .unwrap();
@@ -753,7 +756,7 @@ fn joints_prismatic_motor_pi_crossing_and_limit_release() {
 
     // 2. Motor joint crossing ±PI branch cut takes shortest arc rather than 360-deg spin.
     {
-        let mut world = World2d::with_config(Vec2::ZERO, SolverConfig::default());
+        let mut world = World2d::try_with_config(Vec2::ZERO, SolverConfig::default()).unwrap();
         let anchor = world
             .create_body(BodyDesc2d::static_at(Vec2::ZERO))
             .unwrap();
@@ -795,14 +798,15 @@ fn joints_prismatic_motor_pi_crossing_and_limit_release() {
 #[test]
 fn overflow_color_31_and_1_to_16_workers_are_bit_exact() {
     let build_hub = |mode: SimdMode| -> World2d {
-        let mut world = World2d::with_config(
+        let mut world = World2d::try_with_config(
             Vec2::ZERO,
             SolverConfig {
                 simd_mode: mode,
                 min_parallel_color_constraints: 1,
                 ..SolverConfig::default()
             },
-        );
+        )
+        .unwrap();
         let hub = world
             .create_body(BodyDesc2d::dynamic_at(Vec2::ZERO))
             .unwrap();
@@ -861,7 +865,7 @@ fn bullet_ccd_kinematic_wake_sensor_end_and_post_rollback_queries() {
 
     // 1. 120 m/s bullet CCD must not tunnel through a 2 cm static wall.
     {
-        let mut world = World2d::with_config(Vec2::ZERO, SolverConfig::default());
+        let mut world = World2d::try_with_config(Vec2::ZERO, SolverConfig::default()).unwrap();
         let wall = world
             .create_body(BodyDesc2d::static_at(Vec2::new(1.0, 0.0)))
             .unwrap();
@@ -893,7 +897,7 @@ fn bullet_ccd_kinematic_wake_sensor_end_and_post_rollback_queries() {
 
     // 2. Sensor End event when `shape_b` is the sensor (shape index > visitor index) + kinematic wake.
     {
-        let mut world = World2d::with_config(Vec2::ZERO, SolverConfig::default());
+        let mut world = World2d::try_with_config(Vec2::ZERO, SolverConfig::default()).unwrap();
         let mut vdesc = BodyDesc2d::kinematic_at(Vec2::new(0.0, 0.0));
         vdesc.linear_velocity = Vec2::new(10.0, 0.0);
         let visitor_body = world.create_body(vdesc).unwrap();
@@ -942,7 +946,7 @@ fn bullet_ccd_kinematic_wake_sensor_end_and_post_rollback_queries() {
 
     // 3. Post-rollback cast_ray after shrinking body count & teleporting static body (no OOB panic).
     {
-        let mut world = World2d::with_config(Vec2::ZERO, SolverConfig::default());
+        let mut world = World2d::try_with_config(Vec2::ZERO, SolverConfig::default()).unwrap();
         let st = world
             .create_body(BodyDesc2d::static_at(Vec2::new(5.0, 0.0)))
             .unwrap();
@@ -981,7 +985,7 @@ fn bullet_ccd_kinematic_wake_sensor_end_and_post_rollback_queries() {
         world.step(1.0 / 60.0, &sched).unwrap();
 
         // Roll back -> immediately raycast (must not panic and must hit `st` back at x = 5.0!).
-        world.restore_snapshot(&snap);
+        world.restore_snapshot(&snap).unwrap();
         let hit = world
             .cast_ray(
                 Ray2d {
@@ -1037,11 +1041,11 @@ fn steady_state_reuses_event_buffers_and_queries_after_rollback() {
     let mut out = Vec::new();
     let pool = ResidentThreadPool::new(8);
     for scheduler in [&InlineScheduler as &dyn TaskScheduler, &pool] {
-        world.restore_snapshot(&queued);
+        world.restore_snapshot(&queued).unwrap();
         let mut tick = |w: &mut World2d| {
             let replay_exits = w.step_index() == 1;
             w.capture_snapshot(&mut snapshot);
-            w.restore_snapshot(&snapshot);
+            w.restore_snapshot(&snapshot).unwrap();
             w.step(1.0 / 60.0, scheduler).unwrap();
             if replay_exits {
                 assert_eq!(w.events().contacts.len(), 2);
@@ -1070,7 +1074,7 @@ fn steady_state_reuses_event_buffers_and_queries_after_rollback() {
         assert_eq!(tick(&mut world), buffers);
         for i in 0..1_000 {
             if i % 16 == 0 {
-                world.restore_snapshot(&queued);
+                world.restore_snapshot(&queued).unwrap();
             }
             assert_eq!(tick(&mut world), buffers);
         }
@@ -1081,13 +1085,14 @@ fn steady_state_reuses_event_buffers_and_queries_after_rollback() {
 fn pin_batches_and_mixed_joint_tails_match_across_workers() {
     // 1,921 pins fill a 16-worker dispatch with one active lane in the tail.
     // The same color contains 41 springs. A later color shares a static body.
-    let mut base = World2d::with_config(
+    let mut base = World2d::try_with_config(
         -Vec2::Y,
         SolverConfig {
             enable_sleeping: false,
             ..Default::default()
         },
-    );
+    )
+    .unwrap();
     let ground = base.create_body(BodyDesc2d::static_at(Vec2::ZERO)).unwrap();
     for i in 0..1962 {
         let x = 3. * i as f32;
@@ -1143,13 +1148,14 @@ fn pin_batches_and_mixed_joint_tails_match_across_workers() {
 
 #[test]
 fn two_point_heavy_on_light_settles_below_ten_millimeters() {
-    let mut w = World2d::with_config(
+    let mut w = World2d::try_with_config(
         Vec2::new(0., -9.81),
         SolverConfig {
             enable_sleeping: false,
             ..Default::default()
         },
-    );
+    )
+    .unwrap();
     let ground = w
         .create_body(BodyDesc2d::static_at(Vec2::new(0., -0.5)))
         .unwrap();

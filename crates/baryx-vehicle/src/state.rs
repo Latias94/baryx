@@ -258,17 +258,21 @@ impl<P: WorldPos3> SharedState<P> {
         }
     }
 
-    pub fn shift_origin(&self, delta: Vec3) -> Result {
+    pub fn shift_origin(&self, delta: DVec3) -> Result {
+        let shift = |p: P| {
+            let p = p.to_dvec3();
+            P::from_dvec3(DVec3::new(p.x - delta.x, p.y - delta.y, p.z - delta.z))
+        };
         finite(delta.is_finite())?;
         let _guard = self.lock();
         let mut frame = self.decode(self.words())?;
         for wheel in &mut frame.wheels[..self.wheels.len()] {
             if wheel.grounded {
-                wheel.contact_point = wheel.contact_point.add_f32(-delta);
+                wheel.contact_point = shift(wheel.contact_point);
                 finite(wheel.contact_point.to_dvec3().is_finite())?;
             }
             let pose = &mut wheel.world_wheel_transform;
-            pose.p = pose.p.add_f32(-delta);
+            pose.p = shift(pose.p);
             finite(pose.p.to_dvec3().is_finite())?;
         }
         self.store_locked(&frame);
@@ -283,8 +287,8 @@ impl<P: WorldPos3> WorldExtension for VehicleExtension<P> {
         self.0.id
     }
 
-    fn on_shift_origin_3d(&mut self, delta: Vec3) {
-        let _ = self.0.shift_origin(delta);
+    fn on_shift_origin_3d(&mut self, delta: DVec3) -> Result {
+        self.0.shift_origin(delta)
     }
 
     fn capture_tier1(&self, out: &mut Vec<u8>) {

@@ -84,7 +84,7 @@ macro_rules! query_suite {
         assert_eq!(accepted.witness_target, at(V::Y * 0.25).p);
         for f in [
             QueryFilter2d {
-                exclude_sensors: true,
+                sensor_mode: baryx_core::SensorMode::Exclude,
                 ..all
             },
             QueryFilter2d {
@@ -161,7 +161,7 @@ macro_rules! query_suite {
         w.capture_snapshot(&mut snapshot);
         let hash = w.canonical_digest(DigestMode::ExactInternal).unwrap();
         w.detach_shape(floor).unwrap();
-        w.try_restore_snapshot(&snapshot).unwrap();
+        w.restore_snapshot(&snapshot).unwrap();
         assert!(w.query_view().unwrap().epoch > epoch);
         assert_eq!(hash, w.canonical_digest(DigestMode::ExactInternal).unwrap());
     }};
@@ -176,7 +176,7 @@ fn authoritative_queries() {
     use baryx_2d::foundation::math::{DVec2, WorldTransform2F64};
     let origin = DVec2::new(1e8, -1e8);
     query_suite!(
-        World2dF64::with_origin(origin, V::ZERO, SolverConfig::default()),
+        World2dF64::try_with_origin(origin, V::ZERO, SolverConfig::default()).unwrap(),
         |p| WorldTransform2F64 {
             p: origin.offset(p),
             ..Default::default()
@@ -223,7 +223,7 @@ fn jump_land_sleep_drop_and_rewind() {
         advance(&mut w, 44);
         let end = exact(&w);
         assert!(w.body_transform(b).unwrap().p.y < -1.);
-        w.try_restore_snapshot(&snap).unwrap();
+        w.restore_snapshot(&snap).unwrap();
         assert_eq!(hash, exact(&w));
         advance(&mut w, 44);
         assert_eq!(end, exact(&w));
@@ -245,7 +245,7 @@ fn first_ccd_crossing_survives_reversal_and_rollback() {
     advance(&mut w, 24);
     let after = exact(&w);
     assert!(w.body_transform(b).unwrap().p.y < -0.8);
-    w.restore_snapshot(&snap);
+    w.restore_snapshot(&snap).unwrap();
     advance(&mut w, 24);
     assert_eq!(after, exact(&w));
     let (mut w, b, _) = scene(2., -240., true);
@@ -298,8 +298,12 @@ impl WorldExtension for Module {
     fn extension_id(&self) -> u32 {
         self.id
     }
-    fn on_shift_origin_2d(&mut self, _: V) {
-        self.state += 1000
+    fn on_shift_origin_2d(&mut self, delta: V) -> Result<(), PhysicsError> {
+        self.state += 1000;
+        if self.fail && delta == V::Y {
+            return Err(PhysicsError::NonFinite);
+        }
+        Ok(())
     }
     fn capture_tier1(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.state.to_le_bytes())
@@ -371,10 +375,13 @@ fn atomic_failure_and_constraint_replay() {
     .unwrap();
     let mut snap = World2dSnapshot::default();
     w.capture_snapshot(&mut snap);
+    let before = exact(&w);
+    assert_eq!(w.shift_origin(V::Y), Err(PhysicsError::NonFinite));
+    assert_eq!(exact(&w), before);
     w.shift_origin(V::X).unwrap();
     advance(&mut w, 1);
     let hash = exact(&w);
-    assert!(w.try_restore_snapshot(&snap).is_err());
+    assert!(w.restore_snapshot(&snap).is_err());
     assert_eq!(hash, exact(&w));
     let (mut w, b, _) = scene(3., 0., false);
     w.register_constraint_rows(
@@ -397,7 +404,7 @@ fn atomic_failure_and_constraint_replay() {
     advance(&mut w, 2);
     let end = exact(&w);
     w.destroy_body(b).unwrap();
-    w.try_restore_snapshot(&snap).unwrap();
+    w.restore_snapshot(&snap).unwrap();
     advance(&mut w, 2);
     assert_eq!(end, exact(&w));
     w.remove_user_constraint(2).unwrap();
@@ -451,7 +458,7 @@ fn translating_platform_sweeps_a_stationary_body_and_fast_nonbullet_lands() {
     let (mut w, b, _) = scene(2., -240., false);
     advance(&mut w, 1);
     assert!(w.body_transform(b).unwrap().p.y >= 0.749);
-    let mut w = World2d::with_config(V::ZERO, SolverConfig::default());
+    let mut w = World2d::try_with_config(V::ZERO, SolverConfig::default()).unwrap();
     let k = w.create_body(BodyDesc2d::kinematic_at(-V::Y * 2.)).unwrap();
     w.set_body_velocity(k, V::Y * 180., 0.).unwrap();
     let s = w.attach_shape(k, platform()).unwrap();
@@ -473,11 +480,11 @@ fn shared_geometry_revision_survives_replacement_and_slot_reuse() {
     assert_ne!(first, second);
     let mut newer = World2dSnapshot::default();
     w.capture_snapshot(&mut newer);
-    w.restore_snapshot(&snap);
+    w.restore_snapshot(&snap).unwrap();
     assert_eq!(first, exact(&w));
     w.request_drop_through(b, s).unwrap();
     w.detach_shape(s).unwrap();
-    w.restore_snapshot(&newer);
+    w.restore_snapshot(&newer).unwrap();
     assert_eq!(second, exact(&w));
     assert!(w.request_drop_through(b, s).is_err());
 }
@@ -486,7 +493,7 @@ fn shared_geometry_revision_survives_replacement_and_slot_reuse() {
 fn hybrid_platform_extension_and_constraint_replay() {
     use baryx_2d::foundation::math::DVec2;
     let origin = DVec2::new(1e8, 1e8);
-    let mut w = World2dF64::with_origin(origin, -V::Y * 10., Default::default());
+    let mut w = World2dF64::try_with_origin(origin, -V::Y * 10., Default::default()).unwrap();
     let k = w.create_body(BodyDesc2d::kinematic_at(V::ZERO)).unwrap();
     let s = w.attach_shape(k, platform()).unwrap();
     w.set_one_way_surface(s, policy()).unwrap();
@@ -515,7 +522,7 @@ fn hybrid_platform_extension_and_constraint_replay() {
         w.canonical_digest(DigestMode::ExactInternal).unwrap()
     };
     let hash = replay(&mut w);
-    w.try_restore_snapshot(&snap).unwrap();
+    w.restore_snapshot(&snap).unwrap();
     assert_eq!(hash, replay(&mut w));
     w.register_extension(Module {
         fail: true,
@@ -525,7 +532,7 @@ fn hybrid_platform_extension_and_constraint_replay() {
     w.capture_snapshot(&mut snap);
     w.shift_origin(origin).unwrap();
     let state = w.canonical_digest(DigestMode::ExactInternal).unwrap();
-    assert!(w.try_restore_snapshot(&snap).is_err());
+    assert!(w.restore_snapshot(&snap).is_err());
     assert_eq!(
         state,
         w.canonical_digest(DigestMode::ExactInternal).unwrap()
@@ -660,7 +667,7 @@ fn analytic_box_rays_match_polygon_bits() {
 #[test]
 fn shared_ray_limit_keeps_equal_hits_and_predicate_order() {
     use foundation::bvh::Ray2d;
-    let mut w = World2d::with_config(V::ZERO, Default::default());
+    let mut w = World2d::try_with_config(V::ZERO, Default::default()).unwrap();
     let mut shapes = Vec::new();
     for b in [
         BodyDesc2d::dynamic_at(V::ZERO),
@@ -712,13 +719,14 @@ fn configured_color_cutoff_dispatches_and_matches_one_worker() {
         }
     }
     let pool = Counted(ResidentThreadPool::new(8), AtomicUsize::new(0));
-    let mut serial = World2d::with_config(
+    let mut serial = World2d::try_with_config(
         -V::Y * 10.,
         SolverConfig {
             min_parallel_color_constraints: 32,
             ..Default::default()
         },
-    );
+    )
+    .unwrap();
     let ground = serial
         .create_body(BodyDesc2d::static_at(-V::Y * 0.5))
         .unwrap();

@@ -707,6 +707,35 @@ impl<F: FnMut(u32)> Simd4Dispatch for Overlap<'_, F> {
 }
 
 impl Bvh4Tree3d {
+    /// Build a static hierarchy with checked index and buffer capacities.
+    pub fn try_build_sah(leaves: Vec<Bvh4Leaf3d>) -> Result<Self, PhysicsError> {
+        let tree = super::tree3d::Bvh4Tree3d::try_build_sah(leaves)?;
+        Ok(Self {
+            storage: Storage::Static(SahChunk {
+                origin: DVec3::ZERO,
+                tree: Arc::new(tree),
+            }),
+        })
+    }
+    /// Retain the previous static or dynamic publication if preflight fails.
+    pub fn try_rebuild_sah_with_scratch(
+        &mut self,
+        leaves: &[Bvh4Leaf3d],
+        scratch: &mut Bvh4BuildScratch3d,
+    ) -> Result<(), PhysicsError> {
+        if let Storage::Static(chunk) = &mut self.storage
+            && let Some(tree) = Arc::get_mut(&mut chunk.tree)
+        {
+            return tree.try_rebuild_sah_with_scratch(leaves, scratch);
+        }
+        let mut next = super::tree3d::Bvh4Tree3d::default();
+        next.try_rebuild_sah_with_scratch(leaves, scratch)?;
+        self.storage = Storage::Static(SahChunk {
+            origin: DVec3::ZERO,
+            tree: Arc::new(next),
+        });
+        Ok(())
+    }
     /// Builds an immutable static hierarchy using the binned SAH builder.
     pub fn build_sah(leaves: Vec<Bvh4Leaf3d>) -> Self {
         Self {
@@ -912,13 +941,17 @@ pub struct DynamicBvh4_3d {
     back: Option<Arc<Bvh4Tree3d>>,
     back_dirty: Vec<usize>,
 }
-fn fatten(tight: Aabb3, d: Vec3, margin: f32) -> Option<Aabb3> {
+fn fatten(tight: Aabb3, d: Vec3, margin: f32) -> Aabb3 {
     let pad = Vec3::splat(margin);
     let fat = Aabb3::new(
         tight.min - pad + d.min(Vec3::ZERO),
         tight.max + pad + d.max(Vec3::ZERO),
     );
-    (fat.min.is_finite() && fat.max.is_finite()).then_some(fat)
+    if fat.min.is_finite() && fat.max.is_finite() {
+        fat
+    } else {
+        tight
+    }
 }
 impl DynamicBvh4_3d {
     /// Creates an empty manager. Negative or nonfinite margins are treated as zero.
@@ -1010,8 +1043,7 @@ impl DynamicBvh4_3d {
         if !tight_aabb.intersects(tight_aabb) {
             return Err(PhysicsError::DegenerateShape);
         }
-        let fat_aabb =
-            fatten(tight_aabb, displacement, self.margin).ok_or(PhysicsError::NonFinite)?;
+        let fat_aabb = fatten(tight_aabb, displacement, self.margin);
         let id = self.free.pop().unwrap_or_else(|| {
             let id = DynamicProxyId(self.proxies.len() as u32);
             self.proxies.push(None);
@@ -1050,12 +1082,7 @@ impl DynamicBvh4_3d {
         self.topology_dirty = true;
         true
     }
-    /// Returns true only on escape. Use [`Self::try_update_proxy`] to distinguish errors
-    /// from a contained update, which changes only the tight bounds.
-    pub fn update_proxy(&mut self, id: DynamicProxyId, tight: Aabb3, displacement: Vec3) -> bool {
-        self.try_update_proxy(id, tight, displacement)
-            .unwrap_or(false)
-    }
+
     /// Reports escape (true) or containment (false). Errors leave the proxy and queue intact.
     pub fn try_update_proxy(
         &mut self,
@@ -1078,7 +1105,7 @@ impl DynamicBvh4_3d {
             p.tight_aabb = tight;
             return Ok(false);
         }
-        let fat = fatten(tight, displacement, self.margin).ok_or(PhysicsError::NonFinite)?;
+        let fat = fatten(tight, displacement, self.margin);
         p.tight_aabb = tight;
         p.fat_aabb = fat;
         if !p.moved {
@@ -1471,11 +1498,6 @@ mod tests {
         let fat = tree.proxy(id).unwrap().fat_aabb;
         assert_eq!(tree.try_update_proxy(id, area(0.1), Vec3::ZERO), Ok(false));
         for (tight, d, error) in [
-            (
-                area(f32::MAX),
-                Vec3::splat(f32::MAX),
-                PhysicsError::NonFinite,
-            ),
             (area(1.), Vec3::splat(f32::NAN), PhysicsError::NonFinite),
             (
                 Aabb3::new(Vec3::X, Vec3::ZERO),
@@ -1490,6 +1512,12 @@ mod tests {
         }
         assert_eq!(tree.try_update_proxy(id, area(2.), Vec3::ZERO), Ok(true));
         assert_eq!(tree.pending, [id]);
+        let large = area(f32::MAX);
+        assert_eq!(
+            tree.try_update_proxy(id, large, Vec3::splat(f32::MAX)),
+            Ok(true)
+        );
+        assert_eq!(tree.proxy(id).unwrap().fat_aabb, large);
         tree.remove_proxy(id);
         assert_eq!(
             tree.try_update_proxy(id, area(3.), Vec3::ZERO),
@@ -1668,8 +1696,9 @@ mod tests {
             for i in 0..n {
                 let id = ids[(frame + 7 * i) % 100];
                 let tight = area(((frame * 17 + i * 13) % 100) as f32 * 0.45);
-                tree.update_proxy(id, tight, Vec3::new(-0.4, 0., 0.));
-                assert!(!tree.update_proxy(id, tight, Vec3::ZERO));
+                tree.try_update_proxy(id, tight, Vec3::new(-0.4, 0., 0.))
+                    .unwrap();
+                assert!(!tree.try_update_proxy(id, tight, Vec3::ZERO).unwrap());
             }
             tree.commit_updates(0.35);
             let snap = tree.snapshot();
@@ -1741,7 +1770,10 @@ mod tests {
         assert_eq!(Arc::strong_count(&sleeping), 3);
         for i in 0..200 {
             let id = DynamicProxyId(50000 + i);
-            assert!(tree.update_proxy(id, area(i as f32 * 4.), Vec3::ZERO));
+            assert!(
+                tree.try_update_proxy(id, area(i as f32 * 4.), Vec3::ZERO)
+                    .unwrap()
+            );
         }
         tree.commit_updates(0.35);
         assert_eq!(Arc::as_ptr(&tree.front), spare);
@@ -1797,10 +1829,13 @@ mod tests {
         tree.commit_updates(0.35);
         let snapshot = tree.snapshot();
         let fat = tree.proxy(id).unwrap().fat_aabb;
-        assert!(!tree.update_proxy(id, area(2.), Vec3::X));
+        assert!(!tree.try_update_proxy(id, area(2.), Vec3::X).unwrap());
         assert_eq!(tree.proxy(id).unwrap().tight_aabb, area(2.));
         assert_eq!(tree.proxy(id).unwrap().fat_aabb, fat);
-        assert!(!tree.update_proxy(id, area(f32::NAN), Vec3::ZERO));
+        assert_eq!(
+            tree.try_update_proxy(id, area(f32::NAN), Vec3::ZERO),
+            Err(PhysicsError::NonFinite)
+        );
         tree.commit_updates(0.35);
         assert!(Arc::ptr_eq(&snapshot, &tree.snapshot()));
         assert!(tree.moved_proxies().is_empty());

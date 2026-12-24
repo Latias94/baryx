@@ -244,17 +244,10 @@ impl World2dF64 {
     pub fn replace_shape(&mut self, id: ShapeId, d: ShapeDesc2d) -> Result<(), PhysicsError> {
         self.inner.replace_shape(id, d)
     }
-    /// Create a hybrid world at zero origin.
-    pub fn with_config(g: Vec2, c: SolverConfig) -> Self {
-        Self::with_origin(DVec2::ZERO, g, c)
-    }
+
     /// Validate configuration before creating a hybrid world.
     pub fn try_with_config(g: Vec2, c: SolverConfig) -> Result<Self, PhysicsError> {
-        Ok(Self {
-            origin: DVec2::ZERO,
-            world_positions: Vec::new(),
-            inner: World2d::try_with_config(g, c)?,
-        })
+        Self::try_with_origin(DVec2::ZERO, g, c)
     }
     /// Create a body with a position relative to the current origin.
     pub fn create_body(&mut self, d: BodyDesc2d) -> Result<BodyId, PhysicsError> {

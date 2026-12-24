@@ -121,9 +121,11 @@ impl<P: WorldPos3> World3dCore<P> {
         tick: u64,
         key: u64,
         revision: u64,
-        blob: Arc<StaticChunkBlob3d>,
+        mut blob: Arc<StaticChunkBlob3d>,
     ) -> Res {
-        finite(valid_pos(P::from_dvec3(blob.blas.origin)))?;
+        if P::from_dvec3(blob.blas.origin).to_dvec3() != blob.blas.origin {
+            Self::normalize_chunk(&mut Arc::make_mut(&mut blob).blas)?;
+        }
         self.schedule_chunk((tick, key, revision), Some(blob))
     }
     /// Schedule removal. Missing keys are harmless.
@@ -179,9 +181,8 @@ impl<P: WorldPos3> World3dCore<P> {
             self.remove_chunk(old)?;
         }
         let Some(blob) = &op.blob else { return Ok(()) };
-        let p = P::from_dvec3(blob.blas.origin);
         let mut blas = blob.blas.clone();
-        blas.origin = p.to_dvec3();
+        let p = Self::normalize_chunk(&mut blas)?;
         let body = self.create_body(BodyDesc3d::static_at(p))?;
         let d = ShapeDesc3d::new(blob.shape.clone());
         self.plan_static_shape(*self.s.sim(self.s.slot(body)?), &d)?;
@@ -257,10 +258,10 @@ impl<P: WorldPos3> World3dCore<P> {
 }
 
 impl Operation {
-    pub(in crate::world) fn rebase(&mut self, delta: DVec3) -> Res {
+    pub(in crate::world) fn rebase<P: WorldPos3>(&mut self, delta: DVec3) -> Res {
         if let Some(blob) = &mut self.blob {
             let blas = &mut Arc::make_mut(blob).blas;
-            blas.origin = host::subtract(blas.origin, delta);
+            blas.origin = P::from_dvec3(host::subtract(blas.origin, delta)).to_dvec3();
             let bounds = blas.world_bounds_f32();
             finite(blas.origin.is_finite() && bounds.min.is_finite() && bounds.max.is_finite())?;
         }

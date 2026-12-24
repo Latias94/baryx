@@ -94,10 +94,10 @@ pub enum SensorMode {
     Only,
 }
 impl SensorMode {
-    /// Apply the policy. The legacy exclusion flag always vetoes sensors.
-    pub fn accepts(self, sensor: bool, exclude_sensors: bool) -> bool {
+    /// Apply the policy.
+    pub fn accepts(self, sensor: bool) -> bool {
         if sensor {
-            !exclude_sensors && self != Self::Exclude
+            self != Self::Exclude
         } else {
             self != Self::Only
         }

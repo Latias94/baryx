@@ -68,7 +68,7 @@ macro_rules! character_settings {
                     step_down_extra: <$vec>::Y * -0.05,
                     stick_to_floor_step_down: <$vec>::Y * -0.5,
                     filter: $filter {
-                        exclude_sensors: true,
+                        sensor_mode: baryx_core::SensorMode::Exclude,
                         ..<$filter>::ALL
                     },
                     enable_inner_body: None,

@@ -70,7 +70,7 @@ fn warmed_streamed_queries_and_replay_do_not_allocate() {
         )
         .unwrap();
     }
-    let mut slots = RollbackRing::<World3dSnapshot>::with_capacity(4);
+    let mut slots = RollbackRing::<World3dSnapshot>::try_with_capacity(4).unwrap();
     let mut scratch = ContactCollector3d::default();
     let mut hits = Vec::new();
     let filter = QueryFilter3d {

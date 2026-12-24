@@ -245,13 +245,6 @@ impl<Sim> DenseBodySet<Sim> {
 /// Shared directory of immutable sleeping slabs, indexed relative to FIRST_SLEEPING_SET.
 pub type SleepingDirectory<L> = Arc<Vec<Option<Arc<L>>>>;
 
-/// Compatibility view for hosts that still detach and replace the directory directly.
-#[derive(Clone, Debug)]
-pub struct SleepingSlots<L> {
-    /// Slots indexed by set index minus FIRST_SLEEPING_SET.
-    pub sleeping_sets: SleepingDirectory<L>,
-}
-
 /// Fixed dense sets and an independently shareable Tier-0 directory of frozen islands.
 #[derive(Clone, Debug)]
 pub struct SolverSets<Sim, State, SleepSlab> {
@@ -261,39 +254,33 @@ pub struct SolverSets<Sim, State, SleepSlab> {
     pub disabled_set: DenseBodySet<Sim>,
     /// Active dynamic and kinematic bodies.
     pub awake_set: AwakeBodySet<Sim, State>,
-    directory: SleepingSlots<SleepSlab>,
+    sleeping_sets: SleepingDirectory<SleepSlab>,
     vacant: BinaryHeap<Reverse<u32>>,
     vacancies_valid: bool,
 }
 
-// Preserve existing field access while detecting even in-place edits via Arc::get_mut.
-impl<S, T, L> core::ops::Deref for SolverSets<S, T, L> {
-    type Target = SleepingSlots<L>;
-    fn deref(&self) -> &Self::Target {
-        &self.directory
-    }
-}
-impl<S, T, L> core::ops::DerefMut for SolverSets<S, T, L> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        self.vacancies_valid = false;
-        &mut self.directory
-    }
-}
 impl<S, T, L> Default for SolverSets<S, T, L> {
     fn default() -> Self {
         Self {
             static_set: Default::default(),
             disabled_set: Default::default(),
             awake_set: Default::default(),
-            directory: SleepingSlots {
-                sleeping_sets: Arc::default(),
-            },
+            sleeping_sets: Arc::default(),
             vacant: BinaryHeap::new(),
             vacancies_valid: true,
         }
     }
 }
 impl<S, T, L> SolverSets<S, T, L> {
+    /// Borrow the shared sleeping slab directory.
+    pub fn sleeping_directory(&self) -> &SleepingDirectory<L> {
+        &self.sleeping_sets
+    }
+    /// Mutating directory slots invalidates the cached list of vacant indices.
+    pub fn sleeping_directory_mut(&mut self) -> &mut SleepingDirectory<L> {
+        self.vacancies_valid = false;
+        &mut self.sleeping_sets
+    }
     /// Shares the directory in O(1). The destination keeps its own reusable vacancy buffer.
     pub fn copy_sleeping_into(&self, dst: &mut Self) {
         if !Arc::ptr_eq(&self.sleeping_sets, &dst.sleeping_sets) {
@@ -307,7 +294,7 @@ impl<S, T, L> SolverSets<S, T, L> {
         root: SleepingDirectory<L>,
     ) -> SleepingDirectory<L> {
         self.vacancies_valid = false;
-        core::mem::replace(&mut self.directory.sleeping_sets, root)
+        core::mem::replace(&mut self.sleeping_sets, root)
     }
 
     /// Copies a snapshot and recycles uniquely owned storage from the displaced directory.
@@ -333,7 +320,7 @@ impl<S, T, L> SolverSets<S, T, L> {
 
     /// Detaches a shared directory into a pooled root before a batch of takes or allocations.
     pub fn prepare_sleeping_write(&mut self, roots: &mut Vec<SleepingDirectory<L>>) {
-        let root = &mut self.directory.sleeping_sets;
+        let root = &mut self.sleeping_sets;
         if Arc::get_mut(root).is_none() {
             let mut spare = roots.pop().unwrap_or_default();
             Arc::make_mut(&mut spare).clone_from(root.as_ref());
@@ -355,8 +342,7 @@ impl<S, T, L> SolverSets<S, T, L> {
         }
         self.vacant.clear();
         self.vacant.extend(
-            self.directory
-                .sleeping_sets
+            self.sleeping_sets
                 .iter()
                 .enumerate()
                 .filter_map(|(i, slot)| slot.is_none().then_some(Reverse(i as u32))),
@@ -366,7 +352,7 @@ impl<S, T, L> SolverSets<S, T, L> {
     /// Freezes an island into the lowest vacant slot. Only external edits require a rescan.
     pub fn alloc_sleeping_set(&mut self, slab: impl Into<Arc<L>>) -> u32 {
         self.refresh_vacancies();
-        let slots = Arc::make_mut(&mut self.directory.sleeping_sets);
+        let slots = Arc::make_mut(&mut self.sleeping_sets);
         if let Some(Reverse(index)) = self.vacant.pop() {
             slots[index as usize] = Some(slab.into());
             return FIRST_SLEEPING_SET + index;
@@ -385,7 +371,7 @@ impl<S, T, L> SolverSets<S, T, L> {
     {
         let i = set.checked_sub(FIRST_SLEEPING_SET)? as usize;
         self.sleeping_sets.get(i)?.as_ref()?;
-        let slots = Arc::make_mut(&mut self.directory.sleeping_sets);
+        let slots = Arc::make_mut(&mut self.sleeping_sets);
         Some(Arc::make_mut(slots[i].as_mut()?))
     }
     /// Detaches one frozen island, leaving existing snapshots intact.
@@ -394,7 +380,7 @@ impl<S, T, L> SolverSets<S, T, L> {
         self.sleeping_sets.get(i)?.as_ref()?;
         self.refresh_vacancies();
         self.vacant.push(Reverse(i as u32));
-        Arc::make_mut(&mut self.directory.sleeping_sets)[i].take()
+        Arc::make_mut(&mut self.sleeping_sets)[i].take()
     }
 }
 
@@ -508,6 +494,35 @@ pub struct SolverConfig {
     pub enable_sleeping: bool,
 }
 
+impl SolverConfig {
+    /// Check the shared solver parameter ranges before changing a world.
+    pub fn validate(&self) -> Result<(), PhysicsError> {
+        let a = [
+            self.contact_hertz,
+            self.contact_damping_ratio,
+            self.static_hertz_multiplier,
+            self.max_contact_push_speed,
+            self.restitution_threshold,
+            self.speculative_distance,
+            self.linear_slop,
+            self.sleep_linear_threshold,
+            self.sleep_angular_threshold,
+            self.sleep_time_threshold,
+        ];
+        if !a.iter().all(|v| v.is_finite()) {
+            return Err(PhysicsError::NonFinite);
+        }
+        if !(a.iter().all(|&v| (0.0..=1e8).contains(&v))
+            && self.static_hertz_multiplier > 0.
+            && (1..=64).contains(&self.substeps)
+            && self.extra_substeps <= 64
+            && self.extra_solver_iterations <= 64)
+        {
+            return Err(PhysicsError::InvalidParameter);
+        }
+        Ok(())
+    }
+}
 impl Default for SolverConfig {
     fn default() -> Self {
         Self {
@@ -546,7 +561,7 @@ mod tests {
             assert_eq!(sets.alloc_sleeping_set(i), first + i);
         }
         sets.take_sleeping_set(first + 3);
-        Arc::get_mut(&mut sets.sleeping_sets).unwrap()[1] = None;
+        Arc::get_mut(sets.sleeping_directory_mut()).unwrap()[1] = None;
         assert_eq!(sets.alloc_sleeping_set(9), first + 1);
         let mut snap = SolverSets::default();
         let (mut roots, mut slabs) = (Vec::new(), Vec::new());

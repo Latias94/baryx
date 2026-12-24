@@ -68,7 +68,7 @@ fn latency(
     n: usize,
     profile: bool,
 ) -> Outcome {
-    let mut ring = RollbackRing::<World3dSnapshot>::with_capacity(16);
+    let mut ring = RollbackRing::<World3dSnapshot>::try_with_capacity(16).unwrap();
     let mut capture = Vec::with_capacity(n);
     let mut restore = Vec::with_capacity(n);
     let mut replay = Vec::with_capacity(n);
@@ -170,7 +170,7 @@ pub(super) fn run(g: &str, opt: Options, mode: SimdMode, s: &dyn TaskScheduler) 
         if check_cold {
             w.capture_snapshot(&mut baseline);
         }
-        let mut ring = RollbackRing::<World3dSnapshot>::with_capacity(16);
+        let mut ring = RollbackRing::<World3dSnapshot>::try_with_capacity(16).unwrap();
         let scans = w.cold_directory_scans();
         let mut churn = 0;
         let mut peak_touches = 0;

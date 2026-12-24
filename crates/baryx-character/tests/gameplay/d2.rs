@@ -388,7 +388,7 @@ fn replay_pushes(simd_mode: SimdMode) -> Vec<([u8; 32], [u8; 32])> {
         hashes
     };
     let expected = run(&mut world, &mut player);
-    world.try_restore_snapshot(&world_snapshot).unwrap();
+    world.restore_snapshot(&world_snapshot).unwrap();
     player.restore_tier1(&player_snapshot).unwrap();
     assert_eq!(run(&mut world, &mut player), expected);
 
@@ -402,7 +402,7 @@ fn replay_pushes(simd_mode: SimdMode) -> Vec<([u8; 32], [u8; 32])> {
             .position(),
         -delta
     );
-    world.try_restore_snapshot(&world_snapshot).unwrap();
+    world.restore_snapshot(&world_snapshot).unwrap();
     assert_eq!(
         world
             .extension::<CharacterVirtual2d>(id)
@@ -481,7 +481,7 @@ fn sub_ulp_motion_and_absolute_contacts_survive_f64_rebase() {
     let support = player.ground_position();
     let next = origin.offset(Vec2::new(100., 25.));
     world.shift_origin(next).unwrap();
-    player.on_shift_origin_2d(next.sub_to_f32(origin));
+    player.on_shift_origin_2d(next.sub_to_f32(origin)).unwrap();
     assert_eq!(player.ground_position(), support);
     world.sync_queries();
     player

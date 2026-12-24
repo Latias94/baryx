@@ -18,7 +18,7 @@ fn pose_bits(pose: T) -> [u32; 4] {
 #[test]
 fn dynamic_prediction_matches_substep_gravity_and_offset_center_bits() {
     for (substeps, extra_substeps) in [(1, 0), (3, 0), (4, 0), (3, 2), (4, 3)] {
-        let mut w = World2d::with_config(
+        let mut w = World2d::try_with_config(
             V::new(1.315, -9.812),
             SolverConfig {
                 substeps,
@@ -26,7 +26,8 @@ fn dynamic_prediction_matches_substep_gravity_and_offset_center_bits() {
                 enable_sleeping: false,
                 ..Default::default()
             },
-        );
+        )
+        .unwrap();
         let mut desc = BodyDesc2d::dynamic_at(V::new(20.1, -17.3));
         desc.rotation = Rot2::from_radians(-0.39);
         desc.gravity_scale = 0.87;
@@ -63,7 +64,7 @@ fn dynamic_prediction_matches_substep_gravity_and_offset_center_bits() {
 
 #[test]
 fn sleeping_dynamic_prediction_matches_stationary_step_bits() {
-    let mut w = World2d::with_config(-V::Y * 0.03125, SolverConfig::default());
+    let mut w = World2d::try_with_config(-V::Y * 0.03125, SolverConfig::default()).unwrap();
     let id = w.create_body(BodyDesc2d::dynamic_at(V::X)).unwrap();
     w.step(0.5, &InlineScheduler).unwrap();
     assert_eq!(w.is_body_awake(id), Some(false));
@@ -117,7 +118,7 @@ fn predicted_targets_survive_replay_and_drive_one_step() {
     assert_eq!(w.pending_kinematic_target(id), None);
     assert_eq!(w.body_velocity(id), Some((V::ZERO, 0.)));
     let after = exact(&w);
-    w.restore_snapshot(&snap);
+    w.restore_snapshot(&snap).unwrap();
     assert_eq!(exact(&w), pending);
     w.step(0.25, &InlineScheduler).unwrap();
     assert_eq!(exact(&w), after);
@@ -129,7 +130,7 @@ fn predicted_targets_survive_replay_and_drive_one_step() {
 
 #[test]
 fn predicted_gravity_fixed_rotation_and_invalid_inputs() {
-    let mut w = World2d::with_config(-V::Y * 8., SolverConfig::default());
+    let mut w = World2d::try_with_config(-V::Y * 8., SolverConfig::default()).unwrap();
     let mut d = BodyDesc2d::dynamic_at(V::ZERO);
     d.gravity_scale = 0.5;
     d.linear_velocity = V::X;

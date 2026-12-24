@@ -181,7 +181,7 @@ impl MovingShapes {
                 self.reuse = Some(inflation);
             } else {
                 self.tree
-                    .rebuild_sah_with_scratch(&self.leaves, &mut self.build);
+                    .try_rebuild_sah_with_scratch(&self.leaves, &mut self.build)?;
             }
         }
         Ok(())

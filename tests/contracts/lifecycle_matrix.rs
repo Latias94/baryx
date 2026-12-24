@@ -81,7 +81,7 @@ fn eval_cell_2d(order: SetupOrder, placement: Placement, action: MidAction) -> (
             w.step_default(DT).unwrap();
             let d1 = w.canonical_digest(DigestMode::ExactInternal).unwrap();
             let a1 = w.is_body_awake(sleeper).unwrap();
-            w.try_restore_snapshot(&snap).unwrap();
+            w.restore_snapshot(&snap).unwrap();
             assert_eq!(w.canonical_digest(DigestMode::ExactInternal).unwrap(), d0);
             w.step_default(DT).unwrap();
             assert_eq!(w.canonical_digest(DigestMode::ExactInternal).unwrap(), d1);

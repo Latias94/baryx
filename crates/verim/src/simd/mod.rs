@@ -236,6 +236,25 @@ pub trait Simd: sealed::Sealed + Copy + Clone + Send + Sync + Debug + 'static {
     /// Stores `Self::LANES` `u32` values into `slice[..Self::LANES]`.
     fn store_u32s(self, v: Self::U32s, slice: &mut [u32]);
 
+    /// Loads the first vector or returns [SliceTooShort] for a short slice.
+    #[inline(always)]
+    fn try_load_u32s(&self, src: &[u32]) -> Result<Self::U32s, SliceTooShort> {
+        if src.len() < Self::LANES {
+            return Err(SliceTooShort);
+        }
+        Ok(self.load_u32s(src))
+    }
+
+    /// Stores the first vector, leaving a short slice untouched on [SliceTooShort].
+    #[inline(always)]
+    fn try_store_u32s(&self, v: Self::U32s, dst: &mut [u32]) -> Result<(), SliceTooShort> {
+        if dst.len() < Self::LANES {
+            return Err(SliceTooShort);
+        }
+        self.store_u32s(v, dst);
+        Ok(())
+    }
+
     /// Bitwise reinterprets `F32s` as `U32s`.
     fn f32_to_bits(self, v: Self::F32s) -> Self::U32s;
     /// Bitwise reinterprets `U32s` as `F32s`.

@@ -1,6 +1,7 @@
 //! 3D 4-wide `Bvh4` tree: binned-SAH builder, chunk-local `f64` BLAS, 4-wide SIMD ray/AABB queries,
 //! single-pass deterministic tie-breaking, and zero-duplicate dual-tree BVTT (ADR-0005).
 
+use crate::error::PhysicsError;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -73,6 +74,43 @@ pub struct Bvh4Tree3d {
 }
 
 impl Bvh4Tree3d {
+    /// Build a hierarchy after checking index and allocation limits.
+    pub fn try_build_sah(leaves: Vec<Bvh4Leaf3d>) -> Result<Self, PhysicsError> {
+        let mut tree = Self::default();
+        tree.try_rebuild_sah_with_scratch(&leaves, &mut Bvh4BuildScratch3d::default())?;
+        Ok(tree)
+    }
+    /// Reserve the full build before discarding the current hierarchy.
+    pub fn try_rebuild_sah_with_scratch(
+        &mut self,
+        leaves: &[Bvh4Leaf3d],
+        scratch: &mut Bvh4BuildScratch3d,
+    ) -> Result<(), PhysicsError> {
+        self.reserve_build(leaves.len(), scratch)?;
+        self.rebuild_sah_with_scratch(leaves, scratch);
+        Ok(())
+    }
+    fn reserve_build(
+        &mut self,
+        count: usize,
+        scratch: &mut Bvh4BuildScratch3d,
+    ) -> Result<(), PhysicsError> {
+        if count > CHILD_INDEX_MASK as usize / 2 {
+            return Err(PhysicsError::CapacityExceeded);
+        }
+        fn reserve<T>(v: &mut Vec<T>, count: usize) -> Result<(), PhysicsError> {
+            v.try_reserve(count.saturating_sub(v.len()))
+                .map_err(|_| PhysicsError::CapacityExceeded)
+        }
+        // Each internal node branches at least twice except a single-leaf root.
+        reserve(&mut self.nodes, count)?;
+        reserve(&mut self.node_filters, count)?;
+        reserve(&mut self.leaves, count)?;
+        reserve(&mut scratch.indices, count)?;
+        reserve(&mut scratch.left_buf, count)?;
+        reserve(&mut scratch.right_buf, count)
+    }
+
     /// Builds a DFS-ordered 3D `Bvh4` tree using an 8-bin SAH splitter.
     pub fn build_sah(leaves: Vec<Bvh4Leaf3d>) -> Self {
         let mut tree = Self::default();
@@ -88,6 +126,10 @@ impl Bvh4Tree3d {
         input_leaves: &[Bvh4Leaf3d],
         scratch: &mut Bvh4BuildScratch3d,
     ) {
+        assert!(
+            input_leaves.len() <= (CHILD_INDEX_MASK as usize) / 2,
+            "Bvh4Tree3d leaf count exceeds 29-bit index space"
+        );
         self.nodes.clear();
         self.node_filters.clear();
         self.leaves.clear();
@@ -96,10 +138,6 @@ impl Bvh4Tree3d {
             self.root_filter = CollisionFilter::NONE;
             return;
         }
-        assert!(
-            input_leaves.len() <= (CHILD_INDEX_MASK as usize) / 2,
-            "Bvh4Tree3d leaf count exceeds 29-bit index space"
-        );
         let est_nodes = input_leaves.len().div_ceil(3).max(1);
         if self.nodes.capacity() < est_nodes {
             self.nodes.reserve(est_nodes - self.nodes.len());
@@ -1318,4 +1356,22 @@ mod tests {
         assert_eq!(hit.leaf_id, 1, "nearer 2.000 m leaf must beat 2.001 m leaf");
         assert!(abs_f64(hit.t - 50_002.0) < 1.0e-4, "t={}", hit.t);
     }
+}
+
+#[test]
+fn oversized_rebuild_preserves_tree() {
+    let mut tree = Bvh4Tree3d::try_build_sah(alloc::vec![Bvh4Leaf3d {
+        bounds: Aabb3::new(Vec3::ZERO, Vec3::X),
+        leaf_id: 1,
+        tie_key: 1,
+        filter: CollisionFilter::ALL,
+    }])
+    .unwrap();
+    let before = tree.leaves.clone();
+    assert_eq!(
+        tree.reserve_build(CHILD_INDEX_MASK as usize / 2 + 1, &mut Default::default()),
+        Err(PhysicsError::CapacityExceeded)
+    );
+    assert_eq!(tree.leaves, before);
+    assert_eq!(tree.nodes.len(), 1);
 }

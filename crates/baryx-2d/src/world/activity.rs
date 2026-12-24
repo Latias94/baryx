@@ -273,8 +273,8 @@ impl World2d {
         }
         self.flush_wakes();
     }
-    pub(super) fn connect_active(&mut self, sleep: bool) {
-        self.islands.begin_frame(self.active.len());
+    pub(super) fn connect_active(&mut self, sleep: bool) -> Result<(), PhysicsError> {
+        self.islands.try_begin_frame(self.active.len())?;
         for (d, &i) in self.active.iter().enumerate() {
             let b = &self.bodies[i];
             let Some(slot) = self.body_slots.get(i) else {
@@ -289,7 +289,8 @@ impl World2d {
                 && b.lin_vel.length_squared()
                     <= self.config.sleep_linear_threshold * self.config.sleep_linear_threshold
                 && abs_f32(b.ang_vel) <= self.config.sleep_angular_threshold;
-            self.islands.register_dynamic(d as u32, true, can_sleep);
+            self.islands
+                .try_register_dynamic(d as u32, true, can_sleep)?;
         }
         for c in &self.contacts {
             if !c.is_sensor && c.touching {
@@ -313,6 +314,7 @@ impl World2d {
             &self.dense,
         );
         self.finalize_islands(sleep, true);
+        Ok(())
     }
     pub(super) fn finalize_islands(&mut self, sleep: bool, update_roots: bool) {
         self.islands.finalize(sleep);

@@ -167,7 +167,7 @@ impl HeightField3d {
                 }
             }
         }
-        self.blocks = Bvh4Tree3d::build_sah(leaves);
+        self.blocks = Bvh4Tree3d::try_build_sah(leaves)?;
         for z in 0..h {
             for x in 0..w {
                 for t in 0..2 {

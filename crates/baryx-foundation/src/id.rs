@@ -54,11 +54,11 @@ impl IdPool {
             }
         };
     }
-    /// Legacy allocation, returning a null generation upon exhaustion.
-    pub fn alloc(&mut self) -> (u32, u32) {
-        self.try_alloc().unwrap_or((0, 0))
-    }
 
+    /// Next slot without consuming an ID, for dense storage preflight.
+    pub fn next_slot(&self) -> usize {
+        self.free_heap.peek().map_or(self.next_index, |x| x.0) as usize
+    }
     /// Allocates the lowest available live slot or reports capacity exhaustion without mutation.
     pub fn try_alloc(&mut self) -> Result<(u32, u32), PhysicsError> {
         let pair = if let Some(Reverse(index)) = self.free_heap.pop() {
@@ -213,8 +213,8 @@ mod tests {
     fn min_heap_reuse_is_independent_of_free_order() {
         let mut a = IdPool::new();
         let mut b = IdPool::new();
-        let ids_a: Vec<_> = (0..4).map(|_| a.alloc()).collect();
-        let ids_b: Vec<_> = (0..4).map(|_| b.alloc()).collect();
+        let ids_a: Vec<_> = (0..4).map(|_| a.try_alloc().unwrap()).collect();
+        let ids_b: Vec<_> = (0..4).map(|_| b.try_alloc().unwrap()).collect();
 
         // Free in opposite orders: {3, 1} vs {1, 3}.
         assert!(a.free(ids_a[3].0, ids_a[3].1));
@@ -227,10 +227,10 @@ mod tests {
         assert!(!a.is_valid(ids_a[1].0, 2));
         assert!(!a.free(ids_a[1].0, 2));
         assert!(!a.free(ids_a[1].0, ids_a[1].1));
-        assert_eq!(a.alloc(), (1, 3));
-        assert_eq!(b.alloc(), (1, 3));
-        assert_eq!(a.alloc(), (3, 3));
-        assert_eq!(b.alloc(), (3, 3));
+        assert_eq!(a.try_alloc().unwrap(), (1, 3));
+        assert_eq!(b.try_alloc().unwrap(), (1, 3));
+        assert_eq!(a.try_alloc().unwrap(), (3, 3));
+        assert_eq!(b.try_alloc().unwrap(), (3, 3));
         assert_eq!(a.live_count(), 4);
     }
 
@@ -244,11 +244,11 @@ mod tests {
         b.free(1, 1);
         assert_eq!(a.epoch(), b.epoch());
         a.copy_into(&mut b);
-        assert_eq!(b.alloc(), (0, 3));
+        assert_eq!(b.try_alloc().unwrap(), (0, 3));
         b.generations[0] = u32::MAX;
         assert!(b.free(0, u32::MAX));
         assert_eq!(b.live_count(), 1);
-        assert_eq!(b.alloc(), (2, 1));
+        assert_eq!(b.try_alloc().unwrap(), (2, 1));
         b.next_index = u32::MAX;
         assert_eq!(b.try_alloc(), Err(PhysicsError::CapacityExceeded));
     }

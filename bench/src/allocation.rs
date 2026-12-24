@@ -68,7 +68,7 @@ pub fn allocation_gate(lifecycle: bool, mode: SimdMode) -> bool {
             w.create_body(BodyDesc3d::dynamic_at(Vec3::ZERO)),
             Err(PhysicsError::CapacityExceeded)
         );
-        let mut ring = RollbackRing::<World3dSnapshot>::with_capacity(16);
+        let mut ring = RollbackRing::<World3dSnapshot>::try_with_capacity(16).unwrap();
         let ray = Ray3d {
             origin: Vec3::Y * 3.,
             dir: -Vec3::Y,
@@ -237,7 +237,7 @@ fn continuous(mode: SimdMode, s: &dyn TaskScheduler) -> bool {
     slider.friction = 0.;
     let (id, sh) = add(&mut w, desc, slider);
     w.reserve_rollback_capacity(2, 2, 1, 16).unwrap();
-    let mut ring = RollbackRing::<World3dSnapshot>::with_capacity(16);
+    let mut ring = RollbackRing::<World3dSnapshot>::try_with_capacity(16).unwrap();
     let mut last = 0usize;
     let mut step = |t: usize| {
         if t > 0 && t.is_multiple_of(100) {

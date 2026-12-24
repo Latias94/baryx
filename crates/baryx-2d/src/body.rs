@@ -317,15 +317,15 @@ impl Default for ShapeRecord2d {
 
 /// Contiguous moved-body synchronization record emitted after each step (zero-scan ECS sync, ADR-0008).
 #[derive(Copy, Clone, Debug, PartialEq)]
-pub struct BodyMoveRecord2d {
+pub struct BodyMoveRecord2d<T = Transform2> {
     /// Moved rigid body handle.
     pub body_id: BodyId,
     /// Caller entity handle.
     pub user_data: u64,
     /// Transform at start of step.
-    pub prev_transform: Transform2,
+    pub prev_transform: T,
     /// Transform at end of step.
-    pub transform: Transform2,
+    pub transform: T,
     /// Post-step linear velocity.
     pub linear_velocity: Vec2,
     /// Post-step angular velocity.

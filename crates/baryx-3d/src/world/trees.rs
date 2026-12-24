@@ -214,6 +214,9 @@ impl<P: WorldPos3> World3dCore<P> {
     ) -> Res<ArticulationId> {
         finite(valid_pos(origin))?;
         let t = &mut self.s.trees;
+        if t.ids.next_slot() >= baryx_core::MAX_DENSE_SLOTS {
+            return Err(PhysicsError::CapacityExceeded);
+        }
         let (i, g) = t.ids.try_alloc()?;
         let id = ArticulationId(i, g);
         let pos = t.entries.partition_point(|x| x.id < id);
@@ -240,6 +243,9 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         self.s.passage.remove_tree(id);
         t.ids.free(id.0, id.1);
+        if !entry.shapes.is_empty() {
+            self.invalidate_link_queries();
+        }
         Ok(())
     }
     /// Resolve a dense link number, including base zero.
@@ -267,7 +273,12 @@ impl<P: WorldPos3> World3dCore<P> {
             link: id.1,
             desc: shape,
         });
+        self.invalidate_link_queries();
         Ok(())
+    }
+    fn invalidate_link_queries(&mut self) {
+        self.dirty = true;
+        self.epoch = self.epoch.wrapping_add(1);
     }
     /// Global pose of the inboard frame.
     pub fn articulation_link_pose(&self, id: ArticulationLinkId) -> Res<BodyPose3d<P>> {

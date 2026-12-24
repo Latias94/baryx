@@ -4,7 +4,7 @@ use crate::{graph::SolverOwner, solver_sets::Softness};
 use baryx_foundation::error::PhysicsError;
 use baryx_foundation::hash::CanonicalHasher;
 use baryx_foundation::id::BodyId;
-use baryx_foundation::math::{Vec2, Vec3};
+use baryx_foundation::math::{DVec3, Vec2};
 
 /// Lifecycle contract allowing external gameplay modules (`character`, `vehicle`, `ragdoll`,
 /// `one-way`, `areas`, or custom host physics) to participate automatically in Two-Tier CoW
@@ -19,10 +19,14 @@ pub trait WorldExtension {
     }
 
     /// Rebase any cached 2D world coordinates.
-    fn on_shift_origin_2d(&mut self, _delta: Vec2) {}
+    fn on_shift_origin_2d(&mut self, _delta: Vec2) -> Result<(), PhysicsError> {
+        Ok(())
+    }
 
     /// Rebase any cached 3D world coordinates.
-    fn on_shift_origin_3d(&mut self, _delta: Vec3) {}
+    fn on_shift_origin_3d(&mut self, _delta: DVec3) -> Result<(), PhysicsError> {
+        Ok(())
+    }
 
     /// Captures Tier-1 POD extension state into a reusable byte buffer without heap churn.
     fn capture_tier1(&self, out: &mut alloc::vec::Vec<u8>);
@@ -164,8 +168,8 @@ mod tests {
         assert_ne!(original, digest(&c));
         assert!(c.restore_tier1(&bytes[..3]).is_err());
         c.restore_tier1(&bytes).unwrap();
-        c.on_shift_origin_2d(Vec2::ZERO);
-        c.on_shift_origin_3d(Vec3::ZERO);
+        c.on_shift_origin_2d(Vec2::ZERO).unwrap();
+        c.on_shift_origin_3d(DVec3::ZERO).unwrap();
         let mut rows = [ConstraintRow::default(); 6];
         let mut ctx = ConstraintStageContext::new(0, 0, 0.01, 0, true, &mut rows);
         c.collect_dependencies(&mut Vec::new());

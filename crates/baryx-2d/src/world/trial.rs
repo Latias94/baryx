@@ -95,10 +95,7 @@ impl World2d {
                 scheduler,
                 filter,
                 hooks,
-                positions.as_mut().map(|p| WorldPositions {
-                    origin: p.origin,
-                    positions: p.positions,
-                }),
+                positions.as_mut().map(WorldPositions::borrow),
                 &t.isolated,
             );
             self.undo.recording = false;

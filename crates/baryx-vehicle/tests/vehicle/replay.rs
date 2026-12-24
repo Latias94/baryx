@@ -79,7 +79,7 @@ fn ggpo_mid_turn_replay_restores_every_stamp_and_telemetry_bit() {
         stiffness: 12_000.0,
     });
     let mut car = car(&mut w, BodyDesc3d::dynamic_at(Vec3::Y * RIDE), desc);
-    let mut ring = RollbackRing::<World3dSnapshot>::with_capacity(12);
+    let mut ring = RollbackRing::<World3dSnapshot>::try_with_capacity(12).unwrap();
     let rewind = 84;
     let mut trace = Vec::new();
     for tick in 0..160 {

@@ -155,7 +155,7 @@ impl<P: WorldPos3> State<P> {
             SET_DISABLED => &self.cold.disabled_set.sims[i],
             SET_STATIC => &self.cold.static_set.sims[i],
             k => {
-                &self.sets.sleeping_sets[(k - FIRST_SLEEPING_SET) as usize]
+                &self.sets.sleeping_directory()[(k - FIRST_SLEEPING_SET) as usize]
                     .as_ref()
                     .expect("live island")
                     .bodies[i]
@@ -232,6 +232,7 @@ pub struct World3dCore<P: WorldPos3> {
     awake: DynamicBvh4_3d,
     inactive: DynamicBvh4_3d,
     broad: Broad,
+    finalized: Vec<Option<Finalized<P>>>,
     islands: PersistentIslandGraph,
     events: StepEvents,
     log: DeterminismLog,
@@ -242,6 +243,9 @@ pub struct World3dCore<P: WorldPos3> {
     cold_scans: u64,
     dirty: bool,
     epoch: u64,
+    epoch_kind: QueryEpoch3d,
+    spare_events: StepEvents,
+    spare_log: DeterminismLog,
     limits: Option<(usize, usize, usize)>,
     pages: usize,
 }
@@ -268,6 +272,7 @@ impl<P: WorldPos3> Default for World3dCore<P> {
             awake: DynamicBvh4_3d::new(0.04),
             inactive: Default::default(),
             broad: Default::default(),
+            finalized: Vec::new(),
             islands: Default::default(),
             events: Default::default(),
             log: Default::default(),
@@ -278,6 +283,9 @@ impl<P: WorldPos3> Default for World3dCore<P> {
             cold_scans: 0,
             dirty: false,
             epoch: 0,
+            epoch_kind: QueryEpoch3d::Committed,
+            spare_events: Default::default(),
+            spare_log: Default::default(),
             limits: None,
             pages: 0,
         }
@@ -310,27 +318,7 @@ impl<P: WorldPos3> World3dCore<P> {
     }
     /// Validate and apply solver settings.
     pub fn set_config(&mut self, c: SolverConfig) -> Res {
-        let a = [
-            c.contact_hertz,
-            c.contact_damping_ratio,
-            c.static_hertz_multiplier,
-            c.max_contact_push_speed,
-            c.restitution_threshold,
-            c.speculative_distance,
-            c.linear_slop,
-            c.sleep_linear_threshold,
-            c.sleep_angular_threshold,
-            c.sleep_time_threshold,
-        ];
-        finite(a.iter().all(|v| v.is_finite()))?;
-        check(
-            a.iter().all(|&v| (0.0..=1e8).contains(&v))
-                && c.static_hertz_multiplier > 0.
-                && c.linear_slop > 0.0
-                && (1..=64).contains(&c.substeps)
-                && c.extra_substeps <= 64
-                && c.extra_solver_iterations <= 64,
-        )?;
+        c.validate()?;
         if self.limits.is_some() && self.s.config.speculative_distance != c.speculative_distance {
             for i in 0..self.s.ids.shape.high_water_mark() {
                 let sh = self.s.by_index(i as u32);
@@ -495,7 +483,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 // Moving kinematic endpoints share the component time grid,
                 // but remain read-only during impulse scatter.
                 self.broad.relink = true;
-                self.islands.add_body(i, true);
+                self.islands.try_add_body(i, true)?;
                 if s.body_type() == BodyType::Kinematic || s.flags() & body_flags::IS_BULLET != 0 {
                     let index = self.s.continuous.partition_point(|&id| id < b.id);
                     self.s.continuous.insert(index, b.id);
@@ -528,11 +516,13 @@ impl<P: WorldPos3> World3dCore<P> {
     /// Allocate a generational body handle.
     pub fn create_body(&mut self, d: BodyDesc3d<P>) -> Res<BodyId> {
         let rotation = validate_body(&d)?;
-        check(!d.start_asleep || (d.enable_sleep && d.body_type == BodyType::Dynamic))?;
         if self.limits.is_some_and(|v| self.body_count() >= v.0) {
             return Err(PhysicsError::CapacityExceeded);
         }
         self.preflight_creates(1)?;
+        if self.s.ids.body.next_slot() >= baryx_core::MAX_DENSE_SLOTS {
+            return Err(PhysicsError::CapacityExceeded);
+        }
         let (i, g) = Arc::make_mut(&mut self.s.ids).body.try_alloc()?;
         let id = BodyId::from_raw(i, g);
         let k = i as usize;
@@ -810,6 +800,9 @@ impl<P: WorldPos3> World3dCore<P> {
             self.wake_dependents(owner)?;
         }
         let s = self.s.slot(owner)?;
+        if self.s.ids.shape.next_slot() >= baryx_core::MAX_DENSE_SLOTS {
+            return Err(PhysicsError::CapacityExceeded);
+        }
         let (i, g) = Arc::make_mut(&mut self.s.ids).shape.try_alloc()?;
         let id = ShapeId::from_raw(i, g);
         if i as usize >= self.s.shapes.len() {
@@ -1053,6 +1046,9 @@ impl<P: WorldPos3> World3dCore<P> {
         let mut s = self.s.slot(id)?;
         let mut b = *self.s.sim(s);
         b.target = None;
+        if !enabled || ty != BodyType::Dynamic {
+            b.clear_forces();
+        }
         let st = self.s.state(s);
         self.proxies(s, false)?;
         self.broad.relink |= self.s.custom.participant_changed(id, &mut self.islands);
@@ -1175,11 +1171,7 @@ impl<P: WorldPos3> World3dCore<P> {
     fn locked_target(&self, b: &BodySim3d<P>, bits: u8, p: P, q: Quat) -> Res<(P, Quat)> {
         finite(valid_pos(p))?;
         let q = rotation(q)?;
-        let p = if bits & 7 == 0 {
-            p
-        } else {
-            b.position.add_f32(mask(p.sub_to_f32(b.position), bits))
-        };
+        let p = b.position.locked_translation(p, bits);
         let q = if bits & 56 == 0 {
             q
         } else {
@@ -1197,6 +1189,14 @@ impl<P: WorldPos3> World3dCore<P> {
         finite(valid_pos(p) && p.sub_to_f32(b.position).is_finite())?;
         self.validate_pose(b, p, q)?;
         Ok((p, q))
+    }
+    /// Discard pending force and torque without waking a sleeping body.
+    pub fn clear_body_forces(&mut self, id: BodyId) -> Res {
+        let slot = self.s.editable(id)?;
+        if slot.set_index == SET_AWAKE {
+            self.s.sim_mut(slot).clear_forces();
+        }
+        Ok(())
     }
     fn load(&mut self, id: BodyId, v: Vec3, t: Vec3, point: Option<P>, instant: bool) -> Res {
         finite(v.is_finite() && t.is_finite() && point.is_none_or(valid_pos))?;
@@ -1301,7 +1301,7 @@ impl<P: WorldPos3> World3dCore<P> {
         if let Some(b) = self
             .s
             .sets
-            .sleeping_sets
+            .sleeping_directory()
             .iter()
             .flatten()
             .find_map(|s| s.joints.iter().find(|j| j.id == id).map(|_| s.bodies[0].id))
@@ -1376,15 +1376,32 @@ impl<P: WorldPos3> World3dCore<P> {
     ) -> Res {
         finite(dt.is_finite())?;
         check((1e-8..=1e3).contains(&dt))?;
-        let journaled = hooks.is_some() || !self.s.custom.is_empty();
+        let journaled = hooks.is_some()
+            || !self.s.custom.is_empty()
+            || self.limits.is_some()
+            || self
+                .s
+                .queue
+                .first()
+                .is_some_and(|op| op.tick() <= self.s.tick);
         #[cfg(feature = "articulation")]
         let journaled = journaled || !self.s.trees.is_empty();
         let run = |w: &mut Self| w.step_inner(dt, scheduler, filter, hooks, journaled);
         if journaled {
             self.transaction(run)
         } else {
-            run(self)
+            // Publish outputs only on success, retaining both buffer capacities.
+            self.swap_outputs();
+            let result = run(self);
+            if result.is_err() {
+                self.swap_outputs();
+            }
+            result
         }
+    }
+    fn swap_outputs(&mut self) {
+        ::core::mem::swap(&mut self.events, &mut self.spare_events);
+        ::core::mem::swap(&mut self.log, &mut self.spare_log);
     }
     fn step_inner(
         &mut self,
@@ -1467,6 +1484,8 @@ impl<P: WorldPos3> World3dCore<P> {
         self.s.pending.finish(&mut self.events);
         self.epoch = self.epoch.wrapping_add(1);
         self.s.tick = self.s.tick.wrapping_add(1);
+        self.epoch_kind = QueryEpoch3d::Committed;
+        self.finish_moves();
         if self.s.config.enable_determinism_log {
             self.log.record(
                 self.s.tick,
@@ -1474,7 +1493,6 @@ impl<P: WorldPos3> World3dCore<P> {
                 self.final_stage_digest()?,
             );
         }
-        self.finish_moves();
         self.profile.mark(9);
         Ok(())
     }
@@ -1606,6 +1624,7 @@ fn validate_body<P: WorldPos3>(d: &BodyDesc3d<P>) -> Res<Quat> {
             && d.extra_substeps <= 64
             && d.extra_solver_iterations <= 64,
     )?;
+    check(!d.start_asleep || (d.enable_sleep && d.body_type == BodyType::Dynamic))?;
     rotation(d.rotation)
 }
 

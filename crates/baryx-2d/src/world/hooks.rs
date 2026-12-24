@@ -376,16 +376,7 @@ impl World2dF64 {
         scheduler: &dyn TaskScheduler,
         hooks: &dyn PhysicsHooks2d,
     ) -> Result<(), PhysicsError> {
-        self.inner.step_internal(
-            dt,
-            scheduler,
-            Some(hooks.pair_filter()),
-            Some(hooks),
-            Some(WorldPositions {
-                origin: self.origin,
-                positions: &mut self.world_positions,
-            }),
-        )
+        self.step_hybrid(dt, scheduler, Some(hooks.pair_filter()), Some(hooks))
     }
     /// Step with the same pure pair filter as the local world.
     pub fn step_with_filter(
@@ -394,15 +385,6 @@ impl World2dF64 {
         scheduler: &dyn TaskScheduler,
         filter: &dyn PureParallelContactFilter,
     ) -> Result<(), PhysicsError> {
-        self.inner.step_internal(
-            dt,
-            scheduler,
-            Some(filter),
-            None,
-            Some(WorldPositions {
-                origin: self.origin,
-                positions: &mut self.world_positions,
-            }),
-        )
+        self.step_hybrid(dt, scheduler, Some(filter), None)
     }
 }

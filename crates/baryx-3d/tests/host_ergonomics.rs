@@ -63,7 +63,7 @@ fn filtered_queries() {
     assert!(
         cast(QueryFilter3d {
             sensor_mode: SensorMode::Only,
-            exclude_sensors: true,
+            exclude_shape: Some(shapes[1]),
             ..all
         })
         .is_none()
@@ -422,9 +422,11 @@ fn mixed() {
     .unwrap();
     let id = w.create_articulation(tree).unwrap();
     let link = w.articulation_link(id, 0).unwrap();
+    let before = w.sync_queries().unwrap().epoch;
     w.attach_articulation_shape(link, ShapeDesc3d::new(sphere()))
         .unwrap();
-    w.sync_queries().unwrap();
+    assert!(w.query_view().is_err());
+    assert!(w.sync_queries().unwrap().epoch > before);
     let hit = w
         .cast_ray_all_targets(ray(), QueryFilter3d::ALL)
         .unwrap()
@@ -463,4 +465,8 @@ fn mixed() {
             .target,
         QueryTarget3d::RigidBody(a)
     );
+    let before = w.query_view().unwrap().epoch;
+    w.destroy_articulation(id).unwrap();
+    assert!(w.query_view().is_err());
+    assert!(w.sync_queries().unwrap().epoch > before);
 }
