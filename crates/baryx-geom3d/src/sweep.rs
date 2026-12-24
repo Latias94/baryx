@@ -11,7 +11,6 @@ use crate::{
 };
 use alloc::vec::Vec;
 use baryx_foundation::{
-    bvh::CollisionFilter,
     math::{
         Aabb3, DVec3, Quat, Transform3, Vec3, abs_f32, clamp_f32, flush_subnormal_f32, max_f64,
         min_f32, min_f64, narrow_down_f32, narrow_up_f32,
@@ -503,7 +502,7 @@ pub fn cast_shape_about_pivot_3d(
 impl Motion<'_> {
     fn visit(&self, b: &Shape3d, mut emit: impl FnMut(ShapeCastHit3d)) {
         let mode = self.mode;
-        let mut face = |f: SurfaceTriangle| {
+        let face = |f: SurfaceTriangle| {
             if let Some(hit) = self.advance(&f.vertices, None, Some(f)) {
                 emit(hit)
             }
@@ -511,12 +510,7 @@ impl Motion<'_> {
         match b {
             Shape3d::HeightField(h) => h.visit(self.bounds(), mode, face),
             Shape3d::Voxels(v) => v.visit(self.bounds(), mode, face),
-            Shape3d::TriMesh(m) => {
-                m.bvh()
-                    .query_aabb_with(self.bounds(), CollisionFilter::ALL, mode, |i| {
-                        face(m.face(i as usize))
-                    })
-            }
+            Shape3d::TriMesh(m) => m.visit_packets(self.bounds(), mode, false, None, face),
             _ => {
                 if let Some(target) = convex(b, mode)
                     && let Some(hit) = self.advance(&target, Some(b), None)

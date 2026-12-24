@@ -693,3 +693,169 @@ fn needle_triangles_and_signed_fold_vertex_seams() {
         }
     }
 }
+
+#[test]
+fn packed_mesh_rays_match_the_all_hit_visitor_after_v1_load() {
+    let Shape3d::TriMesh(strip) = terrain_strip(0, 0) else {
+        unreachable!()
+    };
+    let mut indices = vec![[0, 0, 0]];
+    indices.extend_from_slice(strip.indices());
+    indices.extend_from_slice(&strip.indices()[..7]);
+    let original = TriMesh3d::try_new(strip.vertices().to_vec(), indices).unwrap();
+    let blob = CookedMeshBlob::cook(&original);
+    let mesh = blob.verify_and_load().unwrap();
+    assert_eq!(CookedMeshBlob::cook(&mesh).to_bytes(), blob.to_bytes());
+    assert_eq!(mesh.original_subshape_id(0), Some(1));
+    let shape = Shape3d::TriMesh(Arc::new(mesh));
+    let Shape3d::TriMesh(mesh) = &shape else {
+        unreachable!()
+    };
+    let check = |tf, o, d, limit| {
+        let mut expected = None;
+        visit_surface_ray_3d(&shape, tf, o, d, limit, |t, n, id| {
+            if expected.is_none_or(|(old, _, i)| (t, id) < (old, i)) {
+                expected = Some((t, n, id));
+            }
+        });
+        let bits = |hit: Option<(f64, Vec3, u32)>| {
+            hit.map(|(t, n, id)| (t.to_bits(), [n.x, n.y, n.z].map(f32::to_bits), id))
+        };
+        for &mode in MODES {
+            let hit = mesh.closest_ray_f64(tf, o, d, limit, mode);
+            assert_eq!(
+                bits(hit),
+                bits(expected),
+                "{tf:?} {o:?} {d:?} {limit} {mode:?}"
+            );
+        }
+    };
+    for &v in mesh.vertices() {
+        let o = DVec3::new(v.x as f64, v.y as f64 + 2., v.z as f64);
+        for t in [1_f64.next_down(), 1., 1_f64.next_up()] {
+            check(Transform3::IDENTITY, o, -Vec3::Y * 2., t);
+        }
+    }
+    for i in 0..256 {
+        let o = DVec3::new((i * 71 % 269) as f64 / 16., 3., (i * 13 % 39) as f64 / 16.);
+        let d = Vec3::new(
+            (i % 11) as f32 * 0.125 - 0.625,
+            -2.,
+            (i % 7) as f32 * 0.1 - 0.3,
+        );
+        check(Transform3::IDENTITY, o, d, 3.);
+        check(
+            Transform3 {
+                p: Vec3::X,
+                q: Quat::from_axis_angle(Vec3::Z, 0.15),
+            },
+            o,
+            d,
+            4.,
+        );
+    }
+    check(
+        Transform3::IDENTITY,
+        DVec3::new(0.25, 2., 0.5),
+        Vec3::new(1e-22, -1., 0.),
+        5.,
+    );
+    check(
+        Transform3::IDENTITY,
+        DVec3::new(0.25, 1e20, 0.5),
+        -Vec3::Y,
+        1e20,
+    );
+}
+
+#[test]
+fn packet_cache_rechecks_bounds_asset_and_overflow() {
+    let Shape3d::TriMesh(strip) = terrain_strip(0, 0) else {
+        unreachable!()
+    };
+    let dense = TriMesh3d::try_new(strip.vertices().to_vec(), strip.indices().repeat(20)).unwrap();
+    let body = Shape3d::Box(Box3d::try_new(Vec3::splat(0.35)).unwrap());
+    let mut cache = trimesh::MeshCandidateCache3d::default();
+    let mut expected = Vec::with_capacity(8);
+    for mesh in [&*strip, &dense, &*strip] {
+        for k in 0..12 {
+            let tf = Transform3 {
+                p: Vec3::new(1.35 + k as f32 * 0.01, 0.73, 1.),
+                q: Quat::from_axis_angle(Vec3::Z, 0.11),
+            };
+            collide_shape_trimesh_3d(
+                &body,
+                tf,
+                mesh,
+                Transform3::IDENTITY,
+                0.02,
+                SimdMode::Scalar4,
+                &mut expected,
+            );
+            assert!(!expected.is_empty());
+            for &mode in MODES {
+                let mut out = Vec::with_capacity(8);
+                manifold::visit_cached_trimesh_3d(
+                    &body,
+                    tf,
+                    mesh,
+                    Transform3::IDENTITY,
+                    0.02,
+                    mode,
+                    &mut cache,
+                    |m| out.push(m),
+                );
+                assert_eq!(out, expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn packed_box_sat_matches_single_triangle_intersections() {
+    // Compare the dedicated contact kernel with the general polyhedral SAT
+    // used by the unclustered collector. Include both sides and edge contacts.
+    let mesh = Shape3d::TriMesh(Arc::new(
+        TriMesh3d::try_new(
+            vec![
+                Vec3::new(-1., 0., -1.),
+                Vec3::new(-0.7, 0.2, 1.2),
+                Vec3::new(1.5, 0., 0.5),
+            ],
+            vec![[0, 1, 2]],
+        )
+        .unwrap(),
+    ));
+    let shape = Shape3d::Box(Box3d::try_new(Vec3::new(0.2, 0.3, 0.37)).unwrap());
+    for i in 0..1024 {
+        let p = Vec3::new(
+            (i * 31 % 129) as f32 / 40. - 1.6,
+            (i * 97 % 113) as f32 / 100. - 0.5,
+            (i * 37 % 109) as f32 / 40. - 1.3,
+        );
+        let q = Quat::from_axis_angle(Vec3::new(1., 2., 3.).normalize_or_zero(), i as f32 * 0.07);
+        let tf = Transform3 { p, q };
+        let mut expected = Manifold3d::default();
+        manifold::visit_contact_patches_3d(
+            &shape,
+            tf,
+            &mesh,
+            Transform3::IDENTITY,
+            0.,
+            SimdMode::Scalar4,
+            |_, m, _| expected = m,
+        );
+        let m = collide_shapes_3d(&shape, tf, &mesh, Transform3::IDENTITY, 0., SimdMode::Auto);
+        assert_eq!(
+            m.point_count != 0,
+            expected.point_count != 0,
+            "case {i}: {m:?} {expected:?}"
+        );
+        if m.point_count > 0 {
+            assert!(
+                m.normal.dot(expected.normal) > 0.999,
+                "case {i}: {m:?} {expected:?}"
+            );
+        }
+    }
+}

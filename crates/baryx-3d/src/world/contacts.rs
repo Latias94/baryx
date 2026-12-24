@@ -350,6 +350,8 @@ struct NarrowBlock {
     seams: Vec<(ShapeId, ShapeId, usize, bool)>,
     manifolds: Vec<Manifold3d>,
     mesh: Vec<Manifold3d>,
+    // Slots follow the canonical block keys, regardless of worker assignment.
+    triangle_cache: Vec<Option<([ShapeId; 2], geom::trimesh::MeshCandidateCache3d)>>,
     hits: Vec<(PairKey, usize)>,
     tight: usize,
     box_nanos: u64,
@@ -417,7 +419,7 @@ impl NarrowBlock {
         self.penetration = 0.;
         self.manifolds.clear();
         let mode = s.config.simd_mode;
-        for &key in keys {
+        for (slot, &key) in keys.iter().enumerate() {
             let (x, y) = key.shapes();
             let a = s.by_index(x);
             let c = s.by_index(y);
@@ -466,10 +468,31 @@ impl NarrowBlock {
             self.tight += 1;
             let start = self.manifolds.len();
             match (left, right) {
-                (
-                    m @ (Shape3d::TriMesh(_) | Shape3d::HeightField(_) | Shape3d::Voxels(_)),
-                    other,
-                ) => {
+                (Shape3d::TriMesh(mesh), other) | (other, Shape3d::TriMesh(mesh)) => {
+                    let flip = matches!(left, Shape3d::TriMesh(_));
+                    let (query, surface) = if flip { (tc, ta) } else { (ta, tc) };
+                    if self.triangle_cache.len() <= slot {
+                        self.triangle_cache.resize_with(BLOCK, || None);
+                    }
+                    let ids = [a.id, c.id];
+                    let (saved, cache) =
+                        self.triangle_cache[slot].get_or_insert_with(|| (ids, Default::default()));
+                    if *saved != ids {
+                        *saved = ids;
+                        *cache = Default::default();
+                    }
+                    geom::manifold::visit_cached_trimesh_3d(
+                        other,
+                        query,
+                        mesh,
+                        surface,
+                        limit,
+                        mode,
+                        cache,
+                        |m| self.manifolds.push(if flip { m.flip() } else { m }),
+                    );
+                }
+                (m @ (Shape3d::HeightField(_) | Shape3d::Voxels(_)), other) => {
                     if let Some(patch) =
                         flat_grid(m, ta, other, tc, limit, true, mode, &mut self.mesh)
                     {
@@ -480,10 +503,7 @@ impl NarrowBlock {
                             .extend(self.mesh.iter().copied().map(Manifold3d::flip));
                     }
                 }
-                (
-                    other,
-                    m @ (Shape3d::TriMesh(_) | Shape3d::HeightField(_) | Shape3d::Voxels(_)),
-                ) => {
+                (other, m @ (Shape3d::HeightField(_) | Shape3d::Voxels(_))) => {
                     if let Some(patch) =
                         flat_grid(m, tc, other, ta, limit, false, mode, &mut self.mesh)
                     {
@@ -691,8 +711,10 @@ impl<P: WorldPos3> World3dCore<P> {
     }
     /// Drop ephemeral mesh traversal results without changing physics.
     pub fn clear_triangle_cache(&mut self) {
+        self.broad.preview.triangle_cache.clear();
         for block in &mut self.broad.blocks {
             block.mesh.clear();
+            block.triangle_cache.clear();
         }
     }
     // Reverse edges include suspended joints whose anchors may be far outside

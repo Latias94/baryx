@@ -6,8 +6,8 @@ use crate::{
     unit_or, valid_tf,
 };
 use baryx_foundation::{
-    bvh::{CollisionFilter, Ray3d},
-    math::{DVec3, Transform3, Vec3, abs_f32, max_f32, min_f32, min_f64},
+    bvh::Ray3d,
+    math::{DVec3, Transform3, Vec3, abs_f32, max_f32, min_f64},
     simd::SimdMode,
 };
 
@@ -187,47 +187,9 @@ pub fn raycast_shape_3d(
             Shape3d::HeightField(h) => return crate::raycast_heightfield_3d(h, tf, ray, ray.max_t),
             Shape3d::Voxels(v) => return crate::raycast_voxels_3d(v, tf, ray, ray.max_t),
             Shape3d::TriMesh(m) => {
-                // BVH traversal operates in normalized f32 distance units.
-                let o = local(tf, ray.origin);
-                let d = tf.q.inv_rotate(dir);
-                let max_t = min_f32(ray.max_t * scale * len, f32::MAX);
-                let hit = m.bvh().cast_ray(
-                    Ray3d {
-                        origin: o,
-                        dir: d,
-                        max_t,
-                    },
-                    CollisionFilter::ALL,
-                    simd_mode,
-                    |leaf, _, limit| {
-                        let [a, b, c] = m.triangle(leaf.leaf_id as usize);
-                        let e = b - a;
-                        let f = c - a;
-                        let p = d.cross(f);
-                        let det = e.dot(p);
-                        if det == 0.0 {
-                            return None;
-                        }
-                        let q = o - a;
-                        let u = q.dot(p) / det;
-                        if !(0.0..=1.0).contains(&u) {
-                            return None;
-                        }
-                        let r = q.cross(e);
-                        let v = d.dot(r) / det;
-                        if !(v >= 0.0 && u + v <= 1.0) {
-                            return None;
-                        }
-                        let t = f.dot(r) / det;
-                        (t >= 0.0 && t <= limit).then_some(t)
-                    },
-                )?;
-                triangle_index = Some(hit.leaf_id);
-                let n = m.normals()[hit.leaf_id as usize];
-                (
-                    min_f32((hit.t / len) / scale, ray.max_t) as f64,
-                    if n.dot(d) > 0.0 { -n } else { n },
-                )
+                let (t, n, i) = m.closest_local(o, d, ray.max_t as f64, simd_mode)?;
+                triangle_index = Some(i);
+                (t, n)
             }
         }
     };
