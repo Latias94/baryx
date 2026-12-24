@@ -25,7 +25,7 @@ fn quick_physics_is_stable_repeatable_and_allocation_free_after_warmup() {
             let deterministic = |r: &ExtensionRecord| {
                 r.metrics
                     .iter()
-                    .filter(|(k, _)| *k != "encode_mb_s" && *k != "decode_mb_s")
+                    .filter(|(k, _)| *k != "encode_mib_s" && *k != "decode_mib_s")
                     .copied()
                     .collect::<Vec<_>>()
             };
@@ -79,7 +79,7 @@ fn quick_physics_is_stable_repeatable_and_allocation_free_after_warmup() {
     assert!(get(9, "min_unsplit_concavity") > 0. && get(9, "arch_reduction") >= 0.9);
     assert!((2.0..=24.).contains(&get(9, "max_hulls")));
     assert!(get(10, "encoded_bytes") > 1024.);
-    assert!(get(10, "encode_mb_s") > 0. && get(10, "decode_mb_s") > 0.);
+    assert!(get(10, "encode_mib_s") > 0. && get(10, "decode_mib_s") > 0.);
     assert_eq!(get(10, "reencode_diff_bytes"), 0.);
     assert_eq!(get(10, "replay_mismatches"), 0.);
 }

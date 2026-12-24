@@ -26,6 +26,35 @@ function geometry(flags = 1) {
     assert(data.every((v,i) => i % stride === stride-1 || Number.isFinite(v)));
   }
 }
+function dynamicY(count) {
+  return Array.from({ length: count }, (_, i) => {
+    const y = api.get_dynamic_body_y(i);
+    assert(Number.isFinite(y), 'missing dynamic body height ' + i);
+    return y;
+  });
+}
+function clothVertices() {
+  const clothLines = 220;
+  const count = api.line_count();
+  assert(count >= clothLines, 'missing cloth debug lines');
+  const data = new Float32Array(api.memory.buffer, api.line_buf_ptr(), count * 7);
+  const vertices = [];
+  for (let i = count - clothLines; i < count; i++) {
+    const base = i * 7 + 3;
+    vertices.push(data[base], data[base + 1], data[base + 2]);
+  }
+  assert(vertices.every(Number.isFinite), 'non-finite cloth vertex');
+  return vertices;
+}
+function maxDisplacement(before, after) {
+  let max = 0;
+  for (let i = 0; i < before.length; i += 3) {
+    max = Math.max(max, Math.hypot(
+      after[i] - before[i], after[i + 1] - before[i + 1], after[i + 2] - before[i + 2],
+    ));
+  }
+  return max;
+}
 const bodies = [46,51,49,8,15,16,6,14,2,6,14,13];
 for (let i=0; i<bodies.length; i++) {
   assert.equal(api.init_scene(i), 1, 'scene ' + i);
@@ -34,12 +63,43 @@ for (let i=0; i<bodies.length; i++) {
   assert.equal(count, bodies[i]);
   const initial = digest();
   geometry(7);
+  const clothInitial = i === 8 ? clothVertices() : null;
+  const waterHistory = i === 9 ? dynamicY(4).map((y) => ({ min: y, max: y })) : null;
   step(20);
   geometry();
   const lines = api.line_count();
   const saved = digest();
   assert.notDeepEqual(saved, initial);
   assert.equal(api.capture_snapshot(), 1);
+  if (i === 8) {
+    geometry(7);
+    assert(maxDisplacement(clothInitial, clothVertices()) > 0.005, 'cloth did not sway');
+  }
+  if (i === 9) {
+    for (let t = 0; t < 360; t++) {
+      step(1);
+      const ys = dynamicY(4);
+      for (let j = 0; j < ys.length; j++) {
+        waterHistory[j].min = Math.min(waterHistory[j].min, ys[j]);
+        waterHistory[j].max = Math.max(waterHistory[j].max, ys[j]);
+      }
+    }
+    for (const { min, max } of waterHistory) {
+      assert(max - min > 0.02, 'water body did not move ' + min + '..' + max);
+      assert(min > -1.0 && max < 3.5, 'water body left the surface band ' + min + '..' + max);
+    }
+    assert.equal(api.restore_snapshot(), 1);
+  }
+  if (i === 10) {
+    step(460);
+    const beforeImpact = dynamicY(8);
+    assert.equal(api.spawn_object(0, 0), 1);
+    step(100);
+    const bridgeFinal = dynamicY(8);
+    const drop = Math.max(...beforeImpact.map((y, j) => y - bridgeFinal[j]));
+    assert(drop > 0.5, 'bridge did not collapse, max drop ' + drop);
+    assert.equal(api.restore_snapshot(), 1);
+  }
   const perturb = () => {
     if (i===4) {assert.equal(api.toggle_pose(), 1); assert.equal(api.pose_active(), 1);}
     assert.equal(api.spawn_object(0,0), 1);
