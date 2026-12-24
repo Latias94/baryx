@@ -355,3 +355,58 @@ fn i32_to_f32_sar_i32_and_neg_if_match_scalar_bit_for_bit() {
         assert_eq!(actual, expected, "{level:?} diverged from Scalar4");
     }
 }
+
+struct FiniteAndTailMasks;
+
+impl SimdDispatch for FiniteAndTailMasks {
+    type Output = ([u32; 8], [u32; 11]);
+
+    #[inline(always)]
+    fn call<S: Simd>(self, s: S) -> Self::Output {
+        let vals: [f32; 8] = [
+            0.0,
+            -0.0,
+            f32::from_bits(1),
+            -f32::MAX,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            f32::from_bits(0xff80_0123),
+        ];
+        let mut finite_lanes = [0u32; 8];
+        let mut off = 0;
+        while off < 8 {
+            let v = s.load_f32s(&vals[off..]);
+            let m = s.is_finite(v);
+            let flags = s.select_u32(m, s.splat_u32(1), s.splat_u32(0));
+            s.store_u32s(flags, &mut finite_lanes[off..]);
+            off += S::LANES;
+        }
+        let mut tail_masks = [0u32; 11];
+        for (idx, count) in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, usize::MAX]
+            .into_iter()
+            .enumerate()
+        {
+            let expected_bits = if count >= S::LANES {
+                (1u32 << S::LANES) - 1
+            } else {
+                (1u32 << count) - 1
+            };
+            let actual = s.bitmask(s.active_lanes_mask(count));
+            assert_eq!(actual, expected_bits, "{:?} count={count}", S::LEVEL);
+            tail_masks[idx] = actual;
+        }
+        (finite_lanes, tail_masks)
+    }
+}
+
+#[test]
+fn is_finite_and_active_lanes_mask_match_contract() {
+    let _guard = DeterministicFpGuard::enter();
+    let (expected_finite, _) = dispatch_simd(SimdLevel::Scalar4, FiniteAndTailMasks);
+    assert_eq!(expected_finite, [1, 1, 1, 1, 0, 0, 0, 0]);
+    for level in native_test_levels() {
+        let (actual_finite, _) = dispatch_simd(level, FiniteAndTailMasks);
+        assert_eq!(actual_finite, expected_finite, "{level:?}");
+    }
+}

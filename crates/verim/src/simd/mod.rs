@@ -302,6 +302,22 @@ pub trait Simd: sealed::Sealed + Copy + Clone + Send + Sync + Debug + 'static {
     /// Lane-wise `a == b`.
     fn cmp_eq(self, a: Self::F32s, b: Self::F32s) -> Self::Mask;
 
+    /// Returns a per-lane mask that is set iff the lane is finite (not NaN or ±infinity).
+    #[inline(always)]
+    fn is_finite(self, a: Self::F32s) -> Self::Mask {
+        let exp_mask = self.splat_u32(0x7F80_0000);
+        let exp_bits = self.bit_and_u32(self.f32_to_bits(a), exp_mask);
+        self.mask_not(self.cmp_eq_u32(exp_bits, exp_mask))
+    }
+
+    /// Returns a mask with lanes `0..count.min(Self::LANES)` set and trailing padding lanes clear.
+    #[inline(always)]
+    fn active_lanes_mask(self, count: usize) -> Self::Mask {
+        const LANE_INDICES: [f32; MAX_SIMD_LANES] = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0];
+        let clamped = count.min(Self::LANES) as f32;
+        self.cmp_lt(self.load_f32s(&LANE_INDICES), self.splat_f32(clamped))
+    }
+
     /// Mask bitwise AND.
     fn mask_and(self, a: Self::Mask, b: Self::Mask) -> Self::Mask;
     /// Mask bitwise OR.
