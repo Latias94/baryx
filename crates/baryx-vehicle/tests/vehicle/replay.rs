@@ -20,6 +20,53 @@ fn digest<P: WorldPos3>(w: &World3dCore<P>) -> [u8; 32] {
 }
 
 #[test]
+fn vehicle_configuration_and_ticks_match_an_explicit_canonical_fp_scope() {
+    use baryx_3d::core::scheduler::TaskKind;
+    use baryx_3d::foundation::fp_guard::DeterministicFpGuard;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct CheckThreadFp(AtomicBool);
+
+    impl TaskScheduler for CheckThreadFp {
+        fn worker_count(&self) -> usize {
+            assert!(DeterministicFpGuard::is_canonical_thread_state());
+            self.0.store(true, Ordering::Relaxed);
+            1
+        }
+
+        fn scope_workers(&self, kind: TaskKind, count: usize, run: &(dyn Fn(usize) + Send + Sync)) {
+            InlineScheduler.scope_workers(kind, count, run);
+        }
+    }
+
+    let run = |outer_guard| {
+        let _fp = bool::then(outer_guard, DeterministicFpGuard::enter);
+        let mut w = world();
+        floor(&mut w);
+        let mut desc = settings(WheelProbeMode::CylinderCast);
+        desc.wheels[0].suspension.spring = SpringSettings::Frequency {
+            frequency_hz: 1.65,
+            damping_ratio: 0.6,
+            sprung_mass: 300.0,
+        };
+        desc.validate().unwrap();
+        let mut car = car(&mut w, BodyDesc3d::dynamic_at(Vec3::Y * RIDE), desc);
+        let registered = digest(&w);
+        let scheduler = CheckThreadFp(AtomicBool::new(false));
+        let mut states = vec![registered];
+        for tick in 0..12 {
+            car.step_with_scheduler(&mut w, DT, input(tick), &scheduler)
+                .unwrap();
+            assert!(DeterministicFpGuard::is_canonical_thread_state());
+            states.push(digest(&w));
+        }
+        assert!(scheduler.0.load(Ordering::Relaxed));
+        states
+    };
+    assert_eq!(run(false), run(true));
+}
+
+#[test]
 fn ggpo_mid_turn_replay_restores_every_stamp_and_telemetry_bit() {
     let mut w = world();
     floor(&mut w);

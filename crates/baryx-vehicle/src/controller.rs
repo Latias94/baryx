@@ -1,23 +1,27 @@
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 
 use baryx_3d::{
-    BodyId, BodyPose3d, BodyWrite3d, CommandBuffer3d, InlineScheduler, PhysicsError, QueryFilter3d,
-    Snapshot, TaskScheduler, Vec3, World3dCore, WorldPos3,
+    BodyId, BodyPose3d, BodyType, CoreCheckpoint3d, InlineScheduler, LockedAxes3d, PhysicsError,
+    QueryFilter3d, ShapeCastScratch3d, TaskScheduler, Vec3, World3dCore, WorldPos3,
 };
-use baryx_foundation::math::{
-    abs_f32, atan2, clamp_f32, flush_subnormal_f32, max_zero_f32, sin_cos,
+use baryx_foundation::{
+    fp_guard::DeterministicFpGuard,
+    math::{abs_f32, atan2, clamp_f32, flush_subnormal_f32, sin_cos},
 };
 
 use crate::{
     DrivetrainState, Result, VehicleDesc3d, VehicleInput, WheelState3d,
     drivetrain::{self, Drivetrain},
     finite,
-    patch::{self, Patch, Probe},
+    patch::{self, Patch, Probe, ProbeContext},
     require,
     state::{Frame, SharedState, VehicleExtension},
 };
 
 const CONTACT_SWEEPS: usize = 24;
+// The trial uses existing host impulse responses, then asks the core journal
+// to discard them. Core restoration never attaches a dynamic shape.
+const DISCARD_TRIAL: PhysicsError = PhysicsError::ConcaveDynamicBody;
 
 /// Pre-island wheel contact solver and rollback state for one dynamic chassis.
 ///
@@ -33,11 +37,22 @@ pub struct VehicleController3d<P: WorldPos3 = Vec3> {
     desc: VehicleDesc3d,
     shared: Arc<SharedState<P>>,
     drivetrain: Drivetrain,
+    contacts: ContactScratch<P>,
+    checkpoint: CoreCheckpoint3d<P>,
+}
+
+struct ContactScratch<P> {
     probes: Vec<Probe>,
     patches: Vec<Option<Patch<P>>>,
-    velocities: Vec<(BodyId, Vec3, Vec3)>,
-    commands: CommandBuffer3d<P>,
-    checkpoint: Snapshot<P>,
+    sweep: ShapeCastScratch3d,
+    loads: Vec<BodyLoad<P>>,
+}
+
+struct BodyLoad<P> {
+    body: BodyId,
+    point: P,
+    force: Vec3,
+    moment: Vec3,
 }
 
 impl<P: WorldPos3 + 'static> VehicleController3d<P> {
@@ -50,6 +65,7 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
         chassis: BodyId,
         desc: VehicleDesc3d,
     ) -> Result<Self> {
+        let _fp = DeterministicFpGuard::enter();
         desc.validate()?;
         let pose = world
             .body_transform(chassis)
@@ -76,20 +92,20 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
             .enumerate()
             .map(|(index, wheel)| Probe::new(wheel, drivetrain.wheel(index).inertia))
             .collect::<Result<Vec<_>>>()?;
-        let patches = Vec::with_capacity(desc.wheels.len());
-        let velocities = Vec::with_capacity(desc.wheels.len() + 1);
-        let commands = CommandBuffer3d::new(world.step_index(), 0, u64::from(extension_id));
+        let contacts = ContactScratch {
+            probes,
+            patches: Vec::with_capacity(desc.wheels.len()),
+            sweep: ShapeCastScratch3d::default(),
+            loads: Vec::with_capacity(desc.wheels.len() + 1),
+        };
         world.register_extension(Box::new(VehicleExtension(Arc::clone(&shared))))?;
         Ok(Self {
             chassis,
             desc,
             shared,
             drivetrain,
-            probes,
-            patches,
-            velocities,
-            commands,
-            checkpoint: Snapshot::default(),
+            contacts,
+            checkpoint: CoreCheckpoint3d::default(),
         })
     }
 
@@ -117,6 +133,7 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
     /// the stored suspension length and spin. Useful after advancing a world
     /// separately from [Self::prepare_step].
     pub fn wheel_transform(&self, world: &World3dCore<P>, index: usize) -> Result<BodyPose3d<P>> {
+        let _fp = DeterministicFpGuard::enter();
         let wheel = self.wheel_state(index)?;
         let pose = world
             .body_transform(self.chassis)
@@ -135,8 +152,9 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
     /// use the same duration when advancing the world. Telemetry records the
     /// pre-integration mesh pose. Use [Self::wheel_transform] for the live pose.
     ///
-    /// The predictive solve includes chassis gravity. Rigid-body contacts,
-    /// joints and externally queued loads act during the host solver step.
+    /// The predictive solve includes gravity for dynamic bodies and pending
+    /// kinematic target motion. Rigid-body contacts, joints and externally
+    /// queued loads act during the host solver step.
     pub fn prepare_step(
         &mut self,
         world: &mut World3dCore<P>,
@@ -170,6 +188,7 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
         input: VehicleInput,
         scheduler: Option<&dyn TaskScheduler>,
     ) -> Result {
+        let _fp = DeterministicFpGuard::enter();
         finite(dt.is_finite())?;
         require((1.0e-8..=1.0e3).contains(&dt))?;
         input.validate(&self.desc.transmission)?;
@@ -181,62 +200,32 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
             .ok_or(PhysicsError::InvalidHandle)?;
         check_mobility(world, self.chassis, pose.p)?;
 
-        world.capture_snapshot(&mut self.checkpoint);
-        let run = (|| {
-            self.prepare(world, pose, &mut frame, dt, input)?;
-            if let Some(scheduler) = scheduler {
-                world.step_with_scheduler(dt, scheduler)?;
-            }
-            let final_pose = world
-                .body_transform(self.chassis)
-                .ok_or(PhysicsError::InvalidHandle)?;
-            for (&desc, wheel) in self.desc.wheels.iter().zip(&mut frame.wheels) {
-                wheel.world_wheel_transform = patch::mesh_pose(final_pose, desc, wheel)?;
-            }
-            Ok(())
-        })();
-        if let Err(error) = run {
-            world.restore_snapshot(&self.checkpoint)?;
-            return Err(error);
-        }
-        frame.prepared_tick = Some(tick);
-        self.shared.store(&frame);
-        Ok(())
-    }
-
-    fn prepare(
-        &mut self,
-        world: &mut World3dCore<P>,
-        pose: BodyPose3d<P>,
-        frame: &mut Frame<P>,
-        dt: f32,
-        input: VehicleInput,
-    ) -> Result {
-        drivetrain::advance(&self.desc, frame, input, dt, &mut self.drivetrain)?;
-        world.commit_static_chunks()?;
-        let query = world.sync_queries()?;
-        let filter = QueryFilter3d {
-            collision: self.desc.probe_filter,
-            exclude_sensors: true,
-            exclude_body: Some(self.chassis),
-            ..QueryFilter3d::ALL
-        };
-        self.patches.clear();
-        for ((probe, &desc), wheel) in self
-            .probes
-            .iter()
-            .zip(&self.desc.wheels)
-            .zip(&mut frame.wheels)
-        {
+        drivetrain::advance(&self.desc, &mut frame, input, dt, &mut self.drivetrain)?;
+        for (&desc, wheel) in self.desc.wheels.iter().zip(&mut frame.wheels) {
             wheel.steer_angle = patch::steer(desc, self.desc.steering, input.steer);
-            self.patches
-                .push(probe.sample(&query, self.chassis, pose, desc, filter, wheel)?);
         }
-        self.transfer_loads(frame)?;
-        if self.patches.iter().any(Option::is_some) {
-            self.solve_contacts(world, frame, dt)?;
+
+        // The trial's impulses let every wheel see preceding rows on the same
+        // bodies. Undo the trial, including any sleep changes, before committing
+        // the resulting loads. Both transactions reuse the same released scratch.
+        let mut solved = false;
+        let trial = world.try_core_transaction(&mut self.checkpoint, |world| {
+            self.contacts.solve(
+                world,
+                (self.chassis, pose),
+                &self.desc,
+                &mut frame,
+                &mut self.drivetrain,
+                dt,
+            )?;
+            solved = true;
+            Err::<(), _>(DISCARD_TRIAL)
+        });
+        if !solved || trial != Err(DISCARD_TRIAL) {
+            trial?;
         }
-        drivetrain::refresh_rpm(&self.desc, frame)?;
+
+        drivetrain::refresh_rpm(&self.desc, &mut frame)?;
         for wheel in &mut frame.wheels[..self.desc.wheels.len()] {
             let angle = wheel.spin_angle + wheel.angular_velocity * dt;
             finite(angle.is_finite())?;
@@ -248,68 +237,61 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
             };
             wheel.spin_angle = flush_subnormal_f32(angle);
         }
-        Ok(())
-    }
 
-    fn transfer_loads(&mut self, frame: &Frame<P>) -> Result {
-        for bar in &self.desc.anti_roll_bars {
-            let [left, right] = self
-                .patches
-                .get_disjoint_mut([bar.left, bar.right])
-                .map_err(|_| PhysicsError::InvalidParameter)?;
-            if let (Some(left), Some(right)) = (left, right) {
-                let difference =
-                    frame.wheels[bar.left].compression - frame.wheels[bar.right].compression;
-                let transfer = clamp_f32(
-                    bar.stiffness * difference,
-                    -max_zero_f32(left.load),
-                    max_zero_f32(right.load),
-                );
-                left.load += transfer;
-                right.load -= transfer;
-                finite(left.load.is_finite() && right.load.is_finite())?;
+        world.try_core_transaction(&mut self.checkpoint, |world| {
+            world.commit_static_chunks()?;
+            world.sync_queries()?;
+            self.contacts.submit(world, self.chassis, &frame)?;
+            if let Some(scheduler) = scheduler {
+                world.step_with_scheduler(dt, scheduler)?;
             }
-        }
+            let final_pose = world
+                .body_transform(self.chassis)
+                .ok_or(PhysicsError::InvalidHandle)?;
+            for (&desc, wheel) in self.desc.wheels.iter().zip(&mut frame.wheels) {
+                wheel.world_wheel_transform = patch::mesh_pose(final_pose, desc, wheel)?;
+            }
+            Ok(())
+        })?;
+        frame.prepared_tick = Some(tick);
+        self.shared.store(&frame);
         Ok(())
     }
+}
 
-    fn solve_contacts(
+impl<P: WorldPos3> ContactScratch<P> {
+    fn solve(
         &mut self,
         world: &mut World3dCore<P>,
+        (chassis, pose): (BodyId, BodyPose3d<P>),
+        desc: &VehicleDesc3d,
         frame: &mut Frame<P>,
+        drivetrain: &mut Drivetrain,
         dt: f32,
     ) -> Result {
-        let chassis = self.chassis;
-        let (linear, angular) = world
-            .body_velocity(chassis)
-            .ok_or(PhysicsError::InvalidHandle)?;
-        self.velocities.clear();
-        self.velocities.push((chassis, linear, angular));
-        for patch in self
-            .patches
-            .iter()
-            .flatten()
-            .filter(|patch| patch.dynamic_ground)
-        {
-            if !self.velocities.iter().any(|&(id, _, _)| id == patch.body) {
-                let (linear, angular) = world
-                    .body_velocity(patch.body)
-                    .ok_or(PhysicsError::InvalidHandle)?;
-                self.velocities.push((patch.body, linear, angular));
-            }
+        world.commit_static_chunks()?;
+        let query = world.sync_queries()?;
+        let probe_context = ProbeContext {
+            world: &query,
+            chassis,
+            pose,
+            dt,
+            filter: QueryFilter3d {
+                collision: desc.probe_filter,
+                exclude_sensors: true,
+                exclude_body: Some(chassis),
+                ..QueryFilter3d::ALL
+            },
+        };
+        self.patches.clear();
+        for ((probe, &desc), wheel) in self.probes.iter().zip(&desc.wheels).zip(&mut frame.wheels) {
+            self.patches
+                .push(probe.sample(&probe_context, desc, wheel, &mut self.sweep)?);
         }
-
-        // The point impulse API already knows the full inertia, locks and COM
-        // of each body. Use it for the temporary end-of-tick velocities so
-        // each row observes all previous wheels on the same chassis or ground.
-        let predicted = linear + world.gravity() * (self.desc.gravity_scale * dt);
-        self.commands.clear(world.step_index());
-        self.commands
-            .push(chassis, BodyWrite3d::Velocity(predicted, angular));
-        for &(body, _, _) in &self.velocities[1..] {
-            self.commands.push(body, BodyWrite3d::Wake);
+        self.transfer_loads(desc)?;
+        if self.patches.iter().all(Option::is_none) {
+            return Ok(());
         }
-        world.apply_batch_ordered(core::slice::from_mut(&mut self.commands))?;
 
         let push_limit = world.config().max_contact_push_speed;
         for _ in 0..CONTACT_SWEEPS {
@@ -321,40 +303,107 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
                     patch.solve_tire(
                         world,
                         chassis,
-                        self.desc.wheels[index],
-                        self.drivetrain.wheel_mut(index),
+                        dt,
+                        desc.wheels[index],
+                        drivetrain.wheel_mut(index),
                     )?;
                 }
             }
         }
         for (index, patch) in self.patches.iter().enumerate() {
             let wheel = &mut frame.wheels[index];
-            wheel.angular_velocity = self.drivetrain.wheel(index).angular_velocity;
+            wheel.angular_velocity = drivetrain.wheel(index).angular_velocity;
             if let Some(patch) = patch {
-                patch.finish(world, chassis, self.desc.wheels[index], wheel, dt)?;
+                patch.finish(world, chassis, desc.wheels[index], wheel, dt)?;
             }
         }
+        Ok(())
+    }
 
-        // Restore velocities before submitting loads. The world integrates
-        // the constant force across its substeps together with gravity. A
-        // single up-front impulse would move even a car parked on a grade.
-        for &(body, linear, angular) in &self.velocities {
-            self.commands
-                .push(body, BodyWrite3d::Velocity(linear, angular));
+    fn transfer_loads(&mut self, desc: &VehicleDesc3d) -> Result {
+        for bar in &desc.anti_roll_bars {
+            let [left, right] = self
+                .patches
+                .get_disjoint_mut([bar.left, bar.right])
+                .map_err(|_| PhysicsError::InvalidParameter)?;
+            if let (Some(left), Some(right)) = (left, right) {
+                let difference = left.compression - right.compression;
+                let transfer = clamp_f32(
+                    bar.stiffness * difference,
+                    -left.available_load(),
+                    right.available_load(),
+                );
+                left.load += transfer;
+                right.load -= transfer;
+                finite(left.load.is_finite() && right.load.is_finite())?;
+            }
         }
-        world.apply_batch_ordered(core::slice::from_mut(&mut self.commands))?;
+        Ok(())
+    }
+
+    fn submit(&mut self, world: &mut World3dCore<P>, chassis: BodyId, frame: &Frame<P>) -> Result {
+        self.loads.clear();
         for (patch, wheel) in self.patches.iter().zip(&frame.wheels) {
-            if let Some(patch) = patch {
-                patch.submit(world, chassis, wheel)?;
+            if let Some(patch) = patch
+                && let force = patch.force(wheel)
+                && force != Vec3::ZERO
+            {
+                add_load(&mut self.loads, chassis, patch.point, force);
+                if patch.dynamic_ground {
+                    add_load(&mut self.loads, patch.body, patch.point, -force);
+                }
+            }
+        }
+        // Integrate the final wrench across host substeps, together with gravity.
+        for load in &self.loads {
+            if load.force != Vec3::ZERO {
+                world.apply_force_at_point(load.body, load.force, load.point)?;
+            }
+            if load.moment != Vec3::ZERO {
+                world.apply_torque(load.body, load.moment)?;
             }
         }
         Ok(())
     }
 }
 
+fn add_load<P: WorldPos3>(loads: &mut Vec<BodyLoad<P>>, body: BodyId, point: P, force: Vec3) {
+    if let Some(load) = loads.iter_mut().find(|load| load.body == body) {
+        load.force += force;
+        load.moment += point.sub_to_f32(load.point).cross(force);
+    } else {
+        loads.push(BodyLoad {
+            body,
+            point,
+            force,
+            moment: Vec3::ZERO,
+        });
+    }
+}
+
 fn check_mobility<P: WorldPos3>(world: &World3dCore<P>, chassis: BodyId, position: P) -> Result {
+    require(
+        world.body_type(chassis) == Some(BodyType::Dynamic)
+            && world.is_body_enabled(chassis) == Some(true),
+    )?;
+    let locks = world
+        .body_locked_axes(chassis)
+        .ok_or(PhysicsError::InvalidHandle)?;
     for axis in [Vec3::X, Vec3::Y, Vec3::Z] {
         if world.try_inverse_mass_at_point(chassis, position, axis)? > 0.0 {
+            return Ok(());
+        }
+    }
+    // At the COM only translation contributes. Test a lever arm about each
+    // unlocked rotation axis as well, including for a translation-locked hull.
+    for (lock, arm, direction) in [
+        (LockedAxes3d::LOCK_ANG_X, Vec3::Y, Vec3::Z),
+        (LockedAxes3d::LOCK_ANG_Y, Vec3::Z, Vec3::X),
+        (LockedAxes3d::LOCK_ANG_Z, Vec3::X, Vec3::Y),
+    ] {
+        if locks.0 & lock.0 == 0
+            && world.try_inverse_mass_at_point(chassis, position.add_f32(arm), direction)? > 0.0
+        {
             return Ok(());
         }
     }

@@ -1,0 +1,368 @@
+use super::*;
+use baryx_3d::foundation::math::{max_zero_f32, min_f32};
+
+const TEST_MASS: f32 = 1024.0;
+const REST_HEIGHT: f32 = 0.75;
+
+fn zero_gravity() -> World3d {
+    World3d::try_with_config(Vec3::ZERO, SolverConfig::default()).unwrap()
+}
+
+fn single_wheel(w: &mut World3d, mut body: BodyDesc3d, wheel: WheelDesc3d) -> VehicleController3d {
+    body.enable_sleep = false;
+    let hull = box_body(w, body, Vec3::splat(0.125), TEST_MASS);
+    VehicleController3d::register(w, 1, hull, VehicleDesc3d::new(vec![wheel])).unwrap()
+}
+
+#[test]
+fn equal_gravity_free_fall_has_no_contact_impulse_or_relative_velocity() {
+    for gravity_scale in [1.0, 0.625] {
+        let mut w = world();
+        let mut platform = BodyDesc3d::dynamic_at(-Vec3::Y * 0.125);
+        platform.gravity_scale = gravity_scale;
+        platform.fixed_rotation = true;
+        let ground = box_body(&mut w, platform, Vec3::new(2.0, 0.125, 2.0), TEST_MASS);
+        let mut body = BodyDesc3d::dynamic_at(Vec3::Y * REST_HEIGHT);
+        body.gravity_scale = gravity_scale;
+        body.fixed_rotation = true;
+        let mut vehicle = single_wheel(&mut w, body, WheelDesc3d::new(Vec3::ZERO));
+
+        vehicle.step(&mut w, DT, VehicleInput::default()).unwrap();
+
+        let wheel = vehicle.wheel_state(0).unwrap();
+        assert_eq!(wheel.contact_body, Some(ground));
+        assert_eq!(wheel.compression, 0.0);
+        assert_eq!(wheel.suspension_force, 0.0);
+        assert_eq!(w.body_velocity(ground), w.body_velocity(vehicle.chassis()));
+        near(velocity(&w, &vehicle).y, -G * gravity_scale * DT, 2.0e-7);
+    }
+}
+
+fn kinematic_deck(w: &mut World3d) -> BodyId {
+    box_body(
+        w,
+        BodyDesc3d::kinematic_at(-Vec3::Y * 0.125),
+        Vec3::new(3.0, 0.125, 3.0),
+        0.0,
+    )
+}
+
+fn braked_on_target(translation: Vec3, rotation: Quat, mount: Vec3) -> (Vec3, Vec3, WheelState3d) {
+    let mut w = zero_gravity();
+    let ground = kinematic_deck(&mut w);
+    let mut body = BodyDesc3d::dynamic_at(Vec3::Y * REST_HEIGHT);
+    body.locked_axes = LockedAxes3d::LOCK_LIN_Y | LockedAxes3d::ROTATION_LOCKED;
+    let mut wheel = WheelDesc3d::new(mount);
+    wheel.suspension.preload = 30_000.0;
+    wheel.brake_torque = 100_000.0;
+    let mut vehicle = single_wheel(&mut w, body, wheel);
+    w.set_kinematic_target(ground, -Vec3::Y * 0.125 + translation, rotation)
+        .unwrap();
+    assert_eq!(w.body_velocity(ground), Some((Vec3::ZERO, Vec3::ZERO)));
+    let expected = w
+        .try_predicted_velocity_at_point(ground, mount, DT)
+        .unwrap();
+    vehicle
+        .step(
+            &mut w,
+            DT,
+            VehicleInput {
+                brake: 1.0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let wheel = vehicle.wheel_state(0).unwrap();
+    assert_eq!(wheel.contact_body, Some(ground));
+    assert!(expected.length() > 0.05);
+    assert_eq!(wheel.angular_velocity, 0.0);
+    near(wheel.longitudinal_slip, 0.0, 1.0e-6);
+    near(wheel.lateral_slip, 0.0, 1.0e-6);
+    (velocity(&w, &vehicle), expected, wheel)
+}
+
+#[test]
+fn translating_kinematic_target_carries_a_braked_wheel() {
+    let target_speed = Vec3::new(0.1, 0.0, 0.12);
+    let (actual, expected, wheel) = braked_on_target(target_speed * DT, Quat::IDENTITY, Vec3::ZERO);
+    assert!((actual - target_speed).length() < 1.0e-6);
+    assert_eq!(expected, target_speed);
+    near(
+        wheel.longitudinal_force * DT,
+        TEST_MASS * target_speed.z,
+        2.0e-5,
+    );
+    near(wheel.lateral_force * DT, TEST_MASS * target_speed.x, 2.0e-5);
+}
+
+#[test]
+fn lifting_kinematic_target_contributes_to_suspension_damping() {
+    let mut w = zero_gravity();
+    let ground = kinematic_deck(&mut w);
+    let mut body = BodyDesc3d::dynamic_at(Vec3::Y * REST_HEIGHT);
+    body.fixed_rotation = true;
+    let mut wheel = WheelDesc3d::new(Vec3::ZERO);
+    wheel.suspension.spring = SpringSettings::Rates {
+        stiffness: STIFFNESS,
+        bump_damping: 3400.0,
+        rebound_damping: 4200.0,
+    };
+    let mut vehicle = single_wheel(&mut w, body, wheel);
+    let lift = 0.2;
+    w.set_kinematic_target(ground, Vec3::Y * (-0.125 + lift * DT), Quat::IDENTITY)
+        .unwrap();
+
+    vehicle.step(&mut w, DT, VehicleInput::default()).unwrap();
+
+    let effective_damping = 3400.0 + STIFFNESS * DT;
+    let expected_force = effective_damping * lift / (1.0 + effective_damping * DT / TEST_MASS);
+    let wheel = vehicle.wheel_state(0).unwrap();
+    assert_eq!(wheel.contact_body, Some(ground));
+    near(wheel.suspension_force, expected_force, 0.004);
+    near(
+        velocity(&w, &vehicle).y,
+        expected_force * DT / TEST_MASS,
+        1.0e-6,
+    );
+}
+
+#[test]
+fn rotating_kinematic_target_supplies_off_center_tire_velocity() {
+    let target = Quat::from_axis_angle(Vec3::Y, 0.2 * DT);
+    let (actual, expected, wheel) = braked_on_target(Vec3::ZERO, target, Vec3::new(0.8, 0.0, 0.6));
+    assert!((actual - expected).length() < 1.0e-6);
+    near(
+        wheel.longitudinal_force * DT,
+        TEST_MASS * expected.z,
+        2.0e-5,
+    );
+    near(wheel.lateral_force * DT, TEST_MASS * expected.x, 2.0e-5);
+    assert!(expected.x > 0.1 && expected.z < -0.1);
+}
+
+#[test]
+fn steered_rank_one_tangent_block_fully_brakes_the_free_axis() {
+    for steer in [
+        -1.57, -1.2, -0.55, -0.2, -0.0001, 0.0, 0.0001, 0.35, 0.55, 1.2, 1.57,
+    ] {
+        let mut w = zero_gravity();
+        floor(&mut w);
+        let mut body = BodyDesc3d::dynamic_at(Vec3::Y * 0.69);
+        body.locked_axes = LockedAxes3d::LOCK_LIN_X | LockedAxes3d::ROTATION_LOCKED;
+        body.linear_velocity = Vec3::Z * 0.015625;
+        let chassis = box_body(&mut w, body, Vec3::splat(0.125), TEST_MASS);
+        let mut wheel = WheelDesc3d::new(Vec3::ZERO);
+        wheel.steer = true;
+        let mut desc = VehicleDesc3d::new(vec![wheel]);
+        desc.steering = SteeringSettings::Direct { max_angle: 1.57 };
+        let mut vehicle = VehicleController3d::register(&mut w, 1, chassis, desc).unwrap();
+
+        vehicle
+            .step(
+                &mut w,
+                DT,
+                VehicleInput {
+                    steer: steer / 1.57,
+                    brake: 1.0,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let v = velocity(&w, &vehicle);
+        assert!(v.z.abs() < 1.0e-7, "steer={steer}, v={v:?}");
+        assert_eq!(v.x, 0.0);
+        let wheel = vehicle.wheel_state(0).unwrap();
+        assert_eq!(wheel.angular_velocity, 0.0);
+        assert!(wheel.longitudinal_force < 0.0);
+    }
+}
+
+#[test]
+fn passive_small_inertia_tire_stays_below_zero_slip_and_dissipates_energy() {
+    let mut w = zero_gravity();
+    floor(&mut w);
+    let mut body = BodyDesc3d::dynamic_at(Vec3::Y * REST_HEIGHT);
+    body.fixed_rotation = true;
+    body.linear_velocity = Vec3::Z * 2.0;
+    let mut desc = WheelDesc3d::new(Vec3::ZERO);
+    desc.inertia = 1.0e-6;
+    desc.suspension.preload = 50.0 / DT + (4200.0 + STIFFNESS * DT) * 50.0 / TEST_MASS;
+    let mut vehicle = single_wheel(&mut w, body, desc);
+
+    vehicle.step(&mut w, DT, VehicleInput::default()).unwrap();
+
+    let wheel = vehicle.wheel_state(0).unwrap();
+    let v = velocity(&w, &vehicle).z;
+    assert!(wheel.angular_velocity > 0.0);
+    assert!(wheel.angular_velocity * desc.radius <= v);
+    assert!(wheel.longitudinal_slip.abs() < 1.0e-6);
+    near(wheel.suspension_force * DT, 50.0, 0.002);
+    let spin_energy = 0.5 * desc.inertia * wheel.angular_velocity * wheel.angular_velocity;
+    assert!(0.5 * TEST_MASS * v * v + spin_energy <= 0.5 * TEST_MASS * 4.0);
+    // The chassis delta is below one f32 ULP here. Recover it from the
+    // integrated tire force to check dissipation in f64 as well.
+    let mass = f64::from(TEST_MASS);
+    let resolved = 2.0 + f64::from(wheel.longitudinal_force) * f64::from(DT) / mass;
+    assert!(0.5 * mass * resolved * resolved + f64::from(spin_energy) < 0.5 * mass * 4.0);
+}
+
+#[test]
+fn planar_chassis_keeps_load_for_drive_and_braking_with_vertical_axis_locked() {
+    let mut w = zero_gravity();
+    floor(&mut w);
+    let mut body = BodyDesc3d::dynamic_at(Vec3::Y * 0.65);
+    body.locked_axes = LockedAxes3d::LOCK_LIN_Y | LockedAxes3d::ROTATION_LOCKED;
+    let mut vehicle = car(&mut w, body, settings(WheelProbeMode::Raycast));
+
+    advance(
+        &mut w,
+        &mut vehicle,
+        60,
+        VehicleInput {
+            throttle: 0.8,
+            ..Default::default()
+        },
+    );
+    assert!(velocity(&w, &vehicle).z > 2.0);
+    assert!(vehicle.wheel_state(2).unwrap().suspension_force > 3000.0);
+    assert!(vehicle.wheel_state(2).unwrap().longitudinal_force > 0.0);
+    grip_is_bounded(&vehicle);
+
+    advance(
+        &mut w,
+        &mut vehicle,
+        90,
+        VehicleInput {
+            brake: 1.0,
+            ..Default::default()
+        },
+    );
+    near(velocity(&w, &vehicle).z, 0.0, 1.0e-5);
+    assert_eq!(position(&w, &vehicle).y, 0.65);
+    grip_is_bounded(&vehicle);
+}
+
+fn bump_crossing(initial_length: f32, initial_speed: f32, enters: bool) {
+    let mut w = zero_gravity();
+    floor(&mut w);
+    let dt = 0.03125;
+    let min_length = 0.125;
+    let rest_length = 0.375;
+    let spring = 16_384.0;
+    let bump = 262_144.0;
+    let damper = 1024.0;
+    let mut wheel = WheelDesc3d::new(Vec3::ZERO);
+    wheel.radius = 0.375;
+    wheel.tire.friction = 0.0;
+    wheel.suspension = SuspensionSettings {
+        spring: SpringSettings::Rates {
+            stiffness: spring,
+            bump_damping: damper,
+            rebound_damping: damper,
+        },
+        min_length,
+        rest_length,
+        bump_stop_compliance: 1.0 / bump,
+        ..SuspensionSettings::default()
+    };
+    let mut body = BodyDesc3d::dynamic_at(Vec3::Y * (initial_length + wheel.radius));
+    body.fixed_rotation = true;
+    body.linear_velocity = Vec3::Y * initial_speed;
+    let mut vehicle = single_wheel(&mut w, body, wheel);
+    let mut rate = spring;
+    let mut load_at_start = spring * (rest_length - initial_length);
+    if enters {
+        rate += bump;
+        load_at_start += bump * (min_length - initial_length);
+    }
+    let expected_speed = (TEST_MASS * initial_speed + dt * load_at_start)
+        / (TEST_MASS + dt * damper + dt * dt * rate);
+    assert_eq!(initial_length + dt * expected_speed < min_length, enters);
+
+    vehicle.step(&mut w, dt, VehicleInput::default()).unwrap();
+
+    near(velocity(&w, &vehicle).y, expected_speed, 3.0e-6);
+    near(
+        vehicle.wheel_state(0).unwrap().suspension_force,
+        TEST_MASS * (expected_speed - initial_speed) / dt,
+        0.03,
+    );
+}
+
+#[test]
+fn implicit_suspension_enters_bump_stop_in_the_same_step() {
+    bump_crossing(0.15625, -4.0, true);
+}
+
+#[test]
+fn implicit_suspension_exits_bump_stop_in_the_same_step() {
+    bump_crossing(0.109375, 2.0, false);
+}
+
+#[test]
+fn anti_roll_transfers_load_between_extended_suspensions_and_respects_the_floor() {
+    for preload in [10_000.0, 2_000.0] {
+        let mut w = zero_gravity();
+        floor(&mut w);
+        let mut body = BodyDesc3d::dynamic_at(Vec3::Y * REST_HEIGHT);
+        body.locked_axes = LockedAxes3d::LOCK_LIN_Y | LockedAxes3d::ROTATION_LOCKED;
+        let wheels = [(-0.6, 0.45), (0.6, 0.50)].map(|(x, length)| {
+            let mut wheel = WheelDesc3d::new(Vec3::new(x, length - 0.4, 0.0));
+            wheel.suspension.preload = preload;
+            wheel
+        });
+        let mut desc = VehicleDesc3d::new(wheels.into());
+        desc.anti_roll_bars.push(AntiRollBarDesc {
+            left: 0,
+            right: 1,
+            stiffness: 20_000.0,
+        });
+        let mut vehicle = car(&mut w, body, desc);
+
+        vehicle
+            .prepare_step(&mut w, DT, VehicleInput::default())
+            .unwrap();
+
+        let left = vehicle.wheel_state(0).unwrap();
+        let right = vehicle.wheel_state(1).unwrap();
+        assert!(left.grounded && right.grounded);
+        assert_eq!([left.compression, right.compression], [0.0; 2]);
+        near(left.suspension_length, 0.45, 1.0e-6);
+        near(right.suspension_length, 0.50, 1.0e-6);
+        let right_base = max_zero_f32(preload - STIFFNESS * 0.10);
+        let transfer = min_f32(right_base, 1000.0);
+        near(
+            left.suspension_force,
+            preload - STIFFNESS * 0.05 + transfer,
+            0.005,
+        );
+        near(right.suspension_force, right_base - transfer, 0.005);
+    }
+}
+
+#[test]
+fn zero_load_vehicle_never_wakes_a_sleeping_dynamic_platform() {
+    let mut w = zero_gravity();
+    let ground = box_body(
+        &mut w,
+        BodyDesc3d::dynamic_at(-Vec3::Y * 0.125),
+        Vec3::new(2.0, 0.125, 2.0),
+        TEST_MASS,
+    );
+    for _ in 0..120 {
+        w.step(DT).unwrap();
+    }
+    assert_eq!(w.is_body_awake(ground), Some(false));
+    let body = BodyDesc3d::dynamic_at(Vec3::Y * REST_HEIGHT);
+    let mut vehicle = single_wheel(&mut w, body, WheelDesc3d::new(Vec3::ZERO));
+    w.reserve_rollback_capacity(8, 8, 16, 0).unwrap();
+
+    for _ in 0..5 {
+        vehicle.step(&mut w, DT, VehicleInput::default()).unwrap();
+        let wheel = vehicle.wheel_state(0).unwrap();
+        assert_eq!(wheel.contact_body, Some(ground));
+        assert_eq!(wheel.suspension_force, 0.0);
+        assert_eq!(w.is_body_awake(ground), Some(false));
+    }
+}

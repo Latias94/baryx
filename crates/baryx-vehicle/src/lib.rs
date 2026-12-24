@@ -10,9 +10,8 @@
 //! [VehicleController3d::step] runs both phases. Reapply the same tick inputs
 //! when replaying a snapshot.
 //!
-//! The controller reuses its query, solve and snapshot storage on steady ticks.
-//! The host's convex sweep can allocate on each query when its inline hit
-//! buffer fills, such as in densely tessellated terrain.
+//! The controller reuses its query, solve and core checkpoint storage on
+//! steady ticks, including the hit buffer for densely tessellated terrain.
 //!
 //! ```rust
 //! use baryx_3d::{BodyDesc3d, Box3d, PhysicsError, Shape3d, ShapeDesc3d, Vec3, World3d};

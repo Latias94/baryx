@@ -2,6 +2,7 @@ use alloc::{vec, vec::Vec};
 
 use baryx_3d::{BodyId, CollisionFilter, Cylinder3d, Shape3d, Sphere3d, Vec3};
 use baryx_foundation::{
+    fp_guard::DeterministicFpGuard,
     hash::CanonicalHasher,
     math::{abs_f32, sin_cos},
 };
@@ -459,8 +460,8 @@ pub struct VehicleDesc3d {
     pub steering: SteeringSettings,
     /// Collision layers for the wheel probes. Sensors and the chassis are always excluded.
     pub probe_filter: CollisionFilter,
-    /// Chassis gravity scale used by the predictive grip solve. Match the
-    /// chassis body descriptor's gravity scale. Defaults to one.
+    /// Legacy chassis gravity multiplier retained in the descriptor fingerprint.
+    /// Motion prediction uses the live body's gravity scale.
     pub gravity_scale: f32,
 }
 
@@ -483,6 +484,7 @@ impl VehicleDesc3d {
     /// Validates numerical settings and verifies that each axle refers to an
     /// existing, distinct pair of wheels with compatible flags.
     pub fn validate(&self) -> Result {
+        let _fp = DeterministicFpGuard::enter();
         require((1..=MAX_WHEELS).contains(&self.wheels.len()))?;
         finite(self.gravity_scale.is_finite())?;
         for wheel in &self.wheels {

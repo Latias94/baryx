@@ -1,9 +1,11 @@
 use baryx_3d::WorldPos3;
-use baryx_foundation::math::{abs_f32, clamp_f32, max_f32, max_zero_f32};
+use baryx_foundation::math::{
+    abs_f32, abs_f64, clamp_f32, clamp_f64, max_f32, max_f64, max_zero_f32,
+};
 
 use crate::{
     DifferentialKind, Gear, Result, TransmissionMode, VehicleDesc3d, VehicleInput,
-    desc::MAX_WHEELS, finite, state::Frame,
+    desc::MAX_WHEELS, finite, require, state::Frame,
 };
 
 #[derive(Clone, Copy, Default)]
@@ -36,10 +38,32 @@ impl WheelSpin {
         self.limit > 0.0 && abs_f32(stop) <= self.limit
     }
 
-    pub fn spin_after(&self, tire_delta: f32) -> f32 {
-        let stop = self.stop_impulse(tire_delta);
-        let next = clamp_f32(stop, -self.limit, self.limit);
-        (next - stop) * (1.0 / self.inertia)
+    pub fn spin_after(&self, tire_delta: f64) -> f64 {
+        let inertia = f64::from(self.inertia);
+        let limit = f64::from(self.limit);
+        let stop =
+            f64::from(self.impulse) + tire_delta - f64::from(self.angular_velocity) * inertia;
+        (clamp_f64(stop, -limit, limit) - stop) / inertia
+    }
+
+    /// Exact zero of spin speed minus contact speed, including brake saturation.
+    pub fn zero_slip_delta(&self, radius: f64, speed: f64, inverse: f64) -> f64 {
+        let inertia = f64::from(self.inertia);
+        let stop = f64::from(self.impulse) - f64::from(self.angular_velocity) * inertia;
+        let limit = f64::from(self.limit);
+        let rolling = inverse + radius * radius / inertia;
+        for brake in [-limit, limit] {
+            let delta = ((brake - stop) * radius / inertia - speed) / rolling;
+            let required = stop + delta * radius;
+            if (brake == -limit && required <= -limit) || (brake == limit && required >= limit) {
+                return delta;
+            }
+        }
+        if inverse > 0.0 {
+            -speed / inverse
+        } else {
+            (clamp_f64(stop, -limit, limit) - stop) / radius
+        }
     }
 
     pub fn spin_at_limit(&self, stop: f32) -> f32 {
@@ -119,10 +143,22 @@ pub(crate) fn advance<P: WorldPos3>(
             number
         };
         if next != number {
-            gear = Gear::Forward(next);
-            ratio = gear_ratio(desc, gear);
-            rpm = shaft_rpm(carrier, ratio);
-            frame.shift_time = transmission.shift_interval;
+            let next_gear = Gear::Forward(next);
+            let next_ratio = gear_ratio(desc, next_gear);
+            let next_rpm = shaft_rpm(carrier, next_ratio);
+            // A gear must put the carrier on the safe side of the threshold
+            // for shifting back at the same wheel speed.
+            let stays = if next > number {
+                next_rpm > transmission.downshift_rpm
+            } else {
+                next_rpm < transmission.upshift_rpm
+            };
+            if next_rpm.is_finite() && stays {
+                gear = next_gear;
+                ratio = next_ratio;
+                rpm = next_rpm;
+                frame.shift_time = transmission.shift_interval;
+            }
         }
     }
     frame.drivetrain.gear = gear;
@@ -131,11 +167,16 @@ pub(crate) fn advance<P: WorldPos3>(
     // A slipping launch clutch permits idle torque when the wheels are stopped.
     // Neutral free-revs the engine and transmits no torque to the wheels.
     let rpm = if ratio == 0.0 {
-        let unloaded = engine.idle_rpm + input.throttle * (engine.redline_rpm - engine.idle_rpm);
-        frame.drivetrain.engine_rpm + (unloaded - frame.drivetrain.engine_rpm) * (dt / (0.15 + dt))
+        let idle = f64::from(engine.idle_rpm);
+        let unloaded = idle + f64::from(input.throttle) * (f64::from(engine.redline_rpm) - idle);
+        let previous = f64::from(frame.drivetrain.engine_rpm);
+        let dt = f64::from(dt);
+        (previous + (unloaded - previous) * (dt / (0.15 + dt))) as f32
     } else {
         max_f32(engine.idle_rpm, rpm)
     };
+    finite(rpm.is_finite())?;
+    require(rpm > 0.0)?;
     frame.drivetrain.engine_rpm = rpm;
     let torque = if rpm >= engine.redline_rpm {
         0.0
@@ -158,25 +199,33 @@ pub(crate) fn advance<P: WorldPos3>(
         let left = frame.wheels[diff.left].angular_velocity;
         let right = frame.wheels[diff.right].angular_velocity;
         let drive = torque * (diff.torque_share / total_share) * dt;
-        let left_fraction = match diff.kind {
+        let (left_fraction, right_fraction) = match diff.kind {
             DifferentialKind::Locked => {
                 let axis = drivetrain.wheel_mut(diff.left);
                 axis.angular_velocity += drive * (1.0 / axis.inertia);
                 continue;
             }
-            DifferentialKind::Open => 0.5,
+            DifferentialKind::Open => (0.5, 0.5),
             DifferentialKind::LimitedSlip { max_bias_ratio } => {
-                let left = abs_f32(left);
-                let right = abs_f32(right);
-                let speed_difference = (right - left) / max_f32(1.0, max_f32(left, right));
-                let bias = (max_bias_ratio - 1.0) / (max_bias_ratio + 1.0);
-                0.5 + 0.5 * bias * speed_difference
+                let left = f64::from(abs_f32(left));
+                let right = f64::from(abs_f32(right));
+                let difference = abs_f64(right - left) / max_f64(1.0, max_f64(left, right));
+                let minority =
+                    (1.0 - difference) * 0.5 + difference / (1.0 + f64::from(max_bias_ratio));
+                let majority = 1.0 - minority;
+                if left <= right {
+                    (majority, minority)
+                } else {
+                    (minority, majority)
+                }
             }
         };
         let left = drivetrain.wheel_mut(diff.left);
-        left.angular_velocity += drive * left_fraction * (1.0 / left.inertia);
+        left.angular_velocity +=
+            (f64::from(drive) * left_fraction / f64::from(left.inertia)) as f32;
         let right = drivetrain.wheel_mut(diff.right);
-        right.angular_velocity += drive * (1.0 - left_fraction) * (1.0 / right.inertia);
+        right.angular_velocity +=
+            (f64::from(drive) * right_fraction / f64::from(right.inertia)) as f32;
     }
     for (index, wheel) in desc.wheels.iter().enumerate() {
         let axis = drivetrain.wheel_mut(index);
@@ -234,4 +283,118 @@ fn carrier_speed<P>(desc: &VehicleDesc3d, frame: &Frame<P>) -> f32 {
             (0.5 * left + 0.5 * right) * (diff.torque_share / total)
         })
         .sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec;
+
+    use baryx_3d::Vec3;
+
+    use super::*;
+    use crate::{DifferentialDesc, TorquePoint, WheelDesc3d};
+
+    fn driven_axle() -> VehicleDesc3d {
+        let mut wheel = WheelDesc3d::new(Vec3::ZERO);
+        wheel.driven = true;
+        wheel.inertia = 1.0;
+        let mut desc = VehicleDesc3d::new(vec![wheel; 2]);
+        desc.differentials.push(DifferentialDesc {
+            left: 0,
+            right: 1,
+            kind: DifferentialKind::Open,
+            torque_share: 1.0,
+        });
+        desc.transmission.final_drive = 1.0;
+        desc.transmission.forward_ratios = vec![4.0, 1.0];
+        desc
+    }
+
+    #[test]
+    fn automatic_shifts_cannot_reverse_at_constant_carrier_speed() {
+        let desc = driven_axle();
+        desc.validate().unwrap();
+        for (initial_gear, rpm, expected) in [
+            (1, 1500.0, 1),
+            (2, 1500.0, 2),
+            (1, 2400.0, 2),
+            (2, 500.0, 1),
+        ] {
+            let mut frame = Frame::<Vec3>::new(desc.engine.idle_rpm);
+            let mut drivetrain = Drivetrain::new(&desc);
+            frame.drivetrain.gear = Gear::Forward(initial_gear);
+            let speed = rpm * (core::f32::consts::TAU / 60.0);
+            for wheel in &mut frame.wheels[..2] {
+                wheel.angular_velocity = speed;
+            }
+            for _ in 0..120 {
+                advance(
+                    &desc,
+                    &mut frame,
+                    VehicleInput::default(),
+                    1.0 / 60.0,
+                    &mut drivetrain,
+                )
+                .unwrap();
+                assert_eq!(
+                    frame.drivetrain.gear,
+                    Gear::Forward(expected),
+                    "initial gear={initial_gear}, carrier rpm={rpm}"
+                );
+                assert_eq!(frame.wheels[0].angular_velocity, speed);
+                assert_eq!(frame.wheels[1].angular_velocity, speed);
+            }
+        }
+    }
+
+    #[test]
+    fn huge_limited_slip_bias_preserves_minority_torque_and_axle_symmetry() {
+        let mut desc = driven_axle();
+        let bias = 1.0e8;
+        desc.differentials[0].kind = DifferentialKind::LimitedSlip {
+            max_bias_ratio: bias,
+        };
+        desc.transmission.mode = TransmissionMode::Manual;
+        desc.engine.torque_curve = vec![
+            TorquePoint {
+                rpm: desc.engine.idle_rpm,
+                torque: 256.0,
+            },
+            TorquePoint {
+                rpm: desc.engine.redline_rpm,
+                torque: 256.0,
+            },
+        ];
+        desc.validate().unwrap();
+        let run = |slow: usize, fast: usize| {
+            let mut frame = Frame::<Vec3>::new(desc.engine.idle_rpm);
+            frame.drivetrain.gear = Gear::Forward(2);
+            frame.wheels[fast].angular_velocity = 2.0;
+            let mut drivetrain = Drivetrain::new(&desc);
+            advance(
+                &desc,
+                &mut frame,
+                VehicleInput {
+                    throttle: 1.0,
+                    ..Default::default()
+                },
+                0.25,
+                &mut drivetrain,
+            )
+            .unwrap();
+            let minority = 1.0 / (1.0 + f64::from(bias));
+            let expected = [
+                (64.0 * (1.0 - minority)) as f32,
+                (2.0 + 64.0 * minority) as f32,
+            ];
+            let result = [
+                frame.wheels[slow].angular_velocity,
+                frame.wheels[fast].angular_velocity,
+            ];
+            assert!(result[1] > 2.0);
+            assert_eq!(result, expected);
+            result
+        };
+        assert_eq!(run(0, 1), run(1, 0));
+    }
 }

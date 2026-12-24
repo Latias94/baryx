@@ -7,8 +7,14 @@ use std::sync::Arc;
 use baryx_3d::*;
 use baryx_vehicle::*;
 
+#[path = "vehicle/atomic.rs"]
+mod atomic;
+#[path = "vehicle/contact_regressions.rs"]
+mod contact_regressions;
 #[path = "vehicle/driving.rs"]
 mod driving;
+#[path = "vehicle/probe_regressions.rs"]
+mod probe_regressions;
 #[path = "vehicle/replay.rs"]
 mod replay;
 #[path = "vehicle/validation.rs"]

@@ -126,6 +126,89 @@ fn failed_contact_solve_restores_the_world_and_allows_retry() {
 }
 
 #[test]
+fn registers_and_drives_the_suspension_of_a_pure_rotation_chassis() {
+    let mut w = world();
+    floor(&mut w);
+    let mut body = BodyDesc3d::dynamic_at(Vec3::Y * 0.70);
+    body.locked_axes =
+        LockedAxes3d::TRANSLATION_LOCKED | LockedAxes3d::LOCK_ANG_Y | LockedAxes3d::LOCK_ANG_Z;
+    let chassis = box_body(&mut w, body, Vec3::splat(0.2), MASS);
+    let wheel = WheelDesc3d::new(Vec3::Z * 0.6);
+    let mut vehicle =
+        VehicleController3d::register(&mut w, 1, chassis, VehicleDesc3d::new(vec![wheel])).unwrap();
+
+    vehicle.step(&mut w, DT, VehicleInput::default()).unwrap();
+
+    let (linear, angular) = w.body_velocity(chassis).unwrap();
+    assert_eq!(linear, Vec3::ZERO);
+    assert!(angular.x < 0.0);
+    assert!(vehicle.wheel_state(0).unwrap().suspension_force > 0.0);
+}
+
+#[test]
+fn disabled_dynamic_chassis_is_rejected_before_registration() {
+    let mut w = world();
+    let chassis = box_body(
+        &mut w,
+        BodyDesc3d::dynamic_at(Vec3::Y),
+        Vec3::splat(0.2),
+        MASS,
+    );
+    w.set_body_enabled(chassis, false).unwrap();
+    assert_eq!(w.body_type(chassis), Some(BodyType::Dynamic));
+    let desc = VehicleDesc3d::new(vec![WheelDesc3d::new(Vec3::ZERO)]);
+    let before = w.state_digest(DigestMode::ExactInternal).unwrap();
+    assert!(matches!(
+        VehicleController3d::register(&mut w, 1, chassis, desc.clone()),
+        Err(PhysicsError::InvalidParameter)
+    ));
+    assert_eq!(w.state_digest(DigestMode::ExactInternal).unwrap(), before);
+    w.set_body_enabled(chassis, true).unwrap();
+    VehicleController3d::register(&mut w, 1, chassis, desc).unwrap();
+}
+
+#[test]
+fn neutral_full_throttle_keeps_extreme_rpm_finite_in_rollback_state() {
+    let mut w = world();
+    let mut desc = settings(WheelProbeMode::Raycast);
+    let idle = 3.0 * 2.0_f32.powi(103);
+    desc.engine.idle_rpm = idle;
+    desc.engine.redline_rpm = f32::MAX;
+    desc.engine.torque_curve = vec![
+        TorquePoint {
+            rpm: idle,
+            torque: 1.0,
+        },
+        TorquePoint {
+            rpm: f32::MAX,
+            torque: 0.0,
+        },
+    ];
+    desc.transmission.downshift_rpm = idle;
+    desc.transmission.upshift_rpm = f32::MAX;
+    let mut body = BodyDesc3d::dynamic_at(Vec3::Y * 8.0);
+    body.gravity_scale = 0.0;
+    let mut vehicle = car(&mut w, body, desc);
+    let input = VehicleInput {
+        throttle: 1.0,
+        gear: Some(Gear::Neutral),
+        ..Default::default()
+    };
+    let mut previous = idle;
+    for dt in [DT, 1.0, 1000.0, DT] {
+        vehicle.step(&mut w, dt, input).unwrap();
+        let drive = vehicle.drivetrain_state().unwrap();
+        let h = f64::from(dt);
+        let expected =
+            f64::from(previous) + (f64::from(f32::MAX) - f64::from(previous)) * h / (0.15 + h);
+        assert_eq!(drive.gear, Gear::Neutral);
+        assert_eq!(drive.engine_rpm, expected as f32);
+        assert!(drive.engine_rpm.is_finite() && drive.engine_rpm > 0.0);
+        previous = drive.engine_rpm;
+    }
+}
+
+#[test]
 fn manual_reverse_neutral_and_automatic_upshift_drive_the_expected_wheels() {
     let mut w = world();
     let mut desc = settings(WheelProbeMode::Raycast);
