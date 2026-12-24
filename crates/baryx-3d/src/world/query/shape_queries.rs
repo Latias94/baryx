@@ -130,7 +130,7 @@ pub struct ContactCollector3d {
 }
 fn start<P: WorldPos3>(a: &Shape3d, t: BodyPose3d<P>) -> Res<Transform3> {
     a.validate()?;
-    check(!a.is_concave())?;
+    check(!a.is_concave() && !matches!(a, Shape3d::HalfSpace(_)))?;
     finite(valid_pos(t.p))?;
     Ok(Transform3 {
         p: Vec3::ZERO,
@@ -444,7 +444,9 @@ impl<P: WorldPos3> World3dCore<P> {
             }
             let tb = Transform3 { p: Vec3::ZERO, q };
             let other = desc.shape.compute_aabb(tb);
-            if !swept_interval(delta, d, bounds, other) {
+            if !matches!(desc.shape, Shape3d::HalfSpace(_))
+                && !swept_interval(delta, d, bounds, other)
+            {
                 return;
             }
             geom::visit_wide_cast_hits_3d(

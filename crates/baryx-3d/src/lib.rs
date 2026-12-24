@@ -81,7 +81,8 @@ pub use foundation::{
     simd::SimdMode,
 };
 pub use geom::{
-    Box3d, Capsule3d, ConvexHull3d, Cylinder3d, Shape3d, Sphere3d, TriMesh3d, VoxelGrid3d,
+    Box3d, Capsule3d, CompoundChild3d, CompoundChildId, ConvexHull3d, Cylinder3d, HalfSpace3d,
+    MutableCompoundShape3d, Shape3d, Sphere3d, TaperedCapsule3d, TriMesh3d, VoxelGrid3d,
 };
 #[cfg(feature = "articulation")]
 pub mod articulation;
@@ -105,12 +106,12 @@ pub use baryx_foundation::math::{Aabb3, DVec3, Quat, SymMat3, Transform3, Vec3};
 pub use body::{BodyDesc3d, ShapeDesc3d, WorldPos3};
 pub use joint::{JointAxis3d, JointDesc3d, JointDrive3d, JointFrame3d, JointKind3d};
 pub use world::{
-    BodyMoveRecord3d, BodyPose3d, BodyRef3d, BodyWrite3d, CommandBuffer3d, ConstraintRow,
-    ConstraintStageContext, ContactCollector3d, ContactImpulse3d, CoreCheckpoint3d, DebugDraw3d,
-    OneWaySurface3d, PhysicsHooks3d, QueryEpoch3d, QueryFilter3d, QueryView3d, ShapeCastScratch3d,
-    Snapshot, SolverContact3d, StaticChunkBlob3d, StaticChunkId, StaticMeshSource3d, StepProfile3d,
-    UserConstraint, UserConstraint3d, UserConstraintId, World3d, World3dCore,
-    World3dCoreCheckpoint, World3dSnapshot, WorldPointProjection3d, WorldRayHit3d,
+    BodyMoveRecord3d, BodyPose3d, BodyRef3d, BodyWrite3d, CommandBuffer3d, CompoundHandle3d,
+    ConstraintRow, ConstraintStageContext, ContactCollector3d, ContactImpulse3d, CoreCheckpoint3d,
+    DebugDraw3d, OneWaySurface3d, PhysicsHooks3d, QueryEpoch3d, QueryFilter3d, QueryView3d,
+    ShapeCastScratch3d, Snapshot, SolverContact3d, StaticChunkBlob3d, StaticChunkId,
+    StaticMeshSource3d, StepProfile3d, UserConstraint, UserConstraint3d, UserConstraintId, World3d,
+    World3dCore, World3dCoreCheckpoint, World3dSnapshot, WorldPointProjection3d, WorldRayHit3d,
     WorldShapeCastHit3d, prepare_static_chunk_heightfield, prepare_static_chunk_mesh,
     prepare_static_chunk_voxels,
 };

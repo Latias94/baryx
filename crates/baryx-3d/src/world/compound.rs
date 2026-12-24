@@ -1,0 +1,144 @@
+//! Body bindings for mutable compounds. No aggregate proxy or alternate contact key.
+use super::*;
+
+/// Identifies one compound on a generational body. Valid across snapshot restore.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct CompoundHandle3d {
+    /// Owning rigid body.
+    pub body: BodyId,
+    ordinal: u32,
+}
+#[derive(Clone)]
+struct Binding {
+    handle: CompoundHandle3d,
+    ids: IdPool,
+    shapes: Vec<Option<ShapeId>>,
+}
+#[derive(Clone, Default)]
+pub(super) struct Bindings(Vec<Binding>);
+impl Bindings {
+    fn index(&self, h: CompoundHandle3d) -> Res<usize> {
+        self.0
+            .binary_search_by_key(&h, |b| b.handle)
+            .map_err(|_| BAD)
+    }
+    pub(super) fn retire(&mut self, body: BodyId) {
+        self.0.retain(|b| b.handle.body != body)
+    }
+    // Also handles a direct detach_shape through the ordinary rigid API.
+    pub(super) fn detach(&mut self, body: BodyId, id: ShapeId) {
+        for b in self.0.iter_mut().filter(|b| b.handle.body == body) {
+            if let Some(i) = b.shapes.iter().position(|&s| s == Some(id))
+                && let Some(g) = b.ids.generation_of(i as u32)
+            {
+                b.ids.free(i as u32, g);
+                b.shapes[i] = None;
+                break;
+            }
+        }
+    }
+}
+impl From<CompoundChild3d> for ShapeDesc3d {
+    fn from(child: CompoundChild3d) -> Self {
+        let mut d = Self::new(child.shape);
+        d.density = child.density;
+        d.local_transform = child.local_transform;
+        d.friction = child.friction;
+        d.restitution = child.restitution;
+        d.filter = child.filter;
+        d
+    }
+}
+impl<P: WorldPos3> World3dCore<P> {
+    /// Atomically attach each live child, preserving local IDs and unused generations.
+    /// Subsequent descriptor edits are independent of this binding.
+    pub fn attach_mutable_compound(
+        &mut self,
+        body: BodyId,
+        desc: &MutableCompoundShape3d,
+    ) -> Res<CompoundHandle3d> {
+        self.s.editable(body)?;
+        let bindings = &self.s.ids.compounds.0;
+        let i = bindings.partition_point(|b| b.handle.body <= body);
+        let ordinal = if i > 0 && bindings[i - 1].handle.body == body {
+            bindings[i - 1]
+                .handle
+                .ordinal
+                .checked_add(1)
+                .ok_or(PhysicsError::CapacityExceeded)?
+        } else {
+            0
+        };
+        let handle = CompoundHandle3d { body, ordinal };
+        let ids = desc.child_ids();
+        let mut shapes = alloc::vec![None;ids.high_water_mark()];
+        self.transaction(|w| {
+            for (id, c) in desc.children() {
+                shapes[id.index as usize] = Some(w.attach_shape(body, c.clone().into())?);
+            }
+            Arc::make_mut(&mut w.s.ids).compounds.0.insert(
+                i,
+                Binding {
+                    handle,
+                    ids,
+                    shapes,
+                },
+            );
+            Ok(())
+        })?;
+        Ok(handle)
+    }
+    /// Resolve a live child to its ordinary per-instance contact and query handle.
+    pub fn compound_child_shape_id(
+        &self,
+        h: CompoundHandle3d,
+        child: CompoundChildId,
+    ) -> Res<ShapeId> {
+        let bindings = &self.s.ids.compounds;
+        let b = &bindings.0[bindings.index(h)?];
+        if !b.ids.is_valid(child.index, child.generation) {
+            return Err(BAD);
+        }
+        let id = b.shapes[child.index as usize].ok_or(BAD)?;
+        self.s.shape(id)?;
+        Ok(id)
+    }
+    /// Add one physical or sensor instance with its own material and filter.
+    pub fn add_compound_child(
+        &mut self,
+        h: CompoundHandle3d,
+        child: impl Into<ShapeDesc3d>,
+    ) -> Res<CompoundChildId> {
+        let i = self.s.ids.compounds.index(h)?;
+        let d = child.into();
+        check(!matches!(d.shape, Shape3d::HalfSpace(_)))?;
+        let mut result = None;
+        self.transaction(|w| {
+            let id = w.attach_shape(h.body, d)?;
+            let b = &mut Arc::make_mut(&mut w.s.ids).compounds.0[i];
+            let (index, generation) = b.ids.try_alloc()?;
+            if index as usize == b.shapes.len() {
+                b.shapes.push(None)
+            }
+            b.shapes[index as usize] = Some(id);
+            result = Some(CompoundChildId { index, generation });
+            Ok(())
+        })?;
+        result.ok_or(BAD)
+    }
+    /// Retire only the selected child, recomputing mass and waking its neighbors.
+    pub fn remove_compound_child(&mut self, h: CompoundHandle3d, child: CompoundChildId) -> Res {
+        let id = self.compound_child_shape_id(h, child)?;
+        self.transaction(|w| w.detach_shape(id))
+    }
+    /// Move a child without changing either handle.
+    pub fn update_compound_child_transform(
+        &mut self,
+        h: CompoundHandle3d,
+        child: CompoundChildId,
+        tf: Transform3,
+    ) -> Res {
+        let id = self.compound_child_shape_id(h, child)?;
+        self.transaction(|w| w.set_shape_local_transform(id, tf))
+    }
+}

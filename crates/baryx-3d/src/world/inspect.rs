@@ -123,7 +123,7 @@ impl<P: WorldPos3> World3dCore<P> {
             self.visit_shapes(|_, id, d| {
                 let Ok(s) = self.s.slot(id) else { return };
                 let tf = pose(self.s.sim(s), origin, d);
-                if flags.aabbs {
+                if flags.aabbs && !matches!(d.shape, Shape3d::HalfSpace(_)) {
                     bounds(d.shape.compute_aabb(tf), BOUNDS, sink);
                 }
                 if if d.is_sensor {
@@ -212,6 +212,65 @@ fn ring(c: Vec3, x: Vec3, y: Vec3, line: &mut impl FnMut(Vec3, Vec3)) {
 fn wire(shape: &Shape3d, tf: Transform3, color: u32, sink: &mut dyn DebugDraw3d) {
     let mut line = |a, b| sink.line(tf.transform_point(a), tf.transform_point(b), color);
     match shape.baked() {
+        Shape3d::HalfSpace(h) => {
+            let p = h.normal * h.offset;
+            let x = h
+                .normal
+                .cross(if abs_f32(h.normal.x) < 0.9 {
+                    Vec3::X
+                } else {
+                    Vec3::Z
+                })
+                .normalize_or_zero();
+            ring(p, x, h.normal.cross(x), &mut line);
+            line(p, p + h.normal);
+        }
+        Shape3d::TaperedCapsule(c) => {
+            let v = c.b - c.a;
+            let length = v.length();
+            let dr = c.radius_b - c.radius_a;
+            if length <= abs_f32(dr) {
+                let (center, radius) = if dr > 0. {
+                    (c.b, c.radius_b)
+                } else {
+                    (c.a, c.radius_a)
+                };
+                return wire(
+                    &Shape3d::Sphere(Sphere3d { center, radius }),
+                    tf,
+                    color,
+                    sink,
+                );
+            }
+            let axis = v.normalize_or_zero();
+            let x = axis
+                .cross(if abs_f32(axis.x) < 0.9 {
+                    Vec3::X
+                } else {
+                    Vec3::Z
+                })
+                .normalize_or_zero();
+            let y = axis.cross(x);
+            let k = dr / length;
+            let s = sqrt_f32(1. - k * k);
+            for (p, r, pole) in [(c.a, c.radius_a, -axis), (c.b, c.radius_b, axis)] {
+                ring(p - axis * (r * k), x * (s * r), y * (s * r), &mut line);
+                for dir in [x, y, -x, -y] {
+                    let n = dir * s - axis * k;
+                    let mut last = p + n * r;
+                    for i in 1..=12 {
+                        let t = i as f32 / 12.;
+                        let next = p + (n * (1. - t) + pole * t).normalize_or_zero() * r;
+                        line(last, next);
+                        last = next;
+                    }
+                }
+            }
+            for dir in [x, y, -x, -y] {
+                let n = dir * s - axis * k;
+                line(c.a + n * c.radius_a, c.b + n * c.radius_b)
+            }
+        }
         Shape3d::Box(b) => box_edges(Aabb3::new(-b.half_extents, b.half_extents), line),
         Shape3d::Sphere(s) => {
             for (x, y) in [(Vec3::X, Vec3::Y), (Vec3::Y, Vec3::Z), (Vec3::Z, Vec3::X)] {

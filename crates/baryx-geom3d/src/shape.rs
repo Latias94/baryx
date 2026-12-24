@@ -256,6 +256,10 @@ pub trait CustomConvexShape3d: Send + Sync {
 /// Built-in 3D geometry. Cooked geometry is immutable and shared.
 #[derive(Clone, Debug)]
 pub enum Shape3d {
+    /// Unbounded static solid. Finite bounds are empty by convention.
+    HalfSpace(crate::HalfSpace3d),
+    /// Convex hull of two balls of potentially different radii.
+    TaperedCapsule(crate::TaperedCapsule3d),
     /// Ball.
     Sphere(Sphere3d),
     /// Oriented box.
@@ -295,6 +299,8 @@ impl Shape3d {
     /// Revalidates mutable descriptors. Cooked shapes are valid by construction.
     pub fn validate(&self) -> Result<(), PhysicsError> {
         match self {
+            Self::HalfSpace(s) => s.validate(),
+            Self::TaperedCapsule(s) => s.validate(),
             Self::Sphere(s) => s.validate(),
             Self::Box(s) => s.validate(),
             Self::Cylinder(s) => s.validate(),
@@ -314,7 +320,8 @@ impl Shape3d {
             Self::TriMesh(_) | Self::HeightField(_) | Self::Voxels(_)
         )
     }
-    /// Conservative world bounds including the collision margin. Invalid input yields empty bounds.
+    /// Conservative finite bounds including the collision margin. Invalid input and
+    /// infinite half-spaces yield empty bounds. Test planes separately from the BVH.
     pub fn compute_aabb(&self, tf: Transform3) -> Aabb3 {
         if self.validate().is_err() || !valid_tf(tf) {
             return Aabb3::EMPTY;
@@ -327,6 +334,9 @@ impl Shape3d {
         };
         let q = tf.q;
         let mut bounds = match self {
+            Self::HalfSpace(_) => return Aabb3::EMPTY,
+            Self::TaperedCapsule(c) => around(q.rotate(c.a), Vec3::splat(c.radius_a))
+                .union(around(q.rotate(c.b), Vec3::splat(c.radius_b))),
             Self::Sphere(s) => around(q.rotate(s.center), Vec3::splat(s.radius)),
             Self::Box(b) => around(Vec3::ZERO, ext(b.half_extents)),
             Self::Capsule(c) => {
@@ -387,7 +397,7 @@ impl Shape3d {
     /// Checked solid mass and inverse tensor. Rejects unrepresentable results.
     pub fn try_mass_properties(&self, density: f32) -> Result<MassProperties3d, PhysicsError> {
         self.validate()?;
-        if density <= 0. || self.is_concave() {
+        if density <= 0. || self.is_concave() || matches!(self.baked(), Self::HalfSpace(_)) {
             return Err(PhysicsError::InvalidParameter);
         }
         let m = self.compute_mass_properties(density);
@@ -403,6 +413,8 @@ impl Shape3d {
             return MassProperties3d::default();
         }
         match self {
+            Self::HalfSpace(_) => MassProperties3d::default(),
+            Self::TaperedCapsule(c) => c.mass(density),
             Self::Sphere(s) => {
                 let r = s.radius;
                 let m = density * (4.0 / 3.0) * PI * r * r * r;

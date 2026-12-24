@@ -1715,6 +1715,22 @@ pub fn collide_shapes_3d(
     {
         return Manifold3d::default();
     }
+    if let Shape3d::TaperedCapsule(c) = a
+        && let Some(s) = c.simple()
+    {
+        return collide_shapes_3d(&s, ta, b, tb, limit, mode);
+    }
+    if let Shape3d::TaperedCapsule(c) = b
+        && let Some(s) = c.simple()
+    {
+        return collide_shapes_3d(a, ta, &s, tb, limit, mode);
+    }
+    if let Shape3d::HalfSpace(h) = b {
+        return plane_patch(a, ta, *h, tb, limit, mode);
+    }
+    if let Shape3d::HalfSpace(h) = a {
+        return plane_patch(b, tb, *h, ta, limit, mode).flip();
+    }
     if b.is_concave() {
         let mut result = Manifold3d::default();
         visit_clustered(a, ta, b, tb, limit, mode, None, |m| {
@@ -1808,6 +1824,82 @@ pub fn collide_shape_trimesh_3d(
         None,
         |m| out.push(m),
     )
+}
+// Use the finite shape as origin even when the plane was supplied first.
+fn plane_patch(
+    a: &Shape3d,
+    ta: Transform3,
+    h: crate::HalfSpace3d,
+    tb: Transform3,
+    limit: f32,
+    mode: SimdMode,
+) -> Manifold3d {
+    let Some(core) = convex(a, mode) else {
+        return Manifold3d::default();
+    };
+    let origin = ta.p;
+    let (ta, tb) = crate::relative_pair(ta, tb);
+    let n = unit_or(tb.q.rotate(h.normal), Vec3::Y);
+    let d = ta.q.inv_rotate(-n);
+    let mut m = Manifold3d::with_normal(-n);
+    let deepest = core.support(d) + d * core.radius();
+    let mut add = |i: usize, v: Vec3| {
+        let x = ta.q.rotate(v);
+        let gap = n.dot(x - tb.p) - h.offset;
+        if (deepest - v).dot(d) <= limit + 1e-5 {
+            m.add(
+                ta,
+                tb,
+                x,
+                x - n * gap,
+                FeatureId3d::new(11, (i >> 8) as u8, i as u8, false),
+                limit,
+            );
+        }
+    };
+    match a {
+        Shape3d::Box(b) => {
+            for i in 0..8 {
+                add(i, box_vertex(b.half_extents, i))
+            }
+        }
+        Shape3d::ConvexHull(h) => {
+            for (i, &v) in h.vertices().iter().enumerate() {
+                add(i, v + d * h.radius())
+            }
+        }
+        Shape3d::Capsule(c) => {
+            add(0, c.a + d * c.radius);
+            add(1, c.b + d * c.radius)
+        }
+        Shape3d::TaperedCapsule(c) => {
+            add(0, c.a + d * c.radius_a);
+            add(1, c.b + d * c.radius_b)
+        }
+        Shape3d::Cylinder(c) => {
+            let r = Vec3::new(d.x, 0., d.z);
+            let cap = Vec3::Y * c.half_height;
+            if r.length_squared() < 1e-10 {
+                let end = if d.y > 0. { cap } else { -cap };
+                for (i, v) in [Vec3::X, -Vec3::X, Vec3::Z, -Vec3::Z]
+                    .into_iter()
+                    .enumerate()
+                {
+                    add(i, end + v * c.radius)
+                }
+            } else {
+                let v = r.normalize_or_zero() * c.radius;
+                add(0, v - cap);
+                add(1, v + cap)
+            }
+        }
+        _ => add(0, deepest),
+    }
+    if m.point_count == 0 {
+        Manifold3d::default()
+    } else {
+        m.translated(origin)
+    }
 }
 fn octant(n: Vec3) -> u8 {
     u8::from(n.x < 0.0) | u8::from(n.y < 0.0) << 1 | u8::from(n.z < 0.0) << 2

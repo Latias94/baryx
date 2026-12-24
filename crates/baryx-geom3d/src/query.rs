@@ -32,6 +32,8 @@ pub fn point_in_shape_3d(shape: &Shape3d, tf: Transform3, point: Vec3) -> bool {
     }
     let p = local(tf, point);
     match shape {
+        Shape3d::HalfSpace(h) => h.normal.dot(p) <= h.offset,
+        Shape3d::TaperedCapsule(c) => c.project(p).2,
         Shape3d::Sphere(s) => (p - s.center).length_squared() <= s.radius * s.radius,
         Shape3d::Box(b) => {
             let d = p.abs() - b.half_extents;
@@ -130,6 +132,8 @@ pub fn raycast_shape_3d(
         (0.0, -tf.q.inv_rotate(dir))
     } else {
         match shape {
+            Shape3d::HalfSpace(h) => slabs(o, d, [(h.normal, h.offset)])?,
+            Shape3d::TaperedCapsule(c) => taper(o, d, *c)?,
             Shape3d::Sphere(s) => sphere(o.sub(wide(s.center)), d, s.radius)?,
             Shape3d::Box(b) => {
                 let h = b.half_extents;
@@ -254,6 +258,52 @@ fn sphere(o: DVec3, d: DVec3, r: f32) -> Hit {
     }
     let dt = sqrt(chord2 / speed2);
     (t >= dt).then(|| (t - dt, perp.sub(d.scale(dt)).unit()))
+}
+fn taper(o: DVec3, d: DVec3, c: crate::TaperedCapsule3d) -> Hit {
+    if c.radius_a == c.radius_b {
+        return capsule(o, d, c.a, c.b, c.radius_a);
+    }
+    let mut best = sphere(o - wide(c.a), d, c.radius_a);
+    keep(&mut best, sphere(o - wide(c.b), d, c.radius_b));
+    let axis = wide(c.b) - wide(c.a);
+    let l = axis.length();
+    let (ra, rb) = (c.radius_a as f64, c.radius_b as f64);
+    if l <= (rb - ra).abs() {
+        return best;
+    }
+    let u = axis / l;
+    let k = (rb - ra) / l;
+    let s2 = (1. - k) * (1. + k);
+    let v = o - wide(c.a);
+    let y = v.dot(u);
+    let dy = d.dot(u);
+    let x = v - u * y;
+    let dx = d - u * dy;
+    // Intersect s² |x|² = (ra+k*y)², clipping to the tangent rings.
+    let r = ra + k * y;
+    let dr = k * dy;
+    let a = s2 * dx.norm2() - dr * dr;
+    let b = s2 * x.dot(dx) - r * dr;
+    let z = s2 * x.norm2() - r * r;
+    let disc = b * b - a * z;
+    if disc >= 0. {
+        let q = if b < 0. {
+            -b + sqrt(disc)
+        } else {
+            -b - sqrt(disc)
+        };
+        // A generator-parallel ray leaves a linear equation. A double
+        // root at the origin is already covered by the containment test.
+        let roots = [(a != 0.).then(|| q / a), (q != 0.).then(|| z / q)];
+        for t in roots.into_iter().flatten() {
+            let h = y + t * dy;
+            if t.is_finite() && h >= -k * ra && h <= l - k * rb {
+                let n = (x + dx * t) * s2 - u * (k * (ra + k * h));
+                keep(&mut best, Some((t, n.unit())))
+            }
+        }
+    }
+    best
 }
 fn barrel(o: DVec3, d: DVec3, axis: DVec3, lo: f64, hi: f64, r: f32) -> Hit {
     // An unnormalized axis keeps the capsule end tests in squared-length units.

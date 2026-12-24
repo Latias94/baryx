@@ -96,24 +96,33 @@ impl ConvexSupport3d for &dyn CustomConvexShape3d {
 // Bind the caller's backend once, including all EPA and mesh support calls.
 pub(crate) enum ShapeSupport<'a> {
     Primitive(&'a dyn ConvexSupport3d),
+    // Strip the common ball before iteration. Equal radii reduce to the
+    // ordinary segment core, retaining an analytic gap near tangency.
+    Taper(&'a crate::TaperedCapsule3d, f32),
     Hull(&'a ConvexHull3d, SimdMode),
 }
 impl ConvexSupport3d for ShapeSupport<'_> {
     fn support(&self, d: Vec3) -> Vec3 {
         match self {
             Self::Primitive(p) => p.support(d),
+            Self::Taper(c, r) => c.support_core(d, *r),
             Self::Hull(h, mode) => h.support_vertex_simd(d, *mode).1,
         }
     }
     fn radius(&self) -> f32 {
         match self {
             Self::Primitive(p) => p.radius(),
+            Self::Taper(_, r) => *r,
             Self::Hull(h, _) => h.radius(),
         }
     }
 }
 pub(crate) fn convex(s: &Shape3d, mode: SimdMode) -> Option<ShapeSupport<'_>> {
     Some(ShapeSupport::Primitive(match s {
+        Shape3d::HalfSpace(_) => return None,
+        Shape3d::TaperedCapsule(x) => {
+            return Some(ShapeSupport::Taper(x, min_f32(x.radius_a, x.radius_b)));
+        }
         Shape3d::Sphere(x) => x,
         Shape3d::Capsule(x) => x,
         Shape3d::Box(x) => x,

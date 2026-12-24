@@ -457,7 +457,10 @@ impl NarrowBlock {
             // Recomputing both world AABBs first duplicates the candidate test.
             let (left, right) = (da.shape.baked(), dc.shape.baked());
             let boxes = matches!((left, right), (Shape3d::Box(_), Shape3d::Box(_)));
-            if !boxes {
+            if !boxes
+                && !matches!(left, Shape3d::HalfSpace(_))
+                && !matches!(right, Shape3d::HalfSpace(_))
+            {
                 // Work in the same rebased coordinates as geometry (including f64 worlds).
                 let aabb = left.compute_aabb(ta);
                 let pad = Vec3::splat(limit);
@@ -750,6 +753,10 @@ impl<P: WorldPos3> World3dCore<P> {
     }
     pub(super) fn plan_static_shape(&mut self, b: BodySim3d<P>, shape: &ShapeDesc3d) -> Res {
         self.broad.static_wakes.clear();
+        if matches!(shape.shape, Shape3d::HalfSpace(_)) {
+            self.collect_plane_wakes(b, shape);
+            return self.plan_wakes();
+        }
         self.collect_overlaps(
             proxy_bounds(&b, shape, self.s.config.speculative_distance),
             shape.filter,
@@ -766,6 +773,10 @@ impl<P: WorldPos3> World3dCore<P> {
         while let Some(id) = cursor {
             let sh = self.s.shape(id)?;
             cursor = sh.next;
+            if matches!(sh.data().shape, Shape3d::HalfSpace(_)) {
+                self.collect_plane_wakes(b, &sh.data().clone());
+                continue;
+            }
             self.collect_overlaps(
                 proxy_bounds(&b, sh.data(), self.s.config.speculative_distance),
                 sh.data().filter,
@@ -926,7 +937,11 @@ impl<P: WorldPos3> World3dCore<P> {
             // A compound static body may support many unrelated islands. Merge
             // the old footprint with any proposed footprint before waking.
             let old = self.s.shape(shape)?;
-            self.collect_overlaps(self.s.bounds(old), old.data().filter);
+            if matches!(old.data().shape, Shape3d::HalfSpace(_)) {
+                self.collect_plane_wakes(*self.s.sim(slot), &old.data().clone())
+            } else {
+                self.collect_overlaps(self.s.bounds(old), old.data().filter);
+            }
             // A cached sensor witness can outlive geometric overlap at freeze.
             if let Some(list) = self.broad.supports.get(id.index as usize) {
                 for &other in list {
@@ -1111,6 +1126,13 @@ impl<P: WorldPos3> World3dCore<P> {
                 .as_ref()
                 .ok_or(BAD)?;
             for body in &slab.bodies {
+                if !s.ids.planes.is_empty() {
+                    s.plane_pairs(
+                        body,
+                        &mut b.wake_pairs,
+                        limit.saturating_sub(b.candidates.len()),
+                    )?;
+                }
                 let mut cursor = body.head;
                 while let Some(id) = cursor {
                     let sh = s.shape(id)?;
@@ -1218,6 +1240,12 @@ impl<P: WorldPos3> World3dCore<P> {
                 }
             }
 
+            if !self.s.ids.planes.is_empty() {
+                for body in &self.s.sets.awake_set.sims {
+                    self.s.plane_pairs(body, &mut b.candidates, limit)?;
+                }
+                b.candidates.sort_unstable();
+            }
             b.wake.clear();
             b.next.clear();
             b.suppressed.clear();

@@ -57,7 +57,7 @@ pub struct SubmergedVolume3d {
 /// as do non-unit normals and malformed rotations.
 ///
 /// Boxes and hulls use signed tetrahedra after half-space clipping. Spheres
-/// use the analytic spherical cap. Cylinders and capsules split at slice
+/// use the analytic spherical cap. Cylinders, capsules and tapered capsules split at slice
 /// tangencies and integrate exact disk segments with bounded, deterministic
 /// 16-point Gauss-Legendre refinement. No tessellation is involved.
 pub fn submerged_volume_3d(
@@ -102,6 +102,12 @@ pub fn submerged_volume_3d(
             poly.finish()
         }
         Shape3d::Sphere(s) => sphere(wide(s.center), s.radius as f64, n, d),
+        Shape3d::TaperedCapsule(c) => {
+            if let Some(simple) = c.simple() {
+                return submerged_volume_3d(&simple, tf, plane_point, plane_normal);
+            }
+            tapered(*c, n, d)
+        }
         Shape3d::Cylinder(c) => revolution(
             DVec3::ZERO,
             DVec3::Y,
@@ -399,18 +405,36 @@ struct Slices {
 }
 impl Slices {
     fn integrate(&self, lo: f64, hi: f64, d: f64, spherical: bool) -> DVec3 {
+        self.profile(lo, hi, d, spherical, 0.)
+    }
+    fn profile(&self, lo: f64, hi: f64, d: f64, spherical: bool, slope: f64) -> DVec3 {
         let Self { c, s, r } = *self;
         let (a, b) = if spherical {
             let span = s * sqrt_f64(clamp_f64((r - d) * (r + d), 0., r * r));
             (c * d - span, c * d + span)
-        } else if c > 0. {
-            ((d - s * r) / c, (d + s * r) / c)
         } else {
-            (lo, hi)
+            // The cut meets each straight generator at most once.
+            let root = |sign: f64| {
+                let speed = c + sign * s * slope;
+                if speed == 0. {
+                    lo
+                } else {
+                    (d - sign * s * r) / speed
+                }
+            };
+            let (a, b) = (root(1.), root(-1.));
+            if a < b { (a, b) } else { (b, a) }
         };
         let a = clamp_f64(a, lo, hi);
         let b = clamp_f64(b, lo, hi);
-        let radius2 = |y| if spherical { (r - y) * (r + y) } else { r * r };
+        let radius2 = |y| {
+            if spherical {
+                (r - y) * (r + y)
+            } else {
+                let x = r + slope * y;
+                x * x
+            }
+        };
         let mut sum = DVec3::ZERO;
         for (l, h) in [(lo, a), (a, b), (b, hi)] {
             if h <= l {
@@ -437,6 +461,50 @@ impl Slices {
     }
 }
 
+// Split at both cap tangencies before clipping the exact disk profiles.
+fn tapered(t: crate::TaperedCapsule3d, n: DVec3, d: f64) -> (f64, f64, DVec3) {
+    let a = wide(t.a);
+    let ab = wide(t.b) - a;
+    let l = ab.length();
+    let u = ab / l;
+    let d = d - n.dot(a);
+    let c = n.dot(u);
+    let transverse = u.cross(n).cross(u);
+    let s = transverse.length();
+    let (ra, rb) = (t.radius_a as f64, t.radius_b as f64);
+    let [total, m1, _, _] = t.moments();
+    let center = a + u * (m1 / total);
+    if d <= -ra && d - c * l <= -rb {
+        return (total, 0., center);
+    }
+    if d >= ra && d - c * l >= rb {
+        return (total, total, center);
+    }
+    let k = (rb - ra) / l;
+    let cos = sqrt_f64((1. - k) * (1. + k));
+    let mut sum = Slices { c, s, r: ra }.integrate(-ra, -ra * k, d, true);
+    for (base, mut v) in [
+        (
+            -ra * k,
+            Slices { c, s, r: ra * cos }.profile(0., l * cos * cos, d + c * ra * k, false, k / cos),
+        ),
+        (
+            l,
+            Slices { c, s, r: rb }.integrate(-rb * k, rb, d - c * l, true),
+        ),
+    ] {
+        v.y += base * v.x;
+        sum += v;
+    }
+    if sum.x <= 0. {
+        return (total, 0., center);
+    }
+    (
+        total,
+        sum.x,
+        a + (u * sum.y + transverse.normalize_or_zero() * sum.z) / sum.x,
+    )
+}
 fn revolution(
     center: DVec3,
     mut axis: DVec3,

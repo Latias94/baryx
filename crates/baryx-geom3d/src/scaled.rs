@@ -49,6 +49,14 @@ impl ScaledShape3d {
             |p: Vec3| Vec3::new(p.x * scale.x, p.y * scale.y, p.z * scale.z).flush_subnormal();
         let shape =
             match shape {
+                Shape3d::TaperedCapsule(c) if uniform(scale) => {
+                    Shape3d::TaperedCapsule(crate::TaperedCapsule3d::try_new(
+                        mul(c.a),
+                        mul(c.b),
+                        c.radius_a * s.x,
+                        c.radius_b * s.x,
+                    )?)
+                }
                 Shape3d::Sphere(c) if uniform(scale) => {
                     Shape3d::Sphere(Sphere3d::try_new_at(mul(c.center), c.radius * s.x)?)
                 }
