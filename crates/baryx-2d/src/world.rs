@@ -31,8 +31,8 @@ use baryx_core::disjoint::{
     is_dynamic_state,
 };
 use baryx_core::events::{
-    AllowAllContactFilter, ContactEvent, ContactEventKind, PureParallelContactFilter,
-    QuarantineEvent, SensorEvent, StepEvents,
+    AllowAllContactFilter, ContactEvent, ContactEventKind, PendingEndEvents,
+    PureParallelContactFilter, QuarantineEvent, SensorEvent, StepEvents,
 };
 use baryx_core::graph::ConstraintGraph;
 use baryx_core::island::IslandTracker;
@@ -139,7 +139,7 @@ pub struct World2dSnapshot {
     contacts: Vec<ContactRecord2d>,
     passages: Vec<Passage>,
     latches: Vec<hooks::ContactLatch>,
-    pending_lifecycle_events: StepEvents,
+    pending_lifecycle_events: PendingEndEvents,
     islands: IslandTracker,
 }
 
@@ -180,7 +180,7 @@ pub struct World2d {
     contacts: Vec<ContactRecord2d>,
     passages: Vec<Passage>,
     latches: Vec<hooks::ContactLatch>,
-    pending_lifecycle_events: StepEvents,
+    pending_lifecycle_events: PendingEndEvents,
     // Rebuilt before every solve. No color caches are snapshot state.
     graph: ConstraintGraph,
     trial: trial::StepTrial,
@@ -268,7 +268,7 @@ impl World2d {
             passages: Vec::new(),
             latches: Vec::new(),
             disabled_pairs: Vec::new(),
-            pending_lifecycle_events: StepEvents::default(),
+            pending_lifecycle_events: PendingEndEvents::default(),
             graph: ConstraintGraph::new(),
             trial: Default::default(),
             undo: Default::default(),
@@ -579,7 +579,7 @@ impl World2d {
             let c = &self.contacts[idx];
             if c.body_a == body_id || c.body_b == body_id {
                 if c.touching {
-                    emit_transition(&mut self.pending_lifecycle_events, c, false);
+                    emit_pending_end(&mut self.pending_lifecycle_events, c);
                 }
                 let partner = if c.body_a == body_id {
                     c.body_b
@@ -1059,7 +1059,7 @@ impl World2d {
         if !self.targets.is_empty() {
             self.drive_targets(dt)?;
         }
-        copy_events(&self.pending_lifecycle_events, &mut self.events);
+        self.events.clear_preserving_capacity();
 
         self.moved_bodies.clear();
         self.last_log.clear();
@@ -1294,10 +1294,8 @@ impl World2d {
         dst.changed_statics.clone_from(&self.changed_statics);
         dst.contacts.clear();
         dst.contacts.extend_from_slice(&self.contacts);
-        copy_events(
-            &self.pending_lifecycle_events,
-            &mut dst.pending_lifecycle_events,
-        );
+        dst.pending_lifecycle_events
+            .copy_from(&self.pending_lifecycle_events);
 
         self.islands.copy_into(&mut dst.islands);
     }
@@ -1344,10 +1342,8 @@ impl World2d {
         self.contacts.clear();
         self.joints_dirty = true;
         self.contacts.extend_from_slice(&snapshot.contacts);
-        copy_events(
-            &snapshot.pending_lifecycle_events,
-            &mut self.pending_lifecycle_events,
-        );
+        self.pending_lifecycle_events
+            .copy_from(&snapshot.pending_lifecycle_events);
         self.graph.clear_preserving_capacity();
         snapshot.islands.copy_into(&mut self.islands);
 
@@ -2464,7 +2460,8 @@ impl World2d {
                 emit_transition(&mut self.events, dropped, false);
             }
         }
-        self.events.sort_canonical();
+        self.events
+            .finalize_with_pending(&mut self.pending_lifecycle_events);
     }
 
     fn record_stage_digest(&mut self, step_num: u64, stage: DeterminismStage) {
@@ -2567,11 +2564,17 @@ fn commit_motion(
     true
 }
 
-fn copy_events(src: &StepEvents, dst: &mut StepEvents) {
-    dst.clear_preserving_capacity();
-    dst.contacts.extend_from_slice(&src.contacts);
-    dst.sensors.extend_from_slice(&src.sensors);
-    dst.quarantined.extend_from_slice(&src.quarantined);
+fn emit_pending_end(pending: &mut PendingEndEvents, c: &ContactRecord2d) {
+    if c.is_sensor {
+        let (sens_s, vis_s, sens_b, vis_b) = if c.sensor_is_b {
+            (c.shape_b, c.shape_a, c.body_b, c.body_a)
+        } else {
+            (c.shape_a, c.shape_b, c.body_a, c.body_b)
+        };
+        pending.push_sensor_exit(sens_s, vis_s, sens_b, vis_b);
+    } else {
+        pending.push_contact_end(c.shape_a, c.shape_b, c.body_a, c.body_b);
+    }
 }
 
 fn emit_transition(events: &mut StepEvents, c: &ContactRecord2d, entered: bool) {

@@ -1,5 +1,5 @@
 //! Differential gates for the committed nearest-hit traversal.
-#![forbid(unsafe_code)]
+
 #[cfg(feature = "f64-world")]
 use baryx_3d::foundation::bvh::Bvh4Leaf3d;
 use baryx_3d::*;

@@ -4,6 +4,7 @@ use crate::*;
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use baryx_core::{
     disjoint::*,
+    events::PendingEndEvents,
     graph::{ColorStage, ConstraintGraph, SolverOwner},
     island::PersistentIslandGraph,
     pair_table::{PairKey, PersistentPairTable},
@@ -121,7 +122,7 @@ struct State<P> {
     watermark: Option<(u64, u64, u64)>,
     links: Vec<Link>,
     contacts: Contacts,
-    pending: StepEvents,
+    pending: PendingEndEvents,
 }
 impl<P: WorldPos3> State<P> {
     fn editable(&self, id: BodyId) -> Res<BodySlot> {
@@ -1434,9 +1435,7 @@ impl<P: WorldPos3> World3dCore<P> {
             self.broad.hook_cache.commit(&mut self.s.passage);
         }
         self.refresh_passage()?;
-        self.events.contacts.append(&mut self.s.pending.contacts);
-        self.events.sensors.append(&mut self.s.pending.sensors);
-        self.events.sort_canonical();
+        self.events.finalize_with_pending(&mut self.s.pending);
         self.epoch = self.epoch.wrapping_add(1);
         self.s.tick = self.s.tick.wrapping_add(1);
         if self.s.config.enable_determinism_log {

@@ -47,6 +47,23 @@ impl Pair {
             _ => None,
         }
     }
+    pub(super) fn push_pending_end(&self, p: &mut PendingEndEvents) {
+        if let Some(i) = self.sensor {
+            p.push_sensor_exit(
+                self.shapes[i],
+                self.shapes[1 - i],
+                self.bodies[i],
+                self.bodies[1 - i],
+            );
+        } else {
+            p.push_contact_end(
+                self.shapes[0],
+                self.shapes[1],
+                self.bodies[0],
+                self.bodies[1],
+            );
+        }
+    }
     pub(super) fn event(&self, e: &mut StepEvents, kind: ContactEventKind) {
         if let Some(i) = self.sensor {
             e.sensors.push(SensorEvent {
@@ -777,7 +794,7 @@ impl<P: WorldPos3> World3dCore<P> {
         s.contacts.pairs.retain(|p| {
             if p.bodies.contains(&id) && shape.is_none_or(|v| p.shapes.contains(&v)) {
                 if p.touching {
-                    p.event(&mut s.pending, ContactEventKind::End);
+                    p.push_pending_end(&mut s.pending);
                 }
                 for b in p.bodies {
                     if let Some(i) = islands.island_of(b.index) {
@@ -789,6 +806,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 true
             }
         });
+        s.pending.sort_canonical();
         Ok(())
     }
     fn ingest(&mut self) -> Res {

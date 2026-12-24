@@ -81,7 +81,7 @@ impl World2d {
                 return true;
             }
             if c.touching {
-                emit_transition(&mut self.pending_lifecycle_events, c, false)
+                emit_pending_end(&mut self.pending_lifecycle_events, c)
             }
             false
         });

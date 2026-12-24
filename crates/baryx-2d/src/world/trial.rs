@@ -13,7 +13,7 @@ pub(super) struct StepTrial {
     isolated: Vec<BodyId>,
     wake: Vec<BodyId>,
     events: StepEvents,
-    pending: StepEvents,
+    pending: PendingEndEvents,
     moved: Vec<BodyMoveRecord2d>,
     log: DeterminismLog,
 }
@@ -68,7 +68,7 @@ impl World2d {
         t.passages.clone_from(&self.passages);
         t.latches.clone_from(&self.latches);
         self.islands.copy_into(&mut t.islands);
-        copy_events(&self.pending_lifecycle_events, &mut t.pending);
+        t.pending.copy_from(&self.pending_lifecycle_events);
         if self.extensions.has_blocks() {
             self.extensions.capture(&mut t.payloads)
         }
@@ -133,7 +133,7 @@ impl World2d {
             self.passages.clone_from(&t.passages);
             self.latches.clone_from(&t.latches);
             t.islands.copy_into(&mut self.islands);
-            copy_events(&t.pending, &mut self.pending_lifecycle_events);
+            self.pending_lifecycle_events.copy_from(&t.pending);
             if let Some(p) = &mut positions {
                 for &(i, v) in &self.undo.positions {
                     p.positions[i] = v;

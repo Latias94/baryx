@@ -178,15 +178,15 @@ impl World2d {
         }
         // Only contact ends and sensor exits can be queued. Each stream implies its kind.
         let pending = &self.pending_lifecycle_events;
-        h.push_u64(pending.contacts.len() as u64);
-        for e in &pending.contacts {
+        h.push_u64(pending.contacts().len() as u64);
+        for e in pending.contacts() {
             h.push_u64(e.shape_a.raw());
             h.push_u64(e.shape_b.raw());
             h.push_u64(e.body_a.raw());
             h.push_u64(e.body_b.raw());
         }
-        h.push_u64(pending.sensors.len() as u64);
-        for e in &pending.sensors {
+        h.push_u64(pending.sensors().len() as u64);
+        for e in pending.sensors() {
             h.push_u64(e.sensor_shape.raw());
             h.push_u64(e.visitor_shape.raw());
             h.push_u64(e.sensor_body.raw());
@@ -452,22 +452,14 @@ fn pending_ends_affect_only_exact_replay() {
     let shape_b = ShapeId::from_raw(1, 1);
     let body_a = BodyId::from_raw(0, 1);
     let body_b = BodyId::from_raw(1, 1);
-    world.pending_lifecycle_events.contacts.push(ContactEvent {
-        shape_a,
-        shape_b,
-        body_a,
-        body_b,
-        kind: ContactEventKind::End,
-    });
+    world
+        .pending_lifecycle_events
+        .push_contact_end(shape_a, shape_b, body_a, body_b);
     let contact = world.canonical_digest(DigestMode::ExactInternal).unwrap();
     assert_ne!(contact, empty);
-    world.pending_lifecycle_events.sensors.push(SensorEvent {
-        sensor_shape: shape_a,
-        visitor_shape: shape_b,
-        sensor_body: body_a,
-        visitor_body: body_b,
-        entered: false,
-    });
+    world
+        .pending_lifecycle_events
+        .push_sensor_exit(shape_a, shape_b, body_a, body_b);
     assert_ne!(
         world.canonical_digest(DigestMode::ExactInternal).unwrap(),
         contact

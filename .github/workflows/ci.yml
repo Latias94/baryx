@@ -176,6 +176,11 @@ jobs:
       - name: Nextest workspace
         run: cargo nextest run --locked --workspace --profile ci --all-features
 
+      - name: Release determinism and stateful contract gate
+        run: |
+          cargo test --locked --release -p verim --test contracts
+          cargo test --locked --release --all-features --test contracts
+
       - name: Smoke-run workspace examples
         if: matrix.os == 'ubuntu-latest'
         shell: bash

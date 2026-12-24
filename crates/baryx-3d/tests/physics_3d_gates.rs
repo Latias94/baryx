@@ -102,3 +102,5 @@ mod custom_audit;
 mod motion_audit;
 #[path = "physics_3d_gates/open_world.rs"]
 mod open_world;
+#[path = "physics_3d_gates/ray_fast_path.rs"]
+mod ray_fast_path;

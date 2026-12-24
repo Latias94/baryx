@@ -59,8 +59,8 @@ impl<P: WorldPos3> State<P> {
                 * (size_of::<BodySim3d<P>>() + size_of::<BodyState3d>() + 4)
             + self.contacts.bytes()
             + self.links.len() * size_of::<Link>()
-            + self.pending.contacts.len() * size_of::<ContactEvent>()
-            + self.pending.sensors.len() * size_of::<SensorEvent>()
+            + ::core::mem::size_of_val(self.pending.contacts())
+            + ::core::mem::size_of_val(self.pending.sensors())
     }
     fn copy_to(&self, d: &mut Self, pools: &mut Pools<P>) {
         d.pending_moves.clone_from(&self.pending_moves);
@@ -91,8 +91,7 @@ impl<P: WorldPos3> State<P> {
         b.states.clone_from(&a.states);
         self.contacts.copy_into(&mut d.contacts);
         d.links.clone_from(&self.links);
-        d.pending.contacts.clone_from(&self.pending.contacts);
-        d.pending.sensors.clone_from(&self.pending.sensors);
+        d.pending.copy_from(&self.pending);
     }
 }
 impl CowPools {
@@ -177,11 +176,10 @@ impl<P: WorldPos3> World3dCore<P> {
         b.partition(pairs)?;
         b.next.reserve(pairs)?;
         self.s.contacts.reserve(pairs)?;
-        for e in [&mut self.s.pending, &mut self.events] {
-            reserve(&mut e.contacts, pairs)?;
-            reserve(&mut e.sensors, pairs)?;
-            reserve(&mut e.quarantined, bodies)?;
-        }
+        self.s.pending.try_reserve(pairs)?;
+        reserve(&mut self.events.contacts, pairs)?;
+        reserve(&mut self.events.sensors, pairs)?;
+        reserve(&mut self.events.quarantined, bodies)?;
         self.s.sets.try_reserve_sleeping_vacancies(bodies)?;
         reserve(&mut self.pools.roots, 17)?;
         reserve(&mut self.pools.sleep, pages)?;
@@ -604,8 +602,8 @@ impl<P: WorldPos3> World3dCore<P> {
                 constraints(&mut h, &b.contacts, &b.joints)?;
             }
         }
-        h.push_u64(s.pending.contacts.len() as u64);
-        for e in &s.pending.contacts {
+        h.push_u64(s.pending.contacts().len() as u64);
+        for e in s.pending.contacts() {
             for i in [
                 e.shape_a.raw(),
                 e.shape_b.raw(),
@@ -615,8 +613,8 @@ impl<P: WorldPos3> World3dCore<P> {
                 h.push_u64(i);
             }
         }
-        h.push_u64(s.pending.sensors.len() as u64);
-        for e in &s.pending.sensors {
+        h.push_u64(s.pending.sensors().len() as u64);
+        for e in s.pending.sensors() {
             for i in [
                 e.sensor_shape.raw(),
                 e.visitor_shape.raw(),

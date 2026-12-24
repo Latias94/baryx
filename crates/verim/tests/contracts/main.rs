@@ -1,6 +1,8 @@
 //! Numerical and wire-format contracts for the public API.
 
+mod exhaustive_f32;
 mod graphics;
+mod math_hot_path_parity;
 mod quantization;
 mod scalar;
 

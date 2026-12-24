@@ -72,6 +72,116 @@ pub struct QuarantineEvent {
     pub reason: PhysicsError,
 }
 
+/// Inter-step closing lifecycle events (`ContactEventKind::End` and `SensorEvent { entered: false }`).
+///
+/// Private fields guarantee by construction that only closing transitions can be queued. Merging
+/// into [`StepEvents`] happens exclusively through [`StepEvents::finalize_with_pending`], which
+/// cancels same-generation `End + Begin` (`Exit + Enter`) pairs in-place with zero heap allocations.
+#[derive(Clone, Debug, Default)]
+pub struct PendingEndEvents {
+    contacts: Vec<ContactEvent>,
+    sensors: Vec<SensorEvent>,
+}
+
+impl PendingEndEvents {
+    /// Queues a contact-end transition for `(shape_a, shape_b)`.
+    #[inline]
+    pub fn push_contact_end(
+        &mut self,
+        shape_a: ShapeId,
+        shape_b: ShapeId,
+        body_a: BodyId,
+        body_b: BodyId,
+    ) {
+        self.contacts.push(ContactEvent {
+            shape_a,
+            shape_b,
+            body_a,
+            body_b,
+            kind: ContactEventKind::End,
+        });
+    }
+
+    /// Queues a sensor-exit transition for `(sensor_shape, visitor_shape)`.
+    #[inline]
+    pub fn push_sensor_exit(
+        &mut self,
+        sensor_shape: ShapeId,
+        visitor_shape: ShapeId,
+        sensor_body: BodyId,
+        visitor_body: BodyId,
+    ) {
+        self.sensors.push(SensorEvent {
+            sensor_shape,
+            visitor_shape,
+            sensor_body,
+            visitor_body,
+            entered: false,
+        });
+    }
+
+    /// Read-only view of pending contact ends (for deterministic hashing and diagnostics).
+    #[inline]
+    pub fn contacts(&self) -> &[ContactEvent] {
+        &self.contacts
+    }
+
+    /// Read-only view of pending sensor exits (for deterministic hashing and diagnostics).
+    #[inline]
+    pub fn sensors(&self) -> &[SensorEvent] {
+        &self.sensors
+    }
+
+    /// Copies contents from `src` reusing existing allocations.
+    #[inline]
+    pub fn copy_from(&mut self, src: &Self) {
+        self.contacts.clone_from(&src.contacts);
+        self.sensors.clone_from(&src.sensors);
+    }
+
+    /// Clears queued closing events while preserving allocated capacities.
+    #[inline]
+    pub fn clear_preserving_capacity(&mut self) {
+        self.contacts.clear();
+        self.sensors.clear();
+    }
+
+    /// Pre-allocates capacity for up to `pairs` contact ends and sensor exits.
+    #[inline]
+    pub fn try_reserve(&mut self, pairs: usize) -> Result<(), PhysicsError> {
+        self.contacts
+            .try_reserve(pairs.saturating_sub(self.contacts.len()))
+            .map_err(|_| PhysicsError::CapacityExceeded)?;
+        self.sensors
+            .try_reserve(pairs.saturating_sub(self.sensors.len()))
+            .map_err(|_| PhysicsError::CapacityExceeded)
+    }
+
+    /// Sorts and deduplicates queued closing events canonically.
+    pub fn sort_canonical(&mut self) {
+        self.contacts.sort_unstable_by_key(|e| {
+            (
+                e.shape_a.raw(),
+                e.shape_b.raw(),
+                e.body_a.raw(),
+                e.body_b.raw(),
+            )
+        });
+        self.contacts
+            .dedup_by_key(|e| (e.shape_a.raw(), e.shape_b.raw()));
+        self.sensors.sort_unstable_by_key(|e| {
+            (
+                e.sensor_shape.raw(),
+                e.visitor_shape.raw(),
+                e.sensor_body.raw(),
+                e.visitor_body.raw(),
+            )
+        });
+        self.sensors
+            .dedup_by_key(|e| (e.sensor_shape.raw(), e.visitor_shape.raw()));
+    }
+}
+
 /// Reusable post-step deterministic event buffer (zero steady-state heap allocations).
 #[derive(Clone, Debug, Default)]
 pub struct StepEvents {
@@ -90,6 +200,112 @@ impl StepEvents {
         self.contacts.clear();
         self.sensors.clear();
         self.quarantined.clear();
+    }
+
+    /// Merges inter-step [`PendingEndEvents`] into this step's event stream, cancelling
+    /// same-generation `End + Begin` (and sensor `Exit + Enter`) pairs in-place with zero
+    /// allocations, draining `pending`, and sorting all streams canonically.
+    pub fn finalize_with_pending(&mut self, pending: &mut PendingEndEvents) {
+        if pending.contacts.is_empty() && pending.sensors.is_empty() {
+            self.sort_canonical();
+            return;
+        }
+        pending.sort_canonical();
+        self.sort_canonical();
+
+        // Cancel same-generation (pending End, step Begin) pairs in-place; preserve Hit events.
+        if !pending.contacts.is_empty() {
+            let mut p_read = 0usize;
+            let mut p_write = 0usize;
+            let mut c_write = 0usize;
+            let p_len = pending.contacts.len();
+            let c_len = self.contacts.len();
+
+            for c_read in 0..c_len {
+                let ev = self.contacts[c_read];
+                let ev_key = (ev.shape_a.raw(), ev.shape_b.raw());
+                while p_read < p_len {
+                    let pe = pending.contacts[p_read];
+                    let p_key = (pe.shape_a.raw(), pe.shape_b.raw());
+                    if p_key < ev_key {
+                        pending.contacts[p_write] = pe;
+                        p_write += 1;
+                        p_read += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let matched_begin = matches!(ev.kind, ContactEventKind::Begin)
+                    && p_read < p_len
+                    && (
+                        pending.contacts[p_read].shape_a.raw(),
+                        pending.contacts[p_read].shape_b.raw(),
+                    ) == ev_key;
+                if matched_begin {
+                    // Pending End + new Begin for identical shape generations => continuous contact.
+                    p_read += 1;
+                } else {
+                    self.contacts[c_write] = ev;
+                    c_write += 1;
+                }
+            }
+            while p_read < p_len {
+                pending.contacts[p_write] = pending.contacts[p_read];
+                p_write += 1;
+                p_read += 1;
+            }
+            self.contacts.truncate(c_write);
+            self.contacts
+                .extend_from_slice(&pending.contacts[..p_write]);
+            pending.contacts.clear();
+        }
+
+        // Cancel same-generation (pending sensor Exit, step sensor Enter) pairs in-place.
+        if !pending.sensors.is_empty() {
+            let mut p_read = 0usize;
+            let mut p_write = 0usize;
+            let mut s_write = 0usize;
+            let p_len = pending.sensors.len();
+            let s_len = self.sensors.len();
+
+            for s_read in 0..s_len {
+                let ev = self.sensors[s_read];
+                let ev_key = (ev.sensor_shape.raw(), ev.visitor_shape.raw());
+                while p_read < p_len {
+                    let pe = pending.sensors[p_read];
+                    let p_key = (pe.sensor_shape.raw(), pe.visitor_shape.raw());
+                    if p_key < ev_key {
+                        pending.sensors[p_write] = pe;
+                        p_write += 1;
+                        p_read += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let matched_enter = ev.entered
+                    && p_read < p_len
+                    && (
+                        pending.sensors[p_read].sensor_shape.raw(),
+                        pending.sensors[p_read].visitor_shape.raw(),
+                    ) == ev_key;
+                if matched_enter {
+                    p_read += 1;
+                } else {
+                    self.sensors[s_write] = ev;
+                    s_write += 1;
+                }
+            }
+            while p_read < p_len {
+                pending.sensors[p_write] = pending.sensors[p_read];
+                p_write += 1;
+                p_read += 1;
+            }
+            self.sensors.truncate(s_write);
+            self.sensors.extend_from_slice(&pending.sensors[..p_write]);
+            pending.sensors.clear();
+        }
+
+        self.sort_canonical();
     }
 
     /// Sorts every event stream into a total canonical key order independent of worker count.
@@ -160,5 +376,100 @@ impl PureParallelContactFilter for AllowAllContactFilter {
         _user_data_b: u64,
     ) -> bool {
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finalize_with_pending_cancels_same_gen_and_preserves_hits_and_cross_gen() {
+        let s0 = ShapeId::from_raw(0, 1);
+        let s1_g1 = ShapeId::from_raw(1, 1);
+        let s1_g2 = ShapeId::from_raw(1, 2);
+        let s2 = ShapeId::from_raw(2, 1);
+        let b0 = BodyId::from_raw(0, 1);
+        let b1_g1 = BodyId::from_raw(1, 1);
+        let b1_g2 = BodyId::from_raw(1, 2);
+        let b2 = BodyId::from_raw(2, 1);
+
+        let mut pending = PendingEndEvents::default();
+        // Same-generation contact that will re-begin this step (plus duplicate queue).
+        pending.push_contact_end(s0, s2, b0, b2);
+        pending.push_contact_end(s0, s2, b0, b2);
+        // Destroyed old generation that must NOT cancel gen=2 Begin.
+        pending.push_contact_end(s0, s1_g1, b0, b1_g1);
+        // Same-generation sensor exit that will re-enter this step.
+        pending.push_sensor_exit(s0, s2, b0, b2);
+        // Sensor exit that stays exited.
+        pending.push_sensor_exit(s0, s1_g1, b0, b1_g1);
+
+        let mut events = StepEvents::default();
+        events.contacts.push(ContactEvent {
+            shape_a: s0,
+            shape_b: s2,
+            body_a: b0,
+            body_b: b2,
+            kind: ContactEventKind::Begin,
+        });
+        events.contacts.push(ContactEvent {
+            shape_a: s0,
+            shape_b: s2,
+            body_a: b0,
+            body_b: b2,
+            kind: ContactEventKind::Hit {
+                normal_impulse: 3.0,
+                approach_speed: 2.0,
+            },
+        });
+        events.contacts.push(ContactEvent {
+            shape_a: s0,
+            shape_b: s1_g2,
+            body_a: b0,
+            body_b: b1_g2,
+            kind: ContactEventKind::Begin,
+        });
+        events.sensors.push(SensorEvent {
+            sensor_shape: s0,
+            visitor_shape: s2,
+            sensor_body: b0,
+            visitor_body: b2,
+            entered: true,
+        });
+
+        events.finalize_with_pending(&mut pending);
+
+        assert!(pending.contacts().is_empty());
+        assert!(pending.sensors().is_empty());
+
+        // (s0, s2) Begin+End cancelled; Hit preserved; (s0, s1_g1) End & (s0, s1_g2) Begin preserved.
+        assert_eq!(events.contacts.len(), 3);
+        assert!(
+            events
+                .contacts
+                .iter()
+                .any(|e| { e.shape_b == s1_g1 && matches!(e.kind, ContactEventKind::End) })
+        );
+        assert!(
+            events
+                .contacts
+                .iter()
+                .any(|e| { e.shape_b == s1_g2 && matches!(e.kind, ContactEventKind::Begin) })
+        );
+        assert!(
+            events
+                .contacts
+                .iter()
+                .any(|e| { e.shape_b == s2 && matches!(e.kind, ContactEventKind::Hit { .. }) })
+        );
+        assert!(!events.contacts.iter().any(|e| {
+            e.shape_b == s2 && matches!(e.kind, ContactEventKind::Begin | ContactEventKind::End)
+        }));
+
+        // Sensor (s0, s2) Enter+Exit cancelled; (s0, s1_g1) Exit preserved.
+        assert_eq!(events.sensors.len(), 1);
+        assert_eq!(events.sensors[0].visitor_shape, s1_g1);
+        assert!(!events.sensors[0].entered);
     }
 }
