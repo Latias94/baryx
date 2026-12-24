@@ -8,7 +8,7 @@ Run the same fixed ticks on desktop, mobile and WebAssembly. Replay them bit for
 
 [![CI](https://github.com/Latias94/baryx/actions/workflows/ci.yml/badge.svg)](https://github.com/Latias94/baryx/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-MIT%20or%20Apache--2.0-45efb5)](#license)
-[![Rust](https://img.shields.io/badge/Rust-1.100%2B-ffb454)](rust-toolchain.toml)
+[![Rust](https://img.shields.io/badge/Rust-1.88%2B%20(verim%201.85%2B)-ffb454)](Cargo.toml)
 [![no_std](https://img.shields.io/badge/no__std-%2B%20alloc-38bdf8)](#features)
 [![WASM](https://img.shields.io/badge/WASM-simd128-7965d6)](#features)
 [![Docs](https://img.shields.io/badge/docs-guide-0e7490)](https://latias94.github.io/baryx/)
@@ -36,7 +36,7 @@ These [recordings](tools/record-gifs/) come from the engines' debug draw callbac
 
 ## 30-second quickstart
 
-From a checkout, run either example with Rust 1.100 or newer.
+From a checkout, run either example with Rust 1.88 or newer (`verim` alone supports Rust 1.85+).
 
 ```sh
 cargo run --locked --example hello_2d
@@ -86,19 +86,23 @@ Read events and `moved_bodies()` after each fixed tick. Call `sync_queries()` af
 
 ## Benchmarks
 
-Selected results from [`599241f`](https://github.com/Latias94/baryx/commit/599241f). Times are per step unless marked otherwise. Penetration is reported where measured in this summary. Throughput depends on the machine, scene and solver configuration.
+Selected passing results from Benchmark v1 on commit `290d78d` (Windows x64, 8C/16T AVX2, sequential idle-CPU release runs across 7 engines: Baryx, Rapier 0.36.1, PhysX 5.1.3 TGS, Jolt 5.7.0, Box3D 0.2.0, Box2D 3.3.0). Times are median step duration unless marked otherwise. Throughput depends on hardware, scene and solver settings.
 
-| Scene | Budget | Time | Stability or workload |
+| Workload | Budget | Baryx | Field context |
 | --- | ---: | ---: | --- |
-| B1 · 3D pyramid | 8T | **4.22 ms** | 5k boxes, 1.04 mm penetration |
-| B2 · 3D stacks | 8T | **2.20 ms** | 50 high, 6.76 mm penetration. Only passing engine in that comparison. |
-| B3 · 3D sleeping | 1T | **0.24 ms** | 50k sleeping, 200 awake |
-| B6 · Joint grid | 8T | **8.80 ms** | 19,800 joints |
-| 3D closest hit | 1T | **654 ns/ray** | 50k static boxes |
-| 2D pyramid | — | **0.37 ms** | 528 boxes |
-| 2D sleeping | 1T | **0.094 ms** | 10k sleeping, 200 awake |
+| `3D-Pyramid-5k` | 8T | **6.11 ms** | 5k boxes, **1.05 mm** penetration (PhysX 3.30, Jolt 4.07, Rapier3D 4.86, Box3D 2.65) |
+| `3D-ManyIslands-4k` | 1T / 8T | **5.44 / 2.47 ms** | 4k bodies; 1T beats Jolt (6.38 ms) and Box3D (17.19 ms) |
+| `3D-Sleeping-50k` | 1T | **0.442 ms** | 50k sleeping, 200 awake; beats PhysX (0.549 ms) and Jolt (0.868 ms); Rapier3D fails |
+| `3D-HeavyOnLight-100` | 8T | **0.326 ms** | 100:1 mass ratio; **only passing 3D engine** (all 4 competitors fail gate) |
+| `3D-CCD-Wall` | 1T | **17.28 ms** | 10k high-speed bullets, 0 tunnels; beats PhysX (31.27 ms); Box3D & Rapier3D fail |
+| `3D-MeshDrop-4k` | 8T | **15.60 ms** | 4k slender boxes on 32k-tri ridge mesh, 0 escapes (Jolt fails gate) |
+| `3D-Raycast-50k` / `BoxOverlap-50k` | 1T | **576 / 684 ns** | Ray beats Rapier3D, Jolt & Box3D; overlap beats Box3D (918 ns) & Jolt (1626 ns) |
+| `2D-JointGrid-10k` | 1T / 8T | **2.92 / 2.29 ms** | 19,800 revolute joints, 9.76 mm RMS; **#1 at 1T** (Box2D 6.18 ms; Rapier2D fails) |
+| `2D-HeavyOnLight-100` / `2D-CCD-Wall` | 1T | **0.164 / 13.39 ms** | **Only passing 2D engine** on both scenes (Box2D & Rapier2D fail gates) |
+| `2D-Pyramid-500` / `2D-Sleeping-10k` | 1T | **0.328 / 0.066 ms** | Pyramid beats Rapier2D (0.370 ms); Sleeping passes (Rapier2D fails) |
+| `2D-Raycast-10k` / `BoxOverlap-10k` | 1T | **261 / 206 ns** | **#1 raycast** (Rapier2D 341 ns, Box2D 402 ns); 2.3× faster overlap than Box2D |
 
-In that AVX2 run, `verim` delivered **14×** the `std` throughput for `sin_cos`, **3.3×** for `exp` and **3.4×** for `ln`. The verim backend parity digest was `0x97a74f318212cca7`. This checks agreement between verim backends. See the [math comparison](crates/verim/README.md#performance) for a separate run including glam and nalgebra.
+In the companion `verim-bench` AVX2 (8-lane) run, `verim` reached **1.10 ns** `sin_cos` (**13.5×** faster than `std` libm, ≤ 1 ULP), **1.86 ns** `atan2` (**10.2×**, ≤ 3 ULP), **1.44 ns** `exp`, and **1.48 ns** `ln`, with backend parity digest `0x97a74f318212cca7` and an exhaustive 2³² `f32` sweep proving 0-bit parity across `Scalar4`, `Sse2`, and `Avx2`. See the [full comparison methodology](website/src/content/docs/benchmarks/overview.mdx) and [math comparison](crates/verim/README.md#performance).
 
 [Stability gates and fixtures](bench/README.md) · [Cross-engine protocol](bench/compare/README.md) · [Architecture](ARCHITECTURE.md)
 

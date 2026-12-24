@@ -1,49 +1,73 @@
 ---
 title: "Benchmark methodology"
-description: "Compare timings alongside stability gates and reproduce the same fixtures from the repository root."
+description: "Compare timings alongside stability gates across seven physics engines and reproduce the same fixtures from the repository root."
 ---
 
-A fast step is useful only if the bodies stay where the fixture expects them. The [comparison harness](https://github.com/Latias94/baryx/tree/main/bench/compare) uses common initial poses, 1 kg unit boxes, friction 0.6, zero restitution, gravity −9.81 m/s² and a 60 Hz tick. Solver work varies by engine.
+A fast step is useful only if the bodies stay where the fixture expects them. The [Benchmark v1 harness](https://github.com/Latias94/baryx/tree/main/bench/compare) drives seven engine columns (Baryx 2D/3D, Rapier 2D/3D 0.36.1 simd8, PhysX 5.1.3 TGS, Jolt 5.7.0 deterministic, Box3D 0.2.0, and Box2D 3.3.0) through one shared C17 fixture generator, command stream, and independent double-precision stability oracle. Every simulation uses f32 at 60 Hz, friction 0.6, zero restitution, zero damping, and −9.81 m/s² gravity (0 m/s² for CCD).
 
-## Physics comparison
+## 7-engine Benchmark v1 results
 
-These historical release measurements come from the comparison harness on baseline `8e8082d`, Windows x64, Rust 1.100.0. They describe one run with 120 warmup and 300 timed ticks. Treat the numbers as a worked example of reading the gates. The current revision needs a fresh run for performance claims.
+Sequential idle-CPU release measurements on commit `290d78d` (Windows x64, 8C/16T AVX2, Rust 1.100.0, core profile: 60 warm-up ticks, 120 timed ticks, 60 tail ticks, 9 query batches of 10,000 queries). Any row that violates its stability oracle is marked `FAIL` and excluded from timing winners.
 
-**3D, eight workers.** Both fixtures contain 5,000 boxes. The second arranges them in 100 stacks of 50. Timing columns give p50 / p99 in milliseconds per step. Failed stacks are excluded from timing comparisons.
+### 3D simulation (p50 / p99 ms per step, 8 threads)
 
-| Engine | Pyramid ms | Pyramid gate | Stack ms | Stack overlap | Stack gate |
-| --- | ---: | --- | ---: | ---: | --- |
-| Baryx 3D | 6.70 / 8.02 | Pass | 3.60 / 5.62 | 6.77 mm | Pass |
-| Rapier 3D 0.36.1 simd8 | 5.46 / 12.49 | Pass | — | 27.12 mm | Fail |
-| PhysX 5.1.3 TGS | 3.15 / 4.19 | Pass | — | 362.16 mm | Fail |
-| Jolt 5.7.0 deterministic | 4.11 / 5.12 | Pass | — | 666.57 mm | Fail |
-| Box3D 0.2.0 | 1.99 / 3.05 | Pass | — | 27.10 mm | Fail |
+| Scenario | Baryx 3D | Rapier 3D 0.36.1 | PhysX 5.1.3 TGS | Jolt 5.7.0 | Box3D 0.2.0 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `3D-Pyramid-5k` (5k boxes) | 6.11 / 108.71 | 4.86 / 6.29 | 3.30 / 3.81 | 4.07 / 4.95 | **2.65 / 8.14** |
+| `3D-ManyIslands-4k` (4k bodies) | 2.47 / 4.40 | 1.96 / 2.61 | 1.36 / 2.00 | **1.29 / 1.81** | 34.91 / 106.56 |
+| `3D-Sleeping-50k` (1T, 50k sleep) | 0.442 / 27.90 | FAIL | 0.549 / 1.20 | 0.868 / 11.21 | **0.207 / 39.76** |
+| `3D-HeavyOnLight-100` (100:1) | **0.326 / 0.52** | FAIL | FAIL | FAIL | FAIL |
+| `3D-CCD-Wall` (1T, 10k bullets) | 17.28 / 17.28 | FAIL | 31.27 / 31.27 | **10.71 / 10.71** | FAIL |
+| `3D-MeshDrop-4k` (32k-tri mesh) | 15.60 / 18.35 | 3.04 / 8.81 | 2.50 / 4.61 | FAIL | **0.84 / 1.35** |
+| `3D-JointGrid-10k` (19.8k joints) | FAIL | FAIL | FAIL | FAIL | **119.81 / 1063.3** |
+| `3D-OneIsland-4k` (4k joint net) | FAIL | 4.00 / 5.82 | FAIL | FAIL | **3.85 / 8.36** |
 
-**2D, one worker.** The `2D-Pyramid-500` fixture contains 528 boxes across 32 layers. Compare within the same dimension and worker budget. The two tables include separate Rapier 2D and 3D implementations and both Baryx engines.
+At 1 thread on `3D-ManyIslands-4k`, Baryx runs **5.44 ms** (ahead of Jolt 6.38 ms and Box3D 17.19 ms). Four extreme stress fixtures (`3D-Stacks-5k`, `3D-Tumbler-2k`, `3D-MixedMesh-2k`, `3D-RainChurn-2k`) fail the tight core quality gate on all five 3D engines; on `3D-Stacks-5k` (100 towers of 50 boxes), Baryx records the tightest stability of all five engines (**7.13 mm** penetration, **0.177 m** drift vs 27.3 mm / 0.688 m for Box3D & Rapier3D, 63.7 mm / 2.32 m for PhysX TGS, and 66.0 mm / 7.06 m for Jolt), and on `3D-RainChurn-2k` 1T mutation cost is **123.8 µs** (ahead of Jolt 225.9 µs, Box3D 275.8 µs, and PhysX 528.4 µs).
 
-| Engine | p50 / p99 ms | Overlap | Gate |
-| --- | ---: | ---: | --- |
-| Baryx 2D | — | 16.08 mm | Fail |
-| Rapier 2D 0.36.1 simd8 | 0.307 / 0.576 | 5.70 mm | Pass |
-| Box2D 3.3.0 | 0.139 / 0.170 | 5.78 mm | Pass |
+### 2D simulation (p50 / p99 ms per step)
 
-Sampled overlap must stay within 10 mm, tail drift within 0.1 m and top drop within 0.5 m. Also check finite state and expected sleeping partitions. Sampling can miss brief excursions. The main [B1–B12 gates](https://github.com/Latias94/baryx/blob/main/bench/README.md) have separate acceptance criteria and longer runs.
+| Scenario | Threads | Baryx 2D | Rapier 2D 0.36.1 | Box2D 3.3.0 |
+| --- | ---: | ---: | ---: | ---: |
+| `2D-JointGrid-10k` (19.8k joints) | 1T | **2.92 / 4.34** | FAIL | 6.18 / 10.01 |
+| `2D-JointGrid-10k` (19.8k joints) | 8T | 2.29 / 3.07 | FAIL | **1.48 / 2.27** |
+| `2D-Pyramid-500` (528 boxes) | 1T | 0.328 / 0.450 | 0.370 / 0.567 | **0.128 / 0.250** |
+| `2D-Sleeping-10k` (10k sleep) | 1T | 0.066 / 0.128 | FAIL | **0.039 / 0.053** |
+| `2D-HeavyOnLight-100` (100:1) | 1T | **0.164 / 0.205** | FAIL | FAIL |
+| `2D-CCD-Wall` (10k bullets) | 1T | **13.39 / 13.39** | FAIL | FAIL |
+
+Baryx 2D passes **8 of 10** Tier-1 2D workloads (Box2D 6/10, Rapier2D 4/10) and posts the lowest `2D-RainChurn-1k` 1T mutation cost at **20.6 µs** (Rapier2D 32.0 µs, Box2D 48.2 µs).
+
+### Spatial queries (ns per query, 1 thread, 0 mismatches across all engines)
+
+| Scenario | Baryx | Rapier | PhysX 5.1.3 | Jolt 5.7.0 | Box3D / Box2D |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `3D-Raycast-50k` | 576.4 | 592.9 | **489.5** | 728.0 | 818.8 |
+| `3D-BoxOverlap-50k` | 683.6 | **506.7** | 520.0 | 1625.6 | 918.4 |
+| `3D-CapsuleSweep-50k` | 1339.2 | 1605.3 | **717.9** | 1006.8 | 1026.3 |
+| `3D-RayMesh-128k` | 829.6 | 599.9 | **299.9** | 454.3 | 615.2 |
+| `2D-Raycast-10k` | **261.5** | 340.8 | — | — | 402.0 |
+| `2D-BoxOverlap-10k` | 205.9 | **184.5** | — | — | 473.9 |
+| `2D-CapsuleSweep-10k` | 778.5 | **678.6** | — | — | 694.3 |
 
 ## Verim math
 
-Median ns per item from the same historical capture. Three warmup rounds precede eleven timed rounds of 32 batches. Vector and quaternion batches have 16,384 items, matrix batches 8,192. These are kernel costs. Timing cannot establish cross-library bit equivalence.
+Median ns per item in batch mode (16,384 items/batch) from the same idle-CPU capture (`Scalar4 == Avx2` parity digest `0x97a74f318212cca7`). An exhaustive sweep over all 2³² binary32 values verifies 0-bit parity across `Scalar4`, `Sse2`, and `Avx2` on all 11 unary SIMD kernels (`sqrt_f32 = 0 ULP`, `acos`/`exp`/`exp2`/`ln` ≤ 1 ULP, `sin`/`cos`/`asin`/`log2` ≤ 2 ULP, `atan` ≤ 3 ULP).
 
-| f32 kernel | Verim | glam 0.34.4 | nalgebra 0.35.0 |
-| --- | ---: | ---: | ---: |
-| Vec3 dot, cross, normalize | 3.267 | 1.889 | 1.841 |
-| Quaternion multiply and rotate | 2.777 | 4.650 | 2.843 |
-| Quaternion slerp | 54.216 | 19.104 | 29.062 |
-| Mat4 multiply | 8.795 | 4.138 | 8.730 |
-| Mat4 inverse | 26.113 | 7.115 | 36.395 |
+| f32 kernel | verim | std (libm) | glam 0.34.4 | nalgebra 0.35.0 |
+| --- | ---: | ---: | ---: | ---: |
+| Vec3 `dot + cross + normalize_or_zero` | **3.478** | — | 3.926 | 2.239 (`normalize`) |
+| Quat `multiply + rotate Vec3` | **4.617** | — | 5.037 | 2.971 |
+| Quat `slerp` | 38.163 | — | 20.438 | 31.540 |
+| Mat4 `multiply` | 9.628 | — | 4.972 | 8.232 |
+| Mat4 `inverse` | 31.382 | — | 8.255 | 37.163 |
+| `sin_cos` (AVX2 8-lane) | **1.102** | 14.827 | — | — |
+| `atan2` (AVX2 8-lane) | **1.864** | 18.956 | — | — |
+| `exp` (AVX2 8-lane) | **1.442** | 2.626 | — | — |
+| `ln` (AVX2 8-lane) | **1.475** | 2.963 | — | — |
 
 ## Reproduce the comparison
 
-1. Set an external Cargo target directory. Run each release process alone from the repository root. The optional PhysX build needs a C++ toolchain.
+1. Set an external Cargo target directory and run each release process alone on an idle CPU. The optional PhysX build needs a C++ toolchain.
 
 ```sh
 cargo run --locked --release --manifest-path bench/compare/Cargo.toml --bin verim-bench
@@ -51,15 +75,15 @@ cargo run --locked --release --manifest-path bench/compare/Cargo.toml --bin phys
 cargo run --locked --release --manifest-path bench/compare/Cargo.toml --features physx --bin physics-compare -- --engine physx
 ```
 
-2. For native engines, supply Jolt, Box3D and Box2D checkouts as described in the [native setup](https://github.com/Latias94/baryx/blob/main/bench/compare/README.md#native-sources). Missing source trees skip those targets. With a multi-configuration generator in PowerShell, run each built executable.
+2. For native engines, supply Jolt, Box3D and Box2D checkouts as described in the [native setup](https://github.com/Latias94/baryx/blob/main/bench/compare/README.md#native-sources).
 
 ```powershell
 $build = Join-Path $env:CARGO_TARGET_DIR native
 cmake -S bench/compare-native -B $build
 cmake --build $build --config Release --parallel
-& "$build/Release/jolt_bench.exe"
-& "$build/Release/box3d_bench.exe"
-& "$build/Release/box2d_bench.exe"
+& "$build/Release/jolt_bench.exe" --json
+& "$build/Release/box3d_bench.exe" --json
+& "$build/Release/box2d_bench.exe" --json
 ```
 
-3. Record versions, dispatch, worker count and gate failures. Use `--soak` for 300 warmup and 1,800 timed ticks. Exit code 2 indicates a quality failure. Preserve failed rows for diagnosis. Compare [parity logs](/baryx/determinism/cross-isa-determinism/) separately.
+3. Combine JSON reports with `python bench/compare/tools/report.py`. Use `--soak` for 300 warm-up and 1,800 timed ticks. Compare [cross-ISA parity logs](/baryx/determinism/cross-isa-determinism/) separately.

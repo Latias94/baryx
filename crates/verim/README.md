@@ -2,8 +2,8 @@
 
 **Bit-exact math for Rust simulations, from scalar reference code to eight SIMD lanes.**
 
-Use `verim` on its own for lockstep games, rollback clients and offline replay checks.
-It is `#![no_std]` with zero mandatory dependencies and no `alloc`, even with `std` enabled.
+Use `verim` on its own for lockstep games, rollback clients, animation pipelines (`prepose`/`afterpose`), and offline replay checks.
+It is `#![no_std]` with zero mandatory dependencies, no `alloc` (even with `std` enabled), and **MSRV 1.85** (Edition 2024).
 Its deterministic kernels use separate multiply and add operations, with no FMA or
 platform `libm` calls. Optional conversions let rendering code use its own math types.
 
@@ -78,22 +78,21 @@ XYZ triples of `u16` require matching bounds on both peers.
 
 ## Performance
 
-Median **ns per item**, lower is faster. One x86-64 AVX2 release run of `verim-bench`
-with Rust 1.100.0 on Windows used 3 warm-up and 11 timed rounds of 32 batches.
-Each batch held 16,384 inputs for vectors, quaternions and functions, or 8,192 for
-matrices. The last three verim rows use eight lanes. A dash means the harness did
-not time that combination.
+Median **ns per item** (batch mode, 16,384 items per batch, lower is faster) from an idle-CPU x86-64 AVX2 release run of `verim-bench` on Windows with Rust 1.100.0 (3 warm-up and 11 timed rounds). Transcendental rows use `verim` AVX2 8-lane kernels; linear-algebra rows compare scalar batch throughput (`glam 0.34.4` `normalize_or_zero` matches `verim`'s zero-safe contract).
 
-| f32 kernel | verim | std | glam 0.34.4 | nalgebra 0.35.0 |
-| --- | ---: | ---: | ---: | ---: |
-| Vec3 dot + cross + normalize | 3.161 | — | 1.710 | 1.733 |
-| Quat multiply + rotate Vec3 | 2.674 | — | 4.560 | 2.623 |
-| Quat slerp | 34.267 | — | 18.767 | 28.097 |
-| Mat4 multiply | 9.960 | — | 4.171 | 8.707 |
-| Mat4 inverse | 25.921 | — | 6.868 | 37.231 |
-| `sin_cos` | 0.918 | 12.786 | — | — |
-| `exp` | 0.792 | 3.097 | — | — |
-| `ln` | 0.841 | 3.508 | — | — |
+| f32 kernel | verim | std (libm) | glam 0.34.4 | nalgebra 0.35.0 | Max ULP (all 2³² `f32`) |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Vec3 `dot + cross + normalize_or_zero` | **3.478** | — | 3.926 | 2.239 (`normalize`) | — |
+| Quat `multiply + rotate Vec3` | **4.617** | — | 5.037 | 2.971 | — |
+| Quat `slerp` | 38.163 | — | 20.438 | 31.540 | — |
+| Mat4 `multiply` | 9.628 | — | 4.972 | 8.232 | — |
+| Mat4 `inverse` | 31.382 | — | 8.255 | 37.163 | — |
+| `sin_cos` (AVX2 8-lane) | **1.102** | 14.827 | — | — | ≤ 2 (1 on bench set) |
+| `atan2` (AVX2 8-lane) | **1.864** | 18.956 | — | — | ≤ 3 |
+| `exp` (AVX2 8-lane) | **1.442** | 2.626 | — | — | ≤ 1 |
+| `ln` (AVX2 8-lane) | **1.475** | 2.963 | — | — | ≤ 1 |
+
+An exhaustive 16-thread release sweep over all 2³² (4,294,967,296) binary32 inputs verified **0-bit difference** across `Scalar4`, `Sse2`, and `Avx2` on all 11 unary SIMD kernels (`sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `exp`, `exp2`, `ln`, `log2`, `sqrt`), with proven worst-case bounds `sqrt_f32 = 0 ULP`, `acos`/`exp`/`exp2`/`ln` ≤ 1 ULP, `sin`/`cos`/`asin`/`log2` ≤ 2 ULP, and `atan` ≤ 3 ULP.
 
 Timing varies by CPU, compiler and input distribution. To repeat both checks from the repository root, run
 
