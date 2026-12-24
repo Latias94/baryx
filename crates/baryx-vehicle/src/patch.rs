@@ -342,6 +342,10 @@ pub(crate) struct Patch<P> {
 }
 
 impl<P: WorldPos3> Patch<P> {
+    pub fn supporting(&self) -> bool {
+        self.normal_impulse > 0.0
+    }
+
     pub fn available_load(&self) -> f32 {
         max_zero_f32(self.load + self.bump_rate * max_zero_f32(self.bump_travel))
     }
@@ -437,6 +441,7 @@ impl<P: WorldPos3> Patch<P> {
         dt: f32,
         desc: WheelDesc3d,
         axis: &mut WheelSpin,
+        lateral_fraction: f32,
     ) -> Result {
         let budget = desc.tire.friction * self.normal_impulse;
         finite(budget.is_finite())?;
@@ -492,6 +497,11 @@ impl<P: WorldPos3> Patch<P> {
             }
         }
         finite(target.is_finite())?;
+        // Limit lateral scrub on tracks before projecting onto the grip circle.
+        if lateral_fraction < 1.0 {
+            let limit = lateral_fraction * budget;
+            target.y = clamp_f32(target.y, -limit, limit);
+        }
         let next = circle(target, f64::from(budget));
         let delta = next - old;
         self.trial_load(

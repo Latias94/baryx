@@ -94,6 +94,47 @@ impl Drivetrain {
         Self { wheel_axes, axes }
     }
 
+    // All roadwheels of a bank act on the same spin row, even at partial support.
+    pub fn tracks(desc: &VehicleDesc3d, per_side: usize) -> Result<Self> {
+        let mut drive = Self::new(desc);
+        drive.axes.fill(WheelSpin::default());
+        for (index, wheel) in desc.wheels.iter().enumerate() {
+            let start = index / per_side * per_side;
+            drive.wheel_axes[index] = start;
+            drive.axes[start].inertia += wheel.inertia;
+            finite(drive.axes[start].inertia.is_finite())?;
+        }
+        Ok(drive)
+    }
+
+    /// Motor torque falls to zero at no-load speed, even on an unloaded bank.
+    pub fn motor(
+        &mut self,
+        index: usize,
+        speed: f32,
+        torque: f32,
+        max_speed: f32,
+        brake: f32,
+        dt: f32,
+    ) -> Result {
+        let axis = self.wheel_mut(index);
+        let along_drive = if torque < 0.0 { -speed } else { speed };
+        let scale = clamp_f32(1.0 - along_drive / max_speed, 0.0, 1.0);
+        let delta = f64::from(torque) * f64::from(scale) * f64::from(dt) / f64::from(axis.inertia);
+        let next = f64::from(speed) + delta;
+        axis.angular_velocity = if delta > 0.0 && next > f64::from(max_speed) {
+            max_speed
+        } else if delta < 0.0 && next < -f64::from(max_speed) {
+            -max_speed
+        } else {
+            next as f32
+        };
+        axis.limit = brake * dt;
+        axis.impulse = 0.0;
+        finite(axis.limit.is_finite())?;
+        axis.solve_brake()
+    }
+
     pub fn wheel(&self, index: usize) -> &WheelSpin {
         &self.axes[self.wheel_axes[index]]
     }

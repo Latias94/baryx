@@ -1,4 +1,8 @@
-//! Wheeled vehicles with suspension, steering and combined tire grip.
+//! Wheeled, two-wheeled and tracked vehicles with suspension and combined tire grip.
+//!
+//! [MotorcycleController3d] drives the rear wheel and balances roll on loaded tires.
+//! [TrackedVehicleController3d] drives two independent banks of suspended roadwheels.
+//! All three controllers share the same probe, contact, rollback and rebasing machinery.
 //!
 //! Add this extension to a `baryx-3d` host for deterministic wheel loads and drivetrain
 //! telemetry. Choose a ray, sphere or cylinder probe in [WheelProbeMode]. The host owns
@@ -40,6 +44,30 @@
 //! # }
 //! ```
 //!
+//! ## A shared motorcycle and tracked vehicle tick
+//!
+//! Give each dynamic chassis its own extension ID. The following function
+//! assumes both hulls and terrain have already been attached to the world.
+//!
+//! ```rust
+//! use baryx_3d::{BodyId, PhysicsError, World3d};
+//! use baryx_vehicle::{MotorcycleController3d, MotorcycleInput3d,
+//!     TrackedVehicleController3d, TrackedVehicleInput3d};
+//! fn simulate(world: &mut World3d, bike: BodyId, tank: BodyId) -> Result<(), PhysicsError> {
+//!     let mut bike = MotorcycleController3d::register(world, 1, bike, Default::default())?;
+//!     let mut tank = TrackedVehicleController3d::register(world, 2, tank, Default::default())?;
+//!     let dt = 1.0 / 60.0;
+//!     bike.set_input(MotorcycleInput3d { throttle: 0.5, ..Default::default() })?;
+//!     let pivot = TrackedVehicleInput3d::from_throttle_steer(0.0, 0.6);
+//!     for _ in 0..60 {
+//!         bike.prepare_stored(world, dt)?;
+//!         tank.prepare_step(world, dt, pivot)?;
+//!         world.step(dt)?;
+//!     }
+//!     Ok(())
+//! }
+//! ```
+//!
 //! ## Cargo features
 //!
 //! | Feature | Effect |
@@ -61,8 +89,10 @@ extern crate alloc;
 mod controller;
 mod desc;
 mod drivetrain;
+mod motorcycle;
 mod patch;
 mod state;
+mod tracked;
 
 pub use controller::VehicleController3d;
 pub use desc::{
@@ -70,7 +100,15 @@ pub use desc::{
     SteeringSettings, SuspensionSettings, TireSettings, TorquePoint, TransmissionMode,
     TransmissionSettings, VehicleDesc3d, VehicleInput, WheelDesc3d, WheelProbeMode,
 };
+pub use motorcycle::{
+    MotorcycleController3d, MotorcycleDesc3d, MotorcycleInput3d, MotorcycleState3d,
+    MotorcycleTelemetry3d,
+};
 pub use state::{DrivetrainState, WheelState3d};
+pub use tracked::{
+    TrackTelemetry3d, TrackedVehicleController3d, TrackedVehicleDesc3d, TrackedVehicleInput3d,
+    TrackedVehicleState3d, TrackedVehicleTelemetry3d,
+};
 
 use baryx_3d::PhysicsError;
 

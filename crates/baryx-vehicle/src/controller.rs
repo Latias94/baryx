@@ -10,12 +10,14 @@ use baryx_foundation::{
 };
 
 use crate::{
-    DrivetrainState, Result, VehicleDesc3d, VehicleInput, WheelState3d,
+    DrivetrainState, MotorcycleDesc3d, MotorcycleInput3d, Result, TrackedVehicleDesc3d,
+    TrackedVehicleInput3d, VehicleDesc3d, VehicleInput, WheelState3d,
     drivetrain::{self, Drivetrain},
     finite,
+    motorcycle::Balance,
     patch::{self, Patch, Probe, ProbeContext},
     require,
-    state::{Frame, SharedState, VehicleExtension},
+    state::{Controls, Frame, SharedState, VehicleExtension},
 };
 
 const CONTACT_SWEEPS: usize = 24;
@@ -57,13 +59,22 @@ const DISCARD_TRIAL: PhysicsError = PhysicsError::ConcaveDynamicBody;
 pub struct VehicleController3d<P: WorldPos3 = Vec3> {
     chassis: BodyId,
     desc: VehicleDesc3d,
-    shared: Arc<SharedState<P>>,
+    pub(crate) shared: Arc<SharedState<P>>,
     drivetrain: Drivetrain,
     contacts: ContactScratch<P>,
     checkpoint: CoreCheckpoint3d<P>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Drive<'a> {
+    Car(VehicleInput),
+    Motorcycle(&'a MotorcycleDesc3d, MotorcycleInput3d),
+    Tracked(&'a TrackedVehicleDesc3d, TrackedVehicleInput3d),
+}
+
 struct ContactScratch<P> {
+    lateral_fraction: f32,
+    balance: Option<Balance<P>>,
     probes: Vec<Probe>,
     patches: Vec<Option<Patch<P>>>,
     sweep: ShapeCastScratch3d,
@@ -87,26 +98,62 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
         chassis: BodyId,
         desc: VehicleDesc3d,
     ) -> Result<Self> {
+        Self::build(
+            world,
+            extension_id,
+            chassis,
+            desc,
+            Drive::Car(VehicleInput::default()),
+        )
+    }
+
+    pub(crate) fn build(
+        world: &mut World3dCore<P>,
+        extension_id: u32,
+        chassis: BodyId,
+        desc: VehicleDesc3d,
+        drive: Drive<'_>,
+    ) -> Result<Self> {
         let _fp = DeterministicFpGuard::enter();
         desc.validate()?;
         let pose = world
             .body_transform(chassis)
             .ok_or(PhysicsError::InvalidHandle)?;
         check_mobility(world, chassis, pose.p)?;
-        let fingerprint = desc.fingerprint(chassis)?;
+        let (controls, drivetrain, lateral_fraction, fingerprint) = match drive {
+            Drive::Car(_) => (
+                Controls::Car,
+                Drivetrain::new(&desc),
+                1.0,
+                desc.fingerprint(chassis)?,
+            ),
+            Drive::Motorcycle(bike, input) => (
+                Controls::Motorcycle(input, Default::default()),
+                Drivetrain::new(&desc),
+                1.0,
+                bike.fingerprint(&desc, chassis)?,
+            ),
+            Drive::Tracked(tracks, input) => (
+                Controls::Tracked(input),
+                Drivetrain::tracks(&desc, tracks.roadwheels_per_side)?,
+                tracks.lateral_grip,
+                tracks.fingerprint(&desc, chassis)?,
+            ),
+        };
         let shared = Arc::new(SharedState::new(
             extension_id,
             fingerprint,
             desc.transmission.forward_ratios.len(),
             desc.wheels.len(),
+            controls,
         ));
         let mut frame = Frame::new(desc.engine.idle_rpm);
+        frame.controls = controls;
         for (state, &wheel) in frame.wheels.iter_mut().zip(&desc.wheels) {
             state.suspension_length = wheel.suspension.max_length;
             state.world_wheel_transform = patch::mesh_pose(pose, wheel, state)?;
         }
         shared.store(&frame);
-        let drivetrain = Drivetrain::new(&desc);
         let probes = desc
             .wheels
             .iter()
@@ -115,6 +162,8 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
             .map(|(index, wheel)| Probe::new(wheel, drivetrain.wheel(index).inertia))
             .collect::<Result<Vec<_>>>()?;
         let contacts = ContactScratch {
+            lateral_fraction,
+            balance: None,
             probes,
             patches: Vec::with_capacity(desc.wheels.len()),
             sweep: ShapeCastScratch3d::default(),
@@ -183,7 +232,7 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
         dt: f32,
         input: VehicleInput,
     ) -> Result {
-        self.advance(world, dt, input, None)
+        self.advance(world, dt, Drive::Car(input), None)
     }
 
     /// Prepares this vehicle and advances the world by a fixed tick. The
@@ -200,20 +249,24 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
         input: VehicleInput,
         scheduler: &dyn TaskScheduler,
     ) -> Result {
-        self.advance(world, dt, input, Some(scheduler))
+        self.advance(world, dt, Drive::Car(input), Some(scheduler))
     }
 
-    fn advance(
+    pub(crate) fn advance(
         &mut self,
         world: &mut World3dCore<P>,
         dt: f32,
-        input: VehicleInput,
+        drive: Drive<'_>,
         scheduler: Option<&dyn TaskScheduler>,
     ) -> Result {
         let _fp = DeterministicFpGuard::enter();
         finite(dt.is_finite())?;
         require((1.0e-8..=1.0e3).contains(&dt))?;
-        input.validate(&self.desc.transmission)?;
+        match drive {
+            Drive::Car(input) => input.validate(&self.desc.transmission)?,
+            Drive::Motorcycle(_, input) => input.validate()?,
+            Drive::Tracked(_, input) => input.validate()?,
+        }
         let previous = self.shared.load()?;
         let mut frame = previous.clone();
         let tick = world.step_index();
@@ -223,10 +276,23 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
             .ok_or(PhysicsError::InvalidHandle)?;
         check_mobility(world, self.chassis, pose.p)?;
 
-        drivetrain::advance(&self.desc, &mut frame, input, dt, &mut self.drivetrain)?;
-        for (&desc, wheel) in self.desc.wheels.iter().zip(&mut frame.wheels) {
-            wheel.steer_angle = patch::steer(desc, self.desc.steering, input.steer);
-        }
+        self.contacts.balance = match drive {
+            Drive::Car(input) => {
+                drivetrain::advance(&self.desc, &mut frame, input, dt, &mut self.drivetrain)?;
+                for (&desc, wheel) in self.desc.wheels.iter().zip(&mut frame.wheels) {
+                    wheel.steer_angle = patch::steer(desc, self.desc.steering, input.steer);
+                }
+                None
+            }
+            Drive::Motorcycle(bike, input) => {
+                bike.drive(&mut self.drivetrain, &mut frame, input, dt)?;
+                Some(bike.balance(world, self.chassis, pose, &mut frame, dt)?)
+            }
+            Drive::Tracked(tracks, input) => {
+                tracks.drive(&mut self.drivetrain, &mut frame, input, dt)?;
+                None
+            }
+        };
 
         // The trial's impulses let every wheel see preceding rows on the same
         // bodies. Undo the trial, including any sleep changes, before committing
@@ -248,7 +314,9 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
             trial?;
         }
 
-        drivetrain::refresh_rpm(&self.desc, &mut frame)?;
+        if matches!(drive, Drive::Car(_)) {
+            drivetrain::refresh_rpm(&self.desc, &mut frame)?;
+        }
         for wheel in &mut frame.wheels[..self.desc.wheels.len()] {
             let angle = wheel.spin_angle + wheel.angular_velocity * dt;
             finite(angle.is_finite())?;
@@ -339,8 +407,18 @@ impl<P: WorldPos3> ContactScratch<P> {
                         dt,
                         desc.wheels[index],
                         drivetrain.wheel_mut(index),
+                        self.lateral_fraction,
                     )?;
                 }
+            }
+            if let Some(balance) = &self.balance
+                && let Controls::Motorcycle(_, lean) = &mut frame.controls
+            {
+                let supported = self
+                    .patches
+                    .iter()
+                    .all(|p| p.as_ref().is_some_and(Patch::supporting));
+                balance.solve(world, chassis, dt, supported, lean)?;
             }
         }
         for (index, patch) in self.patches.iter().enumerate() {
@@ -375,6 +453,12 @@ impl<P: WorldPos3> ContactScratch<P> {
     }
 
     fn submit(&mut self, world: &mut World3dCore<P>, chassis: BodyId, frame: &Frame<P>) -> Result {
+        if let Some(balance) = &self.balance
+            && let Controls::Motorcycle(_, lean) = frame.controls
+            && lean.torque != 0.0
+        {
+            world.apply_torque(chassis, balance.forward * lean.torque)?;
+        }
         self.loads.clear();
         for (patch, wheel) in self.patches.iter().zip(&frame.wheels) {
             if let Some(patch) = patch
@@ -442,3 +526,158 @@ fn check_mobility<P: WorldPos3>(world: &World3dCore<P>, chassis: BodyId, positio
     }
     Err(PhysicsError::InvalidParameter)
 }
+
+// Keep the public tick and rollback contracts identical for both specializations.
+macro_rules! controller_api {
+    ($controller:ident, $desc:ident, $input:ident, $state:ident, $variant:ident) => {
+        /// An allocation-free controller checkpoint. Restore the matching host
+        /// body and pending loads separately, or use a world snapshot for both.
+        #[derive(Clone, Debug, PartialEq)]
+        pub struct $state<P = Vec3> {
+            config: [u8; 32],
+            frame: Frame<P>,
+        }
+
+        impl<P: WorldPos3 + 'static> $controller<P> {
+            /// Validates and registers this controller with a world-unique ID.
+            /// Register before taking snapshots and keep the controller with this world.
+            pub fn register(
+                world: &mut World3dCore<P>,
+                extension_id: u32,
+                chassis: BodyId,
+                desc: $desc,
+            ) -> Result<Self> {
+                let _fp = DeterministicFpGuard::enter();
+                let wheels = desc.vehicle()?;
+                let vehicle = VehicleController3d::build(
+                    world,
+                    extension_id,
+                    chassis,
+                    wheels,
+                    Drive::$variant(&desc, $input::default()),
+                )?;
+                Ok(Self { vehicle, desc })
+            }
+
+            /// Equivalent to [Self::register], including rollback registration.
+            pub fn try_new(
+                world: &mut World3dCore<P>,
+                extension_id: u32,
+                chassis: BodyId,
+                desc: $desc,
+            ) -> Result<Self> {
+                Self::register(world, extension_id, chassis, desc)
+            }
+
+            /// Dynamic body receiving the wheel loads.
+            pub fn chassis(&self) -> BodyId {
+                self.vehicle.chassis()
+            }
+
+            /// Validated settings, immutable for the lifetime of the controller.
+            pub fn descriptor(&self) -> &$desc {
+                &self.desc
+            }
+
+            /// Last probe and tire sample at the given descriptor index.
+            pub fn wheel_state(&self, index: usize) -> Result<WheelState3d<P>> {
+                self.vehicle.wheel_state(index)
+            }
+
+            /// Evaluates the wheel mesh at the current chassis pose, including after a shared tick.
+            pub fn wheel_transform(
+                &self,
+                world: &World3dCore<P>,
+                index: usize,
+            ) -> Result<BodyPose3d<P>> {
+                self.vehicle.wheel_transform(world, index)
+            }
+
+            /// Manually rebase cached positions when moving bodies individually.
+            /// A world origin shift already does this through the registered extension.
+            pub fn shift_origin(&self, delta: P) -> Result {
+                self.vehicle.shift_origin(delta)
+            }
+
+            /// Saves input, wheel samples, control history and duplicate-tick protection.
+            pub fn capture_state(&self) -> Result<$state<P>> {
+                Ok($state {
+                    config: self.vehicle.shared.config,
+                    frame: self.vehicle.shared.load()?,
+                })
+            }
+
+            /// Restores a checkpoint for this chassis and configuration.
+            pub fn restore_state(&mut self, state: &$state<P>) -> Result {
+                require(state.config == self.vehicle.shared.config)?;
+                self.vehicle.shared.store(&state.frame);
+                Ok(())
+            }
+
+            /// Validates and stores a command for [Self::prepare_stored] or [Self::step_stored].
+            pub fn set_input(&mut self, value: $input) -> Result {
+                let _fp = DeterministicFpGuard::enter();
+                value.validate()?;
+                let mut frame = self.vehicle.shared.load()?;
+                let Controls::$variant(input, ..) = &mut frame.controls else {
+                    return Err(PhysicsError::InvalidParameter);
+                };
+                *input = value;
+                self.vehicle.shared.store(&frame);
+                Ok(())
+            }
+
+            /// Returns the stored command, including changes made by a successful tick or rollback.
+            pub fn input(&self) -> Result<$input> {
+                let Controls::$variant(input, ..) = self.vehicle.shared.load()?.controls else {
+                    return Err(PhysicsError::InvalidParameter);
+                };
+                Ok(input)
+            }
+
+            /// Queues loads with the stored command without advancing the world.
+            pub fn prepare_stored(&mut self, world: &mut World3dCore<P>, dt: f32) -> Result {
+                self.prepare_step(world, dt, self.input()?)
+            }
+
+            /// Advances one tick using the stored command.
+            pub fn step_stored(&mut self, world: &mut World3dCore<P>, dt: f32) -> Result {
+                self.step(world, dt, self.input()?)
+            }
+
+            /// Queues loads once per controller before a single shared world step of duration `dt`.
+            /// Wheel samples describe the pre-integration pose.
+            pub fn prepare_step(
+                &mut self,
+                world: &mut World3dCore<P>,
+                dt: f32,
+                input: $input,
+            ) -> Result {
+                self.vehicle
+                    .advance(world, dt, Drive::$variant(&self.desc, input), None)
+            }
+
+            /// Prepares this controller and steps the world. A failed tick restores both.
+            pub fn step(&mut self, world: &mut World3dCore<P>, dt: f32, input: $input) -> Result {
+                self.step_with_scheduler(world, dt, input, &baryx_3d::InlineScheduler)
+            }
+
+            /// Like [Self::step], using the supplied world scheduler.
+            pub fn step_with_scheduler(
+                &mut self,
+                world: &mut World3dCore<P>,
+                dt: f32,
+                input: $input,
+                scheduler: &dyn baryx_3d::TaskScheduler,
+            ) -> Result {
+                self.vehicle.advance(
+                    world,
+                    dt,
+                    Drive::$variant(&self.desc, input),
+                    Some(scheduler),
+                )
+            }
+        }
+    };
+}
+pub(crate) use controller_api;

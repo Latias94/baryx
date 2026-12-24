@@ -584,6 +584,22 @@ impl VehicleDesc3d {
         Ok(())
     }
 
+    pub(crate) fn model_fingerprint(
+        &self,
+        chassis: BodyId,
+        domain: &str,
+        settings: &[f32],
+    ) -> Result<[u8; 32]> {
+        let mut hash = CanonicalHasher::new(domain);
+        for word in self.fingerprint(chassis)?.as_chunks::<4>().0 {
+            hash.push_u32(u32::from_le_bytes(*word));
+        }
+        for &value in settings {
+            hash.push_f32(value)?;
+        }
+        Ok(hash.finalize())
+    }
+
     pub(crate) fn fingerprint(&self, chassis: BodyId) -> Result<[u8; 32]> {
         let mut h = CanonicalHasher::new("baryx.vehicle.config.v1");
         h.push_u64(chassis.raw());
@@ -676,7 +692,7 @@ impl VehicleDesc3d {
     }
 }
 
-fn positive(values: &[f32]) -> Result {
+pub(crate) fn positive(values: &[f32]) -> Result {
     finite(values.iter().copied().all(f32::is_finite))?;
     require(
         values
@@ -685,7 +701,7 @@ fn positive(values: &[f32]) -> Result {
     )
 }
 
-fn nonnegative(values: &[f32]) -> Result {
+pub(crate) fn nonnegative(values: &[f32]) -> Result {
     finite(values.iter().copied().all(f32::is_finite))?;
     require(values.iter().all(|&v| v >= 0.0))
 }
