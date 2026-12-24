@@ -6,16 +6,16 @@ use super::*;
 pub struct CompoundHandle3d {
     /// Owning rigid body.
     pub body: BodyId,
-    ordinal: u32,
+    pub(super) ordinal: u32,
 }
 #[derive(Clone)]
-struct Binding {
-    handle: CompoundHandle3d,
-    ids: IdPool,
-    shapes: Vec<Option<ShapeId>>,
+pub(super) struct Binding {
+    pub(super) handle: CompoundHandle3d,
+    pub(super) ids: IdPool,
+    pub(super) shapes: Vec<Option<ShapeId>>,
 }
 #[derive(Clone, Default)]
-pub(super) struct Bindings(Vec<Binding>);
+pub(super) struct Bindings(pub(super) Vec<Binding>);
 impl Bindings {
     pub(super) fn hash(&self, h: &mut CanonicalHasher) {
         h.push_u64(self.0.len() as u64);

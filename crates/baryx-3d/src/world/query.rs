@@ -43,6 +43,9 @@ pub(super) fn chunk_search(area: Aabb3, distance: f32) -> Aabb3 {
 impl Chunks {
     pub(super) fn rebuild(&mut self) {
         self.revision = self.revision.wrapping_add(1);
+        self.rebuild_index();
+    }
+    pub(super) fn rebuild_index(&mut self) {
         self.tree = Bvh4Tree3d::build_sah(
             self.entries
                 .iter()

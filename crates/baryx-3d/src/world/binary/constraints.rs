@@ -1,0 +1,403 @@
+use super::*;
+fn encode_joint_kind(w: &mut BinaryWriter<'_>, k: JointKind3d) -> Result<(), PhysicsError> {
+    use JointKind3d::*;
+    match k {
+        Spherical => w.u32(0)?,
+        Fixed => w.u32(1)?,
+        Distance(a, b) => {
+            w.u32(2)?;
+            f32w(w, a)?;
+            f32w(w, b)?
+        }
+        Revolute(l, m) => {
+            w.u32(3)?;
+            encode_limit(w, l)?;
+            encode_drive(w, m)?
+        }
+        Prismatic(l, m) => {
+            w.u32(4)?;
+            encode_limit(w, l)?;
+            encode_drive(w, m)?
+        }
+        Motor(v, a, f, t) => {
+            w.u32(5)?;
+            v3w(w, v)?;
+            v3w(w, a)?;
+            f32w(w, f)?;
+            f32w(w, t)?
+        }
+        Generic6Dof(a) => {
+            w.u32(6)?;
+            for x in a {
+                match x {
+                    JointAxis3d::Free => w.u32(0)?,
+                    JointAxis3d::Locked => w.u32(1)?,
+                    JointAxis3d::Limited(a, b) => {
+                        w.u32(2)?;
+                        f32w(w, a)?;
+                        f32w(w, b)?
+                    }
+                    JointAxis3d::Motorized(d) => {
+                        w.u32(3)?;
+                        f32w(w, d.speed)?;
+                        f32w(w, d.max_effort)?
+                    }
+                }
+            }
+        }
+        Gear(g) => {
+            w.u32(7)?;
+            v3w(w, g.axis_a)?;
+            v3w(w, g.axis_b)?;
+            f32w(w, g.ratio)?
+        }
+        RackAndPinion(x) => {
+            w.u32(8)?;
+            v3w(w, x.slide_axis_a)?;
+            v3w(w, x.hinge_axis_b)?;
+            f32w(w, x.pitch_radius)?
+        }
+        Pulley(x) => {
+            w.u32(9)?;
+            d3w(w, x.ground_anchor_a)?;
+            d3w(w, x.ground_anchor_b)?;
+            f32w(w, x.ratio)?;
+            f32w(w, x.max_length)?;
+            w.u8(x.allow_slack as u8)?
+        }
+    }
+    Ok(())
+}
+pub(in crate::world) fn encode_limit(
+    w: &mut BinaryWriter<'_>,
+    x: Option<(f32, f32)>,
+) -> Result<(), PhysicsError> {
+    w.u8(x.is_some() as u8)?;
+    if let Some((a, b)) = x {
+        f32w(w, a)?;
+        f32w(w, b)?;
+    }
+    Ok(())
+}
+fn encode_drive(w: &mut BinaryWriter<'_>, x: Option<JointDrive3d>) -> Result<(), PhysicsError> {
+    w.u8(x.is_some() as u8)?;
+    if let Some(d) = x {
+        f32w(w, d.speed)?;
+        f32w(w, d.max_effort)?;
+    }
+    Ok(())
+}
+pub(in crate::world) fn decode_limit(
+    r: &mut BinaryReader<'_>,
+) -> Result<Option<(f32, f32)>, PhysicsError> {
+    if !flag(r)? {
+        Ok(None)
+    } else {
+        Ok(Some((f32r(r)?, f32r(r)?)))
+    }
+}
+fn decode_drive(r: &mut BinaryReader<'_>) -> Result<Option<JointDrive3d>, PhysicsError> {
+    if !flag(r)? {
+        Ok(None)
+    } else {
+        Ok(Some(JointDrive3d {
+            speed: f32r(r)?,
+            max_effort: f32r(r)?,
+        }))
+    }
+}
+fn decode_joint_kind(r: &mut BinaryReader<'_>) -> Result<JointKind3d, PhysicsError> {
+    use JointKind3d::*;
+    let tag = r.u32()?;
+    Ok(match tag {
+        0 => Spherical,
+        1 => Fixed,
+        2 => Distance(f32r(r)?, f32r(r)?),
+        3 => Revolute(decode_limit(r)?, decode_drive(r)?),
+        4 => Prismatic(decode_limit(r)?, decode_drive(r)?),
+        5 => Motor(v3r(r)?, v3r(r)?, f32r(r)?, f32r(r)?),
+        6 => {
+            let mut a = [JointAxis3d::Free; 6];
+            for x in &mut a {
+                *x = match r.u32()? {
+                    0 => JointAxis3d::Free,
+                    1 => JointAxis3d::Locked,
+                    2 => JointAxis3d::Limited(f32r(r)?, f32r(r)?),
+                    3 => JointAxis3d::Motorized(JointDrive3d {
+                        speed: f32r(r)?,
+                        max_effort: f32r(r)?,
+                    }),
+                    _ => return Err(PhysicsError::BinaryMalformed),
+                };
+            }
+            Generic6Dof(a)
+        }
+        7 => Gear(GearJoint3d {
+            axis_a: v3r(r)?,
+            axis_b: v3r(r)?,
+            ratio: f32r(r)?,
+        }),
+        8 => RackAndPinion(RackAndPinionJoint3d {
+            slide_axis_a: v3r(r)?,
+            hinge_axis_b: v3r(r)?,
+            pitch_radius: f32r(r)?,
+        }),
+        9 => Pulley(PulleyJoint3d {
+            ground_anchor_a: d3r(r)?,
+            ground_anchor_b: d3r(r)?,
+            ratio: f32r(r)?,
+            max_length: f32r(r)?,
+            allow_slack: flag(r)?,
+        }),
+        _ => return Err(PhysicsError::BinaryMalformed),
+    })
+}
+pub(super) fn encode_link(w: &mut BinaryWriter<'_>, l: &Link) -> Result<(), PhysicsError> {
+    idw(w, l.id.raw())?;
+    let d = l.desc;
+    idw(w, d.body_a.raw())?;
+    idw(w, d.body_b.raw())?;
+    tfw(
+        w,
+        Transform3 {
+            p: d.frame.local_anchor_a,
+            q: d.frame.local_rot_a,
+        },
+    )?;
+    v3w(w, d.frame.local_anchor_b)?;
+    qw(w, d.frame.local_rot_b)?;
+    w.u8(d.collide_connected as u8)?;
+    w.u8(d.break_force.is_some() as u8)?;
+    if let Some(x) = d.break_force {
+        f32w(w, x)?;
+    }
+    w.u8(d.break_torque.is_some() as u8)?;
+    if let Some(x) = d.break_torque {
+        f32w(w, x)?;
+    }
+    f32w(w, d.hertz)?;
+    f32w(w, d.zeta)?;
+    w.u32(d.extra_substeps)?;
+    w.u32(d.extra_solver_iterations)?;
+    encode_joint_kind(w, d.kind)?;
+    v3w(w, l.cache.linear)?;
+    v3w(w, l.cache.angular)?;
+    for x in l.cache.rows {
+        f32w(w, x)?;
+    }
+    f32w(w, l.cache.phase)
+}
+pub(super) fn decode_link(r: &mut BinaryReader<'_>) -> Result<Link, PhysicsError> {
+    let id = joint_id(r)?;
+    let a = body(r)?;
+    let b = body(r)?;
+    let ta = tfr(r)?;
+    let lb = v3r(r)?;
+    let qb = qr(r)?;
+    let frame = JointFrame3d {
+        local_anchor_a: ta.p,
+        local_anchor_b: lb,
+        local_rot_a: ta.q,
+        local_rot_b: qb,
+    };
+    let collide_connected = flag(r)?;
+    let break_force = (flag(r)?).then(|| f32r(r)).transpose()?;
+    let break_torque = (flag(r)?).then(|| f32r(r)).transpose()?;
+    let desc = JointDesc3d {
+        body_a: a,
+        body_b: b,
+        frame,
+        collide_connected,
+        break_force,
+        break_torque,
+        hertz: f32r(r)?,
+        zeta: f32r(r)?,
+        extra_substeps: r.u32()?,
+        extra_solver_iterations: r.u32()?,
+        kind: decode_joint_kind(r)?,
+    };
+    let linear = v3r(r)?;
+    let angular = v3r(r)?;
+    let mut rows = [0.; 7];
+    for x in &mut rows {
+        *x = f32r(r)?;
+    }
+    let phase = f32r(r)?;
+    Ok(Link {
+        id,
+        desc,
+        cache: Cache {
+            linear,
+            angular,
+            rows,
+            phase,
+        },
+    })
+}
+fn encode_warm(w: &mut BinaryWriter<'_>, x: &Warm) -> Result<(), PhysicsError> {
+    v3w(w, x.normal)?;
+    v3w(w, x.slide)?;
+    v3w(w, x.roll)?;
+    f32w(w, x.spin)?;
+    w.u32(x.count as u32)?;
+    for a in x.anchors {
+        for p in a {
+            v3w(w, p)?;
+        }
+    }
+    for n in x.ids {
+        w.u32(n)?;
+    }
+    for n in x.lambda {
+        f32w(w, n)?;
+    }
+    Ok(())
+}
+fn decode_warm(r: &mut BinaryReader<'_>) -> Result<Warm, PhysicsError> {
+    let normal = v3r(r)?;
+    let slide = v3r(r)?;
+    let roll = v3r(r)?;
+    let spin = f32r(r)?;
+    let count = r.u32()? as usize;
+    if count > 4 {
+        return Err(PhysicsError::BinaryMalformed);
+    }
+    let mut anchors = [[Vec3::ZERO; 2]; 4];
+    for a in &mut anchors {
+        for p in a {
+            *p = v3r(r)?;
+        }
+    }
+    let mut ids = [0; 4];
+    for x in &mut ids {
+        *x = r.u32()?;
+    }
+    let mut lambda = [0.; 4];
+    for x in &mut lambda {
+        *x = f32r(r)?;
+    }
+    Ok(Warm {
+        normal,
+        ids,
+        anchors,
+        count,
+        lambda,
+        slide,
+        roll,
+        spin,
+    })
+}
+pub(super) fn encode_contacts(w: &mut BinaryWriter<'_>, c: &Contacts) -> Result<(), PhysicsError> {
+    w.u64(c.len() as u64)?;
+    for p in c.live_pairs() {
+        w.u64(p.shapes[0].raw())?;
+        w.u64(p.shapes[1].raw())?;
+        w.u64(p.bodies[0].raw())?;
+        w.u64(p.bodies[1].raw())?;
+        w.u8(p.sensor.map_or(255, |x| x as u8))?;
+        w.u8(p.touching as u8)?;
+        w.u64(p.count as u64)?;
+        for x in c.warm(p) {
+            encode_warm(w, x)?;
+        }
+    }
+    Ok(())
+}
+pub(super) fn decode_contacts(
+    r: &mut BinaryReader<'_>,
+    l: BinaryLimits,
+) -> Result<Contacts, PhysicsError> {
+    let n = records(r, l.max_shapes.saturating_mul(l.max_shapes), 42)?;
+    let mut out = Contacts::default();
+    for _ in 0..n {
+        let shapes = [shape_id(r)?, shape_id(r)?];
+        let bodies = [body(r)?, body(r)?];
+        let sensor = match r.u8()? {
+            255 => None,
+            x @ 0..=1 => Some(x as usize),
+            _ => return Err(PhysicsError::BinaryMalformed),
+        };
+        let touching = flag(r)?;
+        let nw = records(r, 8, 172)?;
+        let mut warm = [Warm::default(); 8];
+        for x in &mut warm[..nw] {
+            *x = decode_warm(r)?;
+        }
+        out.push_binary(shapes, bodies, sensor, touching, &warm[..nw])?;
+    }
+    Ok(out)
+}
+pub(super) fn encode_pending(
+    w: &mut BinaryWriter<'_>,
+    p: &PendingEvents,
+) -> Result<(), PhysicsError> {
+    let (c, s) = (p.contacts(), p.sensors());
+    w.u64(c.len() as u64)?;
+    for e in c {
+        w.u64(e.shape_a.raw())?;
+        w.u64(e.shape_b.raw())?;
+        w.u64(e.body_a.raw())?;
+        w.u64(e.body_b.raw())?;
+    }
+    w.u64(s.len() as u64)?;
+    for e in s {
+        w.u64(e.sensor_shape.raw())?;
+        w.u64(e.visitor_shape.raw())?;
+        w.u64(e.sensor_body.raw())?;
+        w.u64(e.visitor_body.raw())?;
+    }
+    Ok(())
+}
+pub(super) fn decode_pending(
+    r: &mut BinaryReader<'_>,
+    l: BinaryLimits,
+) -> Result<PendingEvents, PhysicsError> {
+    let n = records(r, l.max_total_bytes / 32, 32)?;
+    let mut c = vec_reserve(n)?;
+    for _ in 0..n {
+        c.push(ContactEvent {
+            shape_a: shape_id(r)?,
+            shape_b: shape_id(r)?,
+            body_a: body(r)?,
+            body_b: body(r)?,
+            kind: ContactEventKind::End,
+        });
+    }
+    let n = records(r, l.max_total_bytes / 32, 32)?;
+    let mut s = vec_reserve(n)?;
+    for _ in 0..n {
+        s.push(SensorEvent {
+            sensor_shape: shape_id(r)?,
+            visitor_shape: shape_id(r)?,
+            sensor_body: body(r)?,
+            visitor_body: body(r)?,
+            entered: false,
+        });
+    }
+    check(
+        c.windows(2)
+            .all(|e| (e[0].shape_a, e[0].shape_b) < (e[1].shape_a, e[1].shape_b))
+            && s.windows(2).all(|e| {
+                (e[0].sensor_shape, e[0].visitor_shape) < (e[1].sensor_shape, e[1].visitor_shape)
+            }),
+    )?;
+    Ok(PendingEvents::from_binary(c, s))
+}
+pub(super) fn encode_links(w: &mut BinaryWriter<'_>, a: &[Link]) -> Result<(), PhysicsError> {
+    w.u64(a.len() as u64)?;
+    for x in a {
+        encode_link(w, x)?;
+    }
+    Ok(())
+}
+pub(super) fn decode_links(
+    r: &mut BinaryReader<'_>,
+    l: BinaryLimits,
+) -> Result<Vec<Link>, PhysicsError> {
+    let n = records(r, l.max_joints, 155)?;
+    let mut a = vec_reserve(n)?;
+    for _ in 0..n {
+        a.push(decode_link(r)?);
+    }
+    Ok(a)
+}

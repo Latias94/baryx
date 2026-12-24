@@ -74,9 +74,9 @@ pub struct OneWaySurface3d {
 pub(super) struct Passage {
     pub surfaces: Vec<(ShapeId, BodyId, Vec3)>,
     // A latch spans the whole compound, including transitions across triangles.
-    active: Vec<(ShapeId, BodyId, ShapeId)>,
-    requests: Vec<(ShapeId, BodyId, ShapeId)>,
-    latches: Vec<([ShapeId; 2], u64)>,
+    pub(super) active: Vec<(ShapeId, BodyId, ShapeId)>,
+    pub(super) requests: Vec<(ShapeId, BodyId, ShapeId)>,
+    pub(super) latches: Vec<([ShapeId; 2], u64)>,
     #[cfg(feature = "articulation")]
     pub links: Vec<(ShapeId, ArticulationLinkId)>,
     #[cfg(feature = "articulation")]

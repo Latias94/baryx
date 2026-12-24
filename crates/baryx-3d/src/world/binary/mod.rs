@@ -1,21 +1,22 @@
 //! Transactional BARYXWLD v1 state framing for 3D worlds.
 use super::*;
-use alloc::{sync::Arc, vec::Vec};
-#[cfg(feature = "f64-world")]
-use baryx_foundation::math::DVec3;
+use alloc::{sync::Arc, vec, vec::Vec};
 use baryx_foundation::{
     binary::{
         BinaryLimits, BinaryReader, BinaryWriter, WorldKind, append_section, decode_frame,
         encode_frame,
     },
     error::PhysicsError,
-    math::Vec3,
+    math::{DVec3, SymMat3},
 };
-const META: u32 = 0x4154454d;
-const EXTENSIONS: u32 = 0x54584545;
+
+const META: u32 = 0x4154_454d;
+const STATE: u32 = u32::from_le_bytes(*b"STAT");
+const EXTENSIONS: u32 = 0x5458_4545;
 trait BinaryKind {
     const KIND: WorldKind;
 }
+type BinarySleepDirectory<P> = Arc<Vec<Option<Arc<SleepingIslandSlab3d<P>>>>>;
 impl BinaryKind for Vec3 {
     const KIND: WorldKind = WorldKind::World3d;
 }
@@ -23,7 +24,37 @@ impl BinaryKind for Vec3 {
 impl BinaryKind for DVec3 {
     const KIND: WorldKind = WorldKind::World3dF64;
 }
-fn pool(w: &mut BinaryWriter<'_>, p: &IdPool) -> Result<(), PhysicsError> {
+
+pub(super) fn flag(r: &mut BinaryReader<'_>) -> Res<bool> {
+    match r.u8()? {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(PhysicsError::BinaryMalformed),
+    }
+}
+pub(super) fn count(r: &mut BinaryReader<'_>, limit: usize) -> Result<usize, PhysicsError> {
+    let n = usize::try_from(r.u64()?).map_err(|_| PhysicsError::CapacityExceeded)?;
+    if n > limit || n > r.remaining() {
+        return Err(PhysicsError::CapacityExceeded);
+    }
+    Ok(n)
+}
+// Bound reservations by the minimum encoded record width, even when a
+// caller supplies unusually permissive limits for large assets.
+pub(super) fn records(r: &mut BinaryReader<'_>, limit: usize, width: usize) -> Res<usize> {
+    let n = count(r, limit)?;
+    if n > r.remaining() / width {
+        return Err(PhysicsError::BinaryMalformed);
+    }
+    Ok(n)
+}
+pub(super) fn vec_reserve<T>(n: usize) -> Result<Vec<T>, PhysicsError> {
+    let mut v = Vec::new();
+    v.try_reserve(n)
+        .map_err(|_| PhysicsError::CapacityExceeded)?;
+    Ok(v)
+}
+pub(super) fn pool(w: &mut BinaryWriter<'_>, p: &IdPool) -> Result<(), PhysicsError> {
     w.u64(p.epoch())?;
     w.u64(p.generations().len() as u64)?;
     for &g in p.generations() {
@@ -31,186 +62,503 @@ fn pool(w: &mut BinaryWriter<'_>, p: &IdPool) -> Result<(), PhysicsError> {
     }
     Ok(())
 }
-fn pool_read(r: &mut BinaryReader<'_>, limit: usize) -> Result<IdPool, PhysicsError> {
+pub(super) fn pool_read(r: &mut BinaryReader<'_>, limit: usize) -> Result<IdPool, PhysicsError> {
     let epoch = r.u64()?;
-    let count = usize::try_from(r.u64()?).map_err(|_| PhysicsError::CapacityExceeded)?;
-    if count > limit {
-        return Err(PhysicsError::CapacityExceeded);
+    let n = records(r, limit, 4)?;
+    let mut g = vec_reserve(n)?;
+    for _ in 0..n {
+        g.push(r.u32()?);
     }
-    let mut generations = Vec::new();
-    generations
-        .try_reserve(count)
-        .map_err(|_| PhysicsError::CapacityExceeded)?;
-    for _ in 0..count {
-        generations.push(r.u32()?);
-    }
-    IdPool::from_binary(epoch, &generations)
+    // Each allocation/free advances one generation and the branch epoch.
+    // A retired slot consumed all 2^32 generations.
+    check(
+        epoch
+            == g.iter()
+                .map(|&v| if v == 0 { 1u64 << 32 } else { u64::from(v) })
+                .sum::<u64>(),
+    )?;
+    IdPool::from_binary(epoch, &g)
 }
-fn read_sections(payload: &[u8]) -> Result<(&[u8], &[u8]), PhysicsError> {
+fn idw(w: &mut BinaryWriter<'_>, id: u64) -> Result<(), PhysicsError> {
+    w.u64(id)
+}
+fn idr(r: &mut BinaryReader<'_>) -> Result<u64, PhysicsError> {
+    r.u64()
+}
+pub(super) fn body(r: &mut BinaryReader<'_>) -> Result<BodyId, PhysicsError> {
+    let x = idr(r)?;
+    Ok(BodyId::from_raw((x >> 32) as u32, x as u32))
+}
+pub(super) fn shape_id(r: &mut BinaryReader<'_>) -> Result<ShapeId, PhysicsError> {
+    let x = idr(r)?;
+    Ok(ShapeId::from_raw((x >> 32) as u32, x as u32))
+}
+fn joint_id(r: &mut BinaryReader<'_>) -> Result<JointId, PhysicsError> {
+    let x = idr(r)?;
+    Ok(JointId::from_raw((x >> 32) as u32, x as u32))
+}
+fn f32w(w: &mut BinaryWriter<'_>, x: f32) -> Result<(), PhysicsError> {
+    w.finite_f32(x)
+}
+fn f32r(r: &mut BinaryReader<'_>) -> Result<f32, PhysicsError> {
+    r.finite_f32()
+}
+pub(super) fn v3w(w: &mut BinaryWriter<'_>, v: Vec3) -> Result<(), PhysicsError> {
+    f32w(w, v.x)?;
+    f32w(w, v.y)?;
+    f32w(w, v.z)
+}
+pub(super) fn v3r(r: &mut BinaryReader<'_>) -> Result<Vec3, PhysicsError> {
+    Ok(Vec3::new(f32r(r)?, f32r(r)?, f32r(r)?))
+}
+fn d3w(w: &mut BinaryWriter<'_>, v: DVec3) -> Result<(), PhysicsError> {
+    w.finite_f64(v.x)?;
+    w.finite_f64(v.y)?;
+    w.finite_f64(v.z)
+}
+fn d3r(r: &mut BinaryReader<'_>) -> Result<DVec3, PhysicsError> {
+    Ok(DVec3::new(
+        r.finite_f64()?,
+        r.finite_f64()?,
+        r.finite_f64()?,
+    ))
+}
+pub(super) fn qw(w: &mut BinaryWriter<'_>, q: Quat) -> Result<(), PhysicsError> {
+    for x in [q.x, q.y, q.z, q.w] {
+        f32w(w, x)?;
+    }
+    Ok(())
+}
+pub(super) fn qr(r: &mut BinaryReader<'_>) -> Result<Quat, PhysicsError> {
+    let q = Quat::from_xyzw(f32r(r)?, f32r(r)?, f32r(r)?, f32r(r)?);
+    rotation(q)?;
+    Ok(q)
+}
+pub(super) fn tfw(w: &mut BinaryWriter<'_>, t: Transform3) -> Result<(), PhysicsError> {
+    v3w(w, t.p)?;
+    qw(w, t.q)
+}
+pub(super) fn tfr(r: &mut BinaryReader<'_>) -> Result<Transform3, PhysicsError> {
+    Ok(Transform3 {
+        p: v3r(r)?,
+        q: qr(r)?,
+    })
+}
+fn sw(w: &mut BinaryWriter<'_>, s: SymMat3) -> Result<(), PhysicsError> {
+    for x in [s.xx, s.xy, s.xz, s.yy, s.yz, s.zz] {
+        f32w(w, x)?;
+    }
+    Ok(())
+}
+fn sr(r: &mut BinaryReader<'_>) -> Result<SymMat3, PhysicsError> {
+    Ok(SymMat3 {
+        xx: f32r(r)?,
+        xy: f32r(r)?,
+        xz: f32r(r)?,
+        yy: f32r(r)?,
+        yz: f32r(r)?,
+        zz: f32r(r)?,
+    })
+}
+pub(super) fn posw<P: WorldPos3>(w: &mut BinaryWriter<'_>, p: P) -> Result<(), PhysicsError> {
+    d3w(w, p.to_dvec3())
+}
+pub(super) fn posr<P: WorldPos3>(r: &mut BinaryReader<'_>) -> Result<P, PhysicsError> {
+    let raw = d3r(r)?;
+    let value = P::from_dvec3(raw);
+    finite(valid_pos(value))?;
+    check(value.to_dvec3() == raw)?;
+    Ok(value)
+}
+
+fn encode_state3<P: WorldPos3>(w: &mut BinaryWriter<'_>, s: &State<P>) -> Result<(), PhysicsError> {
+    w.u64(s.tick)?;
+    v3w(w, s.gravity)?;
+    let mut c = Vec::new();
+    baryx_core::binary::encode_solver_config(
+        &mut c,
+        SolverConfig {
+            simd_mode: SimdMode::Auto,
+            ..s.config
+        },
+    )?;
+    w.u64(c.len() as u64)?;
+    w.bytes(&c)?;
+    // The shared v1 config stores the low word of this usize.
+    w.u32(((s.config.min_parallel_color_constraints as u64) >> 32) as u32)?;
+    pool(w, &s.ids.body)?;
+    pool(w, &s.ids.shape)?;
+    pool(w, &s.ids.joint)?;
+    pool(w, &s.chunks.ids)?;
+    w.u64(s.slots.len() as u64)?;
+    for i in 0..s.slots.len() {
+        let x = *s.slots.get(i).ok_or(PhysicsError::BinaryMalformed)?;
+        for v in [x.set_index, x.local_index, x.type_and_flags, x.shape_count] {
+            w.u32(v)?;
+        }
+    }
+    w.u64(s.users.len() as u64)?;
+    for i in 0..s.users.len() {
+        w.u64(*s.users.get(i).ok_or(PhysicsError::BinaryMalformed)?)?;
+    }
+    w.u64(s.shapes.len() as u64)?;
+    for i in 0..s.shapes.len() {
+        let x = s.shapes.get(i).ok_or(PhysicsError::BinaryMalformed)?;
+        idw(w, x.id.raw())?;
+        idw(w, x.owner.raw())?;
+        w.u8(x.next.is_some() as u8)?;
+        if let Some(n) = x.next {
+            idw(w, n.raw())?;
+        }
+        w.u8(x.desc.is_some() as u8)?;
+        if let Some(d) = &x.desc {
+            encode_desc(w, d)?;
+        }
+        w.u8(x.proxy_owner as u8)?;
+    }
+    encode_sets(w, s)?;
+    encode_links(w, &s.links)?;
+    encode_contacts(w, &s.contacts)?;
+    encode_pending(w, &s.pending)?;
+    w.u64(s.continuous.len() as u64)?;
+    for &id in &s.continuous {
+        idw(w, id.raw())?;
+    }
+    w.u64(s.pending_moves.len() as u64)?;
+    for m in &s.pending_moves {
+        idw(w, m.body_id.raw())?;
+        posw(w, m.prev_pose.p)?;
+        qw(w, m.prev_pose.q)?;
+        w.u64(m.user_data)?;
+        posw(w, m.pose.p)?;
+        qw(w, m.pose.q)?;
+        v3w(w, m.linear_velocity)?;
+        v3w(w, m.angular_velocity)?;
+        w.u8(m.went_to_sleep as u8)?;
+        w.u8(m.woke_up as u8)?;
+        w.u8(m.teleported as u8)?;
+    }
+    Ok(())
+}
+fn decode_state3<P: WorldPos3>(
+    r: &mut BinaryReader<'_>,
+    l: BinaryLimits,
+) -> Result<State<P>, PhysicsError> {
+    let tick = r.u64()?;
+    let gravity = v3r(r)?;
+    let n = count(r, 4096)?;
+    let config_bytes = r.bytes(n)?;
+    let mut config = baryx_core::binary::decode_solver_config(config_bytes)?;
+    let mut canonical = Vec::new();
+    baryx_core::binary::encode_solver_config(&mut canonical, config)?;
+    check(config_bytes == canonical && config.simd_mode == SimdMode::Auto)?;
+    let high = u64::from(r.u32()?) << 32;
+    config.min_parallel_color_constraints =
+        usize::try_from(high | config.min_parallel_color_constraints as u64)
+            .map_err(|_| PhysicsError::CapacityExceeded)?;
+    let body_ids = pool_read(r, l.max_bodies)?;
+    let shape_ids = pool_read(r, l.max_shapes)?;
+    let joint_ids = pool_read(r, l.max_joints)?;
+    let chunk_ids = pool_read(r, l.max_bodies)?;
+    let nb = records(r, l.max_bodies, 16)?;
+    let mut slots = PagedCowVec::new();
+    slots.try_resize_default(nb)?;
+    for i in 0..nb {
+        let x = BodySlot {
+            set_index: r.u32()?,
+            local_index: r.u32()?,
+            type_and_flags: r.u32()?,
+            shape_count: r.u32()?,
+        };
+        *slots.get_mut(i).ok_or(PhysicsError::BinaryMalformed)? = x;
+    }
+    let nu = records(r, l.max_bodies, 8)?;
+    let mut users = PagedCowVec::new();
+    users.try_resize_default(nu)?;
+    for i in 0..nu {
+        *users.get_mut(i).ok_or(PhysicsError::BinaryMalformed)? = r.u64()?;
+    }
+    let ns = records(r, l.max_shapes, 19)?;
+    let mut shapes = PagedCowVec::new();
+    shapes.try_resize_default(ns)?;
+    for i in 0..ns {
+        let id = shape_id(r)?;
+        let owner = body(r)?;
+        let next = if flag(r)? { Some(shape_id(r)?) } else { None };
+        let desc = if flag(r)? {
+            Some(decode_desc(r, l)?)
+        } else {
+            None
+        };
+        let po = match r.u8()? {
+            0 => ProxyOwner::Disabled,
+            1 => ProxyOwner::Awake,
+            2 => ProxyOwner::Inactive,
+            _ => return Err(PhysicsError::BinaryMalformed),
+        };
+        *shapes.get_mut(i).ok_or(PhysicsError::BinaryMalformed)? = ShapeSlot3d {
+            sqrt_friction: desc.as_ref().map_or(0., |d| sqrt_f32(d.friction)),
+            desc,
+            id,
+            owner,
+            next,
+            proxy_owner: po,
+        };
+    }
+    let (static_set, disabled_set, awake_set, sleeping) = decode_sets(r, l)?;
+    let links = decode_links(r, l)?;
+    let contacts = decode_contacts(r, l)?;
+    let pending = decode_pending(r, l)?;
+    let continuous_n = records(r, l.max_bodies, 8)?;
+    let mut continuous = vec_reserve(continuous_n)?;
+    for _ in 0..continuous_n {
+        continuous.push(body(r)?);
+    }
+    let move_n = records(r, l.max_bodies, 100)?;
+    let mut pending_moves = vec_reserve(move_n)?;
+    for _ in 0..move_n {
+        let id = body(r)?;
+        let p = posr(r)?;
+        let q = qr(r)?;
+        pending_moves.push(BodyMoveRecord3d {
+            body_id: id,
+            user_data: r.u64()?,
+            prev_pose: BodyPose3d { p, q },
+            pose: BodyPose3d {
+                p: posr(r)?,
+                q: qr(r)?,
+            },
+            linear_velocity: v3r(r)?,
+            angular_velocity: v3r(r)?,
+            went_to_sleep: flag(r)?,
+            woke_up: flag(r)?,
+            teleported: flag(r)?,
+        });
+    }
+    let mut sets = Sets::default();
+    sets.awake_set = awake_set;
+    sets.replace_sleeping_directory(sleeping);
+    let mut cold = Sets::default();
+    cold.static_set = static_set;
+    cold.disabled_set = disabled_set;
+    let ids = Arc::new(Ids {
+        planes: Vec::new(),
+        compounds: Default::default(),
+        body: body_ids,
+        shape: shape_ids,
+        joint: joint_ids,
+    });
+    Ok(State {
+        tick,
+        gravity,
+        config,
+        ignored: Default::default(),
+        pending_moves,
+        ids,
+        slots,
+        shapes,
+        users,
+        sets,
+        cold: Arc::new(cold),
+        continuous,
+        custom: Default::default(),
+        passage: Default::default(),
+        chunks: Arc::new(Chunks {
+            revision: 0,
+            ids: chunk_ids,
+            entries: Vec::new(),
+            tree: Default::default(),
+        }),
+        queue: Vec::new(),
+        watermark: None,
+        links,
+        contacts,
+        pending,
+        #[cfg(feature = "articulation")]
+        trees: Default::default(),
+    })
+}
+type Sections<'a> = (&'a [u8], &'a [u8], &'a [u8]);
+fn sections(payload: &[u8]) -> Res<Sections<'_>> {
     let mut r = BinaryReader::new(payload);
-    let mut meta = None;
-    let mut ext = None;
+    let mut m = None;
+    let mut s = None;
+    let mut e = None;
     while r.remaining() != 0 {
         let tag = r.u32()?;
-        let version = r.u16()?;
-        if version != 1 || r.u16()? != 0 {
+        if r.u16()? != 1 || r.u16()? != 0 {
             return Err(PhysicsError::BinaryMalformed);
         }
-        let len = usize::try_from(r.u64()?).map_err(|_| PhysicsError::CapacityExceeded)?;
-        let value = r.bytes(len)?;
+        let n = usize::try_from(r.u64()?).map_err(|_| PhysicsError::CapacityExceeded)?;
+        let b = r.bytes(n)?;
         match tag {
-            META if meta.is_none() => meta = Some(value),
-            EXTENSIONS if ext.is_none() => ext = Some(value),
+            META if m.is_none() => m = Some(b),
+            STATE if s.is_none() => s = Some(b),
+            EXTENSIONS if e.is_none() => e = Some(b),
             _ => return Err(PhysicsError::BinaryMalformed),
         }
     }
     Ok((
-        meta.ok_or(PhysicsError::BinaryMalformed)?,
-        ext.ok_or(PhysicsError::BinaryMalformed)?,
+        m.ok_or(PhysicsError::BinaryMalformed)?,
+        s.ok_or(PhysicsError::BinaryMalformed)?,
+        e.ok_or(PhysicsError::BinaryMalformed)?,
     ))
+}
+fn encode_meta<P: WorldPos3>(w: &World3dCore<P>, out: &mut Vec<u8>) -> Result<(), PhysicsError> {
+    let mut x = BinaryWriter::new(out);
+    x.bytes(&w.state_digest(DigestMode::ExactInternal)?)?;
+    x.u8(w.limits.is_some() as u8)?;
+    if let Some((a, b, c)) = w.limits {
+        x.u64(a as u64)?;
+        x.u64(b as u64)?;
+        x.u64(c as u64)?;
+        x.u64(w.pages as u64)?;
+    }
+    Ok(())
+}
+type Budget = (usize, usize, usize, usize);
+fn decode_meta(r: &mut BinaryReader<'_>) -> Result<([u8; 32], Option<Budget>), PhysicsError> {
+    let d = r
+        .bytes(32)?
+        .try_into()
+        .map_err(|_| PhysicsError::BinaryMalformed)?;
+    let lim = if flag(r)? {
+        Some((
+            usize::try_from(r.u64()?).map_err(|_| PhysicsError::CapacityExceeded)?,
+            usize::try_from(r.u64()?).map_err(|_| PhysicsError::CapacityExceeded)?,
+            usize::try_from(r.u64()?).map_err(|_| PhysicsError::CapacityExceeded)?,
+            usize::try_from(r.u64()?).map_err(|_| PhysicsError::CapacityExceeded)?,
+        ))
+    } else {
+        None
+    };
+    if r.remaining() != 0 {
+        return Err(PhysicsError::BinaryMalformed);
+    }
+    Ok((d, lim))
+}
+
+mod shapes;
+use shapes::*;
+pub(super) use shapes::{decode_desc, encode_desc};
+
+mod constraints;
+use constraints::*;
+#[cfg(feature = "articulation")]
+pub(super) use constraints::{decode_limit, encode_limit};
+
+mod bodies;
+use bodies::*;
+
+mod streaming;
+use streaming::*;
+
+mod bindings;
+mod extensions;
+mod validate;
+use foundation::binary::capability;
+fn capabilities<P: WorldPos3>(s: &State<P>, extensions: bool) -> u32 {
+    let mut flags = 0;
+    if extensions {
+        flags |= capability::EXTENSIONS;
+    }
+    if !s.custom.is_empty() {
+        flags |= capability::CUSTOM_CONSTRAINTS;
+    }
+    if s.chunks.ids.epoch() != 0 || !s.queue.is_empty() || s.watermark.is_some() {
+        flags |= capability::STREAMING_CHUNKS;
+    }
+    #[cfg(feature = "articulation")]
+    if s.trees.persisted() {
+        flags |= capability::ARTICULATION;
+    }
+    flags
 }
 #[allow(private_bounds)]
 impl<P: WorldPos3 + BinaryKind> World3dCore<P> {
-    /// Encodes a deterministic authenticated BARYXWLD v1 frame.
-    pub fn encode_binary_state(&self, out: &mut Vec<u8>) -> Result<(), PhysicsError> {
-        if self.s.ids.body.live_count() != 0
-            || self.s.ids.shape.live_count() != 0
-            || self.s.ids.joint.live_count() != 0
-            || self.s.chunks.ids.live_count() != 0
-        {
-            return Err(PhysicsError::BinaryCapabilityMissing);
-        }
-        let mut payload = Vec::new();
-        let mut meta = Vec::new();
-        let mut mw = BinaryWriter::new(&mut meta);
-        mw.bytes(&self.state_digest(DigestMode::ExactInternal)?)?;
-        mw.u64(self.s.tick)?;
-        mw.finite_f32(self.s.gravity.x)?;
-        mw.finite_f32(self.s.gravity.y)?;
-        mw.finite_f32(self.s.gravity.z)?;
-        let mut config = Vec::new();
-        baryx_core::binary::encode_solver_config(&mut config, self.s.config)?;
-        mw.u32(config.len() as u32)?;
-        mw.bytes(&config)?;
-        mw.u64(self.s.ids.body.live_count() as u64)?;
-        mw.u64(self.s.ids.shape.live_count() as u64)?;
-        mw.u64(self.s.ids.joint.live_count() as u64)?;
-        mw.u64(self.s.chunks.ids.live_count() as u64)?;
-        pool(&mut mw, &self.s.ids.body)?;
-        pool(&mut mw, &self.s.ids.shape)?;
-        pool(&mut mw, &self.s.ids.joint)?;
-        pool(&mut mw, &self.s.chunks.ids)?;
-        append_section(&mut payload, META, 1, &meta)?;
-        let states: Vec<&dyn baryx_core::extension::WorldExtension> = self
-            .extensions
-            .iter()
-            .map(|e| e.as_ref() as &dyn baryx_core::extension::WorldExtension)
-            .collect();
-        let mut ext = Vec::new();
-        baryx_core::binary::encode_extensions(&states, &mut ext)?;
-        append_section(&mut payload, EXTENSIONS, 1, &ext)?;
-        let caps = if self.extensions.is_empty() {
-            0
-        } else {
-            baryx_foundation::binary::capability::EXTENSIONS
-        };
-        if !self.s.custom.is_empty() {
-            return Err(PhysicsError::BinaryCapabilityMissing);
-        }
-        encode_frame(out, P::KIND, caps, &payload)
+    /// Encode BARYXWLD v1. SIMD dispatch is local to each peer and encoded as Auto.
+    pub fn encode_binary_state(&self, out: &mut Vec<u8>) -> Res {
+        self.encode_binary_state_with_registry(out, &CustomConstraintRegistry3d::new())
     }
-
-    /// Encodes a state after a caller has supplied the registry for custom constraints.
+    /// Encode a complete world with explicit codecs for all live application blocks.
     pub fn encode_binary_state_with_registry(
         &self,
         out: &mut Vec<u8>,
         registry: &CustomConstraintRegistry3d,
-    ) -> Result<(), PhysicsError> {
-        if !self.s.custom.is_empty() && registry.is_empty() {
-            return Err(PhysicsError::BinaryCapabilityMissing);
+    ) -> Res {
+        let caps = capabilities(&self.s, !self.extensions.is_empty());
+        let mut meta = Vec::new();
+        encode_meta(self, &mut meta)?;
+        let mut state = Vec::new();
+        let w = &mut BinaryWriter::new(&mut state);
+        encode_state3(w, &self.s)?;
+        encode_stream(w, &self.s)?;
+        #[cfg(feature = "articulation")]
+        if caps & capability::ARTICULATION != 0 {
+            self.s.trees.encode(w, &self.s.passage)?;
         }
-        self.encode_binary_state(out)
+        bindings::encode(w, &self.s)?;
+        self.s.custom.encode(w, registry)?;
+        let mut payload = Vec::new();
+        append_section(&mut payload, META, 1, &meta)?;
+        append_section(&mut payload, STATE, 1, &state)?;
+        append_section(&mut payload, EXTENSIONS, 1, &extensions::encode(self)?)?;
+        encode_frame(out, P::KIND, caps, &payload)
     }
-    /// Decodes a state frame using default defensive limits.
-    pub fn decode_binary_state(&mut self, bytes: &[u8]) -> Result<(), PhysicsError> {
+    /// Atomically install a complete world under default defensive limits.
+    pub fn decode_binary_state(&mut self, bytes: &[u8]) -> Res {
         self.decode_binary_state_with_limits(bytes, BinaryLimits::default())
     }
-    /// Decodes a state frame transactionally. Non-empty topology requires the topology codec.
-    pub fn decode_binary_state_with_limits(
-        &mut self,
-        bytes: &[u8],
-        limits: BinaryLimits,
-    ) -> Result<(), PhysicsError> {
-        let frame = decode_frame(bytes, P::KIND, limits)?;
-        let (meta, ext) = read_sections(frame.payload)?;
-        let mut r = BinaryReader::new(meta);
-        let digest: [u8; 32] = r
-            .bytes(32)?
-            .try_into()
-            .map_err(|_| PhysicsError::BinaryMalformed)?;
-        let tick = r.u64()?;
-        let gravity = Vec3::new(r.finite_f32()?, r.finite_f32()?, r.finite_f32()?);
-        let config_len = usize::try_from(r.u32()?).map_err(|_| PhysicsError::CapacityExceeded)?;
-        let config = baryx_core::binary::decode_solver_config(r.bytes(config_len)?)?;
-        let bodies = usize::try_from(r.u64()?).map_err(|_| PhysicsError::CapacityExceeded)?;
-        let shapes = usize::try_from(r.u64()?).map_err(|_| PhysicsError::CapacityExceeded)?;
-        let joints = usize::try_from(r.u64()?).map_err(|_| PhysicsError::CapacityExceeded)?;
-        let chunks = usize::try_from(r.u64()?).map_err(|_| PhysicsError::CapacityExceeded)?;
-        if bodies > limits.max_bodies || shapes > limits.max_shapes || joints > limits.max_joints {
-            return Err(PhysicsError::CapacityExceeded);
-        }
-        let body_ids = pool_read(&mut r, limits.max_bodies)?;
-        let shape_ids = pool_read(&mut r, limits.max_shapes)?;
-        let joint_ids = pool_read(&mut r, limits.max_joints)?;
-        let chunk_ids = pool_read(&mut r, limits.max_shapes)?;
-        if r.remaining() != 0 {
-            return Err(PhysicsError::BinaryMalformed);
-        }
-        let current = self.state_digest(DigestMode::ExactInternal)?;
-        if bodies != 0 || shapes != 0 || joints != 0 || chunks != 0 {
-            if current != digest {
-                return Err(PhysicsError::InvalidParameter);
-            }
-            self.restore_binary_extensions(ext)?;
-            return Ok(());
-        }
-        let records = baryx_core::binary::decode_extensions(ext)?;
-        if !records.is_empty() {
-            self.restore_binary_extensions(ext)?;
-        }
-        config.validate()?;
-        self.s.gravity = gravity;
-        self.s.config = config;
-        self.s.tick = tick;
-        self.s.ids = Arc::new(Ids {
-            planes: Vec::new(),
-            compounds: Default::default(),
-            body: body_ids,
-            shape: shape_ids,
-            joint: joint_ids,
-        });
-        Arc::make_mut(&mut self.s.chunks).ids = chunk_ids;
-        Ok(())
+    /// Decode without application constraints under explicit defensive limits.
+    pub fn decode_binary_state_with_limits(&mut self, bytes: &[u8], limits: BinaryLimits) -> Res {
+        self.decode_binary_state_with_registry_and_limits(
+            bytes,
+            &CustomConstraintRegistry3d::new(),
+            limits,
+        )
     }
-
-    /// Decodes a state after validating registered custom-constraint codecs.
+    /// Reconstruct application constraints from an independent receiver registry.
     pub fn decode_binary_state_with_registry(
         &mut self,
         bytes: &[u8],
         registry: &CustomConstraintRegistry3d,
-    ) -> Result<(), PhysicsError> {
-        let _ = registry;
-        self.decode_binary_state(bytes)
+    ) -> Res {
+        self.decode_binary_state_with_registry_and_limits(bytes, registry, BinaryLimits::default())
     }
-    fn restore_binary_extensions(&mut self, bytes: &[u8]) -> Result<(), PhysicsError> {
-        let records = baryx_core::binary::decode_extensions(bytes)?;
-        if records.len() != self.extensions.len()
-            || self.extensions.iter().zip(&records).any(|(e, r)| {
-                e.extension_id() != r.extension_id || e.schema_version() != r.schema_version
-            })
-        {
+    /// Stage and verify the full frame, including registered Tier-1 extensions, before publication.
+    pub fn decode_binary_state_with_registry_and_limits(
+        &mut self,
+        bytes: &[u8],
+        registry: &CustomConstraintRegistry3d,
+        limits: BinaryLimits,
+    ) -> Res {
+        let frame = decode_frame(bytes, P::KIND, limits)?;
+        let caps = frame.required_capabilities;
+        let supported =
+            capability::EXTENSIONS | capability::STREAMING_CHUNKS | capability::CUSTOM_CONSTRAINTS;
+        #[cfg(feature = "articulation")]
+        let supported = supported | capability::ARTICULATION;
+        if caps & !supported != 0 {
             return Err(PhysicsError::BinaryCapabilityMissing);
         }
-        self.edit_extensions(|i, e| e.restore_tier1(&records[i].payload))
+        check(limits.max_sections >= 3)?;
+        let (meta, state, ext) = sections(frame.payload)?;
+        let (digest, budget) = decode_meta(&mut BinaryReader::new(meta))?;
+        let r = &mut BinaryReader::new(state);
+        let mut s = decode_state3::<P>(r, limits)?;
+        decode_stream(r, limits, &mut s)?;
+        #[cfg(feature = "articulation")]
+        if caps & capability::ARTICULATION != 0 {
+            trees::Trees::decode(r, limits, &mut s)?;
+        }
+        bindings::decode(r, limits, &mut s)?;
+        s.custom = custom::Custom::decode(r, limits, registry, &s)?;
+        if r.remaining() != 0 || caps != capabilities(&s, BinaryReader::new(ext).u32()? != 0) {
+            return Err(PhysicsError::BinaryMalformed);
+        }
+        s.config.simd_mode = self.s.config.simd_mode;
+        let mut staged = Self { s, ..Self::new() };
+        validate::restore(&mut staged, budget, limits)?;
+        extensions::commit(self, staged, ext, digest, limits)
     }
 }

@@ -82,6 +82,24 @@ pub(super) struct PendingEvents {
     sensor_order: Vec<usize>,
 }
 impl PendingEvents {
+    pub(super) fn from_binary(contacts: Vec<ContactEvent>, sensors: Vec<SensorEvent>) -> Self {
+        let mut out = Self::default();
+        for e in contacts {
+            out.events
+                .push_contact_end(e.shape_a, e.shape_b, e.body_a, e.body_b);
+        }
+        for e in sensors {
+            out.events.push_sensor_exit(
+                e.sensor_shape,
+                e.visitor_shape,
+                e.sensor_body,
+                e.visitor_body,
+            );
+        }
+        out.contact_order.extend(0..out.events.contacts().len());
+        out.sensor_order.extend(0..out.events.sensors().len());
+        out
+    }
     fn push(&mut self, p: &Pair) {
         if let Some(i) = p.sensor {
             let key = (p.shapes[i], p.shapes[1 - i]);
@@ -145,6 +163,31 @@ pub(super) struct Contacts {
     eight: Vec<[Warm; 8]>,
 }
 impl Contacts {
+    // Storage offsets and solver row offsets are rebuilt from live pairs.
+    pub(super) fn push_binary(
+        &mut self,
+        shapes: [ShapeId; 2],
+        bodies: [BodyId; 2],
+        sensor: Option<usize>,
+        touching: bool,
+        warm: &[Warm],
+    ) -> Res {
+        check(warm.len() <= 8)?;
+        self.add(
+            Pair {
+                key: PairKey::new(shapes[0].index, shapes[1].index),
+                shapes,
+                bodies,
+                sensor,
+                touching,
+                count: warm.len() as u8,
+                start: 0,
+                storage: Storage::Inline1(Warm::default()),
+            },
+            warm,
+        );
+        Ok(())
+    }
     pub(super) fn len(&self) -> usize {
         self.pairs.len() - self.retired
     }

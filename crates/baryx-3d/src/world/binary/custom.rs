@@ -1,0 +1,127 @@
+//! Solver rows and registration order are independent of application state.
+use super::*;
+use crate::world::binary::{body, count, records, vec_reserve};
+use foundation::binary::{BinaryLimits, BinaryReader, BinaryWriter};
+impl Custom {
+    pub(in crate::world) fn encode(
+        &self,
+        w: &mut BinaryWriter<'_>,
+        reg: &CustomConstraintRegistry3d,
+    ) -> Res {
+        w.u64(self.next)?;
+        w.u64(self.blocks.len() as u64)?;
+        for b in &self.blocks {
+            let mut payload = Vec::new();
+            let mut found = None;
+            for codec in &reg.codecs {
+                payload.clear();
+                if codec.encode_payload(b.object.as_any(), &mut payload)? {
+                    found = Some(codec);
+                    break;
+                }
+            }
+            let codec = found.ok_or(PhysicsError::BinaryCapabilityMissing)?;
+            codec.validate_payload(&payload)?;
+            w.u32(codec.codec_id())?;
+            w.u32(codec.schema_version())?;
+            w.u64(b.id.0)?;
+            w.u32(b.ordinal)?;
+            w.u64(b.object.bodies().len() as u64)?;
+            for id in b.object.bodies() {
+                w.u64(id.raw())?;
+            }
+            w.u64(b.count as u64)?;
+            for row in &b.rows[..b.count] {
+                for f in [
+                    row.impulse,
+                    row.effective_mass,
+                    row.bias,
+                    row.min_impulse,
+                    row.max_impulse,
+                    row.softness.mass_scale,
+                    row.softness.bias_rate,
+                    row.softness.impulse_scale,
+                ] {
+                    w.finite_f32(f)?;
+                }
+            }
+            w.u64(payload.len() as u64)?;
+            w.bytes(&payload)?;
+        }
+        Ok(())
+    }
+    pub(in crate::world) fn decode<P: WorldPos3>(
+        r: &mut BinaryReader<'_>,
+        limits: BinaryLimits,
+        reg: &CustomConstraintRegistry3d,
+        s: &State<P>,
+    ) -> Res<Self> {
+        let next = r.u64()?;
+        let n = records(r, limits.max_joints, 84)?;
+        let mut blocks = vec_reserve(n)?;
+        for _ in 0..n {
+            let key = (r.u32()?, r.u32()?);
+            let codec = reg
+                .codecs
+                .iter()
+                .find(|x| (x.codec_id(), x.schema_version()) == key)
+                .ok_or(PhysicsError::BinaryCapabilityMissing)?;
+            let id = UserConstraintId(r.u64()?);
+            let ordinal = r.u32()?;
+            check(id.0 < next && blocks.last().is_none_or(|b: &Block| b.id.0 < id.0))?;
+            let n = records(r, limits.max_bodies, 8)?;
+            let mut ids = vec_reserve(n)?;
+            let mut dynamic = false;
+            let mut seen = alloc::collections::BTreeSet::new();
+            for _ in 0..n {
+                let id = body(r)?;
+                check(seen.insert(id))?;
+                dynamic |= s.slot(id)?.body_type() == BodyType::Dynamic;
+                ids.push(id);
+            }
+            check(dynamic)?;
+            let nr = count(r, 6)?;
+            check(nr > 0)?;
+            let mut rows = [ConstraintRow::default(); 6];
+            for row in &mut rows[..nr] {
+                row.impulse = r.finite_f32()?;
+                row.effective_mass = r.finite_f32()?;
+                row.bias = r.finite_f32()?;
+                row.min_impulse = r.finite_f32()?;
+                row.max_impulse = r.finite_f32()?;
+                row.softness.mass_scale = r.finite_f32()?;
+                row.softness.bias_rate = r.finite_f32()?;
+                row.softness.impulse_scale = r.finite_f32()?;
+            }
+            validate(&rows[..nr])?;
+            let len = count(r, limits.max_total_bytes)?;
+            let bytes = r.bytes(len)?;
+            codec.validate_payload(bytes)?;
+            let object = codec.decode_payload(&ids, bytes)?.0;
+            check(
+                object.bodies() == ids
+                    && object.row_count() == nr
+                    && object.block_order() == ordinal,
+            )?;
+            let mut owners = Vec::new();
+            dependencies(object.as_ref(), s, &mut owners)?;
+            blocks.push(Block {
+                id,
+                ordinal,
+                object,
+                rows,
+                count: nr,
+                owners,
+                ends: Vec::new(),
+                steps: 0,
+                iters: 0,
+                h: 0.,
+            });
+        }
+        Ok(Self {
+            next,
+            blocks,
+            order: Vec::new(),
+        })
+    }
+}
