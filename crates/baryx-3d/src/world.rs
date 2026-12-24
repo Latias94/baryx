@@ -18,7 +18,10 @@ mod commands;
 pub use commands::*;
 mod breakage;
 mod ccd;
+mod compound;
 mod contacts;
+mod planes;
+pub use compound::CompoundHandle3d;
 #[cfg(feature = "articulation")]
 mod trees;
 #[cfg(feature = "articulation")]
@@ -103,6 +106,9 @@ impl ShapeSlot3d {
 }
 #[derive(Clone, Default)]
 struct Ids {
+    // Shared by State::copy_to along with the shape allocator.
+    planes: Vec<ShapeId>,
+    compounds: compound::Bindings,
     body: IdPool,
     shape: IdPool,
     joint: IdPool,
@@ -217,6 +223,9 @@ impl<P: WorldPos3> State<P> {
     }
 }
 fn proxy_bounds<P: WorldPos3>(sim: &BodySim3d<P>, d: &ShapeDesc3d, distance: f32) -> Aabb3 {
+    if matches!(d.shape, Shape3d::HalfSpace(_)) {
+        return Aabb3::EMPTY;
+    }
     let a = d.shape.compute_aabb(pose(sim, sim.position, d));
     let pad = Vec3::splat(distance * 0.5);
     sim.position
@@ -626,7 +635,10 @@ impl<P: WorldPos3> World3dCore<P> {
         let filter = sh.data().filter;
         let p = self.proxies_by_shape[id.index as usize];
         let old_owner = sh.proxy_owner;
+        let plane = matches!(sh.data().shape, Shape3d::HalfSpace(_));
         let bounds = bounds(&self.s, sh);
+        let register = plane && bounds.is_some() && slot.set_index == SET_STATIC;
+        let bounds = bounds.filter(|_| !plane);
         if !awake {
             self.broad.cold_changed = true;
         }
@@ -660,6 +672,7 @@ impl<P: WorldPos3> World3dCore<P> {
             None
         };
         self.proxies_by_shape[id.index as usize] = new;
+        self.s.register_plane(id, register);
         let owner = if new.is_none() {
             ProxyOwner::Disabled
         } else if awake {
@@ -801,6 +814,9 @@ impl<P: WorldPos3> World3dCore<P> {
         self.reset_links(id);
     }
     fn validate_bounds(&self, b: &BodySim3d<P>, d: &ShapeDesc3d) -> Res<Aabb3> {
+        if matches!(d.shape, Shape3d::HalfSpace(_)) {
+            return Ok(Aabb3::EMPTY);
+        }
         let bounds = proxy_bounds(b, d, self.s.config.speculative_distance);
         finite(bounds.min.is_finite() && bounds.max.is_finite())?;
         if !bounds.intersects(bounds) {
@@ -921,6 +937,7 @@ impl<P: WorldPos3> World3dCore<P> {
             }
         }
         self.s.passage.detach(id, owner);
+        Arc::make_mut(&mut self.s.ids).compounds.detach(owner, id);
         *self.shape_mut(id)? = Default::default();
         Arc::make_mut(&mut self.s.ids)
             .shape
@@ -1057,6 +1074,7 @@ impl<P: WorldPos3> World3dCore<P> {
             }
             self.dirty = true;
             self.broad.cold_changed |= !awake;
+            self.s.register_plane(sh, false);
             self.s.passage.detach(sh, id);
             *self.shape_mut(sh)? = Default::default();
             Arc::make_mut(&mut self.s.ids)
@@ -1081,6 +1099,7 @@ impl<P: WorldPos3> World3dCore<P> {
             self.s.pending_moves.remove(i);
         }
         self.s.ignored.retire(id);
+        Arc::make_mut(&mut self.s.ids).compounds.retire(id);
         self.s.custom.remove_body(id, &mut self.islands);
         self.s.passage.remove_body(id);
         self.take(slot)?;
@@ -1094,6 +1113,14 @@ impl<P: WorldPos3> World3dCore<P> {
         let s = self.s.editable(id)?;
         let b = self.s.sim(s);
         self.validate_pose(b, b.position, b.rotation)?;
+        if ty != BodyType::Static && s.body_type() == BodyType::Static {
+            let mut cursor = b.head;
+            while let Some(id) = cursor {
+                let sh = self.s.shape(id)?;
+                check(!matches!(sh.data().shape, Shape3d::HalfSpace(_)))?;
+                cursor = sh.next;
+            }
+        }
         let mass = self.proposed_mass(s, ty, None, None)?;
         if enabled && ty == BodyType::Static {
             self.plan_static_body(*b)?;
@@ -1642,6 +1669,7 @@ fn parallel(v: Vec3, m: f32) -> SymMat3 {
 }
 fn validate_shape(d: &mut ShapeDesc3d, ty: BodyType) -> Res {
     d.shape.validate()?;
+    check(ty == BodyType::Static || !matches!(d.shape, Shape3d::HalfSpace(_)))?;
     if ty == BodyType::Dynamic && d.shape.is_concave() {
         return Err(PhysicsError::ConcaveDynamicBody);
     }

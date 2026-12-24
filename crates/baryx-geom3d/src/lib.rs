@@ -39,6 +39,12 @@
 
 extern crate alloc;
 
+mod compound;
+pub use compound::*;
+mod half_space;
+mod tapered_capsule;
+pub use half_space::*;
+pub use tapered_capsule::*;
 pub mod cooked;
 pub mod gjk;
 pub mod heightfield;

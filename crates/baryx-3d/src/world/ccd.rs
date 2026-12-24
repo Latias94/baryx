@@ -276,6 +276,8 @@ fn width(shape: &Shape3d) -> f32 {
         Shape3d::Box(b) => 2. * min_component(b.half_extents),
         Shape3d::Sphere(s) => 2. * s.radius,
         Shape3d::Capsule(c) => 2. * c.radius,
+        Shape3d::HalfSpace(_) => f32::INFINITY,
+        Shape3d::TaperedCapsule(c) => 2. * min_f32(c.radius_a, c.radius_b),
         Shape3d::Cylinder(c) => 2. * min_f32(c.radius, c.half_height),
         _ => geom::MIN_SHAPE_THICKNESS_3D,
     }
@@ -777,6 +779,9 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                 }
             };
             if sweep_static {
+                for plane in &self.s.ids.planes {
+                    test(plane.index, None)
+                }
                 self.inactive
                     .query_aabb_with(area, da.filter, mode, |i| test(i, None));
             }

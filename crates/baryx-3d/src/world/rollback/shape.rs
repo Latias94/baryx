@@ -26,6 +26,18 @@ pub(in crate::world) fn hash_descriptor(h: &mut CanonicalHasher, d: &ShapeDesc3d
 
 pub(in crate::world) fn hash_shape(h: &mut CanonicalHasher, shape: &Shape3d) -> Res {
     match shape {
+        Shape3d::HalfSpace(p) => {
+            h.push_u32(9);
+            h.push_vec3(p.normal)?;
+            h.push_f32(p.offset)?
+        }
+        Shape3d::TaperedCapsule(c) => {
+            h.push_u32(10);
+            h.push_vec3(c.a)?;
+            h.push_vec3(c.b)?;
+            h.push_f32(c.radius_a)?;
+            h.push_f32(c.radius_b)?
+        }
         Shape3d::Sphere(v) => {
             h.push_u32(0);
             h.push_vec3(v.center)?;

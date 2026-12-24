@@ -1,0 +1,237 @@
+//! Editable local geometry. World instances retain an independent shape per child.
+use crate::{MassProperties3d, Shape3d, valid_tf};
+use alloc::vec::Vec;
+use baryx_foundation::{
+    bvh::CollisionFilter,
+    error::PhysicsError,
+    id::IdPool,
+    math::{Aabb3, Mat3, SymMat3, Transform3, Vec3},
+};
+
+/// Stable within a compound. Reusing a vacant slot advances its generation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct CompoundChildId {
+    /// Local slot index.
+    pub index: u32,
+    /// Odd live generation.
+    pub generation: u32,
+}
+/// Physical child descriptor, expressed in the compound frame.
+#[derive(Clone, Debug)]
+pub struct CompoundChild3d {
+    /// Finite geometry.
+    pub shape: Shape3d,
+    /// Pose relative to the compound origin.
+    pub local_transform: Transform3,
+    /// Density multiplier.
+    pub density: f32,
+    /// Coulomb friction.
+    pub friction: f32,
+    /// Coefficient of restitution.
+    pub restitution: f32,
+    /// Bilateral collision masks.
+    pub filter: CollisionFilter,
+}
+impl CompoundChild3d {
+    /// Creates a physical child with default surface material and collision masks.
+    pub fn new(shape: Shape3d, local_transform: Transform3, density: f32) -> Self {
+        Self {
+            shape,
+            local_transform,
+            density,
+            friction: 0.6,
+            restitution: 0.,
+            filter: CollisionFilter::ALL,
+        }
+    }
+}
+/// Editable finite compound with a complete binary AABB hierarchy keyed by slot.
+/// Leaf edits refit only the ancestor path, except when doubling capacity.
+#[derive(Clone, Debug, Default)]
+pub struct MutableCompoundShape3d {
+    ids: IdPool,
+    children: Vec<Option<CompoundChild3d>>,
+    bounds: Vec<Aabb3>,
+    allow_surfaces: bool,
+}
+impl MutableCompoundShape3d {
+    /// Empty dynamic-compatible descriptor.
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Allows finite triangle surfaces for static instances.
+    pub fn new_static() -> Self {
+        Self {
+            allow_surfaces: true,
+            ..Self::default()
+        }
+    }
+    /// Copies the slot allocator, including retired generations, for body binding.
+    pub fn child_ids(&self) -> IdPool {
+        self.ids.clone()
+    }
+    /// Number of live children.
+    pub fn child_count(&self) -> usize {
+        self.ids.live_count()
+    }
+    /// Live children in ascending slot order.
+    pub fn children(&self) -> impl Iterator<Item = (CompoundChildId, &CompoundChild3d)> {
+        self.children.iter().enumerate().filter_map(|(index, c)| {
+            Some((
+                CompoundChildId {
+                    index: index as u32,
+                    generation: self.ids.generation_of(index as u32)?,
+                },
+                c.as_ref()?,
+            ))
+        })
+    }
+    fn refit(&mut self, i: usize, a: Aabb3) {
+        let mut k = self.bounds.len() / 2 + i;
+        self.bounds[k] = a;
+        while k > 1 {
+            k /= 2;
+            self.bounds[k] = self.bounds[2 * k].union(self.bounds[2 * k + 1]);
+        }
+    }
+    fn bounds_for(shape: &Shape3d, t: Transform3) -> Result<Aabb3, PhysicsError> {
+        if !valid_tf(t) {
+            return Err(PhysicsError::InvalidParameter);
+        }
+        let a = shape.compute_aabb(t);
+        if !a.min.is_finite() || !a.max.is_finite() || !a.intersects(a) {
+            return Err(PhysicsError::NonFinite);
+        }
+        Ok(a)
+    }
+    /// Adds a child with the default material and filter.
+    pub fn add_child(
+        &mut self,
+        shape: Shape3d,
+        tf: Transform3,
+        density: f32,
+    ) -> Result<CompoundChildId, PhysicsError> {
+        self.add_child_desc(CompoundChild3d::new(shape, tf, density))
+    }
+    /// Adds a fully configured child. Infinite children have no finite local bounds.
+    pub fn add_child_desc(&mut self, c: CompoundChild3d) -> Result<CompoundChildId, PhysicsError> {
+        c.shape.validate()?;
+        if matches!(c.shape, Shape3d::HalfSpace(_))
+            || !(c.density > 0.
+                && c.density.is_finite()
+                && c.friction >= 0.
+                && c.friction.is_finite()
+                && (0.0..=1.).contains(&c.restitution))
+        {
+            return Err(PhysicsError::InvalidParameter);
+        }
+        if !self.allow_surfaces && c.shape.is_concave() {
+            return Err(PhysicsError::ConcaveDynamicBody);
+        }
+        if !self.allow_surfaces {
+            c.shape.try_mass_properties(c.density)?;
+        }
+        let a = Self::bounds_for(&c.shape, c.local_transform)?;
+        let i = self.ids.next_slot();
+        let old = self.bounds.len() / 2;
+        if i >= old {
+            let size = old
+                .max(1)
+                .checked_mul(if old == 0 { 2 } else { 4 })
+                .ok_or(PhysicsError::CapacityExceeded)?;
+            self.bounds
+                .try_reserve(size - self.bounds.len())
+                .map_err(|_| PhysicsError::CapacityExceeded)?;
+            self.bounds.resize(size, Aabb3::EMPTY);
+            self.bounds.copy_within(old..old * 2, size / 2);
+            for k in (1..size / 2).rev() {
+                self.bounds[k] = self.bounds[2 * k].union(self.bounds[2 * k + 1]);
+            }
+        }
+        self.children
+            .try_reserve(1)
+            .map_err(|_| PhysicsError::CapacityExceeded)?;
+        let (index, generation) = self.ids.try_alloc()?;
+        if i == self.children.len() {
+            self.children.push(None)
+        }
+        self.children[i] = Some(c);
+        self.refit(i, a);
+        Ok(CompoundChildId { index, generation })
+    }
+    /// Removes a live child and returns its descriptor.
+    pub fn remove_child(&mut self, id: CompoundChildId) -> Result<CompoundChild3d, PhysicsError> {
+        if !self.ids.free(id.index, id.generation) {
+            return Err(PhysicsError::InvalidHandle);
+        }
+        self.refit(id.index as usize, Aabb3::EMPTY);
+        self.children[id.index as usize]
+            .take()
+            .ok_or(PhysicsError::InvalidHandle)
+    }
+    /// Refit a single leaf without changing the child handle.
+    pub fn replace_child_transform(
+        &mut self,
+        id: CompoundChildId,
+        tf: Transform3,
+    ) -> Result<(), PhysicsError> {
+        if !self.ids.is_valid(id.index, id.generation) {
+            return Err(PhysicsError::InvalidHandle);
+        }
+        let c = self.children[id.index as usize]
+            .as_mut()
+            .ok_or(PhysicsError::InvalidHandle)?;
+        let a = Self::bounds_for(&c.shape, tf)?;
+        c.local_transform = tf;
+        self.refit(id.index as usize, a);
+        Ok(())
+    }
+    /// Union of world bounds. Translation-only instances use the cached root.
+    pub fn compute_aabb(&self, tf: Transform3) -> Aabb3 {
+        if !valid_tf(tf) || self.child_count() == 0 {
+            return Aabb3::EMPTY;
+        }
+        if tf.q == baryx_foundation::math::Quat::IDENTITY {
+            return Aabb3::from_f64_offset(self.bounds[1], tf.p.into());
+        }
+        self.children().fold(Aabb3::EMPTY, |a, (_, c)| {
+            a.union(c.shape.compute_aabb(Transform3 {
+                p: tf.transform_point(c.local_transform.p),
+                q: tf.q * c.local_transform.q,
+            }))
+        })
+    }
+    /// Aggregate central tensor in child ID order. Surface children have zero mass.
+    pub fn compute_mass_properties(&self, density: f32) -> MassProperties3d {
+        let mut center = Vec3::ZERO;
+        let mut mass = 0.;
+        let mut inertia = SymMat3::ZERO;
+        for (_, c) in self.children() {
+            if c.shape.is_concave() {
+                continue;
+            }
+            let p = c.shape.compute_mass_properties(density * c.density);
+            if p.mass <= 0. {
+                return MassProperties3d::default();
+            }
+            let tf = c.local_transform;
+            let delta = tf.transform_point(p.center) - center;
+            let ratio = p.mass / (mass + p.mass);
+            let m = mass * ratio;
+            let Vec3 { x, y, z } = delta;
+            inertia = inertia
+                + SymMat3::rotate_sym(Mat3::from_quat(tf.q), p.inertia)
+                + SymMat3 {
+                    xx: m * (y * y + z * z),
+                    yy: m * (x * x + z * z),
+                    zz: m * (x * x + y * y),
+                    xy: -m * x * y,
+                    xz: -m * x * z,
+                    yz: -m * y * z,
+                };
+            center += delta * ratio;
+            mass += p.mass;
+        }
+        MassProperties3d::new(mass, center, inertia)
+    }
+}

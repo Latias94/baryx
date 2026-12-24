@@ -386,6 +386,12 @@ impl<P: WorldPos3> World3dCore<P> {
                 });
             }
         }
+        for &id in &self.s.ids.planes {
+            let sh = self.s.by_index(id.index);
+            if let Ok(slot) = self.s.slot(sh.owner) {
+                refine(sh, slot)
+            }
+        }
         if chunks {
             self.s.chunks.visit(a, f.collision, mode, |i| {
                 let sh = self.s.by_index(i);
@@ -403,10 +409,14 @@ impl<P: WorldPos3> World3dCore<P> {
         out.clear();
         self.visit(a, f, true, |sh, b| {
             let d = sh.data();
-            if b.position
-                .conservative_world_aabb(d.shape.compute_aabb(pose(b, b.position, d)))
-                .intersects(a)
-            {
+            let overlaps = match d.shape {
+                Shape3d::HalfSpace(_) => planes::intersects(b, d, a, 0.),
+                _ => b
+                    .position
+                    .conservative_world_aabb(d.shape.compute_aabb(pose(b, b.position, d)))
+                    .intersects(a),
+            };
+            if overlaps {
                 out.push(sh.id);
             }
         });
@@ -525,6 +535,19 @@ impl<P: WorldPos3> World3dCore<P> {
         };
         let mut refine = |sh: &ShapeSlot3d, b: &BodySim3d<P>, proxy: bool| {
             let d = sh.data();
+            if let Shape3d::HalfSpace(h) = d.shape {
+                let n = (b.rotation * d.local_transform.q)
+                    .rotate(h.normal)
+                    .normalize_or_zero();
+                let gap = (o - instance(b, d)).dot(n.to_dvec3()) - h.offset as f64;
+                let speed = dir.to_dvec3().dot(n.to_dvec3());
+                if gap <= 0. {
+                    record(sh, 0., -dir.normalize_or_zero(), 0);
+                } else if speed < 0. && -gap / speed <= max_t {
+                    record(sh, -gap / speed, n, 0);
+                }
+                return;
+            }
             if !proxy
                 && self.proxies_by_shape[sh.id.index as usize].is_none()
                 && !d.shape.is_concave()
@@ -613,6 +636,14 @@ impl<P: WorldPos3> World3dCore<P> {
                 v == 0. || (abs_f32(v) > 1.0e-20 && abs_f32(v) <= 1.0 / f32::MIN_POSITIVE)
             })
         {
+            for &id in &self.s.ids.planes {
+                let sh = self.s.by_index(id.index);
+                if let Ok(slot) = self.s.slot(sh.owner)
+                    && f.accepts(sh, slot)
+                {
+                    refine(sh, self.s.sim(slot), false)
+                }
+            }
             for tree in [&self.awake, &self.inactive] {
                 tree.visit_ray_closest(
                     Ray3d {

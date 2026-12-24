@@ -508,6 +508,11 @@ impl Motion<'_> {
             }
         };
         match b {
+            Shape3d::HalfSpace(h) => {
+                if let Some(hit) = self.plane(*h) {
+                    emit(hit)
+                }
+            }
             Shape3d::HeightField(h) => h.visit(self.bounds(), mode, face),
             Shape3d::Voxels(v) => v.visit(self.bounds(), mode, face),
             Shape3d::TriMesh(m) => m.visit_packets(self.bounds(), mode, false, None, face),
@@ -581,7 +586,8 @@ impl<'a> Motion<'a> {
         mode: SimdMode,
     ) -> Option<Self> {
         let shape = shape.baked();
-        if shape.is_concave()
+        if matches!(shape, Shape3d::HalfSpace(_))
+            || shape.is_concave()
             || shape.validate().is_err()
             || !valid_tf(start)
             || !valid_tf(target)
@@ -655,6 +661,91 @@ impl<'a> Motion<'a> {
         {
             *best = Some(h)
         }
+    }
+    fn plane(&self, h: crate::HalfSpace3d) -> Option<ShapeCastHit3d> {
+        let shape = convex(self.shape, self.mode)?;
+        let n = unit_or(self.target.q.rotate(h.normal), Vec3::Y);
+        let angle = self.angular.length();
+        let motion = wide(self.d);
+        // Only spin transverse to the normal can change support height.
+        let radius = if matches!(self.shape,Shape3d::Sphere(s) if s.center==Vec3::ZERO) {
+            self.arm.length()
+        } else {
+            self.radius
+        };
+        let spin = self.angular.cross(n).length() as f64 * radius as f64;
+        let speed = spin - motion.dot(wide(n));
+        let mut t = 0.;
+        let mut last = None;
+        for _ in 0..self.iterations {
+            let dq = if angle == 0. {
+                Quat::IDENTITY
+            } else {
+                Quat::from_axis_angle(self.angular.normalize_or_zero(), (angle as f64 * t) as f32)
+            };
+            let q = dq * self.start.q;
+            let arm = dq.rotate(self.arm);
+            let v = q.rotate(shape.support(q.inv_rotate(-n))) - n * shape.radius();
+            let mut x = wide(self.start.p) + motion * t + wide(arm - self.arm) + wide(v);
+            let mut gap = (x - self.target_position).dot(wide(n)) - h.offset as f64;
+            if spin == 0. && gap > 0. {
+                if speed <= 0. || gap > speed * self.end as f64 {
+                    return None;
+                }
+                // Match the conservative one-ulp rounding used by convex and axial casts.
+                let time = gap / speed;
+                t = max_f64(time.next_down(), 0.);
+                if angle > 0. {
+                    // Parallel-axis spin preserves height but moves the witness.
+                    let rotation = Quat::from_axis_angle(
+                        self.angular.normalize_or_zero(),
+                        (angle as f64 * time) as f32,
+                    );
+                    x += wide(rotation.rotate(arm + v) - (arm + v));
+                }
+                x += motion * time;
+                gap = 0.;
+            }
+            let y = x - wide(n) * gap;
+            if !x.narrow().is_finite() || !y.narrow().is_finite() {
+                return None;
+            }
+            let status = if gap > 0. && (t == 0. || gap > EPS as f64) {
+                ShapeCastStatus::IterationCap
+            } else if t == 0. && gap < 0. {
+                ShapeCastStatus::InitialOverlap
+            } else if angle == 0. && self.d == Vec3::ZERO {
+                ShapeCastStatus::ZeroMotion
+            } else if t == 0. && n.dot(self.d + self.angular.cross(arm + v)) > 0. {
+                ShapeCastStatus::Separating
+            } else {
+                ShapeCastStatus::Hit
+            };
+            last = Some(ShapeCastHit3d {
+                fraction: flush_subnormal_f32(narrow_down_f32(t)),
+                precise_fraction: t,
+                precise_witnesses: [x, y],
+                witness_query: x.narrow(),
+                witness_target: y.narrow(),
+                contact_normal: n,
+                surface_normal: n,
+                separation: flush_subnormal_f32(gap as f32),
+                translation: (angle == 0.).then_some(self.d),
+                target_id: 0,
+                subshape: 0,
+                feature: FeatureId3d::new(11, 0, 0, false),
+                status,
+                back_face: false,
+            });
+            if status != ShapeCastStatus::IterationCap {
+                return last;
+            }
+            if speed <= 0. || gap > speed * (self.end as f64 - t) {
+                return None;
+            }
+            t += gap / speed;
+        }
+        last
     }
     fn advance(
         &self,
@@ -914,6 +1005,11 @@ pub fn project_point_3d(
         (q + n * r, n)
     };
     let (q, n) = match shape {
+        Shape3d::HalfSpace(h) => (p - h.normal * (p.dot(h.normal) - h.offset), h.normal),
+        Shape3d::TaperedCapsule(c) => {
+            let (x, n, _) = c.project(p);
+            (x, n)
+        }
         Shape3d::Sphere(s) => rounded(s.center, s.radius, Vec3::Y),
         Shape3d::Capsule(c) => rounded(
             segment_point(c.a, c.b, p),
