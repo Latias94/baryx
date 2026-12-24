@@ -64,6 +64,7 @@ impl Default for SimdContactPoint2d {
 pub(crate) struct SimdContactBatch2d {
     pub contact_indices: [u32; WIDE],
     pub lane_count: u8,
+    needs_rolling: bool,
     pub normal_x: [f32; WIDE],
     pub normal_y: [f32; WIDE],
     pub inv_mass_a: [f32; WIDE],
@@ -91,6 +92,7 @@ impl Default for SimdContactBatch2d {
         Self {
             contact_indices: [u32::MAX; WIDE],
             lane_count: 0,
+            needs_rolling: false,
             normal_x: [0.0; WIDE],
             normal_y: [0.0; WIDE],
             inv_mass_a: [0.0; WIDE],
@@ -391,9 +393,11 @@ impl SimdDispatch for WarmStart2dKernel<'_> {
                         w_b = s.add(w_b, s.mul(i_b, cross_b));
                     }
 
-                    let roll = s.load_f32s(&batch.rolling_impulse[off..]);
-                    w_a = s.sub(w_a, s.mul(i_a, roll));
-                    w_b = s.add(w_b, s.mul(i_b, roll));
+                    if batch.needs_rolling {
+                        let roll = s.load_f32s(&batch.rolling_impulse[off..]);
+                        w_a = s.sub(w_a, s.mul(i_a, roll));
+                        w_b = s.add(w_b, s.mul(i_b, roll));
+                    }
                     s.store_f32s(v_ax, &mut vax[off..]);
                     s.store_f32s(v_ay, &mut vay[off..]);
                     s.store_f32s(w_a, &mut wa[off..]);
@@ -855,7 +859,6 @@ impl SimdDispatch for SolveContacts2dKernel<'_> {
                         ),
                         &mut batch.points[1].total_normal_impulse[off..],
                     );
-                    let total_n_imp = s.add(next0, next1);
 
                     let imp_sum = s.add(imp0, imp1);
                     let px = s.mul(imp_sum, nx);
@@ -869,18 +872,19 @@ impl SimdDispatch for SolveContacts2dKernel<'_> {
                     v_by = s.add(v_by, s.mul(m_b, py));
                     w_b = s.add(w_b, s.mul(i_b, ang_b));
 
-                    // Rolling resistance.
-                    let roll_res = s.load_f32s(&batch.rolling_resistance[off..]);
-                    let roll_mass = s.load_f32s(&batch.rolling_mass[off..]);
-                    let old_roll = s.load_f32s(&batch.rolling_impulse[off..]);
-                    let max_roll = s.mul(roll_res, total_n_imp);
-                    let cand_roll = s.sub(old_roll, s.mul(roll_mass, s.sub(w_b, w_a)));
-                    let next_roll = s.min(s.max(cand_roll, s.neg(max_roll)), max_roll);
-                    let d_roll = s.sub(next_roll, old_roll);
-                    s.store_f32s(next_roll, &mut batch.rolling_impulse[off..]);
-                    w_a = s.sub(w_a, s.mul(i_a, d_roll));
-                    w_b = s.add(w_b, s.mul(i_b, d_roll));
-
+                    if batch.needs_rolling {
+                        let total_n_imp = s.add(next0, next1);
+                        let roll_res = s.load_f32s(&batch.rolling_resistance[off..]);
+                        let roll_mass = s.load_f32s(&batch.rolling_mass[off..]);
+                        let old_roll = s.load_f32s(&batch.rolling_impulse[off..]);
+                        let max_roll = s.mul(roll_res, total_n_imp);
+                        let cand_roll = s.sub(old_roll, s.mul(roll_mass, s.sub(w_b, w_a)));
+                        let next_roll = s.min(s.max(cand_roll, s.neg(max_roll)), max_roll);
+                        let d_roll = s.sub(next_roll, old_roll);
+                        s.store_f32s(next_roll, &mut batch.rolling_impulse[off..]);
+                        w_a = s.sub(w_a, s.mul(i_a, d_roll));
+                        w_b = s.add(w_b, s.mul(i_b, d_roll));
+                    }
                     // Coulomb tangent friction per contact point.
                     for pt in &mut batch.points {
                         let rax = s.load_f32s(&pt.r_ax[off..]);
@@ -1106,18 +1110,18 @@ pub(crate) fn solve_2d_step(
     // 1. Prepare SIMD contact batches for colors `0..31` and scalar overflow color `31`.
     for c in 0..(GRAPH_COLOR_COUNT - 1) {
         pairs_by_color[c].clear();
-        scratch.batches_by_color[c].clear();
         let c_indices = &graph.color(c).contacts;
-        if c_indices.is_empty() {
-            continue;
-        }
-        let batch_count = c_indices.len().div_ceil(WIDE);
-        for b in 0..batch_count {
+        let batches = &mut scratch.batches_by_color[c];
+        batches.resize_with(c_indices.len().div_ceil(WIDE), SimdContactBatch2d::default);
+        for (b, batch) in batches.iter_mut().enumerate() {
             let mut pair = ([STATIC_DUMMY_ENCODED; WIDE], [STATIC_DUMMY_ENCODED; WIDE]);
-            scratch.batches_by_color[c].push(SimdContactBatch2d::default());
-            let batch = &mut scratch.batches_by_color[c][b];
             let start = b * WIDE;
             let count = (c_indices.len() - start).min(WIDE);
+            // Only shrinking tails expose previously live lanes as padding.
+            if count < batch.lane_count as usize {
+                *batch = SimdContactBatch2d::default();
+            }
+            batch.needs_rolling = false;
             batch.lane_count = count as u8;
             for lane in 0..count {
                 let ci = c_indices[start + lane];
@@ -1150,9 +1154,18 @@ pub(crate) fn solve_2d_step(
                 batch.restitution[lane] = contact.restitution;
                 bounce[c] |= contact.restitution > 0.;
                 batch.rolling_resistance[lane] = contact.rolling_resistance;
+                let old_roll = warm_scale * contact.manifold.rolling_impulse;
+                batch.rolling_impulse[lane] = old_roll;
+                // A previous warm impulse must still be applied and then undone
+                // by the zero clamp if resistance has since disappeared.
+                let rolling = contact.rolling_resistance != 0.0 || old_roll != 0.0;
+                batch.needs_rolling |= rolling;
                 let k_roll = ba.inv_inertia + bb.inv_inertia;
-                batch.rolling_mass[lane] = if k_roll > 0.0 { 1.0 / k_roll } else { 0.0 };
-                batch.rolling_impulse[lane] = warm_scale * contact.manifold.rolling_impulse;
+                batch.rolling_mass[lane] = if rolling && k_roll > 0.0 {
+                    1.0 / k_roll
+                } else {
+                    0.0
+                };
                 batch.tangent_speed[lane] = contact.tangent_speed;
                 batch.bias_rate[lane] = soft.bias_rate;
                 let mut an = [0.; 2];
@@ -1161,6 +1174,7 @@ pub(crate) fn solve_2d_step(
                 let sa = read_scalar_state(enc_a, &scratch.awake_states, &scratch.readonly_states);
                 let sb = read_scalar_state(enc_b, &scratch.awake_states, &scratch.readonly_states);
 
+                let mass_sum = ba.inv_mass + bb.inv_mass;
                 for p_idx in 0..(contact.manifold.point_count as usize).min(2) {
                     let mp = &contact.manifold.points[p_idx];
                     let r_a = ba.transform.q.rotate(mp.local_anchor_a - ba.local_center);
@@ -1175,16 +1189,14 @@ pub(crate) fn solve_2d_step(
                     let rn_b = r_b.perp_dot(n);
                     an[p_idx] = rn_a;
                     bn[p_idx] = rn_b;
-                    let kn = (ba.inv_mass + bb.inv_mass)
-                        + (ba.inv_inertia * rn_a * rn_a)
-                        + (bb.inv_inertia * rn_b * rn_b);
+                    let kn =
+                        mass_sum + (ba.inv_inertia * rn_a * rn_a) + (bb.inv_inertia * rn_b * rn_b);
                     pt.normal_mass[lane] = if kn > 0.0 { 1.0 / kn } else { 0.0 };
 
                     let rt_a = r_a.perp_dot(t);
                     let rt_b = r_b.perp_dot(t);
-                    let kt = (ba.inv_mass + bb.inv_mass)
-                        + (ba.inv_inertia * rt_a * rt_a)
-                        + (bb.inv_inertia * rt_b * rt_b);
+                    let kt =
+                        mass_sum + (ba.inv_inertia * rt_a * rt_a) + (bb.inv_inertia * rt_b * rt_b);
                     pt.tangent_mass[lane] = if kt > 0.0 { 1.0 / kt } else { 0.0 };
                     pt.normal_impulse[lane] = warm_scale * mp.normal_impulse;
                     pt.tangent_impulse[lane] = warm_scale * mp.tangent_impulse;
@@ -1197,7 +1209,7 @@ pub(crate) fn solve_2d_step(
                 }
                 if contact.manifold.point_count == 2 {
                     let block = NormalBlock::prepare(
-                        ba.inv_mass + bb.inv_mass,
+                        mass_sum,
                         ba.inv_inertia,
                         bb.inv_inertia,
                         an,
@@ -1208,6 +1220,26 @@ pub(crate) fn solve_2d_step(
                     batch.k01[lane] = block.k01;
                     batch.k11[lane] = block.k11;
                     batch.inv_det[lane] = block.inv_det;
+                } else {
+                    // Both SIMD kernels always process two points. A lane can
+                    // switch from a two-point patch to a single contact.
+                    batch.k00[lane] = 0.;
+                    batch.k01[lane] = 0.;
+                    batch.k11[lane] = 0.;
+                    batch.inv_det[lane] = 0.;
+                    let pt = &mut batch.points[1];
+                    pt.r_ax[lane] = 0.;
+                    pt.r_ay[lane] = 0.;
+                    pt.r_bx[lane] = 0.;
+                    pt.r_by[lane] = 0.;
+                    pt.base_sep[lane] = 0.;
+                    pt.normal_mass[lane] = 0.;
+                    pt.tangent_mass[lane] = 0.;
+                    pt.normal_impulse[lane] = 0.;
+                    pt.tangent_impulse[lane] = 0.;
+                    pt.total_normal_impulse[lane] = 0.;
+                    pt.restitution_impulse[lane] = 0.;
+                    pt.rel_vel[lane] = 0.;
                 }
                 batch.mass_scale[lane] = soft.mass_scale;
                 batch.impulse_scale[lane] = soft.impulse_scale;
@@ -1342,8 +1374,9 @@ pub(crate) fn solve_2d_step(
             )?);
         }
     }
-    // Keep short colors local. A gang barrier costs more than a few dozen batches.
-    let min_par_constraints = config.min_parallel_color_constraints.max(512);
+    // The verified dispatcher already keeps single-worker and single-batch
+    // stages local. The configured cutoff is in constraints, not SIMD lanes.
+    let min_par_constraints = config.min_parallel_color_constraints;
     let mut post_warm_digest = [0u8; 32];
 
     use crate::world::extension::Stage;

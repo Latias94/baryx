@@ -48,7 +48,7 @@ use baryx_foundation::math::{
     max_f32, min_f32,
 };
 use baryx_foundation::simd::{Provenance, runtime_provenance};
-use baryx_geom2d::{Shape2d, collide_shapes_2d, point_in_shape_2d, raycast_shape_2d};
+use baryx_geom2d::{Shape2d, collide_shapes_2d, point_in_shape_2d, query::RayDirection2d};
 #[cfg(test)]
 use tests::TestPool as IdPool;
 
@@ -1036,6 +1036,9 @@ impl World2d {
         self.last_log.clear();
 
         let tick = self.step_index + 1;
+        // Count during validation so a rollback, retry or slot reuse cannot leave
+        // a stale count. Only parked dynamics can join the active set below.
+        let mut active_kinematics = 0usize;
         // Keep prior poses through both discrete and continuous one-way tests.
         for &idx in &self.active {
             let Some(slot) = self.body_slots.get(idx).copied() else {
@@ -1079,6 +1082,8 @@ impl World2d {
                         reason: PhysicsError::NonFinite,
                     });
                 }
+            } else if slot.body_type() == BodyType::Kinematic {
+                active_kinematics += 1;
             }
         }
 
@@ -1099,7 +1104,9 @@ impl World2d {
         self.rebuild_broadphase();
         self.refresh_joints();
         self.check_static_edits(filter);
-        self.wake_swept_sleepers(dt);
+        if active_kinematics != 0 {
+            self.wake_swept_sleepers(dt);
+        }
         for &ji in &self.active_joints {
             let j = &self.joints[ji].desc;
             for (a, b) in [(j.body_a, j.body_b), (j.body_b, j.body_a)] {
@@ -1328,7 +1335,7 @@ impl World2d {
 
     /// Deterministic nearest 2D raycast across all three trees (**0 allocations**).
     pub fn cast_ray(&self, ray: Ray2d, filter: impl Into<QueryFilter2d>) -> Option<WorldRayHit2d> {
-        self.cast_ray_with_predicate(ray, filter, |_, _| true)
+        self.cast_ray_impl::<true>(ray, filter.into(), |_, _| true)
     }
 
     /// Deterministic nearest 2D raycast with a read-only filter predicate.
@@ -1336,12 +1343,21 @@ impl World2d {
         &self,
         ray: Ray2d,
         filter: impl Into<QueryFilter2d>,
-        mut predicate: P,
+        predicate: P,
     ) -> Option<WorldRayHit2d>
     where
         P: FnMut(ShapeId, BodyId) -> bool,
     {
-        let filter = filter.into();
+        self.cast_ray_impl::<false>(ray, filter.into(), predicate)
+    }
+
+    fn cast_ray_impl<const CLOSEST: bool>(
+        &self,
+        ray: Ray2d,
+        filter: QueryFilter2d,
+        mut predicate: impl FnMut(ShapeId, BodyId) -> bool,
+    ) -> Option<WorldRayHit2d> {
+        let direction = RayDirection2d::new(ray.dir);
         let mut best: Option<WorldRayHit2d> = None;
         let mut test = |index: u32, max_t: f32| {
             let s = self.shapes.get(index as usize)?;
@@ -1354,7 +1370,7 @@ impl World2d {
                 return None;
             }
             let tf = compose_transform_2d(b.transform, s.local_transform);
-            let h = raycast_shape_2d(&s.shape, tf, Ray2d { max_t, ..ray })?;
+            let h = direction.cast(&s.shape, tf, ray.origin, max_t)?;
             if best.is_none_or(|prev| (h.t, id.raw()) < (prev.t, prev.shape_id.raw())) {
                 best = Some(WorldRayHit2d {
                     t: h.t,
@@ -1372,13 +1388,19 @@ impl World2d {
                 test(i as u32, ray.max_t);
             }
         } else {
+            let mut limit = ray.max_t;
             for tree in [&self.static_bvh, &self.sleeping_bvh, &self.awake_bvh] {
-                tree.cast_ray(
+                let hit = tree.cast_ray_bounded(
                     ray,
+                    limit,
                     filter.collision,
                     self.config.simd_mode,
                     |leaf, _, max_t| test(leaf.leaf_id, max_t),
                 );
+                // Ordered predicates must still see the original candidate stream.
+                if CLOSEST && let Some(hit) = hit {
+                    limit = hit.t;
+                }
             }
         }
         best
@@ -1777,13 +1799,28 @@ impl World2d {
             }
         }
         let mut manifold = boxes::collide(&sa.shape, tf_a, &sb.shape, tf_b, spec);
+        if manifold.point_count == 0 {
+            return None;
+        }
         // Lift contact anchors from shape-local into body-local coordinates so 1:N compound
         // and offset shapes compute exact solver lever arms (`r = q * (anchor_body - local_center)`).
-        for pt in manifold.points_mut() {
-            pt.local_anchor_a =
-                sa.local_transform.p + sa.local_transform.q.rotate(pt.local_anchor_a);
-            pt.local_anchor_b =
-                sb.local_transform.p + sb.local_transform.q.rotate(pt.local_anchor_b);
+        // Most box fixtures are centered and unrotated. Adding the zero
+        // translation still canonicalizes signed zeros as in the full lift.
+        let identity = |tf: Transform2| {
+            tf.q == Rot2::IDENTITY && tf.p.x.to_bits() == 0 && tf.p.y.to_bits() == 0
+        };
+        if identity(sa.local_transform) && identity(sb.local_transform) {
+            for pt in manifold.points_mut() {
+                pt.local_anchor_a = Vec2::ZERO + pt.local_anchor_a;
+                pt.local_anchor_b = Vec2::ZERO + pt.local_anchor_b;
+            }
+        } else {
+            for pt in manifold.points_mut() {
+                pt.local_anchor_a =
+                    sa.local_transform.p + sa.local_transform.q.rotate(pt.local_anchor_a);
+                pt.local_anchor_b =
+                    sb.local_transform.p + sb.local_transform.q.rotate(pt.local_anchor_b);
+            }
         }
         if let Some(prev) = prev_rec
             && !self.bodies[ba_idx].teleported
@@ -1792,21 +1829,20 @@ impl World2d {
             manifold.match_warm_start(&prev.manifold);
         }
 
-        let has_manifold = manifold.point_count > 0;
         let min_sep = manifold
             .points()
             .iter()
             .map(|p| p.separation)
             .fold(f32::INFINITY, min_f32);
-        let touching = if is_sensor {
-            has_manifold && min_sep <= 0.0
-        } else {
-            has_manifold && min_sep <= self.config.linear_slop
-        };
+        let touching = min_sep
+            <= if is_sensor {
+                0.0
+            } else {
+                self.config.linear_slop
+            };
         let was_touching = prev_rec.is_some_and(|p| p.touching);
 
-        let keep = if is_sensor { touching } else { has_manifold };
-        if keep {
+        if !is_sensor || touching {
             let mixed = SolverContact2d::mixed(sa, sb);
             return Some(ContactRecord2d {
                 key,
@@ -1822,7 +1858,7 @@ impl World2d {
                     sb.rolling_resistance,
                 ),
                 tangent_speed: mixed.tangent_velocity,
-                has_manifold,
+                has_manifold: true,
                 touching,
                 was_touching,
                 is_sensor,
@@ -2063,6 +2099,7 @@ impl World2d {
 
         // Include kinematic motion even when the platform starts outside the swept AABB.
         let kinematic_pad = self.kinematic_padding();
+        let mut any_eligible = false;
         // 1. Write back awake dynamic transforms, apply continuous collision detection,
         // clear forces, check output quarantine, and update rest timers.
         for slot_i in 0..self.solver_scratch.dynamic_awake_bodies.len() {
@@ -2130,6 +2167,12 @@ impl World2d {
                 self.config.enable_sleeping && (slot.flags() & body_flags::ENABLE_SLEEP) != 0;
             if allow_sleep && resting(b) {
                 b.sleep_time = min_f32(b.sleep_time + dt, f32::MAX);
+                if b.sleep_time >= self.config.sleep_time_threshold {
+                    // All eligibility bits were reset before the solve. Registering
+                    // a member updates its flags without resetting its parent.
+                    self.islands.register_dynamic(self.dense[idx], true, true);
+                    any_eligible = true;
+                }
             } else {
                 b.sleep_time = 0.0;
             }
@@ -2242,12 +2285,29 @@ impl World2d {
         }
         self.record_stage_digest(tick, DeterminismStage::PostIntegration);
 
+        // The solve can promote speculative contacts. Joints and extension
+        // dependencies are fixed for this trial, so only add new dynamic edges.
+        let mut merged = false;
         for c in &mut self.contacts {
-            c.touching |= !c.is_sensor && c.total_normal_impulse > 0.0;
+            if !c.touching && !c.is_sensor && c.total_normal_impulse > 0.0 {
+                c.touching = true;
+                if self.config.enable_sleeping {
+                    let a = self.dense[c.body_a.index as usize];
+                    let b = self.dense[c.body_b.index as usize];
+                    let ra = self.islands.island_root(a);
+                    let rb = self.islands.island_root(b);
+                    if ra != u32::MAX && rb != u32::MAX && ra != rb {
+                        self.islands.union_dynamic(a, b);
+                        merged = true;
+                    }
+                }
+            }
         }
-        // 2. Atomic island sleep evaluation (all bodies in an island must meet `sleep_time_threshold`).
-        if self.config.enable_sleeping {
+        if self.config.enable_sleeping && !self.events.quarantined.is_empty() {
+            // Removing a quarantined member can split a component.
             self.connect_active(true);
+        } else if merged || any_eligible {
+            self.finalize_islands(any_eligible, merged);
         }
 
         // 3. Emit `MovedBodies` (skipping quarantined bodies) and apply sleep transitions.
@@ -2894,6 +2954,7 @@ impl World2dF64 {
             return None;
         }
         let filter = filter.into();
+        let direction = RayDirection2d::new(dir);
         let mut best: Option<WorldRayHit2dF64> = None;
         let dx = f64::from(dir.x);
         let dy = f64::from(dir.y);
@@ -2932,12 +2993,9 @@ impl World2dF64 {
             if base > limit {
                 return;
             }
-            let ray = Ray2d {
-                origin: Vec2::new((x + dx * base) as f32, (y + dy * base) as f32),
-                dir,
-                max_t: baryx_foundation::math::narrow_up_f32(limit - base),
-            };
-            if let Some(hit) = raycast_shape_2d(&s.shape, tf, ray) {
+            let origin = Vec2::new((x + dx * base) as f32, (y + dy * base) as f32);
+            let max_t = baryx_foundation::math::narrow_up_f32(limit - base);
+            if let Some(hit) = direction.cast(&s.shape, tf, origin, max_t) {
                 let t = base + f64::from(hit.t);
                 let Some(generation) = self.inner.shape_ids.generation_of(i) else {
                     return;
@@ -3077,5 +3135,70 @@ fn slot_reuse_does_not_overwrite_snapshot_user_data() {
             .moved_bodies()
             .iter()
             .any(|b| b.body_id == original && b.user_data == 42)
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn reused_contact_lanes_clear_old_points_and_rolling_impulses() {
+    use baryx_core::scheduler::InlineScheduler;
+    use baryx_geom2d::{Box2d, Circle2d};
+    let dt = 1. / 60.;
+    let mut w = World2d::with_config(-Vec2::Y * 10., SolverConfig::default());
+    let ground = w
+        .create_body(BodyDesc2d::static_at(-Vec2::Y * 0.5))
+        .unwrap();
+    let rect = |x| ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::new(x, 0.5)).unwrap()));
+    w.attach_shape(ground, rect(5.)).unwrap();
+    let a = w
+        .create_body(BodyDesc2d::dynamic_at(Vec2::new(0., 0.49)))
+        .unwrap();
+    let shape = w.attach_shape(a, rect(0.5)).unwrap();
+    let b = w
+        .create_body(BodyDesc2d::dynamic_at(Vec2::new(3., 0.49)))
+        .unwrap();
+    let other = w.attach_shape(b, rect(0.5)).unwrap();
+    w.step(dt, &InlineScheduler).unwrap();
+    assert_eq!(w.contacts[0].manifold.point_count, 2);
+    assert_eq!(
+        w.solver_scratch
+            .batches_by_color
+            .iter()
+            .flatten()
+            .next()
+            .unwrap()
+            .lane_count,
+        2
+    );
+    // Force the full rolling kernel through a second independent lane.
+    let mut mixed = w.clone();
+    mixed.shapes[other.index as usize].rolling_resistance = 0.3;
+    for old in [0., 0.125, 0.] {
+        for world in [&mut w, &mut mixed] {
+            world.contacts[0].manifold.rolling_impulse = old;
+            world.step(dt, &InlineScheduler).unwrap();
+            assert_eq!(world.contacts[0].manifold.rolling_impulse.to_bits(), 0);
+        }
+        let bits = |world: &World2d| {
+            let (v, r) = world.body_velocity(a).unwrap();
+            let tf = world.body_transform(a).unwrap();
+            [v.x, v.y, r, tf.p.x, tf.p.y, tf.q.cos, tf.q.sin].map(f32::to_bits)
+        };
+        assert_eq!(bits(&w), bits(&mixed));
+    }
+    w.replace_shape(
+        shape,
+        ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.5).unwrap())),
+    )
+    .unwrap();
+    let mut fresh = w.clone();
+    fresh.solver_scratch = ScratchSolver2d::default();
+    for world in [&mut w, &mut fresh] {
+        world.step(dt, &InlineScheduler).unwrap();
+        assert_eq!(world.contacts[0].manifold.point_count, 1);
+    }
+    assert_eq!(
+        w.canonical_digest(DigestMode::ExactInternal).unwrap(),
+        fresh.canonical_digest(DigestMode::ExactInternal).unwrap()
     );
 }

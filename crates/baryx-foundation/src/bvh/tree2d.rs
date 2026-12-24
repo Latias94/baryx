@@ -7,8 +7,8 @@ use alloc::vec::Vec;
 use super::node::{
     ALL_FILTERS_OPEN_BIT, Bvh4Node2d, CHILD_INDEX_MASK, CollisionFilter, EMPTY_SLOT, IS_LEAF_BIT,
 };
-use super::slab::ray_axis_slab;
-use crate::math::{Aabb2, DVec2, Vec2, abs_f32, canonicalize_zero_f32};
+use super::slab::{padded_limit, ray_axis_slab};
+use crate::math::{Aabb2, DVec2, Vec2, canonicalize_zero_f32};
 use crate::simd::{Simd4, Simd4Dispatch, SimdMode, dispatch_simd4};
 
 const SAH_BINS: usize = 8;
@@ -178,12 +178,31 @@ impl Bvh4Tree2d {
         ray: Ray2d,
         filter: CollisionFilter,
         mode: SimdMode,
+        leaf_eval: F,
+    ) -> Option<RayHit2d>
+    where
+        F: FnMut(&Bvh4Leaf2d, f32, f32) -> Option<f32>,
+    {
+        self.cast_ray_bounded(ray, ray.max_t, filter, mode, leaf_eval)
+    }
+
+    /// Prune using an existing closest distance, keeping the original per-tree
+    /// refinement limit. Clamping a normalized shape hit to another tree's
+    /// distance could otherwise turn a slightly farther hit into a false tie.
+    pub fn cast_ray_bounded<F>(
+        &self,
+        ray: Ray2d,
+        limit: f32,
+        filter: CollisionFilter,
+        mode: SimdMode,
         mut leaf_eval: F,
     ) -> Option<RayHit2d>
     where
         F: FnMut(&Bvh4Leaf2d, f32, f32) -> Option<f32>,
     {
         if self.nodes.is_empty()
+            || !limit.is_finite()
+            || limit < 0.
             || !ray.origin.is_finite()
             || !ray.dir.is_finite()
             || !ray.max_t.is_finite()
@@ -197,6 +216,7 @@ impl Bvh4Tree2d {
             RayQuery2d {
                 tree: self,
                 ray,
+                limit,
                 filter,
                 leaf_eval: &mut leaf_eval,
             },
@@ -605,6 +625,7 @@ impl<F: FnMut(u32)> Simd4Dispatch for AabbQuery2d<'_, F> {
 struct RayQuery2d<'a, F> {
     tree: &'a Bvh4Tree2d,
     ray: Ray2d,
+    limit: f32,
     filter: CollisionFilter,
     leaf_eval: &'a mut F,
 }
@@ -631,7 +652,7 @@ where
         while sp > 0 {
             sp -= 1;
             let (node_idx, node_t) = stack[sp];
-            let best_t_pad = best_t + (abs_f32(best_t) * (4.0 * f32::EPSILON));
+            let best_t_pad = padded_limit(crate::math::min_f32(best_t, self.limit));
             if node_t > best_t_pad {
                 continue;
             }
@@ -682,7 +703,7 @@ where
                     continue;
                 }
                 let entry_t = t_arr[slot];
-                if entry_t > best_t + (abs_f32(best_t) * (4.0 * f32::EPSILON)) {
+                if entry_t > padded_limit(best_t) {
                     continue;
                 }
                 if (cid & IS_LEAF_BIT) != 0 {
@@ -734,7 +755,7 @@ where
                 }
             }
         }
-        best
+        best.filter(|hit| hit.t <= self.limit)
     }
 }
 

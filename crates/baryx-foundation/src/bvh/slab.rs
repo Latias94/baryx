@@ -1,6 +1,13 @@
 use crate::math::{abs_f32, narrow_down_f32, narrow_up_f32};
 use crate::simd::Simd4;
 
+/// Conservative upper bound for a nonnegative ray parameter. Apply the same
+/// allowance both when queuing children and after a closer leaf tightens it.
+#[inline(always)]
+pub(super) fn padded_limit(t: f32) -> f32 {
+    t + t * (4.0 * f32::EPSILON)
+}
+
 #[inline(always)]
 pub(super) fn ray_axis_slab<S: Simd4>(
     s: S,

@@ -125,8 +125,9 @@ pub(super) fn collide(
         return generic();
     }
     let mut m = Manifold2d::default();
+    let plane = n.dot(start);
     for (p, id) in edge {
-        let separation = n.dot(p) - n.dot(start);
+        let separation = n.dot(p) - plane;
         if separation <= margin {
             let projected = p - n * separation;
             m.points[m.point_count as usize] = ManifoldPoint2d {

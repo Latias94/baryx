@@ -77,7 +77,13 @@ impl ContactRecord2d {
     /// Combines surface friction deterministically via `sqrt(f_a * f_b)` (Box2D standard).
     #[inline(always)]
     pub fn mix_friction(a: f32, b: f32) -> f32 {
-        sqrt_f32(a) * sqrt_f32(b)
+        // Equal materials share the root, but its rounded square need not be a.
+        let root = sqrt_f32(a);
+        root * if a.to_bits() == b.to_bits() {
+            root
+        } else {
+            sqrt_f32(b)
+        }
     }
 
     /// Combines surface restitution via `max(r_a, r_b)`.

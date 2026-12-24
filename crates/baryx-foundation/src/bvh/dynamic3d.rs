@@ -377,6 +377,71 @@ fn ray_entry(ray: Ray3d, b: Aabb3, limit: f32) -> Option<f32> {
     }
     Some(entry)
 }
+// Keep tagged leaves on the same stack as internal nodes so even a leaf in
+// a mixed node can be culled by a nearer subtree.
+struct ClosestRay<'a, F> {
+    tree: &'a RefitTree,
+    ray: Ray3d,
+    filter: CollisionFilter,
+    refine: F,
+}
+impl<F: FnMut(u32) -> Option<f32>> Simd4Dispatch for ClosestRay<'_, F> {
+    type Output = ();
+    #[inline(always)]
+    fn call<S: Simd4>(mut self, s: S) {
+        use super::slab::padded_limit;
+        let filters = s.splat_u32(self.filter.filters);
+        let mut limit = padded_limit(self.ray.max_t);
+        // At most three pending siblings per level of the bounded SAH tree.
+        let mut stack = [(0u32, 0.0f32); 128];
+        let mut sp = 1;
+        while sp != 0 {
+            sp -= 1;
+            let (id, entry) = stack[sp];
+            if entry > limit {
+                continue;
+            }
+            let i = (id & CHILD_INDEX_MASK) as usize;
+            if id & IS_LEAF_BIT != 0 {
+                if let Some(t) = (self.refine)(self.tree.leaves[i].leaf_id)
+                    && t >= 0.0
+                    && t < limit
+                {
+                    limit = min_f32(limit, padded_limit(t));
+                }
+                continue;
+            }
+            let node = &self.tree.nodes[i];
+            let (mut mask, t) = super::tree3d::ray_node(s, node, self.ray, filters, limit);
+            if mask == 0 {
+                continue;
+            }
+            let mut entries = [0.; 4];
+            s.store_f32s(t, &mut entries);
+            let start = sp;
+            while mask != 0 {
+                let k = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let child = node.child_id[k];
+                if child == EMPTY_SLOT
+                    || (child & ALL_FILTERS_OPEN_BIT == 0
+                        && self.tree.filters[i][k] & self.filter.memberships == 0)
+                {
+                    continue;
+                }
+                // Insertion sort only this node's hits, farthest first.
+                let mut j = sp;
+                while j > start && stack[j - 1].1 < entries[k] {
+                    stack[j] = stack[j - 1];
+                    j -= 1;
+                }
+                stack[j] = (child, entries[k]);
+                sp += 1;
+            }
+        }
+    }
+}
+
 struct Overlap<'a, F> {
     tree: &'a RefitTree,
     area: Aabb3,
@@ -655,6 +720,40 @@ impl DynamicBvh4_3d {
                 0.0
             },
             ..Self::default()
+        }
+    }
+    /// Borrow the last publication without retaining an independent snapshot.
+    pub fn committed(&self) -> &Bvh4Tree3d {
+        &self.front
+    }
+    /// Visit candidate IDs nearest first within each node. Return a conservative
+    /// upper bound on the closest refined distance to prune later candidates.
+    /// The caller retains the exact hit and resolves equal-distance ties.
+    pub fn visit_ray_closest(
+        &self,
+        ray: Ray3d,
+        filter: CollisionFilter,
+        mode: SimdMode,
+        refine: impl FnMut(u32) -> Option<f32>,
+    ) {
+        // Only the initial, empty publication has static storage.
+        if let Storage::Dynamic(tree) = &self.committed().storage
+            && !tree.nodes.is_empty()
+            && tree.filter.matches(filter)
+            && ray.origin.is_finite()
+            && ray.dir.is_finite()
+            && ray.max_t.is_finite()
+            && ray.max_t >= 0.
+        {
+            dispatch_simd4(
+                mode,
+                ClosestRay {
+                    tree,
+                    ray,
+                    filter,
+                    refine,
+                },
+            );
         }
     }
     /// Immutable Mode-A capture in O(1).
@@ -1221,6 +1320,37 @@ mod tests {
         assert_eq!(cast(&dynamic).unwrap().t, 1.0e11 + 2.);
     }
 
+    #[test]
+    fn closest_visits_equal_entries_and_prunes_farther_leaves() {
+        let mut tree = DynamicBvh4_3d::default();
+        for i in (0..64).rev() {
+            tree.insert_proxy(
+                area((i / 2) as f32 * 2.),
+                Vec3::ZERO,
+                CollisionFilter::ALL,
+                i,
+                u64::from(i),
+            )
+            .unwrap();
+        }
+        tree.commit_updates(1.);
+        let snapshot = tree.snapshot();
+        let ray = Ray3d {
+            origin: Vec3::new(-21., 0.5, 0.5),
+            dir: Vec3::X * 7.,
+            max_t: 20.,
+        };
+        for mode in [SimdMode::Scalar4, SimdMode::Wide4] {
+            let mut visits = Vec::new();
+            tree.visit_ray_closest(ray, CollisionFilter::ALL, mode, |id| {
+                assert_eq!(Arc::strong_count(&snapshot), 2);
+                visits.push(id);
+                Some(3.)
+            });
+            visits.sort_unstable();
+            assert_eq!(visits, [0, 1]);
+        }
+    }
     #[test]
     fn ray_crossing_opposite_extremes_has_finite_entry() {
         let mut tree = DynamicBvh4_3d::default();

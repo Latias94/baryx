@@ -318,7 +318,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 }
             }
         } else {
-            for tree in [self.awake.snapshot(), self.inactive.snapshot()] {
+            for tree in [self.awake.committed(), self.inactive.committed()] {
                 tree.query_aabb_with(a, f.collision, mode, &mut visit);
             }
         }
@@ -379,7 +379,7 @@ impl<P: WorldPos3> World3dCore<P> {
         max_t: f64,
         f: impl Into<QueryFilter3d>,
     ) -> Res<Option<WorldRayHit3d<P>>> {
-        self.cast_ray_f64_with_collector(o, dir, max_t, f, |_| true)
+        self.cast_ray_impl::<true>(o, dir, max_t, f.into(), |_| true)
     }
     /// Reject individual ray hits, including primitives of the same instance.
     pub fn cast_ray_with_collector(
@@ -403,14 +403,25 @@ impl<P: WorldPos3> World3dCore<P> {
         dir: Vec3,
         max_t: f64,
         f: impl Into<QueryFilter3d>,
+        accept: impl FnMut(&WorldRayHit3d<P>) -> bool,
+    ) -> Res<Option<WorldRayHit3d<P>>> {
+        self.cast_ray_impl::<false>(o, dir, max_t, f.into(), accept)
+    }
+    fn cast_ray_impl<const CLOSEST: bool>(
+        &self,
+        o: DVec3,
+        dir: Vec3,
+        max_t: f64,
+        f: QueryFilter3d,
         mut accept: impl FnMut(&WorldRayHit3d<P>) -> bool,
     ) -> Res<Option<WorldRayHit3d<P>>> {
         finite(o.is_finite() && dir.is_finite() && max_t.is_finite())?;
         check(dir.length_squared() > 0.0 && max_t >= 0.0 && max_t <= f32::MAX as f64)?;
         let area = segment(o, dir, max_t);
         finite(area.min.is_finite() && area.max.is_finite())?;
-        let f = f.into().validated()?;
+        let f = f.validated()?;
         let mode = self.s.config.simd_mode;
+        let limit = ::core::cell::Cell::new(baryx_foundation::math::narrow_up_f32(max_t));
         let mut best = None;
         let mut record = |sh: &ShapeSlot3d, t: f64, normal: Vec3, subshape_id: u32| {
             let hit = WorldRayHit3d {
@@ -428,19 +439,31 @@ impl<P: WorldPos3> World3dCore<P> {
                     (t, sh.id, subshape_id) < (b.t, b.shape_id, b.subshape_id)
                 })
             {
+                if CLOSEST {
+                    limit.set(baryx_foundation::math::narrow_up_f32(t));
+                }
                 best = Some(hit);
             }
             accepted
         };
-        self.visit(area, f, true, |sh, b| {
-            if self.proxies_by_shape[sh.id.index as usize].is_none()
-                && !sh.data().shape.is_concave()
+        let mut refine = |sh: &ShapeSlot3d, b: &BodySim3d<P>, proxy: bool| {
+            let d = sh.data();
+            if !proxy
+                && self.proxies_by_shape[sh.id.index as usize].is_none()
+                && !d.shape.is_concave()
             {
                 return;
             }
-            let d = sh.data();
             let origin = instance(b, d);
-            let tf = relative_instance(b, d, origin);
+            let tf = if CLOSEST {
+                // The local frame is anchored at the instance itself.
+                Transform3 {
+                    p: Vec3::ZERO,
+                    q: b.rotation * d.local_transform.q,
+                }
+            } else {
+                relative_instance(b, d, origin)
+            };
             if d.shape.is_concave() {
                 let local = DVec3::new(o.x - origin.x, o.y - origin.y, o.z - origin.z);
                 geom::visit_surface_ray_3d(&d.shape, tf, local, dir, max_t, |t, n, i| {
@@ -493,7 +516,51 @@ impl<P: WorldPos3> World3dCore<P> {
             {
                 record(sh, offset + f64::from(hit.t), hit.normal, hit.subshape_id);
             }
-        });
+        };
+        // A rounded origin can move a grazing ray across a face. Likewise the
+        // SIMD slab treats tiny components as parallel. Keep the conservative
+        // segment query in these cases and for all ordered collectors.
+        let origin = o.sub_to_f32(DVec3::ZERO);
+        if CLOSEST
+            && !self.dirty
+            && origin.to_dvec3() == o
+            && [dir.x, dir.y, dir.z].iter().all(|&v| {
+                v == 0. || (abs_f32(v) > 1.0e-20 && abs_f32(v) <= 1.0 / f32::MIN_POSITIVE)
+            })
+        {
+            for tree in [&self.awake, &self.inactive] {
+                tree.visit_ray_closest(
+                    Ray3d {
+                        origin,
+                        dir,
+                        max_t: limit.get(),
+                    },
+                    f.collision,
+                    mode,
+                    |i| {
+                        let sh = self.s.by_index(i);
+                        // A committed proxy owns a live shape, just as in
+                        // State::bounds. Avoid probing the ID pool per leaf.
+                        let slot = *self.s.slots.get(sh.owner.index as usize)?;
+                        if !f.accepts(sh, slot) {
+                            return None;
+                        }
+                        refine(sh, self.s.sim(slot), true);
+                        Some(limit.get())
+                    },
+                );
+            }
+            self.s.chunks.visit(area, f.collision, mode, |i| {
+                let sh = self.s.by_index(i);
+                if let Ok(slot) = self.s.slot(sh.owner)
+                    && f.accepts(sh, slot)
+                {
+                    refine(sh, self.s.sim(slot), false);
+                }
+            });
+        } else {
+            self.visit(area, f, true, |sh, b| refine(sh, b, false));
+        }
         self.s
             .chunks
             .tree

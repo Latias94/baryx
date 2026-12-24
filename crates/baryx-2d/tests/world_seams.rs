@@ -599,3 +599,159 @@ fn drop_request_precedes_first_sweep_and_expires_on_separation() {
 
 #[path = "world_seams/closure.rs"]
 mod closure;
+
+#[test]
+fn analytic_box_rays_match_polygon_bits() {
+    use foundation::{bvh::Ray2d, math::Rot2};
+    let bits = |hit: geom::ShapeRayHit2d| {
+        [hit.t, hit.point.x, hit.point.y, hit.normal.x, hit.normal.y].map(f32::to_bits)
+    };
+    for half in [V::splat(1.), V::new(0.125, 4.)] {
+        let rect = Box2d::try_new(half).unwrap();
+        let shape = Shape2d::Box(rect);
+        let polygon = Shape2d::Polygon(rect.to_polygon());
+        for angle in [0., 0.37, -1.57, 2.4] {
+            let tf = T {
+                p: V::new(2., -3.),
+                q: Rot2::from_radians(angle),
+            };
+            let compare = |p: V, d: V, max_t| {
+                let ray = Ray2d {
+                    origin: tf.p + tf.q.rotate(p),
+                    dir: tf.q.rotate(d),
+                    max_t,
+                };
+                assert_eq!(
+                    geom::raycast_shape_2d(&shape, tf, ray).map(bits),
+                    geom::raycast_shape_2d(&polygon, tf, ray).map(bits),
+                    "{tf:?} {ray:?}"
+                );
+            };
+            for p in [
+                V::ZERO,
+                half,
+                -half,
+                half * 2.,
+                -half * 2.,
+                V::new(-half.x, half.y),
+            ] {
+                for d in [
+                    V::ZERO,
+                    V::X,
+                    -V::Y,
+                    half,
+                    -half,
+                    V::new(-0., 3.),
+                    V::new(1.0e-21, -2.),
+                ] {
+                    for t in [0., 1., 1.0f32.next_down(), 10.] {
+                        compare(p, d, t);
+                    }
+                }
+            }
+            for i in -128..=128 {
+                let p = V::new(i as f32 * 0.03125, 6.);
+                compare(p, V::new(-p.x * 0.7, -4.25), 4.);
+            }
+        }
+    }
+}
+
+#[test]
+fn shared_ray_limit_keeps_equal_hits_and_predicate_order() {
+    use foundation::bvh::Ray2d;
+    let mut w = World2d::with_config(V::ZERO, Default::default());
+    let mut shapes = Vec::new();
+    for b in [
+        BodyDesc2d::dynamic_at(V::ZERO),
+        BodyDesc2d::static_at(V::ZERO),
+        BodyDesc2d::kinematic_at(V::X * 4.),
+    ] {
+        let owner = w.create_body(b).unwrap();
+        let mut desc = ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(V::splat(0.5)).unwrap()));
+        desc.is_sensor = true;
+        shapes.push(w.attach_shape(owner, desc).unwrap());
+    }
+    let ray = Ray2d {
+        origin: -V::X * 2.,
+        dir: V::X,
+        max_t: 10.,
+    };
+    for tick in [0, 1, 60] {
+        advance(&mut w, tick);
+        let hit = w.cast_ray(ray, CollisionFilter::ALL).unwrap();
+        assert_eq!(hit.shape_id, shapes[0]);
+        assert_eq!(hit.t.to_bits(), 1.5f32.to_bits());
+        let mut visited = Vec::new();
+        let selected = w
+            .cast_ray_with_predicate(ray, CollisionFilter::ALL, |id, _| {
+                visited.push(id);
+                id == shapes[2]
+            })
+            .unwrap();
+        assert_eq!(selected.shape_id, shapes[2]);
+        assert_eq!(visited.len(), 3);
+    }
+    assert_eq!(w.awake_dynamic_body_count(), 0);
+}
+
+#[test]
+fn configured_color_cutoff_dispatches_and_matches_one_worker() {
+    use baryx_2d::core::scheduler::{TaskKind, TaskScheduler};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Counted(ResidentThreadPool, AtomicUsize);
+    impl TaskScheduler for Counted {
+        fn worker_count(&self) -> usize {
+            self.0.worker_count()
+        }
+        fn scope_workers(&self, kind: TaskKind, count: usize, f: &(dyn Fn(usize) + Send + Sync)) {
+            if kind == TaskKind::SolverGang {
+                self.1.fetch_add(1, Ordering::Relaxed);
+            }
+            self.0.scope_workers(kind, count, f);
+        }
+    }
+    let pool = Counted(ResidentThreadPool::new(8), AtomicUsize::new(0));
+    let mut serial = World2d::with_config(
+        -V::Y * 10.,
+        SolverConfig {
+            min_parallel_color_constraints: 32,
+            ..Default::default()
+        },
+    );
+    let ground = serial
+        .create_body(BodyDesc2d::static_at(-V::Y * 0.5))
+        .unwrap();
+    serial
+        .attach_shape(
+            ground,
+            ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(V::new(100., 0.5)).unwrap())),
+        )
+        .unwrap();
+    for i in 0..40 {
+        let id = serial
+            .create_body(BodyDesc2d::dynamic_at(V::new(i as f32 * 2., 0.49)))
+            .unwrap();
+        let mut desc = ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(V::splat(0.5)).unwrap()));
+        if i == 0 {
+            desc.rolling_resistance = 0.15;
+        }
+        serial.attach_shape(id, desc).unwrap();
+    }
+    let mut parallel = serial.clone();
+    let mut below = serial.clone();
+    below
+        .set_config(SolverConfig {
+            min_parallel_color_constraints: 41,
+            ..Default::default()
+        })
+        .unwrap();
+    below.step(DT, &pool).unwrap();
+    assert_eq!(pool.1.load(Ordering::Relaxed), 0);
+    for _ in 0..12 {
+        serial.step(DT, &InlineScheduler).unwrap();
+        parallel.step(DT, &pool).unwrap();
+        assert_eq!(exact(&serial), exact(&parallel));
+    }
+    assert!(pool.1.load(Ordering::Relaxed) > 0);
+}

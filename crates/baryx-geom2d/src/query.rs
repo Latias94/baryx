@@ -18,57 +18,112 @@ pub struct ShapeRayHit2d {
 
 /// Performs an exact analytic raycast against `shape` positioned at `tf`.
 pub fn raycast_shape_2d(shape: &Shape2d, tf: Transform2, ray: Ray2d) -> Option<ShapeRayHit2d> {
-    if let Shape2d::Scaled(s) = shape {
-        return s.raycast(tf, ray);
+    RayDirection2d::new(ray.dir).cast(shape, tf, ray.origin, ray.max_t)
+}
+
+/// Direction data shared by all shape tests along one world ray.
+#[derive(Clone, Copy, Debug)]
+pub struct RayDirection2d {
+    dir: Vec2,
+    length: f32,
+    inverse: f32,
+    unit: Vec2,
+}
+impl RayDirection2d {
+    /// Normalize once while retaining the caller's original parameterization.
+    #[inline]
+    pub fn new(dir: Vec2) -> Self {
+        let squared = dir.length_squared();
+        let length = if squared <= 1.0e-20 {
+            0.
+        } else {
+            sqrt_f32(squared)
+        };
+        let inverse = if length == 0. { 0. } else { 1. / length };
+        Self {
+            dir,
+            length,
+            inverse,
+            unit: dir * inverse,
+        }
     }
-    if !ray.origin.is_finite() || !ray.dir.is_finite() || !ray.max_t.is_finite() || ray.max_t < 0.0
-    {
-        return None;
+    /// Test a fixture with a per-candidate origin and distance limit.
+    #[inline]
+    pub fn cast(
+        &self,
+        shape: &Shape2d,
+        tf: Transform2,
+        origin: Vec2,
+        max_t: f32,
+    ) -> Option<ShapeRayHit2d> {
+        if let Shape2d::Scaled(s) = shape {
+            // Match ScaledShape2d::raycast without normalizing a second time.
+            if !crate::sweep::valid(tf) {
+                return None;
+            }
+            let mut hit = self.cast_primitive(s.shape(), tf, origin, max_t)?;
+            hit.normal = hit.normal.flush_subnormal();
+            hit.point = hit.point.flush_subnormal();
+            hit.t += 0.;
+            return Some(hit);
+        }
+        self.cast_primitive(shape, tf, origin, max_t)
     }
-    let dir_len_sq = ray.dir.length_squared();
-    if dir_len_sq <= 1.0e-20 {
-        if point_in_shape_2d(shape, tf, ray.origin) {
-            return Some(ShapeRayHit2d {
+
+    #[inline]
+    fn cast_primitive(
+        &self,
+        shape: &Shape2d,
+        tf: Transform2,
+        origin: Vec2,
+        max_t: f32,
+    ) -> Option<ShapeRayHit2d> {
+        if !origin.is_finite() || !self.dir.is_finite() || !max_t.is_finite() || max_t < 0.0 {
+            return None;
+        }
+        if self.length == 0. {
+            return point_in_shape_2d(shape, tf, origin).then_some(ShapeRayHit2d {
                 t: 0.0,
                 normal: Vec2::Y,
-                point: ray.origin,
+                point: origin,
             });
         }
-        return None;
+        let scaled_max_t = min_f32(max_t * self.length, f32::MAX);
+
+        let local_origin = tf.q.inv_rotate(origin - tf.p);
+        let local_dir = tf.q.inv_rotate(self.unit);
+
+        let local_hit = match *shape {
+            Shape2d::Scaled(_) => return None,
+            Shape2d::Circle(c) => raycast_circle(c, local_origin, local_dir, scaled_max_t),
+            Shape2d::Box(b) => {
+                // If a corner displacement overflows, the polygon's zero
+                // coefficients can multiply infinity. Preserve that rare case.
+                if !(local_origin.abs() + b.half_extents).is_finite() {
+                    raycast_polygon(&b.to_polygon(), local_origin, local_dir, scaled_max_t)
+                } else {
+                    raycast_box(b.half_extents, local_origin, local_dir, scaled_max_t)
+                }
+            }
+            Shape2d::Polygon(p) => raycast_polygon(&p, local_origin, local_dir, scaled_max_t),
+            Shape2d::Capsule(c) => raycast_capsule(c, local_origin, local_dir, scaled_max_t),
+            Shape2d::Segment(s) => raycast_segment(s, local_origin, local_dir, scaled_max_t, false),
+            Shape2d::ChainSegment(c) => raycast_segment(
+                Segment2d { a: c.a, b: c.b },
+                local_origin,
+                local_dir,
+                scaled_max_t,
+                true,
+            ),
+        }?;
+
+        let t = clamp_f32(local_hit.t * self.inverse, 0.0, max_t);
+        Some(ShapeRayHit2d {
+            t,
+            normal: tf.q.rotate(local_hit.normal).normalize_or_zero(),
+            point: origin + self.dir * t,
+        })
     }
-
-    // Normalize ray direction once so all analytic kernels run with unit `|dir| == 1` regardless
-    // of caller direction magnitude.
-    let dir_len = sqrt_f32(dir_len_sq);
-    let inv_dir_len = 1.0 / dir_len;
-    let unit_world_dir = ray.dir * inv_dir_len;
-    let scaled_max_t = min_f32(ray.max_t * dir_len, f32::MAX);
-
-    let local_origin = tf.q.inv_rotate(ray.origin - tf.p);
-    let local_dir = tf.q.inv_rotate(unit_world_dir);
-
-    let local_hit = match *shape {
-        Shape2d::Scaled(ref s) => return s.raycast(tf, ray),
-        Shape2d::Circle(c) => raycast_circle(c, local_origin, local_dir, scaled_max_t),
-        Shape2d::Box(b) => raycast_polygon(&b.to_polygon(), local_origin, local_dir, scaled_max_t),
-        Shape2d::Polygon(p) => raycast_polygon(&p, local_origin, local_dir, scaled_max_t),
-        Shape2d::Capsule(c) => raycast_capsule(c, local_origin, local_dir, scaled_max_t),
-        Shape2d::Segment(s) => raycast_segment(s, local_origin, local_dir, scaled_max_t, false),
-        Shape2d::ChainSegment(c) => raycast_segment(
-            Segment2d { a: c.a, b: c.b },
-            local_origin,
-            local_dir,
-            scaled_max_t,
-            true,
-        ),
-    }?;
-
-    let t = clamp_f32(local_hit.t * inv_dir_len, 0.0, ray.max_t);
-    Some(ShapeRayHit2d {
-        t,
-        normal: tf.q.rotate(local_hit.normal).normalize_or_zero(),
-        point: ray.origin + ray.dir * t,
-    })
 }
 
 /// Returns `true` if world `point` lies inside or on the boundary of `shape` at `tf`.
@@ -173,6 +228,37 @@ fn raycast_circle(c: Circle2d, origin: Vec2, unit_dir: Vec2, max_t: f32) -> Opti
         t,
         normal: (hit - c.center).normalize_or_zero(),
     })
+}
+
+// Box2d stores only half extents. Rounded polygons still use the offset
+// segments and corner arcs below. Match the polygon's strict pre-division
+// comparisons, including the bottom/right/top/left priority at corners.
+#[inline]
+fn raycast_box(h: Vec2, o: Vec2, d: Vec2, max_t: f32) -> Option<LocalRayHit> {
+    let mut lower = 0.;
+    let mut upper = max_t;
+    let mut normal = Vec2::Y;
+    let mut face = |num: f32, den: f32, n: Vec2| {
+        if abs_f32(den) <= 1.0e-20 {
+            return num >= 0.;
+        }
+        if den < 0. && num < lower * den {
+            lower = num / den;
+            normal = n;
+        } else if den > 0. && num < upper * den {
+            upper = num / den;
+        }
+        upper >= lower
+    };
+    if face(h.y + o.y, -d.y, Vec2::new(0., -1.))
+        && face(h.x - o.x, d.x, Vec2::X)
+        && face(h.y - o.y, d.y, Vec2::Y)
+        && face(h.x + o.x, -d.x, Vec2::new(-1., 0.))
+    {
+        Some(LocalRayHit { t: lower, normal })
+    } else {
+        None
+    }
 }
 
 fn raycast_polygon(

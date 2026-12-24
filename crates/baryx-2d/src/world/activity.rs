@@ -298,7 +298,13 @@ impl World2d {
             &self.bodies,
             &self.dense,
         );
+        self.finalize_islands(sleep, true);
+    }
+    pub(super) fn finalize_islands(&mut self, sleep: bool, update_roots: bool) {
         self.islands.finalize(sleep);
+        if !update_roots {
+            return;
+        }
         for (d, &i) in self.active.iter().enumerate() {
             let root = self.islands.island_root(d as u32);
             if root != u32::MAX {

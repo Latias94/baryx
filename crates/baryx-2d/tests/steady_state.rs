@@ -100,6 +100,12 @@ fn warmed_passage_queries_extensions_and_rollback_do_not_allocate() {
             p: Vec2::Y * 1.4,
             ..Default::default()
         };
+        let ray = foundation::bvh::Ray2d {
+            origin: Vec2::Y * 3.,
+            dir: -Vec2::Y,
+            max_t: 8.,
+        };
+        assert_eq!(w.cast_ray(ray, f).unwrap().shape_id, s);
         let q = w.query_view().unwrap();
         q.collide_shape_with_collector(&ball, pose, 0.1, f, &mut collector, 0.5, &mut contacts)
             .unwrap();
