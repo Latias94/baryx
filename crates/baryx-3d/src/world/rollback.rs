@@ -535,6 +535,7 @@ impl<P: WorldPos3> World3dCore<P> {
                     h.push_u32(g);
                 }
             }
+            s.ids.compounds.hash(&mut h);
             if let Some((a, b, c)) = self.limits {
                 h.push_u32(1);
                 for n in [a, b, c, self.pages] {

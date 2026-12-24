@@ -20,6 +20,14 @@ pub enum PhysicsError {
     CapacityExceeded,
     /// Two entities supplied identical caller-defined canonical digest order keys.
     DuplicateOrderKey,
+    /// A binary state frame is truncated, malformed, or contains an invalid tag.
+    BinaryMalformed,
+    /// A binary state frame failed its authenticated BLAKE3 checksum.
+    BinaryChecksum,
+    /// A binary state frame uses an unsupported schema or world kind.
+    BinarySchema,
+    /// A required binary capability or registered extension is unavailable.
+    BinaryCapabilityMissing,
 }
 
 impl fmt::Display for PhysicsError {
@@ -35,6 +43,12 @@ impl fmt::Display for PhysicsError {
             Self::CapacityExceeded => f.write_str("configured world capacity exceeded"),
             Self::DuplicateOrderKey => {
                 f.write_str("duplicate entity order key in canonical digest")
+            }
+            Self::BinaryMalformed => f.write_str("malformed binary world state"),
+            Self::BinaryChecksum => f.write_str("binary world state checksum mismatch"),
+            Self::BinarySchema => f.write_str("unsupported binary world state schema"),
+            Self::BinaryCapabilityMissing => {
+                f.write_str("required binary world state capability is unavailable")
             }
         }
     }

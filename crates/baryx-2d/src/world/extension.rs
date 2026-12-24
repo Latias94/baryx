@@ -188,6 +188,44 @@ impl Extensions {
     pub(super) fn is_empty(&self) -> bool {
         self.slots.is_empty()
     }
+
+    pub(super) fn capture_binary(&self, out: &mut Vec<u8>) -> Result<(), PhysicsError> {
+        let states: Vec<&dyn WorldExtension> = self.slots.iter().map(|s| s.live.state()).collect();
+        baryx_core::binary::encode_extensions(&states, out)
+    }
+
+    pub(super) fn restore_binary(&mut self, bytes: &[u8]) -> Result<(), PhysicsError> {
+        let records = baryx_core::binary::decode_extensions(bytes)?;
+        if records.len() != self.slots.len()
+            || self.slots.iter().zip(&records).any(|(slot, record)| {
+                slot.schema.id != record.extension_id
+                    || slot.schema.version != record.schema_version
+            })
+        {
+            return Err(PhysicsError::BinaryCapabilityMissing);
+        }
+        let mut backup = Vec::new();
+        backup
+            .try_reserve(self.slots.len())
+            .map_err(|_| PhysicsError::CapacityExceeded)?;
+        for slot in &self.slots {
+            let mut payload = Vec::new();
+            slot.live.state().capture_tier1(&mut payload);
+            backup.push(payload);
+        }
+        for (slot, record) in self.slots.iter_mut().zip(&records) {
+            if let Err(error) = slot.staging.state_mut().restore_tier1(&record.payload) {
+                for (restore_slot, old) in self.slots.iter_mut().zip(&backup) {
+                    let _ = restore_slot.staging.state_mut().restore_tier1(old);
+                }
+                return Err(error);
+            }
+        }
+        for slot in &mut self.slots {
+            core::mem::swap(&mut slot.live, &mut slot.staging);
+        }
+        Ok(())
+    }
     fn insert(&mut self, module: Box<dyn Module>, mut schema: Schema) -> Result<(), PhysicsError> {
         schema.id = module.state().extension_id();
         schema.version = module.state().schema_version();

@@ -31,17 +31,11 @@ impl IdPool {
         Self::default()
     }
 
-    /// Number of successful mutations on this branch.
-    pub fn epoch(&self) -> u64 {
-        self.epoch
-    }
-    fn changed(&mut self) {
-        self.epoch = self.epoch.wrapping_add(1);
-        // Saturation disables the shortcut permanently instead of reusing an identity.
+    fn fresh_version() -> u64 {
         let mut cur = NEXT_VERSION.load(Ordering::Relaxed);
-        self.version_id = loop {
+        loop {
             let Some(next) = cur.checked_add(1) else {
-                break u64::MAX;
+                return u64::MAX;
             };
             match NEXT_VERSION.compare_exchange_weak(
                 cur,
@@ -49,10 +43,50 @@ impl IdPool {
                 Ordering::Relaxed,
                 Ordering::Relaxed,
             ) {
-                Ok(prev) => break prev,
+                Ok(prev) => return prev,
                 Err(actual) => cur = actual,
             }
-        };
+        }
+    }
+
+    /// Number of successful mutations on this branch.
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+    fn changed(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        // Saturation disables the shortcut permanently instead of reusing an identity.
+        self.version_id = Self::fresh_version();
+    }
+
+    /// Reconstructs a pool from its persisted epoch and generation table.
+    /// Runtime cache identity and the derived free heap are deliberately rebuilt locally.
+    pub fn from_binary(epoch: u64, generations: &[u32]) -> Result<Self, PhysicsError> {
+        if generations.len() > u32::MAX as usize {
+            return Err(PhysicsError::CapacityExceeded);
+        }
+        let mut free_heap = BinaryHeap::new();
+        let mut retired = 0usize;
+        for (index, &generation) in generations.iter().enumerate() {
+            if generation == 0 {
+                retired = retired
+                    .checked_add(1)
+                    .ok_or(PhysicsError::CapacityExceeded)?;
+            } else if generation & 1 == 0 {
+                free_heap.push(Reverse(
+                    u32::try_from(index).map_err(|_| PhysicsError::CapacityExceeded)?,
+                ));
+            }
+        }
+        Ok(Self {
+            epoch,
+            version_id: Self::fresh_version(),
+            retired,
+            next_index: u32::try_from(generations.len())
+                .map_err(|_| PhysicsError::CapacityExceeded)?,
+            free_heap,
+            generations: generations.to_vec(),
+        })
     }
 
     /// Next slot without consuming an ID, for dense storage preflight.

@@ -9,6 +9,7 @@ struct SleepFlags {
 }
 
 mod activity;
+mod binary;
 mod boxes;
 mod ccd;
 pub(crate) mod extension;

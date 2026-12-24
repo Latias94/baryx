@@ -16,6 +16,7 @@ mod buoyancy;
 pub use buoyancy::*;
 mod commands;
 pub use commands::*;
+mod binary;
 mod breakage;
 mod ccd;
 mod compound;

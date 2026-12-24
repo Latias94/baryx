@@ -34,6 +34,42 @@ pub trait UserConstraint3d: UserConstraint + Send + Sync {
     /// Encode all state outside the engine-owned row cache, including model parameters.
     fn encode_deterministic(&self, h: &mut CanonicalHasher) -> Res;
 }
+
+/// Versioned host codec registration for a user constraint type.
+pub trait UserConstraintCodec3d: Send + Sync {
+    /// Stable codec identifier.
+    fn codec_id(&self) -> u32;
+    /// Schema version understood by this codec.
+    fn schema_version(&self) -> u32;
+    /// Validates a detached Tier-1 payload before a world transaction commits it.
+    fn validate_payload(&self, bytes: &[u8]) -> Res;
+}
+
+/// Registry used to authorize versioned custom-constraint payloads in binary state frames.
+#[derive(Default)]
+pub struct CustomConstraintRegistry3d {
+    codecs: Vec<Box<dyn UserConstraintCodec3d>>,
+}
+
+impl CustomConstraintRegistry3d {
+    /// Creates an empty registry.
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Registers a codec, rejecting duplicate identifier and schema pairs.
+    pub fn register<T: UserConstraintCodec3d + 'static>(&mut self, codec: T) -> Res {
+        if self.codecs.iter().any(|x| {
+            x.codec_id() == codec.codec_id() && x.schema_version() == codec.schema_version()
+        }) {
+            return Err(PhysicsError::DuplicateOrderKey);
+        }
+        self.codecs.push(Box::new(codec));
+        Ok(())
+    }
+    pub(crate) fn is_empty(&self) -> bool {
+        self.codecs.is_empty()
+    }
+}
 trait Erased: UserConstraint3d {
     fn duplicate(&self) -> Box<dyn Erased>;
     fn copy_into(&self, d: &mut Box<dyn Erased>);
