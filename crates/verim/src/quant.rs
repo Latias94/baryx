@@ -247,3 +247,49 @@ pub fn unpack_vec3_u16(q: [u16; 3], min: Vec3, max: Vec3) -> Vec3 {
         dequantize_u16(q[2], min.z, max.z),
     )
 }
+
+/// Maps a binary64 coordinate onto an unbounded signed dyadic lattice `q * 2^-frac_bits`
+/// using round-to-nearest-even.
+///
+/// `frac_bits` is clamped to `0..=52`. Each unit cell `[k, k + 1)` contains exactly
+/// `2^frac_bits` half-open lattice points (`cell = q >> frac_bits`,
+/// `local = q & ((1 << frac_bits) - 1)`), avoiding closed-interval seam duplication across
+/// large-world cell boundaries. Values outside the representable `i64` range (including
+/// infinities) saturate to `i64::MIN` / `i64::MAX`. NaN yields zero.
+#[inline]
+pub fn quantize_dyadic_i64(value: f64, frac_bits: u32) -> i64 {
+    if value.is_nan() {
+        return 0;
+    }
+    const BIAS: f64 = 4_503_599_627_370_496.0; // 2^52
+    const LIMIT: f64 = 9_223_372_036_854_775_808.0; // 2^63
+    let fb = frac_bits.min(52);
+    let scale = f64::from_bits(u64::from(1023 + fb) << 52);
+    let scaled = value * scale;
+    if scaled >= LIMIT {
+        return i64::MAX;
+    }
+    if scaled <= -LIMIT {
+        return i64::MIN;
+    }
+    if abs_f64(scaled) >= BIAS {
+        return scaled as i64;
+    }
+    let rounded = if scaled >= 0.0 {
+        (scaled + BIAS) - BIAS
+    } else {
+        (scaled - BIAS) + BIAS
+    };
+    rounded as i64
+}
+
+/// Reconstructs a binary64 coordinate from a dyadic lattice code `q * 2^-frac_bits`.
+///
+/// `frac_bits` is clamped to `0..=52`. Round-trips bit-identically with
+/// [quantize_dyadic_i64] for every code `|q| <= 2^53`.
+#[inline]
+pub fn dequantize_dyadic_i64(q: i64, frac_bits: u32) -> f64 {
+    let fb = frac_bits.min(52);
+    let inv_scale = f64::from_bits(u64::from(1023 - fb) << 52);
+    (q as f64) * inv_scale
+}

@@ -189,3 +189,68 @@ fn quantization_is_bounded_with_exact_endpoints_and_even_ties() {
     assert_eq!(unpack_vec3_u16([0; 3], min, max), min);
     assert_eq!(unpack_vec3_u16([u16::MAX; 3], min, max), max);
 }
+
+#[test]
+fn dyadic_i64_quantization_preserves_rne_ties_semi_open_cells_and_bounds() {
+    // Ties to even at integer and fractional half-steps.
+    for (v, q) in [
+        (-2.5, -2),
+        (-1.5, -2),
+        (-0.5, 0),
+        (-0.0, 0),
+        (0.0, 0),
+        (0.5, 0),
+        (1.5, 2),
+        (2.5, 2),
+    ] {
+        assert_eq!(quantize_dyadic_i64(v, 0), q);
+    }
+    assert_eq!(dequantize_dyadic_i64(0, 16).to_bits(), 0);
+
+    // Half-open cell boundary consistency at 100 km with 16 fractional bits (15.26 um step).
+    let fb = 16_u32;
+    let step = dequantize_dyadic_i64(1, fb);
+    let half = 0.5 * step;
+    for cell in [-100_000_i64, -1, 0, 1, 100_000] {
+        let base_q = cell << fb;
+        let base_x = cell as f64;
+        assert_eq!(quantize_dyadic_i64(base_x, fb), base_q);
+        assert_eq!(dequantize_dyadic_i64(base_q, fb), base_x);
+        // Halfway between (base_q - 1) [odd] and base_q [even] rounds to even base_q.
+        assert_eq!(quantize_dyadic_i64(base_x - half, fb), base_q);
+        // Halfway between base_q [even] and (base_q + 1) [odd] rounds to even base_q.
+        assert_eq!(quantize_dyadic_i64(base_x + half, fb), base_q);
+        // One step below stays in cell - 1 with local code (2^fb - 1).
+        let prev_q = base_q - 1;
+        assert_eq!(prev_q >> fb, cell - 1);
+        assert_eq!(prev_q & ((1_i64 << fb) - 1), (1_i64 << fb) - 1);
+        assert_eq!(
+            quantize_dyadic_i64(dequantize_dyadic_i64(prev_q, fb), fb),
+            prev_q
+        );
+    }
+
+    // Exact roundtrip up to the 53-bit binary64 integer limit and saturation beyond i64 bounds.
+    for fb in [0_u32, 10, 16, 24, 52, 99] {
+        for q in [
+            -(1_i64 << 52),
+            -1_000_000_001,
+            -1,
+            0,
+            1,
+            1_000_000_001,
+            1_i64 << 52,
+        ] {
+            assert_eq!(quantize_dyadic_i64(dequantize_dyadic_i64(q, fb), fb), q);
+        }
+        assert_eq!(quantize_dyadic_i64(f64::NAN, fb), 0);
+        assert_eq!(quantize_dyadic_i64(f64::INFINITY, fb), i64::MAX);
+        assert_eq!(quantize_dyadic_i64(f64::NEG_INFINITY, fb), i64::MIN);
+        assert_eq!(quantize_dyadic_i64(1.0e300, fb), i64::MAX);
+        assert_eq!(quantize_dyadic_i64(-1.0e300, fb), i64::MIN);
+    }
+    // Exact large integer boundary above 2^52 stays exact without bias rounding.
+    let big = (1_i64 << 55) + 8;
+    assert_eq!(quantize_dyadic_i64(big as f64, 0), big);
+    assert_eq!(quantize_dyadic_i64((-big) as f64, 0), -big);
+}
