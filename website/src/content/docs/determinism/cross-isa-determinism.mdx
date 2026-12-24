@@ -24,7 +24,7 @@ Determinism is always on. There is no choice between a `simd` feature and a `det
 
 1. Use the same crate revision, asset bytes, tick interval, insertion order and solver settings. `SimdMode::Auto` is the default.
 2. Make dispatch the only difference. Feed both worlds the same data and compare the complete 32-byte BLAKE3 output.
-3. On divergence, stop at the first mismatched tick. Compare input ordering, floating-point control and optional `detlog` stages there.
+3. On divergence, stop at the first mismatched tick. Compare input ordering and floating-point control. Replay with `SolverConfig::enable_determinism_log` set to `true` on both peers and compare checkpoints for that tick.
 
 ```rust
 use baryx::d3::*;

@@ -96,7 +96,6 @@ articulation = ["baryx-3d?/articulation", "baryx-ragdoll?/articulation"]
 character = ["dep:baryx-character"]
 vehicle = ["dep:baryx-vehicle", "3d"]
 ragdoll = ["dep:baryx-ragdoll", "3d"]
-detlog = ["baryx-foundation/detlog", "baryx-core/detlog", "baryx-2d?/detlog", "baryx-3d?/detlog"]
 glam = ["baryx-foundation/glam", "baryx-core/glam", "baryx-2d?/glam", "baryx-3d?/glam"]
 bytemuck = [
     "baryx-foundation/bytemuck",

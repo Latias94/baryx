@@ -513,7 +513,32 @@ impl Default for Joint {
         Self::new(Default::default(), JointKind3d::Spherical)
     }
 }
-/// Two-body constraint with body-local frames.
+/// Describes how two bodies may move relative to one another.
+///
+/// Each [JointFrame3d] anchor is local to its body. The frame's X axis is the
+/// hinge axis for [Self::revolute] and the direction of travel for [Self::prismatic].
+/// Create the joint once and keep its handle across ticks. Connected bodies
+/// ignore one another in collision detection by default.
+///
+/// ```rust
+/// use baryx_3d::{BodyDesc3d, JointDesc3d, JointFrame3d, PhysicsError, Vec3, World3d};
+/// # fn main() -> Result<(), PhysicsError> {
+/// let mut world = World3d::new();
+/// let rail = world.create_body(BodyDesc3d::static_at(Vec3::ZERO))?;
+/// let slider = world.create_body(BodyDesc3d::dynamic_at(Vec3::ZERO))?;
+/// let travel = Some((0.0, 1.5));
+/// let joint = JointDesc3d::prismatic(rail, slider, JointFrame3d::default(), travel, None);
+/// let id = world.create_joint(joint)?;
+/// world.step(1.0 / 60.0)?;
+/// world.destroy_joint(id)?;
+/// # Ok(()) }
+/// ```
+///
+/// # Errors
+///
+/// Constructors only build the descriptor. [crate::World3dCore::create_joint]
+/// rejects stale or identical handles, non-finite frame data, invalid limits
+/// and negative motor effort budgets with [PhysicsError].
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct JointDesc3d {

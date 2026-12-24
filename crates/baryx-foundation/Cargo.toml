@@ -16,7 +16,6 @@ rustdoc-args = ["--cfg", "docsrs"]
 [features]
 default = ["std"]
 std = ["verim/std"]
-detlog = []
 glam = ["verim/glam"]
 bytemuck = ["verim/bytemuck"]
 

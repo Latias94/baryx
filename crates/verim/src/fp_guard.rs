@@ -14,7 +14,25 @@
 
 use core::marker::PhantomData;
 
-/// Thread-local (`!Send`, `!Sync`) scoped guard enforcing canonical IEEE-754 FP control mode.
+/// Keeps the current thread in round-to-nearest-even mode with gradual underflow.
+///
+/// Bind the guard for the duration of a worker task. Each worker needs its own
+/// `!Send`, `!Sync` guard. Dropping it restores the control bits changed on entry.
+/// Foreign callers must establish Rust's required floating-point environment
+/// before crossing the FFI boundary.
+///
+/// ```rust
+/// use verim::fp_guard::DeterministicFpGuard;
+///
+/// let _guard = DeterministicFpGuard::enter();
+/// assert!(DeterministicFpGuard::is_canonical_thread_state());
+/// ```
+///
+/// # Errors
+///
+/// [Self::enter] is infallible and allocation-free. It skips register writes
+/// when the thread is already canonical. On targets without a supported control
+/// register, the guard is a no-op.
 #[derive(Debug)]
 pub struct DeterministicFpGuard {
     #[cfg(all(target_arch = "x86_64", target_feature = "sse", not(miri)))]

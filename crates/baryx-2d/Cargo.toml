@@ -17,7 +17,6 @@ rustdoc-args = ["--cfg", "docsrs"]
 default = ["std"]
 std = ["baryx-foundation/std", "baryx-core/std", "baryx-geom2d/std"]
 f64-world = []
-detlog = ["baryx-foundation/detlog", "baryx-core/detlog"]
 glam = ["baryx-foundation/glam", "baryx-core/glam", "baryx-geom2d/glam"]
 bytemuck = ["baryx-foundation/bytemuck", "baryx-core/bytemuck", "baryx-geom2d/bytemuck"]
 
