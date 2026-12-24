@@ -86,7 +86,7 @@ fn log2_wide(x: f32) -> f64 {
 
 // Simd carries binary32 lanes. Each lane uses the same binary64 kernel to retain accuracy
 // near one, at the underflow boundary, and after multiplying a logarithm by a large exponent.
-#[inline]
+#[inline(always)]
 fn map_lanes<S: Simd>(s: S, x: S::F32s, f: impl Fn(f32) -> f32) -> S::F32s {
     let mut lanes = [0.0; MAX_SIMD_LANES];
     s.store_f32s(x, &mut lanes);

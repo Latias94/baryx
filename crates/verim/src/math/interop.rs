@@ -195,7 +195,13 @@ impl From<(glam::Vec3, glam::Quat)> for Transform3 {
 impl From<Transform3> for glam::Affine3A {
     #[inline(always)]
     fn from(tf: Transform3) -> Self {
-        Self::from_rotation_translation(tf.q.into(), tf.p.into())
+        let m = Mat3::from_quat(tf.q);
+        Self::from_cols(
+            m.x_axis.into(),
+            m.y_axis.into(),
+            m.z_axis.into(),
+            tf.p.into(),
+        )
     }
 }
 

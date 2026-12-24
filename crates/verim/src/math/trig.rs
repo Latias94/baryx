@@ -83,7 +83,7 @@ fn reduce_small<S: Simd>(s: S, x: S::F32s) -> (S::F32s, S::U32s) {
     (r, q_bits)
 }
 
-#[cold]
+#[inline(always)]
 fn reduce_mixed<S: Simd>(s: S, x: S::F32s, huge: S::Mask) -> (S::F32s, S::U32s) {
     let (r, q) = reduce_small(s, s.select(huge, s.splat_f32(0.0), x));
     let mut angles = [0.0; MAX_SIMD_LANES];
@@ -92,12 +92,21 @@ fn reduce_mixed<S: Simd>(s: S, x: S::F32s, huge: S::Mask) -> (S::F32s, S::U32s) 
     s.store_f32s(x, &mut angles);
     s.store_f32s(r, &mut residuals);
     s.store_u32s(q, &mut quadrants);
-    for i in 0..S::LANES {
-        if angles[i] > MAX_DIRECT_RAD || !angles[i].is_finite() {
-            (residuals[i], quadrants[i]) = reduce_large(angles[i]);
+    reduce_large_lanes(&angles[..S::LANES], &mut residuals, &mut quadrants);
+    (s.load_f32s(&residuals), s.load_u32s(&quadrants))
+}
+
+#[cold]
+fn reduce_large_lanes(
+    angles: &[f32],
+    residuals: &mut [f32; MAX_SIMD_LANES],
+    quadrants: &mut [u32; MAX_SIMD_LANES],
+) {
+    for ((&angle, residual), quadrant) in angles.iter().zip(residuals).zip(quadrants) {
+        if angle > MAX_DIRECT_RAD || !angle.is_finite() {
+            (*residual, *quadrant) = reduce_large(angle);
         }
     }
-    (s.load_f32s(&residuals), s.load_u32s(&quadrants))
 }
 
 /// Computes `(sin(x), cos(x))` across all lanes of `x` with ~1–2 ULP accuracy and bit-exact
@@ -251,7 +260,7 @@ pub fn atan_simd<S: Simd>(s: S, input: S::F32s) -> S::F32s {
 }
 
 /// Computes `atan2(y, x)` across all SIMD lanes (`[-PI, PI]`), returning `+0.0` for `(±0, ±0)`
-/// and propagating `NaN` when either operand is `NaN`.
+/// and propagating `NaN` when either operand is `NaN`. Infinite pairs return the quadrant diagonals.
 #[inline(always)]
 pub fn atan2_simd<S: Simd>(s: S, y: S::F32s, x: S::F32s) -> S::F32s {
     let sign_mask = s.splat_u32(0x8000_0000);
@@ -265,8 +274,12 @@ pub fn atan2_simd<S: Simd>(s: S, y: S::F32s, x: S::F32s) -> S::F32s {
     let both_zero = s.mask_and(x_zero, y_zero);
     let x_neg = s.cmp_lt(x, zero);
 
-    // Avoid `0/0` or `y/0` on lanes where `ax == 0`.
-    let safe_ax = s.select(x_zero, s.splat_f32(1.0), ax);
+    // Avoid division by zero and use a unit ratio in the infinite quadrants.
+    let inf = s.splat_f32(f32::INFINITY);
+    let both_inf = s.mask_and(s.cmp_eq(ay, inf), s.cmp_eq(ax, inf));
+    let one = s.splat_f32(1.0);
+    let ay = s.select(both_inf, one, ay);
+    let safe_ax = s.select(s.mask_or(x_zero, both_inf), one, ax);
     let mut angle = atan_simd(s, s.div(ay, safe_ax));
 
     // When `x < 0`, reflect across PI/2 (`PI - atan(|y|/|x|)`).
@@ -435,8 +448,9 @@ mod tests {
             1.0e20,
         ];
         let unit_vals = [-1.05, -1.0, -0.75, -0.25, 0.0, 0.5, 0.999_999_94, 1.05];
-        let ys = [0.0, 0.0, 1.0, -1.0, 3.0, -3.0, 0.0, -0.0];
-        let xs = [0.0, -1.0, 0.0, 0.0, 4.0, -4.0, 1.0, -1.0];
+        let inf = f32::INFINITY;
+        let ys = [0.0, 0.0, 1.0, -3.0, inf, -inf, inf, -inf];
+        let xs = [0.0, -1.0, 0.0, -4.0, inf, inf, -inf, -inf];
 
         let baseline = dispatch_simd(
             SimdLevel::Scalar4,
@@ -461,6 +475,11 @@ mod tests {
             assert_eq!(got, baseline, "{level:?} trig diverged from Scalar4");
         }
         assert_eq!(baseline.sin_bits[4], 0.0_f32.to_bits());
+        let diagonal_angles = [FRAC_PI_4, -FRAC_PI_4, 3.0 * FRAC_PI_4, -3.0 * FRAC_PI_4];
+        assert_eq!(baseline.atan2_bits[4..], diagonal_angles.map(f32::to_bits));
+        for ((y, x), expected) in ys[4..].iter().zip(&xs[4..]).zip(diagonal_angles) {
+            assert_eq!(atan2(*y, *x).to_bits(), expected.to_bits());
+        }
 
         // Sample every finite exponent, including subnormals and mantissa boundaries.
         let samples = (0..255).flat_map(|exp| {

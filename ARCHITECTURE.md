@@ -1,45 +1,25 @@
 # Baryx Architecture Overview
 
-`baryx` is a pure-Rust (Edition 2024, `#![no_std] + alloc` core) 2D and 3D rigid-body physics
-engine combining open-world broadphase scalability, wide-SIMD TGS Soft solving, always-on
-cross-platform & cross-thread bit-exact determinism (`Windows x86_64`, `Linux x86_64`,
-`macOS aarch64`, `wasm32`), sub-millisecond copy-on-write (CoW) rollback snapshots, and
-ECS-agnostic component modularity.
+`baryx` is a pure-Rust 2D and 3D rigid-body physics engine. Its `#![no_std] + alloc` physics
+libraries combine wide-SIMD TGS Soft solving, bit-exact determinism across supported platforms
+and worker counts, and copy-on-write (CoW) rollback snapshots without requiring an ECS.
 
-## 1. Six-Crate Split-Orchestration DAG
+## 1. Workspace Dependency DAG
 
-`baryx` shares dimension-agnostic world orchestration without `#[cfg(dim2/dim3)]` macro mirrors or
-hot-loop virtual dispatch. Both `baryx-2d` and `baryx-3d` compile in parallel, coexist cleanly in
-the same binary, and stay strictly isolated in shipping 2D-only or 3D-only builds (max depth = 3).
+`baryx` shares dimension-agnostic world orchestration without dimension-switching macros or
+hot-loop virtual dispatch. The 11-crate workspace keeps its 2D and 3D engines independent, so
+either can ship without the other. Dependency depth is measured from `verim`.
 
-```text
-                       baryx-foundation (#![no_std] + alloc)
-               Route-A POD math, SimdBackend (5 targets), Cephes trig,
-               DeterministicFpGuard, 128B Bvh4, PagedCowVec, IdPool,
-               CanonicalHasher (BLAKE3), DeterminismLog
-                      /                  |                  \
-                     v                   v                   v
-          baryx-geom2d               baryx-core          baryx-geom3d
-        (#![no_std]+alloc)       (#![no_std]+alloc)    (#![no_std]+alloc)
-        Stateless 2D shapes,     WorldCore<D>,         Stateless 3D shapes,
-        ChainSegment, SAT/GJK,   SolverSets, Intrusive Hull(V/F/E<=128),
-        StaticScene2d,           IslandGraph, 32-color TriMesh+edge_angles,
-        SolvePlanes2,            ConstraintGraph,      ScaledShape,
-        CookedAsset2d            DisjointBodyStates,   StaticScene3d,
-                |                TaskScheduler,        SolvePlanes3,
-                |                Two-Tier CoW Ring,    CookedAsset3d
-                |                shift_origin, Seams         |
-                +----------->    /        \    <-------------+
-                                v          v
-                           baryx-2d      baryx-3d
-                        World2d(+F64)  World3d(+F64)
-                        Wide4/8 TGS    Wide4/8 TGS
-                        CCD + opt-in   CCD + opt-in
-                        gameplay mods  gameplay mods
-                                \          /
-                                 v        v
-                              baryx (thin facade)
-```
+| Depth | Crate | Ownership and dependencies |
+| ---: | --- | --- |
+| 0 | `verim` | Allocation-free deterministic math, `verim::simd::Simd` backends, FP guard, and quantization with zero mandatory dependencies. |
+| 1 | `baryx-foundation` | Shared BVHs, paged CoW storage, IDs, and state digests. Re-exports `verim` math and declares `#![forbid(unsafe_code)]`. |
+| 2 | `baryx-core` | Dimension-agnostic orchestration, constraint graph, scheduling, and rollback on top of foundation. |
+| 2 | `baryx-geom2d`, `baryx-geom3d` | Independent shapes, narrowphase, and static queries on top of foundation. |
+| 3 | `baryx-2d`, `baryx-3d` | World APIs, TGS Soft solver, and CCD. Each depends on foundation, core, and its own geometry crate. |
+| 4 | `baryx-character` | Composable kinematic controller for either engine, selected by Cargo features. |
+| 4 | `baryx-vehicle`, `baryx-ragdoll` | Optional 3D vehicle suspension, ragdoll, and active pose extensions. |
+| 5 | `baryx` | Thin facade for core, foundation, and feature-selected engines and extensions. |
 
 Auxiliary excluded workspaces live outside the root `Cargo.lock`:
 - `tools/solver-lab/`: stripped single-threaded scalar sandbox for rapid TGS Soft, joint, and
@@ -62,7 +42,7 @@ Auxiliary excluded workspaces live outside the root `Cargo.lock`:
    - `1 Body : N Shapes` topology attaches shapes with independent materials, sensors, and 32-bit
      bilateral collision masks while caching `encoded_body_sim_idx` directly on contacts for zero
      solver indirection.
-2. **Two-Level Static + Mode-A Dynamic `Bvh4` Broadphase & Epoch Queries (`ADR-0005`, `ADR-0009`..`0011`)**:
+2. **Two-Level Static + Dynamic `Bvh4` Broadphase & Epoch Queries (`ADR-0005`, `ADR-0009`..`0011`)**:
    - 128 B 4-wide SoA `Bvh4` nodes hold `memberships: [u32; 4]` (3D gates cold `node_filters` via
      `ALL_FILTERS_OPEN`; 2D stores both `memberships` and `filters` inline).
    - Static terrain uses a tiny CoW TLAS over immutable chunk-local `f32` `Arc<StaticChunkBlob>`
@@ -96,17 +76,16 @@ Auxiliary excluded workspaces live outside the root `Cargo.lock`:
      zero steady-state allocations.
    - `World3d` (`Vec3`) and `World3dF64` (`DVec3`) share one sealed `WorldPos3` core with 100% API
      parity; `f32` worlds additionally support in-place `shift_origin`.
-   - Modular seams keep core lean while unlocking AAA workflows: standalone `baryx-geom*`,
-     `CustomConvexShape`, 7-stage `UserConstraint` rows, versioned `WorldExtension` hooks, 3-tier
-     `PhysicsHooks` + persistent `OneWaySurface` passage latches, `CharacterVirtual`, wheeled/tracked
-     `Vehicle`, `SET_DISABLED`-pooled `RagdollAsset3d`, and Phase-3 Featherstone `ArticulatedSolverTree`.
+   - Extension seams include `CustomConvexShape`, ordered `UserConstraint` rows, versioned
+     `WorldExtension` hooks, and `PhysicsHooks` with persistent `OneWaySurface` passage latches.
+     The extension crates provide `CharacterVirtual`, wheeled `Vehicle`, and pooled `RagdollAsset3d`
+     with optional Featherstone `ArticulatedSolverTree` support.
 
-## 3. Verification & Quality Citadel
+## 3. Verification
 
-All invariants are gated mechanically rather than by convention:
-- **Determinism**: in-process `Avx2 == Sse2 == Scalar4` differential tests, 4-target CI matrix
-  (`Windows x64`, `Linux x64`, `macOS aarch64`, `wasm32`), `1T..16T` invariance, and 6-stage
-  `DeterminismLog` bit-divergence bisection.
+- **Determinism**: in-process differential tests on available backends, native CI on Windows,
+  Linux, and macOS, and WebAssembly build checks. Simulation invariance covers 1–16 workers,
+  with six `DeterminismLog` checkpoints for locating divergence.
 - **Physics Oracles & Fuzzing**: conservation laws, 3D Dzhanibekov precession, Coulomb cone,
   `Joint Grid` pass/fail gate, `250:1..3000:1` thin-wall suite, stateful lifecycle + rollback
   fuzzing, and degenerate artist-geometry torture tests.

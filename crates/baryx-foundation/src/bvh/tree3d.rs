@@ -7,6 +7,7 @@ use alloc::vec::Vec;
 use super::node::{
     ALL_FILTERS_OPEN_BIT, Bvh4Node3d, CHILD_INDEX_MASK, CollisionFilter, EMPTY_SLOT, IS_LEAF_BIT,
 };
+use super::slab::ray_axis_slab;
 use crate::math::{
     Aabb3, DVec3, Vec3, abs_f32, abs_f64, canonicalize_zero_f32, canonicalize_zero_f64, max_f32,
     max_f64, min_f32, min_f64,
@@ -747,39 +748,6 @@ struct RayQuery3d<'a, F> {
     leaf_eval: &'a mut F,
 }
 
-#[inline(always)]
-fn ray_axis_slab_4<S: Simd4>(
-    s: S,
-    orig: f32,
-    dir: f32,
-    bmin: S::F32s,
-    bmax: S::F32s,
-) -> (S::F32s, S::F32s, S::Mask) {
-    let vo = s.splat_f32(orig);
-    if abs_f32(dir) > 1.0e-20 {
-        let inv = s.splat_f32(1.0 / dir);
-        let t0 = s.mul(s.sub(bmin, vo), inv);
-        let t1 = s.mul(s.sub(bmax, vo), inv);
-        let tmin = s.min(t0, t1);
-        let tmax = s.max(t0, t1);
-        // Ize (2013) robust BVH ray-box slab bound: widen `tmax` outward by 4 ULP while keeping
-        // `tmin` exact so grazing hits (e.g. `21 * (1/7)` vs `21 * (1/3)`) never false-miss.
-        let eps4 = s.splat_f32(4.0 * f32::EPSILON);
-        let hi_adj = s.add(tmax, s.mul(s.abs(tmax), eps4));
-        // Valid iff non-empty slot (`bmin <= bmax`).
-        let valid = s.cmp_le(bmin, bmax);
-        (tmin, hi_adj, valid)
-    } else {
-        // Parallel ray: valid iff `bmin <= orig && orig <= bmax`.
-        let inside = s.mask_and(s.cmp_le(bmin, vo), s.cmp_le(vo, bmax));
-        (
-            s.splat_f32(f32::NEG_INFINITY),
-            s.splat_f32(f32::INFINITY),
-            inside,
-        )
-    }
-}
-
 impl<F> Simd4Dispatch for RayQuery3d<'_, F>
 where
     F: FnMut(&Bvh4Leaf3d, f32, f32) -> Option<f32>,
@@ -810,21 +778,21 @@ where
             }
 
             let node = &self.tree.nodes[node_idx];
-            let (tx_min, tx_max, vx) = ray_axis_slab_4(
+            let (tx_min, tx_max, vx) = ray_axis_slab(
                 s,
                 self.ray.origin.x,
                 self.ray.dir.x,
                 s.load_f32s(&node.min_x),
                 s.load_f32s(&node.max_x),
             );
-            let (ty_min, ty_max, vy) = ray_axis_slab_4(
+            let (ty_min, ty_max, vy) = ray_axis_slab(
                 s,
                 self.ray.origin.y,
                 self.ray.dir.y,
                 s.load_f32s(&node.min_y),
                 s.load_f32s(&node.max_y),
             );
-            let (tz_min, tz_max, vz) = ray_axis_slab_4(
+            let (tz_min, tz_max, vz) = ray_axis_slab(
                 s,
                 self.ray.origin.z,
                 self.ray.dir.z,
@@ -1232,6 +1200,32 @@ mod tests {
             .collect();
         oracle_aabb.sort_unstable();
         assert_eq!(hits_w, oracle_aabb);
+    }
+
+    #[test]
+    fn bvh3d_rays_narrow_overflowing_slab_entries_conservatively() {
+        let lo = 2.0e38;
+        let hi = 3.0e38;
+        let tree = Bvh4Tree3d::build_sah(vec![Bvh4Leaf3d {
+            bounds: Aabb3::new(Vec3::new(-1.0, lo, -1.0), Vec3::new(1.0, hi, 1.0)),
+            leaf_id: 7,
+            tie_key: 0,
+            filter: CollisionFilter::ALL,
+        }]);
+        let ray = Ray3d {
+            origin: Vec3::new(0.0, -lo, 0.0),
+            dir: Vec3::new(0.0, hi, 0.0),
+            max_t: 2.0,
+        };
+        let exact_entry = (f64::from(lo) - f64::from(ray.origin.y)) / f64::from(ray.dir.y);
+        for mode in [SimdMode::Scalar4, SimdMode::Wide4] {
+            let hit = tree
+                .cast_ray(ray, CollisionFilter::ALL, mode, |_, entry, _| Some(entry))
+                .expect("expected a hit at finite distance");
+            assert_eq!(hit.leaf_id, 7);
+            assert!(f64::from(hit.t) <= exact_entry);
+            assert!(f64::from(hit.t.next_up()) > exact_entry);
+        }
     }
 
     #[test]

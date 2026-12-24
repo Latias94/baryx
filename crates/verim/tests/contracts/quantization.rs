@@ -127,6 +127,21 @@ fn identity_cells_have_three_independent_half_step_errors() {
 }
 
 #[test]
+fn wide_ranges_resolve_values_on_both_sides_of_a_rounded_midpoint() {
+    assert_eq!(quantize_u32(-1.0, -1.0e20, 1.0e20, 16), 32767);
+    assert_eq!(quantize_u16(-1.0e-20, -1.0, 1.0), 32767);
+    assert_eq!(quantize_u16(1.0e-20, -1.0, 1.0), 32768);
+    assert_eq!(quantize_u32(1.0, -f32::from_bits(1), 2.0, 1), 1);
+    assert_eq!(quantize_u16(0.5, f32::from_bits(1), 1.0), 32767);
+    for value in [-f32::from_bits(1), 0.0, f32::from_bits(1)] {
+        assert_eq!(
+            quantize_u32(value, -f32::MAX, f32::MAX, 1),
+            u32::from(value > 0.0)
+        );
+    }
+}
+
+#[test]
 fn quantization_is_bounded_with_exact_endpoints_and_even_ties() {
     for bits in [0, 1, 8, 16, 23, 24, 32, u32::MAX] {
         let last = (1_u32 << bits.clamp(1, 24)) - 1;

@@ -39,7 +39,7 @@ const INPUTS: [f32; 32] = [
     -1.0,
     f32::INFINITY,
     f32::NEG_INFINITY,
-    f32::NAN,
+    f32::from_bits(0xff80_0123),
 ];
 
 /// Evaluates a fixed corpus and returns an FNV-1a digest of the little-endian result bits.
@@ -52,11 +52,9 @@ pub fn parity_digest(mode: SimdMode) -> u64 {
     let mut digest = dispatch_simd(SimdLevel::resolve(mode), TrigAndExp);
 
     for x in INPUTS {
+        digest.f32s([powf(x, -3.0), powf(x, 0.75), sqrt_f32(x)]);
         digest.f32s(
             [
-                powf(x, -3.0),
-                powf(x, 0.75),
-                sqrt_f32(abs_f32(x)),
                 floor_f32(x),
                 ceil_f32(x),
                 trunc_f32(x),
@@ -133,9 +131,13 @@ impl SimdDispatch for TrigAndExp {
             let x = s.load_f32s(chunk);
             let (sin, cos) = sin_cos_simd(s, x);
             let other = s.select(
-                s.cmp_lt(x, s.splat_f32(0.75)),
-                s.splat_f32(-0.75),
-                s.splat_f32(1.5),
+                s.cmp_eq(s.abs(x), s.splat_f32(f32::INFINITY)),
+                x,
+                s.select(
+                    s.cmp_lt(x, s.splat_f32(0.75)),
+                    s.splat_f32(-0.75),
+                    s.splat_f32(1.5),
+                ),
             );
             let results = [
                 sin,

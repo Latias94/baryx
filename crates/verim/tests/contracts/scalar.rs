@@ -17,6 +17,16 @@ fn within_ulp(actual: f32, expected: f32, limit: u32, input: f32) {
 }
 
 #[test]
+fn sqrt_binary32_has_canonical_nan_and_preserves_signed_zero() {
+    for input in [-1.0, f32::NEG_INFINITY, f32::from_bits(0xff80_0123)] {
+        assert_eq!(sqrt_f32(input).to_bits(), f32::NAN.to_bits());
+    }
+    for input in [0.0_f32, -0.0, f32::INFINITY] {
+        assert_eq!(sqrt_f32(input).to_bits(), input.to_bits());
+    }
+}
+
+#[test]
 fn sqrt_binary64_matches_hardware_at_exponent_boundaries_and_random_inputs() {
     let mut random = Samples(41);
     let edges = (0..0x7ff).flat_map(|exponent| {

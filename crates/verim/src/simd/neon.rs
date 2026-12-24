@@ -20,7 +20,7 @@ impl Simd for NeonToken {
 
     #[inline(always)]
     fn splat_f32(self, value: f32) -> Self::F32s {
-        // SAFETY: NEON is baseline on all `aarch64` targets.
+        // SAFETY: The module is compiled only when the target guarantees NEON.
         unsafe { vdupq_n_f32(value) }
     }
 
@@ -46,7 +46,7 @@ impl Simd for NeonToken {
 
     #[inline(always)]
     fn splat_u32(self, value: u32) -> Self::U32s {
-        // SAFETY: NEON is baseline on all `aarch64` targets.
+        // SAFETY: The module is compiled only when the target guarantees NEON.
         unsafe { vdupq_n_u32(value) }
     }
 
@@ -72,31 +72,31 @@ impl Simd for NeonToken {
 
     #[inline(always)]
     fn f32_to_bits(self, v: Self::F32s) -> Self::U32s {
-        // SAFETY: NEON is baseline on all `aarch64` targets.
+        // SAFETY: The module is compiled only when the target guarantees NEON.
         unsafe { vreinterpretq_u32_f32(v) }
     }
 
     #[inline(always)]
     fn bits_to_f32(self, v: Self::U32s) -> Self::F32s {
-        // SAFETY: NEON is baseline on all `aarch64` targets.
+        // SAFETY: The module is compiled only when the target guarantees NEON.
         unsafe { vreinterpretq_f32_u32(v) }
     }
 
     #[inline(always)]
     fn add(self, a: Self::F32s, b: Self::F32s) -> Self::F32s {
-        // SAFETY: NEON is baseline on all `aarch64` targets.
+        // SAFETY: The module is compiled only when the target guarantees NEON.
         unsafe { vaddq_f32(a, b) }
     }
 
     #[inline(always)]
     fn sub(self, a: Self::F32s, b: Self::F32s) -> Self::F32s {
-        // SAFETY: NEON is baseline on all `aarch64` targets.
+        // SAFETY: The module is compiled only when the target guarantees NEON.
         unsafe { vsubq_f32(a, b) }
     }
 
     #[inline(always)]
     fn mul(self, a: Self::F32s, b: Self::F32s) -> Self::F32s {
-        // SAFETY: NEON is baseline on all `aarch64` targets.
+        // SAFETY: The module is compiled only when the target guarantees NEON.
         unsafe { vmulq_f32(a, b) }
     }
 
@@ -154,43 +154,43 @@ impl Simd for NeonToken {
 
     #[inline(always)]
     fn cmp_lt(self, a: Self::F32s, b: Self::F32s) -> Self::Mask {
-        // SAFETY: NEON is baseline on all `aarch64` targets.
+        // SAFETY: The module is compiled only when the target guarantees NEON.
         unsafe { vcltq_f32(a, b) }
     }
 
     #[inline(always)]
     fn cmp_le(self, a: Self::F32s, b: Self::F32s) -> Self::Mask {
-        // SAFETY: NEON is baseline on all `aarch64` targets.
+        // SAFETY: The module is compiled only when the target guarantees NEON.
         unsafe { vcleq_f32(a, b) }
     }
 
     #[inline(always)]
     fn cmp_gt(self, a: Self::F32s, b: Self::F32s) -> Self::Mask {
-        // SAFETY: NEON is baseline on all `aarch64` targets.
+        // SAFETY: The module is compiled only when the target guarantees NEON.
         unsafe { vcgtq_f32(a, b) }
     }
 
     #[inline(always)]
     fn cmp_ge(self, a: Self::F32s, b: Self::F32s) -> Self::Mask {
-        // SAFETY: NEON is baseline on all `aarch64` targets.
+        // SAFETY: The module is compiled only when the target guarantees NEON.
         unsafe { vcgeq_f32(a, b) }
     }
 
     #[inline(always)]
     fn cmp_eq(self, a: Self::F32s, b: Self::F32s) -> Self::Mask {
-        // SAFETY: NEON is baseline on all `aarch64` targets.
+        // SAFETY: The module is compiled only when the target guarantees NEON.
         unsafe { vceqq_f32(a, b) }
     }
 
     #[inline(always)]
     fn mask_and(self, a: Self::Mask, b: Self::Mask) -> Self::Mask {
-        // SAFETY: NEON is baseline on all `aarch64` targets.
+        // SAFETY: The module is compiled only when the target guarantees NEON.
         unsafe { vandq_u32(a, b) }
     }
 
     #[inline(always)]
     fn mask_or(self, a: Self::Mask, b: Self::Mask) -> Self::Mask {
-        // SAFETY: NEON is baseline on all `aarch64` targets.
+        // SAFETY: The module is compiled only when the target guarantees NEON.
         unsafe { vorrq_u32(a, b) }
     }
 
@@ -202,7 +202,7 @@ impl Simd for NeonToken {
 
     #[inline(always)]
     fn mask_not(self, a: Self::Mask) -> Self::Mask {
-        // SAFETY: NEON is baseline on all `aarch64` targets.
+        // SAFETY: The module is compiled only when the target guarantees NEON.
         unsafe { vmvnq_u32(a) }
     }
 
@@ -217,43 +217,43 @@ impl Simd for NeonToken {
 
     #[inline(always)]
     fn select(self, m: Self::Mask, if_true: Self::F32s, if_false: Self::F32s) -> Self::F32s {
-        // SAFETY: NEON is baseline on all `aarch64` targets.
+        // SAFETY: The module is compiled only when the target guarantees NEON.
         unsafe { vbslq_f32(m, if_true, if_false) }
     }
 
     #[inline(always)]
     fn select_u32(self, m: Self::Mask, if_true: Self::U32s, if_false: Self::U32s) -> Self::U32s {
-        // SAFETY: NEON is baseline on all `aarch64` targets.
+        // SAFETY: The module is compiled only when the target guarantees NEON.
         unsafe { vbslq_u32(m, if_true, if_false) }
     }
 
     #[inline(always)]
     fn bit_and_u32(self, a: Self::U32s, b: Self::U32s) -> Self::U32s {
-        // SAFETY: NEON is baseline on all `aarch64` targets.
+        // SAFETY: The module is compiled only when the target guarantees NEON.
         unsafe { vandq_u32(a, b) }
     }
 
     #[inline(always)]
     fn bit_or_u32(self, a: Self::U32s, b: Self::U32s) -> Self::U32s {
-        // SAFETY: NEON is baseline on all `aarch64` targets.
+        // SAFETY: The module is compiled only when the target guarantees NEON.
         unsafe { vorrq_u32(a, b) }
     }
 
     #[inline(always)]
     fn bit_xor_u32(self, a: Self::U32s, b: Self::U32s) -> Self::U32s {
-        // SAFETY: NEON is baseline on all `aarch64` targets.
+        // SAFETY: The module is compiled only when the target guarantees NEON.
         unsafe { veorq_u32(a, b) }
     }
 
     #[inline(always)]
     fn add_u32(self, a: Self::U32s, b: Self::U32s) -> Self::U32s {
-        // SAFETY: NEON is baseline on all `aarch64` targets.
+        // SAFETY: The module is compiled only when the target guarantees NEON.
         unsafe { vaddq_u32(a, b) }
     }
 
     #[inline(always)]
     fn sub_u32(self, a: Self::U32s, b: Self::U32s) -> Self::U32s {
-        // SAFETY: NEON is baseline on all `aarch64` targets.
+        // SAFETY: The module is compiled only when the target guarantees NEON.
         unsafe { vsubq_u32(a, b) }
     }
 
@@ -273,7 +273,7 @@ impl Simd for NeonToken {
 
     #[inline(always)]
     fn cmp_eq_u32(self, a: Self::U32s, b: Self::U32s) -> Self::Mask {
-        // SAFETY: NEON is baseline on all `aarch64` targets.
+        // SAFETY: The module is compiled only when the target guarantees NEON.
         unsafe { vceqq_u32(a, b) }
     }
 
@@ -312,7 +312,7 @@ impl Simd4 for NeonToken {
         r2: Self::F32s,
         r3: Self::F32s,
     ) -> (Self::F32s, Self::F32s, Self::F32s, Self::F32s) {
-        // SAFETY: NEON is baseline on all `aarch64` targets.
+        // SAFETY: The module is compiled only when the target guarantees NEON.
         unsafe {
             let t0 = vzip1q_f32(r0, r2);
             let t1 = vzip2q_f32(r0, r2);

@@ -6,6 +6,8 @@ rust-version.workspace = true
 license.workspace = true
 description = "Zero-dependency, no_std, cross-platform bit-exact deterministic math, wide SIMD, FP control guard, and netcode quantization."
 readme = "README.md"
+keywords = ["math", "deterministic", "simd", "no-std", "gamedev"]
+categories = ["mathematics", "no-std", "game-development", "wasm"]
 
 [features]
 default = ["std"]

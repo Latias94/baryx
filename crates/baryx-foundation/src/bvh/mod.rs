@@ -2,6 +2,7 @@
 
 mod dynamic3d;
 mod node;
+mod slab;
 mod tree2d;
 mod tree3d;
 

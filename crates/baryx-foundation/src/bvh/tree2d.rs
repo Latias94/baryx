@@ -7,6 +7,7 @@ use alloc::vec::Vec;
 use super::node::{
     ALL_FILTERS_OPEN_BIT, Bvh4Node2d, CHILD_INDEX_MASK, CollisionFilter, EMPTY_SLOT, IS_LEAF_BIT,
 };
+use super::slab::ray_axis_slab;
 use crate::math::{Aabb2, DVec2, Vec2, abs_f32, canonicalize_zero_f32};
 use crate::simd::{Simd4, Simd4Dispatch, SimdMode, dispatch_simd4};
 
@@ -608,36 +609,6 @@ struct RayQuery2d<'a, F> {
     leaf_eval: &'a mut F,
 }
 
-#[inline(always)]
-fn ray_axis_slab_2d<S: Simd4>(
-    s: S,
-    orig: f32,
-    dir: f32,
-    bmin: S::F32s,
-    bmax: S::F32s,
-) -> (S::F32s, S::F32s, S::Mask) {
-    let vo = s.splat_f32(orig);
-    if abs_f32(dir) > 1.0e-20 {
-        let inv = s.splat_f32(1.0 / dir);
-        let t0 = s.mul(s.sub(bmin, vo), inv);
-        let t1 = s.mul(s.sub(bmax, vo), inv);
-        let tmin = s.min(t0, t1);
-        let tmax = s.max(t0, t1);
-        // Ize (2013) robust BVH ray-box slab bound: widen `tmax` outward by 4 ULP while keeping
-        // `tmin` exact.
-        let eps4 = s.splat_f32(4.0 * f32::EPSILON);
-        let hi_adj = s.add(tmax, s.mul(s.abs(tmax), eps4));
-        (tmin, hi_adj, s.cmp_le(bmin, bmax))
-    } else {
-        let inside = s.mask_and(s.cmp_le(bmin, vo), s.cmp_le(vo, bmax));
-        (
-            s.splat_f32(f32::NEG_INFINITY),
-            s.splat_f32(f32::INFINITY),
-            inside,
-        )
-    }
-}
-
 impl<F> Simd4Dispatch for RayQuery2d<'_, F>
 where
     F: FnMut(&Bvh4Leaf2d, f32, f32) -> Option<f32>,
@@ -665,14 +636,14 @@ where
                 continue;
             }
             let node = &self.tree.nodes[node_idx];
-            let (tx_min, tx_max, vx) = ray_axis_slab_2d(
+            let (tx_min, tx_max, vx) = ray_axis_slab(
                 s,
                 self.ray.origin.x,
                 self.ray.dir.x,
                 s.load_f32s(&node.min_x),
                 s.load_f32s(&node.max_x),
             );
-            let (ty_min, ty_max, vy) = ray_axis_slab_2d(
+            let (ty_min, ty_max, vy) = ray_axis_slab(
                 s,
                 self.ray.origin.y,
                 self.ray.dir.y,
@@ -966,6 +937,34 @@ fn sah_partition_2d(
 mod tests {
     use super::*;
     use alloc::collections::BTreeSet;
+
+    #[test]
+    fn bvh2d_rays_handle_overflowing_slab_displacements() {
+        let largest = f32::MAX;
+        for (min, max, origin, dir) in [
+            (largest * 0.5, largest, -largest, largest),
+            (-largest, -largest * 0.5, largest, -largest),
+        ] {
+            let tree = Bvh4Tree2d::build_sah(alloc::vec![Bvh4Leaf2d {
+                bounds: Aabb2::new(Vec2::new(min, -1.0), Vec2::new(max, 1.0)),
+                leaf_id: 17,
+                tie_key: 0,
+                filter: CollisionFilter::ALL,
+            }]);
+            let ray = Ray2d {
+                origin: Vec2::new(origin, 0.0),
+                dir: Vec2::new(dir, 0.0),
+                max_t: 1.5,
+            };
+            for mode in [SimdMode::Scalar4, SimdMode::Wide4] {
+                let hit = tree
+                    .cast_ray(ray, CollisionFilter::ALL, mode, |_, entry, _| Some(entry))
+                    .expect("expected a hit at the ray limit");
+                assert_eq!(hit.leaf_id, 17);
+                assert_eq!(hit.t.to_bits(), 1.5_f32.to_bits());
+            }
+        }
+    }
 
     #[test]
     fn bvh2d_self_pairs_and_raycast_match_brute_force() {

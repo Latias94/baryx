@@ -89,6 +89,9 @@ pub fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
 }
 
 /// IEEE-754 exact `f32` square root usable in `#![no_std]` without OS `libm` (ADR-0014).
+///
+/// Preserves both zero signs and positive infinity. Negative inputs and NaNs return a canonical
+/// quiet NaN.
 #[inline(always)]
 pub fn sqrt_f32(x: f32) -> f32 {
     crate::simd::sqrt_f32_fast(x)

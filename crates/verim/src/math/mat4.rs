@@ -2,7 +2,7 @@
 
 use core::ops::Mul;
 
-use super::{Mat3, Quat, Transform3, Vec3, Vec4, abs_f64, tan};
+use super::{Mat3, Quat, Transform3, Vec3, Vec4, abs_f64, canonicalize_zero_f32, sqrt_f64, tan};
 
 /// Four-by-four matrix stored as four contiguous columns of binary32 values.
 ///
@@ -127,11 +127,39 @@ impl Mat4 {
     ///
     /// The target maps onto negative camera Z. A degenerate view basis returns [Self::ZERO].
     pub fn look_at_rh(eye: Vec3, target: Vec3, up: Vec3) -> Self {
-        let forward = (target - eye).normalize_or_zero();
-        let right = forward.cross(up).normalize_or_zero();
-        if right == Vec3::ZERO {
+        let forward = [
+            f64::from(target.x) - f64::from(eye.x),
+            f64::from(target.y) - f64::from(eye.y),
+            f64::from(target.z) - f64::from(eye.z),
+        ];
+        let [forward_x, forward_y, forward_z] = forward;
+        let [up_x, up_y, up_z] = [up.x, up.y, up.z].map(f64::from);
+        let right = [
+            forward_y * up_z - forward_z * up_y,
+            forward_z * up_x - forward_x * up_z,
+            forward_x * up_y - forward_y * up_x,
+        ];
+        let length_squared = |v: [f64; 3]| {
+            v.into_iter()
+                .map(|component| component * component)
+                .sum::<f64>()
+        };
+        let forward_squared = length_squared(forward);
+        let right_squared = length_squared(right);
+        let up_squared = length_squared([up_x, up_y, up_z]);
+        const PARALLEL_EPSILON: f64 = 8.0 * f64::EPSILON;
+        if !right_squared.is_finite()
+            || right_squared <= PARALLEL_EPSILON * PARALLEL_EPSILON * forward_squared * up_squared
+        {
             return Self::ZERO;
         }
+        let normalize = |vector: [f64; 3], squared_length| {
+            let inv_len = 1.0 / sqrt_f64(squared_length);
+            let [x, y, z] = vector.map(|component| (component * inv_len) as f32);
+            Vec3::new(x, y, z)
+        };
+        let forward = normalize(forward, forward_squared);
+        let right = normalize(right, right_squared);
         let up = right.cross(forward);
         Self::from_cols(
             Vec4::new(right.x, up.x, -forward.x, 0.0),
@@ -177,6 +205,7 @@ impl Mat4 {
     /// Constructs a right-handed orthographic projection with near depth zero and far depth one.
     ///
     /// X and Y bounds map to `[-1, 1]`. Camera-space Z bounds are `-z_near` and `-z_far`.
+    /// Zero or non-finite spans, or a non-finite output, return [Self::ZERO].
     pub fn orthographic_rh(
         left: f32,
         right: f32,
@@ -185,20 +214,33 @@ impl Mat4 {
         z_near: f32,
         z_far: f32,
     ) -> Self {
+        let [left, right, bottom, top, z_near, z_far] =
+            [left, right, bottom, top, z_near, z_far].map(f64::from);
         let width = right - left;
         let height = top - bottom;
         let depth = z_near - z_far;
-        Self::from_cols(
-            Vec4::new(2.0 / width, 0.0, 0.0, 0.0),
-            Vec4::new(0.0, 2.0 / height, 0.0, 0.0),
-            Vec4::new(0.0, 0.0, 1.0 / depth, 0.0),
+        if [width, height, depth]
+            .into_iter()
+            .any(|span| span == 0.0 || !span.is_finite())
+        {
+            return Self::ZERO;
+        }
+        let projection = Self::from_cols(
+            Vec4::new((2.0 / width) as f32, 0.0, 0.0, 0.0),
+            Vec4::new(0.0, (2.0 / height) as f32, 0.0, 0.0),
+            Vec4::new(0.0, 0.0, (1.0 / depth) as f32, 0.0),
             Vec4::new(
-                -(right + left) / width,
-                -(top + bottom) / height,
-                z_near / depth,
+                (-(right + left) / width) as f32,
+                (-(top + bottom) / height) as f32,
+                (z_near / depth) as f32,
                 1.0,
             ),
-        )
+        );
+        if projection.is_finite() {
+            projection
+        } else {
+            Self::ZERO
+        }
     }
 
     /// Multiplies a column vector, adding the scaled columns in storage order.
@@ -360,10 +402,10 @@ impl Minors {
 
     fn cofactor_column(self, [a, b, c, d]: [f64; 4], scale: f64) -> Vec4 {
         Vec4::new(
-            (((b * self.m23 - c * self.m13) + d * self.m12) * scale) as f32,
-            (((-a * self.m23 + c * self.m03) - d * self.m02) * scale) as f32,
-            (((a * self.m13 - b * self.m03) + d * self.m01) * scale) as f32,
-            (((-a * self.m12 + b * self.m02) - c * self.m01) * scale) as f32,
+            canonicalize_zero_f32((((b * self.m23 - c * self.m13) + d * self.m12) * scale) as f32),
+            canonicalize_zero_f32((((-a * self.m23 + c * self.m03) - d * self.m02) * scale) as f32),
+            canonicalize_zero_f32((((a * self.m13 - b * self.m03) + d * self.m01) * scale) as f32),
+            canonicalize_zero_f32((((-a * self.m12 + b * self.m02) - c * self.m01) * scale) as f32),
         )
     }
 }

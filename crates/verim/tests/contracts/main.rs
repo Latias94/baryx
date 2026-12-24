@@ -27,7 +27,6 @@ impl Samples {
 #[test]
 fn parity_digest_matches_all_available_backends() {
     let baseline = parity_digest(SimdMode::Scalar4);
-    assert_eq!(baseline, 0x1e90_8b2d_de96_a467);
     for mode in [SimdMode::Scalar4, SimdMode::Wide4, SimdMode::Auto] {
         let digest = parity_digest(mode);
         let level = SimdLevel::resolve(mode);
@@ -36,4 +35,5 @@ fn parity_digest_matches_all_available_backends() {
     }
     #[cfg(target_arch = "x86_64")]
     assert_eq!(parity_digest(SimdMode::Avx2), baseline);
+    assert_eq!(baseline, 0x21d5_61a4_df32_6327);
 }

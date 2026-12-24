@@ -2,10 +2,10 @@
 use crate::{Softness, body::*};
 use baryx_foundation::math::*;
 
-/// Impact policy. The unbounded variant is a negative control for Gate B8.
+/// Selects energy-bounded or unbounded per-point impact restitution.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RestitutionMode {
-    /// Two reverse PGS sweeps with separate Poisson allowances.
+    /// Two reverse PGS sweeps with separate Poisson allowances and no manifold energy bound.
     NaivePerPoint,
     /// Project the complete normal impulse onto the passive energy interval.
     #[default]
@@ -89,13 +89,13 @@ pub struct Contact {
     pub normal: Vec3,
     /// Sliding coefficient.
     pub friction: f32,
-    /// Twist resistance length in metres.
+    /// Twist resistance length in meters.
     pub twist: f32,
-    /// Rolling resistance length in metres.
+    /// Rolling resistance length in meters.
     pub rolling: f32,
-    /// Poisson coefficient in [0,1].
+    /// Poisson coefficient in `[0, 1]`.
     pub restitution: f32,
-    /// Select the passive solver or the negative control.
+    /// Select energy-bounded or unbounded per-point restitution.
     pub mode: RestitutionMode,
     /// Dynamic contact frequency in Hz. Static contacts request twice this value.
     pub hertz: f32,
@@ -200,7 +200,7 @@ impl Contact {
     pub fn rolling_impulse(&self) -> Vec3 {
         self.roll
     }
-    /// Largest overlap of the current surface anchors, in metres.
+    /// Largest overlap of the current surface anchors, in meters.
     pub fn penetration(&self, bodies: &[BodySim3d]) -> Option<f32> {
         let [i, j] = self.pair;
         let a = bodies.get(i)?;

@@ -141,12 +141,36 @@ pub fn quantize_u32(value: f32, min: f32, max: f32, bits: u32) -> u32 {
         return last;
     }
 
-    let min = f64::from(min);
-    let width = f64::from(max) - min;
-    let scaled = ((f64::from(value) - min) / width) * f64::from(last);
+    let [value, min, max] = [value, min, max].map(f64::from);
+    let grid_max = f64::from(last);
+    let scaled = ((value - min) / (max - min)) * grid_max;
     let whole = scaled as u32;
-    let fraction = scaled - f64::from(whole);
-    whole + u32::from(fraction > 0.5 || (fraction == 0.5 && whole & 1 != 0))
+    let midpoint = f64::from(whole) + 0.5;
+    let error_bound = 4.0 * f64::EPSILON * grid_max;
+    if abs_f64(scaled - midpoint) > error_bound {
+        return whole + u32::from(scaled > midpoint);
+    }
+
+    whole + u32::from(round_up_at_midpoint(value, min, max, grid_max, whole))
+}
+
+/// Compares the scaled value to the exact weighted sum of the endpoints. All three products
+/// need at most 49 significand bits, so only the addition can round. If it rounds to the scaled
+/// value, recover the error with TwoSum to distinguish a true tie from a nearby value.
+#[cold]
+fn round_up_at_midpoint(value: f64, min: f64, max: f64, grid_max: f64, whole: u32) -> bool {
+    let midpoint = f64::from(whole) + 0.5;
+    let lower = (grid_max - midpoint) * min;
+    let upper = midpoint * max;
+    let sum = lower + upper;
+    let point = grid_max * value;
+    if point != sum {
+        return point > sum;
+    }
+
+    let upper_rounded = sum - lower;
+    let error = (lower - (sum - upper_rounded)) + (upper - upper_rounded);
+    error < 0.0 || (error == 0.0 && whole & 1 != 0)
 }
 
 /// Maps a uniform unsigned grid point back into `[min, max]`.

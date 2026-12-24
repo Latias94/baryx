@@ -20,7 +20,7 @@ impl Simd for Sse2Token {
 
     #[inline(always)]
     fn splat_f32(self, value: f32) -> Self::F32s {
-        // SAFETY: SSE2 is baseline on all `x86_64` targets.
+        // SAFETY: The module is compiled only when the target guarantees SSE2.
         unsafe { _mm_set1_ps(value) }
     }
 
@@ -46,7 +46,7 @@ impl Simd for Sse2Token {
 
     #[inline(always)]
     fn splat_u32(self, value: u32) -> Self::U32s {
-        // SAFETY: SSE2 is baseline on all `x86_64` targets.
+        // SAFETY: The module is compiled only when the target guarantees SSE2.
         unsafe { _mm_set1_epi32(value as i32) }
     }
 
@@ -72,43 +72,43 @@ impl Simd for Sse2Token {
 
     #[inline(always)]
     fn f32_to_bits(self, v: Self::F32s) -> Self::U32s {
-        // SAFETY: SSE2 is baseline on all `x86_64` targets.
+        // SAFETY: The module is compiled only when the target guarantees SSE2.
         unsafe { _mm_castps_si128(v) }
     }
 
     #[inline(always)]
     fn bits_to_f32(self, v: Self::U32s) -> Self::F32s {
-        // SAFETY: SSE2 is baseline on all `x86_64` targets.
+        // SAFETY: The module is compiled only when the target guarantees SSE2.
         unsafe { _mm_castsi128_ps(v) }
     }
 
     #[inline(always)]
     fn add(self, a: Self::F32s, b: Self::F32s) -> Self::F32s {
-        // SAFETY: SSE2 is baseline on all `x86_64` targets.
+        // SAFETY: The module is compiled only when the target guarantees SSE2.
         unsafe { _mm_add_ps(a, b) }
     }
 
     #[inline(always)]
     fn sub(self, a: Self::F32s, b: Self::F32s) -> Self::F32s {
-        // SAFETY: SSE2 is baseline on all `x86_64` targets.
+        // SAFETY: The module is compiled only when the target guarantees SSE2.
         unsafe { _mm_sub_ps(a, b) }
     }
 
     #[inline(always)]
     fn mul(self, a: Self::F32s, b: Self::F32s) -> Self::F32s {
-        // SAFETY: SSE2 is baseline on all `x86_64` targets.
+        // SAFETY: The module is compiled only when the target guarantees SSE2.
         unsafe { _mm_mul_ps(a, b) }
     }
 
     #[inline(always)]
     fn div(self, a: Self::F32s, b: Self::F32s) -> Self::F32s {
-        // SAFETY: SSE2 is baseline on all `x86_64` targets.
+        // SAFETY: The module is compiled only when the target guarantees SSE2.
         unsafe { _mm_div_ps(a, b) }
     }
 
     #[inline(always)]
     fn sqrt(self, a: Self::F32s) -> Self::F32s {
-        // SAFETY: SSE2 is baseline on all `x86_64` targets.
+        // SAFETY: The module is compiled only when the target guarantees SSE2.
         let result = unsafe { _mm_sqrt_ps(a) };
         super::canonical_sqrt(self, a, result)
     }
@@ -145,67 +145,67 @@ impl Simd for Sse2Token {
 
     #[inline(always)]
     fn min_distinct(self, a: Self::F32s, b: Self::F32s) -> Self::F32s {
-        // SAFETY: SSE2 is baseline on all `x86_64` targets.
+        // SAFETY: The module is compiled only when the target guarantees SSE2.
         unsafe { _mm_min_ps(a, b) }
     }
 
     #[inline(always)]
     fn cmp_lt(self, a: Self::F32s, b: Self::F32s) -> Self::Mask {
-        // SAFETY: SSE2 is baseline on all `x86_64` targets.
+        // SAFETY: The module is compiled only when the target guarantees SSE2.
         unsafe { _mm_cmplt_ps(a, b) }
     }
 
     #[inline(always)]
     fn cmp_le(self, a: Self::F32s, b: Self::F32s) -> Self::Mask {
-        // SAFETY: SSE2 is baseline on all `x86_64` targets.
+        // SAFETY: The module is compiled only when the target guarantees SSE2.
         unsafe { _mm_cmple_ps(a, b) }
     }
 
     #[inline(always)]
     fn cmp_gt(self, a: Self::F32s, b: Self::F32s) -> Self::Mask {
-        // SAFETY: SSE2 is baseline on all `x86_64` targets.
+        // SAFETY: The module is compiled only when the target guarantees SSE2.
         unsafe { _mm_cmpgt_ps(a, b) }
     }
 
     #[inline(always)]
     fn cmp_ge(self, a: Self::F32s, b: Self::F32s) -> Self::Mask {
-        // SAFETY: SSE2 is baseline on all `x86_64` targets.
+        // SAFETY: The module is compiled only when the target guarantees SSE2.
         unsafe { _mm_cmpge_ps(a, b) }
     }
 
     #[inline(always)]
     fn cmp_eq(self, a: Self::F32s, b: Self::F32s) -> Self::Mask {
-        // SAFETY: SSE2 is baseline on all `x86_64` targets.
+        // SAFETY: The module is compiled only when the target guarantees SSE2.
         unsafe { _mm_cmpeq_ps(a, b) }
     }
 
     #[inline(always)]
     fn mask_and(self, a: Self::Mask, b: Self::Mask) -> Self::Mask {
-        // SAFETY: SSE2 is baseline on all `x86_64` targets.
+        // SAFETY: The module is compiled only when the target guarantees SSE2.
         unsafe { _mm_and_ps(a, b) }
     }
 
     #[inline(always)]
     fn mask_or(self, a: Self::Mask, b: Self::Mask) -> Self::Mask {
-        // SAFETY: SSE2 is baseline on all `x86_64` targets.
+        // SAFETY: The module is compiled only when the target guarantees SSE2.
         unsafe { _mm_or_ps(a, b) }
     }
 
     #[inline(always)]
     fn mask_andnot(self, a: Self::Mask, b: Self::Mask) -> Self::Mask {
-        // SAFETY: SSE2 is baseline on all `x86_64` targets.
+        // SAFETY: The module is compiled only when the target guarantees SSE2.
         unsafe { _mm_andnot_ps(a, b) }
     }
 
     #[inline(always)]
     fn mask_not(self, a: Self::Mask) -> Self::Mask {
-        // SAFETY: SSE2 is baseline on all `x86_64` targets.
+        // SAFETY: The module is compiled only when the target guarantees SSE2.
         unsafe { _mm_xor_ps(a, _mm_castsi128_ps(_mm_set1_epi32(-1))) }
     }
 
     #[inline(always)]
     fn bitmask(self, m: Self::Mask) -> u32 {
-        // SAFETY: SSE2 is baseline on all `x86_64` targets.
+        // SAFETY: The module is compiled only when the target guarantees SSE2.
         unsafe { _mm_movemask_ps(m) as u32 }
     }
 
@@ -226,31 +226,31 @@ impl Simd for Sse2Token {
 
     #[inline(always)]
     fn bit_and_u32(self, a: Self::U32s, b: Self::U32s) -> Self::U32s {
-        // SAFETY: SSE2 is baseline on all `x86_64` targets.
+        // SAFETY: The module is compiled only when the target guarantees SSE2.
         unsafe { _mm_and_si128(a, b) }
     }
 
     #[inline(always)]
     fn bit_or_u32(self, a: Self::U32s, b: Self::U32s) -> Self::U32s {
-        // SAFETY: SSE2 is baseline on all `x86_64` targets.
+        // SAFETY: The module is compiled only when the target guarantees SSE2.
         unsafe { _mm_or_si128(a, b) }
     }
 
     #[inline(always)]
     fn bit_xor_u32(self, a: Self::U32s, b: Self::U32s) -> Self::U32s {
-        // SAFETY: SSE2 is baseline on all `x86_64` targets.
+        // SAFETY: The module is compiled only when the target guarantees SSE2.
         unsafe { _mm_xor_si128(a, b) }
     }
 
     #[inline(always)]
     fn add_u32(self, a: Self::U32s, b: Self::U32s) -> Self::U32s {
-        // SAFETY: SSE2 is baseline on all `x86_64` targets.
+        // SAFETY: The module is compiled only when the target guarantees SSE2.
         unsafe { _mm_add_epi32(a, b) }
     }
 
     #[inline(always)]
     fn sub_u32(self, a: Self::U32s, b: Self::U32s) -> Self::U32s {
-        // SAFETY: SSE2 is baseline on all `x86_64` targets.
+        // SAFETY: The module is compiled only when the target guarantees SSE2.
         unsafe { _mm_sub_epi32(a, b) }
     }
 
@@ -270,7 +270,7 @@ impl Simd for Sse2Token {
 
     #[inline(always)]
     fn cmp_eq_u32(self, a: Self::U32s, b: Self::U32s) -> Self::Mask {
-        // SAFETY: SSE2 is baseline on all `x86_64` targets.
+        // SAFETY: The module is compiled only when the target guarantees SSE2.
         unsafe { _mm_castsi128_ps(_mm_cmpeq_epi32(a, b)) }
     }
 
@@ -312,7 +312,7 @@ impl Simd4 for Sse2Token {
         r2: Self::F32s,
         r3: Self::F32s,
     ) -> (Self::F32s, Self::F32s, Self::F32s, Self::F32s) {
-        // SAFETY: SSE2 is baseline on all `x86_64` targets.
+        // SAFETY: The module is compiled only when the target guarantees SSE2.
         unsafe {
             let t0 = _mm_unpacklo_ps(r0, r1);
             let t1 = _mm_unpacklo_ps(r2, r3);

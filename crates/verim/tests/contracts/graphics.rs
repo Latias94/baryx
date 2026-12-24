@@ -1,4 +1,4 @@
-use verim::{Mat4, Quat, Transform3, Vec3, Vec4, abs_f32};
+use verim::{Mat4, Quat, Rot2, Transform3, Vec3, Vec4, abs_f32};
 
 fn close(a: f32, b: f32, tolerance: f32) {
     assert!(
@@ -40,6 +40,63 @@ fn vec4_operations_and_scaled_normalization() {
 }
 
 #[test]
+fn rotations_normalize_at_extreme_scales() {
+    let rot = Rot2 {
+        cos: 1.0,
+        sin: -0.5,
+    }
+    .normalize();
+    let quat = Quat::from_xyzw(1.0, -0.5, 0.25, 0.5).normalize();
+    for scale in [f32::MAX, 1.0e-19] {
+        assert_eq!(
+            Rot2 {
+                cos: scale,
+                sin: -0.5 * scale
+            }
+            .normalize(),
+            rot
+        );
+        assert_eq!(
+            Quat::from_xyzw(scale, -0.5 * scale, 0.25 * scale, 0.5 * scale).normalize(),
+            quat
+        );
+    }
+    let near_threshold = 0.75e-20;
+    let rot = Rot2 {
+        cos: near_threshold,
+        sin: near_threshold,
+    }
+    .normalize();
+    assert_eq!(
+        rot.cos.to_bits(),
+        core::f32::consts::FRAC_1_SQRT_2.to_bits()
+    );
+    assert_eq!(rot.cos, rot.sin);
+    assert_eq!(
+        Quat::from_xyzw(
+            near_threshold,
+            near_threshold,
+            near_threshold,
+            near_threshold
+        )
+        .normalize(),
+        Quat::from_xyzw(0.5, 0.5, 0.5, 0.5)
+    );
+    assert_eq!(
+        Rot2 {
+            cos: 0.0,
+            sin: 0.5e-20
+        }
+        .normalize(),
+        Rot2::IDENTITY
+    );
+    assert_eq!(
+        Quat::from_xyzw(0.5e-20, 0.0, 0.0, 0.0).normalize(),
+        Quat::IDENTITY
+    );
+}
+
+#[test]
 #[allow(clippy::disallowed_methods)] // The spherical interpolation oracle uses host binary64 trig.
 fn quaternion_interpolation_has_exact_endpoints_and_follows_the_shortest_arc() {
     let q = Quat::from_xyzw(-0.0, 0.0, 0.0, 1.0);
@@ -68,6 +125,22 @@ fn quaternion_interpolation_has_exact_endpoints_and_follows_the_shortest_arc() {
     }
     let half_turn = Quat::from_xyzw(1.0, 0.0, 0.0, 0.0);
     assert_eq!(q.slerp(half_turn, 0.5), q.slerp(-half_turn, 0.5));
+}
+
+#[test]
+fn quaternion_interpolation_resolves_a_rounded_zero_dot() {
+    let start = Quat::from_xyzw(0.5, 0.5, 0.5, 0.5);
+    let end = Quat::from_xyzw(-0.5, -0.5, 0.5_f32.next_down(), 0.5);
+    assert_eq!(start.dot(end), 0.0);
+    for interp in [Quat::nlerp, Quat::slerp] {
+        let midpoint = interp(start, end, 0.5);
+        let diagonal = core::f32::consts::FRAC_1_SQRT_2;
+        close(midpoint.x, diagonal, 1.0e-7);
+        close(midpoint.y, diagonal, 1.0e-7);
+        close(midpoint.z, 0.0, 1.0e-7);
+        assert_eq!(midpoint.w.to_bits(), 0);
+        assert_eq!(interp(start, -end, 0.5), midpoint);
+    }
 }
 
 #[test]
@@ -107,6 +180,13 @@ fn mat4_matches_rigid_and_scaled_transforms_and_inverts_projection() {
 
     let perspective = Mat4::perspective_rh(1.2, 1.6, 0.25, 150.0);
     let extreme_scale = Mat4::from_scale(Vec3::new(1.0e-35, -1.0e35, 1.0e-12));
+    assert_eq!(
+        Mat4::IDENTITY
+            .inverse_or_zero()
+            .to_cols_array()
+            .map(f32::to_bits),
+        Mat4::IDENTITY.to_cols_array().map(f32::to_bits)
+    );
     for matrix in [
         rigid,
         scaled,
@@ -153,6 +233,10 @@ fn camera_constructors_use_right_handed_zero_to_one_depth() {
         1.0e-6,
     );
     assert_eq!(Mat4::look_at_rh(eye, eye, Vec3::Y), Mat4::ZERO);
+    let diagonal = Vec3::new(1.0, 5.0, 6.0);
+    for up in [diagonal, -diagonal, diagonal * 4.0] {
+        assert_eq!(Mat4::look_at_rh(Vec3::ZERO, diagonal, up), Mat4::ZERO);
+    }
 
     let (near, far) = (0.25, 150.0);
     let fov = core::f32::consts::FRAC_PI_2;
@@ -184,6 +268,46 @@ fn camera_constructors_use_right_handed_zero_to_one_depth() {
         Vec3::new(1.0, 1.0, 1.0),
         2.0e-7,
     );
+}
+
+#[test]
+fn orthographic_projection_handles_wide_bounds_and_rejects_invalid_spans() {
+    for (left, right) in [(2.0e38, 3.0e38), (-3.0e38, 3.0e38)] {
+        let projection = Mat4::orthographic_rh(left, right, -1.0, 1.0, 0.1, 10.0);
+        assert!(projection.is_finite());
+        assert!(projection.x_axis.x > 0.0);
+        close_vec3(
+            projection.transform_point3(Vec3::new(left, -1.0, -0.1)),
+            Vec3::new(-1.0, -1.0, 0.0),
+            1.0e-6,
+        );
+        close_vec3(
+            projection.transform_point3(Vec3::new(right, 1.0, -10.0)),
+            Vec3::new(1.0, 1.0, 1.0),
+            1.0e-6,
+        );
+    }
+    for (left, right) in [
+        (1.0, 1.0),
+        (0.0, f32::INFINITY),
+        (f32::NAN, 1.0),
+        (0.0, f32::from_bits(1)),
+    ] {
+        assert_eq!(
+            Mat4::orthographic_rh(left, right, -1.0, 1.0, 0.1, 10.0),
+            Mat4::ZERO
+        );
+    }
+}
+
+#[cfg(feature = "glam")]
+#[test]
+fn glam_affine_conversion_accepts_a_zeroed_transform() {
+    let transform = Transform3 {
+        p: Vec3::ZERO,
+        q: Quat::from_xyzw(0.0, 0.0, 0.0, 0.0),
+    };
+    assert_eq!(glam::Affine3A::from(transform), glam::Affine3A::IDENTITY);
 }
 
 #[cfg(feature = "glam")]

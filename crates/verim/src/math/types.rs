@@ -3,8 +3,8 @@
 use core::ops::{Add, AddAssign, Mul, Neg, Sub, SubAssign};
 
 use super::scalar::{
-    SUBNORMAL_FLUSH_THRESHOLD, abs_f32, abs_f64, canonicalize_zero_f32, clamp_f32,
-    flush_subnormal_f32, lerp_f32, max_f32, min_f32, narrow_down_f32, narrow_up_f32, sqrt_f32,
+    SUBNORMAL_FLUSH_THRESHOLD, abs_f32, abs_f64, canonicalize_zero_f32, flush_subnormal_f32,
+    lerp_f32, max_f32, min_f32, narrow_down_f32, narrow_up_f32, sqrt_f32,
 };
 use super::trig::{acos, atan2, sin, sin_cos};
 
@@ -730,22 +730,13 @@ impl Rot2 {
     /// Renormalizes `(cos, sin)` overflow-safely or returns [`Self::IDENTITY`].
     #[inline(always)]
     pub fn normalize(self) -> Self {
-        let scale = max_f32(abs_f32(self.cos), abs_f32(self.sin));
-        if !scale.is_finite() || scale <= 1.0e-20 {
+        let unit = Vec2::new(self.cos, self.sin).normalize_or_zero();
+        if unit == Vec2::ZERO {
             return Self::IDENTITY;
         }
-        let inv_s = 1.0 / scale;
-        let sc = self.cos * inv_s;
-        let ss = self.sin * inv_s;
-        let len = sqrt_f32((sc * sc) + (ss * ss));
-        if len > 1.0e-20 && len.is_finite() {
-            let inv = 1.0 / len;
-            Self {
-                cos: canonicalize_zero_f32(sc * inv),
-                sin: canonicalize_zero_f32(ss * inv),
-            }
-        } else {
-            Self::IDENTITY
+        Self {
+            cos: canonicalize_zero_f32(unit.x),
+            sin: canonicalize_zero_f32(unit.y),
         }
     }
 
@@ -832,30 +823,11 @@ impl Quat {
     /// Renormalizes `self` overflow-safely using exact IEEE `sqrt`, falling back to [`Self::IDENTITY`].
     #[inline(always)]
     pub fn normalize(self) -> Self {
-        let scale = max_f32(
-            max_f32(abs_f32(self.x), abs_f32(self.y)),
-            max_f32(abs_f32(self.z), abs_f32(self.w)),
-        );
-        if !scale.is_finite() || scale <= 1.0e-20 {
-            return Self::IDENTITY;
-        }
-        let inv_s = 1.0 / scale;
-        let sx = self.x * inv_s;
-        let sy = self.y * inv_s;
-        let sz = self.z * inv_s;
-        let sw = self.w * inv_s;
-        let len_sq = ((sx * sx) + (sy * sy)) + ((sz * sz) + (sw * sw));
-        let len = sqrt_f32(len_sq);
-        if len > 1.0e-20 && len.is_finite() {
-            let inv = 1.0 / len;
-            Self {
-                x: flush_subnormal_f32(sx * inv),
-                y: flush_subnormal_f32(sy * inv),
-                z: flush_subnormal_f32(sz * inv),
-                w: flush_subnormal_f32(sw * inv),
-            }
-        } else {
+        let unit = Vec4::new(self.x, self.y, self.z, self.w).normalize_or_zero();
+        if unit == Vec4::ZERO {
             Self::IDENTITY
+        } else {
+            Self::from_xyzw(unit.x, unit.y, unit.z, unit.w)
         }
     }
 
@@ -915,6 +887,13 @@ impl Quat {
 
     #[inline]
     fn shortest_arc(self, rhs: Self, dot: f32) -> (Self, Self) {
+        let dot = if abs_f32(dot) <= 1.0e-5 {
+            let product = |lhs, rhs| f64::from(lhs) * f64::from(rhs);
+            ((product(self.x, rhs.x) + product(self.y, rhs.y)) + product(self.z, rhs.z))
+                + product(self.w, rhs.w)
+        } else {
+            f64::from(dot)
+        };
         if dot == 0.0 {
             (self.canonical_hemisphere(), rhs.canonical_hemisphere())
         } else if dot < 0.0 {
@@ -989,7 +968,6 @@ impl Quat {
                 (m.x_axis.y - m.y_axis.x) * inv,
             )
         };
-        let _ = clamp_f32;
         q.normalize()
     }
 

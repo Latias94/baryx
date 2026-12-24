@@ -17,27 +17,27 @@ use core::marker::PhantomData;
 /// Thread-local (`!Send`, `!Sync`) scoped guard enforcing canonical IEEE-754 FP control mode.
 #[derive(Debug)]
 pub struct DeterministicFpGuard {
-    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse", not(miri)))]
     prev_mxcsr: u32,
-    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
     prev_fpcr: u64,
     _not_send_sync: PhantomData<*mut ()>,
 }
 
-#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse", not(miri)))]
 const MXCSR_FTZ_BIT: u32 = 1 << 15;
-#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse", not(miri)))]
 const MXCSR_RC_MASK: u32 = 0b11 << 13;
-#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse", not(miri)))]
 const MXCSR_DAZ_BIT: u32 = 1 << 6;
-#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse", not(miri)))]
 const MXCSR_DETERMINISTIC_CLEAR_MASK: u32 = MXCSR_FTZ_BIT | MXCSR_RC_MASK | MXCSR_DAZ_BIT;
 
-#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse", not(miri)))]
 #[inline(always)]
 unsafe fn read_mxcsr() -> u32 {
     let mut csr: u32 = 0;
-    // SAFETY: SSE2 `stmxcsr` is baseline on all `x86_64` targets and reads 4 bytes into `csr`
+    // SAFETY: The target guarantees SSE. `stmxcsr` reads 4 bytes into `csr`
     // without modifying flags or stack.
     unsafe {
         core::arch::asm!(
@@ -49,10 +49,10 @@ unsafe fn read_mxcsr() -> u32 {
     csr
 }
 
-#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse", not(miri)))]
 #[inline(always)]
 unsafe fn write_mxcsr(csr: u32) {
-    // SAFETY: SSE2 `ldmxcsr` is baseline on all `x86_64` targets. Intentionally omits
+    // SAFETY: The target guarantees SSE. `ldmxcsr` intentionally omits
     // `preserves_flags` (because MXCSR status flags PE/UE/OE/ZE/DE/IE are part of preserved flags
     // in Rust's `asm!` contract) and omits `nomem` so the compiler acts as a barrier around FP ops.
     unsafe {
@@ -64,22 +64,22 @@ unsafe fn write_mxcsr(csr: u32) {
     }
 }
 
-#[cfg(all(target_arch = "aarch64", not(miri)))]
+#[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
 const FPCR_FZ_BIT: u64 = 1 << 24;
-#[cfg(all(target_arch = "aarch64", not(miri)))]
+#[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
 const FPCR_RMODE_MASK: u64 = 0b11 << 22;
-#[cfg(all(target_arch = "aarch64", not(miri)))]
+#[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
 const FPCR_FZ16_BIT: u64 = 1 << 19;
-#[cfg(all(target_arch = "aarch64", not(miri)))]
+#[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
 const FPCR_AH_BIT: u64 = 1 << 1;
 /// `FEAT_AFP` Flush Inputs to Zero (`FIZ`, bit 0 of `FPCR`).
-#[cfg(all(target_arch = "aarch64", not(miri)))]
+#[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
 const FPCR_FIZ_BIT: u64 = 1 << 0;
-#[cfg(all(target_arch = "aarch64", not(miri)))]
+#[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
 const FPCR_DETERMINISTIC_CLEAR_MASK: u64 =
     FPCR_FZ_BIT | FPCR_RMODE_MASK | FPCR_FZ16_BIT | FPCR_AH_BIT | FPCR_FIZ_BIT;
 
-#[cfg(all(target_arch = "aarch64", not(miri)))]
+#[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
 #[inline(always)]
 unsafe fn read_fpcr() -> u64 {
     let fpcr: u64;
@@ -91,7 +91,7 @@ unsafe fn read_fpcr() -> u64 {
     fpcr
 }
 
-#[cfg(all(target_arch = "aarch64", not(miri)))]
+#[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
 #[inline(always)]
 unsafe fn write_fpcr(fpcr: u64) {
     // SAFETY: Unprivileged per-thread `fpcr` write on AArch64; omits `nomem` to prevent FP
@@ -105,7 +105,7 @@ impl DeterministicFpGuard {
     /// Enters a deterministic IEEE-754 scope (`FTZ=0, DAZ=0, RNE`), saving prior thread FP state.
     #[inline]
     pub fn enter() -> Self {
-        #[cfg(all(target_arch = "x86_64", not(miri)))]
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse", not(miri)))]
         {
             // SAFETY: Per-thread `MXCSR` read/write; `Drop` restores non-canonical control bits.
             unsafe {
@@ -120,7 +120,7 @@ impl DeterministicFpGuard {
                 }
             }
         }
-        #[cfg(all(target_arch = "aarch64", not(miri)))]
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
         {
             // SAFETY: Per-thread `FPCR` read/write; `Drop` restores non-canonical control bits.
             unsafe {
@@ -136,8 +136,8 @@ impl DeterministicFpGuard {
             }
         }
         #[cfg(not(any(
-            all(target_arch = "x86_64", not(miri)),
-            all(target_arch = "aarch64", not(miri))
+            all(target_arch = "x86_64", target_feature = "sse", not(miri)),
+            all(target_arch = "aarch64", target_feature = "neon", not(miri))
         )))]
         {
             Self {
@@ -150,21 +150,21 @@ impl DeterministicFpGuard {
     /// `FTZ=0, DAZ=0, RNE` mode.
     #[inline]
     pub fn is_canonical_thread_state() -> bool {
-        #[cfg(all(target_arch = "x86_64", not(miri)))]
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse", not(miri)))]
         {
             // SAFETY: Per-thread `MXCSR` read.
             let csr = unsafe { read_mxcsr() };
             (csr & MXCSR_DETERMINISTIC_CLEAR_MASK) == 0
         }
-        #[cfg(all(target_arch = "aarch64", not(miri)))]
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
         {
             // SAFETY: Per-thread `FPCR` read.
             let fpcr = unsafe { read_fpcr() };
             (fpcr & FPCR_DETERMINISTIC_CLEAR_MASK) == 0
         }
         #[cfg(not(any(
-            all(target_arch = "x86_64", not(miri)),
-            all(target_arch = "aarch64", not(miri))
+            all(target_arch = "x86_64", target_feature = "sse", not(miri)),
+            all(target_arch = "aarch64", target_feature = "neon", not(miri))
         )))]
         {
             true
@@ -175,7 +175,7 @@ impl DeterministicFpGuard {
 impl Drop for DeterministicFpGuard {
     #[inline]
     fn drop(&mut self) {
-        #[cfg(all(target_arch = "x86_64", not(miri)))]
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse", not(miri)))]
         {
             // SAFETY: Only executes serializing `ldmxcsr` when deterministic control bits actually
             // differed on entry or exit, preserving sticky exception flags on canonical hosts.
@@ -190,7 +190,7 @@ impl Drop for DeterministicFpGuard {
                 }
             }
         }
-        #[cfg(all(target_arch = "aarch64", not(miri)))]
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
         {
             // SAFETY: Only executes `msr fpcr` when deterministic control bits differed.
             unsafe {

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Mechanical boundary and invariant gate for the Baryx workspace (ADR-0001..0008).
 
-Uses Python 3.9+ stdlib only (plus tomllib on 3.11+ with a lightweight fallback).
+Uses the Python 3.11+ standard library only.
 Exits non-zero on any Enforced violation; prints Measured warnings without failing.
 """
 
@@ -92,6 +92,7 @@ UNSAFE_ALLOWED_PREFIXES: tuple[str, ...] = (
     "crates/verim/src/simd.rs",
     "crates/verim/src/fp_guard/",
     "crates/verim/src/fp_guard.rs",
+    "crates/verim/tests/allocations.rs",
     "crates/baryx-core/src/disjoint/",
     "crates/baryx-core/src/disjoint.rs",
 )
@@ -115,14 +116,27 @@ def strip_comments(src: str) -> str:
     return re.sub(r"//[^\n]*", "", src)
 
 
+def dependency_package(name: str, dependency: str | dict, workspace_deps: dict) -> str:
+    if isinstance(dependency, dict) and dependency.get("workspace"):
+        dependency = workspace_deps[name]
+    return dependency.get("package", name) if isinstance(dependency, dict) else name
+
+
 def check_crate_dag(errors: list[str]) -> None:
-    manifests = [ROOT / "Cargo.toml"] + sorted((ROOT / "crates").glob("*/Cargo.toml"))
+    root_manifest = ROOT / "Cargo.toml"
+    root = parse_toml(root_manifest)
+    workspace_deps = root["workspace"]["dependencies"]
+    manifests = [root_manifest, *sorted((ROOT / "crates").glob("*/Cargo.toml"))]
     graph: dict[str, set[str]] = {}
 
     for manifest in manifests:
-        data = parse_toml(manifest)
+        data = root if manifest == root_manifest else parse_toml(manifest)
         pkg_name = data["package"]["name"]
-        deps = set(data.get("dependencies", {}).keys())
+        deps = {
+            dependency_package(name, dependency, workspace_deps)
+            for table in [data, *data.get("target", {}).values()]
+            for name, dependency in table.get("dependencies", {}).items()
+        }
         internal = {d for d in deps if d in {"baryx", "verim"} or d.startswith("baryx-")}
         external = deps - internal
         graph[pkg_name] = internal
@@ -178,10 +192,8 @@ def check_verim_dependencies(errors: list[str]) -> None:
         for kind in ("dependencies", "build-dependencies", "dev-dependencies"):
             for name, dependency in table.get(kind, {}).items():
                 if isinstance(dependency, dict):
-                    inherited = workspace_deps.get(name, {}) if dependency.get("workspace") else {}
-                    package = inherited.get("package", name) if isinstance(inherited, dict) else name
                     if (kind == "dependencies" and name in {"bytemuck", "glam"}
-                            and dependency.get("package", package) == name
+                            and dependency_package(name, dependency, workspace_deps) == name
                             and dependency.get("optional") is True):
                         continue
                 errors.append(f"[DEPS] verim only allows optional bytemuck and glam ({kind}: {name})")
@@ -190,7 +202,9 @@ def check_verim_dependencies(errors: list[str]) -> None:
 def check_source_invariants(errors: list[str]) -> None:
     unsafe_re = re.compile(r"\bunsafe\s*(\{|fn\b|impl\b|trait\b)")
     cfg_dim_re = re.compile(r'feature\s*=\s*"dim[23]"')
-    alloc_re = re.compile(r"\bextern\s+crate\s+alloc\b")
+    verim_heap_re = re.compile(
+        r"\b(?:Vec|Box|String|extern\s+crate\s+alloc|std\s*::\s*alloc)\b|\bvec\s*!"
+    )
     forbidden_tokens: list[tuple[re.Pattern[str], str]] = [
         (re.compile(r"\bprocess::abort\b"), "library code must not call process::abort"),
         (re.compile(r"\bmem::forget\b"), "library code must not call mem::forget"),
@@ -203,8 +217,8 @@ def check_source_invariants(errors: list[str]) -> None:
         raw = path.read_text(encoding="utf-8")
         code = strip_comments(raw)
 
-        if rpath.startswith("crates/verim/") and alloc_re.search(code):
-            errors.append(f"[ALLOC] verim must not link the alloc crate ({rpath})")
+        if rpath.startswith("crates/verim/src/") and (heap := verim_heap_re.search(code)):
+            errors.append(f"[ALLOC] verim must not use heap allocation: {heap.group()} ({rpath})")
 
         if cfg_dim_re.search(code):
             errors.append(f"[DIM_SPLIT] forbidden `dim2`/`dim3` feature cfg in {rpath}")
@@ -262,7 +276,7 @@ def check_docs_and_privacy(errors: list[str], warnings: list[str]) -> None:
 
     privacy_re = re.compile(r"([A-Za-z]:\\(?:Users|_agent-scratch|_repo-ref)|/Users/|100\.\d+\.\d+\.\d+)")
     scan_paths = (
-        [ROOT / "AGENTS.md", ROOT / "ARCHITECTURE.md", ROOT / "Cargo.toml", ROOT / ".github" / "workflows" / "ci.yml"]
+        [ROOT / name for name in ("AGENTS.md", "ARCHITECTURE.md", "README.md", "Cargo.toml", ".github/workflows/ci.yml")]
         + list((ROOT / "docs").rglob("*.md"))
         + list((ROOT / "src").rglob("*.rs"))
         + list((ROOT / "crates").rglob("*.rs"))

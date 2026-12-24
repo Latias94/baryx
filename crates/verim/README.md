@@ -10,7 +10,8 @@ The library is `#![no_std]`, uses no allocator, and has no mandatory dependencie
 | `bytemuck` | `Pod` and `Zeroable` for supported plain-data types. |
 
 Use `default-features = false` for core-only builds. AVX2 then requires the compile-time
-AVX2 target feature. On WebAssembly, `-C target-feature=+simd128` enables the SIMD128 backend.
+AVX2 target feature. Targets without baseline SSE2 (x86-64) or NEON (AArch64) use Scalar4.
+On WebAssembly, `-C target-feature=+simd128` enables the SIMD128 backend.
 
 ## Math and transforms
 

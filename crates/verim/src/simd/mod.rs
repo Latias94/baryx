@@ -5,23 +5,23 @@
 //! semantics: zero FMA, exact IEEE `div`/`sqrt`, canonical `min`/`max`/`abs`/`neg`, software
 //! subnormal flush at `1e-20`, 7-bit mantissa index embedding, and magic-constant RNE rounding.
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 mod neon;
 mod scalar;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 mod wasm;
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 mod x86;
 
 #[cfg(test)]
 mod tests;
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 pub use neon::NeonToken;
 pub use scalar::{F32x4Scalar, Mask4Scalar, Scalar4Token, U32x4Scalar};
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 pub use wasm::Wasm128Token;
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 pub use x86::{Avx2Token, Sse2Token};
 
 use core::fmt::{self, Debug};
@@ -66,13 +66,13 @@ pub enum SimdLevel {
     /// Portable 4-lane scalar backend (all targets, Miri-clean).
     Scalar4,
     /// 4-lane `x86_64` SSE2 backend.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     Sse2,
     /// 8-lane `x86_64` AVX2 backend (strictly no `+fma`).
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     Avx2,
     /// 4-lane `aarch64` NEON backend.
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     Neon,
     /// 4-lane `wasm32` SIMD128 backend.
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -92,11 +92,11 @@ impl SimdLevel {
         match mode {
             SimdMode::Scalar4 => Self::Scalar4,
             SimdMode::Wide4 => {
-                #[cfg(all(target_arch = "x86_64", not(miri)))]
+                #[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(miri)))]
                 {
                     Self::Sse2
                 }
-                #[cfg(all(target_arch = "aarch64", not(miri)))]
+                #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
                 {
                     Self::Neon
                 }
@@ -105,8 +105,8 @@ impl SimdLevel {
                     Self::Wasm128
                 }
                 #[cfg(not(any(
-                    all(target_arch = "x86_64", not(miri)),
-                    all(target_arch = "aarch64", not(miri)),
+                    all(target_arch = "x86_64", target_feature = "sse2", not(miri)),
+                    all(target_arch = "aarch64", target_feature = "neon", not(miri)),
                     all(target_arch = "wasm32", target_feature = "simd128", not(miri))
                 )))]
                 {
@@ -116,30 +116,11 @@ impl SimdLevel {
             #[cfg(target_arch = "x86_64")]
             SimdMode::Avx2 => Self::resolve(SimdMode::Auto),
             SimdMode::Auto => {
-                #[cfg(all(target_arch = "x86_64", not(miri)))]
-                {
-                    if Avx2Token::try_new().is_some() {
-                        Self::Avx2
-                    } else {
-                        Self::Sse2
-                    }
+                #[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(miri)))]
+                if Avx2Token::try_new().is_some() {
+                    return Self::Avx2;
                 }
-                #[cfg(all(target_arch = "aarch64", not(miri)))]
-                {
-                    Self::Neon
-                }
-                #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
-                {
-                    Self::Wasm128
-                }
-                #[cfg(not(any(
-                    all(target_arch = "x86_64", not(miri)),
-                    all(target_arch = "aarch64", not(miri)),
-                    all(target_arch = "wasm32", target_feature = "simd128", not(miri))
-                )))]
-                {
-                    Self::Scalar4
-                }
+                Self::resolve(SimdMode::Wide4)
             }
         }
     }
@@ -149,11 +130,11 @@ impl SimdLevel {
     pub const fn lanes(self) -> usize {
         match self {
             Self::Scalar4 => 4,
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
             Self::Sse2 => 4,
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
             Self::Avx2 => 8,
-            #[cfg(target_arch = "aarch64")]
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
             Self::Neon => 4,
             #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
             Self::Wasm128 => 4,
@@ -379,8 +360,8 @@ pub trait Simd: sealed::Sealed + Copy + Clone + Send + Sync + Debug + 'static {
 }
 
 #[cfg(any(
-    target_arch = "x86_64",
-    target_arch = "aarch64",
+    all(target_arch = "x86_64", target_feature = "sse2"),
+    all(target_arch = "aarch64", target_feature = "neon"),
     all(target_arch = "wasm32", target_feature = "simd128")
 ))]
 // Hardware sqrt instructions disagree on the sign and payload of invalid results.
@@ -419,9 +400,9 @@ pub trait SimdDispatch {
 pub fn dispatch_simd<F: SimdDispatch>(level: SimdLevel, f: F) -> F::Output {
     match level {
         SimdLevel::Scalar4 => f.call(Scalar4Token),
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         SimdLevel::Sse2 => f.call(Sse2Token),
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         SimdLevel::Avx2 => {
             if let Some(token) = Avx2Token::try_new() {
                 x86::dispatch_avx2(token, f)
@@ -429,7 +410,7 @@ pub fn dispatch_simd<F: SimdDispatch>(level: SimdLevel, f: F) -> F::Output {
                 f.call(Sse2Token)
             }
         }
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
         SimdLevel::Neon => f.call(NeonToken),
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         SimdLevel::Wasm128 => f.call(Wasm128Token),
@@ -449,6 +430,9 @@ pub trait Simd4Dispatch {
 /// available in `#![no_std]` and falling back to a single-lane portable loop otherwise (ADR-0014).
 #[inline(always)]
 pub(crate) fn sqrt_f32_fast(x: f32) -> f32 {
+    if x < 0.0 || x.is_nan() {
+        return f32::NAN;
+    }
     #[cfg(feature = "std")]
     {
         x.sqrt()
@@ -509,9 +493,9 @@ pub fn dispatch_simd4<F: Simd4Dispatch>(mode: SimdMode, f: F) -> F::Output {
     };
     match level {
         SimdLevel::Scalar4 => f.call(Scalar4Token),
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         SimdLevel::Sse2 | SimdLevel::Avx2 => f.call(Sse2Token),
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
         SimdLevel::Neon => f.call(NeonToken),
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         SimdLevel::Wasm128 => f.call(Wasm128Token),

@@ -11,6 +11,8 @@ cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 cargo nextest run --locked --workspace
 cargo test --locked --workspace --doc
+cargo doc --locked --workspace --no-deps --all-features
+cargo check --locked --target wasm32-unknown-unknown -p verim --no-default-features
 cargo check --locked --target wasm32-unknown-unknown -p baryx-2d --no-default-features
 cargo check --locked --target wasm32-unknown-unknown -p baryx-3d --no-default-features
 cargo check --locked --target wasm32-unknown-unknown -p baryx-geom2d --no-default-features
@@ -20,26 +22,28 @@ cargo nextest run --locked --manifest-path bench/Cargo.toml --config-file .confi
 ```
 
 For fast inner-loop test feedback, run `cargo nextest run --locked --workspace --profile fast`.
-When verifying unsafe SIMD or parallel primitives, run `cargo +nightly miri nextest run -p baryx-foundation -p baryx-core`.
+When verifying unsafe SIMD or parallel primitives, run
+`cargo +nightly miri test --locked --lib -p verim -p baryx-core`.
 
 ## Hard Repository Invariants
 
 - **Crate isolation & dependency purity.** Keep `baryx-2d` free of 3D crates and `baryx-3d` free of
-  2D crates; keep `baryx-foundation`, `baryx-core`, `baryx-geom2d`, and `baryx-geom3d` strictly
-  `#![no_std]` + `alloc`. Keep `nalgebra`, `simba`, `glamx`, `bevy_ecs`, and mandatory `rayon` out
-  of core crates. Enforced by `ci/check_boundaries.py` and `deny.toml`.
-- **Route-A math & always-on determinism.** Author all simulation math through `baryx-foundation`'s
-  zero-dependency deterministic math and `SimdBackend` (no FMA, no `libm` transcendentals, no
-  `HashMap`/`HashSet`, software subnormal flush at `1e-20`, canonical `-0.0 -> +0.0`). Keep `glam`
-  strictly as a zero-cost public boundary conversion via `From`/`Into` and `bytemuck`. Enforced by
-  `clippy.toml` and `ci/check_boundaries.py`.
+  2D crates. All 11 workspace libraries declare `#![no_std]`, including `verim`, both engines, and
+  the `baryx-character`, `baryx-vehicle`, and `baryx-ragdoll` extensions. Physics crates may use
+  `alloc`. Keep `verim` allocation-free even with `std` and keep its mandatory dependency count
+  at zero. Keep `nalgebra`, `simba`, `glamx`, and `bevy_ecs` out per `ci/check_boundaries.py`
+  and `deny.toml`.
+- **Always-on determinism.** Use `verim::math` and `verim::simd::Simd` for simulation math. Avoid
+  FMA, `libm` transcendentals, and `HashMap`/`HashSet`. Apply software subnormal flush at `1e-20`
+  and canonicalize `-0.0` to `+0.0` where the math contract requires it. Keep `glam` at public
+  conversion boundaries via `From`/`Into` and `bytemuck`. See `clippy.toml` and `ci/check_boundaries.py`.
 - **Bit-exact `W8 == W4 == Scalar` & thread-count invariance.** Every solver/narrowphase change
   preserves bit-identical BLAKE3 state digests across `Scalar4`, `Sse2`, `Avx2 (W8)`, `Neon`, and
   `Wasm128`, and across `1..=16` workers. Keep graph coloring, serial cutoffs, and SAT heuristics
-  independent of SIMD width and worker count; compile `Avx2` only under `target_arch = "x86_64"`.
-- **Confined, Miri-clean `unsafe`.** Enforce `#![forbid(unsafe_code)]` on `baryx-geom2d`,
-  `baryx-geom3d`, `baryx-2d`, `baryx-3d`, and the root facade. Confine `unsafe` strictly to
-  `baryx-foundation` (`simd` / `fp_guard`) and `baryx-core` (`disjoint`), with `// SAFETY:` proofs,
+  independent of SIMD width and worker count. Compile `Avx2` only on `x86_64` with baseline SSE2.
+- **Confined, Miri-clean `unsafe`.** Enforce `#![forbid(unsafe_code)]` on `baryx-foundation`, both
+  geometry crates, both engines, all three extensions, and the root facade. Confine library
+  `unsafe` to `verim` (`simd` / `fp_guard`) and `baryx-core` (`disjoint`), with `// SAFETY:` proofs,
   raw-pointer-only SIMD scatter from `&[UnsafeCell<T>]` (never overlapping `&mut`), and debug
   disjoint-index assertions. Enforced by `ci/check_boundaries.py`.
 - **Additive Cargo features & zero-panic public APIs.** Keep `World2d`/`World3d` always `f32`;
@@ -57,7 +61,7 @@ When verifying unsafe SIMD or parallel primitives, run `cargo +nightly miri next
 
 | Read for | Source |
 | --- | --- |
-| Enduring subsystem boundaries, 6-crate DAG, and dataflow | [ARCHITECTURE.md](ARCHITECTURE.md) |
+| Enduring subsystem boundaries, 11-crate DAG, and dataflow | [ARCHITECTURE.md](ARCHITECTURE.md) |
 | Accepted architectural contracts (ADR-0001 through ADR-0014) | [docs/adr/README.md](docs/adr/README.md) |
 | Stability-gated throughput, rollback, and determinism gates | [bench/README.md](bench/README.md) |
 | Crate purity, `unsafe` confinement, and doc checks | [ci/check_boundaries.py](ci/check_boundaries.py) |
