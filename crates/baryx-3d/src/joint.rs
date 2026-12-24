@@ -36,6 +36,45 @@ pub enum JointAxis3d {
     /// JointDrive3d relative speed.
     Motorized(JointDrive3d),
 }
+/// Two shafts with continuous angles measured from the initial pose.
+/// The constraint is `theta_a + ratio * theta_b = constant`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GearJoint3d {
+    /// Nonzero shaft axis in A.
+    pub axis_a: Vec3,
+    /// Nonzero shaft axis in B.
+    pub axis_b: Vec3,
+    /// Signed, nonzero multiplier of B. A value of 0.5 gives B twice A's speed in reverse.
+    pub ratio: f32,
+}
+
+/// Couples A's travel along its rail to B's unwrapped shaft rotation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RackAndPinionJoint3d {
+    /// Local rail direction on the rack.
+    pub slide_axis_a: Vec3,
+    /// Local shaft direction on the pinion.
+    pub hinge_axis_b: Vec3,
+    /// Positive pitch radius in metres per radian. Travel equals pitch radius times angle.
+    pub pitch_radius: f32,
+}
+
+/// A cable between body-local attachments in [JointFrame3d] via fixed world
+/// anchors. The weighted length is the first span plus `ratio` times the second.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PulleyJoint3d {
+    /// First fixed support, rebased by origin shifts even while sleeping.
+    pub ground_anchor_a: DVec3,
+    /// Second fixed support, stored at world precision.
+    pub ground_anchor_b: DVec3,
+    /// Positive multiplier for span B.
+    pub ratio: f32,
+    /// Nonnegative weighted length in metres.
+    pub max_length: f32,
+    /// If true, enforce only the upper bound. Otherwise enforce equality.
+    pub allow_slack: bool,
+}
+
 /// Joint equations in deterministic linear XYZ, angular XYZ order.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum JointKind3d {
@@ -53,6 +92,28 @@ pub enum JointKind3d {
     Motor(Vec3, Vec3, f32, f32),
     /// Independent rows, translation first.
     Generic6Dof([JointAxis3d; 6]),
+    /// Two coupled shafts.
+    Gear(GearJoint3d),
+    /// Translation coupled to shaft rotation.
+    RackAndPinion(RackAndPinionJoint3d),
+    /// Two weighted cable spans.
+    Pulley(PulleyJoint3d),
+}
+
+impl JointKind3d {
+    // Add the signed displacement of one endpoint. The other endpoint may
+    // be static, driven, or teleported between ticks.
+    pub(crate) fn phase_delta(&self, first: bool, from: Quat, to: Quat, travel: Vec3) -> f32 {
+        match self {
+            Self::Gear(g) if first => from.inv_mul(to).twist_angle(g.axis_a),
+            Self::Gear(g) => g.ratio * from.inv_mul(to).twist_angle(g.axis_b),
+            Self::RackAndPinion(r) if first => travel.dot(from.rotate(r.slide_axis_a)),
+            Self::RackAndPinion(r) => {
+                -r.pitch_radius * from.inv_mul(to).twist_angle(r.hinge_axis_b)
+            }
+            _ => 0.,
+        }
+    }
 }
 
 /// Persistent warm-start impulses and tick-local Jacobians for one joint.
@@ -73,6 +134,13 @@ pub(crate) struct Joint {
     pub(crate) linear: Vec3,
     pub(crate) angular: Vec3,
     pub(crate) rows: [f32; 7],
+    // Unwrapped combined coordinate. Accumulate small increments instead of
+    // subtracting two ever-growing angles, which loses low bits after many turns.
+    pub(crate) phase: f32,
+    previous: [Quat; 2],
+    // Pulley COM offsets from fixed supports. Rack uses slot A for the
+    // previous substep translation when integrating travel along its rail.
+    pub(crate) spans: [Vec3; 2],
 }
 fn wrap(x: f32) -> f32 {
     if x > PI {
@@ -125,12 +193,16 @@ impl Joint {
             linear: Vec3::ZERO,
             angular: Vec3::ZERO,
             rows: [0.0; 7],
+            phase: 0.,
+            previous: [Quat::IDENTITY; 2],
+            spans: [Vec3::ZERO; 2],
         }
     }
     pub(crate) fn prepare(&mut self, base: Vec3, a: &Rigid, b: &Rigid, h: f32) {
         self.ra = a.rotation.rotate(self.frame.local_anchor_a);
         self.rb = b.rotation.rotate(self.frame.local_anchor_b);
         self.base = base;
+        self.previous = [a.rotation, b.rotation];
         // Spherical batches solve K at the current pose. A positive linear
         // floor bounds the inverse. Keep full PSD validation for locked,
         // extreme or degenerate inputs where that argument does not apply.
@@ -166,6 +238,12 @@ impl Joint {
     pub(crate) fn solve(&mut self, a: &mut Rigid, b: &mut Rigid, h: f32, phase: Phase) {
         let ra = a.state.delta_rot.rotate(self.ra);
         let rb = b.state.delta_rot.rotate(self.rb);
+        if matches!(
+            self.kind,
+            JointKind3d::Gear(_) | JointKind3d::RackAndPinion(_) | JointKind3d::Pulley(_)
+        ) {
+            return self.solve_mechanism(a, b, ra, rb, h, phase);
+        }
         if matches!(self.kind, JointKind3d::Fixed | JointKind3d::Revolute(..)) {
             let p = if matches!(phase, Phase::Warm) {
                 self.linear
@@ -186,6 +264,159 @@ impl Joint {
             apply(a, b, ra, rb, p);
         }
         self.solve_remaining(a, b, ra, rb, h, phase);
+    }
+    // Called once after the final relaxation sweep. Each rotation increment
+    // is bounded by the integrator, even when the total angle crosses pi.
+    pub(crate) fn advance_phase(&mut self, a: &Rigid, b: &Rigid) {
+        if !matches!(
+            self.kind,
+            JointKind3d::Gear(_) | JointKind3d::RackAndPinion(_)
+        ) {
+            return;
+        }
+        let [qa, qb] = self.previous;
+        let travel = a.state.delta_pos - self.spans[0];
+        let delta = self.kind.phase_delta(true, qa, a.orientation(), travel)
+            + self
+                .kind
+                .phase_delta(false, qb, b.orientation(), Vec3::ZERO);
+        self.spans[0] = a.state.delta_pos;
+        self.previous = [a.orientation(), b.orientation()];
+        self.phase = flush_subnormal_f32(self.phase + delta);
+    }
+
+    fn solve_mechanism(
+        &mut self,
+        a: &mut Rigid,
+        b: &mut Rigid,
+        ra: Vec3,
+        rb: Vec3,
+        h: f32,
+        phase: Phase,
+    ) {
+        use JointKind3d::*;
+        let z = Vec3::ZERO;
+        // (u,x) and (v,y) are the two linear/angular Jacobian pairs.
+        let (u, x, v, y, error, slack) = match self.kind {
+            Gear(g) => (
+                z,
+                a.orientation().rotate(g.axis_a),
+                z,
+                b.orientation().rotate(g.axis_b) * g.ratio,
+                self.phase,
+                false,
+            ),
+            RackAndPinion(r) => (
+                a.orientation().rotate(r.slide_axis_a),
+                z,
+                z,
+                b.orientation().rotate(r.hinge_axis_b) * (-r.pitch_radius),
+                self.phase,
+                false,
+            ),
+            Pulley(p) => {
+                let da = self.spans[0] + a.state.delta_pos + ra;
+                let db = self.spans[1] + b.state.delta_pos + rb;
+                let direction = |d: Vec3, speed: Vec3| {
+                    if d.length_squared() > 1e-16 {
+                        d.normalize_or_zero()
+                    } else {
+                        speed.normalize_or_zero()
+                    }
+                };
+                let u = direction(da, a.velocity_at(ra));
+                let v = direction(db, b.velocity_at(rb)) * p.ratio;
+                (
+                    u,
+                    ra.cross(u),
+                    v,
+                    rb.cross(v),
+                    da.length() + p.ratio * db.length() - p.max_length,
+                    p.allow_slack,
+                )
+            }
+            _ => return,
+        };
+        let du = product(u, a.inv_mass);
+        let dv = product(v, b.inv_mass);
+        let dx = a.inv_i.mul_vec3(x);
+        let dy = b.inv_i.mul_vec3(y);
+        let k = (u.dot(du) + x.dot(dx)) + (v.dot(dv) + y.dot(dy));
+        if k <= 0. {
+            self.rows[0] = 0.;
+            return;
+        }
+        let old = self.rows[0];
+        let impulse = if matches!(phase, Phase::Warm) {
+            if slack && error < 0. {
+                self.rows[0] = 0.;
+            }
+            self.rows[0]
+        } else {
+            let speed = (u.dot(a.state.lin_vel) + x.dot(a.state.ang_vel))
+                + (v.dot(b.state.lin_vel) + y.dot(b.state.ang_vel));
+            // Project a rigid velocity row. Only push corrects accumulated
+            // drift. A slack span may consume its remaining travel in h.
+            let bias = if slack && error < 0. {
+                error / h
+            } else if matches!(phase, Phase::Push) {
+                self.soft.bias_rate * error
+            } else {
+                0.
+            };
+            let next = old - (speed + bias) / k;
+            self.rows[0] = flush_subnormal_f32(if slack { min_f32(0., next) } else { next });
+            self.rows[0] - old
+        };
+        a.state.lin_vel += du * impulse;
+        a.state.ang_vel += dx * impulse;
+        b.state.lin_vel += dv * impulse;
+        b.state.ang_vel += dy * impulse;
+    }
+
+    // Reconstruct the final resultant in the same row bases as the solver.
+    // A drive and a limit can oppose one another on the same coordinate.
+    pub(crate) fn reaction(&self, linear: Vec3, qa: Quat, qb: Quat) -> (f32, f32) {
+        use JointKind3d::*;
+        let r = self.rows;
+        let magnitude = abs_f32(r[0]);
+        match self.kind {
+            Distance(..) => (magnitude, 0.),
+            Gear(g) => (0., magnitude * max_f32(1., abs_f32(g.ratio))),
+            RackAndPinion(p) => (magnitude, magnitude * p.pitch_radius),
+            Pulley(p) => (magnitude * max_f32(1., p.ratio), 0.),
+            Prismatic(..) => (
+                Vec3::new(r[0] + r[6], r[1], r[2]).length(),
+                self.angular.length(),
+            ),
+            Revolute(..) | Generic6Dof(_) => {
+                let qa = qa * self.frame.local_rot_a;
+                let qb = qb * self.frame.local_rot_b;
+                let err = angular_error(qa, qb);
+                let relative = qa.inv_mul(if qa.dot(qb) < 0. { -qb } else { qb });
+                let mut angular = Vec3::X * r[6];
+                for (i, e) in [Vec3::X, Vec3::Y, Vec3::Z].into_iter().enumerate() {
+                    let limited = match self.kind {
+                        Revolute(..) => i == 0,
+                        Generic6Dof(spec) => matches!(spec[i + 3], JointAxis3d::Limited(..)),
+                        _ => false,
+                    };
+                    let grad = if limited {
+                        twist_gradient(relative, e)
+                    } else {
+                        log_gradient(err, e)
+                    };
+                    angular += grad * r[i + 3];
+                }
+                let force = if matches!(self.kind, Generic6Dof(_)) {
+                    Vec3::new(r[0], r[1], r[2])
+                } else {
+                    linear
+                };
+                (force.length(), angular.length())
+            }
+            _ => (linear.length(), self.angular.length()),
+        }
     }
     fn solve_remaining(
         &mut self,
@@ -573,8 +804,9 @@ impl Default for Joint {
 /// # Errors
 ///
 /// Constructors only build the descriptor. [crate::World3dCore::create_joint]
-/// rejects stale or identical handles, non-finite frame data, invalid limits
-/// and negative motor effort budgets with [PhysicsError].
+/// rejects stale or identical handles, non-finite data, degenerate axes,
+/// invalid ratios or limits, nonpositive failure thresholds and negative
+/// motor effort budgets with [PhysicsError].
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct JointDesc3d {
@@ -588,7 +820,13 @@ pub struct JointDesc3d {
     pub kind: JointKind3d,
     /// Allow endpoint collisions.
     pub collide_connected: bool,
+    /// Break when the peak linear reaction strictly exceeds this positive force (N).
+    pub break_force: Option<f32>,
+    /// Break when the peak angular reaction strictly exceeds this positive torque (N m).
+    pub break_torque: Option<f32>,
     /// Positive frequencies use the soft joint cap of one eighth cycle per substep.
+    /// Mechanical joints project a rigid velocity row and use this frequency
+    /// and damping only for positional drift correction.
     /// Zero selects the rigid spherical preset (60 Hz, damping ratio 2, quarter-cycle
     /// cap) for ball joints and unbiased velocity projection for other kinds.
     pub hertz: f32,
@@ -614,9 +852,84 @@ impl JointDesc3d {
             },
             zeta: 1.0,
             collide_connected: false,
+            break_force: None,
+            break_torque: None,
             extra_substeps: 0,
             extra_solver_iterations: 0,
         }
+    }
+    /// Set a positive linear failure threshold in newtons.
+    pub fn with_break_force(mut self, force: f32) -> Self {
+        self.break_force = Some(force);
+        self
+    }
+    /// Set a positive angular failure threshold in newton metres.
+    pub fn with_break_torque(mut self, torque: f32) -> Self {
+        self.break_torque = Some(torque);
+        self
+    }
+    /// Couple shaft velocities so that omega_a + ratio * omega_b = 0.
+    pub fn gear(body_a: BodyId, body_b: BodyId, axis_a: Vec3, axis_b: Vec3, ratio: f32) -> Self {
+        Self::new(
+            body_a,
+            body_b,
+            Default::default(),
+            JointKind3d::Gear(GearJoint3d {
+                axis_a,
+                axis_b,
+                ratio,
+            }),
+        )
+    }
+    /// Couple rack travel to pinion angle with pitch radius in metres per radian.
+    pub fn rack_and_pinion(
+        rack_body: BodyId,
+        pinion_body: BodyId,
+        rack_axis: Vec3,
+        pinion_axis: Vec3,
+        pitch_radius: f32,
+    ) -> Self {
+        Self::new(
+            rack_body,
+            pinion_body,
+            Default::default(),
+            JointKind3d::RackAndPinion(RackAndPinionJoint3d {
+                slide_axis_a: rack_axis,
+                hinge_axis_b: pinion_axis,
+                pitch_radius,
+            }),
+        )
+    }
+    /// Attach two local points to a cable via world supports (Vec3 or DVec3).
+    /// With slack enabled the cable can pull but never push.
+    #[allow(clippy::too_many_arguments)]
+    pub fn pulley(
+        body_a: BodyId,
+        body_b: BodyId,
+        ground_anchor_a: impl Into<DVec3>,
+        ground_anchor_b: impl Into<DVec3>,
+        local_anchor_a: Vec3,
+        local_anchor_b: Vec3,
+        ratio: f32,
+        max_length: f32,
+        allow_slack: bool,
+    ) -> Self {
+        Self::new(
+            body_a,
+            body_b,
+            JointFrame3d {
+                local_anchor_a,
+                local_anchor_b,
+                ..Default::default()
+            },
+            JointKind3d::Pulley(PulleyJoint3d {
+                ground_anchor_a: ground_anchor_a.into(),
+                ground_anchor_b: ground_anchor_b.into(),
+                ratio,
+                max_length,
+                allow_slack,
+            }),
+        )
     }
     /// Construct a Spherical joint.
     pub fn spherical(a: BodyId, b: BodyId, frame: JointFrame3d) -> Self {
@@ -671,9 +984,32 @@ impl JointDesc3d {
     pub fn generic_6dof(a: BodyId, b: BodyId, frame: JointFrame3d, axes: [JointAxis3d; 6]) -> Self {
         Self::new(a, b, frame, JointKind3d::Generic6Dof(axes))
     }
+    pub(crate) fn breakable(&self) -> bool {
+        self.break_force.is_some() || self.break_torque.is_some()
+    }
     pub(crate) fn validate(&mut self) -> Result<(), PhysicsError> {
         if self.body_a == self.body_b {
             return Err(PhysicsError::InvalidHandle);
+        }
+        for threshold in [self.break_force, self.break_torque].into_iter().flatten() {
+            finite(threshold.is_finite())?;
+            check(threshold > 0.)?;
+        }
+        let normalize = |axis: &mut Vec3| {
+            finite(axis.is_finite())?;
+            *axis = axis.normalize_or_zero();
+            check(*axis != Vec3::ZERO)
+        };
+        match &mut self.kind {
+            Gear(g) => {
+                normalize(&mut g.axis_a)?;
+                normalize(&mut g.axis_b)?;
+            }
+            RackAndPinion(r) => {
+                normalize(&mut r.slide_axis_a)?;
+                normalize(&mut r.hinge_axis_b)?;
+            }
+            _ => {}
         }
         self.frame.local_rot_a = rotation(self.frame.local_rot_a)?;
         self.frame.local_rot_b = rotation(self.frame.local_rot_b)?;
@@ -704,6 +1040,14 @@ impl JointDesc3d {
         use JointKind3d::*;
         let drive_finite = |d: JointDrive3d| d.speed.is_finite() && d.max_effort.is_finite();
         finite(match self.kind {
+            Gear(g) => g.ratio.is_finite(),
+            RackAndPinion(r) => r.pitch_radius.is_finite(),
+            Pulley(p) => {
+                p.ground_anchor_a.is_finite()
+                    && p.ground_anchor_b.is_finite()
+                    && p.ratio.is_finite()
+                    && p.max_length.is_finite()
+            }
             Spherical | Fixed => true,
             Distance(l, u) => l.is_finite() && u.is_finite(),
             Prismatic(b, d) | Revolute(b, d) => {
@@ -717,6 +1061,9 @@ impl JointDesc3d {
             }),
         })?;
         check(match self.kind {
+            Gear(g) => g.ratio != 0.,
+            RackAndPinion(r) => r.pitch_radius > 0.,
+            Pulley(p) => p.ratio > 0. && p.max_length >= 0.,
             Spherical | Fixed => true,
             Distance(l, u) => l >= 0.0 && u > 0.0 && bounds((l, u), false),
             Revolute(b, d) | Prismatic(b, d) => {
@@ -757,6 +1104,9 @@ impl JointDesc3d {
         };
         let anchor = gap.length_squared() > tol * tol;
         match self.kind {
+            // Mechanical coordinates have independent world references. The
+            // endpoint gap alone does not indicate an unsupported load.
+            Gear(_) | RackAndPinion(_) | Pulley(_) => false,
             Spherical => anchor,
             Fixed => anchor || err.length_squared() > tol * tol,
             Distance(l, u) => outside(gap.length(), l, u, false),

@@ -16,6 +16,7 @@ mod buoyancy;
 pub use buoyancy::*;
 mod commands;
 pub use commands::*;
+mod breakage;
 mod ccd;
 mod contacts;
 #[cfg(feature = "articulation")]
@@ -111,6 +112,7 @@ struct Cache {
     linear: Vec3,
     angular: Vec3,
     rows: [f32; 7],
+    phase: f32,
 }
 #[derive(Clone, Copy, Debug)]
 struct Link {
@@ -271,6 +273,7 @@ pub struct World3dCore<P: WorldPos3> {
     dirty: bool,
     epoch: u64,
     epoch_kind: QueryEpoch3d,
+    spare_ids: Option<Arc<Ids>>,
     spare_events: StepEvents,
     spare_log: DeterminismLog,
     limits: Option<(usize, usize, usize)>,
@@ -311,6 +314,7 @@ impl<P: WorldPos3> Default for World3dCore<P> {
             dirty: false,
             epoch: 0,
             epoch_kind: QueryEpoch3d::Committed,
+            spare_ids: None,
             spare_events: Default::default(),
             spare_log: Default::default(),
             limits: None,
@@ -409,6 +413,10 @@ impl<P: WorldPos3> World3dCore<P> {
     /// Last completed event stream.
     pub fn events(&self) -> &StepEvents {
         &self.events
+    }
+    /// Joint failures published by the last completed step.
+    pub fn broken_joints(&self) -> &[JointBrokenEvent] {
+        &self.events.broken_joints
     }
     /// Last diagnostic checkpoints, empty when tracing is off.
     pub fn last_determinism_log(&self) -> &DeterminismLog {
@@ -763,7 +771,11 @@ impl<P: WorldPos3> World3dCore<P> {
     fn reset_links(&mut self, id: BodyId) {
         for l in &mut self.s.links {
             if l.desc.body_a == id || l.desc.body_b == id {
-                l.cache = Default::default();
+                // Editing mass or fixtures only invalidates warm impulses.
+                l.cache = Cache {
+                    phase: l.cache.phase,
+                    ..Default::default()
+                };
             }
         }
     }
@@ -1175,6 +1187,14 @@ impl<P: WorldPos3> World3dCore<P> {
         b.position = p;
         b.rotation = q;
         b.target = None;
+        let travel = b.com().sub_to_f32(sim.com());
+        for l in &mut self.s.links {
+            let first = l.desc.body_a == id;
+            if first || l.desc.body_b == id {
+                let delta = l.desc.kind.phase_delta(first, sim.rotation, q, travel);
+                l.cache.phase = flush_subnormal_f32(l.cache.phase + delta);
+            }
+        }
         if s.set_index == SET_AWAKE {
             self.note_move(&sim, false, false, true);
         }
@@ -1809,6 +1829,7 @@ mod tests {
                 linear: Vec3::X,
                 angular: Vec3::Y,
                 rows: [1.; 7],
+                phase: 0.,
             };
             match edit {
                 0 => w.set_body_transform(b, Vec3::Z, Quat::IDENTITY),

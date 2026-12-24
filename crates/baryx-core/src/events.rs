@@ -3,7 +3,7 @@
 use alloc::vec::Vec;
 
 use baryx_foundation::error::PhysicsError;
-use baryx_foundation::id::{BodyId, ShapeId};
+use baryx_foundation::id::{BodyId, JointId, ShapeId};
 use baryx_foundation::math::canonicalize_zero_f32;
 
 /// Contact lifecycle or impact threshold event kind.
@@ -61,6 +61,22 @@ pub struct SensorEvent {
     pub visitor_body: BodyId,
     /// `true` on sensor entry, `false` on sensor exit.
     pub entered: bool,
+}
+
+/// A joint whose peak reaction exceeded a threshold. Endpoint order follows
+/// the descriptor. Force and torque peaks may come from different substeps.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct JointBrokenEvent {
+    /// Handle before retirement.
+    pub joint_id: JointId,
+    /// First endpoint.
+    pub body_a: BodyId,
+    /// Second endpoint.
+    pub body_b: BodyId,
+    /// Largest endpoint reaction force in newtons.
+    pub force: f32,
+    /// Largest endpoint reaction torque in newton metres, excluding lever arms.
+    pub torque: f32,
 }
 
 /// Event emitted when the NaN/Inf firewall isolates an invalid body state.
@@ -191,6 +207,8 @@ pub struct StepEvents {
     pub sensors: Vec<SensorEvent>,
     /// Canonically sorted quarantine events from the most recent step.
     pub quarantined: Vec<QuarantineEvent>,
+    /// Broken joints in ascending handle order.
+    pub broken_joints: Vec<JointBrokenEvent>,
 }
 
 impl StepEvents {
@@ -200,6 +218,7 @@ impl StepEvents {
         self.contacts.clear();
         self.sensors.clear();
         self.quarantined.clear();
+        self.broken_joints.clear();
     }
 
     /// Merges inter-step [`PendingEndEvents`] into this step's event stream, cancelling
@@ -340,6 +359,7 @@ impl StepEvents {
                 u8::from(!e.entered),
             )
         });
+        self.broken_joints.sort_unstable_by_key(|e| e.joint_id);
         self.quarantined
             .sort_unstable_by_key(|e| (e.body_id.raw(), e.reason as u8));
     }

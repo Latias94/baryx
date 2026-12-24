@@ -71,6 +71,8 @@ pub struct Joint {
     linear: Vec3,
     angular: Vec3,
     rows: [f32; 7],
+    completed_peak: f32,
+    last_force: f32,
 }
 fn wrap(x: f32) -> f32 {
     if x > PI {
@@ -123,7 +125,13 @@ impl Joint {
             linear: Vec3::ZERO,
             angular: Vec3::ZERO,
             rows: [0.0; 7],
+            completed_peak: 0.,
+            last_force: 0.,
         }
+    }
+    /// Largest final substep reaction of a spherical constraint, in newtons.
+    pub fn peak_force(&self) -> f32 {
+        max_f32(self.completed_peak, self.last_force)
     }
     /// World anchor gap at tick boundaries.
     pub fn gap(&self, bodies: &[BodySim3d]) -> Option<Vec3> {
@@ -137,6 +145,8 @@ impl Joint {
         )
     }
     pub(crate) fn prepare(&mut self, a: &BodySim3d, b: &BodySim3d, h: f32) {
+        self.completed_peak = 0.;
+        self.last_force = 0.;
         self.ra = a.rotation.rotate(self.frame.local_anchor_a);
         self.rb = b.rotation.rotate(self.frame.local_anchor_b);
         self.base = b.position - a.position;
@@ -174,6 +184,13 @@ impl Joint {
             };
             apply(a, b, ra, rb, p);
             if matches!(self.kind, JointKind::Spherical) {
+                // Each warm pass seals the preceding substep. Repeated
+                // relaxation sweeps overwrite that substep's measurement.
+                match phase {
+                    Phase::Warm => self.completed_peak = self.peak_force(),
+                    Phase::Relax => self.last_force = self.linear.length() / h,
+                    Phase::Push => {}
+                }
                 return;
             }
         }
@@ -350,4 +367,25 @@ impl Joint {
 fn bounded(v: Vec3, cap: f32) -> Vec3 {
     let len = v.length();
     if len > cap { v * (cap / len) } else { v }
+}
+
+/// Two independent shafts or rails, with diagonal inverse inertia or mass.
+/// The row is (1, ratio) for gears and ropes, (1, -radius) for a rack.
+#[cfg(test)]
+pub(crate) fn project_mechanism(
+    v: &mut [f32; 2],
+    inv: [f32; 2],
+    ratio: f32,
+    slack: Option<f32>,
+    h: f32,
+) -> f32 {
+    let speed = v[0] + ratio * v[1];
+    let effective = inv[0] + ratio * ratio * inv[1];
+    let impulse = match slack {
+        Some(length) => min_f32(0., (length / h - speed) / effective),
+        None => -speed / effective,
+    };
+    v[0] += inv[0] * impulse;
+    v[1] += inv[1] * ratio * impulse;
+    impulse
 }

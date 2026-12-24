@@ -182,9 +182,11 @@ impl<P: WorldPos3> World3dCore<P> {
         reserve(&mut self.events.contacts, pairs)?;
         reserve(&mut self.events.sensors, pairs)?;
         reserve(&mut self.events.quarantined, bodies)?;
+        reserve(&mut self.events.broken_joints, pairs)?;
         reserve(&mut self.spare_events.contacts, pairs)?;
         reserve(&mut self.spare_events.sensors, pairs)?;
         reserve(&mut self.spare_events.quarantined, bodies)?;
+        reserve(&mut self.spare_events.broken_joints, pairs)?;
         let mut journal = self.journal.take().unwrap_or_default();
         let reserved = journal.reserve(bodies, pairs);
         self.journal = Some(journal);
@@ -370,6 +372,10 @@ impl<P: WorldPos3> World3dCore<P> {
         if let Some(pools) = next {
             self.pools.install_cow(pools);
         }
+        // Recycle a detached ID directory for repeated restore/break cycles.
+        if Arc::strong_count(&self.s.ids) == 1 {
+            self.spare_ids = Some(self.s.ids.clone());
+        }
         snap.s.copy_to(&mut self.s, &mut self.pools);
         self.broad.contact_index.reset();
         if reindex {
@@ -459,6 +465,13 @@ impl<P: WorldPos3> World3dCore<P> {
             h.push_u64(e.sensor_shape.raw());
             h.push_u64(e.visitor_shape.raw());
             h.push_u32(e.entered as u32);
+        }
+        for e in &self.events.broken_joints {
+            h.push_u64(e.joint_id.raw());
+            h.push_u64(e.body_a.raw());
+            h.push_u64(e.body_b.raw());
+            h.push_f32(e.force)?;
+            h.push_f32(e.torque)?;
         }
         for e in &self.events.quarantined {
             h.push_u64(e.body_id.raw());
@@ -724,6 +737,7 @@ impl<P: WorldPos3> CoreCheckpoint3d<P> {
         reserve(&mut self.events.contacts, pairs)?;
         reserve(&mut self.events.sensors, pairs)?;
         reserve(&mut self.events.quarantined, bodies)?;
+        reserve(&mut self.events.broken_joints, pairs)?;
         reserve(&mut self.candidates, pairs)?;
         reserve(&mut self.moves, bodies)?;
         Ok(())
@@ -777,6 +791,9 @@ impl<P: WorldPos3> World3dCore<P> {
             j.events.contacts.clone_from(&self.events.contacts);
             j.events.sensors.clone_from(&self.events.sensors);
             j.events.quarantined.clone_from(&self.events.quarantined);
+            j.events
+                .broken_joints
+                .clone_from(&self.events.broken_joints);
 
             j.log.clear();
             for entry in self.log.entries() {
@@ -819,6 +836,9 @@ impl<P: WorldPos3> World3dCore<P> {
         d.trees.release_checkpoint_roots(&j.empty_topology);
         d.ignored.clone_from(&empty.ignored);
         d.chunks.clone_from(&empty.chunks);
+        if Arc::strong_count(&d.ids) == 1 {
+            self.spare_ids = Some(d.ids.clone());
+        }
         d.ids.clone_from(&empty.ids);
         d.cold.clone_from(&empty.cold);
         ::core::mem::replace(&mut d.slots, empty.slots.clone())

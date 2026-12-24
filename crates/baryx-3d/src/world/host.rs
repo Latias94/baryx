@@ -286,6 +286,7 @@ pub(super) fn subtract(p: DVec3, d: DVec3) -> DVec3 {
 }
 impl<P: WorldPos3> World3dCore<P> {
     /// Subtract a world displacement from all poses, pending targets and spatial frames.
+    /// Fixed pulley supports move with the world, including sleeping islands.
     /// The subtraction uses world precision. Extension callbacks receive the full displacement.
     /// Queries are immediately available on success. Velocities and sleep membership are preserved.
     pub fn shift_origin(&mut self, delta: P) -> Res {
@@ -324,11 +325,24 @@ impl<P: WorldPos3> World3dCore<P> {
                 .chain(&mut cold.static_set.sims)
                 .chain(&mut cold.disabled_set.sims)
                 .for_each(rebase);
+            let shift_joints = |links: &mut [Link]| -> Res {
+                for link in links {
+                    if let JointKind3d::Pulley(p) = &mut link.desc.kind {
+                        p.ground_anchor_a = subtract(p.ground_anchor_a, d);
+                        p.ground_anchor_b = subtract(p.ground_anchor_b, d);
+                        finite(p.ground_anchor_a.is_finite() && p.ground_anchor_b.is_finite())?;
+                    }
+                }
+                Ok(())
+            };
+            shift_joints(&mut s.links)?;
             for slab in Arc::make_mut(s.sets.sleeping_directory_mut())
                 .iter_mut()
                 .flatten()
             {
-                Arc::make_mut(slab).bodies.iter_mut().for_each(rebase);
+                let slab = Arc::make_mut(slab);
+                slab.bodies.iter_mut().for_each(rebase);
+                shift_joints(&mut slab.joints)?;
             }
             for m in &mut s.pending_moves {
                 m.prev_pose.p = shift(m.prev_pose.p);
@@ -389,8 +403,12 @@ impl<P: WorldPos3> World3dCore<P> {
                 && prev.body_b == d.body_b
                 && ::core::mem::discriminant(&prev.kind) == ::core::mem::discriminant(&d.kind),
         )?;
+        let unchanged_kind = prev.kind == d.kind;
         let unchanged_frame = prev.frame == d.frame;
         d.validate()?;
+        if unchanged_kind {
+            d.kind = prev.kind;
+        }
         if unchanged_frame {
             d.frame = prev.frame;
         }
@@ -404,9 +422,32 @@ impl<P: WorldPos3> World3dCore<P> {
         if let Some(k) = row {
             j.cache.rows[k] = 0.;
         } else {
-            j.cache = Cache::default();
+            let phase = if unchanged_kind { j.cache.phase } else { 0. };
+            j.cache = Cache {
+                phase,
+                ..Default::default()
+            };
         }
         self.solver.invalidate_plan();
+        Ok(())
+    }
+    /// Set both failure thresholds in N and N m. None disables that threshold.
+    /// Preserves cached impulses and the current mechanical reference phase.
+    pub fn set_joint_break_thresholds(
+        &mut self,
+        id: JointId,
+        force: Option<f32>,
+        torque: Option<f32>,
+    ) -> Res {
+        let mut d = *self.joint_desc(id).ok_or(BAD)?;
+        d.break_force = force;
+        d.break_torque = torque;
+        d.validate()?;
+        let i = self.joint_index(id)?;
+        self.wake_body(d.body_a)?;
+        self.wake_body(d.body_b)?;
+        self.s.links[i].desc.break_force = force;
+        self.s.links[i].desc.break_torque = torque;
         Ok(())
     }
     /// Update target frames, motor vectors, per-axis drives, frequency and damping in place.

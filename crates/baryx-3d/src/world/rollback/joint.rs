@@ -19,7 +19,36 @@ pub(super) fn hash_joint_links(h: &mut CanonicalHasher, links: &[Link]) -> Res {
         h.push_quat(d.frame.local_rot_a)?;
         h.push_quat(d.frame.local_rot_b)?;
         use JointKind3d::*;
+        // An extension tag outside the kind range leaves legacy byte streams
+        // unchanged when neither threshold is set.
+        if d.breakable() {
+            h.push_u32(u32::MAX);
+            h.push_f32(d.break_force.unwrap_or(0.))?;
+            h.push_f32(d.break_torque.unwrap_or(0.))?;
+        }
         match d.kind {
+            Gear(g) => {
+                h.push_u32(7);
+                h.push_vec3(g.axis_a)?;
+                h.push_vec3(g.axis_b)?;
+                h.push_f32(g.ratio)?;
+                h.push_f32(j.cache.phase)?;
+            }
+            RackAndPinion(r) => {
+                h.push_u32(8);
+                h.push_vec3(r.slide_axis_a)?;
+                h.push_vec3(r.hinge_axis_b)?;
+                h.push_f32(r.pitch_radius)?;
+                h.push_f32(j.cache.phase)?;
+            }
+            Pulley(p) => {
+                h.push_u32(9);
+                h.push_dvec3(p.ground_anchor_a)?;
+                h.push_dvec3(p.ground_anchor_b)?;
+                h.push_f32(p.ratio)?;
+                h.push_f32(p.max_length)?;
+                h.push_u32(p.allow_slack as u32);
+            }
             Spherical => h.push_u32(0),
             Fixed => h.push_u32(1),
             Distance(l, u) => {
