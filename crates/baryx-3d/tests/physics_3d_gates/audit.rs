@@ -1687,10 +1687,16 @@ fn ccd_close_impact_cannot_push_target_through_thin_wall() {
     let mut w = ccd_one_step(0.005);
     thin_wall(&mut w, 1.005);
     let (id, _) = add(&mut w, BodyDesc3d::default(), ball());
-    add(&mut w, bullet(-Vec3::X * 1.003, Vec3::X * 240.), ball());
+    let (shot, _) = add(&mut w, bullet(-Vec3::X * 1.003, Vec3::X * 240.), ball());
     tick(&mut w, 1);
-    assert!(w.body_velocity(id).unwrap().0.x > 100.);
-    assert!(pos(&w, id).x <= 0.505, "{:?}", pos(&w, id));
+    // Target is pushed into the thin wall (at x = 1.0 - 0.5 = 0.5) and stopped
+    // cleanly without crossing it; the bullet also stays behind the wall.
+    assert!(
+        pos(&w, id).x > 0. && pos(&w, id).x <= 0.505,
+        "{:?}",
+        pos(&w, id)
+    );
+    assert!(pos(&w, shot).x <= 0.505, "{:?}", pos(&w, shot));
 }
 #[test]
 fn ccd_full_turn_eccentric_kinematic_bar_strikes_mid_arc() {

@@ -265,6 +265,7 @@ struct SweepHit {
     time: f32,
     capped: bool,
     target_motion: (Vec3, Quat),
+    target_carry: Vec3,
     target_lever: Vec3,
     carry: Vec3,
     key: (ShapeId, ShapeId, u32),
@@ -283,7 +284,10 @@ fn width(shape: &Shape3d) -> f32 {
         Shape3d::Box(b) => 2. * min_component(b.half_extents),
         Shape3d::Sphere(s) => 2. * s.radius,
         Shape3d::Capsule(c) => 2. * c.radius,
-        Shape3d::HalfSpace(_) => f32::INFINITY,
+        Shape3d::HalfSpace(_)
+        | Shape3d::TriMesh(_)
+        | Shape3d::HeightField(_)
+        | Shape3d::Voxels(_) => f32::INFINITY,
         Shape3d::TaperedCapsule(c) => 2. * min_f32(c.radius_a, c.radius_b),
         Shape3d::Cylinder(c) => 2. * min_f32(c.radius, c.half_height),
         _ => geom::MIN_SHAPE_THICKNESS_3D,
@@ -317,6 +321,7 @@ type Sample = (f32, Pose, Pose);
 
 // Support is the maximum over all material points. The same upper chord
 // bound applies to that maximum, including at a switch between features.
+#[derive(Clone, Copy)]
 struct Support<'a> {
     shape: &'a Shape3d,
     arm: Vec3,
@@ -357,12 +362,12 @@ fn fraction_plus_slop(
     mut start: Sample,
     rest: impl Iterator<Item = Sample>,
     normal: Vec3,
-    query: Support<'_>,
-    target: Support<'_>,
+    mut r: Vec3,
+    mut rt: Vec3,
+    plane_query: Option<Support<'_>>,
     budget: f32,
-    initial_depth: f32,
 ) -> f32 {
-    let mut depth = max_f32(0., initial_depth);
+    let mut depth = 0.;
     for end in rest {
         let (t, (p, q), (tp, tq)) = start;
         let (next, (ep, eq), (etp, etq)) = end;
@@ -372,51 +377,74 @@ fn fraction_plus_slop(
         let linear = normal.dot(ep - p - (etp - tp));
         let a = turn(q, eq);
         let b = turn(tq, etq);
-        // |n . (w x (w x r))| <= |n x w| |w| |r|. Spin about the
-        // normal leaves support height exactly unchanged, even at zero slop.
-        let curvature = |s: &Support<'_>, spin: Vec3| {
+        // Against an infinite HalfSpace every corner sees the plane, so track
+        // full convex support height. Between finite shapes track the actual
+        // contact witness levers so distant corners (e.g. a 10 m tumbler wall)
+        // cannot falsely clamp local motion.
+        let curvature = |radius: f32, spin: Vec3| {
             let cross = normal.cross(spin).length();
             if cross == 0. {
                 0.
             } else {
-                cross * spin.length() * s.radius()
+                cross * spin.length() * radius
             }
         };
-        let ca = curvature(&query, a);
-        let cb = curvature(&target, b);
-        // A rotating triangle soup has no single convex support feature.
-        if cb > 0. && target.shape.is_concave() {
-            return t;
-        }
-        let error = (ca + cb) * 0.125;
-        let ha = if ca == 0. {
-            0.
-        } else {
-            query.height(q, -normal)
-        };
-        let hb = if cb == 0. {
-            0.
-        } else {
-            target.height(tq, normal)
-        };
-        let intrusion = |u: f32| {
-            let da = if ca == 0. {
+        let (last, next_r, next_rt) = if let Some(query) = plane_query {
+            let ca = curvature(query.radius(), a);
+            let cb = curvature(rt.length(), b);
+            let error = (ca + cb) * 0.125;
+            let ha = if ca == 0. {
                 0.
             } else {
-                query.height(if u == 1. { eq } else { rotate_by(q, a, u) }, -normal) - ha
+                query.height(q, -normal)
             };
-            let db = if cb == 0. {
-                0.
-            } else {
-                target.height(if u == 1. { etq } else { rotate_by(tq, b, u) }, normal) - hb
+            let intrusion = |u: f32| {
+                let da = if ca == 0. {
+                    0.
+                } else {
+                    query.height(if u == 1. { eq } else { rotate_by(q, a, u) }, -normal) - ha
+                };
+                let dt = if cb == 0. {
+                    Vec3::ZERO
+                } else {
+                    rotate_by(Quat::IDENTITY, b, u).rotate(rt) - rt
+                };
+                depth - linear * u + da + normal.dot(dt)
             };
-            depth - linear * u + da + db
+            let last = intrusion(1.);
+            if let Some(u) = first_crossing(&intrusion, budget, (0., depth), (1., last), error, 16)
+            {
+                return t + (next - t) * u;
+            }
+            (last, r, (etq * tq.conjugate()).rotate(rt))
+        } else {
+            let ca = curvature(r.length(), a);
+            let cb = curvature(rt.length(), b);
+            let error = (ca + cb) * 0.125;
+            let intrusion = |u: f32| {
+                let dr = if ca == 0. {
+                    Vec3::ZERO
+                } else {
+                    rotate_by(Quat::IDENTITY, a, u).rotate(r) - r
+                };
+                let dt = if cb == 0. {
+                    Vec3::ZERO
+                } else {
+                    rotate_by(Quat::IDENTITY, b, u).rotate(rt) - rt
+                };
+                depth - (linear * u + normal.dot(dr - dt))
+            };
+            let next_r = (eq * q.conjugate()).rotate(r);
+            let next_rt = (etq * tq.conjugate()).rotate(rt);
+            let last = depth - (linear + normal.dot((next_r - r) - (next_rt - rt)));
+            if let Some(u) = first_crossing(&intrusion, budget, (0., depth), (1., last), error, 16)
+            {
+                return t + (next - t) * u;
+            }
+            (last, next_r, next_rt)
         };
-        let last = intrusion(1.);
-        if let Some(u) = first_crossing(&intrusion, budget, (0., depth), (1., last), error, 16) {
-            return t + (next - t) * u;
-        }
         depth = last;
+        (r, rt) = (next_r, next_rt);
         start = end;
     }
     1.
@@ -438,10 +466,18 @@ fn first_crossing(
         return None;
     }
     if error == 0. {
+        // Never block separating or purely tangential motion (hi.1 <= lo.1),
+        // and clamp cleanly to lo.0 if already at/above budget while deepening.
+        if hi.1 <= lo.1 {
+            return None;
+        }
+        if lo.1 >= budget {
+            return Some(lo.0);
+        }
         return Some(lo.0 + (hi.0 - lo.0) * ((budget - lo.1) / (hi.1 - lo.1)));
     }
     if depth == 0 {
-        return Some(lo.0);
+        return (hi.1 > lo.1 || lo.1 + error > budget).then_some(lo.0);
     }
     let t = (lo.0 + hi.0) * 0.5;
     let mid = (t, at(t));
@@ -465,6 +501,9 @@ impl<P: WorldPos3> SweepScene<'_, P> {
         } else {
             self.solver.path(slot.local_index as usize)
         };
+        let pusher = push
+            .map(|h| self.s.shape(h.key.1).map(|s| s.owner))
+            .transpose()?;
         let ordered = effects.is_some();
         if !bullet && d == Vec3::ZERO && self.moving.kinematics.is_none() {
             return Ok(None);
@@ -513,7 +552,12 @@ impl<P: WorldPos3> SweepScene<'_, P> {
             let mode = self.s.config.simd_mode;
             let mut test = |i, travel: Option<f32>| {
                 let sh = self.s.by_index(i);
-                if sh.owner == b.id || Some(sh.id) == push.map(|h| h.key.1) {
+                let skip_pusher = if slot.flags() & body_flags::IS_BULLET != 0 {
+                    Some(sh.id) == push.map(|h| h.key.1)
+                } else {
+                    Some(sh.owner) == pusher
+                };
+                if sh.owner == b.id || skip_pusher {
                     return;
                 }
                 let Ok(s) = self.s.slot(sh.owner) else { return };
@@ -568,6 +612,17 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                         effects.passed.push((sh.id, id));
                         return;
                     }
+                }
+                if s.body_type() == BodyType::Dynamic
+                    && slot.flags() & body_flags::IS_BULLET == 0
+                    && push.is_some_and(|h| {
+                        self.s
+                            .shape(h.key.1)
+                            .and_then(|p| self.s.slot(p.owner))
+                            .is_ok_and(|ps| ps.body_type() == BodyType::Dynamic)
+                    })
+                {
+                    return;
                 }
                 let target = self.s.state(s);
                 if target.flags != 0 {
@@ -678,36 +733,40 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                 };
                             let ra = support(&da.shape, arm, ta.q, a_hit.1, r);
                             let rb = support(&dc.shape, target_arm, tb.q, b_hit.1, target_lever);
-                            let u = if hit.capped {
+                            let u = if hit.capped && bullet && s.body_type() != BodyType::Dynamic {
                                 hit.fraction
                             } else {
+                                let plane_query = matches!(dc.shape.baked(), Shape3d::HalfSpace(_))
+                                    .then_some(Support {
+                                        shape: &da.shape,
+                                        arm,
+                                        base: ta.q,
+                                    });
                                 let allow = fraction_plus_slop(
                                     (toi, a_hit, b_hit),
                                     ::core::iter::once(sample).chain(grid.clone()),
                                     hit.normal,
-                                    Support {
-                                        shape: &da.shape,
-                                        arm,
-                                        base: ta.q,
-                                    },
-                                    Support {
-                                        shape: &dc.shape,
-                                        arm: target_arm,
-                                        base: tb.q,
-                                    },
+                                    ra,
+                                    rb,
+                                    plane_query,
                                     budget,
-                                    -hit.separation,
                                 );
                                 if allow >= 1. {
                                     return;
                                 }
-                                // Step just inside the skin to retain the discrete pair.
-                                let speed = relative.length()
-                                    + angular.length() * ra.length()
-                                    + target_spin.length() * rb.length();
-                                let extra =
-                                    min_f32((allow - toi) / (t1 - t0), 32. * f32::EPSILON / speed);
-                                min_f32(1., hit.fraction + extra)
+                                if hit.capped {
+                                    hit.fraction
+                                } else {
+                                    // Step just inside the skin to retain the discrete pair.
+                                    let speed = relative.length()
+                                        + angular.length() * ra.length()
+                                        + target_spin.length() * rb.length();
+                                    let extra = min_f32(
+                                        (allow - toi) / (t1 - t0),
+                                        32. * f32::EPSILON / speed,
+                                    );
+                                    min_f32(1., hit.fraction + extra)
+                                }
                             };
                             (u, rb)
                         };
@@ -758,6 +817,7 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                             }
                             // A prescribed target keeps moving. Sweep the remaining
                             // tangent too, so a support cannot pin an otherwise free body.
+                            let mut target_carry = Vec3::ZERO;
                             let carry = if s.body_type() == BodyType::Kinematic && !hit.capped {
                                 let remaining = target.delta_pos - target_motion.0
                                     + (target.delta_rot * target_motion.1.conjugate())
@@ -772,9 +832,31 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                 } else {
                                     free
                                 }
+                            } else if s.body_type() == BodyType::Dynamic
+                                && !hit.capped
+                                && push.is_none()
+                                && hit.normal.dot(motion.0 - target_motion.0).abs() <= budget
+                            {
+                                // Two touching dynamic bodies moving together or sliding
+                                // tangentially (excess <= budget) retain their remaining
+                                // displacement, and BOTH bodies are conservatively re-swept
+                                // against static/kinematic obstacles in stage_sweeps.
+                                // High-speed normal slams (excess > budget) commit at the
+                                // common impact TOI and transfer impulse velocity cleanly.
+                                let n = hit.normal;
+                                let ma = mask(n * b.inv_mass, slot.locked_axes().0);
+                                let mb = mask(n * self.s.sim(s).inv_mass, s.locked_axes().0);
+                                let mass = n.dot(ma + mb);
+                                let free = d - motion.0;
+                                let other = target.delta_pos - target_motion.0;
+                                let excess = max_f32(0., n.dot(other - free));
+                                if mass > 0. {
+                                    target_carry = other - mb * (excess / mass);
+                                    free + ma * (excess / mass)
+                                } else {
+                                    Vec3::ZERO
+                                }
                             } else {
-                                // Dynamic impacts commit both bodies at the common TOI.
-                                // Impulses may transfer velocity, never unchecked travel.
                                 Vec3::ZERO
                             };
                             best = Some(SweepHit {
@@ -784,6 +866,7 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                 carry,
                                 motion,
                                 target_motion,
+                                target_carry,
                                 target_lever,
                                 lever: r,
                                 bounce: restitution,
@@ -1145,6 +1228,38 @@ impl<P: WorldPos3> World3dCore<P> {
             }
             self.broad.ccd.states[i] = v;
             self.broad.ccd.clamped[i] = true;
+            // Conservatively re-sweep a dynamic target's retained motion too,
+            // so two-body skin carry can never push the target through a wall.
+            if !entry.secondary && hit.target_carry != Vec3::ZERO && hit.time < 1. {
+                let target_owner = self.s.shape(hit.key.1)?.owner;
+                let tslot = self.s.slot(target_owner)?;
+                if tslot.body_type() == BodyType::Dynamic && tslot.set_index == SET_AWAKE {
+                    let j = tslot.local_index as usize;
+                    let tb = self.s.sets.awake_set.sims[j];
+                    let tv = self.broad.ccd.states[j];
+                    let target_push = SweepHit {
+                        key: (hit.key.1, hit.key.0, 0),
+                        time: hit.time,
+                        capped: false,
+                        motion: hit.target_motion,
+                        carry: hit.target_carry,
+                        target_motion: hit.motion,
+                        target_carry: Vec3::ZERO,
+                        lever: hit.target_lever,
+                        target_lever: hit.lever,
+                        normal: -hit.normal,
+                        bounce: hit.bounce,
+                    };
+                    if let Some(stop) =
+                        self.search_ordered(&tb, &tv, filter, hooks, Some(&target_push))?
+                    {
+                        self.broad.ccd.hits[j] = Ok(Some(stop));
+                        self.broad.ccd.order.push(stop.order(j, true));
+                    } else {
+                        self.broad.ccd.states[j].delta_pos += hit.target_carry;
+                    }
+                }
+            }
         }
         if self.solver.tracks.kinematic {
             self.limit_carried_pairs(filter, hooks)?;
@@ -1167,25 +1282,59 @@ impl<P: WorldPos3> World3dCore<P> {
     ) -> Res {
         let scratch = &mut self.broad.ccd;
         let moving = &scratch.moving;
+        // Also seed awake dynamic bodies that are already in discrete contact
+        // with a moving kinematic body (e.g. a rotating tumbler wall).
+        for pair in self.s.contacts.live_pairs() {
+            if pair.sensor.is_some() {
+                continue;
+            }
+            let (Ok(sa), Ok(sb)) = (self.s.slot(pair.bodies[0]), self.s.slot(pair.bodies[1]))
+            else {
+                continue;
+            };
+            let is_moving_kin = |slot: BodySlot| {
+                slot.body_type() == BodyType::Kinematic
+                    && slot.set_index == SET_AWAKE
+                    && scratch
+                        .states
+                        .get(slot.local_index as usize)
+                        .is_some_and(|st| {
+                            st.delta_pos != Vec3::ZERO || st.delta_rot != Quat::IDENTITY
+                        })
+            };
+            if is_moving_kin(sa)
+                && sb.body_type() == BodyType::Dynamic
+                && sb.set_index == SET_AWAKE
+                && (sb.local_index as usize) < scratch.carried_bodies.len()
+            {
+                scratch.carried_bodies[sb.local_index as usize] = true;
+            } else if is_moving_kin(sb)
+                && sa.body_type() == BodyType::Dynamic
+                && sa.set_index == SET_AWAKE
+                && (sa.local_index as usize) < scratch.carried_bodies.len()
+            {
+                scratch.carried_bodies[sa.local_index as usize] = true;
+            }
+        }
         if !scratch.carried_bodies.iter().any(|&v| v) {
+            return Ok(());
+        }
+        let Some(region) = moving.kinematics else {
             return Ok(());
         };
         let pairs = &mut scratch.carried;
         pairs.clear();
         let mode = self.s.config.simd_mode;
         let ordered = hooks.is_some() || !self.s.passage.surfaces.is_empty();
-        let carried = |id| {
-            self.s.slot(id).is_ok_and(|slot| {
-                slot.set_index == SET_AWAKE
-                    && scratch.carried_bodies.get(slot.local_index as usize) == Some(&true)
-            })
-        };
         let eligible = |id| {
             self.s.slot(id).is_ok_and(|slot| {
                 slot.body_type() == BodyType::Dynamic && slot.flags() & body_flags::IS_BULLET == 0
             })
         };
         for (leaf, &(i, _)) in moving.leaves.iter().zip(&moving.targets) {
+            if !region.intersects(leaf.bounds) {
+                continue;
+            }
             let a = self.s.by_index(i);
             if !eligible(a.owner) {
                 continue;
@@ -1201,7 +1350,6 @@ impl<P: WorldPos3> World3dCore<P> {
                     if a.id < b.id
                         && a.owner != b.owner
                         && eligible(b.owner)
-                        && (carried(a.owner) || carried(b.owner))
                         && !self.s.ignored.contains(a.owner, b.owner)
                         && self
                             .broad
@@ -1296,6 +1444,8 @@ impl<P: WorldPos3> World3dCore<P> {
                 slot = self.s.slot(target)?;
                 let n = self.s.sets.awake_set.sims.len();
                 self.broad.ccd.states.resize(n, BodyState3d::default());
+                self.broad.ccd.hits.resize(n, Ok(None));
+                self.broad.ccd.carried_bodies.resize(n, false);
                 self.broad.ccd.clamped.resize(n, false);
             }
             let j = slot.local_index as usize;
@@ -1416,11 +1566,10 @@ fn sample_path(path: &[(Vec3, Quat)], index: usize, t: f32, d: Vec3) -> (Vec3, Q
 mod tests {
     use super::*;
     #[test]
-    fn slop_tracks_opposite_corner_and_spends_initial_overlap() {
+    fn slop_tracks_opposite_corner_across_rotation() {
         let box_shape = Shape3d::Box(Box3d::try_new(Vec3::new(1., 0.1, 0.1)).unwrap());
-        let ground = Shape3d::HalfSpace(HalfSpace3d::try_new(Vec3::Y, 0.).unwrap());
         let still = (Vec3::ZERO, Quat::IDENTITY);
-        let crossing = |angle, drop, depth| {
+        let crossing = |angle, drop| {
             fraction_plus_slop(
                 (0., still, still),
                 ::core::iter::once((
@@ -1429,24 +1578,22 @@ mod tests {
                     still,
                 )),
                 Vec3::Y,
-                Support {
+                Vec3::ZERO,
+                Vec3::ZERO,
+                Some(Support {
                     shape: &box_shape,
                     arm: Vec3::ZERO,
                     base: Quat::from_axis_angle(Vec3::Z, -0.6),
-                },
-                Support {
-                    shape: &ground,
-                    arm: Vec3::ZERO,
-                    base: Quat::IDENTITY,
-                },
+                }),
                 0.005,
-                depth,
             )
         };
         // The original low corner rises away. Only the opposite corner
         // crosses the budget as the box rotates through horizontal.
-        let t = crossing(0.7, 0.53, 0.);
+        let t = crossing(0.7, 0.53);
         assert!((0.86..0.95).contains(&t), "{t}");
-        assert!(abs_f32(crossing(0., 0.004, 0.003) - 0.5) < 1e-5);
+        // Tangential/separating linear motion never triggers a false crossing.
+        assert_eq!(crossing(0., -0.01), 1.);
+        assert_eq!(crossing(0., 0.), 1.);
     }
 }
