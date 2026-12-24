@@ -209,10 +209,16 @@ pub fn raycast_shape_3d(
                         }
                         let q = o - a;
                         let u = q.dot(p) / det;
-                        let v = d.dot(q.cross(e)) / det;
-                        let t = f.dot(q.cross(e)) / det;
-                        (u >= 0.0 && v >= 0.0 && u + v <= 1.0 && t >= 0.0 && t <= limit)
-                            .then_some(t)
+                        if !(0.0..=1.0).contains(&u) {
+                            return None;
+                        }
+                        let r = q.cross(e);
+                        let v = d.dot(r) / det;
+                        if !(v >= 0.0 && u + v <= 1.0) {
+                            return None;
+                        }
+                        let t = f.dot(r) / det;
+                        (t >= 0.0 && t <= limit).then_some(t)
                     },
                 )?;
                 triangle_index = Some(hit.leaf_id);

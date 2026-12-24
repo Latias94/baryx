@@ -1,11 +1,204 @@
 //! Numerical regression cases for contact, cooking, bounds and ray queries.
 use baryx_foundation::{
     bvh::Ray3d,
-    math::{Quat, Transform3, Vec3, sin_cos},
+    math::{DVec3, Quat, Transform3, Vec3, sin_cos},
     simd::SimdMode,
 };
 use baryx_geom3d::*;
 use std::sync::Arc;
+
+const MODES: &[SimdMode] = &[
+    SimdMode::Scalar4,
+    SimdMode::Wide4,
+    SimdMode::Auto,
+    #[cfg(target_arch = "x86_64")]
+    SimdMode::Avx2,
+];
+
+// One period of the comparison terrain, including the alternating diagonals.
+fn terrain_strip(x0: u32, z0: u32) -> Shape3d {
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+    for z in z0..=z0 + 2 {
+        for x in x0..=x0 + 16 {
+            let a = vertices.len() as u32;
+            let b = a + 17;
+            let h = (x % 16).abs_diff(8).max(2) as f32 / 16.;
+            vertices.push(Vec3::new(x as f32, h, z as f32));
+            if x < x0 + 16 && z < z0 + 2 {
+                indices.extend(if (x + z) % 2 == 0 {
+                    [[a, b, a + 1], [a + 1, b, b + 1]]
+                } else {
+                    [[a, b, b + 1], [a, b + 1, a + 1]]
+                });
+            }
+        }
+    }
+    Shape3d::TriMesh(Arc::new(TriMesh3d::try_new(vertices, indices).unwrap()))
+}
+
+#[test]
+fn terrain_drop_has_centered_impact_on_flat_vertex_seams() {
+    let mesh = terrain_strip(0, 126);
+    let body = Shape3d::Box(Box3d::try_new(Vec3::new(0.18, 0.65, 0.18)).unwrap());
+    let mut out = Vec::with_capacity(8);
+    for x in (1u32..16).step_by(2) {
+        let h = x.abs_diff(8).max(2) as f32 / 16.;
+        let pose = at(Vec3::new(x as f32, h + 0.65, 127.));
+        collide_surface_3d(
+            &body,
+            pose,
+            &mesh,
+            Transform3::IDENTITY,
+            0.02,
+            SimdMode::Scalar4,
+            &mut out,
+        );
+        assert_eq!(out.len(), 1, "x={x}");
+        let m = out[0];
+        assert!(m.normal.y < -0.99 && m.normal.z == 0., "x={x} {m:?}");
+        if x == 7 || x == 9 {
+            assert_eq!(m.point_count, 4);
+            let start = Vec3::new(x as f32, 3., 127.);
+            let cast = |mode| {
+                cast_shape_3d(
+                    &body,
+                    at(start),
+                    -Vec3::Y * 3.,
+                    &mesh,
+                    Transform3::IDENTITY,
+                    1.,
+                    mode,
+                )
+                .unwrap()
+            };
+            let hit = cast(SimdMode::Scalar4);
+            for &mode in MODES {
+                assert_eq!(cast(mode), hit);
+            }
+            assert_eq!(hit.contact_normal, Vec3::Y);
+            assert_eq!(hit.witness_query.x, start.x, "{hit:?}");
+            assert_eq!(hit.witness_query.z, start.z, "{hit:?}");
+        }
+    }
+}
+
+#[test]
+fn terrain_internal_edges_keep_rotated_octahedra_on_the_incident_side() {
+    let points = [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z].map(|v| v * 0.4);
+    let body = Shape3d::ConvexHull(Arc::new(
+        ConvexHull3d::try_from_points(&points, 0.).unwrap(),
+    ));
+    let mut out = Vec::with_capacity(8);
+    // Poses from the mixed pile where the old SAT correction returned a
+    // back-facing patch or dropped the only valid supporting triangle.
+    for (p, q) in [
+        (
+            Vec3::new(58.55666, 0.30175927, 66.786446),
+            Quat::from_xyzw(0.38407612, -0.007872048, 0.37462053, 0.84385014),
+        ),
+        (
+            Vec3::new(66.68419, 0.48210916, 60.708763),
+            Quat::from_xyzw(-0.39484927, -0.31223094, 0.16910973, 0.8473534),
+        ),
+    ] {
+        let mesh = terrain_strip(56, p.z as u32);
+        let Shape3d::TriMesh(m) = &mesh else {
+            unreachable!()
+        };
+        let reversed = m.indices().iter().map(|&[a, b, c]| [a, c, b]).collect();
+        let back = Shape3d::TriMesh(Arc::new(
+            TriMesh3d::try_new(m.vertices().to_vec(), reversed).unwrap(),
+        ));
+        for surface in [&mesh, &back] {
+            let mut reference = None;
+            for &mode in MODES {
+                collide_surface_3d(
+                    &body,
+                    Transform3 { p, q },
+                    surface,
+                    Transform3::IDENTITY,
+                    0.02,
+                    mode,
+                    &mut out,
+                );
+                assert!(
+                    !out.is_empty() && out.iter().all(|m| m.normal.y < -0.99),
+                    "{p:?} {out:?}"
+                );
+                assert_eq!(&out, reference.get_or_insert_with(|| out.clone()));
+            }
+        }
+    }
+}
+
+#[test]
+fn terrain_tilted_box_keeps_its_support_polygon_across_interior_edges() {
+    let mesh = terrain_strip(56, 57);
+    let body = Shape3d::Box(Box3d::try_new(Vec3::splat(0.4)).unwrap());
+    let pose = Transform3 {
+        p: Vec3::new(67.474365, 0.64074373, 57.82712),
+        q: Quat::from_xyzw(0.028724693, 0.21659407, -0.07989727, 0.97256273),
+    };
+    let m = collide_shapes_3d(
+        &body,
+        pose,
+        &mesh,
+        Transform3::IDENTITY,
+        0.02,
+        SimdMode::Scalar4,
+    );
+    assert!(m.point_count >= 3, "{m:?}");
+    assert!(m.points().iter().any(|p| p.separation < -0.1));
+}
+
+#[test]
+fn terrain_axial_rays_keep_vertex_ties_and_precise_endpoints() {
+    let shape = terrain_strip(0, 0);
+    let tf = Transform3::IDENTITY;
+    let Shape3d::TriMesh(mesh) = &shape else {
+        unreachable!()
+    };
+    for x in [1u32, 7, 9, 15] {
+        let vertex = 17 + x;
+        let expected: Vec<_> = mesh
+            .indices()
+            .iter()
+            .enumerate()
+            .filter_map(|(i, tri)| tri.contains(&vertex).then_some(i as u32))
+            .collect();
+        let v = mesh.vertices()[vertex as usize];
+        for dir in [Vec3::Y, -Vec3::Y] {
+            let origin = v - dir * 2.;
+            let ray = Ray3d {
+                origin,
+                dir,
+                max_t: 2.,
+            };
+            for &mode in MODES {
+                let hit = raycast_shape_3d(&shape, tf, ray, mode).unwrap();
+                assert_eq!(
+                    (hit.t.to_bits(), hit.subshape_id),
+                    (2f32.to_bits(), expected[0])
+                );
+            }
+            // The offset is below one f32 ulp at the origin. Rounding to f32
+            // before triangle testing would admit hits beyond the shorter ray.
+            let t = 2. + 1. / (1u64 << 32) as f64;
+            let o = DVec3::new(v.x as f64, v.y as f64 - dir.y as f64 * t, v.z as f64);
+            let mut ids = Vec::new();
+            visit_surface_ray_3d(&shape, tf, o, dir, t.next_down(), |_, _, id| ids.push(id));
+            assert!(ids.is_empty());
+            visit_surface_ray_3d(&shape, tf, o, dir, t, |time, n, id| {
+                assert_eq!(time.to_bits(), t.to_bits());
+                assert!(n.dot(dir) < 0.);
+                ids.push(id);
+            });
+            ids.sort_unstable();
+            assert_eq!(ids, expected);
+        }
+    }
+}
 
 fn at(p: Vec3) -> Transform3 {
     Transform3 {

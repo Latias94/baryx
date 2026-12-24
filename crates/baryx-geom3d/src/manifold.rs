@@ -696,14 +696,13 @@ fn box_axes(a: Poly<'_>, b: Poly<'_>, mut highest: f32) -> Option<EdgeAxis> {
 }
 // Pack B once per pair. Both great-circle straddles are tested in parallel, then
 // surviving arcs are examined in increasing edge order regardless of SIMD width.
-struct EdgeQuery<'a> {
+struct EdgeQuery<'a, const CAP: usize> {
     a: Poly<'a>,
     b: Poly<'a>,
     threshold: f32,
 }
-const EDGE_CAP: usize = crate::MAX_FAST_HULL_EDGES;
-struct Directions([[f32; EDGE_CAP]; 3]);
-impl Directions {
+struct Directions<const CAP: usize>([[f32; CAP]; 3]);
+impl<const CAP: usize> Directions<CAP> {
     fn set(&mut self, i: usize, d: Vec3) {
         self.0[0][i] = d.x;
         self.0[1][i] = d.y;
@@ -717,16 +716,15 @@ impl Directions {
         s.add(s.add(x, y), z)
     }
 }
-impl SimdDispatch for EdgeQuery<'_> {
+impl<const CAP: usize> SimdDispatch for EdgeQuery<'_, CAP> {
     type Output = Option<EdgeAxis>;
     #[inline(always)]
     fn call<S: Simd>(self, s: S) -> Self::Output {
-        let mut edges = [Edge::default(); EDGE_CAP];
+        let mut edges = [Edge::default(); CAP];
         let mut count = 0;
-        let [mut dirs, mut left, mut right] =
-            core::array::from_fn(|_| Directions([[0.0; EDGE_CAP]; 3]));
+        let [mut dirs, mut left, mut right] = core::array::from_fn(|_| Directions([[0.0; CAP]; 3]));
         for edge in self.b.edges() {
-            if count >= EDGE_CAP {
+            if count >= CAP {
                 break;
             }
             edges[count] = edge;
@@ -1044,9 +1042,26 @@ fn polys(a: Poly<'_>, b: Poly<'_>, limit: f32) -> Manifold3d {
         // Four initial vertices, at most two outputs per input for each of
         // four planes. This bound also covers roundoff at degenerate corners.
         poly_sat::<64>(a, b, limit, box_axes)
+    } else if matches!(b.core, Core::Triangle(..)) {
+        // Three triangle edges fit in one padded SIMD packet. Avoid clearing
+        // a full hull's scratch buffers for every candidate triangle.
+        let edges = |a: Poly<'_>, b, threshold| {
+            dispatch_simd(
+                SimdLevel::resolve(a.mode),
+                EdgeQuery::<8> { a, b, threshold },
+            )
+        };
+        if matches!(a.core, Core::Box(_)) {
+            poly_sat::<64>(a, b, limit, edges)
+        } else {
+            poly_sat::<256>(a, b, limit, edges)
+        }
     } else {
         poly_sat::<256>(a, b, limit, |a, b, threshold| {
-            dispatch_simd(SimdLevel::resolve(a.mode), EdgeQuery { a, b, threshold })
+            dispatch_simd(
+                SimdLevel::resolve(a.mode),
+                EdgeQuery::<{ crate::MAX_FAST_HULL_EDGES }> { a, b, threshold },
+            )
         })
     }
 }
@@ -1439,9 +1454,10 @@ pub(crate) fn triangle_patch(
         tf: tb,
         mode,
     };
+    let poly = Poly::new(a, ta, mode);
     let mut m = if let Some(s) = Sweep::new(a, ta) {
         poly_sweep(tri, s, limit).flip()
-    } else if let Some(poly) = Poly::new(a, ta, mode) {
+    } else if let Some(poly) = poly {
         polys(poly, tri, limit)
     } else {
         collide_convex_gjk_epa(&support, ta, &v, tb, limit)
@@ -1450,10 +1466,15 @@ pub(crate) fn triangle_patch(
         return Manifold3d::default();
     }
     let mut n = tb.q.rotate(normal);
-    // The patch points from the shape to the mesh, opposite the
-    // triangle-to-shape direction used for sidedness.
-    let backside = n.dot(-m.normal) < 0.0;
-    if n.dot(m.normal) < 0.0 {
+    // An edge SAT axis can point across the seam, or even slightly through
+    // the back of the neighboring face. Use the polyhedron's interior point
+    // to choose the supporting side before classifying inactive edges.
+    let side = poly
+        .map(|p| (p.ball().0 - world(tb, v[0])).dot(n))
+        .filter(|&d| d != 0.)
+        .unwrap_or_else(|| n.dot(-m.normal));
+    let backside = side < 0.0;
+    if side > 0.0 {
         n = -n
     }
     if n != m.normal
@@ -1463,13 +1484,24 @@ pub(crate) fn triangle_patch(
     {
         // On an internal seam the face, not the diagonal, supplies the separating
         // direction. Recompute the gap as well as the normal for rounded contacts.
-        let mut fixed = Manifold3d::with_normal(n);
         let extreme = world(ta, support.support(ta.q.inv_rotate(n))) + n * support.radius();
         let plane_point = world(tb, v[0]);
         let projected = extreme - n * (extreme - plane_point).dot(n);
         // A projection across the seam belongs to the neighboring triangle.
         if !face.contains_projection(local(tb, projected)) {
             return Manifold3d::default();
+        }
+        // Reclip on the owning triangle so snapping a seam normal does not
+        // collapse a supporting polygon to one vertex. On a general hull the
+        // most aligned face need not contain the extreme vertex.
+        let mut fixed = Manifold3d::with_normal(n);
+        if let Some(poly) = poly {
+            let axis = FaceAxis {
+                index: usize::from(side <= 0.0),
+                n: -n,
+                gap: 0.,
+            };
+            fixed = clip_faces::<256>(tri, poly, axis, limit).flip();
         }
         fixed.add(ta, tb, extreme, projected, m.points[0].feature_id, limit);
         m = fixed;

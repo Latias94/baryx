@@ -719,6 +719,14 @@ impl<'a> Motion<'a> {
                 };
                 let speed =
                     |anchor| (-m.normal).dot(self.d + self.angular.cross(arm + world(qa, anchor)));
+                // Prefer a short lever arm among equally deep box witnesses.
+                // Breaking ties by feature alone can turn a centered impact on
+                // a shared vertex into a tipping impulse.
+                let centered = face.is_some()
+                    && angle == 0.
+                    && target_angle == 0.
+                    && matches!(self.shape, Shape3d::Box(_));
+                let lever = |anchor| (arm + world(qa, anchor)).length_squared();
                 if let Some(p) = m.points().iter().min_by(|p, q| {
                     let initial = if time == 0. {
                         (p.separation >= 0.)
@@ -731,6 +739,13 @@ impl<'a> Motion<'a> {
                     };
                     initial
                         .then(p.separation.total_cmp(&q.separation))
+                        .then_with(|| {
+                            if centered {
+                                lever(p.local_anchor_a).total_cmp(&lever(q.local_anchor_a))
+                            } else {
+                                Ordering::Equal
+                            }
+                        })
                         .then(p.feature_id.cmp(&q.feature_id))
                 }) {
                     x = world(qa, p.local_anchor_a);

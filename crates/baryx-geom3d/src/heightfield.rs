@@ -2,7 +2,7 @@
 use crate::{
     MIN_SHAPE_THICKNESS_3D, Manifold3d, Shape3d, ShapeRayHit3d, local,
     manifold::triangle_patch,
-    precision::{Vector64, rotate, wide},
+    precision::{Vector64, outward, rotate, wide},
     relative_pair,
     trimesh::{SurfaceTriangle, dihedral, triangle_normal},
     unit_or, valid_tf,
@@ -344,6 +344,30 @@ struct TerrainRay {
     limit: f64,
 }
 impl TerrainRay {
+    // An axial segment is its own AABB. Round only the broadphase bounds
+    // outwards, including the product before adding a possibly distant origin.
+    // The shared-edge predicate still uses the original f64 ray and limit.
+    fn axial_bounds(&self) -> Option<Aabb3> {
+        let d = [self.dir.x, self.dir.y, self.dir.z];
+        let k = self.axis;
+        if d[(k + 1) % 3] != 0. || d[(k + 2) % 3] != 0. {
+            return None;
+        }
+        let mut lo = [self.origin.x, self.origin.y, self.origin.z];
+        let mut hi = lo;
+        let delta = d[k] * self.limit;
+        if d[k] < 0. {
+            lo[k] = (lo[k] + delta.next_down()).next_down();
+        } else {
+            hi[k] = (hi[k] + delta.next_up()).next_up();
+        }
+        let bounds = outward(
+            DVec3::new(lo[0], lo[1], lo[2]),
+            DVec3::new(hi[0], hi[1], hi[2]),
+        );
+        (bounds.min.is_finite() && bounds.max.is_finite()).then_some(bounds)
+    }
+
     fn triangle(&self, vertices: [Vec3; 3]) -> Option<f64> {
         let k = self.axis;
         let i = (k + 1) % 3;
@@ -539,25 +563,39 @@ fn visit_ray(
         axis,
         limit,
     };
-    let traversal = TerrainRay {
+    let mut report = |time, normal, id| {
+        let n = if wide(normal).dot(dir) > 0. {
+            -normal
+        } else {
+            normal
+        };
+        emit(time, unit_or(tf.q.rotate(n), Vec3::Y), id);
+    };
+    let traversal = || TerrainRay {
         dir: dir.scale(1. / scale),
         limit: (limit * scale).next_up(),
         ..local
     };
-    let mut test = |f: SurfaceTriangle| {
-        if let Some(time) = local.triangle(f.vertices) {
-            let n = if wide(f.normal).dot(dir) > 0. {
-                -f.normal
-            } else {
-                f.normal
-            };
-            emit(time, unit_or(tf.q.rotate(n), Vec3::Y), f.id);
-        }
-    };
-    if let Some(h) = grid {
-        traversal.visit(&h.blocks, 0, &mut |id| h.visit_block(id, &mut test));
-    }
     if let Some(m) = mesh {
-        traversal.visit(m.bvh(), 0, &mut |id| test(m.face(id as usize)));
+        let mut test = |id: u32| {
+            let i = id as usize;
+            if let Some(time) = local.triangle(m.triangle(i)) {
+                report(time, m.normals()[i], m.originals[i]);
+            }
+        };
+        if let Some(bounds) = local.axial_bounds() {
+            m.bvh()
+                .query_aabb_with(bounds, CollisionFilter::ALL, SimdMode::Auto, test);
+        } else {
+            traversal().visit(m.bvh(), 0, &mut test);
+        }
+    } else if let Some(h) = grid {
+        traversal().visit(&h.blocks, 0, &mut |id| {
+            h.visit_block(id, |f| {
+                if let Some(time) = local.triangle(f.vertices) {
+                    report(time, f.normal, f.id);
+                }
+            })
+        });
     }
 }
