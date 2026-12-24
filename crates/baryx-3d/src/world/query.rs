@@ -75,7 +75,38 @@ impl Chunks {
         });
     }
 }
-/// Query selection. Body type bits use the discriminants of BodyType.
+/// Selects which shapes a ray, sweep or overlap can hit.
+///
+/// Start with [Self::ALL] and narrow it by layer, body type, handle or [SensorMode].
+/// All conditions must match. For example, a probe can ignore its owner and
+/// see only solid shapes. The filter is `Copy` and stores all exclusions inline.
+///
+/// ```rust
+/// use baryx_3d::{BodyDesc3d, PhysicsError, QueryFilter3d, Ray3d, SensorMode,
+///                Shape3d, ShapeDesc3d, Sphere3d, Vec3, World3d};
+/// # fn main() -> Result<(), PhysicsError> {
+/// let mut world = World3d::new();
+/// let owner = world.create_body(BodyDesc3d::dynamic_at(Vec3::ZERO))?;
+/// let ball = Shape3d::Sphere(Sphere3d::try_new(0.5)?);
+/// world.attach_shape(owner, ShapeDesc3d::new(ball))?;
+/// world.sync_queries()?;
+/// let ray = Ray3d { origin: Vec3::ZERO, dir: Vec3::X, max_t: 5.0 };
+/// assert!(world.cast_ray(ray, QueryFilter3d::ALL)?.unwrap().started_inside);
+///
+/// let filter = QueryFilter3d {
+///     exclude_body: Some(owner),
+///     sensor_mode: SensorMode::Exclude,
+///     ..QueryFilter3d::ALL
+/// };
+/// assert!(world.cast_ray(ray, filter)?.is_none());
+/// # Ok(()) }
+/// ```
+///
+/// # Errors
+///
+/// [Self::exclude_bodies] returns [PhysicsError::CapacityExceeded] for more
+/// than four additional bodies. Queries reject unknown `body_types` bits with
+/// [PhysicsError::InvalidParameter]. Each valid bit is `1 << (body_type as u8)`.
 #[derive(Clone, Copy, Debug)]
 pub struct QueryFilter3d {
     /// Bilateral layer masks.

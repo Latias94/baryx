@@ -24,7 +24,9 @@ cargo add baryx --git https://github.com/Latias94/baryx --rev 60a6101
 | Wheeled chassis | `vehicle` | Adds 3D and suspension |
 | Bone chains | `ragdoll`, optionally `articulation` | 3D pools and reduced-coordinate trees |
 
-Enable `f64-world` for additional double-position worlds. Use `detlog` for diagnostics, `glam` for conversions and `bytemuck` for supported layout interop. Features unify across your dependency graph. Inspect `cargo tree -e features` if another dimension appears unexpectedly.
+Enable `f64-world` for additional double-position worlds. Use `glam` for conversions and `bytemuck` for supported layout interop. Features unify across your dependency graph. Inspect `cargo tree -e features` if another dimension appears unexpectedly.
+
+Set `SolverConfig::enable_determinism_log` to `true` at runtime to record checkpoints. This works with any feature set that includes a world.
 
 ## Build for WebAssembly
 

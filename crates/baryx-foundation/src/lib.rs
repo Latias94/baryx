@@ -25,18 +25,23 @@
 //! assert_eq!(live.get(index), Some(&7));
 //! ```
 //!
+//! To record checkpoints, set `SolverConfig::enable_determinism_log`
+//! to `true` at runtime. Determinism is always on.
+//!
 //! ## Cargo features
 //!
 //! | Feature | Effect |
 //! | --- | --- |
 //! | `std` (default) | Enable native runtime SIMD detection and standard library support. |
-//! | `detlog` | Declare support for determinism logs. Enable recording separately in the world config. |
 //! | `glam` | Provide component conversions at the math boundary. |
 //! | `bytemuck` | Implement `Pod` and `Zeroable` for supported plain data types. |
 //!
 //! [Guide](https://latias94.github.io/baryx/) | [Workspace architecture](https://github.com/Latias94/baryx/blob/main/ARCHITECTURE.md)
 
 #![no_std]
+#![cfg_attr(docsrs, feature(doc_cfg))]
+#![doc(html_logo_url = "https://latias94.github.io/baryx/mark.svg")]
+#![doc(html_favicon_url = "https://latias94.github.io/baryx/mark.svg")]
 #![forbid(unsafe_code)]
 
 extern crate alloc;

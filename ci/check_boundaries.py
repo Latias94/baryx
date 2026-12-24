@@ -132,14 +132,18 @@ def check_crate_dag(errors: list[str]) -> None:
     for manifest in manifests:
         data = root if manifest == root_manifest else parse_toml(manifest)
         pkg_name = data["package"]["name"]
-        deps = {
-            dependency_package(name, dependency, workspace_deps)
-            for table in [data, *data.get("target", {}).values()]
-            for name, dependency in table.get("dependencies", {}).items()
-        }
+        publish_deps: set[str] = set()
+        dev_deps: set[str] = set()
+        for table in [data, *data.get("target", {}).values()]:
+            for kind in ("dependencies", "build-dependencies", "dev-dependencies"):
+                group = dev_deps if kind == "dev-dependencies" else publish_deps
+                for name, dependency in table.get(kind, {}).items():
+                    group.add(dependency_package(name, dependency, workspace_deps))
+
+        # Test dependencies obey the same boundaries but do not order releases.
+        deps = publish_deps | dev_deps
         internal = {d for d in deps if d in {"baryx", "verim"} or d.startswith("baryx-")}
-        external = deps - internal
-        graph[pkg_name] = internal
+        graph[pkg_name] = internal & publish_deps
 
         if pkg_name not in ALLOWED_INTERNAL_DEPS:
             errors.append(f"[DAG] unexpected workspace crate `{pkg_name}` in {rel(manifest)}")
@@ -151,7 +155,7 @@ def check_crate_dag(errors: list[str]) -> None:
                 f"[DAG] `{pkg_name}` has forbidden internal dependencies: {sorted(disallowed_internal)}"
             )
 
-        banned = external & BANNED_EXTERNAL_DEPS
+        banned = deps & BANNED_EXTERNAL_DEPS
         if banned:
             errors.append(f"[DEPS] `{pkg_name}` depends on banned crates: {sorted(banned)}")
 

@@ -161,9 +161,28 @@ impl RollbackSnapshot for World2dSnapshot {
     }
 }
 
-/// Concrete `f32` 2D rigid-body physics world.
+/// Owns the bodies, shapes and contacts of one `f32` simulation.
 ///
-/// Enabling `feature = "f64-world"` never mutates `World2d`; it additively exposes `World2dF64`.
+/// Keep body handles between ticks. Apply edits, advance by a fixed duration
+/// with [Self::step_default] or a host scheduler via [Self::step], then read
+/// [Self::events] before the next tick. Use [Self::sync_queries] to see edits
+/// before stepping. The `f64-world` feature adds a separate `World2dF64`.
+///
+/// ```rust
+/// use baryx_2d::prelude::*;
+/// # fn main() -> Result<(), PhysicsError> {
+/// let mut world = World2d::new();
+/// let body = world.create_body(BodyDesc2d::dynamic_at(Vec2::Y))?;
+/// world.step_default(1.0 / 60.0)?;
+/// assert!(world.body_transform(body).unwrap().p.y < 1.0);
+/// # Ok(()) }
+/// ```
+///
+/// # Errors
+///
+/// Stepping returns [PhysicsError::NonFinite] for a non-finite duration and
+/// [PhysicsError::InvalidParameter] for a finite duration at or below zero.
+/// Reuse the world and warm its scratch buffers for allocation-free steady-state steps.
 #[derive(Clone, Debug)]
 pub struct World2d {
     extensions: Extensions,

@@ -44,7 +44,32 @@ const BAD: PhysicsError = PhysicsError::InvalidHandle;
 fn solver_mode(mode: SimdMode) -> SimdMode {
     mode
 }
-/// Single precision physics world.
+/// A 3D simulation with `f32` positions, velocities and solver arithmetic.
+///
+/// Apply inputs in stable order and call [World3dCore::step] once per fixed tick.
+/// Save a snapshot before a predicted tick to replay it with corrected inputs.
+/// The `f64-world` feature adds `World3dF64` for larger position ranges.
+///
+/// ```rust
+/// use baryx_3d::{PhysicsError, World3d, World3dSnapshot};
+/// # fn main() -> Result<(), PhysicsError> {
+/// let mut world = World3d::new();
+/// let mut saved = World3dSnapshot::default();
+/// let tick = world.step_index();
+/// world.capture_snapshot(&mut saved);
+/// world.step(1.0 / 60.0)?;
+/// assert_eq!(world.step_index(), tick + 1);
+/// world.restore_snapshot(&saved)?;
+/// assert_eq!(world.step_index(), tick);
+/// # Ok(()) }
+/// ```
+///
+/// # Errors
+///
+/// Stepping returns [PhysicsError::NonFinite] for non-finite durations and
+/// [PhysicsError::InvalidParameter] outside `1e-8..=1e3` seconds. Reuse snapshot
+/// slots and warm scratch buffers to keep steps, capture and restore allocation-free
+/// in steady state.
 pub type World3d = World3dCore<Vec3>;
 /// Hybrid precision physics world.
 #[cfg(feature = "f64-world")]

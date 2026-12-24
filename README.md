@@ -156,9 +156,10 @@ baryx = { version = "0.1", default-features = false, features = ["3d"] }
 | `character` | Exposes `baryx::character` for each enabled dimension |
 | `vehicle`, `ragdoll` | Exposes 3D vehicle / ragdoll extensions (each enables `3d`) |
 | `articulation` | Adds Featherstone `ArticulationTree` and `ArticulatedRagdoll3d` |
-| `detlog` | Enables structured determinism checkpoint logging |
 | `glam` | `From`/`Into` conversions at the math boundary (uses `glam/nostd-libm`) |
 | `bytemuck` | `Pod` and `Zeroable` derives for supported plain-data types |
+
+Set `SolverConfig::enable_determinism_log` to `true` at runtime to record checkpoints for the latest step. Determinism is always on.
 
 For WebAssembly, compile for `wasm32-unknown-unknown` and pass `-C target-feature=+simd128` when SIMD128 is available (otherwise `Scalar4` produces bit-identical results).
 

@@ -2,12 +2,14 @@
 """Plan, publish and verify the Baryx workspace on crates.io (Python 3.9+)."""
 
 import argparse
+import hashlib
 import json
 import os
 import re
 import subprocess
 import sys
 import time
+import unittest
 from http.client import HTTPException
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -55,7 +57,39 @@ def release_plan(expected_version):
         del pending[ready]
         for deps in pending.values():
             deps.discard(ready)
-    return version, order
+    return version, order, Path(metadata["target_directory"]) / "package"
+
+
+def release_checksums(args, version, order, package_dir):
+    """Pin every expected digest before polling the index or uploading anything."""
+    archives = {name: f"{name}-{version}.crate" for name in order}
+    if args.checksums:
+        entries = {}
+        for line in args.checksums.read_text(encoding="utf-8").splitlines():
+            match = re.fullmatch(r"([0-9a-fA-F]{64})\s+\*?(.+\.crate)", line)
+            if not match:
+                raise ValueError(f"Malformed checksum in {args.checksums}")
+            filename = Path(match[2]).name
+            if filename in entries:
+                raise ValueError(f"Duplicate checksum for {filename} in {args.checksums}")
+            entries[filename] = match[1].lower()
+        missing = set(archives.values()) - entries.keys()
+        if missing:
+            raise ValueError(f"Missing SHA-256 checksums for {sorted(missing)}")
+        return {name: entries[filename] for name, filename in archives.items()}
+
+    # Rebuild together so unpublished path dependencies resolve and stale archives
+    # from an earlier checkout cannot silently authorize a different release.
+    subprocess.run(
+        ["cargo", "package", "--locked", "--workspace", "--no-verify"],
+        cwd=ROOT, check=True, timeout=args.publish_timeout,
+        env={k: v for k, v in os.environ.items() if k != "CARGO_REGISTRY_TOKEN"},
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    return {
+        name: hashlib.sha256((package_dir / filename).read_bytes()).hexdigest()
+        for name, filename in archives.items()
+    }
 
 
 def release_notes(version):
@@ -82,7 +116,7 @@ def index_url(name):
     return f"https://index.crates.io/{prefix}/{name}"
 
 
-def visible(name, version, timeout):
+def visible(name, version, timeout, expected):
     request = Request(index_url(name), headers={"User-Agent": "baryx-release (github.com/Latias94/baryx)"})
     try:
         with urlopen(request, timeout=timeout) as response:
@@ -91,6 +125,11 @@ def visible(name, version, timeout):
                 if record["name"] == name and record["vers"] == version:
                     if record["yanked"]:
                         raise RuntimeError(f"{name} {version} is yanked")
+                    if record.get("cksum") != expected:
+                        raise RuntimeError(
+                            f"{name} {version} SHA-256 checksum mismatch: "
+                            f"expected {expected}, crates.io returned a different or missing cksum"
+                        )
                     return True
             return False
     except HTTPError as error:
@@ -101,11 +140,12 @@ def visible(name, version, timeout):
         raise
 
 
-def check_index(name, version, deadline, interval, *, wait):
+def check_index(name, version, deadline, interval, *, wait, expected):
     # A transport failure is never evidence that a version is absent.
     while time.monotonic() < deadline:
         try:
-            found = visible(name, version, max(0.1, min(15, deadline - time.monotonic())))
+            timeout = max(0.1, min(15, deadline - time.monotonic()))
+            found = visible(name, version, timeout, expected)
             if found or not wait:
                 return found
         except (URLError, OSError, HTTPException):
@@ -114,7 +154,7 @@ def check_index(name, version, deadline, interval, *, wait):
     raise TimeoutError(f"Timed out checking {name} {version} on crates.io")
 
 
-def publish(args, version, order):
+def publish(args, version, order, checksums):
     journal = {
         "sha": os.environ.get("GITHUB_SHA"), "version": version, "dry_run": args.dry_run,
         "crates": {name: "pending" for name in order},
@@ -155,7 +195,7 @@ def publish(args, version, order):
         try:
             return check_index(
                 name, version, time.monotonic() + args.index_timeout,
-                args.poll_interval, wait=wait,
+                args.poll_interval, wait=wait, expected=checksums[name],
             )
         except (RuntimeError, ValueError, OSError):
             record(name, "visibility-failed" if wait else "check-failed")
@@ -188,6 +228,10 @@ def main():
     mode.add_argument("--verify-published", action="store_true")
     mode.add_argument("--yes", action="store_true", help="Publish missing versions to crates.io")
     parser.add_argument("--expected-version")
+    parser.add_argument(
+        "--checksums", type=Path,
+        help="Use a trusted sha256sum file (SHA256  name-version.crate) instead of packaging",
+    )
     parser.add_argument("--output", type=Path)
     parser.add_argument("--index-timeout", type=int, default=300)
     parser.add_argument("--poll-interval", type=float, default=2)
@@ -196,6 +240,8 @@ def main():
     parser.add_argument("--no-verify", action="store_true")
     parser.add_argument("--journal", type=Path)
     args = parser.parse_args()
+    if args.checksums and not (args.verify_published or args.yes):
+        parser.error("--checksums requires --verify-published or --yes")
     if args.output and not args.extract_notes:
         parser.error("--output requires --extract-notes")
     if (args.dry_run or args.no_verify or args.journal) and not args.yes:
@@ -211,19 +257,40 @@ def main():
             sys.stdout.write(notes)
         return
 
-    version, order = release_plan(args.expected_version)
+    version, order, package_dir = release_plan(args.expected_version)
     if args.plan_only:
         print(json.dumps({"version": version, "crates": order}, indent=2))
-    elif args.verify_published:
+        return
+
+    checksums = release_checksums(args, version, order, package_dir)
+    if args.verify_published:
         deadline = time.monotonic() + args.index_timeout
         for name in order:
-            check_index(name, version, deadline, args.poll_interval, wait=True)
+            check_index(name, version, deadline, args.poll_interval, wait=True, expected=checksums[name])
             print(f"Verified {name} {version}")
     else:
-        publish(args, version, order)
+        publish(args, version, order, checksums)
+
+
+class IndexTests(unittest.TestCase):
+    """Offline regression check. Run with python -m unittest tools.publish."""
+
+    def test_checksum_mismatch_is_fatal(self):
+        from io import BytesIO
+        from unittest.mock import patch
+
+        record = {"name": "verim", "vers": "0.1.0", "yanked": False, "cksum": "0" * 64}
+        for wait in (False, True):
+            response = BytesIO(json.dumps(record).encode())
+            with patch(__name__ + ".urlopen", return_value=response) as request:
+                with self.assertRaisesRegex(RuntimeError, "SHA-256 checksum mismatch"):
+                    check_index("verim", "0.1.0", time.monotonic() + 1, 0, wait=wait, expected="1" * 64)
+                request.assert_called_once()
 
 
 if __name__ == "__main__":
+    # Redirected release notes must retain Unicode on Windows, too.
+    sys.stdout.reconfigure(encoding="utf-8")
     try:
         main()
     except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as error:

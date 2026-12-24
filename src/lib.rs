@@ -33,6 +33,9 @@
 //! # fn main() {}
 //! ```
 //!
+//! To record checkpoints, set [core::solver_sets::SolverConfig::enable_determinism_log]
+//! to `true` at runtime. Determinism is always on.
+//!
 //! ## Cargo features
 //!
 //! | Feature | Effect |
@@ -45,13 +48,15 @@
 //! | `character` | Expose virtual characters for each enabled dimension. |
 //! | `vehicle` | Include the 3D engine and wheeled vehicle controller. |
 //! | `ragdoll` | Include the 3D engine and ragdoll pool. |
-//! | `detlog` | Forward the determinism logging feature. Configure logging on the world. |
 //! | `glam` | Provide component conversions at the math boundary. |
 //! | `bytemuck` | Implement `Pod` and `Zeroable` for supported plain data types. |
 //!
 //! [Guide](https://latias94.github.io/baryx/) | [Workspace architecture](https://github.com/Latias94/baryx/blob/main/ARCHITECTURE.md)
 
 #![no_std]
+#![cfg_attr(docsrs, feature(doc_cfg))]
+#![doc(html_logo_url = "https://latias94.github.io/baryx/mark.svg")]
+#![doc(html_favicon_url = "https://latias94.github.io/baryx/mark.svg")]
 #![forbid(unsafe_code)]
 
 pub use baryx_core as core;

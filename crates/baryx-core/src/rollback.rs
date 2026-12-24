@@ -20,7 +20,34 @@ pub trait RollbackSnapshot: Default {
     fn step_index(&self) -> u64;
 }
 
-/// Pre-allocated fixed-capacity ring buffer for 60 Hz GGPO rollback frames (ADR-0008).
+/// A fixed window of reusable snapshots keyed by simulation tick.
+///
+/// Write each prediction into [Self::next_capture_slot]. When correcting a tick,
+/// [Self::capture_slot_for_step] discards that tick and all later predictions.
+/// Fill the returned slot immediately, including its [RollbackSnapshot::step_index].
+///
+/// ```rust
+/// use baryx_core::rollback::{RollbackRing, RollbackSnapshot};
+///
+/// #[derive(Default)]
+/// struct Frame(u64, i32);
+/// impl RollbackSnapshot for Frame {
+///     fn step_index(&self) -> u64 { self.0 }
+/// }
+///
+/// let mut history = RollbackRing::try_with_capacity(3).unwrap();
+/// *history.next_capture_slot() = Frame(7, 40);
+/// *history.next_capture_slot() = Frame(8, 41);
+/// *history.capture_slot_for_step(7) = Frame(7, 50);
+/// assert_eq!(history.find_step(7).unwrap().1, 50);
+/// assert!(history.find_step(8).is_none());
+/// ```
+///
+/// # Errors
+///
+/// [Self::try_with_capacity] reports [PhysicsError::CapacityExceeded] if the
+/// slots cannot be reserved. Zero requests one slot. The ring never grows after
+/// construction. Warm each snapshot's own buffers to keep capture allocation-free.
 #[derive(Clone, Debug)]
 pub struct RollbackRing<S: RollbackSnapshot> {
     slots: Vec<S>,

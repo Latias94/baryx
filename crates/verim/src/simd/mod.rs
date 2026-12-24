@@ -188,6 +188,30 @@ mod sealed {
 /// [Self::sqrt]), lanes are bit-identical across Scalar4, Sse2, Avx2, Neon and Wasm128.
 /// Arithmetic never fuses multiply and add. NaN payloads outside the valid domain
 /// are unspecified unless an operation explicitly canonicalizes them.
+///
+/// Pass a token to a generic kernel once per batch. [Self::LANES] values occupy
+/// one register. The same kernel runs on the portable [Scalar4Token] and the
+/// native token selected by [dispatch_simd], without allocating a buffer.
+///
+/// ```rust
+/// use verim::simd::{Scalar4Token, Simd, SliceTooShort};
+///
+/// fn square<S: Simd>(s: S, values: &mut [f32]) -> Result<(), SliceTooShort> {
+///     let x = s.try_load_f32s(values)?;
+///     s.try_store_f32s(s.mul(x, x), values)
+/// }
+///
+/// let mut values = [1.0, 2.0, 3.0, 4.0];
+/// square(Scalar4Token, &mut values).unwrap();
+/// assert_eq!(values, [1.0, 4.0, 9.0, 16.0]);
+/// assert_eq!(square(Scalar4Token, &mut values[..3]), Err(SliceTooShort));
+/// ```
+///
+/// # Errors
+///
+/// [Self::try_load_f32s] and [Self::try_store_f32s] return [SliceTooShort] if
+/// fewer than [Self::LANES] elements remain. [Self::load_f32s] and
+/// [Self::store_f32s] panic on a short slice.
 pub trait Simd: sealed::Sealed + Copy + Clone + Send + Sync + Debug + 'static {
     /// Lane count (`4` or `8`).
     const LANES: usize;
