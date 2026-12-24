@@ -12,6 +12,7 @@
 //! - `stateful_fuzz`: SplitMix64 interleaved sequence fuzzing, Jolt-style Contact/Sensor pairing,
 //!   teardown zero-leak checks, rollback replay, and cross-SIMD bit-exactness.
 //! - `hostile_input`: Box2D-style NaN/Inf/out-of-range/stale-handle atomic rejection gauntlet.
+//! - `physics_invariants` covers per-tick progress, penetration, rolling, settling and seeded CCD scenarios.
 //! - `physics_laws`: analytical kinematics, restitution energy bounds, momentum, friction, and
 //!   optional `f64-world` large-coordinate precision parity.
 
@@ -25,6 +26,7 @@ mod contact_mechanics;
 mod hostile_input;
 mod joint_stability;
 mod lifecycle_matrix;
+mod physics_invariants;
 mod physics_laws;
 mod stateful_fuzz;
 

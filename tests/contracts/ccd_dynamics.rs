@@ -444,14 +444,14 @@ fn high_speed_bullets_never_tunnel_thin_walls_or_floors_under_gravity_2d_and_3d(
             ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.1).unwrap())),
         )
         .unwrap();
-        for _ in 0..5 {
+        for tick in 0..5 {
             w3.step(DT).unwrap();
+            let p = w3.body_transform(id3).unwrap().p;
+            assert!(
+                p.is_finite() && p.x <= -0.1025,
+                "3D bullet at {speed} m/s exceeded the 2.5 mm wall budget on tick {tick}: {p:?}"
+            );
         }
-        let p3 = w3.body_transform(id3).unwrap().p;
-        assert!(
-            p3.is_finite() && p3.x < 0.0,
-            "3D bullet at {speed} m/s tunneled thin wall: {p3:?}"
-        );
 
         // 2D thin vertical wall under gravity.
         let mut w2 = World2d::new();
@@ -472,13 +472,13 @@ fn high_speed_bullets_never_tunnel_thin_walls_or_floors_under_gravity_2d_and_3d(
             ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.1).unwrap())),
         )
         .unwrap();
-        for _ in 0..5 {
+        for tick in 0..5 {
             w2.step_default(DT).unwrap();
+            let p = w2.body_transform(id2).unwrap().p;
+            assert!(
+                p.is_finite() && p.x <= -0.1025,
+                "2D bullet at {speed} m/s exceeded the 2.5 mm wall budget on tick {tick}: {p:?}"
+            );
         }
-        let p2 = w2.body_transform(id2).unwrap().p;
-        assert!(
-            p2.is_finite() && p2.x < 0.0,
-            "2D bullet at {speed} m/s tunneled thin wall: {p2:?}"
-        );
     }
 }
