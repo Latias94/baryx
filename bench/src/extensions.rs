@@ -8,6 +8,7 @@ use baryx::d3::*;
 use baryx::foundation::math::{max_f32, max_f64, min_f32, min_f64};
 use std::{process::ExitCode, time::Instant};
 
+mod binary;
 mod controllers;
 mod rigid;
 mod soft;
@@ -146,9 +147,8 @@ fn energy(w: &World3d, id: BodyId, m: geom::MassProperties3d, current: Vec3) -> 
     0.5 * (m.mass * (v - current).length_squared() + local.dot(m.inertia.mul_vec3(local)))
 }
 
-// E10 will add codec size, save/load throughput and restored digest parity.
 type Workload = fn(Scale) -> ExtensionRecord;
-const CASES: [(&str, Workload); 9] = [
+const CASES: [(&str, Workload); 10] = [
     ("E1", controllers::crowd),
     ("E2", controllers::fleet),
     ("E3", controllers::ragdolls),
@@ -158,6 +158,7 @@ const CASES: [(&str, Workload); 9] = [
     ("E7", rigid::buoyancy),
     ("E8", rigid::bridge),
     ("E9", vhacd::cook),
+    ("E10", binary::codec),
 ];
 fn records(scale: Scale, ids: &[String]) -> Vec<ExtensionRecord> {
     CASES
@@ -181,7 +182,7 @@ pub fn run_suite(scale: Scale, json: bool, ids: &[String]) -> ExitCode {
         .iter()
         .any(|s| !CASES.iter().any(|(id, _)| s.eq_ignore_ascii_case(id)))
     {
-        eprintln!("Expected E1 through E9");
+        eprintln!("Expected E1 through E10");
         return ExitCode::from(2);
     }
     let rows = records(scale, ids);
@@ -297,7 +298,7 @@ mod tests {
     #[test]
     fn invalid_extension_does_not_run_a_partial_selection() {
         assert_eq!(
-            run_suite(Scale::Quick, true, &["E1".into(), "E10".into()]),
+            run_suite(Scale::Quick, true, &["E1".into(), "E11".into()]),
             ExitCode::from(2)
         );
     }

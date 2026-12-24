@@ -16,18 +16,29 @@ fn metric(row: &ExtensionRecord, key: &str) -> f64 {
 fn quick_physics_is_stable_repeatable_and_allocation_free_after_warmup() {
     let rows = extensions_smoke_records();
     let repeat = extensions_smoke_records();
-    assert_eq!(rows.len(), 9);
+    assert_eq!(rows.len(), 10);
     assert_eq!(rows.len(), repeat.len());
     for (i, (row, other)) in rows.iter().zip(&repeat).enumerate() {
         assert_eq!(row.id, format!("E{}", i + 1));
         assert!(row.stable && other.stable, "{row:?} / {other:?}");
-        assert_eq!(row.metrics, other.metrics, "{}", row.id);
+        if row.id == "E10" {
+            let deterministic = |r: &ExtensionRecord| {
+                r.metrics
+                    .iter()
+                    .filter(|(k, _)| *k != "encode_mb_s" && *k != "decode_mb_s")
+                    .copied()
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(deterministic(row), deterministic(other), "E10");
+        } else {
+            assert_eq!(row.metrics, other.metrics, "{}", row.id);
+        }
         assert_eq!(row.active_cores, 1);
         assert_eq!(row.ms_times_cores, row.p50_ms);
         assert!(
             row.samples >= 2 && row.p50_ms > 0. && row.p99_ms >= row.p50_ms && row.mean_ms > 0.
         );
-        if row.id == "E9" {
+        if matches!(row.id, "E9" | "E10") {
             assert!(row.peak_calls > 0 && row.allocations + row.reallocations >= row.peak_calls);
         } else {
             assert_eq!(
@@ -67,4 +78,8 @@ fn quick_physics_is_stable_repeatable_and_allocation_free_after_warmup() {
     assert_eq!(get(8, "first_tick"), get(8, "replay_tick"));
     assert!(get(9, "min_unsplit_concavity") > 0. && get(9, "arch_reduction") >= 0.9);
     assert!((2.0..=24.).contains(&get(9, "max_hulls")));
+    assert!(get(10, "encoded_bytes") > 1024.);
+    assert!(get(10, "encode_mb_s") > 0. && get(10, "decode_mb_s") > 0.);
+    assert_eq!(get(10, "reencode_diff_bytes"), 0.);
+    assert_eq!(get(10, "replay_mismatches"), 0.);
 }
