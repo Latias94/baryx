@@ -1,8 +1,10 @@
-//! Allocation-free deterministic math, wide SIMD, and network quantization.
+//! Deterministic arithmetic for a single value, a SIMD batch or a network packet.
 //!
-//! All arithmetic uses separate multiply and add operations. Finite results are reproducible
-//! under IEEE-754 round-to-nearest-even with gradual underflow. When embedding in a native host,
-//! see [`fp_guard::DeterministicFpGuard`] for the per-thread floating-point control contract.
+//! Use this leaf of the Baryx dependency graph directly in a game, replay validator or
+//! embedded build. The physics layers share these kernels through `baryx-foundation`.
+//! At native thread entry, scope [fp_guard::DeterministicFpGuard] around deterministic work.
+//!
+//! [Guide](https://latias94.github.io/baryx/) | [Workspace architecture](https://github.com/Latias94/baryx/blob/main/ARCHITECTURE.md)
 
 #![no_std]
 #![warn(missing_docs)]

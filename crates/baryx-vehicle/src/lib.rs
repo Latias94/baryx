@@ -1,4 +1,11 @@
-//! Composable deterministic 3D wheeled vehicle physics (ADR-0012).
+//! Wheeled vehicles with suspension, steering and combined tire grip.
+//!
+//! Add this extension to a `baryx-3d` host for deterministic wheel loads and drivetrain
+//! telemetry. Choose a ray, sphere or cylinder probe in [WheelProbeMode]. The host owns
+//! the chassis, terrain and world clock. For a large scene, keep the chassis near the
+//! local origin or enable `f64-world` for double-precision wheel positions.
+//!
+//! ## Fixed tick
 //!
 //! Vehicles use +Z forward, +Y up and +X to the right in chassis-local space.
 //! Wheels are virtual and should have no corresponding collision shapes. Place
@@ -32,6 +39,15 @@
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! ## Cargo features
+//!
+//! | Feature | Effect |
+//! | --- | --- |
+//! | `std` (default) | Enable native runtime SIMD detection and standard library support. |
+//! | `f64-world` | Add double-precision position types alongside the f32 API. |
+//!
+//! [Guide](https://latias94.github.io/baryx/) | [Workspace architecture](https://github.com/Latias94/baryx/blob/main/ARCHITECTURE.md)
 
 #![no_std]
 #![forbid(unsafe_code)]

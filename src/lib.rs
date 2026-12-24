@@ -1,7 +1,55 @@
-//! Thin facade crate re-exporting Baryx 2D and 3D physics engines.
+//! Deterministic 2D and 3D rigid bodies, rollback and gameplay controllers.
 //!
-//! For strict 2D-only or 3D-only shipping builds, depend directly on `baryx-2d` or `baryx-3d`,
-//! or enable only the `"2d"` or `"3d"` feature on `baryx`.
+//! Use this facade for one set of imports across dimensions. It always exposes [crate::core],
+//! [foundation] and [math]. Select `d2` or `d3` with Cargo features, or depend directly
+//! on `baryx-2d` or `baryx-3d` to ship a single engine. All libraries are `no_std`.
+//! Physics needs an allocator. The underlying `verim` math crate works without one.
+//!
+//! ## A tick in a rollback game
+//!
+//! 1. Submit stable, ordered input and advance by a fixed duration. Supported SIMD widths
+//!    and worker counts from 1 through 16 preserve the same result bits.
+//! 2. Read `moved_bodies()` and events before stepping again. A solid ray starting within
+//!    a collider or on its boundary reports `started_inside` at `t = 0`.
+//! 3. Reuse snapshot slots and restore before replaying corrected inputs. With warmed
+//!    scratch and sufficient pool capacity, steps, snapshot capture and restore, and ray
+//!    casts allocate nothing in steady state.
+//!
+//! Keep local coordinates small with `shift_origin` or select `f64-world` for large
+//! absolute positions. Both approaches keep local solver arithmetic in f32.
+//!
+//! ## First steps
+//!
+//! ```rust
+//! # #[cfg(feature = "3d")]
+//! # fn main() -> Result<(), baryx::d3::PhysicsError> {
+//! use baryx::d3::prelude::*;
+//! let mut world = World3d::new();
+//! let id = world.create_body(BodyDesc3d::dynamic_at(Vec3::Y))?;
+//! world.step(1.0 / 60.0)?;
+//! assert_eq!(world.moved_bodies()[0].body_id, id);
+//! # Ok(()) }
+//! # #[cfg(not(feature = "3d"))]
+//! # fn main() {}
+//! ```
+//!
+//! ## Cargo features
+//!
+//! | Feature | Effect |
+//! | --- | --- |
+//! | `std` (default) | Enable native runtime SIMD detection and standard library support. |
+//! | `2d` (default) | Include the 2D engine and the 2D controller when `character` is set. |
+//! | `3d` (default) | Include the 3D engine and the 3D controller when `character` is set. |
+//! | `f64-world` | Add double-precision position types alongside the f32 API. |
+//! | `articulation` | Enable reduced-coordinate trees in the selected 3D crates. |
+//! | `character` | Expose virtual characters for each enabled dimension. |
+//! | `vehicle` | Include the 3D engine and wheeled vehicle controller. |
+//! | `ragdoll` | Include the 3D engine and ragdoll pool. |
+//! | `detlog` | Forward the determinism logging feature. Configure logging on the world. |
+//! | `glam` | Provide component conversions at the math boundary. |
+//! | `bytemuck` | Implement `Pod` and `Zeroable` for supported plain data types. |
+//!
+//! [Guide](https://latias94.github.io/baryx/) | [Workspace architecture](https://github.com/Latias94/baryx/blob/main/ARCHITECTURE.md)
 
 #![no_std]
 #![forbid(unsafe_code)]

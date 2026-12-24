@@ -1,4 +1,46 @@
-//! Concrete 2D rigid-body physics engine (`World2d` and additive `World2dF64`, ADR-0002, ADR-0003).
+//! Fixed-tick 2D rigid bodies, contacts and scene queries.
+//!
+//! Depend on this crate for a 2D-only game. It joins `baryx-core` scheduling and rollback
+//! with `baryx-geom2d` collision geometry. Import [prelude] for the world and descriptors.
+//!
+//! ## Host contract
+//!
+//! - Use identical fixed inputs for bit-exact replay across supported SIMD backends and
+//!   worker counts. Reuse scratch and snapshot slots for allocation-free steady-state
+//!   stepping, capture, restore and ray casts after warm-up.
+//! - Synchronize queries after editing topology. A ray starting inside a solid or on its
+//!   boundary returns `t = 0` with `started_inside` set. Read `moved_bodies()` and
+//!   `events()` after each step to update the host incrementally.
+//! - [World2d] always uses f32. `f64-world` adds `World2dF64` for precise positions.
+//!   `World2dF64::shift_origin` takes a new absolute origin. The f32 world subtracts a delta.
+//!
+//! ## First steps
+//!
+//! ```rust
+//! use baryx_2d::prelude::*;
+//! # fn main() -> Result<(), PhysicsError> {
+//! let mut world = World2d::new();
+//! let id = world.create_body(BodyDesc2d::dynamic_at(Vec2::Y))?;
+//! world.attach_shape(id, ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.5)?)))?;
+//! world.step_default(1.0 / 60.0)?;
+//! let center = world.body_transform(id).unwrap().p;
+//! let ray = Ray2d { origin: center, dir: Vec2::X, max_t: 2.0 };
+//! let hit = world.cast_ray(ray, QueryFilter2d::ALL).unwrap();
+//! assert!(hit.started_inside && hit.t == 0.0);
+//! # Ok(()) }
+//! ```
+//!
+//! ## Cargo features
+//!
+//! | Feature | Effect |
+//! | --- | --- |
+//! | `std` (default) | Enable native runtime SIMD detection and standard library support. |
+//! | `f64-world` | Add double-precision position types alongside the f32 API. |
+//! | `detlog` | Declare support for determinism logs. Enable recording separately in the world config. |
+//! | `glam` | Provide component conversions at the math boundary. |
+//! | `bytemuck` | Implement `Pod` and `Zeroable` for supported plain data types. |
+//!
+//! [Guide](https://latias94.github.io/baryx/) | [Workspace architecture](https://github.com/Latias94/baryx/blob/main/ARCHITECTURE.md)
 
 #![no_std]
 #![warn(missing_docs)]

@@ -8,7 +8,7 @@ repository.workspace = true
 homepage.workspace = true
 documentation = "https://docs.rs/baryx"
 description = "Pure-Rust 2D/3D deterministic wide-SIMD physics engine."
-readme = "ARCHITECTURE.md"
+readme = "README.md"
 keywords = ["physics", "gamedev", "simd", "deterministic", "wasm"]
 categories = ["game-engines", "simulation", "wasm", "no-std"]
 
@@ -35,6 +35,8 @@ exclude = [
     "bench",
     "repo-ref",
     "tools/solver-lab",
+    "tools/record-gifs",
+    "website/wasm-demo",
 ]
 
 [workspace.package]
@@ -114,6 +116,38 @@ baryx-ragdoll = { workspace = true, optional = true }
 
 [lints]
 workspace = true
+
+[[example]]
+name = "hello_2d"
+required-features = ["2d"]
+
+[[example]]
+name = "hello_3d"
+required-features = ["3d"]
+
+[[example]]
+name = "character_virtual"
+required-features = ["3d", "character"]
+
+[[example]]
+name = "vehicle_3d"
+required-features = ["3d", "vehicle"]
+
+[[example]]
+name = "ragdoll_active"
+required-features = ["3d", "ragdoll", "articulation"]
+
+[[example]]
+name = "rollback_netcode"
+required-features = ["3d"]
+
+[[example]]
+name = "large_world_f64"
+required-features = ["3d", "f64-world"]
+
+[[example]]
+name = "ecs_custom_scheduler"
+required-features = ["3d"]
 
 [profile.dev.package."*"]
 opt-level = 2

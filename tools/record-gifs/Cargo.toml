@@ -1,0 +1,14 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "record-gifs"
+version = "0.1.0"
+publish = false
+edition = "2024"
+
+[dependencies]
+baryx-2d = { path = "../../crates/baryx-2d" }
+baryx-3d = { path = "../../crates/baryx-3d", features = ["f64-world"] }
+baryx-character = { path = "../../crates/baryx-character", default-features = false, features = ["3d"] }
+baryx-ragdoll = { path = "../../crates/baryx-ragdoll" }

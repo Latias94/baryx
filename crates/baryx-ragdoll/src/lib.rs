@@ -1,4 +1,18 @@
-//! Composable 3D ragdolls built on the public Baryx world APIs (ADR-0013).
+//! Pool, animate and simulate jointed characters in a `baryx-3d` world.
+//!
+//! Use this extension for animation handoffs, passive falls or active pose tracking.
+//! [RagdollAsset3d] stores a parent-first hierarchy. Parking a pooled instance retains
+//! its bodies and handles. Reuse pose buffers for steady-state readback. The world
+//! snapshot captures occupancy, drive mode and cached targets for deterministic replay.
+//!
+//! ## Choosing a drive
+//!
+//! [RagdollMode::ActiveDrive] tracks joint-relative rotations. Supply host balance forces
+//! for an upright pelvis. The `articulation` feature also exposes `ArticulatedRagdoll3d`
+//! with a floating base and reduced-coordinate links. For `f64-world` skinning, subtract
+//! the render origin before narrowing translations.
+//!
+//! ## Fixed tick
 //!
 //! Preallocate and register a [RagdollPool3d] before taking rollback snapshots. Use
 //! [RagdollPool3d::step] to run the pool's drives, swing limits and contact filter,
@@ -19,6 +33,16 @@
 //! pool.park(&mut world, slot)?;
 //! # Ok(()) }
 //! ```
+//!
+//! ## Cargo features
+//!
+//! | Feature | Effect |
+//! | --- | --- |
+//! | `std` (default) | Enable native runtime SIMD detection and standard library support. |
+//! | `f64-world` | Add double-precision position types alongside the f32 API. |
+//! | `articulation` | Enable reduced-coordinate trees in the selected 3D crates. |
+//!
+//! [Guide](https://latias94.github.io/baryx/) | [Workspace architecture](https://github.com/Latias94/baryx/blob/main/ARCHITECTURE.md)
 
 #![no_std]
 #![forbid(unsafe_code)]

@@ -1,5 +1,34 @@
-//! Stateless 2D collision geometry, ghost-free `ChainSegment2d`, exact narrowphase manifolds,
-//! and analytic ray/point queries (ADR-0003, ADR-0006).
+//! Deterministic 2D collision geometry and queries without a simulation world.
+//!
+//! Choose this crate for offline geometry checks, narrowphase contacts or standalone
+//! shape casts. It sits on `baryx-foundation` and supplies `baryx-2d` with [Shape2d]
+//! and [Manifold2d]. Use one-sided chain segments for connected terrain and constraint planes for sliding.
+//!
+//! ## Ray origins
+//!
+//! [point_in_shape_2d] includes solid boundaries. The engine uses containment to
+//! populate `started_inside` on world hits. The lower-level [ShapeRayHit2d] carries
+//! geometry data, so use the containment test directly when you need this distinction.
+//!
+//! ## First steps
+//!
+//! ```rust
+//! use baryx_foundation::math::{Transform2, Vec2};
+//! use baryx_geom2d::{Circle2d, Shape2d, point_in_shape_2d};
+//! let shape = Shape2d::Circle(Circle2d::try_new(1.0).unwrap());
+//! assert!(point_in_shape_2d(&shape, Transform2::default(), Vec2::X));
+//! assert!(!point_in_shape_2d(&shape, Transform2::default(), Vec2::X * 2.0));
+//! ```
+//!
+//! ## Cargo features
+//!
+//! | Feature | Effect |
+//! | --- | --- |
+//! | `std` (default) | Enable native runtime SIMD detection and standard library support. |
+//! | `glam` | Provide component conversions at the math boundary. |
+//! | `bytemuck` | Implement `Pod` and `Zeroable` for supported plain data types. |
+//!
+//! [Guide](https://latias94.github.io/baryx/) | [Workspace architecture](https://github.com/Latias94/baryx/blob/main/ARCHITECTURE.md)
 
 #![no_std]
 #![forbid(unsafe_code)]

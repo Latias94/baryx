@@ -1,8 +1,40 @@
-//! Deterministic math, wide SIMD backends, `Bvh4`, `PagedCowVec`, generational IDs, and hashing.
+//! Shared storage and query infrastructure for both Baryx dimensions.
 //!
-//! `baryx-foundation` is `#![no_std]` + `alloc`. All simulation arithmetic follows ADR-0001 and
-//! ADR-0002 (no FMA, no OS `libm`, canonical `-0.0 -> +0.0`, and software subnormal flushing at
-//! `1e-20`).
+//! Depend directly on this crate to build an index or snapshot store without a solver.
+//! It layers [bvh], [cow], generational [id] handles and BLAKE3 [hash] utilities over
+//! `verim`. The geometry crates and `baryx-core` share this layer.
+//!
+//! ## Storage and arithmetic
+//!
+//! Clone a [cow::PagedCowVec] to share its directory and pages. A subsequent write
+//! isolates the touched page. Reserve page and directory capacity in a [cow::CowPagePool]
+//! for pooled operations on a hot path. A first write can otherwise allocate.
+//! Simulation math uses separate multiply and add operations and explicit canonicalization
+//! of signed zero and magnitudes below `1e-20` where required.
+//!
+//! ## First steps
+//!
+//! ```rust
+//! use baryx_foundation::cow::PagedCowVec;
+//! let mut live = PagedCowVec::<u32, 64>::new();
+//! let index = live.push(7);
+//! let checkpoint = live.clone();
+//! *live.get_mut(index).unwrap() = 9;
+//! assert_eq!(checkpoint.get(index), Some(&7));
+//! live.restore_from(&checkpoint);
+//! assert_eq!(live.get(index), Some(&7));
+//! ```
+//!
+//! ## Cargo features
+//!
+//! | Feature | Effect |
+//! | --- | --- |
+//! | `std` (default) | Enable native runtime SIMD detection and standard library support. |
+//! | `detlog` | Declare support for determinism logs. Enable recording separately in the world config. |
+//! | `glam` | Provide component conversions at the math boundary. |
+//! | `bytemuck` | Implement `Pod` and `Zeroable` for supported plain data types. |
+//!
+//! [Guide](https://latias94.github.io/baryx/) | [Workspace architecture](https://github.com/Latias94/baryx/blob/main/ARCHITECTURE.md)
 
 #![no_std]
 #![forbid(unsafe_code)]

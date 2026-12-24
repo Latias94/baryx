@@ -1,4 +1,35 @@
-//! Deterministic 3D narrowphase and queries on immutable cooked geometry (ADR-0006).
+//! Deterministic 3D collision geometry and queries without a simulation world.
+//!
+//! Choose this crate for offline geometry checks, narrowphase contacts or standalone
+//! shape casts. It sits on `baryx-foundation` and supplies `baryx-3d` with [Shape3d]
+//! and [Manifold3d]. Cook meshes once and share them across queries. Open triangles have no solid interior.
+//!
+//! ## Ray origins
+//!
+//! [point_in_shape_3d] includes solid boundaries. The engine uses containment to
+//! populate `started_inside` on world hits. The lower-level [ShapeRayHit3d] carries
+//! geometry data, so use the containment test directly when you need this distinction.
+//!
+//! ## First steps
+//!
+//! ```rust
+//! use baryx_foundation::math::{Transform3, Vec3};
+//! use baryx_geom3d::{Sphere3d, Shape3d, point_in_shape_3d};
+//! let shape = Shape3d::Sphere(Sphere3d::try_new(1.0).unwrap());
+//! assert!(point_in_shape_3d(&shape, Transform3::IDENTITY, Vec3::X));
+//! assert!(!point_in_shape_3d(&shape, Transform3::IDENTITY, Vec3::X * 2.0));
+//! ```
+//!
+//! ## Cargo features
+//!
+//! | Feature | Effect |
+//! | --- | --- |
+//! | `std` (default) | Enable native runtime SIMD detection and standard library support. |
+//! | `glam` | Provide component conversions at the math boundary. |
+//! | `bytemuck` | Implement `Pod` and `Zeroable` for supported plain data types. |
+//!
+//! [Guide](https://latias94.github.io/baryx/) | [Workspace architecture](https://github.com/Latias94/baryx/blob/main/ARCHITECTURE.md)
+
 #![no_std]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

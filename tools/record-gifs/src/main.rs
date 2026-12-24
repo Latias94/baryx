@@ -1,0 +1,76 @@
+//! Feed world-space debug primitives to render.py. One header begins each sampled frame.
+#![forbid(unsafe_code)]
+use baryx_2d as d2;
+use baryx_3d::prelude::*;
+use baryx_character::{CharacterSettings3d, CharacterVirtual3d, UpdateSettings};
+use baryx_ragdoll::{RagdollAsset3d, RagdollMode, RagdollPool3d};
+use std::io::{self, Write};
+
+mod scenes;
+
+const DT: f32 = 1.0 / 60.0;
+
+type Result<T = ()> = std::result::Result<T, PhysicsError>;
+
+struct Frame<'a>(&'a mut dyn Write);
+
+impl Frame<'_> {
+    fn begin(&mut self, tick: usize, count: usize, status: &str) {
+        writeln!(self.0, "frame {tick} {count} {status}").unwrap();
+    }
+    fn view(&mut self, w: &World3d, tick: usize, status: &str) {
+        self.begin(tick, w.body_count(), status);
+        w.debug_draw(flags(), self);
+    }
+}
+
+fn flags() -> DebugDrawFlags {
+    DebugDrawFlags {
+        bodies: true,
+        contacts: true,
+        ..Default::default()
+    }
+}
+
+impl DebugDraw3d for Frame<'_> {
+    fn line(&mut self, a: Vec3, b: Vec3, c: u32) {
+        writeln!(
+            self.0,
+            "line {c:x} {} {} {} {} {} {}",
+            a.x, a.y, a.z, b.x, b.y, b.z
+        )
+        .unwrap();
+    }
+    fn point(&mut self, p: Vec3, _: f32, c: u32) {
+        writeln!(self.0, "point {c:x} {} {} {}", p.x, p.y, p.z).unwrap();
+    }
+}
+
+impl d2::DebugDraw2d for Frame<'_> {
+    fn line(&mut self, a: d2::Vec2, b: d2::Vec2, c: u32) {
+        DebugDraw3d::line(self, Vec3::new(a.x, a.y, 0.0), Vec3::new(b.x, b.y, 0.0), c);
+    }
+    fn point(&mut self, p: d2::Vec2, size: f32, c: u32) {
+        DebugDraw3d::point(self, Vec3::new(p.x, p.y, 0.0), size, c);
+    }
+}
+
+fn block(w: &mut World3d, body: BodyDesc3d, half: Vec3) -> Result<BodyId> {
+    let id = w.create_body(body)?;
+    w.attach_shape(id, ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(half)?)))?;
+    Ok(id)
+}
+
+fn main() -> Result {
+    let mut stream = io::BufWriter::new(io::stdout().lock());
+    let frame = &mut Frame(&mut stream);
+    match std::env::args().nth(1).as_deref() {
+        Some("pyramid-3d") => scenes::pyramid(frame),
+        Some("tumbler-2d") => scenes::tumbler(frame),
+        Some("character-stairs") => scenes::stairs(frame),
+        Some("ragdoll-active") => scenes::ragdoll(frame),
+        Some("rollback-replay") => scenes::rollback(frame),
+        Some("large-world-f64") => scenes::precision(frame),
+        _ => Err(PhysicsError::InvalidParameter),
+    }
+}

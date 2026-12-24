@@ -1,8 +1,39 @@
-//! Dimension-agnostic orchestration core for Baryx (ADR-0003, ADR-0004, ADR-0007, ADR-0008).
+//! Dimension-independent scheduling, solver graphs, events and rollback.
 //!
-//! Houses unified handle storage, `SolverSets`, intrusive `IslandGraph`, 32-color `ConstraintGraph`,
-//! Miri-clean `DisjointBodyStates`, pluggable `TaskScheduler`, Two-Tier CoW rollback snapshots,
-//! and modular extension seams.
+//! Use this crate directly to implement a host [scheduler::TaskScheduler] or to manage
+//! [rollback::RollbackRing] slots. Both engines build on this layer and their own geometry
+//! crate. Core depends only on `baryx-foundation` and has no concrete world.
+//!
+//! ## Execution contract
+//!
+//! Dispatch each logical worker exactly once and join before returning. Constraint colors
+//! and input order stay independent of lane width and worker count. Preallocate rollback
+//! slots before play. Use [rollback::DigestMode::ExactInternal] to compare full replay
+//! state, including contact caches, and [rollback::DigestMode::Semantic] for observable motion.
+//!
+//! ## First steps
+//!
+//! ```rust
+//! use baryx_core::scheduler::{InlineScheduler, TaskKind, TaskScheduler};
+//! use std::sync::atomic::{AtomicUsize, Ordering};
+//! let calls = AtomicUsize::new(0);
+//! InlineScheduler.scope_workers(TaskKind::FinalizeBodies, 1, &|worker| {
+//!     assert_eq!(worker, 0);
+//!     calls.fetch_add(1, Ordering::Relaxed);
+//! });
+//! assert_eq!(calls.load(Ordering::Relaxed), 1);
+//! ```
+//!
+//! ## Cargo features
+//!
+//! | Feature | Effect |
+//! | --- | --- |
+//! | `std` (default) | Enable native runtime SIMD detection and standard library support. |
+//! | `detlog` | Declare support for determinism logs. Enable recording separately in the world config. |
+//! | `glam` | Provide component conversions at the math boundary. |
+//! | `bytemuck` | Implement `Pod` and `Zeroable` for supported plain data types. |
+//!
+//! [Guide](https://latias94.github.io/baryx/) | [Workspace architecture](https://github.com/Latias94/baryx/blob/main/ARCHITECTURE.md)
 
 #![no_std]
 #![warn(missing_docs)]

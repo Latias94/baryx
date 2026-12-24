@@ -1,5 +1,20 @@
-//! Concrete 3D rigid-body physics engine (`World3d` and additive `World3dF64`, ADR-0002, ADR-0003).
-
+//! Fixed-tick 3D rigid bodies, contacts and scene queries.
+//!
+//! Depend on this crate for a 3D-only game. It joins `baryx-core` scheduling and rollback
+//! with `baryx-geom3d` collision geometry. Import [prelude] for the world and descriptors.
+//!
+//! ## Host contract
+//!
+//! - Use identical fixed inputs for bit-exact replay across supported SIMD backends and
+//!   worker counts. Reuse scratch and snapshot slots for allocation-free steady-state
+//!   stepping, capture, restore and ray casts after warm-up.
+//! - Synchronize queries after editing topology. A ray starting inside a solid or on its
+//!   boundary returns `t = 0` with `started_inside` set. Read `moved_bodies()` and
+//!   `events()` after each step to update the host incrementally.
+//! - [World3d] always uses f32. `f64-world` adds `World3dF64` for precise positions.
+//!   `shift_origin` subtracts a displacement in world precision and preserves velocities.
+//!
+//! ## Fixed tick
 //!
 //! A fixed tick uses the calling thread unless a scheduler is supplied.
 //! Snapshot slots can be reused directly or managed by a [RollbackRing].
@@ -19,6 +34,19 @@
 //! assert_eq!(world.body_transform(ball).unwrap().p, Vec3::Y);
 //! # Ok(()) }
 //! ```
+//!
+//! ## Cargo features
+//!
+//! | Feature | Effect |
+//! | --- | --- |
+//! | `articulation` | Enable reduced-coordinate trees in the selected 3D crates. |
+//! | `std` (default) | Enable native runtime SIMD detection and standard library support. |
+//! | `f64-world` | Add double-precision position types alongside the f32 API. |
+//! | `detlog` | Declare support for determinism logs. Enable recording separately in the world config. |
+//! | `glam` | Provide component conversions at the math boundary. |
+//! | `bytemuck` | Implement `Pod` and `Zeroable` for supported plain data types. |
+//!
+//! [Guide](https://latias94.github.io/baryx/) | [Workspace architecture](https://github.com/Latias94/baryx/blob/main/ARCHITECTURE.md)
 
 #![no_std]
 #![forbid(unsafe_code)]
