@@ -2,7 +2,7 @@
 
 **Bit-exact math for Rust simulations, from scalar reference code to eight SIMD lanes.**
 
-Use `verim` on its own for lockstep games, rollback clients, animation pipelines (`prepose`/`afterpose`), and offline replay checks.
+Use `verim` on its own for lockstep games, rollback clients, animation pipelines, and offline replay checks.
 It is `#![no_std]` with zero mandatory dependencies, no `alloc` (even with `std` enabled), and **MSRV 1.85** (Edition 2024).
 Its deterministic kernels use separate multiply and add operations, with no FMA or
 platform `libm` calls. Optional conversions let rendering code use its own math types.
@@ -30,7 +30,7 @@ assert_eq!(model.transform_point3(Vec3::ZERO), position);
 Use `Vec2`, `Vec3` and `Vec4` for components, `Rot2` and `Quat` for rotations,
 `Transform2` and `Transform3` for rigid poses, and `Aabb2` and `Aabb3` for bounds.
 `Mat4` uses column vectors and right-handed projections with depth in `[0, 1]`.
-Scalar functions and generic SIMD kernels are exported through `verim::math` and at the crate root.
+Scalar functions and generic SIMD kernels (including transcendental math and animation/bit-packing helpers `i32_to_f32`, `sar_i32`, `neg_if`, `is_finite`, and `active_lanes_mask`) are exported through `verim::math`, `verim::simd`, and at the crate root.
 
 ## Run the same math on five backends
 

@@ -1,21 +1,37 @@
 # Changelog
 
-This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
-and [Semantic Versioning](https://semver.org/).
+This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
 ## [0.1.0]
 
+Initial `0.1.0` release of the 11-crate Baryx physics workspace (`baryx`, `baryx-2d`, `baryx-3d`, `baryx-geom2d`, `baryx-geom3d`, `baryx-core`, `baryx-foundation`, `baryx-character`, `baryx-vehicle`, `baryx-ragdoll`, and standalone `verim`). All libraries declare `#![no_std]` (`verim` requires no allocator and zero mandatory dependencies; physics crates use `alloc`) and enforce `#![forbid(unsafe_code)]` everywhere except `verim` (`simd` / `fp_guard`) and `baryx-core` (`disjoint`), verified clean under Miri.
+
+### Highlights
+
+- Bit-exact deterministic 2D and 3D rigid-body simulation across `Scalar4`, `Sse2`, `Avx2` (8-wide), `Neon`, and `Wasm128`, and across 1 to 16 workers, without disabling SIMD during rollback.
+- Standalone `verim` deterministic math, wide-SIMD, and network quantization crate with MSRV 1.85, zero mandatory dependencies, and exhaustive 2³² `f32` cross-backend parity verification.
+- Two-tier copy-on-write snapshots (`capture_snapshot` / `restore_snapshot` / `RollbackRing`) and steady-state zero-allocation stepping, rollback, and ray/sweep queries once pools and scratch buffers are warmed.
+- Large-world coordinate support via both `shift_origin` on `f32` worlds and opt-in `f64-world` (`World2dF64` / `World3dF64`) keeping local solver math in `f32`.
+- Composable gameplay extensions for virtual characters (`baryx-character`), wheeled vehicles (`baryx-vehicle`), and pooled/articulated ragdolls (`baryx-ragdoll`), plus an interactive 8-scene WebAssembly playground and Starlight guide.
+
 ### Added
 
-- `verim` provides standalone, allocation-free deterministic math and SIMD for
-  `no_std` applications, with no mandatory dependencies.
-- `baryx-2d` and `baryx-3d` provide deterministic rigid-body simulation with
-  BVH4 spatial queries, continuous collision detection and a wide-SIMD TGS Soft
-  solver that schedules constraints in 32 colors.
-- Two-tier copy-on-write snapshots support rollback. The `f64-world` feature
-  adds large-world APIs alongside the default `f32` worlds.
-- `baryx-character` adds kinematic character controllers for both dimensions.
-  `baryx-vehicle` adds 3D suspension and tire simulation, and `baryx-ragdoll`
-  adds 3D ragdolls with active pose drives.
+- **Toolchain & MSRV contracts**: `verim` targets Edition 2024 with MSRV 1.85 (`no_std`, zero `alloc`, zero mandatory dependencies); the remaining 10 workspace crates target Edition 2024 with MSRV 1.88 (`no_std` + `alloc`); repository CI and development workflows pin Rust 1.100.0 while enforcing real Rust 1.85 and 1.88 MSRV checks.
+- **Standalone math & SIMD (`verim`)**: Added deterministic `Vec2`/`Vec3`/`Vec4`, `DVec2`/`DVec3`, `Rot2`, `Quat`, `Mat3`/`Mat4`/`SymMat3`, `Transform2`/`Transform3`, and `Aabb2`/`Aabb3` types; cross-backend `Simd` trait across `Scalar4`, `Sse2`, `Avx2`, `Neon`, and `Wasm128` including transcendental kernels (`sin_cos`, `atan2`, `exp`, `exp2`, `ln`, `log2`, `asin`, `acos`, `tan`, `sqrt`), animation/bit-packing helpers (`i32_to_f32`, `sar_i32`, `neg_if`, `is_finite`, `active_lanes_mask`), RAII `DeterministicFpGuard`, smallest-three `u32`/`u64` quaternion quantization (`verim::quant`), and optional `glam` (`nostd-libm`) and `bytemuck` interop.
+- **Core foundation & scheduling (`baryx-foundation`, `baryx-core`)**: Added 64-bit generational handles backed by a deterministic min-heap `IdPool`, 4-wide SAH BVH4 trees, paged copy-on-write arrays (`PagedCowVec`), `TaskScheduler` (`InlineScheduler`, `ScopedThreadScheduler`), 32-color graph coloring with ground-last ordering, `RollbackRing`, BLAKE3 `state_digest` (`DigestMode::Semantic` / `ExactInternal`), and opt-in `detlog` diagnostics.
+- **2D & 3D geometry (`baryx-geom2d`, `baryx-geom3d`)**: Added stateless convex primitives, compound and scaled shapes, heightfields, triangle meshes with cooked ghost-edge metadata (`CookedMeshBlob`), `InternalEdgeRemovingCollector3d`, SAT/GJK/EPA manifold generation, raycasts (`started_inside`), point projection, overlap tests, and linear/nonlinear convex sweeps (`ShapeCastStatus`, `ShapeCastScratch3d`).
+- **2D & 3D rigid-body engines (`baryx-2d`, `baryx-3d`)**: Added independent dimension-isolated `World2d` and `World3d` engines (plus `World2dF64` and `World3dF64` behind `f64-world`) featuring TGS Soft substeps, 8-wide parallel SIMD contact and 2D revolute joint solvers, 3D revolute/prismatic/spherical/distance/fixed/motor/generic-6DOF joints, speculative contacts and continuous collision detection (`is_bullet`), sleeping islands, `CommandBuffer` deterministic multi-producer submission, `QueryView` concurrent read-only queries (`QueryFilter3d::exclude_bodies`, `SensorMode`, collector filters), `shift_origin`, incremental `moved_bodies()`, `DebugDraw2d`/`DebugDraw3d` (`debug_draw_relative_to`), background static terrain chunk streaming, `WorldExtension` / `UserConstraint3d` hooks, and opt-in Featherstone `ArticulationTree`s (`articulation`) with unified `cast_ray_all_targets` / `cast_shape_all_targets` queries.
+- **Gameplay extensions (`baryx-character`, `baryx-vehicle`, `baryx-ragdoll`)**: Added `CharacterVirtual2d`/`CharacterVirtual3d` (stair stepping, slope limits, floor snap, moving supports, one-way 2D platforms, crouch/stand swapping, and standalone state capture/restore), `VehicleController3d` (ray/sphere/cylinder wheel probes, Ackermann steering, open/locked differentials, suspension, and combined tire grip), and `RagdollPool3d` / `ArticulatedRagdoll3d` (preallocated slots, velocity-preserving animation handoffs, active pose drives, and `read_world_poses_relative_to` / `read_local_bone_poses_relative_to` skinning helpers).
+- **Facade, examples, benchmarks & documentation (`baryx`)**: Added the unified `baryx` facade crate with additive Cargo features (`std`, `2d`, `3d`, `f64-world`, `character`, `vehicle`, `ragdoll`, `articulation`, `detlog`, `glam`, `bytemuck`), 11 runnable Rust examples, a 26-scenario 7-engine Benchmark v1 suite and `verim-bench`, a live 8-scene WebAssembly playground ([Playground](https://latias94.github.io/baryx/showcase/playground/)), an Astro Starlight guide ([Guide](https://latias94.github.io/baryx/)), and a single-source host engine integration guide ([Host Integration Best Practices](https://github.com/Latias94/baryx/blob/v0.1.0/docs/host-integration.md)).
+
+### Verification & Bounded Benchmarks
+
+- **Cross-ISA & soundness**: Verified 0-bit parity across Windows x86-64 AVX2, Apple Silicon AArch64 NEON, and WebAssembly SIMD128 (`verim` parity digest `0x97a74f318212cca7`, 8/8 WASM scenes exact replay, and exhaustive 2³² `f32` unary SIMD sweep with `sqrt_f32 = 0 ULP`, `acos`/`exp`/`exp2`/`ln` ≤ 1 ULP, `sin`/`cos`/`asin`/`log2` ≤ 2 ULP, and `atan` ≤ 3 ULP), plus 54/54 Miri unit tests clean on `verim` and `baryx-core`.
+- **7-engine Benchmark v1 (Windows x64, 8C/16T AVX2, idle-CPU release, commit `290d78d`)**: Under shared stability-gated fixtures across Baryx, Rapier 0.36.1, PhysX 5.1.3 TGS, Jolt 5.7.0, Box3D 0.2.0, and Box2D 3.3.0, Baryx passes 8/10 Tier-1 2D workloads (1st overall; `2D-JointGrid-10k` 2.92 ms at 1T vs Box2D 6.18 ms; sole passing 2D engine on `2D-HeavyOnLight-100` and `2D-CCD-Wall`) and 10/16 Tier-1 3D workloads (tied 1st with Box3D; sole passing 3D engine on `3D-HeavyOnLight-100`; `3D-Sleeping-50k` 0.442 ms at 1T; `3D-CCD-Wall` 17.28 ms at 1T); in `verim-bench`, AVX2 8-lane kernels measure 1.10 ns `sin_cos` (13.5× vs `std` libm) and 1.86 ns `atan2` (10.2×). See the [benchmark methodology](https://latias94.github.io/baryx/benchmarks/overview/) for full tables and reproduction steps.
+
+### Known Limitations
+
+- **0.x SemVer maturity**: Public APIs across the `0.1` workspace are ready for real engine integration, while minor ergonomic refinements remain possible before `1.0`.
+- **Planned `0.2` performance targets**: Large 3D joint networks (`3D-JointGrid-10k`, `3D-OneIsland-4k`) do not yet match the 8-wide SIMD joint path shipped in `baryx-2d`, dense mesh drop throughput (`3D-MeshDrop-4k`) and 8-thread scaling / p99 tail latency leave room for optimization, and scalar `verim::Mat4` multiply/inverse kernels are not yet vector-accelerated.

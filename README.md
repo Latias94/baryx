@@ -8,50 +8,53 @@
 
 # Baryx
 
-**Deterministic 2D and 3D rigid-body physics in Rust**
+**Deterministic 2D and 3D rigid-body physics in pure Rust**
 
-Run the same fixed ticks on desktop, mobile and WebAssembly. Replay them bit for bit with wide SIMD enabled.
+Bit-exact fixed-step simulation across x86-64, AArch64, and WebAssembly—with wide SIMD and multithreading kept on during rollback.
 
 [![CI](https://github.com/Latias94/baryx/actions/workflows/ci.yml/badge.svg)](https://github.com/Latias94/baryx/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-MIT%20or%20Apache--2.0-45efb5)](#license)
 [![Rust](https://img.shields.io/badge/Rust-1.88%2B%20(verim%201.85%2B)-ffb454)](Cargo.toml)
-[![no_std](https://img.shields.io/badge/no__std-%2B%20alloc-38bdf8)](#features)
-[![WASM](https://img.shields.io/badge/WASM-simd128-7965d6)](#features)
+[![no_std](https://img.shields.io/badge/no__std-%2B%20alloc-38bdf8)](#cargo-features)
+[![WASM](https://img.shields.io/badge/WASM-simd128-7965d6)](#cargo-features)
 [![Docs](https://img.shields.io/badge/docs-guide-0e7490)](https://latias94.github.io/baryx/)
 
-[**Guide**](https://latias94.github.io/baryx/) · [Host integration](docs/host-integration.md) · [API reference](https://docs.rs/baryx) · [Quickstart](#30-second-quickstart) · [Examples](#examples) · [Benchmarks](#benchmarks)
+[**Live WASM Playground**](https://latias94.github.io/baryx/showcase/playground/) · [**Guide**](https://latias94.github.io/baryx/) · [**Host Integration**](docs/host-integration.md) · [API Reference](https://docs.rs/baryx) · [Benchmarks](#benchmarks) · [Examples](#examples)
 
 </div>
 
-| [3D · Stack impact](examples/hello_3d.rs) | [Netcode · Restore and replay](examples/rollback_netcode.rs) |
+| [3D · Stack impact](examples/hello_3d.rs) ([Play live ↗](https://latias94.github.io/baryx/showcase/playground/?scene=pyramid)) | [Rollback · 0-bit exact replay](examples/rollback_netcode.rs) ([Play live ↗](https://latias94.github.io/baryx/showcase/playground/?scene=rollback)) |
 | :---: | :---: |
 | ![A ball strikes a settling pyramid of boxes. Coral points mark contacts.](docs/assets/gifs/pyramid-3d.gif) | ![An alternate impulse changes the hash. Restoring the snapshot and replaying the original input matches the reference.](docs/assets/gifs/rollback-replay.gif) |
-| **[Character · Stairs and lift](examples/character_virtual.rs)** | **[2D · Rotating tumbler](tools/record-gifs/src/scenes.rs)** |
-| ![A virtual capsule climbs four steps and rides a moving platform.](docs/assets/gifs/character-stairs.gif) | ![A rotating drum mixes boxes, circles and capsules.](docs/assets/gifs/tumbler-2d.gif) |
+| **[Character · Stairs & moving lift](examples/character_virtual.rs)** ([Play live ↗](https://latias94.github.io/baryx/showcase/playground/?scene=character)) | **[Vehicle · 4-wheel suspension](examples/vehicle_3d.rs)** ([Play live ↗](https://latias94.github.io/baryx/showcase/playground/?scene=vehicle)) |
+| ![A virtual capsule climbs four steps and rides a moving platform.](docs/assets/gifs/character-stairs.gif) | ![Four virtual wheels compress over speed bumps with Ackermann steering.](docs/assets/gifs/vehicle-3d.gif) |
 
-These [recordings](tools/record-gifs/) come from the engines' debug draw callbacks. The replay checks all 32 bytes of the BLAKE3 digest at each displayed replay tick. The HUD shows the first four.
+All recordings are generated directly from Baryx's `DebugDraw` callbacks ([tools/record-gifs](tools/record-gifs/)). The rollback HUD checks all 32 bytes of the internal BLAKE3 state digest at every tick.
 
 ## Why Baryx?
 
-- **Keep SIMD on during rollback.** Engines that require disabling SIMD for deterministic play give up throughput. Baryx keeps the same result bits across Scalar4, SSE2, AVX2, NEON and Wasm SIMD128 and across 1–16 workers for identical fixed inputs and configuration.
-- **Pay for the dimension you ship.** The two engines share scheduling, island management and rollback. Each has its own geometry and solver. Use either one with an existing ECS or a simple game loop.
-- **Rewind without copying a whole world.** Two-tier copy-on-write snapshots share unchanged storage. Reuse snapshot slots and warm up pools and scratch buffers to keep stepping, capture, restore and ray casts allocation-free in steady state.
-- **Choose your coordinate frame.** Use `shift_origin` to keep f32 coordinates near the action. Enable `f64-world` for precise absolute positions while retaining f32 local dynamics and the existing f32 API.
-- **Add gameplay systems as needed.** `CharacterVirtual` handles stairs and moving supports. Vehicles probe terrain with virtual wheels. Ragdolls support passive motion, active pose drives and reduced-coordinate articulations.
-- **Use the math independently.** [verim](crates/verim/README.md) provides deterministic vector, quaternion and SIMD kernels and network quantization with zero mandatory dependencies and no allocator.
+- **SIMD stays on during rollback.** Bit-identical simulation across `Scalar4`, `Sse2`, `Avx2` (8-wide), `Neon`, and `Wasm128`, and across 1–16 worker threads for identical fixed inputs and configuration—verified across Windows x86-64, Apple Silicon AArch64, and WebAssembly.
+- **Pay only for the crates you ship.** `baryx-2d` and `baryx-3d` are dimension-isolated (`#![no_std]` + `alloc`), `#![forbid(unsafe_code)]` covers 9 of the 11 libraries (the remaining SIMD and disjoint-slice internals pass Miri with 0 UB), and there is no C++ toolchain or mandatory ECS coupling.
+- **Zero-allocation steady state & fast rewind.** Two-tier copy-on-write snapshots (`capture_snapshot`, `restore_snapshot`, `RollbackRing`) share unchanged pages. Once pools and scratch buffers are warmed, stepping, rollback, and ray/sweep queries perform zero heap allocations.
+- **Open-world coordinates without sacrificing SIMD.** Rebase `f32` worlds with `shift_origin(delta)` or enable `f64-world` (`World2dF64` / `World3dF64`) for double-precision absolute positions with `f32` local solving, background static terrain chunk streaming, and built-in relative-origin readback.
+- **Gameplay controllers out of the box.** Composable `baryx-character` (`CharacterVirtual2d`/`3d`), `baryx-vehicle` (ray/sphere/cylinder wheel probes, Ackermann steering, differentials), and `baryx-ragdoll` (preallocated pools, active pose drives, and Featherstone `ArticulatedRagdoll3d`).
+- **Standalone deterministic math (`verim`).** [verim](crates/verim/README.md) ships separately with `#![no_std]`, zero allocator, zero mandatory dependencies, MSRV 1.85, wide-SIMD transcendentals, and 4-byte quaternion quantization—ready for lockstep netcode and animation pipelines.
 
 ## 30-second quickstart
 
-From a checkout, run either example with Rust 1.88 or newer (`verim` alone supports Rust 1.85+).
+Requires Rust **1.88+** (`verim` alone supports Rust **1.85+**). From a checkout, run any example immediately:
 
 ```sh
 cargo run --locked --example hello_2d
 cargo run --locked --example hello_3d
 ```
 
-Both build a 21-box pyramid. Watch `moved` drop as the stack sleeps and compare the cumulative contact event count with the current debug geometry.
+To add the facade crate to a project:
 
-To use the facade in a new project, run `cargo add baryx@0.1`. Each snippet is a complete program.
+```toml
+[dependencies]
+baryx = "0.1"
+```
 
 ### 2D · Step a falling circle
 
@@ -69,7 +72,7 @@ fn main() -> Result<(), PhysicsError> {
 }
 ```
 
-### 3D · Rewind a falling sphere
+### 3D · Capture, step, and rewind a sphere
 
 ```rust
 use baryx::d3::prelude::*;
@@ -88,99 +91,108 @@ fn main() -> Result<(), PhysicsError> {
 }
 ```
 
-Read events and `moved_bodies()` after each fixed tick. Call `sync_queries()` after topology edits if you query before stepping. A ray starting inside a solid or on its boundary reports `started_inside` at `t = 0`.
+> Integrating into a game engine, ECS loop, or animation/IK stack? Read the single-source [**Host Engine Integration Best Practices**](docs/host-integration.md) for canonical fixed-tick ordering, `render_origin` precision bridging, `started_inside` / `ShapeCastStatus` semantics, and rollback state hygiene.
 
 ## Benchmarks
 
-Selected passing results from Benchmark v1 on commit `290d78d` (Windows x64, 8C/16T AVX2, sequential idle-CPU release runs across 7 engines: Baryx, Rapier 0.36.1, PhysX 5.1.3 TGS, Jolt 5.7.0, Box3D 0.2.0, Box2D 3.3.0). Times are median step duration unless marked otherwise. Throughput depends on hardware, scene and solver settings.
+Sequential idle-CPU release measurements from **Benchmark v1** on commit `290d78d` (Windows x64, 8C/16T AVX2, Rust 1.100.0) across seven engines sharing one C17 fixture generator and an independent double-precision stability oracle. Any engine that violates its penetration, drift, sleep, or tunnel gate is disqualified (`FAIL`).
 
-| Workload | Budget | Baryx | Field context |
+- **Tier-1 pass rate (2D)**: Baryx **8/10** (1st overall) vs Box2D 3.3.0 **6/10**, Rapier2D 0.36.1 **4/10**.
+- **Tier-1 pass rate (3D)**: Baryx **10/16** (tied 1st with Box3D 0.2.0) vs PhysX 5.1.3 TGS **9/16**, Jolt 5.7.0 **8/16**, Rapier3D 0.36.1 **8/16**.
+
+| Workload | Threads | Baryx | Field context (passing medians) |
 | --- | ---: | ---: | --- |
-| `3D-Pyramid-5k` | 8T | **6.11 ms** | 5k boxes, **1.05 mm** penetration (PhysX 3.30, Jolt 4.07, Rapier3D 4.86, Box3D 2.65) |
-| `3D-ManyIslands-4k` | 1T / 8T | **5.44 / 2.47 ms** | 4k bodies; 1T beats Jolt (6.38 ms) and Box3D (17.19 ms) |
-| `3D-Sleeping-50k` | 1T | **0.442 ms** | 50k sleeping, 200 awake; beats PhysX (0.549 ms) and Jolt (0.868 ms); Rapier3D fails |
-| `3D-HeavyOnLight-100` | 8T | **0.326 ms** | 100:1 mass ratio; **only passing 3D engine** (all 4 competitors fail gate) |
-| `3D-CCD-Wall` | 1T | **17.28 ms** | 10k high-speed bullets, 0 tunnels; beats PhysX (31.27 ms); Box3D & Rapier3D fail |
-| `3D-MeshDrop-4k` | 8T | **15.60 ms** | 4k slender boxes on 32k-tri ridge mesh, 0 escapes (Jolt fails gate) |
-| `3D-Raycast-50k` / `BoxOverlap-50k` | 1T | **576 / 684 ns** | Ray beats Rapier3D, Jolt & Box3D; overlap beats Box3D (918 ns) & Jolt (1626 ns) |
-| `2D-JointGrid-10k` | 1T / 8T | **2.92 / 2.29 ms** | 19,800 revolute joints, 9.76 mm RMS; **#1 at 1T** (Box2D 6.18 ms; Rapier2D fails) |
-| `2D-HeavyOnLight-100` / `2D-CCD-Wall` | 1T | **0.164 / 13.39 ms** | **Only passing 2D engine** on both scenes (Box2D & Rapier2D fail gates) |
-| `2D-Pyramid-500` / `2D-Sleeping-10k` | 1T | **0.328 / 0.066 ms** | Pyramid beats Rapier2D (0.370 ms); Sleeping passes (Rapier2D fails) |
-| `2D-Raycast-10k` / `BoxOverlap-10k` | 1T | **261 / 206 ns** | **#1 raycast** (Rapier2D 341 ns, Box2D 402 ns); 2.3× faster overlap than Box2D |
+| `2D-JointGrid-10k` (19.8k joints) | 1T / 8T | **2.92 / 2.29 ms** | **#1 at 1T** (Box2D 6.18 / 1.48 ms; Rapier2D FAIL) |
+| `2D-HeavyOnLight-100` (100:1) | 1T | **0.164 ms** | **Only passing 2D engine** (Box2D & Rapier2D FAIL) |
+| `2D-CCD-Wall` (10k bullets) | 1T | **13.39 ms** | **Only passing 2D engine** (Box2D & Rapier2D FAIL) |
+| `2D-Pyramid-500` / `Sleeping-10k` | 1T | **0.328 / 0.066 ms** | Pyramid beats Rapier2D (0.370); Box2D 0.128 / 0.039 |
+| `2D-Raycast-10k` / `BoxOverlap-10k` | 1T | **261 / 206 ns** | **#1 raycast** (Rapier2D 341, Box2D 402); 2.3× faster overlap than Box2D |
+| `3D-HeavyOnLight-100` (100:1) | 1T / 8T | **0.505 / 0.326 ms** | **Only passing 3D engine** (all 4 competitors FAIL) |
+| `3D-Sleeping-50k` (50k sleep) | 1T | **0.442 ms** | Beats PhysX (0.549) & Jolt (0.868); Box3D 0.207; Rapier3D FAIL |
+| `3D-CCD-Wall` (10k bullets) | 1T | **17.28 ms** | Beats PhysX (31.27); Jolt 10.71; Box3D & Rapier3D FAIL |
+| `3D-ManyIslands-4k` (4k bodies) | 1T / 8T | **5.44 / 2.47 ms** | 1T beats Jolt (6.38) & Box3D (17.19); 8T Jolt 1.29, PhysX 1.36 |
+| `3D-Pyramid-5k` (5k boxes) | 8T | **6.11 ms** | Tightest stack precision (**1.05 mm**); Box3D 2.65, PhysX 3.30, Jolt 4.07, Rapier3D 4.86 |
+| `3D-MeshDrop-4k` (32k-tri mesh) | 8T | **15.60 ms** | 0 escapes PASS (Jolt FAIL); Box3D 0.84, PhysX 2.50, Rapier3D 3.04 |
+| `3D-Raycast-50k` / `BoxOverlap-50k` | 1T | **576 / 684 ns** | Ray beats Rapier3D (593), Jolt (728), Box3D (819); PhysX 490 / 520 |
 
-In the companion `verim-bench` AVX2 (8-lane) run, `verim` reached **1.10 ns** `sin_cos` (**13.5×** faster than `std` libm, ≤ 1 ULP), **1.86 ns** `atan2` (**10.2×**, ≤ 3 ULP), **1.44 ns** `exp`, and **1.48 ns** `ln`, with backend parity digest `0x97a74f318212cca7` and an exhaustive 2³² `f32` sweep proving 0-bit parity across `Scalar4`, `Sse2`, and `Avx2`. See the [full comparison methodology](website/src/content/docs/benchmarks/overview.mdx) and [math comparison](crates/verim/README.md#performance).
+**`verim-bench` (AVX2 8-lane)**: `sin_cos` **1.10 ns** (13.5× vs `std` libm, ≤ 1 ULP), `atan2` **1.86 ns** (10.2×, ≤ 3 ULP), `exp` **1.44 ns**, and `ln` **1.48 ns**, with cross-backend digest `0x97a74f318212cca7` and an exhaustive 2³² `f32` sweep verifying 0-bit parity across `Scalar4`, `Sse2`, and `Avx2`.
 
-[Stability gates and fixtures](bench/README.md) · [Cross-engine protocol](bench/compare/README.md) · [Architecture](ARCHITECTURE.md)
+**Transparent roadmap (`v0.2` focus)**: `3D-JointGrid-10k` and `3D-OneIsland-4k` (porting the 8-wide SIMD rigid joint path from `baryx-2d` to `baryx-3d`), dense `TriMesh` narrowphase throughput (`3D-MeshDrop-4k` / `3D-RayMesh-128k`), 8-thread scaling & p99 tail latency, and SIMD acceleration for scalar `verim::Mat4`.
 
-## Choose a crate
+[Full benchmark methodology](website/src/content/docs/benchmarks/overview.mdx) · [`verim` math benchmarks](crates/verim/README.md#performance) · [Fixtures & gates](bench/README.md) · [Cross-engine harness](bench/compare/README.md)
 
-The dependency graph runs from standalone math at depth 0 to the facade at depth 5. The engine crates never depend on the other dimension.
+## Workspace architecture
 
-| Depth | Crate | Choose it for | Workspace inputs |
-| ---: | --- | --- | --- |
-| 5 | [baryx](src/lib.rs) | One import path for a game | Core, foundation, selected engines and extensions |
-| 4 | [baryx-character](crates/baryx-character/) | Sweeps, steps, sliding and supports | Selected engines and geometry, core, foundation |
-| 4 | [baryx-vehicle](crates/baryx-vehicle/) | Suspension, steering and tire grip | 3D engine and geometry, core, foundation |
-| 4 | [baryx-ragdoll](crates/baryx-ragdoll/) | Pooled skeletons and pose drives | 3D engine and geometry, core, foundation |
-| 3 | [baryx-2d](crates/baryx-2d/) | `World2d`, contacts and CCD | geom2d, core, foundation |
-| 3 | [baryx-3d](crates/baryx-3d/) | `World3d`, joints and streaming | geom3d, core, foundation |
-| 2 | [baryx-geom2d](crates/baryx-geom2d/) | Planar shapes, manifolds and casts | Foundation |
-| 2 | [baryx-geom3d](crates/baryx-geom3d/) | Convex queries, meshes and heightfields | Foundation |
-| 2 | [baryx-core](crates/baryx-core/) | Scheduling, islands and rollback rings | Foundation |
-| 1 | [baryx-foundation](crates/baryx-foundation/) | BVH4, generational IDs, CoW pages and digests | verim |
-| 0 | [verim](crates/verim/) | Deterministic math and packet formats | None |
+The 11 publishable crates form a strict DAG from zero-dependency math at depth 0 to the unified facade at depth 5. `baryx-2d` never pulls 3D code, and `baryx-3d` never pulls 2D code.
 
-## Features
+| Depth | Crate | Role | MSRV | `unsafe` |
+| ---: | --- | --- | ---: | --- |
+| 5 | [baryx](src/lib.rs) | Unified facade across dimensions and extensions | 1.88 | Forbidden |
+| 4 | [baryx-character](crates/baryx-character/) | 2D/3D `CharacterVirtual` (stairs, slopes, moving supports) | 1.88 | Forbidden |
+| 4 | [baryx-vehicle](crates/baryx-vehicle/) | 3D wheeled suspension, steering, and tire grip | 1.88 | Forbidden |
+| 4 | [baryx-ragdoll](crates/baryx-ragdoll/) | Pooled ragdolls, active pose drives, and articulations | 1.88 | Forbidden |
+| 3 | [baryx-2d](crates/baryx-2d/) | 2D rigid-body world, 8-wide SIMD contacts & joints, CCD | 1.88 | Forbidden |
+| 3 | [baryx-3d](crates/baryx-3d/) | 3D rigid-body world, 6DOF joints, streaming, articulations | 1.88 | Forbidden |
+| 2 | [baryx-geom2d](crates/baryx-geom2d/) | Stateless 2D shapes, manifolds, rays, and sweeps | 1.88 | Forbidden |
+| 2 | [baryx-geom3d](crates/baryx-geom3d/) | Stateless 3D shapes, active-edge TriMesh, heightfields, casts | 1.88 | Forbidden |
+| 2 | [baryx-core](crates/baryx-core/) | Scheduler, islands, 32-color graph, rollback rings | 1.88 | `disjoint` only (Miri) |
+| 1 | [baryx-foundation](crates/baryx-foundation/) | BVH4, min-heap `IdPool`, CoW pages, BLAKE3 digests | 1.88 | Forbidden |
+| 0 | [verim](crates/verim/) | Standalone `no_std`, zero-alloc deterministic math & SIMD | **1.85** | `simd` / `fp_guard` (Miri) |
 
-All 11 libraries declare `#![no_std]`. Physics uses `alloc`. For a 3D-only build with an allocator, select the dimension explicitly.
+## Cargo features
+
+For a lean 3D-only `no_std` + `alloc` build:
 
 ```toml
 [dependencies]
 baryx = { version = "0.1", default-features = false, features = ["3d"] }
 ```
 
-| Facade feature | Effect |
+| Feature | Effect |
 | --- | --- |
-| `std` (default) | Native runtime SIMD detection and scoped thread scheduler |
-| `2d`, `3d` (both default) | Independent engines at `baryx::d2` and `baryx::d3` |
-| `character` | Controller for each selected dimension |
-| `vehicle`, `ragdoll` | Corresponding extension, each enables `3d` |
-| `articulation` | Reduced-coordinate trees in enabled 3D and ragdoll crates |
-| `f64-world` | Additional `World2dF64` or `World3dF64` types in selected engines |
-| `detlog` | Forward the determinism log feature. Turn on recording in the solver configuration. |
-| `glam` | Conversions at the public math boundary |
-| `bytemuck` | Plain-data traits for supported types |
+| `std` *(default)* | Runtime AVX2 detection and `ScopedThreadScheduler` |
+| `2d`, `3d` *(default)* | Independent engines at `baryx::d2` and `baryx::d3` |
+| `f64-world` | Adds `World2dF64` / `World3dF64` alongside existing `f32` worlds |
+| `character` | Exposes `baryx::character` for each enabled dimension |
+| `vehicle`, `ragdoll` | Exposes 3D vehicle / ragdoll extensions (each enables `3d`) |
+| `articulation` | Adds Featherstone `ArticulationTree` and `ArticulatedRagdoll3d` |
+| `detlog` | Enables structured determinism checkpoint logging |
+| `glam` | `From`/`Into` conversions at the math boundary (uses `glam/nostd-libm`) |
+| `bytemuck` | `Pod` and `Zeroable` derives for supported plain-data types |
 
-For WebAssembly, build for `wasm32-unknown-unknown`. Set `-C target-feature=+simd128` in Rust flags when the deployment supports SIMD128. The portable fallback uses Scalar4.
+For WebAssembly, compile for `wasm32-unknown-unknown` and pass `-C target-feature=+simd128` when SIMD128 is available (otherwise `Scalar4` produces bit-identical results).
 
 ## Examples
 
-Run any facade example with `cargo run --locked --all-features --example <name>`. The table lists the minimum features for `--no-default-features`. The last row belongs to the standalone math package.
+Run any example with `cargo run --locked --all-features --example <name>` (or pass only the minimum features listed below). Browse all cards and live recordings in the [Example Gallery](https://latias94.github.io/baryx/showcase/examples/).
 
-| Example | Required features | What to check |
+| Example | Min features | What it demonstrates |
 | --- | --- | --- |
-| [hello_2d](examples/hello_2d.rs) | `2d` | Sleeping boxes, contact events and debug draw counts |
-| [hello_3d](examples/hello_3d.rs) | `3d` | 3D pyramid and incremental motion records |
-| [joints_3d](examples/joints_3d.rs) | `3d` | Suspended revolute bridge, motorized rotor and limited prismatic piston |
-| [scene_queries](examples/scene_queries.rs) | `3d` | Rays, inside-solid fallback projection, convex sweeps and sensor overlaps |
-| [character_virtual](examples/character_virtual.rs) | `3d,character` | Riser clearance, slope gain, moving support and a mesh seam |
-| [vehicle_3d](examples/vehicle_3d.rs) | `3d,vehicle` | Ride height, wheel load, steering and braking on uneven terrain |
-| [ragdoll_active](examples/ragdoll_active.rs) | `3d,ragdoll,articulation` | Passive fall, host-assisted recovery and articulated links |
-| [rollback_netcode](examples/rollback_netcode.rs) | `3d` | Divergent prediction, exact replay and a four-byte orientation |
-| [large_world_f64](examples/large_world_f64.rs) | `3d,f64-world` | Background terrain preparation and 30 mm of travel at 50 km |
-| [ecs_custom_scheduler](examples/ecs_custom_scheduler.rs) | `3d` | Custom worker dispatch, ordered commands, filtered ray and ECS updates |
-| [verim_simd_parity](crates/verim/examples/verim_simd_parity.rs) | None | `cargo run --locked -p verim --example verim_simd_parity` |
+| [hello_2d](examples/hello_2d.rs) | `2d` | Sleeping 2D pyramid, contact events, and debug draw counts |
+| [hello_3d](examples/hello_3d.rs) | `3d` | 3D pyramid and incremental `moved_bodies()` records |
+| [joints_3d](examples/joints_3d.rs) | `3d` | Pre-sagged revolute bridge, motorized rotor, and limited prismatic piston |
+| [scene_queries](examples/scene_queries.rs) | `3d` | Rays, `started_inside` fallback projection, convex sweeps, and sensor overlaps |
+| [character_virtual](examples/character_virtual.rs) | `3d,character` | Stair climbing, slope limits, moving support, and mesh seams |
+| [vehicle_3d](examples/vehicle_3d.rs) | `3d,vehicle` | Ride height, wheel loads, Ackermann steering, and braking on bumps |
+| [ragdoll_active](examples/ragdoll_active.rs) | `3d,ragdoll,articulation` | Passive fall, active pose recovery, and reduced-coordinate links |
+| [rollback_netcode](examples/rollback_netcode.rs) | `3d` | Divergent prediction, exact CoW replay, and 4-byte orientation packing |
+| [large_world_f64](examples/large_world_f64.rs) | `3d,f64-world` | Background terrain chunk prep and sub-centimeter motion at 50 km |
+| [ecs_custom_scheduler](examples/ecs_custom_scheduler.rs) | `3d` | Custom `TaskScheduler`, ordered `CommandBuffer`, and sparse ECS writeback |
+| [verim_simd_parity](crates/verim/examples/verim_simd_parity.rs) | None (`-p verim`) | Cross-backend SIMD bit parity and quaternion quantization |
 
-| [3D · Vehicle suspension](examples/vehicle_3d.rs) | [3D · Revolute bridge](examples/joints_3d.rs) |
+| [Joints · Revolute suspension bridge](examples/joints_3d.rs) ([Play live ↗](https://latias94.github.io/baryx/showcase/playground/?scene=joints)) | [2D · Rotating tumbler](examples/hello_2d.rs) ([Play live ↗](https://latias94.github.io/baryx/showcase/playground/?scene=tumbler)) |
 | :---: | :---: |
-| ![Four virtual wheels compress over speed bumps with Ackermann steering.](docs/assets/gifs/vehicle-3d.gif) | ![A seven-plank revolute suspension bridge flexes under a heavy sphere.](docs/assets/gifs/joints-bridge.gif) |
-| **[Passive fall and host-assisted pose recovery](examples/ragdoll_active.rs)** | **[Same kinematic target at 50 km](examples/large_world_f64.rs)** |
+| ![A seven-plank catenary revolute suspension bridge catches a heavy sphere.](docs/assets/gifs/joints-bridge.gif) | ![A rotating drum mixes boxes, circles and capsules.](docs/assets/gifs/tumbler-2d.gif) |
+| **[Ragdoll · Passive vs active pose recovery](examples/ragdoll_active.rs)** ([Play live ↗](https://latias94.github.io/baryx/showcase/playground/?scene=ragdoll)) | **[Large world · 50 km `f64` vs `f32`](examples/large_world_f64.rs)** |
 | ![One ragdoll stays down while the second recovers using joint motors and a pelvis spring.](docs/assets/gifs/ragdoll-active.gif) | ![Sub-centimeter motion with f64 positions compared with an unshifted f32 world.](docs/assets/gifs/large-world-f64.gif) |
 
-## Documentation and contributing
+## Documentation & contributing
 
-Start with the [guide](https://latias94.github.io/baryx/), [host integration best practices](docs/host-integration.md), or the [API reference](https://docs.rs/baryx).
-For implementation changes, read the [architecture map](ARCHITECTURE.md) and [decision records](docs/adr/README.md), then run the [workspace checks](AGENTS.md#verified-commands). Include the fixed input sequence, enabled features and first differing tick when [reporting a replay mismatch](https://github.com/Latias94/baryx/issues).
+- **User Guide & Live Playground**: [latias94.github.io/baryx](https://latias94.github.io/baryx/)
+- **Host Integration Guide**: [docs/host-integration.md](docs/host-integration.md)
+- **Architecture & ADRs**: [ARCHITECTURE.md](ARCHITECTURE.md) · [docs/adr/README.md](docs/adr/README.md)
+- **Release History**: [CHANGELOG.md](CHANGELOG.md)
+- **Workspace Verification**: Run the gates in [AGENTS.md](AGENTS.md#verified-commands) before opening a PR. When reporting a replay mismatch on [GitHub Issues](https://github.com/Latias94/baryx/issues), include the fixed input sequence, enabled features, and first differing tick.
 
 ## License
 
