@@ -19,3 +19,7 @@ changes refine or supersede them via a new numbered ADR.
 | [ADR-0012](0012-user-constraints-physics-hooks-and-vehicle-seams.md) | UserConstraint Lifecycle, Three-Tier PhysicsHooks, and Modular Vehicle Physics | Accepted |
 | [ADR-0013](0013-ragdolls-solver-owner-coloring-and-articulations.md) | Multi-Body Ragdolls, SolverOwner Coloring, and Featherstone Articulation Channel | Accepted |
 | [ADR-0014](0014-3d-solver-numerics-ground-last-overflow-and-cow-rollback.md) | 3D Solver Numerics, Split Ground-Last Overflow, and Zero-Alloc CoW Rollback | Accepted |
+| [ADR-0015](0015-binary-persistence-and-netcode-reconciliation.md) | Deterministic Binary World Persistence and Netcode Reconciliation | Accepted |
+| [ADR-0016](0016-infinite-planes-tapered-capsules-mutable-compounds-and-buoyancy.md) | Infinite Planes, Tapered Capsules, Mutable Compounds, Buoyancy, and Wide 3D Joints | Accepted |
+| [ADR-0017](0017-deterministic-xpbd-softbody-and-two-way-coupling.md) | Deterministic XPBD SoftBody and Two-Way Rigid Coupling | Accepted |
+| [ADR-0018](0018-deterministic-offline-vhacd-convex-decomposition.md) | Deterministic Pure-Rust Offline VHACD Convex Decomposition | Accepted |

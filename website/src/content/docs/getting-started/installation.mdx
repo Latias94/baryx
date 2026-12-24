@@ -21,8 +21,10 @@ cargo add baryx --git https://github.com/Latias94/baryx --rev 60a6101
 | Infrastructure | `baryx-foundation`, `baryx-core` | Handles, filters, scheduling and rollback |
 | Math | `verim` | Allocation-free math, SIMD and quantization |
 | Kinematic actors | `character` | Controllers for enabled dimensions |
-| Wheeled chassis | `vehicle` | Adds 3D and suspension |
+| Wheeled, motorcycle & tracked chassis | `vehicle` | Adds 3D suspension, motorcycle roll balance, and tracked roadwheels |
 | Bone chains | `ragdoll`, optionally `articulation` | 3D pools and reduced-coordinate trees |
+| Cloth & deformable meshes | `softbody` | Deterministic XPBD cloth and tetrahedral soft bodies with rigid coupling |
+| Offline convex decomposition | `vhacd` | Pure-Rust voxel VHACD cooking into SAT-ready `ConvexHull3d` sets |
 
 Enable `f64-world` for additional double-position worlds. Use `glam` for conversions and `bytemuck` for supported layout interop. Features unify across your dependency graph. Inspect `cargo tree -e features` if another dimension appears unexpectedly.
 

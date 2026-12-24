@@ -9,14 +9,16 @@ Cargo invocation per target directory and leave Cargo's default multi-core build
 python ci/check_boundaries.py
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
-cargo nextest run --locked --workspace
-cargo test --locked --workspace --doc
+cargo nextest run --locked --workspace --all-features
+cargo test --locked --workspace --doc --all-features
 cargo doc --locked --workspace --no-deps --all-features
 cargo check --locked --target wasm32-unknown-unknown -p verim --no-default-features
 cargo check --locked --target wasm32-unknown-unknown -p baryx-2d --no-default-features
 cargo check --locked --target wasm32-unknown-unknown -p baryx-3d --no-default-features
 cargo check --locked --target wasm32-unknown-unknown -p baryx-geom2d --no-default-features
 cargo check --locked --target wasm32-unknown-unknown -p baryx-geom3d --no-default-features
+cargo check --locked --target wasm32-unknown-unknown -p baryx-vhacd --no-default-features
+cargo check --locked --target wasm32-unknown-unknown -p baryx-softbody --no-default-features
 cargo nextest run --locked --manifest-path tools/solver-lab/Cargo.toml --config-file .config/nextest.toml
 cargo nextest run --locked --manifest-path bench/Cargo.toml --config-file .config/nextest.toml
 ```
@@ -28,11 +30,11 @@ When verifying unsafe SIMD or parallel primitives, run
 ## Hard Repository Invariants
 
 - **Crate isolation & dependency purity.** Keep `baryx-2d` free of 3D crates and `baryx-3d` free of
-  2D crates. All 11 workspace libraries declare `#![no_std]`, including `verim`, both engines, and
-  the `baryx-character`, `baryx-vehicle`, and `baryx-ragdoll` extensions. Physics crates may use
-  `alloc`. Keep `verim` allocation-free even with `std` and keep its mandatory dependency count
-  at zero. Keep `nalgebra`, `simba`, `glamx`, and `bevy_ecs` out per `ci/check_boundaries.py`
-  and `deny.toml`.
+  2D crates. All 13 workspace libraries declare `#![no_std]`, including `verim`, both engines,
+  `baryx-vhacd`, and the `baryx-character`, `baryx-vehicle`, `baryx-ragdoll`, and `baryx-softbody`
+  extensions. Physics crates may use `alloc`. Keep `verim` allocation-free even with `std` and keep
+  its mandatory dependency count at zero. Keep `nalgebra`, `simba`, `glamx`, and `bevy_ecs` out per
+  `ci/check_boundaries.py` and `deny.toml`.
 - **Always-on determinism.** Use `verim::math` and `verim::simd::Simd` for simulation math. Avoid
   FMA, `libm` transcendentals, and `HashMap`/`HashSet`. Apply software subnormal flush at `1e-20`
   and canonicalize `-0.0` to `+0.0` where the math contract requires it. Keep `glam` at public
@@ -42,10 +44,10 @@ When verifying unsafe SIMD or parallel primitives, run
   `Wasm128`, and across `1..=16` workers. Keep graph coloring, serial cutoffs, and SAT heuristics
   independent of SIMD width and worker count. Compile `Avx2` only on `x86_64` with baseline SSE2.
 - **Confined, Miri-clean `unsafe`.** Enforce `#![forbid(unsafe_code)]` on `baryx-foundation`, both
-  geometry crates, both engines, all three extensions, and the root facade. Confine library
-  `unsafe` to `verim` (`simd` / `fp_guard`) and `baryx-core` (`disjoint`), with `// SAFETY:` proofs,
-  raw-pointer-only SIMD scatter from `&[UnsafeCell<T>]` (never overlapping `&mut`), and debug
-  disjoint-index assertions. Enforced by `ci/check_boundaries.py`.
+  geometry crates, both engines, `baryx-vhacd`, all four extensions, and the root facade. Confine
+  library `unsafe` to `verim` (`simd` / `fp_guard`) and `baryx-core` (`disjoint`), with `// SAFETY:`
+  proofs, raw-pointer-only SIMD scatter from `&[UnsafeCell<T>]` (never overlapping `&mut`), and
+  debug disjoint-index assertions. Enforced by `ci/check_boundaries.py`.
 - **Additive Cargo features & zero-panic public APIs.** Keep `World2d`/`World3d` always `f32`;
   enabling `f64-world` adds `World2dF64`/`World3dF64` without mutating existing signatures. Return
   typed `Result<_, PhysicsError>` (or route through `Quarantine`) on invalid inputs rather than
@@ -54,16 +56,17 @@ When verifying unsafe SIMD or parallel primitives, run
   `restore_snapshot()`, and `cast_ray()` allocation-free in steady state. Prototype new solver or
   joint math in `tools/solver-lab` against analytical oracles and `Joint Grid` before porting to
   wide SIMD.
-- **Isolated external workspaces & read-only references.** Keep `bench/` and `tools/solver-lab/`
-  out of the root `Cargo.lock`, and keep `repo-ref/` strictly read-only and untracked.
+- **Isolated external workspaces & read-only references.** Keep `bench/`, `tools/solver-lab/`, and
+  `website/wasm-demo/` out of the root `Cargo.lock`, and keep `repo-ref/` strictly read-only and
+  untracked.
 
 ## Architecture Map
 
 | Read for | Source |
 | --- | --- |
-| Enduring subsystem boundaries, 11-crate DAG, and dataflow | [ARCHITECTURE.md](ARCHITECTURE.md) |
-| Accepted architectural contracts (ADR-0001 through ADR-0014) | [docs/adr/README.md](docs/adr/README.md) |
-| Stability-gated throughput, rollback, and determinism gates | [bench/README.md](bench/README.md) |
+| Enduring subsystem boundaries, 13-crate DAG, and dataflow | [ARCHITECTURE.md](ARCHITECTURE.md) |
+| Accepted architectural contracts (ADR-0001 through ADR-0018) | [docs/adr/README.md](docs/adr/README.md) |
+| Stability-gated throughput, extension, rollback, and determinism gates | [bench/README.md](bench/README.md) |
 | Crate purity, `unsafe` confinement, and doc checks | [ci/check_boundaries.py](ci/check_boundaries.py) |
 | Determinism clippy bans and supply-chain dependency policy | [clippy.toml](clippy.toml), [deny.toml](deny.toml) |
 | Layered test profiles and anti-hang timeouts | [.config/nextest.toml](.config/nextest.toml) |

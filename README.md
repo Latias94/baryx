@@ -8,7 +8,7 @@
 
 # Baryx
 
-**Deterministic 2D and 3D rigid-body physics in pure Rust**
+**Deterministic 2D and 3D rigid-body & soft-body physics in pure Rust**
 
 Bit-exact fixed-step simulation across x86-64, AArch64, and WebAssembly—with wide SIMD and multithreading kept on during rollback.
 
@@ -19,7 +19,7 @@ Bit-exact fixed-step simulation across x86-64, AArch64, and WebAssembly—with w
 [![WASM](https://img.shields.io/badge/WASM-simd128-7965d6)](#cargo-features)
 [![Docs](https://img.shields.io/badge/docs-guide-0e7490)](https://frankorz.com/baryx/)
 
-[**Live WASM Playground**](https://frankorz.com/baryx/showcase/playground/) · [**Guide**](https://frankorz.com/baryx/) · [**Host Integration**](https://github.com/Latias94/baryx/blob/main/docs/host-integration.md) · [API Reference](https://docs.rs/baryx) · [Benchmarks](#benchmarks) · [Examples](#examples)
+[**Live WASM Playground (12 Scenes)**](https://frankorz.com/baryx/showcase/playground/) · [**Guide**](https://frankorz.com/baryx/) · [**Host Integration**](https://github.com/Latias94/baryx/blob/main/docs/host-integration.md) · [API Reference](https://docs.rs/baryx) · [Benchmarks](#benchmarks) · [Examples](#examples)
 
 </div>
 
@@ -33,13 +33,13 @@ All recordings are generated directly from Baryx's `DebugDraw` callbacks ([tools
 
 ## Why Baryx?
 
-- **SIMD stays on during rollback.** Bit-identical simulation across `Scalar4`, `Sse2`, `Avx2` (8-wide), `Neon`, and `Wasm128`, and across 1–16 worker threads for identical fixed inputs and configuration—verified across Windows x86-64, Apple Silicon AArch64, and WebAssembly.
-- **Pay only for the crates you ship.** `baryx-2d` and `baryx-3d` are dimension-isolated (`#![no_std]` + `alloc`), `#![forbid(unsafe_code)]` covers 9 of the 11 libraries (the remaining SIMD and disjoint-slice internals pass Miri with 0 UB), and there is no C++ toolchain or mandatory ECS coupling.
-- **Zero-allocation steady state & fast rewind.** Two-tier copy-on-write snapshots (`capture_snapshot`, `restore_snapshot`, `RollbackRing`) share unchanged pages. Once pools and scratch buffers are warmed, stepping, rollback, and ray/sweep queries perform zero heap allocations.
-- **First-class 2D & 3D geometry and terrain.** `baryx-2d` pairs an 8-wide SIMD contact & revolute-joint solver with ghost-vertex `ChainSegment2d` terrain, one-way platforms, and `World2d::shift_origin`; `baryx-3d` adds active-edge `TriMesh3d` (with 1-ring ghost halos), perforated `HeightField3d`, native **`VoxelGrid3d`** (6-face internal culling, 12-edge seam suppression, per-voxel materials, and `4×4×4` BVH4), baked `ScaledShape3d`, Featherstone articulations, and custom `UserConstraint3d` rows.
-- **Open-world coordinates without sacrificing SIMD.** Rebase `f32` worlds with `shift_origin(delta)` or enable `f64-world` (`World2dF64` / `World3dF64`) for double-precision absolute positions with `f32` local solving, background static terrain/voxel chunk streaming, and built-in relative-origin readback.
-- **Gameplay controllers out of the box.** Composable `baryx-character` (`CharacterVirtual2d`/`3d`), `baryx-vehicle` (ray/sphere/cylinder wheel probes, Ackermann steering, differentials), and `baryx-ragdoll` (preallocated pools, active pose drives, and Featherstone `ArticulatedRagdoll3d`).
-- **Standalone deterministic math (`verim`).** [verim](https://github.com/Latias94/baryx/blob/main/crates/verim/README.md) ships separately with `#![no_std]`, zero allocator, zero mandatory dependencies, MSRV 1.85, wide-SIMD transcendentals, and 4-byte quaternion quantization—ready for lockstep netcode and animation pipelines.
+- **SIMD stays on during rollback.** Bit-identical simulation across `Scalar4`, `Sse2`, `Avx2` (8-wide), `Neon`, and `Wasm128`, and across 1–16 worker threads for identical fixed inputs and configuration—verified with 26/26 bit-identical `parity_v1` BLAKE3 digests across Windows x86-64 AVX2 and Apple Silicon AArch64 NEON, plus 12/12 WebAssembly scenes.
+- **Pay only for the crates you ship.** `baryx-2d` and `baryx-3d` are dimension-isolated (`#![no_std]` + `alloc`), `#![forbid(unsafe_code)]` covers 11 of the 13 libraries (the remaining SIMD and disjoint-slice internals pass Miri with 0 UB), and there is no C++ toolchain or mandatory ECS coupling.
+- **Zero-allocation rollback, netcode reconcile & binary persistence.** Two-tier CoW snapshots (`capture_snapshot`, `restore_snapshot`, `recycle_snapshot`, `RollbackRing`) share unchanged pages with 0 steady-state allocations; non-destructive `reconcile_body_state` + `BodyChangeFlags` serve client-prediction correction without resetting contact warm-starts; and canonical `BARYXWLD` v1 `encode_binary` / `decode_binary` (~228 MiB/s encode, ~200 MiB/s decode) closes late-join and persistent replay with 0-bit forked parity.
+- **First-class 2D & 3D geometry, terrain & wide-SIMD solvers.** Both `baryx-2d` and `baryx-3d` run 8-wide SIMD contact and rigid joint solvers, penetration-budget CCD, breakable joints, and built-in `Gear` / `RackAndPinion` / `Pulley` couplings. `baryx-3d` pairs 64-byte quantized QBVH4 active-edge `TriMesh3d`, perforated `HeightField3d`, native `VoxelGrid3d`, infinite `HalfSpace3d` planes, `TaperedCapsule3d`, `MutableCompoundShape3d`, submerged-volume `BuoyancySurface3d`, Featherstone articulations, and offline pure-Rust `baryx-vhacd` convex decomposition.
+- **Open-world coordinates without sacrificing SIMD.** Rebase `f32` or `f64` worlds with uniform relative `shift_origin(delta)` or enable `f64-world` (`World2dF64` / `World3dF64`) for double-precision positions, `f64` queries across rigid bodies and articulations (`cast_ray_f64_all_targets`), background terrain/voxel chunk streaming, and built-in relative-origin readback.
+- **Gameplay & soft-body extensions out of the box.** Composable `baryx-character` (`CharacterVirtual2d`/`3d`), `baryx-vehicle` (wheeled, motorcycle, and tracked controllers), `baryx-ragdoll` (pooled & Featherstone articulated ragdolls with active pose drives), and `baryx-softbody` (deterministic XPBD cloth & volumetric Neo-Hookean soft bodies with two-way rigid coupling).
+- **Standalone deterministic math (`verim`).** [verim](https://github.com/Latias94/baryx/blob/main/crates/verim/README.md) ships separately with `#![no_std]`, zero allocator, zero mandatory dependencies, MSRV 1.85, deterministic `f32`/`f64` linear algebra, wide-SIMD transcendentals, 4-byte quaternion quantization, and dyadic `i64` large-world lattice quantization.
 
 ## 30-second quickstart
 
@@ -97,67 +97,71 @@ fn main() -> Result<(), PhysicsError> {
 
 ## Benchmarks
 
-Sequential idle-CPU release measurements from the [cross-engine benchmark suite](https://github.com/Latias94/baryx/tree/main/bench/compare) (Windows x64, 8C/16T AVX2, Rust 1.100.0, `v0.1.0` codebase). All seven engine columns share one C17 fixture generator and an independent `f64` stability oracle. **Lower is faster**; **`FAIL`** means the engine violated the shared penetration, drift, joint, tunnel, or sleep gate (not a crash) and is excluded from winners.
+Sequential idle-CPU release measurements from the [cross-engine benchmark suite](https://github.com/Latias94/baryx/tree/main/bench/compare) (Windows x64, 8C/16T AVX2, Rust 1.100.0). All seven engine columns share one C17 fixture generator and an independent `f64` stability oracle. **Lower is faster**; **`FAIL`** means the engine violated the shared penetration, drift, joint, tunnel, or sleep gate (not a crash) and is excluded from winners.
 
 ### Physics pass-rate summary (Tier-1 stability-gated workloads)
 
 | Dimension | Workloads | Baryx | Box3D / Box2D | PhysX 5.1.3 TGS | Jolt 5.7.0 | Rapier 0.36.1 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | **2D** | 10 | **8 / 10 (1st)** | 6 / 10 (Box2D 3.3.0) | — | — | 4 / 10 |
-| **3D** | 16 | **10 / 16 (tied 1st)** | **10 / 16** (Box3D 0.2.0) | 9 / 16 | 8 / 16 | 8 / 16 |
+| **3D** | 16 | **12 / 16 (1st)** | 10 / 16 (Box3D 0.2.0) | 9 / 16 | 8 / 16 | 8 / 16 |
 
-### Selected physics workloads (medians)
+### Selected physics workloads (3-run idle medians)
 
 | Workload | Threads | Baryx | Passing field medians (for context) |
 | --- | ---: | ---: | --- |
-| `2D-JointGrid-10k` (19.8k joints) | 1T / 8T | **2.56** / 1.91 ms | **#1 at 1T** (2.36× Box2D 6.04 / **1.44** ms; Rapier2D FAIL) |
-| `2D-HeavyOnLight-100` (100:1) | 1T | **0.151 ms** | **Only passing 2D engine** (Box2D & Rapier2D FAIL) |
-| `2D-CCD-Wall` (10k bullets) | 1T | **15.86 ms** | **Only passing 2D engine** (Box2D & Rapier2D FAIL) |
-| `2D-Pyramid-500` / `Sleeping-10k` | 1T | 0.294 / 0.057 ms | Beats Rapier2D (0.345 / FAIL); Box2D **0.166 / 0.035** ms |
-| `2D-Raycast-10k` / `BoxOverlap-10k` | 1T | **251 / 153 ns** | **#1 in both** (Rapier2D 257 / 179, Box2D 332 / 442 ns) |
-| `3D-HeavyOnLight-100` (100:1) | 1T / 8T | **0.524 / 0.278 ms** | **Only passing 3D engine** (all 4 competitors FAIL) |
-| `3D-Sleeping-50k` (50k sleep) | 1T | 0.264 ms | ~2× faster than PhysX (0.514) & Jolt (0.544); Box3D **0.104**; Rapier3D FAIL |
-| `3D-Pyramid-5k` (5k boxes) | 8T | 3.60 ms | Beats Rapier3D (3.93) & Jolt (3.93) with **1.04 mm** pen; Box3D **1.96**, PhysX 2.62 |
-| `3D-CCD-Wall` (10k bullets) | 1T | 20.32 ms | Beats PhysX (29.17); Jolt **9.59**; Box3D & Rapier3D FAIL |
-| `3D-ManyIslands-4k` (4k bodies) | 1T / 8T | 6.92 / 2.30 ms | Jolt **4.26 / 1.13**, PhysX 4.31 / 1.23, Box3D 4.91 / 1.39, Rapier3D 5.67 / 1.31 |
-| `3D-MeshDrop-4k` (32k-tri mesh) | 8T | 12.64 ms | 0 escapes PASS (Jolt FAIL); Box3D **0.81**, PhysX 1.49, Rapier3D 2.01 |
-| `3D-Raycast-50k` / `BoxOverlap-50k` | 1T | 364 / 477 ns | Ray beats PhysX (382), Jolt (440), Box3D (699); Rapier3D **364** / 440; PhysX **420** |
+| `2D-JointGrid-10k` (19.8k joints) | 1T / 8T | **2.46 / 1.09 ms** | **#1 at both 1T & 8T** (Box2D 6.04 / 1.44 ms; Rapier2D FAIL) |
+| `2D-HeavyOnLight-100` (100:1) | 1T | **0.140 ms** | **Only passing 2D engine** (Box2D & Rapier2D FAIL) |
+| `2D-CCD-Wall` (10k bullets) | 1T | **23.08 ms** | **Only passing 2D engine** (Box2D & Rapier2D FAIL) |
+| `2D-Raycast-10k` / `BoxOverlap-10k` | 1T | **237** / 214 ns | **#1 on raycast** (Rapier2D 257 / **179**, Box2D 332 / 442 ns) |
+| `3D-OneIsland-4k` (4k coupled island) | 8T | **2.47 ms** | **#1 in field** (Rapier3D 2.81, Box3D 3.04; PhysX & Jolt FAIL) |
+| `3D-JointGrid-10k` (19.8k joints) | 8T | 6.63 ms | Passes 9.76 mm RMS (Box3D **4.01**; Rapier3D, PhysX & Jolt FAIL) |
+| `3D-HeavyOnLight-100` (100:1) | 1T / 8T | **0.534 / 0.363 ms** | **Only passing 3D engine** (all 4 competitors FAIL) |
+| `3D-Sleeping-50k` (50k sleep) | 1T | 0.256 ms | ~2× faster than PhysX (0.514) & Jolt (0.544); Box3D **0.104**; Rapier3D FAIL |
+| `3D-Pyramid-5k` (5k boxes) | 8T | 4.19 ms | Tightest stack precision (**1.04 mm** pen); Box3D **1.96**, PhysX 2.62, Jolt/Rapier 3.93 |
+| `3D-ManyIslands-4k` (4k bodies) | 8T | 2.06 ms | Jolt **1.13**, PhysX 1.23, Rapier3D 1.31, Box3D 1.39 |
+| `3D-MeshDrop-4k` (32k-tri mesh) | 8T | 5.91 ms | 2.14× speedup, 0 escapes (Jolt FAIL); Box3D **0.81**, PhysX 1.49, Rapier3D 2.01 |
+| `3D-RayMesh-128k` / `Raycast-50k` | 1T | 380 / 389 ns | 1.69× faster QBVH4 mesh raycast (beats Box3D 451 / 699 ns; PhysX **296** / 382) |
+
+### Real extensions & persistence (`E1–E10`, Release Full, 10/10 PASS)
+
+All 8 runtime simulation extensions (`E1–E8`) sustain **0 steady-state heap allocations**: 256 `CharacterVirtual3d` (**2.24 ms**), 24 mixed wheeled/motorcycle/tracked vehicles (**10.02 ms**), 24 pooled/active ragdolls (**6.48 ms**), 900-particle XPBD cloth (**2.18 ms**), 1,296-tet Neo-Hookean soft body (**3.48 ms**, 0 inversions), two-way rigid-softbody coupling (**1.73 ms**, 0 replay mismatches), 64 buoyant bodies (**3.34 ms**), breakable bridge (**0.085 ms**), offline `baryx-vhacd` (**2.30 ms** p50), and `BARYXWLD` v1 save/load (**228.3 MiB/s** encode, **199.7 MiB/s** decode, 0 re-encode diff, 0 replay mismatches).
 
 ### Standalone `verim` math (`verim-bench`, ns/op, 16,384 items/batch)
 
-`verim` enforces bit-exact cross-ISA parity (`Scalar4 == Sse2 == Avx2 == Neon` digest `0x3b8b5e0c68403439`, zero FMA, zero `libm`). Linear-algebra rows compare scalar batches against `glam 0.34.4` (16-byte SSE, host `libm` in `slerp`) and `nalgebra 0.35.0` (unchecked `normalize`); transcendental rows show both **1× scalar** and **8× AVX2** against scalar `std` (`libm`).
+`verim` enforces bit-exact cross-ISA parity (`Scalar4 == Sse2 == Avx2 == Neon`, zero FMA, zero `libm`). Linear-algebra rows compare scalar batches against `glam 0.34.4` (16-byte SSE, host `libm` in `slerp`) and `nalgebra 0.35.0` (unchecked `normalize`); transcendental rows show both **1× scalar** and **8× AVX2** against scalar `std` (`libm`).
 
 | Linear algebra (`f32`) | verim | glam 0.34.4 | nalgebra 0.35.0 | Transcendentals (`f32`) | verim 1× | verim AVX2 8× | `std` (`libm`, 1×) |
 | --- | ---: | ---: | ---: | --- | ---: | ---: | ---: |
-| `Quat` mul + rotate `Vec3` | 2.93 | 4.56 | **2.56** | `sin_cos` (≤ 2 ULP) | 8.34 | **0.88** (14.6×) | 12.83 |
-| `Quat::slerp` | 26.99 | **18.07** | 27.84 | `atan2` (≤ 3 ULP) | 2.56 | **1.28** (13.0×) | 16.65 |
-| `Mat4` multiply | 4.71 | **3.69** | 7.84 | `exp` (≤ 1 ULP) | 1.68 | **0.76** (3.4×) | 2.57 |
-| `Mat4` inverse (`_or_zero`) | 10.32 | **6.89** | 34.43 | `ln` (≤ 1 ULP) | 1.62 | **1.07** (2.7×) | 2.91 |
-| `Vec3` dot+cross+norm | 3.56 | 2.25 | **1.89** | `powf` (1 ULP) | 20.09 | **3.07** (2.3×) | 7.18 |
+| `Quat` mul + rotate `Vec3` | 3.86 | 4.38 | **2.46** | `sin_cos` (≤ 2 ULP) | 8.03 | **0.92** (13.0×) | 11.99 |
+| `Quat::slerp` | 27.52 | **19.14** | 27.02 | `atan2` (≤ 3 ULP) | 2.26 | **1.15** (14.0×) | 16.09 |
+| `Mat4` multiply | 4.73 | **4.29** | 6.88 | `exp` (≤ 1 ULP) | 1.76 | **0.84** (2.9×) | 2.47 |
+| `Mat4` inverse (`_or_zero`) | 9.71 | **7.55** | 33.82 | `ln` (≤ 1 ULP) | **1.64** | 2.27 | 2.92 |
+| `Vec3` dot+cross+norm | 2.94 | 2.12 | **1.78** | `powf` (1 ULP) | 18.94 | **2.96** (2.2×) | 6.60 |
 
-Full methodology, p99 tail metrics, quantization timings (`u32` pack/unpack **13.1 / 6.9 ns**), and reproduction commands live in the [Benchmark Methodology Guide](https://frankorz.com/baryx/benchmarks/overview/).
-
-**Transparent roadmap (`v0.2` focus)**: `3D-JointGrid-10k` and `3D-OneIsland-4k` (porting the 8-wide SIMD rigid joint path from `baryx-2d` to `baryx-3d`), dense `TriMesh` narrowphase throughput (`3D-MeshDrop-4k` / `3D-RayMesh-128k`), and 3D joint-island throughput (`3D-ManyIslands-4k`).
+Full methodology, p99 tail metrics, `E1–E10` breakdown, quantization timings (`u32` pack/unpack **12.9 / 6.6 ns**), and reproduction commands live in the [Benchmark Methodology Guide](https://frankorz.com/baryx/benchmarks/overview/).
 
 [Full benchmark methodology](https://frankorz.com/baryx/benchmarks/overview/) · [`verim` math benchmarks](https://github.com/Latias94/baryx/blob/main/crates/verim/README.md#performance) · [Fixtures & gates](https://github.com/Latias94/baryx/blob/main/bench/README.md) · [Cross-engine harness](https://github.com/Latias94/baryx/blob/main/bench/compare/README.md)
 
 ## Workspace architecture
 
-The 11 publishable crates form a strict DAG from zero-dependency math at depth 0 to the unified facade at depth 5. `baryx-2d` never pulls 3D code, and `baryx-3d` never pulls 2D code.
+The 13 publishable crates form a strict DAG from zero-dependency math at depth 0 to the unified facade at depth 5. `baryx-2d` never pulls 3D code, and `baryx-3d` never pulls 2D code.
 
 | Depth | Crate | Role | MSRV | `unsafe` |
 | ---: | --- | --- | ---: | --- |
 | 5 | [baryx](https://github.com/Latias94/baryx/blob/main/src/lib.rs) | Unified facade across dimensions and extensions | 1.88 | Forbidden |
 | 4 | [baryx-character](https://github.com/Latias94/baryx/tree/main/crates/baryx-character) | 2D/3D `CharacterVirtual` (stairs, slopes, moving supports) | 1.88 | Forbidden |
-| 4 | [baryx-vehicle](https://github.com/Latias94/baryx/tree/main/crates/baryx-vehicle) | 3D wheeled suspension, steering, and tire grip | 1.88 | Forbidden |
+| 4 | [baryx-vehicle](https://github.com/Latias94/baryx/tree/main/crates/baryx-vehicle) | 3D wheeled, motorcycle, and tracked vehicle controllers | 1.88 | Forbidden |
 | 4 | [baryx-ragdoll](https://github.com/Latias94/baryx/tree/main/crates/baryx-ragdoll) | Pooled ragdolls, active pose drives, and articulations | 1.88 | Forbidden |
-| 3 | [baryx-2d](https://github.com/Latias94/baryx/tree/main/crates/baryx-2d) | 2D rigid-body world, 8-wide SIMD contacts & joints, CCD | 1.88 | Forbidden |
-| 3 | [baryx-3d](https://github.com/Latias94/baryx/tree/main/crates/baryx-3d) | 3D rigid-body world, 6DOF joints, streaming, articulations | 1.88 | Forbidden |
+| 4 | [baryx-softbody](https://github.com/Latias94/baryx/tree/main/crates/baryx-softbody) | Deterministic XPBD cloth & volumetric soft bodies | 1.88 | Forbidden |
+| 3 | [baryx-2d](https://github.com/Latias94/baryx/tree/main/crates/baryx-2d) | 2D rigid-body world, 8-wide SIMD contacts & joints, CCD, binary codec | 1.88 | Forbidden |
+| 3 | [baryx-3d](https://github.com/Latias94/baryx/tree/main/crates/baryx-3d) | 3D rigid-body world, 8-wide joints, buoyancy, streaming, binary codec | 1.88 | Forbidden |
+| 3 | [baryx-vhacd](https://github.com/Latias94/baryx/tree/main/crates/baryx-vhacd) | Deterministic pure-Rust offline convex decomposition | 1.88 | Forbidden |
 | 2 | [baryx-geom2d](https://github.com/Latias94/baryx/tree/main/crates/baryx-geom2d) | Stateless 2D shapes, manifolds, rays, and sweeps | 1.88 | Forbidden |
-| 2 | [baryx-geom3d](https://github.com/Latias94/baryx/tree/main/crates/baryx-geom3d) | Stateless 3D shapes, active-edge TriMesh, heightfields, voxels, casts | 1.88 | Forbidden |
-| 2 | [baryx-core](https://github.com/Latias94/baryx/tree/main/crates/baryx-core) | Scheduler, islands, 32-color graph, rollback rings | 1.88 | `disjoint` only (Miri) |
+| 2 | [baryx-geom3d](https://github.com/Latias94/baryx/tree/main/crates/baryx-geom3d) | Stateless 3D shapes, QBVH4 TriMesh, planes, voxels, casts | 1.88 | Forbidden |
+| 2 | [baryx-core](https://github.com/Latias94/baryx/tree/main/crates/baryx-core) | Scheduler, islands, 32-color graph, rollback, `BARYXWLD` framing | 1.88 | `disjoint` only (Miri) |
 | 1 | [baryx-foundation](https://github.com/Latias94/baryx/tree/main/crates/baryx-foundation) | BVH4, min-heap `IdPool`, CoW pages, BLAKE3 digests | 1.88 | Forbidden |
-| 0 | [verim](https://github.com/Latias94/baryx/tree/main/crates/verim) | Standalone `no_std`, zero-alloc deterministic math & SIMD | **1.85** | `simd` / `fp_guard` (Miri) |
+| 0 | [verim](https://github.com/Latias94/baryx/tree/main/crates/verim) | Standalone `no_std`, zero-alloc deterministic `f32`/`f64` math & SIMD | **1.85** | `simd` / `fp_guard` (Miri) |
 
 ## Cargo features
 
@@ -174,7 +178,8 @@ baryx = { version = "0.1", default-features = false, features = ["3d"] }
 | `2d`, `3d` *(default)* | Independent engines at `baryx::d2` and `baryx::d3` |
 | `f64-world` | Adds `World2dF64` / `World3dF64` alongside existing `f32` worlds |
 | `character` | Exposes `baryx::character` for each enabled dimension |
-| `vehicle`, `ragdoll` | Exposes 3D vehicle / ragdoll extensions (each enables `3d`) |
+| `vehicle`, `ragdoll`, `softbody` | Exposes 3D vehicle / ragdoll / XPBD soft-body extensions (each enables `3d`) |
+| `vhacd` | Exposes deterministic offline convex decomposition (`baryx::vhacd`) |
 | `articulation` | Adds Featherstone `ArticulationTree` and `ArticulatedRagdoll3d` |
 | `glam` | `From`/`Into` conversions at the math boundary (uses `glam/nostd-libm`) |
 | `bytemuck` | `Pod` and `Zeroable` derives for supported plain-data types |
@@ -185,7 +190,7 @@ For WebAssembly, compile for `wasm32-unknown-unknown` and pass `-C target-featur
 
 ## Examples
 
-Run any example with `cargo run --locked --all-features --example <name>` (or pass only the minimum features listed below). Browse all cards and live recordings in the [Example Gallery](https://frankorz.com/baryx/showcase/examples/).
+Run any example with `cargo run --locked --all-features --example <name>` (or pass only the minimum features listed below). Browse all cards, live recordings, and all 12 browser demos in the [Example Gallery](https://frankorz.com/baryx/showcase/examples/) and [Live WASM Playground](https://frankorz.com/baryx/showcase/playground/).
 
 | Example | Min features | What it demonstrates |
 | --- | --- | --- |
