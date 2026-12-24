@@ -245,3 +245,257 @@ pub extern "C" fn line_count() -> u32 {
 pub extern "C" fn point_count() -> u32 {
     read(|d| d.geometry.points.len() as u32)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use baryx_3d::BodyType;
+
+    fn assert_all_3d_finite(space: &Space) {
+        let mut count = 0usize;
+        space.world.visit_bodies(|id, pose| {
+            count += 1;
+            assert!(
+                pose.p.is_finite() && pose.q.is_finite(),
+                "non-finite pose on {id:?}: {pose:?}"
+            );
+            if let Some((v, w)) = space.world.body_velocity(id) {
+                assert!(
+                    v.is_finite() && w.is_finite(),
+                    "non-finite velocity on {id:?}: v={v:?} w={w:?}"
+                );
+            }
+        });
+        assert!(count > 0);
+    }
+
+    #[test]
+    fn playground_scene_0_pyramid_and_cannonball_stay_stable() {
+        let mut space = Space::new(0).unwrap();
+        for t in 0..240 {
+            space.step(t).unwrap();
+        }
+        assert_all_3d_finite(&space);
+        let mut max_y = f32::NEG_INFINITY;
+        space.world.visit_bodies(|id, pose| {
+            if space.world.body_type(id) == Some(BodyType::Dynamic) {
+                assert!(pose.p.y > 0.2, "pyramid block fell through floor: {pose:?}");
+                max_y = max_y.max(pose.p.y);
+            }
+        });
+        assert!(max_y > 7.5, "9-row pyramid collapsed: max_y={max_y}");
+
+        // Launch cannonball and verify impact + finite state.
+        space.launch(Vec3::new(0.0, 3.0, 0.0), -Vec3::Z).unwrap();
+        for t in 240..420 {
+            space.step(t).unwrap();
+        }
+        assert_all_3d_finite(&space);
+    }
+
+    #[test]
+    fn playground_scene_1_tall_stack_remains_upright() {
+        let mut space = Space::new(1).unwrap();
+        for t in 0..300 {
+            space.step(t).unwrap();
+        }
+        assert_all_3d_finite(&space);
+        let mut max_y = 0.0_f32;
+        space.world.visit_bodies(|id, pose| {
+            if space.world.body_type(id) == Some(BodyType::Dynamic) {
+                assert!(pose.p.y > -0.1, "stack box tunneled floor: {pose:?}");
+                max_y = max_y.max(pose.p.y);
+            }
+        });
+        assert!(max_y > 18.0, "50-box stack collapsed: max_y={max_y}");
+    }
+
+    #[test]
+    fn playground_scene_2_tumbler_keeps_bodies_contained() {
+        let mut tumbler = Tumbler::new().unwrap();
+        for t in 0..300 {
+            if t == 60 || t == 120 {
+                tumbler.spawn(Vec2::new(0.0, 0.5)).unwrap();
+            }
+            tumbler.world.step(DT, &InlineScheduler).unwrap();
+        }
+        assert!(tumbler.world.body_count() > 20);
+        tumbler.world.visit_bodies(|id, pose| {
+            assert!(
+                pose.p.is_finite() && pose.p.length() < 6.0,
+                "2D tumbler body escaped drum: {id:?} pos={:?}",
+                pose.p
+            );
+        });
+        let d1 = tumbler
+            .world
+            .canonical_digest(DigestMode::ExactInternal)
+            .unwrap();
+        let mut snap = baryx_2d::World2dSnapshot::default();
+        tumbler.world.capture_snapshot(&mut snap);
+        for _ in 0..60 {
+            tumbler.world.step(DT, &InlineScheduler).unwrap();
+        }
+        let d2 = tumbler
+            .world
+            .canonical_digest(DigestMode::ExactInternal)
+            .unwrap();
+        tumbler.world.restore_snapshot(&snap).unwrap();
+        for _ in 0..60 {
+            tumbler.world.step(DT, &InlineScheduler).unwrap();
+        }
+        let d3 = tumbler
+            .world
+            .canonical_digest(DigestMode::ExactInternal)
+            .unwrap();
+        assert_ne!(d1, d2);
+        assert_eq!(d2, d3);
+    }
+
+    #[test]
+    fn playground_scene_3_character_climbs_stairs_and_rides_lift() {
+        let mut space = Space::new(3).unwrap();
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for t in 0..480 {
+            space.step(t).unwrap();
+            let p = space.walker.as_ref().unwrap().actor.position();
+            assert!(p.is_finite(), "character non-finite at tick {t}: {p:?}");
+            assert!(p.y > -0.2, "character fell through floor at tick {t}: {p:?}");
+            max_x = max_x.max(p.x);
+            max_y = max_y.max(p.y);
+        }
+        assert_all_3d_finite(&space);
+        assert!(max_x > 2.5, "character failed to climb stairs onto lift: max_x={max_x}");
+        assert!(max_y > 1.8, "character failed to ride lift upward: max_y={max_y}");
+    }
+
+    #[test]
+    fn playground_scene_4_ragdoll_falls_and_toggles_active_drive() {
+        let mut space = Space::new(4).unwrap();
+        for t in 0..150 {
+            space.step(t).unwrap();
+        }
+        assert_all_3d_finite(&space);
+        assert!(!space.active());
+        space.toggle().unwrap();
+        assert!(space.active());
+        for t in 150..330 {
+            space.step(t).unwrap();
+        }
+        assert_all_3d_finite(&space);
+        space.world.visit_bodies(|id, pose| {
+            if space.world.body_type(id) == Some(BodyType::Dynamic) {
+                assert!(pose.p.y > -0.25 && pose.p.y < 10.0, "ragdoll bone exploded: {pose:?}");
+            }
+        });
+    }
+
+    #[test]
+    fn playground_scene_5_cannonball_rolls_and_replays_bit_exact() {
+        let mut space = Space::new(5).unwrap();
+        for t in 0..30 {
+            space.step(t).unwrap();
+        }
+        space.world.capture_snapshot(&mut space.snapshot);
+        let run_launch = |space: &mut Space| -> (Vec3, [u8; 32]) {
+            let before = space.world.body_count();
+            space.launch(Vec3::new(0.0, 2.3, 0.0), -Vec3::Z).unwrap();
+            assert_eq!(space.world.body_count(), before + 1);
+            let mut ball_id = None;
+            space.world.visit_bodies(|id, _| {
+                if space.world.body_type(id) == Some(BodyType::Dynamic) {
+                    ball_id = Some(id);
+                }
+            });
+            let ball = ball_id.unwrap();
+            let mut first_floor_pos = None;
+            for t in 30..210 {
+                space.step(t).unwrap();
+                let p = space.world.body_transform(ball).unwrap().p;
+                if first_floor_pos.is_none() && p.y < 0.55 {
+                    first_floor_pos = Some(p);
+                }
+            }
+            assert_all_3d_finite(space);
+            let end_p = space.world.body_transform(ball).unwrap().p;
+            let land_p = first_floor_pos.expect("cannonball should reach the floor");
+            let roll_dist = Vec3::new(end_p.x - land_p.x, 0.0, end_p.z - land_p.z).length();
+            assert!(
+                roll_dist > 1.0,
+                "cannonball glued to floor instead of rolling: land={land_p:?} end={end_p:?} dist={roll_dist}"
+            );
+            (
+                end_p,
+                space.world.state_digest(DigestMode::ExactInternal).unwrap(),
+            )
+        };
+        let (pos_a, digest_a) = run_launch(&mut space);
+        space.world.restore_snapshot(&space.snapshot).unwrap();
+        let (pos_b, digest_b) = run_launch(&mut space);
+        assert_eq!(pos_a, pos_b);
+        assert_eq!(digest_a, digest_b);
+    }
+
+    #[test]
+    fn playground_scene_6_vehicle_crosses_speed_bumps_upright() {
+        let mut space = Space::new(6).unwrap();
+        let chassis = space.vehicle.as_ref().unwrap().chassis();
+        let mut max_z = f32::NEG_INFINITY;
+        for t in 0..440 {
+            space.step(t).unwrap();
+            let pose = space.world.body_transform(chassis).unwrap();
+            assert!(pose.p.is_finite() && pose.q.is_finite());
+            let up_y = pose.q.rotate(Vec3::Y).y;
+            assert!(up_y > 0.7, "vehicle flipped at tick {t}: up_y={up_y}");
+            assert!(pose.p.y > 0.2, "vehicle sunk through road at tick {t}: {pose:?}");
+            max_z = max_z.max(pose.p.z);
+        }
+        assert_all_3d_finite(&space);
+        assert!(max_z > 0.5, "vehicle failed to drive over speed bumps: max_z={max_z}");
+    }
+
+    #[test]
+    fn playground_scene_7_bridge_and_boxes_settle_without_jitter_or_falls() {
+        let mut space = Space::new(7).unwrap();
+        let mut dynamic_ids = Vec::new();
+        space.world.visit_bodies(|id, _| {
+            if space.world.body_type(id) == Some(BodyType::Dynamic) {
+                dynamic_ids.push(id);
+            }
+        });
+        assert_eq!(dynamic_ids.len(), 11, "expected 8 planks + 3 boxes");
+        let planks = &dynamic_ids[..8];
+        let boxes = &dynamic_ids[8..];
+
+        let mut mid_y_min = f32::INFINITY;
+        let mut mid_y_max = f32::NEG_INFINITY;
+        for t in 0..480 {
+            space.step(t).unwrap();
+            if t >= 300 {
+                let y = space.world.body_transform(planks[3]).unwrap().p.y;
+                mid_y_min = mid_y_min.min(y);
+                mid_y_max = mid_y_max.max(y);
+            }
+        }
+        assert_all_3d_finite(&space);
+        let span = mid_y_max - mid_y_min;
+        assert!(
+            span < 0.005,
+            "bridge still oscillating after settle: span={span:.5} m"
+        );
+        for &b in boxes {
+            let pose = space.world.body_transform(b).unwrap();
+            let (_, w) = space.world.body_velocity(b).unwrap();
+            assert!(
+                pose.p.y > 1.5,
+                "box fell off bridge: body={b:?} pos={:?}",
+                pose.p
+            );
+            assert!(
+                w.length() < 0.1,
+                "box still spinning on bridge: body={b:?} w={w:?}"
+            );
+        }
+    }
+}

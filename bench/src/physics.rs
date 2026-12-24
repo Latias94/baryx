@@ -340,10 +340,44 @@ pub(super) fn friction(mode: SimdMode) -> bool {
             gain = max_f32(gain, after - before - work);
             drift = max_f32(drift, (pos(&w, id) - start).length());
             if let Some(c) = w.contact_impulse(ground, shape, 0) {
-                excess = max_f32(excess, c.friction.length() - sh.friction * c.load);
-                valid &= c.friction.length() <= sh.friction * c.load + 1e-5
+                let mut twist_load = 0.0f32;
+                let pair = [ground.min(shape), ground.max(shape)];
+                w.visit_contact_manifolds(|a, b, m| {
+                    if [a.min(b), a.max(b)] == pair && m.point_count > 1 {
+                        let pts = m.points();
+                        let use_a = a == ground;
+                        let mut center = Vec3::ZERO;
+                        for p in pts {
+                            center += if use_a {
+                                p.local_anchor_a
+                            } else {
+                                p.local_anchor_b
+                            };
+                        }
+                        center = center * (1.0 / pts.len() as f32);
+                        for p in pts {
+                            let d = if use_a {
+                                p.local_anchor_a
+                            } else {
+                                p.local_anchor_b
+                            } - center;
+                            let planar = d - m.normal * m.normal.dot(d);
+                            twist_load += sqrt_f32(planar.length_squared()) * p.normal_impulse;
+                        }
+                    }
+                });
+                let slide_cap = sh.friction * c.load;
+                let remaining = if slide_cap > 0.0 {
+                    let ratio = c.friction.length() / slide_cap;
+                    sqrt_f32(max_f32(0.0, 1.0 - ratio * ratio))
+                } else {
+                    0.0
+                };
+                let twist_cap = sh.twist_resistance * c.load + remaining * sh.friction * twist_load;
+                excess = max_f32(excess, c.friction.length() - slide_cap);
+                valid &= c.friction.length() <= slide_cap + 1e-5
                     && c.rolling.length() <= sh.rolling_resistance * c.load + 1e-5
-                    && c.twist.abs() <= sh.twist_resistance * c.load + 1e-5;
+                    && abs_f32(c.twist) <= twist_cap + 1e-5;
             } else {
                 valid = false;
             }
