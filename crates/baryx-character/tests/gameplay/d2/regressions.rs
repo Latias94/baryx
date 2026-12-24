@@ -429,9 +429,9 @@ fn full_length_corrupt_support_payloads_are_rejected_atomically() {
     let normal = support + 32;
     let surface_normal = normal + 8;
     let separation = support + 56;
-    let ignore_shape = 4 + 32 + 32 + 8;
-    let mut ignored = shape.raw().to_le_bytes().to_vec();
-    ignored.extend_from_slice(&body.raw().to_le_bytes());
+    let ignore_body = 4 + 32 + 32 + 8;
+    let mut ignored = body.raw().to_le_bytes().to_vec();
+    ignored.extend_from_slice(&shape.raw().to_le_bytes());
     let mut steep = (-0.866_025_4_f32).to_le_bytes().to_vec();
     steep.extend_from_slice(&0.5_f32.to_le_bytes());
     let cases = [
@@ -440,7 +440,7 @@ fn full_length_corrupt_support_payloads_are_rejected_atomically() {
         (surface_normal, steep),
         (separation, 1_f32.to_le_bytes().to_vec()),
         (separation, (-1_f32).to_le_bytes().to_vec()),
-        (ignore_shape, ignored),
+        (ignore_body, ignored),
     ];
     player.set_position(Vec2::new(2., 3.)).unwrap();
     let mut before = Vec::new();
@@ -504,11 +504,12 @@ fn controller_one_way_rules_and_snapshots_reject_impossible_handles() {
 
         let (mut player, good, _, _) = supported_one_way_character();
         let support = good.len() - 24 - 60;
-        let ignore_shape = 4 + 32 + 32 + 8;
+        let ignore_body = 4 + 32 + 32 + 8;
         for (offset, raw) in [
             (support, body.raw()),
             (support + 8, shape.raw()),
-            (ignore_shape, shape.raw()),
+            (ignore_body, body.raw()),
+            (ignore_body + 8, shape.raw()),
         ] {
             let mut corrupted = good.clone();
             corrupted[offset..offset + 8].copy_from_slice(&raw.to_le_bytes());
@@ -521,4 +522,90 @@ fn controller_one_way_rules_and_snapshots_reject_impossible_handles() {
             assert_eq!(after, good);
         }
     }
+}
+
+#[test]
+fn filters_and_world_precision_rebases_are_part_of_rollback() {
+    filter_contract!(CharacterSettings2d, CharacterVirtual2d, Vec2::ZERO);
+    let start = Vec2::X * f32::MAX;
+    let mut player = CharacterVirtual2d::new(Default::default(), start).unwrap();
+    assert_eq!(player.shift_origin(-start), Err(PhysicsError::NonFinite));
+    assert_eq!(
+        player.on_shift_origin_2d(-start),
+        Err(PhysicsError::NonFinite)
+    );
+    assert_eq!(player.position(), start);
+    #[cfg(feature = "f64-world")]
+    {
+        use baryx_character::CharacterVirtual2dF64;
+        use baryx_foundation::math::DVec2;
+        filter_contract!(CharacterSettings2d, CharacterVirtual2dF64, DVec2::ZERO);
+        let start = DVec2::new(50_000.125_001, 0.);
+        let delta = DVec2::new(50_000.125, 0.);
+        let mut player = CharacterVirtual2dF64::new(Default::default(), delta).unwrap();
+        player.shift_origin(start).unwrap();
+        assert_eq!(player.position().x, delta.x - start.x);
+    }
+}
+
+#[test]
+fn destroyed_one_way_platform_retires_passage_and_partial_drops_are_invalid() {
+    let mut world = World2d::new();
+    let (body, shape) = slab(&mut world, Vec2::ZERO, Vec2::new(3., 0.1));
+    let surfaces = one_way(&mut world, shape);
+    world.sync_queries();
+    let mut player = CharacterVirtual2d::new(Default::default(), -Vec2::Y)
+        .unwrap()
+        .with_one_way_surfaces(surfaces);
+    let mut commands = CharacterCommandBuffer2d::default();
+    player.set_relative_velocity(Vec2::Y * 4.).unwrap();
+    player
+        .update(
+            0.4725,
+            Vec2::ZERO,
+            &world.query_view().unwrap(),
+            &mut commands,
+        )
+        .unwrap();
+    let mut bytes = Vec::new();
+    player.capture_state(&mut bytes);
+    let overlapping = bytes.len();
+    world.destroy_body(body).unwrap();
+    world.sync_queries();
+    player
+        .update(DT, Vec2::ZERO, &world.query_view().unwrap(), &mut commands)
+        .unwrap();
+    player.capture_state(&mut bytes);
+    assert_eq!(bytes.len() + 16, overlapping);
+    let shape_offset = 4 + 32 + 32 + 8 + 8;
+    bytes[shape_offset..shape_offset + 8].copy_from_slice(&shape.raw().to_le_bytes());
+    assert_eq!(
+        player.restore_state(&bytes),
+        Err(PhysicsError::InvalidHandle)
+    );
+}
+
+#[test]
+fn support_overflow_does_not_publish_a_snap_or_velocity_refresh() {
+    let mut world = World2d::new();
+    let (body, _) = platform(&mut world, Vec2::new(3., 0.25));
+    world.sync_queries();
+    let mut player = CharacterVirtual2d::new(Default::default(), Vec2::Y).unwrap();
+    assert!(player.stick_to_floor(&world.query_view().unwrap()).unwrap());
+    let speed = Vec2::X * f32::MAX;
+    player.set_relative_velocity(speed).unwrap();
+    world.set_body_velocity(body, speed, 0.).unwrap();
+    world.sync_queries();
+    let query = world.query_view().unwrap();
+    let before = digest(&world, &player);
+    assert_eq!(
+        player.update_ground_velocity(&query),
+        Err(PhysicsError::NonFinite)
+    );
+    assert_eq!(digest(&world, &player), before);
+    player.set_position(Vec2::Y).unwrap();
+    player.set_relative_velocity(-speed).unwrap();
+    let before = digest(&world, &player);
+    assert_eq!(player.stick_to_floor(&query), Err(PhysicsError::NonFinite));
+    assert_eq!(digest(&world, &player), before);
 }

@@ -211,7 +211,7 @@ mod sequence {
         sync(&mut w);
         let view = w.query_view().unwrap();
         // Lost support detaches, whereas a configured proxy is a required handle.
-        player.update_ground_velocity(&view);
+        player.update_ground_velocity(&view).unwrap();
         assert_eq!(player.ground_body(), None);
         assert!(player.linear_velocity().is_finite());
         let mut proxy = Player::new(

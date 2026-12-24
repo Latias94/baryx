@@ -163,8 +163,6 @@ pub struct WheelDesc3d {
     pub tire: TireSettings,
     /// Whether this wheel receives steering input.
     pub steer: bool,
-    /// Whether this wheel is assigned to a differential.
-    pub driven: bool,
     /// Maximum service brake torque in N·m.
     pub brake_torque: f32,
     /// Maximum handbrake torque in N·m. Zero disables this brake on the wheel.
@@ -172,7 +170,7 @@ pub struct WheelDesc3d {
 }
 
 impl WheelDesc3d {
-    /// Creates a default undriven, unsteered wheel descriptor at a hardpoint.
+    /// Creates a default unsteered wheel descriptor at a hardpoint.
     pub fn new(mount: Vec3) -> Self {
         Self {
             mount,
@@ -183,7 +181,6 @@ impl WheelDesc3d {
             suspension: SuspensionSettings::default(),
             tire: TireSettings::default(),
             steer: false,
-            driven: false,
             brake_torque: 1_800.0,
             handbrake_torque: 0.0,
         }
@@ -460,9 +457,6 @@ pub struct VehicleDesc3d {
     pub steering: SteeringSettings,
     /// Collision layers for the wheel probes. Sensors and the chassis are always excluded.
     pub probe_filter: CollisionFilter,
-    /// Legacy chassis gravity multiplier retained in the descriptor fingerprint.
-    /// Motion prediction uses the live body's gravity scale.
-    pub gravity_scale: f32,
 }
 
 impl VehicleDesc3d {
@@ -477,16 +471,23 @@ impl VehicleDesc3d {
             transmission: TransmissionSettings::default(),
             steering: SteeringSettings::default(),
             probe_filter: CollisionFilter::ALL,
-            gravity_scale: 1.0,
         }
     }
 
-    /// Validates numerical settings and verifies that each axle refers to an
-    /// existing, distinct pair of wheels with compatible flags.
+    /// Returns whether an existing wheel receives torque through a differential.
+    pub fn is_wheel_driven(&self, index: usize) -> bool {
+        index < self.wheels.len()
+            && self
+                .differentials
+                .iter()
+                .any(|diff| diff.left == index || diff.right == index)
+    }
+
+    /// Validates numerical settings and verifies that each axle refers to two
+    /// distinct wheels in the descriptor.
     pub fn validate(&self) -> Result {
         let _fp = DeterministicFpGuard::enter();
         require((1..=MAX_WHEELS).contains(&self.wheels.len()))?;
-        finite(self.gravity_scale.is_finite())?;
         for wheel in &self.wheels {
             wheel.validate()?;
         }
@@ -538,9 +539,6 @@ impl VehicleDesc3d {
             }
         }
         finite(total_share.is_finite())?;
-        for (index, wheel) in self.wheels.iter().enumerate() {
-            require(wheel.driven == (used & (1 << index) != 0))?;
-        }
         self.validate_drivetrain()
     }
 
@@ -591,7 +589,6 @@ impl VehicleDesc3d {
         h.push_u64(chassis.raw());
         h.push_u32(self.probe_filter.memberships);
         h.push_u32(self.probe_filter.filters);
-        h.push_f32(self.gravity_scale)?;
         h.push_u32(self.wheels.len() as u32);
         for w in &self.wheels {
             let s = w.suspension;
@@ -600,7 +597,6 @@ impl VehicleDesc3d {
             h.push_vec3(w.mount)?;
             h.push_u32(w.probe as u32);
             h.push_u32(u32::from(w.steer));
-            h.push_u32(u32::from(w.driven));
             for value in [
                 w.radius,
                 w.width,

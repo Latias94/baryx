@@ -43,7 +43,6 @@ fn warmed_vehicle_step_snapshot_and_restore_do_not_allocate() {
             let mut wheel = WheelDesc3d::new(Vec3::new(x, 0.0, z));
             wheel.probe = mode;
             wheel.steer = z > 0.0;
-            wheel.driven = z < 0.0;
             wheel
         });
         let mut desc = VehicleDesc3d::new(wheels.into());

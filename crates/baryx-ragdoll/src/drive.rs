@@ -67,6 +67,7 @@ pub(crate) fn joint_impulse(
         } else {
             parent_frame.rotate(rotvec(target * relative.conjugate()))
         };
+        // Evaluating the spring at the end of the tick adds h*k to implicit damping.
         let damping = gains.damping + dt * gains.stiffness;
         let rhs = error * gains.stiffness - relative_velocity * damping;
         let scale = dt * damping;
@@ -93,6 +94,7 @@ pub(crate) fn joint_impulse(
         && swing > 0.0
         && swing < PI
     {
+        // Limit the post-drive outward speed so the motor cannot push through the cone.
         let velocity = relative_velocity + response.mul_vec3(impulse);
         let axis_a = parent_frame.rotate(Vec3::X);
         let axis_b = child_frame.rotate(Vec3::X);

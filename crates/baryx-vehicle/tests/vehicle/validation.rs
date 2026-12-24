@@ -24,7 +24,7 @@ fn invalid_parameters_fail_before_world_or_extension_state_changes() {
             }
         },
         |d| d.wheels[0].tire.friction = -0.1,
-        |d| d.wheels[2].driven = false,
+        |d| d.differentials.push(d.differentials[0]),
         |d| d.differentials[0].right = 4,
         |d| {
             d.anti_roll_bars.push(AntiRollBarDesc {
@@ -327,4 +327,16 @@ fn one_handbrake_can_stop_a_locked_axle_while_airborne() {
         assert!(!wheel.grounded);
         assert_eq!(wheel.angular_velocity, 0.0);
     }
+}
+
+#[test]
+fn differentials_alone_determine_which_wheels_receive_torque() {
+    let mut desc = settings(WheelProbeMode::Raycast);
+    assert!(!desc.is_wheel_driven(0) && desc.is_wheel_driven(2));
+    desc.differentials[0].left = 0;
+    desc.validate().unwrap();
+    assert!(desc.is_wheel_driven(0) && !desc.is_wheel_driven(2));
+    desc.differentials.clear();
+    desc.validate().unwrap();
+    assert!(!(0..4).any(|index| desc.is_wheel_driven(index)));
 }

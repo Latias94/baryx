@@ -46,6 +46,9 @@
 //! [Guide](https://latias94.github.io/baryx/) | [Workspace architecture](https://github.com/Latias94/baryx/blob/main/ARCHITECTURE.md)
 
 #![no_std]
+#![cfg_attr(docsrs, feature(doc_cfg))]
+#![doc(html_logo_url = "https://latias94.github.io/baryx/mark.svg")]
+#![doc(html_favicon_url = "https://latias94.github.io/baryx/mark.svg")]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 

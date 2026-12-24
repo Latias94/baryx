@@ -109,7 +109,6 @@ impl Space {
                     [(-0.82, 1.25), (0.82, 1.25), (-0.82, -1.25), (0.82, -1.25)].map(|(x, z)| {
                         let mut wheel = WheelDesc3d::new(Vec3::new(x, 0.0, z));
                         wheel.steer = z > 0.0;
-                        wheel.driven = z < 0.0;
                         wheel
                     });
                 let mut desc = VehicleDesc3d::new(wheels.into());

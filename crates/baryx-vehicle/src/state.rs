@@ -79,6 +79,7 @@ pub struct DrivetrainState {
     pub engine_rpm: f32,
 }
 
+#[derive(Clone)]
 pub(crate) struct Frame<P> {
     pub wheels: [WheelState3d<P>; MAX_WHEELS],
     pub drivetrain: DrivetrainState,

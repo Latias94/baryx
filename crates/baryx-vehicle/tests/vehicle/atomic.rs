@@ -147,3 +147,44 @@ fn failed_and_successful_vehicle_calls_release_rollback_pages() {
         assert_eq!(w.body_locked_axes(chassis), Some(LockedAxes3d::LOCK_LIN_Z));
     }
 }
+
+#[test]
+fn world_failure_after_load_submission_restores_telemetry_and_allows_retry() {
+    let mut w = World3d::try_with_config(
+        -Vec3::Y * G,
+        SolverConfig {
+            sleep_time_threshold: DT,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    floor(&mut w);
+    let mut vehicle = car(
+        &mut w,
+        BodyDesc3d::dynamic_at(Vec3::Y * RIDE),
+        settings(WheelProbeMode::Raycast),
+    );
+    // A separate sleeper needs a writable slot page only during host integration.
+    w.create_body(BodyDesc3d::dynamic_at(Vec3::X * 100.))
+        .unwrap();
+    w.reserve_rollback_capacity(4, 4, 16, 0).unwrap();
+    let mut snap = World3dSnapshot::default();
+    w.capture_snapshot(&mut snap);
+    let input = VehicleInput {
+        throttle: 0.5,
+        ..Default::default()
+    };
+    vehicle.prepare_step(&mut w, DT, input).unwrap();
+    assert!(vehicle.wheel_state(0).unwrap().suspension_force > 0.);
+    w.restore_snapshot(&snap).unwrap();
+    let before = w.state_digest(DigestMode::ExactInternal).unwrap();
+    assert_eq!(
+        vehicle.step(&mut w, DT, input),
+        Err(PhysicsError::CapacityExceeded)
+    );
+    assert_eq!(w.state_digest(DigestMode::ExactInternal).unwrap(), before);
+    assert_eq!(vehicle.wheel_state(0).unwrap().suspension_force, 0.);
+    w.reserve_rollback_capacity(4, 4, 16, 4).unwrap();
+    vehicle.step(&mut w, DT, input).unwrap();
+    assert!(vehicle.wheel_state(0).unwrap().suspension_force > 0.);
+}

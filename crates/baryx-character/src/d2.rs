@@ -300,29 +300,6 @@ impl<P> Default for QueryScratch2d<P> {
     }
 }
 
-#[derive(Clone, Copy)]
-struct DropThrough {
-    shape: ShapeId,
-    body: Option<BodyId>,
-}
-
-impl DropThrough {
-    fn read(input: &mut Read<'_>) -> Result<Option<Self>> {
-        let shape = read_shape(input.wide()?);
-        let body = read_body(input.wide()?);
-        if shape.raw() == 0 && body.raw() == 0 {
-            return Ok(None);
-        }
-        if !live_shape(shape) || (body.raw() != 0 && !live_body(body)) {
-            return Err(PhysicsError::InvalidHandle);
-        }
-        Ok(Some(Self {
-            shape,
-            body: (!body.is_null()).then_some(body),
-        }))
-    }
-}
-
 macro_rules! bind_scene {
     ($owner:ident, $scene:ident, $query:ident, $id:expr, $passages:ident) => {{
         let shape = &$owner
@@ -369,7 +346,7 @@ macro_rules! controller2d {
             profiles: Vec<Profile<Shape2d>>,
             surfaces: OneWaySurfaces2d,
             surface_digest: [u8; 32],
-            ignored_surface: Option<DropThrough>,
+            ignored_surface: Option<Surface>,
             passages: Vec<Surface>,
             next_passages: Vec<Surface>,
             extension_id: u32,
@@ -410,11 +387,7 @@ macro_rules! controller2d {
                 let mut digest = CanonicalHasher::new("baryx.character.2d.v1");
                 digest.word(size_of::<$point>() as u32);
                 cfg.write(&mut digest);
-                digest.word(filter.collision.memberships);
-                digest.word(filter.collision.filters);
-                digest.word(filter.sensor_mode as u32);
-                digest.word(u32::from(filter.body_types));
-                digest.wide(filter.exclude_body.unwrap_or(BodyId::NULL).raw());
+                settings.write_filter(&mut digest);
                 digest.wide(proxy.unwrap_or(BodyId::NULL).raw());
                 let surfaces = OneWaySurfaces2d::default();
                 let surface_digest = surfaces.digest();
@@ -456,25 +429,31 @@ macro_rules! controller2d {
                 }) else {
                     return false;
                 };
-                self.ignored_surface = Some(DropThrough {
-                    shape: contact.shape,
-                    body: Some(contact.body),
-                });
+                self.ignored_surface = Some(contact.surface());
                 self.state.velocity = (self.state.velocity + self.state.carry()).flush_subnormal();
                 self.state.detach();
                 self.state.departed = None;
                 true
             }
 
+            /// Subtracts an absolute coordinate delta from the character and cached witness.
+            /// A hybrid world's local frame change alone leaves absolute coordinates intact.
+            pub fn shift_origin(&mut self, delta: $point) -> Result {
+                self.state.rebase(|p| p - delta)
+            }
+
             /// Refreshes the exact cached support point velocity from this query epoch.
-            pub fn update_ground_velocity(&mut self, query: &QueryView2d<'_, $world>) {
+            pub fn update_ground_velocity(&mut self, query: &QueryView2d<'_, $world>) -> Result {
                 motion::refresh_velocity(&mut self.state, |body, point| {
                     if query.is_body_enabled(body) == Some(true) {
-                        query.velocity_at_point(body, point)
+                        query
+                            .velocity_at_point(body, point)
+                            .map(Some)
+                            .ok_or(PhysicsError::NonFinite)
                     } else {
-                        None
+                        Ok(None)
                     }
-                });
+                })
             }
 
             /// Runs recovery, sliding and pushing without stair or floor assists.
@@ -556,7 +535,7 @@ macro_rules! controller2d {
                 };
                 let mut state = self.state;
                 state.position = position;
-                motion::install_ground(self.cfg, &mut state, contact, &scene);
+                motion::install_ground(self.cfg, &mut state, contact, &scene)?;
                 self.state = state;
                 Ok(true)
             }
@@ -614,17 +593,7 @@ macro_rules! controller2d {
                 out.signature(self.surface_digest);
                 out.float(self.rotation.cos);
                 out.float(self.rotation.sin);
-                out.wide(
-                    self.ignored_surface
-                        .map_or(ShapeId::NULL, |ignored| ignored.shape)
-                        .raw(),
-                );
-                out.wide(
-                    self.ignored_surface
-                        .and_then(|ignored| ignored.body)
-                        .unwrap_or(BodyId::NULL)
-                        .raw(),
-                );
+                Surface::write_optional(self.ignored_surface, out);
                 self.state.write(out, &self.profiles);
                 out.wide(self.passages.len() as u64);
                 for &surface in &self.passages {
@@ -641,7 +610,7 @@ macro_rules! controller2d {
                     sin: input.float()?,
                 };
                 check(rotation_valid(rotation))?;
-                let ignored = DropThrough::read(&mut input)?;
+                let ignored = Surface::read_optional(&mut input)?;
                 let state = Runtime::<Vec2, $point>::read(&mut input, &self.profiles, self.cfg)?;
                 let allowed = |shape| {
                     state.support.is_none_or(|contact| contact.shape != shape)
@@ -680,8 +649,10 @@ macro_rules! controller2d {
             extension_payload!();
 
             fn on_shift_origin_2d(&mut self, delta: Vec2) -> Result {
+                // Hybrid queries already expose absolute positions across local frame shifts.
+                finite(delta.is_finite())?;
                 if $local {
-                    self.state.rebase(|p| p.shifted(-delta))?;
+                    self.shift_origin(delta.into())?;
                 }
                 Ok(())
             }
@@ -715,7 +686,7 @@ macro_rules! controller2d {
             excluded: Option<BodyId>,
             scratch: &'a mut QueryScratch2d<$point>,
             surfaces: &'a OneWaySurfaces2d,
-            ignored: Option<DropThrough>,
+            ignored: Option<Surface>,
             passages: &'a mut Vec<Surface>,
             margin: f32,
             radius: f32,
@@ -757,31 +728,25 @@ macro_rules! controller2d {
                 &mut self,
                 position: $point,
                 dt: f32,
-            ) -> Result<Option<DropThrough>> {
-                let Some(mut ignored) = self.ignored else {
+            ) -> Result<Option<Surface>> {
+                let Some(ignored) = self.ignored else {
                     return Ok(None);
                 };
-                let (p, q) = if let Some(body) = ignored.body {
-                    self.published_pose(position, body, Some(dt))?
-                } else {
-                    (position, self.rotation)
-                };
+                if self.query.body_transform(ignored.body).is_none() {
+                    return Ok(None);
+                }
+                let (p, q) = self.published_pose(position, ignored.body, Some(dt))?;
                 self.collect_raw(p, q, self.margin)?;
-                let found = self.scratch.hits.iter().find(|hit| {
-                    hit.shape == ignored.shape && ignored.body.is_none_or(|body| body == hit.body)
-                });
-                Ok(found.map(|hit| {
-                    ignored.body = Some(hit.body);
-                    ignored
-                }))
+                Ok(self
+                    .scratch
+                    .hits
+                    .iter()
+                    .any(|hit| hit.shape == ignored.shape && hit.body == ignored.body)
+                    .then_some(ignored))
             }
 
             fn foot(&self, position: $point, rotation: Rot2, witness: $point, normal: Vec2) -> f32 {
                 position.difference(witness).dot(normal) + bottom(self.shape, rotation, normal)
-            }
-
-            fn ignored(&self, shape: ShapeId) -> bool {
-                self.ignored.is_some_and(|ignored| ignored.shape == shape)
             }
 
             fn solid(
@@ -791,12 +756,13 @@ macro_rules! controller2d {
                 hit: &WorldShapeCastHit2d<$point>,
                 sweep: Option<Vec2>,
             ) -> bool {
+                let surface = Surface {
+                    body: hit.body,
+                    shape: hit.shape,
+                };
                 if self.excluded == Some(hit.body)
-                    || self.ignored(hit.shape)
-                    || self
-                        .passages
-                        .binary_search_by_key(&hit.shape, |surface| surface.shape)
-                        .is_ok()
+                    || self.ignored == Some(surface)
+                    || self.passages.binary_search(&surface).is_ok()
                 {
                     return false;
                 }
@@ -957,32 +923,25 @@ macro_rules! controller2d {
                 }
                 self.collect_raw(position, self.rotation, self.margin)?;
                 if travel.is_none() {
+                    self.passages
+                        .retain(|surface| self.query.body_transform(surface.body).is_some());
                     self.scratch.candidates.clear();
                     self.scratch
                         .candidates
                         .extend(self.passages.iter().copied());
-                    if let Some(ignored) = &mut self.ignored
-                        && ignored.body.is_none()
-                    {
-                        ignored.body = self
-                            .scratch
-                            .hits
-                            .iter()
-                            .find(|hit| hit.shape == ignored.shape)
-                            .map(|hit| hit.body);
-                    }
                 }
-                let ignored = self.ignored.map(|ignored| ignored.shape);
+                let ignored = self.ignored;
                 self.scratch
                     .candidates
                     .extend(self.scratch.hits.iter().filter_map(|hit| {
-                        (self.excluded != Some(hit.body)
-                            && ignored != Some(hit.shape)
-                            && self.surfaces.get(hit.shape).is_some())
-                        .then_some(Surface {
-                            shape: hit.shape,
+                        let surface = Surface {
                             body: hit.body,
-                        })
+                            shape: hit.shape,
+                        };
+                        (self.excluded != Some(hit.body)
+                            && ignored != Some(surface)
+                            && self.surfaces.get(hit.shape).is_some())
+                        .then_some(surface)
                     }));
                 self.scratch.candidates.sort_unstable();
                 self.scratch.candidates.dedup();

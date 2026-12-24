@@ -20,12 +20,12 @@ Use +Z forward, +Y up and +X right. The probe starts at the hardpoint. A ray is 
 | Spring rate | 32,000 N/m | Static deflection under corner load |
 | Bump / rebound damping | 3,400 / 4,200 N·s/m | Compression and extension velocities |
 | Tire friction | 1 | Shared longitudinal and lateral budget |
-| `steer` / `driven` | false / false | Opt in per wheel |
+| `steer` | false | Opt in per wheel |
 
 ## Drive a rear axle
 
 1. Enable `vehicle`. Add a level road and give the box hull a density consistent with its volume.
-2. Steer the front pair and connect the rear pair to an open differential. Each driven wheel must appear exactly once.
+2. Steer the front pair and connect the rear pair to an open differential. Differentials determine which wheels receive engine torque. Each wheel can belong to at most one differential.
 3. Register before taking snapshots. Let the chassis settle, then feed the same throttle and steering on every fixed tick.
 
 ```rust
@@ -45,7 +45,6 @@ fn main() -> Result<(), PhysicsError> {
         .map(|(x, z)| {
             let mut wheel = WheelDesc3d::new(Vec3::new(x, 0., z));
             wheel.steer = z > 0.;
-            wheel.driven = z < 0.;
             wheel
         });
     let mut desc = VehicleDesc3d::new(wheels.into());

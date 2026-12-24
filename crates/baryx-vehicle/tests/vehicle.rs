@@ -85,7 +85,6 @@ fn settings(probe: WheelProbeMode) -> VehicleDesc3d {
             let mut wheel = WheelDesc3d::new(Vec3::new(x, 0.0, z));
             wheel.probe = probe;
             wheel.steer = i < 2;
-            wheel.driven = i >= 2;
             wheel.handbrake_torque = if i >= 2 { 2200.0 } else { 0.0 };
             wheel
         })

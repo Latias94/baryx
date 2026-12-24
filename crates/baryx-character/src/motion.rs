@@ -4,6 +4,7 @@ use crate::state::{
 };
 use alloc::vec::Vec;
 use baryx_foundation::{
+    error::PhysicsError,
     id::BodyId,
     math::{max_f32, min_f32, min_f64},
 };
@@ -279,16 +280,21 @@ struct Travel<V, P, R> {
 
 pub(crate) fn refresh_velocity<V: Vector, P: Position<V>>(
     state: &mut Runtime<V, P>,
-    velocity_at: impl FnOnce(BodyId, P) -> Option<V>,
-) {
-    if let Some(contact) = &mut state.support {
-        if let Some(velocity) = velocity_at(contact.body, contact.position) {
+    velocity_at: impl FnOnce(BodyId, P) -> Result<Option<V>>,
+) -> Result {
+    let mut next = *state;
+    if let Some(contact) = &mut next.support {
+        if let Some(velocity) = velocity_at(contact.body, contact.position)? {
+            finite(velocity.finite())?;
             contact.velocity = velocity.clean();
         } else {
-            state.velocity = (state.velocity + state.carry()).clean();
-            state.detach();
+            next.velocity = (state.velocity + state.carry()).clean();
+            next.detach();
         }
     }
+    finite((next.velocity + next.carry()).finite())?;
+    *state = next;
+    Ok(())
 }
 
 pub(crate) fn can_step<V: Vector, P: Position<V>>(
@@ -454,6 +460,7 @@ pub(crate) fn step<V: Vector, P: Position<V>>(
 }
 
 fn on_slope<V: Vector>(velocity: V, up: V, slope: V) -> V {
+    // Solve only the vertical component so climbing preserves horizontal input speed.
     let lateral = velocity.lateral(up);
     (lateral - up * (lateral.dot(slope) / slope.dot(up))).clean()
 }
@@ -464,6 +471,7 @@ fn recover<V: Vector, P: Position<V>>(
     scene: &mut impl Scene<V, P>,
     scratch: &mut Scratch<V, P>,
 ) -> Result<P> {
+    // Share one correction budget across contacts to avoid launching out of corners.
     let mut budget = cfg.margin() * cfg.recovery;
     for _ in 0..cfg.sweeps {
         scene.contacts(position, cfg.margin(), &mut scratch.hits)?;
@@ -596,15 +604,32 @@ pub(crate) fn install_ground<V: Vector, P: Position<V>>(
     state: &mut Runtime<V, P>,
     hit: Hit<V, P>,
     scene: &impl Scene<V, P>,
-) {
+) -> Result {
     let mut contact = hit.contact;
-    contact.velocity = scene
-        .velocity(contact.body, contact.position)
-        .unwrap_or(V::ZERO)
-        .clean();
+    contact.velocity = point_velocity(scene, contact, None)?;
+    land(cfg, state, state.position, contact)
+}
+
+// Manual assists preserve world velocity even when changing moving supports.
+fn land<V: Vector, P: Position<V>>(
+    cfg: Tuning<V>,
+    state: &mut Runtime<V, P>,
+    position: P,
+    contact: CharacterContact<V, P>,
+) -> Result {
     let velocity = state.velocity + state.carry();
-    set_ground(cfg, state, contact);
-    state.velocity = (velocity - state.carry()).clean();
+    let mut next = *state;
+    next.position = position;
+    set_ground(cfg, &mut next, contact);
+    next.velocity = (velocity - next.carry()).clean();
+    finite(
+        position.finite()
+            && contact.velocity.finite()
+            && next.velocity.finite()
+            && (next.velocity + next.carry()).finite(),
+    )?;
+    *state = next;
+    Ok(())
 }
 
 fn set_ground<V: Vector, P: Position<V>>(
@@ -626,13 +651,19 @@ fn point_velocity<V: Vector, P: Position<V>>(
     contact: CharacterContact<V, P>,
     dt: Option<f32>,
 ) -> Result<V> {
-    Ok(if let Some(dt) = dt {
-        scene.predicted_velocity(contact.body, contact.position, dt)?
+    let velocity = if let Some(dt) = dt {
+        scene
+            .predicted_velocity(contact.body, contact.position, dt)?
+            .unwrap_or(V::ZERO)
     } else {
-        scene.velocity(contact.body, contact.position)
-    }
-    .unwrap_or(V::ZERO)
-    .clean())
+        // A manual sweep has just confirmed this live contact. A missing point
+        // velocity here means the angular arm or the velocity overflowed.
+        scene
+            .velocity(contact.body, contact.position)
+            .ok_or(PhysicsError::NonFinite)?
+    };
+    finite(velocity.finite())?;
+    Ok(velocity.clean())
 }
 
 fn add_block<V: Vector, P: Copy>(
@@ -959,9 +990,12 @@ fn floor<V: Vector, P: Position<V>, S: Scene<V, P>>(
     if !walkable(cfg, hit) {
         return Ok(None);
     }
-    Ok((cfg.in_support_band(hit.contact.separation)
-        && (velocity - hit.contact.velocity).dot(cfg.up) <= 0.)
-        .then_some((snapped, hit.contact)))
+    let relative = velocity - hit.contact.velocity;
+    finite(relative.finite())?;
+    Ok(
+        (cfg.in_support_band(hit.contact.separation) && relative.dot(cfg.up) <= 0.)
+            .then_some((snapped, hit.contact)),
+    )
 }
 
 pub(crate) fn stick_to_floor<V: Vector, P: Position<V>>(
@@ -976,9 +1010,7 @@ pub(crate) fn stick_to_floor<V: Vector, P: Position<V>>(
     let Some((position, contact)) = floor(cfg, state.position, velocity, scene, None, None)? else {
         return Ok(false);
     };
-    state.position = position;
-    set_ground(cfg, state, contact);
-    state.velocity = (velocity - state.carry()).clean();
+    land(cfg, state, position, contact)?;
     Ok(true)
 }
 
@@ -1001,6 +1033,7 @@ pub(crate) fn stairs<V: Vector, P: Position<V>>(
     if blocking(scene, lifted, rotation, forward, None, |_| true)?.is_some() {
         return Ok(None);
     }
+    // Undo only the lift the ceiling allowed, then search the extra landing band.
     let down = -lift + cfg.step_extra;
     let Some((position, mut hit)) = sweep_down(cfg, lifted.shifted(forward), down, scene)? else {
         return Ok(None);

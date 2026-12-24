@@ -284,3 +284,33 @@ fn restore_rejects_an_asset_with_a_different_local_center() {
         Err(PhysicsError::InvalidParameter)
     );
 }
+
+#[test]
+fn filter_handles_recycled_slots_and_rejects_excess_capacity_before_creation() {
+    let mut world = World3d::new();
+    let asset = RagdollAsset3d::humanoid_preset().unwrap();
+    let before = world.state_digest(DigestMode::ExactInternal).unwrap();
+    assert!(matches!(
+        RagdollPool3d::new(&mut world, asset.clone(), usize::MAX, drop_pose()),
+        Err(PhysicsError::CapacityExceeded)
+    ));
+    assert_eq!(
+        world.state_digest(DigestMode::ExactInternal).unwrap(),
+        before
+    );
+    let old: Vec<_> = (0..32)
+        .map(|_| world.create_body(BodyDesc3d::default()).unwrap())
+        .collect();
+    for &id in old.iter().step_by(2) {
+        world.destroy_body(id).unwrap();
+    }
+    let pool = RagdollPool3d::new(&mut world, asset.clone(), 2, drop_pose()).unwrap();
+    let filter = pool.collision_filter();
+    let first = pool.instance(0).unwrap().body_ids();
+    let other = pool.instance(1).unwrap().body_ids();
+    for &(a, b) in asset.disabled_pairs() {
+        assert!(!filter.should_collide_bodies(first[b], first[a]));
+        assert!(filter.should_collide_bodies(first[a], other[b]));
+        assert!(filter.should_collide_bodies(old[first[a].index as usize], first[b]));
+    }
+}

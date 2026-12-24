@@ -433,3 +433,120 @@ fn controller_and_snapshot_reject_noncanonical_null_and_even_handles() {
         }
     }
 }
+
+#[test]
+fn filters_and_world_precision_rebases_are_part_of_rollback() {
+    filter_contract!(CharacterSettings3d, CharacterVirtual3d, Vec3::ZERO);
+    let start = Vec3::X * f32::MAX;
+    let mut player = CharacterVirtual3d::new(Default::default(), start).unwrap();
+    assert_eq!(player.shift_origin(-start), Err(PhysicsError::NonFinite));
+    assert_eq!(
+        player.on_shift_origin_3d((-start).to_dvec3()),
+        Err(PhysicsError::NonFinite)
+    );
+    assert_eq!(player.position(), start);
+    #[cfg(feature = "f64-world")]
+    {
+        use baryx_character::CharacterVirtual3dF64;
+        use baryx_foundation::math::DVec3;
+        filter_contract!(CharacterSettings3d, CharacterVirtual3dF64, DVec3::ZERO);
+        let start = DVec3::new(50_000.125_001, 0., 0.);
+        let delta = DVec3::new(50_000.125, 0., 0.);
+        let mut player = CharacterVirtual3dF64::new(Default::default(), delta).unwrap();
+        player.shift_origin(start).unwrap();
+        assert_eq!(player.position().x, delta.x - start.x);
+    }
+}
+
+#[test]
+fn proxy_and_dt_preflight_leave_controller_and_command_stream_untouched() {
+    let mut world = World3d::new();
+    let proxy = world
+        .create_body(BodyDesc3d::dynamic_at(Vec3::ZERO))
+        .unwrap();
+    let mut player = CharacterVirtual3d::new(
+        CharacterSettings3d {
+            enable_inner_body: Some(proxy),
+            ..Default::default()
+        },
+        Vec3::Y,
+    )
+    .unwrap();
+    let mut before = Vec::new();
+    player.capture_state(&mut before);
+    for (kind, enabled, dt) in [
+        (BodyType::Dynamic, true, DT),
+        (BodyType::Static, true, DT),
+        (BodyType::Kinematic, false, DT),
+        (BodyType::Kinematic, true, 1e-9),
+        (BodyType::Kinematic, true, 1001.),
+    ] {
+        world.set_body_type(proxy, kind).unwrap();
+        world.set_body_enabled(proxy, enabled).unwrap();
+        let query = world.sync_queries().unwrap();
+        let mut commands = CommandBuffer3d::default();
+        assert_eq!(
+            player.update(dt, GRAVITY, &query, &mut commands),
+            Err(PhysicsError::InvalidParameter)
+        );
+        let mut after = Vec::new();
+        player.capture_state(&mut after);
+        assert_eq!(before, after);
+        world.apply_batch_ordered(&mut [commands]).unwrap();
+        assert_eq!(world.pending_kinematic_target(proxy), None);
+    }
+}
+
+#[test]
+fn manual_assists_publish_the_final_proxy_pose() {
+    let mut world = World3d::new();
+    floor(&mut world);
+    slab(&mut world, Vec3::new(1., 0.1, 0.), Vec3::new(1., 0.1, 2.));
+    let proxy = world
+        .create_body(BodyDesc3d::kinematic_at(Vec3::ZERO))
+        .unwrap();
+    let query = world.sync_queries().unwrap();
+    let mut player = CharacterVirtual3d::new(
+        CharacterSettings3d {
+            enable_inner_body: Some(proxy),
+            ..Default::default()
+        },
+        Vec3::new(-0.6, 1., 0.),
+    )
+    .unwrap();
+    assert!(player.stick_to_floor(&query).unwrap());
+    assert!(player.walk_stairs(Vec3::X, &query).unwrap());
+    let crouch = player.register_shape(cuboid(Vec3::splat(0.25))).unwrap();
+    assert!(player.set_shape(crouch, &query).unwrap());
+    let mut commands = CommandBuffer3d::default();
+    player.sync_inner_body(&query, &mut commands).unwrap();
+    world.apply_batch_ordered(&mut [commands]).unwrap();
+    assert_eq!(
+        world.pending_kinematic_target(proxy),
+        Some(BodyPose3d::new(player.position(), player.rotation()))
+    );
+}
+
+#[test]
+fn support_velocity_overflow_is_atomic() {
+    let mut world = World3d::new();
+    let platform = moving_platform(&mut world, Vec3::new(3., 0.25, 3.));
+    let mut player = CharacterVirtual3d::new(Default::default(), Vec3::Y).unwrap();
+    assert!(
+        player
+            .stick_to_floor(&world.sync_queries().unwrap())
+            .unwrap()
+    );
+    let speed = Vec3::X * f32::MAX;
+    player.set_relative_velocity(speed).unwrap();
+    world.set_body_linear_velocity(platform, speed).unwrap();
+    let mut before = Vec::new();
+    player.capture_state(&mut before);
+    assert_eq!(
+        player.update_ground_velocity(&world.sync_queries().unwrap()),
+        Err(PhysicsError::NonFinite)
+    );
+    let mut after = Vec::new();
+    player.capture_state(&mut after);
+    assert_eq!(before, after);
+}

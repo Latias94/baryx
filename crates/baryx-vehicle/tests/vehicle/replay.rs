@@ -220,3 +220,55 @@ fn origin_rebase_moves_only_world_space_fields_and_is_rollback_state() {
     assert_eq!(car.wheel_state(0).unwrap(), wheel);
     assert_eq!(digest(&w), before);
 }
+
+#[test]
+fn final_checkpoint_includes_this_ticks_wheel_loads() {
+    let mut w = World3d::try_with_config(
+        -Vec3::Y * G,
+        SolverConfig {
+            enable_determinism_log: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    floor(&mut w);
+    let mut car = car(
+        &mut w,
+        BodyDesc3d::dynamic_at(Vec3::Y * RIDE),
+        settings(WheelProbeMode::Raycast),
+    );
+    let mut snap = World3dSnapshot::default();
+    w.capture_snapshot(&mut snap);
+    assert_eq!(car.wheel_state(0).unwrap().suspension_force, 0.);
+    car.prepare_step(&mut w, DT, input(0)).unwrap();
+    let load = car.wheel_state(0).unwrap().suspension_force;
+    assert!(load > 0.);
+    w.step(DT).unwrap();
+    let expected = w.last_determinism_log().entries().to_vec();
+    assert_eq!(
+        expected.last().unwrap().stage,
+        foundation::hash::DeterminismStage::PostSleepAndEvents
+    );
+    w.restore_snapshot(&snap).unwrap();
+    car.step(&mut w, DT, input(0)).unwrap();
+    assert_eq!(car.wheel_state(0).unwrap().suspension_force, load);
+    assert_eq!(w.last_determinism_log().entries(), expected);
+}
+
+#[cfg(feature = "f64-world")]
+#[test]
+fn rebase_keeps_sub_float_wheel_offsets() {
+    let mut w = World3dF64::new();
+    let origin = DVec3::new(50_000.125_001, 0., 0.);
+    let car = car(
+        &mut w,
+        BodyDesc3d::dynamic_at(origin),
+        settings(WheelProbeMode::Raycast),
+    );
+    let wheel = car.wheel_state(0).unwrap();
+    car.shift_origin(origin).unwrap();
+    assert_eq!(
+        car.wheel_state(0).unwrap().world_wheel_transform.p.x,
+        wheel.world_wheel_transform.p.x - origin.x
+    );
+}

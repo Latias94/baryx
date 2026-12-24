@@ -37,6 +37,26 @@ character_settings!(
 /// After updating, submit the caller's command stream with the world's ordered batch API.
 /// For an optional inner body, create a kinematic body and manage its fixtures in the host.
 /// The controller submits the body's target pose.
+///
+/// Reuse the command buffer and controller to retain sweep and contact capacity on steady ticks.
+///
+/// ```
+/// # use baryx_3d::{PhysicsError, Vec3, World3d, CommandBuffer3d};
+/// # use baryx_character::CharacterVirtual3d;
+/// # fn main() -> Result<(), PhysicsError> {
+/// let mut world = World3d::new();
+/// let mut player = CharacterVirtual3d::new(Default::default(), Vec3::ZERO)?;
+/// player.set_relative_velocity(Vec3::X)?;
+/// let mut commands = CommandBuffer3d::default();
+/// player.update(0.01, Vec3::ZERO, &world.sync_queries()?, &mut commands)?;
+/// assert!(player.position().x > 0.0);
+/// # Ok(()) }
+/// ```
+///
+/// # Errors
+///
+/// Construction rejects invalid settings and nonfinite positions. Updates require a duration
+/// in `1e-8..=1e3` seconds and a live, enabled kinematic body when a proxy is configured.
 pub struct CharacterVirtual3d<P: WorldPos3 = Vec3> {
     cfg: Tuning<Vec3>,
     filter: QueryFilter3d,
@@ -85,11 +105,7 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
         let mut digest = CanonicalHasher::new("baryx.character.3d.v1");
         digest.word(size_of::<P>() as u32);
         cfg.write(&mut digest);
-        digest.word(filter.collision.memberships);
-        digest.word(filter.collision.filters);
-        digest.word(filter.sensor_mode as u32);
-        digest.word(u32::from(filter.body_types));
-        digest.wide(filter.exclude_body.unwrap_or(BodyId::NULL).raw());
+        settings.write_filter(&mut digest);
         digest.wide(proxy.unwrap_or(BodyId::NULL).raw());
         Ok(Self {
             cfg,
@@ -107,15 +123,45 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
 
     controller_accessors!(P, Vec3, Shape3d, Quat, CharacterContact3d<P>);
 
+    /// Subtracts a world-precision delta from the character and cached support atomically.
+    pub fn shift_origin(&mut self, delta: P) -> Result {
+        self.on_shift_origin_3d(delta.to_dvec3())
+    }
+
+    fn validate_proxy(&self, query: &QueryView3d<'_, P>) -> Result {
+        if let Some(body) = self.proxy {
+            let kind = query.body_type(body).ok_or(PhysicsError::InvalidHandle)?;
+            check(kind == BodyType::Kinematic && query.is_body_enabled(body) == Some(true))?;
+        }
+        Ok(())
+    }
+
+    /// Queues the current pose after manual stairs, floor snap or shape changes.
+    /// Call once after the last successful edit. Without an inner body this is a no-op.
+    pub fn sync_inner_body(
+        &self,
+        query: &QueryView3d<'_, P>,
+        commands: &mut CommandBuffer3d<P>,
+    ) -> Result {
+        self.validate_proxy(query)?;
+        if let Some(body) = self.proxy {
+            commands.push(
+                body,
+                BodyWrite3d::Target(self.state.position, self.rotation),
+            );
+        }
+        Ok(())
+    }
+
     /// Refreshes the cached support velocity using the platform's linear and angular velocity.
-    pub fn update_ground_velocity(&mut self, query: &QueryView3d<'_, P>) {
+    pub fn update_ground_velocity(&mut self, query: &QueryView3d<'_, P>) -> Result {
         motion::refresh_velocity(&mut self.state, |body, point| {
             if query.is_body_enabled(body) == Some(true) {
-                query.velocity_at_point(body, point)
+                query.try_velocity_at_point(body, point).map(Some)
             } else {
-                None
+                Ok(None)
             }
-        });
+        })
     }
 
     /// Runs recovery, swept sliding, ground selection and pushing without stair or floor assists.
@@ -149,13 +195,8 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
         commands: &mut CommandBuffer3d<P>,
     ) -> Result {
         finite(dt.is_finite() && gravity.is_finite())?;
-        check(dt > 0.)?;
-        if self
-            .proxy
-            .is_some_and(|body| query.body_transform(body).is_none())
-        {
-            return Err(PhysicsError::InvalidHandle);
-        }
+        check((1e-8..=1e3).contains(&dt))?;
+        self.validate_proxy(query)?;
         let shape = &self.profiles[self.state.profile.0 as usize].shape;
         let mut scene =
             self.query_scratch
@@ -182,7 +223,9 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
     }
 
     /// Tries a swept stair transition from the current pose. Returns false if any leg is blocked.
+    /// After success, call [Self::sync_inner_body] if using a proxy.
     pub fn walk_stairs(&mut self, displacement: Vec3, query: &QueryView3d<'_, P>) -> Result<bool> {
+        self.validate_proxy(query)?;
         finite(displacement.length_squared().is_finite())?;
         if !self.can_walk_stairs(displacement) {
             return Ok(false);
@@ -199,13 +242,17 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
         else {
             return Ok(false);
         };
-        self.state.position = position;
-        motion::install_ground(self.cfg, &mut self.state, contact, &scene);
+        let mut state = self.state;
+        state.position = position;
+        motion::install_ground(self.cfg, &mut state, contact, &scene)?;
+        self.state = state;
         Ok(true)
     }
 
     /// Tries a downward support sweep, preserving world-space velocity and active jumps.
+    /// After success, call [Self::sync_inner_body] if using a proxy.
     pub fn stick_to_floor(&mut self, query: &QueryView3d<'_, P>) -> Result<bool> {
+        self.validate_proxy(query)?;
         let mut scene = self.query_scratch.bind(
             query,
             &self.profiles[self.state.profile.0 as usize].shape,
@@ -217,7 +264,9 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
     }
 
     /// Tries a registered shape at the same foot height. A blocked swap changes no state.
+    /// After success, call [Self::sync_inner_body] if using a proxy.
     pub fn set_shape(&mut self, id: CharacterShapeId, query: &QueryView3d<'_, P>) -> Result<bool> {
+        self.validate_proxy(query)?;
         let shape = &self
             .profiles
             .get(id.0 as usize)
@@ -285,14 +334,7 @@ impl<P: WorldPos3> WorldExtension for CharacterVirtual3d<P> {
     extension_payload!();
 
     fn on_shift_origin_3d(&mut self, delta: baryx_3d::DVec3) -> Result {
-        self.state.rebase(|p| {
-            let p = p.to_dvec3();
-            P::from_dvec3(baryx_3d::DVec3::new(
-                p.x - delta.x,
-                p.y - delta.y,
-                p.z - delta.z,
-            ))
-        })
+        self.state.rebase(|p| P::from_dvec3(p.to_dvec3() - delta))
     }
 }
 

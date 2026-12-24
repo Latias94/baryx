@@ -350,7 +350,6 @@ pub fn vehicle(f: &mut Frame) -> Result {
     let wheels = [(-0.82, 1.25), (0.82, 1.25), (-0.82, -1.25), (0.82, -1.25)].map(|(x, z)| {
         let mut wheel = WheelDesc3d::new(Vec3::new(x, 0.0, z));
         wheel.steer = z > 0.0;
-        wheel.driven = z < 0.0;
         wheel
     });
     let mut desc = VehicleDesc3d::new(wheels.into());
@@ -439,7 +438,11 @@ pub fn joints_bridge(f: &mut Frame) -> Result {
     )?;
     // Pre-sagged 7-plank catenary curve avoids zero-slack toggle ringing while keeping anchors exact.
     let angles = [-0.27_f32, -0.18, -0.09, 0.0, 0.09, 0.18, 0.27];
-    let half_span: f32 = angles.iter().map(|a| a.cos()).sum::<f32>() * 0.5;
+    let half_span: f32 = angles
+        .iter()
+        .map(|&a| foundation::math::sin_cos(a).1)
+        .sum::<f32>()
+        * 0.5;
     let pillar_y = 1.22;
     let anchor_y = 2.34;
     let left = block(
@@ -457,7 +460,8 @@ pub fn joints_bridge(f: &mut Frame) -> Result {
     let mut center_plank = left;
     let mut cursor = Vec3::new(-half_span, anchor_y, 0.0);
     for (i, &angle) in angles.iter().enumerate() {
-        let dir = Vec3::new(angle.cos(), angle.sin(), 0.0);
+        let (sin, cos) = foundation::math::sin_cos(angle);
+        let dir = Vec3::new(cos, sin, 0.0);
         let center = cursor + dir * 0.5;
         let mut desc = BodyDesc3d::dynamic_at(center);
         desc.rotation = Quat::from_axis_angle(Vec3::Z, angle);

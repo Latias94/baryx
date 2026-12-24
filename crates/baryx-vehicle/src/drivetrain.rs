@@ -296,7 +296,6 @@ mod tests {
 
     fn driven_axle() -> VehicleDesc3d {
         let mut wheel = WheelDesc3d::new(Vec3::ZERO);
-        wheel.driven = true;
         wheel.inertia = 1.0;
         let mut desc = VehicleDesc3d::new(vec![wheel; 2]);
         desc.differentials.push(DifferentialDesc {

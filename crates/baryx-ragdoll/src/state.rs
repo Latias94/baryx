@@ -211,10 +211,44 @@ fn take_words(bytes: &mut &[u8]) -> Res<[u32; 4]> {
     }))
 }
 
+// A pool and its world share one preparation marker. The first slot's guard
+// serializes the three words just like a pose, including on 32-bit targets.
+pub(crate) struct PoolState {
+    pub(crate) slots: Box<[Arc<SlotState>]>,
+    tick: [AtomicU32; 3],
+}
+
+impl PoolState {
+    pub(crate) fn new(slots: Box<[Arc<SlotState>]>) -> Self {
+        Self {
+            slots,
+            tick: Default::default(),
+        }
+    }
+
+    pub(crate) fn prepared_tick(&self) -> Option<u64> {
+        let _guard = self.slots[0].lock();
+        let [present, lo, hi] = self.tick.each_ref().map(|v| v.load(Ordering::Relaxed));
+        (present != 0).then_some(u64::from(lo) | (u64::from(hi) << 32))
+    }
+
+    pub(crate) fn set_prepared_tick(&self, tick: Option<u64>) {
+        let _guard = self.slots[0].lock();
+        for (dst, word) in self.tick.iter().zip(tick_words(tick)) {
+            dst.store(word, Ordering::Relaxed);
+        }
+    }
+}
+
+fn tick_words(tick: Option<u64>) -> [u32; 3] {
+    let raw = tick.unwrap_or_default();
+    [u32::from(tick.is_some()), raw as u32, (raw >> 32) as u32]
+}
+
 pub(crate) struct PoolExtension {
     pub(crate) id: u32,
     pub(crate) topology: [u8; 32],
-    pub(crate) slots: Box<[Arc<SlotState>]>,
+    pub(crate) state: Arc<PoolState>,
 }
 
 impl WorldExtension for PoolExtension {
@@ -222,9 +256,17 @@ impl WorldExtension for PoolExtension {
         self.id
     }
 
+    fn schema_version(&self) -> u32 {
+        2
+    }
+
     fn capture_tier1(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.topology);
-        for slot in &self.slots {
+        for word in tick_words(self.state.prepared_tick()) {
+            out.extend_from_slice(&word.to_le_bytes());
+        }
+        out.extend_from_slice(&0_u32.to_le_bytes());
+        for slot in &self.state.slots {
             slot.lock()
                 .visit(|word| out.extend_from_slice(&word.to_le_bytes()));
         }
@@ -235,13 +277,19 @@ impl WorldExtension for PoolExtension {
             .split_first_chunk::<32>()
             .ok_or(PhysicsError::InvalidParameter)?;
         check(topology == &self.topology)?;
+        let mut bytes = bytes;
+        let [present, lo, hi, reserved] = take_words(&mut bytes)?;
+        check(reserved == 0)?;
+        let tick = (present != 0).then_some(u64::from(lo) | (u64::from(hi) << 32));
+        check(tick_words(tick) == [present, lo, hi])?;
         for write in [false, true] {
             let mut cursor = bytes;
-            for slot in &self.slots {
+            for slot in &self.state.slots {
                 slot.decode(&mut cursor, write)?;
             }
             check(cursor.is_empty())?;
         }
+        self.state.set_prepared_tick(tick);
         Ok(())
     }
 
@@ -249,7 +297,10 @@ impl WorldExtension for PoolExtension {
         for &word in self.topology.as_chunks::<4>().0 {
             hasher.push_u32(u32::from_le_bytes(word));
         }
-        for slot in &self.slots {
+        for word in tick_words(self.state.prepared_tick()) {
+            hasher.push_u32(word);
+        }
+        for slot in &self.state.slots {
             slot.lock().visit(|word| hasher.push_u32(word));
         }
     }

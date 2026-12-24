@@ -32,6 +32,28 @@ const DISCARD_TRIAL: PhysicsError = PhysicsError::ConcaveDynamicBody;
 ///
 /// Keep a controller alongside its world throughout rollback. Registration
 /// changes the world's extension schema, so take ring snapshots after setup.
+///
+/// Steady ticks reuse the probe buffers, tire solver and rollback checkpoint.
+///
+/// ```
+/// # use baryx_3d::{World3d, BodyDesc3d, Shape3d, ShapeDesc3d, Box3d, PhysicsError, Vec3};
+/// # use baryx_vehicle::{VehicleController3d, VehicleDesc3d, WheelDesc3d};
+/// # fn main() -> Result<(), PhysicsError> {
+/// let mut world = World3d::new();
+/// let body = world.create_body(BodyDesc3d::dynamic_at(Vec3::Y))?;
+/// let hull = Shape3d::Box(Box3d::try_new(Vec3::new(0.8, 0.2, 1.5))?);
+/// world.attach_shape(body, ShapeDesc3d::new(hull))?;
+/// let axle = [-0.8, 0.8].map(|x| WheelDesc3d::new(Vec3::X * x));
+/// let mut car = VehicleController3d::register(&mut world, 1, body, VehicleDesc3d::new(axle.into()))?;
+/// car.step(&mut world, 1.0 / 60.0, Default::default())?;
+/// assert!(!car.wheel_state(0)?.grounded);
+/// # Ok(()) }
+/// ```
+///
+/// # Errors
+///
+/// Registration requires a movable dynamic chassis, valid axles and a unique extension ID.
+/// A duplicate preparation fails. A failed [Self::step] restores both loads and telemetry.
 pub struct VehicleController3d<P: WorldPos3 = Vec3> {
     chassis: BodyId,
     desc: VehicleDesc3d,
@@ -143,7 +165,7 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
 
     /// Rebases cached world witnesses and mesh poses by subtracting the origin
     /// delta. Call this when rebasing bodies through the public pose API.
-    pub fn shift_origin(&self, delta: Vec3) -> Result {
+    pub fn shift_origin(&self, delta: P) -> Result {
         self.shared.shift_origin(delta.to_dvec3())
     }
 
@@ -192,7 +214,8 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
         finite(dt.is_finite())?;
         require((1.0e-8..=1.0e3).contains(&dt))?;
         input.validate(&self.desc.transmission)?;
-        let mut frame = self.shared.load()?;
+        let previous = self.shared.load()?;
+        let mut frame = previous.clone();
         let tick = world.step_index();
         require(frame.prepared_tick != Some(tick))?;
         let pose = world
@@ -238,24 +261,34 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
             wheel.spin_angle = flush_subnormal_f32(angle);
         }
 
-        world.try_core_transaction(&mut self.checkpoint, |world| {
+        frame.prepared_tick = Some(tick);
+        for (&desc, wheel) in self.desc.wheels.iter().zip(&mut frame.wheels) {
+            wheel.world_wheel_transform = patch::mesh_pose(pose, desc, wheel)?;
+        }
+        let result = world.try_core_transaction(&mut self.checkpoint, |world| {
             world.commit_static_chunks()?;
             world.sync_queries()?;
             self.contacts.submit(world, self.chassis, &frame)?;
+            // The host hashes extensions during the step. Publish the same sample as
+            // prepare_step, then refresh only the render poses after integration.
+            self.shared.store(&frame);
             if let Some(scheduler) = scheduler {
                 world.step_with_scheduler(dt, scheduler)?;
-            }
-            let final_pose = world
-                .body_transform(self.chassis)
-                .ok_or(PhysicsError::InvalidHandle)?;
-            for (&desc, wheel) in self.desc.wheels.iter().zip(&mut frame.wheels) {
-                wheel.world_wheel_transform = patch::mesh_pose(final_pose, desc, wheel)?;
+                let final_pose = world
+                    .body_transform(self.chassis)
+                    .ok_or(PhysicsError::InvalidHandle)?;
+                for (&desc, wheel) in self.desc.wheels.iter().zip(&mut frame.wheels) {
+                    wheel.world_wheel_transform = patch::mesh_pose(final_pose, desc, wheel)?;
+                }
+                self.shared.store(&frame);
             }
             Ok(())
-        })?;
-        frame.prepared_tick = Some(tick);
-        self.shared.store(&frame);
-        Ok(())
+        });
+        // Core checkpoints deliberately exclude registered extensions.
+        if result.is_err() {
+            self.shared.store(&previous);
+        }
+        result
     }
 }
 

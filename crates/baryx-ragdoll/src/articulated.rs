@@ -184,41 +184,40 @@ impl ArticulatedRagdoll3d {
     ) -> Res {
         check(local_poses.len() == self.links.len())?;
         let gains = gains.validated()?;
-        for &pose in local_poses {
-            transform(pose)?;
-        }
-        world.articulation_link(self.id, 0)?;
-        for ((&link, bone), &pose) in self.links.iter().zip(self.asset.bones()).zip(local_poses) {
-            let Some(joint) = bone.joint else { continue };
-            let target = joint.target(rotation(pose.q)?);
-            let target_pos = match joint.limits {
-                RagdollJointLimits3d::Revolute { angle }
-                | RagdollJointLimits3d::SwingTwist {
-                    swing: 0.0,
-                    twist: angle,
-                } => Vec3::X * clamp_angle(target.twist_angle(Vec3::X), angle.0, angle.1),
-                RagdollJointLimits3d::SwingTwist { .. } => rotvec(target),
-            };
-            let gains = gains.limited_by(joint.drive);
-            let drive = (gains.max_torque > 0.0).then_some(Drive {
-                stiffness: gains.stiffness,
-                damping: gains.damping,
-                max_force: gains.max_torque,
-                target_pos,
-                target_vel: Vec3::ZERO,
+        transform(local_poses[0])?;
+        let targets = self.asset.bones()[1..]
+            .iter()
+            .zip(&local_poses[1..])
+            .map(|(bone, &pose)| {
+                let joint = bone.joint.ok_or(PhysicsError::InvalidParameter)?;
+                let target = joint.target(transform(pose)?.q);
+                let target_pos = match joint.limits {
+                    RagdollJointLimits3d::Revolute { angle }
+                    | RagdollJointLimits3d::SwingTwist {
+                        swing: 0.0,
+                        twist: angle,
+                    } => Vec3::X * clamp_angle(target.twist_angle(Vec3::X), angle.0, angle.1),
+                    RagdollJointLimits3d::SwingTwist { .. } => rotvec(target),
+                };
+                let gains = gains.limited_by(joint.drive);
+                let drive = (gains.max_torque > 0.0).then_some(Drive {
+                    stiffness: gains.stiffness,
+                    damping: gains.damping,
+                    max_force: gains.max_torque,
+                    target_pos,
+                    target_vel: Vec3::ZERO,
+                });
+                Ok(drive)
             });
-            world.set_articulation_joint_drive(link, drive)?;
-        }
-        Ok(())
+        world.set_articulation_targets(self.id, targets)
     }
 
     /// Disables all motors while retaining joint limits and collision shapes.
     pub fn clear_active_target<P: WorldPos3>(&self, world: &mut World3dCore<P>) -> Res {
-        world.articulation_link(self.id, 0)?;
-        for &link in &self.links[1..] {
-            world.set_articulation_joint_drive(link, None)?;
-        }
-        Ok(())
+        world.set_articulation_targets(
+            self.id,
+            core::iter::repeat_n(Ok(None), self.links.len() - 1),
+        )
     }
 
     /// Retires this tree and its colliders. Do not call while replaying its topology.

@@ -163,3 +163,36 @@ fn articulated_poses_keep_high_precision_origin() {
         .unwrap();
     assert!(output[0].p.length() < 1e-6);
 }
+
+#[test]
+fn batched_drives_validate_the_last_link_before_changing_the_first() {
+    let mut world = World3d::new();
+    let asset = RagdollAsset3d::humanoid_preset().unwrap();
+    let mut poses: Vec<_> = asset.bones().iter().map(|bone| bone.bind_pose).collect();
+    let tree = ArticulatedRagdoll3d::spawn(&mut world, asset, drop_pose()).unwrap();
+    let digest = |world: &World3d| world.state_digest(DigestMode::ExactInternal).unwrap();
+    let passive = digest(&world);
+    tree.set_active_target(&mut world, &poses, drive()).unwrap();
+    let active = digest(&world);
+    assert_ne!(passive, active);
+    poses.last_mut().unwrap().q.w = f32::NAN;
+    assert_eq!(
+        tree.set_active_target(
+            &mut world,
+            &poses,
+            RagdollDrive3d {
+                stiffness: 0.,
+                ..drive()
+            }
+        ),
+        Err(PhysicsError::NonFinite)
+    );
+    assert_eq!(digest(&world), active);
+    assert_eq!(
+        world.set_articulation_targets(tree.id(), [Ok(None)]),
+        Err(PhysicsError::InvalidParameter)
+    );
+    assert_eq!(digest(&world), active);
+    tree.clear_active_target(&mut world).unwrap();
+    assert_eq!(digest(&world), passive);
+}

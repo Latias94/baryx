@@ -88,6 +88,19 @@ macro_rules! character_settings {
                 Ok(self)
             }
 
+            fn write_filter(&self, digest: &mut CanonicalHasher) {
+                let filter = self.filter;
+                digest.word(filter.collision.memberships);
+                digest.word(filter.collision.filters);
+                digest.word(filter.sensor_mode as u32);
+                digest.word(u32::from(filter.body_types));
+                digest.wide(filter.exclude_body.unwrap_or(BodyId::NULL).raw());
+                for body in filter.excluded_bodies {
+                    digest.wide(body.unwrap_or(BodyId::NULL).raw());
+                }
+                digest.wide(filter.exclude_shape.unwrap_or(ShapeId::NULL).raw());
+            }
+
             fn tuning(&self) -> Result<Tuning<$vec>> {
                 finite(self.mass.is_finite())?;
                 check(self.mass > 0. && self.filter.body_types & !7 == 0)?;
@@ -96,6 +109,16 @@ macro_rules! character_settings {
                         .filter
                         .exclude_body
                         .is_some_and(|body| !live_body(body))
+                    || self
+                        .filter
+                        .excluded_bodies
+                        .iter()
+                        .flatten()
+                        .any(|&body| !live_body(body))
+                    || self
+                        .filter
+                        .exclude_shape
+                        .is_some_and(|shape| !live_shape(shape))
                 {
                     return Err(PhysicsError::InvalidHandle);
                 }

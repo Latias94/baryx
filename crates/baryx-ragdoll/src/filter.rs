@@ -1,13 +1,35 @@
-use alloc::vec::Vec;
-use baryx_3d::{BodyId, PureParallelContactFilter, ShapeId};
+use crate::{RagdollAsset3d, math::Res};
+use alloc::{sync::Arc, vec::Vec};
+use baryx_3d::{BodyId, PhysicsError, PureParallelContactFilter, ShapeId};
 
-/// A pure contact predicate keyed by full generational body IDs, not collision layers.
+/// A pure contact predicate keyed by full generational body IDs.
 ///
-/// The filter includes all pool slots, even parked ones. Its lookups are allocation-free,
-/// symmetric, and do not lock or consult the rollback state.
+/// Includes parked slots. Clones share the immutable asset and the instance's existing
+/// body handles. Queries neither allocate nor lock the rollback state.
 #[derive(Clone, Debug, Default)]
 pub struct RagdollCollisionFilter {
-    pairs: Vec<(BodyId, BodyId)>,
+    slots: Vec<Slot>,
+}
+
+#[derive(Clone, Debug)]
+struct Slot {
+    asset: RagdollAsset3d,
+    bodies: Arc<[BodyId]>,
+    low: u32,
+    high: u32,
+    prefix_high: u32,
+}
+
+impl Slot {
+    fn bone(&self, body: BodyId) -> Option<usize> {
+        // Fresh allocations are consecutive. Recycled handles can be in arbitrary order.
+        let offset = (body.index - self.low) as usize;
+        if self.bodies.get(offset) == Some(&body) {
+            Some(offset)
+        } else {
+            self.bodies.iter().position(|&id| id == body)
+        }
+    }
 }
 
 impl RagdollCollisionFilter {
@@ -16,29 +38,70 @@ impl RagdollCollisionFilter {
         Self::default()
     }
 
-    /// Adds another pool's precomputed pairs. Call during setup, not from a step callback.
+    /// Includes another pool's immutable slot records during setup.
     pub fn include(&mut self, other: &Self) {
-        self.pairs.extend_from_slice(&other.pairs);
-        self.pairs.sort_unstable();
-        self.pairs.dedup();
+        self.slots.extend_from_slice(&other.slots);
+        self.index_slots();
     }
 
     /// Tests a pair of bodies without allocating or consulting world state.
     pub fn should_collide_bodies(&self, first: BodyId, second: BodyId) -> bool {
-        self.pairs.binary_search(&ordered(first, second)).is_err()
+        let low = first.index.min(second.index);
+        let high = first.index.max(second.index);
+        let end = self.slots.partition_point(|slot| slot.low <= low);
+        for slot in self.slots[..end].iter().rev() {
+            // Overlapping ranges are possible after recycling. Stop once no earlier
+            // range can contain both handles, even if this slot has a hole.
+            if slot.prefix_high < high {
+                break;
+            }
+            if slot.high >= high
+                && let Some(a) = slot.bone(first)
+                && let Some(b) = slot.bone(second)
+                && slot
+                    .asset
+                    .disabled_pairs()
+                    .binary_search(&(a.min(b), a.max(b)))
+                    .is_ok()
+            {
+                return false;
+            }
+        }
+        true
     }
 
-    pub(crate) fn from_pairs(pairs: impl Iterator<Item = (BodyId, BodyId)>) -> Self {
-        let mut pairs: Vec<_> = pairs
-            .map(|(first, second)| ordered(first, second))
-            .collect();
-        pairs.sort_unstable();
-        Self { pairs }
+    pub(crate) fn with_capacity(capacity: usize) -> Res<Self> {
+        let mut slots = Vec::new();
+        slots
+            .try_reserve_exact(capacity)
+            .map_err(|_| PhysicsError::CapacityExceeded)?;
+        Ok(Self { slots })
     }
-}
 
-fn ordered(first: BodyId, second: BodyId) -> (BodyId, BodyId) {
-    (first.min(second), first.max(second))
+    pub(crate) fn add_slot(&mut self, asset: &RagdollAsset3d, bodies: &Arc<[BodyId]>) {
+        let mut low = u32::MAX;
+        let mut high = 0;
+        for body in bodies.iter() {
+            low = low.min(body.index);
+            high = high.max(body.index);
+        }
+        self.slots.push(Slot {
+            asset: asset.clone(),
+            bodies: bodies.clone(),
+            low,
+            high,
+            prefix_high: high,
+        });
+    }
+
+    pub(crate) fn index_slots(&mut self) {
+        self.slots.sort_unstable_by_key(|slot| slot.low);
+        let mut high = 0;
+        for slot in &mut self.slots {
+            high = high.max(slot.high);
+            slot.prefix_high = high;
+        }
+    }
 }
 
 impl PureParallelContactFilter for RagdollCollisionFilter {

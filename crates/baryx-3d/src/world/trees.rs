@@ -294,6 +294,16 @@ impl<P: WorldPos3> World3dCore<P> {
     pub fn articulation_joint_state(&self, id: ArticulationLinkId) -> Res<JointState> {
         self.s.trees.get(id.0)?.tree.joint_state(id.1)
     }
+    /// Atomically replaces all child drives in link order, excluding the base.
+    /// See [ArticulationTree::set_targets] for the input format.
+    pub fn set_articulation_targets(
+        &mut self,
+        id: ArticulationId,
+        targets: impl IntoIterator<Item = Res<Option<Drive>>>,
+    ) -> Res {
+        self.s.trees.get_mut(id)?.tree.set_targets(targets)
+    }
+
     /// Configure a joint motor, or disable it with None.
     pub fn set_articulation_joint_drive(
         &mut self,

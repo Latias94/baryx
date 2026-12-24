@@ -9,7 +9,7 @@ use core::f32::consts::PI;
 
 use crate::drive::{AngularMotion, joint_impulse};
 use crate::math::{Res, check, finite, read_poses, rotation, sample_velocity, timestep, transform};
-use crate::state::{PoolExtension, SlotState};
+use crate::state::{PoolExtension, PoolState, SlotState};
 use crate::{RagdollAsset3d, RagdollCollisionFilter, RagdollJointLimits3d, RagdollMode};
 
 const DEFAULT_EXTENSION_ID: u32 = u32::from_le_bytes(*b"RAG3");
@@ -18,7 +18,7 @@ const DEFAULT_EXTENSION_ID: u32 = u32::from_le_bytes(*b"RAG3");
 /// The handles are valid only in the world that created the pool.
 pub struct RagdollInstance3d {
     asset: RagdollAsset3d,
-    bodies: Box<[BodyId]>,
+    bodies: Arc<[BodyId]>,
     joints: Box<[JointId]>,
     state: Arc<SlotState>,
 }
@@ -115,10 +115,35 @@ impl RagdollInstance3d {
 /// Use only with the originating world. Keep the registered topology and its collider
 /// mass properties intact during rollback; callers can still apply impulses through body IDs.
 /// The default precision is f32, and `RagdollPool3d<DVec3>` is inferred for an f64 world.
+///
+/// Reuse the pose arrays and pool between ticks. Once warmed up, drives and readback reuse
+/// storage sized for the skeleton, even when a slot is parked and reactivated.
+///
+/// ```
+/// # use baryx_3d::{BodyPose3d, PhysicsError, Quat, Vec3, World3d};
+/// # use baryx_ragdoll::{RagdollAsset3d, RagdollMode, RagdollPool3d};
+/// # fn main() -> Result<(), PhysicsError> {
+/// let mut world = World3d::new();
+/// let asset = RagdollAsset3d::humanoid_preset()?;
+/// let root = BodyPose3d::new(Vec3::Y, Quat::IDENTITY);
+/// let mut pose = vec![root; asset.bones().len()];
+/// asset.write_bind_poses(root, &mut pose)?;
+/// let mut pool = RagdollPool3d::new(&mut world, asset, 1, root)?;
+/// let slot = pool.spawn(&mut world, RagdollMode::Dynamic, &pose, &pose, 0.01)?;
+/// pool.park(&mut world, slot)?;
+/// assert_eq!(pool.instance(slot).unwrap().mode(), RagdollMode::Parked);
+/// # Ok(()) }
+/// ```
+///
+/// # Errors
+///
+/// Spawning fails if all slots are occupied or a pose sample is invalid. Prepare each pool
+/// once per tick. A failed [Self::step] rolls back impulses and allows a retry.
 pub struct RagdollPool3d<P: WorldPos3 = Vec3> {
     asset: RagdollAsset3d,
     instances: Vec<RagdollInstance3d>,
     filter: RagdollCollisionFilter,
+    state: Arc<PoolState>,
     checkpoint: CoreCheckpoint3d<P>,
     commands: CommandBuffer3d<P>,
     velocity_scratch: Vec<(Vec3, Vec3)>,
@@ -151,7 +176,7 @@ impl<P: WorldPos3> RagdollPool3d<P> {
             .checked_mul(bone_count)
             .ok_or(PhysicsError::CapacityExceeded)?;
         check(capacity != 0)?;
-        if body_count > 16_777_216 {
+        if body_count > baryx_core::MAX_DENSE_SLOTS.saturating_sub(world.body_count()) {
             return Err(PhysicsError::CapacityExceeded);
         }
 
@@ -170,33 +195,35 @@ impl<P: WorldPos3> RagdollPool3d<P> {
             .try_reserve_exact(capacity)
             .map_err(|_| PhysicsError::CapacityExceeded)?;
 
+        let mut filter = RagdollCollisionFilter::with_capacity(capacity)?;
+        let mut slots = Vec::new();
+        slots
+            .try_reserve_exact(capacity)
+            .map_err(|_| PhysicsError::CapacityExceeded)?;
         let mut checkpoint = CoreCheckpoint3d::default();
-        world.try_core_transaction(&mut checkpoint, |world| {
+        let state = world.try_core_transaction(&mut checkpoint, |world| {
             for _ in 0..capacity {
-                instances.push(create_slot(world, &asset, &bind, &target_scratch)?);
+                let instance = create_slot(world, &asset, &bind, &target_scratch)?;
+                filter.add_slot(&asset, &instance.bodies);
+                slots.push(instance.state.clone());
+                instances.push(instance);
             }
+            filter.index_slots();
             let topology = topology_digest(&asset, &instances)?;
-            let slots = instances
-                .iter()
-                .map(|instance| Arc::clone(&instance.state))
-                .collect();
+            let state = Arc::new(PoolState::new(slots.into_boxed_slice()));
             world.register_extension(Box::new(PoolExtension {
                 id: extension_id,
                 topology,
-                slots,
-            }))
+                state: state.clone(),
+            }))?;
+            Ok(state)
         })?;
 
-        let filter = RagdollCollisionFilter::from_pairs(instances.iter().flat_map(|instance| {
-            asset
-                .disabled_pairs()
-                .iter()
-                .map(|&(parent, child)| (instance.bodies[parent], instance.bodies[child]))
-        }));
         Ok(Self {
             asset,
             instances,
             filter,
+            state,
             checkpoint,
             commands: CommandBuffer3d::default(),
             velocity_scratch: vec![(Vec3::ZERO, Vec3::ZERO); bone_count],
@@ -289,6 +316,7 @@ impl<P: WorldPos3> RagdollPool3d<P> {
             && instance.pose(world, 0)? == current[0]
         {
             world.set_body_enabled(body, true)?;
+            world.clear_body_forces(body)?;
             // The body is now awake and both velocities have already passed validation.
             let (linear, angular) = self.velocity_scratch[0];
             world.set_body_linear_velocity(body, linear)?;
@@ -303,6 +331,7 @@ impl<P: WorldPos3> RagdollPool3d<P> {
                     instance.bodies.iter().zip(&self.velocity_scratch)
                 {
                     world.set_body_enabled(body, true)?;
+                    world.clear_body_forces(body)?;
                     world.set_body_linear_velocity(body, linear)?;
                     world.set_body_angular_velocity(body, angular)?;
                 }
@@ -352,6 +381,8 @@ impl<P: WorldPos3> RagdollPool3d<P> {
         if old == mode {
             return Ok(());
         }
+        // Disabling a body clears pending force and torque in the same migration.
+        // Clearing separately first would lose loads if the migration failed.
         if parking
             && let &[body] = instance.body_ids()
             && world.is_body_awake(body) == Some(true)
@@ -436,33 +467,55 @@ impl<P: WorldPos3> RagdollPool3d<P> {
     /// Call once per world step, before solving contacts. Hinge and twist limits are native
     /// joint rows; the circular swing limit is sampled once per tick rather than per substep.
     pub fn prepare_step(&mut self, world: &mut World3dCore<P>, dt: f32) -> Res {
+        Self::prepare(
+            world,
+            dt,
+            &self.asset,
+            &self.instances,
+            &self.state,
+            &mut self.commands,
+            &mut self.angular_scratch,
+        )
+    }
+
+    fn prepare(
+        world: &mut World3dCore<P>,
+        dt: f32,
+        asset: &RagdollAsset3d,
+        instances: &[RagdollInstance3d],
+        state: &PoolState,
+        commands: &mut CommandBuffer3d<P>,
+        angular_scratch: &mut Vec<AngularMotion>,
+    ) -> Res {
         timestep(dt)?;
-        self.commands.clear(world.step_index());
+        let tick = world.step_index();
+        check(state.prepared_tick() != Some(tick))?;
+        commands.clear(tick);
         let mut any_impulse = false;
-        for instance in &self.instances {
+        for instance in instances {
             let state = instance.state.lock();
             let mode = state.mode();
             if matches!(mode, RagdollMode::Parked | RagdollMode::Kinematic) {
                 continue;
             }
             let drive = mode.drive();
-            self.angular_scratch.clear();
+            angular_scratch.clear();
             for (index, (&body, &inverse_inertia)) in instance
                 .bodies
                 .iter()
-                .zip(self.asset.inverse_inertias())
+                .zip(asset.inverse_inertias())
                 .enumerate()
             {
                 let (_, angular_velocity) = world
                     .body_velocity(body)
                     .ok_or(PhysicsError::InvalidHandle)?;
-                self.angular_scratch.push(AngularMotion::new(
+                angular_scratch.push(AngularMotion::new(
                     instance.pose(world, index)?.q,
                     angular_velocity,
                     inverse_inertia,
                 ));
             }
-            for (child, bone) in self.asset.bones().iter().enumerate() {
+            for (child, bone) in asset.bones().iter().enumerate() {
                 let (Some(parent), Some(joint)) = (bone.parent, bone.joint) else {
                     continue;
                 };
@@ -480,26 +533,26 @@ impl<P: WorldPos3> RagdollPool3d<P> {
                 }
                 let impulse = joint_impulse(
                     joint,
-                    [self.angular_scratch[parent], self.angular_scratch[child]],
+                    [angular_scratch[parent], angular_scratch[child]],
                     drive.map(|drive| (drive, state.target(child))),
                     dt,
                 )?;
                 if impulse != Vec3::ZERO {
-                    self.angular_scratch[parent].apply_impulse(-impulse);
-                    self.angular_scratch[child].apply_impulse(impulse);
-                    self.commands.push(
+                    angular_scratch[parent].apply_impulse(-impulse);
+                    angular_scratch[child].apply_impulse(impulse);
+                    commands.push(
                         instance.bodies[parent],
                         BodyWrite3d::AngularImpulse(-impulse),
                     );
-                    self.commands
-                        .push(instance.bodies[child], BodyWrite3d::AngularImpulse(impulse));
+                    commands.push(instance.bodies[child], BodyWrite3d::AngularImpulse(impulse));
                     any_impulse = true;
                 }
             }
         }
         if any_impulse {
-            world.apply_batch_ordered(core::slice::from_mut(&mut self.commands))?;
+            world.apply_batch_ordered(core::slice::from_mut(commands))?;
         }
+        state.set_prepared_tick(Some(tick));
         Ok(())
     }
 
@@ -516,8 +569,24 @@ impl<P: WorldPos3> RagdollPool3d<P> {
         dt: f32,
         scheduler: &dyn TaskScheduler,
     ) -> Res {
-        self.prepare_step(world, dt)?;
-        world.step_with_filter(dt, scheduler, &self.filter)
+        let previous = self.state.prepared_tick();
+        let result = world.try_core_transaction(&mut self.checkpoint, |world| {
+            Self::prepare(
+                world,
+                dt,
+                &self.asset,
+                &self.instances,
+                &self.state,
+                &mut self.commands,
+                &mut self.angular_scratch,
+            )?;
+            world.step_with_filter(dt, scheduler, &self.filter)
+        });
+        if result.is_err() {
+            // The core journal undoes impulses but excludes extension state.
+            self.state.set_prepared_tick(previous);
+        }
+        result
     }
 }
 
@@ -596,7 +665,7 @@ fn create_slot<P: WorldPos3>(
     }
     Ok(RagdollInstance3d {
         asset: asset.clone(),
-        bodies: bodies.into_boxed_slice(),
+        bodies: bodies.into(),
         joints: joints.into_boxed_slice(),
         state: Arc::new(SlotState::new(targets)),
     })

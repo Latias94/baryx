@@ -249,6 +249,20 @@ pub struct Drive {
     pub max_force: f32,
 }
 
+impl Drive {
+    fn validated(mut self) -> Checked<Self> {
+        self.stiffness = finite(self.stiffness)?;
+        self.damping = finite(self.damping)?;
+        self.max_force = finite(self.max_force)?;
+        if self.stiffness < 0. || self.damping < 0. || self.max_force < 0. {
+            return Err(INVALID);
+        }
+        self.target_pos = vector(self.target_pos)?;
+        self.target_vel = vector(self.target_vel)?;
+        Ok(self)
+    }
+}
+
 /// Child mobilizer. Limits are inclusive, in radians or meters.
 #[derive(Clone, Copy, Debug, Default)]
 pub enum ArticulationJoint {
@@ -330,6 +344,14 @@ fn bounds(range: &mut Option<(f32, f32)>) -> Checked<()> {
     Ok(())
 }
 impl ArticulationJoint {
+    fn drive_mut(&mut self) -> Option<&mut Option<Drive>> {
+        match self {
+            Fixed => None,
+            Revolute { drive, .. } | Prismatic { drive, .. } | Spherical { drive, .. } => {
+                Some(drive)
+            }
+        }
+    }
     fn drive(self) -> Option<Drive> {
         match self {
             Fixed => None,
@@ -340,21 +362,8 @@ impl ArticulationJoint {
         state.position = finite(state.position)?;
         state.velocity = vector(state.velocity)?;
         state.orientation = rotation(state.orientation)?;
-        let drive = match self {
-            Fixed => None,
-            Revolute { drive, .. } | Prismatic { drive, .. } | Spherical { drive, .. } => {
-                drive.as_mut()
-            }
-        };
-        if let Some(d) = drive {
-            d.stiffness = finite(d.stiffness)?;
-            d.damping = finite(d.damping)?;
-            d.max_force = finite(d.max_force)?;
-            if d.stiffness < 0. || d.damping < 0. || d.max_force < 0. {
-                return Err(INVALID);
-            }
-            d.target_pos = vector(d.target_pos)?;
-            d.target_vel = vector(d.target_vel)?;
+        if let Some(Some(d)) = self.drive_mut() {
+            *d = d.validated()?;
         }
         match self {
             Fixed => {
@@ -695,6 +704,7 @@ pub struct ArticulationTree {
     states: Vec<State>,
     next: Vec<State>,
     work: Vec<Work>,
+    targets: Vec<Option<Drive>>,
     checkpoint: Vec<State>,
     max_mass: f64,
     min_mass_moment: f64,
@@ -724,6 +734,7 @@ impl ArticulationTree {
             states: vec![state],
             next: vec![state],
             work: vec![Work::default()],
+            targets: Vec::new(),
             checkpoint: vec![state],
             max_mass: 0.,
             min_mass_moment: f64::MAX,
@@ -776,6 +787,7 @@ impl ArticulationTree {
         self.states.push(state);
         self.next.push(state);
         self.work.push(Work::default());
+        self.targets.push(None);
         self.checkpoint.push(state);
         let m = body.mass as f64;
         let j = body.inertia;
@@ -1157,6 +1169,7 @@ impl Clone for ArticulationTree {
             next: vec![State::default(); self.states.len()],
             checkpoint: vec![State::default(); self.states.len()],
             work: vec![Work::default(); self.states.len()],
+            targets: vec![None; self.states.len() - 1],
             max_mass: self.max_mass,
             min_mass_moment: self.min_mass_moment,
         }
@@ -1168,6 +1181,7 @@ impl Clone for ArticulationTree {
         self.next.resize(n, State::default());
         self.checkpoint.resize(n, State::default());
         self.work.resize(n, Work::default());
+        self.targets.resize(n - 1, None);
         self.max_mass = src.max_mass;
         self.min_mass_moment = src.min_mass_moment;
     }
@@ -1180,6 +1194,36 @@ impl ArticulationTree {
     pub fn link_count(&self) -> usize {
         self.links.len()
     }
+    /// Replaces all child motors in link order, excluding the base. Supply one result
+    /// per child, including an empty drive for fixed joints. Any error leaves the tree intact.
+    pub fn set_targets(
+        &mut self,
+        targets: impl IntoIterator<Item = Checked<Option<Drive>>>,
+    ) -> Checked<()> {
+        let mut targets = targets.into_iter();
+        for (slot, link) in self.targets.iter_mut().zip(&self.links[1..]) {
+            let value = targets.next().ok_or(INVALID)??;
+            if value.is_some() && matches!(link.joint, Fixed) {
+                return Err(INVALID);
+            }
+            *slot = value.map(Drive::validated).transpose()?;
+        }
+        if targets.next().is_some() {
+            return Err(INVALID);
+        }
+        // Motors affect the next factorization only. Poses and velocities remain valid,
+        // so detach shared topology once without refreshing any descendants.
+        for (link, &target) in Arc::make_mut(&mut self.links)[1..]
+            .iter_mut()
+            .zip(&self.targets)
+        {
+            if let Some(drive) = link.joint.drive_mut() {
+                *drive = target;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn configure(
         &mut self,
         i: usize,

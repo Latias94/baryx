@@ -238,7 +238,7 @@ fn exact_moving_platform_point_velocity_includes_angular_arm() {
     let arm = player.ground_position() - center;
     let expected = linear + Vec2::new(-arm.y, arm.x) * angular;
     let query = world.query_view().unwrap();
-    player.update_ground_velocity(&query);
+    player.update_ground_velocity(&query).unwrap();
     assert_eq!(player.ground_velocity(), expected);
     let pose = query.predicted_step_pose(platform, DT).unwrap();
     walk(&mut player, &world, DT, Vec2::ZERO, &mut commands);

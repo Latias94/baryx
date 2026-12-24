@@ -215,3 +215,74 @@ fn finite_huge_damping_torque_is_capped_before_squaring() {
     let angular = world.body_velocity(parent).unwrap().1;
     assert!((angular.x * inertia - 80.0 * DT).abs() < 1e-5);
 }
+
+#[test]
+fn failed_world_step_undoes_drives_and_preparation_replays_once() {
+    use baryx_3d::{DigestMode, PhysicsError, World3dSnapshot};
+    let asset = pair(Revolute { angle: (-1., 1.) }, Quat::IDENTITY);
+    let (mut world, mut pool) = start(asset, ACTIVE);
+    let child = pool.instance(0).unwrap().body_ids()[1];
+    pool.set_active_target(0, &target(Quat::from_axis_angle(Vec3::X, 0.5)))
+        .unwrap();
+    floor(&mut world);
+    world.reserve_rollback_capacity(4, 4, 0, 8).unwrap();
+    let digest = |w: &World3d| w.state_digest(DigestMode::ExactInternal).unwrap();
+    let before = digest(&world);
+    assert_eq!(
+        pool.step(&mut world, DT),
+        Err(PhysicsError::CapacityExceeded)
+    );
+    assert_eq!(digest(&world), before);
+    world.reserve_rollback_capacity(4, 4, 16, 8).unwrap();
+    let mut unprepared = World3dSnapshot::default();
+    world.capture_snapshot(&mut unprepared);
+    pool.step(&mut world, DT).unwrap();
+    let success = digest(&world);
+    world.restore_snapshot(&unprepared).unwrap();
+    pool.prepare_step(&mut world, DT).unwrap();
+    assert!(world.body_velocity(child).unwrap().1.x > 0.);
+    let mut prepared = World3dSnapshot::default();
+    world.capture_snapshot(&mut prepared);
+    world.restore_snapshot(&unprepared).unwrap();
+    world.restore_snapshot(&prepared).unwrap();
+    let driven = digest(&world);
+    assert_eq!(
+        pool.prepare_step(&mut world, DT),
+        Err(PhysicsError::InvalidParameter)
+    );
+    assert_eq!(digest(&world), driven);
+    world
+        .step_with_filter(DT, &InlineScheduler, pool.collision_filter())
+        .unwrap();
+    assert_eq!(digest(&world), success);
+}
+
+#[test]
+fn slot_reuse_and_live_reactivation_discard_pending_force_and_torque() {
+    for count in [1, 2] {
+        let run = |reuse: Option<bool>| {
+            let pair = pair(Revolute { angle: (-1., 1.) }, Quat::IDENTITY);
+            let asset = RagdollAsset3d::new(pair.bones()[..count].to_vec(), &[]).unwrap();
+            let poses = bind(&asset, BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY));
+            let (mut world, mut pool) = start(asset, RagdollMode::Dynamic);
+            let body = pool.instance(0).unwrap().body_ids()[0];
+            if let Some(park) = reuse {
+                world.apply_force(body, Vec3::Y * 100.).unwrap();
+                world.apply_torque(body, Vec3::X * 20.).unwrap();
+                if park {
+                    pool.park(&mut world, 0).unwrap();
+                    pool.spawn(&mut world, RagdollMode::Dynamic, &poses, &poses, DT)
+                        .unwrap();
+                } else {
+                    pool.activate(&mut world, 0, RagdollMode::Dynamic, &poses, &poses, DT)
+                        .unwrap();
+                }
+            }
+            pool.step(&mut world, DT).unwrap();
+            world.body_velocity(body).unwrap()
+        };
+        let fresh = run(None);
+        assert_eq!(run(Some(false)), fresh);
+        assert_eq!(run(Some(true)), fresh);
+    }
+}

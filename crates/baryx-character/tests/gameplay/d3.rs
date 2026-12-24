@@ -352,7 +352,7 @@ fn carries_point_velocity_and_yaw_from_a_kinematic_platform() {
     world.sync_queries().unwrap();
     let expected = linear + angular.cross(controller.ground_position() - platform_origin);
     let query = world.query_view().unwrap();
-    controller.update_ground_velocity(&query);
+    controller.update_ground_velocity(&query).unwrap();
     assert_eq!(controller.ground_velocity(), expected);
     let pose = query.predicted_step_pose(platform, DT).unwrap();
     walk(&mut controller, &world, DT, Vec3::ZERO, &mut commands);
