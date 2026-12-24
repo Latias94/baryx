@@ -1290,8 +1290,11 @@ fn closest_mesh_ray_breaks_world_and_compacted_face_ties() {
         if synced {
             w.sync_queries().unwrap();
         }
-        let fast = w.cast_ray_trimesh(ray, ALL).unwrap().unwrap();
-        let reference = w.cast_ray(ray, ALL).unwrap().unwrap();
+        let fast = w.cast_ray(ray, ALL).unwrap().unwrap();
+        let reference = w
+            .cast_ray_with_collector(ray, ALL, |_| true)
+            .unwrap()
+            .unwrap();
         assert_eq!((fast.t, fast.shape_id, fast.subshape_id), (1., a, 1));
         assert_eq!(
             (
@@ -1311,17 +1314,13 @@ fn closest_mesh_ray_breaks_world_and_compacted_face_ties() {
             exclude_shape: Some(a),
             ..ALL
         };
-        assert_eq!(
-            w.cast_ray_trimesh(ray, filter).unwrap().unwrap().shape_id,
-            b
-        );
+        assert_eq!(w.cast_ray(ray, filter).unwrap().unwrap().shape_id, b);
         assert!(
-            w.cast_ray_trimesh_f64(ray.origin.to_dvec3(), ray.dir, 1_f64.next_down(), ALL)
+            w.cast_ray_f64(ray.origin.to_dvec3(), ray.dir, 1_f64.next_down(), ALL)
                 .unwrap()
                 .is_none()
         );
     }
     add(&mut w, BodyDesc3d::static_at(Vec3::Y), unit());
     assert!(w.cast_ray(ray, ALL).unwrap().unwrap().t < 1.);
-    assert_eq!(w.cast_ray_trimesh(ray, ALL).unwrap().unwrap().shape_id, a);
 }

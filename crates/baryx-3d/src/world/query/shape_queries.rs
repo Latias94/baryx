@@ -266,64 +266,6 @@ impl AxialCapsule {
     }
 }
 impl<P: WorldPos3> World3dCore<P> {
-    /// Closest hit on a triangle mesh, including scaled and streamed meshes.
-    /// Other shape types do not occlude this query. Use [Self::cast_ray] for
-    /// an unrestricted scene query and [Self::cast_ray_with_collector] when
-    /// individual primitives may be rejected.
-    pub fn cast_ray_trimesh(
-        &self,
-        ray: Ray3d,
-        filter: impl Into<QueryFilter3d>,
-    ) -> Res<Option<WorldRayHit3d<P>>> {
-        self.cast_ray_trimesh_f64(ray.origin.to_dvec3(), ray.dir, ray.max_t as f64, filter)
-    }
-
-    /// Mesh-only closest ray with a double-precision origin and parameter limit.
-    /// Equal parameters are ordered by shape handle and original triangle ID.
-    pub fn cast_ray_trimesh_f64(
-        &self,
-        o: DVec3,
-        dir: Vec3,
-        max_t: f64,
-        filter: impl Into<QueryFilter3d>,
-    ) -> Res<Option<WorldRayHit3d<P>>> {
-        finite(o.is_finite() && dir.is_finite() && max_t.is_finite())?;
-        check(dir.length_squared() > 0. && max_t >= 0. && max_t <= f32::MAX as f64)?;
-        let area = segment(o, dir, max_t);
-        finite(area.min.is_finite() && area.max.is_finite())?;
-        let mut best: Option<WorldRayHit3d<P>> = None;
-        self.visit(area, filter.into().validated()?, true, |sh, b| {
-            let d = sh.data();
-            let Shape3d::TriMesh(mesh) = d.shape.baked() else {
-                return;
-            };
-            let origin = instance(b, d);
-            let tf = Transform3 {
-                p: Vec3::ZERO,
-                q: b.rotation * d.local_transform.q,
-            };
-            let local = DVec3::new(o.x - origin.x, o.y - origin.y, o.z - origin.z);
-            let limit = best.as_ref().map_or(max_t, |h| h.t);
-            if let Some((t, normal, subshape_id)) =
-                mesh.closest_ray_f64(tf, local, dir, limit, self.s.config.simd_mode)
-                && best
-                    .as_ref()
-                    .is_none_or(|h| (t, sh.id, subshape_id) < (h.t, h.shape_id, h.subshape_id))
-            {
-                best = Some(WorldRayHit3d {
-                    t,
-                    normal,
-                    subshape_id,
-                    point: P::from_dvec3(end(o, dir, t)),
-                    started_inside: false,
-                    shape_id: sh.id,
-                    body_id: sh.owner,
-                    user_data: d.user_data,
-                });
-            }
-        });
-        Ok(best)
-    }
     /// Linear convex sweep over the entire displacement.
     pub fn cast_shape(
         &self,

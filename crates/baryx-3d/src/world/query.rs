@@ -491,6 +491,7 @@ impl<P: WorldPos3> World3dCore<P> {
         let f = f.validated()?;
         let mode = self.s.config.simd_mode;
         let limit = ::core::cell::Cell::new(baryx_foundation::math::narrow_up_f32(max_t));
+        let limit_f64 = ::core::cell::Cell::new(max_t);
         let mut best = None;
         let mut record = |sh: &ShapeSlot3d, t: f64, normal: Vec3, subshape_id: u32| {
             let hit = WorldRayHit3d {
@@ -516,6 +517,7 @@ impl<P: WorldPos3> World3dCore<P> {
             {
                 if CLOSEST {
                     limit.set(baryx_foundation::math::narrow_up_f32(t));
+                    limit_f64.set(t);
                 }
                 best = Some(hit);
             }
@@ -541,6 +543,14 @@ impl<P: WorldPos3> World3dCore<P> {
             };
             if d.shape.is_concave() {
                 let local = DVec3::new(o.x - origin.x, o.y - origin.y, o.z - origin.z);
+                if CLOSEST && let Shape3d::TriMesh(mesh) = d.shape.baked() {
+                    if let Some((t, n, i)) =
+                        mesh.closest_ray_f64(tf, local, dir, limit_f64.get(), mode)
+                    {
+                        record(sh, t, n, i);
+                    }
+                    return;
+                }
                 geom::visit_surface_ray_3d(&d.shape, tf, local, dir, max_t, |t, n, i| {
                     record(sh, t, n, i);
                 });
