@@ -3,6 +3,30 @@
 This workspace hosts head-to-head stability-gated benchmarks and zero-allocation / rollback /
 determinism verification suites (isolated from the root `Cargo.lock`).
 
+## Cross-Engine Comparisons
+
+[Compare](compare/README.md) is a separate workspace for Verim vs. glam and nalgebra, and
+Baryx vs. Rapier with optional PhysX. The native harness adds Jolt, Box3D, and Box2D v3 using
+the same physics fixtures and stability gates. These shorter comparisons do not replace B1–B12.
+
+From the repository root, set `CARGO_TARGET_DIR` to a scratch directory outside the checkout:
+
+```powershell
+cargo run --locked --release --manifest-path bench/compare/Cargo.toml --bin verim-bench
+cargo run --locked --release --manifest-path bench/compare/Cargo.toml --bin physics-compare -- --engine all
+$nativeBuild = Join-Path $env:CARGO_TARGET_DIR native
+cmake -S bench/compare-native -B "$nativeBuild"
+cmake --build "$nativeBuild" --config Release --parallel
+& "$nativeBuild/Release/jolt_bench.exe"
+& "$nativeBuild/Release/box3d_bench.exe"
+& "$nativeBuild/Release/box2d_bench.exe"
+```
+
+CMake skips missing source checkouts. Override their locations with `-DJOLT_DIR`, `-DBOX3D_DIR`,
+and `-DBOX2D_DIR`. With a single-config generator, run the binaries directly from the build
+directory. Physics comparisons accept `--json` and `--soak`; failed stability rows are reported
+but do not qualify for performance rankings.
+
 ## Measurement Protocol
 
 - Fixed timestep `dt = 1/60 s`, default `4` TGS Soft substeps.
