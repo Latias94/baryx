@@ -1,6 +1,7 @@
 //! Unified 2D/3D integration contract suite (single linked binary, domain submodules).
 //!
 //! Covers:
+//! - Ordered command submission across producer and solver thread counts.
 //! - `lifecycle_matrix`: 2D/3D Cartesian sleep/static/origin/snapshot & event-continuity contracts.
 //! - `stateful_fuzz`: SplitMix64 interleaved sequence fuzzing, Jolt-style Contact/Sensor pairing,
 //!   teardown zero-leak checks, rollback replay, and cross-SIMD bit-exactness.
@@ -11,6 +12,7 @@
 #![cfg(all(feature = "std", feature = "2d", feature = "3d"))]
 #![forbid(unsafe_code)]
 
+mod command_buffer;
 mod hostile_input;
 mod lifecycle_matrix;
 mod physics_laws;

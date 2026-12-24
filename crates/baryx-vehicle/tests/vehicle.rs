@@ -13,6 +13,8 @@ mod atomic;
 mod contact_regressions;
 #[path = "vehicle/driving.rs"]
 mod driving;
+#[path = "vehicle/fuzz.rs"]
+mod fuzz;
 #[path = "vehicle/probe_regressions.rs"]
 mod probe_regressions;
 #[path = "vehicle/replay.rs"]

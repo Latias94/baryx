@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Numerical regression cases for contact, cooking, bounds and ray queries.
 use baryx_foundation::{
     bvh::Ray3d,
@@ -501,6 +502,194 @@ fn rotated_bounds_enclose_transformed_surface_samples() {
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+// PartialEq also checks feature IDs, statuses and child identity. Record the
+// floating-point payload separately so that opposite signed zeros cannot tie.
+fn query_bits(m: &Manifold3d, ray: &ShapeRayHit3d, cast: &ShapeCastHit3d) -> Vec<u64> {
+    let mut words = Vec::new();
+    let scalar = |x: f32| {
+        assert!(x.is_finite());
+        u64::from(x.to_bits())
+    };
+    let vector = |v: Vec3| [v.x, v.y, v.z].map(scalar);
+    for n in [
+        m.normal,
+        ray.normal,
+        cast.contact_normal,
+        cast.surface_normal,
+    ] {
+        assert!((n.length_squared() - 1.).abs() < 1e-4, "{n:?}");
+        words.extend(vector(n));
+    }
+    for v in [
+        m.friction_impulse,
+        m.rolling_impulse,
+        ray.point,
+        cast.witness_query,
+        cast.witness_target,
+    ] {
+        words.extend(vector(v));
+    }
+    for p in m.points() {
+        for v in [p.local_anchor_a, p.local_anchor_b, p.point] {
+            words.extend(vector(v));
+        }
+        words.extend([p.separation, p.normal_impulse].map(scalar));
+    }
+    words.extend([m.twist_impulse, ray.t, cast.fraction, cast.separation].map(scalar));
+    assert!((0.0..=1.).contains(&cast.precise_fraction));
+    words.push(cast.precise_fraction.to_bits());
+    for v in cast.precise_witnesses {
+        for x in [v.x, v.y, v.z] {
+            assert!(x.is_finite());
+            words.push(x.to_bits());
+        }
+    }
+    words
+}
+
+// Compounds are represented by independently transformed children in the
+// geometry API. Sample every child and retain the child index for each hit.
+#[track_caller]
+fn check_children(children: &[(Shape3d, Transform3)], surface: Vec3, expected: usize) {
+    let probe = Shape3d::Box(Box3d::try_new(Vec3::new(0.5, 0.025, 0.05)).unwrap());
+    let pose = Transform3 {
+        p: surface + Vec3::Y * 0.02499,
+        q: Quat::from_axis_angle(Vec3::Z, 1e-5),
+    };
+    let ray = Ray3d {
+        origin: surface + Vec3::Y * 2.,
+        dir: -Vec3::Y,
+        max_t: 4.,
+    };
+    let mut reference = None;
+    for &mode in MODES {
+        let mut hits = Vec::new();
+        for (i, (shape, tf)) in children.iter().enumerate() {
+            let m = collide_shapes_3d(&probe, pose, shape, *tf, 0.002, mode);
+            let r = raycast_shape_3d(shape, *tf, ray, mode);
+            let c = cast_shape_3d(
+                &probe,
+                Transform3 {
+                    p: ray.origin,
+                    ..pose
+                },
+                -Vec3::Y * 4.,
+                shape,
+                *tf,
+                1.,
+                mode,
+            );
+            if i != expected {
+                assert_eq!(m.point_count, 0);
+                assert!(r.is_none() && c.is_none());
+                continue;
+            }
+            assert!(
+                (1..=4).contains(&m.point_count),
+                "{mode:?} surface={surface:?} contacts={} ray={} sweep={}",
+                m.point_count,
+                r.is_some(),
+                c.is_some()
+            );
+            let r = r.expect("ray through child");
+            let c = c.expect("sweep through child");
+            assert!((r.t - 2.).abs() < 1e-4, "{r:?}");
+            assert!((0.0..1.0).contains(&c.fraction));
+            hits.push((i, m, r, c, query_bits(&m, &r, &c)));
+        }
+        assert_eq!(hits.len(), 1);
+        assert_eq!(
+            &hits,
+            reference.get_or_insert_with(|| hits.clone()),
+            "{mode:?} surface={surface:?}"
+        );
+    }
+}
+
+fn scaled_child(shape: Shape3d, scale: Vec3) -> Shape3d {
+    Shape3d::Scaled(Arc::new(ScaledShape3d::try_new(shape, scale).unwrap()))
+}
+
+#[test]
+fn grazing_slender_box_against_scaled_compound_children() {
+    let scales = [
+        Vec3::new(0.2, 3., 0.5),
+        Vec3::new(-1., 1., 1.),
+        Vec3::new(-0.5, 2., -1.5),
+    ];
+    let children: Vec<_> = scales
+        .iter()
+        .enumerate()
+        .map(|(i, &scale)| {
+            let shape = Shape3d::Box(Box3d::try_new(Vec3::new(1., 0.05, 0.25)).unwrap());
+            (scaled_child(shape, scale), at(Vec3::X * (i as f32 * 4.)))
+        })
+        .collect();
+    for (i, (_, tf)) in children.iter().enumerate() {
+        check_children(&children, tf.p + Vec3::Y * (0.05 * scales[i].y), i);
+    }
+}
+
+fn folded_mesh(rise: f32, width: f32, strip: f32) -> Shape3d {
+    // Adjacent rows share the fold vertex. The narrow middle strip creates
+    // long slivers on both sides of the fold without degenerate faces.
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+    for z in [-3., 0., strip, 3.] {
+        for x in [-width, 0., width] {
+            vertices.push(Vec3::new(x, x.abs() * rise, z));
+        }
+    }
+    for row in 0..3 {
+        for column in 0..2 {
+            let a = row * 3 + column;
+            indices.extend([[a, a + 3, a + 4], [a, a + 4, a + 1]]);
+        }
+    }
+    let mesh = TriMesh3d::try_new(vertices, indices).unwrap();
+    assert_eq!(mesh.indices().len(), 12);
+    Shape3d::TriMesh(Arc::new(mesh))
+}
+
+#[test]
+fn scaled_sliver_below_minimum_altitude_is_rejected() {
+    let mesh = folded_mesh(0., 2., 0.01);
+    assert!(matches!(
+        ScaledShape3d::try_new(mesh, Vec3::new(0.2, 3., 0.5)),
+        Err(baryx_foundation::error::PhysicsError::DegenerateShape)
+    ));
+}
+
+#[test]
+#[ignore = "REPRO: flat strip narrower than the grazing box loses both manifold and sweep at the seam"]
+fn scaled_flat_strip_spanning_both_edges() {
+    let shape = scaled_child(folded_mesh(0., 2., 0.012), Vec3::new(0.2, 3., 0.5));
+    check_children(&[(shape, Transform3::IDENTITY)], Vec3::ZERO, 0);
+}
+
+#[test]
+fn needle_triangles_and_signed_fold_vertex_seams() {
+    for rise in [-1., 0., 1.] {
+        let mesh = folded_mesh(rise, 3., 0.012);
+        for scale in [
+            Vec3::splat(1.),
+            Vec3::new(0.2, 3., 0.5),
+            Vec3::new(-1., 1., 1.),
+            Vec3::new(-0.5, 2., -1.5),
+        ] {
+            let shape = if scale == Vec3::splat(1.) {
+                mesh.clone()
+            } else {
+                scaled_child(mesh.clone(), scale)
+            };
+            let children = [(shape, Transform3::IDENTITY)];
+            for z in [0., 0.006] {
+                check_children(&children, Vec3::Z * (z * scale.z), 0);
             }
         }
     }

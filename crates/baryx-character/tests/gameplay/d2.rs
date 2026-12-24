@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 use baryx_2d::{
     BodyDesc2d, DigestMode, OneWaySurface2d, ShapeDesc2d, World2d, World2dSnapshot,
     core::{extension::WorldExtension, scheduler::InlineScheduler, solver_sets::SolverConfig},
@@ -14,6 +15,7 @@ use baryx_character::{
     OneWaySurfaces2d, UpdateSettings,
 };
 
+mod fuzz;
 mod regressions;
 
 const DT: f32 = 1. / 60.;

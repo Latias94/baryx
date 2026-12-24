@@ -1,6 +1,8 @@
+#![forbid(unsafe_code)]
 use baryx_3d::{foundation::hash::CanonicalHasher, *};
 use baryx_character::{CharacterSettings3d, CharacterVirtual3d, GroundState3d, UpdateSettings};
 
+mod fuzz;
 mod regressions;
 
 const DT: f32 = 1. / 60.;
