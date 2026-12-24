@@ -266,8 +266,8 @@ fn resting_row(count: usize) -> (World2d, Vec<baryx_2d::foundation::id::BodyId>)
 
 #[test]
 fn worker_count_invariance_all_integers_1_to_16_is_bit_exact() {
-    // 121 independent contacts fill 16 eight-lane batches with a one-lane tail.
-    let (mut wide, ids) = resting_row(121);
+    // 513 contacts exceed the serial cutoff and leave one lane in the final batch.
+    let (mut wide, ids) = resting_row(513);
     for (i, id) in ids.into_iter().enumerate() {
         wide.set_body_velocity(id, Vec2::new(0.25, -1.0 - i as f32 / 128.0), 0.0)
             .unwrap();
@@ -281,7 +281,7 @@ fn worker_count_invariance_all_integers_1_to_16_is_bit_exact() {
             })
             .unwrap();
         world.step(1.0 / 60.0, sched).unwrap();
-        assert_eq!(world.events().contacts.len(), 121);
+        assert_eq!(world.events().contacts.len(), 513);
         world.canonical_digest(DigestMode::ExactInternal).unwrap()
     };
     let wide_expected = wide_digest(&InlineScheduler, SimdMode::Scalar4);

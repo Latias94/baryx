@@ -121,6 +121,7 @@ fn warmed_passage_queries_extensions_and_rollback_do_not_allocate() {
         tick()
     }
     assert_eq!(before, COUNTER.counts());
+    sleeping_snapshot_round_trips_do_not_allocate();
     alternating_schema_capture_does_not_allocate();
 }
 
@@ -165,4 +166,43 @@ fn alternating_schema_capture_does_not_allocate() {
         b.capture_snapshot(&mut snap)
     }
     assert_eq!(before, COUNTER.counts());
+}
+
+// Keep the mixed active/parked case under the same process-wide counter.
+fn sleeping_snapshot_round_trips_do_not_allocate() {
+    let mut w = World2d::with_config(
+        Vec2::ZERO,
+        baryx_2d::core::solver_sets::SolverConfig {
+            sleep_time_threshold: 0.,
+            ..Default::default()
+        },
+    );
+    for i in 0..33 {
+        let id = w
+            .create_body(BodyDesc2d {
+                enable_sleep: i != 32,
+                ..BodyDesc2d::dynamic_at(Vec2::X * if i == 32 { 40. } else { i as f32 })
+            })
+            .unwrap();
+        w.attach_shape(
+            id,
+            ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.5).unwrap())),
+        )
+        .unwrap();
+    }
+    let mut snap = World2dSnapshot::default();
+    let mut tick = || {
+        w.step(1. / 60., &InlineScheduler).unwrap();
+        assert_eq!(w.awake_dynamic_body_count(), 1);
+        w.capture_snapshot(&mut snap);
+        w.try_restore_snapshot(&snap).unwrap();
+    };
+    for _ in 0..4 {
+        tick();
+    }
+    let before = COUNTER.counts();
+    for _ in 0..32 {
+        tick();
+    }
+    assert_eq!(COUNTER.counts(), before);
 }

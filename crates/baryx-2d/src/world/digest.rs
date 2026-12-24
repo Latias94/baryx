@@ -77,6 +77,9 @@ impl World2d {
                 h.push_f32(b.gravity_scale)?;
                 h.push_f32(b.sleep_time)?;
                 h.push_u32(b.island_root);
+                if b.sleep_next != u32::MAX {
+                    h.push_u32(b.sleep_next);
+                }
                 h.push_u32(u32::from(b.teleported));
                 h.push_u32(u32::from(b.quarantined));
                 h.push_u32(b.first_shape);
@@ -85,6 +88,12 @@ impl World2d {
         }
         if !exact {
             return Ok(());
+        }
+        if !self.changed_statics.is_empty() {
+            h.push_u64(self.changed_statics.len() as u64);
+            for &i in &self.changed_statics {
+                h.push_u32(i as u32);
+            }
         }
         // Preserve the existing encoding for worlds without target-driven motion.
         if !self.targets.is_empty() {
@@ -138,6 +147,12 @@ impl World2d {
         h.push_u64(self.contacts.len() as u64);
         for c in &self.contacts {
             hash_contact(h, c)?;
+        }
+        if !self.sleeping_contacts.is_empty() {
+            h.push_u64(self.sleeping_contacts.len() as u64);
+            for c in &self.sleeping_contacts {
+                hash_contact(h, c)?;
+            }
         }
         for (idx, j) in self.joints.iter().enumerate().filter(|(_, j)| j.alive) {
             h.push_u32(idx as u32);

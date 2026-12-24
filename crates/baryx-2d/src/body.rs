@@ -207,6 +207,7 @@ pub(crate) struct BodyData2d {
     pub awake: bool,
     /// Current canonical island root index (`u32::MAX` if static/kinematic).
     pub island_root: u32,
+    pub sleep_next: u32,
     /// Whether the body was teleported since the previous step.
     pub teleported: bool,
     /// Whether the body is quarantined by the NaN/Inf firewall.
@@ -238,6 +239,7 @@ impl Default for BodyData2d {
             sleep_time: 0.0,
             awake: false,
             island_root: u32::MAX,
+            sleep_next: u32::MAX,
             teleported: false,
             quarantined: false,
             first_shape: u32::MAX,

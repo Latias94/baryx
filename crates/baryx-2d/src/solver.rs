@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 
 use baryx_core::disjoint::{
     DisjointColorSlice, DisjointVerifier, GRAPH_COLOR_COUNT, OVERFLOW_COLOR_INDEX,
-    STATIC_DUMMY_ENCODED, decode_state_index, is_dynamic_state, run_disjoint_color_stage,
+    STATIC_DUMMY_ENCODED, decode_state_index, is_dynamic_state, run_verified_color_stage,
 };
 use baryx_core::graph::ConstraintGraph;
 use baryx_core::scheduler::TaskScheduler;
@@ -79,6 +79,10 @@ pub(crate) struct SimdContactBatch2d {
     pub bias_rate: [f32; WIDE],
     pub mass_scale: [f32; WIDE],
     pub impulse_scale: [f32; WIDE],
+    k00: [f32; WIDE],
+    k01: [f32; WIDE],
+    k11: [f32; WIDE],
+    inv_det: [f32; WIDE],
     pub points: [SimdContactPoint2d; 2],
 }
 
@@ -102,7 +106,44 @@ impl Default for SimdContactBatch2d {
             bias_rate: [0.0; WIDE],
             mass_scale: [1.0; WIDE],
             impulse_scale: [0.0; WIDE],
+            k00: [0.; WIDE],
+            k01: [0.; WIDE],
+            k11: [0.; WIDE],
+            inv_det: [0.; WIDE],
             points: [SimdContactPoint2d::default(); 2],
+        }
+    }
+}
+
+// Zero inverse determinant encodes the sequential fallback. Both solver passes
+// use the same frozen anchor arms for the entire step.
+#[derive(Clone, Copy, Debug, Default)]
+struct NormalBlock {
+    k00: f32,
+    k01: f32,
+    k11: f32,
+    inv_det: f32,
+}
+impl NormalBlock {
+    fn prepare(m: f32, ia: f32, ib: f32, a: [f32; 2], b: [f32; 2], soft: &mut Softness) -> Self {
+        let k = |i: usize, j: usize| m + ia * (a[i] * a[j]) + ib * (b[i] * b[j]);
+        let (k00, k01, k11) = (k(0, 0), k(0, 1), k(1, 1));
+        let det = k00 * k11 - k01 * k01;
+        let inv_det = if det > 1.0e-3 * (k00 * k11) && k00 > 0. && k11 > 0. {
+            // Parallel support points share the normal load. Each contributes
+            // its own spring, halving compliance in the common translation mode.
+            let scale = 1. / (soft.mass_scale + 0.5 * soft.impulse_scale);
+            soft.mass_scale *= scale;
+            soft.impulse_scale *= 0.5 * scale;
+            1. / det
+        } else {
+            0.
+        };
+        Self {
+            k00,
+            k01,
+            k11,
+            inv_det,
         }
     }
 }
@@ -110,6 +151,7 @@ impl Default for SimdContactBatch2d {
 /// Scalar overflow contact constraint (color `31`, exact same non-FMA equations).
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct OverflowContact2d {
+    block: NormalBlock,
     pub contact_index: u32,
     pub encoded_a: u32,
     pub encoded_b: u32,
@@ -138,6 +180,8 @@ pub(crate) struct OverflowContact2d {
     pub rel_vel: [f32; 2],
 }
 
+pub(crate) type ColorPairs = [Vec<([u32; WIDE], [u32; WIDE])>; GRAPH_COLOR_COUNT - 1];
+
 /// Pre-allocated solver scratch workspace reused across steps (zero steady-state heap allocations).
 #[derive(Clone, Debug)]
 pub(crate) struct ScratchSolver2d {
@@ -146,7 +190,7 @@ pub(crate) struct ScratchSolver2d {
     pub readonly_states: Vec<BodyState2d>,
     pub target_angles: Vec<(usize, f32)>,
     pub body_to_encoded: Vec<u32>,
-    pub pairs_by_color: [Vec<([u32; WIDE], [u32; WIDE])>; GRAPH_COLOR_COUNT - 1],
+    pub need_sweep: bool,
     pub batches_by_color: [Vec<SimdContactBatch2d>; GRAPH_COLOR_COUNT - 1],
     pub overflow_contacts: Vec<OverflowContact2d>,
     pub prepared_joints: Vec<PreparedJoint2d>,
@@ -162,7 +206,7 @@ impl Default for ScratchSolver2d {
             readonly_states: Vec::new(),
             target_angles: Vec::new(),
             body_to_encoded: Vec::new(),
-            pairs_by_color: core::array::from_fn(|_| Vec::new()),
+            need_sweep: false,
             batches_by_color: core::array::from_fn(|_| Vec::new()),
             overflow_contacts: Vec::new(),
             prepared_joints: Vec::new(),
@@ -278,168 +322,90 @@ fn pack_velocities_8(
     }
 }
 
-/// Warm-starts normal impulses before `PushContacts` (keeps `IntegratePositions` free of stale
-/// tangential friction impulses).
-struct WarmStartNormal2dKernel<'a> {
+/// Apply the previous substep's normal, tangent and rolling impulses together.
+struct WarmStart2dKernel<'a> {
     slice: DisjointColorSlice<'a, BodyState2d, SimdContactBatch2d, WIDE>,
 }
 
-impl SimdDispatch for WarmStartNormal2dKernel<'_> {
+impl SimdDispatch for WarmStart2dKernel<'_> {
     type Output = ();
 
     #[inline(always)]
     fn call<S: Simd>(mut self, s: S) {
-        self.slice.for_each_batch(|batch, sa, sb| {
-            let UnpackedStates8 {
-                vx: mut vax,
-                vy: mut vay,
-                w: mut wa,
-                ..
-            } = unpack_states_8(sa);
-            let UnpackedStates8 {
-                vx: mut vbx,
-                vy: mut vby,
-                w: mut wb,
-                ..
-            } = unpack_states_8(sb);
+        self.slice.for_each_batch(
+            #[inline(always)]
+            |batch, sa, sb| {
+                let UnpackedStates8 {
+                    vx: mut vax,
+                    vy: mut vay,
+                    w: mut wa,
+                    ..
+                } = unpack_states_8(sa);
+                let UnpackedStates8 {
+                    vx: mut vbx,
+                    vy: mut vby,
+                    w: mut wb,
+                    ..
+                } = unpack_states_8(sb);
 
-            let mut off = 0usize;
-            while off < WIDE {
-                let mut v_ax = s.load_f32s(&vax[off..]);
-                let mut v_ay = s.load_f32s(&vay[off..]);
-                let mut w_a = s.load_f32s(&wa[off..]);
-                let mut v_bx = s.load_f32s(&vbx[off..]);
-                let mut v_by = s.load_f32s(&vby[off..]);
-                let mut w_b = s.load_f32s(&wb[off..]);
+                let mut off = 0usize;
+                while off < WIDE {
+                    let mut v_ax = s.load_f32s(&vax[off..]);
+                    let mut v_ay = s.load_f32s(&vay[off..]);
+                    let mut w_a = s.load_f32s(&wa[off..]);
+                    let mut v_bx = s.load_f32s(&vbx[off..]);
+                    let mut v_by = s.load_f32s(&vby[off..]);
+                    let mut w_b = s.load_f32s(&wb[off..]);
 
-                let nx = s.load_f32s(&batch.normal_x[off..]);
-                let ny = s.load_f32s(&batch.normal_y[off..]);
+                    let nx = s.load_f32s(&batch.normal_x[off..]);
+                    let ny = s.load_f32s(&batch.normal_y[off..]);
 
-                let m_a = s.load_f32s(&batch.inv_mass_a[off..]);
-                let i_a = s.load_f32s(&batch.inv_i_a[off..]);
-                let m_b = s.load_f32s(&batch.inv_mass_b[off..]);
-                let i_b = s.load_f32s(&batch.inv_i_b[off..]);
+                    let m_a = s.load_f32s(&batch.inv_mass_a[off..]);
+                    let i_a = s.load_f32s(&batch.inv_i_a[off..]);
+                    let m_b = s.load_f32s(&batch.inv_mass_b[off..]);
+                    let i_b = s.load_f32s(&batch.inv_i_b[off..]);
 
-                for pt in &mut batch.points {
-                    let pn = s.load_f32s(&pt.normal_impulse[off..]);
-                    let prev_tot = s.load_f32s(&pt.total_normal_impulse[off..]);
-                    s.store_f32s(s.add(prev_tot, pn), &mut pt.total_normal_impulse[off..]);
+                    for pt in &mut batch.points {
+                        let pn = s.load_f32s(&pt.normal_impulse[off..]);
+                        let prev_tot = s.load_f32s(&pt.total_normal_impulse[off..]);
+                        s.store_f32s(s.add(prev_tot, pn), &mut pt.total_normal_impulse[off..]);
 
-                    let px = s.mul(pn, nx);
-                    let py = s.mul(pn, ny);
+                        let tangent = s.load_f32s(&pt.tangent_impulse[off..]);
+                        let px = s.add(s.mul(pn, nx), s.mul(tangent, ny));
+                        let py = s.sub(s.mul(pn, ny), s.mul(tangent, nx));
 
-                    let rax = s.load_f32s(&pt.r_ax[off..]);
-                    let ray = s.load_f32s(&pt.r_ay[off..]);
-                    let rbx = s.load_f32s(&pt.r_bx[off..]);
-                    let rby = s.load_f32s(&pt.r_by[off..]);
+                        let rax = s.load_f32s(&pt.r_ax[off..]);
+                        let ray = s.load_f32s(&pt.r_ay[off..]);
+                        let rbx = s.load_f32s(&pt.r_bx[off..]);
+                        let rby = s.load_f32s(&pt.r_by[off..]);
 
-                    let cross_a = s.sub(s.mul(rax, py), s.mul(ray, px));
-                    let cross_b = s.sub(s.mul(rbx, py), s.mul(rby, px));
+                        let cross_a = s.sub(s.mul(rax, py), s.mul(ray, px));
+                        let cross_b = s.sub(s.mul(rbx, py), s.mul(rby, px));
 
-                    v_ax = s.sub(v_ax, s.mul(m_a, px));
-                    v_ay = s.sub(v_ay, s.mul(m_a, py));
-                    w_a = s.sub(w_a, s.mul(i_a, cross_a));
+                        v_ax = s.sub(v_ax, s.mul(m_a, px));
+                        v_ay = s.sub(v_ay, s.mul(m_a, py));
+                        w_a = s.sub(w_a, s.mul(i_a, cross_a));
 
-                    v_bx = s.add(v_bx, s.mul(m_b, px));
-                    v_by = s.add(v_by, s.mul(m_b, py));
-                    w_b = s.add(w_b, s.mul(i_b, cross_b));
+                        v_bx = s.add(v_bx, s.mul(m_b, px));
+                        v_by = s.add(v_by, s.mul(m_b, py));
+                        w_b = s.add(w_b, s.mul(i_b, cross_b));
+                    }
+
+                    let roll = s.load_f32s(&batch.rolling_impulse[off..]);
+                    w_a = s.sub(w_a, s.mul(i_a, roll));
+                    w_b = s.add(w_b, s.mul(i_b, roll));
+                    s.store_f32s(v_ax, &mut vax[off..]);
+                    s.store_f32s(v_ay, &mut vay[off..]);
+                    s.store_f32s(w_a, &mut wa[off..]);
+                    s.store_f32s(v_bx, &mut vbx[off..]);
+                    s.store_f32s(v_by, &mut vby[off..]);
+                    s.store_f32s(w_b, &mut wb[off..]);
+                    off += S::LANES;
                 }
-
-                s.store_f32s(v_ax, &mut vax[off..]);
-                s.store_f32s(v_ay, &mut vay[off..]);
-                s.store_f32s(w_a, &mut wa[off..]);
-                s.store_f32s(v_bx, &mut vbx[off..]);
-                s.store_f32s(v_by, &mut vby[off..]);
-                s.store_f32s(w_b, &mut wb[off..]);
-                off += S::LANES;
-            }
-            pack_velocities_8(sa, &vax, &vay, &wa);
-            pack_velocities_8(sb, &vbx, &vby, &wb);
-        });
-    }
-}
-
-/// Warm-starts tangent and rolling friction impulses immediately before `SolveContacts` (after
-/// `IntegratePositions`, eliminating oblique-impact backward drift).
-struct WarmStartFriction2dKernel<'a> {
-    slice: DisjointColorSlice<'a, BodyState2d, SimdContactBatch2d, WIDE>,
-}
-
-impl SimdDispatch for WarmStartFriction2dKernel<'_> {
-    type Output = ();
-
-    #[inline(always)]
-    fn call<S: Simd>(mut self, s: S) {
-        self.slice.for_each_batch(|batch, sa, sb| {
-            let UnpackedStates8 {
-                vx: mut vax,
-                vy: mut vay,
-                w: mut wa,
-                ..
-            } = unpack_states_8(sa);
-            let UnpackedStates8 {
-                vx: mut vbx,
-                vy: mut vby,
-                w: mut wb,
-                ..
-            } = unpack_states_8(sb);
-
-            let mut off = 0usize;
-            while off < WIDE {
-                let mut v_ax = s.load_f32s(&vax[off..]);
-                let mut v_ay = s.load_f32s(&vay[off..]);
-                let mut w_a = s.load_f32s(&wa[off..]);
-                let mut v_bx = s.load_f32s(&vbx[off..]);
-                let mut v_by = s.load_f32s(&vby[off..]);
-                let mut w_b = s.load_f32s(&wb[off..]);
-
-                let nx = s.load_f32s(&batch.normal_x[off..]);
-                let ny = s.load_f32s(&batch.normal_y[off..]);
-                let tx = ny;
-                let ty = s.neg(nx);
-
-                let m_a = s.load_f32s(&batch.inv_mass_a[off..]);
-                let i_a = s.load_f32s(&batch.inv_i_a[off..]);
-                let m_b = s.load_f32s(&batch.inv_mass_b[off..]);
-                let i_b = s.load_f32s(&batch.inv_i_b[off..]);
-
-                for pt in &batch.points {
-                    let pt_imp = s.load_f32s(&pt.tangent_impulse[off..]);
-                    let px = s.mul(pt_imp, tx);
-                    let py = s.mul(pt_imp, ty);
-
-                    let rax = s.load_f32s(&pt.r_ax[off..]);
-                    let ray = s.load_f32s(&pt.r_ay[off..]);
-                    let rbx = s.load_f32s(&pt.r_bx[off..]);
-                    let rby = s.load_f32s(&pt.r_by[off..]);
-
-                    let cross_a = s.sub(s.mul(rax, py), s.mul(ray, px));
-                    let cross_b = s.sub(s.mul(rbx, py), s.mul(rby, px));
-
-                    v_ax = s.sub(v_ax, s.mul(m_a, px));
-                    v_ay = s.sub(v_ay, s.mul(m_a, py));
-                    w_a = s.sub(w_a, s.mul(i_a, cross_a));
-
-                    v_bx = s.add(v_bx, s.mul(m_b, px));
-                    v_by = s.add(v_by, s.mul(m_b, py));
-                    w_b = s.add(w_b, s.mul(i_b, cross_b));
-                }
-
-                let roll = s.load_f32s(&batch.rolling_impulse[off..]);
-                w_a = s.sub(w_a, s.mul(i_a, roll));
-                w_b = s.add(w_b, s.mul(i_b, roll));
-
-                s.store_f32s(v_ax, &mut vax[off..]);
-                s.store_f32s(v_ay, &mut vay[off..]);
-                s.store_f32s(w_a, &mut wa[off..]);
-                s.store_f32s(v_bx, &mut vbx[off..]);
-                s.store_f32s(v_by, &mut vby[off..]);
-                s.store_f32s(w_b, &mut wb[off..]);
-                off += S::LANES;
-            }
-            pack_velocities_8(sa, &vax, &vay, &wa);
-            pack_velocities_8(sb, &vbx, &vby, &wb);
-        });
+                pack_velocities_8(sa, &vax, &vay, &wa);
+                pack_velocities_8(sb, &vbx, &vby, &wb);
+            },
+        );
     }
 }
 
@@ -521,7 +487,6 @@ struct PushContacts2dKernel<'a> {
     slice: DisjointColorSlice<'a, BodyState2d, SimdContactBatch2d, WIDE>,
     inv_h: f32,
     max_push_speed: f32,
-    linear_slop: f32,
 }
 
 impl SimdDispatch for PushContacts2dKernel<'_> {
@@ -531,224 +496,209 @@ impl SimdDispatch for PushContacts2dKernel<'_> {
     fn call<S: Simd>(mut self, s: S) {
         let inv_h_v = s.splat_f32(self.inv_h);
         let neg_max_push = s.splat_f32(-self.max_push_speed);
-        let slop = s.splat_f32(self.linear_slop);
         let zero = s.splat_f32(0.0);
         let one = s.splat_f32(1.0);
-        let cond_tol = s.splat_f32(1.0e-3);
 
-        self.slice.for_each_batch(|batch, sa, sb| {
-            let UnpackedStates8 {
-                vx: mut vax,
-                vy: mut vay,
-                w: mut wa,
-                dpx: dpax,
-                dpy: dpay,
-                drc: dqac,
-                drs: dqas,
-            } = unpack_states_8(sa);
-            let UnpackedStates8 {
-                vx: mut vbx,
-                vy: mut vby,
-                w: mut wb,
-                dpx: dpbx,
-                dpy: dpby,
-                drc: dqbc,
-                drs: dqbs,
-            } = unpack_states_8(sb);
+        self.slice.for_each_batch(
+            #[inline(always)]
+            |batch, sa, sb| {
+                let UnpackedStates8 {
+                    vx: mut vax,
+                    vy: mut vay,
+                    w: mut wa,
+                    dpx: dpax,
+                    dpy: dpay,
+                    drc: dqac,
+                    drs: dqas,
+                } = unpack_states_8(sa);
+                let UnpackedStates8 {
+                    vx: mut vbx,
+                    vy: mut vby,
+                    w: mut wb,
+                    dpx: dpbx,
+                    dpy: dpby,
+                    drc: dqbc,
+                    drs: dqbs,
+                } = unpack_states_8(sb);
 
-            let mut off = 0usize;
-            while off < WIDE {
-                let mut v_ax = s.load_f32s(&vax[off..]);
-                let mut v_ay = s.load_f32s(&vay[off..]);
-                let mut w_a = s.load_f32s(&wa[off..]);
-                let mut v_bx = s.load_f32s(&vbx[off..]);
-                let mut v_by = s.load_f32s(&vby[off..]);
-                let mut w_b = s.load_f32s(&wb[off..]);
+                let mut off = 0usize;
+                while off < WIDE {
+                    let mut v_ax = s.load_f32s(&vax[off..]);
+                    let mut v_ay = s.load_f32s(&vay[off..]);
+                    let mut w_a = s.load_f32s(&wa[off..]);
+                    let mut v_bx = s.load_f32s(&vbx[off..]);
+                    let mut v_by = s.load_f32s(&vby[off..]);
+                    let mut w_b = s.load_f32s(&wb[off..]);
 
-                let dpx = s.sub(s.load_f32s(&dpbx[off..]), s.load_f32s(&dpax[off..]));
-                let dpy = s.sub(s.load_f32s(&dpby[off..]), s.load_f32s(&dpay[off..]));
-                let qac = s.load_f32s(&dqac[off..]);
-                let qas = s.load_f32s(&dqas[off..]);
-                let qbc = s.load_f32s(&dqbc[off..]);
-                let qbs = s.load_f32s(&dqbs[off..]);
+                    let dpx = s.sub(s.load_f32s(&dpbx[off..]), s.load_f32s(&dpax[off..]));
+                    let dpy = s.sub(s.load_f32s(&dpby[off..]), s.load_f32s(&dpay[off..]));
+                    let qac = s.load_f32s(&dqac[off..]);
+                    let qas = s.load_f32s(&dqas[off..]);
+                    let qbc = s.load_f32s(&dqbc[off..]);
+                    let qbs = s.load_f32s(&dqbs[off..]);
 
-                let nx = s.load_f32s(&batch.normal_x[off..]);
-                let ny = s.load_f32s(&batch.normal_y[off..]);
-                let m_a = s.load_f32s(&batch.inv_mass_a[off..]);
-                let i_a = s.load_f32s(&batch.inv_i_a[off..]);
-                let m_b = s.load_f32s(&batch.inv_mass_b[off..]);
-                let i_b = s.load_f32s(&batch.inv_i_b[off..]);
-                let m_sum = s.add(m_a, m_b);
+                    let nx = s.load_f32s(&batch.normal_x[off..]);
+                    let ny = s.load_f32s(&batch.normal_y[off..]);
+                    let m_a = s.load_f32s(&batch.inv_mass_a[off..]);
+                    let i_a = s.load_f32s(&batch.inv_i_a[off..]);
+                    let m_b = s.load_f32s(&batch.inv_mass_b[off..]);
+                    let i_b = s.load_f32s(&batch.inv_i_b[off..]);
 
-                let bias_rate = s.load_f32s(&batch.bias_rate[off..]);
-                let soft_ms = s.load_f32s(&batch.mass_scale[off..]);
-                let soft_is = s.load_f32s(&batch.impulse_scale[off..]);
+                    let bias_rate = s.load_f32s(&batch.bias_rate[off..]);
+                    let soft_ms = s.load_f32s(&batch.mass_scale[off..]);
+                    let soft_is = s.load_f32s(&batch.impulse_scale[off..]);
 
-                let rax0 = s.load_f32s(&batch.points[0].r_ax[off..]);
-                let ray0 = s.load_f32s(&batch.points[0].r_ay[off..]);
-                let rbx0 = s.load_f32s(&batch.points[0].r_bx[off..]);
-                let rby0 = s.load_f32s(&batch.points[0].r_by[off..]);
-                let rax1 = s.load_f32s(&batch.points[1].r_ax[off..]);
-                let ray1 = s.load_f32s(&batch.points[1].r_ay[off..]);
-                let rbx1 = s.load_f32s(&batch.points[1].r_bx[off..]);
-                let rby1 = s.load_f32s(&batch.points[1].r_by[off..]);
+                    let rax0 = s.load_f32s(&batch.points[0].r_ax[off..]);
+                    let ray0 = s.load_f32s(&batch.points[0].r_ay[off..]);
+                    let rbx0 = s.load_f32s(&batch.points[0].r_bx[off..]);
+                    let rby0 = s.load_f32s(&batch.points[0].r_by[off..]);
+                    let rax1 = s.load_f32s(&batch.points[1].r_ax[off..]);
+                    let ray1 = s.load_f32s(&batch.points[1].r_ay[off..]);
+                    let rbx1 = s.load_f32s(&batch.points[1].r_bx[off..]);
+                    let rby1 = s.load_f32s(&batch.points[1].r_by[off..]);
 
-                let rn_a0 = s.sub(s.mul(rax0, ny), s.mul(ray0, nx));
-                let rn_b0 = s.sub(s.mul(rbx0, ny), s.mul(rby0, nx));
-                let rn_a1 = s.sub(s.mul(rax1, ny), s.mul(ray1, nx));
-                let rn_b1 = s.sub(s.mul(rbx1, ny), s.mul(rby1, nx));
+                    let rn_a0 = s.sub(s.mul(rax0, ny), s.mul(ray0, nx));
+                    let rn_b0 = s.sub(s.mul(rbx0, ny), s.mul(rby0, nx));
+                    let rn_a1 = s.sub(s.mul(rax1, ny), s.mul(ray1, nx));
+                    let rn_b1 = s.sub(s.mul(rbx1, ny), s.mul(rby1, nx));
 
-                let rot_ax0 = s.sub(s.mul(qac, rax0), s.mul(qas, ray0));
-                let rot_ay0 = s.add(s.mul(qas, rax0), s.mul(qac, ray0));
-                let rot_bx0 = s.sub(s.mul(qbc, rbx0), s.mul(qbs, rby0));
-                let rot_by0 = s.add(s.mul(qbs, rbx0), s.mul(qbc, rby0));
-                let dsx0 = s.add(dpx, s.sub(rot_bx0, rot_ax0));
-                let dsy0 = s.add(dpy, s.sub(rot_by0, rot_ay0));
-                let sep0 = s.add(
-                    s.load_f32s(&batch.points[0].base_sep[off..]),
-                    s.add(s.mul(dsx0, nx), s.mul(dsy0, ny)),
-                );
-                let spec0 = s.cmp_gt(sep0, zero);
-                let vb0 = s.select(
-                    spec0,
-                    s.mul(sep0, inv_h_v),
-                    s.max(
-                        s.mul(s.mul(soft_ms, bias_rate), s.min(s.add(sep0, slop), zero)),
-                        neg_max_push,
-                    ),
-                );
-                let ms0 = s.select(spec0, one, soft_ms);
-                let is0 = s.select(spec0, zero, soft_is);
+                    let rot_ax0 = s.sub(s.mul(qac, rax0), s.mul(qas, ray0));
+                    let rot_ay0 = s.add(s.mul(qas, rax0), s.mul(qac, ray0));
+                    let rot_bx0 = s.sub(s.mul(qbc, rbx0), s.mul(qbs, rby0));
+                    let rot_by0 = s.add(s.mul(qbs, rbx0), s.mul(qbc, rby0));
+                    let dsx0 = s.add(dpx, s.sub(rot_bx0, rot_ax0));
+                    let dsy0 = s.add(dpy, s.sub(rot_by0, rot_ay0));
+                    let sep0 = s.add(
+                        s.load_f32s(&batch.points[0].base_sep[off..]),
+                        s.add(s.mul(dsx0, nx), s.mul(dsy0, ny)),
+                    );
+                    let spec0 = s.cmp_gt(sep0, zero);
+                    let vb0 = s.select(
+                        spec0,
+                        s.mul(sep0, inv_h_v),
+                        s.max(
+                            s.mul(s.mul(soft_ms, bias_rate), s.min(sep0, zero)),
+                            neg_max_push,
+                        ),
+                    );
+                    let ms0 = s.select(spec0, one, soft_ms);
+                    let is0 = s.select(spec0, zero, soft_is);
 
-                let rot_ax1 = s.sub(s.mul(qac, rax1), s.mul(qas, ray1));
-                let rot_ay1 = s.add(s.mul(qas, rax1), s.mul(qac, ray1));
-                let rot_bx1 = s.sub(s.mul(qbc, rbx1), s.mul(qbs, rby1));
-                let rot_by1 = s.add(s.mul(qbs, rbx1), s.mul(qbc, rby1));
-                let dsx1 = s.add(dpx, s.sub(rot_bx1, rot_ax1));
-                let dsy1 = s.add(dpy, s.sub(rot_by1, rot_ay1));
-                let sep1 = s.add(
-                    s.load_f32s(&batch.points[1].base_sep[off..]),
-                    s.add(s.mul(dsx1, nx), s.mul(dsy1, ny)),
-                );
-                let spec1 = s.cmp_gt(sep1, zero);
-                let vb1 = s.select(
-                    spec1,
-                    s.mul(sep1, inv_h_v),
-                    s.max(
-                        s.mul(s.mul(soft_ms, bias_rate), s.min(s.add(sep1, slop), zero)),
-                        neg_max_push,
-                    ),
-                );
-                let ms1 = s.select(spec1, one, soft_ms);
-                let is1 = s.select(spec1, zero, soft_is);
+                    let rot_ax1 = s.sub(s.mul(qac, rax1), s.mul(qas, ray1));
+                    let rot_ay1 = s.add(s.mul(qas, rax1), s.mul(qac, ray1));
+                    let rot_bx1 = s.sub(s.mul(qbc, rbx1), s.mul(qbs, rby1));
+                    let rot_by1 = s.add(s.mul(qbs, rbx1), s.mul(qbc, rby1));
+                    let dsx1 = s.add(dpx, s.sub(rot_bx1, rot_ax1));
+                    let dsy1 = s.add(dpy, s.sub(rot_by1, rot_ay1));
+                    let sep1 = s.add(
+                        s.load_f32s(&batch.points[1].base_sep[off..]),
+                        s.add(s.mul(dsx1, nx), s.mul(dsy1, ny)),
+                    );
+                    let spec1 = s.cmp_gt(sep1, zero);
+                    let vb1 = s.select(
+                        spec1,
+                        s.mul(sep1, inv_h_v),
+                        s.max(
+                            s.mul(s.mul(soft_ms, bias_rate), s.min(sep1, zero)),
+                            neg_max_push,
+                        ),
+                    );
+                    let ms1 = s.select(spec1, one, soft_ms);
+                    let is1 = s.select(spec1, zero, soft_is);
 
-                let n_mass0 = s.load_f32s(&batch.points[0].normal_mass[off..]);
-                let n_mass1 = s.load_f32s(&batch.points[1].normal_mass[off..]);
-                let old0 = s.load_f32s(&batch.points[0].normal_impulse[off..]);
-                let old1 = s.load_f32s(&batch.points[1].normal_impulse[off..]);
+                    let n_mass0 = s.load_f32s(&batch.points[0].normal_mass[off..]);
+                    let n_mass1 = s.load_f32s(&batch.points[1].normal_mass[off..]);
+                    let old0 = s.load_f32s(&batch.points[0].normal_impulse[off..]);
+                    let old1 = s.load_f32s(&batch.points[1].normal_impulse[off..]);
 
-                let dvx = s.sub(v_bx, v_ax);
-                let dvy = s.sub(v_by, v_ay);
-                let vnc = s.add(s.mul(dvx, nx), s.mul(dvy, ny));
-                let vn0 = s.sub(s.add(vnc, s.mul(w_b, rn_b0)), s.mul(w_a, rn_a0));
-                let vn1 = s.sub(s.add(vnc, s.mul(w_b, rn_b1)), s.mul(w_a, rn_a1));
+                    let dvx = s.sub(v_bx, v_ax);
+                    let dvy = s.sub(v_by, v_ay);
+                    let vnc = s.add(s.mul(dvx, nx), s.mul(dvy, ny));
+                    let vn0 = s.sub(s.add(vnc, s.mul(w_b, rn_b0)), s.mul(w_a, rn_a0));
+                    let vn1 = s.sub(s.add(vnc, s.mul(w_b, rn_b1)), s.mul(w_a, rn_a1));
 
-                let k00 = s.add(
-                    s.add(m_sum, s.mul(i_a, s.mul(rn_a0, rn_a0))),
-                    s.mul(i_b, s.mul(rn_b0, rn_b0)),
-                );
-                let k11 = s.add(
-                    s.add(m_sum, s.mul(i_a, s.mul(rn_a1, rn_a1))),
-                    s.mul(i_b, s.mul(rn_b1, rn_b1)),
-                );
-                let k01 = s.add(
-                    s.add(m_sum, s.mul(i_a, s.mul(rn_a0, rn_a1))),
-                    s.mul(i_b, s.mul(rn_b0, rn_b1)),
-                );
-                let det = s.sub(s.mul(k00, k11), s.mul(k01, k01));
-                let use_block = s.mask_and(
-                    s.mask_and(s.cmp_gt(n_mass0, zero), s.cmp_gt(n_mass1, zero)),
-                    s.cmp_gt(det, s.mul(cond_tol, s.mul(k00, k11))),
-                );
+                    let k00 = s.load_f32s(&batch.k00[off..]);
+                    let k01 = s.load_f32s(&batch.k01[off..]);
+                    let k11 = s.load_f32s(&batch.k11[off..]);
+                    let inv_det = s.load_f32s(&batch.inv_det[off..]);
+                    let use_block = s.cmp_gt(inv_det, zero);
+                    let ka0 = s.add(s.mul(k00, old0), s.mul(k01, old1));
+                    let ka1 = s.add(s.mul(k01, old0), s.mul(k11, old1));
+                    let b0 = s.sub(s.mul(ms0, s.sub(ka0, vn0)), vb0);
+                    let b1 = s.sub(s.mul(ms1, s.sub(ka1, vn1)), vb1);
+                    let (blk_x0, blk_x1) = solve_block_lcp_2x2_simd(
+                        s, k00, k01, k11, n_mass0, n_mass1, inv_det, b0, b1,
+                    );
+                    let blk_d0 = s.sub(blk_x0, old0);
+                    let blk_d1 = s.sub(blk_x1, old1);
 
-                // Simultaneous 2×2 Block LCP for well-conditioned 2-point contacts.
-                let safe_det = s.select(use_block, det, one);
-                let inv_det = s.div(one, safe_det);
-                let ka0 = s.add(s.mul(k00, old0), s.mul(k01, old1));
-                let ka1 = s.add(s.mul(k01, old0), s.mul(k11, old1));
-                let b0 = s.sub(s.mul(ms0, s.sub(ka0, vn0)), vb0);
-                let b1 = s.sub(s.mul(ms1, s.sub(ka1, vn1)), vb1);
-                let (blk_x0, blk_x1) =
-                    solve_block_lcp_2x2_simd(s, k00, k01, k11, n_mass0, n_mass1, inv_det, b0, b1);
-                let blk_d0 = s.sub(blk_x0, old0);
-                let blk_d1 = s.sub(blk_x1, old1);
+                    // Sequential 1-point fallback for 1-point or ill-conditioned lanes.
+                    let seq_d0 = s.max(
+                        s.sub(
+                            s.mul(s.neg(n_mass0), s.add(s.mul(ms0, vn0), vb0)),
+                            s.mul(is0, old0),
+                        ),
+                        s.neg(old0),
+                    );
+                    let vn1_after = s.add(vn1, s.mul(k01, seq_d0));
+                    let seq_d1 = s.max(
+                        s.sub(
+                            s.mul(s.neg(n_mass1), s.add(s.mul(ms1, vn1_after), vb1)),
+                            s.mul(is1, old1),
+                        ),
+                        s.neg(old1),
+                    );
 
-                // Sequential 1-point fallback for 1-point or ill-conditioned lanes.
-                let seq_d0 = s.max(
-                    s.sub(
-                        s.mul(s.neg(n_mass0), s.add(s.mul(ms0, vn0), vb0)),
-                        s.mul(is0, old0),
-                    ),
-                    s.neg(old0),
-                );
-                let vn1_after = s.add(vn1, s.mul(k01, seq_d0));
-                let seq_d1 = s.max(
-                    s.sub(
-                        s.mul(s.neg(n_mass1), s.add(s.mul(ms1, vn1_after), vb1)),
-                        s.mul(is1, old1),
-                    ),
-                    s.neg(old1),
-                );
+                    let imp0 = s.select(use_block, blk_d0, seq_d0);
+                    let imp1 = s.select(use_block, blk_d1, seq_d1);
 
-                let imp0 = s.select(use_block, blk_d0, seq_d0);
-                let imp1 = s.select(use_block, blk_d1, seq_d1);
+                    s.store_f32s(
+                        s.add(old0, imp0),
+                        &mut batch.points[0].normal_impulse[off..],
+                    );
+                    s.store_f32s(
+                        s.add(
+                            s.load_f32s(&batch.points[0].total_normal_impulse[off..]),
+                            imp0,
+                        ),
+                        &mut batch.points[0].total_normal_impulse[off..],
+                    );
+                    s.store_f32s(
+                        s.add(old1, imp1),
+                        &mut batch.points[1].normal_impulse[off..],
+                    );
+                    s.store_f32s(
+                        s.add(
+                            s.load_f32s(&batch.points[1].total_normal_impulse[off..]),
+                            imp1,
+                        ),
+                        &mut batch.points[1].total_normal_impulse[off..],
+                    );
 
-                s.store_f32s(
-                    s.add(old0, imp0),
-                    &mut batch.points[0].normal_impulse[off..],
-                );
-                s.store_f32s(
-                    s.add(
-                        s.load_f32s(&batch.points[0].total_normal_impulse[off..]),
-                        imp0,
-                    ),
-                    &mut batch.points[0].total_normal_impulse[off..],
-                );
-                s.store_f32s(
-                    s.add(old1, imp1),
-                    &mut batch.points[1].normal_impulse[off..],
-                );
-                s.store_f32s(
-                    s.add(
-                        s.load_f32s(&batch.points[1].total_normal_impulse[off..]),
-                        imp1,
-                    ),
-                    &mut batch.points[1].total_normal_impulse[off..],
-                );
+                    let imp_sum = s.add(imp0, imp1);
+                    let px = s.mul(imp_sum, nx);
+                    let py = s.mul(imp_sum, ny);
+                    let ang_a = s.add(s.mul(imp0, rn_a0), s.mul(imp1, rn_a1));
+                    let ang_b = s.add(s.mul(imp0, rn_b0), s.mul(imp1, rn_b1));
+                    v_ax = s.sub(v_ax, s.mul(m_a, px));
+                    v_ay = s.sub(v_ay, s.mul(m_a, py));
+                    w_a = s.sub(w_a, s.mul(i_a, ang_a));
+                    v_bx = s.add(v_bx, s.mul(m_b, px));
+                    v_by = s.add(v_by, s.mul(m_b, py));
+                    w_b = s.add(w_b, s.mul(i_b, ang_b));
 
-                let imp_sum = s.add(imp0, imp1);
-                let px = s.mul(imp_sum, nx);
-                let py = s.mul(imp_sum, ny);
-                let ang_a = s.add(s.mul(imp0, rn_a0), s.mul(imp1, rn_a1));
-                let ang_b = s.add(s.mul(imp0, rn_b0), s.mul(imp1, rn_b1));
-                v_ax = s.sub(v_ax, s.mul(m_a, px));
-                v_ay = s.sub(v_ay, s.mul(m_a, py));
-                w_a = s.sub(w_a, s.mul(i_a, ang_a));
-                v_bx = s.add(v_bx, s.mul(m_b, px));
-                v_by = s.add(v_by, s.mul(m_b, py));
-                w_b = s.add(w_b, s.mul(i_b, ang_b));
-
-                s.store_f32s(v_ax, &mut vax[off..]);
-                s.store_f32s(v_ay, &mut vay[off..]);
-                s.store_f32s(w_a, &mut wa[off..]);
-                s.store_f32s(v_bx, &mut vbx[off..]);
-                s.store_f32s(v_by, &mut vby[off..]);
-                s.store_f32s(w_b, &mut wb[off..]);
-                off += S::LANES;
-            }
-            pack_velocities_8(sa, &vax, &vay, &wa);
-            pack_velocities_8(sb, &vbx, &vby, &wb);
-        });
+                    s.store_f32s(v_ax, &mut vax[off..]);
+                    s.store_f32s(v_ay, &mut vay[off..]);
+                    s.store_f32s(w_a, &mut wa[off..]);
+                    s.store_f32s(v_bx, &mut vbx[off..]);
+                    s.store_f32s(v_by, &mut vby[off..]);
+                    s.store_f32s(w_b, &mut wb[off..]);
+                    off += S::LANES;
+                }
+                pack_velocities_8(sa, &vax, &vay, &wa);
+                pack_velocities_8(sb, &vbx, &vby, &wb);
+            },
+        );
     }
 }
 
@@ -764,234 +714,220 @@ impl SimdDispatch for SolveContacts2dKernel<'_> {
     fn call<S: Simd>(mut self, s: S) {
         let inv_h_v = s.splat_f32(self.inv_h);
         let zero = s.splat_f32(0.0);
-        let one = s.splat_f32(1.0);
-        let cond_tol = s.splat_f32(1.0e-3);
 
-        self.slice.for_each_batch(|batch, sa, sb| {
-            let UnpackedStates8 {
-                vx: mut vax,
-                vy: mut vay,
-                w: mut wa,
-                dpx: dpax,
-                dpy: dpay,
-                drc: dqac,
-                drs: dqas,
-            } = unpack_states_8(sa);
-            let UnpackedStates8 {
-                vx: mut vbx,
-                vy: mut vby,
-                w: mut wb,
-                dpx: dpbx,
-                dpy: dpby,
-                drc: dqbc,
-                drs: dqbs,
-            } = unpack_states_8(sb);
+        self.slice.for_each_batch(
+            #[inline(always)]
+            |batch, sa, sb| {
+                let UnpackedStates8 {
+                    vx: mut vax,
+                    vy: mut vay,
+                    w: mut wa,
+                    dpx: dpax,
+                    dpy: dpay,
+                    drc: dqac,
+                    drs: dqas,
+                } = unpack_states_8(sa);
+                let UnpackedStates8 {
+                    vx: mut vbx,
+                    vy: mut vby,
+                    w: mut wb,
+                    dpx: dpbx,
+                    dpy: dpby,
+                    drc: dqbc,
+                    drs: dqbs,
+                } = unpack_states_8(sb);
 
-            let mut off = 0usize;
-            while off < WIDE {
-                let mut v_ax = s.load_f32s(&vax[off..]);
-                let mut v_ay = s.load_f32s(&vay[off..]);
-                let mut w_a = s.load_f32s(&wa[off..]);
-                let mut v_bx = s.load_f32s(&vbx[off..]);
-                let mut v_by = s.load_f32s(&vby[off..]);
-                let mut w_b = s.load_f32s(&wb[off..]);
+                let mut off = 0usize;
+                while off < WIDE {
+                    let mut v_ax = s.load_f32s(&vax[off..]);
+                    let mut v_ay = s.load_f32s(&vay[off..]);
+                    let mut w_a = s.load_f32s(&wa[off..]);
+                    let mut v_bx = s.load_f32s(&vbx[off..]);
+                    let mut v_by = s.load_f32s(&vby[off..]);
+                    let mut w_b = s.load_f32s(&wb[off..]);
 
-                let dpx = s.sub(s.load_f32s(&dpbx[off..]), s.load_f32s(&dpax[off..]));
-                let dpy = s.sub(s.load_f32s(&dpby[off..]), s.load_f32s(&dpay[off..]));
-                let qac = s.load_f32s(&dqac[off..]);
-                let qas = s.load_f32s(&dqas[off..]);
-                let qbc = s.load_f32s(&dqbc[off..]);
-                let qbs = s.load_f32s(&dqbs[off..]);
+                    let dpx = s.sub(s.load_f32s(&dpbx[off..]), s.load_f32s(&dpax[off..]));
+                    let dpy = s.sub(s.load_f32s(&dpby[off..]), s.load_f32s(&dpay[off..]));
+                    let qac = s.load_f32s(&dqac[off..]);
+                    let qas = s.load_f32s(&dqas[off..]);
+                    let qbc = s.load_f32s(&dqbc[off..]);
+                    let qbs = s.load_f32s(&dqbs[off..]);
 
-                let nx = s.load_f32s(&batch.normal_x[off..]);
-                let ny = s.load_f32s(&batch.normal_y[off..]);
-                let tx = ny;
-                let ty = s.neg(nx);
+                    let nx = s.load_f32s(&batch.normal_x[off..]);
+                    let ny = s.load_f32s(&batch.normal_y[off..]);
+                    let tx = ny;
+                    let ty = s.neg(nx);
 
-                let m_a = s.load_f32s(&batch.inv_mass_a[off..]);
-                let i_a = s.load_f32s(&batch.inv_i_a[off..]);
-                let m_b = s.load_f32s(&batch.inv_mass_b[off..]);
-                let i_b = s.load_f32s(&batch.inv_i_b[off..]);
-                let m_sum = s.add(m_a, m_b);
-                let friction = s.load_f32s(&batch.friction[off..]);
-                let tangent_speed = s.load_f32s(&batch.tangent_speed[off..]);
+                    let m_a = s.load_f32s(&batch.inv_mass_a[off..]);
+                    let i_a = s.load_f32s(&batch.inv_i_a[off..]);
+                    let m_b = s.load_f32s(&batch.inv_mass_b[off..]);
+                    let i_b = s.load_f32s(&batch.inv_i_b[off..]);
+                    let friction = s.load_f32s(&batch.friction[off..]);
+                    let tangent_speed = s.load_f32s(&batch.tangent_speed[off..]);
 
-                // Unbiased 2×2 Block LCP normal relaxation pass (speculative bias only if `sep > 0`).
-                let rax0 = s.load_f32s(&batch.points[0].r_ax[off..]);
-                let ray0 = s.load_f32s(&batch.points[0].r_ay[off..]);
-                let rbx0 = s.load_f32s(&batch.points[0].r_bx[off..]);
-                let rby0 = s.load_f32s(&batch.points[0].r_by[off..]);
-                let rax1 = s.load_f32s(&batch.points[1].r_ax[off..]);
-                let ray1 = s.load_f32s(&batch.points[1].r_ay[off..]);
-                let rbx1 = s.load_f32s(&batch.points[1].r_bx[off..]);
-                let rby1 = s.load_f32s(&batch.points[1].r_by[off..]);
+                    // Unbiased 2×2 Block LCP normal relaxation pass (speculative bias only if `sep > 0`).
+                    let rax0 = s.load_f32s(&batch.points[0].r_ax[off..]);
+                    let ray0 = s.load_f32s(&batch.points[0].r_ay[off..]);
+                    let rbx0 = s.load_f32s(&batch.points[0].r_bx[off..]);
+                    let rby0 = s.load_f32s(&batch.points[0].r_by[off..]);
+                    let rax1 = s.load_f32s(&batch.points[1].r_ax[off..]);
+                    let ray1 = s.load_f32s(&batch.points[1].r_ay[off..]);
+                    let rbx1 = s.load_f32s(&batch.points[1].r_bx[off..]);
+                    let rby1 = s.load_f32s(&batch.points[1].r_by[off..]);
 
-                let rn_a0 = s.sub(s.mul(rax0, ny), s.mul(ray0, nx));
-                let rn_b0 = s.sub(s.mul(rbx0, ny), s.mul(rby0, nx));
-                let rn_a1 = s.sub(s.mul(rax1, ny), s.mul(ray1, nx));
-                let rn_b1 = s.sub(s.mul(rbx1, ny), s.mul(rby1, nx));
+                    let rn_a0 = s.sub(s.mul(rax0, ny), s.mul(ray0, nx));
+                    let rn_b0 = s.sub(s.mul(rbx0, ny), s.mul(rby0, nx));
+                    let rn_a1 = s.sub(s.mul(rax1, ny), s.mul(ray1, nx));
+                    let rn_b1 = s.sub(s.mul(rbx1, ny), s.mul(rby1, nx));
 
-                let rot_ax0 = s.sub(s.mul(qac, rax0), s.mul(qas, ray0));
-                let rot_ay0 = s.add(s.mul(qas, rax0), s.mul(qac, ray0));
-                let rot_bx0 = s.sub(s.mul(qbc, rbx0), s.mul(qbs, rby0));
-                let rot_by0 = s.add(s.mul(qbs, rbx0), s.mul(qbc, rby0));
-                let dsx0 = s.add(dpx, s.sub(rot_bx0, rot_ax0));
-                let dsy0 = s.add(dpy, s.sub(rot_by0, rot_ay0));
-                let sep0 = s.add(
-                    s.load_f32s(&batch.points[0].base_sep[off..]),
-                    s.add(s.mul(dsx0, nx), s.mul(dsy0, ny)),
-                );
-                let sb0 = s.select(s.cmp_gt(sep0, zero), s.mul(sep0, inv_h_v), zero);
+                    let rot_ax0 = s.sub(s.mul(qac, rax0), s.mul(qas, ray0));
+                    let rot_ay0 = s.add(s.mul(qas, rax0), s.mul(qac, ray0));
+                    let rot_bx0 = s.sub(s.mul(qbc, rbx0), s.mul(qbs, rby0));
+                    let rot_by0 = s.add(s.mul(qbs, rbx0), s.mul(qbc, rby0));
+                    let dsx0 = s.add(dpx, s.sub(rot_bx0, rot_ax0));
+                    let dsy0 = s.add(dpy, s.sub(rot_by0, rot_ay0));
+                    let sep0 = s.add(
+                        s.load_f32s(&batch.points[0].base_sep[off..]),
+                        s.add(s.mul(dsx0, nx), s.mul(dsy0, ny)),
+                    );
+                    let sb0 = s.select(s.cmp_gt(sep0, zero), s.mul(sep0, inv_h_v), zero);
 
-                let rot_ax1 = s.sub(s.mul(qac, rax1), s.mul(qas, ray1));
-                let rot_ay1 = s.add(s.mul(qas, rax1), s.mul(qac, ray1));
-                let rot_bx1 = s.sub(s.mul(qbc, rbx1), s.mul(qbs, rby1));
-                let rot_by1 = s.add(s.mul(qbs, rbx1), s.mul(qbc, rby1));
-                let dsx1 = s.add(dpx, s.sub(rot_bx1, rot_ax1));
-                let dsy1 = s.add(dpy, s.sub(rot_by1, rot_ay1));
-                let sep1 = s.add(
-                    s.load_f32s(&batch.points[1].base_sep[off..]),
-                    s.add(s.mul(dsx1, nx), s.mul(dsy1, ny)),
-                );
-                let sb1 = s.select(s.cmp_gt(sep1, zero), s.mul(sep1, inv_h_v), zero);
+                    let rot_ax1 = s.sub(s.mul(qac, rax1), s.mul(qas, ray1));
+                    let rot_ay1 = s.add(s.mul(qas, rax1), s.mul(qac, ray1));
+                    let rot_bx1 = s.sub(s.mul(qbc, rbx1), s.mul(qbs, rby1));
+                    let rot_by1 = s.add(s.mul(qbs, rbx1), s.mul(qbc, rby1));
+                    let dsx1 = s.add(dpx, s.sub(rot_bx1, rot_ax1));
+                    let dsy1 = s.add(dpy, s.sub(rot_by1, rot_ay1));
+                    let sep1 = s.add(
+                        s.load_f32s(&batch.points[1].base_sep[off..]),
+                        s.add(s.mul(dsx1, nx), s.mul(dsy1, ny)),
+                    );
+                    let sb1 = s.select(s.cmp_gt(sep1, zero), s.mul(sep1, inv_h_v), zero);
 
-                let n_mass0 = s.load_f32s(&batch.points[0].normal_mass[off..]);
-                let n_mass1 = s.load_f32s(&batch.points[1].normal_mass[off..]);
-                let old0 = s.load_f32s(&batch.points[0].normal_impulse[off..]);
-                let old1 = s.load_f32s(&batch.points[1].normal_impulse[off..]);
-
-                let dvx = s.sub(v_bx, v_ax);
-                let dvy = s.sub(v_by, v_ay);
-                let vnc = s.add(s.mul(dvx, nx), s.mul(dvy, ny));
-                let vn0 = s.sub(s.add(vnc, s.mul(w_b, rn_b0)), s.mul(w_a, rn_a0));
-                let vn1 = s.sub(s.add(vnc, s.mul(w_b, rn_b1)), s.mul(w_a, rn_a1));
-
-                let k00 = s.add(
-                    s.add(m_sum, s.mul(i_a, s.mul(rn_a0, rn_a0))),
-                    s.mul(i_b, s.mul(rn_b0, rn_b0)),
-                );
-                let k11 = s.add(
-                    s.add(m_sum, s.mul(i_a, s.mul(rn_a1, rn_a1))),
-                    s.mul(i_b, s.mul(rn_b1, rn_b1)),
-                );
-                let k01 = s.add(
-                    s.add(m_sum, s.mul(i_a, s.mul(rn_a0, rn_a1))),
-                    s.mul(i_b, s.mul(rn_b0, rn_b1)),
-                );
-                let det = s.sub(s.mul(k00, k11), s.mul(k01, k01));
-                let use_block = s.mask_and(
-                    s.mask_and(s.cmp_gt(n_mass0, zero), s.cmp_gt(n_mass1, zero)),
-                    s.cmp_gt(det, s.mul(cond_tol, s.mul(k00, k11))),
-                );
-
-                let safe_det = s.select(use_block, det, one);
-                let inv_det = s.div(one, safe_det);
-                let ka0 = s.add(s.mul(k00, old0), s.mul(k01, old1));
-                let ka1 = s.add(s.mul(k01, old0), s.mul(k11, old1));
-                let b0 = s.sub(s.sub(ka0, vn0), sb0);
-                let b1 = s.sub(s.sub(ka1, vn1), sb1);
-                let (blk_x0, blk_x1) =
-                    solve_block_lcp_2x2_simd(s, k00, k01, k11, n_mass0, n_mass1, inv_det, b0, b1);
-                let blk_d0 = s.sub(blk_x0, old0);
-                let blk_d1 = s.sub(blk_x1, old1);
-
-                let seq_d0 = s.max(s.mul(s.neg(n_mass0), s.add(vn0, sb0)), s.neg(old0));
-                let vn1_after = s.add(vn1, s.mul(k01, seq_d0));
-                let seq_d1 = s.max(s.mul(s.neg(n_mass1), s.add(vn1_after, sb1)), s.neg(old1));
-
-                let imp0 = s.select(use_block, blk_d0, seq_d0);
-                let imp1 = s.select(use_block, blk_d1, seq_d1);
-                let next0 = s.add(old0, imp0);
-                let next1 = s.add(old1, imp1);
-
-                s.store_f32s(next0, &mut batch.points[0].normal_impulse[off..]);
-                s.store_f32s(
-                    s.add(
-                        s.load_f32s(&batch.points[0].total_normal_impulse[off..]),
-                        imp0,
-                    ),
-                    &mut batch.points[0].total_normal_impulse[off..],
-                );
-                s.store_f32s(next1, &mut batch.points[1].normal_impulse[off..]);
-                s.store_f32s(
-                    s.add(
-                        s.load_f32s(&batch.points[1].total_normal_impulse[off..]),
-                        imp1,
-                    ),
-                    &mut batch.points[1].total_normal_impulse[off..],
-                );
-                let total_n_imp = s.add(next0, next1);
-
-                let imp_sum = s.add(imp0, imp1);
-                let px = s.mul(imp_sum, nx);
-                let py = s.mul(imp_sum, ny);
-                let ang_a = s.add(s.mul(imp0, rn_a0), s.mul(imp1, rn_a1));
-                let ang_b = s.add(s.mul(imp0, rn_b0), s.mul(imp1, rn_b1));
-                v_ax = s.sub(v_ax, s.mul(m_a, px));
-                v_ay = s.sub(v_ay, s.mul(m_a, py));
-                w_a = s.sub(w_a, s.mul(i_a, ang_a));
-                v_bx = s.add(v_bx, s.mul(m_b, px));
-                v_by = s.add(v_by, s.mul(m_b, py));
-                w_b = s.add(w_b, s.mul(i_b, ang_b));
-
-                // Rolling resistance.
-                let roll_res = s.load_f32s(&batch.rolling_resistance[off..]);
-                let roll_mass = s.load_f32s(&batch.rolling_mass[off..]);
-                let old_roll = s.load_f32s(&batch.rolling_impulse[off..]);
-                let max_roll = s.mul(roll_res, total_n_imp);
-                let cand_roll = s.sub(old_roll, s.mul(roll_mass, s.sub(w_b, w_a)));
-                let next_roll = s.min(s.max(cand_roll, s.neg(max_roll)), max_roll);
-                let d_roll = s.sub(next_roll, old_roll);
-                s.store_f32s(next_roll, &mut batch.rolling_impulse[off..]);
-                w_a = s.sub(w_a, s.mul(i_a, d_roll));
-                w_b = s.add(w_b, s.mul(i_b, d_roll));
-
-                // Coulomb tangent friction per contact point.
-                for pt in &mut batch.points {
-                    let rax = s.load_f32s(&pt.r_ax[off..]);
-                    let ray = s.load_f32s(&pt.r_ay[off..]);
-                    let rbx = s.load_f32s(&pt.r_bx[off..]);
-                    let rby = s.load_f32s(&pt.r_by[off..]);
-
-                    let rt_a = s.sub(s.mul(rax, ty), s.mul(ray, tx));
-                    let rt_b = s.sub(s.mul(rbx, ty), s.mul(rby, tx));
+                    let n_mass0 = s.load_f32s(&batch.points[0].normal_mass[off..]);
+                    let n_mass1 = s.load_f32s(&batch.points[1].normal_mass[off..]);
+                    let old0 = s.load_f32s(&batch.points[0].normal_impulse[off..]);
+                    let old1 = s.load_f32s(&batch.points[1].normal_impulse[off..]);
 
                     let dvx = s.sub(v_bx, v_ax);
                     let dvy = s.sub(v_by, v_ay);
-                    let vtc = s.sub(s.add(s.mul(dvx, tx), s.mul(dvy, ty)), tangent_speed);
-                    let vt = s.sub(s.add(vtc, s.mul(w_b, rt_b)), s.mul(w_a, rt_a));
+                    let vnc = s.add(s.mul(dvx, nx), s.mul(dvy, ny));
+                    let vn0 = s.sub(s.add(vnc, s.mul(w_b, rn_b0)), s.mul(w_a, rn_a0));
+                    let vn1 = s.sub(s.add(vnc, s.mul(w_b, rn_b1)), s.mul(w_a, rn_a1));
 
-                    let t_mass = s.load_f32s(&pt.tangent_mass[off..]);
-                    let n_imp = s.load_f32s(&pt.normal_impulse[off..]);
-                    let old_t = s.load_f32s(&pt.tangent_impulse[off..]);
-                    let max_f = s.mul(friction, n_imp);
-                    let cand_t = s.sub(old_t, s.mul(t_mass, vt));
-                    let next_t = s.min(s.max(cand_t, s.neg(max_f)), max_f);
-                    let d_t = s.sub(next_t, old_t);
-                    s.store_f32s(next_t, &mut pt.tangent_impulse[off..]);
+                    let k00 = s.load_f32s(&batch.k00[off..]);
+                    let k01 = s.load_f32s(&batch.k01[off..]);
+                    let k11 = s.load_f32s(&batch.k11[off..]);
+                    let inv_det = s.load_f32s(&batch.inv_det[off..]);
+                    let use_block = s.cmp_gt(inv_det, zero);
+                    let ka0 = s.add(s.mul(k00, old0), s.mul(k01, old1));
+                    let ka1 = s.add(s.mul(k01, old0), s.mul(k11, old1));
+                    let b0 = s.sub(s.sub(ka0, vn0), sb0);
+                    let b1 = s.sub(s.sub(ka1, vn1), sb1);
+                    let (blk_x0, blk_x1) = solve_block_lcp_2x2_simd(
+                        s, k00, k01, k11, n_mass0, n_mass1, inv_det, b0, b1,
+                    );
+                    let blk_d0 = s.sub(blk_x0, old0);
+                    let blk_d1 = s.sub(blk_x1, old1);
 
-                    let px = s.mul(d_t, tx);
-                    let py = s.mul(d_t, ty);
+                    let seq_d0 = s.max(s.mul(s.neg(n_mass0), s.add(vn0, sb0)), s.neg(old0));
+                    let vn1_after = s.add(vn1, s.mul(k01, seq_d0));
+                    let seq_d1 = s.max(s.mul(s.neg(n_mass1), s.add(vn1_after, sb1)), s.neg(old1));
+
+                    let imp0 = s.select(use_block, blk_d0, seq_d0);
+                    let imp1 = s.select(use_block, blk_d1, seq_d1);
+                    let next0 = s.add(old0, imp0);
+                    let next1 = s.add(old1, imp1);
+
+                    s.store_f32s(next0, &mut batch.points[0].normal_impulse[off..]);
+                    s.store_f32s(
+                        s.add(
+                            s.load_f32s(&batch.points[0].total_normal_impulse[off..]),
+                            imp0,
+                        ),
+                        &mut batch.points[0].total_normal_impulse[off..],
+                    );
+                    s.store_f32s(next1, &mut batch.points[1].normal_impulse[off..]);
+                    s.store_f32s(
+                        s.add(
+                            s.load_f32s(&batch.points[1].total_normal_impulse[off..]),
+                            imp1,
+                        ),
+                        &mut batch.points[1].total_normal_impulse[off..],
+                    );
+                    let total_n_imp = s.add(next0, next1);
+
+                    let imp_sum = s.add(imp0, imp1);
+                    let px = s.mul(imp_sum, nx);
+                    let py = s.mul(imp_sum, ny);
+                    let ang_a = s.add(s.mul(imp0, rn_a0), s.mul(imp1, rn_a1));
+                    let ang_b = s.add(s.mul(imp0, rn_b0), s.mul(imp1, rn_b1));
                     v_ax = s.sub(v_ax, s.mul(m_a, px));
                     v_ay = s.sub(v_ay, s.mul(m_a, py));
-                    w_a = s.sub(w_a, s.mul(i_a, s.mul(d_t, rt_a)));
-
+                    w_a = s.sub(w_a, s.mul(i_a, ang_a));
                     v_bx = s.add(v_bx, s.mul(m_b, px));
                     v_by = s.add(v_by, s.mul(m_b, py));
-                    w_b = s.add(w_b, s.mul(i_b, s.mul(d_t, rt_b)));
-                }
+                    w_b = s.add(w_b, s.mul(i_b, ang_b));
 
-                s.store_f32s(v_ax, &mut vax[off..]);
-                s.store_f32s(v_ay, &mut vay[off..]);
-                s.store_f32s(w_a, &mut wa[off..]);
-                s.store_f32s(v_bx, &mut vbx[off..]);
-                s.store_f32s(v_by, &mut vby[off..]);
-                s.store_f32s(w_b, &mut wb[off..]);
-                off += S::LANES;
-            }
-            pack_velocities_8(sa, &vax, &vay, &wa);
-            pack_velocities_8(sb, &vbx, &vby, &wb);
-        });
+                    // Rolling resistance.
+                    let roll_res = s.load_f32s(&batch.rolling_resistance[off..]);
+                    let roll_mass = s.load_f32s(&batch.rolling_mass[off..]);
+                    let old_roll = s.load_f32s(&batch.rolling_impulse[off..]);
+                    let max_roll = s.mul(roll_res, total_n_imp);
+                    let cand_roll = s.sub(old_roll, s.mul(roll_mass, s.sub(w_b, w_a)));
+                    let next_roll = s.min(s.max(cand_roll, s.neg(max_roll)), max_roll);
+                    let d_roll = s.sub(next_roll, old_roll);
+                    s.store_f32s(next_roll, &mut batch.rolling_impulse[off..]);
+                    w_a = s.sub(w_a, s.mul(i_a, d_roll));
+                    w_b = s.add(w_b, s.mul(i_b, d_roll));
+
+                    // Coulomb tangent friction per contact point.
+                    for pt in &mut batch.points {
+                        let rax = s.load_f32s(&pt.r_ax[off..]);
+                        let ray = s.load_f32s(&pt.r_ay[off..]);
+                        let rbx = s.load_f32s(&pt.r_bx[off..]);
+                        let rby = s.load_f32s(&pt.r_by[off..]);
+
+                        let rt_a = s.sub(s.mul(rax, ty), s.mul(ray, tx));
+                        let rt_b = s.sub(s.mul(rbx, ty), s.mul(rby, tx));
+
+                        let dvx = s.sub(v_bx, v_ax);
+                        let dvy = s.sub(v_by, v_ay);
+                        let vtc = s.sub(s.add(s.mul(dvx, tx), s.mul(dvy, ty)), tangent_speed);
+                        let vt = s.sub(s.add(vtc, s.mul(w_b, rt_b)), s.mul(w_a, rt_a));
+
+                        let t_mass = s.load_f32s(&pt.tangent_mass[off..]);
+                        let n_imp = s.load_f32s(&pt.normal_impulse[off..]);
+                        let old_t = s.load_f32s(&pt.tangent_impulse[off..]);
+                        let max_f = s.mul(friction, n_imp);
+                        let cand_t = s.sub(old_t, s.mul(t_mass, vt));
+                        let next_t = s.min(s.max(cand_t, s.neg(max_f)), max_f);
+                        let d_t = s.sub(next_t, old_t);
+                        s.store_f32s(next_t, &mut pt.tangent_impulse[off..]);
+
+                        let px = s.mul(d_t, tx);
+                        let py = s.mul(d_t, ty);
+                        v_ax = s.sub(v_ax, s.mul(m_a, px));
+                        v_ay = s.sub(v_ay, s.mul(m_a, py));
+                        w_a = s.sub(w_a, s.mul(i_a, s.mul(d_t, rt_a)));
+
+                        v_bx = s.add(v_bx, s.mul(m_b, px));
+                        v_by = s.add(v_by, s.mul(m_b, py));
+                        w_b = s.add(w_b, s.mul(i_b, s.mul(d_t, rt_b)));
+                    }
+
+                    s.store_f32s(v_ax, &mut vax[off..]);
+                    s.store_f32s(v_ay, &mut vay[off..]);
+                    s.store_f32s(w_a, &mut wa[off..]);
+                    s.store_f32s(v_bx, &mut vbx[off..]);
+                    s.store_f32s(v_by, &mut vby[off..]);
+                    s.store_f32s(w_b, &mut wb[off..]);
+                    off += S::LANES;
+                }
+                pack_velocities_8(sa, &vax, &vay, &wa);
+                pack_velocities_8(sb, &vbx, &vby, &wb);
+            },
+        );
     }
 }
 
@@ -1008,99 +944,102 @@ impl SimdDispatch for Restitution2dKernel<'_> {
         let neg_thresh = s.splat_f32(-self.threshold);
         let zero = s.splat_f32(0.0);
 
-        self.slice.for_each_batch(|batch, sa, sb| {
-            let UnpackedStates8 {
-                vx: mut vax,
-                vy: mut vay,
-                w: mut wa,
-                ..
-            } = unpack_states_8(sa);
-            let UnpackedStates8 {
-                vx: mut vbx,
-                vy: mut vby,
-                w: mut wb,
-                ..
-            } = unpack_states_8(sb);
+        self.slice.for_each_batch(
+            #[inline(always)]
+            |batch, sa, sb| {
+                let UnpackedStates8 {
+                    vx: mut vax,
+                    vy: mut vay,
+                    w: mut wa,
+                    ..
+                } = unpack_states_8(sa);
+                let UnpackedStates8 {
+                    vx: mut vbx,
+                    vy: mut vby,
+                    w: mut wb,
+                    ..
+                } = unpack_states_8(sb);
 
-            let mut off = 0usize;
-            while off < WIDE {
-                let restitution = s.load_f32s(&batch.restitution[off..]);
-                let has_e = s.cmp_gt(restitution, zero);
-                if s.any_true(has_e) {
-                    let mut v_ax = s.load_f32s(&vax[off..]);
-                    let mut v_ay = s.load_f32s(&vay[off..]);
-                    let mut w_a = s.load_f32s(&wa[off..]);
-                    let mut v_bx = s.load_f32s(&vbx[off..]);
-                    let mut v_by = s.load_f32s(&vby[off..]);
-                    let mut w_b = s.load_f32s(&wb[off..]);
+                let mut off = 0usize;
+                while off < WIDE {
+                    let restitution = s.load_f32s(&batch.restitution[off..]);
+                    let has_e = s.cmp_gt(restitution, zero);
+                    if s.any_true(has_e) {
+                        let mut v_ax = s.load_f32s(&vax[off..]);
+                        let mut v_ay = s.load_f32s(&vay[off..]);
+                        let mut w_a = s.load_f32s(&wa[off..]);
+                        let mut v_bx = s.load_f32s(&vbx[off..]);
+                        let mut v_by = s.load_f32s(&vby[off..]);
+                        let mut w_b = s.load_f32s(&wb[off..]);
 
-                    let nx = s.load_f32s(&batch.normal_x[off..]);
-                    let ny = s.load_f32s(&batch.normal_y[off..]);
-                    let m_a = s.load_f32s(&batch.inv_mass_a[off..]);
-                    let i_a = s.load_f32s(&batch.inv_i_a[off..]);
-                    let m_b = s.load_f32s(&batch.inv_mass_b[off..]);
-                    let i_b = s.load_f32s(&batch.inv_i_b[off..]);
+                        let nx = s.load_f32s(&batch.normal_x[off..]);
+                        let ny = s.load_f32s(&batch.normal_y[off..]);
+                        let m_a = s.load_f32s(&batch.inv_mass_a[off..]);
+                        let i_a = s.load_f32s(&batch.inv_i_a[off..]);
+                        let m_b = s.load_f32s(&batch.inv_mass_b[off..]);
+                        let i_b = s.load_f32s(&batch.inv_i_b[off..]);
 
-                    for pt in &mut batch.points {
-                        let rel_v = s.load_f32s(&pt.rel_vel[off..]);
-                        let tot_n = s.load_f32s(&pt.total_normal_impulse[off..]);
-                        let active = s.mask_and(
-                            s.mask_and(has_e, s.cmp_lt(rel_v, neg_thresh)),
-                            s.cmp_gt(tot_n, zero),
-                        );
-                        if !s.any_true(active) {
-                            continue;
+                        for pt in &mut batch.points {
+                            let rel_v = s.load_f32s(&pt.rel_vel[off..]);
+                            let tot_n = s.load_f32s(&pt.total_normal_impulse[off..]);
+                            let active = s.mask_and(
+                                s.mask_and(has_e, s.cmp_lt(rel_v, neg_thresh)),
+                                s.cmp_gt(tot_n, zero),
+                            );
+                            if !s.any_true(active) {
+                                continue;
+                            }
+                            let rax = s.load_f32s(&pt.r_ax[off..]);
+                            let ray = s.load_f32s(&pt.r_ay[off..]);
+                            let rbx = s.load_f32s(&pt.r_bx[off..]);
+                            let rby = s.load_f32s(&pt.r_by[off..]);
+                            let rn_a = s.sub(s.mul(rax, ny), s.mul(ray, nx));
+                            let rn_b = s.sub(s.mul(rbx, ny), s.mul(rby, nx));
+
+                            let dvx = s.sub(v_bx, v_ax);
+                            let dvy = s.sub(v_by, v_ay);
+                            let vnc = s.add(s.mul(dvx, nx), s.mul(dvy, ny));
+                            let vn = s.sub(s.add(vnc, s.mul(w_b, rn_b)), s.mul(w_a, rn_a));
+
+                            let n_mass = s.load_f32s(&pt.normal_mass[off..]);
+                            let rest_imp = s.load_f32s(&pt.restitution_impulse[off..]);
+                            // Box2D v3 Poisson kinetic restitution allowance: prevents multi-contact
+                            // kinetic energy gain and keeps bounce impulse out of next-frame warm-start.
+                            let compression = s.max_zero(s.sub(tot_n, rest_imp));
+                            let raw = s.mul(s.neg(n_mass), s.add(vn, s.mul(restitution, rel_v)));
+                            let clamped = s.max_zero(raw);
+                            let approach = s.min(s.max_zero(s.mul(s.neg(n_mass), vn)), clamped);
+                            let allowance =
+                                s.sub(s.mul(restitution, s.add(compression, approach)), rest_imp);
+                            let bounded = s.min(clamped, s.add(approach, s.max_zero(allowance)));
+                            let imp = s.select(active, bounded, zero);
+                            s.store_f32s(s.add(rest_imp, imp), &mut pt.restitution_impulse[off..]);
+                            s.store_f32s(s.add(tot_n, imp), &mut pt.total_normal_impulse[off..]);
+
+                            let px = s.mul(imp, nx);
+                            let py = s.mul(imp, ny);
+                            v_ax = s.sub(v_ax, s.mul(m_a, px));
+                            v_ay = s.sub(v_ay, s.mul(m_a, py));
+                            w_a = s.sub(w_a, s.mul(i_a, s.mul(imp, rn_a)));
+
+                            v_bx = s.add(v_bx, s.mul(m_b, px));
+                            v_by = s.add(v_by, s.mul(m_b, py));
+                            w_b = s.add(w_b, s.mul(i_b, s.mul(imp, rn_b)));
                         }
-                        let rax = s.load_f32s(&pt.r_ax[off..]);
-                        let ray = s.load_f32s(&pt.r_ay[off..]);
-                        let rbx = s.load_f32s(&pt.r_bx[off..]);
-                        let rby = s.load_f32s(&pt.r_by[off..]);
-                        let rn_a = s.sub(s.mul(rax, ny), s.mul(ray, nx));
-                        let rn_b = s.sub(s.mul(rbx, ny), s.mul(rby, nx));
 
-                        let dvx = s.sub(v_bx, v_ax);
-                        let dvy = s.sub(v_by, v_ay);
-                        let vnc = s.add(s.mul(dvx, nx), s.mul(dvy, ny));
-                        let vn = s.sub(s.add(vnc, s.mul(w_b, rn_b)), s.mul(w_a, rn_a));
-
-                        let n_mass = s.load_f32s(&pt.normal_mass[off..]);
-                        let rest_imp = s.load_f32s(&pt.restitution_impulse[off..]);
-                        // Box2D v3 Poisson kinetic restitution allowance: prevents multi-contact
-                        // kinetic energy gain and keeps bounce impulse out of next-frame warm-start.
-                        let compression = s.max_zero(s.sub(tot_n, rest_imp));
-                        let raw = s.mul(s.neg(n_mass), s.add(vn, s.mul(restitution, rel_v)));
-                        let clamped = s.max_zero(raw);
-                        let approach = s.min(s.max_zero(s.mul(s.neg(n_mass), vn)), clamped);
-                        let allowance =
-                            s.sub(s.mul(restitution, s.add(compression, approach)), rest_imp);
-                        let bounded = s.min(clamped, s.add(approach, s.max_zero(allowance)));
-                        let imp = s.select(active, bounded, zero);
-                        s.store_f32s(s.add(rest_imp, imp), &mut pt.restitution_impulse[off..]);
-                        s.store_f32s(s.add(tot_n, imp), &mut pt.total_normal_impulse[off..]);
-
-                        let px = s.mul(imp, nx);
-                        let py = s.mul(imp, ny);
-                        v_ax = s.sub(v_ax, s.mul(m_a, px));
-                        v_ay = s.sub(v_ay, s.mul(m_a, py));
-                        w_a = s.sub(w_a, s.mul(i_a, s.mul(imp, rn_a)));
-
-                        v_bx = s.add(v_bx, s.mul(m_b, px));
-                        v_by = s.add(v_by, s.mul(m_b, py));
-                        w_b = s.add(w_b, s.mul(i_b, s.mul(imp, rn_b)));
+                        s.store_f32s(v_ax, &mut vax[off..]);
+                        s.store_f32s(v_ay, &mut vay[off..]);
+                        s.store_f32s(w_a, &mut wa[off..]);
+                        s.store_f32s(v_bx, &mut vbx[off..]);
+                        s.store_f32s(v_by, &mut vby[off..]);
+                        s.store_f32s(w_b, &mut wb[off..]);
                     }
-
-                    s.store_f32s(v_ax, &mut vax[off..]);
-                    s.store_f32s(v_ay, &mut vay[off..]);
-                    s.store_f32s(w_a, &mut wa[off..]);
-                    s.store_f32s(v_bx, &mut vbx[off..]);
-                    s.store_f32s(v_by, &mut vby[off..]);
-                    s.store_f32s(w_b, &mut wb[off..]);
+                    off += S::LANES;
                 }
-                off += S::LANES;
-            }
-            pack_velocities_8(sa, &vax, &vay, &wa);
-            pack_velocities_8(sb, &vbx, &vby, &wb);
-        });
+                pack_velocities_8(sa, &vax, &vay, &wa);
+                pack_velocities_8(sb, &vbx, &vby, &wb);
+            },
+        );
     }
 }
 
@@ -1136,6 +1075,7 @@ pub(crate) fn solve_2d_step(
     joints: &mut [JointRecord2d],
     graph: &ConstraintGraph,
     scratch: &mut ScratchSolver2d,
+    pairs_by_color: &mut ColorPairs,
     extensions: &mut crate::world::extension::Extensions,
     scheduler: &dyn TaskScheduler,
 ) -> Result<[u8; 32], PhysicsError> {
@@ -1162,9 +1102,10 @@ pub(crate) fn solve_2d_step(
         0.0
     };
 
+    let mut bounce = [false; GRAPH_COLOR_COUNT - 1];
     // 1. Prepare SIMD contact batches for colors `0..31` and scalar overflow color `31`.
     for c in 0..(GRAPH_COLOR_COUNT - 1) {
-        scratch.pairs_by_color[c].clear();
+        pairs_by_color[c].clear();
         scratch.batches_by_color[c].clear();
         let c_indices = &graph.color(c).contacts;
         if c_indices.is_empty() {
@@ -1173,7 +1114,8 @@ pub(crate) fn solve_2d_step(
         let batch_count = c_indices.len().div_ceil(WIDE);
         for b in 0..batch_count {
             let mut pair = ([STATIC_DUMMY_ENCODED; WIDE], [STATIC_DUMMY_ENCODED; WIDE]);
-            let mut batch = SimdContactBatch2d::default();
+            scratch.batches_by_color[c].push(SimdContactBatch2d::default());
+            let batch = &mut scratch.batches_by_color[c][b];
             let start = b * WIDE;
             let count = (c_indices.len() - start).min(WIDE);
             batch.lane_count = count as u8;
@@ -1190,7 +1132,7 @@ pub(crate) fn solve_2d_step(
 
                 let ba = &bodies[ba_idx];
                 let bb = &bodies[bb_idx];
-                let soft = if !is_dynamic_state(enc_a) || !is_dynamic_state(enc_b) {
+                let mut soft = if !is_dynamic_state(enc_a) || !is_dynamic_state(enc_b) {
                     static_softness
                 } else {
                     dyn_softness
@@ -1206,14 +1148,15 @@ pub(crate) fn solve_2d_step(
                 batch.inv_i_b[lane] = bb.inv_inertia;
                 batch.friction[lane] = contact.friction;
                 batch.restitution[lane] = contact.restitution;
+                bounce[c] |= contact.restitution > 0.;
                 batch.rolling_resistance[lane] = contact.rolling_resistance;
                 let k_roll = ba.inv_inertia + bb.inv_inertia;
                 batch.rolling_mass[lane] = if k_roll > 0.0 { 1.0 / k_roll } else { 0.0 };
                 batch.rolling_impulse[lane] = warm_scale * contact.manifold.rolling_impulse;
                 batch.tangent_speed[lane] = contact.tangent_speed;
                 batch.bias_rate[lane] = soft.bias_rate;
-                batch.mass_scale[lane] = soft.mass_scale;
-                batch.impulse_scale[lane] = soft.impulse_scale;
+                let mut an = [0.; 2];
+                let mut bn = [0.; 2];
 
                 let sa = read_scalar_state(enc_a, &scratch.awake_states, &scratch.readonly_states);
                 let sb = read_scalar_state(enc_b, &scratch.awake_states, &scratch.readonly_states);
@@ -1230,6 +1173,8 @@ pub(crate) fn solve_2d_step(
                     pt.base_sep[lane] = mp.separation - (r_b - r_a).dot(n);
                     let rn_a = r_a.perp_dot(n);
                     let rn_b = r_b.perp_dot(n);
+                    an[p_idx] = rn_a;
+                    bn[p_idx] = rn_b;
                     let kn = (ba.inv_mass + bb.inv_mass)
                         + (ba.inv_inertia * rn_a * rn_a)
                         + (bb.inv_inertia * rn_b * rn_b);
@@ -1250,9 +1195,24 @@ pub(crate) fn solve_2d_step(
                     let vrb = sb.lin_vel + Vec2::new(-sb.ang_vel * r_b.y, sb.ang_vel * r_b.x);
                     pt.rel_vel[lane] = n.dot(vrb - vra);
                 }
+                if contact.manifold.point_count == 2 {
+                    let block = NormalBlock::prepare(
+                        ba.inv_mass + bb.inv_mass,
+                        ba.inv_inertia,
+                        bb.inv_inertia,
+                        an,
+                        bn,
+                        &mut soft,
+                    );
+                    batch.k00[lane] = block.k00;
+                    batch.k01[lane] = block.k01;
+                    batch.k11[lane] = block.k11;
+                    batch.inv_det[lane] = block.inv_det;
+                }
+                batch.mass_scale[lane] = soft.mass_scale;
+                batch.impulse_scale[lane] = soft.impulse_scale;
             }
-            scratch.pairs_by_color[c].push(pair);
-            scratch.batches_by_color[c].push(batch);
+            pairs_by_color[c].push(pair);
         }
     }
 
@@ -1278,6 +1238,7 @@ pub(crate) fn solve_2d_step(
         let sb = read_scalar_state(enc_b, &scratch.awake_states, &scratch.readonly_states);
 
         let mut oc = OverflowContact2d {
+            block: NormalBlock::default(),
             contact_index: ci,
             encoded_a: enc_a,
             encoded_b: enc_b,
@@ -1330,12 +1291,22 @@ pub(crate) fn solve_2d_step(
             let vrb = sb.lin_vel + Vec2::new(-sb.ang_vel * r_b.y, sb.ang_vel * r_b.x);
             oc.rel_vel[p_idx] = n.dot(vrb - vra);
         }
+        if oc.point_count == 2 {
+            oc.block = NormalBlock::prepare(
+                oc.inv_mass_a + oc.inv_mass_b,
+                oc.inv_i_a,
+                oc.inv_i_b,
+                oc.r_a.map(|r| r.perp_dot(n)),
+                oc.r_b.map(|r| r.perp_dot(n)),
+                &mut oc.softness,
+            );
+        }
         scratch.overflow_contacts.push(oc);
     }
 
     // Prepare joints across all colors.
     scratch.prepared_joints.clear();
-    scratch.joint_index_to_prepared.clear();
+
     scratch
         .joint_index_to_prepared
         .resize(joints.len(), u32::MAX);
@@ -1359,7 +1330,20 @@ pub(crate) fn solve_2d_step(
         }
     }
 
-    let min_par_constraints = config.min_parallel_color_constraints;
+    // Pairs are immutable throughout all substeps. Verify their disjointness once.
+    let mut proofs: [Option<baryx_core::disjoint::VerifiedColorPairs<'_, WIDE>>;
+        GRAPH_COLOR_COUNT - 1] = core::array::from_fn(|_| None);
+    for (proof, pairs) in proofs.iter_mut().zip(pairs_by_color.iter()) {
+        if !pairs.is_empty() {
+            *proof = Some(scratch.verifier.verify_into_batch_view(
+                scratch.awake_states.len(),
+                scratch.readonly_states.len(),
+                pairs,
+            )?);
+        }
+    }
+    // Keep short colors local. A gang barrier costs more than a few dozen batches.
+    let min_par_constraints = config.min_parallel_color_constraints.max(512);
     let mut post_warm_digest = [0u8; 32];
 
     use crate::world::extension::Stage;
@@ -1367,7 +1351,7 @@ pub(crate) fn solve_2d_step(
         extensions.clear_impulses()
     }
     extensions.run(Stage::Step, step_index, 0, h, scratch, bodies)?;
-    // 2. Substep loop (TGS Soft: IntVel -> WarmStartNormal -> Push -> IntPos -> WarmStartFriction -> Solve).
+    // 2. Substep loop (TGS Soft: IntVel -> WarmStart -> Push -> IntPos -> Solve).
     for substep in 0..substeps {
         // When warm-starting is disabled, reset per-substep impulses at the start of each substep
         // (preserving `total_normal_impulse` for post-substep restitution and hit events).
@@ -1405,33 +1389,27 @@ pub(crate) fn solve_2d_step(
             extensions.clear_impulses()
         }
         extensions.run(Stage::Substep, step_index, substep, h, scratch, bodies)?;
-        // 2b. Normal WarmStart on every substep (cancels per-substep gravity so `normal_impulse`
-        // stays 1h; tangential/rolling warm-start is deferred until after `IntegratePositions`).
+        // 2b. Warm start all contact components before the bias pass.
         if config.enable_warm_starting {
             for c in 0..(GRAPH_COLOR_COUNT - 1) {
                 let total_c = graph.color(c).contacts.len();
                 if total_c > 0 {
-                    run_disjoint_color_stage(
+                    run_verified_color_stage(
                         &mut scratch.awake_states,
                         &scratch.readonly_states,
-                        &scratch.pairs_by_color[c],
+                        proofs[c].as_ref().ok_or(PhysicsError::InvalidHandle)?,
                         &mut scratch.batches_by_color[c],
                         total_c,
-                        &mut scratch.verifier,
                         scheduler,
                         min_par_constraints,
                         |slice| {
-                            dispatch_simd(simd_level, WarmStartNormal2dKernel { slice });
+                            dispatch_simd(simd_level, WarmStart2dKernel { slice });
                         },
                     )?;
                 }
             }
             for oc in &mut scratch.overflow_contacts {
-                warm_start_normal_overflow_2d(
-                    oc,
-                    &mut scratch.awake_states,
-                    &scratch.readonly_states,
-                );
+                warm_start_overflow_2d(oc, &mut scratch.awake_states, &scratch.readonly_states);
             }
             for pj in &mut scratch.prepared_joints {
                 let mut sa = read_scalar_state(
@@ -1465,13 +1443,12 @@ pub(crate) fn solve_2d_step(
             for c in 0..(GRAPH_COLOR_COUNT - 1) {
                 let total_c = graph.color(c).contacts.len();
                 if total_c > 0 {
-                    run_disjoint_color_stage(
+                    run_verified_color_stage(
                         &mut scratch.awake_states,
                         &scratch.readonly_states,
-                        &scratch.pairs_by_color[c],
+                        proofs[c].as_ref().ok_or(PhysicsError::InvalidHandle)?,
                         &mut scratch.batches_by_color[c],
                         total_c,
-                        &mut scratch.verifier,
                         scheduler,
                         min_par_constraints,
                         |slice| {
@@ -1481,7 +1458,6 @@ pub(crate) fn solve_2d_step(
                                     slice,
                                     inv_h,
                                     max_push_speed: config.max_contact_push_speed,
-                                    linear_slop: config.linear_slop,
                                 },
                             );
                         },
@@ -1512,7 +1488,6 @@ pub(crate) fn solve_2d_step(
                     &scratch.readonly_states,
                     inv_h,
                     config.max_contact_push_speed,
-                    config.linear_slop,
                 );
             }
             for &ji in &graph.color(OVERFLOW_COLOR_INDEX).joints {
@@ -1535,8 +1510,14 @@ pub(crate) fn solve_2d_step(
             extensions.run(Stage::Push, step_index, substep, h, scratch, bodies)?;
         }
         // The normalized increment (1, h*w) rotates by atan2(h*w, 1).
-        for st in &mut scratch.awake_states {
-            integrate_sweep_2d(st, h);
+        if scratch.need_sweep || scratch.readonly_states.len() > 1 {
+            for st in &mut scratch.awake_states {
+                integrate_sweep_2d(st, h);
+            }
+        } else {
+            for st in &mut scratch.awake_states {
+                integrate_position_2d(st, h);
+            }
         }
         let mut start = 1;
         for &(index, angle) in &scratch.target_angles {
@@ -1554,47 +1535,17 @@ pub(crate) fn solve_2d_step(
             integrate_sweep_2d(st, h);
         }
 
-        // 2d.5. Tangent & rolling WarmStart immediately before `SolveContacts`.
-        if config.enable_warm_starting {
-            for c in 0..(GRAPH_COLOR_COUNT - 1) {
-                let total_c = graph.color(c).contacts.len();
-                if total_c > 0 {
-                    run_disjoint_color_stage(
-                        &mut scratch.awake_states,
-                        &scratch.readonly_states,
-                        &scratch.pairs_by_color[c],
-                        &mut scratch.batches_by_color[c],
-                        total_c,
-                        &mut scratch.verifier,
-                        scheduler,
-                        min_par_constraints,
-                        |slice| {
-                            dispatch_simd(simd_level, WarmStartFriction2dKernel { slice });
-                        },
-                    )?;
-                }
-            }
-            for oc in &mut scratch.overflow_contacts {
-                warm_start_friction_overflow_2d(
-                    oc,
-                    &mut scratch.awake_states,
-                    &scratch.readonly_states,
-                );
-            }
-        }
-
         // 2e. SolveContacts (unbiased relax + rolling + Coulomb friction) + SolveJoints(use_bias = false).
         for _ in 0..=config.extra_solver_iterations {
             for c in 0..(GRAPH_COLOR_COUNT - 1) {
                 let total_c = graph.color(c).contacts.len();
                 if total_c > 0 {
-                    run_disjoint_color_stage(
+                    run_verified_color_stage(
                         &mut scratch.awake_states,
                         &scratch.readonly_states,
-                        &scratch.pairs_by_color[c],
+                        proofs[c].as_ref().ok_or(PhysicsError::InvalidHandle)?,
                         &mut scratch.batches_by_color[c],
                         total_c,
-                        &mut scratch.verifier,
                         scheduler,
                         min_par_constraints,
                         |slice| {
@@ -1656,14 +1607,13 @@ pub(crate) fn solve_2d_step(
     // 2f. Post-substep Poisson energy-bounded restitution (runs once after substeps complete).
     for c in 0..(GRAPH_COLOR_COUNT - 1) {
         let total_c = graph.color(c).contacts.len();
-        if total_c > 0 {
-            run_disjoint_color_stage(
+        if total_c > 0 && bounce[c] {
+            run_verified_color_stage(
                 &mut scratch.awake_states,
                 &scratch.readonly_states,
-                &scratch.pairs_by_color[c],
+                proofs[c].as_ref().ok_or(PhysicsError::InvalidHandle)?,
                 &mut scratch.batches_by_color[c],
                 total_c,
-                &mut scratch.verifier,
                 scheduler,
                 min_par_constraints,
                 |slice| {
@@ -1730,7 +1680,7 @@ pub(crate) fn solve_2d_step(
     Ok(post_warm_digest)
 }
 
-fn warm_start_normal_overflow_2d(
+fn warm_start_overflow_2d(
     oc: &mut OverflowContact2d,
     awake: &mut [BodyState2d],
     readonly: &[BodyState2d],
@@ -1739,28 +1689,8 @@ fn warm_start_normal_overflow_2d(
     let mut sb = read_scalar_state(oc.encoded_b, awake, readonly);
     let n = oc.normal;
     for j in 0..(oc.point_count as usize) {
-        let p = n * oc.normal_impulse[j];
+        let p = n * oc.normal_impulse[j] + Vec2::new(n.y, -n.x) * oc.tangent_impulse[j];
         oc.total_normal_impulse[j] += oc.normal_impulse[j];
-        sa.lin_vel -= p * oc.inv_mass_a;
-        sa.ang_vel -= oc.inv_i_a * oc.r_a[j].perp_dot(p);
-        sb.lin_vel += p * oc.inv_mass_b;
-        sb.ang_vel += oc.inv_i_b * oc.r_b[j].perp_dot(p);
-    }
-    write_scalar_state(oc.encoded_a, sa, awake);
-    write_scalar_state(oc.encoded_b, sb, awake);
-}
-
-fn warm_start_friction_overflow_2d(
-    oc: &OverflowContact2d,
-    awake: &mut [BodyState2d],
-    readonly: &[BodyState2d],
-) {
-    let mut sa = read_scalar_state(oc.encoded_a, awake, readonly);
-    let mut sb = read_scalar_state(oc.encoded_b, awake, readonly);
-    let n = oc.normal;
-    let t = Vec2::new(n.y, -n.x);
-    for j in 0..(oc.point_count as usize) {
-        let p = t * oc.tangent_impulse[j];
         sa.lin_vel -= p * oc.inv_mass_a;
         sa.ang_vel -= oc.inv_i_a * oc.r_a[j].perp_dot(p);
         sb.lin_vel += p * oc.inv_mass_b;
@@ -1778,7 +1708,6 @@ fn push_overflow_2d(
     readonly: &[BodyState2d],
     inv_h: f32,
     max_push_speed: f32,
-    linear_slop: f32,
 ) {
     let mut sa = read_scalar_state(oc.encoded_a, awake, readonly);
     let mut sb = read_scalar_state(oc.encoded_b, awake, readonly);
@@ -1793,12 +1722,13 @@ fn push_overflow_2d(
         let rn_b0 = r_b0.perp_dot(n);
         let rn_a1 = r_a1.perp_dot(n);
         let rn_b1 = r_b1.perp_dot(n);
-        let m_sum = oc.inv_mass_a + oc.inv_mass_b;
-        let k00 = m_sum + (oc.inv_i_a * rn_a0 * rn_a0) + (oc.inv_i_b * rn_b0 * rn_b0);
-        let k11 = m_sum + (oc.inv_i_a * rn_a1 * rn_a1) + (oc.inv_i_b * rn_b1 * rn_b1);
-        let k01 = m_sum + (oc.inv_i_a * rn_a0 * rn_a1) + (oc.inv_i_b * rn_b0 * rn_b1);
-        let det = (k00 * k11) - (k01 * k01);
-        if det > 1.0e-3 * (k00 * k11) {
+        let NormalBlock {
+            k00,
+            k01,
+            k11,
+            inv_det,
+        } = oc.block;
+        if inv_det > 0. {
             let sep0 = oc.base_sep[0]
                 + (dp + (sb.delta_rot.rotate(r_b0) - sa.delta_rot.rotate(r_a0))).dot(n);
             let sep1 = oc.base_sep[1]
@@ -1808,9 +1738,7 @@ fn push_overflow_2d(
             } else {
                 (
                     max_f32(
-                        oc.softness.mass_scale
-                            * oc.softness.bias_rate
-                            * min_f32(sep0 + linear_slop, 0.0),
+                        oc.softness.mass_scale * oc.softness.bias_rate * min_f32(sep0, 0.0),
                         -max_push_speed,
                     ),
                     oc.softness.mass_scale,
@@ -1821,9 +1749,7 @@ fn push_overflow_2d(
             } else {
                 (
                     max_f32(
-                        oc.softness.mass_scale
-                            * oc.softness.bias_rate
-                            * min_f32(sep1 + linear_slop, 0.0),
+                        oc.softness.mass_scale * oc.softness.bias_rate * min_f32(sep1, 0.0),
                         -max_push_speed,
                     ),
                     oc.softness.mass_scale,
@@ -1844,7 +1770,7 @@ fn push_overflow_2d(
                 k11,
                 oc.normal_mass[0],
                 oc.normal_mass[1],
-                1.0 / det,
+                inv_det,
                 b0,
                 b1,
             );
@@ -1874,9 +1800,7 @@ fn push_overflow_2d(
         } else {
             (
                 max_f32(
-                    oc.softness.mass_scale
-                        * oc.softness.bias_rate
-                        * min_f32(sep + linear_slop, 0.0),
+                    oc.softness.mass_scale * oc.softness.bias_rate * min_f32(sep, 0.0),
                     -max_push_speed,
                 ),
                 oc.softness.mass_scale,
@@ -1925,12 +1849,13 @@ fn solve_overflow_2d(
         let rn_b0 = r_b0.perp_dot(n);
         let rn_a1 = r_a1.perp_dot(n);
         let rn_b1 = r_b1.perp_dot(n);
-        let m_sum = oc.inv_mass_a + oc.inv_mass_b;
-        let k00 = m_sum + (oc.inv_i_a * rn_a0 * rn_a0) + (oc.inv_i_b * rn_b0 * rn_b0);
-        let k11 = m_sum + (oc.inv_i_a * rn_a1 * rn_a1) + (oc.inv_i_b * rn_b1 * rn_b1);
-        let k01 = m_sum + (oc.inv_i_a * rn_a0 * rn_a1) + (oc.inv_i_b * rn_b0 * rn_b1);
-        let det = (k00 * k11) - (k01 * k01);
-        if det > 1.0e-3 * (k00 * k11) {
+        let NormalBlock {
+            k00,
+            k01,
+            k11,
+            inv_det,
+        } = oc.block;
+        if inv_det > 0. {
             let sep0 = oc.base_sep[0]
                 + (dp + (sb.delta_rot.rotate(r_b0) - sa.delta_rot.rotate(r_a0))).dot(n);
             let sep1 = oc.base_sep[1]
@@ -1950,7 +1875,7 @@ fn solve_overflow_2d(
                 k11,
                 oc.normal_mass[0],
                 oc.normal_mass[1],
-                1.0 / det,
+                inv_det,
                 b0,
                 b1,
             );

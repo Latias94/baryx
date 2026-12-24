@@ -74,6 +74,8 @@ impl World2d {
         });
         self.latches.retain(|l| l.a != id && l.b != id);
         self.prune_passages(true);
+        self.wake_sleepers(false);
+        self.resume_contacts();
         self.contacts.retain(|c| {
             if c.shape_a != id && c.shape_b != id {
                 return true;
@@ -87,9 +89,8 @@ impl World2d {
         if kind == BodyType::Static {
             self.static_bvh_dirty = true
         } else {
-            self.dynamic_bvh_dirty = true
+            self.awake_bvh_dirty = true
         }
-        self.wake_sleepers(false);
         Ok(())
     }
 }

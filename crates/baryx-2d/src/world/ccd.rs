@@ -49,7 +49,11 @@ fn bounds(b: Aabb2, c: Vec2, d: Vec2, angle: f32) -> Aabb2 {
 }
 impl World2d {
     pub(super) fn wake_swept_sleepers(&mut self, dt: f32) {
-        for s in &self.shapes {
+        if self.sleeping_bvh.leaf_count() == 0 {
+            return;
+        }
+        for leaf in &self.awake_leaves_scratch {
+            let s = &self.shapes[leaf.leaf_id as usize];
             let i = s.body_id.index as usize;
             if !s.alive
                 || s.is_sensor
@@ -69,7 +73,7 @@ impl World2d {
                 |t| (t.displacement, abs_f32(t.angle(k.transform.q))),
             );
             let swept = bounds(s.aabb, k.world_center, delta, travel);
-            self.dynamic_bvh
+            self.sleeping_bvh
                 .query_aabb_with(swept, s.filter, self.config.simd_mode, |other| {
                     let o = &self.shapes[other as usize];
                     let j = o.body_id.index as usize;
@@ -80,16 +84,20 @@ impl World2d {
                             .get(j)
                             .is_some_and(|v| v.body_type() == BodyType::Dynamic)
                     {
-                        self.bodies[j].awake = true;
-                        self.bodies[j].sleep_time = 0.;
+                        self.wake_queue.push(j);
                     }
                 });
         }
+        self.flush_wakes();
     }
     pub(super) fn kinematic_padding(&self) -> Vec2 {
         let mut pad = 0.;
         if self.solver_scratch.readonly_states.len() > 1 {
-            for s in self.shapes.iter().filter(|s| s.alive && !s.is_sensor) {
+            for leaf in &self.awake_leaves_scratch {
+                let s = &self.shapes[leaf.leaf_id as usize];
+                if s.is_sensor {
+                    continue;
+                }
                 let i = s.body_id.index as usize;
                 let enc = self.solver_scratch.body_to_encoded[i];
                 if is_dynamic_state(enc) || enc == STATIC_DUMMY_ENCODED {
@@ -167,7 +175,13 @@ impl World2d {
                     self.config.simd_mode,
                     &mut visit,
                 );
-                self.dynamic_bvh.query_aabb_with(
+                self.sleeping_bvh.query_aabb_with(
+                    swept,
+                    moving.filter,
+                    self.config.simd_mode,
+                    &mut visit,
+                );
+                self.awake_bvh.query_aabb_with(
                     Aabb2::new(swept.min - opt.kinematic_pad, swept.max + opt.kinematic_pad),
                     moving.filter,
                     self.config.simd_mode,

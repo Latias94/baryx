@@ -33,7 +33,7 @@ impl ContactKey2d {
 }
 
 /// Persistent Tier-1 POD 2D contact entry storing warm-start manifolds and rollback-safe latch.
-#[derive(Copy, Clone, Debug, PartialEq)]
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
 pub(crate) struct ContactRecord2d {
     /// Canonical pair key (`shape_a.index < shape_b.index`).
     pub key: ContactKey2d,

@@ -420,7 +420,7 @@ fn extra_solver_iterations_propagate_a_coupled_contact() {
 }
 
 #[test]
-fn linear_slop_controls_touching_and_penetration_bias() {
+fn linear_slop_controls_touching_without_masking_penetration() {
     let solve = |x, linear_slop| {
         let (mut w, b) = circles(x);
         w.set_config(SolverConfig {
@@ -434,7 +434,7 @@ fn linear_slop_controls_touching_and_penetration_bias() {
     };
     assert_eq!(solve(1.003, 0.005).0, 1);
     assert_eq!(solve(1.003, 0.0).0, 0);
-    assert_eq!(solve(0.997, 0.005).1, 0.997);
+    assert_eq!(solve(0.997, 0.005).1, solve(0.997, 0.0).1);
     assert!(solve(0.997, 0.0).1 > 0.997);
 }
 

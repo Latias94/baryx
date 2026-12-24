@@ -1,0 +1,309 @@
+//! Active slot indices, sleeping components and contact migration.
+use super::*;
+
+pub(super) fn append_shapes(
+    b: &BodyData2d,
+    shapes: &mut [ShapeRecord2d],
+    pad: Vec2,
+    out: &mut Vec<Bvh4Leaf2d>,
+) {
+    let mut id = b.first_shape;
+    while let Some(s) = shapes.get_mut(id as usize) {
+        let tf = compose_transform_2d(b.transform, s.local_transform);
+        let aabb = s.shape.compute_aabb(tf);
+        s.aabb = aabb;
+        out.push(Bvh4Leaf2d {
+            bounds: Aabb2::new(aabb.min - pad, aabb.max + pad),
+            leaf_id: id,
+            tie_key: id as u64,
+            filter: s.filter,
+        });
+        id = s.next_body_shape;
+    }
+}
+
+impl World2d {
+    pub(super) fn wake_contact_neighbors(&mut self, id: BodyId) {
+        for c in self.contacts.iter().chain(&self.sleeping_contacts) {
+            if c.body_a == id {
+                self.wake_queue.push(c.body_b.index as usize);
+            }
+            if c.body_b == id {
+                self.wake_queue.push(c.body_a.index as usize);
+            }
+        }
+        self.flush_wakes();
+    }
+    pub(super) fn flush_wakes(&mut self) {
+        while let Some(i) = self.wake_queue.pop() {
+            self.wake_body_internal(i);
+        }
+    }
+    pub(super) fn resume_contacts(&mut self) {
+        self.undo.save_parked(&self.sleeping_contacts);
+        let len = self.contacts.len();
+        self.sleeping_contacts.retain(|c| {
+            if self.bodies[c.body_a.index as usize].awake
+                || self.bodies[c.body_b.index as usize].awake
+            {
+                self.contacts.push(*c);
+                false
+            } else {
+                true
+            }
+        });
+        if self.contacts.len() != len {
+            self.contacts.sort_unstable_by_key(|c| c.key);
+        }
+    }
+    pub(super) fn park_contacts(&mut self) {
+        let len = self.sleeping_contacts.len();
+        self.contacts.retain(|c| {
+            if self.bodies[c.body_a.index as usize].awake
+                || self.bodies[c.body_b.index as usize].awake
+            {
+                true
+            } else {
+                self.undo.save_parked(&self.sleeping_contacts);
+                self.sleeping_contacts.push(*c);
+                false
+            }
+        });
+        if len != 0 && self.sleeping_contacts.len() != len {
+            self.sleeping_contacts.sort_unstable_by_key(|c| c.key);
+        }
+    }
+    pub(super) fn refresh_joints(&mut self) {
+        if !self.joints_dirty {
+            return;
+        }
+        self.active_joints.clear();
+        self.excluded_joints.clear();
+        for (i, j) in self.joints.iter().enumerate() {
+            if j.alive && !j.desc.collide_connected {
+                let (a, b) = (j.desc.body_a.index, j.desc.body_b.index);
+                self.excluded_joints.push((a.min(b), a.max(b)));
+            }
+            if j.alive
+                && (self.bodies[j.desc.body_a.index as usize].awake
+                    || self.bodies[j.desc.body_b.index as usize].awake)
+            {
+                self.active_joints.push(i);
+            }
+        }
+        self.excluded_joints.sort_unstable();
+        self.joints_dirty = false;
+    }
+    // Static edits need a one-time overlap check even if sync_queries already
+    // published the new tree. Unchanged ground never visits parked bodies.
+    pub(super) fn check_static_edits(&mut self, filter: &dyn PureParallelContactFilter) {
+        self.changed_statics.sort_unstable();
+        self.changed_statics.dedup();
+        if self.sleeping_bvh.leaf_count() == 0 {
+            return;
+        }
+        for &i in &self.changed_statics {
+            let body = &self.bodies[i];
+            let mut id = body.first_shape;
+            while let Some(s) = self.shapes.get(id as usize) {
+                let mut queue = core::mem::take(&mut self.wake_queue);
+                self.sleeping_bvh.query_aabb_with(
+                    s.aabb,
+                    s.filter,
+                    self.config.simd_mode,
+                    |other| {
+                        let o = &self.shapes[other as usize];
+                        let j = o.body_id.index as usize;
+                        if self
+                            .allowed_pair(ContactKey2d::new(id, other), filter)
+                            .is_some()
+                            && collide_shapes_2d(
+                                &s.shape,
+                                compose_transform_2d(body.transform, s.local_transform),
+                                &o.shape,
+                                compose_transform_2d(self.bodies[j].transform, o.local_transform),
+                                self.config.linear_slop,
+                            )
+                            .point_count
+                                != 0
+                        {
+                            queue.push(j);
+                        }
+                    },
+                );
+                self.wake_queue = queue;
+                id = s.next_body_shape;
+            }
+        }
+        self.flush_wakes();
+    }
+    pub(super) fn update_awake_bounds(&mut self) {
+        let pad = Vec2::splat(max_f32(
+            self.config.speculative_distance,
+            self.config.linear_slop,
+        ));
+        for leaf in &self.awake_leaves_scratch {
+            let s = &mut self.shapes[leaf.leaf_id as usize];
+            let b = &self.bodies[s.body_id.index as usize];
+            let tf = compose_transform_2d(b.transform, s.local_transform);
+            let bounds = s.shape.compute_aabb(tf);
+            s.aabb = bounds;
+            let lo = bounds.min - pad;
+            let hi = bounds.max + pad;
+            if !(leaf.bounds.min.x <= lo.x
+                && leaf.bounds.min.y <= lo.y
+                && leaf.bounds.max.x >= hi.x
+                && leaf.bounds.max.y >= hi.y)
+            {
+                self.awake_bvh_dirty = true;
+                break;
+            }
+        }
+    }
+    pub(super) fn gather_pairs(&mut self) {
+        if self.pairs_dirty {
+            self.pair_cache.clear();
+            self.awake_bvh.query_self_pairs(&mut self.pair_cache);
+            self.awake_bvh
+                .query_cross_pairs(&self.sleeping_bvh, &mut self.pair_cache);
+            self.awake_bvh
+                .query_cross_pairs(&self.static_bvh, &mut self.pair_cache);
+            for pair in &mut self.pair_cache {
+                if pair.0 > pair.1 {
+                    core::mem::swap(&mut pair.0, &mut pair.1);
+                }
+            }
+            self.pair_cache.sort_unstable();
+            self.pairs_dirty = false;
+        }
+        // The tree's extra margin is historical. Only exact padded overlaps may
+        // enter the canonical pair stream, including immediately after rollback.
+        let pad = Vec2::splat(max_f32(
+            self.config.speculative_distance,
+            self.config.linear_slop,
+        ));
+        let padded = |i: u32| {
+            let a = self.shapes[i as usize].aabb;
+            Aabb2::new(a.min - pad, a.max + pad)
+        };
+        self.candidate_pairs.clear();
+        self.candidate_pairs.extend(
+            self.pair_cache
+                .iter()
+                .copied()
+                .filter(|&(a, b)| padded(a).intersects(padded(b))),
+        );
+    }
+
+    // Explicit callbacks may withdraw a sleeping support. Replay the parked
+    // records directly, without generating candidates or repeating geometry.
+    pub(super) fn review_supports(&mut self, filter: &dyn PureParallelContactFilter) {
+        if self.sleeping_contacts.is_empty() {
+            return;
+        }
+        self.undo.save_parked(&self.sleeping_contacts);
+        for &old in &self.sleeping_contacts {
+            self.next_contacts.push(old);
+            if self.allowed_pair(old.key, filter).is_none() {
+                continue;
+            }
+            let mixed = SolverContact2d::mixed(
+                &self.shapes[old.key.shape_a as usize],
+                &self.shapes[old.key.shape_b as usize],
+            );
+            self.contacts.push(ContactRecord2d {
+                was_touching: old.touching,
+                max_approach_speed: 0.,
+                total_normal_impulse: 0.,
+                friction: mixed.friction,
+                restitution: mixed.restitution,
+                tangent_speed: mixed.tangent_velocity,
+                ..old
+            });
+        }
+        self.sleeping_contacts.clear();
+        self.next_contacts.sort_unstable_by_key(|c| c.key);
+        self.contacts.sort_unstable_by_key(|c| c.key);
+    }
+    pub(super) fn wake_from_contacts(&mut self) {
+        for c in &self.contacts {
+            if c.is_sensor || !c.has_manifold {
+                continue;
+            }
+            let (a, b) = (c.body_a.index as usize, c.body_b.index as usize);
+            let (ba, bb) = (&self.bodies[a], &self.bodies[b]);
+            if ba.awake == bb.awake {
+                continue;
+            }
+            let (moving, other) = if ba.awake { (a, b) } else { (b, a) };
+            let source = &self.bodies[moving];
+            if self
+                .body_slots
+                .get(other)
+                .is_some_and(|s| s.body_type() == BodyType::Static)
+            {
+                if (c.touching && !c.was_touching) || self.bodies[other].teleported {
+                    self.wake_queue.push(moving);
+                }
+            } else if self
+                .body_slots
+                .get(moving)
+                .is_some_and(|s| s.body_type() == BodyType::Kinematic)
+            {
+                if source.teleported || source.lin_vel != Vec2::ZERO || source.ang_vel != 0. {
+                    self.wake_queue.push(other);
+                }
+            } else if c.touching || c.manifold.normal.dot(bb.lin_vel - ba.lin_vel) < -1.0e-4 {
+                self.wake_queue.push(other);
+            }
+        }
+        self.flush_wakes();
+    }
+    pub(super) fn connect_active(&mut self, sleep: bool) {
+        self.islands.begin_frame(self.active.len());
+        for (d, &i) in self.active.iter().enumerate() {
+            let b = &self.bodies[i];
+            let Some(slot) = self.body_slots.get(i) else {
+                continue;
+            };
+            if slot.body_type() != BodyType::Dynamic || b.quarantined {
+                continue;
+            }
+            let can_sleep = sleep
+                && slot.flags() & body_flags::ENABLE_SLEEP != 0
+                && b.sleep_time >= self.config.sleep_time_threshold
+                && b.lin_vel.length_squared()
+                    <= self.config.sleep_linear_threshold * self.config.sleep_linear_threshold
+                && abs_f32(b.ang_vel) <= self.config.sleep_angular_threshold;
+            self.islands.register_dynamic(d as u32, true, can_sleep);
+        }
+        for c in &self.contacts {
+            if !c.is_sensor && c.touching {
+                self.islands.union_dynamic(
+                    self.dense[c.body_a.index as usize],
+                    self.dense[c.body_b.index as usize],
+                );
+            }
+        }
+        for &ji in &self.active_joints {
+            let j = &self.joints[ji].desc;
+            self.islands.union_dynamic(
+                self.dense[j.body_a.index as usize],
+                self.dense[j.body_b.index as usize],
+            );
+        }
+        self.extensions.connect(
+            &mut self.islands,
+            &self.body_slots,
+            &self.bodies,
+            &self.dense,
+        );
+        self.islands.finalize(sleep);
+        for (d, &i) in self.active.iter().enumerate() {
+            let root = self.islands.island_root(d as u32);
+            if root != u32::MAX {
+                self.bodies[i].island_root = self.active[root as usize] as u32;
+            }
+        }
+    }
+}

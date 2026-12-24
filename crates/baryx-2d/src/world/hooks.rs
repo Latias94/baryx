@@ -352,7 +352,7 @@ impl World2d {
         scheduler: &dyn TaskScheduler,
         hooks: &dyn PhysicsHooks2d,
     ) -> Result<(), PhysicsError> {
-        self.step_internal(dt, scheduler, hooks.pair_filter(), Some(hooks), None)
+        self.step_internal(dt, scheduler, Some(hooks.pair_filter()), Some(hooks), None)
     }
 }
 #[cfg(feature = "f64-world")]
@@ -379,7 +379,7 @@ impl World2dF64 {
         self.inner.step_internal(
             dt,
             scheduler,
-            hooks.pair_filter(),
+            Some(hooks.pair_filter()),
             Some(hooks),
             Some(WorldPositions {
                 origin: self.origin,
@@ -397,7 +397,7 @@ impl World2dF64 {
         self.inner.step_internal(
             dt,
             scheduler,
-            filter,
+            Some(filter),
             None,
             Some(WorldPositions {
                 origin: self.origin,

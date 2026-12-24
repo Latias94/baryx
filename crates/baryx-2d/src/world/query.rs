@@ -174,7 +174,10 @@ impl Offset for DVec2 {
 }
 impl Frame<'_> {
     fn ready(&self) -> Res<()> {
-        if self.world.dynamic_bvh_dirty || self.world.static_bvh_dirty {
+        if self.world.sleeping_bvh_dirty
+            || self.world.awake_bvh_dirty
+            || self.world.static_bvh_dirty
+        {
             return Err(PhysicsError::InvalidParameter);
         }
         if !self.local.is_finite() {
@@ -248,7 +251,7 @@ impl Frame<'_> {
                 );
             }
         };
-        for tree in [&w.static_bvh, &w.dynamic_bvh] {
+        for tree in [&w.static_bvh, &w.sleeping_bvh, &w.awake_bvh] {
             tree.query_aabb_with(area, filter.collision, w.config.simd_mode, &mut test)
         }
         Ok(())

@@ -2,6 +2,8 @@
 //! solver), Two-Tier CoW zero-allocation rollback snapshots, and deterministic spatial queries
 //! (ADR-0002, ADR-0004, ADR-0005, ADR-0008).
 
+mod activity;
+mod boxes;
 mod ccd;
 pub(crate) mod extension;
 mod hooks;
@@ -122,6 +124,9 @@ pub struct World2dSnapshot {
     shape_revision: Arc<()>,
     shapes: Vec<ShapeRecord2d>,
     joints: Vec<JointRecord2d>,
+    active: Vec<usize>,
+    sleeping_contacts: Vec<ContactRecord2d>,
+    changed_statics: Vec<usize>,
     contacts: Vec<ContactRecord2d>,
     passages: Vec<Passage>,
     latches: Vec<hooks::ContactLatch>,
@@ -159,6 +164,9 @@ pub struct World2d {
     shape_revision: Arc<()>,
     shapes: Vec<ShapeRecord2d>,
     joints: Vec<JointRecord2d>,
+    active: Vec<usize>,
+    sleeping_contacts: Vec<ContactRecord2d>,
+    changed_statics: Vec<usize>,
     contacts: Vec<ContactRecord2d>,
     passages: Vec<Passage>,
     latches: Vec<hooks::ContactLatch>,
@@ -166,6 +174,7 @@ pub struct World2d {
     // Rebuilt before every solve. No color caches are snapshot state.
     graph: ConstraintGraph,
     trial: trial::StepTrial,
+    undo: trial::Undo,
     islands: IslandTracker,
     sweep_hits: Vec<ccd::Impact>,
     one_way_count: usize,
@@ -173,17 +182,28 @@ pub struct World2d {
     epoch_kind: QueryEpoch2d,
     /// Static trees rebuild lazily when static fixtures change.
     static_bvh: Bvh4Tree2d,
-    dynamic_bvh: Bvh4Tree2d,
+    awake_bvh: Bvh4Tree2d,
+    sleeping_bvh: Bvh4Tree2d,
+    sleeping_bvh_dirty: bool,
+    dense: Vec<u32>,
+    active_joints: Vec<usize>,
+    excluded_joints: Vec<(u32, u32)>,
+    joints_dirty: bool,
+    wake_queue: Vec<usize>,
     static_bvh_dirty: bool,
-    dynamic_bvh_dirty: bool,
+    awake_bvh_dirty: bool,
     /// Pre-allocated scratch buffers keeping `step()` allocation-free in steady state.
     static_leaves_scratch: Vec<Bvh4Leaf2d>,
-    dynamic_leaves_scratch: Vec<Bvh4Leaf2d>,
+    awake_leaves_scratch: Vec<Bvh4Leaf2d>,
     bvh_scratch: Bvh4BuildScratch2d,
+    pair_cache: Vec<(u32, u32)>,
+    pairs_dirty: bool,
     candidate_pairs: Vec<(u32, u32)>,
     next_contacts: Vec<ContactRecord2d>,
+    previous_indices: Vec<usize>,
     disabled_pairs: Vec<ContactKey2d>,
     solver_scratch: ScratchSolver2d,
+    pairs_by_color: crate::solver::ColorPairs,
     moved_bodies: Vec<BodyMoveRecord2d>,
     events: StepEvents,
     last_log: DeterminismLog,
@@ -230,6 +250,9 @@ impl World2d {
             shape_revision: Arc::default(),
             shapes: Vec::new(),
             joints: Vec::new(),
+            active: Vec::new(),
+            sleeping_contacts: Vec::new(),
+            changed_statics: Vec::new(),
             contacts: Vec::new(),
             passages: Vec::new(),
             latches: Vec::new(),
@@ -237,6 +260,7 @@ impl World2d {
             pending_lifecycle_events: StepEvents::default(),
             graph: ConstraintGraph::new(),
             trial: Default::default(),
+            undo: Default::default(),
             islands: IslandTracker::new(),
             extensions: Extensions::default(),
             epoch: 0,
@@ -244,15 +268,26 @@ impl World2d {
             one_way_count: 0,
             sweep_hits: Vec::new(),
             static_bvh: Bvh4Tree2d::default(),
-            dynamic_bvh: Bvh4Tree2d::default(),
+            awake_bvh: Bvh4Tree2d::default(),
             static_bvh_dirty: true,
-            dynamic_bvh_dirty: true,
+            awake_bvh_dirty: true,
+            dense: Vec::new(),
+            active_joints: Vec::new(),
+            excluded_joints: Vec::new(),
+            joints_dirty: true,
+            wake_queue: Vec::new(),
+            sleeping_bvh: Default::default(),
+            sleeping_bvh_dirty: true,
             static_leaves_scratch: Vec::new(),
-            dynamic_leaves_scratch: Vec::new(),
+            awake_leaves_scratch: Vec::new(),
             bvh_scratch: Bvh4BuildScratch2d::default(),
+            pair_cache: Vec::new(),
+            pairs_dirty: true,
             candidate_pairs: Vec::new(),
             next_contacts: Vec::new(),
+            previous_indices: Vec::new(),
             solver_scratch: ScratchSolver2d::default(),
+            pairs_by_color: Default::default(),
             moved_bodies: Vec::new(),
             events: StepEvents::default(),
             last_log: DeterminismLog::default(),
@@ -277,7 +312,8 @@ impl World2d {
             || self.config.linear_slop != config.linear_slop
         {
             self.static_bvh_dirty = true;
-            self.dynamic_bvh_dirty = true;
+            self.sleeping_bvh_dirty = true;
+            self.awake_bvh_dirty = true;
         }
         if self.config.enable_sleeping && !config.enable_sleeping {
             self.wake_sleepers(false);
@@ -286,10 +322,10 @@ impl World2d {
         Ok(())
     }
 
-    /// Rebuilds any dirty static or dynamic query BVHs immediately so spatial queries reflect
+    /// Rebuilds any dirty query BVHs immediately so spatial queries reflect
     /// freshly spawned, destroyed, or teleported shapes prior to calling [`Self::step`].
     pub fn sync_queries(&mut self) {
-        self.rebuild_broadphase(false);
+        self.rebuild_broadphase();
         self.epoch_kind = QueryEpoch2d::Synced;
     }
 
@@ -338,7 +374,7 @@ impl World2d {
     /// Number of currently awake dynamic bodies.
     pub fn awake_dynamic_body_count(&self) -> usize {
         let mut count = 0usize;
-        for idx in 0..self.bodies.len() {
+        for &idx in &self.active {
             if let Some(slot) = self.body_slots.get(idx)
                 && slot.is_alive()
                 && slot.body_type() == BodyType::Dynamic
@@ -436,6 +472,12 @@ impl World2d {
             ..BodyData2d::default()
         };
 
+        if desc.body_type != BodyType::Static {
+            if self.active.last().is_some_and(|&last| last > idx) {
+                self.awake_bvh_dirty = true;
+            }
+            self.active.push(idx);
+        }
         Ok(BodyId::from_raw(index, generation))
     }
 
@@ -447,6 +489,11 @@ impl World2d {
             return Err(PhysicsError::InvalidHandle);
         }
         let b_idx = body_id.index as usize;
+        self.wake_body_internal(b_idx);
+        self.resume_contacts();
+        self.active.retain(|&i| i != b_idx);
+        self.changed_statics.retain(|&i| i != b_idx);
+        self.joints_dirty = true;
         let was_static = self
             .body_slots
             .get(b_idx)
@@ -531,7 +578,7 @@ impl World2d {
         if was_static {
             self.static_bvh_dirty = true;
         } else {
-            self.dynamic_bvh_dirty = true;
+            self.awake_bvh_dirty = true;
         }
         Ok(())
     }
@@ -638,9 +685,10 @@ impl World2d {
         }
 
         if body_type == BodyType::Static {
+            self.changed_statics.push(b_idx);
             self.static_bvh_dirty = true;
         } else {
-            self.dynamic_bvh_dirty = true;
+            self.awake_bvh_dirty = true;
             self.wake_body_internal(b_idx);
         }
         Ok(ShapeId::from_raw(index, generation))
@@ -683,6 +731,7 @@ impl World2d {
             self.bodies[desc.body_a.index as usize].non_colliding_joint_count += 1;
             self.bodies[desc.body_b.index as usize].non_colliding_joint_count += 1;
         }
+        self.joints_dirty = true;
         // Wake joined dynamic bodies.
         self.wake_body_internal(desc.body_a.index as usize);
         self.wake_body_internal(desc.body_b.index as usize);
@@ -703,6 +752,7 @@ impl World2d {
             self.bodies[bb].non_colliding_joint_count =
                 self.bodies[bb].non_colliding_joint_count.saturating_sub(1);
         }
+        self.joints_dirty = true;
         self.joints[j_idx].alive = false;
         self.joint_ids.free(joint_id.index, joint_id.generation);
         self.wake_body_internal(ba);
@@ -766,25 +816,16 @@ impl World2d {
         self.cancel_target(body_id);
         self.wake_body_internal(idx);
 
-        // Wake any sleeping dynamic bodies currently touching this body (e.g. moving a static
-        // floor or teleporting a kinematic platform out from under a sleeping stack).
-        for i in 0..self.contacts.len() {
-            let c = &self.contacts[i];
-            if c.body_a == body_id {
-                self.wake_body_internal(c.body_b.index as usize);
-            } else if c.body_b == body_id {
-                self.wake_body_internal(c.body_a.index as usize);
-            }
-        }
-
+        self.wake_contact_neighbors(body_id);
         if self
             .body_slots
             .get(idx)
             .is_some_and(|s| s.body_type() == BodyType::Static)
         {
+            self.changed_statics.push(idx);
             self.static_bvh_dirty = true;
         } else {
-            self.dynamic_bvh_dirty = true;
+            self.awake_bvh_dirty = true;
         }
         Ok(())
     }
@@ -910,7 +951,8 @@ impl World2d {
         }
         self.extensions.shift(delta);
         self.static_bvh_dirty = true;
-        self.dynamic_bvh_dirty = true;
+        self.sleeping_bvh_dirty = true;
+        self.awake_bvh_dirty = true;
         Ok(())
     }
 
@@ -936,7 +978,7 @@ impl World2d {
     ///
     /// Performs **zero heap allocations in steady state** once internal scratch capacities warm up.
     pub fn step(&mut self, dt: f32, scheduler: &dyn TaskScheduler) -> Result<(), PhysicsError> {
-        self.step_with_filter(dt, scheduler, &AllowAllContactFilter)
+        self.step_internal(dt, scheduler, None, None, None)
     }
 
     /// Advances the simulation by `dt` with a pure read-only [`PureParallelContactFilter`].
@@ -946,14 +988,14 @@ impl World2d {
         scheduler: &dyn TaskScheduler,
         filter: &dyn PureParallelContactFilter,
     ) -> Result<(), PhysicsError> {
-        self.step_internal(dt, scheduler, filter, None, None)
+        self.step_internal(dt, scheduler, Some(filter), None, None)
     }
 
     fn step_internal(
         &mut self,
         dt: f32,
         scheduler: &dyn TaskScheduler,
-        filter: &dyn PureParallelContactFilter,
+        filter: Option<&dyn PureParallelContactFilter>,
         hooks: Option<&dyn PhysicsHooks2d>,
         positions: Option<WorldPositions<'_>>,
     ) -> Result<(), PhysicsError> {
@@ -978,11 +1020,13 @@ impl World2d {
         &mut self,
         dt: f32,
         scheduler: &dyn TaskScheduler,
-        filter: &dyn PureParallelContactFilter,
+        filter: Option<&dyn PureParallelContactFilter>,
         hooks: Option<&dyn PhysicsHooks2d>,
         positions: Option<WorldPositions<'_>>,
         isolated: &[BodyId],
     ) -> Result<(), PhysicsError> {
+        let callbacks = filter.is_some();
+        let filter = filter.unwrap_or(&AllowAllContactFilter);
         if !self.targets.is_empty() {
             self.drive_targets(dt)?;
         }
@@ -993,7 +1037,7 @@ impl World2d {
 
         let tick = self.step_index + 1;
         // Keep prior poses through both discrete and continuous one-way tests.
-        for idx in 0..self.bodies.len() {
+        for &idx in &self.active {
             let Some(slot) = self.body_slots.get(idx).copied() else {
                 continue;
             };
@@ -1027,7 +1071,7 @@ impl World2d {
                 if slot.body_type() == BodyType::Static {
                     self.static_bvh_dirty = true;
                 } else {
-                    self.dynamic_bvh_dirty = true;
+                    self.awake_bvh_dirty = true;
                 }
                 if let Some(gen_val) = self.body_ids.generation_of(idx as u32) {
                     self.events.quarantined.push(QuarantineEvent {
@@ -1038,26 +1082,54 @@ impl World2d {
             }
         }
 
-        // Stage 1: Broadphase (`Bvh4Tree2d` static lazy rebuild + dynamic rebuild + dual-tree BVTT).
-        self.rebuild_broadphase(true);
-        self.candidate_pairs.clear();
-        self.dynamic_bvh.query_self_pairs(&mut self.candidate_pairs);
-        self.dynamic_bvh
-            .query_cross_pairs(&self.static_bvh, &mut self.candidate_pairs);
-        // Canonicalize & sort candidate pairs so narrowphase & contact table stay width/thread-invariant.
-        for pair in &mut self.candidate_pairs {
-            if pair.0 > pair.1 {
-                core::mem::swap(&mut pair.0, &mut pair.1);
+        // Stage 1: publish edits and sweep kinematics before collecting awake pairs.
+        if !self.events.quarantined.is_empty() {
+            self.active.retain(|&i| self.bodies[i].awake);
+        }
+        self.extensions.dependencies(
+            &self.body_ids,
+            &mut self.bodies,
+            &self.body_slots,
+            &mut self.wake_queue,
+        )?;
+        self.flush_wakes();
+        if self.joints_dirty {
+            self.resume_contacts();
+        }
+        self.rebuild_broadphase();
+        self.refresh_joints();
+        self.check_static_edits(filter);
+        self.wake_swept_sleepers(dt);
+        for &ji in &self.active_joints {
+            let j = &self.joints[ji].desc;
+            for (a, b) in [(j.body_a, j.body_b), (j.body_b, j.body_a)] {
+                let i = a.index as usize;
+                let source = &self.bodies[i];
+                if self
+                    .body_slots
+                    .get(i)
+                    .is_some_and(|s| s.body_type() == BodyType::Kinematic)
+                    && (source.teleported || source.lin_vel != Vec2::ZERO || source.ang_vel != 0.)
+                {
+                    self.wake_queue.push(b.index as usize);
+                }
             }
         }
-        self.candidate_pairs.sort_unstable();
-        self.candidate_pairs.dedup();
+        self.flush_wakes();
+        if self.awake_bvh_dirty {
+            self.resume_contacts();
+            self.rebuild_broadphase();
+        }
+        self.gather_pairs();
         self.record_stage_digest(tick, DeterminismStage::BroadPhasePairs);
 
         // Stage 2: Narrowphase & sorted $O(C + P)$ merge-join persistence with warm-start matching.
         self.prune_passages(true);
         self.prune_latches();
-        self.update_contacts_narrowphase(filter);
+        self.update_contacts_narrowphase(filter, scheduler)?;
+        if callbacks {
+            self.review_supports(filter);
+        }
         if let Some(hooks) = hooks {
             self.modify_contacts(hooks)?;
         }
@@ -1077,20 +1149,48 @@ impl World2d {
                 self.wake_body_internal(b.index as usize);
             }
         }
+        // A new impact can wake a whole component. Rejoin the previous sorted
+        // table before rebuilding its manifolds so warm starts and events survive.
+        loop {
+            self.wake_from_contacts();
+            if !self.awake_bvh_dirty || callbacks {
+                break;
+            }
+            core::mem::swap(&mut self.contacts, &mut self.next_contacts);
+            self.resume_contacts();
+            self.rebuild_broadphase();
+            self.gather_pairs();
+            self.update_contacts_narrowphase(filter, scheduler)?;
+        }
         self.record_stage_digest(tick, DeterminismStage::NarrowPhaseManifolds);
 
         // Stage 3: Persistent island connectivity & wake propagation across touching contacts/joints.
-        self.extensions
-            .dependencies(&self.body_ids, &mut self.bodies, &self.body_slots)?;
-        self.wake_swept_sleepers(dt);
-        self.build_islands_and_propagate_wake();
+        self.refresh_joints();
+        if self.awake_bvh_dirty {
+            self.active.sort_unstable();
+        }
+        self.dense.resize(self.bodies.len(), u32::MAX);
+        for (d, &i) in self.active.iter().enumerate() {
+            self.dense[i] = d as u32;
+        }
+        self.connect_active(false);
 
         // Stage 4: Build awake solver states + 32-color `ConstraintGraph`.
         self.build_constraint_graph_and_states();
-        self.extensions.reserve(&mut self.graph)?;
+        self.extensions.reserve(&mut self.graph, &self.dense)?;
         self.record_stage_digest(tick, DeterminismStage::IslandsAndColoring);
 
         // Stage 5: TGS Soft wide-SIMD substep solver.
+        if self.undo.recording {
+            for &ji in &self.active_joints {
+                self.undo.joints.push((ji, self.joints[ji]));
+            }
+            if let Some(p) = &positions {
+                for &i in &self.active {
+                    self.undo.positions.push((i, p.positions[i]));
+                }
+            }
+        }
         let post_warm_digest = solve_2d_step(
             tick,
             dt,
@@ -1101,6 +1201,7 @@ impl World2d {
             &mut self.joints,
             &self.graph,
             &mut self.solver_scratch,
+            &mut self.pairs_by_color,
             &mut self.extensions,
             scheduler,
         )?;
@@ -1114,9 +1215,15 @@ impl World2d {
         self.prune_passages(false);
         self.prune_latches();
         self.pending_lifecycle_events.clear_preserving_capacity();
-        // Refresh dynamic BVH after final post-step transforms so immediate queries are exact.
-        self.dynamic_bvh_dirty = true;
-        self.rebuild_broadphase(false);
+        // Keep exact fixture bounds current. Reuse the tree while every padded
+        // bound still fits the proxy used for its last build.
+        if self.sleeping_bvh_dirty || !self.events.quarantined.is_empty() {
+            self.awake_bvh_dirty = true;
+        }
+        if !self.awake_bvh_dirty {
+            self.update_awake_bounds();
+        }
+        self.rebuild_broadphase();
         self.step_index = tick;
         self.record_stage_digest(tick, DeterminismStage::PostSleepAndEvents);
         Ok(())
@@ -1145,6 +1252,9 @@ impl World2d {
         dst.joints.extend_from_slice(&self.joints);
         dst.passages.clone_from(&self.passages);
         dst.latches.clone_from(&self.latches);
+        dst.active.clone_from(&self.active);
+        dst.sleeping_contacts.clone_from(&self.sleeping_contacts);
+        dst.changed_statics.clone_from(&self.changed_statics);
         dst.contacts.clear();
         dst.contacts.extend_from_slice(&self.contacts);
         copy_events(
@@ -1189,7 +1299,12 @@ impl World2d {
         self.joints.extend_from_slice(&snapshot.joints);
         self.passages.clone_from(&snapshot.passages);
         self.latches.clone_from(&snapshot.latches);
+        self.active.clone_from(&snapshot.active);
+        self.sleeping_contacts
+            .clone_from(&snapshot.sleeping_contacts);
+        self.changed_statics.clone_from(&snapshot.changed_statics);
         self.contacts.clear();
+        self.joints_dirty = true;
         self.contacts.extend_from_slice(&snapshot.contacts);
         copy_events(
             &snapshot.pending_lifecycle_events,
@@ -1202,15 +1317,16 @@ impl World2d {
         self.moved_bodies.clear();
         self.last_log.clear();
 
-        // Rebuild both query BVHs in-place using reusable scratch (0 steady-state allocations)
+        // Rebuild all query BVHs in-place using reusable scratch (0 steady-state allocations)
         // so immediate post-rollback spatial queries never observe stale or out-of-bounds leaves.
         self.static_bvh_dirty = true;
-        self.dynamic_bvh_dirty = true;
-        self.rebuild_broadphase(false);
+        self.sleeping_bvh_dirty = true;
+        self.awake_bvh_dirty = true;
+        self.rebuild_broadphase();
         Ok(())
     }
 
-    /// Deterministic nearest 2D raycast across both static and dynamic trees (**0 allocations**).
+    /// Deterministic nearest 2D raycast across all three trees (**0 allocations**).
     pub fn cast_ray(&self, ray: Ray2d, filter: impl Into<QueryFilter2d>) -> Option<WorldRayHit2d> {
         self.cast_ray_with_predicate(ray, filter, |_, _| true)
     }
@@ -1251,12 +1367,12 @@ impl World2d {
             }
             Some(h.t)
         };
-        if self.static_bvh_dirty || self.dynamic_bvh_dirty {
+        if self.static_bvh_dirty || self.sleeping_bvh_dirty || self.awake_bvh_dirty {
             for i in 0..self.shapes.len() {
                 test(i as u32, ray.max_t);
             }
         } else {
-            for tree in [&self.static_bvh, &self.dynamic_bvh] {
+            for tree in [&self.static_bvh, &self.sleeping_bvh, &self.awake_bvh] {
                 tree.cast_ray(
                     ray,
                     filter.collision,
@@ -1281,7 +1397,7 @@ impl World2d {
         if !aabb.min.is_finite() || !aabb.max.is_finite() {
             return;
         }
-        let dirty = self.static_bvh_dirty || self.dynamic_bvh_dirty;
+        let dirty = self.static_bvh_dirty || self.sleeping_bvh_dirty || self.awake_bvh_dirty;
         let mut push_if_exact = |idx: u32| {
             let Some(srec) = self.shapes.get(idx as usize) else {
                 return;
@@ -1319,7 +1435,13 @@ impl World2d {
                 self.config.simd_mode,
                 &mut push_if_exact,
             );
-            self.dynamic_bvh.query_aabb_with(
+            self.sleeping_bvh.query_aabb_with(
+                aabb,
+                filter.collision,
+                self.config.simd_mode,
+                &mut push_if_exact,
+            );
+            self.awake_bvh.query_aabb_with(
                 aabb,
                 filter.collision,
                 self.config.simd_mode,
@@ -1371,7 +1493,26 @@ impl World2d {
             && slot.body_type() != BodyType::Static
             && !self.bodies[idx].quarantined
         {
-            self.bodies[idx].awake = true;
+            if !self.bodies[idx].awake {
+                // A circular list lets any member wake its entire parked component.
+                let mut member = idx;
+                loop {
+                    let body = &mut self.bodies[member];
+                    if self.undo.recording {
+                        self.undo.bodies.push((member, *body));
+                    }
+                    body.awake = true;
+                    body.sleep_time = 0.;
+                    self.active.push(member);
+                    member = core::mem::replace(&mut body.sleep_next, u32::MAX) as usize;
+                    if member == idx {
+                        break;
+                    }
+                }
+                self.sleeping_bvh_dirty = true;
+                self.awake_bvh_dirty = true;
+                self.joints_dirty = true;
+            }
             self.bodies[idx].sleep_time = 0.0;
         }
     }
@@ -1463,7 +1604,7 @@ impl World2d {
         Ok(())
     }
 
-    fn rebuild_broadphase(&mut self, force_dynamic: bool) {
+    fn rebuild_broadphase(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
         self.epoch_kind = QueryEpoch2d::Committed;
         let spec_pad = Vec2::splat(max_f32(
@@ -1471,6 +1612,8 @@ impl World2d {
             self.config.linear_slop,
         ));
 
+        self.pairs_dirty |=
+            self.static_bvh_dirty || self.sleeping_bvh_dirty || self.awake_bvh_dirty;
         if self.static_bvh_dirty {
             self.static_leaves_scratch.clear();
             for s_idx in 0..self.shapes.len() {
@@ -1503,36 +1646,45 @@ impl World2d {
             self.static_bvh_dirty = false;
         }
 
-        if force_dynamic || self.dynamic_bvh_dirty {
-            self.dynamic_leaves_scratch.clear();
-            for s_idx in 0..self.shapes.len() {
-                let s = &mut self.shapes[s_idx];
-                if !s.alive {
-                    continue;
-                }
-                let b_idx = s.body_id.index as usize;
-                let Some(slot) = self.body_slots.get(b_idx) else {
-                    continue;
-                };
-                if !slot.is_alive()
-                    || slot.body_type() == BodyType::Static
-                    || self.bodies[b_idx].quarantined
+        if self.sleeping_bvh_dirty {
+            self.static_leaves_scratch.clear();
+            for (i, b) in self.bodies.iter().enumerate() {
+                if !b.awake
+                    && !b.quarantined
+                    && self
+                        .body_slots
+                        .get(i)
+                        .is_some_and(|s| s.is_alive() && s.body_type() == BodyType::Dynamic)
                 {
-                    continue;
+                    activity::append_shapes(
+                        b,
+                        &mut self.shapes,
+                        spec_pad,
+                        &mut self.static_leaves_scratch,
+                    );
                 }
-                let w_tf = compose_transform_2d(self.bodies[b_idx].transform, s.local_transform);
-                let aabb = s.shape.compute_aabb(w_tf);
-                s.aabb = aabb;
-                self.dynamic_leaves_scratch.push(Bvh4Leaf2d {
-                    bounds: Aabb2::new(aabb.min - spec_pad, aabb.max + spec_pad),
-                    leaf_id: s_idx as u32,
-                    tie_key: s_idx as u64,
-                    filter: s.filter,
-                });
             }
-            self.dynamic_bvh
-                .rebuild_sah_with_scratch(&self.dynamic_leaves_scratch, &mut self.bvh_scratch);
-            self.dynamic_bvh_dirty = false;
+            self.sleeping_bvh
+                .rebuild_sah_with_scratch(&self.static_leaves_scratch, &mut self.bvh_scratch);
+            self.sleeping_bvh_dirty = false;
+        }
+        if self.awake_bvh_dirty {
+            self.awake_leaves_scratch.clear();
+            self.active.sort_unstable();
+            for &i in &self.active {
+                let b = &self.bodies[i];
+                if b.awake && !b.quarantined {
+                    activity::append_shapes(
+                        b,
+                        &mut self.shapes,
+                        spec_pad + Vec2::splat(self.config.speculative_distance),
+                        &mut self.awake_leaves_scratch,
+                    );
+                }
+            }
+            self.awake_bvh
+                .rebuild_sah_with_scratch(&self.awake_leaves_scratch, &mut self.bvh_scratch);
+            self.awake_bvh_dirty = false;
         }
     }
 
@@ -1559,12 +1711,10 @@ impl World2d {
         }
         if ba.non_colliding_joint_count > 0
             && bb.non_colliding_joint_count > 0
-            && self.joints.iter().any(|j| {
-                j.alive
-                    && !j.desc.collide_connected
-                    && ((j.desc.body_a == a && j.desc.body_b == b)
-                        || (j.desc.body_a == b && j.desc.body_b == a))
-            })
+            && self
+                .excluded_joints
+                .binary_search(&(a.index.min(b.index), a.index.max(b.index)))
+                .is_ok()
         {
             return None;
         }
@@ -1582,132 +1732,177 @@ impl World2d {
             .then_some((sid_a, sid_b))
     }
 
-    fn update_contacts_narrowphase(&mut self, filter: &dyn PureParallelContactFilter) {
-        self.next_contacts.clear();
-        let mut old_cursor = 0usize;
-        let old_len = self.contacts.len();
-
-        for i in 0..self.candidate_pairs.len() {
-            let (idx_a, idx_b) = self.candidate_pairs[i];
-            if idx_a == idx_b {
-                continue;
-            }
-            let key = ContactKey2d::new(idx_a, idx_b);
-
-            // Match the previous record for warm starting. The old table stays
-            // available until finalization, including pairs that disappeared.
-            while old_cursor < old_len && self.contacts[old_cursor].key < key {
-                old_cursor += 1;
-            }
-
-            let prev_rec = if old_cursor < old_len && self.contacts[old_cursor].key == key {
-                let rec = &self.contacts[old_cursor];
-                old_cursor += 1;
-                Some(rec)
+    #[inline]
+    fn contact_for_pair(
+        &self,
+        key: ContactKey2d,
+        prev_rec: Option<&ContactRecord2d>,
+        filter: &dyn PureParallelContactFilter,
+        passage: &mut Option<(BodyId, ShapeId, ShapeId)>,
+    ) -> Option<ContactRecord2d> {
+        let sa = &self.shapes[key.shape_a as usize];
+        let sb = &self.shapes[key.shape_b as usize];
+        let (sid_a, sid_b) = self.allowed_pair(key, filter)?;
+        let ba_idx = sa.body_id.index as usize;
+        let bb_idx = sb.body_id.index as usize;
+        let tf_a = compose_transform_2d(self.bodies[ba_idx].transform, sa.local_transform);
+        let tf_b = compose_transform_2d(self.bodies[bb_idx].transform, sb.local_transform);
+        let is_sensor = sa.is_sensor || sb.is_sensor;
+        let sensor_is_b = !sa.is_sensor && sb.is_sensor;
+        let spec = if is_sensor {
+            0.0
+        } else {
+            max_f32(self.config.speculative_distance, self.config.linear_slop)
+        };
+        if !is_sensor && (sa.one_way.is_some() || sb.one_way.is_some()) {
+            let (surface, id, ts, moving, tm) = if sa.one_way.is_some() {
+                (sa, sid_a, tf_a, sb, tf_b)
             } else {
-                None
+                (sb, sid_b, tf_b, sa, tf_a)
             };
-
-            let sa = &self.shapes[key.shape_a as usize];
-            let sb = &self.shapes[key.shape_b as usize];
-            let Some((sid_a, sid_b)) = self.allowed_pair(key, filter) else {
-                continue;
-            };
-            let ba_idx = sa.body_id.index as usize;
-            let bb_idx = sb.body_id.index as usize;
-            let tf_a = compose_transform_2d(self.bodies[ba_idx].transform, sa.local_transform);
-            let tf_b = compose_transform_2d(self.bodies[bb_idx].transform, sb.local_transform);
-            let is_sensor = sa.is_sensor || sb.is_sensor;
-            let sensor_is_b = !sa.is_sensor && sb.is_sensor;
-            let spec = if is_sensor {
-                0.0
-            } else {
-                max_f32(self.config.speculative_distance, self.config.linear_slop)
-            };
-            if !is_sensor && (sa.one_way.is_some() || sb.one_way.is_some()) {
-                let (surface, id, ts, moving, tm) = if sa.one_way.is_some() {
-                    (sa, sid_a, tf_a, sb, tf_b)
-                } else {
-                    (sb, sid_b, tf_b, sa, tf_a)
-                };
-                if hooks::passing(&self.passages, moving.body_id, id) {
-                    continue;
-                }
-                if let Some(policy) = surface.one_way
-                    && hooks::behind(surface, ts, moving, tm, policy, &self.bodies)
-                {
-                    let body = moving.body_id;
-                    if collide_shapes_2d(
-                        &moving.shape,
-                        tm,
-                        &hooks::two_sided(&surface.shape),
-                        ts,
-                        0.,
-                    )
-                    .point_count
-                        != 0
-                    {
-                        self.latch(body, id, Some(if id == sid_a { sid_b } else { sid_a }));
-                    }
-                    continue;
-                }
+            if hooks::passing(&self.passages, moving.body_id, id) {
+                return None;
             }
-            let mut manifold = collide_shapes_2d(&sa.shape, tf_a, &sb.shape, tf_b, spec);
-            // Lift contact anchors from shape-local into body-local coordinates so 1:N compound
-            // and offset shapes compute exact solver lever arms (`r = q * (anchor_body - local_center)`).
-            for pt in manifold.points_mut() {
-                pt.local_anchor_a =
-                    sa.local_transform.p + sa.local_transform.q.rotate(pt.local_anchor_a);
-                pt.local_anchor_b =
-                    sb.local_transform.p + sb.local_transform.q.rotate(pt.local_anchor_b);
-            }
-            if let Some(prev) = prev_rec
-                && !self.bodies[ba_idx].teleported
-                && !self.bodies[bb_idx].teleported
+            if let Some(policy) = surface.one_way
+                && hooks::behind(surface, ts, moving, tm, policy, &self.bodies)
             {
-                manifold.match_warm_start(&prev.manifold);
+                let body = moving.body_id;
+                if collide_shapes_2d(&moving.shape, tm, &hooks::two_sided(&surface.shape), ts, 0.)
+                    .point_count
+                    != 0
+                {
+                    *passage = Some((body, id, if id == sid_a { sid_b } else { sid_a }));
+                }
+                return None;
             }
+        }
+        let mut manifold = boxes::collide(&sa.shape, tf_a, &sb.shape, tf_b, spec);
+        // Lift contact anchors from shape-local into body-local coordinates so 1:N compound
+        // and offset shapes compute exact solver lever arms (`r = q * (anchor_body - local_center)`).
+        for pt in manifold.points_mut() {
+            pt.local_anchor_a =
+                sa.local_transform.p + sa.local_transform.q.rotate(pt.local_anchor_a);
+            pt.local_anchor_b =
+                sb.local_transform.p + sb.local_transform.q.rotate(pt.local_anchor_b);
+        }
+        if let Some(prev) = prev_rec
+            && !self.bodies[ba_idx].teleported
+            && !self.bodies[bb_idx].teleported
+        {
+            manifold.match_warm_start(&prev.manifold);
+        }
 
-            let has_manifold = manifold.point_count > 0;
-            let min_sep = manifold
-                .points()
-                .iter()
-                .map(|p| p.separation)
-                .fold(f32::INFINITY, min_f32);
-            let touching = if is_sensor {
-                has_manifold && min_sep <= 0.0
+        let has_manifold = manifold.point_count > 0;
+        let min_sep = manifold
+            .points()
+            .iter()
+            .map(|p| p.separation)
+            .fold(f32::INFINITY, min_f32);
+        let touching = if is_sensor {
+            has_manifold && min_sep <= 0.0
+        } else {
+            has_manifold && min_sep <= self.config.linear_slop
+        };
+        let was_touching = prev_rec.is_some_and(|p| p.touching);
+
+        let keep = if is_sensor { touching } else { has_manifold };
+        if keep {
+            let mixed = SolverContact2d::mixed(sa, sb);
+            return Some(ContactRecord2d {
+                key,
+                shape_a: sid_a,
+                shape_b: sid_b,
+                body_a: sa.body_id,
+                body_b: sb.body_id,
+                manifold,
+                friction: mixed.friction,
+                restitution: mixed.restitution,
+                rolling_resistance: ContactRecord2d::mix_rolling(
+                    sa.rolling_resistance,
+                    sb.rolling_resistance,
+                ),
+                tangent_speed: mixed.tangent_velocity,
+                has_manifold,
+                touching,
+                was_touching,
+                is_sensor,
+                sensor_is_b,
+                enable_hit_events: sa.enable_hit_events || sb.enable_hit_events,
+                max_approach_speed: 0.0,
+                total_normal_impulse: 0.0,
+            });
+        }
+        None
+    }
+
+    fn update_contacts_narrowphase(
+        &mut self,
+        filter: &dyn PureParallelContactFilter,
+        scheduler: &dyn TaskScheduler,
+    ) -> Result<(), PhysicsError> {
+        // The merge is linear and canonical. Independent geometry can then be
+        // distributed in contiguous ranges. One-way latches require key order.
+        let distribute = self.one_way_count == 0 && self.candidate_pairs.len() >= 512;
+        if !distribute {
+            self.next_contacts.clear();
+        }
+        self.previous_indices.clear();
+        let mut old = 0;
+        for i in 0..self.candidate_pairs.len() {
+            let (a, b) = self.candidate_pairs[i];
+            let key = ContactKey2d::new(a, b);
+            while old < self.contacts.len() && self.contacts[old].key < key {
+                old += 1;
+            }
+            let previous = if old < self.contacts.len() && self.contacts[old].key == key {
+                old
             } else {
-                has_manifold && min_sep <= self.config.linear_slop
+                usize::MAX
             };
-            let was_touching = prev_rec.is_some_and(|p| p.touching);
-
-            let keep = if is_sensor { touching } else { has_manifold };
-            if keep {
-                let mixed = SolverContact2d::mixed(sa, sb);
-                self.next_contacts.push(ContactRecord2d {
-                    key,
-                    shape_a: sid_a,
-                    shape_b: sid_b,
-                    body_a: sa.body_id,
-                    body_b: sb.body_id,
-                    manifold,
-                    friction: mixed.friction,
-                    restitution: mixed.restitution,
-                    rolling_resistance: ContactRecord2d::mix_rolling(
-                        sa.rolling_resistance,
-                        sb.rolling_resistance,
-                    ),
-                    tangent_speed: mixed.tangent_velocity,
-                    has_manifold,
-                    touching,
-                    was_touching,
-                    is_sensor,
-                    sensor_is_b,
-                    enable_hit_events: sa.enable_hit_events || sb.enable_hit_events,
-                    max_approach_speed: 0.0,
-                    total_normal_impulse: 0.0,
-                });
+            if distribute {
+                self.previous_indices.push(previous);
+            } else {
+                let mut passage = None;
+                if let Some(c) =
+                    self.contact_for_pair(key, self.contacts.get(previous), filter, &mut passage)
+                {
+                    self.next_contacts.push(c);
+                }
+                if let Some((body, surface, trigger)) = passage {
+                    self.latch(body, surface, Some(trigger));
+                }
             }
+        }
+        if distribute {
+            let mut pairs = core::mem::take(&mut self.candidate_pairs);
+            let mut previous = core::mem::take(&mut self.previous_indices);
+            let mut results = core::mem::take(&mut self.next_contacts);
+            results.resize_with(pairs.len(), ContactRecord2d::default);
+            let status = baryx_core::disjoint::for_each_dense_range(
+                &mut pairs,
+                &mut previous,
+                &mut results,
+                scheduler,
+                |keys, indices, out| {
+                    for ((&(a, b), &index), slot) in keys.iter().zip(indices.iter()).zip(out) {
+                        if let Some(c) = self.contact_for_pair(
+                            ContactKey2d::new(a, b),
+                            self.contacts.get(index),
+                            filter,
+                            &mut None,
+                        ) {
+                            *slot = c;
+                        } else {
+                            slot.has_manifold = false;
+                        }
+                    }
+                },
+            );
+            self.candidate_pairs = pairs;
+            self.previous_indices = previous;
+            self.next_contacts = results;
+            status?;
+            self.next_contacts.retain(|c| c.has_manifold);
         }
 
         // A later fixture in the same compound can establish a passage. Apply
@@ -1721,153 +1916,23 @@ impl World2d {
             });
         }
         core::mem::swap(&mut self.contacts, &mut self.next_contacts);
-    }
-
-    fn build_islands_and_propagate_wake(&mut self) {
-        // New static contacts have passed the same filters as the solver. Persistent
-        // ground contacts must not keep resetting the sleep timer.
-        let mut wake_pair = |a: BodyId, b: BodyId, new_touch: bool| {
-            let (a, b) = (a.index as usize, b.index as usize);
-            let (Some(sa), Some(sb)) = (self.body_slots.get(a), self.body_slots.get(b)) else {
-                return;
-            };
-            if !sa.is_alive()
-                || !sb.is_alive()
-                || self.bodies[a].quarantined
-                || self.bodies[b].quarantined
-            {
-                return;
-            }
-            let (moving, dynamic, kind) = match (sa.body_type(), sb.body_type()) {
-                (BodyType::Dynamic, kind) => (b, a, kind),
-                (kind, BodyType::Dynamic) => (a, b, kind),
-                _ => return,
-            };
-            let source = &self.bodies[moving];
-            let wake = match kind {
-                BodyType::Static => new_touch || source.teleported,
-                BodyType::Kinematic => {
-                    source.teleported || source.lin_vel != Vec2::ZERO || source.ang_vel != 0.0
-                }
-                BodyType::Dynamic => false,
-            };
-            if wake {
-                self.bodies[dynamic].awake = true;
-                self.bodies[dynamic].sleep_time = 0.0;
-            }
-        };
-        for c in &self.contacts {
-            if !c.is_sensor && c.has_manifold {
-                wake_pair(c.body_a, c.body_b, c.touching && !c.was_touching);
-            }
-        }
-        for j in &self.joints {
-            if j.alive {
-                wake_pair(j.desc.body_a, j.desc.body_b, false);
-            }
-        }
-
-        self.islands.begin_frame(self.bodies.len());
-        for idx in 0..self.bodies.len() {
-            let Some(slot) = self.body_slots.get(idx).copied() else {
-                continue;
-            };
-            if !slot.is_alive()
-                || slot.body_type() != BodyType::Dynamic
-                || self.bodies[idx].quarantined
-            {
-                continue;
-            }
-            let b = &self.bodies[idx];
-            let can_sleep = !b.awake;
-            self.islands
-                .register_dynamic(idx as u32, b.awake, can_sleep);
-        }
-
-        self.extensions
-            .connect(&mut self.islands, &self.body_slots, &self.bodies);
-        for c in &self.contacts {
-            if c.is_sensor || !c.has_manifold {
-                continue;
-            }
-            let ba = c.body_a.index as usize;
-            let bb = c.body_b.index as usize;
-            let da = self
-                .body_slots
-                .get(ba)
-                .is_some_and(|s| s.body_type() == BodyType::Dynamic)
-                && !self.bodies[ba].quarantined;
-            let db = self
-                .body_slots
-                .get(bb)
-                .is_some_and(|s| s.body_type() == BodyType::Dynamic)
-                && !self.bodies[bb].quarantined;
-            if da && db {
-                let approaching = (self.bodies[ba].awake ^ self.bodies[bb].awake)
-                    && c.manifold
-                        .normal
-                        .dot(self.bodies[bb].lin_vel - self.bodies[ba].lin_vel)
-                        < -1.0e-4;
-                if c.touching || approaching {
-                    self.islands.union_dynamic(ba as u32, bb as u32);
-                }
-            }
-        }
-        for j in &self.joints {
-            if !j.alive {
-                continue;
-            }
-            let ba = j.desc.body_a.index as usize;
-            let bb = j.desc.body_b.index as usize;
-            let da = self
-                .body_slots
-                .get(ba)
-                .is_some_and(|s| s.body_type() == BodyType::Dynamic)
-                && !self.bodies[ba].quarantined;
-            let db = self
-                .body_slots
-                .get(bb)
-                .is_some_and(|s| s.body_type() == BodyType::Dynamic)
-                && !self.bodies[bb].quarantined;
-            if da && db {
-                self.islands.union_dynamic(ba as u32, bb as u32);
-            }
-        }
-
-        // Propagate wake flags without putting awake islands to sleep yet (sleep happens post-solve).
-        self.islands.finalize(false);
-        for idx in 0..self.bodies.len() {
-            let Some(slot) = self.body_slots.get(idx) else {
-                continue;
-            };
-            if slot.is_alive()
-                && slot.body_type() == BodyType::Dynamic
-                && !self.bodies[idx].quarantined
-            {
-                let root = self.islands.island_root(idx as u32);
-                let island_awake = self.islands.is_island_awake(idx as u32);
-                self.bodies[idx].island_root = root;
-                if island_awake && !self.bodies[idx].awake {
-                    self.bodies[idx].awake = true;
-                    self.bodies[idx].sleep_time = 0.0;
-                }
-            }
-        }
+        Ok(())
     }
 
     fn build_constraint_graph_and_states(&mut self) {
         let scratch = &mut self.solver_scratch;
+        scratch.need_sweep = self.one_way_count != 0;
         scratch.dynamic_awake_bodies.clear();
         scratch.awake_states.clear();
         scratch.readonly_states.clear();
         scratch.readonly_states.push(BodyState2d::default()); // Index 0 = static dummy.
         scratch.target_angles.clear();
-        scratch.body_to_encoded.clear();
+
         scratch
             .body_to_encoded
             .resize(self.bodies.len(), STATIC_DUMMY_ENCODED);
 
-        for idx in 0..self.bodies.len() {
+        for &idx in &self.active {
             let Some(slot) = self.body_slots.get(idx).copied() else {
                 continue;
             };
@@ -1893,6 +1958,7 @@ impl World2d {
                 }
                 BodyType::Dynamic => {
                     if b.awake {
+                        scratch.need_sweep |= slot.flags() & body_flags::IS_BULLET != 0;
                         let awake_idx = scratch.awake_states.len() as u32;
                         scratch.dynamic_awake_bodies.push(idx as u32);
                         scratch.awake_states.push(BodyState2d {
@@ -1923,8 +1989,8 @@ impl World2d {
         }
 
         // Populate 32-color `ConstraintGraph` in canonical contact/joint index order.
-        self.graph.ensure_body_capacity(self.bodies.len());
-        self.graph.clear_preserving_capacity();
+        self.graph.clear_for_awake_set(self.active.len());
+        self.graph.ensure_body_capacity(self.active.len());
 
         for (ci, c) in self.contacts.iter().enumerate() {
             if c.is_sensor || !c.has_manifold || c.manifold.point_count == 0 {
@@ -1935,31 +2001,25 @@ impl World2d {
             if self.bodies[ba].quarantined || self.bodies[bb].quarantined {
                 continue;
             }
-            let da = self
-                .body_slots
-                .get(ba)
-                .is_some_and(|s| s.body_type() == BodyType::Dynamic)
-                && self.bodies[ba].awake;
-            let db = self
-                .body_slots
-                .get(bb)
-                .is_some_and(|s| s.body_type() == BodyType::Dynamic)
-                && self.bodies[bb].awake;
+            let da = is_dynamic_state(scratch.body_to_encoded[ba]);
+            let db = is_dynamic_state(scratch.body_to_encoded[bb]);
             match (da, db) {
                 (true, true) => {
-                    self.graph.add_contact(ci as u32, &[ba as u32, bb as u32]);
+                    self.graph
+                        .add_contact(ci as u32, &[self.dense[ba], self.dense[bb]]);
                 }
                 (true, false) => {
-                    self.graph.add_contact(ci as u32, &[ba as u32]);
+                    self.graph.add_contact(ci as u32, &[self.dense[ba]]);
                 }
                 (false, true) => {
-                    self.graph.add_contact(ci as u32, &[bb as u32]);
+                    self.graph.add_contact(ci as u32, &[self.dense[bb]]);
                 }
                 (false, false) => {}
             }
         }
 
-        for (ji, j) in self.joints.iter().enumerate() {
+        for &ji in &self.active_joints {
+            let j = &self.joints[ji];
             if !j.alive {
                 continue;
             }
@@ -1968,25 +2028,18 @@ impl World2d {
             if self.bodies[ba].quarantined || self.bodies[bb].quarantined {
                 continue;
             }
-            let da = self
-                .body_slots
-                .get(ba)
-                .is_some_and(|s| s.body_type() == BodyType::Dynamic)
-                && self.bodies[ba].awake;
-            let db = self
-                .body_slots
-                .get(bb)
-                .is_some_and(|s| s.body_type() == BodyType::Dynamic)
-                && self.bodies[bb].awake;
+            let da = is_dynamic_state(scratch.body_to_encoded[ba]);
+            let db = is_dynamic_state(scratch.body_to_encoded[bb]);
             match (da, db) {
                 (true, true) => {
-                    self.graph.add_joint(ji as u32, &[ba as u32, bb as u32]);
+                    self.graph
+                        .add_joint(ji as u32, &[self.dense[ba], self.dense[bb]]);
                 }
                 (true, false) => {
-                    self.graph.add_joint(ji as u32, &[ba as u32]);
+                    self.graph.add_joint(ji as u32, &[self.dense[ba]]);
                 }
                 (false, true) => {
-                    self.graph.add_joint(ji as u32, &[bb as u32]);
+                    self.graph.add_joint(ji as u32, &[self.dense[bb]]);
                 }
                 (false, false) => {}
             }
@@ -2084,7 +2137,7 @@ impl World2d {
 
         // Advance kinematic transforms using the solver's exact substep trajectory (`readonly_states`)
         // and check finiteness / emit MovedBodies on movement or stationary teleport.
-        for idx in 0..self.bodies.len() {
+        for &idx in self.active.iter().chain(&self.changed_statics) {
             let Some(slot) = self.body_slots.get(idx).copied() else {
                 continue;
             };
@@ -2175,8 +2228,11 @@ impl World2d {
             let isolated = |id: BodyId| self.bodies[id.index as usize].quarantined;
             self.contacts
                 .retain(|c| !isolated(c.body_a) && !isolated(c.body_b));
-            for joint in &mut self.joints {
+            for (ji, joint) in self.joints.iter_mut().enumerate() {
                 if joint.alive && (isolated(joint.desc.body_a) || isolated(joint.desc.body_b)) {
+                    if self.undo.recording {
+                        self.undo.joints.push((ji, *joint));
+                    }
                     joint.linear_impulse = Vec2::ZERO;
                     joint.angular_impulse = 0.0;
                     joint.motor_impulse = 0.0;
@@ -2191,63 +2247,7 @@ impl World2d {
         }
         // 2. Atomic island sleep evaluation (all bodies in an island must meet `sleep_time_threshold`).
         if self.config.enable_sleeping {
-            self.islands.begin_frame(self.bodies.len());
-            for idx in 0..self.bodies.len() {
-                let Some(slot) = self.body_slots.get(idx).copied() else {
-                    continue;
-                };
-                if !slot.is_alive()
-                    || slot.body_type() != BodyType::Dynamic
-                    || self.bodies[idx].quarantined
-                {
-                    continue;
-                }
-                let b = &self.bodies[idx];
-                let can_sleep = (slot.flags() & body_flags::ENABLE_SLEEP) != 0
-                    && resting(b)
-                    && (!b.awake || b.sleep_time >= self.config.sleep_time_threshold);
-                self.islands
-                    .register_dynamic(idx as u32, b.awake, can_sleep);
-            }
-            for c in &self.contacts {
-                if c.is_sensor || !c.touching {
-                    continue;
-                }
-                let ba = c.body_a.index as usize;
-                let bb = c.body_b.index as usize;
-                let da = self
-                    .body_slots
-                    .get(ba)
-                    .is_some_and(|s| s.body_type() == BodyType::Dynamic);
-                let db = self
-                    .body_slots
-                    .get(bb)
-                    .is_some_and(|s| s.body_type() == BodyType::Dynamic);
-                if da && db {
-                    self.islands.union_dynamic(ba as u32, bb as u32);
-                }
-            }
-            for j in &self.joints {
-                if !j.alive {
-                    continue;
-                }
-                let ba = j.desc.body_a.index as usize;
-                let bb = j.desc.body_b.index as usize;
-                let da = self
-                    .body_slots
-                    .get(ba)
-                    .is_some_and(|s| s.body_type() == BodyType::Dynamic);
-                let db = self
-                    .body_slots
-                    .get(bb)
-                    .is_some_and(|s| s.body_type() == BodyType::Dynamic);
-                if da && db {
-                    self.islands.union_dynamic(ba as u32, bb as u32);
-                }
-            }
-            self.extensions
-                .connect(&mut self.islands, &self.body_slots, &self.bodies);
-            self.islands.finalize(true);
+            self.connect_active(true);
         }
 
         // 3. Emit `MovedBodies` (skipping quarantined bodies) and apply sleep transitions.
@@ -2258,7 +2258,7 @@ impl World2d {
             }
             let b = &mut self.bodies[idx];
             let fell_asleep =
-                self.config.enable_sleeping && !self.islands.is_island_awake(body_idx);
+                self.config.enable_sleeping && !self.islands.is_island_awake(self.dense[idx]);
             if fell_asleep {
                 b.awake = false;
                 b.lin_vel = Vec2::ZERO;
@@ -2278,10 +2278,37 @@ impl World2d {
                 });
             }
             b.teleported = false;
+            if fell_asleep {
+                let root = b.island_root as usize;
+                b.sleep_next = body_idx;
+                if root != idx {
+                    let next = self.bodies[root].sleep_next;
+                    self.bodies[root].sleep_next = body_idx;
+                    self.bodies[idx].sleep_next = next;
+                }
+                self.sleeping_bvh_dirty = true;
+                self.joints_dirty = true;
+            }
         }
         self.moved_bodies.sort_unstable_by_key(|r| r.body_id.raw());
 
         self.emit_step_events();
+        self.changed_statics.clear();
+        for &i in &self.active {
+            self.dense[i] = u32::MAX;
+            self.solver_scratch.body_to_encoded[i] = STATIC_DUMMY_ENCODED;
+        }
+        if self.sleeping_bvh_dirty || !self.events.quarantined.is_empty() {
+            self.active.retain(|&i| self.bodies[i].awake);
+        }
+        if self.sleeping_bvh_dirty && self.active.is_empty() && self.sleeping_bvh.leaf_count() == 0
+        {
+            // A whole-world sleep can reuse the old awake tree's allocation.
+            core::mem::swap(&mut self.sleeping_bvh, &mut self.awake_bvh);
+        }
+        if self.sleeping_bvh_dirty || self.sleeping_bvh.leaf_count() != 0 {
+            self.park_contacts();
+        }
         Ok(())
     }
 
@@ -2842,7 +2869,8 @@ impl World2dF64 {
         }
         self.origin = new_origin;
         self.inner.static_bvh_dirty = true;
-        self.inner.dynamic_bvh_dirty = true;
+        self.inner.sleeping_bvh_dirty = true;
+        self.inner.awake_bvh_dirty = true;
         self.inner.sync_queries();
         Ok(())
     }
@@ -2942,7 +2970,8 @@ impl World2dF64 {
         let pad = (start.abs() + end.abs() + Vec2::splat(1.)) * (4. * f32::EPSILON);
         let area = Aabb2::new(start.min(end) - pad, start.max(end) + pad);
         if self.inner.static_bvh_dirty
-            || self.inner.dynamic_bvh_dirty
+            || self.inner.sleeping_bvh_dirty
+            || self.inner.awake_bvh_dirty
             || !area.min.is_finite()
             || !area.max.is_finite()
         {
@@ -2950,7 +2979,11 @@ impl World2dF64 {
                 test(i as u32)
             }
         } else {
-            for tree in [&self.inner.static_bvh, &self.inner.dynamic_bvh] {
+            for tree in [
+                &self.inner.static_bvh,
+                &self.inner.sleeping_bvh,
+                &self.inner.awake_bvh,
+            ] {
                 tree.query_aabb_with(
                     area,
                     filter.collision,
@@ -2992,7 +3025,7 @@ impl World2dF64 {
         self.inner.step_internal(
             dt,
             scheduler,
-            &AllowAllContactFilter,
+            None,
             None,
             Some(WorldPositions {
                 origin: self.origin,

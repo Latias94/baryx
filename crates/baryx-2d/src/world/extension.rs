@@ -382,6 +382,7 @@ impl Extensions {
         ids: &IdPool,
         bodies: &mut [BodyData2d],
         slots: &PagedCowVec<BodySlot, 256>,
+        wake: &mut Vec<usize>,
     ) -> Result<(), PhysicsError> {
         self.wake_requests.clear();
         for &index in &self.blocks {
@@ -429,8 +430,7 @@ impl Extensions {
                         .get(i)
                         .is_some_and(|slot| slot.body_type() == BodyType::Dynamic)
                     {
-                        bodies[i].awake = true;
-                        bodies[i].sleep_time = 0.;
+                        wake.push(i);
                     }
                 }
                 s.owners.clone_from(&s.next_owners);
@@ -443,6 +443,7 @@ impl Extensions {
         islands: &mut IslandTracker,
         slots: &PagedCowVec<BodySlot, 256>,
         bodies: &[BodyData2d],
+        dense: &[u32],
     ) {
         for s in self.slots.iter().filter(|s| s.active) {
             let mut first = None;
@@ -453,16 +454,36 @@ impl Extensions {
                         .is_some_and(|b| b.body_type() == BodyType::Dynamic)
                     && !bodies[i as usize].quarantined
                 {
-                    islands.union_dynamic(*first.get_or_insert(i), i);
+                    let d = dense[i as usize];
+                    if d != u32::MAX {
+                        islands.union_dynamic(*first.get_or_insert(d), d);
+                    }
                 }
             }
         }
     }
-    pub(super) fn reserve(&self, graph: &mut ConstraintGraph) -> Result<(), PhysicsError> {
+    pub(super) fn reserve(
+        &mut self,
+        graph: &mut ConstraintGraph,
+        dense: &[u32],
+    ) -> Result<(), PhysicsError> {
         for &index in &self.blocks {
-            let s = &self.slots[index];
+            let s = &mut self.slots[index];
             if s.active && !s.disabled {
-                graph.try_reserve_color_owners(&s.owners)?;
+                s.next_owners.clear();
+                for &owner in &s.owners {
+                    if let SolverOwner::Rigid(i) = owner {
+                        let d = dense[i as usize];
+                        if d != u32::MAX {
+                            s.next_owners.push(SolverOwner::Rigid(d));
+                        }
+                    } else {
+                        s.next_owners.push(owner);
+                    }
+                }
+                if !s.next_owners.is_empty() {
+                    graph.try_reserve_color_owners(&s.next_owners)?;
+                }
             }
         }
         Ok(())

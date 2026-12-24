@@ -3,10 +3,9 @@
 use super::*;
 #[derive(Clone, Debug, Default)]
 pub(super) struct StepTrial {
-    bodies: Vec<BodyData2d>,
-    positions: Vec<DVec2>,
+    active: Vec<usize>,
+    changed_statics: Vec<usize>,
     contacts: Vec<ContactRecord2d>,
-    joints: Vec<JointRecord2d>,
     passages: Vec<Passage>,
     latches: Vec<hooks::ContactLatch>,
     islands: IslandTracker,
@@ -17,6 +16,26 @@ pub(super) struct StepTrial {
     pending: StepEvents,
     moved: Vec<BodyMoveRecord2d>,
     log: DeterminismLog,
+}
+// The active set can grow after a callback starts. Log newly woken bodies
+// before cutting their sleep links and save cold contacts only on migration.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Undo {
+    pub recording: bool,
+    pub bodies: Vec<(usize, BodyData2d)>,
+    pub positions: Vec<(usize, DVec2)>,
+    pub joints: Vec<(usize, JointRecord2d)>,
+    parked: Vec<ContactRecord2d>,
+    saved_parked: bool,
+}
+impl Undo {
+    pub fn save_parked(&mut self, contacts: &[ContactRecord2d]) {
+        if self.recording && !self.saved_parked {
+            self.parked.clear();
+            self.parked.extend_from_slice(contacts);
+            self.saved_parked = true;
+        }
+    }
 }
 impl StepTrial {
     fn swap_outputs(&mut self, w: &mut World2d) {
@@ -30,7 +49,7 @@ impl World2d {
         &mut self,
         dt: f32,
         scheduler: &dyn TaskScheduler,
-        filter: &dyn PureParallelContactFilter,
+        filter: Option<&dyn PureParallelContactFilter>,
         hooks: Option<&dyn PhysicsHooks2d>,
         mut positions: Option<WorldPositions<'_>>,
     ) -> Result<(), PhysicsError> {
@@ -40,19 +59,16 @@ impl World2d {
             self.epoch,
             self.epoch_kind,
             self.static_bvh_dirty,
-            self.dynamic_bvh_dirty,
+            self.awake_bvh_dirty,
+            self.sleeping_bvh_dirty,
         );
-        t.bodies.clone_from(&self.bodies);
+        t.active.clone_from(&self.active);
+        t.changed_statics.clone_from(&self.changed_statics);
         t.contacts.clone_from(&self.contacts);
-        t.joints.clone_from(&self.joints);
         t.passages.clone_from(&self.passages);
         t.latches.clone_from(&self.latches);
         self.islands.copy_into(&mut t.islands);
         copy_events(&self.pending_lifecycle_events, &mut t.pending);
-        if let Some(p) = &positions {
-            t.positions.clear();
-            t.positions.extend_from_slice(p.positions)
-        }
         if self.extensions.has_blocks() {
             self.extensions.capture(&mut t.payloads)
         }
@@ -62,6 +78,14 @@ impl World2d {
         let result = loop {
             if let Err(e) = self.extensions.begin_trial(&t.payloads) {
                 break Err(e);
+            }
+            self.undo.recording = true;
+            self.undo.saved_parked = false;
+            self.undo.joints.clear();
+            self.undo.positions.clear();
+            self.undo.bodies.clear();
+            for &i in self.active.iter().chain(&self.changed_statics) {
+                self.undo.bodies.push((i, self.bodies[i]));
             }
             for id in &t.wake {
                 self.wake_body_internal(id.index as usize)
@@ -77,6 +101,7 @@ impl World2d {
                 }),
                 &t.isolated,
             );
+            self.undo.recording = false;
             if result.is_ok() {
                 // An output quarantine can invalidate impulses from earlier passes.
                 // A newly actuated sleeping block also needs a fresh awake set.
@@ -99,24 +124,42 @@ impl World2d {
                 }
             }
             self.extensions.abort_trial(&t.payloads);
-            self.bodies.clone_from(&t.bodies);
+            self.active.clone_from(&t.active);
+            self.changed_statics.clone_from(&t.changed_statics);
+            self.dense.clear();
+            self.solver_scratch.body_to_encoded.clear();
+            self.wake_queue.clear();
             self.contacts.clone_from(&t.contacts);
-            self.joints.clone_from(&t.joints);
             self.passages.clone_from(&t.passages);
             self.latches.clone_from(&t.latches);
             t.islands.copy_into(&mut self.islands);
             copy_events(&t.pending, &mut self.pending_lifecycle_events);
             if let Some(p) = &mut positions {
-                p.positions.copy_from_slice(&t.positions)
+                for &(i, v) in &self.undo.positions {
+                    p.positions[i] = v;
+                }
+            }
+            for &(i, v) in self.undo.bodies.iter().rev() {
+                self.bodies[i] = v;
+            }
+            for &(i, v) in self.undo.joints.iter().rev() {
+                self.joints[i] = v;
+            }
+            if self.undo.saved_parked {
+                self.sleeping_contacts.clone_from(&self.undo.parked);
             }
             self.static_bvh_dirty = true;
-            self.rebuild_broadphase(true);
+            self.sleeping_bvh_dirty = true;
+            self.joints_dirty = true;
+            self.awake_bvh_dirty = true;
+            self.rebuild_broadphase();
             (
                 self.step_index,
                 self.epoch,
                 self.epoch_kind,
                 self.static_bvh_dirty,
-                self.dynamic_bvh_dirty,
+                self.awake_bvh_dirty,
+                self.sleeping_bvh_dirty,
             ) = publication;
             if result.is_err() {
                 break result;
