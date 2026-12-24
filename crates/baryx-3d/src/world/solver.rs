@@ -1586,11 +1586,31 @@ impl Kind {
         }
     }
 }
-// Mutually exclusive prepared data. The high-volume spherical path keeps
-// only the tick-start lever arms, bias and three impulse columns; rotated
-// lever arms and the instantaneous 3x3 effective mass are formed per substep.
+// Keep the ordinary, unbreakable path free of per-lane reaction work.
+struct Peaks<const W: usize> {
+    any: bool,
+    lanes: [breakage::Peak; W],
+}
+impl<const W: usize> Default for Peaks<W> {
+    fn default() -> Self {
+        Self {
+            any: false,
+            lanes: [breakage::Peak::default(); W],
+        }
+    }
+}
+impl<const W: usize> Peaks<W> {
+    fn set(&mut self, i: usize, peak: breakage::Peak) {
+        self.any = peak.enabled || (i != 0 && self.any);
+        self.lanes[i] = peak;
+    }
+}
+// The high-volume spherical path stores tick-start lever arms, bias,
+// impulse columns and optional reaction peaks. Rotated lever arms and
+// the instantaneous 3x3 effective mass are formed per substep.
 #[derive(Default)]
 struct Anchors<const W: usize> {
+    peaks: Peaks<W>,
     isotropic: bool,
     ra: Triplet<W>,
     rb: Triplet<W>,
@@ -2409,6 +2429,9 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
         for (i, lane) in active.iter_mut().enumerate() {
             *lane = i < self.len && !self.invalid[i] && (self.uniform || enabled(self.rate[i]));
         }
+        // Rate is lane-local, including extra sweeps and substeps. Sample
+        // exactly once per substep across global, overflow and island batches.
+        let final_relax = |i: usize| pass == Pass::Relax && iter + 1 == self.rate[i].iters;
         let cold = !cfg.enable_warm_starting && pass == Pass::Push && iter == 0;
         if let View::Joint(j) = self.data.view() {
             if j.kind != Kind::Joint {
@@ -2424,6 +2447,19 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                     }
                 }
                 j.solve_wide(s, &mut a, &mut b, x, y, self.h.read(s), pass, &active);
+                if pass == Pass::Relax && j.anchors.peaks.any {
+                    for i in 0..self.len {
+                        let peak = &mut j.anchors.peaks.lanes[i];
+                        if peak.enabled && active[i] && final_relax(i) {
+                            let reaction = j.joint[i].reaction(
+                                j.anchors.linear.get(i),
+                                x[i].delta_rot * j.a[i],
+                                y[i].delta_rot * j.b[i],
+                            );
+                            peak.record(reaction, self.h.0[i]);
+                        }
+                    }
+                }
                 a.scatter(x, &active);
                 b.scatter(y, &active);
                 return;
@@ -2444,6 +2480,17 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                         j.joint[i].rows.fill(0.);
                     }
                     j.joint[i].solve(&mut a, &mut b, self.h.0[i], phase);
+                    if final_relax(i) {
+                        let joint = &mut j.joint[i];
+                        joint.advance_phase(&a, &b);
+                        let peak = &mut j.anchors.peaks.lanes[i];
+                        if peak.enabled {
+                            peak.record(
+                                joint.reaction(joint.linear, a.orientation(), b.orientation()),
+                                self.h.0[i],
+                            );
+                        }
+                    }
                     x[i] = a.state;
                     y[i] = b.state;
                 }
@@ -2468,6 +2515,14 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                     }
                 }
                 spherical(s, j, &mut a, &mut b, pass, &active);
+                if pass == Pass::Relax && j.peaks.any {
+                    for (i, &live) in active.iter().take(self.len).enumerate() {
+                        let peak = &mut j.peaks.lanes[i];
+                        if peak.enabled && live && final_relax(i) {
+                            peak.record((j.linear.get(i).length(), 0.), self.h.0[i]);
+                        }
+                    }
+                }
             }
             View::Contact(p) => {
                 for c in ::core::iter::once(&mut p.first).chain(&mut p.extra) {
@@ -2595,8 +2650,17 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                     joint.angular = l.cache.angular;
                     joint.rows = l.cache.rows;
                 }
+                joint.phase = l.cache.phase;
+                if let JointKind3d::Pulley(p) = d.kind {
+                    joint.spans = [
+                        pa.com.to_dvec3().sub_to_f32(p.ground_anchor_a),
+                        pb.com.to_dvec3().sub_to_f32(p.ground_anchor_b),
+                    ];
+                }
                 joint.prepare(base, &a, &b, rate.h);
-                if !joint.ra.length_squared().is_finite()
+                let peak = breakage::Peak::new(&d);
+                if !joint.spans.iter().all(|v| v.length_squared().is_finite())
+                    || !joint.ra.length_squared().is_finite()
                     || !joint.rb.length_squared().is_finite()
                     || !(base + joint.rb - joint.ra).length_squared().is_finite()
                     || !finite_tensor(joint.mass)
@@ -2611,6 +2675,7 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                 match batch.data.view() {
                     View::Joint(j) => {
                         j.kind = Kind::joint(d.kind);
+                        j.anchors.peaks.set(i, peak);
                         j.anchors.set(i, &joint);
                         j.joint[i] = joint;
                         j.a[i] = a.rotation;
@@ -2619,6 +2684,7 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                     View::Spherical(j) => {
                         j.isotropic =
                             (i == 0 || j.isotropic) && isotropic(a.inv_i) && isotropic(b.inv_i);
+                        j.peaks.set(i, peak);
                         j.set(i, &joint);
                     }
                     _ => return Err(BAD),
@@ -2931,27 +2997,36 @@ impl<const W: usize, D: Rows<W>> Storage<W, D> {
                         );
                     }
                 } else {
-                    let cache = match b.data.view() {
-                        View::Spherical(j) => Cache {
-                            linear: j.linear.get(i),
-                            ..Default::default()
-                        },
+                    let (cache, peak) = match b.data.view() {
+                        View::Spherical(j) => (
+                            Cache {
+                                linear: j.linear.get(i),
+                                ..Default::default()
+                            },
+                            j.peaks.lanes[i],
+                        ),
                         View::Joint(joints) => {
                             let j = joints.joint[i];
-                            Cache {
-                                linear: if joints.kind == Kind::Joint {
-                                    j.linear
-                                } else {
-                                    joints.anchors.linear.get(i)
+                            (
+                                Cache {
+                                    linear: if joints.kind == Kind::Joint {
+                                        j.linear
+                                    } else {
+                                        joints.anchors.linear.get(i)
+                                    },
+                                    angular: j.angular,
+                                    rows: j.rows,
+                                    phase: j.phase,
                                 },
-                                angular: j.angular,
-                                rows: j.rows,
-                            }
+                                joints.anchors.peaks.lanes[i],
+                            )
                         }
                         _ => return Err(BAD),
                     };
                     let d = s.links[k].desc;
                     if b.invalid[i]
+                        || !peak.is_finite()
+                        || !cache.phase.is_finite()
                         || !cache.linear.is_finite()
                         || !cache.angular.is_finite()
                         || !cache.rows.iter().all(|v| v.is_finite())
@@ -2960,6 +3035,7 @@ impl<const W: usize, D: Rows<W>> Storage<W, D> {
                         quarantine_pair(s, [d.body_a, d.body_b])?;
                     } else {
                         s.links[k].cache = cache;
+                        peak.collect(&s.links[k], events);
                     }
                 }
             }
@@ -3669,6 +3745,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 }
             }
         }
+        let mut breakable = 0;
         for (k, l) in s.links.iter().enumerate() {
             let d = l.desc;
             let [a, b] = topology.joints[k].slots;
@@ -3680,11 +3757,13 @@ impl<P: WorldPos3> World3dCore<P> {
                 if !reuse {
                     graph.try_add_joint(k as u32, &ids[..n])?;
                 }
+                breakable += usize::from(d.breakable());
                 for id in [d.body_a, d.body_b] {
                     request(id, d.extra_substeps, d.extra_solver_iterations);
                 }
             }
         }
+        reserve(&mut self.events.broken_joints, breakable)?;
         if !s.custom.is_empty() {
             let mut blocks = ::core::mem::take(&mut s.custom);
             let result = blocks.prepare(s, graph, g, dt);
@@ -3858,6 +3937,7 @@ impl<P: WorldPos3> World3dCore<P> {
             ctx.run(level, w4)
         };
         result?;
+        self.commit_breakage()?;
         #[cfg(feature = "articulation")]
         if !self.s.trees.is_empty() {
             self.commit_tree_wakes()?;

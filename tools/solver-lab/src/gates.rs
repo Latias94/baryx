@@ -687,3 +687,96 @@ fn wave1a_grid_four_substeps() {
         assert!(sum <= 0.01 * 0.01 * world.joints.len() as f32);
     }
 }
+
+#[test]
+fn b3_gear_effective_inertia() {
+    for r in [0.5, 2.] {
+        let mut v = [0.; 2];
+        for _ in 0..240 {
+            v[0] += 6. * H / 3.;
+            project_mechanism(&mut v, [1. / 3., 1. / 2.], r, None, H);
+        }
+        let wa = 6. / (3. + 2. / (r * r));
+        let err = max_f32(abs_f32(v[0] - wa), abs_f32(v[1] + wa / r));
+        eprintln!("gear r={r} max velocity error {err} rad/s");
+        assert!(err < 1e-5);
+    }
+}
+#[test]
+fn b3_rack_travel() {
+    let r = 0.25;
+    let mut v = [0., 18.];
+    let mut q = Quat::IDENTITY;
+    let (mut angle, mut travel) = (0., 0.);
+    for _ in 0..480 {
+        project_mechanism(&mut v, [0.5, 1.], -r, None, H);
+        let next = (q * Quat::from_axis_angle(Vec3::Z, v[1] * H))
+            .normalize()
+            .canonical_hemisphere();
+        angle += q.inv_mul(next).twist_angle(Vec3::Z);
+        travel += v[0] * H;
+        q = next;
+    }
+    let err = abs_f32(travel - r * angle);
+    eprintln!("rack angle {angle} rad, travel error {err} m");
+    assert!(angle > 25. && err < 1e-4);
+}
+#[test]
+fn b3_atwood_and_free_fall() {
+    // With L_a + r L_b fixed, choose downward travel of B as the
+    // generalized coordinate. Its mass is m1, A moves by -r times it.
+    let (m1, m2, g) = (5., 2., 9.81);
+    for r in [1., 2.] {
+        for slack in [false, true] {
+            let mut v = [g * H; 2];
+            let impulse = project_mechanism(
+                &mut v,
+                [1. / m2, 1. / m1],
+                r,
+                Some(if slack { 1. } else { 0. }),
+                H,
+            );
+            let acc = if slack {
+                g
+            } else {
+                g * (m1 - r * m2) / (m1 + r * r * m2)
+            };
+            let other = if slack { g } else { -r * acc };
+            let err = max_f32(abs_f32(v[1] / H - acc), abs_f32(v[0] / H - other));
+            eprintln!("Atwood r={r} slack={slack} max acceleration error {err} m/s^2");
+            assert_eq!(impulse == 0., slack);
+            assert!(err < 5e-6);
+        }
+    }
+}
+#[test]
+fn b3_breakable_load() {
+    let mut w = World::default();
+    for m in [0., 2.] {
+        w.bodies.push(BodySim3d::new(Vec3::ZERO, m, Vec3::splat(m)));
+    }
+    w.joints
+        .push(Joint::new([0, 1], Default::default(), JointKind::Spherical));
+    let mut broken = None;
+    let mut err = 0.;
+    for tick in 1..=605 {
+        let g = if tick <= 600 {
+            9.
+        } else if tick == 601 {
+            10.
+        } else {
+            11.
+        };
+        w.gravity = -Vec3::Y * g;
+        w.step().unwrap();
+        let load = w.joints[0].peak_force();
+        err = max_f32(err, abs_f32(load - 2. * g));
+        if load > 20. {
+            broken = Some(tick);
+            break;
+        }
+    }
+    eprintln!("break tick {broken:?}, max load error {err} N");
+    assert_eq!(broken, Some(602));
+    assert!(err < 5e-6);
+}
