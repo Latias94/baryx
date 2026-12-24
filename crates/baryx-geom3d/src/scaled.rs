@@ -104,6 +104,28 @@ impl ScaledShape3d {
                 }
                 _ => return Err(InvalidParameter),
             };
+        Self::finish_baked(shape, scale)
+    }
+    /// Constructs a scaled shape directly from already-baked local geometry and
+    /// signed scale without unscaling and re-cooking.
+    pub fn from_baked(shape: Shape3d, scale: Vec3) -> Result<Self, PhysicsError> {
+        check(scale)?;
+        shape.validate()?;
+        let s = scale.abs();
+        match &shape {
+            Shape3d::Sphere(_) | Shape3d::Capsule(_) | Shape3d::TaperedCapsule(_)
+                if uniform(scale) => {}
+            Shape3d::Box(_)
+            | Shape3d::HeightField(_)
+            | Shape3d::Voxels(_)
+            | Shape3d::TriMesh(_) => {}
+            Shape3d::Cylinder(_) if s.x == s.z => {}
+            Shape3d::ConvexHull(h) if h.radius() == 0. || uniform(scale) => {}
+            _ => return Err(InvalidParameter),
+        }
+        Self::finish_baked(shape, scale)
+    }
+    fn finish_baked(shape: Shape3d, scale: Vec3) -> Result<Self, PhysicsError> {
         let b = shape.compute_aabb(Transform3::default());
         if !b.min.is_finite() || !b.max.is_finite() || !(b.max - b.min).length_squared().is_finite()
         {

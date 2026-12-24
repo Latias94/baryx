@@ -991,3 +991,77 @@ fn chunk_leaf_filters_and_original_ids() {
         b.state_digest(DigestMode::ExactInternal).unwrap()
     );
 }
+
+#[test]
+fn min_thickness_scaled_3d_and_canonical_zero_round_trip() {
+    let mut a = World3d::new();
+    a.set_gravity(Vec3::new(-0.0, -9.81, -0.0)).unwrap();
+    let st = a.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+    let min_sphere = ScaledShape3d::try_new(
+        Shape3d::Sphere(Sphere3d::try_new(0.0025_f32).unwrap()),
+        Vec3::splat(1.5672_f32),
+    )
+    .unwrap();
+    let min_hull = ScaledShape3d::try_new(
+        Shape3d::ConvexHull(Arc::new(
+            ConvexHull3d::from_box(Vec3::splat(0.0025_f32)).unwrap(),
+        )),
+        Vec3::splat(1.5672_f32),
+    )
+    .unwrap();
+    a.attach_shape(st, ShapeDesc3d::new(Shape3d::Scaled(Arc::new(min_sphere))))
+        .unwrap();
+    a.attach_shape(st, ShapeDesc3d::new(Shape3d::Scaled(Arc::new(min_hull))))
+        .unwrap();
+    let mut bytes = Vec::new();
+    a.encode_binary_state(&mut bytes).unwrap();
+    let mut b = World3d::new();
+    b.decode_binary_state(&bytes).unwrap();
+    assert_eq!(
+        a.state_digest(DigestMode::ExactInternal).unwrap(),
+        b.state_digest(DigestMode::ExactInternal).unwrap()
+    );
+    let mut reencoded = Vec::new();
+    b.encode_binary_state(&mut reencoded).unwrap();
+    assert_eq!(bytes, reencoded);
+    a.set_gravity(Vec3::new(0.0, -9.81, 0.0)).unwrap();
+    let mut pos_zero = Vec::new();
+    a.encode_binary_state(&mut pos_zero).unwrap();
+    assert_eq!(bytes, pos_zero);
+}
+
+#[test]
+fn amplified_meta_rollback_budget_is_rejected() {
+    use foundation::binary::{BinaryWriter, WorldKind, append_section, decode_frame, encode_frame};
+    let a = World3d::new();
+    let mut bytes = Vec::new();
+    a.encode_binary_state(&mut bytes).unwrap();
+    let frame = decode_frame(&bytes, WorldKind::World3d, BinaryLimits::default()).unwrap();
+    // Rewrite META section to set budget = Some((0, 0, 8_388_608, 8192)).
+    let payload = frame.payload;
+    let meta_len = u64::from_le_bytes(payload[8..16].try_into().unwrap()) as usize;
+    let meta = &payload[16..16 + meta_len];
+    let rest = &payload[16 + meta_len..];
+    // Last byte of empty META is `0` (budget == None); replace with `1` + (0, 0, 8_388_608, 8192).
+    assert_eq!(*meta.last().unwrap(), 0);
+    let mut bad_meta = meta[..meta.len() - 1].to_vec();
+    let mut mw = BinaryWriter::new(&mut bad_meta);
+    mw.u8(1).unwrap();
+    mw.u64(0).unwrap();
+    mw.u64(0).unwrap();
+    mw.u64(8_388_608).unwrap();
+    mw.u64(8192).unwrap();
+    let mut new_payload = Vec::new();
+    append_section(&mut new_payload, u32::from_le_bytes(*b"META"), 1, &bad_meta).unwrap();
+    new_payload.extend_from_slice(rest);
+    let mut bad_frame = Vec::new();
+    encode_frame(
+        &mut bad_frame,
+        WorldKind::World3d,
+        frame.required_capabilities,
+        &new_payload,
+    )
+    .unwrap();
+    let mut dst = World3d::new();
+    assert!(dst.decode_binary_state(&bad_frame).is_err());
+}

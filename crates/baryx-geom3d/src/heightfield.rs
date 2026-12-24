@@ -98,7 +98,8 @@ impl HeightField3d {
         }
         .bake()
     }
-    pub(crate) fn scaled(&self, s: Vec3) -> Result<Self, PhysicsError> {
+    /// Returns a scaled copy of this heightfield, supporting axis reflections.
+    pub fn scaled(&self, s: Vec3) -> Result<Self, PhysicsError> {
         let mut grid = Self {
             rows: self.rows,
             cols: self.cols,

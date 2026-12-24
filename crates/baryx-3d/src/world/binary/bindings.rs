@@ -1,36 +1,10 @@
 //! Generational shape bindings and host contact policy.
 use super::*;
 
-// IgnoredPairs only exposes membership. Skip the pair scan for the common empty directory.
-fn exclusions<P: WorldPos3>(s: &State<P>) -> Vec<(BodyId, BodyId)> {
-    let mut h = CanonicalHasher::new("baryx.ignored");
-    let empty = h.finalize();
-    s.ignored.encode_canonical(&mut h);
-    let mut pairs = Vec::new();
-    if h.finalize() != empty {
-        let bodies: Vec<_> = s
-            .ids
-            .body
-            .generations()
-            .iter()
-            .enumerate()
-            .filter(|&(_, g)| g & 1 == 1)
-            .map(|(i, &g)| BodyId::from_raw(i as u32, g))
-            .collect();
-        for (i, &a) in bodies.iter().enumerate() {
-            for &b in &bodies[i + 1..] {
-                if s.ignored.contains(a, b) {
-                    pairs.push((a, b));
-                }
-            }
-        }
-    }
-    pairs
-}
 pub(super) fn encode<P: WorldPos3>(w: &mut BinaryWriter<'_>, s: &State<P>) -> Res {
-    let pairs = exclusions(s);
+    let pairs = s.ignored.entries();
     w.u64(pairs.len() as u64)?;
-    for (a, b) in pairs {
+    for &(a, b) in pairs {
         w.u64(a.raw())?;
         w.u64(b.raw())?;
     }
@@ -128,8 +102,16 @@ pub(super) fn decode<P: WorldPos3>(
     let mut p = ::core::mem::take(&mut s.passage);
     for _ in 0..count(r, l.max_shapes)? {
         let (a, b, n) = (shape_id(r)?, body(r)?, v3r(r)?);
+        let sh = s.shape(a)?;
+        let owner_slot = s.slot(b)?;
+        let norm_sq = n.length_squared();
         check(
-            s.shape(a)?.owner == b && n != Vec3::ZERO && p.surfaces.last().is_none_or(|x| x.0 < a),
+            sh.owner == b
+                && !sh.data().is_sensor
+                && owner_slot.body_type() != BodyType::Dynamic
+                && norm_sq.is_finite()
+                && (0.98..=1.02).contains(&norm_sq)
+                && p.surfaces.last().is_none_or(|x| x.0 < a),
         )?;
         p.surfaces.push((a, b, n));
     }

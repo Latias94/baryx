@@ -1,12 +1,13 @@
 //! Transactional BARYXWLD v1 state framing for 3D worlds.
 use super::*;
-use alloc::{sync::Arc, vec, vec::Vec};
+use alloc::{sync::Arc, vec::Vec};
 use baryx_foundation::{
     binary::{
         BinaryLimits, BinaryReader, BinaryWriter, WorldKind, append_section, decode_frame,
         encode_frame,
     },
     error::PhysicsError,
+    fp_guard::DeterministicFpGuard,
     math::{DVec3, SymMat3},
 };
 
@@ -71,12 +72,13 @@ pub(super) fn pool_read(r: &mut BinaryReader<'_>, limit: usize) -> Result<IdPool
     }
     // Each allocation/free advances one generation and the branch epoch.
     // A retired slot consumed all 2^32 generations.
-    check(
-        epoch
-            == g.iter()
-                .map(|&v| if v == 0 { 1u64 << 32 } else { u64::from(v) })
-                .sum::<u64>(),
-    )?;
+    let expected = g
+        .iter()
+        .try_fold(0u64, |acc, &v| {
+            acc.checked_add(if v == 0 { 1u64 << 32 } else { u64::from(v) })
+        })
+        .ok_or(BAD)?;
+    check(epoch == expected)?;
     IdPool::from_binary(epoch, &g)
 }
 fn idw(w: &mut BinaryWriter<'_>, id: u64) -> Result<(), PhysicsError> {
@@ -131,6 +133,10 @@ pub(super) fn qw(w: &mut BinaryWriter<'_>, q: Quat) -> Result<(), PhysicsError> 
 }
 pub(super) fn qr(r: &mut BinaryReader<'_>) -> Result<Quat, PhysicsError> {
     let q = Quat::from_xyzw(f32r(r)?, f32r(r)?, f32r(r)?, f32r(r)?);
+    let norm_sq = q.dot(q);
+    if !norm_sq.is_finite() || !(0.98..=1.02).contains(&norm_sq) {
+        return Err(PhysicsError::BinaryMalformed);
+    }
     rotation(q)?;
     Ok(q)
 }
@@ -486,6 +492,7 @@ impl<P: WorldPos3 + BinaryKind> World3dCore<P> {
         out: &mut Vec<u8>,
         registry: &CustomConstraintRegistry3d,
     ) -> Res {
+        let _guard = DeterministicFpGuard::enter();
         let caps = capabilities(&self.s, !self.extensions.is_empty());
         let mut meta = Vec::new();
         encode_meta(self, &mut meta)?;
@@ -532,6 +539,7 @@ impl<P: WorldPos3 + BinaryKind> World3dCore<P> {
         registry: &CustomConstraintRegistry3d,
         limits: BinaryLimits,
     ) -> Res {
+        let _guard = DeterministicFpGuard::enter();
         let frame = decode_frame(bytes, P::KIND, limits)?;
         let caps = frame.required_capabilities;
         let supported =

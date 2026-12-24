@@ -631,17 +631,39 @@ impl Broad {
         if n >= 1 << 31 {
             return Err(PhysicsError::CapacityExceeded);
         }
-        while self.blocks.len() < n {
-            let i = self.blocks.len() as u32;
-            self.ranges.push(([i], [i + 1]));
-            self.blocks.push(NarrowBlock {
-                manifolds: Vec::with_capacity(BLOCK),
-                mesh: Vec::with_capacity(8),
-                hits: Vec::with_capacity(BLOCK),
-                ..Default::default()
-            });
+        if n > self.blocks.len() {
+            let add = n - self.blocks.len();
+            self.ranges
+                .try_reserve(add)
+                .map_err(|_| PhysicsError::CapacityExceeded)?;
+            self.blocks
+                .try_reserve(add)
+                .map_err(|_| PhysicsError::CapacityExceeded)?;
+            while self.blocks.len() < n {
+                let i = self.blocks.len() as u32;
+                let mut manifolds = Vec::new();
+                manifolds
+                    .try_reserve_exact(BLOCK)
+                    .map_err(|_| PhysicsError::CapacityExceeded)?;
+                let mut mesh = Vec::new();
+                mesh.try_reserve_exact(8)
+                    .map_err(|_| PhysicsError::CapacityExceeded)?;
+                let mut hits = Vec::new();
+                hits.try_reserve_exact(BLOCK)
+                    .map_err(|_| PhysicsError::CapacityExceeded)?;
+                self.ranges.push(([i], [i + 1]));
+                self.blocks.push(NarrowBlock {
+                    manifolds,
+                    mesh,
+                    hits,
+                    ..Default::default()
+                });
+            }
         }
         self.offsets.clear();
+        self.offsets
+            .try_reserve(n.saturating_add(1))
+            .map_err(|_| PhysicsError::CapacityExceeded)?;
         self.offsets.extend((0..n).map(|i| i * BLOCK));
         self.offsets.push(pairs);
         Ok(n)

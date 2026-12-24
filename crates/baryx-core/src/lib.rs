@@ -149,7 +149,7 @@ impl IgnoredPairs {
         alloc::sync::Arc::ptr_eq(&self.0, &other.0)
     }
     /// Canonical entries in deterministic order.
-    fn entries(&self) -> &[(BodyId, BodyId)] {
+    pub fn entries(&self) -> &[(BodyId, BodyId)] {
         &self.0
     }
     /// Test either ordering.

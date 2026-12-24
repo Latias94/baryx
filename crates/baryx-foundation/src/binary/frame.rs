@@ -46,7 +46,7 @@ pub fn encode_frame(
     hasher.update(&bytes[..25]);
     hasher.update(payload);
     bytes[25..57].copy_from_slice(hasher.finalize().as_bytes());
-    out.try_reserve(bytes.len())
+    out.try_reserve(bytes.len().saturating_sub(out.len()))
         .map_err(|_| PhysicsError::CapacityExceeded)?;
     out.clear();
     out.extend_from_slice(&bytes);

@@ -854,3 +854,39 @@ fn original_empty_two_section_frames_remain_readable() {
         assert_eq!(h.origin(), DVec2::new(50_000., 0.));
     }
 }
+
+#[test]
+fn min_thickness_scaled_shapes_and_negative_zero_round_trip() {
+    let mut a = World2d::new();
+    a.set_gravity(Vec2::new(-0.0, -9.81)).unwrap();
+    let st = a.create_body(BodyDesc2d::static_at(Vec2::ZERO)).unwrap();
+    let seg = Segment2d::try_new(Vec2::new(0.044_f32, 0.0), Vec2::new(0.0441_f32, 0.0)).unwrap();
+    let scaled_seg = ScaledShape2d::try_new(Shape2d::Segment(seg), Vec2::splat(51.0)).unwrap();
+    a.attach_shape(
+        st,
+        ShapeDesc2d::new(Shape2d::Scaled(std::sync::Arc::new(scaled_seg))),
+    )
+    .unwrap();
+    let poly = Box2d::try_new(Vec2::splat(0.0025_f32))
+        .unwrap()
+        .to_polygon();
+    let scaled_poly =
+        ScaledShape2d::try_new(Shape2d::Polygon(poly), Vec2::splat(1.5672_f32)).unwrap();
+    a.attach_shape(
+        st,
+        ShapeDesc2d::new(Shape2d::Scaled(std::sync::Arc::new(scaled_poly))),
+    )
+    .unwrap();
+
+    let saved_neg_zero = bytes!(a);
+    let mut b = World2d::new();
+    b.decode_binary_state(&saved_neg_zero).unwrap();
+    assert_eq!(
+        a.canonical_digest(DigestMode::ExactInternal).unwrap(),
+        b.canonical_digest(DigestMode::ExactInternal).unwrap()
+    );
+    assert_eq!(saved_neg_zero, bytes!(b));
+
+    a.set_gravity(Vec2::new(0.0, -9.81)).unwrap();
+    assert_eq!(saved_neg_zero, bytes!(a));
+}

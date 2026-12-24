@@ -21,7 +21,8 @@ pub fn encode_extensions(
     out: &mut Vec<u8>,
 ) -> Result<(), PhysicsError> {
     let mut w = BinaryWriter::new(out);
-    w.u32(extensions.len() as u32)?;
+    let count = u32::try_from(extensions.len()).map_err(|_| PhysicsError::CapacityExceeded)?;
+    w.u32(count)?;
     for e in extensions {
         let mut payload = Vec::new();
         e.capture_tier1(&mut payload);
@@ -36,6 +37,9 @@ pub fn encode_extensions(
 pub fn decode_extensions(bytes: &[u8]) -> Result<Vec<ExtensionRecord>, PhysicsError> {
     let mut r = BinaryReader::new(bytes);
     let count = usize::try_from(r.u32()?).map_err(|_| PhysicsError::CapacityExceeded)?;
+    if count > r.remaining() / 16 {
+        return Err(PhysicsError::BinaryMalformed);
+    }
     let mut result = Vec::new();
     result
         .try_reserve(count)
@@ -44,7 +48,12 @@ pub fn decode_extensions(bytes: &[u8]) -> Result<Vec<ExtensionRecord>, PhysicsEr
         let extension_id = r.u32()?;
         let schema_version = r.u32()?;
         let len = usize::try_from(r.u64()?).map_err(|_| PhysicsError::CapacityExceeded)?;
-        let payload = r.bytes(len)?.to_vec();
+        let raw = r.bytes(len)?;
+        let mut payload = Vec::new();
+        payload
+            .try_reserve(raw.len())
+            .map_err(|_| PhysicsError::CapacityExceeded)?;
+        payload.extend_from_slice(raw);
         result.push(ExtensionRecord {
             extension_id,
             schema_version,
@@ -55,4 +64,18 @@ pub fn decode_extensions(bytes: &[u8]) -> Result<Vec<ExtensionRecord>, PhysicsEr
         return Err(PhysicsError::BinaryMalformed);
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_extensions_rejects_amplified_count_before_reserve() {
+        // count = 67_108_864 in 4 bytes must fail immediately as BinaryMalformed.
+        assert_eq!(
+            decode_extensions(&[0x00, 0x00, 0x00, 0x04]),
+            Err(PhysicsError::BinaryMalformed)
+        );
+    }
 }

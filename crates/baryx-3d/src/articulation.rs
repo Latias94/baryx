@@ -115,7 +115,7 @@ impl SpatialMat6 {
     pub fn motion_map(child: Transform3) -> Checked<Self> {
         Ok(Self::x(pose(child)?))
     }
-    fn x(child: Transform3) -> Self {
+    pub(crate) fn x(child: Transform3) -> Self {
         // Rows of [R^T 0; -R^T [p]x R^T].
         let mut x = Self::default();
         for (i, axis) in AXES.into_iter().enumerate() {
@@ -161,7 +161,7 @@ impl SpatialMat6 {
     }
     // Equilibrate the active SPD block with exact powers of two. A small
     // scaled pivot means the model has lost rank. Reject before division.
-    fn inverse(&self, n: usize) -> Checked<Self> {
+    pub(crate) fn inverse(&self, n: usize) -> Checked<Self> {
         let mut scale = ZERO;
         for (i, s) in scale.iter_mut().enumerate().take(n) {
             let d = self.0[i][i];
@@ -235,7 +235,7 @@ impl LinkBody {
 
 /// Backward-Euler PD parameters. Scalar joints use x. Ball joints use
 /// rotation vectors and angular rates in the zero-pose joint frame.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Drive {
     /// Spring coefficient.
     pub stiffness: f32,
@@ -264,7 +264,7 @@ impl Drive {
 }
 
 /// Child mobilizer. Limits are inclusive, in radians or meters.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum ArticulationJoint {
     /// Weld.
     #[default]

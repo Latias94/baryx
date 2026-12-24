@@ -70,22 +70,26 @@ impl<'a> BinaryReader<'a> {
     pub fn f64_bits(&mut self) -> Result<f64, PhysicsError> {
         Ok(f64::from_bits(self.u64()?))
     }
-    /// Reads finite f32 bits.
+    /// Reads canonical finite f32 bits (rejecting non-canonical `-0.0`).
     pub fn finite_f32(&mut self) -> Result<f32, PhysicsError> {
         let value = self.f32_bits()?;
-        if value.is_finite() {
-            Ok(value)
-        } else {
+        if !value.is_finite() {
             Err(PhysicsError::NonFinite)
+        } else if value.to_bits() == (-0.0f32).to_bits() {
+            Err(PhysicsError::BinaryMalformed)
+        } else {
+            Ok(value)
         }
     }
-    /// Reads finite f64 bits.
+    /// Reads canonical finite f64 bits (rejecting non-canonical `-0.0`).
     pub fn finite_f64(&mut self) -> Result<f64, PhysicsError> {
         let value = self.f64_bits()?;
-        if value.is_finite() {
-            Ok(value)
-        } else {
+        if !value.is_finite() {
             Err(PhysicsError::NonFinite)
+        } else if value.to_bits() == (-0.0f64).to_bits() {
+            Err(PhysicsError::BinaryMalformed)
+        } else {
+            Ok(value)
         }
     }
 }

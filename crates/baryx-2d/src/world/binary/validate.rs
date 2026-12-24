@@ -231,6 +231,21 @@ pub(super) fn topology(
         {
             return Err(InvalidHandle);
         }
+        if slot.is_alive() {
+            if slot.body_type() != BodyType::Dynamic {
+                if b.mass != 0. || b.inv_mass != 0. || b.inertia != 0. || b.inv_inertia != 0. {
+                    return Err(InvalidParameter);
+                }
+            } else if b.mass < 0.
+                || b.inv_mass < 0.
+                || b.inertia < 0.
+                || b.inv_inertia < 0.
+                || (b.mass > 0.) != (b.inv_mass > 0.)
+                || (b.inv_inertia > 0. && b.inertia <= 0.)
+            {
+                return Err(InvalidParameter);
+            }
+        }
         let enabled = slot.is_alive()
             && !b.disabled
             && !b.quarantined

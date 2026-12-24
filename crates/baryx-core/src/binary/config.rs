@@ -9,11 +9,13 @@ use baryx_foundation::{
 /// Encodes every simulation-affecting SolverConfig field in a fixed order.
 pub fn encode_solver_config(out: &mut Vec<u8>, c: SolverConfig) -> Result<(), PhysicsError> {
     let mut w = BinaryWriter::new(out);
+    let min_parallel = u32::try_from(c.min_parallel_color_constraints)
+        .map_err(|_| PhysicsError::CapacityExceeded)?;
     for x in [
         c.substeps,
         c.extra_substeps,
         c.extra_solver_iterations,
-        c.min_parallel_color_constraints as u32,
+        min_parallel,
     ] {
         w.u32(x)?;
     }
@@ -63,15 +65,22 @@ pub fn decode_solver_config(bytes: &[u8]) -> Result<SolverConfig, PhysicsError> 
     let sleep_linear_threshold = r.finite_f32()?;
     let sleep_angular_threshold = r.finite_f32()?;
     let sleep_time_threshold = r.finite_f32()?;
-    let enable_determinism_log = r.u8()? != 0;
-    let enable_warm_starting = r.u8()? != 0;
-    let enable_sleeping = r.u8()? != 0;
+    let flag = |r: &mut BinaryReader<'_>| match r.u8()? {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(PhysicsError::BinaryMalformed),
+    };
+    let enable_determinism_log = flag(&mut r)?;
+    let enable_warm_starting = flag(&mut r)?;
+    let enable_sleeping = flag(&mut r)?;
     let simd_mode = match r.u8()? {
         0 => SimdMode::Auto,
         1 => SimdMode::Scalar4,
         2 => SimdMode::Wide4,
         #[cfg(target_arch = "x86_64")]
         3 => SimdMode::Avx2,
+        #[cfg(not(target_arch = "x86_64"))]
+        3 => SimdMode::Auto,
         _ => return Err(PhysicsError::BinaryMalformed),
     };
     if r.remaining() != 0 {

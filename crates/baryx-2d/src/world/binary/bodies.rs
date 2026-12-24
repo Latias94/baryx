@@ -98,31 +98,9 @@ pub(super) fn encode(
         write_dvec2(&mut w, t.world)?;
         write_vec2(&mut w, t.displacement)?;
     }
-    let mut ignored = Vec::new();
-    // IgnoredPairs exposes membership and CoW identity. A no-op retirement keeps
-    // the root shared, so only bodies with exclusions need a partner scan.
-    let mut bodies = world
-        .body_ids
-        .generations()
-        .iter()
-        .enumerate()
-        .filter(|&(_, &g)| g & 1 != 0)
-        .map(|(i, &g)| BodyId::from_raw(i as u32, g));
-    let mut remaining = world.ignored.clone();
-    while let Some(a) = bodies.next() {
-        let mut probe = remaining.clone();
-        probe.retire(a);
-        if !probe.shares_root(&remaining) {
-            for b in bodies.clone() {
-                if remaining.contains(a, b) {
-                    ignored.push((a, b));
-                }
-            }
-            remaining = probe;
-        }
-    }
+    let ignored = world.ignored.entries();
     write_len(&mut w, ignored.len())?;
-    for (a, b) in ignored {
+    for &(a, b) in ignored {
         w.u64(a.raw())?;
         w.u64(b.raw())?;
     }

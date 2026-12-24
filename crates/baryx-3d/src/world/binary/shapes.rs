@@ -97,42 +97,37 @@ pub(super) fn decode_shape(
     r: &mut BinaryReader<'_>,
     l: BinaryLimits,
 ) -> Result<Shape3d, PhysicsError> {
-    decode_geometry(r, l, None)
+    decode_geometry(r, l, true)
 }
-// ScaledShape3d exposes the baked geometry. Recover a preimage of each
-// rounded product before cooking it once, including mirrored winding.
-fn decode_geometry(r: &mut BinaryReader<'_>, l: BinaryLimits, scale: Option<Vec3>) -> Res<Shape3d> {
-    let factor = scale.unwrap_or(Vec3::splat(1.));
-    let mirrored = (factor.x < 0.) ^ (factor.y < 0.) ^ (factor.z < 0.);
-    let point = |p: Vec3| Vec3::new(p.x / factor.x, p.y / factor.y, p.z / factor.z);
-    let radius = |v: f32| v / factor.x.abs();
+fn decode_geometry(r: &mut BinaryReader<'_>, l: BinaryLimits, allow_scaled: bool) -> Res<Shape3d> {
+    let allow_signed = !allow_scaled;
     match r.u32()? {
         0 => Ok(Shape3d::Sphere(Sphere3d {
-            center: point(v3r(r)?),
-            radius: radius(f32r(r)?),
+            center: v3r(r)?,
+            radius: f32r(r)?,
         })),
         1 => Ok(Shape3d::Box(Box3d {
             half_extents: {
                 let v = v3r(r)?;
                 check(v == v.abs())?;
-                point(v).abs()
+                v
             },
         })),
         2 => Ok(Shape3d::Cylinder(Cylinder3d {
-            radius: radius(f32r(r)?),
-            half_height: f32r(r)? / factor.y.abs(),
+            radius: f32r(r)?,
+            half_height: f32r(r)?,
         })),
         3 => Ok(Shape3d::Capsule(Capsule3d {
-            a: point(v3r(r)?),
-            b: point(v3r(r)?),
-            radius: radius(f32r(r)?),
+            a: v3r(r)?,
+            b: v3r(r)?,
+            radius: f32r(r)?,
         })),
         4 => {
-            let rad = radius(f32r(r)?);
+            let rad = f32r(r)?;
             let n = records(r, l.max_vertices, 12)?;
             let mut p = vec_reserve(n)?;
             for _ in 0..n {
-                p.push(point(v3r(r)?));
+                p.push(v3r(r)?);
             }
             if n == 8
                 && rad == 0.
@@ -150,55 +145,24 @@ fn decode_geometry(r: &mut BinaryReader<'_>, l: BinaryLimits, scale: Option<Vec3
             let bytes = r.bytes(len)?;
             mesh_limits(bytes, l)?;
             let mesh = CookedMeshBlob::load_bytes(bytes)?;
-            if scale.is_none() {
-                return Ok(Shape3d::TriMesh(Arc::new(mesh)));
-            }
-            let v = mesh.vertices().iter().copied().map(point).collect();
-            let g = mesh
-                .ghost_halo()
-                .iter()
-                .map(|tri| {
-                    let mut tri = tri.map(point);
-                    if mirrored {
-                        tri.swap(1, 2);
-                    }
-                    tri
-                })
-                .collect();
-            // Restore input ordinals when the public scale constructor needs
-            // to bake a new mesh. The cooker drops zero-area placeholder faces.
-            let mut ix = vec_reserve(mesh.indices().len())?;
-            for (i, &face) in mesh.indices().iter().enumerate() {
-                let mut t = face;
-                if mirrored {
-                    t.swap(1, 2);
-                }
-                let original = mesh.original_subshape_id(i as u32).ok_or(BAD)? as usize;
-                check(
-                    original >= ix.len()
-                        && original < l.max_triangles
-                        && original < l.max_total_bytes / 12,
-                )?;
-                ix.try_reserve(original + 1 - ix.len())
-                    .map_err(|_| PhysicsError::CapacityExceeded)?;
-                ix.resize(original, [0; 3]);
-                ix.push(t);
-            }
-            Ok(Shape3d::TriMesh(Arc::new(
-                TriMesh3d::try_new_with_ghost_halo(v, ix, g)?,
-            )))
+            Ok(Shape3d::TriMesh(Arc::new(mesh)))
         }
         6 => {
             let rows = r.u32()?;
             let cols = r.u32()?;
-            let scale = point(v3r(r)?);
+            let scale = v3r(r)?;
+            if !allow_signed && scale != scale.abs() {
+                return Err(PhysicsError::InvalidParameter);
+            }
             let ns = records(r, l.max_vertices, 4)?;
             let mut h = vec_reserve(ns)?;
             for _ in 0..ns {
                 h.push(f32r(r)?);
             }
             let nc = records(r, l.max_triangles, 4)?;
-            let mut holes = vec![0u8; nc.div_ceil(8)];
+            let hole_bytes = nc.div_ceil(8);
+            let mut holes = vec_reserve(hole_bytes)?;
+            holes.resize(hole_bytes, 0u8);
             let mut mats = vec_reserve(nc)?;
             for i in 0..nc {
                 let x = r.u32()?;
@@ -209,28 +173,33 @@ fn decode_geometry(r: &mut BinaryReader<'_>, l: BinaryLimits, scale: Option<Vec3
                 mats.push((x & 0xffff) as u16);
             }
             let holes = holes.iter().any(|&x| x != 0).then_some(holes);
-            Ok(Shape3d::HeightField(Arc::new(HeightField3d::try_new(
-                rows,
-                cols,
-                scale,
-                h,
-                holes,
-                Some(mats),
-            )?)))
+            let mut hf = HeightField3d::try_new(rows, cols, scale.abs(), h, holes, Some(mats))?;
+            if scale != scale.abs() {
+                hf = hf.scaled(Vec3::new(
+                    scale.x.signum(),
+                    scale.y.signum(),
+                    scale.z.signum(),
+                ))?;
+            }
+            Ok(Shape3d::HeightField(Arc::new(hf)))
         }
-        7 if scale.is_none() => {
+        7 if allow_scaled => {
             let scale = v3r(r)?;
-            check([scale.x, scale.y, scale.z].iter().all(|x| x.abs() >= 1e-4))?;
-            Ok(Shape3d::Scaled(Arc::new(ScaledShape3d::try_new(
-                decode_geometry(r, l, Some(scale))?,
-                scale,
+            let baked = decode_geometry(r, l, false)?;
+            Ok(Shape3d::Scaled(Arc::new(ScaledShape3d::from_baked(
+                baked, scale,
             )?)))
         }
         8 => {
             let d = [r.u32()?, r.u32()?, r.u32()?];
-            let size = point(v3r(r)?);
+            let size = v3r(r)?;
+            if !allow_signed && size != size.abs() {
+                return Err(PhysicsError::InvalidParameter);
+            }
             let nb = count(r, l.max_vertices)?;
-            let bits = r.bytes(nb)?.to_vec();
+            let raw_bits = r.bytes(nb)?;
+            let mut bits = vec_reserve(raw_bits.len())?;
+            bits.extend_from_slice(raw_bits);
             let nc = records(r, l.max_vertices, 2)?;
             let expected = d
                 .into_iter()
@@ -255,10 +224,10 @@ fn decode_geometry(r: &mut BinaryReader<'_>, l: BinaryLimits, scale: Option<Vec3
             offset: f32r(r)?,
         })),
         10 => Ok(Shape3d::TaperedCapsule(TaperedCapsule3d {
-            a: point(v3r(r)?),
-            b: point(v3r(r)?),
-            radius_a: radius(f32r(r)?),
-            radius_b: radius(f32r(r)?),
+            a: v3r(r)?,
+            b: v3r(r)?,
+            radius_a: f32r(r)?,
+            radius_b: f32r(r)?,
         })),
         _ => Err(PhysicsError::BinaryMalformed),
     }

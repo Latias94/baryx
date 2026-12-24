@@ -81,6 +81,7 @@ pub(super) fn decode_stream<P: WorldPos3>(
         let id = StaticChunkId(r.u32()?, r.u32()?);
         let b = body(r)?;
         let o = d3r(r)?;
+        check(P::from_dvec3(o).to_dvec3() == o)?;
         let ln = records(r, l.max_shapes, 44)?;
         let mut leaves = vec_reserve(ln)?;
         for _ in 0..ln {
@@ -99,6 +100,7 @@ pub(super) fn decode_stream<P: WorldPos3>(
             let area = Aabb3::from_f64_offset(leaf.bounds, o);
             check(
                 leaf.bounds.intersects(leaf.bounds)
+                    && (leaf.bounds.max - leaf.bounds.min).is_finite()
                     && leaf.bounds.center().is_finite()
                     && area.min.is_finite()
                     && area.max.is_finite(),

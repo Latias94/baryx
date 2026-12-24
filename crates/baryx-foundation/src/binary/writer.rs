@@ -50,20 +50,20 @@ impl<'a> BinaryWriter<'a> {
     pub fn f64_bits(&mut self, value: f64) -> Result<(), PhysicsError> {
         self.u64(value.to_bits())
     }
-    /// Appends finite f32 bits.
+    /// Appends canonical finite f32 bits (`-0.0` normalized to `+0.0`).
     pub fn finite_f32(&mut self, value: f32) -> Result<(), PhysicsError> {
         if !value.is_finite() {
             Err(PhysicsError::NonFinite)
         } else {
-            self.f32_bits(value)
+            self.f32_bits(if value == 0.0 { 0.0 } else { value })
         }
     }
-    /// Appends finite f64 bits.
+    /// Appends canonical finite f64 bits (`-0.0` normalized to `+0.0`).
     pub fn finite_f64(&mut self, value: f64) -> Result<(), PhysicsError> {
         if !value.is_finite() {
             Err(PhysicsError::NonFinite)
         } else {
-            self.f64_bits(value)
+            self.f64_bits(if value == 0.0 { 0.0 } else { value })
         }
     }
 }

@@ -75,7 +75,7 @@ fn encode_body_state(w: &mut BinaryWriter<'_>, s: &BodyState3d) -> Result<(), Ph
     qw(w, s.delta_rot)
 }
 fn decode_body_state(r: &mut BinaryReader<'_>) -> Result<BodyState3d, PhysicsError> {
-    Ok(BodyState3d {
+    let state = BodyState3d {
         lin_vel: v3r(r)?,
         flags: r.u32()?,
         ang_vel: v3r(r)?,
@@ -83,7 +83,17 @@ fn decode_body_state(r: &mut BinaryReader<'_>) -> Result<BodyState3d, PhysicsErr
         delta_pos: v3r(r)?,
         pad1: r.u32()?,
         delta_rot: qr(r)?,
-    })
+    };
+    // Transient per-step scratch fields are not hashed in ExactInternal and must
+    // be canonical at inter-step boundaries.
+    check(
+        state.flags == 0
+            && state.pad0 == 0
+            && state.pad1 == 0
+            && state.delta_pos == Vec3::ZERO
+            && state.delta_rot == Quat::IDENTITY,
+    )?;
+    Ok(state)
 }
 fn encode_set<P: WorldPos3>(
     w: &mut BinaryWriter<'_>,

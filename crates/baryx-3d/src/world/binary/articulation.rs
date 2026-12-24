@@ -156,6 +156,33 @@ fn read_tree(r: &mut BinaryReader<'_>, remaining: &mut usize) -> Res<Articulatio
         let mut validated = joint;
         let mut initial = coords;
         validated.validate(&mut initial)?;
+        check(validated == joint && initial == coords)?;
+        if i > 0 || n == 6 {
+            inertia.inverse(6)?;
+        }
+        let expected_x = if i == 0 {
+            SpatialMat6::default()
+        } else {
+            let mut local = rest;
+            match joint {
+                Joint::Fixed => (),
+                Joint::Revolute { axis, .. } => {
+                    local.q = rotation(local.q * Quat::from_axis_angle(axis, coords.position))?;
+                }
+                Joint::Prismatic { axis, .. } => {
+                    let p = local.transform_point(axis * coords.position);
+                    if !p.is_finite() {
+                        return Err(PhysicsError::NonFinite);
+                    }
+                    local.p = p.flush_subnormal();
+                }
+                Joint::Spherical { .. } => {
+                    local.q = rotation(local.q * coords.orientation)?;
+                }
+            }
+            SpatialMat6::x(local)
+        };
+        check(x.0 == expected_x.0)?;
         links.push(art::Link {
             parent,
             n,

@@ -126,12 +126,13 @@ fn pool_read(r: &mut BinaryReader<'_>, limit: usize) -> Result<IdPool, PhysicsEr
         generations.push(r.u32()?);
     }
     // A retired slot consumed all 2^32 generations including its final free.
-    if epoch
-        != generations
-            .iter()
-            .map(|&g| if g == 0 { 1u64 << 32 } else { u64::from(g) })
-            .sum::<u64>()
-    {
+    let expected = generations
+        .iter()
+        .try_fold(0u64, |acc, &g| {
+            acc.checked_add(if g == 0 { 1u64 << 32 } else { u64::from(g) })
+        })
+        .ok_or(PhysicsError::InvalidHandle)?;
+    if epoch != expected {
         return Err(PhysicsError::InvalidHandle);
     }
     IdPool::from_binary(epoch, &generations)

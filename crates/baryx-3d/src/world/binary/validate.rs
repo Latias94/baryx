@@ -61,6 +61,22 @@ fn bodies<P: WorldPos3>(world: &World3dCore<P>) -> Res {
                 && b.iters <= 64
                 && b.sleep >= 0.,
         )?;
+        if slot.body_type() != BodyType::Dynamic {
+            check(b.inv_mass == 0. && b.inertia == SymMat3::ZERO)?;
+        } else if b.inv_mass > 0. {
+            check(b.inertia.xx > 0. && b.inertia.yy > 0. && b.inertia.zz > 0.)?;
+            let inv_i = b.world_inv_i(0, Quat::IDENTITY);
+            check(
+                inv_i.xx > 0.
+                    && inv_i.yy > 0.
+                    && inv_i.zz > 0.
+                    && [inv_i.xx, inv_i.yy, inv_i.zz, inv_i.xy, inv_i.xz, inv_i.yz]
+                        .iter()
+                        .all(|v| v.is_finite()),
+            )?;
+        } else {
+            check(b.inertia == SymMat3::ZERO)?;
+        }
         rotation(b.rotation)?;
         if let Some((_, q)) = b.target {
             rotation(q)?;
@@ -135,31 +151,73 @@ fn bodies<P: WorldPos3>(world: &World3dCore<P>) -> Res {
 fn constraints<P: WorldPos3>(s: &State<P>) -> Res {
     let mut ids = BTreeSet::new();
     let mut pairs = BTreeSet::new();
-    for (links, contacts) in ::core::iter::once((&s.links, &s.contacts)).chain(
+    let stream_iter = ::core::iter::once((None::<u32>, &s.links, &s.contacts)).chain(
         s.sets
             .sleeping_directory()
             .iter()
-            .flatten()
-            .map(|x| (&x.joints, &x.contacts)),
-    ) {
+            .enumerate()
+            .filter_map(|(d, opt)| {
+                opt.as_ref()
+                    .map(|x| (Some(FIRST_SLEEPING_SET + d as u32), &x.joints, &x.contacts))
+            }),
+    );
+    for (slab_set, links, contacts) in stream_iter {
+        let check_partition = |body_a: BodyId, body_b: BodyId| -> Res {
+            let sa = s.slot(body_a)?;
+            let sb = s.slot(body_b)?;
+            if let Some(set) = slab_set {
+                let in_set = sa.set_index == set || sb.set_index == set;
+                let outside_dyn = (sa.body_type() == BodyType::Dynamic
+                    && sa.set_index != SET_DISABLED
+                    && sa.set_index != set)
+                    || (sb.body_type() == BodyType::Dynamic
+                        && sb.set_index != SET_DISABLED
+                        && sb.set_index != set);
+                check(in_set && !outside_dyn)
+            } else {
+                check(sa.set_index < FIRST_SLEEPING_SET && sb.set_index < FIRST_SLEEPING_SET)
+            }
+        };
         for j in links {
             check(ids.insert(j.id) && s.ids.joint.is_valid(j.id.index, j.id.generation))?;
             let mut d = j.desc;
             d.validate()?;
-            s.slot(d.body_a)?;
-            s.slot(d.body_b)?;
+            check_partition(d.body_a, d.body_b)?;
         }
+        let mut prev_key = None;
         for p in contacts.live_pairs() {
-            check(p.shapes[0] != p.shapes[1] && pairs.insert(p.key) && p.bodies[0] != p.bodies[1])?;
-            for (id, b) in p.shapes.into_iter().zip(p.bodies) {
-                check(s.shape(id)?.owner == b)?;
-            }
-            if let Some(i) = p.sensor {
-                check(s.shape(p.shapes[i])?.data().is_sensor)?;
-            }
+            check(
+                p.shapes[0] != p.shapes[1]
+                    && p.shapes[0].index < p.shapes[1].index
+                    && prev_key.is_none_or(|k| k < p.key)
+                    && pairs.insert(p.key)
+                    && p.bodies[0] != p.bodies[1],
+            )?;
+            prev_key = Some(p.key);
+            check_partition(p.bodies[0], p.bodies[1])?;
+            let sh0 = s.shape(p.shapes[0])?;
+            let sh1 = s.shape(p.shapes[1])?;
+            check(sh0.owner == p.bodies[0] && sh1.owner == p.bodies[1])?;
+            let expected_sensor = match (sh0.data().is_sensor, sh1.data().is_sensor) {
+                (true, _) => Some(0),
+                (false, true) => Some(1),
+                (false, false) => None,
+            };
+            check(p.sensor == expected_sensor)?;
         }
     }
     check(ids.len() == s.ids.joint.live_count())?;
+    #[cfg(feature = "articulation")]
+    for list in [&s.passage.links, &s.passage.requested_links] {
+        for &(platform, _) in list {
+            check(
+                s.passage
+                    .surfaces
+                    .binary_search_by_key(&platform, |y| y.0)
+                    .is_ok(),
+            )?;
+        }
+    }
     // Pending exits may refer to a retired generation, even after its slot has been reused.
     let history = |pool: &IdPool, i, g: u32| {
         g & 1 == 1
@@ -211,7 +269,8 @@ fn chunks<P: WorldPos3>(s: &State<P>) -> Res {
                 && mounted.insert(c.body)
                 && slot.flags() & MOUNTED != 0
                 && slot.set_index == SET_STATIC
-                && slot.shape_count as usize == c.leaves.len(),
+                && slot.shape_count as usize == c.leaves.len()
+                && c.blas.origin == s.sim(slot).position.to_dvec3(),
         )?;
         check(
             c.blas.tree.leaves().len() == c.leaves.len()
@@ -261,13 +320,30 @@ pub(super) fn restore<P: WorldPos3>(
     w.dirty = true;
     w.refresh_all()?;
     if let Some((b, s, p, pages)) = budget {
+        // Bound worst-case rollback & narrow-block preallocation against limits.max_total_bytes
+        // so a small frame cannot request multi-GB pools.
+        let max_pairs =
+            (limits.max_total_bytes / 4096).min(limits.max_shapes.max(64).saturating_mul(64));
+        let max_pages = 1024usize;
+        let est_bytes = b
+            .saturating_mul(1024)
+            .saturating_add(s.saturating_mul(512))
+            .saturating_add(p.saturating_mul(4096))
+            .saturating_add(
+                pages.saturating_mul(
+                    b.max(1)
+                        .saturating_mul(128)
+                        .saturating_add(s.max(1).saturating_mul(128)),
+                ),
+            );
         check(
             b <= limits.max_bodies
                 && s <= limits.max_shapes
                 && b <= w.s.slots.len()
                 && s <= w.s.shapes.len()
-                && p <= limits.max_total_bytes / 32
-                && pages <= 8192,
+                && p <= max_pairs
+                && pages <= max_pages
+                && est_bytes <= limits.max_total_bytes,
         )?;
         w.reserve_rollback_capacity(b, s, p, pages)?;
     }

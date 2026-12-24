@@ -87,6 +87,38 @@ impl ScaledShape2d {
             }
             _ => return Err(InvalidParameter),
         };
+        Self::finish_baked(shape, scale)
+    }
+    /// Constructs a scaled shape directly from already-baked local geometry and
+    /// signed scale without unscaling and re-cooking.
+    pub fn from_baked(shape: Shape2d, scale: Vec2) -> Result<Self, PhysicsError> {
+        let s = scale.abs();
+        if !s.is_finite() {
+            return Err(NonFinite);
+        }
+        if s.x < 1e-4 || s.y < 1e-4 {
+            return Err(InvalidParameter);
+        }
+        shape.validate()?;
+        match &shape {
+            Shape2d::Circle(_) | Shape2d::Capsule(_) if s.x == s.y => {}
+            Shape2d::Box(_) => {}
+            Shape2d::Polygon(p) if p.radius == 0. || s.x == s.y => {}
+            Shape2d::Segment(c) => {
+                if (c.b - c.a).length() < MIN_SHAPE_THICKNESS_2D {
+                    return Err(DegenerateShape);
+                }
+            }
+            Shape2d::ChainSegment(c) => {
+                if (c.b - c.a).length() < MIN_SHAPE_THICKNESS_2D {
+                    return Err(DegenerateShape);
+                }
+            }
+            _ => return Err(InvalidParameter),
+        }
+        Self::finish_baked(shape, scale)
+    }
+    fn finish_baked(shape: Shape2d, scale: Vec2) -> Result<Self, PhysicsError> {
         let b = shape.compute_aabb(Transform2::default());
         if !b.min.is_finite() || !b.max.is_finite() || !(b.max - b.min).length_squared().is_finite()
         {

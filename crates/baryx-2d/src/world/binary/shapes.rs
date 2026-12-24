@@ -105,74 +105,12 @@ fn shape_read(
         6 if allow_scaled => {
             let scale = read_vec2(r)?;
             let baked = shape_read(r, vertices_left, false)?;
-
-            let source = unscale(&baked, scale)?;
-            let scaled = ScaledShape2d::try_new(source, scale)?;
-            if scaled.shape() != &baked {
-                return Err(PhysicsError::InvalidParameter);
-            }
-            Shape2d::Scaled(Arc::new(scaled))
+            Shape2d::Scaled(Arc::new(ScaledShape2d::from_baked(baked, scale)?))
         }
         _ => return Err(PhysicsError::BinaryMalformed),
     };
     s.validate()?;
     Ok(s)
-}
-fn unscale(s: &Shape2d, scale: Vec2) -> Result<Shape2d, PhysicsError> {
-    if scale.x == 0.0 || scale.y == 0.0 || !scale.is_finite() {
-        return Err(PhysicsError::InvalidParameter);
-    }
-    // Only the baked primitive is public. Undo the winding change before
-    // passing it back through the checked constructor, then verify the bake.
-    let mirror = (scale.x < 0.) ^ (scale.y < 0.);
-    let inv = |p: Vec2| Vec2::new(p.x / scale.x, p.y / scale.y);
-    let absx = scale.x.abs();
-    let absy = scale.y.abs();
-    // At minimum thickness division can round down by one ulp. The final
-    // equality check still requires the reconstructed size to bake exactly.
-    let size =
-        |v: f32, factor: f32| max_f32(v / factor, baryx_geom2d::MIN_SHAPE_THICKNESS_2D * 0.5);
-    Ok(match s {
-        Shape2d::Circle(v) => Shape2d::Circle(Circle2d {
-            center: inv(v.center),
-            radius: size(v.radius, absx),
-        }),
-        Shape2d::Box(v) => Shape2d::Box(Box2d {
-            half_extents: Vec2::new(size(v.half_extents.x, absx), size(v.half_extents.y, absy)),
-        }),
-        Shape2d::Capsule(v) => Shape2d::Capsule(Capsule2d {
-            a: inv(v.a),
-            b: inv(v.b),
-            radius: size(v.radius, absx),
-        }),
-        Shape2d::Segment(v) => Shape2d::Segment(Segment2d {
-            a: inv(if mirror { v.b } else { v.a }),
-            b: inv(if mirror { v.a } else { v.b }),
-        }),
-        Shape2d::ChainSegment(v) => Shape2d::ChainSegment(ChainSegment2d {
-            ghost1: inv(if mirror { v.ghost2 } else { v.ghost1 }),
-            a: inv(if mirror { v.b } else { v.a }),
-            b: inv(if mirror { v.a } else { v.b }),
-            ghost2: inv(if mirror { v.ghost1 } else { v.ghost2 }),
-        }),
-        Shape2d::Polygon(v) => {
-            let mut p = *v;
-            for x in &mut p.vertices[..p.count as usize] {
-                *x = inv(*x);
-            }
-            let n = p.count as usize;
-            if mirror {
-                p.vertices[1..n].reverse();
-            }
-            for i in 0..n {
-                let e = p.vertices[(i + 1) % n] - p.vertices[i];
-                p.normals[i] = Vec2::new(e.y, -e.x).normalize_or_zero();
-            }
-            p.radius /= absx;
-            Shape2d::Polygon(p)
-        }
-        Shape2d::Scaled(_) => return Err(PhysicsError::BinaryMalformed),
-    })
 }
 fn record_write(w: &mut BinaryWriter<'_>, s: &ShapeRecord2d) -> Result<(), PhysicsError> {
     w.u8(s.alive as u8)?;
