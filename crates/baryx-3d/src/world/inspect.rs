@@ -280,6 +280,11 @@ fn wire(shape: &Shape3d, tf: Transform3, color: u32, sink: &mut dyn DebugDraw3d)
                 line(c, a);
             }
         }
+        Shape3d::Voxels(v) => v.visit_triangles(|_, [a, b, c]| {
+            line(a, b);
+            line(b, c);
+            line(c, a);
+        }),
         Shape3d::HeightField(h) => {
             for z in 0..h.rows() - 1 {
                 for x in 0..h.cols() - 1 {

@@ -101,3 +101,180 @@ fn mini_joint_grid() {
         assert!(e.length() < 0.01, "{e:?}");
     }
 }
+
+fn one_step_world(mode: SimdMode) -> World3d {
+    World3d::try_with_config(
+        Vec3::ZERO,
+        SolverConfig {
+            substeps: 1,
+            simd_mode: mode,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+}
+
+#[test]
+fn rank_one_spherical_and_invalid_lane_are_isolated() {
+    let run = |mode| {
+        let mut w = one_step_world(mode);
+        let ground = w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+        // Locked translation and only Z free give K = [[9,-3,0],[-3,1,0],[0,0,0]].
+        let arm = Vec3::new(1., 3., 0.);
+        let mut ids = Vec::new();
+        for i in 0..9 {
+            let p = Vec3::X * (i as f32 * 3.);
+            let mut body = BodyDesc3d::dynamic_at(p);
+            body.locked_axes = LockedAxes3d(7 | 8 | 16);
+            body.angular_velocity = Vec3::Z;
+            let (b, _) = add(&mut w, body, unit());
+            w.set_body_mass_properties(b, 1., Vec3::ZERO, SymMat3::from_diagonal(Vec3::splat(1.)))
+                .unwrap();
+            w.create_joint(JointDesc3d::spherical(
+                ground,
+                b,
+                JointFrame3d {
+                    local_anchor_a: p + arm,
+                    local_anchor_b: arm,
+                    ..Default::default()
+                },
+            ))
+            .unwrap();
+            ids.push(b);
+        }
+        let mut moving = BodyDesc3d::dynamic_at(-Vec3::X * 3.);
+        moving.linear_velocity = Vec3::Y;
+        let (a, _) = add(&mut w, moving, unit());
+        moving.position = -Vec3::X * 6.;
+        let (b, _) = add(&mut w, moving, unit());
+        w.create_joint(JointDesc3d::spherical(
+            ground,
+            a,
+            JointFrame3d {
+                local_anchor_b: Vec3::X * 1e38,
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+        w.create_joint(JointDesc3d::spherical(
+            a,
+            b,
+            JointFrame3d {
+                local_anchor_a: -Vec3::X * 3.,
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+        tick(&mut w, 1);
+        assert_eq!(w.events().quarantined.len(), 1);
+        assert_eq!(w.events().quarantined[0].body_id, a);
+        assert_eq!(w.body_velocity(b).unwrap().0, Vec3::Y);
+        for id in ids {
+            assert!(w.body_velocity(id).unwrap().1.length() < 1e-4);
+        }
+        digest(&w)
+    };
+    let expected = run(SimdMode::Scalar4);
+    for mode in [SimdMode::Wide4, SimdMode::Auto] {
+        assert_eq!(run(mode), expected);
+    }
+}
+
+#[test]
+fn off_center_motor_brakes_after_applying_linear_impulse() {
+    let mut w = one_step_world(SimdMode::Auto);
+    let a = w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+    let mut d = BodyDesc3d::dynamic_at(Vec3::ZERO);
+    d.locked_axes = LockedAxes3d(7 | 8 | 16);
+    d.angular_velocity = Vec3::Z * 3.;
+    let (b, _) = add(&mut w, d, unit());
+    w.create_joint(JointDesc3d::new(
+        a,
+        b,
+        JointFrame3d {
+            local_anchor_b: Vec3::X,
+            ..Default::default()
+        },
+        JointKind3d::Motor(Vec3::ZERO, Vec3::ZERO, 1e5, 1e5),
+    ))
+    .unwrap();
+    for _ in 0..6 {
+        tick(&mut w, 1);
+        assert!(w.body_velocity(b).unwrap().1.length() < 1e-5);
+    }
+}
+
+#[test]
+fn coincident_distance_predicts_upper_stop_along_motion() {
+    let mut w = one_step_world(SimdMode::Auto);
+    let a = w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+    let mut d = BodyDesc3d::dynamic_at(Vec3::ZERO);
+    d.linear_velocity = Vec3::new(0., 30., 40.);
+    let (b, _) = add(&mut w, d, unit());
+    w.create_joint(JointDesc3d::distance(a, b, Default::default(), 0., 0.25))
+        .unwrap();
+    tick(&mut w, 1);
+    assert!((pos(&w, b) - Vec3::new(0., 0.15, 0.2)).length() < 1e-5);
+}
+
+#[test]
+fn full_turn_limits_do_not_brake_at_branch_cut() {
+    use std::f32::consts::PI;
+    let mut axes = [JointAxis3d::Free; 6];
+    axes[3] = JointAxis3d::Limited(-PI, PI);
+    for kind in [
+        JointKind3d::Revolute(Some((-PI, PI)), None),
+        JointKind3d::Generic6Dof(axes),
+    ] {
+        let mut w = one_step_world(SimdMode::Auto);
+        let a = w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+        let mut d = BodyDesc3d::dynamic_at(Vec3::ZERO);
+        d.rotation = Quat::from_axis_angle(Vec3::X, PI - 0.001);
+        d.angular_velocity = Vec3::X * 3.;
+        let (b, _) = add(&mut w, d, unit());
+        w.create_joint(JointDesc3d::new(a, b, Default::default(), kind))
+            .unwrap();
+        tick(&mut w, 1);
+        assert_eq!(w.body_velocity(b).unwrap().1, d.angular_velocity);
+    }
+}
+
+#[test]
+fn cold_substeps_match_fresh_joint_sweeps() {
+    for kind in [JointKind3d::Fixed, JointKind3d::Spherical] {
+        let run = |steps| {
+            let mut w = World3d::try_with_config(
+                Vec3::ZERO,
+                SolverConfig {
+                    substeps: steps,
+                    enable_warm_starting: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let mut parent = w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+            for i in 1..=3 {
+                let mut d = BodyDesc3d::dynamic_at(Vec3::X * (i as f32 * 2.));
+                d.linear_velocity = Vec3::X * (i as f32);
+                let (id, _) = add(&mut w, d, unit());
+                w.create_joint(JointDesc3d::new(
+                    parent,
+                    id,
+                    JointFrame3d {
+                        local_anchor_a: Vec3::X * 2.,
+                        ..Default::default()
+                    },
+                    kind,
+                ))
+                .unwrap();
+                parent = id;
+            }
+            for _ in 0..4 / steps {
+                w.step(DT * steps as f32 / 4.).unwrap();
+            }
+            w.body_velocity(parent).unwrap().0
+        };
+        let (a, b) = (run(1), run(4));
+        assert!((a - b).length() < 1e-4, "{kind:?} {a:?} {b:?}");
+    }
+}

@@ -1234,3 +1234,415 @@ fn mounted_chunk_uses_body_precision_across_rebase() {
     #[cfg(feature = "f64-world")]
     check::<DVec3>(3.);
 }
+
+#[test]
+fn locked_axes_restrict_world_inertia_before_inversion() {
+    for locks in [16, 16 | 32] {
+        let mut w = world(Vec3::ZERO);
+        let mut d = BodyDesc3d::default();
+        d.locked_axes = LockedAxes3d(locks);
+        let (id, _) = add(&mut w, d, unit());
+        let inertia = SymMat3 {
+            xx: 2.,
+            yy: 2.,
+            zz: 2.,
+            xy: 1.,
+            xz: 0.,
+            yz: 0.,
+        };
+        w.set_body_mass_properties(id, 1., Vec3::ZERO, inertia)
+            .unwrap();
+        w.apply_angular_impulse(id, Vec3::X + Vec3::Y).unwrap();
+        assert_eq!(w.body_velocity(id).unwrap().1, Vec3::X * 0.5);
+    }
+}
+
+#[test]
+fn fixture_mass_changes_preserve_origin_velocity_once() {
+    let mut w = world(Vec3::ZERO);
+    let mut d = BodyDesc3d::dynamic_at(Vec3::X);
+    d.angular_velocity = Vec3::Z * 2.;
+    d.rotation = Quat::from_axis_angle(Vec3::Z, 0.42);
+    d.linear_velocity = Vec3::Y;
+    let (id, _) = add(&mut w, d, unit());
+    let check = |w: &World3d| {
+        assert!((w.velocity_at_point(id, d.position).unwrap() - Vec3::Y).length() < 1e-5)
+    };
+    let mut shape = unit();
+    shape.local_transform.p = Vec3::X * 2.;
+    let other = w.attach_shape(id, shape).unwrap();
+    check(&w);
+    w.set_shape_density(other, 2.).unwrap();
+    check(&w);
+    w.set_shape_local_transform(
+        other,
+        Transform3 {
+            p: Vec3::Y,
+            ..Transform3::IDENTITY
+        },
+    )
+    .unwrap();
+    check(&w);
+    w.detach_shape(other).unwrap();
+    check(&w);
+    w.set_body_mass_properties(id, 2., Vec3::X, SymMat3::from_diagonal(Vec3::splat(2.)))
+        .unwrap();
+    check(&w);
+    d.locked_axes = LockedAxes3d(3);
+    let (locked, _) = add(&mut w, d, unit());
+    w.set_body_mass_properties(locked, 1., Vec3::X, SymMat3::from_diagonal(Vec3::splat(1.)))
+        .unwrap();
+    assert_eq!(w.body_velocity(locked).unwrap().0, Vec3::ZERO);
+}
+
+#[test]
+fn fast_asymmetric_midpoint_preserves_kinetic_energy() {
+    let mut w = World3d::try_with_config(
+        Vec3::ZERO,
+        SolverConfig {
+            substeps: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut d = BodyDesc3d::default();
+    d.angular_velocity = Vec3::new(32., 48., 40.);
+    let (id, _) = add(&mut w, d, unit());
+    let inertia = SymMat3::from_diagonal(Vec3::new(1., 4., 5.));
+    w.set_body_mass_properties(id, 1., Vec3::ZERO, inertia)
+        .unwrap();
+    let energy = |v: Vec3| v.dot(inertia.mul_vec3(v));
+    for _ in 0..20 {
+        tick(&mut w, 1);
+        let local = w
+            .body_transform(id)
+            .unwrap()
+            .q
+            .inv_rotate(w.body_velocity(id).unwrap().1);
+        let drift = energy(local) / energy(d.angular_velocity) - 1.;
+        assert!(drift.abs() < 5e-5, "{drift}");
+    }
+}
+
+#[test]
+fn sensor_overlap_does_not_join_or_wake_sleep_islands() {
+    for manual in [true, false] {
+        let mut w = World3d::try_with_config(
+            Vec3::ZERO,
+            SolverConfig {
+                sleep_time_threshold: 2. * DT,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (a, _) = add(&mut w, BodyDesc3d::default(), unit());
+        let mut d = BodyDesc3d::dynamic_at(Vec3::X * 2.);
+        d.enable_sleep = false;
+        let (b, _) = add(&mut w, d, unit());
+        let mut sensor = cube(Vec3::splat(3.));
+        sensor.is_sensor = true;
+        w.attach_shape(b, sensor).unwrap();
+        tick(&mut w, 1);
+        assert_eq!(w.events().sensors.len(), 1);
+        if manual {
+            w.set_body_sleeping(a, true).unwrap();
+        }
+        tick(&mut w, 3);
+        assert_eq!(w.is_body_awake(a), Some(false));
+        assert_eq!(w.is_body_awake(b), Some(true));
+        assert!(w.events().sensors.is_empty());
+    }
+}
+
+#[test]
+fn gravity_changes_reset_timers_and_slow_free_fall_never_sleeps() {
+    let mut w = World3d::try_with_config(
+        Vec3::ZERO,
+        SolverConfig {
+            sleep_time_threshold: 3. * DT,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let (a, _) = add(&mut w, BodyDesc3d::default(), unit());
+    let mut d = BodyDesc3d::dynamic_at(Vec3::X * 3.);
+    d.gravity_scale = 0.;
+    let (b, _) = add(&mut w, d, unit());
+    tick(&mut w, 2);
+    w.set_gravity(-Vec3::Y * 0.01).unwrap();
+    tick(&mut w, 1);
+    assert_eq!(w.is_body_awake(b), Some(true));
+    tick(&mut w, 4);
+    assert_eq!(w.is_body_awake(a), Some(true));
+    assert_eq!(w.is_body_awake(b), Some(false));
+    w.set_gravity(-Vec3::Y).unwrap();
+    assert_eq!(w.is_body_awake(b), Some(true));
+}
+
+#[test]
+fn slack_joint_and_speculative_floor_do_not_support_free_fall() {
+    let mut w = World3d::try_with_config(
+        -Vec3::Y * 0.01,
+        SolverConfig {
+            sleep_time_threshold: DT,
+            speculative_distance: 0.02,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let ground = floor(&mut w);
+    let (id, _) = add(&mut w, BodyDesc3d::dynamic_at(Vec3::Y * 0.51), unit());
+    let mut joint = JointDesc3d::distance(ground, id, Default::default(), 0., 2.);
+    joint.collide_connected = true;
+    w.create_joint(joint).unwrap();
+    tick(&mut w, 3);
+    assert_eq!(w.is_body_awake(id), Some(true));
+    assert!(w.body_velocity(id).unwrap().0.y < 0.);
+}
+
+#[test]
+fn ccd_oncoming_dynamic_pair_shares_toi_and_momentum() {
+    for both in [false, true] {
+        let mut w = logged();
+        let mut target = bullet(Vec3::X * 2., -Vec3::X * 240.);
+        target.is_bullet = both;
+        target.extra_substeps = 3;
+        let (b, _) = add(&mut w, target, ball());
+        let (a, _) = add(&mut w, bullet(-Vec3::X * 2., Vec3::X * 240.), ball());
+        tick(&mut w, 1);
+        for (id, x) in [(a, -0.5), (b, 0.5)] {
+            assert!((pos(&w, id).x - x).abs() < 1e-4, "{:?}", pos(&w, id));
+            assert!(w.body_velocity(id).unwrap().0.length() < 1e-3);
+        }
+    }
+}
+
+#[test]
+fn ccd_wakes_and_transfers_impulse_to_sleeping_target() {
+    let mut w = logged();
+    let (target, _) = add(&mut w, BodyDesc3d::default(), ball());
+    tick(&mut w, 90);
+    assert_eq!(w.is_body_awake(target), Some(false));
+    let (a, _) = add(&mut w, bullet(-Vec3::X * 2., Vec3::X * 240.), ball());
+    tick(&mut w, 1);
+    assert_eq!(w.is_body_awake(target), Some(true));
+    for id in [a, target] {
+        assert!((w.body_velocity(id).unwrap().0.x - 120.).abs() < 1e-3);
+    }
+}
+
+fn thin_wall(w: &mut World3d, x: f32) {
+    add(
+        w,
+        BodyDesc3d::static_at(Vec3::X * x),
+        cube(Vec3::new(0.005, 3., 3.)),
+    );
+}
+
+#[test]
+fn ccd_reversed_end_velocity_still_clamps_the_earlier_hit() {
+    let mut w = world(-Vec3::X * 18000.);
+    thin_wall(&mut w, 0.);
+    let (a, _) = add(&mut w, bullet(-Vec3::X * 1.1, Vec3::X * 240.), ball());
+    tick(&mut w, 1);
+    assert!((pos(&w, a).x + 0.505).abs() < 1e-4, "{:?}", pos(&w, a));
+    assert!(w.body_velocity(a).unwrap().0.x < -59.);
+}
+
+#[test]
+fn ccd_flush_and_high_spin_spheres_stop_at_thin_wall() {
+    for (start, speed, spin) in [(0.505, 240., 0.), (0.512, 2.4, 360.)] {
+        let mut w = logged();
+        w.set_config(SolverConfig {
+            speculative_distance: 0.,
+            ..*w.config()
+        })
+        .unwrap();
+        thin_wall(&mut w, 0.);
+        let mut d = bullet(-Vec3::X * start, Vec3::X * speed);
+        d.angular_velocity = Vec3::X * spin;
+        let (a, _) = add(&mut w, d, ball());
+        tick(&mut w, 1);
+        assert!(
+            (pos(&w, a).x + 0.505).abs() < 1e-4,
+            "{spin} {:?}",
+            pos(&w, a)
+        );
+    }
+}
+
+#[test]
+fn ccd_thin_plate_spin_and_large_slop_cannot_hide_impacts() {
+    for spin in [true, false] {
+        let mut w = logged();
+        w.set_config(SolverConfig {
+            speculative_distance: 0.,
+            linear_slop: if spin { 0.005 } else { 0.5 },
+            ..*w.config()
+        })
+        .unwrap();
+        thin_wall(&mut w, 0.);
+        let mut d = bullet(-Vec3::X * 0.0095, Vec3::ZERO);
+        if spin {
+            d.angular_velocity = Vec3::Z * 0.2;
+        } else {
+            d.linear_velocity = Vec3::X * 3.;
+        }
+        let (a, _) = add(&mut w, d, cube(Vec3::new(0.0025, 1., 0.5)));
+        tick(&mut w, 1);
+        let t = w.body_transform(a).unwrap();
+        let edge = t.p + t.q.rotate(Vec3::new(0.0025, -1., 0.));
+        assert!((edge.x + 0.005).abs() < 1e-4, "{spin} {edge:?}");
+    }
+}
+
+#[test]
+fn ccd_flat_impact_has_no_tipping_impulse() {
+    for shape in [
+        unit(),
+        ShapeDesc3d::new(Shape3d::Cylinder(Cylinder3d::try_new(0.5, 0.4).unwrap())),
+    ] {
+        let mut w = logged();
+        floor(&mut w);
+        let (a, _) = add(&mut w, bullet(Vec3::Y * 2., -Vec3::Y * 240.), shape);
+        tick(&mut w, 1);
+        let (v, spin) = w.body_velocity(a).unwrap();
+        assert!(
+            (pos(&w, a).y - 0.5).abs() < 1e-4 && spin.length() < 1e-3 && v.length() < 1e-3,
+            "{v:?} {spin:?}"
+        );
+    }
+}
+
+#[test]
+fn ccd_kinematic_carry_stops_at_opposing_wall() {
+    let mut w = logged();
+    thin_wall(&mut w, 1.5);
+    let (plate, _) = add(
+        &mut w,
+        BodyDesc3d::kinematic_at(-Vec3::X * 2.),
+        cube(Vec3::new(0.1, 2., 2.)),
+    );
+    let (a, _) = add(&mut w, bullet(Vec3::ZERO, Vec3::ZERO), ball());
+    w.set_kinematic_target(plate, Vec3::X * 3., Quat::IDENTITY)
+        .unwrap();
+    tick(&mut w, 1);
+    assert!((pos(&w, a).x - 0.995).abs() < 1e-4, "{:?}", pos(&w, a));
+    assert!(w.body_velocity(a).unwrap().0.x < 1e-3);
+}
+
+#[test]
+fn ccd_iteration_cap_cannot_advance_through_the_last_safe_pose() {
+    let mut w = logged();
+    w.set_config(SolverConfig {
+        speculative_distance: 0.,
+        ..*w.config()
+    })
+    .unwrap();
+    thin_wall(&mut w, 0.);
+    let wall = cube(Vec3::new(0.005, 3., 3.));
+    let start = Transform3 {
+        p: -Vec3::X * 0.512,
+        q: Quat::IDENTITY,
+    };
+    for (shape, status) in [
+        (unit(), ShapeCastStatus::IterationCap),
+        (ball(), ShapeCastStatus::Hit),
+    ] {
+        let mut cast = None;
+        geom::visit_pivot_hits_3d(
+            &shape.shape,
+            start,
+            Vec3::X * 0.01,
+            Vec3::X * 1.5,
+            Vec3::ZERO,
+            &wall.shape,
+            Transform3::IDENTITY,
+            Vec3::ZERO,
+            Vec3::ZERO,
+            1.,
+            SimdMode::Scalar4,
+            |hit| cast = Some(hit),
+        );
+        let hit = cast.unwrap();
+        assert_eq!(hit.status, status);
+        if status == ShapeCastStatus::Hit {
+            continue;
+        }
+        let mut d = bullet(start.p, Vec3::X * 2.4);
+        d.angular_velocity = Vec3::X * 360.;
+        let (id, _) = add(&mut w, d, shape);
+        tick(&mut w, 1);
+        assert!(w.events().contacts.is_empty());
+        assert_eq!(w.body_velocity(id).unwrap().0.x, 2.4);
+        assert!(
+            (pos(&w, id).x - (start.p.x + 0.01 * hit.fraction)).abs() < 1e-5,
+            "{:?}",
+            pos(&w, id)
+        );
+    }
+}
+
+#[test]
+fn ccd_earliest_bullet_controls_shared_target_pose() {
+    for reverse in [false, true] {
+        let mut w = logged();
+        let mut d = BodyDesc3d::dynamic_at(Vec3::ZERO);
+        d.linear_velocity = Vec3::X * 60.;
+        d.angular_velocity = Vec3::Y * 3.;
+        let (target, _) = add(&mut w, d, ball());
+        let mut shots = [
+            bullet(-Vec3::X * 2., Vec3::X * 240.),
+            bullet(Vec3::X * 4., -Vec3::X * 240.),
+        ];
+        if reverse {
+            shots.reverse();
+        }
+        for shot in shots {
+            add(&mut w, shot, ball());
+        }
+        tick(&mut w, 1);
+        let pose = w.body_transform(target).unwrap();
+        assert!((pose.p.x - 1. / 3.).abs() < 1e-4, "{pose:?}");
+        assert!((pose.q.twist_angle(Vec3::Y) - DT).abs() < 1e-4);
+    }
+}
+
+#[test]
+fn ccd_off_center_dynamic_hit_uses_target_inertia() {
+    let mut w = logged();
+    let (target, _) = add(&mut w, BodyDesc3d::default(), unit());
+    let (a, _) = add(
+        &mut w,
+        bullet(Vec3::new(-2., 0.25, 0.), Vec3::X * 240.),
+        ball(),
+    );
+    tick(&mut w, 1);
+    let (v, spin) = w.body_velocity(target).unwrap();
+    let shot = w.body_velocity(a).unwrap().0;
+    assert!(v.x > 0. && spin.z < 0.);
+    assert!(
+        (shot.x - (v.x - 0.25 * spin.z)).abs() < 1e-3,
+        "{shot:?} {v:?} {spin:?}"
+    );
+    assert!((spin.z + 1.5 * v.x).abs() < 1e-3);
+}
+
+#[test]
+fn ccd_wakes_target_outside_the_initial_velocity_sweep() {
+    let mut w = logged();
+    let (target, _) = add(&mut w, BodyDesc3d::default(), ball());
+    tick(&mut w, 90);
+    assert_eq!(w.is_body_awake(target), Some(false));
+    let (a, _) = add(&mut w, bullet(-Vec3::X * 2., Vec3::ZERO), ball());
+    // The pre-solver wake sweep sees zero velocity. Only the integrated
+    // trajectory reaches the sleeping island.
+    w.apply_force(a, Vec3::X * 6000.).unwrap();
+    tick(&mut w, 1);
+    assert_eq!(w.is_body_awake(target), Some(true));
+    assert!((pos(&w, a).x + 1.).abs() < 1e-4);
+    let speed = w.body_velocity(target).unwrap().0.x;
+    assert!(speed > 0. && (w.body_velocity(a).unwrap().0.x - speed).abs() < 1e-3);
+    tick(&mut w, 1);
+    assert!(pos(&w, target).x > 0.);
+}

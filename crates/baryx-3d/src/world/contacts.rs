@@ -466,7 +466,10 @@ impl NarrowBlock {
             self.tight += 1;
             let start = self.manifolds.len();
             match (left, right) {
-                (m @ (Shape3d::TriMesh(_) | Shape3d::HeightField(_)), other) => {
+                (
+                    m @ (Shape3d::TriMesh(_) | Shape3d::HeightField(_) | Shape3d::Voxels(_)),
+                    other,
+                ) => {
                     if let Some(patch) =
                         flat_grid(m, ta, other, tc, limit, true, mode, &mut self.mesh)
                     {
@@ -477,7 +480,10 @@ impl NarrowBlock {
                             .extend(self.mesh.iter().copied().map(Manifold3d::flip));
                     }
                 }
-                (other, m @ (Shape3d::TriMesh(_) | Shape3d::HeightField(_))) => {
+                (
+                    other,
+                    m @ (Shape3d::TriMesh(_) | Shape3d::HeightField(_) | Shape3d::Voxels(_)),
+                ) => {
                     if let Some(patch) =
                         flat_grid(m, tc, other, ta, limit, false, mode, &mut self.mesh)
                     {
@@ -500,6 +506,13 @@ impl NarrowBlock {
                     });
                     if m.point_count == 4 && boxes {
                         m.points.sort_unstable_by_key(|p| p.feature_id);
+                    } else if m.point_count == 4
+                        && (matches!(left, Shape3d::Cylinder(_))
+                            || matches!(right, Shape3d::Cylinder(_)))
+                    {
+                        // Cap clips are cyclic. Pair opposite rim witnesses to balance
+                        // the torque of a normal load without changing feature IDs.
+                        m.points.swap(1, 2);
                     }
                     if m.point_count != 0 {
                         self.manifolds.push(m);
@@ -522,7 +535,7 @@ impl NarrowBlock {
                         if slot.body_type() == BodyType::Static
                             && matches!(
                                 target.data().shape.baked(),
-                                Shape3d::HeightField(_) | Shape3d::Box(_)
+                                Shape3d::HeightField(_) | Shape3d::Voxels(_) | Shape3d::Box(_)
                             )
                         {
                             for index in start..start + count {
@@ -1257,6 +1270,9 @@ impl<P: WorldPos3> World3dCore<P> {
                 for block in &b.blocks[..n] {
                     for &(key, _) in &block.hits {
                         let (x, y) = key.shapes();
+                        if s.by_index(x).data().is_sensor || s.by_index(y).data().is_sensor {
+                            continue;
+                        }
                         for i in [x, y] {
                             let id = s.by_index(i).owner;
                             if s.slot(id)?.set_index >= FIRST_SLEEPING_SET {
@@ -1453,6 +1469,7 @@ impl<P: WorldPos3> World3dCore<P> {
                     p.event(&mut self.events, ContactEventKind::End);
                 }
                 if q.is_none()
+                    && p.sensor.is_none()
                     && let Some(i) = p
                         .bodies
                         .iter()
@@ -1605,7 +1622,7 @@ impl<P: WorldPos3> World3dCore<P> {
         self.dirty = true;
         for i in 0..self.finalized.len() {
             let Finalized {
-                sim,
+                mut sim,
                 state,
                 single,
                 movement,
@@ -1624,6 +1641,9 @@ impl<P: WorldPos3> World3dCore<P> {
                         movement,
                     )?;
                 }
+            }
+            if sim.sleep > 0. && self.solver.prevents_sleep(i, state.lin_vel) {
+                sim.sleep = 0.;
             }
             self.s.sets.awake_set.sims[i] = sim;
             self.s.sets.awake_set.states[i] = state;
@@ -1768,7 +1788,17 @@ impl<P: WorldPos3> World3dCore<P> {
         let contacts = &mut self.s.contacts;
         for &p in contacts.live_pairs() {
             let w = contacts.warm(&p);
-            if let Some(i) = p.bodies.into_iter().find_map(job) {
+            // A sensor can span independently sleeping islands. Keep its
+            // transition in the live table while either dynamic endpoint moves.
+            let live_sensor = p.sensor.is_some()
+                && p.bodies.iter().any(|id| {
+                    self.s
+                        .slots
+                        .get(id.index as usize)
+                        .is_some_and(|s| s.set_index == SET_AWAKE)
+                        && job(*id).is_none()
+                });
+            if !live_sensor && let Some(i) = p.bodies.into_iter().find_map(job) {
                 Arc::get_mut(&mut jobs[i]).ok_or(BAD)?.contacts.add(p, w);
             } else {
                 retained.add(p, w);
@@ -1980,8 +2010,8 @@ fn extruded_faces(
     Some(m)
 }
 
-// A flat unperforated grid has one rectangular support region. Clip the box
-// footprint once so interior diagonals cannot perturb the paired normal rows.
+// A flat unperforated surface can support a box or cylinder cap with four
+// stable witnesses. Interior diagonals must not perturb the paired normal rows.
 #[allow(clippy::too_many_arguments)]
 fn flat_grid(
     surface: &Shape3d,
@@ -1993,15 +2023,43 @@ fn flat_grid(
     mode: SimdMode,
     scratch: &mut Vec<Manifold3d>,
 ) -> Option<Manifold3d> {
-    let (Shape3d::HeightField(grid), Shape3d::Box(b)) = (surface, other) else {
-        return None;
-    };
-    if tf.q != Quat::IDENTITY || t.q != Quat::IDENTITY || !grid.is_planar_rectangle() {
+    if tf.q != Quat::IDENTITY || t.q != Quat::IDENTITY {
         return None;
     }
-    let bounds = grid.local_aabb();
     let center = t.p - tf.p;
-    let h = b.half_extents;
+    let (bounds, h, cap) = match (surface, other) {
+        (Shape3d::HeightField(grid), Shape3d::Box(b)) if grid.is_planar_rectangle() => {
+            (grid.local_aabb(), b.half_extents, false)
+        }
+        (Shape3d::Voxels(grid), _) if grid.is_filled() => {
+            let (h, cap) = match other {
+                Shape3d::Box(b) => (b.half_extents, false),
+                Shape3d::Cylinder(c) => (Vec3::new(c.radius, c.half_height, c.radius), true),
+                _ => return None,
+            };
+            // Only replace triangles when the footprint is strictly inside one
+            // horizontal face. Keep walls, rims and deep overlaps on the BVH path.
+            let mut bounds = grid.local_aabb();
+            let lo = center - h;
+            let hi = center + h;
+            if lo.x <= bounds.min.x
+                || hi.x >= bounds.max.x
+                || lo.z <= bounds.min.z
+                || hi.z >= bounds.max.z
+            {
+                return None;
+            }
+            if center.y > bounds.max.y && lo.y > bounds.min.y + limit {
+                bounds.min.y = bounds.max.y;
+            } else if center.y < bounds.min.y && hi.y < bounds.max.y - limit {
+                bounds.max.y = bounds.min.y;
+            } else {
+                return None;
+            }
+            (bounds, h, cap)
+        }
+        _ => return None,
+    };
     let lo = (-h).max(bounds.min - center);
     let hi = h.min(bounds.max - center);
     let delta = center.y - bounds.min.y;
@@ -2035,11 +2093,15 @@ fn flat_grid(
         ..Default::default()
     };
     for (i, p) in m.points.iter_mut().enumerate() {
-        let corner = Vec3::new(
-            if i & 2 == 0 { lo.x } else { hi.x },
-            0.,
-            if i & 1 == 0 { lo.z } else { hi.z },
-        );
+        let corner = if cap {
+            [-Vec3::X, -Vec3::Z, Vec3::Z, Vec3::X][i] * h.x
+        } else {
+            Vec3::new(
+                if i & 2 == 0 { lo.x } else { hi.x },
+                0.,
+                if i & 1 == 0 { lo.z } else { hi.z },
+            )
+        };
         let a = Vec3::new(center.x + corner.x, bounds.min.y, center.z + corner.z);
         let b = corner - n * h.y;
         (p.local_anchor_a, p.local_anchor_b) = if first { (a, b) } else { (b, a) };
@@ -2336,6 +2398,12 @@ fn weld<P: WorldPos3>(
             };
             let local = tb.q.inv_rotate(hit.contact_normal);
             let (n, material) = match d.shape.baked() {
+                Shape3d::Voxels(grid) => {
+                    let Some(surface) = grid.surface_at(m.points[0].local_anchor_b, local) else {
+                        continue;
+                    };
+                    surface
+                }
                 Shape3d::HeightField(grid) => {
                     let p = m.points[0].local_anchor_b;
                     let scale = grid.scale();

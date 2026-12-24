@@ -506,3 +506,86 @@ fn disabled_link_patch_preserves_sleep_and_hook_latch() {
     w.destroy_articulation(id).unwrap();
     w.step(DT).unwrap();
 }
+
+#[test]
+fn coaxial_stops_redistribute_momentum_and_dissipate_energy() {
+    for angular in [false, true] {
+        for sign in [-1., 1.] {
+            let mut tree = fixed();
+            let mut parent = 0;
+            for i in 0..2 {
+                let limits = (i == 1).then_some((-0.05, 0.05));
+                let joint = if angular {
+                    ArticulationJoint::Revolute {
+                        axis: Vec3::X,
+                        limits,
+                        drive: None,
+                    }
+                } else {
+                    ArticulationJoint::Prismatic {
+                        axis: Vec3::X,
+                        limits,
+                        drive: None,
+                    }
+                };
+                parent = tree
+                    .add_link(
+                        parent,
+                        at(Vec3::ZERO),
+                        LinkBody {
+                            inertia: Vec3::splat(1.),
+                            ..mass(1.)
+                        },
+                        joint,
+                        JointState {
+                            velocity: Vec3::X * (if i == 0 { 10. * sign } else { -10. * sign }),
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+            }
+            tree.substep(0.01, Vec3::ZERO).unwrap();
+            let [a, b] = [1, 2].map(|i| {
+                let v = tree.link_velocity(i).unwrap();
+                if angular { v.angular.x } else { v.linear.x }
+            });
+            assert_eq!(tree.joint_state(2).unwrap().velocity, Vec3::ZERO);
+            assert!((a + b - 10. * sign).abs() < 1e-5);
+            assert!((0.5 * (a * a + b * b) - 25.).abs() < 1e-4);
+        }
+    }
+}
+
+#[test]
+fn ball_drive_uses_allowed_twist_path_with_swing() {
+    for sign in [-1., 1.] {
+        let mut tree = fixed();
+        let joint = ArticulationJoint::Spherical {
+            swing_limit: Some(0.5),
+            twist_limit: Some((-2.9, 2.9)),
+            drive: Some(Drive {
+                target_pos: -Vec3::X * (sign * 2.7),
+                stiffness: 5.,
+                damping: 1.,
+                max_force: 100.,
+                ..Default::default()
+            }),
+        };
+        let orientation =
+            Quat::from_axis_angle(Vec3::Y, 0.15) * Quat::from_axis_angle(Vec3::X, sign * 2.7);
+        tree.add_link(
+            0,
+            at(Vec3::ZERO),
+            mass(1.),
+            joint,
+            JointState {
+                orientation,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        tree.substep(0.01, Vec3::ZERO).unwrap();
+        let q = tree.joint_state(1).unwrap();
+        assert!(q.velocity.x * sign < 0. && q.orientation.twist_angle(Vec3::X) * sign < 2.7);
+    }
+}

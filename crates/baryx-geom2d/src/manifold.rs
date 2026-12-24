@@ -549,9 +549,8 @@ fn collide_polygons(
         return if flip { m.flip() } else { m };
     }
 
-    // Rounded-corner Voronoi fallback when `total_radius > 0` and side-plane clipping dropped the
-    // nearest corner pair.
-    if total_radius > 0.0 {
+    // Side clipping can miss diagonally separated sharp corners as well.
+    if total_radius > 0.0 || (speculative > 0.0 && max_f32(sep_a, sep_b) > 0.0) {
         let verts_a = poly_a.vertices();
         let verts_b = poly_b.vertices();
         let mut best_dist_sq = f32::INFINITY;
@@ -756,6 +755,14 @@ fn collide_capsules(
     let sum_r = a.radius + b.radius;
     let max_d = sum_r + speculative;
 
+    let (mut pa_c, mut pb_c) = closest_points_segments_2d(a0, a1, b0, b1);
+    let d = pb_c - pa_c;
+    let dist_sq = d.length_squared();
+    if dist_sq > max_d * max_d {
+        return Manifold2d::default();
+    }
+    let dist = sqrt_f32(dist_sq);
+
     // Parallel overlapping capsules emit 2 symmetric points for stable flat resting.
     let d1 = a1 - a0;
     let d2 = b1 - b0;
@@ -763,7 +770,7 @@ fn collide_capsules(
     let len2_sq = d2.length_squared();
     if len1_sq > 1.0e-10 && len2_sq > 1.0e-10 {
         let cross = d1.perp_dot(d2);
-        if (cross * cross) <= (1.0e-4 * len1_sq * len2_sq) {
+        if (dist > 1.0e-7 || cross == 0.0) && (cross * cross) <= (1.0e-4 * len1_sq * len2_sq) {
             let len1 = sqrt_f32(len1_sq);
             let u_a = d1 * (1.0 / len1);
             let u0 = (b0 - a0).dot(u_a);
@@ -772,8 +779,12 @@ fn collide_capsules(
             let hi = min_f32(len1, max_f32(u0, u1));
             if (hi - lo) > 1.0e-4 {
                 let mut n_perp = Vec2::new(-u_a.y, u_a.x);
-                let mid_diff = ((b0 + b1) * 0.5) - ((a0 + a1) * 0.5);
-                if mid_diff.dot(n_perp) < 0.0 {
+                let mid = (lo + hi) * 0.5;
+                let mid_diff = b0 + d2 * ((mid - u0) / (u1 - u0)) - (a0 + u_a * mid);
+                let side = mid_diff.dot(n_perp);
+                if side < 0.0
+                    || (side == 0.0 && (n_perp.y < 0.0 || (n_perp.y == 0.0 && n_perp.x < 0.0)))
+                {
                     n_perp = -n_perp;
                 }
                 let mut m = Manifold2d {
@@ -806,22 +817,37 @@ fn collide_capsules(
         }
     }
 
-    let (pa_c, pb_c) = closest_points_segments_2d(a0, a1, b0, b1);
-    let d = pb_c - pa_c;
-    let dist_sq = d.length_squared();
-    if dist_sq > max_d * max_d {
-        return Manifold2d::default();
-    }
-    let dist = sqrt_f32(dist_sq);
-    let normal = if dist > 1.0e-7 {
-        d * (1.0 / dist)
+    let (normal, gap) = if dist > 1.0e-7 {
+        (d * (1.0 / dist), dist)
     } else {
-        let perp = Vec2::new(-d1.y, d1.x).normalize_or_zero();
-        if perp.length_squared() > 0.5 {
-            perp
-        } else {
-            Vec2::Y
+        // Test both escape directions on both core normals. Canonicalize
+        // ties so reversing either endpoint order preserves the result.
+        let mut best = f32::NEG_INFINITY;
+        let mut normal = Vec2::Y;
+        for (edge, on_a) in [(d1, true), (d2, false)] {
+            let mut axis = Vec2::new(-edge.y, edge.x).normalize_or_zero();
+            if axis == Vec2::ZERO {
+                continue;
+            }
+            if axis.y < 0.0 || (axis.y == 0.0 && axis.x < 0.0) {
+                axis = -axis;
+            }
+            for n in [axis, -axis] {
+                let gap = min_f32((b0 - a0).dot(n), (b1 - a0).dot(n)) - max_f32(0., d1.dot(n));
+                if gap > best {
+                    best = gap;
+                    normal = n;
+                    if on_a {
+                        pb_c = if d2.dot(n) > 0.0 { b0 } else { b1 };
+                        pa_c = closest_point_on_segment(a0, a1, pb_c).0;
+                    } else {
+                        pa_c = if d1.dot(n) > 0.0 { a1 } else { a0 };
+                        pb_c = closest_point_on_segment(b0, b1, pa_c).0;
+                    }
+                }
+            }
         }
+        (normal, if best.is_finite() { best } else { 0.0 })
     };
     let (_, ta) = closest_point_on_segment(a0, a1, pa_c);
     let (_, tb) = closest_point_on_segment(b0, b1, pb_c);
@@ -837,7 +863,7 @@ fn collide_capsules(
         tf_b,
         pa,
         pb,
-        dist - sum_r,
+        gap - sum_r,
         FeatureId::new(segment_feature_tag(ta), segment_feature_tag(tb), false),
     );
     m
@@ -1176,6 +1202,7 @@ fn apply_chain_ghost_filter(
     tf_b: Transform2,
     speculative: f32,
     mut m: Manifold2d,
+    circle: Option<Circle2d>,
 ) -> Manifold2d {
     if m.point_count == 0 {
         return m;
@@ -1261,10 +1288,18 @@ fn apply_chain_ghost_filter(
         let mut final_count = 0usize;
         for pt in kept.iter().copied().take(kept_count) {
             let world_a = local_to_world(tf_a, pt.local_anchor_a);
-            let world_b = local_to_world(tf_b, pt.local_anchor_b);
+            let world_b = if let Some(c) = circle {
+                local_to_world(tf_b, c.center) - out_n * c.radius
+            } else {
+                local_to_world(tf_b, pt.local_anchor_b)
+            };
             let snapped_sep = (world_b - world_a).dot(out_n);
             if snapped_sep <= speculative {
-                let snapped_b = world_a + out_n * snapped_sep;
+                let snapped_b = if circle.is_some() {
+                    world_b
+                } else {
+                    world_a + out_n * snapped_sep
+                };
                 m.points[final_count] = ManifoldPoint2d {
                     local_anchor_a: pt.local_anchor_a,
                     local_anchor_b: world_to_local(tf_b, snapped_b),
@@ -1292,6 +1327,20 @@ fn collide_chain_circle(
     tf_b: Transform2,
     speculative: f32,
 ) -> Manifold2d {
+    let center = world_to_local(tf_a, local_to_world(tf_b, circle.center));
+    let edge = chain.b - chain.a;
+    let prev = chain.a - chain.ghost1;
+    let next = chain.ghost2 - chain.b;
+    // A neighboring edge owns its interior Voronoi region. Assign the
+    // exact flat seam to the edge ending there.
+    if ((center - chain.a).dot(edge) <= 0.0
+        && prev != Vec2::ZERO
+        && ((center - chain.a).dot(prev) < 0.0
+            || (prev.perp_dot(edge) == 0.0 && prev.dot(edge) > 0.0)))
+        || ((center - chain.b).dot(edge) >= 0.0 && (center - chain.b).dot(next) > 0.0)
+    {
+        return Manifold2d::default();
+    }
     let m = collide_segment_circle(
         Segment2d {
             a: chain.a,
@@ -1302,7 +1351,7 @@ fn collide_chain_circle(
         tf_b,
         speculative,
     );
-    apply_chain_ghost_filter(chain, tf_a, tf_b, speculative, m)
+    apply_chain_ghost_filter(chain, tf_a, tf_b, speculative, m, Some(circle))
 }
 
 fn collide_chain_capsule(
@@ -1322,7 +1371,7 @@ fn collide_chain_capsule(
         tf_b,
         speculative,
     );
-    apply_chain_ghost_filter(chain, tf_a, tf_b, speculative, m)
+    apply_chain_ghost_filter(chain, tf_a, tf_b, speculative, m, None)
 }
 
 fn collide_chain_polygon(
@@ -1342,7 +1391,7 @@ fn collide_chain_polygon(
         tf_b,
         speculative,
     );
-    apply_chain_ghost_filter(chain, tf_a, tf_b, speculative, m)
+    apply_chain_ghost_filter(chain, tf_a, tf_b, speculative, m, None)
 }
 
 #[cfg(test)]
@@ -1392,7 +1441,14 @@ mod tests {
             q: Rot2::IDENTITY,
         };
         let m = collide_shapes_2d(&seg, tf_seg, &circle, tf_cir, 0.02);
+        assert_eq!(m.point_count, 0, "the preceding edge owns this contact");
+        let left = Shape2d::ChainSegment(
+            ChainSegment2d::try_new(Vec2::X * -20., Vec2::X * -10., Vec2::ZERO, Vec2::X * 10.)
+                .unwrap(),
+        );
+        let m = collide_shapes_2d(&left, tf_seg, &circle, tf_cir, 0.02);
         assert_eq!(m.point_count, 1);
+        assert!(abs_f32(m.points[0].local_anchor_b.perp_dot(m.normal)) < 1e-6);
         // Normal must be clamped strictly upward (0, 1) — zero horizontal snag impulse!
         assert!(abs_f32(m.normal.x) < 1.0e-5);
         assert!(abs_f32(m.normal.y - 1.0) < 1.0e-5);
@@ -1474,5 +1530,90 @@ mod tests {
             skipped.point_count, 0,
             "contact outside convex Voronoi cone must be skipped"
         );
+    }
+
+    #[test]
+    fn snapped_circle_support_has_no_tangential_offset() {
+        // The short adjacent edge lies inside the flat-turn tolerance.
+        let chain = ChainSegment2d::try_new(
+            Vec2::new(-0.001, -0.000008),
+            Vec2::ZERO,
+            Vec2::X,
+            Vec2::X * 2.,
+        )
+        .unwrap();
+        let tf = Transform2 {
+            p: Vec2::new(-0.002, 0.495),
+            ..Default::default()
+        };
+        let m = collide_chain_circle(
+            chain,
+            Transform2::default(),
+            Circle2d::try_new(0.5).unwrap(),
+            tf,
+            0.,
+        );
+        assert_eq!(m.point_count, 1);
+        assert_eq!(m.normal, Vec2::Y);
+        assert_eq!(m.points[0].local_anchor_b, -Vec2::Y * 0.5);
+        assert!((m.points[0].separation + 0.005).abs() < 1e-6);
+    }
+
+    #[test]
+    fn skew_capsules_use_only_the_shared_interval() {
+        let tf = Transform2::default();
+        let flat = Capsule2d::try_from_segment(Vec2::ZERO, Vec2::X, 0.1).unwrap();
+        let segment = Segment2d::try_new(flat.a, flat.b).unwrap();
+        for y in [0.3, 0.19] {
+            let long = Capsule2d::try_from_segment(Vec2::new(0., y), Vec2::new(100., y - 0.8), 0.1)
+                .unwrap();
+            assert_eq!(
+                collide_segment_capsule(segment, tf, long, tf, 0.).point_count,
+                0
+            );
+            let m = collide_capsules(flat, tf, long, tf, 0.);
+            if y > 0.2 {
+                assert_eq!(m.point_count, 0);
+            } else {
+                assert_eq!(m.point_count, 2);
+                assert_eq!(m.normal, Vec2::Y);
+                assert!(m.points().iter().all(|p| p.separation > -0.02));
+            }
+        }
+    }
+
+    #[test]
+    fn crossing_capsules_choose_shortest_escape_independent_of_endpoint_order() {
+        let tf = Transform2::default();
+        let cap = |a, b| Capsule2d::try_from_segment(a, b, 0.1).unwrap();
+        for sign in [-1., 1.] {
+            let a = cap(Vec2::X * sign * 3., Vec2::X * -sign * 3.);
+            for (lo, hi) in [(-0.25, 2.), (2., -0.25)] {
+                let b = cap(Vec2::Y * lo, Vec2::Y * hi);
+                for (x, y, n) in [(a, b, Vec2::Y), (b, a, -Vec2::Y)] {
+                    let m = collide_capsules(x, tf, y, tf, 0.);
+                    assert_eq!(m.normal, n);
+                    assert!((m.points[0].separation + 0.45).abs() < 1e-6);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sharp_diagonal_corners_use_euclidean_gap() {
+        let b = Box2d::try_new(Vec2::splat(0.5)).unwrap();
+        let tf = Transform2 {
+            p: Vec2::new(1.03, 1.04),
+            ..Default::default()
+        };
+        for shape in [Shape2d::Box(b), Shape2d::Polygon(b.to_polygon())] {
+            let contacts =
+                |margin| collide_shapes_2d(&shape, Transform2::default(), &shape, tf, margin);
+            assert_eq!(contacts(0.049).point_count, 0);
+            let m = contacts(0.051);
+            assert_eq!(m.point_count, 1);
+            assert!((m.normal - Vec2::new(0.6, 0.8)).length() < 1e-5);
+            assert!((m.points[0].separation - 0.05).abs() < 1e-6);
+        }
     }
 }

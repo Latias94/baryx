@@ -1,6 +1,6 @@
 //! Color-local rigid pin batches and scalar joint stages.
 use super::*;
-use crate::joint::{JointKind2d, anchor_mass, rigid_pin, rigid_softness};
+use crate::joint::{JointKind2d, rigid_pin, rigid_softness};
 use baryx_core::disjoint::{VerifiedColorPairs, for_each_dense_pair};
 use baryx_core::scheduler::TaskKind;
 
@@ -280,9 +280,6 @@ struct Pins {
     ay: Column,
     bx: Column,
     by: Column,
-    xx: Column,
-    xy: Column,
-    yy: Column,
     dx: Column,
     dy: Column,
     px: Column,
@@ -310,13 +307,6 @@ impl Pins {
         };
         let ra = a.transform.q.rotate(local_anchor_a - a.local_center);
         let rb = b.transform.q.rotate(local_anchor_b - b.local_center);
-        let k = anchor_mass(
-            a.inv_mass + b.inv_mass,
-            a.inv_inertia,
-            b.inv_inertia,
-            ra,
-            rb,
-        );
         let d = b.world_center - a.world_center;
         let p = record.linear_impulse
             * if a.teleported || b.teleported {
@@ -334,9 +324,6 @@ impl Pins {
         self.by[i] = rb.y;
         self.dx[i] = d.x;
         self.dy[i] = d.y;
-        self.xx[i] = k.xx;
-        self.xy[i] = k.xy;
-        self.yy[i] = k.yy;
         self.px[i] = p.x;
         self.py[i] = p.y;
     }
@@ -351,6 +338,9 @@ impl<const WARM: bool, const PUSH: bool> SimdDispatch for PinKernel<'_, WARM, PU
     #[inline(always)]
     fn call<S: Simd>(mut self, s: S) {
         let soft = self.soft;
+        let zero = s.splat_f32(0.0);
+        let one = s.splat_f32(1.0);
+        let det_tol = s.splat_f32(1.0e-5);
         self.slice.for_each_batch(
             #[inline(always)]
             |pin, sa, sb| {
@@ -359,13 +349,23 @@ impl<const WARM: bool, const PUSH: bool> SimdDispatch for PinKernel<'_, WARM, PU
                 let mut off = 0;
                 while off < WIDE {
                     let load = |v: &Column| s.load_f32s(&v[off..]);
-                    let (ax, ay, bx, by) =
+                    let (ax0, ay0, bx0, by0) =
                         (load(&pin.ax), load(&pin.ay), load(&pin.bx), load(&pin.by));
+                    let (ca, sa_r, cb, sb_r) =
+                        (load(&a.drc), load(&a.drs), load(&b.drc), load(&b.drs));
+                    let ax = s.sub(s.mul(ca, ax0), s.mul(sa_r, ay0));
+                    let ay = s.add(s.mul(sa_r, ax0), s.mul(ca, ay0));
+                    let bx = s.sub(s.mul(cb, bx0), s.mul(sb_r, by0));
+                    let by = s.add(s.mul(sb_r, bx0), s.mul(cb, by0));
                     let (vx, vy, w) = (load(&a.vx), load(&a.vy), load(&a.w));
                     let (ux, uy, z) = (load(&b.vx), load(&b.vy), load(&b.w));
+                    let (ma, mb) = (load(&pin.ma), load(&pin.mb));
+                    let (ia, ib) = (load(&pin.ia), load(&pin.ib));
                     let (old_x, old_y) = (load(&pin.px), load(&pin.py));
-                    let (px, py) = if WARM {
-                        (old_x, old_y)
+                    let (px, py, ta, tb) = if WARM {
+                        let ta = s.add(s.sub(s.mul(ax, old_y), s.mul(ay, old_x)), zero);
+                        let tb = s.add(s.sub(s.mul(bx, old_y), s.mul(by, old_x)), zero);
+                        (old_x, old_y, ta, tb)
                     } else {
                         let mut x = s.sub(
                             s.add(ux, s.mul(s.neg(z), by)),
@@ -374,53 +374,94 @@ impl<const WARM: bool, const PUSH: bool> SimdDispatch for PinKernel<'_, WARM, PU
                         let mut y = s.sub(s.add(uy, s.mul(z, bx)), s.add(vy, s.mul(w, ax)));
 
                         if PUSH {
-                            let (ca, sa, cb, sb) =
-                                (load(&a.drc), load(&a.drs), load(&b.drc), load(&b.drs));
                             let dx = s.add(load(&pin.dx), s.sub(load(&b.dpx), load(&a.dpx)));
                             let dy = s.add(load(&pin.dy), s.sub(load(&b.dpy), load(&a.dpy)));
-                            let cx = s.sub(
-                                s.add(dx, s.sub(s.mul(cb, bx), s.mul(sb, by))),
-                                s.sub(s.mul(ca, ax), s.mul(sa, ay)),
-                            );
-                            let cy = s.sub(
-                                s.add(dy, s.add(s.mul(sb, bx), s.mul(cb, by))),
-                                s.add(s.mul(sa, ax), s.mul(ca, ay)),
-                            );
+                            let cx = s.sub(s.add(dx, bx), ax);
+                            let cy = s.sub(s.add(dy, by), ay);
                             let ms = s.splat_f32(soft.mass_scale);
                             let rate = s.splat_f32(soft.mass_scale * soft.bias_rate);
                             x = s.add(s.mul(x, ms), s.mul(cx, rate));
                             y = s.add(s.mul(y, ms), s.mul(cy, rate));
                         } else {
-                            x = s.add(x, s.splat_f32(0.));
-                            y = s.add(y, s.splat_f32(0.));
+                            x = s.add(x, zero);
+                            y = s.add(y, zero);
                         }
-                        let is = s.splat_f32(if PUSH { soft.impulse_scale } else { 0. });
-                        let xy = load(&pin.xy);
-                        let px = s.sub(
-                            s.neg(s.add(s.mul(load(&pin.xx), x), s.mul(xy, y))),
-                            s.mul(old_x, is),
+                        let m = s.add(ma, mb);
+                        let kxx =
+                            s.add(s.add(m, s.mul(s.mul(ay, ay), ia)), s.mul(s.mul(by, by), ib));
+                        let kxy = s.sub(s.mul(s.neg(s.mul(ax, ay)), ia), s.mul(s.mul(bx, by), ib));
+                        let kyy =
+                            s.add(s.add(m, s.mul(s.mul(ax, ax), ia)), s.mul(s.mul(bx, bx), ib));
+                        let finite = s.mask_and(
+                            s.is_finite(kxy),
+                            s.mask_and(s.is_finite(kxx), s.is_finite(kyy)),
                         );
-                        let py = s.sub(
-                            s.neg(s.add(s.mul(xy, x), s.mul(load(&pin.yy), y))),
-                            s.mul(old_y, is),
-                        );
+                        let kxx = s.select(finite, kxx, zero);
+                        let kxy = s.select(finite, kxy, zero);
+                        let kyy = s.select(finite, kyy, zero);
+                        let scale = s.max(kxx, kyy);
+                        let pos = s.cmp_gt(scale, zero);
+                        let inv_s = s.select(pos, s.div(one, s.select(pos, scale, one)), zero);
+                        let exx = s.mul(kxx, inv_s);
+                        let exy = s.mul(kxy, inv_s);
+                        let eyy = s.mul(kyy, inv_s);
+                        let det = s.sub(s.mul(exx, eyy), s.mul(exy, exy));
+                        let fast =
+                            s.mask_and(pos, s.mask_and(s.cmp_gt(det, det_tol), s.is_finite(det)));
+                        let inv_det = s.select(fast, s.div(inv_s, s.select(fast, det, one)), zero);
+                        let mxx = s.mul(eyy, inv_det);
+                        let mxy = s.mul(s.neg(exy), inv_det);
+                        let myy = s.mul(exx, inv_det);
+                        let decay = if PUSH { soft.impulse_scale } else { 0. };
+                        let is = s.splat_f32(decay);
+                        let mut px =
+                            s.sub(s.neg(s.add(s.mul(mxx, x), s.mul(mxy, y))), s.mul(old_x, is));
+                        let mut py =
+                            s.sub(s.neg(s.add(s.mul(mxy, x), s.mul(myy, y))), s.mul(old_y, is));
+                        let mut ta = s.sub(s.mul(ax, py), s.mul(ay, px));
+                        let mut tb = s.sub(s.mul(bx, py), s.mul(by, px));
+                        let fallback =
+                            s.mask_and(s.mask_not(fast), s.mask_or(pos, s.mask_not(finite)));
+                        if s.any_true(fallback) {
+                            let lanes = |values| {
+                                let mut out = [0.; WIDE];
+                                s.store_f32s(values, &mut out[..S::LANES]);
+                                out
+                            };
+                            let [ax, ay, bx, by, x, y, fb] =
+                                [ax, ay, bx, by, x, y, s.select(fallback, one, zero)].map(lanes);
+                            let [mut xs, mut ys, mut tas, mut tbs] = [px, py, ta, tb].map(lanes);
+                            for lane in 0..S::LANES {
+                                if fb[lane] > 0. {
+                                    let i = off + lane;
+                                    let (p, a, b) = crate::joint::anchor_impulse_f64(
+                                        pin.ma[i] + pin.mb[i],
+                                        pin.ia[i],
+                                        pin.ib[i],
+                                        Vec2::new(ax[lane], ay[lane]),
+                                        Vec2::new(bx[lane], by[lane]),
+                                        Vec2::new(x[lane], y[lane]),
+                                        Vec2::new(pin.px[i], pin.py[i]) * decay,
+                                    );
+                                    xs[lane] = p.x;
+                                    ys[lane] = p.y;
+                                    tas[lane] = a;
+                                    tbs[lane] = b;
+                                }
+                            }
+                            [px, py, ta, tb] =
+                                [xs, ys, tas, tbs].map(|v| s.load_f32s(&v[..S::LANES]));
+                        }
                         s.store_f32s(s.add(old_x, px), &mut pin.px[off..]);
                         s.store_f32s(s.add(old_y, py), &mut pin.py[off..]);
-                        (px, py)
+                        (px, py, ta, tb)
                     };
-                    let mut ta = s.sub(s.mul(ax, py), s.mul(ay, px));
-                    let mut tb = s.sub(s.mul(bx, py), s.mul(by, px));
-                    if WARM {
-                        ta = s.add(ta, s.splat_f32(0.));
-                        tb = s.add(tb, s.splat_f32(0.));
-                    }
-                    let (ma, mb) = (load(&pin.ma), load(&pin.mb));
                     s.store_f32s(s.sub(vx, s.mul(px, ma)), &mut a.vx[off..]);
                     s.store_f32s(s.sub(vy, s.mul(py, ma)), &mut a.vy[off..]);
-                    s.store_f32s(s.sub(w, s.mul(load(&pin.ia), ta)), &mut a.w[off..]);
+                    s.store_f32s(s.sub(w, s.mul(ia, ta)), &mut a.w[off..]);
                     s.store_f32s(s.add(ux, s.mul(px, mb)), &mut b.vx[off..]);
                     s.store_f32s(s.add(uy, s.mul(py, mb)), &mut b.vy[off..]);
-                    s.store_f32s(s.add(z, s.mul(load(&pin.ib), tb)), &mut b.w[off..]);
+                    s.store_f32s(s.add(z, s.mul(ib, tb)), &mut b.w[off..]);
                     off += S::LANES;
                 }
                 pack_velocities_8(sa, &a.vx, &a.vy, &a.w);
@@ -480,6 +521,22 @@ mod tests {
                 assert_eq!(graph.try_add_joint(i / 2, &[i - 1, i]).unwrap(), 0);
             }
         }
+        // Include one rounded-singular lane and one whose squared arm overflows.
+        for (i, arm) in [(0, Vec2::new(12000., 16000.)), (8, Vec2::splat(2e19))] {
+            let a = 2 * i;
+            bodies[a].transform.q = Rot2::IDENTITY;
+            bodies[a].local_center = Vec2::ZERO;
+            bodies[a + 1].world_center = bodies[a].world_center + arm;
+            scratch.awake_states[a] = BodyState2d::default();
+            scratch.awake_states[a + 1] = BodyState2d {
+                lin_vel: Vec2::X,
+                ..Default::default()
+            };
+            records[i].linear_impulse = Vec2::ZERO;
+            if let JointKind2d::Revolute { local_anchor_a, .. } = &mut records[i].desc.kind {
+                *local_anchor_a = arm;
+            }
+        }
         for mode in [SimdMode::Scalar4, SimdMode::Wide4, SimdMode::Auto] {
             let stage = JointStage {
                 scheduler: &InlineScheduler,
@@ -512,6 +569,11 @@ mod tests {
                     .run(&mut wide, 0, proofs[0].as_ref().unwrap(), pass)
                     .unwrap();
                 stage.overflow(&mut serial, pass);
+                assert!(
+                    wide.awake_states
+                        .iter()
+                        .all(|st| st.lin_vel.is_finite() && st.ang_vel.is_finite())
+                );
                 let bits =
                     |s: &BodyState2d| [s.lin_vel.x, s.lin_vel.y, s.ang_vel].map(f32::to_bits);
                 assert!(

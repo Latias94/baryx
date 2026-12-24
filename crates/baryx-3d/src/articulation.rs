@@ -464,10 +464,8 @@ impl ArticulationJoint {
                 let q = finite(state.position + h * state.velocity.x)?;
                 state.position = q;
                 if let Some((lo, hi)) = limits {
+                    // The tree projects all coupled rates after advancing the poses.
                     state.position = finite(clamp_f32(q, lo, hi))?;
-                    if (q <= lo && state.velocity.x < 0.) || (q >= hi && state.velocity.x > 0.) {
-                        state.velocity.x = 0.;
-                    }
                 }
             }
             Spherical { .. } => {
@@ -564,11 +562,24 @@ impl Work {
         let Some(d) = joint.drive() else {
             return Ok(());
         };
-        let (error, target) = if matches!(joint, Spherical { .. }) {
-            (
-                log(q.orientation.inv_mul(exp(d.target_pos)?)),
-                q.orientation.inv_rotate(d.target_vel),
-            )
+        let (error, target) = if let Spherical { twist_limit, .. } = joint {
+            let goal = exp(d.target_pos)?;
+            let error = if let Some((lo, hi)) = twist_limit
+                && hi - lo < 2. * PI
+            {
+                let from = q.orientation.twist_angle(Vec3::X);
+                let to = goal.twist_angle(Vec3::X);
+                let delta = clamp_f32(to, lo, hi) - from;
+                // Follow the admissible interval across a wide cone. Compare
+                // swings at equal twist, then add the unwrapped child-X turn.
+                let aligned = goal * Quat::from_axis_angle(Vec3::X, from - to);
+                let swing = log(q.orientation.inv_mul(aligned));
+                let axis = twist_axis(q.orientation);
+                swing - axis * axis.dot(swing) + Vec3::X * delta
+            } else {
+                log(q.orientation.inv_mul(goal))
+            };
+            (error, q.orientation.inv_rotate(d.target_vel))
         } else {
             (
                 Vec3::X * (d.target_pos.x - q.position),
@@ -833,22 +844,25 @@ impl ArticulationTree {
     // Backward factorization and forward substitution are identical for
     // accelerations and impulsive velocity changes. Only the RHS differs.
     fn solve(&mut self) -> Checked<()> {
-        for i in (0..self.links.len()).rev() {
-            let link = &self.links[i];
-            let (parents, children) = self.work.split_at_mut(i);
+        Self::solve_at(&self.links, &self.states, &mut self.work)
+    }
+    fn solve_at(links: &[Link], states: &[State], work: &mut [Work]) -> Checked<()> {
+        for i in (0..links.len()).rev() {
+            let link = &links[i];
+            let (parents, children) = work.split_at_mut(i);
             let w = &mut children[0];
             w.factor(link)?;
             if i > 0 {
-                w.propagate(link.n, &self.states[i].x, &mut parents[link.parent]);
+                w.propagate(link.n, &states[i].x, &mut parents[link.parent]);
             }
         }
-        for (i, link) in self.links.iter().enumerate() {
+        for (i, link) in links.iter().enumerate() {
             let a = if i == 0 {
                 ZERO
             } else {
-                self.states[i].x.mul(self.work[link.parent].a)
+                states[i].x.mul(work[link.parent].a)
             };
-            self.work[i].recover(link, a)?;
+            work[i].recover(link, a)?;
         }
         Ok(())
     }
@@ -992,11 +1006,74 @@ impl ArticulationTree {
     }
     fn finish(&mut self, h: f32, target: Six) -> Checked<()> {
         self.integrate(h, true)?;
+        self.resolve_limits()?;
         if self.links[0].n == 6 {
             self.translate_com(target, h)?;
             self.balance(target)?;
         }
         core::mem::swap(&mut self.states, &mut self.next);
+        Ok(())
+    }
+    // Project a closing rate with the ABA response to a unit joint impulse.
+    // Each subsequent projection preserves the stops already resolved. Use
+    // the inertia at the clamped pose, without the implicit motor damping.
+    fn resolve_limits(&mut self) -> Checked<()> {
+        let mut changed = false;
+        loop {
+            let mut hit = None;
+            for (i, link) in self.links.iter().enumerate().skip(1) {
+                let (Revolute {
+                    limits: Some((lo, hi)),
+                    ..
+                }
+                | Prismatic {
+                    limits: Some((lo, hi)),
+                    ..
+                }) = link.joint
+                else {
+                    continue;
+                };
+                let q = self.next[i].joint;
+                if (q.position <= lo && q.velocity.x < 0.)
+                    || (q.position >= hi && q.velocity.x > 0.)
+                {
+                    hit = Some((i, q.velocity.x));
+                    break;
+                }
+            }
+            let Some((index, speed)) = hit else { break };
+            for (w, link) in self.work.iter_mut().zip(self.links.iter()) {
+                let stops = if changed { w.stops } else { [Vec3::ZERO; 3] };
+                *w = Work {
+                    ia: link.inertia,
+                    stops,
+                    ..Default::default()
+                };
+            }
+            self.work[index].tau[0] = 1.;
+            Self::solve_at(&self.links, &self.next, &mut self.work)?;
+            let k = self.work[index].qdd[0];
+            if k <= 0. || !k.is_finite() {
+                return Err(INVALID);
+            }
+            let impulse = -f64::from(speed) / k;
+            let mut root = self.next[0].v.wide();
+            add_scaled(&mut root, self.work[0].qdd, impulse);
+            self.next[0].v = narrow(root)?;
+            for (s, w) in self.next.iter_mut().zip(&self.work).skip(1) {
+                let dv = narrow(w.qdd.map(|x| x * impulse))?.angular;
+                s.joint.velocity = vector(s.joint.velocity + dv)?;
+            }
+            self.next[index].joint.velocity.x = 0.;
+            self.work[index].stops[0] = Vec3::X;
+            changed = true;
+        }
+        if changed {
+            for (i, link) in self.links.iter().enumerate().skip(1) {
+                let parent = self.next[link.parent].v;
+                self.next[i].refresh_velocity(link, parent)?;
+            }
+        }
         Ok(())
     }
     fn integrate(&mut self, scale: f32, advance: bool) -> Checked<()> {

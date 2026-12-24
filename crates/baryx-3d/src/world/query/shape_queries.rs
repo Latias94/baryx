@@ -61,8 +61,21 @@ fn sample<P: WorldPos3>(p: P, sh: &ShapeSlot3d, h: ShapeCastHit3d) -> WorldShape
         back_face: h.back_face,
     }
 }
+impl<P: WorldPos3> WorldRayHit3d<P> {
+    /// Resolves this hit's terrain material against the world that produced it.
+    /// Use before replacing the shape. A removed shape returns None.
+    pub fn material(&self, world: &World3dCore<P>) -> Option<u16> {
+        Some(material(
+            &world.shape(self.shape_id)?.shape,
+            self.subshape_id,
+        ))
+    }
+}
 fn material(shape: &Shape3d, subshape: u32) -> u16 {
     match shape.baked() {
+        Shape3d::Voxels(grid) => grid
+            .decode_subshape_id(subshape)
+            .map_or(0, |(x, y, z, _, _)| grid.cell_material(x, y, z)),
         Shape3d::HeightField(grid) => grid
             .decode_subshape_id(subshape)
             .map_or(0, |(x, z, _)| grid.cell_material(x, z)),

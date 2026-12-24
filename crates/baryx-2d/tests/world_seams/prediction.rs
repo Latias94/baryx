@@ -67,6 +67,8 @@ fn sleeping_dynamic_prediction_matches_stationary_step_bits() {
     let mut w = World2d::try_with_config(-V::Y * 0.03125, SolverConfig::default()).unwrap();
     let id = w.create_body(BodyDesc2d::dynamic_at(V::X)).unwrap();
     w.step(0.5, &InlineScheduler).unwrap();
+    assert_eq!(w.is_body_awake(id), Some(true), "unsupported free fall");
+    w.set_body_sleeping(id, true).unwrap();
     assert_eq!(w.is_body_awake(id), Some(false));
     let pose = w.body_transform(id).unwrap();
     let predicted = w.predicted_step_pose(id, 0.5).unwrap();

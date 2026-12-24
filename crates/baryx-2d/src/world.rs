@@ -2,6 +2,12 @@
 //! solver), Two-Tier CoW zero-allocation rollback snapshots, and deterministic spatial queries
 //! (ADR-0002, ADR-0004, ADR-0005, ADR-0008).
 
+#[derive(Clone, Copy, Debug, Default)]
+struct SleepFlags {
+    supported: bool,
+    driven: bool,
+}
+
 mod activity;
 mod boxes;
 mod ccd;
@@ -218,7 +224,10 @@ pub struct World2d {
     trial: trial::StepTrial,
     undo: trial::Undo,
     islands: IslandTracker,
+    sleep_flags: Vec<SleepFlags>,
     sweep_hits: Vec<ccd::Impact>,
+    sweep_followups: Vec<ccd::Impact>,
+    sweep_blocked: Vec<bool>,
     one_way_count: usize,
     epoch: u64,
     epoch_kind: QueryEpoch2d,
@@ -297,7 +306,10 @@ impl World2d {
             epoch: 0,
             epoch_kind: QueryEpoch2d::Committed,
             one_way_count: 0,
+            sleep_flags: Vec::new(),
             sweep_hits: Vec::new(),
+            sweep_followups: Vec::new(),
+            sweep_blocked: Vec::new(),
             static_bvh: Bvh4Tree2d::default(),
             awake_bvh: Bvh4Tree2d::default(),
             static_bvh_dirty: true,
@@ -689,6 +701,7 @@ impl World2d {
         }
 
         if body_type == BodyType::Static {
+            self.wake_joint_neighbors(body_id);
             if self.has_sleeping_dynamic_shape() {
                 self.changed_statics.push(b_idx);
             }
@@ -1618,7 +1631,7 @@ impl World2d {
     fn wake_sleepers(&mut self, gravity_only: bool) {
         for idx in 0..self.bodies.len() {
             let b = &self.bodies[idx];
-            if !b.awake && (!gravity_only || b.gravity_scale != 0.0) {
+            if (!gravity_only && !b.awake) || (gravity_only && b.gravity_scale != 0.0) {
                 self.wake_body_internal(idx);
             }
         }
@@ -2224,16 +2237,18 @@ impl World2d {
             b.lin_vel.length_squared() <= lin_sq_thresh && abs_f32(b.ang_vel) <= ang_thresh
         };
 
+        self.resolve_sweeps(dt, filter, hooks)?;
         if let Some(world) = &mut positions {
             world.previous.resize(world.positions.len(), DVec2::ZERO);
             for &i in self.active.iter().chain(&self.changed_statics) {
                 world.previous[i] = world.positions[i];
             }
         }
-        // Include kinematic motion even when the platform starts outside the swept AABB.
-        let kinematic_pad = self.kinematic_padding();
+        if self.config.enable_sleeping {
+            self.classify_sleep();
+        }
         let mut any_eligible = false;
-        // 1. Write back awake dynamic transforms, apply continuous collision detection,
+        // 1. Write back awake dynamic transforms and velocities,
         // clear forces, check output quarantine, and update rest timers.
         for slot_i in 0..self.solver_scratch.dynamic_awake_bodies.len() {
             let body_idx = self.solver_scratch.dynamic_awake_bodies[slot_i];
@@ -2241,25 +2256,6 @@ impl World2d {
             let st = self.solver_scratch.awake_states[slot_i];
             let slot = self.body_slots.get(idx).copied().unwrap_or_default();
 
-            let bullet = slot.flags() & body_flags::IS_BULLET != 0;
-            let st = if (bullet || self.one_way_count > 0 || kinematic_pad != Vec2::ZERO)
-                && st.delta_pos.is_finite()
-            {
-                self.sweep_motion(
-                    idx,
-                    st,
-                    ccd::SweepOptions {
-                        angular_travel: self.solver_scratch.awake_travel[slot_i],
-                        dt,
-                        filter,
-                        hooks,
-                        bullet,
-                        kinematic_pad,
-                    },
-                )?
-            } else {
-                st
-            };
             let delta_pos = st.delta_pos;
             let delta_rot = st.delta_rot;
             let next_v = st.lin_vel.flush_subnormal();
@@ -2297,9 +2293,15 @@ impl World2d {
             b.force = Vec2::ZERO;
             b.torque = 0.0;
 
-            let allow_sleep =
-                self.config.enable_sleeping && (slot.flags() & body_flags::ENABLE_SLEEP) != 0;
-            if allow_sleep && resting(b) {
+            // CCD can wake a body after the discrete islands were built.
+            let allow_sleep = self.config.enable_sleeping
+                && self.dense[idx] != u32::MAX
+                && (slot.flags() & body_flags::ENABLE_SLEEP) != 0;
+            if allow_sleep && resting(b) && {
+                let flags = self.sleep_flags[self.islands.island_root(self.dense[idx]) as usize];
+                !flags.driven
+                    && (flags.supported || self.gravity == Vec2::ZERO || b.gravity_scale == 0.)
+            } {
                 b.sleep_time = min_f32(b.sleep_time + dt, f32::MAX);
                 if b.sleep_time >= self.config.sleep_time_threshold {
                     // All eligibility bits were reset before the solve. Registering
@@ -2463,8 +2465,9 @@ impl World2d {
                 continue;
             }
             let b = &mut self.bodies[idx];
-            let fell_asleep =
-                self.config.enable_sleeping && !self.islands.is_island_awake(self.dense[idx]);
+            let fell_asleep = self.config.enable_sleeping
+                && self.dense[idx] != u32::MAX
+                && !self.islands.is_island_awake(self.dense[idx]);
             if fell_asleep {
                 b.awake = false;
                 b.lin_vel = Vec2::ZERO;

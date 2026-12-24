@@ -216,13 +216,10 @@ impl<P: WorldPos3> World3dCore<P> {
                 && inv.zz > 0.
                 && finite_tensor(inv),
         )?;
-        let v = self.s.state(s);
-        let linear = v.lin_vel + v.ang_vel.cross(b.rotation.rotate(center - b.center));
-        finite(linear.is_finite())?;
+        finite(self.shifted_velocity(s, center).is_finite())?;
         self.invalidate(id, None)?;
         let s = self.s.slot(id)?;
         self.commit_mass(s, (center, 1. / mass, inertia));
-        self.set_body_linear_velocity(id, linear)?;
         self.proxies(s, true)
     }
     /// Park an entire connected dynamic component immediately, or wake its sleeping set.
@@ -238,6 +235,7 @@ impl<P: WorldPos3> World3dCore<P> {
         let edges = || {
             s.contacts
                 .live_pairs()
+                .filter(|p| p.sensor.is_none())
                 .map(|p| (p.bodies[0].index, p.bodies[1].index))
                 .chain(
                     s.links

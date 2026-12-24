@@ -371,6 +371,9 @@ impl<P: WorldPos3> World3dCore<P> {
         finite(v.is_finite())?;
         if self.s.gravity != v {
             self.wake_all()?;
+            for body in &mut self.s.sets.awake_set.sims {
+                body.sleep = 0.;
+            }
             self.s.gravity = v;
         }
         Ok(())
@@ -737,6 +740,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 include(sh.data())?;
             }
         }
+        finite(self.shifted_velocity(s, center).is_finite())?;
         if m == 0. {
             return Ok((center, 0., inertia));
         }
@@ -761,7 +765,22 @@ impl<P: WorldPos3> World3dCore<P> {
             }
         }
     }
+    fn shifted_velocity(&self, s: BodySlot, center: Vec3) -> Vec3 {
+        let b = self.s.sim(s);
+        let v = self.s.state(s);
+        mask(
+            v.lin_vel + v.ang_vel.cross(b.rotation.rotate(center - b.center)),
+            s.locked_axes().0,
+        )
+    }
     fn commit_mass(&mut self, s: BodySlot, mass: (Vec3, f32, SymMat3)) {
+        if s.body_type() == BodyType::Dynamic
+            && s.set_index == SET_AWAKE
+            && self.s.sim(s).center != mass.0
+        {
+            self.s.sets.awake_set.states[s.local_index as usize].lin_vel =
+                self.shifted_velocity(s, mass.0);
+        }
         let b = self.s.sim_mut(s);
         (b.center, b.inv_mass, b.inertia) = mass;
         let id = b.id;

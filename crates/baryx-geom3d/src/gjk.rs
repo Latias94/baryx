@@ -120,7 +120,7 @@ pub(crate) fn convex(s: &Shape3d, mode: SimdMode) -> Option<ShapeSupport<'_>> {
         Shape3d::Cylinder(x) => x,
         Shape3d::ConvexHull(x) => return Some(ShapeSupport::Hull(x, mode)),
         Shape3d::Scaled(s) => return convex(s.shape(), mode),
-        Shape3d::HeightField(_) | Shape3d::TriMesh(_) => return None,
+        Shape3d::HeightField(_) | Shape3d::Voxels(_) | Shape3d::TriMesh(_) => return None,
     }))
 }
 

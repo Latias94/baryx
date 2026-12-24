@@ -98,6 +98,9 @@ fn sleeping_dynamic_prediction_matches_stationary_step_bits() {
     let mut w = World3d::try_with_config(-Vec3::Y * 0.03125, SolverConfig::default()).unwrap();
     let (id, _) = add(&mut w, BodyDesc3d::dynamic_at(Vec3::X), ball());
     w.step(0.5).unwrap();
+    // A slow free fall no longer parks the body automatically.
+    assert_eq!(w.is_body_awake(id), Some(true));
+    w.set_body_sleeping(id, true).unwrap();
     assert_eq!(w.is_body_awake(id), Some(false));
     let before = w.body_transform(id).unwrap();
     let (linear, angular) = w.try_predicted_step_velocity(id, 0.5).unwrap();

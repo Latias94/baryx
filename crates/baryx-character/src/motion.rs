@@ -387,10 +387,19 @@ pub(crate) fn step<V: Vector, P: Position<V>>(
 
     let wanted = ((wish - carry_velocity) * dt).lateral(cfg.up);
     let heading = wanted.unit();
-    let progress = |point: P| point.difference(initial.position).dot(heading);
+    let progress =
+        |point: P| (point.difference(initial.position) - carry_velocity * dt).dot(heading);
     if assists.walk_stairs
         && can_step(cfg, initial, wanted)
         && progress(position) + cfg.tolerance < wanted.length()
+        && scratch.impacts.iter().any(|impact| {
+            let hit = impact.hit;
+            // A rounded stair edge can inherit the walkable top's surface normal
+            // while its contact normal still blocks forward motion.
+            (cfg.steep(hit.contact.surface_normal)
+                || hit.contact.normal.dot(hit.contact.surface_normal) < 0.99999)
+                && hit.normal().dot(heading) < 0.
+        })
         && let Some((raised, mut hit)) = stairs(cfg, initial.position, wanted, scene)?
         && progress(raised) > progress(position) + cfg.tolerance
     {
@@ -697,16 +706,34 @@ fn slide<V: Vector, P: Position<V>, S: Scene<V, P>>(
     let mut wish = travel.wish;
     let mut landed = travel.support.is_some();
     let carrier_for = |body| travel.carrier.filter(|carry| carry.surface.body == body);
-    for &hit in scratch
+    let surface_velocity =
+        |scene: &S, contact: CharacterContact<V, P>| match carrier_for(contact.body) {
+            Some(carry) => Ok(carry.velocity),
+            None => point_velocity(scene, contact, Some(travel.dt)),
+        };
+    // Distant candidates must not consume the contact budget before touching ones.
+    let touching = scratch
         .hits
         .iter()
-        .filter(|hit| hit.contact.separation <= cfg.band())
-        .take(cfg.max_hits)
-    {
+        .filter(|hit| hit.contact.separation <= cfg.band());
+    let approaching = scratch
+        .hits
+        .iter()
+        .filter(|hit| hit.contact.separation > cfg.band());
+    for &hit in touching.chain(approaching).take(cfg.max_hits) {
         let hit = ledge_normal(cfg, hit, travel.support);
         let body = hit.contact.body;
-        let carrier = carrier_for(body);
-        let carry = carrier.map_or(V::ZERO, |carry| carry.velocity);
+        let carry = surface_velocity(scene, hit.contact)?;
+        if hit.contact.separation > cfg.band() {
+            // Allow an approaching obstacle to close the gap up to the skin.
+            // This also runs when the character has no displacement to cast.
+            let normal = hit.normal();
+            let minimum = normal.dot(carry) - (hit.contact.separation - cfg.padding) / travel.dt;
+            if carrier_for(body).is_none() && minimum > 0. && hit.confirmed() {
+                scratch.constraints.add(normal, minimum, cfg.constraints);
+            }
+            continue;
+        }
         let relative = travel.wish - carry;
         if travel
             .support
@@ -726,7 +753,6 @@ fn slide<V: Vector, P: Position<V>, S: Scene<V, P>>(
             continue;
         }
         previous = Some((body, normal));
-        let relative = block_relative(cfg, scene, hit, relative, carrier.is_some(), travel.dt)?;
         add_block(cfg, &mut scratch.constraints, hit, carry, relative);
     }
     let mut remaining = travel.dt;
@@ -791,20 +817,12 @@ fn slide<V: Vector, P: Position<V>, S: Scene<V, P>>(
         }
         let hit = ledge_normal(cfg, hit, support);
         record_impact(&mut scratch.impacts, hit, velocity);
-        let carrier = carrier_for(hit.contact.body);
-        let carry = carrier.map_or(V::ZERO, |carry| carry.velocity);
+        let carry = surface_velocity(scene, hit.contact)?;
         if !landed && landing(cfg, hit, velocity - carry) {
             wish = on_slope(wish - carry, cfg.up, hit.contact.surface_normal) + carry;
             landed = true;
         }
-        let relative = block_relative(
-            cfg,
-            scene,
-            hit,
-            velocity - carry,
-            carrier.is_some(),
-            travel.dt,
-        )?;
+        let relative = velocity - carry;
         if budget == 0 || !add_block(cfg, &mut scratch.constraints, hit, carry, relative) {
             return Ok((position, V::ZERO));
         }
@@ -812,21 +830,6 @@ fn slide<V: Vector, P: Position<V>, S: Scene<V, P>>(
         remaining *= 1. - safe;
     }
     Ok((position, V::ZERO))
-}
-
-fn block_relative<V: Vector, P: Position<V>>(
-    cfg: Tuning<V>,
-    scene: &impl Scene<V, P>,
-    hit: Hit<V, P>,
-    relative: V,
-    carried: bool,
-    dt: f32,
-) -> Result<V> {
-    if !carried && cfg.steep(hit.contact.surface_normal) && hit.normal().dot(cfg.up) > 1e-3 {
-        Ok(relative - point_velocity(scene, hit.contact, Some(dt))?)
-    } else {
-        Ok(relative)
-    }
 }
 
 fn record_impact<V: Vector, P: Copy>(impacts: &mut Vec<Impact<V, P>>, hit: Hit<V, P>, velocity: V) {
@@ -906,7 +909,6 @@ fn same_ledge<V: Vector, P: Position<V>>(
     edge: CharacterContact<V, P>,
 ) -> bool {
     face.shape == edge.shape
-        && face.subshape == edge.subshape
         && edge.normal.dot(face.surface_normal) > 1e-3
         && edge.normal.dot(cfg.up) > 1e-3
         && edge

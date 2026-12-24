@@ -119,6 +119,10 @@ pub fn cmp_cast_hit_3d(a: &ShapeCastHit3d, b: &ShapeCastHit3d) -> Ordering {
         .total_cmp(&(b.fraction + 0.))
         .then((a.separation + 0.).total_cmp(&(b.separation + 0.)))
         .then(a.target_id.cmp(&b.target_id))
+        .then(
+            (b.surface_normal.dot(b.contact_normal) + 0.)
+                .total_cmp(&(a.surface_normal.dot(a.contact_normal) + 0.)),
+        )
         .then(a.subshape.cmp(&b.subshape))
         .then(a.feature.cmp(&b.feature))
 }
@@ -506,6 +510,7 @@ impl Motion<'_> {
         };
         match b {
             Shape3d::HeightField(h) => h.visit(self.bounds(), mode, face),
+            Shape3d::Voxels(v) => v.visit(self.bounds(), mode, face),
             Shape3d::TriMesh(m) => {
                 m.bvh()
                     .query_aabb_with(self.bounds(), CollisionFilter::ALL, mode, |i| {
@@ -535,6 +540,21 @@ pub fn cast_shape_heightfield_3d(
     let motion = Motion::new(a, ta, d, Vec3::ZERO, tb, max_fraction, 64, mode)?;
     let mut best = None;
     hf.visit(motion.bounds(), mode, |f| motion.test_face(f, &mut best));
+    best
+}
+/// Linear convex cast against exposed voxel faces.
+pub fn cast_shape_voxels_3d(
+    a: &Shape3d,
+    ta: Transform3,
+    d: Vec3,
+    grid: &crate::VoxelGrid3d,
+    tb: Transform3,
+    max_fraction: f32,
+    mode: SimdMode,
+) -> Option<ShapeCastHit3d> {
+    let motion = Motion::new(a, ta, d, Vec3::ZERO, tb, max_fraction, 64, mode)?;
+    let mut best = None;
+    grid.visit(motion.bounds(), mode, |f| motion.test_face(f, &mut best));
     best
 }
 const EPS: f32 = 2.0e-6;
@@ -651,8 +671,20 @@ impl<'a> Motion<'a> {
         let a = convex(self.shape, self.mode)?;
         let angle = self.angular.length();
         let target_angle = self.target_angular.length();
-        let spin =
-            angle as f64 * self.radius as f64 + target_angle as f64 * self.target_radius as f64;
+        // A centered sphere only sweeps its pivot arm. Keep the full spatial
+        // radius for the mesh query bounds, including the sphere itself.
+        let angular_radius = |shape: &Shape3d, radius: f32, arm: Vec3| {
+            if matches!(shape.baked(), Shape3d::Sphere(s) if s.center == Vec3::ZERO) {
+                arm.length()
+            } else {
+                radius
+            }
+        };
+        let radius = angular_radius(self.shape, self.radius, self.arm);
+        let target_radius = solid.map_or(self.target_radius, |shape| {
+            angular_radius(shape, self.target_radius, self.target_arm)
+        });
+        let spin = angle as f64 * radius as f64 + target_angle as f64 * target_radius as f64;
         let motion = wide(self.d);
         let start = wide(self.start.p);
         let offset = self.target_position.sub(start);
@@ -753,6 +785,29 @@ impl<'a> Motion<'a> {
                     n = -m.normal;
                     feature = p.feature_id;
                     gap = p.separation;
+                    // Keep the feature for ordering, but center equal-depth solid
+                    // patches with uniform normal velocity. A single terrain triangle
+                    // may cover only part of a patch at a shared vertex.
+                    if face.is_none()
+                        && m.points().len() > 1
+                        && self.angular.cross(n) == Vec3::ZERO
+                        && self.target_angular.cross(n) == Vec3::ZERO
+                    {
+                        let mut count = 0.;
+                        let mut sum_a = Vec3::ZERO;
+                        let mut sum_b = Vec3::ZERO;
+                        for point in m.points() {
+                            if abs_f32(point.separation - gap) <= 8. * f32::EPSILON {
+                                sum_a += point.local_anchor_a;
+                                sum_b += point.local_anchor_b;
+                                count += 1.;
+                            }
+                        }
+                        if count > 1. {
+                            x = world(qa, sum_a * (1. / count));
+                            y = world(tb, sum_b * (1. / count));
+                        }
+                    }
                 } else if face.is_some() {
                     return None;
                 } else {
@@ -933,7 +988,7 @@ pub fn project_point_3d(
             }
         }
         Shape3d::Scaled(s) => return project_point_3d(s.shape(), tf, point, _mode),
-        Shape3d::TriMesh(_) | Shape3d::HeightField(_) => {
+        Shape3d::TriMesh(_) | Shape3d::HeightField(_) | Shape3d::Voxels(_) => {
             let p = crate::precision::rotate(tf.q.conjugate(), wide(point).sub(wide(tf.p)));
             let mut best = (f64::INFINITY, p, Vec3::Y);
             let mut subshape = 0;
@@ -970,6 +1025,7 @@ pub fn project_point_3d(
                     }
                 }
                 Shape3d::HeightField(h) => h.visit(h.local_aabb(), _mode, project),
+                Shape3d::Voxels(v) => v.visit(v.local_aabb(), _mode, project),
                 _ => (),
             }
             let distance = crate::precision::sqrt(best.0) as f32;

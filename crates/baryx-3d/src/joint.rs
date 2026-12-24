@@ -142,21 +142,20 @@ impl Joint {
     }
     #[inline]
     pub(crate) fn solve(&mut self, a: &mut Rigid, b: &mut Rigid, h: f32, phase: Phase) {
-        let ra = self.ra;
-        let rb = self.rb;
+        let ra = a.state.delta_rot.rotate(self.ra);
+        let rb = b.state.delta_rot.rotate(self.rb);
         if matches!(self.kind, JointKind3d::Fixed | JointKind3d::Revolute(..)) {
             let p = if matches!(phase, Phase::Warm) {
                 self.linear
             } else {
                 let v = b.velocity_at(rb) - a.velocity_at(ra);
+                let mass = anchor_mass(a, b, ra, rb);
                 let dp = if matches!(phase, Phase::Relax) {
-                    self.mass.mul_vec3(-v)
+                    mass.mul_vec3(-v)
                 } else {
                     let s = self.soft;
-                    let gap = self.base
-                        + (b.state.delta_pos - a.state.delta_pos)
-                        + (b.state.delta_rot.rotate(rb) - a.state.delta_rot.rotate(ra));
-                    self.mass.mul_vec3(v + gap * s.bias_rate) * (-s.mass_scale)
+                    let gap = self.base + (b.state.delta_pos - a.state.delta_pos) + (rb - ra);
+                    mass.mul_vec3(v + gap * s.bias_rate) * (-s.mass_scale)
                         - self.linear * s.impulse_scale
                 };
                 self.linear = (self.linear + dp).flush_subnormal();
@@ -164,18 +163,22 @@ impl Joint {
             };
             apply(a, b, ra, rb, p);
         }
-        self.solve_remaining(a, b, h, phase);
+        self.solve_remaining(a, b, ra, rb, h, phase);
     }
-    fn solve_remaining(&mut self, a: &mut Rigid, b: &mut Rigid, h: f32, phase: Phase) {
+    fn solve_remaining(
+        &mut self,
+        a: &mut Rigid,
+        b: &mut Rigid,
+        ra: Vec3,
+        rb: Vec3,
+        h: f32,
+        phase: Phase,
+    ) {
         use JointKind3d::*;
         let warm = matches!(phase, Phase::Warm);
         let relax = matches!(phase, Phase::Relax);
         let s = if relax { Softness::RIGID } else { self.soft };
-        let ra = self.ra;
-        let rb = self.rb;
-        let gap = self.base
-            + (b.state.delta_pos - a.state.delta_pos)
-            + (b.state.delta_rot.rotate(rb) - a.state.delta_rot.rotate(ra));
+        let gap = self.base + (b.state.delta_pos - a.state.delta_pos) + (rb - ra);
         let qa = a.orientation() * self.frame.local_rot_a;
         let qb = b.orientation() * self.frame.local_rot_b;
         let err = angular_error(qa, qb);
@@ -200,28 +203,27 @@ impl Joint {
             let mut p = self.linear;
             let mut l = self.angular;
             if !warm {
+                let mass = anchor_mass(a, b, ra, rb);
                 self.linear = bounded(
-                    p + self
-                        .mass
-                        .mul_vec3(qa.rotate(v) - (b.velocity_at(rb) - a.velocity_at(ra))),
+                    p + mass.mul_vec3(qa.rotate(v) - (b.velocity_at(rb) - a.velocity_at(ra))),
                     f * h,
                 );
+                p = self.linear - p;
+            }
+            apply(a, b, ra, rb, p);
+            if !warm {
                 self.angular = bounded(
                     l + self
                         .angular_mass
                         .mul_vec3(qa.rotate(w) - (b.state.ang_vel - a.state.ang_vel)),
                     t * h,
                 );
-                p = self.linear - p;
                 l = self.angular - l;
             }
-            apply(a, b, ra, rb, p);
             torque(a, b, l);
             return;
         }
         // d(n.gap)/dt includes (omega_a x n).gap for axes attached to A.
-        let ra = a.state.delta_rot.rotate(ra);
-        let rb = b.state.delta_rot.rotate(rb);
         let ra = if matches!(self.kind, Prismatic(..) | Generic6Dof(_)) {
             ra + gap
         } else {
@@ -285,6 +287,11 @@ impl Joint {
             spec
         } else {
             [JointAxis3d::Free; 6]
+        };
+        let coincident = if matches!(self.kind, Distance(0., _)) && gap.length() <= 1e-8 {
+            Some(b.velocity_at(rb) - a.velocity_at(ra))
+        } else {
+            None
         };
         let mut row = |index: usize, n: Vec3, angular: bool, x: f32, axis: JointAxis3d| {
             let cache = &mut self.rows[index];
@@ -371,15 +378,17 @@ impl Joint {
         match self.kind {
             Distance(min, max) => {
                 let len = gap.length();
-                let n = if len > 1e-8 {
+                let n = if let Some(dv) = coincident {
+                    if max <= 0. || dv.length() * h <= max {
+                        self.rows[0] = 0.;
+                        return;
+                    }
+                    dv.normalize_or_zero()
+                } else if len > 1e-8 {
                     gap * (1.0 / len)
                 } else {
                     qa.rotate(Vec3::X)
                 };
-                if min == 0. && len <= 1e-8 {
-                    self.rows[0] = 0.;
-                    return;
-                }
                 row(
                     0,
                     n,
@@ -405,6 +414,11 @@ impl Joint {
             }
             Generic6Dof(_) => axes = generic,
             _ => return,
+        }
+        for axis in &mut axes[3..] {
+            if matches!(*axis, JointAxis3d::Limited(lo, hi) if hi - lo >= TAU - 1e-5) {
+                *axis = JointAxis3d::Free;
+            }
         }
         let relative = qa.inv_mul(if qa.dot(qb) < 0. { -qb } else { qb });
         // Project the servo first. The limit row gets the last word even when

@@ -80,7 +80,9 @@ pub use foundation::{
     id::{BodyId, JointId, ShapeId},
     simd::SimdMode,
 };
-pub use geom::{Box3d, Capsule3d, ConvexHull3d, Cylinder3d, Shape3d, Sphere3d, TriMesh3d};
+pub use geom::{
+    Box3d, Capsule3d, ConvexHull3d, Cylinder3d, Shape3d, Sphere3d, TriMesh3d, VoxelGrid3d,
+};
 #[cfg(feature = "articulation")]
 pub mod articulation;
 #[cfg(feature = "articulation")]
@@ -110,6 +112,7 @@ pub use world::{
     UserConstraint, UserConstraint3d, UserConstraintId, World3d, World3dCore,
     World3dCoreCheckpoint, World3dSnapshot, WorldPointProjection3d, WorldRayHit3d,
     WorldShapeCastHit3d, prepare_static_chunk_heightfield, prepare_static_chunk_mesh,
+    prepare_static_chunk_voxels,
 };
 #[cfg(feature = "f64-world")]
 pub use world::{World3dF64, World3dF64CoreCheckpoint, World3dF64Snapshot};

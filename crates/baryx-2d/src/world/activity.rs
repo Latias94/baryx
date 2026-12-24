@@ -41,6 +41,24 @@ impl World2d {
                 self.wake_queue.push(c.body_a.index as usize);
             }
         }
+        if self
+            .body_slots
+            .get(id.index as usize)
+            .is_some_and(|slot| slot.body_type() == BodyType::Static)
+        {
+            self.wake_joint_neighbors(id);
+        } else {
+            self.flush_wakes();
+        }
+    }
+    pub(super) fn wake_joint_neighbors(&mut self, id: BodyId) {
+        for j in &self.joints {
+            if j.alive && j.desc.body_a == id {
+                self.wake_queue.push(j.desc.body_b.index as usize);
+            } else if j.alive && j.desc.body_b == id {
+                self.wake_queue.push(j.desc.body_a.index as usize);
+            }
+        }
         self.flush_wakes();
     }
     pub(super) fn flush_wakes(&mut self) {
@@ -273,6 +291,35 @@ impl World2d {
         }
         self.flush_wakes();
     }
+    // Support and powered drives propagate through the whole connected island.
+    pub(super) fn classify_sleep(&mut self) {
+        self.sleep_flags.clear();
+        self.sleep_flags
+            .resize(self.active.len(), SleepFlags::default());
+        let root = |id: BodyId| self.islands.island_root(self.dense[id.index as usize]);
+        let mut edge = |a, b, motor| {
+            let (ra, rb) = (root(a), root(b));
+            if let Some(flags) = self.sleep_flags.get_mut(ra.min(rb) as usize) {
+                flags.supported |= ra == u32::MAX || rb == u32::MAX;
+                flags.driven |= motor;
+            }
+        };
+        for c in &self.contacts {
+            // A touching wall with no load cannot support a falling body.
+            if !c.is_sensor && c.total_normal_impulse > 0. {
+                edge(c.body_a, c.body_b, false);
+            }
+        }
+        for &i in &self.active_joints {
+            let j = &self.joints[i].desc;
+            let motor = matches!(j.kind,
+                JointKind2d::Revolute {enable_motor: true, motor_speed, max_motor_torque: effort, ..}
+                | JointKind2d::Prismatic {enable_motor: true, motor_speed, max_motor_force: effort, ..}
+                if motor_speed != 0. && effort > 0.);
+            edge(j.body_a, j.body_b, motor);
+        }
+    }
+
     pub(super) fn connect_active(&mut self, sleep: bool) -> Result<(), PhysicsError> {
         self.islands.try_begin_frame(self.active.len())?;
         for (d, &i) in self.active.iter().enumerate() {

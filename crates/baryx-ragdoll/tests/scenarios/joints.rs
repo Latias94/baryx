@@ -286,3 +286,45 @@ fn slot_reuse_and_live_reactivation_discard_pending_force_and_torque() {
         assert_eq!(run(Some(true)), fresh);
     }
 }
+
+#[test]
+fn wide_twist_with_swing_tracks_the_legal_arc() {
+    for tilt in [0., 0.12] {
+        let swing = Quat::from_axis_angle(Vec3::Y, tilt);
+        let initial = swing * Quat::from_axis_angle(Vec3::X, -2.);
+        let goal = swing * Quat::from_axis_angle(Vec3::X, 2.);
+        let asset = pair(
+            SwingTwist {
+                swing: 0.2,
+                twist: (-2.5, 2.5),
+            },
+            initial,
+        );
+        let result = track(asset.clone(), goal);
+        assert!(
+            (result.twist_angle(Vec3::X) - 2.).abs() < 0.01 && result.dot(goal).abs() > 0.9999,
+            "{result:?}"
+        );
+        #[cfg(feature = "articulation")]
+        {
+            let mut world = World3d::new();
+            world.set_gravity(Vec3::ZERO).unwrap();
+            let gains = asset.bones()[1].joint.unwrap().drive;
+            let tree =
+                baryx_ragdoll::ArticulatedRagdoll3d::spawn(&mut world, asset, drop_pose()).unwrap();
+            tree.set_active_target(&mut world, &target(goal), gains)
+                .unwrap();
+            for _ in 0..180 {
+                world.step(DT).unwrap();
+            }
+            let result = world
+                .articulation_joint_state(tree.link_ids()[1])
+                .unwrap()
+                .orientation;
+            assert!(
+                (result.twist_angle(Vec3::X) - 2.).abs() < 0.01 && result.dot(goal).abs() > 0.9999,
+                "{result:?}"
+            );
+        }
+    }
+}

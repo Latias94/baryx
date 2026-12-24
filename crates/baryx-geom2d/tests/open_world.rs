@@ -257,17 +257,20 @@ fn chain_ghost_and_mirror_orientation() {
                 .cast(&ball(), at(q - n * 2.), n * 3., T::default(), 1., MODE)
                 .is_none()
         );
-        for x in [-0.01, 0., 0.5, 0.99, 1.01] {
-            let h = scaled
-                .cast(
+        // Only the owning edge should report each cast, including exact seams.
+        for x in [-0.01, 0., 0.5, 0.99, 1., 1.01] {
+            let mut hits = [-1., 0., 1.].into_iter().filter_map(|offset| {
+                scaled.cast(
                     &ball(),
                     at(n * 2. + V::X * (x * s.x)),
                     -n * 3.,
-                    T::default(),
+                    at(V::X * (offset * s.x)),
                     1.,
                     MODE,
                 )
-                .unwrap();
+            });
+            let h = hits.next().unwrap();
+            assert!(hits.next().is_none());
             assert_eq!(h.contact_normal, n);
             assert_eq!(h.surface_normal, n);
             near(h.fraction, 0.5);

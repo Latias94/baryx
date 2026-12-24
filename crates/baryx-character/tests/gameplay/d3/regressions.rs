@@ -550,3 +550,59 @@ fn support_velocity_overflow_is_atomic() {
     player.capture_state(&mut after);
     assert_eq!(before, after);
 }
+
+#[test]
+fn walking_against_carrier_preserves_relative_progress_without_stairs() {
+    let mut world = World3d::new();
+    let platform = moving_platform(&mut world, Vec3::new(5., 0.25, 5.));
+    world
+        .set_body_linear_velocity(platform, -Vec3::X * 4.)
+        .unwrap();
+    world.sync_queries().unwrap();
+    let mut player =
+        CharacterVirtual3d::new(CharacterSettings3d::default(), Vec3::Y * 0.8).unwrap();
+    walk(
+        &mut player,
+        &world,
+        DT,
+        Vec3::X * 2.,
+        &mut CommandBuffer3d::default(),
+    );
+    assert_eq!(player.ground_body(), Some(platform));
+    assert!(
+        (player.position().x + 2. * DT).abs() < 1e-5,
+        "{:?}",
+        player.position()
+    );
+}
+
+#[test]
+fn incoming_wall_pushes_stationary_character() {
+    for gap in [0., 0.06] {
+        let mut world = World3d::new();
+        let start = -Vec3::X * (0.5 + gap);
+        let wall = world.create_body(BodyDesc3d::kinematic_at(start)).unwrap();
+        world
+            .attach_shape(wall, ShapeDesc3d::new(cuboid(Vec3::new(0.25, 2., 2.))))
+            .unwrap();
+        world
+            .set_kinematic_target(wall, start + Vec3::X * 0.1, Quat::IDENTITY)
+            .unwrap();
+        world.sync_queries().unwrap();
+        let mut player = CharacterVirtual3d::new(
+            CharacterSettings3d::new(cuboid(Vec3::splat(0.25))),
+            Vec3::ZERO,
+        )
+        .unwrap();
+        player
+            .update(
+                DT,
+                Vec3::ZERO,
+                &world.query_view().unwrap(),
+                &mut CommandBuffer3d::default(),
+            )
+            .unwrap();
+        let x = player.position().x;
+        assert!(x >= 0.1 - gap - 1e-5 && x <= 0.121 - gap, "{gap} {x}");
+    }
+}

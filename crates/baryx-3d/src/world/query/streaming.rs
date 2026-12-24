@@ -44,6 +44,13 @@ pub fn prepare_static_chunk_heightfield(
 ) -> Res<Arc<StaticChunkBlob3d>> {
     prepare(Shape3d::HeightField(grid.into()), origin)
 }
+/// Prepare an immutable voxel chunk with an origin in global meters.
+pub fn prepare_static_chunk_voxels(
+    grid: impl Into<Arc<VoxelGrid3d>>,
+    origin: DVec3,
+) -> Res<Arc<StaticChunkBlob3d>> {
+    prepare(Shape3d::Voxels(grid.into()), origin)
+}
 fn prepare(shape: Shape3d, origin: DVec3) -> Res<Arc<StaticChunkBlob3d>> {
     let bounds = shape.compute_aabb(Transform3::default());
     let area = Aabb3::from_f64_offset(bounds, origin);

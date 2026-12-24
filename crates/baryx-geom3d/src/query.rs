@@ -20,9 +20,9 @@ pub struct ShapeRayHit3d {
     pub normal: Vec3,
     /// World intersection point.
     pub point: Vec3,
-    /// Compacted mesh index or packed heightfield triangle ID.
+    /// Compacted mesh index or packed terrain triangle ID.
     pub triangle_index: Option<u32>,
-    /// Stable original triangle ordinal or packed heightfield triangle ID. Zero for solids.
+    /// Stable original triangle ordinal or packed terrain triangle ID. Zero for solids.
     pub subshape_id: u32,
 }
 /// Tests containment including boundaries. Open triangle surfaces have no solid interior.
@@ -61,7 +61,7 @@ pub fn point_in_shape_3d(shape: &Shape3d, tf: Transform3, point: Vec3) -> bool {
                 })
         }
         Shape3d::Scaled(s) => point_in_shape_3d(s.shape(), tf, point),
-        Shape3d::HeightField(_) | Shape3d::TriMesh(_) => false,
+        Shape3d::HeightField(_) | Shape3d::Voxels(_) | Shape3d::TriMesh(_) => false,
     }
 }
 pub(crate) fn hull_edges(h: &ConvexHull3d) -> impl Iterator<Item = (Vec3, Vec3)> + '_ {
@@ -185,6 +185,7 @@ pub fn raycast_shape_3d(
             }
             Shape3d::Scaled(s) => return s.raycast(tf, ray, simd_mode),
             Shape3d::HeightField(h) => return crate::raycast_heightfield_3d(h, tf, ray, ray.max_t),
+            Shape3d::Voxels(v) => return crate::raycast_voxels_3d(v, tf, ray, ray.max_t),
             Shape3d::TriMesh(m) => {
                 // BVH traversal operates in normalized f32 distance units.
                 let o = local(tf, ray.origin);

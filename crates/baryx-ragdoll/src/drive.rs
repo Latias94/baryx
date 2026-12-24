@@ -35,6 +35,14 @@ impl AngularMotion {
     }
 }
 
+// Factor q = swing * twist and choose the branch centered on the joint limits.
+pub(crate) fn swing_and_twist(q: Quat, (lo, hi): (f32, f32)) -> (Quat, f32) {
+    let angle = q.twist_angle(Vec3::X);
+    let mid = 0.5 * (lo + hi);
+    let swing = (q * Quat::from_axis_angle(Vec3::X, -angle)).normalize();
+    (swing, mid + wrap_pi(angle - mid))
+}
+
 pub(crate) fn joint_impulse(
     joint: RagdollJointDesc3d,
     [parent, child]: [AngularMotion; 2],
@@ -51,28 +59,31 @@ pub(crate) fn joint_impulse(
         && gains.max_torque > 0.0
     {
         let relative = parent_frame.inv_mul(child_frame).normalize();
-        let hinge = match joint.limits {
+        let (hinge, error) = match joint.limits {
             RagdollJointLimits3d::Revolute { angle }
             | RagdollJointLimits3d::SwingTwist {
                 swing: 0.0,
                 twist: angle,
-            } => Some((parent_frame.rotate(Vec3::X), angle)),
-            _ => None,
-        };
-        let error = if let Some((axis, (lo, hi))) = hinge {
-            // The shortest arc can cross a hard stop. Stay on the interval's branch.
-            let mid = 0.5 * (lo + hi);
-            let unwrap = |q: Quat| mid + wrap_pi(q.twist_angle(Vec3::X) - mid);
-            axis * (unwrap(target) - unwrap(relative))
-        } else {
-            parent_frame.rotate(rotvec(target * relative.conjugate()))
+            } => {
+                let axis = parent_frame.rotate(Vec3::X);
+                let mid = 0.5 * (angle.0 + angle.1);
+                let unwrap = |q: Quat| mid + wrap_pi(q.twist_angle(Vec3::X) - mid);
+                (Some(axis), axis * (unwrap(target) - unwrap(relative)))
+            }
+            RagdollJointLimits3d::SwingTwist { twist, .. } => {
+                let (swing, angle) = swing_and_twist(relative, twist);
+                let (goal, desired) = swing_and_twist(target, twist);
+                let swing_error = rotvec(goal * swing.conjugate());
+                let twist_error = swing.rotate(Vec3::X) * (desired - angle);
+                (None, parent_frame.rotate(swing_error + twist_error))
+            }
         };
         // Evaluating the spring at the end of the tick adds h*k to implicit damping.
         let damping = gains.damping + dt * gains.stiffness;
         let rhs = error * gains.stiffness - relative_velocity * damping;
         let scale = dt * damping;
         finite(rhs.is_finite() && scale.is_finite())?;
-        let torque = if let Some((axis, _)) = hinge {
+        let torque = if let Some(axis) = hinge {
             let denom = 1.0 + scale * axis.dot(response.mul_vec3(axis));
             finite(denom.is_finite())?;
             axis * (axis.dot(rhs) / denom)

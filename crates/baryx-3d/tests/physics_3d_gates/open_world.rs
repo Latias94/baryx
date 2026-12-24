@@ -942,3 +942,251 @@ fn ray_collector_rejects_nearest_mounted_slab() {
         .unwrap();
     assert_eq!(hit.t, 3.5);
 }
+
+fn voxel_floor() -> Shape3d {
+    Shape3d::Voxels(
+        VoxelGrid3d::try_new([16, 1, 16], Vec3::splat(1.), vec![255; 32], None)
+            .unwrap()
+            .into(),
+    )
+}
+
+#[test]
+fn voxel_floor_supports_sleep_and_reflected_instances() {
+    for mirrored in [false, true] {
+        let mut w = World3d::new();
+        let (floor, origin) = if mirrored {
+            (
+                Shape3d::Scaled(
+                    ScaledShape3d::try_new(voxel_floor(), Vec3::new(1., -2., 1.))
+                        .unwrap()
+                        .into(),
+                ),
+                Vec3::ZERO,
+            )
+        } else {
+            (voxel_floor(), -Vec3::Y)
+        };
+        let mut bodies = vec![];
+        for (i, shape) in [
+            unit(),
+            ball(),
+            ShapeDesc3d::new(Shape3d::Capsule(
+                Capsule3d::try_vertical(0.25, 0.25).unwrap(),
+            )),
+            ShapeDesc3d::new(Shape3d::Cylinder(Cylinder3d::try_new(0.5, 0.4).unwrap())),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let at = Vec3::new(2. + i as f32 * 3., 1., 8.);
+            bodies.push(add(&mut w, BodyDesc3d::dynamic_at(at), shape).0);
+        }
+        assert_eq!(
+            w.attach_shape(bodies[0], ShapeDesc3d::new(floor.clone())),
+            Err(PhysicsError::ConcaveDynamicBody)
+        );
+        add(
+            &mut w,
+            BodyDesc3d::static_at(origin),
+            ShapeDesc3d::new(floor),
+        );
+        tick(&mut w, 180);
+        for (i, b) in bodies.into_iter().enumerate() {
+            let p = pos(&w, b);
+            assert!(
+                (p.y - 0.5).abs() < 0.01,
+                "body {i} at {p:?}, mirrored {mirrored}"
+            );
+            assert_eq!(
+                w.is_body_awake(b),
+                Some(false),
+                "body {i} at {p:?}, mirrored {mirrored}"
+            );
+        }
+    }
+}
+
+#[test]
+fn voxel_slide_across_twelve_seams_is_flat_and_bit_exact() {
+    let run = |simd_mode| {
+        let mut w = World3d::try_with_config(
+            -Vec3::Y * 9.81,
+            SolverConfig {
+                simd_mode,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        add(
+            &mut w,
+            BodyDesc3d::static_at(-Vec3::Y),
+            ShapeDesc3d::new(voxel_floor()),
+        );
+        let sliders = [(unit(), 4.), (ball(), 8.)].map(|(mut shape, z)| {
+            shape.friction = 0.;
+            let mut d = BodyDesc3d::dynamic_at(Vec3::new(1.25, 0.5, z));
+            d.linear_velocity = Vec3::X * 12.;
+            add(&mut w, d, shape).0
+        });
+        let mut trace = Vec::new();
+        for i in 1..=60 {
+            tick(&mut w, 1);
+            for b in sliders {
+                let p = pos(&w, b);
+                // Allow the normal solver settling distance, but no upward velocity or hop.
+                assert_eq!(w.body_velocity(b).unwrap().0.y, 0.);
+                assert!((0.4999..=0.5).contains(&p.y));
+                assert!(
+                    (p.x - (1.25 + 0.2 * i as f32)).abs() < 1e-4,
+                    "{simd_mode:?} {i} {b:?} {p:?}"
+                );
+            }
+            trace.push(digest(&w));
+        }
+        trace
+    };
+    let reference = run(SimdMode::Scalar4);
+    assert_eq!(reference, run(SimdMode::Wide4));
+    assert_eq!(reference, run(SimdMode::Auto));
+}
+
+#[test]
+fn voxel_wall_ray_and_cast_material_and_bullet_ccd() {
+    let mut w = world(Vec3::ZERO);
+    let wall = Arc::new(
+        VoxelGrid3d::try_new(
+            [1, 4, 4],
+            Vec3::splat(1.),
+            vec![255; 2],
+            Some((10..26).collect()),
+        )
+        .unwrap(),
+    );
+    let (_, id) = add(
+        &mut w,
+        BodyDesc3d::static_at(Vec3::ZERO),
+        ShapeDesc3d::new(Shape3d::Voxels(wall.clone())),
+    );
+    let p = Vec3::new(-2., 1.25, 2.75);
+    let ray = Ray3d {
+        origin: p,
+        dir: Vec3::X,
+        max_t: 2.,
+    };
+    let h = w.cast_ray(ray, ALL).unwrap().unwrap();
+    assert_eq!(
+        (h.shape_id, h.normal, h.t, h.point),
+        (id, -Vec3::X, 2., Vec3::new(0., 1.25, 2.75))
+    );
+    assert_eq!(
+        wall.decode_subshape_id(h.subshape_id),
+        Some((0, 1, 2, 0, 0))
+    );
+    assert_eq!(h.material(&w), Some(19));
+    for x in [0., 0.5] {
+        let hit = w
+            .cast_ray(
+                Ray3d {
+                    origin: Vec3::new(x, 1.25, 2.75),
+                    ..ray
+                },
+                ALL,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(!hit.started_inside);
+        assert_eq!(hit.t, if x == 0. { 0. } else { 0.5 });
+    }
+    let cast = w
+        .cast_shape(
+            &ball().shape,
+            Transform3 {
+                p,
+                q: Quat::IDENTITY,
+            },
+            Vec3::X * 4.,
+            ALL,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!((cast.shape, cast.material), (id, 19));
+    let mut d = BodyDesc3d::dynamic_at(p);
+    d.is_bullet = true;
+    d.linear_velocity = Vec3::X * 300.;
+    let b = add(&mut w, d, ball()).0;
+    tick(&mut w, 3);
+    let end = pos(&w, b);
+    assert!((end.x + 0.5).abs() < 0.01, "{end:?}");
+    assert!(w.body_velocity(b).unwrap().0.x.abs() < 0.01);
+}
+
+#[test]
+fn voxel_chunk_canonical_digest_and_stream_rewind() {
+    let build = |bits, mat| {
+        let grid = VoxelGrid3d::try_new([2, 1, 1], Vec3::splat(1.), vec![bits], Some(vec![mat, 5]))
+            .unwrap();
+        let mut w = World3d::new();
+        w.queue_static_chunk_mount(
+            0,
+            7,
+            1,
+            prepare_static_chunk_voxels(grid, DVec3::new(20., 0., 0.)).unwrap(),
+        )
+        .unwrap();
+        w
+    };
+    let mut w = build(3, 9);
+    assert_eq!(digest(&w), digest(&build(255, 9)));
+    assert_ne!(digest(&w), digest(&build(3, 8)));
+    assert_ne!(digest(&w), digest(&build(1, 9)));
+    w.commit_static_chunks().unwrap();
+    let ray = Ray3d {
+        origin: Vec3::new(20.5, 2., 0.5),
+        dir: -Vec3::Y,
+        max_t: 2.,
+    };
+    let hit = w.cast_ray(ray, ALL).unwrap().unwrap();
+    assert_eq!(hit.material(&w), Some(9));
+    let mut snap = World3dSnapshot::default();
+    w.capture_snapshot(&mut snap);
+    let mounted = digest(&w);
+    let remove = |w: &mut World3d| {
+        w.queue_static_chunk_unmount(w.step_index(), 7, 2).unwrap();
+        w.commit_static_chunks().unwrap();
+        assert!(w.static_chunk(7).is_none());
+        assert!(w.cast_ray(ray, ALL).unwrap().is_none());
+        assert_eq!(hit.material(w), None);
+        digest(w)
+    };
+    let removed = remove(&mut w);
+    w.restore_snapshot(&snap).unwrap();
+    assert_eq!(digest(&w), mounted);
+    assert_eq!(w.cast_ray(ray, ALL).unwrap().unwrap().material(&w), Some(9));
+    assert_eq!(remove(&mut w), removed);
+}
+
+#[test]
+fn voxel_chunk_weld_respects_cell_material() {
+    for material in [7, 8] {
+        let mut w = world(Vec3::ZERO);
+        let [left, right] = [(0., 7), (2., material)].map(|(x, m)| {
+            let grid = VoxelGrid3d::try_new([2, 1, 2], Vec3::splat(1.), vec![15], Some(vec![m; 4]))
+                .unwrap();
+            add(
+                &mut w,
+                BodyDesc3d::static_at(Vec3::new(x, -1., 0.)),
+                ShapeDesc3d::new(Shape3d::Voxels(grid.into())),
+            )
+            .1
+        });
+        let (_, sphere) = add(
+            &mut w,
+            BodyDesc3d::dynamic_at(Vec3::new(2.05, 0.49, 1.)),
+            ball(),
+        );
+        tick(&mut w, 1);
+        assert_eq!(w.manifold_count(left, sphere) > 0, material != 7);
+        assert_eq!(w.manifold_count(right, sphere), 1);
+    }
+}

@@ -813,6 +813,24 @@ pub(super) fn hash_shape(h: &mut CanonicalHasher, shape: &Shape3d) -> Res {
             h.push_vec3(v.scale())?;
             hash_shape(h, v.shape())?;
         }
+        Shape3d::Voxels(v) => {
+            h.push_u32(8);
+            for n in v.dims() {
+                h.push_u32(n);
+            }
+            h.push_vec3(v.voxel_size())?;
+            for &byte in v.occupied() {
+                h.push_u32(byte.into());
+            }
+            let [nx, ny, nz] = v.dims();
+            for z in 0..nz {
+                for y in 0..ny {
+                    for x in 0..nx {
+                        h.push_u32(v.cell_material(x, y, z).into());
+                    }
+                }
+            }
+        }
         Shape3d::HeightField(v) => {
             h.push_u32(6);
             h.push_u32(v.rows());

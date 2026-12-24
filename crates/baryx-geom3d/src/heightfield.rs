@@ -218,27 +218,7 @@ impl HeightField3d {
     }
     /// Conservative transformed sample bounds.
     pub fn world_aabb(&self, tf: Transform3) -> Aabb3 {
-        if !valid_tf(tf) {
-            return Aabb3::EMPTY;
-        }
-        let b = self.bounds;
-        let mut out = Aabb3::EMPTY;
-        // Rotate the corners explicitly to avoid cancellation on thin axes.
-        for x in [b.min.x, b.max.x] {
-            for y in [b.min.y, b.max.y] {
-                for z in [b.min.z, b.max.z] {
-                    let v = rotate(tf.q, wide(Vec3::new(x, y, z)));
-                    out = out.union(crate::precision::outward(v, v));
-                }
-            }
-        }
-        if tf.q.x != 0. || tf.q.y != 0. || tf.q.z != 0. {
-            let e = out.min.abs().max(out.max.abs());
-            let pad = Vec3::splat(12. * f32::EPSILON * max_f32(e.x, max_f32(e.y, e.z)));
-            out.min -= pad;
-            out.max += pad;
-        }
-        Aabb3::from_f64_offset(out, wide(tf.p))
+        grid_world_aabb(self.bounds, tf)
     }
     fn cell(&self, x: u32, z: u32) -> Option<u32> {
         (x < self.cols - 1 && z < self.rows - 1).then(|| z * (self.cols - 1) + x)
@@ -334,6 +314,34 @@ impl HeightField3d {
             });
     }
 }
+pub(crate) fn grid_world_aabb(b: Aabb3, tf: Transform3) -> Aabb3 {
+    if !valid_tf(tf) {
+        return Aabb3::EMPTY;
+    }
+    let mut out = Aabb3::EMPTY;
+    // Rotate the corners explicitly to avoid cancellation on thin axes.
+    for x in [b.min.x, b.max.x] {
+        for y in [b.min.y, b.max.y] {
+            for z in [b.min.z, b.max.z] {
+                let v = rotate(tf.q, wide(Vec3::new(x, y, z)));
+                out = out.union(crate::precision::outward(v, v));
+            }
+        }
+    }
+    if tf.q.x != 0. || tf.q.y != 0. || tf.q.z != 0. {
+        let e = out.min.abs().max(out.max.abs());
+        let pad = Vec3::splat(12. * f32::EPSILON * max_f32(e.x, max_f32(e.y, e.z)));
+        out.min -= pad;
+        out.max += pad;
+    }
+    Aabb3::from_f64_offset(out, wide(tf.p))
+}
+
+enum Grid<'a> {
+    Heights(&'a HeightField3d),
+    Voxels(&'a crate::VoxelGrid3d),
+}
+
 // Project along the dominant axis. Shared vertices use exactly the same shear,
 // so reversing a shared edge only negates its determinant. Defer division to
 // preserve zero edge functions for rays aimed directly at a vertex.
@@ -444,6 +452,23 @@ pub fn raycast_heightfield_3d(
     ray: Ray3d,
     max_t: f32,
 ) -> Option<ShapeRayHit3d> {
+    raycast_grid_3d(Grid::Heights(hf), tf, ray, max_t)
+}
+/// Two-sided raycast against exposed faces. Equal times prefer the lowest packed ID.
+pub fn raycast_voxels_3d(
+    grid: &crate::VoxelGrid3d,
+    tf: Transform3,
+    ray: Ray3d,
+    max_t: f32,
+) -> Option<ShapeRayHit3d> {
+    raycast_grid_3d(Grid::Voxels(grid), tf, ray, max_t)
+}
+fn raycast_grid_3d(
+    grid: Grid<'_>,
+    tf: Transform3,
+    ray: Ray3d,
+    max_t: f32,
+) -> Option<ShapeRayHit3d> {
     if !valid_tf(tf)
         || !ray.origin.is_finite()
         || !ray.dir.is_finite()
@@ -456,8 +481,7 @@ pub fn raycast_heightfield_3d(
     let limit = max_t as f64 + (max_t as f64 - max_t.next_down() as f64) * 0.5;
     let mut best: Option<(f64, u32, Vec3)> = None;
     visit_ray(
-        None,
-        Some(hf),
+        RaySurface::Grid(grid),
         tf,
         wide(ray.origin),
         ray.dir,
@@ -489,6 +513,29 @@ pub fn collide_shape_heightfield_3d(
     mode: SimdMode,
     out: &mut Vec<(u32, Manifold3d)>,
 ) {
+    collide_shape_grid_3d(Grid::Heights(hf), a, ta, tb, margin, mode, out)
+}
+/// Replaces output with per-triangle convex contact patches in packed voxel ID order.
+pub fn collide_shape_voxels_3d(
+    a: &Shape3d,
+    ta: Transform3,
+    grid: &crate::VoxelGrid3d,
+    tb: Transform3,
+    margin: f32,
+    mode: SimdMode,
+    out: &mut Vec<(u32, Manifold3d)>,
+) {
+    collide_shape_grid_3d(Grid::Voxels(grid), a, ta, tb, margin, mode, out)
+}
+fn collide_shape_grid_3d(
+    grid: Grid<'_>,
+    a: &Shape3d,
+    ta: Transform3,
+    tb: Transform3,
+    margin: f32,
+    mode: SimdMode,
+    out: &mut Vec<(u32, Manifold3d)>,
+) {
     out.clear();
     if !valid_tf(ta)
         || !valid_tf(tb)
@@ -506,12 +553,17 @@ pub fn collide_shape_heightfield_3d(
         q: tb.q.conjugate() * ta.q,
     });
     let pad = Vec3::splat(margin);
-    hf.visit(Aabb3::new(b.min - pad, b.max + pad), mode, |f| {
+    let bounds = Aabb3::new(b.min - pad, b.max + pad);
+    let patch = |f: SurfaceTriangle| {
         let m = triangle_patch(a.baked(), ta, f, tb, margin, mode);
         if m.point_count > 0 {
             out.push((f.id, m.translated(origin)))
         }
-    });
+    };
+    match grid {
+        Grid::Heights(h) => h.visit(bounds, mode, patch),
+        Grid::Voxels(v) => v.visit(bounds, mode, patch),
+    }
     out.sort_unstable_by_key(|p| p.0);
 }
 
@@ -525,14 +577,32 @@ pub fn visit_surface_ray_3d(
     emit: impl FnMut(f64, Vec3, u32),
 ) {
     match shape.baked() {
-        Shape3d::TriMesh(m) => visit_ray(Some(m), None, tf, origin, dir, limit, emit),
-        Shape3d::HeightField(h) => visit_ray(None, Some(h), tf, origin, dir, limit, emit),
+        Shape3d::TriMesh(m) => visit_ray(RaySurface::Mesh(m), tf, origin, dir, limit, emit),
+        Shape3d::HeightField(h) => visit_ray(
+            RaySurface::Grid(Grid::Heights(h)),
+            tf,
+            origin,
+            dir,
+            limit,
+            emit,
+        ),
+        Shape3d::Voxels(v) => visit_ray(
+            RaySurface::Grid(Grid::Voxels(v)),
+            tf,
+            origin,
+            dir,
+            limit,
+            emit,
+        ),
         _ => {}
     }
 }
+enum RaySurface<'a> {
+    Mesh(&'a crate::TriMesh3d),
+    Grid(Grid<'a>),
+}
 fn visit_ray(
-    mesh: Option<&crate::TriMesh3d>,
-    grid: Option<&HeightField3d>,
+    surface: RaySurface<'_>,
     tf: Transform3,
     o: DVec3,
     d: Vec3,
@@ -576,26 +646,35 @@ fn visit_ray(
         limit: (limit * scale).next_up(),
         ..local
     };
-    if let Some(m) = mesh {
-        let mut test = |id: u32| {
-            let i = id as usize;
-            if let Some(time) = local.triangle(m.triangle(i)) {
-                report(time, m.normals()[i], m.originals[i]);
-            }
-        };
-        if let Some(bounds) = local.axial_bounds() {
-            m.bvh()
-                .query_aabb_with(bounds, CollisionFilter::ALL, SimdMode::Auto, test);
-        } else {
-            traversal().visit(m.bvh(), 0, &mut test);
-        }
-    } else if let Some(h) = grid {
-        traversal().visit(&h.blocks, 0, &mut |id| {
-            h.visit_block(id, |f| {
-                if let Some(time) = local.triangle(f.vertices) {
-                    report(time, f.normal, f.id);
+    match surface {
+        RaySurface::Mesh(m) => {
+            let mut test = |id: u32| {
+                let i = id as usize;
+                if let Some(time) = local.triangle(m.triangle(i)) {
+                    report(time, m.normals()[i], m.originals[i]);
                 }
-            })
-        });
+            };
+            if let Some(bounds) = local.axial_bounds() {
+                m.bvh()
+                    .query_aabb_with(bounds, CollisionFilter::ALL, SimdMode::Auto, test);
+            } else {
+                traversal().visit(m.bvh(), 0, &mut test);
+            }
+        }
+        RaySurface::Grid(grid) => {
+            let mut test = |vertices, normal, id| {
+                if let Some(time) = local.triangle(vertices) {
+                    report(time, normal, id);
+                }
+            };
+            match grid {
+                Grid::Heights(h) => traversal().visit(&h.blocks, 0, &mut |id| {
+                    h.visit_block(id, |f| test(f.vertices, f.normal, f.id))
+                }),
+                Grid::Voxels(v) => traversal().visit(v.blocks(), 0, &mut |id| {
+                    v.visit_block(id, None, |f| test(f.vertices, f.normal, f.id))
+                }),
+            }
+        }
     }
 }

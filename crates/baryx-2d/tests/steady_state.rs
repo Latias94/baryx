@@ -128,6 +128,7 @@ fn warmed_passage_queries_extensions_and_rollback_do_not_allocate() {
     }
     assert_eq!(before, COUNTER.counts());
     warmed_joint_colors_do_not_allocate();
+    warmed_bullet_wake_and_replay_do_not_allocate();
     sleeping_snapshot_round_trips_do_not_allocate();
     alternating_schema_capture_does_not_allocate();
     pending_removal_reads_do_not_allocate();
@@ -284,6 +285,45 @@ fn warmed_joint_colors_do_not_allocate() {
         w.capture_snapshot(&mut snap);
         w.restore_snapshot(&snap).unwrap();
         w.step(1. / 60., &InlineScheduler).unwrap();
+    };
+    for _ in 0..4 {
+        tick();
+    }
+    let before = COUNTER.counts();
+    for _ in 0..32 {
+        tick();
+    }
+    assert_eq!(before, COUNTER.counts());
+}
+
+fn warmed_bullet_wake_and_replay_do_not_allocate() {
+    let mut w = World2d::try_with_config(Vec2::ZERO, Default::default()).unwrap();
+    let a = w
+        .create_body(BodyDesc2d {
+            is_bullet: true,
+            linear_velocity: Vec2::X * 120.,
+            ..BodyDesc2d::dynamic_at(-Vec2::X)
+        })
+        .unwrap();
+    let b = w
+        .create_body(BodyDesc2d {
+            start_asleep: true,
+            ..Default::default()
+        })
+        .unwrap();
+    for id in [a, b] {
+        w.attach_shape(
+            id,
+            ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.1).unwrap())),
+        )
+        .unwrap();
+    }
+    let mut snapshot = World2dSnapshot::default();
+    w.capture_snapshot(&mut snapshot);
+    let mut tick = || {
+        w.restore_snapshot(&snapshot).unwrap();
+        w.step(1. / 60., &InlineScheduler).unwrap();
+        assert!(w.body_velocity(b).unwrap().0.x > 59.);
     };
     for _ in 0..4 {
         tick();

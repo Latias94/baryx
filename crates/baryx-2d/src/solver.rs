@@ -974,6 +974,31 @@ impl SimdDispatch for SolveContacts2dKernel<'_> {
     }
 }
 
+impl NormalBlock {
+    // Solve both targets before changing either velocity. Bound each rebound
+    // by its compression, including the impulse needed to arrest residual approach.
+    fn bounce(self, vn: [f32; 2], initial: [f32; 2], compression: [f32; 2], e: f32) -> [f32; 2] {
+        let solve = |scale: f32| {
+            let (x, y) = solve_block_lcp_2x2_scalar(
+                self.k00,
+                self.k01,
+                self.k11,
+                1. / self.k00,
+                1. / self.k11,
+                self.inv_det,
+                -(vn[0] + scale * initial[0]),
+                -(vn[1] + scale * initial[1]),
+            );
+            [x, y]
+        };
+        let approach = solve(0.);
+        let target = solve(e);
+        core::array::from_fn(|i| {
+            min_f32(target[i], approach[i] + e * (compression[i] + approach[i]))
+        })
+    }
+}
+
 struct Restitution2dKernel<'a> {
     slice: DisjointColorSlice<'a, BodyState2d, SimdContactBatch2d, WIDE>,
     threshold: f32,
@@ -990,6 +1015,54 @@ impl SimdDispatch for Restitution2dKernel<'_> {
         self.slice.for_each_batch(
             #[inline(always)]
             |batch, sa, sb| {
+                let mut single = batch.restitution;
+                for (i, e) in single
+                    .iter_mut()
+                    .enumerate()
+                    .take(batch.lane_count as usize)
+                {
+                    if *e <= 0.
+                        || batch.inv_det[i] == 0.
+                        || !batch.points.iter().all(|p| {
+                            p.rel_vel[i] < -self.threshold && p.total_normal_impulse[i] > 0.
+                        })
+                    {
+                        continue;
+                    }
+                    let n = Vec2::new(batch.normal_x[i], batch.normal_y[i]);
+                    let ra = batch
+                        .points
+                        .each_ref()
+                        .map(|p| Vec2::new(p.r_ax[i], p.r_ay[i]).perp_dot(n));
+                    let rb = batch
+                        .points
+                        .each_ref()
+                        .map(|p| Vec2::new(p.r_bx[i], p.r_by[i]).perp_dot(n));
+                    let (a, b) = (&mut sa[i], &mut sb[i]);
+                    let speed = (b.lin_vel - a.lin_vel).dot(n);
+                    let vn =
+                        core::array::from_fn(|j| speed + b.ang_vel * rb[j] - a.ang_vel * ra[j]);
+                    let block = NormalBlock {
+                        k00: batch.k00[i],
+                        k01: batch.k01[i],
+                        k11: batch.k11[i],
+                        inv_det: batch.inv_det[i],
+                    };
+                    let [x, y] = block.bounce(
+                        vn,
+                        batch.points.each_ref().map(|p| p.rel_vel[i]),
+                        batch.points.each_ref().map(|p| p.total_normal_impulse[i]),
+                        *e,
+                    );
+                    batch.points[0].total_normal_impulse[i] += x;
+                    batch.points[1].total_normal_impulse[i] += y;
+                    let p = n * (x + y);
+                    a.lin_vel -= p * batch.inv_mass_a[i];
+                    b.lin_vel += p * batch.inv_mass_b[i];
+                    a.ang_vel -= batch.inv_i_a[i] * (x * ra[0] + y * ra[1]);
+                    b.ang_vel += batch.inv_i_b[i] * (x * rb[0] + y * rb[1]);
+                    *e = 0.;
+                }
                 let UnpackedStates8 {
                     vx: mut vax,
                     vy: mut vay,
@@ -1005,7 +1078,7 @@ impl SimdDispatch for Restitution2dKernel<'_> {
 
                 let mut off = 0usize;
                 while off < WIDE {
-                    let restitution = s.load_f32s(&batch.restitution[off..]);
+                    let restitution = s.load_f32s(&single[off..]);
                     let has_e = s.cmp_gt(restitution, zero);
                     if s.any_true(has_e) {
                         let mut v_ax = s.load_f32s(&vax[off..]);
@@ -1976,24 +2049,44 @@ fn restitution_overflow_2d(
     let mut sa = read_scalar_state(oc.encoded_a, awake, readonly);
     let mut sb = read_scalar_state(oc.encoded_b, awake, readonly);
     let n = oc.normal;
-    for j in 0..(oc.point_count as usize) {
-        if oc.rel_vel[j] < -threshold && oc.total_normal_impulse[j] > 0.0 {
-            let rn_a = oc.r_a[j].perp_dot(n);
-            let rn_b = oc.r_b[j].perp_dot(n);
-            let vn = (sb.lin_vel - sa.lin_vel).dot(n) + (sb.ang_vel * rn_b) - (sa.ang_vel * rn_a);
-            let compression = oc.total_normal_impulse[j];
-            let raw = -oc.normal_mass[j] * (vn + (oc.restitution * oc.rel_vel[j]));
-            let clamped = max_f32(raw, 0.0);
-            let approach = min_f32(max_f32(-oc.normal_mass[j] * vn, 0.0), clamped);
-            let allowance = oc.restitution * (compression + approach);
-            let imp = min_f32(clamped, approach + max_f32(allowance, 0.0));
-            if abs_f32(imp) > 0.0 {
-                oc.total_normal_impulse[j] += imp;
-                let p = n * imp;
-                sa.lin_vel -= p * oc.inv_mass_a;
-                sa.ang_vel -= oc.inv_i_a * (imp * rn_a);
-                sb.lin_vel += p * oc.inv_mass_b;
-                sb.ang_vel += oc.inv_i_b * (imp * rn_b);
+    if oc.block.inv_det > 0.
+        && (0..2).all(|j| oc.rel_vel[j] < -threshold && oc.total_normal_impulse[j] > 0.)
+    {
+        let ra = oc.r_a.map(|r| r.perp_dot(n));
+        let rb = oc.r_b.map(|r| r.perp_dot(n));
+        let speed = (sb.lin_vel - sa.lin_vel).dot(n);
+        let vn = core::array::from_fn(|j| speed + sb.ang_vel * rb[j] - sa.ang_vel * ra[j]);
+        let [x, y] = oc
+            .block
+            .bounce(vn, oc.rel_vel, oc.total_normal_impulse, oc.restitution);
+        oc.total_normal_impulse[0] += x;
+        oc.total_normal_impulse[1] += y;
+        let p = n * (x + y);
+        sa.lin_vel -= p * oc.inv_mass_a;
+        sb.lin_vel += p * oc.inv_mass_b;
+        sa.ang_vel -= oc.inv_i_a * (x * ra[0] + y * ra[1]);
+        sb.ang_vel += oc.inv_i_b * (x * rb[0] + y * rb[1]);
+    } else {
+        for j in 0..(oc.point_count as usize) {
+            if oc.rel_vel[j] < -threshold && oc.total_normal_impulse[j] > 0.0 {
+                let rn_a = oc.r_a[j].perp_dot(n);
+                let rn_b = oc.r_b[j].perp_dot(n);
+                let vn =
+                    (sb.lin_vel - sa.lin_vel).dot(n) + (sb.ang_vel * rn_b) - (sa.ang_vel * rn_a);
+                let compression = oc.total_normal_impulse[j];
+                let raw = -oc.normal_mass[j] * (vn + (oc.restitution * oc.rel_vel[j]));
+                let clamped = max_f32(raw, 0.0);
+                let approach = min_f32(max_f32(-oc.normal_mass[j] * vn, 0.0), clamped);
+                let allowance = oc.restitution * (compression + approach);
+                let imp = min_f32(clamped, approach + max_f32(allowance, 0.0));
+                if abs_f32(imp) > 0.0 {
+                    oc.total_normal_impulse[j] += imp;
+                    let p = n * imp;
+                    sa.lin_vel -= p * oc.inv_mass_a;
+                    sa.ang_vel -= oc.inv_i_a * (imp * rn_a);
+                    sb.lin_vel += p * oc.inv_mass_b;
+                    sb.ang_vel += oc.inv_i_b * (imp * rn_b);
+                }
             }
         }
     }

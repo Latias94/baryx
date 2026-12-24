@@ -147,10 +147,11 @@ fn slope_and_contact_cone() {
         for _ in 0..180 {
             tick(&mut w, 1);
             let p = w.contact_impulse(a, b, 0).unwrap();
+            let max_twist = (0.1 + 0.6 * sqrt_f32(0.5)) * p.load + 1e-4;
             assert!(
                 p.friction.length() <= 0.6 * p.load + 1e-5
                     && abs_f32(p.rolling.dot(p.normal)) <= 1e-5
-                    && abs_f32(p.twist) <= 0.1 * p.load + 1e-5
+                    && abs_f32(p.twist) <= max_twist
             );
         }
         let v = w.body_velocity(id).unwrap();
@@ -204,4 +205,187 @@ fn mesh_patches_and_seam() {
         "{:?}",
         pos(&w, id)
     );
+}
+
+#[test]
+fn liftoff_retracts_friction_before_integrating_the_pose() {
+    for warm in [true, false] {
+        let mut w = World3d::try_with_config(
+            Vec3::ZERO,
+            SolverConfig {
+                substeps: 4,
+                enable_warm_starting: warm,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (_, ground) = add(
+            &mut w,
+            BodyDesc3d::static_at(-Vec3::Y * 0.5),
+            cube(Vec3::new(10., 0.5, 10.)),
+        );
+        let mut shape = unit();
+        shape.restitution = 1.;
+        shape.enable_hit_events = true;
+        let mut d = BodyDesc3d::dynamic_at(Vec3::Y * 0.5);
+        d.linear_velocity = -Vec3::Y * 5.;
+        d.angular_velocity = Vec3::Y * 2.;
+        let (id, sh) = add(&mut w, d, shape);
+        tick(&mut w, 1);
+        let (v, omega) = w.body_velocity(id).unwrap();
+        let angle = w.body_transform(id).unwrap().q.twist_angle(Vec3::Y);
+        assert!(
+            v.y > 4.99 && omega.y.abs() < 1e-5 && (angle - 2. * DT / 4.).abs() < 1e-5,
+            "{warm} {v:?} {omega:?} {angle}"
+        );
+        let patch = w.contact_impulse(ground, sh, 0).unwrap();
+        assert_eq!((patch.load, patch.twist), (0., 0.));
+        assert!(w.events().contacts.iter().any(
+            |e| matches!(e.kind, ContactEventKind::Hit { approach_speed, .. } if approach_speed > 4.99)
+        ));
+    }
+}
+
+#[test]
+fn slide_and_spin_share_the_patch_friction_budget() {
+    for mode in [SimdMode::Scalar4, SimdMode::Wide4, SimdMode::Auto] {
+        for speed in [0., 0.25, 10.] {
+            for explicit in [0., 0.1] {
+                let mut w = World3d::try_with_config(
+                    Vec3::ZERO,
+                    SolverConfig {
+                        substeps: 1,
+                        simd_mode: mode,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                let (_, ground) = add(
+                    &mut w,
+                    BodyDesc3d::static_at(-Vec3::Y * 0.5),
+                    cube(Vec3::new(10., 0.5, 10.)),
+                );
+                let mut d = BodyDesc3d::dynamic_at(Vec3::Y * 0.5);
+                d.linear_velocity = Vec3::X * speed - Vec3::Y;
+                d.angular_velocity = Vec3::Y * 20.;
+                d.locked_axes = LockedAxes3d(8 | 32);
+                let mut shape = unit();
+                shape.twist_resistance = explicit;
+                let (_, sh) = add(&mut w, d, shape);
+                tick(&mut w, 1);
+                let p = w.contact_impulse(ground, sh, 0).unwrap();
+                assert!(p.load > 0.9);
+                let slide = p.friction.length() / (0.6 * p.load);
+                let twist = (p.twist.abs() - explicit * p.load) / (0.6 * p.load * sqrt_f32(0.5));
+                assert!(
+                    (slide * slide + twist * twist - 1.).abs() < 1e-4 && twist >= -1e-5,
+                    "{speed} {explicit} {slide} {twist}"
+                );
+                if speed > 1. {
+                    assert!(twist.abs() < 1e-5);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn nearly_dependent_normal_pair_still_supports_the_body() {
+    let mut w = World3d::try_with_config(
+        Vec3::ZERO,
+        SolverConfig {
+            substeps: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let (_, ground) = add(
+        &mut w,
+        BodyDesc3d::static_at(-Vec3::Y * 0.5),
+        cube(Vec3::new(10., 0.5, 10.)),
+    );
+    let mut d = BodyDesc3d::dynamic_at(Vec3::Y * 0.5);
+    d.linear_velocity = -Vec3::Y;
+    let (id, sh) = add(&mut w, d, unit());
+    // Slightly eccentric so the uniform four-point shortcut cannot apply.
+    w.set_body_mass_properties(
+        id,
+        1.,
+        Vec3::X * 0.01,
+        SymMat3::from_diagonal(Vec3::splat(1e6)),
+    )
+    .unwrap();
+    tick(&mut w, 1);
+    let p = w.contact_impulse(ground, sh, 0).unwrap();
+    assert!(
+        p.load > 0.99 && w.body_velocity(id).unwrap().0.y.abs() < 1e-4,
+        "{}",
+        p.load
+    );
+}
+
+#[test]
+fn liftoff_retracts_cached_slide_and_roll() {
+    for rolling in [false, true] {
+        let mut w = World3d::try_with_config(
+            Vec3::ZERO,
+            SolverConfig {
+                substeps: 4,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        floor(&mut w);
+        let mut d = BodyDesc3d::dynamic_at(Vec3::Y * 0.5);
+        d.linear_velocity = -Vec3::Y * 5.;
+        let mut shape = ball();
+        shape.restitution = 1.;
+        if rolling {
+            shape.friction = 0.;
+            shape.rolling_resistance = 1.;
+            d.angular_velocity = Vec3::Z;
+        } else {
+            d.fixed_rotation = true;
+            d.linear_velocity += Vec3::X;
+        }
+        let (id, _) = add(&mut w, d, shape);
+        tick(&mut w, 1);
+        let pose = w.body_transform(id).unwrap();
+        let travel = if rolling {
+            pose.q.twist_angle(Vec3::Z)
+        } else {
+            pose.p.x
+        };
+        assert!((travel - DT / 4.).abs() < 1e-5, "{rolling} {pose:?}");
+        let (v, omega) = w.body_velocity(id).unwrap();
+        assert!(v.y > 4.99 && v.x.abs() < 1e-5 && omega.length() < 1e-5);
+    }
+}
+
+#[test]
+fn cold_contact_substeps_match_fresh_sweeps() {
+    let run = |steps| {
+        let mut w = World3d::try_with_config(
+            -Vec3::Y * 9.81,
+            SolverConfig {
+                substeps: steps,
+                enable_warm_starting: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        floor(&mut w);
+        let mut top = None;
+        for i in 0..3 {
+            let mut d = BodyDesc3d::dynamic_at(Vec3::Y * (i as f32 + 0.5));
+            d.fixed_rotation = true;
+            top = Some(add(&mut w, d, unit()).0);
+        }
+        for _ in 0..4 / steps {
+            w.step(DT * steps as f32 / 4.).unwrap();
+        }
+        w.body_velocity(top.unwrap()).unwrap().0.y
+    };
+    let (a, b) = (run(1), run(4));
+    assert!((a - b).abs() < 1e-4, "{a} {b}");
 }

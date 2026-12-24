@@ -291,3 +291,49 @@ fn rolls_over_irregular_heightfield_and_a_low_curb_in_every_mode() {
         );
     }
 }
+
+#[test]
+fn service_brakes_cancel_pending_lateral_force() {
+    let mut w = world();
+    floor(&mut w);
+    let mut chassis = BodyDesc3d::dynamic_at(Vec3::Y * RIDE);
+    // Isolate static friction from suspension roll and require the trial to
+    // use the same substep damping as the committed force.
+    chassis.fixed_rotation = true;
+    chassis.linear_damping = 0.4;
+    let mut car = car(&mut w, chassis, settings(WheelProbeMode::Raycast));
+    let brakes = VehicleInput {
+        brake: 1.,
+        handbrake: 1.,
+        ..Default::default()
+    };
+    advance(&mut w, &mut car, 120, brakes);
+    let start = position(&w, &car);
+    for _ in 0..120 {
+        w.apply_force(car.chassis(), Vec3::X * 1000.).unwrap();
+        car.step(&mut w, DT, brakes).unwrap();
+        grip_is_bounded(&car);
+        assert!((position(&w, &car).x - start.x).abs() < 1e-5);
+        assert!(
+            velocity(&w, &car).x.abs() < 1e-5,
+            "{:?}",
+            velocity(&w, &car)
+        );
+    }
+}
+
+#[test]
+fn free_motion_includes_torque_damping_and_prior_impulse_once() {
+    let mut w = world();
+    let mut d = BodyDesc3d::dynamic_at(Vec3::ZERO);
+    d.linear_damping = 1.5;
+    d.angular_damping = 2.;
+    let id = box_body(&mut w, d, Vec3::new(0.7, 0.5, 1.), 10.);
+    w.apply_force(id, Vec3::X * 1000.).unwrap();
+    w.apply_torque(id, Vec3::new(3., 20., 15.)).unwrap();
+    w.apply_impulse(id, Vec3::Z * 10.).unwrap();
+    let predicted = w.try_free_velocity_at_point(id, Vec3::X, DT).unwrap();
+    w.step(DT).unwrap();
+    let (v, spin) = w.body_velocity(id).unwrap();
+    assert_eq!(predicted, v + spin.cross(Vec3::X));
+}

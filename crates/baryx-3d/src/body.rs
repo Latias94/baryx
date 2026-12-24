@@ -354,6 +354,25 @@ impl<P: WorldPos3> BodySim3d<P> {
             && i.xx > 0.0
         {
             SymMat3::from_diagonal(Vec3::splat(1.0 / i.xx))
+        } else if bits & 56 != 0 {
+            // Restrict kinetic energy to the free world axes before inversion.
+            let locks = bits >> 3;
+            let mut free = locked(
+                SymMat3::rotate_sym(Mat3::from_quat(self.rotation), i),
+                locks,
+            );
+            // Pad at the same scale to keep the determinant test relative.
+            let pad = max_f32(free.xx, max_f32(free.yy, free.zz));
+            if locks & 1 != 0 {
+                free.xx = pad;
+            }
+            if locks & 2 != 0 {
+                free.yy = pad;
+            }
+            if locks & 4 != 0 {
+                free.zz = pad;
+            }
+            free.inverse_or_zero()
         } else {
             SymMat3::rotate_sym(Mat3::from_quat(self.rotation), i.inverse_or_zero())
         };
@@ -426,10 +445,14 @@ pub(crate) fn gyro(i: SymMat3, w0: Vec3, h: f32) -> Vec3 {
         zz: i.zz * r,
     };
     let mut w = w0;
-    for _ in 0..2 {
+    let tolerance = 1e-12 * inertia.mul_vec3(w0).length_squared();
+    for _ in 0..6 {
         let u = (w0 + w) * 0.5;
         let l = inertia.mul_vec3(u);
         let residual = inertia.mul_vec3(w - w0) + u.cross(l) * h;
+        if residual.length_squared() < tolerance {
+            break;
+        }
         // D(u x Iu)[v] = t (v x Iu + u x Iv).
         let column = |v: Vec3| {
             let iv = inertia.mul_vec3(v);

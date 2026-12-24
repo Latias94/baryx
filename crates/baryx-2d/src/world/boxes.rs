@@ -151,6 +151,9 @@ pub(super) fn collide(
             m.point_count += 1;
         }
     }
+    if m.point_count == 0 && margin > 0. && max_f32(da, db) > 0. {
+        return generic();
+    }
     if m.point_count != 0 {
         m.normal = n;
         if flip {

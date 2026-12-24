@@ -745,3 +745,338 @@ fn finite_parameter_ranges_have_a_distinct_error() {
     sh.restitution = 2.;
     assert_eq!(w.attach_shape(b, sh), Err(PhysicsError::InvalidParameter));
 }
+
+fn rect(x: f32, y: f32) -> ShapeDesc2d {
+    ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::new(x, y)).unwrap()))
+}
+
+#[test]
+fn static_anchor_edit_wakes_parked_joint_without_contacts() {
+    let mut w = world();
+    let a = w.create_body(BodyDesc2d::static_at(Vec2::ZERO)).unwrap();
+    let b = w.create_body(BodyDesc2d::default()).unwrap();
+    w.create_joint(JointDesc2d::revolute(b, a, Vec2::ZERO, Vec2::ZERO))
+        .unwrap();
+    w.step(0.6, &InlineScheduler).unwrap();
+    assert_eq!(w.is_body_awake(b), Some(false));
+    w.attach_shape(a, circle(0.1)).unwrap();
+    assert_eq!(w.is_body_awake(b), Some(true));
+    w.step(0.6, &InlineScheduler).unwrap();
+    assert_eq!(w.is_body_awake(b), Some(false));
+    w.set_body_transform(a, at(1.)).unwrap();
+    assert_eq!(w.is_body_awake(b), Some(true));
+    w.step(DT, &InlineScheduler).unwrap();
+    assert!(w.body_transform(b).unwrap().p.x > 0.1);
+}
+
+#[test]
+fn changing_gravity_restarts_rest_timer_even_with_support() {
+    let mut w = world();
+    let a = w.create_body(BodyDesc2d::static_at(Vec2::ZERO)).unwrap();
+    let b = w.create_body(BodyDesc2d::default()).unwrap();
+    w.create_joint(JointDesc2d::revolute(a, b, Vec2::ZERO, Vec2::ZERO))
+        .unwrap();
+    w.step(0.49, &InlineScheduler).unwrap();
+    w.set_gravity(-Vec2::Y * 0.001).unwrap();
+    w.step(0.02, &InlineScheduler).unwrap();
+    assert_eq!(w.is_body_awake(b), Some(true));
+    w.step(0.49, &InlineScheduler).unwrap();
+    assert_eq!(w.is_body_awake(b), Some(false));
+}
+
+#[test]
+fn low_speed_hinge_and_slider_keep_their_island_awake() {
+    for hinge in [true, false] {
+        let mut w = world();
+        let a = w.create_body(BodyDesc2d::static_at(Vec2::ZERO)).unwrap();
+        let b = w.create_body(BodyDesc2d::default()).unwrap();
+        let c = w.create_body(BodyDesc2d::default()).unwrap();
+        w.create_joint(JointDesc2d::weld(b, c, Vec2::ZERO, Vec2::ZERO))
+            .unwrap();
+        let mut joint = JointDesc2d::revolute(a, b, Vec2::ZERO, Vec2::ZERO);
+        if hinge {
+            if let JointKind2d::Revolute {
+                enable_motor,
+                motor_speed,
+                max_motor_torque,
+                ..
+            } = &mut joint.kind
+            {
+                *enable_motor = true;
+                *motor_speed = 0.01;
+                *max_motor_torque = 2.;
+            }
+        } else {
+            joint.kind = JointKind2d::Prismatic {
+                local_anchor_a: Vec2::ZERO,
+                local_anchor_b: Vec2::ZERO,
+                local_axis_a: Vec2::X,
+                reference_angle: 0.,
+                enable_limit: false,
+                lower_translation: 0.,
+                upper_translation: 0.,
+                enable_motor: true,
+                motor_speed: 0.01,
+                max_motor_force: 2.,
+            };
+        }
+        w.create_joint(joint).unwrap();
+        for _ in 0..60 {
+            w.step(DT, &InlineScheduler).unwrap();
+        }
+        assert_eq!(w.is_body_awake(c), Some(true));
+        let (v, spin) = w.body_velocity(b).unwrap();
+        assert!((if hinge { spin } else { v.x }) > 0.005);
+    }
+}
+
+#[test]
+fn diagonal_box_fast_path_stops_at_euclidean_corner_contact() {
+    let mut w = world();
+    let a = w.create_body(BodyDesc2d::static_at(Vec2::ZERO)).unwrap();
+    let b = w
+        .create_body(BodyDesc2d::dynamic_at(Vec2::splat(1.01)))
+        .unwrap();
+    for id in [a, b] {
+        w.attach_shape(id, rect(0.5, 0.5)).unwrap();
+    }
+    w.set_body_velocity(b, Vec2::splat(-10.), 0.).unwrap();
+    w.step(DT, &InlineScheduler).unwrap();
+    let p = w.body_transform(b).unwrap().p;
+    assert!((p - Vec2::splat(1.)).length() < 1e-4, "{p:?}");
+}
+
+#[test]
+fn flat_square_elastic_bounce_has_no_spin_discrete_and_ccd() {
+    for bullet in [false, true] {
+        let mut w = world();
+        let a = w
+            .create_body(BodyDesc2d::static_at(-Vec2::Y * 0.5))
+            .unwrap();
+        w.attach_shape(a, rect(8., 0.5)).unwrap();
+        let speed = if bullet { 120. } else { 10. };
+        let b = w
+            .create_body(BodyDesc2d {
+                is_bullet: bullet,
+                linear_velocity: -Vec2::Y * speed,
+                ..BodyDesc2d::dynamic_at(Vec2::Y * if bullet { 1.5 } else { 0.5 })
+            })
+            .unwrap();
+        let mut square = rect(0.5, 0.5);
+        square.restitution = 1.;
+        w.attach_shape(b, square).unwrap();
+        w.step(DT, &InlineScheduler).unwrap();
+        let (v, spin) = w.body_velocity(b).unwrap();
+        assert!(
+            spin.abs() < 1e-5 && (v - Vec2::Y * speed).length() < 1e-4,
+            "{bullet}: {v:?} {spin}"
+        );
+        if bullet {
+            assert!((w.body_transform(b).unwrap().p.y - 0.5).abs() < 1e-5);
+        }
+    }
+}
+
+#[test]
+fn bullet_dynamic_toi_clamps_both_poses_and_transfers_momentum() {
+    for (sleeping, bullet, v) in [
+        (false, false, 0.),
+        (true, false, 0.),
+        (false, false, -120.),
+        (false, true, -120.),
+    ] {
+        for reverse in [true, false] {
+            let mut w = world();
+            let a = BodyDesc2d {
+                is_bullet: true,
+                linear_velocity: Vec2::X * 120.,
+                ..BodyDesc2d::dynamic_at(-Vec2::X)
+            };
+            let b = BodyDesc2d {
+                is_bullet: bullet,
+                start_asleep: sleeping,
+                linear_velocity: Vec2::X * v,
+                ..BodyDesc2d::dynamic_at(Vec2::X * if v == 0. { 0. } else { 2. })
+            };
+            let (a, b) = if reverse {
+                let b = w.create_body(b).unwrap();
+                (w.create_body(a).unwrap(), b)
+            } else {
+                (w.create_body(a).unwrap(), w.create_body(b).unwrap())
+            };
+            for id in [a, b] {
+                w.attach_shape(id, circle(0.1)).unwrap();
+            }
+            w.step(DT, &InlineScheduler).unwrap();
+            let x = w.body_transform(a).unwrap().p.x;
+            let y = w.body_transform(b).unwrap().p.x;
+            assert!(
+                (y - x - 0.2).abs() < 1e-5 && (x - if v == 0. { -0.2 } else { 0.4 }).abs() < 1e-5,
+                "{x} {y}"
+            );
+            for id in [a, b] {
+                let u = w.body_velocity(id).unwrap().0.x;
+                assert!(
+                    w.moved_bodies()
+                        .iter()
+                        .any(|m| m.body_id == id && m.linear_velocity.x == u)
+                );
+                assert_eq!(w.is_body_awake(id), Some(true));
+                assert!((u - 0.5 * (120. + v)).abs() < 1e-4, "{u}");
+            }
+        }
+    }
+}
+
+#[test]
+fn flush_bullet_cannot_cross_minimum_wall_even_with_large_slop() {
+    for linear_slop in [0.005, 1.] {
+        let mut w = World2d::try_with_config(
+            Vec2::ZERO,
+            SolverConfig {
+                linear_slop,
+                substeps: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let a = w
+            .create_body(BodyDesc2d::static_at(Vec2::X * 0.0025))
+            .unwrap();
+        w.attach_shape(a, rect(0.0025, 4.)).unwrap();
+        let b = w
+            .create_body(BodyDesc2d {
+                is_bullet: true,
+                linear_velocity: Vec2::X * 120.,
+                ..BodyDesc2d::dynamic_at(-Vec2::X * 0.01)
+            })
+            .unwrap();
+        w.attach_shape(b, circle(0.01)).unwrap();
+        w.step(DT, &InlineScheduler).unwrap();
+        assert!(w.body_transform(b).unwrap().p.x <= -0.00999);
+    }
+}
+
+#[test]
+fn rotating_offset_disk_leaves_then_reenters_the_same_floor() {
+    for floor_depth in [0.6, 0.59999] {
+        let mut w = world();
+        let floor = w
+            .create_body(BodyDesc2d::static_at(-Vec2::Y * floor_depth))
+            .unwrap();
+        w.attach_shape(floor, rect(4., 0.5)).unwrap();
+        let b = w
+            .create_body(BodyDesc2d {
+                is_bullet: true,
+                ..Default::default()
+            })
+            .unwrap();
+        w.attach_shape(b, circle(0.05)).unwrap();
+        let mut tip = circle(0.1);
+        tip.local_transform.p = Vec2::X;
+        tip.density = 0.;
+        w.attach_shape(b, tip).unwrap();
+        w.set_body_velocity(b, Vec2::ZERO, 300.).unwrap();
+        w.step(DT, &InlineScheduler).unwrap();
+        let q = w.body_transform(b).unwrap().q;
+        assert!(q.cos < -0.999 && q.sin.abs() < 1e-4, "{q:?}");
+    }
+}
+
+#[test]
+fn second_bullet_hits_first_bullet_at_its_clamped_pose() {
+    let mut w = world();
+    let target = w.create_body(BodyDesc2d::default()).unwrap();
+    w.attach_shape(target, circle(0.1)).unwrap();
+    let mut launch = |p, v| {
+        let b = w
+            .create_body(BodyDesc2d {
+                is_bullet: true,
+                linear_velocity: v,
+                ..BodyDesc2d::dynamic_at(p)
+            })
+            .unwrap();
+        w.attach_shape(b, circle(0.1)).unwrap();
+        b
+    };
+    let first = launch(-Vec2::X, Vec2::X * 120.);
+    let second = launch(Vec2::new(-0.2, 1.6), -Vec2::Y * 120.);
+    w.step(DT, &InlineScheduler).unwrap();
+    assert!((w.body_transform(first).unwrap().p.x + 0.2).abs() < 1e-5);
+    assert!((w.body_transform(second).unwrap().p.y - 0.2).abs() < 1e-5);
+    assert!((w.body_velocity(second).unwrap().0.y + 60.).abs() < 1e-3);
+}
+
+#[test]
+fn rounded_negative_determinant_pin_cannot_inject_kinetic_energy() {
+    // With unit inverse mass and inertia, rounding K to f32 before
+    // inversion makes this determinant negative.
+    let arm = Vec2::new(10001., 12000.);
+    let radial = arm.normalize_or_zero();
+    let mut w = world();
+    let a = w.create_body(BodyDesc2d::static_at(arm)).unwrap();
+    let b = w
+        .create_body(BodyDesc2d {
+            linear_velocity: radial,
+            ..Default::default()
+        })
+        .unwrap();
+    w.create_joint(JointDesc2d::revolute(a, b, Vec2::ZERO, arm))
+        .unwrap();
+    w.step(DT, &InlineScheduler).unwrap();
+    assert!(w.events().quarantined.is_empty());
+    let (v, spin) = w.body_velocity(b).unwrap();
+    assert!(v.length_squared() + spin * spin < 1e-3, "{v:?} {spin}");
+}
+
+#[test]
+fn flat_chain_seam_rolls_without_a_second_normal_torque() {
+    use baryx_2d::geom::ChainSegment2d;
+    let mut w = World2d::new();
+    let ground = w.create_body(BodyDesc2d::static_at(Vec2::ZERO)).unwrap();
+    for x in [-2., 0.] {
+        let edge = ChainSegment2d::try_new(
+            Vec2::X * (x - 2.),
+            Vec2::X * x,
+            Vec2::X * (x + 2.),
+            Vec2::X * (x + 4.),
+        )
+        .unwrap();
+        w.attach_shape(ground, ShapeDesc2d::new(Shape2d::ChainSegment(edge)))
+            .unwrap();
+    }
+    let b = w
+        .create_body(BodyDesc2d {
+            linear_velocity: Vec2::X,
+            angular_velocity: -2.,
+            ..BodyDesc2d::dynamic_at(Vec2::new(-0.02, 0.5))
+        })
+        .unwrap();
+    let mut disk = circle(0.5);
+    disk.friction = 0.;
+    w.attach_shape(b, disk).unwrap();
+    for _ in 0..4 {
+        w.step(DT, &InlineScheduler).unwrap();
+        let mut points = 0;
+        w.visit_contact_manifolds(|_, _, m| points += m.point_count);
+        assert_eq!(points, 1);
+        assert!((w.body_velocity(b).unwrap().1 + 2.).abs() < 1e-5);
+    }
+    assert!(w.body_transform(b).unwrap().p.x > 0.);
+}
+
+#[test]
+fn unloaded_side_contact_does_not_put_free_fall_to_sleep() {
+    let mut w = World2d::try_with_config(-Vec2::Y * 0.01, Default::default()).unwrap();
+    let wall = w
+        .create_body(BodyDesc2d::static_at(-Vec2::X * 0.5))
+        .unwrap();
+    w.attach_shape(wall, rect(0.5, 4.)).unwrap();
+    let b = w
+        .create_body(BodyDesc2d::dynamic_at(Vec2::X * 0.5))
+        .unwrap();
+    w.attach_shape(b, circle(0.5)).unwrap();
+    w.step(0.6, &InlineScheduler).unwrap();
+    assert_eq!(w.is_body_awake(b), Some(true));
+    assert!(w.body_velocity(b).unwrap().0.y < -0.005);
+}

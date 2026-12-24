@@ -50,6 +50,7 @@ pub mod scaled;
 pub mod shape;
 pub mod sweep;
 pub mod trimesh;
+pub mod voxels;
 
 pub use cooked::*;
 pub use gjk::{ConvexSupport3d, closest_points, collide_convex_gjk_epa, distance};
@@ -64,6 +65,7 @@ pub use scaled::*;
 pub use shape::*;
 pub use sweep::*;
 pub use trimesh::TriMesh3d;
+pub use voxels::*;
 
 use baryx_foundation::math::{Transform3, Vec3, abs_f32};
 

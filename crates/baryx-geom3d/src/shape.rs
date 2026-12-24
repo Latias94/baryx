@@ -270,6 +270,8 @@ pub enum Shape3d {
     TriMesh(Arc<TriMesh3d>),
     /// Immutable, possibly perforated terrain.
     HeightField(Arc<crate::HeightField3d>),
+    /// Exposed faces of an immutable occupancy grid.
+    Voxels(Arc<crate::VoxelGrid3d>),
     /// Signed scale baked once into a non-scaled asset.
     Scaled(Arc<crate::ScaledShape3d>),
 }
@@ -297,15 +299,20 @@ impl Shape3d {
             Self::Box(s) => s.validate(),
             Self::Cylinder(s) => s.validate(),
             Self::Capsule(s) => s.validate(),
-            Self::Scaled(_) | Self::HeightField(_) | Self::ConvexHull(_) | Self::TriMesh(_) => {
-                Ok(())
-            }
+            Self::Scaled(_)
+            | Self::HeightField(_)
+            | Self::Voxels(_)
+            | Self::ConvexHull(_)
+            | Self::TriMesh(_) => Ok(()),
         }
     }
     /// Whether the geometry requires static mesh traversal.
     #[inline]
     pub fn is_concave(&self) -> bool {
-        matches!(self.baked(), Self::TriMesh(_) | Self::HeightField(_))
+        matches!(
+            self.baked(),
+            Self::TriMesh(_) | Self::HeightField(_) | Self::Voxels(_)
+        )
     }
     /// Conservative world bounds including the collision margin. Invalid input yields empty bounds.
     pub fn compute_aabb(&self, tf: Transform3) -> Aabb3 {
@@ -345,6 +352,7 @@ impl Shape3d {
                 bounds
             }
             Self::HeightField(h) => return h.world_aabb(tf),
+            Self::Voxels(v) => return v.world_aabb(tf),
             Self::Scaled(s) => return s.world_aabb(tf),
             Self::TriMesh(m) => {
                 let b = m.bvh().root_bounds();
@@ -435,7 +443,9 @@ impl Shape3d {
                 MassProperties3d::new(u.mass * density, u.center, scaled(u.inertia, density))
             }
             Self::Scaled(s) => s.mass_properties(density),
-            Self::HeightField(_) | Self::TriMesh(_) => MassProperties3d::default(),
+            Self::HeightField(_) | Self::Voxels(_) | Self::TriMesh(_) => {
+                MassProperties3d::default()
+            }
         }
     }
 }

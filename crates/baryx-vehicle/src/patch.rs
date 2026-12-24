@@ -312,8 +312,8 @@ fn relative<P: WorldPos3>(
     point: P,
     dt: f32,
 ) -> Result<Vec3> {
-    let v = world.try_predicted_velocity_at_point(chassis, point, dt)?
-        - world.try_predicted_velocity_at_point(ground, point, dt)?;
+    let v = world.try_free_velocity_at_point(chassis, point, dt)?
+        - world.try_free_velocity_at_point(ground, point, dt)?;
     finite(v.is_finite())?;
     Ok(v)
 }
@@ -346,11 +346,20 @@ impl<P: WorldPos3> Patch<P> {
         max_zero_f32(self.load + self.bump_rate * max_zero_f32(self.bump_travel))
     }
 
-    fn impulse(&self, world: &mut World3dCore<P>, chassis: BodyId, value: Vec3) -> Result {
-        if value != Vec3::ZERO {
-            world.apply_impulse_at_point(chassis, value, self.point)?;
+    // The host submits the converged load as a force across all substeps.
+    // Apply only each row's delta in the trial, with the same damping history.
+    fn trial_load(
+        &self,
+        world: &mut World3dCore<P>,
+        chassis: BodyId,
+        delta: Vec3,
+        dt: f32,
+    ) -> Result {
+        if delta != Vec3::ZERO {
+            let force = delta * (1. / dt);
+            world.apply_force_at_point(chassis, force, self.point)?;
             if self.dynamic_ground {
-                world.apply_impulse_at_point(self.body, -value, self.point)?;
+                world.apply_force_at_point(self.body, -force, self.point)?;
             }
         }
         Ok(())
@@ -415,7 +424,7 @@ impl<P: WorldPos3> Patch<P> {
         } as f32;
         finite(next.is_finite())?;
         if inverse > 0.0 {
-            self.impulse(world, chassis, self.normal * (next - old))?;
+            self.trial_load(world, chassis, self.normal * (next - old), dt)?;
         }
         self.normal_impulse = next;
         Ok(())
@@ -485,10 +494,11 @@ impl<P: WorldPos3> Patch<P> {
         finite(target.is_finite())?;
         let next = circle(target, f64::from(budget));
         let delta = next - old;
-        self.impulse(
+        self.trial_load(
             world,
             chassis,
             self.forward * delta.x + self.right * delta.y,
+            dt,
         )?;
         axis.angular_velocity = (f64::from(axis.angular_velocity)
             - f64::from(delta.x) * f64::from(desc.radius) / f64::from(axis.inertia))

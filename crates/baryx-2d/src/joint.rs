@@ -232,7 +232,6 @@ pub(crate) struct PreparedJoint2d {
     pub r_a0: Vec2,
     pub r_b0: Vec2,
     pub base_delta_c: Vec2,
-    pub pin_mass: Option<SymMat2>,
     pub base_q_a: Rot2,
     pub base_q_b: Rot2,
     pub softness: Softness,
@@ -265,9 +264,9 @@ fn active_limit(impulse: f32, value: f32, lower: f32, upper: f32) -> bool {
     lower >= upper || (value <= lower && impulse >= 0.0) || (value >= upper && impulse <= 0.0)
 }
 
-// As in the 3D point constraint, freeze the velocity Jacobian and its
-// inverse together for a rigid pin. The positional gap still follows both
-// substep rotations. Explicit springs and axial rows retain their moving arms.
+// Wide pin batches keep only unconstrained rigid revolute joints. Both the
+// wide kernel and the serial overflow path rotate lever arms per substep and
+// share the exact same 2x2 effective-mass inverse.
 pub(crate) fn rigid_pin(desc: &JointDesc2d) -> bool {
     desc.hertz == 0.0
         && matches!(
@@ -282,12 +281,116 @@ pub(crate) fn rigid_pin(desc: &JointDesc2d) -> bool {
 
 #[inline]
 pub(crate) fn anchor_mass(m: f32, i_a: f32, i_b: f32, r_a: Vec2, r_b: Vec2) -> SymMat2 {
-    SymMat2 {
-        xx: m + (r_a.y * r_a.y * i_a) + (r_b.y * r_b.y * i_b),
-        xy: (-r_a.x * r_a.y * i_a) - (r_b.x * r_b.y * i_b),
-        yy: m + (r_a.x * r_a.x * i_a) + (r_b.x * r_b.x * i_b),
+    fast_anchor_mass(m, i_a, i_b, r_a, r_b)
+        .unwrap_or_else(|| anchor_mass_f64(m, i_a, i_b, r_a, r_b))
+}
+
+#[inline]
+fn fast_anchor_mass(m: f32, i_a: f32, i_b: f32, r_a: Vec2, r_b: Vec2) -> Option<SymMat2> {
+    let kxx = (m + ((r_a.y * r_a.y) * i_a)) + ((r_b.y * r_b.y) * i_b);
+    let kxy = (-(r_a.x * r_a.y) * i_a) - ((r_b.x * r_b.y) * i_b);
+    let kyy = (m + ((r_a.x * r_a.x) * i_a)) + ((r_b.x * r_b.x) * i_b);
+    let scale = max_f32(kxx, kyy);
+    if scale > 0.0 && scale.is_finite() {
+        let inv_s = 1.0 / scale;
+        let xx = kxx * inv_s;
+        let xy = kxy * inv_s;
+        let yy = kyy * inv_s;
+        let det = (xx * yy) - (xy * xy);
+        if det > 1.0e-5 && det.is_finite() {
+            let inv_det = inv_s / det;
+            return Some(SymMat2 {
+                xx: yy * inv_det,
+                xy: (-xy) * inv_det,
+                yy: xx * inv_det,
+            });
+        }
     }
-    .inverse_or_zero()
+    None
+}
+
+// Rounding K before inversion can reverse the determinant's sign.
+pub(crate) fn anchor_mass_f64(inv_m: f32, ia: f32, ib: f32, ra: Vec2, rb: Vec2) -> SymMat2 {
+    let [xx, xy, yy] = anchor_coefficients(inv_m, ia, ib, ra, rb);
+    SymMat2 {
+        xx: xx as f32,
+        xy: xy as f32,
+        yy: yy as f32,
+    }
+}
+
+fn anchor_coefficients(inv_m: f32, ia: f32, ib: f32, ra: Vec2, rb: Vec2) -> [f64; 3] {
+    let (m, ia, ib) = (inv_m as f64, ia as f64, ib as f64);
+    let (ax, ay, bx, by) = (ra.x as f64, ra.y as f64, rb.x as f64, rb.y as f64);
+    let xx = m + ay * ay * ia + by * by * ib;
+    let xy = -ax * ay * ia - bx * by * ib;
+    let yy = m + ax * ax * ia + bx * bx * ib;
+    let trace = xx + yy;
+    if trace <= 0.0 || !trace.is_finite() {
+        return [0.; 3];
+    }
+    let det = xx * yy - xy * xy;
+    let (xx, xy, yy, divisor) = if det > 1.0e-12 * trace * trace {
+        (yy, -xy, xx, det)
+    } else {
+        // Rank-one PSD pseudoinverse.
+        (xx, xy, yy, trace * trace)
+    };
+    [xx / divisor, xy / divisor, yy / divisor]
+}
+
+// A long arm amplifies even one ulp in the transverse component. Keep the
+// same inverse in f64 through both dot products and the torque calculation.
+pub(crate) fn anchor_impulse_f64(
+    m: f32,
+    ia: f32,
+    ib: f32,
+    ra: Vec2,
+    rb: Vec2,
+    rhs: Vec2,
+    decay: Vec2,
+) -> (Vec2, f32, f32) {
+    let [xx, xy, yy] = anchor_coefficients(m, ia, ib, ra, rb);
+    let x = -(xx * rhs.x as f64 + xy * rhs.y as f64) - decay.x as f64;
+    let y = -(xy * rhs.x as f64 + yy * rhs.y as f64) - decay.y as f64;
+    let torque = |arm: Vec2| (arm.x as f64 * y - arm.y as f64 * x) as f32;
+    (Vec2::new(x as f32, y as f32), torque(ra), torque(rb))
+}
+
+// Project both unilateral rows from the same free momentum. Only one can
+// be positive, so their signed difference is a lossless warm-start cache.
+#[allow(clippy::too_many_arguments)]
+fn solve_limit(
+    cache: &mut f32,
+    speed: f32,
+    mass: f32,
+    lower_gap: f32,
+    upper_gap: Option<f32>,
+    soft: Softness,
+    h: f32,
+    use_bias: bool,
+) -> f32 {
+    let old = *cache;
+    let free = old - mass * speed;
+    let row = |momentum: f32, gap: f32| {
+        let impulse = if gap >= 0.0 {
+            momentum - mass * (gap / h)
+        } else if use_bias {
+            soft.mass_scale * (momentum - mass * (soft.bias_rate * gap))
+        } else {
+            momentum
+        };
+        max_f32(impulse, 0.0)
+    };
+    *cache = if let Some(upper) = upper_gap {
+        row(free, lower_gap) - row(-free, upper)
+    } else if use_bias {
+        old - mass * (soft.mass_scale * speed + soft.mass_scale * soft.bias_rate * lower_gap)
+            - soft.impulse_scale * old
+    } else {
+        free
+    };
+    *cache - old
 }
 
 pub(crate) fn rigid_softness(h: f32) -> Softness {
@@ -356,15 +459,6 @@ impl PreparedJoint2d {
             r_a0,
             r_b0,
             base_delta_c,
-            pin_mass: rigid_pin(&record.desc).then(|| {
-                anchor_mass(
-                    body_a.inv_mass + body_b.inv_mass,
-                    body_a.inv_inertia,
-                    body_b.inv_inertia,
-                    r_a0,
-                    r_b0,
-                )
-            }),
             base_q_a: body_a.transform.q,
             base_q_b: body_b.transform.q,
             softness,
@@ -385,14 +479,8 @@ impl PreparedJoint2d {
     }
 
     pub fn warm_start(&mut self, sa: &mut BodyState2d, sb: &mut BodyState2d) {
-        let (r_a, r_b) = if self.pin_mass.is_some() {
-            (self.r_a0, self.r_b0)
-        } else {
-            (
-                sa.delta_rot.rotate(self.r_a0),
-                sb.delta_rot.rotate(self.r_b0),
-            )
-        };
+        let r_a = sa.delta_rot.rotate(self.r_a0);
+        let r_b = sb.delta_rot.rotate(self.r_b0);
         let dc = self.base_delta_c + (sb.delta_pos - sa.delta_pos);
         match self.kind {
             JointKind2d::Revolute {
@@ -503,6 +591,44 @@ impl PreparedJoint2d {
         }
     }
 
+    fn solve_anchor(
+        &mut self,
+        sa: &mut BodyState2d,
+        sb: &mut BodyState2d,
+        ra: Vec2,
+        rb: Vec2,
+        dc: Vec2,
+        use_bias: bool,
+    ) {
+        let (ia, ib) = (self.inv_i_a, self.inv_i_b);
+        let mass = self.inv_mass_a + self.inv_mass_b;
+        let va = sa.lin_vel + Vec2::new(-sa.ang_vel * ra.y, sa.ang_vel * ra.x);
+        let vb = sb.lin_vel + Vec2::new(-sb.ang_vel * rb.y, sb.ang_vel * rb.x);
+        let soft = if use_bias {
+            self.softness
+        } else {
+            Softness::RIGID
+        };
+        let bias = if use_bias {
+            ((dc + rb) - ra) * (soft.mass_scale * soft.bias_rate)
+        } else {
+            Vec2::ZERO
+        };
+        let rhs = (vb - va) * soft.mass_scale + bias;
+        let decay = self.linear_impulse * soft.impulse_scale;
+        let (p, ta, tb) = if let Some(k) = fast_anchor_mass(mass, ia, ib, ra, rb) {
+            let p = -k.mul_vec2(rhs) - decay;
+            (p, ra.perp_dot(p), rb.perp_dot(p))
+        } else {
+            anchor_impulse_f64(mass, ia, ib, ra, rb, rhs, decay)
+        };
+        self.linear_impulse += p;
+        sa.lin_vel -= p * self.inv_mass_a;
+        sa.ang_vel -= ia * ta;
+        sb.lin_vel += p * self.inv_mass_b;
+        sb.ang_vel += ib * tb;
+    }
+
     pub fn solve(&mut self, sa: &mut BodyState2d, sb: &mut BodyState2d, h: f32, use_bias: bool) {
         let m_a = self.inv_mass_a;
         let m_b = self.inv_mass_b;
@@ -543,95 +669,33 @@ impl PreparedJoint2d {
                 }
 
                 if enable_limit && axial_mass > 0.0 {
-                    let angle = relative_angle_error(
-                        (sa.delta_rot * self.base_q_a).normalize(),
-                        (sb.delta_rot * self.base_q_b).normalize(),
-                        reference_angle,
-                    );
-                    let (ms, is) = if use_bias {
-                        (self.softness.mass_scale, self.softness.impulse_scale)
+                    let qa = (sa.delta_rot * self.base_q_a).normalize();
+                    let qb = (sb.delta_rot * self.base_q_b).normalize();
+                    let (gap, upper) = if lower_angle >= upper_angle {
+                        (
+                            relative_angle_error(qa, qb, reference_angle + lower_angle),
+                            None,
+                        )
                     } else {
-                        (1.0, 0.0)
+                        let angle = relative_angle_error(qa, qb, reference_angle);
+                        (angle - lower_angle, Some(upper_angle - angle))
                     };
-                    if lower_angle >= upper_angle {
-                        let c = angle - lower_angle;
-                        let bias = if use_bias {
-                            self.softness.mass_scale * self.softness.bias_rate * c
-                        } else {
-                            0.0
-                        };
-                        let cdot = sb.ang_vel - sa.ang_vel;
-                        let impulse =
-                            (-axial_mass * (ms * cdot + bias)) - (is * self.limit_impulse);
-                        self.limit_impulse += impulse;
-                        sa.ang_vel -= i_a * impulse;
-                        sb.ang_vel += i_b * impulse;
-                    } else if angle <= lower_angle {
-                        let c = angle - lower_angle;
-                        let bias = if use_bias {
-                            self.softness.mass_scale * self.softness.bias_rate * c
-                        } else {
-                            0.0
-                        };
-                        let cdot = sb.ang_vel - sa.ang_vel;
-                        let old = self.limit_impulse;
-                        let next =
-                            max_f32(old - (axial_mass * (ms * cdot + bias)) - (is * old), 0.0);
-                        let imp = next - old;
-                        self.limit_impulse = next;
-                        sa.ang_vel -= i_a * imp;
-                        sb.ang_vel += i_b * imp;
-                    } else if angle >= upper_angle {
-                        let c = angle - upper_angle;
-                        let bias = if use_bias {
-                            self.softness.mass_scale * self.softness.bias_rate * c
-                        } else {
-                            0.0
-                        };
-                        let cdot = sb.ang_vel - sa.ang_vel;
-                        let old = self.limit_impulse;
-                        let next = clamp_f32(
-                            old - (axial_mass * (ms * cdot + bias)) - (is * old),
-                            f32::NEG_INFINITY,
-                            0.0,
-                        );
-                        let imp = next - old;
-                        self.limit_impulse = next;
-                        sa.ang_vel -= i_a * imp;
-                        sb.ang_vel += i_b * imp;
-                    } else {
-                        sa.ang_vel += i_a * self.limit_impulse;
-                        sb.ang_vel -= i_b * self.limit_impulse;
-                        self.limit_impulse = 0.0;
-                    }
+                    let impulse = solve_limit(
+                        &mut self.limit_impulse,
+                        sb.ang_vel - sa.ang_vel,
+                        axial_mass,
+                        gap,
+                        upper,
+                        self.softness,
+                        h,
+                        use_bias,
+                    );
+                    sa.ang_vel -= i_a * impulse;
+                    sb.ang_vel += i_b * impulse;
                 }
 
                 // Point-to-point 2×2 coupled constraint.
-                let c = (dc + r_b) - r_a;
-                let (r_a, r_b, inv_k) = if let Some(mass) = self.pin_mass {
-                    (self.r_a0, self.r_b0, mass)
-                } else {
-                    (r_a, r_b, anchor_mass(m_a + m_b, i_a, i_b, r_a, r_b))
-                };
-                let va = sa.lin_vel + Vec2::new(-sa.ang_vel * r_a.y, sa.ang_vel * r_a.x);
-                let vb = sb.lin_vel + Vec2::new(-sb.ang_vel * r_b.y, sb.ang_vel * r_b.x);
-                let cdot = vb - va;
-                let (bias, ms, is) = if use_bias {
-                    (
-                        c * (self.softness.mass_scale * self.softness.bias_rate),
-                        self.softness.mass_scale,
-                        self.softness.impulse_scale,
-                    )
-                } else {
-                    (Vec2::ZERO, 1.0, 0.0)
-                };
-                let rhs = (cdot * ms) + bias;
-                let impulse = (-inv_k.mul_vec2(rhs)) - (self.linear_impulse * is);
-                self.linear_impulse += impulse;
-                sa.lin_vel -= impulse * m_a;
-                sa.ang_vel -= i_a * r_a.perp_dot(impulse);
-                sb.lin_vel += impulse * m_b;
-                sb.ang_vel += i_b * r_b.perp_dot(impulse);
+                self.solve_anchor(sa, sb, r_a, r_b, dc, use_bias);
             }
             JointKind2d::Distance {
                 length,
@@ -657,30 +721,21 @@ impl PreparedJoint2d {
                 let vb = sb.lin_vel + Vec2::new(-sb.ang_vel * r_b.y, sb.ang_vel * r_b.x);
                 let cdot = axis.dot(vb - va);
 
-                let (c, clamp_min, clamp_max) = if min_length >= max_length {
-                    (cur_len - length, f32::NEG_INFINITY, f32::INFINITY)
-                } else if cur_len < min_length {
-                    (cur_len - min_length, 0.0, f32::INFINITY)
-                } else if cur_len > max_length {
-                    (cur_len - max_length, f32::NEG_INFINITY, 0.0)
+                let (gap, upper) = if min_length >= max_length {
+                    (cur_len - length, None)
                 } else {
-                    // Clamp to zero through the normal delta path to undo the applied impulse.
-                    (0.0, 0.0, 0.0)
+                    (cur_len - min_length, Some(max_length - cur_len))
                 };
-                let (bias, ms, is) = if use_bias {
-                    (
-                        self.softness.mass_scale * self.softness.bias_rate * c,
-                        self.softness.mass_scale,
-                        self.softness.impulse_scale,
-                    )
-                } else {
-                    (0.0, 1.0, 0.0)
-                };
-                let old_scalar = self.linear_impulse.x;
-                let delta = (-eff_mass * (ms * cdot + bias)) - (is * old_scalar);
-                let next_scalar = clamp_f32(old_scalar + delta, clamp_min, clamp_max);
-                let applied = next_scalar - old_scalar;
-                self.linear_impulse = Vec2::new(next_scalar, 0.0);
+                let applied = solve_limit(
+                    &mut self.linear_impulse.x,
+                    cdot,
+                    eff_mass,
+                    gap,
+                    upper,
+                    self.softness,
+                    h,
+                    use_bias,
+                );
                 let p = axis * applied;
                 sa.lin_vel -= p * m_a;
                 sa.ang_vel -= i_a * r_a.perp_dot(p);
@@ -717,26 +772,7 @@ impl PreparedJoint2d {
                 }
 
                 // Linear 2×2 weld row.
-                let c = (dc + r_b) - r_a;
-                let inv_k = anchor_mass(m_a + m_b, i_a, i_b, r_a, r_b);
-                let va = sa.lin_vel + Vec2::new(-sa.ang_vel * r_a.y, sa.ang_vel * r_a.x);
-                let vb = sb.lin_vel + Vec2::new(-sb.ang_vel * r_b.y, sb.ang_vel * r_b.x);
-                let cdot = vb - va;
-                let (bias, ms, is) = if use_bias {
-                    (
-                        c * (self.softness.mass_scale * self.softness.bias_rate),
-                        self.softness.mass_scale,
-                        self.softness.impulse_scale,
-                    )
-                } else {
-                    (Vec2::ZERO, 1.0, 0.0)
-                };
-                let impulse = (-inv_k.mul_vec2((cdot * ms) + bias)) - (self.linear_impulse * is);
-                self.linear_impulse += impulse;
-                sa.lin_vel -= impulse * m_a;
-                sa.ang_vel -= i_a * r_a.perp_dot(impulse);
-                sb.lin_vel += impulse * m_b;
-                sb.ang_vel += i_b * r_b.perp_dot(impulse);
+                self.solve_anchor(sa, sb, r_a, r_b, dc, use_bias);
             }
             JointKind2d::Prismatic {
                 local_axis_a,
@@ -829,67 +865,23 @@ impl PreparedJoint2d {
                         let trans = axis.dot(d);
                         let cdot = axis.dot(sb.lin_vel - sa.lin_vel) + (a2 * sb.ang_vel)
                             - (a1 * sa.ang_vel);
-                        if lower_translation >= upper_translation {
-                            let c = trans - lower_translation;
-                            let bias = if use_bias {
-                                self.softness.mass_scale * self.softness.bias_rate * c
-                            } else {
-                                0.0
-                            };
-                            let old = self.limit_impulse;
-                            let dp = (-axis_mass * (ms * cdot + bias)) - (is * old);
-                            self.limit_impulse = old + dp;
-                            let p = axis * dp;
-                            sa.lin_vel -= p * m_a;
-                            sa.ang_vel -= i_a * a1 * dp;
-                            sb.lin_vel += p * m_b;
-                            sb.ang_vel += i_b * a2 * dp;
-                        } else if trans <= lower_translation {
-                            let c = trans - lower_translation;
-                            let bias = if use_bias {
-                                self.softness.mass_scale * self.softness.bias_rate * c
-                            } else {
-                                0.0
-                            };
-                            let old = self.limit_impulse;
-                            let next =
-                                max_f32(old - (axis_mass * (ms * cdot + bias)) - (is * old), 0.0);
-                            let dp = next - old;
-                            self.limit_impulse = next;
-                            let p = axis * dp;
-                            sa.lin_vel -= p * m_a;
-                            sa.ang_vel -= i_a * a1 * dp;
-                            sb.lin_vel += p * m_b;
-                            sb.ang_vel += i_b * a2 * dp;
-                        } else if trans >= upper_translation {
-                            let c = trans - upper_translation;
-                            let bias = if use_bias {
-                                self.softness.mass_scale * self.softness.bias_rate * c
-                            } else {
-                                0.0
-                            };
-                            let old = self.limit_impulse;
-                            let next = clamp_f32(
-                                old - (axis_mass * (ms * cdot + bias)) - (is * old),
-                                f32::NEG_INFINITY,
-                                0.0,
-                            );
-                            let dp = next - old;
-                            self.limit_impulse = next;
-                            let p = axis * dp;
-                            sa.lin_vel -= p * m_a;
-                            sa.ang_vel -= i_a * a1 * dp;
-                            sb.lin_vel += p * m_b;
-                            sb.ang_vel += i_b * a2 * dp;
-                        } else {
-                            let dp = -self.limit_impulse;
-                            let p = axis * dp;
-                            sa.lin_vel -= p * m_a;
-                            sa.ang_vel -= i_a * a1 * dp;
-                            sb.lin_vel += p * m_b;
-                            sb.ang_vel += i_b * a2 * dp;
-                            self.limit_impulse = 0.0;
-                        }
+                        let upper = (lower_translation < upper_translation)
+                            .then_some(upper_translation - trans);
+                        let dp = solve_limit(
+                            &mut self.limit_impulse,
+                            cdot,
+                            axis_mass,
+                            trans - lower_translation,
+                            upper,
+                            self.softness,
+                            h,
+                            use_bias,
+                        );
+                        let p = axis * dp;
+                        sa.lin_vel -= p * m_a;
+                        sa.ang_vel -= i_a * a1 * dp;
+                        sb.lin_vel += p * m_b;
+                        sb.ang_vel += i_b * a2 * dp;
                     }
                 }
             }
@@ -1048,5 +1040,61 @@ mod tests {
             assert_eq!((b.lin_vel, b.ang_vel), (Vec2::ZERO, 0.0), "{kind:?}");
             assert_eq!((joint.linear_impulse.x, joint.limit_impulse), (0.0, 0.0));
         }
+    }
+
+    #[test]
+    fn predictive_rows_reach_both_stops_and_hold_at_equality() {
+        for kind in limits() {
+            let angular = matches!(kind, JointKind2d::Revolute { .. });
+            for sign in [-1.0, 1.0] {
+                for gap in [0.5, 0.0] {
+                    let mut joint = cached(kind, 1.5 + sign * (0.5 - gap), true);
+                    let mut a = BodyState2d::default();
+                    let mut b = BodyState2d::default();
+                    if angular {
+                        b.ang_vel = 120. * sign;
+                    } else {
+                        b.lin_vel.x = 120. * sign;
+                    }
+                    for bias in [true, true, false] {
+                        joint.solve(&mut a, &mut b, H, bias);
+                        let v = if angular { b.ang_vel } else { b.lin_vel.x };
+                        assert!((v * H - sign * gap).abs() < 1e-5, "{kind:?} {v}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn locked_hinge_crosses_pi_by_short_arc() {
+        let mut kind = limits()[1];
+        if let JointKind2d::Revolute {
+            lower_angle,
+            upper_angle,
+            ..
+        } = &mut kind
+        {
+            *lower_angle = core::f32::consts::PI - 0.01;
+            *upper_angle = *lower_angle;
+        }
+        let mut joint = cached(kind, -core::f32::consts::PI + 0.01, true);
+        let mut b = BodyState2d::default();
+        joint.solve(&mut BodyState2d::default(), &mut b, H, true);
+        assert!(b.ang_vel < 0.0 && b.ang_vel > -1.2);
+    }
+
+    #[test]
+    fn long_pin_preserves_radial_stiffness_and_dissipates_energy() {
+        let arm = Vec2::new(12000., 16000.);
+        let inv = anchor_mass(1., 1., 0., arm, Vec2::ZERO);
+        let radial = Vec2::new(0.6, 0.8);
+        let impulse = inv.mul_vec2(radial);
+        assert!((impulse - radial).length() < 1e-5);
+        let spin = arm.perp_dot(impulse);
+        assert!((radial - impulse).length_squared() + spin * spin < 1e-4);
+        let rank_one = anchor_mass(0., 1., 0., arm, Vec2::ZERO);
+        let tangent = Vec2::new(-0.8, 0.6);
+        assert!((rank_one.mul_vec2(tangent) * arm.length_squared() - tangent).length() < 1e-5);
     }
 }
