@@ -514,6 +514,36 @@ impl NarrowBlock {
             self.tight += 1;
             let start = self.manifolds.len();
             match (left, right) {
+                (Shape3d::HalfSpace(_), _) | (_, Shape3d::HalfSpace(_)) => {
+                    let flip = matches!(left, Shape3d::HalfSpace(_));
+                    let (body, desc, ground, plane) = if flip {
+                        (bc, dc, ba, da)
+                    } else {
+                        (ba, da, bc, dc)
+                    };
+                    let origin = query::instance(body, desc);
+                    let local_plane = planes::relative(ground, plane, origin).ok_or(BAD)?;
+                    let tf = Transform3 {
+                        p: Vec3::ZERO,
+                        q: body.rotation * desc.local_transform.q,
+                    };
+                    let mut m = geom::collide_shape_3d(
+                        &desc.shape,
+                        tf,
+                        &local_plane,
+                        Transform3::IDENTITY,
+                        limit,
+                        mode,
+                    );
+                    if m.point_count != 0 {
+                        let surface = query::relative_instance(ground, plane, origin);
+                        for p in &mut m.points[..m.point_count as usize] {
+                            p.local_anchor_b = surface.q.inv_rotate(p.local_anchor_b - surface.p);
+                            p.point += origin.sub_to_f32(ba.position.to_dvec3());
+                        }
+                        self.manifolds.push(if flip { m.flip() } else { m });
+                    }
+                }
                 (Shape3d::TriMesh(mesh), other) | (other, Shape3d::TriMesh(mesh)) => {
                     let flip = matches!(left, Shape3d::TriMesh(_));
                     let (query, surface) = if flip { (tc, ta) } else { (ta, tc) };
@@ -1732,6 +1762,41 @@ impl<P: WorldPos3> World3dCore<P> {
                 quarantined,
             });
         }
+        // Relax has accumulated the predicted substep motion. Apply only
+        // the residual from that prediction to the final CCD pose, once per
+        // endpoint, before replacing the tick-start sims.
+        for link in &mut self.s.links {
+            if !matches!(
+                link.desc.kind,
+                JointKind3d::Gear(_) | JointKind3d::RackAndPinion(_)
+            ) {
+                continue;
+            }
+            for id in [link.desc.body_a, link.desc.body_b] {
+                let slot = self.s.slots.get(id.index as usize).ok_or(BAD)?;
+                if slot.set_index != SET_AWAKE || slot.body_type() != BodyType::Dynamic {
+                    continue;
+                }
+                let i = slot.local_index as usize;
+                let awake = &self.s.sets.awake_set;
+                let predicted = if staged {
+                    self.broad.ccd.predicted(i)
+                } else {
+                    awake.states[i]
+                };
+                let mut before = awake.sims[i];
+                (before.position, before.rotation) = before.integrated_pose(predicted);
+                let actual = self.finalized[i].ok_or(BAD)?.sim;
+                if before.position != actual.position || before.rotation != actual.rotation {
+                    link.adjust_phase(
+                        id == link.desc.body_a,
+                        before.rotation,
+                        actual.rotation,
+                        actual.com().sub_to_f32(before.com()),
+                    );
+                }
+            }
+        }
         // Publish in awake index order. Mark dirty before any fallible proxy write.
         let mut dirty = self.dirty;
         self.dirty = true;
@@ -1790,12 +1855,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 }
                 let a = self.s.sim(sa);
                 let b = self.s.sim(sb);
-                if d.prevents_sleep(
-                    b.position.sub_to_f32(a.position),
-                    a.rotation,
-                    b.rotation,
-                    c.linear_slop,
-                ) {
+                if d.prevents_sleep(a, b, self.s.links[k].cache.phase, c.linear_slop) {
                     for slot in [sa, sb] {
                         if slot.set_index != SET_AWAKE {
                             continue;
@@ -1828,6 +1888,15 @@ impl<P: WorldPos3> World3dCore<P> {
                 .is_some_and(|(_, t, _, _)| t > 0.0 && t >= c.sleep_time_threshold)
         });
         if !self.broad.sleep.is_empty() {
+            // Only newly parked islands generate a transition. A soft pose
+            // correction can also stage a body that was already asleep.
+            for record in &mut self.staging {
+                if let Some(root) = self.islands.island_of(record.body_id.index)
+                    && self.broad.sleep.binary_search(&root).is_ok()
+                {
+                    record.went_to_sleep = true;
+                }
+            }
             self.freeze_ready()?;
         }
         if self.broad.contact_index.used_by_edits {

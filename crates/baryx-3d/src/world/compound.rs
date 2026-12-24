@@ -17,6 +17,20 @@ pub(super) struct Binding {
 #[derive(Clone, Default)]
 pub(super) struct Bindings(pub(super) Vec<Binding>);
 impl Bindings {
+    // Joint retirement does not change child bindings. Reuse both the
+    // directory and each binding's nested allocation on replay.
+    pub(super) fn copy_into(&self, dst: &mut Self) {
+        dst.0.truncate(self.0.len());
+        for (i, src) in self.0.iter().enumerate() {
+            if let Some(out) = dst.0.get_mut(i) {
+                out.handle = src.handle;
+                src.ids.copy_into(&mut out.ids);
+                out.shapes.clone_from(&src.shapes);
+            } else {
+                dst.0.push(src.clone());
+            }
+        }
+    }
     pub(super) fn hash(&self, h: &mut CanonicalHasher) {
         h.push_u64(self.0.len() as u64);
         for binding in &self.0 {

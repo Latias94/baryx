@@ -229,3 +229,109 @@ fn fixed_budget<P: WorldPos3>(p: P) {
         BodyChangeFlags::TOPOLOGY | BodyChangeFlags::CREATED
     );
 }
+
+#[cfg(feature = "articulation")]
+#[test]
+fn link_ray_respects_double_precision_slab_limit() {
+    let mut w = World3d::new();
+    let tree = ArticulationTree::new(Base::Fixed, Transform3::IDENTITY).unwrap();
+    let tree = w.create_articulation_at(tree, Vec3::X * 2.).unwrap();
+    let link = w.articulation_link(tree, 0).unwrap();
+    w.attach_articulation_shape(
+        link,
+        ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.3)).unwrap())),
+    )
+    .unwrap();
+    let ray = |t| {
+        w.cast_ray_f64_all_targets(DVec3::ZERO, Vec3::X, t, QueryFilter3d::ALL)
+            .unwrap()
+    };
+    assert!(ray(1.69999998).is_none());
+    let entry = 2. - f64::from(0.3f32);
+    assert_eq!(ray(entry).unwrap().t, entry);
+}
+
+#[cfg(feature = "f64-world")]
+#[test]
+fn far_plane_keeps_millimetre_query_and_contact_gaps() {
+    for plane_first in [true, false] {
+        let mut w = World3dF64::try_with_config(
+            Vec3::ZERO,
+            SolverConfig {
+                speculative_distance: 0.,
+                linear_slop: 0.,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let h = w.create_body(BodyDesc3d::static_at(DVec3::ZERO)).unwrap();
+        let center = DVec3::Y * 100_000.499;
+        let b = w.create_body(BodyDesc3d::dynamic_at(center)).unwrap();
+        let plane = |w: &mut World3dF64| {
+            w.attach_shape(
+                h,
+                ShapeDesc3d::new(Shape3d::HalfSpace(
+                    HalfSpace3d::try_new(Vec3::Y, 100_000.).unwrap(),
+                )),
+            )
+            .unwrap()
+        };
+        let ball = |w: &mut World3dF64| w.attach_shape(b, ShapeDesc3d::new(sphere(0.5))).unwrap();
+        let (pid, sid) = if plane_first {
+            (plane(&mut w), ball(&mut w))
+        } else {
+            let s = ball(&mut w);
+            (plane(&mut w), s)
+        };
+        let mut filter = QueryFilter3d::ALL;
+        filter.exclude_body = Some(b);
+        let mut out = Vec::new();
+        let p = DVec3::Y * 100_000.001;
+        w.overlap_point(p, filter, &mut out).unwrap();
+        assert!(out.is_empty());
+        let hit = w.project_point(p, 0.01, filter).unwrap().unwrap();
+        assert!(!hit.inside && (hit.distance - 0.001).abs() < 1e-7);
+        assert!((hit.point.y - 100_000.).abs() < 1e-7);
+        let pose = |y| BodyPose3d::new(DVec3::Y * y, Quat::IDENTITY);
+        w.overlap_shape(&sphere(0.5), pose(100_000.501), filter, &mut out)
+            .unwrap();
+        assert!(out.is_empty());
+        let mut hits = Vec::new();
+        w.collide_shape(&sphere(0.5), pose(center.y), 0., filter, &mut hits)
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!((hits[0].separation + 0.001).abs() < 1e-7);
+        assert!((hits[0].witness_target.y - 100_000.).abs() < 1e-7);
+        w.step(1. / 60.).unwrap();
+        assert_eq!(w.manifold_count(pid, sid), 1);
+        assert!((w.step_profile().penetration - 0.001).abs() < 1e-7);
+        assert!(w.body_transform(b).unwrap().p.y > center.y);
+    }
+}
+
+#[test]
+fn soft_pose_edits_publish_new_epoch_and_only_real_sleep_transitions() {
+    for sleeping in [false, true] {
+        let mut w = World3d::new();
+        w.set_gravity(Vec3::ZERO).unwrap();
+        let id = w.create_body(BodyDesc3d::default()).unwrap();
+        w.attach_shape(id, ShapeDesc3d::new(sphere(0.5))).unwrap();
+        if sleeping {
+            w.set_body_sleeping(id, true).unwrap();
+        }
+        w.step(1. / 60.).unwrap();
+        let epoch = w.sync_queries().unwrap().epoch;
+        let p = BodyPose3d::new(Vec3::X * 0.001, Quat::IDENTITY);
+        w.reconcile_body_state(id, p, Vec3::ZERO, Vec3::ZERO, ReconcilePolicy::default())
+            .unwrap();
+        assert!(w.query_view().is_err());
+        assert!(w.sync_queries().unwrap().epoch > epoch);
+        w.step(1. / 60.).unwrap();
+        assert_eq!(w.moved_bodies().len(), 1);
+        let m = w.moved_bodies()[0];
+        assert_eq!(m.pose, p);
+        assert_eq!(m.prev_pose.p, Vec3::ZERO);
+        assert!(!m.went_to_sleep && !m.woke_up && !m.teleported);
+        assert_eq!(w.is_body_awake(id), Some(!sleeping));
+    }
+}

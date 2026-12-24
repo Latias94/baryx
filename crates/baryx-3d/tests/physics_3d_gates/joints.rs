@@ -336,3 +336,34 @@ fn cold_substeps_match_fresh_joint_sweeps() {
         assert!((a - b).length() < 1e-4, "{kind:?} {a:?} {b:?}");
     }
 }
+
+#[test]
+fn extreme_anchor_inverse_overflow_falls_back_without_quarantine() {
+    for mode in [SimdMode::Scalar4, SimdMode::Wide4, SimdMode::Auto] {
+        for joint in [JointDesc3d::spherical, JointDesc3d::fixed, |a, b, f| {
+            JointDesc3d::revolute(a, b, f, None, None)
+        }] {
+            let mut w = one_step_world(mode);
+            let mut desc = BodyDesc3d::dynamic_at(Vec3::ZERO);
+            desc.locked_axes = LockedAxes3d(6);
+            let other = w.create_body(desc).unwrap();
+            let body = w.create_body(BodyDesc3d::default()).unwrap();
+            // K = diag(1.01e-35,1e-37,1e-37). Its inverse is representable
+            // but inv_scale / det exceeds f32::MAX before cofactor scaling.
+            for (id, mass) in [(other, 1e35), (body, 1e37)] {
+                w.set_body_mass_properties(
+                    id,
+                    mass,
+                    Vec3::ZERO,
+                    SymMat3::from_diagonal(Vec3::splat(1.)),
+                )
+                .unwrap();
+            }
+            w.create_joint(joint(other, body, JointFrame3d::default()))
+                .unwrap();
+            tick(&mut w, 1);
+            assert!(w.events().quarantined.is_empty());
+            assert_eq!(w.body_velocity(body), Some((Vec3::ZERO, Vec3::ZERO)));
+        }
+    }
+}

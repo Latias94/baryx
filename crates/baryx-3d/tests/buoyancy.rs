@@ -295,3 +295,21 @@ fn scalar_wide_and_auto_replay_identically() {
     assert_eq!(oracle, run(SimdMode::Wide4));
     assert_eq!(oracle, run(SimdMode::Auto));
 }
+
+#[test]
+fn standalone_and_mixed_planes_displace_no_water() {
+    let mut w = World3d::new();
+    let b = w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+    w.attach_shape(
+        b,
+        ShapeDesc3d::new(Shape3d::HalfSpace(
+            HalfSpace3d::try_new(Vec3::Y, 0.).unwrap(),
+        )),
+    )
+    .unwrap();
+    let dry = w.apply_buoyancy_impulse(b, &water(), 1. / 60.).unwrap();
+    assert_eq!((dry.submerged_volume, dry.total_volume), (0., 0.));
+    w.attach_shape(b, ShapeDesc3d::new(cube())).unwrap();
+    let mixed = w.query_buoyancy(b, &water()).unwrap();
+    assert_eq!((mixed.submerged_volume, mixed.total_volume), (0.5, 1.));
+}

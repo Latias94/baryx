@@ -716,7 +716,11 @@ impl<'a> Motion<'a> {
                 ShapeCastStatus::InitialOverlap
             } else if angle == 0. && self.d == Vec3::ZERO {
                 ShapeCastStatus::ZeroMotion
-            } else if t == 0. && n.dot(self.d + self.angular.cross(arm + v)) > 0. {
+            // A rotating support can switch to another point on a tied face
+            // before the selected witness moves away. Keep the cast
+            // conservative whenever angular motion is present. The plane
+            // advancement above supplies the finite closing bound.
+            } else if t == 0. && angle == 0. && n.dot(self.d) > 0. {
                 ShapeCastStatus::Separating
             } else {
                 ShapeCastStatus::Hit
@@ -1177,9 +1181,15 @@ pub fn visit_pivot_hits_3d(
         motion.radius += arm.length();
     }
     if target_angular != Vec3::ZERO {
-        let bounds = b.compute_aabb(Transform3::default());
         motion.target_arm = target_arm;
         motion.target_angular = target_angular;
+        if matches!(b, Shape3d::HalfSpace(_)) {
+            if target_angular.length().is_finite() && motion.radius.is_finite() {
+                motion.visit(b, emit);
+            }
+            return;
+        }
+        let bounds = b.compute_aabb(Transform3::default());
         motion.target_radius =
             bounds.min.abs().max(bounds.max.abs()).length() + target_arm.length();
         if !(target_angular.length() * motion.target_radius).is_finite() {

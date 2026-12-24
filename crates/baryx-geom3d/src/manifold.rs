@@ -1838,14 +1838,16 @@ fn plane_patch(
         return Manifold3d::default();
     };
     let origin = ta.p;
+    let world_n = unit_or(tb.q.rotate(h.normal), Vec3::Y);
+    let world_plane_gap = (wide(origin) - wide(tb.p)).dot(wide(world_n)) - h.offset as f64;
     let (ta, tb) = crate::relative_pair(ta, tb);
-    let n = unit_or(tb.q.rotate(h.normal), Vec3::Y);
+    let n = world_n;
     let d = ta.q.inv_rotate(-n);
     let mut m = Manifold3d::with_normal(-n);
     let deepest = core.support(d) + d * core.radius();
     let mut add = |i: usize, v: Vec3| {
         let x = ta.q.rotate(v);
-        let gap = n.dot(x - tb.p) - h.offset;
+        let gap = (world_plane_gap + wide(n).dot(wide(x))) as f32;
         if (deepest - v).dot(d) <= limit + 1e-5 {
             m.add(
                 ta,
@@ -1873,8 +1875,12 @@ fn plane_patch(
             add(1, c.b + d * c.radius)
         }
         Shape3d::TaperedCapsule(c) => {
-            add(0, c.a + d * c.radius_a);
-            add(1, c.b + d * c.radius_b)
+            if let Some(Shape3d::Sphere(s)) = c.simple() {
+                add(0, s.center + d * s.radius)
+            } else {
+                add(0, c.a + d * c.radius_a);
+                add(1, c.b + d * c.radius_b)
+            }
         }
         Shape3d::Cylinder(c) => {
             let r = Vec3::new(d.x, 0., d.z);
@@ -2065,7 +2071,29 @@ impl MeshBox {
                 }
                 let u = n.dot(self.axes[(i + 1) % 3]);
                 let v = n.dot(self.axes[(i + 2) % 3]);
-                let raw = start.dot(n) - abs_f32(u) * h[(i + 1) % 3] - abs_f32(v) * h[(i + 2) % 3];
+                let mut raw =
+                    start.dot(n) - abs_f32(u) * h[(i + 1) % 3] - abs_f32(v) * h[(i + 2) % 3];
+                // Recompute cancellation-sensitive edge axes in f64. This is
+                // deliberately done before the early raw <= 0 rejection.
+                let edge64 = wide(p[(j + 1) % 3]) - wide(start);
+                let mut axis64 = wide(axis).cross(edge64);
+                if axis64.dot(wide(outward)) < 0. {
+                    axis64 = -axis64;
+                }
+                let len64 = crate::precision::sqrt(axis64.norm2());
+                if len64.is_finite() && len64 > 0. {
+                    let u64 = axis64.dot(wide(self.axes[(i + 1) % 3]));
+                    let v64 = axis64.dot(wide(self.axes[(i + 2) % 3]));
+                    let raw64 = wide(start).dot(axis64)
+                        - u64.abs() * h[(i + 1) % 3] as f64
+                        - v64.abs() * h[(i + 2) % 3] as f64;
+                    let f = (raw.abs() as f64 + (wide(start).abs().dot(DVec3::splat(1.))))
+                        * 64.
+                        * f64::EPSILON;
+                    if raw.abs() as f64 <= f || !raw.is_finite() {
+                        raw = (raw64 / len64) as f32;
+                    }
+                }
                 if raw <= 0. && (highest >= 0. || raw * raw >= highest * highest * len2) {
                     continue;
                 }

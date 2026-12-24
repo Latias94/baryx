@@ -180,6 +180,11 @@ fn limb_detach_mass_contacts_and_replay() {
     let h = w.attach_mutable_compound(b, &c).unwrap();
     let left = w.compound_child_shape_id(h, l).unwrap();
     let right = w.compound_child_shape_id(h, r).unwrap();
+    assert_eq!(
+        w.replace_shape(left, floor()),
+        Err(PhysicsError::InvalidParameter)
+    );
+    assert!(w.shape(left).is_some());
     w.step(DT).unwrap();
     assert_eq!(w.manifold_count(left, ground), 1);
     assert_eq!(w.manifold_count(right, ground), 1);
@@ -407,4 +412,21 @@ fn finite_debug_geometry() {
             .iter()
             .all(|(a, b, _)| a.length() < 2. && b.length() < 2.)
     );
+}
+
+#[test]
+fn static_compound_cannot_replace_child_with_plane() {
+    let mut w = World3d::new();
+    let b = w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+    let mut desc = MutableCompoundShape3d::new();
+    let child = desc.add_child(ball(), Transform3::IDENTITY, 1.).unwrap();
+    let binding = w.attach_mutable_compound(b, &desc).unwrap();
+    let id = w.compound_child_shape_id(binding, child).unwrap();
+    let before = digest(&w);
+    assert_eq!(
+        w.replace_shape(id, floor()),
+        Err(PhysicsError::InvalidParameter)
+    );
+    assert_eq!(digest(&w), before);
+    assert_eq!(w.compound_child_shape_id(binding, child), Ok(id));
 }

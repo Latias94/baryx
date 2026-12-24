@@ -437,7 +437,9 @@ impl<P: WorldPos3> World3dCore<P> {
             true,
             |sh, b| {
                 let d = sh.data();
-                if geom::point_in_shape_3d(&d.shape, pose(b, p, d), Vec3::ZERO) {
+                let plane = planes::relative(b, d, p.to_dvec3());
+                let (shape, tf) = relative_shape(b, p, d, plane.as_ref());
+                if geom::point_in_shape_3d(shape, tf, Vec3::ZERO) {
                     out.push(sh.id);
                 }
             },
@@ -725,7 +727,24 @@ pub(super) fn relative_instance<P: WorldPos3>(
         q: b.rotation * d.local_transform.q,
     }
 }
-fn slab_entry(o: DVec3, d: Vec3, limit: f64, origin: DVec3, a: Aabb3) -> Option<(f64, Vec3)> {
+fn relative_shape<'a, P: WorldPos3>(
+    body: &BodySim3d<P>,
+    origin: P,
+    desc: &'a ShapeDesc3d,
+    plane: Option<&'a Shape3d>,
+) -> (&'a Shape3d, Transform3) {
+    match plane {
+        Some(h) => (h, Transform3::IDENTITY),
+        None => (&desc.shape, pose(body, origin, desc)),
+    }
+}
+pub(super) fn slab_entry(
+    o: DVec3,
+    d: Vec3,
+    limit: f64,
+    origin: DVec3,
+    a: Aabb3,
+) -> Option<(f64, Vec3)> {
     let mut enter = 0.0;
     let mut exit = limit;
     let mut normal = Vec3::ZERO;

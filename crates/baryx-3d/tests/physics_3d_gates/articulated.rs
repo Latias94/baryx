@@ -257,3 +257,45 @@ fn unified_link_cast_keeps_sub_ulp_time_and_witness() {
     assert_eq!(hit.witness_target.x, x - 0.5);
     assert_eq!(hit.witness_query.x, x - 0.5);
 }
+
+#[test]
+fn floating_and_rooted_links_land_on_half_space() {
+    for rooted in [false, true] {
+        let mut w = world(-Vec3::Y * 9.81);
+        add(
+            &mut w,
+            BodyDesc3d::static_at(Vec3::ZERO),
+            ShapeDesc3d::new(Shape3d::HalfSpace(
+                HalfSpace3d::try_new(Vec3::Y, 0.).unwrap(),
+            )),
+        );
+        let base = if rooted {
+            Base::Fixed
+        } else {
+            Base::Floating(mass(1.))
+        };
+        let mut tree = ArticulationTree::new(base, at(Vec3::Y * 2.)).unwrap();
+        let index = if rooted {
+            tree.add_link(
+                0,
+                Transform3::IDENTITY,
+                mass(1.),
+                ArticulationJoint::Prismatic {
+                    axis: Vec3::Y,
+                    limits: None,
+                    drive: None,
+                },
+                JointState::default(),
+            )
+            .unwrap()
+        } else {
+            0
+        };
+        let tree = w.create_articulation(tree).unwrap();
+        let link = w.articulation_link(tree, index).unwrap();
+        w.attach_articulation_shape(link, ball()).unwrap();
+        tick(&mut w, 100);
+        let y = w.articulation_link_pose(link).unwrap().p.y;
+        assert!((y - 0.5).abs() < 0.01, "rooted={rooted} y={y}");
+    }
+}

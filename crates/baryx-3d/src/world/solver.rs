@@ -660,7 +660,9 @@ fn solve_anchor_simd<S: Simd, const W: usize>(
         ),
         s.mask_and(det.gt(X::splat(s, 1e-3) * t * cof_tr), s.is_finite(det.1)),
     );
-    let inv_det = (inv_s / det.when(full, one)).when(full, z);
+    let scaled_inverse = inv_s / det.when(full, one);
+    let full = s.mask_and(full, s.is_finite(scaled_inverse.1));
+    let inv_det = scaled_inverse.when(full, z);
     let out = V(
         (cxx * rhs.0 + cxy * rhs.1 + cxz * rhs.2) * inv_det,
         (cxy * rhs.0 + cyy * rhs.1 + cyz * rhs.2) * inv_det,
@@ -1998,14 +2000,24 @@ struct Storage<const W: usize, D> {
     len: usize,
 }
 impl<const W: usize, D: Rows<W>> Storage<W, D> {
+    fn mass_chunk(&self, minimum: usize) -> usize {
+        // Sparse batches can have as few as one active lane.
+        if self.active < minimum.max(129) {
+            self.len.max(1)
+        } else {
+            128 / W
+        }
+    }
     fn refresh_mass<P: WorldPos3>(
         &mut self,
         prep: &Preparation<P>,
         scheduler: &dyn TaskScheduler,
+        minimum: usize,
     ) -> Res {
+        let chunk = self.mass_chunk(minimum);
         for_each_dense_chunk(
             &mut self.items[..self.len],
-            128 / W,
+            chunk,
             TaskKind::SolverGang,
             scheduler,
             |_, batches| {
@@ -2749,6 +2761,24 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                         local(db, v.local_anchor_b, bb.center),
                     ];
                     c.points[l].lambda = w.lambda[l];
+                }
+                // Static planes have zero response. Measure the finite COM
+                // against the plane directly so a distant anchor cannot erase
+                // the manifold's sub-millimetre gap during the solve.
+                let mut base = base;
+                let plane = match shapes {
+                    (Shape3d::HalfSpace(_), _) => Some((0, ba, da, pb.com)),
+                    (_, Shape3d::HalfSpace(_)) => Some((1, bb, db, pa.com)),
+                    _ => None,
+                };
+                if let Some((side, body, desc, origin)) = plane
+                    && let Some(Shape3d::HalfSpace(h)) =
+                        planes::relative(body, desc, origin.to_dvec3())
+                {
+                    base = c.normal * (-h.offset);
+                    for point in &mut c.points[..c.count] {
+                        point.local[side] = Vec3::ZERO;
+                    }
                 }
                 c.prepare(&a, &b, base, soft);
                 batch.bounce |= c.restitution > 0.;
@@ -3528,14 +3558,45 @@ impl<P: WorldPos3> Context<'_, P> {
                     self.prepared.bodies[i].rigid.inv_i = inv_i;
                     r.angular = inv_i.mul_vec3(b.torque);
                 }
-                pack.contacts.refresh_mass(self.prepared, self.scheduler)?;
-                pack.spherical.refresh_mass(self.prepared, self.scheduler)?;
-                pack.joints.refresh_mass(self.prepared, self.scheduler)?;
+                pack.contacts.refresh_mass(
+                    self.prepared,
+                    self.scheduler,
+                    cfg.min_parallel_color_constraints,
+                )?;
+                pack.spherical.refresh_mass(
+                    self.prepared,
+                    self.scheduler,
+                    cfg.min_parallel_color_constraints,
+                )?;
+                pack.joints.refresh_mass(
+                    self.prepared,
+                    self.scheduler,
+                    cfg.min_parallel_color_constraints,
+                )?;
             }
             for (i, &offset) in self.tracks.offsets.iter().enumerate() {
                 if step < self.budget[i].steps {
                     let v = awake.states[i];
-                    self.tracks.samples[offset + step as usize] = (v.delta_pos, v.delta_rot);
+                    let parts = self.tracks.parts[i];
+                    let end = offset + (step as usize + 1) * parts;
+                    if parts > 1 {
+                        // Use the prescribed turn for interior CCD samples. Keep
+                        // the solver endpoint exact for prediction and publication.
+                        let (p, q) = if step == 0 {
+                            (Vec3::ZERO, Quat::IDENTITY)
+                        } else {
+                            self.tracks.samples[end - parts - 1]
+                        };
+                        let angle = v.ang_vel.length() * self.budget[i].h;
+                        let axis = v.ang_vel.normalize_or_zero();
+                        for j in 1..parts {
+                            let u = j as f32 / parts as f32;
+                            let rot = (Quat::from_axis_angle(axis, angle * u) * q).normalize();
+                            self.tracks.samples[end - parts + j - 1] =
+                                (p + (v.delta_pos - p) * u, rot);
+                        }
+                    }
+                    self.tracks.samples[end - 1] = (v.delta_pos, v.delta_rot);
                 }
             }
             for i in 0..iters {
@@ -3833,6 +3894,7 @@ impl<P: WorldPos3> World3dCore<P> {
         prep.soft.fill(None);
         let tracks = &mut self.solver.tracks;
         tracks.offsets.clear();
+        tracks.parts.clear();
         tracks.bullets = false;
         tracks.samples.clear();
         tracks.kinematic = false;
@@ -3891,12 +3953,29 @@ impl<P: WorldPos3> World3dCore<P> {
             }
         }
         if tracks.kinematic || tracks.bullets {
-            for budget in &self.solver.budget {
+            for (i, budget) in self.solver.budget.iter().enumerate() {
+                let mut parts = 1;
+                if budget.kinematic {
+                    let angle = s.sets.awake_set.states[i].ang_vel.length() * budget.h;
+                    finite(angle.is_finite())?;
+                    // Bound work and memory even for pathological host velocities.
+                    while angle > ::core::f32::consts::FRAC_PI_2 * parts as f32 {
+                        if parts >= 4096 {
+                            return Err(PhysicsError::CapacityExceeded);
+                        }
+                        parts *= 2;
+                    }
+                }
+                tracks.parts.push(parts);
                 tracks.offsets.push(tracks.samples.len());
-                tracks.samples.resize(
-                    tracks.samples.len() + budget.steps as usize,
-                    (Vec3::ZERO, Quat::IDENTITY),
-                );
+                let count = budget.steps as usize * parts;
+                tracks
+                    .samples
+                    .try_reserve(count)
+                    .map_err(|_| PhysicsError::CapacityExceeded)?;
+                tracks
+                    .samples
+                    .resize(tracks.samples.len() + count, (Vec3::ZERO, Quat::IDENTITY));
             }
         }
         let overflow = graph.dynamic_overflow();
@@ -3950,6 +4029,7 @@ impl<P: WorldPos3> World3dCore<P> {
 pub(super) struct Tracks {
     pub bullets: bool,
     offsets: Vec<usize>,
+    parts: Vec<usize>,
     samples: Vec<(Vec3, Quat)>,
     pub kinematic: bool,
 }
@@ -3969,7 +4049,8 @@ impl<P> Scratch<P> {
     }
     pub fn path(&self, i: usize) -> &[(Vec3, Quat)] {
         if let Some(&start) = self.tracks.offsets.get(i) {
-            &self.tracks.samples[start..start + self.budget[i].steps as usize]
+            &self.tracks.samples
+                [start..start + self.budget[i].steps as usize * self.tracks.parts[i]]
         } else {
             &[]
         }
@@ -4139,5 +4220,30 @@ mod tests {
         }
         assert_eq!(counts::<4>(), (9, 4));
         assert_eq!(counts::<8>(), (9, 3));
+    }
+}
+
+#[cfg(test)]
+mod refresh_tests {
+    use super::*;
+    #[test]
+    fn anisotropic_refresh_dispatch_counts_constraints_even_in_sparse_batches() {
+        fn parallel<const W: usize>(active: usize, minimum: usize) -> bool {
+            let mut storage = Storage::<W, Anchors<W>>::default();
+            for i in 0..active {
+                storage.push(i, i % 3 == 0);
+            }
+            storage.len > storage.mass_chunk(minimum)
+        }
+        for (count, minimum, expected) in [
+            (90, 1, false),
+            (128, 1, false),
+            (129, 1, true),
+            (160, 161, false),
+            (161, 161, true),
+        ] {
+            assert_eq!(parallel::<4>(count, minimum), expected);
+            assert_eq!(parallel::<8>(count, minimum), expected);
+        }
     }
 }

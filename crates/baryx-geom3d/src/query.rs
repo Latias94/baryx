@@ -32,7 +32,10 @@ pub fn point_in_shape_3d(shape: &Shape3d, tf: Transform3, point: Vec3) -> bool {
     }
     let p = local(tf, point);
     match shape {
-        Shape3d::HalfSpace(h) => h.normal.dot(p) <= h.offset,
+        Shape3d::HalfSpace(h) => {
+            let n = unit_or(tf.q.rotate(h.normal), Vec3::Y);
+            (wide(point) - wide(tf.p)).dot(wide(n)) <= h.offset as f64
+        }
         Shape3d::TaperedCapsule(c) => c.project(p).2,
         Shape3d::Sphere(s) => (p - s.center).length_squared() <= s.radius * s.radius,
         Shape3d::Box(b) => {

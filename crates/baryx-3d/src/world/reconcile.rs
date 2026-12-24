@@ -74,7 +74,8 @@ impl<P: WorldPos3> World3dCore<P> {
             sim.position = pose.p;
             sim.rotation = q;
             if moved {
-                self.note_move(&old, false, false, false);
+                let travel = sim.com().sub_to_f32(old.com());
+                adjust_phases(&mut self.s.links, id, old.rotation, q, travel);
             }
         } else {
             // A changed inactive proxy must split its shape page so sparse
@@ -96,11 +97,23 @@ impl<P: WorldPos3> World3dCore<P> {
                 slab.contacts.copy_into(&mut dst.contacts);
                 *slab = spare;
             }
-            let sim = &mut Arc::get_mut(slab).ok_or(BAD)?.bodies[slot.local_index as usize];
+            let slab = Arc::get_mut(slab).ok_or(BAD)?;
+            let sim = &mut slab.bodies[slot.local_index as usize];
             sim.position = pose.p;
             sim.rotation = q;
+            if moved {
+                adjust_phases(
+                    &mut slab.joints,
+                    id,
+                    old.rotation,
+                    q,
+                    sim.com().sub_to_f32(old.com()),
+                );
+            }
         }
         if moved {
+            self.note_move(&old, false, false, false);
+            self.dirty = true;
             // Unlike a teleport, a contained edit has not retired any pair
             // edges. Keep its proxy and let the tree queue only escaped bounds.
             let awake = slot.set_index == SET_AWAKE;
@@ -175,7 +188,7 @@ impl<P: WorldPos3> World3dCore<P> {
         d.trees.release_checkpoint_roots(&journal.empty_topology);
         d.ignored.clone_from(&empty.ignored);
         d.chunks.clone_from(&empty.chunks);
-        d.ids.clone_from(&empty.ids);
+        recycle_ids(&mut d.ids, &empty.ids, &mut self.spare_ids);
         d.cold.clone_from(&empty.cold);
         d.slots
             .restore_from_pooled(&empty.slots, &mut self.pools.cow.body);

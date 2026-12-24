@@ -200,28 +200,44 @@ impl<P: WorldPos3> World3dCore<P> {
                 p: Vec3::ZERO,
                 q: tf.q,
             };
-            let bounds = c.desc.shape.compute_aabb(local);
-            // Move near the entry face along the ray before narrowing.
-            // Even a ray starting kilometres away now has only local roundoff.
-            let mut offset = 0.;
-            for (center, speed, lo, hi) in [
-                (relative.x, dir.x, bounds.min.x, bounds.max.x),
-                (relative.y, dir.y, bounds.min.y, bounds.max.y),
-                (relative.z, dir.z, bounds.min.z, bounds.max.z),
-            ] {
-                if speed != 0. {
-                    let face = if speed > 0. { lo } else { hi };
-                    let pad = f64::from(hi - lo) * 16. * f64::from(f32::EPSILON);
-                    offset = max_f64(
-                        offset,
-                        (center + f64::from(face)) / f64::from(speed)
-                            - pad / f64::from(abs_f32(speed)),
-                    );
+            let exact = match c.desc.shape.baked() {
+                Shape3d::Box(cube) if tf.q == Quat::IDENTITY => {
+                    Some(Aabb3::new(-cube.half_extents, cube.half_extents))
                 }
-            }
-            if offset > max_t {
+                _ => None,
+            };
+            let bounds = exact.unwrap_or_else(|| c.desc.shape.compute_aabb(local));
+            let Some((entry, n)) = query::slab_entry(DVec3::ZERO, dir, max_t, relative, bounds)
+            else {
+                return;
+            };
+            if exact.is_some() {
+                let t = entry;
+                record(UnifiedRayHit3d {
+                    target,
+                    t,
+                    point: P::from_dvec3(origin + dir.to_dvec3() * t),
+                    normal: if n == Vec3::ZERO {
+                        -dir.normalize_or_zero()
+                    } else {
+                        n
+                    },
+                    started_inside: t == 0.,
+                    shape_id: c.id,
+                    user_data: c.desc.user_data,
+                });
                 return;
             }
+            // Back off in the local frame only after the exact range test.
+            let span = bounds.max - bounds.min;
+            let radius = max_f32(span.x, max_f32(span.y, span.z));
+            let speed = dir.abs();
+            let offset = max_f64(
+                0.,
+                entry
+                    - f64::from(radius * (16. * f32::EPSILON))
+                        / f64::from(max_f32(speed.x, max_f32(speed.y, speed.z))),
+            );
             let along = |t| {
                 DVec3::new(
                     f64::from(dir.x) * t,

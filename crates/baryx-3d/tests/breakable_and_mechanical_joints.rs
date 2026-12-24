@@ -481,37 +481,64 @@ fn steady_state_break_replay_allocates_nothing() {
         return;
     }
     for journal in [false, true] {
-        let mut w = world(SimdMode::Auto);
-        if journal {
-            w.reserve_rollback_capacity(8, 8, 8, 4).unwrap();
-        }
-        let [a, b, c, d, e, f] = [(); 6].map(|_| body(&mut w, Vec3::ZERO, 1.));
-        w.create_joint(JointDesc3d::gear(a, b, Vec3::Z, Vec3::Z, 2.).with_break_torque(1.))
+        for recycle in [false, true] {
+            let mut w = world(SimdMode::Auto);
+            if journal {
+                w.reserve_rollback_capacity(8, 8, 8, 4).unwrap();
+            }
+            let [a, b, c, d, e, f] = [(); 6].map(|_| body(&mut w, Vec3::ZERO, 1.));
+            let support = w.create_body(BodyDesc3d::static_at(Vec3::X * 10.)).unwrap();
+            let mut compound = MutableCompoundShape3d::new();
+            let child = compound
+                .add_child(
+                    Shape3d::Sphere(Sphere3d::try_new(0.25).unwrap()),
+                    Transform3::IDENTITY,
+                    1.,
+                )
+                .unwrap();
+            let binding = w.attach_mutable_compound(support, &compound).unwrap();
+            let shape = w.compound_child_shape_id(binding, child).unwrap();
+            let mut after = World3dSnapshot::default();
+            w.create_joint(JointDesc3d::gear(a, b, Vec3::Z, Vec3::Z, 2.).with_break_torque(1.))
+                .unwrap();
+            w.create_joint(JointDesc3d::rack_and_pinion(c, d, Vec3::X, Vec3::Z, 0.5))
+                .unwrap();
+            w.create_joint(JointDesc3d::pulley(
+                e,
+                f,
+                Vec3::Y,
+                Vec3::Y,
+                Vec3::ZERO,
+                Vec3::ZERO,
+                1.,
+                2.,
+                false,
+            ))
             .unwrap();
-        w.create_joint(JointDesc3d::rack_and_pinion(c, d, Vec3::X, Vec3::Z, 0.5))
-            .unwrap();
-        w.create_joint(JointDesc3d::pulley(
-            e,
-            f,
-            Vec3::Y,
-            Vec3::Y,
-            Vec3::ZERO,
-            Vec3::ZERO,
-            1.,
-            2.,
-            false,
-        ))
-        .unwrap();
-        w.set_body_angular_velocity(a, Vec3::Z).unwrap();
-        let mut snap = World3dSnapshot::default();
-        w.capture_snapshot(&mut snap);
-        for i in 0..8 {
-            let before = ALLOC.counts();
-            w.step(DT).unwrap();
-            assert_eq!(w.broken_joints().len(), 1);
-            w.restore_snapshot(&snap).unwrap();
-            if i >= 4 {
-                assert_eq!(before, ALLOC.counts());
+            w.set_body_angular_velocity(a, Vec3::Z).unwrap();
+            let mut snap = World3dSnapshot::default();
+            w.capture_snapshot(&mut snap);
+            for i in 0..8 {
+                let before = ALLOC.counts();
+                w.step(DT).unwrap();
+                assert_eq!(w.broken_joints().len(), 1);
+                assert_eq!(w.compound_child_shape_id(binding, child).unwrap(), shape);
+                // Keeping a post-break checkpoint through restore leaves it
+                // as the sole owner of the detached directory until recycling.
+                if recycle {
+                    w.capture_snapshot(&mut after);
+                }
+                w.restore_snapshot(&snap).unwrap();
+                if recycle {
+                    w.recycle_snapshot(&mut after);
+                }
+                if i >= 4 {
+                    assert_eq!(
+                        before,
+                        ALLOC.counts(),
+                        "journal={journal} recycle={recycle}"
+                    );
+                }
             }
         }
     }

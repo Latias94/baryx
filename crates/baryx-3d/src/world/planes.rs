@@ -2,6 +2,26 @@
 //! static pose on demand so rebasing never rounds a cached plane offset.
 use super::*;
 
+// Express a static plane in the query frame. The large translation and
+// local offset cancel before any conversion to the solver's precision.
+pub(super) fn relative<P: WorldPos3>(
+    body: &BodySim3d<P>,
+    desc: &ShapeDesc3d,
+    origin: DVec3,
+) -> Option<Shape3d> {
+    let Shape3d::HalfSpace(h) = desc.shape else {
+        return None;
+    };
+    let normal = (body.rotation * desc.local_transform.q)
+        .rotate(h.normal)
+        .normalize_or_zero();
+    let gap = (origin - query::instance(body, desc)).dot(normal.to_dvec3()) - h.offset as f64;
+    Some(Shape3d::HalfSpace(HalfSpace3d {
+        normal,
+        offset: flush_subnormal_f32(-gap as f32),
+    }))
+}
+
 pub(super) fn intersects<P: WorldPos3>(
     body: &BodySim3d<P>,
     desc: &ShapeDesc3d,
