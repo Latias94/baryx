@@ -106,9 +106,8 @@ both local anchors to world space, then take the worst per-frame RMS and maximum
 | 2D-RainChurn-1k | 1, 8 | 1,024 slots. Replace oldest 32 every 10 ticks. Exact live IDs and zero stale proxies |
 | 2D-CCD-Wall | 1 | 10,000 circles. Same wall, speeds, impact and tunnel checks |
 
-Baryx has no forced-sleep setter. Its adapter allows up to 180 untimed settling steps, then
-reports `partial` if the requested count is unavailable. All engines must preserve the exact
-sleep partition. RainChurn enumerates the arena with a native overlap query each frame and checks
+All engines initialize sleeping bodies via their native sleep-start API and must preserve the
+exact sleep partition. RainChurn enumerates the arena with a native overlap query each frame and checks
 the entire generation set. CCD requires the centre to reach the impact region, checks the final
 side of the wall and rejects energy growth. Tumbler checks the actual container pose against a
 30°/s target, projects each shape's support radius on the wall axes and requires travel in both

@@ -288,7 +288,7 @@ impl World2d {
             joints_dirty: true,
             wake_queue: Vec::new(),
             sleeping_bvh: Default::default(),
-            sleeping_bvh_dirty: true,
+            sleeping_bvh_dirty: false,
             static_leaves_scratch: Vec::new(),
             awake_leaves_scratch: Vec::new(),
             bvh_scratch: Bvh4BuildScratch2d::default(),
@@ -710,7 +710,9 @@ impl World2d {
         }
 
         if body_type == BodyType::Static {
-            self.changed_statics.push(b_idx);
+            if self.has_sleeping_dynamic_shape() {
+                self.changed_statics.push(b_idx);
+            }
             self.static_bvh_dirty = true;
         } else if body.awake {
             self.awake_bvh_dirty = true;
@@ -1528,6 +1530,22 @@ impl World2d {
             let w_tf = compose_transform_2d(bdata.transform, srec.local_transform);
             point_in_shape_2d(&srec.shape, w_tf, point)
         });
+    }
+
+    fn has_sleeping_dynamic_shape(&self) -> bool {
+        if !self.sleeping_bvh_dirty {
+            return self.sleeping_bvh.leaf_count() > 0;
+        }
+        self.bodies.iter().enumerate().any(|(i, b)| {
+            !b.awake
+                && !b.disabled
+                && !b.quarantined
+                && b.first_shape != u32::MAX
+                && self
+                    .body_slots
+                    .get(i)
+                    .is_some_and(|s| s.is_alive() && s.body_type() == BodyType::Dynamic)
+        })
     }
 
     fn wake_sleepers(&mut self, gravity_only: bool) {

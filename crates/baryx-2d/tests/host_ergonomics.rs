@@ -313,3 +313,34 @@ fn dimension_specific() {
     assert_eq!(w.body_type(id), Some(BodyType::Dynamic));
     assert!(w.cast_ray(ray(), QueryFilter2d::ALL).is_none());
 }
+
+#[test]
+fn static_floor_then_start_asleep_stays_asleep() {
+    let mut w = World2d::new();
+    let floor = w
+        .create_body(BodyDesc2d::static_at(Vec2::new(0.0, -0.5)))
+        .unwrap();
+    w.attach_shape(
+        floor,
+        ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::new(10.0, 0.5)).unwrap())),
+    )
+    .unwrap();
+    let mut d = BodyDesc2d::dynamic_at(Vec2::new(0.0, 0.5));
+    d.start_asleep = true;
+    let sleeper = w.create_body(d).unwrap();
+    w.attach_shape(
+        sleeper,
+        ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::new(0.5, 0.5)).unwrap())),
+    )
+    .unwrap();
+    let mut snap = World2dSnapshot::default();
+    w.capture_snapshot(&mut snap);
+    let d0 = digest(&w);
+    w.step_default(DT).unwrap();
+    assert_eq!(w.is_body_awake(sleeper), Some(false));
+    assert_eq!(w.awake_dynamic_body_count(), 0);
+    w.try_restore_snapshot(&snap).unwrap();
+    assert_eq!(digest(&w), d0);
+    w.step_default(DT).unwrap();
+    assert_eq!(w.is_body_awake(sleeper), Some(false));
+}

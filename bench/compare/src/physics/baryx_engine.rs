@@ -120,20 +120,6 @@ macro_rules! dimension {
                 if f.queries.kind != 0 {
                     this.step(1. / 60.)?;
                 }
-                if f.sleeping > 0 {
-                    // No public forced-sleep setter. Settle outside the timer and verify every partition member.
-                    for _ in 0..180 {
-                        if this.world.awake_dynamic_body_count() == 200 {
-                            break;
-                        }
-                        this.step(1. / 60.)?;
-                    }
-                    if this.world.awake_dynamic_body_count() != 200 {
-                        return Err(
-                            "partial: no forced sleep API, initial partition did not settle".into(),
-                        );
-                    }
-                }
                 Ok(Box::new(this))
             }
             fn add(&mut self, d: &Body) -> Result<BodyId> {
@@ -145,6 +131,7 @@ macro_rules! dimension {
                 };
                 b.rotation = ($rot)(d.pose.rotation);
                 b.enable_sleep = d.start_asleep != 0;
+                b.start_asleep = d.start_asleep != 0;
                 b.linear_velocity = $vec(d.linear);
                 b.angular_velocity = ($ang)(d.angular);
                 b.is_bullet = d.is_bullet != 0;
