@@ -3,69 +3,100 @@ title: "Benchmark methodology"
 description: "Compare timings alongside stability gates across seven physics engines and reproduce the same fixtures from the repository root."
 ---
 
-A fast step is useful only if the bodies stay where the fixture expects them. The [cross-engine benchmark harness](https://github.com/Latias94/baryx/tree/main/bench/compare) drives seven engine columns (Baryx 2D/3D, Rapier 2D/3D 0.36.1 simd8, PhysX 5.1.3 TGS, Jolt 5.7.0 deterministic, Box3D 0.2.0, and Box2D 3.3.0) through one shared C17 fixture generator, command stream, and independent double-precision stability oracle. Every simulation uses f32 at 60 Hz, friction 0.6, zero restitution, zero damping, and −9.81 m/s² gravity (0 m/s² for CCD).
+A fast step is useful only if the bodies stay where the fixture expects them. The [cross-engine benchmark harness](https://github.com/Latias94/baryx/tree/main/bench/compare) drives seven engine columns (Baryx 2D/3D, Rapier 2D/3D 0.36.1 simd8, PhysX 5.1.3 TGS, Jolt 5.7.0 deterministic, Box3D 0.2.0, and Box2D 3.3.0) through one shared C17 fixture generator, command stream, and independent double-precision stability oracle. Every simulation uses `f32` at 60 Hz, friction 0.6, zero restitution, zero damping, and −9.81 m/s² gravity (0 m/s² for CCD).
 
-## 7-engine benchmark results
+**How to read these tables**
+- **Lower is faster** in every timing cell (`p50 / p99 ms` per step for simulation; `ns` per query for queries; `ns` per item for `verim`).
+- **`FAIL` means the stability oracle disqualified the run**, not a crash: the engine exceeded the shared penetration, drift, joint error, tunneling, or sleep-partition threshold (for example, `≤ 10 mm` stack penetration and `≤ 0.1 m` drift, or zero bullet tunnels). Disqualified runs are excluded from bolded timing winners.
+- **Test machine**: Windows x64, 8C/16T AVX2, Rust 1.100.0, sequential idle-CPU release runs (core profile: 60 warm-up ticks, 120 timed ticks, 60 tail ticks, 9 query batches of 10,000 queries; physics suite captured at commit `290d78d`).
 
-Sequential idle-CPU release measurements on commit `290d78d` (Windows x64, 8C/16T AVX2, Rust 1.100.0, core profile: 60 warm-up ticks, 120 timed ticks, 60 tail ticks, 9 query batches of 10,000 queries). Any row that violates its stability oracle is marked `FAIL` and excluded from timing winners.
+## Stability pass-rate summary
 
-### 3D simulation (p50 / p99 ms per step, 8 threads)
+Before comparing raw speed, compare how many of the shared Tier-1 stability-gated workloads each engine passes (simulation + queries):
 
-| Scenario | Baryx 3D | Rapier 3D 0.36.1 | PhysX 5.1.3 TGS | Jolt 5.7.0 | Box3D 0.2.0 |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `3D-Pyramid-5k` (5k boxes) | 6.11 / 108.71 | 4.86 / 6.29 | 3.30 / 3.81 | 4.07 / 4.95 | **2.65 / 8.14** |
-| `3D-ManyIslands-4k` (4k bodies) | 2.47 / 4.40 | 1.96 / 2.61 | 1.36 / 2.00 | **1.29 / 1.81** | 34.91 / 106.56 |
-| `3D-Sleeping-50k` (1T, 50k sleep) | 0.442 / 27.90 | FAIL | 0.549 / 1.20 | 0.868 / 11.21 | **0.207 / 39.76** |
-| `3D-HeavyOnLight-100` (100:1) | **0.326 / 0.52** | FAIL | FAIL | FAIL | FAIL |
-| `3D-CCD-Wall` (1T, 10k bullets) | 17.28 / 17.28 | FAIL | 31.27 / 31.27 | **10.71 / 10.71** | FAIL |
-| `3D-MeshDrop-4k` (32k-tri mesh) | 15.60 / 18.35 | 3.04 / 8.81 | 2.50 / 4.61 | FAIL | **0.84 / 1.35** |
-| `3D-JointGrid-10k` (19.8k joints) | FAIL | FAIL | FAIL | FAIL | **119.81 / 1063.3** |
-| `3D-OneIsland-4k` (4k joint net) | FAIL | 4.00 / 5.82 | FAIL | FAIL | **3.85 / 8.36** |
+| Dimension | Tier-1 workloads | Baryx | Box3D / Box2D | PhysX 5.1.3 TGS | Jolt 5.7.0 | Rapier 0.36.1 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **2D** | 10 | **8 / 10 (1st)** | 6 / 10 (Box2D 3.3.0) | — | — | 4 / 10 |
+| **3D** | 16 | **10 / 16 (tied 1st)** | **10 / 16** (Box3D 0.2.0) | 9 / 16 | 8 / 16 | 8 / 16 |
 
-At 1 thread on `3D-ManyIslands-4k`, Baryx runs **5.44 ms** (ahead of Jolt 6.38 ms and Box3D 17.19 ms). Four extreme stress fixtures (`3D-Stacks-5k`, `3D-Tumbler-2k`, `3D-MixedMesh-2k`, `3D-RainChurn-2k`) fail the tight core quality gate on all five 3D engines; on `3D-Stacks-5k` (100 towers of 50 boxes), Baryx records the tightest stability of all five engines (**7.13 mm** penetration, **0.177 m** drift vs 27.3 mm / 0.688 m for Box3D & Rapier3D, 63.7 mm / 2.32 m for PhysX TGS, and 66.0 mm / 7.06 m for Jolt), and on `3D-RainChurn-2k` 1T mutation cost is **123.8 µs** (ahead of Jolt 225.9 µs, Box3D 275.8 µs, and PhysX 528.4 µs).
+## 3D simulation (`p50 / p99 ms` per step, 8 threads unless noted)
 
-### 2D simulation (p50 / p99 ms per step)
+| Scenario | What it tests | Baryx 3D | Rapier 3D 0.36.1 | PhysX 5.1.3 TGS | Jolt 5.7.0 | Box3D 0.2.0 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `3D-Pyramid-5k` | 16-layer pyramid, 5,000 boxes | 6.11 / 108.71 | 4.86 / 6.29 | 3.30 / 3.81 | 4.07 / 4.95 | **2.65 / 8.14** |
+| `3D-ManyIslands-4k` | 256 islands, 4,096 bodies, 6.4k joints | 2.47 / 4.40 | 1.96 / 2.61 | 1.36 / 2.00 | **1.29 / 1.81** | 34.91 / 106.56 |
+| `3D-Sleeping-50k` (1T) | 50,000 sleeping + 200 awake | 0.442 / 27.90 | FAIL | 0.549 / 1.20 | 0.868 / 11.21 | **0.207 / 39.76** |
+| `3D-HeavyOnLight-100` | 256 stacks, 100:1 mass ratio | **0.326 / 0.52** | FAIL | FAIL | FAIL | FAIL |
+| `3D-CCD-Wall` (1T) | 10,000 high-speed bullets vs 20 mm wall | 17.28 / 17.28 | FAIL | 31.27 / 31.27 | **10.71 / 10.71** | FAIL |
+| `3D-MeshDrop-4k` | 4,096 boxes onto 32k-tri terrain | 15.60 / 18.35 | 3.04 / 8.81 | 2.50 / 4.61 | FAIL | **0.84 / 1.35** |
+| `3D-JointGrid-10k` | 100×100 cloth-like grid, 19.8k joints | FAIL | FAIL | FAIL | FAIL | **119.81 / 1063.3** |
+| `3D-OneIsland-4k` | Single coupled 4k-body joint island | FAIL | 4.00 / 5.82 | FAIL | FAIL | **3.85 / 8.36** |
 
-| Scenario | Threads | Baryx 2D | Rapier 2D 0.36.1 | Box2D 3.3.0 |
-| --- | ---: | ---: | ---: | ---: |
-| `2D-JointGrid-10k` (19.8k joints) | 1T | **2.92 / 4.34** | FAIL | 6.18 / 10.01 |
-| `2D-JointGrid-10k` (19.8k joints) | 8T | 2.29 / 3.07 | FAIL | **1.48 / 2.27** |
-| `2D-Pyramid-500` (528 boxes) | 1T | 0.328 / 0.450 | 0.370 / 0.567 | **0.128 / 0.250** |
-| `2D-Sleeping-10k` (10k sleep) | 1T | 0.066 / 0.128 | FAIL | **0.039 / 0.053** |
-| `2D-HeavyOnLight-100` (100:1) | 1T | **0.164 / 0.205** | FAIL | FAIL |
-| `2D-CCD-Wall` (10k bullets) | 1T | **13.39 / 13.39** | FAIL | FAIL |
+**Key nuances & known `v0.1` gaps in 3D**
+- **1-thread strength vs 8-thread gap**: At 1 thread on `3D-ManyIslands-4k`, Baryx runs **5.44 ms** (ahead of Jolt 6.38 ms and Box3D 17.19 ms), and `3D-RainChurn-2k` 1T mutation cost is **123.8 µs** (ahead of Jolt 225.9 µs, Box3D 275.8 µs, and PhysX 528.4 µs). Scaling to 8 threads and eliminating the `3D-Pyramid-5k` 108.7 ms p99 spike are primary `v0.2` targets.
+- **3D joint nets & dense meshes**: `3D-JointGrid-10k` / `3D-OneIsland-4k` fail because the 8-wide SIMD joint solver shipped in `baryx-2d` has not yet been ported to `baryx-3d`, and `3D-MeshDrop-4k` narrowphase (15.60 ms, 0 escapes) leaves ~5×–10× headroom against C++ engines.
+- **Four all-engine stress fixtures** (`3D-Stacks-5k`, `3D-Tumbler-2k`, `3D-MixedMesh-2k`, `3D-RainChurn-2k`): All five 3D engines fail the tight core quality gate on these four workloads. On `3D-Stacks-5k` (100 towers of 50 boxes), Baryx records the tightest precision of all five engines (**7.13 mm** penetration / **0.177 m** drift vs 27.3 mm / 0.688 m for Box3D & Rapier3D, 63.7 mm / 2.32 m for PhysX TGS, and 66.0 mm / 7.06 m for Jolt).
 
-Baryx 2D passes **8 of 10** Tier-1 2D workloads (Box2D 6/10, Rapier2D 4/10) and posts the lowest `2D-RainChurn-1k` 1T mutation cost at **20.6 µs** (Rapier2D 32.0 µs, Box2D 48.2 µs).
+## 2D simulation (`p50 / p99 ms` per step)
 
-### Spatial queries (ns per query, 1 thread, 0 mismatches across all engines)
+| Scenario | Threads | What it tests | Baryx 2D | Rapier 2D 0.36.1 | Box2D 3.3.0 |
+| --- | ---: | --- | ---: | ---: | ---: |
+| `2D-JointGrid-10k` | 1T | 19.8k revolute joints | **2.92 / 4.34** | FAIL | 6.18 / 10.01 |
+| `2D-JointGrid-10k` | 8T | 19.8k revolute joints (parallel) | 2.29 / 3.07 | FAIL | **1.48 / 2.27** |
+| `2D-Pyramid-500` | 1T | 32-layer pyramid, 528 boxes | 0.328 / 0.450 | 0.370 / 0.567 | **0.128 / 0.250** |
+| `2D-Sleeping-10k` | 1T | 10,000 sleeping + 200 awake | 0.066 / 0.128 | FAIL | **0.039 / 0.053** |
+| `2D-HeavyOnLight-100` | 1T | 256 stacks, 100:1 mass ratio | **0.164 / 0.205** | FAIL | FAIL |
+| `2D-CCD-Wall` | 1T | 10,000 high-speed circles vs wall | **13.39 / 13.39** | FAIL | FAIL |
 
-| Scenario | Baryx | Rapier | PhysX 5.1.3 | Jolt 5.7.0 | Box3D / Box2D |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `3D-Raycast-50k` | 576.4 | 592.9 | **489.5** | 728.0 | 818.8 |
-| `3D-BoxOverlap-50k` | 683.6 | **506.7** | 520.0 | 1625.6 | 918.4 |
-| `3D-CapsuleSweep-50k` | 1339.2 | 1605.3 | **717.9** | 1006.8 | 1026.3 |
-| `3D-RayMesh-128k` | 829.6 | 599.9 | **299.9** | 454.3 | 615.2 |
-| `2D-Raycast-10k` | **261.5** | 340.8 | — | — | 402.0 |
-| `2D-BoxOverlap-10k` | 205.9 | **184.5** | — | — | 473.9 |
-| `2D-CapsuleSweep-10k` | 778.5 | **678.6** | — | — | 694.3 |
+Baryx 2D posts the lowest `2D-RainChurn-1k` 1T mutation cost at **20.6 µs** (Rapier2D 32.0 µs, Box2D 48.2 µs) and beats Rapier2D across every passing row while trailing Box2D v3 (C17) on small box stacks and 8-thread joint-grid scaling.
 
-## Verim math
+## Spatial queries (`ns` per query, 1 thread, 0 mismatches across all engines)
 
-Median ns per item in batch mode (16,384 items/batch) from an idle-CPU x86-64 AVX2 release capture (`Scalar4 == Sse2 == Avx2 == Neon` parity digest `0x3b8b5e0c68403439`). An exhaustive sweep over all 2³² binary32 values verifies 0-bit parity across `Scalar4`, `Sse2`, and `Avx2` on all 11 unary SIMD kernels (`sqrt_f32 = 0 ULP`, `acos`/`exp`/`exp2`/`ln` ≤ 1 ULP, `sin`/`cos`/`asin`/`log2` ≤ 2 ULP, `atan` ≤ 3 ULP).
+| Scenario | Workload | Baryx | Rapier 0.36.1 | PhysX 5.1.3 | Jolt 5.7.0 | Box3D / Box2D |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `3D-Raycast-50k` | 10k rays over 50k static shapes | 576.4 | 592.9 | **489.5** | 728.0 | 818.8 |
+| `3D-BoxOverlap-50k` | 10k AABB overlaps over 50k shapes | 683.6 | **506.7** | 520.0 | 1625.6 | 918.4 |
+| `3D-CapsuleSweep-50k` | 10k capsule sweeps over 50k shapes | 1339.2 | 1605.3 | **717.9** | 1006.8 | 1026.3 |
+| `3D-RayMesh-128k` | 10k rays over 128k-tri terrain | 829.6 | 599.9 | **299.9** | 454.3 | 615.2 |
+| `2D-Raycast-10k` | 10k rays over 10k static shapes | **261.5** | 340.8 | — | — | 402.0 |
+| `2D-BoxOverlap-10k` | 10k AABB overlaps over 10k shapes | 205.9 | **184.5** | — | — | 473.9 |
+| `2D-CapsuleSweep-10k` | 10k capsule sweeps over 10k shapes | 778.5 | **678.6** | — | — | 694.3 |
 
-| f32 kernel | verim | std (libm) | glam 0.34.4 | nalgebra 0.35.0 |
-| --- | ---: | ---: | ---: | ---: |
-| Vec3 `dot + cross + normalize_or_zero` | 3.557 | — | 2.254 | 1.885 (`normalize`) |
-| Quat `multiply + rotate Vec3` | **2.927** | — | 4.555 | 2.560 |
-| Quat `slerp` | **26.989** | — | 18.074 | 27.835 |
-| Mat4 `multiply` | **4.710** | — | 3.685 | 7.835 |
-| Mat4 `inverse` | **10.315** | — | 6.894 | 34.429 |
-| `sin_cos` (AVX2 8-lane) | **0.880** | 12.831 | — | — |
-| `atan2` (AVX2 8-lane) | **1.282** | 16.654 | — | — |
-| `exp` (AVX2 8-lane) | **0.761** | 2.567 | — | — |
-| `ln` (AVX2 8-lane) | **1.074** | 2.914 | — | — |
-| `powf` (AVX2 8-lane) | **3.069** | 7.181 | — | — |
-| `Quat` pack / unpack (`u32` / `u64`) | **13.1 / 6.9** · **12.8 / 6.8** | — | — | — |
+## Verim math (`verim-bench`)
+
+Median **ns per item** in batch mode (16,384 items/batch, idle-CPU x86-64 AVX2 release capture, `Scalar4 == Sse2 == Avx2 == Neon` parity digest `0x3b8b5e0c68403439`). Because `verim` spans linear algebra, wide-SIMD transcendentals, and network quantization, each category is compared only against libraries that provide that capability.
+
+### Linear algebra (`f32`, scalar batch vs `glam` and `nalgebra`)
+
+`verim` guarantees cross-ISA bit-exactness (zero FMA, zero platform `libm`), uses 4-byte-aligned `#[repr(C)]` types, rescales overflow/subnormal vectors in `normalize_or_zero`, and falls back to `f64` on ill-conditioned `Mat4::inverse_or_zero`. `glam 0.34.4` uses 16-byte-aligned SSE and host `libm::acos` in `slerp`; `nalgebra 0.35.0` uses unchecked `normalize()`.
+
+| Kernel (`f32`) | verim (deterministic) | glam 0.34.4 | nalgebra 0.35.0 | Notes |
+| --- | ---: | ---: | ---: | --- |
+| `Vec3::normalize_or_zero` | 2.036 | **1.532** | — (`0.890` glam `normalize`) | Overflow & subnormal safe |
+| `Vec3` dot + cross + normalize | 3.557 | 2.254 (`normalize_or_zero`) | **1.885** (`normalize`) | `nalgebra` omits zero guard |
+| `Quat` multiply + rotate `Vec3` | 2.927 | 4.555 | **2.560** | 1.56× faster than `glam` |
+| `Quat::slerp` | 26.989 | **18.074** | 27.835 | Beats `nalgebra`; zero `libm` |
+| `Mat4` multiply | 4.710 | **3.685** | 7.835 | 1.66× faster than `nalgebra` |
+| `Mat4` inverse (`inverse_or_zero`) | 10.315 | **6.894** | 34.429 | 3.34× faster than `nalgebra`; auto `f64` fallback |
+
+### Deterministic transcendentals (`f32`, 1× scalar / 4× SSE2 / 8× AVX2 vs `std` libm)
+
+Comparing both **1× scalar** (apples-to-apples) and **4× / 8× wide SIMD** against scalar `std` (`libm`). Every backend yields bit-identical lanes; an exhaustive 2³² `f32` sweep verified 0-bit parity across `Scalar4`, `Sse2`, and `Avx2` on all 11 unary SIMD kernels (`sqrt_f32 = 0 ULP`, `acos`/`exp`/`exp2`/`ln` ≤ 1 ULP, `sin`/`cos`/`asin`/`log2` ≤ 2 ULP, `atan` ≤ 3 ULP).
+
+| Kernel (`f32`) | verim scalar (1×) | verim SSE2 (4×) | verim AVX2 (8×) | `std` f32 (`libm`, 1×) | AVX2 vs `std` | Max ULP |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `sin_cos` | 8.341 | 1.786 | **0.880** | 12.831 | **14.6×** | ≤ 2 (1 on bench set) |
+| `atan2` | 2.563 | 2.654 | **1.282** | 16.654 | **13.0×** | ≤ 3 |
+| `exp` | 1.675 | 1.624 | **0.761** | 2.567 | **3.4×** | ≤ 1 |
+| `ln` | 1.619 | 1.731 | **1.074** | 2.914 | **2.7×** | ≤ 1 |
+| `powf` | 20.093 | 5.513 | **3.069** | 7.181 | **2.3×** | 1 on bench set |
+
+### Quaternion wire quantization (`verim::quant`, smallest-three)
+
+| Format | Wire size | Pack (ns/op) | Unpack (ns/op) |
+| --- | ---: | ---: | ---: |
+| `pack/unpack_quat_smallest_three_u32` | 4 bytes | **13.119** | **6.917** |
+| `pack/unpack_quat_smallest_three_u64` | 8 bytes | **12.796** | **6.772** |
 
 ## Reproduce the comparison
 

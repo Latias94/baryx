@@ -78,22 +78,43 @@ XYZ triples of `u16` require matching bounds on both peers.
 
 ## Performance
 
-Median **ns per item** (batch mode, 16,384 items per batch, lower is faster) from an idle-CPU x86-64 AVX2 release run of `verim-bench` on Windows with Rust 1.100.0 (3 warm-up and 11 timed rounds). Transcendental rows use `verim` AVX2 8-lane kernels; linear-algebra rows compare scalar batch throughput (`glam 0.34.4` `normalize_or_zero` matches `verim`'s zero-safe contract).
+Median **ns per item** (batch mode, 16,384 items per batch, lower is faster) from an idle-CPU x86-64 AVX2 release run of `verim-bench` on Windows with Rust 1.100.0 (3 warm-up and 11 timed rounds; `Scalar4 == Sse2 == Avx2 == Neon` digest `0x3b8b5e0c68403439`).
 
-| f32 kernel | verim | std (libm) | glam 0.34.4 | nalgebra 0.35.0 | Max ULP (all 2³² `f32`) |
-| --- | ---: | ---: | ---: | ---: | --- |
-| Vec3 `dot + cross + normalize_or_zero` | 3.557 | — | 2.254 | 1.885 (`normalize`) | — |
-| Quat `multiply + rotate Vec3` | **2.927** | — | 4.555 | 2.560 | — |
-| Quat `slerp` | **26.989** | — | 18.074 | 27.835 | — |
-| Mat4 `multiply` | **4.710** | — | 3.685 | 7.835 | — |
-| Mat4 `inverse` | **10.315** | — | 6.894 | 34.429 | — |
-| `sin_cos` (AVX2 8-lane) | **0.880** | 12.831 | — | — | ≤ 2 (1 on bench set) |
-| `atan2` (AVX2 8-lane) | **1.282** | 16.654 | — | — | ≤ 3 |
-| `exp` (AVX2 8-lane) | **0.761** | 2.567 | — | — | ≤ 1 |
-| `ln` (AVX2 8-lane) | **1.074** | 2.914 | — | — | ≤ 1 |
-| `powf` (AVX2 8-lane) | **3.069** | 7.181 | — | — | 1 on bench set |
-| `Quat` smallest-three pack / unpack (`u32`) | **13.119 / 6.917** | — | — | — | — |
-| `Quat` smallest-three pack / unpack (`u64`) | **12.796 / 6.772** | — | — | — | — |
+### Linear algebra (`f32`, scalar batch vs `glam` and `nalgebra`)
+
+**Fairness note**: `verim` enforces bit-exact cross-ISA determinism (no hardware FMA, no platform `libm`), uses compact 4-byte-aligned `#[repr(C)]` types, rescales extreme vectors in `normalize_or_zero`, and routes ill-conditioned or extreme-scale `Mat4::inverse_or_zero` inputs to a binary64 fallback. `glam 0.34.4` uses 16-byte-aligned SSE for `Quat`/`Mat4` and platform `libm` (`acos`) in `slerp`; `nalgebra 0.35.0` uses unchecked `normalize()`.
+
+| Kernel (`f32`) | verim (deterministic) | glam 0.34.4 | nalgebra 0.35.0 | Contract difference |
+| --- | ---: | ---: | ---: | --- |
+| `Vec3::normalize_or_zero` | 2.036 | **1.532** | — (`0.890` glam `normalize`) | `verim` rescales overflow/subnormal inputs safely |
+| `Vec3` dot + cross + normalize | 3.557 | 2.254 (`normalize_or_zero`) | **1.885** (`normalize`) | `nalgebra` omits zero/overflow guard |
+| `Quat` multiply + rotate `Vec3` | 2.927 | 4.555 | **2.560** | 1.56× faster than `glam` with zero FMA |
+| `Quat::slerp` | 26.989 | **18.074** | 27.835 | Faster than `nalgebra`; `glam` calls host `libm::acos` |
+| `Mat4` multiply | 4.710 | **3.685** | 7.835 | 1.66× faster than `nalgebra`; 4-byte packed `#[repr(C)]` |
+| `Mat4` inverse (`inverse_or_zero`) | 10.315 | **6.894** | 34.429 | 3.34× faster than `nalgebra`; auto `f64` ill-conditioned fallback |
+
+### Deterministic transcendentals (`f32`, scalar 1× through AVX2 8× vs `std` libm)
+
+Both **1× scalar** (apples-to-apples against scalar `std`) and **4× SSE2 / 8× AVX2** batch timings are reported below. Every lane produces the **exact same bits** across `Scalar4`, `Sse2`, `Avx2`, `Neon`, and `Wasm128`. `glam` and `nalgebra` delegate transcendentals to `std` (platform `libm`), which can diverge across OSes and CPUs.
+
+| Kernel (`f32`) | verim scalar (1×) | verim SSE2 (4×) | verim AVX2 (8×) | `std` f32 (`libm`, 1×) | AVX2 vs `std` | Max ULP |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `sin_cos` | 8.341 | 1.786 | **0.880** | 12.831 | **14.6×** | ≤ 2 (1 on bench set) |
+| `atan2` | 2.563 | 2.654 | **1.282** | 16.654 | **13.0×** | ≤ 3 |
+| `exp` | 1.675 | 1.624 | **0.761** | 2.567 | **3.4×** | ≤ 1 |
+| `ln` | 1.619 | 1.731 | **1.074** | 2.914 | **2.7×** | ≤ 1 |
+| `powf` | 20.093 | 5.513 | **3.069** | 7.181 | **2.3×** | 1 on bench set |
+
+> Scalar `verim::powf` evaluates binary64 range reduction per scalar call (slower than `std` for isolated single calls); batched `verim::powf_simd` packs the binary64 reduction across lanes and beats `std` by 2.3× at 1 ULP while remaining bit-identical to scalar `verim::powf`.
+
+### Quaternion wire quantization (`verim::quant`, deterministic smallest-three)
+
+`glam`, `nalgebra`, and `std` do not ship built-in quaternion bit-packing; these numbers show standalone encoding/decoding throughput for rollback snapshots and animation streams.
+
+| Format | Wire size | Pack (ns/op) | Unpack (ns/op) |
+| --- | ---: | ---: | ---: |
+| `pack/unpack_quat_smallest_three_u32` | 4 bytes | **13.119** | **6.917** |
+| `pack/unpack_quat_smallest_three_u64` | 8 bytes | **12.796** | **6.772** |
 
 An exhaustive 16-thread release sweep over all 2³² (4,294,967,296) binary32 inputs verified **0-bit difference** across `Scalar4`, `Sse2`, and `Avx2` on all 11 unary SIMD kernels (`sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `exp`, `exp2`, `ln`, `log2`, `sqrt`), with proven worst-case bounds `sqrt_f32 = 0 ULP`, `acos`/`exp`/`exp2`/`ln` ≤ 1 ULP, `sin`/`cos`/`asin`/`log2` ≤ 2 ULP, and `atan` ≤ 3 ULP.
 

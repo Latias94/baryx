@@ -1,5 +1,6 @@
 """Rasterize the recorder's debug stream with a shared, non-dithered GIF palette."""
 from functools import lru_cache
+import math
 from pathlib import Path
 import subprocess
 import sys
@@ -70,14 +71,31 @@ class Canvas:
             self.line((0, y+offset), (W, y+offset), GRID, 0.8)
         self.line((0, y), (W, y), EDGE, 1)
 
+    def mark_4c(self, x0=16.0, y0=10.0, height=20.0):
+        # Exact geometry from docs/assets/logo-dark.svg (viewBox 64x64, bounds x=[15.5..49.5], y=[7..57]).
+        s = height / 50.0
+        def pt(ux, uy):
+            return px((x0 + (ux - 15.5) * s, y0 + (uy - 7.0) * s))
+        upper = [pt(15.5, 7.0), pt(35.5, 7.0)]
+        for i in range(1, 25):
+            a = -math.pi / 2.0 + math.pi * i / 24.0
+            upper.append(pt(35.5 + 11.0 * math.cos(a), 18.0 + 11.0 * math.sin(a)))
+        upper.append(pt(15.5, 29.0))
+        self.draw.polygon(upper, fill=WHITE)
+        lower = [pt(35.5, 29.0)]
+        for i in range(1, 29):
+            a = -math.pi / 2.0 + math.pi * i / 28.0
+            lower.append(pt(35.5 + 14.0 * math.cos(a), 43.0 + 14.0 * math.sin(a)))
+        lower.extend([pt(15.5, 57.0), pt(15.5, 41.5)])
+        self.draw.polygon(lower, fill=CYAN)
+
     def hud(self, name, tick, count, status, frame, length):
         for top, bottom in [(0, 40), (268, 300)]:
             self.draw.rectangle((px((0, top)), px((W, bottom))), BG)
         for y in [40, 268]:
             self.line((0, y), (W, y), GRID, 1)
-        for i, ink in enumerate([CYAN, MINT, GOLD]):
-            self.line((16+i*5, 26), (21+i*5, 14), ink, 2.6)
-        self.text(42, 20, TITLES[name], WHITE, 17)
+        self.mark_4c()
+        self.text(40, 20, TITLES[name], WHITE, 17)
         self.text(345, 21, f'TICK  {int(tick):03}', GREY, 12, 'rm')
         self.text(464, 21, f'BODIES  {int(count):02}', GREY, 12, 'rm')
         color = RED if 'DIVERGED' in status else MINT

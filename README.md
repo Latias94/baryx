@@ -95,29 +95,47 @@ fn main() -> Result<(), PhysicsError> {
 
 ## Benchmarks
 
-Sequential idle-CPU release measurements from the cross-engine benchmark suite on commit `290d78d` (Windows x64, 8C/16T AVX2, Rust 1.100.0) across seven engines sharing one C17 fixture generator and an independent double-precision stability oracle. Any engine that violates its penetration, drift, sleep, or tunnel gate is disqualified (`FAIL`).
+Sequential idle-CPU release measurements from the [cross-engine benchmark suite](bench/compare/) (Windows x64, 8C/16T AVX2, Rust 1.100.0; physics suite on commit `290d78d`). All seven engine columns share one C17 fixture generator and an independent `f64` stability oracle. **Lower is faster**; **`FAIL`** means the engine violated the shared penetration, drift, joint, tunnel, or sleep gate (not a crash) and is excluded from winners.
 
-- **Tier-1 pass rate (2D)**: Baryx **8/10** (1st overall) vs Box2D 3.3.0 **6/10**, Rapier2D 0.36.1 **4/10**.
-- **Tier-1 pass rate (3D)**: Baryx **10/16** (tied 1st with Box3D 0.2.0) vs PhysX 5.1.3 TGS **9/16**, Jolt 5.7.0 **8/16**, Rapier3D 0.36.1 **8/16**.
+### Physics pass-rate summary (Tier-1 stability-gated workloads)
 
-| Workload | Threads | Baryx | Field context (passing medians) |
+| Dimension | Workloads | Baryx | Box3D / Box2D | PhysX 5.1.3 TGS | Jolt 5.7.0 | Rapier 0.36.1 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **2D** | 10 | **8 / 10 (1st)** | 6 / 10 (Box2D 3.3.0) | — | — | 4 / 10 |
+| **3D** | 16 | **10 / 16 (tied 1st)** | **10 / 16** (Box3D 0.2.0) | 9 / 16 | 8 / 16 | 8 / 16 |
+
+### Selected physics workloads (medians)
+
+| Workload | Threads | Baryx | Passing field medians (for context) |
 | --- | ---: | ---: | --- |
-| `2D-JointGrid-10k` (19.8k joints) | 1T / 8T | **2.92 / 2.29 ms** | **#1 at 1T** (Box2D 6.18 / 1.48 ms; Rapier2D FAIL) |
+| `2D-JointGrid-10k` (19.8k joints) | 1T / 8T | **2.92** / 2.29 ms | **#1 at 1T** (Box2D 6.18 / **1.48** ms; Rapier2D FAIL) |
 | `2D-HeavyOnLight-100` (100:1) | 1T | **0.164 ms** | **Only passing 2D engine** (Box2D & Rapier2D FAIL) |
 | `2D-CCD-Wall` (10k bullets) | 1T | **13.39 ms** | **Only passing 2D engine** (Box2D & Rapier2D FAIL) |
-| `2D-Pyramid-500` / `Sleeping-10k` | 1T | **0.328 / 0.066 ms** | Pyramid beats Rapier2D (0.370); Box2D 0.128 / 0.039 |
-| `2D-Raycast-10k` / `BoxOverlap-10k` | 1T | **261 / 206 ns** | **#1 raycast** (Rapier2D 341, Box2D 402); 2.3× faster overlap than Box2D |
+| `2D-Pyramid-500` / `Sleeping-10k` | 1T | 0.328 / 0.066 ms | Beats Rapier2D (0.370 / FAIL); Box2D **0.128 / 0.039** ms |
+| `2D-Raycast-10k` / `BoxOverlap-10k` | 1T | **261** / 206 ns | **#1 raycast** (Rapier2D 341 / **185**, Box2D 402 / 474 ns) |
 | `3D-HeavyOnLight-100` (100:1) | 1T / 8T | **0.505 / 0.326 ms** | **Only passing 3D engine** (all 4 competitors FAIL) |
-| `3D-Sleeping-50k` (50k sleep) | 1T | **0.442 ms** | Beats PhysX (0.549) & Jolt (0.868); Box3D 0.207; Rapier3D FAIL |
-| `3D-CCD-Wall` (10k bullets) | 1T | **17.28 ms** | Beats PhysX (31.27); Jolt 10.71; Box3D & Rapier3D FAIL |
-| `3D-ManyIslands-4k` (4k bodies) | 1T / 8T | **5.44 / 2.47 ms** | 1T beats Jolt (6.38) & Box3D (17.19); 8T Jolt 1.29, PhysX 1.36 |
-| `3D-Pyramid-5k` (5k boxes) | 8T | **6.11 ms** | Tightest stack precision (**1.05 mm**); Box3D 2.65, PhysX 3.30, Jolt 4.07, Rapier3D 4.86 |
-| `3D-MeshDrop-4k` (32k-tri mesh) | 8T | **15.60 ms** | 0 escapes PASS (Jolt FAIL); Box3D 0.84, PhysX 2.50, Rapier3D 3.04 |
-| `3D-Raycast-50k` / `BoxOverlap-50k` | 1T | **576 / 684 ns** | Ray beats Rapier3D (593), Jolt (728), Box3D (819); PhysX 490 / 520 |
+| `3D-Sleeping-50k` (50k sleep) | 1T | 0.442 ms | Beats PhysX (0.549) & Jolt (0.868); Box3D **0.207**; Rapier3D FAIL |
+| `3D-CCD-Wall` (10k bullets) | 1T | 17.28 ms | Beats PhysX (31.27); Jolt **10.71**; Box3D & Rapier3D FAIL |
+| `3D-ManyIslands-4k` (4k bodies) | 1T / 8T | **5.44** / 2.47 ms | 1T beats Jolt (6.38) & Box3D (17.19); 8T Jolt **1.29**, PhysX 1.36 |
+| `3D-Pyramid-5k` (5k boxes) | 8T | 6.11 ms | Tightest stack precision (**1.05 mm**); Box3D **2.65**, PhysX 3.30, Jolt 4.07, Rapier3D 4.86 |
+| `3D-MeshDrop-4k` (32k-tri mesh) | 8T | 15.60 ms | 0 escapes PASS (Jolt FAIL); Box3D **0.84**, PhysX 2.50, Rapier3D 3.04 |
+| `3D-Raycast-50k` / `BoxOverlap-50k` | 1T | 576 / 684 ns | Ray beats Rapier3D (593), Jolt (728), Box3D (819); PhysX **490** / 520 |
 
-**`verim-bench` (AVX2 8-lane & 4-lane `Mat4`)**: `sin_cos` **0.88 ns** (14.6× vs `std` libm, ≤ 1 ULP), `atan2` **1.28 ns** (13.0×, ≤ 3 ULP), `exp` **0.76 ns**, `ln` **1.07 ns**, `powf` **3.07 ns** (2.3× vs `std`, 1 ULP), `Mat4` multiply **4.71 ns** / inverse **10.32 ns** (1.7× / 3.3× vs `nalgebra`), `Quat::slerp` **26.99 ns**, and smallest-three `Quat` pack/unpack **13.1 / 6.9 ns** (`u32`), with cross-backend digest `0x3b8b5e0c68403439` and an exhaustive 2³² `f32` sweep verifying 0-bit parity across `Scalar4`, `Sse2`, and `Avx2`.
+### Standalone `verim` math (`verim-bench`, ns/op, 16,384 items/batch)
 
-**Transparent roadmap (`v0.2` focus)**: `3D-JointGrid-10k` and `3D-OneIsland-4k` (porting the 8-wide SIMD rigid joint path from `baryx-2d` to `baryx-3d`), dense `TriMesh` narrowphase throughput (`3D-MeshDrop-4k` / `3D-RayMesh-128k`), and 8-thread scaling & p99 tail latency.
+`verim` enforces bit-exact cross-ISA parity (`Scalar4 == Sse2 == Avx2 == Neon` digest `0x3b8b5e0c68403439`, zero FMA, zero `libm`). Linear-algebra rows compare scalar batches against `glam 0.34.4` (16-byte SSE, host `libm` in `slerp`) and `nalgebra 0.35.0` (unchecked `normalize`); transcendental rows show both **1× scalar** and **8× AVX2** against scalar `std` (`libm`).
+
+| Linear algebra (`f32`) | verim | glam 0.34.4 | nalgebra 0.35.0 | Transcendentals (`f32`) | verim 1× | verim AVX2 8× | `std` (`libm`, 1×) |
+| --- | ---: | ---: | ---: | --- | ---: | ---: | ---: |
+| `Quat` mul + rotate `Vec3` | 2.93 | 4.56 | **2.56** | `sin_cos` (≤ 2 ULP) | 8.34 | **0.88** (14.6×) | 12.83 |
+| `Quat::slerp` | 26.99 | **18.07** | 27.84 | `atan2` (≤ 3 ULP) | 2.56 | **1.28** (13.0×) | 16.65 |
+| `Mat4` multiply | 4.71 | **3.69** | 7.84 | `exp` (≤ 1 ULP) | 1.68 | **0.76** (3.4×) | 2.57 |
+| `Mat4` inverse (`_or_zero`) | 10.32 | **6.89** | 34.43 | `ln` (≤ 1 ULP) | 1.62 | **1.07** (2.7×) | 2.91 |
+| `Vec3` dot+cross+norm | 3.56 | 2.25 | **1.89** | `powf` (1 ULP) | 20.09 | **3.07** (2.3×) | 7.18 |
+
+Full methodology, p99 tail metrics, quantization timings (`u32` pack/unpack **13.1 / 6.9 ns**), and reproduction commands live in the [Benchmark Methodology Guide](https://latias94.github.io/baryx/benchmarks/overview/).
+
+**Transparent roadmap (`v0.2` focus)**: `3D-JointGrid-10k` and `3D-OneIsland-4k` (porting the 8-wide SIMD rigid joint path from `baryx-2d` to `baryx-3d`), dense `TriMesh` narrowphase throughput (`3D-MeshDrop-4k` / `3D-RayMesh-128k`), and 8-thread scaling & `3D-Pyramid-5k` p99 tail latency.
 
 [Full benchmark methodology](website/src/content/docs/benchmarks/overview.mdx) · [`verim` math benchmarks](crates/verim/README.md#performance) · [Fixtures & gates](bench/README.md) · [Cross-engine harness](bench/compare/README.md)
 
