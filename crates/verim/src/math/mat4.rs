@@ -300,32 +300,48 @@ impl Mat4 {
     /// makes the matrix numerically singular at binary64 precision.
     pub fn inverse_or_zero(self) -> Self {
         if !self.is_finite() {
-            return Self::ZERO;
+            return Self::invalid_inverse();
         }
         let [x, y, z, w] = self.wide_columns();
         let xy = Minors::new(x, y);
         let zw = Minors::new(z, w);
         let terms = xy.det_terms(zw);
+        // Only the products are independent. Both sums must stay left-associated.
         let determinant = terms.into_iter().sum::<f64>();
         let error_bound = (8.0 * f64::EPSILON) * terms.into_iter().map(abs_f64).sum::<f64>();
         if abs_f64(determinant) <= error_bound {
-            return Self::ZERO;
+            return Self::invalid_inverse();
         }
 
         let scale = 1.0 / determinant;
-        // Transpose the cofactor matrix to obtain the adjugate.
+        // Each column of the adjugate omits one input row. Expand that same
+        // cofactor across Y, X, W, Z so adjacent lanes share the same minors.
+        let column = |[a, b, c, d]: [f64; 4]| {
+            Vec4::new(
+                canonicalize_zero_f32((a * scale) as f32),
+                canonicalize_zero_f32((b * -scale) as f32),
+                canonicalize_zero_f32((c * scale) as f32),
+                canonicalize_zero_f32((d * -scale) as f32),
+            )
+        };
+        let lanes = [(y, zw), (x, zw), (w, xy), (z, xy)];
         let inverse = Self::from_cols(
-            zw.cofactor_column(y, scale),
-            zw.cofactor_column(x, -scale),
-            xy.cofactor_column(w, scale),
-            xy.cofactor_column(z, -scale),
-        )
-        .transpose();
+            column(lanes.map(|([_, b, c, d], m)| (b * m.m23 - c * m.m13) + d * m.m12)),
+            column(lanes.map(|([a, _, c, d], m)| (-a * m.m23 + c * m.m03) - d * m.m02)),
+            column(lanes.map(|([a, b, _, d], m)| (a * m.m13 - b * m.m03) + d * m.m01)),
+            column(lanes.map(|([a, b, c, _], m)| (-a * m.m12 + b * m.m02) - c * m.m01)),
+        );
         if inverse.is_finite() {
             inverse
         } else {
-            Self::ZERO
+            Self::invalid_inverse()
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn invalid_inverse() -> Self {
+        Self::ZERO
     }
 
     /// Returns whether all components are finite.
@@ -378,13 +394,18 @@ struct Minors {
 }
 
 impl Minors {
+    #[inline]
     fn new(a: [f64; 4], b: [f64; 4]) -> Self {
+        // Pair rows 2 and 3 against the same leading row (two binary64 lanes).
+        let pair = |i: usize| [a[i] * b[2] - a[2] * b[i], a[i] * b[3] - a[3] * b[i]];
+        let [m02, m03] = pair(0);
+        let [m12, m13] = pair(1);
         Self {
             m01: a[0] * b[1] - a[1] * b[0],
-            m02: a[0] * b[2] - a[2] * b[0],
-            m03: a[0] * b[3] - a[3] * b[0],
-            m12: a[1] * b[2] - a[2] * b[1],
-            m13: a[1] * b[3] - a[3] * b[1],
+            m02,
+            m03,
+            m12,
+            m13,
             m23: a[2] * b[3] - a[3] * b[2],
         }
     }
@@ -398,14 +419,5 @@ impl Minors {
             -self.m13 * rhs.m02,
             self.m23 * rhs.m01,
         ]
-    }
-
-    fn cofactor_column(self, [a, b, c, d]: [f64; 4], scale: f64) -> Vec4 {
-        Vec4::new(
-            canonicalize_zero_f32((((b * self.m23 - c * self.m13) + d * self.m12) * scale) as f32),
-            canonicalize_zero_f32((((-a * self.m23 + c * self.m03) - d * self.m02) * scale) as f32),
-            canonicalize_zero_f32((((a * self.m13 - b * self.m03) + d * self.m01) * scale) as f32),
-            canonicalize_zero_f32((((-a * self.m12 + b * self.m02) - c * self.m01) * scale) as f32),
-        )
     }
 }

@@ -1,4 +1,4 @@
-//! Branchless Cephes SIMD & scalar transcendentals (ADR-0002).
+//! Cephes SIMD and scalar transcendentals (ADR-0002).
 //!
 //! Uses 3-step Cody-Waite range reduction with 2-instruction IEEE-754 magic-constant RNE quadrant
 //! rounding (avoiding WASM `i32x4_trunc_sat_f32x4`), fixed-point Payne-Hanek reduction
@@ -7,7 +7,10 @@
 
 use core::f32::consts::{FRAC_2_PI, FRAC_PI_2, FRAC_PI_4, PI};
 
-use crate::simd::{MAX_SIMD_LANES, Scalar4Token, Simd};
+use super::scalar::{canonicalize_zero_f32, max_zero_f32, sqrt_f32};
+use crate::simd::{
+    MAX_SIMD_LANES, Scalar4Token, Simd, Simd4, Simd4Dispatch, SimdMode, dispatch_simd4,
+};
 
 // Cody-Waite split of pi/2. Rounding the first term to 13 fraction bits
 // makes the second small enough to keep a much more accurate final tail.
@@ -185,7 +188,17 @@ pub fn asin_simd<S: Simd>(s: S, input: S::F32s) -> S::F32s {
     let greater = s.cmp_gt(a, s.splat_f32(0.5));
     let z = s.select(greater, z2, z1);
     let x = s.select(greater, x2, a);
+    let p = asin_polynomial(s, x, z);
 
+    let high = s.sub(s.splat_f32(FRAC_PI_2), s.add(p, p));
+    let mag = s.select(greater, high, p);
+    let valid = s.cmp_eq(input, input);
+    let signed = s.canonicalize_zero(s.bits_to_f32(s.bit_xor_u32(s.f32_to_bits(mag), in_sign)));
+    s.select(valid, signed, s.splat_f32(f32::NAN))
+}
+
+#[inline(always)]
+fn asin_polynomial<S: Simd>(s: S, x: S::F32s, z: S::F32s) -> S::F32s {
     let mut p = s.mul(s.splat_f32(4.216_32e-2), z);
     p = s.add(p, s.splat_f32(2.418_131e-2));
     p = s.mul(p, z);
@@ -196,13 +209,7 @@ pub fn asin_simd<S: Simd>(s: S, input: S::F32s) -> S::F32s {
     p = s.add(p, s.splat_f32(1.666_675_2e-1));
     p = s.mul(p, z);
     p = s.mul(p, x);
-    p = s.add(p, x);
-
-    let high = s.sub(s.splat_f32(FRAC_PI_2), s.add(p, p));
-    let mag = s.select(greater, high, p);
-    let valid = s.cmp_eq(input, input);
-    let signed = s.canonicalize_zero(s.bits_to_f32(s.bit_xor_u32(s.f32_to_bits(mag), in_sign)));
-    s.select(valid, signed, s.splat_f32(f32::NAN))
+    s.add(p, x)
 }
 
 /// Computes `acos(x)` clamped to `[-1, 1]` across all SIMD lanes (`[0, PI]`), preserving ~1–2 ULP
@@ -307,6 +314,27 @@ pub fn sin(x: f32) -> f32 {
     sin_cos(x).0
 }
 
+/// Evaluate both numerators and the denominator in one fixed-width batch.
+#[inline]
+pub(super) fn slerp_sines(a: f32, b: f32, theta: f32) -> [f32; 3] {
+    struct Sines([f32; 4]);
+
+    impl Simd4Dispatch for Sines {
+        type Output = [f32; 3];
+
+        #[inline(always)]
+        fn call<S: Simd4>(self, s: S) -> Self::Output {
+            let (sines, _) = sin_cos_simd(s, s.load_f32s(&self.0));
+            let mut lanes = [0.0; 4];
+            s.store_f32s(sines, &mut lanes);
+            let [a, b, theta, _] = lanes;
+            [a, b, theta]
+        }
+    }
+
+    dispatch_simd4(SimdMode::Wide4, Sines([a, b, theta, 0.0]))
+}
+
 /// Deterministic scalar cosine in radians, bit-identical to the cosine from [sin_cos_simd].
 #[inline]
 pub fn cos(x: f32) -> f32 {
@@ -339,7 +367,23 @@ pub fn asin(x: f32) -> f32 {
 /// Deterministic scalar `acos(x)` clamped to `[-1, 1]` (propagates `NaN`).
 #[inline]
 pub fn acos(x: f32) -> f32 {
-    acos_simd(Scalar4Token, Scalar4Token.splat_f32(x)).0[0]
+    // Keep the arithmetic of the selected acos_simd lane, including its final NaN mask.
+    let result = if x > 0.5 {
+        let half_diff = max_zero_f32(0.5 * (1.0 - x));
+        // The root lies in [0, 0.5], so asin always uses its low polynomial.
+        // Square the rounded root again, exactly as asin_simd does.
+        let s = Scalar4Token;
+        let root = s.splat_f32(sqrt_f32(half_diff));
+        let p = asin_polynomial(s, root, s.mul(root, root)).0[0];
+        2.0 * canonicalize_zero_f32(p)
+    } else {
+        FRAC_PI_2 - asin(x)
+    };
+    if x.is_nan() {
+        f32::NAN
+    } else {
+        canonicalize_zero_f32(result)
+    }
 }
 
 /// Deterministic scalar arctangent in radians using the same path as [atan_simd].

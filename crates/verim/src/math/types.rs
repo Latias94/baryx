@@ -6,7 +6,7 @@ use super::scalar::{
     SUBNORMAL_FLUSH_THRESHOLD, abs_f32, abs_f64, canonicalize_zero_f32, flush_subnormal_f32,
     lerp_f32, max_f32, min_f32, narrow_down_f32, narrow_up_f32, sqrt_f32,
 };
-use super::trig::{acos, atan2, sin, sin_cos};
+use super::trig::{acos, atan2, sin_cos, slerp_sines};
 
 /// 2D single-precision vector (`#[repr(C)]` layout matching `glam::Vec2`).
 #[repr(C)]
@@ -245,9 +245,15 @@ impl Vec3 {
     #[inline(always)]
     pub fn normalize_or_zero(self) -> Self {
         let len_sq = self.length_squared();
-        if len_sq.is_finite() && len_sq > SUBNORMAL_FLUSH_THRESHOLD {
+        if len_sq > SUBNORMAL_FLUSH_THRESHOLD && len_sq < f32::INFINITY {
             return self * (1.0 / sqrt_f32(len_sq));
         }
+        self.normalize_rescaled()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn normalize_rescaled(self) -> Self {
         let scale = max_f32(max_f32(abs_f32(self.x), abs_f32(self.y)), abs_f32(self.z));
         if !self.is_finite() || scale == 0.0 {
             return Self::ZERO;
@@ -877,12 +883,8 @@ impl Quat {
             return a.normalized_blend(b, 1.0 - t, t);
         }
         let theta = acos(aligned_dot);
-        let denominator = sin(theta);
-        a.normalized_blend(
-            b,
-            sin((1.0 - t) * theta) / denominator,
-            sin(t * theta) / denominator,
-        )
+        let [sin_a, sin_b, sin_theta] = slerp_sines((1.0 - t) * theta, t * theta, theta);
+        a.normalized_blend(b, sin_a / sin_theta, sin_b / sin_theta)
     }
 
     #[inline]
