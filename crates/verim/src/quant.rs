@@ -7,13 +7,14 @@
 
 use core::f64::consts::{FRAC_1_SQRT_2, SQRT_2};
 
-use crate::math::{Quat, Vec3, abs_f64, clamp_f32, lerp_f64, round_rne_f32, sqrt_f64};
+use crate::math::{Quat, Vec3, abs_f64, clamp_f32, lerp_f64, round_rne_f32};
 
 /// Packs a quaternion into a two-bit index and three ten-bit components.
 ///
 /// Each retained value is rounded to the nearest grid point, ties to even, with codes
 /// `-511..=511` spanning `[-1/√2, 1/√2]`. Finite nonzero inputs are normalized before packing.
 /// Zero and non-finite inputs encode [Quat::IDENTITY].
+#[inline]
 pub fn pack_quat_smallest_three_u32(q: Quat) -> u32 {
     pack_quat::<10>(q) as u32
 }
@@ -22,6 +23,7 @@ pub fn pack_quat_smallest_three_u32(q: Quat) -> u32 {
 ///
 /// The unused negative code `-512` clamps to `-511`. If the retained components alone have
 /// squared length greater than one, they are normalized with the omitted component set to zero.
+#[inline]
 pub fn unpack_quat_smallest_three_u32(bits: u32) -> Quat {
     unpack_quat::<10>(u64::from(bits))
 }
@@ -30,6 +32,7 @@ pub fn unpack_quat_smallest_three_u32(bits: u32) -> Quat {
 ///
 /// Uses the same layout and fallback as [pack_quat_smallest_three_u32], with codes
 /// `-524287..=524287` and two zero bits at the most significant end of the word.
+#[inline]
 pub fn pack_quat_smallest_three_u64(q: Quat) -> u64 {
     pack_quat::<20>(q)
 }
@@ -38,45 +41,49 @@ pub fn pack_quat_smallest_three_u64(q: Quat) -> u64 {
 ///
 /// The top two bits are ignored and `-524288` clamps to `-524287`. Out-of-range tuples
 /// use the same normalization as [unpack_quat_smallest_three_u32].
+#[inline]
 pub fn unpack_quat_smallest_three_u64(bits: u64) -> Quat {
     unpack_quat::<20>(bits)
 }
 
-fn pack_quat<const BITS: u32>(q: Quat) -> u64 {
-    const IDENTITY_CODE: u64 = 3; // Omit W and store zero in the other fields.
-    if !q.is_finite() {
-        return IDENTITY_CODE;
+// Both paths round once to binary64. Inputs here are finite and nonnegative.
+#[inline(always)]
+fn quat_sqrt(value: f64) -> f64 {
+    #[cfg(feature = "std")]
+    {
+        value.sqrt()
     }
-    let components = [q.x, q.y, q.z, q.w].map(f64::from);
-    let mut largest = 0;
-    for (i, value) in components.iter().enumerate().skip(1) {
-        if abs_f64(*value) > abs_f64(components[largest]) {
-            largest = i;
-        }
+    #[cfg(not(feature = "std"))]
+    {
+        crate::math::sqrt_f64(value)
     }
-    let length_squared = components.into_iter().map(|v| v * v).sum::<f64>();
-    if length_squared == 0.0 {
-        return IDENTITY_CODE;
-    }
+}
 
-    let max_code = (1_i32 << (BITS - 1)) - 1;
-    let mask = (1_u64 << BITS) - 1;
-    let scale = (f64::from(max_code) * SQRT_2) / sqrt_f64(length_squared);
-    let signed_scale = if components[largest] < 0.0 {
-        -scale
-    } else {
-        scale
-    };
-    let mut result = largest as u64;
-    let mut shift = 2;
-    for (i, value) in components.into_iter().enumerate() {
-        if i != largest {
-            let code = round_signed_code(value * signed_scale).clamp(-max_code, max_code);
-            result |= ((code as u64) & mask) << shift;
-            shift += BITS;
-        }
+#[inline(always)]
+fn pack_quat<const BITS: u32>(q: Quat) -> u64 {
+    let values = [q.x, q.y, q.z, q.w];
+    let [x, y, z, w] = values.map(f64::from);
+    let length_squared = ((x * x + y * y) + z * z) + w * w;
+    if !(length_squared > 0.0 && length_squared.is_finite()) {
+        return 3; // Identity, omitting W.
     }
-    result
+    // Unsigned magnitudes retain the first maximum even for subnormals.
+    let [ax, ay, az, aw] = values.map(|v| v.to_bits() & 0x7fff_ffff);
+    let xy = usize::from(ax < ay);
+    let zw = 2 + usize::from(az < aw);
+    let largest = if ax.max(ay) < az.max(aw) { zw } else { xy };
+    let max_code = (1_u32 << (BITS - 1)) - 1;
+    let scale = (f64::from(max_code) * SQRT_2) / quat_sqrt(length_squared);
+    let scale = scale.copysign(f64::from(values[largest]));
+    let encode = |v: f64| {
+        // Retained magnitudes are bounded by length / sqrt(2). At this bias
+        // one ULP is one code, so the low bits give the signed RNE field directly.
+        const BIAS: f64 = 6_755_399_441_055_744.0;
+        (BIAS + v * scale).to_bits() & ((1_u64 << BITS) - 1)
+    };
+    let keep = |i: usize| f64::from(values[i + usize::from(i >= largest)]);
+    let (a, b, c) = (keep(0), keep(1), keep(2));
+    largest as u64 | (encode(a) << 2) | (encode(b) << (2 + BITS)) | (encode(c) << (2 + 2 * BITS))
 }
 
 #[inline]
@@ -88,30 +95,35 @@ fn round_signed_code(value: f64) -> i32 {
     code + i32::from(error < -0.5) - i32::from(error > 0.5)
 }
 
+#[inline(always)]
 fn unpack_quat<const BITS: u32>(bits: u64) -> Quat {
-    let largest = (bits & 3) as usize;
+    let largest = bits & 3;
     let max_code = (1_i32 << (BITS - 1)) - 1;
     let step = FRAC_1_SQRT_2 / f64::from(max_code);
-    let mask = (1_u64 << BITS) - 1;
-    let mut components = [0.0; 4];
-    let mut sum = 0.0;
-    let mut shift = 2;
-    for (i, value) in components.iter_mut().enumerate() {
-        if i != largest {
-            let field = ((bits >> shift) & mask) as i32;
-            let code = (field << (32 - BITS)) >> (32 - BITS);
-            *value = f64::from(code.max(-max_code)) * step;
-            sum += *value * *value;
-            shift += BITS;
-        }
-    }
-    if sum <= 1.0 {
-        components[largest] = sqrt_f64(1.0 - sum);
+    let decode = |shift: u32| {
+        let field = (bits >> shift) as i32;
+        let code = (field << (32 - BITS)) >> (32 - BITS);
+        f64::from(code.max(-max_code)) * step
+    };
+    let (a, b, c) = (decode(2), decode(2 + BITS), decode(2 + 2 * BITS));
+    let sum = (a * a + b * b) + c * c;
+    let [a, b, c, omitted] = if sum <= 1.0 {
+        [a, b, c, quat_sqrt(1.0 - sum)]
     } else {
-        let inverse_length = 1.0 / sqrt_f64(sum);
-        components = components.map(|v| v * inverse_length);
+        let scale = 1.0 / quat_sqrt(sum);
+        [a * scale, b * scale, c * scale, 0.0]
     }
-    let [x, y, z, w] = components.map(|v| v as f32);
+    .map(|v| v as f32);
+    // Start with the retained components in order, then overwrite the
+    // omitted slot. Each of the two inner positions has only two candidates.
+    let mut values = [
+        a,
+        if largest == 0 { a } else { b },
+        if largest == 3 { c } else { b },
+        c,
+    ];
+    values[largest as usize] = omitted;
+    let [x, y, z, w] = values;
     Quat::from_xyzw(x, y, z, w)
 }
 
