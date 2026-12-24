@@ -437,31 +437,42 @@ pub fn joints_bridge(f: &mut Frame) -> Result {
         BodyDesc3d::static_at(-Vec3::Y * 0.2),
         Vec3::new(9.0, 0.2, 2.0),
     )?;
+    // Pre-sagged 7-plank catenary curve avoids zero-slack toggle ringing while keeping anchors exact.
+    let angles = [-0.27_f32, -0.18, -0.09, 0.0, 0.09, 0.18, 0.27];
+    let half_span: f32 = angles.iter().map(|a| a.cos()).sum::<f32>() * 0.5;
+    let pillar_y = 1.22;
+    let anchor_y = 2.34;
     let left = block(
         &mut w,
-        BodyDesc3d::static_at(Vec3::new(-4.0, 1.15, 0.0)),
-        Vec3::new(0.5, 1.15, 0.9),
+        BodyDesc3d::static_at(Vec3::new(-half_span - 0.5, pillar_y, 0.0)),
+        Vec3::new(0.5, pillar_y, 0.9),
     )?;
     let right = block(
         &mut w,
-        BodyDesc3d::static_at(Vec3::new(4.0, 1.15, 0.0)),
-        Vec3::new(0.5, 1.15, 0.9),
+        BodyDesc3d::static_at(Vec3::new(half_span + 0.5, pillar_y, 0.0)),
+        Vec3::new(0.5, pillar_y, 0.9),
     )?;
     let hinge_rot = Quat::from_axis_angle(Vec3::Y, std::f32::consts::FRAC_PI_2);
     let mut prev = left;
     let mut center_plank = left;
-    for i in 0..7 {
-        let x = -3.0 + i as f32;
-        let plank = block(
-            &mut w,
-            BodyDesc3d::dynamic_at(Vec3::new(x, 2.22, 0.0)),
-            Vec3::new(0.47, 0.08, 0.75),
-        )?;
+    let mut cursor = Vec3::new(-half_span, anchor_y, 0.0);
+    for (i, &angle) in angles.iter().enumerate() {
+        let dir = Vec3::new(angle.cos(), angle.sin(), 0.0);
+        let center = cursor + dir * 0.5;
+        let mut desc = BodyDesc3d::dynamic_at(center);
+        desc.rotation = Quat::from_axis_angle(Vec3::Z, angle);
+        desc.linear_damping = 0.45;
+        desc.angular_damping = 1.6;
+        let plank = w.create_body(desc)?;
+        let mut shape =
+            ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::new(0.46, 0.08, 0.75))?));
+        shape.density = 1.6;
+        w.attach_shape(plank, shape)?;
         if i == 3 {
             center_plank = plank;
         }
         let anchor_a = if i == 0 {
-            Vec3::new(0.5, 1.07, 0.0)
+            Vec3::new(0.5, anchor_y - pillar_y, 0.0)
         } else {
             Vec3::new(0.5, 0.0, 0.0)
         };
@@ -478,29 +489,30 @@ pub fn joints_bridge(f: &mut Frame) -> Result {
             None,
         ))?;
         prev = plank;
+        cursor += dir;
     }
     w.create_joint(JointDesc3d::revolute(
         prev,
         right,
         JointFrame3d {
             local_anchor_a: Vec3::new(0.5, 0.0, 0.0),
-            local_anchor_b: Vec3::new(-0.5, 1.07, 0.0),
+            local_anchor_b: Vec3::new(-0.5, anchor_y - pillar_y, 0.0),
             local_rot_a: hinge_rot,
             local_rot_b: hinge_rot,
         },
         None,
         None,
     ))?;
-    let mut body = BodyDesc3d::dynamic_at(Vec3::new(-0.2, 3.65, 0.0));
+    let mut body = BodyDesc3d::dynamic_at(Vec3::new(-0.4, 3.45, 0.0));
     body.gravity_scale = 0.0;
     let ball = w.create_body(body)?;
-    let mut sphere = ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.52)?));
-    sphere.density = 4.2;
+    let mut sphere = ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5)?));
+    sphere.density = 2.6;
     w.attach_shape(ball, sphere)?;
     for tick in 0..210 {
         if tick == 24 {
             w.set_body_gravity_scale(ball, 1.0)?;
-            w.set_body_linear_velocity(ball, Vec3::new(0.8, -1.5, 0.0))?;
+            w.set_body_linear_velocity(ball, Vec3::new(0.55, -0.4, 0.0))?;
         }
         if tick % 3 == 0 {
             f.begin(

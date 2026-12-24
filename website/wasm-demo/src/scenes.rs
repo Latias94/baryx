@@ -126,32 +126,42 @@ impl Space {
                 vehicle = Some(VehicleController3d::register(&mut world, 1, chassis, desc)?);
             }
             7 => {
-                // Eight-plank revolute suspension bridge between two pillars with three cargo crates.
+                // Pre-sagged eight-plank revolute suspension bridge with natural slack and damping.
                 world.set_config(SolverConfig {
                     substeps: 8,
                     ..Default::default()
                 })?;
+                let angles = [-0.28_f32, -0.20, -0.12, -0.04, 0.04, 0.12, 0.20, 0.28];
+                let half_span: f32 = angles.iter().map(|a| sin_cos(*a).1).sum::<f32>() * 0.5;
+                let pillar_y = 1.3;
+                let anchor_y = 2.48;
                 let left = block(
                     &mut world,
-                    BodyDesc3d::static_at(Vec3::new(-4.5, 1.2, 0.)),
-                    Vec3::new(0.5, 1.2, 1.1),
+                    BodyDesc3d::static_at(Vec3::new(-half_span - 0.5, pillar_y, 0.)),
+                    Vec3::new(0.5, pillar_y, 1.1),
                 )?;
                 let right = block(
                     &mut world,
-                    BodyDesc3d::static_at(Vec3::new(4.5, 1.2, 0.)),
-                    Vec3::new(0.5, 1.2, 1.1),
+                    BodyDesc3d::static_at(Vec3::new(half_span + 0.5, pillar_y, 0.)),
+                    Vec3::new(0.5, pillar_y, 1.1),
                 )?;
                 let hinge_rot = Quat::from_axis_angle(Vec3::Y, std::f32::consts::FRAC_PI_2);
                 let mut prev = left;
-                for i in 0..8 {
-                    let x = -3.5 + i as f32;
-                    let plank = block(
-                        &mut world,
-                        BodyDesc3d::dynamic_at(Vec3::new(x, 2.32, 0.)),
-                        Vec3::new(0.47, 0.08, 0.9),
-                    )?;
+                let mut cursor = Vec3::new(-half_span, anchor_y, 0.);
+                for (i, &angle) in angles.iter().enumerate() {
+                    let (s, c) = sin_cos(angle);
+                    let dir = Vec3::new(c, s, 0.);
+                    let mut desc = BodyDesc3d::dynamic_at(cursor + dir * 0.5);
+                    desc.rotation = Quat::from_axis_angle(Vec3::Z, angle);
+                    desc.linear_damping = 0.4;
+                    desc.angular_damping = 1.5;
+                    let plank = world.create_body(desc)?;
+                    let mut shape =
+                        ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::new(0.46, 0.08, 0.9))?));
+                    shape.density = 1.6;
+                    world.attach_shape(plank, shape)?;
                     let anchor_a = if i == 0 {
-                        Vec3::new(0.5, 1.12, 0.)
+                        Vec3::new(0.5, anchor_y - pillar_y, 0.)
                     } else {
                         Vec3::new(0.5, 0., 0.)
                     };
@@ -168,13 +178,14 @@ impl Space {
                         None,
                     ))?;
                     prev = plank;
+                    cursor += dir;
                 }
                 world.create_joint(JointDesc3d::revolute(
                     prev,
                     right,
                     JointFrame3d {
                         local_anchor_a: Vec3::new(0.5, 0., 0.),
-                        local_anchor_b: Vec3::new(-0.5, 1.12, 0.),
+                        local_anchor_b: Vec3::new(-0.5, anchor_y - pillar_y, 0.),
                         local_rot_a: hinge_rot,
                         local_rot_b: hinge_rot,
                     },
@@ -184,8 +195,8 @@ impl Space {
                 for i in 0..3 {
                     block(
                         &mut world,
-                        BodyDesc3d::dynamic_at(Vec3::new((i as f32 - 1.0) * 1.1, 3.25, 0.)),
-                        Vec3::splat(0.38),
+                        BodyDesc3d::dynamic_at(Vec3::new((i as f32 - 1.0) * 1.1, 2.55, 0.)),
+                        Vec3::splat(0.36),
                     )?;
                 }
             }

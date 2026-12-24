@@ -1,4 +1,4 @@
-//! Combine a suspended revolute bridge, a motorized hinge, and a limited prismatic piston.
+//! Combine a pre-sagged revolute bridge, a motorized hinge, and a limited prismatic piston.
 
 use baryx::d3::prelude::*;
 
@@ -10,19 +10,35 @@ fn main() -> Result<(), PhysicsError> {
     };
     world.set_config(config)?;
 
-    // 1. Five-plank revolute bridge spanning two static anchors, loaded by a falling sphere.
-    let left_anchor = world.create_body(BodyDesc3d::static_at(Vec3::new(-3.0, 2.0, 0.0)))?;
-    let right_anchor = world.create_body(BodyDesc3d::static_at(Vec3::new(3.0, 2.0, 0.0)))?;
+    // 1. Five-plank catenary revolute bridge with natural slack and light damping.
+    let angles = [-0.22_f32, -0.11, 0.0, 0.11, 0.22];
+    let half_span: f32 = angles.iter().map(|a| a.cos()).sum::<f32>() * 0.5;
+    let anchor_y = 2.4;
+    let left_anchor = world.create_body(BodyDesc3d::static_at(Vec3::new(
+        -half_span - 0.5,
+        anchor_y,
+        0.0,
+    )))?;
+    let right_anchor = world.create_body(BodyDesc3d::static_at(Vec3::new(
+        half_span + 0.5,
+        anchor_y,
+        0.0,
+    )))?;
     let hinge_rot = Quat::from_axis_angle(Vec3::Y, std::f32::consts::FRAC_PI_2);
-    let mut planks = Vec::with_capacity(5);
+    let mut planks = Vec::with_capacity(angles.len());
     let mut prev = left_anchor;
-    for i in 0..5 {
-        let x = -2.0 + i as f32;
-        let plank = world.create_body(BodyDesc3d::dynamic_at(Vec3::new(x, 2.0, 0.0)))?;
-        world.attach_shape(
-            plank,
-            ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::new(0.46, 0.08, 0.6))?)),
-        )?;
+    let mut cursor = Vec3::new(-half_span, anchor_y, 0.0);
+    for &angle in &angles {
+        let dir = Vec3::new(angle.cos(), angle.sin(), 0.0);
+        let center = cursor + dir * 0.5;
+        let mut desc = BodyDesc3d::dynamic_at(center);
+        desc.rotation = Quat::from_axis_angle(Vec3::Z, angle);
+        desc.linear_damping = 0.35;
+        desc.angular_damping = 1.4;
+        let plank = world.create_body(desc)?;
+        let mut shape = ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::new(0.46, 0.08, 0.6))?));
+        shape.density = 1.5;
+        world.attach_shape(plank, shape)?;
         let frame = JointFrame3d {
             local_anchor_a: Vec3::new(0.5, 0.0, 0.0),
             local_anchor_b: Vec3::new(-0.5, 0.0, 0.0),
@@ -32,6 +48,7 @@ fn main() -> Result<(), PhysicsError> {
         world.create_joint(JointDesc3d::revolute(prev, plank, frame, None, None))?;
         planks.push(plank);
         prev = plank;
+        cursor += dir;
     }
     world.create_joint(JointDesc3d::revolute(
         prev,
@@ -46,9 +63,9 @@ fn main() -> Result<(), PhysicsError> {
         None,
     ))?;
 
-    let weight = world.create_body(BodyDesc3d::dynamic_at(Vec3::new(0.0, 3.3, 0.0)))?;
+    let weight = world.create_body(BodyDesc3d::dynamic_at(Vec3::new(0.0, 3.0, 0.0)))?;
     let mut ball = ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.42)?));
-    ball.density = 3.0;
+    ball.density = 2.4;
     world.attach_shape(weight, ball)?;
 
     // 2. Motorized revolute rotor spinning around world +X.
@@ -97,7 +114,7 @@ fn main() -> Result<(), PhysicsError> {
     println!(
         "bridge_center_y={center_y:.3} rotor_wx={rotor_spin:.2} piston_travel={piston_travel:.3}"
     );
-    assert!(center_y > 1.2 && center_y < 2.0);
+    assert!(center_y > 1.3 && center_y < 2.2);
     assert!(rotor_spin > 2.5);
     assert!(piston_travel > 1.4 && piston_travel < 1.55);
     Ok(())
