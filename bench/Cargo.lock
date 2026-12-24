@@ -46,6 +46,11 @@ name = "baryx-bench"
 version = "0.1.0"
 dependencies = [
  "baryx",
+ "baryx-character",
+ "baryx-ragdoll",
+ "baryx-softbody",
+ "baryx-vehicle",
+ "baryx-vhacd",
  "sysinfo",
 ]
 

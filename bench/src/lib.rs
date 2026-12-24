@@ -17,9 +17,20 @@ use baryx::foundation::simd::SimdLevel;
 mod allocation;
 mod arena;
 mod cold;
+#[cfg(feature = "extensions")]
+pub mod extensions;
 mod parity;
 mod physics;
 mod spatial;
+
+#[cfg(feature = "extensions")]
+pub use extensions::ExtensionRecord;
+
+/// Run the compact E1-E9 extension smoke protocol.
+#[cfg(feature = "extensions")]
+pub fn extensions_smoke_records() -> Vec<ExtensionRecord> {
+    extensions::smoke_records()
+}
 
 pub use allocation::{ALLOCATOR, allocation_gate};
 

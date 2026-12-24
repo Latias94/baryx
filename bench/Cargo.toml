@@ -11,6 +11,21 @@ description = "Isolated cross-engine benchmark arena with mandatory stability ga
 
 [dependencies]
 baryx = { path = "..", features = ["2d", "3d", "f64-world", "std"] }
+baryx-character = { path = "../crates/baryx-character", default-features = false, features = ["std", "3d"], optional = true }
+baryx-vehicle = { path = "../crates/baryx-vehicle", default-features = false, features = ["std"], optional = true }
+baryx-ragdoll = { path = "../crates/baryx-ragdoll", default-features = false, features = ["std"], optional = true }
+baryx-softbody = { path = "../crates/baryx-softbody", default-features = false, features = ["std"], optional = true }
+baryx-vhacd = { path = "../crates/baryx-vhacd", default-features = false, features = ["std"], optional = true }
+
+[features]
+default = ["extensions"]
+extensions = [
+    "dep:baryx-character",
+    "dep:baryx-vehicle",
+    "dep:baryx-ragdoll",
+    "dep:baryx-softbody",
+    "dep:baryx-vhacd",
+]
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 sysinfo = { version = "0.39.6", default-features = false, features = ["system"] }
