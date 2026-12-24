@@ -20,6 +20,7 @@ pub(super) struct SweepOptions<'a> {
     pub hooks: Option<&'a dyn PhysicsHooks2d>,
     pub bullet: bool,
     pub kinematic_pad: Vec2,
+    pub angular_travel: f32,
 }
 #[derive(Clone, Copy)]
 struct FixtureSweep {
@@ -108,8 +109,10 @@ impl World2d {
                 pad = max_f32(
                     pad,
                     st.delta_pos.length()
-                        + min_f32(st.angular_travel, 2.)
-                            * radius(s.aabb, self.bodies[i].world_center),
+                        + min_f32(
+                            self.solver_scratch.readonly_travel[decode_state_index(enc)],
+                            2.,
+                        ) * radius(s.aabb, self.bodies[i].world_center),
                 );
             }
         }
@@ -153,7 +156,7 @@ impl World2d {
                     moving.shape.compute_aabb(start),
                     center,
                     delta,
-                    if pass == 0 { st.angular_travel } else { 0. },
+                    if pass == 0 { opt.angular_travel } else { 0. },
                 );
                 let sweep = FixtureSweep {
                     id,
@@ -257,11 +260,12 @@ impl World2d {
             return None;
         }
         let motion = self.solver_scratch.readonly_states[decode_state_index(enc)];
+        let travel = self.solver_scratch.readonly_travel[decode_state_index(enc)];
         if last.is_none()
             && !opt.bullet
             && target.one_way.is_none()
             && motion.delta_pos == Vec2::ZERO
-            && motion.angular_travel == 0.
+            && travel == 0.
         {
             return None;
         }
@@ -289,7 +293,7 @@ impl World2d {
         if last.is_none()
             && !opt.bullet
             && !rear
-            && motion.angular_travel == 0.
+            && travel == 0.
             && motion.delta_pos == Vec2::ZERO
             && moving.aabb.intersects(target.aabb)
             && collide_shapes_2d(&moving.shape, start, &target.shape, tf, 0.).point_count > 0

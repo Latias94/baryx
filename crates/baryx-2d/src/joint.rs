@@ -232,6 +232,7 @@ pub(crate) struct PreparedJoint2d {
     pub r_a0: Vec2,
     pub r_b0: Vec2,
     pub base_delta_c: Vec2,
+    pub pin_mass: Option<SymMat2>,
     pub base_q_a: Rot2,
     pub base_q_b: Rot2,
     pub softness: Softness,
@@ -262,6 +263,36 @@ fn relative_angle_error(q_a: Rot2, q_b: Rot2, target_angle: f32) -> f32 {
 // A unilateral cache is valid only on the side that generated its sign.
 fn active_limit(impulse: f32, value: f32, lower: f32, upper: f32) -> bool {
     lower >= upper || (value <= lower && impulse >= 0.0) || (value >= upper && impulse <= 0.0)
+}
+
+// As in the 3D point constraint, freeze the velocity Jacobian and its
+// inverse together for a rigid pin. The positional gap still follows both
+// substep rotations. Explicit springs and axial rows retain their moving arms.
+pub(crate) fn rigid_pin(desc: &JointDesc2d) -> bool {
+    desc.hertz == 0.0
+        && matches!(
+            desc.kind,
+            JointKind2d::Revolute {
+                enable_limit: false,
+                enable_motor: false,
+                ..
+            }
+        )
+}
+
+#[inline]
+pub(crate) fn anchor_mass(m: f32, i_a: f32, i_b: f32, r_a: Vec2, r_b: Vec2) -> SymMat2 {
+    SymMat2 {
+        xx: m + (r_a.y * r_a.y * i_a) + (r_b.y * r_b.y * i_b),
+        xy: (-r_a.x * r_a.y * i_a) - (r_b.x * r_b.y * i_b),
+        yy: m + (r_a.x * r_a.x * i_a) + (r_b.x * r_b.x * i_b),
+    }
+    .inverse_or_zero()
+}
+
+pub(crate) fn rigid_softness(h: f32) -> Softness {
+    // Box2D v3 constraint tuning, capped at a quarter of the substep frequency.
+    Softness::from_hertz_zeta_with_cap(60.0, 2.0, h, 0.25)
 }
 
 impl PreparedJoint2d {
@@ -306,8 +337,7 @@ impl PreparedJoint2d {
         let softness = if record.desc.hertz > 0.0 {
             Softness::from_hertz_zeta(record.desc.hertz, record.desc.damping_ratio, h)
         } else {
-            // Default rigid joint softness (`1 / (8 * h)` capped critical damping, Box2D v3).
-            Softness::from_hertz_zeta(0.125 / h, 1.0, h)
+            rigid_softness(h)
         };
 
         let warm_start_scale = if body_a.teleported || body_b.teleported {
@@ -326,6 +356,15 @@ impl PreparedJoint2d {
             r_a0,
             r_b0,
             base_delta_c,
+            pin_mass: rigid_pin(&record.desc).then(|| {
+                anchor_mass(
+                    body_a.inv_mass + body_b.inv_mass,
+                    body_a.inv_inertia,
+                    body_b.inv_inertia,
+                    r_a0,
+                    r_b0,
+                )
+            }),
             base_q_a: body_a.transform.q,
             base_q_b: body_b.transform.q,
             softness,
@@ -346,10 +385,15 @@ impl PreparedJoint2d {
     }
 
     pub fn warm_start(&mut self, sa: &mut BodyState2d, sb: &mut BodyState2d) {
-        let r_a = sa.delta_rot.rotate(self.r_a0);
-        let r_b = sb.delta_rot.rotate(self.r_b0);
+        let (r_a, r_b) = if self.pin_mass.is_some() {
+            (self.r_a0, self.r_b0)
+        } else {
+            (
+                sa.delta_rot.rotate(self.r_a0),
+                sb.delta_rot.rotate(self.r_b0),
+            )
+        };
         let dc = self.base_delta_c + (sb.delta_pos - sa.delta_pos);
-        let q_a = (sa.delta_rot * self.base_q_a).normalize();
         match self.kind {
             JointKind2d::Revolute {
                 enable_limit,
@@ -358,11 +402,14 @@ impl PreparedJoint2d {
                 reference_angle,
                 ..
             } => {
-                let q_b = (sb.delta_rot * self.base_q_b).normalize();
                 if !enable_limit
                     || !active_limit(
                         self.limit_impulse,
-                        relative_angle_error(q_a, q_b, reference_angle),
+                        relative_angle_error(
+                            (sa.delta_rot * self.base_q_a).normalize(),
+                            (sb.delta_rot * self.base_q_b).normalize(),
+                            reference_angle,
+                        ),
                         lower_angle,
                         upper_angle,
                     )
@@ -416,7 +463,10 @@ impl PreparedJoint2d {
                 upper_translation,
                 ..
             } => {
-                let axis = q_a.rotate(local_axis_a).normalize_or_zero();
+                let axis = (sa.delta_rot * self.base_q_a)
+                    .normalize()
+                    .rotate(local_axis_a)
+                    .normalize_or_zero();
                 let perp = Vec2::new(-axis.y, axis.x);
                 let d = (dc + r_b) - r_a;
                 let s1 = (d + r_a).perp_dot(perp);
@@ -462,8 +512,6 @@ impl PreparedJoint2d {
         let r_a = sa.delta_rot.rotate(self.r_a0);
         let r_b = sb.delta_rot.rotate(self.r_b0);
         let dc = self.base_delta_c + (sb.delta_pos - sa.delta_pos);
-        let q_a = (sa.delta_rot * self.base_q_a).normalize();
-        let q_b = (sb.delta_rot * self.base_q_b).normalize();
 
         match self.kind {
             JointKind2d::Revolute {
@@ -495,7 +543,11 @@ impl PreparedJoint2d {
                 }
 
                 if enable_limit && axial_mass > 0.0 {
-                    let angle = relative_angle_error(q_a, q_b, reference_angle);
+                    let angle = relative_angle_error(
+                        (sa.delta_rot * self.base_q_a).normalize(),
+                        (sb.delta_rot * self.base_q_b).normalize(),
+                        reference_angle,
+                    );
                     let (ms, is) = if use_bias {
                         (self.softness.mass_scale, self.softness.impulse_scale)
                     } else {
@@ -556,12 +608,11 @@ impl PreparedJoint2d {
 
                 // Point-to-point 2×2 coupled constraint.
                 let c = (dc + r_b) - r_a;
-                let k = SymMat2 {
-                    xx: (m_a + m_b) + (r_a.y * r_a.y * i_a) + (r_b.y * r_b.y * i_b),
-                    xy: (-r_a.x * r_a.y * i_a) - (r_b.x * r_b.y * i_b),
-                    yy: (m_a + m_b) + (r_a.x * r_a.x * i_a) + (r_b.x * r_b.x * i_b),
+                let (r_a, r_b, inv_k) = if let Some(mass) = self.pin_mass {
+                    (self.r_a0, self.r_b0, mass)
+                } else {
+                    (r_a, r_b, anchor_mass(m_a + m_b, i_a, i_b, r_a, r_b))
                 };
-                let inv_k = k.inverse_or_zero();
                 let va = sa.lin_vel + Vec2::new(-sa.ang_vel * r_a.y, sa.ang_vel * r_a.x);
                 let vb = sb.lin_vel + Vec2::new(-sb.ang_vel * r_b.y, sb.ang_vel * r_b.x);
                 let cdot = vb - va;
@@ -643,9 +694,13 @@ impl PreparedJoint2d {
                 let inv_i_sum = i_a + i_b;
                 if inv_i_sum > 0.0 {
                     let axial_mass = 1.0 / inv_i_sum;
-                    let c_ang = relative_angle_error(q_a, q_b, reference_angle);
                     let cdot_ang = sb.ang_vel - sa.ang_vel;
                     let (bias, ms, is) = if use_bias {
+                        let c_ang = relative_angle_error(
+                            (sa.delta_rot * self.base_q_a).normalize(),
+                            (sb.delta_rot * self.base_q_b).normalize(),
+                            reference_angle,
+                        );
                         (
                             self.softness.mass_scale * self.softness.bias_rate * c_ang,
                             self.softness.mass_scale,
@@ -663,12 +718,7 @@ impl PreparedJoint2d {
 
                 // Linear 2×2 weld row.
                 let c = (dc + r_b) - r_a;
-                let k = SymMat2 {
-                    xx: (m_a + m_b) + (r_a.y * r_a.y * i_a) + (r_b.y * r_b.y * i_b),
-                    xy: (-r_a.x * r_a.y * i_a) - (r_b.x * r_b.y * i_b),
-                    yy: (m_a + m_b) + (r_a.x * r_a.x * i_a) + (r_b.x * r_b.x * i_b),
-                };
-                let inv_k = k.inverse_or_zero();
+                let inv_k = anchor_mass(m_a + m_b, i_a, i_b, r_a, r_b);
                 let va = sa.lin_vel + Vec2::new(-sa.ang_vel * r_a.y, sa.ang_vel * r_a.x);
                 let vb = sb.lin_vel + Vec2::new(-sb.ang_vel * r_b.y, sb.ang_vel * r_b.x);
                 let cdot = vb - va;
@@ -699,6 +749,7 @@ impl PreparedJoint2d {
                 max_motor_force,
                 ..
             } => {
+                let q_a = (sa.delta_rot * self.base_q_a).normalize();
                 let axis = q_a.rotate(local_axis_a).normalize_or_zero();
                 let perp = Vec2::new(-axis.y, axis.x);
                 let d = (dc + r_b) - r_a;
@@ -712,9 +763,13 @@ impl PreparedJoint2d {
                 let inv_i_sum = i_a + i_b;
                 if inv_i_sum > 0.0 {
                     let axial_mass = 1.0 / inv_i_sum;
-                    let c_ang = relative_angle_error(q_a, q_b, reference_angle);
                     let cdot_ang = sb.ang_vel - sa.ang_vel;
                     let bias = if use_bias {
+                        let c_ang = relative_angle_error(
+                            q_a,
+                            (sb.delta_rot * self.base_q_b).normalize(),
+                            reference_angle,
+                        );
                         self.softness.mass_scale * self.softness.bias_rate * c_ang
                     } else {
                         0.0
@@ -852,12 +907,7 @@ impl PreparedJoint2d {
                 }
                 // Full 2×2 coupled body-origin linear motor with lever arms `r_a` and `r_b`.
                 let lin_err = (dc + r_b) - r_a;
-                let k = SymMat2 {
-                    xx: (m_a + m_b) + (r_a.y * r_a.y * i_a) + (r_b.y * r_b.y * i_b),
-                    xy: (-r_a.x * r_a.y * i_a) - (r_b.x * r_b.y * i_b),
-                    yy: (m_a + m_b) + (r_a.x * r_a.x * i_a) + (r_b.x * r_b.x * i_b),
-                };
-                let inv_k = k.inverse_or_zero();
+                let inv_k = anchor_mass(m_a + m_b, i_a, i_b, r_a, r_b);
                 if max_force > 0.0 && (inv_k.xx > 0.0 || inv_k.yy > 0.0) {
                     let bias = lin_err * (correction_factor / h);
                     let va = sa.lin_vel + Vec2::new(-sa.ang_vel * r_a.y, sa.ang_vel * r_a.x);
@@ -879,7 +929,11 @@ impl PreparedJoint2d {
                 }
                 let inv_i = i_a + i_b;
                 if inv_i > 1.0e-20 && max_torque > 0.0 {
-                    let ang_err = relative_angle_error(q_a, q_b, angular_offset);
+                    let ang_err = relative_angle_error(
+                        (sa.delta_rot * self.base_q_a).normalize(),
+                        (sb.delta_rot * self.base_q_b).normalize(),
+                        angular_offset,
+                    );
                     let bias = (correction_factor / h) * ang_err;
                     let cdot = (sb.ang_vel - sa.ang_vel) + bias;
                     let old = self.angular_impulse;

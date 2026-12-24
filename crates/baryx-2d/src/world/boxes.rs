@@ -24,29 +24,38 @@ impl Rect {
         }
     }
     #[inline(always)]
-    fn support(&self, n: Vec2) -> Vec2 {
-        // Comparing rounded projections preserves first-vertex ties even for
-        // nearly parallel normals and high aspect ratios.
+    fn supports(&self, n: Vec2) -> (Vec2, Vec2) {
+        // Opposite faces share the same rounded projections, with signs
+        // reversed. Break ties independently in original vertex order.
         let d = self.tf.q.inv_rotate(n);
         let x = d.x * self.half.x;
         let y = d.y * self.half.y;
         let p = x + y;
         let q = x - y;
-        let i = if q < -p { 1 } else { 0 };
-        let j = if -q < p { 3 } else { 2 };
-        self.corners[if min_f32(p, -q) < min_f32(-p, q) {
-            j
-        } else {
-            i
-        }]
+        // Corner projections in order are [-p, q, p, -q]. The last
+        // two beat the first two exactly when p < q. Strict inequalities
+        // keep the first corner when either projection rounds to a tie.
+        let left = usize::from(q < -p);
+        let right = usize::from(q > -p);
+        let lo = if p < q { 2 + right } else { left };
+        let hi = if p > q { 2 + left } else { right };
+        (self.corners[lo], self.corners[hi])
     }
     #[inline(always)]
-    fn face(&self, other: &Rect) -> (usize, f32) {
+    fn face(&self, other: &Rect, aligned: bool) -> (usize, f32) {
+        let support = if aligned {
+            // Identity rotations, with vertex ties resolved in face order.
+            let [a, b, c, _] = other.corners;
+            [c, a, a, b]
+        } else {
+            let (bottom, top) = other.supports(self.normals[0]);
+            let (right, left) = other.supports(self.normals[1]);
+            [bottom, right, top, left]
+        };
         let mut face = 0;
         let mut best = f32::NEG_INFINITY;
-        for i in 0..4 {
-            let n = self.normals[i];
-            let gap = n.dot(other.support(n) - self.corners[i]);
+        for (i, p) in support.into_iter().enumerate() {
+            let gap = self.normals[i].dot(p - self.corners[i]);
             if gap > best {
                 face = i;
                 best = gap;
@@ -79,7 +88,7 @@ fn clip(edge: &mut [(Vec2, usize); 2], n: Vec2, limit: f32) -> bool {
     true
 }
 
-#[inline]
+#[inline(always)]
 pub(super) fn collide(
     a: &Shape2d,
     ta: Transform2,
@@ -93,11 +102,12 @@ pub(super) fn collide(
     };
     let ra = Rect::new(ta, ba.half_extents);
     let rb = Rect::new(tb, bb.half_extents);
-    let (ia, da) = ra.face(&rb);
+    let aligned = ta.q == Rot2::IDENTITY && tb.q == Rot2::IDENTITY;
+    let (ia, da) = ra.face(&rb, aligned);
     if da > margin {
         return Manifold2d::default();
     }
-    let (ib, db) = rb.face(&ra);
+    let (ib, db) = rb.face(&ra, aligned);
     if db > margin {
         return Manifold2d::default();
     }

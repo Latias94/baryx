@@ -147,14 +147,12 @@ pub(crate) struct BodyState2d {
     pub lin_vel: Vec2,
     /// Angular velocity (rad/s).
     pub ang_vel: f32,
+    /// Sum of signed substep angles, used for compound sweeps.
+    pub signed_angle: f32,
     /// Accumulated substep center-of-mass translation delta within the current step.
     pub delta_pos: Vec2,
     /// Accumulated substep rotation delta within the current step.
     pub delta_rot: Rot2,
-    /// Upper bound on total angular travel for rotating bullet sweeps.
-    pub angular_travel: f32,
-    /// Sum of the signed angles actually integrated.
-    pub signed_angle: f32,
 }
 
 impl Default for BodyState2d {
@@ -165,7 +163,6 @@ impl Default for BodyState2d {
             ang_vel: 0.0,
             delta_pos: Vec2::ZERO,
             delta_rot: Rot2::IDENTITY,
-            angular_travel: 0.0,
             signed_angle: 0.,
         }
     }

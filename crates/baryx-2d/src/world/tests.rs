@@ -474,3 +474,45 @@ fn capsule_and_box_queries_agree_with_general_geometry() {
         }
     }
 }
+
+#[test]
+fn joint_graph_reuse_tracks_edits_and_restore() {
+    let mut w = World2d::with_config(
+        -Vec2::Y,
+        SolverConfig {
+            enable_sleeping: false,
+            ..Default::default()
+        },
+    );
+    let ground = w.create_body(BodyDesc2d::static_at(Vec2::ZERO)).unwrap();
+    let b = w.create_body(BodyDesc2d::dynamic_at(Vec2::X)).unwrap();
+    w.attach_shape(ground, circle()).unwrap();
+    let mut desc = circle();
+    desc.filter = CollisionFilter::NONE;
+    let fixture = w.attach_shape(b, desc).unwrap();
+    let mut pin = JointDesc2d::revolute(ground, b, Vec2::X, Vec2::ZERO);
+    pin.collide_connected = true;
+    let j = w.create_joint(pin).unwrap();
+    let mut snap = World2dSnapshot::default();
+    for _ in 0..2 {
+        w.step_default(1. / 60.).unwrap();
+    }
+    assert!(w.solver_scratch.reuse_joint_graph);
+    assert_eq!(w.awake_bvh.leaf_count(), 0);
+    w.capture_snapshot(&mut snap);
+    w.step_default(1. / 60.).unwrap();
+    let expected = w.canonical_digest(DigestMode::ExactInternal).unwrap();
+    w.set_joint_softness(j, 5., 1.).unwrap();
+    w.step_default(1. / 60.).unwrap();
+    assert!(!w.solver_scratch.reuse_joint_graph);
+    w.replace_shape(fixture, circle()).unwrap();
+    w.step_default(1. / 60.).unwrap();
+    assert_eq!(w.awake_bvh.leaf_count(), 1);
+    assert_eq!(w.contacts.len(), 1);
+    w.try_restore_snapshot(&snap).unwrap();
+    w.step_default(1. / 60.).unwrap();
+    assert_eq!(
+        expected,
+        w.canonical_digest(DigestMode::ExactInternal).unwrap()
+    );
+}

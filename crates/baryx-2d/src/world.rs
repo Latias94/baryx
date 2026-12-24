@@ -181,9 +181,10 @@ pub struct World2d {
     passages: Vec<Passage>,
     latches: Vec<hooks::ContactLatch>,
     pending_lifecycle_events: PendingEndEvents,
-    // Rebuilt before every solve. No color caches are snapshot state.
+    // Graph and topology reuse are transient and invalidated on restore.
     removals: lifecycle::RemovalIndex,
     graph: ConstraintGraph,
+    joint_topology_len: Option<usize>,
     trial: trial::StepTrial,
     undo: trial::Undo,
     islands: IslandTracker,
@@ -271,6 +272,7 @@ impl World2d {
             disabled_pairs: Vec::new(),
             pending_lifecycle_events: PendingEndEvents::default(),
             removals: Default::default(),
+            joint_topology_len: None,
             graph: ConstraintGraph::new(),
             trial: Default::default(),
             undo: Default::default(),
@@ -1095,23 +1097,25 @@ impl World2d {
         self.check_static_edits(filter);
         if active_kinematics != 0 {
             self.wake_swept_sleepers(dt);
-        }
-        for &ji in &self.active_joints {
-            let j = &self.joints[ji].desc;
-            for (a, b) in [(j.body_a, j.body_b), (j.body_b, j.body_a)] {
-                let i = a.index as usize;
-                let source = &self.bodies[i];
-                if self
-                    .body_slots
-                    .get(i)
-                    .is_some_and(|s| s.body_type() == BodyType::Kinematic)
-                    && (source.teleported || source.lin_vel != Vec2::ZERO || source.ang_vel != 0.)
-                {
-                    self.wake_queue.push(b.index as usize);
+            for &ji in &self.active_joints {
+                let j = &self.joints[ji].desc;
+                for (a, b) in [(j.body_a, j.body_b), (j.body_b, j.body_a)] {
+                    let i = a.index as usize;
+                    let source = &self.bodies[i];
+                    if self
+                        .body_slots
+                        .get(i)
+                        .is_some_and(|s| s.body_type() == BodyType::Kinematic)
+                        && (source.teleported
+                            || source.lin_vel != Vec2::ZERO
+                            || source.ang_vel != 0.)
+                    {
+                        self.wake_queue.push(b.index as usize);
+                    }
                 }
             }
+            self.flush_wakes();
         }
-        self.flush_wakes();
         if self.awake_bvh_dirty {
             self.resume_contacts();
             self.rebuild_broadphase();
@@ -1169,10 +1173,23 @@ impl World2d {
         for (d, &i) in self.active.iter().enumerate() {
             self.dense[i] = d as u32;
         }
-        self.connect_active(false);
+        // With no contact edges, sleeping or extensions, the sorted active
+        // slots and the joint list completely determine islands and colors.
+        // Removal, type changes, wakes, joint edits and restore all force
+        // refresh_joints, which invalidates the cache. Appends change length.
+        let cacheable = !self.config.enable_sleeping
+            && self.contacts.is_empty()
+            && !self.active_joints.is_empty()
+            && self.extensions.is_empty()
+            && self.events.quarantined.is_empty();
+        let reuse = cacheable && self.joint_topology_len == Some(self.active.len());
+        self.joint_topology_len = None;
+        if !reuse {
+            self.connect_active(false);
+        }
 
         // Stage 4: Build awake solver states + 32-color `ConstraintGraph`.
-        self.build_constraint_graph_and_states();
+        self.build_constraint_graph_and_states(reuse);
         self.extensions.reserve(&mut self.graph, &self.dense)?;
         self.record_stage_digest(tick, DeterminismStage::IslandsAndColoring);
 
@@ -1201,6 +1218,7 @@ impl World2d {
             &mut self.extensions,
             scheduler,
         )?;
+        self.joint_topology_len = cacheable.then_some(self.active.len());
         if self.config.enable_determinism_log {
             self.last_log
                 .record(tick, DeterminismStage::PostWarmStart, post_warm_digest);
@@ -1970,8 +1988,9 @@ impl World2d {
         Ok(())
     }
 
-    fn build_constraint_graph_and_states(&mut self) {
+    fn build_constraint_graph_and_states(&mut self, reuse: bool) {
         let scratch = &mut self.solver_scratch;
+        scratch.reuse_joint_graph = reuse;
         scratch.need_sweep = self.one_way_count != 0;
         scratch.dynamic_awake_bodies.clear();
         scratch.awake_states.clear();
@@ -2002,7 +2021,6 @@ impl World2d {
                         ang_vel: b.ang_vel,
                         delta_pos: Vec2::ZERO,
                         delta_rot: Rot2::IDENTITY,
-                        angular_travel: 0.0,
                         signed_angle: 0.,
                     });
                     scratch.body_to_encoded[idx] = encode_readonly_state(ro_idx);
@@ -2017,7 +2035,6 @@ impl World2d {
                             ang_vel: b.ang_vel,
                             delta_pos: Vec2::ZERO,
                             delta_rot: Rot2::IDENTITY,
-                            angular_travel: 0.0,
                             signed_angle: 0.,
                         });
                         scratch.body_to_encoded[idx] = encode_dynamic_state(awake_idx);
@@ -2039,6 +2056,9 @@ impl World2d {
             }
         }
 
+        if reuse {
+            return;
+        }
         // Populate 32-color `ConstraintGraph` in canonical contact/joint index order.
         self.graph.clear_for_awake_set(self.active.len());
         self.graph.ensure_body_capacity(self.active.len());
@@ -2131,6 +2151,7 @@ impl World2d {
                     idx,
                     st,
                     ccd::SweepOptions {
+                        angular_travel: self.solver_scratch.awake_travel[slot_i],
                         dt,
                         filter,
                         hooks,
@@ -2195,7 +2216,12 @@ impl World2d {
 
         // Advance kinematic transforms using the solver's exact substep trajectory (`readonly_states`)
         // and check finiteness / emit MovedBodies on movement or stationary teleport.
-        for &idx in self.active.iter().chain(&self.changed_statics) {
+        let moving = if self.solver_scratch.readonly_states.len() > 1 {
+            self.active.as_slice()
+        } else {
+            &[]
+        };
+        for &idx in moving.iter().chain(&self.changed_statics) {
             let Some(slot) = self.body_slots.get(idx).copied() else {
                 continue;
             };
@@ -2283,6 +2309,7 @@ impl World2d {
         // A non-finite solve may have contaminated the constraint caches as well as
         // its output velocities. Retire affected contacts before sleep and events.
         if !self.events.quarantined.is_empty() {
+            self.joint_topology_len = None;
             let isolated = |id: BodyId| self.bodies[id.index as usize].quarantined;
             self.contacts
                 .retain(|c| !isolated(c.body_a) && !isolated(c.body_b));

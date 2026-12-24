@@ -1076,3 +1076,107 @@ fn steady_state_reuses_event_buffers_and_queries_after_rollback() {
         }
     }
 }
+
+#[test]
+fn pin_batches_and_mixed_joint_tails_match_across_workers() {
+    // 1,921 pins fill a 16-worker dispatch with one active lane in the tail.
+    // The same color contains 41 springs. A later color shares a static body.
+    let mut base = World2d::with_config(
+        -Vec2::Y,
+        SolverConfig {
+            enable_sleeping: false,
+            ..Default::default()
+        },
+    );
+    let ground = base.create_body(BodyDesc2d::static_at(Vec2::ZERO)).unwrap();
+    for i in 0..1962 {
+        let x = 3. * i as f32;
+        let a = base
+            .create_body(BodyDesc2d::dynamic_at(Vec2::new(x, 0.)))
+            .unwrap();
+        let b = base
+            .create_body(BodyDesc2d::dynamic_at(Vec2::new(x + 1., 0.)))
+            .unwrap();
+        for body in [a, b] {
+            let mut shape = ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.4).unwrap()));
+            shape.filter = CollisionFilter::NONE;
+            base.attach_shape(body, shape).unwrap();
+        }
+        base.set_body_velocity(b, Vec2::new(0.125, 0.25), i as f32 * 0.002)
+            .unwrap();
+        let arm = Vec2::new(0.5, 0.125);
+        let mut d = JointDesc2d::revolute(a, b, arm, arm - Vec2::X);
+        if i >= 1921 {
+            d.hertz = 10.;
+        }
+        base.create_joint(d).unwrap();
+        base.create_joint(JointDesc2d::revolute(
+            ground,
+            a,
+            Vec2::new(x, 0.),
+            Vec2::ZERO,
+        ))
+        .unwrap();
+    }
+    let run = |simd_mode, scheduler: &dyn TaskScheduler| {
+        let mut w = base.clone();
+        for warm in [true, true, false, true] {
+            w.set_config(SolverConfig {
+                simd_mode,
+                enable_warm_starting: warm,
+                ..*w.config()
+            })
+            .unwrap();
+            w.step(1. / 60., scheduler).unwrap();
+        }
+        assert!(w.events().quarantined.is_empty());
+        w.canonical_digest(DigestMode::ExactInternal).unwrap()
+    };
+    let expected = run(SimdMode::Scalar4, &InlineScheduler);
+    for workers in 1..=16 {
+        let pool = ResidentThreadPool::new(workers);
+        for mode in [SimdMode::Scalar4, SimdMode::Wide4, SimdMode::Auto] {
+            assert_eq!(expected, run(mode, &pool), "{mode:?}, {workers} workers");
+        }
+    }
+}
+
+#[test]
+fn two_point_heavy_on_light_settles_below_ten_millimeters() {
+    let mut w = World2d::with_config(
+        Vec2::new(0., -9.81),
+        SolverConfig {
+            enable_sleeping: false,
+            ..Default::default()
+        },
+    );
+    let ground = w
+        .create_body(BodyDesc2d::static_at(Vec2::new(0., -0.5)))
+        .unwrap();
+    let a = w
+        .create_body(BodyDesc2d::dynamic_at(Vec2::new(0., 0.5)))
+        .unwrap();
+    let b = w
+        .create_body(BodyDesc2d::dynamic_at(Vec2::new(0., 1.5)))
+        .unwrap();
+    for id in [ground, a, b] {
+        let mut shape = ShapeDesc2d::new(Shape2d::Box(
+            Box2d::try_new(Vec2::new(if id == ground { 2048. } else { 0.5 }, 0.5)).unwrap(),
+        ));
+        shape.density = if id == b { 100. } else { 1. };
+        shape.friction = 0.6;
+        w.attach_shape(id, shape).unwrap();
+    }
+    for tick in 1..=360 {
+        w.step(1. / 60., &InlineScheduler).unwrap();
+        let low = w.body_transform(a).unwrap().p.y;
+        let top = w.body_transform(b).unwrap().p.y;
+        assert!(w.events().quarantined.is_empty());
+        if tick > 120 {
+            assert!(
+                (low - 0.5).abs() < 0.01 && (top - low - 1.).abs() < 0.01,
+                "tick {tick}: {low}, {top}"
+            );
+        }
+    }
+}

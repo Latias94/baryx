@@ -127,6 +127,7 @@ fn warmed_passage_queries_extensions_and_rollback_do_not_allocate() {
         tick()
     }
     assert_eq!(before, COUNTER.counts());
+    warmed_joint_colors_do_not_allocate();
     sleeping_snapshot_round_trips_do_not_allocate();
     alternating_schema_capture_does_not_allocate();
     pending_removal_reads_do_not_allocate();
@@ -249,4 +250,45 @@ fn pending_removal_reads_do_not_allocate() {
         w.canonical_digest(DigestMode::ExactInternal).unwrap(),
         expected
     );
+}
+
+fn warmed_joint_colors_do_not_allocate() {
+    let mut w = World2d::with_config(
+        Vec2::ZERO,
+        baryx_2d::core::solver_sets::SolverConfig {
+            enable_sleeping: false,
+            ..Default::default()
+        },
+    );
+    let ground = w.create_body(BodyDesc2d::static_at(Vec2::ZERO)).unwrap();
+    for i in 0..81 {
+        let p = Vec2::X * (i as f32 * 2.);
+        let b = w.create_body(BodyDesc2d::dynamic_at(p)).unwrap();
+        w.attach_shape(
+            b,
+            ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.4).unwrap())),
+        )
+        .unwrap();
+        let mut joint = JointDesc2d::revolute(ground, b, p, Vec2::ZERO);
+        if i % 2 == 0 {
+            joint.hertz = 10.;
+        }
+        w.create_joint(joint).unwrap();
+    }
+    let pool = baryx_2d::core::scheduler::ResidentThreadPool::new(8);
+    let mut snap = World2dSnapshot::default();
+    let mut tick = || {
+        w.step(1. / 60., &pool).unwrap();
+        w.capture_snapshot(&mut snap);
+        w.try_restore_snapshot(&snap).unwrap();
+        w.step(1. / 60., &InlineScheduler).unwrap();
+    };
+    for _ in 0..4 {
+        tick();
+    }
+    let before = COUNTER.counts();
+    for _ in 0..32 {
+        tick();
+    }
+    assert_eq!(before, COUNTER.counts());
 }

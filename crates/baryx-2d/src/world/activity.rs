@@ -9,6 +9,12 @@ pub(super) fn append_shapes(
 ) {
     let mut id = b.first_shape;
     while let Some(s) = shapes.get_mut(id as usize) {
+        // A closed bilateral mask cannot participate in any pair, sweep or
+        // scene query. Keep the fixture (including its mass) on the body.
+        if b.awake && !s.filter.matches(CollisionFilter::ALL) {
+            id = s.next_body_shape;
+            continue;
+        }
         let tf = compose_transform_2d(b.transform, s.local_transform);
         let aabb = s.shape.compute_aabb(tf);
         s.aabb = aabb;
@@ -82,6 +88,7 @@ impl World2d {
         if !self.joints_dirty {
             return;
         }
+        self.joint_topology_len = None;
         self.active_joints.clear();
         self.excluded_joints.clear();
         for (i, j) in self.joints.iter().enumerate() {

@@ -185,6 +185,9 @@ impl Slot {
     }
 }
 impl Extensions {
+    pub(super) fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
     fn insert(&mut self, module: Box<dyn Module>, mut schema: Schema) -> Result<(), PhysicsError> {
         schema.id = module.state().extension_id();
         schema.version = module.state().schema_version();
