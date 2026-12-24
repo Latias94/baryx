@@ -182,6 +182,13 @@ impl<P: WorldPos3> World3dCore<P> {
         reserve(&mut self.events.contacts, pairs)?;
         reserve(&mut self.events.sensors, pairs)?;
         reserve(&mut self.events.quarantined, bodies)?;
+        reserve(&mut self.spare_events.contacts, pairs)?;
+        reserve(&mut self.spare_events.sensors, pairs)?;
+        reserve(&mut self.spare_events.quarantined, bodies)?;
+        let mut journal = self.journal.take().unwrap_or_default();
+        let reserved = journal.reserve(bodies, pairs);
+        self.journal = Some(journal);
+        reserved?;
         self.s.sets.try_reserve_sleeping_vacancies(bodies)?;
         reserve(&mut self.pools.roots, 17)?;
         reserve(&mut self.pools.sleep, pages)?;
@@ -861,6 +868,24 @@ pub struct CoreCheckpoint3d<P: WorldPos3> {
     log: DeterminismLog,
     candidates: Vec<PairKey>,
     moves: Vec<BodyMoveRecord3d<P>>,
+}
+impl<P: WorldPos3> CoreCheckpoint3d<P> {
+    fn reserve(&mut self, bodies: usize, pairs: usize) -> Res {
+        let s = &mut self.before.s;
+        let a = &mut s.sets.awake_set;
+        reserve(&mut a.sims, bodies)?;
+        reserve(&mut a.states, bodies)?;
+        reserve(&mut a.body_indices, bodies)?;
+        reserve(&mut s.pending_moves, bodies)?;
+        s.contacts.reserve(pairs)?;
+        s.pending.try_reserve(pairs)?;
+        reserve(&mut self.events.contacts, pairs)?;
+        reserve(&mut self.events.sensors, pairs)?;
+        reserve(&mut self.events.quarantined, bodies)?;
+        reserve(&mut self.candidates, pairs)?;
+        reserve(&mut self.moves, bodies)?;
+        Ok(())
+    }
 }
 impl<P: WorldPos3> World3dCore<P> {
     pub(super) fn transaction(&mut self, run: impl FnOnce(&mut Self) -> Res) -> Res {
