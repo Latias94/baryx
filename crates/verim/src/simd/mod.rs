@@ -430,58 +430,59 @@ pub trait Simd4Dispatch {
 /// available in `#![no_std]` and falling back to a single-lane portable loop otherwise (ADR-0014).
 #[inline(always)]
 pub(crate) fn sqrt_f32_fast(x: f32) -> f32 {
-    if x < 0.0 || x.is_nan() {
-        return f32::NAN;
-    }
+    const QNAN_BITS: u32 = 0x7FC0_0000;
+    let valid = x >= 0.0;
+    // Feed a non-negative argument so hardware `sqrt` never generates target-specific NaN bits
+    // (e.g. x86 `0xffc0_0000`) and LLVM cannot fold the branch back into raw `sqrtss`.
+    let safe_x = if valid { x } else { 0.0 };
     #[cfg(feature = "std")]
-    {
-        x.sqrt()
-    }
+    let r = safe_x.sqrt();
     #[cfg(all(
         not(feature = "std"),
         target_arch = "wasm32",
         target_feature = "simd128",
         not(miri)
     ))]
-    {
+    let r = {
         use core::arch::wasm32::{f32x4_extract_lane, f32x4_splat, f32x4_sqrt};
-        f32x4_extract_lane::<0>(f32x4_sqrt(f32x4_splat(x)))
-    }
+        f32x4_extract_lane::<0>(f32x4_sqrt(f32x4_splat(safe_x)))
+    };
     #[cfg(all(
         not(feature = "std"),
         target_arch = "x86_64",
         target_feature = "sse",
         not(miri)
     ))]
-    {
+    let r = {
         // SAFETY: `target_feature = "sse"` is guaranteed by the cfg predicate on `x86_64`.
         unsafe {
             use core::arch::x86_64::{_mm_cvtss_f32, _mm_set_ss, _mm_sqrt_ss};
-            _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(x)))
+            _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(safe_x)))
         }
-    }
+    };
     #[cfg(all(
         not(feature = "std"),
         target_arch = "aarch64",
         target_feature = "neon",
         not(miri)
     ))]
-    {
+    let r = {
         // SAFETY: `target_feature = "neon"` is guaranteed by the cfg predicate on `aarch64`.
         unsafe {
             use core::arch::aarch64::{vdupq_n_f32, vgetq_lane_f32, vsqrtq_f32};
-            vgetq_lane_f32::<0>(vsqrtq_f32(vdupq_n_f32(x)))
+            vgetq_lane_f32::<0>(vsqrtq_f32(vdupq_n_f32(safe_x)))
         }
-    }
+    };
     #[cfg(all(
         not(feature = "std"),
         not(all(target_arch = "wasm32", target_feature = "simd128", not(miri))),
         not(all(target_arch = "x86_64", target_feature = "sse", not(miri))),
         not(all(target_arch = "aarch64", target_feature = "neon", not(miri)))
     ))]
-    {
-        scalar::sqrt_f32_portable(x)
-    }
+    let r = scalar::sqrt_f32_portable(safe_x);
+
+    let mask = 0_u32.wrapping_sub(u32::from(valid));
+    f32::from_bits((r.to_bits() & mask) | (QNAN_BITS & !mask))
 }
 
 /// Dispatches a fixed 4-wide kernel onto the best 4-wide backend (`Sse2`/`Neon`/`Wasm128`/`Scalar4`).
