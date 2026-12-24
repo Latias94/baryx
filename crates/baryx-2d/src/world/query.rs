@@ -259,10 +259,18 @@ impl Frame<'_> {
         } else {
             Aabb2::new(Vec2::splat(-f32::MAX), Vec2::splat(f32::MAX))
         };
+        // Published leaves already exclude disabled bodies and test both
+        // collision masks. Avoid chasing body metadata for unrestricted queries.
+        let unrestricted = filter.body_types == 7
+            && !filter.exclude_sensors
+            && filter.sensor_mode == SensorMode::Include
+            && filter.exclude_body.is_none()
+            && filter.exclude_shape.is_none()
+            && filter.excluded_bodies == [None; 4];
         let mut test = |index: u32| {
             let s = &w.shapes[index as usize];
             let i = s.body_id.index as usize;
-            if !filter.accepts(w, index, s) {
+            if !unrestricted && !filter.accepts(w, index, s) {
                 return;
             }
             if let Some(generation) = w.shape_ids.generation_of(index) {
@@ -315,6 +323,102 @@ fn lift<P: Offset>(
         back_face: h.back_face,
     }
 }
+// A translating capsule whose leading endpoint projects inside a box face
+// reaches that support plane in one step. Keep the general cast for corners,
+// initial contact, grazing hits and ambiguous manifold features.
+fn capsule_face_hit(
+    a: &Shape2d,
+    ta: Transform2,
+    d: Vec2,
+    b: &Shape2d,
+    offset: DVec2,
+) -> Option<ShapeCastHit2d> {
+    use baryx_foundation::math::narrow_down_f32;
+    let (Shape2d::Capsule(cap), Shape2d::Box(rect)) = (a.primitive(), b.primitive()) else {
+        return None;
+    };
+    let half = rect.half_extents;
+    let (axis, speed, center, extent, lateral, width) = if d.x == 0. && d.y != 0. {
+        (Vec2::Y, d.y, offset.y, half.y, offset.x, half.x)
+    } else if d.y == 0. && d.x != 0. {
+        (Vec2::X, d.x, offset.x, half.x, offset.y, half.y)
+    } else {
+        return None;
+    };
+    if !offset.is_finite() {
+        return None;
+    }
+    let sign = if speed < 0. { 1. } else { -1. };
+    let n = axis * sign;
+    let (u, v) = (ta.q.rotate(cap.a), ta.q.rotate(cap.b));
+    let lead = if u.dot(n) < v.dot(n) { u } else { v };
+    let side = if d.x == 0. { lead.x } else { lead.y };
+    if (side as f64 - lateral).abs() >= width as f64 {
+        return None;
+    }
+    // Same double-precision support bound and downward rounding as cast_relative_2d.
+    const EPS: f32 = 4.0e-6;
+    let gap = lead.dot(n) as f64 - extent as f64 - center * sign as f64 - cap.radius as f64;
+    if gap <= EPS as f64 + center.abs() * f32::EPSILON as f64 || gap > speed.abs() as f64 {
+        return None;
+    }
+    let t = (gap / speed.abs() as f64).next_down();
+    let shift = DVec2::new(d.x as f64 * t, d.y as f64 * t);
+    let tb = Transform2 {
+        p: offset.sub_to_f32(shift).flush_subnormal(),
+        q: Rot2::IDENTITY,
+    };
+    let m = collide_shapes_2d(a, ta, b, tb, 2. * EPS);
+    if m.point_count != 1 || -m.normal != n || abs_f32(m.points[0].separation) > EPS {
+        return None;
+    }
+    let mut hit = ShapeCastHit2d::from_manifold(&m, 0, ta, tb, 0)?;
+    let translate = |p| shift.offset(p).sub_to_f32(DVec2::ZERO).flush_subnormal();
+    hit.witness_query = translate(hit.witness_query);
+    hit.witness_target = translate(hit.witness_target);
+    if !hit.witness_query.is_finite() || !hit.witness_target.is_finite() {
+        return None;
+    }
+    hit.fraction = flush_subnormal_f32(narrow_down_f32(t));
+    hit.status = ShapeCastStatus2d::Hit;
+    Some(hit)
+}
+
+// Membership needs no clipping or warm-start features. Near a rounding
+// boundary, defer to the manifold path so touching keeps its exact semantics.
+fn aligned_overlap(a: &Shape2d, ta: Transform2, b: &Shape2d, tb: Transform2) -> Option<bool> {
+    let Shape2d::Box(rect) = a.primitive() else {
+        return None;
+    };
+    if ta.q != Rot2::IDENTITY || tb.q != Rot2::IDENTITY || !tb.p.is_finite() {
+        return None;
+    }
+    let h = rect.half_extents;
+    match b.primitive() {
+        Shape2d::Box(other) => {
+            let gap = tb.p.abs() - other.half_extents - h;
+            let pad = (tb.p.abs() + h + other.half_extents) * (4. * f32::EPSILON);
+            if gap.x.abs() <= pad.x || gap.y.abs() <= pad.y {
+                return None;
+            }
+            Some(gap.x < 0. && gap.y < 0.)
+        }
+        Shape2d::Circle(c) => {
+            let gap = (tb.p + c.center).abs() - h;
+            if gap.x <= 0. || gap.y <= 0. {
+                return None;
+            }
+            // In a corner region the closest point is exactly the box vertex.
+            Some(
+                gap.x <= c.radius
+                    && gap.y <= c.radius
+                    && gap.length_squared() <= c.radius * c.radius,
+            )
+        }
+        _ => None,
+    }
+}
+
 fn face(shape: &Shape2d, tf: Transform2, n: Vec2) -> bool {
     let n = tf.q.inv_rotate(n);
     let parallel = |v: Vec2| abs_f32(v.dot(n)) >= 0.99999;
@@ -465,20 +569,28 @@ macro_rules! queries {
                 let mut best = None;
                 let mut result = None;
                 frame.visit(Some(bounds), filter, |id, s, tb| {
-                    if let Some(mut h) = cast_relative_2d(
-                        a,
-                        ta,
-                        Vec2::ZERO,
-                        d,
-                        angle,
-                        &s.shape,
-                        frame.offset(s),
-                        tb.q,
-                        Vec2::ZERO,
-                        0.,
-                        1.,
-                        64,
-                    ) {
+                    let offset = frame.offset(s);
+                    let face_hit = if angle == 0. && tb.q == Rot2::IDENTITY {
+                        capsule_face_hit(a, ta, d, &s.shape, offset)
+                    } else {
+                        None
+                    };
+                    if let Some(mut h) = face_hit.or_else(|| {
+                        cast_relative_2d(
+                            a,
+                            ta,
+                            Vec2::ZERO,
+                            d,
+                            angle,
+                            &s.shape,
+                            offset,
+                            tb.q,
+                            Vec2::ZERO,
+                            0.,
+                            1.,
+                            64,
+                        )
+                    }) {
                         h.target_id = id.raw();
                         let candidate = lift(tf.p, id, s, h);
                         if accept(&candidate)
@@ -596,7 +708,9 @@ macro_rules! queries {
                 let ta = start(a, tf.q)?;
                 out.clear();
                 frame.visit(Some(a.compute_aabb(ta)), filter, |id, s, tb| {
-                    if overlap_shape_2d(a, ta, &s.shape, tb, frame.world.config.simd_mode) {
+                    if aligned_overlap(a, ta, &s.shape, tb).unwrap_or_else(|| {
+                        overlap_shape_2d(a, ta, &s.shape, tb, frame.world.config.simd_mode)
+                    }) {
                         out.push(id)
                     }
                 })?;

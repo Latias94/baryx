@@ -35,6 +35,8 @@ impl ContactKey2d {
 /// Persistent Tier-1 POD 2D contact entry storing warm-start manifolds and rollback-safe latch.
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
 pub(crate) struct ContactRecord2d {
+    /// Pending stable compaction after a body removal. Never published or snapshotted.
+    pub retired: bool,
     /// Canonical pair key (`shape_a.index < shape_b.index`).
     pub key: ContactKey2d,
     /// First shape handle.

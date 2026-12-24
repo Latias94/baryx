@@ -129,6 +129,7 @@ fn warmed_passage_queries_extensions_and_rollback_do_not_allocate() {
     assert_eq!(before, COUNTER.counts());
     sleeping_snapshot_round_trips_do_not_allocate();
     alternating_schema_capture_does_not_allocate();
+    pending_removal_reads_do_not_allocate();
 }
 
 // Run under the same process-wide counter isolation as the main gate.
@@ -211,4 +212,41 @@ fn sleeping_snapshot_round_trips_do_not_allocate() {
         tick();
     }
     assert_eq!(COUNTER.counts(), before);
+}
+
+// Exercise the unsorted, inter-step pending queues with the same isolated counter.
+fn pending_removal_reads_do_not_allocate() {
+    use baryx_2d::core::rollback::DigestMode;
+    let mut w = World2d::with_config(Vec2::ZERO, Default::default());
+    let mut bodies = Vec::new();
+    for i in 0..16 {
+        let body = w
+            .create_body(BodyDesc2d::dynamic_at(Vec2::X * i as f32))
+            .unwrap();
+        let mut shape = ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.5).unwrap()));
+        shape.is_sensor = i % 4 == 1;
+        w.attach_shape(body, shape).unwrap();
+        bodies.push(body);
+    }
+    w.step_default(1. / 60.).unwrap();
+    for &id in bodies.iter().rev().step_by(3) {
+        w.destroy_body(id).unwrap();
+    }
+    let mut snap = World2dSnapshot::default();
+    w.capture_snapshot(&mut snap);
+    let expected = w.canonical_digest(DigestMode::ExactInternal).unwrap();
+    let before = COUNTER.counts();
+    for _ in 0..8 {
+        w.capture_snapshot(&mut snap);
+        assert_eq!(
+            w.canonical_digest(DigestMode::ExactInternal).unwrap(),
+            expected
+        );
+    }
+    assert_eq!(before, COUNTER.counts());
+    w.try_restore_snapshot(&snap).unwrap();
+    assert_eq!(
+        w.canonical_digest(DigestMode::ExactInternal).unwrap(),
+        expected
+    );
 }

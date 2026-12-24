@@ -308,6 +308,7 @@ impl World2d {
         if !self.bodies[i].awake {
             return Ok(());
         }
+        self.resume_contacts();
         // Build from live edges as joints may have changed since the last solver pass.
         // Use body indices here so no stale dense solver indices can enter a manual edit.
         let mut graph = IslandTracker::new();

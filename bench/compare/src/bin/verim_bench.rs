@@ -126,6 +126,9 @@ feedback!(UnitQuaternion<f32>, |q: &UnitQuaternion<f32>| q.i.to_bits());
 feedback!(glam::Mat4, |m: &glam::Mat4| m.x_axis.x.to_bits());
 feedback!(verim::Mat4, |m: &verim::Mat4| m.x_axis.x.to_bits());
 feedback!(Matrix4<f32>, |m: &Matrix4<f32>| m[0].to_bits());
+// Keep the entire timed loop inside the SIMD dispatch target-feature boundary.
+// Outlining either the sampler or the batch closure forces per-op AVX2 shims.
+#[inline(always)]
 fn median(mut run: impl FnMut() -> f64) -> f64 {
     let mut samples = Vec::new();
     let warm = if options().quick { 1 } else { WARMUPS };
@@ -160,14 +163,17 @@ fn measure<I, O: Feedback>(
     });
     if enabled("batch") {
         let batches = if options().quick { 1 } else { BATCHES };
-        let ns = median(|| {
-            let start = Instant::now();
-            for _ in 0..batches {
-                batch(black_box(input), black_box(&mut output));
-                black_box(&output);
-            }
-            start.elapsed().as_secs_f64() * 1e9 / (input.len() * batches) as f64
-        });
+        let ns = median(
+            #[inline(always)]
+            || {
+                let start = Instant::now();
+                for _ in 0..batches {
+                    batch(black_box(input), black_box(&mut output));
+                    black_box(&output);
+                }
+                start.elapsed().as_secs_f64() * 1e9 / (input.len() * batches) as f64
+            },
+        );
         emit(kernel, label, "batch", ns, error);
     }
     error
@@ -442,6 +448,7 @@ fn unary_wide<S: Simd>(
         input,
         0.0,
         Some(&reference(name, input, &[])),
+        #[inline(always)]
         |src, dst| {
             for (x, out) in src
                 .chunks_exact(S::LANES)
@@ -468,6 +475,7 @@ fn binary_wide<S: Simd>(
         lhs,
         0.0,
         Some(&reference(name, lhs, rhs)),
+        #[inline(always)]
         |src, dst| {
             for ((a, b), out) in src
                 .chunks_exact(S::LANES)
@@ -492,6 +500,7 @@ impl SimdDispatch for &Transcendentals {
             &self.x,
             (0.0, 0.0),
             Some(&trig(&self.x)),
+            #[inline(always)]
             |src, dst| {
                 for (x, out) in src
                     .chunks_exact(S::LANES)
@@ -508,9 +517,31 @@ impl SimdDispatch for &Transcendentals {
                 }
             },
         );
-        binary_wide(s, "atan2", &label, &self.y, &self.x, verim::atan2_simd);
-        unary_wide(s, "exp", &label, &self.exponent, verim::exp_simd);
-        unary_wide(s, "ln", &label, &self.base, verim::ln_simd);
+        binary_wide(
+            s,
+            "atan2",
+            &label,
+            &self.y,
+            &self.x,
+            #[inline(always)]
+            |s, y, x| verim::atan2_simd(s, y, x),
+        );
+        unary_wide(
+            s,
+            "exp",
+            &label,
+            &self.exponent,
+            #[inline(always)]
+            |s, x| verim::exp_simd(s, x),
+        );
+        unary_wide(
+            s,
+            "ln",
+            &label,
+            &self.base,
+            #[inline(always)]
+            |s, x| verim::ln_simd(s, x),
+        );
         let lane_map = format!("{label}, scalar lanes");
         // Verim has no powf_simd entry point. Preserve its binary64 intermediates by mapping
         // powf per lane, with the same SIMD loads/stores as the other batched operations.
@@ -520,6 +551,7 @@ impl SimdDispatch for &Transcendentals {
             &lane_map,
             &self.base,
             &self.exponent,
+            #[inline(always)]
             |s, a, b| {
                 let mut bases = [0.0; MAX_SIMD_LANES];
                 let mut exponents = [0.0; MAX_SIMD_LANES];

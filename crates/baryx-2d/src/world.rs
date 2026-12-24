@@ -182,6 +182,7 @@ pub struct World2d {
     latches: Vec<hooks::ContactLatch>,
     pending_lifecycle_events: PendingEndEvents,
     // Rebuilt before every solve. No color caches are snapshot state.
+    removals: lifecycle::RemovalIndex,
     graph: ConstraintGraph,
     trial: trial::StepTrial,
     undo: trial::Undo,
@@ -269,6 +270,7 @@ impl World2d {
             latches: Vec::new(),
             disabled_pairs: Vec::new(),
             pending_lifecycle_events: PendingEndEvents::default(),
+            removals: Default::default(),
             graph: ConstraintGraph::new(),
             trial: Default::default(),
             undo: Default::default(),
@@ -422,6 +424,7 @@ impl World2d {
             self.body_slots.resize_default(idx + 1);
         }
         if self.bodies.len() <= idx {
+            self.removals.invalidate();
             self.bodies.resize(idx + 1, BodyData2d::default());
         }
 
@@ -500,7 +503,7 @@ impl World2d {
             if self.active.last().is_some_and(|&last| last > idx) {
                 self.awake_bvh_dirty = true;
             }
-            self.active.push(idx);
+            self.push_active(idx);
         }
         Ok(BodyId::from_raw(index, generation))
     }
@@ -514,15 +517,16 @@ impl World2d {
         }
         let b_idx = body_id.index as usize;
         self.wake_body_internal(b_idx);
-        self.resume_contacts();
-        self.active.retain(|&i| i != b_idx);
-        self.changed_statics.retain(|&i| i != b_idx);
+        self.remove_body_edges(b_idx);
         self.joints_dirty = true;
         let was_static = self
             .body_slots
             .get(b_idx)
             .is_some_and(|s| s.body_type() == BodyType::Static);
 
+        if was_static {
+            self.changed_statics.retain(|&i| i != b_idx);
+        }
         self.passages.retain(|p| {
             p.body != body_id && self.shapes[p.surface.index as usize].body_id != body_id
         });
@@ -548,52 +552,6 @@ impl World2d {
             }
             s_cursor = next;
         }
-        // Destroy connected joints, update partner non-colliding joint counts, and wake partners.
-        for j_idx in 0..self.joints.len() {
-            if self.joints[j_idx].alive
-                && (self.joints[j_idx].desc.body_a == body_id
-                    || self.joints[j_idx].desc.body_b == body_id)
-            {
-                let partner = if self.joints[j_idx].desc.body_a == body_id {
-                    self.joints[j_idx].desc.body_b
-                } else {
-                    self.joints[j_idx].desc.body_a
-                };
-                if !self.joints[j_idx].desc.collide_connected {
-                    let p_idx = partner.index as usize;
-                    if p_idx < self.bodies.len() {
-                        self.bodies[p_idx].non_colliding_joint_count = self.bodies[p_idx]
-                            .non_colliding_joint_count
-                            .saturating_sub(1);
-                    }
-                }
-                self.joints[j_idx].alive = false;
-                if let Some(gen_val) = self.joint_ids.generation_of(j_idx as u32) {
-                    self.joint_ids.free(j_idx as u32, gen_val);
-                }
-                self.wake_body_internal(partner.index as usize);
-            }
-        }
-        // Retain original generational handles even if a slot is reused before step().
-        for idx in 0..self.contacts.len() {
-            let c = &self.contacts[idx];
-            if c.body_a == body_id || c.body_b == body_id {
-                if c.touching {
-                    emit_pending_end(&mut self.pending_lifecycle_events, c);
-                }
-                let partner = if c.body_a == body_id {
-                    c.body_b
-                } else {
-                    c.body_a
-                };
-                self.wake_body_internal(partner.index as usize);
-            }
-        }
-        // Keep the queue canonical for snapshots and read-only digest calls between steps.
-        self.pending_lifecycle_events.sort_canonical();
-        self.contacts
-            .retain(|c| c.body_a != body_id && c.body_b != body_id);
-
         if let Some(slot) = self.body_slots.get_mut(b_idx) {
             slot.set_alive(false);
             slot.shape_count = 0;
@@ -748,6 +706,7 @@ impl World2d {
         if self.joints.len() <= j_idx {
             self.joints.resize(j_idx + 1, JointRecord2d::default());
         }
+        self.removals.invalidate();
         self.joints[j_idx] = JointRecord2d {
             alive: true,
             desc,
@@ -1037,6 +996,7 @@ impl World2d {
         validate_solver_config(&self.config)?;
         let _fp_guard = DeterministicFpGuard::enter();
 
+        self.compact_contacts();
         if hooks.is_some() || self.extensions.has_blocks() {
             self.step_trial(dt, scheduler, filter, hooks, positions)?;
         } else {
@@ -1290,12 +1250,12 @@ impl World2d {
         dst.passages.clone_from(&self.passages);
         dst.latches.clone_from(&self.latches);
         dst.active.clone_from(&self.active);
-        dst.sleeping_contacts.clone_from(&self.sleeping_contacts);
+        self.copy_live_contacts(&mut dst.sleeping_contacts, &self.sleeping_contacts);
         dst.changed_statics.clone_from(&self.changed_statics);
-        dst.contacts.clear();
-        dst.contacts.extend_from_slice(&self.contacts);
+        self.copy_live_contacts(&mut dst.contacts, &self.contacts);
         dst.pending_lifecycle_events
             .copy_from(&self.pending_lifecycle_events);
+        dst.pending_lifecycle_events.sort_canonical();
 
         self.islands.copy_into(&mut dst.islands);
     }
@@ -1335,6 +1295,8 @@ impl World2d {
         self.joints.extend_from_slice(&snapshot.joints);
         self.passages.clone_from(&snapshot.passages);
         self.latches.clone_from(&snapshot.latches);
+        self.removals.invalidate();
+        self.removals.retired = false;
         self.active.clone_from(&snapshot.active);
         self.sleeping_contacts
             .clone_from(&snapshot.sleeping_contacts);
@@ -1570,8 +1532,9 @@ impl World2d {
                     }
                     body.awake = true;
                     body.sleep_time = 0.;
-                    self.active.push(member);
-                    member = core::mem::replace(&mut body.sleep_next, u32::MAX) as usize;
+                    let next = core::mem::replace(&mut body.sleep_next, u32::MAX);
+                    self.push_active(member);
+                    member = next as usize;
                     if member == idx {
                         break;
                     }
@@ -1739,6 +1702,7 @@ impl World2d {
         }
         if self.awake_bvh_dirty {
             self.awake_leaves_scratch.clear();
+            self.removals.invalidate();
             self.active.sort_unstable();
             for &i in &self.active {
                 let b = &self.bodies[i];
@@ -1895,6 +1859,7 @@ impl World2d {
         if !is_sensor || touching {
             let mixed = SolverContact2d::mixed(sa, sb);
             return Some(ContactRecord2d {
+                retired: false,
                 key,
                 shape_a: sid_a,
                 shape_b: sid_b,

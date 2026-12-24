@@ -1,5 +1,145 @@
 //! Fixture replacement and removal share mass validation and cache retirement.
 use super::*;
+
+// Built on the first destruction in an edit batch. The flat edge space is
+// joints, active contacts, then parked contacts. Reverse insertion preserves
+// ascending joint free order and contact visitation within each stream.
+#[derive(Clone, Debug, Default)]
+pub(super) struct RemovalIndex {
+    // (active position, first incident edge), indexed by body slot. Empty
+    // means invalid. Appends update positions, sorting or contact migration
+    // invalidates all links. Joint slots cannot be reused without invalidation.
+    heads: Vec<(usize, usize)>,
+    next: Vec<[usize; 2]>,
+    pub(super) retired: bool,
+}
+impl RemovalIndex {
+    pub(super) fn invalidate(&mut self) {
+        self.heads.clear();
+    }
+    pub(super) fn record_active(&mut self, i: usize, pos: usize) {
+        if let Some(head) = self.heads.get_mut(i) {
+            head.0 = pos;
+        }
+    }
+    fn link(&mut self, edge: usize, a: BodyId, b: BodyId) {
+        for (side, body) in [a, b].into_iter().enumerate() {
+            self.next[edge][side] =
+                core::mem::replace(&mut self.heads[body.index as usize].1, edge);
+        }
+    }
+}
+
+impl World2d {
+    pub(super) fn push_active(&mut self, i: usize) {
+        self.removals.record_active(i, self.active.len());
+        self.active.push(i);
+    }
+    pub(super) fn compact_contacts(&mut self) {
+        self.removals.invalidate();
+        if core::mem::take(&mut self.removals.retired) {
+            self.contacts.retain(|c| !c.retired);
+            self.sleeping_contacts.retain(|c| !c.retired);
+        }
+    }
+    pub(super) fn copy_live_contacts(
+        &self,
+        dst: &mut Vec<ContactRecord2d>,
+        src: &[ContactRecord2d],
+    ) {
+        dst.clear();
+        if self.removals.retired {
+            dst.extend(src.iter().filter(|c| !c.retired).copied());
+        } else {
+            dst.extend_from_slice(src);
+        }
+    }
+    fn index_body_edges(&mut self) {
+        let index = &mut self.removals;
+        if !index.heads.is_empty() {
+            return;
+        }
+        index
+            .heads
+            .resize(self.bodies.len(), (usize::MAX, usize::MAX));
+        for (pos, &i) in self.active.iter().enumerate() {
+            index.heads[i].0 = pos;
+        }
+        let joints = self.joints.len();
+        index.next.resize(
+            joints + self.contacts.len() + self.sleeping_contacts.len(),
+            [usize::MAX; 2],
+        );
+        for (k, c) in self.sleeping_contacts.iter().enumerate().rev() {
+            if !c.retired {
+                index.link(joints + self.contacts.len() + k, c.body_a, c.body_b);
+            }
+        }
+        for (k, c) in self.contacts.iter().enumerate().rev() {
+            if !c.retired {
+                index.link(joints + k, c.body_a, c.body_b);
+            }
+        }
+        for (k, j) in self.joints.iter().enumerate().rev() {
+            if j.alive {
+                index.link(k, j.desc.body_a, j.desc.body_b);
+            }
+        }
+    }
+    pub(super) fn remove_body_edges(&mut self, i: usize) {
+        self.index_body_edges();
+        let (pos, mut edge) =
+            core::mem::replace(&mut self.removals.heads[i], (usize::MAX, usize::MAX));
+        if pos != usize::MAX {
+            // The dirty awake BVH sorts the active set before the next solve.
+            self.active.swap_remove(pos);
+            if let Some(&moved) = self.active.get(pos) {
+                self.removals.record_active(moved, pos);
+            }
+        }
+        while edge != usize::MAX {
+            let (a, b, live) = if edge < self.joints.len() {
+                let j = &mut self.joints[edge];
+                let (a, b) = (j.desc.body_a, j.desc.body_b);
+                let live = core::mem::take(&mut j.alive);
+                if live {
+                    if !j.desc.collide_connected {
+                        let other = if a.index as usize == i { b } else { a };
+                        let count =
+                            &mut self.bodies[other.index as usize].non_colliding_joint_count;
+                        *count = count.saturating_sub(1);
+                    }
+                    if let Some(g) = self.joint_ids.generation_of(edge as u32) {
+                        self.joint_ids.free(edge as u32, g);
+                    }
+                }
+                (a, b, live)
+            } else {
+                let k = edge - self.joints.len();
+                let c = if k < self.contacts.len() {
+                    &mut self.contacts[k]
+                } else {
+                    &mut self.sleeping_contacts[k - self.contacts.len()]
+                };
+                let live = !c.retired;
+                if live && c.touching {
+                    // finalize_with_pending sorts both streams once at publication.
+                    emit_pending_end(&mut self.pending_lifecycle_events, c);
+                }
+                c.retired = true;
+                self.removals.retired = true;
+                (c.body_a, c.body_b, live)
+            };
+            let second = b.index as usize == i;
+            edge = self.removals.next[edge][usize::from(second)];
+            if live {
+                let partner = if second { a } else { b };
+                self.wake_body_internal(partner.index as usize);
+            }
+        }
+    }
+}
+
 impl World2d {
     /// Detach a fixture and retire its generational handle.
     pub fn detach_shape(&mut self, id: ShapeId) -> Result<(), PhysicsError> {

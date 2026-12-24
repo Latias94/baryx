@@ -145,14 +145,18 @@ impl World2d {
             h.push_u32(p.pending.into());
             h.push_u64(p.trigger.map_or(0, |s| s.raw()));
         }
-        h.push_u64(self.contacts.len() as u64);
-        for c in &self.contacts {
-            hash_contact(h, c)?;
-        }
-        if !self.sleeping_contacts.is_empty() {
-            h.push_u64(self.sleeping_contacts.len() as u64);
-            for c in &self.sleeping_contacts {
-                hash_contact(h, c)?;
+        for (contacts, parked) in [(&self.contacts, false), (&self.sleeping_contacts, true)] {
+            let live = contacts.iter().filter(|c| !c.retired);
+            let count = if self.removals.retired {
+                live.clone().count()
+            } else {
+                contacts.len()
+            };
+            if !parked || count != 0 {
+                h.push_u64(count as u64);
+                for c in live {
+                    hash_contact(h, c)?;
+                }
             }
         }
         for (idx, j) in self.joints.iter().enumerate().filter(|(_, j)| j.alive) {
@@ -179,14 +183,16 @@ impl World2d {
         // Only contact ends and sensor exits can be queued. Each stream implies its kind.
         let pending = &self.pending_lifecycle_events;
         h.push_u64(pending.contacts().len() as u64);
-        for e in pending.contacts() {
+        for e in ordered_ends(pending.contacts(), |e| (e.shape_a.raw(), e.shape_b.raw())) {
             h.push_u64(e.shape_a.raw());
             h.push_u64(e.shape_b.raw());
             h.push_u64(e.body_a.raw());
             h.push_u64(e.body_b.raw());
         }
         h.push_u64(pending.sensors().len() as u64);
-        for e in pending.sensors() {
+        for e in ordered_ends(pending.sensors(), |e| {
+            (e.sensor_shape.raw(), e.visitor_shape.raw())
+        }) {
             h.push_u64(e.sensor_shape.raw());
             h.push_u64(e.visitor_shape.raw());
             h.push_u64(e.sensor_body.raw());
@@ -212,6 +218,26 @@ impl World2dF64 {
             .hash_state(&mut h, mode, Some(&self.world_positions))?;
         Ok(h.finalize())
     }
+}
+
+// Each shape pair can end only once before publication. Snapshots already
+// store canonical order. For an exact read in the middle of a destruction batch,
+// select the next unique pair without allocating or mutating the live queue.
+fn ordered_ends<T>(events: &[T], key: impl Fn(&T) -> (u64, u64)) -> impl Iterator<Item = &T> {
+    let sorted = events.is_sorted_by_key(&key);
+    let mut previous = None;
+    let mut direct = events.iter();
+    core::iter::from_fn(move || {
+        if sorted {
+            return direct.next();
+        }
+        let next = events
+            .iter()
+            .filter(|e| previous.is_none_or(|p| key(e) > p))
+            .min_by_key(|e| key(e))?;
+        previous = Some(key(next));
+        Some(next)
+    })
 }
 
 /// StepEvents has already been sorted by the canonical key of each stream.

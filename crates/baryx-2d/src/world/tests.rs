@@ -332,3 +332,145 @@ fn hybrid_sleeping_queries_tie_break_and_replay_through_rebase() {
     world.try_restore_snapshot(&snap).unwrap();
     assert_eq!(run(&mut world), expected);
 }
+
+#[test]
+fn batch_removal_hides_retired_edges_and_replays_ends_once() {
+    let mut w = World2d::with_config(Vec2::ZERO, SolverConfig::default());
+    let mut ids = Vec::new();
+    for i in 0..8 {
+        let id = w
+            .create_body(BodyDesc2d::dynamic_at(Vec2::X * i as f32))
+            .unwrap();
+        let mut desc = circle();
+        desc.is_sensor = i == 2;
+        w.attach_shape(id, desc).unwrap();
+        ids.push(id);
+    }
+    w.step_default(1. / 60.).unwrap();
+    let joint = |a, b| JointDesc2d::distance(a, b, Vec2::ZERO, Vec2::ZERO, 1.);
+    let j1 = w.create_joint(joint(ids[5], ids[4])).unwrap();
+    let j2 = w.create_joint(joint(ids[4], ids[7])).unwrap();
+    let kept = w.create_joint(joint(ids[0], ids[7])).unwrap();
+    for i in [4, 5, 2, 1] {
+        w.destroy_body(ids[i]).unwrap();
+    }
+    assert!(w.joint_desc(j1).is_none() && w.joint_desc(j2).is_none());
+    assert!(w.joint_desc(kept).is_some());
+    let mut visible = 0;
+    w.visit_contact_manifolds(|_, _, _| visible += 1);
+    assert_eq!(visible, 1);
+    assert_eq!(w.awake_dynamic_body_count(), 4);
+    let mut snap = World2dSnapshot::default();
+    w.capture_snapshot(&mut snap);
+    assert_eq!(snap.contacts.len(), 1);
+    let digest = w.canonical_digest(DigestMode::ExactInternal).unwrap();
+    let replay = |w: &mut World2d| {
+        let new = w.create_body(BodyDesc2d::dynamic_at(Vec2::Y * 8.)).unwrap();
+        w.attach_shape(new, circle()).unwrap();
+        assert_eq!(new.index, ids[1].index);
+        assert_ne!(new, ids[1]);
+        w.destroy_body(new).unwrap();
+        w.step_default(1. / 60.).unwrap();
+        assert_eq!(
+            w.events
+                .contacts
+                .iter()
+                .filter(|e| matches!(e.kind, ContactEventKind::End))
+                .count(),
+            4
+        );
+        assert_eq!(w.events.sensors.len(), 2);
+        assert!(
+            w.events
+                .sensors
+                .iter()
+                .all(|e| !e.entered && e.sensor_body == ids[2])
+        );
+        w.canonical_digest(DigestMode::ExactInternal).unwrap()
+    };
+    let expected = replay(&mut w);
+    w.restore_snapshot(&snap);
+    assert_eq!(
+        w.canonical_digest(DigestMode::ExactInternal).unwrap(),
+        digest
+    );
+    assert_eq!(replay(&mut w), expected);
+}
+
+#[test]
+fn destroying_static_support_retires_parked_contacts_before_reuse() {
+    let mut w = World2d::with_config(Vec2::ZERO, SolverConfig::default());
+    let support = w.create_body(BodyDesc2d::static_at(Vec2::ZERO)).unwrap();
+    let old = w.attach_shape(support, circle()).unwrap();
+    let ball = w.create_body(BodyDesc2d::dynamic_at(Vec2::Y)).unwrap();
+    w.attach_shape(ball, circle()).unwrap();
+    w.step_default(1. / 60.).unwrap();
+    w.set_body_sleeping(ball, true).unwrap();
+    assert_eq!(w.sleeping_contacts.len(), 1);
+    w.destroy_body(support).unwrap();
+    assert_eq!(w.is_body_awake(ball), Some(true));
+    let new = w.create_body(BodyDesc2d::static_at(Vec2::ZERO)).unwrap();
+    let shape = w.attach_shape(new, circle()).unwrap();
+    assert_eq!(old.index, shape.index);
+    w.step_default(1. / 60.).unwrap();
+    assert!(
+        w.events
+            .contacts
+            .iter()
+            .any(|e| e.shape_a == old && matches!(e.kind, ContactEventKind::End))
+    );
+    assert!(
+        w.events
+            .contacts
+            .iter()
+            .any(|e| e.shape_a == shape && matches!(e.kind, ContactEventKind::Begin))
+    );
+}
+
+#[test]
+fn capsule_and_box_queries_agree_with_general_geometry() {
+    use baryx_geom2d::{Box2d, Capsule2d, cast_shape_2d, overlap_shape_2d};
+    let mut w = World2d::new();
+    let b = w.create_body(BodyDesc2d::static_at(Vec2::ZERO)).unwrap();
+    let target = Shape2d::Box(Box2d::try_new(Vec2::splat(0.5)).unwrap());
+    let shape = w.attach_shape(b, ShapeDesc2d::new(target.clone())).unwrap();
+    w.sync_queries();
+    let cap = Shape2d::Capsule(Capsule2d::try_vertical(0.25, 0.2).unwrap());
+    let mut out = Vec::new();
+    for dir in [Vec2::Y, -Vec2::Y, Vec2::X, -Vec2::X] {
+        let tangent = Vec2::new(dir.y, -dir.x);
+        for distance in [0., 0.95, 1., 2., 3.95] {
+            for side in [0., 0.25, 0.49, 0.5, 0.55, 0.7, 1.] {
+                let p = tangent * side - dir * distance;
+                let ta = Transform2 {
+                    p,
+                    ..Default::default()
+                };
+                let tb = Transform2 {
+                    p: -p,
+                    ..Default::default()
+                };
+                let d = dir * 3.;
+                let mode = w.config.simd_mode;
+                let actual = w.cast_shape(&cap, ta, d, QueryFilter2d::ALL).unwrap();
+                let expected = cast_shape_2d(&cap, Transform2::default(), d, &target, tb, 1., mode);
+                assert_eq!(actual.is_some(), expected.is_some());
+                if let (Some(h), Some(e)) = (actual, expected) {
+                    assert_eq!(h.fraction.to_bits(), e.fraction.to_bits());
+                    assert_eq!(h.status, e.status);
+                    assert_eq!(h.feature, e.feature);
+                    assert_eq!(h.contact_normal, e.contact_normal);
+                    assert_eq!(h.separation, e.separation);
+                    assert_eq!(h.witness_query, p + e.witness_query);
+                    assert_eq!(h.witness_target, p + e.witness_target);
+                }
+                w.overlap_shape(&target, ta, QueryFilter2d::ALL, &mut out)
+                    .unwrap();
+                assert_eq!(
+                    out.contains(&shape),
+                    overlap_shape_2d(&target, Transform2::default(), &target, tb, mode)
+                );
+            }
+        }
+    }
+}

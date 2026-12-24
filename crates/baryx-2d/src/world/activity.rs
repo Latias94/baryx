@@ -25,6 +25,9 @@ pub(super) fn append_shapes(
 impl World2d {
     pub(super) fn wake_contact_neighbors(&mut self, id: BodyId) {
         for c in self.contacts.iter().chain(&self.sleeping_contacts) {
+            if c.retired {
+                continue;
+            }
             if c.body_a == id {
                 self.wake_queue.push(c.body_b.index as usize);
             }
@@ -40,6 +43,7 @@ impl World2d {
         }
     }
     pub(super) fn resume_contacts(&mut self) {
+        self.compact_contacts();
         self.undo.save_parked(&self.sleeping_contacts);
         let len = self.contacts.len();
         self.sleeping_contacts.retain(|c| {
@@ -57,6 +61,7 @@ impl World2d {
         }
     }
     pub(super) fn park_contacts(&mut self) {
+        self.compact_contacts();
         let len = self.sleeping_contacts.len();
         self.contacts.retain(|c| {
             if self.bodies[c.body_a.index as usize].awake

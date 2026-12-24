@@ -56,7 +56,9 @@ impl World2d {
     /// Visit cached narrowphase manifolds, including sleeping contacts.
     pub fn visit_contact_manifolds(&self, mut f: impl FnMut(ShapeId, ShapeId, &Manifold2d)) {
         for c in self.contacts.iter().chain(&self.sleeping_contacts) {
-            f(c.shape_a, c.shape_b, &c.manifold);
+            if !c.retired {
+                f(c.shape_a, c.shape_b, &c.manifold);
+            }
         }
     }
     /// Visit the last published static, sleeping and awake BVH nodes. Sync after edits.
