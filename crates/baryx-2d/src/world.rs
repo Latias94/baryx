@@ -44,6 +44,9 @@ use baryx_core::graph::ConstraintGraph;
 use baryx_core::island::IslandTracker;
 use baryx_core::rollback::{DigestMode, RollbackSnapshot};
 use baryx_core::scheduler::TaskScheduler;
+
+// Avoid staging a parallel narrow phase and dependent color sweeps on small worlds.
+const PARALLEL_WORLD_BODIES: usize = 1024;
 use baryx_core::solver_sets::{BodySlot, BodyType, SolverConfig, body_flags};
 use baryx_foundation::bvh::{Bvh4BuildScratch2d, Bvh4Leaf2d, Bvh4Tree2d, CollisionFilter, Ray2d};
 use baryx_foundation::cow::PagedCowVec;
@@ -1307,6 +1310,16 @@ impl World2d {
                 }
             }
         }
+        let inline = baryx_core::scheduler::InlineScheduler;
+        // Small dependent colors incur a barrier per sweep. Preserve direct
+        // dispatch for independent pairs governed by the configured cutoff.
+        let scheduler: &dyn TaskScheduler = if self.active.len() < PARALLEL_WORLD_BODIES
+            && (!self.graph.color(1).contacts.is_empty() || !self.graph.color(1).joints.is_empty())
+        {
+            &inline
+        } else {
+            scheduler
+        };
         let post_warm_digest = solve_2d_step(
             tick,
             dt,
@@ -2015,7 +2028,9 @@ impl World2d {
     ) -> Result<(), PhysicsError> {
         // The merge is linear and canonical. Independent geometry can then be
         // distributed in contiguous ranges. One-way latches require key order.
-        let distribute = self.one_way_count == 0 && self.candidate_pairs.len() >= 512;
+        let distribute = self.one_way_count == 0
+            && self.active.len() >= PARALLEL_WORLD_BODIES
+            && self.candidate_pairs.len() >= 512;
         if !distribute {
             self.next_contacts.clear();
         }

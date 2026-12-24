@@ -612,6 +612,41 @@ where
     B: Send,
     F: Fn(DisjointColorSlice<'_, T, B, W>) + Send + Sync,
 {
+    run_verified_color_stage_with_grain(
+        dynamic,
+        readonly,
+        verified,
+        batches,
+        total_constraints,
+        scheduler,
+        min_parallel_constraints,
+        32,
+        worker_stage,
+    )
+}
+
+/// As [run_verified_color_stage], with a nonzero claim size in logical constraints.
+/// Claims round up to whole batches and never change the verified partition.
+#[allow(clippy::too_many_arguments)]
+pub fn run_verified_color_stage_with_grain<T, B, const W: usize, F>(
+    dynamic: &mut [T],
+    readonly: &[T],
+    verified: &VerifiedColorPairs<'_, W>,
+    batches: &mut [B],
+    total_constraints: usize,
+    scheduler: &dyn TaskScheduler,
+    min_parallel_constraints: usize,
+    grain: usize,
+    worker_stage: F,
+) -> Result<(), PhysicsError>
+where
+    T: Copy + Default + Send + Sync,
+    B: Send,
+    F: Fn(DisjointColorSlice<'_, T, B, W>) + Send + Sync,
+{
+    if grain == 0 {
+        return Err(PhysicsError::InvalidParameter);
+    }
     if verified.dynamic_len != dynamic.len() || verified.readonly_len != readonly.len() {
         return Err(PhysicsError::InvalidHandle);
     }
@@ -624,15 +659,13 @@ where
     }
     let view = DisjointBodyStates::try_new(dynamic, readonly)?;
 
-    // Short claims leave work for faster helpers. W4 and W8 both claim
-    // 32 logical constraints in a full color, regardless of worker count.
     let chunk = if total_constraints < min_parallel_constraints {
         batches.len()
     } else {
         // A partial tail does not change the full-batch width. Some callers
         // represent an entire narrowphase block with one scalar batch.
         let per_batch = W.max(total_constraints.div_ceil(batches.len())).max(1);
-        32usize.div_ceil(per_batch)
+        grain.div_ceil(per_batch)
     };
     for_each_dense_chunk(
         batches,
@@ -1099,6 +1132,51 @@ mod tests {
             |_| {},
         );
         assert_eq!(res, Err(PhysicsError::InvalidHandle));
+    }
+
+    #[test]
+    fn logical_grain_preserves_partial_batches_and_rejects_zero() {
+        let mut verifier = DisjointVerifier::default();
+        let pairs = [
+            ([encode_dynamic_state(0), encode_dynamic_state(1)], [0; 2]),
+            ([encode_dynamic_state(2), encode_dynamic_state(3)], [0; 2]),
+            ([encode_dynamic_state(4), 0], [0; 2]),
+        ];
+        let proof = verifier.verify_into_batch_view(5, 1, &pairs).unwrap();
+        #[cfg(feature = "std")]
+        let scheduler = crate::scheduler::ResidentThreadPool::new(2);
+        #[cfg(not(feature = "std"))]
+        let scheduler = crate::scheduler::InlineScheduler;
+        for grain in [0, 1, 3, 128, usize::MAX] {
+            let mut dynamic = [0; 5];
+            let mut batches = [0; 3];
+            let result = run_verified_color_stage_with_grain(
+                &mut dynamic,
+                &[1],
+                &proof,
+                &mut batches,
+                5,
+                &scheduler,
+                1,
+                grain,
+                |mut slice| {
+                    slice.for_each_batch(|batch, a, b| {
+                        *batch += 1;
+                        for i in 0..2 {
+                            a[i] += b[i];
+                        }
+                    })
+                },
+            );
+            if grain == 0 {
+                assert_eq!(result, Err(PhysicsError::InvalidParameter));
+                assert_eq!(dynamic, [0; 5]);
+            } else {
+                result.unwrap();
+                assert_eq!(dynamic, [1; 5]);
+                assert_eq!(batches, [1; 3]);
+            }
+        }
     }
 
     #[test]

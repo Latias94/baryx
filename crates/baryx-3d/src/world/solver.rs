@@ -79,24 +79,12 @@ impl Contact {
         for p in &mut self.points[..self.count] {
             p.ra = a.rotation.rotate(p.local[0]);
             p.rb = b.rotation.rotate(p.local[1]);
-            p.mass = inv(n.dot(response(a, b, p.ra, p.rb, n)));
-            if p.mass == 0. {
-                p.lambda = 0.;
-            }
             let gap = self.base + n.dot(p.rb - p.ra);
             // Continuous positive tail avoids a discontinuity when the last point lifts off.
             let weight = 1.0 / (1.0 + max_f32(0.0, gap) * 1000.0);
             sum += weight;
             ra += p.ra * weight;
             rb += p.rb * weight;
-        }
-        if self.paired {
-            let linear = n.dot(product(n, a.inv_mass + b.inv_mass));
-            for (k, [p, q]) in self.points.as_chunks::<2>().0.iter().enumerate() {
-                self.coupling[k] = linear
-                    + p.ra.cross(n).dot(a.inv_i.mul_vec3(q.ra.cross(n)))
-                    + p.rb.cross(n).dot(b.inv_i.mul_vec3(q.rb.cross(n)));
-            }
         }
         ra = ra * (1.0 / sum);
         rb = rb * (1.0 / sum);
@@ -137,12 +125,12 @@ impl Contact {
         } else {
             build_orthonormal_basis(n)
         };
-        self.tangent_mass = plane_mass(self.u, self.v, |x| response(a, b, ra, rb, x));
-        let k = a.inv_i + b.inv_i;
-        if self.rolling > 0. || self.roll != Vec3::ZERO {
-            self.roll_mass = plane_mass(self.u, self.v, |x| k.mul_vec3(x));
+        self.refresh_mass(a, b);
+        for p in &mut self.points[..self.count] {
+            if p.mass == 0. {
+                p.lambda = 0.;
+            }
         }
-        self.spin_mass = inv(n.dot(k.mul_vec3(n)));
         let project_range = |p: Vec3, m: SymMat2| {
             let p = project(p, n);
             if p == Vec3::ZERO {
@@ -169,6 +157,26 @@ impl Contact {
         if self.spin_mass == 0. {
             self.spin = 0.;
         }
+    }
+    fn refresh_mass(&mut self, a: &Rigid, b: &Rigid) {
+        let (n, ra, rb) = (self.normal, self.center.ra, self.center.rb);
+        for p in &mut self.points[..self.count] {
+            p.mass = inv(n.dot(response(a, b, p.ra, p.rb, n)));
+        }
+        if self.paired {
+            let linear = n.dot(product(n, a.inv_mass + b.inv_mass));
+            for (k, [p, q]) in self.points.as_chunks::<2>().0.iter().enumerate() {
+                self.coupling[k] = linear
+                    + p.ra.cross(n).dot(a.inv_i.mul_vec3(q.ra.cross(n)))
+                    + p.rb.cross(n).dot(b.inv_i.mul_vec3(q.rb.cross(n)));
+            }
+        }
+        self.tangent_mass = plane_mass(self.u, self.v, |x| response(a, b, ra, rb, x));
+        let k = a.inv_i + b.inv_i;
+        if self.rolling > 0. || self.roll != Vec3::ZERO {
+            self.roll_mass = plane_mass(self.u, self.v, |x| k.mul_vec3(x));
+        }
+        self.spin_mass = inv(n.dot(k.mul_vec3(n)));
         self.balanced = self.paired
             && a.inv_i.mul_vec3(ra.cross(n)) == Vec3::ZERO
             && b.inv_i.mul_vec3(rb.cross(n)) == Vec3::ZERO;
@@ -255,6 +263,31 @@ struct Patch<const W: usize> {
     center_rb: Triplet<W>,
 }
 impl<const W: usize> Patch<W> {
+    // Refresh only mass columns. Frozen geometry, impulses and peak telemetry survive.
+    fn refresh_mass(&mut self, i: usize, a: &Rigid, b: &Rigid) {
+        let count = self.count.0[i] as usize;
+        if count == 0 {
+            return;
+        }
+        let mut c = Contact {
+            count,
+            normal: self.normal.get(i),
+            u: self.u.get(i),
+            v: self.v.get(i),
+            paired: self.paired.0[i] != 0.,
+            rolling: self.rolling.0[i],
+            roll: self.roll.get(i),
+            ..Default::default()
+        };
+        c.center.ra = self.center_ra.get(i);
+        c.center.rb = self.center_rb.get(i);
+        for (p, src) in c.points.iter_mut().zip(&self.points) {
+            p.ra = src.ra.get(i);
+            p.rb = src.rb.get(i);
+        }
+        c.refresh_mass(a, b);
+        self.pack_mass(i, &c);
+    }
     fn record_speed<S: Simd>(&mut self, approach: X<S>, active: &[bool; W]) {
         let inc = approach.lanes::<W>();
         for i in 0..W {
@@ -287,15 +320,10 @@ impl<const W: usize> Patch<W> {
         self.rolling.0[i] = c.rolling;
         self.twist.0[i] = c.twist;
         self.spin.0[i] = c.spin;
-        self.spin_mass.0[i] = c.spin_mass;
-        self.balanced.0[i] = if c.balanced { 1. } else { 0. };
-        self.paired.0[i] = if c.paired { 1. } else { 0. };
-        for (col, v) in self.coupling.iter_mut().zip(c.coupling) {
-            col.0[i] = v;
-        }
+        self.pack_mass(i, c);
         self.count.0[i] = c.count as f32;
         self.max_points = self.max_points.max(c.count);
-        self.has_balanced |= c.balanced;
+
         let measure = c.measure || c.restitution > 0.;
         self.measure.0[i] = if measure { 1. } else { 0. };
         self.any_measure |= measure;
@@ -306,12 +334,6 @@ impl<const W: usize> Patch<W> {
         self.soft_bias_rate.0[i] = c.soft.bias_rate;
         self.soft_mass_scale.0[i] = c.soft.mass_scale;
         self.soft_impulse_scale.0[i] = c.soft.impulse_scale;
-        self.tangent_mass_xx.0[i] = c.tangent_mass.xx;
-        self.tangent_mass_xy.0[i] = c.tangent_mass.xy;
-        self.tangent_mass_yy.0[i] = c.tangent_mass.yy;
-        self.roll_mass_xx.0[i] = c.roll_mass.xx;
-        self.roll_mass_xy.0[i] = c.roll_mass.xy;
-        self.roll_mass_yy.0[i] = c.roll_mass.yy;
         self.normal.set(i, c.normal);
         self.u.set(i, c.u);
         self.v.set(i, c.v);
@@ -323,10 +345,27 @@ impl<const W: usize> Patch<W> {
             p.ra.set(i, v.ra);
             p.rb.set(i, v.rb);
             p.arm.0[i] = v.arm;
+            p.lambda.0[i] = v.lambda;
+        }
+    }
+    fn pack_mass(&mut self, i: usize, c: &Contact) {
+        self.has_balanced |= c.balanced;
+        self.spin_mass.0[i] = c.spin_mass;
+        self.balanced.0[i] = if c.balanced { 1. } else { 0. };
+        self.paired.0[i] = if c.paired { 1. } else { 0. };
+        for (col, v) in self.coupling.iter_mut().zip(c.coupling) {
+            col.0[i] = v;
+        }
+        self.tangent_mass_xx.0[i] = c.tangent_mass.xx;
+        self.tangent_mass_xy.0[i] = c.tangent_mass.xy;
+        self.tangent_mass_yy.0[i] = c.tangent_mass.yy;
+        self.roll_mass_xx.0[i] = c.roll_mass.xx;
+        self.roll_mass_xy.0[i] = c.roll_mass.xy;
+        self.roll_mass_yy.0[i] = c.roll_mass.yy;
+        for (p, v) in self.points.iter_mut().zip(c.points) {
             // Paired rows consume K, point rows consume its inverse. Form
             // the same reciprocal as the lab once, outside the substep loop.
             p.mass.0[i] = if c.paired { inv(v.mass) } else { v.mass };
-            p.lambda.0[i] = v.lambda;
         }
     }
 }
@@ -557,14 +596,15 @@ enum Pass {
 }
 #[cfg_attr(not(debug_assertions), inline(always))]
 fn solve_anchor_simd<S: Simd, const W: usize>(
-    s: S,
     a: &Body<S>,
     b: &Body<S>,
     ra: V<S>,
     rb: V<S>,
     rhs: V<S>,
     active: &[bool; W],
+    isotropic: bool,
 ) -> V<S> {
+    let s = rhs.0.0;
     let z = X::splat(s, 0.);
     let one = X::splat(s, 1.);
     let lin = a.mass + b.mass;
@@ -574,12 +614,21 @@ fn solve_anchor_simd<S: Simd, const W: usize>(
     let bx = V(z, rb.2, -rb.1);
     let by = V(-rb.2, z, rb.0);
     let bz = V(rb.1, -rb.0, z);
-    let ia_ax = a.inertia.mul(ax);
-    let ia_ay = a.inertia.mul(ay);
-    let ia_az = a.inertia.mul(az);
-    let ib_bx = b.inertia.mul(bx);
-    let ib_by = b.inertia.mul(by);
-    let ib_bz = b.inertia.mul(bz);
+    // Scale before taking dot products, exactly as in the tensor path.
+    let [ia_ax, ia_ay, ia_az, ib_bx, ib_by, ib_bz] = if isotropic {
+        let ia = a.inertia.0.0;
+        let ib = b.inertia.0.0;
+        [ax * ia, ay * ia, az * ia, bx * ib, by * ib, bz * ib]
+    } else {
+        [
+            a.inertia.mul(ax),
+            a.inertia.mul(ay),
+            a.inertia.mul(az),
+            b.inertia.mul(bx),
+            b.inertia.mul(by),
+            b.inertia.mul(bz),
+        ]
+    };
     let kxx = lin.0 + ax.dot(ia_ax) + bx.dot(ib_bx);
     let kxy = ax.dot(ia_ay) + bx.dot(ib_by);
     let kxz = ax.dot(ia_az) + bx.dot(ib_bz);
@@ -665,10 +714,10 @@ fn spherical<S: Simd, const W: usize>(
     } else {
         let v = b.vel(rb) - a.vel(ra);
         let d = if pass == Pass::Relax {
-            solve_anchor_simd::<S, W>(s, a, b, ra, rb, v * X::splat(s, -1.), active)
+            solve_anchor_simd::<S, W>(a, b, ra, rb, v * X::splat(s, -1.), active, j.isotropic)
         } else {
             let gap = j.base.read(s) + (b.p - a.p) + (rb - ra);
-            solve_anchor_simd::<S, W>(s, a, b, ra, rb, v + gap * j.rate.read(s), active)
+            solve_anchor_simd::<S, W>(a, b, ra, rb, v + gap * j.rate.read(s), active, j.isotropic)
                 * j.scale.read(s)
                 - old * j.decay.read(s)
         };
@@ -1300,6 +1349,34 @@ pub(super) fn target_velocity<P: WorldPos3>(
 }
 
 impl<P: WorldPos3> World3dCore<P> {
+    pub(super) fn predict_free(
+        &self,
+        b: &BodySim3d<P>,
+        mut v: BodyState3d,
+        bits: u8,
+        h: f32,
+        steps: u32,
+    ) -> BodyState3d {
+        let rigid = b.rigid(bits);
+        let mut r = Budget {
+            bits,
+            h,
+            linear: self.s.gravity * b.gravity_scale + product(b.force, rigid.inv_mass),
+            angular: rigid.inv_i.mul_vec3(b.torque),
+            ..Default::default()
+        };
+        for step in 0..steps {
+            if step != 0 && b.rotating_inertia(bits) {
+                r.angular = b
+                    .world_inv_i(bits, v.delta_rot * b.rotation)
+                    .mul_vec3(b.torque);
+            }
+            r.integrate_velocity(b, &mut v);
+            r.integrate_position(&mut v);
+        }
+        v.finish_velocities(bits);
+        v
+    }
     pub(super) fn predict_unconstrained(
         &self,
         b: &BodySim3d<P>,
@@ -1356,7 +1433,7 @@ struct JointKey {
     id: JointId,
     bodies: [BodyId; 2],
     slots: [BodySlot; 2],
-    kind: ::core::mem::Discriminant<JointKind3d>,
+    kind: Kind,
     collide_connected: bool,
 }
 #[derive(Default)]
@@ -1421,7 +1498,7 @@ impl Topology {
                     id: l.id,
                     bodies: [d.body_a, d.body_b],
                     slots: [s.slot(d.body_a)?, s.slot(d.body_b)?],
-                    kind: ::core::mem::discriminant(&d.kind),
+                    kind: Kind::joint(d.kind),
                     collide_connected: d.collide_connected,
                 },
             );
@@ -1433,6 +1510,7 @@ impl Topology {
 struct Preparation<P> {
     topology: Topology,
     bodies: Vec<PreparedBody<P>>,
+    rotating: Vec<usize>,
     // dt and material settings are constant within a tick. Index by substeps.
     soft: Vec<Option<[Softness; 2]>>,
 }
@@ -1461,13 +1539,59 @@ enum Kind {
     #[default]
     Contact,
     Spherical,
+    Fixed,
+    Hinge,
+    Rail,
+    Distance,
     Joint,
+}
+impl Kind {
+    fn joint(k: JointKind3d) -> Self {
+        match k {
+            JointKind3d::Spherical => Self::Spherical,
+            JointKind3d::Fixed => Self::Fixed,
+            JointKind3d::Distance(..) => Self::Distance,
+            JointKind3d::Revolute(None, None) => Self::Hinge,
+            JointKind3d::Prismatic(None, None) => Self::Rail,
+            _ => Self::Joint,
+        }
+    }
+    // Only disjoint colors can be partitioned. Keep the original order
+    // within each partition and across the entire overflow stage.
+    fn partition<'a>(
+        ids: &'a [u32],
+        topology: &'a Topology,
+        overflow: bool,
+    ) -> impl Iterator<Item = (Kind, usize)> + 'a {
+        const KINDS: [Kind; 6] = [
+            Kind::Spherical,
+            Kind::Fixed,
+            Kind::Distance,
+            Kind::Hinge,
+            Kind::Rail,
+            Kind::Joint,
+        ];
+        let kinds = if overflow { &KINDS[..1] } else { &KINDS[..] };
+        kinds.iter().flat_map(move |&want| {
+            ids.iter().filter_map(move |&id| {
+                let kind = topology.joints[id as usize].kind;
+                (overflow || kind == want).then_some((kind, id as usize))
+            })
+        })
+    }
+    fn storage(self) -> Self {
+        match self {
+            Self::Spherical | Self::Contact => self,
+            _ => Self::Joint,
+        }
+    }
 }
 // Mutually exclusive prepared data. The high-volume spherical path keeps
 // only the tick-start lever arms, bias and three impulse columns; rotated
 // lever arms and the instantaneous 3x3 effective mass are formed per substep.
 #[derive(Default)]
 struct Anchors<const W: usize> {
+    isotropic: bool,
     ra: Triplet<W>,
     rb: Triplet<W>,
     base: Triplet<W>,
@@ -1527,6 +1651,8 @@ struct Patches<const W: usize> {
     extra: Vec<Patch<W>>,
 }
 struct Joints<const W: usize> {
+    kind: Kind,
+    anchors: Anchors<W>,
     joint: [Joint; W],
     a: [Quat; W],
     b: [Quat; W],
@@ -1534,12 +1660,234 @@ struct Joints<const W: usize> {
 impl<const W: usize> Default for Joints<W> {
     fn default() -> Self {
         Self {
+            kind: Kind::Joint,
+            anchors: Default::default(),
             joint: [Joint::default(); W],
             a: [Quat::IDENTITY; W],
             b: [Quat::IDENTITY; W],
         }
     }
 }
+impl<const W: usize> Joints<W> {
+    #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    fn solve_wide<S: Simd>(
+        &mut self,
+        s: S,
+        a: &mut Body<S>,
+        b: &mut Body<S>,
+        x: &[BodyState3d; W],
+        y: &[BodyState3d; W],
+        h: X<S>,
+        pass: Pass,
+        active: &[bool; W],
+    ) {
+        let z = X::splat(s, 0.);
+        let one = X::splat(s, 1.);
+        let warm = pass == Pass::Warm;
+        let (rate, scale, decay) = if pass == Pass::Relax {
+            (z, -one, z)
+        } else {
+            (
+                self.anchors.rate.read(s),
+                self.anchors.scale.read(s),
+                self.anchors.decay.read(s),
+            )
+        };
+        if matches!(self.kind, Kind::Hinge | Kind::Fixed) {
+            spherical(s, &mut self.anchors, a, b, pass, active);
+        }
+        let mut ra = a.rotate(self.anchors.ra.read(s), false);
+        let rb = b.rotate(self.anchors.rb.read(s), false);
+        let gap = self.anchors.base.read(s) + (b.p - a.p) + (rb - ra);
+        let mut qa = [Quat::IDENTITY; W];
+        let mut err = [Vec3::ZERO; W];
+        if self.kind != Kind::Distance && !(warm && self.kind == Kind::Fixed) {
+            for i in 0..W {
+                if active[i] {
+                    qa[i] = (x[i].delta_rot * self.a[i]) * self.joint[i].frame.local_rot_a;
+                    let qb = (y[i].delta_rot * self.b[i]) * self.joint[i].frame.local_rot_b;
+                    err[i] = angular_error(qa[i], qb);
+                }
+            }
+        }
+        if matches!(self.kind, Kind::Fixed | Kind::Rail) {
+            let old = V::load::<W>(s, |i| self.joint[i].angular);
+            let p = if warm {
+                old
+            } else {
+                let k = |i: usize| self.joint[i].angular_mass;
+                let mass = M(
+                    V::load::<W>(s, |i| Vec3::new(k(i).xx, k(i).xy, k(i).xz)),
+                    V::load::<W>(s, |i| Vec3::new(k(i).xy, k(i).yy, k(i).yz)),
+                    V::load::<W>(s, |i| Vec3::new(k(i).xz, k(i).yz, k(i).zz)),
+                );
+                let residual = from_fn::<_, W, _>(|i| qa[i].rotate(err[i]));
+                let dp = mass.mul(b.w - a.w + V::load::<W>(s, |i| residual[i]) * rate) * scale
+                    - old * decay;
+                let next = (old + dp).flush().lanes::<W>();
+                for i in 0..W {
+                    if active[i] {
+                        self.joint[i].angular = next[i];
+                    }
+                }
+                dp
+            };
+            a.w = a.w - a.inertia.mul(p);
+            b.w = b.w + b.inertia.mul(p);
+            if self.kind == Kind::Fixed {
+                return;
+            }
+            // The rail normal co-rotates with A, contributing omega_a x gap.
+            ra = ra + gap;
+        }
+        let angular = self.kind == Kind::Hinge;
+        let distance = self.kind == Kind::Distance;
+        for axis in 0..if distance { 1 } else { 2 } {
+            let index = if distance {
+                0
+            } else if angular {
+                4 + axis
+            } else {
+                1 + axis
+            };
+            let old = X::load::<W>(s, |i| self.joint[i].rows[index]);
+            let relative = if angular {
+                b.w - a.w
+            } else {
+                b.vel(rb) - a.vel(ra)
+            };
+            let mut lo = X::splat(s, -f32::MAX);
+            let mut hi = X::splat(s, f32::MAX);
+            let mut target = z;
+            let mut enabled = one.gt(z);
+            let mut speculative = z.gt(one);
+            let (n, error) = if distance {
+                let len = X(s, s.sqrt(gap.dot(gap).1));
+                let regular = len.gt(X::splat(s, 1e-8));
+                let mut n = gap * (one / len.when(regular, one));
+                let bounds = |i: usize| match self.joint[i].kind {
+                    JointKind3d::Distance(l, u) => (l, u),
+                    _ => (0., 0.),
+                };
+                let min = X::load::<W>(s, |i| bounds(i).0);
+                let max = X::load::<W>(s, |i| bounds(i).1);
+                // Coincident rope endpoints have no radial direction. Predict
+                // the upper stop along the free relative velocity in those lanes.
+                if s.any_true(s.mask_not(regular)) {
+                    let mut normals = n.lanes::<W>();
+                    let lengths = len.lanes::<W>();
+                    let speeds = relative.lanes::<W>();
+                    let dt = h.lanes::<W>();
+                    let mut live = [1.; W];
+                    for i in 0..W {
+                        if active[i] && lengths[i] <= 1e-8 {
+                            let (l, u) = bounds(i);
+                            if l != 0. {
+                                normals[i] = ((x[i].delta_rot * self.a[i])
+                                    * self.joint[i].frame.local_rot_a)
+                                    .rotate(Vec3::X);
+                            } else if u <= 0. || speeds[i].length() * dt[i] <= u {
+                                live[i] = 0.;
+                                normals[i] = Vec3::ZERO;
+                            } else {
+                                normals[i] = speeds[i].normalize_or_zero();
+                            }
+                        }
+                    }
+                    enabled = X::load::<W>(s, |i| live[i]).gt(z);
+                    n = V::load::<W>(s, |i| normals[i]);
+                }
+                let lower = min.when(min.gt(z), lo);
+                let fixed = lower.eq(max);
+                let below = lower.gt(len);
+                let above = len.gt(max);
+                let inside = s.mask_not(s.mask_or(fixed, s.mask_or(below, above)));
+                let dl = len - lower;
+                let du = len - max;
+                let travel = n.dot(relative) * h;
+                let hit_lower = (-dl).gt(travel);
+                let hit_upper = travel.gt(-du);
+                speculative = inside;
+                if warm {
+                    enabled = s.mask_and(enabled, s.mask_not(inside));
+                } else {
+                    enabled = s.mask_and(
+                        enabled,
+                        s.mask_or(s.mask_not(inside), s.mask_or(hit_lower, hit_upper)),
+                    );
+                }
+                let lower_side = s.mask_or(below, s.mask_and(inside, hit_lower));
+                lo = lo.when(s.mask_or(fixed, s.mask_not(lower_side)), z);
+                hi = hi.when(s.mask_or(fixed, lower_side), z);
+                target = ((-dl).when(hit_lower, -du) / h).when(inside, z);
+                (n, z.when(inside, dl.when(s.mask_or(fixed, below), du)))
+            } else {
+                let e = [Vec3::Y, Vec3::Z][axis];
+                let normals = from_fn::<_, W, _>(|i| {
+                    qa[i].rotate(if angular {
+                        crate::joint::log_gradient(err[i], e)
+                    } else {
+                        e
+                    })
+                });
+                let n = V::load::<W>(s, |i| normals[i]);
+                (
+                    n,
+                    if angular {
+                        X::load::<W>(s, |i| err[i].dot(e))
+                    } else {
+                        gap.dot(n)
+                    },
+                )
+            };
+            let clamp = |v: X<S>| v.max(lo).min(hi);
+            let (next, p) = if warm {
+                let p = clamp(old).when(enabled, z);
+                (p, p)
+            } else {
+                let k = if angular {
+                    M(
+                        a.inertia.0 + b.inertia.0,
+                        a.inertia.1 + b.inertia.1,
+                        a.inertia.2 + b.inertia.2,
+                    )
+                    .mul(n)
+                } else {
+                    n.had(a.mass + b.mass)
+                        + a.inertia.mul(ra.cross(n)).cross(ra)
+                        + b.inertia.mul(rb.cross(n)).cross(rb)
+                };
+                let den = n.dot(k);
+                let valid = s.mask_and(enabled, den.gt(z));
+                let dp = (-one).when(speculative, scale)
+                    * (n.dot(relative) - target + rate * error)
+                    / den.when(valid, one)
+                    - z.when(speculative, decay) * old;
+                let mut next = clamp(old + dp).flush().when(valid, old);
+                if distance {
+                    // A coincident slack rope explicitly drops its stale cache.
+                    next = z.when(s.mask_and(s.mask_not(enabled), n.dot(n).eq(z)), next);
+                }
+                (next, (next - old).when(valid, z))
+            };
+            let cache = next.lanes::<W>();
+            for i in 0..W {
+                if active[i] {
+                    self.joint[i].rows[index] = cache[i];
+                }
+            }
+            let p = n * p;
+            if angular {
+                a.w = a.w - a.inertia.mul(p);
+                b.w = b.w + b.inertia.mul(p);
+            } else {
+                impulse(a, b, ra, rb, p);
+            }
+        }
+    }
+}
+
 // Only the transient borrow is tagged. Each backing vector has its own stride.
 enum View<'a, const W: usize> {
     Contact(&'a mut Patches<W>),
@@ -1630,6 +1978,71 @@ struct Storage<const W: usize, D> {
     len: usize,
 }
 impl<const W: usize, D: Rows<W>> Storage<W, D> {
+    fn refresh_mass<P: WorldPos3>(
+        &mut self,
+        prep: &Preparation<P>,
+        scheduler: &dyn TaskScheduler,
+    ) -> Res {
+        for_each_dense_chunk(
+            &mut self.items[..self.len],
+            128 / W,
+            TaskKind::SolverGang,
+            scheduler,
+            |_, batches| {
+                for batch in batches {
+                    for i in 0..batch.len {
+                        let update = |m: &mut Mass<W>, id: u32| {
+                            if is_dynamic_state(id) {
+                                let r = prep.bodies[decode_state_index(id)].rigid;
+                                let changed =
+                                    m.rigid(i, Quat::IDENTITY, Default::default()).inv_i != r.inv_i;
+                                if changed {
+                                    m.set(i, &r);
+                                }
+                                (r, changed)
+                            } else {
+                                (m.rigid(i, Quat::IDENTITY, Default::default()), false)
+                            }
+                        };
+                        let (a, ca) = update(&mut batch.a, batch.states.0[i]);
+                        let (b, cb) = update(&mut batch.b, batch.states.1[i]);
+                        if !ca && !cb {
+                            continue;
+                        }
+                        match batch.data.view() {
+                            View::Contact(p) => {
+                                for patch in ::core::iter::once(&mut p.first).chain(&mut p.extra) {
+                                    patch.refresh_mass(i, &a, &b);
+                                }
+                            }
+                            View::Joint(j) => {
+                                if matches!(
+                                    j.joint[i].kind,
+                                    JointKind3d::Fixed
+                                        | JointKind3d::Prismatic(..)
+                                        | JointKind3d::Motor(..)
+                                ) {
+                                    j.joint[i].angular_mass =
+                                        crate::mass::solve_spd3(a.inv_i + b.inv_i);
+                                }
+                            }
+                            View::Spherical(j) => j.isotropic = false,
+                        }
+                    }
+                }
+            },
+        )
+    }
+    fn push_local(&mut self, id: usize, new: bool, a: u32, b: u32, dummy: u32) -> usize {
+        let end = self.push(id, new);
+        let batch = &mut self.items[end - 1];
+        if new {
+            batch.states = ([dummy; W], [dummy; W]);
+        }
+        batch.states.0[batch.len - 1] = a;
+        batch.states.1[batch.len - 1] = b;
+        end
+    }
     fn push(&mut self, id: usize, new: bool) -> usize {
         self.active += 1;
         if new {
@@ -1664,7 +2077,291 @@ impl<const W: usize> Patch<W> {
             && w.spin.is_finite()
     }
 }
+// Persistent local storage. Only local indices enter the worker loop, so the
+// global states and topology remain shared read-only until the ordered merge.
+#[derive(Default)]
+struct IslandGroupPlan<const W: usize> {
+    built: bool,
+    count: usize,
+    groups: Vec<IslandGroup<W>>,
+    order: Vec<usize>,
+    local: Vec<(usize, usize)>,
+}
+#[derive(Default)]
+struct IslandGroup<const W: usize> {
+    global: Vec<usize>,
+    states: Vec<BodyState3d>,
+    budgets: Vec<Budget>,
+    free: Vec<Vec3>,
+    warm: Vec<BodyState3d>,
+    spherical: Storage<W, Anchors<W>>,
+    joints: Storage<W, Joints<W>>,
+    runs: Vec<Run>,
+    error: Option<PhysicsError>,
+}
+impl<const W: usize> IslandGroupPlan<W> {
+    fn build<P: WorldPos3>(
+        &mut self,
+        s: &State<P>,
+        topology: &Topology,
+        graph: &ConstraintGraph,
+        islands: &PersistentIslandGraph,
+    ) {
+        self.built = true;
+        self.count = 0;
+        let sims = &s.sets.awake_set.sims;
+        // Apply logical limits before packing. They are independent of the
+        // selected backend, the number of workers and the allocation-local roots.
+        if sims.len() < 512
+            || s.links.is_empty()
+            || !s.contacts.pairs.is_empty()
+            || topology
+                .awake
+                .iter()
+                .any(|(_, ty)| *ty != BodyType::Dynamic)
+        {
+            return;
+        }
+        self.order.clear();
+        self.order.extend(0..sims.len());
+        self.order.sort_unstable_by_key(|&i| sims[i].id.raw());
+        self.local.clear();
+        self.local.resize(sims.len(), (usize::MAX, 0));
+        let mut count = 0;
+        let mut components = 0;
+        for &i in &self.order {
+            if self.local[i].0 != usize::MAX {
+                continue;
+            }
+            let Some(root) = islands.island_of(sims[i].id.index) else {
+                return;
+            };
+            let n = islands.body_count(root) as usize;
+            if n == 0 || n > 64 {
+                return;
+            }
+            components += 1;
+            if count == 0 || self.groups[count - 1].global.len() + n > 128 {
+                if count == self.groups.len() {
+                    self.groups.push(Default::default());
+                }
+                let group = &mut self.groups[count];
+                group.global.clear();
+                group.runs.clear();
+                group.spherical.active = 0;
+                group.spherical.len = 0;
+                group.joints.active = 0;
+                group.joints.len = 0;
+                count += 1;
+            }
+            let group = &mut self.groups[count - 1];
+            let before = group.global.len();
+            islands.visit_bodies(root, |k| {
+                let Some(slot) = s.slots.get(k as usize) else {
+                    return;
+                };
+                if slot.set_index == SET_AWAKE {
+                    let index = slot.local_index as usize;
+                    self.local[index] = (count - 1, group.global.len());
+                    group.global.push(index);
+                }
+            });
+            if group.global.len() != before + n {
+                return;
+            }
+        }
+        if components < 32 {
+            return;
+        }
+        for (stage, (color, bucket)) in graph.ordered_color_stages().enumerate() {
+            if matches!(
+                color,
+                ColorStage::DynamicOverflow | ColorStage::StaticOverflow
+            ) && !bucket.joints.is_empty()
+            {
+                return;
+            }
+            for (kind, id) in Kind::partition(&bucket.joints, topology, false) {
+                let key = &topology.joints[id];
+                let [a, b] = key.slots;
+                let (ids, n) = owners(a, b);
+                let g = self.local[ids[0] as usize].0;
+                if n == 0 || g >= count || (n == 2 && g != self.local[ids[1] as usize].0) {
+                    return;
+                }
+                let group = &mut self.groups[g];
+                // An extra state at the end is the immutable static/tail dummy.
+                let dummy = group.global.len() as u32;
+                let encode = |slot: BodySlot| {
+                    if slot.set_index == SET_AWAKE {
+                        encode_dynamic_state(self.local[slot.local_index as usize].1 as u32)
+                    } else {
+                        dummy
+                    }
+                };
+                let fresh = group
+                    .runs
+                    .last()
+                    .is_none_or(|r| r.stage != stage || r.kind != kind);
+                let new = fresh || group.runs.last().is_some_and(|r| r.count.is_multiple_of(W));
+                let end = if kind == Kind::Spherical {
+                    group
+                        .spherical
+                        .push_local(id, new, encode(a), encode(b), dummy)
+                } else {
+                    group
+                        .joints
+                        .push_local(id, new, encode(a), encode(b), dummy)
+                };
+                if fresh {
+                    group.runs.push(Run {
+                        kind,
+                        stage,
+                        first: end - 1,
+                        end,
+                        count: 0,
+                        offset: 0,
+                    });
+                }
+                if let Some(r) = group.runs.last_mut() {
+                    r.count += 1;
+                    r.end = end;
+                }
+            }
+        }
+        self.count = count;
+    }
+}
+impl<const W: usize> IslandGroup<W> {
+    fn solve<P: WorldPos3>(
+        &mut self,
+        s: &State<P>,
+        broad: &Broad,
+        prep: &Preparation<P>,
+        budget: &[Budget],
+
+        level: SimdLevel,
+    ) -> Res {
+        let awake = &s.sets.awake_set;
+        self.states.clear();
+        self.budgets.clear();
+        for &i in &self.global {
+            self.states.push(awake.states[i]);
+            self.budgets.push(budget[i]);
+        }
+        self.states.push(BodyState3d::default());
+        if s.config.enable_sleeping {
+            self.free.resize(self.global.len(), Vec3::ZERO);
+        }
+        macro_rules! prepare {
+            ($storage:ident) => {
+                for batch in &mut self.$storage.items[..self.$storage.len] {
+                    batch.prepare::<P, false>(s, broad, budget, prep, false)?;
+                }
+            };
+        }
+        prepare!(spherical);
+        prepare!(joints);
+        let sims = &awake.sims;
+        let cfg = s.config;
+        let g = self;
+        let steps = g.budgets.iter().map(|r| r.steps).max().unwrap_or(0);
+        let iters = g.budgets.iter().map(|r| r.iters).max().unwrap_or(1);
+        for step in 0..steps {
+            for (i, (v, r)) in g.states.iter_mut().zip(&mut g.budgets).enumerate() {
+                if step < r.steps {
+                    r.integrate_velocity(&sims[g.global[i]], v);
+                    if cfg.enable_sleeping && step + 1 == r.steps {
+                        g.free[i] = v.lin_vel;
+                    }
+                }
+            }
+            let mut run = |states: &mut [BodyState3d], pass, iter| {
+                for r in &g.runs {
+                    macro_rules! solve {
+                        ($storage:ident) => {
+                            dispatch_simd(
+                                level,
+                                LocalPass {
+                                    states,
+                                    batches: &mut g.$storage.items[r.first..r.end],
+                                    pass,
+                                    step,
+                                    iter,
+                                    cfg,
+                                },
+                            )
+                        };
+                    }
+                    if r.kind == Kind::Spherical {
+                        solve!(spherical);
+                    } else {
+                        solve!(joints);
+                    }
+                }
+            };
+            if cfg.enable_warm_starting {
+                run(&mut g.states, Pass::Warm, 0);
+            }
+            if step == 0 {
+                sanitize(&mut g.states);
+                if cfg.enable_determinism_log {
+                    g.warm.clone_from(&g.states);
+                }
+            }
+            for i in 0..iters {
+                run(&mut g.states, Pass::Push, i);
+            }
+            for (v, r) in g.states.iter_mut().zip(&g.budgets) {
+                if step < r.steps {
+                    r.integrate_position(v);
+                }
+            }
+            for i in 0..iters {
+                run(&mut g.states, Pass::Relax, i);
+            }
+        }
+        Ok(())
+    }
+}
+
+// Keep the gather and the arithmetic in the same target-feature boundary.
+// An out-of-line closure around batch.run would spill every AVX register.
+struct LocalPass<'a, const W: usize, D> {
+    states: &'a mut [BodyState3d],
+    batches: &'a mut [Batch<W, D>],
+    pass: Pass,
+    step: u32,
+    iter: u32,
+    cfg: SolverConfig,
+}
+impl<const W: usize, D: Rows<W>> SimdDispatch for LocalPass<'_, W, D> {
+    type Output = ();
+    #[inline(always)]
+    fn call<S: Simd>(self, s: S) {
+        if S::LANES != W {
+            return;
+        }
+        let states = self.states;
+        for batch in self.batches {
+            let get = |id| states[decode_state_index(id)];
+            let mut a = batch.states.0.map(get);
+            let mut b = batch.states.1.map(get);
+            batch.run(s, &mut a, &mut b, self.pass, self.step, self.iter, self.cfg);
+            for i in 0..batch.len {
+                for (id, v) in [(batch.states.0[i], a[i]), (batch.states.1[i], b[i])] {
+                    if is_dynamic_state(id) {
+                        let dst = &mut states[decode_state_index(id)];
+                        dst.lin_vel = v.lin_vel;
+                        dst.ang_vel = v.ang_vel;
+                    }
+                }
+            }
+        }
+    }
+}
 struct Pack<const W: usize> {
+    islands: IslandGroupPlan<W>,
     reverse: Vec<Writeback>,
     planned: bool,
     contacts: Storage<W, Patches<W>>,
@@ -1678,6 +2375,7 @@ struct Pack<const W: usize> {
 impl<const W: usize> Default for Pack<W> {
     fn default() -> Self {
         Self {
+            islands: Default::default(),
             planned: false,
             reverse: Vec::new(),
             contacts: Default::default(),
@@ -1713,6 +2411,23 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
         }
         let cold = !cfg.enable_warm_starting && pass == Pass::Push && iter == 0;
         if let View::Joint(j) = self.data.view() {
+            if j.kind != Kind::Joint {
+                let mut a = Body::gather(s, &self.a, x, true);
+                let mut b = Body::gather(s, &self.b, y, true);
+                if cold {
+                    for (i, &live) in active.iter().enumerate() {
+                        if live {
+                            j.anchors.linear.set(i, Vec3::ZERO);
+                            j.joint[i].angular = Vec3::ZERO;
+                            j.joint[i].rows.fill(0.);
+                        }
+                    }
+                }
+                j.solve_wide(s, &mut a, &mut b, x, y, self.h.read(s), pass, &active);
+                a.scatter(x, &active);
+                b.scatter(y, &active);
+                return;
+            }
             let phase = match pass {
                 Pass::Push => Phase::Push,
                 Pass::Relax => Phase::Relax,
@@ -1895,11 +2610,17 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                 }
                 match batch.data.view() {
                     View::Joint(j) => {
+                        j.kind = Kind::joint(d.kind);
+                        j.anchors.set(i, &joint);
                         j.joint[i] = joint;
                         j.a[i] = a.rotation;
                         j.b[i] = b.rotation;
                     }
-                    View::Spherical(j) => j.set(i, &joint),
+                    View::Spherical(j) => {
+                        j.isotropic =
+                            (i == 0 || j.isotropic) && isotropic(a.inv_i) && isotropic(b.inv_i);
+                        j.set(i, &joint);
+                    }
                     _ => return Err(BAD),
                 }
                 continue;
@@ -2007,23 +2728,14 @@ impl<const W: usize> Pack<W> {
                 );
                 let start = self.indices.len();
                 let mut fresh = true;
+                let joint_rows = Kind::partition(&bucket.joints, &prep.topology, overflow);
                 for (kind, k) in bucket
                     .contacts
                     .iter()
                     .chain(bucket.mesh_contacts.iter().map(|p| &p.0))
                     .map(|&i| (Kind::Contact, i as usize))
-                    .chain(bucket.joints.iter().map(|&i| {
-                        (
-                            if matches!(s.links[i as usize].desc.kind, JointKind3d::Spherical) {
-                                Kind::Spherical
-                            } else {
-                                Kind::Joint
-                            },
-                            i as usize,
-                        )
-                    }))
+                    .chain(joint_rows)
                 {
-                    // Keep contiguous runs in graph order, including mixed serial overflow.
                     let next = fresh || self.runs.last().is_none_or(|r| r.kind != kind);
                     let new = next
                         || overflow
@@ -2031,7 +2743,7 @@ impl<const W: usize> Pack<W> {
                     let end = match kind {
                         Kind::Contact => self.contacts.push(k, new),
                         Kind::Spherical => self.spherical.push(k, new),
-                        Kind::Joint => self.joints.push(k, new),
+                        _ => self.joints.push(k, new),
                     };
                     if next {
                         self.runs.push(Run {
@@ -2107,7 +2819,7 @@ impl<const W: usize> Pack<W> {
                     return Err(err);
                 }
                 if rebuild {
-                    for r in self.runs.iter().filter(|r| r.kind == Kind::$kind) {
+                    for r in self.runs.iter().filter(|r| r.kind.storage() == Kind::$kind) {
                         let start = self.stages[r.stage].start + r.offset;
                         for (indices, batch) in self.indices[start..]
                             .iter_mut()
@@ -2227,7 +2939,11 @@ impl<const W: usize, D: Rows<W>> Storage<W, D> {
                         View::Joint(joints) => {
                             let j = joints.joint[i];
                             Cache {
-                                linear: j.linear,
+                                linear: if joints.kind == Kind::Joint {
+                                    j.linear
+                                } else {
+                                    joints.anchors.linear.get(i)
+                                },
                                 angular: j.angular,
                                 rows: j.rows,
                             }
@@ -2317,7 +3033,7 @@ impl<const W: usize> Task<'_, W> {
             count,
             ..
         } = self;
-        run_verified_color_stage(
+        baryx_core::disjoint::run_verified_color_stage_with_grain(
             states,
             read,
             v,
@@ -2325,6 +3041,7 @@ impl<const W: usize> Task<'_, W> {
             count,
             scheduler,
             cfg.min_parallel_color_constraints,
+            if D::KIND == Kind::Spherical { 128 } else { 32 },
             |view| {
                 // One target-feature function per pass, with no vector ABI
                 // between the loop and its gather, solve and scatter.
@@ -2400,9 +3117,10 @@ struct Context<'a, P> {
     #[cfg(feature = "articulation")]
     policy: trees::Policy<'a>,
     tracks: &'a mut Tracks,
-    prepared: &'a Preparation<P>,
+    prepared: &'a mut Preparation<P>,
     profile: &'a mut StepProfile3d,
     s: &'a mut State<P>,
+    islands: &'a PersistentIslandGraph,
     graph: &'a ConstraintGraph,
     proof: &'a mut DisjointVerifier,
     budget: &'a mut [Budget],
@@ -2433,6 +3151,79 @@ impl<P: WorldPos3> Context<'_, P> {
     ) -> Res {
         let s = self.s;
         let cfg = s.config;
+        if !CUSTOM && !TREES && self.tracks.offsets.is_empty() && self.prepared.rotating.is_empty()
+        {
+            let plan = &mut pack.islands;
+            let cached = plan.built;
+            if !cached {
+                plan.build(s, &self.prepared.topology, self.graph, self.islands);
+            }
+            if plan.count != 0 {
+                self.profile.reused_solver_plan = cached;
+                self.profile.mark(4);
+                let groups = &mut plan.groups[..plan.count];
+                for_each_dense_chunk(
+                    groups,
+                    1,
+                    TaskKind::SolverGang,
+                    self.scheduler,
+                    |_, chunk| {
+                        for group in chunk {
+                            group.error = group
+                                .solve(s, self.broad, self.prepared, self.budget, level)
+                                .err();
+                        }
+                    },
+                )?;
+                if let Some(err) = groups.iter().find_map(|g| g.error) {
+                    return Err(err);
+                }
+                self.profile.mark(5);
+                let states = &mut s.sets.awake_set.states;
+                self.read.resize(states.len() + 1, Default::default());
+                if cfg.enable_determinism_log {
+                    for g in groups.iter() {
+                        for (&index, v) in g.global.iter().zip(&g.warm) {
+                            states[index] = *v;
+                        }
+                    }
+                    log_state(
+                        #[cfg(feature = "articulation")]
+                        None::<&trees::Trees<P>>,
+                        self.log,
+                        s.tick + 1,
+                        DeterminismStage::PostWarmStart,
+                        states,
+                    )?;
+                }
+                for g in groups.iter() {
+                    for (i, &index) in g.global.iter().enumerate() {
+                        states[index] = g.states[i];
+                        if cfg.enable_sleeping {
+                            self.read[index + 1].lin_vel = g.free[i];
+                        }
+                    }
+                }
+                for g in groups {
+                    g.spherical.store(s, self.events, &[])?;
+                    g.joints.store(s, self.events, &[])?;
+                }
+                let states = &mut s.sets.awake_set.states;
+                sanitize(states);
+                if cfg.enable_determinism_log {
+                    log_state(
+                        #[cfg(feature = "articulation")]
+                        Some(&s.trees),
+                        self.log,
+                        s.tick + 1,
+                        DeterminismStage::PostIntegration,
+                        states,
+                    )?;
+                }
+                self.profile.mark(6);
+                return Ok(());
+            }
+        }
         self.profile.reused_solver_plan = pack.planned;
         pack.build(
             s,
@@ -2475,7 +3266,10 @@ impl<P: WorldPos3> Context<'_, P> {
                 s.prepare_trees(self.graph)?;
             }
             let awake = &mut s.sets.awake_set;
-            let mut run = |states: &mut [BodyState3d],
+            let mut run = |contacts: &mut Storage<W, Patches<W>>,
+                           spherical: &mut Storage<W, Anchors<W>>,
+                           joints: &mut Storage<W, Joints<W>>,
+                           states: &mut [BodyState3d],
                            read: &[BodyState3d],
                            pass: Pass,
                            iter: u32|
@@ -2525,7 +3319,7 @@ impl<P: WorldPos3> Context<'_, P> {
                     }
                     if pass == Pass::Finish
                         && (r.kind != Kind::Contact
-                            || !pack.contacts.items[r.first..r.end].iter().any(|c| c.bounce))
+                            || !contacts.items[r.first..r.end].iter().any(|c| c.bounce))
                     {
                         continue;
                     }
@@ -2551,9 +3345,9 @@ impl<P: WorldPos3> Context<'_, P> {
                         count: r.count,
                     };
                     match r.kind {
-                        Kind::Contact => task.execute(&mut pack.contacts.items[r.first..r.end]),
-                        Kind::Spherical => task.execute(&mut pack.spherical.items[r.first..r.end]),
-                        Kind::Joint => task.execute(&mut pack.joints.items[r.first..r.end]),
+                        Kind::Contact => task.execute(&mut contacts.items[r.first..r.end]),
+                        Kind::Spherical => task.execute(&mut spherical.items[r.first..r.end]),
+                        _ => task.execute(&mut joints.items[r.first..r.end]),
                     }?;
                 }
                 #[cfg(feature = "articulation")]
@@ -2594,7 +3388,15 @@ impl<P: WorldPos3> Context<'_, P> {
             )?;
             // Custom and tree stages also perform substep preparation.
             if cfg.enable_warm_starting || CUSTOM || TREES {
-                run(&mut awake.states, read, Pass::Warm, 0)?;
+                run(
+                    &mut pack.contacts,
+                    &mut pack.spherical,
+                    &mut pack.joints,
+                    &mut awake.states,
+                    read,
+                    Pass::Warm,
+                    0,
+                )?;
             }
             if step == 0 {
                 sanitize(&mut awake.states);
@@ -2610,7 +3412,15 @@ impl<P: WorldPos3> Context<'_, P> {
                 )?;
             }
             for i in 0..iters {
-                run(&mut awake.states, read, Pass::Push, i)?;
+                run(
+                    &mut pack.contacts,
+                    &mut pack.spherical,
+                    &mut pack.joints,
+                    &mut awake.states,
+                    read,
+                    Pass::Push,
+                    i,
+                )?;
             }
             for_each_dense_indexed(
                 &mut awake.states,
@@ -2630,6 +3440,22 @@ impl<P: WorldPos3> Context<'_, P> {
                     }
                 },
             )?;
+            let has_anisotropic = !self.prepared.rotating.is_empty();
+            if has_anisotropic {
+                for &i in &self.prepared.rotating {
+                    let r = &mut self.budget[i];
+                    if step >= r.steps {
+                        continue;
+                    }
+                    let b = &awake.sims[i];
+                    let inv_i = b.world_inv_i(r.bits, awake.states[i].delta_rot * b.rotation);
+                    self.prepared.bodies[i].rigid.inv_i = inv_i;
+                    r.angular = inv_i.mul_vec3(b.torque);
+                }
+                pack.contacts.refresh_mass(self.prepared, self.scheduler)?;
+                pack.spherical.refresh_mass(self.prepared, self.scheduler)?;
+                pack.joints.refresh_mass(self.prepared, self.scheduler)?;
+            }
             for (i, &offset) in self.tracks.offsets.iter().enumerate() {
                 if step < self.budget[i].steps {
                     let v = awake.states[i];
@@ -2637,9 +3463,25 @@ impl<P: WorldPos3> Context<'_, P> {
                 }
             }
             for i in 0..iters {
-                run(&mut awake.states, read, Pass::Relax, i)?;
+                run(
+                    &mut pack.contacts,
+                    &mut pack.spherical,
+                    &mut pack.joints,
+                    &mut awake.states,
+                    read,
+                    Pass::Relax,
+                    i,
+                )?;
             }
-            run(&mut awake.states, read, Pass::Finish, 0)?;
+            run(
+                &mut pack.contacts,
+                &mut pack.spherical,
+                &mut pack.joints,
+                &mut awake.states,
+                read,
+                Pass::Finish,
+                0,
+            )?;
             #[cfg(feature = "articulation")]
             if TREES {
                 s.trees.finish(self.events)?;
@@ -2755,6 +3597,8 @@ impl<P: WorldPos3> World3dCore<P> {
         let cacheable = cacheable && s.trees.is_empty();
         let reuse = topology.refresh(s)? && cacheable && !self.broad.relink;
         if !reuse {
+            self.solver.w4.islands.built = false;
+            self.solver.w8.islands.built = false;
             self.solver.w4.planned = false;
             self.solver.w8.planned = false;
             graph.clear_for_awake_set(s.sets.awake_set.sims.len());
@@ -2906,6 +3750,7 @@ impl<P: WorldPos3> World3dCore<P> {
         self.solver.budget.clear();
         let prep = &mut self.solver.prepared;
         prep.bodies.clear();
+        prep.rotating.clear();
         prep.soft.fill(None);
         let tracks = &mut self.solver.tracks;
         tracks.offsets.clear();
@@ -2927,6 +3772,9 @@ impl<P: WorldPos3> World3dCore<P> {
             } else {
                 encode_dynamic_state(slot.local_index)
             };
+            if b.rotating_inertia(bits) {
+                prep.rotating.push(i);
+            }
             let body = b.prepared(bits, encoded);
             let r = body.rigid;
             prep.bodies.push(body);
@@ -2992,6 +3840,7 @@ impl<P: WorldPos3> World3dCore<P> {
             policy,
             tracks,
             prepared,
+            islands: g,
             profile: &mut self.profile,
             s,
             graph,
@@ -3050,6 +3899,100 @@ impl<P> Scratch<P> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn local_islands_match_global_stages_after_plan_reuse() {
+        let mut world = World3d::try_with_config(
+            -Vec3::Y * 9.81,
+            SolverConfig {
+                enable_sleeping: false,
+                enable_determinism_log: true,
+                simd_mode: SimdMode::Scalar4,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let ground = world
+            .create_body(BodyDesc3d::static_at(Vec3::ZERO))
+            .unwrap();
+        for i in 0..512 {
+            let p = Vec3::X * (i as f32 * 2.);
+            let mut d = BodyDesc3d::dynamic_at(p);
+            d.extra_substeps = i % 2;
+            d.angular_velocity = Vec3::Z;
+            let id = world.create_body(d).unwrap();
+            world
+                .attach_shape(
+                    id,
+                    ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.4).unwrap())),
+                )
+                .unwrap();
+            world
+                .create_joint(JointDesc3d::spherical(
+                    ground,
+                    id,
+                    JointFrame3d {
+                        local_anchor_a: p + Vec3::Y * 0.2,
+                        local_anchor_b: Vec3::Y * 0.2,
+                        ..Default::default()
+                    },
+                ))
+                .unwrap();
+        }
+        let dt = 1. / 60.;
+        world.step(dt).unwrap();
+        assert_eq!(world.solver.w4.islands.count, 4);
+        let mut snap = World3dSnapshot::default();
+        world.capture_snapshot(&mut snap);
+        world.step(dt).unwrap();
+        let expected = world.state_digest(DigestMode::ExactInternal).unwrap();
+        let stages = world.last_determinism_log().entries().to_vec();
+        world.restore_snapshot(&snap).unwrap();
+        // Re-establish the same topology, then bypass the cached group plan
+        // for a full color-by-color reference step at the same tick.
+        world.step(dt).unwrap();
+        assert_eq!(
+            world.state_digest(DigestMode::ExactInternal).unwrap(),
+            expected
+        );
+        assert_eq!(world.last_determinism_log().entries(), stages);
+        world.solver.w4.islands.count = 0;
+        world.step(dt).unwrap();
+        assert!(world.solver.w4.planned);
+        let reference = world.state_digest(DigestMode::ExactInternal).unwrap();
+        let log = world.last_determinism_log().entries().to_vec();
+        world.restore_snapshot(&snap).unwrap();
+        world.step(dt).unwrap();
+        world.step(dt).unwrap();
+        assert_eq!(world.solver.w4.islands.count, 4);
+        assert_eq!(
+            world.state_digest(DigestMode::ExactInternal).unwrap(),
+            reference
+        );
+        assert_eq!(world.last_determinism_log().entries(), log);
+    }
+
+    #[test]
+    fn spherical_preset_keeps_positive_frequencies_soft() {
+        let mut j = Joint::default();
+        let a = Rigid::default();
+        let b = Rigid {
+            inv_mass: Vec3::splat(1.),
+            ..Default::default()
+        };
+        for h in [1. / 120., 1. / 240., 1. / 480.] {
+            for hz in [0., 12., 60., 200.] {
+                j.hertz = hz;
+                j.zeta = 0.65;
+                j.prepare(Vec3::ZERO, &a, &b, h);
+                let expected = if hz == 0. {
+                    Softness::from_hertz_zeta_with_cap(60., 2., h, 0.25)
+                } else {
+                    Softness::from_hertz_zeta(hz, 0.65, h)
+                };
+                assert_eq!(j.soft, expected);
+            }
+        }
+    }
     #[test]
     fn static_and_dynamic_nyquist_caps() {
         let cfg = SolverConfig::default();

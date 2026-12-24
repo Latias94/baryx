@@ -212,8 +212,93 @@ fn overflow(mode: SimdMode) -> Vec<Frame> {
     vec![first, tick(&mut w, &pool)]
 }
 
+fn joint_islands(mode: SimdMode, workers: usize, groups: usize) -> Vec<Frame> {
+    use JointKind3d::*;
+    let mut w = World3d::try_with_config(
+        -Vec3::Y * 9.81,
+        SolverConfig {
+            simd_mode: mode,
+            enable_sleeping: false,
+            enable_determinism_log: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let base = w.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+    for i in 0..groups {
+        let p = Vec3::X * (3. * i as f32);
+        let mut d = BodyDesc3d::dynamic_at(p);
+        d.angular_velocity = Vec3::new(0.2, 1., 0.5);
+        d.extra_substeps = (i % 3) as u32;
+        d.extra_solver_iterations = (i % 2) as u32;
+        let a = w.create_body(d).unwrap();
+        let b = w
+            .create_body(BodyDesc3d::dynamic_at(p + Vec3::Y * 1.25))
+            .unwrap();
+        for id in [a, b] {
+            w.attach_shape(id, cube(Vec3::splat(0.3))).unwrap();
+        }
+        let kind = match i % 6 {
+            0 => Fixed,
+            1 => Distance(1., 1.),
+            2 => Revolute(None, None),
+            3 => Prismatic(None, None),
+            4 => Distance(0.8, 1.3),
+            _ => Spherical,
+        };
+        w.create_joint(JointDesc3d::new(
+            a,
+            b,
+            JointFrame3d {
+                local_anchor_a: Vec3::Y * 0.6,
+                local_anchor_b: -Vec3::Y * 0.6,
+                ..Default::default()
+            },
+            kind,
+        ))
+        .unwrap();
+        w.create_joint(JointDesc3d::spherical(
+            base,
+            a,
+            JointFrame3d {
+                local_anchor_a: p,
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    }
+    let pool = ResidentThreadPool::new(workers);
+    let first = tick(&mut w, &pool);
+    let mut snapshot = World3dSnapshot::default();
+    w.capture_snapshot(&mut snapshot);
+    let second = tick(&mut w, &pool);
+    assert!(w.step_profile().reused_solver_plan);
+    w.restore_snapshot(&snapshot).unwrap();
+    assert_eq!(tick(&mut w, &pool), second);
+    // Warm the post-restore write buffers before counting steady-state calls.
+    for _ in 0..3 {
+        w.step_with_scheduler(DT, &pool).unwrap();
+    }
+    let before = ALLOC.counts();
+    w.step_with_scheduler(DT, &pool).unwrap();
+    assert_eq!(before, ALLOC.counts(), "warm joint batches");
+    vec![first, second]
+}
+
 #[test]
 fn stacked_pipeline_parity_rollback_and_allocations() {
+    // One ordinary mixed color with tails and one grouped solve with mixed budgets.
+    for groups in [55, 259] {
+        let expected = joint_islands(SimdMode::Scalar4, 1, groups);
+        assert_eq!(joint_islands(SimdMode::Wide4, 4, groups), expected);
+        for workers in 1..=16 {
+            assert_eq!(
+                joint_islands(SimdMode::Auto, workers, groups),
+                expected,
+                "{workers}"
+            );
+        }
+    }
     assert_eq!(transitions_and_swap(1), transitions_and_swap(8));
     let serial = overflow(SimdMode::Scalar4);
     let reference = replay(SimdMode::Scalar4, 1);

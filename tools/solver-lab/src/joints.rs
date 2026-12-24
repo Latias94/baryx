@@ -141,7 +141,11 @@ impl Joint {
         self.rb = b.rotation.rotate(self.frame.local_anchor_b);
         self.base = b.position - a.position;
         self.mass = anchor_mass(a, b, self.ra, self.rb);
-        self.soft = Softness::from_hertz_zeta(self.hertz, self.zeta, h);
+        self.soft = if matches!(self.kind, JointKind::Spherical) && self.hertz == 0.0 {
+            Softness::from_hertz_zeta_with_cap(60.0, 2.0, h, 0.25)
+        } else {
+            Softness::from_hertz_zeta(self.hertz, self.zeta, h)
+        };
     }
     #[inline]
     pub(crate) fn solve(&mut self, a: &mut BodySim3d, b: &mut BodySim3d, h: f32, phase: Phase) {
