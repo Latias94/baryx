@@ -28,3 +28,9 @@ pub use baryx_vehicle as vehicle;
 /// Optional composable 3D multi-body ragdoll and active-pose extension.
 #[cfg(feature = "ragdoll")]
 pub use baryx_ragdoll as ragdoll;
+
+#[cfg(feature = "2d")]
+pub use baryx_2d::geom as geom2d;
+#[cfg(feature = "3d")]
+pub use baryx_3d::geom as geom3d;
+pub use baryx_foundation::math;

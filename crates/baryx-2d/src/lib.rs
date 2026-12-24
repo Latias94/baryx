@@ -54,3 +54,21 @@ pub use baryx_core::rollback::DigestMode;
 /// use baryx_2d::body::BodyState2d;
 /// ```
 mod private_records {}
+
+pub use baryx_core::{DebugDrawFlags, SensorMode};
+/// Common world, descriptor and query types for host applications.
+pub mod prelude {
+    pub use crate::*;
+}
+
+pub use baryx_core::{
+    scheduler::InlineScheduler,
+    solver_sets::{BodyType, SolverConfig},
+};
+pub use foundation::{
+    bvh::{CollisionFilter, Ray2d},
+    error::PhysicsError,
+    id::{BodyId, JointId, ShapeId},
+    math::{Aabb2, Rot2, Transform2, Vec2},
+};
+pub use geom::{Box2d, Capsule2d, Circle2d, Shape2d};

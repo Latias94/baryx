@@ -1,0 +1,597 @@
+use super::*;
+impl<P: WorldPos3> World3dCore<P> {
+    /// Suppress contacts and sweeps for two distinct bodies until removal or destruction.
+    pub fn ignore_body_pair(&mut self, a: BodyId, b: BodyId) -> Result<(), PhysicsError> {
+        self.edit_pair(a, b, true)
+    }
+    /// Allow the pair again, subject to other filters and joint exclusions.
+    pub fn remove_ignored_body_pair(&mut self, a: BodyId, b: BodyId) -> Result<(), PhysicsError> {
+        self.edit_pair(a, b, false)
+    }
+    /// Test a persistent exclusion in either order.
+    pub fn is_body_pair_ignored(&self, a: BodyId, b: BodyId) -> bool {
+        self.s.ignored.contains(a, b)
+    }
+    fn edit_pair(&mut self, a: BodyId, b: BodyId, value: bool) -> Result<(), PhysicsError> {
+        if a == b {
+            return Err(PhysicsError::InvalidParameter);
+        }
+        self.s.slot(a)?;
+        self.s.slot(b)?;
+        if self.is_body_pair_ignored(a, b) != value {
+            self.preflight_wake(a)?;
+            self.preflight_wake(b)?;
+            self.wake_body(a)?;
+            self.wake_body(b)?;
+            self.s.ignored.set(a, b, value);
+        }
+        Ok(())
+    }
+}
+
+/// One body changed pose or activity since the previous successful step.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BodyMoveRecord3d<P = Vec3> {
+    /// Stable generational handle.
+    pub body_id: BodyId,
+    /// Host entity bits.
+    pub user_data: u64,
+    /// Pose before integration or the first pending teleport.
+    pub prev_pose: BodyPose3d<P>,
+    /// Published pose.
+    pub pose: BodyPose3d<P>,
+    /// Center-of-mass velocity after integration.
+    pub linear_velocity: Vec3,
+    /// Angular velocity after integration.
+    pub angular_velocity: Vec3,
+    /// Entered a sleeping set.
+    pub went_to_sleep: bool,
+    /// Left a sleeping set.
+    pub woke_up: bool,
+    /// The host explicitly changed the pose.
+    pub teleported: bool,
+}
+impl<P: WorldPos3> BodyMoveRecord3d<P> {
+    fn initial(b: &BodySim3d<P>) -> Self {
+        let pose = BodyPose3d::new(b.position, b.rotation);
+        Self {
+            body_id: b.id,
+            user_data: 0,
+            prev_pose: pose,
+            pose,
+            linear_velocity: Vec3::ZERO,
+            angular_velocity: Vec3::ZERO,
+            went_to_sleep: false,
+            woke_up: false,
+            teleported: false,
+        }
+    }
+}
+impl<P: WorldPos3> World3dCore<P> {
+    /// Changes published by the last successful step.
+    pub fn moved_bodies(&self) -> &[BodyMoveRecord3d<P>] {
+        &self.moves
+    }
+    /// Replace a caller-owned buffer, reusing its capacity.
+    pub fn copy_moved_bodies_into(&self, out: &mut Vec<BodyMoveRecord3d<P>>) {
+        out.clone_from(&self.moves);
+    }
+    pub(super) fn note_move(&mut self, b: &BodySim3d<P>, sleep: bool, wake: bool, teleport: bool) {
+        let pending = &mut self.s.pending_moves;
+        let i = match pending.binary_search_by_key(&b.id, |m| m.body_id) {
+            Ok(i) => i,
+            Err(i) => {
+                pending.insert(i, BodyMoveRecord3d::initial(b));
+                i
+            }
+        };
+        let m = &mut pending[i];
+        m.went_to_sleep |= sleep;
+        m.woke_up |= wake;
+        m.teleported |= teleport;
+    }
+    pub(super) fn stage_moves(&mut self) {
+        self.staging.clone_from(&self.s.pending_moves);
+        for b in &self.s.sets.awake_set.sims {
+            if self
+                .s
+                .pending_moves
+                .binary_search_by_key(&b.id, |m| m.body_id)
+                .is_err()
+            {
+                self.staging.push(BodyMoveRecord3d::initial(b));
+            }
+        }
+    }
+    pub(super) fn finish_moves(&mut self) {
+        let s = &self.s;
+        self.staging.retain_mut(|m| {
+            let Ok(slot) = s.slot(m.body_id) else {
+                return false;
+            };
+            if matches!(slot.set_index, SET_STATIC | SET_DISABLED) {
+                return false;
+            }
+            let b = s.sim(slot);
+            m.pose = BodyPose3d::new(b.position, b.rotation);
+            m.went_to_sleep |= slot.set_index >= FIRST_SLEEPING_SET;
+            if !m.teleported && !m.woke_up && !m.went_to_sleep && m.pose == m.prev_pose {
+                return false;
+            }
+            m.user_data = s
+                .users
+                .get(m.body_id.index as usize)
+                .copied()
+                .unwrap_or_default();
+            let v = s.state(slot);
+            m.linear_velocity = v.lin_vel;
+            m.angular_velocity = v.ang_vel;
+            true
+        });
+        self.s.pending_moves.clear();
+        ::core::mem::swap(&mut self.moves, &mut self.staging);
+    }
+    /// Set both velocities atomically, respecting world-axis locks.
+    pub fn set_body_velocity(&mut self, id: BodyId, linear: Vec3, angular: Vec3) -> Res {
+        finite(linear.is_finite() && angular.is_finite())?;
+        let s = self.movable(id)?;
+        let v = &mut self.s.sets.awake_set.states[s.local_index as usize];
+        v.lin_vel = mask(linear, s.locked_axes().0);
+        v.ang_vel = mask(angular, s.locked_axes().0 >> 3);
+        Ok(())
+    }
+    fn dynamic_slot(&self, id: BodyId) -> Res<BodySlot> {
+        let s = self.s.editable(id)?;
+        check(s.body_type() == BodyType::Dynamic && s.set_index != SET_DISABLED)?;
+        Ok(s)
+    }
+    /// Set nonnegative Pade damping rates in inverse seconds.
+    pub fn set_body_damping(&mut self, id: BodyId, linear: f32, angular: f32) -> Res {
+        finite(linear.is_finite() && angular.is_finite())?;
+        check(linear >= 0. && angular >= 0.)?;
+        self.dynamic_slot(id)?;
+        let s = self.movable(id)?;
+        let b = self.s.sim_mut(s);
+        b.linear_damping = linear;
+        b.angular_damping = angular;
+        Ok(())
+    }
+    /// Set the body's gravity multiplier and wake its sleeping component.
+    pub fn set_body_gravity_scale(&mut self, id: BodyId, scale: f32) -> Res {
+        finite(scale.is_finite())?;
+        self.dynamic_slot(id)?;
+        let s = self.movable(id)?;
+        self.s.sim_mut(s).gravity_scale = scale;
+        Ok(())
+    }
+    fn change_flag(&mut self, id: BodyId, flag: u32, enabled: bool) -> Res {
+        self.dynamic_slot(id)?;
+        self.preflight_body(id)?;
+        let s = self.movable(id)?;
+        self.slot_mut(id.index)?.set_flags(if enabled {
+            s.flags() | flag
+        } else {
+            s.flags() & !flag
+        });
+        Ok(())
+    }
+    /// Toggle automatic sleep and wake the connected island.
+    pub fn set_body_can_sleep(&mut self, id: BodyId, enabled: bool) -> Res {
+        self.change_flag(id, body_flags::ENABLE_SLEEP, enabled)
+    }
+    /// Toggle bullet CCD and update the swept body directory.
+    pub fn set_body_bullet(&mut self, id: BodyId, enabled: bool) -> Res {
+        self.change_flag(id, body_flags::IS_BULLET, enabled)?;
+        match self.s.continuous.binary_search(&id) {
+            Ok(i) if !enabled => {
+                self.s.continuous.remove(i);
+            }
+            Err(i) if enabled => self.s.continuous.insert(i, id),
+            _ => {}
+        }
+        Ok(())
+    }
+    /// Override mass, body-local center and positive definite central inertia until a fixture rebuild.
+    pub fn set_body_mass_properties(
+        &mut self,
+        id: BodyId,
+        mass: f32,
+        center: Vec3,
+        inertia: SymMat3,
+    ) -> Res {
+        let s = self.dynamic_slot(id)?;
+        let b = self.s.sim(s);
+        finite(
+            mass.is_finite()
+                && center.is_finite()
+                && finite_tensor(inertia)
+                && valid_pos(b.position.add_f32(b.rotation.rotate(center))),
+        )?;
+        let inv = inertia.inverse_or_zero();
+        check(
+            mass > 0.
+                && (1. / mass).is_finite()
+                && inertia.xx > 0.
+                && inertia.xx * inertia.yy > inertia.xy * inertia.xy
+                && inv.zz > 0.
+                && finite_tensor(inv),
+        )?;
+        let v = self.s.state(s);
+        let linear = v.lin_vel + v.ang_vel.cross(b.rotation.rotate(center - b.center));
+        finite(linear.is_finite())?;
+        self.invalidate(id, None)?;
+        let s = self.s.slot(id)?;
+        self.commit_mass(s, (center, 1. / mass, inertia));
+        self.set_body_linear_velocity(id, linear)?;
+        self.proxies(s, true)
+    }
+    /// Park an entire connected dynamic component immediately, or wake its sleeping set.
+    pub fn set_body_sleeping(&mut self, id: BodyId, sleeping: bool) -> Res {
+        let slot = self.dynamic_slot(id)?;
+        if !sleeping {
+            return self.wake_body(id);
+        }
+        if slot.set_index >= FIRST_SLEEPING_SET {
+            return Ok(());
+        }
+        let s = &self.s;
+        let edges = || {
+            s.contacts
+                .pairs
+                .iter()
+                .map(|p| (p.bodies[0].index, p.bodies[1].index))
+                .chain(
+                    s.links
+                        .iter()
+                        .map(|j| (j.desc.body_a.index, j.desc.body_b.index)),
+                )
+                .chain(s.custom.edges(s))
+        };
+        while self.islands.next_split().is_some() {
+            self.islands.split_one_island(edges());
+        }
+        for (a, b) in edges() {
+            self.islands.link_bodies(a, b);
+        }
+        let root = self.islands.island_of(id.index).ok_or(BAD)?;
+        let mut members = Vec::new();
+        self.islands.visit_bodies(root, |i| members.push(i));
+        for &i in &members {
+            let s = *self.s.slots.get(i as usize).ok_or(BAD)?;
+            check(s.body_type() == BodyType::Dynamic && s.flags() & body_flags::ENABLE_SLEEP != 0)?;
+            self.preflight_body(self.s.sim(s).id)?;
+        }
+        if self.limits.is_some() {
+            for k in 0..members.len() {
+                let i = self.s.sets.awake_set.sims[self.s.sets.awake_set.sims.len() - 1 - k]
+                    .id
+                    .index;
+                self.slot_mut(i)?;
+            }
+        }
+        for i in members {
+            let s = *self.s.slots.get(i as usize).ok_or(BAD)?;
+            let threshold = self.s.config.sleep_time_threshold;
+            let b = self.s.sim_mut(s);
+            b.force = Vec3::ZERO;
+            b.torque = Vec3::ZERO;
+            b.sleep = threshold;
+            let b = *self.s.sim(s);
+            self.note_move(&b, true, false, false);
+        }
+        self.broad.sleep.clear();
+        self.broad.sleep.push(root);
+        self.freeze_ready()
+    }
+}
+
+pub(super) fn subtract(p: DVec3, d: DVec3) -> DVec3 {
+    DVec3::new(p.x - d.x, p.y - d.y, p.z - d.z)
+}
+impl<P: WorldPos3> World3dCore<P> {
+    /// Subtract a world displacement from all poses, pending targets and spatial frames.
+    /// The subtraction uses world precision. Extension callbacks receive the local f32 delta.
+    /// Queries are immediately available on success. Velocities and sleep membership are preserved.
+    pub fn shift_origin(&mut self, delta: P) -> Res {
+        finite(valid_pos(delta))?;
+        let d = delta.to_dvec3();
+        let shift = |p: P| P::from_dvec3(subtract(p.to_dvec3(), d));
+        for i in 0..self.s.ids.body.high_water_mark() {
+            let s = *self.s.slots.get(i).ok_or(BAD)?;
+            if !s.is_alive() {
+                continue;
+            }
+            let b = self.s.sim(s);
+            let p = shift(b.position);
+            finite(valid_pos(p))?;
+            self.validate_pose(b, p, b.rotation)?;
+            if let Some((p, q)) = b.target {
+                self.validate_pose(b, shift(p), q)?;
+            }
+        }
+        for m in &self.moves {
+            finite(valid_pos(shift(m.prev_pose.p)) && valid_pos(shift(m.pose.p)))?;
+        }
+        self.transaction(|world| {
+            let s = &mut world.s;
+            let cold = Arc::make_mut(&mut s.cold);
+            let rebase = |b: &mut BodySim3d<P>| {
+                b.position = shift(b.position);
+                if let Some((p, _)) = &mut b.target {
+                    *p = shift(*p);
+                }
+            };
+            s.sets
+                .awake_set
+                .sims
+                .iter_mut()
+                .chain(&mut cold.static_set.sims)
+                .chain(&mut cold.disabled_set.sims)
+                .for_each(rebase);
+            for slab in Arc::make_mut(&mut s.sets.sleeping_sets)
+                .iter_mut()
+                .flatten()
+            {
+                Arc::make_mut(slab).bodies.iter_mut().for_each(rebase);
+            }
+            for m in &mut s.pending_moves {
+                m.prev_pose.p = shift(m.prev_pose.p);
+                m.pose.p = shift(m.pose.p);
+                finite(valid_pos(m.prev_pose.p))?;
+            }
+            #[cfg(feature = "articulation")]
+            s.trees.rebase(d)?;
+            for op in &mut s.queue {
+                op.rebase(d)?;
+            }
+            if !s.chunks.entries.is_empty() {
+                let chunks = Arc::make_mut(&mut s.chunks);
+                for c in &mut chunks.entries {
+                    c.blas.origin = subtract(c.blas.origin, d);
+                    let bounds = c.blas.world_bounds_f32();
+                    finite(bounds.min.is_finite() && bounds.max.is_finite())?;
+                }
+                chunks.rebuild();
+                world.broad.chunks_changed = true;
+                world.dirty = true;
+            }
+            world.refresh_all()?;
+            world.publish()
+        })?;
+        for m in &mut self.moves {
+            m.prev_pose.p = shift(m.prev_pose.p);
+            m.pose.p = shift(m.pose.p);
+        }
+        self.epoch = self.epoch.wrapping_add(1);
+        for e in &mut self.extensions {
+            e.on_shift_origin_3d(d.sub_to_f32(DVec3::ZERO));
+        }
+        Ok(())
+    }
+}
+
+impl<P: WorldPos3> World3dCore<P> {
+    /// Borrow a live descriptor, including constraints in frozen islands.
+    pub fn joint_desc(&self, id: JointId) -> Option<&JointDesc3d> {
+        self.s
+            .links
+            .iter()
+            .chain(
+                self.s
+                    .sets
+                    .sleeping_sets
+                    .iter()
+                    .flatten()
+                    .flat_map(|slab| &slab.joints),
+            )
+            .find(|j| j.id == id)
+            .map(|j| &j.desc)
+    }
+    fn edit_joint(&mut self, id: JointId, mut d: JointDesc3d, row: Option<usize>) -> Res {
+        let prev = *self.joint_desc(id).ok_or(BAD)?;
+        check(
+            prev.body_a == d.body_a
+                && prev.body_b == d.body_b
+                && ::core::mem::discriminant(&prev.kind) == ::core::mem::discriminant(&d.kind),
+        )?;
+        let unchanged_frame = prev.frame == d.frame;
+        d.validate()?;
+        if unchanged_frame {
+            d.frame = prev.frame;
+        }
+        self.preflight_wake(d.body_a)?;
+        self.preflight_wake(d.body_b)?;
+        self.wake_body(d.body_a)?;
+        self.wake_body(d.body_b)?;
+        let i = self.joint_index(id)?;
+        let j = &mut self.s.links[i];
+        j.desc = d;
+        if let Some(k) = row {
+            j.cache.rows[k] = 0.;
+        } else {
+            j.cache = Cache::default();
+        }
+        self.solver.invalidate_plan();
+        Ok(())
+    }
+    /// Update target frames, motor vectors, per-axis drives, frequency and damping in place.
+    /// Start from a copy of the current descriptor. Endpoints and joint kind must be preserved.
+    pub fn set_joint_parameters(&mut self, id: JointId, d: JointDesc3d) -> Res {
+        self.edit_joint(id, d, None)
+    }
+    /// Set or disable a hinge or slider speed drive and its maximum torque or force.
+    pub fn set_joint_drive(&mut self, id: JointId, drive: Option<JointDrive3d>) -> Res {
+        let mut d = *self.joint_desc(id).ok_or(BAD)?;
+        match &mut d.kind {
+            JointKind3d::Revolute(_, m) | JointKind3d::Prismatic(_, m) => *m = drive,
+            _ => return Err(PhysicsError::InvalidParameter),
+        }
+        self.edit_joint(id, d, Some(6))
+    }
+    /// Update soft constraint frequency in Hz and damping ratio.
+    pub fn set_joint_softness(&mut self, id: JointId, hertz: f32, damping_ratio: f32) -> Res {
+        let mut d = *self.joint_desc(id).ok_or(BAD)?;
+        d.hertz = hertz;
+        d.zeta = damping_ratio;
+        self.edit_joint(id, d, None)
+    }
+    /// Set a distance interval (equal bounds give a target) or optional hinge/slider limits.
+    pub fn set_joint_limits(&mut self, id: JointId, limits: Option<(f32, f32)>) -> Res {
+        let mut d = *self.joint_desc(id).ok_or(BAD)?;
+        let k = match &mut d.kind {
+            JointKind3d::Revolute(l, _) => {
+                *l = limits;
+                3
+            }
+            JointKind3d::Prismatic(l, _) => {
+                *l = limits;
+                0
+            }
+            JointKind3d::Distance(a, b) => {
+                (*a, *b) = limits.ok_or(PhysicsError::InvalidParameter)?;
+                0
+            }
+            _ => return Err(PhysicsError::InvalidParameter),
+        };
+        self.edit_joint(id, d, Some(k))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ::core::sync::atomic::{AtomicU32, Ordering};
+    struct Observer(Arc<AtomicU32>);
+    impl WorldExtension for Observer {
+        fn extension_id(&self) -> u32 {
+            11
+        }
+        fn on_shift_origin_3d(&mut self, d: Vec3) {
+            self.0.store(d.x.to_bits(), Ordering::Relaxed);
+        }
+        fn capture_tier1(&self, out: &mut Vec<u8>) {
+            out.extend_from_slice(&self.0.load(Ordering::Relaxed).to_le_bytes());
+        }
+        fn restore_tier1(&mut self, bytes: &[u8]) -> Res {
+            let bytes = bytes.try_into().map_err(|_| BAD)?;
+            self.0.store(u32::from_le_bytes(bytes), Ordering::Relaxed);
+            Ok(())
+        }
+        fn encode_deterministic(&self, h: &mut CanonicalHasher) {
+            h.push_u32(self.0.load(Ordering::Relaxed));
+        }
+    }
+    fn rebase<P: WorldPos3>(o: P) {
+        let mut w = World3dCore::<P>::new();
+        let signal = Arc::new(AtomicU32::new(0));
+        w.register_extension(Box::new(Observer(signal.clone())))
+            .unwrap();
+        let k = w.create_body(BodyDesc3d::kinematic_at(o)).unwrap();
+        w.set_kinematic_target(k, o.add_f32(Vec3::X), Quat::IDENTITY)
+            .unwrap();
+        let disabled = w.create_body(BodyDesc3d::dynamic_at(o)).unwrap();
+        w.set_body_enabled(disabled, false).unwrap();
+        let mut snap = Snapshot::default();
+        w.capture_snapshot(&mut snap);
+        let before = w.state_digest(DigestMode::ExactInternal).unwrap();
+        assert!(
+            w.shift_origin(P::from_dvec3(DVec3::new(f64::INFINITY, 0., 0.)))
+                .is_err()
+        );
+        assert_eq!(signal.load(Ordering::Relaxed), 0);
+        w.shift_origin(o).unwrap();
+        assert_eq!(w.body_transform(disabled).unwrap().p, P::default());
+        assert_eq!(
+            signal.load(Ordering::Relaxed),
+            (o.to_dvec3().x as f32).to_bits()
+        );
+        w.step(1. / 60.).unwrap();
+        assert_eq!(
+            w.body_transform(k).unwrap().p,
+            P::default().add_f32(Vec3::X)
+        );
+        w.restore_snapshot(&snap).unwrap();
+        assert_eq!(signal.load(Ordering::Relaxed), 0);
+        assert_eq!(w.state_digest(DigestMode::ExactInternal).unwrap(), before);
+    }
+    #[test]
+    fn shift_origin_f32() {
+        rebase(Vec3::X * 512.);
+    }
+    #[cfg(feature = "f64-world")]
+    #[test]
+    fn shift_origin_f64() {
+        rebase(DVec3::new(1e10 + 0.25, 0., 0.));
+    }
+    #[test]
+    fn automatic_sleep_publishes_once() {
+        let mut w = World3d::new();
+        w.set_gravity(Vec3::ZERO).unwrap();
+        let mut config = *w.config();
+        config.sleep_time_threshold = 0.01;
+        w.set_config(config).unwrap();
+        let id = w.create_body(BodyDesc3d::dynamic_at(Vec3::ZERO)).unwrap();
+        w.step(0.02).unwrap();
+        assert_eq!(w.moved_bodies().len(), 1);
+        let m = w.moved_bodies()[0];
+        assert!(m.went_to_sleep && !m.woke_up);
+        assert_eq!(m.body_id, id);
+        w.step(0.02).unwrap();
+        assert!(w.moved_bodies().is_empty());
+    }
+    #[test]
+    fn chunk_origins_and_queued_terrain_follow_the_frame() {
+        let mut w = World3d::new();
+        let o = DVec3::new(100., 0., 0.);
+        let chunk = StaticChunkBvh4_3d::prepare(
+            o,
+            alloc::vec![Bvh4Leaf3d {
+                bounds: Aabb3::new(-Vec3::splat(0.5), Vec3::splat(0.5)),
+                leaf_id: 7,
+                tie_key: 7,
+                filter: CollisionFilter::ALL
+            }],
+        );
+        w.mount_static_chunk(chunk).unwrap();
+        let field =
+            HeightField3d::try_new(3, 3, Vec3::splat(2.), alloc::vec![0.;9], None, None).unwrap();
+        w.queue_static_chunk_mount(
+            0,
+            42,
+            1,
+            prepare_static_chunk_heightfield(field, o.offset(Vec3::X * 10.)).unwrap(),
+        )
+        .unwrap();
+        let mut snap = World3dSnapshot::default();
+        w.capture_snapshot(&mut snap);
+        let hash = w.state_digest(DigestMode::ExactInternal).unwrap();
+        w.shift_origin(Vec3::X * 100.).unwrap();
+        let ray = |x| Ray3d {
+            origin: Vec3::new(x, 2., 0.25),
+            dir: -Vec3::Y,
+            max_t: 4.,
+        };
+        let hit = w.cast_ray(ray(0.), QueryFilter3d::ALL).unwrap().unwrap();
+        assert_eq!(hit.subshape_id, 7);
+        assert!(
+            w.cast_ray(
+                ray(0.),
+                QueryFilter3d {
+                    exclude_shape: Some(hit.shape_id),
+                    ..QueryFilter3d::ALL
+                }
+            )
+            .unwrap()
+            .is_none()
+        );
+        w.commit_static_chunks().unwrap();
+        assert!(
+            w.cast_ray(ray(10.25), QueryFilter3d::ALL)
+                .unwrap()
+                .is_some()
+        );
+        w.restore_snapshot(&snap).unwrap();
+        assert_eq!(w.state_digest(DigestMode::ExactInternal).unwrap(), hash);
+        assert!(w.cast_ray(ray(100.), QueryFilter3d::ALL).unwrap().is_some());
+    }
+}

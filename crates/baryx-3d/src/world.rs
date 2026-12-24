@@ -22,6 +22,10 @@ mod custom;
 pub use custom::*;
 mod hooks;
 pub use hooks::*;
+mod inspect;
+pub use inspect::*;
+mod host;
+pub use host::*;
 mod prediction;
 mod query;
 mod rollback;
@@ -98,6 +102,8 @@ struct State<P> {
     tick: u64,
     gravity: Vec3,
     config: SolverConfig,
+    ignored: baryx_core::IgnoredPairs,
+    pending_moves: Vec<BodyMoveRecord3d<P>>,
     ids: Arc<Ids>,
     slots: PagedCowVec<BodySlot, 256>,
     shapes: PagedCowVec<ShapeSlot3d, 256>,
@@ -216,6 +222,8 @@ struct CowPoolUndo {
 /// Shared implementation for the two supported position types.
 pub struct World3dCore<P: WorldPos3> {
     s: State<P>,
+    moves: Vec<BodyMoveRecord3d<P>>,
+    staging: Vec<BodyMoveRecord3d<P>>,
     pools: Pools<P>,
     journal: Option<Box<CoreCheckpoint3d<P>>>,
     proxies_by_shape: Vec<Option<DynamicProxyId>>,
@@ -246,6 +254,8 @@ impl<P: WorldPos3> ::core::fmt::Debug for World3dCore<P> {
 impl<P: WorldPos3> Default for World3dCore<P> {
     fn default() -> Self {
         Self {
+            moves: Vec::new(),
+            staging: Vec::new(),
             s: State {
                 gravity: Vec3::Y * (-9.81),
                 ..Default::default()
@@ -516,6 +526,7 @@ impl<P: WorldPos3> World3dCore<P> {
     /// Allocate a generational body handle.
     pub fn create_body(&mut self, d: BodyDesc3d<P>) -> Res<BodyId> {
         let rotation = validate_body(&d)?;
+        check(!d.start_asleep || (d.enable_sleep && d.body_type == BodyType::Dynamic))?;
         if self.limits.is_some_and(|v| self.body_count() >= v.0) {
             return Err(PhysicsError::CapacityExceeded);
         }
@@ -566,6 +577,9 @@ impl<P: WorldPos3> World3dCore<P> {
                 ..Default::default()
             },
         )?;
+        if d.start_asleep {
+            self.freeze_single(id)?;
+        }
         Ok(id)
     }
     fn proxy(&mut self, id: ShapeId, insert: bool) -> Res {
@@ -781,8 +795,11 @@ impl<P: WorldPos3> World3dCore<P> {
         if standalone && s.set_index == SET_STATIC {
             self.commit_wakes()?;
         }
-        self.wake_body(owner)?;
-        if standalone && s.set_index != SET_STATIC {
+        let parked = s.set_index >= FIRST_SLEEPING_SET && self.s.sim(s).sleep == 0.;
+        if !parked {
+            self.wake_body(owner)?;
+        }
+        if standalone && !parked && s.set_index != SET_STATIC {
             self.wake_dependents(owner)?;
         }
         let s = self.s.slot(owner)?;
@@ -803,10 +820,19 @@ impl<P: WorldPos3> World3dCore<P> {
             next,
             proxy_owner: ProxyOwner::Disabled,
         };
-        self.s.sim_mut(s).head = Some(id);
+        if parked {
+            let slab = self.s.sets.sleeping_set_mut(s.set_index).ok_or(BAD)?;
+            let body = &mut slab.bodies[s.local_index as usize];
+            body.head = Some(id);
+            (body.center, body.inv_mass, body.inertia) = mass;
+        } else {
+            self.s.sim_mut(s).head = Some(id);
+        }
         self.slot_mut(owner.index)?.shape_count += 1;
         if standalone {
-            self.commit_mass(s, mass);
+            if !parked {
+                self.commit_mass(s, mass);
+            }
             self.proxy(id, true)?;
         }
         Ok(id)
@@ -972,6 +998,8 @@ impl<P: WorldPos3> World3dCore<P> {
                     .free(j.id.index, j.id.generation);
             }
         }
+        self.s.pending_moves.retain(|m| m.body_id != id);
+        self.s.ignored.retire(id);
         self.s.custom.remove_body(id, &mut self.islands);
         self.s.passage.remove_body(id);
         self.take(self.s.slot(id)?)?;
@@ -1075,6 +1103,9 @@ impl<P: WorldPos3> World3dCore<P> {
         b.position = p;
         b.rotation = q;
         b.target = None;
+        if s.set_index == SET_AWAKE {
+            self.note_move(&sim, false, false, true);
+        }
         if s.set_index == SET_STATIC {
             self.commit_wakes()?;
         }
@@ -1381,7 +1412,11 @@ impl<P: WorldPos3> World3dCore<P> {
                             }),
                         },
                     ),
-                    _ => self.finalize(dt, filter, scheduler, hooks).and_then(|_| {
+                    _ => {
+                        self.stage_moves();
+                        self.finalize(dt, filter, scheduler, hooks)
+                    }
+                    .and_then(|_| {
                         self.profile.mark(7);
                         self.publish()?;
                         self.profile.mark(8);
@@ -1411,6 +1446,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 self.final_stage_digest()?,
             );
         }
+        self.finish_moves();
         self.profile.mark(9);
         Ok(())
     }

@@ -31,6 +31,7 @@ impl<P: WorldPos3> Snapshot<P> {
         let (a, b) = (&self.s, &other.s);
         self.valid
             && other.valid
+            && a.ignored.shares_root(&b.ignored)
             && Arc::ptr_eq(&a.ids, &b.ids)
             && Arc::ptr_eq(&a.cold, &b.cold)
             && Arc::ptr_eq(&a.chunks, &b.chunks)
@@ -50,6 +51,7 @@ impl<P: WorldPos3> State<P> {
         #[cfg(feature = "articulation")]
         let extra = extra + self.trees.bytes();
         size_of::<Self>()
+            + self.pending_moves.len() * size_of::<BodyMoveRecord3d<P>>()
             + self.continuous.len() * size_of::<BodyId>()
             + self.queue.len() * size_of::<query::streaming::Operation>()
             + extra
@@ -61,6 +63,8 @@ impl<P: WorldPos3> State<P> {
             + self.pending.sensors.len() * size_of::<SensorEvent>()
     }
     fn copy_to(&self, d: &mut Self, pools: &mut Pools<P>) {
+        d.pending_moves.clone_from(&self.pending_moves);
+        d.ignored.clone_from(&self.ignored);
         d.tick = self.tick;
         d.continuous.clone_from(&self.continuous);
         d.queue.clone_from(&self.queue);
@@ -152,6 +156,9 @@ impl<P: WorldPos3> World3dCore<P> {
                 && [bodies, shapes, pairs].into_iter().all(|v| v <= 16_777_216)
                 && pages <= 8192,
         )?;
+        reserve(&mut self.moves, bodies)?;
+        reserve(&mut self.staging, bodies)?;
+        reserve(&mut self.s.pending_moves, bodies)?;
         let a = &mut self.s.sets.awake_set;
         reserve(&mut a.sims, bodies)?;
         reserve(&mut a.states, bodies)?;
@@ -236,7 +243,9 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         let next = self.prepare_restore_pools(snap)?;
         self.restore_extensions(snap)?;
-        self.restore_core(snap, next)
+        self.restore_core(snap, next)?;
+        self.moves.clear();
+        Ok(())
     }
     fn prepare_restore_pools(&mut self, snap: &Snapshot<P>) -> Res<Option<CowPools>> {
         let mut next = None;
@@ -400,17 +409,16 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         self.publish()
     }
-    // Diagnostics remain proportional to the active set even on a cold map.
+    // Include persistent host edits even when a changed body remains parked.
     pub(super) fn final_stage_digest(&self) -> Res<[u8; 32]> {
         let mut h = CanonicalHasher::new("baryx.post-sleep.v1");
-        for b in &self.s.sets.awake_set.sims {
-            h.push_u64(b.id.raw());
-            b.position.encode_canonical(&mut h)?;
-            h.push_quat(b.rotation)?;
-            h.push_f32(b.sleep)?;
+        for byte in self
+            .state_digest(DigestMode::ExactInternal)?
+            .as_chunks::<4>()
+            .0
+        {
+            h.push_u32(u32::from_le_bytes(*byte));
         }
-        #[cfg(feature = "articulation")]
-        self.s.trees.hash(&mut h, true)?;
         for e in &self.events.contacts {
             h.push_u64(e.shape_a.raw());
             h.push_u64(e.shape_b.raw());
@@ -443,6 +451,20 @@ impl<P: WorldPos3> World3dCore<P> {
         let exact = mode == DigestMode::ExactInternal;
         let mut h = CanonicalHasher::new("baryx.world3d.v1");
         let s = &self.s;
+        s.ignored.encode_canonical(&mut h);
+        if exact && !s.pending_moves.is_empty() {
+            h.push_u64(s.pending_moves.len() as u64);
+            for m in &s.pending_moves {
+                h.push_u64(m.body_id.raw());
+                m.prev_pose.p.encode_canonical(&mut h)?;
+                h.push_quat(m.prev_pose.q)?;
+                h.push_u32(
+                    m.went_to_sleep as u32
+                        | ((m.woke_up as u32) << 1)
+                        | ((m.teleported as u32) << 2),
+                );
+            }
+        }
         h.push_u64(s.tick);
         h.push_u32(exact as u32);
         if exact {
@@ -825,6 +847,7 @@ pub struct CoreCheckpoint3d<P: WorldPos3> {
     events: StepEvents,
     log: DeterminismLog,
     candidates: Vec<PairKey>,
+    moves: Vec<BodyMoveRecord3d<P>>,
 }
 impl<P: WorldPos3> World3dCore<P> {
     pub(super) fn transaction(&mut self, run: impl FnOnce(&mut Self) -> Res) -> Res {
@@ -872,6 +895,7 @@ impl<P: WorldPos3> World3dCore<P> {
             j.events.contacts.clone_from(&self.events.contacts);
             j.events.sensors.clone_from(&self.events.sensors);
             j.events.quarantined.clone_from(&self.events.quarantined);
+            j.moves.clone_from(&self.moves);
             j.candidates.clone_from(&self.broad.candidates);
             j.log.clear();
             for entry in self.log.entries() {
@@ -892,6 +916,7 @@ impl<P: WorldPos3> World3dCore<P> {
                     self.dirty = dirty;
                     restored = true;
                     if preserve_reads {
+                        self.moves.clone_from(&j.moves);
                         self.broad.candidates.clone_from(&j.candidates);
                     }
                 }
@@ -912,6 +937,7 @@ impl<P: WorldPos3> World3dCore<P> {
         d.queue.clear();
         #[cfg(feature = "articulation")]
         d.trees.release_checkpoint_roots(&j.empty_topology);
+        d.ignored.clone_from(&empty.ignored);
         d.chunks.clone_from(&empty.chunks);
         d.ids.clone_from(&empty.ids);
         d.cold.clone_from(&empty.cold);

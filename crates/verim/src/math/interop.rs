@@ -222,6 +222,28 @@ impl From<(glam::DVec3, glam::Quat)> for WorldTransform3F64 {
     }
 }
 
+impl From<Transform2> for (glam::Vec2, glam::Vec2) {
+    fn from(t: Transform2) -> Self {
+        (t.p.into(), glam::Vec2::new(t.q.cos, t.q.sin))
+    }
+}
+impl From<(glam::Vec2, glam::Vec2)> for Transform2 {
+    fn from((p, q): (glam::Vec2, glam::Vec2)) -> Self {
+        Self {
+            p: p.into(),
+            q: Rot2 { cos: q.x, sin: q.y },
+        }
+    }
+}
+impl From<Transform2> for glam::Affine2 {
+    fn from(t: Transform2) -> Self {
+        Self::from_cols(
+            glam::Vec2::new(t.q.cos, t.q.sin),
+            glam::Vec2::new(-t.q.sin, t.q.cos),
+            t.p.into(),
+        )
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -237,5 +259,25 @@ mod tests {
         let bq: Quat = gq.into();
         let back_q: glam::Quat = bq.into();
         assert_eq!(gq, back_q);
+        let pose = Transform2 {
+            p: Vec2::X,
+            q: Rot2 { cos: 0., sin: 1. },
+        };
+        let pair: (glam::Vec2, glam::Vec2) = pose.into();
+        assert_eq!(Transform2::from(pair), pose);
+        assert_eq!(
+            glam::Affine2::from(pose).transform_point2(glam::Vec2::X),
+            glam::Vec2::ONE
+        );
+        let t = Transform3 {
+            p: Vec3::X,
+            q: Quat::IDENTITY,
+        };
+        let pair: (glam::Vec3, glam::Quat) = t.into();
+        assert_eq!(Transform3::from(pair), t);
+        assert_eq!(
+            glam::Affine3A::from(t).transform_point3(glam::Vec3::ZERO),
+            glam::Vec3::X
+        );
     }
 }

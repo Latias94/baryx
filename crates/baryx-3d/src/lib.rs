@@ -59,7 +59,9 @@ pub use geom::{
     ScaledHeightField3d, ScaledShape3d, ShapeCastHit3d, ShapeCastStatus, solve_planes_3d,
 };
 #[cfg(feature = "articulation")]
-pub use world::{ArticulationId, ArticulationLinkId};
+pub use world::{
+    ArticulationId, ArticulationLinkId, QueryTarget3d, UnifiedRayHit3d, UnifiedShapeCastHit3d,
+};
 mod body;
 mod joint;
 mod mass;
@@ -68,13 +70,13 @@ pub use baryx_foundation::math::{Aabb3, DVec3, Quat, Transform3, Vec3};
 pub use body::{BodyDesc3d, ShapeDesc3d, WorldPos3};
 pub use joint::{JointAxis3d, JointDesc3d, JointDrive3d, JointFrame3d, JointKind3d};
 pub use world::{
-    BodyPose3d, BodyRef3d, BodyWrite3d, CommandBuffer3d, ConstraintRow, ConstraintStageContext,
-    ContactCollector3d, ContactImpulse3d, CoreCheckpoint3d, OneWaySurface3d, PhysicsHooks3d,
-    QueryEpoch3d, QueryFilter3d, QueryView3d, ShapeCastScratch3d, Snapshot, SolverContact3d,
-    StaticChunkBlob3d, StaticChunkId, StaticMeshSource3d, StepProfile3d, UserConstraint,
-    UserConstraint3d, UserConstraintId, World3d, World3dCore, World3dCoreCheckpoint,
-    World3dSnapshot, WorldPointProjection3d, WorldRayHit3d, WorldShapeCastHit3d,
-    prepare_static_chunk_heightfield, prepare_static_chunk_mesh,
+    BodyMoveRecord3d, BodyPose3d, BodyRef3d, BodyWrite3d, CommandBuffer3d, ConstraintRow,
+    ConstraintStageContext, ContactCollector3d, ContactImpulse3d, CoreCheckpoint3d, DebugDraw3d,
+    OneWaySurface3d, PhysicsHooks3d, QueryEpoch3d, QueryFilter3d, QueryView3d, ShapeCastScratch3d,
+    Snapshot, SolverContact3d, StaticChunkBlob3d, StaticChunkId, StaticMeshSource3d, StepProfile3d,
+    UserConstraint, UserConstraint3d, UserConstraintId, World3d, World3dCore,
+    World3dCoreCheckpoint, World3dSnapshot, WorldPointProjection3d, WorldRayHit3d,
+    WorldShapeCastHit3d, prepare_static_chunk_heightfield, prepare_static_chunk_mesh,
 };
 #[cfg(feature = "f64-world")]
 pub use world::{World3dF64, World3dF64CoreCheckpoint, World3dF64Snapshot};
@@ -95,3 +97,9 @@ pub use world::{World3dF64, World3dF64CoreCheckpoint, World3dF64Snapshot};
 /// use baryx_3d::Rigid;
 /// ```
 mod private_records {}
+
+pub use baryx_core::{DebugDrawFlags, SensorMode};
+/// Common world, descriptor and query types for host applications.
+pub mod prelude {
+    pub use crate::*;
+}

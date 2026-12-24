@@ -27,6 +27,8 @@ pub struct BodyDesc2d {
     pub gravity_scale: f32,
     /// Allow island sleeping when resting (`true` default).
     pub enable_sleep: bool,
+    /// Create a sleeping dynamic body with zero velocity. Requires sleep permission.
+    pub start_asleep: bool,
     /// Lock body rotation (`inv_inertia = 0.0`).
     pub fixed_rotation: bool,
     /// Enable bullet CCD flags.
@@ -47,6 +49,7 @@ impl Default for BodyDesc2d {
             angular_damping: 0.0,
             gravity_scale: 1.0,
             enable_sleep: true,
+            start_asleep: false,
             fixed_rotation: false,
             is_bullet: false,
             user_data: 0,
@@ -205,6 +208,7 @@ pub(crate) struct BodyData2d {
     pub sleep_time: f32,
     /// Whether this body is currently awake.
     pub awake: bool,
+    pub disabled: bool,
     /// Current canonical island root index (`u32::MAX` if static/kinematic).
     pub island_root: u32,
     pub sleep_next: u32,
@@ -238,6 +242,7 @@ impl Default for BodyData2d {
             gravity_scale: 1.0,
             sleep_time: 0.0,
             awake: false,
+            disabled: false,
             island_root: u32::MAX,
             sleep_next: u32::MAX,
             teleported: false,

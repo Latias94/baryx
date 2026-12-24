@@ -29,6 +29,8 @@ pub struct BodyDesc3d<P = Vec3> {
     pub gravity_scale: f32,
     /// Allow island sleeping when resting (`true` default).
     pub enable_sleep: bool,
+    /// Create a sleeping dynamic body with zero velocity. Requires sleep permission.
+    pub start_asleep: bool,
     /// Lock body rotation (`inv_inertia = 0.0`).
     pub fixed_rotation: bool,
     /// Enable bullet CCD flags.
@@ -52,6 +54,7 @@ impl<P: Default> Default for BodyDesc3d<P> {
             angular_damping: 0.0,
             gravity_scale: 1.0,
             enable_sleep: true,
+            start_asleep: false,
             fixed_rotation: false,
             is_bullet: false,
             user_data: 0,

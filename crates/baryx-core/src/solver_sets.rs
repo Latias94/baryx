@@ -378,6 +378,16 @@ impl<S, T, L> SolverSets<S, T, L> {
         slots.push(Some(slab.into()));
         set
     }
+    /// Edit an occupied slab through copy-on-write without invalidating the vacancy heap.
+    pub fn sleeping_set_mut(&mut self, set: u32) -> Option<&mut L>
+    where
+        L: Clone,
+    {
+        let i = set.checked_sub(FIRST_SLEEPING_SET)? as usize;
+        self.sleeping_sets.get(i)?.as_ref()?;
+        let slots = Arc::make_mut(&mut self.directory.sleeping_sets);
+        Some(Arc::make_mut(slots[i].as_mut()?))
+    }
     /// Detaches one frozen island, leaving existing snapshots intact.
     pub fn take_sleeping_set(&mut self, set: u32) -> Option<Arc<L>> {
         let i = set.checked_sub(FIRST_SLEEPING_SET)? as usize;

@@ -343,3 +343,15 @@ impl<P: WorldPos3> World3dCore<P> {
 mod contact;
 mod coupling;
 mod queries;
+
+impl<P: WorldPos3> Trees<P> {
+    pub(super) fn rebase(&mut self, delta: DVec3) -> Res {
+        for entry in &mut self.entries {
+            entry.origin = P::from_dvec3(host::subtract(entry.origin.to_dvec3(), delta));
+            finite(valid_pos(entry.origin))?;
+        }
+        Ok(())
+    }
+}
+
+pub use queries::{QueryTarget3d, UnifiedRayHit3d, UnifiedShapeCastHit3d};

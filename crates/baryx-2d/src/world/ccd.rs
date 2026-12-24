@@ -78,6 +78,7 @@ impl World2d {
                     let o = &self.shapes[other as usize];
                     let j = o.body_id.index as usize;
                     if !o.is_sensor
+                        && !self.ignored.contains(s.body_id, o.body_id)
                         && !self.bodies[j].awake
                         && self
                             .body_slots

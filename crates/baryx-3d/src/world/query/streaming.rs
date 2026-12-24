@@ -255,3 +255,15 @@ impl<P: WorldPos3> World3dCore<P> {
         Ok(())
     }
 }
+
+impl Operation {
+    pub(in crate::world) fn rebase(&mut self, delta: DVec3) -> Res {
+        if let Some(blob) = &mut self.blob {
+            let blas = &mut Arc::make_mut(blob).blas;
+            blas.origin = host::subtract(blas.origin, delta);
+            let bounds = blas.world_bounds_f32();
+            finite(blas.origin.is_finite() && bounds.min.is_finite() && bounds.max.is_finite())?;
+        }
+        Ok(())
+    }
+}

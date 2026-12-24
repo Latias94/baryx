@@ -285,6 +285,7 @@ impl NarrowBlock {
                 && sa.body_type() != BodyType::Dynamic
                 && sc.body_type() != BodyType::Dynamic)
                 || !da.filter.matches(dc.filter)
+                || s.ignored.contains(a.owner, c.owner)
                 || suppressed.binary_search(&sorted(a.owner, c.owner)).is_ok()
                 || !filter.should_collide(a.id, a.owner, da.user_data, c.id, c.owner, dc.user_data)
             {
@@ -671,6 +672,7 @@ impl<P: WorldPos3> World3dCore<P> {
         let slab = self.s.sets.take_sleeping_set(slot.set_index).ok_or(BAD)?;
         self.index_slab(&slab, false);
         for &b in &slab.bodies {
+            self.note_move(&b, false, true, false);
             let mut s = self.s.slot(b.id)?;
             let mut cur = b.head;
             while let Some(id) = cur {
@@ -1023,6 +1025,7 @@ impl<P: WorldPos3> World3dCore<P> {
             b.wake.clear();
             b.next.clear();
             b.suppressed.clear();
+
             let s = &mut self.s;
             for j in &s.links {
                 if !j.desc.collide_connected {
@@ -1585,7 +1588,7 @@ impl<P: WorldPos3> World3dCore<P> {
     // Partition constraints once even if thousands of independent stacks
     // fall asleep together. Island graph node IDs are allocation-local, so
     // assign sleeping set IDs in order of the lowest member handle.
-    fn freeze_ready(&mut self) -> Res {
+    pub(super) fn freeze_ready(&mut self) -> Res {
         self.solver.invalidate_plan();
         let graph = &self.islands;
         let members = &mut self.broad.members;
@@ -1640,23 +1643,37 @@ impl<P: WorldPos3> World3dCore<P> {
         });
         jobs.sort_unstable_by_key(|s| ::core::cmp::Reverse(s.bodies[0].id));
         while let Some(slab) = self.pools.freezing.pop() {
-            self.index_slab(&slab, true);
-            members_for_slab(&slab, &mut self.broad.members);
-            for b in &slab.bodies {
-                let s = self.s.slot(b.id)?;
-                self.forget(b.id.index, None);
-                self.proxies(s, false)?;
-                self.take(s)?;
-            }
-            self.s.sets.prepare_sleeping_write(&mut self.pools.roots);
-            let set = self.s.sets.alloc_sleeping_set(slab);
-            for k in 0..self.broad.members.len() {
-                let s = self.slot_mut(self.broad.members[k])?;
-                s.set_index = set;
-                s.local_index = k as u32;
-                let s = *s;
-                self.proxies(s, true)?;
-            }
+            self.install_slab(slab)?;
+        }
+        Ok(())
+    }
+    pub(super) fn freeze_single(&mut self, id: BodyId) -> Res {
+        self.solver.invalidate_plan();
+        let mut slab = self.pools.sleep.pop().unwrap_or_default();
+        let dst = Arc::get_mut(&mut slab).ok_or(BAD)?;
+        dst.bodies.clear();
+        dst.contacts.clear();
+        dst.joints.clear();
+        dst.bodies.push(*self.s.sim(self.s.slot(id)?));
+        self.install_slab(slab)
+    }
+    fn install_slab(&mut self, slab: Arc<SleepingIslandSlab3d<P>>) -> Res {
+        self.index_slab(&slab, true);
+        members_for_slab(&slab, &mut self.broad.members);
+        for b in &slab.bodies {
+            let s = self.s.slot(b.id)?;
+            self.forget(b.id.index, None);
+            self.proxies(s, false)?;
+            self.take(s)?;
+        }
+        self.s.sets.prepare_sleeping_write(&mut self.pools.roots);
+        let set = self.s.sets.alloc_sleeping_set(slab);
+        for k in 0..self.broad.members.len() {
+            let s = self.slot_mut(self.broad.members[k])?;
+            s.set_index = set;
+            s.local_index = k as u32;
+            let s = *s;
+            self.proxies(s, true)?;
         }
         Ok(())
     }
@@ -2050,6 +2067,7 @@ impl<P: WorldPos3> World3dCore<P> {
                         let c = other.data();
                         if slot.set_index < FIRST_SLEEPING_SET
                             || c.is_sensor
+                            || self.s.ignored.contains(sh.owner, other.owner)
                             || !a.filter.matches(c.filter)
                         {
                             return;

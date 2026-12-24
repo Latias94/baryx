@@ -21,6 +21,7 @@ impl World2d {
         positions: Option<&[DVec2]>,
     ) -> Result<(), PhysicsError> {
         let exact = mode == DigestMode::ExactInternal;
+        self.ignored.encode_canonical(h);
         h.push_u64(self.step_index);
         h.push_vec2(self.gravity)?;
         if exact {
@@ -45,7 +46,7 @@ impl World2d {
             }
             h.push_u32(idx as u32);
             h.push_u32(slot.body_type() as u32);
-            h.push_u32(u32::from(b.awake));
+            h.push_u32(u32::from(b.awake) | (u32::from(b.disabled) << 1));
             if let Some(world) = positions {
                 h.push_dvec2(world[idx])?;
             }

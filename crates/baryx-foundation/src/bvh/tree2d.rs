@@ -68,6 +68,11 @@ pub struct Bvh4Tree2d {
 }
 
 impl Bvh4Tree2d {
+    /// Published nodes in depth-first order, with up to four child bounds per node.
+    pub fn nodes(&self) -> &[Bvh4Node2d] {
+        &self.nodes
+    }
+
     /// Builds a DFS-ordered 2D `Bvh4` tree using an 8-bin SAH splitter.
     pub fn build_sah(leaves: Vec<Bvh4Leaf2d>) -> Self {
         let mut tree = Self::default();

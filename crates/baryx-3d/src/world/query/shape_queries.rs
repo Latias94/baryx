@@ -26,6 +26,8 @@ pub struct WorldShapeCastHit3d<P = Vec3> {
     pub material: u16,
     /// Fraction of the whole displacement.
     pub fraction: f32,
+    /// Advancement time before narrowing.
+    pub precise_fraction: f64,
     /// World point on the query.
     pub witness_query: P,
     /// World point on the target.
@@ -55,6 +57,7 @@ fn sample<P: WorldPos3>(p: P, sh: &ShapeSlot3d, h: ShapeCastHit3d) -> WorldShape
         feature: h.feature,
         material,
         fraction: h.fraction,
+        precise_fraction: h.precise_fraction,
         witness_query: p.add_f32(h.witness_query),
         witness_target: p.add_f32(h.witness_target),
         contact_normal: h.contact_normal,
@@ -101,6 +104,7 @@ pub struct WorldPointProjection3d<P = Vec3> {
 /// Reusable spill storage for linear and rotating sweeps with more than 16 accepted hits.
 #[derive(Default, Clone)]
 pub struct ShapeCastScratch3d {
+    pub(in crate::world) order_by_body: bool,
     spill: Vec<(ShapeCastHit3d, u16, u32)>,
 }
 /// Reusable workspace for a moving query. Flush once across all instances.
@@ -288,6 +292,16 @@ impl<P: WorldPos3> World3dCore<P> {
             if best.as_ref().is_none_or(|old: &ShapeCastHit3d| {
                 hit.precise_fraction
                     .total_cmp(&old.precise_fraction)
+                    .then_with(|| {
+                        if scratch.order_by_body {
+                            let owner = |h: &ShapeCastHit3d| {
+                                self.s.by_index((h.target_id >> 32) as u32).owner
+                            };
+                            owner(&hit).cmp(&owner(old))
+                        } else {
+                            ::core::cmp::Ordering::Equal
+                        }
+                    })
                     .then_with(|| geom::cmp_cast_hit_3d(&hit, old))
                     .is_lt()
             }) {
@@ -470,4 +484,32 @@ fn swept_interval(delta: DVec3, d: Vec3, a: Aabb3, b: Aabb3) -> bool {
         }
     }
     true
+}
+
+impl From<BodyPose3d> for Transform3 {
+    fn from(pose: BodyPose3d) -> Self {
+        Self {
+            p: pose.p,
+            q: pose.q,
+        }
+    }
+}
+
+#[cfg(feature = "glam")]
+impl<V, Q> From<(V, Q)> for BodyPose3d
+where
+    Transform3: From<(V, Q)>,
+{
+    fn from(pair: (V, Q)) -> Self {
+        Transform3::from(pair).into()
+    }
+}
+#[cfg(feature = "glam")]
+impl<V, Q> From<BodyPose3d> for (V, Q)
+where
+    (V, Q): From<Transform3>,
+{
+    fn from(pose: BodyPose3d) -> Self {
+        Transform3::from(pose).into()
+    }
 }

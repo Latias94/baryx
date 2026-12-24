@@ -5,7 +5,7 @@ use baryx_foundation::math::*;
 use core::f32::consts::{PI, TAU};
 
 /// Local joint frames measured from the two principal frames.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct JointFrame3d {
     /// First local lever arm.
     pub local_anchor_a: Vec3,
@@ -17,7 +17,7 @@ pub struct JointFrame3d {
     pub local_rot_b: Quat,
 }
 /// Velocity servo with a force or torque budget.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct JointDrive3d {
     /// Desired relative speed.
     pub speed: f32,
@@ -25,7 +25,7 @@ pub struct JointDrive3d {
     pub max_effort: f32,
 }
 /// Rule for an individual joint coordinate.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum JointAxis3d {
     /// No row.
     Free,
@@ -37,7 +37,7 @@ pub enum JointAxis3d {
     Motorized(JointDrive3d),
 }
 /// Joint equations in deterministic linear XYZ, angular XYZ order.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum JointKind3d {
     /// Coupled point-to-point constraint.
     Spherical,
@@ -514,7 +514,7 @@ impl Default for Joint {
     }
 }
 /// Two-body constraint with body-local frames.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct JointDesc3d {
     /// First endpoint.

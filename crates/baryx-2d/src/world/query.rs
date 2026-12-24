@@ -1,5 +1,6 @@
 //! Epoch-coherent queries. Narrowphase coordinates are relative to the query origin.
 use super::*;
+use crate::SensorMode;
 use baryx_geom2d::{
     FeatureId, InternalEdgeRemovingCollector2d, ShapeCastHit2d, ShapeCastStatus2d,
     cast_relative_2d, cmp_cast_hit_2d, collide_shape_2d, overlap_shape_2d, project_point_2d,
@@ -18,14 +19,36 @@ pub struct QueryFilter2d {
 
     /// Ignore every fixture of this body.
     pub exclude_body: Option<BodyId>,
+    /// Additional whole-body exclusions.
+    pub excluded_bodies: [Option<BodyId>; 4],
+    /// Exclude only this shape generation.
+    pub exclude_shape: Option<ShapeId>,
+    /// Trigger selection. The legacy exclusion flag takes precedence.
+    pub sensor_mode: SensorMode,
     /// Static = 1, kinematic = 2, dynamic = 4.
     pub body_types: u8,
 }
 impl QueryFilter2d {
-    pub(super) fn accepts(&self, w: &World2d, s: &ShapeRecord2d) -> bool {
+    /// Replace the four inline exclusions, retaining the independent single exclusion.
+    pub fn exclude_bodies(mut self, ids: &[BodyId]) -> Result<Self, PhysicsError> {
+        if ids.len() > self.excluded_bodies.len() {
+            return Err(PhysicsError::CapacityExceeded);
+        }
+        self.excluded_bodies = [None; 4];
+        for (slot, id) in self.excluded_bodies.iter_mut().zip(ids) {
+            *slot = Some(*id);
+        }
+        Ok(self)
+    }
+    pub(super) fn accepts(&self, w: &World2d, index: u32, s: &ShapeRecord2d) -> bool {
         self.body_types & !7 == 0
+            && !w.bodies[s.body_id.index as usize].disabled
             && self.exclude_body != Some(s.body_id)
-            && !(self.exclude_sensors && s.is_sensor)
+            && !self.excluded_bodies.contains(&Some(s.body_id))
+            && self.exclude_shape.is_none_or(|id| {
+                id.index != index || w.shape_ids.generation_of(index) != Some(id.generation)
+            })
+            && self.sensor_mode.accepts(s.is_sensor, self.exclude_sensors)
             && s.filter.matches(self.collision)
             && w.body_slots
                 .get(s.body_id.index as usize)
@@ -36,6 +59,9 @@ impl QueryFilter2d {
         collision: CollisionFilter::ALL,
         exclude_sensors: false,
         exclude_body: None,
+        excluded_bodies: [None; 4],
+        exclude_shape: None,
+        sensor_mode: SensorMode::Include,
         body_types: 7,
     };
 }
@@ -208,7 +234,7 @@ impl Frame<'_> {
         let i = id.index as usize;
         let b = &w.bodies[i];
         let r = -self.position(i) - b.transform.q.rotate(b.local_center);
-        (r.is_finite() && !b.quarantined).then_some((b, r))
+        (r.is_finite() && !b.disabled && !b.quarantined).then_some((b, r))
     }
     fn visit(
         &self,
@@ -236,7 +262,7 @@ impl Frame<'_> {
         let mut test = |index: u32| {
             let s = &w.shapes[index as usize];
             let i = s.body_id.index as usize;
-            if !filter.accepts(w, s) {
+            if !filter.accepts(w, index, s) {
                 return;
             }
             if let Some(generation) = w.shape_ids.generation_of(index) {

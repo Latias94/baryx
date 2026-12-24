@@ -409,10 +409,10 @@ impl Extensions {
                 if !ids.is_valid(id.index, id.generation) {
                     return Err(PhysicsError::InvalidHandle);
                 }
-                s.disabled |= bodies
+                let b = bodies
                     .get(id.index as usize)
-                    .ok_or(PhysicsError::InvalidHandle)?
-                    .quarantined;
+                    .ok_or(PhysicsError::InvalidHandle)?;
+                s.disabled |= b.disabled || b.quarantined;
                 let owner = SolverOwner::Rigid(id.index);
                 if !s.next_owners.contains(&owner) {
                     s.next_owners.push(owner)

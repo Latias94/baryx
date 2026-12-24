@@ -43,9 +43,10 @@ impl World2d {
     }
     /// Whether a live body participates in simulation. Sleeping bodies remain enabled.
     pub fn is_body_enabled(&self, id: BodyId) -> Option<bool> {
-        self.body_ids
-            .is_valid(id.index, id.generation)
-            .then(|| !self.bodies[id.index as usize].quarantined)
+        self.body_ids.is_valid(id.index, id.generation).then(|| {
+            let b = &self.bodies[id.index as usize];
+            !b.disabled && !b.quarantined
+        })
     }
     /// Prescribe the next kinematic end pose. Fixed rotation keeps the current orientation.
     /// A successful step consumes the target and stops the body. Teleporting cancels it.
@@ -67,7 +68,10 @@ impl World2d {
     ) -> Res<()> {
         let i = id.index as usize;
         let slot = self.body_slots.get(i).ok_or(PhysicsError::InvalidHandle)?;
-        if slot.body_type() != BodyType::Kinematic || self.bodies[i].quarantined {
+        if slot.body_type() != BodyType::Kinematic
+            || self.bodies[i].disabled
+            || self.bodies[i].quarantined
+        {
             return Err(PhysicsError::InvalidParameter);
         }
         if !local.p.is_finite() || !local.q.is_finite() || !displacement.is_finite() {
@@ -134,7 +138,11 @@ impl World2d {
             return Err(PhysicsError::InvalidParameter);
         }
         let b = &self.bodies[id.index as usize];
-        if b.quarantined || kind == BodyType::Static || (kind == BodyType::Dynamic && !b.awake) {
+        if b.disabled
+            || b.quarantined
+            || kind == BodyType::Static
+            || (kind == BodyType::Dynamic && !b.awake)
+        {
             return Ok(None);
         }
         let mut state = BodyState2d {

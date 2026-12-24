@@ -85,6 +85,8 @@ impl World2d {
                 self.excluded_joints.push((a.min(b), a.max(b)));
             }
             if j.alive
+                && !self.bodies[j.desc.body_a.index as usize].disabled
+                && !self.bodies[j.desc.body_b.index as usize].disabled
                 && (self.bodies[j.desc.body_a.index as usize].awake
                     || self.bodies[j.desc.body_b.index as usize].awake)
             {

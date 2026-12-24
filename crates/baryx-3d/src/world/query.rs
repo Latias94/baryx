@@ -27,7 +27,7 @@ pub(super) struct Chunks {
     pub revision: u64,
     pub ids: IdPool,
     pub entries: Vec<Chunk>,
-    tree: Bvh4Tree3d,
+    pub(super) tree: Bvh4Tree3d,
 }
 // The stored BLAS has no speculative padding. Account for the other
 // half of the margin before either level of traversal can reject a leaf.
@@ -41,7 +41,7 @@ pub(super) fn chunk_search(area: Aabb3, distance: f32) -> Aabb3 {
     )
 }
 impl Chunks {
-    fn rebuild(&mut self) {
+    pub(super) fn rebuild(&mut self) {
         self.revision = self.revision.wrapping_add(1);
         self.tree = Bvh4Tree3d::build_sah(
             self.entries
@@ -84,15 +84,35 @@ pub struct QueryFilter3d {
     pub exclude_sensors: bool,
     /// Ignore an entire compound.
     pub exclude_body: Option<BodyId>,
+    /// Additional whole-body exclusions.
+    pub excluded_bodies: [Option<BodyId>; 4],
+    /// Exclude only this shape generation.
+    pub exclude_shape: Option<ShapeId>,
+    /// Trigger selection. The legacy exclusion flag takes precedence.
+    pub sensor_mode: SensorMode,
     /// Static, kinematic and dynamic bits, respectively.
     pub body_types: u8,
 }
 impl QueryFilter3d {
+    /// Replace the four inline exclusions, retaining the independent single exclusion.
+    pub fn exclude_bodies(mut self, ids: &[BodyId]) -> Result<Self, PhysicsError> {
+        if ids.len() > self.excluded_bodies.len() {
+            return Err(PhysicsError::CapacityExceeded);
+        }
+        self.excluded_bodies = [None; 4];
+        for (slot, id) in self.excluded_bodies.iter_mut().zip(ids) {
+            *slot = Some(*id);
+        }
+        Ok(self)
+    }
     /// Accept all objects.
     pub const ALL: Self = Self {
         collision: CollisionFilter::ALL,
         exclude_sensors: false,
         exclude_body: None,
+        excluded_bodies: [None; 4],
+        exclude_shape: None,
+        sensor_mode: SensorMode::Include,
         body_types: 7,
     };
     fn validated(self) -> Res<Self> {
@@ -103,7 +123,11 @@ impl QueryFilter3d {
         s.set_index != SET_DISABLED
             && self.exclude_body != Some(sh.owner)
             && self.body_types & (1 << s.body_type() as u8) != 0
-            && !(self.exclude_sensors && sh.data().is_sensor)
+            && !self.excluded_bodies.contains(&Some(sh.owner))
+            && self.exclude_shape != Some(sh.id)
+            && self
+                .sensor_mode
+                .accepts(sh.data().is_sensor, self.exclude_sensors)
             && self.collision.matches(sh.data().filter)
     }
 }
@@ -128,7 +152,9 @@ pub struct WorldRayHit3d<P = Vec3> {
     pub t: f64,
     /// World-space witness.
     pub point: P,
-    /// Outward unit normal.
+    /// True for an origin contained in the solid, including its boundary.
+    pub started_inside: bool,
+    /// Surface normal. An inside hit has no unique surface normal and may use a fallback direction.
     pub normal: Vec3,
     /// Owner handle.
     pub body_id: BodyId,
@@ -425,6 +451,12 @@ impl<P: WorldPos3> World3dCore<P> {
         let mut best = None;
         let mut record = |sh: &ShapeSlot3d, t: f64, normal: Vec3, subshape_id: u32| {
             let hit = WorldRayHit3d {
+                started_inside: t == 0.
+                    && self.s.slot(sh.owner).is_ok_and(|slot| {
+                        let d = sh.data();
+                        let b = self.s.sim(slot);
+                        geom::point_in_shape_3d(&d.shape, relative_instance(b, d, o), Vec3::ZERO)
+                    }),
                 t,
                 point: P::from_dvec3(end(o, dir, t)),
                 normal,
@@ -581,6 +613,9 @@ impl<P: WorldPos3> World3dCore<P> {
                         let (distance, n) = slab_entry(o, dir, max_t, c.blas.origin, leaf.bounds)?;
                         let id = c.shape(leaf.leaf_id)?;
                         let sh = self.s.shape(id).ok()?;
+                        if !f.accepts(sh, self.s.slot(sh.owner).ok()?) {
+                            return None;
+                        }
                         record(sh, distance, n, leaf.leaf_id).then_some(t)
                     },
                 );
@@ -663,6 +698,7 @@ impl<P: WorldPos3> World3dCore<P> {
                         && s.set_index == SET_STATIC
                         && d.length_squared() < width * width * 0.0625)
                     || dc.is_sensor
+                    || self.s.ignored.contains(b.id, sh.owner)
                     || !da.filter.matches(dc.filter)
                     || self
                         .broad

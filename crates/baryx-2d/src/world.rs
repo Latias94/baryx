@@ -7,7 +7,11 @@ mod boxes;
 mod ccd;
 pub(crate) mod extension;
 mod hooks;
+mod inspect;
 mod lifecycle;
+pub use inspect::*;
+mod host;
+pub use host::JointDrive2d;
 mod prediction;
 use prediction::KinematicTarget;
 mod query;
@@ -69,7 +73,9 @@ pub struct WorldRayHit2d {
     pub t: f32,
     /// Hit point in world coordinates.
     pub point: Vec2,
-    /// Outward surface normal at hit point.
+    /// True for an origin contained in the solid, including its boundary.
+    pub started_inside: bool,
+    /// Surface normal. An inside hit uses a fallback direction with no unique surface normal.
     pub normal: Vec2,
     /// Hit shape handle.
     pub shape_id: ShapeId,
@@ -87,7 +93,9 @@ pub struct WorldRayHit2dF64 {
     pub t: f64,
     /// World-space hit point.
     pub point: DVec2,
-    /// Outward surface normal.
+    /// True for an origin contained in the solid, including its boundary.
+    pub started_inside: bool,
+    /// Surface normal. An inside hit uses a fallback direction with no unique surface normal.
     pub normal: Vec2,
     /// Hit shape.
     pub shape_id: ShapeId,
@@ -114,6 +122,7 @@ pub struct World2dSnapshot {
     body_slots: PagedCowVec<BodySlot, 256>,
     body_user_data: PagedCowVec<u64, 512>,
     /// Tier-1 flat POD pools and state buffers copied in-place without heap churn.
+    ignored: baryx_core::IgnoredPairs,
     body_ids: IdPool,
     shape_ids: IdPool,
     joint_ids: IdPool,
@@ -153,6 +162,7 @@ pub struct World2d {
     /// Tier-0 CoW structural directory (mutated only on create/destroy/attach/detach).
     body_slots: PagedCowVec<BodySlot, 256>,
     body_user_data: PagedCowVec<u64, 512>,
+    ignored: baryx_core::IgnoredPairs,
     body_ids: IdPool,
     shape_ids: IdPool,
     joint_ids: IdPool,
@@ -242,6 +252,7 @@ impl World2d {
             config,
             body_slots: PagedCowVec::new(),
             body_user_data: PagedCowVec::new(),
+            ignored: Default::default(),
             body_ids: IdPool::new(),
             shape_ids: IdPool::new(),
             joint_ids: IdPool::new(),
@@ -398,7 +409,10 @@ impl World2d {
         {
             return Err(PhysicsError::NonFinite);
         }
-        if desc.linear_damping < 0.0 || desc.angular_damping < 0.0 {
+        if (desc.start_asleep && (desc.body_type != BodyType::Dynamic || !desc.enable_sleep))
+            || desc.linear_damping < 0.0
+            || desc.angular_damping < 0.0
+        {
             return Err(PhysicsError::InvalidParameter);
         }
 
@@ -428,7 +442,9 @@ impl World2d {
             slot.set_flags(flags);
             slot.set_alive(true);
         }
-        self.body_user_data.resize_default(idx + 1);
+        if self.body_user_data.len() <= idx {
+            self.body_user_data.resize_default(idx + 1);
+        }
         if let Some(data) = self.body_user_data.get_mut(idx) {
             *data = desc.user_data;
         }
@@ -472,7 +488,15 @@ impl World2d {
             ..BodyData2d::default()
         };
 
-        if desc.body_type != BodyType::Static {
+        if desc.start_asleep {
+            let b = &mut self.bodies[idx];
+            b.awake = false;
+            b.lin_vel = Vec2::ZERO;
+            b.ang_vel = 0.;
+            b.sleep_next = index;
+            b.island_root = index;
+            self.sleeping_bvh_dirty = true;
+        } else if desc.body_type != BodyType::Static {
             if self.active.last().is_some_and(|&last| last > idx) {
                 self.awake_bvh_dirty = true;
             }
@@ -506,6 +530,7 @@ impl World2d {
             self.shapes[l.a.index as usize].body_id != body_id
                 && self.shapes[l.b.index as usize].body_id != body_id
         });
+        self.ignored.retire(body_id);
         self.extensions.destroy(body_id);
         self.cancel_target(body_id);
         Arc::make_mut(&mut self.shape_revision);
@@ -687,9 +712,11 @@ impl World2d {
         if body_type == BodyType::Static {
             self.changed_statics.push(b_idx);
             self.static_bvh_dirty = true;
-        } else {
+        } else if body.awake {
             self.awake_bvh_dirty = true;
             self.wake_body_internal(b_idx);
+        } else {
+            self.sleeping_bvh_dirty = true;
         }
         Ok(ShapeId::from_raw(index, generation))
     }
@@ -1239,6 +1266,7 @@ impl World2d {
     /// Captures a Two-Tier CoW rollback snapshot in-place into `dst` (**0 steady-state allocations**).
     pub fn capture_snapshot(&self, dst: &mut World2dSnapshot) {
         self.extensions.capture(&mut dst.extensions);
+        dst.ignored.clone_from(&self.ignored);
         dst.step_index = self.step_index;
         dst.gravity = self.gravity;
         dst.config = self.config;
@@ -1281,6 +1309,7 @@ impl World2d {
     /// Decode all extensions before committing any state. Registration schemas must match.
     pub fn try_restore_snapshot(&mut self, snapshot: &World2dSnapshot) -> Result<(), PhysicsError> {
         self.extensions.restore(&snapshot.extensions)?;
+        self.ignored.clone_from(&snapshot.ignored);
         self.step_index = snapshot.step_index;
         self.gravity = snapshot.gravity;
         self.config = snapshot.config;
@@ -1361,7 +1390,7 @@ impl World2d {
         let mut best: Option<WorldRayHit2d> = None;
         let mut test = |index: u32, max_t: f32| {
             let s = self.shapes.get(index as usize)?;
-            if !s.alive || !filter.accepts(self, s) {
+            if !s.alive || !filter.accepts(self, index, s) {
                 return None;
             }
             let b = self.bodies.get(s.body_id.index as usize)?;
@@ -1373,6 +1402,7 @@ impl World2d {
             let h = direction.cast(&s.shape, tf, ray.origin, max_t)?;
             if best.is_none_or(|prev| (h.t, id.raw()) < (prev.t, prev.shape_id.raw())) {
                 best = Some(WorldRayHit2d {
+                    started_inside: point_in_shape_2d(&s.shape, tf, ray.origin),
                     t: h.t,
                     point: h.point,
                     normal: h.normal,
@@ -1424,7 +1454,7 @@ impl World2d {
             let Some(srec) = self.shapes.get(idx as usize) else {
                 return;
             };
-            if !srec.alive || !filter.accepts(self, srec) {
+            if !srec.alive || !filter.accepts(self, idx, srec) {
                 return;
             }
             let b_idx = srec.body_id.index as usize;
@@ -1514,6 +1544,7 @@ impl World2d {
             && slot.is_alive()
             && slot.body_type() != BodyType::Static
             && !self.bodies[idx].quarantined
+            && !self.bodies[idx].disabled
         {
             if !self.bodies[idx].awake {
                 // A circular list lets any member wake its entire parked component.
@@ -1649,6 +1680,7 @@ impl World2d {
                 };
                 if !slot.is_alive()
                     || slot.body_type() != BodyType::Static
+                    || self.bodies[b_idx].disabled
                     || self.bodies[b_idx].quarantined
                 {
                     continue;
@@ -1672,6 +1704,7 @@ impl World2d {
             self.static_leaves_scratch.clear();
             for (i, b) in self.bodies.iter().enumerate() {
                 if !b.awake
+                    && !b.disabled
                     && !b.quarantined
                     && self
                         .body_slots
@@ -1725,8 +1758,11 @@ impl World2d {
         if !sa.alive
             || !sb.alive
             || a == b
+            || ba.disabled
+            || bb.disabled
             || ba.quarantined
             || bb.quarantined
+            || self.ignored.contains(a, b)
             || !sa.filter.matches(sb.filter)
         {
             return None;
@@ -2961,7 +2997,7 @@ impl World2dF64 {
         let mut limit = f64::from(max_t);
         let mut test = |i: u32| {
             let s = &self.inner.shapes[i as usize];
-            if !s.alive || !filter.accepts(&self.inner, s) {
+            if !s.alive || !filter.accepts(&self.inner, i, s) {
                 return;
             }
             let bi = s.body_id.index as usize;
@@ -3008,6 +3044,7 @@ impl World2dF64 {
                 }
                 limit = t;
                 best = Some(WorldRayHit2dF64 {
+                    started_inside: base == 0. && point_in_shape_2d(&s.shape, tf, origin),
                     t,
                     point: DVec2::new(world_origin.x + dx * t, world_origin.y + dy * t),
                     normal: hit.normal,
