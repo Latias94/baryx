@@ -1,5 +1,7 @@
 //! Reduced-coordinate dynamics and scalar external contact blocks (ADR-0013).
 use super::*;
+#[path = "binary/articulation.rs"]
+mod wire;
 /// Generational tree handle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ArticulationId(u32, u32);

@@ -43,6 +43,15 @@ pub trait UserConstraintCodec3d: Send + Sync {
     fn schema_version(&self) -> u32;
     /// Validates a detached Tier-1 payload before a world transaction commits it.
     fn validate_payload(&self, bytes: &[u8]) -> Res;
+    /// Encode all application state. Return false for unrelated concrete types.
+    /// The world carries body handles and solver rows separately.
+    fn encode_payload(&self, _object: &dyn Any, _out: &mut Vec<u8>) -> Res<bool> {
+        Ok(false)
+    }
+    /// Reconstruct a cloneable block without access to the sending process.
+    fn decode_payload(&self, _bodies: &[BodyId], _bytes: &[u8]) -> Res<DecodedConstraint3d> {
+        Err(PhysicsError::BinaryCapabilityMissing)
+    }
 }
 
 /// Registry used to authorize versioned custom-constraint payloads in binary state frames.
@@ -66,14 +75,22 @@ impl CustomConstraintRegistry3d {
         self.codecs.push(Box::new(codec));
         Ok(())
     }
-    pub(crate) fn is_empty(&self) -> bool {
-        self.codecs.is_empty()
+}
+/// A type-erased constraint returned by a binary codec.
+pub struct DecodedConstraint3d(Box<dyn Erased>);
+impl DecodedConstraint3d {
+    /// Wrap the same concrete type used for live registration.
+    pub fn new<T: UserConstraint3d + Clone + 'static>(value: T) -> Self {
+        Self(Box::new(value))
     }
 }
+#[path = "binary/custom.rs"]
+mod wire;
 trait Erased: UserConstraint3d {
     fn duplicate(&self) -> Box<dyn Erased>;
     fn copy_into(&self, d: &mut Box<dyn Erased>);
     fn any(&mut self) -> &mut dyn Any;
+    fn as_any(&self) -> &dyn Any;
 }
 impl<T: UserConstraint3d + Clone + 'static> Erased for T {
     fn duplicate(&self) -> Box<dyn Erased> {
@@ -85,6 +102,9 @@ impl<T: UserConstraint3d + Clone + 'static> Erased for T {
         } else {
             *d = self.duplicate()
         }
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
     }
     fn any(&mut self) -> &mut dyn Any {
         self

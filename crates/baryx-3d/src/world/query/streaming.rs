@@ -5,6 +5,18 @@ pub struct StaticChunkBlob3d {
     blas: StaticChunkBvh4_3d,
     shape: Shape3d,
 }
+impl StaticChunkBlob3d {
+    pub(in crate::world) fn binary_parts(&self) -> (DVec3, &Shape3d) {
+        (self.blas.origin, &self.shape)
+    }
+    pub(in crate::world) fn binary_new(origin: DVec3, shape: Shape3d) -> Res<Arc<Self>> {
+        check(matches!(
+            shape,
+            Shape3d::TriMesh(_) | Shape3d::Voxels(_) | Shape3d::HeightField(_)
+        ))?;
+        prepare(shape, origin)
+    }
+}
 /// Validated mesh or versioned cooked asset accepted by the streaming pipeline.
 pub trait StaticMeshSource3d {
     /// Verify the asset before publishing any world state.
@@ -75,6 +87,17 @@ pub(in crate::world) struct Operation {
 impl Operation {
     pub(in crate::world) fn tick(&self) -> u64 {
         self.order.0
+    }
+    pub(in crate::world) fn binary_parts(
+        &self,
+    ) -> ((u64, u64, u64), Option<&Arc<StaticChunkBlob3d>>) {
+        (self.order, self.blob.as_ref())
+    }
+    pub(in crate::world) fn binary_new(
+        order: (u64, u64, u64),
+        blob: Option<Arc<StaticChunkBlob3d>>,
+    ) -> Self {
+        Self { order, blob }
     }
 }
 impl Chunks {

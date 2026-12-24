@@ -109,7 +109,7 @@ fn add_scaled(a: &mut Six, b: Six, scale: f64) {
 
 /// Row-major spatial matrix. Inertias are symmetric, motion maps generally are not.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct SpatialMat6([Six; 6]);
+pub struct SpatialMat6(pub(crate) [Six; 6]);
 impl SpatialMat6 {
     /// Plücker motion map X from parent to child, given the child's pose in the parent.
     pub fn motion_map(child: Transform3) -> Checked<Self> {
@@ -352,13 +352,13 @@ impl ArticulationJoint {
             }
         }
     }
-    fn drive(self) -> Option<Drive> {
+    pub(crate) fn drive(self) -> Option<Drive> {
         match self {
             Fixed => None,
             Revolute { drive, .. } | Prismatic { drive, .. } | Spherical { drive, .. } => drive,
         }
     }
-    fn validate(&mut self, state: &mut JointState) -> Checked<()> {
+    pub(crate) fn validate(&mut self, state: &mut JointState) -> Checked<()> {
         state.position = finite(state.position)?;
         state.velocity = vector(state.velocity)?;
         state.orientation = rotation(state.orientation)?;
@@ -488,23 +488,23 @@ pub enum Base {
 }
 
 #[derive(Clone, Copy, Default)]
-struct Link {
-    parent: usize,
-    rest: Transform3,
-    joint: ArticulationJoint,
-    inertia: SpatialMat6,
-    com: Vec3,
+pub(crate) struct Link {
+    pub(crate) parent: usize,
+    pub(crate) rest: Transform3,
+    pub(crate) joint: ArticulationJoint,
+    pub(crate) inertia: SpatialMat6,
+    pub(crate) com: Vec3,
     // Active rows of Sᵀ. Generalized vectors use the first n lanes.
-    st: SpatialMat6,
-    n: usize,
-    wrench: SpatialVec6,
+    pub(crate) st: SpatialMat6,
+    pub(crate) n: usize,
+    pub(crate) wrench: SpatialVec6,
 }
 #[derive(Clone, Copy, Default)]
-struct State {
-    joint: JointState,
-    world: Transform3,
-    x: SpatialMat6,
-    v: SpatialVec6,
+pub(crate) struct State {
+    pub(crate) joint: JointState,
+    pub(crate) world: Transform3,
+    pub(crate) x: SpatialMat6,
+    pub(crate) v: SpatialVec6,
 }
 impl State {
     fn point_velocity(self, p: Vec3, v: SpatialVec6) -> Checked<Vec3> {
@@ -711,16 +711,24 @@ pub(crate) struct EmptyLinks(Arc<Vec<Link>>);
 /// Dense, parent-before-child tree. State and scratch capacity grow only on insertion.
 /// Mutations build a candidate state and commit only after successful validation.
 pub struct ArticulationTree {
-    links: Arc<Vec<Link>>,
-    states: Vec<State>,
+    pub(crate) links: Arc<Vec<Link>>,
+    pub(crate) states: Vec<State>,
     next: Vec<State>,
     work: Vec<Work>,
     targets: Vec<Option<Drive>>,
     checkpoint: Vec<State>,
-    max_mass: f64,
-    min_mass_moment: f64,
+    pub(crate) max_mass: f64,
+    pub(crate) min_mass_moment: f64,
 }
 impl ArticulationTree {
+    // Reinitialize per-step buffers only after all wire records have been checked.
+    pub(crate) fn reset_binary_scratch(&mut self) {
+        self.next.clone_from(&self.states);
+        self.checkpoint.clone_from(&self.states);
+        self.work.resize_with(self.states.len(), Work::default);
+        self.targets
+            .resize(self.states.len().saturating_sub(1), None);
+    }
     pub(crate) fn release_checkpoint_links(&mut self, empty: &EmptyLinks) {
         self.links.clone_from(&empty.0);
     }
