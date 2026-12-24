@@ -54,6 +54,8 @@ pub mod extension;
 pub mod graph;
 pub mod island;
 pub mod pair_table;
+pub mod reconcile;
+pub use reconcile::{BodyChangeFlags, ReconcileOutcome, ReconcilePolicy};
 pub mod rollback;
 pub mod scheduler;
 pub mod solver_sets;

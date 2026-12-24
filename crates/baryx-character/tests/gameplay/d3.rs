@@ -354,6 +354,28 @@ fn carries_point_velocity_and_yaw_from_a_kinematic_platform() {
     let query = world.query_view().unwrap();
     controller.update_ground_velocity(&query).unwrap();
     assert_eq!(controller.ground_velocity(), expected);
+    let mut bytes = Vec::new();
+    controller.capture_state(&mut bytes);
+    let mut corrected = CharacterVirtual3d::new(CharacterSettings3d::default(), start).unwrap();
+    corrected.restore_state(&bytes).unwrap();
+    let target = corrected.position() + Vec3::X * 0.001;
+    let velocity = expected + Vec3::X;
+    let policy = baryx_core::ReconcilePolicy::default();
+    assert_eq!(
+        corrected.reconcile_state(target, velocity, policy),
+        Ok(baryx_core::ReconcileOutcome::SoftReconciled)
+    );
+    assert_eq!(corrected.position(), target);
+    assert_eq!(corrected.linear_velocity(), velocity);
+    assert_eq!(corrected.ground_state(), GroundState3d::OnGround);
+    assert_eq!(corrected.ground_body(), Some(platform));
+    assert_eq!(corrected.ground_velocity(), expected);
+    assert_eq!(
+        corrected.reconcile_state(target + Vec3::X, velocity, policy),
+        Ok(baryx_core::ReconcileOutcome::Teleported)
+    );
+    assert_eq!(corrected.ground_state(), GroundState3d::InAir);
+    assert_eq!(corrected.ground_body(), None);
     let pose = query.predicted_step_pose(platform, DT).unwrap();
     walk(&mut controller, &world, DT, Vec3::ZERO, &mut commands);
     close_vec(

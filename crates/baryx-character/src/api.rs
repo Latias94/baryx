@@ -174,6 +174,32 @@ macro_rules! controller_accessors {
             Ok(())
         }
 
+        /// Apply authoritative position and world-space velocity. Within the
+        /// distance tolerance, retain the supporting platform, contact and carry.
+        /// Larger corrections detach just like [Self::set_position].
+        pub fn reconcile_state(
+            &mut self,
+            position: $point,
+            velocity: $vec,
+            policy: baryx_core::ReconcilePolicy,
+        ) -> Result<baryx_core::ReconcileOutcome> {
+            use baryx_core::ReconcileOutcome;
+            policy.validate()?;
+            finite(Position::finite(position) && velocity.is_finite())?;
+            let delta = Position::difference(position, self.position());
+            if !policy.allows_soft(f64::from(delta.length_squared()), 0.) {
+                self.set_position(position)?;
+                self.state.velocity = velocity.flush_subnormal();
+                return Ok(ReconcileOutcome::Teleported);
+            }
+            if self.position() == position && self.linear_velocity() == velocity {
+                return Ok(ReconcileOutcome::Skipped);
+            }
+            self.set_linear_velocity(velocity)?;
+            self.state.position = position;
+            Ok(ReconcileOutcome::SoftReconciled)
+        }
+
         /// Current normalized collision-shape orientation.
         pub fn rotation(&self) -> $rotation {
             self.rotation

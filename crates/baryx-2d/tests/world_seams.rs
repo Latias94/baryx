@@ -514,7 +514,7 @@ fn hybrid_platform_extension_and_constraint_replay() {
     let mut snap = World2dF64Snapshot::default();
     w.capture_snapshot(&mut snap);
     let replay = |w: &mut World2dF64| {
-        w.shift_origin(origin.offset(V::X)).unwrap();
+        w.set_origin(origin.offset(V::X)).unwrap();
         for _ in 0..36 {
             w.step(DT, &InlineScheduler).unwrap()
         }
@@ -530,7 +530,7 @@ fn hybrid_platform_extension_and_constraint_replay() {
     })
     .unwrap();
     w.capture_snapshot(&mut snap);
-    w.shift_origin(origin).unwrap();
+    w.set_origin(origin).unwrap();
     let state = w.canonical_digest(DigestMode::ExactInternal).unwrap();
     assert!(w.restore_snapshot(&snap).is_err());
     assert_eq!(

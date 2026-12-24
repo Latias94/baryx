@@ -265,7 +265,7 @@ fn hybrid_digest_preserves_world_precision_and_pending_exits() {
         );
     }
     let semantic = w.canonical_digest(DigestMode::Semantic).unwrap();
-    w.shift_origin(p).unwrap();
+    w.set_origin(p).unwrap();
     assert_eq!(semantic, w.canonical_digest(DigestMode::Semantic).unwrap());
     w.attach_shape(visitor, circle(0.5)).unwrap();
     let sensor = w

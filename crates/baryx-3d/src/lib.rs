@@ -68,6 +68,7 @@ pub use baryx_core::dim::Dim3f64;
 pub use baryx_core::graph::SolverOwner;
 pub use baryx_core::rollback::DigestMode;
 pub use baryx_core::{
+    BodyChangeFlags, ReconcileOutcome, ReconcilePolicy,
     events::*,
     extension::WorldExtension,
     rollback::{RollbackRing, RollbackSnapshot},
