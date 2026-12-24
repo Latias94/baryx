@@ -666,7 +666,6 @@ fn scaled_sliver_below_minimum_altitude_is_rejected() {
 }
 
 #[test]
-#[ignore = "REPRO: flat strip narrower than the grazing box loses both manifold and sweep at the seam"]
 fn scaled_flat_strip_spanning_both_edges() {
     let shape = scaled_child(folded_mesh(0., 2., 0.012), Vec3::new(0.2, 3., 0.5));
     check_children(&[(shape, Transform3::IDENTITY)], Vec3::ZERO, 0);

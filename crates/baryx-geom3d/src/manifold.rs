@@ -1487,8 +1487,10 @@ pub(crate) fn triangle_patch(
         let extreme = world(ta, support.support(ta.q.inv_rotate(n))) + n * support.radius();
         let plane_point = world(tb, v[0]);
         let projected = extreme - n * (extreme - plane_point).dot(n);
-        // A projection across the seam belongs to the neighboring triangle.
-        if !face.contains_projection(local(tb, projected)) {
+        let projected_inside = face.contains_projection(local(tb, projected));
+        // Only fall back to face reclipping when overhanging a narrow strip with a
+        // face-aligned contact; never turn a lateral outer-edge SAT hit into a deep face push.
+        if !projected_inside && (poly.is_none() || m.normal.dot(n) <= 0.5) {
             return Manifold3d::default();
         }
         // Reclip on the owning triangle so snapping a seam normal does not
@@ -1503,7 +1505,11 @@ pub(crate) fn triangle_patch(
             };
             fixed = clip_faces::<256>(tri, poly, axis, limit).flip();
         }
-        fixed.add(ta, tb, extreme, projected, m.points[0].feature_id, limit);
+        if projected_inside {
+            fixed.add(ta, tb, extreme, projected, m.points[0].feature_id, limit);
+        } else if fixed.point_count == 0 {
+            return Manifold3d::default();
+        }
         m = fixed;
     }
     m
