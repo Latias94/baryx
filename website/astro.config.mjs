@@ -2,7 +2,7 @@ import { defineConfig } from 'astro/config';
 import starlight from '@astrojs/starlight';
 
 export default defineConfig({
-  site: 'https://latias94.github.io',
+  site: 'https://frankorz.com',
   base: '/baryx',
   integrations: [starlight({
     title: 'Baryx',
@@ -49,8 +49,8 @@ export default defineConfig({
         'showcase/examples',
       ] },
       { label: 'API Reference', items: [
-        { label: 'Baryx ↗', link: 'https://latias94.github.io/baryx/api/baryx/' },
-        { label: 'Verim ↗', link: 'https://latias94.github.io/baryx/api/verim/' },
+        { label: 'Baryx ↗', link: 'https://frankorz.com/baryx/api/baryx/' },
+        { label: 'Verim ↗', link: 'https://frankorz.com/baryx/api/verim/' },
       ] },
     ],
   })],

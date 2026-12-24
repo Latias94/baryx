@@ -45,7 +45,7 @@ edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Latias94/baryx"
-homepage = "https://latias94.github.io/baryx/"
+homepage = "https://frankorz.com/baryx/"
 
 [workspace.lints.rust]
 missing_docs = "warn"

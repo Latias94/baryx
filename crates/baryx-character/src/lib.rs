@@ -43,12 +43,12 @@
 //! | `3d` (default) | Enable the 3D engine and virtual character. |
 //! | `f64-world` | Add double-precision position types alongside the f32 API. |
 //!
-//! [Guide](https://latias94.github.io/baryx/) | [Workspace architecture](https://github.com/Latias94/baryx/blob/main/ARCHITECTURE.md)
+//! [Guide](https://frankorz.com/baryx/) | [Workspace architecture](https://github.com/Latias94/baryx/blob/main/ARCHITECTURE.md)
 
 #![no_std]
 #![cfg_attr(docsrs, feature(doc_cfg))]
-#![doc(html_logo_url = "https://latias94.github.io/baryx/mark.svg")]
-#![doc(html_favicon_url = "https://latias94.github.io/baryx/mark.svg")]
+#![doc(html_logo_url = "https://frankorz.com/baryx/mark.svg")]
+#![doc(html_favicon_url = "https://frankorz.com/baryx/mark.svg")]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 

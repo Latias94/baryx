@@ -4,7 +4,7 @@
 //! and [quant] for compact network messages. You can use `verim` independently of
 //! the Baryx physics engine.
 //!
-//! [Determinism guide](https://latias94.github.io/baryx/determinism/cross-isa-determinism/)
+//! [Determinism guide](https://frankorz.com/baryx/determinism/cross-isa-determinism/)
 //! | [README and benchmarks](https://github.com/Latias94/baryx/blob/main/crates/verim/README.md)
 //!
 //! # Quickstart
@@ -86,8 +86,8 @@
 
 #![no_std]
 #![cfg_attr(docsrs, feature(doc_cfg))]
-#![doc(html_logo_url = "https://latias94.github.io/baryx/mark.svg")]
-#![doc(html_favicon_url = "https://latias94.github.io/baryx/mark.svg")]
+#![doc(html_logo_url = "https://frankorz.com/baryx/mark.svg")]
+#![doc(html_favicon_url = "https://frankorz.com/baryx/mark.svg")]
 #![warn(missing_docs)]
 
 #[cfg(feature = "std")]

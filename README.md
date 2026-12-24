@@ -17,16 +17,16 @@ Bit-exact fixed-step simulation across x86-64, AArch64, and WebAssembly—with w
 [![Rust](https://img.shields.io/badge/Rust-1.88%2B%20(verim%201.85%2B)-ffb454)](Cargo.toml)
 [![no_std](https://img.shields.io/badge/no__std-%2B%20alloc-38bdf8)](#cargo-features)
 [![WASM](https://img.shields.io/badge/WASM-simd128-7965d6)](#cargo-features)
-[![Docs](https://img.shields.io/badge/docs-guide-0e7490)](https://latias94.github.io/baryx/)
+[![Docs](https://img.shields.io/badge/docs-guide-0e7490)](https://frankorz.com/baryx/)
 
-[**Live WASM Playground**](https://latias94.github.io/baryx/showcase/playground/) · [**Guide**](https://latias94.github.io/baryx/) · [**Host Integration**](docs/host-integration.md) · [API Reference](https://docs.rs/baryx) · [Benchmarks](#benchmarks) · [Examples](#examples)
+[**Live WASM Playground**](https://frankorz.com/baryx/showcase/playground/) · [**Guide**](https://frankorz.com/baryx/) · [**Host Integration**](docs/host-integration.md) · [API Reference](https://docs.rs/baryx) · [Benchmarks](#benchmarks) · [Examples](#examples)
 
 </div>
 
-| [3D · Stack impact](examples/hello_3d.rs) ([Play live ↗](https://latias94.github.io/baryx/showcase/playground/?scene=pyramid)) | [Rollback · 0-bit exact replay](examples/rollback_netcode.rs) ([Play live ↗](https://latias94.github.io/baryx/showcase/playground/?scene=rollback)) |
+| [3D · Stack impact](examples/hello_3d.rs) ([Play live ↗](https://frankorz.com/baryx/showcase/playground/?scene=pyramid)) | [Rollback · 0-bit exact replay](examples/rollback_netcode.rs) ([Play live ↗](https://frankorz.com/baryx/showcase/playground/?scene=rollback)) |
 | :---: | :---: |
 | ![A ball strikes a settling pyramid of boxes. Coral points mark contacts.](docs/assets/gifs/pyramid-3d.gif) | ![An alternate impulse changes the hash. Restoring the snapshot and replaying the original input matches the reference.](docs/assets/gifs/rollback-replay.gif) |
-| **[Character · Stairs & moving lift](examples/character_virtual.rs)** ([Play live ↗](https://latias94.github.io/baryx/showcase/playground/?scene=character)) | **[Vehicle · 4-wheel suspension](examples/vehicle_3d.rs)** ([Play live ↗](https://latias94.github.io/baryx/showcase/playground/?scene=vehicle)) |
+| **[Character · Stairs & moving lift](examples/character_virtual.rs)** ([Play live ↗](https://frankorz.com/baryx/showcase/playground/?scene=character)) | **[Vehicle · 4-wheel suspension](examples/vehicle_3d.rs)** ([Play live ↗](https://frankorz.com/baryx/showcase/playground/?scene=vehicle)) |
 | ![A virtual capsule climbs four steps and rides a moving platform.](docs/assets/gifs/character-stairs.gif) | ![Four virtual wheels compress over speed bumps with Ackermann steering.](docs/assets/gifs/vehicle-3d.gif) |
 
 All recordings are generated directly from Baryx's `DebugDraw` callbacks ([tools/record-gifs](tools/record-gifs/)). The rollback HUD checks all 32 bytes of the internal BLAKE3 state digest at every tick.
@@ -133,7 +133,7 @@ Sequential idle-CPU release measurements from the [cross-engine benchmark suite]
 | `Mat4` inverse (`_or_zero`) | 10.32 | **6.89** | 34.43 | `ln` (≤ 1 ULP) | 1.62 | **1.07** (2.7×) | 2.91 |
 | `Vec3` dot+cross+norm | 3.56 | 2.25 | **1.89** | `powf` (1 ULP) | 20.09 | **3.07** (2.3×) | 7.18 |
 
-Full methodology, p99 tail metrics, quantization timings (`u32` pack/unpack **13.1 / 6.9 ns**), and reproduction commands live in the [Benchmark Methodology Guide](https://latias94.github.io/baryx/benchmarks/overview/).
+Full methodology, p99 tail metrics, quantization timings (`u32` pack/unpack **13.1 / 6.9 ns**), and reproduction commands live in the [Benchmark Methodology Guide](https://frankorz.com/baryx/benchmarks/overview/).
 
 **Transparent roadmap (`v0.2` focus)**: `3D-JointGrid-10k` and `3D-OneIsland-4k` (porting the 8-wide SIMD rigid joint path from `baryx-2d` to `baryx-3d`), dense `TriMesh` narrowphase throughput (`3D-MeshDrop-4k` / `3D-RayMesh-128k`), and 8-thread scaling & `3D-Pyramid-5k` p99 tail latency.
 
@@ -183,7 +183,7 @@ For WebAssembly, compile for `wasm32-unknown-unknown` and pass `-C target-featur
 
 ## Examples
 
-Run any example with `cargo run --locked --all-features --example <name>` (or pass only the minimum features listed below). Browse all cards and live recordings in the [Example Gallery](https://latias94.github.io/baryx/showcase/examples/).
+Run any example with `cargo run --locked --all-features --example <name>` (or pass only the minimum features listed below). Browse all cards and live recordings in the [Example Gallery](https://frankorz.com/baryx/showcase/examples/).
 
 | Example | Min features | What it demonstrates |
 | --- | --- | --- |
@@ -199,15 +199,15 @@ Run any example with `cargo run --locked --all-features --example <name>` (or pa
 | [ecs_custom_scheduler](examples/ecs_custom_scheduler.rs) | `3d` | Custom `TaskScheduler`, ordered `CommandBuffer`, and sparse ECS writeback |
 | [verim_simd_parity](crates/verim/examples/verim_simd_parity.rs) | None (`-p verim`) | Cross-backend SIMD bit parity and quaternion quantization |
 
-| [Joints · Revolute suspension bridge](examples/joints_3d.rs) ([Play live ↗](https://latias94.github.io/baryx/showcase/playground/?scene=joints)) | [2D · Rotating tumbler](examples/hello_2d.rs) ([Play live ↗](https://latias94.github.io/baryx/showcase/playground/?scene=tumbler)) |
+| [Joints · Revolute suspension bridge](examples/joints_3d.rs) ([Play live ↗](https://frankorz.com/baryx/showcase/playground/?scene=joints)) | [2D · Rotating tumbler](examples/hello_2d.rs) ([Play live ↗](https://frankorz.com/baryx/showcase/playground/?scene=tumbler)) |
 | :---: | :---: |
 | ![A seven-plank catenary revolute suspension bridge catches a heavy sphere.](docs/assets/gifs/joints-bridge.gif) | ![A rotating drum mixes boxes, circles and capsules.](docs/assets/gifs/tumbler-2d.gif) |
-| **[Ragdoll · Passive vs active pose recovery](examples/ragdoll_active.rs)** ([Play live ↗](https://latias94.github.io/baryx/showcase/playground/?scene=ragdoll)) | **[Large world · 50 km `f64` vs `f32`](examples/large_world_f64.rs)** |
+| **[Ragdoll · Passive vs active pose recovery](examples/ragdoll_active.rs)** ([Play live ↗](https://frankorz.com/baryx/showcase/playground/?scene=ragdoll)) | **[Large world · 50 km `f64` vs `f32`](examples/large_world_f64.rs)** |
 | ![One ragdoll stays down while the second recovers using joint motors and a pelvis spring.](docs/assets/gifs/ragdoll-active.gif) | ![Sub-centimeter motion with f64 positions compared with an unshifted f32 world.](docs/assets/gifs/large-world-f64.gif) |
 
 ## Documentation & contributing
 
-- **User Guide & Live Playground**: [latias94.github.io/baryx](https://latias94.github.io/baryx/)
+- **User Guide & Live Playground**: [frankorz.com/baryx](https://frankorz.com/baryx/)
 - **Host Integration Guide**: [docs/host-integration.md](docs/host-integration.md)
 - **Architecture & ADRs**: [ARCHITECTURE.md](ARCHITECTURE.md) · [docs/adr/README.md](docs/adr/README.md)
 - **Release History**: [CHANGELOG.md](CHANGELOG.md)
