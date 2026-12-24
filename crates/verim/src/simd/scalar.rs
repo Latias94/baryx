@@ -207,6 +207,16 @@ impl Simd for Scalar4Token {
     }
 
     #[inline(always)]
+    fn neg_if(self, m: Self::Mask, a: Self::F32s) -> Self::F32s {
+        F32x4Scalar([
+            f32::from_bits(a.0[0].to_bits() ^ (m.0[0] & 0x8000_0000)),
+            f32::from_bits(a.0[1].to_bits() ^ (m.0[1] & 0x8000_0000)),
+            f32::from_bits(a.0[2].to_bits() ^ (m.0[2] & 0x8000_0000)),
+            f32::from_bits(a.0[3].to_bits() ^ (m.0[3] & 0x8000_0000)),
+        ])
+    }
+
+    #[inline(always)]
     fn abs(self, a: Self::F32s) -> Self::F32s {
         F32x4Scalar([
             abs_f32(a.0[0]),
@@ -455,6 +465,28 @@ impl Simd for Scalar4Token {
         const { assert!(N >= 0 && N < 32, "shr_u32 shift amount must be in 0..32") };
         let s = N as u32;
         U32x4Scalar([a.0[0] >> s, a.0[1] >> s, a.0[2] >> s, a.0[3] >> s])
+    }
+
+    #[inline(always)]
+    fn sar_i32<const N: i32>(self, a: Self::U32s) -> Self::U32s {
+        const { assert!(N >= 0 && N < 32, "sar_i32 shift amount must be in 0..32") };
+        let s = N as u32;
+        U32x4Scalar([
+            ((a.0[0] as i32) >> s) as u32,
+            ((a.0[1] as i32) >> s) as u32,
+            ((a.0[2] as i32) >> s) as u32,
+            ((a.0[3] as i32) >> s) as u32,
+        ])
+    }
+
+    #[inline(always)]
+    fn i32_to_f32(self, a: Self::U32s) -> Self::F32s {
+        F32x4Scalar([
+            (a.0[0] as i32) as f32,
+            (a.0[1] as i32) as f32,
+            (a.0[2] as i32) as f32,
+            (a.0[3] as i32) as f32,
+        ])
     }
 
     #[inline(always)]

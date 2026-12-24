@@ -206,7 +206,7 @@ fn verify_chunk(
     simd_out: &mut ChunkOutputs,
     stats: &mut Stats,
 ) {
-    assert!(len <= CHUNK && len.is_multiple_of(8));
+    assert!(len <= CHUNK && len % 8 == 0);
 
     dispatch_simd(
         SimdLevel::Scalar4,

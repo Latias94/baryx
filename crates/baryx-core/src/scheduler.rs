@@ -303,12 +303,22 @@ impl StepSession {
             let Some((desc, sync)) = self.stages.get(stage) else {
                 return StepPoll::Complete;
             };
-            if let Ok(index) = sync
-                .claimed
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                    (n < desc.units).then(|| n + 1)
-                })
-            {
+            let mut cur = sync.claimed.load(Ordering::Relaxed);
+            let claimed = loop {
+                if cur >= desc.units {
+                    break None;
+                }
+                match sync.claimed.compare_exchange_weak(
+                    cur,
+                    cur + 1,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(prev) => break Some(prev),
+                    Err(actual) => cur = actual,
+                }
+            };
+            if let Some(index) = claimed {
                 return StepPoll::Work(StepWork {
                     sync,
                     aborted: &self.aborted,

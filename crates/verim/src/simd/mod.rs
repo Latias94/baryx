@@ -261,6 +261,8 @@ pub trait Simd: sealed::Sealed + Copy + Clone + Send + Sync + Debug + 'static {
 
     /// Sign-bit flip (`neg(+0.0) == -0.0`, `neg(-0.0) == +0.0`).
     fn neg(self, a: Self::F32s) -> Self::F32s;
+    /// Branchless sign-bit flip where `m` is set, preserving `a` elsewhere.
+    fn neg_if(self, m: Self::Mask, a: Self::F32s) -> Self::F32s;
     /// Sign-bit clear (`abs(-0.0) == +0.0`).
     fn abs(self, a: Self::F32s) -> Self::F32s;
 
@@ -334,6 +336,13 @@ pub trait Simd: sealed::Sealed + Copy + Clone + Send + Sync + Debug + 'static {
     fn shl_u32<const N: i32>(self, a: Self::U32s) -> Self::U32s;
     /// Lane-wise logical right shift by compile-time constant `N` (`0..32`).
     fn shr_u32<const N: i32>(self, a: Self::U32s) -> Self::U32s;
+    /// Lane-wise signed two's-complement arithmetic right shift by constant `N` (`0..32`).
+    fn sar_i32<const N: i32>(self, a: Self::U32s) -> Self::U32s;
+    /// Lane-wise IEEE-754 RNE conversion of signed two's-complement `i32` lanes to `f32`.
+    ///
+    /// Exact for every signed integer in `[-2^24, 2^24]` (including all unsigned `1..=24`-bit
+    /// quantization codes) and bit-identical across all 5 SIMD backends on the full `i32` range.
+    fn i32_to_f32(self, a: Self::U32s) -> Self::F32s;
     /// Lane-wise `U32s` equality comparison producing a [`Self::Mask`].
     fn cmp_eq_u32(self, a: Self::U32s, b: Self::U32s) -> Self::Mask;
 

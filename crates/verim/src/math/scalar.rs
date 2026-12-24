@@ -232,18 +232,58 @@ const fn round_integral(x: f32, rounding: Rounding) -> f32 {
     }
 }
 
+/// Returns the least `f32` strictly greater than `x` (IEEE-754 `nextUp`, MSRV 1.85 compatible).
+#[inline(always)]
+pub const fn next_up_f32(x: f32) -> f32 {
+    const TINY_BITS: u32 = 0x1;
+    const CLEAR_SIGN_MASK: u32 = 0x7fff_ffff;
+    let bits = x.to_bits();
+    if x.is_nan() || bits == f32::INFINITY.to_bits() {
+        return x;
+    }
+    let abs = bits & CLEAR_SIGN_MASK;
+    let next_bits = if abs == 0 {
+        TINY_BITS
+    } else if bits == abs {
+        bits + 1
+    } else {
+        bits - 1
+    };
+    f32::from_bits(next_bits)
+}
+
+/// Returns the greatest `f32` strictly less than `x` (IEEE-754 `nextDown`, MSRV 1.85 compatible).
+#[inline(always)]
+pub const fn next_down_f32(x: f32) -> f32 {
+    const NEG_TINY_BITS: u32 = 0x8000_0001;
+    const CLEAR_SIGN_MASK: u32 = 0x7fff_ffff;
+    let bits = x.to_bits();
+    if x.is_nan() || bits == f32::NEG_INFINITY.to_bits() {
+        return x;
+    }
+    let abs = bits & CLEAR_SIGN_MASK;
+    let next_bits = if abs == 0 {
+        NEG_TINY_BITS
+    } else if bits == abs {
+        bits - 1
+    } else {
+        bits + 1
+    };
+    f32::from_bits(next_bits)
+}
+
 /// Rounds `x: f64` down (`-∞`) to the greatest `f32` value `<= x` for conservative AABB mins.
 #[inline(always)]
 pub fn narrow_down_f32(x: f64) -> f32 {
     let f = x as f32;
-    if (f as f64) > x { f.next_down() } else { f }
+    if (f as f64) > x { next_down_f32(f) } else { f }
 }
 
 /// Rounds `x: f64` up (`+∞`) to the smallest `f32` value `>= x` for conservative AABB maxs.
 #[inline(always)]
 pub fn narrow_up_f32(x: f64) -> f32 {
     let f = x as f32;
-    if (f as f64) < x { f.next_up() } else { f }
+    if (f as f64) < x { next_up_f32(f) } else { f }
 }
 
 #[cfg(test)]

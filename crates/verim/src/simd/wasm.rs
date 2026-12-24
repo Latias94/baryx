@@ -110,6 +110,11 @@ impl Simd for Wasm128Token {
     }
 
     #[inline(always)]
+    fn neg_if(self, m: Self::Mask, a: Self::F32s) -> Self::F32s {
+        v128_xor(a, v128_and(m, u32x4_splat(0x8000_0000)))
+    }
+
+    #[inline(always)]
     fn abs(self, a: Self::F32s) -> Self::F32s {
         f32x4_abs(a)
     }
@@ -233,6 +238,17 @@ impl Simd for Wasm128Token {
     fn shr_u32<const N: i32>(self, a: Self::U32s) -> Self::U32s {
         const { assert!(N >= 0 && N < 32, "shr_u32 shift amount must be in 0..32") };
         u32x4_shr(a, N as u32)
+    }
+
+    #[inline(always)]
+    fn sar_i32<const N: i32>(self, a: Self::U32s) -> Self::U32s {
+        const { assert!(N >= 0 && N < 32, "sar_i32 shift amount must be in 0..32") };
+        i32x4_shr(a, N as u32)
+    }
+
+    #[inline(always)]
+    fn i32_to_f32(self, a: Self::U32s) -> Self::F32s {
+        f32x4_convert_i32x4(a)
     }
 
     #[inline(always)]

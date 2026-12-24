@@ -465,7 +465,11 @@ mod tests {
             (f32::from_bits(0x4096_cbe4), 0xbf80_0000, 0x324c_de2e),
             (f32::from_bits(0x437c_e5f1), 0x3f80_0000, 0xb18f_d1de),
             (1024.0_f32, 0xbe22_5693, 0x3f7c_c335),
-            (1024.0_f32.next_up(), 0xbe22_36fb, 0x3f7c_c479),
+            (
+                crate::math::next_up_f32(1024.0_f32),
+                0xbe22_36fb,
+                0x3f7c_c479,
+            ),
             (100_000.0, 0x3d12_6d55, 0xbf7f_d61c),
             (1.0e20, 0x3f28_1569, 0x3f41_1723),
             (f32::MAX, 0xbf05_99b3, 0x3f5a_5f96),

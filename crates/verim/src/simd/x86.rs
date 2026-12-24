@@ -126,6 +126,12 @@ impl Simd for Sse2Token {
     }
 
     #[inline(always)]
+    fn neg_if(self, m: Self::Mask, a: Self::F32s) -> Self::F32s {
+        // SAFETY: The module is compiled only when the target guarantees SSE2.
+        unsafe { _mm_xor_ps(a, _mm_and_ps(m, _mm_set1_ps(-0.0))) }
+    }
+
+    #[inline(always)]
     fn min(self, a: Self::F32s, b: Self::F32s) -> Self::F32s {
         // SAFETY: SSE2 `_mm_min_ps(a, b)` defines exact `(a < b) ? a : b` canonical contract.
         unsafe { _mm_min_ps(a, b) }
@@ -266,6 +272,19 @@ impl Simd for Sse2Token {
         const { assert!(N >= 0 && N < 32, "shr_u32 shift amount must be in 0..32") };
         // SAFETY: SSE2 is baseline; immediate shift is compile-time validated in `0..32`.
         unsafe { _mm_srli_epi32::<N>(a) }
+    }
+
+    #[inline(always)]
+    fn sar_i32<const N: i32>(self, a: Self::U32s) -> Self::U32s {
+        const { assert!(N >= 0 && N < 32, "sar_i32 shift amount must be in 0..32") };
+        // SAFETY: SSE2 is baseline; immediate shift is compile-time validated in `0..32`.
+        unsafe { _mm_srai_epi32::<N>(a) }
+    }
+
+    #[inline(always)]
+    fn i32_to_f32(self, a: Self::U32s) -> Self::F32s {
+        // SAFETY: The module is compiled only when the target guarantees SSE2.
+        unsafe { _mm_cvtepi32_ps(a) }
     }
 
     #[inline(always)]
@@ -491,6 +510,12 @@ impl Simd for Avx2Token {
     }
 
     #[inline(always)]
+    fn neg_if(self, m: Self::Mask, a: Self::F32s) -> Self::F32s {
+        // SAFETY: `Avx2Token` witness guarantees `avx2`.
+        unsafe { _mm256_xor_ps(a, _mm256_and_ps(m, _mm256_set1_ps(-0.0))) }
+    }
+
+    #[inline(always)]
     fn abs(self, a: Self::F32s) -> Self::F32s {
         // SAFETY: `Avx2Token` witness guarantees `avx2`; clears sign bit.
         unsafe { _mm256_andnot_ps(_mm256_set1_ps(-0.0), a) }
@@ -640,6 +665,19 @@ impl Simd for Avx2Token {
         const { assert!(N >= 0 && N < 32, "shr_u32 shift amount must be in 0..32") };
         // SAFETY: `Avx2Token` witness guarantees `avx2`; `N` validated in `0..32`.
         unsafe { _mm256_srli_epi32::<N>(a) }
+    }
+
+    #[inline(always)]
+    fn sar_i32<const N: i32>(self, a: Self::U32s) -> Self::U32s {
+        const { assert!(N >= 0 && N < 32, "sar_i32 shift amount must be in 0..32") };
+        // SAFETY: `Avx2Token` witness guarantees `avx2`; `N` validated in `0..32`.
+        unsafe { _mm256_srai_epi32::<N>(a) }
+    }
+
+    #[inline(always)]
+    fn i32_to_f32(self, a: Self::U32s) -> Self::F32s {
+        // SAFETY: `Avx2Token` witness guarantees `avx2`.
+        unsafe { _mm256_cvtepi32_ps(a) }
     }
 
     #[inline(always)]

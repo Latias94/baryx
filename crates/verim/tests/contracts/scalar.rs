@@ -77,7 +77,7 @@ fn rounding_matches_binary32_oracles_with_zero_sign_and_nan_payload() {
     });
     let ties = (-4096..=4096).flat_map(|i| {
         let half = i as f32 + 0.5;
-        [half.next_down(), half, half.next_up()]
+        [next_down_f32(half), half, next_up_f32(half)]
     });
     let distributed = (0..65_536).map(|_| f32::from_bits(random.next() as u32));
     let specials = [
@@ -124,7 +124,7 @@ fn exp_and_log_are_within_two_ulps_across_range_and_exponent_boundaries() {
     let transitions = (-151..=129)
         .flat_map(|integer| [f64::from(integer), f64::from(integer) + 0.5])
         .flat_map(|k| [k as f32, (k * core::f64::consts::LN_2) as f32])
-        .flat_map(|x| [x.next_down(), x, x.next_up()]);
+        .flat_map(|x| [next_down_f32(x), x, next_up_f32(x)]);
     let mut random = Samples(1234);
     let bits = (0..65_536).map(|_| f32::from_bits(random.next() as u32));
     let exp_range = (-38_912..=33_280).map(|n| n as f32 / 256.0);
@@ -152,14 +152,14 @@ fn exp_and_log_are_within_two_ulps_across_range_and_exponent_boundaries() {
         assert_eq!(log2(power).to_bits(), (exponent as f32).to_bits());
     }
     assert_eq!(exp2(-150.0).to_bits(), 0);
-    assert_eq!(exp2((-150.0_f32).next_up()).to_bits(), 1);
+    assert_eq!(exp2(next_up_f32(-150.0)).to_bits(), 1);
     assert_eq!(exp2(128.0), f32::INFINITY);
 
     let first_nonzero = (-150.0 * core::f64::consts::LN_2) as f32;
     let first_infinite = (128.0 * core::f64::consts::LN_2) as f32;
-    assert_eq!(exp(first_nonzero.next_down()).to_bits(), 0);
+    assert_eq!(exp(next_down_f32(first_nonzero)).to_bits(), 0);
     assert_eq!(exp(first_nonzero).to_bits(), 1);
-    assert!(exp(first_infinite.next_down()).is_finite());
+    assert!(exp(next_down_f32(first_infinite)).is_finite());
     assert_eq!(exp(first_infinite), f32::INFINITY);
 }
 
@@ -294,11 +294,11 @@ impl SimdDispatch for SimdSweep {
         ]);
         check([
             f32::from_bits(0xff80_0123),
-            f32::MIN_POSITIVE.next_down(),
+            next_down_f32(f32::MIN_POSITIVE),
             f32::MIN_POSITIVE,
-            1.0_f32.next_down(),
-            1.0_f32.next_up(),
-            (-150.0_f32).next_up(),
+            next_down_f32(1.0),
+            next_up_f32(1.0),
+            next_up_f32(-150.0),
             (-150.0 * core::f64::consts::LN_2) as f32,
             (128.0 * core::f64::consts::LN_2) as f32,
         ]);
@@ -309,9 +309,9 @@ impl SimdDispatch for SimdSweep {
             check([
                 x,
                 x * 0.03125,
-                pole.next_down(),
+                next_down_f32(pole),
                 pole,
-                pole.next_up(),
+                next_up_f32(pole),
                 mixed,
                 -f32::MAX,
                 1.0e20,
@@ -332,7 +332,7 @@ fn trig_and_exp_lanes_match_scalar_and_tangent_matches_oracle_near_poles() {
     }
     for n in -318..=318 {
         let pole = ((f64::from(n) + 0.5) * core::f64::consts::PI) as f32;
-        for x in [pole.next_down(), pole, pole.next_up()] {
+        for x in [next_down_f32(pole), pole, next_up_f32(pole)] {
             within_ulp(tan(x), f64::from(x).tan() as f32, 4, x);
         }
     }

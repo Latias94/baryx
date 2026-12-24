@@ -211,7 +211,7 @@ fn edges() -> impl Iterator<Item = f32> {
         f32::MAX,
     ]
     .into_iter()
-    .flat_map(|x| [x.next_down(), x, x.next_up()])
+    .flat_map(|x| [next_down_f32(x), x, next_up_f32(x)])
     .chain([
         f32::NAN,
         f32::from_bits(0x7f80_0123),
@@ -281,7 +281,7 @@ fn slerp_matches_endpoints_arc_ties_cutoffs_and_extrapolation() {
     let orthogonal = Quat::from_xyzw(0.5, 0.5, -0.5, -0.5);
     // The binary32 dot rounds to zero, but the binary64 tie-breaker is negative.
     let start = Quat::from_xyzw(0.5, 0.5, 0.5, 0.5);
-    let end = Quat::from_xyzw(-0.5, -0.5, 0.5_f32.next_down(), 0.5);
+    let end = Quat::from_xyzw(-0.5, -0.5, next_down_f32(0.5), 0.5);
     for t in edges().chain([-2.5, 0.125, 0.75, 1.25, 651.5, 652.5]) {
         check_slerp(q, q, t);
         check_slerp(q, -q, t);

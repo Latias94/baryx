@@ -454,9 +454,26 @@ fn dense_ranges(
     let done = AtomicUsize::new(0);
     let help = |_: usize| {
         let _guard = DeterministicFpGuard::enter();
-        while let Ok(start) = next.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-            (n < len).then(|| n.saturating_add(width).min(len))
-        }) {
+        loop {
+            let mut cur = next.load(Ordering::Relaxed);
+            let claimed = loop {
+                if cur >= len {
+                    break None;
+                }
+                let next_val = cur.saturating_add(width).min(len);
+                match next.compare_exchange_weak(
+                    cur,
+                    next_val,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(prev) => break Some(prev),
+                    Err(actual) => cur = actual,
+                }
+            };
+            let Some(start) = claimed else {
+                break;
+            };
             let end = start.saturating_add(width).min(len);
             debug_assert!(start < end && end <= len);
             f(start, end);

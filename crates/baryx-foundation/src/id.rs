@@ -38,9 +38,21 @@ impl IdPool {
     fn changed(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
         // Saturation disables the shortcut permanently instead of reusing an identity.
-        self.version_id = NEXT_VERSION
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
-            .unwrap_or(u64::MAX);
+        let mut cur = NEXT_VERSION.load(Ordering::Relaxed);
+        self.version_id = loop {
+            let Some(next) = cur.checked_add(1) else {
+                break u64::MAX;
+            };
+            match NEXT_VERSION.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(prev) => break prev,
+                Err(actual) => cur = actual,
+            }
+        };
     }
     /// Legacy allocation, returning a null generation upon exhaustion.
     pub fn alloc(&mut self) -> (u32, u32) {

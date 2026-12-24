@@ -220,7 +220,7 @@ impl ConstraintGraph {
             if free == 0 {
                 return Ok(OVERFLOW_COLOR_INDEX);
             }
-            let bit = free.isolate_lowest_one();
+            let bit = free & free.wrapping_neg();
             masks[a] |= bit;
             masks[b] |= bit;
             return Ok(bit.trailing_zeros() as usize);

@@ -120,6 +120,17 @@ impl Simd for NeonToken {
     }
 
     #[inline(always)]
+    fn neg_if(self, m: Self::Mask, a: Self::F32s) -> Self::F32s {
+        // SAFETY: The module is compiled only when the target guarantees NEON.
+        unsafe {
+            vreinterpretq_f32_u32(veorq_u32(
+                vreinterpretq_u32_f32(a),
+                vandq_u32(m, vdupq_n_u32(0x8000_0000)),
+            ))
+        }
+    }
+
+    #[inline(always)]
     fn abs(self, a: Self::F32s) -> Self::F32s {
         // SAFETY: NEON `vabsq_f32` clears the sign bit (`abs(-0.0) == +0.0`).
         unsafe { vabsq_f32(a) }
@@ -269,6 +280,19 @@ impl Simd for NeonToken {
         const { assert!(N >= 0 && N < 32, "shr_u32 shift amount must be in 0..32") };
         // SAFETY: NEON variable shift by validated negative constant `-N`.
         unsafe { vshlq_u32(a, vdupq_n_s32(-N)) }
+    }
+
+    #[inline(always)]
+    fn sar_i32<const N: i32>(self, a: Self::U32s) -> Self::U32s {
+        const { assert!(N >= 0 && N < 32, "sar_i32 shift amount must be in 0..32") };
+        // SAFETY: NEON signed variable shift by validated negative constant `-N`.
+        unsafe { vreinterpretq_u32_s32(vshlq_s32(vreinterpretq_s32_u32(a), vdupq_n_s32(-N))) }
+    }
+
+    #[inline(always)]
+    fn i32_to_f32(self, a: Self::U32s) -> Self::F32s {
+        // SAFETY: The module is compiled only when the target guarantees NEON.
+        unsafe { vcvtq_f32_s32(vreinterpretq_s32_u32(a)) }
     }
 
     #[inline(always)]

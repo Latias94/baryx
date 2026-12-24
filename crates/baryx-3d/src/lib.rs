@@ -94,7 +94,7 @@ mod body;
 mod joint;
 mod mass;
 mod world;
-pub use baryx_foundation::math::{Aabb3, DVec3, Quat, Transform3, Vec3};
+pub use baryx_foundation::math::{Aabb3, DVec3, Quat, SymMat3, Transform3, Vec3};
 pub use body::{BodyDesc3d, ShapeDesc3d, WorldPos3};
 pub use joint::{JointAxis3d, JointDesc3d, JointDrive3d, JointFrame3d, JointKind3d};
 pub use world::{

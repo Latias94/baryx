@@ -280,3 +280,78 @@ fn checked_slice_access_and_sqrt_edge_cases() {
         dispatch_simd(SimdLevel::resolve(mode), CheckedSqrt);
     }
 }
+
+struct AnimationPrimitives;
+
+impl SimdDispatch for AnimationPrimitives {
+    type Output = ([u32; 8], [u32; 8], [u32; 8], [u32; 8], [u32; 8]);
+
+    #[inline(always)]
+    fn call<S: Simd>(self, s: S) -> Self::Output {
+        let raw_i32: [u32; 8] = [
+            0,
+            1,
+            (-1_i32) as u32,
+            (-511_i32) as u32,
+            511,
+            (1_i32 << 24) as u32,
+            i32::MIN as u32,
+            i32::MAX as u32,
+        ];
+        // Pack 10-bit signed codes in low bits to exercise `(x << 22) >> 22` sign extension.
+        let packed_10bit: [u32; 8] = [0, 1, 511, 512, 1023, 768, 255, 1000];
+        let floats: [f32; 8] = [
+            0.0,
+            -0.0,
+            1.5,
+            -2.5,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            42.0,
+            -0.25,
+        ];
+        let cond_lhs: [f32; 8] = [-1.0, 1.0, -0.5, 0.5, -2.0, 2.0, -0.1, 0.1];
+
+        let mut f_out = [0u32; 8];
+        let mut sar0_out = [0u32; 8];
+        let mut sar22_out = [0u32; 8];
+        let mut sar31_out = [0u32; 8];
+        let mut neg_if_out = [0u32; 8];
+
+        let mut off = 0;
+        while off < 8 {
+            let vi = s.load_u32s(&raw_i32[off..]);
+            s.store_u32s(s.f32_to_bits(s.i32_to_f32(vi)), &mut f_out[off..]);
+            s.store_u32s(s.sar_i32::<0>(vi), &mut sar0_out[off..]);
+            s.store_u32s(s.sar_i32::<31>(vi), &mut sar31_out[off..]);
+
+            let vp = s.load_u32s(&packed_10bit[off..]);
+            let ext = s.sar_i32::<22>(s.shl_u32::<22>(vp));
+            s.store_u32s(ext, &mut sar22_out[off..]);
+
+            let vf = s.load_f32s(&floats[off..]);
+            let mask = s.cmp_lt(s.load_f32s(&cond_lhs[off..]), s.splat_f32(0.0));
+            s.store_u32s(s.f32_to_bits(s.neg_if(mask, vf)), &mut neg_if_out[off..]);
+            off += S::LANES;
+        }
+
+        (f_out, sar0_out, sar22_out, sar31_out, neg_if_out)
+    }
+}
+
+#[test]
+fn i32_to_f32_sar_i32_and_neg_if_match_scalar_bit_for_bit() {
+    let _guard = DeterministicFpGuard::enter();
+    let expected = dispatch_simd(SimdLevel::Scalar4, AnimationPrimitives);
+    // Sanity-check sign extension of 10-bit 512 -> -512 and 1023 -> -1.
+    assert_eq!(expected.2[3] as i32, -512);
+    assert_eq!(expected.2[4] as i32, -1);
+    // Sanity-check neg_if flips +0.0 -> -0.0 when mask is true and leaves -0.0 unchanged when false.
+    assert_eq!(expected.4[0], (-0.0_f32).to_bits());
+    assert_eq!(expected.4[1], (-0.0_f32).to_bits());
+
+    for level in native_test_levels() {
+        let actual = dispatch_simd(level, AnimationPrimitives);
+        assert_eq!(actual, expected, "{level:?} diverged from Scalar4");
+    }
+}

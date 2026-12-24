@@ -130,7 +130,7 @@ fn quaternion_interpolation_has_exact_endpoints_and_follows_the_shortest_arc() {
 #[test]
 fn quaternion_interpolation_resolves_a_rounded_zero_dot() {
     let start = Quat::from_xyzw(0.5, 0.5, 0.5, 0.5);
-    let end = Quat::from_xyzw(-0.5, -0.5, 0.5_f32.next_down(), 0.5);
+    let end = Quat::from_xyzw(-0.5, -0.5, verim::next_down_f32(0.5), 0.5);
     assert_eq!(start.dot(end), 0.0);
     for interp in [Quat::nlerp, Quat::slerp] {
         let midpoint = interp(start, end, 0.5);

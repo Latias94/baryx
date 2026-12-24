@@ -22,6 +22,8 @@ pub struct Vec2 {
 impl Vec2 {
     /// Zero vector `(0.0, 0.0)`.
     pub const ZERO: Self = Self { x: 0.0, y: 0.0 };
+    /// All-ones vector `(1.0, 1.0)`.
+    pub const ONE: Self = Self { x: 1.0, y: 1.0 };
     /// Unit `+X` axis.
     pub const X: Self = Self { x: 1.0, y: 0.0 };
     /// Unit `+Y` axis.
@@ -87,6 +89,12 @@ impl Vec2 {
     #[inline(always)]
     pub fn min(self, rhs: Self) -> Self {
         Self::new(min_f32(self.x, rhs.x), min_f32(self.y, rhs.y))
+    }
+
+    /// Interpolates component-wise with [lerp_f32], preserving exact endpoints.
+    #[inline]
+    pub fn lerp(self, rhs: Self, t: f32) -> Self {
+        Self::new(lerp_f32(self.x, rhs.x, t), lerp_f32(self.y, rhs.y, t))
     }
 
     /// Component-wise deterministic maximum.
@@ -182,6 +190,12 @@ impl Vec3 {
         y: 0.0,
         z: 0.0,
     };
+    /// All-ones vector `(1.0, 1.0, 1.0)`.
+    pub const ONE: Self = Self {
+        x: 1.0,
+        y: 1.0,
+        z: 1.0,
+    };
     /// Unit `+X` axis.
     pub const X: Self = Self {
         x: 1.0,
@@ -268,6 +282,16 @@ impl Vec3 {
             min_f32(self.x, rhs.x),
             min_f32(self.y, rhs.y),
             min_f32(self.z, rhs.z),
+        )
+    }
+
+    /// Interpolates component-wise with [lerp_f32], preserving exact endpoints.
+    #[inline]
+    pub fn lerp(self, rhs: Self, t: f32) -> Self {
+        Self::new(
+            lerp_f32(self.x, rhs.x, t),
+            lerp_f32(self.y, rhs.y, t),
+            lerp_f32(self.z, rhs.z, t),
         )
     }
 
@@ -600,11 +624,19 @@ pub struct DVec2 {
 impl DVec2 {
     /// Zero 2D world position.
     pub const ZERO: Self = Self { x: 0.0, y: 0.0 };
+    /// All-ones 2D vector `(1.0, 1.0)`.
+    pub const ONE: Self = Self { x: 1.0, y: 1.0 };
 
     /// Creates a new `DVec2`.
     #[inline(always)]
     pub const fn new(x: f64, y: f64) -> Self {
         Self { x, y }
+    }
+
+    /// Broadcasts `v` across both lanes.
+    #[inline(always)]
+    pub const fn splat(v: f64) -> Self {
+        Self { x: v, y: v }
     }
 
     /// Subtracts `origin` in `f64` and demotes the local displacement to `Vec2`.
@@ -623,6 +655,61 @@ impl DVec2 {
     #[inline(always)]
     pub fn is_finite(self) -> bool {
         self.x.is_finite() && self.y.is_finite()
+    }
+}
+
+impl From<Vec2> for DVec2 {
+    #[inline(always)]
+    fn from(v: Vec2) -> Self {
+        Self::new(v.x as f64, v.y as f64)
+    }
+}
+
+impl Add for DVec2 {
+    type Output = Self;
+    #[inline(always)]
+    fn add(self, rhs: Self) -> Self {
+        Self::new(self.x + rhs.x, self.y + rhs.y)
+    }
+}
+
+impl AddAssign for DVec2 {
+    #[inline(always)]
+    fn add_assign(&mut self, rhs: Self) {
+        self.x += rhs.x;
+        self.y += rhs.y;
+    }
+}
+
+impl Sub for DVec2 {
+    type Output = Self;
+    #[inline(always)]
+    fn sub(self, rhs: Self) -> Self {
+        Self::new(self.x - rhs.x, self.y - rhs.y)
+    }
+}
+
+impl SubAssign for DVec2 {
+    #[inline(always)]
+    fn sub_assign(&mut self, rhs: Self) {
+        self.x -= rhs.x;
+        self.y -= rhs.y;
+    }
+}
+
+impl Neg for DVec2 {
+    type Output = Self;
+    #[inline(always)]
+    fn neg(self) -> Self {
+        Self::new(-self.x, -self.y)
+    }
+}
+
+impl Mul<f64> for DVec2 {
+    type Output = Self;
+    #[inline(always)]
+    fn mul(self, rhs: f64) -> Self {
+        Self::new(self.x * rhs, self.y * rhs)
     }
 }
 
@@ -646,11 +733,23 @@ impl DVec3 {
         y: 0.0,
         z: 0.0,
     };
+    /// All-ones 3D vector `(1.0, 1.0, 1.0)`.
+    pub const ONE: Self = Self {
+        x: 1.0,
+        y: 1.0,
+        z: 1.0,
+    };
 
     /// Creates a new `DVec3`.
     #[inline(always)]
     pub const fn new(x: f64, y: f64, z: f64) -> Self {
         Self { x, y, z }
+    }
+
+    /// Broadcasts `v` across all three lanes.
+    #[inline(always)]
+    pub const fn splat(v: f64) -> Self {
+        Self { x: v, y: v, z: v }
     }
 
     /// Subtracts `origin` in `f64` and demotes the local displacement to `Vec3`.
@@ -677,6 +776,63 @@ impl DVec3 {
     #[inline(always)]
     pub fn is_finite(self) -> bool {
         self.x.is_finite() && self.y.is_finite() && self.z.is_finite()
+    }
+}
+
+impl From<Vec3> for DVec3 {
+    #[inline(always)]
+    fn from(v: Vec3) -> Self {
+        Self::new(v.x as f64, v.y as f64, v.z as f64)
+    }
+}
+
+impl Add for DVec3 {
+    type Output = Self;
+    #[inline(always)]
+    fn add(self, rhs: Self) -> Self {
+        Self::new(self.x + rhs.x, self.y + rhs.y, self.z + rhs.z)
+    }
+}
+
+impl AddAssign for DVec3 {
+    #[inline(always)]
+    fn add_assign(&mut self, rhs: Self) {
+        self.x += rhs.x;
+        self.y += rhs.y;
+        self.z += rhs.z;
+    }
+}
+
+impl Sub for DVec3 {
+    type Output = Self;
+    #[inline(always)]
+    fn sub(self, rhs: Self) -> Self {
+        Self::new(self.x - rhs.x, self.y - rhs.y, self.z - rhs.z)
+    }
+}
+
+impl SubAssign for DVec3 {
+    #[inline(always)]
+    fn sub_assign(&mut self, rhs: Self) {
+        self.x -= rhs.x;
+        self.y -= rhs.y;
+        self.z -= rhs.z;
+    }
+}
+
+impl Neg for DVec3 {
+    type Output = Self;
+    #[inline(always)]
+    fn neg(self) -> Self {
+        Self::new(-self.x, -self.y, -self.z)
+    }
+}
+
+impl Mul<f64> for DVec3 {
+    type Output = Self;
+    #[inline(always)]
+    fn mul(self, rhs: f64) -> Self {
+        Self::new(self.x * rhs, self.y * rhs, self.z * rhs)
     }
 }
 
@@ -707,6 +863,24 @@ impl Rot2 {
     pub fn from_radians(angle: f32) -> Self {
         let (sin, cos) = sin_cos(angle);
         Self { cos, sin }
+    }
+
+    /// Inverse (conjugate) 2D rotation `(cos, -sin)`.
+    #[inline(always)]
+    pub const fn inverse(self) -> Self {
+        Self {
+            cos: self.cos,
+            sin: -self.sin,
+        }
+    }
+
+    /// Relative 2D rotation `self^{-1} * rhs`.
+    #[inline(always)]
+    pub fn inv_mul(self, rhs: Self) -> Self {
+        Self {
+            cos: (self.cos * rhs.cos) + (self.sin * rhs.sin),
+            sin: (self.cos * rhs.sin) - (self.sin * rhs.cos),
+        }
     }
 
     /// Rotates `v` by `self`.
@@ -1468,6 +1642,48 @@ pub struct Transform2 {
     pub q: Rot2,
 }
 
+impl Transform2 {
+    /// Identity 2D rigid transform.
+    pub const IDENTITY: Self = Self {
+        p: Vec2::ZERO,
+        q: Rot2::IDENTITY,
+    };
+
+    /// Transforms a local point into world space (`self.p + self.q.rotate(point)`).
+    #[inline(always)]
+    pub fn transform_point(self, point: Vec2) -> Vec2 {
+        self.p + self.q.rotate(point)
+    }
+
+    /// Transforms a world point into local space (`self.q.inv_rotate(point - self.p)`).
+    #[inline(always)]
+    pub fn inv_transform_point(self, point: Vec2) -> Vec2 {
+        self.q.inv_rotate(point - self.p)
+    }
+
+    /// Relative transform `self^{-1} * rhs`.
+    #[inline(always)]
+    pub fn inv_mul(self, rhs: Self) -> Self {
+        Self {
+            p: self.q.inv_rotate(rhs.p - self.p),
+            q: self.q.inv_mul(rhs.q).normalize(),
+        }
+    }
+}
+
+impl Mul for Transform2 {
+    type Output = Self;
+
+    /// Composes `self * rhs`.
+    #[inline(always)]
+    fn mul(self, rhs: Self) -> Self {
+        Self {
+            p: self.p + self.q.rotate(rhs.p),
+            q: (self.q * rhs.q).normalize(),
+        }
+    }
+}
+
 /// 3D rigid transform (`f32` position + `Quat`).
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
@@ -1532,6 +1748,14 @@ pub struct WorldTransform2F64 {
     pub q: Rot2,
 }
 
+impl WorldTransform2F64 {
+    /// Identity 2D double-precision world transform.
+    pub const IDENTITY: Self = Self {
+        p: DVec2::ZERO,
+        q: Rot2::IDENTITY,
+    };
+}
+
 /// Hybrid double-precision 3D world transform (`f64` position + `f32` `Quat`).
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
@@ -1541,6 +1765,14 @@ pub struct WorldTransform3F64 {
     pub p: DVec3,
     /// Orientation in `f32`.
     pub q: Quat,
+}
+
+impl WorldTransform3F64 {
+    /// Identity 3D double-precision world transform.
+    pub const IDENTITY: Self = Self {
+        p: DVec3::ZERO,
+        q: Quat::IDENTITY,
+    };
 }
 
 const _: () = assert!(core::mem::size_of::<WorldTransform2F64>() == 24);
