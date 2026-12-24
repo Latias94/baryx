@@ -1,6 +1,55 @@
 //! Optional zero-cost `glam` public boundary conversions (ADR-0001).
 
-use super::{Mat4, types::*};
+use super::{DMat3, DMat4, DQuat, DVec4, Mat4, types::*};
+
+impl From<glam::DVec4> for DVec4 {
+    fn from(v: glam::DVec4) -> Self {
+        Self::from_array(v.to_array())
+    }
+}
+
+impl From<DVec4> for glam::DVec4 {
+    fn from(v: DVec4) -> Self {
+        Self::from_array(v.to_array())
+    }
+}
+
+impl From<glam::DQuat> for DQuat {
+    fn from(q: glam::DQuat) -> Self {
+        let [x, y, z, w] = q.to_array();
+        Self::from_xyzw(x, y, z, w)
+    }
+}
+
+impl From<DQuat> for glam::DQuat {
+    fn from(q: DQuat) -> Self {
+        Self::from_xyzw(q.x, q.y, q.z, q.w)
+    }
+}
+
+impl From<glam::DMat3> for DMat3 {
+    fn from(m: glam::DMat3) -> Self {
+        Self::from_cols_array(&m.to_cols_array())
+    }
+}
+
+impl From<DMat3> for glam::DMat3 {
+    fn from(m: DMat3) -> Self {
+        Self::from_cols_array(&m.to_cols_array())
+    }
+}
+
+impl From<glam::DMat4> for DMat4 {
+    fn from(m: glam::DMat4) -> Self {
+        Self::from_cols_array(&m.to_cols_array())
+    }
+}
+
+impl From<DMat4> for glam::DMat4 {
+    fn from(m: DMat4) -> Self {
+        Self::from_cols_array(&m.to_cols_array())
+    }
+}
 
 impl From<glam::Vec2> for Vec2 {
     #[inline(always)]
