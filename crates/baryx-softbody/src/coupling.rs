@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 use baryx_3d::{
     BodyId, BodyType, PhysicsError, QueryFilter3d, SensorMode, Vec3, World3dCore, WorldPos3,
 };
-use baryx_foundation::math::{max_f32, min_f32};
+use baryx_foundation::math::{abs_f32, atan2, max_f32, min_f32};
 
 struct Row<P> {
     body: BodyId,
@@ -58,6 +58,19 @@ impl<P: WorldPos3> Coupling<P> {
                 view.body_velocity(id).unwrap_or_default().0 * dt
             };
             reach = max_f32(reach, d.length());
+        });
+        view.visit_shapes(|_, owner, desc| {
+            let Some(end) = view.pending_kinematic_target(owner) else {
+                return;
+            };
+            let Some(start) = view.body_transform(owner) else {
+                return;
+            };
+            let dq = start.q.inv_mul(end.q);
+            let angle = 2. * atan2(Vec3::new(dq.x, dq.y, dq.z).length(), abs_f32(dq.w));
+            let aabb = desc.shape.compute_aabb(desc.local_transform);
+            let radius = aabb.max.abs().max(aabb.min.abs()).length();
+            reach = max_f32(reach, radius * angle);
         });
         reach += world.gravity().length() * dt * dt;
         for (i, &pin) in f.pins.iter().enumerate() {
@@ -142,6 +155,15 @@ impl<P: WorldPos3> Coupling<P> {
                 start.p.sub_to_f32(f.origin)
                     + end.p.sub_to_f32(start.p) * u
                     + rotation.rotate(local)
+            } else if dynamic {
+                // The host has not integrated this frame yet. Integrate the
+                // rigid free-flight trajectory to the same substep time as
+                // the particle, instead of using the full-frame end velocity.
+                let (v0, _) = world
+                    .body_velocity(body)
+                    .ok_or(PhysicsError::InvalidHandle)?;
+                let acceleration = world.gravity() * world.body_gravity_scale(body).unwrap_or(0.);
+                point.sub_to_f32(f.origin) + v0 * t + acceleration * (0.5 * t * t)
             } else {
                 point.sub_to_f32(f.origin) + velocity * t
             };

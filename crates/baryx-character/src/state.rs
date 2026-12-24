@@ -278,6 +278,7 @@ mod vec3 {
 pub(crate) trait Position<V: Vector>: Copy + Default {
     fn shifted(self, delta: V) -> Self;
     fn difference(self, origin: Self) -> V;
+    fn distance_squared(self, origin: Self) -> f64;
     fn finite(self) -> bool;
     fn write(self, out: &mut impl Write);
     fn read(input: &mut Read<'_>) -> Result<Self>;
@@ -290,6 +291,11 @@ impl Position<baryx_foundation::math::Vec2> for baryx_foundation::math::Vec2 {
     }
     fn difference(self, origin: Self) -> Self {
         self - origin
+    }
+    fn distance_squared(self, origin: Self) -> f64 {
+        let x = f64::from(self.x) - f64::from(origin.x);
+        let y = f64::from(self.y) - f64::from(origin.y);
+        x * x + y * y
     }
     fn finite(self) -> bool {
         self.is_finite()
@@ -309,6 +315,10 @@ impl Position<baryx_foundation::math::Vec2> for baryx_foundation::math::DVec2 {
     }
     fn difference(self, origin: Self) -> baryx_foundation::math::Vec2 {
         self.sub_to_f32(origin)
+    }
+    fn distance_squared(self, origin: Self) -> f64 {
+        let d = self - origin;
+        d.x * d.x + d.y * d.y
     }
     fn finite(self) -> bool {
         self.is_finite()
@@ -332,6 +342,10 @@ impl<P: baryx_3d::WorldPos3> Position<baryx_3d::Vec3> for P {
     }
     fn difference(self, origin: Self) -> baryx_3d::Vec3 {
         self.sub_to_f32(origin)
+    }
+    fn distance_squared(self, origin: Self) -> f64 {
+        let d = self.to_dvec3() - origin.to_dvec3();
+        d.x * d.x + d.y * d.y + d.z * d.z
     }
     fn finite(self) -> bool {
         self.to_dvec3()

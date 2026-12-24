@@ -146,6 +146,28 @@ fn f64_origin_is_part_of_the_authenticated_state() {
     );
 }
 
+#[cfg(feature = "f64-world")]
+#[test]
+fn f64_restore_clears_branch_previous_positions() {
+    let mut world = World2dF64::new();
+    world.create_body(BodyDesc2d::static_at(Vec2::Y)).unwrap();
+    world.step(1. / 60., &InlineScheduler).unwrap();
+    let mut snapshot = Default::default();
+    world.capture_snapshot(&mut snapshot);
+    let branch = |world: &mut World2dF64, _steps: usize| {
+        world.restore_snapshot(&snapshot).unwrap();
+        assert!(world.moved_bodies_f64().is_empty());
+        let mut bytes = Vec::new();
+        world.encode_binary_state(&mut bytes).unwrap();
+        bytes
+    };
+    let mut left = world.clone();
+    let mut right = world;
+    let a = branch(&mut left, 2);
+    let b = branch(&mut right, 5);
+    assert_eq!(a, b);
+}
+
 const DT: f32 = 1. / 60.;
 #[derive(Clone)]
 struct Score(u64);

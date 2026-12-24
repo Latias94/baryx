@@ -106,6 +106,65 @@ fn tracks_pivot_and_differential() {
 }
 
 #[test]
+fn tracked_reconcile_rejects_conflicting_side_wheel_speeds() {
+    let mut w = world();
+    let mut t = tracks(&mut w, BodyDesc3d::dynamic_at(Vec3::Y), Default::default());
+    let pose = w.body_transform(t.chassis()).unwrap();
+    let mut samples = [WheelCorrection3d {
+        angular_velocity: 2.,
+        ..Default::default()
+    }; 8];
+    samples[1].angular_velocity = 3.;
+    assert_eq!(
+        t.reconcile_state(
+            &mut w,
+            pose,
+            Vec3::ZERO,
+            Vec3::ZERO,
+            &samples,
+            ReconcilePolicy::default(),
+        ),
+        Err(PhysicsError::InvalidParameter)
+    );
+}
+
+#[test]
+fn tracked_teleport_canonicalizes_zero_compression_and_wheel_pose() {
+    let mut w = world();
+    let mut t = tracks(&mut w, BodyDesc3d::dynamic_at(Vec3::Y), Default::default());
+    let mut pose = w.body_transform(t.chassis()).unwrap();
+    pose.p.x += 1.;
+    let samples = [WheelCorrection3d {
+        angular_velocity: 1.,
+        compression: 0.2,
+        ..Default::default()
+    }; 8];
+    assert_eq!(
+        t.reconcile_state(
+            &mut w,
+            pose,
+            Vec3::ZERO,
+            Vec3::ZERO,
+            &samples,
+            ReconcilePolicy::default(),
+        ),
+        Ok(ReconcileOutcome::Teleported)
+    );
+    for i in 0..8 {
+        let wheel = t.wheel_state(i).unwrap();
+        assert_eq!(wheel.compression, 0.);
+        assert_eq!(
+            wheel.suspension_length,
+            t.descriptor().roadwheel.suspension.rest_length
+        );
+        assert_eq!(
+            wheel.world_wheel_transform,
+            t.wheel_transform(&w, i).unwrap()
+        );
+    }
+}
+
+#[test]
 fn tracked_climb() {
     let mut w = world();
     terrain(&mut w, Vec3::new(-7.0, 0.0, -5.0), 48, |row| {

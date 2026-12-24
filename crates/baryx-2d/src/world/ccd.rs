@@ -372,12 +372,7 @@ impl World2d {
             }
         }
         if let Some(region) = region {
-            self.limit_carried_pairs(
-                region,
-                2. * max_f32(dynamic_pad, kin_pad),
-                filter,
-                hooks.is_some(),
-            );
+            self.limit_carried_pairs(region, 2. * max_f32(dynamic_pad, kin_pad), filter, hooks)?;
         }
         Ok(())
     }
@@ -391,8 +386,8 @@ impl World2d {
         region: Aabb2,
         pad: f32,
         filter: &dyn PureParallelContactFilter,
-        ordered: bool,
-    ) {
+        hooks: Option<&dyn PhysicsHooks2d>,
+    ) -> Result<(), PhysicsError> {
         let mut pairs = core::mem::take(&mut self.candidate_pairs);
         let base = pairs.len();
         let pad = Vec2::splat(pad);
@@ -424,19 +419,62 @@ impl World2d {
                     {
                         return;
                     }
-                    if ordered
-                        && (self.disabled_pairs.binary_search(&key).is_ok()
-                            || self.contacts.binary_search_by_key(&key, |c| c.key).is_err())
-                    {
+                    if hooks.is_some() && self.disabled_pairs.binary_search(&key).is_ok() {
                         return;
                     }
                     pairs.push((a, b));
                 });
         }
         pairs[base..].sort_unstable();
+        if let Some(hooks) = hooks {
+            for &(a, b) in &pairs[base..] {
+                let sa = &self.shapes[a as usize];
+                let sb = &self.shapes[b as usize];
+                let ta = compose_transform_2d(
+                    self.bodies[sa.body_id.index as usize].transform,
+                    sa.local_transform,
+                );
+                let tb = compose_transform_2d(
+                    self.bodies[sb.body_id.index as usize].transform,
+                    sb.local_transform,
+                );
+                let patch = collide_shapes_2d(&sa.shape, ta, &sb.shape, tb, 0.);
+                if patch.point_count == 0 {
+                    continue;
+                }
+                let sid_a = ShapeId::from_raw(a, self.shape_ids.generation_of(a).unwrap_or(0));
+                let sid_b = ShapeId::from_raw(b, self.shape_ids.generation_of(b).unwrap_or(0));
+                let pair = ContactContext2d {
+                    a: (sid_a, sa.body_id),
+                    b: (sid_b, sb.body_id),
+                    normal: patch.normal,
+                    continuous: false,
+                };
+                let mut out = SolverContact2d::mixed(sa, sb);
+                out.latch_state = hooks::latch_value(&self.latches, sid_a, sid_b);
+                hooks.modify_solver_contacts(pair, &mut out);
+                let mut latch = out.latch_state;
+                hooks.ordered_pre_solve(pair, &mut out, &mut latch);
+                out.latch_state = latch;
+                out.validate()?;
+                hooks::set_latch(&mut self.latches, sid_a, sid_b, out.latch_state);
+                if !out.enabled {
+                    self.disabled_pairs.push(ContactKey2d::new(a, b));
+                }
+            }
+            self.disabled_pairs.sort_unstable();
+        }
         for _ in 0..8 {
             let mut worst = 0.;
             for &(a, b) in &pairs[base..] {
+                if hooks.is_some()
+                    && self
+                        .disabled_pairs
+                        .binary_search(&ContactKey2d::new(a, b))
+                        .is_ok()
+                {
+                    continue;
+                }
                 let (sa, sb) = (&self.shapes[a as usize], &self.shapes[b as usize]);
                 let pose = |s: &ShapeRecord2d| {
                     let i = s.body_id.index as usize;
@@ -485,6 +523,7 @@ impl World2d {
         }
         pairs.truncate(base);
         self.candidate_pairs = pairs;
+        Ok(())
     }
 
     // Other bullets may now strike a body that stopped short of its
@@ -502,38 +541,45 @@ impl World2d {
             let q = state.delta_rot * body.transform.q * target.local_transform.q;
             let p = body.world_center + state.delta_pos + q.rotate(arm(target, body));
             let bounds = target.shape.compute_aabb(Transform2 { p, q });
+            let mut recast = |id| {
+                let moving = &self.shapes[id as usize];
+                let i = moving.body_id.index as usize;
+                if moving.is_sensor {
+                    return;
+                }
+                let st = self.motion(i).0;
+                let b = &self.bodies[i];
+                let path = Motion {
+                    center: b.world_center + st.delta_pos * t,
+                    rotation: Rot2::from_radians(st.signed_angle * t),
+                    delta: st.delta_pos * (1. - t),
+                    angle: st.signed_angle * (1. - t),
+                    elapsed: t,
+                    last: None,
+                };
+                let sweep = path.fixture(id, moving, b);
+                if let Some(mut hit) = self.fixture_impact(sweep, other, opt) {
+                    hit.hit.fraction = t + (1. - t) * hit.hit.fraction;
+                    hits.push(hit);
+                }
+            };
+            self.static_bvh.query_aabb_with(
+                Aabb2::new(bounds.min - opt.pad, bounds.max + opt.pad),
+                target.filter,
+                self.config.simd_mode,
+                &mut recast,
+            );
+            self.sleeping_bvh.query_aabb_with(
+                Aabb2::new(bounds.min - opt.pad, bounds.max + opt.pad),
+                target.filter,
+                self.config.simd_mode,
+                &mut recast,
+            );
             self.awake_bvh.query_aabb_with(
                 Aabb2::new(bounds.min - opt.pad, bounds.max + opt.pad),
                 target.filter,
                 self.config.simd_mode,
-                |id| {
-                    let moving = &self.shapes[id as usize];
-                    let i = moving.body_id.index as usize;
-                    if moving.is_sensor
-                        || self.sweep_blocked[i]
-                        || !self.body_slots.get(i).is_some_and(|s| {
-                            s.flags() & body_flags::IS_BULLET != 0
-                                && s.body_type() == BodyType::Dynamic
-                        })
-                    {
-                        return;
-                    }
-                    let st = self.motion(i).0;
-                    let b = &self.bodies[i];
-                    let path = Motion {
-                        center: b.world_center + st.delta_pos * t,
-                        rotation: Rot2::from_radians(st.signed_angle * t),
-                        delta: st.delta_pos * (1. - t),
-                        angle: st.signed_angle * (1. - t),
-                        elapsed: t,
-                        last: None,
-                    };
-                    let sweep = path.fixture(id, moving, b);
-                    if let Some(mut hit) = self.fixture_impact(sweep, other, opt) {
-                        hit.hit.fraction = t + (1. - t) * hit.hit.fraction;
-                        hits.push(hit);
-                    }
-                },
+                recast,
             );
         }
     }
@@ -575,23 +621,41 @@ impl World2d {
                     hits.push(hit)
                 }
             };
+            let mut query = |id| {
+                let candidate = &self.shapes[id as usize];
+                let i = candidate.body_id.index as usize;
+                let st = self.motion(i).0;
+                let q = st.delta_rot * self.bodies[i].transform.q * candidate.local_transform.q;
+                let tf = Transform2 {
+                    p: self.bodies[i].world_center
+                        + st.delta_pos
+                        + q.rotate(arm(candidate, &self.bodies[i])),
+                    q,
+                };
+                if !Aabb2::new(swept.min - opt.pad, swept.max + opt.pad)
+                    .intersects(candidate.shape.compute_aabb(tf))
+                {
+                    return;
+                }
+                visit(id);
+            };
             self.static_bvh.query_aabb_with(
                 swept,
                 moving.filter,
                 self.config.simd_mode,
-                &mut visit,
+                &mut query,
             );
             self.sleeping_bvh.query_aabb_with(
                 swept,
                 moving.filter,
                 self.config.simd_mode,
-                &mut visit,
+                &mut query,
             );
             self.awake_bvh.query_aabb_with(
                 Aabb2::new(swept.min - opt.pad, swept.max + opt.pad),
                 moving.filter,
                 self.config.simd_mode,
-                visit,
+                query,
             );
         }
     }

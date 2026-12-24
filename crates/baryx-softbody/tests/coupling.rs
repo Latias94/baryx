@@ -213,3 +213,35 @@ fn moving_box_pushes_a_hanging_sheet() {
         }
     }
 }
+
+#[test]
+fn shared_free_fall_has_no_lateral_spurious_impulse() {
+    let mut w = World3d::new();
+    w.set_gravity(-Vec3::Y * 10.).unwrap();
+    let body_id = w.create_body(BodyDesc3d::dynamic_at(Vec3::ZERO)).unwrap();
+    let mut shape = ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap()));
+    shape.density = 1.;
+    w.attach_shape(body_id, shape).unwrap();
+    let mut s = point(&mut w, Vec3::Y * 0.6);
+    s.step_with_scheduler(&mut w, DT, &InlineScheduler).unwrap();
+    let body_velocity = w.body_velocity(body_id).unwrap().0;
+    assert!(body_velocity.x.abs() < 1e-4);
+    assert!(s.particle_positions()[0].x.abs() < 1e-6);
+}
+
+#[test]
+fn rotating_kinematic_bar_is_included_in_coupling_reach() {
+    let mut w = World3d::new();
+    w.set_gravity(Vec3::ZERO).unwrap();
+    let body_id = w.create_body(BodyDesc3d::kinematic_at(Vec3::ZERO)).unwrap();
+    let mut shape = ShapeDesc3d::new(Shape3d::Box(
+        Box3d::try_new(Vec3::new(2., 0.1, 0.5)).unwrap(),
+    ));
+    shape.density = 1.;
+    w.attach_shape(body_id, shape).unwrap();
+    let mut s = point(&mut w, Vec3::new(1., 0.2, 0.));
+    w.set_kinematic_target(body_id, Vec3::ZERO, Quat::from_axis_angle(Vec3::Z, 0.1))
+        .unwrap();
+    s.step(&mut w, DT).unwrap();
+    assert!(s.particle_positions()[0].y > 0.2);
+}

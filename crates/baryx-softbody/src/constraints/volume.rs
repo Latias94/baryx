@@ -50,11 +50,41 @@ pub(crate) fn solve(
         g = gradients(p);
     }
     if v <= 0. {
-        // A hard orientation barrier remains active even for compliant material.
-        project(x, w, ids, g, v - row.rest_volume * 0.1, 0., &mut 0.);
-        p = ids.map(|i| x[i]);
-        v = signed(p);
-        g = gradients(p);
+        // A bounded hard barrier pass makes recovery independent of material
+        // compliance. Recompute the Jacobian after every correction.
+        let mut barrier_lambda = 0.;
+        for _ in 0..4 {
+            project(
+                x,
+                w,
+                ids,
+                g,
+                v - row.rest_volume * 0.1,
+                0.,
+                hh,
+                &mut barrier_lambda,
+            );
+            p = ids.map(|i| x[i]);
+            v = signed(p);
+            g = gradients(p);
+            if v > 0. {
+                break;
+            }
+        }
+        if v <= 0. {
+            let offset = ids
+                .iter()
+                .find(|&&i| w[i] == 0.)
+                .map_or(Vec3::ZERO, |&i| x[i] - rest[i]);
+            for i in ids {
+                if w[i] > 0. {
+                    x[i] = rest[i] + offset;
+                }
+            }
+            p = ids.map(|i| x[i]);
+            v = signed(p);
+            g = gradients(p);
+        }
     }
     project(
         x,
@@ -62,7 +92,8 @@ pub(crate) fn solve(
         ids,
         g,
         v - row.rest_volume,
-        row.compliance / hh,
+        row.compliance,
+        hh,
         lambda,
     );
 }

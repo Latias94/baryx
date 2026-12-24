@@ -224,6 +224,13 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
         require(wheels.len() == self.desc.wheels.len())?;
         let mut frame = self.shared.load()?;
         require(frame.prepared_tick != Some(world.step_index()))?;
+        if matches!(frame.controls, Controls::Tracked(_)) {
+            let side = wheels.len() / 2;
+            for bank in wheels.chunks_exact(side) {
+                let speed = bank.first().map_or(0., |w| w.angular_velocity);
+                require(bank.iter().all(|w| w.angular_velocity == speed))?;
+            }
+        }
         check_mobility(world, self.chassis, pose.p)?;
         let old = world
             .body_transform(self.chassis)
@@ -259,11 +266,20 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
         }
         let result = world.reconcile_body_state(self.chassis, pose, lin_vel, ang_vel, policy)?;
         if result == ReconcileOutcome::Teleported {
-            for wheel in frame.wheels.iter_mut().take(wheels.len()) {
+            for (wheel, desc) in frame
+                .wheels
+                .iter_mut()
+                .zip(&self.desc.wheels)
+                .take(wheels.len())
+            {
+                wheel.suspension_length = desc.suspension.rest_length;
+                wheel.compression = 0.;
+                wheel.world_wheel_transform =
+                    patch::mesh_pose(BodyPose3d::new(pose.p, q), *desc, wheel)?;
                 *wheel = WheelState3d {
                     angular_velocity: wheel.angular_velocity,
                     spin_angle: wheel.spin_angle,
-                    compression: wheel.compression,
+                    compression: 0.,
                     suspension_length: wheel.suspension_length,
                     steer_angle: wheel.steer_angle,
                     world_wheel_transform: wheel.world_wheel_transform,
