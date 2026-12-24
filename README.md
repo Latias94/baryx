@@ -23,11 +23,11 @@ Bit-exact fixed-step simulation across x86-64, AArch64, and WebAssembly—with w
 
 </div>
 
-| [3D · Stack impact](examples/hello_3d.rs) ([Play live ↗](https://frankorz.com/baryx/showcase/playground/?scene=pyramid)) | [Rollback · 0-bit exact replay](examples/rollback_netcode.rs) ([Play live ↗](https://frankorz.com/baryx/showcase/playground/?scene=rollback)) |
+| [3D · Stack impact](examples/hello_3d.rs) ([Play live ↗](https://frankorz.com/baryx/showcase/playground/?scene=pyramid)) | [2D · Rotating tumbler](examples/joints_and_terrain_2d.rs) ([Play live ↗](https://frankorz.com/baryx/showcase/playground/?scene=tumbler)) |
 | :---: | :---: |
-| ![A ball strikes a settling pyramid of boxes. Coral points mark contacts.](docs/assets/gifs/pyramid-3d.gif) | ![An alternate impulse changes the hash. Restoring the snapshot and replaying the original input matches the reference.](docs/assets/gifs/rollback-replay.gif) |
-| **[Character · Stairs & moving lift](examples/character_virtual.rs)** ([Play live ↗](https://frankorz.com/baryx/showcase/playground/?scene=character)) | **[Vehicle · 4-wheel suspension](examples/vehicle_3d.rs)** ([Play live ↗](https://frankorz.com/baryx/showcase/playground/?scene=vehicle)) |
-| ![A virtual capsule climbs four steps and rides a moving platform.](docs/assets/gifs/character-stairs.gif) | ![Four virtual wheels compress over speed bumps with Ackermann steering.](docs/assets/gifs/vehicle-3d.gif) |
+| ![A ball strikes a settling pyramid of boxes. Coral points mark contacts.](docs/assets/gifs/pyramid-3d.gif) | ![A rotating drum mixes 2D boxes, circles, and capsules.](docs/assets/gifs/tumbler-2d.gif) |
+| **[Rollback · 0-bit exact replay](examples/rollback_netcode.rs)** ([Play live ↗](https://frankorz.com/baryx/showcase/playground/?scene=rollback)) | **[Character · Stairs & moving lift](examples/character_virtual.rs)** ([Play live ↗](https://frankorz.com/baryx/showcase/playground/?scene=character)) |
+| ![An alternate impulse changes the hash. Restoring the snapshot and replaying the original input matches the reference.](docs/assets/gifs/rollback-replay.gif) | ![A virtual capsule climbs four steps and rides a moving platform.](docs/assets/gifs/character-stairs.gif) |
 
 All recordings are generated directly from Baryx's `DebugDraw` callbacks ([tools/record-gifs](tools/record-gifs/)). The rollback HUD checks all 32 bytes of the internal BLAKE3 state digest at every tick.
 
@@ -36,7 +36,8 @@ All recordings are generated directly from Baryx's `DebugDraw` callbacks ([tools
 - **SIMD stays on during rollback.** Bit-identical simulation across `Scalar4`, `Sse2`, `Avx2` (8-wide), `Neon`, and `Wasm128`, and across 1–16 worker threads for identical fixed inputs and configuration—verified across Windows x86-64, Apple Silicon AArch64, and WebAssembly.
 - **Pay only for the crates you ship.** `baryx-2d` and `baryx-3d` are dimension-isolated (`#![no_std]` + `alloc`), `#![forbid(unsafe_code)]` covers 9 of the 11 libraries (the remaining SIMD and disjoint-slice internals pass Miri with 0 UB), and there is no C++ toolchain or mandatory ECS coupling.
 - **Zero-allocation steady state & fast rewind.** Two-tier copy-on-write snapshots (`capture_snapshot`, `restore_snapshot`, `RollbackRing`) share unchanged pages. Once pools and scratch buffers are warmed, stepping, rollback, and ray/sweep queries perform zero heap allocations.
-- **Open-world coordinates without sacrificing SIMD.** Rebase `f32` worlds with `shift_origin(delta)` or enable `f64-world` (`World2dF64` / `World3dF64`) for double-precision absolute positions with `f32` local solving, background static terrain chunk streaming, and built-in relative-origin readback.
+- **First-class 2D & 3D geometry and terrain.** `baryx-2d` pairs an 8-wide SIMD contact & revolute-joint solver with ghost-vertex `ChainSegment2d` terrain, one-way platforms, and `World2d::shift_origin`; `baryx-3d` adds active-edge `TriMesh3d` (with 1-ring ghost halos), perforated `HeightField3d`, native **`VoxelGrid3d`** (6-face internal culling, 12-edge seam suppression, per-voxel materials, and `4×4×4` BVH4), baked `ScaledShape3d`, Featherstone articulations, and custom `UserConstraint3d` rows.
+- **Open-world coordinates without sacrificing SIMD.** Rebase `f32` worlds with `shift_origin(delta)` or enable `f64-world` (`World2dF64` / `World3dF64`) for double-precision absolute positions with `f32` local solving, background static terrain/voxel chunk streaming, and built-in relative-origin readback.
 - **Gameplay controllers out of the box.** Composable `baryx-character` (`CharacterVirtual2d`/`3d`), `baryx-vehicle` (ray/sphere/cylinder wheel probes, Ackermann steering, differentials), and `baryx-ragdoll` (preallocated pools, active pose drives, and Featherstone `ArticulatedRagdoll3d`).
 - **Standalone deterministic math (`verim`).** [verim](crates/verim/README.md) ships separately with `#![no_std]`, zero allocator, zero mandatory dependencies, MSRV 1.85, wide-SIMD transcendentals, and 4-byte quaternion quantization—ready for lockstep netcode and animation pipelines.
 
@@ -46,6 +47,7 @@ Requires Rust **1.88+** (`verim` alone supports Rust **1.85+**). From a checkout
 
 ```sh
 cargo run --locked --example hello_2d
+cargo run --locked --features character --example joints_and_terrain_2d
 cargo run --locked --example hello_3d
 ```
 
@@ -95,7 +97,7 @@ fn main() -> Result<(), PhysicsError> {
 
 ## Benchmarks
 
-Sequential idle-CPU release measurements from the [cross-engine benchmark suite](bench/compare/) (Windows x64, 8C/16T AVX2, Rust 1.100.0; physics suite on commit `290d78d`). All seven engine columns share one C17 fixture generator and an independent `f64` stability oracle. **Lower is faster**; **`FAIL`** means the engine violated the shared penetration, drift, joint, tunnel, or sleep gate (not a crash) and is excluded from winners.
+Sequential idle-CPU release measurements from the [cross-engine benchmark suite](bench/compare/) (Windows x64, 8C/16T AVX2, Rust 1.100.0, `v0.1.0` codebase). All seven engine columns share one C17 fixture generator and an independent `f64` stability oracle. **Lower is faster**; **`FAIL`** means the engine violated the shared penetration, drift, joint, tunnel, or sleep gate (not a crash) and is excluded from winners.
 
 ### Physics pass-rate summary (Tier-1 stability-gated workloads)
 
@@ -108,18 +110,18 @@ Sequential idle-CPU release measurements from the [cross-engine benchmark suite]
 
 | Workload | Threads | Baryx | Passing field medians (for context) |
 | --- | ---: | ---: | --- |
-| `2D-JointGrid-10k` (19.8k joints) | 1T / 8T | **2.92** / 2.29 ms | **#1 at 1T** (Box2D 6.18 / **1.48** ms; Rapier2D FAIL) |
-| `2D-HeavyOnLight-100` (100:1) | 1T | **0.164 ms** | **Only passing 2D engine** (Box2D & Rapier2D FAIL) |
-| `2D-CCD-Wall` (10k bullets) | 1T | **13.39 ms** | **Only passing 2D engine** (Box2D & Rapier2D FAIL) |
-| `2D-Pyramid-500` / `Sleeping-10k` | 1T | 0.328 / 0.066 ms | Beats Rapier2D (0.370 / FAIL); Box2D **0.128 / 0.039** ms |
-| `2D-Raycast-10k` / `BoxOverlap-10k` | 1T | **261** / 206 ns | **#1 raycast** (Rapier2D 341 / **185**, Box2D 402 / 474 ns) |
-| `3D-HeavyOnLight-100` (100:1) | 1T / 8T | **0.505 / 0.326 ms** | **Only passing 3D engine** (all 4 competitors FAIL) |
-| `3D-Sleeping-50k` (50k sleep) | 1T | 0.442 ms | Beats PhysX (0.549) & Jolt (0.868); Box3D **0.207**; Rapier3D FAIL |
-| `3D-CCD-Wall` (10k bullets) | 1T | 17.28 ms | Beats PhysX (31.27); Jolt **10.71**; Box3D & Rapier3D FAIL |
-| `3D-ManyIslands-4k` (4k bodies) | 1T / 8T | **5.44** / 2.47 ms | 1T beats Jolt (6.38) & Box3D (17.19); 8T Jolt **1.29**, PhysX 1.36 |
-| `3D-Pyramid-5k` (5k boxes) | 8T | 6.11 ms | Tightest stack precision (**1.05 mm**); Box3D **2.65**, PhysX 3.30, Jolt 4.07, Rapier3D 4.86 |
-| `3D-MeshDrop-4k` (32k-tri mesh) | 8T | 15.60 ms | 0 escapes PASS (Jolt FAIL); Box3D **0.84**, PhysX 2.50, Rapier3D 3.04 |
-| `3D-Raycast-50k` / `BoxOverlap-50k` | 1T | 576 / 684 ns | Ray beats Rapier3D (593), Jolt (728), Box3D (819); PhysX **490** / 520 |
+| `2D-JointGrid-10k` (19.8k joints) | 1T / 8T | **2.56** / 1.91 ms | **#1 at 1T** (2.36× Box2D 6.04 / **1.44** ms; Rapier2D FAIL) |
+| `2D-HeavyOnLight-100` (100:1) | 1T | **0.151 ms** | **Only passing 2D engine** (Box2D & Rapier2D FAIL) |
+| `2D-CCD-Wall` (10k bullets) | 1T | **15.86 ms** | **Only passing 2D engine** (Box2D & Rapier2D FAIL) |
+| `2D-Pyramid-500` / `Sleeping-10k` | 1T | 0.294 / 0.057 ms | Beats Rapier2D (0.345 / FAIL); Box2D **0.166 / 0.035** ms |
+| `2D-Raycast-10k` / `BoxOverlap-10k` | 1T | **251 / 153 ns** | **#1 in both** (Rapier2D 257 / 179, Box2D 332 / 442 ns) |
+| `3D-HeavyOnLight-100` (100:1) | 1T / 8T | **0.524 / 0.278 ms** | **Only passing 3D engine** (all 4 competitors FAIL) |
+| `3D-Sleeping-50k` (50k sleep) | 1T | 0.264 ms | ~2× faster than PhysX (0.514) & Jolt (0.544); Box3D **0.104**; Rapier3D FAIL |
+| `3D-Pyramid-5k` (5k boxes) | 8T | 3.60 ms | Beats Rapier3D (3.93) & Jolt (3.93) with **1.04 mm** pen; Box3D **1.96**, PhysX 2.62 |
+| `3D-CCD-Wall` (10k bullets) | 1T | 20.32 ms | Beats PhysX (29.17); Jolt **9.59**; Box3D & Rapier3D FAIL |
+| `3D-ManyIslands-4k` (4k bodies) | 1T / 8T | 6.92 / 2.30 ms | Jolt **4.26 / 1.13**, PhysX 4.31 / 1.23, Box3D 4.91 / 1.39, Rapier3D 5.67 / 1.31 |
+| `3D-MeshDrop-4k` (32k-tri mesh) | 8T | 12.64 ms | 0 escapes PASS (Jolt FAIL); Box3D **0.81**, PhysX 1.49, Rapier3D 2.01 |
+| `3D-Raycast-50k` / `BoxOverlap-50k` | 1T | 364 / 477 ns | Ray beats PhysX (382), Jolt (440), Box3D (699); Rapier3D **364** / 440; PhysX **420** |
 
 ### Standalone `verim` math (`verim-bench`, ns/op, 16,384 items/batch)
 
@@ -135,7 +137,7 @@ Sequential idle-CPU release measurements from the [cross-engine benchmark suite]
 
 Full methodology, p99 tail metrics, quantization timings (`u32` pack/unpack **13.1 / 6.9 ns**), and reproduction commands live in the [Benchmark Methodology Guide](https://frankorz.com/baryx/benchmarks/overview/).
 
-**Transparent roadmap (`v0.2` focus)**: `3D-JointGrid-10k` and `3D-OneIsland-4k` (porting the 8-wide SIMD rigid joint path from `baryx-2d` to `baryx-3d`), dense `TriMesh` narrowphase throughput (`3D-MeshDrop-4k` / `3D-RayMesh-128k`), and 8-thread scaling & `3D-Pyramid-5k` p99 tail latency.
+**Transparent roadmap (`v0.2` focus)**: `3D-JointGrid-10k` and `3D-OneIsland-4k` (porting the 8-wide SIMD rigid joint path from `baryx-2d` to `baryx-3d`), dense `TriMesh` narrowphase throughput (`3D-MeshDrop-4k` / `3D-RayMesh-128k`), and 3D joint-island throughput (`3D-ManyIslands-4k`).
 
 [Full benchmark methodology](website/src/content/docs/benchmarks/overview.mdx) · [`verim` math benchmarks](crates/verim/README.md#performance) · [Fixtures & gates](bench/README.md) · [Cross-engine harness](bench/compare/README.md)
 
@@ -152,7 +154,7 @@ The 11 publishable crates form a strict DAG from zero-dependency math at depth 0
 | 3 | [baryx-2d](crates/baryx-2d/) | 2D rigid-body world, 8-wide SIMD contacts & joints, CCD | 1.88 | Forbidden |
 | 3 | [baryx-3d](crates/baryx-3d/) | 3D rigid-body world, 6DOF joints, streaming, articulations | 1.88 | Forbidden |
 | 2 | [baryx-geom2d](crates/baryx-geom2d/) | Stateless 2D shapes, manifolds, rays, and sweeps | 1.88 | Forbidden |
-| 2 | [baryx-geom3d](crates/baryx-geom3d/) | Stateless 3D shapes, active-edge TriMesh, heightfields, casts | 1.88 | Forbidden |
+| 2 | [baryx-geom3d](crates/baryx-geom3d/) | Stateless 3D shapes, active-edge TriMesh, heightfields, voxels, casts | 1.88 | Forbidden |
 | 2 | [baryx-core](crates/baryx-core/) | Scheduler, islands, 32-color graph, rollback rings | 1.88 | `disjoint` only (Miri) |
 | 1 | [baryx-foundation](crates/baryx-foundation/) | BVH4, min-heap `IdPool`, CoW pages, BLAKE3 digests | 1.88 | Forbidden |
 | 0 | [verim](crates/verim/) | Standalone `no_std`, zero-alloc deterministic math & SIMD | **1.85** | `simd` / `fp_guard` (Miri) |
@@ -188,8 +190,10 @@ Run any example with `cargo run --locked --all-features --example <name>` (or pa
 | Example | Min features | What it demonstrates |
 | --- | --- | --- |
 | [hello_2d](examples/hello_2d.rs) | `2d` | Sleeping 2D pyramid, contact events, and debug draw counts |
+| [joints_and_terrain_2d](examples/joints_and_terrain_2d.rs) | `2d,character` | Box2D-style `ChainSegment2d` hillside, 2D revolute bridge, motor, `CharacterVirtual2d`, and `shift_origin` |
 | [hello_3d](examples/hello_3d.rs) | `3d` | 3D pyramid and incremental `moved_bodies()` records |
 | [joints_3d](examples/joints_3d.rs) | `3d` | Pre-sagged revolute bridge, motorized rotor, and limited prismatic piston |
+| [custom_constraints](examples/custom_constraints.rs) | `3d` | Custom `UserConstraint3d` gear ratio, Atwood counterweight pulley, rack-and-pinion, and exact rollback |
 | [scene_queries](examples/scene_queries.rs) | `3d` | Rays, `started_inside` fallback projection, convex sweeps, and sensor overlaps |
 | [character_virtual](examples/character_virtual.rs) | `3d,character` | Stair climbing, slope limits, moving support, and mesh seams |
 | [vehicle_3d](examples/vehicle_3d.rs) | `3d,vehicle` | Ride height, wheel loads, Ackermann steering, and braking on bumps |
@@ -199,11 +203,16 @@ Run any example with `cargo run --locked --all-features --example <name>` (or pa
 | [ecs_custom_scheduler](examples/ecs_custom_scheduler.rs) | `3d` | Custom `TaskScheduler`, ordered `CommandBuffer`, and sparse ECS writeback |
 | [verim_simd_parity](crates/verim/examples/verim_simd_parity.rs) | None (`-p verim`) | Cross-backend SIMD bit parity and quaternion quantization |
 
-| [Joints · Revolute suspension bridge](examples/joints_3d.rs) ([Play live ↗](https://frankorz.com/baryx/showcase/playground/?scene=joints)) | [2D · Rotating tumbler](examples/hello_2d.rs) ([Play live ↗](https://frankorz.com/baryx/showcase/playground/?scene=tumbler)) |
+<details>
+<summary>More recordings (Joints bridge, 3D Vehicle, Active Ragdoll, 50 km f64)</summary>
+
+| [Joints · Revolute suspension bridge](examples/joints_3d.rs) ([Play live ↗](https://frankorz.com/baryx/showcase/playground/?scene=joints)) | [Vehicle · 4-wheel suspension](examples/vehicle_3d.rs) ([Play live ↗](https://frankorz.com/baryx/showcase/playground/?scene=vehicle)) |
 | :---: | :---: |
-| ![A seven-plank catenary revolute suspension bridge catches a heavy sphere.](docs/assets/gifs/joints-bridge.gif) | ![A rotating drum mixes boxes, circles and capsules.](docs/assets/gifs/tumbler-2d.gif) |
+| ![An eight-plank catenary revolute suspension bridge catches a heavy sphere.](docs/assets/gifs/joints-bridge.gif) | ![Four virtual wheels compress over speed bumps with Ackermann steering.](docs/assets/gifs/vehicle-3d.gif) |
 | **[Ragdoll · Passive vs active pose recovery](examples/ragdoll_active.rs)** ([Play live ↗](https://frankorz.com/baryx/showcase/playground/?scene=ragdoll)) | **[Large world · 50 km `f64` vs `f32`](examples/large_world_f64.rs)** |
 | ![One ragdoll stays down while the second recovers using joint motors and a pelvis spring.](docs/assets/gifs/ragdoll-active.gif) | ![Sub-centimeter motion with f64 positions compared with an unshifted f32 world.](docs/assets/gifs/large-world-f64.gif) |
+
+</details>
 
 ## Documentation & contributing
 

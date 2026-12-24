@@ -8,7 +8,7 @@ A fast step is useful only if the bodies stay where the fixture expects them. Th
 **How to read these tables**
 - **Lower is faster** in every timing cell (`p50 / p99 ms` per step for simulation; `ns` per query for queries; `ns` per item for `verim`).
 - **`FAIL` means the stability oracle disqualified the run**, not a crash: the engine exceeded the shared penetration, drift, joint error, tunneling, or sleep-partition threshold (for example, `≤ 10 mm` stack penetration and `≤ 0.1 m` drift, or zero bullet tunnels). Disqualified runs are excluded from bolded timing winners.
-- **Test machine**: Windows x64, 8C/16T AVX2, Rust 1.100.0, sequential idle-CPU release runs (core profile: 60 warm-up ticks, 120 timed ticks, 60 tail ticks, 9 query batches of 10,000 queries; physics suite captured at commit `290d78d`).
+- **Test machine**: Windows x64, 8C/16T AVX2, Rust 1.100.0, sequential idle-CPU release runs on the `v0.1.0` codebase (core profile: 60 warm-up ticks, 120 timed ticks, 60 tail ticks, 9 query batches of 10,000 queries; medians across three sequential runs for Rust/PhysX adapters and clean single-process idle runs for Jolt, Box3D, and Box2D).
 
 ## Stability pass-rate summary
 
@@ -23,44 +23,44 @@ Before comparing raw speed, compare how many of the shared Tier-1 stability-gate
 
 | Scenario | What it tests | Baryx 3D | Rapier 3D 0.36.1 | PhysX 5.1.3 TGS | Jolt 5.7.0 | Box3D 0.2.0 |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| `3D-Pyramid-5k` | 16-layer pyramid, 5,000 boxes | 6.11 / 108.71 | 4.86 / 6.29 | 3.30 / 3.81 | 4.07 / 4.95 | **2.65 / 8.14** |
-| `3D-ManyIslands-4k` | 256 islands, 4,096 bodies, 6.4k joints | 2.47 / 4.40 | 1.96 / 2.61 | 1.36 / 2.00 | **1.29 / 1.81** | 34.91 / 106.56 |
-| `3D-Sleeping-50k` (1T) | 50,000 sleeping + 200 awake | 0.442 / 27.90 | FAIL | 0.549 / 1.20 | 0.868 / 11.21 | **0.207 / 39.76** |
-| `3D-HeavyOnLight-100` | 256 stacks, 100:1 mass ratio | **0.326 / 0.52** | FAIL | FAIL | FAIL | FAIL |
-| `3D-CCD-Wall` (1T) | 10,000 high-speed bullets vs 20 mm wall | 17.28 / 17.28 | FAIL | 31.27 / 31.27 | **10.71 / 10.71** | FAIL |
-| `3D-MeshDrop-4k` | 4,096 boxes onto 32k-tri terrain | 15.60 / 18.35 | 3.04 / 8.81 | 2.50 / 4.61 | FAIL | **0.84 / 1.35** |
-| `3D-JointGrid-10k` | 100×100 cloth-like grid, 19.8k joints | FAIL | FAIL | FAIL | FAIL | **119.81 / 1063.3** |
-| `3D-OneIsland-4k` | Single coupled 4k-body joint island | FAIL | 4.00 / 5.82 | FAIL | FAIL | **3.85 / 8.36** |
+| `3D-Pyramid-5k` | 16-layer pyramid, 5,000 boxes | 3.60 / 5.02 | 3.93 / 5.21 | 2.62 / 3.78 | 3.93 / 4.93 | **1.96 / 3.23** |
+| `3D-ManyIslands-4k` | 256 islands, 4,096 bodies, 6.4k joints | 2.30 / 3.54 | 1.31 / 2.23 | 1.23 / 1.84 | **1.13 / 1.70** | 1.39 / 1.99 |
+| `3D-Sleeping-50k` (1T) | 50,000 sleeping + 200 awake | 0.264 / 0.454 | FAIL | 0.514 / 0.960 | 0.544 / 0.887 | **0.104 / 0.247** |
+| `3D-HeavyOnLight-100` | 256 stacks, 100:1 mass ratio | **0.278 / 0.613** | FAIL | FAIL | FAIL | FAIL |
+| `3D-CCD-Wall` (1T) | 10,000 high-speed bullets vs 20 mm wall | 20.32 / 20.32 | FAIL | 29.17 / 29.17 | **9.59 / 9.59** | FAIL |
+| `3D-MeshDrop-4k` | 4,096 boxes onto 32k-tri terrain | 12.64 / 15.31 | 2.01 / 7.07 | 1.49 / 2.83 | FAIL | **0.81 / 1.18** |
+| `3D-JointGrid-10k` | 100×100 cloth-like grid, 19.8k joints | FAIL | FAIL | FAIL | FAIL | **4.01 / 5.66** |
+| `3D-OneIsland-4k` | Single coupled 4k-body joint island | FAIL | **2.81 / 3.84** | FAIL | FAIL | 3.04 / 6.69 |
 
 **Key nuances & known `v0.1` gaps in 3D**
-- **1-thread strength vs 8-thread gap**: At 1 thread on `3D-ManyIslands-4k`, Baryx runs **5.44 ms** (ahead of Jolt 6.38 ms and Box3D 17.19 ms), and `3D-RainChurn-2k` 1T mutation cost is **123.8 µs** (ahead of Jolt 225.9 µs, Box3D 275.8 µs, and PhysX 528.4 µs). Scaling to 8 threads and eliminating the `3D-Pyramid-5k` 108.7 ms p99 spike are primary `v0.2` targets.
-- **3D joint nets & dense meshes**: `3D-JointGrid-10k` / `3D-OneIsland-4k` fail because the 8-wide SIMD joint solver shipped in `baryx-2d` has not yet been ported to `baryx-3d`, and `3D-MeshDrop-4k` narrowphase (15.60 ms, 0 escapes) leaves ~5×–10× headroom against C++ engines.
-- **Four all-engine stress fixtures** (`3D-Stacks-5k`, `3D-Tumbler-2k`, `3D-MixedMesh-2k`, `3D-RainChurn-2k`): All five 3D engines fail the tight core quality gate on these four workloads. On `3D-Stacks-5k` (100 towers of 50 boxes), Baryx records the tightest precision of all five engines (**7.13 mm** penetration / **0.177 m** drift vs 27.3 mm / 0.688 m for Box3D & Rapier3D, 63.7 mm / 2.32 m for PhysX TGS, and 66.0 mm / 7.06 m for Jolt).
+- **Stack precision & clean scaling**: On `3D-Pyramid-5k`, Baryx outperforms both Rapier3D (`3.93 ms`) and Jolt (`3.93 ms`) at 8 threads (`3.60 / 5.02 ms`, 1T `13.01 ms` vs Rapier3D `13.29 ms` and Jolt `15.04 ms`) while keeping peak stack penetration at **1.04 mm** (vs 3.13 mm Box3D, 3.16 mm Rapier3D, 7.22 mm PhysX, and 7.43 mm Jolt). On `3D-Sleeping-50k`, Baryx (`0.264 / 0.454 ms`) runs ~2× faster than both PhysX and Jolt.
+- **3D joint nets & dense meshes**: `3D-JointGrid-10k` and `3D-OneIsland-4k` fail because the 8-wide SIMD joint solver shipped in `baryx-2d` has not yet been ported to `baryx-3d` (and per-substep rotating lever-arm recomputation on `3D-ManyIslands-4k` runs 2.30 ms at 8T / 6.92 ms at 1T). `3D-MeshDrop-4k` narrowphase (`12.64 ms`, 0 escapes) leaves ~6×–15× headroom against C++ engines. Both are primary `v0.2` targets.
+- **Four all-engine stress fixtures** (`3D-Stacks-5k`, `3D-Tumbler-2k`, `3D-MixedMesh-2k`, `3D-RainChurn-2k`): All five 3D engines fail the tight core quality gate on these four workloads. On `3D-Stacks-5k` (100 towers of 50 boxes), Baryx records the tightest precision of all five engines (**7.13 mm** penetration / **0.177 m** drift vs 27.3 mm / 0.688 m for Box3D & Rapier3D, 63.6 mm / 2.32 m for PhysX TGS, and 66.0 mm / 7.06 m for Jolt).
 
 ## 2D simulation (`p50 / p99 ms` per step)
 
 | Scenario | Threads | What it tests | Baryx 2D | Rapier 2D 0.36.1 | Box2D 3.3.0 |
 | --- | ---: | --- | ---: | ---: | ---: |
-| `2D-JointGrid-10k` | 1T | 19.8k revolute joints | **2.92 / 4.34** | FAIL | 6.18 / 10.01 |
-| `2D-JointGrid-10k` | 8T | 19.8k revolute joints (parallel) | 2.29 / 3.07 | FAIL | **1.48 / 2.27** |
-| `2D-Pyramid-500` | 1T | 32-layer pyramid, 528 boxes | 0.328 / 0.450 | 0.370 / 0.567 | **0.128 / 0.250** |
-| `2D-Sleeping-10k` | 1T | 10,000 sleeping + 200 awake | 0.066 / 0.128 | FAIL | **0.039 / 0.053** |
-| `2D-HeavyOnLight-100` | 1T | 256 stacks, 100:1 mass ratio | **0.164 / 0.205** | FAIL | FAIL |
-| `2D-CCD-Wall` | 1T | 10,000 high-speed circles vs wall | **13.39 / 13.39** | FAIL | FAIL |
+| `2D-JointGrid-10k` | 1T | 19.8k revolute joints | **2.56 / 4.55** | FAIL | 6.04 / 10.26 |
+| `2D-JointGrid-10k` | 8T | 19.8k revolute joints (parallel) | 1.91 / 2.38 | FAIL | **1.44 / 2.23** |
+| `2D-Pyramid-500` | 1T | 32-layer pyramid, 528 boxes | 0.294 / 0.555 | 0.345 / 0.540 | **0.166 / 0.276** |
+| `2D-Sleeping-10k` | 1T | 10,000 sleeping + 200 awake | 0.057 / 0.130 | FAIL | **0.035 / 0.086** |
+| `2D-HeavyOnLight-100` | 1T | 256 stacks, 100:1 mass ratio | **0.151 / 0.235** | FAIL | FAIL |
+| `2D-CCD-Wall` | 1T | 10,000 high-speed circles vs wall | **15.86 / 15.86** | FAIL | FAIL |
 
-Baryx 2D posts the lowest `2D-RainChurn-1k` 1T mutation cost at **20.6 µs** (Rapier2D 32.0 µs, Box2D 48.2 µs) and beats Rapier2D across every passing row while trailing Box2D v3 (C17) on small box stacks and 8-thread joint-grid scaling.
+Baryx 2D beats Rapier2D across every passing simulation row and runs **2.36× faster than Box2D** on single-threaded `2D-JointGrid-10k`, while trailing Box2D v3 (C17) on small box stacks and 8-thread joint-grid scaling.
 
 ## Spatial queries (`ns` per query, 1 thread, 0 mismatches across all engines)
 
 | Scenario | Workload | Baryx | Rapier 0.36.1 | PhysX 5.1.3 | Jolt 5.7.0 | Box3D / Box2D |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| `3D-Raycast-50k` | 10k rays over 50k static shapes | 576.4 | 592.9 | **489.5** | 728.0 | 818.8 |
-| `3D-BoxOverlap-50k` | 10k AABB overlaps over 50k shapes | 683.6 | **506.7** | 520.0 | 1625.6 | 918.4 |
-| `3D-CapsuleSweep-50k` | 10k capsule sweeps over 50k shapes | 1339.2 | 1605.3 | **717.9** | 1006.8 | 1026.3 |
-| `3D-RayMesh-128k` | 10k rays over 128k-tri terrain | 829.6 | 599.9 | **299.9** | 454.3 | 615.2 |
-| `2D-Raycast-10k` | 10k rays over 10k static shapes | **261.5** | 340.8 | — | — | 402.0 |
-| `2D-BoxOverlap-10k` | 10k AABB overlaps over 10k shapes | 205.9 | **184.5** | — | — | 473.9 |
-| `2D-CapsuleSweep-10k` | 10k capsule sweeps over 10k shapes | 778.5 | **678.6** | — | — | 694.3 |
+| `3D-Raycast-50k` | 10k rays over 50k static shapes | 364.4 | **363.8** | 382.4 | 440.1 | 698.8 |
+| `3D-BoxOverlap-50k` | 10k AABB overlaps over 50k shapes | 476.9 | 440.0 | **419.7** | 851.0 | 744.1 |
+| `3D-CapsuleSweep-50k` | 10k capsule sweeps over 50k shapes | 1181.8 | 1468.3 | **683.5** | 712.9 | 1424.7 |
+| `3D-RayMesh-128k` | 10k rays over 128k-tri terrain | 639.7 | 361.6 | **296.3** | 369.3 | 450.6 |
+| `2D-Raycast-10k` | 10k rays over 10k static shapes | **251.0** | 256.8 | — | — | 332.4 |
+| `2D-BoxOverlap-10k` | 10k AABB overlaps over 10k shapes | **152.8** | 179.2 | — | — | 441.9 |
+| `2D-CapsuleSweep-10k` | 10k capsule sweeps over 10k shapes | 687.0 | 618.8 | — | — | **521.9** |
 
 ## Verim math (`verim-bench`)
 

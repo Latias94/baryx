@@ -44,6 +44,6 @@ fn hull(w: &mut World3d) -> Result<BodyId, PhysicsError> {
 }
 ```
 
-## Terrain and active edges
+## Terrain, voxels, and active edges
 
-Use static `TriMesh3d` for irregular surfaces and `HeightField3d` for sampled grids. Active edges distinguish exposed boundaries and sharp features from internal triangle seams. Share vertex indices and keep winding consistent. Duplicated borders and cracks can still catch a moving capsule. Test seams with shallow sweeps before [streaming terrain](/baryx/determinism/large-worlds/).
+Use static `TriMesh3d` for irregular surfaces, `HeightField3d` for sampled terrain grids, and **`VoxelGrid3d`** for blocky 3D occupancy grids (with 6-face internal face culling, 12-edge flat-seam suppression, optional per-voxel `u16` material IDs, `4×4×4` block BVH4 acceleration, and signed `ScaledShape3d` reflections). Active edges distinguish exposed boundaries and sharp features from internal triangle seams. Share vertex indices and keep winding consistent. Duplicated borders and cracks can still catch a moving capsule. Test seams with shallow sweeps before [streaming terrain](/baryx/determinism/large-worlds/).

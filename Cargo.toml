@@ -121,6 +121,10 @@ name = "hello_2d"
 required-features = ["2d"]
 
 [[example]]
+name = "joints_and_terrain_2d"
+required-features = ["2d", "character"]
+
+[[example]]
 name = "hello_3d"
 required-features = ["3d"]
 
@@ -154,6 +158,10 @@ required-features = ["3d"]
 
 [[example]]
 name = "scene_queries"
+required-features = ["3d"]
+
+[[example]]
+name = "custom_constraints"
 required-features = ["3d"]
 
 [profile.dev.package."*"]

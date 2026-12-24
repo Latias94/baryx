@@ -4,8 +4,10 @@ import { resolve } from 'node:path';
 // [name, title, summary, features, guide, gif, playgroundSlug]
 const examples = [
   ['hello_2d', '2D pyramid & tumbler', 'Inspect sleeping stacks, contact events, and 2D motion records.', '', 'getting-started/quickstart-2d', 'tumbler-2d', 'tumbler'],
+  ['joints_and_terrain_2d', '2D terrain, bridge & character', 'Combine ChainSegment2d hills, a 2D revolute bridge, motor, CharacterVirtual2d, and shift_origin.', 'character', 'getting-started/quickstart-2d', '', ''],
   ['hello_3d', '3D pyramid', 'Follow a 3D box stack through fixed ticks and incremental moves.', '', 'getting-started/quickstart-3d', 'pyramid-3d', 'pyramid'],
   ['joints_3d', 'Joints, hinges & motors', 'Combine a revolute bridge, a powered rotor, and a limited prismatic piston.', '', 'simulation/joints', 'joints-bridge', 'joints'],
+  ['custom_constraints', 'Custom mechanical constraints', 'Build a gear ratio, Atwood pulley, and rack-and-pinion with UserConstraint3d and exact rollback.', '', 'simulation/joints', '', ''],
   ['scene_queries', 'Scene queries & sensors', 'Run rays, inside-solid fallback projection, convex sweeps, and sensor overlaps.', '', 'simulation/scene-queries', '', ''],
   ['character_virtual', 'Character traversal', 'Navigate stairs, slopes, mesh seams, and a moving support.', 'character', 'extensions/character-virtual', 'character-stairs', 'character'],
   ['vehicle_3d', 'Suspension and steering', 'Drive four virtual wheels over uneven bumps with Ackermann steering.', 'vehicle', 'extensions/vehicle', 'vehicle-3d', 'vehicle'],

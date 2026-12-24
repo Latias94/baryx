@@ -21,7 +21,7 @@ concurrency:
   group: update-caches-${{ github.ref }}
   cancel-in-progress: false
 
-# Keep these settings and the six shared keys in sync with ci.yml.
+# Keep these settings and the five shared keys in sync with ci.yml.
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
@@ -73,8 +73,6 @@ jobs:
             pool: ci-linux-test
           - os: windows-latest
             pool: ci-windows-test
-          - os: macos-latest
-            pool: ci-macos-test
     steps:
       - uses: actions/checkout@v4
         with:

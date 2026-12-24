@@ -20,7 +20,7 @@ Enabling `f64-world` adds types without changing `World3d`. For a floating origi
 
 ## Stream a height field
 
-1. Enable `3d` and `f64-world`. Define a host helper called `prepare_static_batch`. The engine supplies `prepare_static_chunk_heightfield` and `prepare_static_chunk_mesh`.
+1. Enable `3d` and `f64-world`. Define a host helper called `prepare_static_batch`. The engine supplies `prepare_static_chunk_heightfield`, `prepare_static_chunk_voxels`, and `prepare_static_chunk_mesh`.
 2. Build immutable blobs on an I/O worker. Keep the authoritative tick, chunk key and revision independent of completion order.
 3. Commit the due batch on the world thread. Refresh queries before reading it.
 

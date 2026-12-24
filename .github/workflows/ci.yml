@@ -4,6 +4,12 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+    inputs:
+      include_macos:
+        description: Also run the macOS arm64 test matrix (recommended before releases)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -86,6 +92,7 @@ jobs:
         run: |
           cargo nextest run --locked --manifest-path tools/solver-lab/Cargo.toml --config-file .config/nextest.toml --profile ci
           cargo check --locked --manifest-path bench/Cargo.toml --all-targets
+          cargo test --locked --manifest-path website/wasm-demo/Cargo.toml --lib
 
   wasm:
     name: WASM and bare-metal no_std targets
@@ -173,8 +180,6 @@ jobs:
             pool: ci-linux-test
           - os: windows-latest
             pool: ci-windows-test
-          - os: macos-latest
-            pool: ci-macos-test
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -210,7 +215,7 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         shell: bash
         run: |
-          for ex in hello_2d hello_3d character_virtual vehicle_3d ragdoll_active joints_3d scene_queries rollback_netcode large_world_f64 ecs_custom_scheduler; do
+          for ex in hello_2d joints_and_terrain_2d hello_3d character_virtual vehicle_3d ragdoll_active joints_3d scene_queries custom_constraints rollback_netcode large_world_f64 ecs_custom_scheduler; do
             cargo run --locked --all-features --example "$ex"
           done
           cargo run --locked -p verim --example verim_simd_parity
@@ -241,3 +246,36 @@ jobs:
 
       - name: Run Miri on verim and baryx-core libraries
         run: cargo miri test --locked --lib -p verim -p baryx-core
+
+  test-macos:
+    name: Test (macos-latest, on-demand)
+    if: github.event_name == 'workflow_dispatch' && inputs.include_macos
+    runs-on: macos-latest
+    timeout-minutes: 35
+    steps:
+      - *checkout
+      - *toolchain
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v0-rust
+          shared-key: ci-macos-test
+          cache-workspace-crates: false
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: false
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+
+      - name: Clippy workspace
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+
+      - name: Nextest workspace
+        run: cargo nextest run --locked --workspace --profile ci --all-features
+
+      - name: Release determinism and stateful contract gate
+        run: |
+          cargo test --locked --release -p verim --test contracts
+          cargo test --locked --release --all-features --test contracts
