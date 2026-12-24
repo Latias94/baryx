@@ -1,0 +1,50 @@
+---
+title: "Debug drawing"
+description: "Collect immediate-mode geometry from the world and project it into your renderer once per frame."
+---
+import Preview from '../../../components/Preview.astro';
+
+Collect immediate-mode geometry from the world and project it into your renderer once per frame.
+
+<Preview name="ecs_custom_scheduler" flow="Debug flags|Collect vertices|Project to pixels" />
+
+## Pick layers
+
+| Layer | Recipe setting | Inspect |
+| --- | --- | --- |
+| `bodies`, `sensors` | On | Fixture outlines and centers |
+| `joints`, `contacts` | On | Anchor gaps and witness normals |
+| `aabbs`, `bvh` | Off | Enable to inspect bounds and tree nodes |
+
+## Share a sink
+
+1. Use both dimensions for this recipe. Convert 2D positions to the XY plane. Colors are packed RGBA with red in the most significant byte.
+2. Clear and reuse storage each frame. Keep marker diameters in screen space.
+3. After stepping, pass the sink to `debug_draw`. For large positions use `debug_draw_relative_to` in 3D before narrowing.
+
+```rust
+use baryx::{d2::{DebugDraw2d, Vec2}, d3::*};
+
+#[derive(Default)]
+struct Overlay {
+    lines: Vec<(Vec3, Vec3, u32)>,
+    markers: Vec<(Vec3, f32, u32)>,
+}
+impl DebugDraw3d for Overlay {
+    fn line(&mut self, a: Vec3, b: Vec3, c: u32) { self.lines.push((a, b, c)); }
+    fn point(&mut self, p: Vec3, s: f32, c: u32) { self.markers.push((p, s, c)); }
+}
+fn xy(p: Vec2) -> Vec3 { Vec3::new(p.x, p.y, 0.) }
+impl DebugDraw2d for Overlay {
+    fn line(&mut self, a: Vec2, b: Vec2, c: u32) { self.lines.push((xy(a), xy(b), c)); }
+    fn point(&mut self, p: Vec2, s: f32, c: u32) { self.markers.push((xy(p), s, c)); }
+}
+fn draw(w: &World3d, overlay: &mut Overlay) {
+    overlay.lines.clear();
+    overlay.markers.clear();
+    let layers = DebugDrawFlags { bvh: false, aabbs: false, ..DebugDrawFlags::ALL };
+    w.debug_draw(layers, overlay);
+}
+```
+
+Use `visit_bodies`, `visit_shapes` and `visit_joints` for custom glyphs. `visit_contact_manifolds` reads cached patches. `visit_bvh_nodes` sees published trees, so sync after edits. Drawing the whole hierarchy can dominate frame cost. Toggle one layer at a time in the [playground](/baryx/showcase/playground/).

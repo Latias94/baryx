@@ -1,0 +1,25 @@
+---
+title: Baryx
+description: Build deterministic 2D and 3D physics simulations in Rust, then rewind and replay them in your browser.
+template: splash
+---
+import Playground from '../../components/Playground.astro';
+
+<div class="splash">
+  <div>
+    <p class="kicker">Baryx / Rust physics</p>
+    <h1>Same inputs.<br/><em>Same physics.</em></h1>
+    <p class="intro">Build a 2D or 3D world in Rust. Step it across CPU architectures, rewind a collision, and check every replay against a BLAKE3 digest.</p>
+    <nav class="actions" aria-label="Explore Baryx">
+      <a href="/baryx/getting-started/installation/">Get Started →</a>
+      <a href="/baryx/showcase/playground/">Try Live WASM Playground</a>
+      <a href="/baryx/api/baryx/">API Reference ↗</a>
+    </nav>
+  </div>
+  <Playground mini />
+</div>
+<div class="features">
+  <a href="/baryx/simulation/worlds-and-stepping/"><span class="feature-id">01 / Simulate</span><strong>One fixed tick</strong>Follow a body from creation through TGS Soft contact solving to a render transform.</a>
+  <a href="/baryx/extensions/character-virtual/"><span class="feature-id">02 / Control</span><strong>From stairs to suspension</strong>Give a character a moving floor, tune a tire, or drive a ragdoll toward a pose.</a>
+  <a href="/baryx/determinism/rollback-snapshots/"><span class="feature-id">03 / Rewind</span><strong>Replay late inputs</strong>Share cold state across snapshots and compare the same tick after a correction.</a>
+</div>

@@ -1,0 +1,37 @@
+---
+title: "Troubleshooting"
+description: "Reduce a failure to one pair or one island before changing global solver settings."
+---
+import Preview from '../../../components/Preview.astro';
+
+Reduce a failure to one pair or one island before changing global solver settings.
+
+<Preview name="pyramid-3d" flow="Reproduce|Change one knob|Measure drift" />
+
+## Match symptoms to measurements
+
+| Symptom | Default or baseline | First check |
+| --- | --- | --- |
+| Heavy prop sinks | 4 substeps | Inspect density, units and initial overlap. Try 8 substeps at the same tick rate. |
+| Stack oscillates | Contact 30 Hz, damping ratio 10 | Restore warm starting and measure tail drift. |
+| Island never sleeps | 0.05 m/s, 0.05 rad/s, 0.5 s | Look for repeated wake calls, motors or tiny support motion. |
+| Capsule catches a seam | Padding 0.02 m | Check mesh winding, shared vertices and chunk borders. |
+| Ray reports zero | Solid interior or boundary | Check `started_inside` and exclude the owner before casting. |
+| Missing query hit | Published tree | Call `sync_queries` after edits and inspect sensor filters. |
+
+## Test a mass ratio
+
+1. Create a small, repeatable scene. Log penetration, top-body drift and time for the same tick range.
+2. Capture or reconstruct the same initial state and change one setting. Disable sleep while investigating continuous drift.
+3. Re-enable sleep and retest the shipping configuration, including the cost of extra substeps.
+
+```rust
+use baryx::d3::*;
+
+fn diagnostic_world(substeps: u32) -> Result<World3d, PhysicsError> {
+    let config = SolverConfig { substeps, enable_sleeping: false, ..Default::default() };
+    World3d::try_with_config(-Vec3::Y * 9.81, config)
+}
+```
+
+The B7 reference gate treats 100:1 and 1,000:1 separately. The latter allows up to 16 explicit substeps. These thresholds describe a particular fixture. Validate your own inertia, collision geometry and timestep. See [benchmark methodology](/baryx/benchmarks/overview/).

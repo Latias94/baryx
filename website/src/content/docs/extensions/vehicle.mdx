@@ -1,0 +1,71 @@
+---
+title: "Wheeled vehicle"
+description: "The chassis is a rigid body. Each virtual wheel probes the road and converts spring compression and slip into forces."
+---
+import Preview from '../../../components/Preview.astro';
+
+The chassis is a rigid body. Each virtual wheel probes the road and converts spring compression and slip into forces.
+
+<Preview name="vehicle_3d" flow="Probe road|Spring + tire|Move chassis" />
+
+## Concept
+
+Use +Z forward, +Y up and +X right. The probe starts at the hardpoint. A ray is cheap, a sphere rounds a curb, and a cylinder accounts for width. Leave the virtual wheels out of the chassis collision hull.
+
+| Setting | Default | Tuning effect |
+| --- | --- | --- |
+| `radius` / `width` | 0.35 / 0.22 m | Probe clearance |
+| `probe` | `Raycast` | Compare `SphereCast` and `CylinderCast` on curbs |
+| Rest / min / max length | 0.4 / 0.12 / 0.55 m | Travel from hardpoint to hub |
+| Spring rate | 32,000 N/m | Static deflection under corner load |
+| Bump / rebound damping | 3,400 / 4,200 N·s/m | Compression and extension velocities |
+| Tire friction | 1 | Shared longitudinal and lateral budget |
+| `steer` / `driven` | false / false | Opt in per wheel |
+
+## Drive a rear axle
+
+1. Enable `vehicle`. Add a level road and give the box hull a density consistent with its volume.
+2. Steer the front pair and connect the rear pair to an open differential. Each driven wheel must appear exactly once.
+3. Register before taking snapshots. Let the chassis settle, then feed the same throttle and steering on every fixed tick.
+
+```rust
+use baryx::{d3::*, vehicle::*};
+
+fn main() -> Result<(), PhysicsError> {
+    let mut w = World3d::new();
+    let road = w.create_body(BodyDesc3d::static_at(-Vec3::Y * 0.5))?;
+    let surface = Box3d::try_new(Vec3::new(50., 0.5, 50.))?;
+    w.attach_shape(road, ShapeDesc3d::new(Shape3d::Box(surface)))?;
+    let car = w.create_body(BodyDesc3d::dynamic_at(Vec3::Y))?;
+    let hull = Box3d::try_new(Vec3::new(0.8, 0.2, 1.5))?;
+    let mut chassis = ShapeDesc3d::new(Shape3d::Box(hull));
+    chassis.density = 625.;
+    w.attach_shape(car, chassis)?;
+    let wheels = [(-0.8, 1.2), (0.8, 1.2), (-0.8, -1.2), (0.8, -1.2)]
+        .map(|(x, z)| {
+            let mut wheel = WheelDesc3d::new(Vec3::new(x, 0., z));
+            wheel.steer = z > 0.;
+            wheel.driven = z < 0.;
+            wheel
+        });
+    let mut desc = VehicleDesc3d::new(wheels.into());
+    desc.differentials.push(DifferentialDesc {
+        left: 2, right: 3, kind: DifferentialKind::Open, torque_share: 1.,
+    });
+    let mut controller = VehicleController3d::register(&mut w, 1, car, desc)?;
+    for tick in 0..180 {
+        let mut input = VehicleInput::default();
+        if tick >= 90 {
+            input.throttle = 0.6;
+            input.steer = 0.2;
+        }
+        controller.step(&mut w, 1. / 60., input)?;
+    }
+    println!("Front load in N: {}", controller.wheel_state(0)?.suspension_force);
+    Ok(())
+}
+```
+
+## Tune in order
+
+Check loaded clearance before increasing grip. A bottomed suspension transfers load to the hull. Raise damping gradually if the chassis oscillates, then test braking while turning. Combined slip can exhaust the tire budget. For multiple cars call `prepare_step` on each and advance the world once. Each controller's convenience `step` already advances the world.

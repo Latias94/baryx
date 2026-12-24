@@ -1,0 +1,65 @@
+---
+title: "Benchmark methodology"
+description: "Compare timings alongside stability gates and reproduce the same fixtures from the repository root."
+---
+
+A fast step is useful only if the bodies stay where the fixture expects them. The [comparison harness](https://github.com/Latias94/baryx/tree/main/bench/compare) uses common initial poses, 1 kg unit boxes, friction 0.6, zero restitution, gravity −9.81 m/s² and a 60 Hz tick. Solver work varies by engine.
+
+## Physics comparison
+
+These historical release measurements come from the comparison harness on baseline `8e8082d`, Windows x64, Rust 1.100.0. They describe one run with 120 warmup and 300 timed ticks. Treat the numbers as a worked example of reading the gates. The current revision needs a fresh run for performance claims.
+
+**3D, eight workers.** Both fixtures contain 5,000 boxes. The second arranges them in 100 stacks of 50. Timing columns give p50 / p99 in milliseconds per step. Failed stacks are excluded from timing comparisons.
+
+| Engine | Pyramid ms | Pyramid gate | Stack ms | Stack overlap | Stack gate |
+| --- | ---: | --- | ---: | ---: | --- |
+| Baryx 3D | 6.70 / 8.02 | Pass | 3.60 / 5.62 | 6.77 mm | Pass |
+| Rapier 3D 0.36.1 simd8 | 5.46 / 12.49 | Pass | — | 27.12 mm | Fail |
+| PhysX 5.1.3 TGS | 3.15 / 4.19 | Pass | — | 362.16 mm | Fail |
+| Jolt 5.7.0 deterministic | 4.11 / 5.12 | Pass | — | 666.57 mm | Fail |
+| Box3D 0.2.0 | 1.99 / 3.05 | Pass | — | 27.10 mm | Fail |
+
+**2D, one worker.** The `2D-Pyramid-500` fixture contains 528 boxes across 32 layers. Compare within the same dimension and worker budget. The two tables include separate Rapier 2D and 3D implementations and both Baryx engines.
+
+| Engine | p50 / p99 ms | Overlap | Gate |
+| --- | ---: | ---: | --- |
+| Baryx 2D | — | 16.08 mm | Fail |
+| Rapier 2D 0.36.1 simd8 | 0.307 / 0.576 | 5.70 mm | Pass |
+| Box2D 3.3.0 | 0.139 / 0.170 | 5.78 mm | Pass |
+
+Sampled overlap must stay within 10 mm, tail drift within 0.1 m and top drop within 0.5 m. Also check finite state and expected sleeping partitions. Sampling can miss brief excursions. The main [B1–B12 gates](https://github.com/Latias94/baryx/blob/main/bench/README.md) have separate acceptance criteria and longer runs.
+
+## Verim math
+
+Median ns per item from the same historical capture. Three warmup rounds precede eleven timed rounds of 32 batches. Vector and quaternion batches have 16,384 items, matrix batches 8,192. These are kernel costs. Timing cannot establish cross-library bit equivalence.
+
+| f32 kernel | Verim | glam 0.34.4 | nalgebra 0.35.0 |
+| --- | ---: | ---: | ---: |
+| Vec3 dot, cross, normalize | 3.267 | 1.889 | 1.841 |
+| Quaternion multiply and rotate | 2.777 | 4.650 | 2.843 |
+| Quaternion slerp | 54.216 | 19.104 | 29.062 |
+| Mat4 multiply | 8.795 | 4.138 | 8.730 |
+| Mat4 inverse | 26.113 | 7.115 | 36.395 |
+
+## Reproduce the comparison
+
+1. Set an external Cargo target directory. Run each release process alone from the repository root. The optional PhysX build needs a C++ toolchain.
+
+```sh
+cargo run --locked --release --manifest-path bench/compare/Cargo.toml --bin verim-bench
+cargo run --locked --release --manifest-path bench/compare/Cargo.toml --bin physics-compare -- --engine all
+cargo run --locked --release --manifest-path bench/compare/Cargo.toml --features physx --bin physics-compare -- --engine physx
+```
+
+2. For native engines, supply Jolt, Box3D and Box2D checkouts as described in the [native setup](https://github.com/Latias94/baryx/blob/main/bench/compare/README.md#native-sources). Missing source trees skip those targets. With a multi-configuration generator in PowerShell, run each built executable.
+
+```powershell
+$build = Join-Path $env:CARGO_TARGET_DIR native
+cmake -S bench/compare-native -B $build
+cmake --build $build --config Release --parallel
+& "$build/Release/jolt_bench.exe"
+& "$build/Release/box3d_bench.exe"
+& "$build/Release/box2d_bench.exe"
+```
+
+3. Record versions, dispatch, worker count and gate failures. Use `--soak` for 300 warmup and 1,800 timed ticks. Exit code 2 indicates a quality failure. Preserve failed rows for diagnosis. Compare [parity logs](/baryx/determinism/cross-isa-determinism/) separately.

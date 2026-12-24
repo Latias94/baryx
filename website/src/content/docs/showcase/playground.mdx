@@ -1,0 +1,29 @@
+---
+title: Live WASM Playground
+description: Explore six real Baryx simulations and check a rollback in your browser.
+tableOfContents: false
+---
+import Playground from '../../../components/Playground.astro';
+
+<Playground />
+
+## Try a rewind
+
+1. Select **Rollback & Determinism**. Pause, capture a snapshot and note its tick and hexadecimal digest.
+2. Click **Perturb** and step forward. A new sphere changes both the body count and the state.
+3. **Restore** pauses at the saved tick. Check the match, then repeat the same perturbation and number of steps with the same camera.
+
+The display shows the first 64 bits of the exact internal BLAKE3 digest. Use all 256 bits for automated comparisons. The character scene also hashes controller state. Camera motion alone leaves physics unchanged.
+
+## What to watch
+
+| Scene | Experiment |
+| --- | --- |
+| 3D Pyramid | Click near the base to launch a sphere. Drag to see where it exits. |
+| 3D 50-High Tower | Observe the stack settling with eight substeps, then strike the top. |
+| 2D Tumbler | Follow a capsule in the rotating frame. Toggle contacts to see normal directions. |
+| 3D Character Stairs | Watch the amber capsule climb six steps and ride the lift. The walk restarts every eight simulated seconds. |
+| 3D Active Ragdoll | Capture during the fall. Compare passive motion with **Enable motors** after restoring. The motors drive local joints without balancing the root. |
+| Rollback & Determinism | Compare the saved and restored fingerprints after changing topology. |
+
+The browser runs a fixed 60 Hz simulation locally and caps catch-up work on slow frames. The demo limits each scene to 160 rigid bodies. Reset clears the snapshot and restores the original camera.

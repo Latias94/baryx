@@ -1,0 +1,40 @@
+---
+const { mini = false } = Astro.props;
+---
+<physics-lab class:list={['lab', {mini}]}>
+  <div class="lab-head">
+    <span class="signal">WASM</span>
+    <select aria-label="Scene">
+      <option>3D Pyramid</option>
+      <option>3D 50-High Tower</option>
+      <option>2D Tumbler</option>
+      <option>3D Character Stairs</option>
+      <option>3D Active Ragdoll</option>
+      <option>Rollback &amp; Determinism</option>
+    </select>
+    <span class="rate">60 Hz</span>
+  </div>
+  <div class="viewport">
+    <canvas aria-label="Live physics simulation. Drag to orbit, scroll to zoom, click to launch."></canvas>
+    <span class="hint">Drag to orbit · Scroll to zoom · Click to launch</span>
+    <span class="loading" role="status">Loading physics…</span>
+  </div>
+  <div class="telemetry">
+    <span>Tick <b data-tick>0</b></span>
+    <span>Bodies <b data-count>0</b></span>
+    <span>BLAKE3 <b data-digest>—</b></span>
+  </div>
+  <div class="controls">
+    <button data-play>Pause</button><button data-step>Step</button><button data-reset>Reset</button>
+    <button data-spawn>Spawn</button><button data-pose hidden>Enable motors</button>
+    <label><input type="checkbox" value="1" /> Contacts</label>
+    <label><input type="checkbox" value="4" /> BVH</label>
+  </div>
+  <div class="controls snapshot">
+    <button data-capture>Capture snapshot</button><button data-restore disabled>Restore</button>
+    <output aria-live="polite">No saved tick</output>
+  </div>
+</physics-lab>
+<script>
+  import './playground.js';
+</script>

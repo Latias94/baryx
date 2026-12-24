@@ -1,0 +1,54 @@
+---
+title: "Large worlds"
+description: "Keep small motions visible far from zero by choosing a position precision and scheduling terrain changes at tick boundaries."
+---
+import Preview from '../../../components/Preview.astro';
+
+Keep small motions visible far from zero by choosing a position precision and scheduling terrain changes at tick boundaries.
+
+<Preview name="large-world-f64" flow="Prepare chunk|Queue at tick|Commit + query" />
+
+## Choose coordinates
+
+| World | Position | Local solve | Cost |
+| --- | --- | --- | --- |
+| `World3d` | f32 by default | f32 | Rebase large offsets |
+| `World3dF64` | f64 with `f64-world` | f32 | Wider authoritative positions |
+| `World2dF64` | Double-position API | f32 local motion | Track the local frame |
+
+Enabling `f64-world` adds types without changing `World3d`. For a floating origin call `world.shift_origin(delta)?` at a shared tick and accumulate the removed offset in the host. Shift cached render positions and navigation targets in the same transaction. Rebasing after rounding cannot recover lost detail.
+
+## Stream a height field
+
+1. Enable `3d` and `f64-world`. Define a host helper called `prepare_static_batch`. The engine supplies `prepare_static_chunk_heightfield` and `prepare_static_chunk_mesh`.
+2. Build immutable blobs on an I/O worker. Keep the authoritative tick, chunk key and revision independent of completion order.
+3. Commit the due batch on the world thread. Refresh queries before reading it.
+
+```rust
+use baryx::d3::*;
+use std::sync::Arc;
+
+fn prepare_static_batch() -> Result<Vec<Arc<StaticChunkBlob3d>>, PhysicsError> {
+    let mut out = Vec::new();
+    for x in [50_000., 50_002.] {
+        let grid = HeightField3d::try_new(3, 3, Vec3::splat(1.), vec![0.; 9], None, None)?;
+        out.push(prepare_static_chunk_heightfield(grid, DVec3::new(x, 0., 0.))?);
+    }
+    Ok(out)
+}
+
+fn main() -> Result<(), PhysicsError> {
+    let task = std::thread::spawn(prepare_static_batch);
+    let mut w = World3dF64::new();
+    let chunks = task.join().expect("terrain worker failed")?;
+    for (key, blob) in chunks.into_iter().enumerate() {
+        w.queue_static_chunk_mount(0, key as u64, 1, blob)?;
+    }
+    w.commit_static_chunks()?;
+    w.sync_queries()?;
+    assert!(w.static_chunk(0).is_some());
+    Ok(())
+}
+```
+
+In a live game, start loading early. Stall or reschedule consistently across peers if a chunk misses its tick. Duplicate order keys and operations behind the committed watermark are rejected.

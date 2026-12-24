@@ -1,0 +1,66 @@
+---
+title: "Virtual character"
+description: "Move a capsule with scene queries. The controller resolves sliding, support and stair motion before submitting any rigid-body writes."
+---
+import Preview from '../../../components/Preview.astro';
+
+Move a capsule with scene queries. The controller resolves sliding, support and stair motion before submitting any rigid-body writes.
+
+<Preview name="character-stairs" flow="Sweep capsule|Test support|Step or slide" />
+
+## Concept
+
+A virtual character owns its motion state. Give it velocity relative to its support so a moving platform can carry it. An optional kinematic inner body gives other objects a fixture to collide with. The host owns that body.
+
+| `CharacterSettings3d` | Default | What to check |
+| --- | --- | --- |
+| Capsule radius / half-segment | 0.3 / 0.5 m | Center starts 0.8 m above flat ground |
+| `max_slope_angle` | 50° in radians | Steeper surfaces may slide |
+| `character_padding` | 0.02 m | Clearance near corners |
+| `step_up` | +0.4 m on Y | Clearance for the upward trial |
+| `step_forward_test` | 0.15 m | Minimum forward support test |
+| `stick_to_floor_step_down` | −0.5 m on Y | Downhill snap distance |
+| `max_num_hits` | 32 | Dense meshes may need more capacity |
+
+## Walk over a curb
+
+Enable `character` and `3d`. Run this example with the facade.
+
+1. Put a 20 cm curb on a floor. Keep the approach long enough to establish support.
+2. Sync the query view, set relative velocity and call `extended_update`. The default `UpdateSettings` enables both stair trials and floor snap.
+3. Submit buffered pushes after the query borrow ends. Step once and inspect the final center height.
+
+```rust
+use baryx::{character::{CharacterVirtual3d, UpdateSettings}, d3::*};
+
+fn main() -> Result<(), PhysicsError> {
+    let mut w = World3d::new();
+    for (x, y, half) in [(0., -0.2, Vec3::new(6., 0.2, 2.)),
+                         (1., 0.1, Vec3::new(1., 0.1, 2.))] {
+        let slab = w.create_body(BodyDesc3d::static_at(Vec3::new(x, y, 0.)))?;
+        let shape = Shape3d::Box(Box3d::try_new(half)?);
+        w.attach_shape(slab, ShapeDesc3d::new(shape))?;
+    }
+    let start = Vec3::new(-1., 0.8, 0.);
+    let mut actor = CharacterVirtual3d::new(Default::default(), start)?;
+    let mut writes = CommandBuffer3d::new(0, 0, 1);
+    let dt = 1. / 60.;
+    for tick in 0..60 {
+        writes.clear(tick);
+        w.sync_queries()?;
+        actor.set_relative_velocity(Vec3::X * 2.)?;
+        actor.extended_update(dt, -Vec3::Y * 9.81, UpdateSettings::default(),
+                              &w.query_view()?, &mut writes)?;
+        w.apply_batch_ordered(std::slice::from_mut(&mut writes))?;
+        w.step(dt)?;
+    }
+    assert!(actor.position().y > 0.95);
+    Ok(())
+}
+```
+
+## Diagnose support
+
+Compare `ground_state()` with `ground_normal()`. A valid rise still needs headroom and a walkable landing. Increasing the lift can let the controller climb unintended obstacles. For ghost edges, verify shared triangle indices and matching heights across chunks before increasing padding.
+
+For a lift, set the kinematic target before publishing queries and stop relative motion on the platform. Watch **3D Character Stairs** in the [playground](/baryx/showcase/playground/). Capture host-owned state with `capture_state` and restore it alongside the world.

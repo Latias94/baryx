@@ -1,0 +1,46 @@
+---
+title: "Installation"
+description: "Choose a physics dimension, enable extensions and check a browser target."
+---
+
+Baryx uses Rust 1.100.0 and edition 2024. Start with both dimensions in a binary project. Pin the same revision across network peers.
+
+```sh
+cargo new falling-ball
+cd falling-ball
+cargo add baryx --git https://github.com/Latias94/baryx --rev 60a6101
+```
+
+## Choose your dependencies
+
+| Use case | Crate or feature | What you get |
+| --- | --- | --- |
+| Both dimensions | `baryx` defaults | `std`, `2d`, `3d` and modules `d2` / `d3` |
+| One engine | `baryx-2d` or `baryx-3d` | Only that dimension and its geometry |
+| Offline collision | `baryx-geom2d`, `baryx-geom3d` | Geometry without a simulation world |
+| Infrastructure | `baryx-foundation`, `baryx-core` | Handles, filters, scheduling and rollback |
+| Math | `verim` | Allocation-free math, SIMD and quantization |
+| Kinematic actors | `character` | Controllers for enabled dimensions |
+| Wheeled chassis | `vehicle` | Adds 3D and suspension |
+| Bone chains | `ragdoll`, optionally `articulation` | 3D pools and reduced-coordinate trees |
+
+Enable `f64-world` for additional double-position worlds. Use `detlog` for diagnostics, `glam` for conversions and `bytemuck` for supported layout interop. Features unify across your dependency graph. Inspect `cargo tree -e features` if another dimension appears unexpectedly.
+
+## Build for WebAssembly
+
+1. For a 2D-only application, replace the facade dependency in `[dependencies]` with this entry.
+
+```toml
+baryx = { git = "https://github.com/Latias94/baryx", rev = "60a6101", default-features = false, features = ["2d"] }
+```
+
+2. Install the target and check your application.
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo check --target wasm32-unknown-unknown
+```
+
+3. Follow the [2D walkthrough](/baryx/getting-started/quickstart-2d/) or restore defaults for [3D](/baryx/getting-started/quickstart-3d/).
+
+All workspace libraries declare `no_std`. Physics uses `alloc`, so a bare-metal host must provide an allocator. The browser demo uses the Rust target allocator, one thread and a plain C ABI.

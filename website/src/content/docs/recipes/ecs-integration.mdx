@@ -1,0 +1,54 @@
+---
+title: "ECS integration"
+description: "Let engine jobs collect writes independently, then publish only the transforms changed by a fixed tick."
+---
+import Preview from '../../../components/Preview.astro';
+
+Let engine jobs collect writes independently, then publish only the transforms changed by a fixed tick.
+
+<Preview name="ecs_custom_scheduler" flow="ECS producers|Ordered submit|Sparse writeback" />
+
+## Own the boundary
+
+Keep the world in a host resource. With Bevy, put collection, exclusive physics and writeback systems in that order in the fixed schedule. Store full entity bits in `BodyDesc3d::user_data`. Check generation and ownership before editing an entity that may have despawned.
+
+| Contract | Default or range | Risk |
+| --- | --- | --- |
+| `user_data` | 0 | Assign a unique mapping before writeback |
+| `TaskScheduler` | Inline, 1–16 workers | Join all logical workers before returning |
+| Buffer key | Tick, phase, producer | Never use job completion order |
+| `BodyMoveRecord3d` | Previous and current poses | Reset interpolation after a teleport |
+
+## Adapt an engine scheduler
+
+1. Define a host `PhysicsScheduler` implementing `TaskScheduler`. This adapter delegates to the native scoped scheduler with `std`. Replace that delegation with a resident pool if needed.
+2. Collect one `CommandBuffer3d` per producer. Resolve deferred bodies after successful submission.
+3. Map records to your own `MovedBodyTransform` type. Read `prev_pose` for interpolation. Preserve unmoved entities.
+
+```rust
+use baryx::d3::*;
+
+struct PhysicsScheduler(ScopedThreadScheduler);
+impl TaskScheduler for PhysicsScheduler {
+    fn worker_count(&self) -> usize { self.0.worker_count() }
+    fn scope_workers(&self, kind: TaskKind, n: usize, f: &(dyn Fn(usize) + Send + Sync)) {
+        self.0.scope_workers(kind, n, f);
+    }
+}
+struct MovedBodyTransform { entity: u64, pose: BodyPose3d }
+
+fn tick(w: &mut World3d, input: &mut [CommandBuffer3d], out: &mut Vec<MovedBodyTransform>)
+    -> Result<(), PhysicsError>
+{
+    w.apply_batch_ordered(input)?;
+    let jobs = PhysicsScheduler(ScopedThreadScheduler::new(4));
+    w.step_with_scheduler(1. / 60., &jobs)?;
+    out.clear();
+    out.extend(w.moved_bodies().iter().map(|m| MovedBodyTransform {
+        entity: m.user_data, pose: m.pose,
+    }));
+    Ok(())
+}
+```
+
+A custom worker must establish deterministic floating-point control and execute each logical index exactly once. Solver gangs need concurrent progress. Avoid nested blocking jobs that exhaust the pool. After rollback, refresh the host view before consuming new deltas.

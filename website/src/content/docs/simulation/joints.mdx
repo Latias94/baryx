@@ -1,0 +1,48 @@
+---
+title: "Joints and motors"
+description: "A joint relates two local frames. Limits bound a coordinate while a drive targets relative speed within an effort budget."
+---
+import Preview from '../../../components/Preview.astro';
+
+A joint relates two local frames. Limits bound a coordinate while a drive targets relative speed within an effort budget.
+
+<Preview name="ragdoll-active" flow="Local frames|Limit + drive|Solve anchors" />
+
+## Pick the constraint
+
+| Motion | 2D | 3D |
+| --- | --- | --- |
+| Hinge / slide | Revolute, Prismatic | Revolute, Prismatic |
+| Separation | Distance | Distance |
+| Rigid attachment | Weld | Fixed |
+| Powered motion | Motor | Motor |
+| Free rotation at a point | Revolute | Spherical |
+| Per-axis rules | Combine constraints carefully | Generic6Dof, linear XYZ then angular XYZ |
+
+| `JointDesc3d` setting | Default | Unit |
+| --- | --- | --- |
+| `hertz` | 30 | Hz |
+| `zeta` | 1 | Ratio to critical damping |
+| `collide_connected` | false | Pair filtering |
+| `extra_substeps` | 0 | Additional solver work |
+
+## Power a hinge
+
+1. Supply distinct handles. Choose local anchors that coincide in world space. The 3D hinge and slider axes are local X.
+2. Start with aligned frames. The example assumes coincident body origins. Set angular bounds in radians or slider bounds in metres.
+3. Limit torque before increasing speed. Pass `None` to remove the drive or limits on a supported joint.
+
+```rust
+use baryx::d3::*;
+
+fn hinge(w: &mut World3d, a: BodyId, b: BodyId) -> Result<JointId, PhysicsError> {
+    let frame = JointFrame3d::default();
+    let id = w.create_joint(JointDesc3d::revolute(a, b, frame, None, None))?;
+    w.set_joint_limits(id, Some((-0.8, 0.8)))?;
+    w.set_joint_drive(id, Some(JointDrive3d { speed: 1., max_effort: 8. }))?;
+    w.set_joint_softness(id, 12., 1.)?;
+    Ok(id)
+}
+```
+
+A high frequency cannot compensate for poor anchor placement. The soft solve caps frequency at one eighth of the substep rate, or 30 Hz at 60 ticks with four substeps. Increase substeps and measure anchor error before stiffening a heavy chain. A drive pushing into a stop wastes its effort budget.

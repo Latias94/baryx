@@ -1,0 +1,49 @@
+---
+title: "Shapes and materials"
+description: "Each attached shape has one owner and one descriptor. Attach several fixtures to the same body to build a compound."
+---
+import Preview from '../../../components/Preview.astro';
+
+Each attached shape has one owner and one descriptor. Attach several fixtures to the same body to build a compound.
+
+<Preview name="tumbler-2d" flow="Local offset|Attach fixture|Compound body" />
+
+## Geometry and contact response
+
+Both dimensions support multiple shapes per body. Each `ShapeId` identifies one instance with its own filter, local pose and material. There is no separate compound builder in the current engine.
+
+| Descriptor field | Default | Effect |
+| --- | --- | --- |
+| `density` | 1 | Solid fixtures contribute to mass |
+| `friction` | 0.6 | Resistance to tangential slip |
+| `restitution` | 0 | Bounce above the speed threshold |
+| `rolling_resistance` | 0 | Resists rolling |
+| `is_sensor` | false | Switch to trigger detection |
+
+## Assemble a two-part hull
+
+1. Create a dynamic body at the desired center. Use box half-extents.
+2. Bake scale at asset construction. `ScaledShape3d::try_new` rejects unsupported combinations, so handle its error before inserting geometry.
+3. Offset each fixture in the body frame and tune it independently. Inspect the resulting center of mass when changing density.
+
+```rust
+use baryx::d3::*;
+
+fn hull(w: &mut World3d) -> Result<BodyId, PhysicsError> {
+    let base = Shape3d::Box(Box3d::try_new(Vec3::splat(0.5))?);
+    let baked = ScaledShape3d::try_new(base, Vec3::new(1., 0.5, 2.))?;
+    let shape = Shape3d::Scaled(baked.into());
+    let body = w.create_body(BodyDesc3d::dynamic_at(Vec3::Y))?;
+    for x in [-0.6, 0.6] {
+        let mut part = ShapeDesc3d::new(shape.clone());
+        part.local_transform.p = Vec3::X * x;
+        part.friction = 0.8;
+        w.attach_shape(body, part)?;
+    }
+    Ok(body)
+}
+```
+
+## Terrain and active edges
+
+Use static `TriMesh3d` for irregular surfaces and `HeightField3d` for sampled grids. Active edges distinguish exposed boundaries and sharp features from internal triangle seams. Share vertex indices and keep winding consistent. Duplicated borders and cracks can still catch a moving capsule. Test seams with shallow sweeps before [streaming terrain](/baryx/determinism/large-worlds/).

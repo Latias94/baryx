@@ -1,0 +1,31 @@
+---
+import { existsSync } from 'node:fs';
+import { resolve } from 'node:path';
+const examples = [
+  ['hello_2d', '2D pyramid', 'Inspect position updates for a stack of boxes.', '', 'getting-started/quickstart-2d'],
+  ['hello_3d', '3D pyramid', 'Follow a stack through the fixed tick.', '', 'getting-started/quickstart-3d'],
+  ['character_virtual', 'Character traversal', 'Navigate stairs, slopes and a moving support.', 'character', 'extensions/character-virtual'],
+  ['vehicle_3d', 'Suspension and steering', 'Drive over uneven terrain and read wheel loads.', 'vehicle', 'extensions/vehicle'],
+  ['ragdoll_active', 'Active pose', 'Compare passive motion with motor targets.', 'ragdoll,articulation', 'extensions/ragdoll'],
+  ['rollback_netcode', 'Late input', 'Correct a prediction and check exact replay.', '', 'determinism/rollback-snapshots'],
+  ['large_world_f64', 'Far from zero', 'Stream terrain and compare local motion at 50 km.', 'f64-world', 'determinism/large-worlds'],
+  ['ecs_custom_scheduler', 'Host job system', 'Submit ordered commands and update moved entities.', '', 'recipes/ecs-integration'],
+  ['verim_simd_parity', 'Verim parity', 'Compare SIMD paths and compress an orientation.', '', 'determinism/verim-math'],
+];
+const repo = 'https://github.com/Latias94/baryx/blob/main/';
+---
+<div class="gallery">
+  {examples.map(([name, title, summary, features, guide], i) => {
+    const math = name === 'verim_simd_parity';
+    const path = (math ? 'crates/verim/' : '') + 'examples/' + name + '.rs';
+    const present = existsSync(resolve('..', path));
+    const command = 'cargo run --locked ' + (math ? '-p verim ' : '') + '--example ' + name + (features ? ' --features ' + features : '');
+    return <article>
+      <span class="feature-id">0{i+1} / {math ? 'Math' : 'Physics'}</span>
+      <strong>{title}</strong>
+      <p>{summary}</p>
+      <code>{command}</code>
+      <a href={'/baryx/' + guide + '/'}>Tutorial</a> · {present ? <a href={repo+path}>Source ↗</a> : 'Source pending'}
+    </article>;
+  })}
+</div>

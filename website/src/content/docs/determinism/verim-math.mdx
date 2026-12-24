@@ -1,0 +1,40 @@
+---
+title: "Verim math"
+description: "Use Verim independently for allocation-free deterministic math and compact network representations."
+---
+import Preview from '../../../components/Preview.astro';
+
+Use Verim independently for allocation-free deterministic math and compact network representations.
+
+<Preview name="verim_simd_parity" flow="Normalize|Pack rotation|Decode + check" />
+
+## Choose a representation
+
+`verim` is a `no_std` crate with zero mandatory dependencies. It remains allocation-free with `std`. The parity contract is `Scalar4 == Sse2 == Avx2 == Neon == Wasm128` for supported kernels. Use `verim::math` consistently for simulation inputs and enter the floating-point guard on native worker threads.
+
+| API | Size or default | Trade-off |
+| --- | --- | --- |
+| `SimdMode::Auto` | Default dispatch | Depends on build and hardware |
+| `pack_quat_smallest_three_u32` | 4 bytes | Lower angular precision |
+| `pack_quat_smallest_three_u64` | 8 bytes | More retained precision |
+| `pack_vec3_u16` | 6 bytes | Requires agreed bounds per axis |
+
+## Send an orientation
+
+1. Add `verim` from the same Git revision as the engine. Produce a unit rotation.
+2. Use the same codec and byte order at both endpoints. Transmit the packed integer.
+3. Compare decoded motion with a tolerance. Compare parity digests exactly.
+
+```rust
+use verim::{Quat, Vec3, parity_digest, quant, simd::SimdMode};
+
+fn main() {
+    let q = Quat::from_axis_angle(Vec3::Y, 0.5);
+    let wire = quant::pack_quat_smallest_three_u32(q).to_le_bytes();
+    let decoded = quant::unpack_quat_smallest_three_u32(u32::from_le_bytes(wire));
+    assert!((decoded.rotate(Vec3::X) - q.rotate(Vec3::X)).length() < 0.01);
+    assert_eq!(parity_digest(SimdMode::Auto), parity_digest(SimdMode::Scalar4));
+}
+```
+
+Quantization loses information. Quantize authoritative inputs identically before simulation on all peers or reserve compression for presentation. Keep full precision for [local snapshots](/baryx/determinism/rollback-snapshots/). See the [Verim API](/baryx/api/verim/).

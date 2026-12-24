@@ -1,0 +1,44 @@
+---
+title: "Quickstart · 2D"
+description: "Drop a disk onto a floor and read its position after one second."
+---
+import Preview from '../../../components/Preview.astro';
+
+Drop a disk onto a floor and read its position after one second.
+
+<Preview name="tumbler-2d" flow="Circle + floor|60 fixed ticks|Resting pose" />
+
+## Set the scale
+
+| Input | Value | Meaning |
+| --- | --- | --- |
+| Radius | 0.5 m | Chosen for this disk |
+| Floor half-height | 0.25 m | Center at −0.25 puts its top at zero |
+| Friction / restitution | 0.6 / 0 | Shape defaults |
+
+## Run the drop
+
+1. Enable `2d` and paste the program into `src/main.rs`. Create separate bodies for the floor and ball.
+2. Attach the fixtures and advance the world with the inline scheduler.
+3. Run `cargo run`. The center should settle near one radius above the floor. Allow for small contact tolerances.
+
+```rust
+use baryx::d2::*;
+
+fn main() -> Result<(), PhysicsError> {
+    let mut w = World2d::new();
+    let floor = w.create_body(BodyDesc2d::static_at(Vec2::new(0., -0.25)))?;
+    let slab = Box2d::try_new(Vec2::new(5., 0.25))?;
+    w.attach_shape(floor, ShapeDesc2d::new(Shape2d::Box(slab)))?;
+    let ball = w.create_body(BodyDesc2d::dynamic_at(Vec2::Y * 3.))?;
+    let disk = Shape2d::Circle(Circle2d::try_new(0.5)?);
+    w.attach_shape(ball, ShapeDesc2d::new(disk))?;
+    for _ in 0..60 {
+        w.step(1. / 60., &InlineScheduler)?;
+    }
+    println!("{:?}", w.body_transform(ball));
+    Ok(())
+}
+```
+
+Try setting restitution to 0.7 before attachment. Compare the bounce with [shape defaults](/baryx/simulation/shapes-and-materials/).

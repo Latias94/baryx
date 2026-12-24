@@ -1,0 +1,46 @@
+---
+title: "Rigid bodies"
+description: "A BodyId pairs a slot with its generation. Keep the full handle when an entity outlives a physics frame."
+---
+import Preview from '../../../components/Preview.astro';
+
+A BodyId pairs a slot with its generation. Keep the full handle when an entity outlives a physics frame.
+
+<Preview name="pyramid-3d" flow="Create body|Attach mass|Wake + push" />
+
+## Choose a motion model
+
+Static bodies form fixed scenery. Kinematic bodies follow prescribed motion such as a lift driven by `set_kinematic_target`. Dynamic bodies react to gravity, impulses and contacts. Their solid fixtures supply mass and inertia.
+
+| Dynamic descriptor | Default | Use |
+| --- | --- | --- |
+| `start_asleep` | false | Seed resting props already in contact |
+| `enable_sleep` | true | Allow island deactivation |
+| `gravity_scale` | 1 | Scale acceleration for this body |
+| `is_bullet` | false | Selectively request continuous treatment |
+
+## Release a prop
+
+1. Create a prop with a known resting pose beside an existing owner. Pass a live owner handle from this world.
+2. Suppress collisions during release and wake the prop before applying its impulse.
+3. Restore the pair once clear. Reusing a slot index after destruction can target the wrong entity.
+
+```rust
+use baryx::d3::*;
+
+fn release(w: &mut World3d, owner: BodyId) -> Result<BodyId, PhysicsError> {
+    let mut desc = BodyDesc3d::dynamic_at(Vec3::Y);
+    desc.start_asleep = true;
+    let prop = w.create_body(desc)?;
+    let shape = Shape3d::Sphere(Sphere3d::try_new(0.25)?);
+    w.attach_shape(prop, ShapeDesc3d::new(shape))?;
+    w.ignore_body_pair(prop, owner)?;
+    w.set_body_sleeping(prop, false)?;
+    w.set_body_damping(prop, 0.05, 0.1)?;
+    w.set_body_gravity_scale(prop, 1.)?;
+    w.apply_impulse(prop, Vec3::X)?;
+    Ok(prop)
+}
+```
+
+Call `w.remove_ignored_body_pair(prop, owner)?` after separation. Pair exclusions are symmetric and survive snapshot capture. Use a query filter separately when aiming past the owner.

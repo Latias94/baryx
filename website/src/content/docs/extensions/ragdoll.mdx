@@ -1,0 +1,64 @@
+---
+title: "Active ragdoll"
+description: "A ragdoll pool reserves bodies and joints before play. Switch a slot between passive fall and local pose tracking."
+---
+import Preview from '../../../components/Preview.astro';
+
+A ragdoll pool reserves bodies and joints before play. Switch a slot between passive fall and local pose tracking.
+
+<Preview name="ragdoll-active" flow="Bind skeleton|Activate slot|Drive joints" />
+
+## Concept
+
+`RagdollMode::Dynamic` leaves the skeleton to contacts and limits. `Kinematic` follows animation. `ActiveDrive` adds bounded proportional and damping torques. A parked slot keeps its handles available for reuse.
+
+| Parameter | Default or tutorial value | Advice |
+| --- | --- | --- |
+| Slot count | 1 here, required | Reserve peak concurrency before rollback |
+| Mode | Parked before spawn | Start with passive dynamics |
+| `stiffness` | 1,400 here | Reduce if limbs oscillate |
+| `damping` | 75 here | Resists relative angular motion |
+| `max_torque` | 290 here | Caps correction under contact |
+| Tick | 1/120 s here | Recheck gains after a rate change |
+
+## Compare two falls
+
+1. Enable `ragdoll`. Generate world-space bind poses for handoff. Identical previous and current poses imply zero animation velocity.
+2. Register the pool, spawn a dynamic slot and capture the initial world. Observe the passive fall.
+3. Restore, switch to active mode, then set a **local** pose target. Compare the same number of ticks.
+
+```rust
+use baryx::{d3::*, ragdoll::*};
+
+fn main() -> Result<(), PhysicsError> {
+    let mut w = World3d::new();
+    let floor = w.create_body(BodyDesc3d::static_at(-Vec3::Y * 0.25))?;
+    let slab = Box3d::try_new(Vec3::new(6., 0.25, 6.))?;
+    w.attach_shape(floor, ShapeDesc3d::new(Shape3d::Box(slab)))?;
+    let asset = RagdollAsset3d::humanoid_preset()?;
+    let root = BodyPose3d::new(Vec3::Y * 2., Quat::IDENTITY);
+    let mut poses = vec![root; asset.bones().len()];
+    asset.write_bind_poses(root, &mut poses)?;
+    let mut local: Vec<_> = asset.bones().iter().map(|b| b.bind_pose).collect();
+    local[5].q = Quat::from_axis_angle(Vec3::X, -0.55);
+    let mut pool = RagdollPool3d::new(&mut w, asset, 1, root)?;
+    let dt = 1. / 120.;
+    let slot = pool.spawn(&mut w, RagdollMode::Dynamic, &poses, &poses, dt)?;
+    let mut start = World3dSnapshot::default();
+    w.capture_snapshot(&mut start);
+    for _ in 0..120 { pool.step(&mut w, dt)?; }
+    println!("Passive {:?}", w.state_digest(DigestMode::Semantic)?);
+    w.restore_snapshot(&start)?;
+    pool.set_mode(&mut w, slot, RagdollMode::ActiveDrive {
+        stiffness: 1400., damping: 75., max_torque: 290.,
+    })?;
+    pool.set_active_target(slot, &local)?;
+    for _ in 0..120 { pool.step(&mut w, dt)?; }
+    println!("Active {:?}", w.state_digest(DigestMode::Semantic)?);
+    Ok(())
+}
+```
+
+## Balance and articulation
+
+Local motors cannot hold a free root upright on their own. Supply balance forces in the host if standing is a requirement. The pool's `step` includes collision filtering and swing limits. With `articulation` enabled, `ArticulatedRagdoll3d` provides a reduced-coordinate alternative. Create its tree before snapshots and use [unified queries](/baryx/simulation/scene-queries/) to pick links.

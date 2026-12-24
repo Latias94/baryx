@@ -1,0 +1,58 @@
+---
+title: "Cross-ISA determinism"
+description: "Replay the same ordered inputs on two backends and compare the exact world state after each tick."
+---
+import Preview from '../../../components/Preview.astro';
+
+Replay the same ordered inputs on two backends and compare the exact world state after each tick.
+
+<Preview name="verim_simd_parity" flow="Input log|SIMD dispatch|Compare bits" />
+
+## What stays fixed
+
+Determinism is always on. There is no choice between a `simd` feature and a `determinism` feature. Wider lanes change how much work runs together. Constraint ordering, graph coloring and reductions must still agree for 1 through 16 workers. This constrains instruction choice, including fused multiply-add and platform transcendental functions.
+
+| Backend | Width | Availability |
+| --- | --- | --- |
+| `Scalar4` | 4 | Portable reference |
+| `Sse2` | 4 | x86-64 baseline |
+| `Avx2` | 8 | Supported x86-64 CPUs |
+| `Neon` | 4 | AArch64 |
+| `Wasm128` | 4 | WebAssembly with SIMD128 enabled |
+
+## Compare two simulations
+
+1. Use the same crate revision, asset bytes, tick interval, insertion order and solver settings. `SimdMode::Auto` is the default.
+2. Make dispatch the only difference. Feed both worlds the same data and compare the complete 32-byte BLAKE3 output.
+3. On divergence, stop at the first mismatched tick. Compare input ordering, floating-point control and optional `detlog` stages there.
+
+```rust
+use baryx::d3::*;
+
+fn sample(mode: SimdMode) -> Result<Vec<[u8; 32]>, PhysicsError> {
+    let cfg = SolverConfig { simd_mode: mode, ..Default::default() };
+    let mut w = World3d::try_with_config(-Vec3::Y * 9.81, cfg)?;
+    for i in 0..12 {
+        let id = w.create_body(BodyDesc3d::dynamic_at(Vec3::X * i as f32))?;
+        let shape = Shape3d::Sphere(Sphere3d::try_new(0.51)?);
+        w.attach_shape(id, ShapeDesc3d::new(shape))?;
+    }
+    let mut out = Vec::new();
+    for _ in 0..10 {
+        w.step(1. / 60.)?;
+        out.push(w.state_digest(DigestMode::ExactInternal)?);
+    }
+    Ok(out)
+}
+
+fn main() -> Result<(), PhysicsError> {
+    assert_eq!(sample(SimdMode::Scalar4)?, sample(SimdMode::Auto)?);
+    Ok(())
+}
+```
+
+A local fallback can exercise the same backend twice. Record the actual runtime backend. For cross-host verification run the following command on each host and match `parity_v1` records by gate, branch and checkpoint.
+
+```sh
+cargo run --locked --release --manifest-path bench/Cargo.toml -- --dump-parity
+```

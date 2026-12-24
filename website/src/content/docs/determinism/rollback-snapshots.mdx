@@ -1,0 +1,50 @@
+---
+title: "Rollback snapshots"
+description: "Save the state before input, predict forward and replay from the earliest corrected tick."
+---
+import Preview from '../../../components/Preview.astro';
+
+Save the state before input, predict forward and replay from the earliest corrected tick.
+
+<Preview name="rollback-replay" flow="Capture tick N|Predict N + 1|Restore + replay" />
+
+## Two tiers of state
+
+Tier 0 shares cold data such as untouched pages through copy-on-write roots. A later write can require a private copy. Tier 1 copies active state and registered extension payloads into reusable slots. `Semantic` covers observable motion. `ExactInternal` includes solver history needed to diagnose replay divergence.
+
+| Budget | Reference workload or target | Caveat |
+| --- | --- | --- |
+| Ring | 16 slots in D3 | Choose from the late-input window |
+| D4 copy | ≤ 750,000 bytes per slot | 4,900 boxes, 90% sleeping |
+| D5 capture / restore | ≤ 0.5 ms p99 each | Reference targets, hardware dependent |
+| Steady allocations | Zero after sizing and warmup | Topology churn and retained pages need headroom |
+
+## Replay a prediction
+
+1. Register extensions before capture. Size pools with `reserve_rollback_capacity` and warm each snapshot slot under representative contact load. Inspect `estimated_tier1_bytes`.
+2. In a GGPO-style loop, store tick N before applying N's inputs. Tag each ring slot with the full tick to detect overwrite.
+3. Restore, reapply commands in the same order and run to the present. Identical inputs should reproduce the digest. Changed inputs need a corrected reference trajectory.
+
+```rust
+use baryx::d3::*;
+
+fn main() -> Result<(), PhysicsError> {
+    let mut w = World3d::new();
+    let ball = w.create_body(BodyDesc3d::dynamic_at(Vec3::Y))?;
+    let sphere = Shape3d::Sphere(Sphere3d::try_new(0.5)?);
+    w.attach_shape(ball, ShapeDesc3d::new(sphere))?;
+    let mut slot = World3dSnapshot::default();
+    w.capture_snapshot(&mut slot);
+    let simulate = |w: &mut World3d| {
+        w.apply_impulse(ball, Vec3::X)?;
+        for _ in 0..8 { w.step(1. / 60.)?; }
+        w.state_digest(DigestMode::ExactInternal)
+    };
+    let expected = simulate(&mut w)?;
+    w.restore_snapshot(&slot)?;
+    assert_eq!(simulate(&mut w)?, expected);
+    Ok(())
+}
+```
+
+For 2D use `World2dSnapshot`, `try_restore_snapshot` and `canonical_digest`. Rewind host-side inputs, controller state and event deduplication too. Suppress duplicate presentation effects during resimulation. Try [a live rewind](/baryx/showcase/playground/).

@@ -1,0 +1,45 @@
+---
+title: "Worlds and stepping"
+description: "A tick separates ordered game input from published simulation output."
+---
+import Preview from '../../../components/Preview.astro';
+
+A tick separates ordered game input from published simulation output.
+
+<Preview name="pyramid-3d" flow="Queue commands|Step world|Read moves" />
+
+## Fixed time and scheduling
+
+| Setting | Default | Tuning advice |
+| --- | --- | --- |
+| `substeps` | 4 | Increase solve work for stiff stacks |
+| `enable_warm_starting` | true | Preserve impulses between ticks |
+| `enable_sleeping` | true | Keep resting islands out of the active solve |
+| `simd_mode` | `Auto` | Select a supported backend |
+
+Feed `World2d::step` a scheduler explicitly, or use `step_default`. `World3d::step` runs inline. The public physics scheduler trait is `TaskScheduler`. A scheduler controls execution, while `CommandBuffer3d` gives game writes a stable order.
+
+## Submit one producer
+
+1. Accumulate frame time in the host. Simulate fixed increments such as 1/60 s. Interpolate the two latest render poses.
+2. Assign a stable producer key per stream. Duplicate keys can reject a batch. Reuse buffers with `clear` on subsequent ticks.
+3. Read `moved_bodies` after success. Copy what the renderer needs before mutating the world again.
+
+```rust
+use baryx::d3::*;
+
+fn advance(w: &mut World3d, body: BodyId, jobs: &dyn TaskScheduler)
+    -> Result<(), PhysicsError>
+{
+    let mut input = CommandBuffer3d::new(w.step_index(), 0, 42);
+    input.push(body, BodyWrite3d::Force(Vec3::X * 10.));
+    w.apply_batch_ordered(&mut [input])?;
+    w.step_with_scheduler(1. / 60., jobs)?;
+    for change in w.moved_bodies() {
+        println!("{:?} {:?}", change.body_id, change.pose);
+    }
+    Ok(())
+}
+```
+
+Avoid feeding a render stall into one huge step. Cap catch-up work and coordinate time loss with the network clock. See the [ECS recipe](/baryx/recipes/ecs-integration/).

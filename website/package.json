@@ -1,0 +1,17 @@
+{
+  "name": "baryx-website",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build:wasm": "node scripts/build-wasm.mjs",
+    "dev": "npm run build:wasm && astro dev",
+    "build": "npm run build:wasm && astro build",
+    "preview": "astro preview",
+    "test:wasm": "node scripts/smoke.mjs",
+    "test:docs": "node scripts/check-snippets.mjs"
+  },
+  "dependencies": {
+    "@astrojs/starlight": "0.34.3",
+    "astro": "5.7.13"
+  }
+}

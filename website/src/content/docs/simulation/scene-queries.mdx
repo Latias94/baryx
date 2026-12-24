@@ -1,0 +1,48 @@
+---
+title: "Scene queries"
+description: "A ray traces a point, a shape cast sweeps a volume, and an overlap reports occupancy at one pose."
+---
+import Preview from '../../../components/Preview.astro';
+
+A ray traces a point, a shape cast sweeps a volume, and an overlap reports occupancy at one pose.
+
+<Preview name="character-stairs" flow="Publish BVH|Filter + cast|Inspect witness" />
+
+## Choose candidates
+
+| `QueryFilter3d::ALL` field | Default | Meaning |
+| --- | --- | --- |
+| `sensor_mode` | `SensorMode::Include` | Use `Exclude` for solids or `Only` for triggers |
+| `exclude_sensors` | false | Legacy true vetoes sensors even with `Only` |
+| `exclude_body` | `None` | Skip every fixture on an owner |
+| `excluded_bodies` | Four empty slots | `exclude_bodies` replaces these, rejecting longer slices |
+| `body_types` | 7 | Static, kinematic and dynamic |
+
+## Probe ahead
+
+1. Publish pending edits with `sync_queries`. Exclude the controller and any attached tools by generation.
+2. Cast a unit direction with a finite maximum parameter. Read `started_inside` before using a hit normal.
+3. Sweep a convex shape with a displacement vector and reuse the overlap output for repeated checks.
+
+```rust
+use baryx::d3::*;
+
+fn probe(w: &mut World3d, skip: &[BodyId], hits: &mut Vec<ShapeId>)
+    -> Result<(), PhysicsError>
+{
+    w.sync_queries()?;
+    let mut filter = QueryFilter3d::ALL.exclude_bodies(skip)?;
+    filter.sensor_mode = SensorMode::Exclude;
+    let ray = Ray3d { origin: Vec3::Y, dir: Vec3::X, max_t: 5. };
+    if let Some(hit) = w.cast_ray(ray, filter)? {
+        println!("Inside solid? {}", hit.started_inside);
+    }
+    let ball = Shape3d::Sphere(Sphere3d::try_new(0.2)?);
+    let pose = BodyPose3d::new(Vec3::Y, Quat::IDENTITY);
+    let _first = w.cast_shape(&ball, pose, Vec3::X * 5., filter)?;
+    hits.clear();
+    w.overlap_shape(&ball, pose, filter, hits)
+}
+```
+
+A solid interior or boundary can yield a zero-time hit with a fallback normal. A triangle surface does not imply a filled interior. With `articulation` enabled, use `cast_ray_all_targets` or `cast_shape_all_targets` and match `QueryTarget3d` to distinguish rigid bodies and links. Keep link identifiers separate from rigid handles.

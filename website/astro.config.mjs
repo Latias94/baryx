@@ -1,0 +1,55 @@
+import { defineConfig } from 'astro/config';
+import starlight from '@astrojs/starlight';
+
+export default defineConfig({
+  site: 'https://latias94.github.io',
+  base: '/baryx',
+  integrations: [starlight({
+    title: 'Baryx',
+    description: 'Deterministic 2D and 3D physics in Rust.',
+    favicon: '/mark.svg',
+    logo: { src: './src/mark.svg', replacesTitle: false },
+    social: [{ icon: 'github', label: 'GitHub', href: 'https://github.com/Latias94/baryx' }],
+    customCss: ['./src/theme.css'],
+    components: { ThemeProvider: './src/components/ThemeProvider.astro' },
+    sidebar: [
+      { label: 'Getting Started', items: [
+        'getting-started/installation',
+        'getting-started/quickstart-2d',
+        'getting-started/quickstart-3d',
+      ] },
+      { label: 'Core Simulation', items: [
+        'simulation/worlds-and-stepping',
+        'simulation/rigid-bodies',
+        'simulation/shapes-and-materials',
+        'simulation/joints',
+        'simulation/scene-queries',
+      ] },
+      { label: 'Gameplay Extensions', items: [
+        'extensions/character-virtual',
+        'extensions/vehicle',
+        'extensions/ragdoll',
+      ] },
+      { label: 'Determinism & Rollback', items: [
+        'determinism/cross-isa-determinism',
+        'determinism/verim-math',
+        'determinism/rollback-snapshots',
+        'determinism/large-worlds',
+      ] },
+      { label: 'Engine Recipes', items: [
+        'recipes/ecs-integration',
+        'recipes/debug-draw',
+        'recipes/troubleshooting',
+      ] },
+      { label: 'Benchmarks & Showcase', items: [
+        'benchmarks/overview',
+        'showcase/playground',
+        'showcase/examples',
+      ] },
+      { label: 'API Reference', items: [
+        { label: 'Baryx ↗', link: 'https://latias94.github.io/baryx/api/baryx/' },
+        { label: 'Verim ↗', link: 'https://latias94.github.io/baryx/api/verim/' },
+      ] },
+    ],
+  })],
+});

@@ -1,0 +1,12 @@
+---
+import ThemeProvider from '@astrojs/starlight/components/ThemeProvider.astro';
+---
+<script is:inline>
+  // Seed only the first visit. Starlight owns subsequent theme changes.
+  try {
+    if (localStorage.getItem('starlight-theme') === null) {
+      localStorage.setItem('starlight-theme', 'dark');
+    }
+  } catch {}
+</script>
+<ThemeProvider />
