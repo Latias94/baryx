@@ -1,11 +1,16 @@
 //! Editable local geometry. World instances retain an independent shape per child.
-use crate::{ConvexHull3d, MassProperties3d, Shape3d, valid_tf};
+use crate::{
+    ConvexHull3d, FluidPlane3d, MassProperties3d, Shape3d, SubmergedVolume3d,
+    precision::{Vector64, wide},
+    submerged::submerged_relative_f64,
+    valid_tf,
+};
 use alloc::{sync::Arc, vec::Vec};
 use baryx_foundation::{
     bvh::CollisionFilter,
     error::PhysicsError,
     id::IdPool,
-    math::{Aabb3, DVec3, Mat3, SymMat3, Transform3, Vec3},
+    math::{Aabb3, DVec3, Mat3, Quat, SymMat3, Transform3, Vec3, clamp_f64},
 };
 
 /// Stable within a compound. Reusing a vacant slot advances its generation.
@@ -271,5 +276,108 @@ impl MutableCompoundShape3d {
             mass += p.mass;
         }
         MassProperties3d::new(mass, center, inertia)
+    }
+
+    /// Aggregates displaced volume and world center of buoyancy over all convex solid children
+    /// in `f64`, skipping concave surfaces.
+    ///
+    /// Empty or surface-only compounds return zero volume with `center_of_buoyancy == tf.p`.
+    pub fn submerged_volume(
+        &self,
+        tf: Transform3,
+        plane_point: Vec3,
+        plane_normal: Vec3,
+    ) -> Result<SubmergedVolume3d, PhysicsError> {
+        if !tf.p.is_finite() || !tf.q.is_finite() {
+            return Err(PhysicsError::NonFinite);
+        }
+        if !valid_tf(tf) {
+            return Err(PhysicsError::InvalidParameter);
+        }
+        let rel =
+            self.submerged_volume_relative(wide(tf.p), tf.q, wide(plane_point), plane_normal)?;
+        let cob = (wide(tf.p) + wide(rel.center_of_buoyancy)).narrow();
+        if !cob.is_finite() {
+            return Err(PhysicsError::NonFinite);
+        }
+        Ok(SubmergedVolume3d {
+            center_of_buoyancy: cob,
+            ..rel
+        })
+    }
+
+    /// Aggregates displaced volume over all convex solid children at world pose
+    /// `(origin, rotation)` against an `f64` fluid plane, returning `center_of_buoyancy`
+    /// **relative to `origin`** in world orientation (`world_cob - origin`).
+    ///
+    /// Preserves sub-millimeter moment-arm precision at extreme world coordinates (e.g.
+    /// `x = 1_000_000 m`) and uses `f64` bounding-sphere early-out for distant dry/immersed
+    /// planes (e.g. `±1e39 m`).
+    pub fn submerged_volume_relative(
+        &self,
+        origin: DVec3,
+        rotation: Quat,
+        plane_point: DVec3,
+        plane_normal: Vec3,
+    ) -> Result<SubmergedVolume3d, PhysicsError> {
+        let plane = FluidPlane3d::try_new(plane_point, plane_normal)?;
+        let root_tf = Transform3 {
+            p: Vec3::ZERO,
+            q: rotation,
+        };
+        if !origin.is_finite() || !rotation.is_finite() {
+            return Err(PhysicsError::NonFinite);
+        }
+        if !valid_tf(root_tf) {
+            return Err(PhysicsError::InvalidParameter);
+        }
+        let mut total_volume = 0.0_f64;
+        let mut submerged_volume = 0.0_f64;
+        let mut wet_moment = DVec3::ZERO;
+        let mut dry_moment = DVec3::ZERO;
+        let mut exact = true;
+        for (_, c) in self.children() {
+            if c.shape.is_concave() || matches!(c.shape.baked(), Shape3d::HalfSpace(_)) {
+                continue;
+            }
+            let rel_tf = Transform3 {
+                p: rotation.rotate(c.local_transform.p),
+                q: (rotation * c.local_transform.q).normalize(),
+            };
+            let (part_total, part_wet, part_wet_c, part_full_c, part_exact) =
+                submerged_relative_f64(&c.shape, origin, rel_tf, plane.point, plane.normal)?;
+            total_volume += part_total;
+            submerged_volume += part_wet;
+            wet_moment += part_wet_c * part_wet;
+            dry_moment += part_full_c * part_total;
+            exact &= part_exact;
+        }
+        if total_volume <= 0.0 {
+            return Ok(SubmergedVolume3d {
+                total_volume: 0.0,
+                submerged_volume: 0.0,
+                submerged_fraction: 0.0,
+                center_of_buoyancy: Vec3::ZERO,
+                exact: true,
+            });
+        }
+        let clamped_wet = clamp_f64(submerged_volume, 0.0, total_volume);
+        let rel_cob = if clamped_wet > 0.0 {
+            wet_moment / clamped_wet
+        } else {
+            dry_moment / total_volume
+        };
+        let center_of_buoyancy = rel_cob.narrow();
+        if !center_of_buoyancy.is_finite() || !total_volume.is_finite() || !clamped_wet.is_finite()
+        {
+            return Err(PhysicsError::NonFinite);
+        }
+        Ok(SubmergedVolume3d {
+            total_volume,
+            submerged_volume: clamped_wet,
+            submerged_fraction: (clamped_wet / total_volume) as f32,
+            center_of_buoyancy,
+            exact,
+        })
     }
 }

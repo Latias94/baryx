@@ -1509,28 +1509,33 @@ fn poly_sat<'a, const N: usize>(
 }
 
 fn clip_line(a: Poly<'_>, face: FaceAxis, [p, q]: [Vec3; 2]) -> Option<[Vec3; 2]> {
-    let mut lo = 0.0;
-    let mut hi = 1.0;
+    let mut lo = 0.0_f64;
+    let mut hi = 1.0_f64;
     let f = face.index;
     let count = a.sides(f);
+    let pw = wide(p);
+    let qw = wide(q);
+    let nw = wide(face.n);
     for i in 0..count {
-        let v = a.vertex(f, i);
-        let side = (a.vertex(f, (i + 1) % count) - v).cross(face.n);
-        let x = side.dot(p - v);
-        let y = side.dot(q - v);
+        let v = wide(a.vertex(f, i));
+        let v_next = wide(a.vertex(f, (i + 1) % count));
+        let side = v_next.sub(v).cross(nw);
+        let x = side.dot(pw.sub(v));
+        let y = side.dot(qw.sub(v));
         if x > 0.0 && y > 0.0 {
             return None;
         }
         if x > 0.0 {
-            lo = max_f32(lo, x / (x - y))
+            lo = baryx_foundation::math::max_f64(lo, x / (x - y));
         } else if y > 0.0 {
-            hi = min_f32(hi, x / (x - y))
+            hi = baryx_foundation::math::min_f64(hi, x / (x - y));
         }
         if lo > hi {
             return None;
         }
     }
-    Some([p + (q - p) * lo, p + (q - p) * hi])
+    let d = qw.sub(pw);
+    Some([pw.add(d.scale(lo)).narrow(), pw.add(d.scale(hi)).narrow()])
 }
 fn box_sphere(a: Poly<'_>, h: Vec3, b: Sweep, limit: f32) -> Manifold3d {
     let p = local(a.tf, b.line[0]);
@@ -1611,7 +1616,10 @@ fn poly_sweep(a: Poly<'_>, b: Sweep, limit: f32) -> Manifold3d {
             }
             // Intersect the hull's Gauss arc with the segment's great circle.
             let n = if x == -y {
-                let axis = (edge.line[1] - edge.line[0]).cross(u).normalize_or_zero();
+                let axis = wide(edge.line[1])
+                    .sub(wide(edge.line[0]))
+                    .cross(wide(u))
+                    .unit();
                 if on_arc(edge, axis) { axis } else { -axis }
             } else {
                 (x + (y - x) * (s / (s - t))).normalize_or_zero()
@@ -1619,7 +1627,7 @@ fn poly_sweep(a: Poly<'_>, b: Sweep, limit: f32) -> Manifold3d {
             if n == Vec3::ZERO {
                 continue;
             }
-            let gap = (p - edge.line[0]).dot(n);
+            let gap = wide(p).sub(wide(edge.line[0])).dot(wide(n)) as f32;
             if gap > max_gap {
                 return Manifold3d::default();
             }
@@ -1637,7 +1645,7 @@ fn poly_sweep(a: Poly<'_>, b: Sweep, limit: f32) -> Manifold3d {
         let mut m = Manifold3d::with_normal(n);
         let v = a.vertex(face.index, 0);
         for (j, z) in points.into_iter().enumerate() {
-            let gap = n.dot(z - v);
+            let gap = wide(n).dot(wide(z).sub(wide(v))) as f32;
             m.add(
                 a.tf,
                 b.tf,
@@ -1938,7 +1946,9 @@ fn enrich_poly_cylinder_face(
                 let margin = a.margin();
                 let mut out = Manifold3d::with_normal(n);
                 for (j, q) in seg.into_iter().enumerate() {
-                    let dist = (face_n.dot(q - face_origin) - margin) / denom;
+                    let dist = ((wide(face_n).dot(wide(q).sub(wide(face_origin)))
+                        - f64::from(margin))
+                        / f64::from(denom)) as f32;
                     if dist <= limit {
                         let point_a = q - n * dist;
                         out.add(
@@ -3070,6 +3080,89 @@ pub(crate) fn triangle_patch_with_options(
         None,
     )
 }
+/// Stack-only polygon support produced by clipping a huge/needle triangle in `f64`
+/// against the query shape's local neighborhood box `[-half, +half]^3`.
+#[derive(Clone, Copy)]
+struct ClippedTriangleSupport {
+    verts: [Vec3; 10],
+    count: usize,
+}
+
+impl ConvexSupport3d for ClippedTriangleSupport {
+    fn support(&self, d: Vec3) -> Vec3 {
+        let mut best = self.verts[0];
+        let mut best_dot = best.dot(d);
+        for &q in &self.verts[1..self.count] {
+            let dot = q.dot(d);
+            if dot > best_dot {
+                best_dot = dot;
+                best = q;
+            }
+        }
+        best
+    }
+}
+
+/// Clips a triangle in `f64` against the axis-aligned box `[-half, +half]^3` without allocations.
+fn clip_triangle_to_box_f64(tri: [DVec3; 3], half: f64) -> ([Vec3; 10], usize) {
+    let mut bufs = [[DVec3::ZERO; 10]; 2];
+    bufs[0][..3].copy_from_slice(&tri);
+    let mut src = 0usize;
+    let mut count = 3usize;
+    for axis in 0..3 {
+        for sign in [-1.0_f64, 1.0_f64] {
+            if count == 0 {
+                return ([Vec3::ZERO; 10], 0);
+            }
+            let dst = 1 - src;
+            let mut out_len = 0usize;
+            let coord = |p: DVec3| match axis {
+                0 => p.x,
+                1 => p.y,
+                _ => p.z,
+            };
+            let set_coord = |mut p: DVec3, val: f64| {
+                match axis {
+                    0 => p.x = val,
+                    1 => p.y = val,
+                    _ => p.z = val,
+                }
+                p
+            };
+            let mut prev = bufs[src][count - 1];
+            let mut prev_d = half - sign * coord(prev);
+            for i in 0..count {
+                let cur = bufs[src][i];
+                let cur_d = half - sign * coord(cur);
+                let prev_in = prev_d >= 0.0;
+                let cur_in = cur_d >= 0.0;
+                if prev_in != cur_in {
+                    let denom = prev_d - cur_d;
+                    if denom != 0.0 && out_len < 10 {
+                        let t = clamp_f64(prev_d / denom, 0.0, 1.0);
+                        let inter = set_coord(prev.add(cur.sub(prev).scale(t)), sign * half);
+                        bufs[dst][out_len] = inter;
+                        out_len += 1;
+                    }
+                }
+                if cur_in && out_len < 10 {
+                    bufs[dst][out_len] = cur;
+                    out_len += 1;
+                }
+                prev = cur;
+                prev_d = cur_d;
+            }
+            src = dst;
+            count = out_len;
+        }
+    }
+    let mut out = [Vec3::ZERO; 10];
+    for i in 0..count {
+        out[i] = bufs[src][i].narrow();
+    }
+    (out, count)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn prepared_triangle_patch(
     a: &Shape3d,
@@ -3114,6 +3207,7 @@ fn prepared_triangle_patch(
         extra_margin: 0.0,
     };
     let poly = Poly::new_with_extra(a, ta, mode, extra);
+    let mut clipped_tri: Option<ClippedTriangleSupport> = None;
     let mut m = if let Some(s) = Sweep::new_with_extra(a, ta, extra) {
         poly_sweep(tri, s, limit).flip()
     } else if let Some(poly) = poly {
@@ -3123,7 +3217,58 @@ fn prepared_triangle_patch(
             polys(poly, tri, limit)
         }
     } else {
-        collide_convex_gjk_epa(&support, ta, &v, tb, limit)
+        // Clip huge/needle triangles in `f64` around `ta.p` before GJK/EPA so 200 m sliver
+        // coordinates cannot cause `f32` cancellation or ill-conditioned EPA polytopes (N1).
+        let local_bounds = a.compute_aabb(Transform3::IDENTITY);
+        let r_a = local_bounds.min.abs().max(local_bounds.max.abs()).length() + extra;
+        let half = 4.0 * f64::from(r_a) + f64::from(limit) + 0.05;
+        let clip_trigger = baryx_foundation::math::max_f64(half * 2.0, 8.0 + f64::from(limit));
+        let v_rel = v.map(|p| {
+            crate::precision::rotate(tb.q, wide(p))
+                .add(wide(tb.p))
+                .sub(wide(ta.p))
+        });
+        let needs_clip = v_rel.iter().any(|p| {
+            p.x.abs() > clip_trigger || p.y.abs() > clip_trigger || p.z.abs() > clip_trigger
+        });
+        if needs_clip {
+            let (mut verts, count) = clip_triangle_to_box_f64(v_rel, half);
+            if count < 3 {
+                return Manifold3d::default();
+            }
+            clipped_tri = Some(ClippedTriangleSupport { verts, count });
+            let mut center = DVec3::ZERO;
+            for &p in &verts[..count] {
+                center = center.add(wide(p));
+            }
+            let center_v = center.scale(1.0 / count as f64).narrow();
+            for p in &mut verts[..count] {
+                *p -= center_v;
+            }
+            let support_b = ClippedTriangleSupport { verts, count };
+            let ta_zero = Transform3 {
+                p: Vec3::ZERO,
+                q: ta.q,
+            };
+            let tb_clipped = Transform3 {
+                p: center_v,
+                q: baryx_foundation::math::Quat::IDENTITY,
+            };
+            let mut cm = collide_convex_gjk_epa(&support, ta_zero, &support_b, tb_clipped, limit);
+            let inv_tb_q = tb.q.conjugate();
+            let ta_p = wide(ta.p);
+            let tb_p = wide(tb.p);
+            let cv = wide(center_v);
+            for pt in cm.points_mut() {
+                let wb_rel = cv.add(wide(pt.local_anchor_b));
+                pt.local_anchor_b =
+                    crate::precision::rotate(inv_tb_q, ta_p.add(wb_rel).sub(tb_p)).narrow();
+                pt.point += ta.p;
+            }
+            cm
+        } else {
+            collide_convex_gjk_epa(&support, ta, &v, tb, limit)
+        }
     };
     if m.point_count == 0 {
         return Manifold3d::default();
@@ -3269,6 +3414,23 @@ fn prepared_triangle_patch(
     // Enrich non-poly convex shapes (Cylinder, TaperedCapsule, LargeGjkEpa) with multi-point
     // supporting-face clipping against the triangle.
     if poly.is_none() && m.point_count > 0 {
+        let supporting_tri_face = |outward_dir: Vec3| -> SupportingFace {
+            if let Some(ct) = clipped_tri {
+                let mut out = SupportingFace::EMPTY;
+                if world_tri_n.dot(outward_dir) >= 0.0 {
+                    for &p in &ct.verts[..ct.count] {
+                        out.push(ta.p + p);
+                    }
+                } else {
+                    for &p in ct.verts[..ct.count].iter().rev() {
+                        out.push(ta.p + p);
+                    }
+                }
+                out
+            } else {
+                supporting_face_triangle(v, normal, tb, outward_dir)
+            }
+        };
         if let Shape3d::Cylinder(cyl) = a
             && extra == 0.0
         {
@@ -3277,7 +3439,7 @@ fn prepared_triangle_patch(
                 m = enriched;
             } else {
                 let fa = supporting_face_along(a, ta, m.normal, extra, mode);
-                let fb = supporting_face_triangle(v, normal, tb, -m.normal);
+                let fb = supporting_tri_face(-m.normal);
                 m = clip_supporting_faces(ta, tb, fa, fb, m, limit);
             }
         } else if matches!(
@@ -3285,7 +3447,7 @@ fn prepared_triangle_patch(
             Shape3d::TaperedCapsule(_) | Shape3d::ConvexHull(_) | Shape3d::Cylinder(_)
         ) {
             let fa = supporting_face_along(a, ta, m.normal, extra, mode);
-            let fb = supporting_face_triangle(v, normal, tb, -m.normal);
+            let fb = supporting_tri_face(-m.normal);
             m = clip_supporting_faces(ta, tb, fa, fb, m, limit);
         }
     }

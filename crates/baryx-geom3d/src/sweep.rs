@@ -979,6 +979,24 @@ impl<'a> Motion<'a> {
         face: Option<SurfaceTriangle>,
         back_face_mode: BackFaceMode,
     ) -> Option<ShapeCastHit3d> {
+        if let Some(f) = face {
+            if !f.normal.is_finite() || f.normal == Vec3::ZERO {
+                return None;
+            }
+            let [a0, b0, c0] = f.vertices.map(wide);
+            let max_e2 = max_f64(
+                b0.sub(a0).norm2(),
+                max_f64(c0.sub(b0).norm2(), a0.sub(c0).norm2()),
+            );
+            let area2 = crate::trimesh::area_vector(f.vertices).norm2();
+            if !area2.is_finite()
+                || area2 <= 1.0e-24
+                || !max_e2.is_finite()
+                || area2 <= 1.0e-14 * max_e2 * max_e2
+            {
+                return None;
+            }
+        }
         let a = InflatedSupport {
             inner: convex(self.shape, self.mode)?,
             extra: self.options.extra_convex_radius,
@@ -1052,7 +1070,7 @@ impl<'a> Motion<'a> {
             if !gap.is_finite() {
                 return None;
             }
-            let mut n = unit_or(delta, unit_or(-self.d, Vec3::Y));
+            let mut n = unit_or(delta, unit_or(qa.p - tb.p, Vec3::Y));
             let mut x = core_a - n * a.radius();
             let mut y = core_b + n * b.radius();
             let mut feature = FeatureId3d::new(8, 0, 0, false);
@@ -1144,8 +1162,13 @@ impl<'a> Motion<'a> {
                     return None;
                 } else {
                     // A scale-dependent GJK zero is not proof of penetration.
-                    // Recover a separating support plane on either body's axes.
+                    // Recover a separating support plane on either body's axes; if still
+                    // overlapping, resolve the true geometric MTD normal (never `-self.d`).
                     unresolved = true;
+                    let mut best_overlap_lower = f64::NEG_INFINITY;
+                    let mut best_overlap_axis = n;
+                    let mut best_overlap_near = core_a;
+                    let mut best_overlap_far = core_b;
                     for axis in [Vec3::X, Vec3::Y, Vec3::Z] {
                         for dir in [qa.q.rotate(axis), tb.q.rotate(axis)] {
                             for axis in [dir, -dir] {
@@ -1156,13 +1179,36 @@ impl<'a> Motion<'a> {
                                     x = near - n * a.radius();
                                     y = far + n * b.radius();
                                     unresolved = false;
+                                } else if lower > best_overlap_lower {
+                                    best_overlap_lower = lower;
+                                    best_overlap_axis = axis;
+                                    best_overlap_near = near;
+                                    best_overlap_far = far;
                                 }
                             }
                         }
                     }
+                    if unresolved {
+                        let epa_m = crate::gjk::collide_convex_gjk_epa(&a, qa, b, tb, f32::MAX);
+                        if let Some(p) = epa_m.points().first()
+                            && epa_m.normal != Vec3::ZERO
+                            && epa_m.normal.is_finite()
+                        {
+                            n = -epa_m.normal;
+                            gap = p.separation;
+                            x = world(qa, p.local_anchor_a);
+                            y = world(tb, p.local_anchor_b);
+                            unresolved = false;
+                        } else if best_overlap_lower.is_finite() {
+                            n = best_overlap_axis;
+                            gap = best_overlap_lower as f32;
+                            x = best_overlap_near - n * a.radius();
+                            y = best_overlap_far + n * b.radius();
+                        }
+                    }
                 }
             }
-            let back = face.is_some_and(|f| tb.q.rotate(f.normal).dot(n) < 0.);
+            let back = face.is_some_and(|f| tb.q.rotate(f.normal).dot(n) < -1.0e-5);
             if back && back_face_mode == BackFaceMode::IgnoreBackFaces {
                 return None;
             }

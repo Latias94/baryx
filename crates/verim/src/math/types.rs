@@ -1569,9 +1569,62 @@ impl SymMat3 {
         }
     }
 
+    /// Returns `true` if `self` is strictly symmetric positive definite (Sylvester's criterion
+    /// evaluated in pre-scaled `f64`, scale-invariant across valid tiny inertia tensors down to
+    /// `1e-20` and beyond without `f32` product underflow).
+    #[inline]
+    pub fn is_positive_definite_f64(self) -> bool {
+        if !(self.xx.is_finite()
+            && self.yy.is_finite()
+            && self.zz.is_finite()
+            && self.xy.is_finite()
+            && self.xz.is_finite()
+            && self.yz.is_finite())
+        {
+            return false;
+        }
+        if self.xx <= 0.0 || self.yy <= 0.0 || self.zz <= 0.0 {
+            return false;
+        }
+        let d_max = max_f32(self.xx, max_f32(self.yy, self.zz));
+        let o_max = max_f32(
+            abs_f32(self.xy),
+            max_f32(abs_f32(self.xz), abs_f32(self.yz)),
+        );
+        let scale = max_f32(d_max, o_max);
+        if scale <= 0.0 || !scale.is_finite() {
+            return false;
+        }
+        let inv_s = 1.0 / f64::from(scale);
+        let xx = f64::from(self.xx) * inv_s;
+        let yy = f64::from(self.yy) * inv_s;
+        let zz = f64::from(self.zz) * inv_s;
+        let xy = f64::from(self.xy) * inv_s;
+        let xz = f64::from(self.xz) * inv_s;
+        let yz = f64::from(self.yz) * inv_s;
+
+        let minor2 = (xx * yy) - (xy * xy);
+        if minor2 <= 0.0 || !minor2.is_finite() {
+            return false;
+        }
+        let c00 = (yy * zz) - (yz * yz);
+        let c01 = (xz * yz) - (xy * zz);
+        let c02 = (xy * yz) - (xz * yy);
+        let det = ((xx * c00) + (xy * c01)) + (xz * c02);
+        det.is_finite() && det > RELATIVE_DET_TOLERANCE
+    }
+
     /// Computes `R * diag(d) * R^T` for world-space inverse inertia tensor rotation.
+    ///
+    /// Uses `f64` rescaling for valid tiny inertia tensors (`0 < scale < 1e-12`) so inertias near
+    /// `1e-20..1e-18` are preserved without being flushed to zero while still never emitting
+    /// IEEE `f32` subnormals.
     #[inline]
     pub fn rotate_diagonal(rot: Mat3, d: Vec3) -> Self {
+        let scale = max_f32(abs_f32(d.x), max_f32(abs_f32(d.y), abs_f32(d.z)));
+        if scale > 0.0 && scale < 1.0e-12 && scale.is_finite() {
+            return Self::rotate_sym(rot, Self::from_diagonal(d));
+        }
         let rx = rot.x_axis;
         let ry = rot.y_axis;
         let rz = rot.z_axis;
@@ -1598,8 +1651,78 @@ impl SymMat3 {
     }
 
     /// Computes `R * local * R^T` for rotating an arbitrary symmetric 3×3 tensor into world space.
+    ///
+    /// Uses `f64` rescaling for valid tiny inertia tensors (`0 < scale < 1e-12`) so inertias near
+    /// `1e-20..1e-18` are preserved without being wiped by the `1e-20` threshold while still
+    /// flushing true IEEE `f32` subnormals (`< f32::MIN_POSITIVE`) to `+0.0`.
     #[inline]
     pub fn rotate_sym(rot: Mat3, local: Self) -> Self {
+        let d_max = max_f32(
+            abs_f32(local.xx),
+            max_f32(abs_f32(local.yy), abs_f32(local.zz)),
+        );
+        let o_max = max_f32(
+            abs_f32(local.xy),
+            max_f32(abs_f32(local.xz), abs_f32(local.yz)),
+        );
+        let scale = max_f32(d_max, o_max);
+        if scale > 0.0 && scale < 1.0e-12 && scale.is_finite() {
+            let s = f64::from(scale);
+            let inv_s = 1.0 / s;
+            let xx = f64::from(local.xx) * inv_s;
+            let yy = f64::from(local.yy) * inv_s;
+            let zz = f64::from(local.zz) * inv_s;
+            let xy = f64::from(local.xy) * inv_s;
+            let xz = f64::from(local.xz) * inv_s;
+            let yz = f64::from(local.yz) * inv_s;
+
+            let r0 = [
+                f64::from(rot.x_axis.x),
+                f64::from(rot.y_axis.x),
+                f64::from(rot.z_axis.x),
+            ];
+            let r1 = [
+                f64::from(rot.x_axis.y),
+                f64::from(rot.y_axis.y),
+                f64::from(rot.z_axis.y),
+            ];
+            let r2 = [
+                f64::from(rot.x_axis.z),
+                f64::from(rot.y_axis.z),
+                f64::from(rot.z_axis.z),
+            ];
+            let mul = |v: [f64; 3]| {
+                [
+                    ((xx * v[0]) + (xy * v[1])) + (xz * v[2]),
+                    ((xy * v[0]) + (yy * v[1])) + (yz * v[2]),
+                    ((xz * v[0]) + (yz * v[1])) + (zz * v[2]),
+                ]
+            };
+            let dot = |a: [f64; 3], b: [f64; 3]| ((a[0] * b[0]) + (a[1] * b[1])) + (a[2] * b[2]);
+            let mr0 = mul(r0);
+            let mr1 = mul(r1);
+            let mr2 = mul(r2);
+            let narrow = |v: f64| -> f32 {
+                if abs_f64(v) < 1.0e-14 {
+                    return 0.0;
+                }
+                let out = (v * s) as f32;
+                if abs_f32(out) < f32::MIN_POSITIVE {
+                    0.0
+                } else {
+                    canonicalize_zero_f32(out)
+                }
+            };
+            return Self {
+                xx: narrow(dot(r0, mr0)),
+                yy: narrow(dot(r1, mr1)),
+                zz: narrow(dot(r2, mr2)),
+                xy: narrow(dot(r0, mr1)),
+                xz: narrow(dot(r0, mr2)),
+                yz: narrow(dot(r1, mr2)),
+            };
+        }
+
         let r0 = Vec3::new(rot.x_axis.x, rot.y_axis.x, rot.z_axis.x);
         let r1 = Vec3::new(rot.x_axis.y, rot.y_axis.y, rot.z_axis.y);
         let r2 = Vec3::new(rot.x_axis.z, rot.y_axis.z, rot.z_axis.z);
@@ -2113,5 +2236,112 @@ mod tests {
         let b_pos = build_orthonormal_basis(Vec3::new(0.6, 0.8, 0.0));
         let b_neg = build_orthonormal_basis(Vec3::new(0.6, 0.8, -0.0));
         assert_eq!(b_pos, b_neg);
+    }
+
+    #[test]
+    fn sym_mat3_small_inertia_spd_and_rotation_preserve_accuracy() {
+        let q = Quat::from_axis_angle(
+            Vec3::new(1.0, 2.0, -1.5).normalize_or_zero(),
+            core::f32::consts::FRAC_PI_4,
+        );
+        let r = Mat3::from_quat(q);
+
+        // Valid small inertias near 1e-20..1e-18 must pass `is_positive_definite_f64`
+        // (where f32 `xx * yy` underflows to 0.0) and survive `rotate_sym` + `inverse_or_zero`.
+        for diag in [
+            Vec3::splat(1.0e-20),
+            Vec3::new(2.0e-20, 1.0e-20, 1.0e-20),
+            Vec3::splat(5.0e-19),
+            Vec3::new(1.0e-20, 1.0e-16, 1.0e-16),
+            Vec3::new(5.2e-8, 5.0e-8, 5.2e-8),
+            Vec3::new(2.0, 3.0, 5.0),
+        ] {
+            let local = SymMat3::from_diagonal(diag);
+            assert!(local.is_positive_definite_f64(), "local={local:?}");
+
+            let rot_sym = SymMat3::rotate_sym(r, local);
+            let rot_diag = SymMat3::rotate_diagonal(r, diag);
+            let scale = max_f32(diag.x, max_f32(diag.y, diag.z));
+            if scale < 1.0e-12 {
+                assert_eq!(rot_sym, rot_diag);
+            } else {
+                for (a, b) in [
+                    (rot_sym.xx, rot_diag.xx),
+                    (rot_sym.yy, rot_diag.yy),
+                    (rot_sym.zz, rot_diag.zz),
+                    (rot_sym.xy, rot_diag.xy),
+                    (rot_sym.xz, rot_diag.xz),
+                    (rot_sym.yz, rot_diag.yz),
+                ] {
+                    assert!(abs_f32(a - b) <= 1.0e-5 * scale);
+                }
+            }
+            assert!(rot_sym.is_positive_definite_f64(), "rot={rot_sym:?}");
+
+            // Every non-zero entry must be a normal f32 (never an IEEE subnormal).
+            for entry in [
+                rot_sym.xx, rot_sym.yy, rot_sym.zz, rot_sym.xy, rot_sym.xz, rot_sym.yz,
+            ] {
+                assert!(entry == 0.0 || abs_f32(entry) >= f32::MIN_POSITIVE);
+            }
+
+            let inv = rot_sym.inverse_or_zero();
+            assert!(inv.is_positive_definite_f64(), "inv={inv:?}");
+            let probe = Vec3::new(0.4, -0.7, 0.5);
+            let rt = inv.mul_vec3(rot_sym.mul_vec3(probe));
+            let cond =
+                max_f32(diag.x, max_f32(diag.y, diag.z)) / min_f32(diag.x, min_f32(diag.y, diag.z));
+            let tol = max_f32(1.0e-5, 8.0 * f32::EPSILON * cond);
+            assert!(
+                (rt - probe).length() < tol,
+                "diag={diag:?} rot={rot_sym:?} inv={inv:?} rt={rt:?} tol={tol}"
+            );
+        }
+
+        // Indefinite, negative, singular, zero, and non-finite tensors must be rejected.
+        let bad_cases = [
+            SymMat3::ZERO,
+            SymMat3::from_diagonal(Vec3::new(-1.0, 1.0, 1.0)),
+            SymMat3::from_diagonal(Vec3::new(1.0, -1.0, -1.0)),
+            SymMat3::from_diagonal(Vec3::new(1.0, 0.0, 1.0)),
+            SymMat3 {
+                xx: 1.0,
+                yy: 1.0,
+                zz: 1.0,
+                xy: 2.0,
+                xz: 0.0,
+                yz: 0.0,
+            },
+            SymMat3 {
+                xx: 9.0,
+                xy: 3.0,
+                yy: 1.0,
+                zz: 9.0,
+                ..SymMat3::ZERO
+            },
+            SymMat3 {
+                xx: 9.0e-20,
+                xy: 3.0e-20,
+                yy: 1.0e-20,
+                zz: 9.0e-20,
+                ..SymMat3::ZERO
+            },
+            SymMat3::from_diagonal(Vec3::new(f32::NAN, 1.0, 1.0)),
+            SymMat3::from_diagonal(Vec3::new(f32::INFINITY, 1.0, 1.0)),
+            SymMat3 {
+                xx: 1.0,
+                yy: 1.0,
+                zz: 1.0,
+                xy: f32::NAN,
+                xz: 0.0,
+                yz: 0.0,
+            },
+        ];
+        for bad in bad_cases {
+            assert!(
+                !bad.is_positive_definite_f64(),
+                "expected non-SPD rejection for {bad:?}"
+            );
+        }
     }
 }

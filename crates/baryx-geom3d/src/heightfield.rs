@@ -344,6 +344,29 @@ impl HeightField3d {
         });
         best.map(|(q, n, id)| (best_d2, q, n, id))
     }
+    /// Distance-pruned best-first BVH4 soft-body vertex collision with single-sided triangle
+    /// thickness, zero allocations.
+    pub(crate) fn collide_softbody_vertex_local(
+        &self,
+        p: DVec3,
+        vertex_radius: f32,
+        triangle_thickness: f32,
+    ) -> Option<crate::SoftBodyVertexHit3d> {
+        let mut acc = crate::softbody::SoftBodyTriAccumulator::new(
+            vertex_radius,
+            triangle_thickness,
+            self.back_face_mode(),
+        );
+        let mut best_d2 = acc.best_d2;
+        visit_bvh4_closest_point(&self.blocks, p, &mut best_d2, |block_id, limit_d2| {
+            acc.best_d2 = *limit_d2;
+            self.visit_block(block_id, |f| {
+                acc.test_triangle(p, f);
+            });
+            *limit_d2 = acc.best_d2;
+        });
+        acc.finish(p)
+    }
 }
 /// Best-first squared-distance traversal over any `Bvh4Tree3d`, zero allocations.
 pub(crate) fn visit_bvh4_closest_point(

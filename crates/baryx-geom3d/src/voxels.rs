@@ -428,6 +428,34 @@ impl VoxelGrid3d {
         });
         best.map(|(q, n, id)| (best_d2, q, n, id))
     }
+    /// Distance-pruned best-first BVH4 soft-body vertex collision with single-sided triangle
+    /// thickness, zero allocations.
+    pub(crate) fn collide_softbody_vertex_local(
+        &self,
+        p: DVec3,
+        vertex_radius: f32,
+        triangle_thickness: f32,
+    ) -> Option<crate::SoftBodyVertexHit3d> {
+        let mut acc = crate::softbody::SoftBodyTriAccumulator::new(
+            vertex_radius,
+            triangle_thickness,
+            self.back_face_mode(),
+        );
+        let mut best_d2 = acc.best_d2;
+        visit_bvh4_closest_point(&self.blocks, p, &mut best_d2, |block_id, limit_d2| {
+            acc.best_d2 = *limit_d2;
+            let rad = crate::precision::sqrt(*limit_d2);
+            let search = crate::precision::outward(
+                DVec3::new(p.x - rad, p.y - rad, p.z - rad),
+                DVec3::new(p.x + rad, p.y + rad, p.z + rad),
+            );
+            self.visit_block(block_id, Some(search), |f| {
+                acc.test_triangle(p, f);
+            });
+            *limit_d2 = acc.best_d2;
+        });
+        acc.finish(p)
+    }
     /// Visits every exposed triangle with its packed ID in block traversal order.
     pub fn visit_triangles(&self, mut visit: impl FnMut(u32, [Vec3; 3])) {
         for leaf in self.blocks.leaves() {
