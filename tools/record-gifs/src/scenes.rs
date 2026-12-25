@@ -543,3 +543,677 @@ pub fn joints_bridge(f: &mut Frame) -> Result {
     assert!(w.body_transform(center_plank).unwrap().p.y > 1.0);
     Ok(())
 }
+
+const INK_EDGE: u32 = 0x344c68ff;
+const INK_GREY: u32 = 0xa3b9d3ff;
+const INK_WHITE: u32 = 0xf1f5f9ff;
+const INK_CYAN: u32 = 0x39dbffff;
+const INK_MINT: u32 = 0x45efb5ff;
+const INK_GOLD: u32 = 0xffc55cff;
+const INK_RED: u32 = 0xff796eff;
+const INK_CONTACT: u32 = 0xff4660ff;
+
+fn draw_box_wireframe(f: &mut Frame, pose: BodyPose3d, half: Vec3, color: u32) {
+    let corners = [
+        Vec3::new(-half.x, -half.y, -half.z),
+        Vec3::new(half.x, -half.y, -half.z),
+        Vec3::new(half.x, half.y, -half.z),
+        Vec3::new(-half.x, half.y, -half.z),
+        Vec3::new(-half.x, -half.y, half.z),
+        Vec3::new(half.x, -half.y, half.z),
+        Vec3::new(half.x, half.y, half.z),
+        Vec3::new(-half.x, half.y, half.z),
+    ]
+    .map(|c| pose.p + pose.q.rotate(c));
+    for (a, b) in [
+        (0, 1),
+        (1, 2),
+        (2, 3),
+        (3, 0),
+        (4, 5),
+        (5, 6),
+        (6, 7),
+        (7, 4),
+        (0, 4),
+        (1, 5),
+        (2, 6),
+        (3, 7),
+    ] {
+        DebugDraw3d::line(f, corners[a], corners[b], color);
+    }
+}
+
+fn draw_sphere_wireframe(f: &mut Frame, pose: BodyPose3d, radius: f32, color: u32) {
+    let segs = 16;
+    for axes in [(Vec3::X, Vec3::Y), (Vec3::Y, Vec3::Z), (Vec3::Z, Vec3::X)] {
+        let mut prev = pose.p + pose.q.rotate(axes.0 * radius);
+        for i in 1..=segs {
+            let angle = i as f32 * std::f32::consts::TAU / segs as f32;
+            let (s, c) = foundation::math::sin_cos(angle);
+            let next = pose.p + pose.q.rotate((axes.0 * c + axes.1 * s) * radius);
+            DebugDraw3d::line(f, prev, next, color);
+            prev = next;
+        }
+    }
+}
+
+fn draw_hull_wireframe(f: &mut Frame, pose: BodyPose3d, hull: &ConvexHull3d, color: u32) {
+    let verts = hull.vertices();
+    for fi in 0..hull.faces().len() {
+        let loop_idx: Vec<usize> = hull.face_vertex_indices(fi).map(usize::from).collect();
+        let n = loop_idx.len();
+        for k in 0..n {
+            let u = loop_idx[k];
+            let v = loop_idx[(k + 1) % n];
+            if u < v {
+                let a = pose.p + pose.q.rotate(verts[u]);
+                let b = pose.p + pose.q.rotate(verts[v]);
+                DebugDraw3d::line(f, a, b, color);
+            }
+        }
+    }
+}
+
+pub fn softbody_cloth(f: &mut Frame) -> Result {
+    let mut w = World3d::new();
+    block(
+        &mut w,
+        BodyDesc3d::static_at(Vec3::new(0.0, -0.25, 0.0)),
+        Vec3::new(10.0, 0.25, 6.0),
+    )?;
+    let crate_half = Vec3::new(0.45, 0.28, 0.45);
+    let crate_body = block(
+        &mut w,
+        BodyDesc3d::dynamic_at(Vec3::new(1.55, 0.28, 0.0)),
+        crate_half,
+    )?;
+
+    let (nx, ny) = (10usize, 8usize);
+    let cloth_asset = SoftBodyAsset3d::cloth_grid(nx, ny, 0.24, 0.028, 1e-5, 0.012)?
+        .with_generated_lra(LraDistanceMode::Geodesic, 1.05)?;
+    let mut cloth = SoftBodyController3d::register(
+        &mut w,
+        1,
+        cloth_asset,
+        BodyPose3d::new(Vec3::new(-2.65, 2.55, -0.25), Quat::IDENTITY),
+        SoftBodyConfig3d {
+            substeps: 4,
+            iterations: 2,
+            damping: 0.75,
+            aerodynamic_drag: 1.35,
+            aerodynamic_lift: 0.55,
+            ..Default::default()
+        },
+    )?;
+
+    let (cx, cy, cz) = (3usize, 3usize, 3usize);
+    let cube_asset = SoftBodyAsset3d::tetrahedral_box(cx, cy, cz, 0.30, 0.075, 2.5e-5, 5e-5)?;
+    let mut cube = SoftBodyController3d::register(
+        &mut w,
+        2,
+        cube_asset,
+        BodyPose3d::new(
+            Vec3::new(0.85, 2.25, -0.35),
+            Quat::from_axis_angle(Vec3::Z, 0.22),
+        ),
+        SoftBodyConfig3d {
+            substeps: 4,
+            iterations: 2,
+            damping: 0.28,
+            restitution: 0.55,
+            friction: 0.45,
+            ..Default::default()
+        },
+    )?;
+
+    // Precompute clean exterior grid edges for the 3x3x3 tetrahedral cube.
+    let (sx, sy, sz) = (cx + 1, cy + 1, cz + 1);
+    let idx3 = |x: usize, y: usize, z: usize| x + y * sx + z * sx * sy;
+    let is_surface =
+        |x: usize, y: usize, z: usize| x == 0 || x == cx || y == 0 || y == cy || z == 0 || z == cz;
+    let mut cube_edges = Vec::new();
+    for z in 0..sz {
+        for y in 0..sy {
+            for x in 0..sx {
+                if !is_surface(x, y, z) {
+                    continue;
+                }
+                let u = idx3(x, y, z);
+                if x + 1 < sx && is_surface(x + 1, y, z) {
+                    cube_edges.push((u, idx3(x + 1, y, z)));
+                }
+                if y + 1 < sy && is_surface(x, y + 1, z) {
+                    cube_edges.push((u, idx3(x, y + 1, z)));
+                }
+                if z + 1 < sz && is_surface(x, y, z + 1) {
+                    cube_edges.push((u, idx3(x, y, z + 1)));
+                }
+            }
+        }
+    }
+
+    for tick in 0..210usize {
+        let phase = (tick as f32) * std::f32::consts::TAU / 105.0;
+        let (s, c) = foundation::math::sin_cos(phase);
+        cloth.set_wind(Vec3::new(1.1 + 0.6 * c, 0.25 * s, 2.4 + 1.3 * s))?;
+        if tick % 3 == 0 {
+            f.begin(tick, w.body_count() + 2, "XPBD CLOTH  +  TET VOLUME");
+            if let Some(p) = w.body_transform(crate_body) {
+                draw_box_wireframe(f, p, crate_half, INK_GREY);
+            }
+            let cpos = cloth.particle_positions();
+            for y in 0..ny {
+                for x in 0..nx {
+                    let i = y * nx + x;
+                    if x + 1 < nx {
+                        DebugDraw3d::line(f, cpos[i], cpos[i + 1], INK_CYAN);
+                    }
+                    if y + 1 < ny {
+                        DebugDraw3d::line(f, cpos[i], cpos[i + nx], INK_MINT);
+                    }
+                }
+            }
+            for &p in &cpos[..nx] {
+                DebugDraw3d::point(f, p, 3.0, INK_GOLD);
+            }
+            let vpos = cube.particle_positions();
+            for &(u, v) in &cube_edges {
+                DebugDraw3d::line(f, vpos[u], vpos[v], INK_GOLD);
+            }
+        }
+        cloth.prepare_step(&mut w, DT, &InlineScheduler)?;
+        cube.prepare_step(&mut w, DT, &InlineScheduler)?;
+        w.step(DT)?;
+    }
+    Ok(())
+}
+
+pub fn buoyancy_raft(f: &mut Frame) -> Result {
+    let mut w = World3d::new();
+    block(
+        &mut w,
+        BodyDesc3d::static_at(Vec3::new(0.0, -3.2, 0.0)),
+        Vec3::new(12.0, 0.2, 8.0),
+    )?;
+    let mut water = BuoyancySurface3d::try_new(Vec3::ZERO, Vec3::Y, 1000.0)?;
+    water.linear_drag = 1.9;
+    water.angular_drag = 2.4;
+
+    let deck_half = Vec3::new(1.30, 0.14, 0.72);
+    let pontoon_half = Vec3::new(0.42, 0.22, 0.30);
+    let pontoon_offsets = [
+        Vec3::new(-1.02, -0.18, -0.54),
+        Vec3::new(1.02, -0.18, -0.54),
+        Vec3::new(-1.02, -0.18, 0.54),
+        Vec3::new(1.02, -0.18, 0.54),
+    ];
+    let mut compound = MutableCompoundShape3d::new();
+    compound.add_child(
+        Shape3d::Box(Box3d::try_new(deck_half)?),
+        Transform3::IDENTITY,
+        420.0,
+    )?;
+    let mut pontoon_ids = Vec::new();
+    for &off in &pontoon_offsets {
+        pontoon_ids.push(compound.add_child(
+            Shape3d::Box(Box3d::try_new(pontoon_half)?),
+            Transform3 {
+                p: off,
+                q: Quat::IDENTITY,
+            },
+            220.0,
+        )?);
+    }
+
+    let mut raft_desc = BodyDesc3d::dynamic_at(Vec3::new(-0.15, 0.72, 0.0));
+    raft_desc.rotation = Quat::from_axis_angle(Vec3::Z, 0.14);
+    let raft = w.create_body(raft_desc)?;
+    let raft_handle = w.attach_mutable_compound(raft, &compound)?;
+
+    let crate_half = Vec3::splat(0.32);
+    let cargo = w.create_body(BodyDesc3d::dynamic_at(Vec3::new(-0.2, 1.25, 0.0)))?;
+    let mut cargo_shape = ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(crate_half)?));
+    cargo_shape.density = 500.0;
+    w.attach_shape(cargo, cargo_shape)?;
+
+    let side_half = Vec3::splat(0.36);
+    let side_crate = w.create_body(BodyDesc3d::dynamic_at(Vec3::new(-2.85, 0.85, 0.25)))?;
+    let mut side_shape = ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(side_half)?));
+    side_shape.density = 460.0;
+    w.attach_shape(side_crate, side_shape)?;
+
+    let buoy_ball = w.create_body(BodyDesc3d::dynamic_at(Vec3::new(2.75, 1.15, -0.2)))?;
+    let mut ball_shape = ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.42)?));
+    ball_shape.density = 280.0;
+    w.attach_shape(buoy_ball, ball_shape)?;
+
+    let mut detached_debris: Option<BodyId> = None;
+    let mut dyn_ids = Vec::new();
+
+    for tick in 0..210usize {
+        if tick == 96 {
+            let pose = w.body_transform(raft).unwrap();
+            let (v, ang) = w.body_velocity(raft).unwrap();
+            w.remove_compound_child(raft_handle, pontoon_ids[3])?;
+            let world_p = pose.p + pose.q.rotate(pontoon_offsets[3]);
+            let mut d = BodyDesc3d::dynamic_at(world_p);
+            d.rotation = pose.q;
+            d.linear_velocity = v + Vec3::new(1.15, 0.55, 0.45);
+            d.angular_velocity = ang + Vec3::new(0.4, 0.0, -1.2);
+            let debris = w.create_body(d)?;
+            let mut ds = ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(pontoon_half)?));
+            ds.density = 220.0;
+            w.attach_shape(debris, ds)?;
+            detached_debris = Some(debris);
+        }
+
+        let phase = (tick as f32) * std::f32::consts::TAU / 140.0;
+        water.fluid_velocity = Vec3::new(0.18 * foundation::math::sin_cos(phase).0, 0.0, 0.0);
+
+        if tick % 3 == 0 {
+            let status = if tick < 96 {
+                "HYDROSTATIC FLOAT"
+            } else {
+                "DETACH  +  REBALANCE"
+            };
+            f.begin(tick, w.body_count(), status);
+
+            // Water surface grid at y = 0.
+            for ix in -4..=4 {
+                let x = ix as f32;
+                let ink = if ix == -4 || ix == 4 {
+                    INK_CYAN
+                } else {
+                    INK_EDGE
+                };
+                DebugDraw3d::line(f, Vec3::new(x, 0.0, -1.8), Vec3::new(x, 0.0, 1.8), ink);
+            }
+            for iz in -2..=2 {
+                let z = iz as f32 * 0.9;
+                let ink = if iz == -2 || iz == 2 {
+                    INK_CYAN
+                } else {
+                    INK_EDGE
+                };
+                DebugDraw3d::line(f, Vec3::new(-4.0, 0.0, z), Vec3::new(4.0, 0.0, z), ink);
+            }
+
+            if let Some(rp) = w.body_transform(raft) {
+                draw_box_wireframe(f, rp, deck_half, INK_WHITE);
+                let live_count = if detached_debris.is_some() { 3 } else { 4 };
+                for &off in &pontoon_offsets[..live_count] {
+                    let sub_pose = BodyPose3d::new(rp.p + rp.q.rotate(off), rp.q);
+                    draw_box_wireframe(f, sub_pose, pontoon_half, INK_CYAN);
+                }
+            }
+            if let Some(p) = w.body_transform(cargo) {
+                draw_box_wireframe(f, p, crate_half, INK_GOLD);
+            }
+            if let Some(p) = w.body_transform(side_crate) {
+                draw_box_wireframe(f, p, side_half, INK_CYAN);
+            }
+            if let Some(p) = w.body_transform(buoy_ball) {
+                draw_sphere_wireframe(f, p, 0.42, INK_GOLD);
+            }
+            if let Some(debris) = detached_debris
+                && let Some(p) = w.body_transform(debris)
+            {
+                draw_box_wireframe(f, p, pontoon_half, INK_RED);
+            }
+
+            for id in [raft, cargo, side_crate, buoy_ball]
+                .into_iter()
+                .chain(detached_debris)
+            {
+                if let Ok(b) = w.query_buoyancy(id, &water)
+                    && b.submerged_volume > 0.0
+                {
+                    let c = b.center_of_buoyancy;
+                    DebugDraw3d::point(f, c, 3.0, INK_MINT);
+                    DebugDraw3d::line(
+                        f,
+                        c,
+                        c + Vec3::Y * (0.25 + 0.75 * b.submerged_fraction),
+                        INK_MINT,
+                    );
+                }
+            }
+        }
+
+        dyn_ids.clear();
+        w.visit_bodies(|id, _| {
+            if w.body_type(id) == Some(BodyType::Dynamic) {
+                dyn_ids.push(id);
+            }
+        });
+        for &id in &dyn_ids {
+            w.apply_buoyancy_impulse(id, &water, DT)?;
+        }
+        w.step(DT)?;
+    }
+    Ok(())
+}
+
+pub fn breakable_bridge(f: &mut Frame) -> Result {
+    let mut w = World3d::new();
+    w.set_config(SolverConfig {
+        substeps: 8,
+        ..Default::default()
+    })?;
+    block(
+        &mut w,
+        BodyDesc3d::static_at(-Vec3::Y * 0.2),
+        Vec3::new(9.0, 0.2, 2.0),
+    )?;
+    let angles = [-0.24_f32, -0.16, -0.08, 0.0, 0.08, 0.16, 0.24];
+    let half_span: f32 = angles
+        .iter()
+        .map(|&a| foundation::math::sin_cos(a).1)
+        .sum::<f32>()
+        * 0.5;
+    let pillar_y = 1.25;
+    let anchor_y = 2.40;
+    let pillar_half = Vec3::new(0.5, pillar_y, 0.85);
+    let left = block(
+        &mut w,
+        BodyDesc3d::static_at(Vec3::new(-half_span - 0.5, pillar_y, 0.0)),
+        pillar_half,
+    )?;
+    let right = block(
+        &mut w,
+        BodyDesc3d::static_at(Vec3::new(half_span + 0.5, pillar_y, 0.0)),
+        pillar_half,
+    )?;
+    let hinge_rot = Quat::from_axis_angle(Vec3::Y, std::f32::consts::FRAC_PI_2);
+    let plank_half = Vec3::new(0.46, 0.08, 0.75);
+    let mut planks = Vec::new();
+    let mut prev = left;
+    let mut cursor = Vec3::new(-half_span, anchor_y, 0.0);
+    for (i, &angle) in angles.iter().enumerate() {
+        let (s, c) = foundation::math::sin_cos(angle);
+        let dir = Vec3::new(c, s, 0.0);
+        let mut desc = BodyDesc3d::dynamic_at(cursor + dir * 0.5);
+        desc.rotation = Quat::from_axis_angle(Vec3::Z, angle);
+        desc.linear_damping = 0.35;
+        desc.angular_damping = 1.3;
+        let plank = w.create_body(desc)?;
+        let mut shape = ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(plank_half)?));
+        shape.density = 1.6;
+        w.attach_shape(plank, shape)?;
+        let anchor_a = if i == 0 {
+            Vec3::new(0.5, anchor_y - pillar_y, 0.0)
+        } else {
+            Vec3::new(0.5, 0.0, 0.0)
+        };
+        let mut joint = JointDesc3d::revolute(
+            prev,
+            plank,
+            JointFrame3d {
+                local_anchor_a: anchor_a,
+                local_anchor_b: Vec3::new(-0.5, 0.0, 0.0),
+                local_rot_a: hinge_rot,
+                local_rot_b: hinge_rot,
+            },
+            None,
+            None,
+        );
+        if i >= 2 && i <= 5 {
+            joint = joint.with_break_force(if i == 3 || i == 4 { 185.0 } else { 290.0 });
+        }
+        w.create_joint(joint)?;
+        planks.push(plank);
+        prev = plank;
+        cursor += dir;
+    }
+    w.create_joint(JointDesc3d::revolute(
+        prev,
+        right,
+        JointFrame3d {
+            local_anchor_a: Vec3::new(0.5, 0.0, 0.0),
+            local_anchor_b: Vec3::new(-0.5, anchor_y - pillar_y, 0.0),
+            local_rot_a: hinge_rot,
+            local_rot_b: hinge_rot,
+        },
+        None,
+        None,
+    ))?;
+
+    let mut anvil_desc = BodyDesc3d::dynamic_at(Vec3::new(0.0, 3.85, 0.0));
+    anvil_desc.gravity_scale = 0.0;
+    let anvil = w.create_body(anvil_desc)?;
+    let mut anvil_shape = ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.52)?));
+    anvil_shape.density = 28.0;
+    w.attach_shape(anvil, anvil_shape)?;
+
+    let mut fractures: Vec<(Vec3, usize)> = Vec::new();
+    for tick in 0..210usize {
+        if tick == 18 {
+            w.set_body_gravity_scale(anvil, 1.0)?;
+            w.set_body_linear_velocity(anvil, Vec3::new(0.0, -3.2, 0.0))?;
+        }
+        if tick % 3 == 0 {
+            let status = if fractures.is_empty() {
+                "BREAKABLE HINGES"
+            } else {
+                "FRACTURED  +  COLLAPSE"
+            };
+            f.begin(tick, w.body_count(), status);
+            for p in [left, right] {
+                if let Some(pose) = w.body_transform(p) {
+                    draw_box_wireframe(f, pose, pillar_half, INK_GREY);
+                }
+            }
+            for &pl in &planks {
+                if let Some(pose) = w.body_transform(pl) {
+                    draw_box_wireframe(f, pose, plank_half, INK_CYAN);
+                }
+            }
+            if let Some(pose) = w.body_transform(anvil) {
+                draw_sphere_wireframe(f, pose, 0.52, INK_GOLD);
+            }
+            w.debug_draw(
+                DebugDrawFlags {
+                    joints: true,
+                    contacts: true,
+                    ..Default::default()
+                },
+                f,
+            );
+            for &(pos, break_tick) in &fractures {
+                let age = tick.saturating_sub(break_tick);
+                if age <= 90 {
+                    let s = 0.24 + 0.14 * (1.0 - age as f32 / 90.0);
+                    DebugDraw3d::line(
+                        f,
+                        pos + Vec3::new(-s, -s, 0.0),
+                        pos + Vec3::new(s, s, 0.0),
+                        INK_RED,
+                    );
+                    DebugDraw3d::line(
+                        f,
+                        pos + Vec3::new(-s, s, 0.0),
+                        pos + Vec3::new(s, -s, 0.0),
+                        INK_RED,
+                    );
+                    DebugDraw3d::point(f, pos, 4.0, INK_CONTACT);
+                }
+            }
+        }
+        w.step(DT)?;
+        for ev in w.broken_joints() {
+            if let Some(pose) = w.body_transform(ev.body_a) {
+                fractures.push((pose.p + pose.q.rotate(Vec3::X * 0.5), tick));
+            }
+        }
+    }
+    assert!(!fractures.is_empty());
+    Ok(())
+}
+
+pub fn voxel_vhacd(f: &mut Frame) -> Result {
+    fn append_box(verts: &mut Vec<Vec3>, tris: &mut Vec<[u32; 3]>, min: Vec3, max: Vec3) {
+        let b = verts.len() as u32;
+        verts.extend([
+            Vec3::new(min.x, min.y, min.z),
+            Vec3::new(max.x, min.y, min.z),
+            Vec3::new(max.x, max.y, min.z),
+            Vec3::new(min.x, max.y, min.z),
+            Vec3::new(min.x, min.y, max.z),
+            Vec3::new(max.x, min.y, max.z),
+            Vec3::new(max.x, max.y, max.z),
+            Vec3::new(min.x, max.y, max.z),
+        ]);
+        for f in [
+            [0, 2, 1],
+            [0, 3, 2],
+            [4, 5, 6],
+            [4, 6, 7],
+            [0, 1, 5],
+            [0, 5, 4],
+            [3, 7, 6],
+            [3, 6, 2],
+            [0, 4, 7],
+            [0, 7, 3],
+            [1, 2, 6],
+            [1, 6, 5],
+        ] {
+            tris.push([b + f[0], b + f[1], b + f[2]]);
+        }
+    }
+
+    let (mut verts, mut tris) = (Vec::new(), Vec::new());
+    append_box(
+        &mut verts,
+        &mut tris,
+        Vec3::new(-1.55, 0.0, -0.42),
+        Vec3::new(-0.82, 2.15, 0.42),
+    );
+    append_box(
+        &mut verts,
+        &mut tris,
+        Vec3::new(0.82, 0.0, -0.42),
+        Vec3::new(1.55, 2.15, 0.42),
+    );
+    append_box(
+        &mut verts,
+        &mut tris,
+        Vec3::new(-1.55, 1.58, -0.42),
+        Vec3::new(1.55, 2.25, 0.42),
+    );
+    let cooked = decompose_mesh(
+        &verts,
+        &tris,
+        &VhacdParams {
+            resolution: 32,
+            max_convex_hulls: 8,
+            enforce_fast_sat_tier: true,
+            fill_mode: FillMode::FloodFill,
+            ..Default::default()
+        },
+    )?;
+
+    // Build stepped VoxelGrid3d corridor with exterior wireframe edges cached once.
+    let (nx, ny, nz) = (10usize, 3usize, 10usize);
+    let vs = Vec3::new(0.7, 0.42, 0.7);
+    let origin = Vec3::new(-3.5, -0.42, -3.5);
+    let mut materials = vec![0u16; nx * ny * nz];
+    let mut occupied = vec![0u8; materials.len().div_ceil(8)];
+    for z in 0..nz {
+        for x in 0..nx {
+            let max_y = if x == 0 || x == nx - 1 {
+                2
+            } else if x == 1 || x == nx - 2 {
+                1
+            } else {
+                0
+            };
+            for y in 0..=max_y {
+                let idx = (z * ny + y) * nx + x;
+                occupied[idx / 8] |= 1 << (idx % 8);
+                materials[idx] = (y + 1) as u16;
+            }
+        }
+    }
+    let grid = VoxelGrid3d::try_new(
+        [nx as u32, ny as u32, nz as u32],
+        vs,
+        occupied,
+        Some(materials),
+    )?;
+    let mut voxel_edges: Vec<(Vec3, Vec3, u32)> = Vec::new();
+    grid.visit_triangles(|_, [a, b, c]| {
+        for (p, q) in [(a, b), (b, c), (c, a)] {
+            let d = q - p;
+            let axis_aligned = (d.x > 0.0 && d.y == 0.0 && d.z == 0.0)
+                || (d.y > 0.0 && d.x == 0.0 && d.z == 0.0)
+                || (d.z > 0.0 && d.x == 0.0 && d.y == 0.0);
+            if !axis_aligned || q.y == 0.0 {
+                continue;
+            }
+            let ink = if q.y <= vs.y + 0.01 {
+                INK_EDGE
+            } else {
+                INK_GREY
+            };
+            voxel_edges.push((origin + p, origin + q, ink));
+        }
+    });
+
+    let mut w = World3d::new();
+    let terrain = w.create_body(BodyDesc3d::static_at(origin))?;
+    w.attach_shape(
+        terrain,
+        ShapeDesc3d::new(Shape3d::Voxels(std::sync::Arc::new(grid))),
+    )?;
+
+    let arch_compound = MutableCompoundShape3d::from_hulls_with_density(&cooked.hulls, 5.0)?;
+    let arch = w.create_body(BodyDesc3d::dynamic_at(Vec3::new(0.0, 0.02, 0.0)))?;
+    w.attach_mutable_compound(arch, &arch_compound)?;
+
+    let mut ball_desc = BodyDesc3d::dynamic_at(Vec3::new(0.18, 0.42, -3.05));
+    ball_desc.linear_velocity = Vec3::new(0.0, 0.0, 3.4);
+    let ball = w.create_body(ball_desc)?;
+    w.attach_shape(
+        ball,
+        ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.36)?)),
+    )?;
+
+    let crate_half = Vec3::splat(0.26);
+    let mut box_desc = BodyDesc3d::dynamic_at(Vec3::new(-0.32, 1.35, -3.15));
+    box_desc.linear_velocity = Vec3::new(0.0, 0.0, 2.2);
+    let crate_b = w.create_body(box_desc)?;
+    let mut crate_shape = ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(crate_half)?));
+    crate_shape.friction = 0.25;
+    w.attach_shape(crate_b, crate_shape)?;
+
+    let hull_colors = [INK_CYAN, INK_MINT, INK_WHITE];
+    for tick in 0..210usize {
+        if tick % 3 == 0 {
+            f.begin(tick, w.body_count(), "VHACD FAST-SAT  +  VOXELS");
+            for &(a, b, ink) in &voxel_edges {
+                DebugDraw3d::line(f, a, b, ink);
+            }
+            if let Some(ap) = w.body_transform(arch) {
+                for (hi, hull) in cooked.hulls.iter().enumerate() {
+                    draw_hull_wireframe(f, ap, hull, hull_colors[hi % hull_colors.len()]);
+                }
+            }
+            if let Some(bp) = w.body_transform(ball) {
+                draw_sphere_wireframe(f, bp, 0.38, INK_GOLD);
+            }
+            if let Some(cp) = w.body_transform(crate_b) {
+                draw_box_wireframe(f, cp, crate_half, INK_GOLD);
+            }
+            w.debug_draw(
+                DebugDrawFlags {
+                    contacts: true,
+                    ..Default::default()
+                },
+                f,
+            );
+        }
+        w.step(DT)?;
+    }
+    assert!(w.body_transform(ball).unwrap().p.z > 1.5);
+    Ok(())
+}

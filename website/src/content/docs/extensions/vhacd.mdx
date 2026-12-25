@@ -1,0 +1,77 @@
+---
+title: "Convex decomposition (VHACD)"
+description: "Cook concave triangle meshes into FastSimdSat-ready ConvexHull3d compounds offline in pure Rust."
+---
+import Preview from '../../../components/Preview.astro';
+
+`baryx-vhacd` (enabled via the `vhacd` feature on `baryx`) decomposes concave indexed triangle meshes into deterministic sets of `ConvexHull3d` solids in pure `#![no_std]` + `alloc` Rust (`#![forbid(unsafe_code)]`). Run decomposition offline during asset cooking and cache the resulting hulls for runtime rigid bodies.
+
+<Preview name="voxel-vhacd" flow="Voxelize + fill|Split + merge|FastSimdSat hulls" />
+
+## Cooking parameters
+
+Pass a triangle soup to `decompose_mesh(vertices, indices, &params)` or an existing `TriMesh3d` to `decompose_trimesh(&mesh, &params)`. Every cooked hull preserves the input coordinate frame so all parts share one body transform.
+
+| `VhacdParams` field | Default | Effect |
+| --- | --- | --- |
+| `resolution` | `40` | Voxel cells along the longest axis (`16..=128`) |
+| `max_voxels` | `2,097,152` | Hard upper bound on total grid cells |
+| `max_convex_hulls` | `16` | Maximum cooked hulls (`1..=256`) |
+| `concavity` | `0.0025` | Stopping threshold as a fraction of unsplit digital convex volume |
+| `max_vertices_per_hull` | `32` | Conservative outer vertex cap (`4..=128`) |
+| `enforce_fast_sat_tier` | `true` | Guarantees `HullDispatchTier::FastSimdSat` (`V, F, E <= 128`) on every hull |
+| `fill_mode` | `FloodFill` | `FloodFill`, `SurfaceOnly` (26-connected shell), or `RaycastParity` (crack-tolerant) |
+| `shrink_wrap` | `false` | Projects hull corners onto each part's clipped surface within volume/slab guards |
+| `convex_radius` | `0.0` | Non-negative collision margin excluded from core mass |
+
+Leaving `enforce_fast_sat_tier: true` guarantees every cooked hull routes through Baryx's zero-EPA 8-bit SIMD SAT narrowphase rather than falling back to `HullDispatchTier::LargeGjkEpa`.
+
+## Cook a concave arch into a dynamic compound
+
+```rust
+use baryx::d3::*;
+use baryx::geom3d::HullDispatchTier;
+use baryx::vhacd::{FillMode, VhacdParams, decompose_mesh};
+
+fn append_box(verts: &mut Vec<Vec3>, tris: &mut Vec<[u32; 3]>, min: Vec3, max: Vec3) {
+    let b = verts.len() as u32;
+    verts.extend([
+        Vec3::new(min.x, min.y, min.z), Vec3::new(max.x, min.y, min.z),
+        Vec3::new(max.x, max.y, min.z), Vec3::new(min.x, max.y, min.z),
+        Vec3::new(min.x, min.y, max.z), Vec3::new(max.x, min.y, max.z),
+        Vec3::new(max.x, max.y, max.z), Vec3::new(min.x, max.y, max.z),
+    ]);
+    for f in [
+        [0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7], [0, 1, 5], [0, 5, 4],
+        [3, 7, 6], [3, 6, 2], [0, 4, 7], [0, 7, 3], [1, 2, 6], [1, 6, 5],
+    ] {
+        tris.push([b + f[0], b + f[1], b + f[2]]);
+    }
+}
+
+fn main() -> Result<(), PhysicsError> {
+    let (mut verts, mut tris) = (Vec::new(), Vec::new());
+    append_box(&mut verts, &mut tris, Vec3::new(-1.2, 0.0, -0.4), Vec3::new(-0.6, 1.8, 0.4));
+    append_box(&mut verts, &mut tris, Vec3::new(0.6, 0.0, -0.4), Vec3::new(1.2, 1.8, 0.4));
+    append_box(&mut verts, &mut tris, Vec3::new(-1.2, 1.3, -0.4), Vec3::new(1.2, 1.9, 0.4));
+
+    let params = VhacdParams {
+        resolution: 28,
+        max_convex_hulls: 8,
+        enforce_fast_sat_tier: true,
+        fill_mode: FillMode::FloodFill,
+        ..Default::default()
+    };
+    let output = decompose_mesh(&verts, &tris, &params)?;
+    assert!(output.hulls.len() >= 2);
+    assert!(output.hulls.iter().all(|h| h.tier() == HullDispatchTier::FastSimdSat));
+
+    let mut world = World3d::new();
+    let compound = MutableCompoundShape3d::from_hulls(&output.hulls)?;
+    let arch = world.create_body(BodyDesc3d::dynamic_at(Vec3::Y))?;
+    world.attach_mutable_compound(arch, &compound)?;
+    Ok(())
+}
+```
+
+See [voxel_and_vhacd.rs](https://github.com/Latias94/baryx/blob/main/examples/voxel_and_vhacd.rs) for pairing a VHACD arch with `VoxelGrid3d` terrain and rolling dynamic bodies through the open archway.

@@ -184,6 +184,30 @@ required-features = ["3d"]
 name = "custom_constraints"
 required-features = ["3d"]
 
+[[example]]
+name = "softbody_cloth_and_volume"
+required-features = ["3d", "softbody"]
+
+[[example]]
+name = "buoyancy_and_destruction"
+required-features = ["3d"]
+
+[[example]]
+name = "breakable_and_mechanical_joints"
+required-features = ["3d"]
+
+[[example]]
+name = "voxel_and_vhacd"
+required-features = ["3d", "vhacd"]
+
+[[example]]
+name = "motorcycle_and_tracked"
+required-features = ["3d", "vehicle"]
+
+[[example]]
+name = "binary_persistence_and_reconcile"
+required-features = ["3d"]
+
 [profile.dev.package."*"]
 opt-level = 2
 

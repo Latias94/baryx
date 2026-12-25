@@ -17,13 +17,17 @@ A joint relates two local frames. Limits bound a coordinate while a drive target
 | Rigid attachment | Weld | Fixed |
 | Powered motion | Motor | Motor |
 | Free rotation at a point | Revolute | Spherical |
-| Per-axis rules | Combine constraints carefully | Generic6Dof, linear XYZ then angular XYZ |
+| Elliptical cone + twist limits | — | `SwingTwist` (`SwingTwistJoint3d` with optional `AngularMotor3d`) |
+| Mechanical couplings | — (use custom host logic) | Built-in `Gear`, `RackAndPinion`, `Pulley` |
+| Per-axis rules | Combine constraints carefully | `Generic6Dof`, linear XYZ then angular XYZ |
+| Breakable thresholds | — | `with_break_force`, `with_break_torque`, `world.broken_joints()` (`JointBrokenEvent`) |
 
 | `JointDesc3d` setting | Default | Unit |
 | --- | --- | --- |
-| `hertz` | 30 | Hz |
+| `hertz` | 0 (rigid) | Hz (soft solve capped at 1/8 substep rate) |
 | `zeta` | 1 | Ratio to critical damping |
 | `collide_connected` | false | Pair filtering |
+| `break_force` / `break_torque` | `None` | Peak reaction thresholds in N / N·m (3D) |
 | `extra_substeps` | 0 | Additional solver work |
 
 ## Power a hinge
@@ -46,3 +50,7 @@ fn hinge(w: &mut World3d, a: BodyId, b: BodyId) -> Result<JointId, PhysicsError>
 ```
 
 A high frequency cannot compensate for poor anchor placement. The soft solve caps frequency at one eighth of the substep rate, or 30 Hz at 60 ticks with four substeps. Increase substeps and measure anchor error before stiffening a heavy chain. A drive pushing into a stop wastes its effort budget.
+
+## Mechanical couplings, `SwingTwist`, and breakable joints (3D)
+
+`baryx-3d` includes built-in mechanical couplings (`JointDesc3d::gear`, `JointDesc3d::rack_and_pinion`, `JointDesc3d::pulley`), native elliptical cone-and-twist joints (`JointDesc3d::swing_twist` / `swing_twist_from_axes` with `SwingTwistJoint3d`), and fracture thresholds via `.with_break_force(newtons)` and `.with_break_torque(newton_meters)`. Inspect snapped joints after `world.step(dt)` via `world.broken_joints()` (`JointBrokenEvent`). See [breakable_and_mechanical_joints.rs](https://github.com/Latias94/baryx/blob/main/examples/breakable_and_mechanical_joints.rs) for a complete runnable scene.

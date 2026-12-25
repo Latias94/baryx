@@ -1,0 +1,249 @@
+name: Benchmarks
+
+on:
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: Benchmark suite to execute on a dedicated idle runner
+        type: choice
+        default: baryx-core
+        options:
+          - baryx-core
+          - compare-7-engine
+          - extensions-e1-e10
+          - soak-20k
+      runner:
+        description: GitHub-hosted runner platform
+        type: choice
+        default: ubuntu-latest
+        options:
+          - ubuntu-latest
+          - windows-latest
+
+permissions:
+  contents: read
+
+concurrency:
+  group: benchmarks-${{ inputs.suite }}-${{ inputs.runner }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+
+jobs:
+  benchmark:
+    name: Benchmark (${{ inputs.suite }} · ${{ inputs.runner }})
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install pinned toolchain
+        run: rustup toolchain install --profile minimal --no-self-update
+
+      - name: Use lld on Linux
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          if ! command -v ld.lld >/dev/null; then
+            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
+            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-install-recommends lld
+          fi
+          echo 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=lld' >> "$GITHUB_ENV"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v0-rust-bench
+          shared-key: bench-${{ runner.os }}-${{ inputs.suite }}
+          cache-workspace-crates: false
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+          workspaces: |
+            .
+            bench
+            bench/compare
+
+      - name: Run benchmark suite (${{ inputs.suite }})
+        id: run_bench
+        shell: bash
+        env:
+          BENCH_SUITE: ${{ inputs.suite }}
+          BENCH_RUNNER: ${{ inputs.runner }}
+        run: |
+          set -euo pipefail
+          mkdir -p benchmark-results
+          PYTHON=$(command -v python3 || command -v python)
+
+          case "$BENCH_SUITE" in
+            baryx-core)
+              set +e
+              cargo run --locked --release --manifest-path bench/Cargo.toml -- --soak | tee benchmark-results/raw.log
+              rc=${PIPESTATUS[0]}
+              set -e
+              "$PYTHON" - <<'PY'
+          import json, os, pathlib, re
+
+          log = pathlib.Path("benchmark-results/raw.log").read_text(encoding="utf-8", errors="replace")
+          rows = []
+          current = None
+          for line in log.splitlines():
+              m_start = re.match(r"^([bd]\d+)\s+run=(\d+)\s+protocol=(\S+)\s+configured_threads=(\d+)\s+requested=(\S+)\s+solver=(\S+)", line)
+              if m_start:
+                  current = {
+                      "gate": m_start.group(1).upper(),
+                      "run": int(m_start.group(2)),
+                      "protocol": m_start.group(3),
+                      "threads": int(m_start.group(4)),
+                      "requested": m_start.group(5),
+                      "solver": m_start.group(6),
+                      "physical_status": "Unknown",
+                      "perf_status": "Unknown",
+                      "coverage_status": "Unknown",
+                      "execution_error": "none",
+                      "metrics": [],
+                  }
+                  rows.append(current)
+                  continue
+              m_status = re.match(r"^([bd]\d+)\s+physical_status=(\S+)\s+perf_status=(\S+)\s+coverage_status=(\S+)\s+execution_error=(.*)$", line)
+              if m_status and current and current["gate"] == m_status.group(1).upper():
+                  current["physical_status"] = m_status.group(2)
+                  current["perf_status"] = m_status.group(3)
+                  current["coverage_status"] = m_status.group(4)
+                  current["execution_error"] = m_status.group(5)
+                  continue
+              if current and line.startswith(current["gate"].lower() + " ") and "result=" not in line:
+                  current["metrics"].append(line)
+
+          payload = {
+              "suite": os.environ["BENCH_SUITE"],
+              "runner": os.environ["BENCH_RUNNER"],
+              "rows": rows,
+          }
+          pathlib.Path("benchmark-results/results.json").write_text(
+              json.dumps(payload, indent=2) + "\n", encoding="utf-8"
+          )
+
+          md = [
+              f"## Baryx Benchmark Summary — `{payload['suite']}` (`{payload['runner']}`)",
+              "",
+              "| Gate | Threads | Solver | Physical | Perf | Coverage | Error |",
+              "| :--- | ---: | :--- | :--- | :--- | :--- | :--- |",
+          ]
+          for r in rows:
+              md.append(
+                  f"| `{r['gate']}` | {r['threads']}T | `{r['solver']}` | {r['physical_status']} | {r['perf_status']} | {r['coverage_status']} | `{r['execution_error']}` |"
+              )
+          pathlib.Path("benchmark-results/summary.md").write_text("\n".join(md) + "\n", encoding="utf-8")
+          PY
+              exit "$rc"
+              ;;
+
+            compare-7-engine)
+              cargo build --locked --release --manifest-path bench/compare/Cargo.toml --bin physics-compare --bin verim-bench
+              cargo run --locked --release --manifest-path bench/compare/Cargo.toml --bin physics-compare -- --engine all --json > benchmark-results/results.json
+              cargo run --locked --release --manifest-path bench/compare/Cargo.toml --bin verim-bench -- --json > benchmark-results/verim.json
+              "$PYTHON" bench/compare/tools/report.py benchmark-results/results.json -o benchmark-results/summary.md
+              "$PYTHON" - <<'PY'
+          import json, pathlib
+
+          verim = json.loads(pathlib.Path("benchmark-results/verim.json").read_text(encoding="utf-8"))
+          lines = [
+              "",
+              "## Standalone `verim` Math Summary",
+              "",
+              f"- Cross-backend parity (`Scalar4 == Auto`): `{verim.get('parity', {})}`",
+              "",
+              "| Mode | Benchmark | Implementation | ns/op |",
+              "| :--- | :--- | :--- | ---: |",
+          ]
+          for row in verim.get("results", [])[:30]:
+              ns = row.get("ns_per_op")
+              ns_str = f"{ns:.3f}" if isinstance(ns, (int, float)) else "—"
+              lines.append(f"| `{row.get('mode', '')}` | `{row.get('name', '')}` | `{row.get('implementation', '')}` | {ns_str} |")
+          with pathlib.Path("benchmark-results/summary.md").open("a", encoding="utf-8") as fh:
+              fh.write("\n".join(lines) + "\n")
+          PY
+              ;;
+
+            extensions-e1-e10)
+              set +e
+              cargo run --locked --release --manifest-path bench/Cargo.toml -- --suite extensions --json > benchmark-results/results.json
+              rc=$?
+              set -e
+              "$PYTHON" - <<'PY'
+          import json, os, pathlib
+
+          data = json.loads(pathlib.Path("benchmark-results/results.json").read_text(encoding="utf-8"))
+          rows = data.get("extensions", data.get("results", []))
+          md = [
+              f"## Baryx Extension Benchmarks (`E1–E10`) — `{os.environ['BENCH_RUNNER']}`",
+              "",
+              "| ID | Status | Samples | p50 (ms) | p99 (ms) | Mean (ms) | Core-ms | Allocs | Peak Calls | Key Metrics |",
+              "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |",
+          ]
+          def fmt(v):
+              return f"{v:.4f}" if isinstance(v, (int, float)) else "—"
+          for r in rows:
+              status = "PASS" if r.get("stable") else "FAIL"
+              metrics = r.get("metrics", {})
+              m_str = ", ".join(f"{k}={v:.4g}" if isinstance(v, (int, float)) else f"{k}=—" for k, v in metrics.items())
+              md.append(
+                  f"| `{r.get('id', '?')}` | {status} | {r.get('samples', 0)} | {fmt(r.get('p50_ms'))} | {fmt(r.get('p99_ms'))} | {fmt(r.get('mean_ms'))} | {fmt(r.get('ms_times_cores'))} | {r.get('allocations', 0)} | {r.get('peak_calls', 0)} | {m_str} |"
+              )
+          pathlib.Path("benchmark-results/summary.md").write_text("\n".join(md) + "\n", encoding="utf-8")
+          PY
+              exit "$rc"
+              ;;
+
+            soak-20k)
+              set +e
+              cargo run --locked --release --manifest-path bench/Cargo.toml -- --soak --gate b1 --gate b2 --gate b6 --gate d3 | tee benchmark-results/core-soak.log
+              rc_core=${PIPESTATUS[0]}
+              cargo run --locked --release --manifest-path bench/compare/Cargo.toml --bin physics-compare -- --engine baryx --soak --json > benchmark-results/results.json
+              rc_cmp=$?
+              cargo test --locked --release --all-features --test torture soak_cross_extension_worker_parity_1_to_16 -- --nocapture | tee benchmark-results/torture-soak.log
+              rc_torture=${PIPESTATUS[0]}
+              set -e
+              "$PYTHON" bench/compare/tools/report.py benchmark-results/results.json -o benchmark-results/summary.md
+              {
+                echo ""
+                echo "## Soak Gate Outcomes"
+                echo ""
+                echo "- Core soak (`b1`, `b2`, `b6`, `d3`): exit code \`${rc_core}\`"
+                echo "- Cross-engine Baryx soak (`physics-compare --soak`): exit code \`${rc_cmp}\`"
+                echo "- Cross-extension 1..=16 worker parity soak: exit code \`${rc_torture}\`"
+              } >> benchmark-results/summary.md
+              if [ "$rc_core" -ne 0 ] || [ "$rc_cmp" -ne 0 ] || [ "$rc_torture" -ne 0 ]; then
+                exit 1
+              fi
+              ;;
+
+            *)
+              echo "Unknown benchmark suite: $BENCH_SUITE" >&2
+              exit 2
+              ;;
+          esac
+
+      - name: Publish GitHub Step Summary
+        if: always()
+        shell: bash
+        run: |
+          if [ -s benchmark-results/summary.md ]; then
+            cat benchmark-results/summary.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Benchmark run did not emit a Markdown summary." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload benchmark artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-${{ inputs.suite }}-${{ inputs.runner }}
+          path: benchmark-results/
+          if-no-files-found: warn
+          retention-days: 30

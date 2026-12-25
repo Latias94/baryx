@@ -2,30 +2,35 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { homedir } from 'node:os';
+
 const bytes = await readFile(new URL('../public/wasm/baryx_demo.wasm', import.meta.url));
 for (const path of [homedir(), fileURLToPath(new URL('../../', import.meta.url))]) {
   assert(!bytes.includes(path), 'absolute path in WASM');
 }
 const { module, instance: { exports: api } } = await WebAssembly.instantiate(bytes, {});
 assert.deepEqual(WebAssembly.Module.imports(module), []);
+
 function digest() {
-  const words = Array.from({length: 8}, (_, i) => api.get_digest_word(i) >>> 0);
+  const words = Array.from({ length: 8 }, (_, i) => api.get_digest_word(i) >>> 0);
   assert(words.some(Boolean), 'missing digest');
   assert.deepEqual(words.slice(0, 2), [api.get_digest_hi() >>> 0, api.get_digest_lo() >>> 0]);
   return words;
 }
+
 function step(n) {
-  for (let i=0; i<n; i++) assert.equal(api.step_scene(), 1, 'step ' + api.get_tick());
+  for (let i = 0; i < n; i++) assert.equal(api.step_scene(), 1, 'step ' + api.get_tick());
 }
+
 function geometry(flags = 1) {
   api.render_debug(flags, 0.35, 0.22, 15);
   for (const [kind, stride] of [['line', 7], ['point', 5]]) {
     const count = api[kind + '_count']();
     assert(count > 0);
     const data = new Float32Array(api.memory.buffer, api[kind + '_buf_ptr'](), count * stride);
-    assert(data.every((v,i) => i % stride === stride-1 || Number.isFinite(v)));
+    assert(data.every((v, i) => i % stride === stride - 1 || Number.isFinite(v)));
   }
 }
+
 function dynamicY(count) {
   return Array.from({ length: count }, (_, i) => {
     const y = api.get_dynamic_body_y(i);
@@ -33,6 +38,7 @@ function dynamicY(count) {
     return y;
   });
 }
+
 function clothVertices() {
   const clothLines = 220;
   const count = api.line_count();
@@ -46,6 +52,7 @@ function clothVertices() {
   assert(vertices.every(Number.isFinite), 'non-finite cloth vertex');
   return vertices;
 }
+
 function maxDisplacement(before, after) {
   let max = 0;
   for (let i = 0; i < before.length; i += 3) {
@@ -55,12 +62,79 @@ function maxDisplacement(before, after) {
   }
   return max;
 }
-const bodies = [46,51,49,8,15,16,6,14,2,6,14,13];
-for (let i=0; i<bodies.length; i++) {
+
+// Per-scene telemetry gate specification: 300..600 ticks verifying finite transforms/velocities,
+// zero floor/arena escapes, and bounded kinetic/angular energy across all 12 WASM scenes.
+const SCENES = [
+  { id: 0,  name: 'pyramid-3d',       bodies: 46, ticks: 360, minY: 0.15,  maxY: 11.5, maxRadius: 12.0, maxLinSpeed: 25.0, maxAngSpeed: 30.0 },
+  { id: 1,  name: 'tower-50',         bodies: 51, ticks: 600, minY: -0.05, maxY: 22.5, maxRadius: 12.0, maxLinSpeed: 25.0, maxAngSpeed: 30.0 },
+  { id: 2,  name: 'tumbler-2d',       bodies: 49, ticks: 480, minY: -5.65, maxY: 5.65, maxRadius: 5.8,  maxLinSpeed: 25.0, maxAngSpeed: 35.0 },
+  { id: 3,  name: 'character-stairs', bodies: 8,  ticks: 480, minY: -0.2,  maxY: 6.0,  maxRadius: 10.0, maxLinSpeed: 20.0, maxAngSpeed: 25.0 },
+  { id: 4,  name: 'ragdoll-active',   bodies: 15, ticks: 360, minY: -0.25, maxY: 6.0,  maxRadius: 8.0,  maxLinSpeed: 25.0, maxAngSpeed: 100.0 },
+  { id: 5,  name: 'rollback-3d',      bodies: 16, ticks: 360, minY: 0.15,  maxY: 8.0,  maxRadius: 10.0, maxLinSpeed: 25.0, maxAngSpeed: 30.0 },
+  { id: 6,  name: 'vehicle-3d',       bodies: 6,  ticks: 440, minY: 0.2,   maxY: 3.5,  maxRadius: 14.0, maxLinSpeed: 25.0, maxAngSpeed: 20.0 },
+  { id: 7,  name: 'joints-bridge',    bodies: 14, ticks: 420, minY: 0.0,   maxY: 6.0,  maxRadius: 10.0, maxLinSpeed: 25.0, maxAngSpeed: 30.0 },
+  { id: 8,  name: 'softbody-cloth',   bodies: 2,  ticks: 360, minY: 0.0,   maxY: 7.5,  maxRadius: 8.0,  maxLinSpeed: 30.0, maxAngSpeed: 30.0 },
+  { id: 9,  name: 'buoyancy-3d',      bodies: 6,  ticks: 480, minY: -3.1,  maxY: 4.5,  maxRadius: 10.0, maxLinSpeed: 20.0, maxAngSpeed: 25.0 },
+  { id: 10, name: 'breakable-bridge', bodies: 14, ticks: 480, minY: 0.0,   maxY: 6.0,  maxRadius: 10.0, maxLinSpeed: 25.0, maxAngSpeed: 30.0 },
+  { id: 11, name: 'voxel-world',      bodies: 13, ticks: 480, minY: 0.2,   maxY: 7.0,  maxRadius: 9.0,  maxLinSpeed: 25.0, maxAngSpeed: 30.0 },
+];
+
+function runTelemetryGate(spec) {
+  assert.equal(api.reset_scene(), 1, `reset before telemetry for ${spec.name}`);
+  let observedMinY = Infinity;
+  let observedMaxY = -Infinity;
+  let observedMaxR = 0;
+  let observedMaxV = 0;
+  let observedMaxW = 0;
+
+  for (let t = 0; t < spec.ticks; t++) {
+    if (spec.id === 4 && t === 150) {
+      assert.equal(api.toggle_pose(), 1, 'toggle ragdoll active pose during telemetry');
+    }
+    assert.equal(api.step_scene(), 1, `${spec.name} failed step at tick ${t}`);
+
+    const nonfinite = api.telemetry_nonfinite_count();
+    assert.equal(nonfinite, 0, `${spec.name} tick ${t}: ${nonfinite} non-finite values`);
+
+    const minY = api.telemetry_min_body_y();
+    const maxY = api.telemetry_max_body_y();
+    const maxR = api.telemetry_max_radius_xz();
+    const maxV = api.telemetry_max_lin_speed();
+    const maxW = api.telemetry_max_ang_speed();
+
+    for (const [label, v] of [['minY', minY], ['maxY', maxY], ['maxR', maxR], ['maxV', maxV], ['maxW', maxW]]) {
+      assert(Number.isFinite(v), `${spec.name} tick ${t}: non-finite telemetry ${label}=${v}`);
+    }
+    assert(minY >= spec.minY, `${spec.name} tick ${t}: floor escape minY=${minY.toFixed(3)} < ${spec.minY}`);
+    assert(maxY <= spec.maxY, `${spec.name} tick ${t}: ceiling escape maxY=${maxY.toFixed(3)} > ${spec.maxY}`);
+    assert(maxR <= spec.maxRadius, `${spec.name} tick ${t}: arena escape maxR=${maxR.toFixed(3)} > ${spec.maxRadius}`);
+    assert(maxV <= spec.maxLinSpeed, `${spec.name} tick ${t}: linear blowup maxV=${maxV.toFixed(3)} > ${spec.maxLinSpeed}`);
+    assert(maxW <= spec.maxAngSpeed, `${spec.name} tick ${t}: angular blowup maxW=${maxW.toFixed(3)} > ${spec.maxAngSpeed}`);
+
+    observedMinY = Math.min(observedMinY, minY);
+    observedMaxY = Math.max(observedMaxY, maxY);
+    observedMaxR = Math.max(observedMaxR, maxR);
+    observedMaxV = Math.max(observedMaxV, maxV);
+    observedMaxW = Math.max(observedMaxW, maxW);
+  }
+  geometry();
+  return {
+    ticks: spec.ticks,
+    minY: Number(observedMinY.toFixed(3)),
+    maxY: Number(observedMaxY.toFixed(3)),
+    maxR: Number(observedMaxR.toFixed(3)),
+    maxV: Number(observedMaxV.toFixed(3)),
+    maxW: Number(observedMaxW.toFixed(3)),
+  };
+}
+
+for (const spec of SCENES) {
+  const i = spec.id;
   assert.equal(api.init_scene(i), 1, 'scene ' + i);
   assert.equal(api.restore_snapshot(), 0);
   const count = api.get_body_count();
-  assert.equal(count, bodies[i]);
+  assert.equal(count, spec.bodies);
   const initial = digest();
   geometry(7);
   const clothInitial = i === 8 ? clothVertices() : null;
@@ -101,11 +175,12 @@ for (let i=0; i<bodies.length; i++) {
     assert.equal(api.restore_snapshot(), 1);
   }
   const perturb = () => {
-    if (i===4) {assert.equal(api.toggle_pose(), 1); assert.equal(api.pose_active(), 1);}
-    assert.equal(api.spawn_object(0,0), 1);
-    assert.equal(api.get_body_count(), count+1);
+    if (i === 4) { assert.equal(api.toggle_pose(), 1); assert.equal(api.pose_active(), 1); }
+    assert.equal(api.spawn_object(0, 0), 1);
+    assert.equal(api.get_body_count(), count + 1);
     step(i >= 8 ? 100 : 45);
     geometry();
+    assert.equal(api.telemetry_nonfinite_count(), 0, 'non-finite after perturb on ' + spec.name);
     return digest();
   };
   const next = perturb();
@@ -128,6 +203,7 @@ for (let i=0; i<bodies.length; i++) {
       assert.notDeepEqual(digest(), initial);
       step(60);
       geometry();
+      assert.equal(api.telemetry_nonfinite_count(), 0, 'non-finite after excavate');
       return digest();
     };
     assert.equal(api.capture_snapshot(), 1);
@@ -156,6 +232,18 @@ for (let i=0; i<bodies.length; i++) {
     step(105);
     assert(capsule()[1] > landing[1] + 1.8, 'missed lift');
   }
-  console.log({scene:i, bodies:count, lines, perturbedLines, replay:'exact'});
+
+  // Run full 360..600-tick physics telemetry gate on a clean reset of every scene.
+  const telemetry = runTelemetryGate(spec);
+  console.log({
+    scene: i,
+    name: spec.name,
+    bodies: count,
+    lines,
+    perturbedLines,
+    replay: 'exact',
+    telemetry,
+  });
 }
-assert.equal(api.init_scene(bodies.length), 0);
+assert.equal(api.init_scene(SCENES.length), 0);
+console.log(`ALL ${SCENES.length} WASM SCENES PASSED DETERMINISM + PHYSICS TELEMETRY GATE.`);

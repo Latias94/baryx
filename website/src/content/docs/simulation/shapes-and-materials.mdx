@@ -10,7 +10,16 @@ Each attached shape has one owner and one descriptor. Attach several fixtures to
 
 ## Geometry and contact response
 
-Both dimensions support multiple shapes per body. Each `ShapeId` identifies one instance with its own filter, local pose and material. There is no separate compound builder in the current engine.
+Both dimensions support multiple shapes per body: each `ShapeId` identifies one instance with its own filter, local pose, and material. In 3D, you can also assemble editable multi-part hulls up front with **`MutableCompoundShape3d`** (`add_child`, `from_hulls`, `attach_mutable_compound`, `add_compound_child`, `remove_compound_child`, `update_compound_child_transform`) for runtime destruction and VHACD compounds—see [Buoyancy & destructible compounds](/baryx/simulation/buoyancy-and-destruction/).
+
+| 3D Shape | Dynamic / Static | Highlights |
+| --- | --- | --- |
+| `Sphere3d`, `Box3d`, `Capsule3d`, `Cylinder3d` | Both | Analytic primitives and fast SAT narrowphase |
+| `TaperedCapsule3d` | Both | Convex hull of two unequal radii (`try_new`, `try_vertical`) with analytic inertia |
+| `ConvexHull3d` | Both | Zero-EPA `FastSimdSat` tier (`V, F, E <= 128`) and `LargeGjkEpa` fallback |
+| `HalfSpace3d` | Static only | Infinite solid plane (`normal.dot(p) <= offset`), excluded from finite BVH trees |
+| `TriMesh3d`, `HeightField3d`, `VoxelGrid3d` | Static only | QBVH4 active-edge meshes, perforated terrain grids, and `4×4×4` block-BVH voxel worlds |
+| `ScaledShape3d` | Matches child | Baked scale (including signed reflections on supported terrain/hulls) |
 
 | Descriptor field | Default | Effect |
 | --- | --- | --- |
@@ -44,6 +53,6 @@ fn hull(w: &mut World3d) -> Result<BodyId, PhysicsError> {
 }
 ```
 
-## Terrain, voxels, and active edges
+## Terrain, voxels, active edges, and back-face policy
 
-Use static `TriMesh3d` for irregular surfaces, `HeightField3d` for sampled terrain grids, and **`VoxelGrid3d`** for blocky 3D occupancy grids (with 6-face internal face culling, 12-edge flat-seam suppression, optional per-voxel `u16` material IDs, `4×4×4` block BVH4 acceleration, and signed `ScaledShape3d` reflections). Active edges distinguish exposed boundaries and sharp features from internal triangle seams. Share vertex indices and keep winding consistent. Duplicated borders and cracks can still catch a moving capsule. Test seams with shallow sweeps before [streaming terrain](/baryx/determinism/large-worlds/).
+Use static `TriMesh3d` for irregular surfaces, `HeightField3d` for sampled terrain grids, `HalfSpace3d` for infinite analytical ground planes, and **`VoxelGrid3d`** for blocky 3D occupancy grids (with 6-face internal face culling, 12-edge flat-seam suppression, optional per-voxel `u16` material IDs, `4×4×4` block BVH4 acceleration, and signed `ScaledShape3d` reflections). Active edges distinguish exposed boundaries and sharp features from internal triangle seams. Control one-sided versus two-sided triangle behavior on queries and characters via **`BackFaceMode`** (`BackFaceMode::IgnoreBackFaces` vs `BackFaceMode::CollideWithBackFaces`, with `BackFaceMode2d` in 2D). Share vertex indices and keep winding consistent. Duplicated borders and cracks can still catch a moving capsule. Test seams with shallow sweeps before [streaming terrain](/baryx/determinism/large-worlds/).

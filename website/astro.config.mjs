@@ -24,17 +24,21 @@ export default defineConfig({
         'simulation/rigid-bodies',
         'simulation/shapes-and-materials',
         'simulation/joints',
+        'simulation/buoyancy-and-destruction',
         'simulation/scene-queries',
       ] },
       { label: 'Gameplay Extensions', items: [
         'extensions/character-virtual',
         'extensions/vehicle',
         'extensions/ragdoll',
+        'extensions/softbody',
+        'extensions/vhacd',
       ] },
       { label: 'Determinism & Rollback', items: [
         'determinism/cross-isa-determinism',
         'determinism/verim-math',
         'determinism/rollback-snapshots',
+        'determinism/binary-persistence-and-netcode',
         'determinism/large-worlds',
       ] },
       { label: 'Engine Recipes', items: [

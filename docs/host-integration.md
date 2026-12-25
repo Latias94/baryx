@@ -177,12 +177,22 @@ Keep gameplay physics and visual animation responsibilities cleanly separated:
 - **Scope `DeterministicFpGuard` narrowly**: Baryx manages floating-point control flags internally with RAII guards. Do not hold `DeterministicFpGuard` open across unrelated rendering, audio, or third-party math code.
 - **Custom `TaskScheduler` invariants**: execute every logical worker index `0..n` exactly once, join all workers before returning, avoid nested blocking dispatches that starve the pool, and key every `CommandBuffer` by deterministic `(tick, phase, producer)`—never by worker completion order.
 
-## Rollback & Deterministic Replay Checklist
+## Safety & Unsafe Confinement
 
-Preallocate `World3dSnapshot` slots (or `RollbackRing`), `RagdollPool3d` capacity, `CharacterVirtual3d` state byte buffers, and `ShapeCastScratch3d` during scene load so steady-state ticks, captures, restores, and queries remain allocation-free.
+Eleven of the thirteen workspace libraries—including `baryx`, `baryx-foundation`, both geometry crates, both physics engines, `baryx-vhacd`, and all four gameplay extensions—enforce `#![forbid(unsafe_code)]`, checked in CI by `ci/check_boundaries.py`. Library `unsafe` is strictly confined to `verim` (`simd/` hardware intrinsics and `fp_guard/` MXCSR/FPCR guards) and `baryx-core` (`disjoint` graph-colored `&[UnsafeCell<T>]` raw-pointer scatter after `DisjointVerifier` uniqueness proofs, plus `ResidentThreadPool`), audited continuously under Miri (`cargo +nightly miri test --locked --lib -p verim -p baryx-core`).
+
+## Rollback, Reconciliation & Binary Persistence Checklist
+
+Preallocate `World3dSnapshot` slots (or `RollbackRing`), `RagdollPool3d` capacity, `CharacterVirtual3d` state buffers, and `ShapeCastScratch3d` during scene load so steady-state ticks, captures, restores, and queries remain allocation-free.
+
+- **Prefer registered controllers for automatic rollback & `BARYXWLD` sync**: `CharacterVirtual3d::register(&mut world, ext_id, settings, pos)` (and `CharacterVirtual2d::register`), `VehicleController3d::register`, `MotorcycleController3d::register`, `TrackedVehicleController3d::register`, `SoftBodyController3d::register`, and `RagdollPool3d` attach directly as world extensions so `World3dSnapshot`, `shift_origin`, and `encode_binary_state` / `decode_binary_state` (`BARYXWLD` v1) synchronize them automatically. Unregistered `CharacterVirtual3d::new(...)` handles remain supported via explicit `capture_state` / `restore_state`.
+- **Recycle evicted CoW snapshots**: pass `|old| world.recycle_snapshot(old)` to `RollbackRing::capture_slot_for_step_with` and `truncate_after_with` to return exclusive CoW pages and sleeping slabs immediately.
+- **Reconcile authoritative corrections without wiping warm-starts**: apply small server deltas through `world.reconcile_body_state(id, pose, lin_vel, ang_vel, ReconcilePolicy::default())` (`ReconcileOutcome::SoftReconciled` vs `Teleported`) and diff retained checkpoints with `snapshot.body_change_flags(&world, id)` (`BodyChangeFlags`).
+- **Sync late-joining peers with `BARYXWLD` v1**: call `world.encode_binary_state(&mut bytes)` and `peer.decode_binary_state(&bytes)` (or `decode_binary_state_with_limits` on untrusted frames) for 0-bit identical `DigestMode::ExactInternal` parity.
 
 ```rust
 use baryx::character::{CharacterSettings3d, CharacterVirtual3d, UpdateSettings};
+use baryx::core::{ReconcileOutcome, ReconcilePolicy};
 use baryx::d3::*;
 
 fn main() -> Result<(), PhysicsError> {
@@ -192,15 +202,24 @@ fn main() -> Result<(), PhysicsError> {
         floor,
         ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::new(10.0, 0.5, 10.0))?)),
     )?;
-    let mut player = CharacterVirtual3d::new(CharacterSettings3d::default(), Vec3::new(0.0, 1.0, 0.0))?;
+    let crate_id = world.create_body(BodyDesc3d::dynamic_at(Vec3::new(2.0, 0.5, 0.0)))?;
+    world.attach_shape(
+        crate_id,
+        ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.5))?)),
+    )?;
+    // Register CharacterVirtual3d so World3dSnapshot and BARYXWLD track it automatically.
+    let mut player = CharacterVirtual3d::register(
+        &mut world,
+        1,
+        CharacterSettings3d::default(),
+        Vec3::new(0.0, 1.0, 0.0),
+    )?;
     let mut commands = CommandBuffer3d::new(0, 0, 1);
     let mut world_snap = World3dSnapshot::default();
-    let mut char_snap = Vec::with_capacity(256);
 
-    // 1. Capture world and externally owned controllers at the exact same tick.
+    // 1. Capture world and registered controller together at the exact same tick.
     let _ = world.sync_queries()?;
     world.capture_snapshot(&mut world_snap);
-    player.capture_state(&mut char_snap);
 
     // 2. Advance one canonical tick: query -> drop view -> submit -> step.
     let dt = 1.0 / 60.0;
@@ -223,9 +242,25 @@ fn main() -> Result<(), PhysicsError> {
     let predicted_pos = player.position();
     let predicted_digest = world.state_digest(DigestMode::ExactInternal)?;
 
-    // 3. Rewind both world and controller, re-sync queries, and replay identically.
+    // 3. Verify BARYXWLD v1 late-join binary state round-trip parity.
+    let mut wire = Vec::new();
+    world.encode_binary_state(&mut wire)?;
+    assert_eq!(&wire[..8], b"BARYXWLD");
+
+    // 4. Soft-reconcile a small dynamic body delta without wiping contact warm-starts.
+    let pose = world.body_transform(crate_id).unwrap();
+    let (v, w) = world.body_velocity(crate_id).unwrap();
+    let outcome = world.reconcile_body_state(
+        crate_id,
+        BodyPose3d::new(pose.p + Vec3::new(0.02, 0.0, 0.0), pose.q),
+        v,
+        w,
+        ReconcilePolicy::default(),
+    )?;
+    assert_eq!(outcome, ReconcileOutcome::SoftReconciled);
+
+    // 5. Rewind world (registered character rewinds automatically), re-sync queries, and replay.
     world.restore_snapshot(&world_snap)?;
-    player.restore_state(&char_snap)?;
     let _ = world.sync_queries()?;
     step_once(&mut world, &mut player, &mut commands, 1)?;
 
@@ -235,6 +270,5 @@ fn main() -> Result<(), PhysicsError> {
 }
 ```
 
-- **Snapshot externally owned controllers together with the world**: `RagdollPool3d` registers as a world extension so `World3dSnapshot` captures its slot states automatically; externally owned `CharacterVirtual3d` and host entity maps must be captured and restored at the exact same tick.
 - **Reset host caches after `restore_snapshot`**: discard stale `moved_bodies()` deltas, reset visual interpolation (`prev_pose = pose`), and never reuse `BodyId`s created on a discarded speculative timeline.
 - **Keep gameplay input deterministic**: use `verim::math` instead of platform `libm` and avoid `HashMap` iteration order in any gameplay system that emits forces, impulses, or `CommandBuffer` entries.

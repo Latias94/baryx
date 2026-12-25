@@ -3,12 +3,19 @@ title: "Installation"
 description: "Choose a physics dimension, enable extensions and check a browser target."
 ---
 
-Baryx uses Rust 1.100.0 and edition 2024. Start with both dimensions in a binary project. Pin the same revision across network peers.
+Baryx supports **Rust 1.88+** (`verim` alone supports **Rust 1.85+**) on edition 2024; workspace development and CI pin `1.100.0` via `rust-toolchain.toml`. Start with both dimensions in a binary project and pin the same `baryx` version across network peers.
 
 ```sh
 cargo new falling-ball
 cd falling-ball
-cargo add baryx --git https://github.com/Latias94/baryx --rev 60a6101
+cargo add baryx
+```
+
+Or add the facade crate directly in `Cargo.toml`:
+
+```toml
+[dependencies]
+baryx = "0.2"
 ```
 
 ## Choose your dependencies
@@ -35,7 +42,7 @@ Set `SolverConfig::enable_determinism_log` to `true` at runtime to record checkp
 1. For a 2D-only application, replace the facade dependency in `[dependencies]` with this entry.
 
 ```toml
-baryx = { git = "https://github.com/Latias94/baryx", rev = "60a6101", default-features = false, features = ["2d"] }
+baryx = { version = "0.2", default-features = false, features = ["2d"] }
 ```
 
 2. Install the target and check your application.

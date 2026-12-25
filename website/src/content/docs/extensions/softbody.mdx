@@ -1,0 +1,76 @@
+---
+title: "Cloth & soft bodies"
+description: "Simulate deterministic XPBD cloth sheets and tetrahedral Neo-Hookean soft bodies with two-way rigid coupling and exact rollback."
+---
+import Preview from '../../../components/Preview.astro';
+
+`baryx-softbody` (enabled via the `softbody` feature on `baryx`) adds `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]` Extended Position-Based Dynamics (XPBD) cloth sheets and tetrahedral volumetric solids with two-way rigid coupling and bit-exact rollback.
+
+<Preview name="softbody-cloth" flow="XPBD substeps|LRA + wind|Two-way coupling" />
+
+## Asset builders & constraints
+
+Build immutable rest geometry and pre-colored batches once during asset loading via `SoftBodyAsset3d`:
+
+- `SoftBodyAsset3d::cloth_grid(nx, ny, spacing, mass, stretch, bend)` (or `cloth_grid_with_options`) creates a particle sheet with structural edges, crossed double-diagonal shear edges, outward CCW surface triangles (`faces`), and signed dihedral bending hinges.
+- `SoftBodyAsset3d::tetrahedral_box(nx, ny, nz, cell_size, mass, stretch, volume)` subdivides `nx × ny × nz` cells into six conforming tetrahedra per cell and extracts exterior surface faces automatically.
+- `.with_generated_lra(LraDistanceMode::Geodesic, max_distance_multiplier)` generates unilateral Long-Range Attachments from pinned anchors to eliminate elastic droop on banners and capes without stiffening local folds.
+- `SkinnedConstraint3d` binds cloth particles to animated character skin targets with optional spherical backstop exclusion (`update_skinned_targets`).
+
+## Controller lifecycle & tuning
+
+| `SoftBodyConfig3d` field | Default | Effect |
+| --- | --- | --- |
+| `substeps` / `iterations` | `4` / `2` | XPBD substeps per tick and solver sweeps per substep |
+| `damping` | `0.5` | Velocity damping rate in `1/s` |
+| `aerodynamic_drag` / `lift` | `1.0` / `0.5` | Per-face wind drag and lift driven by `set_wind(vec)` |
+| `pressure` | `0.0` | Closed-surface ideal-gas internal pressure (`nRT`) |
+| `enable_rigid_coupling` | `true` | Particle-rigid contacts, face CCD, and `attach_particle_to_body` |
+| `enable_self_collision` | `false` | Spatial-hash sphere separation excluding 1-ring neighbors |
+| `allow_sleeping` | `false` | Quiet-threshold sleeping with automatic wake on impulses or wind changes |
+
+Register each controller with a world-unique `extension_id` before taking snapshots so `World3dSnapshot`, `shift_origin`, and `BARYXWLD` binary persistence track its full XPBD state automatically. For a single soft body call `controller.step(&mut world, dt)`; for multiple controllers call `prepare_step(&mut world, dt, &scheduler)` on each in deterministic order before calling `world.step_with_scheduler(dt, &scheduler)` once.
+
+## Cloth with LRA, wind, and exact replay
+
+```rust
+use baryx::d3::*;
+use baryx::softbody::{LraDistanceMode, SoftBodyAsset3d, SoftBodyConfig3d, SoftBodyController3d};
+
+fn main() -> Result<(), PhysicsError> {
+    let mut world = World3d::new();
+    let floor = world.create_body(BodyDesc3d::static_at(Vec3::new(0.0, -0.25, 0.0)))?;
+    world.attach_shape(
+        floor,
+        ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::new(6.0, 0.25, 6.0))?)),
+    )?;
+
+    let asset = SoftBodyAsset3d::cloth_grid(9, 7, 0.2, 0.03, 1e-5, 0.01)?
+        .with_generated_lra(LraDistanceMode::Geodesic, 1.05)?;
+    let pose = BodyPose3d::new(Vec3::new(-0.8, 2.0, 0.0), Quat::IDENTITY);
+    let mut cloth = SoftBodyController3d::register(
+        &mut world,
+        1,
+        asset,
+        pose,
+        SoftBodyConfig3d::default(),
+    )?;
+    cloth.set_wind(Vec3::new(0.0, 0.1, 2.5))?;
+
+    let mut snap = World3dSnapshot::default();
+    world.capture_snapshot(&mut snap);
+    for _ in 0..30 {
+        cloth.step(&mut world, 1.0 / 60.0)?;
+    }
+    let expected = cloth.state_digest();
+
+    world.restore_snapshot(&snap)?;
+    for _ in 0..30 {
+        cloth.step(&mut world, 1.0 / 60.0)?;
+    }
+    assert_eq!(cloth.state_digest(), expected);
+    Ok(())
+}
+```
+
+Enable `f64-world` to use `SoftBodyController3dF64` with double-precision world translations and `read_positions_relative_to(render_origin, &mut out)`. See [softbody_cloth_and_volume.rs](https://github.com/Latias94/baryx/blob/main/examples/softbody_cloth_and_volume.rs) for cloth and tetrahedral volume coupling together.

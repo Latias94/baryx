@@ -67,4 +67,16 @@ fn main() -> Result<(), PhysicsError> {
 
 ## Tune in order
 
-Check loaded clearance before increasing grip. A bottomed suspension transfers load to the hull. Raise damping gradually if the chassis oscillates, then test braking while turning. Combined slip can exhaust the tire budget. For multiple cars call `prepare_step` on each and advance the world once. Each controller's convenience `step` already advances the world.
+Check loaded clearance before increasing grip. A bottomed suspension transfers load to the hull. Raise damping gradually if the chassis oscillates, then test braking while turning. Combined slip can exhaust the tire budget. For multiple vehicles call `prepare_step` on each and advance the world once. Each controller's convenience `step` already advances the world.
+
+## Motorcycles, tracked vehicles, and `f64-world`
+
+`baryx-vehicle` ships three controllers sharing the same suspension probe, tire contact, rollback, and origin-rebasing machinery:
+
+| Controller (`f32`) | `f64-world` alias | Steering & drivetrain model |
+| --- | --- | --- |
+| `VehicleController3d` | `VehicleController3dF64` | Multi-wheel Ackermann/parallel steering, differentials, transmission, and anti-roll bars |
+| `MotorcycleController3d` | `MotorcycleController3dF64` | Inline front/rear suspension, rear drive, bounded roll-lean spring, and transient counter-steer (`MotorcycleDesc3d`, `MotorcycleInput3d`, `MotorcycleTelemetry3d`) |
+| `TrackedVehicleController3d` | `TrackedVehicleController3dF64` | Two independent banks of `2..=16` roadwheels with skid-steering and neutral pivot turns (`TrackedVehicleDesc3d`, `TrackedVehicleInput3d::from_throttle_steer`, `TrackedVehicleTelemetry3d`) |
+
+Give each vehicle registered in the same world a distinct stable `extension_id`, call `prepare_step` (or `prepare_stored`) on each, and invoke `world.step(dt)` once per tick. See [motorcycle_and_tracked.rs](https://github.com/Latias94/baryx/blob/main/examples/motorcycle_and_tracked.rs) for a multi-vehicle ramp climb and leaning turn.
