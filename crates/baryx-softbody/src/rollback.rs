@@ -1,5 +1,7 @@
 use crate::{
-    Result, SoftBodyRayHit3d, finite, require,
+    Result, SoftBodyRayHit3d,
+    asset::TearAdjacency,
+    finite, require,
     state::{Frame, Pin, count_bits},
 };
 use alloc::{sync::Arc, vec::Vec};
@@ -45,9 +47,16 @@ impl Drop for Guard<'_> {
 pub(crate) struct SharedDebugReader<'a> {
     shared: &'a Shared,
     particle_count: usize,
+    shift: DVec3,
+    pub sleeping: bool,
+    pub skinned_init: bool,
 }
 
 impl SharedDebugReader<'_> {
+    fn relative(&self, offset: usize) -> Vec3 {
+        (self.shift + DVec3::from(self.shared.load_vec3(offset))).sub_to_f32(DVec3::ZERO)
+    }
+
     pub fn edge_torn(&self, i: usize) -> bool {
         self.shared.bit(self.shared.edges.start, i)
     }
@@ -62,8 +71,7 @@ impl SharedDebugReader<'_> {
 
     #[inline]
     pub fn x(&self, index: usize) -> Vec3 {
-        self.shared
-            .load_vec3(HEADER_WORDS + index * PARTICLE_STRIDE + PARTICLE_X_OFFSET)
+        self.relative(HEADER_WORDS + index * PARTICLE_STRIDE + PARTICLE_X_OFFSET)
     }
 
     #[inline]
@@ -73,15 +81,14 @@ impl SharedDebugReader<'_> {
 
     #[inline]
     pub fn pin_anchor(&self, index: usize) -> Vec3 {
-        self.shared
-            .load_vec3(HEADER_WORDS + index * PARTICLE_STRIDE + PARTICLE_ANCHOR_OFFSET)
+        self.relative(HEADER_WORDS + index * PARTICLE_STRIDE + PARTICLE_ANCHOR_OFFSET)
     }
 
     #[inline]
     pub fn skinned_target(&self, skinned_index: usize) -> Vec3 {
         let base =
             HEADER_WORDS + self.particle_count * PARTICLE_STRIDE + skinned_index * SKINNED_STRIDE;
-        self.shared.load_vec3(base)
+        self.relative(base)
     }
 
     #[inline]
@@ -211,21 +218,37 @@ impl Shared {
         (self.words[FLAGS_OFFSET].load(Ordering::Relaxed) & FLAG_SLEEPING) != 0
     }
 
-    pub(crate) fn debug_visit<P: WorldPos3>(
+    /// Read each batch from one coherent frame, then release the lock before invoking the sink.
+    pub(crate) fn debug_batches<P: WorldPos3, T: Copy>(
         &self,
+        origin: P,
         particle_count: usize,
-        f: impl FnOnce(P, bool, bool, &SharedDebugReader<'_>),
+        count: usize,
+        read: impl Fn(&SharedDebugReader<'_>, usize) -> Option<T>,
+        mut emit: impl FnMut(T),
     ) {
-        let _guard = self.lock();
-        let origin = self.load_origin::<P>();
-        let flags = self.words[FLAGS_OFFSET].load(Ordering::Relaxed);
-        let sleeping = (flags & FLAG_SLEEPING) != 0;
-        let skinned_init = (flags & FLAG_SKINNED_INIT) != 0;
-        let reader = SharedDebugReader {
-            shared: self,
-            particle_count,
-        };
-        f(origin, sleeping, skinned_init, &reader);
+        const BATCH: usize = 64;
+        let mut batch = [None; BATCH];
+        for start in (0..count).step_by(BATCH) {
+            let items = &mut batch[..(count - start).min(BATCH)];
+            {
+                let _guard = self.lock();
+                let flags = self.words[FLAGS_OFFSET].load(Ordering::Relaxed);
+                let reader = SharedDebugReader {
+                    shared: self,
+                    particle_count,
+                    shift: self.load_origin::<P>().to_dvec3() - origin.to_dvec3(),
+                    sleeping: flags & FLAG_SLEEPING != 0,
+                    skinned_init: flags & FLAG_SKINNED_INIT != 0,
+                };
+                for (i, item) in items.iter_mut().enumerate() {
+                    *item = read(&reader, start + i);
+                }
+            }
+            for &item in items.iter().flatten() {
+                emit(item);
+            }
+        }
     }
 
     fn load_origin<P: WorldPos3>(&self) -> P {
@@ -479,6 +502,7 @@ fn ray_aabb_intersects(o: DVec3, d: DVec3, max_t: f64, lo: Vec3, hi: Vec3) -> bo
 
 pub(crate) struct Extension<P> {
     pub shared: Arc<Shared>,
+    pub tears: Arc<TearAdjacency>,
     pub scratch: Frame<P>,
 }
 
@@ -535,14 +559,21 @@ impl<P: WorldPos3> WorldExtension for Extension<P> {
         self.scratch.validate()?;
         if has_suffix {
             // Canonical intact payloads omit an all-zero tear suffix; reject noncanonical zero tails.
-            let any_torn = self
-                .scratch
-                .torn_edges
-                .iter()
-                .chain(&self.scratch.torn_bends)
-                .chain(&self.scratch.torn_faces)
-                .any(|&w| w != 0);
-            require(any_torn)?;
+            let f = &mut self.scratch;
+            require(f.torn_edges.iter().any(|&w| w != 0))?;
+            // Reuse the scratch masks. The canonical word comparison below checks both
+            // derived masks against the original bytes before publishing anything.
+            f.torn_faces.fill(0);
+            f.torn_bends.fill(0);
+            for (i, &word) in f.torn_edges.iter().enumerate() {
+                let mut bits = word;
+                while bits != 0 {
+                    let edge = i * 32 + bits.trailing_zeros() as usize;
+                    self.tears
+                        .mark_dependents(edge, &mut f.torn_faces, &mut f.torn_bends);
+                    bits &= bits - 1;
+                }
+            }
         }
         // Reject noncanonical tags, narrowing overflow and unused payload bits.
         let expected_words = if has_suffix {
@@ -693,6 +724,7 @@ mod tests {
         let shared = Arc::new(Shared::new(1, [0; 32], &frame));
         let mut ext = Extension {
             shared: shared.clone(),
+            tears: asset.tears.clone(),
             scratch: frame.clone(),
         };
         let mut clean = Vec::new();
@@ -726,5 +758,40 @@ mod tests {
         assert_eq!(shared.torn_edge_count(), 0);
         ext.restore_tier1(&cut).unwrap();
         assert_eq!(shared.torn_face_count(), 1);
+    }
+
+    #[test]
+    fn inconsistent_tear_dependencies_are_rejected_without_publishing() {
+        let asset = SoftBodyAsset3d::cloth_grid(3, 3, 1., 1., 0., 0.).unwrap();
+        let mut frame = Frame::new(&asset, BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY)).unwrap();
+        let shared = Arc::new(Shared::new(1, [0; 32], &frame));
+        let mut ext = Extension {
+            shared: shared.clone(),
+            tears: asset.tears.clone(),
+            scratch: frame.clone(),
+        };
+        let mut clean = Vec::new();
+        ext.capture_tier1(&mut clean);
+        assert!(mark_edge_torn(&asset, &mut frame, 0));
+        shared.store(&frame);
+        let mut cut = Vec::new();
+        ext.capture_tier1(&mut cut);
+        ext.restore_tier1(&clean).unwrap();
+        for offset in [shared.faces.start, shared.bends.start] {
+            // Flip every in-range bit independently, including missing and spurious tears.
+            for bit in 0..8 {
+                let mut forged = cut.clone();
+                forged[32 + 4 * offset] ^= 1 << bit;
+                assert_eq!(
+                    ext.restore_tier1(&forged),
+                    Err(PhysicsError::InvalidParameter)
+                );
+                let mut live = Vec::new();
+                ext.capture_tier1(&mut live);
+                assert_eq!(live, clean);
+            }
+        }
+        ext.restore_tier1(&cut).unwrap();
+        assert_eq!(shared.torn_edge_count(), 1);
     }
 }

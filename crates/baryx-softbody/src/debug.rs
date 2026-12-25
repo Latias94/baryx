@@ -1,7 +1,7 @@
 //! Zero-allocation debug draw helpers for XPBD cloth and volumetric soft bodies.
 
 use crate::SoftBodyController3d;
-use baryx_3d::{DVec3, DebugDraw3d, Vec3, WorldPos3};
+use baryx_3d::{DebugDraw3d, Vec3, WorldPos3};
 
 const PARTICLE_FREE: u32 = 0x57c4ffff;
 const PARTICLE_SLEEPING: u32 = 0x5c7aa8ff;
@@ -25,116 +25,115 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
     /// Emit particles, structural/bend/tetrahedral edges, pinned markers, and skinned
     /// target/backstop tethers relative to `origin`, subtracting in world precision before
     /// narrowing to `f32`, without heap allocations.
+    /// Callbacks may query this controller. Concurrent world restores can be observed
+    /// between batches of primitives.
     pub fn debug_draw_relative_to(&self, origin: P, sink: &mut dyn DebugDraw3d) {
         let asset = self.asset();
         let n = asset.particle_count();
-        self.shared
-            .debug_visit::<P>(n, |frame_origin, sleeping, skinned_init, r| {
-                let shift = frame_origin.to_dvec3() - origin.to_dvec3();
-                let to_rel = |v: Vec3| -> Vec3 {
-                    DVec3::new(
-                        shift.x + f64::from(v.x),
-                        shift.y + f64::from(v.y),
-                        shift.z + f64::from(v.z),
-                    )
-                    .sub_to_f32(DVec3::ZERO)
+        self.shared.debug_batches(
+            origin,
+            n,
+            asset.faces.len(),
+            |r, i| (!r.face_torn(i)).then(|| asset.faces[i].map(|v| r.x(v))),
+            |[a, b, c]| sink.triangle(a, b, c, SURFACE),
+        );
+        self.shared.debug_batches(
+            origin,
+            n,
+            asset.distances.len(),
+            |r, i| (!r.edge_torn(i)).then(|| asset.distances[i].vertices.map(|v| r.x(v))),
+            |[a, b]| sink.line(a, b, EDGE_STRUCTURAL),
+        );
+        self.shared.debug_batches(
+            origin,
+            n,
+            asset.bends.len(),
+            |r, i| {
+                (!r.bend_torn(i)).then(|| {
+                    let [_, _, a, b] = asset.bends[i].vertices;
+                    (r.x(a), r.x(b))
+                })
+            },
+            |(a, b)| sink.line(a, b, EDGE_BEND),
+        );
+
+        const TET_EDGES: [(usize, usize); 6] = [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)];
+        self.shared.debug_batches(
+            origin,
+            n,
+            asset.volumes.len() * TET_EDGES.len(),
+            |r, edge| {
+                let t = &asset.volumes[edge / TET_EDGES.len()];
+                let (i, j) = TET_EDGES[edge % TET_EDGES.len()];
+                let (u, v) = (t.vertices[i], t.vertices[j]);
+                let torn = asset.vert_edges.row(u).iter().any(|&id| {
+                    r.edge_torn(id as usize) && asset.distances[id as usize].vertices.contains(&v)
+                });
+                (!torn).then(|| (r.x(u), r.x(v)))
+            },
+            |(a, b)| sink.line(a, b, EDGE_TET),
+        );
+
+        self.shared.debug_batches(
+            origin,
+            n,
+            n,
+            |r, i| {
+                let tag = r.pin_tag(i);
+                Some((r.x(i), tag, (tag == 1).then(|| r.pin_anchor(i)), r.sleeping))
+            },
+            |(p, tag, anchor, sleeping)| {
+                let color = match tag {
+                    1 => PARTICLE_PIN_FIXED,
+                    2 => PARTICLE_PIN_BODY,
+                    _ => {
+                        sink.point(
+                            p,
+                            3.0,
+                            if sleeping {
+                                PARTICLE_SLEEPING
+                            } else {
+                                PARTICLE_FREE
+                            },
+                        );
+                        return;
+                    }
                 };
-
-                for (i, &[a, b, c]) in asset.faces.iter().enumerate() {
-                    if !r.face_torn(i) {
-                        sink.triangle(to_rel(r.x(a)), to_rel(r.x(b)), to_rel(r.x(c)), SURFACE);
-                    }
+                sink.point(p, 5.0, color);
+                for axis in [Vec3::X, Vec3::Y, Vec3::Z] {
+                    sink.line(p - axis * 0.05, p + axis * 0.05, color);
                 }
-
-                // Structural / distance constraints
-                for (i, d) in asset.distances.iter().enumerate() {
-                    if r.edge_torn(i) {
-                        continue;
-                    }
-                    let a = to_rel(r.x(d.vertices[0]));
-                    let b = to_rel(r.x(d.vertices[1]));
-                    sink.line(a, b, EDGE_STRUCTURAL);
+                if let Some(anchor) = anchor
+                    && (anchor - p).length_squared() > 1e-10
+                {
+                    sink.line(anchor, p, color);
                 }
+            },
+        );
 
-                // Dihedral bend edges (hinge edge + opposite-vertex span)
-                for (i, b) in asset.bends.iter().enumerate() {
-                    if r.bend_torn(i) {
-                        continue;
-                    }
-                    let opp_a = to_rel(r.x(b.vertices[2]));
-                    let opp_b = to_rel(r.x(b.vertices[3]));
-                    sink.line(opp_a, opp_b, EDGE_BEND);
+        self.shared.debug_batches(
+            origin,
+            n,
+            asset.skinned.len(),
+            |r, k| {
+                r.skinned_init.then(|| {
+                    let sk = &asset.skinned[k];
+                    (k, r.x(sk.vertex), r.skinned_target(k), r.skinned_normal(k))
+                })
+            },
+            |(k, p, target, normal)| {
+                let sk = &asset.skinned[k];
+                sink.point(target, 4.0, SKINNED_TARGET);
+                sink.line(target, p, SKINNED_TETHER);
+                if sk.backstop_radius > 0.0
+                    && sk.backstop_distance < sk.max_distance
+                    && normal.length_squared() > 1e-8
+                {
+                    let surface = target - normal.normalize_or_zero() * sk.backstop_distance;
+                    sink.line(target, surface, SKINNED_BACKSTOP);
+                    sink.point(surface, 3.5, SKINNED_BACKSTOP);
                 }
-
-                // Tetrahedral volume edges (6 edges per tet)
-                const TET_EDGES: [(usize, usize); 6] =
-                    [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)];
-                for t in &asset.volumes {
-                    for (i, j) in TET_EDGES {
-                        let (u, v) = (t.vertices[i], t.vertices[j]);
-                        if asset.vert_edges.row(u).iter().any(|&id| {
-                            r.edge_torn(id as usize)
-                                && asset.distances[id as usize].vertices.contains(&v)
-                        }) {
-                            continue;
-                        }
-                        let a = to_rel(r.x(t.vertices[i]));
-                        let b = to_rel(r.x(t.vertices[j]));
-                        sink.line(a, b, EDGE_TET);
-                    }
-                }
-
-                // Particles & pinned markers
-                let free_color = if sleeping {
-                    PARTICLE_SLEEPING
-                } else {
-                    PARTICLE_FREE
-                };
-                for i in 0..n {
-                    let p = to_rel(r.x(i));
-                    match r.pin_tag(i) {
-                        1 => {
-                            sink.point(p, 5.0, PARTICLE_PIN_FIXED);
-                            let s = 0.05;
-                            sink.line(p - Vec3::X * s, p + Vec3::X * s, PARTICLE_PIN_FIXED);
-                            sink.line(p - Vec3::Y * s, p + Vec3::Y * s, PARTICLE_PIN_FIXED);
-                            sink.line(p - Vec3::Z * s, p + Vec3::Z * s, PARTICLE_PIN_FIXED);
-                            let anchor = to_rel(r.pin_anchor(i));
-                            if (anchor - p).length_squared() > 1e-10 {
-                                sink.line(anchor, p, PARTICLE_PIN_FIXED);
-                            }
-                        }
-                        2 => {
-                            sink.point(p, 5.0, PARTICLE_PIN_BODY);
-                            let s = 0.05;
-                            sink.line(p - Vec3::X * s, p + Vec3::X * s, PARTICLE_PIN_BODY);
-                            sink.line(p - Vec3::Y * s, p + Vec3::Y * s, PARTICLE_PIN_BODY);
-                            sink.line(p - Vec3::Z * s, p + Vec3::Z * s, PARTICLE_PIN_BODY);
-                        }
-                        _ => {
-                            sink.point(p, 3.0, free_color);
-                        }
-                    }
-                }
-
-                // Skinned targets & backstop tethers
-                if skinned_init {
-                    for (k, sk) in asset.skinned.iter().enumerate() {
-                        let p = to_rel(r.x(sk.vertex));
-                        let target = to_rel(r.skinned_target(k));
-                        sink.point(target, 4.0, SKINNED_TARGET);
-                        sink.line(target, p, SKINNED_TETHER);
-                        if sk.backstop_radius > 0.0 && sk.backstop_distance < sk.max_distance {
-                            let normal = r.skinned_normal(k);
-                            if normal.length_squared() > 1e-8 {
-                                let n_dir = normal.normalize_or_zero();
-                                let backstop_surface = target - n_dir * sk.backstop_distance;
-                                sink.line(target, backstop_surface, SKINNED_BACKSTOP);
-                                sink.point(backstop_surface, 3.5, SKINNED_BACKSTOP);
-                            }
-                        }
-                    }
-                }
-            });
+            },
+        );
     }
 }

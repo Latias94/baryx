@@ -1,7 +1,7 @@
 use crate::SoftBodyAsset3d;
 use crate::state::is_bit_set;
 use alloc::vec::Vec;
-use baryx_3d::{TaskScheduler, Vec3};
+use baryx_3d::{DVec3, TaskScheduler, Vec3};
 use baryx_core::scheduler::TaskKind;
 use baryx_foundation::{
     fp_guard::DeterministicFpGuard,
@@ -110,7 +110,21 @@ impl SimdDispatch for Pass<'_> {
                     let c = s.load_f32s(&comp);
                     let old = s.load_f32s(&old_l);
 
-                    let len = s.sqrt(s.add(s.add(s.mul(x, x), s.mul(y, y)), s.mul(z, z)));
+                    let mut len = s.sqrt(s.add(s.add(s.mul(x, x), s.mul(y, y)), s.mul(z, z)));
+                    // A finite length can overflow when squared. Repair only affected lanes
+                    // before XPBD can produce a NaN correction and prevent strain sampling.
+                    if s.any_true(s.cmp_gt(len, s.splat_f32(f32::MAX))) {
+                        let mut lengths = [0.; 8];
+                        s.store_f32s(len, &mut lengths);
+                        for (lane, &id) in group.iter().enumerate() {
+                            if lengths[lane].is_infinite() {
+                                let [i, j] = self.asset.distances[id].vertices;
+                                let d = DVec3::from(self.x[j]) - DVec3::from(self.x[i]);
+                                lengths[lane] = d.length() as f32;
+                            }
+                        }
+                        len = s.load_f32s(&lengths);
+                    }
                     let den = s.add(s.mul(w, hh_v), c);
                     // Guard `den > 1e-30` directly so tiny `dt` / heavy particles never trigger `0/0 = NaN`.
                     let mask = s.mask_and(

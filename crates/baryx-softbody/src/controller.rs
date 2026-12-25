@@ -81,6 +81,7 @@ pub struct SoftBodyConfig3d {
     /// Ambient fluid/air density in kg/m^3 for aerodynamic forces (default `1.225`).
     pub air_density: f32,
     /// Closed-surface ideal-gas internal pressure coefficient `nRT` (default `0.0`, disabled).
+    /// Tearing any surface face vents the gas completely.
     pub pressure: f32,
     /// Automatically shifts the soft body's local origin when bounds drift past 8 m to keep f32 precision.
     pub auto_recenter_origin: bool,
@@ -208,6 +209,7 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
         let positions = vec![P::default(); asset.particle_count()];
         world.register_extension(Box::new(Extension {
             shared: shared.clone(),
+            tears: asset.tears.clone(),
             scratch: frame.clone(),
         }))?;
         Ok(Self {
@@ -262,10 +264,8 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
         finite(center.to_dvec3().is_finite() && radius.is_finite())?;
         require(radius >= 0.0)?;
         self.shared.load(&mut self.frame);
-        let local = center.sub_to_f32(self.frame.origin);
-        finite(local.is_finite())?;
-        // Widen only the local f32 geometry for products so large finite radii cannot overflow.
-        let center = DVec3::from(local);
+        let center = center.to_dvec3() - self.frame.origin.to_dvec3();
+        finite(center.is_finite())?;
         let r2 = f64::from(radius) * f64::from(radius);
         let mut count = 0;
         for (i, edge) in self.asset.distances.iter().enumerate() {

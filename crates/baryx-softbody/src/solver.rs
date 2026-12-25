@@ -2,12 +2,12 @@ use crate::{
     Result, SoftBodyAsset3d, SoftBodyConfig3d, SoftBodyTearEvent,
     constraints::{bending, distance, volume},
     coupling::{CollidingShapeCache, SoftBodyContactListener, SoftBodyManifold3d},
-    state::{Frame, Pin, is_bit_set, mark_edge_torn, set_bit},
+    state::{Frame, Pin, is_bit_set, mark_edge_torn},
 };
 use alloc::{vec, vec::Vec};
-use baryx_3d::{TaskScheduler, Vec3, World3dCore, WorldPos3};
+use baryx_3d::{DVec3, TaskScheduler, Vec3, World3dCore, WorldPos3};
 use baryx_foundation::{
-    math::{abs_f32, max_f32, min_f32, sqrt_f32},
+    math::{abs_f32, max_f32, min_f32, sqrt_f32, sqrt_f64},
     simd::{SimdLevel, dispatch_simd},
 };
 
@@ -16,7 +16,7 @@ const AUTO_RECENTER_THRESHOLD_SQ: f32 = 64.0; // 8.0 metres
 pub(crate) struct Solver<P: WorldPos3> {
     pub(crate) tear_events: Vec<SoftBodyTearEvent>,
     lra_queue: Vec<usize>,
-    lra_reachable: Vec<u32>,
+    lra_component: Vec<u32>,
     weights: Vec<f32>,
     previous: Vec<Vec3>,
     lambda: [Vec<f32>; 3],
@@ -46,7 +46,7 @@ impl<P: WorldPos3> Solver<P> {
         Ok(Self {
             tear_events: Vec::with_capacity(a.distances.len()),
             lra_queue: Vec::with_capacity(lra_n),
-            lra_reachable: vec![0; lra_n.div_ceil(32)],
+            lra_component: vec![0; lra_n],
             weights: vec![0.0; n],
             previous: vec![Vec3::ZERO; n],
             lambda: [
@@ -117,7 +117,7 @@ impl<P: WorldPos3> Solver<P> {
 
         // Rebuild from the loaded frame so manual cuts, pin changes and restores need no dirty flag.
         if !a.lra.is_empty() {
-            self.refresh_reachability(a, f);
+            self.refresh_components(a, f);
         }
         for step in 1..=c.substeps {
             self.previous.copy_from_slice(&f.x);
@@ -204,13 +204,13 @@ impl<P: WorldPos3> Solver<P> {
                     .run();
                 }
                 if !a.lra.is_empty() {
-                    apply_lra(a, f, &self.weights, &self.lra_reachable);
+                    apply_lra(a, f, &self.weights, &self.lra_component);
                 }
                 if !a.skinned.is_empty() && f.skinned_initialized {
                     apply_skinned(a, f, skin_alpha);
                 }
                 if c.enable_self_collision {
-                    self_contacts_spatial_hash(a, &mut f.x, &self.weights, &mut self.self_cells);
+                    self_contacts_spatial_hash(a, f, &self.weights, &mut self.self_cells);
                 }
             }
 
@@ -219,7 +219,7 @@ impl<P: WorldPos3> Solver<P> {
 
             // Final LRA & Skinned enforcement before velocity derivation so constraints stay tight.
             if !a.lra.is_empty() {
-                apply_lra(a, f, &self.weights, &self.lra_reachable);
+                apply_lra(a, f, &self.weights, &self.lra_component);
             }
             if !a.skinned.is_empty() && f.skinned_initialized {
                 apply_skinned(a, f, skin_alpha);
@@ -259,18 +259,21 @@ impl<P: WorldPos3> Solver<P> {
                         continue;
                     }
                     let [u, v] = e.vertices;
-                    let length = (f.x[v] - f.x[u]).length();
-                    if length > e.rest_length * (1.0 + c.max_edge_strain) {
+                    let d = DVec3::from(f.x[v]) - DVec3::from(f.x[u]);
+                    let strain = sqrt_f64(d.dot(d)) / f64::from(e.rest_length) - 1.0;
+                    // The public event must still exceed the threshold after rounding.
+                    let strain_f32 = min_f32(strain as f32, f32::MAX);
+                    if strain > f64::from(c.max_edge_strain) && strain_f32 > c.max_edge_strain {
                         mark_edge_torn(a, f, i);
                         self.tear_events.push(SoftBodyTearEvent {
                             edge_index: i,
                             vertices: e.vertices,
-                            strain: min_f32(length / e.rest_length - 1.0, f32::MAX),
+                            strain: strain_f32,
                         });
                     }
                 }
                 if self.tear_events.len() != before && step < c.substeps && !a.lra.is_empty() {
-                    self.refresh_reachability(a, f);
+                    self.refresh_components(a, f);
                 }
             }
         }
@@ -346,54 +349,26 @@ impl<P: WorldPos3> Solver<P> {
         Ok(())
     }
 
-    fn refresh_reachability(&mut self, a: &SoftBodyAsset3d, f: &Frame<P>) {
-        let seen = &mut self.lra_reachable;
-        // Preserve explicit tethers on unmodified assets, including those without distance rows.
-        if f.torn_edges.iter().all(|&w| w == 0)
-            && f.pins
-                .iter()
-                .zip(&a.weights)
-                .all(|(p, &w)| matches!(p, Pin::Free) == (w > 0.0))
-        {
-            seen.fill(u32::MAX);
+    fn refresh_components(&mut self, a: &SoftBodyAsset3d, f: &Frame<P>) {
+        if f.torn_edges.iter().all(|&w| w == 0) {
+            // All graph-dependent tethers are intact, regardless of runtime pin changes.
+            self.lra_component.fill(1);
             return;
         }
-        seen.fill(0);
-        let queue = &mut self.lra_queue;
-        queue.clear();
-        for (i, pin) in f.pins.iter().enumerate() {
-            if !matches!(pin, Pin::Free) {
-                set_bit(seen, i);
-                queue.push(i);
-            }
-        }
-        let mut head = 0;
-        while head < queue.len() {
-            let u = queue[head];
-            head += 1;
-            for &edge in a.vert_edges.row(u) {
-                let edge = edge as usize;
-                if is_bit_set(&f.torn_edges, edge) {
-                    continue;
-                }
-                let [a, b] = a.distances[edge].vertices;
-                let v = if u == a { b } else { a };
-                if !is_bit_set(seen, v) {
-                    set_bit(seen, v);
-                    queue.push(v);
-                }
-            }
-        }
+        a.distance_components(&mut self.lra_component, &mut self.lra_queue, |edge| {
+            is_bit_set(&f.torn_edges, edge)
+        });
     }
 }
 
 /// Applies unilateral LRA clamps ONLY when `anchor` is currently pinned and `vertex` is movable
 /// (CPR-P2-5 mutable-pin safety).
-fn apply_lra<P>(a: &SoftBodyAsset3d, f: &mut Frame<P>, w: &[f32], reachable: &[u32]) {
-    for row in &a.lra {
+fn apply_lra<P>(a: &SoftBodyAsset3d, f: &mut Frame<P>, w: &[f32], component: &[u32]) {
+    for (i, row) in a.lra.iter().enumerate() {
         if matches!(f.pins[row.anchor], Pin::Free)
             || !matches!(f.pins[row.vertex], Pin::Free)
-            || !is_bit_set(reachable, row.vertex)
+            || (is_bit_set(&a.lra_graph_connected, i)
+                && (component[row.anchor] == 0 || component[row.vertex] != component[row.anchor]))
             || w[row.vertex] <= 0.0
         {
             continue;
@@ -566,7 +541,8 @@ fn apply_pressure<P>(
     w: &[f32],
     h: f32,
 ) {
-    if f.x.is_empty() {
+    // A puncture vents the gas. Open-surface signed volume depends on the reference point.
+    if f.x.is_empty() || f.torn_faces.iter().any(|&word| word != 0) {
         return;
     }
     // Subtract local bounds center for accurate signed volume far from local origin.
@@ -578,10 +554,7 @@ fn apply_pressure<P>(
     }
     let ref_p = (lo + hi) * 0.5;
     let mut six_volume = 0.0_f32;
-    for (face, &[i0, i1, i2]) in a.faces.iter().enumerate() {
-        if is_bit_set(&f.torn_faces, face) {
-            continue;
-        }
+    for &[i0, i1, i2] in &a.faces {
         let a0 = f.x[i0] - ref_p;
         let a1 = f.x[i1] - ref_p;
         let a2 = f.x[i2] - ref_p;
@@ -592,10 +565,7 @@ fn apply_pressure<P>(
     }
     // 6 (from 6V) * 0.5 (triangle area = 0.5 * |cross|) / 3 (spread over 3 vertices) == 1.0
     let coeff = c.pressure * h / six_volume;
-    for (face, &[i0, i1, i2]) in a.faces.iter().enumerate() {
-        if is_bit_set(&f.torn_faces, face) {
-            continue;
-        }
+    for &[i0, i1, i2] in &a.faces {
         let impulse = (f.x[i1] - f.x[i0]).cross(f.x[i2] - f.x[i0]) * coeff;
         for i in [i0, i1, i2] {
             if w[i] > 0.0 {
@@ -624,16 +594,22 @@ fn cell_key(cx: i32, cy: i32, cz: i32) -> u64 {
 
 /// Deterministic sorted spatial-hash self-collision with 1-ring topological neighbor exclusion
 /// and zero steady-state allocations (P1-SB10).
-fn self_contacts_spatial_hash(
+fn self_contacts_spatial_hash<P>(
     a: &SoftBodyAsset3d,
-    x: &mut [Vec3],
+    f: &mut Frame<P>,
     w: &[f32],
     cells: &mut Vec<(u64, u32)>,
 ) {
+    let x = &mut f.x;
     let n = x.len();
     if n < 2 || a.max_radius <= 0.0 {
         return;
     }
+    let torn = f
+        .torn_edges
+        .iter()
+        .chain(&f.torn_faces)
+        .any(|&word| word != 0);
     let cell_size = max_f32(2.0 * a.max_radius, 1e-4);
     let inv_cell = 1.0 / cell_size;
 
@@ -659,7 +635,10 @@ fn self_contacts_spatial_hash(
                     while idx < cells.len() && cells[idx].0 == key {
                         let j = cells[idx].1 as usize;
                         idx += 1;
-                        if j <= i || a.are_adjacent(i, j) {
+                        if j <= i
+                            || (a.are_adjacent(i, j)
+                                && (!torn || a.still_adjacent(i, j, &f.torn_edges, &f.torn_faces)))
+                        {
                             continue;
                         }
                         let sum = w[i] + w[j];
@@ -692,7 +671,7 @@ mod tests {
     use baryx_3d::{BodyPose3d, Quat};
 
     #[test]
-    fn torn_tet_faces_match_explicit_surface_removal_for_wind_and_pressure() {
+    fn torn_tet_faces_match_explicit_surface_removal_for_wind() {
         let a = SoftBodyAsset3d::tetrahedral_box(1, 1, 1, 1., 1., 0., 0.).unwrap();
         let [u, v] = a.distances[0].vertices;
         let remaining: Vec<_> = a
@@ -707,21 +686,31 @@ mod tests {
         let mut torn = Frame::new(&a, pose).unwrap();
         let mut expected = Frame::new(&reference, pose).unwrap();
         assert!(mark_edge_torn(&a, &mut torn, 0));
-        let c = SoftBodyConfig3d {
-            pressure: 2.,
-            ..Default::default()
-        };
+        let c = SoftBodyConfig3d::default();
         for (asset, f) in [(&a, &mut torn), (&reference, &mut expected)] {
             f.wind = Vec3::ONE;
             apply_face_aerodynamics(asset, c, f, &asset.weights, 0.01);
         }
         assert_eq!(torn.velocity, expected.velocity);
         assert!(torn.velocity.iter().any(|&v| v != Vec3::ZERO));
-        for (asset, f) in [(&a, &mut torn), (&reference, &mut expected)] {
+    }
+
+    #[test]
+    fn punctured_tet_vents_pressure_at_any_local_origin() {
+        let a = SoftBodyAsset3d::tetrahedral_box(1, 1, 1, 1., 1., 0., 0.).unwrap();
+        let c = SoftBodyConfig3d {
+            pressure: 2.,
+            ..Default::default()
+        };
+        for shift in [Vec3::ZERO, Vec3::new(27., -31., 13.)] {
+            let mut f = Frame::new(&a, BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY)).unwrap();
+            f.recenter_local(shift);
+            apply_pressure(&a, c, &mut f, &a.weights, 0.01);
+            assert!(f.velocity.iter().any(|&v| v != Vec3::ZERO));
             f.velocity.fill(Vec3::ZERO);
-            apply_pressure(asset, c, f, &asset.weights, 0.01);
+            assert!(mark_edge_torn(&a, &mut f, 0));
+            apply_pressure(&a, c, &mut f, &a.weights, 0.01);
+            assert!(f.velocity.iter().all(|&v| v == Vec3::ZERO));
         }
-        assert_eq!(torn.velocity, expected.velocity);
-        assert!(torn.velocity.iter().any(|&v| v != Vec3::ZERO));
     }
 }
