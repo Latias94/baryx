@@ -55,6 +55,7 @@ export default defineConfig({
       { label: 'Benchmarks & Showcase', translations: { 'zh-CN': '性能基准与演示' }, items: [
         'benchmarks/overview',
         'showcase/playground',
+        'showcase/replayer',
         'showcase/examples',
       ] },
       { label: 'API Reference', translations: { 'zh-CN': 'API 参考' }, items: [

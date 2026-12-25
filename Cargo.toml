@@ -212,6 +212,10 @@ required-features = ["3d"]
 name = "debug_and_diagnostics"
 required-features = ["2d", "3d", "character"]
 
+[[example]]
+name = "offline_recording_diff"
+required-features = ["3d"]
+
 [profile.dev.package."*"]
 opt-level = 2
 

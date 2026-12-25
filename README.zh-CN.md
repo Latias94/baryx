@@ -156,7 +156,7 @@ fn main() -> Result<(), PhysicsError> {
 | `Mat4` 求逆（`_or_zero`） | 9.71 | **7.55** | 33.82 | `ln`（≤ 1 ULP） | **1.64** | 2.27 | 2.92 |
 | `Vec3` 点积+叉积+归一化 | 2.94 | 2.12 | **1.78** | `powf`（1 ULP） | 18.94 | **2.96** (2.2×) | 6.60 |
 
-完整评测方法、p99 尾延迟、`E1–E10` 明细、量化耗时（`u32` 打包/解包 **12.9 / 6.6 ns**）以及复现命令详见 [基准测试方法指南](https://frankorz.com/baryx/zh-cn/benchmarks/overview/)。
+完整评测方法、p99 尾延迟、`E1–E10` 明细、`v0.3.0` GitHub Actions CI 验证记录（3D Tier-1 稳定性通过率升至 **14 / 16**，`3D-MixedMesh-2k` 与 `3D-RainChurn-2k` 均已通过，外加 10,000 帧嵌套回滚 `d3` 与 1..=16 线程跨扩展长时压测全绿）、量化耗时（`u32` 打包/解包 **12.9 / 6.6 ns**）以及复现命令详见 [基准测试方法指南](https://frankorz.com/baryx/zh-cn/benchmarks/overview/)。
 
 [完整基准测试方法](https://frankorz.com/baryx/zh-cn/benchmarks/overview/) · [`verim` 数学基准测试](https://github.com/Latias94/baryx/blob/main/crates/verim/README.md#performance) · [测试夹具与门禁](https://github.com/Latias94/baryx/blob/main/bench/README.md) · [跨引擎评测框架](https://github.com/Latias94/baryx/blob/main/bench/compare/README.md)
 

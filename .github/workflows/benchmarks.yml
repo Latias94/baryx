@@ -162,9 +162,10 @@ jobs:
               "| :--- | :--- | :--- | ---: |",
           ]
           for row in verim.get("results", [])[:30]:
-              ns = row.get("ns_per_op")
+              ns = row.get("median_ns", row.get("ns_per_op"))
+              name = row.get("kernel", row.get("name", ""))
               ns_str = f"{ns:.3f}" if isinstance(ns, (int, float)) else "—"
-              lines.append(f"| `{row.get('mode', '')}` | `{row.get('name', '')}` | `{row.get('implementation', '')}` | {ns_str} |")
+              lines.append(f"| `{row.get('mode', '')}` | `{name}` | `{row.get('implementation', '')}` | {ns_str} |")
           with pathlib.Path("benchmark-results/summary.md").open("a", encoding="utf-8") as fh:
               fh.write("\n".join(lines) + "\n")
           PY
@@ -179,7 +180,7 @@ jobs:
           import json, os, pathlib
 
           data = json.loads(pathlib.Path("benchmark-results/results.json").read_text(encoding="utf-8"))
-          rows = data.get("extensions", data.get("results", []))
+          rows = data.get("records", data.get("extensions", data.get("results", [])))
           md = [
               f"## Baryx Extension Benchmarks (`E1–E10`) — `{os.environ['BENCH_RUNNER']}`",
               "",
@@ -214,8 +215,8 @@ jobs:
                 echo ""
                 echo "## Soak Gate Outcomes"
                 echo ""
-                echo "- Core soak (`b1`, `b2`, `b6`, `d3`): exit code \`${rc_core}\`"
-                echo "- Cross-engine Baryx soak (`physics-compare --soak`): exit code \`${rc_cmp}\`"
+                echo "- Core soak (\`b1\`, \`b2\`, \`b6\`, \`d3\`): exit code \`${rc_core}\`"
+                echo "- Cross-engine Baryx soak (\`physics-compare --soak\`): exit code \`${rc_cmp}\`"
                 echo "- Cross-extension 1..=16 worker parity soak: exit code \`${rc_torture}\`"
               } >> benchmark-results/summary.md
               if [ "$rc_core" -ne 0 ] || [ "$rc_cmp" -ne 0 ] || [ "$rc_torture" -ne 0 ]; then

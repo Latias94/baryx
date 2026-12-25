@@ -156,7 +156,7 @@ All 8 runtime simulation extensions (`E1–E8`) sustain **0 steady-state heap al
 | `Mat4` inverse (`_or_zero`) | 9.71 | **7.55** | 33.82 | `ln` (≤ 1 ULP) | **1.64** | 2.27 | 2.92 |
 | `Vec3` dot+cross+norm | 2.94 | 2.12 | **1.78** | `powf` (1 ULP) | 18.94 | **2.96** (2.2×) | 6.60 |
 
-Full methodology, p99 tail metrics, `E1–E10` breakdown, quantization timings (`u32` pack/unpack **12.9 / 6.6 ns**), and reproduction commands live in the [Benchmark Methodology Guide](https://frankorz.com/baryx/benchmarks/overview/).
+Full methodology, p99 tail metrics, `E1–E10` breakdown, `v0.3.0` GitHub Actions CI verification notes (`14 / 16` 3D Tier-1 stability pass rate with `3D-MixedMesh-2k` and `3D-RainChurn-2k` passing, 10,000-tick nested rollback `d3`, and 1..=16 worker cross-extension parity soak), quantization timings (`u32` pack/unpack **12.9 / 6.6 ns**), and reproduction commands live in the [Benchmark Methodology Guide](https://frankorz.com/baryx/benchmarks/overview/).
 
 [Full benchmark methodology](https://frankorz.com/baryx/benchmarks/overview/) · [`verim` math benchmarks](https://github.com/Latias94/baryx/blob/main/crates/verim/README.md#performance) · [Fixtures & gates](https://github.com/Latias94/baryx/blob/main/bench/README.md) · [Cross-engine harness](https://github.com/Latias94/baryx/blob/main/bench/compare/README.md)
 

@@ -3,12 +3,18 @@
 mod frame;
 mod limits;
 mod reader;
+pub mod recording;
 mod writer;
 pub use frame::{
     Frame, MAGIC, SCHEMA_MAJOR, SCHEMA_MINOR, append_section, decode_frame, encode_frame,
 };
 pub use limits::BinaryLimits;
 pub use reader::BinaryReader;
+pub use recording::{
+    RECORDING_MAGIC, RECORDING_SCHEMA_MAJOR, RECORDING_SCHEMA_MINOR, RecordingArchive,
+    RecordingArchiveRef, RecordingDivergence, RecordingFrame, RecordingFrameRef, RecordingHeader,
+    RecordingLimits, decode_recording, encode_recording, find_first_divergence,
+};
 pub use writer::BinaryWriter;
 /// World precision and dimension marker carried by a state frame.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

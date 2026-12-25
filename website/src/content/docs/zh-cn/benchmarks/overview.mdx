@@ -116,6 +116,14 @@ Baryx 2D 在通过率上位居所有 2D 引擎之首（`8 / 10`），在每一�
 | `pack/unpack_quat_smallest_three_u32` | 4 字节 | **12.886** | **6.637** |
 | `pack/unpack_quat_smallest_three_u64` | 8 字节 | **12.103** | **6.156** |
 
+### `v0.3.0` GitHub Actions CI 验证记录（`ubuntu-latest`，4 vCPU）
+
+为保持上方 7 引擎表格在独占 Windows 8C/16T AVX2 硬件（含原生 C++ PhysX、Jolt、Box3D 与 Box2D 构建）上的严格同口径对比，主表耗时保留 Windows 8 核基线。基于 `v0.3.0`（`f62c703`）在 `ubuntu-latest` 上独立运行的三组 CI 基准进一步验证了：
+
+- **`compare-7-engine`（Rust 引擎与 `verim-bench`）**：Baryx 3D Tier-1 稳定性通过率提升至 **14 / 16**（`3D-MixedMesh-2k` 与 `3D-RainChurn-2k` 均由失败转为 **PASS**，Baryx 2D 保持 **8 / 10**）；同机 `3D-CapsuleSweep-50k` 降至 `415.7 ns`（比同机 Rapier3D 的 `1,565.1 ns` 快 3.76×）；`verim-bench` 校验 `Scalar4 == Auto` 位级一致（`true`）。
+- **`extensions-e1-e10`（Full，单线程）**：`E1–E5` 与 `E7–E10` 全部 **PASS** 且 `E1–E8` 均保持 **0 稳态堆分配**（`E10` `BARYXWLD` v1 编码 **256.5 MiB/s**、解码 **199.0 MiB/s**，`0` 重编码差异、`0` 回放偏差）。`E6`（布料双向耦合）因 `v0.3.0` 新增交叉双对角剪切边与有符号二面角弯曲，将球体穿透降至 **`0.000 mm`**（`0` 回放偏差、`0` 分配），同时使布面最大下垂从原 `> 15.0 mm` 门禁收紧至 `12.51 mm`（触及 v0.3.0 之前的旧夹具下垂阈值）。
+- **`soak-20k`（长时稳定性与多线程一致性）**：`b1`（3,600 帧 5k 金字塔：`1.04 mm` 穿透、`0.14 mm` 收尾漂移）、`b2`（3,600 帧 50 层高塔：`0.000 m` 收尾漂移、`6.76 mm` 穿透）与 `b6`（3,600 帧 10k 关节网格：`3.56 mm` RMS、`8.67 mm` 最大误差）物理门禁全部 **PASS**（8T 耗时门禁按 8 核物理机标定，4 vCPU 虚拟机仅跳过绝对耗时比较）；`d3`（10,000 帧 16 槽嵌套 GGPO 回滚，1,002 次迟到纠偏）与 `soak_cross_extension_worker_parity_1_to_16`（1..=16 线程跨扩展一致）均 **0 比特偏差 PASS**。
+
 ## 复现对比基准
 
 1. 指定外部 Cargo target 目录，并在空闲 CPU 上逐个单独运行以下 Release 进程（可选 PhysX 构建需本机配备 C++ 工具链）：

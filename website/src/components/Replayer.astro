@@ -1,0 +1,123 @@
+---
+const zh = (Astro.currentLocale ?? '').toLowerCase() === 'zh-cn';
+---
+<baryx-replayer class="lab replayer" data-lang={zh ? 'zh-CN' : 'en'}>
+  <div class="lab-head">
+    <span class="signal">BARYXREC</span>
+    <select data-demo aria-label={zh ? '内置回放样本' : 'Built-in recording demo'}>
+      <option value="0">{zh ? '3D 悬崖擦碰 · +1 ULP 蝴蝶效应' : '3D Ledge Clip · +1 ULP Butterfly'}</option>
+      <option value="1">{zh ? '3D 悬崖擦碰 · 0-bit 全一致对照' : '3D Ledge Clip · 0-Bit Exact Parity'}</option>
+      <option value="2">{zh ? '2D 悬崖擦碰 · +1 ULP 蝴蝶效应' : '2D Ledge Clip · +1 ULP Butterfly'}</option>
+    </select>
+    <div class="replayer-io">
+      <label class="file-btn" title={zh ? '加载节点 A 的 .baryxrec 录制文件' : 'Load Peer A .baryxrec archive'}>
+        {zh ? '加载节点 A' : 'Load Peer A'}
+        <input type="file" data-file-a accept=".baryxrec,application/octet-stream" hidden />
+      </label>
+      <label class="file-btn" title={zh ? '加载节点 B 的 .baryxrec 录制文件用于双端对比' : 'Load Peer B .baryxrec archive for dual diff'}>
+        {zh ? '加载节点 B' : 'Load Peer B'}
+        <input type="file" data-file-b accept=".baryxrec,application/octet-stream" hidden />
+      </label>
+      <button type="button" data-dl-a title={zh ? '导出当前节点 A 的 .baryxrec 文件' : 'Download Peer A .baryxrec'}>
+        {zh ? '导出 A' : 'Save A'}
+      </button>
+      <button type="button" data-dl-b title={zh ? '导出当前节点 B 的 .baryxrec 文件' : 'Download Peer B .baryxrec'}>
+        {zh ? '导出 B' : 'Save B'}
+      </button>
+    </div>
+  </div>
+
+  <div class="viewport" data-dropzone>
+    <canvas aria-label={zh ? '双端确定性回放与 1-ULP 失步诊断视口。拖动旋转视角，滚轮缩放，拖入 .baryxrec 文件加载。' : 'Dual-peer deterministic replay and 1-ULP desync viewport. Drag to orbit, scroll to zoom, or drop a .baryxrec file.'}></canvas>
+    <span class="diff-badge" data-status-badge hidden></span>
+    <span class="hint">{zh ? '拖动旋转 · 滚轮缩放 · 拖入 .baryxrec · Space · [ / ] · F 跳至首分歧' : 'Drag to orbit · Scroll to zoom · Drop .baryxrec · Space · [ / ] · F jump to 1st diff'}</span>
+    <span class="loading" role="status">{zh ? '正在加载双端回放引擎…' : 'Loading dual-peer replayer…'}</span>
+  </div>
+
+  <div class="legend" aria-label={zh ? '图例说明' : 'Color legend'}></div>
+
+  <div class="timeline-bar">
+    <div class="timeline-actions">
+      <button type="button" data-play title={zh ? '播放 / 暂停 (Space)' : 'Play / Pause (Space)'}>{zh ? '播放' : 'Play'}</button>
+      <button type="button" data-prev title={zh ? '上一帧 ([)' : 'Previous frame ([)'}>{zh ? '上一帧' : 'Prev'}</button>
+      <button type="button" data-next title={zh ? '下一帧 (])' : 'Next frame (])'}>{zh ? '下一帧' : 'Next'}</button>
+      <button type="button" data-jump-diff class="jump-diff" disabled title={zh ? '跳转到首个失步帧 (F)' : 'Jump to first diverging tick (F)'}>
+        {zh ? '跳至首分歧帧' : '1st Divergence'}
+      </button>
+    </div>
+    <div class="scrubber-wrap">
+      <input type="range" data-scrubber min="0" max="0" value="0" aria-label={zh ? '录制时间轴' : 'Recording timeline'} />
+      <span class="diff-marker" data-diff-marker hidden></span>
+    </div>
+    <span class="timeline-readout" data-frame-readout>0 / 0 · Tick 0</span>
+  </div>
+
+  <div class="diff-panel" data-diff-panel>
+    <div class="peer-row">
+      <div class="peer-card">
+        <span class="peer-tag peer-a">{zh ? '节点 A' : 'Peer A'}</span>
+        <strong data-label-a>—</strong>
+        <code data-digest-a>—</code>
+        <em data-note-a hidden></em>
+      </div>
+      <div class="peer-card">
+        <span class="peer-tag peer-b">{zh ? '节点 B' : 'Peer B'}</span>
+        <strong data-label-b>—</strong>
+        <code data-digest-b>—</code>
+        <em data-note-b hidden></em>
+      </div>
+    </div>
+    <div class="ulp-card" data-ulp-card>
+      <span class="ulp-title" data-ulp-title>{zh ? '1-ULP 状态比对' : '1-ULP State Comparison'}</span>
+      <span class="ulp-detail" data-ulp-detail>—</span>
+    </div>
+  </div>
+
+  <div class="telemetry">
+    <span>{zh ? '步数' : 'Tick'} <b data-tick>0</b></span>
+    <span>{zh ? '刚体' : 'Bodies'} <b data-count>0</b></span>
+    <span>{zh ? '活跃' : 'Awake'} <b data-awake>0</b></span>
+    <span>{zh ? '休眠' : 'Sleep'} <b data-sleeping>0</b></span>
+    <span>{zh ? '接触' : 'Contacts'} <b data-contacts>0</b></span>
+    <span>{zh ? '分歧刚体' : 'Diverged'} <b data-diverged>0</b></span>
+    <span>{zh ? '最大位差' : 'Max ΔPos'} <b data-max-delta>0.000 m</b></span>
+  </div>
+
+  <div class="controls debug">
+    <div class="debug-row debug-primary">
+      <label class="mode-select">{zh ? '视图' : 'View'}
+        <select data-view aria-label={zh ? '视图模式' : 'View mode'}>
+          <option value="1" selected>{zh ? '实体' : 'Solid'}</option>
+          <option value="2">{zh ? '透视' : 'X-Ray'}</option>
+          <option value="0">{zh ? '线框' : 'Wire'}</option>
+        </select>
+      </label>
+      <label class="mode-select">{zh ? '对比模式' : 'Peers'}
+        <select data-peer-mode aria-label={zh ? '对比显示模式' : 'Peer display mode'}>
+          <option value="0" selected>{zh ? '双端叠加对比' : 'Dual Diff Overlay'}</option>
+          <option value="1">{zh ? '仅节点 A' : 'Peer A Only'}</option>
+          <option value="2">{zh ? '仅节点 B' : 'Peer B Only'}</option>
+        </select>
+      </label>
+      <label class="mode-select color-mode">{zh ? '配色' : 'Color'}
+        <select data-color aria-label={zh ? '配色模式' : 'Color mode'}>
+          <option value="0" selected>{zh ? '运动类型' : 'Motion'}</option>
+          <option value="1">{zh ? '休眠状态' : 'Sleep'}</option>
+          <option value="2">{zh ? '物理岛' : 'Island'}</option>
+          <option value="3">{zh ? '形状类型' : 'Shape'}</option>
+        </select>
+      </label>
+    </div>
+    <div class="debug-row debug-layers">
+      <label><input type="checkbox" data-bodies checked /> {zh ? '形体' : 'Bodies'}</label>
+      <label><input type="checkbox" value="1" /> {zh ? '接触' : 'Contacts'}</label>
+      <label><input type="checkbox" value="8" /> {zh ? '速度' : 'Velocities'}</label>
+      <label><input type="checkbox" value="128" /> {zh ? '质心' : 'COM'}</label>
+      <label><input type="checkbox" value="2" /> {zh ? '包围盒' : 'AABBs'}</label>
+      <label><input type="checkbox" value="4" /> {zh ? '宽相树' : 'BVH'}</label>
+    </div>
+  </div>
+</baryx-replayer>
+<script>
+  import './replayer.js';
+</script>

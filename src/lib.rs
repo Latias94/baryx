@@ -87,6 +87,9 @@
 pub use baryx_core as core;
 pub use baryx_foundation as foundation;
 
+/// Offline deterministic `BARYXREC` v1 recording, keyframe seeking, and dual-peer 1-ULP diffing.
+pub mod recording;
+
 /// 2D rigid-body physics and geometry re-exports.
 #[cfg(feature = "2d")]
 pub use baryx_2d as d2;

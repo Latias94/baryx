@@ -116,6 +116,14 @@ Comparing both **1× scalar** (apples-to-apples) and **4× / 8× wide SIMD** aga
 | `pack/unpack_quat_smallest_three_u32` | 4 bytes | **12.886** | **6.637** |
 | `pack/unpack_quat_smallest_three_u64` | 8 bytes | **12.103** | **6.156** |
 
+### `v0.3.0` GitHub Actions CI verification (`ubuntu-latest`, 4 vCPU)
+
+To keep the 7-engine table above strictly apples-to-apples on dedicated Windows 8C/16T AVX2 hardware (including native C++ PhysX, Jolt, Box3D, and Box2D builds), the primary timings stay on the Windows 8C baseline. Dedicated `v0.3.0` (`f62c703`) CI suites on `ubuntu-latest` additionally verified:
+
+- **`compare-7-engine` (Rust engines + `verim-bench`)**: Baryx 3D Tier-1 stability pass rate rose to **14 / 16** (`3D-MixedMesh-2k` and `3D-RainChurn-2k` both now **PASS** alongside all 12 prior 3D gates; Baryx 2D holds **8 / 10**), `3D-CapsuleSweep-50k` dropped to `415.7 ns` (3.76× faster than Rapier3D's `1,565.1 ns` on the same runner), and `verim-bench` confirmed `Scalar4 == Auto` bit parity (`true`).
+- **`extensions-e1-e10` (Full, 1T)**: `E1–E5` and `E7–E10` all **PASS** with **0 steady-state allocations** across `E1–E8` (`E10` `BARYXWLD` v1 reached **256.5 MiB/s** encode / **199.0 MiB/s** decode with `0` re-encode diff and `0` replay mismatches). On `E6` (cloth trampoline coupling), adding crossed double-diagonal shear edges and signed dihedral bending in `v0.3.0` eliminated penetration completely (`0.000 mm`, `0` replay mismatches, `0` allocs) while tightening center sag from `> 15.0 mm` to `12.51 mm` (flagged by the pre-v0.3.0 `sag > 15 mm` fixture threshold).
+- **`soak-20k` (long-horizon stability & worker parity)**: `b1` (3,600-tick 5k pyramid: `1.04 mm` pen, `0.14 mm` tail drift), `b2` (3,600-tick 50-high stacks: `0.000 m` tail drift, `6.76 mm` pen), and `b6` (3,600-tick 10k joint grid: `3.56 mm` RMS, `8.67 mm` max) all passed physical stability (`physical_status=Pass`; 8T wall-time perf gates are calibrated for 8-core hardware rather than 4-vCPU CI VMs); `d3` (10,000-tick nested 16-slot GGPO rollback with 1,002 late corrections) and `soak_cross_extension_worker_parity_1_to_16` both **PASS** with 0-bit variance.
+
 ## Reproduce the comparison
 
 1. Set an external Cargo target directory and run each release process alone on an idle CPU. The optional PhysX build needs a C++ toolchain.

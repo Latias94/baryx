@@ -63,4 +63,4 @@ fn main() -> Result<(), PhysicsError> {
 
 结合 `ground_state()` 与 `ground_normal()` 排查支撑状态。一次有效的登阶抬升仍需上方净空与可站立的落脚面；盲目增大抬升高度可能导致控制器爬上预期之外的障碍物。遇到“幽灵边（ghost edges）”卡顿问题时，请先核查共享三角形索引以及分块边界处的高度一致性，再考虑增大 `character_padding`。
 
-对于电梯等移动平台，需在发布场景查询前设置运动学目标位姿，并在角色随平台静止时停止相对运动。可在[交互式演练场](/baryx/zh-cn/showcase/playground/)中体验 **3D Character Stairs** 演示。使用 `capture_state` 捕获宿主侧控制器状态，并与物理世界快照一并恢复。
+对于电梯等移动平台，需在发布场景查询前设置运动学目标位姿，并在角色随平台静止时停止相对运动。可在[交互式演练场](/baryx/zh-cn/showcase/playground/)中体验 **3D 角色爬梯** 演示。使用 `capture_state` 捕获宿主侧控制器状态，并与物理世界快照一并恢复。

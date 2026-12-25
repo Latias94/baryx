@@ -1,0 +1,47 @@
+---
+title: Dual-Peer Diff Replayer
+description: Inspect offline BARYXREC v1 recordings, scrub timelines, overlay diverging peers, and pinpoint 1-ULP desyncs in your browser.
+tableOfContents: false
+---
+import Replayer from '../../../components/Replayer.astro';
+
+<Replayer />
+
+## How the 1-ULP Diff Replayer works
+
+1. **Record offline in Rust** with `WorldRecorder2d` or `WorldRecorder3d` (`baryx::recording`), writing a BLAKE3-authenticated `BARYXREC` v1 archive containing every tick's 256-bit `ExactInternal` digest alongside embedded `BARYXWLD` keyframes.
+2. **Load Peer A & Peer B** via **Load Peer A** / **Load Peer B** (or drag-and-drop two `.baryxrec` files directly onto the viewport), or try the three built-in presets above—you can even click **Save A** / **Save B** to export them locally.
+3. **Jump straight to the root cause**: click **1st Divergence** (`F`) to seek to the exact tick where the 256-bit BLAKE3 digests first split. The 1-ULP inspector reports the exact `BodyId` / `Contact` / `Joint` field, raw hex bits, and ULP distance, while the viewport overlays Peer B's divergent wireframe ghost in coral, displacement arrows in yellow, and highlights the primary diverging body in amber.
+
+| Shortcut | Action |
+| --- | --- |
+| `Space` | Play / Pause timeline playback |
+| `[` / `←` | Step to previous recorded frame |
+| `]` / `→` | Step to next recorded frame |
+| `F` | Jump directly to the first diverging tick |
+
+## Capture `.baryxrec` archives from Rust
+
+```rust
+use baryx::d3::prelude::*;
+use baryx::recording::{WorldRecorder3d, diff_recordings_3d};
+
+fn capture_and_diff() -> Result<(), PhysicsError> {
+    let dt = 1.0 / 60.0;
+    let mut world = World3d::new();
+    let ball = world.create_body(BodyDesc3d::dynamic_at(Vec3::Y))?;
+    world.attach_shape(ball, ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.4)?)))?;
+
+    let mut recorder = WorldRecorder3d::try_new(dt, "peer-a")?;
+    recorder.record_frame(&world, Some("start"))?;
+    for _ in 0..30 {
+        world.step(dt)?;
+        recorder.record_frame(&world, None)?;
+    }
+    let bytes = recorder.to_bytes()?;
+    assert!(diff_recordings_3d(&bytes, &bytes)?.is_none());
+    Ok(())
+}
+```
+
+Run the standalone CLI example with `cargo run --locked --all-features --example offline_recording_diff`.

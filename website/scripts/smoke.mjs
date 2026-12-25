@@ -324,3 +324,76 @@ for (const spec of SCENES) {
 }
 assert.equal(api.init_scene(SCENES.length), 0);
 console.log(`ALL ${SCENES.length} WASM SCENES PASSED DETERMINISM + PHYSICS TELEMETRY GATE.`);
+
+// Verify BARYXREC v1 Dual-Peer Diff Replayer exports, 1-ULP pinpointing, and export/re-import roundtrip.
+const textDecoder = new TextDecoder();
+function readReplayerSummary() {
+  const len = api.replayer_summary_len();
+  assert(len > 0, 'empty replayer summary');
+  const bytes = new Uint8Array(api.memory.buffer, api.replayer_summary_ptr(), len);
+  return JSON.parse(textDecoder.decode(bytes));
+}
+function checkReplayerGeometry(label, expectLines = true) {
+  api.replayer_render(VIEW_SOLID, 0);
+  const tris = api.replayer_tri_count();
+  const lines = api.replayer_line_count();
+  assert(tris > 0, `${label}: expected tris(${tris}) > 0`);
+  if (expectLines) {
+    assert(lines > 0, `${label}: expected overlay lines(${lines}) > 0`);
+  } else {
+    assert.equal(lines, 0, `${label}: exact-match Solid frame should emit 0 ghost lines`);
+  }
+  const triFloats = new Float32Array(api.memory.buffer, api.replayer_tri_buf_ptr(), tris * 11);
+  for (let i = 0; i < tris; i++) {
+    for (let k = 0; k < 9; k++) {
+      assert(Number.isFinite(triFloats[i * 11 + k]), `${label}: non-finite replayer tri`);
+    }
+  }
+}
+
+// Preset 0: 3D ledge clip +1 ULP butterfly desync at tick 16.
+assert.equal(api.replayer_load_demo(0), 1, 'replayer preset 0');
+assert.equal(api.replayer_first_diff_index(), 16, 'preset 0 first diff at tick 16');
+let rep0 = readReplayerSummary();
+assert.equal(rep0.tick, 16);
+assert.equal(rep0.digestMatch, false);
+assert.equal(rep0.diffField, 'position.x');
+assert.equal(rep0.ulp, 1);
+checkReplayerGeometry('replayer-preset-0-first-diff');
+assert.equal(api.replayer_seek(10), 1);
+assert.equal(readReplayerSummary().digestMatch, true, 'preset 0 before tick 16 matches');
+assert.equal(api.replayer_seek(115), 1);
+let rep0Late = readReplayerSummary();
+assert(rep0Late.maxPosDelta > 0.05, `preset 0 expected cascading drift, got ${rep0Late.maxPosDelta}`);
+checkReplayerGeometry('replayer-preset-0-late');
+
+// Export A & B bytes from WASM and re-upload through staging pointers.
+const exportedA = new Uint8Array(api.memory.buffer, api.replayer_export_a_ptr(), api.replayer_export_a_len()).slice();
+const exportedB = new Uint8Array(api.memory.buffer, api.replayer_export_b_ptr(), api.replayer_export_b_len()).slice();
+assert(exportedA.length > 69 && exportedB.length > 69, 'exported BARYXREC sizes');
+const ptrA = api.replayer_staging_ptr(exportedA.length);
+new Uint8Array(api.memory.buffer, ptrA, exportedA.length).set(exportedA);
+assert.equal(api.replayer_commit_a(), 1, 're-import Peer A');
+const ptrB = api.replayer_staging_ptr(exportedB.length);
+new Uint8Array(api.memory.buffer, ptrB, exportedB.length).set(exportedB);
+assert.equal(api.replayer_commit_b(), 1, 're-import Peer B');
+assert.equal(api.replayer_first_diff_index(), 16, 're-imported first diff');
+
+// Preset 1: 3D 0-bit exact parity control.
+assert.equal(api.replayer_load_demo(1), 1, 'replayer preset 1');
+assert.equal(api.replayer_first_diff_index(), -1, 'preset 1 must have 0 divergences');
+assert.equal(readReplayerSummary().digestMatch, true);
+checkReplayerGeometry('replayer-preset-1', false);
+
+// Preset 2: 2D ledge clip +1 ULP butterfly desync at tick 16.
+assert.equal(api.replayer_load_demo(2), 1, 'replayer preset 2');
+assert.equal(api.replayer_is_2d(), 1, 'preset 2 must be 2D');
+assert.equal(api.replayer_first_diff_index(), 16, 'preset 2 first diff at tick 16');
+let rep2 = readReplayerSummary();
+assert.equal(rep2.diffField, 'position.x');
+assert.equal(rep2.ulp, 1);
+assert.equal(api.replayer_seek(115), 1);
+let rep2Late = readReplayerSummary();
+assert(rep2Late.maxPosDelta > 1.0, `preset 2 expected >1m cascading drift, got ${rep2Late.maxPosDelta}`);
+checkReplayerGeometry('replayer-preset-2');
+console.log('BARYXREC DUAL-PEER DIFF REPLAYER WASM SMOKE PASSED (3 PRESETS + ROUNDTRIP).');

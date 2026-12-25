@@ -1,0 +1,47 @@
+---
+title: 双端 Diff 离线回放器
+description: 在浏览器中加载 BARYXREC v1 离线录制文件，拖动时间轴、叠加双端幽灵轮廓，并一键定位首个 1-ULP 失步帧与字段。
+tableOfContents: false
+---
+import Replayer from '../../../../components/Replayer.astro';
+
+<Replayer />
+
+## 双端 1-ULP 失步诊断流程
+
+1. **在 Rust 端离线录制**：使用 `baryx::recording` 中的 `WorldRecorder2d` 或 `WorldRecorder3d` 记录每个固定步长的 256 位 `ExactInternal` BLAKE3 摘要与内嵌 `BARYXWLD` 关键帧，导出经 BLAKE3 全帧认证的 `.baryxrec` 文件。
+2. **加载双端录制文件**：点击顶部 **加载节点 A** / **加载节点 B**（或直接将 `.baryxrec` 文件拖入视口），也可以直接切换上方三个内置演示样本，并通过 **导出 A** / **导出 B** 下载到本地检查。
+3. **直达首个失步根因**：点击 **跳至首分歧**（快捷键 `F`）即可直达 256 位 BLAKE3 摘要首次分叉的精确步数。下方诊断面板会展示精确的刚体/接触/关节句柄、字段名、原始十六进制位型与 ULP 差值；视口在 **双端叠加对比** 模式下以珊瑚红线框叠加节点 B 叠影、黄色矢量显示位移差，并用琥珀色外框标出首个分歧刚体。
+
+| 快捷键 | 功能 |
+| --- | --- |
+| `Space` | 播放 / 暂停时间轴回放 |
+| `[` / `←` | 切换到上一帧 |
+| `]` / `→` | 切换到下一帧 |
+| `F` | 跳转到首个失步帧 |
+
+## 在 Rust 中生成与比对 `.baryxrec` 录制文件
+
+```rust
+use baryx::d3::prelude::*;
+use baryx::recording::{WorldRecorder3d, diff_recordings_3d};
+
+fn capture_and_diff() -> Result<(), PhysicsError> {
+    let dt = 1.0 / 60.0;
+    let mut world = World3d::new();
+    let ball = world.create_body(BodyDesc3d::dynamic_at(Vec3::Y))?;
+    world.attach_shape(ball, ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.4)?)))?;
+
+    let mut recorder = WorldRecorder3d::try_new(dt, "peer-a")?;
+    recorder.record_frame(&world, Some("start"))?;
+    for _ in 0..30 {
+        world.step(dt)?;
+        recorder.record_frame(&world, None)?;
+    }
+    let bytes = recorder.to_bytes()?;
+    assert!(diff_recordings_3d(&bytes, &bytes)?.is_none());
+    Ok(())
+}
+```
+
+也可以在仓库根目录运行独立示例：`cargo run --locked --all-features --example offline_recording_diff`。
