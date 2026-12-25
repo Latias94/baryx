@@ -48,6 +48,27 @@ fn circle() -> ShapeDesc2d {
 }
 
 #[test]
+fn attached_inertia_uses_the_compounds_rounded_local_center() {
+    let mut compound = baryx_geom2d::MutableCompoundShape2d::new();
+    for x in [16_777_216., 16_777_218.] {
+        let tf = Transform2 {
+            p: Vec2::X * x,
+            q: Rot2::IDENTITY,
+        };
+        compound.add_child(circle().shape, tf, 1.).unwrap();
+    }
+    let props = compound.compute_mass_properties(1.);
+    let mut w = World2d::new();
+    let id = w.create_body(BodyDesc2d::dynamic_at(Vec2::ZERO)).unwrap();
+    w.attach_mutable_compound(id, &compound).unwrap();
+    let b = w.bodies[id.index as usize];
+    assert_eq!(props.center, Vec2::X * 16_777_216.);
+    assert_eq!(props.center, b.local_center);
+    assert_eq!(props.inertia, b.inertia);
+    assert_eq!(props.inv_inertia, b.inv_inertia);
+}
+
+#[test]
 fn exhausted_pools_preserve_slot_zero_and_all_existing_state() {
     let mut w = World2d::new();
     let a = w.create_body(BodyDesc2d::dynamic_at(Vec2::X)).unwrap();

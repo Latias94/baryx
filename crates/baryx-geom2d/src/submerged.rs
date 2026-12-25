@@ -89,12 +89,19 @@ impl Moment {
             ..self
         }
     }
-    fn triangle(a: DVec2, b: DVec2, c: DVec2) -> Self {
-        let area = abs_f64(b.sub(a).cross(c.sub(a))) * 0.5;
+    fn signed_triangle(a: DVec2, b: DVec2, c: DVec2) -> Self {
+        let area = b.sub(a).cross(c.sub(a)) * 0.5;
         Self {
             area,
             m: a.add(b).add(c).scale(area / 3.),
         }
+    }
+    fn unsigned(mut self) -> Self {
+        if self.area < 0. {
+            self.area = -self.area;
+            self.m = self.m.scale(-1.);
+        }
+        self
     }
 }
 #[derive(Default)]
@@ -142,9 +149,9 @@ fn polygon(points: &[DVec2], n: DVec2, h: f64) -> Areas {
     fn integrate(v: &[DVec2]) -> Moment {
         let mut sum = Moment::default();
         for i in 2..v.len() {
-            sum.add(Moment::triangle(v[0], v[i - 1], v[i]));
+            sum.add(Moment::signed_triangle(v[0], v[i - 1], v[i]));
         }
-        sum
+        sum.unsigned()
     }
     // Even nearly collinear edges accepted by the convexity tolerance can
     // cross the line more than twice. Each input edge emits at most two points.
@@ -245,7 +252,7 @@ fn minor(dir: DVec2, c: f64, axis: Option<DVec2>) -> Moment {
         0.5 * sqrt_f64(end.sub(rim).norm2()),
         0.5 * sqrt_f64(bisector.norm2()),
     );
-    part.add(Moment::triangle(cut, end, rim));
+    part.add(Moment::signed_triangle(cut, end, rim).unsigned());
     part
 }
 fn disk(center: DVec2, r: f64, axis: Option<DVec2>, n: DVec2, h: f64) -> Areas {
@@ -336,6 +343,37 @@ pub(crate) fn measure(
 mod tests {
     use super::*;
     use crate::{Capsule2d, Circle2d, Segment2d};
+    #[test]
+    fn shallow_notch_splits_the_wet_region() {
+        // Construct directly because a hull builder would remove the notch.
+        let mut p = crate::Box2d::try_new(Vec2::splat(0.5))
+            .unwrap()
+            .to_polygon();
+        p.count = 5;
+        p.vertices[..5].copy_from_slice(&[
+            Vec2::ZERO,
+            Vec2::new(0.5, 0.00004),
+            Vec2::X,
+            Vec2::splat(1.),
+            Vec2::Y,
+        ]);
+        for i in 0..5 {
+            let edge = p.vertices[(i + 1) % 5] - p.vertices[i];
+            p.normals[i] = Vec2::new(edge.y, -edge.x).normalize_or_zero();
+        }
+        p.validate().unwrap();
+        let a = submerged_area_2d(
+            &Shape2d::Polygon(p),
+            Transform2::IDENTITY,
+            Vec2::Y * 0.00002,
+            Vec2::Y,
+        )
+        .unwrap();
+        assert!(abs_f64(a.total_area - 0.99998) < 1e-6);
+        assert!(abs_f64(a.submerged_area - 0.000005) < 1e-6);
+        assert!(abs_f64(f64::from(a.center_of_buoyancy.x) - 0.5) < 1e-6);
+        assert!(abs_f64(f64::from(a.center_of_buoyancy.y) - 0.00004 / 3.) < 1e-9);
+    }
     #[test]
     fn chord_cuts_both_caps_and_the_strip() {
         let circle = Shape2d::Circle(Circle2d::try_new(1.).unwrap());

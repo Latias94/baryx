@@ -23,6 +23,47 @@ use baryx_foundation::{
 };
 
 #[test]
+fn tight_shape_limit_allows_empty_bindings_and_reused_slots() {
+    use baryx_2d::MutableCompoundShape2d;
+    let limits = BinaryLimits {
+        max_bodies: 1,
+        max_shapes: 1,
+        ..Default::default()
+    };
+    let mut w = World2d::new();
+    let body = w.create_body(BodyDesc2d::static_at(Vec2::ZERO)).unwrap();
+    let empty = MutableCompoundShape2d::new();
+    let a = w.attach_mutable_compound(body, &empty).unwrap();
+    let b = w.attach_mutable_compound(body, &empty).unwrap();
+    let decode = |w: &World2d| {
+        let mut bytes = Vec::new();
+        w.encode_binary_state(&mut bytes).unwrap();
+        let mut copy = World2d::new();
+        copy.decode_binary_state_with_limits(&bytes, limits)
+            .unwrap();
+        assert_eq!(baryx_2d::diff_world_state_2d(w, &copy), None);
+        copy
+    };
+    let mut w = decode(&w);
+    let shape = ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(1.).unwrap()));
+    let old = w.add_compound_child(a, shape.clone()).unwrap();
+    let retired = w.compound_child_shape_id(a, old).unwrap();
+    w.remove_compound_child(a, old).unwrap();
+    let live = w.add_compound_child(b, shape.clone()).unwrap();
+    let id = w.compound_child_shape_id(b, live).unwrap();
+    assert_eq!(retired.index, id.index);
+    assert_ne!(retired, id);
+    let mut copy = decode(&w);
+    assert!(copy.compound_child_shape_id(a, old).is_err());
+    assert_eq!(copy.compound_child_shape_id(b, live), Ok(id));
+    copy.remove_compound_child(b, live).unwrap();
+    let fresh = copy.add_compound_child(a, shape).unwrap();
+    assert_eq!(fresh.index, old.index);
+    assert_ne!(fresh, old);
+    decode(&copy);
+}
+
+#[test]
 fn empty_state_roundtrips_canonically() {
     let a = World2d::new();
     let mut bytes = Vec::new();

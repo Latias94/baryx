@@ -196,6 +196,10 @@ impl World2d {
     }
     /// Visit every joint, including sleeping islands.
     pub fn visit_joints(&self, mut f: impl FnMut(JointId, &JointDesc2d)) {
+        self.visit_breakable_joints(|id, d| f(id, &d.joint));
+    }
+    /// Visit every live joint with its optional reaction limits, in slot order.
+    pub fn visit_breakable_joints(&self, mut f: impl FnMut(JointId, &BreakableJointDesc2d)) {
         for (i, j) in self.joints.iter().enumerate() {
             if j.alive
                 && let Some(g) = self.joint_ids.generation_of(i as u32)

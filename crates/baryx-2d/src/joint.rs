@@ -3,7 +3,8 @@
 use baryx_core::solver_sets::Softness;
 use baryx_foundation::id::BodyId;
 use baryx_foundation::math::{
-    Rot2, SymMat2, Vec2, abs_f32, atan2, clamp_f32, flush_subnormal_f32, max_f32,
+    Rot2, SUBNORMAL_FLUSH_THRESHOLD, SymMat2, Vec2, abs_f32, atan2, clamp_f32, flush_subnormal_f32,
+    max_f32, sqrt_f64,
 };
 use core::f32::consts::TAU;
 
@@ -413,8 +414,8 @@ impl Default for JointRecord2d {
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct ReactionPeak {
     pub enabled: bool,
-    pub force: f32,
-    pub torque: f32,
+    pub force: f64,
+    pub torque: f64,
 }
 impl ReactionPeak {
     pub fn new(desc: &BreakableJointDesc2d) -> Self {
@@ -424,13 +425,17 @@ impl ReactionPeak {
         }
     }
     pub fn record(&mut self, p: Vec2, t: f32, h: f32) {
-        let force = flush_subnormal_f32(p.length() / h);
-        let torque = flush_subnormal_f32(abs_f32(t) / h);
-        if force.is_finite() && torque.is_finite() {
-            self.force = max_f32(self.force, force);
-            self.torque = max_f32(self.torque, torque);
-        } else {
-            self.force = f32::INFINITY;
+        // Widen before squaring and keep each finite peak independent of the other channel.
+        let (x, y, h) = (f64::from(p.x), f64::from(p.y), f64::from(h));
+        let force = sqrt_f64(x * x + y * y) / h;
+        let torque = f64::from(abs_f32(t)) / h;
+        // Preserve the simulation's software flush without narrowing a large peak.
+        let floor = f64::from(SUBNORMAL_FLUSH_THRESHOLD);
+        if force.is_finite() && force >= floor && force > self.force {
+            self.force = force;
+        }
+        if torque.is_finite() && torque >= floor && torque > self.torque {
+            self.torque = torque;
         }
     }
 }
@@ -1263,6 +1268,14 @@ impl PreparedJoint2d {
 mod tests {
     use super::*;
     const H: f32 = 1.0 / 60.0;
+    #[test]
+    fn nonfinite_samples_do_not_mask_independent_reactions() {
+        let mut peak = ReactionPeak::default();
+        peak.record(Vec2::new(3., 4.), f32::NAN, 0.5);
+        peak.record(Vec2::splat(f32::INFINITY), -6., 0.5);
+        peak.record(Vec2::splat(f32::NAN), f32::INFINITY, 0.5);
+        assert_eq!((peak.force, peak.torque), (10., 12.));
+    }
     fn limits() -> [JointKind2d; 3] {
         [
             JointKind2d::Distance {

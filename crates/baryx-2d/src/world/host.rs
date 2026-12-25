@@ -215,7 +215,7 @@ impl World2d {
         }
         let b = self.bodies[i];
         let p = b.transform.p + b.transform.q.rotate(center);
-        let r = p - b.world_center;
+        let r = b.transform.q.rotate(center - b.local_center);
         let v = b.lin_vel + Vec2::new(-r.y, r.x) * b.ang_vel;
         if !p.is_finite() || !v.is_finite() {
             return Err(PhysicsError::NonFinite);
@@ -522,7 +522,11 @@ pub struct JointDrive2d {
 }
 impl World2d {
     /// Borrow the live joint descriptor without waking either endpoint.
-    pub fn joint_desc(&self, id: JointId) -> Option<&BreakableJointDesc2d> {
+    pub fn joint_desc(&self, id: JointId) -> Option<&JointDesc2d> {
+        self.breakable_joint_desc(id).map(|d| &d.joint)
+    }
+    /// Borrow the live descriptor including its optional reaction limits.
+    pub fn breakable_joint_desc(&self, id: JointId) -> Option<&BreakableJointDesc2d> {
         if !self.joint_ids.is_valid(id.index, id.generation) {
             return None;
         }
@@ -530,6 +534,11 @@ impl World2d {
             .get(id.index as usize)
             .filter(|j| j.alive)
             .map(|j| &j.desc)
+    }
+    /// Return the force and torque limits, or None for a stale handle.
+    pub fn joint_break_limits(&self, id: JointId) -> Option<(Option<f32>, Option<f32>)> {
+        self.breakable_joint_desc(id)
+            .map(|d| (d.break_force, d.break_torque))
     }
     fn edit_joint(
         &mut self,
@@ -663,9 +672,16 @@ impl World2d {
         Ok(())
     }
     /// Replace targets, offsets, motor budgets and compliance on an existing joint.
-    /// Copy the current descriptor and preserve its kind, endpoints and collision policy.
-    pub fn set_joint_parameters(&mut self, id: JointId, d: impl Into<BreakableJointDesc2d>) -> Res {
-        self.edit_joint(id, d.into(), true, true)
+    /// Preserve reaction limits. The kind, endpoints and collision policy must match.
+    pub fn set_joint_parameters(&mut self, id: JointId, joint: JointDesc2d) -> Res {
+        let old = *self
+            .breakable_joint_desc(id)
+            .ok_or(PhysicsError::InvalidHandle)?;
+        self.set_breakable_joint_parameters(id, BreakableJointDesc2d { joint, ..old })
+    }
+    /// Replace joint parameters and both optional reaction limits together.
+    pub fn set_breakable_joint_parameters(&mut self, id: JointId, d: BreakableJointDesc2d) -> Res {
+        self.edit_joint(id, d, true, true)
     }
     /// Update frequency in Hz and dimensionless damping ratio.
     pub fn set_joint_softness(&mut self, id: JointId, hertz: f32, damping_ratio: f32) -> Res {
@@ -676,7 +692,9 @@ impl World2d {
     }
     /// Set a hinge or slider motor. Pass None to disable it.
     pub fn set_joint_drive(&mut self, id: JointId, drive: Option<JointDrive2d>) -> Res {
-        let mut d = *self.joint_desc(id).ok_or(PhysicsError::InvalidHandle)?;
+        let mut d = *self
+            .breakable_joint_desc(id)
+            .ok_or(PhysicsError::InvalidHandle)?;
         match &mut d.kind {
             JointKind2d::Revolute {
                 enable_motor,
@@ -702,7 +720,9 @@ impl World2d {
     }
     /// Update distance bounds or optional hinge/slider limits. Equal distance bounds set a rest length.
     pub fn set_joint_limits(&mut self, id: JointId, limits: Option<(f32, f32)>) -> Res {
-        let mut d = *self.joint_desc(id).ok_or(PhysicsError::InvalidHandle)?;
+        let mut d = *self
+            .breakable_joint_desc(id)
+            .ok_or(PhysicsError::InvalidHandle)?;
         match &mut d.kind {
             JointKind2d::Revolute {
                 enable_limit,

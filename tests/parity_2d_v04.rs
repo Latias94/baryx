@@ -21,6 +21,159 @@ fn block(w: &mut World2d, p: Vec2) -> BodyId {
 fn digest(w: &World2d) -> [u8; 32] {
     w.canonical_digest(DigestMode::ExactInternal).unwrap()
 }
+
+macro_rules! check_joint_edits {
+    ($w:ident, $a:ident, $b:ident) => {{
+        let pin = JointDesc2d::revolute($a, $b, Vec2::ZERO, Vec2::ZERO);
+        let j = $w
+            .create_joint(pin.with_break_force(12.).with_break_torque(7.))
+            .unwrap();
+        let plain: Option<&JointDesc2d> = $w.joint_desc(j);
+        assert_eq!(plain, Some(&pin));
+        let mut visited = None;
+        $w.visit_joints(|id, d| visited = Some((id, *d)));
+        let (id, mut edit) = visited.unwrap();
+        edit.hertz = 3.;
+        if let JointKind2d::Revolute {
+            enable_motor,
+            motor_speed,
+            max_motor_torque,
+            ..
+        } = &mut edit.kind
+        {
+            *enable_motor = true;
+            *motor_speed = 2.;
+            *max_motor_torque = 5.;
+        }
+        $w.set_joint_parameters(id, edit).unwrap();
+        let expected = edit.with_break_force(12.).with_break_torque(7.);
+        assert_eq!($w.breakable_joint_desc(j), Some(&expected));
+        assert_eq!($w.joint_break_limits(j), Some((Some(12.), Some(7.))));
+        let mut full = None;
+        $w.visit_breakable_joints(|id, d| full = Some((id, *d)));
+        assert_eq!(full, Some((j, expected)));
+        $w.set_breakable_joint_parameters(j, edit.with_break_torque(4.))
+            .unwrap();
+        assert_eq!($w.joint_break_limits(j), Some((None, Some(4.))));
+        $w.destroy_joint(j).unwrap();
+        assert_eq!($w.joint_break_limits(j), None);
+    }};
+}
+
+#[test]
+fn joint_visitor_edits_preserve_limits() {
+    let mut w = World2d::new();
+    let a = w.create_body(BodyDesc2d::static_at(Vec2::ZERO)).unwrap();
+    let b = block(&mut w, Vec2::ZERO);
+    check_joint_edits!(w, a, b);
+}
+
+#[cfg(feature = "f64-world")]
+#[test]
+fn joint_visitor_edits_preserve_limits_f64() {
+    let mut w = World2dF64::new();
+    let a = w
+        .create_body_f64(DVec2::ZERO, BodyDesc2d::static_at(Vec2::ZERO))
+        .unwrap();
+    let b = w
+        .create_body_f64(DVec2::ZERO, BodyDesc2d::dynamic_at(Vec2::ZERO))
+        .unwrap();
+    check_joint_edits!(w, a, b);
+}
+
+#[test]
+fn huge_finite_pin_impulse_breaks_without_overflow() {
+    for (mass, limit) in [(1e22, 1e22), (5e37, f32::MAX)] {
+        let mut w = World2d::new();
+        let a = w.create_body(BodyDesc2d::static_at(Vec2::ZERO)).unwrap();
+        let b = block(&mut w, Vec2::ZERO);
+        w.set_body_mass_properties(b, mass, Vec2::ZERO, 1.).unwrap();
+        let j = w
+            .create_joint(
+                JointDesc2d::revolute(a, b, Vec2::ZERO, Vec2::ZERO).with_break_force(limit),
+            )
+            .unwrap();
+        w.step_default(DT).unwrap();
+        assert!(w.events().quarantined.is_empty());
+        let [event] = w.broken_joints() else {
+            panic!("missing fracture at mass {mass}")
+        };
+        assert_eq!(event.joint_id, j);
+        assert!(w.joint_desc(j).is_none());
+        assert_eq!(event.torque, 0.);
+        assert!(event.force.is_finite());
+        if limit == f32::MAX {
+            assert_eq!(event.force, f32::MAX);
+        } else {
+            assert!((event.force / mass - 9.81).abs() < 0.01);
+        }
+    }
+}
+
+macro_rules! check_failed_batch {
+    ($w:ident, $floor:ident, $pin:ident, $visitor:ident, $moves:ident) => {{
+        for id in [$floor, $pin, $visitor] {
+            $w.attach_shape(id, ShapeDesc2d::new(square())).unwrap();
+        }
+        let mut sensor = ShapeDesc2d::new(square());
+        sensor.is_sensor = true;
+        $w.attach_shape($floor, sensor).unwrap();
+        let j = $w
+            .create_joint(
+                JointDesc2d::revolute($floor, $pin, Vec2::ZERO, Vec2::ZERO).with_break_force(1.),
+            )
+            .unwrap();
+        $w.step(DT, &InlineScheduler).unwrap();
+        let events = $w.events().clone();
+        let moves = $w.$moves().to_vec();
+        assert_eq!(events.broken_joints[0].joint_id, j);
+        assert!(!events.contacts.is_empty() && !events.sensors.is_empty() && !moves.is_empty());
+        let mut before = Vec::new();
+        $w.encode_binary_state(&mut before).unwrap();
+        let mut commands = CommandBuffer2d::new(2, 0, 0);
+        commands.push($visitor, BodyWrite2d::Velocity(Vec2::X, 3.));
+        commands.push(BodyId::NULL, BodyWrite2d::Wake);
+        assert_eq!(
+            $w.apply_batch_ordered(&mut [commands]),
+            Err(PhysicsError::InvalidHandle)
+        );
+        assert_eq!($w.broken_joints(), events.broken_joints);
+        assert_eq!($w.events().contacts, events.contacts);
+        assert_eq!($w.events().sensors, events.sensors);
+        assert_eq!($w.$moves(), moves);
+        let mut after = Vec::new();
+        $w.encode_binary_state(&mut after).unwrap();
+        assert_eq!(before, after);
+    }};
+}
+
+#[test]
+fn failed_batch_keeps_committed_outputs() {
+    let mut w = World2d::new();
+    let floor = w.create_body(BodyDesc2d::static_at(Vec2::ZERO)).unwrap();
+    let pin = w.create_body(BodyDesc2d::dynamic_at(Vec2::ZERO)).unwrap();
+    let visitor = w
+        .create_body(BodyDesc2d::dynamic_at(Vec2::Y * 0.95))
+        .unwrap();
+    check_failed_batch!(w, floor, pin, visitor, moved_bodies);
+}
+
+#[cfg(feature = "f64-world")]
+#[test]
+fn failed_batch_keeps_committed_outputs_f64() {
+    let mut w = World2dF64::new();
+    let floor = w
+        .create_body_f64(DVec2::ZERO, BodyDesc2d::static_at(Vec2::ZERO))
+        .unwrap();
+    let pin = w
+        .create_body_f64(DVec2::ZERO, BodyDesc2d::dynamic_at(Vec2::ZERO))
+        .unwrap();
+    let visitor = w
+        .create_body_f64(DVec2::new(0., 0.95), BodyDesc2d::dynamic_at(Vec2::ZERO))
+        .unwrap();
+    check_failed_batch!(w, floor, pin, visitor, moved_bodies_f64);
+}
+
 fn roundtrip(w: &World2d) -> World2d {
     let mut bytes = vec![];
     w.encode_binary_state(&mut bytes).unwrap();
@@ -123,6 +276,38 @@ fn torque_overflow_and_limit_diff() {
 #[cfg(feature = "std")]
 #[test]
 fn pin_fracture_is_lane_and_worker_invariant() {
+    use baryx_2d::foundation::simd::SimdLevel;
+    let modes = [
+        SimdMode::Scalar4,
+        SimdMode::Wide4,
+        SimdMode::Auto,
+        #[cfg(target_arch = "x86_64")]
+        SimdMode::Avx2,
+    ]
+    .map(|mode| {
+        let level = SimdLevel::resolve(mode);
+        let expected = match mode {
+            SimdMode::Scalar4 => SimdLevel::Scalar4,
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(miri)))]
+            SimdMode::Auto | SimdMode::Avx2 if std::is_x86_feature_detected!("avx2") => {
+                SimdLevel::Avx2
+            }
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(miri)))]
+            _ => SimdLevel::Sse2,
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+            _ => SimdLevel::Neon,
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+            _ => SimdLevel::Wasm128,
+            #[cfg(not(any(
+                all(target_arch = "x86_64", target_feature = "sse2", not(miri)),
+                all(target_arch = "aarch64", target_feature = "neon", not(miri)),
+                all(target_arch = "wasm32", target_feature = "simd128", not(miri))
+            )))]
+            _ => SimdLevel::Scalar4,
+        };
+        assert_eq!(level, expected, "{mode:?}");
+        (mode, level)
+    });
     let mut template = World2d::new();
     let ground = template
         .create_body(BodyDesc2d::static_at(Vec2::ZERO))
@@ -138,12 +323,8 @@ fn pin_fracture_is_lane_and_worker_invariant() {
     let mut expected = None;
     for workers in 1..=16 {
         let pool = ResidentThreadPool::new(workers);
-        for simd_mode in [
-            SimdMode::Scalar4,
-            SimdMode::Wide4,
-            #[cfg(target_arch = "x86_64")]
-            SimdMode::Avx2,
-        ] {
+        assert_eq!(pool.worker_count(), workers);
+        for (simd_mode, level) in modes {
             let mut w = template.clone();
             w.set_config(SolverConfig {
                 simd_mode,
@@ -163,10 +344,85 @@ fn pin_fracture_is_lane_and_worker_invariant() {
             w.step(DT, &pool).unwrap();
             assert!(w.broken_joints().is_empty());
             let sample = (fracture_digest, digest(&w), events);
-            assert_eq!(&sample, expected.get_or_insert_with(|| sample.clone()));
+            assert_eq!(
+                &sample,
+                expected.get_or_insert_with(|| sample.clone()),
+                "{workers} workers, {simd_mode:?} resolved to {level:?}"
+            );
         }
     }
 }
+#[test]
+fn compound_transform_preserves_one_way_passage_across_restore() {
+    let mut w = World2d::new();
+    let floor = w.create_body(BodyDesc2d::static_at(Vec2::ZERO)).unwrap();
+    let mut compound = MutableCompoundShape2d::new();
+    let child = compound
+        .add_child(square(), Transform2::IDENTITY, 1.)
+        .unwrap();
+    let h = w.attach_mutable_compound(floor, &compound).unwrap();
+    let s = w.compound_child_shape_id(h, child).unwrap();
+    w.set_one_way_surface(
+        s,
+        Some(OneWaySurface2d {
+            normal: Vec2::Y,
+            tolerance: 0.01,
+        }),
+    )
+    .unwrap();
+    let b = block(&mut w, Vec2::Y * 1.);
+    let mut snapshot = World2dSnapshot::default();
+    w.capture_snapshot(&mut snapshot);
+    let check = |w: &mut World2d, x: f32| {
+        assert_eq!(w.compound_child_shape_id(h, child), Ok(s));
+        assert_eq!(w.shape(s).unwrap().local_transform, at(Vec2::X * x));
+        w.set_body_transform(b, at(Vec2::new(x, -1.5))).unwrap();
+        w.set_body_velocity(b, Vec2::Y * 9., 0.).unwrap();
+        for _ in 0..24 {
+            w.step_default(DT).unwrap();
+        }
+        assert!(w.body_transform(b).unwrap().p.y > 1.);
+        for _ in 0..120 {
+            w.step_default(DT).unwrap();
+        }
+        assert!((w.body_transform(b).unwrap().p.y - 1.).abs() < 0.02);
+        w.request_drop_through(b, s).unwrap();
+    };
+    w.update_compound_child_transform(h, child, Transform2::IDENTITY)
+        .unwrap();
+    check(&mut w, 0.);
+    w.update_compound_child_transform(h, child, at(Vec2::X * 4.))
+        .unwrap();
+    check(&mut w, 4.);
+    w.restore_snapshot(&snapshot).unwrap();
+    check(&mut w, 0.);
+}
+
+#[cfg(feature = "f64-world")]
+#[test]
+fn compound_edit_velocity_is_independent_of_origin() {
+    let p = DVec2::new(1e8, 0.);
+    let mut w = World2dF64::new();
+    let b = w
+        .create_body_f64(p, BodyDesc2d::dynamic_at(Vec2::ZERO))
+        .unwrap();
+    let mut compound = MutableCompoundShape2d::new();
+    let child = compound
+        .add_child(square(), Transform2::IDENTITY, 1.)
+        .unwrap();
+    let h = w.attach_mutable_compound(b, &compound).unwrap();
+    w.set_body_velocity(b, Vec2::ZERO, 1.).unwrap();
+    let mut shifted = w.clone();
+    shifted.shift_origin(p).unwrap();
+    for world in [&mut w, &mut shifted] {
+        world
+            .update_compound_child_transform(h, child, at(Vec2::X))
+            .unwrap();
+    }
+    assert_eq!(w.body_velocity(b), shifted.body_velocity(b));
+    assert_eq!(w.body_velocity(b), Some((Vec2::Y, 1.)));
+}
+
 #[test]
 fn fixture_bindings_survive_detach_reuse_and_rollback() {
     let mut w = World2d::new();
