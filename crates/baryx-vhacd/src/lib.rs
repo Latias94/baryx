@@ -28,6 +28,7 @@ mod hull;
 mod input;
 mod merge;
 mod output;
+mod pca;
 mod split;
 mod voxelize;
 
@@ -43,6 +44,9 @@ pub enum FillMode {
     FloodFill,
     /// Keep only intersected cells. Axis-aligned sheets acquire one cell of thickness.
     SurfaceOnly,
+    /// Classify cell centers by 3-axis odd-even ray parity voting. Tolerates small
+    /// pinhole cracks and non-manifold seams without leaking into hollow shells.
+    RaycastParity,
 }
 
 /// Cooking limits and approximation policy. Both entry points call
@@ -61,13 +65,18 @@ pub struct VhacdParams {
     pub max_recursion_depth: u32,
     /// Minimum child span along a split axis in cells, 1..=128 (default 2).
     pub min_edge_length: u32,
-    /// Vertex limit per solid, 4..=128. Default 32 guarantees fast SAT.
-    /// Larger settings can exceed the geometry engine's edge or face limits.
+    /// Vertex limit per solid, 4..=128. Default 32.
+    /// Combined with [Self::enforce_fast_sat_tier], hulls are simplified conservatively
+    /// from the outside to stay within the requested budget.
     pub max_vertices_per_hull: usize,
+    /// Enforce [baryx_geom3d::HullDispatchTier::FastSimdSat] (`V, F, E <= 128`) on every
+    /// cooked hull by iteratively simplifying outer supporting planes when needed.
+    /// Defaults to `true`.
+    pub enforce_fast_sat_tier: bool,
     /// Interior classification policy. Defaults to [FillMode::FloodFill].
     pub fill_mode: FillMode,
-    /// Snap corners within one voxel diagonal of a source vertex when valid.
-    /// Disabled by default. Failed snaps fall back to the grid corners.
+    /// Project hull corners onto each part's clipped triangle surface within one cell
+    /// diagonal, guarded against cross-gap jumps and volume distortion. Disabled by default.
     pub shrink_wrap: bool,
     /// Finite, nonnegative collision margin (default zero). Excluded from mass and volume.
     pub convex_radius: f32,
@@ -83,6 +92,7 @@ impl Default for VhacdParams {
             max_recursion_depth: 10,
             min_edge_length: 2,
             max_vertices_per_hull: 32,
+            enforce_fast_sat_tier: true,
             fill_mode: FillMode::FloodFill,
             shrink_wrap: false,
             convex_radius: 0.0,
@@ -97,9 +107,9 @@ pub struct VhacdOutput {
     pub hulls: Vec<ConvexHull3d>,
     /// Number of occupied cells after filling.
     pub voxel_count: usize,
-    /// Grid dimensions in XYZ order, without padding.
+    /// Grid dimensions in local XYZ order, without padding.
     pub grid_dims: [u32; 3],
-    /// Side length of one cubic cell in input units.
+    /// Longest cell edge length in input units (exact cube side for isotropic grids).
     pub voxel_size: f32,
     /// Sum of cooked core volumes in cubic input units (overlaps count twice).
     pub total_volume: f64,
@@ -110,11 +120,14 @@ pub struct VhacdOutput {
 
 /// Decomposes an indexed triangle soup. Winding and triangle order are immaterial.
 ///
+/// Zero-area sliver triangles are skipped; [PhysicsError::DegenerateShape] is returned
+/// only when no valid triangles survive or no cookable volume can be formed.
+///
 /// # Errors
 /// Returns [PhysicsError::NonFinite] for non-finite data, [PhysicsError::InvalidParameter]
 /// for invalid settings or indices, [PhysicsError::CapacityExceeded] for exceeded
 /// budgets, and [PhysicsError::DegenerateShape] for empty, zero-area or uncookable geometry.
-/// At most 1,048,576 vertices, 1,048,576 triangles and 512 islands are supported.
+/// At most 1,048,576 vertices and 1,048,576 triangles are supported.
 pub fn decompose_mesh(
     vertices: &[Vec3],
     indices: &[[u32; 3]],
@@ -122,16 +135,55 @@ pub fn decompose_mesh(
 ) -> Result<VhacdOutput, PhysicsError> {
     let mesh = input::Mesh::new(vertices, indices, params)?;
     let grid = voxelize::rasterize(&mesh, params)?;
-    let islands = components::label(grid, mesh.dims)?;
+    let diagonal = params.fill_mode == FillMode::SurfaceOnly;
+    let (islands, cell_to_island) = components::label(grid, mesh.dims, diagonal);
+    if islands.is_empty() {
+        return Err(PhysicsError::DegenerateShape);
+    }
+
+    let island_tris = voxelize::assign_triangles(&mesh, &cell_to_island, islands.len());
+
+    // Pre-cluster massive island counts (> 64) via Morton spatial proximity before building envelopes.
+    let precluster_target = if params.max_convex_hulls <= 1 {
+        1
+    } else {
+        (2 * params.max_convex_hulls).min(64)
+    };
+    let was_preclustered = islands.len() > 64 && islands.len() > precluster_target;
+    let (islands, island_tris) = if was_preclustered {
+        components::precluster_morton(islands, island_tris, precluster_target)
+    } else {
+        (islands, island_tris)
+    };
+
     let mut parts: Vec<_> = islands
         .into_iter()
-        .map(|cells| concavity::Part::new(cells, 0))
+        .zip(island_tris)
+        .map(|(cells, tris)| {
+            let polys = tris
+                .into_iter()
+                .map(|t| alloc::vec![t[0], t[1], t[2]])
+                .collect();
+            concavity::Part::new(cells, 0, polys, Vec::new())
+        })
         .collect();
     let total = concavity::total_volume(&parts);
     if total == 0 {
         return Err(PhysicsError::DegenerateShape);
     }
-    split::refine(&mut parts, total, params);
+
+    if !was_preclustered && params.max_convex_hulls > 1 && params.max_recursion_depth > 0 {
+        let over_split_cap = (2 * params.max_convex_hulls).min(256);
+        let has_concave = parts
+            .iter()
+            .any(|p| p.error() as f64 / total as f64 > params.concavity);
+        // When initial islands exceed the over-split budget and concave islands need
+        // decomposition, pre-merge excess islands so splitting has headroom.
+        if has_concave && parts.len() > over_split_cap {
+            merge::reduce_to(&mut parts, params.max_convex_hulls);
+        }
+        split::refine(&mut parts, total, &mesh, params);
+    }
     merge::reduce(&mut parts, total, params);
     output::cook(parts, total, &mesh, params)
 }

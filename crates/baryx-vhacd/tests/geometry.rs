@@ -116,7 +116,8 @@ fn translated_box_and_margin() {
 
 #[test]
 fn sphere_is_one_convex_solid() {
-    let out = rounded(false).cook(Default::default());
+    let mesh = rounded(false);
+    let out = mesh.cook(Default::default());
     println!(
         "sphere: {} hulls, volume {}, error {}",
         out.hulls.len(),
@@ -124,8 +125,21 @@ fn sphere_is_one_convex_solid() {
         out.total_concavity
     );
     assert_eq!(out.hulls.len(), 1);
+    assert_eq!(out.hulls[0].tier(), HullDispatchTier::FastSimdSat);
     assert!(out.total_concavity <= 0.0025);
-    assert!((out.total_volume / (4.0 * core::f64::consts::PI / 3.0) - 1.0).abs() < 0.05);
+    // Conservative outer thinning encloses the full mesh (volume >= exact UV-sphere volume 4.12)
+    // while staying close to the Fejes Toth lower bound for 32-vertex outer polyhedra.
+    let analytic = 4.0 * core::f64::consts::PI / 3.0;
+    assert!(out.total_volume >= 4.12 && out.total_volume <= analytic * 1.16);
+    for &v in &mesh.vertices {
+        for plane in out.hulls[0].planes() {
+            assert!(
+                plane.separation(v) <= 1.0e-3,
+                "sphere vertex {v:?} escaped outer hull by {}",
+                plane.separation(v)
+            );
+        }
+    }
 }
 
 fn passage(arch: bool) -> Mesh {
@@ -388,12 +402,20 @@ fn shrink_wrap_recovers_source_box_and_ignores_unused_vertices() {
 
 #[test]
 fn larger_vertex_budget_routes_to_geometry_dispatch() {
-    let out = rounded(false).cook(VhacdParams {
+    let enforced = rounded(false).cook(VhacdParams {
         max_vertices_per_hull: 128,
         ..Default::default()
     });
-    assert_eq!(out.hulls.len(), 1);
-    assert_eq!(out.hulls[0].tier(), HullDispatchTier::LargeGjkEpa);
+    assert_eq!(enforced.hulls.len(), 1);
+    assert_eq!(enforced.hulls[0].tier(), HullDispatchTier::FastSimdSat);
+
+    let unenforced = rounded(false).cook(VhacdParams {
+        max_vertices_per_hull: 128,
+        enforce_fast_sat_tier: false,
+        ..Default::default()
+    });
+    assert_eq!(unenforced.hulls.len(), 1);
+    assert_eq!(unenforced.hulls[0].tier(), HullDispatchTier::LargeGjkEpa);
 }
 
 #[test]
