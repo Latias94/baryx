@@ -208,6 +208,10 @@ required-features = ["3d", "vehicle"]
 name = "binary_persistence_and_reconcile"
 required-features = ["3d"]
 
+[[example]]
+name = "debug_and_diagnostics"
+required-features = ["2d", "3d", "character"]
+
 [profile.dev.package."*"]
 opt-level = 2
 

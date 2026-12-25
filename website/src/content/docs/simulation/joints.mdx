@@ -30,6 +30,8 @@ A joint relates two local frames. Limits bound a coordinate while a drive target
 | `break_force` / `break_torque` | `None` | Peak reaction thresholds in N / N·m (3D) |
 | `extra_substeps` | 0 | Additional solver work |
 
+Both `World2d` and `World3d` also support **`set_joint_collide_connected(id, enabled)`** at runtime to toggle endpoint collision suppression without destroying and recreating the joint.
+
 ## Power a hinge
 
 1. Supply distinct handles. Choose local anchors that coincide in world space. The 3D hinge and slider axes are local X.

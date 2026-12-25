@@ -18,6 +18,9 @@ Reduce a failure to one pair or one island before changing global solver setting
 | Capsule catches a seam | Padding 0.02 m | Check mesh winding, shared vertices and chunk borders. |
 | Ray reports zero | Solid interior or boundary | Check `started_inside` and exclude the owner before casting. |
 | Missing query hit | Published tree | Call `sync_queries` after edits and inspect sensor filters. |
+| Dynamic body ignores gravity | `inv_mass > 0` required | Attach at least one positive-density solid shape (or call `set_body_mass_properties`); sensor-only/empty dynamic bodies have zero mass by design. |
+| Cross-host or rollback desync | 32-byte `ExactInternal` BLAKE3 | Load both `BARYXWLD` frames offline and call `diff_world_state_3d` / `diff_world_state_2d` to pinpoint the exact first 1-ULP field mismatch. |
+| Unexpected CPU spike | `WorldStats` + `StepProfile` | Check `world.stats()` (`awake_dynamic_body_count`, `awake_island_count`, `contact_pair_count`) and `world.step_profile()` with `set_profile_clock`. |
 
 ## Test a mass ratio
 

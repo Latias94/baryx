@@ -328,7 +328,7 @@ impl<P: WorldPos3> Default for World3dCore<P> {
             moves: Vec::new(),
             staging: Vec::new(),
             s: State {
-                gravity: Vec3::Y * (-9.81),
+                gravity: Vec3::new(0.0, -9.81, 0.0),
                 ..Default::default()
             },
             pools: Default::default(),

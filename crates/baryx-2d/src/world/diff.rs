@@ -142,7 +142,7 @@ pub enum WorldStateDiff2d {
 
 #[inline]
 fn f32_bits(v: f32) -> u64 {
-    u64::from(v.to_bits())
+    u64::from(baryx_foundation::math::canonicalize_zero_f32(v).to_bits())
 }
 
 #[inline]

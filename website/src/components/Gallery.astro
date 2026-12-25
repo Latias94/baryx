@@ -21,6 +21,7 @@ const examples = [
   ['binary_persistence_and_reconcile', 'Binary sync & netcode reconcile', 'Round-trip BARYXWLD v1 state for late-join peers, soft-reconcile drift, and replay cleanly via RollbackRing.', '', 'determinism/binary-persistence-and-netcode', '', ''],
   ['large_world_f64', 'Large world at 50 km', 'Stream terrain chunks and compare f64 positions far from zero.', 'f64-world', 'determinism/large-worlds', 'large-world-f64', ''],
   ['ecs_custom_scheduler', 'Host ECS & scheduler', 'Dispatch custom workers, submit ordered commands, and update moved entities.', '', 'recipes/ecs-integration', '', ''],
+  ['debug_and_diagnostics', 'Debug draw, stats & 1-ULP diff', 'Inspect DebugColorMode palettes, frustum culling, extension overlays, WorldStats, StepProfile2d, and 1-ULP diff_world_state_3d.', 'character', 'recipes/debug-draw', '', ''],
   ['verim_simd_parity', 'Verim SIMD parity', 'Verify cross-backend bit parity and compress orientations to 4 bytes.', '', 'determinism/verim-math', '', ''],
 ];
 const repo = 'https://github.com/Latias94/baryx/blob/main/';

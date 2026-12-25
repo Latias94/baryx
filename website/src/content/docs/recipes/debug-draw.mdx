@@ -1,28 +1,41 @@
 ---
-title: "Debug drawing"
-description: "Collect immediate-mode geometry from the world and project it into your renderer once per frame."
+title: "Debug drawing & stats"
+description: "Collect color-coded, frustum-culled debug geometry, zero-allocation extension overlays, and live world statistics."
 ---
 import Preview from '../../../components/Preview.astro';
 
-Collect immediate-mode geometry from the world and project it into your renderer once per frame.
+Collect color-coded, frustum-culled immediate-mode geometry from 2D/3D worlds and gameplay extensions, plus zero-allocation simulation counters and step profiles.
 
-<Preview name="ecs_custom_scheduler" flow="Debug flags|Collect vertices|Project to pixels" />
+<Preview name="ecs_custom_scheduler" flow="Color mode + layers|Cull to frustum|Project to pixels" />
 
-## Pick layers
+## Pick a color mode and layers
 
-| Layer | Recipe setting | Inspect |
-| --- | --- | --- |
-| `bodies`, `sensors` | On | Fixture outlines and centers |
-| `joints`, `contacts` | On | Anchor gaps and witness normals |
-| `aabbs`, `bvh` | Off | Enable to inspect bounds and tree nodes |
+`DebugDrawFlags` selects both a palette (`DebugColorMode`) and individual diagnostic layers. All colors are packed RGBA (`0xRRGGBBAA`).
 
-## Share a sink
+| `DebugColorMode` | Colors bodies by |
+| --- | --- |
+| `MotionType` *(default)* | Static, kinematic, dynamic, and disabled mobility classes |
+| `SleepState` | Awake vs sleeping dynamic bodies |
+| `Island` | Deterministic per-island palette to verify island splits and wakes |
+| `ShapeType` | Analytic primitives, hulls, meshes, heightfields, voxels, and half-spaces |
 
-1. Use both dimensions for this recipe. Convert 2D positions to the XY plane. Colors are packed RGBA with red in the most significant byte.
-2. Clear and reuse storage each frame. Keep marker diameters in screen space.
-3. After stepping, pass the sink to `debug_draw`. For large positions use `debug_draw_relative_to` in 3D before narrowing.
+| Layer flag | Inspect |
+| --- | --- |
+| `bodies`, `sensors` | Fixture wireframes (including reflected `ScaledShape`) and trigger volumes |
+| `center_of_mass`, `velocities` | Body COM triads/crosses and scaled linear-velocity arrows |
+| `joints`, `joint_limits` | Anchor links plus hinge arcs, slider tracks, and `SwingTwist` elliptical cones |
+| `contacts`, `contact_impulses` | Manifold witness points, normals, and impulse-scaled reaction vectors |
+| `graph_colors`, `articulations` | 32-color parallel solver graph assignment and Featherstone link bones/axes |
+| `aabbs`, `bvh` | Broadphase bounds and 4-wide BVH hierarchy nodes |
+
+## Share a sink, cull to bounds, and draw extensions
+
+1. Reuse one `DebugDraw2d` / `DebugDraw3d` sink buffer every frame so steady-state overlay collection allocates nothing.
+2. In large worlds, call `debug_draw_relative_to` (or `debug_draw_relative_to_in_bounds(render_origin, Some(visible_aabb), flags, &mut sink)`) on `World2dF64`, `World3d`, and `World3dF64` to subtract the camera origin before narrowing to `f32` and skip off-screen bodies.
+3. Draw gameplay extensions directly into the same sink using their zero-allocation `debug_draw` / `debug_draw_relative_to` methods (`CharacterVirtual2d`/`3d`, `VehicleController3d`, `MotorcycleController3d`, `TrackedVehicleController3d`, `SoftBodyController3d`, `RagdollPool3d`, and `ArticulatedRagdoll3d`).
 
 ```rust
+use baryx::core::DebugColorMode;
 use baryx::{d2::{DebugDraw2d, Vec2}, d3::*};
 
 #[derive(Default)]
@@ -39,12 +52,27 @@ impl DebugDraw2d for Overlay {
     fn line(&mut self, a: Vec2, b: Vec2, c: u32) { self.lines.push((xy(a), xy(b), c)); }
     fn point(&mut self, p: Vec2, s: f32, c: u32) { self.markers.push((xy(p), s, c)); }
 }
-fn draw(w: &World3d, overlay: &mut Overlay) {
+fn draw(w: &World3d, camera: Vec3, overlay: &mut Overlay) {
     overlay.lines.clear();
     overlay.markers.clear();
-    let layers = DebugDrawFlags { bvh: false, aabbs: false, ..DebugDrawFlags::ALL };
-    w.debug_draw(layers, overlay);
+    let layers = DebugDrawFlags {
+        color_mode: DebugColorMode::Island,
+        velocities: true,
+        joint_limits: true,
+        contact_impulses: true,
+        bvh: false,
+        aabbs: false,
+        ..DebugDrawFlags::ALL
+    };
+    let frustum = Aabb3::new(Vec3::splat(-30.), Vec3::splat(30.));
+    w.debug_draw_relative_to_in_bounds(camera, Some(frustum), layers, overlay);
+    let stats = w.stats();
+    let _summary = (stats.awake_dynamic_body_count, stats.awake_island_count, stats.contact_pair_count);
 }
 ```
 
-Use `visit_bodies`, `visit_shapes` and `visit_joints` for custom glyphs. `visit_contact_manifolds` reads cached patches. `visit_bvh_nodes` sees published trees, so sync after edits. Drawing the whole hierarchy can dominate frame cost. Toggle one layer at a time in the [playground](/baryx/showcase/playground/).
+## Live stats and step profiles
+
+Call `world.stats()` (`WorldStats2d` / `WorldStats3d`) for zero-allocation counts of awake/sleeping bodies, islands, shapes, sensors, joints, contacts, and BVH nodes. Read `world.step_profile()` (`StepProfile2d` / `StepProfile3d`) after stepping—optionally installing a monotonic nanosecond callback via `set_profile_clock`—to inspect per-phase timings without changing simulation determinism.
+
+Use `visit_bodies`, `visit_shapes`, `visit_joints`, `visit_contact_manifolds`, and `visit_bvh_nodes` for custom glyphs, run [debug_and_diagnostics.rs](https://github.com/Latias94/baryx/blob/main/examples/debug_and_diagnostics.rs), or toggle color modes and diagnostic layers live in the [playground](/baryx/showcase/playground/).

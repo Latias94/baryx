@@ -29,6 +29,8 @@ Both dimensions support multiple shapes per body: each `ShapeId` identifies one 
 | `rolling_resistance` | 0 | Resists rolling |
 | `is_sensor` | false | Switch to trigger detection |
 
+> **Runtime material edits & zero-mass bodies**: Both `World2d` and `World3d` support in-place **`set_shape_material`** to adjust friction, restitution, resistance, and conveyor tangent speed without retiring active contacts or triggering spurious `End`/`Begin` event flicker. Dynamic bodies with no solid fixtures (or only `density == 0` sensors without an explicit `set_body_mass_properties` override) have zero mass and do not accelerate under gravity.
+
 ## Assemble a two-part hull
 
 1. Create a dynamic body at the desired center. Use box half-extents.

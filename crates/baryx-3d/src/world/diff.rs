@@ -189,7 +189,12 @@ pub enum WorldStateDiff3d<P: WorldPos3 = Vec3> {
 
 #[inline]
 fn f32_bits(v: f32) -> u64 {
-    u64::from(v.to_bits())
+    u64::from(canonicalize_zero_f32(v).to_bits())
+}
+
+#[inline]
+fn f64_bits(v: f64) -> u64 {
+    (if v == 0.0 { 0.0 } else { v }).to_bits()
 }
 
 #[inline]
@@ -202,7 +207,7 @@ fn pos_axis_bits<P: WorldPos3>(p: P) -> [u64; 3] {
             f32_bits(d.z as f32),
         ]
     } else {
-        [d.x.to_bits(), d.y.to_bits(), d.z.to_bits()]
+        [f64_bits(d.x), f64_bits(d.y), f64_bits(d.z)]
     }
 }
 
