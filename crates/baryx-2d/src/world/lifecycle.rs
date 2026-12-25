@@ -154,6 +154,7 @@ impl World2d {
         id: ShapeId,
         desc: Option<ShapeDesc2d>,
     ) -> Result<(), PhysicsError> {
+        self.reject_if_stepping()?;
         if !self.shape_ids.is_valid(id.index, id.generation) {
             return Err(PhysicsError::InvalidHandle);
         }

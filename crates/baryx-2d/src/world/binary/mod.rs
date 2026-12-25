@@ -336,6 +336,8 @@ fn decode_into(
     }
     finish(&sections)?;
     world.extensions = receiver.extensions.clone();
+    world.friction_combiner = receiver.friction_combiner.clone();
+    world.restitution_combiner = receiver.restitution_combiner.clone();
     world
         .extensions
         .restore_binary(ext, &world.body_ids, limits)?;
@@ -410,7 +412,7 @@ fn capabilities(ext: &Extensions, custom: &custom::Custom2d) -> u32 {
     if !ext.is_empty() {
         caps |= capability::EXTENSIONS;
     }
-    if ext.has_blocks() || !custom.is_empty() {
+    if ext.has_blocks() || custom.has_state() {
         caps |= capability::CUSTOM_CONSTRAINTS;
     }
     caps
@@ -479,6 +481,7 @@ impl World2d {
         out: &mut Vec<u8>,
         registry: &CustomConstraintRegistry2d,
     ) -> Result<(), PhysicsError> {
+        self.reject_if_stepping()?;
         encode_all(
             self,
             out,
@@ -522,6 +525,7 @@ impl World2d {
         registry: &CustomConstraintRegistry2d,
         limits: BinaryLimits,
     ) -> Result<(), PhysicsError> {
+        self.reject_if_stepping()?;
         let limits = limits.validate()?;
         let staged = decode_into(self, bytes, limits, WorldKind::World2d, registry)?;
         if staged.world.canonical_digest(DigestMode::ExactInternal)? != staged.digest {
@@ -546,6 +550,7 @@ impl World2dF64 {
         out: &mut Vec<u8>,
         registry: &CustomConstraintRegistry2d,
     ) -> Result<(), PhysicsError> {
+        self.inner.reject_if_stepping()?;
         encode_all(
             &self.inner,
             out,
@@ -588,6 +593,7 @@ impl World2dF64 {
         registry: &CustomConstraintRegistry2d,
         limits: BinaryLimits,
     ) -> Result<(), PhysicsError> {
+        self.inner.reject_if_stepping()?;
         let limits = limits.validate()?;
         let decoded = decode_into(&self.inner, bytes, limits, WorldKind::World2dF64, registry)?;
         let staged = Self {

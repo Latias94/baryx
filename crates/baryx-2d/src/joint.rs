@@ -6,7 +6,7 @@ use baryx_foundation::error::PhysicsError;
 use baryx_foundation::id::BodyId;
 use baryx_foundation::math::{
     Rot2, SUBNORMAL_FLUSH_THRESHOLD, SymMat2, Vec2, abs_f32, atan2, clamp_f32, flush_subnormal_f32,
-    max_f32, sqrt_f64,
+    max_f32, max_f64, sqrt_f64,
 };
 use core::f32::consts::TAU;
 
@@ -718,6 +718,9 @@ pub(crate) struct ReactionPeak {
     pub enabled: bool,
     pub force: f64,
     pub torque: f64,
+    pub force_impulse: f64,
+    pub torque_impulse: f64,
+    pub h: f32,
 }
 impl ReactionPeak {
     pub fn new(desc: &BreakableJointDesc2d) -> Self {
@@ -728,17 +731,56 @@ impl ReactionPeak {
     }
     pub fn record(&mut self, p: Vec2, t: f32, h: f32) {
         // Widen before squaring and keep each finite peak independent of the other channel.
-        let (x, y, h) = (f64::from(p.x), f64::from(p.y), f64::from(h));
-        let force = sqrt_f64(x * x + y * y) / h;
-        let torque = f64::from(abs_f32(t)) / h;
+        let (x, y, h64) = (f64::from(p.x), f64::from(p.y), f64::from(h));
+        let force_imp = sqrt_f64(x * x + y * y);
+        let torque_imp = f64::from(abs_f32(t));
+        let force = force_imp / h64;
+        let torque = torque_imp / h64;
         // Preserve the simulation's software flush without narrowing a large peak.
         let floor = f64::from(SUBNORMAL_FLUSH_THRESHOLD);
+        self.h = h;
         if force.is_finite() && force >= floor && force > self.force {
             self.force = force;
+            self.force_impulse = force_imp;
         }
         if torque.is_finite() && torque >= floor && torque > self.torque {
             self.torque = torque;
+            self.torque_impulse = torque_imp;
         }
+    }
+    /// Compares peak linear reaction against `limit` without 1-ULP `f32(limit * h) / h`
+    /// false-positives when a force-capped joint saturates at exact `max_force == break_force`,
+    /// while preserving `f64` overflow protection for extreme reactions.
+    pub fn exceeds_force(self, limit: f32) -> bool {
+        let lim64 = f64::from(limit);
+        if self.force <= lim64 {
+            return false;
+        }
+        if self.h > 0.0 {
+            let lim_imp_f32 = limit * self.h;
+            if lim_imp_f32.is_finite() && lim_imp_f32 > 0.0 {
+                let threshold_imp = max_f64(lim64 * f64::from(self.h), f64::from(lim_imp_f32));
+                return self.force_impulse > threshold_imp;
+            }
+        }
+        true
+    }
+    /// Compares peak angular reaction against `limit` without 1-ULP `f32(limit * h) / h`
+    /// false-positives when a torque-capped drive saturates at exact `max_torque == break_torque`,
+    /// while preserving `f64` overflow protection for extreme reactions.
+    pub fn exceeds_torque(self, limit: f32) -> bool {
+        let lim64 = f64::from(limit);
+        if self.torque <= lim64 {
+            return false;
+        }
+        if self.h > 0.0 {
+            let lim_imp_f32 = limit * self.h;
+            if lim_imp_f32.is_finite() && lim_imp_f32 > 0.0 {
+                let threshold_imp = max_f64(lim64 * f64::from(self.h), f64::from(lim_imp_f32));
+                return self.torque_impulse > threshold_imp;
+            }
+        }
+        true
     }
 }
 
@@ -1056,6 +1098,18 @@ impl PreparedJoint2d {
         } else {
             warm_start_scale
         };
+        let spring_impulse = match record.spring {
+            Some(sp) if sp.hertz > 0.0 => {
+                let scaled = record.spring_impulse * warm_start_scale;
+                if let Some(max_e) = sp.max_effort {
+                    let cap = max_e * h;
+                    clamp_f32(scaled, -cap, cap)
+                } else {
+                    scaled
+                }
+            }
+            _ => 0.0,
+        };
         Self {
             joint_index,
             peak: ReactionPeak::new(&record.desc),
@@ -1080,7 +1134,7 @@ impl PreparedJoint2d {
             angular_impulse: record.angular_impulse * warm_start_scale,
             motor_impulse: record.motor_impulse * warm_start_scale,
             limit_impulse: record.limit_impulse * warm_start_scale,
-            spring_impulse: record.spring_impulse * warm_start_scale,
+            spring_impulse,
         }
     }
 
@@ -1119,8 +1173,12 @@ impl PreparedJoint2d {
                 {
                     self.limit_impulse = 0.0;
                 }
+                let has_spring = self.spring.is_some_and(|sp| sp.hertz > 0.0);
+                if !has_spring {
+                    self.spring_impulse = 0.0;
+                }
                 let p = self.linear_impulse;
-                let ang = if self.spring.is_some() {
+                let ang = if has_spring {
                     self.motor_impulse + self.limit_impulse + self.spring_impulse
                 } else {
                     self.motor_impulse + self.limit_impulse
@@ -1135,6 +1193,10 @@ impl PreparedJoint2d {
                 max_length,
                 ..
             } => {
+                let has_spring = self.spring.is_some_and(|sp| sp.hertz > 0.0);
+                if !has_spring {
+                    self.spring_impulse = 0.0;
+                }
                 let d = (dc + r_b) - r_a;
                 let cur_len = d.length();
                 let limit_inactive = min_length < max_length
@@ -1143,11 +1205,11 @@ impl PreparedJoint2d {
                         || !active_limit(self.linear_impulse.x, cur_len, min_length, max_length));
                 if limit_inactive {
                     self.linear_impulse = Vec2::ZERO;
-                    if self.spring.is_none() {
+                    if !has_spring {
                         return;
                     }
                 }
-                if cur_len <= 1.0e-6 && min_length == 0.0 && self.spring.is_none() {
+                if cur_len <= 1.0e-6 && min_length == 0.0 && !has_spring {
                     self.linear_impulse = Vec2::ZERO;
                     return;
                 }
@@ -1156,7 +1218,7 @@ impl PreparedJoint2d {
                 } else {
                     (sa.delta_rot * self.base_q_a).normalize().rotate(Vec2::X)
                 };
-                let total_axial = if self.spring.is_some() {
+                let total_axial = if has_spring {
                     self.linear_impulse.x + self.spring_impulse
                 } else {
                     self.linear_impulse.x
@@ -1202,7 +1264,11 @@ impl PreparedJoint2d {
                 {
                     self.limit_impulse = 0.0;
                 }
-                let axial_imp = if self.spring.is_some() {
+                let has_spring = self.spring.is_some_and(|sp| sp.hertz > 0.0);
+                if !has_spring {
+                    self.spring_impulse = 0.0;
+                }
+                let axial_imp = if has_spring {
                     self.motor_impulse + self.limit_impulse + self.spring_impulse
                 } else {
                     self.motor_impulse + self.limit_impulse
@@ -1227,6 +1293,7 @@ impl PreparedJoint2d {
                 enable_limit,
                 lower_translation,
                 upper_translation,
+                enable_motor,
                 spring_hertz,
                 ..
             } => {
@@ -1249,6 +1316,9 @@ impl PreparedJoint2d {
                     )
                 {
                     self.limit_impulse = 0.0;
+                }
+                if !enable_motor {
+                    self.motor_impulse = 0.0;
                 }
                 if spring_hertz <= 0.0 {
                     self.linear_impulse.y = 0.0;
@@ -1436,9 +1506,12 @@ impl PreparedJoint2d {
                 let va = sa.lin_vel + Vec2::new(-sa.ang_vel * r_a.y, sa.ang_vel * r_a.x);
                 let vb = sb.lin_vel + Vec2::new(-sb.ang_vel * r_b.y, sb.ang_vel * r_b.x);
                 let rel_v = vb - va;
+                let has_spring = self.spring.is_some_and(|sp| sp.hertz > 0.0);
                 let zero_slack = min_length == 0.0 && min_length < max_length;
                 let axis = if cur_len > 1.0e-6 {
                     d * (1.0 / cur_len)
+                } else if has_spring {
+                    (sa.delta_rot * self.base_q_a).normalize().rotate(Vec2::X)
                 } else if zero_slack {
                     // Coincident endpoints on a zero-lower-bound slack rope have no radial
                     // direction: stay inactive unless free substep motion exceeds `max_length`,
@@ -1491,11 +1564,7 @@ impl PreparedJoint2d {
                 }
                 let va_now = sa.lin_vel + Vec2::new(-sa.ang_vel * r_a.y, sa.ang_vel * r_a.x);
                 let vb_now = sb.lin_vel + Vec2::new(-sb.ang_vel * r_b.y, sb.ang_vel * r_b.x);
-                let cdot = axis.dot(if self.spring.is_some() {
-                    vb_now - va_now
-                } else {
-                    rel_v
-                });
+                let cdot = axis.dot(if has_spring { vb_now - va_now } else { rel_v });
 
                 let applied = if zero_slack {
                     solve_upper_limit(

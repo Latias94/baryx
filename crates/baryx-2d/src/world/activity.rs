@@ -418,7 +418,10 @@ impl World2d {
             let driven = j.prevents_sleep(ba, bb, tol);
             edge(j.body_a, j.body_b, driven);
         }
-        for id in self.custom.sleep_preventing_bodies() {
+        for id in self
+            .custom
+            .sleep_preventing_bodies(&self.body_ids, &self.bodies)
+        {
             let d = self.dense[id.index as usize];
             if d != u32::MAX {
                 let r = self.islands.island_root(d);
@@ -471,6 +474,7 @@ impl World2d {
         );
         self.custom.connect(
             &mut self.islands,
+            &self.body_ids,
             &self.body_slots,
             &self.bodies,
             &self.dense,

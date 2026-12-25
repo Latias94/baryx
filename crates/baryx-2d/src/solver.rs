@@ -4,8 +4,9 @@
 use alloc::vec::Vec;
 
 use baryx_core::disjoint::{
-    DisjointColorSlice, DisjointVerifier, GRAPH_COLOR_COUNT, OVERFLOW_COLOR_INDEX,
-    STATIC_DUMMY_ENCODED, decode_state_index, is_dynamic_state, run_verified_color_stage,
+    DYNAMIC_COLOR_COUNT, DisjointColorSlice, DisjointVerifier, GRAPH_COLOR_COUNT,
+    OVERFLOW_COLOR_INDEX, STATIC_DUMMY_ENCODED, decode_state_index, is_dynamic_state,
+    run_verified_color_stage,
 };
 use baryx_core::graph::ConstraintGraph;
 use baryx_core::scheduler::TaskScheduler;
@@ -76,6 +77,9 @@ pub(crate) struct SimdContactPoint2d {
     pub normal_impulse: [f32; WIDE],
     pub tangent_impulse: [f32; WIDE],
     pub total_normal_impulse: [f32; WIDE],
+    // Instantaneous per-substep normal impulse applied by elastic restitution propagation.
+    // Seeds Coulomb friction and rolling resistance in Relax without polluting warm-start cache.
+    pub propagate_normal_impulse: [f32; WIDE],
     // Relax and the next push see identical poses, including kinematic targets.
     separation: [f32; WIDE],
     pub rel_vel: [f32; WIDE],
@@ -98,6 +102,7 @@ impl Default for SimdContactPoint2d {
             normal_impulse: [0.0; WIDE],
             tangent_impulse: [0.0; WIDE],
             total_normal_impulse: [0.0; WIDE],
+            propagate_normal_impulse: [0.0; WIDE],
             separation: [0.0; WIDE],
             rel_vel: [0.0; WIDE],
         }
@@ -244,6 +249,7 @@ pub(crate) struct OverflowContact2d {
     pub normal_impulse: [f32; 2],
     pub tangent_impulse: [f32; 2],
     pub total_normal_impulse: [f32; 2],
+    pub propagate_normal_impulse: [f32; 2],
     pub rel_vel: [f32; 2],
 }
 
@@ -1057,7 +1063,9 @@ impl SimdDispatch for SolveContacts2dKernel<'_> {
                     w_b = s.add(w_b, s.mul(i_b, ang_b));
 
                     if batch.needs_rolling {
-                        let total_n_imp = s.add(next0, next1);
+                        let prop0 = s.load_f32s(&batch.points[0].propagate_normal_impulse[off..]);
+                        let prop1 = s.load_f32s(&batch.points[1].propagate_normal_impulse[off..]);
+                        let total_n_imp = s.add(s.max(next0, prop0), s.max(next1, prop1));
                         let roll_res = s.load_f32s(&batch.rolling_resistance[off..]);
                         let roll_mass = s.load_f32s(&batch.rolling_mass[off..]);
                         let old_roll = s.load_f32s(&batch.rolling_impulse[off..]);
@@ -1086,8 +1094,10 @@ impl SimdDispatch for SolveContacts2dKernel<'_> {
 
                         let t_mass = s.load_f32s(&pt.tangent_mass[off..]);
                         let n_imp = s.load_f32s(&pt.normal_impulse[off..]);
+                        let prop_n = s.load_f32s(&pt.propagate_normal_impulse[off..]);
+                        let eff_n = s.max(n_imp, prop_n);
                         let old_t = s.load_f32s(&pt.tangent_impulse[off..]);
-                        let max_f = s.mul(friction, n_imp);
+                        let max_f = s.mul(friction, eff_n);
                         let cand_t = s.sub(old_t, s.mul(t_mass, vt));
                         let next_t = s.min(s.max(cand_t, s.neg(max_f)), max_f);
                         let d_t = s.sub(next_t, old_t);
@@ -1364,6 +1374,19 @@ impl SimdDispatch for RestitutionPropagate2dKernel<'_> {
                     );
                     batch.points[0].total_normal_impulse[i] += x;
                     batch.points[1].total_normal_impulse[i] += y;
+                    batch.points[0].propagate_normal_impulse[i] += x;
+                    batch.points[1].propagate_normal_impulse[i] += y;
+                    if x > 0.0 {
+                        batch.points[0].normal_impulse[i] = 0.0;
+                        batch.points[0].tangent_impulse[i] = 0.0;
+                    }
+                    if y > 0.0 {
+                        batch.points[1].normal_impulse[i] = 0.0;
+                        batch.points[1].tangent_impulse[i] = 0.0;
+                    }
+                    if x > 0.0 || y > 0.0 {
+                        batch.rolling_impulse[i] = 0.0;
+                    }
                     batch.points[0].rel_vel[i] = min_f32(batch.points[0].rel_vel[i], vn[0]);
                     batch.points[1].rel_vel[i] = min_f32(batch.points[1].rel_vel[i], vn[1]);
                     let p = n * (x + y);
@@ -1432,8 +1455,31 @@ impl SimdDispatch for RestitutionPropagate2dKernel<'_> {
                             }
                             let raw = s.mul(s.neg(n_mass), s.mul(s.add(one, restitution), vn));
                             let imp = s.select(active, s.max_zero(raw), zero);
+                            let fired = s.mask_and(active, s.cmp_gt(imp, zero));
                             let prev_tot = s.load_f32s(&pt.total_normal_impulse[off..]);
                             s.store_f32s(s.add(prev_tot, imp), &mut pt.total_normal_impulse[off..]);
+                            let prev_prop = s.load_f32s(&pt.propagate_normal_impulse[off..]);
+                            s.store_f32s(
+                                s.add(prev_prop, imp),
+                                &mut pt.propagate_normal_impulse[off..],
+                            );
+                            let old_n = s.load_f32s(&pt.normal_impulse[off..]);
+                            s.store_f32s(
+                                s.select(fired, zero, old_n),
+                                &mut pt.normal_impulse[off..],
+                            );
+                            let old_t = s.load_f32s(&pt.tangent_impulse[off..]);
+                            s.store_f32s(
+                                s.select(fired, zero, old_t),
+                                &mut pt.tangent_impulse[off..],
+                            );
+                            if batch.needs_rolling {
+                                let old_roll = s.load_f32s(&batch.rolling_impulse[off..]);
+                                s.store_f32s(
+                                    s.select(fired, zero, old_roll),
+                                    &mut batch.rolling_impulse[off..],
+                                );
+                            }
                             let prev_rv = s.load_f32s(&pt.rel_vel[off..]);
                             s.store_f32s(
                                 s.select(active, s.min(prev_rv, vn), prev_rv),
@@ -1669,6 +1715,7 @@ pub(crate) fn prepare_2d_step(
                     pt.normal_impulse[lane] = warm_scale * mp.normal_impulse;
                     pt.tangent_impulse[lane] = warm_scale * mp.tangent_impulse;
                     pt.total_normal_impulse[lane] = 0.0;
+                    pt.propagate_normal_impulse[lane] = 0.0;
 
                     let vra = sa.lin_vel + Vec2::new(-sa.ang_vel * r_a.y, sa.ang_vel * r_a.x);
                     let vrb = sb.lin_vel + Vec2::new(-sb.ang_vel * r_b.y, sb.ang_vel * r_b.x);
@@ -1707,6 +1754,7 @@ pub(crate) fn prepare_2d_step(
                     pt.normal_impulse[lane] = 0.;
                     pt.tangent_impulse[lane] = 0.;
                     pt.total_normal_impulse[lane] = 0.;
+                    pt.propagate_normal_impulse[lane] = 0.;
                     pt.separation[lane] = 0.;
                     pt.rel_vel[lane] = 0.;
                 }
@@ -1766,6 +1814,7 @@ pub(crate) fn prepare_2d_step(
             normal_impulse: [0.0; 2],
             tangent_impulse: [0.0; 2],
             total_normal_impulse: [0.0; 2],
+            propagate_normal_impulse: [0.0; 2],
             rel_vel: [0.0; 2],
         };
         let rad_a = shape_skin_radius(&shapes[contact.shape_a.index as usize].shape);
@@ -1937,6 +1986,19 @@ pub(crate) fn solve_2d_substep_range(
             }
         }
 
+        if config.enable_restitution_propagation {
+            for color_batches in &mut scratch.batches_by_color {
+                for batch in color_batches {
+                    for pt in &mut batch.points {
+                        pt.propagate_normal_impulse = [0.0; WIDE];
+                    }
+                }
+            }
+            for oc in &mut scratch.overflow_contacts {
+                oc.propagate_normal_impulse = [0.0; 2];
+            }
+        }
+
         // 2a. Integrate velocities (gravity + forces + Padé damping + 1e-20 subnormal flush).
         let count = scratch.awake_states.len();
         let grain = if count < 2048 { count.max(1) } else { 256 };
@@ -1951,60 +2013,10 @@ pub(crate) fn solve_2d_substep_range(
                 }
             },
         )?;
-        if !config.enable_warm_starting {
-            extensions.clear_impulses();
-        }
-        extensions.run(Stage::Substep, step_index, substep, h, scratch, bodies)?;
-        custom.run(
-            &mut scratch.awake_states,
-            &scratch.readonly_states,
-            step_index,
-            substep,
-            CustomStage::Warm,
-            config.enable_warm_starting,
-        )?;
 
-        // 2b. Warm start all contact components before the bias pass.
-        if config.enable_warm_starting {
-            for c in 0..(GRAPH_COLOR_COUNT - 1) {
-                let total_c = graph.color(c).contacts.len();
-                if total_c > 0 {
-                    run_verified_color_stage(
-                        &mut scratch.awake_states,
-                        &scratch.readonly_states,
-                        proofs[c].as_ref().ok_or(PhysicsError::InvalidHandle)?,
-                        &mut scratch.batches_by_color[c],
-                        total_c,
-                        &ColorScheduler(scheduler, total_c),
-                        min_par_constraints,
-                        |slice| {
-                            dispatch_simd(simd_level, WarmStart2dKernel { slice });
-                        },
-                    )?;
-                }
-            }
-            for oc in &mut scratch.overflow_contacts {
-                warm_start_overflow_2d(oc, &mut scratch.awake_states, &scratch.readonly_states);
-            }
-            for (c, proof) in joint_proofs.iter().enumerate() {
-                if let Some(proof) = proof {
-                    stage.run(scratch, c, proof, Pass::Warm)?;
-                }
-            }
-            stage.overflow(scratch, Pass::Warm);
-            extensions.run(Stage::Warm, step_index, substep, h, scratch, bodies)?;
-        }
-        if config.enable_determinism_log && substep == 0 {
-            let mut h_warm = CanonicalHasher::new("baryx.stage2d.v1");
-            h_warm.push_u64(step_index);
-            for st in &scratch.awake_states {
-                let _ = h_warm.push_vec2(st.lin_vel);
-                let _ = h_warm.push_f32(st.ang_vel);
-            }
-            prep.post_warm_digest = h_warm.finalize();
-        }
-
-        // 2b-bis. Optional multi-pass elastic restitution wave propagation (Newton's cradle).
+        // 2a-bis. Optional multi-pass elastic restitution wave propagation (Newton's cradle).
+        // Executed BEFORE warm-start on true integrated incoming velocity so cached support loads
+        // can never manufacture kinetic energy from rest.
         if config.enable_restitution_propagation {
             let passes = config.restitution_iterations.max(1);
             for _ in 0..passes {
@@ -2046,56 +2058,291 @@ pub(crate) fn solve_2d_substep_range(
             }
         }
 
-        // 2c. SolveJoints(use_bias = true) BEFORE PushContacts (bias pass, no friction).
-        for _ in 0..=config.extra_solver_iterations {
-            for (c, proof) in joint_proofs.iter().enumerate() {
-                if let Some(proof) = proof {
-                    stage.run(scratch, c, proof, Pass::Push)?;
+        if !config.enable_warm_starting {
+            extensions.clear_impulses();
+        }
+        extensions.run(Stage::Substep, step_index, substep, h, scratch, bodies)?;
+
+        let has_custom = !custom.is_empty();
+
+        // 2b. Warm start all contact components, joints, extensions, and custom constraints.
+        if !has_custom {
+            if config.enable_warm_starting {
+                for c in 0..(GRAPH_COLOR_COUNT - 1) {
+                    let total_c = graph.color(c).contacts.len();
+                    if total_c > 0 {
+                        run_verified_color_stage(
+                            &mut scratch.awake_states,
+                            &scratch.readonly_states,
+                            proofs[c].as_ref().ok_or(PhysicsError::InvalidHandle)?,
+                            &mut scratch.batches_by_color[c],
+                            total_c,
+                            &ColorScheduler(scheduler, total_c),
+                            min_par_constraints,
+                            |slice| {
+                                dispatch_simd(simd_level, WarmStart2dKernel { slice });
+                            },
+                        )?;
+                    }
                 }
-            }
-            stage.overflow(scratch, Pass::Push);
-            for c in 0..(GRAPH_COLOR_COUNT - 1) {
-                let total_c = graph.color(c).contacts.len();
-                if total_c > 0 {
-                    run_verified_color_stage(
-                        &mut scratch.awake_states,
-                        &scratch.readonly_states,
-                        proofs[c].as_ref().ok_or(PhysicsError::InvalidHandle)?,
-                        &mut scratch.batches_by_color[c],
-                        total_c,
-                        &ColorScheduler(scheduler, total_c),
-                        min_par_constraints,
-                        |slice| {
-                            dispatch_simd(
-                                simd_level,
-                                PushContacts2dKernel {
-                                    slice,
-                                    inv_h,
-                                    max_push_speed: config.max_contact_push_speed,
-                                },
-                            );
-                        },
-                    )?;
+                for oc in &mut scratch.overflow_contacts {
+                    warm_start_overflow_2d(oc, &mut scratch.awake_states, &scratch.readonly_states);
                 }
+                for (c, proof) in joint_proofs.iter().enumerate() {
+                    if let Some(proof) = proof {
+                        stage.run(scratch, c, proof, Pass::Warm)?;
+                    }
+                }
+                stage.overflow(scratch, Pass::Warm);
+                extensions.run(Stage::Warm, step_index, substep, h, scratch, bodies)?;
             }
-            for oc in &mut scratch.overflow_contacts {
-                push_overflow_2d(
-                    oc,
-                    &mut scratch.awake_states,
-                    &scratch.readonly_states,
-                    inv_h,
-                    config.max_contact_push_speed,
-                );
+        } else {
+            if config.enable_warm_starting {
+                for c in 0..DYNAMIC_COLOR_COUNT {
+                    let total_c = graph.color(c).contacts.len();
+                    if total_c > 0 {
+                        run_verified_color_stage(
+                            &mut scratch.awake_states,
+                            &scratch.readonly_states,
+                            proofs[c].as_ref().ok_or(PhysicsError::InvalidHandle)?,
+                            &mut scratch.batches_by_color[c],
+                            total_c,
+                            &ColorScheduler(scheduler, total_c),
+                            min_par_constraints,
+                            |slice| {
+                                dispatch_simd(simd_level, WarmStart2dKernel { slice });
+                            },
+                        )?;
+                    }
+                }
+                for oc in &mut scratch.overflow_contacts {
+                    if is_dynamic_state(oc.encoded_a) && is_dynamic_state(oc.encoded_b) {
+                        warm_start_overflow_2d(
+                            oc,
+                            &mut scratch.awake_states,
+                            &scratch.readonly_states,
+                        );
+                    }
+                }
+                for (c, proof) in joint_proofs.iter().enumerate().take(DYNAMIC_COLOR_COUNT) {
+                    if let Some(proof) = proof {
+                        stage.run(scratch, c, proof, Pass::Warm)?;
+                    }
+                }
+                stage.overflow_filtered(scratch, Pass::Warm, false);
             }
-            extensions.run(Stage::Push, step_index, substep, h, scratch, bodies)?;
             custom.run(
                 &mut scratch.awake_states,
                 &scratch.readonly_states,
                 step_index,
                 substep,
-                CustomStage::Push,
+                CustomStage::Warm,
                 config.enable_warm_starting,
+                false,
             )?;
+            if config.enable_warm_starting {
+                for c in DYNAMIC_COLOR_COUNT..(GRAPH_COLOR_COUNT - 1) {
+                    let total_c = graph.color(c).contacts.len();
+                    if total_c > 0 {
+                        run_verified_color_stage(
+                            &mut scratch.awake_states,
+                            &scratch.readonly_states,
+                            proofs[c].as_ref().ok_or(PhysicsError::InvalidHandle)?,
+                            &mut scratch.batches_by_color[c],
+                            total_c,
+                            &ColorScheduler(scheduler, total_c),
+                            min_par_constraints,
+                            |slice| {
+                                dispatch_simd(simd_level, WarmStart2dKernel { slice });
+                            },
+                        )?;
+                    }
+                }
+                for oc in &mut scratch.overflow_contacts {
+                    if !is_dynamic_state(oc.encoded_a) || !is_dynamic_state(oc.encoded_b) {
+                        warm_start_overflow_2d(
+                            oc,
+                            &mut scratch.awake_states,
+                            &scratch.readonly_states,
+                        );
+                    }
+                }
+                for (c, proof) in joint_proofs.iter().enumerate().skip(DYNAMIC_COLOR_COUNT) {
+                    if let Some(proof) = proof {
+                        stage.run(scratch, c, proof, Pass::Warm)?;
+                    }
+                }
+                stage.overflow_filtered(scratch, Pass::Warm, true);
+                extensions.run(Stage::Warm, step_index, substep, h, scratch, bodies)?;
+            }
+            custom.run(
+                &mut scratch.awake_states,
+                &scratch.readonly_states,
+                step_index,
+                substep,
+                CustomStage::Warm,
+                config.enable_warm_starting,
+                true,
+            )?;
+        }
+        if config.enable_determinism_log && substep == 0 {
+            let mut h_warm = CanonicalHasher::new("baryx.stage2d.v1");
+            h_warm.push_u64(step_index);
+            for st in &scratch.awake_states {
+                let _ = h_warm.push_vec2(st.lin_vel);
+                let _ = h_warm.push_f32(st.ang_vel);
+            }
+            prep.post_warm_digest = h_warm.finalize();
+        }
+
+        // 2c. SolveJoints(use_bias = true) BEFORE PushContacts (bias pass, no friction).
+        // When custom constraints are active, enforce strict ground-last order:
+        // dynamic built-in -> dynamic custom -> ground built-in -> extensions -> ground custom.
+        for _ in 0..=config.extra_solver_iterations {
+            if !has_custom {
+                for (c, proof) in joint_proofs.iter().enumerate() {
+                    if let Some(proof) = proof {
+                        stage.run(scratch, c, proof, Pass::Push)?;
+                    }
+                }
+                stage.overflow(scratch, Pass::Push);
+                for c in 0..(GRAPH_COLOR_COUNT - 1) {
+                    let total_c = graph.color(c).contacts.len();
+                    if total_c > 0 {
+                        run_verified_color_stage(
+                            &mut scratch.awake_states,
+                            &scratch.readonly_states,
+                            proofs[c].as_ref().ok_or(PhysicsError::InvalidHandle)?,
+                            &mut scratch.batches_by_color[c],
+                            total_c,
+                            &ColorScheduler(scheduler, total_c),
+                            min_par_constraints,
+                            |slice| {
+                                dispatch_simd(
+                                    simd_level,
+                                    PushContacts2dKernel {
+                                        slice,
+                                        inv_h,
+                                        max_push_speed: config.max_contact_push_speed,
+                                    },
+                                );
+                            },
+                        )?;
+                    }
+                }
+                for oc in &mut scratch.overflow_contacts {
+                    push_overflow_2d(
+                        oc,
+                        &mut scratch.awake_states,
+                        &scratch.readonly_states,
+                        inv_h,
+                        config.max_contact_push_speed,
+                    );
+                }
+                extensions.run(Stage::Push, step_index, substep, h, scratch, bodies)?;
+            } else {
+                for (c, proof) in joint_proofs.iter().enumerate().take(DYNAMIC_COLOR_COUNT) {
+                    if let Some(proof) = proof {
+                        stage.run(scratch, c, proof, Pass::Push)?;
+                    }
+                }
+                stage.overflow_filtered(scratch, Pass::Push, false);
+                for c in 0..DYNAMIC_COLOR_COUNT {
+                    let total_c = graph.color(c).contacts.len();
+                    if total_c > 0 {
+                        run_verified_color_stage(
+                            &mut scratch.awake_states,
+                            &scratch.readonly_states,
+                            proofs[c].as_ref().ok_or(PhysicsError::InvalidHandle)?,
+                            &mut scratch.batches_by_color[c],
+                            total_c,
+                            &ColorScheduler(scheduler, total_c),
+                            min_par_constraints,
+                            |slice| {
+                                dispatch_simd(
+                                    simd_level,
+                                    PushContacts2dKernel {
+                                        slice,
+                                        inv_h,
+                                        max_push_speed: config.max_contact_push_speed,
+                                    },
+                                );
+                            },
+                        )?;
+                    }
+                }
+                for oc in &mut scratch.overflow_contacts {
+                    if is_dynamic_state(oc.encoded_a) && is_dynamic_state(oc.encoded_b) {
+                        push_overflow_2d(
+                            oc,
+                            &mut scratch.awake_states,
+                            &scratch.readonly_states,
+                            inv_h,
+                            config.max_contact_push_speed,
+                        );
+                    }
+                }
+                custom.run(
+                    &mut scratch.awake_states,
+                    &scratch.readonly_states,
+                    step_index,
+                    substep,
+                    CustomStage::Push,
+                    config.enable_warm_starting,
+                    false,
+                )?;
+                for (c, proof) in joint_proofs.iter().enumerate().skip(DYNAMIC_COLOR_COUNT) {
+                    if let Some(proof) = proof {
+                        stage.run(scratch, c, proof, Pass::Push)?;
+                    }
+                }
+                stage.overflow_filtered(scratch, Pass::Push, true);
+                for c in DYNAMIC_COLOR_COUNT..(GRAPH_COLOR_COUNT - 1) {
+                    let total_c = graph.color(c).contacts.len();
+                    if total_c > 0 {
+                        run_verified_color_stage(
+                            &mut scratch.awake_states,
+                            &scratch.readonly_states,
+                            proofs[c].as_ref().ok_or(PhysicsError::InvalidHandle)?,
+                            &mut scratch.batches_by_color[c],
+                            total_c,
+                            &ColorScheduler(scheduler, total_c),
+                            min_par_constraints,
+                            |slice| {
+                                dispatch_simd(
+                                    simd_level,
+                                    PushContacts2dKernel {
+                                        slice,
+                                        inv_h,
+                                        max_push_speed: config.max_contact_push_speed,
+                                    },
+                                );
+                            },
+                        )?;
+                    }
+                }
+                for oc in &mut scratch.overflow_contacts {
+                    if !is_dynamic_state(oc.encoded_a) || !is_dynamic_state(oc.encoded_b) {
+                        push_overflow_2d(
+                            oc,
+                            &mut scratch.awake_states,
+                            &scratch.readonly_states,
+                            inv_h,
+                            config.max_contact_push_speed,
+                        );
+                    }
+                }
+                extensions.run(Stage::Push, step_index, substep, h, scratch, bodies)?;
+                custom.run(
+                    &mut scratch.awake_states,
+                    &scratch.readonly_states,
+                    step_index,
+                    substep,
+                    CustomStage::Push,
+                    config.enable_warm_starting,
+                    true,
+                )?;
+            }
         }
 
         // 2d. Integrate positions.
@@ -2147,46 +2394,173 @@ pub(crate) fn solve_2d_substep_range(
 
         // 2e. SolveJoints(use_bias = false) BEFORE SolveContacts (unbiased relax + friction).
         for _ in 0..=config.extra_solver_iterations {
-            for (c, proof) in joint_proofs.iter().enumerate() {
-                if let Some(proof) = proof {
-                    stage.run(scratch, c, proof, Pass::Relax)?;
+            if !has_custom {
+                for (c, proof) in joint_proofs.iter().enumerate() {
+                    if let Some(proof) = proof {
+                        stage.run(scratch, c, proof, Pass::Relax)?;
+                    }
                 }
-            }
-            stage.overflow(scratch, Pass::Relax);
-            for c in 0..(GRAPH_COLOR_COUNT - 1) {
-                let total_c = graph.color(c).contacts.len();
-                if total_c > 0 {
-                    run_verified_color_stage(
+                stage.overflow(scratch, Pass::Relax);
+                for c in 0..(GRAPH_COLOR_COUNT - 1) {
+                    let total_c = graph.color(c).contacts.len();
+                    if total_c > 0 {
+                        run_verified_color_stage(
+                            &mut scratch.awake_states,
+                            &scratch.readonly_states,
+                            proofs[c].as_ref().ok_or(PhysicsError::InvalidHandle)?,
+                            &mut scratch.batches_by_color[c],
+                            total_c,
+                            &ColorScheduler(scheduler, total_c),
+                            min_par_constraints,
+                            |slice| {
+                                dispatch_simd(simd_level, SolveContacts2dKernel { slice, inv_h });
+                            },
+                        )?;
+                    }
+                }
+                for oc in &mut scratch.overflow_contacts {
+                    solve_overflow_2d(
+                        oc,
                         &mut scratch.awake_states,
                         &scratch.readonly_states,
-                        proofs[c].as_ref().ok_or(PhysicsError::InvalidHandle)?,
-                        &mut scratch.batches_by_color[c],
-                        total_c,
-                        &ColorScheduler(scheduler, total_c),
-                        min_par_constraints,
-                        |slice| {
-                            dispatch_simd(simd_level, SolveContacts2dKernel { slice, inv_h });
-                        },
-                    )?;
+                        inv_h,
+                    );
+                }
+                extensions.run(Stage::Relax, step_index, substep, h, scratch, bodies)?;
+            } else {
+                for (c, proof) in joint_proofs.iter().enumerate().take(DYNAMIC_COLOR_COUNT) {
+                    if let Some(proof) = proof {
+                        stage.run(scratch, c, proof, Pass::Relax)?;
+                    }
+                }
+                stage.overflow_filtered(scratch, Pass::Relax, false);
+                for c in 0..DYNAMIC_COLOR_COUNT {
+                    let total_c = graph.color(c).contacts.len();
+                    if total_c > 0 {
+                        run_verified_color_stage(
+                            &mut scratch.awake_states,
+                            &scratch.readonly_states,
+                            proofs[c].as_ref().ok_or(PhysicsError::InvalidHandle)?,
+                            &mut scratch.batches_by_color[c],
+                            total_c,
+                            &ColorScheduler(scheduler, total_c),
+                            min_par_constraints,
+                            |slice| {
+                                dispatch_simd(simd_level, SolveContacts2dKernel { slice, inv_h });
+                            },
+                        )?;
+                    }
+                }
+                for oc in &mut scratch.overflow_contacts {
+                    if is_dynamic_state(oc.encoded_a) && is_dynamic_state(oc.encoded_b) {
+                        solve_overflow_2d(
+                            oc,
+                            &mut scratch.awake_states,
+                            &scratch.readonly_states,
+                            inv_h,
+                        );
+                    }
+                }
+                custom.run(
+                    &mut scratch.awake_states,
+                    &scratch.readonly_states,
+                    step_index,
+                    substep,
+                    CustomStage::Relax,
+                    config.enable_warm_starting,
+                    false,
+                )?;
+                for (c, proof) in joint_proofs.iter().enumerate().skip(DYNAMIC_COLOR_COUNT) {
+                    if let Some(proof) = proof {
+                        stage.run(scratch, c, proof, Pass::Relax)?;
+                    }
+                }
+                stage.overflow_filtered(scratch, Pass::Relax, true);
+                for c in DYNAMIC_COLOR_COUNT..(GRAPH_COLOR_COUNT - 1) {
+                    let total_c = graph.color(c).contacts.len();
+                    if total_c > 0 {
+                        run_verified_color_stage(
+                            &mut scratch.awake_states,
+                            &scratch.readonly_states,
+                            proofs[c].as_ref().ok_or(PhysicsError::InvalidHandle)?,
+                            &mut scratch.batches_by_color[c],
+                            total_c,
+                            &ColorScheduler(scheduler, total_c),
+                            min_par_constraints,
+                            |slice| {
+                                dispatch_simd(simd_level, SolveContacts2dKernel { slice, inv_h });
+                            },
+                        )?;
+                    }
+                }
+                for oc in &mut scratch.overflow_contacts {
+                    if !is_dynamic_state(oc.encoded_a) || !is_dynamic_state(oc.encoded_b) {
+                        solve_overflow_2d(
+                            oc,
+                            &mut scratch.awake_states,
+                            &scratch.readonly_states,
+                            inv_h,
+                        );
+                    }
+                }
+                extensions.run(Stage::Relax, step_index, substep, h, scratch, bodies)?;
+                custom.run(
+                    &mut scratch.awake_states,
+                    &scratch.readonly_states,
+                    step_index,
+                    substep,
+                    CustomStage::Relax,
+                    config.enable_warm_starting,
+                    true,
+                )?;
+            }
+        }
+
+        // Re-project cached tangent/rolling warm-start impulses back into the persistent normal
+        // cone when elastic propagation supplied instantaneous impact friction this substep so
+        // rebounding bodies never carry phantom friction into the next substep's warm-start.
+        if config.enable_restitution_propagation {
+            for color_batches in &mut scratch.batches_by_color {
+                for batch in color_batches {
+                    for lane in 0..(batch.lane_count as usize) {
+                        let p0 = batch.points[0].propagate_normal_impulse[lane];
+                        let p1 = batch.points[1].propagate_normal_impulse[lane];
+                        if p0 > 0.0 || p1 > 0.0 {
+                            let mu = batch.friction[lane];
+                            if p0 > 0.0 {
+                                let cap0 = mu * batch.points[0].normal_impulse[lane];
+                                batch.points[0].tangent_impulse[lane] =
+                                    clamp_f32(batch.points[0].tangent_impulse[lane], -cap0, cap0);
+                            }
+                            if p1 > 0.0 {
+                                let cap1 = mu * batch.points[1].normal_impulse[lane];
+                                batch.points[1].tangent_impulse[lane] =
+                                    clamp_f32(batch.points[1].tangent_impulse[lane], -cap1, cap1);
+                            }
+                            if batch.needs_rolling {
+                                let n_sum = batch.points[0].normal_impulse[lane]
+                                    + batch.points[1].normal_impulse[lane];
+                                let r_cap = batch.rolling_resistance[lane] * n_sum;
+                                batch.rolling_impulse[lane] =
+                                    clamp_f32(batch.rolling_impulse[lane], -r_cap, r_cap);
+                            }
+                        }
+                    }
                 }
             }
             for oc in &mut scratch.overflow_contacts {
-                solve_overflow_2d(
-                    oc,
-                    &mut scratch.awake_states,
-                    &scratch.readonly_states,
-                    inv_h,
-                );
+                if oc.propagate_normal_impulse[0] > 0.0 || oc.propagate_normal_impulse[1] > 0.0 {
+                    for j in 0..(oc.point_count as usize) {
+                        if oc.propagate_normal_impulse[j] > 0.0 {
+                            let cap = oc.friction * oc.normal_impulse[j];
+                            oc.tangent_impulse[j] = clamp_f32(oc.tangent_impulse[j], -cap, cap);
+                        }
+                    }
+                    let n_sum = oc.normal_impulse[0] + oc.normal_impulse[1];
+                    let r_cap = oc.rolling_resistance * n_sum;
+                    oc.rolling_impulse = clamp_f32(oc.rolling_impulse, -r_cap, r_cap);
+                }
             }
-            extensions.run(Stage::Relax, step_index, substep, h, scratch, bodies)?;
-            custom.run(
-                &mut scratch.awake_states,
-                &scratch.readonly_states,
-                step_index,
-                substep,
-                CustomStage::Relax,
-                config.enable_warm_starting,
-            )?;
         }
     }
     Ok(())
@@ -2226,6 +2600,16 @@ pub(crate) fn finish_2d_step(
         prep.substeps - 1,
         CustomStage::Store,
         config.enable_warm_starting,
+        false,
+    )?;
+    custom.run(
+        &mut scratch.awake_states,
+        &scratch.readonly_states,
+        prep.step_index,
+        prep.substeps - 1,
+        CustomStage::Store,
+        config.enable_warm_starting,
+        true,
     )?;
     if !config.enable_warm_starting {
         extensions.clear_impulses();
@@ -2633,7 +3017,14 @@ fn solve_overflow_2d(
         }
     }
 
-    let max_roll = oc.rolling_resistance * total_n_imp;
+    let eff_roll_n = max_f32(oc.normal_impulse[0], oc.propagate_normal_impulse[0])
+        + if oc.point_count == 2 {
+            max_f32(oc.normal_impulse[1], oc.propagate_normal_impulse[1])
+        } else {
+            0.0
+        };
+    let _ = total_n_imp;
+    let max_roll = oc.rolling_resistance * eff_roll_n;
     let next_roll = clamp_f32(
         oc.rolling_impulse - (oc.rolling_mass * (sb.ang_vel - sa.ang_vel)),
         -max_roll,
@@ -2649,7 +3040,7 @@ fn solve_overflow_2d(
         let rt_b = oc.r_b[j].perp_dot(t);
         let vt = ((sb.lin_vel - sa.lin_vel).dot(t) - oc.tangent_speed) + (sb.ang_vel * rt_b)
             - (sa.ang_vel * rt_a);
-        let max_f = oc.friction * oc.normal_impulse[j];
+        let max_f = oc.friction * max_f32(oc.normal_impulse[j], oc.propagate_normal_impulse[j]);
         let next_t = clamp_f32(
             oc.tangent_impulse[j] - (oc.tangent_mass[j] * vt),
             -max_f,
@@ -2767,6 +3158,19 @@ fn restitution_propagate_overflow_2d(
             );
             oc.total_normal_impulse[0] += x;
             oc.total_normal_impulse[1] += y;
+            oc.propagate_normal_impulse[0] += x;
+            oc.propagate_normal_impulse[1] += y;
+            if x > 0.0 {
+                oc.normal_impulse[0] = 0.0;
+                oc.tangent_impulse[0] = 0.0;
+            }
+            if y > 0.0 {
+                oc.normal_impulse[1] = 0.0;
+                oc.tangent_impulse[1] = 0.0;
+            }
+            if x > 0.0 || y > 0.0 {
+                oc.rolling_impulse = 0.0;
+            }
             oc.rel_vel[0] = min_f32(oc.rel_vel[0], vn[0]);
             oc.rel_vel[1] = min_f32(oc.rel_vel[1], vn[1]);
             let p = n * (x + y);
@@ -2791,6 +3195,10 @@ fn restitution_propagate_overflow_2d(
             let imp = max_f32(-oc.normal_mass[j] * ((1.0 + oc.restitution) * vn), 0.0);
             if imp > 0.0 {
                 oc.total_normal_impulse[j] += imp;
+                oc.propagate_normal_impulse[j] += imp;
+                oc.normal_impulse[j] = 0.0;
+                oc.tangent_impulse[j] = 0.0;
+                oc.rolling_impulse = 0.0;
                 oc.rel_vel[j] = min_f32(oc.rel_vel[j], vn);
                 let p = n * imp;
                 sa.lin_vel -= p * oc.inv_mass_a;

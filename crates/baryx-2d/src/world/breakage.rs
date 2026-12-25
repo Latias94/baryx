@@ -10,6 +10,7 @@ impl World2d {
         force: Option<f32>,
         torque: Option<f32>,
     ) -> Result<(), PhysicsError> {
+        self.reject_if_stepping()?;
         let mut d = *self
             .breakable_joint_desc(id)
             .ok_or(PhysicsError::InvalidHandle)?;
@@ -28,8 +29,8 @@ impl World2d {
     pub(super) fn collect_breakage(&mut self) {
         self.solver_scratch.visit_reactions(|i, p| {
             let d = self.joints[i as usize].desc;
-            if (d.break_force.is_some_and(|x| p.force > f64::from(x))
-                || d.break_torque.is_some_and(|x| p.torque > f64::from(x)))
+            if (d.break_force.is_some_and(|x| p.exceeds_force(x))
+                || d.break_torque.is_some_and(|x| p.exceeds_torque(x)))
                 && let Some(g) = self.joint_ids.generation_of(i)
             {
                 self.events.broken_joints.push(JointBrokenEvent {

@@ -79,6 +79,7 @@ impl World2d {
         body: BodyId,
         desc: &MutableCompoundShape2d,
     ) -> Res<CompoundHandle2d> {
+        self.reject_if_stepping()?;
         let kind = self.body_type(body).ok_or(BAD)?;
         let bindings = &self.compounds.0;
         let i = bindings.partition_point(|b| b.handle.body <= body);
@@ -178,6 +179,7 @@ impl World2d {
         h: CompoundHandle2d,
         child: impl Into<ShapeDesc2d>,
     ) -> Res<CompoundChildId> {
+        self.reject_if_stepping()?;
         let i = self.compounds.index(h)?;
         let mut ids = self.compounds.0[i].ids.clone();
         let (index, generation) = ids.try_alloc()?;
@@ -192,6 +194,7 @@ impl World2d {
     }
     /// Retire only the selected child, recomputing mass and waking its neighbors.
     pub fn remove_compound_child(&mut self, h: CompoundHandle2d, child: CompoundChildId) -> Res {
+        self.reject_if_stepping()?;
         let id = self.compound_child_shape_id(h, child)?;
         self.detach_shape(id)
     }
@@ -202,6 +205,7 @@ impl World2d {
         child: CompoundChildId,
         mut tf: Transform2,
     ) -> Res {
+        self.reject_if_stepping()?;
         let id = self.compound_child_shape_id(h, child)?;
         if !tf.p.is_finite() || !tf.q.is_finite() {
             return Err(PhysicsError::NonFinite);

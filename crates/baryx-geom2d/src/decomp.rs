@@ -55,13 +55,19 @@ pub fn decompose_polygon_2d_with_radius(
             let poly = build_validated_polygon(&pts, radius)?;
             return Ok(vec![poly]);
         }
-        // Split convex n-gon into minimum count of <= MAX_POLYGON_VERTICES_2D pieces via fan chords.
-        let stride = MAX_POLYGON_VERTICES_2D - 2;
-        let mut out = Vec::with_capacity((n - 2).div_ceil(stride));
+        // Split convex n-gon into minimum count of <= MAX_POLYGON_VERTICES_2D pieces via evenly
+        // balanced fan chords so regular 15/21/33-gons never end with a thin 3-vertex sliver.
+        let total_tris = n - 2;
+        let max_tris = MAX_POLYGON_VERTICES_2D - 2;
+        let piece_count = total_tris.div_ceil(max_tris);
+        let base_tris = total_tris / piece_count;
+        let rem_tris = total_tris % piece_count;
+        let mut out = Vec::with_capacity(piece_count);
         let mut idx = 1usize;
-        while idx < n - 1 {
-            let end = (idx + stride).min(n - 1);
-            let mut piece = Vec::with_capacity(end - idx + 2);
+        for p in 0..piece_count {
+            let tris = base_tris + usize::from(p < rem_tris);
+            let end = idx + tris;
+            let mut piece = Vec::with_capacity(tris + 2);
             piece.push(pts[0]);
             for &v in &pts[idx..=end] {
                 piece.push(v);
@@ -140,32 +146,51 @@ fn signed_area2_f64(pts: &[Vec2]) -> f64 {
 fn canonicalize_simple_polygon(vertices: &[Vec2]) -> Result<Vec<Vec2>, PhysicsError> {
     const DUPLICATE_TOL_SQ: f64 = 1.0e-12;
     const COLLINEAR_SIN_TOL: f64 = 1.0e-7;
+    const COLLINEAR_PERP_TOL: f64 = 1.0e-5;
+    const COLLINEAR_AREA_TOL: f64 = 1.0e-6;
 
     if vertices.len() < 3 {
         return Err(PhysicsError::DegenerateShape);
     }
+    let mut raw_pts: Vec<Vec2> = Vec::with_capacity(vertices.len());
     for &v in vertices {
         if !v.is_finite() {
             return Err(PhysicsError::NonFinite);
         }
+        raw_pts.push(canonical_vec2(v));
     }
 
-    // Collapse consecutive duplicate vertices (including wrap-around).
-    let mut pts: Vec<Vec2> = Vec::with_capacity(vertices.len());
-    for &raw in vertices {
-        let v = canonical_vec2(raw);
-        if pts
-            .last()
-            .is_some_and(|&prev| dist_sq_64(wide(prev), wide(v)) <= DUPLICATE_TOL_SQ)
-        {
-            continue;
+    // Deterministically cluster consecutive near-duplicate vertices (including wrap-around) and
+    // pick the lexicographically smallest vertex per cluster. Because adjacency is symmetric,
+    // cluster boundaries and representatives are 100% invariant to winding and cyclic start.
+    let m = raw_pts.len();
+    let mut break_idx: Option<usize> = None;
+    for i in 0..m {
+        if dist_sq_64(wide(raw_pts[i]), wide(raw_pts[(i + 1) % m])) > DUPLICATE_TOL_SQ {
+            break_idx = Some(i);
+            break;
         }
-        pts.push(v);
     }
-    while pts.len() >= 2 && dist_sq_64(wide(*pts.last().unwrap()), wide(pts[0])) <= DUPLICATE_TOL_SQ
-    {
-        pts.pop();
+    let Some(break_idx) = break_idx else {
+        return Err(PhysicsError::DegenerateShape);
+    };
+    let start = (break_idx + 1) % m;
+    let mut pts: Vec<Vec2> = Vec::with_capacity(m);
+    let mut cluster_min = raw_pts[start];
+    let mut prev_raw = raw_pts[start];
+    for step in 1..m {
+        let cur = raw_pts[(start + step) % m];
+        if dist_sq_64(wide(prev_raw), wide(cur)) <= DUPLICATE_TOL_SQ {
+            if cmp_vec2_lex(cur, cluster_min).is_lt() {
+                cluster_min = cur;
+            }
+        } else {
+            pts.push(cluster_min);
+            cluster_min = cur;
+        }
+        prev_raw = cur;
     }
+    pts.push(cluster_min);
     if pts.len() < 3 {
         return Err(PhysicsError::DegenerateShape);
     }
@@ -186,7 +211,7 @@ fn canonicalize_simple_polygon(vertices: &[Vec2]) -> Result<Vec<Vec2>, PhysicsEr
         pts[1..].reverse();
     }
 
-    // Reject pinched/repeated non-adjacent vertices before pruning.
+    // Reject pinched/repeated vertices before any simplification.
     for (i, &p) in pts.iter().enumerate() {
         let pi = wide(p);
         for &q in &pts[(i + 1)..] {
@@ -196,18 +221,24 @@ fn canonicalize_simple_polygon(vertices: &[Vec2]) -> Result<Vec<Vec2>, PhysicsEr
         }
     }
 
-    // Remove strictly collinear vertices along straight edges and reject 180-degree spikes.
+    // Reject 180-degree fold-back spikes and validate strict simplicity on the original valid
+    // edges BEFORE simplifying collinear vertices so self-intersections are never erased.
+    validate_ring_simplicity(&pts, DUPLICATE_TOL_SQ, COLLINEAR_SIN_TOL)?;
+
+    // Remove strictly collinear vertices bounded by angle, perpendicular distance, and area error
+    // so genuine small concave notches on large polygons are preserved.
+    let mut simplified_any = false;
     loop {
-        let m = pts.len();
-        if m < 3 {
+        let cur_len = pts.len();
+        if cur_len < 3 {
             return Err(PhysicsError::DegenerateShape);
         }
-        let mut next_pts = Vec::with_capacity(m);
+        let mut next_pts = Vec::with_capacity(cur_len);
         let mut changed = false;
-        for i in 0..m {
-            let prev = wide(pts[(i + m - 1) % m]);
+        for i in 0..cur_len {
+            let prev = wide(pts[(i + cur_len - 1) % cur_len]);
             let cur = wide(pts[i]);
-            let next = wide(pts[(i + 1) % m]);
+            let next = wide(pts[(i + 1) % cur_len]);
             let e1 = cur.sub(prev);
             let e2 = next.sub(cur);
             let len1_sq = e1.norm2();
@@ -222,8 +253,17 @@ fn canonicalize_simple_polygon(vertices: &[Vec2]) -> Result<Vec<Vec2>, PhysicsEr
                     // 180-degree fold-back spike: self-overlapping boundary.
                     return Err(PhysicsError::DegenerateShape);
                 }
-                changed = true;
-                continue;
+                let chord_len = sqrt_f64(next.sub(prev).norm2());
+                let perp_dist = if chord_len > 0.0 {
+                    abs_f64(cross) / chord_len
+                } else {
+                    f64::INFINITY
+                };
+                if perp_dist <= COLLINEAR_PERP_TOL && 0.5 * abs_f64(cross) <= COLLINEAR_AREA_TOL {
+                    changed = true;
+                    simplified_any = true;
+                    continue;
+                }
             }
             next_pts.push(pts[i]);
         }
@@ -244,9 +284,37 @@ fn canonicalize_simple_polygon(vertices: &[Vec2]) -> Result<Vec<Vec2>, PhysicsEr
         return Err(PhysicsError::DegenerateShape);
     }
 
-    // Strict simplicity check: no non-adjacent edges may intersect or touch.
+    if simplified_any {
+        validate_ring_simplicity(&pts, DUPLICATE_TOL_SQ, COLLINEAR_SIN_TOL)?;
+    }
+
+    Ok(pts)
+}
+
+fn validate_ring_simplicity(
+    pts: &[Vec2],
+    duplicate_tol_sq: f64,
+    collinear_sin_tol: f64,
+) -> Result<(), PhysicsError> {
     let pts64: Vec<DVec2> = pts.iter().copied().map(wide).collect();
     let n = pts64.len();
+    for i in 0..n {
+        let prev = pts64[(i + n - 1) % n];
+        let cur = pts64[i];
+        let next = pts64[(i + 1) % n];
+        let e1 = cur.sub(prev);
+        let e2 = next.sub(cur);
+        let len1_sq = e1.norm2();
+        let len2_sq = e2.norm2();
+        if len1_sq <= duplicate_tol_sq || len2_sq <= duplicate_tol_sq {
+            return Err(PhysicsError::DegenerateShape);
+        }
+        let cross = e1.cross(e2);
+        let scale = sqrt_f64(len1_sq * len2_sq);
+        if abs_f64(cross) <= collinear_sin_tol * scale && e1.dot(e2) <= 0.0 {
+            return Err(PhysicsError::DegenerateShape);
+        }
+    }
     for i in 0..n {
         let a0 = pts64[i];
         let a1 = pts64[(i + 1) % n];
@@ -261,8 +329,7 @@ fn canonicalize_simple_polygon(vertices: &[Vec2]) -> Result<Vec<Vec2>, PhysicsEr
             }
         }
     }
-
-    Ok(pts)
+    Ok(())
 }
 
 fn segments_intersect_or_touch(a0: DVec2, a1: DVec2, b0: DVec2, b1: DVec2) -> bool {
@@ -444,7 +511,11 @@ fn try_merge_rings(
         raw.push(b[(edge_b + step) % nb]);
     }
 
-    // Prune any strictly collinear boundary vertices created by merging aligned edges.
+    // Prune any strictly collinear boundary vertices created by merging aligned edges while
+    // guarding against deleting genuine small notches on large polygons.
+    const MERGE_SIN_TOL: f64 = 1.0e-7;
+    const MERGE_PERP_TOL: f64 = 1.0e-5;
+    const MERGE_AREA_TOL: f64 = 1.0e-6;
     let mut merged = Vec::with_capacity(raw.len());
     let m = raw.len();
     for i in 0..m {
@@ -455,15 +526,27 @@ fn try_merge_rings(
         let e2 = p_next.sub(p_cur);
         let scale = sqrt_f64(e1.norm2() * e2.norm2());
         let cross = e1.cross(e2);
-        if cross < -1.0e-7 * scale {
+        let chord_len = sqrt_f64(p_next.sub(p_prev).norm2());
+        let perp_dist = if chord_len > 0.0 {
+            abs_f64(cross) / chord_len
+        } else {
+            f64::INFINITY
+        };
+        if cross < -MERGE_SIN_TOL * scale || (cross < 0.0 && perp_dist > MERGE_PERP_TOL) {
             return None; // Concave corner: cannot merge.
         }
-        if abs_f64(cross) <= 1.0e-7 * scale {
+        if abs_f64(cross) <= MERGE_SIN_TOL * scale
+            && perp_dist <= MERGE_PERP_TOL
+            && 0.5 * abs_f64(cross) <= MERGE_AREA_TOL
+        {
             if e1.dot(e2) <= 0.0 {
                 return None;
             }
             // Collinear continuation along the merged edge: drop intermediate vertex.
             continue;
+        }
+        if cross <= 1.0e-12 {
+            return None;
         }
         merged.push(raw[i]);
     }
@@ -736,5 +819,111 @@ mod tests {
             ]),
             Err(PhysicsError::DegenerateShape)
         );
+    }
+
+    #[test]
+    fn w2_08_near_duplicate_wrap_around_clusters_are_winding_and_shift_invariant() {
+        // Cluster straddling the wrap-around boundary (`last -> 0`) plus an interior 3-point chain
+        // cluster (each adjacent pair <= 1e-6).
+        let square_with_clusters = [
+            Vec2::new(0.0, 0.0),
+            Vec2::new(2.0, 0.0),
+            Vec2::new(2.0 + 4.0e-7, 3.0e-7),
+            Vec2::new(2.0 + 8.0e-7, 6.0e-7),
+            Vec2::new(2.0, 2.0),
+            Vec2::new(0.0, 2.0),
+            Vec2::new(-4.0e-7, 3.0e-7),
+        ];
+        assert_invariance_and_area(&square_with_clusters, 1);
+
+        let l_with_wrap_cluster = [
+            Vec2::new(0.0, 0.0),
+            Vec2::new(2.0, 0.0),
+            Vec2::new(2.0, 1.0),
+            Vec2::new(1.0 + 4.0e-7, 1.0),
+            Vec2::new(1.0, 1.0 + 3.0e-7),
+            Vec2::new(1.0, 2.0),
+            Vec2::new(0.0, 2.0),
+            Vec2::new(3.0e-7, -4.0e-7),
+        ];
+        assert_invariance_and_area(&l_with_wrap_cluster, 2);
+    }
+
+    #[test]
+    fn w2_08_large_polygon_preserves_8mm_concave_notch() {
+        // 10m x 10m square with an 8 mm deep concave V-notch on the top edge.
+        let poly = [
+            Vec2::new(0.0, 0.0),
+            Vec2::new(10.0, 0.0),
+            Vec2::new(10.0, 10.0),
+            Vec2::new(5.5, 10.0),
+            Vec2::new(5.0, 9.992),
+            Vec2::new(4.5, 10.0),
+            Vec2::new(0.0, 10.0),
+        ];
+        let pieces = decompose_polygon_2d(&poly).expect("8mm notch polygon must decompose");
+        assert!(
+            pieces.len() >= 2,
+            "8mm concave notch must not be simplified away into 1 convex piece"
+        );
+        assert_invariance_and_area(&poly, 2);
+        // Point inside the 8 mm exterior notch must remain outside every convex piece.
+        let outside_notch = Vec2::new(5.0, 9.998);
+        assert!(
+            !pieces.iter().any(|p| point_in_shape_2d(
+                &Shape2d::Polygon(*p),
+                Transform2::IDENTITY,
+                outside_notch,
+            )),
+            "8mm concave notch was flattened and falsely filled"
+        );
+    }
+
+    #[test]
+    fn w2_08_self_intersecting_tiny_crossing_rejected_before_simplification() {
+        // Tiny crossing created by a nearly-collinear edge dipping across an existing edge.
+        let crossed = [
+            Vec2::new(0.0, 0.0),
+            Vec2::new(10.0, 0.0),
+            Vec2::new(10.0, 10.0),
+            Vec2::new(5.0, 10.0),
+            Vec2::new(5.0, -1.0e-5),
+            Vec2::new(5.001, -1.0e-5),
+            Vec2::new(5.001, 10.0),
+            Vec2::new(0.0, 10.0),
+        ];
+        assert_eq!(
+            decompose_polygon_2d(&crossed),
+            Err(PhysicsError::DegenerateShape)
+        );
+    }
+
+    #[test]
+    fn w2_08_regular_15_21_33_gons_decompose_without_slivers() {
+        for n in [15usize, 21, 33] {
+            let mut ring = Vec::with_capacity(n);
+            for i in 0..n {
+                let angle = (i as f32) * (core::f32::consts::TAU / n as f32);
+                let (s, c) = sin_cos(angle);
+                ring.push(Vec2::new(c * 2.0, s * 2.0));
+            }
+            let expected_pieces = (n - 2).div_ceil(MAX_POLYGON_VERTICES_2D - 2);
+            let pieces = decompose_polygon_2d(&ring).unwrap_or_else(|e| {
+                panic!("regular {n}-gon failed to decompose: {e:?}");
+            });
+            assert_eq!(
+                pieces.len(),
+                expected_pieces,
+                "unexpected piece count for {n}-gon"
+            );
+            for p in &pieces {
+                assert!(
+                    p.count >= 4,
+                    "regular {n}-gon emitted thin 3-vertex sliver: count={}",
+                    p.count
+                );
+            }
+            assert_invariance_and_area(&ring, expected_pieces);
+        }
     }
 }

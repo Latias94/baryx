@@ -197,7 +197,11 @@ impl World2d {
         body_id: BodyId,
         desc: &ChainDesc2d,
     ) -> Result<ChainHandle2d, PhysicsError> {
+        self.reject_if_stepping()?;
         let body_type = self.body_type(body_id).ok_or(PhysicsError::InvalidHandle)?;
+        if self.bodies[body_id.index as usize].quarantined {
+            return Err(PhysicsError::NonFinite);
+        }
         if body_type == BodyType::Dynamic {
             return Err(PhysicsError::DegenerateShape);
         }
@@ -276,6 +280,31 @@ impl World2d {
         })
     }
 
+    fn validate_chain_segment_handle(&self, body: BodyId, id: ShapeId) -> Result<(), PhysicsError> {
+        if !self.shape_ids.is_valid(id.index, id.generation) {
+            return Err(PhysicsError::InvalidHandle);
+        }
+        let s = self
+            .shapes
+            .get(id.index as usize)
+            .filter(|s| s.alive)
+            .ok_or(PhysicsError::InvalidHandle)?;
+        if s.body_id != body || !matches!(s.shape, Shape2d::ChainSegment(_)) {
+            return Err(PhysicsError::InvalidHandle);
+        }
+        Ok(())
+    }
+
+    fn validate_chain_owner(&self, body: BodyId) -> Result<(), PhysicsError> {
+        if !self.body_ids.is_valid(body.index, body.generation) {
+            return Err(PhysicsError::InvalidHandle);
+        }
+        if self.bodies[body.index as usize].quarantined {
+            return Err(PhysicsError::NonFinite);
+        }
+        Ok(())
+    }
+
     /// Updates material properties and combine rules on a single chain segment in place.
     pub fn set_chain_segment_material(
         &mut self,
@@ -283,15 +312,13 @@ impl World2d {
         segment_index: usize,
         material: ChainMaterial2d,
     ) -> Result<(), PhysicsError> {
+        self.reject_if_stepping()?;
         material.validate()?;
+        self.validate_chain_owner(chain.body)?;
         let id = chain
             .shape_at(segment_index)
             .ok_or(PhysicsError::InvalidParameter)?;
-        if !self.shape_ids.is_valid(id.index, id.generation)
-            || self.shapes[id.index as usize].body_id != chain.body
-        {
-            return Err(PhysicsError::InvalidHandle);
-        }
+        self.validate_chain_segment_handle(chain.body, id)?;
         let i = id.index as usize;
         self.shapes[i].material = material.material;
         self.shapes[i].user_data = material.user_data;
@@ -313,13 +340,11 @@ impl World2d {
         chain: &ChainHandle2d,
         material: ChainMaterial2d,
     ) -> Result<(), PhysicsError> {
+        self.reject_if_stepping()?;
         material.validate()?;
+        self.validate_chain_owner(chain.body)?;
         for &id in &chain.shapes {
-            if !self.shape_ids.is_valid(id.index, id.generation)
-                || self.shapes[id.index as usize].body_id != chain.body
-            {
-                return Err(PhysicsError::InvalidHandle);
-            }
+            self.validate_chain_segment_handle(chain.body, id)?;
         }
         for i in 0..chain.shapes.len() {
             self.set_chain_segment_material(chain, i, material)?;
@@ -329,12 +354,10 @@ impl World2d {
 
     /// Detaches all segments belonging to `chain` from its owning body.
     pub fn detach_chain(&mut self, chain: &ChainHandle2d) -> Result<(), PhysicsError> {
+        self.reject_if_stepping()?;
+        self.validate_chain_owner(chain.body)?;
         for &id in &chain.shapes {
-            if !self.shape_ids.is_valid(id.index, id.generation)
-                || self.shapes[id.index as usize].body_id != chain.body
-            {
-                return Err(PhysicsError::InvalidHandle);
-            }
+            self.validate_chain_segment_handle(chain.body, id)?;
         }
         for &id in &chain.shapes {
             self.detach_shape(id)?;

@@ -206,7 +206,7 @@ impl World2d {
                 h.push_f32(j.spring_impulse)?;
             }
         }
-        if !self.custom.is_empty() {
+        if self.custom.has_state() {
             h.push_u32(u32::from_le_bytes(*b"CST2"));
             self.custom.hash(h)?;
         }
