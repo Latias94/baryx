@@ -23,8 +23,14 @@ mod solver;
 mod state;
 mod volume;
 
-pub use asset::{BendingConstraint3d, DistanceConstraint3d, SoftBodyAsset3d, VolumeConstraint3d};
-pub use controller::{SoftBodyConfig3d, SoftBodyController3d};
+pub use asset::{
+    BendingConstraint3d, DihedralBendConstraint3d, DistanceConstraint3d, LraConstraint3d,
+    LraDistanceMode, SkinnedConstraint3d, SoftBodyAsset3d, VolumeConstraint3d,
+};
+pub use controller::{SoftBodyConfig3d, SoftBodyController3d, SoftBodyRayHit3d};
+pub use coupling::{
+    SoftBodyContactListener, SoftBodyContactSettings, SoftBodyManifold3d, SoftBodyParticleContact3d,
+};
 #[cfg(feature = "f64-world")]
 /// Controller with double-precision world translations and local f32 constraints.
 pub type SoftBodyController3dF64 = SoftBodyController3d<baryx_3d::DVec3>;

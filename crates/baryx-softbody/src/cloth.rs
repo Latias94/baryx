@@ -1,14 +1,17 @@
 use crate::{
-    BendingConstraint3d, DistanceConstraint3d, Result, SoftBodyAsset3d, asset::grid, require,
+    DihedralBendConstraint3d, DistanceConstraint3d, Result, SoftBodyAsset3d, asset::grid, finite,
+    require,
 };
 use alloc::{vec, vec::Vec};
 use baryx_3d::Vec3;
 use baryx_foundation::fp_guard::DeterministicFpGuard;
 
 impl SoftBodyAsset3d {
-    /// Builds an nx by ny particle sheet in local +X, -Y, starting at zero.
-    /// Both counts must be at least two. Mass is per particle in kg. The first row
-    /// starts pinned. Each interior edge of the triangulation carries one hinge.
+    /// Builds an `nx` by `ny` particle sheet in local `+X, -Y`, starting at zero.
+    ///
+    /// Both counts must be at least two. Mass is per particle in kg. The first row starts pinned.
+    /// Every quad includes structural edges, crossed double-diagonal shear edges, outward CCW
+    /// surface triangles (`faces`), and signed dihedral bending hinges across interior edges.
     pub fn cloth_grid(
         nx: usize,
         ny: usize,
@@ -17,47 +20,135 @@ impl SoftBodyAsset3d {
         stretch_compliance: f32,
         bend_compliance: f32,
     ) -> Result<Self> {
+        Self::cloth_grid_with_options(
+            nx,
+            ny,
+            spacing,
+            mass,
+            stretch_compliance,
+            stretch_compliance,
+            bend_compliance,
+            None,
+        )
+    }
+
+    /// Like [`Self::cloth_grid`], with independent `shear_compliance` on crossed quad diagonals
+    /// and optional custom `pinned_vertices` (pass `None` to pin the top row `0..nx`, or `Some(&[])`
+    /// for a completely free sheet).
+    #[allow(clippy::too_many_arguments)]
+    pub fn cloth_grid_with_options(
+        nx: usize,
+        ny: usize,
+        spacing: f32,
+        mass: f32,
+        stretch_compliance: f32,
+        shear_compliance: f32,
+        bend_compliance: f32,
+        pinned_vertices: Option<&[usize]>,
+    ) -> Result<Self> {
         let _fp = DeterministicFpGuard::enter();
         require(nx >= 2 && ny >= 2)?;
+        finite(
+            stretch_compliance.is_finite()
+                && shear_compliance.is_finite()
+                && bend_compliance.is_finite(),
+        )?;
+        require(stretch_compliance >= 0.0 && shear_compliance >= 0.0 && bend_compliance >= 0.0)?;
         let n = grid(&[nx, ny], spacing, mass)?;
         let rest: Vec<_> = (0..n)
-            .map(|i| Vec3::new((i % nx) as f32, -((i / nx) as f32), 0.) * spacing)
+            .map(|i| Vec3::new((i % nx) as f32, -((i / nx) as f32), 0.0) * spacing)
             .collect();
-        let mut weights = vec![1. / mass; n];
-        weights[..nx].fill(0.);
-        let mut edges = Vec::new();
+        let inv_mass = 1.0 / mass;
+        let mut weights = vec![inv_mass; n];
+        match pinned_vertices {
+            None => weights[..nx].fill(0.0),
+            Some(pins) => {
+                for &idx in pins {
+                    require(idx < n)?;
+                    weights[idx] = 0.0;
+                }
+            }
+        }
+
+        let mut faces = Vec::with_capacity((nx - 1) * (ny - 1) * 2);
+        let mut tri_edges = Vec::with_capacity((nx - 1) * (ny - 1) * 6);
+        let mut distances =
+            Vec::with_capacity((nx - 1) * ny + nx * (ny - 1) + (nx - 1) * (ny - 1) * 2);
+
+        // Horizontal and vertical structural edges.
+        for y in 0..ny {
+            for x in 0..nx {
+                let a = y * nx + x;
+                if x + 1 < nx {
+                    distances.push(DistanceConstraint3d::new(
+                        [a, a + 1],
+                        spacing,
+                        stretch_compliance,
+                    ));
+                }
+                if y + 1 < ny {
+                    distances.push(DistanceConstraint3d::new(
+                        [a, a + nx],
+                        spacing,
+                        stretch_compliance,
+                    ));
+                }
+            }
+        }
+
+        // Crossed double-diagonal shear edges + consistent CCW (+Z normal) surface faces.
+        let diag_len = (rest[nx + 1] - rest[0]).length();
         for y in 0..ny - 1 {
             for x in 0..nx - 1 {
                 let a = y * nx + x;
-                let d = a + nx + 1;
-                for [i, j, k] in [[a, a + 1, d], [a, d, a + nx]] {
+                let b = a + 1;
+                let c = a + nx;
+                let d = c + 1;
+                distances.push(DistanceConstraint3d::new(
+                    [a, d],
+                    diag_len,
+                    shear_compliance,
+                ));
+                distances.push(DistanceConstraint3d::new(
+                    [b, c],
+                    diag_len,
+                    shear_compliance,
+                ));
+
+                let f0 = [a, c, d];
+                let f1 = [a, d, b];
+                faces.push(f0);
+                faces.push(f1);
+                for [i, j, k] in [f0, f1] {
                     for [u, v, w] in [[i, j, k], [j, k, i], [k, i, j]] {
-                        edges.push((u.min(v), u.max(v), w));
+                        tri_edges.push((u.min(v), u.max(v), w));
                     }
                 }
             }
         }
-        edges.sort_unstable();
-        let mut distances = Vec::new();
+
+        tri_edges.sort_unstable();
         let mut bends = Vec::new();
-        for group in edges.chunk_by(|a, b| a.0 == b.0 && a.1 == b.1) {
+        for group in tri_edges.chunk_by(|a, b| a.0 == b.0 && a.1 == b.1) {
             let (i, j, k) = group[0];
-            distances.push(DistanceConstraint3d::new(
-                [i, j],
-                (rest[i] - rest[j]).length(),
-                stretch_compliance,
-            ));
             if let Some(&(_, _, l)) = group.get(1) {
-                bends.push(BendingConstraint3d::new([i, j, k, l], 0., bend_compliance));
+                bends.push(DihedralBendConstraint3d::new(
+                    [i, j, k, l],
+                    0.0,
+                    bend_compliance,
+                ));
             }
         }
-        Self::try_new(
+
+        let mut asset = Self::try_new(
             rest,
             weights,
             vec![spacing * 0.4; n],
             distances,
             bends,
             Vec::new(),
-        )
+        )?;
+        asset.default_inv_mass = inv_mass;
+        asset.with_faces(faces)
     }
 }

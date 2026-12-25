@@ -1,19 +1,24 @@
 use crate::{
-    Result, finite, require,
+    Result, SoftBodyRayHit3d, finite, require,
     state::{Frame, Pin},
 };
 use alloc::{sync::Arc, vec::Vec};
 use baryx_3d::{Aabb3, BodyId, DVec3, Vec3, WorldExtension, WorldPos3};
 use baryx_foundation::{
     hash::CanonicalHasher,
-    math::{canonicalize_zero_f64, flush_subnormal_f32},
+    math::{abs_f64, canonicalize_zero_f64, clamp_f64, flush_subnormal_f32, min_f64, sqrt_f64},
 };
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-const HEADER_WORDS: usize = 12;
-const PARTICLE_STRIDE: usize = 23;
-const PARTICLE_X_OFFSET: usize = 5;
-const PARTICLE_VEL_OFFSET: usize = 11;
+const HEADER_WORDS: usize = 18;
+const FLAGS_OFFSET: usize = 17;
+const PARTICLE_STRIDE: usize = 12;
+const PARTICLE_X_OFFSET: usize = 3;
+const PARTICLE_VEL_OFFSET: usize = 6;
+
+const FLAG_SLEEPING: u32 = 1 << 0;
+const FLAG_SKINNED_INIT: u32 = 1 << 1;
+const FLAG_SKINNED_HAS_PREV: u32 = 1 << 2;
 
 // Only the controller and the host extension access this fixed wire image.
 // No scheduler, host code or user callback runs under the guard.
@@ -90,6 +95,11 @@ impl Shared {
         for w in self.read() {
             h.push_u32(w);
         }
+    }
+
+    pub fn is_sleeping(&self) -> bool {
+        let _guard = self.lock();
+        (self.words[FLAGS_OFFSET].load(Ordering::Relaxed) & FLAG_SLEEPING) != 0
     }
 
     fn load_origin<P: WorldPos3>(&self) -> P {
@@ -183,6 +193,159 @@ impl Shared {
         }
         origin.conservative_world_aabb(Aabb3::new(lo, hi))
     }
+
+    /// Zero-allocation double-precision Moller-Trumbore raycast against surface triangles.
+    pub fn cast_ray<P: WorldPos3>(
+        &self,
+        count: usize,
+        faces: &[[usize; 3]],
+        ray_origin: P,
+        dir: Vec3,
+        max_t: f32,
+    ) -> Result<Option<SoftBodyRayHit3d<P>>> {
+        finite(ray_origin.to_dvec3().is_finite() && dir.is_finite() && max_t.is_finite())?;
+        require(dir != Vec3::ZERO && max_t >= 0.0)?;
+        if faces.is_empty() || count == 0 {
+            return Ok(None);
+        }
+        let _guard = self.lock();
+        let frame_origin = self.load_origin::<P>();
+        let o = ray_origin.to_dvec3() - frame_origin.to_dvec3();
+        let d = DVec3::new(f64::from(dir.x), f64::from(dir.y), f64::from(dir.z));
+        let mut best_t = f64::from(max_t);
+
+        // Coarse local AABB slab reject before scanning triangles.
+        let mut lo = self.load_vec3(HEADER_WORDS + PARTICLE_X_OFFSET);
+        let mut hi = lo;
+        for i in 1..count {
+            let p = self.load_vec3(HEADER_WORDS + i * PARTICLE_STRIDE + PARTICLE_X_OFFSET);
+            lo = lo.min(p);
+            hi = hi.max(p);
+        }
+        if !ray_aabb_intersects(o, d, best_t, lo, hi) {
+            return Ok(None);
+        }
+
+        let mut best: Option<(f64, usize, [f32; 3], Vec3, bool)> = None;
+        for (face_index, &[i0, i1, i2]) in faces.iter().enumerate() {
+            let p0 = self.load_vec3(HEADER_WORDS + i0 * PARTICLE_STRIDE + PARTICLE_X_OFFSET);
+            let p1 = self.load_vec3(HEADER_WORDS + i1 * PARTICLE_STRIDE + PARTICLE_X_OFFSET);
+            let p2 = self.load_vec3(HEADER_WORDS + i2 * PARTICLE_STRIDE + PARTICLE_X_OFFSET);
+
+            let a = DVec3::new(f64::from(p0.x), f64::from(p0.y), f64::from(p0.z));
+            let b = DVec3::new(f64::from(p1.x), f64::from(p1.y), f64::from(p1.z));
+            let c = DVec3::new(f64::from(p2.x), f64::from(p2.y), f64::from(p2.z));
+
+            let e1 = b - a;
+            let e2 = c - a;
+            let pvec = dvec_cross(d, e2);
+            let det = dvec_dot(e1, pvec);
+            if abs_f64(det) < 1e-18 {
+                continue;
+            }
+            let inv_det = 1.0 / det;
+            let tvec = o - a;
+            let u = dvec_dot(tvec, pvec) * inv_det;
+            if !(-1e-9..=1.0 + 1e-9).contains(&u) {
+                continue;
+            }
+            let qvec = dvec_cross(tvec, e1);
+            let v = dvec_dot(d, qvec) * inv_det;
+            if v < -1e-9 || u + v > 1.0 + 1e-9 {
+                continue;
+            }
+            let t = dvec_dot(e2, qvec) * inv_det;
+            if t < 0.0 || t > best_t || !t.is_finite() {
+                continue;
+            }
+            if best.is_some_and(|(bt, bi, _, _, _)| t > bt || (t == bt && face_index >= bi)) {
+                continue;
+            }
+            let raw_n = dvec_cross(e1, e2);
+            let n_len = sqrt_f64(dvec_dot(raw_n, raw_n));
+            if n_len < 1e-18 {
+                continue;
+            }
+            let inv_n = 1.0 / n_len;
+            let back_face = det < 0.0;
+            let sign = if back_face { -1.0 } else { 1.0 };
+            let normal = Vec3::new(
+                (raw_n.x * inv_n * sign) as f32,
+                (raw_n.y * inv_n * sign) as f32,
+                (raw_n.z * inv_n * sign) as f32,
+            )
+            .flush_subnormal();
+            let bu = clamp_f64(u, 0.0, 1.0);
+            let bv = clamp_f64(v, 0.0, 1.0 - bu);
+            let bw = 1.0 - bu - bv;
+            best_t = t;
+            best = Some((
+                t,
+                face_index,
+                [bw as f32, bu as f32, bv as f32],
+                normal,
+                back_face,
+            ));
+        }
+
+        Ok(best.map(|(t, face_index, barycentric, normal, back_face)| {
+            let local_hit = DVec3::new(o.x + d.x * t, o.y + d.y * t, o.z + d.z * t);
+            let world_hit = P::from_dvec3(frame_origin.to_dvec3() + local_hit);
+            SoftBodyRayHit3d {
+                t: flush_subnormal_f32(t as f32),
+                point: world_hit,
+                normal,
+                face_index,
+                barycentric,
+                back_face,
+            }
+        }))
+    }
+}
+
+#[inline]
+fn dvec_dot(a: DVec3, b: DVec3) -> f64 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+#[inline]
+fn dvec_cross(a: DVec3, b: DVec3) -> DVec3 {
+    DVec3::new(
+        a.y * b.z - a.z * b.y,
+        a.z * b.x - a.x * b.z,
+        a.x * b.y - a.y * b.x,
+    )
+}
+
+fn ray_aabb_intersects(o: DVec3, d: DVec3, max_t: f64, lo: Vec3, hi: Vec3) -> bool {
+    let mut tmin = 0.0_f64;
+    let mut tmax = max_t;
+    for (oc, dc, minc, maxc) in [
+        (o.x, d.x, f64::from(lo.x) - 1e-5, f64::from(hi.x) + 1e-5),
+        (o.y, d.y, f64::from(lo.y) - 1e-5, f64::from(hi.y) + 1e-5),
+        (o.z, d.z, f64::from(lo.z) - 1e-5, f64::from(hi.z) + 1e-5),
+    ] {
+        if dc == 0.0 {
+            if oc < minc || oc > maxc {
+                return false;
+            }
+        } else {
+            let inv = 1.0 / dc;
+            let (t0, t1) = if inv >= 0.0 {
+                ((minc - oc) * inv, (maxc - oc) * inv)
+            } else {
+                ((maxc - oc) * inv, (minc - oc) * inv)
+            };
+            if t0 > tmin {
+                tmin = t0;
+            }
+            tmax = min_f64(tmax, t1);
+            if tmin > tmax {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 pub(crate) struct Extension<P> {
@@ -259,45 +422,49 @@ impl<P: WorldPos3> Frame<P> {
         emit(tick as u32);
         emit((tick >> 32) as u32);
         xyz(self.wind).into_iter().for_each(&mut emit);
+        xyz(self.last_gravity).into_iter().for_each(&mut emit);
+        emit(flush_subnormal_f32(self.sleep_timer).to_bits());
+        emit(flush_subnormal_f32(self.skinned_scale).to_bits());
+        let mut flags = 0u32;
+        if self.sleeping {
+            flags |= FLAG_SLEEPING;
+        }
+        if self.skinned_initialized {
+            flags |= FLAG_SKINNED_INIT;
+        }
+        if self.skinned_has_prev {
+            flags |= FLAG_SKINNED_HAS_PREV;
+        }
+        emit(flags);
+
         for i in 0..self.x.len() {
             let (tag, body, anchor) = match self.pins[i] {
                 Pin::Free => (0, BodyId::NULL, Vec3::ZERO),
                 Pin::Fixed(p) => (1, BodyId::NULL, p),
                 Pin::Body(id, p) => (2, id, p),
             };
-            let c = self.contacts[i];
-            for w in [
-                tag,
-                body.index,
-                body.generation,
-                c.body.index,
-                c.body.generation,
-            ] {
-                emit(w);
+            emit(tag);
+            emit(body.index);
+            emit(body.generation);
+            for v in [self.x[i], self.velocity[i], anchor] {
+                xyz(v).into_iter().for_each(&mut emit);
             }
+        }
+        for k in 0..self.skinned_curr.len() {
             for v in [
-                self.x[i],
-                self.previous[i],
-                self.velocity[i],
-                anchor,
-                c.witness,
-                c.impulse,
+                self.skinned_curr[k],
+                self.skinned_prev[k],
+                self.skinned_normals[k],
             ] {
                 xyz(v).into_iter().for_each(&mut emit);
             }
         }
-        for &v in self.lambda.iter().flatten() {
-            emit(flush_subnormal_f32(v).to_bits());
-        }
     }
+
     // Length is fixed by the validated asset and checked before decoding external bytes.
     fn decode(&mut self, mut words: impl Iterator<Item = u32>) {
         let mut word = || words.next().unwrap_or_default();
         let mut wide = || f64::from_bits(u64::from(word()) | u64::from(word()) << 32);
-        self.origin = P::from_dvec3(DVec3::new(wide(), wide(), wide()));
-        let present = word();
-        let tick = u64::from(word()) | u64::from(word()) << 32;
-        self.tick = (present == 1).then_some(tick);
         fn vector(next: &mut impl FnMut() -> u32) -> Vec3 {
             Vec3::new(
                 f32::from_bits(next()),
@@ -305,14 +472,23 @@ impl<P: WorldPos3> Frame<P> {
                 f32::from_bits(next()),
             )
         }
+        self.origin = P::from_dvec3(DVec3::new(wide(), wide(), wide()));
+        let present = word();
+        let tick = u64::from(word()) | u64::from(word()) << 32;
+        self.tick = (present == 1).then_some(tick);
         self.wind = vector(&mut word);
+        self.last_gravity = vector(&mut word);
+        self.sleep_timer = f32::from_bits(word());
+        self.skinned_scale = f32::from_bits(word());
+        let flags = word();
+        self.sleeping = (flags & FLAG_SLEEPING) != 0;
+        self.skinned_initialized = (flags & FLAG_SKINNED_INIT) != 0;
+        self.skinned_has_prev = (flags & FLAG_SKINNED_HAS_PREV) != 0;
+
         for i in 0..self.x.len() {
             let tag = word();
             let id = BodyId::from_raw(word(), word());
-            let c = &mut self.contacts[i];
-            c.body = BodyId::from_raw(word(), word());
             self.x[i] = vector(&mut word);
-            self.previous[i] = vector(&mut word);
             self.velocity[i] = vector(&mut word);
             let anchor = vector(&mut word);
             self.pins[i] = match tag {
@@ -320,11 +496,11 @@ impl<P: WorldPos3> Frame<P> {
                 2 if !id.is_null() => Pin::Body(id, anchor),
                 _ => Pin::Free,
             };
-            c.witness = vector(&mut word);
-            c.impulse = vector(&mut word);
         }
-        for v in self.lambda.iter_mut().flatten() {
-            *v = f32::from_bits(word());
+        for k in 0..self.skinned_curr.len() {
+            self.skinned_curr[k] = vector(&mut word);
+            self.skinned_prev[k] = vector(&mut word);
+            self.skinned_normals[k] = vector(&mut word);
         }
     }
 }

@@ -1,219 +1,1331 @@
 use crate::{
     Result, SoftBodyAsset3d, SoftBodyConfig3d, finite, require,
-    state::{Contact, Frame, Pin},
+    state::{Frame, Pin},
 };
 use alloc::vec::Vec;
 use baryx_3d::{
-    BodyId, BodyType, PhysicsError, QueryFilter3d, SensorMode, Vec3, World3dCore, WorldPos3,
+    Aabb3, BodyId, BodyType, BodyWrite3d, CommandBuffer3d, LockedAxes3d, PhysicsError, Quat,
+    QueryFilter3d, SensorMode, Shape3d, ShapeId, SymMat3, Transform3, Vec3, World3dCore, WorldPos3,
 };
-use baryx_foundation::math::{abs_f32, atan2, max_f32, min_f32};
+use baryx_foundation::math::{
+    Mat3, abs_f32, atan2, clamp_f32, flush_subnormal_f32, max_f32, min_f32, sqrt_f32,
+};
+use baryx_geom3d::SoftBodyVertexHit3d;
+use core::f32::consts::FRAC_1_SQRT_2;
 
-struct Row<P> {
-    body: BodyId,
-    i: usize,
-    point: P,
-    normal: Option<Vec3>,
+/// Per-shape contact overrides negotiated by [`SoftBodyContactListener::on_validate`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SoftBodyContactSettings {
+    /// Multiplier applied to soft-body particle inverse mass (`>= 0.0`, default `1.0`).
+    pub inv_mass_scale_soft: f32,
+    /// Multiplier applied to rigid-body inverse mass and inverse inertia (`>= 0.0`, default `1.0`).
+    pub inv_mass_scale_rigid: f32,
+    /// Combined Coulomb friction coefficient (`>= 0.0`).
+    pub friction: f32,
+    /// Combined restitution coefficient (`0.0..=1.0`).
+    pub restitution: f32,
+    /// When true, records sensor overlap without applying physical pushout or impulses.
+    pub is_sensor: bool,
 }
 
-pub(crate) struct Coupling<P> {
-    rows: Vec<Row<P>>,
-}
-
-impl<P: WorldPos3> Coupling<P> {
-    pub fn new(a: &SoftBodyAsset3d, c: SoftBodyConfig3d) -> Result<Self> {
-        let mut rows = Vec::new();
-        rows.try_reserve_exact(a.particle_count() * c.max_rigid_contacts_per_particle)
-            .map_err(|_| PhysicsError::CapacityExceeded)?;
-        Ok(Self { rows })
-    }
-    #[allow(clippy::too_many_arguments)]
-    pub fn solve(
+/// Optional per-tick contact validation and manifold observation hook.
+pub trait SoftBodyContactListener {
+    /// Called once per candidate `(BodyId, ShapeId)` during tick broadphase gathering.
+    /// Return `false` to ignore collision with this shape for the current tick.
+    fn on_validate(
         &mut self,
-        world: &mut World3dCore<P>,
+        _body: BodyId,
+        _shape: ShapeId,
+        _settings: &mut SoftBodyContactSettings,
+    ) -> bool {
+        true
+    }
+
+    /// Called once at tick end if any particle contacted a solid or sensor shape.
+    fn on_contact_added(&mut self, _manifold: &SoftBodyManifold3d) {}
+}
+
+/// Read-only per-particle rigid contact record from the most recent tick.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SoftBodyParticleContact3d {
+    /// Particle index in the soft-body asset.
+    pub particle: usize,
+    /// Contacted rigid body handle.
+    pub body: BodyId,
+    /// Contacted rigid shape handle.
+    pub shape: ShapeId,
+    /// Stable triangle or subshape ID (`0` for convex solids and half-spaces).
+    pub sub_shape_id: u32,
+    /// Outward unit contact normal pointing from the obstacle surface toward the particle.
+    pub normal: Vec3,
+    /// Maximum penetration depth resolved across substeps in the tick (metres).
+    pub penetration: f32,
+    /// Contact point relative to the soft body's local origin.
+    pub local_point: Vec3,
+    /// Total impulse applied to the particle over the tick in N*s (`Vec3::ZERO` for sensors).
+    pub impulse: Vec3,
+    /// True if this contact came from a sensor shape.
+    pub is_sensor: bool,
+}
+
+/// Read-only contact manifold collected during the most recent soft-body tick.
+#[derive(Clone, Debug, Default)]
+pub struct SoftBodyManifold3d {
+    pub(crate) contacts: Vec<SoftBodyParticleContact3d>,
+}
+
+impl SoftBodyManifold3d {
+    /// Slice of per-particle rigid and sensor contacts recorded on the latest tick.
+    pub fn particle_contacts(&self) -> &[SoftBodyParticleContact3d] {
+        &self.contacts
+    }
+
+    /// Number of recorded contacts.
+    pub fn len(&self) -> usize {
+        self.contacts.len()
+    }
+
+    /// Returns true if no particle contacted any rigid or sensor shape on the latest tick.
+    pub fn is_empty(&self) -> bool {
+        self.contacts.is_empty()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.contacts.clear();
+    }
+
+    pub(crate) fn record(&mut self, entry: SoftBodyParticleContact3d) {
+        if let Some(existing) = self
+            .contacts
+            .iter_mut()
+            .find(|c| c.particle == entry.particle && c.shape == entry.shape)
+        {
+            existing.normal = entry.normal;
+            existing.penetration = max_f32(existing.penetration, entry.penetration);
+            existing.local_point = entry.local_point;
+            existing.impulse += entry.impulse;
+            existing.sub_shape_id = entry.sub_shape_id;
+            existing.is_sensor = entry.is_sensor;
+        } else {
+            self.contacts.push(entry);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CachedBody<P> {
+    id: BodyId,
+    body_type: BodyType,
+    was_awake: bool,
+    start_pos_world: P,
+    start_pos: Vec3,
+    start_com: Vec3,
+    start_rot: Quat,
+    start_lin_vel: Vec3,
+    start_ang_vel: Vec3,
+    prev_pos: Vec3,
+    prev_rot: Quat,
+    cur_pos: Vec3,
+    cur_rot: Quat,
+    local_com: Vec3,
+    cur_com: Vec3,
+    lin_vel: Vec3,
+    ang_vel: Vec3,
+    gravity_accel: Vec3,
+    kin_target: Option<(Vec3, Quat)>,
+    inv_mass: Vec3,
+    start_inv_i: SymMat3,
+    cur_inv_i: SymMat3,
+    accum_lin_impulse: Vec3,
+    accum_ang_impulse: Vec3,
+    has_impulse: bool,
+}
+
+impl<P: WorldPos3> CachedBody<P> {
+    fn sync_dynamic_pose(&mut self, t: f32, h: f32) {
+        let dv_acc = Vec3::new(
+            self.accum_lin_impulse.x * self.inv_mass.x,
+            self.accum_lin_impulse.y * self.inv_mass.y,
+            self.accum_lin_impulse.z * self.inv_mass.z,
+        );
+        let dw_acc = self.start_inv_i.mul_vec3(self.accum_ang_impulse);
+        let v_init = self.start_lin_vel + dv_acc;
+        let w_init = self.start_ang_vel + dw_acc;
+        self.lin_vel = v_init + self.gravity_accel * t;
+        self.ang_vel = w_init;
+        // Matches World3d's symplectic Euler integration over substeps of size h.
+        self.cur_com = self.start_com + v_init * t + self.gravity_accel * (0.5 * t * (t + h));
+        self.cur_rot = self.start_rot.integrate_angular_velocity(w_init, t);
+        self.cur_pos = self.cur_com - self.cur_rot.rotate(self.local_com);
+        let dq = self.cur_rot * self.start_rot.conjugate();
+        self.cur_inv_i = SymMat3::rotate_sym(Mat3::from_quat(dq), self.start_inv_i);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CachedShape {
+    body_id: BodyId,
+    shape_id: ShapeId,
+    body_idx: usize,
+    local_tf: Transform3,
+    friction: f32,
+    restitution: f32,
+    inv_mass_scale_soft: f32,
+    inv_mass_scale_rigid: f32,
+    is_sensor: bool,
+}
+
+#[derive(Clone, Copy)]
+struct PinRow {
+    body_id: BodyId,
+    body_idx: usize,
+    particle: usize,
+    local_anchor: Vec3,
+}
+
+/// Once-per-tick colliding leaf-shape cache and local rigid-body velocity accumulator.
+pub(crate) struct CollidingShapeCache<P: WorldPos3> {
+    bvh_shapes: Vec<ShapeId>,
+    bodies: Vec<CachedBody<P>>,
+    shapes: Vec<CachedShape>,
+    pin_rows: Vec<PinRow>,
+    cmd_buf: CommandBuffer3d<P>,
+}
+
+impl<P: WorldPos3> CollidingShapeCache<P> {
+    pub fn new(extension_id: u32, a: &SoftBodyAsset3d, c: SoftBodyConfig3d) -> Result<Self> {
+        let mut bvh_shapes = Vec::new();
+        bvh_shapes
+            .try_reserve(64)
+            .map_err(|_| PhysicsError::CapacityExceeded)?;
+        let mut bodies = Vec::new();
+        bodies
+            .try_reserve(64)
+            .map_err(|_| PhysicsError::CapacityExceeded)?;
+        let mut shapes = Vec::new();
+        shapes
+            .try_reserve(64)
+            .map_err(|_| PhysicsError::CapacityExceeded)?;
+        let mut pin_rows = Vec::new();
+        pin_rows
+            .try_reserve(a.particle_count().min(256))
+            .map_err(|_| PhysicsError::CapacityExceeded)?;
+        let mut cmd_buf = CommandBuffer3d::new(0, 0, u64::from(extension_id));
+        for _ in 0..16 {
+            cmd_buf.push(BodyId::NULL, BodyWrite3d::Wake);
+        }
+        cmd_buf.clear(0);
+        let _ = c;
+        Ok(Self {
+            bvh_shapes,
+            bodies,
+            shapes,
+            pin_rows,
+            cmd_buf,
+        })
+    }
+
+    pub fn has_any_moving_candidate(&self) -> bool {
+        self.bodies.iter().any(|rb| {
+            rb.body_type != BodyType::Static
+                && rb.was_awake
+                && (rb.kin_target.is_some()
+                    || rb.lin_vel != Vec3::ZERO
+                    || rb.ang_vel != Vec3::ZERO
+                    || rb.gravity_accel != Vec3::ZERO)
+        })
+    }
+
+    pub fn has_pinned_body_motion(&self) -> bool {
+        self.pin_rows.iter().any(|pr| {
+            let rb = &self.bodies[pr.body_idx];
+            rb.body_type != BodyType::Static
+                && rb.was_awake
+                && (rb.kin_target.is_some()
+                    || rb.lin_vel != Vec3::ZERO
+                    || rb.ang_vel != Vec3::ZERO
+                    || rb.gravity_accel != Vec3::ZERO)
+        })
+    }
+
+    /// Runs ONCE per tick: computes predicted soft-body AABB, queries `World3d` BVH4 using
+    /// `config.collision_filter`, checks awake moving bodies via per-body `|dp| + R * |dtheta|`
+    /// conservative motion bounds, validates via optional listener, and snapshots rigid mass/state.
+    #[allow(clippy::too_many_arguments)]
+    pub fn determine_colliding_shapes(
+        &mut self,
+        world: &World3dCore<P>,
         a: &SoftBodyAsset3d,
         c: SoftBodyConfig3d,
-        f: &mut Frame<P>,
-        w: &[f32],
+        f: &Frame<P>,
         dt: f32,
-        step: u32,
+        mut listener: Option<&mut (dyn SoftBodyContactListener + '_)>,
     ) -> Result {
-        let h = dt / c.substeps as f32;
-        let t = h * step as f32;
-        self.rows.clear();
-        f.contacts.fill(Contact::default());
+        self.bvh_shapes.clear();
+        self.bodies.clear();
+        self.shapes.clear();
+        self.pin_rows.clear();
+
         if !c.enable_rigid_coupling {
             return Ok(());
         }
-        // A previous impulse can wake a sleeping island and move its proxies.
-        if world.query_view().is_err() {
-            world.sync_queries()?;
-        }
-        // Query a single published epoch, including enough reach for pending translations.
         let view = world.query_view()?;
-        let mut reach = 0.;
-        view.visit_bodies(|id, pose| {
-            let d = if let Some(target) = view.pending_kinematic_target(id) {
-                target.p.sub_to_f32(pose.p)
-            } else {
-                view.body_velocity(id).unwrap_or_default().0 * dt
-            };
-            reach = max_f32(reach, d.length());
-        });
-        view.visit_shapes(|_, owner, desc| {
-            let Some(end) = view.pending_kinematic_target(owner) else {
-                return;
-            };
-            let Some(start) = view.body_transform(owner) else {
-                return;
-            };
-            let dq = start.q.inv_mul(end.q);
-            let angle = 2. * atan2(Vec3::new(dq.x, dq.y, dq.z).length(), abs_f32(dq.w));
-            let aabb = desc.shape.compute_aabb(desc.local_transform);
-            let radius = aabb.max.abs().max(aabb.min.abs()).length();
-            reach = max_f32(reach, radius * angle);
-        });
-        reach += world.gravity().length() * dt * dt;
+
+        // 1. Validate and register all Pin::Body anchors first.
         for (i, &pin) in f.pins.iter().enumerate() {
-            match pin {
-                Pin::Fixed(_) => continue,
-                Pin::Body(body, local) => {
-                    let pose = view
-                        .body_transform(body)
-                        .ok_or(PhysicsError::InvalidHandle)?;
-                    require(view.is_body_enabled(body) == Some(true))?;
-                    self.rows.push(Row {
-                        body,
-                        i,
-                        point: pose.p.add_f32(pose.q.rotate(local)),
-                        normal: None,
-                    });
-                    continue;
-                }
-                Pin::Free => {}
-            }
-            if view.body_count() == 0 {
-                continue;
-            }
-            let p = f.origin.add_f32(f.x[i]);
-            let r = a.radii[i] + c.collision_margin;
-            let radius = r + reach + (f.x[i] - f.previous[i]).length();
-            let mut filter = QueryFilter3d {
-                sensor_mode: SensorMode::Exclude,
-                ..QueryFilter3d::ALL
-            };
-            for slot in 0..c.max_rigid_contacts_per_particle {
-                let Some(hit) = view.project_point(p, radius, filter)? else {
-                    break;
-                };
-                self.rows.push(Row {
-                    body: hit.body,
-                    i,
-                    point: hit.point,
-                    normal: Some(hit.normal),
+            if let Pin::Body(body, local_anchor) = pin {
+                view.body_transform(body)
+                    .ok_or(PhysicsError::InvalidHandle)?;
+                require(view.is_body_enabled(body) == Some(true))?;
+                let body_idx = self.register_body_stub(body);
+                self.pin_rows.push(PinRow {
+                    body_id: body,
+                    body_idx,
+                    particle: i,
+                    local_anchor,
                 });
-                if slot < filter.excluded_bodies.len() {
-                    filter.excluded_bodies[slot] = Some(hit.body);
-                }
             }
         }
-        // Sequential impulses in a total order. Each row sees the previously applied
-        // angular and linear response, including rows touching the same rigid body.
-        self.rows.sort_unstable_by_key(|r| (r.body, r.i));
-        for row in &self.rows {
-            let Row {
-                body,
-                i,
-                point,
-                normal,
-            } = *row;
-            let dynamic = world.body_type(body) == Some(BodyType::Dynamic);
-            let target = world.pending_kinematic_target(body);
-            let velocity = if dynamic || target.is_some() {
-                world.try_free_velocity_at_point(body, point, dt)?
+
+        // 2. Compute predicted world AABB of the soft body for the full tick.
+        let g_eff = world.gravity() * c.gravity_scale;
+        let g_disp = g_eff * (0.5 * dt * dt);
+        let mut lo = Vec3::splat(f32::INFINITY);
+        let mut hi = Vec3::splat(f32::NEG_INFINITY);
+        for i in 0..f.x.len() {
+            let pad = Vec3::splat(a.radii[i] + c.collision_margin + c.triangle_thickness);
+            let p0 = f.x[i];
+            let p1 = if matches!(f.pins[i], Pin::Fixed(_)) {
+                p0
             } else {
-                world.try_velocity_at_point(body, point)?
+                p0 + f.velocity[i] * dt + g_disp
             };
-            let mass = |n| {
-                if dynamic {
-                    world.try_inverse_mass_at_point(body, point, n)
-                } else {
-                    Ok(0.)
-                }
-            };
-            // A prescribed rotation can move an anchor through a large arc.
-            // Evaluate its pose directly instead of extrapolating the tangent.
-            let predicted = if let (Some(end), Pin::Body(_, local)) = (target, f.pins[i]) {
-                let start = world
-                    .body_transform(body)
-                    .ok_or(PhysicsError::InvalidHandle)?;
-                let u = step as f32 / c.substeps as f32;
-                let rotation = if step == c.substeps {
-                    end.q
-                } else {
-                    start.q.slerp(end.q, u)
+            lo = lo.min(p0 - pad).min(p1 - pad);
+            hi = hi.max(p0 + pad).max(p1 + pad);
+        }
+        if f.skinned_initialized {
+            let pad = Vec3::splat(a.max_radius + c.collision_margin);
+            for &sp in &f.skinned_curr {
+                lo = lo.min(sp - pad);
+                hi = hi.max(sp + pad);
+            }
+        }
+        if !lo.is_finite() || !hi.is_finite() {
+            return Ok(());
+        }
+        let sb_world_aabb = f.origin.conservative_world_aabb(Aabb3::new(lo, hi));
+
+        // 3. BVH4 broadphase query ONCE for static/sleeping/overlapping t=0 shapes (incl. planes & chunks).
+        let qf = QueryFilter3d {
+            collision: c.collision_filter,
+            sensor_mode: if listener.is_some() {
+                SensorMode::Include
+            } else {
+                SensorMode::Exclude
+            },
+            ..QueryFilter3d::ALL
+        };
+        view.query_aabb(sb_world_aabb, qf, &mut self.bvh_shapes)?;
+
+        // 4. Resolve (ShapeId -> BodyId) for BVH hits AND check awake moving bodies with per-body
+        //    conservative motion bound `|dp| + R * |dtheta|` (never global max reach!).
+        let world_g = world.gravity();
+        let has_listener = listener.is_some();
+        view.visit_shapes(|sid, owner, desc| {
+            let in_bvh = self.bvh_shapes.binary_search(&sid).is_ok();
+            if !in_bvh {
+                // Static and sleeping shapes never move during `dt`: if not in BVH, they cannot collide.
+                let Some(btype) = view.body_type(owner) else {
+                    return;
                 };
-                start.p.sub_to_f32(f.origin)
-                    + end.p.sub_to_f32(start.p) * u
-                    + rotation.rotate(local)
-            } else if dynamic {
-                // The host has not integrated this frame yet. Integrate the
-                // rigid free-flight trajectory to the same substep time as
-                // the particle, instead of using the full-frame end velocity.
-                let (v0, _) = world
-                    .body_velocity(body)
-                    .ok_or(PhysicsError::InvalidHandle)?;
-                let acceleration = world.gravity() * world.body_gravity_scale(body).unwrap_or(0.);
-                point.sub_to_f32(f.origin) + v0 * t + acceleration * (0.5 * t * t)
-            } else {
-                point.sub_to_f32(f.origin) + velocity * t
-            };
-            let offset = predicted - f.x[i];
-            // A rigid impulse acts over elapsed host prediction time t, whereas the
-            // particle is corrected over h. Dividing position lambda by h gives impulse.
-            let impulse = if let Some(n) = normal {
-                let depth = a.radii[i] + c.collision_margin + offset.dot(n);
-                if depth <= 0. {
-                    continue;
+                if btype == BodyType::Static
+                    || view.is_body_enabled(owner) != Some(true)
+                    || view.is_body_awake(owner) != Some(true)
+                {
+                    return;
                 }
-                let rel = (f.x[i] - f.previous[i]) * (1. / h) - velocity;
-                let vn = rel.dot(n);
-                let inv = mass(n)?;
-                let push = depth / (w[i] * h + inv * t + c.contact_compliance / h);
-                // A late impact only penetrates for a fraction of h. Enforce
-                // the separating speed without adding a second depenetration.
-                let normal_impulse = if vn < -0.2 && c.restitution > 0. {
-                    max_f32(push, (1. + c.restitution) * (-vn) / (w[i] + inv))
-                } else {
-                    push
+                if !c.collision_filter.matches(desc.filter) {
+                    return;
+                }
+                if desc.is_sensor && !has_listener {
+                    return;
+                }
+                let Some(pose0) = view.body_transform(owner) else {
+                    return;
                 };
-                let tangent = rel - n * vn;
-                let speed = tangent.length();
-                let mut j = n * normal_impulse;
-                if speed > 1e-10 && c.friction > 0. {
-                    let dir = tangent * (1. / speed);
-                    j -= dir * min_f32(c.friction * normal_impulse, speed / (w[i] + mass(dir)?));
+                if !matches!(desc.shape.baked(), Shape3d::HalfSpace(_)) {
+                    let local_aabb = desc.shape.compute_aabb(desc.local_transform);
+                    let radius_r = local_aabb.max.abs().max(local_aabb.min.abs()).length();
+                    let (dp_len, dtheta) = if let Some(target) =
+                        view.pending_kinematic_target(owner)
+                    {
+                        let dp = target.p.sub_to_f32(pose0.p).length();
+                        let dq = pose0.q.inv_mul(target.q);
+                        let ang = 2.0 * atan2(Vec3::new(dq.x, dq.y, dq.z).length(), abs_f32(dq.w));
+                        (dp, ang)
+                    } else {
+                        let (v0, w0) = view.body_velocity(owner).unwrap_or_default();
+                        let (v1, w1) = view
+                            .try_predicted_step_velocity(owner, dt)
+                            .unwrap_or((v0, w0));
+                        let g_acc = if btype == BodyType::Dynamic {
+                            world_g * view.body_gravity_scale(owner).unwrap_or(0.0)
+                        } else {
+                            Vec3::ZERO
+                        };
+                        let dp =
+                            max_f32(v0.length(), v1.length()) * dt + 0.5 * g_acc.length() * dt * dt;
+                        let ang = max_f32(w0.length(), w1.length()) * dt;
+                        (dp, ang)
+                    };
+                    // Conservative per-body swept bound: |Δp| + R * |Δθ| (CPR-P1-16).
+                    let motion = dp_len + radius_r * dtheta + 1e-4;
+                    let shape_t0 =
+                        pose0
+                            .p
+                            .conservative_world_aabb(desc.shape.compute_aabb(Transform3 {
+                                p: pose0.q.rotate(desc.local_transform.p),
+                                q: pose0.q * desc.local_transform.q,
+                            }));
+                    let pad = Vec3::splat(motion);
+                    let swept = Aabb3::new(shape_t0.min - pad, shape_t0.max + pad);
+                    if !swept.intersects(sb_world_aabb) {
+                        return;
+                    }
                 }
-                j
-            } else {
-                let n = offset.normalize_or_zero();
-                if n == Vec3::ZERO {
-                    continue;
+            }
+
+            let mut settings = SoftBodyContactSettings {
+                inv_mass_scale_soft: 1.0,
+                inv_mass_scale_rigid: 1.0,
+                friction: sqrt_f32(c.friction) * sqrt_f32(max_f32(0.0, desc.friction)),
+                restitution: max_f32(c.restitution, clamp_f32(desc.restitution, 0.0, 1.0)),
+                is_sensor: desc.is_sensor,
+            };
+            if let Some(l) = listener.as_deref_mut() {
+                if !l.on_validate(owner, sid, &mut settings) {
+                    return;
                 }
-                offset * (1. / (w[i] * h + mass(n)? * t))
-            };
-            finite(impulse.is_finite())?;
-            f.x[i] += impulse * (h * w[i]);
-            f.contacts[i] = Contact {
-                body,
-                witness: point.sub_to_f32(f.origin),
-                impulse,
-            };
-            // The point API includes (point - COM) cross impulse. Adding a separate
-            // angular impulse here would apply the same moment twice.
-            if dynamic && impulse != Vec3::ZERO {
-                world.apply_impulse_at_point(body, -impulse, point)?;
+                settings.inv_mass_scale_soft = if settings.inv_mass_scale_soft.is_finite() {
+                    max_f32(0.0, settings.inv_mass_scale_soft)
+                } else {
+                    0.0
+                };
+                settings.inv_mass_scale_rigid = if settings.inv_mass_scale_rigid.is_finite() {
+                    max_f32(0.0, settings.inv_mass_scale_rigid)
+                } else {
+                    0.0
+                };
+                settings.friction = if settings.friction.is_finite() {
+                    max_f32(0.0, settings.friction)
+                } else {
+                    0.0
+                };
+                settings.restitution = if settings.restitution.is_finite() {
+                    clamp_f32(settings.restitution, 0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let btype = view.body_type(owner).unwrap_or(BodyType::Static);
+                if !settings.is_sensor
+                    && settings.inv_mass_scale_soft == 0.0
+                    && (btype != BodyType::Dynamic || settings.inv_mass_scale_rigid == 0.0)
+                {
+                    return;
+                }
+            }
+
+            let body_idx = self.register_body_stub(owner);
+            self.shapes.push(CachedShape {
+                body_id: owner,
+                shape_id: sid,
+                body_idx,
+                local_tf: desc.local_transform,
+                friction: settings.friction,
+                restitution: settings.restitution,
+                inv_mass_scale_soft: settings.inv_mass_scale_soft,
+                inv_mass_scale_rigid: settings.inv_mass_scale_rigid,
+                is_sensor: settings.is_sensor,
+            });
+        });
+
+        // 5. Canonical total ordering by (BodyId, ShapeId) for bit-exact determinism.
+        self.bodies.sort_unstable_by_key(|b| b.id);
+        for sh in &mut self.shapes {
+            sh.body_idx = self
+                .bodies
+                .binary_search_by_key(&sh.body_id, |b| b.id)
+                .unwrap_or(0);
+        }
+        for pr in &mut self.pin_rows {
+            pr.body_idx = self
+                .bodies
+                .binary_search_by_key(&pr.body_id, |b| b.id)
+                .unwrap_or(0);
+        }
+        self.shapes
+            .sort_unstable_by_key(|s| (s.body_id, s.shape_id));
+        self.pin_rows
+            .sort_unstable_by_key(|p| (p.body_id, p.particle));
+
+        // 6. Populate rigid body kinematic/dynamic state and exact mass/COM/inertia properties.
+        for rb in &mut self.bodies {
+            let pose0 = view
+                .body_transform(rb.id)
+                .ok_or(PhysicsError::InvalidHandle)?;
+            let btype = view.body_type(rb.id).ok_or(PhysicsError::InvalidHandle)?;
+            let was_awake = view.is_body_awake(rb.id) == Some(true);
+            let start_pos = pose0.p.sub_to_f32(f.origin);
+            finite(start_pos.is_finite())?;
+
+            rb.body_type = btype;
+            rb.was_awake = was_awake;
+            rb.start_pos_world = pose0.p;
+            rb.start_pos = start_pos;
+            rb.start_com = start_pos;
+            rb.start_rot = pose0.q;
+            rb.start_lin_vel = Vec3::ZERO;
+            rb.start_ang_vel = Vec3::ZERO;
+            rb.prev_pos = start_pos;
+            rb.prev_rot = pose0.q;
+            rb.cur_pos = start_pos;
+            rb.cur_rot = pose0.q;
+            rb.local_com = Vec3::ZERO;
+            rb.cur_com = start_pos;
+            rb.lin_vel = Vec3::ZERO;
+            rb.ang_vel = Vec3::ZERO;
+            rb.gravity_accel = Vec3::ZERO;
+            rb.kin_target = None;
+            rb.inv_mass = Vec3::ZERO;
+            rb.start_inv_i = SymMat3::ZERO;
+            rb.cur_inv_i = SymMat3::ZERO;
+            rb.accum_lin_impulse = Vec3::ZERO;
+            rb.accum_ang_impulse = Vec3::ZERO;
+            rb.has_impulse = false;
+
+            match btype {
+                BodyType::Static => {}
+                BodyType::Kinematic => {
+                    if let Some(target) = view.pending_kinematic_target(rb.id) {
+                        let end_pos = target.p.sub_to_f32(f.origin);
+                        finite(end_pos.is_finite())?;
+                        rb.kin_target = Some((end_pos, target.q));
+                        let (lv, av) = view.try_predicted_step_velocity(rb.id, dt)?;
+                        rb.start_lin_vel = lv;
+                        rb.start_ang_vel = av;
+                        rb.lin_vel = lv;
+                        rb.ang_vel = av;
+                    } else if was_awake {
+                        let (lv, av) = view.body_velocity(rb.id).unwrap_or_default();
+                        rb.start_lin_vel = lv;
+                        rb.start_ang_vel = av;
+                        rb.lin_vel = lv;
+                        rb.ang_vel = av;
+                    }
+                }
+                BodyType::Dynamic => {
+                    let (com_offset, inv_mass, inv_i) =
+                        probe_dynamic_mass_properties(world, rb.id, pose0.p)?;
+                    rb.local_com = pose0.q.inv_rotate(com_offset);
+                    rb.start_com = start_pos + com_offset;
+                    rb.cur_com = rb.start_com;
+                    rb.inv_mass = inv_mass;
+                    rb.start_inv_i = inv_i;
+                    rb.cur_inv_i = inv_i;
+                    if was_awake {
+                        let (lv, av) = view.body_velocity(rb.id).unwrap_or_default();
+                        rb.start_lin_vel = lv;
+                        rb.start_ang_vel = av;
+                        rb.lin_vel = lv;
+                        rb.ang_vel = av;
+                        let g_scale = view.body_gravity_scale(rb.id).unwrap_or(0.0);
+                        let locks = view.body_locked_axes(rb.id).unwrap_or(LockedAxes3d::NONE);
+                        rb.gravity_accel = mask_translation(world_g * g_scale, locks);
+                    }
+                }
             }
         }
         Ok(())
     }
+
+    fn register_body_stub(&mut self, id: BodyId) -> usize {
+        if let Some(idx) = self.bodies.iter().position(|b| b.id == id) {
+            return idx;
+        }
+        let idx = self.bodies.len();
+        self.bodies.push(CachedBody {
+            id,
+            body_type: BodyType::Static,
+            was_awake: false,
+            start_pos_world: P::default(),
+            start_pos: Vec3::ZERO,
+            start_com: Vec3::ZERO,
+            start_rot: Quat::IDENTITY,
+            start_lin_vel: Vec3::ZERO,
+            start_ang_vel: Vec3::ZERO,
+            prev_pos: Vec3::ZERO,
+            prev_rot: Quat::IDENTITY,
+            cur_pos: Vec3::ZERO,
+            cur_rot: Quat::IDENTITY,
+            local_com: Vec3::ZERO,
+            cur_com: Vec3::ZERO,
+            lin_vel: Vec3::ZERO,
+            ang_vel: Vec3::ZERO,
+            gravity_accel: Vec3::ZERO,
+            kin_target: None,
+            inv_mass: Vec3::ZERO,
+            start_inv_i: SymMat3::ZERO,
+            cur_inv_i: SymMat3::ZERO,
+            accum_lin_impulse: Vec3::ZERO,
+            accum_ang_impulse: Vec3::ZERO,
+            has_impulse: false,
+        });
+        idx
+    }
+
+    /// Advances cached rigid body predicted poses to substep time `t = step * h`.
+    pub fn advance_substep(&mut self, step: u32, substeps: u32, h: f32) {
+        let u = step as f32 / substeps as f32;
+        let t = step as f32 * h;
+        for rb in &mut self.bodies {
+            rb.prev_pos = rb.cur_pos;
+            rb.prev_rot = rb.cur_rot;
+            match rb.body_type {
+                BodyType::Static => {}
+                BodyType::Kinematic => {
+                    if let Some((end_p, end_q)) = rb.kin_target {
+                        rb.cur_pos = rb.start_pos + (end_p - rb.start_pos) * u;
+                        rb.cur_rot = if step == substeps {
+                            end_q
+                        } else {
+                            rb.start_rot.slerp(end_q, u)
+                        };
+                        rb.cur_com = rb.cur_pos;
+                    } else if rb.was_awake {
+                        rb.cur_pos = rb.start_pos + rb.start_lin_vel * t;
+                        rb.cur_rot = rb.start_rot.integrate_angular_velocity(rb.start_ang_vel, t);
+                        rb.cur_com = rb.cur_pos;
+                    }
+                }
+                BodyType::Dynamic => {
+                    if rb.was_awake || rb.has_impulse {
+                        rb.sync_dynamic_pose(t, h);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Solves bilateral `Pin::Body` attachments with exact rotated anchors and 3x3 effective mass `K`.
+    /// Accounts for tick-end impulse flush acting across elapsed time `t = step * h` so the
+    /// particle meets the rigid body's exact post-host-step anchor with near-zero gap.
+    pub fn solve_pins(&mut self, f: &mut Frame<P>, w: &[f32], step: u32, h: f32) -> Result {
+        if self.pin_rows.is_empty() {
+            return Ok(());
+        }
+        let t = step as f32 * h;
+        for pr in &self.pin_rows {
+            let i = pr.particle;
+            let w_p = w[i];
+            let rb = &mut self.bodies[pr.body_idx];
+            let anchor = rb.cur_pos + rb.cur_rot.rotate(pr.local_anchor);
+
+            if rb.body_type != BodyType::Dynamic {
+                f.x[i] = anchor;
+                continue;
+            }
+            let r2 = anchor - rb.cur_com;
+            let offset = anchor - f.x[i];
+            if offset == Vec3::ZERO {
+                continue;
+            }
+            // Position compliance K_pos = (w_p * h) * I + t * (M_inv + [r2]x^T I^-1 [r2]x)
+            // because tick-end impulse flush shifts v(0+) and integrates over `t` in World3d::step.
+            let col = |e: Vec3| {
+                let k_rb = Vec3::new(
+                    e.x * rb.inv_mass.x,
+                    e.y * rb.inv_mass.y,
+                    e.z * rb.inv_mass.z,
+                ) + rb.cur_inv_i.mul_vec3(r2.cross(e)).cross(r2);
+                e * (w_p * h) + k_rb * t
+            };
+            let cx = col(Vec3::X);
+            let cy = col(Vec3::Y);
+            let cz = col(Vec3::Z);
+            let k_pos = SymMat3 {
+                xx: cx.x,
+                xy: cx.y,
+                xz: cx.z,
+                yy: cy.y,
+                yz: cy.z,
+                zz: cz.z,
+            };
+            let j = k_pos.inverse_or_zero().mul_vec3(offset);
+            finite(j.is_finite())?;
+            if j == Vec3::ZERO {
+                continue;
+            }
+            f.x[i] += j * (w_p * h);
+
+            let j_rb = -j;
+            let l_rb = r2.cross(j_rb);
+            rb.accum_lin_impulse += j_rb;
+            rb.accum_ang_impulse += l_rb;
+            rb.has_impulse = true;
+            rb.sync_dynamic_pose(t, h);
+        }
+        Ok(())
+    }
+
+    /// Split-Impulse Contact Resolution (P0-SB1 + P0-SB3 + P1-SB9):
+    /// Called AFTER `v = (x - previous) / h` so position projection NEVER pollutes velocities.
+    /// Resolves signed deep penetration, QBVH-pruned single-sided triangles, velocity-level
+    /// normal impulse, gravity-adaptive restitution, Coulomb friction, and face CCD.
+    #[allow(clippy::too_many_arguments)]
+    pub fn solve_contacts(
+        &mut self,
+        world: &World3dCore<P>,
+        a: &SoftBodyAsset3d,
+        c: SoftBodyConfig3d,
+        f: &mut Frame<P>,
+        w: &[f32],
+        h: f32,
+        manifold: &mut SoftBodyManifold3d,
+    ) -> Result {
+        if !c.enable_rigid_coupling || self.shapes.is_empty() {
+            return Ok(());
+        }
+        let simd_mode = world.config().simd_mode;
+        let restitution_threshold = -2.0 * (world.gravity() * c.gravity_scale).length() * h;
+
+        for i in 0..f.x.len() {
+            if matches!(f.pins[i], Pin::Fixed(_) | Pin::Body(_, _)) || w[i] <= 0.0 {
+                continue;
+            }
+            let r = a.radii[i] + c.collision_margin;
+            let mut solid_hits = 0usize;
+
+            for cs_idx in 0..self.shapes.len() {
+                let cs = self.shapes[cs_idx];
+                let Some(desc) = world.shape(cs.shape_id) else {
+                    continue;
+                };
+                let hit = {
+                    let rb = &self.bodies[cs.body_idx];
+                    collide_vertex_against_cached(
+                        &desc.shape,
+                        rb,
+                        cs.local_tf,
+                        f.origin,
+                        f.x[i],
+                        r,
+                        c.triangle_thickness,
+                        simd_mode,
+                    )
+                };
+                let Some(hit) = hit else {
+                    continue;
+                };
+
+                if cs.is_sensor {
+                    manifold.record(SoftBodyParticleContact3d {
+                        particle: i,
+                        body: cs.body_id,
+                        shape: cs.shape_id,
+                        sub_shape_id: hit.sub_shape_id,
+                        normal: hit.normal,
+                        penetration: hit.penetration,
+                        local_point: f.x[i],
+                        impulse: Vec3::ZERO,
+                        is_sensor: true,
+                    });
+                    continue;
+                }
+                if solid_hits >= c.max_rigid_contacts_per_particle {
+                    continue;
+                }
+                solid_hits += 1;
+
+                let n = hit.normal;
+                let depth = hit.penetration;
+                let w_p = w[i] * cs.inv_mass_scale_soft;
+
+                // 1. PURE POSITION PROJECTION (does NOT pollute f.velocity[i]!).
+                if w_p > 0.0 {
+                    let push = if c.contact_compliance > 0.0 {
+                        let alpha = c.contact_compliance / (h * h);
+                        depth * (w_p / (w_p + alpha))
+                    } else {
+                        depth
+                    };
+                    f.x[i] = (f.x[i] + n * push).flush_subnormal();
+                }
+
+                // 2. INDEPENDENT VELOCITY-LEVEL IMPULSE (normal + gravity-adaptive restitution + Coulomb friction).
+                let rb = &mut self.bodies[cs.body_idx];
+                let contact_point = f.x[i] - n * r;
+                let r2 = contact_point - rb.cur_com;
+                let v_rb = if rb.body_type == BodyType::Static {
+                    Vec3::ZERO
+                } else {
+                    rb.lin_vel + rb.ang_vel.cross(r2)
+                };
+                let v_rel = f.velocity[i] - v_rb;
+                let vn = v_rel.dot(n);
+                let v_tan = v_rel - n * vn;
+                let vt_len = v_tan.length();
+
+                let dyn_active = rb.body_type == BodyType::Dynamic && cs.inv_mass_scale_rigid > 0.0;
+                let rigid_inv_mass_along = |dir: Vec3, rb: &CachedBody<P>| -> f32 {
+                    if !dyn_active {
+                        return 0.0;
+                    }
+                    let rxn = r2.cross(dir);
+                    let lin = dir.x * dir.x * rb.inv_mass.x
+                        + dir.y * dir.y * rb.inv_mass.y
+                        + dir.z * dir.z * rb.inv_mass.z;
+                    let ang = rxn.dot(rb.cur_inv_i.mul_vec3(rxn));
+                    (lin + ang) * cs.inv_mass_scale_rigid
+                };
+
+                let w_rb_n = rigid_inv_mass_along(n, rb);
+                let w_eff_n = w_p + w_rb_n;
+                let mut j_total = Vec3::ZERO;
+
+                if vn < 0.0 && w_eff_n > 1e-30 {
+                    let e = if vn < restitution_threshold && cs.restitution > 0.0 {
+                        cs.restitution
+                    } else {
+                        0.0
+                    };
+                    let jn_base = -vn / w_eff_n;
+                    let jn = (1.0 + e) * jn_base;
+                    j_total = n * jn;
+
+                    if vt_len > 1e-10 && cs.friction > 0.0 {
+                        let t_dir = v_tan * (1.0 / vt_len);
+                        let w_eff_t = w_p + rigid_inv_mass_along(t_dir, rb);
+                        if w_eff_t > 1e-30 {
+                            let jt = min_f32(cs.friction * jn_base, vt_len / w_eff_t);
+                            j_total -= t_dir * jt;
+                        }
+                    }
+                }
+                finite(j_total.is_finite())?;
+
+                if j_total != Vec3::ZERO {
+                    f.velocity[i] = (f.velocity[i] + j_total * w_p).flush_subnormal();
+                    if dyn_active {
+                        let j_rb = -j_total * cs.inv_mass_scale_rigid;
+                        let l_rb = r2.cross(j_rb);
+                        rb.lin_vel += Vec3::new(
+                            j_rb.x * rb.inv_mass.x,
+                            j_rb.y * rb.inv_mass.y,
+                            j_rb.z * rb.inv_mass.z,
+                        );
+                        rb.ang_vel += rb.cur_inv_i.mul_vec3(l_rb);
+                        rb.accum_lin_impulse += j_rb;
+                        rb.accum_ang_impulse += l_rb;
+                        rb.has_impulse = true;
+                    }
+                }
+
+                manifold.record(SoftBodyParticleContact3d {
+                    particle: i,
+                    body: cs.body_id,
+                    shape: cs.shape_id,
+                    sub_shape_id: hit.sub_shape_id,
+                    normal: n,
+                    penetration: depth,
+                    local_point: contact_point,
+                    impulse: j_total,
+                    is_sensor: false,
+                });
+            }
+        }
+
+        // 3. Moving-rigid vs surface-face CCD so fast bullets cannot slip between mesh vertices.
+        if !a.faces.is_empty() {
+            self.solve_face_ccd(world, a, c, f, w, h, restitution_threshold, manifold)?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn solve_face_ccd(
+        &mut self,
+        world: &World3dCore<P>,
+        a: &SoftBodyAsset3d,
+        c: SoftBodyConfig3d,
+        f: &mut Frame<P>,
+        w: &[f32],
+        h: f32,
+        restitution_threshold: f32,
+        manifold: &mut SoftBodyManifold3d,
+    ) -> Result {
+        for cs_idx in 0..self.shapes.len() {
+            let cs = self.shapes[cs_idx];
+            if cs.is_sensor {
+                continue;
+            }
+            let Some(desc) = world.shape(cs.shape_id) else {
+                continue;
+            };
+            let Some((local_center, shape_radius)) = convex_sweep_sphere(&desc.shape) else {
+                continue;
+            };
+            let (s0, s1) = {
+                let rb = &self.bodies[cs.body_idx];
+                if rb.body_type == BodyType::Static || !rb.was_awake {
+                    continue;
+                }
+                let p0 = rb.prev_pos
+                    + rb.prev_rot
+                        .rotate(cs.local_tf.transform_point(local_center));
+                let p1 = rb.cur_pos + rb.cur_rot.rotate(cs.local_tf.transform_point(local_center));
+                (p0, p1)
+            };
+            let disp = s1 - s0;
+            if disp.length_squared() < 1e-12 {
+                continue;
+            }
+            let r_eff = shape_radius + c.collision_margin;
+            let pad = Vec3::splat(r_eff);
+            let sweep_lo = s0.min(s1) - pad;
+            let sweep_hi = s0.max(s1) + pad;
+
+            for &[i0, i1, i2] in &a.faces {
+                if w[i0] == 0.0 && w[i1] == 0.0 && w[i2] == 0.0 {
+                    continue;
+                }
+                // Never CCD-collide a rigid body against a surface face pinned to that same body.
+                if [i0, i1, i2]
+                    .into_iter()
+                    .any(|vi| matches!(f.pins[vi], Pin::Body(b, _) if b == cs.body_id))
+                {
+                    continue;
+                }
+                let p0 = f.x[i0];
+                let p1 = f.x[i1];
+                let p2 = f.x[i2];
+                let tri_lo = p0.min(p1).min(p2);
+                let tri_hi = p0.max(p1).max(p2);
+                if tri_hi.x < sweep_lo.x
+                    || tri_lo.x > sweep_hi.x
+                    || tri_hi.y < sweep_lo.y
+                    || tri_lo.y > sweep_hi.y
+                    || tri_hi.z < sweep_lo.z
+                    || tri_lo.z > sweep_hi.z
+                {
+                    continue;
+                }
+                let cross = (p1 - p0).cross(p2 - p0);
+                let area2 = cross.length();
+                if area2 < 1e-12 {
+                    continue;
+                }
+                let n_face = cross * (1.0 / area2);
+                let v_avg = (f.velocity[i0] + f.velocity[i1] + f.velocity[i2]) * (1.0 / 3.0);
+                let rel_disp = disp - v_avg * h;
+                let dir_dot = rel_disp.dot(n_face);
+                let (n_hit, speed_along) = if dir_dot >= 0.0 {
+                    (n_face, dir_dot)
+                } else {
+                    (-n_face, -dir_dot)
+                };
+                if speed_along < 1e-8 {
+                    continue;
+                }
+                // Check whether the swept sphere approaches or crosses the triangle plane.
+                let d0 = (s0 - p0).dot(n_hit);
+                let d1 = (s0 + rel_disp - p0).dot(n_hit);
+                // Sphere was on the incoming side (or touching) and penetrated/crossed during h.
+                if d0 > r_eff || d1 < -r_eff {
+                    continue;
+                }
+                let t_plane = clamp_f32(-d0 / speed_along, 0.0, 1.0);
+                let q = s0 + rel_disp * t_plane;
+                let (bary, closest) = closest_barycentric_on_triangle(q, p0, p1, p2);
+                if (q - closest).length_squared() > r_eff * r_eff {
+                    continue;
+                }
+
+                let rb = &mut self.bodies[cs.body_idx];
+                let r2 = closest - rb.cur_com;
+                let v_rb = rb.lin_vel + rb.ang_vel.cross(r2);
+                let v_tri =
+                    f.velocity[i0] * bary[0] + f.velocity[i1] * bary[1] + f.velocity[i2] * bary[2];
+                let vn = (v_tri - v_rb).dot(n_hit);
+                if vn >= 0.0 {
+                    continue;
+                }
+
+                let w_tri = (bary[0] * bary[0] * w[i0]
+                    + bary[1] * bary[1] * w[i1]
+                    + bary[2] * bary[2] * w[i2])
+                    * cs.inv_mass_scale_soft;
+                let dyn_active = rb.body_type == BodyType::Dynamic && cs.inv_mass_scale_rigid > 0.0;
+                let w_rb_n = if dyn_active {
+                    let rxn = r2.cross(n_hit);
+                    let lin = n_hit.x * n_hit.x * rb.inv_mass.x
+                        + n_hit.y * n_hit.y * rb.inv_mass.y
+                        + n_hit.z * n_hit.z * rb.inv_mass.z;
+                    let ang = rxn.dot(rb.cur_inv_i.mul_vec3(rxn));
+                    (lin + ang) * cs.inv_mass_scale_rigid
+                } else {
+                    0.0
+                };
+                let w_eff = w_tri + w_rb_n;
+                if w_eff <= 1e-30 {
+                    continue;
+                }
+                let e = if vn < restitution_threshold && cs.restitution > 0.0 {
+                    cs.restitution
+                } else {
+                    0.0
+                };
+                let jn = -(1.0 + e) * vn / w_eff;
+                let j_vec = n_hit * jn;
+                finite(j_vec.is_finite())?;
+
+                // Pure position separation along n_hit so the bullet stays behind the cloth face.
+                let pen = max_f32(0.0, d1 + r_eff);
+                let push_scale = pen / w_eff;
+                let verts = [i0, i1, i2];
+                for k in 0..3 {
+                    let vi = verts[k];
+                    if w[vi] > 0.0 && cs.inv_mass_scale_soft > 0.0 {
+                        let wk = bary[k] * w[vi] * cs.inv_mass_scale_soft;
+                        f.x[vi] = (f.x[vi] + n_hit * (push_scale * wk)).flush_subnormal();
+                        f.velocity[vi] = (f.velocity[vi] + j_vec * wk).flush_subnormal();
+                    }
+                }
+                if dyn_active {
+                    let j_rb = -j_vec * cs.inv_mass_scale_rigid;
+                    let l_rb = r2.cross(j_rb);
+                    let dv = Vec3::new(
+                        j_rb.x * rb.inv_mass.x,
+                        j_rb.y * rb.inv_mass.y,
+                        j_rb.z * rb.inv_mass.z,
+                    );
+                    rb.lin_vel += dv;
+                    rb.ang_vel += rb.cur_inv_i.mul_vec3(l_rb);
+                    // Pull predicted center back to the impact surface for subsequent substeps.
+                    rb.cur_com -= n_hit * (push_scale * w_rb_n);
+                    rb.cur_pos = rb.cur_com - rb.cur_rot.rotate(rb.local_com);
+                    rb.accum_lin_impulse += j_rb;
+                    rb.accum_ang_impulse += l_rb;
+                    rb.has_impulse = true;
+                }
+                manifold.record(SoftBodyParticleContact3d {
+                    particle: i0,
+                    body: cs.body_id,
+                    shape: cs.shape_id,
+                    sub_shape_id: 0,
+                    normal: n_hit,
+                    penetration: pen,
+                    local_point: closest,
+                    impulse: j_vec,
+                    is_sensor: false,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Flushes accumulated rigid-body impulses ONCE at tick end via `CommandBuffer3d`.
+    /// Resting loads on sleeping dynamic bodies below the host sleep threshold do not wake them.
+    pub fn flush_impulses(&mut self, world: &mut World3dCore<P>) -> Result {
+        self.cmd_buf.clear(world.step_index());
+        let sleep_lin = world.config().sleep_linear_threshold;
+        let sleep_ang = world.config().sleep_angular_threshold;
+        let mut has_writes = false;
+
+        for rb in &self.bodies {
+            if rb.body_type != BodyType::Dynamic || !rb.has_impulse {
+                continue;
+            }
+            if rb.accum_lin_impulse == Vec3::ZERO && rb.accum_ang_impulse == Vec3::ZERO {
+                continue;
+            }
+            if !rb.was_awake {
+                let dv = Vec3::new(
+                    rb.accum_lin_impulse.x * rb.inv_mass.x,
+                    rb.accum_lin_impulse.y * rb.inv_mass.y,
+                    rb.accum_lin_impulse.z * rb.inv_mass.z,
+                );
+                let dw = rb.start_inv_i.mul_vec3(rb.accum_ang_impulse);
+                if dv.length() < sleep_lin && dw.length() < sleep_ang {
+                    continue;
+                }
+            }
+            if rb.accum_lin_impulse != Vec3::ZERO {
+                self.cmd_buf
+                    .push(rb.id, BodyWrite3d::Impulse(rb.accum_lin_impulse));
+                has_writes = true;
+            }
+            if rb.accum_ang_impulse != Vec3::ZERO {
+                self.cmd_buf
+                    .push(rb.id, BodyWrite3d::AngularImpulse(rb.accum_ang_impulse));
+                has_writes = true;
+            }
+        }
+        if has_writes {
+            world.apply_batch_ordered(core::slice::from_mut(&mut self.cmd_buf))?;
+        }
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collide_vertex_against_cached<P: WorldPos3>(
+    shape: &Shape3d,
+    rb: &CachedBody<P>,
+    local_tf: Transform3,
+    soft_origin: P,
+    vertex_local: Vec3,
+    vertex_radius: f32,
+    triangle_thickness: f32,
+    simd_mode: baryx_3d::SimdMode,
+) -> Option<SoftBodyVertexHit3d> {
+    if let Shape3d::HalfSpace(hs) = shape.baked() {
+        let q_world = rb.cur_rot * local_tf.q;
+        let n_world = q_world.rotate(hs.normal).normalize_or_zero();
+        if n_world == Vec3::ZERO {
+            return None;
+        }
+        // Rebase HalfSpace in f64 relative to soft_origin so 50 km f64-world planes stay exact.
+        let disp = (rb.cur_pos - rb.start_pos) + rb.cur_rot.rotate(local_tf.p);
+        let plane_origin = rb.start_pos_world.to_dvec3().offset(disp);
+        let delta_origin = soft_origin.to_dvec3() - plane_origin;
+        let sd = (delta_origin.x * f64::from(n_world.x)
+            + delta_origin.y * f64::from(n_world.y)
+            + delta_origin.z * f64::from(n_world.z)
+            + f64::from(vertex_local.dot(n_world))
+            - f64::from(hs.offset)) as f32;
+        let pen = vertex_radius - sd;
+        return if pen > 0.0 && pen.is_finite() {
+            Some(SoftBodyVertexHit3d {
+                normal: n_world.flush_subnormal(),
+                penetration: flush_subnormal_f32(pen),
+                sub_shape_id: 0,
+            })
+        } else {
+            None
+        };
+    }
+
+    let shape_tf_rel = Transform3 {
+        p: rb.cur_pos + rb.cur_rot.rotate(local_tf.p),
+        q: rb.cur_rot * local_tf.q,
+    };
+    shape.collide_softbody_vertex_world_with_mode(
+        shape_tf_rel,
+        vertex_local,
+        vertex_radius,
+        triangle_thickness,
+        simd_mode,
+    )
+}
+
+fn convex_sweep_sphere(shape: &Shape3d) -> Option<(Vec3, f32)> {
+    match shape.baked() {
+        Shape3d::Sphere(s) => Some((s.center, s.radius)),
+        Shape3d::Capsule(c) => Some(((c.a + c.b) * 0.5, c.radius)),
+        Shape3d::Box(b) => Some((
+            Vec3::ZERO,
+            min_f32(
+                b.half_extents.x,
+                min_f32(b.half_extents.y, b.half_extents.z),
+            ),
+        )),
+        Shape3d::Cylinder(c) => Some((Vec3::ZERO, min_f32(c.radius, c.half_height))),
+        Shape3d::TaperedCapsule(c) => Some(((c.a + c.b) * 0.5, min_f32(c.radius_a, c.radius_b))),
+        Shape3d::ConvexHull(h) => {
+            let aabb = shape.compute_aabb(Transform3::IDENTITY);
+            let half = (aabb.max - aabb.min) * 0.5;
+            Some((
+                aabb.center(),
+                min_f32(half.x, min_f32(half.y, half.z)) + h.radius(),
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn closest_barycentric_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> ([f32; 3], Vec3) {
+    let ab = b - a;
+    let ac = c - a;
+    let ap = p - a;
+    let d1 = ab.dot(ap);
+    let d2 = ac.dot(ap);
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return ([1.0, 0.0, 0.0], a);
+    }
+    let bp = p - b;
+    let d3 = ab.dot(bp);
+    let d4 = ac.dot(bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        return ([0.0, 1.0, 0.0], b);
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3);
+        return ([1.0 - v, v, 0.0], a + ab * v);
+    }
+    let cp = p - c;
+    let d5 = ab.dot(cp);
+    let d6 = ac.dot(cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        return ([0.0, 0.0, 1.0], c);
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6);
+        return ([1.0 - w, 0.0, w], a + ac * w);
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        return ([0.0, 1.0 - w, w], b + (c - b) * w);
+    }
+    let sum = va + vb + vc;
+    if sum > 1e-20 {
+        let inv = 1.0 / sum;
+        let v = vb * inv;
+        let w = vc * inv;
+        let u = 1.0 - v - w;
+        ([u, v, w], a * u + b * v + c * w)
+    } else {
+        ([1.0 / 3.0; 3], (a + b + c) * (1.0 / 3.0))
+    }
+}
+
+fn mask_translation(v: Vec3, locks: LockedAxes3d) -> Vec3 {
+    let bits = locks.0;
+    Vec3::new(
+        if bits & 1 == 0 { v.x } else { 0.0 },
+        if bits & 2 == 0 { v.y } else { 0.0 },
+        if bits & 4 == 0 { v.z } else { 0.0 },
+    )
+}
+
+/// Recovers exact `(com_offset_from_origin, locked_inv_mass, locked_world_inv_i)` of any
+/// dynamic rigid body using exact quadratic/linear probes of `try_inverse_mass_at_point`.
+fn probe_dynamic_mass_properties<P: WorldPos3>(
+    world: &World3dCore<P>,
+    body: BodyId,
+    origin: P,
+) -> Result<(Vec3, Vec3, SymMat3)> {
+    let probe = |r: Vec3, n: Vec3| world.try_inverse_mass_at_point(body, origin.add_f32(r), n);
+
+    let f0x = probe(Vec3::ZERO, Vec3::X)?;
+    let f0y = probe(Vec3::ZERO, Vec3::Y)?;
+    let f0z = probe(Vec3::ZERO, Vec3::Z)?;
+
+    // 6 cardinal probes: quadratic gives I_xx, I_yy, I_zz; linear gives (n x (I_inv a)) . c.
+    let fp_yz = probe(Vec3::Y, Vec3::Z)?;
+    let fm_yz = probe(-Vec3::Y, Vec3::Z)?;
+    let fp_zy = probe(Vec3::Z, Vec3::Y)?;
+    let fm_zy = probe(-Vec3::Z, Vec3::Y)?;
+
+    let fp_zx = probe(Vec3::Z, Vec3::X)?;
+    let fm_zx = probe(-Vec3::Z, Vec3::X)?;
+    let fp_xz = probe(Vec3::X, Vec3::Z)?;
+    let fm_xz = probe(-Vec3::X, Vec3::Z)?;
+
+    let fp_xy = probe(Vec3::X, Vec3::Y)?;
+    let fm_xy = probe(-Vec3::X, Vec3::Y)?;
+    let fp_yx = probe(Vec3::Y, Vec3::X)?;
+    let fm_yx = probe(-Vec3::Y, Vec3::X)?;
+
+    let i_xx = max_f32(0.0, 0.5 * (fp_yz + fm_yz - 2.0 * f0z));
+    let i_yy = max_f32(0.0, 0.5 * (fp_zx + fm_zx - 2.0 * f0x));
+    let i_zz = max_f32(0.0, 0.5 * (fp_xy + fm_xy - 2.0 * f0y));
+
+    let (i_xy, i_xz, i_yz) = if i_xx + i_yy + i_zz > 0.0 {
+        let u_xy = Vec3::new(-FRAC_1_SQRT_2, FRAC_1_SQRT_2, 0.0);
+        let q_xy = 0.5 * (probe(u_xy, Vec3::Z)? + probe(-u_xy, Vec3::Z)? - 2.0 * f0z);
+        let u_xz = Vec3::new(FRAC_1_SQRT_2, 0.0, -FRAC_1_SQRT_2);
+        let q_xz = 0.5 * (probe(u_xz, Vec3::Y)? + probe(-u_xz, Vec3::Y)? - 2.0 * f0y);
+        let u_yz = Vec3::new(0.0, -FRAC_1_SQRT_2, FRAC_1_SQRT_2);
+        let q_yz = 0.5 * (probe(u_yz, Vec3::X)? + probe(-u_yz, Vec3::X)? - 2.0 * f0x);
+        (
+            q_xy - 0.5 * (i_xx + i_yy),
+            q_xz - 0.5 * (i_xx + i_zz),
+            q_yz - 0.5 * (i_yy + i_zz),
+        )
+    } else {
+        (0.0, 0.0, 0.0)
+    };
+
+    let inv_i = SymMat3 {
+        xx: flush_subnormal_f32(i_xx),
+        yy: flush_subnormal_f32(i_yy),
+        zz: flush_subnormal_f32(i_zz),
+        xy: flush_subnormal_f32(i_xy),
+        xz: flush_subnormal_f32(i_xz),
+        yz: flush_subnormal_f32(i_yz),
+    };
+
+    // Recover COM offset `c` via normal equations over the 6 cardinal linear terms:
+    // lin(u, n) = 0.25 * (f(-u, n) - f(+u, n)) = (n x (I_inv * (u x n))) . c
+    let mut ata = SymMat3::ZERO;
+    let mut atb = Vec3::ZERO;
+    let rows = [
+        (Vec3::X, Vec3::Z, 0.25 * (fm_yz - fp_yz)),
+        (-Vec3::X, Vec3::Y, 0.25 * (fm_zy - fp_zy)),
+        (Vec3::Y, Vec3::X, 0.25 * (fm_zx - fp_zx)),
+        (-Vec3::Y, Vec3::Z, 0.25 * (fm_xz - fp_xz)),
+        (Vec3::Z, Vec3::Y, 0.25 * (fm_xy - fp_xy)),
+        (-Vec3::Z, Vec3::X, 0.25 * (fm_yx - fp_yx)),
+    ];
+    for (a_dir, n_dir, rhs) in rows {
+        let v = n_dir.cross(inv_i.mul_vec3(a_dir));
+        ata.xx += v.x * v.x;
+        ata.yy += v.y * v.y;
+        ata.zz += v.z * v.z;
+        ata.xy += v.x * v.y;
+        ata.xz += v.x * v.z;
+        ata.yz += v.y * v.z;
+        atb += v * rhs;
+    }
+
+    let trace = ata.xx + ata.yy + ata.zz;
+    let com_offset = if trace > 1e-24 && atb.length_squared() > 1e-24 {
+        let mut reg = ata;
+        let eps = trace * 1e-12;
+        if reg.xx <= eps {
+            reg.xx = 1.0;
+            reg.xy = 0.0;
+            reg.xz = 0.0;
+            atb.x = 0.0;
+        }
+        if reg.yy <= eps {
+            reg.yy = 1.0;
+            reg.xy = 0.0;
+            reg.yz = 0.0;
+            atb.y = 0.0;
+        }
+        if reg.zz <= eps {
+            reg.zz = 1.0;
+            reg.xz = 0.0;
+            reg.yz = 0.0;
+            atb.z = 0.0;
+        }
+        reg.inverse_or_zero().mul_vec3(atb).flush_subnormal()
+    } else {
+        Vec3::ZERO
+    };
+
+    let inv_mass = if com_offset == Vec3::ZERO {
+        Vec3::new(max_f32(0.0, f0x), max_f32(0.0, f0y), max_f32(0.0, f0z))
+    } else {
+        Vec3::new(
+            max_f32(0.0, probe(com_offset, Vec3::X)?),
+            max_f32(0.0, probe(com_offset, Vec3::Y)?),
+            max_f32(0.0, probe(com_offset, Vec3::Z)?),
+        )
+    };
+    Ok((com_offset, inv_mass, inv_i))
 }
