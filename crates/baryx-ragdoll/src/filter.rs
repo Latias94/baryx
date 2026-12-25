@@ -1,20 +1,30 @@
-use crate::{RagdollAsset3d, math::Res};
+use crate::{RagdollAsset3d, math::Res, state::SlotState};
 use alloc::{sync::Arc, vec::Vec};
 use baryx_3d::{BodyId, PhysicsError, PureParallelContactFilter, ShapeId};
 
 /// A pure contact predicate keyed by full generational body IDs.
 ///
 /// Includes parked slots. Clones share the immutable asset and the instance's existing
-/// body handles. Queries neither allocate nor lock the rollback state.
-#[derive(Clone, Debug, Default)]
+/// body handles. Queries neither allocate nor lock the rollback state, and automatically
+/// re-enable collision across detached limb boundaries.
+#[derive(Clone, Default)]
 pub struct RagdollCollisionFilter {
     slots: Vec<Slot>,
 }
 
-#[derive(Clone, Debug)]
+impl core::fmt::Debug for RagdollCollisionFilter {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("RagdollCollisionFilter")
+            .field("slot_count", &self.slots.len())
+            .finish()
+    }
+}
+
+#[derive(Clone)]
 struct Slot {
     asset: RagdollAsset3d,
     bodies: Arc<[BodyId]>,
+    state: Arc<SlotState>,
     low: u32,
     high: u32,
     prefix_high: u32,
@@ -64,7 +74,9 @@ impl RagdollCollisionFilter {
                     .binary_search(&(a.min(b), a.max(b)))
                     .is_ok()
             {
-                return false;
+                return slot
+                    .state
+                    .is_separated_by_detachment(slot.asset.bones(), a, b);
             }
         }
         true
@@ -78,7 +90,12 @@ impl RagdollCollisionFilter {
         Ok(Self { slots })
     }
 
-    pub(crate) fn add_slot(&mut self, asset: &RagdollAsset3d, bodies: &Arc<[BodyId]>) {
+    pub(crate) fn add_slot(
+        &mut self,
+        asset: &RagdollAsset3d,
+        bodies: &Arc<[BodyId]>,
+        state: &Arc<SlotState>,
+    ) {
         let mut low = u32::MAX;
         let mut high = 0;
         for body in bodies.iter() {
@@ -88,6 +105,7 @@ impl RagdollCollisionFilter {
         self.slots.push(Slot {
             asset: asset.clone(),
             bodies: bodies.clone(),
+            state: state.clone(),
             low,
             high,
             prefix_high: high,

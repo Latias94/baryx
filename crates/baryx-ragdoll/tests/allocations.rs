@@ -21,6 +21,9 @@ fn warmed_pool_operations_reuse_storage() {
     #[cfg(feature = "f64-world")]
     high_precision_active_ragdoll_readback_and_rollback_do_not_allocate();
     ragdoll_debug_draw_zero_alloc();
+    fifty_cycle_spawn_simulate_park_respawn_zero_alloc();
+    #[cfg(feature = "articulation")]
+    rnea_and_ik_steady_state_zero_alloc();
 }
 
 struct RejectRestore;
@@ -344,4 +347,120 @@ fn ragdoll_debug_draw_zero_alloc() {
     }
     assert_eq!(COUNTER.counts(), before);
     assert!(sink.lines > 0 && sink.points > 0);
+}
+
+fn fifty_cycle_spawn_simulate_park_respawn_zero_alloc() {
+    let dt = 1.0 / 120.0;
+    let mut world = World3d::new();
+    world.reserve_rollback_capacity(32, 32, 256, 16).unwrap();
+    let asset = RagdollAsset3d::humanoid_preset()
+        .unwrap()
+        .calculate_constraint_priorities(0)
+        .unwrap();
+    let origin = BodyPose3d::new(Vec3::Y * 2.0, Quat::IDENTITY);
+    let mut poses = vec![origin; asset.bones().len()];
+    asset.write_bind_poses(origin, &mut poses).unwrap();
+    let local_bind: Vec<_> = asset.bones().iter().map(|b| b.bind_pose).collect();
+    let mut pool = RagdollPool3d::new(&mut world, asset.clone(), 1, origin).unwrap();
+    pool.set_physics_control(
+        0,
+        baryx_ragdoll::PhysicsControlSettings3d {
+            enabled: true,
+            gravity_compensation: 1.0,
+            world_controls: vec![baryx_ragdoll::WorldSpaceControl3d::upright_pelvis()],
+            bone_controls: Vec::new(),
+        },
+    )
+    .unwrap();
+    let active = RagdollMode::ActiveDrive {
+        stiffness: 600.0,
+        damping: 40.0,
+        max_torque: 160.0,
+    };
+    let run_cycle = |world: &mut World3d, pool: &mut RagdollPool3d| {
+        let slot = pool.spawn(world, active, &poses, &poses, dt).unwrap();
+        pool.set_active_target(slot, &local_bind).unwrap();
+        pool.set_world_control_poses(slot, &poses).unwrap();
+        pool.step(world, dt).unwrap();
+        pool.apply_hit_reaction(world, slot, 2, Vec3::new(0.0, 0.0, 8.0), 0.7, 0.2)
+            .unwrap();
+        pool.step(world, dt).unwrap();
+        pool.park(world, slot).unwrap();
+    };
+    // Warm up internal world caches and rollback buffers.
+    for _ in 0..4 {
+        run_cycle(&mut world, &mut pool);
+    }
+    let before = COUNTER.counts();
+    for _ in 0..50 {
+        run_cycle(&mut world, &mut pool);
+    }
+    assert_eq!(
+        COUNTER.counts(),
+        before,
+        "50x spawn->simulate->park->respawn allocated on heap"
+    );
+}
+
+#[cfg(feature = "articulation")]
+fn rnea_and_ik_steady_state_zero_alloc() {
+    use baryx_3d::{
+        ArticulationJoint, ArticulationTree, Base, IkSettings3d, IkTarget3d, JointState, LinkBody,
+        Transform3,
+    };
+    let mut tree = ArticulationTree::new(Base::Fixed, Transform3::IDENTITY).unwrap();
+    let body = LinkBody::from_diagonal(1.5, Vec3::new(0.5, 0.0, 0.0), Vec3::splat(0.15));
+    for i in 0..3 {
+        tree.add_link(
+            i,
+            Transform3 {
+                p: if i == 0 {
+                    Vec3::ZERO
+                } else {
+                    Vec3::new(1.0, 0.0, 0.0)
+                },
+                q: Quat::IDENTITY,
+            },
+            body,
+            ArticulationJoint::Revolute {
+                axis: Vec3::Z,
+                limits: Some((-1.5, 1.5)),
+                drive: None,
+            },
+            JointState::default(),
+        )
+        .unwrap();
+    }
+    let mut tau = [0.0f32; 3];
+    let mut deltas = [0.0f32; 3];
+    let g = Vec3::new(0.0, -9.81, 0.0);
+    // Warm up once, then verify 0 steady-state heap allocations for RNEA + IK.
+    tree.compute_generalized_gravity_force(g, &mut tau).unwrap();
+    tree.compute_coriolis_and_centrifugal_force(&mut tau)
+        .unwrap();
+    tree.compute_inverse_dynamics(g, None, &mut tau).unwrap();
+    tree.solve_ik_target(
+        IkTarget3d::position(3, Vec3::new(1.0, 0.0, 0.0), Vec3::new(1.8, 1.0, 0.0)),
+        IkSettings3d::default(),
+        Some(&mut deltas),
+    )
+    .unwrap();
+    let before = COUNTER.counts();
+    for _ in 0..32 {
+        tree.compute_generalized_gravity_force(g, &mut tau).unwrap();
+        tree.compute_coriolis_and_centrifugal_force(&mut tau)
+            .unwrap();
+        tree.compute_inverse_dynamics(g, None, &mut tau).unwrap();
+        tree.solve_ik_target(
+            IkTarget3d::position(3, Vec3::new(1.0, 0.0, 0.0), Vec3::new(1.6, 1.2, 0.0)),
+            IkSettings3d::default(),
+            Some(&mut deltas),
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        COUNTER.counts(),
+        before,
+        "RNEA / IK allocated in steady state"
+    );
 }

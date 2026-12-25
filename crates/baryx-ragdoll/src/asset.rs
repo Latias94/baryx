@@ -254,6 +254,10 @@ struct Asset {
     bones: Vec<RagdollBoneDesc3d>,
     bind_poses: Vec<Transform3>,
     masses: Vec<MassProperties3d>,
+    depths: Vec<u32>,
+    priorities: Vec<u32>,
+    creation_order: Vec<usize>,
+    prioritized: bool,
     stabilized: bool,
     additional: Vec<AdditionalJointDesc3d>,
     disabled: Vec<(usize, usize)>,
@@ -347,14 +351,77 @@ impl RagdollAsset3d {
         }
         disabled.sort_unstable();
         disabled.dedup();
+        let depths = compute_bone_depths(&bones);
+        let priorities = compute_constraint_priorities(&bones, 0)?;
+        let creation_order = (1..bones.len()).collect();
         Ok(Self(Arc::new(Asset {
             bones,
             bind_poses,
             masses,
+            depths,
+            priorities,
+            creation_order,
+            prioritized: false,
             stabilized: false,
             additional: Vec::new(),
             disabled,
         })))
+    }
+
+    /// Computes Jolt-style topological constraint priorities starting from `base_priority`
+    /// at the leaves and incrementing toward the root, ordering constraint creation and
+    /// solver submission root-to-leaf so shoulder, hip, and spine joints get highest stability.
+    pub fn calculate_constraint_priorities(&self, base_priority: u32) -> Res<Self> {
+        let mut asset = (*self.0).clone();
+        asset.priorities = compute_constraint_priorities(&asset.bones, base_priority)?;
+        let mut order: Vec<usize> = (1..asset.bones.len()).collect();
+        order.sort_by(|&a, &b| {
+            asset.priorities[b]
+                .cmp(&asset.priorities[a])
+                .then_with(|| asset.depths[a].cmp(&asset.depths[b]))
+                .then_with(|| a.cmp(&b))
+        });
+        asset.creation_order = order;
+        asset.prioritized = true;
+        Ok(Self(Arc::new(asset)))
+    }
+
+    /// Whether explicit topological constraint priorities have been enabled via
+    /// [`Self::calculate_constraint_priorities`].
+    pub fn has_constraint_priorities(&self) -> bool {
+        self.0.prioritized
+    }
+
+    /// Topological depth from the root bone (`0` for root, `parent_depth + 1` for children).
+    pub fn bone_depths(&self) -> &[u32] {
+        &self.0.depths
+    }
+
+    /// Per-bone constraint priorities (highest at root, lowest at leaves).
+    pub fn constraint_priorities(&self) -> &[u32] {
+        &self.0.priorities
+    }
+
+    /// Child bone indices (`1..bones().len()`) in constraint creation / solver submission order.
+    pub fn constraint_creation_order(&self) -> &[usize] {
+        &self.0.creation_order
+    }
+
+    /// Returns `true` if `bone` is `ancestor` or lies strictly inside `ancestor`'s subtree.
+    pub(crate) fn is_in_subtree(&self, bone: usize, ancestor: usize) -> bool {
+        let mut cursor = bone;
+        loop {
+            if cursor == ancestor {
+                return true;
+            }
+            let Some(parent) = self.0.bones[cursor].parent else {
+                return false;
+            };
+            if parent < ancestor {
+                return false;
+            }
+            cursor = parent;
+        }
     }
 
     /// Bones in root-first topological order.
@@ -402,29 +469,65 @@ impl RagdollAsset3d {
 
     /// Compile touching pairs and gaps up to the given distance in metres into the exclusion list.
     pub fn with_auto_disabled_overlaps(&self, min_separation: f32) -> Res<Self> {
+        self.disable_parent_child_collisions_with_separation(None, min_separation)
+    }
+
+    /// Automatically disables collisions between all parent-child pairs and any bone pairs
+    /// whose colliders overlap or lie closer than `min_separation` metres in `poses`
+    /// (defaulting to the skeleton's bind poses when `poses` is `None`).
+    ///
+    /// Matches Jolt's `RagdollSettings::DisableParentChildCollisions(inJointMatrices, inMinSeparationDistance)`.
+    pub fn disable_parent_child_collisions_with_separation(
+        &self,
+        poses: Option<&[Transform3]>,
+        min_separation: f32,
+    ) -> Res<Self> {
         use baryx_3d::SimdMode::Scalar4;
         finite(min_separation.is_finite())?;
         check(min_separation >= 0.)?;
-        let mut asset = (*self.0).clone();
         let bones = self.bones();
-        let poses: Vec<_> = bones
+        if let Some(custom) = poses {
+            check(custom.len() == bones.len())?;
+        }
+        let mut asset = (*self.0).clone();
+        let ref_poses = poses.unwrap_or_else(|| self.bind_poses());
+        let collider_poses: Vec<_> = bones
             .iter()
-            .zip(self.bind_poses())
-            .map(|(b, &p)| transform(p * b.shape_local_pose))
+            .zip(ref_poses)
+            .map(|(b, &p)| transform(transform(p)? * b.shape_local_pose))
             .collect::<Res<_>>()?;
+        for (i, bone) in bones.iter().enumerate() {
+            if let Some(parent) = bone.parent {
+                asset.disabled.push((parent.min(i), parent.max(i)));
+            }
+        }
+        asset.disabled.sort_unstable();
+        asset.disabled.dedup();
         for (i, a) in bones.iter().enumerate() {
             for (j, b) in bones.iter().enumerate().skip(i + 1) {
-                if self.disabled_pairs().binary_search(&(i, j)).is_ok() {
+                if asset.disabled.binary_search(&(i, j)).is_ok() {
                     continue;
                 }
                 let hit = if min_separation == 0. {
-                    overlap_shape_3d(&a.shape, poses[i], &b.shape, poses[j], Scalar4)
-                } else {
-                    collide_shape_3d(
+                    overlap_shape_3d(
                         &a.shape,
-                        poses[i],
+                        collider_poses[i],
                         &b.shape,
-                        poses[j],
+                        collider_poses[j],
+                        Scalar4,
+                    )
+                } else {
+                    overlap_shape_3d(
+                        &a.shape,
+                        collider_poses[i],
+                        &b.shape,
+                        collider_poses[j],
+                        Scalar4,
+                    ) || collide_shape_3d(
+                        &a.shape,
+                        collider_poses[i],
+                        &b.shape,
+                        collider_poses[j],
                         min_separation,
                         Scalar4,
                     )
@@ -433,10 +536,11 @@ impl RagdollAsset3d {
                 };
                 if hit {
                     asset.disabled.push((i, j));
+                    asset.disabled.sort_unstable();
                 }
             }
         }
-        asset.disabled.sort_unstable();
+        asset.disabled.dedup();
         Ok(Self(Arc::new(asset)))
     }
 
@@ -500,6 +604,36 @@ impl RagdollAsset3d {
         }
         Ok(())
     }
+}
+
+fn compute_bone_depths(bones: &[RagdollBoneDesc3d]) -> Vec<u32> {
+    let mut depths = alloc::vec![0u32; bones.len()];
+    for (i, bone) in bones.iter().enumerate() {
+        if let Some(parent) = bone.parent {
+            depths[i] = depths[parent].saturating_add(1);
+        }
+    }
+    depths
+}
+
+fn compute_constraint_priorities(bones: &[RagdollBoneDesc3d], base_priority: u32) -> Res<Vec<u32>> {
+    check(base_priority.checked_add(bones.len() as u32).is_some())?;
+    let mut priorities = alloc::vec![base_priority; bones.len()];
+    for i in (0..bones.len()).rev() {
+        let mut cur = base_priority;
+        let mut j = i;
+        loop {
+            if cur > priorities[j] {
+                priorities[j] = cur;
+            }
+            cur = cur.checked_add(1).ok_or(PhysicsError::InvalidParameter)?;
+            let Some(parent) = bones[j].parent else {
+                break;
+            };
+            j = parent;
+        }
+    }
+    Ok(priorities)
 }
 
 mod stabilize;
