@@ -59,7 +59,18 @@ impl CoefficientCombineRule {
                 }
             }
             Self::Min => min_f32(a, b),
-            Self::Multiply => a * b,
+            Self::Multiply => {
+                let prod = a * b;
+                if a.is_finite() && b.is_finite() && !prod.is_finite() {
+                    if prod.is_sign_negative() {
+                        -f32::MAX
+                    } else {
+                        f32::MAX
+                    }
+                } else {
+                    prod
+                }
+            }
             Self::Max => max_f32(a, b),
             Self::GeometricMean => {
                 // Match Baryx's existing `sqrt_f32(a) * sqrt_f32(b)` bit-for-bit while
@@ -250,6 +261,24 @@ mod tests {
                 .to_bits(),
             (-f32::MAX).to_bits()
         );
+    }
+
+    #[test]
+    fn multiply_saturates_finite_overflow_to_finite_max_and_stays_commutative() {
+        for &(a, b) in &[
+            (1.0e20_f32, 1.0e20_f32),
+            (f32::MAX, 2.0_f32),
+            (f32::MAX, f32::MAX),
+        ] {
+            let ab = CoefficientCombineRule::Multiply.combine(a, b);
+            let ba = CoefficientCombineRule::Multiply.combine(b, a);
+            assert!(
+                ab.is_finite(),
+                "Multiply overflowed on finite ({a}, {b}) -> {ab}"
+            );
+            assert_eq!(ab.to_bits(), f32::MAX.to_bits());
+            assert_eq!(ab.to_bits(), ba.to_bits());
+        }
     }
 
     #[test]
