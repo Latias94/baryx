@@ -3,7 +3,7 @@ use baryx_foundation::{
     error::PhysicsError,
     hash::CanonicalHasher,
     id::{BodyId, ShapeId},
-    math::{canonicalize_zero_f32, max_f32, sin_cos},
+    math::{canonicalize_zero_f32, flush_subnormal_f32, max_f32, sin_cos},
 };
 use core::{
     array,
@@ -378,9 +378,9 @@ impl KnockbackSettings {
         )?;
         Ok(Self {
             enable_dynamic_knockback: self.enable_dynamic_knockback,
-            mass_ratio_scale: canonicalize_zero_f32(self.mass_ratio_scale),
-            max_knockback_speed: canonicalize_zero_f32(self.max_knockback_speed),
-            min_impact_speed: canonicalize_zero_f32(self.min_impact_speed),
+            mass_ratio_scale: flush_subnormal_f32(self.mass_ratio_scale),
+            max_knockback_speed: flush_subnormal_f32(self.max_knockback_speed),
+            min_impact_speed: flush_subnormal_f32(self.min_impact_speed),
         })
     }
 
@@ -390,17 +390,17 @@ impl KnockbackSettings {
 
     pub(crate) fn write(self, out: &mut impl Write) {
         out.word(u32::from(self.enable_dynamic_knockback));
-        out.float(self.mass_ratio_scale);
-        out.float(self.max_knockback_speed);
-        out.float(self.min_impact_speed);
+        out.float(flush_subnormal_f32(self.mass_ratio_scale));
+        out.float(flush_subnormal_f32(self.max_knockback_speed));
+        out.float(flush_subnormal_f32(self.min_impact_speed));
     }
 
     pub(crate) fn read(input: &mut Read<'_>) -> Result<Self> {
         let enabled = input.word()?;
         check(enabled <= 1)?;
-        let mass_ratio_scale = input.float()?;
-        let max_knockback_speed = input.float()?;
-        let min_impact_speed = input.float()?;
+        let mass_ratio_scale = read_canonical_nonneg_f32(input)?;
+        let max_knockback_speed = read_canonical_nonneg_f32(input)?;
+        let min_impact_speed = read_canonical_nonneg_f32(input)?;
         Self {
             enable_dynamic_knockback: enabled != 0,
             mass_ratio_scale,
@@ -409,6 +409,14 @@ impl KnockbackSettings {
         }
         .validate()
     }
+}
+
+fn read_canonical_nonneg_f32(input: &mut Read<'_>) -> Result<f32> {
+    let bits = input.word()?;
+    let value = f32::from_bits(bits);
+    finite(value.is_finite())?;
+    check(value >= 0.0 && bits == flush_subnormal_f32(value).to_bits())?;
+    Ok(value)
 }
 
 /// Configuration for deterministic ledge / mantle probing (`probe_ledge`).
@@ -561,7 +569,7 @@ pub struct SwimmingState<V> {
 ///
 /// Represents scalar angular velocity (`f32`, rad/s around `+Z`) in 2D and axis-angle
 /// angular velocity (`Vec3`, rad/s) in 3D.
-pub trait CharacterAngular: Copy {
+pub trait CharacterAngular: Copy + PartialEq + Add<Output = Self> + Sub<Output = Self> {
     /// Angular velocity type for this dimension.
     type Angular: Copy + Default;
 }
@@ -586,11 +594,13 @@ pub trait CharacterContactListener<V, P = V> {
     }
 
     /// Jolt-parity hook (`CharacterContactListener::OnAdjustBodyVelocity`) invoked when reading
-    /// a target body's linear and angular velocity at a contact without mutating the rigid body.
+    /// a target body's center-of-mass linear and angular velocity at a contact without mutating
+    /// the rigid body.
     ///
     /// Hosts may inject conveyor belt linear velocities, spinning turntable angular velocities
     /// (`f32` rad/s in 2D, `Vec3` rad/s in 3D), or ice/sticky surface drift. Defaults to
-    /// forwarding `linear_velocity` to [`Self::adjust_body_velocity`] for full compatibility.
+    /// preserving legacy [`Self::adjust_body_velocity`] contact-point semantics for full
+    /// compatibility.
     fn on_adjust_body_velocity(
         &mut self,
         contact: &CharacterContact<V, P>,
@@ -600,7 +610,11 @@ pub trait CharacterContactListener<V, P = V> {
         V: CharacterAngular,
     {
         let _ = angular_velocity;
-        self.adjust_body_velocity(contact, linear_velocity);
+        let mut point_vel = contact.velocity;
+        self.adjust_body_velocity(contact, &mut point_vel);
+        if point_vel != contact.velocity {
+            *linear_velocity = *linear_velocity + (point_vel - contact.velocity);
+        }
     }
 
     /// Return whether this contact blocks the character and/or receives push impulses.
@@ -1169,6 +1183,7 @@ pub(crate) trait Position<V: Vector>: Copy + Default {
     fn finite(self) -> bool;
     fn write(self, out: &mut impl Write);
     fn read(input: &mut Read<'_>) -> Result<Self>;
+    fn total_cmp_coords(self, other: Self) -> CmpOrdering;
 }
 
 #[cfg(feature = "2d")]
@@ -1192,6 +1207,9 @@ impl Position<baryx_foundation::math::Vec2> for baryx_foundation::math::Vec2 {
     }
     fn read(input: &mut Read<'_>) -> Result<Self> {
         Vector::read(input)
+    }
+    fn total_cmp_coords(self, other: Self) -> CmpOrdering {
+        Vector::total_cmp_coords(self, other)
     }
 }
 
@@ -1219,6 +1237,11 @@ impl Position<baryx_foundation::math::Vec2> for baryx_foundation::math::DVec2 {
         let point = Self::new(f64::from_bits(input.wide()?), f64::from_bits(input.wide()?));
         finite(point.is_finite())?;
         Ok(point)
+    }
+    fn total_cmp_coords(self, other: Self) -> CmpOrdering {
+        self.x
+            .total_cmp(&other.x)
+            .then_with(|| self.y.total_cmp(&other.y))
     }
 }
 
@@ -1253,6 +1276,13 @@ impl<P: baryx_3d::WorldPos3> Position<baryx_3d::Vec3> for P {
         );
         finite(point.sub_to_f32(baryx_3d::DVec3::ZERO).is_finite())?;
         Ok(Self::from_dvec3(point))
+    }
+    fn total_cmp_coords(self, other: Self) -> CmpOrdering {
+        let a = self.to_dvec3();
+        let b = other.to_dvec3();
+        a.x.total_cmp(&b.x)
+            .then_with(|| a.y.total_cmp(&b.y))
+            .then_with(|| a.z.total_cmp(&b.z))
     }
 }
 

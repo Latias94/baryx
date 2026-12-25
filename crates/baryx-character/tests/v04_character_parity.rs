@@ -15,9 +15,9 @@ mod d3_parity {
         *,
     };
     use baryx_character::{
-        CharacterContact3d, CharacterContactListener, CharacterSettings3d, CharacterVirtual3d,
-        DefaultContactListener, GroundState3d, KnockbackSettings, LedgeProbeSettings,
-        SwimmingSettings, UpdateSettings,
+        CharacterContact3d, CharacterContactListener, CharacterContactSettings,
+        CharacterSettings3d, CharacterVirtual3d, DefaultContactListener, GroundState3d,
+        KnockbackSettings, LedgeProbeSettings, SwimmingSettings, UpdateSettings,
     };
     use std::f32::consts::{PI, TAU};
     use std::slice;
@@ -1507,6 +1507,1216 @@ mod d3_parity {
             last.submerged_fraction
         );
     }
+
+    // -------------------------------------------------------------------------
+    // Wave 3 Audit Regressions (Groups 1..=6, 3D)
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn r1_enhanced_edges_floor_vertical_curb_blocking_and_separated_gap_3d() {
+        // 1A. Floor + vertical curb / wall MUST block cleanly with `enhanced_internal_edge_removal`.
+        {
+            let mut world = World3d::new();
+            static_box(
+                &mut world,
+                Vec3::new(0.0, -0.25, 0.0),
+                Vec3::new(10.0, 0.25, 10.0),
+            );
+            // Vertical curb resting directly on y = 0 at x in [1.0, 2.0], y in [0.0, 0.25].
+            static_box(
+                &mut world,
+                Vec3::new(1.5, 0.125, 0.0),
+                Vec3::new(0.5, 0.125, 4.0),
+            );
+            // Also a TriMesh L-corner (flat floor + vertical wall meeting at x = -1.0, y = 0.0).
+            let corner_verts = vec![
+                Vec3::new(-1.0, 0.0, -3.0),
+                Vec3::new(-1.0, 0.0, 3.0),
+                Vec3::new(0.0, 0.0, -3.0),
+                Vec3::new(0.0, 0.0, 3.0),
+                Vec3::new(-1.0, 2.0, -3.0),
+                Vec3::new(-1.0, 2.0, 3.0),
+            ];
+            let corner_tris = vec![[0, 1, 2], [1, 3, 2], [0, 4, 1], [1, 4, 5]];
+            let mesh_body = world
+                .create_body(BodyDesc3d::static_at(Vec3::ZERO))
+                .unwrap();
+            world
+                .attach_shape(
+                    mesh_body,
+                    ShapeDesc3d::new(Shape3d::TriMesh(
+                        TriMesh3d::try_new(corner_verts, corner_tris)
+                            .unwrap()
+                            .into(),
+                    )),
+                )
+                .unwrap();
+            world.sync_queries().unwrap();
+            let query = world.query_view().unwrap();
+
+            let settings = CharacterSettings3d {
+                enhanced_internal_edge_removal: true,
+                ..Default::default()
+            };
+            let no_stairs = UpdateSettings {
+                walk_stairs: false,
+                stick_to_floor: true,
+            };
+            let mut player =
+                CharacterVirtual3d::new(settings.clone(), Vec3::new(0.4, 0.82, 0.0)).unwrap();
+            let mut cmds = CommandBuffer3d::default();
+            for tick in 0..40 {
+                cmds.clear(tick);
+                player
+                    .set_relative_velocity(Vec3::new(5.0, 0.0, 0.0))
+                    .unwrap();
+                player
+                    .extended_update(DT, GRAVITY, no_stairs, &query, &mut cmds)
+                    .unwrap();
+                assert!(
+                    player.position().x < 0.75,
+                    "vertical curb was erased at tick {tick}: pos={:?}",
+                    player.position()
+                );
+            }
+
+            // Walk into the TriMesh vertical wall at x = -1.0: must stay strictly x > -0.75.
+            let mut player2 =
+                CharacterVirtual3d::new(settings, Vec3::new(-0.4, 0.82, 0.0)).unwrap();
+            for tick in 0..40 {
+                cmds.clear(100 + tick);
+                player2
+                    .set_relative_velocity(Vec3::new(-5.0, 0.0, 0.0))
+                    .unwrap();
+                player2
+                    .extended_update(DT, GRAVITY, no_stairs, &query, &mut cmds)
+                    .unwrap();
+                assert!(
+                    player2.position().x > -0.75,
+                    "TriMesh vertical wall meeting floor was erased at tick {tick}: pos={:?}",
+                    player2.position()
+                );
+            }
+        }
+
+        // 1B. Two separated coplanar platforms with a real 0.8 m gap: character dropping into
+        //     the gap while moving +X MUST be blocked by Platform 2's lip (never clips sideways).
+        {
+            let mut world = World3d::new();
+            static_box(
+                &mut world,
+                Vec3::new(-2.5, -0.5, 0.0),
+                Vec3::new(2.5, 0.5, 4.0),
+            ); // x in [-5, 0], top y = 0
+            static_box(
+                &mut world,
+                Vec3::new(3.3, -0.5, 0.0),
+                Vec3::new(2.5, 0.5, 4.0),
+            ); // x in [0.8, 5.8], top y = 0
+            world.sync_queries().unwrap();
+            let query = world.query_view().unwrap();
+
+            let settings = CharacterSettings3d {
+                enhanced_internal_edge_removal: true,
+                ..Default::default()
+            };
+            // Positioned inside the gap, feet dropped 0.15 m below y = 0, moving toward Platform 2.
+            let mut player = CharacterVirtual3d::new(settings, Vec3::new(0.42, 0.65, 0.0)).unwrap();
+            let mut cmds = CommandBuffer3d::default();
+            let no_stairs = UpdateSettings {
+                walk_stairs: false,
+                stick_to_floor: false,
+            };
+            for tick in 0..25 {
+                cmds.clear(tick);
+                player
+                    .set_linear_velocity(Vec3::new(4.0, 0.0, 0.0))
+                    .unwrap();
+                player
+                    .extended_update(DT, Vec3::ZERO, no_stairs, &query, &mut cmds)
+                    .unwrap();
+                assert!(
+                    player.position().x < 0.55,
+                    "separated platform lip across real gap was erased at tick {tick}: pos={:?}",
+                    player.position()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn r2_buoyancy_wading_grounded_head_f64_and_offcenter_sphere_3d() {
+        // 2A. Wading in 1 mm of water keeps OnGround, walk_stairs, stick_to_floor, and moving
+        //     platform carry intact, while deep buoyant water lifts off cleanly.
+        {
+            let mut world = World3d::new();
+            static_box(
+                &mut world,
+                Vec3::new(0.0, -0.25, 0.0),
+                Vec3::new(10.0, 0.25, 5.0),
+            );
+            // 0.20 m stair step at x in [1.0, 3.0].
+            static_box(
+                &mut world,
+                Vec3::new(2.0, 0.10, 0.0),
+                Vec3::new(1.0, 0.10, 5.0),
+            );
+            // Moving kinematic platform at z = 6.0 moving +X at 3.0 m/s.
+            let plat = world
+                .create_body(BodyDesc3d::kinematic_at(Vec3::new(0.0, -0.25, 6.0)))
+                .unwrap();
+            world
+                .attach_shape(plat, ShapeDesc3d::new(cuboid(Vec3::new(3.0, 0.25, 2.0))))
+                .unwrap();
+            world
+                .set_body_velocity(plat, Vec3::new(3.0, 0.0, 0.0), Vec3::ZERO)
+                .unwrap();
+            world.sync_queries().unwrap();
+
+            // 1 mm puddle above resting feet (feet at y = 0.02, water surface at y = 0.021).
+            let shallow_water =
+                BuoyancySurface3d::try_new(Vec3::new(0.0, 0.021, 0.0), Vec3::Y, 1000.0).unwrap();
+            let swim_cfg = SwimmingSettings {
+                body_density: Some(600.0),
+                ..Default::default()
+            };
+            let mut wader =
+                CharacterVirtual3d::new(CharacterSettings3d::default(), Vec3::new(0.2, 0.82, 0.0))
+                    .unwrap();
+            let mut cmds = CommandBuffer3d::default();
+            wader
+                .refresh_contacts(&world.query_view().unwrap())
+                .unwrap();
+            assert_eq!(wader.ground_state(), GroundState3d::OnGround);
+
+            // Walk across shallow 1 mm puddle AND climb the 0.20 m stair step.
+            for tick in 0..45 {
+                cmds.clear(tick);
+                wader
+                    .set_relative_velocity(Vec3::new(3.0, 0.0, 0.0))
+                    .unwrap();
+                let st = wader
+                    .apply_buoyancy(DT, GRAVITY, &shallow_water, swim_cfg)
+                    .unwrap();
+                if wader.position().y < 0.85 {
+                    assert!(st.submerged_fraction > 0.0);
+                }
+                wader
+                    .extended_update(
+                        DT,
+                        GRAVITY,
+                        UpdateSettings::default(),
+                        &world.query_view().unwrap(),
+                        &mut cmds,
+                    )
+                    .unwrap();
+                assert_eq!(
+                    wader.ground_state(),
+                    GroundState3d::OnGround,
+                    "1 mm wading detached OnGround at tick {tick}, pos={:?}",
+                    wader.position()
+                );
+            }
+            assert!(
+                wader.position().x > 1.2 && wader.position().y > 0.98,
+                "walk_stairs failed while wading in 1 mm water: pos={:?}",
+                wader.position()
+            );
+
+            // Moving platform carry in 1 mm shallow water.
+            let mut rider =
+                CharacterVirtual3d::new(CharacterSettings3d::default(), Vec3::new(0.0, 0.82, 6.0))
+                    .unwrap();
+            rider
+                .refresh_contacts(&world.query_view().unwrap())
+                .unwrap();
+            assert_eq!(rider.ground_body(), Some(plat));
+            let x0 = rider.position().x;
+            for tick in 0..20 {
+                world.sync_queries().unwrap();
+                cmds.clear(100 + tick);
+                rider.set_relative_velocity(Vec3::ZERO).unwrap();
+                let st = rider
+                    .apply_buoyancy(DT, GRAVITY, &shallow_water, swim_cfg)
+                    .unwrap();
+                assert!(st.submerged_fraction > 0.0);
+                rider
+                    .extended_update(
+                        DT,
+                        GRAVITY,
+                        UpdateSettings::default(),
+                        &world.query_view().unwrap(),
+                        &mut cmds,
+                    )
+                    .unwrap();
+                assert_eq!(rider.ground_state(), GroundState3d::OnGround);
+                world.step(DT).unwrap();
+            }
+            assert!(
+                abs_f32((rider.position().x - x0) - 3.0 * (20.0 * DT)) < 0.05,
+                "moving platform carry lost in 1 mm water: dx={}",
+                rider.position().x - x0
+            );
+
+            // Deep buoyant water (a_buoy > g) MUST detach OnGround and lift off cleanly.
+            let deep_water =
+                BuoyancySurface3d::try_new(Vec3::new(0.0, 3.0, 0.0), Vec3::Y, 1000.0).unwrap();
+            let mut floater =
+                CharacterVirtual3d::new(CharacterSettings3d::default(), Vec3::new(-4.0, 0.82, 0.0))
+                    .unwrap();
+            floater
+                .refresh_contacts(&world.query_view().unwrap())
+                .unwrap();
+            assert_eq!(floater.ground_state(), GroundState3d::OnGround);
+            for tick in 0..15 {
+                cmds.clear(200 + tick);
+                floater
+                    .apply_buoyancy(DT, GRAVITY, &deep_water, swim_cfg)
+                    .unwrap();
+                floater
+                    .extended_update(
+                        DT,
+                        GRAVITY,
+                        UpdateSettings::default(),
+                        &world.query_view().unwrap(),
+                        &mut cmds,
+                    )
+                    .unwrap();
+            }
+            assert_eq!(floater.ground_state(), GroundState3d::InAir);
+            assert!(
+                floater.position().y > 0.95,
+                "deep buoyant water failed to lift grounded character: y={}",
+                floater.position().y
+            );
+        }
+
+        // 2B. Off-center sphere (1, 0, 0) on a tilted water plane reports true head submersion.
+        {
+            let off_sphere = Shape3d::Sphere(Sphere3d {
+                center: Vec3::new(1.0, 0.0, 0.0),
+                radius: 0.5,
+            });
+            let c =
+                CharacterVirtual3d::new(CharacterSettings3d::new(off_sphere), Vec3::ZERO).unwrap();
+            let tilted_n = Vec3::new(1.0, 1.0, 0.0).normalize_or_zero();
+            // Plane passing through (0.5, 0.35, 0): origin (0, 0.35, 0) is underwater,
+            // while true head point (1.0, 0.35, 0) is strictly above water!
+            let surf =
+                BuoyancySurface3d::try_new(Vec3::new(0.5, 0.35, 0.0), tilted_n, 1000.0).unwrap();
+            let st = c
+                .sample_swimming_state(&surf, SwimmingSettings::default())
+                .unwrap();
+            assert!(
+                !st.head_submerged,
+                "off-center sphere head sampled at origin instead of sphere center!"
+            );
+            // Flip plane normal to (-1, 1, 0): now true head point (1.0, 0.35, 0) IS submerged!
+            let flipped = BuoyancySurface3d::try_new(
+                Vec3::new(0.5, 0.35, 0.0),
+                Vec3::new(-1.0, 1.0, 0.0).normalize_or_zero(),
+                1000.0,
+            )
+            .unwrap();
+            let st2 = c
+                .sample_swimming_state(&flipped, SwimmingSettings::default())
+                .unwrap();
+            assert!(
+                st2.head_submerged,
+                "off-center sphere head failed to report submerged on flipped tilted plane!"
+            );
+        }
+
+        // 2C. f64 head submersion at 1e16 (fixes `1e16 + 0.5 - 1e16 == 0.0`).
+        #[cfg(feature = "f64-world")]
+        {
+            let huge = DVec3::new(0.0, 1.0e16, 0.0);
+            let swimmer =
+                baryx_character::CharacterVirtual3dF64::new(CharacterSettings3d::default(), huge)
+                    .unwrap();
+            let surf = BuoyancySurface3dF64::try_new(huge, Vec3::Y, 1000.0).unwrap();
+            let st = swimmer
+                .sample_swimming_state(&surf, SwimmingSettings::default())
+                .unwrap();
+            assert!(
+                !st.head_submerged,
+                "f64 head submersion lost precision at y = 1e16!"
+            );
+        }
+    }
+
+    #[test]
+    fn r3_adjust_body_velocity_zeroing_and_kinematic_turntable_composition_3d() {
+        // 3A. Zeroing `*lin = 0; *ang = 0;` on a spinning kinematic platform yields exact 0 velocity.
+        struct ZeroSpinListener3d(BodyId);
+        impl CharacterContactListener<Vec3, Vec3> for ZeroSpinListener3d {
+            fn on_adjust_body_velocity(
+                &mut self,
+                contact: &CharacterContact3d,
+                linear_velocity: &mut Vec3,
+                angular_velocity: &mut Vec3,
+            ) {
+                if contact.body == self.0 {
+                    *linear_velocity = Vec3::ZERO;
+                    *angular_velocity = Vec3::ZERO;
+                }
+            }
+        }
+
+        // 3B. Adding angular velocity on an ALREADY-ROTATING kinematic platform composes ONE arc.
+        struct BoostSpinListener3d {
+            body: BodyId,
+            extra_omega: f32,
+        }
+        impl CharacterContactListener<Vec3, Vec3> for BoostSpinListener3d {
+            fn on_adjust_body_velocity(
+                &mut self,
+                contact: &CharacterContact3d,
+                _linear_velocity: &mut Vec3,
+                angular_velocity: &mut Vec3,
+            ) {
+                if contact.body == self.body {
+                    *angular_velocity = (*angular_velocity + Vec3::new(0.0, self.extra_omega, 0.0))
+                        .flush_subnormal();
+                }
+            }
+        }
+
+        // 3C. Legacy `adjust_body_velocity` zeroing contact-point velocity still works cleanly.
+        struct LegacyZeroListener3d(BodyId);
+        impl CharacterContactListener<Vec3, Vec3> for LegacyZeroListener3d {
+            fn adjust_body_velocity(&mut self, contact: &CharacterContact3d, velocity: &mut Vec3) {
+                if contact.body == self.0 {
+                    *velocity = Vec3::ZERO;
+                }
+            }
+        }
+
+        let mut world = World3d::new();
+        let disk = world
+            .create_body(BodyDesc3d::kinematic_at(Vec3::new(0.0, -0.25, 0.0)))
+            .unwrap();
+        world
+            .attach_shape(
+                disk,
+                ShapeDesc3d::new(Shape3d::Cylinder(Cylinder3d::try_new(0.25, 5.0).unwrap())),
+            )
+            .unwrap();
+        world
+            .set_body_velocity(disk, Vec3::ZERO, Vec3::new(0.0, 1.5, 0.0))
+            .unwrap();
+        world.sync_queries().unwrap();
+
+        // Test 3A: zeroing spinning platform produces ZERO phantom `-raw_ang x r` drift!
+        let mut frozen =
+            CharacterVirtual3d::new(CharacterSettings3d::default(), Vec3::new(3.0, 0.82, 0.0))
+                .unwrap();
+        let mut zero_l = ZeroSpinListener3d(disk);
+        let mut cmds = CommandBuffer3d::default();
+        frozen
+            .refresh_contacts_with(&world.query_view().unwrap(), &[], &mut zero_l)
+            .unwrap();
+        assert_eq!(frozen.ground_velocity(), Vec3::ZERO);
+        for tick in 0..30 {
+            cmds.clear(tick);
+            frozen.set_relative_velocity(Vec3::ZERO).unwrap();
+            frozen
+                .extended_update_with(
+                    DT,
+                    GRAVITY,
+                    UpdateSettings::default(),
+                    &world.query_view().unwrap(),
+                    &[],
+                    &mut zero_l,
+                    &mut cmds,
+                )
+                .unwrap();
+            assert!(
+                (frozen.position() - Vec3::new(3.0, 0.82, 0.0)).length() < 1e-3,
+                "zeroed spinning platform drifted (phantom -raw_ang x r?): pos={:?}",
+                frozen.position()
+            );
+        }
+
+        // Test 3C: legacy `adjust_body_velocity` setting `*vel = 0` also zeroes contact velocity.
+        let mut legacy =
+            CharacterVirtual3d::new(CharacterSettings3d::default(), Vec3::new(3.0, 0.82, 0.0))
+                .unwrap();
+        let mut legacy_l = LegacyZeroListener3d(disk);
+        legacy
+            .refresh_contacts_with(&world.query_view().unwrap(), &[], &mut legacy_l)
+            .unwrap();
+        assert!(
+            legacy.ground_velocity().length() < 1e-5,
+            "legacy adjust_body_velocity zeroing broke: {:?}",
+            legacy.ground_velocity()
+        );
+
+        // Test 3B: composing +1.5 rad/s onto kinematic 1.5 rad/s disk => single 3.0 rad/s arc.
+        let mut rider =
+            CharacterVirtual3d::new(CharacterSettings3d::default(), Vec3::new(3.0, 0.82, 0.0))
+                .unwrap();
+        let mut boost_l = BoostSpinListener3d {
+            body: disk,
+            extra_omega: 1.5,
+        };
+        rider
+            .refresh_contacts_with(&world.query_view().unwrap(), &[], &mut boost_l)
+            .unwrap();
+        let mut total_angle = 0.0_f32;
+        let mut prev_angle = atan2(rider.position().z, rider.position().x);
+        for tick in 0..180 {
+            world.sync_queries().unwrap();
+            cmds.clear(100 + tick);
+            rider.set_relative_velocity(Vec3::ZERO).unwrap();
+            rider
+                .extended_update_with(
+                    DT,
+                    GRAVITY,
+                    UpdateSettings::default(),
+                    &world.query_view().unwrap(),
+                    &[],
+                    &mut boost_l,
+                    &mut cmds,
+                )
+                .unwrap();
+            let p = rider.position();
+            let r = sqrt_f32(p.x * p.x + p.z * p.z);
+            assert!(
+                abs_f32(r - 3.0) < 2.0e-3,
+                "composed turntable radial drift at tick {tick}: r={r}"
+            );
+            let a = atan2(p.z, p.x);
+            let mut da = a - prev_angle;
+            while da > PI {
+                da -= TAU;
+            }
+            while da < -PI {
+                da += TAU;
+            }
+            total_angle += da;
+            prev_angle = a;
+            world.step(DT).unwrap();
+        }
+        // 180 ticks * (1/60) * 3.0 rad/s = 9.0 rad!
+        assert!(
+            abs_f32(abs_f32(total_angle) - 9.0) < 0.05,
+            "composed turntable total angle mismatch: {total_angle}"
+        );
+        // Jump inherits exact total tangential velocity 3.0 x r.
+        let p_jump = rider.position();
+        let expected_v = Vec3::new(0.0, 3.0, 0.0).cross(Vec3::new(p_jump.x, 0.0, p_jump.z));
+        world.sync_queries().unwrap();
+        cmds.clear(500);
+        rider
+            .set_relative_velocity(Vec3::new(0.0, 5.0, 0.0))
+            .unwrap();
+        rider
+            .extended_update_with(
+                DT,
+                GRAVITY,
+                UpdateSettings::default(),
+                &world.query_view().unwrap(),
+                &[],
+                &mut boost_l,
+                &mut cmds,
+            )
+            .unwrap();
+        let jv = rider.linear_velocity();
+        let err = Vec3::new(jv.x - expected_v.x, 0.0, jv.z - expected_v.z).length();
+        assert!(
+            err < 0.15,
+            "composed turntable jump velocity mismatch: got={jv:?}, expected={expected_v:?}"
+        );
+    }
+
+    #[test]
+    fn r4_contact_solve_nan_rejection_and_steep_slope_override_timing_3d() {
+        struct NanSolveListener3d;
+        impl CharacterContactListener<Vec3, Vec3> for NanSolveListener3d {
+            fn on_contact_solve(
+                &mut self,
+                _contact: &CharacterContact3d,
+                _character_velocity: Vec3,
+                new_character_velocity: &mut Vec3,
+            ) {
+                *new_character_velocity = Vec3::splat(f32::NAN);
+            }
+        }
+
+        // Listener that overrides velocity on a 60-deg steep slope to wall-run uphill along the
+        // steep slope tangent (must NOT be immediately wiped out by `apply_two_stage_steep_cancel`).
+        struct SteepClimbOverride3d {
+            ramp: BodyId,
+            calls: u32,
+        }
+        impl CharacterContactListener<Vec3, Vec3> for SteepClimbOverride3d {
+            fn on_contact_solve(
+                &mut self,
+                contact: &CharacterContact3d,
+                _character_velocity: Vec3,
+                new_character_velocity: &mut Vec3,
+            ) {
+                if contact.body == self.ramp {
+                    // Project desired uphill vector (+3, +5.2, 0) onto the slope plane tangent.
+                    let n = contact.surface_normal;
+                    let target = Vec3::new(2.0, 3.5, 0.0);
+                    *new_character_velocity = (target - n * target.dot(n)).flush_subnormal();
+                    self.calls += 1;
+                }
+            }
+        }
+
+        let mut world = World3d::new();
+        static_box(
+            &mut world,
+            Vec3::new(0.0, -0.25, 0.0),
+            Vec3::new(15.0, 0.25, 15.0),
+        );
+        // 60-deg steep ramp rising toward +X (normal = (-sin 60, cos 60, 0)).
+        let ramp_angle = 60.0_f32.to_radians();
+        let ramp = static_box_rot(
+            &mut world,
+            Vec3::new(2.0, 1.5, 0.0),
+            Quat::from_axis_angle(Vec3::Z, ramp_angle),
+            Vec3::new(3.0, 0.2, 3.0),
+        );
+        world.sync_queries().unwrap();
+        let query = world.query_view().unwrap();
+
+        // 4A. NaN from `on_contact_solve` MUST return `Err(PhysicsError::NonFinite)`.
+        let mut p_nan =
+            CharacterVirtual3d::new(CharacterSettings3d::default(), Vec3::new(0.0, 0.82, 0.0))
+                .unwrap();
+        let mut cmds = CommandBuffer3d::default();
+        p_nan
+            .set_linear_velocity(Vec3::new(0.0, -1.0, 0.0))
+            .unwrap();
+        let err = p_nan
+            .extended_update_with(
+                DT,
+                GRAVITY,
+                UpdateSettings::default(),
+                &query,
+                &[],
+                &mut NanSolveListener3d,
+                &mut cmds,
+            )
+            .unwrap_err();
+        assert_eq!(err, PhysicsError::NonFinite);
+        assert!(p_nan.position().is_finite() && p_nan.linear_velocity().is_finite());
+
+        // 4B. Steep-slope uphill override is honored rather than wiped out by steep cancellation.
+        let mut climber =
+            CharacterVirtual3d::new(CharacterSettings3d::default(), Vec3::new(0.45, 0.82, 0.0))
+                .unwrap();
+        let mut override_l = SteepClimbOverride3d { ramp, calls: 0 };
+        let start_x = climber.position().x;
+        let start_y = climber.position().y;
+        for tick in 0..35 {
+            cmds.clear(tick);
+            climber
+                .set_linear_velocity(Vec3::new(3.0, 0.0, 0.0))
+                .unwrap();
+            climber
+                .extended_update_with(
+                    DT,
+                    GRAVITY,
+                    UpdateSettings {
+                        walk_stairs: false,
+                        stick_to_floor: false,
+                    },
+                    &query,
+                    &[],
+                    &mut override_l,
+                    &mut cmds,
+                )
+                .unwrap();
+        }
+        assert!(override_l.calls > 5, "expected steep-slope solve callbacks");
+        assert!(
+            climber.position().x > start_x + 0.5 && climber.position().y > start_y + 0.6,
+            "steep-slope on_contact_solve override was wiped out: start=({start_x},{start_y}), end={:?}",
+            climber.position()
+        );
+    }
+
+    #[test]
+    fn r5_knockback_eligibility_single_fire_double_carry_fast_oncomer_sweep_and_tier1_3d() {
+        // 5A. `mass_ratio_scale == 0.0` restores exact normal contact behavior.
+        {
+            let run = |kb: KnockbackSettings| -> Vec3 {
+                let mut world = World3d::new();
+                static_box(
+                    &mut world,
+                    Vec3::new(0.0, -0.25, 0.0),
+                    Vec3::new(20.0, 0.25, 10.0),
+                );
+                let mut d = BodyDesc3d::dynamic_at(Vec3::new(-0.9, 0.6, 0.0));
+                d.gravity_scale = 0.0;
+                let pusher = world.create_body(d).unwrap();
+                let mut sd = ShapeDesc3d::new(cuboid(Vec3::new(0.5, 0.5, 0.5)));
+                sd.density = 50.0;
+                world.attach_shape(pusher, sd).unwrap();
+                world
+                    .set_body_velocity(pusher, Vec3::new(8.0, 0.0, 0.0), Vec3::ZERO)
+                    .unwrap();
+                world.sync_queries().unwrap();
+
+                let settings = CharacterSettings3d {
+                    knockback: kb,
+                    ..Default::default()
+                };
+                let mut ch = CharacterVirtual3d::new(settings, Vec3::new(0.0, 0.82, 0.0)).unwrap();
+                let mut cmds = CommandBuffer3d::default();
+                ch.extended_update(
+                    DT,
+                    GRAVITY,
+                    UpdateSettings::default(),
+                    &world.query_view().unwrap(),
+                    &mut cmds,
+                )
+                .unwrap();
+                ch.linear_velocity()
+            };
+            let normal_v = run(KnockbackSettings::default());
+            let zero_scale_v = run(KnockbackSettings {
+                enable_dynamic_knockback: true,
+                mass_ratio_scale: 0.0,
+                max_knockback_speed: 25.0,
+                min_impact_speed: 0.5,
+            });
+            assert_eq!(
+                normal_v, zero_scale_v,
+                "mass_ratio_scale == 0.0 diverged from normal contact behavior"
+            );
+        }
+
+        // 5B. Upward platform (+20 m/s) + upward dynamic knockback (cap 25 m/s):
+        //     NO `+45 m/s` double-carry and clamped cleanly along knockback axis.
+        {
+            let mut world = World3d::new();
+            let elev = world
+                .create_body(BodyDesc3d::kinematic_at(Vec3::new(0.0, -0.25, 0.0)))
+                .unwrap();
+            world
+                .attach_shape(elev, ShapeDesc3d::new(cuboid(Vec3::new(3.0, 0.25, 3.0))))
+                .unwrap();
+            world
+                .set_body_velocity(elev, Vec3::new(0.0, 20.0, 0.0), Vec3::ZERO)
+                .unwrap();
+            world.sync_queries().unwrap();
+
+            let settings = CharacterSettings3d {
+                knockback: KnockbackSettings {
+                    enable_dynamic_knockback: true,
+                    mass_ratio_scale: 1.0,
+                    max_knockback_speed: 25.0,
+                    min_impact_speed: 0.5,
+                },
+                ..Default::default()
+            };
+            let mut ch = CharacterVirtual3d::new(settings, Vec3::new(0.0, 0.82, 0.0)).unwrap();
+            let mut cmds = CommandBuffer3d::default();
+            // Establish grounded contact on the +20 m/s elevator first.
+            ch.refresh_contacts(&world.query_view().unwrap()).unwrap();
+            assert_eq!(ch.ground_body(), Some(elev));
+            assert_eq!(ch.ground_state(), GroundState3d::OnGround);
+
+            // Now spawn a heavy +45 m/s dynamic upward launcher touching the character's feet.
+            let mut ld = BodyDesc3d::dynamic_at(Vec3::new(0.0, -0.49, 0.0));
+            ld.gravity_scale = 0.0;
+            let launcher = world.create_body(ld).unwrap();
+            let mut lsd = ShapeDesc3d::new(cuboid(Vec3::new(0.5, 0.5, 0.5)));
+            lsd.density = 2000.0;
+            world.attach_shape(launcher, lsd).unwrap();
+            world
+                .set_body_velocity(launcher, Vec3::new(0.0, 45.0, 0.0), Vec3::ZERO)
+                .unwrap();
+            world.sync_queries().unwrap();
+
+            ch.extended_update(
+                DT,
+                GRAVITY,
+                UpdateSettings::default(),
+                &world.query_view().unwrap(),
+                &mut cmds,
+            )
+            .unwrap();
+            assert!(
+                ch.linear_velocity().y > 20.5 && ch.linear_velocity().y <= 25.05,
+                "double-carry / speed-cap overflow on upward platform: vy={}",
+                ch.linear_velocity().y
+            );
+        }
+
+        // 5C. Fast 60 m/s thin box (half_x = 0.05) at 0.20 m gap vs stationary character:
+        //     MUST capture in 1 tick instead of skipping over the stationary character!
+        {
+            let mut world = World3d::new();
+            static_box(
+                &mut world,
+                Vec3::new(0.0, -0.25, 0.0),
+                Vec3::new(30.0, 0.25, 10.0),
+            );
+            // Character at x = 0.0 (left edge at -0.30). Thin box half_x = 0.05 centered at -0.55
+            // -> front face at -0.50 => exact 0.20 m gap (> cfg.margin = 0.121 m!).
+            let mut bd = BodyDesc3d::dynamic_at(Vec3::new(-0.55, 0.6, 0.0));
+            bd.gravity_scale = 0.0;
+            let projectile = world.create_body(bd).unwrap();
+            let mut sd = ShapeDesc3d::new(cuboid(Vec3::new(0.05, 0.4, 0.4)));
+            sd.density = 2000.0;
+            world.attach_shape(projectile, sd).unwrap();
+            world
+                .set_body_velocity(projectile, Vec3::new(60.0, 0.0, 0.0), Vec3::ZERO)
+                .unwrap();
+            world.sync_queries().unwrap();
+
+            let settings = CharacterSettings3d {
+                knockback: KnockbackSettings {
+                    enable_dynamic_knockback: true,
+                    mass_ratio_scale: 1.0,
+                    max_knockback_speed: 25.0,
+                    min_impact_speed: 0.5,
+                },
+                ..Default::default()
+            };
+            let mut ch = CharacterVirtual3d::new(settings, Vec3::new(0.0, 0.82, 0.0)).unwrap();
+            let mut cmds = CommandBuffer3d::default();
+            ch.extended_update(
+                DT,
+                GRAVITY,
+                UpdateSettings::default(),
+                &world.query_view().unwrap(),
+                &mut cmds,
+            )
+            .unwrap();
+            assert!(
+                ch.linear_velocity().x > 10.0 && ch.linear_velocity().x <= 25.001,
+                "60 m/s thin box at 0.20 m gap skipped stationary character: vx={}",
+                ch.linear_velocity().x
+            );
+        }
+
+        // 5D. Sweep callback consistency: listener checks adjusted `contact.velocity` and
+        //     returns `can_push_character == false` on wall 1 -> passes through wall 1 and hits wall 2!
+        {
+            struct VelocityPassListener3d {
+                pass_wall: BodyId,
+                saw_nonzero_vel: bool,
+            }
+            impl CharacterContactListener<Vec3, Vec3> for VelocityPassListener3d {
+                fn on_adjust_body_velocity(
+                    &mut self,
+                    contact: &CharacterContact3d,
+                    linear_velocity: &mut Vec3,
+                    _angular_velocity: &mut Vec3,
+                ) {
+                    if contact.body == self.pass_wall {
+                        *linear_velocity = Vec3::new(0.0, 0.0, 2.5);
+                    }
+                }
+                fn contact_settings(
+                    &mut self,
+                    contact: &CharacterContact3d,
+                ) -> CharacterContactSettings {
+                    if contact.body == self.pass_wall {
+                        if contact.velocity.z > 2.0 {
+                            self.saw_nonzero_vel = true;
+                        }
+                        return CharacterContactSettings {
+                            can_push_character: contact.velocity.z <= 2.0,
+                            can_receive_impulses: false,
+                        };
+                    }
+                    CharacterContactSettings::default()
+                }
+            }
+
+            let mut world = World3d::new();
+            static_box(
+                &mut world,
+                Vec3::new(0.0, -0.25, 0.0),
+                Vec3::new(20.0, 0.25, 10.0),
+            );
+            let wall1 = static_box(
+                &mut world,
+                Vec3::new(1.0, 1.0, 0.0),
+                Vec3::new(0.1, 1.0, 4.0),
+            );
+            let _wall2 = static_box(
+                &mut world,
+                Vec3::new(2.2, 1.0, 0.0),
+                Vec3::new(0.1, 1.0, 4.0),
+            );
+            world.sync_queries().unwrap();
+            let query = world.query_view().unwrap();
+
+            // Test BOTH Capsule and Box shapes (Box exercises the `cast_shape_with_options` fallback).
+            for shape in [
+                CharacterSettings3d::default().shape,
+                cuboid(Vec3::new(0.3, 0.8, 0.3)),
+            ] {
+                let mut ch = CharacterVirtual3d::new(
+                    CharacterSettings3d::new(shape),
+                    Vec3::new(0.0, 0.82, 0.0),
+                )
+                .unwrap();
+                let mut l = VelocityPassListener3d {
+                    pass_wall: wall1,
+                    saw_nonzero_vel: false,
+                };
+                let mut cmds = CommandBuffer3d::default();
+                for tick in 0..30 {
+                    cmds.clear(tick);
+                    ch.set_relative_velocity(Vec3::new(8.0, 0.0, 0.0)).unwrap();
+                    ch.extended_update_with(
+                        DT,
+                        GRAVITY,
+                        UpdateSettings::default(),
+                        &query,
+                        &[],
+                        &mut l,
+                        &mut cmds,
+                    )
+                    .unwrap();
+                }
+                assert!(
+                    l.saw_nonzero_vel,
+                    "sweep callback did not receive adjusted contact.velocity!"
+                );
+                assert!(
+                    ch.position().x > 1.3 && ch.position().x < 1.85,
+                    "sweep failed to pass wall1 and stop at wall2: x={}",
+                    ch.position().x
+                );
+            }
+        }
+
+        // 5E. Canonical `-0.0` and subnormal float rejection in custom knockback Tier-1 payload.
+        {
+            let settings = CharacterSettings3d {
+                knockback: KnockbackSettings {
+                    enable_dynamic_knockback: true,
+                    mass_ratio_scale: 0.0,
+                    max_knockback_speed: 25.0,
+                    min_impact_speed: 0.0,
+                },
+                ..Default::default()
+            };
+            let mut ch = CharacterVirtual3d::new(settings, Vec3::new(0.0, 1.0, 0.0)).unwrap();
+            let mut bytes = Vec::new();
+            ch.capture_state(&mut bytes);
+            // Locate the custom knockback section `[enabled=1u32, scale=0.0, max=25.0, min=0.0]`.
+            let needle: Vec<u8> = [
+                1u32.to_le_bytes(),
+                0.0_f32.to_le_bytes(),
+                25.0_f32.to_le_bytes(),
+                0.0_f32.to_le_bytes(),
+            ]
+            .concat();
+            let pos = bytes
+                .windows(needle.len())
+                .position(|w| w == needle.as_slice())
+                .expect("custom knockback section not found in Tier-1 payload");
+
+            // Patch `mass_ratio_scale` to `-0.0` -> MUST reject!
+            let mut neg_zero = bytes.clone();
+            neg_zero[pos + 4..pos + 8].copy_from_slice(&(-0.0_f32).to_bits().to_le_bytes());
+            assert_eq!(
+                ch.restore_state(&neg_zero),
+                Err(PhysicsError::InvalidParameter)
+            );
+
+            // Patch `min_impact_speed` to IEEE subnormal `f32::from_bits(1)` -> MUST reject!
+            let mut ieee_sub = bytes.clone();
+            ieee_sub[pos + 12..pos + 16].copy_from_slice(&1u32.to_le_bytes());
+            assert_eq!(
+                ch.restore_state(&ieee_sub),
+                Err(PhysicsError::InvalidParameter)
+            );
+
+            // Patch `min_impact_speed` to software subnormal `1e-25_f32` -> MUST reject!
+            let mut sw_sub = bytes.clone();
+            sw_sub[pos + 12..pos + 16].copy_from_slice(&1.0e-25_f32.to_bits().to_le_bytes());
+            assert_eq!(
+                ch.restore_state(&sw_sub),
+                Err(PhysicsError::InvalidParameter)
+            );
+        }
+    }
+
+    #[test]
+    fn r6_stance_switch_shifted_center_long_offset_and_ledge_probe_edge_cases_3d() {
+        // 6A. Shifted local center (+1 m) CANNOT teleport across thin wall at x = 0.50!
+        {
+            let mut world = World3d::new();
+            static_box(
+                &mut world,
+                Vec3::new(0.0, -0.25, 0.0),
+                Vec3::new(15.0, 0.25, 10.0),
+            );
+            // Thin wall at x = 0.50 (x in [0.45, 0.55]).
+            static_box(
+                &mut world,
+                Vec3::new(0.50, 1.0, 0.0),
+                Vec3::new(0.05, 1.0, 4.0),
+            );
+            world.sync_queries().unwrap();
+            let query = world.query_view().unwrap();
+
+            let s0 = Shape3d::Sphere(Sphere3d {
+                center: Vec3::ZERO,
+                radius: 0.3,
+            });
+            let s_shifted = Shape3d::Sphere(Sphere3d {
+                center: Vec3::new(1.0, 0.0, 0.0),
+                radius: 0.3,
+            });
+            let mut ch =
+                CharacterVirtual3d::new(CharacterSettings3d::new(s0), Vec3::new(0.0, 0.32, 0.0))
+                    .unwrap();
+            let shifted_id = ch.register_shape(s_shifted).unwrap();
+            assert_eq!(
+                ch.try_switch_shape_with_offset(shifted_id, 0.2, 0.005, &query)
+                    .unwrap(),
+                None,
+                "shifted-center shape teleported across thin wall!"
+            );
+
+            // Long `max_offset` (25 m) against a thin wall at the far edge must use world-meter
+            // `cfg.tolerance`, NOT 0.001 * 25 m = 2.5 cm clip.
+            let mut long_world = World3d::new();
+            static_box(
+                &mut long_world,
+                Vec3::new(0.0, -0.25, 0.0),
+                Vec3::new(40.0, 0.25, 10.0),
+            );
+            // Low roof covering x in [-30, 30] except past x = 25.0, WITH a 1 cm thin wall at x = 24.985!
+            static_box(
+                &mut long_world,
+                Vec3::new(0.0, 1.5, 0.0),
+                Vec3::new(24.98, 0.25, 4.0),
+            );
+            static_box(
+                &mut long_world,
+                Vec3::new(24.99, 0.75, 0.0),
+                Vec3::new(0.005, 0.75, 4.0),
+            );
+            // Also block -X, +Z, -Z with walls right around origin so only +X 25 m offset could escape.
+            static_box(
+                &mut long_world,
+                Vec3::new(-1.0, 0.75, 0.0),
+                Vec3::new(0.1, 0.75, 4.0),
+            );
+            static_box(
+                &mut long_world,
+                Vec3::new(12.0, 0.75, 1.0),
+                Vec3::new(15.0, 0.75, 0.1),
+            );
+            static_box(
+                &mut long_world,
+                Vec3::new(12.0, 0.75, -1.0),
+                Vec3::new(15.0, 0.75, 0.1),
+            );
+            long_world.sync_queries().unwrap();
+            let lq = long_world.query_view().unwrap();
+            let crouch = Shape3d::Capsule(Capsule3d {
+                a: Vec3::new(0.0, -0.2, 0.0),
+                b: Vec3::new(0.0, 0.2, 0.0),
+                radius: 0.3,
+            });
+            let stand = Shape3d::Capsule(Capsule3d {
+                a: Vec3::new(0.0, -0.5, 0.0),
+                b: Vec3::new(0.0, 0.5, 0.0),
+                radius: 0.3,
+            });
+            let mut lch = CharacterVirtual3d::new(
+                CharacterSettings3d::new(crouch),
+                Vec3::new(0.0, 0.52, 0.0),
+            )
+            .unwrap();
+            let sid = lch.register_shape(stand).unwrap();
+            assert_eq!(
+                lch.try_switch_shape_with_offset(sid, 25.0, 0.005, &lq)
+                    .unwrap(),
+                None,
+                "long max_offset clipped through 1 cm thin wall!"
+            );
+        }
+
+        // 6B. `probe_ledge`: thin high ceiling at y = 1.7 above reachable ledge at y = 0.8,
+        //     exact `max_ledge_height`, horizontal `shape_offset`, knife-edge rejection, and uphill ledge!
+        {
+            let mut world = World3d::new();
+            static_box(
+                &mut world,
+                Vec3::new(0.0, -0.25, 0.0),
+                Vec3::new(20.0, 0.25, 20.0),
+            );
+            // Reachable ledge at x in [1.0, 3.0], top at y = 0.80, with thin ceiling at y in [1.70, 1.75].
+            let under_ceil_ledge = static_box(
+                &mut world,
+                Vec3::new(2.0, 0.40, 0.0),
+                Vec3::new(1.0, 0.40, 2.0),
+            );
+            static_box(
+                &mut world,
+                Vec3::new(1.5, 1.725, 0.0),
+                Vec3::new(2.5, 0.025, 2.0),
+            );
+            // Ledge at EXACT `max_ledge_height` = 1.50 (feet at y = 0.02 -> top at y = 1.52) at z = 6.0.
+            let exact_max_ledge = static_box(
+                &mut world,
+                Vec3::new(2.0, 0.76, 6.0),
+                Vec3::new(1.0, 0.76, 1.5),
+            );
+            // 0.12 m-wide knife ledge at z = -6.0 (x in [1.0, 1.12], top at y = 0.90).
+            static_box(
+                &mut world,
+                Vec3::new(1.06, 0.45, -6.0),
+                Vec3::new(0.06, 0.45, 1.5),
+            );
+            // Uphill 25-deg sloped ledge at z = 12.0: vertical front wall at x = 1.0 up to y = 0.80,
+            // with 25-deg sloped ramp top rising from (1.0, 0.80) toward +X.
+            static_box(
+                &mut world,
+                Vec3::new(1.05, 0.40, 12.0),
+                Vec3::new(0.05, 0.40, 1.5),
+            );
+            let slope = 25.0_f32.to_radians();
+            let dir_s = Vec3::new(cos(slope), sin(slope), 0.0);
+            let norm_s = Vec3::new(-sin(slope), cos(slope), 0.0);
+            let ramp_center = Vec3::new(1.0, 0.80, 12.0) + dir_s * 1.2 - norm_s * 0.1;
+            let uphill_ledge = static_box_rot(
+                &mut world,
+                ramp_center,
+                Quat::from_axis_angle(Vec3::Z, slope),
+                Vec3::new(1.2, 0.1, 1.5),
+            );
+            world.sync_queries().unwrap();
+            let query = world.query_view().unwrap();
+
+            // Short character (height 0.8 m: bottom = -0.4, top = +0.4) standing at y = 0.42 (feet 0.02, top 0.82).
+            // Ledge top at 0.80 => standing top = 1.62 < ceiling 1.70 (reachable!).
+            let short_shape = Shape3d::Capsule(Capsule3d {
+                a: Vec3::new(0.0, -0.15, 0.0),
+                b: Vec3::new(0.0, 0.15, 0.0),
+                radius: 0.25,
+            });
+            let mut short_ch = CharacterVirtual3d::new(
+                CharacterSettings3d::new(short_shape),
+                Vec3::new(0.55, 0.42, 0.0),
+            )
+            .unwrap();
+            let ceil_hit = short_ch
+                .probe_ledge(Vec3::X, LedgeProbeSettings::default(), &query)
+                .unwrap()
+                .expect("thin ceiling at y=1.7 blocked reachable ledge at y=0.8!");
+            assert_eq!(ceil_hit.body, under_ceil_ledge);
+            assert!(ceil_hit.clearance_ok);
+            assert!(abs_f32(ceil_hit.ledge_point.y - 0.80) < 0.03);
+
+            // Exact `max_ledge_height = 1.50` (feet at 0.02 -> ledge at 1.52 => height == 1.50).
+            let mut ch =
+                CharacterVirtual3d::new(CharacterSettings3d::default(), Vec3::new(0.55, 0.82, 6.0))
+                    .unwrap();
+            let exact_hit = ch
+                .probe_ledge(
+                    Vec3::X,
+                    LedgeProbeSettings {
+                        max_ledge_height: 1.50,
+                        ..Default::default()
+                    },
+                    &query,
+                )
+                .unwrap()
+                .expect("ledge at exact max_ledge_height was skipped!");
+            assert_eq!(exact_hit.body, exact_max_ledge);
+            assert!(exact_hit.clearance_ok);
+
+            // Horizontal `cfg.shape_offset = (+0.5, 0, 0)`: character origin at x = 0.05 puts
+            // collision shape at x = 0.55 (same distance from wall x = 1.0!).
+            // `stand_position.x + shape_offset.x` MUST land at `1.0 + stand_inset` (~1.32), NOT ~1.82!
+            let off_settings = CharacterSettings3d {
+                shape_offset: Vec3::new(0.5, 0.0, 0.0),
+                ..Default::default()
+            };
+            let mut off_ch =
+                CharacterVirtual3d::new(off_settings, Vec3::new(0.05, 0.82, 6.0)).unwrap();
+            let off_hit = off_ch
+                .probe_ledge(
+                    Vec3::X,
+                    LedgeProbeSettings {
+                        max_ledge_height: 1.50,
+                        ..Default::default()
+                    },
+                    &query,
+                )
+                .unwrap()
+                .expect("probe_ledge failed with horizontal shape_offset!");
+            assert!(off_hit.clearance_ok);
+            let shape_land_x = off_hit.stand_position.x + 0.5;
+            assert!(
+                abs_f32(shape_land_x - 1.32) < 0.05,
+                "horizontal shape_offset double-shifted stand_position: stand_x={}, shape_land_x={shape_land_x}",
+                off_hit.stand_position.x
+            );
+
+            // 0.12 m-wide knife ledge for 0.40 m-radius character MUST be rejected!
+            let wide_shape = Shape3d::Capsule(Capsule3d {
+                a: Vec3::new(0.0, -0.4, 0.0),
+                b: Vec3::new(0.0, 0.4, 0.0),
+                radius: 0.4,
+            });
+            let mut wide_ch = CharacterVirtual3d::new(
+                CharacterSettings3d::new(wide_shape),
+                Vec3::new(0.45, 0.82, -6.0),
+            )
+            .unwrap();
+            assert_eq!(
+                wide_ch
+                    .probe_ledge(
+                        Vec3::X,
+                        LedgeProbeSettings {
+                            top_inset: 0.05,
+                            ..Default::default()
+                        },
+                        &query
+                    )
+                    .unwrap(),
+                None,
+                "0.12 m knife ledge was falsely accepted for 0.4 m-radius character!"
+            );
+
+            // Uphill 25-deg sloped ledge: MUST succeed with `clearance_ok == true` and elevated `stand_position.y`.
+            let mut up_ch = CharacterVirtual3d::new(
+                CharacterSettings3d::default(),
+                Vec3::new(0.55, 0.82, 12.0),
+            )
+            .unwrap();
+            let up_hit = up_ch
+                .probe_ledge(
+                    Vec3::X,
+                    LedgeProbeSettings {
+                        top_inset: 0.05,
+                        ..Default::default()
+                    },
+                    &query,
+                )
+                .unwrap()
+                .expect("uphill 25-deg sloped ledge was rejected!");
+            assert_eq!(up_hit.body, uphill_ledge);
+            assert!(up_hit.clearance_ok);
+            // At stand_x = 1.32, ramp surface is y = 0.80 + 0.32 * tan(25 deg) = 0.949;
+            // capsule center y >= 0.949 + 0.80 = 1.749.
+            assert!(
+                up_hit.stand_position.y > 1.74,
+                "uphill sloped ledge stand_position.y too low: {:?}",
+                up_hit.stand_position
+            );
+        }
+    }
 }
 
 #[cfg(feature = "2d")]
@@ -1518,13 +2728,14 @@ mod d2_parity {
             math::{Rot2, Vec2, abs_f32, atan2, cos, max_f32, min_f32, sin, sqrt_f32},
             simd::SimdMode,
         },
-        geom::{Box2d, Capsule2d, Shape2d},
+        geom::{Box2d, Capsule2d, Circle2d, Shape2d},
         *,
     };
     use baryx_character::{
         CharacterCommandBuffer2d, CharacterContact2d, CharacterContactListener,
-        CharacterSettings2d, CharacterVirtual2d, DefaultContactListener, GroundState2d,
-        KnockbackSettings, LedgeProbeSettings, SwimmingSettings, UpdateSettings,
+        CharacterContactSettings, CharacterSettings2d, CharacterVirtual2d, DefaultContactListener,
+        GroundState2d, KnockbackSettings, LedgeProbeSettings, OneWaySurfaces2d, SwimmingSettings,
+        UpdateSettings,
     };
 
     const DT: f32 = 1.0 / 60.0;
@@ -2275,5 +3486,829 @@ mod d2_parity {
         assert_eq!(run(&fwd), run(&rev));
         // Exercise atan2/min_f32/sqrt_f32 imports cleanly in 2D module too.
         let _ = (atan2(0.0, 1.0), min_f32(1.0, 2.0), sqrt_f32(4.0));
+    }
+
+    // -------------------------------------------------------------------------
+    // Wave 3 Audit Regressions (Groups 1..=6, 2D)
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn r1_enhanced_edges_floor_curb_gap_and_2d_sweep_parity_2d() {
+        // 1A. Floor (x in [-6.5, 3.5]) + vertical curb blocking with enhanced_internal_edge_removal.
+        let mut world = World2d::new();
+        static_box(&mut world, Vec2::new(-1.5, -0.25), Vec2::new(5.0, 0.25));
+        static_box(&mut world, Vec2::new(1.5, 0.125), Vec2::new(0.5, 0.125));
+        // Separated platforms with real 0.8 m gap: x in [5, 7] and x in [7.8, 10], top y = 0.
+        static_box(&mut world, Vec2::new(6.0, -0.5), Vec2::new(1.0, 0.5));
+        static_box(&mut world, Vec2::new(8.9, -0.5), Vec2::new(1.1, 0.5));
+        // One-way platform over coplanar floor at x in [-6, -2], y = 1.5.
+        let ow_body = world
+            .create_body(BodyDesc2d::static_at(Vec2::new(-4.0, 1.4)))
+            .unwrap();
+        let ow_shape = world
+            .attach_shape(ow_body, ShapeDesc2d::new(rect(Vec2::new(2.0, 0.1))))
+            .unwrap();
+        world.sync_queries();
+        let query = world.query_view().unwrap();
+
+        let settings = CharacterSettings2d {
+            enhanced_internal_edge_removal: true,
+            ..Default::default()
+        };
+        let no_stairs = UpdateSettings {
+            walk_stairs: false,
+            stick_to_floor: true,
+        };
+        let mut ch = CharacterVirtual2d::new(settings.clone(), Vec2::new(0.4, 0.82)).unwrap();
+        let mut cmds = CharacterCommandBuffer2d::new();
+        for tick in 0..40 {
+            cmds.clear();
+            ch.set_relative_velocity(Vec2::new(5.0, 0.0)).unwrap();
+            ch.extended_update(DT, GRAVITY, no_stairs, &query, &mut cmds)
+                .unwrap();
+            assert!(
+                ch.position().x < 0.75,
+                "2D vertical curb was erased at tick {tick}: pos={:?}",
+                ch.position()
+            );
+        }
+
+        // Separated gap blocking in 2D.
+        let mut gap_ch = CharacterVirtual2d::new(settings.clone(), Vec2::new(7.42, 0.65)).unwrap();
+        for tick in 0..25 {
+            cmds.clear();
+            gap_ch.set_linear_velocity(Vec2::new(4.0, 0.0)).unwrap();
+            gap_ch
+                .extended_update(
+                    DT,
+                    Vec2::ZERO,
+                    UpdateSettings {
+                        walk_stairs: false,
+                        stick_to_floor: false,
+                    },
+                    &query,
+                    &mut cmds,
+                )
+                .unwrap();
+            assert!(
+                gap_ch.position().x < 7.55,
+                "2D separated platform lip was erased at tick {tick}: pos={:?}",
+                gap_ch.position()
+            );
+        }
+
+        // 2D sweep `grazes_support` preserves one-way passage rules (jump up through one-way platform).
+        let mut ow = OneWaySurfaces2d::default();
+        ow.insert(
+            ow_shape,
+            OneWaySurface2d {
+                normal: Vec2::Y,
+                tolerance: 0.05,
+            },
+            Rot2::IDENTITY,
+        )
+        .unwrap();
+        let mut ow_ch = CharacterVirtual2d::new(settings, Vec2::new(-4.0, 0.82))
+            .unwrap()
+            .with_one_way_surfaces(ow);
+        ow_ch.refresh_contacts(&query).unwrap();
+        ow_ch.set_relative_velocity(Vec2::new(0.0, 7.5)).unwrap();
+        for _ in 0..25 {
+            cmds.clear();
+            ow_ch
+                .extended_update(DT, GRAVITY, UpdateSettings::default(), &query, &mut cmds)
+                .unwrap();
+        }
+        assert!(
+            ow_ch.position().y > 2.0,
+            "2D one-way jump-through broke with enhanced edges: y={}",
+            ow_ch.position().y
+        );
+    }
+
+    #[test]
+    fn r2_buoyancy_wading_grounded_dt_validation_and_offcenter_2d() {
+        let mut world = World2d::new();
+        static_box(&mut world, Vec2::new(0.0, -0.25), Vec2::new(10.0, 0.25));
+        static_box(&mut world, Vec2::new(2.0, 0.10), Vec2::new(1.0, 0.10));
+        world.sync_queries();
+        let query = world.query_view().unwrap();
+
+        let shallow_water =
+            BuoyancySurface2d::try_new(Vec2::new(0.0, 0.021), Vec2::Y, 1000.0).unwrap();
+        let swim_cfg = SwimmingSettings {
+            body_density: Some(600.0),
+            ..Default::default()
+        };
+        let mut wader =
+            CharacterVirtual2d::new(CharacterSettings2d::default(), Vec2::new(0.2, 0.82)).unwrap();
+        // 2D `dt` validation matches 3D `(1e-8..=1e3)`.
+        assert!(
+            wader
+                .apply_buoyancy(0.0, GRAVITY, &shallow_water, swim_cfg)
+                .is_err()
+        );
+        assert!(
+            wader
+                .apply_buoyancy(1e-10, GRAVITY, &shallow_water, swim_cfg)
+                .is_err()
+        );
+        assert!(
+            wader
+                .apply_buoyancy(1e4, GRAVITY, &shallow_water, swim_cfg)
+                .is_err()
+        );
+        assert!(
+            wader
+                .apply_buoyancy(f32::NAN, GRAVITY, &shallow_water, swim_cfg)
+                .is_err()
+        );
+
+        wader.refresh_contacts(&query).unwrap();
+        let mut cmds = CharacterCommandBuffer2d::new();
+        let mut wet_ticks = 0usize;
+        for tick in 0..45 {
+            cmds.clear();
+            wader.set_relative_velocity(Vec2::new(3.0, 0.0)).unwrap();
+            let st = wader
+                .apply_buoyancy(DT, GRAVITY, &shallow_water, swim_cfg)
+                .unwrap();
+            wader
+                .extended_update(DT, GRAVITY, UpdateSettings::default(), &query, &mut cmds)
+                .unwrap();
+            if st.submerged_fraction > 0.0 {
+                wet_ticks += 1;
+                assert_eq!(
+                    wader.ground_state(),
+                    GroundState2d::OnGround,
+                    "2D 1 mm wading detached OnGround at wet tick {tick}: pos={:?} vel={:?} sub={}",
+                    wader.position(),
+                    wader.linear_velocity(),
+                    st.submerged_fraction
+                );
+            }
+        }
+        assert!(wet_ticks >= 8, "expected multiple submerged wading ticks");
+        assert_eq!(wader.ground_state(), GroundState2d::OnGround);
+        assert!(
+            wader.position().x > 1.2 && wader.position().y > 0.98,
+            "2D walk_stairs failed in 1 mm water: pos={:?}",
+            wader.position()
+        );
+
+        // Moving kinematic platform carry in 1 mm shallow water (2D).
+        {
+            let mut mworld = World2d::new();
+            let plat = mworld
+                .create_body(BodyDesc2d::kinematic_at(Vec2::new(0.0, -0.25)))
+                .unwrap();
+            mworld
+                .attach_shape(plat, ShapeDesc2d::new(rect(Vec2::new(3.0, 0.25))))
+                .unwrap();
+            mworld
+                .set_body_velocity(plat, Vec2::new(3.0, 0.0), 0.0)
+                .unwrap();
+            mworld.sync_queries();
+            let mut rider =
+                CharacterVirtual2d::new(CharacterSettings2d::default(), Vec2::new(0.0, 0.82))
+                    .unwrap();
+            rider
+                .refresh_contacts(&mworld.query_view().unwrap())
+                .unwrap();
+            assert_eq!(rider.ground_body(), Some(plat));
+            let x0 = rider.position().x;
+            for tick in 0..20 {
+                mworld.sync_queries();
+                cmds.clear();
+                rider.set_relative_velocity(Vec2::ZERO).unwrap();
+                let st = rider
+                    .apply_buoyancy(DT, GRAVITY, &shallow_water, swim_cfg)
+                    .unwrap();
+                assert!(st.submerged_fraction > 0.0);
+                rider
+                    .extended_update(
+                        DT,
+                        GRAVITY,
+                        UpdateSettings::default(),
+                        &mworld.query_view().unwrap(),
+                        &mut cmds,
+                    )
+                    .unwrap();
+                assert_eq!(
+                    rider.ground_state(),
+                    GroundState2d::OnGround,
+                    "2D moving platform wading detached at tick {tick}"
+                );
+                mworld.step(DT, &InlineScheduler).unwrap();
+            }
+            assert!(
+                abs_f32((rider.position().x - x0) - 3.0 * (20.0 * DT)) < 0.05,
+                "2D moving platform carry lost in 1 mm water: dx={}",
+                rider.position().x - x0
+            );
+        }
+
+        // Deep buoyant water lifts off cleanly.
+        let deep_water = BuoyancySurface2d::try_new(Vec2::new(0.0, 3.0), Vec2::Y, 1000.0).unwrap();
+        let mut floater =
+            CharacterVirtual2d::new(CharacterSettings2d::default(), Vec2::new(-3.0, 0.82)).unwrap();
+        floater.refresh_contacts(&query).unwrap();
+        for _ in 0..15 {
+            cmds.clear();
+            floater
+                .apply_buoyancy(DT, GRAVITY, &deep_water, swim_cfg)
+                .unwrap();
+            floater
+                .extended_update(DT, GRAVITY, UpdateSettings::default(), &query, &mut cmds)
+                .unwrap();
+        }
+        assert_eq!(floater.ground_state(), GroundState2d::InAir);
+        assert!(floater.position().y > 0.95);
+
+        // Off-center circle (1, 0) on tilted 2D water plane.
+        let off_circle = Shape2d::Circle(Circle2d {
+            center: Vec2::new(1.0, 0.0),
+            radius: 0.5,
+        });
+        let c = CharacterVirtual2d::new(CharacterSettings2d::new(off_circle), Vec2::ZERO).unwrap();
+        let tilted = BuoyancySurface2d::try_new(
+            Vec2::new(0.5, 0.35),
+            Vec2::new(1.0, 1.0).normalize_or_zero(),
+            1000.0,
+        )
+        .unwrap();
+        assert!(
+            !c.sample_swimming_state(&tilted, SwimmingSettings::default())
+                .unwrap()
+                .head_submerged
+        );
+
+        #[cfg(feature = "f64-world")]
+        {
+            let huge = DVec2::new(0.0, 1.0e16);
+            let sw =
+                baryx_character::CharacterVirtual2dF64::new(CharacterSettings2d::default(), huge)
+                    .unwrap();
+            let surf = BuoyancySurface2dF64::try_new(huge, Vec2::Y, 1000.0).unwrap();
+            assert!(
+                !sw.sample_swimming_state(&surf, SwimmingSettings::default())
+                    .unwrap()
+                    .head_submerged,
+                "2D f64 head submersion lost precision at y = 1e16!"
+            );
+        }
+    }
+
+    #[test]
+    fn r3_turntable_nonzero_omega_and_zeroing_2d() {
+        struct ZeroSpinListener2d(BodyId);
+        impl CharacterContactListener<Vec2, Vec2> for ZeroSpinListener2d {
+            fn on_adjust_body_velocity(
+                &mut self,
+                contact: &CharacterContact2d,
+                linear_velocity: &mut Vec2,
+                angular_velocity: &mut f32,
+            ) {
+                if contact.body == self.0 {
+                    *linear_velocity = Vec2::ZERO;
+                    *angular_velocity = 0.0;
+                }
+            }
+        }
+
+        struct BoostSpinListener2d {
+            body: BodyId,
+            extra_omega: f32,
+        }
+        impl CharacterContactListener<Vec2, Vec2> for BoostSpinListener2d {
+            fn on_adjust_body_velocity(
+                &mut self,
+                contact: &CharacterContact2d,
+                _linear_velocity: &mut Vec2,
+                angular_velocity: &mut f32,
+            ) {
+                if contact.body == self.body {
+                    *angular_velocity += self.extra_omega;
+                }
+            }
+        }
+
+        let mut world = World2d::new();
+        // Kinematic platform centered at (0, -2.0) rotating at omega = 0.3 rad/s around +Z.
+        let wheel = world
+            .create_body(BodyDesc2d::kinematic_at(Vec2::new(0.0, -2.0)))
+            .unwrap();
+        world
+            .attach_shape(
+                wheel,
+                ShapeDesc2d::new(Shape2d::Circle(Circle2d {
+                    center: Vec2::ZERO,
+                    radius: 2.0,
+                })),
+            )
+            .unwrap();
+        world.set_body_velocity(wheel, Vec2::ZERO, 0.3).unwrap();
+        world.sync_queries();
+
+        // 1. Zeroing `*lin = 0; *ang = 0;` yields exact 0 velocity (no phantom -omega x r!).
+        let mut frozen =
+            CharacterVirtual2d::new(CharacterSettings2d::default(), Vec2::new(0.0, 0.82)).unwrap();
+        let mut zero_l = ZeroSpinListener2d(wheel);
+        let mut cmds = CharacterCommandBuffer2d::new();
+        frozen
+            .refresh_contacts_with(&world.query_view().unwrap(), &[], &mut zero_l)
+            .unwrap();
+        assert_eq!(frozen.ground_velocity(), Vec2::ZERO);
+        for _ in 0..10 {
+            cmds.clear();
+            frozen.set_relative_velocity(Vec2::ZERO).unwrap();
+            frozen
+                .extended_update_with(
+                    DT,
+                    GRAVITY,
+                    UpdateSettings::default(),
+                    &world.query_view().unwrap(),
+                    &[],
+                    &mut zero_l,
+                    &mut cmds,
+                )
+                .unwrap();
+        }
+        assert!(
+            (frozen.position() - Vec2::new(0.0, 0.82)).length() < 5e-3,
+            "2D zeroed spinning platform drifted: pos={:?}",
+            frozen.position()
+        );
+
+        // 2. Composing non-zero omega (+0.3 + 0.3 = 0.6 rad/s CCW around (0, -2.0)):
+        //    at top (arm = (0, 2.82)), CCW moves character in -X by ~2.82 * 0.6 * dt per tick!
+        let mut rider =
+            CharacterVirtual2d::new(CharacterSettings2d::default(), Vec2::new(0.0, 0.82)).unwrap();
+        let mut boost_l = BoostSpinListener2d {
+            body: wheel,
+            extra_omega: 0.3,
+        };
+        rider
+            .refresh_contacts_with(&world.query_view().unwrap(), &[], &mut boost_l)
+            .unwrap();
+        // Verify contact velocity matches total omega 0.6 * (-arm.y, arm.x) = (-1.2, 0.0) at witness (0, 0)!
+        assert!(
+            abs_f32(rider.ground_velocity().x - (-1.2)) < 0.05,
+            "2D composed omega contact velocity mismatch: {:?}",
+            rider.ground_velocity()
+        );
+        for _ in 0..15 {
+            world.sync_queries();
+            cmds.clear();
+            rider.set_relative_velocity(Vec2::ZERO).unwrap();
+            rider
+                .extended_update_with(
+                    DT,
+                    GRAVITY,
+                    UpdateSettings::default(),
+                    &world.query_view().unwrap(),
+                    &[],
+                    &mut boost_l,
+                    &mut cmds,
+                )
+                .unwrap();
+            world.step(DT, &InlineScheduler).unwrap();
+        }
+        // Single combined 0.6 rad/s CCW arc from top moves character left (-X) cleanly!
+        assert!(
+            rider.position().x < -0.35,
+            "2D non-zero omega turntable did not carry character along arc: pos={:?}",
+            rider.position()
+        );
+    }
+
+    #[test]
+    fn r4_contact_solve_nan_rejection_and_steep_override_2d() {
+        struct NanSolve2d;
+        impl CharacterContactListener<Vec2, Vec2> for NanSolve2d {
+            fn on_contact_solve(
+                &mut self,
+                _contact: &CharacterContact2d,
+                _character_velocity: Vec2,
+                new_character_velocity: &mut Vec2,
+            ) {
+                *new_character_velocity = Vec2::splat(f32::NAN);
+            }
+        }
+        struct SteepClimb2d {
+            ramp: BodyId,
+            calls: u32,
+        }
+        impl CharacterContactListener<Vec2, Vec2> for SteepClimb2d {
+            fn on_contact_solve(
+                &mut self,
+                contact: &CharacterContact2d,
+                _character_velocity: Vec2,
+                new_character_velocity: &mut Vec2,
+            ) {
+                if contact.body == self.ramp {
+                    let n = contact.surface_normal;
+                    let target = Vec2::new(2.0, 3.5);
+                    *new_character_velocity = (target - n * target.dot(n)).flush_subnormal();
+                    self.calls += 1;
+                }
+            }
+        }
+
+        let mut world = World2d::new();
+        static_box(&mut world, Vec2::new(0.0, -0.25), Vec2::new(15.0, 0.25));
+        let ramp = static_box_rot(
+            &mut world,
+            Vec2::new(2.0, 1.5),
+            60.0_f32.to_radians(),
+            Vec2::new(3.0, 0.2),
+        );
+        world.sync_queries();
+        let query = world.query_view().unwrap();
+
+        let mut p_nan =
+            CharacterVirtual2d::new(CharacterSettings2d::default(), Vec2::new(0.0, 0.82)).unwrap();
+        let mut cmds = CharacterCommandBuffer2d::new();
+        p_nan.set_linear_velocity(Vec2::new(0.0, -1.0)).unwrap();
+        assert_eq!(
+            p_nan
+                .extended_update_with(
+                    DT,
+                    GRAVITY,
+                    UpdateSettings::default(),
+                    &query,
+                    &[],
+                    &mut NanSolve2d,
+                    &mut cmds,
+                )
+                .unwrap_err(),
+            PhysicsError::NonFinite
+        );
+
+        let mut climber =
+            CharacterVirtual2d::new(CharacterSettings2d::default(), Vec2::new(0.45, 0.82)).unwrap();
+        let mut l = SteepClimb2d { ramp, calls: 0 };
+        let start = climber.position();
+        for _ in 0..35 {
+            cmds.clear();
+            climber.set_linear_velocity(Vec2::new(3.0, 0.0)).unwrap();
+            climber
+                .extended_update_with(
+                    DT,
+                    GRAVITY,
+                    UpdateSettings {
+                        walk_stairs: false,
+                        stick_to_floor: false,
+                    },
+                    &query,
+                    &[],
+                    &mut l,
+                    &mut cmds,
+                )
+                .unwrap();
+        }
+        assert!(l.calls > 5);
+        assert!(
+            climber.position().x > start.x + 0.5 && climber.position().y > start.y + 0.6,
+            "2D steep-slope override wiped out: start={start:?}, end={:?}",
+            climber.position()
+        );
+    }
+
+    #[test]
+    fn r5_knockback_fast_oncomer_sweep_consistency_and_tier1_2d() {
+        // 5A. 60 m/s thin box at 0.20 m gap vs stationary character in 2D.
+        {
+            let mut world = World2d::new();
+            static_box(&mut world, Vec2::new(0.0, -0.25), Vec2::new(30.0, 0.25));
+            let mut bd = BodyDesc2d::dynamic_at(Vec2::new(-0.55, 0.6));
+            bd.gravity_scale = 0.0;
+            let projectile = world.create_body(bd).unwrap();
+            let mut sd = ShapeDesc2d::new(rect(Vec2::new(0.05, 0.4)));
+            sd.density = 2000.0;
+            world.attach_shape(projectile, sd).unwrap();
+            world
+                .set_body_velocity(projectile, Vec2::new(60.0, 0.0), 0.0)
+                .unwrap();
+            world.sync_queries();
+
+            let settings = CharacterSettings2d {
+                knockback: KnockbackSettings {
+                    enable_dynamic_knockback: true,
+                    mass_ratio_scale: 1.0,
+                    max_knockback_speed: 25.0,
+                    min_impact_speed: 0.5,
+                },
+                ..Default::default()
+            };
+            let mut ch = CharacterVirtual2d::new(settings, Vec2::new(0.0, 0.82)).unwrap();
+            let mut cmds = CharacterCommandBuffer2d::new();
+            ch.extended_update(
+                DT,
+                GRAVITY,
+                UpdateSettings::default(),
+                &world.query_view().unwrap(),
+                &mut cmds,
+            )
+            .unwrap();
+            assert!(
+                ch.linear_velocity().x > 10.0 && ch.linear_velocity().x <= 25.001,
+                "2D 60 m/s thin box at 0.20 m gap skipped stationary character: vx={}",
+                ch.linear_velocity().x
+            );
+        }
+
+        // 5B. Sweep callback consistency (`can_push_character == false` skips wall 1 & stops at wall 2).
+        {
+            struct VelocityPassListener2d {
+                pass_wall: BodyId,
+                saw_vel: bool,
+            }
+            impl CharacterContactListener<Vec2, Vec2> for VelocityPassListener2d {
+                fn on_adjust_body_velocity(
+                    &mut self,
+                    contact: &CharacterContact2d,
+                    linear_velocity: &mut Vec2,
+                    _angular_velocity: &mut f32,
+                ) {
+                    if contact.body == self.pass_wall {
+                        *linear_velocity = Vec2::new(0.0, 3.0);
+                    }
+                }
+                fn contact_settings(
+                    &mut self,
+                    contact: &CharacterContact2d,
+                ) -> CharacterContactSettings {
+                    if contact.body == self.pass_wall {
+                        if contact.velocity.y > 2.0 {
+                            self.saw_vel = true;
+                        }
+                        return CharacterContactSettings {
+                            can_push_character: contact.velocity.y <= 2.0,
+                            can_receive_impulses: false,
+                        };
+                    }
+                    CharacterContactSettings::default()
+                }
+            }
+            let mut world = World2d::new();
+            static_box(&mut world, Vec2::new(0.0, -0.25), Vec2::new(20.0, 0.25));
+            let wall1 = static_box(&mut world, Vec2::new(1.0, 1.0), Vec2::new(0.1, 1.0));
+            let _wall2 = static_box(&mut world, Vec2::new(2.2, 1.0), Vec2::new(0.1, 1.0));
+            world.sync_queries();
+            let query = world.query_view().unwrap();
+
+            let mut ch =
+                CharacterVirtual2d::new(CharacterSettings2d::default(), Vec2::new(0.0, 0.82))
+                    .unwrap();
+            let mut l = VelocityPassListener2d {
+                pass_wall: wall1,
+                saw_vel: false,
+            };
+            let mut cmds = CharacterCommandBuffer2d::new();
+            for _ in 0..30 {
+                cmds.clear();
+                ch.set_relative_velocity(Vec2::new(8.0, 0.0)).unwrap();
+                ch.extended_update_with(
+                    DT,
+                    GRAVITY,
+                    UpdateSettings::default(),
+                    &query,
+                    &[],
+                    &mut l,
+                    &mut cmds,
+                )
+                .unwrap();
+            }
+            assert!(l.saw_vel);
+            assert!(
+                ch.position().x > 1.3 && ch.position().x < 1.85,
+                "2D sweep failed to skip non-pushable wall1 and hit wall2: x={}",
+                ch.position().x
+            );
+        }
+
+        // 5C. Canonical `-0.0` / subnormal rejection in 2D Tier-1 custom knockback section.
+        {
+            let settings = CharacterSettings2d {
+                knockback: KnockbackSettings {
+                    enable_dynamic_knockback: true,
+                    mass_ratio_scale: 0.0,
+                    max_knockback_speed: 25.0,
+                    min_impact_speed: 0.0,
+                },
+                ..Default::default()
+            };
+            let mut ch = CharacterVirtual2d::new(settings, Vec2::new(0.0, 1.0)).unwrap();
+            let mut bytes = Vec::new();
+            ch.capture_state(&mut bytes);
+            let needle: Vec<u8> = [
+                1u32.to_le_bytes(),
+                0.0_f32.to_le_bytes(),
+                25.0_f32.to_le_bytes(),
+                0.0_f32.to_le_bytes(),
+            ]
+            .concat();
+            let pos = bytes
+                .windows(needle.len())
+                .position(|w| w == needle.as_slice())
+                .expect("2D custom knockback section not found");
+
+            let mut neg_zero = bytes.clone();
+            neg_zero[pos + 4..pos + 8].copy_from_slice(&(-0.0_f32).to_bits().to_le_bytes());
+            assert_eq!(
+                ch.restore_state(&neg_zero),
+                Err(PhysicsError::InvalidParameter)
+            );
+            let mut sub = bytes.clone();
+            sub[pos + 12..pos + 16].copy_from_slice(&1.0e-25_f32.to_bits().to_le_bytes());
+            assert_eq!(ch.restore_state(&sub), Err(PhysicsError::InvalidParameter));
+        }
+    }
+
+    #[test]
+    fn r6_stance_switch_and_ledge_probe_one_way_edge_cases_2d() {
+        // 6A. Shifted-center circle (+1 m) cannot teleport across thin wall at x = 0.50.
+        {
+            let mut world = World2d::new();
+            static_box(&mut world, Vec2::new(0.0, -0.25), Vec2::new(15.0, 0.25));
+            static_box(&mut world, Vec2::new(0.50, 1.0), Vec2::new(0.05, 1.0));
+            world.sync_queries();
+            let query = world.query_view().unwrap();
+
+            let c0 = Shape2d::Circle(Circle2d {
+                center: Vec2::ZERO,
+                radius: 0.3,
+            });
+            let c_shifted = Shape2d::Circle(Circle2d {
+                center: Vec2::new(1.0, 0.0),
+                radius: 0.3,
+            });
+            let mut ch =
+                CharacterVirtual2d::new(CharacterSettings2d::new(c0), Vec2::new(0.0, 0.32))
+                    .unwrap();
+            let sid = ch.register_shape(c_shifted).unwrap();
+            assert_eq!(
+                ch.try_switch_shape_with_offset(sid, 0.2, 0.005, &query)
+                    .unwrap(),
+                None
+            );
+        }
+
+        // 6B. 2D `probe_ledge`: thin high ceiling, exact max height, knife-edge rejection,
+        //     and one-way / ignored_surface consistency in `probe_sphere`.
+        {
+            let mut world = World2d::new();
+            static_box(&mut world, Vec2::new(0.0, -0.25), Vec2::new(25.0, 0.25));
+            // Ledge at x in [1, 3], top y = 0.80 under thin ceiling y in [1.70, 1.75].
+            let under_ceil = static_box(&mut world, Vec2::new(2.0, 0.40), Vec2::new(1.0, 0.40));
+            static_box(&mut world, Vec2::new(1.5, 1.725), Vec2::new(2.5, 0.025));
+            // 0.12 m knife ledge at x in [8.0, 8.12], top y = 0.90.
+            static_box(&mut world, Vec2::new(8.06, 0.45), Vec2::new(0.06, 0.45));
+            // One-way platform ledge top at x in [14.0, 16.0], y in [0.9, 1.0], with solid front wall.
+            static_box(&mut world, Vec2::new(14.05, 0.45), Vec2::new(0.05, 0.45));
+            let ow_top_body = world
+                .create_body(BodyDesc2d::static_at(Vec2::new(15.0, 0.95)))
+                .unwrap();
+            let ow_top_shape = world
+                .attach_shape(ow_top_body, ShapeDesc2d::new(rect(Vec2::new(1.0, 0.05))))
+                .unwrap();
+            // Overhead one-way platform above the character at x in [12, 16], y in [1.65, 1.75]:
+            // upward ceiling probe must pass through it from underneath!
+            let ow_ceil_body = world
+                .create_body(BodyDesc2d::static_at(Vec2::new(14.0, 1.70)))
+                .unwrap();
+            let ow_ceil_shape = world
+                .attach_shape(ow_ceil_body, ShapeDesc2d::new(rect(Vec2::new(2.0, 0.05))))
+                .unwrap();
+            world.sync_queries();
+            let query = world.query_view().unwrap();
+
+            // Thin high ceiling at y = 1.70 does not hide reachable ledge at y = 0.80.
+            let short = Shape2d::Capsule(Capsule2d {
+                a: Vec2::new(0.0, -0.15),
+                b: Vec2::new(0.0, 0.15),
+                radius: 0.25,
+            });
+            let mut short_ch =
+                CharacterVirtual2d::new(CharacterSettings2d::new(short), Vec2::new(0.55, 0.42))
+                    .unwrap();
+            let hit = short_ch
+                .probe_ledge(Vec2::X, LedgeProbeSettings::default(), &query)
+                .unwrap()
+                .expect("2D thin ceiling blocked reachable ledge at y=0.80!");
+            assert_eq!(hit.body, under_ceil);
+            assert!(hit.clearance_ok);
+
+            // 0.12 m knife ledge rejected for 0.40 m-radius character.
+            let wide = Shape2d::Capsule(Capsule2d {
+                a: Vec2::new(0.0, -0.4),
+                b: Vec2::new(0.0, 0.4),
+                radius: 0.4,
+            });
+            let mut wide_ch =
+                CharacterVirtual2d::new(CharacterSettings2d::new(wide), Vec2::new(7.45, 0.82))
+                    .unwrap();
+            assert_eq!(
+                wide_ch
+                    .probe_ledge(
+                        Vec2::X,
+                        LedgeProbeSettings {
+                            top_inset: 0.05,
+                            ..Default::default()
+                        },
+                        &query
+                    )
+                    .unwrap(),
+                None
+            );
+
+            // One-way ledge top + overhead one-way platform:
+            // When `ow_ceil_shape` is registered as one-way, upward ceiling probe ignores it,
+            // and downward probe lands on `ow_top_shape`. When `ow_top_shape` is dropped through
+            // (`ignored_surface`), `probe_ledge` skips `ow_top_shape` consistently!
+            let mut ow = OneWaySurfaces2d::default();
+            ow.insert(
+                ow_top_shape,
+                OneWaySurface2d {
+                    normal: Vec2::Y,
+                    tolerance: 0.05,
+                },
+                Rot2::IDENTITY,
+            )
+            .unwrap();
+            ow.insert(
+                ow_ceil_shape,
+                OneWaySurface2d {
+                    normal: Vec2::Y,
+                    tolerance: 0.05,
+                },
+                Rot2::IDENTITY,
+            )
+            .unwrap();
+            let mut ow_ch =
+                CharacterVirtual2d::new(CharacterSettings2d::default(), Vec2::new(13.55, 0.82))
+                    .unwrap()
+                    .with_one_way_surfaces(ow);
+            let ow_hit = ow_ch
+                .probe_ledge(
+                    Vec2::X,
+                    LedgeProbeSettings {
+                        max_ledge_height: 1.5,
+                        ..Default::default()
+                    },
+                    &query,
+                )
+                .unwrap()
+                .expect("2D probe_ledge failed on valid one-way ledge top!");
+            assert_eq!(ow_hit.body, ow_top_body);
+
+            // Stand on `ow_top_body`, trigger `request_drop_through`, verify ignored surface
+            // is recorded cleanly, and verify a downward-facing one-way surface (`normal = -Y`)
+            // is rejected by 2D `probe_down` / `probe_sphere`.
+            ow_ch.set_position(Vec2::new(15.0, 1.82)).unwrap();
+            ow_ch.refresh_contacts(&query).unwrap();
+            assert_eq!(ow_ch.ground_body(), Some(ow_top_body));
+            assert!(ow_ch.request_drop_through());
+            let mut inv_ow = OneWaySurfaces2d::default();
+            inv_ow
+                .insert(
+                    ow_top_shape,
+                    OneWaySurface2d {
+                        normal: -Vec2::Y,
+                        tolerance: 0.05,
+                    },
+                    Rot2::IDENTITY,
+                )
+                .unwrap();
+            inv_ow
+                .insert(
+                    ow_ceil_shape,
+                    OneWaySurface2d {
+                        normal: Vec2::Y,
+                        tolerance: 0.05,
+                    },
+                    Rot2::IDENTITY,
+                )
+                .unwrap();
+            let mut inv_ch =
+                CharacterVirtual2d::new(CharacterSettings2d::default(), Vec2::new(13.55, 0.82))
+                    .unwrap()
+                    .with_one_way_surfaces(inv_ow);
+            assert_eq!(
+                inv_ch
+                    .probe_ledge(
+                        Vec2::X,
+                        LedgeProbeSettings {
+                            max_ledge_height: 1.5,
+                            ..Default::default()
+                        },
+                        &query,
+                    )
+                    .unwrap(),
+                None,
+                "2D probe_down ignored one-way surface direction rule!"
+            );
+        }
     }
 }

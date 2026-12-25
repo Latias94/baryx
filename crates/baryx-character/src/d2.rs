@@ -1,7 +1,7 @@
 //! Side-scrolling and top-down character controllers over published 2D queries.
 
 use crate::{
-    motion::{self, Hit, Rotation, Scene, Scratch, StepMotion},
+    motion::{self, ContactKey, Hit, Rotation, Scene, SceneVelocity, Scratch, StepMotion},
     state::*,
 };
 use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
@@ -19,7 +19,7 @@ use baryx_foundation::{
     error::PhysicsError,
     hash::CanonicalHasher,
     id::{BodyId, ShapeId},
-    math::{DVec2, Rot2, Transform2, Vec2, abs_f32, atan2},
+    math::{DVec2, Rot2, Transform2, Vec2, abs_f32, atan2, min_f32},
 };
 use core::{
     array,
@@ -373,20 +373,49 @@ fn bottom(shape: &Shape2d, rotation: Rot2, up: Vec2) -> f32 {
         .y
 }
 
-fn top_2d(shape: &Shape2d, rotation: Rot2, up: Vec2) -> f32 {
-    let up_frame = align_up(up);
-    let local_rotation = (Rot2 {
+fn shape_center_local_2d(shape: &Shape2d) -> Vec2 {
+    let aabb = shape.compute_aabb(Transform2::default());
+    ((aabb.min + aabb.max) * 0.5).flush_subnormal()
+}
+
+fn head_submerged_2d<P: Into<DVec2> + Copy>(
+    shape: &Shape2d,
+    position: P,
+    rotation: Rot2,
+    shape_offset: Vec2,
+    up: Vec2,
+    surface: &BuoyancySurface2d<P>,
+    head_height_fraction: f32,
+) -> bool {
+    let axis = if up != Vec2::ZERO {
+        up
+    } else {
+        surface.surface_normal
+    };
+    let up_frame = align_up(axis);
+    let local_q = (Rot2 {
         cos: up_frame.cos,
         sin: -up_frame.sin,
     } * rotation)
         .normalize();
-    shape
-        .compute_aabb(Transform2 {
-            p: Vec2::ZERO,
-            q: local_rotation,
-        })
-        .max
-        .y
+    let aabb = shape.compute_aabb(Transform2 {
+        p: Vec2::ZERO,
+        q: local_q,
+    });
+    let local_head = Vec2::new(
+        (aabb.min.x + aabb.max.x) * 0.5,
+        aabb.min.y + (aabb.max.y - aabb.min.y) * head_height_fraction,
+    );
+    let head_offset =
+        (rotation.rotate(shape_offset) + up_frame.rotate(local_head)).flush_subnormal();
+    let head_pos: DVec2 = position.into();
+    let surf_pt: DVec2 = surface.surface_point.into();
+    let rel_head = DVec2::new(
+        (head_pos.x - surf_pt.x) + f64::from(head_offset.x),
+        (head_pos.y - surf_pt.y) + f64::from(head_offset.y),
+    );
+    let n = surface.surface_normal;
+    rel_head.x * f64::from(n.x) + rel_head.y * f64::from(n.y) <= 0.0
 }
 
 fn horiz_extent_2d(shape: &Shape2d, rotation: Rot2, up: Vec2) -> f32 {
@@ -1386,7 +1415,7 @@ fn parse_state_2d_array<'a, P: Position<Vec2>>(
 }
 
 macro_rules! controller2d {
-    ($controller:ident, $scene:ident, $world:ty, $point:ty, $transform:ident, $local:expr, $id:expr, $doc:literal) => {
+    ($controller:ident, $scene:ident, $vel_view:ident, $world:ty, $point:ty, $transform:ident, $local:expr, $id:expr, $doc:literal) => {
         #[doc = $doc]
         /// Use an up axis for a platformer or a zero up vector and zero gravity for top-down sliding.
         /// For an optional kinematic proxy, both [`CharacterCommandBuffer2d`] and [`CommandBuffer2d`]
@@ -2294,14 +2323,43 @@ macro_rules! controller2d {
                     .shape;
                 let current_id = self.state.profile;
                 let current_shape = &self.profiles[current_id.0 as usize].shape;
-                let base_pos = if cfg.up == Vec2::ZERO {
-                    self.state.position
+                let foot_delta = if cfg.up == Vec2::ZERO {
+                    Vec2::ZERO
                 } else {
                     let change = bottom(current_shape, self.rotation, cfg.up)
                         - bottom(target_shape, self.rotation, cfg.up);
-                    self.state.position.shifted(cfg.up * change)
+                    (cfg.up * change).flush_subnormal()
                 };
+                let center_shift = self
+                    .rotation
+                    .rotate(
+                        shape_center_local_2d(target_shape) - shape_center_local_2d(current_shape),
+                    )
+                    .flush_subnormal();
+                let orig_pos = self.state.position;
+                let base_pos = orig_pos.shifted(foot_delta);
                 let mut listener = DefaultContactListener;
+                let centered_disp = (foot_delta + center_shift).flush_subnormal();
+                let centered_reachable = motion::can_reach_shape_switch(
+                    cfg,
+                    orig_pos,
+                    base_pos,
+                    centered_disp,
+                    |use_target, start, delta| {
+                        let sweep_id = if use_target { id } else { current_id };
+                        let mut sweep_scene = bind_scene!(
+                            self,
+                            $scene,
+                            query,
+                            sweep_id,
+                            self.rotation,
+                            cfg,
+                            passages,
+                            &[]
+                        );
+                        motion::can_reach_offset(cfg, start, delta, &mut sweep_scene)
+                    },
+                )?;
                 let centered_candidate = Runtime {
                     position: base_pos,
                     profile: id,
@@ -2311,7 +2369,7 @@ macro_rules! controller2d {
                 {
                     let mut scene =
                         bind_scene!(self, $scene, query, id, self.rotation, cfg, passages, &[]);
-                    if let Some(state) = motion::swap_shape(
+                    let centered_fit = motion::swap_shape(
                         cfg,
                         centered_candidate,
                         &mut self.active_contacts,
@@ -2320,7 +2378,8 @@ macro_rules! controller2d {
                         &mut scene,
                         &mut listener,
                         &mut self.scratch,
-                    )? {
+                    )?;
+                    if centered_reachable && let Some(state) = centered_fit {
                         self.state = state;
                         self.publish_shared();
                         return Ok(Some(Vec2::ZERO));
@@ -2336,26 +2395,34 @@ macro_rules! controller2d {
                     &self.scratch.reduced,
                     &mut offsets,
                 );
-                let orig_pos = self.state.position;
                 for &offset in &offsets[..count] {
-                    let reachable = {
-                        let mut cur_scene = bind_scene!(
-                            self,
-                            $scene,
-                            query,
-                            current_id,
-                            self.rotation,
-                            cfg,
-                            passages,
-                            &[]
-                        );
-                        motion::can_reach_offset(orig_pos, offset, &mut cur_scene)?
-                    };
+                    let cand_pos = base_pos.shifted(offset);
+                    let total_disp = (foot_delta + offset + center_shift).flush_subnormal();
+                    let reachable = motion::can_reach_shape_switch(
+                        cfg,
+                        orig_pos,
+                        cand_pos,
+                        total_disp,
+                        |use_target, start, delta| {
+                            let sweep_id = if use_target { id } else { current_id };
+                            let mut sweep_scene = bind_scene!(
+                                self,
+                                $scene,
+                                query,
+                                sweep_id,
+                                self.rotation,
+                                cfg,
+                                passages,
+                                &[]
+                            );
+                            motion::can_reach_offset(cfg, start, delta, &mut sweep_scene)
+                        },
+                    )?;
                     if !reachable {
                         continue;
                     }
                     let candidate = Runtime {
-                        position: base_pos.shifted(offset),
+                        position: cand_pos,
                         profile: id,
                         proxy_shape_dirty: self.state.proxy_shape_dirty || id != current_id,
                         ..self.state
@@ -2434,24 +2501,15 @@ macro_rules! controller2d {
                     surface.surface_point.into(),
                     surface.surface_normal,
                 )?;
-                let axis = if state.params.up != Vec2::ZERO {
-                    state.params.up
-                } else {
-                    surface.surface_normal
-                };
-                let lo = bottom(shape, rotation, axis);
-                let hi = top_2d(shape, rotation, axis);
-                let head_up = lo + (hi - lo) * settings.head_height_fraction;
-                let head_offset = rel_tf.p + axis * head_up;
-                let head_pos: DVec2 = state.position.into();
-                let surf_pt: DVec2 = surface.surface_point.into();
-                let rel_head = DVec2::new(
-                    head_pos.x + f64::from(head_offset.x) - surf_pt.x,
-                    head_pos.y + f64::from(head_offset.y) - surf_pt.y,
+                let head_submerged = head_submerged_2d(
+                    shape,
+                    state.position,
+                    rotation,
+                    state.params.shape_offset,
+                    state.params.up,
+                    surface,
+                    settings.head_height_fraction,
                 );
-                let n = surface.surface_normal;
-                let head_submerged =
-                    rel_head.x * f64::from(n.x) + rel_head.y * f64::from(n.y) <= 0.0;
                 let frac = sub.submerged_fraction;
                 Ok(SwimmingState {
                     submerged_fraction: frac,
@@ -2479,7 +2537,7 @@ macro_rules! controller2d {
                 settings: SwimmingSettings,
             ) -> Result<SwimmingState2d> {
                 finite(dt.is_finite() && gravity.is_finite())?;
-                check(dt > 0.0)?;
+                check((1e-8..=1e3).contains(&dt))?;
                 surface.validate()?;
                 let settings = settings.validate()?;
                 self.sync_from_shared();
@@ -2496,24 +2554,15 @@ macro_rules! controller2d {
                     surface.surface_point.into(),
                     surface.surface_normal,
                 )?;
-                let axis = if self.state.params.up != Vec2::ZERO {
-                    self.state.params.up
-                } else {
-                    surface.surface_normal
-                };
-                let lo = bottom(shape, rotation, axis);
-                let hi = top_2d(shape, rotation, axis);
-                let head_up = lo + (hi - lo) * settings.head_height_fraction;
-                let head_offset = rel_tf.p + axis * head_up;
-                let head_pos: DVec2 = self.state.position.into();
-                let surf_pt: DVec2 = surface.surface_point.into();
-                let rel_head = DVec2::new(
-                    head_pos.x + f64::from(head_offset.x) - surf_pt.x,
-                    head_pos.y + f64::from(head_offset.y) - surf_pt.y,
+                let head_submerged = head_submerged_2d(
+                    shape,
+                    self.state.position,
+                    rotation,
+                    self.state.params.shape_offset,
+                    self.state.params.up,
+                    surface,
+                    settings.head_height_fraction,
                 );
-                let n = surface.surface_normal;
-                let head_submerged =
-                    rel_head.x * f64::from(n.x) + rel_head.y * f64::from(n.y) <= 0.0;
                 let frac = sub.submerged_fraction;
                 let swim_state = SwimmingState {
                     submerged_fraction: frac,
@@ -2551,8 +2600,20 @@ macro_rules! controller2d {
                 let v_rel_damped = (v_rel * (1.0 / (1.0 + alpha))).flush_subnormal();
                 let v_next_world =
                     (surface.fluid_velocity + v_rel_damped + a_buoy * dt).flush_subnormal();
-                let relative = (v_next_world - carry).flush_subnormal();
+                let mut relative = (v_next_world - carry).flush_subnormal();
                 finite(v_next_world.is_finite() && relative.is_finite())?;
+                let up = self.state.params.up;
+                if self.state.ground == GroundState::OnGround && up != Vec2::ZERO {
+                    let prev_rel_up = self.state.velocity.dot(up);
+                    let free_rel_up = (v_next_world + gravity * dt - carry).dot(up);
+                    if prev_rel_up <= 1.0e-4 && free_rel_up <= 1.0e-6 {
+                        let cap_up = min_f32(prev_rel_up, 0.0);
+                        let excess = relative.dot(up) - cap_up;
+                        if excess > 0.0 {
+                            relative = (relative - up * excess).flush_subnormal();
+                        }
+                    }
+                }
                 self.state.velocity = relative;
                 self.publish_shared();
                 Ok(swim_state)
@@ -2764,11 +2825,6 @@ macro_rules! controller2d {
                 }
             }
 
-            fn peer_by_id(&self, id: u64) -> Option<&CharacterPeer2d<'_, $point>> {
-                let idx = self.peers.binary_search_by_key(&id, |p| p.id).ok()?;
-                self.peers.get(idx)
-            }
-
             fn collect_raw(&mut self, position: $point, rotation: Rot2, margin: f32) -> Result {
                 let shape_pos = self.shape_pos(position, rotation);
                 self.query.collide_shape(
@@ -2860,6 +2916,176 @@ macro_rules! controller2d {
                 let foot = self.foot(position, rotation, hit.witness_target, normal);
                 foot >= -rule.tolerance
             }
+
+            fn solid_probe(
+                &self,
+                origin: $point,
+                probe_radius: f32,
+                hit: &WorldShapeCastHit2d<$point>,
+                delta: Vec2,
+            ) -> bool {
+                let surface = Surface {
+                    body: hit.body,
+                    shape: hit.shape,
+                };
+                if self.overflow_excluded == Some(hit.body)
+                    || (self.back_face_mode == BackFaceMode2d::IgnoreBackFaces && hit.back_face)
+                    || self.ignored == Some(surface)
+                    || self.passages.binary_search(&surface).is_ok()
+                {
+                    return false;
+                }
+                let Some(rule) = self.surfaces.get(hit.shape) else {
+                    return true;
+                };
+                let Some(body) = self.query.body_transform(hit.body) else {
+                    return false;
+                };
+                let normal = body.q.rotate(rule.normal);
+                if hit.surface_normal.dot(normal) <= 0.5 || delta.dot(normal) >= 0. {
+                    return false;
+                }
+                let foot = origin.difference(hit.witness_target).dot(normal) - probe_radius;
+                foot >= -rule.tolerance
+            }
+
+            fn vel_view(&self) -> $vel_view<'_> {
+                $vel_view {
+                    query: self.query,
+                    peers: self.peers,
+                }
+            }
+        }
+
+        #[derive(Clone, Copy)]
+        struct $vel_view<'a> {
+            query: &'a QueryView2d<'a, $world>,
+            peers: &'a [CharacterPeer2d<'a, $point>],
+        }
+
+        impl $vel_view<'_> {
+            fn peer_by_id(&self, id: u64) -> Option<&CharacterPeer2d<'_, $point>> {
+                let idx = self.peers.binary_search_by_key(&id, |p| p.id).ok()?;
+                self.peers.get(idx)
+            }
+        }
+
+        impl SceneVelocity<Vec2, $point> for $vel_view<'_> {
+            fn predicted_contact_velocity(
+                &self,
+                contact: CharacterContact<Vec2, $point>,
+                dt: f32,
+            ) -> Result<Option<Vec2>> {
+                if let Some(peer_id) = contact.peer {
+                    return Ok(self.peer_by_id(peer_id).map(|p| p.linear_velocity));
+                }
+                if self.query.is_body_enabled(contact.body) != Some(true) {
+                    return Ok(None);
+                }
+                let conv = conveyor_velocity_2d(self.query, contact);
+                match self.query.body_type(contact.body) {
+                    Some(BodyType::Static) => Ok(Some(conv)),
+                    Some(BodyType::Kinematic) => {
+                        let base = self.query.try_predicted_velocity_at_point(
+                            contact.body,
+                            contact.position,
+                            dt,
+                        )?;
+                        Ok(Some((base + conv).flush_subnormal()))
+                    }
+                    Some(BodyType::Dynamic) => {
+                        let base = self
+                            .query
+                            .velocity_at_point(contact.body, contact.position)
+                            .ok_or(PhysicsError::NonFinite)?;
+                        Ok(Some((base + conv).flush_subnormal()))
+                    }
+                    None => Ok(None),
+                }
+            }
+
+            fn contact_velocity(&self, contact: CharacterContact<Vec2, $point>) -> Option<Vec2> {
+                if let Some(peer_id) = contact.peer {
+                    return self.peer_by_id(peer_id).map(|p| p.linear_velocity);
+                }
+                let base = self
+                    .query
+                    .velocity_at_point(contact.body, contact.position)?;
+                let conv = conveyor_velocity_2d(self.query, contact);
+                Some((base + conv).flush_subnormal())
+            }
+
+            fn conveyor_velocity(&self, contact: CharacterContact<Vec2, $point>) -> Vec2 {
+                conveyor_velocity_2d(self.query, contact)
+            }
+
+            fn body_motion_state(
+                &self,
+                body: BodyId,
+                dt: Option<f32>,
+            ) -> Option<($point, Vec2, f32)> {
+                let tf = self.query.body_transform(body)?;
+                let (lin, ang) = match self.query.body_type(body)? {
+                    BodyType::Static => (Vec2::ZERO, 0.0),
+                    BodyType::Kinematic => {
+                        if let Some(dt) = dt {
+                            self.query
+                                .try_predicted_step_velocity(body, dt)
+                                .ok()
+                                .or_else(|| self.query.body_velocity(body))?
+                        } else {
+                            self.query.body_velocity(body)?
+                        }
+                    }
+                    BodyType::Dynamic => self.query.body_velocity(body)?,
+                };
+                Some((tf.p, lin, ang))
+            }
+
+            fn point_velocity_from_body(
+                origin: $point,
+                point: $point,
+                linear: Vec2,
+                angular: f32,
+            ) -> Vec2 {
+                let arm = point.difference(origin);
+                (linear + Vec2::new(-arm.y, arm.x) * angular).flush_subnormal()
+            }
+        }
+
+        impl SceneVelocity<Vec2, $point> for $scene<'_> {
+            fn predicted_contact_velocity(
+                &self,
+                contact: CharacterContact<Vec2, $point>,
+                dt: f32,
+            ) -> Result<Option<Vec2>> {
+                self.vel_view().predicted_contact_velocity(contact, dt)
+            }
+
+            fn contact_velocity(&self, contact: CharacterContact<Vec2, $point>) -> Option<Vec2> {
+                self.vel_view().contact_velocity(contact)
+            }
+
+            fn conveyor_velocity(&self, contact: CharacterContact<Vec2, $point>) -> Vec2 {
+                self.vel_view().conveyor_velocity(contact)
+            }
+
+            fn body_motion_state(
+                &self,
+                body: BodyId,
+                dt: Option<f32>,
+            ) -> Option<($point, Vec2, f32)> {
+                self.vel_view().body_motion_state(body, dt)
+            }
+
+            fn point_velocity_from_body(
+                origin: $point,
+                point: $point,
+                linear: Vec2,
+                angular: f32,
+            ) -> Vec2 {
+                $vel_view::point_velocity_from_body(origin, point, linear, angular)
+            }
         }
 
         impl Scene<Vec2, $point> for $scene<'_> {
@@ -2880,6 +3106,50 @@ macro_rules! controller2d {
 
             fn shape_radius(&self) -> f32 {
                 shape_radius_2d(self.shape)
+            }
+
+            fn shape_center(&self) -> Vec2 {
+                self.rotation
+                    .rotate(self.shape_offset + shape_center_local_2d(self.shape))
+                    .flush_subnormal()
+            }
+
+            fn dynamic_candidates(
+                &mut self,
+                position: $point,
+                margin: f32,
+                out: &mut Vec<Hit<Vec2, $point>>,
+            ) -> Result {
+                out.clear();
+                let dyn_bit = 1u8 << (BodyType::Dynamic as u8);
+                let body_types = self.solid_filter.body_types & dyn_bit;
+                if body_types == 0 {
+                    return Ok(());
+                }
+                let dyn_filter = QueryFilter2d {
+                    body_types,
+                    ..self.solid_filter
+                };
+                let shape_pos = self.shape_pos(position, self.rotation);
+                self.query.collide_shape(
+                    self.shape,
+                    $transform {
+                        p: shape_pos,
+                        q: self.rotation,
+                    },
+                    margin,
+                    dyn_filter,
+                    &mut self.scratch.hits,
+                )?;
+                for &hit in &self.scratch.hits {
+                    if self.overflow_excluded == Some(hit.body) {
+                        continue;
+                    }
+                    if self.solid(position, self.rotation, &hit, None) {
+                        out.push(lift(self.query, hit));
+                    }
+                }
+                Ok(())
             }
 
             fn contacts_at(
@@ -2977,32 +3247,90 @@ macro_rules! controller2d {
                 rotation: Rot2,
                 delta: Vec2,
                 extra_radius: f32,
-                _support: Option<CharacterContact<Vec2, $point>>,
+                support: Option<CharacterContact<Vec2, $point>>,
+                dt: Option<f32>,
+                listener: &mut impl CharacterContactListener<Vec2, $point>,
                 mut accept: impl FnMut(Hit<Vec2, $point>) -> bool,
             ) -> Result<Option<Hit<Vec2, $point>>> {
                 let shape_pos = self.shape_pos(position, rotation);
+                let vel_view = $vel_view {
+                    query: self.query,
+                    peers: self.peers,
+                };
                 let options = ShapeCastOptions2d {
                     extra_convex_radius: extra_radius,
                     back_face_mode: self.back_face_mode,
                     weld_internal_edges: true,
                 };
-                let mut best = self
-                    .query
-                    .cast_shape_with_options(
-                        self.shape,
-                        $transform {
-                            p: shape_pos,
-                            q: rotation,
-                        },
-                        delta,
-                        self.solid_filter,
-                        options,
-                        |hit| {
-                            self.solid(position, rotation, hit, Some(delta))
-                                && accept(lift(self.query, *hit))
-                        },
-                    )?
-                    .map(|h| lift(self.query, h));
+                let mut callback_err: Option<PhysicsError> = None;
+                let mut best_world_eval: Option<(f32, ContactKey, Vec2, bool, bool)> = None;
+                let raw_world = self.query.cast_shape_with_options(
+                    self.shape,
+                    $transform {
+                        p: shape_pos,
+                        q: rotation,
+                    },
+                    delta,
+                    self.solid_filter,
+                    options,
+                    |hit| {
+                        if callback_err.is_some()
+                            || !self.solid(position, rotation, hit, Some(delta))
+                        {
+                            return false;
+                        }
+                        let mut lifted = lift(self.query, *hit);
+                        if support.is_some_and(|s| self.grazes_support(lifted, s, delta))
+                            || !accept(lifted)
+                        {
+                            return false;
+                        }
+                        match motion::evaluate_sweep_hit(&vel_view, listener, &mut lifted, dt) {
+                            Ok(true) => {
+                                if best_world_eval
+                                    .is_none_or(|(f, _, _, _, _)| lifted.fraction <= f)
+                                {
+                                    best_world_eval = Some((
+                                        lifted.fraction,
+                                        lifted.key(),
+                                        lifted.contact.velocity,
+                                        lifted.contact.can_push_character,
+                                        lifted.contact.can_receive_impulses,
+                                    ));
+                                }
+                                true
+                            }
+                            Ok(false) => false,
+                            Err(e) => {
+                                callback_err = Some(e);
+                                false
+                            }
+                        }
+                    },
+                )?;
+                if let Some(err) = callback_err {
+                    return Err(err);
+                }
+                let mut best = match raw_world {
+                    Some(h) => {
+                        let mut winner = lift(self.query, h);
+                        if let Some((f, k, v, cp, cr)) = best_world_eval
+                            && winner.key() == k
+                            && winner.fraction.to_bits() == f.to_bits()
+                        {
+                            winner.contact.velocity = v;
+                            winner.contact.can_push_character = cp;
+                            winner.contact.can_receive_impulses = cr;
+                            Some(winner)
+                        } else if motion::evaluate_sweep_hit(&vel_view, listener, &mut winner, dt)?
+                        {
+                            Some(winner)
+                        } else {
+                            None
+                        }
+                    }
+                    None => None,
+                };
 
                 // Pure read-only peer sweeps with combined padding (P0-7).
                 if !self.peers.is_empty() {
@@ -3040,7 +3368,7 @@ macro_rules! controller2d {
                             1.,
                             64,
                         ) {
-                            let candidate = Hit {
+                            let mut candidate = Hit {
                                 fraction: h.fraction,
                                 status: h.status.into(),
                                 contact: CharacterContact {
@@ -3061,6 +3389,12 @@ macro_rules! controller2d {
                                 },
                             };
                             if accept(candidate)
+                                && motion::evaluate_sweep_hit(
+                                    &vel_view,
+                                    listener,
+                                    &mut candidate,
+                                    dt,
+                                )?
                                 && best.is_none_or(|old| {
                                     candidate
                                         .fraction
@@ -3134,40 +3468,6 @@ macro_rules! controller2d {
                     self.rotation = applied.compose(self.rotation);
                 }
                 Ok(())
-            }
-
-            fn predicted_contact_velocity(
-                &self,
-                contact: CharacterContact<Vec2, $point>,
-                dt: f32,
-            ) -> Result<Option<Vec2>> {
-                if let Some(peer_id) = contact.peer {
-                    return Ok(self.peer_by_id(peer_id).map(|p| p.linear_velocity));
-                }
-                if self.query.is_body_enabled(contact.body) != Some(true) {
-                    return Ok(None);
-                }
-                let conv = conveyor_velocity_2d(self.query, contact);
-                match self.query.body_type(contact.body) {
-                    Some(BodyType::Static) => Ok(Some(conv)),
-                    Some(BodyType::Kinematic) => {
-                        let base = self.query.try_predicted_velocity_at_point(
-                            contact.body,
-                            contact.position,
-                            dt,
-                        )?;
-                        Ok(Some((base + conv).flush_subnormal()))
-                    }
-                    Some(BodyType::Dynamic) => {
-                        // Instantaneous velocity for Dynamic supports (P0-3).
-                        let base = self
-                            .query
-                            .velocity_at_point(contact.body, contact.position)
-                            .ok_or(PhysicsError::NonFinite)?;
-                        Ok(Some((base + conv).flush_subnormal()))
-                    }
-                    None => Ok(None),
-                }
             }
 
             fn track_passages(
@@ -3244,21 +3544,6 @@ macro_rules! controller2d {
                 Ok(())
             }
 
-            fn contact_velocity(&self, contact: CharacterContact<Vec2, $point>) -> Option<Vec2> {
-                if let Some(peer_id) = contact.peer {
-                    return self.peer_by_id(peer_id).map(|p| p.linear_velocity);
-                }
-                let base = self
-                    .query
-                    .velocity_at_point(contact.body, contact.position)?;
-                let conv = conveyor_velocity_2d(self.query, contact);
-                Some((base + conv).flush_subnormal())
-            }
-
-            fn conveyor_velocity(&self, contact: CharacterContact<Vec2, $point>) -> Vec2 {
-                conveyor_velocity_2d(self.query, contact)
-            }
-
             fn body_type(&self, body: BodyId) -> Option<BodyType> {
                 self.query.body_type(body)
             }
@@ -3269,15 +3554,6 @@ macro_rules! controller2d {
 
             fn inverse_mass(&self, body: BodyId, point: $point, direction: Vec2) -> Option<f32> {
                 self.query.inverse_mass_at_point(body, point, direction)
-            }
-
-            fn body_motion_state(&self, body: BodyId) -> Option<($point, Vec2, f32)> {
-                let tf = self.query.body_transform(body)?;
-                let (lin, ang) = match self.query.body_type(body)? {
-                    BodyType::Static => (Vec2::ZERO, 0.0),
-                    _ => self.query.body_velocity(body)?,
-                };
-                Some((tf.p, lin, ang))
             }
 
             fn step_motion_from_velocities(
@@ -3291,28 +3567,19 @@ macro_rules! controller2d {
                 StepMotion::new(origin, end_p, Rot2::IDENTITY, end_q)
             }
 
-            fn point_velocity_from_body(
-                origin: $point,
-                point: $point,
-                linear: Vec2,
-                angular: f32,
-            ) -> Vec2 {
-                let arm = point.difference(origin);
-                (linear + Vec2::new(-arm.y, arm.x) * angular).flush_subnormal()
-            }
-
             fn shape_horiz_extent(&self, up: Vec2) -> f32 {
                 horiz_extent_2d(self.shape, self.rotation, up)
             }
 
-            fn probe_down(
+            fn probe_sphere(
                 &mut self,
                 origin: $point,
-                down: Vec2,
+                delta: Vec2,
             ) -> Result<Option<Hit<Vec2, $point>>> {
+                const PROBE_RADIUS: f32 = 0.01;
                 let probe = Shape2d::Circle(Circle2d {
                     center: Vec2::ZERO,
-                    radius: 0.01,
+                    radius: PROBE_RADIUS,
                 });
                 let options = ShapeCastOptions2d {
                     extra_convex_radius: 0.0,
@@ -3325,10 +3592,10 @@ macro_rules! controller2d {
                         p: origin,
                         q: Rot2::IDENTITY,
                     },
-                    down,
+                    delta,
                     self.solid_filter,
                     options,
-                    |h| self.overflow_excluded != Some(h.body),
+                    |h| self.solid_probe(origin, PROBE_RADIUS, h, delta),
                 )?;
                 Ok(hit.map(|h| lift(self.query, h)))
             }
@@ -3349,7 +3616,7 @@ macro_rules! controller2d {
                 let n = support.surface_normal;
                 let cos_normal = n.dot(contact.normal);
                 n.dot(contact.surface_normal) >= 0.999
-                    && cos_normal > 0.25
+                    && cos_normal > 0.7
                     && cos_normal < 0.99999
                     && abs_f32(contact.position.difference(support.position).dot(n)) <= 2.0e-3
                     && displacement.dot(n) >= -1.0e-4 * displacement.length()
@@ -3365,6 +3632,7 @@ macro_rules! controller2d {
 controller2d!(
     CharacterVirtual2d,
     Scene2d,
+    VelView2d,
     World2d,
     Vec2,
     Transform2,
@@ -3377,6 +3645,7 @@ controller2d!(
 controller2d!(
     CharacterVirtual2dF64,
     Scene2dF64,
+    VelView2dF64,
     World2dF64,
     DVec2,
     WorldTransform2F64,
