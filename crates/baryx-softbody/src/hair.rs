@@ -624,10 +624,6 @@ impl Default for HairGridConfig3d {
 }
 
 impl HairGridConfig3d {
-    pub(crate) fn is_default(self) -> bool {
-        self == Self::default()
-    }
-
     pub(crate) fn validate(self) -> Result {
         self.velocity_blend.validate()?;
         finite(self.padding.is_finite() && self.density_force_factor.is_finite())?;

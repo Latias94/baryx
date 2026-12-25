@@ -15,7 +15,7 @@ use core::f32::consts::{PI, TAU};
 /// Strategy used when an edge exceeds `max_edge_strain` or is severed via `tear_edge`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TearMode {
-    /// Original v0.3 bitset tearing: removes the edge and its incident triangles/hinges via masks.
+    /// Bitset tearing: removes the edge and its incident triangles/hinges via masks.
     #[default]
     Bitset,
     /// True vertex-split tearing: deterministically duplicates a strained vertex into a
@@ -55,10 +55,6 @@ impl Default for PlasticityConfig3d {
 }
 
 impl PlasticityConfig3d {
-    pub(crate) fn is_default(self) -> bool {
-        self == Self::default()
-    }
-
     pub(crate) fn edge_active(self) -> bool {
         self.yield_strain > 0.0 && self.creep_rate > 0.0
     }

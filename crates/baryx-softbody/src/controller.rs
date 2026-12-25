@@ -156,19 +156,8 @@ impl Default for SoftBodyConfig3d {
 }
 
 impl SoftBodyConfig3d {
-    pub(crate) fn has_v04_config(self) -> bool {
-        !self.local_space.is_default()
-            || !self.hair_grid.is_default()
-            || !self.plasticity.is_default()
-            || self.tear_mode != TearMode::Bitset
-            || self.max_split_vertices != 0
-            || self.max_local_colliders != DEFAULT_MAX_LOCAL_COLLIDERS
-            || self.max_wind_zones != DEFAULT_MAX_WIND_ZONES
-            || self.enable_surface_self_collision
-    }
-
     fn fingerprint<P: WorldPos3>(self, a: &SoftBodyAsset3d) -> Result<[u8; 32]> {
-        let mut h = CanonicalHasher::new("baryx.softbody.asset.v2");
+        let mut h = CanonicalHasher::new("baryx.softbody.asset.v1");
         require(
             (1..=1024).contains(&self.substeps)
                 && (1..=1024).contains(&self.iterations)
@@ -215,27 +204,20 @@ impl SoftBodyConfig3d {
         h.push_f32(self.max_linear_velocity)?;
         require(self.max_linear_velocity > 0.0)?;
         h.push_f32(self.gravity_scale)?;
+        h.push_f32(self.max_edge_strain)?;
+        require(self.max_edge_strain >= 0.0)?;
+        self.local_space.hash(&mut h)?;
+        self.hair_grid.hash(&mut h)?;
+        self.plasticity.hash(&mut h)?;
+        h.push_u32(match self.tear_mode {
+            TearMode::Bitset => 0,
+            TearMode::VertexSplit => 1,
+        });
+        h.push_u64(self.max_split_vertices as u64);
+        h.push_u64(self.max_local_colliders as u64);
+        h.push_u64(self.max_wind_zones as u64);
+        h.push_u32(self.enable_surface_self_collision as u32);
         a.hash(&mut h)?;
-        // Zero is the original, implicit default in the v2 asset fingerprint.
-        if self.max_edge_strain != 0.0 {
-            h.push_f32(self.max_edge_strain)?;
-            require(self.max_edge_strain > 0.0)?;
-        }
-        // Omit v0.4 config suffix when all v0.4 knobs are at defaults so v0.3 fingerprints stay identical.
-        if self.has_v04_config() {
-            h.push_u32(0x5630_3443); // "V04C"
-            self.local_space.hash(&mut h)?;
-            self.hair_grid.hash(&mut h)?;
-            self.plasticity.hash(&mut h)?;
-            h.push_u32(match self.tear_mode {
-                TearMode::Bitset => 0,
-                TearMode::VertexSplit => 1,
-            });
-            h.push_u64(self.max_split_vertices as u64);
-            h.push_u64(self.max_local_colliders as u64);
-            h.push_u64(self.max_wind_zones as u64);
-            h.push_u32(self.enable_surface_self_collision as u32);
-        }
         Ok(h.finalize())
     }
 }

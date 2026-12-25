@@ -214,8 +214,7 @@ pub struct SoftBodyAsset3d {
     pub(crate) tears: Arc<TearAdjacency>,
     pub(crate) max_radius: f32,
     pub(crate) default_inv_mass: f32,
-    // Optional v0.4 anime hair/cloth, FEM, and vertex-split capacity extensions.
-    // All default to empty/None/0 so v0.3 asset fingerprints stay 100% byte-identical.
+    // Optional anime hair/cloth, FEM, and vertex-split capacity extensions.
     pub(crate) weight_map: Option<VertexWeightMap3d>,
     pub(crate) rods: Vec<RodStretchShear3d>,
     pub(crate) rod_bends: Vec<RodBendTwist3d>,
@@ -931,16 +930,6 @@ impl SoftBodyAsset3d {
         self.max_split_vertices
     }
 
-    pub(crate) fn has_v04_data(&self) -> bool {
-        self.weight_map.is_some()
-            || !self.rods.is_empty()
-            || !self.rod_bends.is_empty()
-            || !self.hair_strands.is_empty()
-            || !self.angle_limits.is_empty()
-            || !self.neo_hookean_tets.is_empty()
-            || self.max_split_vertices > 0
-    }
-
     #[inline]
     pub(crate) fn are_adjacent(&self, i: usize, j: usize) -> bool {
         let start = self.adj_offsets[i] as usize;
@@ -996,75 +985,71 @@ impl SoftBodyAsset3d {
                 h.push_u32(fi);
             }
         }
-        // Omit v0.4 asset suffix when unused so all v0.3 asset fingerprints remain byte-identical.
-        if self.has_v04_data() {
-            h.push_u32(0x5630_3441); // "V04A"
-            if let Some(wm) = &self.weight_map {
-                h.push_u32(1);
-                wm.hash(h)?;
-            } else {
-                h.push_u32(0);
-            }
-            h.push_u64(self.rods.len() as u64);
-            for r in &self.rods {
-                h.push_u64(r.vertices[0] as u64);
-                h.push_u64(r.vertices[1] as u64);
-                h.push_f32(r.rest_length)?;
-                h.push_f32(r.inv_mass)?;
-                h.push_f32(r.compliance)?;
-                h.push_f32(r.bishop.x)?;
-                h.push_f32(r.bishop.y)?;
-                h.push_f32(r.bishop.z)?;
-                h.push_f32(r.bishop.w)?;
-            }
-            h.push_u64(self.rod_bends.len() as u64);
-            for b in &self.rod_bends {
-                h.push_u64(b.rods[0] as u64);
-                h.push_u64(b.rods[1] as u64);
-                h.push_f32(b.compliance)?;
-                h.push_f32(b.omega0.x)?;
-                h.push_f32(b.omega0.y)?;
-                h.push_f32(b.omega0.z)?;
-                h.push_f32(b.omega0.w)?;
-            }
-            h.push_u64(self.hair_strands.len() as u64);
-            for m in &self.hair_strands {
-                h.push_u32(m.vertex_start);
-                h.push_u32(m.vertex_count);
-                h.push_u32(m.rod_start);
-                h.push_u32(m.rod_count);
-                m.global_pose_stiffness.hash(h)?;
-                h.push_f32(m.angular_damping)?;
-                h.push_f32(m.max_angular_velocity)?;
-            }
-            h.push_u64(self.strand_fractions.len() as u64);
-            for &sf in &self.strand_fractions {
-                h.push_f32(sf)?;
-            }
-            h.push_u64(self.angle_limits.len() as u64);
-            for lim in &self.angle_limits {
-                h.push_u64(lim.parent as u64);
-                h.push_u64(lim.vertex as u64);
-                h.push_u64(lim.child as u64);
-                h.push_f32(lim.max_angle)?;
-                h.push_f32(lim.compliance)?;
-                h.push_vec3(lim.rest_axis)?;
-                h.push_vec3(lim.rest_parent_axis)?;
-            }
-            h.push_u64(self.neo_hookean_tets.len() as u64);
-            for t in &self.neo_hookean_tets {
-                for v in t.vertices {
-                    h.push_u64(v as u64);
-                }
-                h.push_f32(t.rest_volume)?;
-                h.push_f32(t.mu)?;
-                h.push_f32(t.lambda)?;
-                h.push_vec3(t.inv_rest_matrix.x_axis)?;
-                h.push_vec3(t.inv_rest_matrix.y_axis)?;
-                h.push_vec3(t.inv_rest_matrix.z_axis)?;
-            }
-            h.push_u64(self.max_split_vertices as u64);
+        if let Some(wm) = &self.weight_map {
+            h.push_u32(1);
+            wm.hash(h)?;
+        } else {
+            h.push_u32(0);
         }
+        h.push_u64(self.rods.len() as u64);
+        for r in &self.rods {
+            h.push_u64(r.vertices[0] as u64);
+            h.push_u64(r.vertices[1] as u64);
+            h.push_f32(r.rest_length)?;
+            h.push_f32(r.inv_mass)?;
+            h.push_f32(r.compliance)?;
+            h.push_f32(r.bishop.x)?;
+            h.push_f32(r.bishop.y)?;
+            h.push_f32(r.bishop.z)?;
+            h.push_f32(r.bishop.w)?;
+        }
+        h.push_u64(self.rod_bends.len() as u64);
+        for b in &self.rod_bends {
+            h.push_u64(b.rods[0] as u64);
+            h.push_u64(b.rods[1] as u64);
+            h.push_f32(b.compliance)?;
+            h.push_f32(b.omega0.x)?;
+            h.push_f32(b.omega0.y)?;
+            h.push_f32(b.omega0.z)?;
+            h.push_f32(b.omega0.w)?;
+        }
+        h.push_u64(self.hair_strands.len() as u64);
+        for m in &self.hair_strands {
+            h.push_u32(m.vertex_start);
+            h.push_u32(m.vertex_count);
+            h.push_u32(m.rod_start);
+            h.push_u32(m.rod_count);
+            m.global_pose_stiffness.hash(h)?;
+            h.push_f32(m.angular_damping)?;
+            h.push_f32(m.max_angular_velocity)?;
+        }
+        h.push_u64(self.strand_fractions.len() as u64);
+        for &sf in &self.strand_fractions {
+            h.push_f32(sf)?;
+        }
+        h.push_u64(self.angle_limits.len() as u64);
+        for lim in &self.angle_limits {
+            h.push_u64(lim.parent as u64);
+            h.push_u64(lim.vertex as u64);
+            h.push_u64(lim.child as u64);
+            h.push_f32(lim.max_angle)?;
+            h.push_f32(lim.compliance)?;
+            h.push_vec3(lim.rest_axis)?;
+            h.push_vec3(lim.rest_parent_axis)?;
+        }
+        h.push_u64(self.neo_hookean_tets.len() as u64);
+        for t in &self.neo_hookean_tets {
+            for v in t.vertices {
+                h.push_u64(v as u64);
+            }
+            h.push_f32(t.rest_volume)?;
+            h.push_f32(t.mu)?;
+            h.push_f32(t.lambda)?;
+            h.push_vec3(t.inv_rest_matrix.x_axis)?;
+            h.push_vec3(t.inv_rest_matrix.y_axis)?;
+            h.push_vec3(t.inv_rest_matrix.z_axis)?;
+        }
+        h.push_u64(self.max_split_vertices as u64);
         Ok(())
     }
 }

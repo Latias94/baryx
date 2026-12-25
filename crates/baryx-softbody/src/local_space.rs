@@ -59,10 +59,6 @@ impl LocalSpaceConfig3d {
         )
     }
 
-    pub(crate) fn is_default(self) -> bool {
-        self == Self::default()
-    }
-
     pub(crate) fn hash(self, h: &mut CanonicalHasher) -> Result {
         h.push_f32(self.linear_inertia_scale)?;
         h.push_f32(self.angular_inertia_scale)?;

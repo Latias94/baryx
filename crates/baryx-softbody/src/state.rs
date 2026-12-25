@@ -114,8 +114,6 @@ pub(crate) struct Frame<P> {
     tear_counts: [usize; 3],
     pub base_particles: usize,
     pub base_edges: usize,
-    pub spawn_rot: Quat,
-    pub has_v04_config: bool,
     pub initial_rot: Quat,
     pub recenter_offset: Vec3,
     pub default_local_space: LocalSpaceConfig3d,
@@ -127,7 +125,7 @@ pub(crate) struct Frame<P> {
     pub skinned_prev: Vec<Vec3>,
     pub skinned_normals: Vec<Vec3>,
 
-    // --- v0.4 optional runtime state (omitted from wire format when inactive/default) ---
+    // --- Optional sparse runtime state (encoded via section_mask when active/non-default) ---
     // 1. Local reference frame
     pub local_frame_active: bool,
     pub local_space: LocalSpaceConfig3d,
@@ -321,8 +319,6 @@ impl<P: WorldPos3> Frame<P> {
             tear_counts: [base_edges, a.bends.len(), a.faces.len()],
             base_particles: base_n,
             base_edges,
-            spawn_rot: q,
-            has_v04_config: c.has_v04_config(),
             initial_rot: q,
             recenter_offset: Vec3::ZERO,
             default_local_space: c.local_space,
@@ -388,14 +384,13 @@ impl<P: WorldPos3> Frame<P> {
         self.sleep_timer = 0.0;
     }
 
-    /// Resets dynamic topology, plasticity, and v0.4 optional fields to their initial defaults
-    /// (used when restoring a v0.3 snapshot or omitting inactive sections during Tier-1 restore).
-    pub fn reset_v04_section_defaults(&mut self, a: &SoftBodyAsset3d, canonical_v04_meta: bool) {
-        self.initial_rot = if canonical_v04_meta {
-            Quat::IDENTITY
-        } else {
-            self.spawn_rot
-        };
+    /// Resets dynamic topology, tears, plasticity, and optional sparse sections to defaults
+    /// before decoding active sections from a Tier-1 snapshot.
+    pub fn reset_optional_sections(&mut self, a: &SoftBodyAsset3d) {
+        self.torn_edges.fill(0);
+        self.torn_bends.fill(0);
+        self.torn_faces.fill(0);
+        self.initial_rot = Quat::IDENTITY;
         self.recenter_offset = Vec3::ZERO;
         self.local_frame_active = false;
         self.local_space = self.default_local_space;

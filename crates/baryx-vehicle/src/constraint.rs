@@ -73,7 +73,7 @@ impl<P: WorldPos3 + 'static> UserConstraintCodec3d for Binding<P> {
         self.shared.id
     }
     fn schema_version(&self) -> u32 {
-        u32::from_le_bytes(*b"VEH2")
+        u32::from_le_bytes(*b"VEH1")
     }
     fn validate_payload(&self, b: &[u8]) -> Result {
         require(

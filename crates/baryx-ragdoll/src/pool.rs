@@ -1513,7 +1513,7 @@ fn create_slot<P: WorldPos3>(
 }
 
 fn topology_digest(asset: &RagdollAsset3d, instances: &[RagdollInstance3d]) -> Res<[u8; 32]> {
-    let mut hash = CanonicalHasher::new("baryx.ragdoll.topology.v2");
+    let mut hash = CanonicalHasher::new("baryx.ragdoll.topology.v1");
     hash.push_u64(asset.bones().len() as u64);
     hash.push_u32(asset.is_stabilized() as u32);
     for (bone, mass) in asset.bones().iter().zip(asset.mass_properties()) {

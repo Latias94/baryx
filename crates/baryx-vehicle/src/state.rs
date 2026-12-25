@@ -473,18 +473,8 @@ impl<P: WorldPos3> SharedState<P> {
             .chain(&self.excluded)
             .chain(self.corners.iter().flatten())
             .chain(self.wheels.iter().flatten())
+            .chain(self.ext_wheels.iter().flatten())
             .map(|word| word.load(Ordering::Relaxed))
-    }
-
-    fn ext_words(&self) -> impl Iterator<Item = u32> + '_ {
-        self.ext_wheels
-            .iter()
-            .flatten()
-            .map(|word| word.load(Ordering::Relaxed))
-    }
-
-    fn has_ext_payload(&self) -> bool {
-        self.ext_words().any(|word| word != 0)
     }
 
     fn byte_len(&self) -> usize {
@@ -492,15 +482,11 @@ impl<P: WorldPos3> SharedState<P> {
             + self.controls.words().len()
             + self.setup.len()
             + 8
-            + (WHEEL_WORDS + 37) * self.wheels.len())
+            + (WHEEL_WORDS + 37 + EXT_WHEEL_WORDS) * self.wheels.len())
             * 4
     }
 
-    fn ext_byte_len(&self) -> usize {
-        EXT_WHEEL_WORDS * self.wheels.len() * 4
-    }
-
-    fn decode(&self, words: impl Iterator<Item = u32>, with_ext: bool) -> Result<Frame<P>> {
+    fn decode(&self, words: impl Iterator<Item = u32>) -> Result<Frame<P>> {
         let mut reader = Reader(words);
         let (drivetrain, shift_time, prepared_tick) = reader.header(self.gear_count)?;
         let mut frame = Frame::new(drivetrain.engine_rpm);
@@ -583,22 +569,20 @@ impl<P: WorldPos3> SharedState<P> {
             *wheel = reader.wheel()?;
             require(!wheel.grounded || (c.alignment >= 0.5 && c.reference_speed > 0.))?;
         }
-        if with_ext {
-            for (ext, wheel) in frame.ext_corners[..self.wheels.len()]
-                .iter_mut()
-                .zip(&mut frame.wheels[..self.wheels.len()])
-            {
-                let (e, aligning_torque) = CornerExt::read(&mut reader)?;
-                *ext = e;
-                wheel.aligning_torque = aligning_torque;
-            }
+        for (ext, wheel) in frame.ext_corners[..self.wheels.len()]
+            .iter_mut()
+            .zip(&mut frame.wheels[..self.wheels.len()])
+        {
+            let (e, aligning_torque) = CornerExt::read(&mut reader)?;
+            *ext = e;
+            wheel.aligning_torque = aligning_torque;
         }
         Ok(frame)
     }
 
     pub fn load(&self) -> Result<Frame<P>> {
         let _guard = self.lock();
-        self.decode(self.words().chain(self.ext_words()), true)
+        self.decode(self.words())
     }
 
     pub fn wheel(&self, index: usize) -> Result<WheelState3d<P>> {
@@ -741,7 +725,7 @@ impl<P: WorldPos3> SharedState<P> {
         };
         finite(delta.is_finite())?;
         let _guard = self.lock();
-        let mut frame = self.decode(self.words().chain(self.ext_words()), true)?;
+        let mut frame = self.decode(self.words())?;
         for wheel in &mut frame.wheels[..self.wheels.len()] {
             if wheel.grounded {
                 wheel.contact_point = shift(wheel.contact_point);
@@ -760,7 +744,7 @@ pub(crate) struct VehicleExtension<P>(pub Arc<SharedState<P>>);
 
 impl<P: WorldPos3> WorldExtension for VehicleExtension<P> {
     fn schema_version(&self) -> u32 {
-        2
+        1
     }
     fn extension_id(&self) -> u32 {
         self.0.id
@@ -773,18 +757,10 @@ impl<P: WorldPos3> WorldExtension for VehicleExtension<P> {
     fn capture_tier1(&self, out: &mut Vec<u8>) {
         let state = &self.0;
         let _guard = state.lock();
-        let has_ext = state.has_ext_payload();
-        out.reserve(
-            state.config.len() + state.byte_len() + if has_ext { state.ext_byte_len() } else { 0 },
-        );
+        out.reserve(state.config.len() + state.byte_len());
         out.extend_from_slice(&state.config);
         for word in state.words() {
             out.extend_from_slice(&word.to_le_bytes());
-        }
-        if has_ext {
-            for word in state.ext_words() {
-                out.extend_from_slice(&word.to_le_bytes());
-            }
         }
     }
 
@@ -793,24 +769,14 @@ impl<P: WorldPos3> WorldExtension for VehicleExtension<P> {
         let (config, bytes) = bytes
             .split_at_checked(state.config.len())
             .ok_or(PhysicsError::InvalidParameter)?;
-        let base_len = state.byte_len();
-        let ext_len = state.ext_byte_len();
-        let with_ext = if bytes.len() == base_len {
-            false
-        } else if bytes.len() == base_len + ext_len {
-            require(bytes[base_len..].iter().any(|&b| b != 0))?;
-            true
-        } else {
-            return Err(PhysicsError::InvalidParameter);
-        };
-        require(config == state.config)?;
+        require(bytes.len() == state.byte_len() && config == state.config)?;
         let words = bytes
             .as_chunks::<4>()
             .0
             .iter()
             .copied()
             .map(u32::from_le_bytes);
-        let frame = state.decode(words, with_ext)?;
+        let frame = state.decode(words)?;
         state.store(&frame);
         Ok(())
     }
@@ -823,11 +789,6 @@ impl<P: WorldPos3> WorldExtension for VehicleExtension<P> {
         let _guard = state.lock();
         for word in state.words() {
             hasher.push_u32(word);
-        }
-        if state.has_ext_payload() {
-            for word in state.ext_words() {
-                hasher.push_u32(word);
-            }
         }
     }
 }
@@ -978,24 +939,36 @@ mod tests {
     }
 
     #[test]
-    fn restore_tier1_rejects_noncanonical_ext_tails_and_inactive_custom_fields() {
+    fn restore_tier1_flat_v1_layout_and_invalid_field_rejection() {
         let mut ext = test_extension();
         let mut base = Vec::new();
         ext.capture_tier1(&mut base);
-        let ext_len = ext.0.ext_byte_len();
+        let ext_len = EXT_WHEEL_WORDS * ext.0.wheels.len() * 4;
+        assert_eq!(base.len(), ext.0.config.len() + ext.0.byte_len());
+        let ext_start = base.len() - ext_len;
 
-        // 1. Non-canonical all-zero extension tail must be rejected.
-        let mut all_zero_tail = base.clone();
-        all_zero_tail.resize(base.len() + ext_len, 0);
+        // 1. Canonical flat v1 payload with default all-zero ext_wheels round-trips identically.
+        ext.restore_tier1(&base).unwrap();
+        let mut reencoded = Vec::new();
+        ext.capture_tier1(&mut reencoded);
+        assert_eq!(reencoded, base);
+
+        // 2. Truncated payload (omitting ext_wheels) and trailing bytes must be rejected.
         assert_eq!(
-            ext.restore_tier1(&all_zero_tail),
+            ext.restore_tier1(&base[..ext_start]),
+            Err(PhysicsError::InvalidParameter)
+        );
+        let mut overlong = base.clone();
+        overlong.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(
+            ext.restore_tier1(&overlong),
             Err(PhysicsError::InvalidParameter)
         );
 
-        // 2. Non-canonical -0.0 or subnormal in aligning_torque word must be rejected.
+        // 3. Non-canonical -0.0 or subnormal in aligning_torque word must be rejected.
         for bad_word in [(-0.0f32).to_bits(), (1.0e-30f32).to_bits()] {
-            let mut payload = all_zero_tail.clone();
-            let off = base.len() + (EXT_WHEEL_WORDS - 1) * 4;
+            let mut payload = base.clone();
+            let off = ext_start + (EXT_WHEEL_WORDS - 1) * 4;
             payload[off..off + 4].copy_from_slice(&bad_word.to_le_bytes());
             assert_eq!(
                 ext.restore_tier1(&payload),
@@ -1003,7 +976,7 @@ mod tests {
             );
         }
 
-        // 3. When custom_tire_active == 0.0, any non-zero, -0.0, or subnormal custom_* field
+        // 4. When custom_tire_active == 0.0, any non-zero, -0.0, or subnormal custom_* field
         //    must be rejected even when aligning_torque is valid and non-zero.
         for field_word in 2..=5usize {
             for bad_word in [
@@ -1011,10 +984,10 @@ mod tests {
                 (-0.0f32).to_bits(),
                 (1.0e-30f32).to_bits(),
             ] {
-                let mut payload = all_zero_tail.clone();
-                let off = base.len() + field_word * 4;
+                let mut payload = base.clone();
+                let off = ext_start + field_word * 4;
                 payload[off..off + 4].copy_from_slice(&bad_word.to_le_bytes());
-                let mz_off = base.len() + (EXT_WHEEL_WORDS - 1) * 4;
+                let mz_off = ext_start + (EXT_WHEEL_WORDS - 1) * 4;
                 payload[mz_off..mz_off + 4].copy_from_slice(&12.5f32.to_bits().to_le_bytes());
                 assert_eq!(
                     ext.restore_tier1(&payload),
@@ -1024,12 +997,23 @@ mod tests {
             }
         }
 
-        // 4. Canonical non-zero aligning_torque with all custom_* == +0.0 round-trips identically.
-        let mut valid = all_zero_tail;
-        let mz_off = base.len() + (EXT_WHEEL_WORDS - 1) * 4;
+        // 5. Out-of-range rubble_attenuation and non-boolean custom_tire_active must be rejected.
+        for (field_word, bad_val) in [(0usize, 1.5f32), (0, -0.1), (1, 2.0)] {
+            let mut payload = base.clone();
+            let off = ext_start + field_word * 4;
+            payload[off..off + 4].copy_from_slice(&bad_val.to_bits().to_le_bytes());
+            assert_eq!(
+                ext.restore_tier1(&payload),
+                Err(PhysicsError::InvalidParameter)
+            );
+        }
+
+        // 6. Canonical non-zero aligning_torque with all custom_* == +0.0 round-trips identically.
+        let mut valid = base;
+        let mz_off = ext_start + (EXT_WHEEL_WORDS - 1) * 4;
         valid[mz_off..mz_off + 4].copy_from_slice(&12.5f32.to_bits().to_le_bytes());
         ext.restore_tier1(&valid).unwrap();
-        let mut reencoded = Vec::new();
+        reencoded.clear();
         ext.capture_tier1(&mut reencoded);
         assert_eq!(reencoded, valid);
     }

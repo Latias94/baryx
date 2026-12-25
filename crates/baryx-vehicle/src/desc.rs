@@ -206,12 +206,6 @@ impl TireSettings {
                 / self.reference_load,
         )
     }
-
-    pub(crate) fn uses_v03_defaults(self) -> bool {
-        self.load_sensitivity == 0.0
-            && self.pneumatic_trail == 0.0
-            && self.reference_load == DEFAULT_TIRE_REFERENCE_LOAD
-    }
 }
 
 impl Default for TireSettings {
@@ -792,15 +786,6 @@ impl VehicleDesc3d {
         }
     }
 
-    pub(crate) fn uses_v03_defaults(&self) -> bool {
-        self.aero == AeroSettings::default()
-            && self.self_righting == SelfRightingSettings::default()
-            && self.rubble_mass_ratio_threshold == 0.0
-            && self.min_solver_substeps == 0
-            && self.max_wheel_impulse.is_none()
-            && self.wheels.iter().all(|w| w.tire.uses_v03_defaults())
-    }
-
     /// Returns whether an existing wheel receives torque through a differential.
     pub fn is_wheel_driven(&self, index: usize) -> bool {
         index < self.wheels.len()
@@ -957,7 +942,7 @@ impl VehicleDesc3d {
     }
 
     pub(crate) fn fingerprint(&self, chassis: BodyId) -> Result<[u8; 32]> {
-        let mut h = CanonicalHasher::new("baryx.vehicle.config.v2");
+        let mut h = CanonicalHasher::new("baryx.vehicle.config.v1");
         h.push_u64(chassis.raw());
         h.push_u32(self.probe_skip_ticks.into());
         h.push_u32(self.gravity_override.is_some().into());
@@ -1080,37 +1065,32 @@ impl VehicleDesc3d {
         ]) {
             h.push_f32(ratio)?;
         }
-        if !self.uses_v03_defaults() {
-            // Domain-separated v0.4 config extension; omitted when all v0.4 fields are default
-            // so v0.3 golden archives stay byte-identical.
-            h.push_u32(0x7630_3400);
-            for x in [
-                self.aero.drag_coefficient,
-                self.aero.downforce_coefficient,
-                self.aero.frontal_area,
-                self.aero.air_density,
-            ] {
-                h.push_f32(x)?;
-            }
-            h.push_vec3(self.aero.pressure_center_local)?;
-            h.push_u32(u32::from(self.self_righting.enabled));
-            for x in [
-                self.self_righting.trigger_angle,
-                self.self_righting.max_speed,
-                self.self_righting.torque,
-                self.self_righting.damping,
-                self.rubble_mass_ratio_threshold,
-            ] {
-                h.push_f32(x)?;
-            }
-            h.push_u32(self.min_solver_substeps);
-            h.push_u32(u32::from(self.max_wheel_impulse.is_some()));
-            h.push_f32(self.max_wheel_impulse.unwrap_or(0.0))?;
-            for w in &self.wheels {
-                h.push_f32(w.tire.load_sensitivity)?;
-                h.push_f32(w.tire.reference_load)?;
-                h.push_f32(w.tire.pneumatic_trail)?;
-            }
+        for x in [
+            self.aero.drag_coefficient,
+            self.aero.downforce_coefficient,
+            self.aero.frontal_area,
+            self.aero.air_density,
+        ] {
+            h.push_f32(x)?;
+        }
+        h.push_vec3(self.aero.pressure_center_local)?;
+        h.push_u32(u32::from(self.self_righting.enabled));
+        for x in [
+            self.self_righting.trigger_angle,
+            self.self_righting.max_speed,
+            self.self_righting.torque,
+            self.self_righting.damping,
+            self.rubble_mass_ratio_threshold,
+        ] {
+            h.push_f32(x)?;
+        }
+        h.push_u32(self.min_solver_substeps);
+        h.push_u32(u32::from(self.max_wheel_impulse.is_some()));
+        h.push_f32(self.max_wheel_impulse.unwrap_or(0.0))?;
+        for w in &self.wheels {
+            h.push_f32(w.tire.load_sensitivity)?;
+            h.push_f32(w.tire.reference_load)?;
+            h.push_f32(w.tire.pneumatic_trail)?;
         }
         Ok(h.finalize())
     }
