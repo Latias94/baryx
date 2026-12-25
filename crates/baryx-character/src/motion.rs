@@ -1347,9 +1347,7 @@ fn classify_ground<V: Vector, P: Position<V>, S: Scene<V, P>>(
         //   platform velocity reversal (e.g. oscillating seesaw/turntable) is NOT a jump.
         // - If airborne/post-slide, do not treat landing on a non-departed descending platform
         //   with world_vel.up <= 0 as jumping away from it.
-        let separating = if cfg.up == V::ZERO {
-            false
-        } else if was_grounded_relative && !initial_jumping {
+        let separating = if cfg.up == V::ZERO || (was_grounded_relative && !initial_jumping) {
             false
         } else {
             rel_vel.dot(cfg.up) > DEPART_DEADBAND
