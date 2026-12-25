@@ -791,7 +791,10 @@ fn locked_cube_resolves_opposite_corner_velocities() {
     let (id, _) = add(&mut w, d, shape);
     tick(&mut w, 1);
     assert_eq!(w.body_velocity(id).unwrap().1, Vec3::ZERO);
-    assert_eq!(w.body_transform(id).unwrap().q, Quat::IDENTITY);
+    // With effective-mass angular contact compliance (M2-04 / CPR-P1-8), the locked
+    // cube stops its opposite-corner rotation within a tiny compliant tilt (< 1e-4 rad).
+    let q = w.body_transform(id).unwrap().q;
+    assert!(q.x.abs() < 1e-4 && q.y == 0. && q.z == 0., "{q:?}");
 }
 #[test]
 fn eccentric_centimetre_joint_keeps_free_translation() {

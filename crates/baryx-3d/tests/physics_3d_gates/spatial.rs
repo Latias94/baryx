@@ -246,7 +246,18 @@ fn soak_ccd_cross_chunk() {
     }
     let mut d = ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.05).unwrap()));
     d.enable_hit_events = true;
-    let (id, _) = add(&mut w, BodyDesc3d::dynamic_at(Vec3::ZERO), d);
+    // Supersonic 1206 m/s projectile requires bullet flag (above the 400 m/s non-bullet linear cap).
+    let mut b = BodyDesc3d::dynamic_at(Vec3::ZERO);
+    b.is_bullet = true;
+    let (id, _) = add(&mut w, b, d.clone());
+    // Also verify non-bullet fast-static CCD across the chunk seam below the 400 m/s cap.
+    let (non_bullet, _) = add(&mut w, BodyDesc3d::dynamic_at(Vec3::new(1., 0., -2.)), d);
+    w.set_body_linear_velocity(non_bullet, Vec3::new(-120., 0., 120. * 2.))
+        .unwrap();
+    tick(&mut w, 1);
+    let p_nb = pos(&w, non_bullet);
+    assert!(p_nb.x > 0.059 && p_nb.x < 0.061, "non-bullet {p_nb:?}");
+    w.destroy_body(non_bullet).unwrap();
     for i in 0..10_000 {
         let sign = if i % 2 == 0 { 1. } else { -1. };
         let z = (i % 100) as f32 * 0.2 - 10.;

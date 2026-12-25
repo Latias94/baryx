@@ -52,6 +52,37 @@ struct Entry<P> {
     origin: P,
     tree: ArticulationTree,
     shapes: Arc<Vec<Collider>>,
+    sleep_time: f32,
+    sleeping: bool,
+    cached_aabb: Aabb3,
+    supported: bool,
+    steps: u32,
+    h: f32,
+}
+impl<P: WorldPos3> Entry<P> {
+    fn wake(&mut self) {
+        self.sleeping = false;
+        self.sleep_time = 0.;
+    }
+    fn refresh_aabb(&mut self, pad: f32) -> Res {
+        if self.shapes.is_empty() {
+            self.cached_aabb = Aabb3::EMPTY;
+            return Ok(());
+        }
+        let expand = Vec3::splat(pad);
+        let mut total = Aabb3::EMPTY;
+        for c in self.shapes.iter() {
+            let pose = self.tree.link_world_pose(c.link)? * c.desc.local_transform;
+            let b = c.desc.shape.compute_aabb(pose);
+            let bounds = self
+                .origin
+                .conservative_world_aabb(Aabb3::new(b.min - expand, b.max + expand));
+            finite(bounds.min.is_finite() && bounds.max.is_finite())?;
+            total = total.union(bounds);
+        }
+        self.cached_aabb = total;
+        Ok(())
+    }
 }
 impl<P: Copy> Clone for Entry<P> {
     fn clone(&self) -> Self {
@@ -60,6 +91,12 @@ impl<P: Copy> Clone for Entry<P> {
             origin: self.origin,
             tree: self.tree.clone(),
             shapes: self.shapes.clone(),
+            sleep_time: self.sleep_time,
+            sleeping: self.sleeping,
+            cached_aabb: self.cached_aabb,
+            supported: false,
+            steps: 0,
+            h: 0.,
         }
     }
     fn clone_from(&mut self, b: &Self) {
@@ -67,6 +104,12 @@ impl<P: Copy> Clone for Entry<P> {
         self.origin = b.origin;
         self.tree.clone_from(&b.tree);
         self.shapes.clone_from(&b.shapes);
+        self.sleep_time = b.sleep_time;
+        self.sleeping = b.sleeping;
+        self.cached_aabb = b.cached_aabb;
+        self.supported = false;
+        self.steps = 0;
+        self.h = 0.;
     }
 }
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -78,6 +121,7 @@ struct Impulse {
     lambda: f32,
     tangent: Vec3,
     angular: Vec3,
+    last_h: f32,
 }
 #[derive(Clone, Copy)]
 enum End {
@@ -85,11 +129,15 @@ enum End {
         tree: usize,
         link: usize,
         point: Vec3,
+        local_point: Vec3,
     },
     Body {
         id: BodyId,
         index: Option<usize>,
         arm: Vec3,
+        local_arm: Vec3,
+        prev_delta_pos: Vec3,
+        base_rot: Quat,
         mass: Vec3,
         inertia: SymMat3,
     },
@@ -99,6 +147,9 @@ struct Row {
     ends: [End; 2],
     gap: f32,
     target: f32,
+    incoming: f32,
+    peak_lambda: f32,
+    bounced: bool,
     friction: f32,
     bounce: f32,
     conveyor: Vec3,
@@ -119,6 +170,8 @@ pub(super) struct Trees<P> {
     targets: Vec<[f64; 6]>,
     pub steps: u32,
     pub h: f32,
+    pub pairs_emitted: usize,
+    pub any_bounced: bool,
     late: Vec<(BodyId, BodyState3d)>,
 }
 impl<P: WorldPos3> Trees<P> {
@@ -130,6 +183,14 @@ impl<P: WorldPos3> Trees<P> {
     }
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+    pub fn any_awake(&self) -> bool {
+        self.entries.iter().any(|e| !e.sleeping)
+    }
+    pub fn wake_all(&mut self) {
+        for e in &mut self.entries {
+            e.wake();
+        }
     }
     fn index(&self, id: ArticulationId) -> Res<usize> {
         self.entries
@@ -170,6 +231,8 @@ impl<P: WorldPos3> Trees<P> {
             e.origin.encode_canonical(h)?;
             e.tree.hash(h, exact)?;
             if exact {
+                h.push_f32(e.sleep_time)?;
+                h.push_u32(e.sleeping as u32);
                 h.push_u64(e.shapes.len() as u64);
                 for c in e.shapes.iter() {
                     h.push_u64(c.id.raw());
@@ -198,6 +261,7 @@ impl<P: WorldPos3> Trees<P> {
                 h.push_f32(c.lambda)?;
                 h.push_vec3(c.tangent)?;
                 h.push_vec3(c.angular)?;
+                h.push_f32(c.last_h)?;
             }
         }
         Ok(())
@@ -229,6 +293,12 @@ impl<P: WorldPos3> World3dCore<P> {
                 origin,
                 tree,
                 shapes: Arc::default(),
+                sleep_time: 0.,
+                sleeping: false,
+                cached_aabb: Aabb3::EMPTY,
+                supported: false,
+                steps: 0,
+                h: 0.,
             },
         );
         Ok(id)
@@ -265,6 +335,7 @@ impl<P: WorldPos3> World3dCore<P> {
     ) -> Res {
         validate_shape(&mut shape, BodyType::Dynamic)?;
         check(!shape.is_sensor)?;
+        let pad = self.s.config.speculative_distance;
         let trees = &mut self.s.trees;
         let i = trees.index(id.0)?;
         let e = &mut trees.entries[i];
@@ -275,6 +346,8 @@ impl<P: WorldPos3> World3dCore<P> {
             link: id.1,
             desc: shape,
         });
+        e.wake();
+        e.refresh_aabb(pad)?;
         self.invalidate_link_queries();
         Ok(())
     }
@@ -303,7 +376,10 @@ impl<P: WorldPos3> World3dCore<P> {
         id: ArticulationId,
         targets: impl IntoIterator<Item = Res<Option<Drive>>>,
     ) -> Res {
-        self.s.trees.get_mut(id)?.tree.set_targets(targets)
+        let e = self.s.trees.get_mut(id)?;
+        e.tree.set_targets(targets)?;
+        e.wake();
+        Ok(())
     }
 
     /// Configure a joint motor, or disable it with None.
@@ -313,7 +389,8 @@ impl<P: WorldPos3> World3dCore<P> {
         value: Option<Drive>,
     ) -> Res {
         use ArticulationJoint::*;
-        self.s.trees.get_mut(id.0)?.tree.configure(id.1, |j| {
+        let e = self.s.trees.get_mut(id.0)?;
+        e.tree.configure(id.1, |j| {
             match j {
                 Fixed => return Err(PhysicsError::InvalidParameter),
                 Revolute { drive, .. } | Prismatic { drive, .. } | Spherical { drive, .. } => {
@@ -321,7 +398,9 @@ impl<P: WorldPos3> World3dCore<P> {
                 }
             }
             Ok(())
-        })
+        })?;
+        e.wake();
+        Ok(())
     }
     /// Set scalar or twist bounds and optional spherical swing limit.
     pub fn set_articulation_joint_limits(
@@ -331,7 +410,9 @@ impl<P: WorldPos3> World3dCore<P> {
         swing: Option<f32>,
     ) -> Res {
         use ArticulationJoint::*;
-        self.s.trees.get_mut(id.0)?.tree.configure(id.1, |j| {
+        let pad = self.s.config.speculative_distance;
+        let e = self.s.trees.get_mut(id.0)?;
+        e.tree.configure(id.1, |j| {
             match j {
                 Revolute { limits, .. } | Prismatic { limits, .. } if swing.is_none() => {
                     *limits = value
@@ -347,7 +428,67 @@ impl<P: WorldPos3> World3dCore<P> {
                 _ => return Err(PhysicsError::InvalidParameter),
             }
             Ok(())
-        })
+        })?;
+        e.wake();
+        e.refresh_aabb(pad)
+    }
+    /// Update passive joint armature, viscous damping, and Coulomb friction on a child link.
+    pub fn set_articulation_joint_dynamics(
+        &mut self,
+        id: ArticulationLinkId,
+        dynamics: ArticulationJointDynamics,
+    ) -> Res {
+        let e = self.s.trees.get_mut(id.0)?;
+        e.tree.set_joint_dynamics(id.1, dynamics)?;
+        e.wake();
+        Ok(())
+    }
+    /// Read passive joint armature, viscous damping, and Coulomb friction on a child link.
+    pub fn articulation_joint_dynamics(
+        &self,
+        id: ArticulationLinkId,
+    ) -> Res<ArticulationJointDynamics> {
+        self.s.trees.get(id.0)?.tree.joint_dynamics(id.1)
+    }
+    /// Enable or disable intra-tree self-collision between non-adjacent links.
+    pub fn set_articulation_self_collision(&mut self, id: ArticulationId, enabled: bool) -> Res {
+        let e = self.s.trees.get_mut(id)?;
+        e.tree.set_self_collision(enabled);
+        e.wake();
+        Ok(())
+    }
+    /// Suppress intra-tree self-collision between two links in a tree.
+    pub fn disable_articulation_self_collision_pair(
+        &mut self,
+        id: ArticulationId,
+        link_a: usize,
+        link_b: usize,
+    ) -> Res {
+        let e = self.s.trees.get_mut(id)?;
+        e.tree.disable_self_collision_pair(link_a, link_b)?;
+        e.wake();
+        Ok(())
+    }
+    /// Re-enable intra-tree self-collision between two non-adjacent links in a tree.
+    pub fn enable_articulation_self_collision_pair(
+        &mut self,
+        id: ArticulationId,
+        link_a: usize,
+        link_b: usize,
+    ) -> Res {
+        let e = self.s.trees.get_mut(id)?;
+        e.tree.enable_self_collision_pair(link_a, link_b)?;
+        e.wake();
+        Ok(())
+    }
+    /// Returns whether the articulation tree is currently sleeping, or `None` if invalid.
+    pub fn is_articulation_sleeping(&self, id: ArticulationId) -> Option<bool> {
+        self.s.trees.get(id).ok().map(|e| e.sleeping)
+    }
+    /// Wakes a sleeping articulation tree and resets its sleep timer.
+    pub fn wake_articulation(&mut self, id: ArticulationId) -> Res {
+        self.s.trees.get_mut(id)?.wake();
+        Ok(())
     }
     /// Apply a world point impulse and an independent angular impulse.
     pub fn apply_articulation_link_impulse(
@@ -359,7 +500,9 @@ impl<P: WorldPos3> World3dCore<P> {
     ) -> Res {
         let e = self.s.trees.get_mut(id.0)?;
         e.tree
-            .apply_external_impulse(id.1, p.sub_to_f32(e.origin), linear, angular)
+            .apply_external_impulse(id.1, p.sub_to_f32(e.origin), linear, angular)?;
+        e.wake();
+        Ok(())
     }
 }
 
@@ -368,10 +511,11 @@ mod coupling;
 mod queries;
 
 impl<P: WorldPos3> Trees<P> {
-    pub(super) fn rebase(&mut self, delta: DVec3) -> Res {
+    pub(super) fn rebase(&mut self, delta: DVec3, pad: f32) -> Res {
         for entry in &mut self.entries {
             entry.origin = P::from_dvec3(host::subtract(entry.origin.to_dvec3(), delta));
             finite(valid_pos(entry.origin))?;
+            entry.refresh_aabb(pad)?;
         }
         Ok(())
     }

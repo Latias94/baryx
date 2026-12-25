@@ -435,7 +435,11 @@ pub(crate) fn anchor_mass(a: &Rigid, b: &Rigid, ra: Vec3, rb: Vec3) -> SymMat3 {
 
 pub(crate) fn gyro(i: SymMat3, w0: Vec3, h: f32) -> Vec3 {
     let t = 0.5;
-    let r = 1.0 / (i.xx + i.yy + i.zz);
+    let trace = i.xx + i.yy + i.zz;
+    if !trace.is_finite() || trace <= 0.0 {
+        return w0.flush_subnormal();
+    }
+    let r = 1.0 / trace;
     let inertia = SymMat3 {
         xx: i.xx * r,
         xy: i.xy * r,
@@ -444,12 +448,20 @@ pub(crate) fn gyro(i: SymMat3, w0: Vec3, h: f32) -> Vec3 {
         yz: i.yz * r,
         zz: i.zz * r,
     };
+    let l0 = inertia.mul_vec3(w0);
+    let e0 = w0.dot(l0);
+    if !e0.is_finite() || e0 <= 0.0 {
+        return w0.flush_subnormal();
+    }
     let mut w = w0;
-    let tolerance = 1e-12 * inertia.mul_vec3(w0).length_squared();
+    let tolerance = 1e-12 * l0.length_squared();
     for _ in 0..6 {
         let u = (w0 + w) * 0.5;
         let l = inertia.mul_vec3(u);
         let residual = inertia.mul_vec3(w - w0) + u.cross(l) * h;
+        if !residual.is_finite() {
+            return w0.flush_subnormal();
+        }
         if residual.length_squared() < tolerance {
             break;
         }
@@ -464,6 +476,23 @@ pub(crate) fn gyro(i: SymMat3, w0: Vec3, h: f32) -> Vec3 {
             z_axis: column(Vec3::Z),
         };
         w -= jac.solve_or_zero(residual);
+        if !w.is_finite() {
+            return w0.flush_subnormal();
+        }
+    }
+    // Guard against Newton divergence on extreme aspect-ratio needles at high spin:
+    // symplectic midpoint conserves rotational kinetic energy T = 1/2 w^T I w.
+    let e1 = w.dot(inertia.mul_vec3(w));
+    if !e1.is_finite() || e1 <= 0.0 {
+        return w0.flush_subnormal();
+    }
+    if e1 > e0 * (1.0 + 1e-3) {
+        let scale = sqrt_f32(e0 / e1);
+        if scale.is_finite() {
+            w = w * scale;
+        } else {
+            return w0.flush_subnormal();
+        }
     }
     w.flush_subnormal()
 }

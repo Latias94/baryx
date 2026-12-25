@@ -6,11 +6,7 @@ fn at(p: Vec3) -> Transform3 {
     }
 }
 fn mass(m: f32) -> LinkBody {
-    LinkBody {
-        mass: m,
-        inertia: Vec3::splat(m * 0.2),
-        com: Vec3::ZERO,
-    }
+    LinkBody::from_diagonal(m, Vec3::ZERO, Vec3::splat(m * 0.2))
 }
 #[test]
 fn payload_chain_drive_limits_and_generation() {

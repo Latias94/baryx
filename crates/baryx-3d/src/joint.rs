@@ -24,6 +24,160 @@ pub struct JointDrive3d {
     /// Maximum force (linear) or torque (angular).
     pub max_effort: f32,
 }
+/// Canonicalized angular limit interval over `[-PI, PI]`.
+///
+/// Shared across rigid joints, [`SwingTwistJoint3d`], and articulation trees so that
+/// full-turn intervals such as `[-PI, PI]` have identical `Free` semantics everywhere.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AngularLimitRange3d {
+    /// Unrestricted full-turn rotation (span `>= 2*PI - 1e-5`).
+    Free,
+    /// Zero-width locked angle.
+    Locked(f32),
+    /// Bounded angular interval `[lower, upper]` (may straddle `±PI` when `lower > upper`).
+    Limited(f32, f32),
+}
+/// Normalize a validated angular limit interval `(lower, upper)` with `|lower|, |upper| <= PI`
+/// into unified `Free`, `Locked`, or `Limited` semantics.
+pub fn normalize_angular_limits(lower: f32, upper: f32) -> AngularLimitRange3d {
+    if lower == upper {
+        return AngularLimitRange3d::Locked(lower);
+    }
+    let width = if lower > upper {
+        (upper - lower) + TAU
+    } else {
+        upper - lower
+    };
+    if width <= 1e-6 {
+        AngularLimitRange3d::Locked(lower)
+    } else if width >= TAU - 1e-5 {
+        AngularLimitRange3d::Free
+    } else {
+        AngularLimitRange3d::Limited(lower, upper)
+    }
+}
+/// Spring-damper and torque budget parameters for one motor channel of [`AngularMotor3d`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AngularMotorSpring3d {
+    /// Natural frequency in Hz (`0.0` disables position spring stiffness, leaving pure velocity/braking control).
+    pub frequency: f32,
+    /// Damping ratio (`>= 0.0`).
+    pub damping_ratio: f32,
+    /// Maximum motor torque in N m (`>= 0.0`; `0.0` disables this channel).
+    pub max_torque: f32,
+}
+impl AngularMotorSpring3d {
+    /// Disabled motor channel with zero torque budget.
+    pub const OFF: Self = Self {
+        frequency: 0.0,
+        damping_ratio: 1.0,
+        max_torque: 0.0,
+    };
+    /// Build a motor channel with natural frequency (Hz), damping ratio, and maximum torque (N m).
+    pub const fn new(frequency: f32, damping_ratio: f32, max_torque: f32) -> Self {
+        Self {
+            frequency,
+            damping_ratio,
+            max_torque,
+        }
+    }
+}
+impl Default for AngularMotorSpring3d {
+    fn default() -> Self {
+        Self::OFF
+    }
+}
+/// Target orientation and feedforward angular velocity motor (`PositionAndVelocity`) for [`SwingTwistJoint3d`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AngularMotor3d {
+    /// Desired orientation of body B's joint frame relative to body A's joint frame.
+    pub target_orientation: Quat,
+    /// Feedforward relative angular velocity of body B wrt body A in body A's joint frame (rad/s).
+    pub target_angular_velocity: Vec3,
+    /// Spring-damper and torque cap for swing axes (joint Y/Z).
+    pub swing: AngularMotorSpring3d,
+    /// Spring-damper and torque cap for twist axis (joint X).
+    pub twist: AngularMotorSpring3d,
+}
+impl AngularMotor3d {
+    /// Build a combined orientation and feedforward angular velocity motor.
+    pub const fn position_and_velocity(
+        target_orientation: Quat,
+        target_angular_velocity: Vec3,
+        swing: AngularMotorSpring3d,
+        twist: AngularMotorSpring3d,
+    ) -> Self {
+        Self {
+            target_orientation,
+            target_angular_velocity,
+            swing,
+            twist,
+        }
+    }
+}
+impl Default for AngularMotor3d {
+    fn default() -> Self {
+        Self {
+            target_orientation: Quat::IDENTITY,
+            target_angular_velocity: Vec3::ZERO,
+            swing: AngularMotorSpring3d::OFF,
+            twist: AngularMotorSpring3d::OFF,
+        }
+    }
+}
+/// Elliptical swing-cone and twist constraint with optional orientation + velocity motor,
+/// solved inside every TGS substep alongside pivot linear rows and contacts.
+///
+/// The joint frame's local X axis is the twist axis, Z is the plane axis, and
+/// Y (`plane × twist`) is the normal axis. Rotation about Y sweeps the twist axis within the
+/// twist-plane up to `plane_half_cone_angle`; rotation about Z sweeps it toward the normal axis
+/// up to `normal_half_cone_angle`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SwingTwistJoint3d {
+    /// Maximum swing half-cone angle toward the normal axis (rotation about joint Z), in `[0, PI]`.
+    pub normal_half_cone_angle: f32,
+    /// Maximum swing half-cone angle in the plane axis (rotation about joint Y), in `[0, PI]`.
+    pub plane_half_cone_angle: f32,
+    /// Minimum twist angle about joint X, in `[-PI, PI]`.
+    pub twist_min: f32,
+    /// Maximum twist angle about joint X, in `[-PI, PI]`.
+    pub twist_max: f32,
+    /// Optional angular orientation and feedforward velocity motor.
+    pub motor: Option<AngularMotor3d>,
+}
+impl SwingTwistJoint3d {
+    /// Construct a swing-twist constraint with elliptical half-cone and twist limits.
+    pub const fn new(
+        normal_half_cone_angle: f32,
+        plane_half_cone_angle: f32,
+        twist_min: f32,
+        twist_max: f32,
+    ) -> Self {
+        Self {
+            normal_half_cone_angle,
+            plane_half_cone_angle,
+            twist_min,
+            twist_max,
+            motor: None,
+        }
+    }
+    /// Attach an angular orientation and feedforward velocity motor.
+    pub const fn with_motor(mut self, motor: AngularMotor3d) -> Self {
+        self.motor = Some(motor);
+        self
+    }
+}
+impl Default for SwingTwistJoint3d {
+    fn default() -> Self {
+        Self {
+            normal_half_cone_angle: PI,
+            plane_half_cone_angle: PI,
+            twist_min: -PI,
+            twist_max: PI,
+            motor: None,
+        }
+    }
+}
 /// Rule for an individual joint coordinate.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum JointAxis3d {
@@ -98,6 +252,8 @@ pub enum JointKind3d {
     RackAndPinion(RackAndPinionJoint3d),
     /// Two weighted cable spans.
     Pulley(PulleyJoint3d),
+    /// Point-to-point pivot with elliptical swing-cone, twist limits, and optional angular motor.
+    SwingTwist(SwingTwistJoint3d),
 }
 
 impl JointKind3d {
@@ -161,6 +317,116 @@ pub(crate) fn angular_error(a: Quat, b: Quat) -> Vec3 {
         v * 2.0
     }
 }
+/// Decompose a unit quaternion `q` into `q = q_swing * q_twist` about local X, with
+/// `q_swing.x == 0`, `q_twist.y == 0`, `q_twist.z == 0`, and both canonicalized (`w >= 0`).
+/// Handles the 180-degree swing singularity (`q.w^2 + q.x^2 <= 1e-12`) deterministically.
+pub(crate) fn decompose_swing_twist_x(q: Quat) -> (Quat, Quat) {
+    let q = if q.w < 0.0 { -q } else { q };
+    let len_sq = q.w * q.w + q.x * q.x;
+    if len_sq <= 1e-12 {
+        let syz = sqrt_f32(q.y * q.y + q.z * q.z);
+        let swing = if syz > 1e-12 {
+            let inv = 1.0 / syz;
+            Quat::from_xyzw(0.0, q.y * inv, q.z * inv, 0.0)
+        } else {
+            Quat::from_xyzw(0.0, 0.0, 1.0, 0.0)
+        };
+        return (swing, Quat::IDENTITY);
+    }
+    let inv_len = 1.0 / sqrt_f32(len_sq);
+    let mut twist = Quat::from_xyzw(q.x * inv_len, 0.0, 0.0, q.w * inv_len);
+    if twist.w < 0.0 {
+        twist = -twist;
+    }
+    let raw = q * twist.conjugate();
+    let sw_len = sqrt_f32(raw.y * raw.y + raw.z * raw.z + raw.w * raw.w);
+    let mut swing = if sw_len > 1e-12 {
+        let inv = 1.0 / sw_len;
+        Quat::from_xyzw(0.0, raw.y * inv, raw.z * inv, raw.w * inv)
+    } else {
+        Quat::IDENTITY
+    };
+    if swing.w < 0.0 {
+        swing = -swing;
+    }
+    (swing, twist)
+}
+/// Hemisphere- and spin-invariant perpendicular hinge alignment rows (`a2 · b1 = 0, a2 · c1 = 0`),
+/// with a deterministic angle-axis recovery branch when `a1 · a2 <= 0.2` (including 180°).
+pub(crate) fn hinge_perpendicular_rows(qa: Quat, qb: Quat) -> ([Vec3; 2], [f32; 2]) {
+    let a1 = qa.rotate(Vec3::X);
+    let b1 = qa.rotate(Vec3::Y);
+    let c1 = qa.rotate(Vec3::Z);
+    let a2 = qb.rotate(Vec3::X);
+    let dot = a1.dot(a2);
+    if dot > 0.2 {
+        ([a2.cross(b1), a2.cross(c1)], [a2.dot(b1), a2.dot(c1)])
+    } else {
+        let cross = a1.cross(a2);
+        let sin_a = cross.length();
+        let axis = if sin_a > 1e-6 {
+            cross * (1.0 / sin_a)
+        } else {
+            c1
+        };
+        let rot = axis * atan2(sin_a, dot);
+        let nb = -b1;
+        ([c1, nb], [rot.dot(c1), rot.dot(nb)])
+    }
+}
+/// Closest point on the axis-aligned ellipse `(x/a)^2 + (y/b)^2 = 1` to an exterior point `(px, py)`
+/// via Gino van den Bergen / Jolt's safeguarded Newton-Raphson iteration.
+pub(crate) fn ellipse_closest_point(a: f32, b: f32, px: f32, py: f32) -> (f32, f32) {
+    let a_sq = a * a;
+    let b_sq = b * b;
+    let mut t = max_f32(0.0, max_f32(a * abs_f32(px) - a_sq, b * abs_f32(py) - b_sq));
+    for _ in 0..32 {
+        let ta = t + a_sq;
+        let tb = t + b_sq;
+        let gx = (a * px) / ta;
+        let gy = (b * py) / tb;
+        let gx_sq = gx * gx;
+        let gy_sq = gy * gy;
+        let gt = gx_sq + gy_sq - 1.0;
+        if !gt.is_finite() || abs_f32(gt) < 1e-6 {
+            return (a_sq * px / ta, b_sq * py / tb);
+        }
+        let deriv = -2.0 * (gx_sq / ta + gy_sq / tb);
+        if deriv >= 0.0 || !deriv.is_finite() {
+            break;
+        }
+        t -= gt / deriv;
+    }
+    let ta = t + a_sq;
+    let tb = t + b_sq;
+    (a_sq * px / ta, b_sq * py / tb)
+}
+fn clamp_disk_2d(x: f32, y: f32, cap: f32) -> (f32, f32) {
+    if cap <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let scale = max_f32(abs_f32(x), abs_f32(y));
+    if scale == 0.0 {
+        return (0.0, 0.0);
+    }
+    let sx = x / scale;
+    let sy = y / scale;
+    let len = sqrt_f32(sx * sx + sy * sy);
+    let mag = scale * len;
+    if mag > cap {
+        let k = cap / len;
+        (flush_subnormal_f32(sx * k), flush_subnormal_f32(sy * k))
+    } else {
+        (flush_subnormal_f32(x), flush_subnormal_f32(y))
+    }
+}
+fn hinge_frame_for_axis(q: Quat, free_axis: usize) -> Quat {
+    match free_axis {
+        0 => q,
+        1 => q * Quat::from_axis_angle(Vec3::Z, core::f32::consts::FRAC_PI_2),
+        _ => q * Quat::from_axis_angle(Vec3::Y, -core::f32::consts::FRAC_PI_2),
+    }
+}
 fn apply(a: &mut Rigid, b: &mut Rigid, ra: Vec3, rb: Vec3, p: Vec3) {
     a.impulse(ra, -p);
     b.impulse(rb, p);
@@ -182,7 +448,7 @@ impl Joint {
         Self {
             frame,
             kind,
-            hertz: 30.0,
+            hertz: 0.0,
             zeta: 1.0,
             soft: Softness::RIGID,
             ra: Vec3::ZERO,
@@ -197,6 +463,9 @@ impl Joint {
             previous: [Quat::IDENTITY; 2],
             spans: [Vec3::ZERO; 2],
         }
+    }
+    pub(crate) fn is_soft(&self) -> bool {
+        self.hertz > 0.0
     }
     pub(crate) fn prepare(&mut self, base: Vec3, a: &Rigid, b: &Rigid, h: f32) {
         self.ra = a.rotation.rotate(self.frame.local_anchor_a);
@@ -228,8 +497,15 @@ impl Joint {
         ) {
             self.angular_mass = crate::mass::solve_spd3(a.inv_i + b.inv_i);
         }
-        self.soft = if matches!(self.kind, JointKind3d::Spherical) && self.hertz == 0. {
-            Softness::from_hertz_zeta_with_cap(60., 2., h, 0.25)
+        self.soft = if self.hertz == 0.0 {
+            if matches!(
+                self.kind,
+                JointKind3d::Gear(_) | JointKind3d::RackAndPinion(_) | JointKind3d::Pulley(_)
+            ) {
+                Softness::from_hertz_zeta_with_cap(30., max_f32(self.zeta, 1.0), h, 0.125)
+            } else {
+                Softness::from_hertz_zeta_with_cap(60., 2., h, 0.25)
+            }
         } else {
             Softness::from_hertz_zeta(self.hertz, self.zeta, h)
         };
@@ -244,13 +520,16 @@ impl Joint {
         ) {
             return self.solve_mechanism(a, b, ra, rb, h, phase);
         }
-        if matches!(self.kind, JointKind3d::Fixed | JointKind3d::Revolute(..)) {
+        if matches!(
+            self.kind,
+            JointKind3d::Fixed | JointKind3d::Revolute(..) | JointKind3d::SwingTwist(_)
+        ) {
             let p = if matches!(phase, Phase::Warm) {
                 self.linear
             } else {
                 let v = b.velocity_at(rb) - a.velocity_at(ra);
                 let mass = anchor_mass(a, b, ra, rb);
-                let dp = if matches!(phase, Phase::Relax) {
+                let dp = if matches!(phase, Phase::Relax) && !self.is_soft() {
                     mass.mul_vec3(-v)
                 } else {
                     let s = self.soft;
@@ -317,18 +596,35 @@ impl Joint {
             Pulley(p) => {
                 let da = self.spans[0] + a.state.delta_pos + ra;
                 let db = self.spans[1] + b.state.delta_pos + rb;
-                let direction = |d: Vec3, speed: Vec3| {
-                    if d.length_squared() > 1e-16 {
-                        d.normalize_or_zero()
+                let prev_u = Vec3::new(self.rows[1], self.rows[2], self.rows[3]);
+                let prev_v = Vec3::new(self.rows[4], self.rows[5], self.rows[6]);
+                let direction = |d: Vec3, speed: Vec3, prev: Vec3| {
+                    let d2 = d.length_squared();
+                    if d2 > 1e-16 && d2.is_finite() {
+                        d * (1.0 / sqrt_f32(d2))
+                    } else if prev.length_squared() > 0.25 {
+                        prev.normalize_or_zero()
                     } else {
-                        speed.normalize_or_zero()
+                        let s2 = speed.length_squared();
+                        if s2 > 1e-16 && s2.is_finite() {
+                            speed * (1.0 / sqrt_f32(s2))
+                        } else {
+                            -Vec3::Y
+                        }
                     }
                 };
-                let u = direction(da, a.velocity_at(ra));
-                let v = direction(db, b.velocity_at(rb)) * p.ratio;
+                let u_dir = direction(da, a.velocity_at(ra), prev_u);
+                let v_dir = direction(db, b.velocity_at(rb), prev_v);
+                self.rows[1] = u_dir.x;
+                self.rows[2] = u_dir.y;
+                self.rows[3] = u_dir.z;
+                self.rows[4] = v_dir.x;
+                self.rows[5] = v_dir.y;
+                self.rows[6] = v_dir.z;
+                let v = v_dir * p.ratio;
                 (
-                    u,
-                    ra.cross(u),
+                    u_dir,
+                    ra.cross(u_dir),
                     v,
                     rb.cross(v),
                     da.length() + p.ratio * db.length() - p.max_length,
@@ -342,7 +638,7 @@ impl Joint {
         let dx = a.inv_i.mul_vec3(x);
         let dy = b.inv_i.mul_vec3(y);
         let k = (u.dot(du) + x.dot(dx)) + (v.dot(dv) + y.dot(dy));
-        if k <= 0. {
+        if !k.is_finite() || k <= 1e-20 {
             self.rows[0] = 0.;
             return;
         }
@@ -355,23 +651,41 @@ impl Joint {
         } else {
             let speed = (u.dot(a.state.lin_vel) + x.dot(a.state.ang_vel))
                 + (v.dot(b.state.lin_vel) + y.dot(b.state.ang_vel));
-            // Project a rigid velocity row. Only push corrects accumulated
-            // drift. A slack span may consume its remaining travel in h.
-            let bias = if slack && error < 0. {
-                error / h
-            } else if matches!(phase, Phase::Push) {
-                self.soft.bias_rate * error
+            let next = if slack && error < 0. {
+                old - (speed + error / h) / k
+            } else if self.is_soft() {
+                let s = self.soft;
+                let dp = -s.mass_scale * (speed + s.bias_rate * error) / k - s.impulse_scale * old;
+                old + dp
             } else {
-                0.
+                // Structural rigid mechanism: project velocity rigidly and cap
+                // positional drift bias so zeta == 0 never induces undamped Baumgarte.
+                let bias = if matches!(phase, Phase::Push) {
+                    min_f32(self.soft.bias_rate, 0.2 / h) * error
+                } else {
+                    0.
+                };
+                old - (speed + bias) / k
             };
-            let next = old - (speed + bias) / k;
+            if !next.is_finite() {
+                self.rows[0] = 0.;
+                return;
+            }
             self.rows[0] = flush_subnormal_f32(if slack { min_f32(0., next) } else { next });
             self.rows[0] - old
         };
-        a.state.lin_vel += du * impulse;
-        a.state.ang_vel += dx * impulse;
-        b.state.lin_vel += dv * impulse;
-        b.state.ang_vel += dy * impulse;
+        let d_va = du * impulse;
+        let d_wa = dx * impulse;
+        let d_vb = dv * impulse;
+        let d_wb = dy * impulse;
+        if !(d_va.is_finite() && d_wa.is_finite() && d_vb.is_finite() && d_wb.is_finite()) {
+            self.rows[0] = 0.;
+            return;
+        }
+        a.state.lin_vel += d_va;
+        a.state.ang_vel += d_wa;
+        b.state.lin_vel += d_vb;
+        b.state.ang_vel += d_wb;
     }
 
     // Reconstruct the final resultant in the same row bases as the solver.
@@ -389,30 +703,78 @@ impl Joint {
                 Vec3::new(r[0] + r[6], r[1], r[2]).length(),
                 self.angular.length(),
             ),
-            Revolute(..) | Generic6Dof(_) => {
+            Revolute(..) => {
                 let qa = qa * self.frame.local_rot_a;
                 let qb = qb * self.frame.local_rot_b;
-                let err = angular_error(qa, qb);
+                let ([n0, n1], _) = hinge_perpendicular_rows(qa, qb);
                 let relative = qa.inv_mul(if qa.dot(qb) < 0. { -qb } else { qb });
-                let mut angular = Vec3::X * r[6];
-                for (i, e) in [Vec3::X, Vec3::Y, Vec3::Z].into_iter().enumerate() {
-                    let limited = match self.kind {
-                        Revolute(..) => i == 0,
-                        Generic6Dof(spec) => matches!(spec[i + 3], JointAxis3d::Limited(..)),
-                        _ => false,
-                    };
-                    let grad = if limited {
-                        twist_gradient(relative, e)
-                    } else {
-                        log_gradient(err, e)
-                    };
-                    angular += grad * r[i + 3];
+                let (q_swing, _) = decompose_swing_twist_x(relative);
+                let twist_axis = (qa * q_swing).rotate(Vec3::X);
+                let angular = n0 * r[4] + n1 * r[5] + twist_axis * (r[3] + r[6]);
+                (linear.length(), angular.length())
+            }
+            SwingTwist(st) => {
+                let qa = qa * self.frame.local_rot_a;
+                let qb = qb * self.frame.local_rot_b;
+                let relative = qa.inv_mul(if qa.dot(qb) < 0. { -qb } else { qb });
+                let (q_swing, _) = decompose_swing_twist_x(relative);
+                let twist_to_world = qa * q_swing;
+                let ax = twist_to_world.rotate(Vec3::X);
+                let ay = twist_to_world.rotate(Vec3::Y);
+                let az = twist_to_world.rotate(Vec3::Z);
+                let mut angular =
+                    ax * (self.angular.x + r[2]) + ay * self.angular.y + az * self.angular.z;
+                let y_locked = st.plane_half_cone_angle <= 1e-4;
+                let z_locked = st.normal_half_cone_angle <= 1e-4;
+                if y_locked && z_locked {
+                    let ([n0, n1], _) = hinge_perpendicular_rows(qa, qb);
+                    angular += n0 * r[0] + n1 * r[1];
+                } else if y_locked || z_locked {
+                    angular += ay * r[0] + az * r[1];
+                } else if r[0] != 0.0 {
+                    let axis = swing_cone_axis(qa, twist_to_world, q_swing, st);
+                    angular += axis * r[0];
                 }
-                let force = if matches!(self.kind, Generic6Dof(_)) {
-                    Vec3::new(r[0], r[1], r[2])
+                (linear.length(), angular.length())
+            }
+            Generic6Dof(spec) => {
+                let qa = qa * self.frame.local_rot_a;
+                let qb = qb * self.frame.local_rot_b;
+                let relative = qa.inv_mul(if qa.dot(qb) < 0. { -qb } else { qb });
+                let (q_swing, _) = decompose_swing_twist_x(relative);
+                let twist_to_world = qa * q_swing;
+                let basis = [Vec3::X, Vec3::Y, Vec3::Z];
+                let locked_count = (0..3)
+                    .filter(|&i| matches!(spec[i + 3], JointAxis3d::Locked))
+                    .count();
+                let mut angular = Vec3::ZERO;
+                if locked_count == 2 {
+                    let free_i = (0..3)
+                        .find(|&i| !matches!(spec[i + 3], JointAxis3d::Locked))
+                        .unwrap_or(0);
+                    let ([n0, n1], _) = hinge_perpendicular_rows(
+                        hinge_frame_for_axis(qa, free_i),
+                        hinge_frame_for_axis(qb, free_i),
+                    );
+                    let locked_indices = [(free_i + 1) % 3, (free_i + 2) % 3];
+                    angular += n0 * r[3 + locked_indices[0]] + n1 * r[3 + locked_indices[1]];
+                    let e = basis[free_i];
+                    let axis = match spec[3 + free_i] {
+                        JointAxis3d::Limited(..) => twist_to_world.rotate(e),
+                        _ => qa.rotate(e),
+                    };
+                    angular += axis * r[3 + free_i];
                 } else {
-                    linear
-                };
+                    for (i, e) in basis.into_iter().enumerate() {
+                        let axis = match spec[i + 3] {
+                            JointAxis3d::Limited(..) => twist_to_world.rotate(e),
+                            JointAxis3d::Locked if locked_count == 1 => twist_to_world.rotate(e),
+                            _ => qa.rotate(e),
+                        };
+                        angular += axis * r[i + 3];
+                    }
+                }
+                let force = Vec3::new(r[0], r[1], r[2]);
                 (force.length(), angular.length())
             }
             _ => (linear.length(), self.angular.length()),
@@ -430,7 +792,11 @@ impl Joint {
         use JointKind3d::*;
         let warm = matches!(phase, Phase::Warm);
         let relax = matches!(phase, Phase::Relax);
-        let s = if relax { Softness::RIGID } else { self.soft };
+        let s = if relax && !self.is_soft() {
+            Softness::RIGID
+        } else {
+            self.soft
+        };
         let gap = self.base + (b.state.delta_pos - a.state.delta_pos) + (rb - ra);
         let qa = a.orientation() * self.frame.local_rot_a;
         let qb = b.orientation() * self.frame.local_rot_b;
@@ -450,9 +816,6 @@ impl Joint {
             torque(a, b, p);
         }
         if let Motor(v, w, f, t) = self.kind {
-            if relax {
-                return;
-            }
             let mut p = self.linear;
             let mut l = self.angular;
             if !warm {
@@ -476,6 +839,10 @@ impl Joint {
             torque(a, b, l);
             return;
         }
+        if let SwingTwist(st) = self.kind {
+            self.solve_swing_twist(st, a, b, qa, qb, angular_k, h, phase, s);
+            return;
+        }
         // d(n.gap)/dt includes (omega_a x n).gap for axes attached to A.
         let ra = if matches!(self.kind, Prismatic(..) | Generic6Dof(_)) {
             ra + gap
@@ -483,29 +850,22 @@ impl Joint {
             ra
         };
         let basis = [Vec3::X, Vec3::Y, Vec3::Z];
+        let relative = qa.inv_mul(if qa.dot(qb) < 0. { -qb } else { qb });
+        let (q_swing, q_twist) = decompose_swing_twist_x(relative);
+        let twist_to_world = qa * q_swing;
+        let swing_twist_angles = [
+            2.0 * atan2(q_twist.x, q_twist.w),
+            2.0 * atan2(q_swing.y, q_swing.w),
+            2.0 * atan2(q_swing.z, q_swing.w),
+        ];
         let generic = if let Generic6Dof(mut spec) = self.kind {
-            // Locked coordinates form two PSD blocks. Zero columns remove free,
-            // driven and limited coordinates without changing the rank policy.
-            for offset in [0, 3] {
-                let columns = from_locked_axes(&mut spec[offset..offset + 3], qa, err, offset == 3);
-                if columns == [Vec3::ZERO; 3] {
-                    continue;
-                }
-                let [x, y, z] = columns;
-                let mut p = Vec3::new(
-                    self.rows[offset],
-                    self.rows[offset + 1],
-                    self.rows[offset + 2],
-                );
+            // Locked linear coordinates form a PSD block.
+            let lin_cols = from_locked_linear(&mut spec[0..3], qa);
+            if lin_cols != [Vec3::ZERO; 3] {
+                let [x, y, z] = lin_cols;
+                let mut p = Vec3::new(self.rows[0], self.rows[1], self.rows[2]);
                 if !warm {
-                    let response_at = |n| {
-                        if offset == 0 {
-                            response(a, b, ra, rb, n)
-                        } else {
-                            angular_k.mul_vec3(n)
-                        }
-                    };
-                    let [rx, ry, rz] = columns.map(response_at);
+                    let [rx, ry, rz] = lin_cols.map(|n| response(a, b, ra, rb, n));
                     let mass = crate::mass::solve_spd3(SymMat3 {
                         xx: x.dot(rx),
                         xy: y.dot(rx),
@@ -514,28 +874,87 @@ impl Joint {
                         yz: z.dot(ry),
                         zz: z.dot(rz),
                     });
-                    let (speed, residual) = if offset == 0 {
-                        (b.velocity_at(rb) - a.velocity_at(ra), gap)
-                    } else {
-                        (b.state.ang_vel - a.state.ang_vel, qa.rotate(err))
-                    };
-                    let v = speed + residual * s.bias_rate;
+                    let v = (b.velocity_at(rb) - a.velocity_at(ra)) + gap * s.bias_rate;
                     let rhs = Vec3::new(x.dot(v), y.dot(v), z.dot(v));
                     let dp = mass.mul_vec3(rhs) * (-s.mass_scale) - p * s.impulse_scale;
                     let next = (p + dp).flush_subnormal();
                     for (i, val) in [next.x, next.y, next.z].into_iter().enumerate() {
-                        if columns[i] != Vec3::ZERO {
-                            self.rows[offset + i] = val;
+                        if lin_cols[i] != Vec3::ZERO {
+                            self.rows[i] = val;
                         }
                     }
                     p = dp;
                 }
-                let impulse = x * p.x + y * p.y + z * p.z;
-                if offset == 0 {
-                    apply(a, b, ra, rb, impulse)
-                } else {
-                    torque(a, b, impulse)
+                apply(a, b, ra, rb, x * p.x + y * p.y + z * p.z);
+            }
+            // Locked angular coordinates: hemisphere-invariant for 2 locked (hinge),
+            // unit-axis 3x3 for all 3 locked (weld), or unit swing-twist axis for 1 locked.
+            let locked_ang = (0..3)
+                .filter(|&i| matches!(spec[i + 3], JointAxis3d::Locked))
+                .count();
+            if locked_ang == 3 {
+                let columns = [qa.rotate(Vec3::X), qa.rotate(Vec3::Y), qa.rotate(Vec3::Z)];
+                let [x, y, z] = columns;
+                let mut p = Vec3::new(self.rows[3], self.rows[4], self.rows[5]);
+                if !warm {
+                    let [rx, ry, rz] = columns.map(|n| angular_k.mul_vec3(n));
+                    let mass = crate::mass::solve_spd3(SymMat3 {
+                        xx: x.dot(rx),
+                        xy: y.dot(rx),
+                        xz: z.dot(rx),
+                        yy: y.dot(ry),
+                        yz: z.dot(ry),
+                        zz: z.dot(rz),
+                    });
+                    let v = (b.state.ang_vel - a.state.ang_vel) + qa.rotate(err) * s.bias_rate;
+                    let rhs = Vec3::new(x.dot(v), y.dot(v), z.dot(v));
+                    let dp = mass.mul_vec3(rhs) * (-s.mass_scale) - p * s.impulse_scale;
+                    let next = (p + dp).flush_subnormal();
+                    self.rows[3] = next.x;
+                    self.rows[4] = next.y;
+                    self.rows[5] = next.z;
+                    p = dp;
                 }
+                torque(a, b, x * p.x + y * p.y + z * p.z);
+                spec[3..6].fill(JointAxis3d::Free);
+            } else if locked_ang == 2 {
+                let free_i = (0..3)
+                    .find(|&i| !matches!(spec[i + 3], JointAxis3d::Locked))
+                    .unwrap_or(0);
+                let l0 = (free_i + 1) % 3;
+                let l1 = (free_i + 2) % 3;
+                let (axes_2, errs_2) = hinge_perpendicular_rows(
+                    hinge_frame_for_axis(qa, free_i),
+                    hinge_frame_for_axis(qb, free_i),
+                );
+                let mut pair = [self.rows[3 + l0], self.rows[3 + l1]];
+                solve_angular_pair_2x2(a, b, angular_k, axes_2, errs_2, &mut pair, warm, s);
+                self.rows[3 + l0] = pair[0];
+                self.rows[3 + l1] = pair[1];
+                spec[3 + l0] = JointAxis3d::Free;
+                spec[3 + l1] = JointAxis3d::Free;
+            } else if locked_ang == 1 {
+                let idx = (0..3)
+                    .find(|&i| matches!(spec[i + 3], JointAxis3d::Locked))
+                    .unwrap_or(0);
+                let n = twist_to_world.rotate(basis[idx]);
+                let x = swing_twist_angles[idx];
+                let cache = &mut self.rows[3 + idx];
+                let mut p = *cache;
+                if !warm {
+                    let den = n.dot(angular_k.mul_vec3(n));
+                    if den > 0.0 {
+                        let speed = n.dot(b.state.ang_vel - a.state.ang_vel);
+                        let dp =
+                            -s.mass_scale * (speed + s.bias_rate * x) / den - s.impulse_scale * p;
+                        *cache = flush_subnormal_f32(p + dp);
+                        p = *cache - p;
+                    } else {
+                        p = 0.0;
+                    }
+                }
+                torque(a, b, n * p);
+                spec[3 + idx] = JointAxis3d::Free;
             }
             spec
         } else {
@@ -546,6 +965,46 @@ impl Joint {
         } else {
             None
         };
+        let mut axes = [JointAxis3d::Free; 6];
+        let mut drive = None;
+        let mut distance_args = None;
+        match self.kind {
+            Distance(min, max) => {
+                let len = gap.length();
+                let n = if let Some(dv) = coincident {
+                    if max <= 0. || dv.length() * h <= max {
+                        self.rows[0] = 0.;
+                        return;
+                    }
+                    dv.normalize_or_zero()
+                } else if len > 1e-8 {
+                    gap * (1.0 / len)
+                } else {
+                    qa.rotate(Vec3::X)
+                };
+                distance_args = Some((n, len, min, max));
+            }
+            Revolute(bounds, motor) => {
+                let (axes_2, errs_2) = hinge_perpendicular_rows(qa, qb);
+                let mut pair = [self.rows[4], self.rows[5]];
+                solve_angular_pair_2x2(a, b, angular_k, axes_2, errs_2, &mut pair, warm, s);
+                self.rows[4] = pair[0];
+                self.rows[5] = pair[1];
+                if let Some((l, u)) = bounds {
+                    axes[3] = JointAxis3d::Limited(l, u);
+                }
+                drive = motor.map(|d| (true, d));
+            }
+            Prismatic(bounds, motor) => {
+                axes[1..3].fill(JointAxis3d::Locked);
+                if let Some((l, u)) = bounds {
+                    axes[0] = JointAxis3d::Limited(l, u);
+                }
+                drive = motor.map(|d| (false, d));
+            }
+            Generic6Dof(_) => axes = generic,
+            _ => return,
+        }
         let mut row = |index: usize, n: Vec3, angular: bool, x: f32, axis: JointAxis3d| {
             let cache = &mut self.rows[index];
             let relative = if angular {
@@ -558,12 +1017,7 @@ impl Joint {
             let (error, lo, hi, target) = match axis {
                 JointAxis3d::Free => return,
                 JointAxis3d::Locked => (x, -f32::MAX, f32::MAX, 0.0),
-                JointAxis3d::Motorized(d) => {
-                    if relax {
-                        return;
-                    }
-                    (0.0, -d.max_effort * h, d.max_effort * h, d.speed)
-                }
+                JointAxis3d::Motorized(d) => (0.0, -d.max_effort * h, d.max_effort * h, d.speed),
                 JointAxis3d::Limited(min, max) => {
                     if min == max {
                         (
@@ -583,6 +1037,10 @@ impl Joint {
                             if speed * h < -lower {
                                 (0., 0., f32::MAX, -lower / h)
                             } else if speed * h > -upper {
+                                (0., -f32::MAX, 0., -upper / h)
+                            } else if *cache > 0.0 {
+                                (0., 0., f32::MAX, -lower / h)
+                            } else if *cache < 0.0 {
                                 (0., -f32::MAX, 0., -upper / h)
                             } else {
                                 return;
@@ -626,61 +1084,36 @@ impl Joint {
                 apply(a, b, ra, rb, n * p)
             }
         };
-        let mut axes = [JointAxis3d::Free; 6];
-        let mut drive = None;
-        match self.kind {
-            Distance(min, max) => {
-                let len = gap.length();
-                let n = if let Some(dv) = coincident {
-                    if max <= 0. || dv.length() * h <= max {
-                        self.rows[0] = 0.;
-                        return;
-                    }
-                    dv.normalize_or_zero()
-                } else if len > 1e-8 {
-                    gap * (1.0 / len)
-                } else {
-                    qa.rotate(Vec3::X)
-                };
-                row(
-                    0,
-                    n,
-                    false,
-                    len,
-                    JointAxis3d::Limited(if min == 0. { -f32::MAX } else { min }, max),
-                );
-                return;
-            }
-            Revolute(bounds, motor) => {
-                axes[4..].fill(JointAxis3d::Locked);
-                if let Some((l, u)) = bounds {
-                    axes[3] = JointAxis3d::Limited(l, u);
-                }
-                drive = motor.map(|d| (true, d));
-            }
-            Prismatic(bounds, motor) => {
-                axes[1..3].fill(JointAxis3d::Locked);
-                if let Some((l, u)) = bounds {
-                    axes[0] = JointAxis3d::Limited(l, u);
-                }
-                drive = motor.map(|d| (false, d));
-            }
-            Generic6Dof(_) => axes = generic,
-            _ => return,
+        if let Some((n, len, min, max)) = distance_args {
+            row(
+                0,
+                n,
+                false,
+                len,
+                JointAxis3d::Limited(if min == 0. { -f32::MAX } else { min }, max),
+            );
+            return;
         }
         for axis in &mut axes[3..] {
-            if matches!(*axis, JointAxis3d::Limited(lo, hi) if hi - lo >= TAU - 1e-5) {
-                *axis = JointAxis3d::Free;
+            if let JointAxis3d::Limited(lo, hi) = *axis {
+                *axis = match normalize_angular_limits(lo, hi) {
+                    AngularLimitRange3d::Free => JointAxis3d::Free,
+                    AngularLimitRange3d::Locked(v) => JointAxis3d::Limited(v, v),
+                    AngularLimitRange3d::Limited(l, u) => JointAxis3d::Limited(l, u),
+                };
             }
         }
-        let relative = qa.inv_mul(if qa.dot(qb) < 0. { -qb } else { qb });
         // Project the servo first. The limit row gets the last word even when
         // a different row couples into this coordinate through the lever arm.
         if let Some((angular, mut d)) = drive {
-            let n = qa.rotate(Vec3::X);
+            let n = if angular {
+                twist_to_world.rotate(Vec3::X)
+            } else {
+                qa.rotate(Vec3::X)
+            };
             if let JointAxis3d::Limited(l, u) = axes[if angular { 3 } else { 0 }] {
                 let x = if angular {
-                    relative.twist_angle(Vec3::X)
+                    swing_twist_angles[0]
                 } else {
                     gap.dot(n)
                 };
@@ -707,22 +1140,426 @@ impl Joint {
                 let n = qa.rotate(e);
                 (n, gap.dot(n))
             } else if matches!(axis, JointAxis3d::Limited(..)) {
-                (
-                    qa.rotate(twist_gradient(relative, e)),
-                    relative.twist_angle(e),
-                )
+                (twist_to_world.rotate(e), swing_twist_angles[i - 3])
             } else {
-                (qa.rotate(log_gradient(err, e)), err.dot(e))
+                // Unit-length axis for Motorized angular rows (never non-unit log_gradient).
+                (qa.rotate(e), err.dot(e))
             };
             row(i, n, i >= 3, x, axis);
         }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn solve_swing_twist(
+        &mut self,
+        st: SwingTwistJoint3d,
+        a: &mut Rigid,
+        b: &mut Rigid,
+        qa: Quat,
+        qb: Quat,
+        angular_k: SymMat3,
+        h: f32,
+        phase: Phase,
+        s: Softness,
+    ) {
+        let warm = matches!(phase, Phase::Warm);
+        let relative = qa.inv_mul(if qa.dot(qb) < 0. { -qb } else { qb });
+        let (q_swing, q_twist) = decompose_swing_twist_x(relative);
+        let twist_to_world = qa * q_swing;
+        let axis_x = twist_to_world.rotate(Vec3::X);
+        let axis_y = twist_to_world.rotate(Vec3::Y);
+        let axis_z = twist_to_world.rotate(Vec3::Z);
+
+        // 1. Solve optional angular PositionAndVelocity motor first so hard limits get last word.
+        if let Some(m) = st.motor {
+            let q_desired = qa * m.target_orientation;
+            let e_world = q_desired.rotate(angular_error(q_desired, qb));
+            let w_target = qa.rotate(m.target_angular_velocity);
+
+            // Twist motor channel (about axis_x, stored in self.angular.x).
+            if m.twist.max_torque > 0.0 {
+                let cap = m.twist.max_torque * h;
+                if warm {
+                    self.angular.x = clamp_f32(self.angular.x, -cap, cap);
+                    torque(a, b, axis_x * self.angular.x);
+                } else {
+                    let den = axis_x.dot(angular_k.mul_vec3(axis_x));
+                    if den > 1e-20 && den.is_finite() {
+                        let sm = if m.twist.frequency > 0.0 {
+                            Softness::from_hertz_zeta(m.twist.frequency, m.twist.damping_ratio, h)
+                        } else {
+                            Softness::RIGID
+                        };
+                        let old = self.angular.x;
+                        let w_err = (b.state.ang_vel - a.state.ang_vel) - w_target;
+                        let v = axis_x.dot(w_err);
+                        let err_x = axis_x.dot(e_world);
+                        let dp = -sm.mass_scale * (v + sm.bias_rate * err_x) / den
+                            - sm.impulse_scale * old;
+                        let next = flush_subnormal_f32(clamp_f32(old + dp, -cap, cap));
+                        self.angular.x = next;
+                        torque(a, b, axis_x * (next - old));
+                    }
+                }
+            } else {
+                self.angular.x = 0.0;
+            }
+
+            // Coupled 2x2 swing motor channel (about axis_y & axis_z, stored in self.angular.y/z).
+            if m.swing.max_torque > 0.0 {
+                let cap = m.swing.max_torque * h;
+                if warm {
+                    let (py, pz) = clamp_disk_2d(self.angular.y, self.angular.z, cap);
+                    self.angular.y = py;
+                    self.angular.z = pz;
+                    torque(a, b, axis_y * py + axis_z * pz);
+                } else {
+                    let ky = angular_k.mul_vec3(axis_y);
+                    let kz = angular_k.mul_vec3(axis_z);
+                    let mass = crate::mass::solve_spd2(SymMat2 {
+                        xx: axis_y.dot(ky),
+                        xy: axis_z.dot(ky),
+                        yy: axis_z.dot(kz),
+                    });
+                    let sm = if m.swing.frequency > 0.0 {
+                        Softness::from_hertz_zeta(m.swing.frequency, m.swing.damping_ratio, h)
+                    } else {
+                        Softness::RIGID
+                    };
+                    let old_y = self.angular.y;
+                    let old_z = self.angular.z;
+                    let w_err = (b.state.ang_vel - a.state.ang_vel) - w_target;
+                    let rhs_y = axis_y.dot(w_err + e_world * sm.bias_rate);
+                    let rhs_z = axis_z.dot(w_err + e_world * sm.bias_rate);
+                    let dy = -(mass.xx * rhs_y + mass.xy * rhs_z) * sm.mass_scale
+                        - old_y * sm.impulse_scale;
+                    let dz = -(mass.xy * rhs_y + mass.yy * rhs_z) * sm.mass_scale
+                        - old_z * sm.impulse_scale;
+                    let (ny, nz) = clamp_disk_2d(old_y + dy, old_z + dz, cap);
+                    self.angular.y = ny;
+                    self.angular.z = nz;
+                    torque(a, b, axis_y * (ny - old_y) + axis_z * (nz - old_z));
+                }
+            } else {
+                self.angular.y = 0.0;
+                self.angular.z = 0.0;
+            }
+        } else {
+            self.angular = Vec3::ZERO;
+        }
+
+        // 2. Elliptical swing cone limit (stored in self.rows[0..2]).
+        let ay_max = st.plane_half_cone_angle;
+        let az_max = st.normal_half_cone_angle;
+        let y_locked = ay_max <= 1e-4;
+        let z_locked = az_max <= 1e-4;
+        let y_free = ay_max >= PI - 1e-5;
+        let z_free = az_max >= PI - 1e-5;
+        if y_locked && z_locked {
+            let (axes_2, errs_2) = hinge_perpendicular_rows(qa, qb);
+            let mut pair = [self.rows[0], self.rows[1]];
+            solve_angular_pair_2x2(a, b, angular_k, axes_2, errs_2, &mut pair, warm, s);
+            self.rows[0] = pair[0];
+            self.rows[1] = pair[1];
+        } else if y_locked {
+            let err_y = 2.0 * atan2(q_swing.y, q_swing.w);
+            solve_angular_bilateral(a, b, angular_k, axis_y, err_y, &mut self.rows[0], warm, s);
+            if z_free {
+                self.rows[1] = 0.0;
+            } else {
+                let ang_z = 2.0 * atan2(q_swing.z, q_swing.w);
+                solve_angular_limit(
+                    a,
+                    b,
+                    angular_k,
+                    axis_z,
+                    ang_z,
+                    -az_max,
+                    az_max,
+                    &mut self.rows[1],
+                    h,
+                    warm,
+                    s,
+                );
+            }
+        } else if z_locked {
+            let err_z = 2.0 * atan2(q_swing.z, q_swing.w);
+            solve_angular_bilateral(a, b, angular_k, axis_z, err_z, &mut self.rows[1], warm, s);
+            if y_free {
+                self.rows[0] = 0.0;
+            } else {
+                let ang_y = 2.0 * atan2(q_swing.y, q_swing.w);
+                solve_angular_limit(
+                    a,
+                    b,
+                    angular_k,
+                    axis_y,
+                    ang_y,
+                    -ay_max,
+                    ay_max,
+                    &mut self.rows[0],
+                    h,
+                    warm,
+                    s,
+                );
+            }
+        } else if y_free && z_free {
+            self.rows[0] = 0.0;
+            self.rows[1] = 0.0;
+        } else {
+            self.rows[1] = 0.0;
+            let a_el = sin(ay_max * 0.5);
+            let b_el = sin(az_max * 0.5);
+            let px = q_swing.y;
+            let py = q_swing.z;
+            let nx = px / a_el;
+            let ny = py / b_el;
+            let f = nx * nx + ny * ny;
+            if f > 1.0 {
+                let (cx, cy) = ellipse_closest_point(a_el, b_el, px, py);
+                let cw = sqrt_f32(max_f32(0.0, 1.0 - cx * cx - cy * cy));
+                let q_clamped = Quat::from_xyzw(0.0, cx, cy, cw).normalize();
+                let cur_x = twist_to_world.rotate(Vec3::X);
+                let des_x = (qa * q_clamped).rotate(Vec3::X);
+                let cross = des_x.cross(cur_x);
+                let sin_err = cross.length();
+                let cos_err = des_x.dot(cur_x);
+                let axis = if sin_err > 1e-6 {
+                    cross * (1.0 / sin_err)
+                } else {
+                    twist_to_world
+                        .rotate(Vec3::new(0.0, px / (a_el * a_el), py / (b_el * b_el)))
+                        .normalize_or_zero()
+                };
+                let err = atan2(sin_err, cos_err);
+                if axis != Vec3::ZERO {
+                    if warm {
+                        self.rows[0] = min_f32(self.rows[0], 0.0);
+                        torque(a, b, axis * self.rows[0]);
+                    } else {
+                        let den = axis.dot(angular_k.mul_vec3(axis));
+                        if den > 1e-20 && den.is_finite() {
+                            let old = self.rows[0];
+                            let v = axis.dot(b.state.ang_vel - a.state.ang_vel);
+                            let dp = -s.mass_scale * (v + s.bias_rate * err) / den
+                                - s.impulse_scale * old;
+                            let next = flush_subnormal_f32(min_f32(old + dp, 0.0));
+                            self.rows[0] = next;
+                            torque(a, b, axis * (next - old));
+                        }
+                    }
+                }
+            } else if warm {
+                self.rows[0] = 0.0;
+            } else if f > 1e-12 {
+                let axis = twist_to_world
+                    .rotate(Vec3::new(0.0, px / (a_el * a_el), py / (b_el * b_el)))
+                    .normalize_or_zero();
+                if axis != Vec3::ZERO {
+                    let r = sqrt_f32(px * px + py * py);
+                    let sf = sqrt_f32(f);
+                    let r_bound = min_f32(r / sf, 1.0);
+                    let margin = max_f32(0.0, 2.0 * (asin(r_bound) - asin(min_f32(r, 1.0))));
+                    let v = axis.dot(b.state.ang_vel - a.state.ang_vel);
+                    let old = self.rows[0];
+                    if v * h > margin || old != 0.0 {
+                        let den = axis.dot(angular_k.mul_vec3(axis));
+                        if den > 1e-20 && den.is_finite() {
+                            let dp = -(v - margin / h) / den;
+                            let next = flush_subnormal_f32(min_f32(old + dp, 0.0));
+                            self.rows[0] = next;
+                            torque(a, b, axis * (next - old));
+                        }
+                    }
+                } else {
+                    self.rows[0] = 0.0;
+                }
+            } else {
+                self.rows[0] = 0.0;
+            }
+        }
+
+        // 3. Twist limit about axis_x (stored in self.rows[2]).
+        let twist_angle = 2.0 * atan2(q_twist.x, q_twist.w);
+        match normalize_angular_limits(st.twist_min, st.twist_max) {
+            AngularLimitRange3d::Free => {
+                self.rows[2] = 0.0;
+            }
+            AngularLimitRange3d::Locked(target) => {
+                solve_angular_bilateral(
+                    a,
+                    b,
+                    angular_k,
+                    axis_x,
+                    wrap(twist_angle - target),
+                    &mut self.rows[2],
+                    warm,
+                    s,
+                );
+            }
+            AngularLimitRange3d::Limited(lo, hi) => {
+                solve_angular_limit(
+                    a,
+                    b,
+                    angular_k,
+                    axis_x,
+                    twist_angle,
+                    lo,
+                    hi,
+                    &mut self.rows[2],
+                    h,
+                    warm,
+                    s,
+                );
+            }
+        }
+    }
 }
-fn from_locked_axes(axes: &mut [JointAxis3d], q: Quat, err: Vec3, angular: bool) -> [Vec3; 3] {
+fn swing_cone_axis(qa: Quat, twist_to_world: Quat, q_swing: Quat, st: SwingTwistJoint3d) -> Vec3 {
+    let a_el = sin(st.plane_half_cone_angle * 0.5);
+    let b_el = sin(st.normal_half_cone_angle * 0.5);
+    if a_el <= 1e-6 || b_el <= 1e-6 {
+        return Vec3::ZERO;
+    }
+    let px = q_swing.y;
+    let py = q_swing.z;
+    let nx = px / a_el;
+    let ny = py / b_el;
+    if nx * nx + ny * ny > 1.0 {
+        let (cx, cy) = ellipse_closest_point(a_el, b_el, px, py);
+        let cw = sqrt_f32(max_f32(0.0, 1.0 - cx * cx - cy * cy));
+        let q_clamped = Quat::from_xyzw(0.0, cx, cy, cw).normalize();
+        let cross = (qa * q_clamped)
+            .rotate(Vec3::X)
+            .cross(twist_to_world.rotate(Vec3::X));
+        let len = cross.length();
+        if len > 1e-6 {
+            return cross * (1.0 / len);
+        }
+    }
+    twist_to_world
+        .rotate(Vec3::new(0.0, px / (a_el * a_el), py / (b_el * b_el)))
+        .normalize_or_zero()
+}
+#[allow(clippy::too_many_arguments)]
+fn solve_angular_pair_2x2(
+    a: &mut Rigid,
+    b: &mut Rigid,
+    angular_k: SymMat3,
+    axes: [Vec3; 2],
+    errors: [f32; 2],
+    cache: &mut [f32; 2],
+    warm: bool,
+    s: Softness,
+) {
+    let [n0, n1] = axes;
+    let [dp0, dp1] = if warm {
+        *cache
+    } else {
+        let k0 = angular_k.mul_vec3(n0);
+        let k1 = angular_k.mul_vec3(n1);
+        let mass = crate::mass::solve_spd2(SymMat2 {
+            xx: n0.dot(k0),
+            xy: n1.dot(k0),
+            yy: n1.dot(k1),
+        });
+        let w = b.state.ang_vel - a.state.ang_vel;
+        let rhs0 = n0.dot(w) + errors[0] * s.bias_rate;
+        let rhs1 = n1.dot(w) + errors[1] * s.bias_rate;
+        let dp0 = -(mass.xx * rhs0 + mass.xy * rhs1) * s.mass_scale - cache[0] * s.impulse_scale;
+        let dp1 = -(mass.xy * rhs0 + mass.yy * rhs1) * s.mass_scale - cache[1] * s.impulse_scale;
+        cache[0] = flush_subnormal_f32(cache[0] + dp0);
+        cache[1] = flush_subnormal_f32(cache[1] + dp1);
+        [dp0, dp1]
+    };
+    torque(a, b, n0 * dp0 + n1 * dp1);
+}
+#[allow(clippy::too_many_arguments)]
+fn solve_angular_bilateral(
+    a: &mut Rigid,
+    b: &mut Rigid,
+    angular_k: SymMat3,
+    axis: Vec3,
+    error: f32,
+    cache: &mut f32,
+    warm: bool,
+    s: Softness,
+) {
+    let p = if warm {
+        *cache
+    } else {
+        let den = axis.dot(angular_k.mul_vec3(axis));
+        if den <= 1e-20 || !den.is_finite() {
+            return;
+        }
+        let old = *cache;
+        let v = axis.dot(b.state.ang_vel - a.state.ang_vel);
+        let dp = -s.mass_scale * (v + s.bias_rate * error) / den - s.impulse_scale * old;
+        *cache = flush_subnormal_f32(old + dp);
+        *cache - old
+    };
+    torque(a, b, axis * p);
+}
+#[allow(clippy::too_many_arguments)]
+fn solve_angular_limit(
+    a: &mut Rigid,
+    b: &mut Rigid,
+    angular_k: SymMat3,
+    axis: Vec3,
+    angle: f32,
+    lo_angle: f32,
+    hi_angle: f32,
+    cache: &mut f32,
+    h: f32,
+    warm: bool,
+    s: Softness,
+) {
+    let (lower, upper) = limit_gaps(angle, lo_angle, hi_angle, true);
+    let speed = axis.dot(b.state.ang_vel - a.state.ang_vel);
+    let mut speculative = false;
+    let (error, lo, hi, target) = if lower >= 0.0 && upper <= 0.0 {
+        if warm {
+            *cache = 0.0;
+            return;
+        }
+        speculative = true;
+        if speed * h < -lower {
+            (0.0, 0.0, f32::MAX, -lower / h)
+        } else if speed * h > -upper {
+            (0.0, -f32::MAX, 0.0, -upper / h)
+        } else if *cache > 0.0 {
+            (0.0, 0.0, f32::MAX, -lower / h)
+        } else if *cache < 0.0 {
+            (0.0, -f32::MAX, 0.0, -upper / h)
+        } else {
+            return;
+        }
+    } else if lower < 0.0 {
+        (lower, 0.0, f32::MAX, 0.0)
+    } else {
+        (upper, -f32::MAX, 0.0, 0.0)
+    };
+    if warm {
+        *cache = clamp_f32(*cache, lo, hi);
+    }
+    let mut p = *cache;
+    if !warm {
+        let den = axis.dot(angular_k.mul_vec3(axis));
+        if den <= 1e-20 || !den.is_finite() {
+            return;
+        }
+        let c = if speculative { Softness::RIGID } else { s };
+        let dp = -c.mass_scale * (speed - target + c.bias_rate * error) / den - c.impulse_scale * p;
+        *cache = flush_subnormal_f32(clamp_f32(p + dp, lo, hi));
+        p = *cache - p;
+    }
+    torque(a, b, axis * p);
+}
+fn from_locked_linear(axes: &mut [JointAxis3d], q: Quat) -> [Vec3; 3] {
     let mut columns = [Vec3::ZERO; 3];
     for (i, e) in [Vec3::X, Vec3::Y, Vec3::Z].into_iter().enumerate() {
         if matches!(axes[i], JointAxis3d::Locked) {
-            columns[i] = q.rotate(if angular { log_gradient(err, e) } else { e });
+            columns[i] = q.rotate(e);
             axes[i] = JointAxis3d::Free;
         }
     }
@@ -744,7 +1581,8 @@ fn limit_gaps(x: f32, l: f32, u: f32, angular: bool) -> (f32, f32) {
     (d, d - width)
 }
 // Transpose of the inverse left Jacobian of log(R_a^T R_b).
-pub(crate) fn log_gradient(r: Vec3, e: Vec3) -> Vec3 {
+#[cfg(test)]
+fn log_gradient(r: Vec3, e: Vec3) -> Vec3 {
     let t2 = r.length_squared();
     let k = if t2 < 0.001 {
         1. / 12. + t2 / 720.
@@ -755,6 +1593,7 @@ pub(crate) fn log_gradient(r: Vec3, e: Vec3) -> Vec3 {
     };
     e + r.cross(e) * 0.5 + r.cross(r.cross(e)) * k
 }
+#[cfg(test)]
 fn twist_gradient(q: Quat, e: Vec3) -> Vec3 {
     let v = Vec3::new(q.x, q.y, q.z);
     let t = v.dot(e);
@@ -773,6 +1612,19 @@ fn bounded(v: Vec3, cap: f32) -> Vec3 {
     let unit = v * (1. / scale);
     let bound = cap / unit.length();
     if scale > bound { unit * bound } else { v }
+}
+fn basis_quat_from_twist_plane(twist: Vec3, plane: Vec3) -> Quat {
+    let x = twist.normalize_or_zero();
+    let y = plane.cross(x).normalize_or_zero();
+    if x == Vec3::ZERO || y == Vec3::ZERO {
+        return Quat::from_xyzw(0.0, 0.0, 0.0, 0.0);
+    }
+    let z = x.cross(y);
+    Quat::from_mat3(Mat3 {
+        x_axis: x,
+        y_axis: y,
+        z_axis: z,
+    })
 }
 
 impl Default for Joint {
@@ -824,11 +1676,9 @@ pub struct JointDesc3d {
     pub break_force: Option<f32>,
     /// Break when the peak angular reaction strictly exceeds this positive torque (N m).
     pub break_torque: Option<f32>,
-    /// Positive frequencies use the soft joint cap of one eighth cycle per substep.
-    /// Mechanical joints project a rigid velocity row and use this frequency
-    /// and damping only for positional drift correction.
-    /// Zero selects the rigid spherical preset (60 Hz, damping ratio 2, quarter-cycle
-    /// cap) for ball joints and unbiased velocity projection for other kinds.
+    /// Positive frequencies configure a compliant user spring (retained in both Push and Relax).
+    /// Zero selects the structural rigid constraint preset (60 Hz, damping ratio 2, quarter-cycle
+    /// cap in Push and rigid velocity projection in Relax).
     pub hertz: f32,
     /// Damping ratio.
     pub zeta: f32,
@@ -836,27 +1686,31 @@ pub struct JointDesc3d {
     pub extra_substeps: u32,
     /// Extra sweeps per phase.
     pub extra_solver_iterations: u32,
+    /// Opaque host tag persisted through snapshots and binary archives.
+    pub user_data: u64,
 }
 impl JointDesc3d {
-    /// Build a soft joint with collision suppression.
+    /// Build a rigid joint with collision suppression (`hertz = 0.0`).
     pub fn new(body_a: BodyId, body_b: BodyId, frame: JointFrame3d, kind: JointKind3d) -> Self {
         Self {
             body_a,
             body_b,
             frame,
             kind,
-            hertz: if matches!(kind, JointKind3d::Spherical) {
-                0.
-            } else {
-                30.
-            },
+            hertz: 0.0,
             zeta: 1.0,
             collide_connected: false,
             break_force: None,
             break_torque: None,
             extra_substeps: 0,
             extra_solver_iterations: 0,
+            user_data: 0,
         }
+    }
+    /// Attach an opaque host tag to this joint.
+    pub fn with_user_data(mut self, user_data: u64) -> Self {
+        self.user_data = user_data;
+        self
     }
     /// Set a positive linear failure threshold in newtons.
     pub fn with_break_force(mut self, force: f32) -> Self {
@@ -984,6 +1838,36 @@ impl JointDesc3d {
     pub fn generic_6dof(a: BodyId, b: BodyId, frame: JointFrame3d, axes: [JointAxis3d; 6]) -> Self {
         Self::new(a, b, frame, JointKind3d::Generic6Dof(axes))
     }
+    /// Construct a native SwingTwist joint from an explicit joint frame.
+    pub fn swing_twist(
+        a: BodyId,
+        b: BodyId,
+        frame: JointFrame3d,
+        settings: SwingTwistJoint3d,
+    ) -> Self {
+        Self::new(a, b, frame, JointKind3d::SwingTwist(settings))
+    }
+    /// Construct a native SwingTwist joint from local anchors and `(twist, plane)` axis pairs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn swing_twist_from_axes(
+        body_a: BodyId,
+        body_b: BodyId,
+        local_anchor_a: Vec3,
+        local_anchor_b: Vec3,
+        local_twist_axis_a: Vec3,
+        local_plane_axis_a: Vec3,
+        local_twist_axis_b: Vec3,
+        local_plane_axis_b: Vec3,
+        settings: SwingTwistJoint3d,
+    ) -> Self {
+        let frame = JointFrame3d {
+            local_anchor_a,
+            local_anchor_b,
+            local_rot_a: basis_quat_from_twist_plane(local_twist_axis_a, local_plane_axis_a),
+            local_rot_b: basis_quat_from_twist_plane(local_twist_axis_b, local_plane_axis_b),
+        };
+        Self::new(body_a, body_b, frame, JointKind3d::SwingTwist(settings))
+    }
     pub(crate) fn breakable(&self) -> bool {
         self.break_force.is_some() || self.break_torque.is_some()
     }
@@ -1008,6 +1892,11 @@ impl JointDesc3d {
             RackAndPinion(r) => {
                 normalize(&mut r.slide_axis_a)?;
                 normalize(&mut r.hinge_axis_b)?;
+            }
+            SwingTwist(st) => {
+                if let Some(m) = &mut st.motor {
+                    m.target_orientation = rotation(m.target_orientation)?;
+                }
             }
             _ => {}
         }
@@ -1037,6 +1926,12 @@ impl JointDesc3d {
                     l <= u
                 }
         };
+        let spring_finite = |sp: AngularMotorSpring3d| {
+            sp.frequency.is_finite() && sp.damping_ratio.is_finite() && sp.max_torque.is_finite()
+        };
+        let spring_valid = |sp: AngularMotorSpring3d| {
+            sp.frequency >= 0.0 && sp.damping_ratio >= 0.0 && sp.max_torque >= 0.0
+        };
         use JointKind3d::*;
         let drive_finite = |d: JointDrive3d| d.speed.is_finite() && d.max_effort.is_finite();
         finite(match self.kind {
@@ -1059,6 +1954,18 @@ impl JointDesc3d {
                 JointAxis3d::Motorized(d) => drive_finite(d),
                 _ => true,
             }),
+            SwingTwist(st) => {
+                st.normal_half_cone_angle.is_finite()
+                    && st.plane_half_cone_angle.is_finite()
+                    && st.twist_min.is_finite()
+                    && st.twist_max.is_finite()
+                    && st.motor.is_none_or(|m| {
+                        m.target_orientation.is_finite()
+                            && m.target_angular_velocity.is_finite()
+                            && spring_finite(m.swing)
+                            && spring_finite(m.twist)
+                    })
+            }
         })?;
         check(match self.kind {
             Gear(g) => g.ratio != 0.,
@@ -1083,6 +1990,17 @@ impl JointDesc3d {
                 JointAxis3d::Motorized(d) => drive(d),
                 _ => true,
             }),
+            SwingTwist(st) => {
+                st.normal_half_cone_angle >= 0.0
+                    && st.normal_half_cone_angle <= PI
+                    && st.plane_half_cone_angle >= 0.0
+                    && st.plane_half_cone_angle <= PI
+                    && abs_f32(st.twist_min) <= PI
+                    && abs_f32(st.twist_max) <= PI
+                    && st
+                        .motor
+                        .is_none_or(|m| spring_valid(m.swing) && spring_valid(m.twist))
+            }
         })
     }
 }
@@ -1105,10 +2023,27 @@ impl JointDesc3d {
         let x = a.inv_rotate(gap);
         let err = angular_error(a, b);
         let q = a.inv_mul(if a.dot(b) < 0. { -b } else { b });
+        let (q_swing, q_twist) = decompose_swing_twist_x(q);
+        let st_angles = [
+            2.0 * atan2(q_twist.x, q_twist.w),
+            2.0 * atan2(q_swing.y, q_swing.w),
+            2.0 * atan2(q_swing.z, q_swing.w),
+        ];
         let drive = |d: JointDrive3d| d.max_effort > 0. && d.speed != 0.;
         let outside = |v, l, u, angular| {
-            let (lo, hi) = limit_gaps(v, l, u, angular);
-            lo < -tol || hi > tol
+            if angular {
+                match normalize_angular_limits(l, u) {
+                    AngularLimitRange3d::Free => false,
+                    AngularLimitRange3d::Locked(target) => abs_f32(wrap(v - target)) > tol,
+                    AngularLimitRange3d::Limited(lo, hi) => {
+                        let (dl, du) = limit_gaps(v, lo, hi, true);
+                        dl < -tol || du > tol
+                    }
+                }
+            } else {
+                let (lo, hi) = limit_gaps(v, l, u, false);
+                lo < -tol || hi > tol
+            }
         };
         let anchor = gap.length_squared() > tol * tol;
         match self.kind {
@@ -1128,10 +2063,11 @@ impl JointDesc3d {
             Distance(l, u) => outside(gap.length(), l, u, false),
             Motor(v, w, f, t) => (f > 0. && v != Vec3::ZERO) || (t > 0. && w != Vec3::ZERO),
             Revolute(bounds, d) => {
+                let (_, [c0, c1]) = hinge_perpendicular_rows(a, b);
                 anchor
                     || d.is_some_and(drive)
-                    || err.y * err.y + err.z * err.z > tol * tol
-                    || bounds.is_some_and(|(l, u)| outside(q.twist_angle(Vec3::X), l, u, true))
+                    || c0 * c0 + c1 * c1 > tol * tol
+                    || bounds.is_some_and(|(l, u)| outside(st_angles[0], l, u, true))
             }
             Prismatic(bounds, d) => {
                 x.y * x.y + x.z * x.z > tol * tol
@@ -1139,14 +2075,58 @@ impl JointDesc3d {
                     || d.is_some_and(drive)
                     || bounds.is_some_and(|(l, u)| outside(x.x, l, u, false))
             }
+            SwingTwist(st) => {
+                if anchor || outside(st_angles[0], st.twist_min, st.twist_max, true) {
+                    return true;
+                }
+                if let Some(m) = st.motor {
+                    let q_desired = a * m.target_orientation;
+                    let me = angular_error(q_desired, b);
+                    if m.twist.max_torque > 0.0
+                        && (m.target_angular_velocity.x != 0.0
+                            || (m.twist.frequency > 0.0 && abs_f32(me.x) > tol))
+                    {
+                        return true;
+                    }
+                    if m.swing.max_torque > 0.0
+                        && (m.target_angular_velocity.y != 0.0
+                            || m.target_angular_velocity.z != 0.0
+                            || (m.swing.frequency > 0.0 && me.y * me.y + me.z * me.z > tol * tol))
+                    {
+                        return true;
+                    }
+                }
+                let ay = st.plane_half_cone_angle;
+                let az = st.normal_half_cone_angle;
+                if ay <= 1e-4 && az <= 1e-4 {
+                    let (_, [c0, c1]) = hinge_perpendicular_rows(a, b);
+                    c0 * c0 + c1 * c1 > tol * tol
+                } else if ay <= 1e-4 {
+                    abs_f32(st_angles[1]) > tol
+                        || (az < PI - 1e-5 && abs_f32(st_angles[2]) > az + tol)
+                } else if az <= 1e-4 {
+                    abs_f32(st_angles[2]) > tol
+                        || (ay < PI - 1e-5 && abs_f32(st_angles[1]) > ay + tol)
+                } else if ay >= PI - 1e-5 && az >= PI - 1e-5 {
+                    false
+                } else {
+                    let a_el = sin(min_f32(ay + tol, PI) * 0.5);
+                    let b_el = sin(min_f32(az + tol, PI) * 0.5);
+                    let nx = q_swing.y / a_el;
+                    let ny = q_swing.z / b_el;
+                    nx * nx + ny * ny > 1.0
+                }
+            }
             Generic6Dof(axes) => axes.into_iter().enumerate().any(|(i, axis)| {
                 let e = [Vec3::X, Vec3::Y, Vec3::Z][i % 3];
                 match axis {
                     JointAxis3d::Free => false,
                     JointAxis3d::Motorized(d) => drive(d),
-                    JointAxis3d::Locked => abs_f32(if i < 3 { x.dot(e) } else { err.dot(e) }) > tol,
+                    JointAxis3d::Locked => {
+                        abs_f32(if i < 3 { x.dot(e) } else { st_angles[i - 3] }) > tol
+                    }
                     JointAxis3d::Limited(l, u) => outside(
-                        if i < 3 { x.dot(e) } else { q.twist_angle(e) },
+                        if i < 3 { x.dot(e) } else { st_angles[i - 3] },
                         l,
                         u,
                         i >= 3,

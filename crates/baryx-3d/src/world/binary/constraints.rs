@@ -65,6 +65,23 @@ fn encode_joint_kind(w: &mut BinaryWriter<'_>, k: JointKind3d) -> Result<(), Phy
             f32w(w, x.max_length)?;
             w.u8(x.allow_slack as u8)?
         }
+        SwingTwist(st) => {
+            w.u32(10)?;
+            f32w(w, st.normal_half_cone_angle)?;
+            f32w(w, st.plane_half_cone_angle)?;
+            f32w(w, st.twist_min)?;
+            f32w(w, st.twist_max)?;
+            w.u8(st.motor.is_some() as u8)?;
+            if let Some(m) = st.motor {
+                qw(w, m.target_orientation)?;
+                v3w(w, m.target_angular_velocity)?;
+                for sp in [m.swing, m.twist] {
+                    f32w(w, sp.frequency)?;
+                    f32w(w, sp.damping_ratio)?;
+                    f32w(w, sp.max_torque)?;
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -149,6 +166,41 @@ fn decode_joint_kind(r: &mut BinaryReader<'_>) -> Result<JointKind3d, PhysicsErr
             max_length: f32r(r)?,
             allow_slack: flag(r)?,
         }),
+        10 => {
+            let normal_half_cone_angle = f32r(r)?;
+            let plane_half_cone_angle = f32r(r)?;
+            let twist_min = f32r(r)?;
+            let twist_max = f32r(r)?;
+            let motor = if flag(r)? {
+                let target_orientation = qr(r)?;
+                let target_angular_velocity = v3r(r)?;
+                let swing = AngularMotorSpring3d {
+                    frequency: f32r(r)?,
+                    damping_ratio: f32r(r)?,
+                    max_torque: f32r(r)?,
+                };
+                let twist = AngularMotorSpring3d {
+                    frequency: f32r(r)?,
+                    damping_ratio: f32r(r)?,
+                    max_torque: f32r(r)?,
+                };
+                Some(AngularMotor3d {
+                    target_orientation,
+                    target_angular_velocity,
+                    swing,
+                    twist,
+                })
+            } else {
+                None
+            };
+            SwingTwist(SwingTwistJoint3d {
+                normal_half_cone_angle,
+                plane_half_cone_angle,
+                twist_min,
+                twist_max,
+                motor,
+            })
+        }
         _ => return Err(PhysicsError::BinaryMalformed),
     })
 }
@@ -179,13 +231,15 @@ pub(super) fn encode_link(w: &mut BinaryWriter<'_>, l: &Link) -> Result<(), Phys
     f32w(w, d.zeta)?;
     w.u32(d.extra_substeps)?;
     w.u32(d.extra_solver_iterations)?;
+    w.u64(d.user_data)?;
     encode_joint_kind(w, d.kind)?;
     v3w(w, l.cache.linear)?;
     v3w(w, l.cache.angular)?;
     for x in l.cache.rows {
         f32w(w, x)?;
     }
-    f32w(w, l.cache.phase)
+    f32w(w, l.cache.phase)?;
+    f32w(w, l.cache.last_h)
 }
 pub(super) fn decode_link(r: &mut BinaryReader<'_>) -> Result<Link, PhysicsError> {
     let id = joint_id(r)?;
@@ -203,6 +257,11 @@ pub(super) fn decode_link(r: &mut BinaryReader<'_>) -> Result<Link, PhysicsError
     let collide_connected = flag(r)?;
     let break_force = (flag(r)?).then(|| f32r(r)).transpose()?;
     let break_torque = (flag(r)?).then(|| f32r(r)).transpose()?;
+    let hertz = f32r(r)?;
+    let zeta = f32r(r)?;
+    let extra_substeps = r.u32()?;
+    let extra_solver_iterations = r.u32()?;
+    let user_data = r.u64()?;
     let desc = JointDesc3d {
         body_a: a,
         body_b: b,
@@ -210,10 +269,11 @@ pub(super) fn decode_link(r: &mut BinaryReader<'_>) -> Result<Link, PhysicsError
         collide_connected,
         break_force,
         break_torque,
-        hertz: f32r(r)?,
-        zeta: f32r(r)?,
-        extra_substeps: r.u32()?,
-        extra_solver_iterations: r.u32()?,
+        hertz,
+        zeta,
+        extra_substeps,
+        extra_solver_iterations,
+        user_data,
         kind: decode_joint_kind(r)?,
     };
     let linear = v3r(r)?;
@@ -223,6 +283,8 @@ pub(super) fn decode_link(r: &mut BinaryReader<'_>) -> Result<Link, PhysicsError
         *x = f32r(r)?;
     }
     let phase = f32r(r)?;
+    let last_h = f32r(r)?;
+    check(last_h >= 0.0)?;
     Ok(Link {
         id,
         desc,
@@ -231,6 +293,7 @@ pub(super) fn decode_link(r: &mut BinaryReader<'_>) -> Result<Link, PhysicsError
             angular,
             rows,
             phase,
+            last_h,
         },
     })
 }
@@ -251,7 +314,7 @@ fn encode_warm(w: &mut BinaryWriter<'_>, x: &Warm) -> Result<(), PhysicsError> {
     for n in x.lambda {
         f32w(w, n)?;
     }
-    Ok(())
+    f32w(w, x.last_h)
 }
 fn decode_warm(r: &mut BinaryReader<'_>) -> Result<Warm, PhysicsError> {
     let normal = v3r(r)?;
@@ -276,6 +339,8 @@ fn decode_warm(r: &mut BinaryReader<'_>) -> Result<Warm, PhysicsError> {
     for x in &mut lambda {
         *x = f32r(r)?;
     }
+    let last_h = f32r(r)?;
+    check(last_h >= 0.0)?;
     Ok(Warm {
         normal,
         ids,
@@ -285,6 +350,7 @@ fn decode_warm(r: &mut BinaryReader<'_>) -> Result<Warm, PhysicsError> {
         slide,
         roll,
         spin,
+        last_h,
     })
 }
 pub(super) fn encode_contacts(w: &mut BinaryWriter<'_>, c: &Contacts) -> Result<(), PhysicsError> {

@@ -1,6 +1,7 @@
 //! Solver rows and registration order are independent of application state.
 use super::*;
 use crate::world::binary::{body, count, records, vec_reserve};
+use alloc::vec;
 use foundation::binary::{BinaryLimits, BinaryReader, BinaryWriter};
 impl Custom {
     pub(in crate::world) fn encode(
@@ -80,9 +81,10 @@ impl Custom {
                 ids.push(id);
             }
             check(dynamic)?;
-            let nr = count(r, 6)?;
+            let nr = count(r, MAX_USER_CONSTRAINT_ROWS_3D)?;
             check(nr > 0)?;
-            let mut rows = [ConstraintRow::default(); 6];
+            let mut rows = vec_reserve(nr)?;
+            rows.resize(nr, ConstraintRow::default());
             for row in &mut rows[..nr] {
                 row.impulse = r.finite_f32()?;
                 row.effective_mass = r.finite_f32()?;
@@ -110,7 +112,11 @@ impl Custom {
                 ordinal,
                 object,
                 rows,
+                candidate: vec![ConstraintRow::default(); nr],
+                before: vec![0.; nr],
                 count: nr,
+                supports: Vec::new(),
+                prev_supports: Vec::new(),
                 owners,
                 ends: Vec::new(),
                 steps: 0,

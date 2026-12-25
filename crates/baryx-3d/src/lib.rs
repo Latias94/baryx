@@ -89,7 +89,8 @@ pub use geom::{
 pub mod articulation;
 #[cfg(feature = "articulation")]
 pub use articulation::{
-    ArticulationJoint, ArticulationTree, Base, Drive, JointState, LinkBody, SpatialVec6,
+    ArticulationJoint, ArticulationJointDynamics, ArticulationTree, Base, Drive, JointState,
+    LinkBody, SpatialVec6,
 };
 pub use geom::{
     BackFaceMode, ConstraintPlane3d, CookedMeshBlob, FeatureId3d, HeightField3d,
@@ -107,19 +108,20 @@ mod world;
 pub use baryx_foundation::math::{Aabb3, DVec3, Quat, SymMat3, Transform3, Vec3};
 pub use body::{BodyDesc3d, ShapeDesc3d, WorldPos3};
 pub use joint::{
-    GearJoint3d, JointAxis3d, JointDesc3d, JointDrive3d, JointFrame3d, JointKind3d, PulleyJoint3d,
-    RackAndPinionJoint3d,
+    AngularLimitRange3d, AngularMotor3d, AngularMotorSpring3d, GearJoint3d, JointAxis3d,
+    JointDesc3d, JointDrive3d, JointFrame3d, JointKind3d, PulleyJoint3d, RackAndPinionJoint3d,
+    SwingTwistJoint3d, normalize_angular_limits,
 };
 pub use world::{
     BodyMoveRecord3d, BodyPose3d, BodyRef3d, BodyWrite3d, CastControl3d, CommandBuffer3d,
     CompoundHandle3d, ConstraintRow, ConstraintStageContext, ContactCollector3d, ContactImpulse3d,
     CoreCheckpoint3d, CustomConstraintRegistry3d, DebugDraw3d, DecodedConstraint3d,
-    OneWaySurface3d, PhysicsHooks3d, QueryEpoch3d, QueryFilter3d, QueryView3d, ShapeCastScratch3d,
-    Snapshot, SolverContact3d, StaticChunkBlob3d, StaticChunkId, StaticMeshSource3d, StepProfile3d,
-    UserConstraint, UserConstraint3d, UserConstraintCodec3d, UserConstraintId, World3d,
-    World3dCore, World3dCoreCheckpoint, World3dSnapshot, WorldPointProjection3d, WorldRayHit3d,
-    WorldShapeCastHit3d, prepare_static_chunk_heightfield, prepare_static_chunk_mesh,
-    prepare_static_chunk_voxels,
+    MAX_USER_CONSTRAINT_ROWS_3D, OneWaySurface3d, PhysicsHooks3d, QueryEpoch3d, QueryFilter3d,
+    QueryView3d, ShapeCastScratch3d, Snapshot, SolverContact3d, StaticChunkBlob3d, StaticChunkId,
+    StaticMeshSource3d, StepProfile3d, UserConstraint, UserConstraint3d, UserConstraintCodec3d,
+    UserConstraintId, World3d, World3dCore, World3dCoreCheckpoint, World3dSnapshot,
+    WorldPointProjection3d, WorldRayHit3d, WorldShapeCastHit3d, prepare_static_chunk_heightfield,
+    prepare_static_chunk_mesh, prepare_static_chunk_voxels, solve_tgs_row,
 };
 pub use world::{BuoyancyResult3d, BuoyancySurface3d};
 #[cfg(feature = "f64-world")]

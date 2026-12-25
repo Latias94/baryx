@@ -145,8 +145,12 @@ fn rotated_inertia_and_inverse_must_both_survive_world_flush() {
             PhysicsError::DegenerateShape,
         ),
         (
+            // Wave R1.5 preserves tiny inertias down to `f32::MIN_POSITIVE` via f64 rescaling
+            // in `SymMat3::rotate_sym`; `density = 1e-29` keeps `1/m ≈ 2.4e34` finite while
+            // yielding `I ≈ 8.38e-39 < f32::MIN_POSITIVE` (while `1/I ≈ 1.19e38` stays finite),
+            // which flushes to 0 in `SymMat3::rotate_sym`.
             Shape3d::Sphere(Sphere3d::try_new(0.01).unwrap()),
-            1e-12,
+            5e-29,
             PhysicsError::InvalidParameter,
         ),
         (

@@ -11,6 +11,7 @@ struct Point {
     diag: f32,
     mass: f32,
     lambda: f32,
+    incoming: f32,
 }
 
 /// Scalar material and warm-start cache. Anchor pairs are body-local and feature ordered.
@@ -27,6 +28,8 @@ struct Contact {
     pub rolling: f32,
     /// Poisson coefficient in [0,1].
     pub restitution: f32,
+    rad_a: f32,
+    rad_b: f32,
     points: [Point; 4],
     count: usize,
     base: f32,
@@ -44,6 +47,14 @@ struct Contact {
     balanced: bool,
     paired: bool,
     coupling: [f32; 2],
+}
+fn rolling_skin_radius(shape: &Shape3d) -> f32 {
+    match shape.baked() {
+        Shape3d::Sphere(s) => s.radius,
+        Shape3d::Capsule(c) => c.radius,
+        Shape3d::TaperedCapsule(c) => min_f32(c.radius_a, c.radius_b),
+        _ => 0.0,
+    }
 }
 fn plane_mass(u: Vec3, v: Vec3, k: impl Fn(Vec3) -> Vec3) -> SymMat2 {
     let x = k(u);
@@ -268,6 +279,7 @@ impl Contact {
                 inv(n.dot(b.inv_i.mul_vec3(n)))
             };
             self.balanced = self.paired
+                && n.dot(product(n, b.inv_mass)) > 0.0
                 && if iso_b >= 0.0 {
                     rb.cross(n) * iso_b == Vec3::ZERO
                 } else {
@@ -280,6 +292,7 @@ impl Contact {
             }
             self.spin_mass = inv(n.dot(n * k_iso));
             self.balanced = self.paired
+                && n.dot(product(n, a.inv_mass + b.inv_mass)) > 0.0
                 && ra.cross(n) * iso_a == Vec3::ZERO
                 && rb.cross(n) * iso_b == Vec3::ZERO;
         } else {
@@ -289,6 +302,7 @@ impl Contact {
             }
             self.spin_mass = inv(n.dot(k.mul_vec3(n)));
             self.balanced = self.paired
+                && n.dot(product(n, a.inv_mass + b.inv_mass)) > 0.0
                 && a.inv_i.mul_vec3(ra.cross(n)) == Vec3::ZERO
                 && b.inv_i.mul_vec3(rb.cross(n)) == Vec3::ZERO;
         }
@@ -339,7 +353,7 @@ struct PatchCold<const W: usize> {
     soft_bias_rate: Column<W>,
     soft_mass_scale: Column<W>,
     soft_impulse_scale: Column<W>,
-    incoming: Column<W>,
+    incoming: [Column<W>; 4],
     approach: Column<W>,
     restitution: Column<W>,
     measure: Column<W>,
@@ -350,6 +364,8 @@ struct PatchCold<const W: usize> {
     roll_mass_xy: Column<W>,
     roll_mass_yy: Column<W>,
     roll: Triplet<W>,
+    rad_a: Column<W>,
+    rad_b: Column<W>,
 }
 #[derive(Default)]
 struct Patch<const W: usize> {
@@ -384,6 +400,7 @@ struct Patch<const W: usize> {
     has_restitution: bool,
     has_balanced: bool,
     has_paired: bool,
+    has_skin_radius: bool,
     resistance: bool,
     has_rolling: bool,
     has_twist: bool,
@@ -447,7 +464,7 @@ impl<const W: usize> Patch<W> {
                 cold.roll_mass_yy.0[i] = rm.yy;
             }
             self.spin_mass.0[i] = inv(n.dot(b.inv_i.mul_vec3(n)));
-            paired && b.inv_i.mul_vec3(rb.cross(n)) == Vec3::ZERO
+            paired && linear > 0.0 && b.inv_i.mul_vec3(rb.cross(n)) == Vec3::ZERO
         } else if static_b {
             let linear = n.dot(product(n, a.inv_mass));
             let mut ra_x_n = [Vec3::ZERO; 4];
@@ -492,7 +509,7 @@ impl<const W: usize> Patch<W> {
                 cold.roll_mass_yy.0[i] = rm.yy;
             }
             self.spin_mass.0[i] = inv(n.dot(a.inv_i.mul_vec3(n)));
-            paired && a.inv_i.mul_vec3(ra.cross(n)) == Vec3::ZERO
+            paired && linear > 0.0 && a.inv_i.mul_vec3(ra.cross(n)) == Vec3::ZERO
         } else {
             let linear = n.dot(product(n, a.inv_mass + b.inv_mass));
             let mut ra_x_n = [Vec3::ZERO; 4];
@@ -546,6 +563,7 @@ impl<const W: usize> Patch<W> {
             }
             self.spin_mass.0[i] = inv(n.dot(k_sum.mul_vec3(n)));
             paired
+                && linear > 0.0
                 && a.inv_i.mul_vec3(ra.cross(n)) == Vec3::ZERO
                 && b.inv_i.mul_vec3(rb.cross(n)) == Vec3::ZERO
         };
@@ -559,15 +577,18 @@ impl<const W: usize> Patch<W> {
             cold.balanced.0[i] = 0.;
         }
     }
-    fn record_speed<S: Simd>(&mut self, approach: X<S>, active: &[bool; W]) {
+    fn record_point_speeds<S: Simd>(&mut self, speeds: &[X<S>; 4], active: &[bool; W]) {
         let Some(cold) = self.cold.as_deref_mut() else {
             return;
         };
-        let inc = approach.lanes::<W>();
-        for i in 0..W {
-            if active[i] && cold.measure.0[i] != 0. {
-                cold.incoming.0[i] = inc[i];
-                cold.approach.0[i] = max_f32(cold.approach.0[i], inc[i]);
+        let count = self.max_points;
+        for (k, sp) in speeds.iter().enumerate().take(count) {
+            let inc = sp.lanes::<W>();
+            for i in 0..W {
+                if active[i] && cold.measure.0[i] != 0. && inc[i] > 0.0 {
+                    cold.incoming[k].0[i] = max_f32(cold.incoming[k].0[i], inc[i]);
+                    cold.approach.0[i] = max_f32(cold.approach.0[i], inc[i]);
+                }
             }
         }
     }
@@ -602,6 +623,10 @@ impl<const W: usize> Patch<W> {
                 cold.roll_mass_yy = Default::default();
                 cold.roll = Default::default();
             }
+            if self.has_skin_radius {
+                cold.rad_a = Default::default();
+                cold.rad_b = Default::default();
+            }
         }
         if self.has_paired {
             self.paired = Default::default();
@@ -615,6 +640,7 @@ impl<const W: usize> Patch<W> {
         self.has_restitution = false;
         self.has_balanced = false;
         self.has_paired = false;
+        self.has_skin_radius = false;
         self.resistance = false;
         self.has_rolling = false;
         self.has_twist = false;
@@ -635,11 +661,21 @@ impl<const W: usize> Patch<W> {
 
         let measure = c.measure || c.restitution > 0.;
         let rolling = c.rolling != 0. || c.roll != Vec3::ZERO;
-        if measure || c.restitution > 0. || c.speed != 0. || c.twist != 0. || rolling {
+        let skin = c.rad_a > 0. || c.rad_b > 0.;
+        if measure || c.restitution > 0. || c.speed != 0. || c.twist != 0. || rolling || skin {
             let cold = self.cold.get_or_insert_with(Box::default);
             if measure {
-                cold.incoming.0[i] = 0.;
-                cold.approach.0[i] = 0.;
+                let mut max_inc = 0.0;
+                for k in 0..4 {
+                    let v = if k < c.count {
+                        c.points[k].incoming
+                    } else {
+                        0.0
+                    };
+                    cold.incoming[k].0[i] = v;
+                    max_inc = max_f32(max_inc, v);
+                }
+                cold.approach.0[i] = max_inc;
                 cold.measure.0[i] = 1.;
                 self.any_measure = true;
             }
@@ -659,6 +695,11 @@ impl<const W: usize> Patch<W> {
                 cold.rolling.0[i] = c.rolling;
                 cold.roll.set(i, c.roll);
                 self.has_rolling = true;
+            }
+            if skin {
+                cold.rad_a.0[i] = c.rad_a;
+                cold.rad_b.0[i] = c.rad_b;
+                self.has_skin_radius = true;
             }
         }
         let patch_twist = c.count > 1 && c.friction > 0.;
@@ -1059,7 +1100,7 @@ trait SideA<S: Simd, C: ContactMass<S>> {
         tb: V<S>,
         e: X<S>,
         incoming_gt: S::Mask,
-    );
+    ) -> S::Mask;
 }
 struct StaticSideA;
 impl<S: Simd, C: ContactMass<S>> SideA<S, C> for StaticSideA {
@@ -1136,7 +1177,7 @@ impl<S: Simd, C: ContactMass<S>> SideA<S, C> for StaticSideA {
         tb: V<S>,
         e: X<S>,
         incoming_gt: S::Mask,
-    ) {
+    ) -> S::Mask {
         let s = sum.0;
         let z = X::splat(s, 0.);
         let one = X::splat(s, 1.);
@@ -1151,6 +1192,7 @@ impl<S: Simd, C: ContactMass<S>> SideA<S, C> for StaticSideA {
         let p = n * (delta * sum);
         b.v = b.v + b.m.had(p);
         b.w = b.w + wb * delta;
+        delta.gt(z)
     }
 }
 struct DynSideA<S: Simd, C: ContactMass<S>>(ContactBody<S, C>);
@@ -1238,7 +1280,7 @@ impl<S: Simd, C: ContactMass<S>> SideA<S, C> for DynSideA<S, C> {
         tb: V<S>,
         e: X<S>,
         incoming_gt: S::Mask,
-    ) {
+    ) -> S::Mask {
         let s = sum.0;
         let z = X::splat(s, 0.);
         let one = X::splat(s, 1.);
@@ -1257,6 +1299,7 @@ impl<S: Simd, C: ContactMass<S>> SideA<S, C> for DynSideA<S, C> {
         b.v = b.v + b.m.had(p);
         self.0.w = self.0.w - wa * delta;
         b.w = b.w + wb * delta;
+        delta.gt(z)
     }
 }
 struct Body<S: Simd> {
@@ -1328,7 +1371,7 @@ fn impulse<S: Simd>(a: &mut Body<S>, b: &mut Body<S>, ra: V<S>, rb: V<S>, p: V<S
     b.w = b.w + b.inertia.mul(rb.cross(p));
 }
 #[derive(Clone, Copy, PartialEq)]
-enum Pass {
+pub(super) enum Pass {
     Warm,
     Push,
     Relax,
@@ -1455,13 +1498,24 @@ fn spherical<S: Simd, const W: usize>(
         old
     } else {
         let v = b.vel(rb) - a.vel(ra);
-        let d = if pass == Pass::Relax {
+        let d = if pass == Pass::Relax && !j.has_soft_relax {
             solve_anchor_simd::<S, W>(a, b, ra, rb, v * X::splat(s, -1.), active, j.isotropic)
         } else {
+            let z = X::splat(s, 0.);
+            let neg_one = X::splat(s, -1.);
+            let (rate, scale, decay) = if pass == Pass::Relax {
+                let soft = j.soft_relax.read(s).gt(z);
+                (
+                    j.rate.read(s).when(soft, z),
+                    j.scale.read(s).when(soft, neg_one),
+                    j.decay.read(s).when(soft, z),
+                )
+            } else {
+                (j.rate.read(s), j.scale.read(s), j.decay.read(s))
+            };
             let gap = j.base.read(s) + (b.p - a.p) + (rb - ra);
-            solve_anchor_simd::<S, W>(a, b, ra, rb, v + gap * j.rate.read(s), active, j.isotropic)
-                * j.scale.read(s)
-                - old * j.decay.read(s)
+            solve_anchor_simd::<S, W>(a, b, ra, rb, v + gap * rate, active, j.isotropic) * scale
+                - old * decay
         };
         let l = (old + d).flush().lanes::<W>();
         for i in 0..W {
@@ -1534,7 +1588,7 @@ fn normal_block<S: Simd>(s: S, x: X<S>, c: X<S>, y: X<S>, r: X<S>, t: X<S>) -> [
         interior,
         s.mask_or(minimum, s.mask_and(full, s.mask_not(single))),
     );
-    let fallback = s.mask_not(s.mask_or(empty, s.mask_or(full, single)));
+    let fallback = s.mask_not(s.mask_or(empty, s.mask_or(use_pair, single)));
     let p = l.max(z);
     let q = ((t - c * p) * inv_y).max(z).when(y.gt(z), z);
     [
@@ -1575,18 +1629,24 @@ struct Sweep<S: Simd> {
     rate: X<S>,
     sm: X<S>,
     si: X<S>,
-    inv_mass: X<S>,
     limit: X<S>,
 }
 impl<S: Simd> Sweep<S> {
     #[inline(always)]
-    fn update_push(&self, v: X<S>, d: X<S>, m: X<S>, old: X<S>, inv_mult: X<S>) -> X<S> {
+    fn update_push(
+        &self,
+        v: X<S>,
+        d: X<S>,
+        m: X<S>,
+        inv_mass: X<S>,
+        old: X<S>,
+        inv_mult: X<S>,
+    ) -> X<S> {
         let Self {
             h,
             rate,
             sm,
             si,
-            inv_mass,
             limit,
         } = *self;
         let s = h.0;
@@ -1595,11 +1655,17 @@ impl<S: Simd> Sweep<S> {
 
         let spec = d.gt(z);
         let bias = (d / h).when(spec, (d * rate).max(limit));
-        let decay = z.when(spec, si) * (m * inv_mass * inv_mult);
         let mass = one.when(spec, sm);
-        (old - (one / (mass + decay)) * (mass * m * (v + bias) + decay * old))
+        // Preserve exact linear-mode compliance when linear inv_mass > 0 (matching
+        // wide/flat shapes & heavy-on-light stacks), and fall back to full angular
+        // effective mass (m * inv_m == 1) when translation along the normal is locked.
+        let k_scale = (m * inv_mass).when(inv_mass.gt(z), one);
+        let decay = z.when(spec, si * k_scale * inv_mult);
+        let denom = mass + decay;
+        let safe_denom = denom.when(denom.gt(z), one);
+        (old - (one / safe_denom) * (mass * m * (v + bias) + decay * old))
             .max(z)
-            .when(m.gt(z), z)
+            .when(s.mask_and(m.gt(z), denom.gt(z)), z)
             .flush()
     }
     #[inline(always)]
@@ -1618,7 +1684,9 @@ impl<S: Simd> Sweep<S> {
         a: &A,
         b: &ContactBody<S, C>,
         n: V<S>,
-        gamma: X<S>,
+        inv_mass: X<S>,
+        ratio: X<S>,
+        zero_stiff: S::Mask,
         cross: X<S>,
         old: X<S>,
         other: X<S>,
@@ -1635,13 +1703,21 @@ impl<S: Simd> Sweep<S> {
         } else {
             (d / self.h).when(spec, (d * self.rate).max(self.limit))
         };
+        let active_row = if relax {
+            diag.gt(z)
+        } else {
+            s.mask_and(diag.gt(z), s.mask_or(spec, s.mask_not(zero_stiff)))
+        };
         let rhs = diag * old + cross * other - (n.dot(a.rel_vel(b, x, y)) + bias);
         let diag_eff = if relax {
             diag
         } else {
-            (diag + z.when(spec, gamma)).when(diag.gt(z), z)
+            // Use linear inv_mass when free along n (exact vertical-mode frequency
+            // for wide/flat patches), falling back to 0.25 * diag when translation is locked.
+            let k_scale = inv_mass.when(inv_mass.gt(z), diag * X::splat(s, 0.25));
+            (diag + z.when(spec, k_scale * ratio)).when(active_row, z)
         };
-        (diag_eff, rhs.when(diag.gt(z), z), x, y)
+        (diag_eff, rhs.when(active_row, z), x, y)
     }
 }
 #[inline(always)]
@@ -1733,6 +1809,8 @@ fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W: usize>(
     a: &mut A,
     b: &mut ContactBody<S, C>,
     pass: Pass,
+    step: u32,
+    iter: u32,
     h: X<S>,
     cfg: SolverConfig,
     active: &[bool; W],
@@ -1753,26 +1831,109 @@ fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W: usize>(
         |p| p.lambda.read(s),
     );
     if pass == Pass::Finish {
-        if !c.has_restitution {
+        if iter == 0 {
+            if !c.has_restitution {
+                return;
+            }
+            let Some(cold) = c.cold.as_deref() else {
+                return;
+            };
+            let thresh = X::splat(s, cfg.restitution_threshold);
+            let mut sum = z;
+            let (mut ta, mut tb) = (zero, zero);
+            let mut any_eligible = z.gt(one);
+            for (k, &l) in lambda.iter().enumerate().take(count) {
+                let eligible = cold.incoming[k].read(s).gt(thresh);
+                let lk = l.when(eligible, z);
+                let (x, y) = c.points[k].arms(s);
+                sum = sum + lk;
+                ta = ta + x.cross(n) * lk;
+                tb = tb + y.cross(n) * lk;
+                any_eligible = s.mask_or(any_eligible, s.mask_and(eligible, lk.gt(z)));
+            }
+            if !s.any_true(any_eligible) {
+                return;
+            }
+            let e = one + cold.restitution.read(s);
+            let bounced = a.finish_impulse(b, n, sum, ta, tb, e, any_eligible);
+            if s.any_true(bounced) {
+                let bounced_l = one.when(bounced, z).lanes::<W>();
+                let Some(cold) = c.cold.as_deref_mut() else {
+                    return;
+                };
+                for i in 0..W {
+                    if !active[i] || bounced_l[i] == 0.0 {
+                        continue;
+                    }
+                    let mut remaining_load = 0.0;
+                    for k in 0..count {
+                        if cold.incoming[k].0[i] > cfg.restitution_threshold {
+                            cold.incoming[k].0[i] = 0.0;
+                            c.points[k].lambda.0[i] = 0.0;
+                        } else {
+                            remaining_load += c.points[k].lambda.0[i];
+                        }
+                    }
+                    if remaining_load <= 0.0 {
+                        c.tangent_u.0[i] = 0.0;
+                        c.tangent_v.0[i] = 0.0;
+                        c.spin.0[i] = 0.0;
+                        if c.has_rolling {
+                            cold.roll.set(i, Vec3::ZERO);
+                        }
+                    }
+                }
+            }
             return;
         }
-        let Some(cold) = c.cold.as_deref() else {
-            return;
+        // Pass 1 (iter == 1): pure inelastic non-penetration propagation so resting
+        // lower contacts pushed down by an upper rebound never end the substep with v_n < 0.
+        let (da, db, translation) = if pose {
+            (a.rotate_inv(n), b.rotate(n, true), n.dot(a.sub_p(b.p)))
+        } else {
+            (n, n, z)
         };
-        let mut sum = z;
-        let (mut ta, mut tb) = (zero, zero);
-        for (k, &l) in lambda.iter().enumerate().take(count) {
-            let (x, y) = c.points[k].arms(s);
-            sum = sum + l;
-            ta = ta + x.cross(n) * l;
-            tb = tb + y.cross(n) * l;
+        let mut base = c.base.read(s);
+        if pose
+            && c.has_skin_radius
+            && let Some(cold) = c.cold.as_deref()
+        {
+            base = base
+                + cold.rad_b.read(s) * (db.dot(n) - one)
+                + cold.rad_a.read(s) * (da.dot(n) - one);
         }
-        let e = one + cold.restitution.read(s);
-        let incoming_gt = cold
-            .incoming
-            .read(s)
-            .gt(X::splat(s, cfg.restitution_threshold));
-        a.finish_impulse(b, n, sum, ta, tb, e, incoming_gt);
+        let gap = Gap {
+            translation,
+            da,
+            db,
+            base,
+        };
+        let paired = if c.has_paired {
+            c.paired.read(s).gt(z)
+        } else {
+            z.gt(one)
+        };
+        for k in 0..count {
+            let (x, y) = c.points[k].arms(s);
+            let d = gap.at(x, y);
+            let v_rel = n.dot(a.rel_vel(b, x, y));
+            let live = c.count.read(s).gt(X::splat(s, k as f32));
+            let raw = c.points[k].mass.read(s);
+            let m = if c.has_paired {
+                let inv_diag = (one / raw.when(raw.gt(z), one)).when(raw.gt(z), z);
+                inv_diag.when(paired, raw)
+            } else {
+                raw
+            };
+            let hit = s.mask_and(
+                live,
+                s.mask_and(s.mask_not(d.gt(z)), s.mask_and(z.gt(v_rel), m.gt(z))),
+            );
+            if s.any_true(hit) {
+                let dp = (-(m * v_rel)).max(z).when(hit, z).flush();
+                a.impulse_pair_masked(b, x, y, n * dp, hit);
+            }
+        }
         return;
     }
     // Warming a pair uses its combined linear and angular impulses, just as
@@ -1785,13 +1946,35 @@ fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W: usize>(
         z.gt(one)
     };
     if pass == Pass::Warm {
-        let mut approach = z;
-        if c.any_measure {
+        let mut speeds = [z; 4];
+        if c.any_measure && step > 0 {
+            let (da, db, translation) = if pose {
+                (a.rotate_inv(n), b.rotate(n, true), n.dot(a.sub_p(b.p)))
+            } else {
+                (n, n, z)
+            };
+            let mut base = c.base.read(s);
+            if pose
+                && c.has_skin_radius
+                && let Some(cold) = c.cold.as_deref()
+            {
+                base = base
+                    + cold.rad_b.read(s) * (db.dot(n) - one)
+                    + cold.rad_a.read(s) * (da.dot(n) - one);
+            }
+            let gap = Gap {
+                translation,
+                da,
+                db,
+                base,
+            };
             for (k, &l) in lambda.iter().enumerate().take(count) {
                 let (x, y) = c.points[k].arms(s);
                 let v = n.dot(a.rel_vel(b, x, y));
+                let g = gap.at(x, y);
                 let live = c.count.read(s).gt(X::splat(s, k as f32));
-                approach = approach.max((-v).when(live, z));
+                let mid_hit = s.mask_and(live, s.mask_and(l.eq(z), s.mask_not((g + v * h).gt(z))));
+                speeds[k] = (-v).max(z).when(mid_hit, z);
                 if c.has_balanced {
                     uniform = s.mask_and(uniform, l.eq(lambda[0]));
                 }
@@ -1859,10 +2042,9 @@ fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W: usize>(
                 }
             }
         }
-        if !c.any_measure {
-            return;
+        if c.any_measure && step > 0 {
+            c.record_point_speeds(&speeds, active);
         }
-        c.record_speed(approach, active);
         return;
     }
     let inv_mass = a.normal_inv_mass(b, n);
@@ -1871,7 +2053,14 @@ fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W: usize>(
     } else {
         (n, n, z)
     };
-    let base = c.base.read(s);
+    let mut base = c.base.read(s);
+    if pose
+        && c.has_skin_radius
+        && let Some(cold) = c.cold.as_deref()
+    {
+        base =
+            base + cold.rad_b.read(s) * (db.dot(n) - one) + cold.rad_a.read(s) * (da.dot(n) - one);
+    }
     let gap = Gap {
         translation,
         da,
@@ -1919,7 +2108,6 @@ fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W: usize>(
         rate,
         sm,
         si,
-        inv_mass,
         limit: X::splat(s, -cfg.max_contact_push_speed),
     };
     let old = four * lambda[0];
@@ -1928,16 +2116,17 @@ fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W: usize>(
         if relax {
             sweep.update_relax(speed, d, m_bal, old)
         } else {
-            sweep.update_push(speed, d, m_bal, old, X::splat(s, 0.25))
+            sweep.update_push(speed, d, m_bal, inv_mass, old, X::splat(s, 0.25))
         }
     } else {
         z
     };
+    let share = (next * X::splat(s, 0.25)).flush();
     if c.has_balanced {
-        a.impulse_pair(b, ra, rb, n * (next - old).when(uniform, z));
+        let applied = four * share;
+        a.impulse_pair(b, ra, rb, n * (applied - old).when(uniform, z));
     }
     let mut load = z;
-    let share = next * X::splat(s, 0.25);
     if all_uniform {
         lambda.fill(share);
     } else {
@@ -1949,10 +2138,13 @@ fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W: usize>(
         if c.has_paired {
             let block = s.mask_and(paired, s.mask_not(uniform));
             if s.any_true(block) {
-                let gamma = if relax {
+                let eps = X::splat(s, 1e-20);
+                let has_stiff = sm.gt(eps);
+                let zero_stiff = s.mask_not(has_stiff);
+                let ratio = if relax {
                     z
                 } else {
-                    inv_mass * si * (one / sm.when(sm.gt(z), one))
+                    si * (one / sm.when(has_stiff, one))
                 };
                 for k in [0, 2] {
                     let cross = c.coupling[k / 2].read(s);
@@ -1963,7 +2155,9 @@ fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W: usize>(
                         a,
                         b,
                         n,
-                        gamma,
+                        inv_mass,
+                        ratio,
+                        zero_stiff,
                         cross,
                         lambda[k],
                         lambda[k + 1],
@@ -1975,7 +2169,9 @@ fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W: usize>(
                         a,
                         b,
                         n,
-                        gamma,
+                        inv_mass,
+                        ratio,
+                        zero_stiff,
                         cross,
                         lambda[k + 1],
                         lambda[k],
@@ -2004,7 +2200,7 @@ fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W: usize>(
                 let new = if relax {
                     sweep.update_relax(v_rel, g, mass, *l)
                 } else {
-                    sweep.update_push(v_rel, g, mass, *l, one)
+                    sweep.update_push(v_rel, g, mass, inv_mass, *l, one)
                 };
                 a.impulse_pair(b, x, y, n * (new - *l).when(point, z));
                 *l = new.when(point, *l);
@@ -2195,12 +2391,40 @@ fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W: usize>(
         }
     }
 }
+const MAX_LINEAR_SPEED_3D: f32 = 400.0;
+const MAX_BULLET_LINEAR_SPEED_3D: f32 = 5000.0;
+const QUARANTINE_VELOCITY_LIMIT: f32 = 1e15;
+
+#[inline(always)]
+fn clamp_vec3_speed(v: Vec3, max_speed: f32) -> Vec3 {
+    if !v.is_finite() {
+        return v;
+    }
+    let m = max_f32(abs_f32(v.x), max_f32(abs_f32(v.y), abs_f32(v.z)));
+    // Leave extreme velocities above QUARANTINE_VELOCITY_LIMIT untouched so the
+    // quarantine firewall catches numerical overflow bombs, while rescaling via
+    // infinity-norm so clamping never overflows intermediate squares.
+    if m <= max_speed * 0.577_350_26 || m > QUARANTINE_VELOCITY_LIMIT {
+        return v;
+    }
+    let inv_m = 1.0 / m;
+    let sx = v.x * inv_m;
+    let sy = v.y * inv_m;
+    let sz = v.z * inv_m;
+    let norm = sqrt_f32(sx * sx + sy * sy + sz * sz);
+    if m * norm > max_speed {
+        let scale = max_speed / norm;
+        Vec3::new(sx * scale, sy * scale, sz * scale).flush_subnormal()
+    } else {
+        v
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct Budget {
     h: f32,
     steps: u32,
     iters: u32,
-    offset: Vec3,
     linear: Vec3,
     angular: Vec3,
     inv_i: SymMat3,
@@ -2208,6 +2432,7 @@ struct Budget {
     rot_epoch: u32,
     bits: u8,
     kinematic: bool,
+    bullet: bool,
     rotating: bool,
 }
 impl Budget {
@@ -2224,12 +2449,11 @@ impl Budget {
             self.bits >> 3,
         );
         let cap = ::core::f32::consts::FRAC_PI_2 / h;
-        if w.length() > cap {
-            w = w * (cap / w.length());
-        }
+        w = clamp_vec3_speed(w, cap);
+        let w_max = max_f32(abs_f32(w.x), max_f32(abs_f32(w.y), abs_f32(w.z)));
         let m = b.inertia;
-        self.offset = Vec3::ZERO;
         if w != Vec3::ZERO
+            && w_max <= QUARANTINE_VELOCITY_LIMIT
             && self.bits & 56 == 0
             && m.xx > 0.
             && m.yy > 0.
@@ -2239,7 +2463,6 @@ impl Budget {
             let q = v.delta_rot * b.rotation;
             let w0 = q.inv_rotate(w);
             let w1 = gyro(m, w0, h);
-            self.offset = q.rotate((w0 - w1) * 0.5);
             w = q.rotate(w1);
         }
         v.ang_vel = w.flush_subnormal();
@@ -2247,23 +2470,30 @@ impl Budget {
 
     #[inline(always)]
     fn integrate_position(&self, v: &mut BodyState3d) -> bool {
+        let max_rot = ::core::f32::consts::FRAC_PI_2;
+        if !self.kinematic {
+            let lin_cap = if self.bullet {
+                MAX_BULLET_LINEAR_SPEED_3D
+            } else {
+                MAX_LINEAR_SPEED_3D
+            };
+            v.lin_vel = clamp_vec3_speed(v.lin_vel, lin_cap);
+            v.ang_vel = clamp_vec3_speed(v.ang_vel, max_rot / self.h);
+        }
         v.delta_pos += v.lin_vel * self.h;
-        let w = v.ang_vel + self.offset;
+        let w = v.ang_vel;
         let speed = w.length();
-        if speed > 1e-20 {
+        if speed > 1e-20 && speed.is_finite() {
             let prev = v.delta_rot;
             let dq = Quat::from_axis_angle(
                 w * (1. / speed),
                 if self.kinematic {
                     speed * self.h
                 } else {
-                    min_f32(speed * self.h, ::core::f32::consts::FRAC_PI_2)
+                    min_f32(speed * self.h, max_rot)
                 },
             );
             v.delta_rot = (dq * v.delta_rot).normalize();
-            if self.offset != Vec3::ZERO {
-                v.ang_vel = dq.rotate(v.ang_vel).flush_subnormal();
-            }
             v.delta_rot != prev
         } else {
             false
@@ -2321,17 +2551,12 @@ impl<P: WorldPos3> World3dCore<P> {
     ) -> Res<BodyState3d> {
         let cfg = self.s.config;
         let steps = cfg.substeps + cfg.extra_substeps.max(b.steps);
-        #[cfg(feature = "articulation")]
-        let steps = if self.s.trees.is_empty() {
-            steps
-        } else {
-            self.tree_substeps(dt)?
-        };
         let mut r = Budget {
             h: dt / steps as f32,
             linear: self.s.gravity * b.gravity_scale + Vec3::ZERO,
             bits: slot.locked_axes().0,
             kinematic: slot.body_type() == BodyType::Kinematic,
+            bullet: slot.flags() & body_flags::IS_BULLET != 0,
             ..Default::default()
         };
         let gravity_only = BodySim3d {
@@ -2597,6 +2822,7 @@ impl<const W: usize> Peaks<W> {
 struct Anchors<const W: usize> {
     peaks: Peaks<W>,
     isotropic: bool,
+    has_soft_relax: bool,
     ra: Triplet<W>,
     rb: Triplet<W>,
     base: Triplet<W>,
@@ -2604,6 +2830,7 @@ struct Anchors<const W: usize> {
     rate: Column<W>,
     scale: Column<W>,
     decay: Column<W>,
+    soft_relax: Column<W>,
 }
 impl<const W: usize> Anchors<W> {
     fn set(&mut self, i: usize, j: &Joint) {
@@ -2614,6 +2841,9 @@ impl<const W: usize> Anchors<W> {
         self.rate.0[i] = j.soft.bias_rate;
         self.scale.0[i] = -j.soft.mass_scale;
         self.decay.0[i] = j.soft.impulse_scale;
+        let soft = j.is_soft();
+        self.soft_relax.0[i] = if soft { 1.0 } else { 0.0 };
+        self.has_soft_relax = (i != 0 && self.has_soft_relax) || soft;
     }
 }
 #[derive(Default)]
@@ -2780,7 +3010,16 @@ impl<const W: usize> Joints<W> {
         let one = X::splat(s, 1.);
         let warm = pass == Pass::Warm;
         let (rate, scale, decay) = if pass == Pass::Relax {
-            (z, -one, z)
+            if self.anchors.has_soft_relax {
+                let soft = self.anchors.soft_relax.read(s).gt(z);
+                (
+                    self.anchors.rate.read(s).when(soft, z),
+                    self.anchors.scale.read(s).when(soft, -one),
+                    self.anchors.decay.read(s).when(soft, z),
+                )
+            } else {
+                (z, -one, z)
+            }
         } else {
             (
                 self.anchors.rate.read(s),
@@ -2796,12 +3035,19 @@ impl<const W: usize> Joints<W> {
         let gap = self.anchors.base.read(s) + (b.p - a.p) + (rb - ra);
         let mut qa = [Quat::IDENTITY; W];
         let mut err = [Vec3::ZERO; W];
+        let mut hinge_axes = [[Vec3::ZERO; 2]; W];
+        let mut hinge_errs = [[0.0; 2]; W];
         if self.kind != Kind::Distance && !(warm && self.kind == Kind::Fixed) {
             for i in 0..W {
                 if active[i] {
                     qa[i] = (x[i].delta_rot * self.a[i]) * self.joint[i].frame.local_rot_a;
                     let qb = (y[i].delta_rot * self.b[i]) * self.joint[i].frame.local_rot_b;
-                    err[i] = angular_error(qa[i], qb);
+                    if self.kind == Kind::Hinge {
+                        (hinge_axes[i], hinge_errs[i]) =
+                            crate::joint::hinge_perpendicular_rows(qa[i], qb);
+                    } else {
+                        err[i] = angular_error(qa[i], qb);
+                    }
                 }
             }
         }
@@ -2903,37 +3149,28 @@ impl<const W: usize> Joints<W> {
                 let hit_lower = (-dl).gt(travel);
                 let hit_upper = travel.gt(-du);
                 speculative = inside;
+                let active_inside =
+                    s.mask_or(s.mask_or(hit_lower, hit_upper), s.mask_not(old.eq(z)));
+                let inside_lower =
+                    s.mask_or(hit_lower, s.mask_and(s.mask_not(hit_upper), old.gt(z)));
                 if warm {
                     enabled = s.mask_and(enabled, s.mask_not(inside));
                 } else {
-                    enabled = s.mask_and(
-                        enabled,
-                        s.mask_or(s.mask_not(inside), s.mask_or(hit_lower, hit_upper)),
-                    );
+                    enabled = s.mask_and(enabled, s.mask_or(s.mask_not(inside), active_inside));
                 }
-                let lower_side = s.mask_or(below, s.mask_and(inside, hit_lower));
+                let lower_side = s.mask_or(below, s.mask_and(inside, inside_lower));
                 lo = lo.when(s.mask_or(fixed, s.mask_not(lower_side)), z);
                 hi = hi.when(s.mask_or(fixed, lower_side), z);
-                target = ((-dl).when(hit_lower, -du) / h).when(inside, z);
+                target = ((-dl).when(inside_lower, -du) / h).when(inside, z);
                 (n, z.when(inside, dl.when(s.mask_or(fixed, below), du)))
+            } else if angular {
+                let n = V::load::<W>(s, |i| hinge_axes[i][axis]);
+                (n, X::load::<W>(s, |i| hinge_errs[i][axis]))
             } else {
                 let e = [Vec3::Y, Vec3::Z][axis];
-                let normals = from_fn::<_, W, _>(|i| {
-                    qa[i].rotate(if angular {
-                        crate::joint::log_gradient(err[i], e)
-                    } else {
-                        e
-                    })
-                });
+                let normals = from_fn::<_, W, _>(|i| qa[i].rotate(e));
                 let n = V::load::<W>(s, |i| normals[i]);
-                (
-                    n,
-                    if angular {
-                        X::load::<W>(s, |i| err[i].dot(e))
-                    } else {
-                        gap.dot(n)
-                    },
-                )
+                (n, gap.dot(n))
             };
             let clamp = |v: X<S>| v.max(lo).min(hi);
             let (next, p) = if warm {
@@ -3188,7 +3425,7 @@ struct Writeback {
     valid: Option<bool>,
 }
 impl<const W: usize> Patch<W> {
-    fn write_warm(&self, i: usize, w: &mut Warm) -> bool {
+    fn write_warm(&self, i: usize, h: f32, w: &mut Warm) -> bool {
         w.lambda = from_fn(|k| self.points[k].lambda.0[i]);
         let u = self.u.get(i);
         let v = self.normal.get(i).cross(u).flush_subnormal();
@@ -3199,6 +3436,7 @@ impl<const W: usize> Patch<W> {
         } else {
             Vec3::ZERO
         };
+        w.last_h = h;
         w.lambda.iter().all(|v| v.is_finite())
             && w.slide.is_finite()
             && w.roll.is_finite()
@@ -3533,11 +3771,11 @@ impl<const W: usize> Batch<W, Patches<W>> {
         iter: u32,
         cfg: SolverConfig,
     ) {
-        let enabled = |r: Rate| step < r.steps && iter < r.iters;
+        let enabled = |r: Rate| step < r.steps && (pass == Pass::Finish || iter < r.iters);
         if self.uniform && !enabled(self.rate[0]) {
             return;
         }
-        if pass == Pass::Finish && !self.bounce {
+        if pass == Pass::Finish && iter == 0 && !self.bounce {
             return;
         }
         let mut active = [false; W];
@@ -3545,13 +3783,53 @@ impl<const W: usize> Batch<W, Patches<W>> {
             *lane = i < self.len && !self.invalid[i] && (self.uniform || enabled(self.rate[i]));
         }
         let cold = !cfg.enable_warm_starting && pass == Pass::Push && iter == 0;
-        let pose = (pass == Pass::Push && step != 0) || pass == Pass::Relax;
+        let pose = (pass == Pass::Push && step != 0)
+            || pass == Pass::Relax
+            || (pass == Pass::Warm && step != 0)
+            || (pass == Pass::Finish && iter != 0);
         let mut a = A::gather(s, &self.a, x, pose);
         let mut b = ContactBody::<S, C>::gather(s, &self.b, y, pose);
         let h = self.h.read(s);
         let p = &mut self.data;
         for c in ::core::iter::once(&mut p.first).chain(&mut p.extra) {
             if cold {
+                if c.any_measure && step > 0 {
+                    let n = c.normal.read(s);
+                    let z = X::splat(s, 0.);
+                    let one = X::splat(s, 1.);
+                    let (da, db, translation) = if pose {
+                        (a.rotate_inv(n), b.rotate(n, true), n.dot(a.sub_p(b.p)))
+                    } else {
+                        (n, n, z)
+                    };
+                    let mut base = c.base.read(s);
+                    if pose
+                        && c.has_skin_radius
+                        && let Some(cold_cols) = c.cold.as_deref()
+                    {
+                        base = base
+                            + cold_cols.rad_b.read(s) * (db.dot(n) - one)
+                            + cold_cols.rad_a.read(s) * (da.dot(n) - one);
+                    }
+                    let gap = Gap {
+                        translation,
+                        da,
+                        db,
+                        base,
+                    };
+                    let mut speeds = [z; 4];
+                    for (k, pt) in c.points.iter().take(c.max_points).enumerate() {
+                        let (ra, rb) = pt.arms(s);
+                        let l = pt.lambda.read(s);
+                        let v = n.dot(a.rel_vel(&b, ra, rb));
+                        let g = gap.at(ra, rb);
+                        let live = c.count.read(s).gt(X::splat(s, k as f32));
+                        let mid_hit =
+                            s.mask_and(live, s.mask_and(l.eq(z), s.mask_not((g + v * h).gt(z))));
+                        speeds[k] = (-v).max(z).when(mid_hit, z);
+                    }
+                    c.record_point_speeds(&speeds, &active);
+                }
                 for i in 0..self.len {
                     if !active[i] {
                         continue;
@@ -3568,19 +3846,10 @@ impl<const W: usize> Batch<W, Patches<W>> {
                         pt.lambda.0[i] = 0.;
                     }
                 }
-                if c.any_measure {
-                    let n = c.normal.read(s);
-                    let z = X::splat(s, 0.);
-                    let mut speed = z;
-                    for (k, pt) in c.points.iter().take(c.max_points).enumerate() {
-                        let (ra, rb) = pt.arms(s);
-                        let live = c.count.read(s).gt(X::splat(s, k as f32));
-                        speed = speed.max((-n.dot(a.rel_vel(&b, ra, rb))).when(live, z));
-                    }
-                    c.record_speed(speed, &active);
-                }
             }
-            patch_contact(s, c, &mut a, &mut b, pass, h, cfg, &active, pose);
+            patch_contact(
+                s, c, &mut a, &mut b, pass, step, iter, h, cfg, &active, pose,
+            );
             // Rolling drag and the contact-plane impulse share angular DOFs.
             // Refine this coupled system locally before releasing the batch.
             if pass == Pass::Relax
@@ -3593,7 +3862,9 @@ impl<const W: usize> Batch<W, Patches<W>> {
                     a.scatter(x, &active);
                     b.scatter(y, &active);
                     for _ in 0..3 {
-                        patch_contact(s, c, &mut a, &mut b, pass, h, cfg, &refine, pose);
+                        patch_contact(
+                            s, c, &mut a, &mut b, pass, step, iter, h, cfg, &refine, pose,
+                        );
                     }
                     a.scatter(x, &refine);
                     b.scatter(y, &refine);
@@ -3619,7 +3890,7 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
         iter: u32,
         cfg: SolverConfig,
     ) {
-        let enabled = |r: Rate| step < r.steps && iter < r.iters;
+        let enabled = |r: Rate| step < r.steps && (pass == Pass::Finish || iter < r.iters);
         if self.uniform && !enabled(self.rate[0]) {
             return;
         }
@@ -3628,7 +3899,9 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
             *lane = i < self.len && !self.invalid[i] && (self.uniform || enabled(self.rate[i]));
         }
         // Rate is lane-local, including extra sweeps and substeps. Sample
-        // exactly once per substep across global, overflow and island batches.
+        // at final Push AND final Relax so stretch loads in Push and friction
+        // loads in Relax are both captured for breakable joints.
+        let final_push = |i: usize| pass == Pass::Push && iter + 1 == self.rate[i].iters;
         let final_relax = |i: usize| pass == Pass::Relax && iter + 1 == self.rate[i].iters;
         let cold = !cfg.enable_warm_starting && pass == Pass::Push && iter == 0;
         if let View::Joint(j) = self.data.view() {
@@ -3645,10 +3918,10 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                     }
                 }
                 j.solve_wide(s, &mut a, &mut b, x, y, self.h.read(s), pass, &active);
-                if pass == Pass::Relax && j.anchors.peaks.any {
+                if (pass == Pass::Push || pass == Pass::Relax) && j.anchors.peaks.any {
                     for i in 0..self.len {
                         let peak = &mut j.anchors.peaks.lanes[i];
-                        if peak.enabled && active[i] && final_relax(i) {
+                        if peak.enabled && active[i] && (final_push(i) || final_relax(i)) {
                             let reaction = j.joint[i].reaction(
                                 j.anchors.linear.get(i),
                                 x[i].delta_rot * j.a[i],
@@ -3678,9 +3951,11 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                         j.joint[i].rows.fill(0.);
                     }
                     j.joint[i].solve(&mut a, &mut b, self.h.0[i], phase);
+                    let joint = &mut j.joint[i];
                     if final_relax(i) {
-                        let joint = &mut j.joint[i];
                         joint.advance_phase(&a, &b);
+                    }
+                    if final_push(i) || final_relax(i) {
                         let peak = &mut j.anchors.peaks.lanes[i];
                         if peak.enabled {
                             peak.record(
@@ -3695,17 +3970,59 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
             }
             return;
         }
-        if pass == Pass::Finish && !self.bounce {
+        if pass == Pass::Finish && iter == 0 && !self.bounce {
             return;
         }
         if D::KIND == Kind::Contact {
-            let pose = pass == Pass::Push || pass == Pass::Relax;
+            let pose = (pass == Pass::Push && step != 0)
+                || pass == Pass::Relax
+                || (pass == Pass::Warm && step != 0)
+                || (pass == Pass::Finish && iter != 0);
             let mut a = DynSideA::<S, FullMass<S>>::gather(s, &self.a, x, pose);
             let mut b = ContactBody::<S, FullMass<S>>::gather(s, &self.b, y, pose);
             let h = self.h.read(s);
             if let View::Contact(p) = self.data.view() {
                 for c in ::core::iter::once(&mut p.first).chain(&mut p.extra) {
                     if cold {
+                        if c.any_measure && step > 0 {
+                            let n = c.normal.read(s);
+                            let z = X::splat(s, 0.);
+                            let one = X::splat(s, 1.);
+                            let (da, db, translation) = if pose {
+                                (a.rotate_inv(n), b.rotate(n, true), n.dot(a.sub_p(b.p)))
+                            } else {
+                                (n, n, z)
+                            };
+                            let mut base = c.base.read(s);
+                            if pose
+                                && c.has_skin_radius
+                                && let Some(cold_cols) = c.cold.as_deref()
+                            {
+                                base = base
+                                    + cold_cols.rad_b.read(s) * (db.dot(n) - one)
+                                    + cold_cols.rad_a.read(s) * (da.dot(n) - one);
+                            }
+                            let gap = Gap {
+                                translation,
+                                da,
+                                db,
+                                base,
+                            };
+                            let mut speeds = [z; 4];
+                            for (k, pt) in c.points.iter().take(c.max_points).enumerate() {
+                                let (ra, rb) = pt.arms(s);
+                                let l = pt.lambda.read(s);
+                                let v = n.dot(a.rel_vel(&b, ra, rb));
+                                let g = gap.at(ra, rb);
+                                let live = c.count.read(s).gt(X::splat(s, k as f32));
+                                let mid_hit = s.mask_and(
+                                    live,
+                                    s.mask_and(l.eq(z), s.mask_not((g + v * h).gt(z))),
+                                );
+                                speeds[k] = (-v).max(z).when(mid_hit, z);
+                            }
+                            c.record_point_speeds(&speeds, &active);
+                        }
                         for i in 0..self.len {
                             if !active[i] {
                                 continue;
@@ -3722,19 +4039,10 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                                 pt.lambda.0[i] = 0.;
                             }
                         }
-                        if c.any_measure {
-                            let n = c.normal.read(s);
-                            let z = X::splat(s, 0.);
-                            let mut speed = z;
-                            for (k, pt) in c.points.iter().take(c.max_points).enumerate() {
-                                let (ra, rb) = pt.arms(s);
-                                let live = c.count.read(s).gt(X::splat(s, k as f32));
-                                speed = speed.max((-n.dot(a.rel_vel(&b, ra, rb))).when(live, z));
-                            }
-                            c.record_speed(speed, &active);
-                        }
                     }
-                    patch_contact(s, c, &mut a, &mut b, pass, h, cfg, &active, pose);
+                    patch_contact(
+                        s, c, &mut a, &mut b, pass, step, iter, h, cfg, &active, pose,
+                    );
                     if pass == Pass::Relax
                         && c.has_rolling
                         && let Some(cold_cols) = c.cold.as_deref()
@@ -3746,7 +4054,9 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                             a.scatter(x, &active);
                             b.scatter(y, &active);
                             for _ in 0..3 {
-                                patch_contact(s, c, &mut a, &mut b, pass, h, cfg, &refine, pose);
+                                patch_contact(
+                                    s, c, &mut a, &mut b, pass, step, iter, h, cfg, &refine, pose,
+                                );
                             }
                             a.scatter(x, &refine);
                             b.scatter(y, &refine);
@@ -3771,10 +4081,10 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                 }
             }
             spherical(s, j, &mut a, &mut b, pass, &active);
-            if pass == Pass::Relax && j.peaks.any {
+            if (pass == Pass::Push || pass == Pass::Relax) && j.peaks.any {
                 for (i, &live) in active.iter().take(self.len).enumerate() {
                     let peak = &mut j.peaks.lanes[i];
-                    if peak.enabled && live && final_relax(i) {
+                    if peak.enabled && live && (final_push(i) || final_relax(i)) {
                         peak.record((j.linear.get(i).length(), 0.), self.h.0[i]);
                     }
                 }
@@ -3864,9 +4174,27 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                 joint.hertz = d.hertz;
                 joint.zeta = d.zeta;
                 if s.config.enable_warm_starting {
-                    joint.linear = l.cache.linear;
-                    joint.angular = l.cache.angular;
-                    joint.rows = l.cache.rows;
+                    let warm_scale = if l.cache.last_h > 0.0 && l.cache.last_h != rate.h {
+                        min_f32(rate.h / l.cache.last_h, 4.0)
+                    } else {
+                        1.0
+                    };
+                    if warm_scale == 1.0 {
+                        joint.linear = l.cache.linear;
+                        joint.angular = l.cache.angular;
+                        joint.rows = l.cache.rows;
+                    } else {
+                        joint.linear = (l.cache.linear * warm_scale).flush_subnormal();
+                        joint.angular = (l.cache.angular * warm_scale).flush_subnormal();
+                        joint.rows = l.cache.rows;
+                        if matches!(d.kind, JointKind3d::Pulley(_)) {
+                            joint.rows[0] = flush_subnormal_f32(l.cache.rows[0] * warm_scale);
+                        } else {
+                            for r in &mut joint.rows {
+                                *r = flush_subnormal_f32(*r * warm_scale);
+                            }
+                        }
+                    }
                 }
                 joint.phase = l.cache.phase;
                 if let JointKind3d::Pulley(p) = d.kind {
@@ -3931,6 +4259,20 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                 );
                 let corners = matches!(shapes, (Shape3d::Box(_), Shape3d::Box(_)))
                     || m.points[0].feature_id == FeatureId3d::new(1, 0x7f, 0xf0, false);
+                let warm_scale = if w.last_h > 0.0 && w.last_h != rate.h {
+                    min_f32(rate.h / w.last_h, 4.0)
+                } else {
+                    1.0
+                };
+                let (w_slide, w_roll, w_spin) = if warm_scale == 1.0 {
+                    (w.slide, w.roll, w.spin)
+                } else {
+                    (
+                        (w.slide * warm_scale).flush_subnormal(),
+                        (w.roll * warm_scale).flush_subnormal(),
+                        flush_subnormal_f32(w.spin * warm_scale),
+                    )
+                };
                 let mut c = Contact {
                     normal: m.normal,
                     measure: da.enable_hit_events || db.enable_hit_events,
@@ -3939,6 +4281,8 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                     rolling: max_f32(da.rolling_resistance, db.rolling_resistance),
                     twist: max_f32(da.twist_resistance, db.twist_resistance),
                     speed: da.tangent_speed - db.tangent_speed,
+                    rad_a: rolling_skin_radius(shapes.0),
+                    rad_b: rolling_skin_radius(shapes.1),
                     paired: m.point_count == 4
                         && (cap
                             || corners
@@ -3946,9 +4290,9 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                                     p.feature_id.0 & 0xffff00ff == 0x100f0 + i as u32
                                 })),
                     count: m.point_count as usize,
-                    tangent: w.slide,
-                    roll: w.roll,
-                    spin: w.spin,
+                    tangent: w_slide,
+                    roll: w_roll,
+                    spin: w_spin,
                     ..Default::default()
                 };
                 if CUSTOM {
@@ -3976,7 +4320,11 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                         local(da, v.local_anchor_a, ba.center, id_a),
                         local(db, v.local_anchor_b, bb.center, id_b),
                     ];
-                    c.points[l].lambda = w.lambda[l];
+                    c.points[l].lambda = if warm_scale == 1.0 {
+                        w.lambda[l]
+                    } else {
+                        flush_subnormal_f32(w.lambda[l] * warm_scale)
+                    };
                 }
                 // Static planes have zero response. Measure the finite COM
                 // against the plane directly so a distant anchor cannot erase
@@ -3997,6 +4345,19 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                     }
                 }
                 c.prepare(&a, &b, base, soft, pa.is_static, pa.iso_inv_i, pb.iso_inv_i);
+                if c.measure || c.restitution > 0.0 {
+                    // Capture tick-start per-point approach speed BEFORE integrate_velocity
+                    // and Warm so resting contacts have incoming == 0 and graph color order
+                    // cannot pollute impact speeds.
+                    let va = s.state(sa);
+                    let vb = s.state(sb);
+                    let n = c.normal;
+                    for pt in &mut c.points[..c.count] {
+                        let v_a = va.lin_vel + va.ang_vel.cross(pt.ra);
+                        let v_b = vb.lin_vel + vb.ang_vel.cross(pt.rb);
+                        pt.incoming = max_f32(0.0, -n.dot(v_b - v_a));
+                    }
+                }
                 batch.bounce |= c.restitution > 0.;
                 if let View::Contact(p) = batch.data.view() {
                     if t == 0 {
@@ -4219,8 +4580,9 @@ impl<const W: usize> Pack<W> {
                     for (p, slot) in pairs.iter_mut().zip(map) {
                         if slot.batch != usize::MAX {
                             if let Some(w) = p.inline_warm_mut() {
-                                let first = &batches[slot.batch].data.first;
-                                let ok = first.write_warm(slot.lane, w);
+                                let batch = &batches[slot.batch];
+                                let first = &batch.data.first;
+                                let ok = first.write_warm(slot.lane, batch.h.0[slot.lane], w);
                                 slot.valid = Some(ok);
                                 let peak = first.peak.0[slot.lane];
                                 let speed = if first.any_measure {
@@ -4282,13 +4644,14 @@ impl<const W: usize, D: Rows<W>> Storage<W, D> {
                             speed = max_f32(speed, cold.approach.0[i]);
                         }
                     } else {
+                        let lane_h = b.h.0[i];
                         for (w, c) in s
                             .contacts
                             .warm_mut(k)
                             .iter_mut()
                             .zip(::core::iter::once(&data.first).chain(&data.extra))
                         {
-                            valid &= c.write_warm(i, w);
+                            valid &= c.write_warm(i, lane_h, w);
                             peak = max_f32(peak, c.peak.0[i]);
                             if c.any_measure
                                 && let Some(cold) = c.cold.as_deref()
@@ -4326,10 +4689,12 @@ impl<const W: usize, D: Rows<W>> Storage<W, D> {
                         );
                     }
                 } else {
+                    let lane_h = b.h.0[i];
                     let (cache, peak) = match b.data.view() {
                         View::Spherical(j) => (
                             Cache {
                                 linear: j.linear.get(i),
+                                last_h: lane_h,
                                 ..Default::default()
                             },
                             j.peaks.lanes[i],
@@ -4346,6 +4711,7 @@ impl<const W: usize, D: Rows<W>> Storage<W, D> {
                                     angular: j.angular,
                                     rows: j.rows,
                                     phase: j.phase,
+                                    last_h: lane_h,
                                 },
                                 joints.anchors.peaks.lanes[i],
                             )
@@ -4587,6 +4953,10 @@ impl<const W: usize, D: Rows<W>> SimdDispatch for Overflow<'_, '_, W, D> {
 struct Context<'a, P> {
     #[cfg(feature = "articulation")]
     policy: trees::Policy<'a>,
+    #[cfg(feature = "articulation")]
+    awake_bvh: &'a DynamicBvh4_3d,
+    #[cfg(feature = "articulation")]
+    inactive_bvh: &'a DynamicBvh4_3d,
     tracks: &'a mut Tracks,
     prepared: &'a mut Preparation<P>,
     profile: &'a mut StepProfile3d,
@@ -4606,7 +4976,7 @@ impl<P: WorldPos3> Context<'_, P> {
         // Select once before entering substep and iteration loops. The rigid-only
         // specialization contains no custom constraint calls or runtime checks.
         #[cfg(feature = "articulation")]
-        if !self.s.trees.is_empty() {
+        if self.s.trees.any_awake() {
             return self.run_stages::<W, true, true>(level, pack);
         }
         if self.s.custom.is_empty() {
@@ -4722,7 +5092,10 @@ impl<P: WorldPos3> Context<'_, P> {
         let iters = self.budget.iter().map(|r| r.iters).max().unwrap_or(1);
         #[cfg(feature = "articulation")]
         let (steps, iters) = if TREES {
-            (s.trees.steps, iters.max(1 + cfg.extra_solver_iterations))
+            (
+                steps.max(s.trees.steps),
+                iters.max(1 + cfg.extra_solver_iterations),
+            )
         } else {
             (steps, iters)
         };
@@ -5082,6 +5455,7 @@ impl<P: WorldPos3> Context<'_, P> {
                         }
                         if any_bounce {
                             dispatch_pass!(Finish, step, 0);
+                            dispatch_pass!(Finish, step, 1);
                         }
                     }
                     Ok(())
@@ -5119,26 +5493,38 @@ impl<P: WorldPos3> Context<'_, P> {
             if TREES {
                 if step != 0 {
                     s.refresh_link_passage()?;
-                    s.tree_rows(self.policy, false)?;
+                    s.tree_rows_with_bvh(
+                        self.awake_bvh,
+                        self.inactive_bvh,
+                        self.policy,
+                        false,
+                        false,
+                    )?;
                 }
-                s.prepare_trees(self.graph)?;
+                s.prepare_trees(step, self.graph)?;
             }
             let awake = &mut s.sets.awake_set;
+            let custom_blocks = &mut s.custom;
+            #[cfg(feature = "articulation")]
+            let trees = &mut s.trees;
+            let tick = s.tick;
             let mut run = |contacts: &mut Storage<W, Patches<W>>,
                            spherical: &mut Storage<W, Anchors<W>>,
                            joints: &mut Storage<W, Joints<W>>,
                            states: &mut [BodyState3d],
                            read: &[BodyState3d],
+                           #[cfg(feature = "articulation")] trees: &mut trees::Trees<P>,
                            pass: Pass,
                            iter: u32|
              -> Res {
                 // Scalar blocks execute serially in the matching overflow stage.
                 let mut dynamic_done = false;
+                let run_custom = CUSTOM && !(pass == Pass::Finish && iter != 0);
                 let mut custom = |states: &mut [BodyState3d], ground| {
-                    s.custom.run(
+                    custom_blocks.run(
                         states,
                         &awake.sims,
-                        s.tick,
+                        tick,
                         step,
                         iter,
                         match pass {
@@ -5155,16 +5541,15 @@ impl<P: WorldPos3> Context<'_, P> {
                 let mut cursor = 0;
                 #[cfg(feature = "articulation")]
                 let mut tree_pass = |states: &mut [BodyState3d], stage| -> Res {
-                    if TREES && matches!(pass, Pass::Warm | Pass::Push) {
-                        s.trees
-                            .run_until(&mut cursor, stage, states, cfg, pass == Pass::Warm)?;
+                    if TREES {
+                        trees.run_until(&mut cursor, stage, states, cfg, pass, iter)?;
                     }
                     Ok(())
                 };
                 for r in &pack.runs {
                     #[cfg(feature = "articulation")]
                     tree_pass(states, r.stage)?;
-                    if CUSTOM
+                    if run_custom
                         && !dynamic_done
                         && r.stage > baryx_core::disjoint::DYNAMIC_COLOR_COUNT
                     {
@@ -5177,7 +5562,8 @@ impl<P: WorldPos3> Context<'_, P> {
                     }
                     if pass == Pass::Finish
                         && (r.kind != Kind::Contact
-                            || !contacts.items[r.first..r.end].iter().any(|c| c.bounce))
+                            || (iter == 0
+                                && !contacts.items[r.first..r.end].iter().any(|c| c.bounce)))
                     {
                         continue;
                     }
@@ -5210,7 +5596,7 @@ impl<P: WorldPos3> Context<'_, P> {
                 }
                 #[cfg(feature = "articulation")]
                 tree_pass(states, usize::MAX)?;
-                if CUSTOM {
+                if run_custom {
                     if !dynamic_done {
                         custom(states, false)?;
                     }
@@ -5252,6 +5638,8 @@ impl<P: WorldPos3> Context<'_, P> {
                     &mut pack.joints,
                     &mut awake.states,
                     read,
+                    #[cfg(feature = "articulation")]
+                    trees,
                     Pass::Warm,
                     0,
                 )?;
@@ -5276,6 +5664,8 @@ impl<P: WorldPos3> Context<'_, P> {
                     &mut pack.joints,
                     &mut awake.states,
                     read,
+                    #[cfg(feature = "articulation")]
+                    trees,
                     Pass::Push,
                     i,
                 )?;
@@ -5365,6 +5755,10 @@ impl<P: WorldPos3> Context<'_, P> {
                     self.tracks.samples[end - 1] = (v.delta_pos, v.delta_rot);
                 }
             }
+            #[cfg(feature = "articulation")]
+            if TREES {
+                trees.integrate_poses(step, &awake.states)?;
+            }
             for i in 0..iters {
                 run(
                     &mut pack.contacts,
@@ -5372,6 +5766,8 @@ impl<P: WorldPos3> Context<'_, P> {
                     &mut pack.joints,
                     &mut awake.states,
                     read,
+                    #[cfg(feature = "articulation")]
+                    trees,
                     Pass::Relax,
                     i,
                 )?;
@@ -5382,12 +5778,31 @@ impl<P: WorldPos3> Context<'_, P> {
                 &mut pack.joints,
                 &mut awake.states,
                 read,
+                #[cfg(feature = "articulation")]
+                trees,
                 Pass::Finish,
                 0,
             )?;
             #[cfg(feature = "articulation")]
+            let any_bounce_finish = pack.any_bounce || (TREES && trees.any_bounced);
+            #[cfg(not(feature = "articulation"))]
+            let any_bounce_finish = pack.any_bounce;
+            if any_bounce_finish {
+                run(
+                    &mut pack.contacts,
+                    &mut pack.spherical,
+                    &mut pack.joints,
+                    &mut awake.states,
+                    read,
+                    #[cfg(feature = "articulation")]
+                    trees,
+                    Pass::Finish,
+                    1,
+                )?;
+            }
+            #[cfg(feature = "articulation")]
             if TREES {
-                s.trees.finish(self.events)?;
+                trees.commit_substep(self.events)?;
             }
         }
         self.profile.mark(5);
@@ -5475,29 +5890,18 @@ impl<P: WorldPos3> World3dCore<P> {
     ) -> Res {
         #[cfg(feature = "articulation")]
         if !self.s.trees.is_empty() {
-            self.s.tree_rows(policy, true)?;
-            self.wake_tree_contacts()?;
             self.preflight_trees(dt)?;
         }
         let s = &mut self.s;
         let cfg = s.config;
-        #[cfg(feature = "articulation")]
-        let cfg = if s.trees.is_empty() {
-            cfg
-        } else {
-            SolverConfig {
-                extra_substeps: s.trees.steps - cfg.substeps,
-                ..cfg
-            }
-        };
         let g = &mut self.islands;
         let graph = &mut self.solver.graph;
         let topology = &mut self.solver.prepared.topology;
-        // Custom blocks and articulated rows can reserve colors independently
+        // Custom blocks and awake articulated rows can reserve colors independently
         // of rigid endpoints. Rebuild throughout those epochs and on exit.
         let cacheable = s.custom.is_empty();
         #[cfg(feature = "articulation")]
-        let cacheable = cacheable && s.trees.is_empty();
+        let cacheable = cacheable && !s.trees.any_awake();
         let reuse =
             topology.refresh(s, self.broad.persistent_contacts)? && cacheable && !self.broad.relink;
         if !reuse {
@@ -5561,6 +5965,11 @@ impl<P: WorldPos3> World3dCore<P> {
             for b in &s.sets.awake_set.sims {
                 request(b.id, b.steps, b.iters);
             }
+        }
+        #[cfg(feature = "articulation")]
+        if s.trees.any_awake() {
+            s.trees
+                .sync_body_budgets(cfg, |id, extra| request(id, extra, 0));
         }
         if !reuse {
             for (k, p) in topology.contacts.iter().enumerate() {
@@ -5745,7 +6154,6 @@ impl<P: WorldPos3> World3dCore<P> {
                             h,
                             steps,
                             iters: y + 1,
-                            offset: Vec3::ZERO,
                             linear: gravity * b.gravity_scale + product(b.force, inv_mass),
                             angular: inv_i.mul_vec3(b.torque),
                             inv_i,
@@ -5753,6 +6161,7 @@ impl<P: WorldPos3> World3dCore<P> {
                             rot_epoch: 0,
                             bits,
                             kinematic,
+                            bullet: slot.flags() & body_flags::IS_BULLET != 0,
                             rotating,
                         };
                         if let Some((p, q)) = b.target
@@ -5837,7 +6246,6 @@ impl<P: WorldPos3> World3dCore<P> {
                     h,
                     steps,
                     iters: y + 1,
-                    offset: Vec3::ZERO,
                     linear: gravity * b.gravity_scale + product(b.force, inv_mass),
                     angular: inv_i.mul_vec3(b.torque),
                     inv_i,
@@ -5845,6 +6253,7 @@ impl<P: WorldPos3> World3dCore<P> {
                     rot_epoch: 0,
                     bits,
                     kinematic,
+                    bullet: slot.flags() & body_flags::IS_BULLET != 0,
                     rotating,
                 };
                 if let Some((p, q)) = b.target
@@ -5910,6 +6319,10 @@ impl<P: WorldPos3> World3dCore<P> {
         let ctx = Context {
             #[cfg(feature = "articulation")]
             policy,
+            #[cfg(feature = "articulation")]
+            awake_bvh: &self.awake,
+            #[cfg(feature = "articulation")]
+            inactive_bvh: &self.inactive,
             tracks,
             prepared,
             islands: g,
@@ -5933,6 +6346,9 @@ impl<P: WorldPos3> World3dCore<P> {
         self.commit_breakage()?;
         #[cfg(feature = "articulation")]
         if !self.s.trees.is_empty() {
+            self.s
+                .trees
+                .finish_tick(dt, self.s.config, self.s.gravity)?;
             self.commit_tree_wakes()?;
         }
         Ok(())
@@ -6124,6 +6540,56 @@ mod tests {
         let [x, y] = normal_block(s, one, one, one, one, one);
         assert_eq!(x.lanes::<4>(), [0.5; 4]);
         assert_eq!(y.lanes::<4>(), [0.5; 4]);
+    }
+    #[test]
+    fn m2_02_block_lcp_f32_rounding_counterexample_never_drops_support() {
+        // Exact f32 counterexample from M2-02 where interior and single-row rounding
+        // previously caused both normal impulses to drop to (0, 0).
+        fn run_with<S: Simd>(s: S) -> (f32, f32) {
+            let [p, q] = normal_block(
+                s,
+                X::splat(s, 73.67348),
+                X::splat(s, 54.841255),
+                X::splat(s, 67.70228),
+                X::splat(s, 8.78519),
+                X::splat(s, 6.539543),
+            );
+            (p.lanes::<4>()[0], q.lanes::<4>()[0])
+        }
+        let scalar = run_with(Scalar4Token);
+        assert!(
+            scalar.0 > 0.1 && scalar.0 < 0.13 && scalar.1 >= 0.0,
+            "unexpected LCP solution: {scalar:?}"
+        );
+        let res0 = 73.67348 * scalar.0 + 54.841255 * scalar.1 - 8.78519;
+        let res1 = 54.841255 * scalar.0 + 67.70228 * scalar.1 - 6.539543;
+        assert!(
+            abs_f32(res0) < 1e-4 && res1 >= -1e-4,
+            "res=({res0}, {res1})"
+        );
+        struct Parity;
+        impl SimdDispatch for Parity {
+            type Output = (f32, f32);
+            fn call<S: Simd>(self, s: S) -> (f32, f32) {
+                let [p, q] = normal_block(
+                    s,
+                    X::splat(s, 73.67348),
+                    X::splat(s, 54.841255),
+                    X::splat(s, 67.70228),
+                    X::splat(s, 8.78519),
+                    X::splat(s, 6.539543),
+                );
+                let mut pb = [0.; 8];
+                let mut qb = [0.; 8];
+                s.store_f32s(p.1, &mut pb[..S::LANES]);
+                s.store_f32s(q.1, &mut qb[..S::LANES]);
+                (pb[0], qb[0])
+            }
+        }
+        for mode in [SimdMode::Scalar4, SimdMode::Wide4, SimdMode::Auto] {
+            let out = dispatch_simd(SimdLevel::resolve(mode), Parity);
+            assert_eq!(out, scalar, "SIMD parity mismatch for {mode:?}");
+        }
     }
     #[test]
     fn prepare_counts_logical_rows_including_overflow() {
