@@ -1,7 +1,9 @@
 //! Deterministic 2D narrowphase contact manifolds, Sutherland-Hodgman clipping, persistent
 //! `FeatureId` matching, and ghost-vertex `ChainSegment2d` filtering (ADR-0006).
 
-use baryx_foundation::math::{Transform2, Vec2, abs_f32, clamp_f32, max_f32, min_f32, sqrt_f32};
+use baryx_foundation::math::{
+    Transform2, Vec2, abs_f32, clamp_f32, clamp_f64, max_f32, min_f32, sqrt_f32,
+};
 
 use crate::shape::{Capsule2d, ChainSegment2d, Circle2d, ConvexPolygon2d, Segment2d, Shape2d};
 
@@ -472,6 +474,8 @@ struct ClipVertex2d {
     id: u8,
 }
 
+const SIDE_CLIP_TOL: f32 = 1.0e-5;
+
 fn clip_segment_to_line(
     input: [ClipVertex2d; 2],
     normal: Vec2,
@@ -482,15 +486,15 @@ fn clip_segment_to_line(
     let d0 = normal.dot(input[0].v) - offset;
     let d1 = normal.dot(input[1].v) - offset;
 
-    if d0 <= 0.0 {
+    if d0 <= SIDE_CLIP_TOL {
         out[count] = input[0];
         count += 1;
     }
-    if d1 <= 0.0 {
+    if d1 <= SIDE_CLIP_TOL {
         out[count] = input[1];
         count += 1;
     }
-    if (d0 * d1) < 0.0 && count < 2 {
+    if (d0 > SIDE_CLIP_TOL) != (d1 > SIDE_CLIP_TOL) && count < 2 {
         let denom = d0 - d1;
         let t = if abs_f32(denom) > 1.0e-20 {
             clamp_f32(d0 / denom, 0.0, 1.0)
@@ -498,7 +502,11 @@ fn clip_segment_to_line(
             0.5
         };
         let v = input[0].v + (input[1].v - input[0].v) * t;
-        let id = if d0 > 0.0 { input[0].id } else { input[1].id };
+        let id = if d0 > SIDE_CLIP_TOL {
+            input[0].id
+        } else {
+            input[1].id
+        };
         out[count] = ClipVertex2d { v, id };
         count += 1;
     }
@@ -562,9 +570,46 @@ fn collide_polygons(
         },
     ];
 
-    // Box2D v3 speculative vertex-vertex normal override: when cores are separated beyond
-    // `0.1 * linear_slop` and the closest pair between reference and incident edges lies on two
-    // endpoints, use the exact diagonal vertex-vertex normal instead of a grazing face normal.
+    // Clip incident edge against reference side planes FIRST (tangent points from v1 to v2).
+    // Supports both 2-point face contacts and 1-point vertex-touching contacts, with `SIDE_CLIP_TOL`
+    // keeping aligned 1-ULP-shifted boxes at 2 stable contact points (Box2D #868).
+    let tangent = (v2 - v1).normalize_or_zero();
+    let neg_side = -tangent.dot(v1);
+    let pos_side = tangent.dot(v2);
+
+    let (clip1, n1) = clip_segment_to_line(inc_seg, -tangent, neg_side);
+    let (clip2, n2) = if n1 == 2 {
+        clip_segment_to_line(clip1, tangent, pos_side)
+    } else if n1 == 1 {
+        if tangent.dot(clip1[0].v) - pos_side <= SIDE_CLIP_TOL {
+            (clip1, 1)
+        } else {
+            (clip1, 0)
+        }
+    } else {
+        (clip1, 0)
+    };
+
+    let ref_offset = ref_n.dot(v1);
+    let mut m = Manifold2d {
+        normal: ref_n,
+        point_count: 0,
+        ..Manifold2d::default()
+    };
+    for cv in &clip2[..n2] {
+        let sep = ref_n.dot(cv.v) - ref_offset - total_radius;
+        if sep <= speculative {
+            let p_inc = cv.v - ref_n * inc_poly.radius;
+            let p_ref = cv.v - ref_n * (sep + inc_poly.radius);
+            let fid = FeatureId::new(ref_face as u8, cv.id, false);
+            m.points[m.point_count as usize] = make_point(ref_tf, inc_tf, p_ref, p_inc, sep, fid);
+            m.point_count += 1;
+        }
+    }
+
+    // Box2D v3 speculative vertex-vertex normal override: run AFTER edge clipping so flush or
+    // 1-ULP-shifted aligned boxes keep their 2-point face manifold, overriding ONLY when true
+    // disjoint corner distance beats clipped face separation (or clipping produced 0 points).
     const SPECULATIVE_VV_SLOP: f32 = 0.0005;
     if max_f32(sep_a, sep_b) > SPECULATIVE_VV_SLOP {
         let (pa, pb, t1, t2) =
@@ -573,8 +618,16 @@ fn collide_polygons(
         if dist_sq > max_sep * max_sep {
             return Manifold2d::default();
         }
-        if (t1 == 0.0 || t1 == 1.0) && (t2 == 0.0 || t2 == 1.0) {
-            let dist = sqrt_f32(dist_sq);
+        let dist = sqrt_f32(dist_sq);
+        let vv_sep = dist - total_radius;
+        let mut min_clip_sep = f32::INFINITY;
+        for pt in m.points() {
+            min_clip_sep = min_f32(min_clip_sep, pt.separation);
+        }
+        if vv_sep + SPECULATIVE_VV_SLOP < min_clip_sep
+            && (t1 == 0.0 || t1 == 1.0)
+            && (t2 == 0.0 || t2 == 1.0)
+        {
             let normal = if dist > 1.0e-7 {
                 (pb - pa) * (1.0 / dist)
             } else {
@@ -600,48 +653,13 @@ fn collide_polygons(
                 inc_tf,
                 pa + normal * ref_poly.radius,
                 pb - normal * inc_poly.radius,
-                dist - total_radius,
+                vv_sep,
                 FeatureId::new(ref_vid, inc_vid, false),
             );
             return if flip { rm.flip() } else { rm };
         }
     }
 
-    // Clip incident edge against reference side planes (tangent points from v1 to v2).
-    // Supports both 2-point face contacts and 1-point vertex-touching contacts.
-    let tangent = (v2 - v1).normalize_or_zero();
-    let neg_side = -tangent.dot(v1);
-    let pos_side = tangent.dot(v2);
-
-    let (clip1, n1) = clip_segment_to_line(inc_seg, -tangent, neg_side);
-    let (clip2, n2) = if n1 == 2 {
-        clip_segment_to_line(clip1, tangent, pos_side)
-    } else if n1 == 1 {
-        if tangent.dot(clip1[0].v) - pos_side <= 0.0 {
-            (clip1, 1)
-        } else {
-            (clip1, 0)
-        }
-    } else {
-        (clip1, 0)
-    };
-
-    let ref_offset = ref_n.dot(v1);
-    let mut m = Manifold2d {
-        normal: ref_n,
-        point_count: 0,
-        ..Manifold2d::default()
-    };
-    for cv in &clip2[..n2] {
-        let sep = ref_n.dot(cv.v) - ref_offset - total_radius;
-        if sep <= speculative {
-            let p_inc = cv.v - ref_n * inc_poly.radius;
-            let p_ref = cv.v - ref_n * (sep + inc_poly.radius);
-            let fid = FeatureId::new(ref_face as u8, cv.id, false);
-            m.points[m.point_count as usize] = make_point(ref_tf, inc_tf, p_ref, p_inc, sep, fid);
-            m.point_count += 1;
-        }
-    }
     if m.point_count > 0 {
         return if flip { m.flip() } else { m };
     }
@@ -712,82 +730,112 @@ fn closest_point_on_segment(a: Vec2, b: Vec2, p: Vec2) -> (Vec2, f32) {
     (a + ab * t, t)
 }
 
+#[inline]
+fn closest_point_on_segment_f64(
+    ax: f64,
+    ay: f64,
+    dx: f64,
+    dy: f64,
+    len_sq: f64,
+    px: f64,
+    py: f64,
+) -> (f64, f64, f64) {
+    if len_sq <= 1.0e-20 {
+        return (ax, ay, 0.0);
+    }
+    let t = clamp_f64(((px - ax) * dx + (py - ay) * dy) / len_sq, 0.0, 1.0);
+    (ax + dx * t, ay + dy * t, t)
+}
+
 /// Exact cancellation-free closest points `(pa, pb)` and segment parameters `(s, t)` in `[0, 1]`
 /// between two 2D segments `[a0, a1]` and `[b0, b1]`.
+///
+/// Tests exact `f64` non-zero cross-product intersection before falling back to endpoint
+/// candidates so arbitrarily shallow crossing segments are never dismissed as parallel.
 fn closest_points_segments_2d_params(
     a0: Vec2,
     a1: Vec2,
     b0: Vec2,
     b1: Vec2,
 ) -> (Vec2, Vec2, f32, f32) {
-    let d1 = a1 - a0;
-    let d2 = b1 - b0;
-    let a = d1.dot(d1);
-    let e = d2.dot(d2);
+    let (a0x, a0y) = (f64::from(a0.x), f64::from(a0.y));
+    let (a1x, a1y) = (f64::from(a1.x), f64::from(a1.y));
+    let (b0x, b0y) = (f64::from(b0.x), f64::from(b0.y));
+    let (b1x, b1y) = (f64::from(b1.x), f64::from(b1.y));
+    let (d1x, d1y) = (a1x - a0x, a1y - a0y);
+    let (d2x, d2y) = (b1x - b0x, b1y - b0y);
+    let a = d1x * d1x + d1y * d1y;
+    let e = d2x * d2x + d2y * d2y;
 
     if a <= 1.0e-20 && e <= 1.0e-20 {
         return (a0, b0, 0.0, 0.0);
     }
     if a <= 1.0e-20 {
-        let (pb, t) = closest_point_on_segment(b0, b1, a0);
-        return (a0, pb, 0.0, t);
+        let (pbx, pby, t) = closest_point_on_segment_f64(b0x, b0y, d2x, d2y, e, a0x, a0y);
+        return (a0, Vec2::new(pbx as f32, pby as f32), 0.0, t as f32);
     }
     if e <= 1.0e-20 {
-        let (pa, s) = closest_point_on_segment(a0, a1, b0);
-        return (pa, b0, s, 0.0);
+        let (pax, pay, s) = closest_point_on_segment_f64(a0x, a0y, d1x, d1y, a, b0x, b0y);
+        return (Vec2::new(pax as f32, pay as f32), b0, s as f32, 0.0);
     }
 
-    // Direct 2D cross-product intersection test (scale-invariant parallel tolerance `1e-12 * a * e`).
-    let cross = d1.perp_dot(d2);
-    if (cross * cross) > (1.0e-12 * a * e) {
-        let r = b0 - a0;
-        let inv_cross = 1.0 / cross;
-        let s = r.perp_dot(d2) * inv_cross;
-        let t = r.perp_dot(d1) * inv_cross;
+    // Exact f64 cross-product intersection test (mirrors 3D `closest_segments`):
+    // any non-zero cross product with interior `(s, t) in [0, 1]^2` is a true crossing.
+    let cross = d1x * d2y - d1y * d2x;
+    if cross != 0.0 {
+        let rx = b0x - a0x;
+        let ry = b0y - a0y;
+        let s = (rx * d2y - ry * d2x) / cross;
+        let t = (rx * d1y - ry * d1x) / cross;
         if (0.0..=1.0).contains(&s) && (0.0..=1.0).contains(&t) {
-            let p = a0 + d1 * s;
-            return (p, p, s, t);
+            let p = Vec2::new((a0x + d1x * s) as f32, (a0y + d1y * s) as f32);
+            return (p, p, s as f32, t as f32);
         }
     }
 
     // Non-intersecting or parallel 2D segments attain minimum distance at one of the 4 endpoints.
-    let (pb0, tb0) = closest_point_on_segment(b0, b1, a0);
-    let mut best_pa = a0;
-    let mut best_pb = pb0;
-    let mut best_s = 0.0f32;
+    let (pb0x, pb0y, tb0) = closest_point_on_segment_f64(b0x, b0y, d2x, d2y, e, a0x, a0y);
+    let mut best_pa = (a0x, a0y);
+    let mut best_pb = (pb0x, pb0y);
+    let mut best_s = 0.0f64;
     let mut best_t = tb0;
-    let mut best_dsq = (pb0 - a0).length_squared();
+    let mut best_dsq = (pb0x - a0x) * (pb0x - a0x) + (pb0y - a0y) * (pb0y - a0y);
 
-    let (pb1, tb1) = closest_point_on_segment(b0, b1, a1);
-    let d1_sq = (pb1 - a1).length_squared();
+    let (pb1x, pb1y, tb1) = closest_point_on_segment_f64(b0x, b0y, d2x, d2y, e, a1x, a1y);
+    let d1_sq = (pb1x - a1x) * (pb1x - a1x) + (pb1y - a1y) * (pb1y - a1y);
     if d1_sq < best_dsq {
         best_dsq = d1_sq;
-        best_pa = a1;
-        best_pb = pb1;
+        best_pa = (a1x, a1y);
+        best_pb = (pb1x, pb1y);
         best_s = 1.0;
         best_t = tb1;
     }
 
-    let (pa0, sa0) = closest_point_on_segment(a0, a1, b0);
-    let d2_sq = (b0 - pa0).length_squared();
+    let (pa0x, pa0y, sa0) = closest_point_on_segment_f64(a0x, a0y, d1x, d1y, a, b0x, b0y);
+    let d2_sq = (b0x - pa0x) * (b0x - pa0x) + (b0y - pa0y) * (b0y - pa0y);
     if d2_sq < best_dsq {
         best_dsq = d2_sq;
-        best_pa = pa0;
-        best_pb = b0;
+        best_pa = (pa0x, pa0y);
+        best_pb = (b0x, b0y);
         best_s = sa0;
         best_t = 0.0;
     }
 
-    let (pa1, sa1) = closest_point_on_segment(a0, a1, b1);
-    let d3_sq = (b1 - pa1).length_squared();
+    let (pa1x, pa1y, sa1) = closest_point_on_segment_f64(a0x, a0y, d1x, d1y, a, b1x, b1y);
+    let d3_sq = (b1x - pa1x) * (b1x - pa1x) + (b1y - pa1y) * (b1y - pa1y);
     if d3_sq < best_dsq {
-        best_pa = pa1;
-        best_pb = b1;
+        best_pa = (pa1x, pa1y);
+        best_pb = (b1x, b1y);
         best_s = sa1;
         best_t = 1.0;
     }
 
-    (best_pa, best_pb, best_s, best_t)
+    (
+        Vec2::new(best_pa.0 as f32, best_pa.1 as f32),
+        Vec2::new(best_pb.0 as f32, best_pb.1 as f32),
+        best_s as f32,
+        best_t as f32,
+    )
 }
 
 /// Exact cancellation-free closest points `(pa, pb)` between two 2D segments `[a0, a1]` and `[b0, b1]`.
@@ -886,8 +934,10 @@ fn collide_capsules(
     let len1_sq = d1.length_squared();
     let len2_sq = d2.length_squared();
     if len1_sq > 1.0e-10 && len2_sq > 1.0e-10 {
-        let cross = d1.perp_dot(d2);
-        if (dist > 1.0e-7 || cross == 0.0) && (cross * cross) <= (1.0e-4 * len1_sq * len2_sq) {
+        let cross = f64::from(d1.x) * f64::from(d2.y) - f64::from(d1.y) * f64::from(d2.x);
+        if (dist > 1.0e-7 || cross == 0.0)
+            && (cross * cross) <= (1.0e-4 * f64::from(len1_sq) * f64::from(len2_sq))
+        {
             let len1 = sqrt_f32(len1_sq);
             let u_a = d1 * (1.0 / len1);
             let u0 = (b0 - a0).dot(u_a);
@@ -1339,27 +1389,27 @@ impl ChainParams {
         let normal1 = Vec2::new(-edge1.y, edge1.x);
 
         let e0 = p1 - ghost1;
-        let has_prev = e0.length_squared() > 1.0e-10;
-        let (normal0, convex1) = if has_prev {
+        let (normal0, convex1) = if e0.length_squared() > 1.0e-10 {
             let edge0 = e0.normalize_or_zero();
             (
                 Vec2::new(-edge0.y, edge0.x),
                 edge0.perp_dot(edge1) <= -CHAIN_CONVEX_TOL,
             )
         } else {
-            (normal1, false)
+            // Degenerate `ghost1 == a` behaves as a perpendicular convex end cap (`ghost1 = a - normal1`).
+            (-edge1, true)
         };
 
         let e2 = ghost2 - p2;
-        let has_next = e2.length_squared() > 1.0e-10;
-        let (normal2, convex2) = if has_next {
+        let (normal2, convex2) = if e2.length_squared() > 1.0e-10 {
             let edge2 = e2.normalize_or_zero();
             (
                 Vec2::new(-edge2.y, edge2.x),
                 edge1.perp_dot(edge2) <= -CHAIN_CONVEX_TOL,
             )
         } else {
-            (normal1, false)
+            // Degenerate `ghost2 == b` behaves as a perpendicular convex end cap (`ghost2 = b - normal1`).
+            (edge1, true)
         };
 
         Some(Self {
@@ -1479,6 +1529,7 @@ fn collide_chain_circle(
     tf_b: Transform2,
     speculative: f32,
 ) -> Manifold2d {
+    let chain = chain.sanitized();
     let center = world_to_local(tf_a, local_to_world(tf_b, circle.center));
     let edge = chain.b - chain.a;
     let prev = chain.a - chain.ghost1;
@@ -1534,7 +1585,7 @@ fn clip_chain_pair(
     let (clip2, n2) = if n1 == 2 {
         clip_segment_to_line(clip1, tangent, pos_side)
     } else if n1 == 1 {
-        if tangent.dot(clip1[0].v) - pos_side <= 0.0 {
+        if tangent.dot(clip1[0].v) - pos_side <= SIDE_CLIP_TOL {
             (clip1, 1)
         } else {
             (clip1, 0)
@@ -1678,6 +1729,7 @@ fn collide_chain_convex(
     radius_b: f32,
     speculative: f32,
 ) -> Manifold2d {
+    let chain = chain.sanitized();
     let Some(params) = ChainParams::new(chain.ghost1, chain.a, chain.b, chain.ghost2) else {
         return Manifold2d::default();
     };

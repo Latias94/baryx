@@ -535,6 +535,30 @@ fn solve_limit(
     *cache - old
 }
 
+// Upper-only unilateral row used by zero-lower-bound slack distance ropes (`min_length == 0`).
+#[allow(clippy::too_many_arguments)]
+fn solve_upper_limit(
+    cache: &mut f32,
+    speed: f32,
+    mass: f32,
+    upper_gap: f32,
+    soft: Softness,
+    h: f32,
+    use_bias: bool,
+) -> f32 {
+    let old = *cache;
+    let free = old - mass * speed;
+    let upper = if upper_gap >= 0.0 {
+        (-free) - mass * (upper_gap / h)
+    } else if use_bias {
+        soft.mass_scale * ((-free) - mass * (soft.bias_rate * upper_gap))
+    } else {
+        -free
+    };
+    *cache = -max_f32(upper, 0.0);
+    *cache - old
+}
+
 pub(crate) fn rigid_softness(h: f32) -> Softness {
     // Box2D v3 constraint tuning, capped at a quarter of the substep frequency.
     Softness::from_hertz_zeta_with_cap(60.0, 2.0, h, 0.25)
@@ -664,16 +688,21 @@ impl PreparedJoint2d {
                 let d = (dc + r_b) - r_a;
                 let cur_len = d.length();
                 if min_length < max_length
-                    && ((min_length..=max_length).contains(&cur_len)
+                    && ((min_length == 0.0 && cur_len <= max_length)
+                        || (min_length..=max_length).contains(&cur_len)
                         || !active_limit(self.linear_impulse.x, cur_len, min_length, max_length))
                 {
+                    self.linear_impulse = Vec2::ZERO;
+                    return;
+                }
+                if cur_len <= 1.0e-6 && min_length == 0.0 {
                     self.linear_impulse = Vec2::ZERO;
                     return;
                 }
                 let axis = if cur_len > 1.0e-6 {
                     d * (1.0 / cur_len)
                 } else {
-                    Vec2::X
+                    (sa.delta_rot * self.base_q_a).normalize().rotate(Vec2::X)
                 };
                 let p = axis * self.linear_impulse.x;
                 sa.lin_vel -= p * self.inv_mass_a;
@@ -851,10 +880,31 @@ impl PreparedJoint2d {
             } => {
                 let d = (dc + r_b) - r_a;
                 let cur_len = d.length();
+                let va = sa.lin_vel + Vec2::new(-sa.ang_vel * r_a.y, sa.ang_vel * r_a.x);
+                let vb = sb.lin_vel + Vec2::new(-sb.ang_vel * r_b.y, sb.ang_vel * r_b.x);
+                let rel_v = vb - va;
+                let zero_slack = min_length == 0.0 && min_length < max_length;
                 let axis = if cur_len > 1.0e-6 {
                     d * (1.0 / cur_len)
+                } else if zero_slack {
+                    // Coincident endpoints on a zero-lower-bound slack rope have no radial
+                    // direction: stay inactive unless free substep motion exceeds `max_length`,
+                    // in which case brake symmetrically along the free relative velocity.
+                    let speed = rel_v.length();
+                    if max_length <= 0.0 || speed <= 1.0e-20 || speed * h <= max_length - cur_len {
+                        self.linear_impulse = Vec2::ZERO;
+                        return;
+                    }
+                    rel_v * (1.0 / speed)
+                } else if min_length >= max_length && length == 0.0 {
+                    let speed = rel_v.length();
+                    if speed <= 1.0e-20 {
+                        self.linear_impulse = Vec2::ZERO;
+                        return;
+                    }
+                    rel_v * (1.0 / speed)
                 } else {
-                    Vec2::X
+                    (sa.delta_rot * self.base_q_a).normalize().rotate(Vec2::X)
                 };
                 let cr_a = r_a.perp_dot(axis);
                 let cr_b = r_b.perp_dot(axis);
@@ -863,25 +913,35 @@ impl PreparedJoint2d {
                     return;
                 }
                 let eff_mass = 1.0 / inv_mass;
-                let va = sa.lin_vel + Vec2::new(-sa.ang_vel * r_a.y, sa.ang_vel * r_a.x);
-                let vb = sb.lin_vel + Vec2::new(-sb.ang_vel * r_b.y, sb.ang_vel * r_b.x);
-                let cdot = axis.dot(vb - va);
+                let cdot = axis.dot(rel_v);
 
-                let (gap, upper) = if min_length >= max_length {
-                    (cur_len - length, None)
+                let applied = if zero_slack {
+                    solve_upper_limit(
+                        &mut self.linear_impulse.x,
+                        cdot,
+                        eff_mass,
+                        max_length - cur_len,
+                        self.softness,
+                        h,
+                        use_bias || self.is_soft,
+                    )
                 } else {
-                    (cur_len - min_length, Some(max_length - cur_len))
+                    let (gap, upper) = if min_length >= max_length {
+                        (cur_len - length, None)
+                    } else {
+                        (cur_len - min_length, Some(max_length - cur_len))
+                    };
+                    solve_limit(
+                        &mut self.linear_impulse.x,
+                        cdot,
+                        eff_mass,
+                        gap,
+                        upper,
+                        self.softness,
+                        h,
+                        use_bias || self.is_soft,
+                    )
                 };
-                let applied = solve_limit(
-                    &mut self.linear_impulse.x,
-                    cdot,
-                    eff_mass,
-                    gap,
-                    upper,
-                    self.softness,
-                    h,
-                    use_bias || self.is_soft,
-                );
                 let p = axis * applied;
                 sa.lin_vel -= p * m_a;
                 sa.ang_vel -= i_a * r_a.perp_dot(p);

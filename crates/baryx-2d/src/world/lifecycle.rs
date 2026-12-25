@@ -177,8 +177,12 @@ impl World2d {
         };
         replacement.next_body_shape = next;
         // Keep the old link in place for both mass passes, skipping an inactive slot.
+        // Detaching or replacing a pure sensor fixture never changes body mass properties,
+        // preserving any custom `set_body_mass_properties` override (`LC-03`, matching `attach_shape`).
         let old = core::mem::replace(&mut self.shapes[i], replacement);
+        let pure_sensor_edit = old.is_sensor && (!self.shapes[i].alive || self.shapes[i].is_sensor);
         if kind == BodyType::Dynamic
+            && !pure_sensor_edit
             && let Err(e) = self.recompute_body_mass(
                 &mut body,
                 &self.shapes[self.bodies[bi].first_shape as usize],

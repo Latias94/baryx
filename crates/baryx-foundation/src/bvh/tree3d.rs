@@ -1819,7 +1819,7 @@ where
                 child_hits[j] = key;
             }
             for item in child_hits.iter().take(child_count) {
-                if item.1 <= best_t {
+                if item.1 <= best_t_pad {
                     debug_assert!(sp < stack.len(), "BVH4 stack overflow");
                     if sp < stack.len() {
                         stack[sp] = *item;
@@ -2455,6 +2455,56 @@ mod tests {
                 .expect("expected tied sweep hit");
             assert_eq!(hit.leaf_id, 20);
             assert_eq!(hit.t, 0.15);
+        }
+    }
+
+    #[test]
+    fn ray_exact_endpoint_does_not_drop_internal_nodes_across_leaf_counts_and_simd() {
+        // Exact CPR-P1-1 repro: 5.25 * f32(1/7) rounds to 0.7500000596 > max_t (0.75).
+        // Internal-node stack push must use padded_limit(best_t) so >4 leaf trees never drop
+        // exact endpoint hits, while leaf evaluation still enforces strict unpadded `<= max_t`.
+        let ray = Ray3d {
+            origin: Vec3::ZERO,
+            dir: Vec3::new(7.0, 0.0, 0.0),
+            max_t: 0.75,
+        };
+        let bounds = Aabb3::new(Vec3::new(5.25, -1.0, -1.0), Vec3::new(6.25, 1.0, 1.0));
+        let modes = [
+            SimdMode::Scalar4,
+            SimdMode::Wide4,
+            #[cfg(target_arch = "x86_64")]
+            SimdMode::Avx2,
+            SimdMode::Auto,
+        ];
+        for count in [4usize, 5, 8, 16] {
+            let leaves: Vec<Bvh4Leaf3d> = (0..count)
+                .map(|i| Bvh4Leaf3d {
+                    bounds,
+                    leaf_id: (count - i) as u32,
+                    tie_key: (count - i) as u64,
+                    filter: CollisionFilter::ALL,
+                })
+                .collect();
+            let tree = Bvh4Tree3d::build_sah(leaves);
+            for mode in modes {
+                let hit = tree
+                    .cast_ray(ray, CollisionFilter::ALL, mode, |_, _, _| Some(0.75))
+                    .unwrap_or_else(|| {
+                        panic!("dropped exact endpoint hit for count={count}, mode={mode:?}")
+                    });
+                assert_eq!(hit.t, 0.75);
+                assert_eq!(hit.leaf_id, 1);
+                assert_eq!(hit.tie_key, 1);
+
+                // Strictly beyond `max_t` must still be rejected by unpadded leaf check.
+                let miss = tree.cast_ray(ray, CollisionFilter::ALL, mode, |_, _, _| {
+                    Some(f32::from_bits(0.75f32.to_bits() + 1))
+                });
+                assert!(
+                    miss.is_none(),
+                    "leaf beyond max_t must miss for count={count}, mode={mode:?}"
+                );
+            }
         }
     }
 }

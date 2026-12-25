@@ -688,6 +688,7 @@ where
 
         let mut best: Option<RayHit2d> = None;
         let mut best_t = self.ray.max_t;
+        let mut best_t_pad = padded_limit(crate::math::min_f32(best_t, self.limit));
         let mut stack = [(0usize, 0.0f32); TRAVERSAL_STACK_CAP];
         let mut sp = 1usize;
         stack[0] = (0, 0.0);
@@ -695,7 +696,6 @@ where
         while sp > 0 {
             sp -= 1;
             let (node_idx, node_t) = stack[sp];
-            let best_t_pad = padded_limit(crate::math::min_f32(best_t, self.limit));
             if node_t > best_t_pad {
                 continue;
             }
@@ -746,7 +746,7 @@ where
                     continue;
                 }
                 let entry_t = t_arr[slot];
-                if entry_t > padded_limit(best_t) {
+                if entry_t > best_t_pad {
                     continue;
                 }
                 if (cid & IS_LEAF_BIT) != 0 {
@@ -767,6 +767,7 @@ where
                         if better {
                             let canon_t = canonicalize_zero_f32(hit_t);
                             best_t = canon_t;
+                            best_t_pad = padded_limit(crate::math::min_f32(best_t, self.limit));
                             best = Some(RayHit2d {
                                 t: canon_t,
                                 leaf_id: leaf.leaf_id,
@@ -789,7 +790,7 @@ where
                 child_hits[j] = key;
             }
             for item in child_hits.iter().take(child_count) {
-                if item.1 <= best_t {
+                if item.1 <= best_t_pad {
                     debug_assert!(sp < stack.len(), "BVH4 stack overflow");
                     if sp < stack.len() {
                         stack[sp] = *item;
@@ -1176,6 +1177,58 @@ mod tests {
         let mut cross = Vec::new();
         tree_a.query_cross_pairs(&tree_b, &mut cross);
         assert_eq!(cross, alloc::vec![(99, 3)]);
+    }
+
+    #[test]
+    fn ray_exact_endpoint_does_not_drop_internal_nodes_across_leaf_counts_and_simd() {
+        // Exact CPR-P1-1 repro: 5.25 * f32(1/7) rounds to 0.7500000596 > max_t (0.75).
+        // Internal-node stack push must use padded_limit(best_t) so >4 leaf trees never drop
+        // exact endpoint hits, while leaf evaluation still enforces strict unpadded `<= max_t`.
+        let ray = Ray2d {
+            origin: Vec2::ZERO,
+            dir: Vec2::new(7.0, 0.0),
+            max_t: 0.75,
+        };
+        let bounds = Aabb2::new(Vec2::new(5.25, -1.0), Vec2::new(6.25, 1.0));
+        let modes = [
+            SimdMode::Scalar4,
+            SimdMode::Wide4,
+            #[cfg(target_arch = "x86_64")]
+            SimdMode::Avx2,
+            SimdMode::Auto,
+        ];
+        for count in [4usize, 5, 8, 16] {
+            let leaves: Vec<Bvh4Leaf2d> = (0..count)
+                .map(|i| Bvh4Leaf2d {
+                    bounds,
+                    leaf_id: (count - i) as u32,
+                    tie_key: (count - i) as u64,
+                    filter: CollisionFilter::ALL,
+                })
+                .collect();
+            let tree = Bvh4Tree2d::build_sah(leaves);
+            for mode in modes {
+                // Exact analytical hit at t = 5.25 / 7.0 == 0.75 must be found with deterministic
+                // lowest `(tie_key, leaf_id) == (1, 1)` tie-breaking.
+                let hit = tree
+                    .cast_ray(ray, CollisionFilter::ALL, mode, |_, _, _| Some(0.75))
+                    .unwrap_or_else(|| {
+                        panic!("dropped exact endpoint hit for count={count}, mode={mode:?}")
+                    });
+                assert_eq!(hit.t, 0.75);
+                assert_eq!(hit.leaf_id, 1);
+                assert_eq!(hit.tie_key, 1);
+
+                // Strictly beyond `max_t` must still be rejected by unpadded leaf check.
+                let miss = tree.cast_ray(ray, CollisionFilter::ALL, mode, |_, _, _| {
+                    Some(f32::from_bits(0.75f32.to_bits() + 1))
+                });
+                assert!(
+                    miss.is_none(),
+                    "leaf beyond max_t must miss for count={count}, mode={mode:?}"
+                );
+            }
+        }
     }
 }
 

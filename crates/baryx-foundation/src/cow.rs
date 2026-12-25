@@ -8,7 +8,15 @@ use alloc::vec::Vec;
 type Page<T, const N: usize> = Arc<[T; N]>;
 type Directory<T, const N: usize> = Arc<Vec<Page<T, N>>>;
 
+const MAX_AUTO_RECYCLE_PAGES: usize = 1024;
+const MAX_AUTO_RECYCLE_ROOTS: usize = 64;
+
 /// Bounded cache of unique page and directory allocations for sleeping-set migration.
+///
+/// In explicit hard-budget mode (`try_reserve_pages` / `try_reserve_directories`), recycled
+/// resources are strictly capped to the reserved limits. In default unbounded mode
+/// (`page_limit == 0` / `root_limit == 0`), the pool tracks the observed high-water mark of
+/// fallback allocations so repeated restore/write cycles reach steady-state zero allocations.
 #[derive(Debug, Default)]
 pub struct CowPagePool<T: Clone + Default, const N: usize> {
     pages: Vec<Page<T, N>>,
@@ -16,6 +24,8 @@ pub struct CowPagePool<T: Clone + Default, const N: usize> {
     page_limit: usize,
     root_limit: usize,
     root_width: usize,
+    auto_page_cap: usize,
+    auto_root_cap: usize,
 }
 impl<T: Clone + Default, const N: usize> CowPagePool<T, N> {
     /// Creates an empty cache.
@@ -72,17 +82,60 @@ impl<T: Clone + Default, const N: usize> CowPagePool<T, N> {
         Ok(())
     }
 
-    /// Accepts only uniquely owned pages, up to the reserved limit.
+    #[inline]
+    fn effective_page_limit(&self) -> usize {
+        if self.page_limit > 0 {
+            self.page_limit
+        } else {
+            self.auto_page_cap
+        }
+    }
+
+    #[inline]
+    fn effective_root_limit(&self) -> usize {
+        if self.root_limit > 0 {
+            self.root_limit
+        } else {
+            self.auto_root_cap
+        }
+    }
+
+    fn take_or_alloc_root(&mut self, min_width: usize) -> Directory<T, N> {
+        if let Some(pos) = self.roots.iter().rposition(|r| r.capacity() >= min_width) {
+            return self.roots.swap_remove(pos);
+        }
+        if let Some(root) = self.roots.pop() {
+            return root;
+        }
+        if self.root_limit == 0 && self.auto_root_cap < MAX_AUTO_RECYCLE_ROOTS {
+            self.auto_root_cap += 1;
+            let need = self.auto_root_cap.saturating_sub(self.roots.len());
+            let _ = self.roots.try_reserve(need);
+        }
+        Arc::default()
+    }
+
+    /// Accepts only uniquely owned pages, up to the reserved limit (or observed high-water mark
+    /// in unbounded default mode) without allocating.
     pub fn recycle(&mut self, mut page: Page<T, N>) {
-        if self.pages.len() < self.page_limit && Arc::get_mut(&mut page).is_some() {
+        if self.pages.len() < self.effective_page_limit()
+            && self.pages.len() < self.pages.capacity()
+            && Arc::get_mut(&mut page).is_some()
+        {
             self.pages.push(page);
         }
     }
     /// Takes unique scratch storage. Recycled contents must be overwritten before use.
     pub fn take_or_alloc(&mut self) -> Page<T, N> {
-        self.pages
-            .pop()
-            .unwrap_or_else(|| Arc::new(core::array::from_fn(|_| T::default())))
+        if let Some(page) = self.pages.pop() {
+            return page;
+        }
+        if self.page_limit == 0 && self.auto_page_cap < MAX_AUTO_RECYCLE_PAGES {
+            self.auto_page_cap += 1;
+            let need = self.auto_page_cap.saturating_sub(self.pages.len());
+            let _ = self.pages.try_reserve(need);
+        }
+        Arc::new(core::array::from_fn(|_| T::default()))
     }
 }
 
@@ -274,7 +327,7 @@ impl<T: Clone + Default, const PAGE_SIZE: usize> PagedCowVec<T, PAGE_SIZE> {
             return None;
         }
         if Arc::get_mut(&mut self.pages).is_none() {
-            let mut root = pool.roots.pop().unwrap_or_default();
+            let mut root = pool.take_or_alloc_root(self.pages.len());
             let entries = Arc::get_mut(&mut root)?;
             entries.clear();
             entries.extend(self.pages.iter().cloned());
@@ -295,7 +348,10 @@ impl<T: Clone + Default, const PAGE_SIZE: usize> PagedCowVec<T, PAGE_SIZE> {
             for page in root.drain(..) {
                 pool.recycle(page);
             }
-            if pool.roots.len() < pool.root_limit && root.capacity() >= pool.root_width {
+            if pool.roots.len() < pool.effective_root_limit()
+                && pool.roots.len() < pool.roots.capacity()
+                && root.capacity() >= pool.root_width
+            {
                 pool.roots.push(self.pages);
             }
         }
@@ -491,5 +547,59 @@ mod tests {
             assert!(base.get(1).unwrap().is_empty());
             branch.recycle_into(&mut pool);
         }
+    }
+
+    #[test]
+    fn default_unbounded_pool_recycles_to_high_water_mark_without_reallocating() {
+        let mut snapshot = PagedCowVec::<u32, 4>::new();
+        snapshot.try_resize_default(16).unwrap();
+        let mut live = snapshot.clone();
+        let mut pool = CowPagePool::new();
+        assert_eq!((pool.page_limit, pool.root_limit), (0, 0));
+
+        // First cycle warms the high-water mark for 1 root + 2 touched pages.
+        *live.get_mut_pooled(0, &mut pool).unwrap() = 11;
+        *live.get_mut_pooled(8, &mut pool).unwrap() = 22;
+        let root_ptr = Arc::as_ptr(&live.pages);
+        let entries_ptr = live.pages.as_ptr();
+        let p0_ptr = Arc::as_ptr(&live.pages[0]);
+        let p2_ptr = Arc::as_ptr(&live.pages[2]);
+        assert_eq!((pool.auto_page_cap, pool.auto_root_cap), (2, 1));
+        assert!(pool.pages.capacity() >= 2 && pool.roots.capacity() >= 1);
+
+        live.restore_from_pooled(&snapshot, &mut pool);
+        assert_eq!((pool.pages.len(), pool.roots.len()), (2, 1));
+
+        // Subsequent cycles must reuse the exact same root, directory buffer, and page allocations.
+        for _ in 0..64 {
+            *live.get_mut_pooled(0, &mut pool).unwrap() = 33;
+            *live.get_mut_pooled(8, &mut pool).unwrap() = 44;
+            assert_eq!(Arc::as_ptr(&live.pages), root_ptr);
+            assert_eq!(live.pages.as_ptr(), entries_ptr);
+            let cur_a = Arc::as_ptr(&live.pages[0]);
+            let cur_b = Arc::as_ptr(&live.pages[2]);
+            assert!((cur_a == p0_ptr && cur_b == p2_ptr) || (cur_a == p2_ptr && cur_b == p0_ptr));
+            assert!(pool.pages.is_empty() && pool.roots.is_empty());
+            live.restore_from_pooled(&snapshot, &mut pool);
+            assert_eq!((pool.pages.len(), pool.roots.len()), (2, 1));
+        }
+    }
+
+    #[test]
+    fn explicit_hard_budget_limits_still_cap_recycled_pages() {
+        let mut snapshot = PagedCowVec::<u32, 4>::new();
+        snapshot.try_resize_default(12).unwrap();
+        let mut live = snapshot.clone();
+        let mut pool = CowPagePool::new();
+        pool.try_reserve_pages(1).unwrap();
+        pool.try_reserve_directories(1, snapshot.page_count())
+            .unwrap();
+
+        // Flexible write touches 2 pages, exceeding the hard-reserved cap of 1.
+        *live.get_mut_pooled(0, &mut pool).unwrap() = 7;
+        *live.get_mut_pooled(4, &mut pool).unwrap() = 8;
+        live.restore_from_pooled(&snapshot, &mut pool);
+        assert_eq!(pool.pages.len(), 1);
+        assert_eq!(pool.roots.len(), 1);
     }
 }

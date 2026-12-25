@@ -51,8 +51,10 @@ pub trait RollbackSnapshot: Default {
 #[derive(Clone, Debug)]
 pub struct RollbackRing<S: RollbackSnapshot> {
     slots: Vec<S>,
-    occupied: Vec<bool>,
-    cursor: usize,
+    /// Occupied slot indices in capture order (oldest at index 0, newest at the back).
+    live: Vec<usize>,
+    /// Unoccupied slot indices ready for immediate reuse without evicting live history.
+    free: Vec<usize>,
 }
 
 impl<S: RollbackSnapshot> RollbackRing<S> {
@@ -60,22 +62,20 @@ impl<S: RollbackSnapshot> RollbackRing<S> {
     pub fn try_with_capacity(capacity: usize) -> Result<Self, PhysicsError> {
         let cap = capacity.max(1);
         core::alloc::Layout::array::<S>(cap).map_err(|_| PhysicsError::CapacityExceeded)?;
-        core::alloc::Layout::array::<bool>(cap).map_err(|_| PhysicsError::CapacityExceeded)?;
+        core::alloc::Layout::array::<usize>(cap).map_err(|_| PhysicsError::CapacityExceeded)?;
         let mut slots = Vec::new();
-        let mut occupied = Vec::new();
+        let mut live = Vec::new();
+        let mut free = Vec::new();
         slots
             .try_reserve_exact(cap)
             .map_err(|_| PhysicsError::CapacityExceeded)?;
-        occupied
-            .try_reserve_exact(cap)
+        live.try_reserve_exact(cap)
+            .map_err(|_| PhysicsError::CapacityExceeded)?;
+        free.try_reserve_exact(cap)
             .map_err(|_| PhysicsError::CapacityExceeded)?;
         slots.resize_with(cap, S::default);
-        occupied.resize(cap, false);
-        Ok(Self {
-            slots,
-            occupied,
-            cursor: 0,
-        })
+        free.extend((0..cap).rev());
+        Ok(Self { slots, live, free })
     }
 
     /// Ring capacity in snapshots.
@@ -86,68 +86,107 @@ impl<S: RollbackSnapshot> RollbackRing<S> {
 
     /// Acquires the next reusable snapshot slot in place without allocating.
     ///
-    /// Prefer [`Self::capture_slot_for_step`] when re-simulating after a rollback so stale future
-    /// predictions for the same tick are overwritten cleanly.
+    /// Prefer [`Self::capture_slot_for_step`] (or [`Self::capture_slot_for_step_with`]) when
+    /// re-simulating after a rollback so stale future predictions for the same tick are
+    /// overwritten cleanly.
     #[inline]
     pub fn next_capture_slot(&mut self) -> &mut S {
-        let idx = self.cursor;
-        self.cursor = (idx + 1) % self.slots.len();
-        self.occupied[idx] = true;
+        self.next_capture_slot_with(|_| {})
+    }
+
+    /// Acquires the next reusable snapshot slot in place without allocating, passing any
+    /// evicted live slot to `recycle` before returning it so CoW pages can be released back
+    /// to the owning world immediately.
+    #[inline]
+    pub fn next_capture_slot_with(&mut self, mut recycle: impl FnMut(&mut S)) -> &mut S {
+        let idx = if let Some(idx) = self.free.pop() {
+            idx
+        } else {
+            let evicted = self.live.remove(0);
+            recycle(&mut self.slots[evicted]);
+            evicted
+        };
+        self.live.push(idx);
         &mut self.slots[idx]
     }
 
     /// Acquires a reusable slot for `step_index`, invalidating any stale entries with
     /// `slot.step_index() >= step_index` from a rolled-back predicted branch without allocating
-    /// and rewinding the write cursor so earlier valid history is preserved (ADR-0014).
+    /// while preserving all earlier valid history (ADR-0014).
     #[inline]
     pub fn capture_slot_for_step(&mut self, step_index: u64) -> &mut S {
-        self.truncate_from(step_index);
-        self.next_capture_slot()
+        self.capture_slot_for_step_with(step_index, |_| {})
+    }
+
+    /// Acquires a reusable slot for `step_index`, passing every invalidated entry
+    /// (`slot.step_index() >= step_index`) and any evicted oldest live slot to `recycle`
+    /// without allocating.
+    #[inline]
+    pub fn capture_slot_for_step_with(
+        &mut self,
+        step_index: u64,
+        mut recycle: impl FnMut(&mut S),
+    ) -> &mut S {
+        self.truncate_from_with(step_index, &mut recycle);
+        self.next_capture_slot_with(recycle)
     }
 
     /// Marks all snapshots strictly newer than `step_index` as unoccupied while preserving heap
-    /// capacities and rewinding the write cursor immediately past the newest surviving snapshot
-    /// (call right after rolling back to `step_index`, ADR-0014).
+    /// capacities (call right after rolling back to `step_index`, ADR-0014).
     #[inline]
     pub fn truncate_after(&mut self, step_index: u64) {
-        for (slot, used) in self.slots.iter().zip(self.occupied.iter_mut()) {
-            if *used && slot.step_index() > step_index {
-                *used = false;
-            }
-        }
-        self.rewind_cursor_to_newest();
+        self.truncate_after_with(step_index, |_| {});
     }
 
+    /// Marks all snapshots strictly newer than `step_index` as unoccupied and passes each
+    /// invalidated slot to `recycle` so shared CoW pages are returned to the owning world
+    /// immediately while keeping snapshot heap buffers warm.
     #[inline]
-    fn truncate_from(&mut self, step_index: u64) {
-        for (slot, used) in self.slots.iter().zip(self.occupied.iter_mut()) {
-            if *used && slot.step_index() >= step_index {
-                *used = false;
+    pub fn truncate_after_with(&mut self, step_index: u64, mut recycle: impl FnMut(&mut S)) {
+        let mut write = 0usize;
+        for read in 0..self.live.len() {
+            let idx = self.live[read];
+            if self.slots[idx].step_index() > step_index {
+                recycle(&mut self.slots[idx]);
+                self.free.push(idx);
+            } else {
+                self.live[write] = idx;
+                write += 1;
             }
         }
-        self.rewind_cursor_to_newest();
+        self.live.truncate(write);
     }
 
+    /// Marks all snapshots at or after `step_index` as unoccupied while preserving heap
+    /// capacities.
     #[inline]
-    fn rewind_cursor_to_newest(&mut self) {
-        let len = self.slots.len();
-        for offset in 1..=len {
-            let idx = (self.cursor + len - offset) % len;
-            if self.occupied[idx] {
-                self.cursor = (idx + 1) % len;
-                return;
-            }
-        }
-        self.cursor = 0;
+    pub fn truncate_from(&mut self, step_index: u64) {
+        self.truncate_from_with(step_index, |_| {});
     }
 
-    /// Finds the most recently captured snapshot matching `step_index` (scans backwards from
-    /// `cursor` so re-simulated ticks always win over obsolete predicted slots).
+    /// Marks all snapshots at or after `step_index` as unoccupied and passes each invalidated
+    /// slot to `recycle` so shared CoW pages are returned immediately.
+    #[inline]
+    pub fn truncate_from_with(&mut self, step_index: u64, mut recycle: impl FnMut(&mut S)) {
+        let mut write = 0usize;
+        for read in 0..self.live.len() {
+            let idx = self.live[read];
+            if self.slots[idx].step_index() >= step_index {
+                recycle(&mut self.slots[idx]);
+                self.free.push(idx);
+            } else {
+                self.live[write] = idx;
+                write += 1;
+            }
+        }
+        self.live.truncate(write);
+    }
+
+    /// Finds the most recently captured snapshot matching `step_index` (scans backwards in
+    /// capture order so re-simulated ticks always win over obsolete predicted slots).
     pub fn find_step(&self, step_index: u64) -> Option<&S> {
-        let len = self.slots.len();
-        for offset in 1..=len {
-            let idx = (self.cursor + len - offset) % len;
-            if self.occupied[idx] && self.slots[idx].step_index() == step_index {
+        for &idx in self.live.iter().rev() {
+            if self.slots[idx].step_index() == step_index {
                 return Some(&self.slots[idx]);
             }
         }
@@ -157,8 +196,18 @@ impl<S: RollbackSnapshot> RollbackRing<S> {
     /// Clears all occupancy markers while keeping all snapshot heap buffers warm.
     #[inline]
     pub fn clear(&mut self) {
-        self.occupied.fill(false);
-        self.cursor = 0;
+        self.clear_with(|_| {});
+    }
+
+    /// Clears all occupancy markers and passes every previously live slot to `recycle` while
+    /// keeping all snapshot heap buffers warm.
+    #[inline]
+    pub fn clear_with(&mut self, mut recycle: impl FnMut(&mut S)) {
+        for idx in self.live.drain(..) {
+            recycle(&mut self.slots[idx]);
+        }
+        self.free.clear();
+        self.free.extend((0..self.slots.len()).rev());
     }
 }
 
@@ -246,5 +295,116 @@ mod tests {
         s0.data.push(999);
         assert_eq!(ring.find_step(0).unwrap().data, [999]);
         assert!(ring.find_step(1).is_none());
+    }
+
+    #[test]
+    fn out_of_order_capture_and_truncate_uses_free_slot_and_preserves_newest_duplicate() {
+        let mut ring = RollbackRing::<DummySnap>::try_with_capacity(3).unwrap();
+        for (step, val) in [(1u64, 10u32), (3, 30), (2, 20)] {
+            let slot = ring.next_capture_slot();
+            slot.step = step;
+            slot.data.clear();
+            slot.data.push(val);
+        }
+        ring.truncate_after(2);
+        assert_eq!(ring.find_step(1).unwrap().data, [10]);
+        assert_eq!(ring.find_step(2).unwrap().data, [20]);
+        assert!(ring.find_step(3).is_none());
+
+        // Must reuse the freed slot 1 instead of overwriting live step 1.
+        let slot = ring.capture_slot_for_step(3);
+        slot.step = 3;
+        slot.data.clear();
+        slot.data.push(300);
+        assert_eq!(ring.find_step(1).unwrap().data, [10]);
+        assert_eq!(ring.find_step(2).unwrap().data, [20]);
+        assert_eq!(ring.find_step(3).unwrap().data, [300]);
+
+        // Duplicate step captured via `next_capture_slot` evicts oldest (step 1) and wins lookup.
+        let dup = ring.next_capture_slot();
+        dup.step = 2;
+        dup.data.clear();
+        dup.data.push(222);
+        assert!(ring.find_step(1).is_none());
+        assert_eq!(ring.find_step(2).unwrap().data, [222]);
+        assert_eq!(ring.find_step(3).unwrap().data, [300]);
+    }
+
+    #[test]
+    fn recycling_variants_release_cow_pages_on_truncate_clear_and_eviction() {
+        use baryx_foundation::cow::{CowPagePool, PagedCowVec};
+
+        #[derive(Default)]
+        struct CowSnap {
+            step: u64,
+            cow: PagedCowVec<u32, 4>,
+        }
+        impl RollbackSnapshot for CowSnap {
+            fn step_index(&self) -> u64 {
+                self.step
+            }
+        }
+
+        let mut live = PagedCowVec::<u32, 4>::new();
+        live.try_resize_default(4).unwrap();
+        let mut pool = CowPagePool::new();
+        pool.try_reserve_pages(1).unwrap();
+        pool.try_reserve_directories(2, live.page_count()).unwrap();
+
+        let mut ring = RollbackRing::<CowSnap>::try_with_capacity(2).unwrap();
+        // Capture tick 0.
+        let s0 = ring.capture_slot_for_step(0);
+        s0.step = 0;
+        s0.cow.restore_from(&live);
+
+        // Mutate using the single spare page and capture tick 1.
+        *live.try_get_mut_pooled(0, &mut pool).unwrap().unwrap() = 7;
+        let s1 = ring.capture_slot_for_step(1);
+        s1.step = 1;
+        s1.cow.restore_from(&live);
+
+        // Roll back to tick 0 and recycle tick 1 immediately so the single spare page returns!
+        live.restore_from_pooled(&ring.find_step(0).unwrap().cow, &mut pool);
+        ring.truncate_after_with(0, |slot| {
+            core::mem::take(&mut slot.cow).recycle_into(&mut pool);
+        });
+        assert!(ring.find_step(1).is_none());
+        // Now mutating again under the 1-page hard budget MUST succeed (CA2-P1-1)!
+        *live.try_get_mut_pooled(0, &mut pool).unwrap().unwrap() = 99;
+        assert_eq!(live.get(0), Some(&99));
+
+        // Capture tick 1 again, then clear_with releases everything cleanly.
+        let s1b = ring.capture_slot_for_step_with(1, |slot| {
+            core::mem::take(&mut slot.cow).recycle_into(&mut pool);
+        });
+        s1b.step = 1;
+        s1b.cow.restore_from(&live);
+
+        let mut recycled_steps = Vec::new();
+        ring.clear_with(|slot| {
+            recycled_steps.push(slot.step);
+            core::mem::take(&mut slot.cow).recycle_into(&mut pool);
+        });
+        assert_eq!(recycled_steps, [0, 1]);
+        assert!(ring.find_step(0).is_none());
+        assert!(ring.find_step(1).is_none());
+
+        // Evicting oldest live slot via `next_capture_slot_with` also invokes `recycle`,
+        // and `truncate_from_with` recycles all slots >= threshold.
+        for step in [10u64, 20] {
+            let slot = ring.next_capture_slot();
+            slot.step = step;
+        }
+        let mut evicted = Vec::new();
+        let slot = ring.next_capture_slot_with(|s| evicted.push(s.step));
+        slot.step = 30;
+        assert_eq!(evicted, [10]);
+        assert!(ring.find_step(10).is_none());
+
+        let mut truncated = Vec::new();
+        ring.truncate_from_with(20, |s| truncated.push(s.step));
+        assert_eq!(truncated, [20, 30]);
+        assert!(ring.find_step(20).is_none());
+        assert!(ring.find_step(30).is_none());
     }
 }
