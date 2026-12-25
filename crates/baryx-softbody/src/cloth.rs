@@ -151,4 +151,155 @@ impl SoftBodyAsset3d {
         asset.default_inv_mass = inv_mass;
         asset.with_faces(faces)
     }
+
+    /// Builds an anisotropic warp/weft cloth grid in local `+X` (weft) and `-Y` (warp), with
+    /// independent warp (vertical), weft (horizontal), shear (crossed diagonal), and directional
+    /// dihedral bending compliances so pleated skirts and jackets resist vertical sagging while
+    /// flowing freely horizontally.
+    #[allow(clippy::too_many_arguments)]
+    pub fn cloth_anisotropic(
+        nx: usize,
+        ny: usize,
+        spacing_u: f32,
+        spacing_v: f32,
+        mass: f32,
+        warp_compliance: f32,
+        weft_compliance: f32,
+        shear_compliance: f32,
+        bend_compliance_warp: f32,
+        bend_compliance_weft: f32,
+        pinned_vertices: Option<&[usize]>,
+    ) -> Result<Self> {
+        let _fp = DeterministicFpGuard::enter();
+        require(nx >= 2 && ny >= 2)?;
+        finite(
+            spacing_u.is_finite()
+                && spacing_v.is_finite()
+                && mass.is_finite()
+                && warp_compliance.is_finite()
+                && weft_compliance.is_finite()
+                && shear_compliance.is_finite()
+                && bend_compliance_warp.is_finite()
+                && bend_compliance_weft.is_finite(),
+        )?;
+        require(
+            spacing_u > 0.0
+                && spacing_v > 0.0
+                && warp_compliance >= 0.0
+                && weft_compliance >= 0.0
+                && shear_compliance >= 0.0
+                && bend_compliance_warp >= 0.0
+                && bend_compliance_weft >= 0.0,
+        )?;
+        let min_spacing = baryx_foundation::math::min_f32(spacing_u, spacing_v);
+        let n = grid(&[nx, ny], min_spacing, mass)?;
+        let rest: Vec<_> = (0..n)
+            .map(|i| {
+                Vec3::new(
+                    (i % nx) as f32 * spacing_u,
+                    -((i / nx) as f32 * spacing_v),
+                    0.0,
+                )
+            })
+            .collect();
+        let inv_mass = 1.0 / mass;
+        let mut weights = vec![inv_mass; n];
+        match pinned_vertices {
+            None => weights[..nx].fill(0.0),
+            Some(pins) => {
+                for &idx in pins {
+                    require(idx < n)?;
+                    weights[idx] = 0.0;
+                }
+            }
+        }
+
+        let mut faces = Vec::with_capacity((nx - 1) * (ny - 1) * 2);
+        let mut tri_edges = Vec::with_capacity((nx - 1) * (ny - 1) * 6);
+        let mut distances =
+            Vec::with_capacity((nx - 1) * ny + nx * (ny - 1) + (nx - 1) * (ny - 1) * 2);
+
+        for y in 0..ny {
+            for x in 0..nx {
+                let a = y * nx + x;
+                if x + 1 < nx {
+                    // Horizontal (weft / u) thread.
+                    distances.push(DistanceConstraint3d::new(
+                        [a, a + 1],
+                        spacing_u,
+                        weft_compliance,
+                    ));
+                }
+                if y + 1 < ny {
+                    // Vertical (warp / v) thread.
+                    distances.push(DistanceConstraint3d::new(
+                        [a, a + nx],
+                        spacing_v,
+                        warp_compliance,
+                    ));
+                }
+            }
+        }
+
+        let diag_len = (rest[nx + 1] - rest[0]).length();
+        for y in 0..ny - 1 {
+            for x in 0..nx - 1 {
+                let a = y * nx + x;
+                let b = a + 1;
+                let c = a + nx;
+                let d = c + 1;
+                distances.push(DistanceConstraint3d::new(
+                    [a, d],
+                    diag_len,
+                    shear_compliance,
+                ));
+                distances.push(DistanceConstraint3d::new(
+                    [b, c],
+                    diag_len,
+                    shear_compliance,
+                ));
+
+                let f0 = [a, c, d];
+                let f1 = [a, d, b];
+                faces.push(f0);
+                faces.push(f1);
+                for [i, j, k] in [f0, f1] {
+                    for [u, v, w] in [[i, j, k], [j, k, i], [k, i, j]] {
+                        tri_edges.push((u.min(v), u.max(v), w));
+                    }
+                }
+            }
+        }
+
+        tri_edges.sort_unstable();
+        let mut bends = Vec::new();
+        for group in tri_edges.chunk_by(|a, b| a.0 == b.0 && a.1 == b.1) {
+            let (i, j, k) = group[0];
+            if let Some(&(_, _, l)) = group.get(1) {
+                let same_row = (i / nx) == (j / nx);
+                let same_col = (i % nx) == (j % nx);
+                let comp = if same_row {
+                    // Horizontal hinge resists vertical (warp) folding.
+                    bend_compliance_warp
+                } else if same_col {
+                    // Vertical hinge resists horizontal (weft) folding.
+                    bend_compliance_weft
+                } else {
+                    0.5 * (bend_compliance_warp + bend_compliance_weft)
+                };
+                bends.push(DihedralBendConstraint3d::new([i, j, k, l], 0.0, comp));
+            }
+        }
+
+        let mut asset = Self::try_new(
+            rest,
+            weights,
+            vec![min_spacing * 0.4; n],
+            distances,
+            bends,
+            Vec::new(),
+        )?;
+        asset.default_inv_mass = inv_mass;
+        asset.with_faces(faces)
+    }
 }

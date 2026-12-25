@@ -28,12 +28,33 @@ pub(crate) fn scratch(a: &SoftBodyAsset3d) -> Vec<Output> {
 pub(crate) struct Pass<'a> {
     pub asset: &'a SoftBodyAsset3d,
     pub torn_edges: &'a [u32],
+    pub dyn_edges: Option<&'a [[u32; 2]]>,
+    pub plastic_rest: Option<&'a [f32]>,
+    pub split_parent: &'a [u32],
     pub x: &'a mut [Vec3],
     pub weights: &'a [f32],
     pub lambda: &'a mut [f32],
     pub hh: f32,
     pub out: &'a [Output],
     pub scheduler: &'a dyn TaskScheduler,
+}
+
+#[inline]
+fn edge_vertices(asset: &SoftBodyAsset3d, dyn_edges: Option<&[[u32; 2]]>, id: usize) -> [usize; 2] {
+    if let Some(de) = dyn_edges {
+        [de[id][0] as usize, de[id][1] as usize]
+    } else {
+        asset.distances[id].vertices
+    }
+}
+
+#[inline]
+fn base_v(v: usize, base_n: usize, split_parent: &[u32]) -> usize {
+    if v < base_n {
+        v
+    } else {
+        split_parent[v - base_n] as usize
+    }
 }
 
 impl SimdDispatch for Pass<'_> {
@@ -78,13 +99,16 @@ impl SimdDispatch for Pass<'_> {
                             continue;
                         }
                         let e = self.asset.distances[id];
-                        let [i, j] = e.vertices;
+                        let [i, j] = edge_vertices(self.asset, self.dyn_edges, id);
                         let r = self.x[j] - self.x[i];
                         rx[lane] = r.x;
                         ry[lane] = r.y;
                         rz[lane] = r.z;
                         // Fallback direction for coincident particles, precomputed in rest space.
-                        let rest_vec = self.asset.rest[j] - self.asset.rest[i];
+                        let base_n = self.asset.rest.len();
+                        let bi = base_v(i, base_n, self.split_parent);
+                        let bj = base_v(j, base_n, self.split_parent);
+                        let rest_vec = self.asset.rest[bj] - self.asset.rest[bi];
                         let rest_len = rest_vec.length();
                         let fb = if rest_len > 1e-20 {
                             rest_vec * (1.0 / rest_len)
@@ -96,7 +120,7 @@ impl SimdDispatch for Pass<'_> {
                         fx[lane] = fb.x;
                         fy[lane] = fb.y;
                         fz[lane] = fb.z;
-                        rest[lane] = e.rest_length;
+                        rest[lane] = self.plastic_rest.map_or(e.rest_length, |pr| pr[id]);
                         wsum[lane] = self.weights[i] + self.weights[j];
                         comp[lane] = e.compliance;
                         old_l[lane] = self.lambda[id];
@@ -118,7 +142,7 @@ impl SimdDispatch for Pass<'_> {
                         s.store_f32s(len, &mut lengths);
                         for (lane, &id) in group.iter().enumerate() {
                             if lengths[lane].is_infinite() {
-                                let [i, j] = self.asset.distances[id].vertices;
+                                let [i, j] = edge_vertices(self.asset, self.dyn_edges, id);
                                 let d = DVec3::from(self.x[j]) - DVec3::from(self.x[i]);
                                 lengths[lane] = d.length() as f32;
                             }
@@ -175,7 +199,7 @@ impl SimdDispatch for Pass<'_> {
                 if is_bit_set(self.torn_edges, id) {
                     continue;
                 }
-                let [i, j] = self.asset.distances[id].vertices;
+                let [i, j] = edge_vertices(self.asset, self.dyn_edges, id);
                 let dl = f32::from_bits(out.dl.load(Relaxed));
                 let corr = Vec3::new(
                     f32::from_bits(out.cx.load(Relaxed)),
@@ -187,5 +211,49 @@ impl SimdDispatch for Pass<'_> {
                 self.x[j] += corr * self.weights[j];
             }
         }
+    }
+}
+
+/// Deterministic serial XPBD pass for crack-seam duplicate edges created by `TearMode::VertexSplit`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn solve_extra_edges(
+    base_edges: usize,
+    active_edges: usize,
+    dyn_edges: &[[u32; 2]],
+    dyn_rest: &[f32],
+    dyn_comp: &[f32],
+    extra_torn: &[u32],
+    x: &mut [Vec3],
+    weights: &[f32],
+    lambda: &mut [f32],
+    hh: f32,
+) {
+    for id in base_edges..active_edges {
+        if is_bit_set(extra_torn, id - base_edges) {
+            continue;
+        }
+        let [i, j] = [dyn_edges[id][0] as usize, dyn_edges[id][1] as usize];
+        let w = weights[i] + weights[j];
+        if w <= 0.0 {
+            continue;
+        }
+        let r = x[j] - x[i];
+        let len = r.length();
+        let c = dyn_comp[id];
+        let den = w * hh + c;
+        if den <= 1e-30 || !len.is_finite() {
+            continue;
+        }
+        let num = (dyn_rest[id] - len) * hh - c * lambda[id];
+        let dl = num / den;
+        let dir = if len > 1e-20 {
+            r * (1.0 / len)
+        } else {
+            Vec3::X
+        };
+        let corr = dir * dl;
+        lambda[id] += dl;
+        x[i] -= corr * weights[i];
+        x[j] += corr * weights[j];
     }
 }

@@ -87,6 +87,10 @@ fn extract_polar_rotation(a: Mat3) -> Quat {
 
 /// Co-rotated rest recovery strictly around the current 4-vertex centroid (or pinned anchor).
 /// Never teleports vertices back to world or asset origin.
+pub(crate) fn corotated_recover_public(p: &mut [Vec3; 4], rest: [Vec3; 4], w: [f32; 4]) {
+    corotated_recover(p, rest, w);
+}
+
 fn corotated_recover(p: &mut [Vec3; 4], rest: [Vec3; 4], w: [f32; 4]) {
     let (c_cur, c_rest) = if let Some(pin) = (0..4).find(|&k| w[k] == 0.0) {
         (p[pin], rest[pin])

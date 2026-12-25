@@ -14,24 +14,43 @@ mod coloring;
 mod constraints {
     pub mod bending;
     pub mod distance;
+    pub mod neo_hookean;
     pub mod volume;
 }
 mod controller;
 mod coupling;
 mod debug;
+mod hair;
+mod local_collider;
+mod local_space;
 mod rollback;
+mod skinning;
 mod solver;
 mod state;
+mod tearing;
 mod volume;
+mod wind;
 
 pub use asset::{
     BendingConstraint3d, DihedralBendConstraint3d, DistanceConstraint3d, LraConstraint3d,
     LraDistanceMode, SkinnedConstraint3d, SoftBodyAsset3d, VolumeConstraint3d,
 };
+pub use constraints::neo_hookean::NeoHookeanTet3d;
 pub use controller::{SoftBodyConfig3d, SoftBodyController3d, SoftBodyRayHit3d, SoftBodyTearEvent};
 pub use coupling::{
     SoftBodyContactListener, SoftBodyContactSettings, SoftBodyManifold3d, SoftBodyParticleContact3d,
 };
+pub use hair::{
+    AngleLimit3d, CosseratRodConstraint3d, HairGridConfig3d, HairMaterial3d, HairStrandDesc3d,
+    RenderStrandBinding3d, RenderVertexInfluence3d, RodBendTwist3d, RodStretchShear3d,
+    StrandGradient3d,
+};
+pub use local_collider::{LocalCollider3d, LocalColliderShape3d};
+pub use local_space::LocalSpaceConfig3d;
+pub use skinning::{ClothProxySkinning3d, ClothRenderBinding3d, VertexWeightMap3d};
+pub use tearing::{PlasticityConfig3d, SoftBodyLod3d, TearMode};
+pub use wind::WindZone3d;
+
 #[cfg(feature = "f64-world")]
 /// Controller with double-precision world translations and local f32 constraints.
 pub type SoftBodyController3dF64 = SoftBodyController3d<baryx_3d::DVec3>;

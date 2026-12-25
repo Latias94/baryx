@@ -149,4 +149,181 @@ fn step_capture_restore_reuse_storage() {
     }
     assert_eq!(COUNTER.counts(), before_draw);
     assert!(sink.lines > 0 && sink.points > 0);
+
+    // Verify zero steady-state heap allocations across ALL v0.4 anime hair/cloth/FEM/tearing paths.
+    let mut w4 = World3d::new();
+    w4.reserve_rollback_capacity(4, 4, 8, 8).unwrap();
+
+    // 1. Anisotropic cloth with VertexSplit + Plasticity + LocalSpace + LocalColliders + WindZones + ProxySkinning.
+    let cloth4_asset = SoftBodyAsset3d::cloth_anisotropic(
+        4, 4, 0.1, 0.1, 0.02, 1e-5, 2e-4, 1e-4, 1e-3, 5e-3, None,
+    )
+    .unwrap()
+    .with_max_split_vertices(8)
+    .unwrap();
+    let cloth_skin = ClothProxySkinning3d::bind(
+        &cloth4_asset,
+        &[
+            Vec3::new(0.05, -0.05, 0.01),
+            Vec3::new(0.15, -0.15, 0.01),
+            Vec3::new(0.25, -0.25, 0.01),
+        ],
+    )
+    .unwrap();
+    let mut cloth4 = SoftBodyController3d::register(
+        &mut w4,
+        10,
+        cloth4_asset,
+        BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
+        SoftBodyConfig3d {
+            substeps: 2,
+            iterations: 2,
+            enable_rigid_coupling: false,
+            enable_self_collision: true,
+            enable_surface_self_collision: true,
+            tear_mode: TearMode::VertexSplit,
+            max_edge_strain: 0.4,
+            max_split_vertices: 8,
+            plasticity: PlasticityConfig3d {
+                yield_strain: 0.05,
+                yield_angle: 0.1,
+                creep_rate: 4.0,
+                ..Default::default()
+            },
+            local_space: LocalSpaceConfig3d {
+                linear_inertia_scale: 0.3,
+                angular_inertia_scale: 0.3,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    cloth4
+        .set_local_colliders(&[LocalCollider3d::tapered_capsule(
+            Vec3::new(0.15, -0.05, 0.1),
+            Vec3::new(0.15, -0.30, 0.1),
+            0.08,
+            0.05,
+        )])
+        .unwrap();
+    cloth4
+        .set_wind_zones(&[WindZone3d::Vortex {
+            center: Vec3::ZERO,
+            axis: Vec3::Y,
+            tangential_speed: 5.0,
+            inward_pull: 1.0,
+            radius: 2.0,
+        }])
+        .unwrap();
+
+    // 2. Cosserat hair with 3D clumping grid + RenderStrandBinding3d.
+    let hair_desc = HairStrandDesc3d::new(
+        (0..6)
+            .map(|k| Vec3::new(0.0, -(k as f32) * 0.08, 0.0))
+            .collect(),
+        0.01,
+    );
+    let hair_asset = SoftBodyAsset3d::hair_strands(&[hair_desc]).unwrap();
+    let hair_bind = RenderStrandBinding3d::bind(
+        &hair_asset,
+        &[Vec3::new(0.01, -0.1, 0.0), Vec3::new(-0.01, -0.3, 0.0)],
+        2,
+    )
+    .unwrap();
+    let mut hair4 = SoftBodyController3d::register(
+        &mut w4,
+        11,
+        hair_asset,
+        BodyPose3d::new(Vec3::new(2.0, 0.0, 0.0), Quat::IDENTITY),
+        SoftBodyConfig3d {
+            substeps: 2,
+            iterations: 2,
+            enable_rigid_coupling: false,
+            hair_grid: HairGridConfig3d {
+                enabled: true,
+                grid_dims: [4, 4, 4],
+                padding: 0.1,
+                velocity_blend: StrandGradient3d::constant(0.15),
+                density_force_factor: 0.0,
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // 3. Stable Neo-Hookean FEM cube.
+    let fem_asset = SoftBodyAsset3d::neo_hookean_box(1, 1, 1, 0.2, 0.05, 25_000.0, 0.35).unwrap();
+    let mut fem4 = SoftBodyController3d::register(
+        &mut w4,
+        12,
+        fem_asset,
+        BodyPose3d::new(Vec3::new(-2.0, 0.0, 0.0), Quat::IDENTITY),
+        SoftBodyConfig3d {
+            substeps: 2,
+            iterations: 2,
+            enable_rigid_coupling: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let mut ring4 = RollbackRing::<World3dSnapshot>::try_with_capacity(4).unwrap();
+    let mut render_cloth = vec![Vec3::ZERO; cloth_skin.render_vertex_count()];
+    let mut render_hair = vec![Vec3::ZERO; hair_bind.render_vertex_count()];
+
+    let mut tick_v04 = |step_i: u32, do_tear: bool| {
+        if do_tear {
+            let _ = cloth4.tear_edge(5).unwrap();
+        }
+        let dt = 1.0 / 60.0;
+        let t = step_i as f32 * dt;
+        cloth4
+            .set_reference_frame(
+                BodyPose3d::new(
+                    Vec3::new(2.0 * t, 0.0, 0.0),
+                    Quat::from_axis_angle(Vec3::Y, 0.5 * t),
+                ),
+                dt,
+            )
+            .unwrap();
+        cloth4
+            .update_local_collider_pose(
+                0,
+                LocalColliderShape3d::TaperedCapsule {
+                    a: Vec3::new(0.15, -0.05, 0.1),
+                    b: Vec3::new(0.15, -0.30, 0.1 + 0.02 * (step_i % 5) as f32),
+                    radius_a: 0.08,
+                    radius_b: 0.05,
+                },
+            )
+            .unwrap();
+        hair4.prepare_step(&mut w4, dt, &InlineScheduler).unwrap();
+        fem4.prepare_step(&mut w4, dt, &InlineScheduler).unwrap();
+        cloth4.step(&mut w4, dt).unwrap();
+        let idx = w4.step_index();
+        w4.capture_snapshot(ring4.capture_slot_for_step(idx));
+        w4.restore_snapshot(ring4.find_step(idx).unwrap()).unwrap();
+        cloth_skin
+            .evaluate_render_positions(&cloth4, &mut render_cloth)
+            .unwrap();
+        hair4
+            .interpolate_render_strands(&hair_bind, &mut render_hair)
+            .unwrap();
+    };
+
+    // Warm up snapshot ring and trigger a vertex-split tear during steady loop too!
+    for i in 1..=8 {
+        tick_v04(i, false);
+    }
+    let before_v04 = COUNTER.counts();
+    for i in 9..=40 {
+        // Trigger vertex-split tearing in steady state with ZERO heap allocations!
+        tick_v04(i, i == 15);
+    }
+    assert_eq!(
+        COUNTER.counts(),
+        before_v04,
+        "v0.4 step/capture/restore/skinning/vertex-split must perform 0 steady-state allocations"
+    );
 }

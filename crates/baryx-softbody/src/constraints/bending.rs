@@ -47,12 +47,23 @@ pub(crate) fn scratch(a: &SoftBodyAsset3d) -> Vec<Output> {
 pub(crate) struct Pass<'a> {
     pub asset: &'a SoftBodyAsset3d,
     pub torn_bends: &'a [u32],
+    pub dyn_bends: Option<&'a [[u32; 4]]>,
+    pub plastic_rest: Option<&'a [f32]>,
     pub x: &'a mut [Vec3],
     pub weights: &'a [f32],
     pub lambda: &'a mut [f32],
     pub hh: f32,
     pub out: &'a [Output],
     pub scheduler: &'a dyn TaskScheduler,
+}
+
+#[inline]
+fn bend_vertices(asset: &SoftBodyAsset3d, dyn_bends: Option<&[[u32; 4]]>, id: usize) -> [usize; 4] {
+    if let Some(db) = dyn_bends {
+        db[id].map(|v| v as usize)
+    } else {
+        asset.bends[id].vertices
+    }
 }
 
 #[inline(always)]
@@ -126,14 +137,15 @@ impl SimdDispatch for Pass<'_> {
                             continue;
                         }
                         let b = self.asset.bends[id];
-                        for (k, &vi) in b.vertices.iter().enumerate() {
+                        let verts = bend_vertices(self.asset, self.dyn_bends, id);
+                        for (k, &vi) in verts.iter().enumerate() {
                             let pt = self.x[vi];
                             p[k][0][lane] = pt.x;
                             p[k][1][lane] = pt.y;
                             p[k][2][lane] = pt.z;
                             w_arr[k][lane] = self.weights[vi];
                         }
-                        rest_a[lane] = b.rest_angle;
+                        rest_a[lane] = self.plastic_rest.map_or(b.rest_angle, |pr| pr[id]);
                         comp[lane] = b.compliance;
                         old_l[lane] = self.lambda[id];
                     }
@@ -301,7 +313,7 @@ impl SimdDispatch for Pass<'_> {
                 if is_bit_set(self.torn_bends, id) {
                     continue;
                 }
-                let verts = self.asset.bends[id].vertices;
+                let verts = bend_vertices(self.asset, self.dyn_bends, id);
                 self.lambda[id] += f32::from_bits(out.dl.load(Relaxed));
                 for (k, &vi) in verts.iter().enumerate() {
                     let base = k * 3;

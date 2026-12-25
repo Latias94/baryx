@@ -1,8 +1,14 @@
 use crate::{
     Result,
     coloring::{anchor_hops, batches_ordered},
-    constraints::{bending, volume},
-    finite, require,
+    constraints::{bending, neo_hookean::NeoHookeanTet3d, volume},
+    finite,
+    hair::{
+        AngleLimit3d, HairStrandDesc3d, HairStrandMeta, RodBendTwist3d, RodStretchShear3d,
+        build_hair_strands_asset, validate_angle_limits, validate_rods,
+    },
+    require,
+    skinning::VertexWeightMap3d,
     state::{is_bit_set, set_bit},
 };
 use alloc::{sync::Arc, vec, vec::Vec};
@@ -208,6 +214,17 @@ pub struct SoftBodyAsset3d {
     pub(crate) tears: Arc<TearAdjacency>,
     pub(crate) max_radius: f32,
     pub(crate) default_inv_mass: f32,
+    // Optional v0.4 anime hair/cloth, FEM, and vertex-split capacity extensions.
+    // All default to empty/None/0 so v0.3 asset fingerprints stay 100% byte-identical.
+    pub(crate) weight_map: Option<VertexWeightMap3d>,
+    pub(crate) rods: Vec<RodStretchShear3d>,
+    pub(crate) rod_bends: Vec<RodBendTwist3d>,
+    pub(crate) hair_strands: Vec<HairStrandMeta>,
+    pub(crate) strand_fractions: Vec<f32>,
+    pub(crate) angle_limits: Vec<AngleLimit3d>,
+    pub(crate) neo_hookean_tets: Vec<NeoHookeanTet3d>,
+    pub(crate) neo_hookean_colors: Vec<Vec<usize>>,
+    pub(crate) max_split_vertices: usize,
 }
 
 /// Packed topology rows in permanent constraint order. Only built during asset construction.
@@ -477,6 +494,15 @@ impl SoftBodyAsset3d {
             tears,
             max_radius,
             default_inv_mass,
+            weight_map: None,
+            rods: Vec::new(),
+            rod_bends: Vec::new(),
+            hair_strands: Vec::new(),
+            strand_fractions: Vec::new(),
+            angle_limits: Vec::new(),
+            neo_hookean_tets: Vec::new(),
+            neo_hookean_colors: Vec::new(),
+            max_split_vertices: 0,
         })
     }
 
@@ -786,6 +812,111 @@ impl SoftBodyAsset3d {
         &self.colors
     }
 
+    /// Builds a 1D bone-chain / Cosserat elastic rod hair or ribbon asset from one or more
+    /// [`HairStrandDesc3d`] strand descriptors.
+    pub fn hair_strands(strands: &[HairStrandDesc3d]) -> Result<Self> {
+        let _fp = DeterministicFpGuard::enter();
+        build_hair_strands_asset(strands)
+    }
+
+    /// Attaches optional per-vertex weight maps (drag, lift, damping, gravity scale, anim drive,
+    /// world transform influence, collider mask, and cloth layer).
+    pub fn with_vertex_weight_map(mut self, map: VertexWeightMap3d) -> Result<Self> {
+        map.validate(self.rest.len())?;
+        self.weight_map = Some(map);
+        Ok(self)
+    }
+
+    /// Optional per-vertex weight map if configured.
+    pub fn vertex_weight_map(&self) -> Option<&VertexWeightMap3d> {
+        self.weight_map.as_ref()
+    }
+
+    /// Attaches Cosserat elastic rod stretch-shear and bend-twist constraints.
+    pub fn with_cosserat_rods(
+        mut self,
+        rods: Vec<RodStretchShear3d>,
+        rod_bends: Vec<RodBendTwist3d>,
+    ) -> Result<Self> {
+        validate_rods(&rods, &rod_bends, self.rest.len())?;
+        self.rods = rods;
+        self.rod_bends = rod_bends;
+        Ok(self)
+    }
+
+    /// Cosserat rod stretch-shear constraints in stable ID order.
+    pub fn rod_stretch_shear_constraints(&self) -> &[RodStretchShear3d] {
+        &self.rods
+    }
+
+    /// Cosserat rod bend-twist constraints in stable ID order.
+    pub fn rod_bend_twist_constraints(&self) -> &[RodBendTwist3d] {
+        &self.rod_bends
+    }
+
+    /// Attaches per-bone angular cone limits.
+    pub fn with_angle_limits(mut self, limits: Vec<AngleLimit3d>) -> Result<Self> {
+        validate_angle_limits(&limits, self.rest.len())?;
+        self.angle_limits = limits;
+        Ok(self)
+    }
+
+    /// Per-bone angular cone limits in stable ID order.
+    pub fn angle_limits(&self) -> &[AngleLimit3d] {
+        &self.angle_limits
+    }
+
+    /// Attaches Stable Neo-Hookean anti-inversion tetrahedral FEM elements.
+    pub fn with_neo_hookean_tets(mut self, tets: Vec<NeoHookeanTet3d>) -> Result<Self> {
+        let n = self.rest.len();
+        for t in &tets {
+            validate_vertices(t.vertices, n)?;
+            finite(
+                t.rest_volume.is_finite()
+                    && t.mu.is_finite()
+                    && t.lambda.is_finite()
+                    && t.inv_rest_matrix.x_axis.is_finite()
+                    && t.inv_rest_matrix.y_axis.is_finite()
+                    && t.inv_rest_matrix.z_axis.is_finite(),
+            )?;
+            require(t.rest_volume > 0.0 && t.mu > 0.0 && t.lambda > 0.0)?;
+        }
+        let hops = anchor_hops(n, &self.weights, &self.adj_offsets, &self.adj_neighbors);
+        self.neo_hookean_colors = batches_ordered(n, &hops, tets.iter().map(|t| t.vertices));
+        self.neo_hookean_tets = tets;
+        Ok(self)
+    }
+
+    /// Stable Neo-Hookean tetrahedral FEM elements in stable ID order.
+    pub fn neo_hookean_tets(&self) -> &[NeoHookeanTet3d] {
+        &self.neo_hookean_tets
+    }
+
+    /// Preallocates up to `max_split_vertices` spare vertex slots for zero-allocation
+    /// [`crate::TearMode::VertexSplit`] tearing.
+    pub fn with_max_split_vertices(mut self, max_split_vertices: usize) -> Result<Self> {
+        if self.rest.len().saturating_add(max_split_vertices) > MAX_PARTICLES {
+            return Err(PhysicsError::CapacityExceeded);
+        }
+        self.max_split_vertices = max_split_vertices;
+        Ok(self)
+    }
+
+    /// Preallocated spare vertex slot capacity configured on this asset.
+    pub fn max_split_vertices(&self) -> usize {
+        self.max_split_vertices
+    }
+
+    pub(crate) fn has_v04_data(&self) -> bool {
+        self.weight_map.is_some()
+            || !self.rods.is_empty()
+            || !self.rod_bends.is_empty()
+            || !self.hair_strands.is_empty()
+            || !self.angle_limits.is_empty()
+            || !self.neo_hookean_tets.is_empty()
+            || self.max_split_vertices > 0
+    }
+
     #[inline]
     pub(crate) fn are_adjacent(&self, i: usize, j: usize) -> bool {
         let start = self.adj_offsets[i] as usize;
@@ -840,6 +971,75 @@ impl SoftBodyAsset3d {
             for &fi in &row.normal_face_indices {
                 h.push_u32(fi);
             }
+        }
+        // Omit v0.4 asset suffix when unused so all v0.3 asset fingerprints remain byte-identical.
+        if self.has_v04_data() {
+            h.push_u32(0x5630_3441); // "V04A"
+            if let Some(wm) = &self.weight_map {
+                h.push_u32(1);
+                wm.hash(h)?;
+            } else {
+                h.push_u32(0);
+            }
+            h.push_u64(self.rods.len() as u64);
+            for r in &self.rods {
+                h.push_u64(r.vertices[0] as u64);
+                h.push_u64(r.vertices[1] as u64);
+                h.push_f32(r.rest_length)?;
+                h.push_f32(r.inv_mass)?;
+                h.push_f32(r.compliance)?;
+                h.push_f32(r.bishop.x)?;
+                h.push_f32(r.bishop.y)?;
+                h.push_f32(r.bishop.z)?;
+                h.push_f32(r.bishop.w)?;
+            }
+            h.push_u64(self.rod_bends.len() as u64);
+            for b in &self.rod_bends {
+                h.push_u64(b.rods[0] as u64);
+                h.push_u64(b.rods[1] as u64);
+                h.push_f32(b.compliance)?;
+                h.push_f32(b.omega0.x)?;
+                h.push_f32(b.omega0.y)?;
+                h.push_f32(b.omega0.z)?;
+                h.push_f32(b.omega0.w)?;
+            }
+            h.push_u64(self.hair_strands.len() as u64);
+            for m in &self.hair_strands {
+                h.push_u32(m.vertex_start);
+                h.push_u32(m.vertex_count);
+                h.push_u32(m.rod_start);
+                h.push_u32(m.rod_count);
+                m.global_pose_stiffness.hash(h)?;
+                h.push_f32(m.angular_damping)?;
+                h.push_f32(m.max_angular_velocity)?;
+            }
+            h.push_u64(self.strand_fractions.len() as u64);
+            for &sf in &self.strand_fractions {
+                h.push_f32(sf)?;
+            }
+            h.push_u64(self.angle_limits.len() as u64);
+            for lim in &self.angle_limits {
+                h.push_u64(lim.parent as u64);
+                h.push_u64(lim.vertex as u64);
+                h.push_u64(lim.child as u64);
+                h.push_f32(lim.max_angle)?;
+                h.push_f32(lim.compliance)?;
+                h.push_vec3(lim.rest_axis)?;
+                h.push_vec3(lim.rest_parent_axis)?;
+            }
+            h.push_u64(self.neo_hookean_tets.len() as u64);
+            for t in &self.neo_hookean_tets {
+                for v in t.vertices {
+                    h.push_u64(v as u64);
+                }
+                h.push_f32(t.rest_volume)?;
+                h.push_f32(t.mu)?;
+                h.push_f32(t.lambda)?;
+                h.push_vec3(t.inv_rest_matrix.x_axis)?;
+                h.push_vec3(t.inv_rest_matrix.y_axis)?;
+                h.push_vec3(t.inv_rest_matrix.z_axis)?;
+            }
+            h.push_u64(self.max_split_vertices as u64);
         }
         Ok(())
     }

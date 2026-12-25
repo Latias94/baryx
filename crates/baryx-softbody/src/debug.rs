@@ -57,7 +57,26 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
             |(a, b)| sink.line(a, b, EDGE_BEND),
         );
 
+        self.shared.debug_batches(
+            origin,
+            n,
+            asset.rods.len(),
+            |r, i| Some(asset.rods[i].vertices.map(|v| r.x(v))),
+            |[a, b]| sink.line(a, b, EDGE_STRUCTURAL),
+        );
+
         const TET_EDGES: [(usize, usize); 6] = [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)];
+        self.shared.debug_batches(
+            origin,
+            n,
+            asset.neo_hookean_tets.len() * TET_EDGES.len(),
+            |r, edge| {
+                let t = &asset.neo_hookean_tets[edge / TET_EDGES.len()];
+                let (i, j) = TET_EDGES[edge % TET_EDGES.len()];
+                Some((r.x(t.vertices[i]), r.x(t.vertices[j])))
+            },
+            |(a, b)| sink.line(a, b, EDGE_TET),
+        );
         self.shared.debug_batches(
             origin,
             n,
