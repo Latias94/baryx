@@ -52,11 +52,7 @@ fn warmed_streamed_queries_and_replay_do_not_allocate() {
     #[cfg(feature = "articulation")]
     {
         let tree = ArticulationTree::new(
-            Base::Floating(LinkBody {
-                mass: 1.,
-                com: Vec3::ZERO,
-                inertia: Vec3::splat(0.2),
-            }),
+            Base::Floating(LinkBody::from_diagonal(1., Vec3::ZERO, Vec3::splat(0.2))),
             Transform3 {
                 p: p + Vec3::X * 2.,
                 q: Quat::IDENTITY,

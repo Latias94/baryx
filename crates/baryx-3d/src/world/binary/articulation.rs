@@ -18,6 +18,12 @@ fn write_tree(w: &mut BinaryWriter<'_>, t: &ArticulationTree) -> Res {
     w.u64(t.link_count() as u64)?;
     w.finite_f64(t.max_mass)?;
     w.finite_f64(t.min_mass_moment)?;
+    w.u8(t.self_collision as u8)?;
+    w.u64(t.disabled_pairs.len() as u64)?;
+    for &(a, b) in &t.disabled_pairs {
+        w.u64(a as u64)?;
+        w.u64(b as u64)?;
+    }
     for (l, s) in t.links.iter().zip(&t.states) {
         w.u64(l.parent as u64)?;
         w.u8(l.n as u8)?;
@@ -54,7 +60,14 @@ fn write_tree(w: &mut BinaryWriter<'_>, t: &ArticulationTree) -> Res {
             w.finite_f32(d.stiffness)?;
             w.finite_f32(d.damping)?;
             w.finite_f32(d.max_force)?;
+            w.u8(d.target_orientation.is_some() as u8)?;
+            if let Some(q) = d.target_orientation {
+                qw(w, q)?;
+            }
         }
+        w.finite_f32(l.armature)?;
+        w.finite_f32(l.damping)?;
+        w.finite_f32(l.friction)?;
         for m in [&l.inertia, &l.st, &s.x] {
             for &x in m.0.iter().flatten() {
                 w.finite_f64(x)?;
@@ -84,6 +97,16 @@ fn read_tree(r: &mut BinaryReader<'_>, remaining: &mut usize) -> Res<Articulatio
     t.max_mass = r.finite_f64()?;
     t.min_mass_moment = r.finite_f64()?;
     check(t.max_mass >= 0. && t.min_mass_moment > 0.)?;
+    t.self_collision = flag(r)?;
+    let pair_count = records(r, count.saturating_mul(count), 16)?;
+    let mut disabled_pairs = vec_reserve(pair_count)?;
+    for _ in 0..pair_count {
+        let a = usize::try_from(r.u64()?).map_err(|_| BAD)?;
+        let b = usize::try_from(r.u64()?).map_err(|_| BAD)?;
+        check(a < b && b < count && disabled_pairs.last().is_none_or(|&prev| prev < (a, b)))?;
+        disabled_pairs.push((a, b));
+    }
+    t.disabled_pairs = disabled_pairs;
     let mut links = vec_reserve(count)?;
     t.states.clear();
     for i in 0..count {
@@ -109,13 +132,24 @@ fn read_tree(r: &mut BinaryReader<'_>, remaining: &mut usize) -> Res<Articulatio
                 stiffness: r.finite_f32()?,
                 damping: r.finite_f32()?,
                 max_force: r.finite_f32()?,
+                target_orientation: if flag(r)? { Some(qr(r)?) } else { None },
             })
         } else {
             None
         };
+        let dynamics = ArticulationJointDynamics {
+            armature: r.finite_f32()?,
+            damping: r.finite_f32()?,
+            friction: r.finite_f32()?,
+        }
+        .validated()?;
         let joint = match tag {
             0 => {
-                check(drive.is_none() && (n == 0 || (i == 0 && n == 6)))?;
+                check(
+                    drive.is_none()
+                        && (n == 0 || (i == 0 && n == 6))
+                        && dynamics == ArticulationJointDynamics::default(),
+                )?;
                 Joint::Fixed
             }
             1 => Joint::Revolute {
@@ -157,8 +191,22 @@ fn read_tree(r: &mut BinaryReader<'_>, remaining: &mut usize) -> Res<Articulatio
         let mut initial = coords;
         validated.validate(&mut initial)?;
         check(validated == joint && initial == coords)?;
+        let link = art::Link {
+            parent,
+            n,
+            rest,
+            joint,
+            inertia,
+            st,
+            com,
+            wrench,
+            armature: dynamics.armature,
+            damping: dynamics.damping,
+            friction: dynamics.friction,
+        };
         if i > 0 || n == 6 {
             inertia.inverse(6)?;
+            art::link_min_inertia_at_com(&link)?;
         }
         let expected_x = if i == 0 {
             SpatialMat6::default()
@@ -183,16 +231,7 @@ fn read_tree(r: &mut BinaryReader<'_>, remaining: &mut usize) -> Res<Articulatio
             SpatialMat6::x(local)
         };
         check(x.0 == expected_x.0)?;
-        links.push(art::Link {
-            parent,
-            n,
-            rest,
-            joint,
-            inertia,
-            st,
-            com,
-            wrench,
-        });
+        links.push(link);
         t.states.push(art::State {
             joint: coords,
             world,
@@ -219,6 +258,8 @@ impl<P: WorldPos3> Trees<P> {
             w.u32(e.id.0)?;
             w.u32(e.id.1)?;
             posw(w, e.origin)?;
+            w.finite_f32(e.sleep_time)?;
+            w.u8(e.sleeping as u8)?;
             write_tree(w, &e.tree)?;
             w.u64(e.shapes.len() as u64)?;
             for c in e.shapes.iter() {
@@ -238,6 +279,7 @@ impl<P: WorldPos3> Trees<P> {
             w.finite_f32(c.lambda)?;
             v3w(w, c.tangent)?;
             v3w(w, c.angular)?;
+            w.finite_f32(c.last_h)?;
         }
         for list in [&pass.links, &pass.requested_links] {
             w.u64(list.len() as u64)?;
@@ -268,6 +310,9 @@ impl<P: WorldPos3> Trees<P> {
             let id = ArticulationId(r.u32()?, r.u32()?);
             check(t.ids.is_valid(id.0, id.1) && t.entries.last().is_none_or(|x| x.id < id))?;
             let origin = posr(r)?;
+            let sleep_time = r.finite_f32()?;
+            check(sleep_time >= 0.)?;
+            let sleeping = flag(r)?;
             let tree = read_tree(r, &mut remaining)?;
             let mut shapes = Vec::new();
             for _ in 0..records(r, l.max_shapes, 24)? {
@@ -279,15 +324,23 @@ impl<P: WorldPos3> Trees<P> {
                 check(!desc.is_sensor)?;
                 shapes.push(Collider { id, link, desc });
             }
-            t.entries.push(Entry {
+            let mut entry = Entry {
                 id,
                 origin,
                 tree,
                 shapes: Arc::new(shapes),
-            });
+                sleep_time,
+                sleeping,
+                cached_aabb: Aabb3::EMPTY,
+                supported: false,
+                steps: 0,
+                h: 0.,
+            };
+            entry.refresh_aabb(s.config.speculative_distance)?;
+            t.entries.push(entry);
         }
         check(seen.len() == t.shape_ids.live_count())?;
-        for _ in 0..records(r, l.max_shapes.saturating_mul(l.max_shapes), 64)? {
+        for _ in 0..records(r, l.max_shapes.saturating_mul(l.max_shapes), 68)? {
             let pair = [shape_id(r)?, shape_id(r)?];
             check(pair[0] != pair[1] && pair.iter().any(|&id| t.has_collider(id)))?;
             for id in pair {
@@ -304,12 +357,19 @@ impl<P: WorldPos3> Trees<P> {
             }
             let key = Key(pair, r.u32()?, FeatureId3d(r.u32()?));
             check(t.cache.last().is_none_or(|c| c.key <= key))?;
+            let n = v3r(r)?;
+            let lambda = r.finite_f32()?;
+            let tangent = v3r(r)?;
+            let angular = v3r(r)?;
+            let last_h = r.finite_f32()?;
+            check(last_h >= 0.)?;
             t.cache.push(Impulse {
                 key,
-                n: v3r(r)?,
-                lambda: r.finite_f32()?,
-                tangent: v3r(r)?,
-                angular: v3r(r)?,
+                n,
+                lambda,
+                tangent,
+                angular,
+                last_h,
             });
         }
         for list in [&mut s.passage.links, &mut s.passage.requested_links] {

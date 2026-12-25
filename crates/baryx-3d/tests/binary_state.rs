@@ -377,11 +377,7 @@ fn populate_with_rows<P: WorldPos3>(w: &mut World3dCore<P>, mode: SimdMode, cust
         tree.add_link(
             0,
             Transform3::default(),
-            LinkBody {
-                mass: 1.,
-                com: Vec3::X,
-                inertia: Vec3::splat(1.),
-            },
+            LinkBody::from_diagonal(1., Vec3::X, Vec3::splat(1.)),
             ArticulationJoint::Revolute {
                 axis: Vec3::Z,
                 limits: Some((-1., 1.)),
@@ -918,11 +914,7 @@ fn floating_articulation_contact_cache() {
         )),
     )
     .unwrap();
-    let root = LinkBody {
-        mass: 1.,
-        com: Vec3::ZERO,
-        inertia: Vec3::splat(1.),
-    };
+    let root = LinkBody::from_diagonal(1., Vec3::ZERO, Vec3::splat(1.));
     let tree = ArticulationTree::new(
         Base::Floating(root),
         Transform3 {

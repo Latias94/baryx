@@ -349,7 +349,10 @@ impl<P: WorldPos3> World3dCore<P> {
                 finite(valid_pos(m.prev_pose.p))?;
             }
             #[cfg(feature = "articulation")]
-            s.trees.rebase(d)?;
+            {
+                let pad = s.config.speculative_distance;
+                s.trees.rebase(d, pad)?;
+            }
             for op in &mut s.queue {
                 op.rebase::<P>(d)?;
             }
@@ -489,6 +492,101 @@ impl<P: WorldPos3> World3dCore<P> {
             _ => return Err(PhysicsError::InvalidParameter),
         };
         self.edit_joint(id, d, Some(k))
+    }
+    /// Read the opaque host tag stored on a live joint.
+    pub fn joint_user_data(&self, id: JointId) -> Option<u64> {
+        self.joint_desc(id).map(|d| d.user_data)
+    }
+    /// Update the opaque host tag stored on a live joint without waking or resetting warm starts.
+    pub fn set_joint_user_data(&mut self, id: JointId, user_data: u64) -> Res {
+        if let Some(j) = self.s.links.iter_mut().find(|j| j.id == id) {
+            j.desc.user_data = user_data;
+            return Ok(());
+        }
+        for slab in Arc::make_mut(self.s.sets.sleeping_directory_mut())
+            .iter_mut()
+            .flatten()
+        {
+            if slab.joints.iter().any(|j| j.id == id) {
+                let slab = Arc::make_mut(slab);
+                if let Some(j) = slab.joints.iter_mut().find(|j| j.id == id) {
+                    j.desc.user_data = user_data;
+                    return Ok(());
+                }
+            }
+        }
+        Err(BAD)
+    }
+    /// Clear cached warm-start impulses for one joint while preserving its mechanical phase.
+    pub fn reset_joint_warm_start(&mut self, id: JointId) -> Res {
+        let d = *self.joint_desc(id).ok_or(BAD)?;
+        self.preflight_wake(d.body_a)?;
+        self.preflight_wake(d.body_b)?;
+        self.wake_body(d.body_a)?;
+        self.wake_body(d.body_b)?;
+        let i = self.joint_index(id)?;
+        let j = &mut self.s.links[i];
+        let phase = j.cache.phase;
+        j.cache = Cache {
+            phase,
+            ..Default::default()
+        };
+        Ok(())
+    }
+    /// Update the angular motor target and gains on a [`JointKind3d::SwingTwist`] joint
+    /// while preserving its pivot and limit warm starts.
+    pub fn set_joint_swing_twist_motor(
+        &mut self,
+        id: JointId,
+        motor: Option<AngularMotor3d>,
+    ) -> Res {
+        let mut d = *self.joint_desc(id).ok_or(BAD)?;
+        let JointKind3d::SwingTwist(st) = &mut d.kind else {
+            return Err(PhysicsError::InvalidParameter);
+        };
+        st.motor = motor;
+        d.validate()?;
+        self.preflight_wake(d.body_a)?;
+        self.preflight_wake(d.body_b)?;
+        self.wake_body(d.body_a)?;
+        self.wake_body(d.body_b)?;
+        let i = self.joint_index(id)?;
+        let j = &mut self.s.links[i];
+        j.desc.kind = d.kind;
+        if motor.is_none() {
+            j.cache.angular = Vec3::ZERO;
+        }
+        Ok(())
+    }
+    /// Update elliptical half-cone and twist limits on a [`JointKind3d::SwingTwist`] joint.
+    pub fn set_joint_swing_twist_limits(
+        &mut self,
+        id: JointId,
+        normal_half_cone_angle: f32,
+        plane_half_cone_angle: f32,
+        twist_min: f32,
+        twist_max: f32,
+    ) -> Res {
+        let mut d = *self.joint_desc(id).ok_or(BAD)?;
+        let JointKind3d::SwingTwist(st) = &mut d.kind else {
+            return Err(PhysicsError::InvalidParameter);
+        };
+        st.normal_half_cone_angle = normal_half_cone_angle;
+        st.plane_half_cone_angle = plane_half_cone_angle;
+        st.twist_min = twist_min;
+        st.twist_max = twist_max;
+        d.validate()?;
+        self.preflight_wake(d.body_a)?;
+        self.preflight_wake(d.body_b)?;
+        self.wake_body(d.body_a)?;
+        self.wake_body(d.body_b)?;
+        let i = self.joint_index(id)?;
+        let j = &mut self.s.links[i];
+        j.desc.kind = d.kind;
+        j.cache.rows[0] = 0.0;
+        j.cache.rows[1] = 0.0;
+        j.cache.rows[2] = 0.0;
+        Ok(())
     }
 }
 

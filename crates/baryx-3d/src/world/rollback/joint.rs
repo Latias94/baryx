@@ -14,6 +14,7 @@ pub(super) fn hash_joint_links(h: &mut CanonicalHasher, links: &[Link]) -> Res {
         h.push_f32(d.zeta)?;
         h.push_u32(d.extra_substeps);
         h.push_u32(d.extra_solver_iterations);
+        h.push_u64(d.user_data);
         h.push_vec3(d.frame.local_anchor_a)?;
         h.push_vec3(d.frame.local_anchor_b)?;
         h.push_quat(d.frame.local_rot_a)?;
@@ -48,6 +49,23 @@ pub(super) fn hash_joint_links(h: &mut CanonicalHasher, links: &[Link]) -> Res {
                 h.push_f32(p.ratio)?;
                 h.push_f32(p.max_length)?;
                 h.push_u32(p.allow_slack as u32);
+            }
+            SwingTwist(st) => {
+                h.push_u32(10);
+                h.push_f32(st.normal_half_cone_angle)?;
+                h.push_f32(st.plane_half_cone_angle)?;
+                h.push_f32(st.twist_min)?;
+                h.push_f32(st.twist_max)?;
+                h.push_u32(st.motor.is_some() as u32);
+                if let Some(m) = st.motor {
+                    h.push_quat(m.target_orientation)?;
+                    h.push_vec3(m.target_angular_velocity)?;
+                    for sp in [m.swing, m.twist] {
+                        h.push_f32(sp.frequency)?;
+                        h.push_f32(sp.damping_ratio)?;
+                        h.push_f32(sp.max_torque)?;
+                    }
+                }
             }
             Spherical => h.push_u32(0),
             Fixed => h.push_u32(1),
@@ -101,6 +119,7 @@ pub(super) fn hash_joint_links(h: &mut CanonicalHasher, links: &[Link]) -> Res {
         for v in j.cache.rows {
             h.push_f32(v)?;
         }
+        h.push_f32(j.cache.last_h)?;
     }
     Ok(())
 }

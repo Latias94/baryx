@@ -120,6 +120,7 @@ struct Cache {
     angular: Vec3,
     rows: [f32; 7],
     phase: f32,
+    last_h: f32,
 }
 #[derive(Clone, Copy, Debug)]
 struct Link {
@@ -405,6 +406,8 @@ impl<P: WorldPos3> World3dCore<P> {
             for body in &mut self.s.sets.awake_set.sims {
                 body.sleep = 0.;
             }
+            #[cfg(feature = "articulation")]
+            self.s.trees.wake_all();
             self.s.gravity = v;
         }
         Ok(())
@@ -2015,6 +2018,7 @@ mod tests {
                 angular: Vec3::Y,
                 rows: [1.; 7],
                 phase: 0.,
+                last_h: 0.,
             };
             match edit {
                 0 => w.set_body_transform(b, Vec3::Z, Quat::IDENTITY),

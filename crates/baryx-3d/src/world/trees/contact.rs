@@ -8,12 +8,15 @@ struct Instance<'a> {
     link: Option<ArticulationLinkId>,
     desc: &'a ShapeDesc3d,
     pose: Transform3,
+    link_pose: Transform3,
+    body_rot: Quat,
     end: End,
 }
 impl<'a> Instance<'a> {
     fn link<P: WorldPos3>(tree: usize, e: &'a Entry<P>, c: &'a Collider, origin: P) -> Res<Self> {
         let offset = e.origin.sub_to_f32(origin);
-        let mut pose = e.tree.link_world_pose(c.link)? * c.desc.local_transform;
+        let link_pose = e.tree.link_world_pose(c.link)?;
+        let mut pose = link_pose * c.desc.local_transform;
         pose.p += offset;
         Ok(Self {
             shape: c.id,
@@ -21,15 +24,19 @@ impl<'a> Instance<'a> {
             link: Some(ArticulationLinkId(e.id, c.link)),
             desc: &c.desc,
             pose,
+            link_pose,
+            body_rot: Quat::IDENTITY,
             end: End::Link {
                 tree,
                 link: c.link,
                 point: -offset,
+                local_point: Vec3::ZERO,
             },
         })
     }
     fn body<P: WorldPos3>(s: &'a State<P>, sh: &'a ShapeSlot3d, slot: BodySlot, origin: P) -> Self {
         let mut sim = *s.sim(slot);
+        let base_rot = sim.rotation;
         let state = s.trees.body_state(s, slot, sh.owner);
         let center = sim.com().sub_to_f32(origin) + state.delta_pos;
         sim.rotation = state.delta_rot * sim.rotation;
@@ -45,10 +52,15 @@ impl<'a> Instance<'a> {
             link: None,
             desc: d,
             pose,
+            link_pose: Transform3::default(),
+            body_rot: sim.rotation,
             end: End::Body {
                 id: sh.owner,
                 index: None,
                 arm: -center,
+                local_arm: Vec3::ZERO,
+                prev_delta_pos: state.delta_pos,
+                base_rot,
                 mass: r.inv_mass,
                 inertia: r.inv_i,
             },
@@ -57,8 +69,16 @@ impl<'a> Instance<'a> {
     fn at(self, p: Vec3) -> End {
         let mut end = self.end;
         match &mut end {
-            End::Link { point, .. } => *point += p,
-            End::Body { arm, .. } => *arm += p,
+            End::Link {
+                point, local_point, ..
+            } => {
+                *point += p;
+                *local_point = self.link_pose.q.inv_rotate(*point - self.link_pose.p);
+            }
+            End::Body { arm, local_arm, .. } => {
+                *arm += p;
+                *local_arm = self.body_rot.inv_rotate(*arm);
+            }
         }
         end
     }
@@ -81,8 +101,9 @@ pub(super) struct LinkBounds {
 impl LinkBounds {
     // BVH order is private. Publish pairs in canonical handle order even
     // when the SAH split changes or a tree reuses an older slot.
-    fn collect(
+    fn collect<P: WorldPos3>(
         &mut self,
+        entries: &[Entry<P>],
         id: ShapeId,
         other: Other,
         area: Aabb3,
@@ -96,10 +117,22 @@ impl LinkBounds {
             .map_err(|_| PhysicsError::CapacityExceeded)?;
         for &leaf in &self.hits {
             let i = leaf as usize;
-            if let Other::Link(j) = other
-                && self.indices[i].0 >= self.indices[j].0
-            {
-                continue;
+            if let Other::Link(j) = other {
+                let (ti, si) = self.indices[i];
+                let (tj, sj) = self.indices[j];
+                if ti > tj {
+                    continue;
+                }
+                if ti == tj {
+                    if i >= j {
+                        continue;
+                    }
+                    let la = entries[ti].shapes[si].link;
+                    let lb = entries[tj].shapes[sj].link;
+                    if !entries[ti].tree.is_self_collision_allowed(la, lb) {
+                        continue;
+                    }
+                }
             }
             let raw = self.leaves[i].tie_key;
             let link = ShapeId::from_raw((raw >> 32) as u32, raw as u32);
@@ -225,10 +258,14 @@ impl Patches<'_> {
                     lambda: 0.,
                     tangent: Vec3::ZERO,
                     angular: Vec3::ZERO,
+                    last_h: 0.,
                 },
                 ends: [a.at(p.point), b.at(p.point)],
                 gap: p.separation,
                 target: 0.,
+                incoming: 0.,
+                peak_lambda: 0.,
+                bounced: false,
                 friction: edit.friction,
                 bounce: edit.restitution,
                 conveyor,
@@ -249,7 +286,15 @@ impl<P: WorldPos3> Trees<P> {
         }
         s.state(slot)
     }
-    fn gather(&self, s: &State<P>, broad: &mut LinkBounds, patches: &mut Patches<'_>) -> Res {
+    fn gather(
+        &self,
+        s: &State<P>,
+        awake_bvh: &DynamicBvh4_3d,
+        inactive_bvh: &DynamicBvh4_3d,
+        broad: &mut LinkBounds,
+        patches: &mut Patches<'_>,
+        step_zero: bool,
+    ) -> Res {
         let count = self.shape_ids.live_count();
         if count == 0 {
             return Ok(());
@@ -265,7 +310,14 @@ impl<P: WorldPos3> Trees<P> {
         rollback::reserve(&mut broad.leaves, count)?;
         rollback::reserve(&mut broad.indices, count)?;
         rollback::reserve(&mut broad.hits, count)?;
+        let mut awake_trees = 0usize;
+        let mut any_self_collision = false;
         for (i, e) in self.entries.iter().enumerate() {
+            if e.sleeping || e.shapes.is_empty() {
+                continue;
+            }
+            awake_trees += 1;
+            any_self_collision |= e.tree.self_collision();
             for (j, c) in e.shapes.iter().enumerate() {
                 let pose = e.tree.link_world_pose(c.link)? * c.desc.local_transform;
                 let b = c.desc.shape.compute_aabb(pose);
@@ -282,14 +334,24 @@ impl<P: WorldPos3> Trees<P> {
                 broad.indices.push((i, j));
             }
         }
-        broad
-            .bvh
-            .try_rebuild_sah_with_scratch(&broad.leaves, &mut broad.scratch)?;
-        if self.entries.len() > 1 {
-            for j in 0..count {
+        let active_leaves = broad.leaves.len();
+        if active_leaves == 0 {
+            return Ok(());
+        }
+        let need_link_bvh = awake_trees > 1
+            || any_self_collision
+            || (!step_zero && !s.sets.awake_set.sims.is_empty());
+        if need_link_bvh {
+            broad
+                .bvh
+                .try_rebuild_sah_with_scratch(&broad.leaves, &mut broad.scratch)?;
+        }
+        if awake_trees > 1 || any_self_collision {
+            for j in 0..active_leaves {
                 let (tree, shape) = broad.indices[j];
                 let c = &self.entries[tree].shapes[shape];
                 broad.collect(
+                    &self.entries,
                     c.id,
                     Other::Link(j),
                     broad.leaves[j].bounds,
@@ -298,45 +360,114 @@ impl<P: WorldPos3> Trees<P> {
                 )?;
             }
         }
-        // Rigid BVHs still contain tick-start poses. Test the current solver
-        // deltas against the link BVH exactly once per rigid instance.
-        for k in 0..s.ids.shape.high_water_mark() {
-            let sh = s.by_index(k as u32);
-            if sh.id.is_null() || sh.data().is_sensor {
+        // Query static & sleeping rigid shapes via O(log N) BVH4 (inactive + mounted chunks)
+        // instead of scanning 0..high_water_mark().
+        let inactive_snap = inactive_bvh.snapshot();
+        let awake_snap = awake_bvh.snapshot();
+        let mut cap_err: Option<PhysicsError> = None;
+        for (i, leaf) in broad.leaves.iter().enumerate() {
+            let (tree, shape) = broad.indices[i];
+            let link_id = self.entries[tree].shapes[shape].id;
+            let mut visit_rigid = |sh_idx: u32| {
+                if cap_err.is_some() {
+                    return;
+                }
+                let sh = s.by_index(sh_idx);
+                if sh.id.is_null() || sh.data().is_sensor || !leaf.filter.matches(sh.data().filter)
+                {
+                    return;
+                }
+                let Ok(slot) = s.slot(sh.owner) else {
+                    return;
+                };
+                if slot.set_index == SET_DISABLED {
+                    return;
+                }
+                if broad.candidates.try_reserve(1).is_err() {
+                    cap_err = Some(PhysicsError::CapacityExceeded);
+                    return;
+                }
+                broad.candidates.push((
+                    [sh.id.min(link_id), sh.id.max(link_id)],
+                    i,
+                    Other::Body(sh.id),
+                ));
+            };
+            inactive_snap.query_aabb_with(leaf.bounds, leaf.filter, mode, &mut visit_rigid);
+            if !s.chunks.entries.is_empty() {
+                s.chunks.visit(
+                    chunk_search(leaf.bounds, s.config.speculative_distance),
+                    leaf.filter,
+                    mode,
+                    &mut visit_rigid,
+                );
+            }
+            if step_zero {
+                awake_snap.query_aabb_with(leaf.bounds, leaf.filter, mode, &mut visit_rigid);
+            }
+            if let Some(e) = cap_err {
+                return Err(e);
+            }
+        }
+        // Mid-tick (step > 0): awake rigid bodies have solver deltas relative to tick-start BVH.
+        // Visit only the awake rigid set (never static/sleeping bodies) against the link BVH.
+        if !step_zero {
+            for b in &s.sets.awake_set.sims {
+                let slot = s.slot(b.id)?;
+                if slot.set_index == SET_DISABLED {
+                    continue;
+                }
+                let mut cur = b.head;
+                while let Some(id) = cur {
+                    let sh = s.shape(id)?;
+                    cur = sh.next;
+                    if sh.data().is_sensor || matches!(sh.data().shape, Shape3d::HalfSpace(_)) {
+                        continue;
+                    }
+                    let origin = s.sim(slot).position;
+                    let pose = Instance::body(s, sh, slot, origin).pose;
+                    let bounds = origin.conservative_world_aabb(sh.data().shape.compute_aabb(pose));
+                    broad.collect(
+                        &self.entries,
+                        sh.id,
+                        Other::Body(sh.id),
+                        bounds,
+                        sh.data().filter,
+                        mode,
+                    )?;
+                }
+            }
+        }
+        // Infinite HalfSpace shapes never enter any BVH; test only the small planes list.
+        for &pid in &s.ids.planes {
+            let sh = s.shape(pid)?;
+            if sh.data().is_sensor {
                 continue;
             }
             let slot = s.slot(sh.owner)?;
             if slot.set_index == SET_DISABLED {
                 continue;
             }
-            // Infinite shapes never enter the BVH. Reuse the padded link
-            // bounds and merge plane pairs into the same canonical ordering.
-            if matches!(sh.data().shape, Shape3d::HalfSpace(_)) {
-                for (i, leaf) in broad.leaves.iter().enumerate() {
-                    if leaf.filter.matches(sh.data().filter)
-                        && planes::intersects(s.sim(slot), sh.data(), leaf.bounds, 0.)
-                    {
-                        let (tree, shape) = broad.indices[i];
-                        let link = self.entries[tree].shapes[shape].id;
-                        broad
-                            .candidates
-                            .try_reserve(1)
-                            .map_err(|_| PhysicsError::CapacityExceeded)?;
-                        broad.candidates.push((
-                            [sh.id.min(link), sh.id.max(link)],
-                            i,
-                            Other::Body(sh.id),
-                        ));
-                    }
+            for (i, leaf) in broad.leaves.iter().enumerate() {
+                if leaf.filter.matches(sh.data().filter)
+                    && planes::intersects(s.sim(slot), sh.data(), leaf.bounds, 0.)
+                {
+                    let (tree, shape) = broad.indices[i];
+                    let link = self.entries[tree].shapes[shape].id;
+                    broad
+                        .candidates
+                        .try_reserve(1)
+                        .map_err(|_| PhysicsError::CapacityExceeded)?;
+                    broad.candidates.push((
+                        [sh.id.min(link), sh.id.max(link)],
+                        i,
+                        Other::Body(sh.id),
+                    ));
                 }
-                continue;
             }
-            let origin = s.sim(slot).position;
-            let pose = Instance::body(s, sh, slot, origin).pose;
-            let bounds = origin.conservative_world_aabb(sh.data().shape.compute_aabb(pose));
-            broad.collect(sh.id, Other::Body(sh.id), bounds, sh.data().filter, mode)?;
         }
         broad.candidates.sort_unstable_by_key(|x| x.0);
+        broad.candidates.dedup_by_key(|x| x.0);
         for &(_, i, other) in &broad.candidates {
             let (tree, shape) = broad.indices[i];
             let e = &self.entries[tree];
@@ -417,7 +548,14 @@ impl<P: WorldPos3> State<P> {
         }
         Ok(())
     }
-    pub(in crate::world) fn tree_rows(&mut self, policy: Policy<'_>, first: bool) -> Res {
+    pub(in crate::world) fn tree_rows_with_bvh(
+        &mut self,
+        awake_bvh: &DynamicBvh4_3d,
+        inactive_bvh: &DynamicBvh4_3d,
+        policy: Policy<'_>,
+        first: bool,
+        step_zero: bool,
+    ) -> Res {
         let mut rows = ::core::mem::take(&mut self.trees.rows);
         rows.clear();
         let mut passage = ::core::mem::take(&mut self.passage);
@@ -426,27 +564,217 @@ impl<P: WorldPos3> State<P> {
         if first {
             edits.clear();
         }
+        let mut patches = Patches {
+            policy,
+            cfg: self.config,
+            rows: &mut rows,
+            passage: &mut passage,
+            pairs: 0,
+            edits: &mut edits,
+        };
         let result = self.trees.gather(
             self,
+            awake_bvh,
+            inactive_bvh,
             &mut bounds,
-            &mut Patches {
-                policy,
-                cfg: self.config,
-                rows: &mut rows,
-                passage: &mut passage,
-                pairs: 0,
-                edits: &mut edits,
-            },
+            &mut patches,
+            step_zero,
         );
+        let pairs_emitted = patches.pairs;
         bounds.edits = edits;
         self.trees.bounds = Some(bounds);
         self.passage = passage;
         rows.sort_unstable_by_key(|r| r.cache.key);
         self.trees.rows = rows;
+        self.trees.pairs_emitted = pairs_emitted;
         result
     }
 }
 impl<P: WorldPos3> World3dCore<P> {
+    // Wake sleeping articulation trees overlapped by awake rigid bodies or awake trees,
+    // then sweep awake moving links against sleeping rigid bodies BEFORE rigid narrowphase.
+    pub(in crate::world) fn wake_tree_swept(
+        &mut self,
+        dt: f32,
+        filter: &dyn PureParallelContactFilter,
+        hooks: Option<&dyn PhysicsHooks3d>,
+    ) -> Res {
+        if self.s.trees.is_empty() {
+            return Ok(());
+        }
+        let mode = self.s.config.simd_mode;
+        let pad = self.s.config.speculative_distance;
+        // 1. Wake any sleeping tree if sleeping is disabled, external wrench exists,
+        //    or an awake rigid body / awake tree overlaps its cached AABB.
+        if !self.s.config.enable_sleeping {
+            self.s.trees.wake_all();
+        } else {
+            let awake_snap = self.awake.snapshot();
+            // Refresh AABBs for awake trees so we can test sleeping-tree overlap accurately.
+            for e in &mut self.s.trees.entries {
+                if !e.sleeping {
+                    e.refresh_aabb(pad)?;
+                }
+            }
+            for i in 0..self.s.trees.entries.len() {
+                if !self.s.trees.entries[i].sleeping {
+                    continue;
+                }
+                if self.s.trees.entries[i].tree.has_external_wrench() {
+                    self.s.trees.entries[i].wake();
+                    continue;
+                }
+                let aabb = self.s.trees.entries[i].cached_aabb;
+                if !aabb.intersects(aabb) {
+                    continue;
+                }
+                let mut touched = false;
+                awake_snap.query_aabb_with(aabb, CollisionFilter::ALL, mode, |sh_idx| {
+                    if touched {
+                        return;
+                    }
+                    let sh = self.s.by_index(sh_idx);
+                    if !sh.id.is_null() && !sh.data().is_sensor {
+                        touched = true;
+                    }
+                });
+                if !touched {
+                    for (j, other) in self.s.trees.entries.iter().enumerate() {
+                        if i != j && !other.sleeping && aabb.intersects(other.cached_aabb) {
+                            touched = true;
+                            break;
+                        }
+                    }
+                }
+                if touched {
+                    self.s.trees.entries[i].wake();
+                }
+            }
+        }
+        // 2. Sweep moving awake tree links against sleeping rigid bodies BEFORE rigid narrowphase.
+        if self.s.sets.sleeping_directory().is_empty() {
+            return Ok(());
+        }
+        self.broad.static_wakes.clear();
+        let inactive_snap = self.inactive.snapshot();
+        let mut error: Option<PhysicsError> = None;
+        let expand = Vec3::splat(pad);
+        for e in &self.s.trees.entries {
+            if e.sleeping || e.shapes.is_empty() {
+                continue;
+            }
+            for c in e.shapes.iter() {
+                let v = e.tree.link_velocity(c.link)?;
+                let d = v.linear * dt;
+                let spin = v.angular * dt;
+                if d == Vec3::ZERO && spin == Vec3::ZERO {
+                    continue;
+                }
+                let link_pose = e.tree.link_world_pose(c.link)?;
+                let pose = link_pose * c.desc.local_transform;
+                let local_aabb = c.desc.shape.compute_aabb(pose);
+                let base_world = e.origin.conservative_world_aabb(Aabb3::new(
+                    local_aabb.min - expand,
+                    local_aabb.max + expand,
+                ));
+                let mut swept =
+                    base_world.union(Aabb3::new(base_world.min + d, base_world.max + d));
+                if spin != Vec3::ZERO {
+                    let half = (local_aabb.max - local_aabb.min) * 0.5;
+                    let arm = (pose.p - link_pose.p).length() + half.length();
+                    let rot_pad = Vec3::splat(arm * min_f32(spin.length(), 2.0));
+                    swept = Aabb3::new(swept.min - rot_pad, swept.max + rot_pad);
+                }
+                let link_id = ArticulationLinkId(e.id, c.link);
+                let link_body = e.id.body();
+                inactive_snap.query_aabb_with(swept, c.desc.filter, mode, |sh_idx| {
+                    if error.is_some() {
+                        return;
+                    }
+                    let other = self.s.by_index(sh_idx);
+                    if other.id.is_null() || other.data().is_sensor {
+                        return;
+                    }
+                    let Ok(slot) = self.s.slot(other.owner) else {
+                        return;
+                    };
+                    if slot.set_index < FIRST_SLEEPING_SET
+                        || !c.desc.filter.matches(other.data().filter)
+                    {
+                        return;
+                    }
+                    if self
+                        .s
+                        .passage
+                        .links
+                        .binary_search(&(other.id, link_id))
+                        .is_ok()
+                    {
+                        return;
+                    }
+                    let (sa, ba, ua, sb, bb, ub) = if c.id < other.id {
+                        (
+                            c.id,
+                            link_body,
+                            c.desc.user_data,
+                            other.id,
+                            other.owner,
+                            other.data().user_data,
+                        )
+                    } else {
+                        (
+                            other.id,
+                            other.owner,
+                            other.data().user_data,
+                            c.id,
+                            link_body,
+                            c.desc.user_data,
+                        )
+                    };
+                    if !filter.should_collide(sa, ba, ua, sb, bb, ub) {
+                        return;
+                    }
+                    // If hooks are active, defer waking to `tree_rows` + `wake_tree_contacts`
+                    // when shapes already overlap, or skip if hooks reject swept contact.
+                    if let Some(h) = hooks {
+                        let mut edit = SolverContact3d {
+                            shapes: [sa, sb],
+                            bodies: [ba, bb],
+                            articulation_links: if c.id < other.id {
+                                [Some(link_id), None]
+                            } else {
+                                [None, Some(link_id)]
+                            },
+                            normal: d.normalize_or_zero(),
+                            separation: 0.,
+                            enabled: true,
+                            latch_state: self.s.passage.get([sa, sb]),
+                            friction: sqrt_f32(c.desc.friction) * sqrt_f32(other.data().friction),
+                            restitution: max_f32(c.desc.restitution, other.data().restitution),
+                            tangent_velocity: c.desc.tangent_speed - other.data().tangent_speed,
+                        };
+                        if edit.normal == Vec3::ZERO {
+                            edit.normal = Vec3::Y;
+                        }
+                        h.modify_solver_contacts(&mut edit);
+                        if let Err(err) = edit.validate() {
+                            error = Some(err);
+                            return;
+                        }
+                        if !edit.enabled {
+                            return;
+                        }
+                    }
+                    self.broad.static_wakes.push(other.owner);
+                });
+                if let Some(err) = error {
+                    return Err(err);
+                }
+            }
+        }
+        self.plan_wakes()?;
+        self.commit_wakes()
+    }
     /// Ignore this platform until the last collider of the link separates.
     pub fn request_articulation_drop_through(
         &mut self,

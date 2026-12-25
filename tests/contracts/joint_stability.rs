@@ -103,9 +103,11 @@ fn run_3d_bridge(
     let mut max_y = f32::NEG_INFINITY;
     let mut max_tail_speed = 0.0_f32;
     let mut max_gap = 0.0_f32;
-    for t in 0..480 {
+    // Compliant user springs (`hertz > 0`) retain real spring momentum in Pass::Relax (M2-01),
+    // so an 8-plank 30 Hz elastic catenary decays under its true physical damping rate (~3.25x / 2s).
+    for t in 0..600 {
         w.step(DT).unwrap();
-        if t >= 360 {
+        if t >= 480 {
             let mid_y = w.body_transform(planks[4]).unwrap().p.y;
             min_y = min_f32(min_y, mid_y);
             max_y = max_f32(max_y, mid_y);
@@ -134,6 +136,7 @@ fn run_3d_bridge(
 fn catenary_bridge_3d_converges_across_joint_kinds_iterations_and_simd_widths() {
     for spherical in [false, true] {
         for (substeps, extra_iters, hertz, zeta) in [
+            (8, 0, 0.0, 1.0),
             (8, 0, 30.0, 1.0),
             (8, 2, 30.0, 1.0),
             (8, 0, 60.0, 2.0),

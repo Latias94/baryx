@@ -70,11 +70,7 @@ fn spherical_twist_crosses_correct_stop_in_both_directions() {
 }
 #[test]
 fn reject_rank_deficient_root_at_construction() {
-    let b = LinkBody {
-        mass: 1.,
-        inertia: Vec3::splat(1.),
-        com: Vec3::X * 1e9,
-    };
+    let b = LinkBody::from_diagonal(1., Vec3::X * 1e9, Vec3::splat(1.));
     assert!(matches!(
         ArticulationTree::new(Base::Floating(b), at(Vec3::ZERO)),
         Err(PhysicsError::InvalidParameter)
@@ -111,11 +107,7 @@ fn locked_slider_and_outward_stop_have_no_impulse_response() {
 }
 #[test]
 fn eccentric_free_rotation_preserves_com() {
-    let b = LinkBody {
-        mass: 1.,
-        inertia: Vec3::splat(1.),
-        com: Vec3::X,
-    };
+    let b = LinkBody::from_diagonal(1., Vec3::X, Vec3::splat(1.));
     let mut tree = ArticulationTree::new(Base::Floating(b), at(Vec3::ZERO)).unwrap();
     tree.apply_external_impulse(0, Vec3::ZERO, Vec3::ZERO, Vec3::Z)
         .unwrap();
@@ -532,10 +524,7 @@ fn coaxial_stops_redistribute_momentum_and_dissipate_energy() {
                     .add_link(
                         parent,
                         at(Vec3::ZERO),
-                        LinkBody {
-                            inertia: Vec3::splat(1.),
-                            ..mass(1.)
-                        },
+                        LinkBody::from_diagonal(1., Vec3::ZERO, Vec3::splat(1.)),
                         joint,
                         JointState {
                             velocity: Vec3::X * (if i == 0 { 10. * sign } else { -10. * sign }),

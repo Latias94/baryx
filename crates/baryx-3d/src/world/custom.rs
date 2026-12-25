@@ -1,29 +1,69 @@
 //! Ordered scalar K-body blocks. The shared graph assigns conflicts before SIMD dispatch.
 use super::*;
 use ::core::any::Any;
+use alloc::vec;
 pub use baryx_core::extension::{ConstraintRow, ConstraintStageContext, UserConstraint};
+
+/// Maximum number of scalar constraint rows supported per [`UserConstraint3d`] block.
+pub const MAX_USER_CONSTRAINT_ROWS_3D: usize = 64;
+
+/// Apply one TGS Projected Gauss-Seidel step to a [`ConstraintRow`] using its
+/// effective mass, softness (`mass_scale`, `bias_rate`, `impulse_scale`), and clamp bounds.
+///
+/// Pass `use_bias = true` in `Push` (`ctx.use_bias`) and `use_bias = false`
+/// in `Relax` (zero-bias velocity relaxation). Returns the applied impulse delta.
+pub fn solve_tgs_row(row: &mut ConstraintRow, velocity: f32, use_bias: bool) -> f32 {
+    if row.effective_mass <= 0.0 || !row.effective_mass.is_finite() {
+        return 0.0;
+    }
+    let old = row.impulse;
+    let delta = if use_bias {
+        -(velocity + row.bias) * row.effective_mass * row.softness.mass_scale
+            - old * row.softness.impulse_scale
+    } else {
+        -velocity * row.effective_mass
+    };
+    let next = clamp_f32(old + delta, row.min_impulse, row.max_impulse);
+    row.impulse = next;
+    next - old
+}
+
 /// Stable registration key. Keys are never reused along one timeline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UserConstraintId(u64);
 /// Extension of the dimension-neutral seven-stage contract with world-space Jacobians.
 /// Clone must independently preserve all mutable simulation state. Implement clone_from
-/// with reusable storage for heap-backed state. The body list is immutable after registration.
-/// Dynamic bodies automatically contribute graph owners. Additional rigid dependencies
-/// must name dynamic members of bodies(). Raw articulation slots are rejected. Implementations
-/// update the accumulated scalar impulse in each row, including limits and softness.
-/// The world scatters only the impulse delta through the supplied Jacobians.
+/// with reusable storage for heap-backed state. The permanent body list returned by `bodies()`
+/// is immutable after registration; transient dynamic supports (such as ground bodies beneath
+/// vehicle wheels) should be reported via [`Self::dynamic_support_bodies`] instead so destroying
+/// or disabling a support never destroys the constraint. Dynamic bodies automatically contribute
+/// graph owners. Additional rigid dependencies must name dynamic members of bodies(). Raw
+/// articulation slots are rejected. Implementations update the accumulated scalar impulse in
+/// each row, including limits and softness. The world scatters only the impulse delta through
+/// the supplied Jacobians.
 pub trait UserConstraint3d: UserConstraint + Send + Sync {
     /// Stable execution order within a dynamic or ground pass. Ties use registration ID.
     fn block_order(&self) -> u32 {
         0
     }
+    /// Whether this constraint keeps its participating islands awake.
+    /// Defaults to `true` for conservative backwards compatibility; override to `false`
+    /// when a constraint (such as a parked vehicle) allows its chassis and supports to sleep.
+    fn prevents_sleep(&self) -> bool {
+        true
+    }
+    /// Append any transient dynamic support bodies currently coupled to this constraint
+    /// (for example, dynamic ferry planks beneath wheels). Called before island linking;
+    /// the world deduplicates by full [`BodyId`] and ignores destroyed, disabled, or
+    /// non-dynamic handles cleanly without retiring the constraint.
+    fn dynamic_support_bodies(&self, _out: &mut Vec<BodyId>) {}
     /// Opt into sequential solve_row calls instead of solve_rows.
     fn sequential_rows(&self) -> bool {
         false
     }
     /// Update one accumulated impulse using Jv after previous rows.
     fn solve_row(&mut self, _row: usize, _velocity: f32, _ctx: &mut ConstraintStageContext<'_>) {}
-    /// Number of scalar rows in this ordered block, from one to six.
+    /// Number of scalar rows in this ordered block, from `1` to [`MAX_USER_CONSTRAINT_ROWS_3D`].
     fn row_count(&self) -> usize {
         1
     }
@@ -120,8 +160,12 @@ struct Block {
     id: UserConstraintId,
     ordinal: u32,
     object: Box<dyn Erased>,
-    rows: [ConstraintRow; 6],
+    rows: Vec<ConstraintRow>,
+    candidate: Vec<ConstraintRow>,
+    before: Vec<f32>,
     count: usize,
+    supports: Vec<BodyId>,
+    prev_supports: Vec<BodyId>,
     owners: Vec<SolverOwner>,
     ends: Vec<Endpoint>,
     steps: u32,
@@ -134,8 +178,12 @@ impl Clone for Block {
             id: self.id,
             ordinal: self.ordinal,
             object: self.object.duplicate(),
-            rows: self.rows,
+            rows: self.rows.clone(),
+            candidate: vec![ConstraintRow::default(); self.count],
+            before: vec![0.; self.count],
             count: self.count,
+            supports: Vec::new(),
+            prev_supports: Vec::new(),
             owners: Vec::new(),
             ends: Vec::new(),
             steps: 0,
@@ -146,8 +194,12 @@ impl Clone for Block {
     fn clone_from(&mut self, b: &Self) {
         self.id = b.id;
         self.ordinal = b.ordinal;
-        self.rows = b.rows;
+        self.rows.clone_from(&b.rows);
+        self.candidate.resize(b.count, ConstraintRow::default());
+        self.before.resize(b.count, 0.);
         self.count = b.count;
+        self.supports.clear();
+        self.prev_supports.clear();
         b.object.copy_into(&mut self.object);
     }
 }
@@ -163,7 +215,10 @@ impl Custom {
             + self
                 .blocks
                 .iter()
-                .map(|b| ::core::mem::size_of_val(b.object.as_ref()))
+                .map(|b| {
+                    ::core::mem::size_of_val(b.object.as_ref())
+                        + b.rows.len() * size_of::<ConstraintRow>()
+                })
                 .sum::<usize>()
     }
     pub fn copy_to(&self, d: &mut Self) {
@@ -200,6 +255,51 @@ impl Custom {
         }
         Ok(())
     }
+    // Collect deduplicated live dynamic transient support bodies per block before island linking.
+    // Returns true if any block's active support set changed (signaling island relink).
+    pub fn refresh_supports(
+        &mut self,
+        slots: &PagedCowVec<BodySlot, 256>,
+        body_ids: &IdPool,
+        g: &mut PersistentIslandGraph,
+    ) -> bool {
+        let lookup = |id: BodyId| -> Option<BodySlot> {
+            body_ids
+                .is_valid(id.index, id.generation)
+                .then(|| slots.get(id.index as usize).copied())
+                .flatten()
+        };
+        let mut changed = false;
+        for b in &mut self.blocks {
+            ::core::mem::swap(&mut b.prev_supports, &mut b.supports);
+            b.supports.clear();
+            let permanent = b.object.bodies();
+            if permanent
+                .iter()
+                .any(|&id| lookup(id).is_some_and(|slot| slot.set_index == SET_DISABLED))
+            {
+                if !b.prev_supports.is_empty() {
+                    Self::unlink_block(b, g);
+                    changed = true;
+                }
+                continue;
+            }
+            b.object.dynamic_support_bodies(&mut b.supports);
+            b.supports.retain(|&id| {
+                !permanent.contains(&id)
+                    && lookup(id).is_some_and(|slot| {
+                        slot.set_index != SET_DISABLED && slot.body_type() == BodyType::Dynamic
+                    })
+            });
+            b.supports.sort_unstable_by_key(|id| id.raw());
+            b.supports.dedup();
+            if b.supports != b.prev_supports {
+                Self::unlink_block(b, g);
+                changed = true;
+            }
+        }
+        changed
+    }
     pub fn edges<'a, P: WorldPos3>(
         &'a self,
         s: &'a State<P>,
@@ -209,25 +309,36 @@ impl Custom {
             let enabled = ids
                 .iter()
                 .all(|&id| s.slot(id).is_ok_and(|slot| slot.set_index != SET_DISABLED));
-            let active = ids.iter().copied().filter(move |&id| {
-                enabled
-                    && s.slot(id).is_ok_and(|slot| {
-                        slot.body_type() == BodyType::Dynamic && slot.set_index == SET_AWAKE
-                    })
-            });
+            let active = ids
+                .iter()
+                .chain(b.supports.iter())
+                .copied()
+                .filter(move |&id| {
+                    enabled
+                        && s.slot(id).is_ok_and(|slot| {
+                            slot.body_type() == BodyType::Dynamic && slot.set_index == SET_AWAKE
+                        })
+                });
             active
                 .clone()
                 .zip(active.skip(1))
                 .map(|(a, b)| (a.index, b.index))
         })
     }
-    pub fn bodies(&self) -> impl Iterator<Item = BodyId> + '_ {
+    pub fn sleep_preventing_bodies(&self) -> impl Iterator<Item = BodyId> + '_ {
         self.blocks
             .iter()
-            .flat_map(|b| b.object.bodies().iter().copied())
+            .filter(|b| b.object.prevents_sleep())
+            .flat_map(|b| b.object.bodies().iter().chain(b.supports.iter()).copied())
     }
     fn unlink_block(block: &Block, g: &mut PersistentIslandGraph) {
-        for id in block.object.bodies() {
+        for &id in block
+            .object
+            .bodies()
+            .iter()
+            .chain(block.supports.iter())
+            .chain(block.prev_supports.iter())
+        {
             if let Some(island) = g.island_of(id.index) {
                 g.mark_edge_removed(island);
             }
@@ -236,7 +347,10 @@ impl Custom {
     pub fn participant_changed(&self, id: BodyId, g: &mut PersistentIslandGraph) -> bool {
         let mut changed = false;
         for block in &self.blocks {
-            if block.object.bodies().contains(&id) {
+            if block.object.bodies().contains(&id)
+                || block.supports.contains(&id)
+                || block.prev_supports.contains(&id)
+            {
                 Self::unlink_block(block, g);
                 changed = true;
             }
@@ -251,6 +365,13 @@ impl Custom {
         for i in (0..self.blocks.len()).rev() {
             if self.blocks[i].object.bodies().contains(&id) {
                 self.retire(i, g);
+            } else if self.blocks[i].supports.contains(&id)
+                || self.blocks[i].prev_supports.contains(&id)
+            {
+                // Transient support deletion must NOT destroy the constraint (CPR-P1-13).
+                Self::unlink_block(&self.blocks[i], g);
+                self.blocks[i].supports.retain(|&s| s != id);
+                self.blocks[i].prev_supports.retain(|&s| s != id);
             }
         }
     }
@@ -279,11 +400,16 @@ impl Custom {
             // Additional dependencies have already been validated as members.
             b.owners.clear();
             let mut active = false;
+            let mut any_sleeping = false;
             let mut steps = s.config.extra_substeps;
             let mut iters = s.config.extra_solver_iterations;
             for &body in b.object.bodies() {
                 let slot = s.slot(body)?;
                 if slot.body_type() == BodyType::Dynamic {
+                    if slot.set_index >= FIRST_SLEEPING_SET {
+                        any_sleeping = true;
+                        continue;
+                    }
                     check(slot.set_index == SET_AWAKE)?;
                     active = true;
                     let owner = SolverOwner::Rigid(slot.local_index);
@@ -304,6 +430,31 @@ impl Custom {
             if !active {
                 continue;
             }
+            // Permanent dynamic members share an island and must not be split awake/asleep.
+            check(!any_sleeping)?;
+            // Append live, awake transient dynamic support bodies cleanly without failing
+            // if a support was destroyed, disabled, or sleeping.
+            for &support in &b.supports {
+                let Ok(slot) = s.slot(support) else {
+                    continue;
+                };
+                if slot.set_index != SET_AWAKE || slot.body_type() != BodyType::Dynamic {
+                    continue;
+                }
+                let owner = SolverOwner::Rigid(slot.local_index);
+                if !b.owners.contains(&owner) {
+                    b.owners.push(owner);
+                }
+                if let Some((_, _, x, y)) = g.island_of(support.index).and_then(|i| g.state(i)) {
+                    steps = steps.max(x);
+                    iters = iters.max(y);
+                }
+                b.ends.push(Endpoint {
+                    body: support,
+                    slot,
+                    rigid: s.sim(slot).rigid(slot.locked_axes().0),
+                });
+            }
             b.steps = s.config.substeps + steps;
             b.iters = iters + 1;
             b.h = dt / b.steps as f32;
@@ -321,17 +472,18 @@ impl Custom {
             if !s.config.enable_warm_starting {
                 b.clear();
             }
-            let mut candidate = b.rows;
+            b.candidate.resize(b.count, ConstraintRow::default());
+            b.candidate[..b.count].copy_from_slice(&b.rows[..b.count]);
             b.object.prepare_step(&mut ConstraintStageContext::new(
                 s.tick,
                 0,
                 b.h,
                 b.ordinal,
                 false,
-                &mut candidate[..b.count],
+                &mut b.candidate[..b.count],
             ));
-            validate(&candidate[..b.count])?;
-            b.rows = candidate;
+            validate(&b.candidate[..b.count])?;
+            b.rows[..b.count].copy_from_slice(&b.candidate[..b.count]);
         }
         Ok(())
     }
@@ -365,65 +517,97 @@ impl Custom {
                     e.rigid.state = states[i];
                 }
             }
-            let mut candidate = b.rows;
-            // Reborrow the host array for every callback. The public context can be rebound.
-            macro_rules! ctx {
-                () => {
-                    ConstraintStageContext::new(
+            let count = b.count;
+            b.candidate.resize(count, ConstraintRow::default());
+            b.candidate[..count].copy_from_slice(&b.rows[..count]);
+            let apply_bias = matches!(phase, Stage::Push);
+            match phase {
+                Stage::Warm => {
+                    b.object.prepare_substep(&mut ConstraintStageContext::new(
                         tick,
                         step,
                         b.h,
                         b.ordinal,
-                        matches!(phase, Stage::Push),
-                        &mut candidate[..b.count],
-                    )
-                };
-            }
-            match phase {
-                Stage::Warm => {
-                    b.object.prepare_substep(&mut ctx!());
-                    validate(&candidate[..b.count])?;
+                        apply_bias,
+                        &mut b.candidate[..count],
+                    ));
+                    validate(&b.candidate[..count])?;
                     if !warm {
-                        b.rows = candidate;
+                        b.rows[..count].copy_from_slice(&b.candidate[..count]);
                         b.clear();
                         continue;
                     }
-                    b.object.warm_start(&mut ctx!());
-                    validate(&candidate[..b.count])?;
-                    for (i, row) in candidate[..b.count].iter().enumerate() {
-                        b.scatter(i, row.impulse)?;
+                    b.object.warm_start(&mut ConstraintStageContext::new(
+                        tick,
+                        step,
+                        b.h,
+                        b.ordinal,
+                        apply_bias,
+                        &mut b.candidate[..count],
+                    ));
+                    validate(&b.candidate[..count])?;
+                    for i in 0..count {
+                        let imp = b.candidate[i].impulse;
+                        b.scatter(i, imp)?;
                     }
                 }
                 Stage::Push | Stage::Relax if b.object.sequential_rows() => {
-                    for i in 0..b.count {
+                    b.before.resize(count, 0.);
+                    for i in 0..count {
                         let velocity = b.velocity(i)?;
-                        let before = candidate;
-                        b.object.solve_row(i, velocity, &mut ctx!());
-                        validate(&candidate[..b.count])?;
-                        check(
-                            (0..b.count)
-                                .all(|j| j == i || candidate[j].impulse == before[j].impulse),
-                        )?;
-                        b.scatter(i, candidate[i].impulse - before[i].impulse)?;
+                        for j in 0..count {
+                            b.before[j] = b.candidate[j].impulse;
+                        }
+                        b.object.solve_row(
+                            i,
+                            velocity,
+                            &mut ConstraintStageContext::new(
+                                tick,
+                                step,
+                                b.h,
+                                b.ordinal,
+                                apply_bias,
+                                &mut b.candidate[..count],
+                            ),
+                        );
+                        validate(&b.candidate[..count])?;
+                        check((0..count).all(|j| j == i || b.candidate[j].impulse == b.before[j]))?;
+                        let delta = b.candidate[i].impulse - b.before[i];
+                        b.scatter(i, delta)?;
                     }
                 }
                 Stage::Push | Stage::Relax => {
-                    for i in 0..b.count {
+                    for i in 0..count {
                         let v = b.velocity(i)?;
                         b.object.row_velocity(i, v);
                     }
-                    b.object.solve_rows(&mut ctx!());
-                    validate(&candidate[..b.count])?;
-                    for (i, row) in candidate[..b.count].iter().enumerate() {
-                        b.scatter(i, row.impulse - b.rows[i].impulse)?;
+                    b.object.solve_rows(&mut ConstraintStageContext::new(
+                        tick,
+                        step,
+                        b.h,
+                        b.ordinal,
+                        apply_bias,
+                        &mut b.candidate[..count],
+                    ));
+                    validate(&b.candidate[..count])?;
+                    for i in 0..count {
+                        let delta = b.candidate[i].impulse - b.rows[i].impulse;
+                        b.scatter(i, delta)?;
                     }
                 }
                 Stage::Store => {
-                    b.object.store_impulses(&ctx!());
+                    b.object.store_impulses(&ConstraintStageContext::new(
+                        tick,
+                        step,
+                        b.h,
+                        b.ordinal,
+                        apply_bias,
+                        &mut b.candidate[..count],
+                    ));
                     continue;
                 }
             }
-            b.rows = candidate;
+            b.rows[..count].copy_from_slice(&b.candidate[..count]);
             for e in &b.ends {
                 if e.slot.body_type() == BodyType::Dynamic {
                     states[e.slot.local_index as usize] = e.rigid.state;
@@ -526,13 +710,70 @@ pub(super) enum Stage {
     Store,
 }
 impl<P: WorldPos3> World3dCore<P> {
+    // Refresh transient dynamic support bodies for custom blocks and wake coupled islands
+    // BEFORE rigid broadphase/narrowphase runs.
+    pub(in crate::world) fn wake_custom_supports(&mut self) -> Res {
+        if self.s.custom.is_empty() {
+            return Ok(());
+        }
+        if self
+            .s
+            .custom
+            .refresh_supports(&self.s.slots, &self.s.ids.body, &mut self.islands)
+        {
+            self.broad.relink = true;
+        }
+        self.broad.static_wakes.clear();
+        for b in &self.s.custom.blocks {
+            if b.supports.is_empty() {
+                continue;
+            }
+            let perm_awake = b.object.bodies().iter().any(|&id| {
+                self.s
+                    .slot(id)
+                    .is_ok_and(|s| s.body_type() == BodyType::Dynamic && s.set_index == SET_AWAKE)
+            });
+            let sup_awake = b.supports.iter().any(|&id| {
+                self.s
+                    .slot(id)
+                    .is_ok_and(|s| s.body_type() == BodyType::Dynamic && s.set_index == SET_AWAKE)
+            });
+            if perm_awake && !sup_awake {
+                for &id in &b.supports {
+                    if self
+                        .s
+                        .slot(id)
+                        .is_ok_and(|s| s.set_index >= FIRST_SLEEPING_SET)
+                    {
+                        self.broad.static_wakes.push(id);
+                    }
+                }
+            } else if sup_awake && !perm_awake {
+                for &id in b.object.bodies() {
+                    if self
+                        .s
+                        .slot(id)
+                        .is_ok_and(|s| s.set_index >= FIRST_SLEEPING_SET)
+                    {
+                        self.broad.static_wakes.push(id);
+                    }
+                }
+            }
+        }
+        if !self.broad.static_wakes.is_empty() {
+            self.plan_wakes()?;
+            self.commit_wakes()?;
+            self.broad.relink = true;
+        }
+        Ok(())
+    }
     /// Register a rollback-cloneable K-body block. At least one endpoint must be dynamic.
     pub fn register_user_constraint<T: UserConstraint3d + Clone + 'static>(
         &mut self,
         object: T,
     ) -> Res<UserConstraintId> {
         let count = object.row_count();
-        check((1..=6).contains(&count))?;
+        check((1..=MAX_USER_CONSTRAINT_ROWS_3D).contains(&count))?;
         let bodies = object.bodies();
         let mut dynamic = false;
         for (i, &id) in bodies.iter().enumerate() {
@@ -568,8 +809,12 @@ impl<P: WorldPos3> World3dCore<P> {
             id,
             ordinal: object.block_order(),
             object: Box::new(object),
-            rows: [ConstraintRow::default(); 6],
+            rows: vec![ConstraintRow::default(); count],
+            candidate: vec![ConstraintRow::default(); count],
+            before: vec![0.; count],
             count,
+            supports: Vec::new(),
+            prev_supports: Vec::new(),
             ends: Vec::new(),
             owners,
             steps: 0,

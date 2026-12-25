@@ -1,8 +1,8 @@
 use alloc::{boxed::Box, vec, vec::Vec};
 use baryx_3d::{
     ArticulationId, ArticulationJoint, ArticulationLinkId, ArticulationTree, Base, BodyPose3d,
-    CoreCheckpoint3d, Drive, JointState, LinkBody, PhysicsError, Quat, Transform3, Vec3,
-    World3dCore, WorldPos3,
+    CoreCheckpoint3d, Drive, JointState, LinkBody, PhysicsError, Transform3, Vec3, World3dCore,
+    WorldPos3,
 };
 use baryx_foundation::math::{Mat3, SymMat3};
 
@@ -192,34 +192,24 @@ impl ArticulatedRagdoll3d {
                 let joint = bone.joint.ok_or(PhysicsError::InvalidParameter)?;
                 let target = joint.target(transform(pose)?.q);
                 let gains = gains.limited_by(joint.drive);
-                let mut target_vel = Vec3::ZERO;
-                let target_pos = match joint.limits {
+                let (target_pos, target_orientation) = match joint.limits {
                     RagdollJointLimits3d::Revolute { angle }
                     | RagdollJointLimits3d::SwingTwist {
                         swing: 0.0,
                         twist: angle,
-                    } => Vec3::X * clamp_angle(target.twist_angle(Vec3::X), angle.0, angle.1),
-                    RagdollJointLimits3d::SwingTwist { twist, .. }
-                        if twist.1 - twist.0 > core::f32::consts::PI && gains.damping > 0. =>
-                    {
-                        // The native spherical motor takes a principal logarithm. Center
-                        // its spring on the legal interval so neither stop wraps. Encode
-                        // the remaining constant spring torque in the PD velocity term:
-                        // k * (desired - mid) = damping * target_vel along the swung axis.
-                        let (swing, desired) = crate::drive::swing_and_twist(target, twist);
-                        let mid = 0.5 * (twist.0 + twist.1);
-                        target_vel = swing.rotate(Vec3::X)
-                            * ((desired - mid) * gains.stiffness / gains.damping);
-                        rotvec(swing * Quat::from_axis_angle(Vec3::X, mid))
-                    }
-                    RagdollJointLimits3d::SwingTwist { .. } => rotvec(target),
+                    } => (
+                        Vec3::X * clamp_angle(target.twist_angle(Vec3::X), angle.0, angle.1),
+                        None,
+                    ),
+                    RagdollJointLimits3d::SwingTwist { .. } => (rotvec(target), Some(target)),
                 };
                 let drive = (gains.max_torque > 0.0).then_some(Drive {
                     stiffness: gains.stiffness,
                     damping: gains.damping,
                     max_force: gains.max_torque,
                     target_pos,
-                    target_vel,
+                    target_vel: Vec3::ZERO,
+                    target_orientation,
                 });
                 Ok(drive)
             });
@@ -252,7 +242,7 @@ fn link_body(bone: &RagdollBoneDesc3d, bone_in_link: Transform3) -> Res<LinkBody
     Ok(LinkBody {
         mass: mass.mass,
         com: collider.transform_point(mass.center),
-        inertia: Vec3::new(inertia.xx, inertia.yy, inertia.zz),
+        inertia,
     })
 }
 

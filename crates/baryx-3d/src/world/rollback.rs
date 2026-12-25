@@ -710,6 +710,7 @@ fn constraints(h: &mut CanonicalHasher, contacts: &Contacts, links: &[Link]) -> 
             for v in w.lambda {
                 h.push_f32(v)?;
             }
+            h.push_f32(w.last_h)?;
         }
     }
     joint::hash_joint_links(h, links)

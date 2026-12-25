@@ -73,12 +73,6 @@ impl<P: WorldPos3> World3dCore<P> {
         check((1e-8..=1e3).contains(&dt))?;
         let cfg = self.s.config;
         let steps = cfg.substeps + cfg.extra_substeps.max(b.steps);
-        #[cfg(feature = "articulation")]
-        let steps = if self.s.trees.is_empty() {
-            steps
-        } else {
-            self.tree_substeps(dt)?
-        };
         let h = dt / steps as f32;
         let bits = slot.locked_axes().0;
         let v = self.predict_free(b, self.s.state(slot), bits, h, steps);

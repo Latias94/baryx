@@ -409,11 +409,7 @@ fn mixed() {
     let a = w.create_body(BodyDesc3d::static_at(Vec3::X * 4.)).unwrap();
     w.attach_shape(a, ShapeDesc3d::new(sphere())).unwrap();
     let tree = ArticulationTree::new(
-        Base::Floating(LinkBody {
-            mass: 1.,
-            com: Vec3::ZERO,
-            inertia: Vec3::splat(1.),
-        }),
+        Base::Floating(LinkBody::from_diagonal(1., Vec3::ZERO, Vec3::splat(1.))),
         Transform3 {
             p: Vec3::X * 2.,
             q: Quat::IDENTITY,

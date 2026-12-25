@@ -10,6 +10,7 @@ pub(super) struct Warm {
     pub slide: Vec3,
     pub roll: Vec3,
     pub spin: f32,
+    pub last_h: f32,
 }
 impl Warm {
     // Populate only live witnesses. The rest of a fresh cache stays zero
@@ -443,6 +444,7 @@ impl NarrowBlock {
                         next.slide = w.slide;
                         next.roll = w.roll;
                         next.spin = w.spin;
+                        next.last_h = w.last_h;
                         transfer_loads(w, m, &mut next);
                     }
                     next.set_geometry(m);
@@ -989,8 +991,11 @@ impl<P: WorldPos3> World3dCore<P> {
             self.proxies(self.s.slot(b.id)?, true)?;
         }
         for &p in &slab.contacts.pairs {
-            self.s.contacts.add(p, slab.contacts.warm(&p));
+            self.s
+                .contacts
+                .add(Pair { start: 0, ..p }, slab.contacts.warm(&p));
         }
+        self.s.contacts.mutated = true;
         self.s.links.extend_from_slice(&slab.joints);
         if Arc::strong_count(&slab) == 1 {
             self.pools.sleep.push(slab);
@@ -1327,6 +1332,29 @@ impl<P: WorldPos3> World3dCore<P> {
             || ::core::mem::take(&mut self.s.contacts.mutated);
         self.broad.persistent_contacts = false;
         self.wake_swept(dt, filter, hooks)?;
+        self.wake_custom_supports()?;
+        #[cfg(feature = "articulation")]
+        if !self.s.trees.is_empty() {
+            self.publish()?;
+            self.wake_tree_swept(dt, filter, hooks)?;
+            if self.s.trees.any_awake() {
+                let pair_limit = self.limits.map_or(usize::MAX, |v| v.2);
+                self.s.tree_rows_with_bvh(
+                    &self.awake,
+                    &self.inactive,
+                    trees::Policy {
+                        filter,
+                        hooks,
+                        pairs: pair_limit,
+                    },
+                    true,
+                    true,
+                )?;
+                self.wake_tree_contacts()?;
+            } else {
+                self.s.trees.pairs_emitted = 0;
+            }
+        }
         let mut unchanged;
         let mut persistent;
         loop {
@@ -1412,6 +1440,16 @@ impl<P: WorldPos3> World3dCore<P> {
                     self.s.plane_pairs(body, &mut b.candidates, limit)?;
                 }
                 b.candidates.sort_unstable();
+            }
+            #[cfg(feature = "articulation")]
+            if self
+                .s
+                .trees
+                .pairs_emitted
+                .saturating_add(b.candidates.len())
+                > limit
+            {
+                return Err(PhysicsError::CapacityExceeded);
             }
             b.wake.clear();
             b.next.clear();
@@ -1696,6 +1734,7 @@ impl<P: WorldPos3> World3dCore<P> {
                             w.slide = o.slide;
                             w.roll = o.roll;
                             w.spin = o.spin;
+                            w.last_h = o.last_h;
                             transfer_loads(o, m, w);
                             if old.is_some_and(|p| p.count as usize != ms.len())
                                 && w.lambda.iter().any(|&l| l > 0.)
@@ -2018,7 +2057,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 }
             }
         }
-        for body in self.s.custom.bodies() {
+        for body in self.s.custom.sleep_preventing_bodies() {
             if let Some(id) = self.islands.island_of(body.index)
                 && let Some((_, _, x, y)) = self.islands.state(id)
             {
