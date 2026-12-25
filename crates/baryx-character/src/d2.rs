@@ -6,12 +6,12 @@ use crate::{
 };
 use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
 use baryx_2d::{
-    BackFaceMode2d, BodyWrite2d, CommandBuffer2d, InternalEdgeRemovingCollector2d, OneWaySurface2d,
-    QueryFilter2d, QueryView2d, ShapeCastOptions2d, ShapeCastStatus2d, ShapeDesc2d, World2d,
-    WorldShapeCastHit2d,
+    BackFaceMode2d, BodyWrite2d, BuoyancySurface2d, CommandBuffer2d,
+    InternalEdgeRemovingCollector2d, OneWaySurface2d, QueryFilter2d, QueryView2d,
+    ShapeCastOptions2d, ShapeCastStatus2d, ShapeDesc2d, World2d, WorldShapeCastHit2d,
     geom::{
         Capsule2d, Circle2d, Shape2d, ShapeCastHit2d, cast_relative_2d, collide_shape_2d,
-        target_surface_2d,
+        submerged_area_relative_2d, target_surface_2d,
     },
 };
 use baryx_core::{SensorMode, extension::WorldExtension, solver_sets::BodyType};
@@ -19,7 +19,7 @@ use baryx_foundation::{
     error::PhysicsError,
     hash::CanonicalHasher,
     id::{BodyId, ShapeId},
-    math::{DVec2, Rot2, Transform2, Vec2, atan2},
+    math::{DVec2, Rot2, Transform2, Vec2, abs_f32, atan2},
 };
 use core::{
     array,
@@ -40,6 +40,13 @@ pub type CharacterContact2dF64 = CharacterContact2d<DVec2>;
 pub type CharacterUpdateSettings2d = UpdateSettings;
 /// Local-space ground-support bounding plane in 2D.
 pub type SupportingPlane2d = SupportingPlane<Vec2>;
+/// Climbable ledge geometry returned by 2D `probe_ledge`.
+pub type LedgeHit2d<P = Vec2> = LedgeHit<Vec2, P>;
+/// Climbable ledge geometry in an `f64` 2D world.
+#[cfg(feature = "f64-world")]
+pub type LedgeHit2dF64 = LedgeHit2d<DVec2>;
+/// Submersion and fluid state returned by 2D `apply_buoyancy` and `sample_swimming_state`.
+pub type SwimmingState2d = SwimmingState<Vec2>;
 
 /// Read-only peer snapshot for deterministic 2D character-vs-character collision.
 ///
@@ -366,6 +373,36 @@ fn bottom(shape: &Shape2d, rotation: Rot2, up: Vec2) -> f32 {
         .y
 }
 
+fn top_2d(shape: &Shape2d, rotation: Rot2, up: Vec2) -> f32 {
+    let up_frame = align_up(up);
+    let local_rotation = (Rot2 {
+        cos: up_frame.cos,
+        sin: -up_frame.sin,
+    } * rotation)
+        .normalize();
+    shape
+        .compute_aabb(Transform2 {
+            p: Vec2::ZERO,
+            q: local_rotation,
+        })
+        .max
+        .y
+}
+
+fn horiz_extent_2d(shape: &Shape2d, rotation: Rot2, up: Vec2) -> f32 {
+    let up_frame = align_up(up);
+    let local_rotation = (Rot2 {
+        cos: up_frame.cos,
+        sin: -up_frame.sin,
+    } * rotation)
+        .normalize();
+    let aabb = shape.compute_aabb(Transform2 {
+        p: Vec2::ZERO,
+        q: local_rotation,
+    });
+    (aabb.max.x - aabb.min.x) * 0.5
+}
+
 fn mid_up(shape: &Shape2d, rotation: Rot2, up: Vec2) -> f32 {
     let up_frame = align_up(up);
     let local_rotation = (Rot2 {
@@ -599,6 +636,7 @@ macro_rules! bind_scene {
             solid_filter,
             back_face_mode: $owner.back_face_mode,
             follow_platform_rotation: $owner.follow_platform_rotation,
+            enhanced_internal_edge_removal: $cfg.enhanced_internal_edge_removal,
             overflow_excluded,
             scratch: &mut $owner.query_scratch,
             surfaces: &$owner.surfaces,
@@ -665,7 +703,7 @@ impl Position2dWords for DVec2 {
 }
 
 const CONTACT_2D_WORDS: usize = 21;
-const SHARED_2D_HEADER_WORDS: usize = 59;
+const SHARED_2D_HEADER_WORDS: usize = 63;
 const MIN_SHARED_SURFACES: usize = 64;
 
 fn write_contact_2d<P: Position2dWords>(w: &mut AtomicWriter<'_>, c: CharacterContact<Vec2, P>) {
@@ -891,6 +929,10 @@ impl<P: Position2dWords> Shared2d<P> {
         put_vec(&mut w, state.params.step_up);
         put_vec(&mut w, state.params.step_extra);
         put_vec(&mut w, state.params.snap);
+        w.word(u32::from(state.params.knockback.enable_dynamic_knockback));
+        w.word(state.params.knockback.mass_ratio_scale.to_bits());
+        w.word(state.params.knockback.max_knockback_speed.to_bits());
+        w.word(state.params.knockback.min_impact_speed.to_bits());
         w.word(state.flags_bits());
         let count = active.len().min(MAX_ACTIVE_CONTACTS);
         w.word(count as u32);
@@ -943,6 +985,12 @@ impl<P: Position2dWords> Shared2d<P> {
         let step_up = get_vec(&mut r);
         let step_extra = get_vec(&mut r);
         let snap = get_vec(&mut r);
+        let knockback = KnockbackSettings {
+            enable_dynamic_knockback: r.word() != 0,
+            mass_ratio_scale: f32::from_bits(r.word()),
+            max_knockback_speed: f32::from_bits(r.word()),
+            min_impact_speed: f32::from_bits(r.word()),
+        };
         let flags = r.word();
         let active_count = (r.word() as usize).min(MAX_ACTIVE_CONTACTS);
         r.finish();
@@ -964,6 +1012,10 @@ impl<P: Position2dWords> Shared2d<P> {
                     step_up,
                     step_extra,
                     snap,
+                    enhanced_internal_edge_removal: flags
+                        & RUNTIME_FLAG_ENHANCED_INTERNAL_EDGE_REMOVAL
+                        != 0,
+                    knockback,
                 },
                 max_hits_exceeded: flags & RUNTIME_FLAG_MAX_HITS_EXCEEDED != 0,
                 proxy_shape_dirty: flags & RUNTIME_FLAG_PROXY_SHAPE_DIRTY != 0,
@@ -1231,12 +1283,19 @@ fn parse_state_2d_array<'a, P: Position<Vec2>>(
     };
     check(rotation_valid(rotation))?;
     let ignored = Surface::read_optional(&mut input)?;
-    let params = DynamicTuning::<Vec2>::read(&mut input, true)?;
-    let cfg = Tuning::from_parts(static_cfg, params);
+    let mut params = DynamicTuning::<Vec2>::read(&mut input, true)?;
     let flags = input.word()?;
     check(flags & !RUNTIME_FLAG_ALL == 0)?;
     let max_hits_exceeded = flags & RUNTIME_FLAG_MAX_HITS_EXCEEDED != 0;
     let proxy_shape_dirty = flags & RUNTIME_FLAG_PROXY_SHAPE_DIRTY != 0;
+    params.enhanced_internal_edge_removal =
+        flags & RUNTIME_FLAG_ENHANCED_INTERNAL_EDGE_REMOVAL != 0;
+    if flags & RUNTIME_FLAG_CUSTOM_KNOCKBACK != 0 {
+        let kb = KnockbackSettings::read(&mut input)?;
+        check(!kb.is_default())?;
+        params.knockback = kb;
+    }
+    let cfg = Tuning::from_parts(static_cfg, params);
     let position = P::read(&mut input)?;
     let velocity = <Vec2 as Vector>::read(&mut input)?;
     let ground = match input.word()? {
@@ -2208,6 +2267,297 @@ macro_rules! controller2d {
                 Ok(swapped)
             }
 
+            /// Attempts to switch to registered shape `id`, preserving foot height in platformer mode.
+            ///
+            /// If the centered pose is blocked beyond `max_penetration_depth`, deterministically
+            /// searches bounded lateral and vertical clearance offsets within `max_offset` meters
+            /// (rejecting offsets that cannot be reached without tunneling through walls) and
+            /// commits the nearest collision-free pose. Returns `Ok(Some(applied_offset))` on
+            /// success (`Vec2::ZERO` if centered succeeded), or `Ok(None)` without mutating state
+            /// when no valid offset exists (such as inside a low tunnel).
+            pub fn try_switch_shape_with_offset(
+                &mut self,
+                id: CharacterShapeId,
+                max_offset: f32,
+                max_penetration_depth: f32,
+                query: &QueryView2d<'_, $world>,
+            ) -> Result<Option<Vec2>> {
+                finite(max_offset.is_finite() && max_penetration_depth.is_finite())?;
+                check(max_offset >= 0.0 && max_penetration_depth >= 0.0)?;
+                self.validate_proxy(query)?;
+                self.sync_from_shared();
+                let cfg = self.state.tuning(self.static_cfg);
+                let target_shape = &self
+                    .profiles
+                    .get(id.0 as usize)
+                    .ok_or(PhysicsError::InvalidHandle)?
+                    .shape;
+                let current_id = self.state.profile;
+                let current_shape = &self.profiles[current_id.0 as usize].shape;
+                let base_pos = if cfg.up == Vec2::ZERO {
+                    self.state.position
+                } else {
+                    let change = bottom(current_shape, self.rotation, cfg.up)
+                        - bottom(target_shape, self.rotation, cfg.up);
+                    self.state.position.shifted(cfg.up * change)
+                };
+                let mut listener = DefaultContactListener;
+                let centered_candidate = Runtime {
+                    position: base_pos,
+                    profile: id,
+                    proxy_shape_dirty: self.state.proxy_shape_dirty || id != current_id,
+                    ..self.state
+                };
+                {
+                    let mut scene =
+                        bind_scene!(self, $scene, query, id, self.rotation, cfg, passages, &[]);
+                    if let Some(state) = motion::swap_shape(
+                        cfg,
+                        centered_candidate,
+                        &mut self.active_contacts,
+                        max_penetration_depth,
+                        None,
+                        &mut scene,
+                        &mut listener,
+                        &mut self.scratch,
+                    )? {
+                        self.state = state;
+                        self.publish_shared();
+                        return Ok(Some(Vec2::ZERO));
+                    }
+                }
+                if max_offset <= cfg.tolerance * 0.5 {
+                    return Ok(None);
+                }
+                let mut offsets = [Vec2::ZERO; 64];
+                let count = motion::generate_clearance_offsets(
+                    cfg,
+                    max_offset,
+                    &self.scratch.reduced,
+                    &mut offsets,
+                );
+                let orig_pos = self.state.position;
+                for &offset in &offsets[..count] {
+                    let reachable = {
+                        let mut cur_scene = bind_scene!(
+                            self,
+                            $scene,
+                            query,
+                            current_id,
+                            self.rotation,
+                            cfg,
+                            passages,
+                            &[]
+                        );
+                        motion::can_reach_offset(orig_pos, offset, &mut cur_scene)?
+                    };
+                    if !reachable {
+                        continue;
+                    }
+                    let candidate = Runtime {
+                        position: base_pos.shifted(offset),
+                        profile: id,
+                        proxy_shape_dirty: self.state.proxy_shape_dirty || id != current_id,
+                        ..self.state
+                    };
+                    let mut target_scene =
+                        bind_scene!(self, $scene, query, id, self.rotation, cfg, passages, &[]);
+                    if let Some(state) = motion::swap_shape(
+                        cfg,
+                        candidate,
+                        &mut self.active_contacts,
+                        max_penetration_depth,
+                        None,
+                        &mut target_scene,
+                        &mut listener,
+                        &mut self.scratch,
+                    )? {
+                        self.state = state;
+                        self.publish_shared();
+                        return Ok(Some(offset));
+                    }
+                }
+                Ok(None)
+            }
+
+            /// Deterministic 4-stage ledge / mantle probe: sweeps forward wall, probes downward
+            /// past the lip for a walkable top surface, validates overhead ceiling and standing
+            /// capsule clearance, and returns exact climbable ledge geometry without mutating state.
+            pub fn probe_ledge(
+                &mut self,
+                forward: Vec2,
+                settings: LedgeProbeSettings,
+                query: &QueryView2d<'_, $world>,
+            ) -> Result<Option<LedgeHit2d<$point>>> {
+                self.validate_proxy(query)?;
+                self.sync_from_shared();
+                let cfg = self.state.tuning(self.static_cfg);
+                let mut scene = bind_scene!(
+                    self,
+                    $scene,
+                    query,
+                    self.state.profile,
+                    self.rotation,
+                    cfg,
+                    passages,
+                    &[]
+                );
+                motion::probe_ledge(
+                    cfg,
+                    self.state,
+                    forward,
+                    settings,
+                    &mut scene,
+                    &mut self.scratch,
+                )
+            }
+
+            /// Samples the character's current submersion fraction, swimming status, head submersion,
+            /// and fluid velocity against a [`BuoyancySurface2d`] without modifying velocity.
+            pub fn sample_swimming_state(
+                &self,
+                surface: &BuoyancySurface2d<$point>,
+                settings: SwimmingSettings,
+            ) -> Result<SwimmingState2d> {
+                surface.validate()?;
+                let settings = settings.validate()?;
+                let (state, rotation) = self.live_state();
+                let shape = &self.profiles[state.profile.0 as usize].shape;
+                let rel_tf = Transform2 {
+                    p: rotation.rotate(state.params.shape_offset),
+                    q: rotation,
+                };
+                let sub = submerged_area_relative_2d(
+                    shape,
+                    state.position.into(),
+                    rel_tf,
+                    surface.surface_point.into(),
+                    surface.surface_normal,
+                )?;
+                let axis = if state.params.up != Vec2::ZERO {
+                    state.params.up
+                } else {
+                    surface.surface_normal
+                };
+                let lo = bottom(shape, rotation, axis);
+                let hi = top_2d(shape, rotation, axis);
+                let head_up = lo + (hi - lo) * settings.head_height_fraction;
+                let head_offset = rel_tf.p + axis * head_up;
+                let head_pos: DVec2 = state.position.into();
+                let surf_pt: DVec2 = surface.surface_point.into();
+                let rel_head = DVec2::new(
+                    head_pos.x + f64::from(head_offset.x) - surf_pt.x,
+                    head_pos.y + f64::from(head_offset.y) - surf_pt.y,
+                );
+                let n = surface.surface_normal;
+                let head_submerged =
+                    rel_head.x * f64::from(n.x) + rel_head.y * f64::from(n.y) <= 0.0;
+                let frac = sub.submerged_fraction;
+                Ok(SwimmingState {
+                    submerged_fraction: frac,
+                    is_swimming: frac >= settings.swim_submersion_threshold,
+                    head_submerged,
+                    fluid_velocity: if frac > 0.0 {
+                        surface.fluid_velocity
+                    } else {
+                        Vec2::ZERO
+                    },
+                })
+            }
+
+            /// Integrates deterministic Archimedes buoyancy acceleration, passive implicit linear +
+            /// quadratic water drag, and fluid current drift against a [`BuoyancySurface2d`].
+            ///
+            /// Call before [`Self::extended_update`] on each fixed tick. Equilibrium depth satisfies
+            /// `submerged_fraction == body_density / fluid_density` (where `body_density` defaults to
+            /// `mass / active_shape_area`).
+            pub fn apply_buoyancy(
+                &mut self,
+                dt: f32,
+                gravity: Vec2,
+                surface: &BuoyancySurface2d<$point>,
+                settings: SwimmingSettings,
+            ) -> Result<SwimmingState2d> {
+                finite(dt.is_finite() && gravity.is_finite())?;
+                check(dt > 0.0)?;
+                surface.validate()?;
+                let settings = settings.validate()?;
+                self.sync_from_shared();
+                let shape = &self.profiles[self.state.profile.0 as usize].shape;
+                let rotation = self.rotation;
+                let rel_tf = Transform2 {
+                    p: rotation.rotate(self.state.params.shape_offset),
+                    q: rotation,
+                };
+                let sub = submerged_area_relative_2d(
+                    shape,
+                    self.state.position.into(),
+                    rel_tf,
+                    surface.surface_point.into(),
+                    surface.surface_normal,
+                )?;
+                let axis = if self.state.params.up != Vec2::ZERO {
+                    self.state.params.up
+                } else {
+                    surface.surface_normal
+                };
+                let lo = bottom(shape, rotation, axis);
+                let hi = top_2d(shape, rotation, axis);
+                let head_up = lo + (hi - lo) * settings.head_height_fraction;
+                let head_offset = rel_tf.p + axis * head_up;
+                let head_pos: DVec2 = self.state.position.into();
+                let surf_pt: DVec2 = surface.surface_point.into();
+                let rel_head = DVec2::new(
+                    head_pos.x + f64::from(head_offset.x) - surf_pt.x,
+                    head_pos.y + f64::from(head_offset.y) - surf_pt.y,
+                );
+                let n = surface.surface_normal;
+                let head_submerged =
+                    rel_head.x * f64::from(n.x) + rel_head.y * f64::from(n.y) <= 0.0;
+                let frac = sub.submerged_fraction;
+                let swim_state = SwimmingState {
+                    submerged_fraction: frac,
+                    is_swimming: frac >= settings.swim_submersion_threshold,
+                    head_submerged,
+                    fluid_velocity: if frac > 0.0 {
+                        surface.fluid_velocity
+                    } else {
+                        Vec2::ZERO
+                    },
+                };
+                if frac <= 0.0 {
+                    return Ok(swim_state);
+                }
+                let ratio = if let Some(rho_body) = settings.body_density {
+                    (f64::from(surface.fluid_density) / f64::from(rho_body)) * f64::from(frac)
+                } else if sub.total_area > 0.0 {
+                    (sub.submerged_area * f64::from(surface.fluid_density))
+                        / f64::from(self.state.params.mass)
+                } else {
+                    0.0
+                };
+                let upthrust_scale = (ratio
+                    * f64::from(surface.buoyancy_scale)
+                    * f64::from(settings.buoyancy_scale)) as f32;
+                finite(upthrust_scale.is_finite())?;
+                let a_buoy = (-gravity * upthrust_scale).flush_subnormal();
+                let carry = self.state.carry();
+                let v_world = (self.state.velocity + carry).flush_subnormal();
+                let v_rel = (v_world - surface.fluid_velocity).flush_subnormal();
+                let k_lin = (settings.linear_drag + surface.linear_drag) * frac;
+                let k_quad = settings.quadratic_drag * v_rel.length() * frac;
+                let alpha = (k_lin + k_quad) * dt;
+                finite(alpha.is_finite())?;
+                let v_rel_damped = (v_rel * (1.0 / (1.0 + alpha))).flush_subnormal();
+                let v_next_world =
+                    (surface.fluid_velocity + v_rel_damped + a_buoy * dt).flush_subnormal();
+                let relative = (v_next_world - carry).flush_subnormal();
+                finite(v_next_world.is_finite() && relative.is_finite())?;
+                self.state.velocity = relative;
+                self.publish_shared();
+                Ok(swim_state)
+            }
+
             /// Clearance-checked rotation update rejecting orientations penetrating beyond `max_penetration_depth`.
             pub fn set_rotation_checked(
                 &mut self,
@@ -2393,6 +2743,7 @@ macro_rules! controller2d {
             solid_filter: QueryFilter2d,
             back_face_mode: BackFaceMode2d,
             follow_platform_rotation: bool,
+            enhanced_internal_edge_removal: bool,
             overflow_excluded: Option<BodyId>,
             scratch: &'a mut QueryScratch2d<$point>,
             surfaces: &'a OneWaySurfaces2d,
@@ -2918,6 +3269,94 @@ macro_rules! controller2d {
 
             fn inverse_mass(&self, body: BodyId, point: $point, direction: Vec2) -> Option<f32> {
                 self.query.inverse_mass_at_point(body, point, direction)
+            }
+
+            fn body_motion_state(&self, body: BodyId) -> Option<($point, Vec2, f32)> {
+                let tf = self.query.body_transform(body)?;
+                let (lin, ang) = match self.query.body_type(body)? {
+                    BodyType::Static => (Vec2::ZERO, 0.0),
+                    _ => self.query.body_velocity(body)?,
+                };
+                Some((tf.p, lin, ang))
+            }
+
+            fn step_motion_from_velocities(
+                origin: $point,
+                linear: Vec2,
+                angular: f32,
+                dt: f32,
+            ) -> StepMotion<Vec2, $point, Rot2> {
+                let end_p = origin.shifted(linear * dt);
+                let end_q = Rot2::from_radians(angular * dt);
+                StepMotion::new(origin, end_p, Rot2::IDENTITY, end_q)
+            }
+
+            fn point_velocity_from_body(
+                origin: $point,
+                point: $point,
+                linear: Vec2,
+                angular: f32,
+            ) -> Vec2 {
+                let arm = point.difference(origin);
+                (linear + Vec2::new(-arm.y, arm.x) * angular).flush_subnormal()
+            }
+
+            fn shape_horiz_extent(&self, up: Vec2) -> f32 {
+                horiz_extent_2d(self.shape, self.rotation, up)
+            }
+
+            fn probe_down(
+                &mut self,
+                origin: $point,
+                down: Vec2,
+            ) -> Result<Option<Hit<Vec2, $point>>> {
+                let probe = Shape2d::Circle(Circle2d {
+                    center: Vec2::ZERO,
+                    radius: 0.01,
+                });
+                let options = ShapeCastOptions2d {
+                    extra_convex_radius: 0.0,
+                    back_face_mode: self.back_face_mode,
+                    weld_internal_edges: true,
+                };
+                let hit = self.query.cast_shape_with_options(
+                    &probe,
+                    $transform {
+                        p: origin,
+                        q: Rot2::IDENTITY,
+                    },
+                    down,
+                    self.solid_filter,
+                    options,
+                    |h| self.overflow_excluded != Some(h.body),
+                )?;
+                Ok(hit.map(|h| lift(self.query, h)))
+            }
+
+            fn grazes_support(
+                &self,
+                hit: Hit<Vec2, $point>,
+                support: CharacterContact<Vec2, $point>,
+                displacement: Vec2,
+            ) -> bool {
+                if !self.enhanced_internal_edge_removal {
+                    return false;
+                }
+                let contact = hit.contact;
+                if contact.peer.is_some() || support.peer.is_some() {
+                    return false;
+                }
+                let n = support.surface_normal;
+                let cos_normal = n.dot(contact.normal);
+                n.dot(contact.surface_normal) >= 0.999
+                    && cos_normal > 0.25
+                    && cos_normal < 0.99999
+                    && abs_f32(contact.position.difference(support.position).dot(n)) <= 2.0e-3
+                    && displacement.dot(n) >= -1.0e-4 * displacement.length()
+                    && (contact.body == support.body
+                        || (support.velocity == Vec2::ZERO
+                            && self.query.velocity_at_point(contact.body, contact.position)
+                                == Some(Vec2::ZERO)))
             }
         }
     };

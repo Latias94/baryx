@@ -71,6 +71,12 @@ macro_rules! character_settings {
             pub enable_inner_body: Option<BodyId>,
             /// Optional primary fixture handle on `enable_inner_body` updated when `set_shape` succeeds.
             pub enable_inner_body_shape: Option<ShapeId>,
+            /// Enable Jolt-style enhanced internal edge removal across multi-triangle mesh and slab seams.
+            /// Defaults to `false` for backward-compatible deterministic behavior.
+            pub enhanced_internal_edge_removal: bool,
+            /// Bidirectional knockback settings against fast or heavy dynamic bodies.
+            /// Disabled by default (`enable_dynamic_knockback: false`).
+            pub knockback: KnockbackSettings,
             $(
                 $(#[$extra_meta])*
                 pub $extra_field: $extra_ty,
@@ -110,6 +116,8 @@ macro_rules! character_settings {
                     },
                     enable_inner_body: None,
                     enable_inner_body_shape: None,
+                    enhanced_internal_edge_removal: false,
+                    knockback: KnockbackSettings::default(),
                     $(
                         $extra_field: $extra_default,
                     )*
@@ -194,6 +202,8 @@ macro_rules! character_settings {
                     step_up: self.step_up,
                     step_extra: self.step_down_extra,
                     snap: self.stick_to_floor_step_down,
+                    enhanced_internal_edge_removal: self.enhanced_internal_edge_removal,
+                    knockback: self.knockback,
                 }
                 .validate($zero_up)?;
                 Ok((static_cfg, dynamic_cfg))
@@ -423,6 +433,32 @@ macro_rules! controller_accessors {
             let validated = plane.map(SupportingPlane::validate).transpose()?;
             self.sync_from_shared();
             self.state.params.supporting_volume = validated;
+            self.publish_shared();
+            Ok(())
+        }
+
+        /// Returns whether enhanced internal edge removal is active on mesh and slab seams.
+        pub fn enhanced_internal_edge_removal(&self) -> bool {
+            self.live_state().0.params.enhanced_internal_edge_removal
+        }
+
+        /// Enables or disables Jolt-style enhanced internal edge removal across multi-triangle and slab seams.
+        pub fn set_enhanced_internal_edge_removal(&mut self, enabled: bool) {
+            self.sync_from_shared();
+            self.state.params.enhanced_internal_edge_removal = enabled;
+            self.publish_shared();
+        }
+
+        /// Active dynamic-body knockback policy.
+        pub fn knockback_settings(&self) -> KnockbackSettings {
+            self.live_state().0.params.knockback
+        }
+
+        /// Updates the dynamic-body knockback policy after validating all parameters.
+        pub fn set_knockback_settings(&mut self, settings: KnockbackSettings) -> Result {
+            let validated = settings.validate()?;
+            self.sync_from_shared();
+            self.state.params.knockback = validated;
             self.publish_shared();
             Ok(())
         }

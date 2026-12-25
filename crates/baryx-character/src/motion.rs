@@ -1,13 +1,14 @@
 use crate::state::{
-    ActiveContacts, CharacterContact, CharacterContactListener, GroundState, Position, Result,
-    Runtime, Surface, Tuning, UpdateSettings, Vector, check, finite,
+    ActiveContacts, CharacterContact, CharacterContactListener, GroundState, LedgeHit,
+    LedgeProbeSettings, Position, Result, Runtime, Surface, Tuning, UpdateSettings, Vector, check,
+    finite,
 };
 use alloc::vec::Vec;
 use baryx_core::solver_sets::BodyType;
 use baryx_foundation::{
     error::PhysicsError,
     id::BodyId,
-    math::{max_f32, min_f32, min_f64},
+    math::{abs_f32, max_f32, min_f32, min_f64},
 };
 
 #[cfg(all(test, feature = "2d"))]
@@ -224,6 +225,31 @@ pub(crate) trait Scene<V: Vector, P: Position<V>> {
     fn body_type(&self, body: BodyId) -> Option<BodyType>;
     fn is_body_awake(&self, body: BodyId) -> Option<bool>;
     fn inverse_mass(&self, body: BodyId, point: P, direction: V) -> Option<f32>;
+    fn body_motion_state(&self, _body: BodyId) -> Option<(P, V, V::Angular)> {
+        None
+    }
+    fn step_motion_from_velocities(
+        origin: P,
+        linear: V,
+        _angular: V::Angular,
+        dt: f32,
+    ) -> StepMotion<V, P, Self::Rotation> {
+        StepMotion::new(
+            origin,
+            origin.shifted(linear * dt),
+            Self::Rotation::IDENTITY,
+            Self::Rotation::IDENTITY,
+        )
+    }
+    fn point_velocity_from_body(_origin: P, _point: P, linear: V, _angular: V::Angular) -> V {
+        linear
+    }
+    fn shape_horiz_extent(&self, _up: V) -> f32 {
+        self.shape_radius()
+    }
+    fn probe_down(&mut self, _origin: P, _down: V) -> Result<Option<Hit<V, P>>> {
+        Ok(None)
+    }
     fn track_passages(&mut self, _position: P, _travel: Option<(P, f32)>) -> Result {
         Ok(())
     }
@@ -443,7 +469,7 @@ pub(crate) struct Push<V, P> {
 
 pub(crate) struct Scratch<V: Vector, P> {
     hits: Vec<Hit<V, P>>,
-    reduced: Vec<Hit<V, P>>,
+    pub(crate) reduced: Vec<Hit<V, P>>,
     carrier_hits: Vec<Hit<V, P>>,
     ignored_contacts: Vec<ContactKey>,
     constraints: Constraints<V>,
@@ -503,17 +529,61 @@ fn contact_priority<V: Vector, P: Position<V>>(
     }
 }
 
-fn evaluate_contact<V: Vector, P: Position<V>>(
-    scene: &impl Scene<V, P>,
+struct AdjustedVelocity<V: Vector, P> {
+    point_velocity: V,
+    delta_linear: V,
+    delta_angular: V::Angular,
+    body_origin: Option<P>,
+}
+
+fn adjusted_contact_velocity<V: Vector, P: Position<V>, S: Scene<V, P>>(
+    scene: &S,
+    listener: &mut impl CharacterContactListener<V, P>,
+    mut contact: CharacterContact<V, P>,
+    base_vel: V,
+) -> Result<AdjustedVelocity<V, P>> {
+    contact.velocity = base_vel;
+    let (body_origin, raw_ang) = if contact.peer.is_none() {
+        match scene.body_motion_state(contact.body) {
+            Some((origin, _lin, ang)) => (Some(origin), ang),
+            None => (None, V::Angular::default()),
+        }
+    } else {
+        (None, V::Angular::default())
+    };
+    let mut lin = base_vel;
+    let mut ang = raw_ang;
+    listener.on_adjust_body_velocity(&contact, &mut lin, &mut ang);
+    finite(lin.finite() && V::angular_is_finite(ang))?;
+    let delta_ang = V::angular_sub(ang, raw_ang);
+    let delta_lin = (lin - base_vel).clean();
+    let point_velocity = if !V::angular_is_zero(delta_ang)
+        && let Some(origin) = body_origin
+    {
+        (lin + S::point_velocity_from_body(origin, contact.position, V::ZERO, delta_ang)).clean()
+    } else if lin == base_vel {
+        base_vel
+    } else {
+        lin.clean()
+    };
+    finite(point_velocity.finite())?;
+    Ok(AdjustedVelocity {
+        point_velocity,
+        delta_linear: delta_lin,
+        delta_angular: delta_ang,
+        body_origin,
+    })
+}
+
+fn evaluate_contact<V: Vector, P: Position<V>, S: Scene<V, P>>(
+    scene: &S,
     listener: &mut impl CharacterContactListener<V, P>,
     mut hit: Hit<V, P>,
     dt: Option<f32>,
 ) -> Result<Option<Hit<V, P>>> {
-    let mut vel = point_velocity(scene, hit.contact, dt)?;
-    hit.contact.velocity = vel;
-    listener.adjust_body_velocity(&hit.contact, &mut vel);
-    finite(vel.finite())?;
-    hit.contact.velocity = vel.clean();
+    let base_vel = point_velocity(scene, hit.contact, dt)?;
+    let adjusted = adjusted_contact_velocity(scene, listener, hit.contact, base_vel)?;
+    hit.contact.velocity = adjusted.point_velocity;
     if !listener.validate(&hit.contact) {
         return Ok(None);
     }
@@ -526,6 +596,126 @@ fn evaluate_contact<V: Vector, P: Position<V>>(
         hit.contact.can_receive_impulses = settings.can_receive_impulses;
     }
     Ok(Some(hit))
+}
+
+/// Jolt-style enhanced internal edge removal across multi-triangle mesh and coplanar slab seams.
+/// Operates in-place without heap allocations using a deterministic two-pass read/apply sweep.
+fn filter_enhanced_internal_edges<V: Vector, P: Position<V>>(
+    cfg: Tuning<V>,
+    shape_radius: f32,
+    movement_hint: Option<V>,
+    hits: &mut [Hit<V, P>],
+) {
+    const FACE_ALIGN_COS: f32 = 0.99985;
+    let len = hits.len();
+    if len < 2 {
+        return;
+    }
+    let plane_tol = max_f32(1.0e-3, cfg.tolerance * 2.0);
+    let max_dist = max_f32(shape_radius * 1.75, 0.5);
+    let max_dist_sq = max_dist * max_dist;
+    let limit = len.min(256);
+    let mut overrides: [Option<(V, V)>; 256] = [None; 256];
+    let hint_len = movement_hint.map_or(0.0, Vector::length);
+
+    for i in 0..limit {
+        let edge = hits[i];
+        if !edge.confirmed()
+            || edge.contact.is_sensor
+            || !edge.contact.can_push_character
+            || edge.contact.peer.is_some()
+        {
+            continue;
+        }
+        let edge_n = edge.contact.normal;
+        let edge_sn = edge.contact.surface_normal;
+        if edge_n.dot(edge_sn) >= FACE_ALIGN_COS {
+            continue;
+        }
+        // Pass 1: Look for a coplanar supporting face hit that hides this internal edge.
+        let mut replacement: Option<(V, V)> = None;
+        for (j, &face) in hits.iter().enumerate() {
+            if j == i
+                || !face.confirmed()
+                || face.contact.is_sensor
+                || !face.contact.can_push_character
+                || face.contact.peer.is_some()
+                || face.contact.separation > cfg.band() + cfg.tolerance
+            {
+                continue;
+            }
+            let face_n = face.contact.normal;
+            let face_sn = face.contact.surface_normal;
+            if face_n.dot(face_sn) < FACE_ALIGN_COS {
+                continue;
+            }
+            if (edge.contact.velocity - face.contact.velocity).length_squared() > 1.0e-6 {
+                continue;
+            }
+            let delta = edge.contact.position.difference(face.contact.position);
+            if !delta.finite()
+                || abs_f32(delta.dot(face_sn)) > plane_tol
+                || delta.length_squared() > max_dist_sq
+            {
+                continue;
+            }
+            let cos = edge_n.dot(face_sn);
+            if cos <= 0.1 {
+                continue;
+            }
+            let coplanar_seam = edge_sn.dot(face_sn) >= 0.999;
+            let tangent = (edge_n - face_sn * cos).clean();
+            let buried_edge = tangent.length_squared() > 1.0e-12 && tangent.dot(delta) <= 1.0e-4;
+            if coplanar_seam || buried_edge {
+                replacement = Some((face_sn, face_sn));
+                break;
+            }
+        }
+        // Pass 2: When sliding nearly parallel to a coplanar multi-triangle/slab seam where
+        // multiple neighboring primitives lie on the exact same plane, align backward-kicking
+        // ghost edge normals to the shared geometric plane normal.
+        if replacement.is_none()
+            && let Some(vel) = movement_hint
+            && hint_len > 1.0e-4
+            && abs_f32(vel.dot(edge_sn)) <= 0.15 * hint_len
+            && edge_n.dot(edge_sn) > 0.5
+            && edge_n.dot(vel) < -1.0e-4 * hint_len
+        {
+            let has_coplanar_neighbor = hits.iter().enumerate().any(|(j, &other)| {
+                j != i
+                    && other.confirmed()
+                    && !other.contact.is_sensor
+                    && other.contact.can_push_character
+                    && other.contact.peer.is_none()
+                    && (other.contact.shape != edge.contact.shape
+                        || other.contact.subshape != edge.contact.subshape)
+                    && other.contact.surface_normal.dot(edge_sn) >= 0.999
+                    && (other.contact.velocity - edge.contact.velocity).length_squared() <= 1.0e-6
+                    && abs_f32(
+                        other
+                            .contact
+                            .position
+                            .difference(edge.contact.position)
+                            .dot(edge_sn),
+                    ) <= plane_tol
+            });
+            if has_coplanar_neighbor {
+                replacement = Some((edge_sn, edge_sn));
+            }
+        }
+        overrides[i] = replacement;
+    }
+
+    for (hit, ov) in hits
+        .iter_mut()
+        .take(limit)
+        .zip(overrides.iter().take(limit))
+    {
+        if let Some((n, sn)) = *ov {
+            hit.contact.normal = n;
+            hit.contact.surface_normal = sn;
+        }
+    }
 }
 
 fn reduce_and_record_hits<V: Vector, P: Position<V>>(
@@ -719,6 +909,9 @@ fn gather_contacts<V: Vector, P: Position<V>, S: Scene<V, P>>(
         write += 1;
     }
     scratch.hits.truncate(write);
+    if cfg.enhanced_internal_edge_removal {
+        filter_enhanced_internal_edges(cfg, scene.shape_radius(), movement_hint, &mut scratch.hits);
+    }
     let exceeded = reduce_and_record_hits(cfg, &mut scratch.hits, &mut scratch.reduced, active);
     remove_conflicting_contacts(&mut scratch.reduced, &mut scratch.ignored_contacts);
     Ok(exceeded)
@@ -855,12 +1048,10 @@ pub(crate) fn step<V: Vector, P: Position<V>, S: Scene<V, P>>(
         .support
         .filter(|_| state.ground == GroundState::OnGround);
     let inherited = if let Some(contact) = previous_support {
-        let mut vel = scene
+        let base_vel = scene
             .predicted_contact_velocity(contact, dt)?
             .unwrap_or(contact.velocity);
-        listener.adjust_body_velocity(&contact, &mut vel);
-        finite(vel.finite())?;
-        vel.clean()
+        adjusted_contact_velocity(scene, listener, contact, base_vel)?.point_velocity
     } else {
         V::ZERO
     };
@@ -901,6 +1092,18 @@ pub(crate) fn step<V: Vector, P: Position<V>, S: Scene<V, P>>(
         active,
     );
 
+    if cfg.knockback.enable_dynamic_knockback {
+        let _ = apply_dynamic_knockback(
+            cfg,
+            dt,
+            &mut state,
+            start_world_vel,
+            scene,
+            listener,
+            scratch,
+        )?;
+    }
+
     let initial = state;
     let grounded = state.ground == GroundState::OnGround;
     let support = state.support.filter(|_| grounded);
@@ -909,12 +1112,29 @@ pub(crate) fn step<V: Vector, P: Position<V>, S: Scene<V, P>>(
         .filter(|c| c.peer.is_none())
         .map(|contact| contact.surface())
         .or(state.departed);
+    let mut virtual_support_carry: Option<(BodyId, V)> = None;
     let carrier = if let Some(surface) = surface
         && let Some(motion) = scene.step_motion(surface.body, dt)?
     {
-        let conveyor = support
+        let mut conveyor = support
             .filter(|c| c.peer.is_none() && c.body == surface.body)
             .map_or(V::ZERO, |c| scene.conveyor_velocity(c));
+        if let Some(contact) = support.filter(|c| c.peer.is_none() && c.body == surface.body) {
+            let base_vel = scene
+                .predicted_contact_velocity(contact, dt)?
+                .unwrap_or(V::ZERO);
+            let adj = adjusted_contact_velocity(scene, listener, contact, base_vel)?;
+            if !V::angular_is_zero(adj.delta_angular)
+                && let Some(origin) = adj.body_origin
+            {
+                let extra_motion =
+                    S::step_motion_from_velocities(origin, adj.delta_linear, adj.delta_angular, dt);
+                let extra_vel = (extra_motion.displacement(state.position, 1.) * (1. / dt)).clean();
+                conveyor = (conveyor + extra_vel).clean();
+            } else if adj.delta_linear != V::ZERO {
+                conveyor = (conveyor + adj.delta_linear).clean();
+            }
+        }
         Some(Carrier {
             surface,
             motion,
@@ -922,10 +1142,28 @@ pub(crate) fn step<V: Vector, P: Position<V>, S: Scene<V, P>>(
             conveyor,
         })
     } else {
+        if let Some(contact) = support.filter(|c| c.peer.is_none()) {
+            let base_vel = scene
+                .predicted_contact_velocity(contact, dt)?
+                .unwrap_or(V::ZERO);
+            let adj = adjusted_contact_velocity(scene, listener, contact, base_vel)?;
+            if !V::angular_is_zero(adj.delta_angular)
+                && let Some(origin) = adj.body_origin
+            {
+                let virtual_motion =
+                    S::step_motion_from_velocities(origin, adj.delta_linear, adj.delta_angular, dt);
+                let chord = (base_vel
+                    + virtual_motion.displacement(state.position, 1.) * (1. / dt))
+                    .clean();
+                virtual_support_carry = Some((contact.body, chord));
+            }
+        }
         None
     };
     let carry_velocity = if let Some(carry) = carrier.filter(|_| grounded) {
         (carry.velocity + carry.conveyor).clean()
+    } else if let Some((_, chord)) = virtual_support_carry {
+        chord
     } else if let Some(contact) = support {
         contact.velocity
     } else {
@@ -1079,10 +1317,10 @@ pub(crate) fn step<V: Vector, P: Position<V>, S: Scene<V, P>>(
                 state.position = raised;
                 state.velocity = wish;
                 scratch.impacts.clear();
-                let mut vel = point_velocity(scene, hit.contact, Some(dt))?;
-                listener.adjust_body_velocity(&hit.contact, &mut vel);
-                finite(vel.finite())?;
-                hit.contact.velocity = vel.clean();
+                let base_vel = point_velocity(scene, hit.contact, Some(dt))?;
+                let vel = adjusted_contact_velocity(scene, listener, hit.contact, base_vel)?
+                    .point_velocity;
+                hit.contact.velocity = vel;
                 hit.contact.had_collision = true;
                 set_ground(cfg, &mut state, hit.contact);
                 active.record(hit.contact);
@@ -1099,6 +1337,12 @@ pub(crate) fn step<V: Vector, P: Position<V>, S: Scene<V, P>>(
                 .is_some_and(|c| c.peer.is_none() && c.body == carry.surface.body)
         {
             (carry.velocity + carry.conveyor).clean()
+        } else if let Some((v_body, chord)) = virtual_support_carry
+            && state
+                .support
+                .is_some_and(|c| c.peer.is_none() && c.body == v_body)
+        {
+            chord
         } else {
             state.carry()
         };
@@ -1455,19 +1699,18 @@ fn classify_ground<V: Vector, P: Position<V>, S: Scene<V, P>>(
     }
 }
 
-pub(crate) fn install_ground<V: Vector, P: Position<V>>(
+pub(crate) fn install_ground<V: Vector, P: Position<V>, S: Scene<V, P>>(
     cfg: Tuning<V>,
     state: &mut Runtime<V, P>,
     active: &mut ActiveContacts<V, P>,
     hit: Hit<V, P>,
-    scene: &impl Scene<V, P>,
+    scene: &S,
     listener: &mut impl CharacterContactListener<V, P>,
 ) -> Result {
     let mut contact = hit.contact;
-    let mut vel = point_velocity(scene, contact, None)?;
-    listener.adjust_body_velocity(&contact, &mut vel);
-    finite(vel.finite())?;
-    contact.velocity = vel.clean();
+    let base_vel = point_velocity(scene, contact, None)?;
+    contact.velocity =
+        adjusted_contact_velocity(scene, listener, contact, base_vel)?.point_velocity;
     contact.had_collision = true;
     land(cfg, state, state.position, contact)?;
     active.record(contact);
@@ -1566,6 +1809,49 @@ fn record_steep_constraint<V: Vector, P: Copy>(
     }
 }
 
+/// Computes the constraint-plane offset along `hit.normal()`, moderating approaching dynamic
+/// bodies by mass ratio when `enable_dynamic_knockback` is enabled so lightweight projectiles
+/// cannot accelerate a heavy character as if they had infinite mass.
+fn dynamic_constraint_offset<V: Vector, P: Position<V>, S: Scene<V, P>>(
+    cfg: Tuning<V>,
+    scene: &S,
+    hit: Hit<V, P>,
+    carry: V,
+    wish: V,
+) -> f32 {
+    let normal = hit.normal();
+    let raw_offset = normal.dot(carry);
+    if !cfg.knockback.enable_dynamic_knockback
+        || hit.contact.peer.is_some()
+        || scene.body_type(hit.contact.body) != Some(BodyType::Dynamic)
+    {
+        return raw_offset;
+    }
+    let unit_n = normal.unit();
+    if unit_n == V::ZERO {
+        return raw_offset;
+    }
+    let body_into = carry.dot(unit_n);
+    let wish_along = wish.dot(unit_n);
+    if body_into <= 0.0 || body_into <= wish_along {
+        return raw_offset;
+    }
+    let Some(inv_m_body) = scene.inverse_mass(hit.contact.body, hit.contact.position, unit_n)
+    else {
+        return raw_offset;
+    };
+    if inv_m_body <= 0.0 || !inv_m_body.is_finite() {
+        return raw_offset;
+    }
+    let m_body = 1.0 / inv_m_body;
+    let m_char = 1.0 / cfg.inverse_mass;
+    let com_vel = (m_char * wish_along + m_body * body_into) / (m_char + m_body);
+    min_f32(
+        min_f32(com_vel, raw_offset),
+        cfg.knockback.max_knockback_speed,
+    )
+}
+
 /// Unified iterative space-time `MoveShape` solver (P0-2, P0-4, P1-1, P1-2).
 fn move_shape<V: Vector, P: Position<V>, S: Scene<V, P>>(
     cfg: Tuning<V>,
@@ -1640,7 +1926,7 @@ fn move_shape<V: Vector, P: Position<V>, S: Scene<V, P>>(
                     // Space-time predictive plane for obstacles moving along `normal` (regardless of
                     // sign of minimum! P1-1) so approaching moving walls never penetrate after world.step().
                     let normal = hit.normal();
-                    let normal_carry = normal.dot(carry);
+                    let normal_carry = dynamic_constraint_offset(cfg, scene, hit, carry, wish);
                     let minimum = normal_carry - (hit.contact.separation - cfg.padding) / remaining;
                     let moving_along_normal = normal_carry.abs() > 1e-6;
                     if carrier_for(hit.contact.body, is_peer).is_none()
@@ -1676,13 +1962,10 @@ fn move_shape<V: Vector, P: Position<V>, S: Scene<V, P>>(
                     prio,
                 );
                 let normal = hit.normal();
-                scratch.constraints.add(
-                    normal,
-                    normal.dot(carry),
-                    prio,
-                    cfg.constraints,
-                    Some(wish),
-                );
+                let plane_offset = dynamic_constraint_offset(cfg, scene, hit, carry, wish);
+                scratch
+                    .constraints
+                    .add(normal, plane_offset, prio, cfg.constraints, Some(wish));
             }
         }
         // Keep the immediate previous sweep blocker so float rounding just outside band() cannot ping-pong.
@@ -1720,7 +2003,7 @@ fn move_shape<V: Vector, P: Position<V>, S: Scene<V, P>>(
                     Some(c) => (c.velocity + c.conveyor).clean(),
                     None => hit.contact.velocity,
                 };
-                if (pre_solve - carry).dot(hit.normal()) < -1e-6 {
+                if (pre_solve - carry).dot(hit.normal()) <= 1e-4 {
                     let before = solved_touching;
                     listener.on_contact_solve(&hit.contact, pre_solve, &mut solved_touching);
                     if solved_touching.finite() && solved_touching != before {
@@ -1845,10 +2128,9 @@ fn move_shape<V: Vector, P: Position<V>, S: Scene<V, P>>(
             let carry = match carrier_for(hit.contact.body, is_peer) {
                 Some(c) => (c.velocity + c.conveyor).clean(),
                 None => {
-                    let mut v = point_velocity(scene, hit.contact, Some(travel.dt))?;
-                    listener.adjust_body_velocity(&hit.contact, &mut v);
-                    finite(v.finite())?;
-                    v.clean()
+                    let base_vel = point_velocity(scene, hit.contact, Some(travel.dt))?;
+                    adjusted_contact_velocity(scene, listener, hit.contact, base_vel)?
+                        .point_velocity
                 }
             };
             hit.contact.velocity = carry;
@@ -1869,9 +2151,45 @@ fn move_shape<V: Vector, P: Position<V>, S: Scene<V, P>>(
             let prio = contact_priority(scene, hit.contact);
             record_steep_constraint(cfg, &mut scratch.steep_constraints, hit, carry, wish, prio);
             let normal = hit.normal();
+            // Mid-step dynamic knockback: if a fast/heavy dynamic body is struck during a sweep,
+            // transfer bounded mass-ratio recoil velocity cleanly.
+            if cfg.knockback.enable_dynamic_knockback
+                && hit.contact.peer.is_none()
+                && scene.body_type(hit.contact.body) == Some(BodyType::Dynamic)
+            {
+                let kb = cfg.knockback;
+                let unit_n = normal.unit();
+                let body_into = carry.dot(unit_n);
+                let v_approach = (carry - velocity).dot(unit_n);
+                if unit_n != V::ZERO
+                    && body_into >= kb.min_impact_speed
+                    && v_approach >= kb.min_impact_speed
+                    && let Some(inv_m_body) =
+                        scene.inverse_mass(hit.contact.body, hit.contact.position, unit_n)
+                    && inv_m_body > 0.0
+                    && inv_m_body.is_finite()
+                {
+                    let m_body = 1.0 / inv_m_body;
+                    let m_char = 1.0 / cfg.inverse_mass;
+                    let ratio = (2.0 * m_body) / (m_body + m_char);
+                    let recoil = min_f32(
+                        kb.mass_ratio_scale * ratio * v_approach,
+                        kb.max_knockback_speed,
+                    );
+                    if recoil > 0.0 && recoil.is_finite() {
+                        let target_along =
+                            min_f32(velocity.dot(unit_n) + recoil, kb.max_knockback_speed);
+                        let delta = max_f32(target_along - wish.dot(unit_n), 0.0);
+                        if delta > 0.0 {
+                            wish = (wish + unit_n * delta).clean();
+                        }
+                    }
+                }
+            }
+            let plane_offset = dynamic_constraint_offset(cfg, scene, hit, carry, wish);
             let added = scratch.constraints.add(
                 normal,
-                normal.dot(carry),
+                plane_offset,
                 prio,
                 cfg.constraints,
                 Some(velocity),
@@ -2185,10 +2503,9 @@ fn floor<V: Vector, P: Position<V>, S: Scene<V, P>>(
     {
         vel_contact.position = carry.motion.rewind(vel_contact.position, 1.);
     }
-    let mut vel = point_velocity(scene, vel_contact, dt)?;
-    listener.adjust_body_velocity(&hit.contact, &mut vel);
-    finite(vel.finite())?;
-    hit.contact.velocity = vel.clean();
+    let base_vel = point_velocity(scene, vel_contact, dt)?;
+    hit.contact.velocity =
+        adjusted_contact_velocity(scene, listener, hit.contact, base_vel)?.point_velocity;
     hit.contact.had_collision = true;
 
     let relative = velocity - hit.contact.velocity;
@@ -2475,7 +2792,7 @@ pub(crate) fn swap_shape<V: Vector, P: Position<V>, S: Scene<V, P>>(
     finite(max_penetration_depth.is_finite())?;
     check(max_penetration_depth >= 0.)?;
     scratch.ignored_contacts.clear();
-    let mut temp_active = core::mem::take(&mut scratch.temp_active);
+    let mut temp_active = core::mem::replace(&mut scratch.temp_active, ActiveContacts::empty());
     temp_active.clear();
     let res = (|| -> Result<Option<Runtime<V, P>>> {
         let exceeded = gather_contacts(
@@ -2674,4 +2991,460 @@ fn prepare_pushes<V: Vector, P: Position<V>>(
     if let Some(weight) = weight_push {
         scratch.pushes.push(weight);
     }
+}
+
+/// Applies bidirectional dynamic-body knockback recoil velocity and sweep-validated bounded
+/// separation displacement when fast or heavy dynamic bodies strike the character.
+#[allow(clippy::too_many_arguments)]
+fn apply_dynamic_knockback<V: Vector, P: Position<V>, S: Scene<V, P>>(
+    cfg: Tuning<V>,
+    dt: f32,
+    state: &mut Runtime<V, P>,
+    current_world_vel: V,
+    scene: &mut S,
+    listener: &mut impl CharacterContactListener<V, P>,
+    scratch: &mut Scratch<V, P>,
+) -> Result<V> {
+    let kb = cfg.knockback;
+    if !kb.enable_dynamic_knockback || kb.max_knockback_speed <= 0.0 || kb.mass_ratio_scale <= 0.0 {
+        return Ok(V::ZERO);
+    }
+    let m_char = 1.0 / cfg.inverse_mass;
+    let mut total_dv = V::ZERO;
+    let mut total_sep = V::ZERO;
+
+    for i in 0..scratch.reduced.len() {
+        let hit = scratch.reduced[i];
+        let contact = hit.contact;
+        if contact.peer.is_some()
+            || contact.is_sensor
+            || !contact.can_push_character
+            || !hit.confirmed()
+            || scene.body_type(contact.body) != Some(BodyType::Dynamic)
+        {
+            continue;
+        }
+        let normal = hit.normal().unit();
+        if normal == V::ZERO {
+            continue;
+        }
+        let body_into = contact.velocity.dot(normal);
+        let v_approach = (contact.velocity - current_world_vel).dot(normal);
+        if !body_into.is_finite()
+            || !v_approach.is_finite()
+            || body_into < kb.min_impact_speed
+            || v_approach < kb.min_impact_speed
+        {
+            continue;
+        }
+        let will_strike = contact.separation <= cfg.band()
+            || (contact.separation - v_approach * dt <= cfg.band());
+        if !will_strike {
+            continue;
+        }
+        let Some(inv_m_body) = scene.inverse_mass(contact.body, contact.position, normal) else {
+            continue;
+        };
+        if inv_m_body <= 0.0 || !inv_m_body.is_finite() {
+            continue;
+        }
+        let m_body = 1.0 / inv_m_body;
+        let mass_ratio = (2.0 * m_body) / (m_body + m_char);
+        let recoil_speed = min_f32(
+            kb.mass_ratio_scale * mass_ratio * v_approach,
+            kb.max_knockback_speed,
+        );
+        if recoil_speed > 0.0 && recoil_speed.is_finite() {
+            let existing_along = total_dv.dot(normal);
+            if recoil_speed > existing_along {
+                total_dv = (total_dv + normal * (recoil_speed - existing_along)).clean();
+            }
+        }
+        let pen = max_f32(-contact.separation + cfg.padding, 0.0);
+        if pen > cfg.tolerance {
+            let existing_sep = total_sep.dot(normal);
+            if pen > existing_sep {
+                total_sep = (total_sep + normal * (pen - existing_sep)).clean();
+            }
+        }
+        record_impact(&mut scratch.impacts, hit, current_world_vel);
+    }
+
+    let dv_len = total_dv.length();
+    if dv_len > kb.max_knockback_speed && dv_len > 0.0 {
+        total_dv = (total_dv * (kb.max_knockback_speed / dv_len)).clean();
+    }
+
+    let sep_len = total_sep.length();
+    let max_sep = max_f32(kb.max_knockback_speed * dt, cfg.padding * 2.0);
+    if sep_len > 0.0 && sep_len.is_finite() {
+        let clamped_sep = if sep_len > max_sep {
+            (total_sep * (max_sep / sep_len)).clean()
+        } else {
+            total_sep
+        };
+        let rotation = scene.rotation();
+        let safe_delta = if let Some(blocker) = blocking(
+            scene,
+            listener,
+            &scratch.ignored_contacts,
+            state.position,
+            rotation,
+            clamped_sep,
+            0.0,
+            None,
+            |_| true,
+        )? {
+            let safe = safe_fraction_refined(
+                cfg,
+                blocker,
+                clamped_sep,
+                state.position,
+                rotation,
+                scene,
+                listener,
+                &scratch.ignored_contacts,
+            )?;
+            (clamped_sep * safe).clean()
+        } else {
+            clamped_sep
+        };
+        state.position = state.position.shifted(safe_delta);
+    }
+
+    if total_dv != V::ZERO {
+        if cfg.up != V::ZERO && total_dv.dot(cfg.up) > DEPART_DEADBAND {
+            state.velocity = (state.velocity + state.carry() + total_dv).clean();
+            state.detach();
+        } else {
+            state.velocity = (state.velocity + total_dv).clean();
+        }
+    }
+    Ok(total_dv)
+}
+
+/// Fills a fixed-size stack buffer with deterministic candidate clearance offsets within
+/// `max_offset`, sorted ascending by distance (with canonical coordinate tie-breaking).
+pub(crate) fn generate_clearance_offsets<V: Vector, P: Copy>(
+    cfg: Tuning<V>,
+    max_offset: f32,
+    blocking_hits: &[Hit<V, P>],
+    out: &mut [V; 64],
+) -> usize {
+    let mut len = 0usize;
+    let max_sq = (max_offset + 1.0e-5) * (max_offset + 1.0e-5);
+    let mut push_candidate = |v: V| {
+        let v = v.clean();
+        let d2 = v.length_squared();
+        if !v.finite() || d2 <= 1.0e-10 || d2 > max_sq || len >= out.len() {
+            return;
+        }
+        if out[..len]
+            .iter()
+            .any(|&old| (old - v).length_squared() <= 1.0e-7)
+        {
+            return;
+        }
+        out[len] = v;
+        len += 1;
+    };
+
+    // 1. Contact-guided depenetration hints from the failed centered shape check.
+    let mut sum_hint = V::ZERO;
+    let mut blocker_dirs = 0usize;
+    for &hit in blocking_hits {
+        if hit.contact.is_sensor || !hit.contact.can_push_character || hit.contact.separation >= 0.0
+        {
+            continue;
+        }
+        let n = hit.normal().unit();
+        if n == V::ZERO {
+            continue;
+        }
+        let depth = -hit.contact.separation + cfg.tolerance;
+        sum_hint = (sum_hint + n * depth).clean();
+        if blocker_dirs < 4 {
+            let lat = if cfg.up == V::ZERO {
+                n
+            } else {
+                n.lateral(cfg.up).unit()
+            };
+            if lat != V::ZERO {
+                let d_exact = min_f32(depth, max_offset);
+                push_candidate(lat * d_exact);
+                for frac in [0.5_f32, 1.0] {
+                    push_candidate(lat * (max_offset * frac));
+                }
+                blocker_dirs += 1;
+            }
+        }
+    }
+    let hint_len = sum_hint.length();
+    if hint_len > 1.0e-5 {
+        let clamped = if hint_len > max_offset {
+            sum_hint * (max_offset / hint_len)
+        } else {
+            sum_hint
+        };
+        push_candidate(clamped);
+        if cfg.up != V::ZERO {
+            let lat = clamped.lateral(cfg.up);
+            if lat.length_squared() > 1.0e-10 {
+                push_candidate(lat);
+            }
+        }
+    }
+
+    // 2. Canonical orthonormal lateral ring lattice + upward vertical offsets.
+    let (t1, t2) = V::ortho_basis(cfg.up);
+    let diag = core::f32::consts::FRAC_1_SQRT_2;
+    let mut dirs = [V::ZERO; 10];
+    let mut dir_count = 0usize;
+    if t1 != V::ZERO {
+        dirs[dir_count] = t1;
+        dir_count += 1;
+        dirs[dir_count] = -t1;
+        dir_count += 1;
+    }
+    if t2 != V::ZERO {
+        dirs[dir_count] = t2;
+        dir_count += 1;
+        dirs[dir_count] = -t2;
+        dir_count += 1;
+        if t1 != V::ZERO {
+            for (sx, sy) in [(1.0_f32, 1.0_f32), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)] {
+                dirs[dir_count] = (t1 * (sx * diag) + t2 * (sy * diag)).unit();
+                dir_count += 1;
+            }
+        }
+    }
+    for frac in [0.25_f32, 0.5, 0.75, 1.0] {
+        let r = max_offset * frac;
+        for &dir in &dirs[..dir_count] {
+            push_candidate(dir * r);
+        }
+    }
+    if cfg.up != V::ZERO {
+        for frac in [0.25_f32, 0.5, 1.0] {
+            push_candidate(cfg.up * (max_offset * frac));
+        }
+        if t1 != V::ZERO && t2 == V::ZERO {
+            // 2D platformer: also include diagonal up-and-away steps.
+            for frac in [0.5_f32, 1.0] {
+                let r = max_offset * frac;
+                push_candidate((t1 * diag + cfg.up * diag) * r);
+                push_candidate((-t1 * diag + cfg.up * diag) * r);
+            }
+        }
+    }
+
+    out[..len].sort_unstable_by(|a, b| {
+        a.length_squared()
+            .total_cmp(&b.length_squared())
+            .then_with(|| a.total_cmp_coords(*b))
+    });
+    len
+}
+
+/// Checks whether displacing the active shape from `start` by `offset` is collision-free
+/// (preventing stance clearance offsets from teleporting through thin walls).
+pub(crate) fn can_reach_offset<V: Vector, P: Position<V>, S: Scene<V, P>>(
+    start: P,
+    offset: V,
+    scene: &mut S,
+) -> Result<bool> {
+    if offset == V::ZERO {
+        return Ok(true);
+    }
+    let mut listener = crate::state::DefaultContactListener;
+    let rotation = scene.rotation();
+    let hit = blocking(
+        scene,
+        &mut listener,
+        &[],
+        start,
+        rotation,
+        offset,
+        0.0,
+        None,
+        |_| true,
+    )?;
+    Ok(hit.is_none_or(|h| h.fraction >= 1.0 - 1.0e-3))
+}
+
+/// Deterministic 4-stage ledge / mantle query helper (zero heap allocations).
+///
+/// 1. Sweeps forward for a steep wall face within `settings.forward_reach`.
+/// 2. Probes downward past the wall lip to locate a walkable top surface in
+///    `[min_ledge_height, max_ledge_height]`.
+/// 3. Computes `stand_position` resting cleanly on top of the ledge.
+/// 4. Validates overhead ceiling sweep, horizontal lip sweep, and standing shape fit.
+pub(crate) fn probe_ledge<V: Vector, P: Position<V>, S: Scene<V, P>>(
+    cfg: Tuning<V>,
+    state: Runtime<V, P>,
+    forward: V,
+    settings: LedgeProbeSettings,
+    scene: &mut S,
+    scratch: &mut Scratch<V, P>,
+) -> Result<Option<LedgeHit<V, P>>> {
+    let settings = settings.validate()?;
+    finite(forward.finite())?;
+    if cfg.up == V::ZERO {
+        return Ok(None);
+    }
+    let dir = forward.lateral(cfg.up).unit();
+    if dir == V::ZERO {
+        return Ok(None);
+    }
+    let up = cfg.up;
+    let start = state.position;
+    let rotation = scene.rotation();
+    let mut listener = crate::state::DefaultContactListener;
+
+    // 1. Forward wall sweep.
+    let Some(wall_hit) = blocking(
+        scene,
+        &mut listener,
+        &[],
+        start,
+        rotation,
+        dir * settings.forward_reach,
+        0.0,
+        None,
+        |_| true,
+    )?
+    else {
+        return Ok(None);
+    };
+    if !wall_hit.confirmed() || !cfg.steep(wall_hit.contact.surface_normal) {
+        return Ok(None);
+    }
+    let mut wall_normal = wall_hit.contact.surface_normal.lateral(up).unit();
+    if wall_normal == V::ZERO {
+        wall_normal = wall_hit.normal().lateral(up).unit();
+    }
+    if wall_normal == V::ZERO || wall_normal.dot(dir) >= -1.0e-3 {
+        return Ok(None);
+    }
+    let into_wall = -wall_normal;
+
+    // 2. Downward top-surface cast past the wall lip.
+    let foot_offset = scene.foot_offset(up);
+    let wall_horiz = wall_hit.contact.position.difference(start).lateral(up);
+    let inset = max_f32(settings.top_inset, 0.02);
+    let probe_horiz = (wall_horiz + into_wall * inset).clean();
+    let probe_radius = 0.01_f32;
+    let height_span = settings.max_ledge_height - settings.min_ledge_height;
+
+    // If a ceiling slab sits directly at `max_ledge_height`, sample progressively lower start
+    // heights so we still locate the physical ledge beneath an overhang; Stage 4 then determines
+    // exact standing & overhead clearance.
+    let mut top_hit: Option<Hit<V, P>> = None;
+    for frac in [1.0_f32, 0.72, 0.45] {
+        let probe_h = settings.min_ledge_height + height_span * frac;
+        let down_len = (probe_h - settings.min_ledge_height) + 0.05;
+        if down_len <= 0.02 {
+            continue;
+        }
+        let probe_origin = start.shifted(probe_horiz + up * (foot_offset + probe_h + probe_radius));
+        let Some(candidate) = scene.probe_down(probe_origin, -up * down_len)? else {
+            break;
+        };
+        if !candidate.confirmed() {
+            continue;
+        }
+        if candidate.status == CastStatus::InitialOverlap || candidate.fraction <= 1.0e-5 {
+            continue;
+        }
+        top_hit = Some(candidate);
+        break;
+    }
+    let Some(ledge) = top_hit else {
+        return Ok(None);
+    };
+
+    let ledge_point = ledge.contact.position;
+    let ledge_normal = ledge.contact.surface_normal.unit();
+    let ledge_slope_cos = match settings.max_ledge_slope_angle {
+        Some(angle) => Tuning::<V>::new_slope(angle)?,
+        None => cfg.slope_cos,
+    };
+    let ledge_up_dot = ledge_normal.dot(up);
+    if ledge_up_dot <= 1.0e-3 || ledge_up_dot < ledge_slope_cos {
+        return Ok(None);
+    }
+    let ledge_height = ledge_point.difference(start).dot(up) - foot_offset;
+    if ledge_height < settings.min_ledge_height - cfg.tolerance
+        || ledge_height > settings.max_ledge_height + cfg.tolerance
+    {
+        return Ok(None);
+    }
+
+    // 3. Compute candidate standing position resting on top of the ledge.
+    let horiz_extent = scene.shape_horiz_extent(up);
+    let stand_inset = max_f32(settings.top_inset, horiz_extent + cfg.padding);
+    let stand_lift = ledge_height + cfg.padding;
+    let stand_horiz = (wall_horiz + into_wall * stand_inset).clean();
+    let stand_position = start.shifted(stand_horiz + up * stand_lift);
+
+    // 4. Overhead ceiling sweep + horizontal mantle sweep + standing shape fit test.
+    let mut clearance_ok = true;
+    if clearance_ok {
+        let lift_delta = up * stand_lift;
+        let up_blocked = blocking(
+            scene,
+            &mut listener,
+            &[],
+            start,
+            rotation,
+            lift_delta,
+            0.0,
+            None,
+            |_| true,
+        )?;
+        if up_blocked.is_some_and(|h| h.fraction < 1.0 - 1.0e-3) {
+            clearance_ok = false;
+        }
+    }
+    if clearance_ok {
+        let lifted = start.shifted(up * stand_lift);
+        let horiz_blocked = blocking(
+            scene,
+            &mut listener,
+            &[],
+            lifted,
+            rotation,
+            stand_horiz,
+            0.0,
+            None,
+            |_| true,
+        )?;
+        if horiz_blocked.is_some_and(|h| h.fraction < 1.0 - 1.0e-3) {
+            clearance_ok = false;
+        }
+    }
+    if clearance_ok {
+        scratch.hits.clear();
+        scene.contacts(stand_position, cfg.tolerance, None, &mut scratch.hits)?;
+        if scratch.hits.iter().any(|h| {
+            !h.contact.is_sensor
+                && h.contact.can_push_character
+                && h.contact.separation < -settings.max_penetration_depth
+        }) {
+            clearance_ok = false;
+        }
+    }
+
+    if !clearance_ok && settings.require_clearance {
+        return Ok(None);
+    }
+    Ok(Some(LedgeHit {
+        body: ledge.contact.body,
+        shape: ledge.contact.shape,
+        ledge_point,
+        ledge_normal,
+        wall_normal,
+        stand_position,
+        clearance_ok,
+    }))
 }

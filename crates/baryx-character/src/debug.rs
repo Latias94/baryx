@@ -1,7 +1,7 @@
 //! Zero-allocation debug draw helpers for 2D and 3D virtual characters.
 
 use crate::GroundState;
-use baryx_foundation::math::{abs_f32, min_f32, sin_cos};
+use baryx_foundation::math::{min_f32, sin_cos};
 
 const GROUND_ON: u32 = 0x5ee08aff;
 const GROUND_STEEP: u32 = 0xffd54fff;
@@ -189,7 +189,7 @@ mod draw3d {
     use super::*;
     use crate::d3::CharacterVirtual3d;
     use baryx_3d::{Aabb3, DebugDraw3d, Shape3d, Sphere3d, Transform3, Vec3, WorldPos3};
-    use baryx_foundation::math::sqrt_f32;
+    use baryx_foundation::math::{abs_f32, sqrt_f32};
     use core::f32::consts::{PI, TAU};
 
     fn draw_arrow_3d(from: Vec3, to: Vec3, color: u32, sink: &mut dyn DebugDraw3d) {

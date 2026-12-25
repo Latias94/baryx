@@ -138,6 +138,8 @@ fn iteration_cap_limits_travel_without_support_stairs_or_dynamic_push() {
         step_up: Vec2::Y * 0.4,
         step_extra: -Vec2::Y * 0.05,
         snap: -Vec2::Y * 0.5,
+        enhanced_internal_edge_removal: false,
+        knockback: crate::state::KnockbackSettings::default(),
     };
     let cfg = Tuning::from_parts(static_cfg, dynamic_cfg);
     for (status, confirmed) in [

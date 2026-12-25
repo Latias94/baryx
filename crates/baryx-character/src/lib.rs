@@ -77,6 +77,8 @@ pub use d2::*;
 pub use d3::*;
 #[cfg(any(feature = "2d", feature = "3d"))]
 pub use state::{
-    CharacterContact, CharacterContactListener, CharacterContactSettings, CharacterShapeId,
-    DefaultContactListener, GroundState, MAX_ACTIVE_CONTACTS, SupportingPlane, UpdateSettings,
+    CharacterAngular, CharacterContact, CharacterContactListener, CharacterContactSettings,
+    CharacterShapeId, DefaultContactListener, GroundState, KnockbackSettings, LedgeHit,
+    LedgeProbeSettings, MAX_ACTIVE_CONTACTS, SupportingPlane, SwimmingSettings, SwimmingState,
+    UpdateSettings,
 };
