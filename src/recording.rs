@@ -1,4 +1,4 @@
-//! Offline deterministic recording (`BARYXREC` v1/v2 & streaming `BARYXSTR` v2), command-stream
+//! Offline deterministic recording (`BARYXREC` v1 & streaming `BARYXSTR` v1), command-stream
 //! replay, embedded step profiling, keyframe seeking, and dual-peer 1-ULP diffing.
 //!
 //! Records monotonically increasing simulation ticks alongside canonical 256-bit `ExactInternal`
@@ -25,11 +25,10 @@ pub use baryx_foundation::binary::recording::{
     ChunkedRecordingDecoder, ChunkedRecordingWriter, DecodedRecording, MAX_RECORDING_DT,
     MIN_RECORDING_DT, RECORDING_FLAG_COMPRESSED, RECORDING_FLAG_HAS_COMMANDS,
     RECORDING_FLAG_HAS_PROFILES, RECORDING_MAGIC, RECORDING_SCHEMA_MAJOR, RECORDING_SCHEMA_MINOR,
-    RECORDING_STEP_PROFILE_BYTES, RECORDING_V2_SCHEMA_MAJOR, RECORDING_V2_SCHEMA_MINOR,
-    RecordingArchive, RecordingArchiveRef, RecordingDivergence, RecordingEncodeOptions,
-    RecordingFrame, RecordingFrameRef, RecordingHeader, RecordingLimits, RecordingStepProfile,
-    STREAM_RECORDING_MAGIC, StreamChunkConfig, decode_recording, decode_recording_owned,
-    encode_recording, encode_recording_with_options, find_first_divergence,
+    RECORDING_STEP_PROFILE_BYTES, RecordingArchive, RecordingArchiveRef, RecordingDivergence,
+    RecordingEncodeOptions, RecordingFrame, RecordingFrameRef, RecordingHeader, RecordingLimits,
+    RecordingStepProfile, STREAM_RECORDING_MAGIC, StreamChunkConfig, decode_recording,
+    decode_recording_owned, encode_recording, encode_recording_with_options, find_first_divergence,
 };
 #[cfg(feature = "std")]
 pub use baryx_foundation::binary::recording::{
@@ -276,7 +275,7 @@ mod d2_rec {
     const CMD2D_MAGIC: &[u8; 4] = b"BC2D";
     const CMD2D_VERSION: u8 = 1;
 
-    /// Deterministic 2D host mutation command recorded per simulation tick in `BARYXREC` v2.
+    /// Deterministic 2D host mutation command recorded per simulation tick in `BARYXREC` v1.
     #[derive(Clone, Debug, PartialEq)]
     pub enum RecordedCommand2d {
         /// Create a rigid body and immediately attach zero or more shapes in order.
@@ -1272,7 +1271,7 @@ mod d2_rec {
         }
     }
 
-    /// Records `World2d` ticks into a BLAKE3-authenticated `BARYXREC` v1/v2 stream.
+    /// Records `World2d` ticks into a BLAKE3-authenticated `BARYXREC` v1 stream.
     #[derive(Clone, Debug)]
     pub struct WorldRecorder2d {
         archive: RecordingArchive,
@@ -1306,13 +1305,13 @@ mod d2_rec {
             self
         }
 
-        /// Enables automatic per-frame [`RecordingStepProfile`] capture (upgrades stream to v2).
+        /// Enables automatic per-frame [`RecordingStepProfile`] capture.
         pub fn with_profile_capture(mut self, enabled: bool) -> Self {
             self.capture_profiles = enabled;
             self
         }
 
-        /// Enables deterministic `BXLZ` compression when encoding (`BARYXREC` v2).
+        /// Enables deterministic `BXLZ` compression when encoding.
         pub fn with_compression(mut self, enabled: bool) -> Self {
             self.compress = enabled;
             self
@@ -1331,7 +1330,7 @@ mod d2_rec {
         }
 
         /// Appends the current `World2d` tick together with the deterministic pre-step command
-        /// stream applied to reach this tick (`BARYXREC` v2).
+        /// stream applied to reach this tick.
         pub fn record_frame_with_commands(
             &mut self,
             world: &World2d,
@@ -1477,7 +1476,6 @@ mod d2_rec {
                 &self.archive,
                 RecordingEncodeOptions {
                     compress: self.compress,
-                    force_v2: false,
                 },
                 out,
             )
@@ -1499,7 +1497,7 @@ mod d2_rec {
             Ok(out)
         }
 
-        /// Encodes the accumulated recording into a `BARYXSTR` v2 streaming chunked byte vector.
+        /// Encodes the accumulated recording into a `BARYXSTR` v1 streaming chunked byte vector.
         pub fn to_chunked_bytes(&self, config: StreamChunkConfig) -> Result<Vec<u8>, PhysicsError> {
             let mut w = ChunkedRecordingWriter::try_new(
                 self.archive.world_kind,
@@ -1529,7 +1527,7 @@ mod d2_rec {
         }
     }
 
-    /// Bounded-RAM `std::io::Write` streaming 2D recorder emitting `BARYXSTR` v2 chunks.
+    /// Bounded-RAM `std::io::Write` streaming 2D recorder emitting `BARYXSTR` v1 chunks.
     #[cfg(feature = "std")]
     pub struct StreamingWorldRecorder2d<W: std::io::Write> {
         writer: StreamingRecordingWriter<W>,
@@ -1542,7 +1540,7 @@ mod d2_rec {
 
     #[cfg(feature = "std")]
     impl<W: std::io::Write> StreamingWorldRecorder2d<W> {
-        /// Opens a streaming 2D recorder writing authenticated `BARYXSTR` v2 chunks to `writer`.
+        /// Opens a streaming 2D recorder writing authenticated `BARYXSTR` v1 chunks to `writer`.
         pub fn try_new(
             writer: W,
             fixed_dt: f32,
@@ -1678,7 +1676,7 @@ mod d2_rec {
         }
     }
 
-    /// `BARYXREC` v1/v2 (including compressed) and `BARYXSTR` v2 replayer for `World2d` streams.
+    /// `BARYXREC` v1 (including compressed) and `BARYXSTR` v1 replayer for `World2d` streams.
     #[derive(Clone, Debug)]
     pub struct WorldReplayer2d<'a> {
         storage: ReplayerStorage<'a>,
@@ -1686,7 +1684,7 @@ mod d2_rec {
     }
 
     impl<'a> WorldReplayer2d<'a> {
-        /// Validates and opens a 2D recording (`BARYXREC` v1/v2 or `BARYXSTR` v2) under default limits.
+        /// Validates and opens a 2D recording (`BARYXREC` v1 or `BARYXSTR` v1) under default limits.
         pub fn from_bytes(bytes: &'a [u8]) -> Result<Self, PhysicsError> {
             Self::from_bytes_with_limits(bytes, RecordingLimits::default())
         }
@@ -1749,7 +1747,7 @@ mod d2_rec {
         }
 
         /// Atomically restores `world` to recorded frame `index`, decoding the nearest preceding
-        /// `BARYXWLD` keyframe, replaying any recorded v2 command streams, stepping
+        /// `BARYXWLD` keyframe, replaying any recorded command streams, stepping
         /// deterministically with `fixed_dt`, and verifying both `step_index()` and the 256-bit
         /// `ExactInternal` digest against the recorded frame.
         pub fn restore_frame(
@@ -1985,7 +1983,7 @@ mod d3_rec {
     const CMD3D_VERSION: u8 = 1;
     const MAX_HULL_POINTS: usize = 2048;
 
-    /// Deterministic 3D host mutation command recorded per simulation tick in `BARYXREC` v2.
+    /// Deterministic 3D host mutation command recorded per simulation tick in `BARYXREC` v1.
     #[derive(Clone, Debug)]
     pub enum RecordedCommand3d {
         /// Create a 3D rigid body and attach zero or more shapes in deterministic order.
@@ -3176,7 +3174,7 @@ mod d3_rec {
         }
     }
 
-    /// Records `World3d` ticks into a BLAKE3-authenticated `BARYXREC` v1/v2 stream.
+    /// Records `World3d` ticks into a BLAKE3-authenticated `BARYXREC` v1 stream.
     #[derive(Clone, Debug)]
     pub struct WorldRecorder3d {
         archive: RecordingArchive,
@@ -3208,13 +3206,13 @@ mod d3_rec {
             self
         }
 
-        /// Enables automatic per-frame [`RecordingStepProfile`] capture (`BARYXREC` v2).
+        /// Enables automatic per-frame [`RecordingStepProfile`] capture.
         pub fn with_profile_capture(mut self, enabled: bool) -> Self {
             self.capture_profiles = enabled;
             self
         }
 
-        /// Enables deterministic `BXLZ` compression when encoding (`BARYXREC` v2).
+        /// Enables deterministic `BXLZ` compression when encoding.
         pub fn with_compression(mut self, enabled: bool) -> Self {
             self.compress = enabled;
             self
@@ -3402,7 +3400,6 @@ mod d3_rec {
                 &self.archive,
                 RecordingEncodeOptions {
                     compress: self.compress,
-                    force_v2: false,
                 },
                 out,
             )
@@ -3424,7 +3421,7 @@ mod d3_rec {
             Ok(out)
         }
 
-        /// Encodes the accumulated recording into a `BARYXSTR` v2 streaming chunked byte vector.
+        /// Encodes the accumulated recording into a `BARYXSTR` v1 streaming chunked byte vector.
         pub fn to_chunked_bytes(&self, config: StreamChunkConfig) -> Result<Vec<u8>, PhysicsError> {
             let mut w = ChunkedRecordingWriter::try_new(
                 self.archive.world_kind,
@@ -3454,7 +3451,7 @@ mod d3_rec {
         }
     }
 
-    /// Bounded-RAM `std::io::Write` streaming 3D recorder emitting `BARYXSTR` v2 chunks.
+    /// Bounded-RAM `std::io::Write` streaming 3D recorder emitting `BARYXSTR` v1 chunks.
     #[cfg(feature = "std")]
     pub struct StreamingWorldRecorder3d<W: std::io::Write> {
         writer: StreamingRecordingWriter<W>,
@@ -3467,7 +3464,7 @@ mod d3_rec {
 
     #[cfg(feature = "std")]
     impl<W: std::io::Write> StreamingWorldRecorder3d<W> {
-        /// Opens a streaming 3D recorder writing authenticated `BARYXSTR` v2 chunks to `writer`.
+        /// Opens a streaming 3D recorder writing authenticated `BARYXSTR` v1 chunks to `writer`.
         pub fn try_new(
             writer: W,
             fixed_dt: f32,
@@ -3603,7 +3600,7 @@ mod d3_rec {
         }
     }
 
-    /// `BARYXREC` v1/v2 (including compressed) and `BARYXSTR` v2 replayer for `World3d` streams.
+    /// `BARYXREC` v1 (including compressed) and `BARYXSTR` v1 replayer for `World3d` streams.
     #[derive(Clone, Debug)]
     pub struct WorldReplayer3d<'a> {
         storage: ReplayerStorage<'a>,
@@ -3611,7 +3608,7 @@ mod d3_rec {
     }
 
     impl<'a> WorldReplayer3d<'a> {
-        /// Validates and opens a 3D recording (`BARYXREC` v1/v2 or `BARYXSTR` v2) under default limits.
+        /// Validates and opens a 3D recording (`BARYXREC` v1 or `BARYXSTR` v1) under default limits.
         pub fn from_bytes(bytes: &'a [u8]) -> Result<Self, PhysicsError> {
             Self::from_bytes_with_limits(bytes, RecordingLimits::default())
         }
@@ -3674,7 +3671,7 @@ mod d3_rec {
         }
 
         /// Atomically restores `world` to recorded frame `index`, decoding the nearest preceding
-        /// `BARYXWLD` keyframe, replaying any recorded v2 command streams, stepping
+        /// `BARYXWLD` keyframe, replaying any recorded command streams, stepping
         /// deterministically with `fixed_dt`, and verifying both `step_index()` and the 256-bit
         /// `ExactInternal` digest against the recorded frame.
         pub fn restore_frame(

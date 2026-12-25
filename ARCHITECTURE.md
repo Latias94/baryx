@@ -79,15 +79,15 @@ Auxiliary excluded workspaces live outside the root `Cargo.lock`:
    - `DisjointBodyStates` downgrades `&mut [BodyState]` to `&[UnsafeCell<BodyState>]` before
      spawning workers, validates each color once per step into a `VerifiedBatchView`, performs
      raw-pointer-only gather/scatter, and routes static/kinematic dummy lanes to thread-local scratch.
-5. **CoW Rollback, `BARYXWLD` / `BARYXDLT` / `BARYXREC` v2, Live Inspector & Extensions (`ADR-0008`, `ADR-0012`..`0020`)**:
+5. **CoW Rollback, `BARYXWLD` / `BARYXDLT` / `BARYXREC` v1, Live Inspector & Extensions (`ADR-0008`, `ADR-0012`..`0020`)**:
    - Pre-allocated Tier-1 POD snapshot rings (`RollbackRing` + explicit `recycle_snapshot`, sized
      with `dir_budget(pages)` and `CowPagePool::try_reserve_pages_only`) share O(1) Tier-0
      versioned directory roots, `Arc<StaticChunkBlob>`s, and `Arc<SleepingSetSlab>`s with zero
      steady-state allocations.
    - Canonical `BARYXWLD` v1 persists full 2D/3D (`f32` and `f64`) worlds, extensions, and
      registered `UserConstraint`s; `BARYXDLT` v1 encodes quantized incremental body deltas;
-     `BARYXREC` v2 single archives add command-stream, `StepProfile`, and `BXLZ` compression
-     support while `BARYXSTR` v2 provides bounded-RAM chunked streaming (unified on read by
+     `BARYXREC` v1 single archives support command-stream, `RecordingStepProfile`, and `BXLZ`
+     compression while `BARYXSTR` v1 provides bounded-RAM chunked streaming (unified on read by
      `decode_recording_owned`); and the browser Replayer consumes `LiveInspectorFrame` v1 JSON
      streams over WebSocket alongside offline 1-ULP diffing.
    - `World3d` (`Vec3`) and `World3dF64` (`DVec3`) share one sealed `WorldPos3` core with 100% API

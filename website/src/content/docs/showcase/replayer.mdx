@@ -9,7 +9,7 @@ import Replayer from '../../../components/Replayer.astro';
 
 ## How the 1-ULP Diff Replayer works
 
-1. **Record offline in Rust** with `WorldRecorder2d` or `WorldRecorder3d` (`baryx::recording`), writing a BLAKE3-authenticated `BARYXREC` v1/v2 archive (or `BARYXSTR` v2 chunked stream) containing every tick's 256-bit `ExactInternal` digest alongside embedded `BARYXWLD` keyframes, optional command streams, and optional `RecordingStepProfile` timings.
+1. **Record offline in Rust** with `WorldRecorder2d` or `WorldRecorder3d` (`baryx::recording`), writing a BLAKE3-authenticated `BARYXREC` v1 archive (or `BARYXSTR` v1 chunked stream) containing every tick's 256-bit `ExactInternal` digest alongside embedded `BARYXWLD` keyframes, optional command streams, and optional `RecordingStepProfile` timings.
 2. **Load Peer A & Peer B** via **Load Peer A** / **Load Peer B** (or drag-and-drop two `.baryxrec` files directly onto the viewport), or try the three built-in presets above—you can even click **Save A** / **Save B** to export them locally.
 3. **Jump straight to the root cause**: click **1st Divergence** (`F`) to seek to the exact tick where the 256-bit BLAKE3 digests first split. The 1-ULP inspector reports the exact `BodyId` / `Contact` / `Joint` field, raw hex bits, and ULP distance, while the viewport overlays Peer B's divergent wireframe ghost in coral, displacement arrows in yellow, and highlights the primary diverging body in amber.
 

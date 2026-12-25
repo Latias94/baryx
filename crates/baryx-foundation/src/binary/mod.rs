@@ -24,11 +24,10 @@ pub use recording::{
     ChunkedRecordingDecoder, ChunkedRecordingWriter, DecodedRecording, MAX_RECORDING_DT,
     MIN_RECORDING_DT, RECORDING_FLAG_COMPRESSED, RECORDING_FLAG_HAS_COMMANDS,
     RECORDING_FLAG_HAS_PROFILES, RECORDING_MAGIC, RECORDING_SCHEMA_MAJOR, RECORDING_SCHEMA_MINOR,
-    RECORDING_STEP_PROFILE_BYTES, RECORDING_V2_SCHEMA_MAJOR, RECORDING_V2_SCHEMA_MINOR,
-    RecordingArchive, RecordingArchiveRef, RecordingDivergence, RecordingEncodeOptions,
-    RecordingFrame, RecordingFrameRef, RecordingHeader, RecordingLimits, RecordingStepProfile,
-    STREAM_RECORDING_MAGIC, StreamChunkConfig, decode_recording, decode_recording_owned,
-    encode_recording, encode_recording_with_options, find_first_divergence,
+    RECORDING_STEP_PROFILE_BYTES, RecordingArchive, RecordingArchiveRef, RecordingDivergence,
+    RecordingEncodeOptions, RecordingFrame, RecordingFrameRef, RecordingHeader, RecordingLimits,
+    RecordingStepProfile, STREAM_RECORDING_MAGIC, StreamChunkConfig, decode_recording,
+    decode_recording_owned, encode_recording, encode_recording_with_options, find_first_divergence,
 };
 #[cfg(feature = "std")]
 pub use recording::{StreamingRecordingError, StreamingRecordingReader, StreamingRecordingWriter};

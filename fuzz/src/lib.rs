@@ -204,7 +204,7 @@ pub fn fuzz_gjk_epa_clouds(data: &[u8]) {
     }
 }
 
-/// Fuzz target 6: untrusted `BARYXREC` v1/v2, `BXLZ` compressed blocks, and `BARYXSTR` chunked streams.
+/// Fuzz target 6: untrusted `BARYXREC` v1, `BXLZ` compressed blocks, and `BARYXSTR` v1 chunked streams.
 pub fn fuzz_baryxrec_decode(data: &[u8]) {
     let limits = RecordingLimits {
         max_frames: 4096,
@@ -221,10 +221,7 @@ pub fn fuzz_baryxrec_decode(data: &[u8]) {
         let mut re_comp = Vec::new();
         if encode_recording_with_options(
             &decoded.archive,
-            RecordingEncodeOptions {
-                compress: true,
-                force_v2: true,
-            },
+            RecordingEncodeOptions { compress: true },
             &mut re_comp,
         )
         .is_ok()
@@ -359,7 +356,7 @@ pub fn run_seed_harness_gjk_epa() {
     }
 }
 
-/// Deterministic seed harness for `baryxrec_decode` (v1, v2, compressed, and chunked streaming).
+/// Deterministic seed harness for `baryxrec_decode` (minimal, full-featured, compressed, and chunked streaming v1).
 pub fn run_seed_harness_baryxrec() {
     let profile = RecordingStepProfile {
         broadphase_us: 15,
@@ -375,10 +372,10 @@ pub fn run_seed_harness_baryxrec() {
         max_penetration_m: 0.001,
         max_contact_impulse: 4.5,
     };
-    let v1 = RecordingArchive {
+    let minimal = RecordingArchive {
         world_kind: WorldKind::World3d,
         fixed_dt: 1.0 / 60.0,
-        label: "seed-v1".into(),
+        label: "seed-minimal".into(),
         frames: vec![RecordingFrame {
             tick: 0,
             digest: [0x11; 32],
@@ -388,10 +385,10 @@ pub fn run_seed_harness_baryxrec() {
             profile: None,
         }],
     };
-    let v2 = RecordingArchive {
+    let full = RecordingArchive {
         world_kind: WorldKind::World2d,
         fixed_dt: 1.0 / 60.0,
-        label: "seed-v2".into(),
+        label: "seed-full".into(),
         frames: vec![
             RecordingFrame {
                 tick: 0,
@@ -412,16 +409,13 @@ pub fn run_seed_harness_baryxrec() {
         ],
     };
 
-    let mut seed_v1 = Vec::new();
-    encode_recording(&v1, &mut seed_v1).unwrap();
-    let mut seed_v2_comp = Vec::new();
+    let mut seed_minimal = Vec::new();
+    encode_recording(&minimal, &mut seed_minimal).unwrap();
+    let mut seed_comp = Vec::new();
     encode_recording_with_options(
-        &v2,
-        RecordingEncodeOptions {
-            compress: true,
-            force_v2: true,
-        },
-        &mut seed_v2_comp,
+        &full,
+        RecordingEncodeOptions { compress: true },
+        &mut seed_comp,
     )
     .unwrap();
 
@@ -438,7 +432,7 @@ pub fn run_seed_harness_baryxrec() {
         },
     )
     .unwrap();
-    for frame in v2.frames {
+    for frame in full.frames {
         sw.write_frame(frame).unwrap();
     }
     sw.finish().unwrap();
@@ -453,8 +447,8 @@ pub fn run_seed_harness_baryxrec() {
     compress_block(&bxlz_input, &mut seed_bxlz).unwrap();
 
     let mut rng = SeedRng(0x5EED_0006);
-    mutate_and_fuzz(&seed_v1, &mut rng, fuzz_baryxrec_decode);
-    mutate_and_fuzz(&seed_v2_comp, &mut rng, fuzz_baryxrec_decode);
+    mutate_and_fuzz(&seed_minimal, &mut rng, fuzz_baryxrec_decode);
+    mutate_and_fuzz(&seed_comp, &mut rng, fuzz_baryxrec_decode);
     mutate_and_fuzz(&stream_bytes, &mut rng, fuzz_baryxrec_decode);
     mutate_and_fuzz(&seed_bxlz, &mut rng, fuzz_baryxrec_decode);
 }
