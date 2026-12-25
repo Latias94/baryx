@@ -73,4 +73,71 @@ fn main() -> Result<(), PhysicsError> {
 }
 ```
 
-Enable `f64-world` to use `SoftBodyController3dF64` with double-precision world translations and `read_positions_relative_to(render_origin, &mut out)`. See [softbody_cloth_and_volume.rs](https://github.com/Latias94/baryx/blob/main/examples/softbody_cloth_and_volume.rs) for cloth and tetrahedral volume coupling together.
+Enable `f64-world` to use `SoftBodyController3dF64` with double-precision world translations and `read_positions_relative_to(render_origin, &mut out)`.
+
+## Anime character secondary motion, Cosserat hair, FEM & tearing
+
+`baryx-softbody` includes a complete, rollback-deterministic secondary-motion stack for skirts, capes, ribbons, and stylized hair (try **Anime Skirt & Twin-Tails** live in the [Playground](/baryx/showcase/playground/?scene=anime-cloth)):
+
+| Feature | Key APIs | Purpose |
+| --- | --- | --- |
+| Local-space reference frame | `LocalSpaceConfig3d`, `set_reference_frame`, `on_teleport` | Scales character linear/angular inertia, caps dodge velocity spikes, injects induced headwind, and resets cleanly on teleports |
+| Cosserat rod hair & ribbons | `SoftBodyAsset3d::hair_strands`, `HairStrandDesc3d`, `HairMaterial3d`, `AngleLimit3d`, `HairGridConfig3d`, `RenderStrandBinding3d` | Twist-free Bishop frames with `gravity_preload_factor`, 4-stop bend compliance, cone angle limits, Eulerian clumping grid, and dense render-strand interpolation |
+| Lightweight local proxy colliders | `LocalCollider3d` (`sphere`, `capsule`, `tapered_capsule`, `plane`, `inside_sphere`, `inside_capsule`), `set_local_colliders`, `update_local_collider_pose` | Substep-swept character limb exclusion bypassing world BVH overhead |
+| Anisotropic & multilayer cloth | `SoftBodyAsset3d::cloth_anisotropic`, `VertexWeightMap3d` (`cloth_layer`, `anim_drive_stiffness`/`damping`, `world_transform_influence`), `enable_surface_self_collision` | Independent warp/weft/shear stiffness, AnimDrive + `SkinnedConstraint3d` backstops, and strict inner-to-outer multilayer priority self-collision |
+| Proxy-to-render skinning | `ClothProxySkinning3d::bind`, `evaluate_render_positions` | Zero-allocation barycentric + normal-offset mapping from coarse simulation meshes to high-res artist garments |
+| Spatial wind zones | `WindZone3d::{Directional, Radial, Vortex, Turbulence}`, `set_wind_zones` | Deterministic swirling gusts and turbulence fields |
+| Vertex-split tearing & plasticity | `TearMode::VertexSplit`, `tear_edge`, `tear_in_sphere`, `tear_events`, `PlasticityConfig3d`, `reset_plasticity` | Clean topology splits conserving total mass and permanent plastic crease flow |
+| Neo-Hookean FEM & LOD | `NeoHookeanTet3d`, `SoftBodyAsset3d::neo_hookean_box`, `min_neo_hookean_det_f`, `SoftBodyLod3d`, `set_lod_state` | Stable invertible tetrahedral FEM and smooth simulation-to-animation LOD blending / tick decimation |
+
+```rust
+use baryx::d3::*;
+use baryx::softbody::*;
+
+fn main() -> Result<(), PhysicsError> {
+    let mut world = World3d::new();
+    let mut strand = HairStrandDesc3d::new(
+        vec![Vec3::new(0.0, 1.6, 0.0), Vec3::new(0.0, 1.4, -0.05), Vec3::new(0.0, 1.2, -0.1)],
+        0.015,
+    );
+    strand.material.gravity_preload_factor = 0.7;
+    strand.material.angle_limit = Some(1.1);
+    let hair_asset = SoftBodyAsset3d::hair_strands(&[strand])?;
+
+    let cfg = SoftBodyConfig3d {
+        enable_rigid_coupling: false,
+        local_space: LocalSpaceConfig3d {
+            linear_inertia_scale: 0.35,
+            angular_inertia_scale: 0.35,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut hair = SoftBodyController3d::register(
+        &mut world,
+        1,
+        hair_asset,
+        BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
+        cfg,
+    )?;
+    hair.set_local_colliders(&[LocalCollider3d::tapered_capsule(
+        Vec3::new(0.0, 1.0, 0.0),
+        Vec3::new(0.0, 1.5, 0.0),
+        0.14,
+        0.11,
+    )])?;
+    hair.set_wind_zones(&[WindZone3d::Vortex {
+        center: Vec3::new(0.0, 1.2, 0.0),
+        axis: Vec3::Y,
+        tangential_speed: 4.0,
+        inward_pull: 0.0,
+        radius: 0.8,
+    }])?;
+    hair.set_reference_frame(BodyPose3d::new(Vec3::new(0.1, 0.0, 0.0), Quat::IDENTITY), 1.0 / 60.0)?;
+    hair.step(&mut world, 1.0 / 60.0)?;
+    assert!(hair.particle_positions().iter().all(|p| p.is_finite()));
+    Ok(())
+}
+```
+
+See [softbody_cloth_and_volume.rs](https://github.com/Latias94/baryx/blob/main/examples/softbody_cloth_and_volume.rs) for cloth and tetrahedral volume coupling together.

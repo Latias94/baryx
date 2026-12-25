@@ -80,41 +80,42 @@ Real `World3d` + extension workloads (`cargo run --locked --release --manifest-p
 | `E9` | Offline pure-Rust `baryx-vhacd` (arch/U/chair/torus) | PASS | 2.30 / 69.78 | offline | 100% concavity reduction, ≤ 11 SAT-ready hulls |
 | `E10` | `BARYXWLD` v1 binary save/load (256 bodies + cloth) | PASS | 1.60 / 2.19 | load/save | **228.3 MiB/s** encode, **199.7 MiB/s** decode, `0` diff & `0` replay mismatches |
 
+**v0.4 extension suite expansion (`E11–E15` & `V1`)**: Baryx v0.4 extends the stability-gated harness with `E11–E15` (anime local-space multilayer cloth + Cosserat twin-tails, 2D `WheelJoint2d` car over `Chain2d` hills + `explode`, 3D `PathConstraint3d` + `explode` + dynamic terrain refit, CoACD-style `DecomposeMode::MeshCut` + `BARYXVHC` binary cache, and Featherstone RNEA/IK + dual-space ragdoll control) plus `V1` (`verim` cross-ISA parity & microbenchmark gate).
+
 ## Verim math (`verim-bench`)
 
-Median **ns per item** in batch mode (16,384 items/batch, idle-CPU x86-64 AVX2 release capture, `Scalar4 == Sse2 == Avx2 == Neon` `parity: true`). Because `verim` spans linear algebra, wide-SIMD transcendentals, and network quantization, each category is compared only against libraries that provide that capability.
+Median **ns per item** in batch mode (16,384 items/batch, idle-CPU Windows x64 Intel i7-11700 AVX2 release capture after Tier A + Tier B optimizations, `Scalar4 == Sse2 == Avx2 == Neon` `parity: true`). Because `verim` spans linear algebra, wide-SIMD transcendentals, and network quantization, each category is compared only against libraries that provide that capability.
 
-### Linear algebra (`f32`, scalar batch vs `glam` and `nalgebra`)
+### Linear algebra (`f32`, Tier A + Tier B scalar batch)
 
-`verim` guarantees cross-ISA bit-exactness (zero FMA, zero platform `libm`), uses 4-byte-aligned `#[repr(C)]` types, rescales overflow/subnormal vectors in `normalize_or_zero`, and falls back to `f64` on ill-conditioned `Mat4::inverse_or_zero`. `glam 0.34.4` uses 16-byte-aligned SSE and host `libm::acos` in `slerp`; `nalgebra 0.35.0` uses unchecked `normalize()`.
+`verim` guarantees cross-ISA bit-exactness (zero FMA, zero platform `libm`), uses 4-byte-aligned `#[repr(C)]` types, rescales overflow/subnormal vectors in `normalize_or_zero`, and falls back to `f64` on ill-conditioned `Mat4::inverse_or_zero`.
 
-| Kernel (`f32`) | verim (deterministic) | glam 0.34.4 | nalgebra 0.35.0 | Notes |
+| Kernel (`f32`) | Before → After (`verim`) | Highlights vs `glam` / `nalgebra` |
+| --- | ---: | --- |
+| `Vec3::normalize_or_zero` | `1.904 → 1.580` | Overflow & subnormal safe |
+| `Quat` multiply + rotate `Vec3` | `4.042 → 2.627` | **1.59× faster than `glam`** |
+| `Quat::slerp` | `32.175 → 20.919` | Single `sin_cos`, zero `libm` |
+| `Mat4` multiply | `8.060 → 4.275` | **1.89× speedup** |
+| `Mat4` inverse (`inverse_or_zero`) | `16.275 → 10.773` | Within 2.7% of `glam`, **3.04× faster than `nalgebra`** |
+
+### Deterministic transcendentals (`f32`, 1× scalar / 4× SSE2 / 8× AVX2)
+
+Every backend yields bit-identical lanes (`Scalar4 == Sse2 == Avx2 == Neon == Wasm128`); exhaustive `f32` sweeps verify 0-bit cross-ISA parity and tight ULP bounds (`atan2` max **2 ULP** over 4.26B inputs).
+
+| Kernel (`f32`) | verim scalar (1×) | verim SSE2 (4×) | verim AVX2 (8×) | Notes |
 | --- | ---: | ---: | ---: | --- |
-| `Vec3::normalize_or_zero` | 1.693 | **1.294** | — (`1.308` glam `normalize`) | Overflow & subnormal safe |
-| `Vec3` dot + cross + normalize | 2.936 | 2.123 (`normalize_or_zero`) | **1.784** (`normalize`) | `nalgebra` omits zero guard |
-| `Quat` multiply + rotate `Vec3` | 3.862 | 4.375 | **2.456** | Faster than `glam` |
-| `Quat::slerp` | 27.523 | **19.143** | 27.022 | Matches `nalgebra`; zero `libm` |
-| `Mat4` multiply | 4.731 | **4.291** | 6.881 | 1.45× faster than `nalgebra` |
-| `Mat4` inverse (`inverse_or_zero`) | 9.710 | **7.548** | 33.815 | 3.48× faster than `nalgebra`; auto `f64` fallback |
-
-### Deterministic transcendentals (`f32`, 1× scalar / 4× SSE2 / 8× AVX2 vs `std` libm)
-
-Comparing both **1× scalar** (apples-to-apples) and **4× / 8× wide SIMD** against scalar `std` (`libm`). Every backend yields bit-identical lanes; an exhaustive 2³² `f32` sweep verified 0-bit parity across `Scalar4`, `Sse2`, and `Avx2` on all 11 unary SIMD kernels (`sqrt_f32 = 0 ULP`, `acos`/`exp`/`exp2`/`ln` ≤ 1 ULP, `sin`/`cos`/`asin`/`log2` ≤ 2 ULP, `atan` ≤ 3 ULP).
-
-| Kernel (`f32`) | verim scalar (1×) | verim SSE2 (4×) | verim AVX2 (8×) | `std` f32 (`libm`, 1×) | AVX2 vs `std` | Max ULP |
-| --- | ---: | ---: | ---: | ---: | ---: | --- |
-| `sin_cos` | 8.026 | 1.744 | **0.921** | 11.990 | **13.0×** | ≤ 2 (1 on bench set) |
-| `atan2` | 2.256 | 2.384 | **1.150** | 16.090 | **14.0×** | ≤ 3 |
-| `exp` | 1.759 | 1.442 | **0.844** | 2.467 | **2.9×** | ≤ 1 |
-| `ln` | 1.640 | 2.078 | 2.273 | 2.924 | **1.8×** (1× scalar) | ≤ 1 |
-| `powf` | 18.940 | 5.067 | **2.956** | 6.602 | **2.2×** | 1 on bench set |
+| `sin_cos` | `11.119 → 6.075` | `1.744` | **`0.896`** | **2.09× faster than `libm`** (scalar) |
+| `atan2` | **`1.671`** | `1.605` | **`0.863`** | **16.9× faster than `libm`**, max 2 ULP over 4.26B inputs |
+| `exp` | `1.759` | `1.442` | **`0.844`** | ≤ 1 ULP |
+| `ln` | **`1.640`** | `2.078` | `2.273` | ≤ 1 ULP |
+| `powf` | `25.572 → 11.137` | `4.372` | **`2.757`** | Bit-exact across all SIMD widths |
 
 ### Quaternion wire quantization (`verim::quant`, smallest-three)
 
-| Format | Wire size | Pack (ns/op) | Unpack (ns/op) |
+| Format | Wire size | Pack before → after (ns/op) | Unpack (ns/op) |
 | --- | --- | ---: | ---: |
-| `pack/unpack_quat_smallest_three_u32` | 4 bytes | **12.886** | **6.637** |
-| `pack/unpack_quat_smallest_three_u64` | 8 bytes | **12.103** | **6.156** |
+| `pack/unpack_quat_smallest_three_u32` | 4 bytes | `16.05 →` **`10.17`** | **`6.64`** |
+| `pack/unpack_quat_smallest_three_u64` | 8 bytes | `14.64 →` **`9.95`** | **`6.16`** |
 
 ### `v0.3.0` GitHub Actions CI verification (`ubuntu-latest`, 4 vCPU)
 

@@ -1,9 +1,15 @@
 import { effectiveCameraDistance, hex, paintDebugBuffers, renderLegend } from './canvas-renderer.js';
 
 // Camera targets are the centers of the initial stacks, in metres.
-const heights = [4, 10, 0, 1.5, 1, 2.3, 1.0, 2.2, 2.4, 0, 2.2, 1];
-const distances = [15, 30, 15, 15, 5.2, 9, 15, 14, 9, 14, 12, 20];
+const heights = [4, 10, 0, 1.5, 1, 2.3, 1.0, 2.2, 2.4, 0, 2.2, 1, 1.05, 1.1];
+const distances = [15, 30, 15, 15, 5.2, 9, 15, 14, 9, 14, 12, 20, 4.3, 15.5];
 const views = {
+  4: {
+    poseOn: 'Enable motors',
+    poseOff: 'Disable motors',
+    poseOnZh: '开启电机',
+    poseOffZh: '关闭电机',
+  },
   8: {
     yaw: 0.53,
     pitch: 0.56,
@@ -36,6 +42,30 @@ const views = {
     hint: 'Click to fire · Shift-click a terrace to dig',
     hintZh: '点击发射 · Shift+点击台地挖掘',
   },
+  12: {
+    yaw: 0.42,
+    pitch: 0.22,
+    action: 'Wind Gust',
+    actionZh: '阵风脉冲',
+    poseOn: 'Spin Gust',
+    poseOff: 'Stop Gust',
+    poseOnZh: '旋转阵风',
+    poseOffZh: '停止阵风',
+    hint: 'Drag to orbit · Scroll to zoom · Click for a wind gust',
+    hintZh: '拖动旋转 · 滚轮缩放 · 点击触发阵风脉冲',
+  },
+  13: {
+    yaw: 0,
+    pitch: 0,
+    action: 'Blast',
+    actionZh: '爆炸冲击',
+    poseOn: 'Boost',
+    poseOff: 'Cruise',
+    poseOnZh: '加速推进',
+    poseOffZh: '常规驱动',
+    hint: 'Click anywhere to trigger a 2D blast · Scroll to zoom',
+    hintZh: '点击任意位置触发 2D 爆炸冲击 · 滚轮缩放',
+  },
 };
 
 const PRESETS = {
@@ -62,10 +92,11 @@ function paint(canvas, api, id, yaw, pitch, distance, flags) {
     },
     { yaw, pitch, distance: effDistance, targetY: heights[id] },
     {
-      is2d: id === 2,
+      is2d: id === 2 || id === 13,
       flags,
       showGrid: id !== 9 && id !== 11,
       floorY: id === 9 ? -2.99 : 0.005,
+      sceneId: id,
     },
   );
 }
@@ -171,7 +202,7 @@ class PhysicsLab extends HTMLElement {
       yaw = targetYaw = view?.yaw ?? (id === 3 ? -0.28 : id === 6 ? 1.15 : id === 7 ? 0.16 : 0.48);
       pitch = targetPitch = view?.pitch ?? (id === 1 ? 0.14 : id === 6 ? 0.34 : 0.29);
       distance = targetDistance = distances[id];
-      button('pose').hidden = id !== 4;
+      button('pose').hidden = !(id === 4 || id === 12 || id === 13);
       button('restore').disabled = true;
       button('spawn').textContent = zh
         ? (view?.actionZh ?? (id === 5 ? '施加扰动' : '发射'))
@@ -266,7 +297,7 @@ class PhysicsLab extends HTMLElement {
       if (!e.isPrimary || !drag) return;
       const x = e.clientX - drag.x, y = e.clientY - drag.y;
       drag.moved ||= Math.hypot(x, y) > 4;
-      if (drag.moved && id !== 2) {
+      if (drag.moved && id !== 2 && id !== 13) {
         targetYaw = drag.yaw - x * 0.009;
         targetPitch = Math.max(-0.2, Math.min(1.35, drag.pitch + y * 0.008));
       }
@@ -326,9 +357,10 @@ class PhysicsLab extends HTMLElement {
           if (contacts) contacts.textContent = api.get_contact_count();
           button('digest').textContent = digest();
           const activePose = api.pose_active();
+          const v = views[id];
           button('pose').textContent = zh
-            ? (activePose ? '关闭电机' : '开启电机')
-            : (activePose ? 'Disable motors' : 'Enable motors');
+            ? (activePose ? (v?.poseOffZh ?? '关闭电机') : (v?.poseOnZh ?? '开启电机'))
+            : (activePose ? (v?.poseOff ?? 'Disable motors') : (v?.poseOn ?? 'Enable motors'));
           dirty = false;
         }
       }

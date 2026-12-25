@@ -15,12 +15,16 @@ A joint relates two local frames. Limits bound a coordinate while a drive target
 | Hinge / slide | Revolute, Prismatic | Revolute, Prismatic |
 | Separation | Distance | Distance |
 | Rigid attachment | Weld | Fixed |
-| Powered motion | Motor | Motor |
-| Free rotation at a point | Revolute | Spherical |
+| Powered motion | `Motor`, `Mover` (per-axis force-capped velocity drive) | `Motor` |
+| Suspension & hover | `Wheel` (`JointDesc2d::wheel`), `Pogo` (`JointDesc2d::pogo`) | Vehicle extension (`VehicleController3d`) |
+| Collision filter | `Filter` (`JointDesc2d::filter`, 0 solver rows) | `ignore_body_pair` / `collide_connected` |
+| Unified spring drive | `JointSpring2d` (`set_joint_spring` on `Revolute` / `Prismatic` / `Distance`) | `JointDrive3d` / `AngularMotorSpring3d` |
+| Spline / track motion | `CustomConstraint2d` (`register_custom_constraint`) | `JointKind3d::Path` (`PathConstraintPathHermite3d` + `register_path`) |
+| Free rotation at a point | `Revolute` | `Spherical` |
 | Elliptical cone + twist limits | — | `SwingTwist` (`SwingTwistJoint3d` with optional `AngularMotor3d`) |
-| Mechanical couplings | — (use custom host logic) | Built-in `Gear`, `RackAndPinion`, `Pulley` |
+| Mechanical couplings | `CustomConstraint2d` | Built-in `Gear`, `RackAndPinion`, `Pulley` |
 | Per-axis rules | Combine constraints carefully | `Generic6Dof`, linear XYZ then angular XYZ |
-| Breakable thresholds | — | `with_break_force`, `with_break_torque`, `world.broken_joints()` (`JointBrokenEvent`) |
+| Breakable thresholds | `BreakableJointDesc2d` (`with_break_force` / `with_break_torque`) | `with_break_force`, `with_break_torque`, `world.broken_joints()` (`JointBrokenEvent`) |
 
 | `JointDesc3d` setting | Default | Unit |
 | --- | --- | --- |
@@ -53,6 +57,8 @@ fn hinge(w: &mut World3d, a: BodyId, b: BodyId) -> Result<JointId, PhysicsError>
 
 A high frequency cannot compensate for poor anchor placement. The soft solve caps frequency at one eighth of the substep rate, or 30 Hz at 60 ticks with four substeps. Increase substeps and measure anchor error before stiffening a heavy chain. A drive pushing into a stop wastes its effort budget.
 
-## Mechanical couplings, `SwingTwist`, and breakable joints (3D)
+## Mechanical couplings, `PathConstraint3d`, `SwingTwist`, and 2D parity
 
-`baryx-3d` includes built-in mechanical couplings (`JointDesc3d::gear`, `JointDesc3d::rack_and_pinion`, `JointDesc3d::pulley`), native elliptical cone-and-twist joints (`JointDesc3d::swing_twist` / `swing_twist_from_axes` with `SwingTwistJoint3d`), and fracture thresholds via `.with_break_force(newtons)` and `.with_break_torque(newton_meters)`. Inspect snapped joints after `world.step(dt)` via `world.broken_joints()` (`JointBrokenEvent`). See [breakable_and_mechanical_joints.rs](https://github.com/Latias94/baryx/blob/main/examples/breakable_and_mechanical_joints.rs) for a complete runnable scene.
+- **3D mechanical & spline constraints**: `baryx-3d` includes built-in mechanical couplings (`JointDesc3d::gear`, `JointDesc3d::rack_and_pinion`, `JointDesc3d::pulley`), native elliptical cone-and-twist joints (`JointDesc3d::swing_twist` / `swing_twist_from_axes` with `SwingTwistJoint3d`), and closed or open Hermite rail constraints via `PathConstraintPathHermite3d`, `world.register_path(path)`, and `JointKind3d::Path` (`PathConstraint3d`, `PathRotationMode3d`, `PathMotor3d`).
+- **2D suspension, springs & custom constraints**: `baryx-2d` provides `JointKind2d::Wheel` (sprung suspension + motor drive; try **2D Suspension Car** in the [Playground](/baryx/showcase/playground/?scene=wheel-car-2d)), `Filter`, `Mover`, and `Pogo` joints, unified `JointSpring2d` (`set_joint_spring`), `BreakableJointDesc2d`, and custom solver rows via `CustomConstraint2d` (`world.register_custom_constraint` + `CustomConstraintRegistry2d`).
+- **Breakable joints**: Attach fracture thresholds in 2D or 3D via `.with_break_force(newtons)` and `.with_break_torque(newton_meters)` and inspect snapped joints after stepping via `world.broken_joints()` (`JointBrokenEvent`). See [breakable_and_mechanical_joints.rs](https://github.com/Latias94/baryx/blob/main/examples/breakable_and_mechanical_joints.rs) for a complete runnable scene.

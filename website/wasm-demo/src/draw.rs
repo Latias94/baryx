@@ -1,8 +1,13 @@
-use crate::{Res, scenes::BASIN_ORIGIN};
+use crate::{
+    Res,
+    car2d::Car2d,
+    scenes::{Anime, BASIN_ORIGIN, SKIRT_COLS, SKIRT_LAYER_VERTS},
+};
 use baryx_2d::{DebugDraw2d, Vec2};
-use baryx_3d::{DebugDraw3d, PhysicsError, Shape3d, ShapeId, Vec3, VoxelGrid3d, World3d};
+use baryx_3d::{DebugDraw3d, PhysicsError, Quat, Shape3d, ShapeId, Vec3, VoxelGrid3d, World3d};
+use baryx_softbody::LocalColliderShape3d;
 use baryx_vehicle::VehicleController3d;
-use verim::math::{max_f32, sin_cos};
+use verim::math::{abs_f32, max_f32, sin_cos};
 
 const TRI_EDGE_AUTO: u32 = u32::MAX;
 const TRI_EDGE_DOUBLE_SIDED: u32 = 8;
@@ -368,6 +373,9 @@ impl Geometry {
                 }
             }
         }
+        if let Some(anime) = &mut space.anime {
+            self.anime(anime, tick, flags);
+        }
         if let Some(water) = &space.water {
             if flags.bodies && flags.shape_mode.draws_solid() {
                 let cols = 6usize;
@@ -570,6 +578,358 @@ impl Geometry {
             {
                 DebugDraw3d::point(self, state.contact_point, 4., coral);
             }
+        }
+    }
+
+    pub fn car2d(&mut self, car: &Car2d, tick: u32, flags: baryx_2d::DebugDrawFlags) {
+        car.world.debug_draw(flags, self);
+
+        if flags.bodies {
+            // Highlight smooth rolling Chain2d terrain ridge + subtle ground ribs.
+            let ridge = 0x42cf_baff;
+            let rib = 0x265b_7288;
+            for seg in car.terrain_pts.windows(2) {
+                DebugDraw2d::line(self, seg[0], seg[1], ridge);
+                if flags.shape_mode.draws_solid() {
+                    let mid = (seg[0] + seg[1]) * 0.5;
+                    DebugDraw2d::line(self, mid, mid - Vec2::Y * 0.45, rib);
+                }
+            }
+
+            // Suspension zig-zag coil springs & spinning wheel spokes.
+            let spring_color = 0xffb0_40ff;
+            let spoke_color = 0x45ef_b5ff;
+            if let Some(tf_c) = car.world.body_transform(car.chassis) {
+                for i in 0..2 {
+                    let mount = tf_c.transform_point(car.wheel_mounts[i]);
+                    let Some(tf_w) = car.world.body_transform(car.wheels[i]) else {
+                        continue;
+                    };
+                    let axis = tf_w.p - mount;
+                    let len = axis.length();
+                    if len > 1e-3 {
+                        let dir = axis * (1.0 / len);
+                        let perp = Vec2::new(-dir.y, dir.x);
+                        let mut prev = mount;
+                        let coils = 6usize;
+                        for k in 1..coils {
+                            let frac = k as f32 / coils as f32;
+                            let sign = if k % 2 == 0 { 1.0 } else { -1.0 };
+                            let next = mount + axis * frac + perp * (0.09 * sign);
+                            DebugDraw2d::line(self, prev, next, spring_color);
+                            prev = next;
+                        }
+                        DebugDraw2d::line(self, prev, tf_w.p, spring_color);
+                    }
+                    // Cross spokes show wheel spin clearly.
+                    let rx = tf_w.q.rotate(Vec2::X * 0.36);
+                    let ry = tf_w.q.rotate(Vec2::Y * 0.36);
+                    DebugDraw2d::line(self, tf_w.p - rx, tf_w.p + rx, spoke_color);
+                    DebugDraw2d::line(self, tf_w.p - ry, tf_w.p + ry, spoke_color);
+                    DebugDraw2d::point(self, tf_w.p, 4.5, spring_color);
+                }
+            }
+        }
+
+        // Expanding radial shockwave rings on explode_2d blasts.
+        for blast in &car.blasts {
+            let age = tick.wrapping_sub(blast.tick);
+            if age <= 28 {
+                let frac = age as f32 / 28.0;
+                let r = 0.25 + frac * 2.6;
+                let color = if age < 10 { 0xffd1_66ff } else { 0xff6b_4acc };
+                let segs = 20usize;
+                let mut prev = blast.pos + Vec2::new(r, 0.0);
+                for k in 1..=segs {
+                    let (s, c) = sin_cos(k as f32 * core::f32::consts::TAU / segs as f32);
+                    let cur = blast.pos + Vec2::new(c * r, s * r);
+                    DebugDraw2d::line(self, prev, cur, color);
+                    prev = cur;
+                }
+                DebugDraw2d::point(self, blast.pos, 6.0 * (1.0 - frac * 0.6), 0xff46_60ff);
+            }
+        }
+    }
+
+    fn ortho_pair(axis: Vec3) -> (Vec3, Vec3) {
+        let n = axis.normalize_or_zero();
+        let up = if abs_f32(n.y) < 0.9 { Vec3::Y } else { Vec3::X };
+        let u = n.cross(up).normalize_or_zero();
+        let v = n.cross(u);
+        (u, v)
+    }
+
+    fn tapered_capsule_solid(&mut self, a: Vec3, b: Vec3, ra: f32, rb: f32, color: u32) {
+        let axis = b - a;
+        let (u, v, n) = if axis.length_squared() > 1e-8 {
+            let n = axis.normalize_or_zero();
+            let (u, v) = Self::ortho_pair(n);
+            (u, v, n)
+        } else {
+            (Vec3::X, Vec3::Z, Vec3::Y)
+        };
+        let sectors = 10usize;
+        let ring = |c: Vec3, r: f32, sec: usize| -> Vec3 {
+            let (s, cs) =
+                sin_cos((sec % sectors) as f32 * (core::f32::consts::TAU / sectors as f32));
+            c + (u * cs + v * s) * r
+        };
+        let pole_a = a - n * ra;
+        let pole_b = b + n * rb;
+        for sec in 0..sectors {
+            let next = (sec + 1) % sectors;
+            let a0 = ring(a, ra, sec);
+            let a1 = ring(a, ra, next);
+            let b0 = ring(b, rb, sec);
+            let b1 = ring(b, rb, next);
+            DebugDraw3d::triangle(self, a0, b1, a1, color);
+            DebugDraw3d::triangle(self, a0, b0, b1, color);
+            DebugDraw3d::triangle(self, pole_b, b1, b0, color);
+            DebugDraw3d::triangle(self, pole_a, a0, a1, color);
+        }
+    }
+
+    fn tapered_capsule_wire(&mut self, a: Vec3, b: Vec3, ra: f32, rb: f32, color: u32) {
+        let axis = b - a;
+        let (u, v) = if axis.length_squared() > 1e-8 {
+            Self::ortho_pair(axis)
+        } else {
+            (Vec3::X, Vec3::Z)
+        };
+        let segs = 12usize;
+        let mut draw_ring = |c: Vec3, r: f32| {
+            let mut prev = c + u * r;
+            for k in 1..=segs {
+                let (s, cs) = sin_cos(k as f32 * core::f32::consts::TAU / segs as f32);
+                let cur = c + (u * cs + v * s) * r;
+                DebugDraw3d::line(self, prev, cur, color);
+                prev = cur;
+            }
+        };
+        draw_ring(a, ra);
+        draw_ring(b, rb);
+        for d in [u, -u, v, -v] {
+            DebugDraw3d::line(self, a + d * ra, b + d * rb, color);
+        }
+    }
+
+    fn sphere_solid(&mut self, center: Vec3, r: f32, color: u32) {
+        let sectors = 12usize;
+        let bands = 6usize;
+        let pt = |band: usize, sec: usize| -> Vec3 {
+            let lat = -core::f32::consts::FRAC_PI_2
+                + (band as f32 / bands as f32) * core::f32::consts::PI;
+            let lon = (sec % sectors) as f32 * (core::f32::consts::TAU / sectors as f32);
+            let (sl, cl) = sin_cos(lat);
+            let (so, co) = sin_cos(lon);
+            center + Vec3::new(cl * co, sl, cl * so) * r
+        };
+        for band in 0..bands {
+            for sec in 0..sectors {
+                let next = (sec + 1) % sectors;
+                let p00 = pt(band, sec);
+                let p01 = pt(band, next);
+                let p10 = pt(band + 1, sec);
+                let p11 = pt(band + 1, next);
+                if band > 0 {
+                    DebugDraw3d::triangle(self, p00, p11, p01, color);
+                }
+                if band + 1 < bands {
+                    DebugDraw3d::triangle(self, p00, p10, p11, color);
+                }
+            }
+        }
+    }
+
+    fn anime(&mut self, anime: &mut Anime, tick: u32, flags: baryx_3d::DebugDrawFlags) {
+        let tf = anime.frame;
+        let world_pt = |p: Vec3| tf.p + tf.q.rotate(p);
+
+        if flags.bodies {
+            let draw_solid = flags.shape_mode.draws_solid();
+            let draw_wire = flags.shape_mode.draws_wireframe();
+
+            // 1. Mannequin proxy limbs (head, torso, thighs, shins, arms).
+            let body_col = 0xc5d8_e6ff;
+            let limb_col = 0x8fa8_bcff;
+            for (idx, col) in anime.proxies[..4].iter().enumerate() {
+                let c = if idx < 2 { body_col } else { limb_col };
+                match col.shape {
+                    LocalColliderShape3d::TaperedCapsule {
+                        a,
+                        b,
+                        radius_a,
+                        radius_b,
+                    } => {
+                        let (wa, wb) = (world_pt(a), world_pt(b));
+                        if draw_solid {
+                            self.tapered_capsule_solid(wa, wb, radius_a, radius_b, c);
+                        }
+                        if draw_wire {
+                            self.tapered_capsule_wire(wa, wb, radius_a, radius_b, c);
+                        }
+                    }
+                    LocalColliderShape3d::Sphere { center, radius } => {
+                        let wc = world_pt(center);
+                        if draw_solid {
+                            self.sphere_solid(wc, radius, 0xf2df_d7ff);
+                        }
+                        if draw_wire {
+                            self.tapered_capsule_wire(wc, wc, radius, radius, 0xf2df_d7ff);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            // Visual lower legs (shins) and swinging arms for clear rhythmic silhouette.
+            for (side, pitch) in [
+                (-1.0_f32, anime.left_leg_pitch),
+                (1.0_f32, anime.right_leg_pitch),
+            ] {
+                let hip = Vec3::new(0.08 * side, -0.02, 0.0);
+                let (sp, cp) = sin_cos(pitch);
+                let knee = hip + Vec3::new(0.0, -cp, sp) * 0.40;
+                let shin_bend = max_f32(0.0, pitch) * 0.85;
+                let (ss, cs) = sin_cos(pitch - shin_bend);
+                let ankle = knee + Vec3::new(0.0, -cs, ss) * 0.42;
+                let (wk, wa) = (world_pt(knee), world_pt(ankle));
+                if draw_solid {
+                    self.tapered_capsule_solid(wk, wa, 0.050, 0.038, 0x455a_6eff);
+                }
+                if draw_wire {
+                    self.tapered_capsule_wire(wk, wa, 0.050, 0.038, 0x627c_94ff);
+                }
+
+                // Swinging arms counter-phase to legs.
+                let shoulder = Vec3::new(0.16 * side, 0.41, 0.0);
+                let (sa, ca) = sin_cos(-side * anime.arm_swing);
+                let hand = shoulder + Vec3::new(0.05 * side, -ca * 0.46, sa * 0.46);
+                let (ws, wh) = (world_pt(shoulder), world_pt(hand));
+                if draw_solid {
+                    self.tapered_capsule_solid(ws, wh, 0.042, 0.032, 0xb7cc_dcff);
+                }
+                if draw_wire {
+                    self.tapered_capsule_wire(ws, wh, 0.042, 0.032, 0xb7cc_dcff);
+                }
+            }
+
+            // 2. 2-layer pleated skirt (inner pearl lining + outer sakura pleated skirt).
+            let skirt_faces = anime.skirt.asset().faces().to_vec();
+            let skirt_pos = anime.skirt.particle_positions().to_vec();
+            if draw_solid {
+                for (fi, &[a, b, c]) in skirt_faces.iter().enumerate() {
+                    let is_outer = a >= SKIRT_LAYER_VERTS;
+                    let col = if !is_outer {
+                        0xdad4_ffff
+                    } else if ((a - SKIRT_LAYER_VERTS) % SKIRT_COLS + (fi & 1)) % 2 == 0 {
+                        0xff6f_9eff
+                    } else {
+                        0xff96_b9ff
+                    };
+                    self.push_tri(
+                        skirt_pos[a],
+                        skirt_pos[b],
+                        skirt_pos[c],
+                        col,
+                        TRI_EDGE_DOUBLE_SIDED | 1 | 2,
+                    );
+                }
+            }
+            if draw_wire {
+                for e in anime.skirt.asset().distance_constraints() {
+                    let [a, b] = e.vertices;
+                    let col = if a >= SKIRT_LAYER_VERTS {
+                        0xff7a_a8ff
+                    } else {
+                        0xc4bc_ffff
+                    };
+                    DebugDraw3d::line(self, skirt_pos[a], skirt_pos[b], col);
+                }
+            }
+
+            // 3. Anisotropic flowing back waist ribbon (`cloth_anisotropic`).
+            let ribbon_faces = anime.ribbon.asset().faces().to_vec();
+            let ribbon_pos = anime.ribbon.particle_positions().to_vec();
+            if draw_solid {
+                for &[a, b, c] in &ribbon_faces {
+                    self.push_tri(
+                        ribbon_pos[a],
+                        ribbon_pos[b],
+                        ribbon_pos[c],
+                        0xffc4_5eff,
+                        TRI_EDGE_DOUBLE_SIDED | 1 | 2,
+                    );
+                }
+            }
+            if draw_wire {
+                for e in anime.ribbon.asset().distance_constraints() {
+                    let [a, b] = e.vertices;
+                    DebugDraw3d::line(self, ribbon_pos[a], ribbon_pos[b], 0xffc4_5eff);
+                }
+            }
+
+            // 4. Cosserat rod twin-tails & side-locks rendered as tapered 3D ribbons using Bishop frames.
+            let rods = anime.hair.asset().rod_stretch_shear_constraints().to_vec();
+            let hair_pos = anime.hair.particle_positions().to_vec();
+            let mut rod_rots = vec![Quat::IDENTITY; rods.len()];
+            let _ = anime.hair.read_rod_rotations(&mut rod_rots);
+
+            for (ri, rod) in rods.iter().enumerate() {
+                let [v0, v1] = rod.vertices;
+                let p0 = hair_pos[v0];
+                let p1 = hair_pos[v1];
+                let is_twintail = ri < 18;
+                let col = if is_twintail {
+                    0x45ef_f5ff
+                } else {
+                    0x72d8_ffff
+                };
+                if draw_solid {
+                    let side = rod_rots[ri].rotate(Vec3::X);
+                    let w0 = if is_twintail { 0.036 } else { 0.022 };
+                    let w1 = if is_twintail { 0.028 } else { 0.016 };
+                    let l0 = p0 - side * w0;
+                    let r0 = p0 + side * w0;
+                    let l1 = p1 - side * w1;
+                    let r1 = p1 + side * w1;
+                    self.push_tri(l0, r0, r1, col, TRI_EDGE_DOUBLE_SIDED | 1 | 2);
+                    self.push_tri(l0, r1, l1, col, TRI_EDGE_DOUBLE_SIDED | 2 | 4);
+                }
+                if draw_wire {
+                    DebugDraw3d::line(self, p0, p1, col);
+                }
+            }
+            // Golden hair-tie markers at the twin-tail roots.
+            for &root_idx in &[0usize, 10usize] {
+                if let Some(&p) = hair_pos.get(root_idx) {
+                    DebugDraw3d::point(self, p, 5.5, 0xffcf_5cff);
+                }
+            }
+        }
+
+        // Swirling wind streamlines when Spin Gust or a wind pulse is active.
+        if anime.spin_gust || anime.gust_ticks > 0 {
+            let phase = (tick as f32) * 0.14;
+            for ring_i in 0..3usize {
+                let y = 0.45 + ring_i as f32 * 0.42;
+                let r = 0.72 + ring_i as f32 * 0.14;
+                let base_ang = phase + ring_i as f32 * 2.1;
+                for seg in 0..6 {
+                    let a0 = base_ang + seg as f32 * 0.24;
+                    let a1 = a0 + 0.22;
+                    let (s0, c0) = sin_cos(a0);
+                    let (s1, c1) = sin_cos(a1);
+                    let p0 = Vec3::new(tf.p.x + c0 * r, y, tf.p.z + s0 * r);
+                    let p1 = Vec3::new(tf.p.x + c1 * r, y + 0.03, tf.p.z + s1 * r);
+                    DebugDraw3d::line(self, p0, p1, 0x72ea_f4bb);
+                }
+            }
+        }
+
+        if flags.center_of_mass || flags.joint_limits {
+            anime.skirt.debug_draw(self);
+            anime.hair.debug_draw(self);
         }
     }
 }

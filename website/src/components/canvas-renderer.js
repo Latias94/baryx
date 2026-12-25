@@ -147,6 +147,7 @@ export function paintDebugBuffers(canvas, memory, buffers, camera, opts) {
     showGrid = true,
     floorY = 0.005,
     forceOverlayDim = false,
+    sceneId = -1,
   } = opts;
 
   if (width !== canvas.width || height !== canvas.height) {

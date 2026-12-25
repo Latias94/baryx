@@ -71,4 +71,11 @@ fn main() -> Result<(), PhysicsError> {
 }
 ```
 
-对于双精度开放大世界（`f64-world`），可将 `BuoyancySurface3dF64` 与 `World3dF64` 配套使用。参见 [buoyancy_and_destruction.rs](https://github.com/Latias94/baryx/blob/main/examples/buoyancy_and_destruction.rs)，了解将剥离后的浮筒生成为独立漂浮碎片的完整场景。
+对于双精度开放大世界（`f64-world`），可将 `BuoyancySurface3dF64` 与 `World3dF64` 配套使用。在 2D 中，`baryx-2d` 同步提供对等的 `BuoyancySurface2d` / `BuoyancySurface2dF64` 与 `MutableCompoundShape2d`。
+
+## 径向爆炸冲击与 2D 气动风场
+
+- **径向爆炸（`explode`）**：`World2d::explode(ExplosionDesc2d)` 与 `World3d::explode(ExplosionDesc3d)` 可按内圈满额半径 `radius` 与外圈线性衰减 `falloff` 施加确定性径向冲量，并支持开启 `occlusion: true` 由静态遮挡物阻断冲击波。可在[在线演练场](/baryx/zh-cn/showcase/playground/?scene=wheel-car-2d)的 **2D 悬挂赛车** 中点击画布实时体验 2D 爆炸冲击。
+- **2D 气动阻力与升力（`apply_wind`）**：在 `World2d` / `World2dF64` 中调用 `world.apply_wind(shape_id, WindDesc2d::new(velocity, drag, lift))` 或 `world.apply_wind_to_body(body_id, desc)`，按形状投影宽度施加气动阻力与升力并控制唤醒策略。
+
+参见 [buoyancy_and_destruction.rs](https://github.com/Latias94/baryx/blob/main/examples/buoyancy_and_destruction.rs)，了解将剥离后的浮筒生成为独立漂浮碎片的完整场景。

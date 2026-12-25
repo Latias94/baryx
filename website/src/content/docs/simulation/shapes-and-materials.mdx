@@ -15,11 +15,14 @@ Both dimensions support multiple shapes per body: each `ShapeId` identifies one 
 | 3D Shape | Dynamic / Static | Highlights |
 | --- | --- | --- |
 | `Sphere3d`, `Box3d`, `Capsule3d`, `Cylinder3d` | Both | Analytic primitives and fast SAT narrowphase |
-| `TaperedCapsule3d` | Both | Convex hull of two unequal radii (`try_new`, `try_vertical`) with analytic inertia |
+| `TaperedCapsule3d`, `TaperedCylinder3d` | Both | Convex hulls of two unequal radii (`try_new`, `try_vertical`) with analytic inertia |
+| `OffsetCenterOfMassShape3d`, `EmptyShape3d` | Both | Custom center-of-mass decorator (roly-poly / low-CG vehicles) and zero-collision mass/anchor proxy |
 | `ConvexHull3d` | Both | Zero-EPA `FastSimdSat` tier (`V, F, E <= 128`) and `LargeGjkEpa` fallback |
 | `HalfSpace3d` | Static only | Infinite solid plane (`normal.dot(p) <= offset`), excluded from finite BVH trees |
-| `TriMesh3d`, `HeightField3d`, `VoxelGrid3d` | Static only | QBVH4 active-edge meshes, perforated terrain grids, and `4×4×4` block-BVH voxel worlds |
+| `TriMesh3d`, `HeightField3d`, `VoxelGrid3d` | Static only | QBVH4 active-edge meshes, hot-editable terrain grids, and `4×4×4` block-BVH voxel worlds |
 | `ScaledShape3d` | Matches child | Baked scale (including signed reflections on supported terrain/hulls) |
+
+In 2D, `decompose_polygon_2d` splits concave polygons into convex `ConvexPolygon2d` sets deterministically, while `ChainDesc2d` (`world.attach_chain(ground, &ChainDesc2d::open(pts).with_material(mat))`) welds ghost vertices across continuous terrain contours with per-segment `set_chain_segment_material` editing and `detach_chain`.
 
 | Descriptor field | Default | Effect |
 | --- | --- | --- |
@@ -29,7 +32,7 @@ Both dimensions support multiple shapes per body: each `ShapeId` identifies one 
 | `rolling_resistance` | 0 | Resists rolling |
 | `is_sensor` | false | Switch to trigger detection |
 
-> **Runtime material edits & zero-mass bodies**: Both `World2d` and `World3d` support in-place **`set_shape_material`** to adjust friction, restitution, resistance, and conveyor tangent speed without retiring active contacts or triggering spurious `End`/`Begin` event flicker. Dynamic bodies with no solid fixtures (or only `density == 0` sensors without an explicit `set_body_mass_properties` override) have zero mass and do not accelerate under gravity.
+> **Runtime material edits, combine rules & zero-mass bodies**: Both `World2d` and `World3d` support in-place **`set_shape_material`** without triggering spurious `End`/`Begin` event flicker, per-shape **`CoefficientCombineRule`** (`Average`, `Min`, `Multiply`, `Max`) alongside world-level **`set_friction_combiner`** / **`set_restitution_combiner`** callbacks, and dynamic zero-mass safety (bodies with no solid fixtures or only `density == 0` sensors without an explicit mass override do not accelerate under gravity).
 
 ## Assemble a two-part hull
 
@@ -55,6 +58,6 @@ fn hull(w: &mut World3d) -> Result<BodyId, PhysicsError> {
 }
 ```
 
-## Terrain, voxels, active edges, and back-face policy
+## Terrain, voxels, local hot-refit, active edges, and back-face policy
 
-Use static `TriMesh3d` for irregular surfaces, `HeightField3d` for sampled terrain grids, `HalfSpace3d` for infinite analytical ground planes, and **`VoxelGrid3d`** for blocky 3D occupancy grids (with 6-face internal face culling, 12-edge flat-seam suppression, optional per-voxel `u16` material IDs, `4×4×4` block BVH4 acceleration, and signed `ScaledShape3d` reflections). Active edges distinguish exposed boundaries and sharp features from internal triangle seams. Control one-sided versus two-sided triangle behavior on queries and characters via **`BackFaceMode`** (`BackFaceMode::IgnoreBackFaces` vs `BackFaceMode::CollideWithBackFaces`, with `BackFaceMode2d` in 2D). Share vertex indices and keep winding consistent. Duplicated borders and cracks can still catch a moving capsule. Test seams with shallow sweeps before [streaming terrain](/baryx/determinism/large-worlds/).
+Use static `TriMesh3d` for irregular surfaces, `HeightField3d` for sampled terrain grids, `HalfSpace3d` for infinite analytical ground planes, and **`VoxelGrid3d`** for blocky 3D occupancy grids (with 6-face internal face culling, 12-edge flat-seam suppression, optional per-voxel `u16` material IDs, `4×4×4` block BVH4 acceleration, and signed `ScaledShape3d` reflections). To sculpt craters or excavate voxels without rebuilding an entire terrain chunk, call **`world.modify_heightfield_samples`** or **`world.modify_voxel_cells`**, which refit only the dirty local blocks, wake nearby sleeping bodies, and preserve exact CoW rollback. Active edges distinguish exposed boundaries and sharp features from internal triangle seams. Control one-sided versus two-sided triangle behavior on queries and characters via **`BackFaceMode`** (`BackFaceMode::IgnoreBackFaces` vs `BackFaceMode::CollideWithBackFaces`, with `BackFaceMode2d` in 2D). Share vertex indices and keep winding consistent. Duplicated borders and cracks can still catch a moving capsule. Test seams with shallow sweeps before [streaming terrain](/baryx/determinism/large-worlds/).

@@ -10,7 +10,7 @@ import Preview from '../../../../components/Preview.astro';
 
 ## 选择合适的表示
 
-`verim` 是一个零强制依赖的 `no_std` crate，即便启用 `std` 也依然保持零堆分配。对于所有受支持的算子内核，其跨后端一致契约为 `Scalar4 == Sse2 == Avx2 == Neon == Wasm128`。请统一使用 `verim::math` 构造模拟输入，并在原生工作线程上进入浮点环境护卫（Floating-point Guard）。
+`verim` 是一个零强制依赖的 `no_std` crate（MSRV 1.85），即便启用 `std` 也依然保持零堆分配，并通过 `verim-vX.Y.Z` 标签采用**独立发版节奏**，方便下游项目独立升级确定性数学内核而无需绑定完整物理工作区版本。对于所有受支持的算子内核，其跨后端一致契约为 `Scalar4 == Sse2 == Avx2 == Neon == Wasm128`。请统一使用 `verim::math` 构造模拟输入，并在原生工作线程上进入浮点环境护卫（Floating-point Guard）。
 
 | API | 字节数或默认值 | 权衡取舍 |
 | --- | --- | --- |
@@ -18,6 +18,22 @@ import Preview from '../../../../components/Preview.astro';
 | `pack_quat_smallest_three_u32` | 4 字节 | 角度精度较低，带宽占用最小 |
 | `pack_quat_smallest_three_u64` | 8 字节 | 保留更高的旋转精度 |
 | `pack_vec3_u16` | 6 字节 | 需收发双方预先约定各轴边界范围 |
+
+## Tier A + Tier B 性能优化（`verim-bench`）
+
+空闲 CPU Release 实测（Windows x64，Intel i7-11700 8C/16T AVX2，每批 16,384 项，`Scalar4 == Sse2 == Avx2 == Neon` 逐比特一致）：
+
+| 计算核（`f32`） | 优化前 → 优化后（ns/op） | 核心亮点 |
+| --- | ---: | --- |
+| `Vec3::normalize_or_zero` | `1.904 → 1.580` | 溢出与次正规数安全 |
+| `Quat` 乘法 + 旋转 `Vec3` | `4.042 → 2.627` | **比 `glam` 快 1.59×** |
+| `Quat::slerp` | `32.175 → 20.919` | 单次 `sin_cos`，零 `libm` 依赖 |
+| `Mat4` 乘法 | `8.060 → 4.275` | **提速 1.89×** |
+| `Mat4` 求逆（`inverse_or_zero`） | `16.275 → 10.773` | 距 `glam` 仅 2.7%，**比 `nalgebra` 快 3.04×** |
+| `sin_cos` | 标量 `11.119 → 6.075` / AVX2 **`0.896`** | 标量 **比 `libm` 快 2.09×** |
+| `atan2` | 标量 `1.671` / SSE2 `1.605` / AVX2 **`0.863`** | **比 `libm` 快 16.9×**，42.6 亿输入最大误差仅 2 ULP |
+| `powf` | 标量 `25.572 → 11.137` / SSE2 `4.372` / AVX2 **`2.757`** | 跨指令集宽度逐比特一致 |
+| `Quat` 打包 `u32` / `u64` | `16.05 / 14.64 → 10.17 / 9.95` | 无分支最小三元素量化 |
 
 ## 传输一个旋转姿态
 

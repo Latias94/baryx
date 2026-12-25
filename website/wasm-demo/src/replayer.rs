@@ -595,28 +595,44 @@ impl ReplayerState {
         } else {
             None
         };
-        let (bodies, awake, sleeping, islands, contacts) = match stats_track.map(|t| &t.world) {
+        let (bodies, awake, sleeping, islands, contacts, joints, profile) = match stats_track
+            .map(|t| &t.world)
+        {
             Some(WorldSlot::D2(w)) => {
                 let s = w.stats();
+                let p = w.step_profile();
+                let bp = p.nanos[0] / 1000;
+                let np = p.nanos[1] / 1000;
+                let sv = (p.nanos[2] + p.nanos[3] + p.nanos[4]) / 1000;
+                let tot = p.nanos.iter().sum::<u64>() / 1000;
                 (
                     s.body_count,
                     s.awake_dynamic_body_count,
                     s.sleeping_dynamic_body_count,
                     s.awake_island_count + s.sleeping_island_count,
                     s.contact_point_count,
+                    s.joint_count,
+                    [bp, np, sv, tot],
                 )
             }
             Some(WorldSlot::D3(w)) => {
                 let s = w.stats();
+                let p = w.step_profile();
+                let bp = (p.nanos[0] + p.nanos[8]) / 1000;
+                let np = p.nanos[1] / 1000;
+                let sv = (p.nanos[2] + p.nanos[3] + p.nanos[4] + p.nanos[5] + p.nanos[6]) / 1000;
+                let tot = p.nanos.iter().sum::<u64>() / 1000;
                 (
                     s.body_count,
                     s.awake_dynamic_body_count,
                     s.sleeping_dynamic_body_count,
                     s.awake_island_count + s.sleeping_island_count,
                     s.contact_point_count,
+                    s.joint_count,
+                    [bp, np, sv, tot],
                 )
             }
-            None => (0, 0, 0, 0, 0),
+            None => (0, 0, 0, 0, 0, 0, [0; 4]),
         };
 
         let mut divergent_bodies = 0u32;
@@ -721,9 +737,9 @@ impl ReplayerState {
              \"compareState\":\"{}\",\"divergenceKind\":\"{}\",\
              \"firstDiffIndex\":{},\"firstDiffTick\":{},\"firstDiffTickStr\":\"{}\",\
              \"noteA\":\"{}\",\"noteB\":\"{}\",\
-             \"bodies\":{},\"awake\":{},\"sleeping\":{},\"islands\":{},\"contacts\":{},\
-             \"divergentBodies\":{},\"maxPosDelta\":{},\
-             \"diffKind\":\"{}\",\"diffTarget\":\"{}\",\"diffField\":\"{}\",\
+             \"bodies\":{},\"awake\":{},\"sleeping\":{},\"islands\":{},\"contacts\":{},\"joints\":{},\
+             \"profile\":{{\"broadphase_us\":{},\"narrowphase_us\":{},\"solver_us\":{},\"total_us\":{}}},\
+             \"divergentBodies\":{},\"maxPosDelta\":{},\"diffKind\":\"{}\",\"diffTarget\":\"{}\",\"diffField\":\"{}\",\
              \"aBits\":\"{}\",\"bBits\":\"{}\",\"ulp\":{}}}",
             idx,
             total_frames,
@@ -757,6 +773,11 @@ impl ReplayerState {
             sleeping,
             islands,
             contacts,
+            joints,
+            profile[0],
+            profile[1],
+            profile[2],
+            profile[3],
             divergent_bodies,
             max_pos_delta,
             diff_kind,
@@ -2115,6 +2136,8 @@ mod tests {
             );
             assert!(s16.contains("\"compareState\":\"mismatch\""), "{s16}");
             assert!(s16.contains("\"ulp\":1"), "{s16}");
+            assert!(s16.contains("\"joints\":0"), "{s16}");
+            assert!(s16.contains("\"profile\":{\"broadphase_us\":"), "{s16}");
 
             assert_eq!(replayer_seek(115), 1);
             let s115 = summary_str();

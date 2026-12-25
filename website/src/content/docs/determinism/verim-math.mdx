@@ -10,7 +10,7 @@ Use Verim independently for allocation-free deterministic math and compact netwo
 
 ## Choose a representation
 
-`verim` is a `no_std` crate with zero mandatory dependencies. It remains allocation-free with `std`. The parity contract is `Scalar4 == Sse2 == Avx2 == Neon == Wasm128` for supported kernels. Use `verim::math` consistently for simulation inputs and enter the floating-point guard on native worker threads.
+`verim` is a `no_std` crate with zero mandatory dependencies (MSRV 1.85). It remains allocation-free with `std` and ships on an **independent release cadence** via `verim-vX.Y.Z` Git tags so downstream projects can adopt math updates without upgrading the full physics workspace. The parity contract is `Scalar4 == Sse2 == Avx2 == Neon == Wasm128` for supported kernels. Use `verim::math` consistently for simulation inputs and enter the floating-point guard on native worker threads.
 
 | API | Size or default | Trade-off |
 | --- | --- | --- |
@@ -18,6 +18,22 @@ Use Verim independently for allocation-free deterministic math and compact netwo
 | `pack_quat_smallest_three_u32` | 4 bytes | Lower angular precision |
 | `pack_quat_smallest_three_u64` | 8 bytes | More retained precision |
 | `pack_vec3_u16` | 6 bytes | Requires agreed bounds per axis |
+
+## Tier A + Tier B performance (`verim-bench`)
+
+Verified idle-CPU release measurements (Windows x64, Intel i7-11700 8C/16T AVX2, 16,384 items/batch, `Scalar4 == Sse2 == Avx2 == Neon` bit parity):
+
+| Kernel (`f32`) | Before → After (ns/op) | Highlights |
+| --- | ---: | --- |
+| `Vec3::normalize_or_zero` | `1.904 → 1.580` | Overflow- and subnormal-safe |
+| `Quat` mul + rotate `Vec3` | `4.042 → 2.627` | **1.59× faster than `glam`** |
+| `Quat::slerp` | `32.175 → 20.919` | Single `sin_cos`, zero `libm` |
+| `Mat4` multiply | `8.060 → 4.275` | **1.89× speedup** |
+| `Mat4` inverse (`inverse_or_zero`) | `16.275 → 10.773` | Within 2.7% of `glam`, **3.04× faster than `nalgebra`** |
+| `sin_cos` | scalar `11.119 → 6.075` / AVX2 **`0.896`** | **2.09× faster than `libm`** (scalar) |
+| `atan2` | scalar `1.671` / SSE2 `1.605` / AVX2 **`0.863`** | **16.9× faster than `libm`**, max 2 ULP over 4.26B inputs |
+| `powf` | scalar `25.572 → 11.137` / SSE2 `4.372` / AVX2 **`2.757`** | Bit-identical lanes across ISA widths |
+| `Quat` pack `u32` / `u64` | `16.05 / 14.64 → 10.17 / 9.95` | Branchless smallest-three quantization |
 
 ## Send an orientation
 

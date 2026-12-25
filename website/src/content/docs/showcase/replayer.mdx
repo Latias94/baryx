@@ -1,6 +1,6 @@
 ---
-title: Dual-Peer Diff Replayer
-description: Inspect offline BARYXREC v1 recordings, scrub timelines, overlay diverging peers, and pinpoint 1-ULP desyncs in your browser.
+title: Dual-Peer Diff Replayer & Live Inspector
+description: Inspect offline BARYXREC recordings, per-frame StepProfile timings, 1-ULP desyncs, and live WebSocket physics streams in your browser.
 tableOfContents: false
 ---
 import Replayer from '../../../components/Replayer.astro';
@@ -19,6 +19,27 @@ import Replayer from '../../../components/Replayer.astro';
 | `[` / `←` | Step to previous recorded frame |
 | `]` / `→` | Step to next recorded frame |
 | `F` | Jump directly to the first diverging tick |
+
+## StepProfile breakdown & Live WebSocket Inspector
+
+- **Per-frame `StepProfile` strip**: Displays `Broadphase`, `Narrowphase`, `Solver`, and `Total` durations in microseconds (`µs`) alongside a proportional phase bar and live `Joints` count whenever timing samples are present (both in profiled recordings and in live streams).
+- **Live Inspector (`ws://127.0.0.1:9001`)**: Stays offline by default with zero background network calls on static hosting. Enter a `ws://` or `wss://` endpoint and click **Connect** to stream `LiveInspectorFrame` v1 JSON payloads straight onto the shared 2D/3D canvas with the same orbit/zoom controls, view modes (`Solid` / `X-Ray` / `Wire`), `StepProfile` bar, and BLAKE3 digest readout:
+
+```json
+{
+  "v": 1,
+  "dim": 3,
+  "tick": 42,
+  "digest": "<64-hex>",
+  "label": "server-peer",
+  "fixed_dt": 0.016666668,
+  "profile": { "broadphase_us": 120, "narrowphase_us": 240, "solver_us": 410, "total_us": 810 },
+  "stats": { "bodies": 64, "awake": 48, "sleeping": 16, "contacts": 112, "joints": 12 },
+  "bodies": [
+    { "id": 1, "kind": 2, "awake": true, "pos": [0, 1.5, 0], "rot": [0, 0, 0, 1], "vel": [0, -1.2, 0], "half_extents": [0.5, 0.5, 0.5] }
+  ]
+}
+```
 
 ## Capture `.baryxrec` archives from Rust
 

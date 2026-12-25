@@ -82,3 +82,47 @@ fn main() -> Result<(), PhysicsError> {
 ```
 
 See [binary_persistence_and_reconcile.rs](https://github.com/Latias94/baryx/blob/main/examples/binary_persistence_and_reconcile.rs) for the complete late-join, reconciliation, and rewind/replay loop.
+
+## Quantized network delta sync (`BARYXDLT`)
+
+For high-frequency authoritative snapshots over constrained bandwidth, `baryx::foundation::binary::delta` defines the BLAKE3-authenticated `BARYXDLT` frame format (`encode_delta_2d` / `decode_delta_2d` and `encode_delta_3d` / `decode_delta_3d`) with `DeltaQuantConfig`, `BodyDeltaFlags`, dyadic fixed-point absolute/relative positions (`DeltaPosition2d` / `DeltaPosition3d`), `pack_rot2_u16`, and `QuatPrecision::{Bits32, Bits64}` smallest-three orientations (`DeltaRotation3d`), all bounded by `DeltaLimits`.
+
+```rust
+use baryx::foundation::binary::delta::*;
+use baryx::foundation::binary::WorldKind;
+use baryx::foundation::id::BodyId;
+use baryx::foundation::math::{Quat, Vec3};
+
+fn main() -> Result<(), baryx::d3::PhysicsError> {
+    let cfg = DeltaQuantConfig::default();
+    let frame = DeltaFrame3d {
+        world_kind: WorldKind::World3d,
+        quant: cfg,
+        base_tick: 10,
+        target_tick: 11,
+        bodies: vec![BodyDelta3d {
+            body_id: BodyId::from_raw(0, 1),
+            position: Some(DeltaPosition3d::absolute_vec3(
+                Vec3::new(1.25, 2.0, -0.5),
+                cfg.position_frac_bits,
+            )?),
+            rotation: Some(DeltaRotation3d::from_quat(Quat::IDENTITY, cfg.quat_precision)?),
+            linear_velocity: None,
+            angular_velocity: None,
+            flags: BodyDeltaFlags { woke_up: true, ..Default::default() },
+        }],
+        removed_bodies: Vec::new(),
+    };
+    let mut wire = Vec::new();
+    encode_delta_3d(&frame, &mut wire)?;
+    let decoded = decode_delta_3d(&wire, DeltaLimits::default())?;
+    assert_eq!(decoded.target_tick, 11);
+    assert_eq!(decoded.bodies.len(), 1);
+    Ok(())
+}
+```
+
+## `BARYXREC` v2 recordings & Live Inspector protocol
+
+- **`BARYXREC` v2**: Extends `BARYXREC` v1's tick digests and `BARYXWLD` keyframes with optional recorded command streams, per-frame `StepProfile` timing payloads, optional payload compression, and chunked streaming for long playtest captures while remaining readable in the browser [Dual-Peer Diff Replayer](/baryx/showcase/replayer/).
+- **Live WebSocket Inspector (`LiveInspectorFrame` v1)**: Host servers can stream JSON frames (`v: 1`, `dim`, `tick`, `digest`, `label`, `fixed_dt`, `profile`, `stats`, `bodies`) over `ws://127.0.0.1:9001` directly into the browser Replayer's **Live Inspector** bar for real-time 2D/3D inspection and `StepProfile` telemetry without compiling an editor UI into the game server.

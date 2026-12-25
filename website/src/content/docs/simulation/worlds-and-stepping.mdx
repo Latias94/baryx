@@ -15,6 +15,9 @@ A tick separates ordered game input from published simulation output.
 | `substeps` | 4 | Increase solve work for stiff stacks |
 | `enable_warm_starting` | true | Preserve impulses between ticks |
 | `enable_sleeping` | true | Keep resting islands out of the active solve |
+| `hit_event_speed_threshold` | `1.0` m/s | Minimum normal approach speed emitting `ContactEventKind::Hit` |
+| `enable_restitution_propagation` | false | Multi-pass elastic wave propagation (`restitution_iterations`) for Newton's cradles |
+| `enable_dynamic_ccd` | false | Dynamic-vs-dynamic continuous collision detection alongside static/kinematic CCD |
 | `simd_mode` | `Auto` | Select a supported backend |
 
 Feed `World2d::step` a scheduler explicitly, or use `step_default`. `World3d::step` runs inline. The public physics scheduler trait is `TaskScheduler`. A scheduler controls execution, while `CommandBuffer3d` gives game writes a stable order.
@@ -42,4 +45,11 @@ fn advance(w: &mut World3d, body: BodyId, jobs: &dyn TaskScheduler)
 }
 ```
 
-Avoid feeding a render stall into one huge step. Cap catch-up work and coordinate time loss with the network clock. See the [ECS recipe](/baryx/recipes/ecs-integration/).
+Avoid feeding a render stall into one huge step. Cap catch-up work and coordinate time loss with the network clock.
+
+## Pull-model stepping & per-stage profiling
+
+- **Cooperative pull-step (`begin_step` / `continue_step` / `cancel_step`)**: When integrating with a frame-budgeted job system or custom async executor, call `world.begin_step(dt)` and drive execution incrementally via `continue_step` (or `continue_step_batched(max_units)` on `WorldStep3d`). Call `cancel_step()` to abort an unfinished session cleanly and restore transactional world state; completed pull steps are bit-identical to `step()`.
+- **Per-phase `StepProfile`**: Register a monotonic nanosecond clock via `world.set_profile_clock(Some(clock))` and inspect `world.step_profile()` (`StepProfile2d` / `StepProfile3d`) for broadphase, narrowphase, graph coloring, and solve timings—excluded from deterministic state and snapshots.
+
+See the [ECS recipe](/baryx/recipes/ecs-integration/).

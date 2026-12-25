@@ -59,6 +59,12 @@ fn main() -> Result<(), PhysicsError> {
 }
 ```
 
+## 接触监听回调、击退、姿态切换、悬崖探测与游泳
+
+- **完整接触回调钩子**：实现 `CharacterContactListener::on_adjust_body_velocity` 可在接触求解前注入传送带或移动平台速度；实现 `on_contact_solve` 可在求解阶段直接检视或修正角色与接触体的求解速度。
+- **击退控制与增强内部边剔除**：通过 `KnockbackSettings` 精细调节受击退与动量传递行为；结合 `enhanced_internal_edge_removal` 进一步抑制凹三角网格与地块接缝处的幽灵边卡顿。
+- **姿态切换、攀爬边缘探测与游泳浮力**：2D 与 3D 均提供带净空校验的 `try_switch_shape_with_offset`（站立/蹲伏/匍匐切换）、`probe_ledge`（`LedgeProbeSettings` → `Option<LedgeHit>` 攀爬边缘检测），以及 `sample_swimming_state` / `apply_buoyancy`（`SwimmingSettings`、`SwimmingState` 水面浮力与阻力）。
+
 ## 支撑状态诊断
 
 结合 `ground_state()` 与 `ground_normal()` 排查支撑状态。一次有效的登阶抬升仍需上方净空与可站立的落脚面；盲目增大抬升高度可能导致控制器爬上预期之外的障碍物。遇到“幽灵边（ghost edges）”卡顿问题时，请先核查共享三角形索引以及分块边界处的高度一致性，再考虑增大 `character_padding`。
