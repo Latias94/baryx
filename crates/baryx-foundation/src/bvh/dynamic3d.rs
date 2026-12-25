@@ -853,6 +853,96 @@ impl Bvh4Tree3d {
             Storage::Dynamic(t) => t.cast(ray, filter, eval),
         }
     }
+    /// Finds the nearest refined Minkowski-inflated AABB sweep hit with deterministic tie breaking.
+    pub fn cast_aabb_sweep(
+        &self,
+        bounds: Aabb3,
+        dir: Vec3,
+        max_t: f32,
+        filter: CollisionFilter,
+        mode: SimdMode,
+        mut eval: impl FnMut(&Bvh4Leaf3d, f32, f32) -> Option<f32>,
+    ) -> Option<RayHit3d> {
+        match &self.storage {
+            Storage::Static(t) => t
+                .tree
+                .cast_aabb_sweep(bounds, dir, max_t, filter, mode, eval),
+            Storage::Dynamic(tree) => {
+                if tree.nodes.is_empty()
+                    || !bounds.min.is_finite()
+                    || !bounds.max.is_finite()
+                    || bounds.min.x > bounds.max.x
+                    || bounds.min.y > bounds.max.y
+                    || bounds.min.z > bounds.max.z
+                    || !dir.is_finite()
+                    || !max_t.is_finite()
+                    || max_t < 0.0
+                    || !tree.filter.matches(filter)
+                {
+                    return None;
+                }
+                dispatch_simd4(
+                    mode,
+                    super::tree3d::AabbSweepQuery3d {
+                        nodes: &tree.nodes,
+                        node_filters: &tree.filters,
+                        leaves: &tree.leaves,
+                        root_bounds: tree.bounds,
+                        bounds,
+                        dir,
+                        max_t,
+                        filter,
+                        leaf_eval: &mut eval,
+                    },
+                )
+            }
+        }
+    }
+    /// Visits candidate leaf IDs nearest-first along a Minkowski-inflated linear AABB sweep
+    /// `[bounds + t * dir]` for `t` in `[0.0, max_t]`.
+    pub fn visit_aabb_sweep_closest(
+        &self,
+        bounds: Aabb3,
+        dir: Vec3,
+        max_t: f32,
+        filter: CollisionFilter,
+        mode: SimdMode,
+        refine: impl FnMut(u32) -> Option<f32>,
+    ) {
+        match &self.storage {
+            Storage::Static(t) => t
+                .tree
+                .visit_aabb_sweep_closest(bounds, dir, max_t, filter, mode, refine),
+            Storage::Dynamic(tree) => {
+                if !tree.nodes.is_empty()
+                    && bounds.min.is_finite()
+                    && bounds.max.is_finite()
+                    && bounds.min.x <= bounds.max.x
+                    && bounds.min.y <= bounds.max.y
+                    && bounds.min.z <= bounds.max.z
+                    && dir.is_finite()
+                    && max_t.is_finite()
+                    && max_t >= 0.0
+                    && tree.filter.matches(filter)
+                {
+                    dispatch_simd4(
+                        mode,
+                        super::tree3d::ClosestAabbSweep3d {
+                            nodes: &tree.nodes,
+                            node_filters: &tree.filters,
+                            leaves: &tree.leaves,
+                            root_bounds: tree.bounds,
+                            bounds,
+                            dir,
+                            max_t,
+                            filter,
+                            refine,
+                        },
+                    );
+                }
+            }
+        }
+    }
     /// Appends all unordered overlapping pairs.
     pub fn query_self_pairs(&self, out: &mut Vec<(u32, u32)>) {
         if let Storage::Static(t) = &self.storage {
@@ -993,6 +1083,46 @@ impl DynamicBvh4_3d {
                 ClosestRay {
                     tree,
                     ray,
+                    filter,
+                    refine,
+                },
+            );
+        }
+    }
+    /// Visit candidate IDs nearest first along a Minkowski-inflated linear AABB sweep
+    /// `[bounds + t * dir]` for `t` in `[0.0, max_t]`. Return a conservative upper bound on
+    /// the closest refined parameter to prune farther subtrees dynamically.
+    pub fn visit_aabb_sweep_closest(
+        &self,
+        bounds: Aabb3,
+        dir: Vec3,
+        max_t: f32,
+        filter: CollisionFilter,
+        mode: SimdMode,
+        refine: impl FnMut(u32) -> Option<f32>,
+    ) {
+        if let Storage::Dynamic(tree) = &self.committed().storage
+            && !tree.nodes.is_empty()
+            && bounds.min.is_finite()
+            && bounds.max.is_finite()
+            && bounds.min.x <= bounds.max.x
+            && bounds.min.y <= bounds.max.y
+            && bounds.min.z <= bounds.max.z
+            && dir.is_finite()
+            && max_t.is_finite()
+            && max_t >= 0.0
+            && tree.filter.matches(filter)
+        {
+            dispatch_simd4(
+                mode,
+                super::tree3d::ClosestAabbSweep3d {
+                    nodes: &tree.nodes,
+                    node_filters: &tree.filters,
+                    leaves: &tree.leaves,
+                    root_bounds: tree.bounds,
+                    bounds,
+                    dir,
+                    max_t,
                     filter,
                     refine,
                 },
@@ -1848,5 +1978,61 @@ mod tests {
         tree.commit_updates(0.35);
         assert_eq!(snapshot.leaves()[0].leaf_id, 5);
         assert_eq!(tree.snapshot().leaves()[0].leaf_id, 9);
+    }
+
+    #[test]
+    fn aabb_sweep_closest_prunes_farther_layers_and_respects_zero_filter_leaves() {
+        let mut tree = DynamicBvh4_3d::default();
+        // 4 stacked layers along Y at y = 0, -4, -8, -12, plus a zero-mask leaf above at y = 4.
+        tree.insert_proxy(
+            Aabb3::new(Vec3::new(-0.5, 3.5, -0.5), Vec3::new(0.5, 4.5, 0.5)),
+            Vec3::ZERO,
+            CollisionFilter::new(1, 0),
+            999,
+            0,
+        )
+        .unwrap();
+        for layer in 0..4u32 {
+            let y = -(layer as f32) * 4.0;
+            for x in 0..8u32 {
+                let cx = (x as f32) * 2.0;
+                let id = layer * 100 + x;
+                tree.insert_proxy(
+                    Aabb3::new(
+                        Vec3::new(cx - 0.5, y - 0.5, -0.5),
+                        Vec3::new(cx + 0.5, y + 0.5, 0.5),
+                    ),
+                    Vec3::ZERO,
+                    CollisionFilter::new(1, 3),
+                    id,
+                    u64::from(id),
+                )
+                .unwrap();
+            }
+        }
+        tree.commit_updates(1.0);
+
+        let qbox = Aabb3::new(Vec3::new(-0.2, 5.5, -0.2), Vec3::new(0.2, 6.5, 0.2));
+        let dir = Vec3::new(0.0, -20.0, 0.0);
+        for mode in [SimdMode::Scalar4, SimdMode::Wide4] {
+            let mut visited = Vec::new();
+            tree.visit_aabb_sweep_closest(qbox, dir, 1.0, CollisionFilter::ALL, mode, |id| {
+                visited.push(id);
+                // Top valid layer is id == 0 at y = 0.5 -> entry t = (5.5 - 0.5) / 20.0 = 0.25.
+                (id == 0).then_some(0.25)
+            });
+            assert!(
+                visited.contains(&0),
+                "must visit top layer box: {visited:?}"
+            );
+            assert!(
+                !visited.contains(&999),
+                "zero-filter leaf must be rejected: {visited:?}"
+            );
+            assert!(
+                !visited.contains(&200) && !visited.contains(&300),
+                "deep layers must be pruned after top hit: {visited:?}"
+            );
+        }
     }
 }

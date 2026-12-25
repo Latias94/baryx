@@ -10,8 +10,8 @@ use super::node::{
 };
 use super::slab::{PreparedRay3d, padded_limit};
 use crate::math::{
-    Aabb3, DVec3, Vec3, abs_f64, canonicalize_zero_f32, canonicalize_zero_f64, max_f32, max_f64,
-    min_f32, min_f64,
+    Aabb3, DVec3, Vec3, abs_f32, abs_f64, canonicalize_zero_f32, canonicalize_zero_f64, max_f32,
+    max_f64, min_f32, min_f64, narrow_down_f32, narrow_up_f32,
 };
 use crate::simd::{Simd4, Simd4Dispatch, SimdMode, dispatch_simd4};
 
@@ -274,6 +274,97 @@ impl Bvh4Tree3d {
             RayQuery3d {
                 tree: self,
                 ray,
+                filter,
+                leaf_eval: &mut leaf_eval,
+            },
+        )
+    }
+
+    /// 4-wide SIMD Minkowski-inflated AABB sweep traversal visiting candidate leaf IDs
+    /// nearest-first within each node.
+    ///
+    /// At parameter `t` in `[0.0, max_t]`, the moving box occupies
+    /// `[bounds.min + t * dir, bounds.max + t * dir]`. Returning `Some(next_limit)` from
+    /// `refine` tightens the conservative upper bound on `t` to prune farther subtrees.
+    pub fn visit_aabb_sweep_closest<F>(
+        &self,
+        bounds: Aabb3,
+        dir: Vec3,
+        max_t: f32,
+        filter: CollisionFilter,
+        mode: SimdMode,
+        refine: F,
+    ) where
+        F: FnMut(u32) -> Option<f32>,
+    {
+        if self.nodes.is_empty()
+            || !bounds.min.is_finite()
+            || !bounds.max.is_finite()
+            || bounds.min.x > bounds.max.x
+            || bounds.min.y > bounds.max.y
+            || bounds.min.z > bounds.max.z
+            || !dir.is_finite()
+            || !max_t.is_finite()
+            || max_t < 0.0
+            || !self.root_filter.matches(filter)
+        {
+            return;
+        }
+        dispatch_simd4(
+            mode,
+            ClosestAabbSweep3d {
+                nodes: &self.nodes,
+                node_filters: &self.node_filters,
+                leaves: &self.leaves,
+                root_bounds: self.root_bounds,
+                bounds,
+                dir,
+                max_t,
+                filter,
+                refine,
+            },
+        );
+    }
+
+    /// 4-wide SIMD Minkowski-inflated AABB sweep returning the deterministic nearest hit.
+    ///
+    /// `leaf_eval` receives `(leaf, entry_t, best_t)` and returns the refined hit parameter
+    /// in `[0.0, best_t]`, or `None` on a leaf miss.
+    pub fn cast_aabb_sweep<F>(
+        &self,
+        bounds: Aabb3,
+        dir: Vec3,
+        max_t: f32,
+        filter: CollisionFilter,
+        mode: SimdMode,
+        mut leaf_eval: F,
+    ) -> Option<RayHit3d>
+    where
+        F: FnMut(&Bvh4Leaf3d, f32, f32) -> Option<f32>,
+    {
+        if self.nodes.is_empty()
+            || !bounds.min.is_finite()
+            || !bounds.max.is_finite()
+            || bounds.min.x > bounds.max.x
+            || bounds.min.y > bounds.max.y
+            || bounds.min.z > bounds.max.z
+            || !dir.is_finite()
+            || !max_t.is_finite()
+            || max_t < 0.0
+            || !self.root_filter.matches(filter)
+        {
+            return None;
+        }
+        dispatch_simd4(
+            mode,
+            AabbSweepQuery3d {
+                nodes: &self.nodes,
+                node_filters: &self.node_filters,
+                leaves: &self.leaves,
+                root_bounds: self.root_bounds,
+                bounds,
+                dir,
+                max_t,
                 filter,
                 leaf_eval: &mut leaf_eval,
             },
@@ -820,6 +911,805 @@ pub(super) fn ray_node_prepared<S: Simd4>(
     (s.bitmask(hit), t_enter)
 }
 
+const SWEEP_EXIT_PADDING: f32 = 4.0 * f32::EPSILON;
+
+#[derive(Copy, Clone)]
+struct PreparedSweepAxis<S: Simd4> {
+    q_lo: f32,
+    q_hi: f32,
+    dir: f32,
+    vq_lo: S::F32s,
+    vq_hi: S::F32s,
+    inv: S::F32s,
+    parallel: bool,
+    positive: bool,
+    safe_finite: bool,
+}
+
+impl<S: Simd4> PreparedSweepAxis<S> {
+    #[inline(always)]
+    fn new(s: S, q_lo: f32, q_hi: f32, dir: f32, root_min: f32, root_max: f32) -> Self {
+        let parallel = abs_f32(dir) <= 1.0e-20;
+        let positive = dir >= 0.0;
+        let inv = if parallel { 0.0 } else { 1.0 / dir };
+        let safe_finite = root_min <= root_max
+            && inv.is_finite()
+            && (root_min - q_hi).is_finite()
+            && (root_max - q_hi).is_finite()
+            && (root_min - q_lo).is_finite()
+            && (root_max - q_lo).is_finite()
+            && ((root_min - q_hi) * inv).is_finite()
+            && ((root_max - q_lo) * inv).is_finite()
+            && ((root_max - q_hi) * inv).is_finite()
+            && ((root_min - q_lo) * inv).is_finite();
+        Self {
+            q_lo,
+            q_hi,
+            dir,
+            vq_lo: s.splat_f32(q_lo),
+            vq_hi: s.splat_f32(q_hi),
+            inv: s.splat_f32(inv),
+            parallel,
+            positive,
+            safe_finite,
+        }
+    }
+
+    #[inline(always)]
+    fn slab(
+        self,
+        s: S,
+        bmin: S::F32s,
+        bmax: S::F32s,
+        interval: (S::F32s, S::F32s),
+        constants: (S::F32s, S::F32s),
+    ) -> (S::F32s, S::F32s, S::Mask) {
+        let (t_enter, t_exit) = interval;
+        let (pad, inf) = constants;
+        if self.parallel {
+            let inside = s.mask_and(s.cmp_le(bmin, self.vq_hi), s.cmp_ge(bmax, self.vq_lo));
+            return (t_enter, t_exit, inside);
+        }
+
+        let valid = s.cmp_le(bmin, bmax);
+        let (delta_near, delta_far) = if self.positive {
+            (s.sub(bmin, self.vq_hi), s.sub(bmax, self.vq_lo))
+        } else {
+            (s.sub(bmax, self.vq_lo), s.sub(bmin, self.vq_hi))
+        };
+        let t_near = s.mul(delta_near, self.inv);
+        let t_far = s.mul(delta_far, self.inv);
+        let hi_adj = s.add(t_far, s.mul(s.abs(t_far), pad));
+
+        if self.safe_finite {
+            return (s.max(t_enter, t_near), s.min(t_exit, hi_adj), valid);
+        }
+
+        let finite = s.mask_and(
+            s.mask_and(
+                s.cmp_lt(s.abs(delta_near), inf),
+                s.cmp_lt(s.abs(delta_far), inf),
+            ),
+            s.mask_and(s.cmp_lt(s.abs(t_near), inf), s.cmp_lt(s.abs(t_far), inf)),
+        );
+        let overflow = s.bitmask(s.mask_and(valid, s.mask_not(finite)));
+        if overflow == 0 {
+            return (s.max(t_enter, t_near), s.min(t_exit, hi_adj), valid);
+        }
+
+        let mut mins = [0.0; 4];
+        let mut maxs = [0.0; 4];
+        let mut entries = [0.0; 4];
+        let mut exits = [0.0; 4];
+        s.store_f32s(bmin, &mut mins);
+        s.store_f32s(bmax, &mut maxs);
+        s.store_f32s(t_near, &mut entries);
+        s.store_f32s(hi_adj, &mut exits);
+        repair_overflowing_sweep_slabs(
+            self.q_lo,
+            self.q_hi,
+            self.dir,
+            overflow,
+            &mins,
+            &maxs,
+            &mut entries,
+            &mut exits,
+        );
+        (
+            s.max(t_enter, s.load_f32s(&entries)),
+            s.min(t_exit, s.load_f32s(&exits)),
+            valid,
+        )
+    }
+}
+
+#[cold]
+#[allow(clippy::too_many_arguments)]
+fn repair_overflowing_sweep_slabs(
+    q_lo: f32,
+    q_hi: f32,
+    dir: f32,
+    mut mask: u32,
+    mins: &[f32; 4],
+    maxs: &[f32; 4],
+    entries: &mut [f32; 4],
+    exits: &mut [f32; 4],
+) {
+    let dir = f64::from(dir);
+    let (near, far, q_near, q_far) = if dir > 0.0 {
+        (mins, maxs, f64::from(q_hi), f64::from(q_lo))
+    } else {
+        (maxs, mins, f64::from(q_lo), f64::from(q_hi))
+    };
+    while mask != 0 {
+        let lane = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        entries[lane] = narrow_down_f32((f64::from(near[lane]) - q_near) / dir);
+        exits[lane] = narrow_up_f32((f64::from(far[lane]) - q_far) / dir);
+    }
+}
+
+#[derive(Copy, Clone)]
+struct PreparedSweep3d<S: Simd4> {
+    x: PreparedSweepAxis<S>,
+    y: PreparedSweepAxis<S>,
+    z: PreparedSweepAxis<S>,
+    zero_u: S::U32s,
+    zero_f: S::F32s,
+    pad: S::F32s,
+    inf: S::F32s,
+}
+
+impl<S: Simd4> PreparedSweep3d<S> {
+    #[inline(always)]
+    fn new(s: S, bounds: Aabb3, dir: Vec3, root_bounds: Aabb3) -> Self {
+        Self {
+            x: PreparedSweepAxis::new(
+                s,
+                bounds.min.x,
+                bounds.max.x,
+                dir.x,
+                root_bounds.min.x,
+                root_bounds.max.x,
+            ),
+            y: PreparedSweepAxis::new(
+                s,
+                bounds.min.y,
+                bounds.max.y,
+                dir.y,
+                root_bounds.min.y,
+                root_bounds.max.y,
+            ),
+            z: PreparedSweepAxis::new(
+                s,
+                bounds.min.z,
+                bounds.max.z,
+                dir.z,
+                root_bounds.min.z,
+                root_bounds.max.z,
+            ),
+            zero_u: s.splat_u32(0),
+            zero_f: s.splat_f32(0.0),
+            pad: s.splat_f32(SWEEP_EXIT_PADDING),
+            inf: s.splat_f32(f32::INFINITY),
+        }
+    }
+}
+
+#[inline(always)]
+fn sweep_node_prepared<S: Simd4>(
+    s: S,
+    node: &Bvh4Node3d,
+    sweep: PreparedSweep3d<S>,
+    q_filters: S::U32s,
+    best_t_pad: S::F32s,
+) -> (u32, S::F32s) {
+    let constants = (sweep.pad, sweep.inf);
+    let (t_enter, t_exit, vx) = sweep.x.slab(
+        s,
+        s.load_f32s(&node.min_x),
+        s.load_f32s(&node.max_x),
+        (sweep.zero_f, best_t_pad),
+        constants,
+    );
+    let (t_enter, t_exit, vy) = sweep.y.slab(
+        s,
+        s.load_f32s(&node.min_y),
+        s.load_f32s(&node.max_y),
+        (t_enter, t_exit),
+        constants,
+    );
+    let (t_enter, t_exit, vz) = sweep.z.slab(
+        s,
+        s.load_f32s(&node.min_z),
+        s.load_f32s(&node.max_z),
+        (t_enter, t_exit),
+        constants,
+    );
+
+    let mem = s.load_u32s(&node.memberships);
+    let mem_ok = s.mask_not(s.cmp_eq_u32(s.bit_and_u32(mem, q_filters), sweep.zero_u));
+    let hit = s.mask_and(
+        s.mask_and(s.mask_and(vx, vy), vz),
+        s.mask_and(s.cmp_le(t_enter, t_exit), mem_ok),
+    );
+
+    (s.bitmask(hit), t_enter)
+}
+
+pub(super) struct ClosestAabbSweep3d<'a, F> {
+    pub(super) nodes: &'a [Bvh4Node3d],
+    pub(super) node_filters: &'a [[u32; 4]],
+    pub(super) leaves: &'a [Bvh4Leaf3d],
+    pub(super) root_bounds: Aabb3,
+    pub(super) bounds: Aabb3,
+    pub(super) dir: Vec3,
+    pub(super) max_t: f32,
+    pub(super) filter: CollisionFilter,
+    pub(super) refine: F,
+}
+
+impl<F: FnMut(u32) -> Option<f32>> Simd4Dispatch for ClosestAabbSweep3d<'_, F> {
+    type Output = ();
+
+    #[inline(always)]
+    fn call<S: Simd4>(mut self, s: S) {
+        let filters = s.splat_u32(self.filter.filters);
+        let zero_u = s.splat_u32(0);
+        let check_node_filters = self.filter.memberships != u32::MAX;
+        let dir = self.dir;
+        let px = abs_f32(dir.x) <= 1.0e-20;
+        let py = abs_f32(dir.y) <= 1.0e-20;
+        let pz = abs_f32(dir.z) <= 1.0e-20;
+        let parallel_axes = px as u8 + py as u8 + pz as u8;
+
+        // Stationary or zero-length sweep: pure 6-compare overlap traversal.
+        if parallel_axes == 3 || self.max_t == 0.0 {
+            if !self.root_bounds.intersects(self.bounds) {
+                return;
+            }
+            let q_min_x = s.splat_f32(self.bounds.min.x);
+            let q_min_y = s.splat_f32(self.bounds.min.y);
+            let q_min_z = s.splat_f32(self.bounds.min.z);
+            let q_max_x = s.splat_f32(self.bounds.max.x);
+            let q_max_y = s.splat_f32(self.bounds.max.y);
+            let q_max_z = s.splat_f32(self.bounds.max.z);
+            let mut stack = [0u32; TRAVERSAL_STACK_CAP];
+            let mut sp = 0usize;
+            let mut cur_id = 0u32;
+            loop {
+                let i = (cur_id & CHILD_INDEX_MASK) as usize;
+                if cur_id & IS_LEAF_BIT != 0 {
+                    let leaf = &self.leaves[i];
+                    if check_node_filters || leaf.filter.filters != 0 {
+                        let _ = (self.refine)(leaf.leaf_id);
+                    }
+                } else {
+                    let node = &self.nodes[i];
+                    let hit_x = s.mask_and(
+                        s.cmp_le(s.load_f32s(&node.min_x), q_max_x),
+                        s.cmp_ge(s.load_f32s(&node.max_x), q_min_x),
+                    );
+                    let hit_y = s.mask_and(
+                        s.cmp_le(s.load_f32s(&node.min_y), q_max_y),
+                        s.cmp_ge(s.load_f32s(&node.max_y), q_min_y),
+                    );
+                    let hit_z = s.mask_and(
+                        s.cmp_le(s.load_f32s(&node.min_z), q_max_z),
+                        s.cmp_ge(s.load_f32s(&node.max_z), q_min_z),
+                    );
+                    let mem = s.load_u32s(&node.memberships);
+                    let mem_ok = s.mask_not(s.cmp_eq_u32(s.bit_and_u32(mem, filters), zero_u));
+                    let mut mask =
+                        s.bitmask(s.mask_and(s.mask_and(hit_x, hit_y), s.mask_and(hit_z, mem_ok)));
+                    if mask != 0 {
+                        if mask & (mask - 1) == 0 {
+                            let k = mask.trailing_zeros() as usize;
+                            let child = node.child_id[k];
+                            if child != EMPTY_SLOT
+                                && (!check_node_filters
+                                    || child & ALL_FILTERS_OPEN_BIT != 0
+                                    || self.node_filters[i][k] & self.filter.memberships != 0)
+                            {
+                                cur_id = child;
+                                continue;
+                            }
+                        } else {
+                            let start = sp;
+                            while mask != 0 {
+                                let k = mask.trailing_zeros() as usize;
+                                mask &= mask - 1;
+                                let child = node.child_id[k];
+                                if child == EMPTY_SLOT
+                                    || (check_node_filters
+                                        && child & ALL_FILTERS_OPEN_BIT == 0
+                                        && self.node_filters[i][k] & self.filter.memberships == 0)
+                                {
+                                    continue;
+                                }
+                                debug_assert!(sp < stack.len(), "BVH4 stack overflow");
+                                if sp < stack.len() {
+                                    stack[sp] = child;
+                                    sp += 1;
+                                }
+                            }
+                            if sp > start {
+                                sp -= 1;
+                                cur_id = stack[sp];
+                                continue;
+                            }
+                        }
+                    }
+                }
+                if sp == 0 {
+                    return;
+                }
+                sp -= 1;
+                cur_id = stack[sp];
+            }
+        }
+
+        // Fast path for axis-aligned linear sweeps (e.g. vertical capsule ground sweeps):
+        // 6 SIMD compares per node, zero divisions/multiplies, nearest-first ordering by
+        // active-axis entry face, single/dual-hit direct descent, and dynamic bound tightening.
+        if parallel_axes == 2 {
+            let axis = if !px {
+                0usize
+            } else if !py {
+                1usize
+            } else {
+                2usize
+            };
+            let bmin_axis = [self.bounds.min.x, self.bounds.min.y, self.bounds.min.z][axis];
+            let bmax_axis = [self.bounds.max.x, self.bounds.max.y, self.bounds.max.z][axis];
+            let d_axis = [dir.x, dir.y, dir.z][axis];
+            let positive = d_axis >= 0.0;
+            let mut limit = self.max_t;
+            let active_bounds = |t_lim: f32| -> (f32, f32, S::F32s, S::F32s) {
+                let (lo, hi) = if positive {
+                    let end = f64::from(bmax_axis) + f64::from(d_axis) * f64::from(t_lim);
+                    (bmin_axis, narrow_up_f32(end))
+                } else {
+                    let end = f64::from(bmin_axis) + f64::from(d_axis) * f64::from(t_lim);
+                    (narrow_down_f32(end), bmax_axis)
+                };
+                (lo, hi, s.splat_f32(lo), s.splat_f32(hi))
+            };
+            let (mut active_lo, mut active_hi, lo0, hi0) = active_bounds(limit);
+            let (mut q_min_x, mut q_max_x) = (
+                s.splat_f32(self.bounds.min.x),
+                s.splat_f32(self.bounds.max.x),
+            );
+            let (mut q_min_y, mut q_max_y) = (
+                s.splat_f32(self.bounds.min.y),
+                s.splat_f32(self.bounds.max.y),
+            );
+            let (mut q_min_z, mut q_max_z) = (
+                s.splat_f32(self.bounds.min.z),
+                s.splat_f32(self.bounds.max.z),
+            );
+            let root_hit = match axis {
+                0 => {
+                    q_min_x = lo0;
+                    q_max_x = hi0;
+                    self.root_bounds.min.x <= active_hi
+                        && self.root_bounds.max.x >= active_lo
+                        && self.root_bounds.min.y <= self.bounds.max.y
+                        && self.root_bounds.max.y >= self.bounds.min.y
+                        && self.root_bounds.min.z <= self.bounds.max.z
+                        && self.root_bounds.max.z >= self.bounds.min.z
+                }
+                1 => {
+                    q_min_y = lo0;
+                    q_max_y = hi0;
+                    self.root_bounds.min.x <= self.bounds.max.x
+                        && self.root_bounds.max.x >= self.bounds.min.x
+                        && self.root_bounds.min.y <= active_hi
+                        && self.root_bounds.max.y >= active_lo
+                        && self.root_bounds.min.z <= self.bounds.max.z
+                        && self.root_bounds.max.z >= self.bounds.min.z
+                }
+                _ => {
+                    q_min_z = lo0;
+                    q_max_z = hi0;
+                    self.root_bounds.min.x <= self.bounds.max.x
+                        && self.root_bounds.max.x >= self.bounds.min.x
+                        && self.root_bounds.min.y <= self.bounds.max.y
+                        && self.root_bounds.max.y >= self.bounds.min.y
+                        && self.root_bounds.min.z <= active_hi
+                        && self.root_bounds.max.z >= active_lo
+                }
+            };
+            if !root_hit {
+                return;
+            }
+            let mut stack = [(0u32, 0.0f32); 96];
+            let mut sp = 0usize;
+            let mut cur_id = 0u32;
+            loop {
+                let i = (cur_id & CHILD_INDEX_MASK) as usize;
+                if cur_id & IS_LEAF_BIT != 0 {
+                    let leaf = &self.leaves[i];
+                    if (check_node_filters || leaf.filter.filters != 0)
+                        && let Some(t) = (self.refine)(leaf.leaf_id)
+                        && t >= 0.0
+                        && t < limit
+                    {
+                        limit = t;
+                        let (lo, hi, vlo, vhi) = active_bounds(limit);
+                        active_lo = lo;
+                        active_hi = hi;
+                        match axis {
+                            0 => {
+                                q_min_x = vlo;
+                                q_max_x = vhi;
+                            }
+                            1 => {
+                                q_min_y = vlo;
+                                q_max_y = vhi;
+                            }
+                            _ => {
+                                q_min_z = vlo;
+                                q_max_z = vhi;
+                            }
+                        }
+                    }
+                } else {
+                    let node = &self.nodes[i];
+                    let hit_x = s.mask_and(
+                        s.cmp_le(s.load_f32s(&node.min_x), q_max_x),
+                        s.cmp_ge(s.load_f32s(&node.max_x), q_min_x),
+                    );
+                    let hit_y = s.mask_and(
+                        s.cmp_le(s.load_f32s(&node.min_y), q_max_y),
+                        s.cmp_ge(s.load_f32s(&node.max_y), q_min_y),
+                    );
+                    let hit_z = s.mask_and(
+                        s.cmp_le(s.load_f32s(&node.min_z), q_max_z),
+                        s.cmp_ge(s.load_f32s(&node.max_z), q_min_z),
+                    );
+                    let mem = s.load_u32s(&node.memberships);
+                    let mem_ok = s.mask_not(s.cmp_eq_u32(s.bit_and_u32(mem, filters), zero_u));
+                    let mut mask =
+                        s.bitmask(s.mask_and(s.mask_and(hit_x, hit_y), s.mask_and(hit_z, mem_ok)));
+                    if mask != 0 {
+                        let rem = mask & (mask - 1);
+                        if rem == 0 {
+                            let k = mask.trailing_zeros() as usize;
+                            let child = node.child_id[k];
+                            if child != EMPTY_SLOT
+                                && (!check_node_filters
+                                    || child & ALL_FILTERS_OPEN_BIT != 0
+                                    || self.node_filters[i][k] & self.filter.memberships != 0)
+                            {
+                                cur_id = child;
+                                continue;
+                            }
+                        } else if rem & (rem - 1) == 0 {
+                            let k0 = mask.trailing_zeros() as usize;
+                            let k1 = rem.trailing_zeros() as usize;
+                            let c0 = node.child_id[k0];
+                            let c1 = node.child_id[k1];
+                            let ok0 = c0 != EMPTY_SLOT
+                                && (!check_node_filters
+                                    || c0 & ALL_FILTERS_OPEN_BIT != 0
+                                    || self.node_filters[i][k0] & self.filter.memberships != 0);
+                            let ok1 = c1 != EMPTY_SLOT
+                                && (!check_node_filters
+                                    || c1 & ALL_FILTERS_OPEN_BIT != 0
+                                    || self.node_filters[i][k1] & self.filter.memberships != 0);
+                            match (ok0, ok1) {
+                                (true, true) => {
+                                    let keys: &[f32; 4] = match (axis, positive) {
+                                        (0, true) => &node.min_x,
+                                        (0, false) => &node.max_x,
+                                        (1, true) => &node.min_y,
+                                        (1, false) => &node.max_y,
+                                        (_, true) => &node.min_z,
+                                        (_, false) => &node.max_z,
+                                    };
+                                    let v0 = keys[k0];
+                                    let v1 = keys[k1];
+                                    let c0_nearer = if positive { v0 <= v1 } else { v0 >= v1 };
+                                    let (near, far, far_key) = if c0_nearer {
+                                        (c0, c1, v1)
+                                    } else {
+                                        (c1, c0, v0)
+                                    };
+                                    debug_assert!(sp < stack.len(), "BVH4 stack overflow");
+                                    if sp < stack.len() {
+                                        stack[sp] = (far, far_key);
+                                        sp += 1;
+                                    }
+                                    cur_id = near;
+                                    continue;
+                                }
+                                (true, false) => {
+                                    cur_id = c0;
+                                    continue;
+                                }
+                                (false, true) => {
+                                    cur_id = c1;
+                                    continue;
+                                }
+                                (false, false) => {}
+                            }
+                        } else {
+                            let keys: &[f32; 4] = match (axis, positive) {
+                                (0, true) => &node.min_x,
+                                (0, false) => &node.max_x,
+                                (1, true) => &node.min_y,
+                                (1, false) => &node.max_y,
+                                (_, true) => &node.min_z,
+                                (_, false) => &node.max_z,
+                            };
+                            let start = sp;
+                            while mask != 0 {
+                                let k = mask.trailing_zeros() as usize;
+                                mask &= mask - 1;
+                                let child = node.child_id[k];
+                                if child == EMPTY_SLOT
+                                    || (check_node_filters
+                                        && child & ALL_FILTERS_OPEN_BIT == 0
+                                        && self.node_filters[i][k] & self.filter.memberships == 0)
+                                {
+                                    continue;
+                                }
+                                let key = keys[k];
+                                debug_assert!(sp < stack.len(), "BVH4 stack overflow");
+                                if sp < stack.len() {
+                                    // Push farthest first so nearest sits on top of stack.
+                                    let mut j = sp;
+                                    while j > start
+                                        && if positive {
+                                            stack[j - 1].1 < key
+                                        } else {
+                                            stack[j - 1].1 > key
+                                        }
+                                    {
+                                        stack[j] = stack[j - 1];
+                                        j -= 1;
+                                    }
+                                    stack[j] = (child, key);
+                                    sp += 1;
+                                }
+                            }
+                            if sp > start {
+                                sp -= 1;
+                                cur_id = stack[sp].0;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                loop {
+                    if sp == 0 {
+                        return;
+                    }
+                    sp -= 1;
+                    let (id, key) = stack[sp];
+                    if if positive {
+                        key <= active_hi
+                    } else {
+                        key >= active_lo
+                    } {
+                        cur_id = id;
+                        break;
+                    }
+                }
+            }
+        }
+
+        // General 3D Minkowski-inflated 4-wide SIMD slab sweep.
+        let prepared = PreparedSweep3d::new(s, self.bounds, dir, self.root_bounds);
+        let mut limit = padded_limit(self.max_t);
+        let mut limit_v = s.splat_f32(limit);
+        let mut stack = [(0u32, 0.0f32); 96];
+        let mut sp = 0usize;
+        let mut cur_id = 0u32;
+        loop {
+            let i = (cur_id & CHILD_INDEX_MASK) as usize;
+            if cur_id & IS_LEAF_BIT != 0 {
+                let leaf = &self.leaves[i];
+                if (check_node_filters || leaf.filter.filters != 0)
+                    && let Some(t) = (self.refine)(leaf.leaf_id)
+                    && t >= 0.0
+                    && t < limit
+                {
+                    let next = padded_limit(t);
+                    if next < limit {
+                        limit = next;
+                        limit_v = s.splat_f32(limit);
+                    }
+                }
+            } else {
+                let node = &self.nodes[i];
+                let (mut mask, t) = sweep_node_prepared(s, node, prepared, filters, limit_v);
+                if mask != 0 {
+                    let rem = mask & (mask - 1);
+                    if rem == 0 {
+                        let k = mask.trailing_zeros() as usize;
+                        let child = node.child_id[k];
+                        if child != EMPTY_SLOT
+                            && (!check_node_filters
+                                || child & ALL_FILTERS_OPEN_BIT != 0
+                                || self.node_filters[i][k] & self.filter.memberships != 0)
+                        {
+                            cur_id = child;
+                            continue;
+                        }
+                    } else {
+                        let mut entries = [0.0; 4];
+                        s.store_f32s(t, &mut entries);
+                        let start = sp;
+                        while mask != 0 {
+                            let k = mask.trailing_zeros() as usize;
+                            mask &= mask - 1;
+                            let child = node.child_id[k];
+                            if child == EMPTY_SLOT
+                                || (check_node_filters
+                                    && child & ALL_FILTERS_OPEN_BIT == 0
+                                    && self.node_filters[i][k] & self.filter.memberships == 0)
+                            {
+                                continue;
+                            }
+                            debug_assert!(sp < stack.len(), "BVH4 stack overflow");
+                            if sp < stack.len() {
+                                let mut j = sp;
+                                while j > start && stack[j - 1].1 < entries[k] {
+                                    stack[j] = stack[j - 1];
+                                    j -= 1;
+                                }
+                                stack[j] = (child, entries[k]);
+                                sp += 1;
+                            }
+                        }
+                        if sp > start {
+                            sp -= 1;
+                            cur_id = stack[sp].0;
+                            continue;
+                        }
+                    }
+                }
+            }
+            loop {
+                if sp == 0 {
+                    return;
+                }
+                sp -= 1;
+                let (id, entry) = stack[sp];
+                if entry <= limit {
+                    cur_id = id;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+pub(super) struct AabbSweepQuery3d<'a, F> {
+    pub(super) nodes: &'a [Bvh4Node3d],
+    pub(super) node_filters: &'a [[u32; 4]],
+    pub(super) leaves: &'a [Bvh4Leaf3d],
+    pub(super) root_bounds: Aabb3,
+    pub(super) bounds: Aabb3,
+    pub(super) dir: Vec3,
+    pub(super) max_t: f32,
+    pub(super) filter: CollisionFilter,
+    pub(super) leaf_eval: &'a mut F,
+}
+
+impl<F> Simd4Dispatch for AabbSweepQuery3d<'_, F>
+where
+    F: FnMut(&Bvh4Leaf3d, f32, f32) -> Option<f32>,
+{
+    type Output = Option<RayHit3d>;
+
+    #[inline(always)]
+    fn call<S: Simd4>(self, s: S) -> Self::Output {
+        let q_filters = s.splat_u32(self.filter.filters);
+        let prepared = PreparedSweep3d::new(s, self.bounds, self.dir, self.root_bounds);
+        let mut best: Option<RayHit3d> = None;
+        let mut best_t = self.max_t;
+        let mut best_t_pad = padded_limit(best_t);
+        let mut best_t_pad_v = s.splat_f32(best_t_pad);
+
+        let mut stack = [(0usize, 0.0f32); 96];
+        let mut sp = 1usize;
+        stack[0] = (0, 0.0);
+
+        while sp > 0 {
+            sp -= 1;
+            let (node_idx, node_t) = stack[sp];
+            if node_t > best_t_pad {
+                continue;
+            }
+
+            let node = &self.nodes[node_idx];
+            let (mask, t_enter) = sweep_node_prepared(s, node, prepared, q_filters, best_t_pad_v);
+            if mask == 0 {
+                continue;
+            }
+
+            let mut t_arr = [0.0f32; 4];
+            s.store_f32s(t_enter, &mut t_arr);
+
+            let mut child_hits = [(0usize, 0.0f32); 4];
+            let mut child_count = 0usize;
+
+            let mut m = mask;
+            while m != 0 {
+                let slot = m.trailing_zeros() as usize;
+                m &= m - 1;
+                let cid = node.child_id[slot];
+                if cid == EMPTY_SLOT {
+                    continue;
+                }
+                if (cid & ALL_FILTERS_OPEN_BIT) == 0
+                    && (self.node_filters[node_idx][slot] & self.filter.memberships) == 0
+                {
+                    continue;
+                }
+                let entry_t = t_arr[slot];
+                if entry_t > best_t_pad {
+                    continue;
+                }
+                if (cid & IS_LEAF_BIT) != 0 {
+                    let leaf = &self.leaves[(cid & CHILD_INDEX_MASK) as usize];
+                    if let Some(hit_t) = (self.leaf_eval)(leaf, entry_t, best_t)
+                        && hit_t >= 0.0
+                        && hit_t <= best_t
+                    {
+                        let is_better = match best {
+                            None => true,
+                            Some(prev) => {
+                                hit_t < prev.t
+                                    || (hit_t == prev.t
+                                        && (leaf.tie_key, leaf.leaf_id)
+                                            < (prev.tie_key, prev.leaf_id))
+                            }
+                        };
+                        if is_better {
+                            let canon_t = canonicalize_zero_f32(hit_t);
+                            best_t = canon_t;
+                            best_t_pad = padded_limit(canon_t);
+                            best_t_pad_v = s.splat_f32(best_t_pad);
+                            best = Some(RayHit3d {
+                                t: canon_t,
+                                leaf_id: leaf.leaf_id,
+                                tie_key: leaf.tie_key,
+                            });
+                        }
+                    }
+                } else {
+                    child_hits[child_count] = ((cid & CHILD_INDEX_MASK) as usize, entry_t);
+                    child_count += 1;
+                }
+            }
+
+            for i in 1..child_count {
+                let key = child_hits[i];
+                let mut j = i;
+                while j > 0 && child_hits[j - 1].1 < key.1 {
+                    child_hits[j] = child_hits[j - 1];
+                    j -= 1;
+                }
+                child_hits[j] = key;
+            }
+            for item in child_hits.iter().take(child_count) {
+                if item.1 <= best_t_pad {
+                    debug_assert!(sp < stack.len(), "BVH4 stack overflow");
+                    if sp < stack.len() {
+                        stack[sp] = *item;
+                        sp += 1;
+                    }
+                }
+            }
+        }
+        best
+    }
+}
+
 struct RayQuery3d<'a, F> {
     tree: &'a Bvh4Tree3d,
     ray: Ray3d,
@@ -1355,6 +2245,217 @@ mod tests {
             .expect("expected 50 km far ray hit");
         assert_eq!(hit.leaf_id, 1, "nearer 2.000 m leaf must beat 2.001 m leaf");
         assert!(abs_f64(hit.t - 50_002.0) < 1.0e-4, "t={}", hit.t);
+    }
+
+    fn brute_force_sweep_entry(bounds: Aabb3, dir: Vec3, max_t: f32, leaf: Aabb3) -> Option<f64> {
+        let mut enter = 0.0_f64;
+        let mut exit = f64::from(max_t);
+        for (q_lo, q_hi, d, b_lo, b_hi) in [
+            (bounds.min.x, bounds.max.x, dir.x, leaf.min.x, leaf.max.x),
+            (bounds.min.y, bounds.max.y, dir.y, leaf.min.y, leaf.max.y),
+            (bounds.min.z, bounds.max.z, dir.z, leaf.min.z, leaf.max.z),
+        ] {
+            let lo = f64::from(b_lo) - f64::from(q_hi);
+            let hi = f64::from(b_hi) - f64::from(q_lo);
+            if abs_f32(d) <= 1.0e-20 {
+                if lo > 0.0 || hi < 0.0 {
+                    return None;
+                }
+            } else {
+                let d64 = f64::from(d);
+                let (t0, t1) = if d64 > 0.0 {
+                    (lo / d64, hi / d64)
+                } else {
+                    (hi / d64, lo / d64)
+                };
+                enter = max_f64(enter, t0);
+                exit = min_f64(exit, t1);
+                if enter > exit {
+                    return None;
+                }
+            }
+        }
+        Some(enter)
+    }
+
+    #[test]
+    fn aabb_sweep_matches_brute_force_oracle_across_axial_diagonal_stationary_and_filters() {
+        let mut rng = 0x5EED_C495_3D01_u64;
+        let mut leaves = Vec::new();
+        for id in 0..128u32 {
+            let p = Vec3::new(
+                rand_f32(&mut rng, -25.0, 25.0),
+                rand_f32(&mut rng, -25.0, 25.0),
+                rand_f32(&mut rng, -25.0, 25.0),
+            );
+            let h = Vec3::new(
+                rand_f32(&mut rng, 0.3, 2.0),
+                rand_f32(&mut rng, 0.3, 2.0),
+                rand_f32(&mut rng, 0.3, 2.0),
+            );
+            let mem = 1u32 << (id % 6);
+            let fil = match id % 7 {
+                0 => 0,
+                1 => u32::MAX,
+                _ => (1u32 << (id % 6)) | (1u32 << ((id + 2) % 6)),
+            };
+            leaves.push(Bvh4Leaf3d {
+                bounds: Aabb3::new(p - h, p + h),
+                leaf_id: id,
+                tie_key: u64::from(id) * 13 + 7,
+                filter: CollisionFilter::new(mem, fil),
+            });
+        }
+        let tree = Bvh4Tree3d::build_sah(leaves.clone());
+        let dirs = [
+            Vec3::new(0.0, -30.0, 0.0),
+            Vec3::new(0.0, 30.0, 0.0),
+            Vec3::new(25.0, 0.0, 0.0),
+            Vec3::new(-25.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 20.0),
+            Vec3::new(0.0, 0.0, -20.0),
+            Vec3::new(15.0, -18.0, 9.0),
+            Vec3::new(-12.0, -7.0, -14.0),
+            Vec3::ZERO,
+        ];
+        let filters = [
+            CollisionFilter::ALL,
+            CollisionFilter::new(1 << 2, (1 << 2) | (1 << 4)),
+            CollisionFilter::new(1 << 0, 1 << 0),
+        ];
+
+        for (case_idx, &dir) in dirs.iter().enumerate() {
+            for &filter in &filters {
+                let c = Vec3::new(
+                    rand_f32(&mut rng, -15.0, 15.0),
+                    rand_f32(&mut rng, -15.0, 15.0),
+                    rand_f32(&mut rng, -15.0, 15.0),
+                );
+                let ext = Vec3::new(0.25, 0.45, 0.25);
+                let qbox = Aabb3::new(c - ext, c + ext);
+                let max_t = if case_idx == dirs.len() - 1 { 0.0 } else { 1.0 };
+
+                let mut oracle: Option<(f64, u64, u32)> = None;
+                for leaf in &leaves {
+                    if !leaf.filter.matches(filter) {
+                        continue;
+                    }
+                    if let Some(t) = brute_force_sweep_entry(qbox, dir, max_t, leaf.bounds) {
+                        let cand = (t, leaf.tie_key, leaf.leaf_id);
+                        if oracle.is_none_or(|prev| {
+                            cand.0
+                                .total_cmp(&prev.0)
+                                .then((cand.1, cand.2).cmp(&(prev.1, prev.2)))
+                                .is_lt()
+                        }) {
+                            oracle = Some(cand);
+                        }
+                    }
+                }
+
+                let eval = |leaf: &Bvh4Leaf3d, _entry: f32, best_t: f32| -> Option<f32> {
+                    let t = brute_force_sweep_entry(qbox, dir, best_t, leaf.bounds)?;
+                    let tf = narrow_down_f32(t);
+                    (tf <= best_t).then_some(tf)
+                };
+                let hit_s = tree.cast_aabb_sweep(qbox, dir, max_t, filter, SimdMode::Scalar4, eval);
+                let hit_w = tree.cast_aabb_sweep(qbox, dir, max_t, filter, SimdMode::Wide4, eval);
+                assert_eq!(hit_s, hit_w, "Scalar4 vs Wide4 mismatch on case {case_idx}");
+
+                // Verify visit_aabb_sweep_closest finds the exact same winner as oracle.
+                let mut visit_best_s: Option<(f64, u64, u32)> = None;
+                let mut visit_best_w: Option<(f64, u64, u32)> = None;
+                for (mode, dst) in [
+                    (SimdMode::Scalar4, &mut visit_best_s),
+                    (SimdMode::Wide4, &mut visit_best_w),
+                ] {
+                    tree.visit_aabb_sweep_closest(qbox, dir, max_t, filter, mode, |id| {
+                        let leaf = &leaves[id as usize];
+                        assert!(leaf.filter.matches(filter));
+                        let t = brute_force_sweep_entry(qbox, dir, max_t, leaf.bounds)?;
+                        let cand = (t, leaf.tie_key, leaf.leaf_id);
+                        if dst.is_none_or(|prev| {
+                            cand.0
+                                .total_cmp(&prev.0)
+                                .then((cand.1, cand.2).cmp(&(prev.1, prev.2)))
+                                .is_lt()
+                        }) {
+                            *dst = Some(cand);
+                        }
+                        dst.map(|b| narrow_up_f32(b.0))
+                    });
+                }
+                assert_eq!(visit_best_s, visit_best_w);
+                assert_eq!(
+                    visit_best_w, oracle,
+                    "visit oracle mismatch on case {case_idx}"
+                );
+                match (hit_w, oracle) {
+                    (None, None) => {}
+                    (Some(h), Some((ot, _, _))) => {
+                        assert!(abs_f64(f64::from(h.t) - ot) <= 1.0e-5, "{h:?} vs {ot}");
+                    }
+                    other => panic!("hit/miss mismatch on case {case_idx}: {other:?}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn aabb_sweep_handles_overflowing_extreme_slabs_and_equidistant_ties() {
+        let lo = 2.0e38;
+        let hi = 3.0e38;
+        let tree = Bvh4Tree3d::build_sah(vec![Bvh4Leaf3d {
+            bounds: Aabb3::new(Vec3::new(-1.0, lo, -1.0), Vec3::new(1.0, hi, 1.0)),
+            leaf_id: 9,
+            tie_key: 0,
+            filter: CollisionFilter::ALL,
+        }]);
+        let qbox = Aabb3::new(
+            Vec3::new(-0.2, -lo - 1.0, -0.2),
+            Vec3::new(0.2, -lo + 1.0, 0.2),
+        );
+        let dir = Vec3::new(1.0e-6, hi, 0.0);
+        for mode in [SimdMode::Scalar4, SimdMode::Wide4] {
+            let hit = tree
+                .cast_aabb_sweep(qbox, dir, 2.0, CollisionFilter::ALL, mode, |_, entry, _| {
+                    Some(entry)
+                })
+                .expect("expected extreme slab sweep hit");
+            assert_eq!(hit.leaf_id, 9);
+            assert!(hit.t.is_finite() && hit.t > 1.0 && hit.t < 2.0);
+        }
+
+        // Equidistant ties must pick the lowest (tie_key, leaf_id).
+        let tied = Bvh4Tree3d::build_sah(vec![
+            Bvh4Leaf3d {
+                bounds: Aabb3::new(Vec3::new(2.0, -1.0, -1.0), Vec3::new(4.0, 1.0, 1.0)),
+                leaf_id: 10,
+                tie_key: 200,
+                filter: CollisionFilter::ALL,
+            },
+            Bvh4Leaf3d {
+                bounds: Aabb3::new(Vec3::new(2.0, -1.0, -1.0), Vec3::new(4.0, 1.0, 1.0)),
+                leaf_id: 20,
+                tie_key: 50,
+                filter: CollisionFilter::ALL,
+            },
+        ]);
+        let q = Aabb3::new(Vec3::splat(-0.5), Vec3::splat(0.5));
+        for mode in [SimdMode::Scalar4, SimdMode::Wide4] {
+            let hit = tied
+                .cast_aabb_sweep(
+                    q,
+                    Vec3::X * 10.0,
+                    1.0,
+                    CollisionFilter::ALL,
+                    mode,
+                    |_, t, _| Some(t),
+                )
+                .expect("expected tied sweep hit");
+            assert_eq!(hit.leaf_id, 20);
+            assert_eq!(hit.t, 0.15);
+        }
     }
 }
 
