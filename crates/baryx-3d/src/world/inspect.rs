@@ -67,6 +67,8 @@ const SHAPE_BOX: u32 = 0x81c784ff;
 const SHAPE_CAPSULE: u32 = 0xba68c8ff;
 const SHAPE_TAPERED: u32 = 0x9575cdff;
 const SHAPE_CYLINDER: u32 = 0x4db6acff;
+const SHAPE_TAPERED_CYLINDER: u32 = 0x26a69aff;
+const SHAPE_EMPTY: u32 = 0xb0bec5ff;
 const SHAPE_HULL: u32 = 0xffd54fff;
 const SHAPE_TRIMESH: u32 = 0xff8a65ff;
 const SHAPE_HEIGHTFIELD: u32 = 0xaed581ff;
@@ -399,6 +401,10 @@ impl<P: WorldPos3> World3dCore<P> {
                             return;
                         }
                     }
+                } else if d.shape.is_empty() {
+                    if !point_in_bounds_3d(clip, tf.p) {
+                        return;
+                    }
                 } else {
                     let shape_aabb = d.shape.compute_aabb(tf);
                     if !aabb_in_bounds_3d(clip, shape_aabb) {
@@ -493,6 +499,23 @@ impl<P: WorldPos3> World3dCore<P> {
                     sink.line(q, y, color);
                     sink.point(p, 4.0, color);
                     sink.point(q, 4.0, color);
+                    if let JointKind3d::Path(pc) = j.kind
+                        && let Some(path) = self.s.paths.get(pc.path_id)
+                    {
+                        let path_tf = Transform3 {
+                            p,
+                            q: a.q * j.frame.local_rot_a,
+                        };
+                        let samples = (path.segment_count() * 8).clamp(8, 256);
+                        let max_t = path.max_fraction();
+                        let mut prev = path_tf.transform_point(path.evaluate(0.0).position);
+                        for s_idx in 1..=samples {
+                            let f = max_t * (s_idx as f32 / samples as f32);
+                            let next = path_tf.transform_point(path.evaluate(f).position);
+                            sink.line(prev, next, color);
+                            prev = next;
+                        }
+                    }
                 }
                 if flags.joint_limits {
                     let qa = a.q * j.frame.local_rot_a;
@@ -660,12 +683,15 @@ impl<P: WorldPos3> World3dCore<P> {
 fn shape_type_color_3d(shape: &Shape3d) -> u32 {
     match shape {
         Shape3d::Scaled(s) => shape_type_color_3d(s.shape()),
+        Shape3d::OffsetCenterOfMass(o) => shape_type_color_3d(o.inner()),
         Shape3d::HalfSpace(_) => SHAPE_HALFSPACE,
         Shape3d::Sphere(_) => SHAPE_SPHERE,
         Shape3d::Box(_) => SHAPE_BOX,
         Shape3d::Capsule(_) => SHAPE_CAPSULE,
         Shape3d::TaperedCapsule(_) => SHAPE_TAPERED,
         Shape3d::Cylinder(_) => SHAPE_CYLINDER,
+        Shape3d::TaperedCylinder(_) => SHAPE_TAPERED_CYLINDER,
+        Shape3d::Empty(_) => SHAPE_EMPTY,
         Shape3d::ConvexHull(_) => SHAPE_HULL,
         Shape3d::TriMesh(_) => SHAPE_TRIMESH,
         Shape3d::HeightField(_) => SHAPE_HEIGHTFIELD,
@@ -917,6 +943,10 @@ fn solid_3d(
     };
     match shape {
         Shape3d::Scaled(s) => solid_3d(s.shape(), tf, color, halfspace_normal_line, sink),
+        Shape3d::OffsetCenterOfMass(o) => {
+            solid_3d(o.inner(), tf, color, halfspace_normal_line, sink)
+        }
+        Shape3d::Empty(_) => {}
         Shape3d::HalfSpace(h) => {
             let p = h.normal * h.offset;
             let x = h
@@ -1017,6 +1047,34 @@ fn solid_3d(
                 tri(b0, t1, b1);
                 tri(top, t1, t0);
                 tri(bot, b0, b1);
+            }
+        }
+        Shape3d::TaperedCylinder(c) => {
+            let sectors = 12usize;
+            let top = Vec3::Y * c.half_height;
+            let bot = -Vec3::Y * c.half_height;
+            let ring_pt = |y: f32, r: f32, sec: usize| -> Vec3 {
+                let (so, co) = sin_cos((sec % sectors) as f32 * (TAU / sectors as f32));
+                Vec3::new(co * r, y, so * r)
+            };
+            for sec in 0..sectors {
+                let next = (sec + 1) % sectors;
+                let b0 = ring_pt(-c.half_height, c.bottom_radius, sec);
+                let b1 = ring_pt(-c.half_height, c.bottom_radius, next);
+                let t0 = ring_pt(c.half_height, c.top_radius, sec);
+                let t1 = ring_pt(c.half_height, c.top_radius, next);
+                if c.top_radius > 0.0 && c.bottom_radius > 0.0 {
+                    tri(b0, t0, t1);
+                    tri(b0, t1, b1);
+                    tri(top, t1, t0);
+                    tri(bot, b0, b1);
+                } else if c.top_radius == 0.0 {
+                    tri(b0, top, b1);
+                    tri(bot, b0, b1);
+                } else {
+                    tri(bot, t0, t1);
+                    tri(top, t1, t0);
+                }
             }
         }
         Shape3d::Capsule(c) => {
@@ -1207,6 +1265,37 @@ fn wire(shape: &Shape3d, tf: Transform3, color: u32, sink: &mut dyn DebugDraw3d)
     let mut line = |a, b| sink.line(tf.transform_point(a), tf.transform_point(b), color);
     match shape {
         Shape3d::Scaled(s) => wire(s.shape(), tf, color, sink),
+        Shape3d::OffsetCenterOfMass(o) => wire(o.inner(), tf, color, sink),
+        Shape3d::Empty(e) => {
+            let c = e.center_of_mass;
+            let r = 0.08;
+            line(c - Vec3::X * r, c + Vec3::X * r);
+            line(c - Vec3::Y * r, c + Vec3::Y * r);
+            line(c - Vec3::Z * r, c + Vec3::Z * r);
+        }
+        Shape3d::TaperedCylinder(c) => {
+            let bot = -Vec3::Y * c.half_height;
+            let top = Vec3::Y * c.half_height;
+            if c.bottom_radius > 0.0 {
+                ring(
+                    bot,
+                    Vec3::X * c.bottom_radius,
+                    Vec3::Z * c.bottom_radius,
+                    &mut line,
+                );
+            }
+            if c.top_radius > 0.0 {
+                ring(
+                    top,
+                    Vec3::X * c.top_radius,
+                    Vec3::Z * c.top_radius,
+                    &mut line,
+                );
+            }
+            for d in [Vec3::X, Vec3::Z, -Vec3::X, -Vec3::Z] {
+                line(bot + d * c.bottom_radius, top + d * c.top_radius);
+            }
+        }
         Shape3d::HalfSpace(h) => {
             let p = h.normal * h.offset;
             let x = h

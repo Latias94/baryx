@@ -75,6 +75,9 @@ impl<P: WorldPos3> State<P> {
         while let Some(id) = cursor {
             let sh = self.shape(id)?;
             cursor = sh.next;
+            if sh.data().shape.is_empty() {
+                continue;
+            }
             let bounds = self.bounds(sh);
             for &pid in &self.ids.planes {
                 let plane = self.shape(pid)?;
@@ -105,6 +108,9 @@ impl<P: WorldPos3> World3dCore<P> {
                 while let Some(id) = cursor {
                     let sh = self.s.by_index(id.index);
                     cursor = sh.next;
+                    if sh.data().shape.is_empty() {
+                        continue;
+                    }
                     if sh.data().filter.matches(desc.filter)
                         && intersects(
                             &body,

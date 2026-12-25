@@ -149,7 +149,7 @@ impl MutableCompoundShape3d {
     /// Adds a fully configured child. Infinite children have no finite local bounds.
     pub fn add_child_desc(&mut self, c: CompoundChild3d) -> Result<CompoundChildId, PhysicsError> {
         c.shape.validate()?;
-        if matches!(c.shape, Shape3d::HalfSpace(_))
+        if matches!(c.shape.baked(), Shape3d::HalfSpace(_) | Shape3d::Empty(_))
             || !(c.density > 0.
                 && c.density.is_finite()
                 && c.friction >= 0.
@@ -337,7 +337,9 @@ impl MutableCompoundShape3d {
         let mut dry_moment = DVec3::ZERO;
         let mut exact = true;
         for (_, c) in self.children() {
-            if c.shape.is_concave() || matches!(c.shape.baked(), Shape3d::HalfSpace(_)) {
+            if c.shape.is_concave()
+                || matches!(c.shape.baked(), Shape3d::HalfSpace(_) | Shape3d::Empty(_))
+            {
                 continue;
             }
             let rel_tf = Transform3 {

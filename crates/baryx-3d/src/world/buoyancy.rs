@@ -263,10 +263,10 @@ impl<P: WorldPos3> World3dCore<P> {
             let slot = self.s.shape(id)?;
             next = slot.next;
             let desc = slot.data();
-            if desc.is_sensor || desc.shape.is_concave() {
+            if desc.is_sensor || desc.shape.is_concave() || desc.shape.is_empty() {
                 continue;
             }
-            if matches!(desc.shape, Shape3d::HalfSpace(_)) {
+            if matches!(desc.shape.baked(), Shape3d::HalfSpace(_)) {
                 continue;
             }
             let part = geom::submerged_volume_relative_3d(
@@ -377,7 +377,7 @@ impl<P: WorldPos3> World3dCore<P> {
                     let sh = self.s.shape(id)?;
                     cursor = sh.next;
                     let d = sh.data();
-                    if d.is_sensor || d.shape.is_concave() {
+                    if d.is_sensor || d.shape.is_concave() || d.shape.is_empty() {
                         continue;
                     }
                     let bounds = d.shape.compute_aabb(Transform3::IDENTITY);

@@ -185,31 +185,171 @@ impl HeightField3d {
         self.blocks = Bvh4Tree3d::try_build_sah(leaves)?;
         for z in 0..h {
             for x in 0..w {
-                for t in 0..2 {
-                    let Some(f) = self.face(x, z, t) else {
-                        continue;
-                    };
-                    let mut adj = if t == 0 {
-                        [(x.wrapping_sub(1), z, 1), (x, z + 1, 1), (x, z, 1)]
-                    } else {
-                        [(x, z, 0), (x + 1, z, 0), (x, z.wrapping_sub(1), 0)]
-                    };
-                    if self.mirrored {
-                        adj.reverse()
-                    }
-                    for (e, (u, v, k)) in adj.into_iter().enumerate() {
-                        if let Some(g) = self.face(u, v, k) {
-                            self.angles[f.id as usize][e] = dihedral(
-                                f.normal,
-                                g.normal,
-                                f.vertices[(e + 1) % 3] - f.vertices[e],
-                            );
-                        }
-                    }
-                }
+                self.recompute_cell_angles(x, z);
             }
         }
         Ok(self)
+    }
+
+    fn recompute_cell_angles(&mut self, x: u32, z: u32) {
+        for t in 0..2 {
+            let Some(f) = self.face(x, z, t) else {
+                continue;
+            };
+            let mut adj = if t == 0 {
+                [(x.wrapping_sub(1), z, 1), (x, z + 1, 1), (x, z, 1)]
+            } else {
+                [(x, z, 0), (x + 1, z, 0), (x, z.wrapping_sub(1), 0)]
+            };
+            if self.mirrored {
+                adj.reverse();
+            }
+            self.angles[f.id as usize] = [0; 3];
+            for (e, (u, v, k)) in adj.into_iter().enumerate() {
+                if let Some(g) = self.face(u, v, k) {
+                    self.angles[f.id as usize][e] =
+                        dihedral(f.normal, g.normal, f.vertices[(e + 1) % 3] - f.vertices[e]);
+                }
+            }
+        }
+    }
+
+    /// Locally updates a rectangular sub-grid of height samples, incrementally refits affected
+    /// dihedral edge angles and 4x4 BVH4 block leaves, and returns the local-space AABB
+    /// enclosing both pre-edit and post-edit affected terrain geometry.
+    pub fn try_modify_samples(
+        &mut self,
+        start_row: u32,
+        start_col: u32,
+        rows: u32,
+        cols: u32,
+        heights: &[f32],
+    ) -> Result<Aabb3, PhysicsError> {
+        use PhysicsError::*;
+        if rows == 0 || cols == 0 {
+            return Err(InvalidParameter);
+        }
+        let end_row = start_row.checked_add(rows).ok_or(InvalidParameter)?;
+        let end_col = start_col.checked_add(cols).ok_or(InvalidParameter)?;
+        if end_row > self.rows || end_col > self.cols {
+            return Err(InvalidParameter);
+        }
+        let expected =
+            usize::try_from(u64::from(rows) * u64::from(cols)).map_err(|_| CapacityExceeded)?;
+        if heights.len() != expected {
+            return Err(InvalidParameter);
+        }
+        for (rz, row_slice) in heights.chunks_exact(cols as usize).enumerate() {
+            let z = start_row + rz as u32;
+            for (cx, &raw_h) in row_slice.iter().enumerate() {
+                if !raw_h.is_finite() {
+                    return Err(NonFinite);
+                }
+                let x = start_col + cx as u32;
+                let h = flush_subnormal_f32(raw_h);
+                let p = Vec3::new(
+                    x as f32 * self.scale.x,
+                    h * self.scale.y,
+                    z as f32 * self.scale.z,
+                )
+                .flush_subnormal();
+                if !(p * 2.0).is_finite() {
+                    return Err(NonFinite);
+                }
+            }
+        }
+
+        // Capture pre-edit local bounds across all vertices of affected cells.
+        let vx_lo = start_col.saturating_sub(1);
+        let vx_hi = end_col.min(self.cols - 1);
+        let vz_lo = start_row.saturating_sub(1);
+        let vz_hi = end_row.min(self.rows - 1);
+        let mut dirty_bounds = Aabb3::EMPTY;
+        for z in vz_lo..=vz_hi {
+            for x in vx_lo..=vx_hi {
+                let p = self.vertex(x, z);
+                dirty_bounds = dirty_bounds.union(Aabb3::new(p, p));
+            }
+        }
+
+        // Write validated heights.
+        for (rz, row_slice) in heights.chunks_exact(cols as usize).enumerate() {
+            let z = (start_row + rz as u32) as usize;
+            let base = z * self.cols as usize + start_col as usize;
+            for (cx, &raw_h) in row_slice.iter().enumerate() {
+                self.heights[base + cx] = flush_subnormal_f32(raw_h);
+            }
+        }
+
+        // Union post-edit vertex bounds into the dirty region.
+        for z in vz_lo..=vz_hi {
+            for x in vx_lo..=vx_hi {
+                let p = self.vertex(x, z);
+                dirty_bounds = dirty_bounds.union(Aabb3::new(p, p));
+            }
+        }
+
+        // Recompute overall grid bounds accurately in a single pass.
+        let w = self.cols - 1;
+        let h_cells = self.rows - 1;
+        let mut min_y = f32::INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for &val in &self.heights {
+            let y = flush_subnormal_f32(val * self.scale.y);
+            min_y = min_f32(min_y, y);
+            max_y = max_f32(max_y, y);
+        }
+        let p00 = self.vertex(0, 0);
+        let p11 = self.vertex(w, h_cells);
+        let min_x = min_f32(p00.x, p11.x);
+        let max_x = max_f32(p00.x, p11.x);
+        let min_z = min_f32(p00.z, p11.z);
+        let max_z = max_f32(p00.z, p11.z);
+        let new_bounds = Aabb3::new(
+            Vec3::new(min_x, min_y, min_z),
+            Vec3::new(max_x, max_y, max_z),
+        );
+        if !(new_bounds.max - new_bounds.min)
+            .length_squared()
+            .is_finite()
+        {
+            return Err(NonFinite);
+        }
+        self.bounds = new_bounds;
+
+        // Recompute dihedral angles only for cells touching the edited vertices plus 1-cell border.
+        let ax_lo = start_col.saturating_sub(2);
+        let ax_hi = end_col.saturating_add(1).min(w);
+        let az_lo = start_row.saturating_sub(2);
+        let az_hi = end_row.saturating_add(1).min(h_cells);
+        for z in az_lo..az_hi {
+            for x in ax_lo..ax_hi {
+                self.recompute_cell_angles(x, z);
+            }
+        }
+
+        // Refit only the affected 4x4 BVH4 block leaves, keeping untouched leaves intact.
+        let bx_lo = (start_col.saturating_sub(1) / BLOCK) * BLOCK;
+        let bx_hi = end_col.min(w);
+        let bz_lo = (start_row.saturating_sub(1) / BLOCK) * BLOCK;
+        let bz_hi = end_row.min(h_cells);
+        let mut leaves = self.blocks.leaves().to_vec();
+        for leaf in &mut leaves {
+            let x = leaf.leaf_id % w;
+            let z = leaf.leaf_id / w;
+            if x >= bx_lo && x < bx_hi && z >= bz_lo && z < bz_hi {
+                let mut b = Aabb3::EMPTY;
+                self.visit_block(leaf.leaf_id, |face| {
+                    for v in face.vertices {
+                        b = b.union(Aabb3::new(v, v));
+                    }
+                });
+                leaf.bounds = b;
+            }
+        }
+        leaves.sort_unstable_by_key(|l| l.tie_key);
+        self.blocks = Bvh4Tree3d::try_build_sah(leaves)?;
+        Ok(dirty_bounds)
     }
     /// Sample row count along Z.
     pub fn rows(&self) -> u32 {

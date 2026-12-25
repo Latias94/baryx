@@ -294,6 +294,30 @@ impl Cylinder3d {
         half_size(self.radius)
     }
 }
+/// Zero-contact, zero-query-hit placeholder shape providing an explicit local center of mass.
+///
+/// Useful as a virtual pivot/anchor on bodies attached to joints without participating in
+/// broadphase, narrowphase, or spatial queries.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct EmptyShape3d {
+    /// Local center of mass for this placeholder shape.
+    pub center_of_mass: Vec3,
+}
+impl EmptyShape3d {
+    /// Constructs a validated empty shape with an explicit local center of mass.
+    pub fn try_new(center_of_mass: Vec3) -> Result<Self, PhysicsError> {
+        let s = Self { center_of_mass };
+        s.validate()?;
+        Ok(s)
+    }
+    /// Revalidates that `center_of_mass` is finite.
+    pub fn validate(&self) -> Result<(), PhysicsError> {
+        if !self.center_of_mass.is_finite() {
+            return Err(PhysicsError::NonFinite);
+        }
+        Ok(())
+    }
+}
 /// User-defined convex core for support-mapped queries.
 pub trait CustomConvexShape3d: Send + Sync {
     /// Extreme point on the local core in the given direction.
@@ -328,15 +352,27 @@ pub enum Shape3d {
     Voxels(Arc<crate::VoxelGrid3d>),
     /// Signed scale baked once into a non-scaled asset.
     Scaled(Arc<crate::ScaledShape3d>),
+    /// Right circular frustum or cone along local Y.
+    TaperedCylinder(crate::TaperedCylinder3d),
+    /// Decorator shifting the computed center of mass without moving collision geometry.
+    OffsetCenterOfMass(Arc<crate::OffsetCenterOfMassShape3d>),
+    /// Zero-contact, zero-query-hit placeholder shape with an explicit local center of mass.
+    Empty(EmptyShape3d),
 }
 impl Shape3d {
     /// Resolves an instance to the geometry used by collision kernels.
     #[inline]
     pub fn baked(&self) -> &Self {
         match self {
-            Self::Scaled(s) => s.shape(),
+            Self::Scaled(s) => s.shape().baked(),
+            Self::OffsetCenterOfMass(o) => o.inner().baked(),
             _ => self,
         }
+    }
+    /// Whether this shape is an [`EmptyShape3d`] placeholder (generates no contacts or query hits).
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        matches!(self.baked(), Self::Empty(_))
     }
     /// World-space bounds after applying the instance transform.
     pub fn world_aabb(&self, tf: Transform3) -> Aabb3 {
@@ -355,6 +391,9 @@ impl Shape3d {
             Self::Box(s) => s.validate(),
             Self::Cylinder(s) => s.validate(),
             Self::Capsule(s) => s.validate(),
+            Self::TaperedCylinder(s) => s.validate(),
+            Self::OffsetCenterOfMass(s) => s.validate(),
+            Self::Empty(s) => s.validate(),
             Self::Scaled(_)
             | Self::HeightField(_)
             | Self::Voxels(_)
@@ -384,7 +423,9 @@ impl Shape3d {
         };
         let q = tf.q;
         let mut bounds = match self {
-            Self::HalfSpace(_) => return Aabb3::EMPTY,
+            Self::HalfSpace(_) | Self::Empty(_) => return Aabb3::EMPTY,
+            Self::OffsetCenterOfMass(o) => return o.inner().compute_aabb(tf),
+            Self::TaperedCylinder(c) => c.rotated_bounds(q),
             Self::TaperedCapsule(c) => around(q.rotate(c.a), Vec3::splat(c.radius_a))
                 .union(around(q.rotate(c.b), Vec3::splat(c.radius_b))),
             Self::Sphere(s) => around(q.rotate(s.center), Vec3::splat(s.radius)),
@@ -465,6 +506,13 @@ impl Shape3d {
         match self {
             Self::HalfSpace(_) => MassProperties3d::default(),
             Self::TaperedCapsule(c) => c.mass(density),
+            Self::TaperedCylinder(c) => c.mass(density),
+            Self::OffsetCenterOfMass(o) => o.mass_properties(density),
+            Self::Empty(e) => MassProperties3d::new(
+                density,
+                e.center_of_mass,
+                SymMat3::from_diagonal(Vec3::splat(density)),
+            ),
             Self::Sphere(s) => {
                 let r = s.radius;
                 let m = density * (4.0 / 3.0) * PI * r * r * r;

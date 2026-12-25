@@ -152,8 +152,10 @@ struct Patches<'a> {
 }
 impl Patches<'_> {
     fn pair(&mut self, a: Instance<'_>, b: Instance<'_>, area: Aabb3) -> Res {
-        if !a.desc.filter.matches(b.desc.filter)
-            || (!matches!(b.desc.shape, Shape3d::HalfSpace(_))
+        if a.desc.shape.is_empty()
+            || b.desc.shape.is_empty()
+            || !a.desc.filter.matches(b.desc.filter)
+            || (!matches!(b.desc.shape.baked(), Shape3d::HalfSpace(_))
                 && !area.intersects(b.desc.shape.compute_aabb(b.pose)))
         {
             return Ok(());
@@ -225,6 +227,13 @@ impl Patches<'_> {
             .points()
             .iter()
             .fold(f32::INFINITY, |v, p| min_f32(v, p.separation));
+        let (friction, restitution) = hooks::combine_material_coeffs(
+            a.desc,
+            sqrt_f32(a.desc.friction),
+            b.desc,
+            sqrt_f32(b.desc.friction),
+            self.policy.combiners,
+        )?;
         let mut edit = SolverContact3d {
             shapes,
             bodies,
@@ -233,8 +242,8 @@ impl Patches<'_> {
             separation: gap,
             enabled: true,
             latch_state: self.passage.get(shapes),
-            friction: sqrt_f32(a.desc.friction) * sqrt_f32(b.desc.friction),
-            restitution: max_f32(a.desc.restitution, b.desc.restitution),
+            friction,
+            restitution,
             tangent_velocity: a.desc.tangent_speed - b.desc.tangent_speed,
         };
         if let Some(h) = self.policy.hooks {
@@ -319,6 +328,9 @@ impl<P: WorldPos3> Trees<P> {
             awake_trees += 1;
             any_self_collision |= e.tree.self_collision();
             for (j, c) in e.shapes.iter().enumerate() {
+                if c.desc.shape.is_empty() {
+                    continue;
+                }
                 let pose = e.tree.link_world_pose(c.link)? * c.desc.local_transform;
                 let b = c.desc.shape.compute_aabb(pose);
                 let bounds = e
@@ -421,7 +433,10 @@ impl<P: WorldPos3> Trees<P> {
                 while let Some(id) = cur {
                     let sh = s.shape(id)?;
                     cur = sh.next;
-                    if sh.data().is_sensor || matches!(sh.data().shape, Shape3d::HalfSpace(_)) {
+                    if sh.data().is_sensor
+                        || matches!(sh.data().shape.baked(), Shape3d::HalfSpace(_))
+                        || sh.data().shape.is_empty()
+                    {
                         continue;
                     }
                     let origin = s.sim(slot).position;
@@ -737,6 +752,19 @@ impl<P: WorldPos3> World3dCore<P> {
                     // If hooks are active, defer waking to `tree_rows` + `wake_tree_contacts`
                     // when shapes already overlap, or skip if hooks reject swept contact.
                     if let Some(h) = hooks {
+                        let (friction, restitution) = match hooks::combine_material_coeffs(
+                            &c.desc,
+                            sqrt_f32(c.desc.friction),
+                            other.data(),
+                            other.sqrt_friction,
+                            self.combiners,
+                        ) {
+                            Ok(pair) => pair,
+                            Err(err) => {
+                                error = Some(err);
+                                return;
+                            }
+                        };
                         let mut edit = SolverContact3d {
                             shapes: [sa, sb],
                             bodies: [ba, bb],
@@ -749,8 +777,8 @@ impl<P: WorldPos3> World3dCore<P> {
                             separation: 0.,
                             enabled: true,
                             latch_state: self.s.passage.get([sa, sb]),
-                            friction: sqrt_f32(c.desc.friction) * sqrt_f32(other.data().friction),
-                            restitution: max_f32(c.desc.restitution, other.data().restitution),
+                            friction,
+                            restitution,
                             tangent_velocity: c.desc.tangent_speed - other.data().tangent_speed,
                         };
                         if edit.normal == Vec3::ZERO {

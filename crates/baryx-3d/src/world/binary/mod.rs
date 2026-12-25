@@ -16,6 +16,7 @@ mod outputs;
 const OUTPUTS: u32 = u32::from_le_bytes(*b"OUTP");
 const SHAPETABLE: u32 = u32::from_le_bytes(*b"SHAP");
 const STATE: u32 = u32::from_le_bytes(*b"STAT");
+const STATE_V04_TAG: u32 = u32::from_le_bytes(*b"SV04");
 const EXTENSIONS: u32 = 0x5458_4545;
 trait BinaryKind {
     const KIND: WorldKind;
@@ -407,6 +408,7 @@ fn decode_state3<P: WorldPos3>(
             entries: Vec::new(),
             tree: Default::default(),
         }),
+        paths: Default::default(),
         queue: Vec::new(),
         watermark: None,
         links,
@@ -494,6 +496,132 @@ mod bindings;
 mod extensions;
 mod validate;
 use foundation::binary::capability;
+fn encode_v04_state<P: WorldPos3>(w: &mut BinaryWriter<'_>, s: &State<P>) -> Res {
+    let has_paths = !s.paths.is_empty();
+    let mut non_default_rules = Vec::new();
+    for i in 0..s.shapes.len() {
+        let Some(sh) = s.shapes.get(i) else {
+            continue;
+        };
+        if let Some(d) = &sh.desc
+            && !sh.id.is_null()
+            && (d.friction_combine_rule != CoefficientCombineRule::DEFAULT_FRICTION
+                || d.restitution_combine_rule != CoefficientCombineRule::DEFAULT_RESTITUTION)
+        {
+            non_default_rules.push((
+                i as u32,
+                d.friction_combine_rule as u8,
+                d.restitution_combine_rule as u8,
+            ));
+        }
+    }
+    let has_rules = !non_default_rules.is_empty();
+    if !has_paths && !has_rules {
+        return Ok(());
+    }
+    w.u32(STATE_V04_TAG)?;
+    w.u32(u32::from(has_paths) | (u32::from(has_rules) << 1))?;
+    if has_paths {
+        pool(w, &s.paths.ids)?;
+        w.u64(s.paths.entries.len() as u64)?;
+        for entry in &s.paths.entries {
+            w.u8(entry.is_some() as u8)?;
+            if let Some(p) = entry {
+                w.u8(p.is_loop() as u8)?;
+                w.u64(p.points().len() as u64)?;
+                for pt in p.points() {
+                    v3w(w, pt.position)?;
+                    v3w(w, pt.tangent)?;
+                    v3w(w, pt.normal)?;
+                }
+            }
+        }
+    }
+    if has_rules {
+        w.u64(non_default_rules.len() as u64)?;
+        for (slot_idx, fric, rest) in non_default_rules {
+            w.u32(slot_idx)?;
+            w.u8(fric)?;
+            w.u8(rest)?;
+        }
+    }
+    Ok(())
+}
+
+fn decode_v04_state<P: WorldPos3>(
+    r: &mut BinaryReader<'_>,
+    l: BinaryLimits,
+    s: &mut State<P>,
+) -> Res {
+    if r.remaining() == 0 {
+        return Ok(());
+    }
+    if r.u32()? != STATE_V04_TAG {
+        return Err(PhysicsError::BinaryMalformed);
+    }
+    let flags = r.u32()?;
+    if flags == 0 || (flags & !3) != 0 {
+        return Err(PhysicsError::BinaryMalformed);
+    }
+    if flags & 1 != 0 {
+        let ids = pool_read(r, l.max_joints.max(1024))?;
+        let n = records(r, l.max_joints.max(1024), 1)?;
+        check(n >= ids.high_water_mark())?;
+        let mut entries = vec_reserve(n)?;
+        let mut live = 0usize;
+        for i in 0..n {
+            let present = flag(r)?;
+            let generation = ids.generation_of(i as u32).unwrap_or(0);
+            check(present == (generation & 1 == 1))?;
+            if present {
+                live += 1;
+                let is_loop = flag(r)?;
+                let pt_count = records(r, l.max_vertices.min(65_536), 36)?;
+                let mut pts = vec_reserve(pt_count)?;
+                for _ in 0..pt_count {
+                    pts.push(PathHermitePoint3d::new(v3r(r)?, v3r(r)?, v3r(r)?));
+                }
+                entries.push(Some(Arc::new(PathConstraintPathHermite3d::try_new(
+                    pts, is_loop,
+                )?)));
+            } else {
+                entries.push(None);
+            }
+        }
+        check(live == ids.live_count())?;
+        let registry = crate::path::PathRegistry { ids, entries };
+        check(!registry.is_empty())?;
+        s.paths = Arc::new(registry);
+    }
+    if flags & 2 != 0 {
+        let n = records(r, l.max_shapes, 6)?;
+        check(n > 0)?;
+        let mut prev_idx: Option<u32> = None;
+        for _ in 0..n {
+            let idx = r.u32()?;
+            check(prev_idx.is_none_or(|p| p < idx))?;
+            prev_idx = Some(idx);
+            let fric =
+                CoefficientCombineRule::from_u8(r.u8()?).ok_or(PhysicsError::BinaryMalformed)?;
+            let rest =
+                CoefficientCombineRule::from_u8(r.u8()?).ok_or(PhysicsError::BinaryMalformed)?;
+            check(
+                fric != CoefficientCombineRule::DEFAULT_FRICTION
+                    || rest != CoefficientCombineRule::DEFAULT_RESTITUTION,
+            )?;
+            let sh = s
+                .shapes
+                .get_mut(idx as usize)
+                .ok_or(PhysicsError::BinaryMalformed)?;
+            check(!sh.id.is_null())?;
+            let desc = sh.desc.as_mut().ok_or(PhysicsError::BinaryMalformed)?;
+            desc.friction_combine_rule = fric;
+            desc.restitution_combine_rule = rest;
+        }
+    }
+    Ok(())
+}
+
 fn capabilities<P: WorldPos3>(s: &State<P>, extensions: bool) -> u32 {
     let mut flags = 0;
     if extensions {
@@ -538,6 +666,7 @@ impl<P: WorldPos3 + BinaryKind> World3dCore<P> {
         }
         bindings::encode(w, &self.s)?;
         self.s.custom.encode(w, registry)?;
+        encode_v04_state(w, &self.s)?;
         let mut payload = Vec::new();
         append_section(&mut payload, META, 1, &meta)?;
         append_section(&mut payload, STATE, 2, &state)?;
@@ -596,6 +725,7 @@ impl<P: WorldPos3 + BinaryKind> World3dCore<P> {
         }
         bindings::decode(r, limits, &mut s)?;
         s.custom = custom::Custom::decode(r, limits, registry, &s)?;
+        decode_v04_state(r, limits, &mut s)?;
         if r.remaining() != 0 || caps != capabilities(&s, BinaryReader::new(ext).u32()? != 0) {
             return Err(PhysicsError::BinaryMalformed);
         }

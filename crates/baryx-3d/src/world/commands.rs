@@ -136,9 +136,9 @@ impl<P: WorldPos3> World3dCore<P> {
                             let mut d = self.s.shape(sid)?.data().clone();
                             d.shape = shape.clone();
                             self.broad.static_wakes.clear();
-                            if matches!(d.shape, Shape3d::HalfSpace(_)) {
+                            if matches!(d.shape.baked(), Shape3d::HalfSpace(_)) {
                                 self.collect_plane_wakes(sim, &d);
-                            } else {
+                            } else if !d.shape.is_empty() {
                                 self.collect_overlaps(
                                     proxy_bounds(&sim, &d, self.s.config.speculative_distance),
                                     d.filter,
@@ -261,7 +261,7 @@ impl<P: WorldPos3> World3dCore<P> {
                             None => sim.head.ok_or(BAD)?,
                         };
                         check(
-                            !matches!(shape, Shape3d::HalfSpace(_))
+                            !matches!(shape.baked(), Shape3d::HalfSpace(_))
                                 || !self
                                     .s
                                     .ids

@@ -528,7 +528,14 @@ fn collide_baked_local(
             let pen = (c.radius + vertex_radius) - dist;
             emit(unit_or(delta, perpendicular(c.b - c.a)), pen)
         }
+        Shape3d::Empty(_) => None,
         Shape3d::TaperedCapsule(c) => {
+            let (q, n, inside) = c.project(p);
+            let dist = (p - q).length();
+            let sd = if inside { -dist } else { dist };
+            emit(n, vertex_radius - sd)
+        }
+        Shape3d::TaperedCylinder(c) => {
             let (q, n, inside) = c.project(p);
             let dist = (p - q).length();
             let sd = if inside { -dist } else { dist };
@@ -624,6 +631,9 @@ fn collide_baked_local(
         }
         Shape3d::Scaled(s) => {
             collide_baked_local(s.shape(), p_f64, p, vertex_radius, triangle_thickness, mode)
+        }
+        Shape3d::OffsetCenterOfMass(o) => {
+            collide_baked_local(o.inner(), p_f64, p, vertex_radius, triangle_thickness, mode)
         }
     }
 }

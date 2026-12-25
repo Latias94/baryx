@@ -2090,7 +2090,7 @@ fn supporting_face_along(
     }
     let inflate = outward_dir * extra_radius;
     match shape.baked() {
-        Shape3d::Sphere(_) | Shape3d::HalfSpace(_) => {}
+        Shape3d::Sphere(_) | Shape3d::HalfSpace(_) | Shape3d::Empty(_) => {}
         Shape3d::Capsule(c) => {
             let axis = c.b - c.a;
             let len = axis.length();
@@ -2140,6 +2140,45 @@ fn supporting_face_along(
                 for &(cx, sy) in &OCT {
                     let local_p = Vec3::Y * cap_y + (u * cx + v * sy) * c.radius;
                     out.push(world(tf, local_p) + inflate);
+                }
+            }
+        }
+        Shape3d::TaperedCylinder(c) => {
+            // Jolt TaperedCylinderShape::GetSupportingFace: 2-point generator when side is
+            // more aligned than caps, else 8-point cap polygon (aligned to tilt beyond 5 deg).
+            let xz_sq = d.x * d.x + d.z * d.z;
+            let y_sq = d.y * d.y;
+            let normal_xz = if xz_sq > 0.0 {
+                Vec3::new(d.x, 0.0, d.z) * (1.0 / sqrt_f32(xz_sq))
+            } else {
+                Vec3::X
+            };
+            let side_n = c.side_normal_from_xz(normal_xz);
+            if abs_f32(side_n.dot(d)) > abs_f32(d.y) {
+                out.push(world(tf, normal_xz * c.top_radius + Vec3::Y * c.half_height) + inflate);
+                out.push(
+                    world(tf, normal_xz * c.bottom_radius - Vec3::Y * c.half_height) + inflate,
+                );
+            } else {
+                let u = if xz_sq > CYLINDER_TILT_ALIGN_TAN_SQ * y_sq {
+                    normal_xz
+                } else {
+                    Vec3::X
+                };
+                if d.y >= 0.0 {
+                    if c.top_radius > 1.0e-3 {
+                        let v = Vec3::new(u.z, 0.0, -u.x);
+                        let cap = Vec3::Y * c.half_height;
+                        for &(cx, sy) in &OCT {
+                            out.push(world(tf, cap + (u * cx + v * sy) * c.top_radius) + inflate);
+                        }
+                    }
+                } else if c.bottom_radius > 1.0e-3 {
+                    let v = Vec3::new(-u.z, 0.0, u.x);
+                    let cap = -Vec3::Y * c.half_height;
+                    for &(cx, sy) in &OCT {
+                        out.push(world(tf, cap + (u * cx + v * sy) * c.bottom_radius) + inflate);
+                    }
                 }
             }
         }
@@ -2457,12 +2496,25 @@ pub fn collide_shapes_3d_with_options(
     {
         return Manifold3d::default();
     }
+    if matches!(a, Shape3d::Empty(_)) || matches!(b, Shape3d::Empty(_)) {
+        return Manifold3d::default();
+    }
     if let Shape3d::TaperedCapsule(c) = a
         && let Some(s) = c.simple()
     {
         return collide_shapes_3d_with_options(&s, ta, b, tb, limit, options, mode);
     }
     if let Shape3d::TaperedCapsule(c) = b
+        && let Some(s) = c.simple()
+    {
+        return collide_shapes_3d_with_options(a, ta, &s, tb, limit, options, mode);
+    }
+    if let Shape3d::TaperedCylinder(c) = a
+        && let Some(s) = c.simple()
+    {
+        return collide_shapes_3d_with_options(&s, ta, b, tb, limit, options, mode);
+    }
+    if let Shape3d::TaperedCylinder(c) = b
         && let Some(s) = c.simple()
     {
         return collide_shapes_3d_with_options(a, ta, &s, tb, limit, options, mode);
@@ -2709,6 +2761,46 @@ fn plane_patch(
                 let cap = Vec3::Y * c.half_height;
                 add(0, v - cap + inflate);
                 add(1, v + cap + inflate);
+            }
+        }
+        Shape3d::TaperedCylinder(c) => {
+            let xz_sq = d.x * d.x + d.z * d.z;
+            let y_sq = d.y * d.y;
+            let normal_xz = if xz_sq > 0.0 {
+                Vec3::new(d.x, 0.0, d.z) * (1.0 / sqrt_f32(xz_sq))
+            } else {
+                Vec3::X
+            };
+            let side_n = c.side_normal_from_xz(normal_xz);
+            if abs_f32(side_n.dot(d)) > abs_f32(d.y) {
+                add(
+                    0,
+                    normal_xz * c.bottom_radius - Vec3::Y * c.half_height + inflate,
+                );
+                add(
+                    1,
+                    normal_xz * c.top_radius + Vec3::Y * c.half_height + inflate,
+                );
+            } else {
+                let (cap_y, cap_r) = if d.y >= 0.0 {
+                    (c.half_height, c.top_radius)
+                } else {
+                    (-c.half_height, c.bottom_radius)
+                };
+                if cap_r <= 1.0e-3 {
+                    add(0, Vec3::Y * cap_y + inflate);
+                } else {
+                    let u = if xz_sq > CYLINDER_TILT_ALIGN_TAN_SQ * y_sq {
+                        normal_xz
+                    } else {
+                        Vec3::X
+                    };
+                    let v = Vec3::new(-u.z, 0.0, u.x);
+                    let end = Vec3::Y * cap_y;
+                    for (i, &(cx, sy)) in OCT.iter().enumerate() {
+                        add(i, end + (u * cx + v * sy) * cap_r + inflate);
+                    }
+                }
             }
         }
         _ => add(0, deepest),
@@ -3049,6 +3141,7 @@ fn convex_interior_point(a: &Shape3d, ta: Transform3) -> Vec3 {
         Shape3d::Sphere(s) => world(ta, s.center),
         Shape3d::Capsule(c) => world(ta, (c.a + c.b) * 0.5),
         Shape3d::TaperedCapsule(c) => world(ta, (c.a + c.b) * 0.5),
+        Shape3d::TaperedCylinder(c) => world(ta, Vec3::Y * (c.center_of_mass_y() as f32)),
         Shape3d::Box(_) | Shape3d::Cylinder(_) => ta.p,
         Shape3d::ConvexHull(h) => world(ta, h.centroid()),
         _ => ta.p,
@@ -3349,7 +3442,7 @@ fn prepared_triangle_patch(
             // Only fall back to face reclipping when overhanging a narrow strip with a
             // face-aligned contact; never turn a lateral outer-edge SAT hit into a deep face push.
             let is_cylinder = matches!(a, Shape3d::Cylinder(_));
-            let is_taper = matches!(a, Shape3d::TaperedCapsule(_));
+            let is_taper = matches!(a, Shape3d::TaperedCapsule(_) | Shape3d::TaperedCylinder(_));
             if !projected_inside
                 && ((poly.is_none() && !is_cylinder && !is_taper && m.normal.dot(n) < 0.995)
                     || m.normal.dot(n) <= 0.5)
@@ -3444,7 +3537,10 @@ fn prepared_triangle_patch(
             }
         } else if matches!(
             a.baked(),
-            Shape3d::TaperedCapsule(_) | Shape3d::ConvexHull(_) | Shape3d::Cylinder(_)
+            Shape3d::TaperedCapsule(_)
+                | Shape3d::TaperedCylinder(_)
+                | Shape3d::ConvexHull(_)
+                | Shape3d::Cylinder(_)
         ) {
             let fa = supporting_face_along(a, ta, m.normal, extra, mode);
             let fb = supporting_tri_face(-m.normal);

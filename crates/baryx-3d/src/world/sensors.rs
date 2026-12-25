@@ -88,8 +88,11 @@ impl<P: WorldPos3> State<P> {
                 while let Some(id) = cursor {
                     let sh = self.shape(id)?;
                     cursor = sh.next;
-                    let a = self.bounds(sh);
                     let d = sh.data();
+                    if d.shape.is_empty() {
+                        continue;
+                    }
+                    let a = self.bounds(sh);
                     let mut add = |i| {
                         let other = self.by_index(i);
                         if other.owner != b.id

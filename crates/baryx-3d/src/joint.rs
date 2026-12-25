@@ -1,5 +1,9 @@
 //! Scalar soft constraints. Joint-frame X is the hinge or slide axis.
-use crate::{BodyId, PhysicsError, body::*};
+use crate::{
+    BodyId, PhysicsError,
+    body::*,
+    path::{PathConstraint3d, PathMotor3d, PathRegistry, PathRotationMode3d},
+};
 use baryx_core::solver_sets::Softness;
 use baryx_foundation::math::*;
 use core::f32::consts::{PI, TAU};
@@ -254,6 +258,8 @@ pub enum JointKind3d {
     Pulley(PulleyJoint3d),
     /// Point-to-point pivot with elliptical swing-cone, twist limits, and optional angular motor.
     SwingTwist(SwingTwistJoint3d),
+    /// Constrains body B's anchor onto a cubic Hermite spline defined in body A's joint frame.
+    Path(PathConstraint3d),
 }
 
 impl JointKind3d {
@@ -511,9 +517,19 @@ impl Joint {
         };
     }
     #[inline]
-    pub(crate) fn solve(&mut self, a: &mut Rigid, b: &mut Rigid, h: f32, phase: Phase) {
+    pub(crate) fn solve(
+        &mut self,
+        a: &mut Rigid,
+        b: &mut Rigid,
+        h: f32,
+        phase: Phase,
+        paths: &PathRegistry,
+    ) {
         let ra = a.state.delta_rot.rotate(self.ra);
         let rb = b.state.delta_rot.rotate(self.rb);
+        if let JointKind3d::Path(pc) = self.kind {
+            return self.solve_path(pc, a, b, ra, rb, h, phase, paths);
+        }
         if matches!(
             self.kind,
             JointKind3d::Gear(_) | JointKind3d::RackAndPinion(_) | JointKind3d::Pulley(_)
@@ -696,6 +712,292 @@ impl Joint {
         b.state.ang_vel += d_wb;
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn solve_path(
+        &mut self,
+        pc: PathConstraint3d,
+        a: &mut Rigid,
+        b: &mut Rigid,
+        ra: Vec3,
+        rb: Vec3,
+        h: f32,
+        phase: Phase,
+        paths: &PathRegistry,
+    ) {
+        let Some(path) = paths.get(pc.path_id) else {
+            return;
+        };
+        let warm = matches!(phase, Phase::Warm);
+        let relax = matches!(phase, Phase::Relax);
+        let qa = a.orientation() * self.frame.local_rot_a;
+        let qb = b.orientation() * self.frame.local_rot_b;
+        let delta_world = self.base + (b.state.delta_pos - a.state.delta_pos) + (rb - ra);
+        let pos_local = qa.inv_rotate(delta_world);
+        let frac = path.closest_point(pos_local, self.phase);
+        self.phase = frac;
+        let sample = path.evaluate(frac);
+
+        let t_world = qa.rotate(sample.tangent).normalize_or_zero();
+        let n_world = qa.rotate(sample.normal).normalize_or_zero();
+        let b_world = qa.rotate(sample.binormal).normalize_or_zero();
+        if t_world == Vec3::ZERO || n_world == Vec3::ZERO || b_world == Vec3::ZERO {
+            return;
+        }
+        // Co-rotating rail lever arm on body A (matches Prismatic):
+        // d/dt(n_world · (p_B + rb - p_A - ra_point)) uses ra_eff = ra + delta_world.
+        let ra_eff = ra + delta_world;
+        let err_world = delta_world - qa.rotate(sample.position);
+
+        // Rigid rails use critically damped high-gain Push (beta = 0.8/h) and bias-free Relax
+        // for sub-millimetre curve tracking with zero velocity energy injection.
+        let s_lin = if self.is_soft() {
+            self.soft
+        } else if relax {
+            Softness::RIGID
+        } else {
+            Softness {
+                bias_rate: 0.8 / h,
+                mass_scale: 1.0,
+                impulse_scale: 0.0,
+            }
+        };
+        let s_ang = if relax && !self.is_soft() {
+            Softness::RIGID
+        } else {
+            self.soft
+        };
+
+        // 1. Coupled 2x2 perpendicular linear rows locking body B's anchor onto the spline.
+        let [dp0, dp1] = if warm {
+            [self.rows[0], self.rows[1]]
+        } else {
+            let rn = response(a, b, ra_eff, rb, n_world);
+            let rbi = response(a, b, ra_eff, rb, b_world);
+            let mass = crate::mass::solve_spd2(SymMat2 {
+                xx: n_world.dot(rn),
+                xy: b_world.dot(rn),
+                yy: b_world.dot(rbi),
+            });
+            let v_rel = b.velocity_at(rb) - a.velocity_at(ra_eff);
+            let rhs0 = n_world.dot(v_rel) + s_lin.bias_rate * n_world.dot(err_world);
+            let rhs1 = b_world.dot(v_rel) + s_lin.bias_rate * b_world.dot(err_world);
+            let dp0 = -(mass.xx * rhs0 + mass.xy * rhs1) * s_lin.mass_scale
+                - self.rows[0] * s_lin.impulse_scale;
+            let dp1 = -(mass.xy * rhs0 + mass.yy * rhs1) * s_lin.mass_scale
+                - self.rows[1] * s_lin.impulse_scale;
+            let n0 = flush_subnormal_f32(self.rows[0] + dp0);
+            let n1 = flush_subnormal_f32(self.rows[1] + dp1);
+            let d0 = n0 - self.rows[0];
+            let d1 = n1 - self.rows[1];
+            self.rows[0] = n0;
+            self.rows[1] = n1;
+            [d0, d1]
+        };
+        apply(a, b, ra_eff, rb, n_world * dp0 + b_world * dp1);
+
+        // 2. Along-path motor or passive tangential friction (stored in self.rows[2]).
+        // Solved before along-path limits so hard path stops always take precedence.
+        if let Some(motor) = pc.motor {
+            match motor {
+                PathMotor3d::Velocity {
+                    target_speed,
+                    max_force,
+                } => {
+                    if max_force > 0.0 {
+                        let cap = max_force * h;
+                        let p = if warm {
+                            self.rows[2] = clamp_f32(self.rows[2], -cap, cap);
+                            self.rows[2]
+                        } else {
+                            let den = t_world.dot(response(a, b, ra_eff, rb, t_world));
+                            if den > 1e-20 && den.is_finite() {
+                                let v_t = t_world.dot(b.velocity_at(rb) - a.velocity_at(ra_eff));
+                                let old = self.rows[2];
+                                let dp = -(v_t - target_speed) / den;
+                                let next = flush_subnormal_f32(clamp_f32(old + dp, -cap, cap));
+                                self.rows[2] = next;
+                                next - old
+                            } else {
+                                0.0
+                            }
+                        };
+                        apply(a, b, ra_eff, rb, t_world * p);
+                    } else {
+                        self.rows[2] = 0.0;
+                    }
+                }
+                PathMotor3d::Position {
+                    target_fraction,
+                    frequency,
+                    damping_ratio,
+                    max_force,
+                } => {
+                    if max_force > 0.0 {
+                        let cap = max_force * h;
+                        let p = if warm {
+                            self.rows[2] = clamp_f32(self.rows[2], -cap, cap);
+                            self.rows[2]
+                        } else {
+                            let den = t_world.dot(response(a, b, ra_eff, rb, t_world));
+                            if den > 1e-20 && den.is_finite() {
+                                let sm = Softness::from_hertz_zeta(frequency, damping_ratio, h);
+                                let v_t = t_world.dot(b.velocity_at(rb) - a.velocity_at(ra_eff));
+                                let arc_err = path.signed_arc_delta(frac, target_fraction)
+                                    + err_world.dot(t_world);
+                                let old = self.rows[2];
+                                let dp = -sm.mass_scale * (v_t + sm.bias_rate * arc_err) / den
+                                    - sm.impulse_scale * old;
+                                let next = flush_subnormal_f32(clamp_f32(old + dp, -cap, cap));
+                                self.rows[2] = next;
+                                next - old
+                            } else {
+                                0.0
+                            }
+                        };
+                        apply(a, b, ra_eff, rb, t_world * p);
+                    } else {
+                        self.rows[2] = 0.0;
+                    }
+                }
+            }
+        } else if pc.max_friction_force > 0.0 {
+            let cap = pc.max_friction_force * h;
+            let p = if warm {
+                self.rows[2] = clamp_f32(self.rows[2], -cap, cap);
+                self.rows[2]
+            } else {
+                let den = t_world.dot(response(a, b, ra_eff, rb, t_world));
+                if den > 1e-20 && den.is_finite() {
+                    let v_t = t_world.dot(b.velocity_at(rb) - a.velocity_at(ra_eff));
+                    let old = self.rows[2];
+                    let dp = -v_t / den;
+                    let next = flush_subnormal_f32(clamp_f32(old + dp, -cap, cap));
+                    self.rows[2] = next;
+                    next - old
+                } else {
+                    0.0
+                }
+            };
+            apply(a, b, ra_eff, rb, t_world * p);
+        } else {
+            self.rows[2] = 0.0;
+        }
+
+        // 3. Along-path fraction limits (stored in self.rows[3]).
+        // Open paths automatically enforce [0, max_fraction] when custom limits are None.
+        let eff_limits = pc
+            .limits
+            .or_else(|| (!path.is_loop()).then_some((0.0, path.max_fraction())));
+        if let Some((lo_f, hi_f)) = eff_limits {
+            let cur_s = path.arc_length_at_fraction(frac) + err_world.dot(t_world);
+            let lo_s = path.arc_length_at_fraction(lo_f);
+            let hi_s = path.arc_length_at_fraction(hi_f);
+            let v_t = t_world.dot(b.velocity_at(rb) - a.velocity_at(ra_eff));
+            let cache = &mut self.rows[3];
+            let mut speculative = false;
+            let (error, lo_imp, hi_imp, target, active) = if lo_f == hi_f {
+                (cur_s - lo_s, -f32::MAX, f32::MAX, 0.0, true)
+            } else {
+                let lower = cur_s - lo_s;
+                let upper = cur_s - hi_s;
+                if lower >= 0.0 && upper <= 0.0 {
+                    if warm {
+                        *cache = 0.0;
+                        (0.0, 0.0, 0.0, 0.0, false)
+                    } else if v_t * h < -lower {
+                        speculative = true;
+                        (0.0, 0.0, f32::MAX, -lower / h, true)
+                    } else if v_t * h > -upper {
+                        speculative = true;
+                        (0.0, -f32::MAX, 0.0, -upper / h, true)
+                    } else if *cache > 0.0 {
+                        speculative = true;
+                        (0.0, 0.0, f32::MAX, -lower / h, true)
+                    } else if *cache < 0.0 {
+                        speculative = true;
+                        (0.0, -f32::MAX, 0.0, -upper / h, true)
+                    } else {
+                        (0.0, 0.0, 0.0, 0.0, false)
+                    }
+                } else if lower < 0.0 {
+                    (lower, 0.0, f32::MAX, 0.0, true)
+                } else {
+                    (upper, -f32::MAX, 0.0, 0.0, true)
+                }
+            };
+            if active {
+                if warm {
+                    *cache = clamp_f32(*cache, lo_imp, hi_imp);
+                }
+                let mut p = *cache;
+                if !warm {
+                    let den = t_world.dot(response(a, b, ra_eff, rb, t_world));
+                    if den > 1e-20 && den.is_finite() {
+                        let c = if speculative { Softness::RIGID } else { s_lin };
+                        let dp = -c.mass_scale * (v_t - target + c.bias_rate * error) / den
+                            - c.impulse_scale * p;
+                        *cache = flush_subnormal_f32(clamp_f32(p + dp, lo_imp, hi_imp));
+                        p = *cache - p;
+                    } else {
+                        p = 0.0;
+                    }
+                }
+                apply(a, b, ra_eff, rb, t_world * p);
+            }
+        } else {
+            self.rows[3] = 0.0;
+        }
+
+        // 4. Optional rotational alignment to path frame (tangent, normal, binormal).
+        let angular_k = a.inv_i + b.inv_i;
+        match pc.rotation_mode {
+            PathRotationMode3d::Free => {
+                self.angular = Vec3::ZERO;
+                self.rows[4] = 0.0;
+                self.rows[5] = 0.0;
+            }
+            PathRotationMode3d::Tangent => {
+                self.angular = Vec3::ZERO;
+                let q_path = qa * sample.rotation();
+                let (axes_2, errs_2) = hinge_perpendicular_rows(q_path, qb);
+                let mut pair = [self.rows[4], self.rows[5]];
+                solve_angular_pair_2x2(a, b, angular_k, axes_2, errs_2, &mut pair, warm, s_ang);
+                self.rows[4] = pair[0];
+                self.rows[5] = pair[1];
+            }
+            PathRotationMode3d::Normal => {
+                self.angular = Vec3::ZERO;
+                let q_path = qa * sample.rotation();
+                let (axes_2, errs_2) = hinge_perpendicular_rows(
+                    hinge_frame_for_axis(q_path, 1),
+                    hinge_frame_for_axis(qb, 1),
+                );
+                let mut pair = [self.rows[4], self.rows[5]];
+                solve_angular_pair_2x2(a, b, angular_k, axes_2, errs_2, &mut pair, warm, s_ang);
+                self.rows[4] = pair[0];
+                self.rows[5] = pair[1];
+            }
+            PathRotationMode3d::FullyConstrained => {
+                self.rows[4] = 0.0;
+                self.rows[5] = 0.0;
+                let q_path = qa * sample.rotation();
+                let p = if warm {
+                    self.angular
+                } else {
+                    let ang_mass = crate::mass::solve_spd3(angular_k);
+                    let w = b.state.ang_vel - a.state.ang_vel;
+                    let err = angular_error(q_path, qb);
+                    let dp = ang_mass.mul_vec3(w + q_path.rotate(err) * s_ang.bias_rate)
+                        * (-s_ang.mass_scale)
+                        - self.angular * s_ang.impulse_scale;
+                    self.angular = (self.angular + dp).flush_subnormal();
+                    dp
+                };
+                torque(a, b, p);
+            }
+        }
+    }
+
     // Reconstruct the final resultant in the same row bases as the solver.
     // A drive and a limit can oppose one another on the same coordinate.
     pub(crate) fn reaction(&self, linear: Vec3, qa: Quat, qb: Quat) -> (f32, f32) {
@@ -707,6 +1009,17 @@ impl Joint {
             Gear(g) => (0., magnitude * max_f32(1., abs_f32(g.ratio))),
             RackAndPinion(p) => (magnitude, magnitude * p.pitch_radius),
             Pulley(p) => (magnitude * max_f32(1., p.ratio), 0.),
+            Path(pc) => {
+                let lin = Vec3::new(r[2] + r[3], r[0], r[1]).length();
+                let ang = match pc.rotation_mode {
+                    PathRotationMode3d::Free => 0.0,
+                    PathRotationMode3d::Tangent | PathRotationMode3d::Normal => {
+                        Vec3::new(r[4], r[5], 0.0).length()
+                    }
+                    PathRotationMode3d::FullyConstrained => self.angular.length(),
+                };
+                (lin, ang)
+            }
             Prismatic(..) => (
                 Vec3::new(r[0] + r[6], r[1], r[2]).length(),
                 self.angular.length(),
@@ -1855,6 +2168,11 @@ impl JointDesc3d {
     ) -> Self {
         Self::new(a, b, frame, JointKind3d::SwingTwist(settings))
     }
+    /// Construct a [`PathConstraint3d`] binding body B's joint anchor onto a spline registered in
+    /// the world and expressed in body A's joint frame.
+    pub fn path(a: BodyId, b: BodyId, frame: JointFrame3d, settings: PathConstraint3d) -> Self {
+        Self::new(a, b, frame, JointKind3d::Path(settings))
+    }
     /// Construct a native SwingTwist joint from local anchors and `(twist, plane)` axis pairs.
     #[allow(clippy::too_many_arguments)]
     pub fn swing_twist_from_axes(
@@ -1905,6 +2223,9 @@ impl JointDesc3d {
                 if let Some(m) = &mut st.motor {
                     m.target_orientation = rotation(m.target_orientation)?;
                 }
+            }
+            Path(pc) => {
+                pc.validate_basic()?;
             }
             _ => {}
         }
@@ -1974,12 +2295,13 @@ impl JointDesc3d {
                             && spring_finite(m.twist)
                     })
             }
+            Path(_) => true,
         })?;
         check(match self.kind {
             Gear(g) => g.ratio != 0.,
             RackAndPinion(r) => r.pitch_radius > 0.,
             Pulley(p) => p.ratio > 0. && p.max_length >= 0.,
-            Spherical | Fixed => true,
+            Spherical | Fixed | Path(_) => true,
             Distance(l, u) => l >= 0.0 && u > 0.0 && bounds((l, u), false),
             Revolute(b, d) | Prismatic(b, d) => {
                 b.is_none_or(|v| bounds(v, matches!(self.kind, Revolute(..))))
@@ -2020,6 +2342,7 @@ impl JointDesc3d {
         body_b: &BodySim3d<P>,
         phase: f32,
         tol: f32,
+        paths: &PathRegistry,
     ) -> bool {
         let (qa, qb) = (body_a.rotation, body_b.rotation);
         let gap = body_b.position.sub_to_f32(body_a.position);
@@ -2141,6 +2464,66 @@ impl JointDesc3d {
                     ),
                 }
             }),
+            Path(pc) => {
+                let Some(path) = paths.get(pc.path_id) else {
+                    return false;
+                };
+                let frac = path.closest_point(x, phase);
+                let sample = path.evaluate(frac);
+                let off = x - sample.position;
+                let perp_sq = off.dot(sample.normal) * off.dot(sample.normal)
+                    + off.dot(sample.binormal) * off.dot(sample.binormal);
+                if perp_sq > tol * tol {
+                    return true;
+                }
+                if let Some(motor) = pc.motor {
+                    match motor {
+                        PathMotor3d::Velocity {
+                            target_speed,
+                            max_force,
+                        } if max_force > 0.0 && target_speed != 0.0 => return true,
+                        PathMotor3d::Position {
+                            target_fraction,
+                            max_force,
+                            ..
+                        } if max_force > 0.0
+                            && abs_f32(path.signed_arc_delta(frac, target_fraction)) > tol =>
+                        {
+                            return true;
+                        }
+                        _ => {}
+                    }
+                }
+                let eff_limits = pc
+                    .limits
+                    .or_else(|| (!path.is_loop()).then_some((0.0, path.max_fraction())));
+                if let Some((lo_f, hi_f)) = eff_limits {
+                    let cur_s = path.arc_length_at_fraction(frac) + off.dot(sample.tangent);
+                    let lo_s = path.arc_length_at_fraction(lo_f);
+                    let hi_s = path.arc_length_at_fraction(hi_f);
+                    if cur_s < lo_s - tol || cur_s > hi_s + tol {
+                        return true;
+                    }
+                }
+                let q_path = a * sample.rotation();
+                match pc.rotation_mode {
+                    PathRotationMode3d::Free => false,
+                    PathRotationMode3d::Tangent => {
+                        let (_, [c0, c1]) = hinge_perpendicular_rows(q_path, b);
+                        c0 * c0 + c1 * c1 > tol * tol
+                    }
+                    PathRotationMode3d::Normal => {
+                        let (_, [c0, c1]) = hinge_perpendicular_rows(
+                            hinge_frame_for_axis(q_path, 1),
+                            hinge_frame_for_axis(b, 1),
+                        );
+                        c0 * c0 + c1 * c1 > tol * tol
+                    }
+                    PathRotationMode3d::FullyConstrained => {
+                        angular_error(q_path, b).length_squared() > tol * tol
+                    }
+                }
+            }
         }
     }
 }
@@ -2166,7 +2549,7 @@ mod tests {
             b.state.lin_vel = Vec3::Y;
             let mut j = Joint::new(Default::default(), kind);
             j.prepare(Vec3::X, &a, &b, 0.01);
-            j.solve(&mut a, &mut b, 0.01, Phase::Push);
+            j.solve(&mut a, &mut b, 0.01, Phase::Push, &PathRegistry::default());
             assert_eq!(j.rows, [0.; 7]);
             assert_eq!(b.state.lin_vel, Vec3::Y);
         }
@@ -2204,7 +2587,7 @@ mod tests {
             };
             j.rows[0] = sign;
             j.prepare(Vec3::X * (sign * 2.), &a, &b, 0.01);
-            j.solve(&mut a, &mut b, 0.01, Phase::Warm);
+            j.solve(&mut a, &mut b, 0.01, Phase::Warm, &PathRegistry::default());
             assert_eq!(j.rows[0], 0.);
             assert_eq!(b.state.lin_vel, Vec3::ZERO);
         }

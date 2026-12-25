@@ -48,6 +48,15 @@ struct Contact {
     paired: bool,
     coupling: [f32; 2],
 }
+#[inline]
+pub(super) fn meets_hit_event_threshold(cfg: SolverConfig, speed: f32) -> bool {
+    if cfg.hit_event_speed_threshold > 0.0 {
+        speed >= cfg.hit_event_speed_threshold
+    } else {
+        speed > cfg.restitution_threshold
+    }
+}
+
 fn rolling_skin_radius(shape: &Shape3d) -> f32 {
     match shape.baked() {
         Shape3d::Sphere(s) => s.radius,
@@ -1071,6 +1080,7 @@ trait SideA<S: Simd, C: ContactMass<S>> {
     fn rel_vel(&self, b: &ContactBody<S, C>, ra: V<S>, rb: V<S>) -> V<S>;
     fn rel_w(&self, b_w: V<S>) -> V<S>;
     fn normal_inv_mass(&self, b: &ContactBody<S, C>, n: V<S>) -> X<S>;
+    fn point_normal_inv_mass(&self, b: &ContactBody<S, C>, n: V<S>, ra: V<S>, rb: V<S>) -> X<S>;
     fn impulse_pair(&mut self, b: &mut ContactBody<S, C>, ra: V<S>, rb: V<S>, p: V<S>);
     fn impulse_pair_masked(
         &mut self,
@@ -1129,6 +1139,11 @@ impl<S: Simd, C: ContactMass<S>> SideA<S, C> for StaticSideA {
     #[inline(always)]
     fn normal_inv_mass(&self, b: &ContactBody<S, C>, n: V<S>) -> X<S> {
         b.m.single_normal_inv_mass(n)
+    }
+    #[inline(always)]
+    fn point_normal_inv_mass(&self, b: &ContactBody<S, C>, n: V<S>, _ra: V<S>, rb: V<S>) -> X<S> {
+        let rbn = rb.cross(n);
+        b.m.single_normal_inv_mass(n) + rbn.dot(b.m.mul_i(rbn))
     }
     #[inline(always)]
     fn impulse_pair(&mut self, b: &mut ContactBody<S, C>, _ra: V<S>, rb: V<S>, p: V<S>) {
@@ -1224,6 +1239,12 @@ impl<S: Simd, C: ContactMass<S>> SideA<S, C> for DynSideA<S, C> {
     #[inline(always)]
     fn normal_inv_mass(&self, b: &ContactBody<S, C>, n: V<S>) -> X<S> {
         self.0.m.normal_inv_mass(b.m, n)
+    }
+    #[inline(always)]
+    fn point_normal_inv_mass(&self, b: &ContactBody<S, C>, n: V<S>, ra: V<S>, rb: V<S>) -> X<S> {
+        let ran = ra.cross(n);
+        let rbn = rb.cross(n);
+        self.0.m.normal_inv_mass(b.m, n) + ran.dot(self.0.m.mul_i(ran)) + rbn.dot(b.m.mul_i(rbn))
     }
     #[inline(always)]
     fn impulse_pair(&mut self, b: &mut ContactBody<S, C>, ra: V<S>, rb: V<S>, p: V<S>) {
@@ -1376,6 +1397,7 @@ pub(super) enum Pass {
     Push,
     Relax,
     Finish,
+    Propagate,
 }
 #[cfg_attr(not(debug_assertions), inline(always))]
 fn solve_anchor_simd<S: Simd, const W: usize>(
@@ -1830,6 +1852,102 @@ fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W: usize>(
         #[inline(always)]
         |p| p.lambda.read(s),
     );
+    if pass == Pass::Propagate {
+        if !c.has_restitution {
+            return;
+        }
+        let Some(cold) = c.cold.as_deref() else {
+            return;
+        };
+        let (da, db, translation) = if pose {
+            (a.rotate_inv(n), b.rotate(n, true), n.dot(a.sub_p(b.p)))
+        } else {
+            (n, n, z)
+        };
+        let mut base = c.base.read(s);
+        if pose && c.has_skin_radius {
+            base = base
+                + cold.rad_b.read(s) * (db.dot(n) - one)
+                + cold.rad_a.read(s) * (da.dot(n) - one);
+        }
+        let gap = Gap {
+            translation,
+            da,
+            db,
+            base,
+        };
+        let thresh = X::splat(s, cfg.restitution_threshold);
+        let e_col = cold.restitution.read(s);
+        let has_e = e_col.gt(z);
+        let mut sum_ra = zero;
+        let mut sum_rb = zero;
+        let mut sum_vn = z;
+        let mut hit_count = z;
+        let mut max_speed = z;
+        let mut any_hit = z.gt(one);
+        for k in 0..count {
+            let live = c.count.read(s).gt(X::splat(s, k as f32));
+            let (x, y) = c.points[k].arms(s);
+            let vn = n.dot(a.rel_vel(b, x, y));
+            let g = gap.at(x, y);
+            let closing = s.mask_and(
+                live,
+                s.mask_and(
+                    has_e,
+                    s.mask_and((-vn).gt(thresh), s.mask_not((g + vn * h).gt(z))),
+                ),
+            );
+            any_hit = s.mask_or(any_hit, closing);
+            let w = one.when(closing, z);
+            sum_ra = sum_ra + x * w;
+            sum_rb = sum_rb + y * w;
+            sum_vn = sum_vn + (-vn).when(closing, z);
+            hit_count = hit_count + w;
+            max_speed = max_speed.max((-vn).when(closing, z));
+        }
+        if !s.any_true(any_hit) {
+            return;
+        }
+        let inv_n = one / hit_count.when(any_hit, one);
+        let avg_ra = sum_ra * inv_n;
+        let avg_rb = sum_rb * inv_n;
+        let avg_speed = sum_vn * inv_n;
+        let k_eff = a.point_normal_inv_mass(b, n, avg_ra, avg_rb);
+        let valid = s.mask_and(any_hit, k_eff.gt(z));
+        if !s.any_true(valid) {
+            return;
+        }
+        let dp = ((one + e_col) * avg_speed / k_eff.when(valid, one))
+            .when(valid, z)
+            .flush();
+        a.impulse_pair_masked(b, avg_ra, avg_rb, n * dp, valid);
+        let dp_l = dp.lanes::<W>();
+        let spd_l = max_speed.lanes::<W>();
+        let valid_l = one.when(valid, z).lanes::<W>();
+        let Some(cold_mut) = c.cold.as_deref_mut() else {
+            return;
+        };
+        for i in 0..W {
+            if !active[i] || valid_l[i] == 0.0 {
+                continue;
+            }
+            c.peak.0[i] = max_f32(c.peak.0[i], dp_l[i]);
+            if c.any_measure {
+                cold_mut.approach.0[i] = max_f32(cold_mut.approach.0[i], spd_l[i]);
+            }
+            for k in 0..count {
+                cold_mut.incoming[k].0[i] = 0.0;
+                c.points[k].lambda.0[i] = 0.0;
+            }
+            c.tangent_u.0[i] = 0.0;
+            c.tangent_v.0[i] = 0.0;
+            c.spin.0[i] = 0.0;
+            if c.has_rolling {
+                cold_mut.roll.set(i, Vec3::ZERO);
+            }
+        }
+        return;
+    }
     if pass == Pass::Finish {
         if iter == 0 {
             if !c.has_restitution {
@@ -3625,10 +3743,19 @@ impl<const W: usize> IslandGroup<W> {
         if s.config.enable_sleeping {
             self.free.resize(self.global.len(), Vec3::ZERO);
         }
+        let s = &s;
+        let paths = s.paths.as_ref();
         macro_rules! prepare {
             ($storage:ident) => {
                 for batch in &mut self.$storage.items[..self.$storage.len] {
-                    batch.prepare::<P, false>(s, broad, budget, prep, false)?;
+                    batch.prepare::<P, false>(
+                        s,
+                        broad,
+                        budget,
+                        prep,
+                        hooks::MaterialCombiners::default(),
+                        false,
+                    )?;
                 }
             };
         }
@@ -3661,6 +3788,7 @@ impl<const W: usize> IslandGroup<W> {
                                     step,
                                     iter,
                                     cfg,
+                                    paths,
                                 },
                             )
                         };
@@ -3706,6 +3834,7 @@ struct LocalPass<'a, const W: usize, D> {
     step: u32,
     iter: u32,
     cfg: SolverConfig,
+    paths: &'a crate::path::PathRegistry,
 }
 impl<const W: usize, D: Rows<W>> SimdDispatch for LocalPass<'_, W, D> {
     type Output = ();
@@ -3719,7 +3848,9 @@ impl<const W: usize, D: Rows<W>> SimdDispatch for LocalPass<'_, W, D> {
             let get = |id| states[decode_state_index(id)];
             let mut a = batch.states.0.map(get);
             let mut b = batch.states.1.map(get);
-            batch.run(s, &mut a, &mut b, self.pass, self.step, self.iter, self.cfg);
+            batch.run(
+                s, &mut a, &mut b, self.pass, self.step, self.iter, self.cfg, self.paths,
+            );
             for i in 0..batch.len {
                 for (id, v) in [(batch.states.0[i], a[i]), (batch.states.1[i], b[i])] {
                     if is_dynamic_state(id) {
@@ -3861,11 +3992,13 @@ impl<const W: usize> Batch<W, Patches<W>> {
         iter: u32,
         cfg: SolverConfig,
     ) {
-        let enabled = |r: Rate| step < r.steps && (pass == Pass::Finish || iter < r.iters);
+        let enabled = |r: Rate| {
+            step < r.steps && (pass == Pass::Finish || pass == Pass::Propagate || iter < r.iters)
+        };
         if self.uniform && !enabled(self.rate[0]) {
             return;
         }
-        if pass == Pass::Finish && iter == 0 && !self.bounce {
+        if ((pass == Pass::Finish && iter == 0) || pass == Pass::Propagate) && !self.bounce {
             return;
         }
         let mut active = [false; W];
@@ -3876,7 +4009,8 @@ impl<const W: usize> Batch<W, Patches<W>> {
         let pose = (pass == Pass::Push && step != 0)
             || pass == Pass::Relax
             || (pass == Pass::Warm && step != 0)
-            || (pass == Pass::Finish && iter != 0);
+            || (pass == Pass::Finish && iter != 0)
+            || (pass == Pass::Propagate && step != 0);
         let mut a = A::gather(s, &self.a, x, pose);
         let mut b = ContactBody::<S, C>::gather(s, &self.b, y, pose);
         let h = self.h.read(s);
@@ -3979,8 +4113,11 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
         step: u32,
         iter: u32,
         cfg: SolverConfig,
+        paths: &crate::path::PathRegistry,
     ) {
-        let enabled = |r: Rate| step < r.steps && (pass == Pass::Finish || iter < r.iters);
+        let enabled = |r: Rate| {
+            step < r.steps && (pass == Pass::Finish || pass == Pass::Propagate || iter < r.iters)
+        };
         if self.uniform && !enabled(self.rate[0]) {
             return;
         }
@@ -4040,7 +4177,7 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                         j.joint[i].angular = Vec3::ZERO;
                         j.joint[i].rows.fill(0.);
                     }
-                    j.joint[i].solve(&mut a, &mut b, self.h.0[i], phase);
+                    j.joint[i].solve(&mut a, &mut b, self.h.0[i], phase, paths);
                     let joint = &mut j.joint[i];
                     if final_relax(i) {
                         joint.advance_phase(&a, &b);
@@ -4202,6 +4339,7 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
         broad: &Broad,
         budget: &[Budget],
         prep: &Preparation<P>,
+        combiners: hooks::MaterialCombiners,
         rebuild: bool,
     ) -> Res {
         let batch = self;
@@ -4331,7 +4469,17 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
             let sha = s.shape(p.shapes[0])?;
             let shb = s.shape(p.shapes[1])?;
             let (da, db) = (sha.data(), shb.data());
-            let friction = sha.sqrt_friction * shb.sqrt_friction;
+            let (friction, restitution) = if CUSTOM {
+                (0.0, 0.0)
+            } else {
+                hooks::combine_material_coeffs(
+                    da,
+                    sha.sqrt_friction,
+                    db,
+                    shb.sqrt_friction,
+                    combiners,
+                )?
+            };
             let ground = sa.body_type() != BodyType::Dynamic || sb.body_type() != BodyType::Dynamic;
             let soft = prep.soft[rate.steps as usize].ok_or(BAD)?[ground as usize];
             // A mesh may promote from one to eight patches at the next tick.
@@ -4357,7 +4505,8 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                 let shapes = (da.shape.baked(), db.shape.baked());
                 let cap = matches!(
                     shapes,
-                    (Shape3d::Cylinder(_), _) | (_, Shape3d::Cylinder(_))
+                    (Shape3d::Cylinder(_) | Shape3d::TaperedCylinder(_), _)
+                        | (_, Shape3d::Cylinder(_) | Shape3d::TaperedCylinder(_))
                 );
                 let corners = matches!(shapes, (Shape3d::Box(_), Shape3d::Box(_)))
                     || m.points[0].feature_id == FeatureId3d::new(1, 0x7f, 0xf0, false);
@@ -4379,7 +4528,7 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                     normal: m.normal,
                     measure: da.enable_hit_events || db.enable_hit_events,
                     friction,
-                    restitution: max_f32(da.restitution, db.restitution),
+                    restitution,
                     rolling: max_f32(da.rolling_resistance, db.rolling_resistance),
                     twist: max_f32(da.twist_resistance, db.twist_resistance),
                     speed: da.tangent_speed - db.tangent_speed,
@@ -4481,6 +4630,7 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
     }
 }
 impl<const W: usize> Pack<W> {
+    #[allow(clippy::too_many_arguments)]
     fn build<P: WorldPos3>(
         &mut self,
         s: &State<P>,
@@ -4489,6 +4639,7 @@ impl<const W: usize> Pack<W> {
         budget: &[Budget],
         scheduler: &dyn TaskScheduler,
         prep: &Preparation<P>,
+        combiners: hooks::MaterialCombiners,
     ) -> Res {
         let rebuild = !self.planned;
         if rebuild {
@@ -4597,7 +4748,8 @@ impl<const W: usize> Pack<W> {
                     scheduler,
                     |_, batches| {
                         for batch in batches {
-                            batch.error = prepare(batch, s, broad, budget, prep, rebuild).err();
+                            batch.error =
+                                prepare(batch, s, broad, budget, prep, combiners, rebuild).err();
                         }
                     },
                 )?;
@@ -4671,7 +4823,7 @@ impl<const W: usize> Pack<W> {
         let mut need_serial_contacts = !parallel;
         if parallel {
             let batches = &self.contacts.items[..self.contacts.len];
-            let threshold = s.config.restitution_threshold;
+            let cfg = s.config;
             let need_serial = ::core::sync::atomic::AtomicBool::new(false);
             for_each_dense_pair(
                 &mut s.contacts.pairs,
@@ -4700,7 +4852,7 @@ impl<const W: usize> Pack<W> {
                                 if !ok
                                     || !peak.is_finite()
                                     || !speed.is_finite()
-                                    || (peak > 0.0 && speed > threshold)
+                                    || (peak > 0.0 && meets_hit_event_threshold(cfg, speed))
                                 {
                                     local_serial = true;
                                 }
@@ -4772,7 +4924,7 @@ impl<const W: usize, D: Rows<W>> Storage<W, D> {
                         continue;
                     }
                     if peak > 0.0
-                        && speed > s.config.restitution_threshold
+                        && meets_hit_event_threshold(s.config, speed)
                         && (s
                             .shape(s.contacts.pairs[k].shapes[0])?
                             .data()
@@ -4866,6 +5018,8 @@ impl<const W: usize, const PASS: u8, const STATIC_A: bool, const ISO: bool> Simd
             Pass::Push
         } else if PASS == Pass::Relax as u8 {
             Pass::Relax
+        } else if PASS == Pass::Propagate as u8 {
+            Pass::Propagate
         } else {
             Pass::Finish
         };
@@ -4916,6 +5070,7 @@ struct Kernel<'a, const W: usize, D, const PASS: u8> {
     step: u32,
     iter: u32,
     cfg: SolverConfig,
+    paths: &'a crate::path::PathRegistry,
 }
 impl<const W: usize, D: Rows<W>, const PASS: u8> SimdDispatch for Kernel<'_, W, D, PASS> {
     type Output = ();
@@ -4928,12 +5083,16 @@ impl<const W: usize, D: Rows<W>, const PASS: u8> SimdDispatch for Kernel<'_, W, 
                 Pass::Push
             } else if PASS == Pass::Relax as u8 {
                 Pass::Relax
+            } else if PASS == Pass::Propagate as u8 {
+                Pass::Propagate
             } else {
                 Pass::Finish
             };
             self.view.for_each_batch(
                 #[inline(always)]
-                |batch, x, y| batch.run(simd, x, y, pass, self.step, self.iter, self.cfg),
+                |batch, x, y| {
+                    batch.run(simd, x, y, pass, self.step, self.iter, self.cfg, self.paths)
+                },
             );
         }
     }
@@ -4949,6 +5108,7 @@ struct Task<'a, const W: usize> {
     step: u32,
     iter: u32,
     cfg: SolverConfig,
+    paths: &'a crate::path::PathRegistry,
     scheduler: &'a dyn TaskScheduler,
     count: usize,
 }
@@ -4971,6 +5131,7 @@ impl<const W: usize> Task<'_, W> {
             step,
             iter,
             cfg,
+            paths,
             scheduler,
             count,
             ..
@@ -4996,6 +5157,7 @@ impl<const W: usize> Task<'_, W> {
                                 step,
                                 iter,
                                 cfg,
+                                paths,
                             },
                         )
                     };
@@ -5005,6 +5167,7 @@ impl<const W: usize> Task<'_, W> {
                     Pass::Push => apply!(Push),
                     Pass::Relax => apply!(Relax),
                     Pass::Finish => apply!(Finish),
+                    Pass::Propagate => apply!(Propagate),
                 }
             },
         )
@@ -5032,6 +5195,7 @@ impl<const W: usize, D: Rows<W>> SimdDispatch for Overflow<'_, '_, W, D> {
             step,
             iter,
             cfg,
+            paths,
             ..
         } = self.task;
         for (batch, (x, y)) in self.batches.iter_mut().zip(indices) {
@@ -5045,7 +5209,7 @@ impl<const W: usize, D: Rows<W>> SimdDispatch for Overflow<'_, '_, W, D> {
             };
             let mut a = x.map(get);
             let mut b = y.map(get);
-            batch.run(simd, &mut a, &mut b, pass, step, iter, cfg);
+            batch.run(simd, &mut a, &mut b, pass, step, iter, cfg, paths);
             for (id, st) in [(x[0], a[0]), (y[0], b[0])] {
                 if is_dynamic_state(id) {
                     states[decode_state_index(id)] = st;
@@ -5072,6 +5236,7 @@ struct Context<'a, P> {
     budget: &'a mut [Budget],
     read: &'a mut Vec<BodyState3d>,
     broad: &'a Broad,
+    combiners: hooks::MaterialCombiners,
     events: &'a mut StepEvents,
     log: &'a mut DeterminismLog,
     scheduler: &'a dyn TaskScheduler,
@@ -5177,6 +5342,7 @@ impl<P: WorldPos3> Context<'_, P> {
             self.budget,
             self.scheduler,
             self.prepared,
+            self.combiners,
         )?;
         let awake = &mut s.sets.awake_set;
         let read = self.read;
@@ -5207,6 +5373,7 @@ impl<P: WorldPos3> Context<'_, P> {
         self.profile.mark(4);
         let epoch = s.tick + 1;
         if !CUSTOM && !TREES {
+            let paths = s.paths.as_ref();
             let awake = &mut s.sets.awake_set;
             let sims = &awake.sims;
             let runs = &pack.runs;
@@ -5237,7 +5404,9 @@ impl<P: WorldPos3> Context<'_, P> {
                     macro_rules! dispatch_pass {
                         ($pass:ident, $step:expr, $iter:expr) => {{
                             for r in runs {
-                                if Pass::$pass == Pass::Finish && r.kind != Kind::Contact {
+                                if (Pass::$pass == Pass::Finish || Pass::$pass == Pass::Propagate)
+                                    && r.kind != Kind::Contact
+                                {
                                     continue;
                                 }
                                 let t = stages[r.stage];
@@ -5251,7 +5420,9 @@ impl<P: WorldPos3> Context<'_, P> {
                                     let grain = if r.kind == Kind::Spherical { 128 } else { 32 };
                                     match r.kind {
                                         Kind::Contact => {
-                                            if Pass::$pass == Pass::Finish {
+                                            if Pass::$pass == Pass::Finish
+                                                || Pass::$pass == Pass::Propagate
+                                            {
                                                 gang.for_each_color_s0(
                                                     r.first..r.end,
                                                     &proof,
@@ -5386,6 +5557,7 @@ impl<P: WorldPos3> Context<'_, P> {
                                                         step: $step,
                                                         iter: $iter,
                                                         cfg,
+                                                        paths,
                                                     },
                                                 )
                                             },
@@ -5404,6 +5576,7 @@ impl<P: WorldPos3> Context<'_, P> {
                                                         step: $step,
                                                         iter: $iter,
                                                         cfg,
+                                                        paths,
                                                     },
                                                 )
                                             },
@@ -5422,6 +5595,7 @@ impl<P: WorldPos3> Context<'_, P> {
                                             step: $step,
                                             iter: $iter,
                                             cfg,
+                                            paths,
                                             scheduler: &InlineScheduler,
                                             count: r.count,
                                         };
@@ -5456,6 +5630,14 @@ impl<P: WorldPos3> Context<'_, P> {
                                 }
                             }
                         })?;
+                        if cfg.enable_restitution_propagation
+                            && any_bounce
+                            && cfg.restitution_iterations > 0
+                        {
+                            for i in 0..cfg.restitution_iterations {
+                                dispatch_pass!(Propagate, step, i);
+                            }
+                        }
                         if cfg.enable_warm_starting {
                             dispatch_pass!(Warm, step, 0);
                         }
@@ -5608,6 +5790,7 @@ impl<P: WorldPos3> Context<'_, P> {
                 }
                 s.prepare_trees(step, self.graph)?;
             }
+            let paths = s.paths.as_ref();
             let awake = &mut s.sets.awake_set;
             let custom_blocks = &mut s.custom;
             #[cfg(feature = "articulation")]
@@ -5624,7 +5807,8 @@ impl<P: WorldPos3> Context<'_, P> {
              -> Res {
                 // Scalar blocks execute serially in the matching overflow stage.
                 let mut dynamic_done = false;
-                let run_custom = CUSTOM && !(pass == Pass::Finish && iter != 0);
+                let run_custom =
+                    CUSTOM && pass != Pass::Propagate && !(pass == Pass::Finish && iter != 0);
                 let mut custom = |states: &mut [BodyState3d], ground| {
                     custom_blocks.run(
                         states,
@@ -5636,7 +5820,7 @@ impl<P: WorldPos3> Context<'_, P> {
                             Pass::Warm => custom::Stage::Warm,
                             Pass::Push => custom::Stage::Push,
                             Pass::Relax => custom::Stage::Relax,
-                            Pass::Finish => custom::Stage::Store,
+                            Pass::Finish | Pass::Propagate => custom::Stage::Store,
                         },
                         cfg.enable_warm_starting,
                         ground,
@@ -5646,7 +5830,7 @@ impl<P: WorldPos3> Context<'_, P> {
                 let mut cursor = 0;
                 #[cfg(feature = "articulation")]
                 let mut tree_pass = |states: &mut [BodyState3d], stage| -> Res {
-                    if TREES {
+                    if TREES && pass != Pass::Propagate {
                         trees.run_until(&mut cursor, stage, states, cfg, pass, iter)?;
                     }
                     Ok(())
@@ -5663,6 +5847,12 @@ impl<P: WorldPos3> Context<'_, P> {
                     }
 
                     if pass == Pass::Warm && !cfg.enable_warm_starting {
+                        continue;
+                    }
+                    if pass == Pass::Propagate
+                        && (r.kind != Kind::Contact
+                            || !contacts.items[r.first..r.end].iter().any(|c| c.bounce))
+                    {
                         continue;
                     }
                     if pass == Pass::Finish
@@ -5690,6 +5880,7 @@ impl<P: WorldPos3> Context<'_, P> {
                         step,
                         iter,
                         cfg,
+                        paths,
                         scheduler: self.scheduler,
                         count: r.count,
                     };
@@ -5736,6 +5927,24 @@ impl<P: WorldPos3> Context<'_, P> {
                 },
             )?;
             // Custom and tree stages also perform substep preparation.
+            if cfg.enable_restitution_propagation
+                && pack.any_bounce
+                && cfg.restitution_iterations > 0
+            {
+                for i in 0..cfg.restitution_iterations {
+                    run(
+                        &mut pack.contacts,
+                        &mut pack.spherical,
+                        &mut pack.joints,
+                        &mut awake.states,
+                        read,
+                        #[cfg(feature = "articulation")]
+                        trees,
+                        Pass::Propagate,
+                        i,
+                    )?;
+                }
+            }
             if cfg.enable_warm_starting || CUSTOM || TREES {
                 run(
                     &mut pack.contacts,
@@ -5907,7 +6116,7 @@ impl<P: WorldPos3> Context<'_, P> {
             }
             #[cfg(feature = "articulation")]
             if TREES {
-                trees.commit_substep(self.events)?;
+                trees.commit_substep(cfg, self.events)?;
             }
         }
         self.profile.mark(5);
@@ -6444,6 +6653,7 @@ impl<P: WorldPos3> World3dCore<P> {
             budget,
             read,
             broad: &self.broad,
+            combiners: self.combiners,
             events: &mut self.events,
             log: &mut self.log,
             scheduler,

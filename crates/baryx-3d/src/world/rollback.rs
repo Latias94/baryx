@@ -35,6 +35,7 @@ impl<P: WorldPos3> Snapshot<P> {
             && Arc::ptr_eq(&a.ids, &b.ids)
             && Arc::ptr_eq(&a.cold, &b.cold)
             && Arc::ptr_eq(&a.chunks, &b.chunks)
+            && Arc::ptr_eq(&a.paths, &b.paths)
             && Arc::ptr_eq(a.sets.sleeping_directory(), b.sets.sleeping_directory())
             && a.slots.shares_directory_with(&b.slots)
             && a.shapes.shares_directory_with(&b.shapes)
@@ -82,6 +83,7 @@ impl<P: WorldPos3> State<P> {
         self.custom.copy_to(&mut d.custom);
         self.passage.copy_to(&mut d.passage);
         d.chunks.clone_from(&self.chunks);
+        d.paths.clone_from(&self.paths);
         ::core::mem::replace(&mut d.slots, self.slots.clone()).recycle_into(&mut pools.cow.body);
         ::core::mem::replace(&mut d.users, self.users.clone()).recycle_into(&mut pools.cow.user);
         ::core::mem::replace(&mut d.shapes, self.shapes.clone()).recycle_into(&mut pools.cow.shape);
@@ -422,7 +424,7 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         Ok(())
     }
-    fn restore_core(&mut self, snap: &Snapshot<P>, next: Option<CowPools>) -> Res {
+    pub(super) fn restore_core(&mut self, snap: &Snapshot<P>, next: Option<CowPools>) -> Res {
         // Packed lane indices belong to the old dense directory, even on a
         // journal rollback that restores the same tick and handle generations.
         self.solver.invalidate_plan();
@@ -529,6 +531,9 @@ impl<P: WorldPos3> World3dCore<P> {
             while let Some(id) = next {
                 let sh = self.s.shape(id)?;
                 next = sh.next;
+                if sh.data().shape.is_empty() {
+                    continue;
+                }
                 let bounds = self.s.bounds(sh);
                 if same {
                     self.awake.try_update_proxy(
@@ -738,6 +743,7 @@ impl<P: WorldPos3> World3dCore<P> {
             hash_descriptor(&mut h, sh.data())?;
         }
         s.custom.hash(&mut h)?;
+        s.paths.hash_canonical(&mut h)?;
         s.passage.hash(&mut h)?;
         s.chunks.hash_stream(&mut h, &s.queue, s.watermark)?;
         h.push_u64(s.chunks.revision);
@@ -855,14 +861,14 @@ pub type World3dF64CoreCheckpoint = CoreCheckpoint3d<DVec3>;
 /// shared page directories and cold roots while retaining hot buffer capacity.
 #[derive(Default)]
 pub struct CoreCheckpoint3d<P: WorldPos3> {
-    before: Snapshot<P>,
+    pub(super) before: Snapshot<P>,
     empty: State<P>,
     #[cfg(feature = "articulation")]
     empty_topology: trees::EmptyTopology,
-    events: StepEvents,
-    log: DeterminismLog,
-    candidates: Vec<PairKey>,
-    moves: Vec<BodyMoveRecord3d<P>>,
+    pub(super) events: StepEvents,
+    pub(super) log: DeterminismLog,
+    pub(super) candidates: Vec<PairKey>,
+    pub(super) moves: Vec<BodyMoveRecord3d<P>>,
 }
 impl<P: WorldPos3> CoreCheckpoint3d<P> {
     fn reserve(&mut self, bodies: usize, shapes: usize, pairs: usize) -> Res {
@@ -914,6 +920,42 @@ impl<P: WorldPos3> World3dCore<P> {
             self.broad.compact_keys();
         }
         result
+    }
+
+    pub(super) fn capture_step_checkpoint(&mut self, j: &mut CoreCheckpoint3d<P>) {
+        let snap = &mut j.before;
+        self.s.copy_to(&mut snap.s, &mut self.pools);
+        snap.limits = self.limits;
+        snap.pages = self.pages;
+        snap.cold_changed = self.broad.cold_changed;
+        j.moves.clone_from(&self.moves);
+        j.candidates.clone_from(&self.broad.candidates);
+        ::core::mem::swap(&mut j.events, &mut self.events);
+        ::core::mem::swap(&mut j.log, &mut self.log);
+    }
+
+    pub(super) fn release_checkpoint(&mut self, j: &mut CoreCheckpoint3d<P>) {
+        let d = &mut j.before.s;
+        let empty = &j.empty;
+        d.queue.clear();
+        #[cfg(feature = "articulation")]
+        d.trees.release_checkpoint_roots(&j.empty_topology);
+        d.ignored.clone_from(&empty.ignored);
+        d.chunks.clone_from(&empty.chunks);
+        d.paths.clone_from(&empty.paths);
+        recycle_ids(&mut d.ids, &empty.ids, &mut self.spare_ids);
+        d.cold.clone_from(&empty.cold);
+        ::core::mem::replace(&mut d.slots, empty.slots.clone())
+            .recycle_into(&mut self.pools.cow.body);
+        ::core::mem::replace(&mut d.users, empty.users.clone())
+            .recycle_into(&mut self.pools.cow.user);
+        ::core::mem::replace(&mut d.shapes, empty.shapes.clone())
+            .recycle_into(&mut self.pools.cow.shape);
+        empty.sets.copy_sleeping_into_pooled(
+            &mut d.sets,
+            &mut self.pools.roots,
+            &mut self.pools.sleep,
+        );
     }
 
     fn run_transaction<T>(
@@ -974,26 +1016,7 @@ impl<P: WorldPos3> World3dCore<P> {
             ::core::mem::swap(&mut j.events, &mut self.events);
             ::core::mem::swap(&mut j.log, &mut self.log);
         }
-        let d = &mut snap.s;
-        let empty = &j.empty;
-        d.queue.clear();
-        #[cfg(feature = "articulation")]
-        d.trees.release_checkpoint_roots(&j.empty_topology);
-        d.ignored.clone_from(&empty.ignored);
-        d.chunks.clone_from(&empty.chunks);
-        recycle_ids(&mut d.ids, &empty.ids, &mut self.spare_ids);
-        d.cold.clone_from(&empty.cold);
-        ::core::mem::replace(&mut d.slots, empty.slots.clone())
-            .recycle_into(&mut self.pools.cow.body);
-        ::core::mem::replace(&mut d.users, empty.users.clone())
-            .recycle_into(&mut self.pools.cow.user);
-        ::core::mem::replace(&mut d.shapes, empty.shapes.clone())
-            .recycle_into(&mut self.pools.cow.shape);
-        empty.sets.copy_sleeping_into_pooled(
-            &mut d.sets,
-            &mut self.pools.roots,
-            &mut self.pools.sleep,
-        );
+        self.release_checkpoint(j);
         result
     }
 }

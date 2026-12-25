@@ -579,6 +579,7 @@ impl<P: WorldPos3> Trees<P> {
                         self.any_bounced = true;
                     }
                 }
+                solver::Pass::Propagate => {}
             }
             *cursor += 1;
         }
@@ -645,13 +646,21 @@ impl<P: WorldPos3> Trees<P> {
         }
         Ok(())
     }
-    pub(in crate::world) fn commit_substep(&mut self, events: &mut StepEvents) -> Res {
+    pub(in crate::world) fn commit_substep(
+        &mut self,
+        cfg: SolverConfig,
+        events: &mut StepEvents,
+    ) -> Res {
         self.cache.clear();
         for r in &self.rows {
             self.cache.push(r.cache);
             if let Some(([body_a, body_b], approach_speed)) = r.hit
-                && approach_speed > 0.
                 && r.peak_lambda > 0.
+                && if cfg.hit_event_speed_threshold > 0.0 {
+                    approach_speed >= cfg.hit_event_speed_threshold
+                } else {
+                    approach_speed > 0.
+                }
             {
                 let [shape_a, shape_b] = r.cache.key.0;
                 events.contacts.push(ContactEvent {

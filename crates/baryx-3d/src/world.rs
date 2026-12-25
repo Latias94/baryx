@@ -13,8 +13,12 @@ use baryx_core::{
 use foundation::{bvh::*, cow::*, hash::*, id::IdPool, math::*, simd::*};
 use geom::Manifold3d;
 mod buoyancy;
+mod explosion;
+mod pull_step;
 mod sensors;
 pub use buoyancy::*;
+pub use explosion::*;
+pub use pull_step::*;
 mod commands;
 pub use commands::*;
 mod binary;
@@ -175,6 +179,7 @@ struct State<P> {
     custom: custom::Custom,
     passage: hooks::Passage,
     chunks: Arc<Chunks>,
+    paths: Arc<crate::path::PathRegistry>,
     queue: Vec<query::streaming::Operation>,
     watermark: Option<(u64, u64, u64)>,
     links: Vec<Link>,
@@ -245,7 +250,7 @@ impl<P: WorldPos3> State<P> {
     }
 }
 fn proxy_bounds<P: WorldPos3>(sim: &BodySim3d<P>, d: &ShapeDesc3d, distance: f32) -> Aabb3 {
-    if matches!(d.shape, Shape3d::HalfSpace(_)) {
+    if matches!(d.shape.baked(), Shape3d::HalfSpace(_)) || d.shape.is_empty() {
         return Aabb3::EMPTY;
     }
     let a = d.shape.compute_aabb(pose(sim, sim.position, d));
@@ -303,6 +308,7 @@ pub struct World3dCore<P: WorldPos3> {
     owner_checks: Vec<Option<OwnerCheck>>,
     session: StepSession,
     solver: solver::Scratch<P>,
+    combiners: hooks::MaterialCombiners,
     profile: StepProfile3d,
     cold_scans: u64,
     dirty: bool,
@@ -345,6 +351,7 @@ impl<P: WorldPos3> Default for World3dCore<P> {
             owner_checks: Vec::new(),
             session: StepSession::default(),
             solver: Default::default(),
+            combiners: Default::default(),
             profile: Default::default(),
             cold_scans: 0,
             dirty: false,
@@ -664,10 +671,11 @@ impl<P: WorldPos3> World3dCore<P> {
         let filter = sh.data().filter;
         let p = self.proxies_by_shape[id.index as usize];
         let old_owner = sh.proxy_owner;
-        let plane = matches!(sh.data().shape, Shape3d::HalfSpace(_));
+        let plane = matches!(sh.data().shape.baked(), Shape3d::HalfSpace(_));
+        let empty = sh.data().shape.is_empty();
         let bounds = bounds(&self.s, sh);
         let register = plane && bounds.is_some() && slot.set_index == SET_STATIC;
-        let bounds = bounds.filter(|_| !plane);
+        let bounds = bounds.filter(|_| !plane && !empty);
         if !awake {
             self.broad.cold_changed = true;
         }
@@ -854,7 +862,7 @@ impl<P: WorldPos3> World3dCore<P> {
         self.reset_links(id);
     }
     fn validate_bounds(&self, b: &BodySim3d<P>, d: &ShapeDesc3d) -> Res<Aabb3> {
-        if matches!(d.shape, Shape3d::HalfSpace(_)) {
+        if matches!(d.shape.baked(), Shape3d::HalfSpace(_)) || d.shape.is_empty() {
             return Ok(Aabb3::EMPTY);
         }
         let bounds = proxy_bounds(b, d, self.s.config.speculative_distance);
@@ -903,7 +911,10 @@ impl<P: WorldPos3> World3dCore<P> {
             self.plan_static_shape(*self.s.sim(s), &d)?;
             // Building an initial scene must preserve explicitly parked bodies
             // regardless of whether the floor or the stack was inserted first.
-            if self.s.tick == 0 && !matches!(d.shape, Shape3d::HalfSpace(_)) {
+            if self.s.tick == 0
+                && !matches!(d.shape.baked(), Shape3d::HalfSpace(_))
+                && !d.shape.is_empty()
+            {
                 self.broad
                     .static_wakes
                     .retain(|id| self.s.slot(*id).is_ok_and(|s| self.s.sim(s).sleep > 0.));
@@ -1022,7 +1033,7 @@ impl<P: WorldPos3> World3dCore<P> {
     /// Replace geometry while preserving the handle.
     pub fn replace_shape(&mut self, id: ShapeId, shape: Shape3d) -> Res {
         check(
-            !matches!(shape, Shape3d::HalfSpace(_))
+            !matches!(shape.baked(), Shape3d::HalfSpace(_))
                 || !self
                     .s
                     .ids
@@ -1078,6 +1089,218 @@ impl<P: WorldPos3> World3dCore<P> {
     /// Set volumetric density and recompute inertia.
     pub fn set_shape_density(&mut self, id: ShapeId, v: f32) -> Res {
         self.edit(id, |d| d.density = v)
+    }
+    /// Update a shape's friction and restitution combine rules and wake dependent bodies.
+    pub fn set_shape_combine_rules(
+        &mut self,
+        id: ShapeId,
+        friction: CoefficientCombineRule,
+        restitution: CoefficientCombineRule,
+    ) -> Res {
+        let shape = self.s.shape(id)?;
+        let owner = shape.owner;
+        self.s.editable(owner)?;
+        let mut d = shape.data().clone();
+        d.friction_combine_rule = friction;
+        d.restitution_combine_rule = restitution;
+        self.preflight_body(owner)?;
+        self.plan_dependents(owner)?;
+        self.wake_body(owner)?;
+        self.wake_dependents(owner)?;
+        self.shape_mut(id)?.desc = Some(d);
+        self.solver.invalidate_plan();
+        Ok(())
+    }
+    /// Returns a shape's `(friction_combine_rule, restitution_combine_rule)`.
+    pub fn shape_combine_rules(
+        &self,
+        id: ShapeId,
+    ) -> Option<(CoefficientCombineRule, CoefficientCombineRule)> {
+        let d = self.shape(id)?;
+        Some((d.friction_combine_rule, d.restitution_combine_rule))
+    }
+    /// Install or clear a world-level custom friction combiner callback.
+    ///
+    /// Takes precedence over per-shape [`CoefficientCombineRule`] and runs before
+    /// [`PhysicsHooks3d::modify_solver_contacts`].
+    pub fn set_friction_combiner(&mut self, combiner: Option<MaterialCombiner3d>) {
+        self.combiners.friction = combiner;
+        self.solver.invalidate_plan();
+    }
+    /// Returns the active world-level custom friction combiner, if any.
+    pub fn friction_combiner(&self) -> Option<MaterialCombiner3d> {
+        self.combiners.friction
+    }
+    /// Install or clear a world-level custom restitution combiner callback.
+    ///
+    /// Takes precedence over per-shape [`CoefficientCombineRule`] and runs before
+    /// [`PhysicsHooks3d::modify_solver_contacts`].
+    pub fn set_restitution_combiner(&mut self, combiner: Option<MaterialCombiner3d>) {
+        self.combiners.restitution = combiner;
+        self.solver.invalidate_plan();
+    }
+    /// Returns the active world-level custom restitution combiner, if any.
+    pub fn restitution_combiner(&self) -> Option<MaterialCombiner3d> {
+        self.combiners.restitution
+    }
+    /// Register an immutable cubic Hermite spline path for use with [`PathConstraint3d`].
+    pub fn register_path(&mut self, path: Arc<PathConstraintPathHermite3d>) -> Res<PathId> {
+        Arc::make_mut(&mut self.s.paths).register(path)
+    }
+    /// Unregister a spline path that is no longer referenced by any live joint.
+    pub fn unregister_path(&mut self, id: PathId) -> Res {
+        if self.s.paths.get(id).is_none() {
+            return Err(BAD);
+        }
+        let in_use = self
+            .s
+            .links
+            .iter()
+            .chain(
+                self.s
+                    .sets
+                    .sleeping_directory()
+                    .iter()
+                    .flatten()
+                    .flat_map(|slab| &slab.joints),
+            )
+            .any(|j| matches!(j.desc.kind, JointKind3d::Path(pc) if pc.path_id == id));
+        if in_use {
+            return Err(PhysicsError::InvalidParameter);
+        }
+        Arc::make_mut(&mut self.s.paths).unregister(id)
+    }
+    /// Look up a registered cubic Hermite spline path by handle.
+    pub fn path(&self, id: PathId) -> Option<&Arc<PathConstraintPathHermite3d>> {
+        self.s.paths.get(id)
+    }
+    /// Update the along-path motor on a live [`JointKind3d::Path`] joint without resetting its
+    /// perpendicular rail warm starts or current path fraction.
+    pub fn set_path_motor(&mut self, id: JointId, motor: Option<PathMotor3d>) -> Res {
+        let mut d = *self.joint_desc(id).ok_or(BAD)?;
+        let JointKind3d::Path(pc) = &mut d.kind else {
+            return Err(PhysicsError::InvalidParameter);
+        };
+        pc.motor = motor;
+        let checked_pc = *pc;
+        d.validate()?;
+        let path = self.s.paths.get(checked_pc.path_id).ok_or(BAD)?;
+        checked_pc.validate_against_path(path)?;
+        self.preflight_wake(d.body_a)?;
+        self.preflight_wake(d.body_b)?;
+        self.wake_body(d.body_a)?;
+        self.wake_body(d.body_b)?;
+        let idx = self.joint_index(id)?;
+        let link = &mut self.s.links[idx];
+        link.desc.kind = d.kind;
+        if motor.is_none() {
+            link.cache.rows[2] = 0.0;
+        }
+        Ok(())
+    }
+    /// Returns the last solved path fraction for a live [`JointKind3d::Path`] joint.
+    pub fn path_joint_fraction(&self, id: JointId) -> Option<f32> {
+        self.s
+            .links
+            .iter()
+            .chain(
+                self.s
+                    .sets
+                    .sleeping_directory()
+                    .iter()
+                    .flatten()
+                    .flat_map(|slab| &slab.joints),
+            )
+            .find(|j| j.id == id && matches!(j.desc.kind, JointKind3d::Path(_)))
+            .map(|j| j.cache.phase)
+    }
+    /// Locally modifies a rectangular window of [`HeightField3d`] sample heights in place
+    /// (copy-on-write for rollback snapshots), refits affected BVH4 bounds, refreshes broadphase
+    /// proxies, and wakes sleeping dynamic bodies overlapping the modified region.
+    pub fn modify_heightfield_samples(
+        &mut self,
+        shape_id: ShapeId,
+        start_row: u32,
+        start_col: u32,
+        rows: u32,
+        cols: u32,
+        heights: &[f32],
+    ) -> Res {
+        let sh = self.s.shape(shape_id)?;
+        let owner = sh.owner;
+        let slot = self.s.editable(owner)?;
+        let sim = *self.s.sim(slot);
+        let mut new_desc = sh.data().clone();
+        let Shape3d::HeightField(hf_arc) = &mut new_desc.shape else {
+            return Err(PhysicsError::InvalidParameter);
+        };
+        let local_dirty =
+            Arc::make_mut(hf_arc).try_modify_samples(start_row, start_col, rows, cols, heights)?;
+        self.commit_terrain_hot_update(shape_id, owner, slot, sim, new_desc, local_dirty)
+    }
+    /// Locally modifies solid/empty occupancy of [`VoxelGrid3d`] cells in place (copy-on-write
+    /// for rollback snapshots), refits affected BVH4 blocks, refreshes broadphase proxies, and
+    /// wakes sleeping dynamic bodies overlapping the modified region.
+    pub fn modify_voxel_cells(&mut self, shape_id: ShapeId, edits: &[([u32; 3], bool)]) -> Res {
+        let sh = self.s.shape(shape_id)?;
+        let owner = sh.owner;
+        let slot = self.s.editable(owner)?;
+        let sim = *self.s.sim(slot);
+        let mut new_desc = sh.data().clone();
+        let Shape3d::Voxels(vg_arc) = &mut new_desc.shape else {
+            return Err(PhysicsError::InvalidParameter);
+        };
+        let local_dirty = Arc::make_mut(vg_arc).try_modify_cells(edits)?;
+        self.commit_terrain_hot_update(shape_id, owner, slot, sim, new_desc, local_dirty)
+    }
+    fn commit_terrain_hot_update(
+        &mut self,
+        shape_id: ShapeId,
+        owner: BodyId,
+        slot: BodySlot,
+        sim: BodySim3d<P>,
+        new_desc: ShapeDesc3d,
+        local_dirty: Aabb3,
+    ) -> Res {
+        self.validate_bounds(&sim, &new_desc)?;
+        let world_dirty = if local_dirty.intersects(local_dirty) {
+            let tf = pose(&sim, sim.position, &new_desc);
+            let mut rel = Aabb3::EMPTY;
+            for x in [local_dirty.min.x, local_dirty.max.x] {
+                for y in [local_dirty.min.y, local_dirty.max.y] {
+                    for z in [local_dirty.min.z, local_dirty.max.z] {
+                        let pt = tf.transform_point(Vec3::new(x, y, z));
+                        rel = rel.union(Aabb3::new(pt, pt));
+                    }
+                }
+            }
+            let pad = Vec3::splat(max_f32(self.s.config.speculative_distance, 0.05));
+            let world_box = sim
+                .position
+                .conservative_world_aabb(Aabb3::new(rel.min - pad, rel.max + pad));
+            finite(world_box.min.is_finite() && world_box.max.is_finite())?;
+            Some(world_box)
+        } else {
+            None
+        };
+        self.broad.static_wakes.clear();
+        if let Some(area) = world_dirty {
+            self.collect_overlaps(area, new_desc.filter);
+        }
+        self.plan_wakes()?;
+        self.preflight_body(owner)?;
+        if slot.set_index != SET_STATIC {
+            self.wake_body(owner)?;
+        }
+        self.commit_wakes()?;
+        self.retire_contacts(owner, Some(shape_id));
+        self.shape_mut(shape_id)?.desc = Some(new_desc);
+        self.solver.invalidate_plan();
+        self.proxy(shape_id, true)?;
+        self.publish()?;
+        self.epoch = self.epoch.wrapping_add(1);
+        self.epoch_kind = QueryEpoch3d::Synced;
+        Ok(())
     }
     /// Retire a body, its joints, and every attached instance.
     pub fn destroy_body(&mut self, id: BodyId) -> Res {
@@ -1195,7 +1418,7 @@ impl<P: WorldPos3> World3dCore<P> {
             let mut cursor = b.head;
             while let Some(id) = cursor {
                 let sh = self.s.shape(id)?;
-                check(!matches!(sh.data().shape, Shape3d::HalfSpace(_)))?;
+                check(!matches!(sh.data().shape.baked(), Shape3d::HalfSpace(_)))?;
                 cursor = sh.next;
             }
         }
@@ -1459,8 +1682,21 @@ impl<P: WorldPos3> World3dCore<P> {
     /// Validate both endpoints and insert a joint.
     pub fn create_joint(&mut self, mut d: JointDesc3d) -> Res<JointId> {
         d.validate()?;
-        self.s.slot(d.body_a)?;
-        self.s.slot(d.body_b)?;
+        let sa = self.s.slot(d.body_a)?;
+        let sb = self.s.slot(d.body_b)?;
+        let initial_phase = if let JointKind3d::Path(pc) = d.kind {
+            let path = self.s.paths.get(pc.path_id).ok_or(BAD)?;
+            pc.validate_against_path(path)?;
+            let ba = self.s.sim(sa);
+            let bb = self.s.sim(sb);
+            let qa = ba.rotation * d.frame.local_rot_a;
+            let delta = bb.position.sub_to_f32(ba.position)
+                + bb.rotation.rotate(d.frame.local_anchor_b)
+                - ba.rotation.rotate(d.frame.local_anchor_a);
+            path.closest_point(qa.inv_rotate(delta), 0.0)
+        } else {
+            0.0
+        };
         self.preflight_wake(d.body_a)?;
         self.preflight_wake(d.body_b)?;
         self.wake_body(d.body_a)?;
@@ -1471,7 +1707,10 @@ impl<P: WorldPos3> World3dCore<P> {
         self.s.links.push(Link {
             id,
             desc: d,
-            cache: Default::default(),
+            cache: Cache {
+                phase: initial_phase,
+                ..Default::default()
+            },
         });
         Ok(id)
     }
@@ -1566,16 +1805,7 @@ impl<P: WorldPos3> World3dCore<P> {
     ) -> Res {
         finite(dt.is_finite())?;
         check((1e-8..=1e3).contains(&dt))?;
-        let journaled = hooks.is_some()
-            || !self.s.custom.is_empty()
-            || self.limits.is_some()
-            || self
-                .s
-                .queue
-                .first()
-                .is_some_and(|op| op.tick() <= self.s.tick);
-        #[cfg(feature = "articulation")]
-        let journaled = journaled || !self.s.trees.is_empty();
+        let journaled = self.needs_step_journal(hooks);
         let run = |w: &mut Self| w.step_inner(dt, scheduler, filter, hooks, journaled);
         if journaled {
             self.transaction(run)
@@ -1601,25 +1831,7 @@ impl<P: WorldPos3> World3dCore<P> {
         hooks: Option<&dyn PhysicsHooks3d>,
         journaled: bool,
     ) -> Res {
-        if self
-            .s
-            .queue
-            .first()
-            .is_some_and(|x| x.tick() <= self.s.tick)
-        {
-            self.commit_due(journaled)?;
-        }
-        #[cfg(feature = "articulation")]
-        if !self.s.trees.is_empty() {
-            self.preflight_trees(dt)?;
-        }
-        self.preflight_sleep(dt)?;
-
-        self.refresh_passage()?;
-        self.profile.begin();
-        self.events.clear_preserving_capacity();
-
-        self.log.clear();
+        self.prepare_step_stages(dt, journaled)?;
         let mut session = ::core::mem::take(&mut self.session);
         session.begin_step(
             self.s.tick,
@@ -1634,32 +1846,7 @@ impl<P: WorldPos3> World3dCore<P> {
         let mut result = Ok(());
         while let StepPoll::Work(work) = session.poll_work() {
             work.execute(|kind, _, _| {
-                result = match kind {
-                    TaskKind::BroadPhasePairs => self.publish().map(|_| self.profile.mark(0)),
-                    TaskKind::NarrowPhaseCollide => self.detect(dt, scheduler, filter, hooks),
-                    TaskKind::SolverGang => self.solve(
-                        dt,
-                        scheduler,
-                        #[cfg(feature = "articulation")]
-                        trees::Policy {
-                            filter,
-                            hooks,
-                            pairs: self.limits.map_or(usize::MAX, |v| {
-                                v.2.saturating_sub(self.broad.candidates.len())
-                            }),
-                        },
-                    ),
-                    _ => {
-                        self.stage_moves();
-                        self.finalize(dt, filter, scheduler, hooks)
-                    }
-                    .and_then(|_| {
-                        self.profile.mark(7);
-                        self.publish()?;
-                        self.profile.mark(8);
-                        Ok(())
-                    }),
-                }
+                result = self.execute_step_stage(kind, dt, scheduler, filter, hooks);
             });
             if result.is_err() {
                 break;
@@ -1667,25 +1854,7 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         self.session = session;
         result?;
-        if hooks.is_some() {
-            self.broad.hook_cache.commit(&mut self.s.passage);
-        }
-        self.refresh_passage()?;
-        self.s.pending.finish(&mut self.events);
-        self.s.sensors.publish_passes(&mut self.events);
-        self.epoch = self.epoch.wrapping_add(1);
-        self.s.tick = self.s.tick.wrapping_add(1);
-        self.epoch_kind = QueryEpoch3d::Committed;
-        self.finish_moves();
-        if self.s.config.enable_determinism_log {
-            self.log.record(
-                self.s.tick,
-                DeterminismStage::PostSleepAndEvents,
-                self.final_stage_digest()?,
-            );
-        }
-        self.profile.mark(9);
-        Ok(())
+        self.commit_step_stages(hooks)
     }
 }
 
@@ -1767,7 +1936,7 @@ fn parallel(v: Vec3, m: f32) -> SymMat3 {
 }
 fn validate_shape(d: &mut ShapeDesc3d, ty: BodyType) -> Res {
     d.shape.validate()?;
-    check(ty == BodyType::Static || !matches!(d.shape, Shape3d::HalfSpace(_)))?;
+    check(ty == BodyType::Static || !matches!(d.shape.baked(), Shape3d::HalfSpace(_)))?;
     if ty == BodyType::Dynamic && d.shape.is_concave() {
         return Err(PhysicsError::ConcaveDynamicBody);
     }
@@ -1929,6 +2098,7 @@ mod tests {
             trees::Policy {
                 filter: &AllowAllContactFilter,
                 hooks: None,
+                combiners: hooks::MaterialCombiners::default(),
                 pairs: usize::MAX,
             },
         )
@@ -2048,7 +2218,9 @@ mod tests {
         let a = w.create_body(BodyDesc3d::default()).unwrap();
         let b = w.create_body(BodyDesc3d::dynamic_at(Vec3::X * 3.)).unwrap();
         let bodies = [a, b].map(|id| w.s.sim(w.s.slot(id).unwrap()));
-        let blocks = |d: JointDesc3d, phase| d.prevents_sleep(bodies[0], bodies[1], phase, 0.005);
+        let blocks = |d: JointDesc3d, phase| {
+            d.prevents_sleep(bodies[0], bodies[1], phase, 0.005, &w.s.paths)
+        };
         for joint in [
             JointDesc3d::gear(a, b, Vec3::X, Vec3::X, 1.),
             JointDesc3d::rack_and_pinion(a, b, Vec3::X, Vec3::Z, 1.),
