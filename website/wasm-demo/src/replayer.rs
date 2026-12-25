@@ -7,8 +7,9 @@ use baryx::core::scheduler::InlineScheduler;
 use baryx::foundation::binary::{BinaryLimits, WorldKind};
 use baryx::foundation::error::PhysicsError;
 use baryx::recording::{
-    RecordingLimits, WorldRecorder2d, WorldRecorder3d, decode_recording, ulp_distance_f32,
-    ulp_distance_f64,
+    RecordingFrame, RecordingLimits, WorldRecorder2d, WorldRecorder3d, apply_commands_2d,
+    apply_commands_3d, decode_commands_2d, decode_commands_3d, decode_recording_owned,
+    ulp_distance_f32, ulp_distance_f64,
 };
 use baryx_2d::{
     BodyDesc2d, BodyId as BodyId2d, Box2d, DebugDraw2d, DebugDrawFlags, Shape2d, ShapeDesc2d,
@@ -43,20 +44,12 @@ impl WorldSlot {
     }
 }
 
-#[derive(Clone)]
-struct CachedFrame {
-    tick: u64,
-    digest: [u8; 32],
-    blob_range: Option<(usize, usize)>,
-    note: Option<String>,
-}
-
 struct LoadedTrack {
     bytes: Vec<u8>,
     kind: WorldKind,
     fixed_dt: f32,
     label: String,
-    frames: Vec<CachedFrame>,
+    frames: Vec<RecordingFrame>,
     metadata_only: bool,
     world: WorldSlot,
     loaded_index: Option<usize>,
@@ -64,40 +57,24 @@ struct LoadedTrack {
 
 impl LoadedTrack {
     fn from_bytes(bytes: Vec<u8>) -> Result<Self, &'static str> {
-        let parsed = decode_recording(&bytes, RecordingLimits::default()).map_err(|e| match e {
-            PhysicsError::BinaryChecksum => "BARYXREC checksum mismatch",
-            PhysicsError::BinarySchema => "Unsupported BARYXREC schema or world kind",
-            PhysicsError::CapacityExceeded => "BARYXREC archive exceeds defensive limits",
-            _ => "Malformed BARYXREC archive",
-        })?;
+        let parsed =
+            decode_recording_owned(&bytes, RecordingLimits::default()).map_err(|e| match e {
+                PhysicsError::BinaryChecksum => "BARYXREC checksum mismatch",
+                PhysicsError::BinarySchema => "Unsupported BARYXREC schema or world kind",
+                PhysicsError::CapacityExceeded => "BARYXREC archive exceeds defensive limits",
+                _ => "Malformed BARYXREC archive",
+            })?;
         let kind = parsed.header.world_kind;
         let fixed_dt = parsed.header.fixed_dt;
-        let label = parsed.label.to_string();
-        if parsed.frames.is_empty() {
+        let label = parsed.archive.label;
+        let frames = parsed.archive.frames;
+        if frames.is_empty() {
             return Err("BARYXREC archive contains zero frames");
         }
         let world = WorldSlot::new(kind)
             .ok_or("Web Replayer currently supports World2d and World3d f32 recordings")?;
 
-        let base_ptr = bytes.as_ptr() as usize;
-        let mut has_any_keyframe = false;
-        let frames: Vec<CachedFrame> = parsed
-            .frames
-            .iter()
-            .map(|f| {
-                let blob_range = f.world_state.map(|s| {
-                    has_any_keyframe = true;
-                    let start = s.as_ptr() as usize - base_ptr;
-                    (start, start + s.len())
-                });
-                CachedFrame {
-                    tick: f.tick,
-                    digest: f.digest,
-                    blob_range,
-                    note: f.note.map(str::to_string),
-                }
-            })
-            .collect();
+        let has_any_keyframe = frames.iter().any(|f| f.world_state.is_some());
 
         let mut track = Self {
             bytes,
@@ -125,7 +102,7 @@ impl LoadedTrack {
         let limit = index.min(self.frames.len().saturating_sub(1));
         (0..=limit)
             .rev()
-            .find(|&i| self.frames[i].blob_range.is_some())
+            .find(|&i| self.frames[i].world_state.is_some())
     }
 
     fn restore_verified(&mut self, index: usize) -> Result<u64, &'static str> {
@@ -146,20 +123,26 @@ impl LoadedTrack {
 
         // Fast path: sequential forward playback from an already-verified preceding frame without
         // a keyframe on the target tick (avoids re-decoding the earlier keyframe).
-        if self.frames[index].blob_range.is_none()
+        if self.frames[index].world_state.is_none()
             && self.loaded_index.is_some_and(|prev| prev + 1 == index)
         {
             let prev_tick = self.frames[index - 1].tick;
             let delta = target_tick.saturating_sub(prev_tick);
             if delta > 0 && delta <= 64 {
+                let cmd_bytes = self.frames[index].commands.as_deref();
                 let fast_ok = match &mut self.world {
                     WorldSlot::D2(w) => {
                         let mut backup = World2dSnapshot::default();
                         w.capture_snapshot(&mut backup);
                         let res = (|| -> Result<(), PhysicsError> {
-                            for _ in 0..delta {
+                            for _ in 0..(delta - 1) {
                                 w.step(fixed_dt, &InlineScheduler)?;
                             }
+                            if let Some(raw) = cmd_bytes {
+                                let cmds = decode_commands_2d(raw)?;
+                                apply_commands_2d(w, &cmds)?;
+                            }
+                            w.step(fixed_dt, &InlineScheduler)?;
                             if w.step_index() != target_tick
                                 || w.canonical_digest(DigestMode::ExactInternal)? != target_digest
                             {
@@ -176,9 +159,14 @@ impl LoadedTrack {
                         let mut backup = World3dSnapshot::default();
                         w.capture_snapshot(&mut backup);
                         let res = (|| -> Result<(), PhysicsError> {
-                            for _ in 0..delta {
+                            for _ in 0..(delta - 1) {
                                 w.step_with_scheduler(fixed_dt, &InlineScheduler)?;
                             }
+                            if let Some(raw) = cmd_bytes {
+                                let cmds = decode_commands_3d(raw)?;
+                                apply_commands_3d(w, &cmds)?;
+                            }
+                            w.step_with_scheduler(fixed_dt, &InlineScheduler)?;
                             if w.step_index() != target_tick
                                 || w.state_digest(DigestMode::ExactInternal)? != target_digest
                             {
@@ -204,11 +192,10 @@ impl LoadedTrack {
             .ok_or("No preceding BARYXWLD keyframe for requested frame")?;
         let kf_tick = self.frames[kf_idx].tick;
         let kf_digest = self.frames[kf_idx].digest;
-        let (start, end) = self.frames[kf_idx]
-            .blob_range
+        let blob = self.frames[kf_idx]
+            .world_state
+            .as_deref()
             .ok_or("Missing BARYXWLD keyframe blob")?;
-        let blob = &self.bytes[start..end];
-        let delta_ticks = target_tick.saturating_sub(kf_tick);
         let limits = BinaryLimits::default();
 
         let err_label = |e: PhysicsError| -> &'static str {
@@ -237,8 +224,21 @@ impl LoadedTrack {
                     if w.canonical_digest(DigestMode::ExactInternal)? != kf_digest {
                         return Err(PhysicsError::BinaryChecksum);
                     }
-                    for _ in 0..delta_ticks {
+                    let mut cur_tick = kf_tick;
+                    for fi in (kf_idx + 1)..=index {
+                        let frame = &self.frames[fi];
+                        if frame.tick <= cur_tick {
+                            return Err(PhysicsError::BinaryMalformed);
+                        }
+                        for _ in (cur_tick + 1)..frame.tick {
+                            w.step(fixed_dt, &InlineScheduler)?;
+                        }
+                        if let Some(raw) = frame.commands.as_deref() {
+                            let cmds = decode_commands_2d(raw)?;
+                            apply_commands_2d(w, &cmds)?;
+                        }
                         w.step(fixed_dt, &InlineScheduler)?;
+                        cur_tick = frame.tick;
                     }
                     if w.step_index() != target_tick {
                         return Err(PhysicsError::BinaryMalformed);
@@ -265,8 +265,21 @@ impl LoadedTrack {
                     if w.state_digest(DigestMode::ExactInternal)? != kf_digest {
                         return Err(PhysicsError::BinaryChecksum);
                     }
-                    for _ in 0..delta_ticks {
+                    let mut cur_tick = kf_tick;
+                    for fi in (kf_idx + 1)..=index {
+                        let frame = &self.frames[fi];
+                        if frame.tick <= cur_tick {
+                            return Err(PhysicsError::BinaryMalformed);
+                        }
+                        for _ in (cur_tick + 1)..frame.tick {
+                            w.step_with_scheduler(fixed_dt, &InlineScheduler)?;
+                        }
+                        if let Some(raw) = frame.commands.as_deref() {
+                            let cmds = decode_commands_3d(raw)?;
+                            apply_commands_3d(w, &cmds)?;
+                        }
                         w.step_with_scheduler(fixed_dt, &InlineScheduler)?;
+                        cur_tick = frame.tick;
                     }
                     if w.step_index() != target_tick {
                         return Err(PhysicsError::BinaryMalformed);
@@ -634,6 +647,11 @@ impl ReplayerState {
             }
             None => (0, 0, 0, 0, 0, 0, [0; 4]),
         };
+        let profile = fa
+            .and_then(|f| f.profile)
+            .or_else(|| fb.and_then(|f| f.profile))
+            .map(|p| [p.broadphase_us, p.narrowphase_us, p.solver_us, p.total_us])
+            .unwrap_or(profile);
 
         let mut divergent_bodies = 0u32;
         let mut max_pos_delta = 0.0_f32;
@@ -2228,5 +2246,68 @@ mod tests {
         with_replayer(|r| r.staging = b"NOT_A_VALID_BARYXREC".to_vec());
         assert_eq!(replayer_commit_a(), 0);
         assert_eq!(replayer_frame_count(), 1);
+    }
+
+    #[test]
+    fn v2_compressed_command_stream_and_embedded_profile_seek_exactly() {
+        use baryx::recording::{RecordedCommand2d, RecordingStepProfile};
+        let dt = 1.0 / 60.0;
+        let mut world = World2d::new();
+        let body = world
+            .create_body(BodyDesc2d::dynamic_at(Vec2::ZERO))
+            .unwrap();
+        let mut rec = WorldRecorder2d::try_new(dt, "v2-stream")
+            .unwrap()
+            .with_keyframe_interval(100)
+            .with_compression(true)
+            .with_profile_capture(true);
+        rec.record_keyframe(&world, Some("start")).unwrap();
+        for t in 1..=10u64 {
+            let cmds = if t == 5 {
+                vec![RecordedCommand2d::ApplyImpulse {
+                    body_id: body,
+                    impulse: Vec2::new(4.0, 2.0),
+                }]
+            } else {
+                Vec::new()
+            };
+            rec.step_and_record(&mut world, &cmds, None).unwrap();
+        }
+        // Inject a deterministic embedded profile on the final frame to confirm UI readout.
+        let mut archive = rec.archive().clone();
+        archive.frames[10].profile = Some(RecordingStepProfile {
+            broadphase_us: 11,
+            narrowphase_us: 22,
+            solver_us: 33,
+            total_us: 77,
+            body_count: 1,
+            awake_count: 1,
+            sleeping_count: 0,
+            contact_count: 0,
+            joint_count: 0,
+            extension_count: 0,
+            max_penetration_m: 0.0,
+            max_contact_impulse: 0.0,
+        });
+        let mut bytes = Vec::new();
+        baryx::recording::encode_recording_with_options(
+            &archive,
+            baryx::recording::RecordingEncodeOptions {
+                compress: true,
+                ..Default::default()
+            },
+            &mut bytes,
+        )
+        .unwrap();
+
+        with_replayer(|r| r.staging = bytes);
+        assert_eq!(replayer_commit_a(), 1);
+        assert_eq!(replayer_frame_count(), 11);
+        assert_eq!(replayer_seek(10), 1);
+        let s = summary_str();
+        assert!(
+            s.contains("\"profile\":{\"broadphase_us\":11,\"narrowphase_us\":22,\"solver_us\":33,\"total_us\":77}"),
+            "expected embedded v2 profile in summary: {s}"
+        );
     }
 }
