@@ -86,9 +86,10 @@ Auxiliary excluded workspaces live outside the root `Cargo.lock`:
      steady-state allocations.
    - Canonical `BARYXWLD` v1 persists full 2D/3D (`f32` and `f64`) worlds, extensions, and
      registered `UserConstraint`s; `BARYXDLT` v1 encodes quantized incremental body deltas;
-     `BARYXREC` v2 adds command-stream, `StepProfile`, compression, and streaming support; and the
-     browser Replayer consumes `LiveInspectorFrame` v1 JSON streams over WebSocket alongside
-     offline 1-ULP diffing.
+     `BARYXREC` v2 single archives add command-stream, `StepProfile`, and `BXLZ` compression
+     support while `BARYXSTR` v2 provides bounded-RAM chunked streaming (unified on read by
+     `decode_recording_owned`); and the browser Replayer consumes `LiveInspectorFrame` v1 JSON
+     streams over WebSocket alongside offline 1-ULP diffing.
    - `World3d` (`Vec3`) and `World3dF64` (`DVec3`) share one sealed `WorldPos3` core with 100% API
      parity; both 2D and 3D worlds support uniform relative `shift_origin(delta)` and cooperative
      pull-model stepping (`begin_step` / `continue_step` / `cancel_step`).

@@ -631,22 +631,47 @@ impl Geometry {
             }
         }
 
-        // Expanding radial shockwave rings on explode_2d blasts.
+        // Expanding concentric shockwave rings + radial sparks on explode_2d blasts.
         for blast in &car.blasts {
             let age = tick.wrapping_sub(blast.tick);
             if age <= 28 {
                 let frac = age as f32 / 28.0;
-                let r = 0.25 + frac * 2.6;
-                let color = if age < 10 { 0xffd1_66ff } else { 0xff6b_4acc };
-                let segs = 20usize;
-                let mut prev = blast.pos + Vec2::new(r, 0.0);
+                let r_outer = 0.65 + frac * 2.55;
+                let r_inner = r_outer * 0.64;
+                let outer_col = if age < 10 {
+                    0xffe0_66ff
+                } else if age < 20 {
+                    0xffd1_66ff
+                } else {
+                    0xff7b_29ff
+                };
+                let inner_col = if age < 12 { 0xffb0_40ff } else { 0xff46_60ff };
+                let segs = 24usize;
+                let mut prev_out = blast.pos + Vec2::new(r_outer, 0.0);
+                let mut prev_in = blast.pos + Vec2::new(r_inner, 0.0);
                 for k in 1..=segs {
                     let (s, c) = sin_cos(k as f32 * core::f32::consts::TAU / segs as f32);
-                    let cur = blast.pos + Vec2::new(c * r, s * r);
-                    DebugDraw2d::line(self, prev, cur, color);
-                    prev = cur;
+                    let cur_out = blast.pos + Vec2::new(c * r_outer, s * r_outer);
+                    let cur_in = blast.pos + Vec2::new(c * r_inner, s * r_inner);
+                    DebugDraw2d::line(self, prev_out, cur_out, outer_col);
+                    DebugDraw2d::line(self, prev_in, cur_in, inner_col);
+                    prev_out = cur_out;
+                    prev_in = cur_in;
                 }
-                DebugDraw2d::point(self, blast.pos, 6.0 * (1.0 - frac * 0.6), 0xff46_60ff);
+                let spark_count = 8usize;
+                let spark_start = r_outer * 0.42;
+                let spark_end = r_outer * 1.18;
+                let spark_phase = frac * 0.35;
+                for s_idx in 0..spark_count {
+                    let ang =
+                        spark_phase + s_idx as f32 * core::f32::consts::TAU / spark_count as f32;
+                    let (sa, ca) = sin_cos(ang);
+                    let dir = Vec2::new(ca, sa);
+                    let tip = blast.pos + dir * spark_end;
+                    DebugDraw2d::line(self, blast.pos + dir * spark_start, tip, outer_col);
+                    DebugDraw2d::point(self, tip, 4.5 * (1.0 - frac * 0.5), inner_col);
+                }
+                DebugDraw2d::point(self, blast.pos, 7.5 * (1.0 - frac * 0.55), 0xff46_60ff);
             }
         }
     }
@@ -659,14 +684,14 @@ impl Geometry {
         (u, v)
     }
 
-    fn tapered_capsule_solid(&mut self, a: Vec3, b: Vec3, ra: f32, rb: f32, color: u32) {
+    pub(crate) fn tapered_capsule_solid(&mut self, a: Vec3, b: Vec3, ra: f32, rb: f32, color: u32) {
         let axis = b - a;
         let (u, v, n) = if axis.length_squared() > 1e-8 {
             let n = axis.normalize_or_zero();
             let (u, v) = Self::ortho_pair(n);
             (u, v, n)
         } else {
-            (Vec3::X, Vec3::Z, Vec3::Y)
+            (Vec3::Z, Vec3::X, Vec3::Y)
         };
         let sectors = 10usize;
         let ring = |c: Vec3, r: f32, sec: usize| -> Vec3 {
@@ -682,10 +707,10 @@ impl Geometry {
             let a1 = ring(a, ra, next);
             let b0 = ring(b, rb, sec);
             let b1 = ring(b, rb, next);
-            DebugDraw3d::triangle(self, a0, b1, a1, color);
-            DebugDraw3d::triangle(self, a0, b0, b1, color);
-            DebugDraw3d::triangle(self, pole_b, b1, b0, color);
-            DebugDraw3d::triangle(self, pole_a, a0, a1, color);
+            DebugDraw3d::triangle(self, a0, a1, b1, color);
+            DebugDraw3d::triangle(self, a0, b1, b0, color);
+            DebugDraw3d::triangle(self, pole_b, b0, b1, color);
+            DebugDraw3d::triangle(self, pole_a, a1, a0, color);
         }
     }
 
@@ -713,7 +738,7 @@ impl Geometry {
         }
     }
 
-    fn sphere_solid(&mut self, center: Vec3, r: f32, color: u32) {
+    pub(crate) fn sphere_solid(&mut self, center: Vec3, r: f32, color: u32) {
         let sectors = 12usize;
         let bands = 6usize;
         let pt = |band: usize, sec: usize| -> Vec3 {
@@ -822,7 +847,7 @@ impl Geometry {
                     let is_outer = a >= SKIRT_LAYER_VERTS;
                     let col = if !is_outer {
                         0xdad4_ffff
-                    } else if ((a - SKIRT_LAYER_VERTS) % SKIRT_COLS + (fi & 1)) % 2 == 0 {
+                    } else if ((a - SKIRT_LAYER_VERTS) % SKIRT_COLS + (fi & 1)).is_multiple_of(2) {
                         0xff6f_9eff
                     } else {
                         0xff96_b9ff

@@ -19,18 +19,30 @@
    - Decouple `verim` releases via dedicated `verim-vX.Y.Z` Git tags while keeping physics workspace
      tags (`vX.Y.Z`) publishing the remaining crates against explicit Cargo SemVer bounds.
    - Maintain bit-exact `Scalar4 == Sse2 == Avx2 == Neon == Wasm128` parity across every Tier A +
-     Tier B math optimization, verified by exhaustive `f32` transcendental sweeps and `verim-bench`.
+     Tier B math optimization: single-host `verim-bench` measures batch latency and verifies local
+     `Scalar4 == Auto` parity on the host ISA, while cross-architecture CI tests and exhaustive
+     `f32` transcendental sweeps enforce full cross-ISA parity across x86-64, ARM64 NEON, and WASM
+     SIMD128 targets.
 2. **Deep CoW rollback directory pool budgeting**:
    - Separate `CowPagePool::try_reserve_pages_only` from `try_reserve_directories` and derive
      directory root counts via `dir_budget(pages)` inside `reserve_rollback_capacity` so deep
      multi-page rollback rings never exhaust directory slots or fall back to heap allocations.
-3. **Quantized delta sync (`BARYXDLT`) & `BARYXREC` v2 recordings**:
+3. **Quantized delta sync (`BARYXDLT`), `BARYXREC` v1/v2 archives & `BARYXSTR` v2 streams**:
    - Standardize `BARYXDLT` v1 in `baryx-foundation::binary::delta` (`DeltaFrame2d` /
      `DeltaFrame3d`, dyadic fixed-point positions, `pack_rot2_u16`, `QuatPrecision::{Bits32,
      Bits64}`, `DeltaLimits`) with BLAKE3 integrity framing.
-   - Extend `BARYXREC` to v2 with optional command streams, per-frame `StepProfile` microsecond
-     timings, optional compression, and streaming chunk capture while preserving v1 read
-     compatibility in the offline dual-peer Replayer.
+   - Distinguish two recording container formats unified on read by `decode_recording_owned`:
+     - **`BARYXREC` v1/v2 single-archive container (`b"BARYXREC"`)**: v1 stores per-tick digests,
+       optional `BARYXWLD` keyframes, and UTF-8 notes; v2 adds optional command streams
+       (`RECORDING_FLAG_HAS_COMMANDS`), 64-byte `RecordingStepProfile` payloads
+       (`RECORDING_FLAG_HAS_PROFILES`), and deterministic `BXLZ` block compression
+       (`RECORDING_FLAG_COMPRESSED`). Uncompressed single-archive v1/v2 streams support zero-copy
+       borrowed decoding via `decode_recording`.
+     - **`BARYXSTR` v2 streaming chunked container (`b"BARYXSTR"`)**: bounded-RAM incremental
+       writer/reader (`ChunkedRecordingWriter` / `StreamingRecordingWriter` and
+       `ChunkedRecordingDecoder` / `StreamingRecordingReader`) emitting authenticated chunks and a
+       final stream-digest EOS footer, decoded seamlessly alongside `BARYXREC` v1/v2 by
+       `decode_recording_owned` and the browser Replayer.
 4. **Live WebSocket Inspector protocol (`LiveInspectorFrame` v1)**:
    - Define a minimal JSON wire schema (`v: 1`, `dim`, `tick`, `digest`, `label`, `fixed_dt`,
      `profile`, `stats`, `bodies`) consumed by the browser Replayer's opt-in Live Inspector client

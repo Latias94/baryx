@@ -8,12 +8,12 @@ const L2X = -0.55 / L2_LEN, L2Y = 0.25 / L2_LEN, L2Z = -0.45 / L2_LEN;
 const MAX_LIVE_BODIES = 8192;
 
 const BOX_FACES = [
-  [0, 1, 2, 3], // -Z
-  [5, 4, 7, 6], // +Z
-  [4, 0, 3, 7], // -X
-  [1, 5, 6, 2], // +X
-  [3, 2, 6, 7], // +Y
-  [4, 5, 1, 0], // -Y
+  [1, 0, 3, 2], // -Z
+  [4, 5, 6, 7], // +Z
+  [0, 4, 7, 3], // -X
+  [5, 1, 2, 6], // +X
+  [7, 6, 2, 3], // +Y
+  [0, 1, 5, 4], // -Y
 ];
 
 const BOX_EDGES = [
@@ -64,6 +64,15 @@ function finiteVec(arr, len, fallback) {
     out[i] = v;
   }
   return out;
+}
+
+function parseOptionalPoint(arr, fallback) {
+  if (!Array.isArray(arr) || arr.length < 2) return [...fallback];
+  const x = Number(arr[0]);
+  const y = Number(arr[1]);
+  const z = arr.length >= 3 ? Number(arr[2]) : 0;
+  if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) return [...fallback];
+  return [x, y, z];
 }
 
 /**
@@ -138,11 +147,15 @@ export function parseLiveInspectorFrame(raw) {
     const hx = Math.max(0.02, Number.isFinite(Number(heRaw[0])) ? Math.abs(Number(heRaw[0])) : 0.5);
     const hy = Math.max(0.02, Number.isFinite(Number(heRaw[1])) ? Math.abs(Number(heRaw[1])) : 0.5);
     const hz = Math.max(0.02, Number.isFinite(Number(heRaw[2])) ? Math.abs(Number(heRaw[2])) : 0.5);
+    const center = parseOptionalPoint(b.center, pos);
+    const com = parseOptionalPoint(b.com, pos);
     bodies.push({
       id: nonNegInt(b.id, i),
       kind: nonNegInt(b.kind, 2) & 3,
       awake: Boolean(b.awake),
       pos,
+      center,
+      com,
       rot,
       vel,
       half_extents: [hx, hy, hz],
@@ -203,7 +216,7 @@ function rotateQuat(q, x, y, z) {
 export function paintLiveInspectorFrame(canvas, frame, camera, opts) {
   const ctx = canvas.getContext('2d');
   const { width: w, height: h } = canvas.getBoundingClientRect();
-  const ratio = window.devicePixelRatio || 1;
+  const ratio = (typeof window !== 'undefined' && window.devicePixelRatio) || 1;
   const width = Math.round(w * ratio), height = Math.round(h * ratio);
   if (!width || !height) return;
 
@@ -255,7 +268,7 @@ export function paintLiveInspectorFrame(canvas, frame, camera, opts) {
   if (showBodies) {
     if (is2d) {
       for (const body of frame.bodies) {
-        const [px, py] = body.pos;
+        const [px, py] = body.center || body.pos;
         const [hx, hy] = body.half_extents;
         const [qx, qy, qz, qw] = body.rot;
         const angle = 2 * Math.atan2(qz, qw);
@@ -280,7 +293,7 @@ export function paintLiveInspectorFrame(canvas, frame, camera, opts) {
       const quads = [];
       const wireLines = [];
       for (const body of frame.bodies) {
-        const [px, py, pz] = body.pos;
+        const [px, py, pz] = body.center || body.pos;
         const [hx, hy, hz] = body.half_extents;
         const local = [
           [-hx, -hy, -hz], [hx, -hy, -hz], [hx, hy, -hz], [-hx, hy, -hz],
@@ -360,7 +373,7 @@ export function paintLiveInspectorFrame(canvas, frame, camera, opts) {
   if (showVel || showCom) {
     ctx.lineWidth = 1.4;
     for (const body of frame.bodies) {
-      const [px, py, pz] = body.pos;
+      const [px, py, pz] = body.com || body.pos;
       const p0 = project(px, py, pz);
       if (!p0) continue;
       if (showVel) {

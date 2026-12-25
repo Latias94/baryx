@@ -4,6 +4,9 @@ use baryx_2d::*;
 use verim::math::{abs_f32, clamp_f32, max_f32, sin_cos};
 
 pub const CAR2D_TARGET_Y: f32 = 1.1;
+pub const MAX_BLASTS: usize = 8;
+const MAX_BLAST_LIN_SPEED: f32 = 15.0;
+const MAX_BLAST_ANG_SPEED: f32 = 16.0;
 
 #[derive(Clone, Copy)]
 pub struct Blast2d {
@@ -32,9 +35,9 @@ fn terrain_height(x: f32) -> f32 {
     let (_, c2) = sin_cos(x * 0.88);
     let base = 0.55 * s1 + 0.28 * c2;
     let abs_x = abs_f32(x);
-    let rim = if abs_x > 8.2 {
-        let u = abs_x - 8.2;
-        0.48 * u * u
+    let rim = if abs_x > 7.6 {
+        let u = abs_x - 7.6;
+        0.62 * u * u
     } else {
         0.0
     };
@@ -49,15 +52,34 @@ impl Car2d {
         };
         let mut world = World2d::try_with_config(Vec2::new(0.0, -9.81), cfg)?;
 
-        // Rolling ghost-free Chain2d hills bounded by banked turn-around walls.
+        // Rolling ghost-free Chain2d hills bounded by curved upward half-pipe end curbs.
         let ground = world.create_body(BodyDesc2d::static_at(Vec2::ZERO))?;
-        let mut terrain_pts = Vec::with_capacity(57);
-        terrain_pts.push(Vec2::new(-11.4, 5.2));
+        let mut terrain_pts = Vec::with_capacity(67);
+        let y_left = terrain_height(-10.4);
+        let y_right = terrain_height(10.4);
+        let curb_top = 8.4_f32;
+        // Left curved upward curb + subtle inward top lip (left-to-right winding keeps normals inward).
+        terrain_pts.push(Vec2::new(-10.05, curb_top));
+        terrain_pts.push(Vec2::new(-10.72, curb_top - 0.55));
+        terrain_pts.push(Vec2::new(-11.02, curb_top - 1.35));
+        terrain_pts.push(Vec2::new(
+            -10.96,
+            y_left + (curb_top - 1.35 - y_left) * 0.52,
+        ));
+        terrain_pts.push(Vec2::new(-10.72, y_left + 0.58));
         for i in 0..=54 {
-            let x = -11.0 + (i as f32 / 54.0) * 22.0;
+            let x = -10.4 + (i as f32 / 54.0) * 20.8;
             terrain_pts.push(Vec2::new(x, terrain_height(x)));
         }
-        terrain_pts.push(Vec2::new(11.4, 5.2));
+        // Right curved upward curb + subtle inward top lip.
+        terrain_pts.push(Vec2::new(10.72, y_right + 0.58));
+        terrain_pts.push(Vec2::new(
+            10.96,
+            y_right + (curb_top - 1.35 - y_right) * 0.52,
+        ));
+        terrain_pts.push(Vec2::new(11.02, curb_top - 1.35));
+        terrain_pts.push(Vec2::new(10.72, curb_top - 0.55));
+        terrain_pts.push(Vec2::new(10.05, curb_top));
 
         let ground_mat = ChainMaterial2d {
             friction: 1.25,
@@ -138,7 +160,7 @@ impl Car2d {
                 Shape2d::Circle(Circle2d::try_new(0.27)?)
             };
             let mut sd = ShapeDesc2d::new(shape);
-            sd.density = 0.45;
+            sd.density = 0.75;
             sd.friction = 0.6;
             sd.restitution = 0.2;
             world.attach_shape(id, sd)?;
@@ -212,23 +234,58 @@ impl Car2d {
         Ok(())
     }
 
-    pub fn explode_at(&mut self, screen_x: f32, screen_y: f32, dist: f32, tick: u32) -> Res {
-        let pos = if abs_f32(screen_x) < 1e-4 && abs_f32(screen_y) < 1e-4 {
-            // Toolbar "Blast" button fires directly under/ahead of the car.
-            self.world
-                .body_transform(self.chassis)
-                .map_or(Vec2::new(0.0, 0.5), |tf| {
-                    tf.p + Vec2::new(self.dir as f32 * 1.2, -0.55)
-                })
-        } else {
-            let wx = clamp_f32(screen_x * dist, -10.5, 10.5);
-            let wy = clamp_f32(CAR2D_TARGET_Y + screen_y * dist, -1.5, 6.0);
-            Vec2::new(wx, max_f32(wy, terrain_height(wx) - 0.3))
-        };
-        let desc = ExplosionDesc2d::new(pos, 2.4, 2.4, 15.0);
+    fn apply_blast(&mut self, pos: Vec2, tick: u32) -> Res {
+        let desc = ExplosionDesc2d::new(pos, 2.2, 2.2, 5.2);
         let _ = self.world.explode(desc)?;
+        // Clamp dynamic velocities so stacked Boost + Blast clicks stay dramatic yet contained.
+        let mut clamped = [(BodyId::NULL, Vec2::ZERO, 0.0_f32); 16];
+        let mut clamp_count = 0usize;
+        self.world.visit_bodies(|id, _| {
+            if self.world.body_type(id) == Some(BodyType::Dynamic)
+                && let Some((v, w)) = self.world.body_velocity(id)
+            {
+                let speed = v.length();
+                let next_v = if speed > MAX_BLAST_LIN_SPEED {
+                    v * (MAX_BLAST_LIN_SPEED / speed)
+                } else {
+                    v
+                };
+                let next_w = clamp_f32(w, -MAX_BLAST_ANG_SPEED, MAX_BLAST_ANG_SPEED);
+                if (speed > MAX_BLAST_LIN_SPEED || abs_f32(w) > MAX_BLAST_ANG_SPEED)
+                    && clamp_count < clamped.len()
+                {
+                    clamped[clamp_count] = (id, next_v, next_w);
+                    clamp_count += 1;
+                }
+            }
+        });
+        for &(id, v, w) in &clamped[..clamp_count] {
+            self.world.set_body_velocity(id, v, w)?;
+        }
+        if self.blasts.len() >= MAX_BLASTS {
+            self.blasts.remove(0);
+        }
         self.blasts.push(Blast2d { pos, tick });
         Ok(())
+    }
+
+    pub fn explode_near_car(&mut self, tick: u32) -> Res {
+        let pos = self
+            .world
+            .body_transform(self.chassis)
+            .map_or(Vec2::new(0.0, 0.5), |tf| {
+                let bx = clamp_f32(tf.p.x + self.dir as f32 * 0.9, -9.2, 9.2);
+                let by = max_f32(tf.p.y - 0.55, terrain_height(bx) - 0.25);
+                Vec2::new(bx, by)
+            });
+        self.apply_blast(pos, tick)
+    }
+
+    pub fn explode_at(&mut self, screen_x: f32, screen_y: f32, dist: f32, tick: u32) -> Res {
+        let wx = clamp_f32(screen_x * dist, -9.8, 9.8);
+        let wy = clamp_f32(CAR2D_TARGET_Y + screen_y * dist, -1.2, 6.5);
+        let pos = Vec2::new(wx, max_f32(wy, terrain_height(wx) - 0.3));
+        self.apply_blast(pos, tick)
     }
 
     pub fn capture(&mut self) {

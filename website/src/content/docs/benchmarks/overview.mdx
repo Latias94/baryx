@@ -80,11 +80,17 @@ Real `World3d` + extension workloads (`cargo run --locked --release --manifest-p
 | `E9` | Offline pure-Rust `baryx-vhacd` (arch/U/chair/torus) | PASS | 2.30 / 69.78 | offline | 100% concavity reduction, ≤ 11 SAT-ready hulls |
 | `E10` | `BARYXWLD` v1 binary save/load (256 bodies + cloth) | PASS | 1.60 / 2.19 | load/save | **228.3 MiB/s** encode, **199.7 MiB/s** decode, `0` diff & `0` replay mismatches |
 
-**v0.4 extension suite expansion (`E11–E15` & `V1`)**: Baryx v0.4 extends the stability-gated harness with `E11–E15` (anime local-space multilayer cloth + Cosserat twin-tails, 2D `WheelJoint2d` car over `Chain2d` hills + `explode`, 3D `PathConstraint3d` + `explode` + dynamic terrain refit, CoACD-style `DecomposeMode::MeshCut` + `BARYXVHC` binary cache, and Featherstone RNEA/IK + dual-space ragdoll control) plus `V1` (`verim` cross-ISA parity & microbenchmark gate).
+**v0.4 extension suite expansion (`E11–E15` & `V1`)**: Baryx v0.4 extends the stability-gated `extensions` registry in `bench/src/extensions.rs` with:
+- **`E11`** — Anime Hair & Multi-Layer Skirt (`soft::anime_secondary_motion`)
+- **`E12`** — Vehicle Pacejka/Aero/ABS + Rubble (`controllers::vehicle_v04`)
+- **`E13`** — Active `PhysicsControl` Ragdoll + RNEA + IK (`controllers::active_ragdoll_v04`)
+- **`E14`** — Reelback Deep Rollback Ring (36 snapshots, `rigid::deep_rollback`)
+- **`E15`** — Core v0.4 Showcase (Newton's Cradle, `PathConstraint`, `TaperedCylinder` + `OffsetCenterOfMass`, `explode_3d`, 2D `WheelJoint2d` + `Chain2d`, `rigid::core_v04_showcase`)
+- **`V1`** — `baryx-vhacd` `MeshCut` vs `Voxel` Quality Gate (`vhacd::meshcut_quality_gate`)
 
 ## Verim math (`verim-bench`)
 
-Median **ns per item** in batch mode (16,384 items/batch, idle-CPU Windows x64 Intel i7-11700 AVX2 release capture after Tier A + Tier B optimizations, `Scalar4 == Sse2 == Avx2 == Neon` `parity: true`). Because `verim` spans linear algebra, wide-SIMD transcendentals, and network quantization, each category is compared only against libraries that provide that capability.
+Median **ns per item** in batch mode (16,384 items/batch, idle-CPU Windows x64 Intel i7-11700 AVX2 release capture after Tier A + Tier B optimizations). On a single host, `verim-bench` measures batch latency and checks local `Scalar4 == Auto` bit parity (`parity: true` against that host's SIMD backend); full cross-ISA parity (`Scalar4 == Sse2 == Avx2 == Neon == Wasm128`) is verified separately by the cross-architecture CI test matrix and exhaustive `f32` transcendental sweeps. Because `verim` spans linear algebra, wide-SIMD transcendentals, and network quantization, each category is compared only against libraries that provide that capability.
 
 ### Linear algebra (`f32`, Tier A + Tier B scalar batch)
 
@@ -100,7 +106,7 @@ Median **ns per item** in batch mode (16,384 items/batch, idle-CPU Windows x64 I
 
 ### Deterministic transcendentals (`f32`, 1× scalar / 4× SSE2 / 8× AVX2)
 
-Every backend yields bit-identical lanes (`Scalar4 == Sse2 == Avx2 == Neon == Wasm128`); exhaustive `f32` sweeps verify 0-bit cross-ISA parity and tight ULP bounds (`atan2` max **2 ULP** over 4.26B inputs).
+Every backend yields bit-identical lanes across cross-ISA CI parity tests (`Scalar4 == Sse2 == Avx2 == Neon == Wasm128`), while single-host `verim-bench` verifies local `Scalar4 == Auto` parity alongside the x64 timings below; exhaustive `f32` sweeps confirm tight ULP bounds (`atan2` max **2 ULP** over 4.26B inputs).
 
 | Kernel (`f32`) | verim scalar (1×) | verim SSE2 (4×) | verim AVX2 (8×) | Notes |
 | --- | ---: | ---: | ---: | --- |

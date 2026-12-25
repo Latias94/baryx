@@ -146,7 +146,7 @@ fn main() -> Result<(), PhysicsError> {
 
 ### 独立数学库 `verim`（`verim-bench`，ns/op，16,384 项/批，Tier A + Tier B）
 
-`verim` 强制跨指令集逐比特一致（`Scalar4 == Sse2 == Avx2 == Neon == Wasm128`，零 FMA、零 `libm`），以下为 Windows x64 Intel i7-11700 AVX2 空闲 CPU Release 实测：
+`verim` 通过跨架构 CI 测试与全位型 `f32` 扫描强制保障跨指令集逐比特一致（`Scalar4 == Sse2 == Avx2 == Neon == Wasm128`，零 FMA、零 `libm`）；以下单机 `verim-bench` 耗时采集自 Windows x64 Intel i7-11700 AVX2 空闲 CPU Release 构建（同步校验本机 `Scalar4 == Auto` 一致）：
 
 | 线性代数（`f32`） | 优化前 → 优化后（`verim`） | 亮点 | 超越函数（`f32`） | 标量（1×） | AVX2（8×） | 亮点 |
 | --- | ---: | --- | --- | ---: | ---: | --- |

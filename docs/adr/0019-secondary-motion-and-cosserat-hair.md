@@ -42,12 +42,23 @@
      v0.4 fields remain at defaults.
 
 ## Consequences & Trade-offs
-- **Gains**: Studio-grade anime cloth and hair secondary motion with zero limb clipping, zero
-  ribbon twist flips, zero steady-state heap allocations, and exact GGPO rollback / `BARYXWLD`
-  serialization.
-- **Costs**: Local-space and multilayer cloth assets carry optional per-vertex weight tables and
-  extra solver substeps; callers opt in per controller so simple v0.3 cloth assets pay zero extra
-  cost.
+- **Gains & Measurable Gates**: Studio-grade anime cloth and hair secondary motion backed by
+  quantitative regression gates in `E11` (`max_penetration_m <= 0.002` against local body proxies,
+  `max_strand_stretch < 0.02`, finite Cosserat Bishop/Darboux rod orientations with continuous
+  twist tracking under high-speed kicks/spins, and 0-bit CoW rollback replay divergence
+  `replay_mismatches == 0`) plus deterministic `BARYXWLD` persistence.
+- **Steady-State Allocation Scope**: Steady-state simulation (`prepare_step` / `step`) and CoW
+  rollback (`capture_snapshot` / `restore_snapshot`) perform zero heap allocations after
+  registration (`E11` counting-allocator gate `peak_calls == 0`). Asset construction, controller
+  registration, `BARYXWLD` encode/decode, and explicit topology rebuilds remain setup/IO-time
+  allocations.
+- **Default Preallocated Slot Costs**: Each registered `SoftBodyController3d` preallocates
+  rollback-tracked storage for `DEFAULT_MAX_LOCAL_COLLIDERS = 64` local-collider slots,
+  `DEFAULT_MAX_WIND_ZONES = 16` wind-zone slots, and per-particle animation-target buffers
+  (`2 * base_particles` `Vec3`s) even when v0.4 secondary-motion features are idle; callers can
+  lower `max_local_colliders` / `max_wind_zones` in `SoftBodyConfig3d` to reduce memory footprint.
+  Optional per-vertex weight maps, Cosserat rod buffers, vertex-split headroom (`max_split_vertices`),
+  and extra solver substeps are only allocated/executed when configured on the asset or controller.
 
 ## Considered Options
 - **Dedicated separate `baryx-hair` crate**: Rejected because skirts, ribbons, and hair share
