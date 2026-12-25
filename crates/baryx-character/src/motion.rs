@@ -989,8 +989,8 @@ pub(crate) fn step<V: Vector, P: Position<V>, S: Scene<V, P>>(
         cfg,
         &mut state,
         post_velocity,
-        false,
-        false,
+        grounded,
+        start_jumping,
         scene,
         scratch,
         carrier,
@@ -1349,8 +1349,8 @@ fn classify_ground<V: Vector, P: Position<V>, S: Scene<V, P>>(
         //   with world_vel.up <= 0 as jumping away from it.
         let separating = if cfg.up == V::ZERO {
             false
-        } else if was_grounded_relative {
-            initial_jumping
+        } else if was_grounded_relative && !initial_jumping {
+            false
         } else {
             rel_vel.dot(cfg.up) > DEPART_DEADBAND
                 && rel_vel.dot(contact.normal) > DEPART_DEADBAND
@@ -1752,8 +1752,12 @@ fn move_shape<V: Vector, P: Position<V>, S: Scene<V, P>>(
                     Some(c) => (c.velocity + c.conveyor).clean(),
                     None => sup.velocity,
                 };
+                let wish_rel_up = (stage1_wish - sup_carry).dot(cfg.up);
                 let rel = (velocity - sup_carry).clean();
-                if rel.dot(sup.surface_normal) > 1e-4 && rel.dot(cfg.up) > 1e-4 {
+                if wish_rel_up > 1e-4
+                    && rel.dot(sup.surface_normal) > 1e-4
+                    && rel.dot(cfg.up) > 1e-4
+                {
                     let grounded_vel =
                         (on_slope(rel, cfg.up, sup.surface_normal) + sup_carry).clean();
                     velocity = scratch.constraints.solve(grounded_vel);

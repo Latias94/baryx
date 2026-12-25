@@ -203,9 +203,16 @@ impl Space {
                         None,
                         None,
                     );
-                    // Leave the abutments intact. The middle pin is the weakest link.
+                    // Leave the abutments intact. The middle pin is the weakest link, with
+                    // stronger outer pins so the boulder snaps the center first and cascades outward.
                     world.create_joint(if scene == 10 && i > 0 {
-                        hinge.with_break_force(if i == 4 { 230. } else { 350. })
+                        hinge.with_break_force(if i == 4 {
+                            230.
+                        } else if i == 3 || i == 5 {
+                            900.
+                        } else {
+                            1600.
+                        })
                     } else {
                         hinge
                     })?;

@@ -585,7 +585,14 @@ mod tests {
                 .all(|&b| s.world.body_transform(b).unwrap().p.y > 1.5)
         );
         replay(&mut s, 480, 100);
-        assert!(s.fractures.iter().any(|f| f.tick > s.fractures[0].tick));
+        assert!(
+            s.fractures.iter().any(|f| f.tick > s.fractures[0].tick),
+            "fractures={:?}",
+            s.fractures
+                .iter()
+                .map(|f| (f.tick, f.position))
+                .collect::<Vec<_>>()
+        );
         assert!(s.fractures.len() >= 2 && s.fractures.iter().any(|f| f.position.x.abs() < 0.2));
         assert!(s.world.body_transform(ids[3]).unwrap().p.y < 1.);
     }

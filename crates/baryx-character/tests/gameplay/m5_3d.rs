@@ -1785,3 +1785,51 @@ fn p2_1_tapered_capsule_and_p2_2_max_hits_exceeded() {
         "expected max_hits_exceeded() == true when 12 distinct normals exceed max_num_hits = 4"
     );
 }
+
+#[test]
+fn manual_update_walk_stairs_stick_to_floor_climbs_four_steps() {
+    let mut world = World3d::new();
+    floor(&mut world);
+    let mut stairs = Vec::new();
+    for j in 0..4 {
+        let h = 0.125 * (j + 1) as f32;
+        let b = world
+            .create_body(BodyDesc3d::static_at(Vec3::new(j as f32 + 0.5, h, 0.0)))
+            .unwrap();
+        world
+            .attach_shape(b, ShapeDesc3d::new(cuboid(Vec3::new(0.5, h, 4.0))))
+            .unwrap();
+        stairs.push(b);
+    }
+
+    let start = Vec3::new(-0.75, 0.82, 0.0);
+    let mut player = CharacterVirtual3d::new(CharacterSettings3d::default(), start).unwrap();
+    let mut commands = CommandBuffer3d::default();
+    let mut max_climb = 0.0_f32;
+    for _ in 0..90 {
+        commands.clear(world.step_index());
+        let query = world.sync_queries().unwrap();
+        player.set_relative_velocity(Vec3::X * 2.0).unwrap();
+        let x0 = player.position().x;
+        player
+            .update(DT, -Vec3::Y * 9.81, &query, &mut commands)
+            .unwrap();
+        let remaining = 2.0 * DT - (player.position().x - x0);
+        if remaining > 1e-4 {
+            player.walk_stairs(Vec3::X * remaining, &query).unwrap();
+        }
+        player.stick_to_floor(&query).unwrap();
+        world
+            .apply_batch_ordered(std::slice::from_mut(&mut commands))
+            .unwrap();
+        world.step(DT).unwrap();
+        if player.ground_body().is_some_and(|id| stairs.contains(&id)) && player.position().x > 1.0
+        {
+            max_climb = max_climb.max(player.position().y - start.y);
+        }
+    }
+    assert!(
+        max_climb > 0.45,
+        "manual update + walk_stairs + stick_to_floor must climb past step 2 without false InAir lip drop: max_climb={max_climb}"
+    );
+}
