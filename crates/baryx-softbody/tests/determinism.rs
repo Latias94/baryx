@@ -119,12 +119,12 @@ fn portable_trace() {
         }
     }
     // One fixed reference shared by native and wasm32, including the rigid host.
-    // Updated after flat v1 unconditional asset/config hashing and section_mask layout.
+    // Updated after flat v1 unconditional SolverConfig and softbody asset/config hashing.
     assert_eq!(
         h.finalize(),
         [
-            42, 73, 231, 237, 194, 134, 200, 169, 45, 242, 54, 245, 115, 151, 251, 55, 87, 73, 160,
-            168, 195, 238, 63, 194, 23, 20, 6, 20, 20, 166, 244, 6
+            33, 80, 15, 183, 235, 194, 164, 122, 25, 198, 153, 87, 218, 20, 151, 237, 202, 82, 128,
+            78, 175, 81, 238, 71, 156, 218, 217, 215, 48, 12, 10, 188
         ]
     );
 }
