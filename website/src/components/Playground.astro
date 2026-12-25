@@ -28,13 +28,33 @@ const { mini = false } = Astro.props;
   <div class="telemetry">
     <span>Tick <b data-tick>0</b></span>
     <span>Bodies <b data-count>0</b></span>
+    <span class="debug-only">Awake <b data-awake>0</b></span>
+    <span class="debug-only">Sleep <b data-sleeping>0</b></span>
+    <span class="debug-only">Islands <b data-islands>0</b></span>
+    <span class="debug-only">Contacts <b data-contacts>0</b></span>
     <span>BLAKE3 <b data-digest>—</b></span>
   </div>
   <div class="controls">
     <button data-play>Pause</button><button data-step>Step</button><button data-reset>Reset</button>
     <button data-spawn>Spawn</button><button data-pose hidden>Enable motors</button>
-    <label><input type="checkbox" value="1" /> Contacts</label>
-    <label><input type="checkbox" value="4" /> BVH</label>
+  </div>
+  <div class="controls debug">
+    <label class="color-mode">Color
+      <select data-color aria-label="Color mode">
+        <option value="0">Motion</option>
+        <option value="1">Sleep</option>
+        <option value="2">Island</option>
+        <option value="3">Shape</option>
+      </select>
+    </label>
+    <label title="Contact witnesses and surface normals"><input type="checkbox" value="1" /> Contacts</label>
+    <label title="Contact normal impulse arrows"><input type="checkbox" value="32" /> Impulses</label>
+    <label title="Body linear velocity arrows"><input type="checkbox" value="8" /> Velocities</label>
+    <label title="Joint angular arcs, rails, and swing cones"><input type="checkbox" value="16" /> Limits</label>
+    <label title="Color contacts and joints by solver graph color"><input type="checkbox" value="64" /> Graph</label>
+    <label title="Center-of-mass local axes"><input type="checkbox" value="128" /> COM</label>
+    <label title="Tight shape AABBs"><input type="checkbox" value="2" /> AABBs</label>
+    <label title="Broadphase 4-wide BVH bounds"><input type="checkbox" value="4" /> BVH</label>
   </div>
   <div class="controls snapshot">
     <button data-capture>Capture snapshot</button><button data-restore disabled>Restore</button>

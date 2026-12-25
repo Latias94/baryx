@@ -21,6 +21,8 @@ function step(n) {
   for (let i = 0; i < n; i++) assert.equal(api.step_scene(), 1, 'step ' + api.get_tick());
 }
 
+const WAVE4B_ALL_LAYERS = 1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 | 256;
+
 function geometry(flags = 1) {
   api.render_debug(flags, 0.35, 0.22, 15);
   for (const [kind, stride] of [['line', 7], ['point', 5]]) {
@@ -29,6 +31,44 @@ function geometry(flags = 1) {
     const data = new Float32Array(api.memory.buffer, api[kind + '_buf_ptr'](), count * stride);
     assert(data.every((v, i) => i % stride === stride - 1 || Number.isFinite(v)));
   }
+}
+
+function checkWave4bDebug(spec) {
+  const bodies = api.get_body_count();
+  const awake = api.get_awake_count();
+  const sleeping = api.get_sleeping_count();
+  const islands = api.get_island_count();
+  const contacts = api.get_contact_count();
+  for (const [name, value] of [
+    ['awake', awake],
+    ['sleeping', sleeping],
+    ['islands', islands],
+    ['contacts', contacts],
+  ]) {
+    assert(Number.isInteger(value) && value >= 0, `${spec.name}: invalid ${name}=${value}`);
+  }
+  assert(
+    awake + sleeping <= bodies,
+    `${spec.name}: invalid awake(${awake}) + sleeping(${sleeping}) for bodies(${bodies})`,
+  );
+  if (spec.id === 3) {
+    assert.equal(awake + sleeping, 0, `${spec.name}: virtual character scene has no dynamic bodies`);
+    assert.equal(islands, 0, `${spec.name}: virtual character scene has no dynamic islands`);
+  } else {
+    assert(awake + sleeping >= 1, `${spec.name}: expected >= 1 dynamic body`);
+    assert(islands >= 1, `${spec.name}: expected >= 1 island, got ${islands}`);
+  }
+
+  geometry(0);
+  const baseLines = api.line_count();
+  for (let mode = 0; mode <= 3; mode++) {
+    geometry(WAVE4B_ALL_LAYERS | (mode << 9));
+    assert(
+      api.line_count() > baseLines,
+      `${spec.name} color mode ${mode}: Wave 4B layers did not add debug geometry`,
+    );
+  }
+  return { awake, sleeping, islands, contacts };
 }
 
 function dynamicY(count) {
@@ -140,6 +180,7 @@ for (const spec of SCENES) {
   const clothInitial = i === 8 ? clothVertices() : null;
   const waterHistory = i === 9 ? dynamicY(4).map((y) => ({ min: y, max: y })) : null;
   step(20);
+  checkWave4bDebug(spec);
   geometry();
   const lines = api.line_count();
   const saved = digest();
@@ -235,6 +276,7 @@ for (const spec of SCENES) {
 
   // Run full 360..600-tick physics telemetry gate on a clean reset of every scene.
   const telemetry = runTelemetryGate(spec);
+  const stats = checkWave4bDebug(spec);
   console.log({
     scene: i,
     name: spec.name,
@@ -242,6 +284,7 @@ for (const spec of SCENES) {
     lines,
     perturbedLines,
     replay: 'exact',
+    stats,
     telemetry,
   });
 }

@@ -56,13 +56,14 @@ function paint(canvas, api, id, yaw, pitch, distance, flags) {
   const memory = api.memory.buffer;
   const words = new Uint32Array(memory), f = new Float32Array(memory);
   const coord = i => project(f[i],f[i+1],f[i+2]);
+  const colorMode = (flags >>> 9) & 3;
   const lines = api.line_buf_ptr()/4, end = lines + 7*api.line_count();
   for (let i=lines; i<end; i+=7) {
     const a = coord(i), b = coord(i+3);
     if (!a || !b) continue;
     const rgba = words[i+6];
     let color = '#' + hex(rgba);
-    if (rgba === 0x57c4ffff) {
+    if (colorMode === 0 && rgba === 0x57c4ffff) {
       const depth = (a[2]+b[2])/2;
       color = depth < -0.35 ? '#3094ad9c' : depth < 0 ? '#48cadfd9' : '#82f5ff';
       if (id === 9 && f[i+1]<=0 && f[i+4]<=0) color = f[i+1]<=-3 && f[i+4]<=-3 ? '#284659' : '#6bafff';
@@ -81,7 +82,7 @@ function paint(canvas, api, id, yaw, pitch, distance, flags) {
     const p = coord(i);
     if (!p) continue;
     const r = f[i+3]/2;
-    ctx.fillStyle = words[i+4] === 0x57c4ffff ? '#ffc36b' : '#' + hex(words[i+4]);
+    ctx.fillStyle = colorMode === 0 && words[i+4] === 0x57c4ffff ? '#ffc36b' : '#' + hex(words[i+4]);
     ctx.fillRect(p[0]-r,p[1]-r,2*r,2*r);
   }
 }
@@ -90,7 +91,8 @@ class PhysicsLab extends HTMLElement {
   async connectedCallback() {
     const find = selector => this.querySelector(selector);
     const button = key => find('[data-' + key + ']');
-    const canvas = find('canvas'), scene = find('select'), status = find('.loading');
+    const canvas = find('canvas'), scene = find('.lab-head select'), status = find('.loading');
+    const colorSelect = find('[data-color]');
     const mini = this.classList.contains('mini');
     const fail = error => {
       status.hidden = false;
@@ -164,8 +166,9 @@ class PhysicsLab extends HTMLElement {
       if (command(api.restore_snapshot())) find('output').textContent =
         (saved === digest() ? 'Matched ' : 'Mismatch with ') + saved;
     };
-    const layers = [...this.querySelectorAll('input')];
+    const layers = [...this.querySelectorAll('input[type="checkbox"]')];
     for (const layer of layers) layer.onchange = () => {dirty = true;};
+    if (colorSelect) colorSelect.onchange = () => {dirty = true;};
     canvas.onpointerdown = e => {
       if (!e.isPrimary) return;
       canvas.setPointerCapture(e.pointerId);
@@ -219,10 +222,18 @@ class PhysicsLab extends HTMLElement {
           dirty = true;
         }
         if (dirty) {
-          const flags = layers.reduce((v,l) => l.checked ? v | Number(l.value) : v,0);
+          const layerBits = layers.reduce((v,l) => l.checked ? v | Number(l.value) : v,0);
+          const colorBits = colorSelect ? ((colorSelect.selectedIndex & 3) << 9) : 0;
+          const flags = layerBits | colorBits;
           paint(canvas,api,id,yaw,pitch,distance,flags);
           button('tick').textContent = api.get_tick();
           button('count').textContent = api.get_body_count();
+          const awake = button('awake'), sleeping = button('sleeping');
+          const islands = button('islands'), contacts = button('contacts');
+          if (awake) awake.textContent = api.get_awake_count();
+          if (sleeping) sleeping.textContent = api.get_sleeping_count();
+          if (islands) islands.textContent = api.get_island_count();
+          if (contacts) contacts.textContent = api.get_contact_count();
           button('digest').textContent = digest();
           button('pose').textContent = api.pose_active() ? 'Disable motors' : 'Enable motors';
           dirty = false;

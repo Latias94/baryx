@@ -78,14 +78,19 @@ html:has(.splash) .content-panel { border: 0; }
 .hint, .loading { position: absolute; left: 0; width: 100%; text-align: center; pointer-events: none; }
 .hint { bottom: .7rem; color: #b1c6d1; font-size: .77rem; text-shadow: 0 1px 2px #000; }
 .loading { top: 46%; color: #ffbe69; }
-.telemetry { justify-content: space-between; color: #a4bcca; background: #09131d; border-block: 1px solid #223846; }
+.telemetry { justify-content: space-between; color: #a4bcca; background: #09131d; border-block: 1px solid #223846; font-variant-numeric: tabular-nums; }
+.telemetry span { white-space: nowrap; }
 .telemetry b { color: #85e7f4; }
 .telemetry [data-digest], .lab output { color: #ffbf68; }
 .controls label { display: inline-flex; gap: .35rem; align-items: center; cursor: pointer; }
 .controls input { accent-color: #72eaf4; }
-.controls.snapshot { padding-top: 0; }
+.controls.debug { padding-block: .55rem; border-top: 1px solid #1b2f3d; background: #0a151f; gap: .55rem .7rem; font-size: .79rem; }
+.controls.debug label { white-space: nowrap; color: #b7d0de; }
+.controls.debug .color-mode { color: #8ca8b8; gap: .4rem; }
+.controls.debug select { padding: .26rem .5rem; font-size: .78rem; }
+.controls.snapshot { padding-top: .65rem; border-top: 1px solid #1b2f3d; }
 .mini canvas { height: clamp(17rem,32vw,25rem); }
-.mini :is(.snapshot,label,[data-step],.hint) { display: none; }
+.mini :is(.snapshot,.debug,.debug-only,label,[data-step],.hint) { display: none; }
 .mini .controls { justify-content: center; }
 @media(max-width: 54rem) {
   .splash, .features { grid-template-columns: minmax(0,1fr); }
@@ -96,5 +101,5 @@ html:has(.splash) .content-panel { border: 0; }
   .lab .rate { display: none; }
   .lab .hint { font-size: .69rem; }
   .lab button { padding: .42rem .55rem; }
-  .lab select { width: calc(100% - 4.5rem); }
+  .lab-head select { width: calc(100% - 4.5rem); }
 }

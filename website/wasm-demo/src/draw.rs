@@ -106,31 +106,82 @@ impl Geometry {
     pub fn space(&mut self, space: &mut crate::Space, tick: u32, flags: baryx_3d::DebugDrawFlags) {
         use crate::scenes::{SIDE, pinned};
         let world = &space.world;
-        world.debug_draw(flags, self);
         if let Some(terrain) = &space.terrain {
-            let start = if flags.aabbs { 12 } else { 0 };
-            self.lines.splice(
-                start..start + 3 * terrain.triangles,
-                terrain.edges.lines.iter().copied(),
+            // World3d::debug_draw emits COM triads and velocity arrows before shapes.
+            // Split those prefix layers so the terrain shape offset is always exact.
+            if flags.center_of_mass || flags.velocities {
+                world.debug_draw(
+                    baryx_3d::DebugDrawFlags {
+                        center_of_mass: flags.center_of_mass,
+                        velocities: flags.velocities,
+                        color_mode: flags.color_mode,
+                        ..Default::default()
+                    },
+                    self,
+                );
+            }
+            let shape_start = self.lines.len();
+            world.debug_draw(
+                baryx_3d::DebugDrawFlags {
+                    center_of_mass: false,
+                    velocities: false,
+                    ..flags
+                },
+                self,
             );
+            if flags.bodies {
+                let start = shape_start + usize::from(flags.aabbs) * 12;
+                let end = start + 3 * terrain.triangles;
+                if end <= self.lines.len() {
+                    let shape_type = flags.color_mode == baryx_3d::DebugColorMode::ShapeType;
+                    self.lines.splice(
+                        start..end,
+                        terrain.edges.lines.iter().copied().map(|mut line| {
+                            if shape_type {
+                                line[6] = 0xf062_92aa;
+                            }
+                            line
+                        }),
+                    );
+                }
+            }
+        } else {
+            world.debug_draw(flags, self);
         }
         if let Some(w) = &space.walker {
-            self.character(w.actor.position());
+            if flags.velocities || flags.center_of_mass || flags.contact_impulses {
+                w.actor.debug_draw(self);
+            } else {
+                self.character(w.actor.position());
+            }
+        }
+        if let Some(doll) = &space.doll
+            && (flags.center_of_mass || flags.joint_limits || flags.articulations)
+        {
+            doll.debug_draw(world, self);
         }
         if let Some(car) = &space.vehicle {
-            self.vehicle(world, car);
+            if flags.velocities || flags.contact_impulses || flags.center_of_mass {
+                car.debug_draw(world, self);
+            } else {
+                self.vehicle(world, car);
+            }
         }
         if let Some(cloth) = &mut space.cloth {
-            let nodes = cloth.particle_positions();
-            for (i, &p) in nodes.iter().enumerate() {
-                if i % SIDE != 0 {
-                    DebugDraw3d::line(self, nodes[i - 1], p, 0x45efb5ff);
-                }
-                if i >= SIDE {
-                    DebugDraw3d::line(self, nodes[i - SIDE], p, 0x38dffaff);
-                }
-                if pinned(i) {
-                    DebugDraw3d::point(self, p, 5., 0xffb040ff);
+            if flags.center_of_mass || flags.joint_limits {
+                cloth.debug_draw(self);
+            } else {
+                let nodes = cloth.particle_positions();
+                for (i, &p) in nodes.iter().enumerate() {
+                    if i % SIDE != 0 {
+                        DebugDraw3d::line(self, nodes[i - 1], p, 0x45efb5ff);
+                    }
+                    if i >= SIDE {
+                        DebugDraw3d::line(self, nodes[i - SIDE], p, 0x38dffaff);
+                    }
+                    if pinned(i) {
+                        DebugDraw3d::point(self, p, 5., 0xffb040ff);
+                    }
                 }
             }
         }

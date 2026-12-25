@@ -4,7 +4,9 @@ mod scenes;
 mod tumbler;
 use baryx::foundation::hash::CanonicalHasher;
 use baryx_2d::Vec2;
-use baryx_3d::{BodyType, DebugDrawFlags, DigestMode, InlineScheduler, PhysicsError, Vec3};
+use baryx_3d::{
+    BodyType, DebugColorMode, DebugDrawFlags, DigestMode, InlineScheduler, PhysicsError, Vec3,
+};
 use draw::Geometry;
 use scenes::Space;
 use std::cell::RefCell;
@@ -27,11 +29,41 @@ struct Demo {
     camera: [f32; 3],
 }
 
+#[derive(Clone, Copy, Default)]
+struct WorldSummary {
+    awake: u32,
+    sleeping: u32,
+    islands: u32,
+    contacts: u32,
+}
+
 impl Demo {
     fn count(&self) -> usize {
         match &self.scene {
             Scene::Plane(t) => t.world.body_count(),
             Scene::Space(s) => s.world.body_count(),
+        }
+    }
+    fn stats(&self) -> WorldSummary {
+        match &self.scene {
+            Scene::Plane(t) => {
+                let s = t.world.stats();
+                WorldSummary {
+                    awake: s.awake_dynamic_body_count as u32,
+                    sleeping: s.sleeping_dynamic_body_count as u32,
+                    islands: (s.awake_island_count + s.sleeping_island_count) as u32,
+                    contacts: s.contact_point_count as u32,
+                }
+            }
+            Scene::Space(s) => {
+                let s = s.world.stats();
+                WorldSummary {
+                    awake: s.awake_dynamic_body_count as u32,
+                    sleeping: s.sleeping_dynamic_body_count as u32,
+                    islands: (s.awake_island_count + s.sleeping_island_count) as u32,
+                    contacts: s.contact_point_count as u32,
+                }
+            }
         }
     }
     fn digest(&mut self) -> Res<[u8; 32]> {
@@ -195,21 +227,37 @@ pub extern "C" fn restore_snapshot() -> u32 {
         Ok(())
     })
 }
+fn decode_debug_flags(flags: u32) -> DebugDrawFlags {
+    let color_mode = match (flags >> 9) & 3 {
+        1 => DebugColorMode::SleepState,
+        2 => DebugColorMode::Island,
+        3 => DebugColorMode::ShapeType,
+        _ => DebugColorMode::MotionType,
+    };
+    DebugDrawFlags {
+        bodies: true,
+        sensors: true,
+        joints: true,
+        contacts: flags & 1 != 0,
+        aabbs: flags & 2 != 0,
+        bvh: flags & 4 != 0,
+        velocities: flags & 8 != 0,
+        joint_limits: flags & 16 != 0,
+        contact_impulses: flags & 32 != 0,
+        graph_colors: flags & 64 != 0,
+        center_of_mass: flags & 128 != 0,
+        articulations: flags & 256 != 0,
+        color_mode,
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn render_debug(flags: u32, yaw: f32, pitch: f32, dist: f32) {
     read(|d| {
         if yaw.is_finite() && pitch.is_finite() && dist.is_finite() {
             d.camera = [yaw, pitch, clamp_f32(dist, 1., 100.)];
         }
-        let flags = DebugDrawFlags {
-            bodies: true,
-            sensors: true,
-            joints: true,
-            contacts: flags & 1 != 0,
-            aabbs: flags & 2 != 0,
-            bvh: flags & 4 != 0,
-            ..Default::default()
-        };
+        let flags = decode_debug_flags(flags);
         let g = &mut d.geometry;
         g.lines.clear();
         g.points.clear();
@@ -226,6 +274,22 @@ pub extern "C" fn get_tick() -> u32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn get_body_count() -> u32 {
     read(|d| d.count() as u32)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn get_awake_count() -> u32 {
+    read(|d| d.stats().awake)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn get_sleeping_count() -> u32 {
+    read(|d| d.stats().sleeping)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn get_island_count() -> u32 {
+    read(|d| d.stats().islands)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn get_contact_count() -> u32 {
+    read(|d| d.stats().contacts)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn get_digest_word(index: u32) -> u32 {
@@ -984,5 +1048,195 @@ mod tests {
                 "box still spinning on bridge: body={b:?} w={w:?}"
             );
         }
+    }
+
+    #[test]
+    fn wave4b_render_debug_and_stats_all_scenes() {
+        assert_eq!(
+            decode_debug_flags(0),
+            DebugDrawFlags {
+                bodies: true,
+                sensors: true,
+                joints: true,
+                ..Default::default()
+            }
+        );
+
+        let all_layers = 1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 | 256;
+        let expected_modes = [
+            DebugColorMode::MotionType,
+            DebugColorMode::SleepState,
+            DebugColorMode::Island,
+            DebugColorMode::ShapeType,
+        ];
+        for (mode_bits, expected_mode) in expected_modes.into_iter().enumerate() {
+            let decoded = decode_debug_flags(all_layers | ((mode_bits as u32) << 9));
+            assert_eq!(
+                decoded,
+                DebugDrawFlags {
+                    color_mode: expected_mode,
+                    ..DebugDrawFlags::ALL
+                }
+            );
+        }
+
+        for id in 0..=11u32 {
+            assert_eq!(init_scene(id), 1, "failed to init scene {id}");
+            for t in 0..30 {
+                if id == 4 && t == 15 {
+                    assert_eq!(toggle_pose(), 1);
+                }
+                assert_eq!(step_scene(), 1, "scene {id} failed step {t}");
+            }
+
+            let bodies = get_body_count();
+            let awake = get_awake_count();
+            let sleeping = get_sleeping_count();
+            let islands = get_island_count();
+            let contacts = get_contact_count();
+            assert!(bodies > 0, "scene {id} has no bodies");
+            assert!(
+                awake + sleeping <= bodies,
+                "scene {id} awake({awake}) + sleeping({sleeping}) > bodies({bodies})"
+            );
+            if id == 3 {
+                // Scene 3 uses a virtual character over static stairs and a kinematic lift.
+                assert_eq!(awake + sleeping, 0, "scene 3 should have no dynamic bodies");
+                assert_eq!(islands, 0, "scene 3 should have no dynamic islands");
+            } else {
+                assert!(
+                    awake + sleeping >= 1,
+                    "scene {id} missing dynamic bodies in stats"
+                );
+                assert!(islands >= 1, "scene {id} missing island count after step");
+            }
+            if matches!(id, 0 | 1 | 2 | 7) {
+                assert!(contacts > 0, "scene {id} expected active contacts");
+            }
+
+            render_debug(0, 0.35, 0.22, 15.0);
+            let base_lines = line_count();
+            assert!(base_lines > 0, "scene {id} baseline lines empty");
+
+            for mode in 0..=3u32 {
+                render_debug(all_layers | (mode << 9), 0.35, 0.22, 15.0);
+                let (lines_len, points_len) = read(|d| {
+                    for (idx, line) in d.geometry.lines.iter().enumerate() {
+                        assert!(
+                            line[..6].iter().all(|&v| f32::from_bits(v).is_finite()),
+                            "scene {id} mode {mode} non-finite line {idx}: {line:?}"
+                        );
+                    }
+                    for (idx, pt) in d.geometry.points.iter().enumerate() {
+                        assert!(
+                            pt[..4].iter().all(|&v| f32::from_bits(v).is_finite()),
+                            "scene {id} mode {mode} non-finite point {idx}: {pt:?}"
+                        );
+                        assert!(
+                            f32::from_bits(pt[3]) > 0.0,
+                            "scene {id} mode {mode} non-positive point size {idx}"
+                        );
+                    }
+                    (d.geometry.lines.len(), d.geometry.points.len())
+                });
+                assert!(
+                    lines_len > base_lines as usize,
+                    "scene {id} mode {mode} expected Wave 4B layers to add lines ({lines_len} <= {base_lines})"
+                );
+                assert!(points_len > 0, "scene {id} mode {mode} points empty");
+            }
+        }
+    }
+
+    #[test]
+    fn wave4b_scene_11_terrain_splice_preserves_prefix_layers() {
+        let mut space = Space::new(11).unwrap();
+        for t in 0..30 {
+            space.step(t).unwrap();
+        }
+        let check = |space: &mut Space, flags: DebugDrawFlags| {
+            let mut pre = Geometry::default();
+            if flags.center_of_mass || flags.velocities {
+                space.world.debug_draw(
+                    DebugDrawFlags {
+                        center_of_mass: flags.center_of_mass,
+                        velocities: flags.velocities,
+                        color_mode: flags.color_mode,
+                        ..Default::default()
+                    },
+                    &mut pre,
+                );
+            }
+            let prefix_len = pre.lines.len();
+
+            let mut full = Geometry::default();
+            full.space(space, 30, flags);
+            assert!(
+                full.lines
+                    .iter()
+                    .all(|line| line[..6].iter().all(|&v| f32::from_bits(v).is_finite()))
+            );
+            assert!(
+                full.points
+                    .iter()
+                    .all(|pt| pt[..4].iter().all(|&v| f32::from_bits(v).is_finite()))
+            );
+            // Prefix COM/velocity lines must remain completely untouched.
+            assert_eq!(&full.lines[..prefix_len], &pre.lines[..]);
+            if flags.aabbs {
+                // Next 12 lines belong to the terrain shape AABB (0xad94ffff).
+                for line in &full.lines[prefix_len..prefix_len + 12] {
+                    assert_eq!(line[6], 0xad94_ffff, "terrain AABB clobbered");
+                }
+            }
+            if flags.color_mode == DebugColorMode::ShapeType {
+                // Raw voxel triangle soup color (0xf06292ff) must be fully replaced.
+                assert!(
+                    full.lines.iter().all(|line| line[6] != 0xf062_92ff),
+                    "stray raw voxel triangle-soup lines remained after splice"
+                );
+                assert!(
+                    full.lines.iter().any(|line| line[6] == 0xf062_92aa),
+                    "expected ShapeType-tinted terrain wireframe"
+                );
+            }
+        };
+
+        for mode in [
+            DebugColorMode::MotionType,
+            DebugColorMode::SleepState,
+            DebugColorMode::Island,
+            DebugColorMode::ShapeType,
+        ] {
+            check(
+                &mut space,
+                DebugDrawFlags {
+                    color_mode: mode,
+                    ..DebugDrawFlags::ALL
+                },
+            );
+            check(
+                &mut space,
+                DebugDrawFlags {
+                    bodies: true,
+                    sensors: true,
+                    joints: true,
+                    center_of_mass: true,
+                    velocities: true,
+                    color_mode: mode,
+                    ..Default::default()
+                },
+            );
+        }
+
+        // Excavate a terrace and re-verify splice consistency.
+        space.excavate(Vec3::new(5., 6., 0.), -Vec3::Y).unwrap();
+        check(
+            &mut space,
+            DebugDrawFlags {
+                color_mode: DebugColorMode::ShapeType,
+                ..DebugDrawFlags::ALL
+            },
+        );
     }
 }
