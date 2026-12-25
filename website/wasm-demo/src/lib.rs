@@ -1,5 +1,6 @@
 //! Fixed-tick physics sandbox.
 mod draw;
+mod replayer;
 mod scenes;
 mod tumbler;
 use baryx::foundation::hash::CanonicalHasher;
@@ -228,7 +229,7 @@ pub extern "C" fn restore_snapshot() -> u32 {
         Ok(())
     })
 }
-fn decode_debug_flags(flags: u32, is_2d: bool) -> DebugDrawFlags {
+pub(crate) fn decode_debug_flags(flags: u32, is_2d: bool) -> DebugDrawFlags {
     let color_mode = match (flags >> 9) & 3 {
         1 => DebugColorMode::SleepState,
         2 => DebugColorMode::Island,
