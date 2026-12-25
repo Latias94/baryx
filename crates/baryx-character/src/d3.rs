@@ -1,7 +1,7 @@
 //! 3D character controllers over a published Baryx query epoch.
 
 use crate::{
-    motion::{self, Hit, Rotation, Scene, Scratch, StepMotion},
+    motion::{self, ContactKey, Hit, Rotation, Scene, SceneVelocity, Scratch, StepMotion},
     state::*,
 };
 use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
@@ -15,7 +15,7 @@ use baryx_3d::{
 use baryx_core::SensorMode;
 use baryx_foundation::{
     hash::CanonicalHasher,
-    math::{abs_f32, atan2, build_orthonormal_basis, max_f32},
+    math::{abs_f32, atan2, build_orthonormal_basis, max_f32, min_f32},
 };
 use core::{array, marker::PhantomData, sync::atomic::AtomicU32};
 
@@ -1489,11 +1489,41 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
         let current_id = self.state.profile;
         let current_shape = &self.profiles[current_id.0 as usize].shape;
         let foot = |shape: &Shape3d| bottom(shape, self.rotation, cfg.up);
-        let base_pos = self
-            .state
-            .position
-            .shifted(cfg.up * (foot(current_shape) - foot(target_shape)));
+        let foot_delta = (cfg.up * (foot(current_shape) - foot(target_shape))).flush_subnormal();
+        let center_shift = self
+            .rotation
+            .rotate(shape_center_local_3d(target_shape) - shape_center_local_3d(current_shape))
+            .flush_subnormal();
+        let orig_pos = self.state.position;
+        let base_pos = orig_pos.shifted(foot_delta);
         let mut listener = DefaultContactListener;
+        let centered_disp = (foot_delta + center_shift).flush_subnormal();
+        let centered_reachable = motion::can_reach_shape_switch(
+            cfg,
+            orig_pos,
+            base_pos,
+            centered_disp,
+            |use_target, start, delta| {
+                let sweep_shape = if use_target {
+                    target_shape
+                } else {
+                    current_shape
+                };
+                let mut sweep_scene = self.query_scratch.bind(
+                    query,
+                    sweep_shape,
+                    self.rotation,
+                    cfg.shape_offset,
+                    self.filter,
+                    self.back_face_mode,
+                    cfg.enhanced_internal_edge_removal,
+                    self.proxy,
+                    &[],
+                    self.peer_id,
+                );
+                motion::can_reach_offset(cfg, start, delta, &mut sweep_scene)
+            },
+        )?;
         let centered_candidate = Runtime {
             position: base_pos,
             profile: id,
@@ -1513,7 +1543,7 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
                 &[],
                 self.peer_id,
             );
-            if let Some(state) = motion::swap_shape(
+            let centered_fit = motion::swap_shape(
                 cfg,
                 centered_candidate,
                 &mut self.active_contacts,
@@ -1522,7 +1552,8 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
                 &mut scene,
                 &mut listener,
                 &mut self.scratch,
-            )? {
+            )?;
+            if centered_reachable && let Some(state) = centered_fit {
                 self.state = state;
                 self.publish_shared();
                 return Ok(Some(Vec3::ZERO));
@@ -1538,28 +1569,40 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
             &self.scratch.reduced,
             &mut offsets,
         );
-        let orig_pos = self.state.position;
         for &offset in &offsets[..count] {
-            let reachable = {
-                let mut cur_scene = self.query_scratch.bind(
-                    query,
-                    current_shape,
-                    self.rotation,
-                    cfg.shape_offset,
-                    self.filter,
-                    self.back_face_mode,
-                    cfg.enhanced_internal_edge_removal,
-                    self.proxy,
-                    &[],
-                    self.peer_id,
-                );
-                motion::can_reach_offset(orig_pos, offset, &mut cur_scene)?
-            };
+            let cand_pos = base_pos.shifted(offset);
+            let total_disp = (foot_delta + offset + center_shift).flush_subnormal();
+            let reachable = motion::can_reach_shape_switch(
+                cfg,
+                orig_pos,
+                cand_pos,
+                total_disp,
+                |use_target, start, delta| {
+                    let sweep_shape = if use_target {
+                        target_shape
+                    } else {
+                        current_shape
+                    };
+                    let mut sweep_scene = self.query_scratch.bind(
+                        query,
+                        sweep_shape,
+                        self.rotation,
+                        cfg.shape_offset,
+                        self.filter,
+                        self.back_face_mode,
+                        cfg.enhanced_internal_edge_removal,
+                        self.proxy,
+                        &[],
+                        self.peer_id,
+                    );
+                    motion::can_reach_offset(cfg, start, delta, &mut sweep_scene)
+                },
+            )?;
             if !reachable {
                 continue;
             }
             let candidate = Runtime {
-                position: base_pos.shifted(offset),
+                position: cand_pos,
                 profile: id,
                 proxy_shape_dirty: self.state.proxy_shape_dirty || id != current_id,
                 ..self.state
@@ -1651,22 +1694,15 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
             surface.surface_point.to_dvec3(),
             surface.surface_normal,
         )?;
-        let axis = state.params.up;
-        let lo = bottom(shape, rotation, axis);
-        let hi = top_3d(shape, rotation, axis);
-        let head_up = lo + (hi - lo) * settings.head_height_fraction;
-        let head_offset = rel_tf.p + axis * head_up;
-        let head_pos = state.position.to_dvec3();
-        let surf_pt = surface.surface_point.to_dvec3();
-        let rel_head = DVec3::new(
-            head_pos.x + f64::from(head_offset.x) - surf_pt.x,
-            head_pos.y + f64::from(head_offset.y) - surf_pt.y,
-            head_pos.z + f64::from(head_offset.z) - surf_pt.z,
+        let head_submerged = head_submerged_3d(
+            shape,
+            state.position,
+            rotation,
+            state.params.shape_offset,
+            state.params.up,
+            surface,
+            settings.head_height_fraction,
         );
-        let n = surface.surface_normal;
-        let head_submerged =
-            rel_head.x * f64::from(n.x) + rel_head.y * f64::from(n.y) + rel_head.z * f64::from(n.z)
-                <= 0.0;
         let frac = sub.submerged_fraction;
         Ok(SwimmingState {
             submerged_fraction: frac,
@@ -1711,22 +1747,15 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
             surface.surface_point.to_dvec3(),
             surface.surface_normal,
         )?;
-        let axis = self.state.params.up;
-        let lo = bottom(shape, rotation, axis);
-        let hi = top_3d(shape, rotation, axis);
-        let head_up = lo + (hi - lo) * settings.head_height_fraction;
-        let head_offset = rel_tf.p + axis * head_up;
-        let head_pos = self.state.position.to_dvec3();
-        let surf_pt = surface.surface_point.to_dvec3();
-        let rel_head = DVec3::new(
-            head_pos.x + f64::from(head_offset.x) - surf_pt.x,
-            head_pos.y + f64::from(head_offset.y) - surf_pt.y,
-            head_pos.z + f64::from(head_offset.z) - surf_pt.z,
+        let head_submerged = head_submerged_3d(
+            shape,
+            self.state.position,
+            rotation,
+            self.state.params.shape_offset,
+            self.state.params.up,
+            surface,
+            settings.head_height_fraction,
         );
-        let n = surface.surface_normal;
-        let head_submerged =
-            rel_head.x * f64::from(n.x) + rel_head.y * f64::from(n.y) + rel_head.z * f64::from(n.z)
-                <= 0.0;
         let frac = sub.submerged_fraction;
         let swim_state = SwimmingState {
             submerged_fraction: frac,
@@ -1762,8 +1791,20 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
         finite(alpha.is_finite())?;
         let v_rel_damped = (v_rel * (1.0 / (1.0 + alpha))).flush_subnormal();
         let v_next_world = (surface.fluid_velocity + v_rel_damped + a_buoy * dt).flush_subnormal();
-        let relative = (v_next_world - carry).flush_subnormal();
+        let mut relative = (v_next_world - carry).flush_subnormal();
         finite(v_next_world.is_finite() && relative.is_finite())?;
+        let up = self.state.params.up;
+        if self.state.ground == GroundState::OnGround && up != Vec3::ZERO {
+            let prev_rel_up = self.state.velocity.dot(up);
+            let free_rel_up = (v_next_world + gravity * dt - carry).dot(up);
+            if prev_rel_up <= 1.0e-4 && free_rel_up <= 1.0e-6 {
+                let cap_up = min_f32(prev_rel_up, 0.0);
+                let excess = relative.dot(up) - cap_up;
+                if excess > 0.0 {
+                    relative = (relative - up * excess).flush_subnormal();
+                }
+            }
+        }
         self.state.velocity = relative;
         self.publish_shared();
         Ok(swim_state)
@@ -1928,14 +1969,42 @@ fn bottom(shape: &Shape3d, rotation: Quat, up: Vec3) -> f32 {
         .y
 }
 
-fn top_3d(shape: &Shape3d, rotation: Quat, up: Vec3) -> f32 {
-    shape
-        .compute_aabb(Transform3 {
-            p: Vec3::ZERO,
-            q: align_up(up).inv_mul(rotation).normalize(),
-        })
-        .max
-        .y
+fn shape_center_local_3d(shape: &Shape3d) -> Vec3 {
+    let aabb = shape.compute_aabb(Transform3::default());
+    ((aabb.min + aabb.max) * 0.5).flush_subnormal()
+}
+
+fn head_submerged_3d<P: WorldPos3>(
+    shape: &Shape3d,
+    position: P,
+    rotation: Quat,
+    shape_offset: Vec3,
+    up: Vec3,
+    surface: &BuoyancySurface3d<P>,
+    head_height_fraction: f32,
+) -> bool {
+    let up_frame = align_up(up);
+    let local_q = up_frame.inv_mul(rotation).normalize();
+    let aabb = shape.compute_aabb(Transform3 {
+        p: Vec3::ZERO,
+        q: local_q,
+    });
+    let local_head = Vec3::new(
+        (aabb.min.x + aabb.max.x) * 0.5,
+        aabb.min.y + (aabb.max.y - aabb.min.y) * head_height_fraction,
+        (aabb.min.z + aabb.max.z) * 0.5,
+    );
+    let head_offset =
+        (rotation.rotate(shape_offset) + up_frame.rotate(local_head)).flush_subnormal();
+    let head_pos = position.to_dvec3();
+    let surf_pt = surface.surface_point.to_dvec3();
+    let rel_head = DVec3::new(
+        (head_pos.x - surf_pt.x) + f64::from(head_offset.x),
+        (head_pos.y - surf_pt.y) + f64::from(head_offset.y),
+        (head_pos.z - surf_pt.z) + f64::from(head_offset.z),
+    );
+    let n = surface.surface_normal;
+    rel_head.x * f64::from(n.x) + rel_head.y * f64::from(n.y) + rel_head.z * f64::from(n.z) <= 0.0
 }
 
 fn horiz_extent_3d(shape: &Shape3d, rotation: Quat, up: Vec3) -> f32 {
@@ -2178,10 +2247,125 @@ impl<P: WorldPos3> Scene3d<'_, P> {
         }
     }
 
+    fn vel_view(&self) -> VelView3d<'_, P> {
+        VelView3d {
+            query: self.query,
+            peers: self.peers,
+        }
+    }
+}
+
+struct VelView3d<'a, P: WorldPos3> {
+    query: &'a QueryView3d<'a, P>,
+    peers: &'a [CharacterPeer3d<'a, P>],
+}
+
+impl<P: WorldPos3> Clone for VelView3d<'_, P> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<P: WorldPos3> Copy for VelView3d<'_, P> {}
+
+impl<P: WorldPos3> VelView3d<'_, P> {
     fn peer_by_id(&self, id: u64) -> Option<&CharacterPeer3d<'_, P>> {
         let idx = self.peers.binary_search_by_key(&id, |p| p.id).ok()?;
         self.peers.get(idx)
     }
+}
+
+impl<P: WorldPos3> SceneVelocity<Vec3, P> for VelView3d<'_, P> {
+    fn predicted_contact_velocity(
+        &self,
+        contact: CharacterContact<Vec3, P>,
+        dt: f32,
+    ) -> Result<Option<Vec3>> {
+        if let Some(peer_id) = contact.peer {
+            return Ok(self.peer_by_id(peer_id).map(|p| p.linear_velocity));
+        }
+        if self.query.is_body_enabled(contact.body) != Some(true) {
+            return Ok(None);
+        }
+        let conv = conveyor_velocity_3d(self.query, contact);
+        match self.query.body_type(contact.body) {
+            Some(BodyType::Static) => Ok(Some(conv)),
+            Some(BodyType::Kinematic) => {
+                let base = self.query.try_predicted_velocity_at_point(
+                    contact.body,
+                    contact.position,
+                    dt,
+                )?;
+                Ok(Some((base + conv).flush_subnormal()))
+            }
+            Some(BodyType::Dynamic) => {
+                // Instantaneous velocity for Dynamic supports (P0-3): no unconstrained gravity fall!
+                let base = self
+                    .query
+                    .try_velocity_at_point(contact.body, contact.position)?;
+                Ok(Some((base + conv).flush_subnormal()))
+            }
+            None => Ok(None),
+        }
+    }
+
+    fn contact_velocity(&self, contact: CharacterContact<Vec3, P>) -> Option<Vec3> {
+        if let Some(peer_id) = contact.peer {
+            return self.peer_by_id(peer_id).map(|p| p.linear_velocity);
+        }
+        let base = self
+            .query
+            .velocity_at_point(contact.body, contact.position)?;
+        let conv = conveyor_velocity_3d(self.query, contact);
+        Some((base + conv).flush_subnormal())
+    }
+
+    fn conveyor_velocity(&self, contact: CharacterContact<Vec3, P>) -> Vec3 {
+        conveyor_velocity_3d(self.query, contact)
+    }
+
+    fn body_motion_state(&self, body: BodyId, dt: Option<f32>) -> Option<(P, Vec3, Vec3)> {
+        let tf = self.query.body_transform(body)?;
+        let (lin, ang) = match self.query.body_type(body)? {
+            BodyType::Static => (Vec3::ZERO, Vec3::ZERO),
+            BodyType::Kinematic => {
+                if let Some(dt) = dt {
+                    self.query
+                        .try_predicted_step_velocity(body, dt)
+                        .ok()
+                        .or_else(|| self.query.body_velocity(body))?
+                } else {
+                    self.query.body_velocity(body)?
+                }
+            }
+            BodyType::Dynamic => self.query.body_velocity(body)?,
+        };
+        Some((tf.p, lin, ang))
+    }
+
+    fn point_velocity_from_body(origin: P, point: P, linear: Vec3, angular: Vec3) -> Vec3 {
+        let arm = point.difference(origin);
+        (linear + angular.cross(arm)).flush_subnormal()
+    }
+}
+
+fn exclude_hit_3d(filter: &mut QueryFilter3d, body: BodyId, shape: ShapeId) -> bool {
+    if filter.exclude_shape.is_none() {
+        filter.exclude_shape = Some(shape);
+        return true;
+    }
+    if filter.exclude_body.is_none() {
+        filter.exclude_body = Some(body);
+        return true;
+    }
+    if filter.exclude_body == Some(body) || filter.excluded_bodies.contains(&Some(body)) {
+        return false;
+    }
+    if let Some(slot) = filter.excluded_bodies.iter_mut().find(|s| s.is_none()) {
+        *slot = Some(body);
+        return true;
+    }
+    false
 }
 
 impl Rotation<Vec3> for Quat {
@@ -2234,6 +2418,32 @@ fn lift<P: WorldPos3>(query: &QueryView3d<'_, P>, hit: WorldShapeCastHit3d<P>) -
     }
 }
 
+impl<P: WorldPos3> SceneVelocity<Vec3, P> for Scene3d<'_, P> {
+    fn predicted_contact_velocity(
+        &self,
+        contact: CharacterContact<Vec3, P>,
+        dt: f32,
+    ) -> Result<Option<Vec3>> {
+        self.vel_view().predicted_contact_velocity(contact, dt)
+    }
+
+    fn contact_velocity(&self, contact: CharacterContact<Vec3, P>) -> Option<Vec3> {
+        self.vel_view().contact_velocity(contact)
+    }
+
+    fn conveyor_velocity(&self, contact: CharacterContact<Vec3, P>) -> Vec3 {
+        self.vel_view().conveyor_velocity(contact)
+    }
+
+    fn body_motion_state(&self, body: BodyId, dt: Option<f32>) -> Option<(P, Vec3, Vec3)> {
+        self.vel_view().body_motion_state(body, dt)
+    }
+
+    fn point_velocity_from_body(origin: P, point: P, linear: Vec3, angular: Vec3) -> Vec3 {
+        VelView3d::<P>::point_velocity_from_body(origin, point, linear, angular)
+    }
+}
+
 impl<P: WorldPos3> Scene<Vec3, P> for Scene3d<'_, P> {
     type Rotation = Quat;
 
@@ -2251,6 +2461,55 @@ impl<P: WorldPos3> Scene<Vec3, P> for Scene3d<'_, P> {
 
     fn shape_radius(&self) -> f32 {
         shape_radius_3d(self.shape)
+    }
+
+    fn shape_center(&self) -> Vec3 {
+        self.rotation
+            .rotate(self.shape_offset + shape_center_local_3d(self.shape))
+            .flush_subnormal()
+    }
+
+    fn dynamic_candidates(
+        &mut self,
+        position: P,
+        margin: f32,
+        out: &mut Vec<Hit<Vec3, P>>,
+    ) -> Result {
+        out.clear();
+        let dyn_bit = 1u8 << (BodyType::Dynamic as u8);
+        let body_types = self.solid_filter.body_types & dyn_bit;
+        if body_types == 0 {
+            return Ok(());
+        }
+        let dyn_filter = QueryFilter3d {
+            body_types,
+            ..self.solid_filter
+        };
+        let shape_pos = self.shape_pos(position, self.rotation);
+        let options = ShapeQueryOptions3d {
+            back_face_mode: Some(self.back_face_mode),
+            extra_convex_radius: 0.0,
+            active_edge_movement_direction: None,
+        };
+        self.query.collide_shape_with_options(
+            self.shape,
+            BodyPose3d::new(shape_pos, self.rotation),
+            margin,
+            dyn_filter,
+            options,
+            &mut self.scratch.collector,
+            &mut self.scratch.hits,
+        )?;
+        let query = self.query;
+        out.extend(
+            self.scratch
+                .hits
+                .iter()
+                .copied()
+                .filter(|hit| self.overflow_excluded != Some(hit.body))
+                .map(|hit| lift(query, hit)),
+        );
+        Ok(())
     }
 
     fn contacts_at(
@@ -2351,78 +2610,186 @@ impl<P: WorldPos3> Scene<Vec3, P> for Scene3d<'_, P> {
         delta: Vec3,
         extra_radius: f32,
         support: Option<CharacterContact<Vec3, P>>,
+        dt: Option<f32>,
+        listener: &mut impl CharacterContactListener<Vec3, P>,
         mut accept: impl FnMut(Hit<Vec3, P>) -> bool,
     ) -> Result<Option<Hit<Vec3, P>>> {
         let shape_pos = self.shape_pos(position, rotation);
         let query = self.query;
+        let vel_view = VelView3d {
+            query: self.query,
+            peers: self.peers,
+        };
         let overflow = self.overflow_excluded;
         let enhanced = self.enhanced_internal_edge_removal;
         let mut best: Option<Hit<Vec3, P>> = None;
+        let mut callback_err: Option<PhysicsError> = None;
+        let mut best_world_eval: Option<(f32, ContactKey, Vec3, bool, bool)> = None;
 
         // World solid sweep (sensors excluded via solid_filter).
         let world_hit = if extra_radius > 0. {
             if let Some(inflated) = inflate_shape_3d(self.shape, extra_radius) {
-                query
-                    .cast_shape_with_scratch(
-                        &inflated,
-                        BodyPose3d::new(shape_pos, rotation),
-                        delta,
-                        self.solid_filter,
-                        &mut self.scratch.casts,
-                        |hit| {
-                            let hit = lift(query, *hit);
-                            overflow != Some(hit.contact.body)
-                                && !support
-                                    .is_some_and(|s| grazes_support(query, hit, s, delta, enhanced))
-                                && accept(hit)
-                        },
-                    )?
-                    .map(|h| lift(query, h))
-            } else {
-                let options = ShapeQueryOptions3d {
-                    back_face_mode: Some(self.back_face_mode),
-                    extra_convex_radius: extra_radius,
-                    active_edge_movement_direction: (delta != Vec3::ZERO).then_some(delta),
-                };
-                match query.cast_shape_with_options(
-                    self.shape,
+                let raw = query.cast_shape_with_scratch(
+                    &inflated,
                     BodyPose3d::new(shape_pos, rotation),
                     delta,
                     self.solid_filter,
-                    options,
-                )? {
-                    Some(raw) => {
-                        let lifted = lift(query, raw);
-                        if overflow != Some(lifted.contact.body)
-                            && !support
+                    &mut self.scratch.casts,
+                    |hit| {
+                        if callback_err.is_some() {
+                            return false;
+                        }
+                        let mut lifted = lift(query, *hit);
+                        if overflow == Some(lifted.contact.body)
+                            || support
                                 .is_some_and(|s| grazes_support(query, lifted, s, delta, enhanced))
-                            && accept(lifted)
+                            || !accept(lifted)
                         {
-                            Some(lifted)
+                            return false;
+                        }
+                        match motion::evaluate_sweep_hit(&vel_view, listener, &mut lifted, dt) {
+                            Ok(true) => {
+                                if best_world_eval
+                                    .is_none_or(|(f, _, _, _, _)| lifted.fraction <= f)
+                                {
+                                    best_world_eval = Some((
+                                        lifted.fraction,
+                                        lifted.key(),
+                                        lifted.contact.velocity,
+                                        lifted.contact.can_push_character,
+                                        lifted.contact.can_receive_impulses,
+                                    ));
+                                }
+                                true
+                            }
+                            Ok(false) => false,
+                            Err(e) => {
+                                callback_err = Some(e);
+                                false
+                            }
+                        }
+                    },
+                )?;
+                if let Some(err) = callback_err {
+                    return Err(err);
+                }
+                match raw {
+                    Some(h) => {
+                        let mut winner = lift(query, h);
+                        if let Some((f, k, v, cp, cr)) = best_world_eval
+                            && winner.key() == k
+                            && winner.fraction.to_bits() == f.to_bits()
+                        {
+                            winner.contact.velocity = v;
+                            winner.contact.can_push_character = cp;
+                            winner.contact.can_receive_impulses = cr;
+                            Some(winner)
+                        } else if motion::evaluate_sweep_hit(&vel_view, listener, &mut winner, dt)?
+                        {
+                            Some(winner)
                         } else {
                             None
                         }
                     }
                     None => None,
                 }
+            } else {
+                let options = ShapeQueryOptions3d {
+                    back_face_mode: Some(self.back_face_mode),
+                    extra_convex_radius: extra_radius,
+                    active_edge_movement_direction: (delta != Vec3::ZERO).then_some(delta),
+                };
+                let mut local_filter = self.solid_filter;
+                let mut found = None;
+                for _ in 0..6 {
+                    let Some(raw) = query.cast_shape_with_options(
+                        self.shape,
+                        BodyPose3d::new(shape_pos, rotation),
+                        delta,
+                        local_filter,
+                        options,
+                    )?
+                    else {
+                        break;
+                    };
+                    let mut lifted = lift(query, raw);
+                    let accepted = overflow != Some(lifted.contact.body)
+                        && !support
+                            .is_some_and(|s| grazes_support(query, lifted, s, delta, enhanced))
+                        && accept(lifted)
+                        && motion::evaluate_sweep_hit(&vel_view, listener, &mut lifted, dt)?;
+                    if accepted {
+                        found = Some(lifted);
+                        break;
+                    }
+                    if !exclude_hit_3d(&mut local_filter, raw.body, raw.shape) {
+                        break;
+                    }
+                }
+                found
             }
         } else {
-            query
-                .cast_shape_with_scratch(
-                    self.shape,
-                    BodyPose3d::new(shape_pos, rotation),
-                    delta,
-                    self.solid_filter,
-                    &mut self.scratch.casts,
-                    |hit| {
-                        let hit = lift(query, *hit);
-                        overflow != Some(hit.contact.body)
-                            && !support
-                                .is_some_and(|s| grazes_support(query, hit, s, delta, enhanced))
-                            && accept(hit)
-                    },
-                )?
-                .map(|h| lift(query, h))
+            let raw = query.cast_shape_with_scratch(
+                self.shape,
+                BodyPose3d::new(shape_pos, rotation),
+                delta,
+                self.solid_filter,
+                &mut self.scratch.casts,
+                |hit| {
+                    if callback_err.is_some() {
+                        return false;
+                    }
+                    let mut lifted = lift(query, *hit);
+                    if overflow == Some(lifted.contact.body)
+                        || support
+                            .is_some_and(|s| grazes_support(query, lifted, s, delta, enhanced))
+                        || !accept(lifted)
+                    {
+                        return false;
+                    }
+                    match motion::evaluate_sweep_hit(&vel_view, listener, &mut lifted, dt) {
+                        Ok(true) => {
+                            if best_world_eval.is_none_or(|(f, _, _, _, _)| lifted.fraction <= f) {
+                                best_world_eval = Some((
+                                    lifted.fraction,
+                                    lifted.key(),
+                                    lifted.contact.velocity,
+                                    lifted.contact.can_push_character,
+                                    lifted.contact.can_receive_impulses,
+                                ));
+                            }
+                            true
+                        }
+                        Ok(false) => false,
+                        Err(e) => {
+                            callback_err = Some(e);
+                            false
+                        }
+                    }
+                },
+            )?;
+            if let Some(err) = callback_err {
+                return Err(err);
+            }
+            match raw {
+                Some(h) => {
+                    let mut winner = lift(query, h);
+                    if let Some((f, k, v, cp, cr)) = best_world_eval
+                        && winner.key() == k
+                        && winner.fraction.to_bits() == f.to_bits()
+                    {
+                        winner.contact.velocity = v;
+                        winner.contact.can_push_character = cp;
+                        winner.contact.can_receive_impulses = cr;
+                        Some(winner)
+                    } else if motion::evaluate_sweep_hit(&vel_view, listener, &mut winner, dt)? {
+                        Some(winner)
+                    } else {
+                        None
+                    }
+                }
+                None => None,
+            }
         };
         if let Some(h) = world_hit {
             best = Some(h);
@@ -2436,8 +2803,9 @@ impl<P: WorldPos3> Scene<Vec3, P> for Scene3d<'_, P> {
                 q: rotation,
             };
             let origin = shape_pos.to_dvec3();
+            let mut peer_err: Option<PhysicsError> = None;
             for peer in self.peers {
-                if self.self_peer_id == Some(peer.id) {
+                if self.self_peer_id == Some(peer.id) || peer_err.is_some() {
                     continue;
                 }
                 let peer_origin = peer.position.to_dvec3();
@@ -2462,7 +2830,10 @@ impl<P: WorldPos3> Scene<Vec3, P> for Scene3d<'_, P> {
                     opts,
                     simd_mode,
                     |h| {
-                        let candidate = Hit {
+                        if peer_err.is_some() {
+                            return;
+                        }
+                        let mut candidate = Hit {
                             fraction: h.fraction,
                             status: h.status.into(),
                             contact: CharacterContact {
@@ -2482,19 +2853,29 @@ impl<P: WorldPos3> Scene<Vec3, P> for Scene3d<'_, P> {
                                 had_collision: false,
                             },
                         };
-                        if accept(candidate)
-                            && best.is_none_or(|old| {
-                                candidate
-                                    .fraction
-                                    .total_cmp(&old.fraction)
-                                    .then(candidate.contact.peer.cmp(&old.contact.peer))
-                                    .is_lt()
-                            })
-                        {
-                            best = Some(candidate);
+                        if !accept(candidate) {
+                            return;
+                        }
+                        match motion::evaluate_sweep_hit(&vel_view, listener, &mut candidate, dt) {
+                            Ok(true) => {
+                                if best.is_none_or(|old| {
+                                    candidate
+                                        .fraction
+                                        .total_cmp(&old.fraction)
+                                        .then(candidate.contact.peer.cmp(&old.contact.peer))
+                                        .is_lt()
+                                }) {
+                                    best = Some(candidate);
+                                }
+                            }
+                            Ok(false) => {}
+                            Err(e) => peer_err = Some(e),
                         }
                     },
                 );
+            }
+            if let Some(err) = peer_err {
+                return Err(err);
             }
         }
         Ok(best)
@@ -2550,54 +2931,6 @@ impl<P: WorldPos3> Scene<Vec3, P> for Scene3d<'_, P> {
         Ok(())
     }
 
-    fn predicted_contact_velocity(
-        &self,
-        contact: CharacterContact<Vec3, P>,
-        dt: f32,
-    ) -> Result<Option<Vec3>> {
-        if let Some(peer_id) = contact.peer {
-            return Ok(self.peer_by_id(peer_id).map(|p| p.linear_velocity));
-        }
-        if self.query.is_body_enabled(contact.body) != Some(true) {
-            return Ok(None);
-        }
-        let conv = conveyor_velocity_3d(self.query, contact);
-        match self.query.body_type(contact.body) {
-            Some(BodyType::Static) => Ok(Some(conv)),
-            Some(BodyType::Kinematic) => {
-                let base = self.query.try_predicted_velocity_at_point(
-                    contact.body,
-                    contact.position,
-                    dt,
-                )?;
-                Ok(Some((base + conv).flush_subnormal()))
-            }
-            Some(BodyType::Dynamic) => {
-                // Instantaneous velocity for Dynamic supports (P0-3): no unconstrained gravity fall!
-                let base = self
-                    .query
-                    .try_velocity_at_point(contact.body, contact.position)?;
-                Ok(Some((base + conv).flush_subnormal()))
-            }
-            None => Ok(None),
-        }
-    }
-
-    fn contact_velocity(&self, contact: CharacterContact<Vec3, P>) -> Option<Vec3> {
-        if let Some(peer_id) = contact.peer {
-            return self.peer_by_id(peer_id).map(|p| p.linear_velocity);
-        }
-        let base = self
-            .query
-            .velocity_at_point(contact.body, contact.position)?;
-        let conv = conveyor_velocity_3d(self.query, contact);
-        Some((base + conv).flush_subnormal())
-    }
-
-    fn conveyor_velocity(&self, contact: CharacterContact<Vec3, P>) -> Vec3 {
-        conveyor_velocity_3d(self.query, contact)
-    }
-
     fn body_type(&self, body: BodyId) -> Option<BodyType> {
         self.query.body_type(body)
     }
@@ -2608,15 +2941,6 @@ impl<P: WorldPos3> Scene<Vec3, P> for Scene3d<'_, P> {
 
     fn inverse_mass(&self, body: BodyId, point: P, direction: Vec3) -> Option<f32> {
         self.query.inverse_mass_at_point(body, point, direction)
-    }
-
-    fn body_motion_state(&self, body: BodyId) -> Option<(P, Vec3, Vec3)> {
-        let tf = self.query.body_transform(body)?;
-        let (lin, ang) = match self.query.body_type(body)? {
-            BodyType::Static => (Vec3::ZERO, Vec3::ZERO),
-            _ => self.query.body_velocity(body)?,
-        };
-        Some((tf.p, lin, ang))
     }
 
     fn step_motion_from_velocities(
@@ -2637,16 +2961,11 @@ impl<P: WorldPos3> Scene<Vec3, P> for Scene3d<'_, P> {
         StepMotion::new(origin, end_p, Quat::IDENTITY, end_q)
     }
 
-    fn point_velocity_from_body(origin: P, point: P, linear: Vec3, angular: Vec3) -> Vec3 {
-        let arm = point.difference(origin);
-        (linear + angular.cross(arm)).flush_subnormal()
-    }
-
     fn shape_horiz_extent(&self, up: Vec3) -> f32 {
         horiz_extent_3d(self.shape, self.rotation, up)
     }
 
-    fn probe_down(&mut self, origin: P, down: Vec3) -> Result<Option<Hit<Vec3, P>>> {
+    fn probe_sphere(&mut self, origin: P, delta: Vec3) -> Result<Option<Hit<Vec3, P>>> {
         let probe = Shape3d::Sphere(Sphere3d {
             center: Vec3::ZERO,
             radius: 0.01,
@@ -2656,7 +2975,7 @@ impl<P: WorldPos3> Scene<Vec3, P> for Scene3d<'_, P> {
         let hit = query.cast_shape_with_scratch(
             &probe,
             BodyPose3d::new(origin, Quat::IDENTITY),
-            down,
+            delta,
             self.solid_filter,
             &mut self.scratch.casts,
             |h| overflow != Some(h.body),
@@ -2695,7 +3014,7 @@ fn grazes_support<P: WorldPos3>(
     if enhanced {
         let cos_normal = normal.dot(contact.normal);
         if normal.dot(contact.surface_normal) >= 0.999
-            && cos_normal > 0.25
+            && cos_normal > 0.7
             && cos_normal < 0.99999
             && abs_f32(contact.position.difference(support.position).dot(normal)) <= 2.0e-3
             && displacement.dot(normal) >= -1.0e-4 * displacement.length()
