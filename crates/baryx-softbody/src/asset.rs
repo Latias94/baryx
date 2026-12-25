@@ -201,8 +201,85 @@ pub struct SoftBodyAsset3d {
     pub(crate) colors: [Vec<Vec<usize>>; 3],
     pub(crate) adj_offsets: Vec<u32>,
     pub(crate) adj_neighbors: Vec<u32>,
+    pub(crate) vert_edges: Csr,
+    pub(crate) edge_faces: Csr,
+    pub(crate) edge_bends: Csr,
     pub(crate) max_radius: f32,
     pub(crate) default_inv_mass: f32,
+}
+
+/// Packed topology rows in permanent constraint order. Only built during asset construction.
+#[derive(Clone, Debug)]
+pub(crate) struct Csr {
+    offsets: Vec<u32>,
+    indices: Vec<u32>,
+}
+
+impl Csr {
+    pub fn row(&self, i: usize) -> &[u32] {
+        &self.indices[self.offsets[i] as usize..self.offsets[i + 1] as usize]
+    }
+
+    fn build<K: Ord>(keys: impl Iterator<Item = K>, mut pairs: Vec<(K, u32)>) -> Result<Self> {
+        pairs.sort_unstable();
+        let mut offsets = Vec::with_capacity(keys.size_hint().0 + 1);
+        let mut indices = Vec::new();
+        offsets.push(0);
+        for key in keys {
+            let start = pairs.partition_point(|(k, _)| *k < key);
+            for (k, index) in &pairs[start..] {
+                if *k != key {
+                    break;
+                }
+                indices.push(*index);
+            }
+            offsets.push(u32::try_from(indices.len()).map_err(|_| PhysicsError::CapacityExceeded)?);
+        }
+        Ok(Self { offsets, indices })
+    }
+}
+
+fn edge_key(u: usize, v: usize) -> [u32; 2] {
+    [u.min(v) as u32, u.max(v) as u32]
+}
+
+fn tear_adjacency(
+    distances: &[DistanceConstraint3d],
+    bends: &[DihedralBendConstraint3d],
+    faces: &[[usize; 3]],
+) -> Result<(Csr, Csr)> {
+    let keys = distances
+        .iter()
+        .map(|e| edge_key(e.vertices[0], e.vertices[1]));
+    let mut face_edges = Vec::new();
+    let mut triangles = Vec::with_capacity(faces.len());
+    for (i, &[a, b, c]) in faces.iter().enumerate() {
+        let i = u32::try_from(i).map_err(|_| PhysicsError::CapacityExceeded)?;
+        for (u, v) in [(a, b), (b, c), (c, a)] {
+            face_edges.push((edge_key(u, v), i));
+        }
+        let mut tri = [a, b, c];
+        tri.sort_unstable();
+        triangles.push(tri);
+    }
+    let edge_faces = Csr::build(keys.clone(), face_edges)?;
+    triangles.sort_unstable();
+    let mut bend_edges = Vec::new();
+    for (i, bend) in bends.iter().enumerate() {
+        let i = u32::try_from(i).map_err(|_| PhysicsError::CapacityExceeded)?;
+        let [u, v, a, b] = bend.vertices;
+        // The hinge itself always breaks, even for assets without explicit surface faces.
+        bend_edges.push((edge_key(u, v), i));
+        for w in [a, b] {
+            let mut tri = [u, v, w];
+            tri.sort_unstable();
+            if triangles.binary_search(&tri).is_ok() {
+                bend_edges.push((edge_key(u, w), i));
+                bend_edges.push((edge_key(v, w), i));
+            }
+        }
+    }
+    Ok((edge_faces, Csr::build(keys, bend_edges)?))
 }
 
 pub(crate) fn grid(dims: &[usize], spacing: f32, mass: f32) -> Result<usize> {
@@ -336,6 +413,13 @@ impl SoftBodyAsset3d {
             finite(v.is_finite())?;
             require(t.rest_volume > 0.0 && v > 0.0)?;
         }
+        let mut incident = Vec::new();
+        for (i, edge) in distances.iter().enumerate() {
+            let i = u32::try_from(i).map_err(|_| PhysicsError::CapacityExceeded)?;
+            incident.extend(edge.vertices.map(|v| (v as u32, i)));
+        }
+        let vert_edges = Csr::build(0..n as u32, incident)?;
+        let (edge_faces, edge_bends) = tear_adjacency(&distances, &bends, &[])?;
         let (adj_offsets, adj_neighbors) = build_adjacency(n, &distances, &[]);
         let hops = anchor_hops(n, &weights, &adj_offsets, &adj_neighbors);
         let colors = [
@@ -356,6 +440,9 @@ impl SoftBodyAsset3d {
             colors,
             adj_offsets,
             adj_neighbors,
+            vert_edges,
+            edge_faces,
+            edge_bends,
             max_radius,
             default_inv_mass,
         })
@@ -368,6 +455,14 @@ impl SoftBodyAsset3d {
         for &f in &faces {
             validate_vertices(f, n)?;
         }
+        for row in &self.skinned {
+            require(
+                row.normal_face_indices[..row.normal_face_count as usize]
+                    .iter()
+                    .all(|&i| (i as usize) < faces.len()),
+            )?;
+        }
+        (self.edge_faces, self.edge_bends) = tear_adjacency(&self.distances, &self.bends, &faces)?;
         self.faces = faces;
         let (adj_offsets, adj_neighbors) = build_adjacency(n, &self.distances, &self.faces);
         self.adj_offsets = adj_offsets;
@@ -408,29 +503,6 @@ impl SoftBodyAsset3d {
         finite(max_distance_multiplier.is_finite())?;
         require(max_distance_multiplier > 0.0)?;
         let n = self.rest.len();
-
-        // Build deterministic undirected edge list from distance constraints.
-        let mut deg = vec![0usize; n + 1];
-        for e in &self.distances {
-            deg[e.vertices[0] + 1] += 1;
-            deg[e.vertices[1] + 1] += 1;
-        }
-        for i in 0..n {
-            deg[i + 1] += deg[i];
-        }
-        let mut cursor = deg.clone();
-        let mut adj = vec![(0usize, 0.0_f32); deg[n]];
-        for e in &self.distances {
-            let [a, b] = e.vertices;
-            let len = (self.rest[b] - self.rest[a]).length();
-            adj[cursor[a]] = (b, len);
-            cursor[a] += 1;
-            adj[cursor[b]] = (a, len);
-            cursor[b] += 1;
-        }
-        for i in 0..n {
-            adj[deg[i]..deg[i + 1]].sort_unstable_by_key(|&(v, _)| v);
-        }
 
         // Deterministic binary min-heap Dijkstra keyed by (distance, vertex).
         let mut dist = vec![f32::INFINITY; n];
@@ -490,7 +562,10 @@ impl SoftBodyAsset3d {
             if d > dist[u] {
                 continue;
             }
-            for &(v, edge_len) in &adj[deg[u]..deg[u + 1]] {
+            for &edge in self.vert_edges.row(u) {
+                let [a, b] = self.distances[edge as usize].vertices;
+                let v = if a == u { b } else { a };
+                let edge_len = (self.rest[b] - self.rest[a]).length();
                 let nd = d + edge_len;
                 if nd < dist[v] || (nd == dist[v] && root[u] < root[v]) {
                     dist[v] = nd;

@@ -28,7 +28,7 @@ pub use asset::{
     BendingConstraint3d, DihedralBendConstraint3d, DistanceConstraint3d, LraConstraint3d,
     LraDistanceMode, SkinnedConstraint3d, SoftBodyAsset3d, VolumeConstraint3d,
 };
-pub use controller::{SoftBodyConfig3d, SoftBodyController3d, SoftBodyRayHit3d};
+pub use controller::{SoftBodyConfig3d, SoftBodyController3d, SoftBodyRayHit3d, SoftBodyTearEvent};
 pub use coupling::{
     SoftBodyContactListener, SoftBodyContactSettings, SoftBodyManifold3d, SoftBodyParticleContact3d,
 };

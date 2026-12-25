@@ -1,6 +1,6 @@
 use crate::{
     Result, SoftBodyAsset3d, SoftBodyConfig3d, finite, require,
-    state::{Frame, Pin},
+    state::{Frame, Pin, is_bit_set},
 };
 use alloc::vec::Vec;
 use baryx_3d::{
@@ -894,7 +894,10 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
             let sweep_lo = s0.min(s1) - pad;
             let sweep_hi = s0.max(s1) + pad;
 
-            for &[i0, i1, i2] in &a.faces {
+            for (face, &[i0, i1, i2]) in a.faces.iter().enumerate() {
+                if is_bit_set(&f.torn_faces, face) {
+                    continue;
+                }
                 if w[i0] == 0.0 && w[i1] == 0.0 && w[i2] == 0.0 {
                     continue;
                 }
