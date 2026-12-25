@@ -1016,7 +1016,14 @@ impl<P: WorldPos3> World3dCore<P> {
         let mut result = run(self);
         let undo = self.pools.cow_undo.take().unwrap_or_default();
         let mut restored = false;
+        let mut reclaimed_cold = None;
         if result.is_err() {
+            if preserve_reads
+                && !Arc::ptr_eq(&self.s.cold, &snap.s.cold)
+                && !Arc::ptr_eq(&self.s.cold, &j.empty.cold)
+            {
+                reclaimed_cold = Some(self.s.cold.clone());
+            }
             match self.restore_core(snap, undo.original) {
                 Ok(()) => {
                     self.epoch = epoch;
@@ -1039,6 +1046,11 @@ impl<P: WorldPos3> World3dCore<P> {
             ::core::mem::swap(&mut j.log, &mut self.log);
         }
         self.release_checkpoint(j);
+        if let Some(cold) = reclaimed_cold
+            && Arc::strong_count(&cold) == 1
+        {
+            j.spare_cold = Some(cold);
+        }
         result
     }
 }
