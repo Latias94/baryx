@@ -13,7 +13,7 @@ platform `libm` calls. Optional conversions let rendering code use its own math 
 
 ```toml
 [dependencies]
-verim = { version = "0.2", default-features = false }
+verim = { version = "0.3", default-features = false }
 ```
 
 ```rust

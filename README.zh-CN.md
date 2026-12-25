@@ -72,7 +72,7 @@ cargo run --locked --example hello_3d
 
 ```toml
 [dependencies]
-baryx = "0.2"
+baryx = "0.3"
 ```
 
 ### 2D · 让一个圆形自由下落一步
@@ -186,7 +186,7 @@ fn main() -> Result<(), PhysicsError> {
 
 ```toml
 [dependencies]
-baryx = { version = "0.2", default-features = false, features = ["3d"] }
+baryx = { version = "0.3", default-features = false, features = ["3d"] }
 ```
 
 | Feature | 作用 |

@@ -10,7 +10,7 @@ checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
 
 [[package]]
 name = "baryx-2d"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "baryx-core",
  "baryx-foundation",
@@ -19,7 +19,7 @@ dependencies = [
 
 [[package]]
 name = "baryx-3d"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "baryx-core",
  "baryx-foundation",
@@ -28,7 +28,7 @@ dependencies = [
 
 [[package]]
 name = "baryx-character"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "baryx-3d",
  "baryx-core",
@@ -38,14 +38,14 @@ dependencies = [
 
 [[package]]
 name = "baryx-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "baryx-foundation",
 ]
 
 [[package]]
 name = "baryx-foundation"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "verim",
@@ -53,21 +53,21 @@ dependencies = [
 
 [[package]]
 name = "baryx-geom2d"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "baryx-foundation",
 ]
 
 [[package]]
 name = "baryx-geom3d"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "baryx-foundation",
 ]
 
 [[package]]
 name = "baryx-ragdoll"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "baryx-3d",
  "baryx-core",
@@ -77,7 +77,7 @@ dependencies = [
 
 [[package]]
 name = "baryx-softbody"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "baryx-3d",
  "baryx-core",
@@ -87,7 +87,7 @@ dependencies = [
 
 [[package]]
 name = "baryx-vehicle"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "baryx-3d",
  "baryx-core",
@@ -97,7 +97,7 @@ dependencies = [
 
 [[package]]
 name = "baryx-vhacd"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "baryx-foundation",
  "baryx-geom3d",
@@ -189,4 +189,4 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "verim"
-version = "0.2.0"
+version = "0.3.0"

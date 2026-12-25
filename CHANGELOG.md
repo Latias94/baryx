@@ -4,6 +4,8 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 
 ## [Unreleased]
 
+## [0.3.0]
+
 ### Highlights
 
 - Hardened every physics, geometry, and extension crate through a full cross-engine audit against JoltPhysics, Box3D, Box2D v3, and Rapier plus 101 harvested production engine issues (53/53 permanent quantitative regressions in `tests/real_world_issues.rs`), expanding verified coverage to **1,390/1,390** passing tests on both Windows x86-64 AVX2 and Apple Silicon AArch64 NEON.
