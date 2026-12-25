@@ -1,7 +1,11 @@
 use super::*;
+use baryx::foundation::math::{abs_f32, cos, sin};
 use baryx_softbody::{
-    SoftBodyAsset3d as Asset, SoftBodyConfig3d as Config, SoftBodyController3d as Soft,
+    DihedralBendConstraint3d, DistanceConstraint3d, HairStrandDesc3d, LocalCollider3d,
+    LocalSpaceConfig3d, SoftBodyAsset3d as Asset, SoftBodyConfig3d as Config,
+    SoftBodyController3d as Soft, StrandGradient3d, VertexWeightMap3d,
 };
+use std::f32::consts::PI;
 
 fn advance(w: &mut World3d, bodies: &mut [Soft], dt: f32) {
     for body in bodies {
@@ -275,6 +279,286 @@ pub(super) fn coupling(scale: Scale) -> ExtensionRecord {
             ("penetration_m", penetration.into()),
             ("replay_mismatches", mismatches as f64),
             ("sheets", sheets.len() as f64),
+        ],
+    )
+}
+
+fn build_anisotropic_two_layer_skirt(cols: usize, rows: usize) -> (Asset, usize) {
+    let su = 0.05;
+    let sv = 0.075;
+    let half_w = 0.5 * (cols - 1) as f32 * su;
+    let inner = Asset::cloth_anisotropic(
+        cols, rows, su, sv, 0.015, 1.0e-6, 1.5e-4, 5.0e-5, 1.5e-3, 3.0e-3, None,
+    )
+    .unwrap();
+    let outer = Asset::cloth_anisotropic(
+        cols, rows, su, sv, 0.015, 1.0e-6, 3.0e-4, 8.0e-5, 1.5e-3, 5.0e-3, None,
+    )
+    .unwrap();
+    let layer_n = inner.particle_count();
+    let total_n = layer_n * 2;
+    let mut rest = Vec::with_capacity(total_n);
+    let mut weights = Vec::with_capacity(total_n);
+    let mut radii = Vec::with_capacity(total_n);
+    let mut distances =
+        Vec::with_capacity(inner.distance_constraints().len() + outer.distance_constraints().len());
+    let mut bends =
+        Vec::with_capacity(inner.bending_constraints().len() + outer.bending_constraints().len());
+    let mut faces = Vec::with_capacity(inner.faces().len() + outer.faces().len());
+    let mut wm = VertexWeightMap3d::uniform(total_n);
+
+    for (layer, src) in [(0u8, &inner), (1u8, &outer)] {
+        let base = usize::from(layer) * layer_n;
+        let z_off = if layer == 0 { 0.155 } else { 0.205 };
+        for (k, &p) in src.rest_positions().iter().enumerate() {
+            let row = k / cols;
+            let v_frac = row as f32 / (rows - 1) as f32;
+            let idx = base + k;
+            rest.push(Vec3::new(p.x - half_w, p.y, z_off));
+            weights.push(src.inverse_masses()[k]);
+            radii.push(0.008);
+            wm.cloth_layer[idx] = layer;
+            wm.world_transform_influence[idx] = 0.25 + 0.65 * v_frac;
+            wm.damping[idx] = 1.5;
+        }
+        for e in src.distance_constraints() {
+            distances.push(DistanceConstraint3d::new(
+                [base + e.vertices[0], base + e.vertices[1]],
+                e.rest_length,
+                e.compliance,
+            ));
+        }
+        for b in src.bending_constraints() {
+            bends.push(DihedralBendConstraint3d::new(
+                [
+                    base + b.vertices[0],
+                    base + b.vertices[1],
+                    base + b.vertices[2],
+                    base + b.vertices[3],
+                ],
+                b.rest_angle,
+                b.compliance,
+            ));
+        }
+        for &[a, b, c] in src.faces() {
+            faces.push([base + a, base + b, base + c]);
+        }
+    }
+
+    let asset = Asset::try_new(rest, weights, radii, distances, bends, Vec::new())
+        .unwrap()
+        .with_faces(faces)
+        .unwrap()
+        .with_vertex_weight_map(wm)
+        .unwrap();
+    (asset, layer_n)
+}
+
+fn build_anime_body_proxies(kick_rad: f32, stance_rad: f32) -> [LocalCollider3d; 5] {
+    let pelvis =
+        LocalCollider3d::capsule(Vec3::new(0.0, 0.06, 0.0), Vec3::new(0.0, 0.42, 0.0), 0.115);
+    let head = LocalCollider3d::sphere(Vec3::new(0.0, 0.56, 0.0), 0.10);
+    let r_hip = Vec3::new(0.075, -0.055, 0.0);
+    let r_dir = Vec3::new(0.0, -cos(kick_rad), sin(kick_rad));
+    let right_leg = LocalCollider3d::tapered_capsule(r_hip, r_hip + r_dir * 0.36, 0.068, 0.048);
+    let l_hip = Vec3::new(-0.075, -0.055, 0.0);
+    let l_dir = Vec3::new(0.0, -cos(stance_rad), sin(stance_rad));
+    let left_leg = LocalCollider3d::tapered_capsule(l_hip, l_hip + l_dir * 0.36, 0.068, 0.048);
+    let floor_plane = LocalCollider3d::plane(Vec3::Y, -0.85);
+    [pelvis, head, right_leg, left_leg, floor_plane]
+}
+
+fn anime_motion_at(tick: usize, total: usize) -> (BodyPose3d, f32, f32) {
+    let t = (tick + 1) as f32 * DT;
+    let u = (tick + 1) as f32 / total as f32;
+    let char_pos = Vec3::new(10.0 * t, 1.0, 0.0);
+    let char_rot = Quat::from_axis_angle(Vec3::Y, 3.0 * t);
+    let kick_rad = sin(u * PI) * 1.40;
+    let stance_rad = sin(u * PI) * 0.25;
+    (BodyPose3d::new(char_pos, char_rot), kick_rad, stance_rad)
+}
+
+pub(super) fn anime_secondary_motion(scale: Scale) -> ExtensionRecord {
+    let mut w = scene();
+    let cols = scale.size(7, 11);
+    let rows = scale.size(5, 7);
+    let (skirt_asset, layer_verts) = build_anisotropic_two_layer_skirt(cols, rows);
+    let segs = scale.size(7, 10);
+    let seg_len = 0.075;
+    let make_tail = |x_sign: f32| {
+        let root = Vec3::new(x_sign * 0.125, 0.55, -0.06);
+        let dir = Vec3::new(x_sign * 0.12, -1.0, -0.15).normalize_or_zero();
+        let pts = (0..=segs)
+            .map(|k| root + dir * (k as f32 * seg_len))
+            .collect();
+        let mut desc = HairStrandDesc3d::new(pts, 0.01);
+        desc.material.radius = StrandGradient3d::new(0.01, 0.008, 0.0, 1.0);
+        desc.material.bend_compliance = 4.0e-4;
+        desc.material.stretch_compliance = 1.0e-8;
+        desc.material.gravity_preload_factor = 0.5;
+        desc.material.world_transform_influence = StrandGradient3d::new(0.1, 0.6, 0.0, 1.0);
+        desc.material.angle_limit = Some(PI * 0.45);
+        desc.material.enable_lra = true;
+        desc
+    };
+    let hair_asset = Asset::hair_strands(&[make_tail(-1.0), make_tail(1.0)]).unwrap();
+    let angle_limit_count = hair_asset.angle_limits().len();
+    let strand_rest_len = segs as f32 * seg_len;
+    let strand_verts = segs + 1;
+
+    let local_space = LocalSpaceConfig3d {
+        linear_inertia_scale: 0.3,
+        angular_inertia_scale: 0.3,
+        max_frame_linear_velocity: 18.0,
+        max_frame_angular_velocity: 18.0,
+        induced_wind_scale: 0.15,
+    };
+    let init_pose = BodyPose3d::new(Vec3::Y, Quat::IDENTITY);
+    let mut skirt = Soft::register(
+        &mut w,
+        1,
+        skirt_asset.clone(),
+        init_pose,
+        Config {
+            substeps: 6,
+            iterations: 4,
+            damping: 2.0,
+            enable_rigid_coupling: false,
+            enable_self_collision: true,
+            enable_surface_self_collision: true,
+            local_space,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut hair = Soft::register(
+        &mut w,
+        2,
+        hair_asset.clone(),
+        init_pose,
+        Config {
+            substeps: 6,
+            iterations: 4,
+            damping: 2.0,
+            enable_rigid_coupling: false,
+            local_space,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let init_proxies = build_anime_body_proxies(0.0, 0.0);
+    skirt.set_local_colliders(&init_proxies).unwrap();
+    hair.set_local_colliders(&init_proxies).unwrap();
+
+    let total = WARM + scale.frames();
+    let step_pair = |w: &mut World3d, skirt: &mut Soft, hair: &mut Soft, tick: usize| {
+        let (frame, kick_rad, stance_rad) = anime_motion_at(tick, total);
+        skirt.set_reference_frame(frame, DT).unwrap();
+        hair.set_reference_frame(frame, DT).unwrap();
+        let proxies = build_anime_body_proxies(kick_rad, stance_rad);
+        for (idx, col) in proxies.iter().enumerate() {
+            skirt.update_local_collider_pose(idx, col.shape).unwrap();
+            hair.update_local_collider_pose(idx, col.shape).unwrap();
+        }
+        skirt.prepare_step(w, DT, &InlineScheduler).unwrap();
+        hair.prepare_step(w, DT, &InlineScheduler).unwrap();
+        w.step(DT).unwrap();
+    };
+
+    let mut m = Meter::default();
+    let mut snapshot = World3dSnapshot::default();
+    let mut history = Vec::with_capacity(scale.frames());
+    for i in 0..total {
+        if i == WARM {
+            w.capture_snapshot(&mut snapshot);
+        }
+        step_pair(&mut w, &mut skirt, &mut hair, i);
+        m.check(w.events().quarantined.is_empty());
+        if i >= WARM {
+            history.push(digest(&w));
+        }
+    }
+    w.restore_snapshot(&snapshot).unwrap();
+    drop(snapshot);
+
+    let mut skirt_local = vec![Vec3::ZERO; skirt.particle_count()];
+    let mut hair_local = vec![Vec3::ZERO; hair.particle_count()];
+    let mut rod_rots = vec![Quat::IDENTITY; hair_asset.rod_stretch_shear_constraints().len()];
+    let mut max_pen = 0.0f32;
+    let mut max_stretch = 0.0f32;
+    let mut sway = 0.0f32;
+    let mut mismatches = 0usize;
+
+    for (i, expected) in history.into_iter().enumerate() {
+        let tick = WARM + i;
+        m.frame(&mut w, tick, |w| {
+            step_pair(w, &mut skirt, &mut hair, tick);
+        });
+        mismatches += usize::from(digest(&w) != expected);
+
+        let (_, kick_rad, stance_rad) = anime_motion_at(tick, total);
+        let proxies = build_anime_body_proxies(kick_rad, stance_rad);
+        skirt.read_local_positions(&mut skirt_local).unwrap();
+        hair.read_local_positions(&mut hair_local).unwrap();
+        hair.read_rod_rotations(&mut rod_rots).unwrap();
+
+        m.check(skirt.particle_velocities().iter().all(|v| v.is_finite()));
+        m.check(hair.particle_velocities().iter().all(|v| v.is_finite()));
+        m.check(rod_rots.iter().all(|q| q.is_finite()));
+
+        for (v_idx, &p) in skirt_local.iter().enumerate() {
+            m.check(p.is_finite());
+            sway = max_f32(sway, (p - skirt_asset.rest_positions()[v_idx]).length());
+            if skirt_asset.inverse_masses()[v_idx] == 0.0 {
+                continue;
+            }
+            let r = skirt_asset.collision_radii()[v_idx];
+            for col in &proxies {
+                let pen = r - col.shape.signed_distance(p);
+                max_pen = max_f32(max_pen, pen);
+            }
+        }
+        for (v_idx, &p) in hair_local.iter().enumerate() {
+            m.check(p.is_finite());
+            sway = max_f32(sway, (p - hair_asset.rest_positions()[v_idx]).length());
+            if hair_asset.inverse_masses()[v_idx] == 0.0 {
+                continue;
+            }
+            let r = hair_asset.collision_radii()[v_idx];
+            for col in &proxies {
+                let pen = r - col.shape.signed_distance(p);
+                max_pen = max_f32(max_pen, pen);
+            }
+        }
+        for s in 0..2 {
+            let base = s * strand_verts;
+            let mut cur_len = 0.0f32;
+            for k in 0..segs {
+                cur_len += (hair_local[base + k + 1] - hair_local[base + k]).length();
+            }
+            let stretch = abs_f32(cur_len / strand_rest_len - 1.0);
+            max_stretch = max_f32(max_stretch, stretch);
+        }
+    }
+
+    let ok = max_pen <= 0.002
+        && max_stretch < 0.02
+        && sway > 0.02
+        && angle_limit_count > 0
+        && mismatches == 0
+        && m.peak == 0;
+    m.finish(
+        "E11",
+        ok,
+        vec![
+            ("max_penetration_m", max_pen.into()),
+            ("max_strand_stretch", max_stretch.into()),
+            ("sway_m", sway.into()),
+            ("replay_mismatches", mismatches as f64),
+            ("skirt_particles", (layer_verts * 2) as f64),
+            ("hair_particles", hair_asset.particle_count() as f64),
+            ("angle_limits", angle_limit_count as f64),
         ],
     )
 }

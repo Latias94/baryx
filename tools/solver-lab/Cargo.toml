@@ -12,6 +12,11 @@ description = "Stripped single-threaded scalar sandbox for prototyping TGS Soft,
 [dependencies]
 baryx-foundation = { path = "../../crates/baryx-foundation" }
 
+[dev-dependencies]
+baryx-2d = { path = "../../crates/baryx-2d", features = ["std"] }
+baryx-3d = { path = "../../crates/baryx-3d", features = ["std", "articulation"] }
+baryx-softbody = { path = "../../crates/baryx-softbody", features = ["std"] }
+
 [profile.dev.package."*"]
 opt-level = 2
 debug = 0

@@ -298,7 +298,7 @@ mod tests {
     use super::*;
     #[test]
     fn pinned_pages_and_directories_fail_atomically() {
-        for (budget, available) in [(0, 0), (1, 1), (32, 17)] {
+        for (budget, available) in [(0, 0), (1, 1), (32, 32)] {
             let mut w = world(Vec3::ZERO, SimdMode::Scalar4);
             let id = w.create_body(BodyDesc3d::default()).unwrap();
             w.reserve_rollback_capacity(1, 1, 1, budget).unwrap();

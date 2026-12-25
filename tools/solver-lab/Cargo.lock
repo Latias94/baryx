@@ -9,6 +9,31 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
 
 [[package]]
+name = "baryx-2d"
+version = "0.3.0"
+dependencies = [
+ "baryx-core",
+ "baryx-foundation",
+ "baryx-geom2d",
+]
+
+[[package]]
+name = "baryx-3d"
+version = "0.3.0"
+dependencies = [
+ "baryx-core",
+ "baryx-foundation",
+ "baryx-geom3d",
+]
+
+[[package]]
+name = "baryx-core"
+version = "0.3.0"
+dependencies = [
+ "baryx-foundation",
+]
+
+[[package]]
 name = "baryx-foundation"
 version = "0.3.0"
 dependencies = [
@@ -17,10 +42,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "baryx-geom2d"
+version = "0.3.0"
+dependencies = [
+ "baryx-foundation",
+]
+
+[[package]]
+name = "baryx-geom3d"
+version = "0.3.0"
+dependencies = [
+ "baryx-foundation",
+]
+
+[[package]]
+name = "baryx-softbody"
+version = "0.3.0"
+dependencies = [
+ "baryx-3d",
+ "baryx-core",
+ "baryx-foundation",
+ "baryx-geom3d",
+]
+
+[[package]]
 name = "baryx-solver-lab"
 version = "0.1.0"
 dependencies = [
+ "baryx-2d",
+ "baryx-3d",
  "baryx-foundation",
+ "baryx-softbody",
 ]
 
 [[package]]

@@ -15,6 +15,8 @@ pub mod joints;
 pub mod mass;
 #[cfg(test)]
 mod pyramid;
+#[cfg(test)]
+mod v04_oracles;
 pub mod world;
 
 use baryx_foundation::math::{flush_subnormal_f32, min_f32};

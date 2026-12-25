@@ -1,7 +1,13 @@
 use super::*;
+use baryx::foundation::math::abs_f32;
 use baryx_character::CharacterVirtual3d;
-use baryx_ragdoll::{RagdollAsset3d, RagdollMode, RagdollPool3d};
+use baryx_ragdoll::{
+    ArticulatedRagdoll3d, BoneControl3d, ClosedLoopEndpoint3d, ClosedLoopJoint3d,
+    PhysicsControlSettings3d, RagdollAsset3d, RagdollDrive3d, RagdollMode, RagdollPool3d,
+    WorldSpaceControl3d,
+};
 use baryx_vehicle::*;
+use std::sync::Arc;
 
 pub(super) fn crowd(scale: Scale) -> ExtensionRecord {
     let mut w = scene();
@@ -388,6 +394,539 @@ pub(super) fn ragdolls(scale: Scale) -> ExtensionRecord {
             ("drop_m", drop.into()),
             ("max_active_error_rad", active_error.into()),
             ("min_passive_error_rad", passive_error.into()),
+            ("ragdolls", n as f64),
+        ],
+    )
+}
+
+fn v04_car_desc(downforce_coefficient: f32) -> VehicleDesc3d {
+    const CHASSIS_MASS: f32 = 1200.0;
+    let wheels = [(-0.82, 1.25), (0.82, 1.25), (-0.82, -1.25), (0.82, -1.25)]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (x, z))| {
+            let mut wheel = WheelDesc3d::new(Vec3::new(x, 0.0, z));
+            wheel.probe = WheelProbeMode::SphereCast;
+            wheel.steer = i < 2;
+            wheel.tire.load_sensitivity = 0.25;
+            wheel.tire.reference_load = CHASSIS_MASS * 9.81 * 0.25;
+            wheel.tire.pneumatic_trail = 0.035;
+            wheel
+        })
+        .collect();
+    let mut desc = VehicleDesc3d::new(wheels);
+    desc.steering = SteeringSettings::Ackermann {
+        max_angle: 0.55,
+        wheelbase: 2.5,
+    };
+    desc.differentials.push(DifferentialDesc {
+        left: 2,
+        right: 3,
+        kind: DifferentialKind::Open,
+        torque_share: 1.0,
+    });
+    desc.aero = AeroSettings {
+        drag_coefficient: 0.45,
+        downforce_coefficient,
+        frontal_area: 2.2,
+        air_density: 1.225,
+        pressure_center_local: Vec3::new(0.0, 0.0, -0.1),
+    };
+    desc.rubble_mass_ratio_threshold = 10.0;
+    desc.min_solver_substeps = 8;
+    desc.max_wheel_impulse = Some(180.0);
+    desc
+}
+
+fn measure_aero_load(downforce_coefficient: f32) -> f32 {
+    const MASS: f32 = 1200.0;
+    const RIDE: f32 = 0.35 + 0.4 - MASS * 9.81 / (4.0 * 32_000.0);
+    let mut w = scene();
+    floor(&mut w);
+    let mut hull = cube(Vec3::new(0.8, 0.2, 1.45));
+    hull.density = MASS / (8.0 * 0.8 * 0.2 * 1.45);
+    let mut body = BodyDesc3d::dynamic_at(Vec3::Y * RIDE);
+    body.linear_velocity = Vec3::Z * 32.0;
+    let chassis = add(&mut w, body, hull).0;
+    let mut car =
+        VehicleController3d::register(&mut w, 99, chassis, v04_car_desc(downforce_coefficient))
+            .unwrap();
+    car.set_tire_force_callback(Some(Arc::new(
+        PacejkaTireParams::default().with_static_floor(0.15),
+    )));
+    for _ in 0..24 {
+        car.step(&mut w, DT, VehicleInput::default()).unwrap();
+    }
+    (0..4)
+        .map(|k| car.wheel_state(k).unwrap().suspension_force)
+        .sum()
+}
+
+pub(super) fn vehicle_v04(scale: Scale) -> ExtensionRecord {
+    const MASS: f32 = 1200.0;
+    const RIDE: f32 = 0.35 + 0.4 - MASS * 9.81 / (4.0 * 32_000.0);
+
+    let aero_base_load = measure_aero_load(0.0);
+    let aero_high_load = measure_aero_load(2.2);
+    let aero_load_delta = aero_high_load - aero_base_load;
+
+    let mut w = scene();
+    floor(&mut w);
+    let n_cars = scale.size(1, 2);
+    let rubble_per_lane = scale.size(12, 16);
+    let mut rubble_ids = Vec::with_capacity(n_cars * rubble_per_lane);
+    let mut cars = Vec::with_capacity(n_cars);
+    let mut chassis_ids = Vec::with_capacity(n_cars);
+    let pacejka: Arc<dyn TireForceCallback> =
+        Arc::new(PacejkaTireParams::default().with_static_floor(0.15));
+
+    for lane in 0..n_cars {
+        let lane_x = lane as f32 * 8.0;
+        let mut rubble_shape = cube(Vec3::new(0.22, 0.06, 0.22));
+        rubble_shape.density = 4.0 / (8.0 * 0.22 * 0.06 * 0.22);
+        for i in 0..rubble_per_lane {
+            let row = (i / 2) as f32;
+            let side = if i % 2 == 0 { -0.82 } else { 0.82 };
+            let jitter = ((i * 7) % 5) as f32 * 0.04 - 0.08;
+            let p = Vec3::new(lane_x + side + jitter, 0.06, 3.0 + row * 1.0);
+            rubble_ids.push(add(&mut w, BodyDesc3d::dynamic_at(p), rubble_shape.clone()).0);
+        }
+        let mut hull = cube(Vec3::new(0.8, 0.2, 1.45));
+        hull.density = MASS / (8.0 * 0.8 * 0.2 * 1.45);
+        let mut desc = BodyDesc3d::dynamic_at(Vec3::new(lane_x, RIDE, -1.5));
+        desc.linear_velocity = Vec3::Z * 10.0;
+        let chassis = add(&mut w, desc, hull).0;
+        let mut car =
+            VehicleController3d::register(&mut w, lane as u32 + 1, chassis, v04_car_desc(2.2))
+                .unwrap();
+        car.set_tire_force_callback(Some(pacejka.clone()));
+        cars.push((car, AbsTcsEscAssist::default()));
+        chassis_ids.push(chassis);
+    }
+
+    let frames = scale.frames();
+    let total = WARM + frames;
+    let step_fleet =
+        |w: &mut World3d, cars: &mut [(VehicleController3d, AbsTcsEscAssist)], tick: usize| {
+            let braking = tick + 12 >= total;
+            let input = if braking {
+                VehicleInput {
+                    brake: 0.85,
+                    steer: 0.04,
+                    ..Default::default()
+                }
+            } else {
+                VehicleInput {
+                    throttle: 0.5,
+                    steer: 0.03,
+                    gear: Some(Gear::Forward(1)),
+                    ..Default::default()
+                }
+            };
+            for (car, assist) in cars.iter_mut() {
+                car.prepare_step_with_hooks(w, DT, input, assist).unwrap();
+            }
+            w.step(DT).unwrap();
+        };
+
+    let mut m = Meter::default();
+    let mut snap = World3dSnapshot::default();
+    let mut history = Vec::with_capacity(frames);
+    for i in 0..total {
+        if i == WARM {
+            w.capture_snapshot(&mut snap);
+        }
+        step_fleet(&mut w, &mut cars, i);
+        m.check(w.events().quarantined.is_empty());
+        if i >= WARM {
+            history.push(digest(&w));
+        }
+    }
+    w.restore_snapshot(&snap).unwrap();
+    drop(snap);
+
+    let mut min_y = f32::INFINITY;
+    let mut max_y = 0.0f32;
+    let mut min_up = 1.0f32;
+    let mut touched_rubble = false;
+    let mut peak_aligning = 0.0f32;
+    let mut mismatches = 0usize;
+
+    for (i, expected) in history.into_iter().enumerate() {
+        let tick = WARM + i;
+        m.frame(&mut w, tick, |w| step_fleet(w, &mut cars, tick));
+        mismatches += usize::from(digest(&w) != expected);
+        for &cid in &chassis_ids {
+            m.check(finite(&w, cid));
+            let tf = w.body_transform(cid).unwrap();
+            min_y = min_f32(min_y, tf.p.y);
+            max_y = max_f32(max_y, tf.p.y);
+            min_up = min_f32(min_up, tf.q.rotate(Vec3::Y).y);
+        }
+        for (car, _) in &cars {
+            for k in 0..4 {
+                let ws = car.wheel_state(k).unwrap();
+                m.check(
+                    ws.world_wheel_transform.p.is_finite()
+                        && ws.world_wheel_transform.q.is_finite()
+                        && ws.angular_velocity.is_finite()
+                        && ws.suspension_force.is_finite()
+                        && ws.suspension_force >= 0.0
+                        && ws.aligning_torque.is_finite(),
+                );
+                peak_aligning = max_f32(peak_aligning, abs_f32(ws.aligning_torque));
+                if let Some(cb) = ws.contact_body
+                    && rubble_ids.contains(&cb)
+                {
+                    touched_rubble = true;
+                }
+            }
+        }
+        for &rid in &rubble_ids {
+            m.check(finite(&w, rid));
+        }
+    }
+
+    let min_travel = chassis_ids
+        .iter()
+        .map(|&id| pos(&w, id).z)
+        .fold(f32::INFINITY, min_f32);
+
+    let passed = touched_rubble
+        && min_y > 0.45
+        && max_y < 1.35
+        && min_up > 0.85
+        && min_travel > 5.0
+        && aero_load_delta > 1500.0
+        && peak_aligning > 0.0
+        && mismatches == 0;
+
+    m.finish(
+        "E12",
+        passed,
+        vec![
+            ("min_chassis_y_m", min_y.into()),
+            ("max_chassis_y_m", max_y.into()),
+            ("aero_load_delta_n", aero_load_delta.into()),
+            ("min_travel_m", min_travel.into()),
+            ("peak_aligning_nm", peak_aligning.into()),
+            ("replay_mismatches", mismatches as f64),
+            ("rubble_boxes", rubble_ids.len() as f64),
+        ],
+    )
+}
+
+fn build_fixed_rnea_arm() -> ArticulationTree {
+    let mut tree = ArticulationTree::new(Base::Fixed, Transform3::IDENTITY).unwrap();
+    let link_body = LinkBody::from_diagonal(1.5, Vec3::new(0.5, 0.0, 0.0), Vec3::splat(0.15));
+    for i in 0..3 {
+        tree.add_link(
+            i,
+            Transform3 {
+                p: if i == 0 { Vec3::ZERO } else { Vec3::X },
+                q: Quat::IDENTITY,
+            },
+            link_body,
+            ArticulationJoint::Revolute {
+                axis: Vec3::Z,
+                limits: None,
+                drive: None,
+            },
+            JointState::default(),
+        )
+        .unwrap();
+    }
+    tree.set_gravity_compensation(1.0).unwrap();
+    tree
+}
+
+fn build_ik_arm() -> (ArticulationTree, usize) {
+    let mut tree = ArticulationTree::new(Base::Fixed, Transform3::IDENTITY).unwrap();
+    let body = LinkBody::from_diagonal(1.0, Vec3::new(0.4, 0.0, 0.0), Vec3::splat(0.1));
+    let l1 = tree
+        .add_link(
+            0,
+            Transform3::IDENTITY,
+            body,
+            ArticulationJoint::Spherical {
+                swing_limit: Some(1.4),
+                twist_limit: Some((-1.1, 1.1)),
+                drive: None,
+            },
+            JointState::default(),
+        )
+        .unwrap();
+    let l2 = tree
+        .add_link(
+            l1,
+            Transform3 {
+                p: Vec3::new(0.8, 0.0, 0.0),
+                q: Quat::IDENTITY,
+            },
+            body,
+            ArticulationJoint::Revolute {
+                axis: Vec3::Z,
+                limits: Some((-0.1, 2.2)),
+                drive: None,
+            },
+            JointState::default(),
+        )
+        .unwrap();
+    let l3 = tree
+        .add_link(
+            l2,
+            Transform3 {
+                p: Vec3::new(0.8, 0.0, 0.0),
+                q: Quat::IDENTITY,
+            },
+            body,
+            ArticulationJoint::Revolute {
+                axis: Vec3::Y,
+                limits: Some((-1.2, 1.2)),
+                drive: None,
+            },
+            JointState::default(),
+        )
+        .unwrap();
+    (tree, l3)
+}
+
+pub(super) fn active_ragdoll_v04(scale: Scale) -> ExtensionRecord {
+    const DT_RAG: f32 = 1.0 / 120.0;
+    let mut w = scene();
+    floor(&mut w);
+
+    // Horizontal 3-link arm with pure RNEA gravity compensation (PD = 0).
+    let arm_id = w
+        .create_articulation_at(build_fixed_rnea_arm(), Vec3::new(-4.0, 2.0, 0.0))
+        .unwrap();
+    let arm_tip_link = w.articulation_link(arm_id, 3).unwrap();
+    let arm_tip_start = {
+        let p = w.articulation_link_pose(arm_tip_link).unwrap();
+        p.p + p.q.rotate(Vec3::X)
+    };
+
+    let asset = RagdollAsset3d::humanoid_preset().unwrap();
+    let bone_count = asset.bones().len();
+    let local_bind: Vec<_> = asset.bones().iter().map(|b| b.bind_pose).collect();
+    let n = scale.size(1, 2);
+
+    let mut ragdolls = Vec::with_capacity(n);
+    for j in 0..n {
+        let origin = BodyPose3d::new(Vec3::new(j as f32 * 3.0, 0.92, 0.0), Quat::IDENTITY);
+        let mut world_bind = vec![origin; bone_count];
+        asset.write_bind_poses(origin, &mut world_bind).unwrap();
+        let mut bone_controls = vec![BoneControl3d::default(); bone_count];
+        // Exercise both native RNEA gravity_compensation and residual per-link feedforward_tau.
+        bone_controls[5].gravity_compensation_scale = 0.85;
+        let control = PhysicsControlSettings3d {
+            enabled: true,
+            gravity_compensation: 1.0,
+            world_controls: vec![WorldSpaceControl3d {
+                bone_index: 0,
+                linear_stiffness: Vec3::new(1600.0, 2600.0, 1600.0),
+                linear_damping: Vec3::new(150.0, 220.0, 150.0),
+                max_force: 4000.0,
+                angular_stiffness: 900.0,
+                angular_damping: 70.0,
+                max_torque: 1200.0,
+                gravity_support: 0.45,
+            }],
+            bone_controls,
+        };
+        let mut art = ArticulatedRagdoll3d::spawn_with_control(
+            &mut w,
+            asset.clone(),
+            origin,
+            false,
+            &[],
+            &[],
+            control,
+        )
+        .unwrap();
+        art.set_world_control_poses(&world_bind).unwrap();
+
+        let left_hand = 5usize;
+        let right_hand = 7usize;
+        let lh_pose = w.articulation_link_pose(art.link_ids()[left_hand]).unwrap();
+        let rh_pose = w
+            .articulation_link_pose(art.link_ids()[right_hand])
+            .unwrap();
+        let forward = Vec3::new(0.0, 0.0, 0.25);
+        let bar_pos = (lh_pose.p + rh_pose.p) * 0.5 + forward;
+        let bar = add(
+            &mut w,
+            BodyDesc3d::dynamic_at(bar_pos),
+            cube(Vec3::new(0.32, 0.03, 0.03)),
+        )
+        .0;
+        let loop_left = ClosedLoopJoint3d::spherical(
+            ClosedLoopEndpoint3d::ArticulationLink {
+                link: art.link_ids()[left_hand],
+                local_anchor: forward,
+                local_rot: Quat::IDENTITY,
+            },
+            ClosedLoopEndpoint3d::RigidBody {
+                body: bar,
+                local_anchor: (lh_pose.p + forward) - bar_pos,
+                local_rot: Quat::IDENTITY,
+            },
+            900.0,
+            45.0,
+            600.0,
+        )
+        .unwrap();
+        let loop_right = ClosedLoopJoint3d::spherical(
+            ClosedLoopEndpoint3d::ArticulationLink {
+                link: art.link_ids()[right_hand],
+                local_anchor: forward,
+                local_rot: Quat::IDENTITY,
+            },
+            ClosedLoopEndpoint3d::RigidBody {
+                body: bar,
+                local_anchor: (rh_pose.p + forward) - bar_pos,
+                local_rot: Quat::IDENTITY,
+            },
+            900.0,
+            45.0,
+            600.0,
+        )
+        .unwrap();
+        ragdolls.push((art, bar, loop_left, loop_right));
+    }
+
+    let gains = RagdollDrive3d {
+        stiffness: 700.0,
+        damping: 50.0,
+        max_torque: 200.0,
+    };
+
+    // Dedicated 3-link arm for steady-state zero-alloc multibody IK convergence checks.
+    let (mut ik_tree, ik_tip) = build_ik_arm();
+    let mut ik_deltas = vec![0.0f32; ik_tree.dof_count()];
+    let ik_settings = IkSettings3d {
+        damping: 0.04,
+        max_iterations: 48,
+        max_step: 0.4,
+        position_tolerance: 1.0e-4,
+        orientation_tolerance: 1.0e-3,
+        allow_floating_base: false,
+        apply_to_tree: true,
+    };
+    let ik_target = IkTarget3d::position(
+        ik_tip,
+        Vec3::new(0.6, 0.0, 0.0),
+        Vec3::new(1.15, 0.95, 0.65),
+    );
+    // Warm IK scratch buffers once outside timing.
+    let _ = ik_tree
+        .solve_ik_target(ik_target, ik_settings, Some(&mut ik_deltas))
+        .unwrap();
+
+    let step_all = |w: &mut World3d,
+                    ragdolls: &mut [(
+        ArticulatedRagdoll3d,
+        BodyId,
+        ClosedLoopJoint3d,
+        ClosedLoopJoint3d,
+    )],
+                    ik_tree: &mut ArticulationTree,
+                    ik_deltas: &mut [f32]|
+     -> (f32, f32, bool) {
+        let mut loop_sep = 0.0f32;
+        for (art, _, loop_l, loop_r) in ragdolls.iter_mut() {
+            art.prepare_control(w, &local_bind, gains, DT_RAG).unwrap();
+            loop_sep = max_f32(loop_sep, loop_l.solve(w, DT_RAG).unwrap());
+            loop_sep = max_f32(loop_sep, loop_r.solve(w, DT_RAG).unwrap());
+        }
+        w.step(DT_RAG).unwrap();
+        let ik_res = ik_tree
+            .solve_ik_target(ik_target, ik_settings, Some(ik_deltas))
+            .unwrap();
+        (loop_sep, ik_res.position_error, ik_res.converged)
+    };
+
+    let frames = scale.frames();
+    let total = WARM + frames;
+    let mut m = Meter::default();
+    let mut snap = World3dSnapshot::default();
+    let mut history = Vec::with_capacity(frames);
+    for i in 0..total {
+        if i == WARM {
+            w.capture_snapshot(&mut snap);
+        }
+        let _ = step_all(&mut w, &mut ragdolls, &mut ik_tree, &mut ik_deltas);
+        m.check(w.events().quarantined.is_empty());
+        if i >= WARM {
+            history.push(digest(&w));
+        }
+    }
+    w.restore_snapshot(&snap).unwrap();
+    drop(snap);
+
+    let mut poses = vec![Transform3::IDENTITY; bone_count];
+    let mut max_pivot_sep = 0.0f32;
+    let mut max_loop_sep = 0.0f32;
+    let mut max_arm_sag = 0.0f32;
+    let mut min_pelvis_y = f32::INFINITY;
+    let mut min_pelvis_up = 1.0f32;
+    let mut max_ik_err = 0.0f32;
+    let mut ik_all_converged = true;
+    let mut mismatches = 0usize;
+
+    for (i, expected) in history.into_iter().enumerate() {
+        let tick = WARM + i;
+        let mut step_out = (0.0f32, 0.0f32, false);
+        m.frame(&mut w, tick, |w| {
+            step_out = step_all(w, &mut ragdolls, &mut ik_tree, &mut ik_deltas);
+        });
+        mismatches += usize::from(digest(&w) != expected);
+        max_loop_sep = max_f32(max_loop_sep, step_out.0);
+        max_ik_err = max_f32(max_ik_err, step_out.1);
+        ik_all_converged &= step_out.2;
+
+        let arm_tip_now = {
+            let p = w.articulation_link_pose(arm_tip_link).unwrap();
+            p.p + p.q.rotate(Vec3::X)
+        };
+        max_arm_sag = max_f32(max_arm_sag, (arm_tip_now - arm_tip_start).length());
+
+        for (art, bar, _, _) in &ragdolls {
+            m.check(finite(&w, *bar));
+            art.read_world_poses(&w, &mut poses).unwrap();
+            min_pelvis_y = min_f32(min_pelvis_y, poses[0].p.y);
+            min_pelvis_up = min_f32(min_pelvis_up, poses[0].q.rotate(Vec3::Y).y);
+            for (k, bone) in asset.bones().iter().enumerate() {
+                let child = poses[k];
+                m.check(child.p.is_finite() && child.q.is_finite());
+                if let (Some(parent), Some(joint)) = (bone.parent, bone.joint) {
+                    let pa = poses[parent].transform_point(joint.parent_frame.p);
+                    let pb = child.transform_point(joint.child_frame.p);
+                    max_pivot_sep = max_f32(max_pivot_sep, (pa - pb).length());
+                }
+            }
+        }
+    }
+
+    let passed = max_pivot_sep < 0.02
+        && max_loop_sep < 0.03
+        && max_arm_sag < 1.0e-3
+        && min_pelvis_y > 0.72
+        && min_pelvis_up > 0.88
+        && ik_all_converged
+        && max_ik_err < 1.0e-3
+        && mismatches == 0;
+
+    m.finish(
+        "E13",
+        passed,
+        vec![
+            ("pivot_sep_m", max_pivot_sep.into()),
+            ("loop_sep_m", max_loop_sep.into()),
+            ("arm_sag_m", max_arm_sag.into()),
+            ("ik_err_m", max_ik_err.into()),
+            ("min_pelvis_y_m", min_pelvis_y.into()),
+            ("replay_mismatches", mismatches as f64),
             ("ragdolls", n as f64),
         ],
     )

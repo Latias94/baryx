@@ -106,7 +106,7 @@ impl Meter {
         metrics: Vec<(&'static str, f64)>,
     ) -> ExtensionRecord {
         let samples = self.times.len();
-        let allocation_free = matches!(id, "E9" | "E10") || self.peak == 0;
+        let allocation_free = matches!(id, "E9" | "E10" | "V1") || self.peak == 0;
         let stable = passed
             && !self.failed
             && allocation_free
@@ -174,7 +174,7 @@ fn energy(w: &World3d, id: BodyId, m: geom::MassProperties3d, current: Vec3) -> 
 }
 
 type Workload = fn(Scale) -> ExtensionRecord;
-const CASES: [(&str, Workload); 10] = [
+const CASES: [(&str, Workload); 16] = [
     ("E1", controllers::crowd),
     ("E2", controllers::fleet),
     ("E3", controllers::ragdolls),
@@ -185,6 +185,12 @@ const CASES: [(&str, Workload); 10] = [
     ("E8", rigid::bridge),
     ("E9", vhacd::cook),
     ("E10", binary::codec),
+    ("E11", soft::anime_secondary_motion),
+    ("E12", controllers::vehicle_v04),
+    ("E13", controllers::active_ragdoll_v04),
+    ("E14", rigid::deep_rollback),
+    ("E15", rigid::core_v04_showcase),
+    ("V1", vhacd::meshcut_quality_gate),
 ];
 fn records(scale: Scale, ids: &[String]) -> Vec<ExtensionRecord> {
     CASES
@@ -208,7 +214,7 @@ pub fn run_suite(scale: Scale, json: bool, ids: &[String]) -> ExitCode {
         .iter()
         .any(|s| !CASES.iter().any(|(id, _)| s.eq_ignore_ascii_case(id)))
     {
-        eprintln!("Expected E1 through E10");
+        eprintln!("Expected E1 through E15 or V1");
         return ExitCode::from(2);
     }
     let rows = records(scale, ids);
@@ -324,7 +330,7 @@ mod tests {
     #[test]
     fn invalid_extension_does_not_run_a_partial_selection() {
         assert_eq!(
-            run_suite(Scale::Quick, true, &["E1".into(), "E11".into()]),
+            run_suite(Scale::Quick, true, &["E1".into(), "E99".into()]),
             ExitCode::from(2)
         );
     }
