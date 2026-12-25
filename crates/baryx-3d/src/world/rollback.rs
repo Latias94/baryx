@@ -199,6 +199,18 @@ impl<P: WorldPos3> World3dCore<P> {
         reserve(&mut b.moved, shapes)?;
         reserve(&mut b.members, bodies)?;
         reserve(&mut b.sleep, bodies)?;
+        reserve(&mut b.sleep_nodes, bodies)?;
+        if b.sleep_nodes.is_empty() && bodies > 0 {
+            for i in 0..bodies as u32 {
+                b.sleep_graph.try_add_body(i, true)?;
+            }
+            for i in 0..bodies as u32 {
+                b.sleep_graph.remove_body(i);
+            }
+        }
+        b.ccd.reserve(bodies, shapes)?;
+        self.solver
+            .reserve(bodies, pairs, self.s.config.simd_mode)?;
         reserve(&mut self.pools.freezing, bodies)?;
         reserve(&mut b.wake, bodies)?;
         reserve(&mut b.static_wakes, bodies)?;
@@ -219,7 +231,7 @@ impl<P: WorldPos3> World3dCore<P> {
         reserve(&mut self.spare_events.quarantined, bodies)?;
         reserve(&mut self.spare_events.broken_joints, pairs)?;
         let mut journal = self.journal.take().unwrap_or_default();
-        let reserved = journal.reserve(bodies, pairs);
+        let reserved = journal.reserve(bodies, shapes, pairs);
         self.journal = Some(journal);
         reserved?;
         self.s.sets.try_reserve_sleeping_vacancies(bodies)?;
@@ -813,15 +825,20 @@ pub struct CoreCheckpoint3d<P: WorldPos3> {
     moves: Vec<BodyMoveRecord3d<P>>,
 }
 impl<P: WorldPos3> CoreCheckpoint3d<P> {
-    fn reserve(&mut self, bodies: usize, pairs: usize) -> Res {
+    fn reserve(&mut self, bodies: usize, shapes: usize, pairs: usize) -> Res {
         let s = &mut self.before.s;
         let a = &mut s.sets.awake_set;
         reserve(&mut a.sims, bodies)?;
         reserve(&mut a.states, bodies)?;
         reserve(&mut a.body_indices, bodies)?;
         reserve(&mut s.pending_moves, bodies)?;
+        reserve(&mut s.links, pairs)?;
         s.contacts.reserve(pairs)?;
         s.pending.try_reserve(pairs)?;
+        reserve(&mut s.sensors.ids, shapes)?;
+        reserve(&mut s.sensors.prev, pairs)?;
+        reserve(&mut s.sensors.next, pairs)?;
+        reserve(&mut s.sensors.passes, pairs)?;
         reserve(&mut self.events.contacts, pairs)?;
         reserve(&mut self.events.sensors, pairs)?;
         reserve(&mut self.events.quarantined, bodies)?;

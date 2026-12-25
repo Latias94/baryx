@@ -3732,6 +3732,92 @@ impl<const W: usize, D: Rows<W>> SimdDispatch for LocalPass<'_, W, D> {
         }
     }
 }
+impl<const W: usize> Pack<W> {
+    fn reserve(&mut self, pairs: usize) -> Res {
+        reserve(&mut self.reverse, pairs)?;
+        reserve(&mut self.runs, 33 * 6)?;
+        let contact_slots = (pairs.div_ceil(W) + 33).min(512);
+        reserve(&mut self.contacts.items, contact_slots)?;
+        while self.contacts.items.len() < contact_slots {
+            self.contacts.items.push(Default::default());
+        }
+        for b in &mut self.contacts.items[..contact_slots] {
+            let _ = b.a.ensure_extra();
+            let _ = b.b.ensure_extra();
+            if b.data.first.cold.is_none() {
+                b.data.first.cold = Some(Box::default());
+            }
+        }
+        let joint_slots = (pairs.div_ceil(W) + 33).min(128);
+        reserve(&mut self.joints.items, joint_slots)?;
+        while self.joints.items.len() < joint_slots {
+            self.joints.items.push(Default::default());
+        }
+        for b in &mut self.joints.items[..joint_slots] {
+            let _ = b.a.ensure_extra();
+            let _ = b.b.ensure_extra();
+        }
+        self.verified.rebuild(|indices| {
+            reserve(indices, contact_slots + joint_slots)?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+}
+impl<P> Scratch<P> {
+    pub(super) fn reserve(&mut self, bodies: usize, pairs: usize, mode: SimdMode) -> Res {
+        reserve(&mut self.prepared.topology.awake, bodies)?;
+        reserve(&mut self.prepared.topology.contacts, pairs)?;
+        reserve(&mut self.prepared.topology.joints, pairs)?;
+        reserve(&mut self.prepared.bodies, bodies)?;
+        reserve(&mut self.prepared.soft, 128)?;
+        reserve(&mut self.tracks.offsets, bodies)?;
+        reserve(&mut self.tracks.parts, bodies)?;
+        reserve(&mut self.tracks.samples, bodies.saturating_mul(16))?;
+        reserve(&mut self.budget, bodies)?;
+        reserve(&mut self.read, bodies.saturating_add(1))?;
+        if bodies > 0 {
+            let last = (bodies - 1) as u32;
+            let _ = self.graph.try_add_contact(0, &[last]);
+            self.graph.clear_preserving_capacity();
+            let pair = if bodies > 1 {
+                &[0u32, 1][..]
+            } else {
+                &[0u32][..]
+            };
+            for _ in 0..32 {
+                let _ = self.graph.try_add_contact(0, pair);
+            }
+            self.graph.clear_preserving_capacity();
+            for _ in 0..32 {
+                let _ = self.graph.try_add_contact(0, &[0]);
+            }
+            self.graph.clear_preserving_capacity();
+            for _ in 0..32 {
+                let _ = self.graph.try_add_rigid_mesh_contact(0, 1, pair);
+            }
+            self.graph.clear_preserving_capacity();
+            for _ in 0..32 {
+                let _ = self.graph.try_add_rigid_mesh_contact(0, 1, &[0]);
+            }
+            self.graph.clear_preserving_capacity();
+            for _ in 0..32 {
+                let _ = self.graph.try_add_joint(0, pair);
+            }
+            self.graph.clear_preserving_capacity();
+            for _ in 0..32 {
+                let _ = self.graph.try_add_joint(0, &[0]);
+            }
+            self.graph.clear_preserving_capacity();
+        }
+        #[cfg(target_arch = "x86_64")]
+        if SimdLevel::resolve(mode) == SimdLevel::Avx2 {
+            return self.w8.reserve(pairs);
+        }
+        let _ = mode;
+        self.w4.reserve(pairs)
+    }
+}
 struct Pack<const W: usize> {
     islands: IslandGroupPlan<W>,
     reverse: Vec<Writeback>,

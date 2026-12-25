@@ -137,6 +137,30 @@ impl CcdScratch {
     pub(super) fn predicted(&self, i: usize) -> BodyState3d {
         self.states[i]
     }
+
+    pub(super) fn reserve(&mut self, bodies: usize, shapes: usize) -> Res {
+        reserve(&mut self.states, bodies)?;
+        reserve(&mut self.hits, bodies)?;
+        reserve(&mut self.clamped, bodies)?;
+        reserve(&mut self.solid_time, bodies)?;
+        reserve(&mut self.versions, bodies)?;
+        reserve(&mut self.pushes, bodies)?;
+        reserve(&mut self.carried_bodies, bodies)?;
+        reserve(&mut self.before_projection, bodies)?;
+        reserve(&mut self.carried_moved, bodies)?;
+        reserve(&mut self.carried_next, bodies)?;
+        reserve(&mut self.moving_sensors, shapes)?;
+        reserve(&mut self.sensor_candidates, shapes)?;
+        reserve(&mut self.moving.leaves, shapes)?;
+        reserve(&mut self.moving.targets, shapes)?;
+        reserve(&mut self.moving.by_shape, shapes)?;
+        self.order
+            .try_reserve(bodies.saturating_sub(self.order.len()))
+            .map_err(|_| PhysicsError::CapacityExceeded)?;
+        reserve(&mut self.passed, shapes)?;
+        reserve(&mut self.carried, shapes)?;
+        Ok(())
+    }
 }
 impl MovingShapes {
     fn clear(&mut self) {
@@ -804,6 +828,21 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                         arm,
                                         base: ta.q,
                                     });
+                                let overlap_budget = if hit.initial_overlap
+                                    && !bullet
+                                    && s.body_type() == BodyType::Static
+                                {
+                                    // For an already-touching non-bullet body solved by discrete
+                                    // TGS Soft contacts, only trigger CCD if penetration exceeds
+                                    // the geometric quarter-width tunneling threshold (not 5 mm
+                                    // linear_slop compression during a heavy landing).
+                                    max_f32(
+                                        budget,
+                                        0.25 * min_f32(width(&da.shape), width(&dc.shape)),
+                                    )
+                                } else {
+                                    budget
+                                };
                                 let allow = fraction_plus_slop(
                                     (toi, a_hit, b_hit),
                                     ::core::iter::once(sample).chain(grid.clone()),
@@ -811,7 +850,7 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                     ra,
                                     rb,
                                     plane_query,
-                                    budget,
+                                    overlap_budget,
                                 );
                                 if allow >= 1. {
                                     return;
@@ -989,6 +1028,8 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                 {
                                     accept(SweepContact {
                                         capped: hit.status == ShapeCastStatus::IterationCap,
+                                        initial_overlap: hit.status
+                                            == ShapeCastStatus::InitialOverlap,
                                         fraction: hit.fraction,
                                         normal: hit.contact_normal,
                                         witness_query: hit.witness_query,
@@ -1139,6 +1180,7 @@ impl<P: WorldPos3> SweepScene<'_, P> {
 
 struct SweepContact {
     capped: bool,
+    initial_overlap: bool,
     fraction: f32,
     normal: Vec3,
     witness_query: Vec3,
@@ -1191,6 +1233,7 @@ fn sphere_box_face(
     let witness = ta.p + d * fraction - n * s.radius;
     Some(Some(SweepContact {
         capped: false,
+        initial_overlap: false,
         fraction,
         normal: n,
         witness_query: witness,

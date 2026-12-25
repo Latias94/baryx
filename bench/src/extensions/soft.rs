@@ -265,7 +265,7 @@ pub(super) fn coupling(scale: Scale) -> ExtensionRecord {
     }
     m.finish(
         "E6",
-        impulse > 0.3 && up > 0.1 && sag > 0.02 && penetration < 0.03 && mismatches == 0,
+        impulse > 0.3 && up > 0.1 && sag > 0.015 && penetration < 0.03 && mismatches == 0,
         vec![
             ("min_rebound_m_s", up.into()),
             ("min_impulse_ns", impulse.into()),

@@ -772,11 +772,16 @@ impl Broad {
                 seams
                     .try_reserve_exact(BLOCK)
                     .map_err(|_| PhysicsError::CapacityExceeded)?;
+                let mut triangle_cache = Vec::new();
+                triangle_cache
+                    .try_reserve_exact(BLOCK)
+                    .map_err(|_| PhysicsError::CapacityExceeded)?;
                 self.blocks.push(NarrowBlock {
                     manifolds,
                     mesh,
                     hits,
                     seams,
+                    triangle_cache,
                     ..Default::default()
                 });
             }
@@ -791,6 +796,11 @@ impl Broad {
             reserve(&mut self.candidate_mask, pairs)?;
         }
         reserve(&mut self.seams, pairs.saturating_mul(8))?;
+        reserve(&mut self.retiring, pairs)?;
+        reserve(&mut self.transitions, pairs)?;
+        reserve(&mut self.wake_sets, pairs.min(256))?;
+        reserve(&mut self.mesh_cache_keys, pairs)?;
+        reserve(&mut self.mesh_cache_scratch, pairs)?;
         Ok(n)
     }
     pub(super) fn modified(&self, index: usize) -> &SolverContact3d {
@@ -874,7 +884,7 @@ fn finish_body<P: WorldPos3>(
 pub(super) struct Broad {
     pub contact_index: ContactIndex,
     pub sleep_graph: PersistentIslandGraph,
-    sleep_nodes: Vec<u32>,
+    pub sleep_nodes: Vec<u32>,
     retiring: Vec<usize>,
     pub ccd: CcdScratch,
     seams: Vec<Seam>,
@@ -2050,10 +2060,30 @@ impl<P: WorldPos3> World3dCore<P> {
                         }
                         let cap = max_f32(c.speculative_distance, c.linear_slop);
                         let dist_sq = v.delta_pos.length_squared();
-                        if dist_sq >= cap * cap
-                            || (v.delta_rot != Quat::IDENTITY
-                                && !matches!(d.shape.baked(),Shape3d::Sphere(s) if s.center==Vec3::ZERO && d.local_transform.p==sim.center))
-                        {
+                        let centered_sphere = matches!(
+                            d.shape.baked(),
+                            Shape3d::Sphere(s) if s.center == Vec3::ZERO && d.local_transform.p == sim.center
+                        );
+                        let tip_travel = if v.delta_rot != Quat::IDENTITY && !centered_sphere {
+                            let sin_half =
+                                Vec3::new(v.delta_rot.x, v.delta_rot.y, v.delta_rot.z).length();
+                            let angle_bound = max_f32(
+                                ::core::f32::consts::PI * sin_half,
+                                v.ang_vel.length() * dt,
+                            );
+                            if angle_bound >= 0.25 {
+                                continue;
+                            }
+                            angle_bound * extent(sim, d)
+                        } else {
+                            0.0
+                        };
+                        let travel = if tip_travel > 0.0 {
+                            sqrt_f32(dist_sq) + tip_travel
+                        } else {
+                            0.0
+                        };
+                        if dist_sq >= cap * cap || travel >= cap {
                             continue;
                         }
                         // Fast conservative lower bound on world AABB width avoids a
@@ -2077,7 +2107,7 @@ impl<P: WorldPos3> World3dCore<P> {
                             let size = aabb.max - aabb.min;
                             let width = min_f32(size.x, min_f32(size.y, size.z));
                             let thresh = min_f32(width * 0.25, cap);
-                            if dist_sq >= thresh * thresh {
+                            if dist_sq >= thresh * thresh || travel >= thresh {
                                 continue;
                             }
                         }

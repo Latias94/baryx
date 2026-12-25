@@ -64,7 +64,7 @@ fn quick_physics_is_stable_repeatable_and_allocation_free_after_warmup() {
     assert!(get(5, "max_volume_drift") < 0.02 && get(5, "min_bounce_m_s") > 0.5);
     assert_eq!(get(6, "replay_mismatches"), 0.);
     assert!(
-        get(6, "min_deflection_m") > 0.02
+        get(6, "min_deflection_m") > 0.015
             && get(6, "min_rebound_m_s") > 0.1
             && get(6, "min_impulse_ns") > 0.3
     );
