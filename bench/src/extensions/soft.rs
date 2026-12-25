@@ -1,8 +1,8 @@
 use super::*;
-use baryx::foundation::math::{abs_f32, cos, sin};
+use baryx::foundation::math::{abs_f32, atan2, clamp_f32, cos, sin};
 use baryx_softbody::{
-    DihedralBendConstraint3d, DistanceConstraint3d, HairStrandDesc3d, LocalCollider3d,
-    LocalSpaceConfig3d, SoftBodyAsset3d as Asset, SoftBodyConfig3d as Config,
+    AngleLimit3d, DihedralBendConstraint3d, DistanceConstraint3d, HairStrandDesc3d,
+    LocalCollider3d, LocalSpaceConfig3d, SoftBodyAsset3d as Asset, SoftBodyConfig3d as Config,
     SoftBodyController3d as Soft, StrandGradient3d, VertexWeightMap3d,
 };
 use std::f32::consts::PI;
@@ -378,13 +378,90 @@ fn anime_motion_at(tick: usize, total: usize) -> (BodyPose3d, f32, f32) {
     (BodyPose3d::new(char_pos, char_rot), kick_rad, stance_rad)
 }
 
+fn closest_point_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
+    let ab = b - a;
+    let ac = c - a;
+    let ap = p - a;
+    let d1 = ab.dot(ap);
+    let d2 = ac.dot(ap);
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return a;
+    }
+    let bp = p - b;
+    let d3 = ab.dot(bp);
+    let d4 = ac.dot(bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        return b;
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3);
+        return a + ab * v;
+    }
+    let cp = p - c;
+    let d5 = ab.dot(cp);
+    let d6 = ac.dot(cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        return c;
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6);
+        return a + ac * w;
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        return b + (c - b) * w;
+    }
+    let denom = 1.0 / (va + vb + vc);
+    let v = vb * denom;
+    let w = vc * denom;
+    a + ab * v + ac * w
+}
+
+fn measure_angle_limit_theta(lim: &AngleLimit3d, positions: &[Vec3]) -> Option<f32> {
+    let ref_axis = if lim.parent == lim.vertex {
+        lim.rest_axis
+    } else {
+        let cur_parent = (positions[lim.vertex] - positions[lim.parent]).normalize_or_zero();
+        if cur_parent == Vec3::ZERO {
+            lim.rest_axis
+        } else {
+            let cross = lim.rest_parent_axis.cross(cur_parent);
+            let sin_a = cross.length();
+            let cos_a = clamp_f32(lim.rest_parent_axis.dot(cur_parent), -1.0, 1.0);
+            if sin_a > 1e-6 {
+                let q = Quat::from_axis_angle(cross * (1.0 / sin_a), atan2(sin_a, cos_a));
+                q.rotate(lim.rest_axis).normalize_or_zero()
+            } else if cos_a < 0.0 {
+                -lim.rest_axis
+            } else {
+                lim.rest_axis
+            }
+        }
+    };
+    if ref_axis == Vec3::ZERO {
+        return None;
+    }
+    let dir = (positions[lim.child] - positions[lim.vertex]).normalize_or_zero();
+    if dir == Vec3::ZERO {
+        return None;
+    }
+    let sin_t = ref_axis.cross(dir).length();
+    let cos_t = clamp_f32(ref_axis.dot(dir), -1.0, 1.0);
+    Some(atan2(sin_t, cos_t))
+}
+
 pub(super) fn anime_secondary_motion(scale: Scale) -> ExtensionRecord {
     let mut w = scene();
     let cols = scale.size(7, 11);
     let rows = scale.size(5, 7);
     let (skirt_asset, layer_verts) = build_anisotropic_two_layer_skirt(cols, rows);
+    let layer_faces = skirt_asset.faces().len() / 2;
     let segs = scale.size(7, 10);
     let seg_len = 0.075;
+    let angle_limit_rad = 0.20_f32;
     let make_tail = |x_sign: f32| {
         let root = Vec3::new(x_sign * 0.125, 0.55, -0.06);
         let dir = Vec3::new(x_sign * 0.12, -1.0, -0.15).normalize_or_zero();
@@ -393,11 +470,11 @@ pub(super) fn anime_secondary_motion(scale: Scale) -> ExtensionRecord {
             .collect();
         let mut desc = HairStrandDesc3d::new(pts, 0.01);
         desc.material.radius = StrandGradient3d::new(0.01, 0.008, 0.0, 1.0);
-        desc.material.bend_compliance = 4.0e-4;
+        desc.material.bend_compliance = 0.14;
         desc.material.stretch_compliance = 1.0e-8;
         desc.material.gravity_preload_factor = 0.5;
         desc.material.world_transform_influence = StrandGradient3d::new(0.1, 0.6, 0.0, 1.0);
-        desc.material.angle_limit = Some(PI * 0.45);
+        desc.material.angle_limit = Some(angle_limit_rad);
         desc.material.enable_lra = true;
         desc
     };
@@ -438,7 +515,7 @@ pub(super) fn anime_secondary_motion(scale: Scale) -> ExtensionRecord {
         init_pose,
         Config {
             substeps: 6,
-            iterations: 4,
+            iterations: 6,
             damping: 2.0,
             enable_rigid_coupling: false,
             local_space,
@@ -486,9 +563,16 @@ pub(super) fn anime_secondary_motion(scale: Scale) -> ExtensionRecord {
     let mut hair_local = vec![Vec3::ZERO; hair.particle_count()];
     let mut rod_rots = vec![Quat::IDENTITY; hair_asset.rod_stretch_shear_constraints().len()];
     let mut max_pen = 0.0f32;
+    let mut min_layer_sep = f32::INFINITY;
+    let mut layer_penetrations = 0usize;
     let mut max_stretch = 0.0f32;
+    let mut peak_hair_angle = 0.0f32;
+    let mut max_angle_violation = 0.0f32;
+    let mut angle_limit_activations = 0usize;
     let mut sway = 0.0f32;
     let mut mismatches = 0usize;
+
+    let inner_faces = &skirt_asset.faces()[..layer_faces];
 
     for (i, expected) in history.into_iter().enumerate() {
         let tick = WARM + i;
@@ -519,6 +603,40 @@ pub(super) fn anime_secondary_motion(scale: Scale) -> ExtensionRecord {
                 max_pen = max_f32(max_pen, pen);
             }
         }
+
+        // Verify outer pleated layer (layer 1) never penetrates behind inner lining (layer 0).
+        for k in 0..layer_verts {
+            let v_out = layer_verts + k;
+            if skirt_asset.inverse_masses()[v_out] == 0.0 {
+                continue;
+            }
+            let p_out = skirt_local[v_out];
+            let mut best_dist_sq = f32::INFINITY;
+            let mut best_signed_sep = f32::INFINITY;
+            for &[a, b, c] in inner_faces {
+                let pa = skirt_local[a];
+                let pb = skirt_local[b];
+                let pc = skirt_local[c];
+                let n_tri = (pb - pa).cross(pc - pa).normalize_or_zero();
+                if n_tri == Vec3::ZERO {
+                    continue;
+                }
+                let q = closest_point_on_triangle(p_out, pa, pb, pc);
+                let rel = p_out - q;
+                let dist_sq = rel.length_squared();
+                if dist_sq < best_dist_sq {
+                    best_dist_sq = dist_sq;
+                    best_signed_sep = rel.dot(n_tri);
+                }
+            }
+            if best_signed_sep.is_finite() {
+                min_layer_sep = min_f32(min_layer_sep, best_signed_sep);
+                if best_signed_sep < 0.0 {
+                    layer_penetrations += 1;
+                }
+            }
+        }
+
         for (v_idx, &p) in hair_local.iter().enumerate() {
             m.check(p.is_finite());
             sway = max_f32(sway, (p - hair_asset.rest_positions()[v_idx]).length());
@@ -540,12 +658,27 @@ pub(super) fn anime_secondary_motion(scale: Scale) -> ExtensionRecord {
             let stretch = abs_f32(cur_len / strand_rest_len - 1.0);
             max_stretch = max_f32(max_stretch, stretch);
         }
+        for lim in hair_asset.angle_limits() {
+            if let Some(theta) = measure_angle_limit_theta(lim, &hair_local) {
+                m.check(theta.is_finite());
+                peak_hair_angle = max_f32(peak_hair_angle, theta);
+                let violation = max_f32(0.0, theta - lim.max_angle);
+                max_angle_violation = max_f32(max_angle_violation, violation);
+                if theta >= lim.max_angle * 0.90 {
+                    angle_limit_activations += 1;
+                }
+            }
+        }
     }
 
     let ok = max_pen <= 0.002
+        && min_layer_sep > 0.0
+        && layer_penetrations == 0
         && max_stretch < 0.02
         && sway > 0.02
         && angle_limit_count > 0
+        && angle_limit_activations > 0
+        && max_angle_violation <= 0.03
         && mismatches == 0
         && m.peak == 0;
     m.finish(
@@ -553,7 +686,12 @@ pub(super) fn anime_secondary_motion(scale: Scale) -> ExtensionRecord {
         ok,
         vec![
             ("max_penetration_m", max_pen.into()),
+            ("min_layer_sep_m", min_layer_sep.into()),
+            ("layer_penetrations", layer_penetrations as f64),
             ("max_strand_stretch", max_stretch.into()),
+            ("peak_hair_angle_rad", peak_hair_angle.into()),
+            ("max_angle_violation_rad", max_angle_violation.into()),
+            ("angle_limit_activations", angle_limit_activations as f64),
             ("sway_m", sway.into()),
             ("replay_mismatches", mismatches as f64),
             ("skirt_particles", (layer_verts * 2) as f64),

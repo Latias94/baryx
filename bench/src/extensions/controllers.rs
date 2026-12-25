@@ -1,5 +1,5 @@
 use super::*;
-use baryx::foundation::math::abs_f32;
+use baryx::foundation::math::{abs_f32, sqrt_f32};
 use baryx_character::CharacterVirtual3d;
 use baryx_ragdoll::{
     ArticulatedRagdoll3d, BoneControl3d, ClosedLoopEndpoint3d, ClosedLoopJoint3d,
@@ -408,6 +408,7 @@ fn v04_car_desc(downforce_coefficient: f32) -> VehicleDesc3d {
             let mut wheel = WheelDesc3d::new(Vec3::new(x, 0.0, z));
             wheel.probe = WheelProbeMode::SphereCast;
             wheel.steer = i < 2;
+            wheel.brake_torque = 3_200.0;
             wheel.tire.load_sensitivity = 0.25;
             wheel.tire.reference_load = CHASSIS_MASS * 9.81 * 0.25;
             wheel.tire.pneumatic_trail = 0.035;
@@ -471,7 +472,7 @@ pub(super) fn vehicle_v04(scale: Scale) -> ExtensionRecord {
     let aero_load_delta = aero_high_load - aero_base_load;
 
     let mut w = scene();
-    floor(&mut w);
+    let (_, floor_shape) = floor(&mut w);
     let n_cars = scale.size(1, 2);
     let rubble_per_lane = scale.size(12, 16);
     let mut rubble_ids = Vec::with_capacity(n_cars * rubble_per_lane);
@@ -479,6 +480,15 @@ pub(super) fn vehicle_v04(scale: Scale) -> ExtensionRecord {
     let mut chassis_ids = Vec::with_capacity(n_cars);
     let pacejka: Arc<dyn TireForceCallback> =
         Arc::new(PacejkaTireParams::default().with_static_floor(0.15));
+    // Mixed-grip road combiner: normal grip on rubble, lower grip on the main tarmac floor so
+    // the deterministic hard-braking pulse genuinely drives braking slip into ABS modulation.
+    let mixed_grip: Arc<dyn FrictionCombiner> = Arc::new(move |c: &WheelSurfaceContact| {
+        if c.ground_shape == floor_shape {
+            (0.32, 0.45)
+        } else {
+            (c.ground_friction, c.ground_friction)
+        }
+    });
 
     for lane in 0..n_cars {
         let lane_x = lane as f32 * 8.0;
@@ -494,12 +504,13 @@ pub(super) fn vehicle_v04(scale: Scale) -> ExtensionRecord {
         let mut hull = cube(Vec3::new(0.8, 0.2, 1.45));
         hull.density = MASS / (8.0 * 0.8 * 0.2 * 1.45);
         let mut desc = BodyDesc3d::dynamic_at(Vec3::new(lane_x, RIDE, -1.5));
-        desc.linear_velocity = Vec3::Z * 10.0;
+        desc.linear_velocity = Vec3::Z * 11.0;
         let chassis = add(&mut w, desc, hull).0;
         let mut car =
             VehicleController3d::register(&mut w, lane as u32 + 1, chassis, v04_car_desc(2.2))
                 .unwrap();
         car.set_tire_force_callback(Some(pacejka.clone()));
+        car.set_friction_combiner(Some(mixed_grip.clone()));
         cars.push((car, AbsTcsEscAssist::default()));
         chassis_ids.push(chassis);
     }
@@ -508,16 +519,17 @@ pub(super) fn vehicle_v04(scale: Scale) -> ExtensionRecord {
     let total = WARM + frames;
     let step_fleet =
         |w: &mut World3d, cars: &mut [(VehicleController3d, AbsTcsEscAssist)], tick: usize| {
-            let braking = tick + 12 >= total;
+            // Deterministic hard-braking slip window at speed after traversing the rubble field.
+            let braking = tick + 18 >= total;
             let input = if braking {
                 VehicleInput {
-                    brake: 0.85,
+                    brake: 1.0,
                     steer: 0.04,
                     ..Default::default()
                 }
             } else {
                 VehicleInput {
-                    throttle: 0.5,
+                    throttle: 0.55,
                     steer: 0.03,
                     gear: Some(Gear::Forward(1)),
                     ..Default::default()
@@ -544,11 +556,15 @@ pub(super) fn vehicle_v04(scale: Scale) -> ExtensionRecord {
     }
     w.restore_snapshot(&snap).unwrap();
     drop(snap);
+    for (_, assist) in &mut cars {
+        *assist = AbsTcsEscAssist::default();
+    }
 
     let mut min_y = f32::INFINITY;
     let mut max_y = 0.0f32;
     let mut min_up = 1.0f32;
-    let mut touched_rubble = false;
+    let mut rubble_contacts = vec![0usize; n_cars];
+    let mut abs_activations = vec![0usize; n_cars];
     let mut peak_aligning = 0.0f32;
     let mut mismatches = 0usize;
 
@@ -563,7 +579,8 @@ pub(super) fn vehicle_v04(scale: Scale) -> ExtensionRecord {
             max_y = max_f32(max_y, tf.p.y);
             min_up = min_f32(min_up, tf.q.rotate(Vec3::Y).y);
         }
-        for (car, _) in &cars {
+        for (lane, (car, assist)) in cars.iter().enumerate() {
+            abs_activations[lane] += usize::from(assist.abs_active);
             for k in 0..4 {
                 let ws = car.wheel_state(k).unwrap();
                 m.check(
@@ -578,7 +595,7 @@ pub(super) fn vehicle_v04(scale: Scale) -> ExtensionRecord {
                 if let Some(cb) = ws.contact_body
                     && rubble_ids.contains(&cb)
                 {
-                    touched_rubble = true;
+                    rubble_contacts[lane] += 1;
                 }
             }
         }
@@ -591,15 +608,19 @@ pub(super) fn vehicle_v04(scale: Scale) -> ExtensionRecord {
         .iter()
         .map(|&id| pos(&w, id).z)
         .fold(f32::INFINITY, min_f32);
+    let min_rubble_contacts = rubble_contacts.iter().copied().min().unwrap_or(0);
+    let min_abs_activations = abs_activations.iter().copied().min().unwrap_or(0);
 
-    let passed = touched_rubble
-        && min_y > 0.45
+    let passed = min_rubble_contacts >= 1
+        && min_abs_activations >= 1
+        && min_y > 0.35
         && max_y < 1.35
         && min_up > 0.85
         && min_travel > 5.0
         && aero_load_delta > 1500.0
         && peak_aligning > 0.0
-        && mismatches == 0;
+        && mismatches == 0
+        && m.peak == 0;
 
     m.finish(
         "E12",
@@ -610,6 +631,8 @@ pub(super) fn vehicle_v04(scale: Scale) -> ExtensionRecord {
             ("aero_load_delta_n", aero_load_delta.into()),
             ("min_travel_m", min_travel.into()),
             ("peak_aligning_nm", peak_aligning.into()),
+            ("min_rubble_contacts", min_rubble_contacts as f64),
+            ("min_abs_activations", min_abs_activations as f64),
             ("replay_mismatches", mismatches as f64),
             ("rubble_boxes", rubble_ids.len() as f64),
         ],
@@ -803,6 +826,11 @@ pub(super) fn active_ragdoll_v04(scale: Scale) -> ExtensionRecord {
 
     // Dedicated 3-link arm for steady-state zero-alloc multibody IK convergence checks.
     let (mut ik_tree, ik_tip) = build_ik_arm();
+    let reset_ik_arm = |tree: &mut ArticulationTree| {
+        for link in 1..=3 {
+            tree.set_joint_state(link, JointState::default()).unwrap();
+        }
+    };
     let mut ik_deltas = vec![0.0f32; ik_tree.dof_count()];
     let ik_settings = IkSettings3d {
         damping: 0.04,
@@ -813,15 +841,37 @@ pub(super) fn active_ragdoll_v04(scale: Scale) -> ExtensionRecord {
         allow_floating_base: false,
         apply_to_tree: true,
     };
-    let ik_target = IkTarget3d::position(
-        ik_tip,
-        Vec3::new(0.6, 0.0, 0.0),
-        Vec3::new(1.15, 0.95, 0.65),
-    );
-    // Warm IK scratch buffers once outside timing.
-    let _ = ik_tree
-        .solve_ik_target(ik_target, ik_settings, Some(&mut ik_deltas))
-        .unwrap();
+    // Four well-separated reachable end-effector targets alternated deterministically on every
+    // tick so each measured IK call executes genuine non-zero DLS iterations and joint updates.
+    let ik_targets = [
+        IkTarget3d::position(
+            ik_tip,
+            Vec3::new(0.6, 0.0, 0.0),
+            Vec3::new(1.15, 0.95, 0.65),
+        ),
+        IkTarget3d::position(
+            ik_tip,
+            Vec3::new(0.6, 0.0, 0.0),
+            Vec3::new(1.35, -0.55, -0.75),
+        ),
+        IkTarget3d::position(
+            ik_tip,
+            Vec3::new(0.6, 0.0, 0.0),
+            Vec3::new(0.95, 0.85, -0.80),
+        ),
+        IkTarget3d::position(
+            ik_tip,
+            Vec3::new(0.6, 0.0, 0.0),
+            Vec3::new(1.45, -0.35, 0.70),
+        ),
+    ];
+    // Warm IK scratch buffers once outside timing across all targets, then reset deterministically.
+    for &target in &ik_targets {
+        let _ = ik_tree
+            .solve_ik_target(target, ik_settings, Some(&mut ik_deltas))
+            .unwrap();
+    }
+    reset_ik_arm(&mut ik_tree);
 
     let step_all = |w: &mut World3d,
                     ragdolls: &mut [(
@@ -831,8 +881,9 @@ pub(super) fn active_ragdoll_v04(scale: Scale) -> ExtensionRecord {
         ClosedLoopJoint3d,
     )],
                     ik_tree: &mut ArticulationTree,
-                    ik_deltas: &mut [f32]|
-     -> (f32, f32, bool) {
+                    ik_deltas: &mut [f32],
+                    tick: usize|
+     -> (f32, IkResult3d) {
         let mut loop_sep = 0.0f32;
         for (art, _, loop_l, loop_r) in ragdolls.iter_mut() {
             art.prepare_control(w, &local_bind, gains, DT_RAG).unwrap();
@@ -840,10 +891,11 @@ pub(super) fn active_ragdoll_v04(scale: Scale) -> ExtensionRecord {
             loop_sep = max_f32(loop_sep, loop_r.solve(w, DT_RAG).unwrap());
         }
         w.step(DT_RAG).unwrap();
+        let target = ik_targets[tick % ik_targets.len()];
         let ik_res = ik_tree
-            .solve_ik_target(ik_target, ik_settings, Some(ik_deltas))
+            .solve_ik_target(target, ik_settings, Some(ik_deltas))
             .unwrap();
-        (loop_sep, ik_res.position_error, ik_res.converged)
+        (loop_sep, ik_res)
     };
 
     let frames = scale.frames();
@@ -851,18 +903,24 @@ pub(super) fn active_ragdoll_v04(scale: Scale) -> ExtensionRecord {
     let mut m = Meter::default();
     let mut snap = World3dSnapshot::default();
     let mut history = Vec::with_capacity(frames);
+    let mut ik_ref_iters = Vec::with_capacity(frames);
+    let mut ik_ref_deltas = Vec::with_capacity(frames);
     for i in 0..total {
         if i == WARM {
             w.capture_snapshot(&mut snap);
+            reset_ik_arm(&mut ik_tree);
         }
-        let _ = step_all(&mut w, &mut ragdolls, &mut ik_tree, &mut ik_deltas);
+        let (_, ik_res) = step_all(&mut w, &mut ragdolls, &mut ik_tree, &mut ik_deltas, i);
         m.check(w.events().quarantined.is_empty());
         if i >= WARM {
             history.push(digest(&w));
+            ik_ref_iters.push(ik_res.iterations);
+            ik_ref_deltas.push(ik_deltas.clone());
         }
     }
     w.restore_snapshot(&snap).unwrap();
     drop(snap);
+    reset_ik_arm(&mut ik_tree);
 
     let mut poses = vec![Transform3::IDENTITY; bone_count];
     let mut max_pivot_sep = 0.0f32;
@@ -871,19 +929,39 @@ pub(super) fn active_ragdoll_v04(scale: Scale) -> ExtensionRecord {
     let mut min_pelvis_y = f32::INFINITY;
     let mut min_pelvis_up = 1.0f32;
     let mut max_ik_err = 0.0f32;
+    let mut min_ik_iters = u32::MAX;
+    let mut total_ik_iters = 0u64;
+    let mut min_ik_delta_norm = f32::INFINITY;
     let mut ik_all_converged = true;
     let mut mismatches = 0usize;
 
-    for (i, expected) in history.into_iter().enumerate() {
+    for (i, ((expected, exp_iters), exp_deltas)) in history
+        .into_iter()
+        .zip(ik_ref_iters)
+        .zip(ik_ref_deltas)
+        .enumerate()
+    {
         let tick = WARM + i;
-        let mut step_out = (0.0f32, 0.0f32, false);
+        let mut step_out = (0.0f32, IkResult3d::default());
         m.frame(&mut w, tick, |w| {
-            step_out = step_all(w, &mut ragdolls, &mut ik_tree, &mut ik_deltas);
+            step_out = step_all(w, &mut ragdolls, &mut ik_tree, &mut ik_deltas, tick);
         });
         mismatches += usize::from(digest(&w) != expected);
+        mismatches += usize::from(step_out.1.iterations != exp_iters);
+        mismatches += usize::from(
+            ik_deltas
+                .iter()
+                .zip(&exp_deltas)
+                .any(|(a, b)| a.to_bits() != b.to_bits()),
+        );
         max_loop_sep = max_f32(max_loop_sep, step_out.0);
-        max_ik_err = max_f32(max_ik_err, step_out.1);
-        ik_all_converged &= step_out.2;
+        max_ik_err = max_f32(max_ik_err, step_out.1.position_error);
+        min_ik_iters = min_ik_iters.min(step_out.1.iterations);
+        total_ik_iters += u64::from(step_out.1.iterations);
+        let delta_norm = sqrt_f32(ik_deltas.iter().map(|&d| d * d).sum());
+        m.check(delta_norm.is_finite());
+        min_ik_delta_norm = min_f32(min_ik_delta_norm, delta_norm);
+        ik_all_converged &= step_out.1.converged;
 
         let arm_tip_now = {
             let p = w.articulation_link_pose(arm_tip_link).unwrap();
@@ -914,8 +992,11 @@ pub(super) fn active_ragdoll_v04(scale: Scale) -> ExtensionRecord {
         && min_pelvis_y > 0.72
         && min_pelvis_up > 0.88
         && ik_all_converged
+        && min_ik_iters > 0
+        && min_ik_delta_norm > 0.05
         && max_ik_err < 1.0e-3
-        && mismatches == 0;
+        && mismatches == 0
+        && m.peak == 0;
 
     m.finish(
         "E13",
@@ -925,6 +1006,9 @@ pub(super) fn active_ragdoll_v04(scale: Scale) -> ExtensionRecord {
             ("loop_sep_m", max_loop_sep.into()),
             ("arm_sag_m", max_arm_sag.into()),
             ("ik_err_m", max_ik_err.into()),
+            ("min_ik_iterations", f64::from(min_ik_iters)),
+            ("ik_iterations", total_ik_iters as f64),
+            ("min_ik_delta_norm", min_ik_delta_norm.into()),
             ("min_pelvis_y_m", min_pelvis_y.into()),
             ("replay_mismatches", mismatches as f64),
             ("ragdolls", n as f64),

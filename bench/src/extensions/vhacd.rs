@@ -88,10 +88,11 @@ fn identical(a: &VhacdOutput, b: &VhacdOutput) -> bool {
         && a.total_concavity.to_bits() == b.total_concavity.to_bits()
         && a.hulls.len() == b.hulls.len()
         && a.hulls.iter().zip(&b.hulls).all(|(x, y)| {
-            x.vertices()
-                .iter()
-                .map(bits)
-                .eq(y.vertices().iter().map(bits))
+            x.radius().to_bits() == y.radius().to_bits()
+                && x.vertices()
+                    .iter()
+                    .map(bits)
+                    .eq(y.vertices().iter().map(bits))
                 && x.faces() == y.faces()
                 && x.half_edges() == y.half_edges()
                 && x.unit_mass() == y.unit_mass()
@@ -209,20 +210,6 @@ impl Mesh {
     }
 }
 
-fn hulls_identical(a: &[ConvexHull3d], b: &[ConvexHull3d]) -> bool {
-    let bits = |v: &Vec3| [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()];
-    a.len() == b.len()
-        && a.iter().zip(b).all(|(x, y)| {
-            x.vertices()
-                .iter()
-                .map(bits)
-                .eq(y.vertices().iter().map(bits))
-                && x.faces() == y.faces()
-                && x.half_edges() == y.half_edges()
-                && x.unit_mass() == y.unit_mass()
-        })
-}
-
 fn all_fast_simd_sat(hulls: &[ConvexHull3d]) -> bool {
     !hulls.is_empty()
         && hulls.iter().all(|h| {
@@ -317,22 +304,22 @@ pub(super) fn meshcut_quality_gate(scale: Scale) -> ExtensionRecord {
             false_hits += usize::from(ray_hits_any(&arch_cut_ref.hulls, origin, Vec3::Z, 4.0));
         }
     }
-    let solid_hits_ok = ray_hits_any(
-        &torus_cut_ref.hulls,
-        Vec3::new(2.0, 0.0, -3.0),
-        Vec3::Z,
-        6.0,
-    ) && ray_hits_any(
-        &arch_cut_ref.hulls,
-        Vec3::new(0.25, 2.0, -2.0),
-        Vec3::Z,
-        4.0,
-    ) && ray_hits_any(
-        &arch_cut_ref.hulls,
-        Vec3::new(2.5, 4.45, -2.0),
-        Vec3::Z,
-        4.0,
-    );
+    // Solid positive-hit probe rays: 4 azimuths around the torus ring + left pillar, right pillar,
+    // and lintel of the doorway arch.
+    let solid_probes = [
+        (&torus_cut_ref.hulls, Vec3::new(2.0, 0.0, -3.0), 6.0_f32),
+        (&torus_cut_ref.hulls, Vec3::new(0.0, 2.0, -3.0), 6.0_f32),
+        (&torus_cut_ref.hulls, Vec3::new(-2.0, 0.0, -3.0), 6.0_f32),
+        (&torus_cut_ref.hulls, Vec3::new(0.0, -2.0, -3.0), 6.0_f32),
+        (&arch_cut_ref.hulls, Vec3::new(0.225, 2.0, -2.0), 4.0_f32),
+        (&arch_cut_ref.hulls, Vec3::new(4.775, 2.0, -2.0), 4.0_f32),
+        (&arch_cut_ref.hulls, Vec3::new(2.5, 4.475, -2.0), 4.0_f32),
+    ];
+    let solid_hits = solid_probes
+        .iter()
+        .filter(|&&(hulls, origin, max_t)| ray_hits_any(hulls, origin, Vec3::Z, max_t))
+        .count();
+    let solid_hits_ok = solid_hits == solid_probes.len();
 
     let fast_sat_ok = all_fast_simd_sat(&torus_voxel.hulls)
         && all_fast_simd_sat(&torus_cut_ref.hulls)
@@ -346,15 +333,23 @@ pub(super) fn meshcut_quality_gate(scale: Scale) -> ExtensionRecord {
 
     let torus_blob = CookedCompoundBlob::encode(&torus_cut_ref).unwrap();
     let torus_rt = torus_blob.decode().unwrap();
+    let torus_reencoded = CookedCompoundBlob::encode(&torus_rt).unwrap();
     let arch_blob = CookedCompoundBlob::encode(&arch_cut_ref).unwrap();
     let arch_rt = arch_blob.decode().unwrap();
-    let blob_roundtrip_ok = hulls_identical(&torus_cut_ref.hulls, &torus_rt.hulls)
-        && hulls_identical(&arch_cut_ref.hulls, &arch_rt.hulls);
+    let arch_reencoded = CookedCompoundBlob::encode(&arch_rt).unwrap();
+    let blob_roundtrip_ok = identical(&torus_cut_ref, &torus_rt)
+        && identical(&arch_cut_ref, &arch_rt)
+        && torus_blob.as_bytes() == torus_reencoded.as_bytes()
+        && arch_blob.as_bytes() == arch_reencoded.as_bytes()
+        && torus_blob.checksum() == torus_reencoded.checksum()
+        && arch_blob.checksum() == arch_reencoded.checksum();
 
+    let volume_retention_ok = torus_cut_bloat >= 0.85 && arch_cut_bloat >= 0.85;
     let passed = false_hits == 0
         && solid_hits_ok
         && fast_sat_ok
         && blob_roundtrip_ok
+        && volume_retention_ok
         && torus_cut_bloat < torus_voxel_bloat
         && arch_cut_bloat < arch_voxel_bloat;
 
@@ -367,6 +362,7 @@ pub(super) fn meshcut_quality_gate(scale: Scale) -> ExtensionRecord {
             ("arch_meshcut_bloat", arch_cut_bloat),
             ("arch_voxel_bloat", arch_voxel_bloat),
             ("false_hole_hits", false_hits as f64),
+            ("solid_probe_hits", solid_hits as f64),
             ("fast_sat_ok", f64::from(u8::from(fast_sat_ok))),
             ("blob_roundtrip_ok", f64::from(u8::from(blob_roundtrip_ok))),
             ("torus_hulls", torus_cut_ref.hulls.len() as f64),
