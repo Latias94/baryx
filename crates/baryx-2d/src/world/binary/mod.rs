@@ -18,7 +18,6 @@ mod constraints;
 mod islands;
 mod outputs;
 mod shapes;
-mod v04;
 mod validate;
 
 pub(super) fn finish(r: &BinaryReader<'_>) -> Result<(), PhysicsError> {
@@ -47,6 +46,7 @@ const CONSTRAINTS: u32 = u32::from_le_bytes(*b"CNST");
 const ISLANDS: u32 = u32::from_le_bytes(*b"ISLS");
 const OUTPUTS: u32 = u32::from_le_bytes(*b"OUTP");
 const EXTENSIONS: u32 = u32::from_le_bytes(*b"EEXT");
+const CUSTOM: u32 = u32::from_le_bytes(*b"CUST");
 
 fn write_len(w: &mut BinaryWriter<'_>, len: usize) -> Result<(), PhysicsError> {
     w.u64(u64::try_from(len).map_err(|_| PhysicsError::CapacityExceeded)?)
@@ -321,15 +321,15 @@ fn decode_into(
         if tag == additions::TAG {
             additions::decode(body, &mut world, limits)?;
             if sections.remaining() != 0 {
-                v04::decode(
-                    section(&mut sections, v04::TAG, limits)?,
+                decode_custom(
+                    section(&mut sections, CUSTOM, limits)?,
                     &mut world,
                     limits,
                     registry,
                 )?;
             }
-        } else if tag == v04::TAG {
-            v04::decode(body, &mut world, limits, registry)?;
+        } else if tag == CUSTOM {
+            decode_custom(body, &mut world, limits, registry)?;
         } else {
             return Err(PhysicsError::BinaryMalformed);
         }
@@ -407,6 +407,19 @@ fn restore_topology(
     )?;
     Ok((positions, hybrid))
 }
+fn decode_custom(
+    bytes: &[u8],
+    world: &mut World2d,
+    limits: BinaryLimits,
+    registry: &CustomConstraintRegistry2d,
+) -> Result<(), PhysicsError> {
+    let mut r = BinaryReader::new(bytes);
+    world.custom = custom::Custom2d::decode_binary(&mut r, limits, registry, world)?;
+    if !world.custom.has_state() {
+        return Err(PhysicsError::BinaryMalformed);
+    }
+    finish(&r)
+}
 fn capabilities(ext: &Extensions, custom: &custom::Custom2d) -> u32 {
     let mut caps = 0u32;
     if !ext.is_empty() {
@@ -455,7 +468,12 @@ fn encode_all(
     w.extensions.capture_binary(&mut section)?;
     append_section(&mut payload, EXTENSIONS, 1, &section)?;
     additions::encode(w, &mut payload)?;
-    v04::encode(w, &mut payload, registry)?;
+    if w.custom.has_state() {
+        section.clear();
+        w.custom
+            .encode_binary(&mut BinaryWriter::new(&mut section), registry)?;
+        append_section(&mut payload, CUSTOM, 1, &section)?;
+    }
     encode_frame(
         out,
         if origin.is_some() {
@@ -613,5 +631,232 @@ impl World2dF64 {
         }
         *self = staged;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod flat_v1_tests {
+    use super::*;
+    use crate::joint::JointSpring2d;
+    use baryx_core::CoefficientCombineRule;
+
+    fn extract_section(frame_bytes: &[u8], target_tag: u32) -> Option<&[u8]> {
+        let frame = decode_frame(frame_bytes, WorldKind::World2d, BinaryLimits::default()).ok()?;
+        let mut r = BinaryReader::new(frame.payload);
+        while r.remaining() > 0 {
+            let (tag, body) = any_section(&mut r, BinaryLimits::default()).ok()?;
+            if tag == target_tag {
+                return Some(body);
+            }
+        }
+        None
+    }
+
+    fn circle_shape(radius: f32) -> ShapeDesc2d {
+        ShapeDesc2d::new(Shape2d::Circle(
+            baryx_geom2d::Circle2d::try_new(radius).unwrap(),
+        ))
+    }
+
+    #[test]
+    fn shape_combine_rules_and_joint_springs_live_flat_in_v1_sections() {
+        let mut w_default = World2d::new();
+        let a0 = w_default
+            .create_body(BodyDesc2d::dynamic_at(Vec2::ZERO))
+            .unwrap();
+        let b0 = w_default
+            .create_body(BodyDesc2d::dynamic_at(Vec2::X))
+            .unwrap();
+        w_default.attach_shape(a0, circle_shape(0.5)).unwrap();
+        w_default
+            .create_joint(JointDesc2d::revolute(a0, b0, Vec2::ZERO, Vec2::ZERO))
+            .unwrap();
+        let mut bytes_default = Vec::new();
+        w_default.encode_binary_state(&mut bytes_default).unwrap();
+
+        let mut w_custom = World2d::new();
+        let a1 = w_custom
+            .create_body(BodyDesc2d::dynamic_at(Vec2::ZERO))
+            .unwrap();
+        let b1 = w_custom
+            .create_body(BodyDesc2d::dynamic_at(Vec2::X))
+            .unwrap();
+        let s1 = w_custom.attach_shape(a1, circle_shape(0.5)).unwrap();
+        w_custom
+            .set_shape_combine_rules(s1, CoefficientCombineRule::Max, CoefficientCombineRule::Min)
+            .unwrap();
+        let j1 = w_custom
+            .create_joint(JointDesc2d::revolute(a1, b1, Vec2::ZERO, Vec2::ZERO))
+            .unwrap();
+        let mut bytes_rules = Vec::new();
+        w_custom.encode_binary_state(&mut bytes_rules).unwrap();
+
+        // Non-default combine rules take identical flat v1 wire length with no trailing section.
+        assert_eq!(bytes_default.len(), bytes_rules.len());
+        assert!(extract_section(&bytes_rules, CUSTOM).is_none());
+        assert!(extract_section(&bytes_rules, u32::from_le_bytes(*b"V04A")).is_none());
+
+        w_custom
+            .set_joint_spring(
+                j1,
+                Some(JointSpring2d::new(5.0, 0.7, 0.25).with_max_effort(12.0)),
+            )
+            .unwrap();
+        w_custom.step_default(1.0 / 60.0).unwrap();
+        let mut bytes_spring = Vec::new();
+        w_custom.encode_binary_state(&mut bytes_spring).unwrap();
+        assert!(extract_section(&bytes_spring, CUSTOM).is_none());
+        assert!(extract_section(&bytes_spring, u32::from_le_bytes(*b"V04A")).is_none());
+
+        let mut restored = World2d::new();
+        restored.decode_binary_state(&bytes_spring).unwrap();
+        assert_eq!(
+            w_custom
+                .canonical_digest(DigestMode::ExactInternal)
+                .unwrap(),
+            restored
+                .canonical_digest(DigestMode::ExactInternal)
+                .unwrap()
+        );
+        assert_eq!(
+            restored.shape_combine_rules(s1),
+            Some((CoefficientCombineRule::Max, CoefficientCombineRule::Min))
+        );
+        assert_eq!(
+            restored.joint_spring(j1),
+            Some(JointSpring2d::new(5.0, 0.7, 0.25).with_max_effort(12.0))
+        );
+    }
+
+    #[test]
+    fn shape_decode_rejects_invalid_combine_rule_tags() {
+        let mut w = World2d::new();
+        let b = w.create_body(BodyDesc2d::dynamic_at(Vec2::ZERO)).unwrap();
+        w.attach_shape(b, circle_shape(0.5)).unwrap();
+        let mut encoded = Vec::new();
+        shapes::encode(&w, &mut encoded).unwrap();
+
+        // Overwrite `friction_combine_rule` (located 18 bytes before end of a single shape record:
+        // fric_rule(1) + rest_rule(1) + filter(8) + is_sensor(1) + hit(1) + user_data(8) = 20).
+        let fric_offset = encoded.len() - 20;
+        assert_eq!(
+            encoded[fric_offset],
+            CoefficientCombineRule::DEFAULT_FRICTION as u8
+        );
+        let mut bad_fric = encoded.clone();
+        bad_fric[fric_offset] = 99;
+        let mut dst = World2d::new();
+        dst.shape_ids = w.shape_ids.clone();
+        assert_eq!(
+            shapes::decode(&bad_fric, &mut dst, BinaryLimits::default()),
+            Err(PhysicsError::BinaryMalformed)
+        );
+
+        let mut bad_rest = encoded;
+        bad_rest[fric_offset + 1] = 255;
+        let mut dst2 = World2d::new();
+        dst2.shape_ids = w.shape_ids.clone();
+        assert_eq!(
+            shapes::decode(&bad_rest, &mut dst2, BinaryLimits::default()),
+            Err(PhysicsError::BinaryMalformed)
+        );
+    }
+
+    #[test]
+    fn joint_decode_validates_spring_bounds_kind_and_zero_impulse_when_none() {
+        let mut w = World2d::new();
+        let a = w.create_body(BodyDesc2d::dynamic_at(Vec2::ZERO)).unwrap();
+        let b = w.create_body(BodyDesc2d::dynamic_at(Vec2::X)).unwrap();
+        w.create_joint(JointDesc2d::revolute(a, b, Vec2::ZERO, Vec2::ZERO))
+            .unwrap();
+        let mut encoded = Vec::new();
+        constraints::encode(&w, &mut encoded).unwrap();
+
+        // Layout after the single joint record: 6 trailing length words (6 * 8 = 48 bytes).
+        // Right before those 48 bytes is `spring_impulse` (4 bytes) preceded by `has_spring` (1 byte).
+        let impulse_offset = encoded.len() - 48 - 4;
+        assert_eq!(encoded[impulse_offset - 1], 0);
+        let mut bad_impulse = encoded.clone();
+        bad_impulse[impulse_offset..impulse_offset + 4].copy_from_slice(&1.5f32.to_le_bytes());
+        let mut dst = World2d::new();
+        dst.joint_ids = w.joint_ids.clone();
+        assert_eq!(
+            constraints::decode(&bad_impulse, &mut dst, BinaryLimits::default()),
+            Err(PhysicsError::BinaryMalformed)
+        );
+
+        // Spring on unsupported joint kind (Weld) must be rejected.
+        let mut w_weld = World2d::new();
+        let wa = w_weld
+            .create_body(BodyDesc2d::dynamic_at(Vec2::ZERO))
+            .unwrap();
+        let wb = w_weld.create_body(BodyDesc2d::dynamic_at(Vec2::X)).unwrap();
+        w_weld
+            .create_joint(JointDesc2d::weld(wa, wb, Vec2::ZERO, Vec2::ZERO))
+            .unwrap();
+        w_weld.joints[0].spring = Some(JointSpring2d::new(4.0, 0.5, 0.0));
+        let mut weld_encoded = Vec::new();
+        constraints::encode(&w_weld, &mut weld_encoded).unwrap();
+        let mut dst_weld = World2d::new();
+        dst_weld.joint_ids = w_weld.joint_ids.clone();
+        assert_eq!(
+            constraints::decode(&weld_encoded, &mut dst_weld, BinaryLimits::default()),
+            Err(PhysicsError::InvalidParameter)
+        );
+
+        // Negative distance spring target must be rejected.
+        let mut w_dist = World2d::new();
+        let da = w_dist
+            .create_body(BodyDesc2d::dynamic_at(Vec2::ZERO))
+            .unwrap();
+        let db = w_dist.create_body(BodyDesc2d::dynamic_at(Vec2::X)).unwrap();
+        w_dist
+            .create_joint(JointDesc2d::distance(da, db, Vec2::ZERO, Vec2::ZERO, 1.0))
+            .unwrap();
+        w_dist.joints[0].spring = Some(JointSpring2d::new(4.0, 0.5, -1.0));
+        let mut dist_encoded = Vec::new();
+        constraints::encode(&w_dist, &mut dist_encoded).unwrap();
+        let mut dst_dist = World2d::new();
+        dst_dist.joint_ids = w_dist.joint_ids.clone();
+        assert_eq!(
+            constraints::decode(&dist_encoded, &mut dst_dist, BinaryLimits::default()),
+            Err(PhysicsError::InvalidParameter)
+        );
+    }
+
+    #[test]
+    fn decode_rejects_redundant_empty_cust_and_legacy_v04a_sections() {
+        let w = World2d::new();
+        let mut frame_bytes = Vec::new();
+        w.encode_binary_state(&mut frame_bytes).unwrap();
+        let frame =
+            decode_frame(&frame_bytes, WorldKind::World2d, BinaryLimits::default()).unwrap();
+
+        // Empty CUST section (`next = 0, blocks = 0`) is non-canonical and must be rejected.
+        let mut empty_cust_body = Vec::new();
+        {
+            let mut bw = BinaryWriter::new(&mut empty_cust_body);
+            bw.u64(0).unwrap();
+            bw.u64(0).unwrap();
+        }
+        let mut payload_cust = frame.payload.to_vec();
+        append_section(&mut payload_cust, CUSTOM, 1, &empty_cust_body).unwrap();
+        let mut bad_cust_frame = Vec::new();
+        encode_frame(&mut bad_cust_frame, WorldKind::World2d, 0, &payload_cust).unwrap();
+        let mut dst = World2d::new();
+        assert_eq!(
+            dst.decode_binary_state(&bad_cust_frame),
+            Err(PhysicsError::BinaryMalformed)
+        );
+
+        // Legacy V04A section tag must be rejected outright.
+        let mut payload_v04a = frame.payload.to_vec();
+        append_section(&mut payload_v04a, u32::from_le_bytes(*b"V04A"), 1, &[0]).unwrap();
+        let mut bad_v04a_frame = Vec::new();
+        encode_frame(&mut bad_v04a_frame, WorldKind::World2d, 0, &payload_v04a).unwrap();
+        assert_eq!(
+            dst.decode_binary_state(&bad_v04a_frame),
+            Err(PhysicsError::BinaryMalformed)
+        );
     }
 }

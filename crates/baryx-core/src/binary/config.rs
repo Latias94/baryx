@@ -6,12 +6,8 @@ use baryx_foundation::{
     binary::{BinaryReader, BinaryWriter},
     error::PhysicsError,
 };
-const CONFIG_V04_TAG: u32 = u32::from_le_bytes(*b"CV04");
 
-/// Encodes every simulation-affecting SolverConfig field in a fixed order.
-///
-/// When all v0.4 additive fields remain at their v0.3 defaults, only the canonical 60-byte
-/// v0.3 core payload is emitted so frozen `BARYXWLD` v1 golden frames remain byte-identical.
+/// Encodes every simulation-affecting [`SolverConfig`] field in the canonical flat 70-byte v1 order.
 pub fn encode_solver_config(out: &mut Vec<u8>, c: SolverConfig) -> Result<(), PhysicsError> {
     let mut w = BinaryWriter::new(out);
     // World encoders persist the upper 32 bits of this usize in META.
@@ -52,16 +48,13 @@ pub fn encode_solver_config(out: &mut Vec<u8>, c: SolverConfig) -> Result<(), Ph
         #[cfg(target_arch = "x86_64")]
         SimdMode::Avx2 => 3,
     })?;
-    if !c.has_default_v04_extensions() {
-        w.u32(CONFIG_V04_TAG)?;
-        w.finite_f32(c.hit_event_speed_threshold)?;
-        w.u8(c.enable_restitution_propagation as u8)?;
-        w.u32(c.restitution_iterations)?;
-        w.u8(c.enable_dynamic_ccd as u8)?;
-    }
+    w.finite_f32(c.hit_event_speed_threshold)?;
+    w.u8(c.enable_restitution_propagation as u8)?;
+    w.u32(c.restitution_iterations)?;
+    w.u8(c.enable_dynamic_ccd as u8)?;
     Ok(())
 }
-/// Decodes and validates a SolverConfig without mutating a world.
+/// Decodes and validates a [`SolverConfig`] without mutating a world.
 pub fn decode_solver_config(bytes: &[u8]) -> Result<SolverConfig, PhysicsError> {
     let mut r = BinaryReader::new(bytes);
     let substeps = r.u32()?;
@@ -96,40 +89,13 @@ pub fn decode_solver_config(bytes: &[u8]) -> Result<SolverConfig, PhysicsError> 
         3 => SimdMode::Auto,
         _ => return Err(PhysicsError::BinaryMalformed),
     };
-    let defaults = SolverConfig::default();
-    let (
-        hit_event_speed_threshold,
-        enable_restitution_propagation,
-        restitution_iterations,
-        enable_dynamic_ccd,
-        had_v04_trailer,
-    ) = if r.remaining() == 0 {
-        (
-            defaults.hit_event_speed_threshold,
-            defaults.enable_restitution_propagation,
-            defaults.restitution_iterations,
-            defaults.enable_dynamic_ccd,
-            false,
-        )
-    } else {
-        if r.u32()? != CONFIG_V04_TAG {
-            return Err(PhysicsError::BinaryMalformed);
-        }
-        let hit_event_speed_threshold = r.finite_f32()?;
-        let enable_restitution_propagation = flag(&mut r)?;
-        let restitution_iterations = r.u32()?;
-        let enable_dynamic_ccd = flag(&mut r)?;
-        if r.remaining() != 0 {
-            return Err(PhysicsError::BinaryMalformed);
-        }
-        (
-            hit_event_speed_threshold,
-            enable_restitution_propagation,
-            restitution_iterations,
-            enable_dynamic_ccd,
-            true,
-        )
-    };
+    let hit_event_speed_threshold = r.finite_f32()?;
+    let enable_restitution_propagation = flag(&mut r)?;
+    let restitution_iterations = r.u32()?;
+    let enable_dynamic_ccd = flag(&mut r)?;
+    if r.remaining() != 0 {
+        return Err(PhysicsError::BinaryMalformed);
+    }
     let config = SolverConfig {
         substeps,
         enable_determinism_log,
@@ -154,9 +120,6 @@ pub fn decode_solver_config(bytes: &[u8]) -> Result<SolverConfig, PhysicsError> 
         enable_warm_starting,
         enable_sleeping,
     };
-    if had_v04_trailer && config.has_default_v04_extensions() {
-        return Err(PhysicsError::BinaryMalformed);
-    }
     config.validate()?;
     Ok(config)
 }
@@ -166,16 +129,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_config_keeps_canonical_60_byte_v03_wire_format() {
-        let mut bytes = Vec::new();
-        encode_solver_config(&mut bytes, SolverConfig::default()).unwrap();
-        assert_eq!(bytes.len(), 60);
-        let decoded = decode_solver_config(&bytes).unwrap();
-        assert_eq!(decoded, SolverConfig::default());
-    }
+    fn solver_config_flat_70_byte_v1_roundtrip() {
+        let mut default_bytes = Vec::new();
+        encode_solver_config(&mut default_bytes, SolverConfig::default()).unwrap();
+        assert_eq!(default_bytes.len(), 70);
+        assert_eq!(
+            decode_solver_config(&default_bytes).unwrap(),
+            SolverConfig::default()
+        );
 
-    #[test]
-    fn v04_fields_roundtrip_and_reject_redundant_all_default_trailer() {
         let cfg = SolverConfig {
             hit_event_speed_threshold: 2.5,
             enable_restitution_propagation: true,
@@ -183,28 +145,51 @@ mod tests {
             enable_dynamic_ccd: false,
             ..SolverConfig::default()
         };
-        let mut bytes = Vec::new();
-        encode_solver_config(&mut bytes, cfg).unwrap();
-        assert_eq!(bytes.len(), 74);
-        assert_eq!(decode_solver_config(&bytes).unwrap(), cfg);
+        let mut custom_bytes = Vec::new();
+        encode_solver_config(&mut custom_bytes, cfg).unwrap();
+        assert_eq!(custom_bytes.len(), 70);
+        assert_eq!(decode_solver_config(&custom_bytes).unwrap(), cfg);
+    }
 
-        // Appending an all-default CV04 trailer is non-canonical and must be rejected.
-        let mut non_canonical = Vec::new();
-        encode_solver_config(&mut non_canonical, SolverConfig::default()).unwrap();
-        let mut w = BinaryWriter::new(&mut non_canonical);
-        w.u32(CONFIG_V04_TAG).unwrap();
-        w.finite_f32(0.0).unwrap();
-        w.u8(0).unwrap();
-        w.u32(1).unwrap();
-        w.u8(1).unwrap();
+    #[test]
+    fn solver_config_rejects_truncated_and_trailing_bytes() {
+        let mut bytes = Vec::new();
+        encode_solver_config(&mut bytes, SolverConfig::default()).unwrap();
+        assert_eq!(bytes.len(), 70);
+
+        // Truncated payloads (including legacy 60-byte frames) must be rejected.
+        for len in [0usize, 59, 60, 69] {
+            assert_eq!(
+                decode_solver_config(&bytes[..len]),
+                Err(PhysicsError::BinaryMalformed)
+            );
+        }
+
+        // Trailing bytes must be rejected cleanly.
+        let mut trailing = bytes.clone();
+        trailing.push(0);
         assert_eq!(
-            decode_solver_config(&non_canonical),
+            decode_solver_config(&trailing),
+            Err(PhysicsError::BinaryMalformed)
+        );
+
+        // Invalid boolean flag values must be rejected.
+        let mut bad_flag = bytes.clone();
+        bad_flag[64] = 2;
+        assert_eq!(
+            decode_solver_config(&bad_flag),
+            Err(PhysicsError::BinaryMalformed)
+        );
+        let mut bad_ccd_flag = bytes;
+        bad_ccd_flag[69] = 2;
+        assert_eq!(
+            decode_solver_config(&bad_ccd_flag),
             Err(PhysicsError::BinaryMalformed)
         );
     }
 
     #[test]
-    fn v04_validation_rejects_invalid_bounds() {
+    fn solver_config_validation_rejects_invalid_bounds() {
         assert_eq!(
             SolverConfig {
                 hit_event_speed_threshold: -0.1,
@@ -235,6 +220,28 @@ mod tests {
                 ..Default::default()
             }
             .validate(),
+            Err(PhysicsError::InvalidParameter)
+        );
+
+        // Crafted 70-byte wire payloads violating bounds must also be rejected on decode.
+        let mut bytes = Vec::new();
+        encode_solver_config(&mut bytes, SolverConfig::default()).unwrap();
+        let mut neg_hit = bytes.clone();
+        neg_hit[60..64].copy_from_slice(&(-0.5f32).to_le_bytes());
+        assert_eq!(
+            decode_solver_config(&neg_hit),
+            Err(PhysicsError::InvalidParameter)
+        );
+        let mut zero_iters = bytes.clone();
+        zero_iters[65..69].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(
+            decode_solver_config(&zero_iters),
+            Err(PhysicsError::InvalidParameter)
+        );
+        let mut too_many_iters = bytes;
+        too_many_iters[65..69].copy_from_slice(&65u32.to_le_bytes());
+        assert_eq!(
+            decode_solver_config(&too_many_iters),
             Err(PhysicsError::InvalidParameter)
         );
     }

@@ -342,27 +342,75 @@ fn joint_write(w: &mut BinaryWriter<'_>, j: &JointRecord2d) -> Result<(), Physic
     write_vec2(w, j.linear_impulse)?;
     w.finite_f32(j.angular_impulse)?;
     w.finite_f32(j.motor_impulse)?;
-    w.finite_f32(j.limit_impulse)
+    w.finite_f32(j.limit_impulse)?;
+    w.u8(j.spring.is_some() as u8)?;
+    if let Some(sp) = j.spring {
+        w.finite_f32(sp.hertz)?;
+        w.finite_f32(sp.damping_ratio)?;
+        w.finite_f32(sp.target)?;
+        w.u8(sp.max_effort.is_some() as u8)?;
+        if let Some(m) = sp.max_effort {
+            w.finite_f32(m)?;
+        }
+    }
+    w.finite_f32(j.spring_impulse)
 }
 fn joint_read(r: &mut BinaryReader<'_>) -> Result<JointRecord2d, PhysicsError> {
-    Ok(JointRecord2d {
-        alive: read_bool(r)?,
-        desc: JointDesc2d {
-            body_a: body_handle(r.u64()?),
-            body_b: body_handle(r.u64()?),
-            kind: kind_read(r)?,
+    let alive = read_bool(r)?;
+    let body_a = body_handle(r.u64()?);
+    let body_b = body_handle(r.u64()?);
+    let kind = kind_read(r)?;
+    let hertz = r.finite_f32()?;
+    let damping_ratio = r.finite_f32()?;
+    let collide_connected = read_bool(r)?;
+    let user_data = r.u64()?;
+    let linear_impulse = read_vec2(r)?;
+    let angular_impulse = r.finite_f32()?;
+    let motor_impulse = r.finite_f32()?;
+    let limit_impulse = r.finite_f32()?;
+    let spring = if read_bool(r)? {
+        let sp = crate::joint::JointSpring2d {
             hertz: r.finite_f32()?,
             damping_ratio: r.finite_f32()?,
-            collide_connected: read_bool(r)?,
-            user_data: r.u64()?,
+            target: r.finite_f32()?,
+            max_effort: if read_bool(r)? {
+                Some(r.finite_f32()?)
+            } else {
+                None
+            },
+        };
+        let is_distance = match kind {
+            JointKind2d::Revolute { .. } | JointKind2d::Prismatic { .. } => false,
+            JointKind2d::Distance { .. } => true,
+            _ => return Err(PhysicsError::InvalidParameter),
+        };
+        sp.validate(is_distance)?;
+        Some(sp)
+    } else {
+        None
+    };
+    let spring_impulse = r.finite_f32()?;
+    if spring.is_none() && spring_impulse != 0.0 {
+        return Err(PhysicsError::BinaryMalformed);
+    }
+    Ok(JointRecord2d {
+        alive,
+        desc: JointDesc2d {
+            body_a,
+            body_b,
+            kind,
+            hertz,
+            damping_ratio,
+            collide_connected,
+            user_data,
         }
         .into(),
-        linear_impulse: read_vec2(r)?,
-        angular_impulse: r.finite_f32()?,
-        motor_impulse: r.finite_f32()?,
-        limit_impulse: r.finite_f32()?,
-        spring: None,
-        spring_impulse: 0.0,
+        linear_impulse,
+        angular_impulse,
+        motor_impulse,
+        limit_impulse,
+        spring,
+        spring_impulse,
     })
 }
 
@@ -419,7 +467,7 @@ pub(super) fn decode(
     limits: BinaryLimits,
 ) -> Result<(), PhysicsError> {
     let mut r = BinaryReader::new(bytes);
-    let joints = count(&mut r, limits.max_joints, 55)?;
+    let joints = count(&mut r, limits.max_joints, 60)?;
     if joints != world.joint_ids.high_water_mark() {
         return Err(PhysicsError::BinaryMalformed);
     }

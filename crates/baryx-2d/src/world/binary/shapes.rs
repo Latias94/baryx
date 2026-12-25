@@ -133,6 +133,8 @@ fn record_write(w: &mut BinaryWriter<'_>, s: &ShapeRecord2d) -> Result<(), Physi
     ] {
         w.finite_f32(v)?;
     }
+    w.u8(s.friction_combine_rule as u8)?;
+    w.u8(s.restitution_combine_rule as u8)?;
     w.u32(s.filter.memberships)?;
     w.u32(s.filter.filters)?;
     w.u8(s.is_sensor as u8)?;
@@ -162,6 +164,10 @@ fn record_read(
     let restitution = r.finite_f32()?;
     let rolling_resistance = r.finite_f32()?;
     let tangent_speed = r.finite_f32()?;
+    let friction_combine_rule = baryx_core::CoefficientCombineRule::from_u8(r.u8()?)
+        .ok_or(PhysicsError::BinaryMalformed)?;
+    let restitution_combine_rule = baryx_core::CoefficientCombineRule::from_u8(r.u8()?)
+        .ok_or(PhysicsError::BinaryMalformed)?;
     let filter = CollisionFilter {
         memberships: r.u32()?,
         filters: r.u32()?,
@@ -179,8 +185,8 @@ fn record_read(
         density,
         friction,
         restitution,
-        friction_combine_rule: baryx_core::CoefficientCombineRule::DEFAULT_FRICTION,
-        restitution_combine_rule: baryx_core::CoefficientCombineRule::DEFAULT_RESTITUTION,
+        friction_combine_rule,
+        restitution_combine_rule,
         rolling_resistance,
         tangent_speed,
         filter,
@@ -206,7 +212,7 @@ pub(super) fn decode(
 ) -> Result<(), PhysicsError> {
     let mut r = BinaryReader::new(bytes);
     let mut vertices_left = limits.max_vertices;
-    let n = count(&mut r, limits.max_shapes, 79)?;
+    let n = count(&mut r, limits.max_shapes, 81)?;
     if n != world.shape_ids.high_water_mark() {
         return Err(PhysicsError::BinaryMalformed);
     }

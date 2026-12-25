@@ -338,7 +338,10 @@ fn hash_config(h: &mut CanonicalHasher, c: &SolverConfig) -> Result<(), PhysicsE
     h.push_u64(c.min_parallel_color_constraints as u64);
     h.push_u32(u32::from(c.enable_warm_starting));
     h.push_u32(u32::from(c.enable_sleeping));
-    c.hash_v04_extensions(h)?;
+    h.push_f32(c.hit_event_speed_threshold)?;
+    h.push_u32(u32::from(c.enable_restitution_propagation));
+    h.push_u32(c.restitution_iterations);
+    h.push_u32(u32::from(c.enable_dynamic_ccd));
     Ok(())
 }
 
