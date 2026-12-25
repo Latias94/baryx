@@ -1833,3 +1833,59 @@ fn manual_update_walk_stairs_stick_to_floor_climbs_four_steps() {
         "manual update + walk_stairs + stick_to_floor must climb past step 2 without false InAir lip drop: max_climb={max_climb}"
     );
 }
+
+#[test]
+fn stick_to_floor_drops_off_sharp_box_ledge_dead_zone_3d() {
+    // 3D sibling of the sharp-ledge dead-zone regression: walking a box character off a 0.24 m
+    // step must snap down to the lower floor even when exit clearance falls inside
+    // `[padding * sin(max_slope), padding]`.
+    let mut world = World3d::new();
+    let floor = world
+        .create_body(BodyDesc3d::static_at(Vec3::new(0.0, -0.25, 0.0)))
+        .unwrap();
+    world
+        .attach_shape(floor, ShapeDesc3d::new(cuboid(Vec3::new(20.0, 0.25, 4.0))))
+        .unwrap();
+    let step = world
+        .create_body(BodyDesc3d::static_at(Vec3::new(6.0, 0.12, 0.0)))
+        .unwrap();
+    world
+        .attach_shape(step, ShapeDesc3d::new(cuboid(Vec3::new(1.0, 0.12, 4.0))))
+        .unwrap();
+    let query = world.sync_queries().unwrap();
+
+    for speed in [1.1_f32, 1.4, 1.75, 2.3] {
+        let mut player = CharacterVirtual3d::new(
+            CharacterSettings3d::new(cuboid(Vec3::new(0.24, 0.45, 0.24))),
+            Vec3::new(6.5, 0.71, 0.0),
+        )
+        .unwrap();
+        let mut commands = CommandBuffer3d::default();
+        for _ in 0..90 {
+            commands.clear(0);
+            player
+                .set_relative_velocity(Vec3::new(speed, 0.0, 0.0))
+                .unwrap();
+            player
+                .extended_update(
+                    DT,
+                    -Vec3::Y * 9.81,
+                    UpdateSettings::default(),
+                    &query,
+                    &mut commands,
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            player.ground_state(),
+            GroundState3d::OnGround,
+            "3D box character at speed={speed} stayed airborne after walking off sharp ledge: pos={:?}",
+            player.position()
+        );
+        assert!(
+            abs_f32(player.position().y - 0.47) < 0.01,
+            "3D box character at speed={speed} did not snap to lower floor: pos={:?}",
+            player.position()
+        );
+    }
+}

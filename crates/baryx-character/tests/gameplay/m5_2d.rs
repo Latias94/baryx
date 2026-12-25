@@ -1033,3 +1033,59 @@ fn p1_3_conveyor_p1_4_welded_boxes_p1_5_upright_and_p2_3_one_way_2d() {
     world5.restore_snapshot(&snap).unwrap();
     assert_eq!(reg.mass(), 85.0);
 }
+
+#[test]
+fn stick_to_floor_drops_off_sharp_box_ledge_dead_zone_2d() {
+    // Stepping off a sharp box ledge onto a lower ChainSegment2d floor must snap down cleanly
+    // even when horizontal exit clearance lands inside `[padding * sin(max_slope), padding]`,
+    // where the inflated down-sweep grazes the rounded ledge corner at a steep angle.
+    let mut world = World2d::new();
+    let terrain = world
+        .create_body(BodyDesc2d::static_at(Vec2::ZERO))
+        .unwrap();
+    let seg = baryx_2d::geom::ChainSegment2d::try_new(
+        Vec2::new(-4.0, 0.0),
+        Vec2::new(4.0, 0.0),
+        Vec2::new(10.0, 0.0),
+        Vec2::new(14.0, 1.5),
+    )
+    .unwrap();
+    world
+        .attach_shape(terrain, ShapeDesc2d::new(Shape2d::ChainSegment(seg)))
+        .unwrap();
+    slab(&mut world, Vec2::new(6.0, 0.12), Vec2::new(1.0, 0.12));
+    world.sync_queries();
+
+    for speed in [1.1_f32, 1.4, 1.75, 2.3] {
+        let mut player = CharacterVirtual2d::new(
+            CharacterSettings2d::new(rect(Vec2::new(0.24, 0.45))),
+            Vec2::new(6.5, 0.71),
+        )
+        .unwrap();
+        let mut commands = CharacterCommandBuffer2d::new();
+        for _ in 0..90 {
+            commands.clear();
+            player.set_relative_velocity(Vec2::new(speed, 0.0)).unwrap();
+            player
+                .extended_update(
+                    DT,
+                    GRAVITY,
+                    UpdateSettings::default(),
+                    &world.query_view().unwrap(),
+                    &mut commands,
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            player.ground_state(),
+            GroundState2d::OnGround,
+            "2D box character at speed={speed} stayed airborne after walking off sharp ledge: pos={:?}",
+            player.position()
+        );
+        assert!(
+            abs_f32(player.position().y - 0.47) < 0.01,
+            "2D box character at speed={speed} did not snap to lower floor: pos={:?}",
+            player.position()
+        );
+    }
+}

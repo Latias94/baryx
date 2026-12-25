@@ -2071,14 +2071,16 @@ fn sweep_down<V: Vector, P: Position<V>, S: Scene<V, P>>(
         }
         Ok(best)
     };
-    // Prefer inflated down-sweep (`extra_convex_radius = padding`, P1-6) on genuine flat/sloped
-    // faces so landing on slopes keeps full normal padding clearance; fall back to uninflated +
-    // lowered when already within padding or grazing a rounded riser corner.
+    // Prefer inflated down-sweep (`extra_convex_radius = padding`, P1-6) on genuine walkable
+    // flat/sloped faces so landing on slopes keeps full normal padding clearance; fall back to
+    // uninflated + lowered when already within padding or when lateral padding inflation grazes
+    // a steep riser/ledge corner (`[padding * sin(max_slope), padding]` dead zone).
     if cfg.padding > 0.
         && let Some((mut hit, carried)) = cast_pair(cfg.padding)?
         && hit.confirmed()
         && hit.status == CastStatus::Hit
         && hit.fraction > 0.
+        && walkable(cfg, hit)
         && hit.contact.normal.dot(hit.contact.surface_normal) >= 0.9999
     {
         if carried && let Some(carry) = carrier {
