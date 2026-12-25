@@ -73,6 +73,8 @@ pub mod events;
 pub mod extension;
 pub mod graph;
 pub mod island;
+pub mod material;
+pub use material::CoefficientCombineRule;
 pub mod pair_table;
 pub mod reconcile;
 pub use reconcile::{BodyChangeFlags, ReconcileOutcome, ReconcilePolicy};
