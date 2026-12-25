@@ -821,3 +821,182 @@ fn m4_p1_6_bounded_project_point_visits_sublinear_leaves_and_matches_bruteforce(
         Some(proj)
     );
 }
+
+#[test]
+fn lc_11_moving_disabled_body_does_not_dirty_bvh() {
+    let mut w = World2d::try_with_config(Vec2::ZERO, SolverConfig::default()).unwrap();
+    for i in 0..64 {
+        let b = w
+            .create_body(BodyDesc2d::dynamic_at(Vec2::new(i as f32 * 3.0, 0.0)))
+            .unwrap();
+        w.attach_shape(
+            b,
+            ShapeDesc2d::new(Shape2d::Box(
+                baryx_geom2d::Box2d::try_new(Vec2::splat(0.5)).unwrap(),
+            )),
+        )
+        .unwrap();
+    }
+    let disabled_dyn = w
+        .create_body(BodyDesc2d::dynamic_at(Vec2::new(0.0, 20.0)))
+        .unwrap();
+    w.attach_shape(
+        disabled_dyn,
+        ShapeDesc2d::new(Shape2d::Circle(
+            baryx_geom2d::Circle2d::try_new(0.5).unwrap(),
+        )),
+    )
+    .unwrap();
+    w.set_body_enabled(disabled_dyn, false).unwrap();
+
+    let disabled_static = w
+        .create_body(BodyDesc2d::static_at(Vec2::new(0.0, 30.0)))
+        .unwrap();
+    w.attach_shape(
+        disabled_static,
+        ShapeDesc2d::new(Shape2d::Circle(
+            baryx_geom2d::Circle2d::try_new(0.5).unwrap(),
+        )),
+    )
+    .unwrap();
+    w.set_body_enabled(disabled_static, false).unwrap();
+
+    // Stabilize BVH trees.
+    w.step_default(1.0 / 60.0).unwrap();
+    w.step_default(1.0 / 60.0).unwrap();
+    assert!(!w.awake_bvh_dirty && !w.static_bvh_dirty);
+
+    for tick in 0..60 {
+        w.set_body_transform(
+            disabled_dyn,
+            Transform2 {
+                p: Vec2::new(tick as f32, 20.0),
+                q: Rot2::IDENTITY,
+            },
+        )
+        .unwrap();
+        w.set_body_transform(
+            disabled_static,
+            Transform2 {
+                p: Vec2::new(tick as f32, 30.0),
+                q: Rot2::IDENTITY,
+            },
+        )
+        .unwrap();
+        assert!(
+            !w.awake_bvh_dirty && !w.static_bvh_dirty && w.changed_statics.is_empty(),
+            "moving disabled bodies must not dirty BVH on tick {tick}"
+        );
+        w.step_default(1.0 / 60.0).unwrap();
+    }
+}
+
+#[test]
+fn lc_03_sensor_edit_preserves_exact_mass_override_fields() {
+    let mut w = World2d::new();
+    let b = w.create_body(BodyDesc2d::dynamic_at(Vec2::ZERO)).unwrap();
+    w.attach_shape(
+        b,
+        ShapeDesc2d::new(Shape2d::Box(
+            baryx_geom2d::Box2d::try_new(Vec2::splat(0.5)).unwrap(),
+        )),
+    )
+    .unwrap();
+    w.set_body_mass_properties(b, 10.0, Vec2::new(0.0, -0.3), 5.0)
+        .unwrap();
+    let mut sd = ShapeDesc2d::new(Shape2d::Circle(
+        baryx_geom2d::Circle2d::try_new(1.0).unwrap(),
+    ));
+    sd.density = 0.0;
+    sd.is_sensor = true;
+    let sid = w.attach_shape(b, sd.clone()).unwrap();
+    w.replace_shape(sid, sd).unwrap();
+    w.detach_shape(sid).unwrap();
+    let bd = &w.bodies[b.index as usize];
+    assert_eq!(bd.mass, 10.0);
+    assert_eq!(bd.local_center, Vec2::new(0.0, -0.3));
+    assert_eq!(bd.inertia, 5.0);
+}
+
+#[test]
+fn lc_09_teleport_sleep_leaves_zero_stranded_sleeping_contacts() {
+    let mut w = World2d::new();
+    let floor = w
+        .create_body(BodyDesc2d::static_at(Vec2::new(0.0, -0.5)))
+        .unwrap();
+    w.attach_shape(
+        floor,
+        ShapeDesc2d::new(Shape2d::Box(
+            baryx_geom2d::Box2d::try_new(Vec2::new(10.0, 0.5)).unwrap(),
+        )),
+    )
+    .unwrap();
+    let b = w
+        .create_body(BodyDesc2d::dynamic_at(Vec2::new(0.0, 0.5)))
+        .unwrap();
+    w.attach_shape(
+        b,
+        ShapeDesc2d::new(Shape2d::Box(
+            baryx_geom2d::Box2d::try_new(Vec2::splat(0.5)).unwrap(),
+        )),
+    )
+    .unwrap();
+    w.step_default(1.0 / 60.0).unwrap();
+    assert_eq!(w.contacts.len(), 1);
+
+    w.set_body_transform(
+        b,
+        Transform2 {
+            p: Vec2::new(0.0, 20.0),
+            q: Rot2::IDENTITY,
+        },
+    )
+    .unwrap();
+    w.set_body_velocity(b, Vec2::ZERO, 0.0).unwrap();
+    w.set_body_sleeping(b, true).unwrap();
+    assert!(
+        w.sleeping_contacts.is_empty(),
+        "teleported+slept contact must not be stranded in sleeping_contacts"
+    );
+    w.step_default(1.0 / 60.0).unwrap();
+    assert_eq!(w.events().contacts.len(), 1);
+    assert_eq!(w.events().contacts[0].kind, ContactEventKind::End);
+}
+
+#[test]
+fn ca2_p2_4_damping_impulse_velocity_and_gravity_scale_flush_subnormals() {
+    let mut w = World2d::new();
+    let b = w.create_body(BodyDesc2d::dynamic_at(Vec2::ZERO)).unwrap();
+    w.set_body_damping(b, -0.0, 1.0e-30).unwrap();
+    w.set_body_gravity_scale(b, -0.0).unwrap();
+    w.apply_impulse(b, Vec2::new(-0.0, 1.0e-30)).unwrap();
+    w.apply_angular_impulse(b, 1.0e-30).unwrap();
+    w.apply_force(b, Vec2::new(1.0e-25, -0.0)).unwrap();
+    w.apply_torque(b, -0.0).unwrap();
+
+    let bd = &w.bodies[b.index as usize];
+    for val in [
+        bd.linear_damping,
+        bd.angular_damping,
+        bd.gravity_scale,
+        bd.lin_vel.x,
+        bd.lin_vel.y,
+        bd.ang_vel,
+        bd.force.x,
+        bd.force.y,
+        bd.torque,
+    ] {
+        assert_eq!(val.to_bits(), 0, "expected canonical +0.0, got {val:e}");
+    }
+
+    // Values at the exact 1e-20 threshold must be preserved.
+    w.set_body_damping(b, 1.0e-20, 1.0e-20).unwrap();
+    w.set_body_velocity(b, Vec2::new(1.0e-20, 1.0e-21), 1.0e-20)
+        .unwrap();
+    let bd = &w.bodies[b.index as usize];
+    assert_eq!(bd.linear_damping, 1.0e-20);
+    assert_eq!(bd.angular_damping, 1.0e-20);
+    assert_eq!(bd.lin_vel.x, 1.0e-20);
+    assert_eq!(bd.lin_vel.y.to_bits(), 0);
+    assert_eq!(bd.ang_vel, 1.0e-20);
+}

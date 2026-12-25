@@ -99,7 +99,7 @@ impl World2d {
         if !next.is_finite() {
             return Err(PhysicsError::NonFinite);
         }
-        self.bodies[i].torque = next;
+        self.bodies[i].torque = flush_subnormal_f32(next);
         self.wake_body_internal(i);
         Ok(())
     }
@@ -164,8 +164,8 @@ impl World2d {
             return Err(PhysicsError::InvalidParameter);
         }
         self.wake_body_internal(i);
-        self.bodies[i].linear_damping = linear;
-        self.bodies[i].angular_damping = angular;
+        self.bodies[i].linear_damping = flush_subnormal_f32(linear);
+        self.bodies[i].angular_damping = flush_subnormal_f32(angular);
         Ok(())
     }
     /// Set a finite multiplier for world gravity.
@@ -175,7 +175,7 @@ impl World2d {
             return Err(PhysicsError::NonFinite);
         }
         self.wake_body_internal(i);
-        self.bodies[i].gravity_scale = scale;
+        self.bodies[i].gravity_scale = flush_subnormal_f32(scale);
         Ok(())
     }
     fn reset_constraints(&mut self, id: BodyId) {
@@ -227,7 +227,7 @@ impl World2d {
         b.inv_mass = 1. / mass;
         b.local_center = center;
         b.world_center = p;
-        b.lin_vel = v;
+        b.lin_vel = v.flush_subnormal();
         b.inertia = inertia;
         b.inv_inertia = if self
             .body_slots
@@ -361,6 +361,60 @@ impl World2d {
             .body_type();
         self.update_membership(id, ty, enabled)
     }
+    fn reconcile_teleported_contacts(
+        &mut self,
+        mut predicate: impl FnMut(&ContactRecord2d, &[BodyData2d]) -> bool,
+    ) {
+        let mut any_retired = false;
+        let bodies = &self.bodies;
+        let shapes = &self.shapes;
+        let linear_slop = self.config.linear_slop;
+        let pending = &mut self.pending_lifecycle_events;
+        self.contacts.retain_mut(|c| {
+            if c.retired || !predicate(c, bodies) {
+                return true;
+            }
+            let sa = &shapes[c.shape_a.index as usize];
+            let sb = &shapes[c.shape_b.index as usize];
+            if !sa.alive || !sb.alive {
+                if c.touching {
+                    emit_pending_end(pending, c);
+                }
+                any_retired = true;
+                return false;
+            }
+            let tf_a = compose_transform_2d(
+                bodies[c.body_a.index as usize].transform,
+                sa.local_transform,
+            );
+            let tf_b = compose_transform_2d(
+                bodies[c.body_b.index as usize].transform,
+                sb.local_transform,
+            );
+            let slop = if c.is_sensor { 0.0 } else { linear_slop };
+            let mut m = boxes::collide(&sa.shape, tf_a, &sb.shape, tf_b, slop);
+            if m.point_count == 0 {
+                if c.touching {
+                    emit_pending_end(pending, c);
+                }
+                any_retired = true;
+                return false;
+            }
+            for pt in m.points_mut() {
+                pt.local_anchor_a =
+                    sa.local_transform.p + sa.local_transform.q.rotate(pt.local_anchor_a);
+                pt.local_anchor_b =
+                    sb.local_transform.p + sb.local_transform.q.rotate(pt.local_anchor_b);
+            }
+            c.manifold = m;
+            true
+        });
+        if any_retired {
+            self.removals.invalidate();
+            self.pending_lifecycle_events.sort_canonical();
+        }
+    }
+
     /// Park the connected dynamic component, or wake its circular sleep list.
     pub fn set_body_sleeping(&mut self, id: BodyId, sleeping: bool) -> Res {
         let i = self.dynamic_index(id)?;
@@ -375,6 +429,14 @@ impl World2d {
             return Ok(());
         }
         self.resume_contacts();
+        // Retire or refresh any stale contact on `id` invalidated by a preceding
+        // `set_body_transform` BEFORE building islands so teleported bodies never drag
+        // former neighbors to sleep or strand touching contacts in `sleeping_contacts` (`LC-09`).
+        self.reconcile_teleported_contacts(|c, bodies| {
+            (c.body_a == id || c.body_b == id)
+                && (bodies[c.body_a.index as usize].teleported
+                    || bodies[c.body_b.index as usize].teleported)
+        });
         // Build from live edges as joints may have changed since the last solver pass.
         // Use body indices here so no stale dense solver indices can enter a manual edit.
         let mut graph = IslandTracker::new();
@@ -427,6 +489,21 @@ impl World2d {
         }
         self.bodies[root as usize].sleep_next = next;
         self.active.retain(|&k| self.bodies[k].awake);
+        // Also retire stale teleported contacts on any other island member about to be parked.
+        self.reconcile_teleported_contacts(|c, bodies| {
+            let a = &bodies[c.body_a.index as usize];
+            let b = &bodies[c.body_b.index as usize];
+            !a.awake && !b.awake && (a.teleported || b.teleported)
+        });
+        // Clear teleported flag on the newly parked island so stale flags do not linger.
+        let mut cur = root as usize;
+        loop {
+            self.bodies[cur].teleported = false;
+            cur = self.bodies[cur].sleep_next as usize;
+            if cur == root as usize || cur >= self.bodies.len() {
+                break;
+            }
+        }
         self.sleeping_bvh_dirty = true;
         self.awake_bvh_dirty = true;
         self.joints_dirty = true;

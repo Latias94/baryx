@@ -544,7 +544,7 @@ impl World2d {
             },
             linear_damping: flush_subnormal_f32(desc.linear_damping),
             angular_damping: flush_subnormal_f32(desc.angular_damping),
-            gravity_scale: desc.gravity_scale,
+            gravity_scale: flush_subnormal_f32(desc.gravity_scale),
             awake: desc.body_type != BodyType::Static,
             ..BodyData2d::default()
         };
@@ -873,19 +873,21 @@ impl World2d {
         b.transform = tf;
         b.world_center = center;
         b.teleported = true;
+        let disabled = b.disabled;
         self.cancel_target(body_id);
-        self.wake_body_internal(idx);
-
-        self.wake_contact_neighbors(body_id);
-        if self
-            .body_slots
-            .get(idx)
-            .is_some_and(|s| s.body_type() == BodyType::Static)
-        {
-            self.changed_statics.push(idx);
-            self.static_bvh_dirty = true;
-        } else {
-            self.awake_bvh_dirty = true;
+        if !disabled {
+            self.wake_body_internal(idx);
+            self.wake_contact_neighbors(body_id);
+            if self
+                .body_slots
+                .get(idx)
+                .is_some_and(|s| s.body_type() == BodyType::Static)
+            {
+                self.changed_statics.push(idx);
+                self.static_bvh_dirty = true;
+            } else {
+                self.awake_bvh_dirty = true;
+            }
         }
         Ok(())
     }
@@ -942,7 +944,7 @@ impl World2d {
             if !next.is_finite() {
                 return Err(PhysicsError::NonFinite);
             }
-            self.bodies[idx].force = next;
+            self.bodies[idx].force = next.flush_subnormal();
             self.wake_body_internal(idx);
         }
         Ok(())
@@ -970,7 +972,7 @@ impl World2d {
             if !next.is_finite() {
                 return Err(PhysicsError::NonFinite);
             }
-            self.bodies[idx].lin_vel = next;
+            self.bodies[idx].lin_vel = next.flush_subnormal();
             self.wake_body_internal(idx);
         }
         Ok(())
@@ -1107,7 +1109,7 @@ impl World2d {
         if !dt.is_finite() || !self.gravity.is_finite() {
             return Err(PhysicsError::NonFinite);
         }
-        if dt <= 0.0 {
+        if !(1.0e-8..=1.0e3).contains(&dt) {
             return Err(PhysicsError::InvalidParameter);
         }
         self.config.validate()?;
@@ -1363,6 +1365,7 @@ impl World2d {
             self.gravity,
             &self.config,
             &mut self.bodies,
+            &self.shapes,
             &mut self.contacts,
             &mut self.joints,
             &self.graph,
@@ -2422,7 +2425,10 @@ impl World2d {
             if allow_sleep && resting(b, delta_pos, delta_rot) && {
                 let flags = self.sleep_flags[self.islands.island_root(self.dense[idx]) as usize];
                 !flags.driven
-                    && (flags.supported || self.gravity == Vec2::ZERO || b.gravity_scale == 0.)
+                    && (flags.supported
+                        || self.gravity == Vec2::ZERO
+                        || b.gravity_scale == 0.
+                        || b.inv_mass == 0.)
             } {
                 b.sleep_time = min_f32(b.sleep_time + dt, f32::MAX);
                 if b.sleep_time >= self.config.sleep_time_threshold {

@@ -17,9 +17,23 @@ use baryx_foundation::math::{
 };
 use baryx_foundation::simd::{Simd, SimdDispatch, SimdLevel, dispatch_simd};
 
-use crate::body::{BodyData2d, BodyState2d};
+use baryx_geom2d::Shape2d;
+
+use crate::body::{BodyData2d, BodyState2d, ShapeRecord2d};
 use crate::contact::ContactRecord2d;
 use crate::joint::{JointRecord2d, PreparedJoint2d};
+
+#[inline(always)]
+fn shape_skin_radius(shape: &Shape2d) -> f32 {
+    match *shape.primitive() {
+        Shape2d::Circle(c) => c.radius,
+        Shape2d::Capsule(c) => c.radius,
+        Shape2d::Polygon(p) => p.radius,
+        Shape2d::Box(_) | Shape2d::Segment(_) | Shape2d::ChainSegment(_) | Shape2d::Scaled(_) => {
+            0.0
+        }
+    }
+}
 
 mod joints;
 use joints::{JointColor, JointPairs, JointStage, Pass};
@@ -50,6 +64,12 @@ pub(crate) struct SimdContactPoint2d {
     pub r_ay: [f32; WIDE],
     pub r_bx: [f32; WIDE],
     pub r_by: [f32; WIDE],
+    // Minkowski-core separation lever arms (`r_a - rad_a * n`, `r_b + rad_b * n`):
+    // rounded skins roll without lifting the body-fixed chord by `+R(1 - cos theta)` (`SL-01`).
+    pub sep_r_ax: [f32; WIDE],
+    pub sep_r_ay: [f32; WIDE],
+    pub sep_r_bx: [f32; WIDE],
+    pub sep_r_by: [f32; WIDE],
     pub base_sep: [f32; WIDE],
     pub normal_mass: [f32; WIDE],
     pub tangent_mass: [f32; WIDE],
@@ -68,6 +88,10 @@ impl Default for SimdContactPoint2d {
             r_ay: [0.0; WIDE],
             r_bx: [0.0; WIDE],
             r_by: [0.0; WIDE],
+            sep_r_ax: [0.0; WIDE],
+            sep_r_ay: [0.0; WIDE],
+            sep_r_bx: [0.0; WIDE],
+            sep_r_by: [0.0; WIDE],
             base_sep: [0.0; WIDE],
             normal_mass: [0.0; WIDE],
             tangent_mass: [0.0; WIDE],
@@ -212,6 +236,8 @@ pub(crate) struct OverflowContact2d {
     pub point_count: u8,
     pub r_a: [Vec2; 2],
     pub r_b: [Vec2; 2],
+    pub sep_r_a: [Vec2; 2],
+    pub sep_r_b: [Vec2; 2],
     pub base_sep: [f32; 2],
     pub normal_mass: [f32; 2],
     pub tangent_mass: [f32; 2],
@@ -375,7 +401,11 @@ pub(crate) fn integrate_velocity_2d(st: &mut BodyState2d, b: &BodyData2d, gravit
     } else {
         1.0
     };
-    let dv = (b.force * (h * b.inv_mass)) + (gravity * (h * b.gravity_scale));
+    let dv = if b.inv_mass > 0.0 {
+        (b.force * (h * b.inv_mass)) + (gravity * (h * b.gravity_scale))
+    } else {
+        Vec2::ZERO
+    };
     let dw = (h * b.inv_inertia) * b.torque;
     st.lin_vel = ((st.lin_vel * lin_damp) + dv).flush_subnormal();
     st.ang_vel = flush_subnormal_f32((st.ang_vel * ang_damp) + dw);
@@ -921,10 +951,14 @@ impl SimdDispatch for SolveContacts2dKernel<'_> {
                     let rn_a1 = s.sub(s.mul(rax1, ny), s.mul(ray1, nx));
                     let rn_b1 = s.sub(s.mul(rbx1, ny), s.mul(rby1, nx));
 
-                    let rot_ax0 = s.sub(s.mul(qac, rax0), s.mul(qas, ray0));
-                    let rot_ay0 = s.add(s.mul(qas, rax0), s.mul(qac, ray0));
-                    let rot_bx0 = s.sub(s.mul(qbc, rbx0), s.mul(qbs, rby0));
-                    let rot_by0 = s.add(s.mul(qbs, rbx0), s.mul(qbc, rby0));
+                    let srax0 = s.load_f32s(&batch.points[0].sep_r_ax[off..]);
+                    let sray0 = s.load_f32s(&batch.points[0].sep_r_ay[off..]);
+                    let srbx0 = s.load_f32s(&batch.points[0].sep_r_bx[off..]);
+                    let srby0 = s.load_f32s(&batch.points[0].sep_r_by[off..]);
+                    let rot_ax0 = s.sub(s.mul(qac, srax0), s.mul(qas, sray0));
+                    let rot_ay0 = s.add(s.mul(qas, srax0), s.mul(qac, sray0));
+                    let rot_bx0 = s.sub(s.mul(qbc, srbx0), s.mul(qbs, srby0));
+                    let rot_by0 = s.add(s.mul(qbs, srbx0), s.mul(qbc, srby0));
                     let dsx0 = s.add(dpx, s.sub(rot_bx0, rot_ax0));
                     let dsy0 = s.add(dpy, s.sub(rot_by0, rot_ay0));
                     let sep0 = s.add(
@@ -934,10 +968,14 @@ impl SimdDispatch for SolveContacts2dKernel<'_> {
                     s.store_f32s(sep0, &mut batch.points[0].separation[off..]);
                     let sb0 = s.select(s.cmp_gt(sep0, zero), s.mul(sep0, inv_h_v), zero);
 
-                    let rot_ax1 = s.sub(s.mul(qac, rax1), s.mul(qas, ray1));
-                    let rot_ay1 = s.add(s.mul(qas, rax1), s.mul(qac, ray1));
-                    let rot_bx1 = s.sub(s.mul(qbc, rbx1), s.mul(qbs, rby1));
-                    let rot_by1 = s.add(s.mul(qbs, rbx1), s.mul(qbc, rby1));
+                    let srax1 = s.load_f32s(&batch.points[1].sep_r_ax[off..]);
+                    let sray1 = s.load_f32s(&batch.points[1].sep_r_ay[off..]);
+                    let srbx1 = s.load_f32s(&batch.points[1].sep_r_bx[off..]);
+                    let srby1 = s.load_f32s(&batch.points[1].sep_r_by[off..]);
+                    let rot_ax1 = s.sub(s.mul(qac, srax1), s.mul(qas, sray1));
+                    let rot_ay1 = s.add(s.mul(qas, srax1), s.mul(qac, sray1));
+                    let rot_bx1 = s.sub(s.mul(qbc, srbx1), s.mul(qbs, srby1));
+                    let rot_by1 = s.add(s.mul(qbs, srbx1), s.mul(qbc, srby1));
                     let dsx1 = s.add(dpx, s.sub(rot_bx1, rot_ax1));
                     let dsy1 = s.add(dpy, s.sub(rot_by1, rot_ay1));
                     let sep1 = s.add(
@@ -1293,6 +1331,7 @@ pub(crate) fn solve_2d_step(
     gravity: Vec2,
     config: &SolverConfig,
     bodies: &mut [BodyData2d],
+    shapes: &[ShapeRecord2d],
     contacts: &mut [ContactRecord2d],
     joints: &mut [JointRecord2d],
     graph: &ConstraintGraph,
@@ -1398,19 +1437,28 @@ pub(crate) fn solve_2d_step(
                 let sb = read_scalar_state(enc_b, &scratch.awake_states, &scratch.readonly_states);
 
                 let mass_sum = ba.inv_mass + bb.inv_mass;
+                let rad_a = shape_skin_radius(&shapes[contact.shape_a.index as usize].shape);
+                let rad_b = shape_skin_radius(&shapes[contact.shape_b.index as usize].shape);
                 for p_idx in 0..(contact.manifold.point_count as usize).min(2) {
                     let mp = &contact.manifold.points[p_idx];
                     let r_a = ba.transform.q.rotate(mp.local_anchor_a - ba.local_center);
                     let r_b = bb.transform.q.rotate(mp.local_anchor_b - bb.local_center);
+                    let sep_r_a = r_a - n * rad_a;
+                    let sep_r_b = r_b + n * rad_b;
                     let pt = &mut batch.points[p_idx];
                     pt.r_ax[lane] = r_a.x;
                     pt.r_ay[lane] = r_a.y;
                     pt.r_bx[lane] = r_b.x;
                     pt.r_by[lane] = r_b.y;
-                    pt.base_sep[lane] = mp.separation - (r_b - r_a).dot(n);
+                    pt.sep_r_ax[lane] = sep_r_a.x;
+                    pt.sep_r_ay[lane] = sep_r_a.y;
+                    pt.sep_r_bx[lane] = sep_r_b.x;
+                    pt.sep_r_by[lane] = sep_r_b.y;
+                    pt.base_sep[lane] = mp.separation - (sep_r_b - sep_r_a).dot(n);
                     // Preserve the rounded subtraction and addition of the
                     // scalar path, even at the initial identity delta pose.
-                    pt.separation[lane] = pt.base_sep[lane] + (Vec2::ZERO + (r_b - r_a)).dot(n);
+                    pt.separation[lane] =
+                        pt.base_sep[lane] + (Vec2::ZERO + (sep_r_b - sep_r_a)).dot(n);
                     let rn_a = r_a.perp_dot(n);
                     let rn_b = r_b.perp_dot(n);
                     an[p_idx] = rn_a;
@@ -1457,6 +1505,10 @@ pub(crate) fn solve_2d_step(
                     pt.r_ay[lane] = 0.;
                     pt.r_bx[lane] = 0.;
                     pt.r_by[lane] = 0.;
+                    pt.sep_r_ax[lane] = 0.;
+                    pt.sep_r_ay[lane] = 0.;
+                    pt.sep_r_bx[lane] = 0.;
+                    pt.sep_r_by[lane] = 0.;
                     pt.base_sep[lane] = 0.;
                     pt.normal_mass[lane] = 0.;
                     pt.tangent_mass[lane] = 0.;
@@ -1514,6 +1566,8 @@ pub(crate) fn solve_2d_step(
             point_count: contact.manifold.point_count.min(2),
             r_a: [Vec2::ZERO; 2],
             r_b: [Vec2::ZERO; 2],
+            sep_r_a: [Vec2::ZERO; 2],
+            sep_r_b: [Vec2::ZERO; 2],
             base_sep: [0.0; 2],
             normal_mass: [0.0; 2],
             tangent_mass: [0.0; 2],
@@ -1522,13 +1576,19 @@ pub(crate) fn solve_2d_step(
             total_normal_impulse: [0.0; 2],
             rel_vel: [0.0; 2],
         };
+        let rad_a = shape_skin_radius(&shapes[contact.shape_a.index as usize].shape);
+        let rad_b = shape_skin_radius(&shapes[contact.shape_b.index as usize].shape);
         for p_idx in 0..(oc.point_count as usize) {
             let mp = &contact.manifold.points[p_idx];
             let r_a = ba.transform.q.rotate(mp.local_anchor_a - ba.local_center);
             let r_b = bb.transform.q.rotate(mp.local_anchor_b - bb.local_center);
+            let sep_r_a = r_a - n * rad_a;
+            let sep_r_b = r_b + n * rad_b;
             oc.r_a[p_idx] = r_a;
             oc.r_b[p_idx] = r_b;
-            oc.base_sep[p_idx] = mp.separation - (r_b - r_a).dot(n);
+            oc.sep_r_a[p_idx] = sep_r_a;
+            oc.sep_r_b[p_idx] = sep_r_b;
+            oc.base_sep[p_idx] = mp.separation - (sep_r_b - sep_r_a).dot(n);
             let rn_a = r_a.perp_dot(n);
             let rn_b = r_b.perp_dot(n);
             let kn = (ba.inv_mass + bb.inv_mass)
@@ -1694,8 +1754,15 @@ pub(crate) fn solve_2d_step(
             post_warm_digest = h_warm.finalize();
         }
 
-        // 2c. PushContacts (bias pass, no friction) + SolveJoints(use_bias = true).
+        // 2c. SolveJoints(use_bias = true) BEFORE PushContacts (bias pass, no friction) (`SL-02`,
+        // matching Box2D v3 / Rapier so contacts win light-body velocity residuals under heavy loads).
         for _ in 0..=config.extra_solver_iterations {
+            for (c, proof) in joint_proofs.iter().enumerate() {
+                if let Some(proof) = proof {
+                    stage.run(scratch, c, proof, Pass::Push)?;
+                }
+            }
+            stage.overflow(scratch, Pass::Push);
             for c in 0..(GRAPH_COLOR_COUNT - 1) {
                 let total_c = graph.color(c).contacts.len();
                 if total_c > 0 {
@@ -1719,9 +1786,6 @@ pub(crate) fn solve_2d_step(
                         },
                     )?;
                 }
-                if let Some(proof) = &joint_proofs[c] {
-                    stage.run(scratch, c, proof, Pass::Push)?;
-                }
             }
             for oc in &mut scratch.overflow_contacts {
                 push_overflow_2d(
@@ -1732,7 +1796,6 @@ pub(crate) fn solve_2d_step(
                     config.max_contact_push_speed,
                 );
             }
-            stage.overflow(scratch, Pass::Push);
             extensions.run(Stage::Push, step_index, substep, h, scratch, bodies)?;
         }
         // The normalized increment (1, h*w) rotates by atan2(h*w, 1).
@@ -1781,8 +1844,15 @@ pub(crate) fn solve_2d_step(
             );
         }
 
-        // 2e. SolveContacts (unbiased relax + rolling + Coulomb friction) + SolveJoints(use_bias = false).
+        // 2e. SolveJoints(use_bias = false) BEFORE SolveContacts (unbiased relax + rolling +
+        // Coulomb friction) (`SL-02`, matching Box2D v3 / Rapier).
         for _ in 0..=config.extra_solver_iterations {
+            for (c, proof) in joint_proofs.iter().enumerate() {
+                if let Some(proof) = proof {
+                    stage.run(scratch, c, proof, Pass::Relax)?;
+                }
+            }
+            stage.overflow(scratch, Pass::Relax);
             for c in 0..(GRAPH_COLOR_COUNT - 1) {
                 let total_c = graph.color(c).contacts.len();
                 if total_c > 0 {
@@ -1799,9 +1869,6 @@ pub(crate) fn solve_2d_step(
                         },
                     )?;
                 }
-                if let Some(proof) = &joint_proofs[c] {
-                    stage.run(scratch, c, proof, Pass::Relax)?;
-                }
             }
             for oc in &mut scratch.overflow_contacts {
                 solve_overflow_2d(
@@ -1811,7 +1878,6 @@ pub(crate) fn solve_2d_step(
                     inv_h,
                 );
             }
-            stage.overflow(scratch, Pass::Relax);
             extensions.run(Stage::Relax, step_index, substep, h, scratch, bodies)?;
         }
     }
@@ -1950,9 +2016,11 @@ fn push_overflow_2d(
         } = oc.block;
         if inv_det > 0. {
             let sep0 = oc.base_sep[0]
-                + (dp + (sb.delta_rot.rotate(r_b0) - sa.delta_rot.rotate(r_a0))).dot(n);
+                + (dp + (sb.delta_rot.rotate(oc.sep_r_b[0]) - sa.delta_rot.rotate(oc.sep_r_a[0])))
+                    .dot(n);
             let sep1 = oc.base_sep[1]
-                + (dp + (sb.delta_rot.rotate(r_b1) - sa.delta_rot.rotate(r_a1))).dot(n);
+                + (dp + (sb.delta_rot.rotate(oc.sep_r_b[1]) - sa.delta_rot.rotate(oc.sep_r_a[1])))
+                    .dot(n);
             let (vb0, ms0) = if sep0 > 0.0 {
                 (sep0 * inv_h, 1.0)
             } else {
@@ -2013,7 +2081,7 @@ fn push_overflow_2d(
     for j in 0..(oc.point_count as usize) {
         let r_a = oc.r_a[j];
         let r_b = oc.r_b[j];
-        let ds = dp + (sb.delta_rot.rotate(r_b) - sa.delta_rot.rotate(r_a));
+        let ds = dp + (sb.delta_rot.rotate(oc.sep_r_b[j]) - sa.delta_rot.rotate(oc.sep_r_a[j]));
         let sep = oc.base_sep[j] + ds.dot(n);
         let (bias, ms, is) = if sep > 0.0 {
             (sep * inv_h, 1.0, 0.0)
@@ -2077,9 +2145,11 @@ fn solve_overflow_2d(
         } = oc.block;
         if inv_det > 0. {
             let sep0 = oc.base_sep[0]
-                + (dp + (sb.delta_rot.rotate(r_b0) - sa.delta_rot.rotate(r_a0))).dot(n);
+                + (dp + (sb.delta_rot.rotate(oc.sep_r_b[0]) - sa.delta_rot.rotate(oc.sep_r_a[0])))
+                    .dot(n);
             let sep1 = oc.base_sep[1]
-                + (dp + (sb.delta_rot.rotate(r_b1) - sa.delta_rot.rotate(r_a1))).dot(n);
+                + (dp + (sb.delta_rot.rotate(oc.sep_r_b[1]) - sa.delta_rot.rotate(oc.sep_r_a[1])))
+                    .dot(n);
             let sb0 = if sep0 > 0.0 { sep0 * inv_h } else { 0.0 };
             let sb1 = if sep1 > 0.0 { sep1 * inv_h } else { 0.0 };
             let vnc = (sb.lin_vel - sa.lin_vel).dot(n);
@@ -2119,7 +2189,7 @@ fn solve_overflow_2d(
         for j in 0..(oc.point_count as usize) {
             let r_a = oc.r_a[j];
             let r_b = oc.r_b[j];
-            let ds = dp + (sb.delta_rot.rotate(r_b) - sa.delta_rot.rotate(r_a));
+            let ds = dp + (sb.delta_rot.rotate(oc.sep_r_b[j]) - sa.delta_rot.rotate(oc.sep_r_a[j]));
             let sep = oc.base_sep[j] + ds.dot(n);
             let bias = if sep > 0.0 { sep * inv_h } else { 0.0 };
             let rn_a = r_a.perp_dot(n);

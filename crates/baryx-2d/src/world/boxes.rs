@@ -65,14 +65,16 @@ impl Rect {
     }
 }
 
+const SIDE_CLIP_TOL: f32 = 1.0e-5;
+
 #[inline(always)]
 fn clip(edge: &mut [(Vec2, usize); 2], n: Vec2, limit: f32) -> bool {
     let a = n.dot(edge[0].0) - limit;
     let b = n.dot(edge[1].0) - limit;
-    if a <= 0. && b <= 0. {
+    if a <= SIDE_CLIP_TOL && b <= SIDE_CLIP_TOL {
         return true;
     }
-    if a * b >= 0. {
+    if (a > SIDE_CLIP_TOL) == (b > SIDE_CLIP_TOL) {
         return false;
     }
     let t = if abs_f32(a - b) > 1.0e-20 {
@@ -81,7 +83,7 @@ fn clip(edge: &mut [(Vec2, usize); 2], n: Vec2, limit: f32) -> bool {
         0.5
     };
     let hit = edge[0].0 + (edge[1].0 - edge[0].0) * t;
-    if a > 0. {
+    if a > SIDE_CLIP_TOL {
         edge.swap(0, 1);
     }
     edge[1].0 = hit;

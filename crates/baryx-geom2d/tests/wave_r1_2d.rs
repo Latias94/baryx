@@ -3,8 +3,9 @@
 
 use baryx_foundation::math::{Rot2, Transform2, Vec2};
 use baryx_geom2d::{
-    Box2d, Capsule2d, ChainSegment2d, Circle2d, ConstraintPlane2d, FeatureId, Shape2d,
-    ShapeCastHit2d, ShapeCastStatus2d, collide_shapes_2d, query::RayDirection2d, solve_planes_2d,
+    Box2d, Capsule2d, ChainSegment2d, Circle2d, ConstraintPlane2d, ConvexPolygon2d, FeatureId,
+    Shape2d, ShapeCastHit2d, ShapeCastStatus2d, collide_shapes_2d, query::RayDirection2d,
+    solve_planes_2d,
 };
 
 fn at(p: Vec2) -> Transform2 {
@@ -299,4 +300,195 @@ fn m4_p1_7_and_p2_2_scale_invariant_ray_and_initial_overlap_status() {
         ShapeCastHit2d::from_manifold(&m, 0, Transform2::default(), at(Vec2::new(0.9, 0.0)), 0)
             .unwrap();
     assert_eq!(cast_hit.status, ShapeCastStatus2d::InitialOverlap);
+}
+
+#[test]
+fn cpr_p1_3_shallow_angle_intersecting_capsules_detected() {
+    // Exact Codex CPR-P1-3 repro: segments cross at (0, 0) with sin(angle) ~= 9.54e-7,
+    // while endpoints are 0.0078125m apart (> sum of radii 0.006m).
+    let cap_a = Shape2d::Capsule(
+        Capsule2d::try_from_segment(Vec2::new(-8192.0, 0.0), Vec2::new(8192.0, 0.0), 0.003)
+            .unwrap(),
+    );
+    let cap_b = Shape2d::Capsule(
+        Capsule2d::try_from_segment(
+            Vec2::new(-8192.0, -0.007_812_5),
+            Vec2::new(8192.0, 0.007_812_5),
+            0.003,
+        )
+        .unwrap(),
+    );
+    let m = collide_shapes_2d(
+        &cap_a,
+        Transform2::default(),
+        &cap_b,
+        Transform2::default(),
+        0.0,
+    );
+    assert!(
+        m.point_count >= 1,
+        "shallow intersecting capsules must produce non-empty manifold"
+    );
+    assert!(
+        m.points[0].separation < 0.0,
+        "intersecting capsules must have negative separation, got {}",
+        m.points[0].separation
+    );
+    assert!(m.normal.is_finite() && (m.normal.length() - 1.0).abs() < 1.0e-4);
+
+    // Parallel non-crossing capsules still emit 2 symmetric resting points.
+    let par_b = Shape2d::Capsule(
+        Capsule2d::try_from_segment(Vec2::new(-10.0, 0.005), Vec2::new(10.0, 0.005), 0.003)
+            .unwrap(),
+    );
+    let par_a = Shape2d::Capsule(
+        Capsule2d::try_from_segment(Vec2::new(-10.0, 0.0), Vec2::new(10.0, 0.0), 0.003).unwrap(),
+    );
+    let m_par = collide_shapes_2d(
+        &par_a,
+        Transform2::default(),
+        &par_b,
+        Transform2::default(),
+        0.02,
+    );
+    assert_eq!(m_par.point_count, 2);
+}
+
+#[test]
+fn np_02_degenerate_chain_ghosts_behave_as_convex_end_caps() {
+    // Box2D DegenerateGhostTest (#1016/#1058): test both try_new and raw struct literal.
+    let raw = ChainSegment2d {
+        ghost1: Vec2::new(0.0, 0.0),
+        a: Vec2::new(0.0, 0.0),
+        b: Vec2::new(4.0, 0.0),
+        ghost2: Vec2::new(4.0, 0.0),
+    };
+    let created = ChainSegment2d::try_new(raw.ghost1, raw.a, raw.b, raw.ghost2).unwrap();
+    assert!((created.ghost1 - created.a).length() > 0.005);
+    assert!((created.ghost2 - created.b).length() > 0.005);
+
+    let circle = Shape2d::Circle(Circle2d::try_new(0.5).unwrap());
+    let bx = Shape2d::Box(Box2d::try_new(Vec2::new(0.25, 0.25)).unwrap());
+
+    for seg in [raw, created] {
+        let chain = Shape2d::ChainSegment(seg);
+
+        // Circle probes at both ends return 1 point with outward diagonal normals.
+        let c_left = collide_shapes_2d(
+            &chain,
+            Transform2::default(),
+            &circle,
+            at(Vec2::new(-0.3, 0.2)),
+            0.02,
+        );
+        assert_eq!(c_left.point_count, 1);
+        assert!(c_left.normal.x < -0.5 && c_left.normal.y > 0.3);
+
+        let c_right = collide_shapes_2d(
+            &chain,
+            Transform2::default(),
+            &circle,
+            at(Vec2::new(4.3, 0.2)),
+            0.02,
+        );
+        assert_eq!(c_right.point_count, 1);
+        assert!(c_right.normal.x > 0.5 && c_right.normal.y > 0.3);
+
+        // Box probes at both ends deflect off diagonal corner normals (not dropped or snapped to +Y).
+        let b_left = collide_shapes_2d(
+            &chain,
+            Transform2::default(),
+            &bx,
+            at(Vec2::new(-0.26, 0.26)),
+            0.02,
+        );
+        assert!(b_left.point_count >= 1);
+        assert!(
+            b_left.normal.x < -0.5,
+            "expected outward left corner normal, got {:?}",
+            b_left.normal
+        );
+
+        let b_right = collide_shapes_2d(
+            &chain,
+            Transform2::default(),
+            &bx,
+            at(Vec2::new(4.26, 0.26)),
+            0.02,
+        );
+        assert!(b_right.point_count >= 1);
+        assert!(
+            b_right.normal.x > 0.5,
+            "expected outward right corner normal, got {:?}",
+            b_right.normal
+        );
+
+        // Underside remains strictly one-sided.
+        let under = collide_shapes_2d(
+            &chain,
+            Transform2::default(),
+            &circle,
+            at(Vec2::new(2.0, -0.3)),
+            0.02,
+        );
+        assert_eq!(under.point_count, 0);
+    }
+}
+
+#[test]
+fn np_04_aligned_boxes_retain_two_contact_points_under_tiny_offset() {
+    let bx = Shape2d::Box(Box2d::try_new(Vec2::new(0.5, 0.5)).unwrap());
+    for dx in [0.0f32, 1.0e-7, -1.0e-7, 1.0e-5, -1.0e-5] {
+        for y in [1.0f32, 1.015] {
+            let m = collide_shapes_2d(&bx, Transform2::default(), &bx, at(Vec2::new(dx, y)), 0.02);
+            assert_eq!(
+                m.point_count, 2,
+                "aligned boxes at dx={dx}, y={y} collapsed to {} points",
+                m.point_count
+            );
+            assert!(m.normal.y > 0.9999 && m.normal.x.abs() < 1.0e-5);
+        }
+    }
+}
+
+#[test]
+fn np_06_convex_polygon_f64_inertia_resists_slender_and_far_offset_cancellation() {
+    // 1. Box2D #756 slender offset triangle: length 50m, thickness 0.008m, offset (-71.27, 36.0).
+    let tri_pts = [
+        Vec2::new(-71.27, 36.0),
+        Vec2::new(-71.27 + 50.0, 36.0),
+        Vec2::new(-71.27 + 25.0, 36.008),
+    ];
+    let tri = ConvexPolygon2d::try_from_points(&tri_pts, 0.0).unwrap();
+    let mp_tri = Shape2d::Polygon(tri).compute_mass_properties(1.0);
+    // Exact analytical f64 inertia of isosceles triangle (b=50, h=0.008, m=0.2):
+    // I_com = m * (b^2 / 24 + h^2 / 18) = 0.2 * (2500/24 + 6.4e-5/18) ~= 20.83333404.
+    let expected_tri_mass = 0.2f64;
+    let expected_tri_i = expected_tri_mass * ((50.0f64 * 50.0) / 24.0 + (0.008f64 * 0.008) / 18.0);
+    assert!((f64::from(mp_tri.mass) - expected_tri_mass).abs() / expected_tri_mass < 1.0e-3);
+    assert!(
+        (f64::from(mp_tri.inertia) - expected_tri_i).abs() / expected_tri_i < 1.0e-3,
+        "slender offset triangle inertia cancelled: got {}, expected {}",
+        mp_tri.inertia,
+        expected_tri_i
+    );
+
+    // 2. Box2D #1006 far-offset unit square at (1000, 1000): exact I = 1/6.
+    let sq_pts = [
+        Vec2::new(999.5, 999.5),
+        Vec2::new(1000.5, 999.5),
+        Vec2::new(1000.5, 1000.5),
+        Vec2::new(999.5, 1000.5),
+    ];
+    let sq = ConvexPolygon2d::try_from_points(&sq_pts, 0.0).unwrap();
+    let mp_sq = Shape2d::Polygon(sq).compute_mass_properties(1.0);
+    let expected_sq_i = 1.0f64 / 6.0;
+    assert!((mp_sq.mass - 1.0).abs() < 1.0e-5);
+    assert!((mp_sq.center - Vec2::new(1000.0, 1000.0)).length() < 1.0e-4);
+    assert!(
+        (f64::from(mp_sq.inertia) - expected_sq_i).abs() / expected_sq_i < 1.0e-3,
+        "far-offset square inertia cancelled: got {}, expected {}",
+        mp_sq.inertia,
+        expected_sq_i
+    );
 }

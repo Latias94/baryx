@@ -210,7 +210,8 @@ pub struct ChainSegment2d {
 }
 
 impl ChainSegment2d {
-    /// Creates a validated ghost-vertex chain segment.
+    /// Creates a validated ghost-vertex chain segment, sanitizing degenerate end ghosts
+    /// (`ghost1 == a` / `ghost2 == b`) into perpendicular convex end caps.
     pub fn try_new(ghost1: Vec2, a: Vec2, b: Vec2, ghost2: Vec2) -> Result<Self, PhysicsError> {
         let c = Self {
             ghost1,
@@ -219,7 +220,7 @@ impl ChainSegment2d {
             ghost2,
         };
         c.validate()?;
-        Ok(c)
+        Ok(c.sanitized())
     }
 
     /// Re-validates all four vertices and active segment length.
@@ -235,6 +236,24 @@ impl ChainSegment2d {
             return Err(PhysicsError::DegenerateShape);
         }
         Ok(())
+    }
+
+    /// Returns a copy whose degenerate ghost vertices (`|a - ghost1|^2 <= 1e-10` or
+    /// `|ghost2 - b|^2 <= 1e-10`) are replaced with perpendicular convex end caps
+    /// (`a - outward_normal`, `b - outward_normal`, matching Box2D v3 `b2FixGhostVertices`).
+    #[inline]
+    pub fn sanitized(mut self) -> Self {
+        const DEGENERATE_GHOST_TOL_SQ: f32 = 1.0e-10;
+        let out_n = self.outward_normal();
+        if out_n != Vec2::ZERO {
+            if (self.a - self.ghost1).length_squared() <= DEGENERATE_GHOST_TOL_SQ {
+                self.ghost1 = self.a - out_n;
+            }
+            if (self.ghost2 - self.b).length_squared() <= DEGENERATE_GHOST_TOL_SQ {
+                self.ghost2 = self.b - out_n;
+            }
+        }
+        self
     }
 
     /// Outward surface normal (left-hand perpendicular of `b - a`).
@@ -603,32 +622,48 @@ impl Shape2d {
                 if verts.len() < 3 {
                     return MassProperties2d::default();
                 }
-                let mut area = 0.0f32;
-                let mut center = Vec2::ZERO;
-                let mut i_origin = 0.0f32;
-                let ref_p = verts[0];
+                // Pass 1: accumulate area and centroid relative to `verts[0]` in `f64`.
+                let mut area = 0.0f64;
+                let mut cx = 0.0f64;
+                let mut cy = 0.0f64;
+                let ref_x = f64::from(verts[0].x);
+                let ref_y = f64::from(verts[0].y);
                 for i in 0..verts.len() {
-                    let e1 = verts[i] - ref_p;
-                    let e2 = verts[(i + 1) % verts.len()] - ref_p;
-                    let cross = e1.perp_dot(e2);
+                    let e1x = f64::from(verts[i].x) - ref_x;
+                    let e1y = f64::from(verts[i].y) - ref_y;
+                    let next = verts[(i + 1) % verts.len()];
+                    let e2x = f64::from(next.x) - ref_x;
+                    let e2y = f64::from(next.y) - ref_y;
+                    let cross = (e1x * e2y) - (e1y * e2x);
                     let tri_area = 0.5 * cross;
                     area += tri_area;
-                    center += (e1 + e2) * (tri_area * (1.0 / 3.0));
-                    let ix = (e1.x * e1.x) + (e1.x * e2.x) + (e2.x * e2.x);
-                    let iy = (e1.y * e1.y) + (e1.y * e2.y) + (e2.y * e2.y);
-                    i_origin += (cross * (1.0 / 12.0)) * (ix + iy);
+                    let w = tri_area * (1.0 / 3.0);
+                    cx += (e1x + e2x) * w;
+                    cy += (e1y + e2y) * w;
                 }
                 if area <= 1.0e-8 {
                     return MassProperties2d::default();
                 }
-                let local_c = center * (1.0 / area);
-                let world_c = ref_p + local_c;
-                let mass = density * area;
-                // Parallel-axis shift from `ref_p` to `world_c`.
-                let inertia = max_f32(
-                    density * i_origin - mass * local_c.length_squared(),
-                    1.0e-6 * mass,
-                );
+                let local_cx = cx / area;
+                let local_cy = cy / area;
+                // Pass 2: integrate central second moment directly about the centroid in `f64`
+                // so every convex-fan term is strictly positive with zero parallel-axis cancellation.
+                let mut i_com = 0.0f64;
+                for i in 0..verts.len() {
+                    let p1x = (f64::from(verts[i].x) - ref_x) - local_cx;
+                    let p1y = (f64::from(verts[i].y) - ref_y) - local_cy;
+                    let next = verts[(i + 1) % verts.len()];
+                    let p2x = (f64::from(next.x) - ref_x) - local_cx;
+                    let p2y = (f64::from(next.y) - ref_y) - local_cy;
+                    let cross = (p1x * p2y) - (p1y * p2x);
+                    let ix = (p1x * p1x) + (p1x * p2x) + (p2x * p2x);
+                    let iy = (p1y * p1y) + (p1y * p2y) + (p2y * p2y);
+                    i_com += (cross * (1.0 / 12.0)) * (ix + iy);
+                }
+                let dens = f64::from(density);
+                let mass = (dens * area) as f32;
+                let inertia = max_f32((dens * i_com) as f32, 1.0e-6 * mass);
+                let world_c = Vec2::new((ref_x + local_cx) as f32, (ref_y + local_cy) as f32);
                 MassProperties2d {
                     mass,
                     inv_mass: 1.0 / mass,
