@@ -145,7 +145,7 @@ pub use world::{BuoyancySurface3dF64, World3dF64, World3dF64CoreCheckpoint, Worl
 /// ```
 mod private_records {}
 
-pub use baryx_core::{DebugColorMode, DebugDrawFlags, SensorMode};
+pub use baryx_core::{DebugColorMode, DebugDrawFlags, DebugShapeMode, SensorMode};
 /// Common world, descriptor and query types for host applications.
 pub mod prelude {
     pub use crate::*;

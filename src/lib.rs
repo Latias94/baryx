@@ -126,10 +126,12 @@ mod wave4b_reexport_tests {
     #[test]
     fn root_exposes_debug_draw_stats_profile_and_diff_apis() {
         let _: crate::core::DebugColorMode = crate::core::DebugColorMode::MotionType;
+        let _: crate::core::DebugShapeMode = crate::core::DebugShapeMode::Solid;
         let _: crate::core::DebugDrawFlags = crate::core::DebugDrawFlags::ALL;
         #[cfg(feature = "2d")]
         {
             let _: crate::d2::DebugColorMode = crate::d2::DebugColorMode::Island;
+            let _: crate::d2::DebugShapeMode = crate::d2::DebugShapeMode::SolidWithWireframe;
             let _ = ::core::any::type_name::<crate::d2::StepProfile2d>();
             let _ = ::core::any::type_name::<crate::d2::WorldStats2d>();
             let _ = ::core::any::type_name::<crate::d2::WorldStateDiff2d>();
@@ -148,6 +150,7 @@ mod wave4b_reexport_tests {
         #[cfg(feature = "3d")]
         {
             let _: crate::d3::DebugColorMode = crate::d3::DebugColorMode::ShapeType;
+            let _: crate::d3::DebugShapeMode = crate::d3::DebugShapeMode::Solid;
             let _ = ::core::any::type_name::<crate::d3::WorldStats3d>();
             let _ = ::core::any::type_name::<crate::d3::WorldStateDiff3d>();
             let _: fn(

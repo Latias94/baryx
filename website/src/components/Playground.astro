@@ -25,6 +25,7 @@ const { mini = false } = Astro.props;
     <span class="hint">Drag to orbit · Scroll to zoom · Click to launch</span>
     <span class="loading" role="status">Loading physics…</span>
   </div>
+  <div class="legend" aria-label="Color legend"></div>
   <div class="telemetry">
     <span>Tick <b data-tick>0</b></span>
     <span>Bodies <b data-count>0</b></span>
@@ -39,22 +40,41 @@ const { mini = false } = Astro.props;
     <button data-spawn>Spawn</button><button data-pose hidden>Enable motors</button>
   </div>
   <div class="controls debug">
-    <label class="color-mode">Color
-      <select data-color aria-label="Color mode">
-        <option value="0">Motion</option>
-        <option value="1">Sleep</option>
-        <option value="2">Island</option>
-        <option value="3">Shape</option>
-      </select>
-    </label>
-    <label title="Contact witnesses and surface normals"><input type="checkbox" value="1" /> Contacts</label>
-    <label title="Contact normal impulse arrows"><input type="checkbox" value="32" /> Impulses</label>
-    <label title="Body linear velocity arrows"><input type="checkbox" value="8" /> Velocities</label>
-    <label title="Joint angular arcs, rails, and swing cones"><input type="checkbox" value="16" /> Limits</label>
-    <label title="Color contacts and joints by solver graph color"><input type="checkbox" value="64" /> Graph</label>
-    <label title="Center-of-mass local axes"><input type="checkbox" value="128" /> COM</label>
-    <label title="Tight shape AABBs"><input type="checkbox" value="2" /> AABBs</label>
-    <label title="Broadphase 4-wide BVH bounds"><input type="checkbox" value="4" /> BVH</label>
+    <div class="debug-row debug-primary">
+      <label class="mode-select">View
+        <select data-view aria-label="View mode">
+          <option value="1" selected>Solid</option>
+          <option value="2">X-Ray</option>
+          <option value="0">Wire</option>
+        </select>
+      </label>
+      <label class="mode-select color-mode">Color
+        <select data-color aria-label="Color mode">
+          <option value="0" selected>Motion</option>
+          <option value="1">Sleep</option>
+          <option value="2">Island</option>
+          <option value="3">Shape</option>
+        </select>
+      </label>
+      <div class="presets" role="group" aria-label="Diagnostic presets">
+        <button type="button" data-preset="clean" class="active" aria-pressed="true">Clean</button>
+        <button type="button" data-preset="contacts" aria-pressed="false">Contacts</button>
+        <button type="button" data-preset="islands" aria-pressed="false">Islands</button>
+        <button type="button" data-preset="joints" aria-pressed="false">Joints</button>
+        <button type="button" data-preset="broadphase" aria-pressed="false">Broadphase</button>
+      </div>
+    </div>
+    <div class="debug-row debug-layers">
+      <label title="Rigid body and virtual scene geometry"><input type="checkbox" data-bodies checked /> Bodies</label>
+      <label title="Contact witnesses and surface normals"><input type="checkbox" value="1" /> Contacts</label>
+      <label title="Contact normal impulse arrows"><input type="checkbox" value="32" /> Impulses</label>
+      <label title="Body linear velocity arrows"><input type="checkbox" value="8" /> Velocities</label>
+      <label title="Joint angular arcs, rails, and swing cones"><input type="checkbox" value="16" /> Limits</label>
+      <label title="Color contacts and joints by solver graph color"><input type="checkbox" value="64" /> Graph</label>
+      <label title="Center-of-mass local axes"><input type="checkbox" value="128" /> COM</label>
+      <label title="Tight shape AABBs"><input type="checkbox" value="2" /> AABBs</label>
+      <label title="Broadphase 4-wide BVH bounds"><input type="checkbox" value="4" /> BVH</label>
+    </div>
   </div>
   <div class="controls snapshot">
     <button data-capture>Capture snapshot</button><button data-restore disabled>Restore</button>

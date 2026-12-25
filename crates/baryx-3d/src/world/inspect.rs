@@ -9,6 +9,10 @@ pub trait DebugDraw3d {
     fn line(&mut self, a: Vec3, b: Vec3, color: u32);
     /// Draw a marker with a screen-space diameter.
     fn point(&mut self, p: Vec3, size: f32, color: u32);
+    /// Draw a counter-clockwise solid triangle in world units (outward normal = `(b - a).cross(c - a)`).
+    ///
+    /// Default is a no-op so wireframe-only sinks do not need to implement solid shading.
+    fn triangle(&mut self, _a: Vec3, _b: Vec3, _c: Vec3, _color: u32) {}
 }
 
 /// Live entity, constraint, island, broadphase, and streaming counters for a 3D world.
@@ -359,7 +363,8 @@ impl<P: WorldPos3> World3dCore<P> {
                 }
                 let b = self.s.sim(slot);
                 let p = b.position.sub_to_f32(origin);
-                if flags.bodies && point_in_bounds_3d(clip, p) {
+                if flags.bodies && flags.shape_mode.draws_wireframe() && point_in_bounds_3d(clip, p)
+                {
                     sink.point(p, 3.0, self.body_color(slot, b.id, flags.color_mode));
                 }
                 let com = b.com().sub_to_f32(origin);
@@ -403,14 +408,25 @@ impl<P: WorldPos3> World3dCore<P> {
                         draw_bounds_3d(shape_aabb, BOUNDS, sink);
                     }
                 }
-                let draw_wire = if d.is_sensor {
+                let draw_shape = if d.is_sensor {
                     flags.sensors
                 } else {
                     flags.bodies
                 };
-                if draw_wire {
+                if draw_shape {
                     let color = self.shape_color(slot, id, &d.shape, d.is_sensor, flags.color_mode);
-                    wire(&d.shape, tf, color, sink);
+                    if flags.shape_mode.draws_solid() {
+                        solid_3d(
+                            &d.shape,
+                            tf,
+                            color,
+                            !flags.shape_mode.draws_wireframe(),
+                            sink,
+                        );
+                    }
+                    if flags.shape_mode.draws_wireframe() {
+                        wire(&d.shape, tf, color, sink);
+                    }
                 }
             });
         }
@@ -622,7 +638,18 @@ impl<P: WorldPos3> World3dCore<P> {
                     tf.p += rel_origin;
                     let aabb = desc.shape.compute_aabb(tf);
                     if aabb_in_bounds_3d(clip, aabb) {
-                        wire(&desc.shape, tf, bone_color, sink);
+                        if flags.shape_mode.draws_solid() {
+                            solid_3d(
+                                &desc.shape,
+                                tf,
+                                bone_color,
+                                !flags.shape_mode.draws_wireframe(),
+                                sink,
+                            );
+                        }
+                        if flags.shape_mode.draws_wireframe() {
+                            wire(&desc.shape, tf, bone_color, sink);
+                        }
                     }
                 }
             }
@@ -873,6 +900,309 @@ fn ring(c: Vec3, x: Vec3, y: Vec3, line: &mut impl FnMut(Vec3, Vec3)) {
         last = p;
     }
 }
+fn solid_3d(
+    shape: &Shape3d,
+    tf: Transform3,
+    color: u32,
+    halfspace_normal_line: bool,
+    sink: &mut dyn DebugDraw3d,
+) {
+    let mut tri = |a: Vec3, b: Vec3, c: Vec3| {
+        sink.triangle(
+            tf.transform_point(a),
+            tf.transform_point(b),
+            tf.transform_point(c),
+            color,
+        );
+    };
+    match shape {
+        Shape3d::Scaled(s) => solid_3d(s.shape(), tf, color, halfspace_normal_line, sink),
+        Shape3d::HalfSpace(h) => {
+            let p = h.normal * h.offset;
+            let x = h
+                .normal
+                .cross(if abs_f32(h.normal.x) < 0.9 {
+                    Vec3::X
+                } else {
+                    Vec3::Z
+                })
+                .normalize_or_zero();
+            let y = h.normal.cross(x);
+            let steps = 16usize;
+            let r = 2.0_f32;
+            let mut prev = p + x * r;
+            for i in 1..=steps {
+                let (s, c) = sin_cos(i as f32 * (TAU / steps as f32));
+                let next = p + (x * c + y * s) * r;
+                tri(p, prev, next);
+                prev = next;
+            }
+            if halfspace_normal_line {
+                sink.line(
+                    tf.transform_point(p),
+                    tf.transform_point(p + h.normal),
+                    color,
+                );
+            }
+        }
+        Shape3d::Box(b) => {
+            let h = b.half_extents;
+            let v = [
+                Vec3::new(-h.x, -h.y, -h.z),
+                Vec3::new(h.x, -h.y, -h.z),
+                Vec3::new(h.x, h.y, -h.z),
+                Vec3::new(-h.x, h.y, -h.z),
+                Vec3::new(-h.x, -h.y, h.z),
+                Vec3::new(h.x, -h.y, h.z),
+                Vec3::new(h.x, h.y, h.z),
+                Vec3::new(-h.x, h.y, h.z),
+            ];
+            for [i0, i1, i2, i3] in [
+                [4, 5, 6, 7], // +Z
+                [1, 0, 3, 2], // -Z
+                [5, 1, 2, 6], // +X
+                [0, 4, 7, 3], // -X
+                [7, 6, 2, 3], // +Y
+                [0, 1, 5, 4], // -Y
+            ] {
+                tri(v[i0], v[i1], v[i2]);
+                tri(v[i0], v[i2], v[i3]);
+            }
+        }
+        Shape3d::Sphere(s) => {
+            let rings = 6usize;
+            let sectors = 12usize;
+            let top = s.center + Vec3::Y * s.radius;
+            let bot = s.center - Vec3::Y * s.radius;
+            let pt = |ring: usize, sec: usize| -> Vec3 {
+                let lat = -0.5 * PI + PI * (ring as f32 / rings as f32);
+                let (sl, cl) = sin_cos(lat);
+                let lon = (sec % sectors) as f32 * (TAU / sectors as f32);
+                let (so, co) = sin_cos(lon);
+                s.center + Vec3::new(cl * co, sl, cl * so) * s.radius
+            };
+            for r in 0..rings {
+                for sec in 0..sectors {
+                    let next = (sec + 1) % sectors;
+                    if r == 0 {
+                        tri(bot, pt(1, sec), pt(1, next));
+                    } else if r + 1 == rings {
+                        tri(pt(r, sec), top, pt(r, next));
+                    } else {
+                        let p00 = pt(r, sec);
+                        let p01 = pt(r, next);
+                        let p10 = pt(r + 1, sec);
+                        let p11 = pt(r + 1, next);
+                        tri(p00, p10, p11);
+                        tri(p00, p11, p01);
+                    }
+                }
+            }
+        }
+        Shape3d::Cylinder(c) => {
+            let sectors = 12usize;
+            let top = Vec3::Y * c.half_height;
+            let bot = -Vec3::Y * c.half_height;
+            let ring_pt = |y: f32, sec: usize| -> Vec3 {
+                let (so, co) = sin_cos((sec % sectors) as f32 * (TAU / sectors as f32));
+                Vec3::new(co * c.radius, y, so * c.radius)
+            };
+            for sec in 0..sectors {
+                let next = (sec + 1) % sectors;
+                let b0 = ring_pt(-c.half_height, sec);
+                let b1 = ring_pt(-c.half_height, next);
+                let t0 = ring_pt(c.half_height, sec);
+                let t1 = ring_pt(c.half_height, next);
+                tri(b0, t0, t1);
+                tri(b0, t1, b1);
+                tri(top, t1, t0);
+                tri(bot, b0, b1);
+            }
+        }
+        Shape3d::Capsule(c) => {
+            if c.a == c.b {
+                return solid_3d(
+                    &Shape3d::Sphere(Sphere3d {
+                        center: c.a,
+                        radius: c.radius,
+                    }),
+                    tf,
+                    color,
+                    halfspace_normal_line,
+                    sink,
+                );
+            }
+            let axis = (c.b - c.a).normalize_or_zero();
+            let x = axis
+                .cross(if abs_f32(axis.x) < 0.9 {
+                    Vec3::X
+                } else {
+                    Vec3::Z
+                })
+                .normalize_or_zero();
+            let y = axis.cross(x);
+            let sectors = 12usize;
+            let cap_bands = 3usize;
+            let r = c.radius;
+            let dir = |sec: usize| -> Vec3 {
+                let (s, co) = sin_cos((sec % sectors) as f32 * (TAU / sectors as f32));
+                x * co + y * s
+            };
+            let cap_pt = |center: Vec3, pole: Vec3, band: usize, sec: usize| -> Vec3 {
+                let lat = (band as f32 / cap_bands as f32) * (0.5 * PI);
+                let (sl, cl) = sin_cos(lat);
+                center + (dir(sec) * cl + pole * sl) * r
+            };
+            let top_pole = c.b + axis * r;
+            let bot_pole = c.a - axis * r;
+            for sec in 0..sectors {
+                let next = (sec + 1) % sectors;
+                let a0 = c.a + dir(sec) * r;
+                let a1 = c.a + dir(next) * r;
+                let b0 = c.b + dir(sec) * r;
+                let b1 = c.b + dir(next) * r;
+                tri(a0, a1, b1);
+                tri(a0, b1, b0);
+                // Top hemisphere (+axis)
+                for band in 0..cap_bands {
+                    let p00 = cap_pt(c.b, axis, band, sec);
+                    let p01 = cap_pt(c.b, axis, band, next);
+                    if band + 1 == cap_bands {
+                        tri(p00, p01, top_pole);
+                    } else {
+                        let p10 = cap_pt(c.b, axis, band + 1, sec);
+                        let p11 = cap_pt(c.b, axis, band + 1, next);
+                        tri(p00, p01, p11);
+                        tri(p00, p11, p10);
+                    }
+                }
+                // Bottom hemisphere (-axis)
+                for band in 0..cap_bands {
+                    let hi0 = cap_pt(c.a, -axis, band, sec);
+                    let hi1 = cap_pt(c.a, -axis, band, next);
+                    if band + 1 == cap_bands {
+                        tri(bot_pole, hi1, hi0);
+                    } else {
+                        let lo0 = cap_pt(c.a, -axis, band + 1, sec);
+                        let lo1 = cap_pt(c.a, -axis, band + 1, next);
+                        tri(lo0, lo1, hi1);
+                        tri(lo0, hi1, hi0);
+                    }
+                }
+            }
+        }
+        Shape3d::TaperedCapsule(c) => {
+            let v = c.b - c.a;
+            let length = v.length();
+            let dr = c.radius_b - c.radius_a;
+            if length <= abs_f32(dr) {
+                let (center, radius) = if dr > 0.0 {
+                    (c.b, c.radius_b)
+                } else {
+                    (c.a, c.radius_a)
+                };
+                return solid_3d(
+                    &Shape3d::Sphere(Sphere3d { center, radius }),
+                    tf,
+                    color,
+                    halfspace_normal_line,
+                    sink,
+                );
+            }
+            let axis = v.normalize_or_zero();
+            let x = axis
+                .cross(if abs_f32(axis.x) < 0.9 {
+                    Vec3::X
+                } else {
+                    Vec3::Z
+                })
+                .normalize_or_zero();
+            let y = axis.cross(x);
+            let k = dr / length;
+            let s = sqrt_f32(max_f32(0.0, 1.0 - k * k));
+            let sectors = 12usize;
+            let cap_bands = 3usize;
+            let tang_n = |sec: usize| -> Vec3 {
+                let (sn, cn) = sin_cos((sec % sectors) as f32 * (TAU / sectors as f32));
+                (x * cn + y * sn) * s - axis * k
+            };
+            let cap_pt = |center: Vec3, r: f32, pole: Vec3, band: usize, sec: usize| -> Vec3 {
+                let t = band as f32 / cap_bands as f32;
+                let n = tang_n(sec);
+                center + (n * (1.0 - t) + pole * t).normalize_or_zero() * r
+            };
+            let top_pole = c.b + axis * c.radius_b;
+            let bot_pole = c.a - axis * c.radius_a;
+            for sec in 0..sectors {
+                let next = (sec + 1) % sectors;
+                let a0 = c.a + tang_n(sec) * c.radius_a;
+                let a1 = c.a + tang_n(next) * c.radius_a;
+                let b0 = c.b + tang_n(sec) * c.radius_b;
+                let b1 = c.b + tang_n(next) * c.radius_b;
+                tri(a0, a1, b1);
+                tri(a0, b1, b0);
+                // Top cap (+axis)
+                for band in 0..cap_bands {
+                    let p00 = cap_pt(c.b, c.radius_b, axis, band, sec);
+                    let p01 = cap_pt(c.b, c.radius_b, axis, band, next);
+                    if band + 1 == cap_bands {
+                        tri(p00, p01, top_pole);
+                    } else {
+                        let p10 = cap_pt(c.b, c.radius_b, axis, band + 1, sec);
+                        let p11 = cap_pt(c.b, c.radius_b, axis, band + 1, next);
+                        tri(p00, p01, p11);
+                        tri(p00, p11, p10);
+                    }
+                }
+                // Bottom cap (-axis)
+                for band in 0..cap_bands {
+                    let hi0 = cap_pt(c.a, c.radius_a, -axis, band, sec);
+                    let hi1 = cap_pt(c.a, c.radius_a, -axis, band, next);
+                    if band + 1 == cap_bands {
+                        tri(bot_pole, hi1, hi0);
+                    } else {
+                        let lo0 = cap_pt(c.a, c.radius_a, -axis, band + 1, sec);
+                        let lo1 = cap_pt(c.a, c.radius_a, -axis, band + 1, next);
+                        tri(lo0, lo1, hi1);
+                        tri(lo0, hi1, hi0);
+                    }
+                }
+            }
+        }
+        Shape3d::ConvexHull(h) => {
+            let verts = h.vertices();
+            for fi in 0..h.faces().len() {
+                let mut it = h.face_vertex_indices(fi);
+                let Some(i0) = it.next() else { continue };
+                let Some(mut prev) = it.next() else { continue };
+                let v0 = verts[i0 as usize];
+                for cur in it {
+                    tri(v0, verts[prev as usize], verts[cur as usize]);
+                    prev = cur;
+                }
+            }
+        }
+        Shape3d::TriMesh(m) => {
+            for face in m.indices() {
+                let [a, b, c] = face.map(|i| m.vertices()[i as usize]);
+                tri(a, b, c);
+            }
+        }
+        Shape3d::Voxels(v) => v.visit_triangles(|_, [a, b, c]| tri(a, b, c)),
+        Shape3d::HeightField(h) => {
+            for z in 0..h.rows().saturating_sub(1) {
+                for x in 0..h.cols().saturating_sub(1) {
+                    for t in 0..2 {
+                        if let Some([a, b, c]) = h.triangle(x, z, t) {
+                            tri(a, b, c);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn wire(shape: &Shape3d, tf: Transform3, color: u32, sink: &mut dyn DebugDraw3d) {
     let mut line = |a, b| sink.line(tf.transform_point(a), tf.transform_point(b), color);
     match shape {

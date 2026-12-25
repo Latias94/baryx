@@ -14,6 +14,10 @@ pub trait DebugDraw2d {
     fn line(&mut self, a: Vec2, b: Vec2, color: u32);
     /// Draw a marker with a screen-space diameter.
     fn point(&mut self, p: Vec2, size: f32, color: u32);
+    /// Draw a counter-clockwise solid triangle in world units.
+    ///
+    /// Default is a no-op so wireframe-only sinks do not need to implement solid fills.
+    fn triangle(&mut self, _a: Vec2, _b: Vec2, _c: Vec2, _color: u32) {}
 }
 
 /// Live entity, constraint, island, and broadphase counters for a 2D world.
@@ -326,7 +330,7 @@ impl World2d {
                     continue;
                 }
                 let p = body_pos(i);
-                if flags.bodies && point_in_bounds(clip, p) {
+                if flags.bodies && flags.shape_mode.draws_wireframe() && point_in_bounds(clip, p) {
                     sink.point(p, 3.0, self.body_color(i, flags.color_mode));
                 }
                 let com = p + b.transform.q.rotate(b.local_center);
@@ -365,14 +369,25 @@ impl World2d {
                 if flags.aabbs {
                     draw_bounds(shape_aabb, BOUNDS, sink);
                 }
-                let draw_wire = if s.is_sensor {
+                let draw_shape = if s.is_sensor {
                     flags.sensors
                 } else {
                     flags.bodies
                 };
-                if draw_wire {
+                if draw_shape {
                     let color = self.shape_color(bi, &s.shape, s.is_sensor, flags.color_mode);
-                    wire_2d(&s.shape, tf, color, sink);
+                    if flags.shape_mode.draws_solid() {
+                        solid_2d(
+                            &s.shape,
+                            tf,
+                            color,
+                            !flags.shape_mode.draws_wireframe(),
+                            sink,
+                        );
+                    }
+                    if flags.shape_mode.draws_wireframe() {
+                        wire_2d(&s.shape, tf, color, sink);
+                    }
                 }
             }
         }
@@ -676,6 +691,85 @@ fn draw_joint_limits_2d(
             sink.line(hi - perp, hi + perp, JOINT_LIMIT);
         }
         _ => {}
+    }
+}
+
+fn solid_2d(
+    shape: &Shape2d,
+    tf: Transform2,
+    color: u32,
+    segment_fallback: bool,
+    sink: &mut dyn DebugDraw2d,
+) {
+    let point = |p: Vec2| tf.p + tf.q.rotate(p);
+    let mut tri = |a: Vec2, b: Vec2, c: Vec2| sink.triangle(point(a), point(b), point(c), color);
+    match shape {
+        Shape2d::Scaled(s) => solid_2d(s.shape(), tf, color, segment_fallback, sink),
+        Shape2d::Box(b) => polygon_fan_2d(b.to_polygon().vertices(), &mut tri),
+        Shape2d::Polygon(p) => polygon_fan_2d(p.vertices(), &mut tri),
+        Shape2d::Segment(s) => {
+            if segment_fallback {
+                sink.line(point(s.a), point(s.b), color);
+            }
+        }
+        Shape2d::ChainSegment(s) => {
+            if segment_fallback {
+                sink.line(point(s.a), point(s.b), color);
+            }
+        }
+        Shape2d::Circle(c) => {
+            let steps = 24usize;
+            let mut prev = c.center + Vec2::X * c.radius;
+            for i in 1..=steps {
+                let (s, cos) = sin_cos(i as f32 * (TAU / steps as f32));
+                let next = c.center + Vec2::new(cos, s) * c.radius;
+                tri(c.center, prev, next);
+                prev = next;
+            }
+        }
+        Shape2d::Capsule(c) => {
+            if c.a == c.b {
+                return solid_2d(
+                    &Shape2d::Circle(baryx_geom2d::Circle2d {
+                        center: c.a,
+                        radius: c.radius,
+                    }),
+                    tf,
+                    color,
+                    segment_fallback,
+                    sink,
+                );
+            }
+            let x = (c.b - c.a).normalize_or_zero();
+            let y = Vec2::new(-x.y, x.x);
+            let r = c.radius;
+            let a0 = c.a - y * r;
+            let b0 = c.b - y * r;
+            let b1 = c.b + y * r;
+            let a1 = c.a + y * r;
+            tri(a0, b0, b1);
+            tri(a0, b1, a1);
+            let steps = 12usize;
+            for (center, sign) in [(c.b, 1.0_f32), (c.a, -1.0_f32)] {
+                let mut prev = center - y * (r * sign);
+                for i in 1..=steps {
+                    let (s, cos) = sin_cos(i as f32 * (core::f32::consts::PI / steps as f32));
+                    let next = center + (x * s - y * cos) * (r * sign);
+                    tri(center, prev, next);
+                    prev = next;
+                }
+            }
+        }
+    }
+}
+
+fn polygon_fan_2d(v: &[Vec2], tri: &mut impl FnMut(Vec2, Vec2, Vec2)) {
+    if v.len() < 3 {
+        return;
+    }
+    let v0 = v[0];
+    for pair in v[1..].windows(2) {
+        tri(v0, pair[0], pair[1]);
     }
 }
 

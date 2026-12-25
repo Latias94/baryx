@@ -6,11 +6,17 @@ import Preview from '../../../components/Preview.astro';
 
 Collect color-coded, frustum-culled immediate-mode geometry from 2D/3D worlds and gameplay extensions, plus zero-allocation simulation counters and step profiles.
 
-<Preview name="ecs_custom_scheduler" flow="Color mode + layers|Cull to frustum|Project to pixels" />
+<Preview name="ecs_custom_scheduler" flow="Color & shape mode|Cull to frustum|Project to pixels" />
 
-## Pick a color mode and layers
+## Pick a shape mode, color mode, and layers
 
-`DebugDrawFlags` selects both a palette (`DebugColorMode`) and individual diagnostic layers. All colors are packed RGBA (`0xRRGGBBAA`).
+`DebugDrawFlags` selects a body rendering style (`DebugShapeMode`), a palette (`DebugColorMode`), and individual diagnostic layers. All colors are packed RGBA (`0xRRGGBBAA`).
+
+| `DebugShapeMode` | Emits for `bodies` / `sensors` |
+| --- | --- |
+| `Wireframe` *(default)* | Wireframe outlines via `line()` only |
+| `Solid` | Outward counter-clockwise triangles via `triangle()` without shape wireframes |
+| `SolidWithWireframe` | Both triangles and wireframe outlines (e.g. X-Ray or shaded + edges) |
 
 | `DebugColorMode` | Colors bodies by |
 | --- | --- |
@@ -21,7 +27,7 @@ Collect color-coded, frustum-culled immediate-mode geometry from 2D/3D worlds an
 
 | Layer flag | Inspect |
 | --- | --- |
-| `bodies`, `sensors` | Fixture wireframes (including reflected `ScaledShape`) and trigger volumes |
+| `bodies`, `sensors` | Fixture wireframes and/or solid triangles (including reflected `ScaledShape`) and trigger volumes |
 | `center_of_mass`, `velocities` | Body COM triads/crosses and scaled linear-velocity arrows |
 | `joints`, `joint_limits` | Anchor links plus hinge arcs, slider tracks, and `SwingTwist` elliptical cones |
 | `contacts`, `contact_impulses` | Manifold witness points, normals, and impulse-scaled reaction vectors |
@@ -30,33 +36,42 @@ Collect color-coded, frustum-culled immediate-mode geometry from 2D/3D worlds an
 
 ## Share a sink, cull to bounds, and draw extensions
 
-1. Reuse one `DebugDraw2d` / `DebugDraw3d` sink buffer every frame so steady-state overlay collection allocates nothing.
+1. Reuse one `DebugDraw2d` / `DebugDraw3d` sink buffer every frame so steady-state overlay collection allocates nothing. Implementing `triangle` is optional (its default is a no-op for wireframe-only sinks); when implemented, `DebugDraw3d::triangle` receives outward CCW triangles (`(b - a).cross(c - a)`) and `DebugDraw2d::triangle` receives CCW 2D fill triangles.
 2. In large worlds, call `debug_draw_relative_to` (or `debug_draw_relative_to_in_bounds(render_origin, Some(visible_aabb), flags, &mut sink)`) on `World2dF64`, `World3d`, and `World3dF64` to subtract the camera origin before narrowing to `f32` and skip off-screen bodies.
 3. Draw gameplay extensions directly into the same sink using their zero-allocation `debug_draw` / `debug_draw_relative_to` methods (`CharacterVirtual2d`/`3d`, `VehicleController3d`, `MotorcycleController3d`, `TrackedVehicleController3d`, `SoftBodyController3d`, `RagdollPool3d`, and `ArticulatedRagdoll3d`).
 
 ```rust
-use baryx::core::DebugColorMode;
+use baryx::core::{DebugColorMode, DebugShapeMode};
 use baryx::{d2::{DebugDraw2d, Vec2}, d3::*};
 
 #[derive(Default)]
 struct Overlay {
     lines: Vec<(Vec3, Vec3, u32)>,
     markers: Vec<(Vec3, f32, u32)>,
+    tris: Vec<(Vec3, Vec3, Vec3, u32)>,
 }
 impl DebugDraw3d for Overlay {
     fn line(&mut self, a: Vec3, b: Vec3, c: u32) { self.lines.push((a, b, c)); }
     fn point(&mut self, p: Vec3, s: f32, c: u32) { self.markers.push((p, s, c)); }
+    fn triangle(&mut self, a: Vec3, b: Vec3, c: Vec3, rgba: u32) {
+        self.tris.push((a, b, c, rgba));
+    }
 }
 fn xy(p: Vec2) -> Vec3 { Vec3::new(p.x, p.y, 0.) }
 impl DebugDraw2d for Overlay {
     fn line(&mut self, a: Vec2, b: Vec2, c: u32) { self.lines.push((xy(a), xy(b), c)); }
     fn point(&mut self, p: Vec2, s: f32, c: u32) { self.markers.push((xy(p), s, c)); }
+    fn triangle(&mut self, a: Vec2, b: Vec2, c: Vec2, rgba: u32) {
+        self.tris.push((xy(a), xy(b), xy(c), rgba));
+    }
 }
 fn draw(w: &World3d, camera: Vec3, overlay: &mut Overlay) {
     overlay.lines.clear();
     overlay.markers.clear();
+    overlay.tris.clear();
     let layers = DebugDrawFlags {
         color_mode: DebugColorMode::Island,
+        shape_mode: DebugShapeMode::Solid,
         velocities: true,
         joint_limits: true,
         contact_impulses: true,
@@ -75,4 +90,4 @@ fn draw(w: &World3d, camera: Vec3, overlay: &mut Overlay) {
 
 Call `world.stats()` (`WorldStats2d` / `WorldStats3d`) for zero-allocation counts of awake/sleeping bodies, islands, shapes, sensors, joints, contacts, and BVH nodes. Read `world.step_profile()` (`StepProfile2d` / `StepProfile3d`) after stepping—optionally installing a monotonic nanosecond callback via `set_profile_clock`—to inspect per-phase timings without changing simulation determinism.
 
-Use `visit_bodies`, `visit_shapes`, `visit_joints`, `visit_contact_manifolds`, and `visit_bvh_nodes` for custom glyphs, run [debug_and_diagnostics.rs](https://github.com/Latias94/baryx/blob/main/examples/debug_and_diagnostics.rs), or toggle color modes and diagnostic layers live in the [playground](/baryx/showcase/playground/).
+Use `visit_bodies`, `visit_shapes`, `visit_joints`, `visit_contact_manifolds`, and `visit_bvh_nodes` for custom glyphs, run [debug_and_diagnostics.rs](https://github.com/Latias94/baryx/blob/main/examples/debug_and_diagnostics.rs), or toggle view modes, color modes, presets, and diagnostic layers live in the [playground](/baryx/showcase/playground/).

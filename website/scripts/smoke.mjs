@@ -22,6 +22,9 @@ function step(n) {
 }
 
 const WAVE4B_ALL_LAYERS = 1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 | 256;
+const VIEW_SOLID = 1 << 11;
+const VIEW_XRAY = 2 << 11;
+const HIDE_BODIES = 1 << 13;
 
 function geometry(flags = 1) {
   api.render_debug(flags, 0.35, 0.22, 15);
@@ -31,6 +34,24 @@ function geometry(flags = 1) {
     const data = new Float32Array(api.memory.buffer, api[kind + '_buf_ptr'](), count * stride);
     assert(data.every((v, i) => i % stride === stride - 1 || Number.isFinite(v)));
   }
+}
+
+function checkTriangles(flags, spec, label) {
+  api.render_debug(flags, 0.35, 0.22, 15);
+  const count = api.tri_count();
+  assert(count > 0, `${spec.name} (${label}): expected tri_count > 0`);
+  const ptr = api.tri_buf_ptr();
+  const floats = new Float32Array(api.memory.buffer, ptr, count * 11);
+  const words = new Uint32Array(api.memory.buffer, ptr, count * 11);
+  for (let i = 0; i < count; i++) {
+    const base = i * 11;
+    for (let k = 0; k < 9; k++) {
+      assert(Number.isFinite(floats[base + k]), `${spec.name} (${label}): non-finite tri vertex`);
+    }
+    const mask = words[base + 10];
+    assert.equal(mask & ~31, 0, `${spec.name} (${label}): unfinalized edge_mask=${mask}`);
+  }
+  return count;
 }
 
 function checkWave4bDebug(spec) {
@@ -60,6 +81,7 @@ function checkWave4bDebug(spec) {
   }
 
   geometry(0);
+  assert.equal(api.tri_count(), 0, `${spec.name}: Wire mode should emit 0 triangles`);
   const baseLines = api.line_count();
   for (let mode = 0; mode <= 3; mode++) {
     geometry(WAVE4B_ALL_LAYERS | (mode << 9));
@@ -68,7 +90,19 @@ function checkWave4bDebug(spec) {
       `${spec.name} color mode ${mode}: Wave 4B layers did not add debug geometry`,
     );
   }
-  return { awake, sleeping, islands, contacts };
+
+  const solidTris = checkTriangles(VIEW_SOLID, spec, 'Solid');
+  const xrayTris = checkTriangles(VIEW_XRAY, spec, 'X-Ray');
+  assert.equal(xrayTris, solidTris, `${spec.name}: X-Ray triangle count should match Solid`);
+  assert(api.line_count() > 0, `${spec.name}: X-Ray should emit wireframe lines`);
+
+  api.render_debug(VIEW_SOLID | HIDE_BODIES, 0.35, 0.22, 15);
+  assert.equal(api.tri_count(), 0, `${spec.name}: hide_bodies should suppress body triangles`);
+  api.render_debug(VIEW_SOLID | HIDE_BODIES | 2, 0.35, 0.22, 15);
+  assert.equal(api.tri_count(), 0, `${spec.name}: hide_bodies + AABBs should emit 0 body tris`);
+  assert(api.line_count() > 0, `${spec.name}: hide_bodies + AABBs should keep overlay lines`);
+
+  return { awake, sleeping, islands, contacts, solidTris };
 }
 
 function dynamicY(count) {

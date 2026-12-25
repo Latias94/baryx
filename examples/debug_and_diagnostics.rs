@@ -5,7 +5,7 @@
 #![forbid(unsafe_code)]
 
 use baryx::character::{CharacterSettings3d, CharacterVirtual3d, GroundState3d, UpdateSettings};
-use baryx::core::DebugColorMode;
+use baryx::core::{DebugColorMode, DebugShapeMode};
 use baryx::d2::{
     Aabb2, BodyDesc2d, Box2d, DebugDraw2d, JointDesc2d, Shape2d, ShapeDesc2d, Vec2, World2d,
 };
@@ -19,6 +19,7 @@ use baryx::d3::{
 struct CounterSink {
     lines: usize,
     points: usize,
+    triangles: usize,
 }
 
 impl DebugDraw3d for CounterSink {
@@ -31,6 +32,11 @@ impl DebugDraw3d for CounterSink {
         assert!(p.is_finite() && size.is_finite());
         self.points += 1;
     }
+
+    fn triangle(&mut self, a: Vec3, b: Vec3, c: Vec3, _color: u32) {
+        assert!(a.is_finite() && b.is_finite() && c.is_finite());
+        self.triangles += 1;
+    }
 }
 
 impl DebugDraw2d for CounterSink {
@@ -42,6 +48,11 @@ impl DebugDraw2d for CounterSink {
     fn point(&mut self, p: Vec2, size: f32, _color: u32) {
         assert!(p.is_finite() && size.is_finite());
         self.points += 1;
+    }
+
+    fn triangle(&mut self, a: Vec2, b: Vec2, c: Vec2, _color: u32) {
+        assert!(a.is_finite() && b.is_finite() && c.is_finite());
+        self.triangles += 1;
     }
 }
 
@@ -115,6 +126,7 @@ fn main() -> Result<(), PhysicsError> {
     let stats3 = world_a.stats();
     let full_flags = DebugDrawFlags {
         color_mode: DebugColorMode::Island,
+        shape_mode: DebugShapeMode::SolidWithWireframe,
         center_of_mass: true,
         velocities: true,
         joint_limits: true,
@@ -132,6 +144,7 @@ fn main() -> Result<(), PhysicsError> {
     let frustum = Aabb3::new(Vec3::new(-6.0, -2.0, -4.0), Vec3::new(4.0, 4.0, 4.0));
     world_a.debug_draw_in_bounds(Some(frustum), full_flags, &mut culled_sink);
     assert!(culled_sink.lines > 0 && culled_sink.lines < full_sink.lines);
+    assert!(culled_sink.triangles > 0 && culled_sink.triangles < full_sink.triangles);
     assert_eq!(player.ground_state(), GroundState3d::OnGround);
 
     // 2. Offline 1-ULP state diff: clone via BARYXWLD, nudge one velocity by 1 ULP, and pinpoint.
@@ -196,16 +209,23 @@ fn main() -> Result<(), PhysicsError> {
         },
         &mut sink2,
     );
-    assert!(stats2.body_count == 3 && prof2.active_joints == 1 && sink2.lines > 0);
+    assert!(
+        stats2.body_count == 3
+            && prof2.active_joints == 1
+            && sink2.lines > 0
+            && sink2.triangles > 0
+    );
 
     println!(
-        "3d_stats(bodies={} awake={} islands={} contacts={}) draw_lines(full={} culled={}) diff={diff:?} | 2d_profile(pairs={} manifolds={} joints={} substeps={})",
+        "3d_stats(bodies={} awake={} islands={} contacts={}) draw(lines={}/{} tris={}/{}) diff={diff:?} | 2d_profile(pairs={} manifolds={} joints={} substeps={})",
         stats3.body_count,
         stats3.awake_dynamic_body_count,
         stats3.awake_island_count + stats3.sleeping_island_count,
         stats3.contact_pair_count,
         full_sink.lines,
         culled_sink.lines,
+        full_sink.triangles,
+        culled_sink.triangles,
         prof2.broadphase_pairs,
         prof2.narrowphase_manifolds,
         prof2.active_joints,

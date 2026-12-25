@@ -884,3 +884,104 @@ fn wave4b_debug_draw_stats_profile_and_diff() {
         );
     }
 }
+
+#[test]
+fn debug_draw_solid_shapes_ccw_winding_and_modes_2d() {
+    #[derive(Default)]
+    struct TriSink2d {
+        lines: usize,
+        points: usize,
+        tris: Vec<(Vec2, Vec2, Vec2, u32)>,
+    }
+    impl DebugDraw2d for TriSink2d {
+        fn line(&mut self, a: Vec2, b: Vec2, _: u32) {
+            assert!(a.is_finite() && b.is_finite());
+            self.lines += 1;
+        }
+        fn point(&mut self, p: Vec2, _: f32, _: u32) {
+            assert!(p.is_finite());
+            self.points += 1;
+        }
+        fn triangle(&mut self, a: Vec2, b: Vec2, c: Vec2, color: u32) {
+            assert!(a.is_finite() && b.is_finite() && c.is_finite());
+            self.tris.push((a, b, c, color));
+        }
+    }
+
+    let poly = ConvexPolygon2d::try_from_points(
+        &[
+            Vec2::new(-0.4, -0.3),
+            Vec2::new(0.5, -0.2),
+            Vec2::new(0.3, 0.5),
+            Vec2::new(-0.3, 0.4),
+        ],
+        0.0,
+    )
+    .unwrap();
+    let scaled_poly = std::sync::Arc::new(
+        baryx_2d::geom::ScaledShape2d::try_new(Shape2d::Polygon(poly), Vec2::new(-1.2, 1.5))
+            .unwrap(),
+    );
+
+    let shapes = [
+        Shape2d::Box(Box2d::try_new(Vec2::new(0.6, 0.4)).unwrap()),
+        Shape2d::Circle(Circle2d::try_new(0.5).unwrap()),
+        Shape2d::Capsule(Capsule2d::try_vertical(0.4, 0.25).unwrap()),
+        Shape2d::Polygon(poly),
+        Shape2d::Scaled(scaled_poly),
+    ];
+
+    let mut w = World2d::new();
+    for (idx, shape) in shapes.into_iter().enumerate() {
+        let mut desc = BodyDesc2d::dynamic_at(Vec2::new(idx as f32 * 3.0, 1.0));
+        desc.rotation = Rot2::from_radians(0.4 * idx as f32);
+        let id = w.create_body(desc).unwrap();
+        w.attach_shape(id, ShapeDesc2d::new(shape)).unwrap();
+    }
+
+    let mut wire = TriSink2d::default();
+    w.debug_draw(
+        DebugDrawFlags {
+            bodies: true,
+            shape_mode: DebugShapeMode::Wireframe,
+            ..Default::default()
+        },
+        &mut wire,
+    );
+    assert!(wire.lines > 0 && wire.tris.is_empty());
+
+    let mut solid = TriSink2d::default();
+    w.debug_draw(
+        DebugDrawFlags {
+            bodies: true,
+            shape_mode: DebugShapeMode::Solid,
+            ..Default::default()
+        },
+        &mut solid,
+    );
+    assert_eq!(
+        solid.lines, 0,
+        "Solid mode must omit closed-shape wireframes"
+    );
+    assert_eq!(solid.points, 0, "Solid mode must omit interior origin dots");
+    assert!(solid.tris.len() >= 2 + 24 + 26 + 2 + 2);
+    for (a, b, c, _) in &solid.tris {
+        let area2 = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+        assert!(
+            area2 > 1e-6,
+            "non-CCW 2D triangle: a={a:?} b={b:?} c={c:?} area2={area2}"
+        );
+    }
+
+    let mut both = TriSink2d::default();
+    w.debug_draw(
+        DebugDrawFlags {
+            bodies: true,
+            shape_mode: DebugShapeMode::SolidWithWireframe,
+            ..Default::default()
+        },
+        &mut both,
+    );
+    assert_eq!(both.lines, wire.lines);
+    assert_eq!(both.tris.len(), solid.tris.len());
+}

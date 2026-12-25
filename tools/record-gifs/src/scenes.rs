@@ -1,5 +1,206 @@
 use super::*;
 
+struct Mapped3d<'a, 'b, FT, FL, FP> {
+    frame: &'a mut Frame<'b>,
+    tri: FT,
+    line: FL,
+    point: FP,
+}
+
+impl<FT, FL, FP> DebugDraw3d for Mapped3d<'_, '_, FT, FL, FP>
+where
+    FT: FnMut(Vec3, Vec3, Vec3, u32) -> Option<u32>,
+    FL: FnMut(Vec3, Vec3, u32) -> Option<u32>,
+    FP: FnMut(Vec3, u32) -> Option<u32>,
+{
+    fn triangle(&mut self, a: Vec3, b: Vec3, c: Vec3, color: u32) {
+        if let Some(mapped) = (self.tri)(a, b, c, color) {
+            DebugDraw3d::triangle(self.frame, a, b, c, mapped);
+        }
+    }
+    fn line(&mut self, a: Vec3, b: Vec3, color: u32) {
+        if let Some(mapped) = (self.line)(a, b, color) {
+            DebugDraw3d::line(self.frame, a, b, mapped);
+        }
+    }
+    fn point(&mut self, p: Vec3, size: f32, color: u32) {
+        if let Some(mapped) = (self.point)(p, color) {
+            DebugDraw3d::point(self.frame, p, size, mapped);
+        }
+    }
+}
+
+struct TumblerSink<'a, 'b> {
+    frame: &'a mut Frame<'b>,
+    drum_tris: usize,
+    drum_lines: usize,
+}
+
+impl d2::DebugDraw2d for TumblerSink<'_, '_> {
+    fn triangle(&mut self, a: d2::Vec2, b: d2::Vec2, c: d2::Vec2, color: u32) {
+        let mapped = if self.drum_tris < 8 {
+            self.drum_tris += 1;
+            INK_CYAN
+        } else {
+            match color {
+                CORE_SHAPE_BOX => INK_GOLD,
+                CORE_SHAPE_CIRCLE => INK_MINT,
+                CORE_SHAPE_CAPSULE => INK_RED,
+                _ => INK_CYAN,
+            }
+        };
+        d2::DebugDraw2d::triangle(self.frame, a, b, c, mapped);
+    }
+    fn line(&mut self, a: d2::Vec2, b: d2::Vec2, color: u32) {
+        if color == CORE_CONTACT {
+            return;
+        }
+        let mapped = if self.drum_lines < 16 {
+            self.drum_lines += 1;
+            INK_CYAN
+        } else {
+            match color {
+                CORE_SHAPE_BOX => INK_GOLD,
+                CORE_SHAPE_CIRCLE => INK_MINT,
+                CORE_SHAPE_CAPSULE => INK_RED,
+                _ => INK_CYAN,
+            }
+        };
+        d2::DebugDraw2d::line(self.frame, a, b, mapped);
+    }
+    fn point(&mut self, p: d2::Vec2, size: f32, color: u32) {
+        if color == CORE_CONTACT {
+            d2::DebugDraw2d::point(self.frame, p, size, INK_CONTACT);
+        }
+    }
+}
+
+fn draw_box_solid(f: &mut Frame, pose: BodyPose3d, half: Vec3, color: u32) {
+    let v = [
+        Vec3::new(-half.x, -half.y, -half.z),
+        Vec3::new(half.x, -half.y, -half.z),
+        Vec3::new(half.x, half.y, -half.z),
+        Vec3::new(-half.x, half.y, -half.z),
+        Vec3::new(-half.x, -half.y, half.z),
+        Vec3::new(half.x, -half.y, half.z),
+        Vec3::new(half.x, half.y, half.z),
+        Vec3::new(-half.x, half.y, half.z),
+    ]
+    .map(|c| pose.p + pose.q.rotate(c));
+    for [i0, i1, i2, i3] in [
+        [4, 5, 6, 7], // +Z
+        [1, 0, 3, 2], // -Z
+        [5, 1, 2, 6], // +X
+        [0, 4, 7, 3], // -X
+        [7, 6, 2, 3], // +Y
+        [0, 1, 5, 4], // -Y
+    ] {
+        DebugDraw3d::triangle(f, v[i0], v[i1], v[i2], color);
+        DebugDraw3d::triangle(f, v[i0], v[i2], v[i3], color);
+    }
+}
+
+fn draw_sphere_solid(f: &mut Frame, pose: BodyPose3d, radius: f32, color: u32) {
+    let rings = 6usize;
+    let sectors = 12usize;
+    let xform = |local: Vec3| pose.p + pose.q.rotate(local);
+    let top = xform(Vec3::Y * radius);
+    let bot = xform(-Vec3::Y * radius);
+    let pt = |ring: usize, sec: usize| -> Vec3 {
+        let lat = -0.5 * std::f32::consts::PI + std::f32::consts::PI * (ring as f32 / rings as f32);
+        let (sl, cl) = foundation::math::sin_cos(lat);
+        let lon = (sec % sectors) as f32 * (std::f32::consts::TAU / sectors as f32);
+        let (so, co) = foundation::math::sin_cos(lon);
+        xform(Vec3::new(cl * co, sl, cl * so) * radius)
+    };
+    for r in 0..rings {
+        for sec in 0..sectors {
+            let next = (sec + 1) % sectors;
+            if r == 0 {
+                DebugDraw3d::triangle(f, bot, pt(1, sec), pt(1, next), color);
+            } else if r + 1 == rings {
+                DebugDraw3d::triangle(f, pt(r, sec), top, pt(r, next), color);
+            } else {
+                let p00 = pt(r, sec);
+                let p01 = pt(r, next);
+                let p10 = pt(r + 1, sec);
+                let p11 = pt(r + 1, next);
+                DebugDraw3d::triangle(f, p00, p10, p11, color);
+                DebugDraw3d::triangle(f, p00, p11, p01, color);
+            }
+        }
+    }
+}
+
+fn draw_cylinder_solid(f: &mut Frame, pose: BodyPose3d, radius: f32, half_height: f32, color: u32) {
+    let sectors = 14usize;
+    let xform = |local: Vec3| pose.p + pose.q.rotate(local);
+    let top = xform(Vec3::Y * half_height);
+    let bot = xform(-Vec3::Y * half_height);
+    let ring_pt = |y: f32, sec: usize| -> Vec3 {
+        let (so, co) = foundation::math::sin_cos(
+            (sec % sectors) as f32 * (std::f32::consts::TAU / sectors as f32),
+        );
+        xform(Vec3::new(co * radius, y, so * radius))
+    };
+    for sec in 0..sectors {
+        let next = (sec + 1) % sectors;
+        let b0 = ring_pt(-half_height, sec);
+        let b1 = ring_pt(-half_height, next);
+        let t0 = ring_pt(half_height, sec);
+        let t1 = ring_pt(half_height, next);
+        DebugDraw3d::triangle(f, b0, t0, t1, color);
+        DebugDraw3d::triangle(f, b0, t1, b1, color);
+        DebugDraw3d::triangle(f, top, t1, t0, color);
+        DebugDraw3d::triangle(f, bot, b0, b1, color);
+    }
+}
+
+fn draw_hull_solid(f: &mut Frame, pose: BodyPose3d, hull: &ConvexHull3d, color: u32) {
+    let verts = hull.vertices();
+    for fi in 0..hull.faces().len() {
+        let mut it = hull.face_vertex_indices(fi);
+        let Some(i0) = it.next() else { continue };
+        let Some(mut prev) = it.next() else { continue };
+        let v0 = pose.p + pose.q.rotate(verts[i0 as usize]);
+        for cur in it {
+            let v1 = pose.p + pose.q.rotate(verts[prev as usize]);
+            let v2 = pose.p + pose.q.rotate(verts[cur as usize]);
+            DebugDraw3d::triangle(f, v0, v1, v2, color);
+            prev = cur;
+        }
+    }
+}
+
+fn draw_stacked_boxes_and_ball(f: &mut Frame, w: &World3d, box_count: usize) {
+    let mut dyn_tris = 0usize;
+    let box_tris = box_count * 12;
+    let mut sink = Mapped3d {
+        frame: f,
+        tri: |_, _, _, c| {
+            if c == CORE_STATIC {
+                Some(INK_EDGE)
+            } else {
+                let idx = dyn_tris;
+                dyn_tris += 1;
+                if idx < box_tris {
+                    let box_idx = idx / 12;
+                    Some(if box_idx.is_multiple_of(2) {
+                        INK_CYAN
+                    } else {
+                        INK_MINT
+                    })
+                } else {
+                    Some(INK_GOLD)
+                }
+            }
+        },
+        line: |_, _, _| None,
+        point: |_, c| (c == CORE_CONTACT).then_some(INK_CONTACT),
+    };
+    w.debug_draw(flags(), &mut sink);
+}
+
 pub fn pyramid(f: &mut Frame) -> Result {
     let mut w = World3d::new();
     block(
@@ -29,7 +230,12 @@ pub fn pyramid(f: &mut Frame) -> Result {
             w.set_body_linear_velocity(ball, Vec3::new(10.5, 1.3, 0.0))?;
         }
         if tick % 3 == 0 {
-            f.view(&w, tick, if tick < 36 { "SETTLE" } else { "IMPACT" });
+            f.begin(
+                tick,
+                w.body_count(),
+                if tick < 36 { "SETTLE" } else { "IMPACT" },
+            );
+            draw_stacked_boxes_and_ball(f, &w, 15);
         }
         w.step(DT)?;
     }
@@ -59,10 +265,22 @@ pub fn tumbler(f: &mut Frame) -> Result {
         };
         w.attach_shape(id, ShapeDesc2d::new(shape))?;
     }
+    let tumbler_flags = DebugDrawFlags {
+        bodies: true,
+        contacts: true,
+        color_mode: DebugColorMode::ShapeType,
+        shape_mode: DebugShapeMode::SolidWithWireframe,
+        ..Default::default()
+    };
     for tick in 0..240 {
         if tick % 3 == 0 {
             f.begin(tick, w.body_count(), "KINEMATIC");
-            w.debug_draw(flags(), f);
+            let mut sink = TumblerSink {
+                frame: f,
+                drum_tris: 0,
+                drum_lines: 0,
+            };
+            w.debug_draw(tumbler_flags, &mut sink);
         }
         w.set_kinematic_target(
             drum,
@@ -114,15 +332,37 @@ pub fn stairs(f: &mut Frame) -> Result {
     w.sync_queries()?;
     for tick in 0usize..246 {
         if tick % 3 == 0 {
-            f.view(
-                &w,
+            f.begin(
                 tick,
+                w.body_count(),
                 if player.ground_body() == Some(lift) {
                     "RIDE"
                 } else {
                     "CLIMB"
                 },
             );
+            let mut static_tris = 0usize;
+            let mut kin_tris = 0usize;
+            let mut sink = Mapped3d {
+                frame: f,
+                tri: |_, _, _, c| match c {
+                    CORE_STATIC => {
+                        let idx = static_tris;
+                        static_tris += 1;
+                        Some(if idx < 12 { INK_EDGE } else { INK_CYAN })
+                    }
+                    CORE_KINEMATIC => {
+                        let idx = kin_tris;
+                        kin_tris += 1;
+                        Some(if idx < 12 { INK_MINT } else { INK_GOLD })
+                    }
+                    _ => Some(INK_CYAN),
+                },
+                line: |_, _, _| None,
+                point: |_, c| (c == CORE_CONTACT).then_some(INK_CONTACT),
+            };
+            w.debug_draw(flags(), &mut sink);
+            DebugDraw3d::point(f, player.position(), 3.0, INK_WHITE);
         }
         let t = tick.saturating_sub(180) as f32 / 65.0;
         w.set_kinematic_target(
@@ -170,6 +410,13 @@ pub fn ragdoll(f: &mut Frame) -> Result {
         pool.activate(&mut w, slot, RagdollMode::Dynamic, &bind, &bind, dt)?;
     }
     let root = pool.instance(1).unwrap().body_ids()[0];
+    let ragdoll_flags = DebugDrawFlags {
+        bodies: true,
+        shape_mode: DebugShapeMode::Solid,
+        joints: true,
+        contacts: true,
+        ..Default::default()
+    };
     for tick in 0..420 {
         if tick == 150 {
             pool.set_mode(
@@ -200,14 +447,26 @@ pub fn ragdoll(f: &mut Frame) -> Result {
                 w.body_count(),
                 if tick < 150 { "DROP" } else { "ASSISTED" },
             );
-            w.debug_draw(
-                DebugDrawFlags {
-                    joints: true,
-                    contacts: true,
-                    ..Default::default()
+            let mut sink = Mapped3d {
+                frame: f,
+                tri: |a: Vec3, b: Vec3, c: Vec3, color: u32| {
+                    if color == CORE_STATIC {
+                        // Split-screen view draws its own floor grid so no triangle crosses x = 0.
+                        None
+                    } else if a.x + b.x + c.x < 0.0 {
+                        Some(INK_GOLD)
+                    } else {
+                        Some(INK_MINT)
+                    }
                 },
-                f,
-            );
+                line: |_, _, _| None,
+                point: |_, color| match color {
+                    CORE_JOINT => Some(INK_WHITE),
+                    CORE_CONTACT => Some(INK_CONTACT),
+                    _ => None,
+                },
+            };
+            w.debug_draw(ragdoll_flags, &mut sink);
         }
         pool.step(&mut w, dt)?;
     }
@@ -296,7 +555,8 @@ fn hash_frame(
         let peer = u32::from_be_bytes(expected[..4].try_into().unwrap());
         status.push_str(&format!("   REF {peer:08x}"));
     }
-    f.view(w, tick, &status);
+    f.begin(tick, w.body_count(), &status);
+    draw_stacked_boxes_and_ball(f, w, 6);
     Ok(())
 }
 
@@ -314,8 +574,34 @@ pub fn precision(f: &mut Frame) -> Result {
     for tick in 0..240 {
         if tick % 3 == 0 {
             f.begin(tick, wide.body_count() + narrow.body_count(), "50 KM");
-            wide.debug_draw_relative_to(origin, flags(), f);
-            narrow.debug_draw_relative_to(local, flags(), f);
+            {
+                let mut sink = Mapped3d {
+                    frame: f,
+                    tri: |_, _, _, _| Some(INK_MINT),
+                    line: |_, _, _| None,
+                    point: |_, _| None,
+                };
+                wide.debug_draw_relative_to(origin, flags(), &mut sink);
+            }
+            let pa = wide.body_transform(a).unwrap().p;
+            let rel_a = Vec3::new(
+                (pa.x - origin.x) as f32,
+                (pa.y - origin.y) as f32,
+                (pa.z - origin.z) as f32,
+            );
+            DebugDraw3d::point(f, rel_a, 3.0, INK_MINT);
+
+            {
+                let mut sink = Mapped3d {
+                    frame: f,
+                    tri: |_, _, _, _| Some(INK_GOLD),
+                    line: |_, _, _| None,
+                    point: |_, _| None,
+                };
+                narrow.debug_draw_relative_to(local, flags(), &mut sink);
+            }
+            let rel_b = narrow.body_transform(b).unwrap().p - local;
+            DebugDraw3d::point(f, rel_b, 3.0, INK_GOLD);
         }
         let angle = (tick + 1) as f32 * std::f32::consts::TAU / 240.0;
         let x = origin.x + 0.042 * f64::from(foundation::math::sin_cos(angle).0);
@@ -391,31 +677,54 @@ pub fn vehicle(f: &mut Frame) -> Result {
                 "BRAKE"
             };
             f.begin(tick, w.body_count(), status);
-            w.debug_draw(flags(), f);
+            {
+                let mut static_tris = 0usize;
+                let mut sink = Mapped3d {
+                    frame: f,
+                    tri: |_, _, _, c| {
+                        if c == CORE_STATIC {
+                            let idx = static_tris;
+                            static_tris += 1;
+                            Some(if idx < 12 { INK_EDGE } else { INK_CYAN })
+                        } else {
+                            Some(INK_WHITE)
+                        }
+                    },
+                    line: |_, _, _| None,
+                    point: |_, c| (c == CORE_CONTACT).then_some(INK_CONTACT),
+                };
+                w.debug_draw(flags(), &mut sink);
+            }
             let body_pose = w.body_transform(chassis).unwrap();
             for (i, wheel) in car.descriptor().wheels.iter().enumerate() {
                 let pose = car.wheel_transform(&w, i)?;
-                let mount = body_pose.p + body_pose.q.rotate(wheel.mount);
-                DebugDraw3d::line(f, mount, pose.p, 0xffc55cff);
                 let r = wheel.radius;
                 let hw = wheel.width * 0.5;
-                for side in [-hw, hw] {
-                    let mut prev = pose.p + pose.q.rotate(Vec3::new(r, side, 0.0));
-                    for step in 1..=14 {
-                        let (s, c) =
-                            foundation::math::sin_cos(step as f32 * std::f32::consts::TAU / 14.0);
-                        let next = pose.p + pose.q.rotate(Vec3::new(c * r, side, s * r));
-                        DebugDraw3d::line(f, prev, next, 0x45efb5ff);
-                        prev = next;
-                    }
+                draw_cylinder_solid(f, pose, r, hw, INK_MINT);
+                // Spinning cross spokes offset just outside each hubcap so rotation reads crisply.
+                let spoke_r = r * 0.84;
+                for side in [-(hw + 0.012), hw + 0.012] {
+                    let center = pose.p + pose.q.rotate(Vec3::Y * side);
+                    let ux = pose.q.rotate(Vec3::X * spoke_r);
+                    let uz = pose.q.rotate(Vec3::Z * spoke_r);
+                    DebugDraw3d::line(f, center - ux, center + ux, INK_EDGE);
+                    DebugDraw3d::line(f, center - uz, center + uz, INK_EDGE);
                 }
-                let ux = pose.q.rotate(Vec3::X * r);
-                let uz = pose.q.rotate(Vec3::Z * r);
-                DebugDraw3d::line(f, pose.p - ux, pose.p + ux, 0x45efb5ff);
-                DebugDraw3d::line(f, pose.p - uz, pose.p + uz, 0x45efb5ff);
+                // Gold suspension strut running from upper fender rail down to outer wheel hub.
+                let out_sign = if wheel.mount.x < 0.0 { -1.0 } else { 1.0 };
+                let out_offset = body_pose.q.rotate(Vec3::X * (out_sign * (hw + 0.025)));
+                let fender_mount = body_pose.p
+                    + body_pose.q.rotate(Vec3::new(
+                        wheel.mount.x + out_sign * 0.02,
+                        0.12,
+                        wheel.mount.z,
+                    ));
+                let hub_outer = pose.p + out_offset;
+                DebugDraw3d::line(f, fender_mount, hub_outer, INK_GOLD);
+                DebugDraw3d::point(f, hub_outer, 3.0, INK_GOLD);
                 let state = car.wheel_state(i)?;
                 if state.grounded {
-                    DebugDraw3d::point(f, state.contact_point, 4.0, 0xff4660ff);
+                    DebugDraw3d::point(f, state.contact_point, 4.0, INK_CONTACT);
                 }
             }
         }
@@ -513,6 +822,13 @@ pub fn joints_bridge(f: &mut Frame) -> Result {
     let mut sphere = ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5)?));
     sphere.density = 2.6;
     w.attach_shape(ball, sphere)?;
+    let bridge_flags = DebugDrawFlags {
+        bodies: true,
+        shape_mode: DebugShapeMode::Solid,
+        joints: true,
+        contacts: true,
+        ..Default::default()
+    };
     for tick in 0..210 {
         if tick == 24 {
             w.set_body_gravity_scale(ball, 1.0)?;
@@ -528,90 +844,34 @@ pub fn joints_bridge(f: &mut Frame) -> Result {
                     "LOAD + SWAY"
                 },
             );
-            w.debug_draw(
-                DebugDrawFlags {
-                    bodies: true,
-                    joints: true,
-                    contacts: true,
-                    ..Default::default()
+            let mut static_tris = 0usize;
+            let mut dyn_tris = 0usize;
+            let mut sink = Mapped3d {
+                frame: f,
+                tri: |_, _, _, c| {
+                    if c == CORE_STATIC {
+                        let idx = static_tris;
+                        static_tris += 1;
+                        Some(if idx < 12 { INK_EDGE } else { INK_GREY })
+                    } else {
+                        let idx = dyn_tris;
+                        dyn_tris += 1;
+                        Some(if idx < 7 * 12 { INK_CYAN } else { INK_GOLD })
+                    }
                 },
-                f,
-            );
+                line: |_, _, c| (c == CORE_JOINT).then_some(INK_GOLD),
+                point: |_, c| match c {
+                    CORE_JOINT => Some(INK_WHITE),
+                    CORE_CONTACT => Some(INK_CONTACT),
+                    _ => None,
+                },
+            };
+            w.debug_draw(bridge_flags, &mut sink);
         }
         w.step(DT)?;
     }
     assert!(w.body_transform(center_plank).unwrap().p.y > 1.0);
     Ok(())
-}
-
-const INK_EDGE: u32 = 0x344c68ff;
-const INK_GREY: u32 = 0xa3b9d3ff;
-const INK_WHITE: u32 = 0xf1f5f9ff;
-const INK_CYAN: u32 = 0x39dbffff;
-const INK_MINT: u32 = 0x45efb5ff;
-const INK_GOLD: u32 = 0xffc55cff;
-const INK_RED: u32 = 0xff796eff;
-const INK_CONTACT: u32 = 0xff4660ff;
-
-fn draw_box_wireframe(f: &mut Frame, pose: BodyPose3d, half: Vec3, color: u32) {
-    let corners = [
-        Vec3::new(-half.x, -half.y, -half.z),
-        Vec3::new(half.x, -half.y, -half.z),
-        Vec3::new(half.x, half.y, -half.z),
-        Vec3::new(-half.x, half.y, -half.z),
-        Vec3::new(-half.x, -half.y, half.z),
-        Vec3::new(half.x, -half.y, half.z),
-        Vec3::new(half.x, half.y, half.z),
-        Vec3::new(-half.x, half.y, half.z),
-    ]
-    .map(|c| pose.p + pose.q.rotate(c));
-    for (a, b) in [
-        (0, 1),
-        (1, 2),
-        (2, 3),
-        (3, 0),
-        (4, 5),
-        (5, 6),
-        (6, 7),
-        (7, 4),
-        (0, 4),
-        (1, 5),
-        (2, 6),
-        (3, 7),
-    ] {
-        DebugDraw3d::line(f, corners[a], corners[b], color);
-    }
-}
-
-fn draw_sphere_wireframe(f: &mut Frame, pose: BodyPose3d, radius: f32, color: u32) {
-    let segs = 16;
-    for axes in [(Vec3::X, Vec3::Y), (Vec3::Y, Vec3::Z), (Vec3::Z, Vec3::X)] {
-        let mut prev = pose.p + pose.q.rotate(axes.0 * radius);
-        for i in 1..=segs {
-            let angle = i as f32 * std::f32::consts::TAU / segs as f32;
-            let (s, c) = foundation::math::sin_cos(angle);
-            let next = pose.p + pose.q.rotate((axes.0 * c + axes.1 * s) * radius);
-            DebugDraw3d::line(f, prev, next, color);
-            prev = next;
-        }
-    }
-}
-
-fn draw_hull_wireframe(f: &mut Frame, pose: BodyPose3d, hull: &ConvexHull3d, color: u32) {
-    let verts = hull.vertices();
-    for fi in 0..hull.faces().len() {
-        let loop_idx: Vec<usize> = hull.face_vertex_indices(fi).map(usize::from).collect();
-        let n = loop_idx.len();
-        for k in 0..n {
-            let u = loop_idx[k];
-            let v = loop_idx[(k + 1) % n];
-            if u < v {
-                let a = pose.p + pose.q.rotate(verts[u]);
-                let b = pose.p + pose.q.rotate(verts[v]);
-                DebugDraw3d::line(f, a, b, color);
-            }
-        }
-    }
 }
 
 pub fn softbody_cloth(f: &mut Frame) -> Result {
@@ -666,29 +926,74 @@ pub fn softbody_cloth(f: &mut Frame) -> Result {
         },
     )?;
 
-    // Precompute clean exterior grid edges for the 3x3x3 tetrahedral cube.
-    let (sx, sy, sz) = (cx + 1, cy + 1, cz + 1);
+    // Precompute outward-wound exterior quads across all 6 faces of the 3x3x3 tetrahedral cube.
+    let (sx, sy) = (cx + 1, cy + 1);
     let idx3 = |x: usize, y: usize, z: usize| x + y * sx + z * sx * sy;
-    let is_surface =
-        |x: usize, y: usize, z: usize| x == 0 || x == cx || y == 0 || y == cy || z == 0 || z == cz;
-    let mut cube_edges = Vec::new();
-    for z in 0..sz {
-        for y in 0..sy {
-            for x in 0..sx {
-                if !is_surface(x, y, z) {
-                    continue;
-                }
-                let u = idx3(x, y, z);
-                if x + 1 < sx && is_surface(x + 1, y, z) {
-                    cube_edges.push((u, idx3(x + 1, y, z)));
-                }
-                if y + 1 < sy && is_surface(x, y + 1, z) {
-                    cube_edges.push((u, idx3(x, y + 1, z)));
-                }
-                if z + 1 < sz && is_surface(x, y, z + 1) {
-                    cube_edges.push((u, idx3(x, y, z + 1)));
-                }
-            }
+    let mut cube_quads: Vec<[usize; 4]> = Vec::with_capacity(6 * 9);
+    // +Z (z = cz, outward +Z)
+    for y in 0..cy {
+        for x in 0..cx {
+            cube_quads.push([
+                idx3(x, y, cz),
+                idx3(x + 1, y, cz),
+                idx3(x + 1, y + 1, cz),
+                idx3(x, y + 1, cz),
+            ]);
+        }
+    }
+    // -Z (z = 0, outward -Z)
+    for y in 0..cy {
+        for x in 0..cx {
+            cube_quads.push([
+                idx3(x, y, 0),
+                idx3(x, y + 1, 0),
+                idx3(x + 1, y + 1, 0),
+                idx3(x + 1, y, 0),
+            ]);
+        }
+    }
+    // +X (x = cx, outward +X)
+    for y in 0..cy {
+        for z in 0..cz {
+            cube_quads.push([
+                idx3(cx, y, z),
+                idx3(cx, y + 1, z),
+                idx3(cx, y + 1, z + 1),
+                idx3(cx, y, z + 1),
+            ]);
+        }
+    }
+    // -X (x = 0, outward -X)
+    for y in 0..cy {
+        for z in 0..cz {
+            cube_quads.push([
+                idx3(0, y, z),
+                idx3(0, y, z + 1),
+                idx3(0, y + 1, z + 1),
+                idx3(0, y + 1, z),
+            ]);
+        }
+    }
+    // +Y (y = cy, outward +Y)
+    for z in 0..cz {
+        for x in 0..cx {
+            cube_quads.push([
+                idx3(x, cy, z),
+                idx3(x, cy, z + 1),
+                idx3(x + 1, cy, z + 1),
+                idx3(x + 1, cy, z),
+            ]);
+        }
+    }
+    // -Y (y = 0, outward -Y)
+    for z in 0..cz {
+        for x in 0..cx {
+            cube_quads.push([
+                idx3(x, 0, z),
+                idx3(x + 1, 0, z),
+                idx3(x + 1, 0, z + 1),
+                idx3(x, 0, z + 1),
+            ]);
         }
     }
 
@@ -699,26 +1004,31 @@ pub fn softbody_cloth(f: &mut Frame) -> Result {
         if tick % 3 == 0 {
             f.begin(tick, w.body_count() + 2, "XPBD CLOTH  +  TET VOLUME");
             if let Some(p) = w.body_transform(crate_body) {
-                draw_box_wireframe(f, p, crate_half, INK_GREY);
+                draw_box_solid(f, p, crate_half, INK_GREY);
             }
             let cpos = cloth.particle_positions();
-            for y in 0..ny {
-                for x in 0..nx {
-                    let i = y * nx + x;
-                    if x + 1 < nx {
-                        DebugDraw3d::line(f, cpos[i], cpos[i + 1], INK_CYAN);
-                    }
-                    if y + 1 < ny {
-                        DebugDraw3d::line(f, cpos[i], cpos[i + nx], INK_MINT);
-                    }
+            for y in 0..ny - 1 {
+                for x in 0..nx - 1 {
+                    let i00 = y * nx + x;
+                    let i10 = i00 + 1;
+                    let i01 = i00 + nx;
+                    let i11 = i01 + 1;
+                    let color = if (x + y).is_multiple_of(2) {
+                        INK_CYAN
+                    } else {
+                        INK_MINT
+                    };
+                    f.tri_ds(cpos[i00], cpos[i01], cpos[i11], color);
+                    f.tri_ds(cpos[i00], cpos[i11], cpos[i10], color);
                 }
             }
             for &p in &cpos[..nx] {
                 DebugDraw3d::point(f, p, 3.0, INK_GOLD);
             }
             let vpos = cube.particle_positions();
-            for &(u, v) in &cube_edges {
-                DebugDraw3d::line(f, vpos[u], vpos[v], INK_GOLD);
+            for &[a, b, c, d] in &cube_quads {
+                DebugDraw3d::triangle(f, vpos[a], vpos[b], vpos[c], INK_GOLD);
+                DebugDraw3d::triangle(f, vpos[a], vpos[c], vpos[d], INK_GOLD);
             }
         }
         cloth.prepare_step(&mut w, DT, &InlineScheduler)?;
@@ -818,7 +1128,21 @@ pub fn buoyancy_raft(f: &mut Frame) -> Result {
             };
             f.begin(tick, w.body_count(), status);
 
-            // Water surface grid at y = 0.
+            // Subdivided translucent water surface at y = 0.
+            for ix in -4..4 {
+                let x0 = ix as f32;
+                let x1 = (ix + 1) as f32;
+                for iz in -2..2 {
+                    let z0 = iz as f32 * 0.9;
+                    let z1 = (iz + 1) as f32 * 0.9;
+                    let p00 = Vec3::new(x0, 0.0, z0);
+                    let p10 = Vec3::new(x1, 0.0, z0);
+                    let p11 = Vec3::new(x1, 0.0, z1);
+                    let p01 = Vec3::new(x0, 0.0, z1);
+                    f.tri_ds(p00, p01, p11, INK_CYAN);
+                    f.tri_ds(p00, p11, p10, INK_CYAN);
+                }
+            }
             for ix in -4..=4 {
                 let x = ix as f32;
                 let ink = if ix == -4 || ix == 4 {
@@ -839,26 +1163,26 @@ pub fn buoyancy_raft(f: &mut Frame) -> Result {
             }
 
             if let Some(rp) = w.body_transform(raft) {
-                draw_box_wireframe(f, rp, deck_half, INK_WHITE);
+                draw_box_solid(f, rp, deck_half, INK_WHITE);
                 let live_count = if detached_debris.is_some() { 3 } else { 4 };
                 for &off in &pontoon_offsets[..live_count] {
                     let sub_pose = BodyPose3d::new(rp.p + rp.q.rotate(off), rp.q);
-                    draw_box_wireframe(f, sub_pose, pontoon_half, INK_CYAN);
+                    draw_box_solid(f, sub_pose, pontoon_half, INK_CYAN);
                 }
             }
             if let Some(p) = w.body_transform(cargo) {
-                draw_box_wireframe(f, p, crate_half, INK_GOLD);
+                draw_box_solid(f, p, crate_half, INK_GOLD);
             }
             if let Some(p) = w.body_transform(side_crate) {
-                draw_box_wireframe(f, p, side_half, INK_CYAN);
+                draw_box_solid(f, p, side_half, INK_GOLD);
             }
             if let Some(p) = w.body_transform(buoy_ball) {
-                draw_sphere_wireframe(f, p, 0.42, INK_GOLD);
+                draw_sphere_solid(f, p, 0.42, INK_GOLD);
             }
             if let Some(debris) = detached_debris
                 && let Some(p) = w.body_transform(debris)
             {
-                draw_box_wireframe(f, p, pontoon_half, INK_RED);
+                draw_box_solid(f, p, pontoon_half, INK_RED);
             }
 
             for id in [raft, cargo, side_crate, buoy_ball]
@@ -869,13 +1193,11 @@ pub fn buoyancy_raft(f: &mut Frame) -> Result {
                     && b.submerged_volume > 0.0
                 {
                     let c = b.center_of_buoyancy;
+                    let tip = c + Vec3::Y * (0.28 + 0.78 * b.submerged_fraction);
                     DebugDraw3d::point(f, c, 3.0, INK_MINT);
-                    DebugDraw3d::line(
-                        f,
-                        c,
-                        c + Vec3::Y * (0.25 + 0.75 * b.submerged_fraction),
-                        INK_MINT,
-                    );
+                    DebugDraw3d::line(f, c, tip, INK_MINT);
+                    DebugDraw3d::line(f, tip, tip + Vec3::new(-0.08, -0.11, 0.0), INK_MINT);
+                    DebugDraw3d::line(f, tip, tip + Vec3::new(0.08, -0.11, 0.0), INK_MINT);
                 }
             }
         }
@@ -926,7 +1248,6 @@ pub fn breakable_bridge(f: &mut Frame) -> Result {
     )?;
     let hinge_rot = Quat::from_axis_angle(Vec3::Y, std::f32::consts::FRAC_PI_2);
     let plank_half = Vec3::new(0.46, 0.08, 0.75);
-    let mut planks = Vec::new();
     let mut prev = left;
     let mut cursor = Vec3::new(-half_span, anchor_y, 0.0);
     for (i, &angle) in angles.iter().enumerate() {
@@ -957,11 +1278,10 @@ pub fn breakable_bridge(f: &mut Frame) -> Result {
             None,
             None,
         );
-        if i >= 2 && i <= 5 {
+        if (2..=5).contains(&i) {
             joint = joint.with_break_force(if i == 3 || i == 4 { 185.0 } else { 290.0 });
         }
         w.create_joint(joint)?;
-        planks.push(plank);
         prev = plank;
         cursor += dir;
     }
@@ -985,6 +1305,13 @@ pub fn breakable_bridge(f: &mut Frame) -> Result {
     anvil_shape.density = 28.0;
     w.attach_shape(anvil, anvil_shape)?;
 
+    let bridge_flags = DebugDrawFlags {
+        bodies: true,
+        shape_mode: DebugShapeMode::Solid,
+        joints: true,
+        contacts: true,
+        ..Default::default()
+    };
     let mut fractures: Vec<(Vec3, usize)> = Vec::new();
     for tick in 0..210usize {
         if tick == 18 {
@@ -998,27 +1325,31 @@ pub fn breakable_bridge(f: &mut Frame) -> Result {
                 "FRACTURED  +  COLLAPSE"
             };
             f.begin(tick, w.body_count(), status);
-            for p in [left, right] {
-                if let Some(pose) = w.body_transform(p) {
-                    draw_box_wireframe(f, pose, pillar_half, INK_GREY);
-                }
+            {
+                let mut static_tris = 0usize;
+                let mut dyn_tris = 0usize;
+                let mut sink = Mapped3d {
+                    frame: f,
+                    tri: |_, _, _, c| {
+                        if c == CORE_STATIC {
+                            let idx = static_tris;
+                            static_tris += 1;
+                            Some(if idx < 12 { INK_EDGE } else { INK_GREY })
+                        } else {
+                            let idx = dyn_tris;
+                            dyn_tris += 1;
+                            Some(if idx < 7 * 12 { INK_CYAN } else { INK_GOLD })
+                        }
+                    },
+                    line: |_, _, c| (c == CORE_JOINT).then_some(INK_MINT),
+                    point: |_, c| match c {
+                        CORE_JOINT => Some(INK_WHITE),
+                        CORE_CONTACT => Some(INK_CONTACT),
+                        _ => None,
+                    },
+                };
+                w.debug_draw(bridge_flags, &mut sink);
             }
-            for &pl in &planks {
-                if let Some(pose) = w.body_transform(pl) {
-                    draw_box_wireframe(f, pose, plank_half, INK_CYAN);
-                }
-            }
-            if let Some(pose) = w.body_transform(anvil) {
-                draw_sphere_wireframe(f, pose, 0.52, INK_GOLD);
-            }
-            w.debug_draw(
-                DebugDrawFlags {
-                    joints: true,
-                    contacts: true,
-                    ..Default::default()
-                },
-                f,
-            );
             for &(pos, break_tick) in &fractures {
                 let age = tick.saturating_sub(break_tick);
                 if age <= 90 {
@@ -1112,7 +1443,7 @@ pub fn voxel_vhacd(f: &mut Frame) -> Result {
         },
     )?;
 
-    // Build stepped VoxelGrid3d corridor with exterior wireframe edges cached once.
+    // Build stepped VoxelGrid3d corridor with outward-wound solid triangles cached once.
     let (nx, ny, nz) = (10usize, 3usize, 10usize);
     let vs = Vec3::new(0.7, 0.42, 0.7);
     let origin = Vec3::new(-3.5, -0.42, -3.5);
@@ -1140,23 +1471,18 @@ pub fn voxel_vhacd(f: &mut Frame) -> Result {
         occupied,
         Some(materials),
     )?;
-    let mut voxel_edges: Vec<(Vec3, Vec3, u32)> = Vec::new();
+    let mut voxel_tris: Vec<(Vec3, Vec3, Vec3, u32)> = Vec::new();
     grid.visit_triangles(|_, [a, b, c]| {
-        for (p, q) in [(a, b), (b, c), (c, a)] {
-            let d = q - p;
-            let axis_aligned = (d.x > 0.0 && d.y == 0.0 && d.z == 0.0)
-                || (d.y > 0.0 && d.x == 0.0 && d.z == 0.0)
-                || (d.z > 0.0 && d.x == 0.0 && d.y == 0.0);
-            if !axis_aligned || q.y == 0.0 {
-                continue;
-            }
-            let ink = if q.y <= vs.y + 0.01 {
-                INK_EDGE
-            } else {
-                INK_GREY
-            };
-            voxel_edges.push((origin + p, origin + q, ink));
+        if a.y == 0.0 && b.y == 0.0 && c.y == 0.0 {
+            return;
         }
+        let max_y = foundation::math::max_f32(foundation::math::max_f32(a.y, b.y), c.y);
+        let ink = if max_y <= vs.y + 0.01 {
+            INK_EDGE
+        } else {
+            INK_GREY
+        };
+        voxel_tris.push((origin + a, origin + b, origin + c, ink));
     });
 
     let mut w = World3d::new();
@@ -1190,27 +1516,35 @@ pub fn voxel_vhacd(f: &mut Frame) -> Result {
     for tick in 0..210usize {
         if tick % 3 == 0 {
             f.begin(tick, w.body_count(), "VHACD FAST-SAT  +  VOXELS");
-            for &(a, b, ink) in &voxel_edges {
-                DebugDraw3d::line(f, a, b, ink);
+            for &(a, b, c, ink) in &voxel_tris {
+                DebugDraw3d::triangle(f, a, b, c, ink);
             }
             if let Some(ap) = w.body_transform(arch) {
                 for (hi, hull) in cooked.hulls.iter().enumerate() {
-                    draw_hull_wireframe(f, ap, hull, hull_colors[hi % hull_colors.len()]);
+                    draw_hull_solid(f, ap, hull, hull_colors[hi % hull_colors.len()]);
                 }
             }
             if let Some(bp) = w.body_transform(ball) {
-                draw_sphere_wireframe(f, bp, 0.38, INK_GOLD);
+                draw_sphere_solid(f, bp, 0.36, INK_GOLD);
             }
             if let Some(cp) = w.body_transform(crate_b) {
-                draw_box_wireframe(f, cp, crate_half, INK_GOLD);
+                draw_box_solid(f, cp, crate_half, INK_GOLD);
             }
-            w.debug_draw(
-                DebugDrawFlags {
-                    contacts: true,
-                    ..Default::default()
-                },
-                f,
-            );
+            {
+                let mut sink = Mapped3d {
+                    frame: f,
+                    tri: |_, _, _, _| None,
+                    line: |_, _, _| None,
+                    point: |_, c| (c == CORE_CONTACT).then_some(INK_CONTACT),
+                };
+                w.debug_draw(
+                    DebugDrawFlags {
+                        contacts: true,
+                        ..Default::default()
+                    },
+                    &mut sink,
+                );
+            }
         }
         w.step(DT)?;
     }

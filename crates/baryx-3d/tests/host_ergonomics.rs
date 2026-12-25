@@ -901,3 +901,197 @@ fn wave4b_debug_draw_stats_and_diff_3d() {
         );
     }
 }
+
+#[test]
+fn debug_draw_solid_shapes_outward_winding_and_modes_3d() {
+    #[derive(Default)]
+    struct TriSink3d {
+        lines: usize,
+        points: usize,
+        tris: Vec<(Vec3, Vec3, Vec3, u32)>,
+    }
+    impl DebugDraw3d for TriSink3d {
+        fn line(&mut self, a: Vec3, b: Vec3, _: u32) {
+            assert!(a.is_finite() && b.is_finite());
+            self.lines += 1;
+        }
+        fn point(&mut self, p: Vec3, _: f32, _: u32) {
+            assert!(p.is_finite());
+            self.points += 1;
+        }
+        fn triangle(&mut self, a: Vec3, b: Vec3, c: Vec3, color: u32) {
+            assert!(a.is_finite() && b.is_finite() && c.is_finite());
+            self.tris.push((a, b, c, color));
+        }
+    }
+
+    let hull = std::sync::Arc::new(
+        ConvexHull3d::try_from_points(
+            &[
+                Vec3::new(-0.5, -0.5, -0.5),
+                Vec3::new(0.5, -0.5, -0.5),
+                Vec3::new(0.0, -0.5, 0.6),
+                Vec3::new(0.0, 0.6, 0.0),
+            ],
+            0.0,
+        )
+        .unwrap(),
+    );
+    let scaled_box = std::sync::Arc::new(
+        ScaledShape3d::try_new(
+            Shape3d::Box(Box3d::try_new(Vec3::new(0.4, 0.5, 0.6)).unwrap()),
+            Vec3::new(-1.0, 1.2, 0.8),
+        )
+        .unwrap(),
+    );
+    let voxel = std::sync::Arc::new(
+        VoxelGrid3d::try_new([1, 1, 1], Vec3::splat(0.8), vec![1u8], None).unwrap(),
+    );
+
+    let closed_cases: Vec<(&str, Shape3d, Vec3)> = vec![
+        (
+            "box",
+            Shape3d::Box(Box3d::try_new(Vec3::new(0.5, 0.4, 0.3)).unwrap()),
+            Vec3::ZERO,
+        ),
+        (
+            "sphere",
+            Shape3d::Sphere(Sphere3d::try_new(0.5).unwrap()),
+            Vec3::ZERO,
+        ),
+        (
+            "cylinder",
+            Shape3d::Cylinder(Cylinder3d::try_new(0.4, 0.6).unwrap()),
+            Vec3::ZERO,
+        ),
+        (
+            "capsule",
+            Shape3d::Capsule(
+                Capsule3d::try_from_segment(
+                    Vec3::new(0.0, -0.5, 0.0),
+                    Vec3::new(0.0, 0.5, 0.0),
+                    0.3,
+                )
+                .unwrap(),
+            ),
+            Vec3::ZERO,
+        ),
+        (
+            "tapered_capsule",
+            Shape3d::TaperedCapsule(
+                TaperedCapsule3d::try_new(
+                    Vec3::new(0.0, -0.5, 0.0),
+                    Vec3::new(0.0, 0.5, 0.0),
+                    0.4,
+                    0.2,
+                )
+                .unwrap(),
+            ),
+            Vec3::ZERO,
+        ),
+        ("hull", Shape3d::ConvexHull(hull), Vec3::ZERO),
+        ("scaled_box", Shape3d::Scaled(scaled_box), Vec3::ZERO),
+        ("voxel", Shape3d::Voxels(voxel), Vec3::splat(0.4)),
+    ];
+
+    for (label, shape, local_center) in closed_cases {
+        let mut w = World3d::new();
+        let mut desc = BodyDesc3d::static_at(Vec3::new(1.5, 2.0, -0.5));
+        desc.rotation = Quat::from_axis_angle(Vec3::new(0.3, 0.8, -0.5).normalize_or_zero(), 0.7);
+        let id = w.create_body(desc).unwrap();
+        w.attach_shape(id, ShapeDesc3d::new(shape)).unwrap();
+        let tf = w.body_transform(id).unwrap();
+        let center = tf.p + tf.q.rotate(local_center);
+
+        let mut wire = TriSink3d::default();
+        w.debug_draw(
+            DebugDrawFlags {
+                bodies: true,
+                shape_mode: DebugShapeMode::Wireframe,
+                ..Default::default()
+            },
+            &mut wire,
+        );
+        assert!(
+            wire.lines > 0 && wire.tris.is_empty(),
+            "{label}: wireframe mismatch"
+        );
+
+        let mut solid = TriSink3d::default();
+        w.debug_draw(
+            DebugDrawFlags {
+                bodies: true,
+                shape_mode: DebugShapeMode::Solid,
+                ..Default::default()
+            },
+            &mut solid,
+        );
+        assert_eq!(
+            solid.lines, 0,
+            "{label}: Solid mode must omit shape wireframes"
+        );
+        assert_eq!(solid.points, 0, "{label}: Solid mode must omit origin dots");
+        assert!(
+            !solid.tris.is_empty(),
+            "{label}: Solid mode emitted 0 triangles"
+        );
+        for (a, b, c, _) in &solid.tris {
+            let n = (*b - *a).cross(*c - *a);
+            let area2 = n.length();
+            assert!(
+                area2 > 1e-6,
+                "{label}: degenerate triangle a={a:?} b={b:?} c={c:?}"
+            );
+            let centroid = (*a + *b + *c) * (1.0 / 3.0);
+            let outward = n.dot(centroid - center);
+            assert!(
+                outward > 0.0,
+                "{label}: inward-facing triangle! outward={outward} a={a:?} b={b:?} c={c:?}"
+            );
+        }
+
+        let mut both = TriSink3d::default();
+        w.debug_draw(
+            DebugDrawFlags {
+                bodies: true,
+                shape_mode: DebugShapeMode::SolidWithWireframe,
+                ..Default::default()
+            },
+            &mut both,
+        );
+        assert_eq!(
+            both.lines, wire.lines,
+            "{label}: SolidWithWireframe lines mismatch"
+        );
+        assert_eq!(
+            both.tris.len(),
+            solid.tris.len(),
+            "{label}: SolidWithWireframe tris mismatch"
+        );
+    }
+
+    // HalfSpace emits outward-facing disk + normal line in Solid mode
+    let mut wh = World3d::new();
+    let hb = wh.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+    wh.attach_shape(
+        hb,
+        ShapeDesc3d::new(Shape3d::HalfSpace(
+            HalfSpace3d::try_new(Vec3::Y, 0.0).unwrap(),
+        )),
+    )
+    .unwrap();
+    let mut hs = TriSink3d::default();
+    wh.debug_draw(
+        DebugDrawFlags {
+            bodies: true,
+            shape_mode: DebugShapeMode::Solid,
+            ..Default::default()
+        },
+        &mut hs,
+    );
+    assert_eq!(hs.tris.len(), 16);
+    assert_eq!(hs.lines, 1);
+    for (a, b, c, _) in &hs.tris {
+        assert!((*b - *a).cross(*c - *a).y > 0.0);
+    }
+}

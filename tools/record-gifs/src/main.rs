@@ -16,6 +16,25 @@ mod scenes;
 
 const DT: f32 = 1.0 / 60.0;
 
+// Curated showcase palette inks (packed RGBA).
+const INK_EDGE: u32 = 0x344c68ff;
+const INK_GREY: u32 = 0xa3b9d3ff;
+const INK_WHITE: u32 = 0xf1f5f9ff;
+const INK_CYAN: u32 = 0x39dbffff;
+const INK_MINT: u32 = 0x45efb5ff;
+const INK_GOLD: u32 = 0xffc55cff;
+const INK_RED: u32 = 0xff796eff;
+const INK_CONTACT: u32 = 0xff4660ff;
+
+// Core debug-draw default color constants for semantic remapping.
+const CORE_STATIC: u32 = 0x90a4aeff;
+const CORE_KINEMATIC: u32 = 0xc792eaff;
+const CORE_JOINT: u32 = 0x78ee88ff;
+const CORE_CONTACT: u32 = 0xff4660ff;
+const CORE_SHAPE_CIRCLE: u32 = 0x4fc3f7ff;
+const CORE_SHAPE_BOX: u32 = 0x81c784ff;
+const CORE_SHAPE_CAPSULE: u32 = 0xba68c8ff;
+
 type Result<T = ()> = std::result::Result<T, PhysicsError>;
 
 struct Frame<'a>(&'a mut dyn Write);
@@ -24,9 +43,13 @@ impl Frame<'_> {
     fn begin(&mut self, tick: usize, count: usize, status: &str) {
         writeln!(self.0, "frame {tick} {count} {status}").unwrap();
     }
-    fn view(&mut self, w: &World3d, tick: usize, status: &str) {
-        self.begin(tick, w.body_count(), status);
-        w.debug_draw(flags(), self);
+    fn tri_ds(&mut self, a: Vec3, b: Vec3, c: Vec3, color: u32) {
+        writeln!(
+            self.0,
+            "tri_ds {color:x} {} {} {} {} {} {} {} {} {}",
+            a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z
+        )
+        .unwrap();
     }
 }
 
@@ -34,6 +57,7 @@ fn flags() -> DebugDrawFlags {
     DebugDrawFlags {
         bodies: true,
         contacts: true,
+        shape_mode: DebugShapeMode::Solid,
         ..Default::default()
     }
 }
@@ -50,6 +74,14 @@ impl DebugDraw3d for Frame<'_> {
     fn point(&mut self, p: Vec3, _: f32, c: u32) {
         writeln!(self.0, "point {c:x} {} {} {}", p.x, p.y, p.z).unwrap();
     }
+    fn triangle(&mut self, a: Vec3, b: Vec3, c: Vec3, color: u32) {
+        writeln!(
+            self.0,
+            "tri {color:x} {} {} {} {} {} {} {} {} {}",
+            a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z
+        )
+        .unwrap();
+    }
 }
 
 impl d2::DebugDraw2d for Frame<'_> {
@@ -58,6 +90,15 @@ impl d2::DebugDraw2d for Frame<'_> {
     }
     fn point(&mut self, p: d2::Vec2, size: f32, c: u32) {
         DebugDraw3d::point(self, Vec3::new(p.x, p.y, 0.0), size, c);
+    }
+    fn triangle(&mut self, a: d2::Vec2, b: d2::Vec2, c: d2::Vec2, color: u32) {
+        DebugDraw3d::triangle(
+            self,
+            Vec3::new(a.x, a.y, 0.0),
+            Vec3::new(b.x, b.y, 0.0),
+            Vec3::new(c.x, c.y, 0.0),
+            color,
+        );
     }
 }
 

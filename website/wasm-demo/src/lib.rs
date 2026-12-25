@@ -5,7 +5,8 @@ mod tumbler;
 use baryx::foundation::hash::CanonicalHasher;
 use baryx_2d::Vec2;
 use baryx_3d::{
-    BodyType, DebugColorMode, DebugDrawFlags, DigestMode, InlineScheduler, PhysicsError, Vec3,
+    BodyType, DebugColorMode, DebugDrawFlags, DebugShapeMode, DigestMode, InlineScheduler,
+    PhysicsError, Vec3,
 };
 use draw::Geometry;
 use scenes::Space;
@@ -227,15 +228,26 @@ pub extern "C" fn restore_snapshot() -> u32 {
         Ok(())
     })
 }
-fn decode_debug_flags(flags: u32) -> DebugDrawFlags {
+fn decode_debug_flags(flags: u32, is_2d: bool) -> DebugDrawFlags {
     let color_mode = match (flags >> 9) & 3 {
         1 => DebugColorMode::SleepState,
         2 => DebugColorMode::Island,
         3 => DebugColorMode::ShapeType,
         _ => DebugColorMode::MotionType,
     };
+    let shape_mode = match (flags >> 11) & 3 {
+        1 => {
+            if is_2d {
+                DebugShapeMode::SolidWithWireframe
+            } else {
+                DebugShapeMode::Solid
+            }
+        }
+        2 => DebugShapeMode::SolidWithWireframe,
+        _ => DebugShapeMode::Wireframe,
+    };
     DebugDrawFlags {
-        bodies: true,
+        bodies: flags & (1 << 13) == 0,
         sensors: true,
         joints: true,
         contacts: flags & 1 != 0,
@@ -248,6 +260,7 @@ fn decode_debug_flags(flags: u32) -> DebugDrawFlags {
         center_of_mass: flags & 128 != 0,
         articulations: flags & 256 != 0,
         color_mode,
+        shape_mode,
     }
 }
 
@@ -257,14 +270,17 @@ pub extern "C" fn render_debug(flags: u32, yaw: f32, pitch: f32, dist: f32) {
         if yaw.is_finite() && pitch.is_finite() && dist.is_finite() {
             d.camera = [yaw, pitch, clamp_f32(dist, 1., 100.)];
         }
-        let flags = decode_debug_flags(flags);
+        let is_2d = matches!(d.scene, Scene::Plane(_));
+        let flags = decode_debug_flags(flags, is_2d);
         let g = &mut d.geometry;
         g.lines.clear();
         g.points.clear();
+        g.tris.clear();
         match &mut d.scene {
             Scene::Plane(t) => t.world.debug_draw(flags, g),
             Scene::Space(s) => g.space(s, d.tick, flags),
         }
+        g.finalize_tri_edges();
     })
 }
 #[unsafe(no_mangle)]
@@ -327,6 +343,14 @@ pub extern "C" fn line_count() -> u32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn point_count() -> u32 {
     read(|d| d.geometry.points.len() as u32)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tri_buf_ptr() -> *const u32 {
+    read(|d| d.geometry.tris.as_ptr().cast())
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tri_count() -> u32 {
+    read(|d| d.geometry.tris.len() as u32)
 }
 
 fn dynamic_body(s: &Space, index: usize) -> Option<baryx_3d::BodyId> {
@@ -1053,7 +1077,7 @@ mod tests {
     #[test]
     fn wave4b_render_debug_and_stats_all_scenes() {
         assert_eq!(
-            decode_debug_flags(0),
+            decode_debug_flags(0, false),
             DebugDrawFlags {
                 bodies: true,
                 sensors: true,
@@ -1070,11 +1094,12 @@ mod tests {
             DebugColorMode::ShapeType,
         ];
         for (mode_bits, expected_mode) in expected_modes.into_iter().enumerate() {
-            let decoded = decode_debug_flags(all_layers | ((mode_bits as u32) << 9));
+            let decoded = decode_debug_flags(all_layers | ((mode_bits as u32) << 9), false);
             assert_eq!(
                 decoded,
                 DebugDrawFlags {
                     color_mode: expected_mode,
+                    shape_mode: DebugShapeMode::Wireframe,
                     ..DebugDrawFlags::ALL
                 }
             );
@@ -1238,5 +1263,161 @@ mod tests {
                 ..DebugDrawFlags::ALL
             },
         );
+    }
+
+    #[test]
+    fn solid_xray_wire_and_hide_bodies_all_scenes() {
+        const VIEW_WIRE: u32 = 0;
+        const VIEW_SOLID: u32 = 1 << 11;
+        const VIEW_XRAY: u32 = 2 << 11;
+        const HIDE_BODIES: u32 = 1 << 13;
+
+        assert_eq!(
+            decode_debug_flags(VIEW_WIRE, false).shape_mode,
+            DebugShapeMode::Wireframe
+        );
+        assert_eq!(
+            decode_debug_flags(VIEW_SOLID, false).shape_mode,
+            DebugShapeMode::Solid
+        );
+        assert_eq!(
+            decode_debug_flags(VIEW_XRAY, false).shape_mode,
+            DebugShapeMode::SolidWithWireframe
+        );
+        assert_eq!(
+            decode_debug_flags(VIEW_SOLID, true).shape_mode,
+            DebugShapeMode::SolidWithWireframe
+        );
+        assert_eq!(
+            decode_debug_flags(VIEW_XRAY, true).shape_mode,
+            DebugShapeMode::SolidWithWireframe
+        );
+        assert!(!decode_debug_flags(VIEW_SOLID | HIDE_BODIES, false).bodies);
+
+        for id in 0..=11u32 {
+            assert_eq!(init_scene(id), 1, "failed to init scene {id}");
+            for _ in 0..10 {
+                assert_eq!(step_scene(), 1, "scene {id} failed step");
+            }
+
+            // Wire mode (backward-compat default): no triangles, wireframe present.
+            render_debug(VIEW_WIRE, 0.35, 0.22, 15.0);
+            assert_eq!(tri_count(), 0, "scene {id} wire mode emitted triangles");
+            assert!(line_count() > 0, "scene {id} wire mode missing lines");
+
+            // Solid mode: finite triangles with finalized edge masks.
+            render_debug(VIEW_SOLID, 0.35, 0.22, 15.0);
+            let solid_tris = tri_count();
+            assert!(solid_tris > 0, "scene {id} solid mode emitted no triangles");
+            read(|d| {
+                for (idx, tri) in d.geometry.tris.iter().enumerate() {
+                    assert!(
+                        tri[..9].iter().all(|&v| f32::from_bits(v).is_finite()),
+                        "scene {id} solid tri {idx} has non-finite vertex: {tri:?}"
+                    );
+                    assert_eq!(
+                        tri[10] & !31,
+                        0,
+                        "scene {id} solid tri {idx} unfinalized edge_mask: {:#x}",
+                        tri[10]
+                    );
+                    if id == 2 {
+                        assert_eq!(tri[10], 16, "2D tri must be unlit fill");
+                        assert_eq!(f32::from_bits(tri[2]), 0.0);
+                        assert_eq!(f32::from_bits(tri[5]), 0.0);
+                        assert_eq!(f32::from_bits(tri[8]), 0.0);
+                    }
+                }
+                if id == 8 {
+                    assert!(
+                        d.geometry.tris.iter().any(|t| t[10] & 8 != 0),
+                        "scene 8 cloth missing double-sided triangles"
+                    );
+                }
+                if id == 9 {
+                    assert!(
+                        d.geometry.tris.iter().any(|t| t[10] == (8 | 16)),
+                        "scene 9 water missing double-sided unlit surface triangles"
+                    );
+                }
+            });
+
+            // X-Ray mode: emits both triangles and wireframe lines.
+            render_debug(VIEW_XRAY, 0.35, 0.22, 15.0);
+            assert_eq!(
+                tri_count(),
+                solid_tris,
+                "scene {id} X-Ray triangle count drifted from Solid"
+            );
+            assert!(line_count() > 0, "scene {id} X-Ray missing wireframe lines");
+
+            // Hide bodies: removes all body/virtual/cloth/water/terrain triangles.
+            render_debug(VIEW_SOLID | HIDE_BODIES, 0.35, 0.22, 15.0);
+            assert_eq!(tri_count(), 0, "scene {id} hide_bodies still emitted tris");
+        }
+    }
+
+    #[test]
+    fn scene_11_voxel_solid_terrace_colors_and_splice_parity() {
+        let mut space = Space::new(11).unwrap();
+        for t in 0..20 {
+            space.step(t).unwrap();
+        }
+        let check_solid = |space: &mut Space, color_mode: DebugColorMode, xray: bool| {
+            let mut g = Geometry::default();
+            let flags = DebugDrawFlags {
+                bodies: true,
+                sensors: true,
+                joints: true,
+                aabbs: true,
+                color_mode,
+                shape_mode: if xray {
+                    DebugShapeMode::SolidWithWireframe
+                } else {
+                    DebugShapeMode::Solid
+                },
+                ..Default::default()
+            };
+            g.space(space, 20, flags);
+            g.finalize_tri_edges();
+            assert!(!g.tris.is_empty());
+            // No flat underside triangles at BASIN_ORIGIN.y should remain.
+            let min_y = crate::scenes::BASIN_ORIGIN.y + 1e-4;
+            assert!(
+                g.tris.iter().all(|t| {
+                    let ay = f32::from_bits(t[1]);
+                    let by = f32::from_bits(t[4]);
+                    let cy = f32::from_bits(t[7]);
+                    !(ay <= min_y && by <= min_y && cy <= min_y)
+                }),
+                "flat voxel underside triangles were not skipped"
+            );
+            if color_mode == DebugColorMode::ShapeType {
+                assert!(g.tris.iter().any(|t| t[9] == 0xf062_92ff));
+            } else {
+                assert!(g.tris.iter().any(|t| t[9] == 0x3963_7cff));
+                assert!(g.tris.iter().any(|t| t[9] == 0x368b_b5ff));
+                assert!(g.tris.iter().any(|t| t[9] == 0x42cf_baff));
+            }
+            if !xray {
+                // Solid-only with AABBs: only AABB lines (0xad94ffff), no terrain wireframe splice!
+                assert!(
+                    g.lines.iter().all(|l| l[6] == 0xad94_ffff),
+                    "Solid mode unexpectedly emitted non-AABB wireframe lines"
+                );
+            } else if color_mode == DebugColorMode::ShapeType {
+                assert!(g.lines.iter().any(|l| l[6] == 0xf062_92aa));
+                assert!(g.lines.iter().all(|l| l[6] != 0xf062_92ff));
+            }
+        };
+
+        check_solid(&mut space, DebugColorMode::MotionType, false);
+        check_solid(&mut space, DebugColorMode::ShapeType, false);
+        check_solid(&mut space, DebugColorMode::MotionType, true);
+        check_solid(&mut space, DebugColorMode::ShapeType, true);
+
+        space.excavate(Vec3::new(5., 6., 0.), -Vec3::Y).unwrap();
+        check_solid(&mut space, DebugColorMode::MotionType, false);
+        check_solid(&mut space, DebugColorMode::ShapeType, true);
     }
 }
