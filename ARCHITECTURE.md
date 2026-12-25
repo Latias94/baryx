@@ -13,21 +13,21 @@ either can ship without the other. Dependency depth is measured from `verim`.
 
 | Depth | Crate | Ownership and dependencies |
 | ---: | --- | --- |
-| 0 | `verim` | Allocation-free deterministic `f32`/`f64` math, `verim::simd::Simd` backends, FP guard, and quaternion/dyadic-`i64` quantization with zero mandatory dependencies. |
-| 1 | `baryx-foundation` | Shared BVHs, paged CoW storage, IDs, and state digests. Re-exports `verim` math and declares `#![forbid(unsafe_code)]`. |
-| 2 | `baryx-core` | Dimension-agnostic orchestration, constraint graph, scheduling, rollback, reconcile policies, and `BARYXWLD` v1 binary framing on top of foundation. |
-| 2 | `baryx-geom2d`, `baryx-geom3d` | Independent shapes, narrowphase, QBVH4/voxel/heightfield/plane geometry, and static queries on top of foundation. |
-| 3 | `baryx-2d`, `baryx-3d` | World APIs, wide-SIMD TGS Soft contact & joint solvers, CCD, buoyancy, and binary world codecs. Each depends on foundation, core, and its own geometry crate. |
-| 3 | `baryx-vhacd` | Deterministic pure-Rust offline approximate convex decomposition on top of foundation and `baryx-geom3d`. |
-| 4 | `baryx-character` | Composable kinematic controller for either engine, selected by Cargo features. |
-| 4 | `baryx-vehicle`, `baryx-ragdoll` | Optional 3D wheeled/motorcycle/tracked vehicle suspension, ragdoll, and active pose extensions. |
-| 4 | `baryx-softbody` | Optional deterministic XPBD cloth and volumetric tetrahedral soft bodies with two-way rigid coupling. |
+| 0 | `verim` | Allocation-free deterministic `f32`/`f64` math (independent `verim-vX.Y.Z` cadence), Tier A+B `verim::simd::Simd` backends, FP guard, and quaternion/dyadic-`i64` quantization with zero mandatory dependencies. |
+| 1 | `baryx-foundation` | Shared BVHs, paged CoW storage (`try_reserve_pages_only` + `try_reserve_directories`), IDs, `BARYXDLT` delta / `BARYXREC` recording framing, and state digests. Re-exports `verim` math and declares `#![forbid(unsafe_code)]`. |
+| 2 | `baryx-core` | Dimension-agnostic orchestration, constraint graph, scheduling, rollback, `CoefficientCombineRule`, reconcile policies, and `BARYXWLD` v1 binary framing on top of foundation. |
+| 2 | `baryx-geom2d`, `baryx-geom3d` | Independent shapes (`TaperedCylinder3d`, `OffsetCenterOfMassShape3d`, `EmptyShape3d`, `decompose_polygon_2d`), narrowphase, QBVH4/hot-editable voxel & heightfield/plane geometry, and static queries on top of foundation. |
+| 3 | `baryx-2d`, `baryx-3d` | World APIs, wide-SIMD TGS Soft contact & joint solvers (`Wheel`/`Filter`/`Mover`/`Pogo`, `PathConstraint3d`), pull-step, `explode`, buoyancy, RNEA/IK articulations, streaming, and binary world codecs. Each depends on foundation, core, and its own geometry crate. |
+| 3 | `baryx-vhacd` | Deterministic pure-Rust offline convex decomposition (`Voxel` and CoACD-style `MeshCut`), `sanitize_mesh`, `VhacdObserver` cancellation, and `BARYXVHC` `CookedCompoundBlob` cache on top of foundation and `baryx-geom3d`. |
+| 4 | `baryx-character` | Composable 2D/3D kinematic controller with contact solve hooks, knockback, enhanced seam removal, ledge probing, stance switching, and swimming. |
+| 4 | `baryx-vehicle`, `baryx-ragdoll` | Optional 3D wheeled/motorcycle/tracked vehicles (Pacejka/custom tires, 3-stage hooks, ABS/TCS/ESC, aero, trailers) and ragdolls (dual-space control, RNEA/IK, closed loops, partial ragdoll & limb detachment). |
+| 4 | `baryx-softbody` | Optional deterministic XPBD local-space cloth, Cosserat rod hair/ribbons, `LocalCollider3d` proxies, multilayer anisotropic cloth, `WindZone3d`, `VertexSplit` tearing, plasticity, Neo-Hookean FEM, and LOD. |
 | 5 | `baryx` | Thin facade for core, foundation, and feature-selected engines and extensions. |
 
 Auxiliary excluded workspaces live outside the root `Cargo.lock`:
 - `tools/solver-lab/`: stripped single-threaded scalar sandbox for rapid TGS Soft, joint, and
   articulation prototyping against analytical oracles and `Joint Grid`.
-- `bench/`: isolated stability-gated core (`B1–B12`, `D1–D11`), extension (`E1–E10`), and
+- `bench/`: isolated stability-gated core (`B1–B12`, `D1–D11`), extension (`E1–E15`, `V1`), and
   cross-engine (`bench/compare`) benchmark arena.
 
 ## 2. Core Ownership & Data Flow
@@ -79,24 +79,27 @@ Auxiliary excluded workspaces live outside the root `Cargo.lock`:
    - `DisjointBodyStates` downgrades `&mut [BodyState]` to `&[UnsafeCell<BodyState>]` before
      spawning workers, validates each color once per step into a `VerifiedBatchView`, performs
      raw-pointer-only gather/scatter, and routes static/kinematic dummy lanes to thread-local scratch.
-5. **CoW Rollback, `BARYXWLD` v1 Persistence, Netcode Reconcile & Extensions (`ADR-0008`, `ADR-0012`..`0015`, `ADR-0017`)**:
-   - Pre-allocated Tier-1 POD snapshot rings (`RollbackRing` + explicit `recycle_snapshot`) share
-     O(1) Tier-0 versioned directory roots, `Arc<StaticChunkBlob>`s, and `Arc<SleepingSetSlab>`s
-     with zero steady-state allocations.
-   - Canonical `BARYXWLD` v1 `encode_binary` / `decode_binary` persists full 2D/3D (`f32` and `f64`)
-     worlds, extensions, and registered `UserConstraint`s with bounded fallible decoding and 0-bit
-     forked replay parity. Non-destructive `reconcile_body_state` and `BodyChangeFlags` serve
-     authoritative netcode reconciliation.
+5. **CoW Rollback, `BARYXWLD` / `BARYXDLT` / `BARYXREC` v2, Live Inspector & Extensions (`ADR-0008`, `ADR-0012`..`0020`)**:
+   - Pre-allocated Tier-1 POD snapshot rings (`RollbackRing` + explicit `recycle_snapshot`, sized
+     with `dir_budget(pages)` and `CowPagePool::try_reserve_pages_only`) share O(1) Tier-0
+     versioned directory roots, `Arc<StaticChunkBlob>`s, and `Arc<SleepingSetSlab>`s with zero
+     steady-state allocations.
+   - Canonical `BARYXWLD` v1 persists full 2D/3D (`f32` and `f64`) worlds, extensions, and
+     registered `UserConstraint`s; `BARYXDLT` v1 encodes quantized incremental body deltas;
+     `BARYXREC` v2 adds command-stream, `StepProfile`, compression, and streaming support; and the
+     browser Replayer consumes `LiveInspectorFrame` v1 JSON streams over WebSocket alongside
+     offline 1-ULP diffing.
    - `World3d` (`Vec3`) and `World3dF64` (`DVec3`) share one sealed `WorldPos3` core with 100% API
-     parity; both 2D and 3D worlds support uniform relative `shift_origin(delta)`.
+     parity; both 2D and 3D worlds support uniform relative `shift_origin(delta)` and cooperative
+     pull-model stepping (`begin_step` / `continue_step` / `cancel_step`).
    - Extension crates provide `CharacterVirtual2d`/`3d`, wheeled/motorcycle/tracked `baryx-vehicle`,
-     pooled/articulated `baryx-ragdoll`, and two-way coupled XPBD `baryx-softbody`.
+     RNEA/IK & dual-space `baryx-ragdoll`, and local-space Cosserat/anisotropic/FEM `baryx-softbody`.
 
 ## 3. Verification
 
 - **Determinism**: in-process differential tests across `Scalar4`/`Sse2`/`Avx2`/`Neon`/`Wasm128`,
   native CI on Windows, Linux, and macOS, cross-host `parity_v1` BLAKE3 matching (x86-64 AVX2 vs
-  Apple Silicon ARM64 NEON), 1–16 worker invariance, and 12-scene WASM exact-replay smoke tests.
+  Apple Silicon ARM64 NEON), 1–16 worker invariance, and 14-scene WASM exact-replay smoke tests.
 - **Physics Oracles & Fuzzing**: conservation laws, 3D Dzhanibekov precession, Coulomb cone,
   `Joint Grid` pass/fail gate, `250:1..3000:1` thin-wall & rolling/tumbler invariant probes,
   stateful lifecycle + rollback + binary codec fuzzing, and degenerate artist-geometry torture tests.

@@ -59,6 +59,10 @@ fn main() -> Result<(), PhysicsError> {
 }
 ```
 
-## 平衡控制与减坐标多体
+## 平衡控制、RNEA/IK 铰接树、双空间控制与局部布娃娃
 
-仅靠局部关节电机无法让自由悬空的根骨骼自行保持直立；若需要角色保持站立，须由宿主程序额外提供平衡力。对象池的 `step` 已内置骨骼间碰撞过滤与摆动限位。启用 `articulation` 特性后，还可使用基于减坐标多体/铰接树实现的 `ArticulatedRagdoll3d` 替代方案——请在捕获快照前完成铰接树构建，并配合[统一场景查询](/baryx/zh-cn/simulation/scene-queries/)拾取具体连杆。
+- **减坐标 RNEA 逆动力学、多体 IK 与柔性限位（`articulation`）**：`ArticulationTree` 支持递推牛顿-欧拉逆动力学（`compute_inverse_dynamics`）、逐关节重力补偿（`gravity_compensation`）、阻尼最小二乘多体逆运动学（`solve_ik_target`，配合 `IkTarget3d` / `IkSettings3d` / `IkResult3d`）以及柔性限位（`ArticulationSoftLimit`），可与 `ArticulatedRagdoll3d` 协同使用。
+- **约束优先级与父子间距去碰**：调用 `asset.calculate_constraint_priorities(base_priority)` 按根到叶分配求解优先级以增强重撞稳定性；调用 `asset.disable_parent_child_collisions_with_separation(margin)` 按绑定间距自动过滤相邻骨骼自碰撞。
+- **双空间控制、闭环约束与断肢/局部布娃娃**：通过 `PhysicsControlSettings3d`（`BoneControl3d`、`WorldSpaceControl3d`、`HitReactionBlend3d`）同时融合父空间姿态驱动与世界空间平衡目标；使用 `ClosedLoopJoint3d` 与 `attach_closed_loop_joint` 绑定双手持械或镣铐闭环；调用 `pool.set_subtree_mode(world, slot, bone, mode)` 实现局部布娃娃（如行走中单臂受击松弛），调用 `pool.detach_limb(world, slot, bone)` 在运行时分离肢体。
+
+请在捕获快照前完成铰接树构建，并配合[统一场景查询](/baryx/zh-cn/simulation/scene-queries/)拾取具体连杆。

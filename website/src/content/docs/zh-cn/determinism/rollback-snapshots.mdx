@@ -49,10 +49,11 @@ fn main() -> Result<(), PhysicsError> {
 
 在 2D 场景中对应使用 `World2dSnapshot`、`try_restore_snapshot` 与 `canonical_digest`。触发回滚时，请同步倒回宿主侧输入队列、控制器状态与事件去重状态，并在重模拟期间抑制重复的表现层特效。
 
-## CoW 页面回收、客户端纠偏与二进制同步
+## CoW 页面回收、深回滚目录预算、客户端纠偏与二进制同步
 
+- **深回滚目录池预算修复**：`reserve_rollback_capacity` 通过 `dir_budget(pages)` 自动计算目录根配额，并采用 `CowPagePool::try_reserve_pages_only` 与 `try_reserve_directories` 独立配置页数和目录宽度，彻底消除多页大世界在深回滚环形窗口下的目录耗尽与回退堆分配。
 - **回收被淘汰的快照**：向 `RollbackRing::capture_slot_for_step_with` 和 `truncate_after_with` 传入 `|old| world.recycle_snapshot(old)`，让独占的 CoW 页面与休眠分片（Sleeping Slabs）立即归还对象池，避免堆内存抖动。
 - **非破坏性客户端纠偏**：使用 `world.reconcile_body_state(id, pose, v, w, ReconcilePolicy::default())` 与 `snapshot.body_change_flags(&world, id)` 应用小幅度权威修正，而不会清除接触热启动（Warm-start）冲量。
-- **中途加入与存读档**：使用 `encode_binary_state` / `decode_binary_state`（`BARYXWLD` v1）序列化完整的物理世界与已注册扩展状态。
+- **中途加入、增量同步与存读档**：使用 `encode_binary_state` / `decode_binary_state`（`BARYXWLD` v1）序列化完整物理世界与已注册扩展状态，借助 `BARYXDLT` 量化帧传输网络增量，并通过 `BARYXREC` 进行离线/实时诊断。
 
 完整细节请参阅[二进制持久化与网络同步](/baryx/zh-cn/determinism/binary-persistence-and-netcode/)，或在演练场中直接体验[在线回放与倒带演示](/baryx/zh-cn/showcase/playground/)。

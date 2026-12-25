@@ -27,6 +27,20 @@ const zh = (Astro.currentLocale ?? '').toLowerCase() === 'zh-cn';
     </div>
   </div>
 
+  <div class="live-bar" data-live-bar>
+    <span class="live-title">{zh ? '实时调试连接' : 'Live Inspector'}</span>
+    <input
+      type="url"
+      data-live-url
+      value="ws://127.0.0.1:9001"
+      placeholder="ws://127.0.0.1:9001"
+      spellcheck="false"
+      aria-label={zh ? '实时调试 WebSocket 地址' : 'Live Inspector WebSocket URL'}
+    />
+    <button type="button" data-live-toggle>{zh ? '连接' : 'Connect'}</button>
+    <span class="live-status" data-live-status data-state="idle">{zh ? '离线' : 'Offline'}</span>
+  </div>
+
   <div class="viewport" data-dropzone>
     <canvas aria-label={zh ? '双端确定性回放与 1-ULP 失步诊断视口。拖动旋转视角，滚轮缩放，拖入 .baryxrec 文件加载。' : 'Dual-peer deterministic replay and 1-ULP desync viewport. Drag to orbit, scroll to zoom, or drop a .baryxrec file.'}></canvas>
     <span class="diff-badge" data-status-badge hidden></span>
@@ -79,8 +93,26 @@ const zh = (Astro.currentLocale ?? '').toLowerCase() === 'zh-cn';
     <span>{zh ? '活跃' : 'Awake'} <b data-awake>0</b></span>
     <span>{zh ? '休眠' : 'Sleep'} <b data-sleeping>0</b></span>
     <span>{zh ? '接触' : 'Contacts'} <b data-contacts>0</b></span>
+    <span>{zh ? '关节' : 'Joints'} <b data-joints>0</b></span>
     <span>{zh ? '分歧刚体' : 'Diverged'} <b data-diverged>0</b></span>
     <span>{zh ? '最大位差' : 'Max ΔPos'} <b data-max-delta>0.000 m</b></span>
+  </div>
+
+  <div class="profile-strip" data-profile-strip>
+    <div class="profile-metrics">
+      <span class="profile-label">{zh ? '单步耗时分解' : 'StepProfile'}</span>
+      <span class="pm-bp"><i class="dot"></i>{zh ? '宽相' : 'Broadphase'} <b data-prof-bp>0 µs</b></span>
+      <span class="pm-np"><i class="dot"></i>{zh ? '窄相' : 'Narrowphase'} <b data-prof-np>0 µs</b></span>
+      <span class="pm-sv"><i class="dot"></i>{zh ? '求解器' : 'Solver'} <b data-prof-sv>0 µs</b></span>
+      <span class="pm-tot">{zh ? '总计' : 'Total'} <b data-prof-tot>0 µs</b></span>
+      <span class="profile-empty" data-prof-empty>{zh ? '当前帧无计时采样' : 'No timing samples on this frame'}</span>
+    </div>
+    <div class="profile-bar" aria-label={zh ? '步进阶段耗时比例条' : 'Step phase timing breakdown bar'}>
+      <span class="seg-bp" data-bar-bp style="width:0%"></span>
+      <span class="seg-np" data-bar-np style="width:0%"></span>
+      <span class="seg-sv" data-bar-sv style="width:0%"></span>
+      <span class="seg-other" data-bar-other style="width:0%"></span>
+    </div>
   </div>
 
   <div class="controls debug">

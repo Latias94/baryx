@@ -14,10 +14,12 @@ Pass a triangle soup to `decompose_mesh(vertices, indices, &params)` or an exist
 
 | `VhacdParams` field | Default | Effect |
 | --- | --- | --- |
+| `mode` | `DecomposeMode::Voxel` | `Voxel` (classic grid) or `MeshCut` (CoACD-style direct mesh cutting with Hausdorff concavity + deterministic MCTS lookahead) |
 | `resolution` | `40` | Voxel cells along the longest axis (`16..=128`) |
 | `max_voxels` | `2,097,152` | Hard upper bound on total grid cells |
 | `max_convex_hulls` | `16` | Maximum cooked hulls (`1..=256`) |
 | `concavity` | `0.0025` | Stopping threshold as a fraction of unsplit digital convex volume |
+| `hausdorff_threshold` / `mcts_iterations` | `0.05` / `48` | Stopping concavity and deterministic MCTS budget in `DecomposeMode::MeshCut` |
 | `max_vertices_per_hull` | `32` | Conservative outer vertex cap (`4..=128`) |
 | `enforce_fast_sat_tier` | `true` | Guarantees `HullDispatchTier::FastSimdSat` (`V, F, E <= 128`) on every hull |
 | `fill_mode` | `FloodFill` | `FloodFill`, `SurfaceOnly` (26-connected shell), or `RaycastParity` (crack-tolerant) |
@@ -25,6 +27,12 @@ Pass a triangle soup to `decompose_mesh(vertices, indices, &params)` or an exist
 | `convex_radius` | `0.0` | Non-negative collision margin excluded from core mass |
 
 Leaving `enforce_fast_sat_tier: true` guarantees every cooked hull routes through Baryx's zero-EPA 8-bit SIMD SAT narrowphase rather than falling back to `HullDispatchTier::LargeGjkEpa`.
+
+## Mesh sanitization, cancellation & `BARYXVHC` binary caching
+
+- **Pre-cook sanitization (`sanitize_mesh`)**: Call `sanitize_mesh(&verts, &tris, &SanitizeParams::default())` to weld duplicate vertices, drop degenerate slivers, and inspect `MeshDiagnostics` before decomposition.
+- **Progress & cooperative cancellation (`VhacdObserver`)**: Call `decompose_mesh_with_observer` / `decompose_trimesh_with_observer` to receive monotonic progress across `VhacdStage` phases and return `false` to cancel long bakes cleanly (`Ok(None)`).
+- **Authenticated binary cache (`CookedCompoundBlob`)**: Persist cooked hulls with `CookedCompoundBlob::encode(&output)` (`BARYXVHC` v1 BLAKE3-authenticated framing) and reload instantaneously at runtime via `blob.decode()`.
 
 ## Cook a concave arch into a dynamic compound
 
@@ -66,8 +74,13 @@ fn main() -> Result<(), PhysicsError> {
     assert!(output.hulls.len() >= 2);
     assert!(output.hulls.iter().all(|h| h.tier() == HullDispatchTier::FastSimdSat));
 
+    // Cache cooked hulls in BARYXVHC v1 format and reload cleanly.
+    let blob = baryx::vhacd::CookedCompoundBlob::encode(&output)?;
+    let cached = blob.decode()?;
+    assert_eq!(cached.hulls.len(), output.hulls.len());
+
     let mut world = World3d::new();
-    let compound = MutableCompoundShape3d::from_hulls(&output.hulls)?;
+    let compound = MutableCompoundShape3d::from_hulls(&cached.hulls)?;
     let arch = world.create_body(BodyDesc3d::dynamic_at(Vec3::Y))?;
     world.attach_mutable_compound(arch, &compound)?;
     Ok(())

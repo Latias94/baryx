@@ -1,6 +1,6 @@
 ---
-title: 双端 Diff 离线回放器
-description: 在浏览器中加载 BARYXREC v1 离线录制文件，拖动时间轴、叠加双端幽灵轮廓，并一键定位首个 1-ULP 失步帧与字段。
+title: 双端 Diff 离线回放与实时调试器
+description: 在浏览器中加载 BARYXREC 离线录制、查看单步耗时分解（StepProfile）、定位 1-ULP 失步，或通过 WebSocket 实时检视物理世界。
 tableOfContents: false
 ---
 import Replayer from '../../../../components/Replayer.astro';
@@ -19,6 +19,27 @@ import Replayer from '../../../../components/Replayer.astro';
 | `[` / `←` | 切换到上一帧 |
 | `]` / `→` | 切换到下一帧 |
 | `F` | 跳转到首个失步帧 |
+
+## 单步耗时分解与实时调试连接（Live Inspector）
+
+- **单步耗时分解条（`StepProfile`）**：实时展示每一帧的 **宽相**、**窄相**、**求解器** 与 **总计** 微秒耗时（`µs`）及阶段占比进度条，并在遥测栏补充展示当前 **关节** 数量（同时支持离线录制与实时调试流）。
+- **实时调试连接（`ws://127.0.0.1:9001`）**：默认保持 **离线** 状态，静态托管页面不会产生任何后台网络请求或报错。输入 `ws://` 或 `wss://` 地址并点击 **连接** 后，即可实时接收 `LiveInspectorFrame` v1 JSON 帧，复用同一套 2D/3D 相机、视图模式（**实体** / **透视** / **线框**）、单步耗时分解条与 BLAKE3 摘要读数：
+
+```json
+{
+  "v": 1,
+  "dim": 3,
+  "tick": 42,
+  "digest": "<64-hex>",
+  "label": "server-peer",
+  "fixed_dt": 0.016666668,
+  "profile": { "broadphase_us": 120, "narrowphase_us": 240, "solver_us": 410, "total_us": 810 },
+  "stats": { "bodies": 64, "awake": 48, "sleeping": 16, "contacts": 112, "joints": 12 },
+  "bodies": [
+    { "id": 1, "kind": 2, "awake": true, "pos": [0, 1.5, 0], "rot": [0, 0, 0, 1], "vel": [0, -1.2, 0], "half_extents": [0.5, 0.5, 0.5] }
+  ]
+}
+```
 
 ## 在 Rust 中生成与比对 `.baryxrec` 录制文件
 

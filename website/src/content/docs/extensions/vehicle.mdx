@@ -65,6 +65,12 @@ fn main() -> Result<(), PhysicsError> {
 }
 ```
 
+## Tire models, step hooks, aerodynamics, self-righting & trailers
+
+- **Surface friction & custom tire curves**: Pass a `FrictionCombiner` to blend wheel and ground materials (ice, mud, asphalt), and supply a `TireForceCallback` (including built-in `PacejkaTireParams` / `PacejkaCurve` and `evaluate_pacejka_magic_formula`) for custom longitudinal/lateral force curves with `TireSettings::load_sensitivity` (nonlinear tire load sensitivity) and `pneumatic_trail` (self-aligning steering torque).
+- **3-stage `VehicleStepHooks` & `AbsTcsEscAssist`**: Hook pre-probe, post-probe, and post-solve phases via `VehicleStepHooks` or plug in the built-in `AbsTcsEscAssist` stability/traction/anti-lock controller.
+- **Aerodynamics, self-righting, trailers & rubble resilience**: Configure `AeroSettings` for speed-squared drag and downforce, `SelfRightingSettings` for rollover recovery torque, `TrailerHitchDesc3d` + `attach_trailer_hitch` / `couple_trailer_controllers` / `trailer_yaw_angle` for articulated trailers, and `rubble_mass_ratio_threshold` so light debris under a tire never launches a heavy chassis.
+
 ## Tune in order
 
 Check loaded clearance before increasing grip. A bottomed suspension transfers load to the hull. Raise damping gradually if the chassis oscillates, then test braking while turning. Combined slip can exhaust the tire budget. For multiple vehicles call `prepare_step` on each and advance the world once. Each controller's convenience `step` already advances the world.

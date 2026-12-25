@@ -44,3 +44,9 @@ fn release(w: &mut World3d, owner: BodyId) -> Result<BodyId, PhysicsError> {
 ```
 
 Call `w.remove_ignored_body_pair(prop, owner)?` after separation. Pair exclusions are symmetric and survive snapshot capture. Use a query filter separately when aiming past the owner.
+
+## Impact hit events, target transforms & solver parity
+
+- **Impact `Hit` events**: Set `shape_desc.enable_hit_events = true` and tune `SolverConfig::hit_event_speed_threshold` (default `1.0` m/s). When approach speed exceeds the threshold, `world.events().contacts` emits `ContactEventKind::Hit { normal_impulse, approach_speed }` for impact audio and damage thresholds.
+- **Target transforms**: Use `set_kinematic_target` (2D/3D) or `World2d::set_body_target_transform(body, target, dt)` to solve exact linear and angular velocities reaching a scripted pose over `dt` while preserving contact response.
+- **Dynamic CCD & restitution propagation**: Enable `SolverConfig::enable_dynamic_ccd` for fast dynamic-vs-dynamic bullet sweeps, and `SolverConfig::enable_restitution_propagation` with `restitution_iterations` for crisp multi-body Newton's-cradle momentum transfer.

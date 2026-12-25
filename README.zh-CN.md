@@ -19,7 +19,7 @@
 [![WASM](https://img.shields.io/badge/WASM-simd128-7965d6)](#cargo-特性)
 [![Docs](https://img.shields.io/badge/docs-guide-0e7490)](https://frankorz.com/baryx/zh-cn/)
 
-[**在线 WASM 演练场（12 个场景）**](https://frankorz.com/baryx/zh-cn/showcase/playground/) · [**使用指南**](https://frankorz.com/baryx/zh-cn/) · [**宿主引擎集成**](./docs/host-integration.zh-CN.md) · [API 文档](https://docs.rs/baryx) · [基准测试](#基准测试) · [示例](#示例)
+[**在线 WASM 演练场（14 个场景）**](https://frankorz.com/baryx/zh-cn/showcase/playground/) · [**双端回放与实时调试器**](https://frankorz.com/baryx/zh-cn/showcase/replayer/) · [**使用指南**](https://frankorz.com/baryx/zh-cn/) · [**宿主引擎集成**](./docs/host-integration.zh-CN.md) · [API 文档](https://docs.rs/baryx) · [基准测试](#基准测试) · [示例](#示例)
 
 [English](./README.md) · **简体中文**
 
@@ -52,11 +52,11 @@
 
 - **回滚期间全程保持 SIMD 开启。** 在相同的固定输入与配置下，跨 `Scalar4`、`Sse2`、`Avx2`（8 路宽）、`Neon` 与 `Wasm128` 以及 1–16 个工作线程保持逐比特一致仿真——已通过 **1,390/1,390** 项工作区测试、Windows x86-64 AVX2 与 Apple Silicon AArch64 NEON 之间 **26/26** 项逐比特一致的 `parity_v1` BLAKE3 摘要校验，以及 53 项真实工作室问题回归测试与 12/12 个 WebAssembly 场景验证。
 - **只为你发布的 crate 付费。** `baryx-2d` 与 `baryx-3d` 按维度严格隔离（`#![no_std]` + `alloc`），13 个工作区库中有 11 个强制启用 `#![forbid(unsafe_code)]`（由 CI 中的 `ci/check_boundaries.py` 强制门禁；库代码中的 `unsafe` 仅严格收口于 `verim` 的 SIMD/`fp_guard` 以及 `baryx-core` 的 `disjoint` 图着色散射写入与常驻线程池，并通过 Miri 零 UB 审计），无 C++ 工具链依赖，也无强制 ECS 绑定。
-- **零分配回滚、网络状态校正与二进制持久化。** 两级写时复制（CoW）快照（`capture_snapshot`、`restore_snapshot`、`recycle_snapshot`、`RollbackRing`）在 Windows、Linux 和 macOS 上共享未变更页并实现 0 稳态堆分配；非破坏性的 `reconcile_body_state` + `BodyChangeFlags` 可在不清除接触热启动（warm-start）的前提下完成客户端预测纠偏；规范二进制格式 `BARYXWLD` v1（`encode_binary_state` / `decode_binary_state`，约 228 MiB/s 编码、约 200 MiB/s 解码，配有冻结黄金语料与 60,000 次恶意变异模糊测试）以 0 比特分支偏差闭环解决中途加入（late-join）与持久化重放。
-- **一流的 2D / 3D 几何体、地形与宽 SIMD 求解器。** `baryx-2d` 与 `baryx-3d` 均运行 8 路宽 SIMD 接触与刚体关节求解器（`Revolute`、`Prismatic`、`Distance`、`Weld`/`Fixed`、`Motor`），支持原地 `set_shape_material`、运行时 `set_joint_collide_connected` 以及穿透预算 CCD。`baryx-3d` 进一步提供可断裂关节（`JointBrokenEvent`）、原生 `SwingTwist`、内置 `Gear` / `RackAndPinion` / `Pulley` 机械联动、64 字节量化 QBVH4 活动边 `TriMesh3d`、支持镂空的 `HeightField3d`、原生 `VoxelGrid3d`、无限 `HalfSpace3d` 平面、`TaperedCapsule3d`、`MutableCompoundShape3d`、基于浸没体积的 `BuoyancySurface3d`、Featherstone 铰接体，以及离线纯 Rust 凸分解库 `baryx-vhacd`。
+- **零分配回滚、网络纠偏、量化增量与二进制持久化。** 两级写时复制（CoW）快照（`capture_snapshot`、`restore_snapshot`、`recycle_snapshot`、`RollbackRing` 与深回滚 `dir_budget` 目录池预算）在三大桌面平台共享未变更页并维持 0 稳态分配；非破坏性 `reconcile_body_state` + `BodyChangeFlags` 在不重置接触热启动的前提下平滑纠偏；`BARYXDLT` 量化帧用于低带宽增量同步；规范二进制 `BARYXWLD` v1（约 228 MiB/s 编码、约 200 MiB/s 解码）、`BARYXREC` 离线双端 1-ULP 回放与浏览器实时 WebSocket 调试器闭环解决中途加入与失步排查。
+- **一流的 2D / 3D 几何体、地形与宽 SIMD 求解器。** `baryx-2d` 与 `baryx-3d` 均提供 8 路宽 SIMD 接触与刚体关节求解器、协作式拉取步进（`begin_step`/`continue_step`/`cancel_step`）、`ContactEventKind::Hit` 速度阈值事件、径向爆炸 `explode`、`CoefficientCombineRule` 与自定义材质组合回调、`enable_restitution_propagation`、`enable_dynamic_ccd`、可断裂关节（`JointBrokenEvent`）、浮力与可变复合体。`baryx-2d` 新增 `Wheel`/`Filter`/`Mover`/`Pogo` 关节、统一 `JointSpring2d`、`CustomConstraint2d`、`ChainDesc2d`、`decompose_polygon_2d` 与 `apply_wind`；`baryx-3d` 新增 `PathConstraint3d`、`TaperedCylinder3d`、`OffsetCenterOfMassShape3d`、`EmptyShape3d`、支持局部热更新的 `HeightField3d`/`VoxelGrid3d`、QBVH4 `TriMesh3d`、Featherstone RNEA/IK 铰接树以及支持 `Voxel` + CoACD 级 `MeshCut` 与 `BARYXVHC` 缓存的纯 Rust `baryx-vhacd`。
 - **兼顾开放世界超大坐标与 SIMD 性能。** 既可使用统一的相对 `shift_origin(delta)` 对 `f32` / `f64` 世界执行原点平移，也可启用 `f64-world`（`World2dF64` / `World3dF64`）获得双精度位置、横跨刚体与铰接体的 `f64` 空间查询（`cast_ray_f64_all_targets`）、后台地形/体素区块流式加载以及内置相对原点读回。
-- **开箱即用的玩法扩展、柔体仿真与成熟引擎级可观测性。** 提供可组合的 `baryx-character`（`CharacterVirtual2d`/`3d`）、`baryx-vehicle`（轮式、摩托车与履带载具控制器）、`baryx-ragdoll`（池化布娃娃与支持主动姿态驱动的 Featherstone 铰接布娃娃）与 `baryx-softbody`（确定性 XPBD 布料与双向刚柔耦合的 Neo-Hookean 体积柔体）——同时内置 `DebugColorMode`（`MotionType`、`SleepState`、`Island`、`ShapeType`）、`DebugShapeMode`（`Wireframe`、`Solid`、`SolidWithWireframe`）、AABB 裁剪的 `debug_draw_in_bounds`、零分配扩展调试绘制、`WorldStats2d`/`WorldStats3d`、`StepProfile2d`/`StepProfile3d` 以及 1-ULP 级离线失步诊断工具 `diff_world_state_2d`/`diff_world_state_3d`。
-- **独立的确定性数学库（`verim`）。** [verim](https://github.com/Latias94/baryx/blob/main/crates/verim/README.md) 可单独发布与集成：`#![no_std]`、零堆分配、零强制依赖、MSRV 1.85，提供确定性 `f32`/`f64` 线性代数、宽 SIMD 超越函数、4 字节四元数量化以及基于二进 `i64` 晶格的大世界坐标量化。
+- **玩法扩展、二次元柔体次级运动与成熟引擎可观测性。** 提供可组合的 `baryx-character`（完整接触回调、击退、攀爬边缘探测、姿态切换与游泳）、`baryx-vehicle`（轮式/摩托/履带、Pacejka/自定义轮胎曲线、三阶段钩子、ABS/TCS/ESC、空动、自回正与拖车耦合）、`baryx-ragdoll`（RNEA/IK 铰接、双空间控制、闭环约束、局部布娃娃与断肢分离）与 `baryx-softbody`（局部空间惯性缩放、Cosserat 弹性杆双马尾/头发、`LocalCollider3d` 身体代理、各向异性多层布料、`ClothProxySkinning3d`、`WindZone3d`、`TearMode::VertexSplit`、塑性形变、Neo-Hookean FEM 与 LOD）——并配套 `DebugColorMode`、`DebugShapeMode`、`StepProfile2d`/`StepProfile3d`、`BARYXREC` 1-ULP 诊断与实时 WebSocket 调试器。
+- **独立的确定性数学库（`verim`）。** [verim](https://github.com/Latias94/baryx/blob/main/crates/verim/README.md) 通过 `verim-vX.Y.Z` 独立发版：`#![no_std]`、零堆分配、零强制依赖、MSRV 1.85，经 Tier A + Tier B 优化的确定性 `f32`/`f64` 线性代数、宽 SIMD 超越函数、4 字节四元数量化与二进 `i64` 大世界晶格量化。
 
 ## 30 秒快速上手
 
@@ -144,17 +144,17 @@ fn main() -> Result<(), PhysicsError> {
 
 全部 8 项运行时仿真扩展（`E1–E8`）均保持 **0 稳态堆分配**：256 个 `CharacterVirtual3d`（**2.24 ms**）、24 辆轮式/摩托车/履带混合载具（**10.02 ms**）、24 具池化/主动布娃娃（**6.48 ms**）、900 质点 XPBD 布料（**2.18 ms**）、1,296 四面体 Neo-Hookean 柔体（**3.48 ms**，0 次翻转）、双向刚柔耦合（**1.73 ms**，0 次回放偏差）、64 个浮力刚体（**3.34 ms**）、可断裂吊桥（**0.085 ms**）、离线 `baryx-vhacd`（**2.30 ms** p50），以及 `BARYXWLD` v1 存取（**228.3 MiB/s** 编码、**199.7 MiB/s** 解码、0 重编码差异、0 回放偏差）。
 
-### 独立数学库 `verim`（`verim-bench`，ns/op，16,384 项/批）
+### 独立数学库 `verim`（`verim-bench`，ns/op，16,384 项/批，Tier A + Tier B）
 
-`verim` 强制跨指令集逐比特一致（`Scalar4 == Sse2 == Avx2 == Neon`，零 FMA、零 `libm`）。线性代数行将标量批处理与 `glam 0.34.4`（16 字节 SSE，`slerp` 使用宿主 `libm`）及 `nalgebra 0.35.0`（无检查 `normalize`）对比；超越函数行同时展示 **1× 标量** 与 **8× AVX2** 相对于标量 `std`（`libm`）的表现。
+`verim` 强制跨指令集逐比特一致（`Scalar4 == Sse2 == Avx2 == Neon == Wasm128`，零 FMA、零 `libm`），以下为 Windows x64 Intel i7-11700 AVX2 空闲 CPU Release 实测：
 
-| 线性代数（`f32`） | verim | glam 0.34.4 | nalgebra 0.35.0 | 超越函数（`f32`） | verim 1× | verim AVX2 8× | `std`（`libm`，1×） |
-| --- | ---: | ---: | ---: | --- | ---: | ---: | ---: |
-| `Quat` 乘法 + 旋转 `Vec3` | 3.86 | 4.38 | **2.46** | `sin_cos`（≤ 2 ULP） | 8.03 | **0.92** (13.0×) | 11.99 |
-| `Quat::slerp` | 27.52 | **19.14** | 27.02 | `atan2`（≤ 3 ULP） | 2.26 | **1.15** (14.0×) | 16.09 |
-| `Mat4` 乘法 | 4.73 | **4.29** | 6.88 | `exp`（≤ 1 ULP） | 1.76 | **0.84** (2.9×) | 2.47 |
-| `Mat4` 求逆（`_or_zero`） | 9.71 | **7.55** | 33.82 | `ln`（≤ 1 ULP） | **1.64** | 2.27 | 2.92 |
-| `Vec3` 点积+叉积+归一化 | 2.94 | 2.12 | **1.78** | `powf`（1 ULP） | 18.94 | **2.96** (2.2×) | 6.60 |
+| 线性代数（`f32`） | 优化前 → 优化后（`verim`） | 亮点 | 超越函数（`f32`） | 标量（1×） | AVX2（8×） | 亮点 |
+| --- | ---: | --- | --- | ---: | ---: | --- |
+| `Quat` 乘法 + 旋转 `Vec3` | `4.042 →` **2.627** | **比 `glam` 快 1.59×** | `sin_cos` | `11.119 →` **6.075** | **0.896** | 标量 **比 `libm` 快 2.09×** |
+| `Quat::slerp` | `32.175 →` **20.919** | 单次 `sin_cos`，零 `libm` | `atan2` | **1.671** | **0.863** | **比 `libm` 快 16.9×**，≤ 2 ULP |
+| `Mat4` 乘法 | `8.060 →` **4.275** | **提速 1.89×** | `powf` | `25.572 →` **11.137** | **2.757** | SSE2 `4.372 ns` |
+| `Mat4` 求逆（`_or_zero`） | `16.275 →` **10.773** | 距 `glam` 仅 2.7%，**3.04× 快于 `nalgebra`** | `Quat` 打包 `u32`/`u64` | `16.05/14.64 →` **10.17/9.95** | — | 无分支最小三元素编码 |
+| `Vec3::normalize_or_zero` | `1.904 →` **1.580** | 溢出与次正规数安全 | — | — | — | 独立 `verim-vX.Y.Z` 发版 |
 
 完整评测方法、p99 尾延迟、`E1–E10` 明细、`v0.3.0` GitHub Actions CI 验证记录（3D Tier-1 稳定性通过率升至 **14 / 16**，`3D-MixedMesh-2k` 与 `3D-RainChurn-2k` 均已通过，外加 10,000 帧嵌套回滚 `d3` 与 1..=16 线程跨扩展长时压测全绿）、量化耗时（`u32` 打包/解包 **12.9 / 6.6 ns**）以及复现命令详见 [基准测试方法指南](https://frankorz.com/baryx/zh-cn/benchmarks/overview/)。
 
@@ -207,7 +207,7 @@ baryx = { version = "0.3", default-features = false, features = ["3d"] }
 
 ## 示例
 
-通过 `cargo run --locked --all-features --example <name>` 运行任意示例（或仅传入下表列出的最小 feature 集）。可在 [示例画廊](https://frankorz.com/baryx/zh-cn/showcase/examples/) 与 [在线 WASM 演练场](https://frankorz.com/baryx/zh-cn/showcase/playground/) 中浏览全部卡片、实时录制与 12 个浏览器交互演示。
+通过 `cargo run --locked --all-features --example <name>` 运行任意示例（或仅传入下表列出的最小 feature 集）。可在 [示例画廊](https://frankorz.com/baryx/zh-cn/showcase/examples/) 与 [在线 WASM 演练场](https://frankorz.com/baryx/zh-cn/showcase/playground/) 中浏览全部卡片、实时录制与 14 个浏览器交互演示。
 
 | 示例 | 最小特性集 | 演示内容 |
 | --- | --- | --- |

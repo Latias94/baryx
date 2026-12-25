@@ -73,4 +73,71 @@ fn main() -> Result<(), PhysicsError> {
 }
 ```
 
-启用 `f64-world` 特性即可使用 `SoftBodyController3dF64`，支持双精度世界平移与相对渲染原点坐标读取（`read_positions_relative_to(render_origin, &mut out)`）。布料与四面体体积软体协同耦合的完整示例参见 [softbody_cloth_and_volume.rs](https://github.com/Latias94/baryx/blob/main/examples/softbody_cloth_and_volume.rs)。
+启用 `f64-world` 特性即可使用 `SoftBodyController3dF64`，支持双精度世界平移与相对渲染原点坐标读取（`read_positions_relative_to(render_origin, &mut out)`）。
+
+## 二次元角色次级运动、Cosserat 头发、FEM 与撕裂
+
+`baryx-softbody` 内置面向裙摆、披风、飘带与二次元双马尾的完整确定性次级运动管线（可在[在线演练场](/baryx/zh-cn/showcase/playground/?scene=anime-cloth)直接体验 **二次元裙摆与双马尾**）：
+
+| 能力模块 | 核心 API | 作用说明 |
+| --- | --- | --- |
+| 局部空间参考系 | `LocalSpaceConfig3d`、`set_reference_frame`、`on_teleport` | 缩放角色平移/旋转惯性、限制闪避高速尖峰、生成运动迎面风，并在瞬移时零拉伸重置 |
+| Cosserat 弹性杆头发与飘带 | `SoftBodyAsset3d::hair_strands`、`HairStrandDesc3d`、`HairMaterial3d`、`AngleLimit3d`、`HairGridConfig3d`、`RenderStrandBinding3d` | 无 180° 翻转的 Bishop 标架、重力预载（`gravity_preload_factor`）、四段弯曲柔度、锥角限位、欧拉聚簇网格与高密渲染发丝插值 |
+| 轻量局部身体代理碰撞体 | `LocalCollider3d`（`sphere`、`capsule`、`tapered_capsule`、`plane`、`inside_sphere`、`inside_capsule`）、`set_local_colliders`、`update_local_collider_pose` | 绕过全场景 BVH 的子步扫掠肢体防穿透代理 |
+| 各向异性与多层布料 | `SoftBodyAsset3d::cloth_anisotropic`、`VertexWeightMap3d`（`cloth_layer`、`anim_drive_stiffness`/`damping`、`world_transform_influence`）、`enable_surface_self_collision` | 独立经/纬/剪切柔度、动画柔驱动（AnimDrive）+ `SkinnedConstraint3d` 防穿背阻挡球，以及由内而外的多层自碰撞优先序 |
+| 代理网格到渲染网格蒙皮 | `ClothProxySkinning3d::bind`、`evaluate_render_positions` | 零分配重心坐标 + 法向偏移映射，将低模仿真结果驱动至高模美术服装 |
+| 局部空间风场 | `WindZone3d::{Directional, Radial, Vortex, Turbulence}`、`set_wind_zones` | 确定性定向、径向、涡旋与湍流风场 |
+| 顶点拆分撕裂与塑性形变 | `TearMode::VertexSplit`、`tear_edge`、`tear_in_sphere`、`tear_events`、`PlasticityConfig3d`、`reset_plasticity` | 质量守恒的拓扑顶点撕裂，以及永久性塑性折痕形变 |
+| Neo-Hookean 有限元与 LOD | `NeoHookeanTet3d`、`SoftBodyAsset3d::neo_hookean_box`、`min_neo_hookean_det_f`、`SoftBodyLod3d`、`set_lod_state` | 抗翻转四面体 Neo-Hookean 有限元，以及平滑的模拟-动画混合与降频步进 LOD |
+
+```rust
+use baryx::d3::*;
+use baryx::softbody::*;
+
+fn main() -> Result<(), PhysicsError> {
+    let mut world = World3d::new();
+    let mut strand = HairStrandDesc3d::new(
+        vec![Vec3::new(0.0, 1.6, 0.0), Vec3::new(0.0, 1.4, -0.05), Vec3::new(0.0, 1.2, -0.1)],
+        0.015,
+    );
+    strand.material.gravity_preload_factor = 0.7;
+    strand.material.angle_limit = Some(1.1);
+    let hair_asset = SoftBodyAsset3d::hair_strands(&[strand])?;
+
+    let cfg = SoftBodyConfig3d {
+        enable_rigid_coupling: false,
+        local_space: LocalSpaceConfig3d {
+            linear_inertia_scale: 0.35,
+            angular_inertia_scale: 0.35,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut hair = SoftBodyController3d::register(
+        &mut world,
+        1,
+        hair_asset,
+        BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
+        cfg,
+    )?;
+    hair.set_local_colliders(&[LocalCollider3d::tapered_capsule(
+        Vec3::new(0.0, 1.0, 0.0),
+        Vec3::new(0.0, 1.5, 0.0),
+        0.14,
+        0.11,
+    )])?;
+    hair.set_wind_zones(&[WindZone3d::Vortex {
+        center: Vec3::new(0.0, 1.2, 0.0),
+        axis: Vec3::Y,
+        tangential_speed: 4.0,
+        inward_pull: 0.0,
+        radius: 0.8,
+    }])?;
+    hair.set_reference_frame(BodyPose3d::new(Vec3::new(0.1, 0.0, 0.0), Quat::IDENTITY), 1.0 / 60.0)?;
+    hair.step(&mut world, 1.0 / 60.0)?;
+    assert!(hair.particle_positions().iter().all(|p| p.is_finite()));
+    Ok(())
+}
+```
+
+布料与四面体体积软体协同耦合的完整示例参见 [softbody_cloth_and_volume.rs](https://github.com/Latias94/baryx/blob/main/examples/softbody_cloth_and_volume.rs)。

@@ -65,6 +65,12 @@ fn main() -> Result<(), PhysicsError> {
 }
 ```
 
+## 轮胎模型、三阶段步进钩子、空气动力学、防翻回正与拖车耦合
+
+- **路面摩擦组合与自定义轮胎曲线**：通过 `FrictionCombiner` 定制车轮与地面（冰面、泥地、柏油路）的摩擦融合策略；通过 `TireForceCallback`（内置 `PacejkaTireParams` / `PacejkaCurve` 与 `evaluate_pacejka_magic_formula`）接入自定义纵/横向轮胎力曲线，并支持 `TireSettings::load_sensitivity`（载荷非线性灵敏度）与 `pneumatic_trail`（气动拖距回正力矩）。
+- **三阶段 `VehicleStepHooks` 与 `AbsTcsEscAssist`**：借助 `VehicleStepHooks` 介入探测前、探测后与求解后阶段，或直接启用内置的 `AbsTcsEscAssist`（防抱死/牵引力控制/车身稳定辅助）。
+- **空气动力学、翻车自回正、拖车铰接与碎石容错**：配置 `AeroSettings` 获得气动阻力与高速下压力，配置 `SelfRightingSettings` 提供翻车回正力矩，使用 `TrailerHitchDesc3d`、`attach_trailer_hitch`、`couple_trailer_controllers` 与 `trailer_yaw_angle` 搭建多节铰接拖车，并通过 `rubble_mass_ratio_threshold` 避免车轮碾过轻质碎石时意外弹飞重型底盘。
+
 ## 调校顺序
 
 在提高轮胎抓地力之前，先检查满载状态下的离地间隙。悬架触底会将载荷直接冲击到底盘碰撞体上。若底盘持续振荡，可逐步增大阻尼，随后测试制动叠加转向时的表现——复合滑移可能会耗尽轮胎的摩擦圆预算。场景中存在多辆载具时，请先依次对每辆载具调用 `prepare_step`，再统一推进一次物理世界；单个控制器的便捷方法 `step` 内部已包含推进世界的调用。

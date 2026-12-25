@@ -82,3 +82,47 @@ fn main() -> Result<(), PhysicsError> {
 ```
 
 完整的中途加入、客户端平滑纠偏与倒带重放循环参见 [binary_persistence_and_reconcile.rs](https://github.com/Latias94/baryx/blob/main/examples/binary_persistence_and_reconcile.rs)。
+
+## 量化网络增量同步（`BARYXDLT`）
+
+在带宽受限的高频权威状态同步场景下，`baryx::foundation::binary::delta` 提供经 BLAKE3 认证的 `BARYXDLT` 增量帧格式（`encode_delta_2d` / `decode_delta_2d` 与 `encode_delta_3d` / `decode_delta_3d`），支持 `DeltaQuantConfig`、`BodyDeltaFlags`、二进定点绝对/相对位置编码（`DeltaPosition2d` / `DeltaPosition3d`）、`pack_rot2_u16` 以及 `QuatPrecision::{Bits32, Bits64}` 最小三元素四元数量化（`DeltaRotation3d`），并由 `DeltaLimits` 强制约束解码上限：
+
+```rust
+use baryx::foundation::binary::delta::*;
+use baryx::foundation::binary::WorldKind;
+use baryx::foundation::id::BodyId;
+use baryx::foundation::math::{Quat, Vec3};
+
+fn main() -> Result<(), baryx::d3::PhysicsError> {
+    let cfg = DeltaQuantConfig::default();
+    let frame = DeltaFrame3d {
+        world_kind: WorldKind::World3d,
+        quant: cfg,
+        base_tick: 10,
+        target_tick: 11,
+        bodies: vec![BodyDelta3d {
+            body_id: BodyId::from_raw(0, 1),
+            position: Some(DeltaPosition3d::absolute_vec3(
+                Vec3::new(1.25, 2.0, -0.5),
+                cfg.position_frac_bits,
+            )?),
+            rotation: Some(DeltaRotation3d::from_quat(Quat::IDENTITY, cfg.quat_precision)?),
+            linear_velocity: None,
+            angular_velocity: None,
+            flags: BodyDeltaFlags { woke_up: true, ..Default::default() },
+        }],
+        removed_bodies: Vec::new(),
+    };
+    let mut wire = Vec::new();
+    encode_delta_3d(&frame, &mut wire)?;
+    let decoded = decode_delta_3d(&wire, DeltaLimits::default())?;
+    assert_eq!(decoded.target_tick, 11);
+    assert_eq!(decoded.bodies.len(), 1);
+    Ok(())
+}
+```
+
+## `BARYXREC` v2 录制与实时调试协议（Live Inspector）
+
+- **`BARYXREC` v2**：在 `BARYXREC` v1 逐帧摘要与 `BARYXWLD` 关键帧基础上，扩展支持命令流记录、每帧 `StepProfile` 耗时分解载荷、可选压缩以及面向长时压测的流式分段写入，并可在浏览器端的[双端 Diff 离线回放与实时调试器](/baryx/zh-cn/showcase/replayer/)中直接查看。
+- **实时 WebSocket 调试协议（`LiveInspectorFrame` v1）**：游戏服务端可通过 `ws://127.0.0.1:9001` 推送结构化 JSON 帧（包含 `v: 1`、`dim`、`tick`、`digest`、`label`、`fixed_dt`、`profile`、`stats`、`bodies`），直接接入浏览器回放器的 **实时调试连接** 栏，实现零编辑器依赖的实时 2D/3D 画面与 `StepProfile` 耗时监控。

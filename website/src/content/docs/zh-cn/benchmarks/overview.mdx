@@ -80,41 +80,42 @@ Baryx 2D 在通过率上位居所有 2D 引擎之首（`8 / 10`），在每一�
 | `E9` | 离线纯 Rust `baryx-vhacd`（拱门/U 形/座椅/圆环） | PASS | 2.30 / 69.78 | 离线烘焙 | 100% 凹度消减，≤ 11 个可走 SAT 的凸包 |
 | `E10` | `BARYXWLD` v1 二进制存读档（256 刚体 + 布料） | PASS | 1.60 / 2.19 | 存/读档 | 编码 **228.3 MiB/s**、解码 **199.7 MiB/s**，`0` 差异且 `0` 回放偏差 |
 
+**v0.4 扩展基准扩编（`E11–E15` 与 `V1`）**：Baryx v0.4 在原有 `E1–E10` 基础上扩充稳定性门禁基准 `E11–E15`（二次元局部空间多层裙摆与 Cosserat 双马尾、2D `WheelJoint2d` 赛车越过 `Chain2d` 丘陵与 `explode`、3D `PathConstraint3d` + 爆炸冲击 + 地形局部热更新、CoACD 级 `DecomposeMode::MeshCut` + `BARYXVHC` 缓存、Featherstone RNEA/IK 与双空间布娃娃控制）以及 `V1`（`verim` 跨指令集一致与微基准门禁）。
+
 ## Verim 数学库（`verim-bench`）
 
-批处理模式下的每项中位耗时 **ns**（每批 16,384 项，x86-64 AVX2 空闲 CPU Release 采集，`Scalar4 == Sse2 == Avx2 == Neon` `parity: true`）。由于 `verim` 同时涵盖线性代数、宽 SIMD 超越函数与网络量化，每个子类别仅与提供同类能力的库横向对比。
+批处理模式下的每项中位耗时 **ns**（每批 16,384 项，Windows x64 Intel i7-11700 AVX2 空闲 CPU Release 实测，Tier A + Tier B 优化后，`Scalar4 == Sse2 == Avx2 == Neon` `parity: true`）。
 
-### 线性代数（`f32`，标量批处理对比 `glam` 与 `nalgebra`）
+### 线性代数（`f32`，Tier A + Tier B 标量批处理）
 
-`verim` 保证跨指令集比特一致（禁用 FMA，零平台 `libm` 依赖），采用 4 字节对齐的 `#[repr(C)]` 布局，在 `normalize_or_zero` 中对溢出与次正规向量自动缩放保护，并在病态矩阵求逆 `Mat4::inverse_or_zero` 时自动回退到 `f64`。对比的 `glam 0.34.4` 使用 16 字节对齐 SSE 并在 `slerp` 中调用宿主 `libm::acos`；`nalgebra 0.35.0` 使用不做零值检查的 `normalize()`。
+`verim` 保证跨指令集比特一致（禁用 FMA，零平台 `libm` 依赖），采用 4 字节对齐的 `#[repr(C)]` 布局，在 `normalize_or_zero` 中对溢出与次正规向量自动缩放保护，并在病态矩阵求逆 `Mat4::inverse_or_zero` 时自动回退到 `f64`。
 
-| 计算核（`f32`） | verim（确定性） | glam 0.34.4 | nalgebra 0.35.0 | 备注 |
+| 计算核（`f32`） | 优化前 → 优化后（`verim`） | 相对 `glam` / `nalgebra` 表现 |
+| --- | ---: | --- |
+| `Vec3::normalize_or_zero` | `1.904 → 1.580` | 溢出与次正规数安全 |
+| `Quat` 乘法 + 旋转 `Vec3` | `4.042 → 2.627` | **比 `glam` 快 1.59×** |
+| `Quat::slerp` | `32.175 → 20.919` | 单次 `sin_cos`，零 `libm` |
+| `Mat4` 乘法 | `8.060 → 4.275` | **提速 1.89×** |
+| `Mat4` 求逆（`inverse_or_zero`） | `16.275 → 10.773` | 距 `glam` 仅 2.7%，**比 `nalgebra` 快 3.04×** |
+
+### 确定性超越函数（`f32`，1× 标量 / 4× SSE2 / 8× AVX2）
+
+各后端每条 SIMD 通道均输出完全比特一致的结果（`Scalar4 == Sse2 == Avx2 == Neon == Wasm128`），全位型扫描验证跨指令集 0 比特差异（`atan2` 在 42.6 亿输入下最大误差仅 **2 ULP**）。
+
+| 计算核（`f32`） | verim 标量（1×） | verim SSE2（4×） | verim AVX2（8×） | 备注 |
 | --- | ---: | ---: | ---: | --- |
-| `Vec3::normalize_or_zero` | 1.693 | **1.294** | —（`1.308` glam `normalize`） | 溢出与次正规数安全 |
-| `Vec3` 点积 + 叉积 + 归一化 | 2.936 | 2.123（`normalize_or_zero`） | **1.784**（`normalize`） | `nalgebra` 未做零向量保护 |
-| `Quat` 乘法 + 旋转 `Vec3` | 3.862 | 4.375 | **2.456** | 快于 `glam` |
-| `Quat::slerp` | 27.523 | **19.143** | 27.022 | 与 `nalgebra` 持平；零 `libm` |
-| `Mat4` 乘法 | 4.731 | **4.291** | 6.881 | 比 `nalgebra` 快 1.45× |
-| `Mat4` 求逆（`inverse_or_zero`） | 9.710 | **7.548** | 33.815 | 比 `nalgebra` 快 3.48×；内置 `f64` 回退 |
-
-### 确定性超越函数（`f32`，1× 标量 / 4× SSE2 / 8× AVX2 对比 `std` libm）
-
-同时对比 **1× 标量**（同等宽度）与 **4× / 8× 宽 SIMD** 相对标量 `std`（`libm`）的表现。各后端每条 SIMD 通道均输出完全比特一致的结果；对全部 2³² 个 `f32` 位型的穷举扫描已验证 `Scalar4`、`Sse2` 与 `Avx2` 在全部 11 个一元 SIMD 核上 0 比特差异（`sqrt_f32 = 0 ULP`，`acos`/`exp`/`exp2`/`ln` ≤ 1 ULP，`sin`/`cos`/`asin`/`log2` ≤ 2 ULP，`atan` ≤ 3 ULP）。
-
-| 计算核（`f32`） | verim 标量（1×） | verim SSE2（4×） | verim AVX2（8×） | `std` f32（`libm`，1×） | AVX2 相对 `std` | 最大 ULP |
-| --- | ---: | ---: | ---: | ---: | ---: | --- |
-| `sin_cos` | 8.026 | 1.744 | **0.921** | 11.990 | **13.0×** | ≤ 2（基准集为 1） |
-| `atan2` | 2.256 | 2.384 | **1.150** | 16.090 | **14.0×** | ≤ 3 |
-| `exp` | 1.759 | 1.442 | **0.844** | 2.467 | **2.9×** | ≤ 1 |
-| `ln` | 1.640 | 2.078 | 2.273 | 2.924 | **1.8×**（1× 标量） | ≤ 1 |
-| `powf` | 18.940 | 5.067 | **2.956** | 6.602 | **2.2×** | 基准集为 1 |
+| `sin_cos` | `11.119 → 6.075` | `1.744` | **`0.896`** | 标量 **比 `libm` 快 2.09×** |
+| `atan2` | **`1.671`** | `1.605` | **`0.863`** | **比 `libm` 快 16.9×**，42.6 亿输入最大 2 ULP |
+| `exp` | `1.759` | `1.442` | **`0.844`** | ≤ 1 ULP |
+| `ln` | **`1.640`** | `2.078` | `2.273` | ≤ 1 ULP |
+| `powf` | `25.572 → 11.137` | `4.372` | **`2.757`** | 跨 SIMD 宽度逐比特一致 |
 
 ### 四元数网络量化（`verim::quant`，最小三元素编码）
 
-| 格式 | 线缆字节数 | 打包（ns/op） | 解包（ns/op） |
+| 格式 | 线缆字节数 | 打包优化前 → 优化后（ns/op） | 解包（ns/op） |
 | --- | --- | ---: | ---: |
-| `pack/unpack_quat_smallest_three_u32` | 4 字节 | **12.886** | **6.637** |
-| `pack/unpack_quat_smallest_three_u64` | 8 字节 | **12.103** | **6.156** |
+| `pack/unpack_quat_smallest_three_u32` | 4 字节 | `16.05 →` **`10.17`** | **`6.64`** |
+| `pack/unpack_quat_smallest_three_u64` | 8 字节 | `14.64 →` **`9.95`** | **`6.16`** |
 
 ### `v0.3.0` GitHub Actions CI 验证记录（`ubuntu-latest`，4 vCPU）
 

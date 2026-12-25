@@ -2,6 +2,10 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { homedir } from 'node:os';
+import {
+  parseLiveInspectorFrame,
+  validateLiveUrl,
+} from '../src/components/live-inspector.js';
 
 const bytes = await readFile(new URL('../public/wasm/baryx_demo.wasm', import.meta.url));
 for (const path of [homedir(), fileURLToPath(new URL('../../', import.meta.url))]) {
@@ -72,9 +76,9 @@ function checkWave4bDebug(spec) {
     awake + sleeping <= bodies,
     `${spec.name}: invalid awake(${awake}) + sleeping(${sleeping}) for bodies(${bodies})`,
   );
-  if (spec.id === 3) {
-    assert.equal(awake + sleeping, 0, `${spec.name}: virtual character scene has no dynamic bodies`);
-    assert.equal(islands, 0, `${spec.name}: virtual character scene has no dynamic islands`);
+  if (spec.id === 3 || spec.id === 12) {
+    assert.equal(awake + sleeping, 0, `${spec.name}: virtual/softbody scene has no dynamic bodies`);
+    assert.equal(islands, 0, `${spec.name}: virtual/softbody scene has no dynamic islands`);
   } else {
     assert(awake + sleeping >= 1, `${spec.name}: expected >= 1 dynamic body`);
     assert(islands >= 1, `${spec.name}: expected >= 1 island, got ${islands}`);
@@ -138,7 +142,7 @@ function maxDisplacement(before, after) {
 }
 
 // Per-scene telemetry gate specification: 300..600 ticks verifying finite transforms/velocities,
-// zero floor/arena escapes, and bounded kinetic/angular energy across all 12 WASM scenes.
+// zero floor/arena escapes, and bounded kinetic/angular energy across all 14 WASM scenes.
 const SCENES = [
   { id: 0,  name: 'pyramid-3d',       bodies: 46, ticks: 360, minY: 0.15,  maxY: 11.5, maxRadius: 12.0, maxLinSpeed: 25.0, maxAngSpeed: 30.0 },
   { id: 1,  name: 'tower-50',         bodies: 51, ticks: 600, minY: -0.05, maxY: 22.5, maxRadius: 12.0, maxLinSpeed: 25.0, maxAngSpeed: 30.0 },
@@ -152,6 +156,8 @@ const SCENES = [
   { id: 9,  name: 'buoyancy-3d',      bodies: 6,  ticks: 480, minY: -3.1,  maxY: 4.5,  maxRadius: 10.0, maxLinSpeed: 20.0, maxAngSpeed: 25.0 },
   { id: 10, name: 'breakable-bridge', bodies: 14, ticks: 480, minY: 0.0,   maxY: 6.0,  maxRadius: 10.0, maxLinSpeed: 25.0, maxAngSpeed: 30.0 },
   { id: 11, name: 'voxel-world',      bodies: 13, ticks: 480, minY: 0.2,   maxY: 7.0,  maxRadius: 9.0,  maxLinSpeed: 25.0, maxAngSpeed: 30.0 },
+  { id: 12, name: 'anime-cloth',      bodies: 1,  ticks: 420, minY: 0.0,   maxY: 3.2,  maxRadius: 4.5,  maxLinSpeed: 25.0, maxAngSpeed: 30.0 },
+  { id: 13, name: 'wheel-car-2d',     bodies: 10, ticks: 480, minY: -1.5,  maxY: 9.0,  maxRadius: 12.0, maxLinSpeed: 35.0, maxAngSpeed: 45.0 },
 ];
 
 function runTelemetryGate(spec) {
@@ -163,8 +169,8 @@ function runTelemetryGate(spec) {
   let observedMaxW = 0;
 
   for (let t = 0; t < spec.ticks; t++) {
-    if (spec.id === 4 && t === 150) {
-      assert.equal(api.toggle_pose(), 1, 'toggle ragdoll active pose during telemetry');
+    if ((spec.id === 4 || spec.id === 12 || spec.id === 13) && t === 150) {
+      assert.equal(api.toggle_pose(), 1, `toggle pose during telemetry for ${spec.name}`);
     }
     assert.equal(api.step_scene(), 1, `${spec.name} failed step at tick ${t}`);
 
@@ -250,9 +256,13 @@ for (const spec of SCENES) {
     assert.equal(api.restore_snapshot(), 1);
   }
   const perturb = () => {
-    if (i === 4) { assert.equal(api.toggle_pose(), 1); assert.equal(api.pose_active(), 1); }
+    if (i === 4 || i === 12 || i === 13) {
+      assert.equal(api.toggle_pose(), 1);
+      assert.equal(api.pose_active(), 1);
+    }
     assert.equal(api.spawn_object(0, 0), 1);
-    assert.equal(api.get_body_count(), count + 1);
+    const expectedBodies = (i === 12 || i === 13) ? count : count + 1;
+    assert.equal(api.get_body_count(), expectedBodies);
     step(i >= 8 ? 100 : 45);
     geometry();
     assert.equal(api.telemetry_nonfinite_count(), 0, 'non-finite after perturb on ' + spec.name);
@@ -360,6 +370,11 @@ assert.equal(rep0.digestMatch, false);
 assert.equal(rep0.compareState, 'mismatch');
 assert.equal(rep0.diffField, 'position.x');
 assert.equal(rep0.ulp, 1);
+assert.equal(rep0.joints, 0);
+assert(rep0.profile && typeof rep0.profile.broadphase_us === 'number');
+assert(typeof rep0.profile.narrowphase_us === 'number');
+assert(typeof rep0.profile.solver_us === 'number');
+assert(typeof rep0.profile.total_us === 'number');
 assert(rep0.maxPosDelta > 1e-8 && rep0.maxPosDelta < 1e-5, `preset 0 tick 16 1-ULP delta lost: ${rep0.maxPosDelta}`);
 checkReplayerGeometry('replayer-preset-0-first-diff');
 assert.equal(api.replayer_seek(10), 1);
@@ -424,3 +439,50 @@ let rep2Late = readReplayerSummary();
 assert(rep2Late.maxPosDelta > 1.0, `preset 2 expected >1m cascading drift, got ${rep2Late.maxPosDelta}`);
 checkReplayerGeometry('replayer-preset-2');
 console.log('BARYXREC DUAL-PEER DIFF REPLAYER WASM SMOKE PASSED (3 PRESETS + UNEQUAL + ATOMIC + ROUNDTRIP).');
+
+// Verify Replayer UI markup mounts StepProfile + Live Inspector hooks, and validate Live Inspector parser/URL guard.
+const replayerMarkup = await readFile(new URL('../src/components/Replayer.astro', import.meta.url), 'utf8');
+for (const attr of [
+  'data-live-url',
+  'data-live-toggle',
+  'data-live-status',
+  'data-profile-strip',
+  'data-prof-bp',
+  'data-prof-np',
+  'data-prof-sv',
+  'data-prof-tot',
+  'data-joints',
+]) {
+  assert(replayerMarkup.includes(attr), `Replayer.astro missing required attribute ${attr}`);
+}
+assert.equal(validateLiveUrl('ws://127.0.0.1:9001').ok, true);
+assert.equal(validateLiveUrl('wss://inspector.example.org/stream').ok, true);
+assert.equal(validateLiveUrl('').ok, false);
+assert.equal(validateLiveUrl('http://127.0.0.1:9001').ok, false);
+assert.equal(validateLiveUrl('javascript:alert(1)').ok, false);
+assert.equal(validateLiveUrl('not a url').ok, false);
+
+const parsedValid = parseLiveInspectorFrame(JSON.stringify({
+  v: 1,
+  dim: 3,
+  tick: 42,
+  digest: 'a'.repeat(64),
+  label: 'server-peer',
+  fixed_dt: 1 / 60,
+  profile: { broadphase_us: 120, narrowphase_us: 240, solver_us: 410, total_us: 810 },
+  stats: { bodies: 2, awake: 1, sleeping: 0, contacts: 4, joints: 1 },
+  bodies: [
+    { id: 1, kind: 0, awake: false, pos: [0, -0.5, 0], rot: [0, 0, 0, 1], vel: [0, 0, 0], half_extents: [5, 0.5, 5] },
+    { id: 2, kind: 2, awake: true, pos: [0, 1.5, 0], rot: [0, 0, 0, 1], vel: [0, -1.2, 0], half_extents: [0.5, 0.5, 0.5] },
+  ],
+}));
+assert.equal(parsedValid.ok, true);
+assert.equal(parsedValid.frame.tick, 42);
+assert.equal(parsedValid.frame.profile.total_us, 810);
+assert.equal(parsedValid.frame.stats.joints, 1);
+assert.equal(parsedValid.frame.bodies.length, 2);
+
+assert.equal(parseLiveInspectorFrame('{bad json').ok, false);
+assert.equal(parseLiveInspectorFrame({ v: 2, dim: 3, tick: 0, bodies: [] }).ok, false);
+assert.equal(parseLiveInspectorFrame({ v: 1, dim: 4, tick: 0, bodies: [] }).ok, false);
+console.log('REPLAYER STEP_PROFILE + LIVE INSPECTOR CONTRACT SMOKE PASSED.');

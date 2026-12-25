@@ -59,6 +59,10 @@ fn main() -> Result<(), PhysicsError> {
 }
 ```
 
-## Balance and articulation
+## Balance, RNEA/IK articulations, dual-space control & partial ragdoll
 
-Local motors cannot hold a free root upright on their own. Supply balance forces in the host if standing is a requirement. The pool's `step` includes collision filtering and swing limits. With `articulation` enabled, `ArticulatedRagdoll3d` provides a reduced-coordinate alternative. Create its tree before snapshots and use [unified queries](/baryx/simulation/scene-queries/) to pick links.
+- **Reduced-coordinate RNEA, IK & soft limits (`articulation`)**: `ArticulationTree` supports Recursive Newton-Euler (`compute_inverse_dynamics`) feedforward torques, per-joint `gravity_compensation`, damped least-squares multibody IK (`solve_ik_target` with `IkTarget3d` / `IkSettings3d` / `IkResult3d`), and compliant `ArticulationSoftLimit` bounds alongside `ArticulatedRagdoll3d`.
+- **Constraint priorities & bind-pose separation**: Call `asset.calculate_constraint_priorities(base_priority)` so root-to-leaf constraints solve stably in heavy impacts, and `asset.disable_parent_child_collisions_with_separation(margin)` to prune self-colliding neighbor bones cleanly.
+- **Dual-space control, closed loops & limb detachment**: Use `PhysicsControlSettings3d` (`BoneControl3d`, `WorldSpaceControl3d`, `HitReactionBlend3d`) to blend parent-space joint drives with world-space balance targets, `ClosedLoopJoint3d` + `attach_closed_loop_joint` for two-handed weapons or shackles, `pool.set_subtree_mode(world, slot, bone, mode)` for partial ragdolls (e.g. floppy arm while walking), and `pool.detach_limb(world, slot, bone)` for runtime dismemberment.
+
+Create articulation trees before snapshots and use [unified queries](/baryx/simulation/scene-queries/) to pick links.

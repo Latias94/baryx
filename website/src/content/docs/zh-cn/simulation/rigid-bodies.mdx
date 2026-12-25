@@ -44,3 +44,9 @@ fn release(w: &mut World3d, owner: BodyId) -> Result<BodyId, PhysicsError> {
 ```
 
 两者脱离接触后调用 `w.remove_ignored_body_pair(prop, owner)?`。刚体对碰撞豁免是对称关系，且会随快照捕获一并持久化。若瞄准射线需要穿过持有者本身，请额外配合场景查询过滤器使用。
+
+## 撞击命中事件、目标位姿驱动与求解器特性
+
+- **撞击 `Hit` 事件**：在形状上设置 `shape_desc.enable_hit_events = true` 并配置 `SolverConfig::hit_event_speed_threshold`（默认 `1.0` m/s）；当法向接近速度超过阈值时，`world.events().contacts` 会发出 `ContactEventKind::Hit { normal_impulse, approach_speed }`，适合直接驱动碰撞音效与伤害判定。
+- **目标位姿驱动**：使用 `set_kinematic_target`（2D/3D）或 `World2d::set_body_target_transform(body, target, dt)` 计算在步长 `dt` 内抵达目标位姿所需的线速度与角速度，同时保留正常的接触推力响应。
+- **动态 CCD 与弹性波传递**：开启 `SolverConfig::enable_dynamic_ccd` 可对高速动态刚体间碰撞启用连续碰撞检测；开启 `SolverConfig::enable_restitution_propagation` 并调节 `restitution_iterations` 可准确再现牛顿摆等多体弹性动量传递。

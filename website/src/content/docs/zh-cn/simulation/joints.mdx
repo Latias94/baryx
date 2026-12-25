@@ -15,12 +15,16 @@ import Preview from '../../../../components/Preview.astro';
 | 铰链 / 滑动 | `Revolute`、`Prismatic` | `Revolute`、`Prismatic` |
 | 定距约束 | `Distance` | `Distance` |
 | 刚性连接 | `Weld` | `Fixed` |
-| 动力驱动 | `Motor` | `Motor` |
+| 动力驱动 | `Motor`、`Mover`（逐轴限力速度驱动） | `Motor` |
+| 悬架与悬浮 | `Wheel`（`JointDesc2d::wheel`）、`Pogo`（`JointDesc2d::pogo`） | 载具扩展（`VehicleController3d`） |
+| 碰撞过滤关节 | `Filter`（`JointDesc2d::filter`，零求解行） | `ignore_body_pair` / `collide_connected` |
+| 统一弹簧驱动 | `JointSpring2d`（通过 `set_joint_spring` 挂接至 `Revolute` / `Prismatic` / `Distance`） | `JointDrive3d` / `AngularMotorSpring3d` |
+| 轨道 / 样条约束 | `CustomConstraint2d`（`register_custom_constraint`） | `JointKind3d::Path`（`PathConstraintPathHermite3d` + `register_path`） |
 | 球铰自由旋转 | `Revolute` | `Spherical` |
 | 椭圆锥摆动 + 扭转限位 | — | `SwingTwist`（`SwingTwistJoint3d`，可选配 `AngularMotor3d`） |
-| 机械传动耦合 | —（由宿主逻辑实现） | 内置 `Gear`、`RackAndPinion`、`Pulley` |
+| 机械传动耦合 | `CustomConstraint2d` | 内置 `Gear`、`RackAndPinion`、`Pulley` |
 | 逐轴独立规则 | 组合多个基础约束实现 | `Generic6Dof`（先线性 XYZ，后角向 XYZ） |
-| 可断裂阈值 | — | `with_break_force`、`with_break_torque`、`world.broken_joints()`（`JointBrokenEvent`） |
+| 可断裂阈值 | `BreakableJointDesc2d`（`with_break_force` / `with_break_torque`） | `with_break_force`、`with_break_torque`、`world.broken_joints()`（`JointBrokenEvent`） |
 
 | `JointDesc3d` 配置项 | 默认值 | 单位 |
 | --- | --- | --- |
@@ -53,6 +57,8 @@ fn hinge(w: &mut World3d, a: BodyId, b: BodyId) -> Result<JointId, PhysicsError>
 
 拉高柔度频率无法弥补锚点放置偏差。软约束求解器会将频率上限钳制在子步频率的八分之一（例如 60 Hz 步进 × 4 子步时上限为 30 Hz）。调硬重型关节链之前，应先适当增加子步数并实测锚点误差；若马达持续顶向限位止挡，只会白白耗尽其出力预算。
 
-## 机械耦合、`SwingTwist` 与可断裂关节（3D）
+## 机械耦合、样条轨道（`PathConstraint3d`）、`SwingTwist` 与 2D 能力对齐
 
-`baryx-3d` 原生内置齿轮/齿条/滑轮等机械耦合关节（`JointDesc3d::gear`、`JointDesc3d::rack_and_pinion`、`JointDesc3d::pulley`）、椭圆锥摆动与扭转约束（`JointDesc3d::swing_twist` / `swing_twist_from_axes` 配合 `SwingTwistJoint3d`），以及基于 `.with_break_force(newtons)` 与 `.with_break_torque(newton_meters)` 的断裂阈值机制。在 `world.step(dt)` 之后可通过 `world.broken_joints()` 读取断裂事件（`JointBrokenEvent`）。完整可运行示例参见 [breakable_and_mechanical_joints.rs](https://github.com/Latias94/baryx/blob/main/examples/breakable_and_mechanical_joints.rs)。
+- **3D 机械联动与样条轨道**：`baryx-3d` 原生内置齿轮/齿条/滑轮耦合（`JointDesc3d::gear`、`JointDesc3d::rack_and_pinion`、`JointDesc3d::pulley`）、椭圆锥摆动与扭转约束（`JointDesc3d::swing_twist` / `swing_twist_from_axes` 配合 `SwingTwistJoint3d`），以及基于 `PathConstraintPathHermite3d`、`world.register_path(path)` 与 `JointKind3d::Path` 的开闭 Hermite 轨道约束（`PathConstraint3d`、`PathRotationMode3d`、`PathMotor3d`）。
+- **2D 悬架、统一弹簧与自定义约束**：`baryx-2d` 提供 `JointKind2d::Wheel`（弹簧阻尼悬架与车轮马达，可在[在线演练场](/baryx/zh-cn/showcase/playground/?scene=wheel-car-2d)体验 **2D 悬挂赛车**）、`Filter`、`Mover`、`Pogo` 关节，面向旋转/滑块/定距关节的统一 `JointSpring2d`（`set_joint_spring`）、`BreakableJointDesc2d`，以及支持自定义 TGS 约束行的 `CustomConstraint2d`（`world.register_custom_constraint` + `CustomConstraintRegistry2d`）。
+- **可断裂关节**：2D 与 3D 均支持通过 `.with_break_force(newtons)` 与 `.with_break_torque(newton_meters)` 配置断裂阈值，步进后通过 `world.broken_joints()` 读取 `JointBrokenEvent`。完整可运行示例参见 [breakable_and_mechanical_joints.rs](https://github.com/Latias94/baryx/blob/main/examples/breakable_and_mechanical_joints.rs)。

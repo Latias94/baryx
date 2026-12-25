@@ -1,0 +1,385 @@
+// LiveInspectorFrame v1 protocol validator, parser, and 2D/3D Canvas renderer.
+
+const L1_LEN = Math.hypot(0.42, 0.78, 0.46);
+const L1X = 0.42 / L1_LEN, L1Y = 0.78 / L1_LEN, L1Z = 0.46 / L1_LEN;
+const L2_LEN = Math.hypot(-0.55, 0.25, -0.45);
+const L2X = -0.55 / L2_LEN, L2Y = 0.25 / L2_LEN, L2Z = -0.45 / L2_LEN;
+
+const MAX_LIVE_BODIES = 8192;
+
+const BOX_FACES = [
+  [0, 1, 2, 3], // -Z
+  [5, 4, 7, 6], // +Z
+  [4, 0, 3, 7], // -X
+  [1, 5, 6, 2], // +X
+  [3, 2, 6, 7], // +Y
+  [4, 5, 1, 0], // -Y
+];
+
+const BOX_EDGES = [
+  [0, 1], [1, 2], [2, 3], [3, 0],
+  [4, 5], [5, 6], [6, 7], [7, 4],
+  [0, 4], [1, 5], [2, 6], [3, 7],
+];
+
+/**
+ * Validates a user-supplied WebSocket endpoint URL for the Live Inspector client.
+ * Only `ws://` and `wss://` URLs with a non-empty host are accepted.
+ */
+export function validateLiveUrl(raw) {
+  if (typeof raw !== 'string') {
+    return { ok: false, code: 'empty', message: 'WebSocket URL is required' };
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: false, code: 'empty', message: 'WebSocket URL is required' };
+  }
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, code: 'syntax', message: 'Invalid WebSocket URL syntax' };
+  }
+  if (parsed.protocol !== 'ws:' && parsed.protocol !== 'wss:') {
+    return { ok: false, code: 'protocol', message: 'URL must start with ws:// or wss://' };
+  }
+  if (!parsed.hostname) {
+    return { ok: false, code: 'host', message: 'WebSocket URL must include a host' };
+  }
+  return { ok: true, url: parsed.href };
+}
+
+function nonNegInt(value, fallback = 0) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 0) return fallback;
+  return Math.floor(n);
+}
+
+function finiteVec(arr, len, fallback) {
+  if (!Array.isArray(arr) || arr.length < len) return fallback;
+  const out = new Array(len);
+  for (let i = 0; i < len; i++) {
+    const v = Number(arr[i]);
+    if (!Number.isFinite(v)) return fallback;
+    out[i] = v;
+  }
+  return out;
+}
+
+/**
+ * Parses and validates a `LiveInspectorFrame` v1 JSON payload.
+ */
+export function parseLiveInspectorFrame(raw) {
+  let obj = raw;
+  if (typeof raw === 'string') {
+    try {
+      obj = JSON.parse(raw);
+    } catch {
+      return { ok: false, error: 'Malformed JSON payload' };
+    }
+  }
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+    return { ok: false, error: 'Frame payload must be a JSON object' };
+  }
+  if (obj.v !== 1) {
+    return { ok: false, error: `Unsupported LiveInspectorFrame version: ${String(obj.v)}` };
+  }
+  if (obj.dim !== 2 && obj.dim !== 3) {
+    return { ok: false, error: `Invalid dimension: ${String(obj.dim)}` };
+  }
+  if (typeof obj.tick !== 'number' || !Number.isFinite(obj.tick) || obj.tick < 0) {
+    return { ok: false, error: 'Invalid frame tick' };
+  }
+  if (!Array.isArray(obj.bodies)) {
+    return { ok: false, error: 'Frame bodies must be an array' };
+  }
+
+  const profileIn = obj.profile && typeof obj.profile === 'object' ? obj.profile : {};
+  const profile = {
+    broadphase_us: nonNegInt(profileIn.broadphase_us),
+    narrowphase_us: nonNegInt(profileIn.narrowphase_us),
+    solver_us: nonNegInt(profileIn.solver_us),
+    total_us: nonNegInt(profileIn.total_us),
+  };
+
+  const statsIn = obj.stats && typeof obj.stats === 'object' ? obj.stats : {};
+  const count = Math.min(obj.bodies.length, MAX_LIVE_BODIES);
+  const bodies = [];
+  for (let i = 0; i < count; i++) {
+    const b = obj.bodies[i];
+    if (!b || typeof b !== 'object') continue;
+    const pos = Array.isArray(b.pos)
+      ? [
+          Number.isFinite(Number(b.pos[0])) ? Number(b.pos[0]) : 0,
+          Number.isFinite(Number(b.pos[1])) ? Number(b.pos[1]) : 0,
+          Number.isFinite(Number(b.pos[2])) ? Number(b.pos[2]) : 0,
+        ]
+      : [0, 0, 0];
+    let rot;
+    if (Array.isArray(b.rot) && b.rot.length >= 4) {
+      rot = finiteVec(b.rot, 4, [0, 0, 0, 1]);
+    } else if (Array.isArray(b.rot) && b.rot.length === 2) {
+      const c = Number(b.rot[0]), s = Number(b.rot[1]);
+      const angle = Number.isFinite(c) && Number.isFinite(s) ? Math.atan2(s, c) : 0;
+      rot = [0, 0, Math.sin(angle * 0.5), Math.cos(angle * 0.5)];
+    } else if (typeof b.rot === 'number' && Number.isFinite(b.rot)) {
+      rot = [0, 0, Math.sin(b.rot * 0.5), Math.cos(b.rot * 0.5)];
+    } else {
+      rot = [0, 0, 0, 1];
+    }
+    const vel = Array.isArray(b.vel)
+      ? [
+          Number.isFinite(Number(b.vel[0])) ? Number(b.vel[0]) : 0,
+          Number.isFinite(Number(b.vel[1])) ? Number(b.vel[1]) : 0,
+          Number.isFinite(Number(b.vel[2])) ? Number(b.vel[2]) : 0,
+        ]
+      : [0, 0, 0];
+    const heRaw = Array.isArray(b.half_extents) ? b.half_extents : [0.5, 0.5, 0.5];
+    const hx = Math.max(0.02, Number.isFinite(Number(heRaw[0])) ? Math.abs(Number(heRaw[0])) : 0.5);
+    const hy = Math.max(0.02, Number.isFinite(Number(heRaw[1])) ? Math.abs(Number(heRaw[1])) : 0.5);
+    const hz = Math.max(0.02, Number.isFinite(Number(heRaw[2])) ? Math.abs(Number(heRaw[2])) : 0.5);
+    bodies.push({
+      id: nonNegInt(b.id, i),
+      kind: nonNegInt(b.kind, 2) & 3,
+      awake: Boolean(b.awake),
+      pos,
+      rot,
+      vel,
+      half_extents: [hx, hy, hz],
+    });
+  }
+
+  const stats = {
+    bodies: nonNegInt(statsIn.bodies, bodies.length),
+    awake: nonNegInt(statsIn.awake, bodies.filter(b => b.kind === 2 && b.awake).length),
+    sleeping: nonNegInt(statsIn.sleeping, bodies.filter(b => b.kind === 2 && !b.awake).length),
+    contacts: nonNegInt(statsIn.contacts, 0),
+    joints: nonNegInt(statsIn.joints, 0),
+  };
+
+  const fixedDt = Number(obj.fixed_dt);
+  return {
+    ok: true,
+    frame: {
+      v: 1,
+      dim: obj.dim,
+      tick: Math.floor(obj.tick),
+      digest: typeof obj.digest === 'string' ? obj.digest : '',
+      label: typeof obj.label === 'string' && obj.label ? obj.label : 'live-peer',
+      fixed_dt: Number.isFinite(fixedDt) && fixedDt > 0 ? fixedDt : 1 / 60,
+      profile,
+      stats,
+      bodies,
+    },
+  };
+}
+
+function bodyRgb(body, colorMode) {
+  if (colorMode === 1) {
+    if (body.kind === 0) return [0x90, 0xa4, 0xae];
+    return body.awake ? [0x5e, 0xe0, 0x8a] : [0x5c, 0x7a, 0xa8];
+  }
+  if (body.kind === 0) return [0x90, 0xa4, 0xae];
+  if (body.kind === 1) return [0xc7, 0x92, 0xea];
+  return [0x57, 0xc4, 0xff];
+}
+
+function rotateQuat(q, x, y, z) {
+  const [qx, qy, qz, qw] = q;
+  const tx = 2 * (qy * z - qz * y);
+  const ty = 2 * (qz * x - qx * z);
+  const tz = 2 * (qx * y - qy * x);
+  return [
+    x + qw * tx + (qy * tz - qz * ty),
+    y + qw * ty + (qz * tx - qx * tz),
+    z + qw * tz + (qx * ty - qy * tx),
+  ];
+}
+
+/**
+ * Renders a validated `LiveInspectorFrame` v1 directly onto the shared Replayer canvas
+ * using the same orbit/zoom camera and Solid / X-Ray / Wireframe modes.
+ */
+export function paintLiveInspectorFrame(canvas, frame, camera, opts) {
+  const ctx = canvas.getContext('2d');
+  const { width: w, height: h } = canvas.getBoundingClientRect();
+  const ratio = window.devicePixelRatio || 1;
+  const width = Math.round(w * ratio), height = Math.round(h * ratio);
+  if (!width || !height) return;
+
+  if (width !== canvas.width || height !== canvas.height) {
+    canvas.width = width;
+    canvas.height = height;
+  }
+  ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+
+  const is2d = frame.dim === 2;
+  const { yaw, pitch, distance, targetY = 0 } = camera;
+  const { flags = 0 } = opts;
+  const colorMode = (flags >>> 9) & 3;
+  const viewMode = (flags >>> 11) & 3;
+  const showBodies = (flags & (1 << 13)) === 0;
+  const showVel = (flags & 8) !== 0;
+  const showCom = (flags & 128) !== 0;
+  const focal = Math.min(w, h) * 1.15;
+  const sy = Math.sin(yaw), cy = Math.cos(yaw), sp = Math.sin(pitch), cp = Math.cos(pitch);
+
+  const project = (x, y, z) => {
+    if (is2d) {
+      return [w / 2 + x * focal / distance, h / 2 - (y - targetY) * focal / distance, 0];
+    }
+    const ry = y - targetY;
+    const depth = x * sy + z * cy;
+    const offset = ry * sp + depth * cp;
+    if (distance - offset < 0.08) return null;
+    const k = focal / (distance - offset);
+    return [w / 2 + (x * cy - z * sy) * k, h / 2 - (ry * cp - depth * sp) * k, offset];
+  };
+
+  // Ground grid
+  const grid = is2d ? 8 : Math.min(10, Math.floor(distance * 0.65));
+  ctx.lineWidth = 1;
+  for (let i = -grid; i <= grid; i++) {
+    ctx.strokeStyle = i === 0 ? '#31535f' : '#183340';
+    const a1 = is2d ? project(-grid, i, 0) : project(-grid, 0, i);
+    const b1 = is2d ? project(grid, i, 0) : project(grid, 0, i);
+    const a2 = is2d ? project(i, -grid, 0) : project(i, 0, -grid);
+    const b2 = is2d ? project(i, grid, 0) : project(i, 0, grid);
+    ctx.beginPath();
+    if (a1 && b1) { ctx.moveTo(a1[0], a1[1]); ctx.lineTo(b1[0], b1[1]); }
+    if (a2 && b2) { ctx.moveTo(a2[0], a2[1]); ctx.lineTo(b2[0], b2[1]); }
+    ctx.stroke();
+  }
+
+  if (showBodies) {
+    if (is2d) {
+      for (const body of frame.bodies) {
+        const [px, py] = body.pos;
+        const [hx, hy] = body.half_extents;
+        const [qx, qy, qz, qw] = body.rot;
+        const angle = 2 * Math.atan2(qz, qw);
+        const ca = Math.cos(angle), sa = Math.sin(angle);
+        const corners = [
+          [-hx, -hy], [hx, -hy], [hx, hy], [-hx, hy],
+        ].map(([lx, ly]) => project(px + lx * ca - ly * sa, py + lx * sa + ly * ca, 0));
+        const [r, g, b] = bodyRgb(body, colorMode);
+        ctx.beginPath();
+        ctx.moveTo(corners[0][0], corners[0][1]);
+        for (let k = 1; k < 4; k++) ctx.lineTo(corners[k][0], corners[k][1]);
+        ctx.closePath();
+        if (viewMode !== 0) {
+          ctx.fillStyle = `rgba(${r},${g},${b},${viewMode === 2 ? 0.22 : 0.34})`;
+          ctx.fill();
+        }
+        ctx.strokeStyle = `rgb(${r},${g},${b})`;
+        ctx.lineWidth = 1.2;
+        ctx.stroke();
+      }
+    } else {
+      const quads = [];
+      const wireLines = [];
+      for (const body of frame.bodies) {
+        const [px, py, pz] = body.pos;
+        const [hx, hy, hz] = body.half_extents;
+        const local = [
+          [-hx, -hy, -hz], [hx, -hy, -hz], [hx, hy, -hz], [-hx, hy, -hz],
+          [-hx, -hy, hz], [hx, -hy, hz], [hx, hy, hz], [-hx, hy, hz],
+        ];
+        const worldPts = local.map(([lx, ly, lz]) => {
+          const [rx, ry, rz] = rotateQuat(body.rot, lx, ly, lz);
+          return [px + rx, py + ry, pz + rz];
+        });
+        const projPts = worldPts.map(p => project(p[0], p[1], p[2]));
+        const [r, g, b] = bodyRgb(body, colorMode);
+
+        if (viewMode !== 0) {
+          for (const [i0, i1, i2, i3] of BOX_FACES) {
+            const pa = projPts[i0], pb = projPts[i1], pc = projPts[i2], pd = projPts[i3];
+            if (!pa || !pb || !pc || !pd) continue;
+            const area = (pb[0] - pa[0]) * (pc[1] - pa[1]) - (pb[1] - pa[1]) * (pc[0] - pa[0]);
+            if (area >= 0 && viewMode === 1) continue;
+            const wa = worldPts[i0], wb = worldPts[i1], wc = worldPts[i2];
+            let nx = (wb[1] - wa[1]) * (wc[2] - wa[2]) - (wb[2] - wa[2]) * (wc[1] - wa[1]);
+            let ny = (wb[2] - wa[2]) * (wc[0] - wa[0]) - (wb[0] - wa[0]) * (wc[2] - wa[2]);
+            let nz = (wb[0] - wa[0]) * (wc[1] - wa[1]) - (wb[1] - wa[1]) * (wc[0] - wa[0]);
+            const nlen = Math.hypot(nx, ny, nz) || 1;
+            nx /= nlen; ny /= nlen; nz /= nlen;
+            const diff = Math.max(0, nx * L1X + ny * L1Y + nz * L1Z);
+            const rim = Math.max(0, nx * L2X + ny * L2Y + nz * L2Z);
+            const shade = Math.min(1.08, Math.max(0.28, 0.34 + 0.14 * (0.5 + 0.5 * ny) + 0.46 * diff + 0.12 * rim));
+            quads.push({
+              pts: [pa, pb, pc, pd],
+              depth: (pa[2] + pb[2] + pc[2] + pd[2]) * 0.25,
+              sr: Math.min(255, Math.round(r * shade)),
+              sg: Math.min(255, Math.round(g * shade)),
+              sb: Math.min(255, Math.round(b * shade)),
+            });
+          }
+        }
+        if (viewMode === 0 || viewMode === 2) {
+          for (const [u, v] of BOX_EDGES) {
+            if (projPts[u] && projPts[v]) {
+              wireLines.push([projPts[u], projPts[v], `rgba(${r},${g},${b},${viewMode === 2 ? 0.55 : 0.92})`]);
+            }
+          }
+        }
+      }
+
+      if (quads.length > 1) quads.sort((a, b) => a.depth - b.depth);
+      const alpha = viewMode === 2 ? 0.22 : 0.92;
+      for (const q of quads) {
+        ctx.beginPath();
+        ctx.moveTo(q.pts[0][0], q.pts[0][1]);
+        ctx.lineTo(q.pts[1][0], q.pts[1][1]);
+        ctx.lineTo(q.pts[2][0], q.pts[2][1]);
+        ctx.lineTo(q.pts[3][0], q.pts[3][1]);
+        ctx.closePath();
+        ctx.fillStyle = `rgba(${q.sr},${q.sg},${q.sb},${alpha})`;
+        ctx.fill();
+        if (viewMode === 1) {
+          ctx.strokeStyle = `rgba(${Math.min(255, q.sr + 28)},${Math.min(255, q.sg + 28)},${Math.min(255, q.sb + 28)},0.68)`;
+          ctx.lineWidth = 0.85;
+          ctx.stroke();
+        }
+      }
+      if (wireLines.length) {
+        ctx.lineWidth = 1;
+        for (const [a, b, stroke] of wireLines) {
+          ctx.strokeStyle = stroke;
+          ctx.beginPath();
+          ctx.moveTo(a[0], a[1]);
+          ctx.lineTo(b[0], b[1]);
+          ctx.stroke();
+        }
+      }
+    }
+  }
+
+  // Optional velocity arrows & COM markers
+  if (showVel || showCom) {
+    ctx.lineWidth = 1.4;
+    for (const body of frame.bodies) {
+      const [px, py, pz] = body.pos;
+      const p0 = project(px, py, pz);
+      if (!p0) continue;
+      if (showVel) {
+        const [vx, vy, vz] = body.vel;
+        if (vx * vx + vy * vy + vz * vz > 1e-4) {
+          const p1 = project(px + vx * 0.2, py + vy * 0.2, pz + vz * 0.2);
+          if (p1) {
+            ctx.strokeStyle = '#ffe066';
+            ctx.beginPath();
+            ctx.moveTo(p0[0], p0[1]);
+            ctx.lineTo(p1[0], p1[1]);
+            ctx.stroke();
+          }
+        }
+      }
+      if (showCom) {
+        ctx.fillStyle = '#ff5555';
+        ctx.fillRect(p0[0] - 2.5, p0[1] - 2.5, 5, 5);
+      }
+    }
+  }
+}

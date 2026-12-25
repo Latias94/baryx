@@ -59,6 +59,12 @@ fn main() -> Result<(), PhysicsError> {
 }
 ```
 
+## Contact listeners, knockback, stance switching, ledges & swimming
+
+- **Jolt-parity contact hooks**: Implement `CharacterContactListener::on_adjust_body_velocity` to inject conveyor belts or moving-platform drift before contact resolution, and `on_contact_solve` to inspect or modify resolved character/contact velocity right inside the solver pass.
+- **Knockback & enhanced seam removal**: Configure `KnockbackSettings` for deterministic recoil/knockback transfer against moving bodies, and inspect/enable `enhanced_internal_edge_removal` to suppress ghost-edge snags across concave mesh and tile seams.
+- **Stance switching, ledge probing & swimming**: Call `try_switch_shape_with_offset` for headroom-checked crouch/stand/prone transitions, `probe_ledge` (`LedgeProbeSettings` -> `Option<LedgeHit>`) for mantle/climb detection, and `sample_swimming_state` / `apply_buoyancy` (`SwimmingSettings`, `SwimmingState`) for smooth water entry, treading, and drag in both 2D and 3D.
+
 ## Diagnose support
 
 Compare `ground_state()` with `ground_normal()`. A valid rise still needs headroom and a walkable landing. Increasing the lift can let the controller climb unintended obstacles. For ghost edges, verify shared triangle indices and matching heights across chunks before increasing padding.

@@ -1,4 +1,9 @@
 import { paintDebugBuffers, renderLegend } from './canvas-renderer.js';
+import {
+  paintLiveInspectorFrame,
+  parseLiveInspectorFrame,
+  validateLiveUrl,
+} from './live-inspector.js';
 
 const decoder = new TextDecoder();
 const MAX_ARCHIVE_BYTES = 64 * 1024 * 1024;
@@ -8,6 +13,11 @@ function formatDeltaMeters(v) {
   if (!Number.isFinite(n) || n === 0) return '0 m';
   if (Math.abs(n) < 1e-4) return `${n.toExponential(2)} m`;
   return `${n.toFixed(4)} m`;
+}
+
+function formatMicros(v) {
+  const n = Math.max(0, Math.round(Number(v || 0)));
+  return `${n} µs`;
 }
 
 class BaryxReplayer extends HTMLElement {
@@ -36,6 +46,18 @@ class BaryxReplayer extends HTMLElement {
     const colorSelect = find('[data-color]');
     const bodiesToggle = find('[data-bodies]');
     const overlayLayers = [...this.querySelectorAll('.debug-layers input[type="checkbox"][value]')];
+    const liveUrlInput = find('[data-live-url]');
+    const liveToggleBtn = find('[data-live-toggle]');
+    const liveStatusEl = find('[data-live-status]');
+    const profBpEl = find('[data-prof-bp]');
+    const profNpEl = find('[data-prof-np]');
+    const profSvEl = find('[data-prof-sv]');
+    const profTotEl = find('[data-prof-tot]');
+    const profEmptyEl = find('[data-prof-empty]');
+    const barBpEl = find('[data-bar-bp]');
+    const barNpEl = find('[data-bar-np]');
+    const barSvEl = find('[data-bar-sv]');
+    const barOtherEl = find('[data-bar-other]');
 
     const fail = err => {
       statusEl.hidden = false;
@@ -62,6 +84,154 @@ class BaryxReplayer extends HTMLElement {
     let playing = false, visible = false, dirty = true, previous = 0, elapsed = 0, rafId = 0;
     let summary = null;
     let loadSeq = 0;
+    let liveSocket = null;
+    let liveFrame = null;
+    let liveActive = false;
+
+    function updateProfileStrip(profile) {
+      const bp = Math.max(0, Number(profile?.broadphase_us || 0));
+      const np = Math.max(0, Number(profile?.narrowphase_us || 0));
+      const sv = Math.max(0, Number(profile?.solver_us || 0));
+      const rawTot = Math.max(0, Number(profile?.total_us || 0));
+      const tot = Math.max(rawTot, bp + np + sv);
+      if (profBpEl) profBpEl.textContent = formatMicros(bp);
+      if (profNpEl) profNpEl.textContent = formatMicros(np);
+      if (profSvEl) profSvEl.textContent = formatMicros(sv);
+      if (profTotEl) profTotEl.textContent = formatMicros(tot);
+      if (profEmptyEl) profEmptyEl.hidden = tot > 0;
+      if (tot > 0) {
+        const bpPct = (bp / tot) * 100;
+        const npPct = (np / tot) * 100;
+        const svPct = (sv / tot) * 100;
+        const otherPct = Math.max(0, 100 - bpPct - npPct - svPct);
+        if (barBpEl) barBpEl.style.width = `${bpPct.toFixed(1)}%`;
+        if (barNpEl) barNpEl.style.width = `${npPct.toFixed(1)}%`;
+        if (barSvEl) barSvEl.style.width = `${svPct.toFixed(1)}%`;
+        if (barOtherEl) barOtherEl.style.width = `${otherPct.toFixed(1)}%`;
+      } else {
+        if (barBpEl) barBpEl.style.width = '0%';
+        if (barNpEl) barNpEl.style.width = '0%';
+        if (barSvEl) barSvEl.style.width = '0%';
+        if (barOtherEl) barOtherEl.style.width = '0%';
+      }
+    }
+
+    function setLiveStatus(state, text) {
+      if (!liveStatusEl) return;
+      liveStatusEl.dataset.state = state;
+      liveStatusEl.textContent = text;
+    }
+
+    function disconnectLive(reasonText = null) {
+      const ws = liveSocket;
+      liveSocket = null;
+      liveActive = false;
+      liveFrame = null;
+      if (ws) {
+        ws.onopen = ws.onmessage = ws.onerror = ws.onclose = null;
+        try { ws.close(); } catch { /* ignore */ }
+      }
+      if (liveToggleBtn) liveToggleBtn.textContent = zh ? '连接' : 'Connect';
+      if (liveUrlInput) liveUrlInput.disabled = false;
+      setLiveStatus(reasonText ? 'error' : 'idle', reasonText || (zh ? '离线' : 'Offline'));
+      if (summary) syncUI();
+    }
+
+    function syncLiveFrame(frame) {
+      const firstFrame = !liveFrame || liveFrame.dim !== frame.dim;
+      liveFrame = frame;
+      is2d = frame.dim === 2;
+      if (firstFrame) {
+        camHeight = is2d ? 1.0 : 1.5;
+        distance = targetDistance = is2d ? 14 : 15;
+        yaw = targetYaw = is2d ? 0 : 0.42;
+        pitch = targetPitch = is2d ? 0 : 0.28;
+      }
+      statusBadge.hidden = false;
+      statusBadge.className = 'diff-badge match';
+      statusBadge.textContent = zh
+        ? `实时调试 · ${frame.label} · 步 ${frame.tick}`
+        : `Live · ${frame.label} · Tick ${frame.tick}`;
+      setLiveStatus('connected', zh ? `实时流 · ${frame.label}` : `Live · ${frame.label}`);
+      readout.textContent = zh
+        ? `实时流 · ${frame.dim}D · 步数 ${frame.tick}`
+        : `Live Stream · ${frame.dim}D · Tick ${frame.tick}`;
+      find('[data-label-a]').textContent = frame.label;
+      find('[data-label-b]').textContent = zh ? '实时流模式' : 'Live Inspector';
+      find('[data-digest-a]').textContent = frame.digest ? frame.digest.slice(0, 16) + '…' : '—';
+      find('[data-digest-a]').title = frame.digest || '';
+      find('[data-digest-b]').textContent = '—';
+      find('[data-tick]').textContent = String(frame.tick);
+      find('[data-count]').textContent = String(frame.stats.bodies);
+      find('[data-awake]').textContent = String(frame.stats.awake);
+      find('[data-sleeping]').textContent = String(frame.stats.sleeping);
+      find('[data-contacts]').textContent = String(frame.stats.contacts);
+      const jointsEl = find('[data-joints]');
+      if (jointsEl) jointsEl.textContent = String(frame.stats.joints);
+      find('[data-diverged]').textContent = '0';
+      find('[data-max-delta]').textContent = '0 m';
+      updateProfileStrip(frame.profile);
+      const ulpCard = find('[data-ulp-card]');
+      ulpCard.dataset.state = 'neutral';
+      find('[data-ulp-title]').textContent = zh
+        ? `实时调试流（${frame.dim}D · ${frame.bodies.length} 个可视化刚体）`
+        : `Live Inspector Stream (${frame.dim}D · ${frame.bodies.length} bodies)`;
+      find('[data-ulp-detail]').textContent = frame.digest
+        ? `BLAKE3 ${frame.digest.slice(0, 24)}…`
+        : `dt = ${frame.fixed_dt.toFixed(5)} s`;
+      updateLegend();
+      dirty = true;
+    }
+
+    function connectLive() {
+      if (liveSocket || liveActive) {
+        disconnectLive();
+        return;
+      }
+      const checked = validateLiveUrl(liveUrlInput?.value ?? '');
+      if (!checked.ok) {
+        const msg = zh
+          ? '无效的 WebSocket 地址（需以 ws:// 或 wss:// 开头）'
+          : 'Invalid WebSocket URL (expected ws:// or wss://)';
+        setLiveStatus('error', msg);
+        showErrorBadge(msg);
+        return;
+      }
+      setPlaying(false);
+      if (liveToggleBtn) liveToggleBtn.textContent = zh ? '断开' : 'Disconnect';
+      if (liveUrlInput) liveUrlInput.disabled = true;
+      setLiveStatus('connecting', zh ? '连接中…' : 'Connecting…');
+      let ws;
+      try {
+        ws = new WebSocket(checked.url);
+      } catch {
+        disconnectLive(zh ? '浏览器拒绝建立该 WebSocket 连接' : 'Connection blocked by browser policy');
+        return;
+      }
+      liveSocket = ws;
+      liveActive = true;
+      ws.onopen = () => {
+        if (liveSocket !== ws) return;
+        setLiveStatus('connected', zh ? '已连接 · 等待首帧…' : 'Connected · Waiting for frame…');
+      };
+      ws.onmessage = event => {
+        if (liveSocket !== ws) return;
+        const parsed = parseLiveInspectorFrame(event.data);
+        if (!parsed.ok) {
+          setLiveStatus('error', zh ? `忽略畸形帧：${parsed.error}` : `Malformed frame: ${parsed.error}`);
+          return;
+        }
+        syncLiveFrame(parsed.frame);
+      };
+      ws.onerror = () => {
+        if (liveSocket !== ws) return;
+        disconnectLive(zh ? '连接失败或被远端拒绝' : 'Connection refused or unreachable');
+      };
+      ws.onclose = () => {
+        if (liveSocket !== ws) return;
+        disconnectLive(zh ? '连接已断开' : 'Disconnected');
+      };
+    }
 
     function readWasmText(ptrFn, lenFn) {
       if (!ptrFn || !lenFn) return '';
@@ -170,8 +340,11 @@ class BaryxReplayer extends HTMLElement {
       find('[data-awake]').textContent = String(summary.awake);
       find('[data-sleeping]').textContent = String(summary.sleeping);
       find('[data-contacts]').textContent = String(summary.contacts);
+      const jointsEl = find('[data-joints]');
+      if (jointsEl) jointsEl.textContent = String(summary.joints ?? 0);
       find('[data-diverged]').textContent = String(summary.divergentBodies);
       find('[data-max-delta]').textContent = formatDeltaMeters(summary.maxPosDelta);
+      updateProfileStrip(summary.profile);
 
       const ulpCard = find('[data-ulp-card]');
       const ulpTitle = find('[data-ulp-title]');
@@ -278,6 +451,7 @@ class BaryxReplayer extends HTMLElement {
     }
 
     function loadDemo(preset) {
+      if (liveActive || liveSocket) disconnectLive();
       loadSeq += 1;
       setPlaying(false);
       if (!api.replayer_load_demo(preset)) return;
@@ -299,6 +473,7 @@ class BaryxReplayer extends HTMLElement {
     }
 
     function commitBuffer(slot, buf) {
+      if (liveActive || liveSocket) disconnectLive();
       const ptr = api.replayer_staging_ptr(buf.length);
       if (!ptr) {
         showErrorBadge(zh ? '文件过大或为空' : 'Archive empty or exceeds 64 MiB limit');
@@ -351,6 +526,16 @@ class BaryxReplayer extends HTMLElement {
       a.download = `${label.replace(/[^a-zA-Z0-9._-]+/g, '_')}.baryxrec`;
       a.click();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+
+    if (liveToggleBtn) liveToggleBtn.onclick = () => connectLive();
+    if (liveUrlInput) {
+      liveUrlInput.onkeydown = e => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          connectLive();
+        }
+      };
     }
 
     demoSelect.onchange = () => loadDemo(Number(demoSelect.value));
@@ -445,6 +630,15 @@ class BaryxReplayer extends HTMLElement {
         | ((state.color & 3) << 9)
         | ((state.view & 3) << 11)
         | (state.bodies ? 0 : (1 << 13));
+      if (liveActive && liveFrame) {
+        paintLiveInspectorFrame(
+          canvas,
+          liveFrame,
+          { yaw, pitch, distance, targetY: camHeight },
+          { flags },
+        );
+        return;
+      }
       api.replayer_render(flags, state.peerMode);
       paintDebugBuffers(
         canvas,
@@ -509,6 +703,7 @@ class BaryxReplayer extends HTMLElement {
     rafId = requestAnimationFrame(run);
 
     this.dispose = () => {
+      disconnectLive();
       cancelAnimationFrame(rafId);
       observer.disconnect();
       resize.disconnect();

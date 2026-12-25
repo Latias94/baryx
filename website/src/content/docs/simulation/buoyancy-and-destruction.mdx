@@ -71,4 +71,11 @@ fn main() -> Result<(), PhysicsError> {
 }
 ```
 
-For double-precision open worlds (`f64-world`), use `BuoyancySurface3dF64` with `World3dF64`. See [buoyancy_and_destruction.rs](https://github.com/Latias94/baryx/blob/main/examples/buoyancy_and_destruction.rs) for a full scene that spawns the detached pontoon as floating debris.
+For double-precision open worlds (`f64-world`), use `BuoyancySurface3dF64` with `World3dF64`. In 2D, `baryx-2d` provides matching `BuoyancySurface2d` / `BuoyancySurface2dF64` and `MutableCompoundShape2d` APIs.
+
+## Radial explosions & 2D aerodynamic wind
+
+- **Radial explosions (`explode`)**: Both `World2d::explode(ExplosionDesc2d)` and `World3d::explode(ExplosionDesc3d)` apply deterministic radial blast impulses with an inner full-strength `radius`, linear `falloff`, and optional `occlusion: true` raycast shielding behind static cover. Try interactive 2D blasts in **2D Suspension Car** in the [Playground](/baryx/showcase/playground/?scene=wheel-car-2d).
+- **2D aerodynamic drag & lift (`apply_wind`)**: Call `world.apply_wind(shape_id, WindDesc2d::new(velocity, drag, lift))` or `world.apply_wind_to_body(body_id, desc)` in `World2d` / `World2dF64` to apply projected-width aerodynamic drag and lift with wake control.
+
+See [buoyancy_and_destruction.rs](https://github.com/Latias94/baryx/blob/main/examples/buoyancy_and_destruction.rs) for a full scene that spawns the detached pontoon as floating debris.

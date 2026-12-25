@@ -1,4 +1,5 @@
 //! Fixed-tick physics sandbox.
+mod car2d;
 mod draw;
 mod replayer;
 mod scenes;
@@ -9,6 +10,7 @@ use baryx_3d::{
     BodyType, DebugColorMode, DebugDrawFlags, DebugShapeMode, DigestMode, InlineScheduler,
     PhysicsError, Vec3,
 };
+use car2d::Car2d;
 use draw::Geometry;
 use scenes::Space;
 use std::cell::RefCell;
@@ -19,6 +21,7 @@ type Res<T = ()> = Result<T, PhysicsError>;
 const DT: f32 = 1. / 60.;
 enum Scene {
     Plane(Box<Tumbler>),
+    Car2d(Box<Car2d>),
     Space(Box<Space>),
 }
 struct Demo {
@@ -43,6 +46,7 @@ impl Demo {
     fn count(&self) -> usize {
         match &self.scene {
             Scene::Plane(t) => t.world.body_count(),
+            Scene::Car2d(c) => c.world.body_count(),
             Scene::Space(s) => s.world.body_count(),
         }
     }
@@ -50,6 +54,15 @@ impl Demo {
         match &self.scene {
             Scene::Plane(t) => {
                 let s = t.world.stats();
+                WorldSummary {
+                    awake: s.awake_dynamic_body_count as u32,
+                    sleeping: s.sleeping_dynamic_body_count as u32,
+                    islands: (s.awake_island_count + s.sleeping_island_count) as u32,
+                    contacts: s.contact_point_count as u32,
+                }
+            }
+            Scene::Car2d(c) => {
+                let s = c.world.stats();
                 WorldSummary {
                     awake: s.awake_dynamic_body_count as u32,
                     sleeping: s.sleeping_dynamic_body_count as u32,
@@ -74,6 +87,7 @@ impl Demo {
         }
         let bytes = match &self.scene {
             Scene::Plane(t) => t.world.canonical_digest(DigestMode::ExactInternal)?,
+            Scene::Car2d(c) => c.digest()?,
             Scene::Space(s) => {
                 let world = s.world.state_digest(DigestMode::ExactInternal)?;
                 if let Some(w) = &s.walker {
@@ -82,6 +96,15 @@ impl Demo {
                         h.push_u32(u32::from_le_bytes(*chunk));
                     }
                     w.actor.encode_deterministic(&mut h);
+                    h.finalize()
+                } else if let Some(a) = &s.anime {
+                    let mut h = CanonicalHasher::new("baryx.playground.anime.v1");
+                    for chunk in world.as_chunks::<4>().0 {
+                        h.push_u32(u32::from_le_bytes(*chunk));
+                    }
+                    h.push_u32(u32::from(a.spin_gust));
+                    h.push_u32(a.gust_ticks);
+                    h.push_u32(a.spin_angle.to_bits());
                     h.finalize()
                 } else {
                     world
@@ -107,11 +130,13 @@ fn edit(f: impl FnOnce(&mut Demo) -> Res) -> u32 {
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn init_scene(id: u32) -> u32 {
-    if id > 11 {
+    if id > 13 {
         return 0;
     }
     let scene = if id == 2 {
         Tumbler::new().map(Box::new).map(Scene::Plane)
+    } else if id == 13 {
+        Car2d::new().map(Box::new).map(Scene::Car2d)
     } else {
         Space::new(id).map(Box::new).map(Scene::Space)
     };
@@ -136,6 +161,7 @@ pub extern "C" fn step_scene() -> u32 {
     edit(|d| {
         match &mut d.scene {
             Scene::Plane(t) => t.world.step(DT, &InlineScheduler)?,
+            Scene::Car2d(c) => c.step(d.tick)?,
             Scene::Space(s) => s.step(d.tick)?,
         }
         d.tick = d.tick.wrapping_add(1);
@@ -158,7 +184,7 @@ fn interact(x: f32, y: f32, dig: bool) -> u32 {
         if dig && d.id != 11 {
             return Err(PhysicsError::InvalidParameter);
         }
-        if !dig && d.count() >= 160 {
+        if !dig && d.id != 12 && d.id != 13 && d.count() >= 160 {
             return Err(PhysicsError::CapacityExceeded);
         }
         let [yaw, pitch, dist] = d.camera;
@@ -169,11 +195,14 @@ fn interact(x: f32, y: f32, dig: bool) -> u32 {
                 let p = Vec2::new(x, y) * dist;
                 t.spawn(p * (3.3 / max_f32(p.length(), 3.3)))
             }
+            Scene::Car2d(c) => c.explode_at(x, y, dist, d.tick),
             Scene::Space(s) => {
                 let (sy, cy) = sin_cos(yaw);
                 let (sp, cp) = sin_cos(pitch);
                 let dir = Vec3::new(-sy * cp, -sp, -cy * cp);
-                let center = [4., 10., 0., 1.5, 1., 2.3, 1.0, 2.2, 2.4, 0., 2.2, 1.][d.id as usize];
+                let center = [
+                    4., 10., 0., 1.5, 1., 2.3, 1.0, 2.2, 2.4, 0., 2.2, 1., 1.05, 1.1,
+                ][d.id as usize];
                 let target = Vec3::Y * center
                     + (Vec3::new(cy, 0., -sy) * x + Vec3::new(-sy * sp, cp, -cy * sp) * y) * dist;
                 let eye = Vec3::Y * center - dir * dist;
@@ -199,18 +228,26 @@ fn interact(x: f32, y: f32, dig: bool) -> u32 {
 pub extern "C" fn toggle_pose() -> u32 {
     edit(|d| match &mut d.scene {
         Scene::Space(s) => s.toggle(),
+        Scene::Car2d(c) => c.toggle_boost(),
         _ => Ok(()),
     })
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn pose_active() -> u32 {
-    read(|d| u32::from(matches!(&d.scene,Scene::Space(s) if s.active())))
+    read(|d| {
+        u32::from(match &d.scene {
+            Scene::Space(s) => s.active(),
+            Scene::Car2d(c) => c.boost,
+            Scene::Plane(_) => false,
+        })
+    })
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn capture_snapshot() -> u32 {
     read(|d| {
         match &mut d.scene {
             Scene::Plane(t) => t.world.capture_snapshot(&mut t.snapshot),
+            Scene::Car2d(c) => c.capture(),
             Scene::Space(s) => s.capture(),
         }
         d.saved = Some(d.tick);
@@ -223,6 +260,7 @@ pub extern "C" fn restore_snapshot() -> u32 {
         let tick = d.saved.ok_or(PhysicsError::InvalidParameter)?;
         match &mut d.scene {
             Scene::Plane(t) => t.world.restore_snapshot(&t.snapshot)?,
+            Scene::Car2d(c) => c.restore()?,
             Scene::Space(s) => s.restore()?,
         }
         d.tick = tick;
@@ -271,7 +309,7 @@ pub extern "C" fn render_debug(flags: u32, yaw: f32, pitch: f32, dist: f32) {
         if yaw.is_finite() && pitch.is_finite() && dist.is_finite() {
             d.camera = [yaw, pitch, clamp_f32(dist, 1., 100.)];
         }
-        let is_2d = matches!(d.scene, Scene::Plane(_));
+        let is_2d = matches!(d.scene, Scene::Plane(_) | Scene::Car2d(_));
         let flags = decode_debug_flags(flags, is_2d);
         let g = &mut d.geometry;
         g.lines.clear();
@@ -279,6 +317,7 @@ pub extern "C" fn render_debug(flags: u32, yaw: f32, pitch: f32, dist: f32) {
         g.tris.clear();
         match &mut d.scene {
             Scene::Plane(t) => t.world.debug_draw(flags, g),
+            Scene::Car2d(c) => g.car2d(c, d.tick, flags),
             Scene::Space(s) => g.space(s, d.tick, flags),
         }
         g.finalize_tri_edges();
@@ -374,7 +413,7 @@ pub extern "C" fn get_dynamic_body_y(index: u32) -> f32 {
         Scene::Space(s) => dynamic_body(s, index as usize)
             .and_then(|id| s.world.body_transform(id))
             .map_or(f32::NAN, |pose| pose.p.y),
-        Scene::Plane(_) => f32::NAN,
+        Scene::Plane(_) | Scene::Car2d(_) => f32::NAN,
     })
 }
 
@@ -384,6 +423,7 @@ pub extern "C" fn get_cloth_vertex_coord(index: u32, axis: u32) -> f32 {
         Scene::Space(s) => s
             .cloth
             .as_mut()
+            .or_else(|| s.anime.as_mut().map(|a| &mut a.skirt))
             .and_then(|cloth| cloth.particle_positions().get(index as usize))
             .map_or(f32::NAN, |p| match axis {
                 0 => p.x,
@@ -391,7 +431,7 @@ pub extern "C" fn get_cloth_vertex_coord(index: u32, axis: u32) -> f32 {
                 2 => p.z,
                 _ => f32::NAN,
             }),
-        Scene::Plane(_) => f32::NAN,
+        Scene::Plane(_) | Scene::Car2d(_) => f32::NAN,
     })
 }
 
@@ -434,6 +474,29 @@ fn sample_telemetry(d: &mut Demo) -> TelemetrySnapshot {
                     min_y = verim::math::min_f32(min_y, pose.p.y);
                     max_y = max_f32(max_y, pose.p.y);
                     max_radius = max_f32(max_radius, pose.p.length());
+                }
+            });
+        }
+        Scene::Car2d(c) => {
+            c.world.visit_bodies(|id, pose| {
+                let finite_pose =
+                    pose.p.is_finite() && pose.q.cos.is_finite() && pose.q.sin.is_finite();
+                if !finite_pose {
+                    nonfinite += 1;
+                    return;
+                }
+                if let Some((v, w)) = c.world.body_velocity(id) {
+                    if !v.is_finite() || !w.is_finite() {
+                        nonfinite += 1;
+                    } else if c.world.body_type(id) == Some(baryx_2d::BodyType::Dynamic) {
+                        max_lin_speed = max_f32(max_lin_speed, v.length());
+                        max_ang_speed = max_f32(max_ang_speed, verim::math::abs_f32(w));
+                    }
+                }
+                if c.world.body_type(id) == Some(baryx_2d::BodyType::Dynamic) {
+                    min_y = verim::math::min_f32(min_y, pose.p.y);
+                    max_y = max_f32(max_y, pose.p.y);
+                    max_radius = max_f32(max_radius, verim::math::abs_f32(pose.p.x));
                 }
             });
         }
@@ -485,6 +548,27 @@ fn sample_telemetry(d: &mut Demo) -> TelemetrySnapshot {
                         nonfinite += 1;
                     } else {
                         max_lin_speed = max_f32(max_lin_speed, v.length());
+                    }
+                }
+            }
+            if let Some(anime) = &mut s.anime {
+                for ctrl in [&mut anime.skirt, &mut anime.ribbon, &mut anime.hair] {
+                    for &p in ctrl.particle_positions() {
+                        if !p.is_finite() {
+                            nonfinite += 1;
+                        } else {
+                            min_y = verim::math::min_f32(min_y, p.y);
+                            max_y = max_f32(max_y, p.y);
+                            let r_xz = verim::math::sqrt_f32(p.x * p.x + p.z * p.z);
+                            max_radius = max_f32(max_radius, r_xz);
+                        }
+                    }
+                    for &v in ctrl.particle_velocities() {
+                        if !v.is_finite() {
+                            nonfinite += 1;
+                        } else {
+                            max_lin_speed = max_f32(max_lin_speed, v.length());
+                        }
                     }
                 }
             }
@@ -1295,7 +1379,7 @@ mod tests {
         );
         assert!(!decode_debug_flags(VIEW_SOLID | HIDE_BODIES, false).bodies);
 
-        for id in 0..=11u32 {
+        for id in 0..=13u32 {
             assert_eq!(init_scene(id), 1, "failed to init scene {id}");
             for _ in 0..10 {
                 assert_eq!(step_scene(), 1, "scene {id} failed step");
@@ -1322,17 +1406,17 @@ mod tests {
                         "scene {id} solid tri {idx} unfinalized edge_mask: {:#x}",
                         tri[10]
                     );
-                    if id == 2 {
+                    if id == 2 || id == 13 {
                         assert_eq!(tri[10], 16, "2D tri must be unlit fill");
                         assert_eq!(f32::from_bits(tri[2]), 0.0);
                         assert_eq!(f32::from_bits(tri[5]), 0.0);
                         assert_eq!(f32::from_bits(tri[8]), 0.0);
                     }
                 }
-                if id == 8 {
+                if id == 8 || id == 12 {
                     assert!(
                         d.geometry.tris.iter().any(|t| t[10] & 8 != 0),
-                        "scene 8 cloth missing double-sided triangles"
+                        "scene {id} cloth missing double-sided triangles"
                     );
                 }
                 if id == 9 {
@@ -1420,5 +1504,77 @@ mod tests {
         space.excavate(Vec3::new(5., 6., 0.), -Vec3::Y).unwrap();
         check_solid(&mut space, DebugColorMode::MotionType, false);
         check_solid(&mut space, DebugColorMode::ShapeType, true);
+    }
+
+    #[test]
+    fn playground_scene_12_anime_cloth_and_twintails_replay() {
+        let mut s = Space::new(12).unwrap();
+        for t in 0..90 {
+            s.step(t).unwrap();
+            assert_all_3d_finite(&s);
+        }
+        let anime = s.anime.as_mut().unwrap();
+        let skirt_pos = anime.skirt.particle_positions();
+        assert!(skirt_pos.iter().all(|p| p.is_finite() && p.y > 0.05));
+        let hair_pos = anime.hair.particle_positions();
+        assert!(hair_pos.iter().all(|p| p.is_finite() && p.y > 0.05));
+
+        let saved = s.world.state_digest(DigestMode::ExactInternal).unwrap();
+        s.capture();
+        s.toggle().unwrap();
+        assert!(s.active());
+        for t in 90..150 {
+            s.step(t).unwrap();
+        }
+        let spun = s.world.state_digest(DigestMode::ExactInternal).unwrap();
+        assert_ne!(spun, saved);
+        s.restore().unwrap();
+        assert!(!s.active());
+        assert_eq!(
+            s.world.state_digest(DigestMode::ExactInternal).unwrap(),
+            saved
+        );
+        s.toggle().unwrap();
+        for t in 90..150 {
+            s.step(t).unwrap();
+        }
+        assert_eq!(
+            s.world.state_digest(DigestMode::ExactInternal).unwrap(),
+            spun
+        );
+    }
+
+    #[test]
+    fn playground_scene_13_wheel_car_2d_and_explode_replay() {
+        let mut car = Car2d::new().unwrap();
+        let start_x = car.world.body_transform(car.chassis).unwrap().p.x;
+        for t in 0..120 {
+            car.step(t).unwrap();
+        }
+        let mid_x = car.world.body_transform(car.chassis).unwrap().p.x;
+        assert!(
+            mid_x > start_x + 2.5,
+            "car failed to drive across hills: {start_x} -> {mid_x}"
+        );
+
+        let saved = car.digest().unwrap();
+        car.capture();
+        car.toggle_boost().unwrap();
+        car.explode_at(0.0, 0.0, 14.0, 120).unwrap();
+        for t in 120..180 {
+            car.step(t).unwrap();
+        }
+        let boosted = car.digest().unwrap();
+        assert_ne!(boosted, saved);
+
+        car.restore().unwrap();
+        assert!(!car.boost);
+        assert_eq!(car.digest().unwrap(), saved);
+        car.toggle_boost().unwrap();
+        car.explode_at(0.0, 0.0, 14.0, 120).unwrap();
+        for t in 120..180 {
+            car.step(t).unwrap();
+        }
+        assert_eq!(car.digest().unwrap(), boosted);
     }
 }
