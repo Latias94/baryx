@@ -182,3 +182,160 @@ fn incompatible_asset_and_settings_cannot_restore() {
         assert_eq!(old, t.state_digest());
     }
 }
+
+#[test]
+fn shared_readers_track_step_pin_restore_and_origin_shift() {
+    let mut w = World3d::new();
+    let mut s = make(&mut w, 1, Vec3::new(1.0, 2.0, -3.0));
+    s.set_wind(Vec3::Z * 1.5).unwrap();
+    for _ in 0..8 {
+        s.step(&mut w, DT).unwrap();
+    }
+    let mut snap = World3dSnapshot::default();
+    w.capture_snapshot(&mut snap);
+
+    let n = s.particle_count();
+    let mut pos_buf = vec![Vec3::ZERO; n];
+    let mut vel_buf = vec![Vec3::ZERO; n];
+    let mut rel_buf = vec![Vec3::ZERO; n];
+
+    // Verify &self readers immediately after step.
+    let ro: &SoftBodyController3d = &s;
+    assert_eq!(ro.read_positions(&mut pos_buf).unwrap(), n);
+    assert_eq!(ro.read_velocities(&mut vel_buf).unwrap(), n);
+    assert_eq!(
+        ro.read_positions_relative_to(Vec3::new(1.0, 2.0, -3.0), &mut rel_buf)
+            .unwrap(),
+        n
+    );
+    let aabb_saved = ro.world_aabb();
+    assert_eq!(ro.particle_position(0).unwrap(), pos_buf[0]);
+    assert_eq!(ro.particle_velocity(n - 1).unwrap(), vel_buf[n - 1]);
+    assert_eq!(
+        ro.particle_position(n).unwrap_err(),
+        PhysicsError::InvalidParameter
+    );
+    assert_eq!(
+        ro.read_positions(&mut pos_buf[..n - 1]).unwrap_err(),
+        PhysicsError::InvalidParameter
+    );
+    assert_eq!(
+        ro.read_positions_relative_to(Vec3::splat(f32::NAN), &mut rel_buf)
+            .unwrap_err(),
+        PhysicsError::NonFinite
+    );
+
+    let saved_pos = pos_buf.clone();
+    let saved_vel = vel_buf.clone();
+    let saved_rel = rel_buf.clone();
+    assert_eq!(s.particle_positions(), saved_pos.as_slice());
+    assert_eq!(s.particle_velocities(), saved_vel.as_slice());
+
+    // Advance and pin, then restore snapshot and read via &self without any &mut s call.
+    s.set_particle_pin(n - 1, Vec3::new(4.0, 5.0, 6.0)).unwrap();
+    let ro_pin: &SoftBodyController3d = &s;
+    assert_eq!(
+        ro_pin.particle_position(n - 1).unwrap(),
+        Vec3::new(4.0, 5.0, 6.0)
+    );
+    for _ in 0..10 {
+        s.step(&mut w, DT).unwrap();
+    }
+    w.restore_snapshot(&snap).unwrap();
+
+    let ro: &SoftBodyController3d = &s;
+    assert_eq!(ro.read_positions(&mut pos_buf).unwrap(), n);
+    assert_eq!(ro.read_velocities(&mut vel_buf).unwrap(), n);
+    assert_eq!(
+        ro.read_positions_relative_to(Vec3::new(1.0, 2.0, -3.0), &mut rel_buf)
+            .unwrap(),
+        n
+    );
+    assert_eq!(pos_buf, saved_pos);
+    assert_eq!(vel_buf, saved_vel);
+    assert_eq!(rel_buf, saved_rel);
+    assert_eq!(ro.world_aabb(), aabb_saved);
+
+    // Shift origin on the world and verify &self reads immediately reflect the shift.
+    let delta = Vec3::new(10.0, -4.0, 2.0);
+    w.shift_origin(delta).unwrap();
+    let ro: &SoftBodyController3d = &s;
+    assert_eq!(ro.read_positions(&mut pos_buf).unwrap(), n);
+    for (shifted, orig) in pos_buf.iter().zip(&saved_pos) {
+        assert!((*shifted - (*orig - delta)).length() < 1e-5);
+    }
+    assert_eq!(
+        ro.read_positions_relative_to(Vec3::new(1.0, 2.0, -3.0) - delta, &mut rel_buf)
+            .unwrap(),
+        n
+    );
+    assert_eq!(rel_buf, saved_rel);
+    let shifted_aabb = ro.world_aabb();
+    assert!((shifted_aabb.min - (aabb_saved.min - delta)).length() < 1e-5);
+    assert!((shifted_aabb.max - (aabb_saved.max - delta)).length() < 1e-5);
+    assert_eq!(s.particle_positions(), pos_buf.as_slice());
+}
+
+#[cfg(feature = "f64-world")]
+#[test]
+fn f64_relative_origin_reader_preserves_precision_at_fifty_kilometres() {
+    let origin = DVec3::new(50_000.0, 25_000.0, -50_000.0);
+    let mut local_world = World3d::new();
+    let mut far_world = World3dF64::new();
+    let mut local_soft = make(&mut local_world, 1, Vec3::ZERO);
+    let mut far_soft: SoftBodyController3dF64 = make(&mut far_world, 1, origin);
+
+    local_soft.set_wind(Vec3::Z * 1.25).unwrap();
+    far_soft.set_wind(Vec3::Z * 1.25).unwrap();
+    for _ in 0..15 {
+        local_soft.step(&mut local_world, DT).unwrap();
+        far_soft.step(&mut far_world, DT).unwrap();
+    }
+
+    let n = far_soft.particle_count();
+    let mut local_rel = vec![Vec3::ZERO; n];
+    let mut far_rel = vec![Vec3::ZERO; n];
+    let ro_local: &SoftBodyController3d = &local_soft;
+    let ro_far: &SoftBodyController3dF64 = &far_soft;
+    assert_eq!(
+        ro_local
+            .read_positions_relative_to(Vec3::ZERO, &mut local_rel)
+            .unwrap(),
+        n
+    );
+    assert_eq!(
+        ro_far
+            .read_positions_relative_to(origin, &mut far_rel)
+            .unwrap(),
+        n
+    );
+    // Bit-exact match at 50 km because the origin is subtracted in f64 before narrowing.
+    assert_eq!(far_rel, local_rel);
+
+    // Snapshot restore + origin shift at 50 km also syncs &self reads immediately.
+    let mut snap = World3dF64Snapshot::default();
+    far_world.capture_snapshot(&mut snap);
+    far_soft.step(&mut far_world, DT).unwrap();
+    far_world.restore_snapshot(&snap).unwrap();
+    let mut after_restore = vec![Vec3::ZERO; n];
+    let ro_far: &SoftBodyController3dF64 = &far_soft;
+    assert_eq!(
+        ro_far
+            .read_positions_relative_to(origin, &mut after_restore)
+            .unwrap(),
+        n
+    );
+    assert_eq!(after_restore, local_rel);
+
+    let shift = DVec3::new(1000.0, -500.0, 250.0);
+    far_world.shift_origin(shift).unwrap();
+    let mut after_shift = vec![Vec3::ZERO; n];
+    let ro_far: &SoftBodyController3dF64 = &far_soft;
+    assert_eq!(
+        ro_far
+            .read_positions_relative_to(origin - shift, &mut after_shift)
+            .unwrap(),
+        n
+    );
+    assert_eq!(after_shift, local_rel);
+}

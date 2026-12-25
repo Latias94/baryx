@@ -168,19 +168,52 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
         &self.frame.velocity
     }
 
+    /// Current world position of a single particle, reflecting host restores and origin shifts.
+    pub fn particle_position(&self, index: usize) -> Result<P> {
+        require(index < self.particle_count())?;
+        Ok(self.shared.particle_position(index))
+    }
+
+    /// Current velocity of a single particle in metres per second, reflecting host restores.
+    pub fn particle_velocity(&self, index: usize) -> Result<Vec3> {
+        require(index < self.particle_count())?;
+        Ok(self.shared.particle_velocity(index))
+    }
+
+    /// Copies current world positions in asset order into `out[..self.particle_count()]`
+    /// without mutating controller scratch, reflecting host restores and origin shifts.
+    /// Returns the number of positions written.
+    pub fn read_positions(&self, out: &mut [P]) -> Result<usize> {
+        let count = self.particle_count();
+        require(out.len() >= count)?;
+        self.shared.read_positions(count, out);
+        Ok(count)
+    }
+
+    /// Copies current particle velocities in asset order into `out[..self.particle_count()]`
+    /// without mutating controller scratch, reflecting host restores.
+    /// Returns the number of velocities written.
+    pub fn read_velocities(&self, out: &mut [Vec3]) -> Result<usize> {
+        let count = self.particle_count();
+        require(out.len() >= count)?;
+        self.shared.read_velocities(count, out);
+        Ok(count)
+    }
+
+    /// Writes particle positions relative to `origin` into `out[..self.particle_count()]`,
+    /// subtracting in world precision before narrowing to `f32` to preserve precision in
+    /// large `f64-world` scenes. Returns the number of positions written.
+    pub fn read_positions_relative_to(&self, origin: P, out: &mut [Vec3]) -> Result<usize> {
+        let count = self.particle_count();
+        require(out.len() >= count)?;
+        finite(origin.to_dvec3().is_finite())?;
+        self.shared.read_positions_relative_to(count, origin, out)
+    }
+
     /// World bounds including particle radii and collision skin, rounded outwards for f64 worlds.
-    pub fn world_aabb(&mut self) -> Aabb3 {
-        self.shared.load(&mut self.frame);
-        let mut lo = self.frame.x[0];
-        let mut hi = lo;
-        for (&x, &radius) in self.frame.x.iter().zip(&self.asset.radii) {
-            let pad = Vec3::splat(radius + self.config.collision_margin);
-            lo = lo.min(x - pad);
-            hi = hi.max(x + pad);
-        }
-        self.frame
-            .origin
-            .conservative_world_aabb(Aabb3::new(lo, hi))
+    pub fn world_aabb(&self) -> Aabb3 {
+        self.shared
+            .world_aabb::<P>(&self.asset.radii, self.config.collision_margin)
     }
 
     /// BLAKE3 over the asset fingerprint and canonical Tier-1 wire image.

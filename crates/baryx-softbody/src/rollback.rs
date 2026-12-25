@@ -3,12 +3,17 @@ use crate::{
     state::{Frame, Pin},
 };
 use alloc::{sync::Arc, vec::Vec};
-use baryx_3d::{BodyId, DVec3, Vec3, WorldExtension, WorldPos3};
+use baryx_3d::{Aabb3, BodyId, DVec3, Vec3, WorldExtension, WorldPos3};
 use baryx_foundation::{
     hash::CanonicalHasher,
     math::{canonicalize_zero_f64, flush_subnormal_f32},
 };
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+const HEADER_WORDS: usize = 12;
+const PARTICLE_STRIDE: usize = 23;
+const PARTICLE_X_OFFSET: usize = 5;
+const PARTICLE_VEL_OFFSET: usize = 11;
 
 // Only the controller and the host extension access this fixed wire image.
 // No scheduler, host code or user callback runs under the guard.
@@ -85,6 +90,98 @@ impl Shared {
         for w in self.read() {
             h.push_u32(w);
         }
+    }
+
+    fn load_origin<P: WorldPos3>(&self) -> P {
+        let wide = |offset: usize| {
+            f64::from_bits(
+                u64::from(self.words[offset].load(Ordering::Relaxed))
+                    | (u64::from(self.words[offset + 1].load(Ordering::Relaxed)) << 32),
+            )
+        };
+        P::from_dvec3(DVec3::new(wide(0), wide(2), wide(4)))
+    }
+
+    fn load_vec3(&self, offset: usize) -> Vec3 {
+        Vec3::new(
+            f32::from_bits(self.words[offset].load(Ordering::Relaxed)),
+            f32::from_bits(self.words[offset + 1].load(Ordering::Relaxed)),
+            f32::from_bits(self.words[offset + 2].load(Ordering::Relaxed)),
+        )
+    }
+
+    pub fn particle_position<P: WorldPos3>(&self, index: usize) -> P {
+        let _guard = self.lock();
+        let origin = self.load_origin::<P>();
+        let x = self.load_vec3(HEADER_WORDS + index * PARTICLE_STRIDE + PARTICLE_X_OFFSET);
+        origin.add_f32(x)
+    }
+
+    pub fn particle_velocity(&self, index: usize) -> Vec3 {
+        let _guard = self.lock();
+        self.load_vec3(HEADER_WORDS + index * PARTICLE_STRIDE + PARTICLE_VEL_OFFSET)
+    }
+
+    pub fn read_positions<P: WorldPos3>(&self, count: usize, out: &mut [P]) {
+        let _guard = self.lock();
+        let origin = self.load_origin::<P>();
+        for (i, dst) in out[..count].iter_mut().enumerate() {
+            let x = self.load_vec3(HEADER_WORDS + i * PARTICLE_STRIDE + PARTICLE_X_OFFSET);
+            *dst = origin.add_f32(x);
+        }
+    }
+
+    pub fn read_velocities(&self, count: usize, out: &mut [Vec3]) {
+        let _guard = self.lock();
+        for (i, dst) in out[..count].iter_mut().enumerate() {
+            *dst = self.load_vec3(HEADER_WORDS + i * PARTICLE_STRIDE + PARTICLE_VEL_OFFSET);
+        }
+    }
+
+    pub fn read_positions_relative_to<P: WorldPos3>(
+        &self,
+        count: usize,
+        origin: P,
+        out: &mut [Vec3],
+    ) -> Result<usize> {
+        let _guard = self.lock();
+        let frame_origin = self.load_origin::<P>();
+        let shift = frame_origin.to_dvec3() - origin.to_dvec3();
+        finite(shift.is_finite())?;
+        for i in 0..count {
+            let x = self.load_vec3(HEADER_WORDS + i * PARTICLE_STRIDE + PARTICLE_X_OFFSET);
+            let rel = DVec3::new(
+                shift.x + f64::from(x.x),
+                shift.y + f64::from(x.y),
+                shift.z + f64::from(x.z),
+            )
+            .sub_to_f32(DVec3::ZERO);
+            finite(rel.is_finite())?;
+        }
+        for (i, dst) in out[..count].iter_mut().enumerate() {
+            let x = self.load_vec3(HEADER_WORDS + i * PARTICLE_STRIDE + PARTICLE_X_OFFSET);
+            *dst = DVec3::new(
+                shift.x + f64::from(x.x),
+                shift.y + f64::from(x.y),
+                shift.z + f64::from(x.z),
+            )
+            .sub_to_f32(DVec3::ZERO);
+        }
+        Ok(count)
+    }
+
+    pub fn world_aabb<P: WorldPos3>(&self, radii: &[f32], margin: f32) -> Aabb3 {
+        let _guard = self.lock();
+        let origin = self.load_origin::<P>();
+        let mut lo = self.load_vec3(HEADER_WORDS + PARTICLE_X_OFFSET);
+        let mut hi = lo;
+        for (i, &radius) in radii.iter().enumerate() {
+            let x = self.load_vec3(HEADER_WORDS + i * PARTICLE_STRIDE + PARTICLE_X_OFFSET);
+            let pad = Vec3::splat(radius + margin);
+            lo = lo.min(x - pad);
+            hi = hi.max(x + pad);
+        }
+        origin.conservative_world_aabb(Aabb3::new(lo, hi))
     }
 }
 

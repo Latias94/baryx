@@ -4,13 +4,14 @@ use crate::{
     motion::{self, Hit, Rotation, Scene, Scratch, StepMotion},
     state::*,
 };
-use alloc::{vec, vec::Vec};
+use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
 use baryx_3d::{
     BodyId, BodyPose3d, BodyType, BodyWrite3d, Capsule3d, CommandBuffer3d, ContactCollector3d,
-    PhysicsError, Quat, QueryFilter3d, QueryView3d, Shape3d, ShapeCastScratch3d, ShapeId,
-    Transform3, Vec3, WorldExtension, WorldPos3, WorldShapeCastHit3d,
+    DVec3, PhysicsError, Quat, QueryFilter3d, QueryView3d, Shape3d, ShapeCastScratch3d, ShapeId,
+    Transform3, Vec3, World3dCore, WorldExtension, WorldPos3, WorldShapeCastHit3d,
 };
 use baryx_foundation::{hash::CanonicalHasher, math::atan2};
+use core::{array, marker::PhantomData, sync::atomic::AtomicU32};
 
 /// Support classification for a 3D character.
 pub type GroundState3d = GroundState;
@@ -66,8 +67,248 @@ pub struct CharacterVirtual3d<P: WorldPos3 = Vec3> {
     rotation: Quat,
     profiles: Vec<Profile<Shape3d>>,
     extension_id: u32,
+    shared: Option<Arc<Shared3d<P>>>,
     query_scratch: QueryScratch3d<P>,
     scratch: Scratch<Vec3, P>,
+}
+
+const SHARED_3D_WORDS: usize = 42;
+
+struct Shared3d<P> {
+    extension_id: u32,
+    cfg: Tuning<Vec3>,
+    config_digest: [u8; 32],
+    lock: SpinLock,
+    words: [AtomicU32; SHARED_3D_WORDS],
+    profiles: AtomicProfiles,
+    _marker: PhantomData<fn() -> P>,
+}
+
+impl<P: WorldPos3> Shared3d<P> {
+    fn new(
+        extension_id: u32,
+        cfg: Tuning<Vec3>,
+        config_digest: [u8; 32],
+        state: Runtime<Vec3, P>,
+        rotation: Quat,
+        profiles: &[Profile<Shape3d>],
+    ) -> Result<Self> {
+        let shared = Self {
+            extension_id,
+            cfg,
+            config_digest,
+            lock: SpinLock::new(),
+            words: array::from_fn(|_| AtomicU32::new(0)),
+            profiles: AtomicProfiles::new(profiles)?,
+            _marker: PhantomData,
+        };
+        shared.store(state, rotation);
+        Ok(shared)
+    }
+
+    fn store_locked(&self, state: Runtime<Vec3, P>, rotation: Quat) {
+        let mut w = AtomicWriter::new(&self.words);
+        let put_vec = |w: &mut AtomicWriter<'_>, v: Vec3| {
+            w.word(v.x.to_bits());
+            w.word(v.y.to_bits());
+            w.word(v.z.to_bits());
+        };
+        let put_pos = |w: &mut AtomicWriter<'_>, p: P| {
+            let d = p.to_dvec3();
+            w.wide(d.x.to_bits());
+            w.wide(d.y.to_bits());
+            w.wide(d.z.to_bits());
+        };
+        let rot = rotation.canonical_hemisphere();
+        w.word(rot.x.to_bits());
+        w.word(rot.y.to_bits());
+        w.word(rot.z.to_bits());
+        w.word(rot.w.to_bits());
+        put_pos(&mut w, state.position);
+        put_vec(&mut w, state.velocity);
+        w.word(state.ground as u32);
+        w.word(state.profile.0);
+        if let Some(contact) = state.support {
+            w.word(1);
+            w.wide(contact.body.raw());
+            w.wide(contact.shape.raw());
+            w.word(contact.subshape);
+            w.word(contact.material);
+            put_pos(&mut w, contact.position);
+            put_vec(&mut w, contact.normal);
+            put_vec(&mut w, contact.surface_normal);
+            put_vec(&mut w, contact.velocity);
+            w.word(contact.separation.to_bits());
+        } else {
+            w.zeros(23);
+        }
+        w.surface_opt(state.departed);
+        w.finish();
+    }
+
+    fn load_locked(&self) -> (Runtime<Vec3, P>, Quat) {
+        let mut r = AtomicReader::new(&self.words);
+        let get_vec = |r: &mut AtomicReader<'_>| {
+            Vec3::new(
+                f32::from_bits(r.word()),
+                f32::from_bits(r.word()),
+                f32::from_bits(r.word()),
+            )
+        };
+        let get_pos = |r: &mut AtomicReader<'_>| {
+            P::from_dvec3(DVec3::new(
+                f64::from_bits(r.wide()),
+                f64::from_bits(r.wide()),
+                f64::from_bits(r.wide()),
+            ))
+        };
+        let rotation = Quat::from_xyzw(
+            f32::from_bits(r.word()),
+            f32::from_bits(r.word()),
+            f32::from_bits(r.word()),
+            f32::from_bits(r.word()),
+        );
+        let position = get_pos(&mut r);
+        let velocity = get_vec(&mut r);
+        let ground = decode_ground(r.word());
+        let profile = CharacterShapeId(r.word());
+        let support = if r.word() != 0 {
+            Some(CharacterContact {
+                body: read_body(r.wide()),
+                shape: read_shape(r.wide()),
+                subshape: r.word(),
+                material: r.word(),
+                position: get_pos(&mut r),
+                normal: get_vec(&mut r),
+                surface_normal: get_vec(&mut r),
+                velocity: get_vec(&mut r),
+                separation: f32::from_bits(r.word()),
+            })
+        } else {
+            r.skip(22);
+            None
+        };
+        let departed = r.surface_opt();
+        r.finish();
+        (
+            Runtime {
+                position,
+                velocity,
+                ground,
+                support,
+                profile,
+                departed,
+            },
+            rotation,
+        )
+    }
+
+    fn load(&self) -> (Runtime<Vec3, P>, Quat) {
+        let _guard = self.lock.lock();
+        self.load_locked()
+    }
+
+    fn store(&self, state: Runtime<Vec3, P>, rotation: Quat) {
+        let _guard = self.lock.lock();
+        self.store_locked(state, rotation);
+    }
+
+    fn push_profile(&self, digest: [u8; 32]) -> Result {
+        let _guard = self.lock.lock();
+        self.profiles.push_locked(digest)?;
+        Ok(())
+    }
+
+    fn write_state(&self, out: &mut impl Write) {
+        let _guard = self.lock.lock();
+        let (state, rotation) = self.load_locked();
+        encode_state_3d(out, self.config_digest, state, rotation, |id| {
+            self.profiles.digest_locked(id).unwrap_or([0; 32])
+        });
+    }
+
+    fn read_state(&self, bytes: &[u8]) -> Result<(Runtime<Vec3, P>, Quat)> {
+        let _guard = self.lock.lock();
+        let (state, rotation) = parse_state_3d(bytes, self.config_digest, self.cfg, |id| {
+            self.profiles.digest_locked(id)
+        })?;
+        self.store_locked(state, rotation);
+        Ok((state, rotation))
+    }
+
+    fn on_shift_origin_3d(&self, delta: DVec3) -> Result {
+        finite(delta.is_finite())?;
+        let _guard = self.lock.lock();
+        let (mut state, rotation) = self.load_locked();
+        state.rebase(|p| P::from_dvec3(p.to_dvec3() - delta))?;
+        self.store_locked(state, rotation);
+        Ok(())
+    }
+}
+
+struct CharacterExtension3d<P: WorldPos3>(Arc<Shared3d<P>>);
+
+impl<P: WorldPos3> WorldExtension for CharacterExtension3d<P> {
+    fn extension_id(&self) -> u32 {
+        self.0.extension_id
+    }
+
+    fn capture_tier1(&self, out: &mut Vec<u8>) {
+        self.0.write_state(out);
+    }
+
+    fn restore_tier1(&mut self, bytes: &[u8]) -> Result {
+        self.0.read_state(bytes)?;
+        Ok(())
+    }
+
+    fn encode_deterministic(&self, hasher: &mut CanonicalHasher) {
+        self.0.write_state(hasher);
+    }
+
+    fn on_shift_origin_3d(&mut self, delta: DVec3) -> Result {
+        self.0.on_shift_origin_3d(delta)
+    }
+}
+
+fn encode_state_3d<P: WorldPos3>(
+    out: &mut impl Write,
+    config_digest: [u8; 32],
+    state: Runtime<Vec3, P>,
+    rotation: Quat,
+    digest_of: impl Fn(CharacterShapeId) -> [u8; 32],
+) {
+    out.word(STATE_VERSION);
+    out.signature(config_digest);
+    let rotation = rotation.canonical_hemisphere();
+    for value in [rotation.x, rotation.y, rotation.z, rotation.w] {
+        out.float(value);
+    }
+    state.write_with(out, digest_of);
+}
+
+fn parse_state_3d<P: WorldPos3>(
+    bytes: &[u8],
+    config_digest: [u8; 32],
+    cfg: Tuning<Vec3>,
+    digest_of: impl Fn(CharacterShapeId) -> Option<[u8; 32]>,
+) -> Result<(Runtime<Vec3, P>, Quat)> {
+    let mut input = Read(bytes);
+    input.read_header(config_digest)?;
+    let rotation = Quat::from_xyzw(
+        input.float()?,
+        input.float()?,
+        input.float()?,
+        input.float()?,
+    );
+    check(
+        (rotation.dot(rotation) - 1.).abs() <= 1e-4
+            && rotation.rotate(Vec3::Y).dot(cfg.up) >= 0.9999,
+    )?;
+    let state = Runtime::<Vec3, P>::read_with(&mut input, digest_of, cfg)?;
+    check(input.0.is_empty())?;
+    finite((state.velocity + state.carry()).is_finite())?;
+    Ok((state, rotation.canonical_hemisphere()))
 }
 
 /// Controller with authoritative 64-bit world positions and 32-bit local motion.
@@ -79,18 +320,47 @@ pub type CharacterContact3dF64 = CharacterContact3d<baryx_3d::DVec3>;
 
 impl<P: WorldPos3> Clone for CharacterVirtual3d<P> {
     fn clone(&self) -> Self {
+        let (state, rotation) = self.live_state();
         Self {
             cfg: self.cfg,
             filter: self.filter,
             proxy: self.proxy,
             config_digest: self.config_digest,
-            state: self.state,
-            rotation: self.rotation,
+            state,
+            rotation,
             profiles: self.profiles.clone(),
             extension_id: self.extension_id,
+            shared: None,
             query_scratch: QueryScratch3d::default(),
             scratch: Scratch::default(),
         }
+    }
+}
+
+impl<P: WorldPos3 + 'static> CharacterVirtual3d<P> {
+    /// Creates a controller and registers its rollback extension in `world` under
+    /// the caller's stable, world-unique `extension_id`.
+    ///
+    /// Snapshot capture/restore, floating-origin shifts, and `BARYXWLD` binary state
+    /// round-trips automatically synchronize with this live handle.
+    pub fn register(
+        world: &mut World3dCore<P>,
+        extension_id: u32,
+        settings: CharacterSettings3d,
+        position: P,
+    ) -> Result<Self> {
+        let mut controller = Self::new(settings, position)?.with_extension_id(extension_id);
+        let shared = Arc::new(Shared3d::new(
+            extension_id,
+            controller.cfg,
+            controller.config_digest,
+            controller.state,
+            controller.rotation,
+            &controller.profiles,
+        )?);
+        world.register_extension(Box::new(CharacterExtension3d(Arc::clone(&shared))))?;
+        controller.shared = Some(shared);
+        Ok(controller)
     }
 }
 
@@ -116,9 +386,46 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
             rotation,
             profiles: vec![profile(settings.shape)?],
             extension_id: u32::from_le_bytes(*b"CH3D"),
+            shared: None,
             query_scratch: QueryScratch3d::default(),
             scratch: Scratch::default(),
         })
+    }
+
+    fn live_state(&self) -> (Runtime<Vec3, P>, Quat) {
+        if let Some(shared) = &self.shared {
+            shared.load()
+        } else {
+            (self.state, self.rotation)
+        }
+    }
+
+    fn sync_from_shared(&mut self) {
+        if let Some(shared) = &self.shared {
+            let (state, rotation) = shared.load();
+            self.state = state;
+            self.rotation = rotation;
+        }
+    }
+
+    fn publish_shared(&self) {
+        if let Some(shared) = &self.shared {
+            shared.store(self.state, self.rotation);
+        }
+    }
+
+    fn ensure_shared_profile_capacity(&self, current_len: usize) -> Result {
+        if self.shared.is_some() && current_len >= MAX_SHARED_PROFILES {
+            return Err(PhysicsError::CapacityExceeded);
+        }
+        Ok(())
+    }
+
+    fn push_shared_profile(&self, digest: [u8; 32]) -> Result {
+        if let Some(shared) = &self.shared {
+            shared.push_profile(digest)?;
+        }
+        Ok(())
     }
 
     controller_accessors!(P, Vec3, Shape3d, Quat, CharacterContact3d<P>);
@@ -145,23 +452,24 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
     ) -> Result {
         self.validate_proxy(query)?;
         if let Some(body) = self.proxy {
-            commands.push(
-                body,
-                BodyWrite3d::Target(self.state.position, self.rotation),
-            );
+            let (state, rotation) = self.live_state();
+            commands.push(body, BodyWrite3d::Target(state.position, rotation));
         }
         Ok(())
     }
 
     /// Refreshes the cached support velocity using the platform's linear and angular velocity.
     pub fn update_ground_velocity(&mut self, query: &QueryView3d<'_, P>) -> Result {
+        self.sync_from_shared();
         motion::refresh_velocity(&mut self.state, |body, point| {
             if query.is_body_enabled(body) == Some(true) {
                 query.try_velocity_at_point(body, point).map(Some)
             } else {
                 Ok(None)
             }
-        })
+        })?;
+        self.publish_shared();
+        Ok(())
     }
 
     /// Runs recovery, swept sliding, ground selection and pushing without stair or floor assists.
@@ -197,6 +505,7 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
         finite(dt.is_finite() && gravity.is_finite())?;
         check((1e-8..=1e3).contains(&dt))?;
         self.validate_proxy(query)?;
+        self.sync_from_shared();
         let shape = &self.profiles[self.state.profile.0 as usize].shape;
         let mut scene =
             self.query_scratch
@@ -219,6 +528,7 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
         }
         self.rotation = rotation;
         self.state = state;
+        self.publish_shared();
         Ok(())
     }
 
@@ -227,7 +537,8 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
     pub fn walk_stairs(&mut self, displacement: Vec3, query: &QueryView3d<'_, P>) -> Result<bool> {
         self.validate_proxy(query)?;
         finite(displacement.length_squared().is_finite())?;
-        if !self.can_walk_stairs(displacement) {
+        self.sync_from_shared();
+        if !motion::can_step(self.cfg, self.state, displacement) {
             return Ok(false);
         }
         let mut scene = self.query_scratch.bind(
@@ -246,6 +557,7 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
         state.position = position;
         motion::install_ground(self.cfg, &mut state, contact, &scene)?;
         self.state = state;
+        self.publish_shared();
         Ok(true)
     }
 
@@ -253,6 +565,7 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
     /// After success, call [Self::sync_inner_body] if using a proxy.
     pub fn stick_to_floor(&mut self, query: &QueryView3d<'_, P>) -> Result<bool> {
         self.validate_proxy(query)?;
+        self.sync_from_shared();
         let mut scene = self.query_scratch.bind(
             query,
             &self.profiles[self.state.profile.0 as usize].shape,
@@ -260,23 +573,29 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
             self.filter,
             self.proxy,
         );
-        motion::stick_to_floor(self.cfg, &mut self.state, &mut scene)
+        let snapped = motion::stick_to_floor(self.cfg, &mut self.state, &mut scene)?;
+        if snapped {
+            self.publish_shared();
+        }
+        Ok(snapped)
     }
 
     /// Tries a registered shape at the same foot height. A blocked swap changes no state.
     /// After success, call [Self::sync_inner_body] if using a proxy.
     pub fn set_shape(&mut self, id: CharacterShapeId, query: &QueryView3d<'_, P>) -> Result<bool> {
         self.validate_proxy(query)?;
+        self.sync_from_shared();
         let shape = &self
             .profiles
             .get(id.0 as usize)
             .ok_or(PhysicsError::InvalidHandle)?
             .shape;
+        let current_shape = &self.profiles[self.state.profile.0 as usize].shape;
         let foot = |shape: &Shape3d| bottom(shape, self.rotation, self.cfg.up);
         let position = self
             .state
             .position
-            .shifted(self.cfg.up * (foot(self.shape()) - foot(shape)));
+            .shifted(self.cfg.up * (foot(current_shape) - foot(shape)));
         let mut scene =
             self.query_scratch
                 .bind(query, shape, self.rotation, self.filter, self.proxy);
@@ -290,6 +609,7 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
             return Ok(false);
         };
         self.state = state;
+        self.publish_shared();
         Ok(true)
     }
 
@@ -299,33 +619,27 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
     }
 
     fn write_state(&self, out: &mut impl Write) {
-        out.word(STATE_VERSION);
-        out.signature(self.config_digest);
-        let rotation = self.rotation.canonical_hemisphere();
-        for value in [rotation.x, rotation.y, rotation.z, rotation.w] {
-            out.float(value);
+        if let Some(shared) = &self.shared {
+            shared.write_state(out);
+            return;
         }
-        self.state.write(out, &self.profiles);
+        encode_state_3d(out, self.config_digest, self.state, self.rotation, |id| {
+            self.profiles[id.0 as usize].digest
+        });
     }
 
     fn read_state(&mut self, bytes: &[u8]) -> Result {
-        let mut input = Read(bytes);
-        input.read_header(self.config_digest)?;
-        let rotation = Quat::from_xyzw(
-            input.float()?,
-            input.float()?,
-            input.float()?,
-            input.float()?,
-        );
-        check(
-            (rotation.dot(rotation) - 1.).abs() <= 1e-4
-                && rotation.rotate(Vec3::Y).dot(self.cfg.up) >= 0.9999,
-        )?;
-        let state = Runtime::<Vec3, P>::read(&mut input, &self.profiles, self.cfg)?;
-        check(input.0.is_empty())?;
-        finite((state.velocity + state.carry()).is_finite())?;
+        if let Some(shared) = &self.shared {
+            let (state, rotation) = shared.read_state(bytes)?;
+            self.state = state;
+            self.rotation = rotation;
+            return Ok(());
+        }
+        let (state, rotation) = parse_state_3d(bytes, self.config_digest, self.cfg, |id| {
+            self.profiles.get(id.0 as usize).map(|entry| entry.digest)
+        })?;
         self.state = state;
-        self.rotation = rotation.canonical_hemisphere();
+        self.rotation = rotation;
         Ok(())
     }
 }
@@ -333,7 +647,13 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
 impl<P: WorldPos3> WorldExtension for CharacterVirtual3d<P> {
     extension_payload!();
 
-    fn on_shift_origin_3d(&mut self, delta: baryx_3d::DVec3) -> Result {
+    fn on_shift_origin_3d(&mut self, delta: DVec3) -> Result {
+        if let Some(shared) = &self.shared {
+            shared.on_shift_origin_3d(delta)?;
+            self.sync_from_shared();
+            return Ok(());
+        }
+        finite(delta.is_finite())?;
         self.state.rebase(|p| P::from_dvec3(p.to_dvec3() - delta))
     }
 }

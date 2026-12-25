@@ -1,6 +1,6 @@
 //! Editable local geometry. World instances retain an independent shape per child.
-use crate::{MassProperties3d, Shape3d, valid_tf};
-use alloc::vec::Vec;
+use crate::{ConvexHull3d, MassProperties3d, Shape3d, valid_tf};
+use alloc::{sync::Arc, vec::Vec};
 use baryx_foundation::{
     bvh::CollisionFilter,
     error::PhysicsError,
@@ -65,6 +65,34 @@ impl MutableCompoundShape3d {
             allow_surfaces: true,
             ..Self::default()
         }
+    }
+    /// Builds a dynamic-compatible compound from convex hulls in the compound's local frame
+    /// using unit density (`1.0`) and default surface material.
+    ///
+    /// Returns [`PhysicsError::InvalidParameter`] if `hulls` is empty.
+    pub fn from_hulls(hulls: &[ConvexHull3d]) -> Result<Self, PhysicsError> {
+        Self::from_hulls_with_density(hulls, 1.0)
+    }
+    /// Builds a dynamic-compatible compound from convex hulls in the compound's local frame
+    /// with a uniform `density` multiplier and default surface material.
+    ///
+    /// Returns [`PhysicsError::InvalidParameter`] if `hulls` is empty or `density` is invalid.
+    pub fn from_hulls_with_density(
+        hulls: &[ConvexHull3d],
+        density: f32,
+    ) -> Result<Self, PhysicsError> {
+        if hulls.is_empty() {
+            return Err(PhysicsError::InvalidParameter);
+        }
+        let mut compound = Self::new();
+        for hull in hulls {
+            compound.add_child(
+                Shape3d::ConvexHull(Arc::new(hull.clone())),
+                Transform3::IDENTITY,
+                density,
+            )?;
+        }
+        Ok(compound)
     }
     /// Copies the slot allocator, including retired generations, for body binding.
     pub fn child_ids(&self) -> IdPool {

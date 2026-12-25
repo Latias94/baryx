@@ -283,6 +283,51 @@ fn far_single_compound_child_retains_mass() {
     assert!(mass.mass > 0.);
     assert!(mass.center.x.is_finite());
 }
+
+#[test]
+fn compound_from_hulls_builds_valid_bounds_and_mass() {
+    use baryx_foundation::error::PhysicsError;
+    assert_eq!(
+        MutableCompoundShape3d::from_hulls(&[]).unwrap_err(),
+        PhysicsError::InvalidParameter
+    );
+    let left_pts = [
+        Vec3::new(-2.0, -0.5, -0.5),
+        Vec3::new(-1.0, -0.5, -0.5),
+        Vec3::new(-2.0, 0.5, -0.5),
+        Vec3::new(-1.0, 0.5, -0.5),
+        Vec3::new(-2.0, -0.5, 0.5),
+        Vec3::new(-1.0, -0.5, 0.5),
+        Vec3::new(-2.0, 0.5, 0.5),
+        Vec3::new(-1.0, 0.5, 0.5),
+    ];
+    let right_pts = left_pts.map(|p| p + Vec3::X * 3.0);
+    let hulls = [
+        ConvexHull3d::try_from_points(&left_pts, 0.0).unwrap(),
+        ConvexHull3d::try_from_points(&right_pts, 0.0).unwrap(),
+    ];
+    let compound = MutableCompoundShape3d::from_hulls(&hulls).unwrap();
+    assert_eq!(compound.child_count(), 2);
+    let bounds = compound.compute_aabb(I);
+    assert!((bounds.min.x + 2.0).abs() < 1e-5);
+    assert!((bounds.max.x - 2.0).abs() < 1e-5);
+    assert!((bounds.min.y + 0.5).abs() < 1e-5);
+    assert!((bounds.max.y - 0.5).abs() < 1e-5);
+    let mass = compound.compute_mass_properties(1.0);
+    assert!((mass.mass - 2.0).abs() < 1e-4);
+    assert!(mass.center.length() < 1e-5);
+
+    let dense = MutableCompoundShape3d::from_hulls_with_density(&hulls, 3.0).unwrap();
+    assert!((dense.compute_mass_properties(1.0).mass - 6.0).abs() < 1e-4);
+    assert_eq!(
+        MutableCompoundShape3d::from_hulls_with_density(&hulls, 0.0).unwrap_err(),
+        PhysicsError::InvalidParameter
+    );
+    assert_eq!(
+        MutableCompoundShape3d::from_hulls_with_density(&hulls, f32::NAN).unwrap_err(),
+        PhysicsError::InvalidParameter
+    );
+}
 #[test]
 fn taper_validation_scaling_and_boundaries() {
     assert!(TaperedCapsule3d::try_vertical(1., 0.001, 0.5).is_err());
