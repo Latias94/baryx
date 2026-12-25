@@ -58,6 +58,15 @@ impl<'a> ProgressTracker<'a> {
         self.cancelled
     }
 
+    /// Re-queries the observer at the current monotonic progress fraction so long inner
+    /// loops (such as MCTS lookahead) respond promptly to cooperative cancellation.
+    ///
+    /// Returns `true` if cancelled, `false` to continue.
+    #[inline]
+    pub fn check_cancel(&mut self, stage: VhacdStage) -> bool {
+        !self.report(self.last, stage)
+    }
+
     /// Reports monotonic progress and returns `true` to continue, `false` if cancelled.
     pub fn report(&mut self, fraction: f32, stage: VhacdStage) -> bool {
         if self.cancelled {
