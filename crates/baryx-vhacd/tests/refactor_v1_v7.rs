@@ -697,3 +697,60 @@ fn permutation_winding_and_simd_invariance() {
         }
     }
 }
+
+#[test]
+fn cpr_p0_3_duplicate_faces_do_not_erase_component_under_raycast_parity() {
+    // Three separated closed cubes; duplicate every triangle of the 3rd cube (both
+    // same-winding and flipped-winding double-sided export). Without deduplication,
+    // parity XOR cancels out the 3rd cube and silently deletes its collision hull.
+    let mut b = MeshBuilder::default();
+    b.add_box([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]);
+    b.add_box([3.0, 0.0, 0.0], [4.0, 1.0, 1.0]);
+    let start_tris = b.triangles.len();
+    b.add_box([6.0, 0.0, 0.0], [7.0, 1.0, 1.0]);
+    let third_cube_tris: Vec<[u32; 3]> = b.triangles[start_tris..].to_vec();
+    for &[i0, i1, i2] in &third_cube_tris {
+        b.triangles.push([i0, i2, i1]); // reversed double-sided duplicate
+        b.triangles.push([i0, i1, i2]); // exact same-winding duplicate
+    }
+    let out = b.cook(VhacdParams {
+        resolution: 32,
+        fill_mode: FillMode::RaycastParity,
+        max_convex_hulls: 8,
+        ..Default::default()
+    });
+    assert_eq!(out.hulls.len(), 3, "all three cubes must survive");
+    for cx in [0.5_f32, 3.5, 6.5] {
+        assert!(
+            hits_sphere(&out, Vec3::new(cx, 0.5, 0.5), 0.1),
+            "cube centered at x={cx} must remain solid"
+        );
+    }
+}
+
+#[test]
+fn cpr_p1_23_65_separated_boxes_with_128_budget_stay_distinct() {
+    // 65 separated small boxes in a 13x5 grid with max_convex_hulls = 128 must NOT
+    // prematurely Morton-cluster down to 64; gaps between boxes must stay open.
+    let mut b = MeshBuilder::default();
+    for ix in 0..13 {
+        for iy in 0..5 {
+            let x = ix as f32 * 3.0;
+            let y = iy as f32 * 3.0;
+            b.add_box([x, y, 0.0], [x + 1.0, y + 1.0, 1.0]);
+        }
+    }
+    let out = b.cook(VhacdParams {
+        resolution: 64,
+        max_convex_hulls: 128,
+        ..Default::default()
+    });
+    assert_eq!(
+        out.hulls.len(),
+        65,
+        "all 65 distinct boxes must remain separate when max_convex_hulls = 128"
+    );
+    // Spot-check gaps between adjacent boxes remain passable.
+    assert!(!hits_sphere(&out, Vec3::new(2.0, 0.5, 0.5), 0.2));
+    assert!(!hits_sphere(&out, Vec3::new(0.5, 2.0, 0.5), 0.2));
+}

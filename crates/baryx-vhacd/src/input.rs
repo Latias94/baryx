@@ -111,9 +111,10 @@ impl Mesh {
         if valid_tris.is_empty() {
             return Err(DegenerateShape);
         }
-        // Canonical triangle order makes PCA, voxelization, and clipping strictly
-        // invariant to vertex permutation, triangle permutation, and triangle winding.
+        // Canonical triangle order + deduplication makes PCA, voxelization, RaycastParity,
+        // and clipping strictly invariant to permutation, winding, and duplicate/double-sided exports.
         valid_tris.sort_unstable_by(compare_tri);
+        valid_tris.dedup_by(|a, b| compare_tri(a, b).is_eq());
 
         let (world_lo, world_hi) = bounds_in_frame(&valid_tris, DMat3::IDENTITY);
         let world_span = world_hi - world_lo;

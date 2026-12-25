@@ -143,13 +143,16 @@ pub fn decompose_mesh(
 
     let island_tris = voxelize::assign_triangles(&mesh, &cell_to_island, islands.len());
 
-    // Pre-cluster massive island counts (> 64) via Morton spatial proximity before building envelopes.
+    // Pre-cluster massive island counts only when they exceed both the user's hull
+    // budget and the work cap so distinct islands within budget stay unmerged and
+    // remain eligible for recursive concave splitting.
+    let precluster_gate = params.max_convex_hulls.max(64);
     let precluster_target = if params.max_convex_hulls <= 1 {
         1
     } else {
-        (2 * params.max_convex_hulls).min(64)
+        (2 * params.max_convex_hulls).min(128)
     };
-    let was_preclustered = islands.len() > 64 && islands.len() > precluster_target;
+    let was_preclustered = islands.len() > precluster_gate && islands.len() > precluster_target;
     let (islands, island_tris) = if was_preclustered {
         components::precluster_morton(islands, island_tris, precluster_target)
     } else {
