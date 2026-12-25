@@ -30,8 +30,12 @@ pub(crate) const CONTACT_FLAG_ALL: u32 = CONTACT_FLAG_SENSOR
 
 pub(crate) const RUNTIME_FLAG_MAX_HITS_EXCEEDED: u32 = 1 << 0;
 pub(crate) const RUNTIME_FLAG_PROXY_SHAPE_DIRTY: u32 = 1 << 1;
-pub(crate) const RUNTIME_FLAG_ALL: u32 =
-    RUNTIME_FLAG_MAX_HITS_EXCEEDED | RUNTIME_FLAG_PROXY_SHAPE_DIRTY;
+pub(crate) const RUNTIME_FLAG_ENHANCED_INTERNAL_EDGE_REMOVAL: u32 = 1 << 2;
+pub(crate) const RUNTIME_FLAG_CUSTOM_KNOCKBACK: u32 = 1 << 3;
+pub(crate) const RUNTIME_FLAG_ALL: u32 = RUNTIME_FLAG_MAX_HITS_EXCEEDED
+    | RUNTIME_FLAG_PROXY_SHAPE_DIRTY
+    | RUNTIME_FLAG_ENHANCED_INTERNAL_EDGE_REMOVAL
+    | RUNTIME_FLAG_CUSTOM_KNOCKBACK;
 
 pub(crate) struct SpinLock(AtomicBool);
 
@@ -333,6 +337,235 @@ impl Default for CharacterContactSettings {
     }
 }
 
+/// Configuration for bidirectional dynamic-body knockback against heavy or fast rigid bodies.
+///
+/// Disabled by default (`enable_dynamic_knockback: false`) so existing kinematic character
+/// behavior and serialized snapshots remain byte-identical unless opted in.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct KnockbackSettings {
+    /// Enable recoil velocity and bounded separation when struck by approaching dynamic bodies.
+    pub enable_dynamic_knockback: bool,
+    /// Dimensionless multiplier on the elastic mass-ratio transfer `2 * m_body / (m_body + m_char)`.
+    pub mass_ratio_scale: f32,
+    /// Hard upper bound on added knockback speed in meters per second.
+    pub max_knockback_speed: f32,
+    /// Minimum relative approach speed (m/s) required before knockback triggers.
+    pub min_impact_speed: f32,
+}
+
+impl Default for KnockbackSettings {
+    fn default() -> Self {
+        Self {
+            enable_dynamic_knockback: false,
+            mass_ratio_scale: 1.0,
+            max_knockback_speed: 25.0,
+            min_impact_speed: 0.5,
+        }
+    }
+}
+
+impl KnockbackSettings {
+    pub(crate) fn validate(self) -> Result<Self> {
+        finite(
+            self.mass_ratio_scale.is_finite()
+                && self.max_knockback_speed.is_finite()
+                && self.min_impact_speed.is_finite(),
+        )?;
+        check(
+            self.mass_ratio_scale >= 0.0
+                && self.max_knockback_speed >= 0.0
+                && self.min_impact_speed >= 0.0,
+        )?;
+        Ok(Self {
+            enable_dynamic_knockback: self.enable_dynamic_knockback,
+            mass_ratio_scale: canonicalize_zero_f32(self.mass_ratio_scale),
+            max_knockback_speed: canonicalize_zero_f32(self.max_knockback_speed),
+            min_impact_speed: canonicalize_zero_f32(self.min_impact_speed),
+        })
+    }
+
+    pub(crate) fn is_default(self) -> bool {
+        self == Self::default()
+    }
+
+    pub(crate) fn write(self, out: &mut impl Write) {
+        out.word(u32::from(self.enable_dynamic_knockback));
+        out.float(self.mass_ratio_scale);
+        out.float(self.max_knockback_speed);
+        out.float(self.min_impact_speed);
+    }
+
+    pub(crate) fn read(input: &mut Read<'_>) -> Result<Self> {
+        let enabled = input.word()?;
+        check(enabled <= 1)?;
+        let mass_ratio_scale = input.float()?;
+        let max_knockback_speed = input.float()?;
+        let min_impact_speed = input.float()?;
+        Self {
+            enable_dynamic_knockback: enabled != 0,
+            mass_ratio_scale,
+            max_knockback_speed,
+            min_impact_speed,
+        }
+        .validate()
+    }
+}
+
+/// Configuration for deterministic ledge / mantle probing (`probe_ledge`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LedgeProbeSettings {
+    /// Horizontal reach ahead of the character to detect a climbable wall face in meters.
+    pub forward_reach: f32,
+    /// Minimum ledge surface height above the character's current feet in meters.
+    pub min_ledge_height: f32,
+    /// Maximum ledge surface height above the character's current feet in meters.
+    pub max_ledge_height: f32,
+    /// Horizontal inset past the wall lip where the downward top-surface probe lands in meters.
+    pub top_inset: f32,
+    /// Maximum walkable slope angle for the ledge top surface in radians (`None` uses the character's `max_slope_angle`).
+    pub max_ledge_slope_angle: Option<f32>,
+    /// Maximum tolerable overlap depth when validating standing clearance on top of the ledge in meters.
+    pub max_penetration_depth: f32,
+    /// When `true` (default), `probe_ledge` returns `None` if overhead or standing clearance fails.
+    /// Set to `false` to still receive the detected ledge geometry with `clearance_ok == false`.
+    pub require_clearance: bool,
+}
+
+impl Default for LedgeProbeSettings {
+    fn default() -> Self {
+        Self {
+            forward_reach: 0.6,
+            min_ledge_height: 0.35,
+            max_ledge_height: 1.8,
+            top_inset: 0.25,
+            max_ledge_slope_angle: None,
+            max_penetration_depth: 0.005,
+            require_clearance: true,
+        }
+    }
+}
+
+impl LedgeProbeSettings {
+    pub(crate) fn validate(self) -> Result<Self> {
+        finite(
+            self.forward_reach.is_finite()
+                && self.min_ledge_height.is_finite()
+                && self.max_ledge_height.is_finite()
+                && self.top_inset.is_finite()
+                && self.max_penetration_depth.is_finite(),
+        )?;
+        check(
+            self.forward_reach > 0.0
+                && self.min_ledge_height >= 0.0
+                && self.max_ledge_height > self.min_ledge_height
+                && self.top_inset >= 0.0
+                && self.max_penetration_depth >= 0.0,
+        )?;
+        if let Some(angle) = self.max_ledge_slope_angle {
+            finite(angle.is_finite())?;
+            check((0.0..core::f32::consts::FRAC_PI_2).contains(&angle))?;
+        }
+        Ok(self)
+    }
+}
+
+/// Deterministic climbable ledge geometry returned by `probe_ledge`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LedgeHit<V, P = V> {
+    /// Rigid body owning the ledge top surface.
+    pub body: BodyId,
+    /// Shape owning the ledge top surface.
+    pub shape: ShapeId,
+    /// World-space witness point on the top surface of the ledge.
+    pub ledge_point: P,
+    /// Outward unit surface normal of the ledge top surface.
+    pub ledge_normal: V,
+    /// Outward unit normal of the front wall face pointing back toward the character.
+    pub wall_normal: V,
+    /// Candidate character origin pose standing cleanly on top of the ledge.
+    pub stand_position: P,
+    /// Whether overhead ceiling sweep, lip clearance, and full standing shape fit succeeded.
+    pub clearance_ok: bool,
+}
+
+/// Configuration for character swimming and Archimedes buoyancy integration (`apply_buoyancy`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SwimmingSettings {
+    /// Submerged volume (3D) or area (2D) fraction threshold at or above which `is_swimming` is `true`.
+    pub swim_submersion_threshold: f32,
+    /// Normalized height along the character's active shape `[0, 1]` used to test `head_submerged`.
+    pub head_height_fraction: f32,
+    /// Extra linear water drag rate (`1/s`) combined with the fluid surface's `linear_drag`.
+    pub linear_drag: f32,
+    /// Extra quadratic water drag coefficient (`1/m`).
+    pub quadratic_drag: f32,
+    /// Dimensionless multiplier on Archimedes upthrust acceleration (`1.0` = exact Archimedes law).
+    pub buoyancy_scale: f32,
+    /// Optional effective character density (`kg/m³` in 3D, `kg/m²` in 2D).
+    /// When `None`, derived from `character.mass() / active_shape_volume` (or area in 2D).
+    pub body_density: Option<f32>,
+}
+
+impl Default for SwimmingSettings {
+    fn default() -> Self {
+        Self {
+            swim_submersion_threshold: 0.45,
+            head_height_fraction: 0.85,
+            linear_drag: 1.5,
+            quadratic_drag: 0.5,
+            buoyancy_scale: 1.0,
+            body_density: None,
+        }
+    }
+}
+
+impl SwimmingSettings {
+    pub(crate) fn validate(self) -> Result<Self> {
+        finite(
+            self.swim_submersion_threshold.is_finite()
+                && self.head_height_fraction.is_finite()
+                && self.linear_drag.is_finite()
+                && self.quadratic_drag.is_finite()
+                && self.buoyancy_scale.is_finite(),
+        )?;
+        check(
+            (0.0..=1.0).contains(&self.swim_submersion_threshold)
+                && (0.0..=1.0).contains(&self.head_height_fraction)
+                && self.linear_drag >= 0.0
+                && self.quadratic_drag >= 0.0
+                && self.buoyancy_scale >= 0.0,
+        )?;
+        if let Some(density) = self.body_density {
+            finite(density.is_finite())?;
+            check(density > 0.0 && (1.0 / density).is_finite())?;
+        }
+        Ok(self)
+    }
+}
+
+/// Snapshot of a character's submersion and fluid state returned by `apply_buoyancy`
+/// and `sample_swimming_state`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SwimmingState<V> {
+    /// Fraction of the character's active shape volume (3D) or area (2D) submerged in `[0, 1]`.
+    pub submerged_fraction: f32,
+    /// Whether `submerged_fraction >= settings.swim_submersion_threshold`.
+    pub is_swimming: bool,
+    /// Whether the character's head probe point lies beneath the fluid surface.
+    pub head_submerged: bool,
+    /// Effective world-space fluid current velocity (m/s), or zero when completely dry.
+    pub fluid_velocity: V,
+}
+
+/// Dimension-matched angular velocity type used by [`CharacterContactListener::on_adjust_body_velocity`].
+///
+/// Represents scalar angular velocity (`f32`, rad/s around `+Z`) in 2D and axis-angle
+/// angular velocity (`Vec3`, rad/s) in 3D.
+pub trait CharacterAngular: Copy {
+    /// Angular velocity type for this dimension.
+    type Angular: Copy + Default;
+}
+
 /// Optional per-contact policy hooks mirroring Jolt's `CharacterContactListener`.
 ///
 /// All methods default to no-ops; use [`DefaultContactListener`] (or the plain `update` /
@@ -352,12 +585,31 @@ pub trait CharacterContactListener<V, P = V> {
     ) {
     }
 
+    /// Jolt-parity hook (`CharacterContactListener::OnAdjustBodyVelocity`) invoked when reading
+    /// a target body's linear and angular velocity at a contact without mutating the rigid body.
+    ///
+    /// Hosts may inject conveyor belt linear velocities, spinning turntable angular velocities
+    /// (`f32` rad/s in 2D, `Vec3` rad/s in 3D), or ice/sticky surface drift. Defaults to
+    /// forwarding `linear_velocity` to [`Self::adjust_body_velocity`] for full compatibility.
+    fn on_adjust_body_velocity(
+        &mut self,
+        contact: &CharacterContact<V, P>,
+        linear_velocity: &mut V,
+        angular_velocity: &mut V::Angular,
+    ) where
+        V: CharacterAngular,
+    {
+        let _ = angular_velocity;
+        self.adjust_body_velocity(contact, linear_velocity);
+    }
+
     /// Return whether this contact blocks the character and/or receives push impulses.
     fn contact_settings(&mut self, _contact: &CharacterContact<V, P>) -> CharacterContactSettings {
         CharacterContactSettings::default()
     }
 
-    /// Called after solving a blocking contact; may inspect or adjust `new_character_velocity`.
+    /// Called when solving a blocking contact; may inspect or adjust `new_character_velocity`
+    /// (for example, clamping uphill steep-slope boosts, sustaining wall-runs, or energy shields).
     fn on_contact_solve(
         &mut self,
         _contact: &CharacterContact<V, P>,
@@ -542,6 +794,12 @@ impl<V, P> ActiveContacts<V, P> {
         let mut entries = Vec::new();
         let _ = entries.try_reserve_exact(MAX_ACTIVE_CONTACTS);
         Self { entries }
+    }
+
+    pub(crate) const fn empty() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
     }
 
     pub(crate) fn clear(&mut self) {
@@ -734,7 +992,8 @@ impl Read<'_> {
 }
 
 pub(crate) trait Vector:
-    Copy
+    CharacterAngular
+    + Copy
     + Default
     + PartialEq
     + Add<Output = Self>
@@ -756,48 +1015,151 @@ pub(crate) trait Vector:
     fn solve(planes: &[Self::Plane], velocity: Self) -> Self;
     fn write(self, out: &mut impl Write);
     fn read(input: &mut Read<'_>) -> Result<Self>;
+    fn angular_is_zero(ang: Self::Angular) -> bool;
+    fn angular_is_finite(ang: Self::Angular) -> bool;
+    fn angular_sub(a: Self::Angular, b: Self::Angular) -> Self::Angular;
+    fn ortho_basis(up: Self) -> (Self, Self);
+    fn total_cmp_coords(self, other: Self) -> CmpOrdering;
 
     fn lateral(self, up: Self) -> Self {
         (self - up * self.dot(up)).clean()
     }
 }
 
-macro_rules! vector_impl {
-    ($vec:ty, $plane:ident, $solve:ident, $($axis:ident),+) => {
-        impl Vector for $vec {
-            type Plane = $plane;
-            const ZERO: Self = Self::ZERO;
-            fn dot(self, rhs: Self) -> f32 { self.dot(rhs) }
-            fn length(self) -> f32 { self.length() }
-            fn unit(self) -> Self { self.normalize_or_zero() }
-            fn clean(self) -> Self { self.flush_subnormal() }
-            fn finite(self) -> bool { self.is_finite() }
-            fn plane(normal: Self, offset: f32) -> Self::Plane { $plane { normal, offset } }
-            fn solve(planes: &[Self::Plane], velocity: Self) -> Self {
-                $solve(planes, velocity, Self::splat(f32::MAX))
-            }
-            fn write(self, out: &mut impl Write) { $(out.float(self.$axis);)+ }
-            fn read(input: &mut Read<'_>) -> Result<Self> {
-                Ok(Self { $($axis: input.float()?),+ })
-            }
-        }
-    };
-}
-
 #[cfg(feature = "2d")]
 mod vec2 {
     use super::*;
     use baryx_2d::{ConstraintPlane2d, solve_planes_2d};
-    use baryx_foundation::math::Vec2;
-    vector_impl!(Vec2, ConstraintPlane2d, solve_planes_2d, x, y);
+    use baryx_foundation::math::{Vec2, abs_f32};
+
+    impl CharacterAngular for Vec2 {
+        type Angular = f32;
+    }
+
+    impl Vector for Vec2 {
+        type Plane = ConstraintPlane2d;
+        const ZERO: Self = Self::ZERO;
+        fn dot(self, rhs: Self) -> f32 {
+            self.dot(rhs)
+        }
+        fn length(self) -> f32 {
+            self.length()
+        }
+        fn unit(self) -> Self {
+            self.normalize_or_zero()
+        }
+        fn clean(self) -> Self {
+            self.flush_subnormal()
+        }
+        fn finite(self) -> bool {
+            self.is_finite()
+        }
+        fn plane(normal: Self, offset: f32) -> Self::Plane {
+            ConstraintPlane2d { normal, offset }
+        }
+        fn solve(planes: &[Self::Plane], velocity: Self) -> Self {
+            solve_planes_2d(planes, velocity, Self::splat(f32::MAX))
+        }
+        fn write(self, out: &mut impl Write) {
+            out.float(self.x);
+            out.float(self.y);
+        }
+        fn read(input: &mut Read<'_>) -> Result<Self> {
+            Ok(Self {
+                x: input.float()?,
+                y: input.float()?,
+            })
+        }
+        fn angular_is_zero(ang: f32) -> bool {
+            abs_f32(ang) <= 1e-12
+        }
+        fn angular_is_finite(ang: f32) -> bool {
+            ang.is_finite()
+        }
+        fn angular_sub(a: f32, b: f32) -> f32 {
+            a - b
+        }
+        fn ortho_basis(up: Self) -> (Self, Self) {
+            if up == Self::ZERO {
+                (Self::X, Self::Y)
+            } else {
+                (Self::new(up.y, -up.x).normalize_or_zero(), Self::ZERO)
+            }
+        }
+        fn total_cmp_coords(self, other: Self) -> CmpOrdering {
+            self.x
+                .total_cmp(&other.x)
+                .then_with(|| self.y.total_cmp(&other.y))
+        }
+    }
 }
 
 #[cfg(feature = "3d")]
 mod vec3 {
     use super::*;
     use baryx_3d::{ConstraintPlane3d, solve_planes_3d};
-    use baryx_foundation::math::Vec3;
-    vector_impl!(Vec3, ConstraintPlane3d, solve_planes_3d, x, y, z);
+    use baryx_foundation::math::{Vec3, build_orthonormal_basis};
+
+    impl CharacterAngular for Vec3 {
+        type Angular = Vec3;
+    }
+
+    impl Vector for Vec3 {
+        type Plane = ConstraintPlane3d;
+        const ZERO: Self = Self::ZERO;
+        fn dot(self, rhs: Self) -> f32 {
+            self.dot(rhs)
+        }
+        fn length(self) -> f32 {
+            self.length()
+        }
+        fn unit(self) -> Self {
+            self.normalize_or_zero()
+        }
+        fn clean(self) -> Self {
+            self.flush_subnormal()
+        }
+        fn finite(self) -> bool {
+            self.is_finite()
+        }
+        fn plane(normal: Self, offset: f32) -> Self::Plane {
+            ConstraintPlane3d { normal, offset }
+        }
+        fn solve(planes: &[Self::Plane], velocity: Self) -> Self {
+            solve_planes_3d(planes, velocity, Self::splat(f32::MAX))
+        }
+        fn write(self, out: &mut impl Write) {
+            out.float(self.x);
+            out.float(self.y);
+            out.float(self.z);
+        }
+        fn read(input: &mut Read<'_>) -> Result<Self> {
+            Ok(Self {
+                x: input.float()?,
+                y: input.float()?,
+                z: input.float()?,
+            })
+        }
+        fn angular_is_zero(ang: Vec3) -> bool {
+            ang.length_squared() <= 1e-12
+        }
+        fn angular_is_finite(ang: Vec3) -> bool {
+            ang.is_finite()
+        }
+        fn angular_sub(a: Vec3, b: Vec3) -> Vec3 {
+            (a - b).flush_subnormal()
+        }
+        fn ortho_basis(up: Self) -> (Self, Self) {
+            let n = if up == Self::ZERO { Self::Y } else { up.unit() };
+            build_orthonormal_basis(n)
+        }
+        fn total_cmp_coords(self, other: Self) -> CmpOrdering {
+            self.x
+                .total_cmp(&other.x)
+                .then_with(|| self.y.total_cmp(&other.y))
+                .then_with(|| self.z.total_cmp(&other.z))
+        }
+    }
 }
 
 pub(crate) trait Position<V: Vector>: Copy + Default {
@@ -978,6 +1340,8 @@ pub(crate) struct DynamicTuning<V> {
     pub(crate) step_up: V,
     pub(crate) step_extra: V,
     pub(crate) snap: V,
+    pub(crate) enhanced_internal_edge_removal: bool,
+    pub(crate) knockback: KnockbackSettings,
 }
 
 impl<V: Vector> DynamicTuning<V> {
@@ -1008,10 +1372,12 @@ impl<V: Vector> DynamicTuning<V> {
             .supporting_volume
             .map(SupportingPlane::validate)
             .transpose()?;
+        let knockback = self.knockback.validate()?;
         let mut checked = self;
         checked.up = checked.up.unit();
         checked.shape_offset = checked.shape_offset.clean();
         checked.supporting_volume = supporting_volume;
+        checked.knockback = knockback;
         if checked.up != V::ZERO {
             for directed in [self.step_up, -self.step_extra, -self.snap] {
                 check(
@@ -1066,6 +1432,8 @@ impl<V: Vector> DynamicTuning<V> {
             step_up,
             step_extra,
             snap,
+            enhanced_internal_edge_removal: false,
+            knockback: KnockbackSettings::default(),
         }
         .validate(allow_zero_up)
     }
@@ -1106,6 +1474,9 @@ impl<V: Vector, P: Position<V>> Runtime<V, P> {
     pub(crate) fn flags_bits(&self) -> u32 {
         (u32::from(self.max_hits_exceeded) * RUNTIME_FLAG_MAX_HITS_EXCEEDED)
             | (u32::from(self.proxy_shape_dirty) * RUNTIME_FLAG_PROXY_SHAPE_DIRTY)
+            | (u32::from(self.params.enhanced_internal_edge_removal)
+                * RUNTIME_FLAG_ENHANCED_INTERNAL_EDGE_REMOVAL)
+            | (u32::from(!self.params.knockback.is_default()) * RUNTIME_FLAG_CUSTOM_KNOCKBACK)
     }
 
     pub(crate) fn detach(&mut self) {
@@ -1141,6 +1512,9 @@ impl<V: Vector, P: Position<V>> Runtime<V, P> {
     ) {
         self.params.write(out);
         out.word(self.flags_bits());
+        if !self.params.knockback.is_default() {
+            self.params.knockback.write(out);
+        }
         self.position.write(out);
         self.velocity.write(out);
         out.word(self.ground as u32);
@@ -1188,6 +1562,8 @@ pub(crate) struct Tuning<V> {
     pub(crate) cos_angle_forward_contact: f32,
     pub(crate) step_extra: V,
     pub(crate) snap: V,
+    pub(crate) enhanced_internal_edge_removal: bool,
+    pub(crate) knockback: KnockbackSettings,
 }
 
 impl<V: Vector> Tuning<V> {
@@ -1214,6 +1590,8 @@ impl<V: Vector> Tuning<V> {
             cos_angle_forward_contact: s.cos_angle_forward_contact,
             step_extra: d.step_extra,
             snap: d.snap,
+            enhanced_internal_edge_removal: d.enhanced_internal_edge_removal,
+            knockback: d.knockback,
         }
     }
 

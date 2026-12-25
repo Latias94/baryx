@@ -495,3 +495,272 @@ fn check_character_debug_draw_zero_alloc() {
         assert!(sink.lines > 0 && sink.points > 0);
     }
 }
+
+#[test]
+fn wave3_parity_features_do_not_allocate_in_steady_state() {
+    #[cfg(feature = "2d")]
+    check_wave3_2d();
+    #[cfg(feature = "3d")]
+    check_wave3_3d();
+}
+
+#[cfg(feature = "2d")]
+fn check_wave3_2d() {
+    use baryx_2d::{
+        BodyDesc2d, BuoyancySurface2d, CommandBuffer2d, ShapeDesc2d, World2d,
+        foundation::math::Vec2,
+        geom::{Box2d, Capsule2d, Shape2d},
+    };
+    use baryx_character::{
+        CharacterContact2d, CharacterContactListener, CharacterSettings2d, CharacterVirtual2d,
+        KnockbackSettings, LedgeProbeSettings, SwimmingSettings, UpdateSettings,
+    };
+
+    struct Listener2d(baryx_2d::BodyId);
+    impl CharacterContactListener<Vec2, Vec2> for Listener2d {
+        fn on_adjust_body_velocity(
+            &mut self,
+            contact: &CharacterContact2d,
+            linear_velocity: &mut Vec2,
+            _angular_velocity: &mut f32,
+        ) {
+            if contact.body == self.0 {
+                *linear_velocity = (*linear_velocity + Vec2::new(1.0, 0.0)).flush_subnormal();
+            }
+        }
+        fn on_contact_solve(
+            &mut self,
+            _contact: &CharacterContact2d,
+            _character_velocity: Vec2,
+            new_character_velocity: &mut Vec2,
+        ) {
+            if new_character_velocity.y > 10.0 {
+                new_character_velocity.y = 10.0;
+            }
+        }
+    }
+
+    let mut world = World2d::new();
+    let floor = world
+        .create_body(BodyDesc2d::static_at(Vec2::new(0.0, -0.25)))
+        .unwrap();
+    world
+        .attach_shape(
+            floor,
+            ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::new(10.0, 0.25)).unwrap())),
+        )
+        .unwrap();
+    let ledge = world
+        .create_body(BodyDesc2d::static_at(Vec2::new(2.0, 0.5)))
+        .unwrap();
+    world
+        .attach_shape(
+            ledge,
+            ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::new(1.0, 0.5)).unwrap())),
+        )
+        .unwrap();
+    let lip = world
+        .create_body(BodyDesc2d::static_at(Vec2::new(-1.0, 1.5)))
+        .unwrap();
+    world
+        .attach_shape(
+            lip,
+            ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::new(1.0, 0.25)).unwrap())),
+        )
+        .unwrap();
+    let mut pusher_desc = BodyDesc2d::dynamic_at(Vec2::new(-3.0, 0.6));
+    pusher_desc.gravity_scale = 0.0;
+    let pusher = world.create_body(pusher_desc).unwrap();
+    world
+        .attach_shape(
+            pusher,
+            ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::new(0.4, 0.4)).unwrap())),
+        )
+        .unwrap();
+    world
+        .set_body_velocity(pusher, Vec2::new(10.0, 0.0), 0.0)
+        .unwrap();
+    world.sync_queries();
+    let query = world.query_view().unwrap();
+
+    let crouch = Shape2d::Capsule(Capsule2d {
+        a: Vec2::new(0.0, -0.2),
+        b: Vec2::new(0.0, 0.2),
+        radius: 0.3,
+    });
+    let stand = Shape2d::Capsule(Capsule2d {
+        a: Vec2::new(0.0, -0.5),
+        b: Vec2::new(0.0, 0.5),
+        radius: 0.3,
+    });
+    let mut settings = CharacterSettings2d::new(crouch);
+    settings.enhanced_internal_edge_removal = true;
+    settings.knockback = KnockbackSettings {
+        enable_dynamic_knockback: true,
+        ..Default::default()
+    };
+    let mut character = CharacterVirtual2d::new(settings, Vec2::new(-0.05, 0.52)).unwrap();
+    let stand_id = character.register_shape(stand).unwrap();
+    let mut commands = CommandBuffer2d::default();
+    let mut listener = Listener2d(floor);
+    let water = BuoyancySurface2d::try_new(Vec2::new(0.0, 1.0), Vec2::Y, 1000.0).unwrap();
+    let swim_cfg = SwimmingSettings::default();
+    let mut checkpoint = Vec::new();
+    let mut out = Vec::new();
+    character.capture_state(&mut checkpoint);
+
+    assert_reuses_allocations(|index| {
+        commands.clear(index);
+        character.restore_state(&checkpoint).unwrap();
+        let _ = character
+            .try_switch_shape_with_offset(stand_id, 0.5, 0.005, &query)
+            .unwrap();
+        character.set_position(Vec2::new(0.55, 0.82)).unwrap();
+        let hit = character
+            .probe_ledge(Vec2::X, LedgeProbeSettings::default(), &query)
+            .unwrap();
+        assert!(hit.is_some());
+        let _ = character
+            .apply_buoyancy(1.0 / 60.0, -Vec2::Y * 9.81, &water, swim_cfg)
+            .unwrap();
+        character
+            .extended_update_with(
+                1.0 / 60.0,
+                -Vec2::Y * 9.81,
+                UpdateSettings::default(),
+                &query,
+                &[],
+                &mut listener,
+                &mut commands,
+            )
+            .unwrap();
+        character.capture_state(&mut out);
+    });
+}
+
+#[cfg(feature = "3d")]
+fn check_wave3_3d() {
+    use baryx_3d::{
+        BodyDesc3d, Box3d, BuoyancySurface3d, Capsule3d, CommandBuffer3d, Shape3d, ShapeDesc3d,
+        Vec3, World3d,
+    };
+    use baryx_character::{
+        CharacterContact3d, CharacterContactListener, CharacterSettings3d, CharacterVirtual3d,
+        KnockbackSettings, LedgeProbeSettings, SwimmingSettings, UpdateSettings,
+    };
+
+    struct Listener3d(baryx_3d::BodyId);
+    impl CharacterContactListener<Vec3, Vec3> for Listener3d {
+        fn on_adjust_body_velocity(
+            &mut self,
+            contact: &CharacterContact3d,
+            _linear_velocity: &mut Vec3,
+            angular_velocity: &mut Vec3,
+        ) {
+            if contact.body == self.0 {
+                *angular_velocity = Vec3::new(0.0, 1.0, 0.0);
+            }
+        }
+        fn on_contact_solve(
+            &mut self,
+            _contact: &CharacterContact3d,
+            _character_velocity: Vec3,
+            new_character_velocity: &mut Vec3,
+        ) {
+            if new_character_velocity.y > 10.0 {
+                new_character_velocity.y = 10.0;
+            }
+        }
+    }
+
+    let mut world = World3d::new();
+    let floor = world
+        .create_body(BodyDesc3d::static_at(Vec3::new(0.0, -0.25, 0.0)))
+        .unwrap();
+    world
+        .attach_shape(
+            floor,
+            ShapeDesc3d::new(Shape3d::Box(
+                Box3d::try_new(Vec3::new(10.0, 0.25, 10.0)).unwrap(),
+            )),
+        )
+        .unwrap();
+    let ledge = world
+        .create_body(BodyDesc3d::static_at(Vec3::new(2.0, 0.5, 0.0)))
+        .unwrap();
+    world
+        .attach_shape(
+            ledge,
+            ShapeDesc3d::new(Shape3d::Box(
+                Box3d::try_new(Vec3::new(1.0, 0.5, 2.0)).unwrap(),
+            )),
+        )
+        .unwrap();
+    let lip = world
+        .create_body(BodyDesc3d::static_at(Vec3::new(-1.0, 1.5, 0.0)))
+        .unwrap();
+    world
+        .attach_shape(
+            lip,
+            ShapeDesc3d::new(Shape3d::Box(
+                Box3d::try_new(Vec3::new(1.0, 0.25, 2.0)).unwrap(),
+            )),
+        )
+        .unwrap();
+    world.sync_queries().unwrap();
+    let query = world.query_view().unwrap();
+
+    let crouch = Shape3d::Capsule(Capsule3d {
+        a: Vec3::new(0.0, -0.2, 0.0),
+        b: Vec3::new(0.0, 0.2, 0.0),
+        radius: 0.3,
+    });
+    let stand = Shape3d::Capsule(Capsule3d {
+        a: Vec3::new(0.0, -0.5, 0.0),
+        b: Vec3::new(0.0, 0.5, 0.0),
+        radius: 0.3,
+    });
+    let mut settings = CharacterSettings3d::new(crouch);
+    settings.enhanced_internal_edge_removal = true;
+    settings.knockback = KnockbackSettings {
+        enable_dynamic_knockback: true,
+        ..Default::default()
+    };
+    let mut character = CharacterVirtual3d::new(settings, Vec3::new(-0.05, 0.52, 0.0)).unwrap();
+    let stand_id = character.register_shape(stand).unwrap();
+    let mut commands = CommandBuffer3d::default();
+    let mut listener = Listener3d(floor);
+    let water = BuoyancySurface3d::try_new(Vec3::new(0.0, 1.0, 0.0), Vec3::Y, 1000.0).unwrap();
+    let swim_cfg = SwimmingSettings::default();
+    let mut checkpoint = Vec::new();
+    let mut out = Vec::new();
+    character.capture_state(&mut checkpoint);
+
+    assert_reuses_allocations(|index| {
+        commands.clear(index);
+        character.restore_state(&checkpoint).unwrap();
+        let _ = character
+            .try_switch_shape_with_offset(stand_id, 0.5, 0.005, &query)
+            .unwrap();
+        character.set_position(Vec3::new(0.55, 0.82, 0.0)).unwrap();
+        let hit = character
+            .probe_ledge(Vec3::X, LedgeProbeSettings::default(), &query)
+            .unwrap();
+        assert!(hit.is_some());
+        let _ = character
+            .apply_buoyancy(1.0 / 60.0, -Vec3::Y * 9.81, &water, swim_cfg)
+            .unwrap();
+        character
+            .extended_update_with(
+                1.0 / 60.0,
+                -Vec3::Y * 9.81,
+                UpdateSettings::default(),
+                &query,
+                &[],
+                &mut listener,
+                &mut commands,
+            )
+            .unwrap();
+        character.capture_state(&mut out);
+    });
+}

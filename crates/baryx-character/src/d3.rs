@@ -6,15 +6,16 @@ use crate::{
 };
 use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
 use baryx_3d::{
-    BackFaceMode, BodyId, BodyPose3d, BodyType, BodyWrite3d, Capsule3d, CommandBuffer3d,
-    ContactCollector3d, DVec3, PhysicsError, Quat, QueryFilter3d, QueryView3d, Shape3d,
-    ShapeCastHit3d, ShapeCastScratch3d, ShapeId, ShapeQueryOptions3d, Sphere3d, TaperedCapsule3d,
-    Transform3, Vec3, World3dCore, WorldExtension, WorldPos3, WorldShapeCastHit3d,
+    BackFaceMode, BodyId, BodyPose3d, BodyType, BodyWrite3d, BuoyancySurface3d, Capsule3d,
+    CommandBuffer3d, ContactCollector3d, DVec3, PhysicsError, Quat, QueryFilter3d, QueryView3d,
+    Shape3d, ShapeCastHit3d, ShapeCastScratch3d, ShapeId, ShapeQueryOptions3d, Sphere3d,
+    TaperedCapsule3d, Transform3, Vec3, World3dCore, WorldExtension, WorldPos3,
+    WorldShapeCastHit3d,
 };
 use baryx_core::SensorMode;
 use baryx_foundation::{
     hash::CanonicalHasher,
-    math::{atan2, build_orthonormal_basis, max_f32},
+    math::{abs_f32, atan2, build_orthonormal_basis, max_f32},
 };
 use core::{array, marker::PhantomData, sync::atomic::AtomicU32};
 
@@ -26,6 +27,13 @@ pub type CharacterContact3d<P = Vec3> = CharacterContact<Vec3, P>;
 pub type CharacterUpdateSettings3d = UpdateSettings;
 /// Local-space ground-support bounding plane in 3D.
 pub type SupportingPlane3d = SupportingPlane<Vec3>;
+/// Climbable ledge geometry returned by 3D `probe_ledge`.
+pub type LedgeHit3d<P = Vec3> = LedgeHit<Vec3, P>;
+/// Climbable ledge geometry in an `f64` 3D world.
+#[cfg(feature = "f64-world")]
+pub type LedgeHit3dF64 = LedgeHit3d<DVec3>;
+/// Submersion and fluid state returned by 3D `apply_buoyancy` and `sample_swimming_state`.
+pub type SwimmingState3d = SwimmingState<Vec3>;
 
 /// Read-only peer snapshot for deterministic 3D character-vs-character collision.
 ///
@@ -112,7 +120,7 @@ pub struct CharacterVirtual3d<P: WorldPos3 = Vec3> {
 }
 
 const CONTACT_3D_WORDS: usize = 26;
-const SHARED_3D_HEADER_WORDS: usize = 71;
+const SHARED_3D_HEADER_WORDS: usize = 75;
 
 fn write_contact_3d<P: WorldPos3>(w: &mut AtomicWriter<'_>, c: CharacterContact<Vec3, P>) {
     w.wide(c.body.raw());
@@ -269,6 +277,10 @@ impl<P: WorldPos3> Shared3d<P> {
         put_vec(&mut w, state.params.step_up);
         put_vec(&mut w, state.params.step_extra);
         put_vec(&mut w, state.params.snap);
+        w.word(u32::from(state.params.knockback.enable_dynamic_knockback));
+        w.word(state.params.knockback.mass_ratio_scale.to_bits());
+        w.word(state.params.knockback.max_knockback_speed.to_bits());
+        w.word(state.params.knockback.min_impact_speed.to_bits());
         w.word(state.flags_bits());
         let count = active.len().min(MAX_ACTIVE_CONTACTS);
         w.word(count as u32);
@@ -331,6 +343,12 @@ impl<P: WorldPos3> Shared3d<P> {
         let step_up = get_vec(&mut r);
         let step_extra = get_vec(&mut r);
         let snap = get_vec(&mut r);
+        let knockback = KnockbackSettings {
+            enable_dynamic_knockback: r.word() != 0,
+            mass_ratio_scale: f32::from_bits(r.word()),
+            max_knockback_speed: f32::from_bits(r.word()),
+            min_impact_speed: f32::from_bits(r.word()),
+        };
         let flags = r.word();
         let active_count = (r.word() as usize).min(MAX_ACTIVE_CONTACTS);
         r.finish();
@@ -352,6 +370,10 @@ impl<P: WorldPos3> Shared3d<P> {
                     step_up,
                     step_extra,
                     snap,
+                    enhanced_internal_edge_removal: flags
+                        & RUNTIME_FLAG_ENHANCED_INTERNAL_EDGE_REMOVAL
+                        != 0,
+                    knockback,
                 },
                 max_hits_exceeded: flags & RUNTIME_FLAG_MAX_HITS_EXCEEDED != 0,
                 proxy_shape_dirty: flags & RUNTIME_FLAG_PROXY_SHAPE_DIRTY != 0,
@@ -594,12 +616,19 @@ fn parse_state_3d_array<P: WorldPos3>(
         input.float()?,
     );
     check((rotation.dot(rotation) - 1.).abs() <= 1e-4)?;
-    let params = DynamicTuning::<Vec3>::read(&mut input, false)?;
-    let cfg = Tuning::from_parts(static_cfg, params);
+    let mut params = DynamicTuning::<Vec3>::read(&mut input, false)?;
     let flags = input.word()?;
     check(flags & !RUNTIME_FLAG_ALL == 0)?;
     let max_hits_exceeded = flags & RUNTIME_FLAG_MAX_HITS_EXCEEDED != 0;
     let proxy_shape_dirty = flags & RUNTIME_FLAG_PROXY_SHAPE_DIRTY != 0;
+    params.enhanced_internal_edge_removal =
+        flags & RUNTIME_FLAG_ENHANCED_INTERNAL_EDGE_REMOVAL != 0;
+    if flags & RUNTIME_FLAG_CUSTOM_KNOCKBACK != 0 {
+        let kb = KnockbackSettings::read(&mut input)?;
+        check(!kb.is_default())?;
+        params.knockback = kb;
+    }
+    let cfg = Tuning::from_parts(static_cfg, params);
     let position = P::read(&mut input)?;
     let velocity = <Vec3 as Vector>::read(&mut input)?;
     let ground = match input.word()? {
@@ -1123,6 +1152,7 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
             cfg.shape_offset,
             self.filter,
             self.back_face_mode,
+            cfg.enhanced_internal_edge_removal,
             self.proxy,
             peers,
             self.peer_id,
@@ -1231,6 +1261,7 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
             cfg.shape_offset,
             self.filter,
             self.back_face_mode,
+            cfg.enhanced_internal_edge_removal,
             self.proxy,
             peers,
             self.peer_id,
@@ -1280,6 +1311,7 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
             cfg.shape_offset,
             self.filter,
             self.back_face_mode,
+            cfg.enhanced_internal_edge_removal,
             self.proxy,
             &[],
             self.peer_id,
@@ -1324,6 +1356,7 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
             cfg.shape_offset,
             self.filter,
             self.back_face_mode,
+            cfg.enhanced_internal_edge_removal,
             self.proxy,
             &[],
             self.peer_id,
@@ -1382,6 +1415,7 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
             cfg.shape_offset,
             self.filter,
             self.back_face_mode,
+            cfg.enhanced_internal_edge_removal,
             self.proxy,
             &[],
             self.peer_id,
@@ -1427,6 +1461,314 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
         Ok(swapped)
     }
 
+    /// Attempts to switch to registered shape `id`, preserving foot height along `up`.
+    ///
+    /// If the centered pose is blocked beyond `max_penetration_depth`, deterministically searches
+    /// bounded lateral and vertical clearance offsets within `max_offset` meters (verifying
+    /// collision-free reachability so stance transitions never tunnel through thin walls) and
+    /// commits the nearest valid pose. Returns `Ok(Some(applied_offset))` on success (`Vec3::ZERO`
+    /// when centered succeeded), or `Ok(None)` without mutating state if no valid pose exists
+    /// (for example, inside a low tunnel).
+    pub fn try_switch_shape_with_offset(
+        &mut self,
+        id: CharacterShapeId,
+        max_offset: f32,
+        max_penetration_depth: f32,
+        query: &QueryView3d<'_, P>,
+    ) -> Result<Option<Vec3>> {
+        finite(max_offset.is_finite() && max_penetration_depth.is_finite())?;
+        check(max_offset >= 0.0 && max_penetration_depth >= 0.0)?;
+        self.validate_proxy(query)?;
+        self.sync_from_shared();
+        let cfg = self.state.tuning(self.static_cfg);
+        let target_shape = &self
+            .profiles
+            .get(id.0 as usize)
+            .ok_or(PhysicsError::InvalidHandle)?
+            .shape;
+        let current_id = self.state.profile;
+        let current_shape = &self.profiles[current_id.0 as usize].shape;
+        let foot = |shape: &Shape3d| bottom(shape, self.rotation, cfg.up);
+        let base_pos = self
+            .state
+            .position
+            .shifted(cfg.up * (foot(current_shape) - foot(target_shape)));
+        let mut listener = DefaultContactListener;
+        let centered_candidate = Runtime {
+            position: base_pos,
+            profile: id,
+            proxy_shape_dirty: self.state.proxy_shape_dirty || id != current_id,
+            ..self.state
+        };
+        {
+            let mut scene = self.query_scratch.bind(
+                query,
+                target_shape,
+                self.rotation,
+                cfg.shape_offset,
+                self.filter,
+                self.back_face_mode,
+                cfg.enhanced_internal_edge_removal,
+                self.proxy,
+                &[],
+                self.peer_id,
+            );
+            if let Some(state) = motion::swap_shape(
+                cfg,
+                centered_candidate,
+                &mut self.active_contacts,
+                max_penetration_depth,
+                None,
+                &mut scene,
+                &mut listener,
+                &mut self.scratch,
+            )? {
+                self.state = state;
+                self.publish_shared();
+                return Ok(Some(Vec3::ZERO));
+            }
+        }
+        if max_offset <= cfg.tolerance * 0.5 {
+            return Ok(None);
+        }
+        let mut offsets = [Vec3::ZERO; 64];
+        let count = motion::generate_clearance_offsets(
+            cfg,
+            max_offset,
+            &self.scratch.reduced,
+            &mut offsets,
+        );
+        let orig_pos = self.state.position;
+        for &offset in &offsets[..count] {
+            let reachable = {
+                let mut cur_scene = self.query_scratch.bind(
+                    query,
+                    current_shape,
+                    self.rotation,
+                    cfg.shape_offset,
+                    self.filter,
+                    self.back_face_mode,
+                    cfg.enhanced_internal_edge_removal,
+                    self.proxy,
+                    &[],
+                    self.peer_id,
+                );
+                motion::can_reach_offset(orig_pos, offset, &mut cur_scene)?
+            };
+            if !reachable {
+                continue;
+            }
+            let candidate = Runtime {
+                position: base_pos.shifted(offset),
+                profile: id,
+                proxy_shape_dirty: self.state.proxy_shape_dirty || id != current_id,
+                ..self.state
+            };
+            let mut target_scene = self.query_scratch.bind(
+                query,
+                target_shape,
+                self.rotation,
+                cfg.shape_offset,
+                self.filter,
+                self.back_face_mode,
+                cfg.enhanced_internal_edge_removal,
+                self.proxy,
+                &[],
+                self.peer_id,
+            );
+            if let Some(state) = motion::swap_shape(
+                cfg,
+                candidate,
+                &mut self.active_contacts,
+                max_penetration_depth,
+                None,
+                &mut target_scene,
+                &mut listener,
+                &mut self.scratch,
+            )? {
+                self.state = state;
+                self.publish_shared();
+                return Ok(Some(offset));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Deterministic 4-stage ledge / mantle probe: sweeps forward wall, probes downward past the
+    /// lip for a walkable top surface, validates overhead ceiling and standing capsule fit, and
+    /// returns exact climbable ledge geometry without mutating character state.
+    pub fn probe_ledge(
+        &mut self,
+        forward: Vec3,
+        settings: LedgeProbeSettings,
+        query: &QueryView3d<'_, P>,
+    ) -> Result<Option<LedgeHit3d<P>>> {
+        self.validate_proxy(query)?;
+        self.sync_from_shared();
+        let cfg = self.state.tuning(self.static_cfg);
+        let shape = &self.profiles[self.state.profile.0 as usize].shape;
+        let mut scene = self.query_scratch.bind(
+            query,
+            shape,
+            self.rotation,
+            cfg.shape_offset,
+            self.filter,
+            self.back_face_mode,
+            cfg.enhanced_internal_edge_removal,
+            self.proxy,
+            &[],
+            self.peer_id,
+        );
+        motion::probe_ledge(
+            cfg,
+            self.state,
+            forward,
+            settings,
+            &mut scene,
+            &mut self.scratch,
+        )
+    }
+
+    /// Samples the character's current submersion fraction, swimming status, head submersion,
+    /// and fluid velocity against a [`BuoyancySurface3d`] without modifying velocity.
+    pub fn sample_swimming_state(
+        &self,
+        surface: &BuoyancySurface3d<P>,
+        settings: SwimmingSettings,
+    ) -> Result<SwimmingState3d> {
+        surface.validate()?;
+        let settings = settings.validate()?;
+        let (state, rotation) = self.live_state();
+        let shape = &self.profiles[state.profile.0 as usize].shape;
+        let rel_tf = Transform3 {
+            p: rotation.rotate(state.params.shape_offset),
+            q: rotation,
+        };
+        let sub = baryx_geom3d::submerged_volume_relative_3d(
+            shape,
+            state.position.to_dvec3(),
+            rel_tf,
+            surface.surface_point.to_dvec3(),
+            surface.surface_normal,
+        )?;
+        let axis = state.params.up;
+        let lo = bottom(shape, rotation, axis);
+        let hi = top_3d(shape, rotation, axis);
+        let head_up = lo + (hi - lo) * settings.head_height_fraction;
+        let head_offset = rel_tf.p + axis * head_up;
+        let head_pos = state.position.to_dvec3();
+        let surf_pt = surface.surface_point.to_dvec3();
+        let rel_head = DVec3::new(
+            head_pos.x + f64::from(head_offset.x) - surf_pt.x,
+            head_pos.y + f64::from(head_offset.y) - surf_pt.y,
+            head_pos.z + f64::from(head_offset.z) - surf_pt.z,
+        );
+        let n = surface.surface_normal;
+        let head_submerged =
+            rel_head.x * f64::from(n.x) + rel_head.y * f64::from(n.y) + rel_head.z * f64::from(n.z)
+                <= 0.0;
+        let frac = sub.submerged_fraction;
+        Ok(SwimmingState {
+            submerged_fraction: frac,
+            is_swimming: frac >= settings.swim_submersion_threshold,
+            head_submerged,
+            fluid_velocity: if frac > 0.0 {
+                surface.fluid_velocity
+            } else {
+                Vec3::ZERO
+            },
+        })
+    }
+
+    /// Integrates deterministic Archimedes buoyancy acceleration, passive implicit linear +
+    /// quadratic water drag, and fluid current drift against a [`BuoyancySurface3d`].
+    ///
+    /// Call before [`Self::extended_update`] on each fixed tick. Equilibrium depth satisfies
+    /// `submerged_fraction == body_density / fluid_density` (where `body_density` defaults to
+    /// `mass / active_shape_volume`).
+    pub fn apply_buoyancy(
+        &mut self,
+        dt: f32,
+        gravity: Vec3,
+        surface: &BuoyancySurface3d<P>,
+        settings: SwimmingSettings,
+    ) -> Result<SwimmingState3d> {
+        finite(dt.is_finite() && gravity.is_finite())?;
+        check((1e-8..=1e3).contains(&dt))?;
+        surface.validate()?;
+        let settings = settings.validate()?;
+        self.sync_from_shared();
+        let shape = &self.profiles[self.state.profile.0 as usize].shape;
+        let rotation = self.rotation;
+        let rel_tf = Transform3 {
+            p: rotation.rotate(self.state.params.shape_offset),
+            q: rotation,
+        };
+        let sub = baryx_geom3d::submerged_volume_relative_3d(
+            shape,
+            self.state.position.to_dvec3(),
+            rel_tf,
+            surface.surface_point.to_dvec3(),
+            surface.surface_normal,
+        )?;
+        let axis = self.state.params.up;
+        let lo = bottom(shape, rotation, axis);
+        let hi = top_3d(shape, rotation, axis);
+        let head_up = lo + (hi - lo) * settings.head_height_fraction;
+        let head_offset = rel_tf.p + axis * head_up;
+        let head_pos = self.state.position.to_dvec3();
+        let surf_pt = surface.surface_point.to_dvec3();
+        let rel_head = DVec3::new(
+            head_pos.x + f64::from(head_offset.x) - surf_pt.x,
+            head_pos.y + f64::from(head_offset.y) - surf_pt.y,
+            head_pos.z + f64::from(head_offset.z) - surf_pt.z,
+        );
+        let n = surface.surface_normal;
+        let head_submerged =
+            rel_head.x * f64::from(n.x) + rel_head.y * f64::from(n.y) + rel_head.z * f64::from(n.z)
+                <= 0.0;
+        let frac = sub.submerged_fraction;
+        let swim_state = SwimmingState {
+            submerged_fraction: frac,
+            is_swimming: frac >= settings.swim_submersion_threshold,
+            head_submerged,
+            fluid_velocity: if frac > 0.0 {
+                surface.fluid_velocity
+            } else {
+                Vec3::ZERO
+            },
+        };
+        if frac <= 0.0 {
+            return Ok(swim_state);
+        }
+        let ratio = if let Some(rho_body) = settings.body_density {
+            (f64::from(surface.fluid_density) / f64::from(rho_body)) * f64::from(frac)
+        } else if sub.total_volume > 0.0 {
+            (sub.submerged_volume * f64::from(surface.fluid_density))
+                / f64::from(self.state.params.mass)
+        } else {
+            0.0
+        };
+        let upthrust_scale =
+            (ratio * f64::from(surface.buoyancy_scale) * f64::from(settings.buoyancy_scale)) as f32;
+        finite(upthrust_scale.is_finite())?;
+        let a_buoy = (-gravity * upthrust_scale).flush_subnormal();
+        let carry = self.state.carry();
+        let v_world = (self.state.velocity + carry).flush_subnormal();
+        let v_rel = (v_world - surface.fluid_velocity).flush_subnormal();
+        let k_lin = (settings.linear_drag + surface.linear_drag) * frac;
+        let k_quad = settings.quadratic_drag * v_rel.length() * frac;
+        let alpha = (k_lin + k_quad) * dt;
+        finite(alpha.is_finite())?;
+        let v_rel_damped = (v_rel * (1.0 / (1.0 + alpha))).flush_subnormal();
+        let v_next_world = (surface.fluid_velocity + v_rel_damped + a_buoy * dt).flush_subnormal();
+        let relative = (v_next_world - carry).flush_subnormal();
+        finite(v_next_world.is_finite() && relative.is_finite())?;
+        self.state.velocity = relative;
+        self.publish_shared();
+        Ok(swim_state)
+    }
+
     /// Clearance-checked rotation update rejecting orientations that penetrate beyond `max_penetration_depth`.
     pub fn set_rotation_checked(
         &mut self,
@@ -1448,6 +1790,7 @@ impl<P: WorldPos3> CharacterVirtual3d<P> {
             cfg.shape_offset,
             self.filter,
             self.back_face_mode,
+            cfg.enhanced_internal_edge_removal,
             self.proxy,
             &[],
             self.peer_id,
@@ -1583,6 +1926,24 @@ fn bottom(shape: &Shape3d, rotation: Quat, up: Vec3) -> f32 {
         })
         .min
         .y
+}
+
+fn top_3d(shape: &Shape3d, rotation: Quat, up: Vec3) -> f32 {
+    shape
+        .compute_aabb(Transform3 {
+            p: Vec3::ZERO,
+            q: align_up(up).inv_mul(rotation).normalize(),
+        })
+        .max
+        .y
+}
+
+fn horiz_extent_3d(shape: &Shape3d, rotation: Quat, up: Vec3) -> f32 {
+    let aabb = shape.compute_aabb(Transform3 {
+        p: Vec3::ZERO,
+        q: align_up(up).inv_mul(rotation).normalize(),
+    });
+    max_f32(aabb.max.x - aabb.min.x, aabb.max.z - aabb.min.z) * 0.5
 }
 
 fn mid_up(shape: &Shape3d, rotation: Quat, up: Vec3) -> f32 {
@@ -1765,6 +2126,7 @@ impl<P: WorldPos3> QueryScratch3d<P> {
         shape_offset: Vec3,
         filter: QueryFilter3d,
         back_face_mode: BackFaceMode,
+        enhanced_internal_edge_removal: bool,
         proxy: Option<BodyId>,
         peers: &'a [CharacterPeer3d<'a, P>],
         self_peer_id: Option<u64>,
@@ -1783,6 +2145,7 @@ impl<P: WorldPos3> QueryScratch3d<P> {
             filter: effective_filter,
             solid_filter,
             back_face_mode,
+            enhanced_internal_edge_removal,
             overflow_excluded,
             peers,
             self_peer_id,
@@ -1799,6 +2162,7 @@ struct Scene3d<'a, P: WorldPos3> {
     filter: QueryFilter3d,
     solid_filter: QueryFilter3d,
     back_face_mode: BackFaceMode,
+    enhanced_internal_edge_removal: bool,
     overflow_excluded: Option<BodyId>,
     peers: &'a [CharacterPeer3d<'a, P>],
     self_peer_id: Option<u64>,
@@ -1992,6 +2356,7 @@ impl<P: WorldPos3> Scene<Vec3, P> for Scene3d<'_, P> {
         let shape_pos = self.shape_pos(position, rotation);
         let query = self.query;
         let overflow = self.overflow_excluded;
+        let enhanced = self.enhanced_internal_edge_removal;
         let mut best: Option<Hit<Vec3, P>> = None;
 
         // World solid sweep (sensors excluded via solid_filter).
@@ -2007,7 +2372,8 @@ impl<P: WorldPos3> Scene<Vec3, P> for Scene3d<'_, P> {
                         |hit| {
                             let hit = lift(query, *hit);
                             overflow != Some(hit.contact.body)
-                                && !support.is_some_and(|s| grazes_support(query, hit, s, delta))
+                                && !support
+                                    .is_some_and(|s| grazes_support(query, hit, s, delta, enhanced))
                                 && accept(hit)
                         },
                     )?
@@ -2028,7 +2394,8 @@ impl<P: WorldPos3> Scene<Vec3, P> for Scene3d<'_, P> {
                     Some(raw) => {
                         let lifted = lift(query, raw);
                         if overflow != Some(lifted.contact.body)
-                            && !support.is_some_and(|s| grazes_support(query, lifted, s, delta))
+                            && !support
+                                .is_some_and(|s| grazes_support(query, lifted, s, delta, enhanced))
                             && accept(lifted)
                         {
                             Some(lifted)
@@ -2050,7 +2417,8 @@ impl<P: WorldPos3> Scene<Vec3, P> for Scene3d<'_, P> {
                     |hit| {
                         let hit = lift(query, *hit);
                         overflow != Some(hit.contact.body)
-                            && !support.is_some_and(|s| grazes_support(query, hit, s, delta))
+                            && !support
+                                .is_some_and(|s| grazes_support(query, hit, s, delta, enhanced))
                             && accept(hit)
                     },
                 )?
@@ -2242,13 +2610,73 @@ impl<P: WorldPos3> Scene<Vec3, P> for Scene3d<'_, P> {
         self.query.inverse_mass_at_point(body, point, direction)
     }
 
+    fn body_motion_state(&self, body: BodyId) -> Option<(P, Vec3, Vec3)> {
+        let tf = self.query.body_transform(body)?;
+        let (lin, ang) = match self.query.body_type(body)? {
+            BodyType::Static => (Vec3::ZERO, Vec3::ZERO),
+            _ => self.query.body_velocity(body)?,
+        };
+        Some((tf.p, lin, ang))
+    }
+
+    fn step_motion_from_velocities(
+        origin: P,
+        linear: Vec3,
+        angular: Vec3,
+        dt: f32,
+    ) -> StepMotion<Vec3, P, Quat> {
+        let end_p = origin.shifted(linear * dt);
+        let ang_len = angular.length();
+        let end_q = if ang_len > 1.0e-8 {
+            Quat::from_axis_angle(angular * (1.0 / ang_len), ang_len * dt)
+                .normalize()
+                .canonical_hemisphere()
+        } else {
+            Quat::IDENTITY
+        };
+        StepMotion::new(origin, end_p, Quat::IDENTITY, end_q)
+    }
+
+    fn point_velocity_from_body(origin: P, point: P, linear: Vec3, angular: Vec3) -> Vec3 {
+        let arm = point.difference(origin);
+        (linear + angular.cross(arm)).flush_subnormal()
+    }
+
+    fn shape_horiz_extent(&self, up: Vec3) -> f32 {
+        horiz_extent_3d(self.shape, self.rotation, up)
+    }
+
+    fn probe_down(&mut self, origin: P, down: Vec3) -> Result<Option<Hit<Vec3, P>>> {
+        let probe = Shape3d::Sphere(Sphere3d {
+            center: Vec3::ZERO,
+            radius: 0.01,
+        });
+        let query = self.query;
+        let overflow = self.overflow_excluded;
+        let hit = query.cast_shape_with_scratch(
+            &probe,
+            BodyPose3d::new(origin, Quat::IDENTITY),
+            down,
+            self.solid_filter,
+            &mut self.scratch.casts,
+            |h| overflow != Some(h.body),
+        )?;
+        Ok(hit.map(|h| lift(query, h)))
+    }
+
     fn grazes_support(
         &self,
         hit: Hit<Vec3, P>,
         support: CharacterContact<Vec3, P>,
         displacement: Vec3,
     ) -> bool {
-        grazes_support(self.query, hit, support, displacement)
+        grazes_support(
+            self.query,
+            hit,
+            support,
+            displacement,
+            self.enhanced_internal_edge_removal,
+        )
     }
 }
 
@@ -2257,12 +2685,27 @@ fn grazes_support<P: WorldPos3>(
     hit: Hit<Vec3, P>,
     support: CharacterContact<Vec3, P>,
     displacement: Vec3,
+    enhanced: bool,
 ) -> bool {
     let contact = hit.contact;
     if contact.peer.is_some() || support.peer.is_some() {
         return false;
     }
     let normal = support.surface_normal;
+    if enhanced {
+        let cos_normal = normal.dot(contact.normal);
+        if normal.dot(contact.surface_normal) >= 0.999
+            && cos_normal > 0.25
+            && cos_normal < 0.99999
+            && abs_f32(contact.position.difference(support.position).dot(normal)) <= 2.0e-3
+            && displacement.dot(normal) >= -1.0e-4 * displacement.length()
+            && (contact.body == support.body
+                || (support.velocity == Vec3::ZERO
+                    && query.velocity_at_point(contact.body, contact.position) == Some(Vec3::ZERO)))
+        {
+            return true;
+        }
+    }
     contact.material == support.material
         && normal.dot(contact.surface_normal) >= 0.99999
         && normal.dot(support.normal) >= 0.99999
