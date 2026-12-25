@@ -69,9 +69,13 @@ pub(super) fn decode(
             return Err(BinaryMalformed);
         }
     }
-    let bindings = count(&mut r, limits.max_shapes, 28)?;
+    // Empty bindings have no physical slots. Bound their metadata separately.
+    let max_bindings = limits.max_bodies.saturating_add(limits.max_shapes);
+    let bindings = count(&mut r, max_bindings, 28)?;
     let mut seen = alloc::vec![false;world.shapes.len()];
-    let mut budget = limits.max_shapes;
+    // A reused fixture slot can leave retired generations in several bindings.
+    // Charge all child pools to one budget before reserving their storage.
+    let mut budget = limits.max_shapes.saturating_mul(4).max(64);
     for _ in 0..bindings {
         let body = body_handle(r.u64()?);
         let ordinal = r.u32()?;
@@ -90,7 +94,10 @@ pub(super) fn decode(
         let (epoch, gens) = pool_data(&mut r, budget)?;
         budget -= gens.len();
         let ids = baryx_foundation::id::IdPool::from_binary(epoch, &gens)?;
-        let mut shapes = Vec::with_capacity(gens.len());
+        let mut shapes = Vec::new();
+        shapes
+            .try_reserve_exact(gens.len())
+            .map_err(|_| PhysicsError::CapacityExceeded)?;
         for g in gens {
             if g & 1 == 0 {
                 shapes.push(None);
@@ -149,4 +156,99 @@ pub(super) fn decode(
         });
     }
     finish(&r)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reject_oversized_binding_and_child_counts_before_allocation() {
+        let limits = BinaryLimits {
+            max_bodies: 1,
+            max_shapes: 1,
+            ..Default::default()
+        };
+        let mut world = World2d::new();
+        let body = world
+            .create_body(BodyDesc2d::static_at(Vec2::ZERO))
+            .unwrap();
+        for (bindings, slots) in [(u64::MAX, 0), (3, 0), (1, u64::MAX), (1, 65)] {
+            let mut bytes = Vec::new();
+            let mut w = BinaryWriter::new(&mut bytes);
+            w.u64(0).unwrap();
+            w.u64(bindings).unwrap();
+            w.u64(body.raw()).unwrap();
+            w.u32(0).unwrap();
+            w.u64(0).unwrap();
+            w.u64(slots).unwrap();
+            assert_eq!(
+                decode(&bytes, &mut world, limits),
+                Err(PhysicsError::CapacityExceeded)
+            );
+        }
+    }
+
+    #[test]
+    fn live_slots_cannot_alias_or_belong_to_another_body() {
+        let mut world = World2d::new();
+        let owner = world
+            .create_body(BodyDesc2d::static_at(Vec2::ZERO))
+            .unwrap();
+        let other = world.create_body(BodyDesc2d::static_at(Vec2::Y)).unwrap();
+        let shape = Shape2d::Circle(baryx_geom2d::Circle2d::try_new(1.).unwrap());
+        let id = world.attach_shape(owner, ShapeDesc2d::new(shape)).unwrap();
+        for (body, slots) in [(other, 1), (owner, 2)] {
+            let mut bytes = Vec::new();
+            let mut w = BinaryWriter::new(&mut bytes);
+            w.u64(0).unwrap();
+            w.u64(1).unwrap();
+            w.u64(body.raw()).unwrap();
+            w.u32(0).unwrap();
+            w.u64(slots).unwrap();
+            w.u64(slots).unwrap();
+            for _ in 0..slots {
+                w.u32(1).unwrap();
+            }
+            for _ in 0..slots {
+                w.u64(id.raw()).unwrap();
+            }
+            w.u64(0).unwrap();
+            assert_eq!(
+                decode(&bytes, &mut world, BinaryLimits::default()),
+                Err(InvalidHandle)
+            );
+        }
+    }
+
+    #[test]
+    fn retired_slot_budget_is_shared_across_bindings() {
+        let limits = BinaryLimits {
+            max_bodies: 1,
+            max_shapes: 1,
+            ..Default::default()
+        };
+        let mut world = World2d::new();
+        let body = world
+            .create_body(BodyDesc2d::static_at(Vec2::ZERO))
+            .unwrap();
+        let mut bytes = Vec::new();
+        let mut w = BinaryWriter::new(&mut bytes);
+        w.u64(0).unwrap();
+        w.u64(2).unwrap();
+        for ordinal in 0..2 {
+            w.u64(body.raw()).unwrap();
+            w.u32(ordinal).unwrap();
+            w.u64(66).unwrap();
+            w.u64(33).unwrap();
+            for _ in 0..33 {
+                w.u32(2).unwrap();
+            }
+        }
+        w.u64(0).unwrap();
+        assert_eq!(
+            decode(&bytes, &mut world, limits),
+            Err(PhysicsError::CapacityExceeded)
+        );
+    }
 }

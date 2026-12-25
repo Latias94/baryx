@@ -195,23 +195,40 @@ impl World2d {
         let id = self.compound_child_shape_id(h, child)?;
         self.detach_shape(id)
     }
-    /// Move a child without changing either handle.
+    /// Move a child without changing its handles, material or one-way surface policy.
     pub fn update_compound_child_transform(
         &mut self,
         h: CompoundHandle2d,
         child: CompoundChildId,
-        tf: Transform2,
+        mut tf: Transform2,
     ) -> Res {
         let id = self.compound_child_shape_id(h, child)?;
-        let mut d = self.shape(id).ok_or(BAD)?;
-        if !tf.q.is_finite() {
+        if !tf.p.is_finite() || !tf.q.is_finite() {
             return Err(PhysicsError::NonFinite);
         }
         if abs_f32(tf.q.cos * tf.q.cos + tf.q.sin * tf.q.sin - 1.) > 1e-5 {
             return Err(PhysicsError::InvalidParameter);
         }
-        d.local_transform = tf;
-        self.replace_shape(id, d)
+        let i = id.index as usize;
+        let shape = &mut self.shapes[i];
+        if tf == shape.local_transform {
+            return Ok(());
+        }
+        tf.q = tf.q.normalize();
+        let world_tf = compose_transform_2d(self.bodies[h.body.index as usize].transform, tf);
+        let aabb = shape.shape.compute_aabb(world_tf);
+        if !aabb.min.is_finite() || !aabb.max.is_finite() {
+            return Err(PhysicsError::NonFinite);
+        }
+        let sensor = shape.is_sensor;
+        let old_tf = core::mem::replace(&mut shape.local_transform, tf);
+        let old_aabb = core::mem::replace(&mut shape.aabb, aabb);
+        if let Err(e) = self.finish_fixture_change(id, old_aabb, sensor) {
+            self.shapes[i].local_transform = old_tf;
+            self.shapes[i].aabb = old_aabb;
+            return Err(e);
+        }
+        Ok(())
     }
 }
 

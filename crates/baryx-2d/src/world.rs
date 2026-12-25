@@ -148,6 +148,7 @@ impl WorldPositions<'_> {
 #[derive(Clone, Debug, Default)]
 pub struct World2dSnapshot {
     valid: bool,
+    bvh_dirty: (bool, bool, bool),
     extensions: Vec<extension::Payload>,
     step_index: u64,
     prev_substep_h: f32,
@@ -1558,6 +1559,11 @@ impl World2d {
     /// Captures a Two-Tier CoW rollback snapshot in-place into `dst` (**0 steady-state allocations**).
     pub fn capture_snapshot(&self, dst: &mut World2dSnapshot) {
         dst.valid = true;
+        dst.bvh_dirty = (
+            self.static_bvh_dirty,
+            self.sleeping_bvh_dirty,
+            self.awake_bvh_dirty,
+        );
         self.extensions.capture(&mut dst.extensions);
         dst.ignored.clone_from(&self.ignored);
         dst.step_index = self.step_index;
@@ -1598,6 +1604,25 @@ impl World2d {
     /// Restores the world state bit-for-bit from `snapshot` (**0 steady-state allocations**).
     /// Decode all extensions before committing any state. Registration schemas must match.
     pub fn restore_snapshot(&mut self, snapshot: &World2dSnapshot) -> Result<(), PhysicsError> {
+        self.restore_state(snapshot)?;
+        self.finish_snapshot_restore();
+        Ok(())
+    }
+
+    fn finish_snapshot_restore(&mut self) {
+        self.events.clear_preserving_capacity();
+        self.moved_bodies.clear();
+        self.last_log.clear();
+
+        // A public restore publishes a new query epoch with rebuilt caches.
+        self.static_bvh_dirty = true;
+        self.sleeping_bvh_dirty = true;
+        self.awake_bvh_dirty = true;
+        self.rebuild_broadphase();
+    }
+
+    // Command rollback restores simulation state within the same committed tick.
+    fn restore_state(&mut self, snapshot: &World2dSnapshot) -> Result<(), PhysicsError> {
         if !snapshot.valid {
             return Err(PhysicsError::InvalidHandle);
         }
@@ -1646,16 +1671,12 @@ impl World2d {
         self.graph.clear_preserving_capacity();
         snapshot.islands.copy_into(&mut self.islands);
 
-        self.events.clear_preserving_capacity();
-        self.moved_bodies.clear();
-        self.last_log.clear();
-
-        // Rebuild all query BVHs in-place using reusable scratch (0 steady-state allocations)
-        // so immediate post-rollback spatial queries never observe stale or out-of-bounds leaves.
-        self.static_bvh_dirty = true;
-        self.sleeping_bvh_dirty = true;
-        self.awake_bvh_dirty = true;
-        self.rebuild_broadphase();
+        // Commands only mark trees dirty. The published trees and epoch remain intact.
+        (
+            self.static_bvh_dirty,
+            self.sleeping_bvh_dirty,
+            self.awake_bvh_dirty,
+        ) = snapshot.bvh_dirty;
         Ok(())
     }
 
@@ -1962,7 +1983,7 @@ impl World2d {
                 })
                 .any(|s| s.alive && !s.is_sensor)
             {
-                let shift = b.transform.p - b.world_center;
+                let shift = b.transform.q.rotate(-b.local_center);
                 b.lin_vel += Vec2::new(-b.ang_vel * shift.y, b.ang_vel * shift.x);
                 if !b.lin_vel.is_finite() {
                     return Err(PhysicsError::NonFinite);
@@ -1979,6 +2000,7 @@ impl World2d {
         }
         b.mass = total as f32;
         b.inv_mass = 1.0 / b.mass;
+        let old_local_center = b.local_center;
         b.local_center = Vec2::new((x / total) as f32, (y / total) as f32);
         let mut inertia = 0.0;
         for (mp, c) in parts {
@@ -1997,7 +2019,8 @@ impl World2d {
             b.inv_inertia = 1.0 / inertia;
         }
         let center = b.transform.p + b.transform.q.rotate(b.local_center);
-        let shift = center - b.world_center;
+        // Subtract in local space before a large world translation can round away the edit.
+        let shift = b.transform.q.rotate(b.local_center - old_local_center);
         b.lin_vel += Vec2::new(-b.ang_vel * shift.y, b.ang_vel * shift.x);
         b.world_center = center;
         if !b.mass.is_finite()
@@ -3583,12 +3606,15 @@ impl World2dF64 {
     /// Restores this `World2dF64` bit-for-bit from `snapshot`.
     /// Restore authoritative positions only after successful extension decoding.
     pub fn restore_snapshot(&mut self, snapshot: &World2dF64Snapshot) -> Result<(), PhysicsError> {
-        self.inner.restore_snapshot(&snapshot.inner)?;
+        self.restore_state(snapshot)?;
         self.previous.clear();
         self.moves.clear();
-        self.inner.moved_bodies.clear();
-        self.inner.events.clear_preserving_capacity();
-        self.inner.last_log.clear();
+        self.inner.finish_snapshot_restore();
+        Ok(())
+    }
+
+    fn restore_state(&mut self, snapshot: &World2dF64Snapshot) -> Result<(), PhysicsError> {
+        self.inner.restore_state(&snapshot.inner)?;
         self.origin = snapshot.origin;
         self.world_positions.clear();
         self.world_positions

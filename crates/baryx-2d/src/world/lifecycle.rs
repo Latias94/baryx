@@ -159,14 +159,6 @@ impl World2d {
         }
         let i = id.index as usize;
         let owner = self.shapes[i].body_id;
-        let bi = owner.index as usize;
-        let mut body = self.bodies[bi];
-        let next = self.shapes[i].next_body_shape;
-        let kind = self
-            .body_slots
-            .get(bi)
-            .ok_or(PhysicsError::InvalidHandle)?
-            .body_type();
         let mut replacement = if let Some(desc) = desc {
             self.prepare_shape(owner, desc)?.0
         } else {
@@ -175,24 +167,41 @@ impl World2d {
                 ..Default::default()
             }
         };
-        replacement.next_body_shape = next;
+        replacement.next_body_shape = self.shapes[i].next_body_shape;
         // Keep the old link in place for both mass passes, skipping an inactive slot.
         // Detaching or replacing a pure sensor fixture never changes body mass properties,
         // preserving any custom `set_body_mass_properties` override (`LC-03`, matching `attach_shape`).
         let old = core::mem::replace(&mut self.shapes[i], replacement);
         let pure_sensor_edit = old.is_sensor && (!self.shapes[i].alive || self.shapes[i].is_sensor);
-        if kind == BodyType::Dynamic
-            && !pure_sensor_edit
-            && let Err(e) = self.recompute_body_mass(
-                &mut body,
-                &self.shapes[self.bodies[bi].first_shape as usize],
-                true,
-            )
-        {
+        if let Err(e) = self.finish_fixture_change(id, old.aabb, pure_sensor_edit) {
             self.shapes[i] = old;
             return Err(e);
         }
+        self.one_way_count -= usize::from(old.one_way.is_some());
+        Ok(())
+    }
+
+    // Validate mass before committing any changes beyond the staged fixture itself.
+    pub(super) fn finish_fixture_change(
+        &mut self,
+        id: ShapeId,
+        old_aabb: Aabb2,
+        pure_sensor_edit: bool,
+    ) -> Result<(), PhysicsError> {
+        let i = id.index as usize;
+        let owner = self.shapes[i].body_id;
+        let bi = owner.index as usize;
+        let mut body = self.bodies[bi];
+        let kind = self.body_type(owner).ok_or(PhysicsError::InvalidHandle)?;
+        if kind == BodyType::Dynamic && !pure_sensor_edit {
+            self.recompute_body_mass(
+                &mut body,
+                &self.shapes[self.bodies[bi].first_shape as usize],
+                true,
+            )?;
+        }
         if !self.shapes[i].alive {
+            let next = self.shapes[i].next_body_shape;
             if body.first_shape == id.index {
                 body.first_shape = next
             } else {
@@ -217,16 +226,15 @@ impl World2d {
         body.max_extent = self.compute_body_max_extent(&body);
         self.bodies[bi] = body;
         let affected_aabb = if self.shapes[i].alive {
-            old.aabb.union(self.shapes[i].aabb)
+            old_aabb.union(self.shapes[i].aabb)
         } else {
-            old.aabb
+            old_aabb
         };
         let wake_pad = Vec2::splat(max_f32(
             self.config.speculative_distance,
             self.config.linear_slop,
         ));
         let wake_area = Aabb2::new(affected_aabb.min - wake_pad, affected_aabb.max + wake_pad);
-        self.one_way_count -= usize::from(old.one_way.is_some());
         self.passages.retain(|p| {
             p.surface != id && p.trigger != Some(id) && !(p.trigger.is_none() && p.body == owner)
         });

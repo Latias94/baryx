@@ -188,7 +188,7 @@ impl World2d {
         })();
 
         if let Err(err) = apply {
-            let _ = self.restore_snapshot(&rollback);
+            self.restore_state(&rollback)?;
             return Err(err);
         }
         for (b, staged) in buffers.iter_mut().zip(staged_all) {
@@ -273,7 +273,7 @@ impl World2dF64 {
         })();
 
         if let Err(err) = apply {
-            let _ = self.restore_snapshot(&rollback);
+            self.restore_state(&rollback)?;
             return Err(err);
         }
         for (b, staged) in buffers.iter_mut().zip(staged_all) {

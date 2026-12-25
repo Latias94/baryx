@@ -213,26 +213,39 @@ impl MutableCompoundShape2d {
             }))
         })
     }
-    /// Combines central inertias using the parallel axis theorem in slot order.
+    /// Combines central inertias about the returned local center.
     pub fn compute_mass_properties(&self, density: f32) -> MassProperties2d {
+        // Attachment prepends each child to the body's fixture list. Match both
+        // that traversal order and the f32 center used for the second pass.
+        let parts = self
+            .children
+            .iter()
+            .rev()
+            .flatten()
+            .filter(|c| !c.shape.is_surface())
+            .map(|c| {
+                let p = c.shape.compute_mass_properties(density * c.density);
+                let tf = c.local_transform;
+                (p, wide(tf.p + tf.q.normalize().rotate(p.center)))
+            });
         let mut mass = 0.0;
-        let mut center = DVec2::ZERO;
-        let mut inertia = 0.0;
-        for (_, c) in self.children() {
-            if c.shape.is_surface() {
-                continue;
-            }
-            let p = c.shape.compute_mass_properties(density * c.density);
+        let mut moment = DVec2::ZERO;
+        for (p, c) in parts.clone() {
             if p.mass <= 0. {
                 return MassProperties2d::default();
             }
-            let delta = wide(c.local_transform.transform_point(p.center)).sub(center);
-            let ratio = p.mass as f64 / (mass + p.mass as f64);
-            inertia += p.inertia as f64 + mass * ratio * delta.norm2();
-            center = center.add(delta.scale(ratio));
-            mass += p.mass as f64;
+            mass += f64::from(p.mass);
+            moment = moment.add(c.scale(f64::from(p.mass)));
         }
-        let (mass, inertia, center) = (mass as f32, inertia as f32, center.narrow());
+        if mass == 0. {
+            return MassProperties2d::default();
+        }
+        let center = Vec2::new((moment.x / mass) as f32, (moment.y / mass) as f32);
+        let mut inertia = 0.0;
+        for (p, c) in parts {
+            inertia += f64::from(p.inertia) + f64::from(p.mass) * c.sub(wide(center)).norm2();
+        }
+        let (mass, inertia) = (mass as f32, inertia as f32);
         if mass <= 0.
             || inertia <= 0.
             || !mass.is_finite()
