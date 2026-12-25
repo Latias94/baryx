@@ -544,3 +544,744 @@ mod softbody_recording_tests {
         assert_eq!(rb_sb.torn_edge_count(), 1);
     }
 }
+
+// ============================================================================
+// BARYXREC v2: Command-Stream Recording, Embedded StepProfile, Compression,
+// Streaming Chunked I/O, and Chaos/Atomicity Integration Tests
+// ============================================================================
+
+#[cfg(feature = "2d")]
+mod v2_recording_2d_tests {
+    use super::*;
+    use baryx::core::rollback::DigestMode;
+    use baryx::d2::prelude as d2;
+    use baryx::recording::{
+        RECORDING_FLAG_COMPRESSED, RECORDING_FLAG_HAS_COMMANDS, RECORDING_FLAG_HAS_PROFILES,
+        RECORDING_V2_SCHEMA_MAJOR, RecordedCommand2d, RecordingEncodeOptions, StreamChunkConfig,
+        WorldRecorder2d, WorldReplayer2d, compress_block, decode_recording_owned, decompress_block,
+        diff_recordings_2d,
+    };
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static CLOCK_2D: AtomicU64 = AtomicU64::new(1_000_000);
+    fn test_clock_2d() -> u64 {
+        CLOCK_2D.fetch_add(15_000, Ordering::Relaxed)
+    }
+
+    fn build_2d_arena() -> (d2::World2d, d2::BodyId, d2::BodyId, d2::BodyId, d2::JointId) {
+        let mut world = d2::World2d::new();
+        world.set_profile_clock(Some(test_clock_2d));
+
+        let ground = world
+            .create_body(d2::BodyDesc2d::static_at(d2::Vec2::new(0.0, -0.5)))
+            .unwrap();
+        world
+            .attach_shape(
+                ground,
+                d2::ShapeDesc2d::new(d2::Shape2d::Box(
+                    d2::Box2d::try_new(d2::Vec2::new(20.0, 0.5)).unwrap(),
+                )),
+            )
+            .unwrap();
+
+        let anchor = world
+            .create_body(d2::BodyDesc2d::dynamic_at(d2::Vec2::new(-2.0, 1.0)))
+            .unwrap();
+        world
+            .attach_shape(
+                anchor,
+                d2::ShapeDesc2d::new(d2::Shape2d::Box(
+                    d2::Box2d::try_new(d2::Vec2::splat(0.45)).unwrap(),
+                )),
+            )
+            .unwrap();
+
+        let linked = world
+            .create_body(d2::BodyDesc2d::dynamic_at(d2::Vec2::new(-0.8, 1.0)))
+            .unwrap();
+        world
+            .attach_shape(
+                linked,
+                d2::ShapeDesc2d::new(d2::Shape2d::Circle(d2::Circle2d::try_new(0.4).unwrap())),
+            )
+            .unwrap();
+
+        let joint = world
+            .create_joint(
+                d2::JointDesc2d::revolute(
+                    anchor,
+                    linked,
+                    d2::Vec2::new(0.6, 0.0),
+                    d2::Vec2::new(-0.6, 0.0),
+                )
+                .with_break_force(180.0),
+            )
+            .unwrap();
+
+        let runner = world
+            .create_body(d2::BodyDesc2d::dynamic_at(d2::Vec2::new(2.5, 0.6)))
+            .unwrap();
+        world
+            .attach_shape(
+                runner,
+                d2::ShapeDesc2d::new(d2::Shape2d::Capsule(
+                    d2::Capsule2d::try_vertical(0.3, 0.25).unwrap(),
+                )),
+            )
+            .unwrap();
+
+        (world, ground, anchor, runner, joint)
+    }
+
+    #[test]
+    fn sparse_1000_frame_2d_command_stream_random_seek_0_bit_parity_and_compression() {
+        let dt = 1.0 / 60.0;
+        let (mut world, _ground, anchor, runner, initial_joint) = build_2d_arena();
+        let mut recorder = WorldRecorder2d::try_new(dt, "v2-2d-1000")
+            .unwrap()
+            .with_keyframe_interval(100)
+            .with_profile_capture(true);
+
+        recorder.record_frame(&world, Some("t0")).unwrap();
+
+        let mut expected_digests = Vec::with_capacity(1000);
+        expected_digests.push(world.canonical_digest(DigestMode::ExactInternal).unwrap());
+
+        let mut spawned: Vec<d2::BodyId> = Vec::new();
+        let mut custom_count = 0usize;
+
+        for tick in 1..1000u64 {
+            let mut cmds = Vec::new();
+
+            if tick % 40 == 5 {
+                let x = -4.0 + ((tick % 11) as f32) * 0.7;
+                cmds.push(RecordedCommand2d::CreateBody {
+                    desc: d2::BodyDesc2d::dynamic_at(d2::Vec2::new(x, 3.5)),
+                    shapes: vec![d2::ShapeDesc2d::new(d2::Shape2d::Box(
+                        d2::Box2d::try_new(d2::Vec2::new(0.35, 0.35)).unwrap(),
+                    ))],
+                });
+            }
+            if tick % 80 == 45 && !spawned.is_empty() {
+                let victim = spawned.remove(0);
+                cmds.push(RecordedCommand2d::DestroyBody { body_id: victim });
+            }
+            if tick % 25 == 0 {
+                cmds.push(RecordedCommand2d::ApplyForce {
+                    body_id: runner,
+                    force: d2::Vec2::new(if tick % 50 == 0 { 12.0 } else { -12.0 }, 2.0),
+                });
+                cmds.push(RecordedCommand2d::ApplyTorque {
+                    body_id: runner,
+                    torque: 1.5,
+                });
+            }
+            if tick == 80 {
+                cmds.push(RecordedCommand2d::SetJointBreakLimits {
+                    joint_id: initial_joint,
+                    force: Some(120.0),
+                    torque: None,
+                });
+            }
+            if tick == 130 {
+                cmds.push(RecordedCommand2d::ApplyImpulseAtPoint {
+                    body_id: anchor,
+                    impulse: d2::Vec2::new(-35.0, 20.0),
+                    point: d2::Vec2::new(-1.8, 1.2),
+                });
+            }
+            if tick == 310 {
+                cmds.push(RecordedCommand2d::SetTransform {
+                    body_id: runner,
+                    transform: d2::Transform2 {
+                        p: d2::Vec2::new(3.0, 2.2),
+                        q: d2::Rot2::from_radians(0.25),
+                    },
+                });
+                cmds.push(RecordedCommand2d::SetVelocity {
+                    body_id: runner,
+                    linear: d2::Vec2::new(-1.5, 0.5),
+                    angular: 0.75,
+                });
+            }
+            if tick == 450 {
+                cmds.push(RecordedCommand2d::ApplyAngularImpulse {
+                    body_id: anchor,
+                    impulse: 2.5,
+                });
+            }
+            if tick == 600 && spawned.len() >= 2 {
+                let a = spawned[0];
+                let b = spawned[1];
+                cmds.push(RecordedCommand2d::CreateJoint {
+                    desc: d2::JointDesc2d::distance(a, b, d2::Vec2::ZERO, d2::Vec2::ZERO, 1.2)
+                        .with_break_force(150.0),
+                });
+            }
+            if tick % 111 == 0 {
+                cmds.push(RecordedCommand2d::Custom {
+                    tag: 0xC0DE,
+                    payload: tick.to_le_bytes().to_vec(),
+                });
+            }
+
+            let created_before = world.body_count();
+            recorder
+                .step_and_record_with_custom(&mut world, &cmds, None, |w, tag, payload| {
+                    assert_eq!(tag, 0xC0DE);
+                    assert_eq!(payload.len(), 8);
+                    custom_count += 1;
+                    w.apply_impulse(runner, d2::Vec2::new(0.25, 0.5))
+                })
+                .unwrap();
+
+            // Track newly created bodies deterministically for later DestroyBody/CreateJoint.
+            if world.body_count() > created_before {
+                let mut newest: Option<d2::BodyId> = None;
+                world.visit_bodies(|id, _| {
+                    if id != _ground
+                        && id != anchor
+                        && id != runner
+                        && !spawned.contains(&id)
+                        && id.index >= 4
+                    {
+                        newest = Some(id);
+                    }
+                });
+                if let Some(id) = newest {
+                    spawned.push(id);
+                }
+            }
+            expected_digests.push(world.canonical_digest(DigestMode::ExactInternal).unwrap());
+        }
+
+        assert_eq!(recorder.frame_count(), 1000);
+        assert!(custom_count >= 9);
+
+        let raw_bytes = recorder.to_bytes().unwrap();
+        let mut comp_bytes = Vec::new();
+        recorder
+            .encode_with_options(
+                RecordingEncodeOptions {
+                    compress: true,
+                    force_v2: true,
+                },
+                &mut comp_bytes,
+            )
+            .unwrap();
+        let chunked_bytes = recorder
+            .to_chunked_bytes(StreamChunkConfig {
+                frames_per_chunk: 50,
+                max_chunk_bytes: 2 << 20,
+                compress: true,
+            })
+            .unwrap();
+
+        assert!(
+            comp_bytes.len() < raw_bytes.len(),
+            "expected compressed v2 ({}) < uncompressed v2 ({})",
+            comp_bytes.len(),
+            raw_bytes.len()
+        );
+
+        let rep_raw = WorldReplayer2d::from_bytes(&raw_bytes).unwrap();
+        assert_eq!(rep_raw.header().schema_major, RECORDING_V2_SCHEMA_MAJOR);
+        assert_eq!(
+            rep_raw.header().flags,
+            RECORDING_FLAG_HAS_COMMANDS | RECORDING_FLAG_HAS_PROFILES
+        );
+        let rep_comp = WorldReplayer2d::from_bytes(&comp_bytes).unwrap();
+        assert_eq!(
+            rep_comp.header().flags,
+            RECORDING_FLAG_COMPRESSED | RECORDING_FLAG_HAS_COMMANDS | RECORDING_FLAG_HAS_PROFILES
+        );
+        let rep_chunked = WorldReplayer2d::from_bytes(&chunked_bytes).unwrap();
+
+        // Confirm keyframes are truly sparse (only every 100th frame: 10 keyframes total).
+        let kf_count = (0..1000)
+            .filter(|&i| rep_raw.frame(i).unwrap().world_state.is_some())
+            .count();
+        assert_eq!(kf_count, 10);
+
+        // Confirm embedded RecordingStepProfile telemetry roundtrips cleanly.
+        let prof_500 = rep_comp
+            .frame(500)
+            .unwrap()
+            .profile
+            .expect("expected embedded profile on tick 500");
+        assert!(prof_500.body_count >= 4);
+        assert!(prof_500.total_us > 0);
+
+        // Random + boundary seeks across [0, 999] on uncompressed, compressed, and chunked replayers.
+        let seek_targets = [
+            0usize, 1, 17, 57, 99, 100, 101, 130, 189, 250, 310, 333, 450, 499, 500, 600, 666, 777,
+            888, 950, 999, 42, 512,
+        ];
+        let mut probe = d2::World2d::new();
+        for (rep_idx, replayer) in [&rep_raw, &rep_comp, &rep_chunked].iter().enumerate() {
+            for &idx in &seek_targets {
+                let tick = replayer
+                    .restore_frame_with_custom_handler(idx, &mut probe, |w, tag, _payload| {
+                        assert_eq!(tag, 0xC0DE);
+                        w.apply_impulse(runner, d2::Vec2::new(0.25, 0.5))
+                    })
+                    .unwrap();
+                assert_eq!(tick, idx as u64, "replayer {rep_idx} tick mismatch");
+                let actual = probe.canonical_digest(DigestMode::ExactInternal).unwrap();
+                assert_eq!(
+                    actual, expected_digests[idx],
+                    "0-bit ExactInternal parity mismatch at frame {idx} (replayer {rep_idx})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn v2_sparse_2d_diff_compression_streaming_and_chaos_atomicity() {
+        let dt = 1.0 / 60.0;
+        let (mut wa, _, _, runner_a, _) = build_2d_arena();
+        let (mut wb, _, _, runner_b, _) = build_2d_arena();
+
+        let mut rec_a = WorldRecorder2d::try_new(dt, "sparse-v2-a")
+            .unwrap()
+            .with_keyframe_interval(20)
+            .with_compression(true);
+        let mut rec_b = WorldRecorder2d::try_new(dt, "sparse-v2-b")
+            .unwrap()
+            .with_keyframe_interval(20)
+            .with_compression(true);
+
+        rec_a.record_frame(&wa, None).unwrap();
+        rec_b.record_frame(&wb, None).unwrap();
+
+        for tick in 1..=15u64 {
+            let cmd_a = if tick == 9 {
+                vec![RecordedCommand2d::SetVelocity {
+                    body_id: runner_a,
+                    linear: d2::Vec2::new(1.0_f32, 0.0),
+                    angular: 0.0,
+                }]
+            } else {
+                vec![RecordedCommand2d::ApplyImpulse {
+                    body_id: runner_a,
+                    impulse: d2::Vec2::new(0.5, 0.0),
+                }]
+            };
+            let cmd_b = if tick == 9 {
+                vec![RecordedCommand2d::SetVelocity {
+                    body_id: runner_b,
+                    linear: d2::Vec2::new(f32::from_bits(1.0_f32.to_bits() + 1), 0.0),
+                    angular: 0.0,
+                }]
+            } else {
+                cmd_a.clone()
+            };
+            rec_a.step_and_record(&mut wa, &cmd_a, None).unwrap();
+            rec_b
+                .step_and_record(&mut wb, &cmd_b, (tick == 9).then_some("perturbed"))
+                .unwrap();
+        }
+
+        let bytes_a = rec_a.to_bytes().unwrap();
+        let bytes_b = rec_b.to_bytes().unwrap();
+
+        // Dual-peer diff works directly on compressed sparse v2 command streams!
+        let report = diff_recordings_2d(&bytes_a, &bytes_b)
+            .unwrap()
+            .expect("expected sparse v2 diff report");
+        assert_eq!(report.diff_error, None);
+        assert!(report.state_diff.is_some());
+        assert_eq!(report.note_b.as_deref(), Some("perturbed"));
+        assert!(matches!(
+            report.divergence,
+            baryx::recording::RecordingDivergence::DigestMismatch {
+                frame_index: 9,
+                tick: 9,
+                ..
+            }
+        ));
+
+        // Chaos & atomicity: hostile inputs must fail cleanly and leave target world 0-bit unchanged.
+        let mut target = wa.clone();
+        let before_digest = target.canonical_digest(DigestMode::ExactInternal).unwrap();
+
+        // Bad magic
+        let mut bad_magic = bytes_a.clone();
+        bad_magic[0] ^= 0xFF;
+        assert_eq!(
+            WorldReplayer2d::from_bytes(&bad_magic).unwrap_err(),
+            PhysicsError::BinaryMalformed
+        );
+
+        // Unsupported schema version
+        let mut bad_ver = bytes_a.clone();
+        bad_ver[8..10].copy_from_slice(&99u16.to_le_bytes());
+        assert_eq!(
+            WorldReplayer2d::from_bytes(&bad_ver).unwrap_err(),
+            PhysicsError::BinarySchema
+        );
+
+        // Unknown header flags
+        let mut bad_flags = bytes_a.clone();
+        bad_flags[13..17].copy_from_slice(&(1u32 << 31).to_le_bytes());
+        assert_eq!(
+            WorldReplayer2d::from_bytes(&bad_flags).unwrap_err(),
+            PhysicsError::BinarySchema
+        );
+
+        // Trailing garbage byte
+        let mut trailing = bytes_a.clone();
+        trailing.push(0x42);
+        assert_eq!(
+            WorldReplayer2d::from_bytes(&trailing).unwrap_err(),
+            PhysicsError::BinaryMalformed
+        );
+
+        // Missing keyframe: archive with zero keyframes fails atomically on restore_frame
+        let no_kf_archive = RecordingArchive {
+            world_kind: baryx::foundation::binary::WorldKind::World2d,
+            fixed_dt: dt,
+            label: "no-kf".to_string(),
+            frames: vec![baryx::recording::RecordingFrame::new(0, [0x11; 32])],
+        };
+        let mut no_kf_bytes = Vec::new();
+        encode_recording(&no_kf_archive, &mut no_kf_bytes).unwrap();
+        let rep_no_kf = WorldReplayer2d::from_bytes(&no_kf_bytes).unwrap();
+        assert_eq!(
+            rep_no_kf.restore_frame(0, &mut target),
+            Err(PhysicsError::BinaryMalformed)
+        );
+        assert_eq!(
+            target.canonical_digest(DigestMode::ExactInternal).unwrap(),
+            before_digest
+        );
+
+        // Compressor bomb rejection
+        let mut compressed = Vec::new();
+        compress_block(&vec![0x33u8; 4096], &mut compressed).unwrap();
+        let mut out = vec![9, 9];
+        assert_eq!(
+            decompress_block(&compressed, 512, &mut out),
+            Err(PhysicsError::CapacityExceeded)
+        );
+        assert_eq!(out, vec![9, 9]);
+        let _ = decode_recording_owned(&bytes_a, RecordingLimits::default()).unwrap();
+    }
+}
+
+#[cfg(feature = "3d")]
+mod v2_recording_3d_tests {
+    use super::*;
+    use baryx::core::rollback::DigestMode;
+    use baryx::d3::prelude as d3;
+    use baryx::recording::{
+        RECORDING_V2_SCHEMA_MAJOR, RecordedCommand3d, RecordingEncodeOptions, StreamChunkConfig,
+        StreamingRecordingReader, StreamingWorldRecorder3d, WorldRecorder3d, WorldReplayer3d,
+        decode_recording_owned,
+    };
+    use std::io::Cursor;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static CLOCK_3D: AtomicU64 = AtomicU64::new(2_000_000);
+    fn test_clock_3d() -> u64 {
+        CLOCK_3D.fetch_add(20_000, Ordering::Relaxed)
+    }
+
+    fn build_3d_arena() -> (d3::World3d, d3::BodyId, d3::BodyId, d3::BodyId) {
+        let mut world = d3::World3d::new();
+        world.set_profile_clock(Some(test_clock_3d));
+
+        let ground = world
+            .create_body(d3::BodyDesc3d::static_at(d3::Vec3::new(0.0, -0.5, 0.0)))
+            .unwrap();
+        world
+            .attach_shape(
+                ground,
+                d3::ShapeDesc3d::new(d3::Shape3d::Box(
+                    d3::Box3d::try_new(d3::Vec3::new(20.0, 0.5, 20.0)).unwrap(),
+                )),
+            )
+            .unwrap();
+
+        let anchor = world
+            .create_body(d3::BodyDesc3d::dynamic_at(d3::Vec3::new(-2.0, 1.0, 0.0)))
+            .unwrap();
+        world
+            .attach_shape(
+                anchor,
+                d3::ShapeDesc3d::new(d3::Shape3d::Box(
+                    d3::Box3d::try_new(d3::Vec3::splat(0.45)).unwrap(),
+                )),
+            )
+            .unwrap();
+
+        let linked = world
+            .create_body(d3::BodyDesc3d::dynamic_at(d3::Vec3::new(-0.8, 1.0, 0.0)))
+            .unwrap();
+        world
+            .attach_shape(
+                linked,
+                d3::ShapeDesc3d::new(d3::Shape3d::Sphere(d3::Sphere3d::try_new(0.4).unwrap())),
+            )
+            .unwrap();
+
+        let mut j = d3::JointDesc3d::new(
+            anchor,
+            linked,
+            d3::JointFrame3d {
+                local_anchor_a: d3::Vec3::new(0.6, 0.0, 0.0),
+                local_anchor_b: d3::Vec3::new(-0.6, 0.0, 0.0),
+                local_rot_a: d3::Quat::IDENTITY,
+                local_rot_b: d3::Quat::IDENTITY,
+            },
+            d3::JointKind3d::Spherical,
+        );
+        j.break_force = Some(200.0);
+        world.create_joint(j).unwrap();
+
+        let runner = world
+            .create_body(d3::BodyDesc3d::dynamic_at(d3::Vec3::new(2.0, 0.6, 0.0)))
+            .unwrap();
+        world
+            .attach_shape(
+                runner,
+                d3::ShapeDesc3d::new(d3::Shape3d::Capsule(
+                    d3::Capsule3d::try_vertical(0.3, 0.25).unwrap(),
+                )),
+            )
+            .unwrap();
+
+        (world, ground, anchor, runner)
+    }
+
+    #[test]
+    fn sparse_1000_frame_3d_command_stream_random_seek_0_bit_parity_and_streaming() {
+        let dt = 1.0 / 60.0;
+        let (mut world, ground, anchor, runner) = build_3d_arena();
+        let mut recorder = WorldRecorder3d::try_new(dt, "v2-3d-1000")
+            .unwrap()
+            .with_keyframe_interval(100)
+            .with_profile_capture(true);
+
+        recorder.record_frame(&world, Some("t0")).unwrap();
+
+        let mut expected_digests = Vec::with_capacity(1000);
+        expected_digests.push(world.state_digest(DigestMode::ExactInternal).unwrap());
+
+        let mut spawned: Vec<d3::BodyId> = Vec::new();
+        for tick in 1..1000u64 {
+            let mut cmds = Vec::new();
+            if tick % 50 == 10 {
+                let x = -3.0 + ((tick % 7) as f32) * 0.9;
+                cmds.push(RecordedCommand3d::CreateBody {
+                    desc: d3::BodyDesc3d::dynamic_at(d3::Vec3::new(x, 3.0, 0.5)),
+                    shapes: vec![d3::ShapeDesc3d::new(d3::Shape3d::Box(
+                        d3::Box3d::try_new(d3::Vec3::splat(0.35)).unwrap(),
+                    ))],
+                });
+            }
+            if tick % 100 == 70 && !spawned.is_empty() {
+                let victim = spawned.remove(0);
+                cmds.push(RecordedCommand3d::DestroyBody { body_id: victim });
+            }
+            if tick % 20 == 0 {
+                cmds.push(RecordedCommand3d::ApplyForce {
+                    body_id: runner,
+                    force: d3::Vec3::new(if tick % 40 == 0 { 15.0 } else { -15.0 }, 0.0, 4.0),
+                });
+                cmds.push(RecordedCommand3d::ApplyTorque {
+                    body_id: runner,
+                    torque: d3::Vec3::new(0.0, 2.0, 0.0),
+                });
+            }
+            if tick == 140 {
+                cmds.push(RecordedCommand3d::ApplyImpulseAtPoint {
+                    body_id: anchor,
+                    impulse: d3::Vec3::new(-45.0, 20.0, 5.0),
+                    point: d3::Vec3::new(-1.8, 1.2, 0.1),
+                });
+            }
+            if tick == 320 {
+                cmds.push(RecordedCommand3d::SetTransform {
+                    body_id: runner,
+                    position: d3::Vec3::new(2.5, 2.0, -1.0),
+                    rotation: d3::Quat::from_axis_angle(d3::Vec3::Y, 0.5),
+                });
+                cmds.push(RecordedCommand3d::SetVelocity {
+                    body_id: runner,
+                    linear: d3::Vec3::new(-1.0, 0.25, 0.5),
+                    angular: d3::Vec3::new(0.2, -0.3, 0.1),
+                });
+            }
+            if tick == 520 {
+                cmds.push(RecordedCommand3d::ApplyAngularImpulse {
+                    body_id: anchor,
+                    impulse: d3::Vec3::new(0.5, 1.2, -0.4),
+                });
+            }
+            if tick == 640 && spawned.len() >= 2 {
+                let mut jd = d3::JointDesc3d::new(
+                    spawned[0],
+                    spawned[1],
+                    d3::JointFrame3d::default(),
+                    d3::JointKind3d::Distance(0.5, 1.5),
+                );
+                jd.break_force = Some(250.0);
+                cmds.push(RecordedCommand3d::CreateJoint { desc: jd });
+            }
+            if tick % 125 == 0 {
+                cmds.push(RecordedCommand3d::Custom {
+                    tag: 0x3D01,
+                    payload: tick.to_le_bytes().to_vec(),
+                });
+            }
+
+            let created_before = world.body_count();
+            recorder
+                .step_and_record_with_custom(&mut world, &cmds, None, |w, tag, _| {
+                    assert_eq!(tag, 0x3D01);
+                    w.apply_impulse(runner, d3::Vec3::new(0.0, 1.0, 0.0))
+                })
+                .unwrap();
+
+            if world.body_count() > created_before {
+                let mut newest: Option<d3::BodyId> = None;
+                world.visit_bodies(|id, _| {
+                    if id != ground
+                        && id != anchor
+                        && id != runner
+                        && !spawned.contains(&id)
+                        && id.index >= 4
+                    {
+                        newest = Some(id);
+                    }
+                });
+                if let Some(id) = newest {
+                    spawned.push(id);
+                }
+            }
+            expected_digests.push(world.state_digest(DigestMode::ExactInternal).unwrap());
+        }
+
+        assert_eq!(recorder.frame_count(), 1000);
+        let raw_bytes = recorder.to_bytes().unwrap();
+        let mut comp_bytes = Vec::new();
+        recorder
+            .encode_with_options(
+                RecordingEncodeOptions {
+                    compress: true,
+                    force_v2: true,
+                },
+                &mut comp_bytes,
+            )
+            .unwrap();
+        assert!(comp_bytes.len() < raw_bytes.len());
+
+        let rep_comp = WorldReplayer3d::from_bytes(&comp_bytes).unwrap();
+        assert_eq!(rep_comp.header().schema_major, RECORDING_V2_SCHEMA_MAJOR);
+        let kf_count = (0..1000)
+            .filter(|&i| rep_comp.frame(i).unwrap().world_state.is_some())
+            .count();
+        assert_eq!(kf_count, 10);
+
+        let prof = rep_comp.frame(750).unwrap().profile.unwrap();
+        assert!(prof.body_count >= 4);
+        assert!(prof.total_us > 0);
+
+        let seek_targets = [
+            0usize, 1, 33, 99, 100, 101, 140, 222, 320, 499, 500, 520, 640, 750, 899, 999, 77,
+        ];
+        let mut probe = d3::World3d::new();
+        for &idx in &seek_targets {
+            let tick = rep_comp
+                .restore_frame_with_custom_handler(idx, &mut probe, |w, tag, _| {
+                    assert_eq!(tag, 0x3D01);
+                    w.apply_impulse(runner, d3::Vec3::new(0.0, 1.0, 0.0))
+                })
+                .unwrap();
+            assert_eq!(tick, idx as u64);
+            assert_eq!(
+                probe.state_digest(DigestMode::ExactInternal).unwrap(),
+                expected_digests[idx],
+                "3D 0-bit parity mismatch at frame {idx}"
+            );
+        }
+    }
+
+    #[test]
+    fn streaming_chunked_3d_roundtrip_and_corrupted_chunk_rejection() {
+        let dt = 1.0 / 60.0;
+        let (mut w, _, _, runner) = build_3d_arena();
+        let mut stream_buf = Vec::new();
+        let mut writer = StreamingWorldRecorder3d::try_new(
+            &mut stream_buf,
+            dt,
+            "stream-3d",
+            StreamChunkConfig {
+                frames_per_chunk: 5,
+                max_chunk_bytes: 1 << 20,
+                compress: true,
+            },
+        )
+        .unwrap()
+        .with_keyframe_interval(10)
+        .with_profile_capture(true);
+
+        writer.record_frame(&w, &[], Some("start")).unwrap();
+        let mut digests = vec![w.state_digest(DigestMode::ExactInternal).unwrap()];
+        for tick in 1..25u64 {
+            let cmds = if tick % 4 == 0 {
+                vec![RecordedCommand3d::ApplyImpulse {
+                    body_id: runner,
+                    impulse: d3::Vec3::new(0.5, 0.25, 0.0),
+                }]
+            } else {
+                Vec::new()
+            };
+            writer.step_and_record(&mut w, &cmds, None).unwrap();
+            digests.push(w.state_digest(DigestMode::ExactInternal).unwrap());
+        }
+        writer.finish().unwrap();
+
+        // Stream read incrementally via std::io::Read
+        let reader =
+            StreamingRecordingReader::new(Cursor::new(&stream_buf), RecordingLimits::default())
+                .unwrap();
+        let decoded = reader.read_all().unwrap();
+        assert_eq!(decoded.archive.frames.len(), 25);
+        assert_eq!(decoded.archive.label, "stream-3d");
+
+        let replayer = WorldReplayer3d::from_decoded(decoded, RecordingLimits::default()).unwrap();
+        let mut probe = d3::World3d::new();
+        for idx in [0usize, 7, 10, 19, 24] {
+            assert_eq!(replayer.restore_frame(idx, &mut probe).unwrap(), idx as u64);
+            assert_eq!(
+                probe.state_digest(DigestMode::ExactInternal).unwrap(),
+                digests[idx]
+            );
+        }
+
+        // Corrupted byte inside a chunk must fail verification.
+        let mut corrupted = stream_buf.clone();
+        let mid = corrupted.len() / 2;
+        corrupted[mid] ^= 0x10;
+        assert!(decode_recording_owned(&corrupted, RecordingLimits::default()).is_err());
+
+        // Truncating EOS footer must fail with BinaryMalformed.
+        assert_eq!(
+            decode_recording_owned(
+                &stream_buf[..stream_buf.len() - 10],
+                RecordingLimits::default()
+            ),
+            Err(PhysicsError::BinaryMalformed)
+        );
+
+        // Trailing garbage after EOS footer must fail.
+        let mut with_trailer = stream_buf.clone();
+        with_trailer.push(0x99);
+        assert_eq!(
+            decode_recording_owned(&with_trailer, RecordingLimits::default()),
+            Err(PhysicsError::BinaryMalformed)
+        );
+    }
+}

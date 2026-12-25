@@ -68,3 +68,24 @@ path = "fuzz_targets/gjk_epa_clouds.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "baryxrec_decode"
+path = "fuzz_targets/baryxrec_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "baryxdlt_decode"
+path = "fuzz_targets/baryxdlt_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "baryxvhc_decode"
+path = "fuzz_targets/baryxvhc_decode.rs"
+test = false
+doc = false
+bench = false

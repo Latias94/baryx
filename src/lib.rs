@@ -84,10 +84,21 @@
 #![doc(html_favicon_url = "https://frankorz.com/baryx/mark.svg")]
 #![forbid(unsafe_code)]
 
+extern crate alloc;
+#[cfg(feature = "std")]
+extern crate std;
+
 pub use baryx_core as core;
 pub use baryx_foundation as foundation;
 
-/// Offline deterministic `BARYXREC` v1 recording, keyframe seeking, and dual-peer 1-ULP diffing.
+/// Incremental quantized delta snapshots (`BARYXDLT` v1) wired to 2D and 3D worlds.
+pub mod delta;
+
+/// Live Inspector deterministic JSON frame protocol and `std`-gated zero-dep WebSocket bridge.
+pub mod live_inspector;
+
+/// Offline deterministic `BARYXREC` v1/v2 & streaming `BARYXSTR` recording, command-stream
+/// replay, keyframe seeking, and dual-peer 1-ULP diffing.
 pub mod recording;
 
 /// 2D rigid-body physics and geometry re-exports.

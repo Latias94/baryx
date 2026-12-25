@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::io::Cursor;
 use std::sync::Arc;
 
 use baryx_2d::World2d;
@@ -9,9 +10,23 @@ use baryx_3d::{
     BodyDesc3d, Box3d, Capsule3d, ConvexHull3d, CookedMeshBlob, Cylinder3d, Quat, Shape3d,
     ShapeDesc3d, Sphere3d, Transform3, TriMesh3d, Vec3, World3d,
 };
-use baryx_foundation::simd::SimdMode;
+use baryx_foundation::{
+    binary::{
+        BinaryLimits, BodyDelta2d, BodyDelta3d, BodyDeltaFlags, ChunkedRecordingDecoder,
+        DeltaFrame2d, DeltaFrame3d, DeltaLimits, DeltaPosition2d, DeltaPosition3d,
+        DeltaQuantConfig, DeltaRotation3d, QuatPrecision, RecordingArchive, RecordingEncodeOptions,
+        RecordingFrame, RecordingLimits, RecordingStepProfile, StreamChunkConfig,
+        StreamingRecordingReader, StreamingRecordingWriter, WorldKind, decode_delta_2d,
+        decode_delta_3d, decode_delta_header, decode_recording, decode_recording_owned,
+        decompress_block, encode_delta_2d, encode_delta_3d, encode_recording,
+        encode_recording_with_options,
+    },
+    id::BodyId,
+    math::{Rot2, Vec2},
+    simd::SimdMode,
+};
 use baryx_geom3d::{closest_points, collide_convex_gjk_epa, collide_shapes_3d};
-use baryx_vhacd::{FillMode, VhacdParams, decompose_mesh};
+use baryx_vhacd::{CookedCompoundBlob, FillMode, VhacdParams, decompose_mesh};
 
 /// Simple deterministic SplitMix64 generator for seed-corpus mutation outside `cargo-fuzz`.
 #[derive(Copy, Clone, Debug)]
@@ -189,6 +204,91 @@ pub fn fuzz_gjk_epa_clouds(data: &[u8]) {
     }
 }
 
+/// Fuzz target 6: untrusted `BARYXREC` v1/v2, `BXLZ` compressed blocks, and `BARYXSTR` chunked streams.
+pub fn fuzz_baryxrec_decode(data: &[u8]) {
+    let limits = RecordingLimits {
+        max_frames: 4096,
+        max_total_bytes: 2 << 20,
+        binary_limits: BinaryLimits {
+            max_total_bytes: 1 << 20,
+            ..BinaryLimits::default()
+        },
+    };
+    let _ = decode_recording(data, limits);
+    if let Ok(decoded) = decode_recording_owned(data, limits) {
+        let mut re_raw = Vec::new();
+        let _ = encode_recording(&decoded.archive, &mut re_raw);
+        let mut re_comp = Vec::new();
+        if encode_recording_with_options(
+            &decoded.archive,
+            RecordingEncodeOptions {
+                compress: true,
+                force_v2: true,
+            },
+            &mut re_comp,
+        )
+        .is_ok()
+        {
+            let round = decode_recording_owned(&re_comp, limits).unwrap();
+            assert_eq!(round.archive, decoded.archive);
+        }
+    }
+    let _ = ChunkedRecordingDecoder::decode_all(data, limits);
+    if let Ok(mut reader) = StreamingRecordingReader::new(Cursor::new(data), limits) {
+        while let Ok(Some(_)) = reader.next_frame() {}
+    }
+    let mut decompressed = Vec::new();
+    let _ = decompress_block(data, 512 << 10, &mut decompressed);
+}
+
+/// Fuzz target 7: untrusted `BARYXDLT` v1 incremental delta bytes (2D & 3D) with canonical re-encode.
+pub fn fuzz_baryxdlt_decode(data: &[u8]) {
+    let limits = DeltaLimits {
+        max_bodies: 4096,
+        max_removed: 4096,
+        max_total_bytes: 1 << 20,
+    };
+    let _ = decode_delta_header(data, limits);
+    if let Ok(frame2) = decode_delta_2d(data, limits) {
+        let mut re = Vec::new();
+        encode_delta_2d(&frame2, &mut re).unwrap();
+        assert_eq!(re.as_slice(), data);
+    }
+    if let Ok(frame3) = decode_delta_3d(data, limits) {
+        let mut re = Vec::new();
+        encode_delta_3d(&frame3, &mut re).unwrap();
+        assert_eq!(re.as_slice(), data);
+    }
+}
+
+/// Fuzz target 8: untrusted `BARYXVHC` v1 cooked compound convex decomposition cache blobs.
+pub fn fuzz_baryxvhc_decode(data: &[u8]) {
+    if let Ok(output) = CookedCompoundBlob::decode_bytes(data) {
+        assert!(!output.hulls.is_empty());
+        if let Ok(recooked) = CookedCompoundBlob::encode(&output) {
+            let _ = recooked.decode();
+        }
+    }
+}
+
+fn mutate_and_fuzz(seed: &[u8], rng: &mut SeedRng, f: impl Fn(&[u8])) {
+    f(&[]);
+    f(seed);
+    for i in 0..128 {
+        let mut mutated = seed.to_vec();
+        if i % 3 == 0 && !mutated.is_empty() {
+            let cut = (rng.next_u64() as usize) % mutated.len();
+            mutated.truncate(cut);
+        } else if !mutated.is_empty() {
+            for _ in 0..4 {
+                let idx = (rng.next_u64() as usize) % mutated.len();
+                mutated[idx] ^= (rng.next_u64() & 0xFF) as u8;
+            }
+        }
+        f(&mutated);
+    }
+}
+
 /// Generates valid mutated seed payloads for `baryxwld_decode` deterministic harness.
 pub fn run_seed_harness_baryxwld() {
     let mut w = World3d::new();
@@ -202,22 +302,8 @@ pub fn run_seed_harness_baryxwld() {
     let mut seed = Vec::new();
     w.encode_binary_state(&mut seed).unwrap();
 
-    fuzz_baryxwld_decode(&[]);
-    fuzz_baryxwld_decode(&seed);
     let mut rng = SeedRng(0x5EED_0001);
-    for i in 0..128 {
-        let mut mutated = seed.clone();
-        if i % 3 == 0 && !mutated.is_empty() {
-            let cut = (rng.next_u64() as usize) % mutated.len();
-            mutated.truncate(cut);
-        } else if !mutated.is_empty() {
-            for _ in 0..4 {
-                let idx = (rng.next_u64() as usize) % mutated.len();
-                mutated[idx] ^= (rng.next_u64() & 0xFF) as u8;
-            }
-        }
-        fuzz_baryxwld_decode(&mutated);
-    }
+    mutate_and_fuzz(&seed, &mut rng, fuzz_baryxwld_decode);
 }
 
 /// Generates valid mutated seed payloads for `baryxmsh_decode` deterministic harness.
@@ -235,22 +321,8 @@ pub fn run_seed_harness_baryxmsh() {
     let blob = CookedMeshBlob::cook(&mesh);
     let seed = blob.to_bytes().to_vec();
 
-    fuzz_baryxmsh_decode(&[]);
-    fuzz_baryxmsh_decode(&seed);
     let mut rng = SeedRng(0x5EED_0002);
-    for i in 0..128 {
-        let mut mutated = seed.clone();
-        if i % 3 == 0 && !mutated.is_empty() {
-            let cut = (rng.next_u64() as usize) % mutated.len();
-            mutated.truncate(cut);
-        } else if !mutated.is_empty() {
-            for _ in 0..4 {
-                let idx = (rng.next_u64() as usize) % mutated.len();
-                mutated[idx] ^= (rng.next_u64() & 0xFF) as u8;
-            }
-        }
-        fuzz_baryxmsh_decode(&mutated);
-    }
+    mutate_and_fuzz(&seed, &mut rng, fuzz_baryxmsh_decode);
 }
 
 /// Deterministic seed harness for `convex_hull_points`.
@@ -283,6 +355,193 @@ pub fn run_seed_harness_gjk_epa() {
     }
 }
 
+/// Deterministic seed harness for `baryxrec_decode` (v1, v2, compressed, and chunked streaming).
+pub fn run_seed_harness_baryxrec() {
+    let profile = RecordingStepProfile {
+        broadphase_us: 15,
+        narrowphase_us: 25,
+        solver_us: 60,
+        total_us: 110,
+        body_count: 8,
+        awake_count: 6,
+        sleeping_count: 2,
+        contact_count: 10,
+        joint_count: 2,
+        extension_count: 0,
+        max_penetration_m: 0.001,
+        max_contact_impulse: 4.5,
+    };
+    let v1 = RecordingArchive {
+        world_kind: WorldKind::World3d,
+        fixed_dt: 1.0 / 60.0,
+        label: "seed-v1".into(),
+        frames: vec![RecordingFrame {
+            tick: 0,
+            digest: [0x11; 32],
+            world_state: Some(vec![1, 2, 3, 4]),
+            note: Some("init".into()),
+            commands: None,
+            profile: None,
+        }],
+    };
+    let v2 = RecordingArchive {
+        world_kind: WorldKind::World2d,
+        fixed_dt: 1.0 / 60.0,
+        label: "seed-v2".into(),
+        frames: vec![
+            RecordingFrame {
+                tick: 0,
+                digest: [0x22; 32],
+                world_state: Some(vec![0xAA; 128]),
+                note: Some("kf0".into()),
+                commands: Some(vec![1, 2, 3, 4]),
+                profile: Some(profile),
+            },
+            RecordingFrame {
+                tick: 1,
+                digest: [0x33; 32],
+                world_state: None,
+                note: None,
+                commands: Some(vec![5, 6, 7, 8]),
+                profile: Some(profile),
+            },
+        ],
+    };
+
+    let mut seed_v1 = Vec::new();
+    encode_recording(&v1, &mut seed_v1).unwrap();
+    let mut seed_v2_comp = Vec::new();
+    encode_recording_with_options(
+        &v2,
+        RecordingEncodeOptions {
+            compress: true,
+            force_v2: true,
+        },
+        &mut seed_v2_comp,
+    )
+    .unwrap();
+
+    let mut stream_bytes = Vec::new();
+    let mut sw = StreamingRecordingWriter::try_new(
+        &mut stream_bytes,
+        WorldKind::World2d,
+        1.0 / 60.0,
+        "seed-stream",
+        StreamChunkConfig {
+            frames_per_chunk: 1,
+            max_chunk_bytes: 1 << 16,
+            compress: true,
+        },
+    )
+    .unwrap();
+    for frame in v2.frames {
+        sw.write_frame(frame).unwrap();
+    }
+    sw.finish().unwrap();
+
+    let mut rng = SeedRng(0x5EED_0006);
+    mutate_and_fuzz(&seed_v1, &mut rng, fuzz_baryxrec_decode);
+    mutate_and_fuzz(&seed_v2_comp, &mut rng, fuzz_baryxrec_decode);
+    mutate_and_fuzz(&stream_bytes, &mut rng, fuzz_baryxrec_decode);
+}
+
+/// Deterministic seed harness for `baryxdlt_decode`.
+pub fn run_seed_harness_baryxdlt() {
+    let f2 = DeltaFrame2d {
+        world_kind: WorldKind::World2d,
+        quant: DeltaQuantConfig::default(),
+        base_tick: 10,
+        target_tick: 11,
+        bodies: vec![BodyDelta2d {
+            body_id: BodyId::from_raw(1, 1),
+            position: Some(DeltaPosition2d::Relative([16, -32])),
+            rotation: Some(Rot2::from_radians(0.5)),
+            linear_velocity: Some(Vec2::new(1.25, -0.5)),
+            angular_velocity: Some(0.25),
+            flags: BodyDeltaFlags {
+                went_to_sleep: false,
+                woke_up: true,
+                teleported: false,
+            },
+        }],
+        removed_bodies: vec![BodyId::from_raw(4, 1)],
+    };
+    let f3 = DeltaFrame3d {
+        world_kind: WorldKind::World3d,
+        quant: DeltaQuantConfig {
+            position_frac_bits: 16,
+            velocity_frac_bits: 12,
+            quat_precision: QuatPrecision::Bits64,
+        },
+        base_tick: 20,
+        target_tick: 21,
+        bodies: vec![BodyDelta3d {
+            body_id: BodyId::from_raw(2, 1),
+            position: Some(DeltaPosition3d::Absolute([1000, -2000, 3000])),
+            rotation: Some(
+                DeltaRotation3d::from_quat(
+                    Quat::from_axis_angle(Vec3::Y, 0.75),
+                    QuatPrecision::Bits64,
+                )
+                .unwrap(),
+            ),
+            linear_velocity: Some(Vec3::new(0.5, -1.0, 2.0)),
+            angular_velocity: Some(Vec3::new(0.1, 0.2, 0.3)),
+            flags: BodyDeltaFlags::default(),
+        }],
+        removed_bodies: vec![BodyId::from_raw(9, 1)],
+    };
+
+    let mut b2 = Vec::new();
+    encode_delta_2d(&f2, &mut b2).unwrap();
+    let mut b3 = Vec::new();
+    encode_delta_3d(&f3, &mut b3).unwrap();
+
+    let mut rng = SeedRng(0x5EED_0007);
+    mutate_and_fuzz(&b2, &mut rng, fuzz_baryxdlt_decode);
+    mutate_and_fuzz(&b3, &mut rng, fuzz_baryxdlt_decode);
+}
+
+/// Deterministic seed harness for `baryxvhc_decode`.
+pub fn run_seed_harness_baryxvhc() {
+    let verts = vec![
+        Vec3::new(-1.0, -1.0, -1.0),
+        Vec3::new(1.0, -1.0, -1.0),
+        Vec3::new(1.0, 1.0, -1.0),
+        Vec3::new(-1.0, 1.0, -1.0),
+        Vec3::new(-1.0, -1.0, 1.0),
+        Vec3::new(1.0, -1.0, 1.0),
+        Vec3::new(1.0, 1.0, 1.0),
+        Vec3::new(-1.0, 1.0, 1.0),
+    ];
+    let tris = vec![
+        [0, 2, 1],
+        [0, 3, 2],
+        [4, 5, 6],
+        [4, 6, 7],
+        [0, 1, 5],
+        [0, 5, 4],
+        [2, 3, 7],
+        [2, 7, 6],
+        [0, 4, 7],
+        [0, 7, 3],
+        [1, 2, 6],
+        [1, 6, 5],
+    ];
+    let params = VhacdParams {
+        resolution: 16,
+        max_voxels: 16 * 16 * 16,
+        max_convex_hulls: 4,
+        max_recursion_depth: 2,
+        ..Default::default()
+    };
+    let out = decompose_mesh(&verts, &tris, &params).unwrap();
+    let blob = CookedCompoundBlob::encode(&out).unwrap();
+
+    let mut rng = SeedRng(0x5EED_0008);
+    mutate_and_fuzz(blob.as_bytes(), &mut rng, fuzz_baryxvhc_decode);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -294,5 +553,8 @@ mod tests {
         run_seed_harness_convex_hull();
         run_seed_harness_vhacd();
         run_seed_harness_gjk_epa();
+        run_seed_harness_baryxrec();
+        run_seed_harness_baryxdlt();
+        run_seed_harness_baryxvhc();
     }
 }
