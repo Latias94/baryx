@@ -176,6 +176,30 @@ pub struct BodyDeltaFlags {
     pub teleported: bool,
 }
 
+/// Checked dyadic quantization verifying the scaled finite value fits strictly within
+/// `i64::MIN..=i64::MAX` (`[-2^63, 2^63)`) before invoking [`quantize_dyadic_i64`].
+///
+/// Returns [`PhysicsError::NonFinite`] for `NaN`/infinities, [`PhysicsError::InvalidParameter`]
+/// when `frac_bits > MAX_POSITION_FRAC_BITS`, and [`PhysicsError::CapacityExceeded`] when the
+/// scaled finite value exceeds the signed 64-bit dyadic lattice range instead of saturating.
+#[inline]
+fn checked_quantize_dyadic_i64(value: f64, frac_bits: u8) -> Result<i64, PhysicsError> {
+    if !value.is_finite() {
+        return Err(PhysicsError::NonFinite);
+    }
+    if frac_bits > MAX_POSITION_FRAC_BITS {
+        return Err(PhysicsError::InvalidParameter);
+    }
+    const LIMIT: f64 = 9_223_372_036_854_775_808.0; // 2^63
+    let fb = u32::from(frac_bits);
+    let scale = f64::from_bits(u64::from(1023 + fb) << 52);
+    let scaled = value * scale;
+    if !scaled.is_finite() || scaled >= LIMIT || scaled < -LIMIT {
+        return Err(PhysicsError::CapacityExceeded);
+    }
+    Ok(quantize_dyadic_i64(value, fb))
+}
+
 /// Quantized 2D dyadic position payload (either absolute or relative to a baseline lattice point).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DeltaPosition2d {
@@ -187,48 +211,46 @@ pub enum DeltaPosition2d {
 
 impl DeltaPosition2d {
     /// Quantizes an absolute `Vec2` onto the dyadic lattice with `frac_bits`.
+    ///
+    /// Returns [`PhysicsError::NonFinite`] on non-finite coordinates,
+    /// [`PhysicsError::InvalidParameter`] if `frac_bits > MAX_POSITION_FRAC_BITS`, or
+    /// [`PhysicsError::CapacityExceeded`] if any scaled coordinate exceeds `i64::MIN..=i64::MAX`.
     #[inline]
     pub fn absolute_vec2(p: Vec2, frac_bits: u8) -> Result<Self, PhysicsError> {
         Self::absolute_dvec2(DVec2::new(f64::from(p.x), f64::from(p.y)), frac_bits)
     }
 
     /// Quantizes an absolute `DVec2` onto the dyadic lattice with `frac_bits`.
+    ///
+    /// Returns [`PhysicsError::NonFinite`] on non-finite coordinates,
+    /// [`PhysicsError::InvalidParameter`] if `frac_bits > MAX_POSITION_FRAC_BITS`, or
+    /// [`PhysicsError::CapacityExceeded`] if any scaled coordinate exceeds `i64::MIN..=i64::MAX`.
     #[inline]
     pub fn absolute_dvec2(p: DVec2, frac_bits: u8) -> Result<Self, PhysicsError> {
-        if !p.x.is_finite() || !p.y.is_finite() {
-            return Err(PhysicsError::NonFinite);
-        }
-        let fb = u32::from(frac_bits.min(MAX_POSITION_FRAC_BITS));
         Ok(Self::Absolute([
-            quantize_dyadic_i64(p.x, fb),
-            quantize_dyadic_i64(p.y, fb),
+            checked_quantize_dyadic_i64(p.x, frac_bits)?,
+            checked_quantize_dyadic_i64(p.y, frac_bits)?,
         ]))
     }
 
     /// Quantizes the signed lattice delta from `base` to `current`.
     ///
-    /// Falls back to [`Self::Absolute`] if the signed difference would overflow `i64`.
+    /// Validates that both `base` and `current` fit strictly inside the `i64` dyadic lattice
+    /// range (returning [`PhysicsError::CapacityExceeded`] rather than silently saturating), and
+    /// falls back to [`Self::Absolute`] if the signed difference would overflow `i64`.
     #[inline]
     pub fn relative_dvec2(
         base: DVec2,
         current: DVec2,
         frac_bits: u8,
     ) -> Result<Self, PhysicsError> {
-        if !base.x.is_finite()
-            || !base.y.is_finite()
-            || !current.x.is_finite()
-            || !current.y.is_finite()
-        {
-            return Err(PhysicsError::NonFinite);
-        }
-        let fb = u32::from(frac_bits.min(MAX_POSITION_FRAC_BITS));
         let b = [
-            quantize_dyadic_i64(base.x, fb),
-            quantize_dyadic_i64(base.y, fb),
+            checked_quantize_dyadic_i64(base.x, frac_bits)?,
+            checked_quantize_dyadic_i64(base.y, frac_bits)?,
         ];
         let c = [
-            quantize_dyadic_i64(current.x, fb),
-            quantize_dyadic_i64(current.y, fb),
+            checked_quantize_dyadic_i64(current.x, frac_bits)?,
+            checked_quantize_dyadic_i64(current.y, frac_bits)?,
         ];
         match (c[0].checked_sub(b[0]), c[1].checked_sub(b[1])) {
             (Some(dx), Some(dy)) => Ok(Self::Relative([dx, dy])),
@@ -237,18 +259,22 @@ impl DeltaPosition2d {
     }
 
     /// Applies this quantized position (relative to `base` when [`Self::Relative`]) into a `DVec2`.
+    ///
+    /// Returns [`PhysicsError::InvalidParameter`] if `frac_bits > MAX_POSITION_FRAC_BITS`,
+    /// [`PhysicsError::NonFinite`] if a relative `base` is non-finite, or
+    /// [`PhysicsError::CapacityExceeded`] if a relative `base` exceeds the `i64` dyadic lattice.
     #[inline]
     pub fn resolve_dvec2(self, base: DVec2, frac_bits: u8) -> Result<DVec2, PhysicsError> {
-        let fb = u32::from(frac_bits.min(MAX_POSITION_FRAC_BITS));
+        if frac_bits > MAX_POSITION_FRAC_BITS {
+            return Err(PhysicsError::InvalidParameter);
+        }
+        let fb = u32::from(frac_bits);
         let q = match self {
             Self::Absolute(q) => q,
             Self::Relative(d) => {
-                if !base.x.is_finite() || !base.y.is_finite() {
-                    return Err(PhysicsError::NonFinite);
-                }
                 let b = [
-                    quantize_dyadic_i64(base.x, fb),
-                    quantize_dyadic_i64(base.y, fb),
+                    checked_quantize_dyadic_i64(base.x, frac_bits)?,
+                    checked_quantize_dyadic_i64(base.y, frac_bits)?,
                 ];
                 [
                     b[0].checked_add(d[0])
@@ -287,6 +313,10 @@ pub enum DeltaPosition3d {
 
 impl DeltaPosition3d {
     /// Quantizes an absolute `Vec3` onto the dyadic lattice with `frac_bits`.
+    ///
+    /// Returns [`PhysicsError::NonFinite`] on non-finite coordinates,
+    /// [`PhysicsError::InvalidParameter`] if `frac_bits > MAX_POSITION_FRAC_BITS`, or
+    /// [`PhysicsError::CapacityExceeded`] if any scaled coordinate exceeds `i64::MIN..=i64::MAX`.
     #[inline]
     pub fn absolute_vec3(p: Vec3, frac_bits: u8) -> Result<Self, PhysicsError> {
         Self::absolute_dvec3(
@@ -296,47 +326,39 @@ impl DeltaPosition3d {
     }
 
     /// Quantizes an absolute `DVec3` onto the dyadic lattice with `frac_bits`.
+    ///
+    /// Returns [`PhysicsError::NonFinite`] on non-finite coordinates,
+    /// [`PhysicsError::InvalidParameter`] if `frac_bits > MAX_POSITION_FRAC_BITS`, or
+    /// [`PhysicsError::CapacityExceeded`] if any scaled coordinate exceeds `i64::MIN..=i64::MAX`.
     #[inline]
     pub fn absolute_dvec3(p: DVec3, frac_bits: u8) -> Result<Self, PhysicsError> {
-        if !p.x.is_finite() || !p.y.is_finite() || !p.z.is_finite() {
-            return Err(PhysicsError::NonFinite);
-        }
-        let fb = u32::from(frac_bits.min(MAX_POSITION_FRAC_BITS));
         Ok(Self::Absolute([
-            quantize_dyadic_i64(p.x, fb),
-            quantize_dyadic_i64(p.y, fb),
-            quantize_dyadic_i64(p.z, fb),
+            checked_quantize_dyadic_i64(p.x, frac_bits)?,
+            checked_quantize_dyadic_i64(p.y, frac_bits)?,
+            checked_quantize_dyadic_i64(p.z, frac_bits)?,
         ]))
     }
 
     /// Quantizes the signed lattice delta from `base` to `current`.
     ///
-    /// Falls back to [`Self::Absolute`] if any axis difference would overflow `i64`.
+    /// Validates that both `base` and `current` fit strictly inside the `i64` dyadic lattice
+    /// range (returning [`PhysicsError::CapacityExceeded`] rather than silently saturating), and
+    /// falls back to [`Self::Absolute`] if any axis difference would overflow `i64`.
     #[inline]
     pub fn relative_dvec3(
         base: DVec3,
         current: DVec3,
         frac_bits: u8,
     ) -> Result<Self, PhysicsError> {
-        if !base.x.is_finite()
-            || !base.y.is_finite()
-            || !base.z.is_finite()
-            || !current.x.is_finite()
-            || !current.y.is_finite()
-            || !current.z.is_finite()
-        {
-            return Err(PhysicsError::NonFinite);
-        }
-        let fb = u32::from(frac_bits.min(MAX_POSITION_FRAC_BITS));
         let b = [
-            quantize_dyadic_i64(base.x, fb),
-            quantize_dyadic_i64(base.y, fb),
-            quantize_dyadic_i64(base.z, fb),
+            checked_quantize_dyadic_i64(base.x, frac_bits)?,
+            checked_quantize_dyadic_i64(base.y, frac_bits)?,
+            checked_quantize_dyadic_i64(base.z, frac_bits)?,
         ];
         let c = [
-            quantize_dyadic_i64(current.x, fb),
-            quantize_dyadic_i64(current.y, fb),
-            quantize_dyadic_i64(current.z, fb),
+            checked_quantize_dyadic_i64(current.x, frac_bits)?,
+            checked_quantize_dyadic_i64(current.y, frac_bits)?,
+            checked_quantize_dyadic_i64(current.z, frac_bits)?,
         ];
         match (
             c[0].checked_sub(b[0]),
@@ -349,19 +371,23 @@ impl DeltaPosition3d {
     }
 
     /// Applies this quantized position (relative to `base` when [`Self::Relative`]) into a `DVec3`.
+    ///
+    /// Returns [`PhysicsError::InvalidParameter`] if `frac_bits > MAX_POSITION_FRAC_BITS`,
+    /// [`PhysicsError::NonFinite`] if a relative `base` is non-finite, or
+    /// [`PhysicsError::CapacityExceeded`] if a relative `base` exceeds the `i64` dyadic lattice.
     #[inline]
     pub fn resolve_dvec3(self, base: DVec3, frac_bits: u8) -> Result<DVec3, PhysicsError> {
-        let fb = u32::from(frac_bits.min(MAX_POSITION_FRAC_BITS));
+        if frac_bits > MAX_POSITION_FRAC_BITS {
+            return Err(PhysicsError::InvalidParameter);
+        }
+        let fb = u32::from(frac_bits);
         let q = match self {
             Self::Absolute(q) => q,
             Self::Relative(d) => {
-                if !base.x.is_finite() || !base.y.is_finite() || !base.z.is_finite() {
-                    return Err(PhysicsError::NonFinite);
-                }
                 let b = [
-                    quantize_dyadic_i64(base.x, fb),
-                    quantize_dyadic_i64(base.y, fb),
-                    quantize_dyadic_i64(base.z, fb),
+                    checked_quantize_dyadic_i64(base.x, frac_bits)?,
+                    checked_quantize_dyadic_i64(base.y, frac_bits)?,
+                    checked_quantize_dyadic_i64(base.z, frac_bits)?,
                 ];
                 [
                     b[0].checked_add(d[0])
@@ -395,6 +421,51 @@ impl DeltaPosition3d {
     }
 }
 
+/// Canonical packed 3D orientation payload (smallest-three `u32` or `u64`).
+///
+/// Storing the packed wire bits directly preserves byte-exact decode/re-encode fidelity when
+/// forwarding [`DeltaFrame3d`] records without mutating rotations, including on tied or near-tied
+/// largest quaternion components such as `(0.5, 0.5, 0.5, 0.5)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DeltaRotation3d {
+    /// Smallest-three 32-bit packed quaternion (`pack_quat_smallest_three_u32`).
+    Packed32(u32),
+    /// Smallest-three 64-bit packed quaternion (`pack_quat_smallest_three_u64`).
+    Packed64(u64),
+}
+
+impl DeltaRotation3d {
+    /// Validates and packs a finite [`Quat`] using the requested [`QuatPrecision`].
+    #[inline]
+    pub fn from_quat(q: Quat, precision: QuatPrecision) -> Result<Self, PhysicsError> {
+        if !q.x.is_finite() || !q.y.is_finite() || !q.z.is_finite() || !q.w.is_finite() {
+            return Err(PhysicsError::NonFinite);
+        }
+        Ok(match precision {
+            QuatPrecision::Bits32 => Self::Packed32(pack_quat_smallest_three_u32(q)),
+            QuatPrecision::Bits64 => Self::Packed64(pack_quat_smallest_three_u64(q)),
+        })
+    }
+
+    /// Reconstructs the deterministic unit [`Quat`] from the packed smallest-three bits.
+    #[inline]
+    pub fn to_quat(self) -> Quat {
+        match self {
+            Self::Packed32(bits) => unpack_quat_smallest_three_u32(bits),
+            Self::Packed64(bits) => unpack_quat_smallest_three_u64(bits),
+        }
+    }
+
+    /// Returns the wire [`QuatPrecision`] of this packed rotation.
+    #[inline]
+    pub const fn precision(self) -> QuatPrecision {
+        match self {
+            Self::Packed32(_) => QuatPrecision::Bits32,
+            Self::Packed64(_) => QuatPrecision::Bits64,
+        }
+    }
+}
+
 /// Quantized incremental state update for a single 2D rigid body.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BodyDelta2d {
@@ -419,8 +490,8 @@ pub struct BodyDelta3d {
     pub body_id: BodyId,
     /// Optional absolute or relative dyadic position update.
     pub position: Option<DeltaPosition3d>,
-    /// Optional 3D orientation (packed via smallest-three `u32` or `u64`).
-    pub rotation: Option<Quat>,
+    /// Optional 3D orientation (canonical smallest-three packed `u32` or `u64`).
+    pub rotation: Option<DeltaRotation3d>,
     /// Optional linear velocity (quantized onto the dyadic velocity lattice).
     pub linear_velocity: Option<Vec3>,
     /// Optional angular velocity (quantized onto the dyadic velocity lattice).
@@ -557,10 +628,7 @@ fn read_signed_varint(r: &mut BinaryReader<'_>) -> Result<i64, PhysicsError> {
 
 #[inline]
 fn write_quant_f32(w: &mut BinaryWriter<'_>, v: f32, frac_bits: u8) -> Result<(), PhysicsError> {
-    if !v.is_finite() {
-        return Err(PhysicsError::NonFinite);
-    }
-    let q = quantize_dyadic_i64(f64::from(v), u32::from(frac_bits));
+    let q = checked_quantize_dyadic_i64(f64::from(v), frac_bits)?;
     write_signed_varint(w, q)
 }
 
@@ -777,6 +845,8 @@ fn entry_flags_byte(
 /// Encodes a [`DeltaFrame2d`] into a BLAKE3-authenticated `BARYXDLT` v1 byte buffer.
 ///
 /// The output buffer `out` is replaced atomically only after full validation succeeds.
+/// Returns [`PhysicsError::CapacityExceeded`] if any finite velocity exceeds the `i64` dyadic
+/// velocity lattice at `frame.quant.velocity_frac_bits`.
 pub fn encode_delta_2d(frame: &DeltaFrame2d, out: &mut Vec<u8>) -> Result<(), PhysicsError> {
     if !matches!(frame.world_kind, WorldKind::World2d | WorldKind::World2dF64) {
         return Err(PhysicsError::InvalidParameter);
@@ -961,6 +1031,9 @@ pub fn decode_delta_2d(bytes: &[u8], limits: DeltaLimits) -> Result<DeltaFrame2d
 /// Encodes a [`DeltaFrame3d`] into a BLAKE3-authenticated `BARYXDLT` v1 byte buffer.
 ///
 /// The output buffer `out` is replaced atomically only after full validation succeeds.
+/// Returns [`PhysicsError::CapacityExceeded`] if any finite velocity exceeds the `i64` dyadic
+/// velocity lattice at `frame.quant.velocity_frac_bits`, or [`PhysicsError::InvalidParameter`]
+/// if a packed rotation does not match `frame.quant.quat_precision` or sets reserved bits.
 pub fn encode_delta_3d(frame: &DeltaFrame3d, out: &mut Vec<u8>) -> Result<(), PhysicsError> {
     if !matches!(frame.world_kind, WorldKind::World3d | WorldKind::World3dF64) {
         return Err(PhysicsError::InvalidParameter);
@@ -1001,13 +1074,16 @@ pub fn encode_delta_3d(frame: &DeltaFrame3d, out: &mut Vec<u8>) -> Result<(), Ph
                 write_signed_varint(&mut w, coords[1])?;
                 write_signed_varint(&mut w, coords[2])?;
             }
-            if let Some(q) = b.rotation {
-                if !q.x.is_finite() || !q.y.is_finite() || !q.z.is_finite() || !q.w.is_finite() {
-                    return Err(PhysicsError::NonFinite);
-                }
-                match quant.quat_precision {
-                    QuatPrecision::Bits32 => w.u32(pack_quat_smallest_three_u32(q))?,
-                    QuatPrecision::Bits64 => w.u64(pack_quat_smallest_three_u64(q))?,
+            if let Some(rot) = b.rotation {
+                match (quant.quat_precision, rot) {
+                    (QuatPrecision::Bits32, DeltaRotation3d::Packed32(word)) => w.u32(word)?,
+                    (QuatPrecision::Bits64, DeltaRotation3d::Packed64(word)) => {
+                        if word >> 62 != 0 {
+                            return Err(PhysicsError::InvalidParameter);
+                        }
+                        w.u64(word)?;
+                    }
+                    _ => return Err(PhysicsError::InvalidParameter),
                 }
             }
             if let Some(v) = b.linear_velocity {
@@ -1091,14 +1167,14 @@ pub fn decode_delta_3d(bytes: &[u8], limits: DeltaLimits) -> Result<DeltaFrame3d
         };
         let rotation = if ef & ENTRY_HAS_ROTATION != 0 {
             Some(match header.quant.quat_precision {
-                QuatPrecision::Bits32 => unpack_quat_smallest_three_u32(r.u32()?),
+                QuatPrecision::Bits32 => DeltaRotation3d::Packed32(r.u32()?),
                 QuatPrecision::Bits64 => {
                     let word = r.u64()?;
                     // Top two reserved bits must be zero in canonical 64-bit smallest-three output.
                     if word >> 62 != 0 {
                         return Err(PhysicsError::BinaryMalformed);
                     }
-                    unpack_quat_smallest_three_u64(word)
+                    DeltaRotation3d::Packed64(word)
                 }
             })
         } else {
@@ -1190,7 +1266,7 @@ mod tests {
                             DeltaPosition3d::relative_dvec3(base, moved, quant.position_frac_bits)
                                 .unwrap(),
                         ),
-                        rotation: Some(q),
+                        rotation: Some(DeltaRotation3d::from_quat(q, precision).unwrap()),
                         linear_velocity: Some(Vec3::new(1.5, -0.25, 0.0)),
                         angular_velocity: Some(Vec3::new(0.0, 0.5, -0.125)),
                         flags: BodyDeltaFlags {
@@ -1208,7 +1284,9 @@ mod tests {
                             )
                             .unwrap(),
                         ),
-                        rotation: Some(Quat::IDENTITY),
+                        rotation: Some(
+                            DeltaRotation3d::from_quat(Quat::IDENTITY, precision).unwrap(),
+                        ),
                         linear_velocity: None,
                         angular_velocity: None,
                         flags: BodyDeltaFlags {
@@ -1242,7 +1320,7 @@ mod tests {
             assert_eq!(resolved, moved);
 
             // Rotation matches smallest-three precision bound.
-            let dq = decoded.bodies[0].rotation.unwrap();
+            let dq = decoded.bodies[0].rotation.unwrap().to_quat();
             let dot = crate::math::abs_f32(q.dot(dq));
             let min_dot = match precision {
                 QuatPrecision::Bits32 => 0.9999,
@@ -1398,5 +1476,192 @@ mod tests {
         // Non-canonical varint (overlong 0x80 0x00) is rejected.
         let mut r = BinaryReader::new(&[0x80, 0x00]);
         assert_eq!(read_varint_u64(&mut r), Err(PhysicsError::BinaryMalformed));
+    }
+
+    #[test]
+    fn out_of_range_finite_positions_and_velocities_return_error_never_saturate() {
+        // Exact Codex counterexample: at position_frac_bits = 52, 2^63 / 2^52 = 2048.0, so
+        // moving from 3000.0 to 3001.0 must fail instead of silently encoding a 0 delta.
+        assert_eq!(
+            DeltaPosition3d::relative_dvec3(
+                DVec3::new(3000.0, 0.0, 0.0),
+                DVec3::new(3001.0, 0.0, 0.0),
+                52,
+            ),
+            Err(PhysicsError::CapacityExceeded)
+        );
+        assert_eq!(
+            DeltaPosition2d::relative_dvec2(DVec2::new(3000.0, 0.0), DVec2::new(3001.0, 0.0), 52),
+            Err(PhysicsError::CapacityExceeded)
+        );
+        // Exact boundary checks at frac_bits = 52: +2048.0 overflows i64::MAX (2^63 - 1),
+        // while -2048.0 equals i64::MIN (-2^63) exactly and the next f64 below -2048.0 fails.
+        assert_eq!(
+            DeltaPosition3d::absolute_dvec3(DVec3::new(2048.0, 0.0, 0.0), 52),
+            Err(PhysicsError::CapacityExceeded)
+        );
+        assert_eq!(
+            DeltaPosition3d::absolute_dvec3(DVec3::new(-2048.0, 0.0, 0.0), 52),
+            Ok(DeltaPosition3d::Absolute([i64::MIN, 0, 0]))
+        );
+        assert_eq!(
+            DeltaPosition3d::absolute_dvec3(
+                DVec3::new(f64::from_bits((-2048.0_f64).to_bits() + 1), 0.0, 0.0),
+                52
+            ),
+            Err(PhysicsError::CapacityExceeded)
+        );
+        // Resolve with an out-of-range relative baseline must also fail.
+        assert_eq!(
+            DeltaPosition3d::Relative([1, 0, 0]).resolve_dvec3(DVec3::new(3000.0, 0.0, 0.0), 52),
+            Err(PhysicsError::CapacityExceeded)
+        );
+        assert_eq!(
+            DeltaPosition2d::Relative([1, 0]).resolve_dvec2(DVec2::new(3000.0, 0.0), 52),
+            Err(PhysicsError::CapacityExceeded)
+        );
+
+        // Out-of-range finite velocities must fail cleanly on encode for both 2D and 3D.
+        let quant = DeltaQuantConfig {
+            position_frac_bits: 16,
+            velocity_frac_bits: 30,
+            quat_precision: QuatPrecision::Bits32,
+        };
+        let bad_vel_3d = DeltaFrame3d {
+            world_kind: WorldKind::World3d,
+            quant,
+            base_tick: 1,
+            target_tick: 2,
+            bodies: vec![BodyDelta3d {
+                body_id: BodyId::from_raw(0, 1),
+                position: None,
+                rotation: None,
+                linear_velocity: Some(Vec3::new(1.0e10, 0.0, 0.0)),
+                angular_velocity: None,
+                flags: BodyDeltaFlags::default(),
+            }],
+            removed_bodies: vec![],
+        };
+        let mut out = Vec::new();
+        assert_eq!(
+            encode_delta_3d(&bad_vel_3d, &mut out),
+            Err(PhysicsError::CapacityExceeded)
+        );
+        assert!(out.is_empty());
+
+        let bad_vel_2d = DeltaFrame2d {
+            world_kind: WorldKind::World2d,
+            quant,
+            base_tick: 1,
+            target_tick: 2,
+            bodies: vec![BodyDelta2d {
+                body_id: BodyId::from_raw(0, 1),
+                position: None,
+                rotation: None,
+                linear_velocity: None,
+                angular_velocity: Some(1.0e10),
+                flags: BodyDeltaFlags::default(),
+            }],
+            removed_bodies: vec![],
+        };
+        assert_eq!(
+            encode_delta_2d(&bad_vel_2d, &mut out),
+            Err(PhysicsError::CapacityExceeded)
+        );
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn tied_and_near_tie_quaternions_preserve_byte_exact_wire_encoding_on_forward() {
+        let test_quats = [
+            // Exact 4-way tie where Bits64 rounding flips the largest component on unpack.
+            Quat::from_xyzw(0.5, 0.5, 0.5, 0.5),
+            Quat::from_xyzw(-0.5, 0.5, -0.5, 0.5),
+            // Near-ties where Bits32 rounding can flip the largest component on unpack.
+            Quat::from_xyzw(0.6, 0.6, 0.529_150_25, 0.0),
+            Quat::from_xyzw(0.500_001, 0.5, 0.5, 0.499_999),
+            Quat::from_xyzw(
+                core::f32::consts::FRAC_1_SQRT_2,
+                core::f32::consts::FRAC_1_SQRT_2,
+                0.0,
+                0.0,
+            ),
+        ];
+
+        for precision in [QuatPrecision::Bits32, QuatPrecision::Bits64] {
+            let quant = DeltaQuantConfig {
+                position_frac_bits: 16,
+                velocity_frac_bits: 12,
+                quat_precision: precision,
+            };
+            let bodies: Vec<_> = test_quats
+                .iter()
+                .enumerate()
+                .map(|(i, &q)| BodyDelta3d {
+                    body_id: BodyId::from_raw(i as u32, 1),
+                    position: None,
+                    rotation: Some(DeltaRotation3d::from_quat(q, precision).unwrap()),
+                    linear_velocity: None,
+                    angular_velocity: None,
+                    flags: BodyDeltaFlags::default(),
+                })
+                .collect();
+            let frame = DeltaFrame3d {
+                world_kind: WorldKind::World3d,
+                quant,
+                base_tick: 10,
+                target_tick: 11,
+                bodies,
+                removed_bodies: vec![],
+            };
+
+            let mut wire = Vec::new();
+            encode_delta_3d(&frame, &mut wire).unwrap();
+            let decoded = decode_delta_3d(&wire, DeltaLimits::default()).unwrap();
+            assert_eq!(decoded, frame);
+
+            let mut forwarded = Vec::new();
+            encode_delta_3d(&decoded, &mut forwarded).unwrap();
+            assert_eq!(
+                wire, forwarded,
+                "decode->re-encode drifted on tied/near-tie quaternions in {precision:?}"
+            );
+        }
+
+        // Precision mismatch and reserved top bits in Packed64 are rejected on encode.
+        let mismatch = DeltaFrame3d {
+            world_kind: WorldKind::World3d,
+            quant: DeltaQuantConfig {
+                quat_precision: QuatPrecision::Bits64,
+                ..DeltaQuantConfig::default()
+            },
+            base_tick: 0,
+            target_tick: 1,
+            bodies: vec![BodyDelta3d {
+                body_id: BodyId::from_raw(0, 1),
+                position: None,
+                rotation: Some(DeltaRotation3d::Packed32(3)),
+                linear_velocity: None,
+                angular_velocity: None,
+                flags: BodyDeltaFlags::default(),
+            }],
+            removed_bodies: vec![],
+        };
+        let mut out = Vec::new();
+        assert_eq!(
+            encode_delta_3d(&mismatch, &mut out),
+            Err(PhysicsError::InvalidParameter)
+        );
+        let bad_reserved = DeltaFrame3d {
+            bodies: vec![BodyDelta3d {
+                rotation: Some(DeltaRotation3d::Packed64(1u64 << 63)),
+                ..mismatch.bodies[0]
+            }],
+            ..mismatch
+        };
+        assert_eq!(
+            encode_delta_3d(&bad_reserved, &mut out),
+            Err(PhysicsError::InvalidParameter)
+        );
     }
 }

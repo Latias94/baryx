@@ -110,16 +110,16 @@ fn dir_budget(pages: usize) -> usize {
 impl CowPools {
     fn reserve(&mut self, bodies: usize, shapes: usize, pages: usize) -> Res {
         let dirs = dir_budget(pages);
-        self.body.try_reserve_pages(pages)?;
-        self.shape.try_reserve_pages(pages)?;
-        self.user.try_reserve_pages(pages)?;
+        self.body.try_reserve_pages_only(pages)?;
+        self.shape.try_reserve_pages_only(pages)?;
+        self.user.try_reserve_pages_only(pages)?;
         self.body
             .try_reserve_directories(dirs, bodies.div_ceil(256))?;
         self.shape
             .try_reserve_directories(dirs, shapes.div_ceil(256))?;
         self.user
             .try_reserve_directories(dirs, bodies.div_ceil(512))?;
-        self.budget = pages;
+        self.budget = Some(pages);
         self.widths = (
             bodies.div_ceil(256),
             shapes.div_ceil(256),
@@ -246,9 +246,17 @@ impl<P: WorldPos3> World3dCore<P> {
         self.journal = Some(journal);
         reserved?;
         self.s.sets.try_reserve_sleeping_vacancies(bodies)?;
+        if let Some(dir) = Arc::get_mut(self.s.sets.sleeping_directory_mut()) {
+            reserve(dir, bodies)?;
+        }
         let dirs = dir_budget(pages);
         reserve(&mut self.pools.roots, dirs.saturating_add(2))?;
         reserve(&mut self.pools.sleep, pages.saturating_add(1))?;
+        for root in &mut self.pools.roots {
+            if let Some(entries) = Arc::get_mut(root) {
+                reserve(entries, bodies)?;
+            }
+        }
         while self.pools.roots.len() < dirs {
             let mut root = Vec::new();
             reserve(&mut root, bodies)?;
@@ -268,7 +276,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 .pools
                 .spare_cow
                 .as_ref()
-                .is_some_and(|p| p.budget == pages)
+                .is_some_and(|p| p.budget == Some(pages))
             {
                 self.pools.spare_cow.take().ok_or(BAD)?
             } else {
@@ -335,7 +343,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 .pools
                 .spare_cow
                 .as_ref()
-                .is_some_and(|p| p.budget == snap.pages)
+                .is_some_and(|p| p.budget == Some(snap.pages))
             {
                 self.pools.spare_cow.take().ok_or(BAD)?
             } else {

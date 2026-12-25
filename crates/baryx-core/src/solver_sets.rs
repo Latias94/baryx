@@ -297,7 +297,8 @@ impl<S, T, L> SolverSets<S, T, L> {
         core::mem::replace(&mut self.sleeping_sets, root)
     }
 
-    /// Copies a snapshot and recycles uniquely owned storage from the displaced directory.
+    /// Copies a snapshot and recycles uniquely owned storage from the displaced directory
+    /// without growing `roots` or `slabs` beyond their pre-reserved capacities.
     pub fn copy_sleeping_into_pooled(
         &self,
         dst: &mut Self,
@@ -310,19 +311,29 @@ impl<S, T, L> SolverSets<S, T, L> {
         let mut old = dst.replace_sleeping_directory(self.sleeping_sets.clone());
         if let Some(slots) = Arc::get_mut(&mut old) {
             for mut slab in slots.drain(..).flatten() {
-                if Arc::get_mut(&mut slab).is_some() {
+                if slabs.len() < slabs.capacity() && Arc::get_mut(&mut slab).is_some() {
                     slabs.push(slab);
                 }
             }
-            roots.push(old);
+            if roots.len() < roots.capacity() && slots.capacity() > 0 {
+                roots.push(old);
+            }
         }
     }
 
     /// Detaches a shared directory into a pooled root before a batch of takes or allocations.
+    ///
+    /// Prefers a pooled root whose backing capacity already fits `self.sleeping_sets.len()`
+    /// so steady-state writes avoid heap reallocations.
     pub fn prepare_sleeping_write(&mut self, roots: &mut Vec<SleepingDirectory<L>>) {
         let root = &mut self.sleeping_sets;
         if Arc::get_mut(root).is_none() {
-            let mut spare = roots.pop().unwrap_or_default();
+            let min_cap = root.len().max(1);
+            let mut spare = if let Some(pos) = roots.iter().rposition(|r| r.capacity() >= min_cap) {
+                roots.swap_remove(pos)
+            } else {
+                roots.pop().unwrap_or_default()
+            };
             Arc::make_mut(&mut spare).clone_from(root.as_ref());
             *root = spare;
         }
@@ -608,7 +619,8 @@ mod tests {
         Arc::get_mut(sets.sleeping_directory_mut()).unwrap()[1] = None;
         assert_eq!(sets.alloc_sleeping_set(9), first + 1);
         let mut snap = SolverSets::default();
-        let (mut roots, mut slabs) = (Vec::new(), Vec::new());
+        snap.replace_sleeping_directory(Arc::new(Vec::with_capacity(4)));
+        let (mut roots, mut slabs) = (Vec::with_capacity(4), Vec::with_capacity(4));
         let spare = Arc::as_ptr(&snap.sleeping_sets);
         sets.copy_sleeping_into_pooled(&mut snap, &mut roots, &mut slabs);
         sets.prepare_sleeping_write(&mut roots);
@@ -623,6 +635,49 @@ mod tests {
         assert_eq!(sets.alloc_sleeping_set(12), first);
         assert_eq!(sets.alloc_sleeping_set(13), first + 2);
         assert_eq!(sets.sleeping_sets[1].as_deref(), Some(&2));
+    }
+
+    #[test]
+    fn copy_sleeping_into_pooled_skips_zero_cap_roots_and_respects_pool_capacity() {
+        let mut sets = SolverSets::<(), (), u32>::default();
+        for i in 0..4 {
+            sets.alloc_sleeping_set(i);
+        }
+        let mut roots: Vec<SleepingDirectory<u32>> = Vec::with_capacity(2);
+        let wide = Arc::new(Vec::with_capacity(8));
+        let wide_ptr = Arc::as_ptr(&wide);
+        roots.push(wide);
+        let mut slabs: Vec<Arc<u32>> = Vec::with_capacity(1);
+
+        // Fresh default snapshots have 0-capacity roots; capturing into many of them must
+        // neither push 0-capacity roots nor reallocate `roots`.
+        let roots_cap = roots.capacity();
+        for _ in 0..8 {
+            let mut fresh = SolverSets::default();
+            sets.copy_sleeping_into_pooled(&mut fresh, &mut roots, &mut slabs);
+        }
+        assert_eq!(roots.len(), 1);
+        assert_eq!(roots.capacity(), roots_cap);
+        assert_eq!(Arc::as_ptr(&roots[0]), wide_ptr);
+
+        // Even if a narrower root sits at the tail of `roots`, `prepare_sleeping_write` picks
+        // the wide root (`capacity >= root.len()`) via `rposition` + `swap_remove`.
+        let narrow = Arc::new(Vec::with_capacity(1));
+        roots.push(narrow);
+        let snap = sets.clone();
+        sets.prepare_sleeping_write(&mut roots);
+        assert_eq!(Arc::as_ptr(&sets.sleeping_sets), wide_ptr);
+        assert_eq!(roots.len(), 1);
+
+        // Recycling more exclusive slabs than `slabs.capacity()` must never reallocate `slabs`.
+        sets.alloc_sleeping_set(99);
+        sets.alloc_sleeping_set(100);
+        let slabs_cap = slabs.capacity();
+        snap.copy_sleeping_into_pooled(&mut sets, &mut roots, &mut slabs);
+        assert_eq!(slabs.len(), 1);
+        assert_eq!(slabs.capacity(), slabs_cap);
+        assert_eq!(roots.len(), 2);
+        assert_eq!(roots.capacity(), roots_cap);
     }
 
     #[test]

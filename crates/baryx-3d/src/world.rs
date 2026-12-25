@@ -273,7 +273,7 @@ struct Pools<P> {
 }
 #[derive(Default)]
 struct CowPools {
-    budget: usize,
+    budget: Option<usize>,
     widths: (usize, usize, usize),
     body: CowPagePool<BodySlot, 256>,
     shape: CowPagePool<ShapeSlot3d, 256>,

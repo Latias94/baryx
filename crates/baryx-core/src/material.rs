@@ -50,7 +50,14 @@ impl CoefficientCombineRule {
     #[inline]
     pub fn combine(self, a: f32, b: f32) -> f32 {
         let raw = match self {
-            Self::Average => (a + b) * 0.5,
+            Self::Average => {
+                let sum = a + b;
+                if sum.is_finite() {
+                    sum * 0.5
+                } else {
+                    (a * 0.5) + (b * 0.5)
+                }
+            }
             Self::Min => min_f32(a, b),
             Self::Multiply => a * b,
             Self::Max => max_f32(a, b),
@@ -205,6 +212,43 @@ mod tests {
                 .combine(-1.0, 0.5)
                 .to_bits(),
             0.0_f32.to_bits()
+        );
+    }
+
+    #[test]
+    fn average_avoids_overflow_on_extreme_finite_pairs_and_stays_commutative() {
+        let pairs = [
+            (f32::MAX, f32::MAX),
+            (f32::MAX, f32::MAX * 0.5),
+            (f32::MAX, 1.0e38_f32),
+            (f32::MAX, 0.0_f32),
+            (-f32::MAX, -f32::MAX),
+            (3.0e38_f32, 2.0e38_f32),
+        ];
+        for (a, b) in pairs {
+            let ab = CoefficientCombineRule::Average.combine(a, b);
+            let ba = CoefficientCombineRule::Average.combine(b, a);
+            assert!(
+                ab.is_finite(),
+                "Average overflowed on finite ({a}, {b}) -> {ab}"
+            );
+            assert_eq!(
+                ab.to_bits(),
+                ba.to_bits(),
+                "Average non-commutative on ({a}, {b})"
+            );
+        }
+        assert_eq!(
+            CoefficientCombineRule::Average
+                .combine(f32::MAX, f32::MAX)
+                .to_bits(),
+            f32::MAX.to_bits()
+        );
+        assert_eq!(
+            CoefficientCombineRule::Average
+                .combine(-f32::MAX, -f32::MAX)
+                .to_bits(),
+            (-f32::MAX).to_bits()
         );
     }
 
