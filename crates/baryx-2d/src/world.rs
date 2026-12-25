@@ -41,7 +41,7 @@ pub use host::JointDrive2d;
 mod prediction;
 use prediction::KinematicTarget;
 mod pull_step;
-pub use pull_step::StepStatus2d;
+pub use pull_step::{StepProgress2d, StepStatus2d};
 mod query;
 mod reconcile;
 pub use baryx_core::{BodyChangeFlags, ReconcileOutcome, ReconcilePolicy};
@@ -235,7 +235,7 @@ impl RollbackSnapshot for World2dSnapshot {
 /// Stepping returns [PhysicsError::NonFinite] for a non-finite duration and
 /// [PhysicsError::InvalidParameter] for a finite duration at or below zero.
 /// Reuse the world and warm its scratch buffers for allocation-free steady-state steps.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct World2d {
     empty_roots: reconcile::EmptyRoots,
     extensions: Extensions,
@@ -381,6 +381,91 @@ impl StepProfile2d {
     }
 }
 
+impl Clone for World2d {
+    fn clone(&self) -> Self {
+        let mut cloned = Self {
+            empty_roots: self.empty_roots.clone(),
+            extensions: self.extensions.clone(),
+            custom: self.custom.clone(),
+            friction_combiner: self.friction_combiner.clone(),
+            restitution_combiner: self.restitution_combiner.clone(),
+            pull_step: pull_step::PullStepState2d::default(),
+            step_index: self.step_index,
+            prev_substep_h: self.prev_substep_h,
+            gravity: self.gravity,
+            config: self.config,
+            body_slots: self.body_slots.clone(),
+            body_user_data: self.body_user_data.clone(),
+            ignored: self.ignored.clone(),
+            body_ids: self.body_ids.clone(),
+            shape_ids: self.shape_ids.clone(),
+            joint_ids: self.joint_ids.clone(),
+            bodies: self.bodies.clone(),
+            targets: self.targets.clone(),
+            shape_revision: self.shape_revision.clone(),
+            compounds: self.compounds.clone(),
+            shapes: self.shapes.clone(),
+            joints: self.joints.clone(),
+            active: self.active.clone(),
+            unstepped_start_asleep: self.unstepped_start_asleep.clone(),
+            sleeping_contacts: self.sleeping_contacts.clone(),
+            changed_statics: self.changed_statics.clone(),
+            contacts: self.contacts.clone(),
+            passages: self.passages.clone(),
+            latches: self.latches.clone(),
+            pending_lifecycle_events: self.pending_lifecycle_events.clone(),
+            removals: self.removals.clone(),
+            graph: self.graph.clone(),
+            joint_topology_len: self.joint_topology_len,
+            trial: self.trial.clone(),
+            undo: self.undo.clone(),
+            islands: self.islands.clone(),
+            sleep_flags: self.sleep_flags.clone(),
+            sweep_hits: self.sweep_hits.clone(),
+            sweep_followups: self.sweep_followups.clone(),
+            sweep_blocked: self.sweep_blocked.clone(),
+            sweep_sensor_hits: self.sweep_sensor_hits.clone(),
+            final_solid_time: self.final_solid_time.clone(),
+            one_way_count: self.one_way_count,
+            epoch: self.epoch,
+            epoch_kind: self.epoch_kind,
+            static_bvh: self.static_bvh.clone(),
+            awake_bvh: self.awake_bvh.clone(),
+            sleeping_bvh: self.sleeping_bvh.clone(),
+            sleeping_bvh_dirty: self.sleeping_bvh_dirty,
+            dense: self.dense.clone(),
+            active_joints: self.active_joints.clone(),
+            excluded_joints: self.excluded_joints.clone(),
+            joints_dirty: self.joints_dirty,
+            wake_queue: self.wake_queue.clone(),
+            static_bvh_dirty: self.static_bvh_dirty,
+            awake_bvh_dirty: self.awake_bvh_dirty,
+            static_leaves_scratch: self.static_leaves_scratch.clone(),
+            awake_leaves_scratch: self.awake_leaves_scratch.clone(),
+            bvh_scratch: self.bvh_scratch.clone(),
+            moved_awake_shapes: self.moved_awake_shapes.clone(),
+            moved_mask: self.moved_mask.clone(),
+            hook_cache: self.hook_cache.clone(),
+            pair_cache: self.pair_cache.clone(),
+            pairs_dirty: self.pairs_dirty,
+            candidate_pairs: self.candidate_pairs.clone(),
+            next_contacts: self.next_contacts.clone(),
+            previous_indices: self.previous_indices.clone(),
+            disabled_pairs: self.disabled_pairs.clone(),
+            solver_scratch: self.solver_scratch.clone(),
+            pairs_by_color: self.pairs_by_color.clone(),
+            moved_bodies: self.moved_bodies.clone(),
+            events: self.events.clone(),
+            last_log: self.last_log.clone(),
+            profile: self.profile.clone(),
+        };
+        if self.pull_step.is_active() {
+            cloned.abort_trial_attempt(None, true);
+        }
+        cloned
+    }
+}
+
 impl Default for World2d {
     fn default() -> Self {
         Self::new()
@@ -481,10 +566,20 @@ impl World2d {
         Ok(Self::from_validated(gravity, config))
     }
 
+    #[inline]
+    pub(super) fn reject_if_stepping(&self) -> Result<(), PhysicsError> {
+        if self.pull_step.is_active() {
+            Err(PhysicsError::InvalidParameter)
+        } else {
+            Ok(())
+        }
+    }
+
     /// Replaces the configuration only after validating all numeric fields.
     /// Returns [`PhysicsError::NonFinite`] for NaN or infinity and
     /// [`PhysicsError::InvalidParameter`] for finite values outside their allowed ranges.
     pub fn set_config(&mut self, config: SolverConfig) -> Result<(), PhysicsError> {
+        self.reject_if_stepping()?;
         config.validate()?;
         if self.config.speculative_distance != config.speculative_distance
             || self.config.linear_slop != config.linear_slop
@@ -502,7 +597,11 @@ impl World2d {
 
     /// Rebuilds any dirty query BVHs immediately so spatial queries reflect
     /// freshly spawned, destroyed, or teleported shapes prior to calling [`Self::step`].
+    /// No-op while a pull-model step is in progress.
     pub fn sync_queries(&mut self) {
+        if self.pull_step.is_active() {
+            return;
+        }
         self.rebuild_broadphase();
         self.epoch_kind = QueryEpoch2d::Synced;
     }
@@ -527,6 +626,7 @@ impl World2d {
 
     /// Updates world gravity vector (rejects non-finite inputs).
     pub fn set_gravity(&mut self, gravity: Vec2) -> Result<(), PhysicsError> {
+        self.reject_if_stepping()?;
         if !gravity.is_finite() {
             return Err(PhysicsError::NonFinite);
         }
@@ -566,6 +666,7 @@ impl World2d {
 
     /// Creates a rigid body, validating all finite transform and velocity fields.
     pub fn create_body(&mut self, desc: BodyDesc2d) -> Result<BodyId, PhysicsError> {
+        self.reject_if_stepping()?;
         if !desc.position.is_finite()
             || !desc.rotation.is_finite()
             || !desc.linear_velocity.is_finite()
@@ -678,6 +779,7 @@ impl World2d {
     /// Active contact ends and sensor exits are delivered by the next step, with their
     /// original handles even if the slots have since been reused.
     pub fn destroy_body(&mut self, body_id: BodyId) -> Result<(), PhysicsError> {
+        self.reject_if_stepping()?;
         if !self.body_ids.is_valid(body_id.index, body_id.generation) {
             return Err(PhysicsError::InvalidHandle);
         }
@@ -821,6 +923,7 @@ impl World2d {
         body_id: BodyId,
         desc: ShapeDesc2d,
     ) -> Result<ShapeId, PhysicsError> {
+        self.reject_if_stepping()?;
         let (shape, body_type) = self.prepare_shape(body_id, desc)?;
         let b_idx = body_id.index as usize;
         let mut body = self.bodies[b_idx];
@@ -875,6 +978,7 @@ impl World2d {
         &mut self,
         desc: impl Into<BreakableJointDesc2d>,
     ) -> Result<JointId, PhysicsError> {
+        self.reject_if_stepping()?;
         let desc = desc.into();
         desc.validate_limits()?;
         if desc.body_a == desc.body_b
@@ -927,6 +1031,7 @@ impl World2d {
 
     /// Destroys a previously created joint.
     pub fn destroy_joint(&mut self, joint_id: JointId) -> Result<(), PhysicsError> {
+        self.reject_if_stepping()?;
         if !self.joint_ids.is_valid(joint_id.index, joint_id.generation) {
             return Err(PhysicsError::InvalidHandle);
         }
@@ -981,6 +1086,7 @@ impl World2d {
         body_id: BodyId,
         transform: Transform2,
     ) -> Result<(), PhysicsError> {
+        self.reject_if_stepping()?;
         if !self.body_ids.is_valid(body_id.index, body_id.generation) {
             return Err(PhysicsError::InvalidHandle);
         }
@@ -1026,6 +1132,7 @@ impl World2d {
         linear: Vec2,
         angular: f32,
     ) -> Result<(), PhysicsError> {
+        self.reject_if_stepping()?;
         if !self.body_ids.is_valid(body_id.index, body_id.generation) {
             return Err(PhysicsError::InvalidHandle);
         }
@@ -1052,6 +1159,7 @@ impl World2d {
 
     /// Applies a continuous force (Newtons) to `body_id`'s center of mass for the next step.
     pub fn apply_force(&mut self, body_id: BodyId, force: Vec2) -> Result<(), PhysicsError> {
+        self.reject_if_stepping()?;
         if !self.body_ids.is_valid(body_id.index, body_id.generation) {
             return Err(PhysicsError::InvalidHandle);
         }
@@ -1079,6 +1187,7 @@ impl World2d {
 
     /// Applies an instantaneous linear impulse (N*s) at `body_id`'s center of mass.
     pub fn apply_impulse(&mut self, body_id: BodyId, impulse: Vec2) -> Result<(), PhysicsError> {
+        self.reject_if_stepping()?;
         if !self.body_ids.is_valid(body_id.index, body_id.generation) {
             return Err(PhysicsError::InvalidHandle);
         }
@@ -1142,6 +1251,7 @@ impl World2d {
 
     /// Shifts all body transforms by `-delta` for seamless floating-origin rebasing.
     pub fn shift_origin(&mut self, delta: Vec2) -> Result<(), PhysicsError> {
+        self.reject_if_stepping()?;
         if !delta.is_finite() {
             return Err(PhysicsError::NonFinite);
         }
@@ -1366,12 +1476,8 @@ impl World2d {
             &self.body_slots,
             &mut self.wake_queue,
         )?;
-        self.custom.refresh_supports(
-            &self.body_ids,
-            &self.body_slots,
-            &self.bodies,
-            &mut self.wake_queue,
-        );
+        self.custom
+            .refresh_supports(&self.body_ids, &self.body_slots, &self.bodies);
         self.flush_wakes();
         if self.joints_dirty {
             self.resume_contacts();
@@ -1382,28 +1488,70 @@ impl World2d {
         if active_kinematics != 0 {
             self.wake_swept_sleepers(dt);
         }
-        for &ji in &self.active_joints {
-            let j = &self.joints[ji].desc;
-            for (a, b) in [(j.body_a, j.body_b), (j.body_b, j.body_a)] {
-                let ia = a.index as usize;
-                let ib = b.index as usize;
-                let source = &self.bodies[ia];
-                if !source.awake || self.bodies[ib].awake {
-                    continue;
-                }
-                let wake_partner = match self.body_slots.get(ia).map(|s| s.body_type()) {
-                    Some(BodyType::Dynamic) => true,
-                    Some(BodyType::Kinematic) => {
-                        source.teleported || source.lin_vel != Vec2::ZERO || source.ang_vel != 0.
+        if self.custom.is_empty() {
+            for &ji in &self.active_joints {
+                let j = &self.joints[ji].desc;
+                for (a, b) in [(j.body_a, j.body_b), (j.body_b, j.body_a)] {
+                    let ia = a.index as usize;
+                    let ib = b.index as usize;
+                    let source = &self.bodies[ia];
+                    if !source.awake || self.bodies[ib].awake {
+                        continue;
                     }
-                    _ => false,
-                };
-                if wake_partner {
-                    self.wake_queue.push(ib);
+                    let wake_partner = match self.body_slots.get(ia).map(|s| s.body_type()) {
+                        Some(BodyType::Dynamic) => true,
+                        Some(BodyType::Kinematic) => {
+                            source.teleported
+                                || source.lin_vel != Vec2::ZERO
+                                || source.ang_vel != 0.
+                        }
+                        _ => false,
+                    };
+                    if wake_partner {
+                        self.wake_queue.push(ib);
+                    }
                 }
             }
+            self.flush_wakes();
+        } else {
+            loop {
+                let before = self.active.len();
+                for &ji in &self.active_joints {
+                    let j = &self.joints[ji].desc;
+                    for (a, b) in [(j.body_a, j.body_b), (j.body_b, j.body_a)] {
+                        let ia = a.index as usize;
+                        let ib = b.index as usize;
+                        let source = &self.bodies[ia];
+                        if !source.awake || self.bodies[ib].awake {
+                            continue;
+                        }
+                        let wake_partner = match self.body_slots.get(ia).map(|s| s.body_type()) {
+                            Some(BodyType::Dynamic) => true,
+                            Some(BodyType::Kinematic) => {
+                                source.teleported
+                                    || source.lin_vel != Vec2::ZERO
+                                    || source.ang_vel != 0.
+                            }
+                            _ => false,
+                        };
+                        if wake_partner {
+                            self.wake_queue.push(ib);
+                        }
+                    }
+                }
+                self.custom.collect_wakes(
+                    &self.body_ids,
+                    &self.body_slots,
+                    &self.bodies,
+                    &mut self.wake_queue,
+                );
+                self.flush_wakes();
+                if self.active.len() == before {
+                    break;
+                }
+                self.refresh_joints();
+            }
         }
-        self.flush_wakes();
         if self.awake_bvh_dirty {
             self.resume_contacts();
             self.rebuild_broadphase();
@@ -1451,6 +1599,46 @@ impl World2d {
                 }
             }
             self.wake_from_contacts();
+            if !self.custom.is_empty() {
+                loop {
+                    let before = self.active.len();
+                    self.refresh_joints();
+                    for &ji in &self.active_joints {
+                        let j = &self.joints[ji].desc;
+                        for (a, b) in [(j.body_a, j.body_b), (j.body_b, j.body_a)] {
+                            let ia = a.index as usize;
+                            let ib = b.index as usize;
+                            let source = &self.bodies[ia];
+                            if !source.awake || self.bodies[ib].awake {
+                                continue;
+                            }
+                            let wake_partner = match self.body_slots.get(ia).map(|s| s.body_type())
+                            {
+                                Some(BodyType::Dynamic) => true,
+                                Some(BodyType::Kinematic) => {
+                                    source.teleported
+                                        || source.lin_vel != Vec2::ZERO
+                                        || source.ang_vel != 0.
+                                }
+                                _ => false,
+                            };
+                            if wake_partner {
+                                self.wake_queue.push(ib);
+                            }
+                        }
+                    }
+                    self.custom.collect_wakes(
+                        &self.body_ids,
+                        &self.body_slots,
+                        &self.bodies,
+                        &mut self.wake_queue,
+                    );
+                    self.flush_wakes();
+                    if self.active.len() == before {
+                        break;
+                    }
+                }
+            }
             if !self.awake_bvh_dirty {
                 break;
             }
@@ -1698,7 +1886,67 @@ impl World2d {
     }
 
     /// Captures a Two-Tier CoW rollback snapshot in-place into `dst` (**0 steady-state allocations**).
+    /// While a pull-model step is in progress, captures the exact committed pre-step state.
     pub fn capture_snapshot(&self, dst: &mut World2dSnapshot) {
+        if self.pull_step.is_active() {
+            let t = &self.trial;
+            dst.valid = true;
+            dst.bvh_dirty = (
+                t.publication.static_bvh_dirty,
+                t.publication.sleeping_bvh_dirty,
+                t.publication.awake_bvh_dirty,
+            );
+            if self.extensions.has_blocks() {
+                dst.extensions.clone_from(&t.payloads);
+            } else {
+                self.extensions.capture(&mut dst.extensions);
+            }
+            t.custom.copy_to(&mut dst.custom);
+            dst.ignored.clone_from(&self.ignored);
+            dst.step_index = t.publication.step_index;
+            dst.prev_substep_h = t.publication.prev_substep_h;
+            dst.gravity = self.gravity;
+            dst.config = self.config;
+            dst.body_slots.restore_from(&self.body_slots);
+            dst.body_user_data.restore_from(&self.body_user_data);
+            self.body_ids.copy_into(&mut dst.body_ids);
+            self.shape_ids.copy_into(&mut dst.shape_ids);
+            self.joint_ids.copy_into(&mut dst.joint_ids);
+            dst.compounds.clone_from(&self.compounds);
+
+            dst.bodies.clear();
+            dst.bodies.extend_from_slice(&self.bodies);
+            for &(i, v) in self.undo.bodies.iter().rev() {
+                dst.bodies[i] = v;
+            }
+            dst.targets.clone_from(&self.targets);
+            if !Arc::ptr_eq(&dst.shape_revision, &self.shape_revision) {
+                dst.shapes.clone_from(&self.shapes);
+                dst.shape_revision.clone_from(&self.shape_revision);
+            }
+            dst.joints.clear();
+            dst.joints.extend_from_slice(&self.joints);
+            for &(i, v) in self.undo.joints.iter().rev() {
+                dst.joints[i] = v;
+            }
+            dst.passages.clone_from(&t.passages);
+            dst.latches.clone_from(&t.latches);
+            dst.active.clone_from(&t.active);
+            dst.unstepped_start_asleep
+                .clone_from(&t.unstepped_start_asleep);
+            let sleeping = if self.undo.saved_parked {
+                &self.undo.parked
+            } else {
+                &self.sleeping_contacts
+            };
+            self.copy_live_contacts(&mut dst.sleeping_contacts, sleeping);
+            dst.changed_statics.clone_from(&t.changed_statics);
+            self.copy_live_contacts(&mut dst.contacts, &t.contacts);
+            dst.pending_lifecycle_events.copy_from(&t.pending);
+            dst.pending_lifecycle_events.sort_canonical();
+            t.islands.copy_into(&mut dst.islands);
+            return;
+        }
         dst.valid = true;
         dst.bvh_dirty = (
             self.static_bvh_dirty,
@@ -1768,9 +2016,19 @@ impl World2d {
         if !snapshot.valid {
             return Err(PhysicsError::InvalidHandle);
         }
-        self.extensions.restore(&snapshot.extensions)?;
+        if let Err(e) = self.extensions.restore(&snapshot.extensions) {
+            if self.pull_step.is_active() && self.extensions.has_blocks() {
+                self.extensions.rehydrate_staging(&self.trial.payloads);
+            }
+            return Err(e);
+        }
         snapshot.custom.copy_to(&mut self.custom);
         self.pull_step.reset();
+        self.undo.recording = false;
+        self.dense.clear();
+        self.solver_scratch.body_to_encoded.clear();
+        self.wake_queue.clear();
+        self.joint_topology_len = None;
         self.ignored.clone_from(&snapshot.ignored);
         self.step_index = snapshot.step_index;
         self.prev_substep_h = snapshot.prev_substep_h;
@@ -2334,13 +2592,27 @@ impl World2d {
         } else if a.friction_combine_rule == CoefficientCombineRule::DEFAULT_FRICTION
             && b.friction_combine_rule == CoefficientCombineRule::DEFAULT_FRICTION
         {
-            ContactRecord2d::mix_friction(a.friction, b.friction)
+            let raw = ContactRecord2d::mix_friction(a.friction, b.friction);
+            if raw.is_finite() {
+                raw
+            } else if raw.is_sign_positive() {
+                f32::MAX
+            } else {
+                0.0
+            }
         } else {
-            CoefficientCombineRule::resolve_friction(
+            let raw = CoefficientCombineRule::resolve_friction(
                 a.friction_combine_rule,
                 b.friction_combine_rule,
             )
-            .combine(a.friction, b.friction)
+            .combine(a.friction, b.friction);
+            if raw.is_finite() {
+                raw
+            } else if raw.is_sign_positive() {
+                f32::MAX
+            } else {
+                0.0
+            }
         };
         let restitution = if let Some(cb) = &self.restitution_combiner {
             let raw = (cb.0)(
@@ -3449,13 +3721,32 @@ impl RollbackSnapshot for World2dF64Snapshot {
 /// Stores authoritative `DVec2` world positions per body so arbitrary repeated
 /// [`Self::shift_origin`] rebasing (`0 -> 1e8 -> 0`) is 100% lossless.
 #[cfg(feature = "f64-world")]
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct World2dF64 {
     origin: DVec2,
     world_positions: Vec<DVec2>,
     previous: Vec<DVec2>,
     moves: Vec<BodyMoveRecord2d<WorldTransform2F64>>,
     inner: World2d,
+}
+
+#[cfg(feature = "f64-world")]
+impl Clone for World2dF64 {
+    fn clone(&self) -> Self {
+        let mut world_positions = self.world_positions.clone();
+        if self.inner.pull_step.is_active() {
+            for &(i, v) in self.inner.undo.positions.iter().rev() {
+                world_positions[i] = v;
+            }
+        }
+        Self {
+            origin: self.origin,
+            world_positions,
+            previous: self.previous.clone(),
+            moves: self.moves.clone(),
+            inner: self.inner.clone(),
+        }
+    }
 }
 
 #[cfg(feature = "f64-world")]
@@ -3530,6 +3821,7 @@ impl World2dF64 {
         world_pos: DVec2,
         mut desc: BodyDesc2d,
     ) -> Result<BodyId, PhysicsError> {
+        self.inner.reject_if_stepping()?;
         if !world_pos.is_finite() {
             return Err(PhysicsError::NonFinite);
         }
@@ -3697,6 +3989,7 @@ impl World2dF64 {
         body_id: BodyId,
         transform: WorldTransform2F64,
     ) -> Result<(), PhysicsError> {
+        self.inner.reject_if_stepping()?;
         if !transform.p.is_finite() || !transform.q.is_finite() {
             return Err(PhysicsError::NonFinite);
         }
@@ -3735,6 +4028,7 @@ impl World2dF64 {
     /// Rebase to an absolute origin, rebuilding local coordinates from the
     /// authoritative double-precision positions without accumulating drift.
     pub fn set_origin(&mut self, new_origin: DVec2) -> Result<(), PhysicsError> {
+        self.inner.reject_if_stepping()?;
         if !new_origin.is_finite() {
             return Err(PhysicsError::NonFinite);
         }
@@ -3968,10 +4262,16 @@ impl World2dF64 {
     }
 
     /// Captures a rollback snapshot of this `World2dF64` in-place.
+    /// While a pull-model step is in progress, captures the exact committed pre-step state.
     pub fn capture_snapshot(&self, dst: &mut World2dF64Snapshot) {
         dst.origin = self.origin;
         dst.world_positions.clear();
         dst.world_positions.extend_from_slice(&self.world_positions);
+        if self.inner.pull_step.is_active() {
+            for &(i, v) in self.inner.undo.positions.iter().rev() {
+                dst.world_positions[i] = v;
+            }
+        }
         self.inner.capture_snapshot(&mut dst.inner);
     }
 

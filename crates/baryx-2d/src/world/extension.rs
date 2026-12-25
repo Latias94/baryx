@@ -495,6 +495,16 @@ impl Extensions {
             }
         }
     }
+    pub(super) fn rehydrate_staging(&mut self, backup: &[Payload]) {
+        for &i in &self.blocks {
+            let s = &mut self.slots[i];
+            if s.active
+                && let Some(p) = backup.get(i)
+            {
+                let _ = s.staging.state_mut().restore_tier1(&p.bytes);
+            }
+        }
+    }
     pub(crate) fn clear_impulses(&mut self) {
         for &i in &self.blocks {
             self.slots[i].clear_impulses()
@@ -883,6 +893,7 @@ impl World2d {
         &mut self,
         value: T,
     ) -> Result<(), PhysicsError> {
+        self.reject_if_stepping()?;
         self.extensions
             .insert(Box::new(Plain(value)), Schema::default())
     }
@@ -950,6 +961,7 @@ impl World2d {
         terms: &[Jacobian2d],
         solved: bool,
     ) -> Result<(), PhysicsError> {
+        self.reject_if_stepping()?;
         validate_terms(terms, &bodies, rows, solved)?;
         if bodies
             .iter()
@@ -971,6 +983,7 @@ impl World2d {
     }
     /// Deactivate a block. Its slot remains reserved for rollback into earlier ticks.
     pub fn remove_user_constraint(&mut self, id: u32) -> Result<(), PhysicsError> {
+        self.reject_if_stepping()?;
         let slot = self
             .extensions
             .slots

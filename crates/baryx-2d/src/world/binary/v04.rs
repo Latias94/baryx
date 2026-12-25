@@ -17,7 +17,7 @@ pub(super) fn has_v04_payload(world: &World2d) -> bool {
             && (s.friction_combine_rule != CoefficientCombineRule::DEFAULT_FRICTION
                 || s.restitution_combine_rule != CoefficientCombineRule::DEFAULT_RESTITUTION)
     }) || world.joints.iter().any(|j| j.alive && j.spring.is_some())
-        || !world.custom.is_empty()
+        || world.custom.has_state()
 }
 
 pub(super) fn encode(
@@ -64,8 +64,8 @@ pub(super) fn encode(
         w.finite_f32(j.spring_impulse)?;
     }
 
-    // 3. Registry-backed CustomConstraint2d blocks.
-    let has_custom = !world.custom.is_empty();
+    // 3. Registry-backed CustomConstraint2d blocks and monotonic ID counter.
+    let has_custom = world.custom.has_state();
     w.u8(has_custom as u8)?;
     if has_custom {
         world.custom.encode_binary(&mut w, registry)?;
@@ -150,6 +150,9 @@ pub(super) fn decode(
     }
     if has_custom {
         world.custom = Custom2d::decode_binary(&mut r, limits, registry, world)?;
+        if !world.custom.has_state() {
+            return Err(PhysicsError::BinaryMalformed);
+        }
     }
 
     finish(&r)

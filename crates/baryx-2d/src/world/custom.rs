@@ -256,6 +256,16 @@ impl Custom2d {
         self.blocks.is_empty()
     }
 
+    #[inline]
+    pub(crate) fn has_state(&self) -> bool {
+        !self.blocks.is_empty() || self.next != 0
+    }
+
+    #[inline]
+    pub(crate) fn needs_sync(&self, other: &Self) -> bool {
+        !self.blocks.is_empty() || !other.blocks.is_empty() || self.next != other.next
+    }
+
     pub(crate) fn copy_to(&self, dst: &mut Self) {
         dst.next = self.next;
         while dst.blocks.len() > self.blocks.len() {
@@ -264,19 +274,37 @@ impl Custom2d {
             }
         }
         for (i, b) in self.blocks.iter().enumerate() {
-            if i == dst.blocks.len() {
-                if let Some(k) = dst
-                    .spare
-                    .iter()
-                    .position(|x| x.object.as_any().type_id() == b.object.as_any().type_id())
-                {
-                    dst.blocks.push(dst.spare.swap_remove(k));
-                } else {
-                    dst.blocks.push(b.clone());
-                    continue;
+            let tid = b.object.as_any().type_id();
+            if i < dst.blocks.len() {
+                if dst.blocks[i].object.as_any().type_id() != tid {
+                    if let Some(j) = dst.blocks[(i + 1)..]
+                        .iter()
+                        .position(|x| x.object.as_any().type_id() == tid)
+                    {
+                        dst.blocks.swap(i, i + 1 + j);
+                    } else if let Some(k) = dst
+                        .spare
+                        .iter()
+                        .position(|x| x.object.as_any().type_id() == tid)
+                    {
+                        core::mem::swap(&mut dst.blocks[i], &mut dst.spare[k]);
+                    } else {
+                        let old = core::mem::replace(&mut dst.blocks[i], b.clone());
+                        dst.spare.push(old);
+                        continue;
+                    }
                 }
+                dst.blocks[i].clone_from(b);
+            } else if let Some(k) = dst
+                .spare
+                .iter()
+                .position(|x| x.object.as_any().type_id() == tid)
+            {
+                dst.blocks.push(dst.spare.swap_remove(k));
+                dst.blocks[i].clone_from(b);
+            } else {
+                dst.blocks.push(b.clone());
             }
-            dst.blocks[i].clone_from(b);
         }
         dst.order.clear();
     }
@@ -289,6 +317,10 @@ impl Custom2d {
             h.push_u32(b.ordinal);
             h.push_u64(b.object.bodies().len() as u64);
             for id in b.object.bodies() {
+                h.push_u64(id.raw());
+            }
+            h.push_u64(b.supports.len() as u64);
+            for id in &b.supports {
                 h.push_u64(id.raw());
             }
             h.push_u32(b.count as u32);
@@ -332,17 +364,13 @@ impl Custom2d {
         body_ids: &IdPool,
         body_slots: &PagedCowVec<BodySlot, 256>,
         bodies: &[BodyData2d],
-        wake_queue: &mut Vec<usize>,
     ) {
         for b in &mut self.blocks {
             b.supports.clear();
-            let permanent = b.object.bodies();
-            let any_disabled = permanent.iter().any(|&id| {
-                !body_ids.is_valid(id.index, id.generation) || bodies[id.index as usize].disabled
-            });
-            if any_disabled {
+            if !b.block_is_active(body_ids, bodies) {
                 continue;
             }
+            let permanent = b.object.bodies();
             b.object.dynamic_support_bodies(&mut b.supports);
             b.supports.retain(|&id| {
                 !permanent.contains(&id)
@@ -355,16 +383,49 @@ impl Custom2d {
             });
             b.supports.sort_unstable_by_key(|id| id.raw());
             b.supports.dedup();
-            // Wake coupled sleeping partners across permanent and transient dynamic members.
-            let any_awake = permanent
-                .iter()
-                .chain(b.supports.iter())
-                .any(|&id| bodies[id.index as usize].awake);
-            if any_awake {
+        }
+    }
+
+    pub(super) fn collect_wakes(
+        &self,
+        body_ids: &IdPool,
+        body_slots: &PagedCowVec<BodySlot, 256>,
+        bodies: &[BodyData2d],
+        wake_queue: &mut Vec<usize>,
+    ) {
+        for b in &self.blocks {
+            if !b.block_is_active(body_ids, bodies) {
+                continue;
+            }
+            let permanent = b.object.bodies();
+            // Match built-in joints: only awake dynamic bodies or moving/teleported kinematics
+            // wake sleeping partners; stationary kinematic bodies must not prevent or break sleep.
+            let any_wake_source = permanent.iter().chain(b.supports.iter()).any(|&id| {
+                if !body_ids.is_valid(id.index, id.generation) {
+                    return false;
+                }
+                let i = id.index as usize;
+                let body = &bodies[i];
+                if !body.awake || body.disabled || body.quarantined {
+                    return false;
+                }
+                match body_slots.get(i).map(|s| s.body_type()) {
+                    Some(BodyType::Dynamic) => true,
+                    Some(BodyType::Kinematic) => {
+                        body.teleported || body.lin_vel != Vec2::ZERO || body.ang_vel != 0.0
+                    }
+                    _ => false,
+                }
+            });
+            if any_wake_source {
                 for &id in permanent.iter().chain(b.supports.iter()) {
+                    if !body_ids.is_valid(id.index, id.generation) {
+                        continue;
+                    }
                     let i = id.index as usize;
                     if !bodies[i].awake
                         && !bodies[i].disabled
+                        && !bodies[i].quarantined
                         && body_slots
                             .get(i)
                             .is_some_and(|s| s.body_type() == BodyType::Dynamic)
@@ -376,16 +437,23 @@ impl Custom2d {
         }
     }
 
-    pub(crate) fn connect(
+    pub(super) fn connect(
         &self,
         islands: &mut IslandTracker,
+        body_ids: &IdPool,
         body_slots: &PagedCowVec<BodySlot, 256>,
         bodies: &[BodyData2d],
         dense: &[u32],
     ) {
         for b in &self.blocks {
+            if !b.block_is_active(body_ids, bodies) {
+                continue;
+            }
             let mut first = None;
             for &id in b.object.bodies().iter().chain(b.supports.iter()) {
+                if !body_ids.is_valid(id.index, id.generation) {
+                    continue;
+                }
                 let i = id.index as usize;
                 if body_slots
                     .get(i)
@@ -402,10 +470,14 @@ impl Custom2d {
         }
     }
 
-    pub(crate) fn sleep_preventing_bodies(&self) -> impl Iterator<Item = BodyId> + '_ {
+    pub(super) fn sleep_preventing_bodies<'a>(
+        &'a self,
+        body_ids: &'a IdPool,
+        bodies: &'a [BodyData2d],
+    ) -> impl Iterator<Item = BodyId> + 'a {
         self.blocks
             .iter()
-            .filter(|b| b.object.prevents_sleep())
+            .filter(move |b| b.block_is_active(body_ids, bodies) && b.object.prevents_sleep())
             .flat_map(|b| b.object.bodies().iter().chain(b.supports.iter()).copied())
     }
 
@@ -426,16 +498,17 @@ impl Custom2d {
         for (index, b) in self.blocks.iter_mut().enumerate() {
             b.owners.clear();
             b.ends.clear();
-            let permanent = b.object.bodies();
-            let disabled = permanent.iter().any(|&id| {
-                !body_ids.is_valid(id.index, id.generation)
-                    || bodies[id.index as usize].disabled
-                    || bodies[id.index as usize].quarantined
-            });
-            if disabled {
+            if !b.block_is_active(body_ids, bodies) {
                 continue;
             }
-            validate_custom_dependencies(b.object.as_ref(), body_ids, body_slots, &mut b.owners)?;
+            let permanent = b.object.bodies();
+            validate_custom_dependencies(
+                b.object.as_ref(),
+                &b.supports,
+                body_ids,
+                body_slots,
+                &mut b.owners,
+            )?;
             b.owners.clear();
 
             let mut active = false;
@@ -443,8 +516,14 @@ impl Custom2d {
                 let i = body.index as usize;
                 let slot = body_slots.get(i).ok_or(PhysicsError::InvalidHandle)?;
                 let is_dyn = slot.body_type() == BodyType::Dynamic;
-                let enc = scratch.body_to_encoded[i];
-                if is_dyn && is_dynamic_state(enc) {
+                let enc = scratch
+                    .body_to_encoded
+                    .get(i)
+                    .copied()
+                    .unwrap_or(STATIC_DUMMY_ENCODED);
+                let is_active_dyn =
+                    is_dyn && bodies[i].awake && is_dynamic_state(enc) && dense[i] != u32::MAX;
+                if is_active_dyn {
                     active = true;
                     let owner = SolverOwner::Rigid(dense[i]);
                     if !b.owners.contains(&owner) {
@@ -456,7 +535,7 @@ impl Custom2d {
                     encoded: enc,
                     inv_mass: bodies[i].inv_mass,
                     inv_inertia: bodies[i].inv_inertia,
-                    dynamic: is_dyn && is_dynamic_state(enc),
+                    dynamic: is_active_dyn,
                 });
             }
             if !active {
@@ -467,11 +546,16 @@ impl Custom2d {
                 if !body_ids.is_valid(support.index, support.generation)
                     || bodies[i].disabled
                     || bodies[i].quarantined
+                    || !bodies[i].awake
                 {
                     continue;
                 }
-                let enc = scratch.body_to_encoded[i];
-                if !is_dynamic_state(enc) {
+                let enc = scratch
+                    .body_to_encoded
+                    .get(i)
+                    .copied()
+                    .unwrap_or(STATIC_DUMMY_ENCODED);
+                if !is_dynamic_state(enc) || dense[i] == u32::MAX {
                     continue;
                 }
                 let owner = SolverOwner::Rigid(dense[i]);
@@ -492,8 +576,8 @@ impl Custom2d {
                 b.clear();
                 continue;
             }
-            self.order
-                .push((b.owners.len() == 1, b.ordinal, b.id.0, index));
+            let is_ground = b.owners.len() == 1 || b.ends.iter().any(|e| !e.dynamic);
+            self.order.push((is_ground, b.ordinal, b.id.0, index));
         }
         self.order.sort_unstable();
         for &(_, _, _, index) in &self.order {
@@ -532,11 +616,15 @@ impl Custom2d {
         step: u32,
         phase: CustomStage,
         warm: bool,
+        ground: bool,
     ) -> Result<(), PhysicsError> {
         if self.order.is_empty() {
             return Ok(());
         }
-        for &(_, _, _, index) in &self.order {
+        for &(static_pass, _, _, index) in &self.order {
+            if static_pass != ground {
+                continue;
+            }
             let b = &mut self.blocks[index];
             if b.invalid(awake_states) {
                 b.clear();
@@ -572,8 +660,16 @@ impl Custom2d {
                     ));
                     validate_custom_rows(&b.candidate[..count])?;
                     for i in 0..count {
-                        let imp = b.candidate[i].impulse;
-                        b.scatter(i, imp, awake_states)?;
+                        let row = &mut b.candidate[i];
+                        if row.effective_mass <= 0.0 {
+                            row.impulse = 0.0;
+                        } else {
+                            row.impulse = clamp_f32(row.impulse, row.min_impulse, row.max_impulse);
+                        }
+                        let imp = row.impulse;
+                        if imp != 0.0 {
+                            b.scatter(i, imp, awake_states)?;
+                        }
                     }
                 }
                 CustomStage::Push | CustomStage::Relax if b.object.sequential_rows() => {
@@ -599,8 +695,19 @@ impl Custom2d {
                         if !(0..count).all(|j| j == i || b.candidate[j].impulse == b.before[j]) {
                             return Err(PhysicsError::InvalidParameter);
                         }
+                        if b.candidate[i].effective_mass <= 0.0 {
+                            b.candidate[i].impulse = 0.0;
+                        } else {
+                            b.candidate[i].impulse = clamp_f32(
+                                b.candidate[i].impulse,
+                                b.candidate[i].min_impulse,
+                                b.candidate[i].max_impulse,
+                            );
+                        }
                         let delta = b.candidate[i].impulse - b.before[i];
-                        b.scatter(i, delta, awake_states)?;
+                        if delta != 0.0 {
+                            b.scatter(i, delta, awake_states)?;
+                        }
                     }
                 }
                 CustomStage::Push | CustomStage::Relax => {
@@ -618,8 +725,16 @@ impl Custom2d {
                     ));
                     validate_custom_rows(&b.candidate[..count])?;
                     for i in 0..count {
-                        let delta = b.candidate[i].impulse - b.rows[i].impulse;
-                        b.scatter(i, delta, awake_states)?;
+                        let row = &mut b.candidate[i];
+                        if row.effective_mass <= 0.0 {
+                            row.impulse = 0.0;
+                        } else {
+                            row.impulse = clamp_f32(row.impulse, row.min_impulse, row.max_impulse);
+                        }
+                        let delta = row.impulse - b.rows[i].impulse;
+                        if delta != 0.0 {
+                            b.scatter(i, delta, awake_states)?;
+                        }
                     }
                 }
                 CustomStage::Store => {
@@ -664,6 +779,10 @@ impl Custom2d {
             w.u32(b.ordinal)?;
             w.u64(b.object.bodies().len() as u64)?;
             for id in b.object.bodies() {
+                w.u64(id.raw())?;
+            }
+            w.u64(b.supports.len() as u64)?;
+            for id in &b.supports {
                 w.u64(id.raw())?;
             }
             w.u64(b.count as u64)?;
@@ -735,6 +854,24 @@ impl Custom2d {
             if !dynamic {
                 return Err(PhysicsError::InvalidParameter);
             }
+            let support_count = binary::count(r, limits.max_bodies, 8)?;
+            let mut supports = Vec::new();
+            supports
+                .try_reserve(support_count)
+                .map_err(|_| PhysicsError::CapacityExceeded)?;
+            let mut prev_support: Option<u64> = None;
+            for _ in 0..support_count {
+                let raw = r.u64()?;
+                if prev_support.is_some_and(|p| p >= raw) {
+                    return Err(PhysicsError::BinaryMalformed);
+                }
+                prev_support = Some(raw);
+                let sid = BodyId::from_raw((raw >> 32) as u32, raw as u32);
+                if ids.contains(&sid) || !world.body_ids.is_valid(sid.index, sid.generation) {
+                    return Err(PhysicsError::InvalidHandle);
+                }
+                supports.push(sid);
+            }
             let nr = binary::read_len(r, MAX_USER_CONSTRAINT_ROWS_2D)?;
             if nr == 0 {
                 return Err(PhysicsError::BinaryMalformed);
@@ -759,9 +896,12 @@ impl Custom2d {
             {
                 return Err(PhysicsError::InvalidParameter);
             }
+            let mut dep_supports = supports.clone();
+            object.dynamic_support_bodies(&mut dep_supports);
             let mut owners = Vec::new();
             validate_custom_dependencies(
                 object.as_ref(),
+                &dep_supports,
                 &world.body_ids,
                 &world.body_slots,
                 &mut owners,
@@ -774,7 +914,7 @@ impl Custom2d {
                 candidate: vec![ConstraintRow::default(); nr],
                 before: vec![0.0; nr],
                 count: nr,
-                supports: Vec::new(),
+                supports,
                 owners,
                 ends: Vec::new(),
                 h: 0.0,
@@ -790,6 +930,15 @@ impl Custom2d {
 }
 
 impl CustomBlock2d {
+    #[inline]
+    fn block_is_active(&self, body_ids: &IdPool, bodies: &[BodyData2d]) -> bool {
+        !self.object.bodies().iter().any(|&id| {
+            !body_ids.is_valid(id.index, id.generation)
+                || bodies[id.index as usize].disabled
+                || bodies[id.index as usize].quarantined
+        })
+    }
+
     fn invalid(&self, awake: &[BodyState2d]) -> bool {
         self.ends.iter().any(|e| {
             e.dynamic && {
@@ -860,6 +1009,7 @@ impl CustomBlock2d {
 
 fn validate_custom_dependencies(
     object: &dyn CustomConstraint2d,
+    supports: &[BodyId],
     body_ids: &IdPool,
     body_slots: &PagedCowVec<BodySlot, 256>,
     owners: &mut Vec<SolverOwner>,
@@ -872,6 +1022,7 @@ fn validate_custom_dependencies(
         let id = object
             .bodies()
             .iter()
+            .chain(supports.iter())
             .find(|b| b.index == i)
             .ok_or(PhysicsError::InvalidHandle)?;
         if !body_ids.is_valid(id.index, id.generation) {
@@ -904,7 +1055,7 @@ fn validate_custom_rows(rows: &[ConstraintRow]) -> Result<(), PhysicsError> {
         {
             return Err(PhysicsError::NonFinite);
         }
-        if r.min_impulse > r.max_impulse {
+        if r.min_impulse > r.max_impulse || r.effective_mass < 0.0 {
             return Err(PhysicsError::InvalidParameter);
         }
     }
@@ -918,6 +1069,7 @@ impl World2d {
         &mut self,
         object: T,
     ) -> Result<UserConstraintId, PhysicsError> {
+        self.reject_if_stepping()?;
         let count = object.row_count();
         if !(1..=MAX_USER_CONSTRAINT_ROWS_2D).contains(&count) {
             return Err(PhysicsError::InvalidParameter);
@@ -936,8 +1088,16 @@ impl World2d {
         if !dynamic {
             return Err(PhysicsError::InvalidParameter);
         }
+        let mut initial_supports = Vec::new();
+        object.dynamic_support_bodies(&mut initial_supports);
         let mut owners = Vec::new();
-        validate_custom_dependencies(&object, &self.body_ids, &self.body_slots, &mut owners)?;
+        validate_custom_dependencies(
+            &object,
+            &initial_supports,
+            &self.body_ids,
+            &self.body_slots,
+            &mut owners,
+        )?;
 
         let id = UserConstraintId(self.custom.next);
         let next = id.0.checked_add(1).ok_or(PhysicsError::CapacityExceeded)?;
@@ -963,6 +1123,7 @@ impl World2d {
 
     /// Removes a previously registered [`CustomConstraint2d`] block and invokes `on_removed`.
     pub fn remove_custom_constraint(&mut self, id: UserConstraintId) -> Result<(), PhysicsError> {
+        self.reject_if_stepping()?;
         let pos = self
             .custom
             .blocks
@@ -993,10 +1154,14 @@ impl World2d {
     }
 
     /// Mutably borrows a live registered [`CustomConstraint2d`] by ID and concrete type.
+    /// Returns `None` while a pull-model step is in progress.
     pub fn custom_constraint_mut<T: CustomConstraint2d + 'static>(
         &mut self,
         id: UserConstraintId,
     ) -> Option<&mut T> {
+        if self.pull_step.is_active() {
+            return None;
+        }
         self.custom
             .blocks
             .iter_mut()

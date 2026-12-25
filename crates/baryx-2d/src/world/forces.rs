@@ -2,7 +2,9 @@
 
 use super::*;
 use baryx_core::SensorMode;
-use baryx_foundation::math::{clamp_f32, max_f32, min_f32};
+use baryx_foundation::math::{
+    abs_f64, clamp_f32, max_f32, max_f64, min_f32, narrow_down_f32, narrow_up_f32,
+};
 use baryx_geom2d::project_point_2d;
 
 /// Parameters for a deterministic radial 2D explosion impulse query.
@@ -155,20 +157,23 @@ impl World2d {
     ///
     /// Shapes are evaluated in canonical `(BodyId, ShapeId)` order for strict determinism.
     pub fn explode(&mut self, desc: ExplosionDesc2d<Vec2>) -> Result<usize, PhysicsError> {
+        self.reject_if_stepping()?;
         if !desc.position.is_finite() {
             return Err(PhysicsError::NonFinite);
         }
         let origin_f64 = DVec2::new(f64::from(desc.position.x), f64::from(desc.position.y));
-        self.explode_core(origin_f64, desc.position, None, desc)
+        self.explode_core(origin_f64, None, desc.position, None, desc)
     }
 
     pub(super) fn explode_core<P>(
         &mut self,
         blast_world: DVec2,
+        world_origin: Option<DVec2>,
         blast_local: Vec2,
         world_positions: Option<&[DVec2]>,
         desc: ExplosionDesc2d<P>,
     ) -> Result<usize, PhysicsError> {
+        self.reject_if_stepping()?;
         if !blast_world.is_finite()
             || !blast_local.is_finite()
             || !desc.radius.is_finite()
@@ -184,7 +189,10 @@ impl World2d {
         if !extent.is_finite() {
             return Err(PhysicsError::NonFinite);
         }
-        if extent == 0.0 || desc.impulse_per_length == 0.0 {
+        if desc.filter.sensor_mode == SensorMode::Only
+            || extent == 0.0
+            || desc.impulse_per_length == 0.0
+        {
             return Ok(0);
         }
 
@@ -195,10 +203,39 @@ impl World2d {
         if filter.body_types == 0 {
             return Ok(0);
         }
-        let query_box = Aabb2::new(
-            blast_local - Vec2::splat(extent),
-            blast_local + Vec2::splat(extent),
-        );
+        let blast_local_f64 = if let Some(orig) = world_origin {
+            DVec2::new(blast_world.x - orig.x, blast_world.y - orig.y)
+        } else {
+            DVec2::new(f64::from(blast_local.x), f64::from(blast_local.y))
+        };
+        if !blast_local_f64.is_finite() {
+            return Err(PhysicsError::NonFinite);
+        }
+        // In `World2dF64`, use a conservative outward-rounded `f32` broadphase query AABB so
+        // far-origin explosions (e.g. `1e8 m` from local origin) never lose candidates to ULP
+        // rounding before exact `f64`-rebased distance evaluation.
+        let query_box = if world_origin.is_some() {
+            let ext64 = f64::from(extent);
+            let min_x = blast_local_f64.x - ext64;
+            let max_x = blast_local_f64.x + ext64;
+            let min_y = blast_local_f64.y - ext64;
+            let max_y = blast_local_f64.y + ext64;
+            let eps64 = 2.0 * f64::from(f32::EPSILON);
+            let pad_x = max_f64(abs_f64(min_x), abs_f64(max_x)) * eps64;
+            let pad_y = max_f64(abs_f64(min_y), abs_f64(max_y)) * eps64;
+            Aabb2::new(
+                Vec2::new(
+                    narrow_down_f32(min_x - pad_x),
+                    narrow_down_f32(min_y - pad_y),
+                ),
+                Vec2::new(narrow_up_f32(max_x + pad_x), narrow_up_f32(max_y + pad_y)),
+            )
+        } else {
+            Aabb2::new(
+                blast_local - Vec2::splat(extent),
+                blast_local + Vec2::splat(extent),
+            )
+        };
         if !query_box.min.is_finite() || !query_box.max.is_finite() {
             return Err(PhysicsError::NonFinite);
         }
@@ -253,7 +290,6 @@ impl World2d {
         candidates.sort_unstable();
         candidates.dedup_by_key(|c| c.2);
 
-        let mut affected_bodies: Vec<u32> = Vec::new();
         let mut pending: Vec<(BodyId, Vec2, Vec2)> = Vec::new(); // (body_id, impulse, lever_r)
 
         for &(_, _, s_idx) in &candidates {
@@ -302,6 +338,7 @@ impl World2d {
                     let max_t = max_f32(ray_len - 1.0e-4, 0.0);
                     let occluded = self.cast_occlusion_ray(
                         blast_world,
+                        blast_local_f64,
                         blast_local,
                         world_positions,
                         ray_dir,
@@ -344,35 +381,54 @@ impl World2d {
             pending.push((body_id, impulse, lever));
         }
 
-        // Validate all resulting velocities before committing.
+        // Accumulate per-body cumulative `(sum_v, sum_w)` across all shapes of the same body and
+        // validate finiteness for EVERY affected body BEFORE waking or committing ANY body.
+        // (`candidates` is sorted by `(body_id.raw(), shape_id.raw())`, so shapes per body are
+        // contiguous.)
+        let mut committed: Vec<(BodyId, Vec2, f32)> = Vec::new();
         for &(body_id, impulse, lever) in &pending {
             let b = &self.bodies[body_id.index as usize];
-            let next_v = b.lin_vel + impulse * b.inv_mass;
-            let next_w = b.ang_vel + lever.perp_dot(impulse) * b.inv_inertia;
-            if !next_v.is_finite() || !next_w.is_finite() {
+            let (cur_v, cur_w) = if let Some(last) = committed.last_mut().filter(|e| e.0 == body_id)
+            {
+                (&mut last.1, &mut last.2)
+            } else {
+                committed.push((body_id, b.lin_vel, b.ang_vel));
+                let last = committed.last_mut().unwrap();
+                (&mut last.1, &mut last.2)
+            };
+            let dv = impulse * b.inv_mass;
+            let next_v = (*cur_v + dv).flush_subnormal();
+            let next_w = if b.inv_inertia > 0.0 {
+                let dw = lever.perp_dot(impulse) * b.inv_inertia;
+                if !dw.is_finite() {
+                    return Err(PhysicsError::NonFinite);
+                }
+                flush_subnormal_f32(*cur_w + dw)
+            } else {
+                *cur_w
+            };
+            if !dv.is_finite() || !next_v.is_finite() || !next_w.is_finite() {
                 return Err(PhysicsError::NonFinite);
             }
+            *cur_v = next_v;
+            *cur_w = next_w;
         }
 
-        for (body_id, impulse, lever) in pending {
+        for &(body_id, final_v, final_w) in &committed {
             let idx = body_id.index as usize;
             self.wake_body_internal(idx);
             let b = &mut self.bodies[idx];
-            b.lin_vel = (b.lin_vel + impulse * b.inv_mass).flush_subnormal();
-            if b.inv_inertia > 0.0 {
-                b.ang_vel =
-                    flush_subnormal_f32(b.ang_vel + lever.perp_dot(impulse) * b.inv_inertia);
-            }
-            if affected_bodies.last().copied() != Some(body_id.index) {
-                affected_bodies.push(body_id.index);
-            }
+            b.lin_vel = final_v;
+            b.ang_vel = final_w;
         }
-        Ok(affected_bodies.len())
+        Ok(committed.len())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn cast_occlusion_ray(
         &self,
         blast_world: DVec2,
+        blast_local_f64: DVec2,
         blast_local: Vec2,
         world_positions: Option<&[DVec2]>,
         dir: Vec2,
@@ -419,10 +475,9 @@ impl World2d {
                 false
             } else {
                 let mut hit = false;
-                let local_origin = DVec2::new(f64::from(blast_local.x), f64::from(blast_local.y));
                 let rel_pad = 8.0 * f64::from(f32::EPSILON);
                 self.static_bvh.cast_ray_slab(
-                    local_origin,
+                    blast_local_f64,
                     dir,
                     max_t_f64,
                     rel_pad,
@@ -450,10 +505,172 @@ impl World2d {
         }
     }
 
+    fn wind_inv_dt(&self) -> f32 {
+        if self.prev_substep_h > 0.0 {
+            let total_substeps = self
+                .config
+                .substeps
+                .saturating_add(self.config.extra_substeps)
+                .max(1);
+            1.0 / (self.prev_substep_h * total_substeps as f32)
+        } else {
+            60.0
+        }
+    }
+
+    fn compute_shape_wind_raw(
+        b: &BodyData2d,
+        srec: &ShapeRecord2d,
+        desc: WindDesc2d,
+    ) -> Result<(Vec2, f32, Vec2, f32), PhysicsError> {
+        // Compute shape centroid lever strictly in body-local space so far-origin coordinates
+        // never suffer `f32` cancellation (`world_centroid - world_center`).
+        let shape_q = b.transform.q * srec.local_transform.q;
+        let centroid_local = shape_local_centroid_2d(&srec.shape);
+        let centroid_body_local =
+            srec.local_transform.p + srec.local_transform.q.rotate(centroid_local);
+        let lever = b.transform.q.rotate(centroid_body_local - b.local_center);
+        let point_vel = b.lin_vel + Vec2::new(-b.ang_vel * lever.y, b.ang_vel * lever.x);
+        let v_rel = desc.velocity - point_vel;
+        let speed = v_rel.length();
+        if !speed.is_finite() || !lever.is_finite() {
+            return Err(PhysicsError::NonFinite);
+        }
+        if speed <= 1.0e-12 {
+            return Ok((Vec2::ZERO, 0.0, lever, 0.0));
+        }
+        let dir = v_rel * (1.0 / speed);
+        let perp_dir = Vec2::new(-dir.y, dir.x);
+        let q_dyn = 0.5 * desc.air_density * speed * speed;
+        if !q_dyn.is_finite() {
+            return Err(PhysicsError::NonFinite);
+        }
+
+        let mut force = Vec2::ZERO;
+        let mut torque = 0.0f32;
+
+        match *srec.shape.primitive() {
+            Shape2d::Circle(c) => {
+                let area_perp = 2.0 * c.radius;
+                force = dir * (q_dyn * desc.drag * area_perp);
+                torque = lever.perp_dot(force);
+            }
+            Shape2d::Capsule(c) => {
+                let d = shape_q.rotate(c.b - c.a);
+                let shaft_perp = abs_f32(d.perp_dot(dir));
+                let area_perp = (2.0 * c.radius) + shaft_perp;
+                let mut normal = Vec2::new(-d.y, d.x).normalize_or_zero();
+                if normal.dot(dir) > 0.0 {
+                    normal = -normal;
+                }
+                let lift_scale = normal.perp_dot(dir);
+                let f_drag = dir * (q_dyn * desc.drag * area_perp);
+                let f_lift = perp_dir * (q_dyn * desc.lift * shaft_perp * lift_scale);
+                force = f_drag + f_lift;
+                let edge_lever = lever + normal * c.radius;
+                torque = edge_lever.perp_dot(force);
+            }
+            Shape2d::Box(rect) => {
+                let poly = rect.to_polygon();
+                accumulate_polygon_wind(
+                    poly.vertices(),
+                    b.transform.q,
+                    b.local_center,
+                    srec.local_transform,
+                    dir,
+                    perp_dir,
+                    q_dyn,
+                    desc.drag,
+                    desc.lift,
+                    &mut force,
+                    &mut torque,
+                );
+            }
+            Shape2d::Polygon(poly) => {
+                accumulate_polygon_wind(
+                    poly.vertices(),
+                    b.transform.q,
+                    b.local_center,
+                    srec.local_transform,
+                    dir,
+                    perp_dir,
+                    q_dyn,
+                    desc.drag,
+                    desc.lift,
+                    &mut force,
+                    &mut torque,
+                );
+            }
+            Shape2d::Segment(seg) => {
+                let d = shape_q.rotate(seg.b - seg.a);
+                let area_perp = abs_f32(d.perp_dot(dir));
+                let mut normal = Vec2::new(-d.y, d.x).normalize_or_zero();
+                if normal.dot(dir) > 0.0 {
+                    normal = -normal;
+                }
+                let lift_scale = normal.perp_dot(dir);
+                force = dir * (q_dyn * desc.drag * area_perp)
+                    + perp_dir * (q_dyn * desc.lift * area_perp * lift_scale);
+                torque = lever.perp_dot(force);
+            }
+            Shape2d::ChainSegment(seg) => {
+                let d = shape_q.rotate(seg.b - seg.a);
+                let area_perp = d.perp_dot(dir);
+                if area_perp > 0.0 {
+                    let normal = Vec2::new(d.y, -d.x).normalize_or_zero();
+                    let lift_scale = normal.perp_dot(dir);
+                    force = dir * (q_dyn * desc.drag * area_perp)
+                        + perp_dir * (q_dyn * desc.lift * area_perp * lift_scale);
+                    torque = lever.perp_dot(force);
+                }
+            }
+            Shape2d::Scaled(_) => {}
+        }
+
+        if !force.is_finite() || !torque.is_finite() {
+            return Err(PhysicsError::NonFinite);
+        }
+        Ok((force, torque, lever, speed))
+    }
+
+    fn clamp_wind_force_torque(
+        b: &BodyData2d,
+        force: &mut Vec2,
+        torque: &mut f32,
+        lever: Vec2,
+        max_lever_len: f32,
+        speed: f32,
+        inv_dt: f32,
+    ) {
+        if speed <= 0.0 {
+            return;
+        }
+        // Clamp BOTH drag and lift (via full `force.length()`) as well as angular lever-arm
+        // acceleration contribution at the application point so neither drag nor lift nor spin
+        // torque can reverse or overshoot relative velocity in a single step.
+        let lever_sq = lever.length_squared();
+        let k = b.inv_mass + b.inv_inertia * lever_sq;
+        let force_len = force.length();
+        let push_force = k * force_len;
+        let dv_lin = *force * b.inv_mass;
+        let dw_ang = *torque * b.inv_inertia;
+        let dv_at_lever = (dv_lin + Vec2::new(-lever.y, lever.x) * dw_ang).length();
+        let ref_arm = max_f32(max_lever_len, b.max_extent);
+        let dv_bound = dv_lin.length() + abs_f32(dw_ang) * ref_arm;
+        let push = max_f32(push_force, max_f32(dv_at_lever, dv_bound));
+        let limit = speed * inv_dt;
+        if push > limit && push > 0.0 {
+            let scale = limit / push;
+            *force = *force * scale;
+            *torque *= scale;
+        }
+    }
+
     /// Computes aerodynamic drag and lift forces on a single shape using projected cross-sectional
-    /// areas relative to `v_rel = desc.velocity - v_point`, applying Box2D v3-style stability
-    /// clamping so high winds cannot reverse relative velocity in a single step.
+    /// areas relative to `v_rel = desc.velocity - v_point`, applying stability clamping across
+    /// both drag and lift so high winds cannot reverse relative velocity in a single step.
     pub fn apply_wind(&mut self, shape_id: ShapeId, desc: WindDesc2d) -> Result<(), PhysicsError> {
+        self.reject_if_stepping()?;
         desc.validate()?;
         if !self.shape_ids.is_valid(shape_id.index, shape_id.generation) {
             return Err(PhysicsError::InvalidHandle);
@@ -484,123 +701,20 @@ impl World2d {
             return Ok(());
         }
 
-        let shape_tf = compose_transform_2d(b.transform, srec.local_transform);
-        let centroid_local = shape_local_centroid_2d(&srec.shape);
-        let centroid_world = shape_tf.p + shape_tf.q.rotate(centroid_local);
-        let lever = centroid_world - b.world_center;
-        let point_vel = b.lin_vel + Vec2::new(-b.ang_vel * lever.y, b.ang_vel * lever.x);
-        let v_rel = desc.velocity - point_vel;
-        let speed = v_rel.length();
-        if !speed.is_finite() {
-            return Err(PhysicsError::NonFinite);
-        }
-        if speed <= 1.0e-12 {
+        let (mut force, mut torque, lever, speed) = Self::compute_shape_wind_raw(&b, srec, desc)?;
+        if speed <= 0.0 {
             return Ok(());
         }
-        let dir = v_rel * (1.0 / speed);
-        let perp_dir = Vec2::new(-dir.y, dir.x);
-        let q_dyn = 0.5 * desc.air_density * speed * speed;
-        if !q_dyn.is_finite() {
-            return Err(PhysicsError::NonFinite);
-        }
-
-        let mut force = Vec2::ZERO;
-        let mut torque = 0.0f32;
-
-        match *srec.shape.primitive() {
-            Shape2d::Circle(c) => {
-                let area_perp = 2.0 * c.radius;
-                force = dir * (q_dyn * desc.drag * area_perp);
-                torque = lever.perp_dot(force);
-            }
-            Shape2d::Capsule(c) => {
-                let d = shape_tf.q.rotate(c.b - c.a);
-                let shaft_perp = abs_f32(d.perp_dot(dir));
-                let area_perp = (2.0 * c.radius) + shaft_perp;
-                let mut normal = Vec2::new(-d.y, d.x).normalize_or_zero();
-                if normal.dot(dir) > 0.0 {
-                    normal = -normal;
-                }
-                let lift_scale = normal.perp_dot(dir);
-                let f_drag = dir * (q_dyn * desc.drag * area_perp);
-                let f_lift = perp_dir * (q_dyn * desc.lift * shaft_perp * lift_scale);
-                force = f_drag + f_lift;
-                let edge_lever = lever + normal * c.radius;
-                torque = edge_lever.perp_dot(force);
-            }
-            Shape2d::Box(rect) => {
-                let poly = rect.to_polygon();
-                accumulate_polygon_wind(
-                    poly.vertices(),
-                    shape_tf,
-                    b.world_center,
-                    dir,
-                    perp_dir,
-                    q_dyn,
-                    desc.drag,
-                    desc.lift,
-                    &mut force,
-                    &mut torque,
-                );
-            }
-            Shape2d::Polygon(poly) => {
-                accumulate_polygon_wind(
-                    poly.vertices(),
-                    shape_tf,
-                    b.world_center,
-                    dir,
-                    perp_dir,
-                    q_dyn,
-                    desc.drag,
-                    desc.lift,
-                    &mut force,
-                    &mut torque,
-                );
-            }
-            Shape2d::Segment(seg) => {
-                let d = shape_tf.q.rotate(seg.b - seg.a);
-                let area_perp = abs_f32(d.perp_dot(dir));
-                let mut normal = Vec2::new(-d.y, d.x).normalize_or_zero();
-                if normal.dot(dir) > 0.0 {
-                    normal = -normal;
-                }
-                let lift_scale = normal.perp_dot(dir);
-                force = dir * (q_dyn * desc.drag * area_perp)
-                    + perp_dir * (q_dyn * desc.lift * area_perp * lift_scale);
-                torque = lever.perp_dot(force);
-            }
-            Shape2d::ChainSegment(seg) => {
-                let d = shape_tf.q.rotate(seg.b - seg.a);
-                let area_perp = d.perp_dot(dir);
-                if area_perp > 0.0 {
-                    let normal = Vec2::new(d.y, -d.x).normalize_or_zero();
-                    let lift_scale = normal.perp_dot(dir);
-                    force = dir * (q_dyn * desc.drag * area_perp)
-                        + perp_dir * (q_dyn * desc.lift * area_perp * lift_scale);
-                    torque = lever.perp_dot(force);
-                }
-            }
-            Shape2d::Scaled(_) => {}
-        }
-
-        // Stability clamp (matching Box2D v3 `b2Shape_ApplyWind`): never reverse relative velocity
-        // in one simulation step.
-        if speed > 0.0 {
-            let inv_dt = if self.prev_substep_h > 0.0 {
-                let total_substeps = (self.config.substeps + self.config.extra_substeps).max(1);
-                1.0 / (self.prev_substep_h * total_substeps as f32)
-            } else {
-                60.0
-            };
-            let k = b.inv_mass + b.inv_inertia * lever.length_squared();
-            let push = k * force.dot(dir);
-            let limit = speed * inv_dt;
-            if push > limit && push > 0.0 {
-                let scale = limit / push;
-                force = force * scale;
-                torque *= scale;
-            }
-        }
+        let inv_dt = self.wind_inv_dt();
+        Self::clamp_wind_force_torque(
+            &b,
+            &mut force,
+            &mut torque,
+            lever,
+            lever.length(),
+            speed,
+            inv_dt,
+        );
 
         let next_force = (b.force + force).flush_subnormal();
         let next_torque = flush_subnormal_f32(b.torque + torque);
@@ -618,19 +732,36 @@ impl World2d {
     }
 
     /// Applies aerodynamic wind drag and lift to every solid shape attached to `body_id` in
-    /// canonical shape-ID order.
+    /// canonical shape-ID order, accumulating total force and torque before clamping once so
+    /// multi-fixture compounds cannot overshoot stability bounds.
     pub fn apply_wind_to_body(
         &mut self,
         body_id: BodyId,
         desc: WindDesc2d,
     ) -> Result<(), PhysicsError> {
+        self.reject_if_stepping()?;
         desc.validate()?;
         if !self.body_ids.is_valid(body_id.index, body_id.generation) {
             return Err(PhysicsError::InvalidHandle);
         }
         let b_idx = body_id.index as usize;
+        let slot = self
+            .body_slots
+            .get(b_idx)
+            .copied()
+            .ok_or(PhysicsError::InvalidHandle)?;
+        if slot.body_type() != BodyType::Dynamic || desc.air_density == 0.0 {
+            return Ok(());
+        }
+        let b = self.bodies[b_idx];
+        if b.disabled || b.quarantined || b.inv_mass <= 0.0 {
+            return Ok(());
+        }
+        if !b.awake && !desc.wake {
+            return Ok(());
+        }
         let mut shapes: Vec<ShapeId> = Vec::new();
-        let mut cursor = self.bodies[b_idx].first_shape;
+        let mut cursor = b.first_shape;
         while let Some(s) = self.shapes.get(cursor as usize) {
             if s.alive
                 && !s.is_sensor
@@ -641,8 +772,52 @@ impl World2d {
             cursor = s.next_body_shape;
         }
         shapes.sort_unstable_by_key(|s| s.raw());
+
+        let mut total_force = Vec2::ZERO;
+        let mut total_torque = 0.0f32;
+        let mut max_speed = 0.0f32;
+        let mut max_lever_len = 0.0f32;
+        let mut dominant_lever = Vec2::ZERO;
         for sid in shapes {
-            self.apply_wind(sid, desc)?;
+            let srec = &self.shapes[sid.index as usize];
+            let (f, tau, lever, speed) = Self::compute_shape_wind_raw(&b, srec, desc)?;
+            total_force += f;
+            total_torque += tau;
+            if !total_force.is_finite() || !total_torque.is_finite() {
+                return Err(PhysicsError::NonFinite);
+            }
+            let lever_len = lever.length();
+            if lever_len > max_lever_len {
+                max_lever_len = lever_len;
+                dominant_lever = lever;
+            }
+            max_speed = max_f32(max_speed, speed);
+        }
+        if max_speed <= 0.0 {
+            return Ok(());
+        }
+        let inv_dt = self.wind_inv_dt();
+        Self::clamp_wind_force_torque(
+            &b,
+            &mut total_force,
+            &mut total_torque,
+            dominant_lever,
+            max_lever_len,
+            max_speed,
+            inv_dt,
+        );
+
+        let next_force = (b.force + total_force).flush_subnormal();
+        let next_torque = flush_subnormal_f32(b.torque + total_torque);
+        if !next_force.is_finite() || !next_torque.is_finite() {
+            return Err(PhysicsError::NonFinite);
+        }
+        if total_force != Vec2::ZERO || total_torque != 0.0 {
+            if !b.awake {
+                self.wake_body_internal(b_idx);
+            }
+            self.bodies[b_idx].force = next_force;
+            self.bodies[b_idx].torque = next_torque;
         }
         Ok(())
     }
@@ -651,8 +826,9 @@ impl World2d {
 #[allow(clippy::too_many_arguments)]
 fn accumulate_polygon_wind(
     vertices: &[Vec2],
-    shape_tf: Transform2,
-    body_world_center: Vec2,
+    body_q: Rot2,
+    body_local_center: Vec2,
+    shape_local_tf: Transform2,
     dir: Vec2,
     perp_dir: Vec2,
     q_dyn: f32,
@@ -665,13 +841,14 @@ fn accumulate_polygon_wind(
     if count < 3 {
         return;
     }
+    let shape_q = body_q * shape_local_tf.q;
     let mut v1 = vertices[count - 1];
     for &v2 in vertices {
         let edge_local = v2 - v1;
         let edge_center_local = (v1 + v2) * 0.5;
         v1 = v2;
 
-        let d = shape_tf.q.rotate(edge_local);
+        let d = shape_q.rotate(edge_local);
         let area_perp = d.perp_dot(dir);
         if area_perp <= 0.0 {
             continue; // Leeward / back-facing edge.
@@ -681,8 +858,8 @@ fn accumulate_polygon_wind(
         // smooth zero lift at 0 deg and 90 deg and peak aerodynamic deflection at 45 deg.
         let lift_proj = area_perp * normal.perp_dot(dir);
         let f_edge = dir * (q_dyn * drag * area_perp) + perp_dir * (q_dyn * lift * lift_proj);
-        let edge_world = shape_tf.p + shape_tf.q.rotate(edge_center_local);
-        let edge_lever = edge_world - body_world_center;
+        let edge_body_local = shape_local_tf.p + shape_local_tf.q.rotate(edge_center_local);
+        let edge_lever = body_q.rotate(edge_body_local - body_local_center);
         *total_force += f_edge;
         *total_torque += edge_lever.perp_dot(f_edge);
     }
@@ -693,12 +870,18 @@ impl World2dF64 {
     /// Applies a radial blast impulse in authoritative `f64` world coordinates, returning the
     /// number of distinct dynamic bodies affected.
     pub fn explode(&mut self, desc: ExplosionDesc2d<DVec2>) -> Result<usize, PhysicsError> {
+        self.inner.reject_if_stepping()?;
         if !desc.position.is_finite() {
             return Err(PhysicsError::NonFinite);
         }
         let local_pos = desc.position.sub_to_f32(self.origin);
-        self.inner
-            .explode_core(desc.position, local_pos, Some(&self.world_positions), desc)
+        self.inner.explode_core(
+            desc.position,
+            Some(self.origin),
+            local_pos,
+            Some(&self.world_positions),
+            desc,
+        )
     }
 
     /// Applies aerodynamic drag and lift to a single shape.

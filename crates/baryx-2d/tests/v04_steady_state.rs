@@ -65,6 +65,52 @@ impl CustomConstraint2d for SteadyDamper2d {
     }
 }
 
+#[derive(Clone)]
+struct SteadySpring2d {
+    bodies: [BodyId; 1],
+    stiffness: f32,
+}
+
+impl UserConstraint for SteadySpring2d {
+    fn bodies(&self) -> &[BodyId] {
+        &self.bodies
+    }
+
+    fn collect_dependencies(&self, out: &mut Vec<SolverOwner>) {
+        out.push(SolverOwner::Rigid(self.bodies[0].index));
+    }
+
+    fn prepare_substep(&mut self, ctx: &mut ConstraintStageContext<'_>) {
+        let row = &mut ctx.rows_mut()[0];
+        row.effective_mass = 0.25;
+        row.bias = 0.1;
+        row.min_impulse = -self.stiffness;
+        row.max_impulse = self.stiffness;
+        row.softness = Softness::RIGID;
+    }
+
+    fn solve_rows(&mut self, ctx: &mut ConstraintStageContext<'_>) {
+        let use_bias = ctx.use_bias;
+        let row = &mut ctx.rows_mut()[0];
+        let _ = solve_tgs_row(row, 0.0, use_bias);
+    }
+}
+
+impl CustomConstraint2d for SteadySpring2d {
+    fn jacobian(&self, _row: usize, body: BodyId) -> (Vec2, f32) {
+        if body == self.bodies[0] {
+            (Vec2::Y, 0.0)
+        } else {
+            (Vec2::ZERO, 0.0)
+        }
+    }
+
+    fn encode_deterministic(&self, h: &mut CanonicalHasher) -> Result<(), PhysicsError> {
+        h.push_u64(self.bodies[0].raw());
+        h.push_f32(self.stiffness)
+    }
+}
+
 #[test]
 fn v04_steady_state_step_pull_step_snapshot_and_raycast_zero_alloc() {
     let cfg = SolverConfig {
@@ -193,7 +239,7 @@ fn v04_steady_state_step_pull_step_snapshot_and_raycast_zero_alloc() {
         )
         .unwrap();
 
-    world
+    let damper_id = world
         .register_custom_constraint(SteadyDamper2d {
             bodies: [mover_body],
             damping: 5.0,
@@ -201,17 +247,36 @@ fn v04_steady_state_step_pull_step_snapshot_and_raycast_zero_alloc() {
         .unwrap();
 
     let mut snap = World2dSnapshot::default();
+    let mut snap_alt = World2dSnapshot::default();
     let dt = 1.0 / 60.0;
 
-    // Warm up step, pull-step, snapshot capture/restore, and raycast capacities.
+    // Warm up step, pull-step, cancel-step, snapshot capture/restore (including alternating
+    // concrete custom constraint types in slot 0 via `spare` recycling), and raycast capacities.
     for _ in 0..8 {
         world.step(dt, &InlineScheduler).unwrap();
     }
     world.capture_snapshot(&mut snap);
+    world.remove_custom_constraint(damper_id).unwrap();
+    world
+        .register_custom_constraint(SteadySpring2d {
+            bodies: [mover_body],
+            stiffness: 4.0,
+        })
+        .unwrap();
+    world.step(dt, &InlineScheduler).unwrap();
+    world.capture_snapshot(&mut snap_alt);
+
+    // Warm up alternating restores and pull-step cancel so spare pools and scratch buffers settle.
     world.restore_snapshot(&snap).unwrap();
+    world.restore_snapshot(&snap_alt).unwrap();
+    world.restore_snapshot(&snap).unwrap();
+    world.begin_step(dt).unwrap();
+    let _ = world.continue_step(1).unwrap();
+    world.cancel_step();
     world.begin_step(dt).unwrap();
     while world.continue_step(2).unwrap() != StepStatus2d::Complete {}
     world.capture_snapshot(&mut snap);
+    world.restore_snapshot(&snap_alt).unwrap();
     world.restore_snapshot(&snap).unwrap();
     let ray = Ray2d {
         origin: Vec2::new(0.0, 5.0),
@@ -220,14 +285,20 @@ fn v04_steady_state_step_pull_step_snapshot_and_raycast_zero_alloc() {
     };
     let _ = world.cast_ray(ray, QueryFilter2d::ALL);
 
-    // Measure steady-state allocations: MUST be 0 across all hot operations!
+    // Measure steady-state allocations: MUST be 0 across all hot operations including
+    // alternating concrete custom-constraint snapshot restores and pull-step cancel!
     let before = COUNTER.counts();
     world.step(dt, &InlineScheduler).unwrap();
     world.capture_snapshot(&mut snap);
     world.begin_step(dt).unwrap();
+    let _ = world.continue_step(1).unwrap();
+    world.cancel_step();
+    world.begin_step(dt).unwrap();
     while world.continue_step(1).unwrap() != StepStatus2d::Complete {}
     let hit = world.cast_ray(ray, QueryFilter2d::ALL);
     assert!(hit.is_some());
+    world.restore_snapshot(&snap_alt).unwrap();
+    world.step(dt, &InlineScheduler).unwrap();
     world.restore_snapshot(&snap).unwrap();
     let after = COUNTER.counts();
     assert_eq!(

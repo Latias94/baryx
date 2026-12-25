@@ -121,6 +121,7 @@ impl World2d {
         &mut self,
         buffers: &mut [CommandBuffer2d<Vec2>],
     ) -> Result<(), PhysicsError> {
+        self.reject_if_stepping()?;
         buffers.sort_unstable_by_key(|b| b.key);
         if buffers.windows(2).any(|p| p[0].key == p[1].key) {
             return Err(PhysicsError::DuplicateOrderKey);
@@ -207,6 +208,7 @@ impl World2dF64 {
         &mut self,
         buffers: &mut [CommandBuffer2d<DVec2>],
     ) -> Result<(), PhysicsError> {
+        self.inner.reject_if_stepping()?;
         buffers.sort_unstable_by_key(|b| b.key);
         if buffers.windows(2).any(|p| p[0].key == p[1].key) {
             return Err(PhysicsError::DuplicateOrderKey);

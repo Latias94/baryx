@@ -279,6 +279,28 @@ impl JointStage<'_> {
             write_scalar_state(joint.encoded_b, b, &mut scratch.awake_states);
         }
     }
+    pub(super) fn overflow_filtered(self, scratch: &mut ScratchSolver2d, pass: Pass, ground: bool) {
+        for joint in &mut scratch.overflow_joints {
+            let is_ground =
+                !is_dynamic_state(joint.encoded_a) || !is_dynamic_state(joint.encoded_b);
+            if is_ground != ground {
+                continue;
+            }
+            let mut a = read_scalar_state(
+                joint.encoded_a,
+                &scratch.awake_states,
+                &scratch.readonly_states,
+            );
+            let mut b = read_scalar_state(
+                joint.encoded_b,
+                &scratch.awake_states,
+                &scratch.readonly_states,
+            );
+            pass.apply(joint, &mut a, &mut b, self.h);
+            write_scalar_state(joint.encoded_a, a, &mut scratch.awake_states);
+            write_scalar_state(joint.encoded_b, b, &mut scratch.awake_states);
+        }
+    }
 }
 
 impl Pass {
@@ -289,7 +311,8 @@ impl Pass {
             Self::Relax => joint.solve(a, b, h, false),
         }
         if joint.peak.enabled && !matches!(self, Self::Warm) {
-            let drive = if joint.spring.is_some() {
+            let has_spring = joint.spring.is_some_and(|sp| sp.hertz > 0.0);
+            let drive = if has_spring {
                 joint.motor_impulse + joint.limit_impulse + joint.spring_impulse
             } else {
                 joint.motor_impulse + joint.limit_impulse
@@ -301,7 +324,7 @@ impl Pass {
                 ),
                 JointKind2d::Revolute { .. } => (joint.linear_impulse, drive),
                 JointKind2d::Distance { .. } => (
-                    if joint.spring.is_some() {
+                    if has_spring {
                         Vec2::new(joint.linear_impulse.x + joint.spring_impulse, 0.0)
                     } else {
                         joint.linear_impulse

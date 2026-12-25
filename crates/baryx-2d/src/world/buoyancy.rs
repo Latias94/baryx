@@ -221,6 +221,7 @@ impl World2d {
         wake: BuoyancyWakePolicy,
         quadratic_drag: f32,
     ) -> Res<BuoyancyResult2d<P>> {
+        self.reject_if_stepping()?;
         surface.validate()?;
         finite(
             dt.is_finite()

@@ -75,6 +75,7 @@ impl World2d {
         target_rot: Rot2,
         dt: f32,
     ) -> Res<()> {
+        self.reject_if_stepping()?;
         let i = id.index as usize;
         let slot = *self.body_slots.get(i).ok_or(PhysicsError::InvalidHandle)?;
         if slot.body_type() != BodyType::Kinematic
@@ -101,10 +102,30 @@ impl World2d {
             delta_origin + (q_target.rotate(b.local_center) - b.transform.q.rotate(b.local_center));
         let inv_dt = 1.0 / dt;
         let lin_vel = (delta_center * inv_dt).flush_subnormal();
+        // Match the solver's `atan(w * h)` per-substep rotation integration (`integrate_rotation_2d`)
+        // by inverting `atan` via `w = tan(delta_theta / substeps) / h` so both `step(dt)` and
+        // `predicted_step_pose(id, dt)` reach `target_rot` accurately for any substep count.
         let ang_vel = if fixed_rot {
             0.0
         } else {
-            flush_subnormal_f32(crate::joint::relative_angle(b.transform.q, q_target) * inv_dt)
+            let delta_theta = crate::joint::relative_angle(b.transform.q, q_target);
+            let steps = self
+                .config
+                .substeps
+                .saturating_add(self.config.extra_substeps)
+                .max(1);
+            let h = dt / (steps as f32);
+            let sub_theta = delta_theta / (steps as f32);
+            const MAX_TAN_SUB_ANGLE: f32 = core::f32::consts::FRAC_PI_2 - 1.0e-4;
+            let clamped =
+                baryx_foundation::math::clamp_f32(sub_theta, -MAX_TAN_SUB_ANGLE, MAX_TAN_SUB_ANGLE);
+            let (s, c) = baryx_foundation::math::sin_cos(clamped);
+            let dw = if abs_f32(c) > 1.0e-20 {
+                s / c
+            } else {
+                sub_theta
+            };
+            flush_subnormal_f32(dw / h)
         };
         if !lin_vel.is_finite() || !ang_vel.is_finite() {
             return Err(PhysicsError::NonFinite);
@@ -141,6 +162,7 @@ impl World2d {
         world: DVec2,
         displacement: Vec2,
     ) -> Res<()> {
+        self.reject_if_stepping()?;
         let i = id.index as usize;
         let slot = self.body_slots.get(i).ok_or(PhysicsError::InvalidHandle)?;
         if slot.body_type() != BodyType::Kinematic
