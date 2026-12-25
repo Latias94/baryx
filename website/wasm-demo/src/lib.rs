@@ -173,6 +173,13 @@ pub extern "C" fn spawn_object(x: f32, y: f32) -> u32 {
     interact(x, y, false)
 }
 #[unsafe(no_mangle)]
+pub extern "C" fn trigger_toolbar_spawn() -> u32 {
+    edit(|d| match &mut d.scene {
+        Scene::Car2d(c) => c.explode_near_car(d.tick),
+        _ => interact_inner(d, 0.0, 0.0, false),
+    })
+}
+#[unsafe(no_mangle)]
 pub extern "C" fn excavate(x: f32, y: f32) -> u32 {
     interact(x, y, true)
 }
@@ -180,49 +187,50 @@ fn interact(x: f32, y: f32, dig: bool) -> u32 {
     if !x.is_finite() || !y.is_finite() {
         return 0;
     }
-    edit(|d| {
-        if dig && d.id != 11 {
-            return Err(PhysicsError::InvalidParameter);
+    edit(|d| interact_inner(d, x, y, dig))
+}
+fn interact_inner(d: &mut Demo, x: f32, y: f32, dig: bool) -> Res {
+    if dig && d.id != 11 {
+        return Err(PhysicsError::InvalidParameter);
+    }
+    if !dig && d.id != 12 && d.id != 13 && d.count() >= 160 {
+        return Err(PhysicsError::CapacityExceeded);
+    }
+    let [yaw, pitch, dist] = d.camera;
+    let (x, y) = (clamp_f32(x, -1., 1.), clamp_f32(y, -1., 1.));
+    match &mut d.scene {
+        Scene::Plane(t) => {
+            // Keep even a capsule inside the frame at every rotor angle.
+            let p = Vec2::new(x, y) * dist;
+            t.spawn(p * (3.3 / max_f32(p.length(), 3.3)))
         }
-        if !dig && d.id != 12 && d.id != 13 && d.count() >= 160 {
-            return Err(PhysicsError::CapacityExceeded);
-        }
-        let [yaw, pitch, dist] = d.camera;
-        let (x, y) = (clamp_f32(x, -1., 1.), clamp_f32(y, -1., 1.));
-        match &mut d.scene {
-            Scene::Plane(t) => {
-                // Keep even a capsule inside the frame at every rotor angle.
-                let p = Vec2::new(x, y) * dist;
-                t.spawn(p * (3.3 / max_f32(p.length(), 3.3)))
-            }
-            Scene::Car2d(c) => c.explode_at(x, y, dist, d.tick),
-            Scene::Space(s) => {
-                let (sy, cy) = sin_cos(yaw);
-                let (sp, cp) = sin_cos(pitch);
-                let dir = Vec3::new(-sy * cp, -sp, -cy * cp);
-                let center = [
-                    4., 10., 0., 1.5, 1., 2.3, 1.0, 2.2, 2.4, 0., 2.2, 1., 1.05, 1.1,
-                ][d.id as usize];
-                let target = Vec3::Y * center
-                    + (Vec3::new(cy, 0., -sy) * x + Vec3::new(-sy * sp, cp, -cy * sp) * y) * dist;
-                let eye = Vec3::Y * center - dir * dist;
-                let ray = target - eye;
-                if dig {
-                    s.excavate(eye, ray.normalize_or_zero())
-                } else if (8..=10).contains(&d.id) {
-                    // Intersect the perspective ray with the horizontal drop surface.
-                    let hit = if ray.y < -0.001 && eye.y > center {
-                        eye + ray * ((center - eye.y) / ray.y)
-                    } else {
-                        target
-                    };
-                    s.launch(hit, dir)
+        Scene::Car2d(c) => c.explode_at(x, y, dist, d.tick),
+        Scene::Space(s) => {
+            let (sy, cy) = sin_cos(yaw);
+            let (sp, cp) = sin_cos(pitch);
+            let dir = Vec3::new(-sy * cp, -sp, -cy * cp);
+            let center = [
+                4., 10., 0., 1.5, 1., 2.3, 1.0, 2.2, 2.4, 0., 2.2, 1., 1.05, 1.1,
+            ][d.id as usize];
+            let target = Vec3::Y * center
+                + (Vec3::new(cy, 0., -sy) * x + Vec3::new(-sy * sp, cp, -cy * sp) * y) * dist;
+            let eye = Vec3::Y * center - dir * dist;
+            let ray = target - eye;
+            if dig {
+                s.excavate(eye, ray.normalize_or_zero())
+            } else if (8..=10).contains(&d.id) {
+                // Intersect the perspective ray with the horizontal drop surface.
+                let hit = if ray.y < -0.001 && eye.y > center {
+                    eye + ray * ((center - eye.y) / ray.y)
                 } else {
-                    s.launch(Vec3::new(target.x, max_f32(target.y, 0.6), target.z), dir)
-                }
+                    target
+                };
+                s.launch(hit, dir)
+            } else {
+                s.launch(Vec3::new(target.x, max_f32(target.y, 0.6), target.z), dir)
             }
         }
-    })
+    }
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn toggle_pose() -> u32 {
@@ -1576,5 +1584,143 @@ mod tests {
             car.step(t).unwrap();
         }
         assert_eq!(car.digest().unwrap(), boosted);
+
+        // Verify center click (0, 0) blasts at true canvas center x == 0.0, whereas toolbar
+        // explode_near_car blasts near the car's current position.
+        let mut car2 = Car2d::new().unwrap();
+        let chassis_x = car2.world.body_transform(car2.chassis).unwrap().p.x;
+        assert!(chassis_x < -4.0, "expected car start on left: {chassis_x}");
+        car2.explode_at(0.0, 0.0, 14.0, 0).unwrap();
+        assert!(
+            car2.blasts.last().unwrap().pos.x.abs() < 1e-4,
+            "spawn_object(0, 0) must blast true canvas center x=0, got {:?}",
+            car2.blasts.last().unwrap().pos
+        );
+        car2.explode_near_car(0).unwrap();
+        assert!(
+            (car2.blasts.last().unwrap().pos.x - (chassis_x + 0.9)).abs() < 0.05,
+            "toolbar Blast must target near car, got {:?}",
+            car2.blasts.last().unwrap().pos
+        );
+    }
+
+    #[test]
+    fn scene_13_paused_blasts_remain_bounded_and_visible() {
+        assert_eq!(init_scene(13), 1);
+        render_debug(1 << 11, 0.0, 0.0, 15.5);
+        let base_lines = line_count();
+        let base_points = point_count();
+
+        assert_eq!(trigger_toolbar_spawn(), 1);
+        render_debug(1 << 11, 0.0, 0.0, 15.5);
+        let one_blast_lines = line_count();
+        let one_blast_points = point_count();
+        assert!(
+            one_blast_lines > base_lines + 40,
+            "blast ring + sparks must be clearly visible on tick 0 ({one_blast_lines} vs {base_lines})"
+        );
+        assert!(one_blast_points > base_points + 4);
+
+        // Fire 29 more blasts while paused (total 30 blasts at tick 0).
+        for i in 1..30 {
+            let x = -0.5 + (i as f32 / 30.0);
+            assert_eq!(spawn_object(x, 0.1), 1);
+        }
+        render_debug(1 << 11, 0.0, 0.0, 15.5);
+        let max_lines = line_count();
+        let max_points = point_count();
+        let blast_len = read(|d| match &d.scene {
+            Scene::Car2d(c) => c.blasts.len(),
+            _ => 0,
+        });
+        assert_eq!(blast_len, crate::car2d::MAX_BLASTS);
+
+        // One more blast while paused must NOT grow draw counts beyond MAX_BLASTS.
+        assert_eq!(trigger_toolbar_spawn(), 1);
+        render_debug(1 << 11, 0.0, 0.0, 15.5);
+        assert_eq!(line_count(), max_lines);
+        assert_eq!(point_count(), max_points);
+    }
+
+    #[test]
+    fn scene_12_proxy_capsules_and_head_sphere_have_positive_signed_volume() {
+        use baryx_softbody::LocalColliderShape3d;
+
+        let signed_volume = |tris: &[[u32; 11]]| -> f32 {
+            let mut sum = 0.0_f64;
+            for tri in tris {
+                let a = Vec3::new(
+                    f32::from_bits(tri[0]),
+                    f32::from_bits(tri[1]),
+                    f32::from_bits(tri[2]),
+                );
+                let b = Vec3::new(
+                    f32::from_bits(tri[3]),
+                    f32::from_bits(tri[4]),
+                    f32::from_bits(tri[5]),
+                );
+                let c = Vec3::new(
+                    f32::from_bits(tri[6]),
+                    f32::from_bits(tri[7]),
+                    f32::from_bits(tri[8]),
+                );
+                sum += f64::from(a.dot(b.cross(c)));
+            }
+            (sum / 6.0) as f32
+        };
+
+        let s = Space::new(12).unwrap();
+        let anime = s.anime.as_ref().unwrap();
+        let tf = anime.frame;
+        let world_pt = |p: Vec3| tf.p + tf.q.rotate(p);
+
+        let mut checked_capsules = 0usize;
+        let mut checked_spheres = 0usize;
+        for (idx, col) in anime.proxies[..4].iter().enumerate() {
+            let mut g = Geometry::default();
+            match col.shape {
+                LocalColliderShape3d::TaperedCapsule {
+                    a,
+                    b,
+                    radius_a,
+                    radius_b,
+                } => {
+                    g.tapered_capsule_solid(
+                        world_pt(a),
+                        world_pt(b),
+                        radius_a,
+                        radius_b,
+                        0xc5d8_e6ff,
+                    );
+                    let vol = signed_volume(&g.tris);
+                    assert!(
+                        vol > 1e-4,
+                        "proxy {idx} tapered capsule must have positive CCW signed volume, got {vol}"
+                    );
+                    checked_capsules += 1;
+                }
+                LocalColliderShape3d::Sphere { center, radius } => {
+                    g.sphere_solid(world_pt(center), radius, 0xf2df_d7ff);
+                    let vol = signed_volume(&g.tris);
+                    assert!(
+                        vol > 1e-4,
+                        "proxy {idx} head sphere must have positive CCW signed volume, got {vol}"
+                    );
+                    checked_spheres += 1;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(checked_capsules, 3, "expected torso + 2 thighs");
+        assert_eq!(checked_spheres, 1, "expected head sphere");
+
+        // Degenerate a == b tapered capsule must also use right-handed basis (u x v = +n).
+        let mut g_deg = Geometry::default();
+        g_deg.tapered_capsule_solid(Vec3::Y, Vec3::Y, 0.25, 0.25, 0xffffffff);
+        let vol_deg = signed_volume(&g_deg.tris);
+        assert!(
+            vol_deg > 1e-3,
+            "degenerate tapered capsule must have positive CCW signed volume, got {vol_deg}"
+        );
     }
 }

@@ -21,7 +21,7 @@ Use Verim independently for allocation-free deterministic math and compact netwo
 
 ## Tier A + Tier B performance (`verim-bench`)
 
-Verified idle-CPU release measurements (Windows x64, Intel i7-11700 8C/16T AVX2, 16,384 items/batch, `Scalar4 == Sse2 == Avx2 == Neon` bit parity):
+Verified idle-CPU release measurements (Windows x64, Intel i7-11700 8C/16T AVX2, 16,384 items/batch; single-host `verim-bench` checks local `Scalar4 == Auto` bit parity, while cross-ISA CI tests verify `Scalar4 == Sse2 == Avx2 == Neon == Wasm128`):
 
 | Kernel (`f32`) | Before → After (ns/op) | Highlights |
 | --- | ---: | --- |

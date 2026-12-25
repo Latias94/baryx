@@ -7,6 +7,7 @@ import {
 
 const decoder = new TextDecoder();
 const MAX_ARCHIVE_BYTES = 64 * 1024 * 1024;
+const MAX_LIVE_MESSAGE_BYTES = 4 * 1024 * 1024;
 
 function formatDeltaMeters(v) {
   const n = Number(v || 0);
@@ -87,6 +88,7 @@ class BaryxReplayer extends HTMLElement {
     let liveSocket = null;
     let liveFrame = null;
     let liveActive = false;
+    let savedOfflineCamera = null;
 
     function updateProfileStrip(profile) {
       const bp = Math.max(0, Number(profile?.broadphase_us || 0));
@@ -122,6 +124,26 @@ class BaryxReplayer extends HTMLElement {
       liveStatusEl.textContent = text;
     }
 
+    function setOfflineControlsDisabled(disabled) {
+      if (playBtn) playBtn.disabled = disabled;
+      if (prevBtn) prevBtn.disabled = disabled;
+      if (nextBtn) nextBtn.disabled = disabled;
+      if (jumpDiffBtn) {
+        jumpDiffBtn.disabled = disabled ? true : !(summary && summary.firstDiffIndex >= 0);
+      }
+      if (scrubber) scrubber.disabled = disabled;
+      if (demoSelect) demoSelect.disabled = disabled;
+      if (peerSelect) peerSelect.disabled = disabled;
+    }
+
+    function hideOfflineAnnotations() {
+      const noteA = find('[data-note-a]');
+      if (noteA) { noteA.hidden = true; noteA.textContent = ''; }
+      const noteB = find('[data-note-b]');
+      if (noteB) { noteB.hidden = true; noteB.textContent = ''; }
+      if (diffMarker) diffMarker.hidden = true;
+    }
+
     function disconnectLive(reasonText = null) {
       const ws = liveSocket;
       liveSocket = null;
@@ -133,8 +155,29 @@ class BaryxReplayer extends HTMLElement {
       }
       if (liveToggleBtn) liveToggleBtn.textContent = zh ? '连接' : 'Connect';
       if (liveUrlInput) liveUrlInput.disabled = false;
+      setOfflineControlsDisabled(false);
+      if (savedOfflineCamera) {
+        ({
+          yaw,
+          pitch,
+          distance,
+          targetYaw,
+          targetPitch,
+          targetDistance,
+          camHeight,
+          is2d,
+        } = savedOfflineCamera);
+        savedOfflineCamera = null;
+      } else if (summary) {
+        frameCamera();
+      }
       setLiveStatus(reasonText ? 'error' : 'idle', reasonText || (zh ? '离线' : 'Offline'));
-      if (summary) syncUI();
+      if (summary) {
+        syncUI();
+      } else {
+        updateLegend();
+        dirty = true;
+      }
     }
 
     function syncLiveFrame(frame) {
@@ -147,6 +190,7 @@ class BaryxReplayer extends HTMLElement {
         yaw = targetYaw = is2d ? 0 : 0.42;
         pitch = targetPitch = is2d ? 0 : 0.28;
       }
+      hideOfflineAnnotations();
       statusBadge.hidden = false;
       statusBadge.className = 'diff-badge match';
       statusBadge.textContent = zh
@@ -197,7 +241,19 @@ class BaryxReplayer extends HTMLElement {
         showErrorBadge(msg);
         return;
       }
+      // Cancel any in-flight offline file upload so it cannot hijack the Live session.
+      loadSeq += 1;
       setPlaying(false);
+      savedOfflineCamera = {
+        yaw,
+        pitch,
+        distance,
+        targetYaw,
+        targetPitch,
+        targetDistance,
+        camHeight,
+        is2d,
+      };
       if (liveToggleBtn) liveToggleBtn.textContent = zh ? '断开' : 'Disconnect';
       if (liveUrlInput) liveUrlInput.disabled = true;
       setLiveStatus('connecting', zh ? '连接中…' : 'Connecting…');
@@ -210,12 +266,24 @@ class BaryxReplayer extends HTMLElement {
       }
       liveSocket = ws;
       liveActive = true;
+      setOfflineControlsDisabled(true);
+      hideOfflineAnnotations();
+      updateLegend();
       ws.onopen = () => {
         if (liveSocket !== ws) return;
         setLiveStatus('connected', zh ? '已连接 · 等待首帧…' : 'Connected · Waiting for frame…');
       };
       ws.onmessage = event => {
         if (liveSocket !== ws) return;
+        if (typeof event.data !== 'string' || event.data.length > MAX_LIVE_MESSAGE_BYTES) {
+          setLiveStatus(
+            'error',
+            zh
+              ? '忽略非文本或超大实时帧（上限 4 MiB）'
+              : 'Ignored non-text or oversized live frame (> 4 MiB)',
+          );
+          return;
+        }
         const parsed = parseLiveInspectorFrame(event.data);
         if (!parsed.ok) {
           setLiveStatus('error', zh ? `忽略畸形帧：${parsed.error}` : `Malformed frame: ${parsed.error}`);
@@ -275,7 +343,7 @@ class BaryxReplayer extends HTMLElement {
     function updateLegend() {
       const state = currentDebugState();
       const extras = [];
-      if (summary?.hasB && state.peerMode === 0 && summary.compareState === 'mismatch') {
+      if (!liveActive && summary?.hasB && state.peerMode === 0 && summary.compareState === 'mismatch') {
         extras.push({ color: '#ff4660', label: 'Peer B Ghost', zh: '节点 B 叠影' });
         extras.push({ color: '#ffb040', label: '1st Diff Body', zh: '首分歧刚体' });
         extras.push({ color: '#ffe066', label: 'Pos Delta', zh: '位移差矢量' });
@@ -459,15 +527,19 @@ class BaryxReplayer extends HTMLElement {
       syncUI();
     }
 
-    async function readArchiveFile(file) {
+    async function readArchiveFile(file, token) {
       if (!file || file.size === 0 || file.size > MAX_ARCHIVE_BYTES) {
-        showErrorBadge(zh ? '文件为空或超过 64 MiB 上限' : 'Archive empty or exceeds 64 MiB limit');
+        if (token === loadSeq) {
+          showErrorBadge(zh ? '文件为空或超过 64 MiB 上限' : 'Archive empty or exceeds 64 MiB limit');
+        }
         return null;
       }
       try {
         return new Uint8Array(await file.arrayBuffer());
       } catch {
-        showErrorBadge(zh ? '读取本地文件失败' : 'Failed to read local file');
+        if (token === loadSeq) {
+          showErrorBadge(zh ? '读取本地文件失败' : 'Failed to read local file');
+        }
         return null;
       }
     }
@@ -498,16 +570,16 @@ class BaryxReplayer extends HTMLElement {
 
     async function loadFileInto(slot, file) {
       const token = ++loadSeq;
-      const buf = await readArchiveFile(file);
+      const buf = await readArchiveFile(file, token);
       if (!buf || token !== loadSeq) return false;
       return commitBuffer(slot, buf);
     }
 
     async function loadFilePair(fileAObj, fileBObj) {
       const token = ++loadSeq;
-      const bufA = await readArchiveFile(fileAObj);
+      const bufA = await readArchiveFile(fileAObj, token);
       if (!bufA || token !== loadSeq) return false;
-      const bufB = await readArchiveFile(fileBObj);
+      const bufB = await readArchiveFile(fileBObj, token);
       if (!bufB || token !== loadSeq) return false;
       if (!commitBuffer('a', bufA)) return false;
       return commitBuffer('b', bufB);
@@ -538,31 +610,34 @@ class BaryxReplayer extends HTMLElement {
       };
     }
 
-    demoSelect.onchange = () => loadDemo(Number(demoSelect.value));
+    demoSelect.onchange = () => { if (!liveActive) loadDemo(Number(demoSelect.value)); };
     fileA.onchange = () => { loadFileInto('a', fileA.files?.[0]); fileA.value = ''; };
     fileB.onchange = () => { loadFileInto('b', fileB.files?.[0]); fileB.value = ''; };
     dlA.onclick = () => downloadSlot('a');
     dlB.onclick = () => downloadSlot('b');
     playBtn.onclick = () => {
+      if (liveActive) return;
       if (!playing && summary && summary.index >= summary.frameCount - 1) seekTo(0);
       setPlaying(!playing);
     };
-    prevBtn.onclick = () => { setPlaying(false); seekTo((summary?.index ?? 0) - 1); };
-    nextBtn.onclick = () => { setPlaying(false); seekTo((summary?.index ?? 0) + 1); };
+    prevBtn.onclick = () => { if (liveActive) return; setPlaying(false); seekTo((summary?.index ?? 0) - 1); };
+    nextBtn.onclick = () => { if (liveActive) return; setPlaying(false); seekTo((summary?.index ?? 0) + 1); };
     jumpDiffBtn.onclick = () => {
+      if (liveActive) return;
       if (summary && summary.firstDiffIndex >= 0) {
         setPlaying(false);
         seekTo(summary.firstDiffIndex);
       }
     };
     scrubber.oninput = () => {
+      if (liveActive) return;
       setPlaying(false);
       seekTo(Number(scrubber.value));
     };
 
     const onDebugChange = () => { updateLegend(); dirty = true; };
     viewSelect.onchange = onDebugChange;
-    peerSelect.onchange = onDebugChange;
+    peerSelect.onchange = () => { if (!liveActive) onDebugChange(); };
     colorSelect.onchange = onDebugChange;
     bodiesToggle.onchange = onDebugChange;
     for (const l of overlayLayers) l.onchange = onDebugChange;
@@ -598,7 +673,7 @@ class BaryxReplayer extends HTMLElement {
     };
 
     const onKeyDown = e => {
-      if (!visible || e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (liveActive || !visible || e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return;
       const active = document.activeElement;
       if (active && (/^(INPUT|TEXTAREA|SELECT)$/.test(active.tagName) || active.isContentEditable)) return;
       if (e.code === 'Space' || e.key === ' ') {

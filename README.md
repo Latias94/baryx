@@ -146,7 +146,7 @@ All 8 runtime simulation extensions (`E1–E8`) sustain **0 steady-state heap al
 
 ### Standalone `verim` math (`verim-bench`, ns/op, 16,384 items/batch, Tier A + Tier B)
 
-`verim` enforces bit-exact cross-ISA parity (`Scalar4 == Sse2 == Avx2 == Neon == Wasm128`, zero FMA, zero `libm`) on idle-CPU Windows x64 Intel i7-11700 AVX2 release measurements:
+`verim` enforces bit-exact cross-ISA parity (`Scalar4 == Sse2 == Avx2 == Neon == Wasm128`, zero FMA, zero `libm`) via cross-architecture CI tests and exhaustive `f32` sweeps; single-host `verim-bench` timings below were captured on idle-CPU Windows x64 Intel i7-11700 AVX2 (verifying local `Scalar4 == Auto` parity):
 
 | Linear algebra (`f32`) | Before → After (`verim`) | Highlights | Transcendentals (`f32`) | Scalar (1×) | AVX2 (8×) | Highlights |
 | --- | ---: | --- | --- | ---: | ---: | --- |

@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { homedir } from 'node:os';
 import {
+  paintLiveInspectorFrame,
   parseLiveInspectorFrame,
   validateLiveUrl,
 } from '../src/components/live-inspector.js';
@@ -160,7 +161,7 @@ const SCENES = [
   { id: 13, name: 'wheel-car-2d',     bodies: 10, ticks: 480, minY: -1.5,  maxY: 9.0,  maxRadius: 12.0, maxLinSpeed: 35.0, maxAngSpeed: 45.0 },
 ];
 
-function runTelemetryGate(spec) {
+function runTelemetryGate(spec, opts = {}) {
   assert.equal(api.reset_scene(), 1, `reset before telemetry for ${spec.name}`);
   let observedMinY = Infinity;
   let observedMaxY = -Infinity;
@@ -171,6 +172,15 @@ function runTelemetryGate(spec) {
   for (let t = 0; t < spec.ticks; t++) {
     if ((spec.id === 4 || spec.id === 12 || spec.id === 13) && t === 150) {
       assert.equal(api.toggle_pose(), 1, `toggle pose during telemetry for ${spec.name}`);
+    }
+    if (opts.scene13BlastStress && spec.id === 13) {
+      if (t === 30) assert.equal(api.toggle_pose(), 1, 'enable boost for scene 13 blast stress');
+      if (t === 40 || t === 120 || t === 210 || t === 300 || t === 380) {
+        assert.equal(api.trigger_toolbar_spawn(), 1, `toolbar blast at tick ${t}`);
+      }
+      if (t === 80 || t === 260) {
+        assert.equal(api.spawn_object(0, 0), 1, `canvas-center blast at tick ${t}`);
+      }
     }
     assert.equal(api.step_scene(), 1, `${spec.name} failed step at tick ${t}`);
 
@@ -320,6 +330,11 @@ for (const spec of SCENES) {
 
   // Run full 360..600-tick physics telemetry gate on a clean reset of every scene.
   const telemetry = runTelemetryGate(spec);
+  if (i === 13) {
+    // Also run a full 480-tick telemetry gate on Scene 13 AFTER Boost + repeated Blast!
+    const blastTelemetry = runTelemetryGate(spec, { scene13BlastStress: true });
+    console.log({ scene: 13, name: 'wheel-car-2d-boost-blast', blastTelemetry });
+  }
   const stats = checkWave4bDebug(spec);
   console.log({
     scene: i,
@@ -485,4 +500,128 @@ assert.equal(parsedValid.frame.bodies.length, 2);
 assert.equal(parseLiveInspectorFrame('{bad json').ok, false);
 assert.equal(parseLiveInspectorFrame({ v: 2, dim: 3, tick: 0, bodies: [] }).ok, false);
 assert.equal(parseLiveInspectorFrame({ v: 1, dim: 4, tick: 0, bodies: [] }).ok, false);
+
+// Deterministic winding, backface culling, outward lighting, and optional center/com test.
+function makeMockCanvas(w, h) {
+  let path = [];
+  const filledPolys = [];
+  const filledRects = [];
+  const ctx = {
+    fillStyle: '',
+    strokeStyle: '',
+    lineWidth: 1,
+    setTransform() {},
+    clearRect() {},
+    beginPath() { path = []; },
+    moveTo(x, y) { path.push([x, y]); },
+    lineTo(x, y) { path.push([x, y]); },
+    closePath() {},
+    fill() { filledPolys.push({ pts: path.map(p => [...p]), fillStyle: this.fillStyle }); },
+    stroke() {},
+    fillRect(x, y, rw, rh) { filledRects.push({ x, y, rw, rh, fillStyle: this.fillStyle }); },
+  };
+  return {
+    canvas: {
+      width: w,
+      height: h,
+      getBoundingClientRect: () => ({ width: w, height: h }),
+      getContext: () => ctx,
+    },
+    filledPolys,
+    filledRects,
+  };
+}
+
+{
+  const parsedCube = parseLiveInspectorFrame({
+    v: 1,
+    dim: 3,
+    tick: 1,
+    digest: '0'.repeat(64),
+    label: 'unit-cube',
+    fixed_dt: 1 / 60,
+    bodies: [
+      { id: 1, kind: 2, awake: true, pos: [0, 0, 0], rot: [0, 0, 0, 1], vel: [0, 0, 0], half_extents: [0.5, 0.5, 0.5] },
+    ],
+  });
+  assert.equal(parsedCube.ok, true);
+  // Minimal v1 frame without center/com falls back cleanly to pos.
+  assert.deepEqual(parsedCube.frame.bodies[0].center, [0, 0, 0]);
+  assert.deepEqual(parsedCube.frame.bodies[0].com, [0, 0, 0]);
+
+  const mock = makeMockCanvas(400, 400);
+  paintLiveInspectorFrame(
+    mock.canvas,
+    parsedCube.frame,
+    { yaw: 0, pitch: 0, distance: 10, targetY: 0 },
+    { flags: VIEW_SOLID },
+  );
+  // Looking straight along -Z from z=+10: ONLY the front +Z face should be drawn; back -Z face must be culled.
+  assert.equal(mock.filledPolys.length, 1, `expected only front +Z face drawn, got ${mock.filledPolys.length}`);
+  const frontPts = mock.filledPolys[0].pts;
+  const xs = frontPts.map(p => p[0]);
+  const ys = frontPts.map(p => p[1]);
+  const expectedFrontHalf = 0.5 * (400 * 1.15) / (10 - 0.5);
+  const expectedBackHalf = 0.5 * (400 * 1.15) / (10 + 0.5);
+  const observedHalfX = (Math.max(...xs) - Math.min(...xs)) * 0.5;
+  const observedHalfY = (Math.max(...ys) - Math.min(...ys)) * 0.5;
+  assert(
+    Math.abs(observedHalfX - expectedFrontHalf) < 1e-3 && Math.abs(observedHalfY - expectedFrontHalf) < 1e-3,
+    `drawn face half-size (${observedHalfX.toFixed(3)}, ${observedHalfY.toFixed(3)}) did not match front +Z (${expectedFrontHalf.toFixed(3)}, back=${expectedBackHalf.toFixed(3)})`,
+  );
+  // Outward +Z normal lighting: diff = L1Z = 0.46 / hypot(0.42, 0.78, 0.46), rim = 0.
+  const l1z = 0.46 / Math.hypot(0.42, 0.78, 0.46);
+  const expectedShade = Math.min(1.08, Math.max(0.28, 0.34 + 0.14 * 0.5 + 0.46 * l1z));
+  const expectedR = Math.min(255, Math.round(0x57 * expectedShade));
+  const expectedG = Math.min(255, Math.round(0xc4 * expectedShade));
+  const expectedB = Math.min(255, Math.round(0xff * expectedShade));
+  assert.equal(
+    mock.filledPolys[0].fillStyle,
+    `rgba(${expectedR},${expectedG},${expectedB},0.92)`,
+    `front +Z face shaded with wrong normal: got ${mock.filledPolys[0].fillStyle}`,
+  );
+
+  // Additive optional center & com fields: box renders at center, COM marker renders at com.
+  const parsedOffset = parseLiveInspectorFrame({
+    v: 1,
+    dim: 3,
+    tick: 2,
+    digest: '0'.repeat(64),
+    label: 'offset-com',
+    fixed_dt: 1 / 60,
+    bodies: [
+      {
+        id: 2,
+        kind: 2,
+        awake: true,
+        pos: [0, 0, 0],
+        center: [2, 0, 0],
+        com: [-1, 1, 0],
+        rot: [0, 0, 0, 1],
+        vel: [0, 0, 0],
+        half_extents: [0.5, 0.5, 0.5],
+      },
+    ],
+  });
+  assert.equal(parsedOffset.ok, true);
+  assert.deepEqual(parsedOffset.frame.bodies[0].center, [2, 0, 0]);
+  assert.deepEqual(parsedOffset.frame.bodies[0].com, [-1, 1, 0]);
+  const mockOffset = makeMockCanvas(400, 400);
+  paintLiveInspectorFrame(
+    mockOffset.canvas,
+    parsedOffset.frame,
+    { yaw: 0, pitch: 0, distance: 10, targetY: 0 },
+    { flags: VIEW_SOLID | 128 },
+  );
+  // Box at center.x = +2 projects strictly right of canvas midpoint (x > 200).
+  assert(mockOffset.filledPolys.length >= 1);
+  const polyCenterX = mockOffset.filledPolys[0].pts.reduce((s, p) => s + p[0], 0) / 4;
+  assert(polyCenterX > 260, `expected box centered at body.center.x=+2 (>260), got ${polyCenterX}`);
+  // COM marker at com = [-1, 1, 0] projects strictly left & above midpoint (x < 170, y < 170).
+  assert.equal(mockOffset.filledRects.length, 1);
+  assert(
+    mockOffset.filledRects[0].x < 170 && mockOffset.filledRects[0].y < 170,
+    `expected COM marker at body.com=[-1,1,0], got (${mockOffset.filledRects[0].x}, ${mockOffset.filledRects[0].y})`,
+  );
+}
 console.log('REPLAYER STEP_PROFILE + LIVE INSPECTOR CONTRACT SMOKE PASSED.');

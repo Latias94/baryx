@@ -21,7 +21,7 @@ import Preview from '../../../../components/Preview.astro';
 
 ## Tier A + Tier B 性能优化（`verim-bench`）
 
-空闲 CPU Release 实测（Windows x64，Intel i7-11700 8C/16T AVX2，每批 16,384 项，`Scalar4 == Sse2 == Avx2 == Neon` 逐比特一致）：
+空闲 CPU Release 实测（Windows x64，Intel i7-11700 8C/16T AVX2，每批 16,384 项；单机 `verim-bench` 校验本机 `Scalar4 == Auto` 位级一致，跨架构 CI 测试校验 `Scalar4 == Sse2 == Avx2 == Neon == Wasm128`）：
 
 | 计算核（`f32`） | 优化前 → 优化后（ns/op） | 核心亮点 |
 | --- | ---: | --- |

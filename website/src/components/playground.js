@@ -226,7 +226,7 @@ class PhysicsLab extends HTMLElement {
     button('play').onclick = () => play(!running);
     button('step').onclick = () => { play(false); command(api.step_scene()); };
     button('reset').onclick = () => reset(false);
-    button('spawn').onclick = () => command(api.spawn_object(0, 0));
+    button('spawn').onclick = () => command(api.trigger_toolbar_spawn ? api.trigger_toolbar_spawn() : api.spawn_object(0, 0));
     button('pose').onclick = () => command(api.toggle_pose());
     button('capture').onclick = () => {
       if (!command(api.capture_snapshot())) return;

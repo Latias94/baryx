@@ -80,11 +80,17 @@ Baryx 2D 在通过率上位居所有 2D 引擎之首（`8 / 10`），在每一�
 | `E9` | 离线纯 Rust `baryx-vhacd`（拱门/U 形/座椅/圆环） | PASS | 2.30 / 69.78 | 离线烘焙 | 100% 凹度消减，≤ 11 个可走 SAT 的凸包 |
 | `E10` | `BARYXWLD` v1 二进制存读档（256 刚体 + 布料） | PASS | 1.60 / 2.19 | 存/读档 | 编码 **228.3 MiB/s**、解码 **199.7 MiB/s**，`0` 差异且 `0` 回放偏差 |
 
-**v0.4 扩展基准扩编（`E11–E15` 与 `V1`）**：Baryx v0.4 在原有 `E1–E10` 基础上扩充稳定性门禁基准 `E11–E15`（二次元局部空间多层裙摆与 Cosserat 双马尾、2D `WheelJoint2d` 赛车越过 `Chain2d` 丘陵与 `explode`、3D `PathConstraint3d` + 爆炸冲击 + 地形局部热更新、CoACD 级 `DecomposeMode::MeshCut` + `BARYXVHC` 缓存、Featherstone RNEA/IK 与双空间布娃娃控制）以及 `V1`（`verim` 跨指令集一致与微基准门禁）。
+**v0.4 扩展基准扩编（`E11–E15` 与 `V1`）**：Baryx v0.4 在 `bench/src/extensions.rs` 稳定性门禁注册表中新增以下负载：
+- **`E11`** — 二次元发丝与多层裙摆（Anime Hair & Multi-Layer Skirt，`soft::anime_secondary_motion`）
+- **`E12`** — 载具 Pacejka 轮胎 / 空气动力学 / ABS 与碎石路（Vehicle Pacejka/Aero/ABS + Rubble，`controllers::vehicle_v04`）
+- **`E13`** — 主动 `PhysicsControl` 布娃娃 + RNEA + IK（Active `PhysicsControl` Ragdoll + RNEA + IK，`controllers::active_ragdoll_v04`）
+- **`E14`** — Reelback 深回滚环（36 个快照槽位，`rigid::deep_rollback`）
+- **`E15`** — v0.4 核心特性综合演练（牛顿摆、`PathConstraint`、`TaperedCylinder` + `OffsetCenterOfMass`、`explode_3d`、2D `WheelJoint2d` + `Chain2d`，`rigid::core_v04_showcase`）
+- **`V1`** — `baryx-vhacd` `MeshCut` 对比 `Voxel` 质量门禁（`vhacd::meshcut_quality_gate`）
 
 ## Verim 数学库（`verim-bench`）
 
-批处理模式下的每项中位耗时 **ns**（每批 16,384 项，Windows x64 Intel i7-11700 AVX2 空闲 CPU Release 实测，Tier A + Tier B 优化后，`Scalar4 == Sse2 == Avx2 == Neon` `parity: true`）。
+批处理模式下的每项中位耗时 **ns**（每批 16,384 项，Windows x64 Intel i7-11700 AVX2 空闲 CPU Release 实测，Tier A + Tier B 优化后）。在单机上，`verim-bench` 负责测量批处理延迟并校验本机 `Scalar4 == Auto` 位级一致（`parity: true`，对应当前宿主机 SIMD 后端）；完整的跨指令集一致性（`Scalar4 == Sse2 == Avx2 == Neon == Wasm128`）则由跨架构 CI 测试矩阵与全位型 `f32` 超越函数扫描独立验证。
 
 ### 线性代数（`f32`，Tier A + Tier B 标量批处理）
 
@@ -100,7 +106,7 @@ Baryx 2D 在通过率上位居所有 2D 引擎之首（`8 / 10`），在每一�
 
 ### 确定性超越函数（`f32`，1× 标量 / 4× SSE2 / 8× AVX2）
 
-各后端每条 SIMD 通道均输出完全比特一致的结果（`Scalar4 == Sse2 == Avx2 == Neon == Wasm128`），全位型扫描验证跨指令集 0 比特差异（`atan2` 在 42.6 亿输入下最大误差仅 **2 ULP**）。
+跨架构 CI 一致性测试验证各后端每条 SIMD 通道逐比特一致（`Scalar4 == Sse2 == Avx2 == Neon == Wasm128`），单机 `verim-bench` 则同步校验本机 `Scalar4 == Auto` 一致并采集下方 x64 耗时；全位型 `f32` 扫描确认紧致 ULP 上界（`atan2` 在 42.6 亿输入下最大误差仅 **2 ULP**）。
 
 | 计算核（`f32`） | verim 标量（1×） | verim SSE2（4×） | verim AVX2（8×） | 备注 |
 | --- | ---: | ---: | ---: | --- |

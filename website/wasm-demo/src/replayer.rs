@@ -1,4 +1,4 @@
-//! Dual-peer `BARYXREC` v1 offline recording loader, seeker, 1-ULP diff inspector, and renderer.
+//! Dual-peer `BARYXREC` v1/v2 & `BARYXSTR` v2 offline recording loader, seeker, 1-ULP diff inspector, and renderer.
 
 use crate::decode_debug_flags;
 use crate::draw::Geometry;
@@ -7,9 +7,9 @@ use baryx::core::scheduler::InlineScheduler;
 use baryx::foundation::binary::{BinaryLimits, WorldKind};
 use baryx::foundation::error::PhysicsError;
 use baryx::recording::{
-    RecordingFrame, RecordingLimits, WorldRecorder2d, WorldRecorder3d, apply_commands_2d,
-    apply_commands_3d, decode_commands_2d, decode_commands_3d, decode_recording_owned,
-    ulp_distance_f32, ulp_distance_f64,
+    RecordingLimits, RecordingStepProfile, STREAM_RECORDING_MAGIC, WorldRecorder2d,
+    WorldRecorder3d, apply_commands_2d, apply_commands_3d, decode_commands_2d, decode_commands_3d,
+    decode_recording, decode_recording_owned, ulp_distance_f32, ulp_distance_f64,
 };
 use baryx_2d::{
     BodyDesc2d, BodyId as BodyId2d, Box2d, DebugDraw2d, DebugDrawFlags, Shape2d, ShapeDesc2d,
@@ -44,12 +44,56 @@ impl WorldSlot {
     }
 }
 
+enum FrameStorage {
+    Slice(usize, usize),
+    Owned(Vec<u8>),
+}
+
+impl FrameStorage {
+    fn from_borrowed(backing: &[u8], sub: &[u8]) -> Self {
+        if sub.is_empty() {
+            return Self::Slice(0, 0);
+        }
+        let base = backing.as_ptr() as usize;
+        let ptr = sub.as_ptr() as usize;
+        if let Some(off) = ptr.checked_sub(base)
+            && off
+                .checked_add(sub.len())
+                .is_some_and(|end| end <= backing.len())
+        {
+            Self::Slice(off, sub.len())
+        } else {
+            Self::Owned(sub.to_vec())
+        }
+    }
+
+    fn as_bytes<'a>(&'a self, backing: &'a [u8]) -> &'a [u8] {
+        match self {
+            Self::Slice(off, len) => &backing[*off..*off + *len],
+            Self::Owned(vec) => vec.as_slice(),
+        }
+    }
+
+    fn as_str<'a>(&'a self, backing: &'a [u8]) -> &'a str {
+        core::str::from_utf8(self.as_bytes(backing)).unwrap_or("")
+    }
+}
+
+struct StoredFrame {
+    tick: u64,
+    digest: [u8; 32],
+    world_state: Option<FrameStorage>,
+    note: Option<FrameStorage>,
+    commands: Option<FrameStorage>,
+    profile: Option<RecordingStepProfile>,
+}
+
 struct LoadedTrack {
     bytes: Vec<u8>,
     kind: WorldKind,
     fixed_dt: f32,
     label: String,
-    frames: Vec<RecordingFrame>,
+    frames: Vec<StoredFrame>,
     metadata_only: bool,
     world: WorldSlot,
     loaded_index: Option<usize>,
@@ -57,17 +101,74 @@ struct LoadedTrack {
 
 impl LoadedTrack {
     fn from_bytes(bytes: Vec<u8>) -> Result<Self, &'static str> {
-        let parsed =
-            decode_recording_owned(&bytes, RecordingLimits::default()).map_err(|e| match e {
-                PhysicsError::BinaryChecksum => "BARYXREC checksum mismatch",
-                PhysicsError::BinarySchema => "Unsupported BARYXREC schema or world kind",
-                PhysicsError::CapacityExceeded => "BARYXREC archive exceeds defensive limits",
-                _ => "Malformed BARYXREC archive",
-            })?;
-        let kind = parsed.header.world_kind;
-        let fixed_dt = parsed.header.fixed_dt;
-        let label = parsed.archive.label;
-        let frames = parsed.archive.frames;
+        let map_err = |e: PhysicsError| match e {
+            PhysicsError::BinaryChecksum => "BARYXREC checksum mismatch",
+            PhysicsError::BinarySchema => "Unsupported BARYXREC schema or world kind",
+            PhysicsError::CapacityExceeded => "BARYXREC archive exceeds defensive limits",
+            _ => "Malformed BARYXREC archive",
+        };
+        let limits = RecordingLimits::default();
+        let owned_frames = |src: Vec<baryx::recording::RecordingFrame>| -> Vec<StoredFrame> {
+            src.into_iter()
+                .map(|f| StoredFrame {
+                    tick: f.tick,
+                    digest: f.digest,
+                    world_state: f.world_state.map(FrameStorage::Owned),
+                    note: f.note.map(|s| FrameStorage::Owned(s.into_bytes())),
+                    commands: f.commands.map(FrameStorage::Owned),
+                    profile: f.profile,
+                })
+                .collect()
+        };
+        let (kind, fixed_dt, label, frames): (WorldKind, f32, String, Vec<StoredFrame>) =
+            if bytes.len() >= 8 && &bytes[..8] == STREAM_RECORDING_MAGIC {
+                let parsed = decode_recording_owned(&bytes, limits).map_err(map_err)?;
+                (
+                    parsed.header.world_kind,
+                    parsed.header.fixed_dt,
+                    parsed.archive.label,
+                    owned_frames(parsed.archive.frames),
+                )
+            } else {
+                match decode_recording(&bytes, limits) {
+                    Ok(borrowed) => {
+                        let frames = borrowed
+                            .frames
+                            .into_iter()
+                            .map(|f| StoredFrame {
+                                tick: f.tick,
+                                digest: f.digest,
+                                world_state: f
+                                    .world_state
+                                    .map(|s| FrameStorage::from_borrowed(&bytes, s)),
+                                note: f
+                                    .note
+                                    .map(|s| FrameStorage::from_borrowed(&bytes, s.as_bytes())),
+                                commands: f
+                                    .commands
+                                    .map(|s| FrameStorage::from_borrowed(&bytes, s)),
+                                profile: f.profile,
+                            })
+                            .collect();
+                        (
+                            borrowed.header.world_kind,
+                            borrowed.header.fixed_dt,
+                            borrowed.label.to_string(),
+                            frames,
+                        )
+                    }
+                    Err(PhysicsError::BinaryCapabilityMissing) => {
+                        let parsed = decode_recording_owned(&bytes, limits).map_err(map_err)?;
+                        (
+                            parsed.header.world_kind,
+                            parsed.header.fixed_dt,
+                            parsed.archive.label,
+                            owned_frames(parsed.archive.frames),
+                        )
+                    }
+                    Err(e) => return Err(map_err(e)),
+                }
+            };
         if frames.is_empty() {
             return Err("BARYXREC archive contains zero frames");
         }
@@ -127,9 +228,14 @@ impl LoadedTrack {
             && self.loaded_index.is_some_and(|prev| prev + 1 == index)
         {
             let prev_tick = self.frames[index - 1].tick;
-            let delta = target_tick.saturating_sub(prev_tick);
-            if delta > 0 && delta <= 64 {
-                let cmd_bytes = self.frames[index].commands.as_deref();
+            if let Some(delta) = target_tick.checked_sub(prev_tick)
+                && delta > 0
+                && delta <= 64
+            {
+                let cmd_bytes = self.frames[index]
+                    .commands
+                    .as_ref()
+                    .map(|c| c.as_bytes(&self.bytes));
                 let fast_ok = match &mut self.world {
                     WorldSlot::D2(w) => {
                         let mut backup = World2dSnapshot::default();
@@ -192,9 +298,16 @@ impl LoadedTrack {
             .ok_or("No preceding BARYXWLD keyframe for requested frame")?;
         let kf_tick = self.frames[kf_idx].tick;
         let kf_digest = self.frames[kf_idx].digest;
+        let total_steps = target_tick
+            .checked_sub(kf_tick)
+            .ok_or("Non-monotonic frame tick")?;
+        if total_steps > RecordingLimits::default().max_frames as u64 {
+            return Err("Sparse replay step gap exceeds safe limit");
+        }
         let blob = self.frames[kf_idx]
             .world_state
-            .as_deref()
+            .as_ref()
+            .map(|b| b.as_bytes(&self.bytes))
             .ok_or("Missing BARYXWLD keyframe blob")?;
         let limits = BinaryLimits::default();
 
@@ -227,13 +340,14 @@ impl LoadedTrack {
                     let mut cur_tick = kf_tick;
                     for fi in (kf_idx + 1)..=index {
                         let frame = &self.frames[fi];
-                        if frame.tick <= cur_tick {
+                        if frame.tick <= cur_tick || frame.tick > target_tick {
                             return Err(PhysicsError::BinaryMalformed);
                         }
                         for _ in (cur_tick + 1)..frame.tick {
                             w.step(fixed_dt, &InlineScheduler)?;
                         }
-                        if let Some(raw) = frame.commands.as_deref() {
+                        if let Some(raw) = frame.commands.as_ref().map(|c| c.as_bytes(&self.bytes))
+                        {
                             let cmds = decode_commands_2d(raw)?;
                             apply_commands_2d(w, &cmds)?;
                         }
@@ -268,13 +382,14 @@ impl LoadedTrack {
                     let mut cur_tick = kf_tick;
                     for fi in (kf_idx + 1)..=index {
                         let frame = &self.frames[fi];
-                        if frame.tick <= cur_tick {
+                        if frame.tick <= cur_tick || frame.tick > target_tick {
                             return Err(PhysicsError::BinaryMalformed);
                         }
                         for _ in (cur_tick + 1)..frame.tick {
                             w.step_with_scheduler(fixed_dt, &InlineScheduler)?;
                         }
-                        if let Some(raw) = frame.commands.as_deref() {
+                        if let Some(raw) = frame.commands.as_ref().map(|c| c.as_bytes(&self.bytes))
+                        {
                             let cmds = decode_commands_3d(raw)?;
                             apply_commands_3d(w, &cmds)?;
                         }
@@ -601,57 +716,95 @@ impl ReplayerState {
                     .zip(fb)
                     .is_none_or(|(a_f, b_f)| a_f.tick == b_f.tick && a_f.digest == b_f.digest));
 
-        let stats_track = if has_a_frame && self.peer_a.as_ref().is_some_and(|t| !t.metadata_only) {
-            self.peer_a.as_ref()
-        } else if has_b_frame && self.peer_b.as_ref().is_some_and(|t| !t.metadata_only) {
-            self.peer_b.as_ref()
-        } else {
-            None
-        };
-        let (bodies, awake, sleeping, islands, contacts, joints, profile) = match stats_track
-            .map(|t| &t.world)
+        // Derive BOTH stats and profile from the SAME active source track so dual-peer
+        // metadata/frame counts never mix across peers.
+        let active_source = if let Some((t, f)) = self
+            .peer_a
+            .as_ref()
+            .filter(|t| !t.metadata_only)
+            .and_then(|t| t.frames.get(idx).map(|f| (t, f)))
         {
-            Some(WorldSlot::D2(w)) => {
-                let s = w.stats();
-                let p = w.step_profile();
-                let bp = p.nanos[0] / 1000;
-                let np = p.nanos[1] / 1000;
-                let sv = (p.nanos[2] + p.nanos[3] + p.nanos[4]) / 1000;
-                let tot = p.nanos.iter().sum::<u64>() / 1000;
-                (
-                    s.body_count,
-                    s.awake_dynamic_body_count,
-                    s.sleeping_dynamic_body_count,
-                    s.awake_island_count + s.sleeping_island_count,
-                    s.contact_point_count,
-                    s.joint_count,
-                    [bp, np, sv, tot],
-                )
+            Some((t, f))
+        } else if let Some((t, f)) = self
+            .peer_b
+            .as_ref()
+            .filter(|t| !t.metadata_only)
+            .and_then(|t| t.frames.get(idx).map(|f| (t, f)))
+        {
+            Some((t, f))
+        } else if let Some((t, f)) = self
+            .peer_a
+            .as_ref()
+            .and_then(|t| t.frames.get(idx).map(|f| (t, f)))
+        {
+            Some((t, f))
+        } else {
+            self.peer_b
+                .as_ref()
+                .and_then(|t| t.frames.get(idx).map(|f| (t, f)))
+        };
+
+        let (bodies, awake, sleeping, islands, contacts, joints, profile) = match active_source {
+            Some((track, frame)) if !track.metadata_only => {
+                let (bodies, awake, sleeping, islands, contacts, joints, fallback_profile) =
+                    match &track.world {
+                        WorldSlot::D2(w) => {
+                            let s = w.stats();
+                            let p = w.step_profile();
+                            let bp = p.nanos[0].saturating_add(p.nanos[6]) / 1_000;
+                            let np = p.nanos[1] / 1_000;
+                            let sv = p.nanos[4] / 1_000;
+                            let tot =
+                                p.nanos.iter().copied().fold(0u64, u64::saturating_add) / 1_000;
+                            (
+                                s.body_count,
+                                s.awake_dynamic_body_count,
+                                s.sleeping_dynamic_body_count,
+                                s.awake_island_count + s.sleeping_island_count,
+                                s.contact_point_count,
+                                s.joint_count,
+                                [bp, np, sv, tot],
+                            )
+                        }
+                        WorldSlot::D3(w) => {
+                            let s = w.stats();
+                            let p = w.step_profile();
+                            let bp = p.nanos[0].saturating_add(p.nanos[8]) / 1_000;
+                            let np = p.nanos[1] / 1_000;
+                            let sv = p.nanos[5] / 1_000;
+                            let tot =
+                                p.nanos.iter().copied().fold(0u64, u64::saturating_add) / 1_000;
+                            (
+                                s.body_count,
+                                s.awake_dynamic_body_count,
+                                s.sleeping_dynamic_body_count,
+                                s.awake_island_count + s.sleeping_island_count,
+                                s.contact_point_count,
+                                s.joint_count,
+                                [bp, np, sv, tot],
+                            )
+                        }
+                    };
+                let profile = frame
+                    .profile
+                    .map(|p| [p.broadphase_us, p.narrowphase_us, p.solver_us, p.total_us])
+                    .unwrap_or(fallback_profile);
+                (bodies, awake, sleeping, islands, contacts, joints, profile)
             }
-            Some(WorldSlot::D3(w)) => {
-                let s = w.stats();
-                let p = w.step_profile();
-                let bp = (p.nanos[0] + p.nanos[8]) / 1000;
-                let np = p.nanos[1] / 1000;
-                let sv = (p.nanos[2] + p.nanos[3] + p.nanos[4] + p.nanos[5] + p.nanos[6]) / 1000;
-                let tot = p.nanos.iter().sum::<u64>() / 1000;
-                (
-                    s.body_count,
-                    s.awake_dynamic_body_count,
-                    s.sleeping_dynamic_body_count,
-                    s.awake_island_count + s.sleeping_island_count,
-                    s.contact_point_count,
-                    s.joint_count,
-                    [bp, np, sv, tot],
-                )
-            }
+            Some((_, frame)) => match frame.profile {
+                Some(p) => (
+                    p.body_count as usize,
+                    p.awake_count as usize,
+                    p.sleeping_count as usize,
+                    0,
+                    p.contact_count as usize,
+                    p.joint_count as usize,
+                    [p.broadphase_us, p.narrowphase_us, p.solver_us, p.total_us],
+                ),
+                None => (0, 0, 0, 0, 0, 0, [0; 4]),
+            },
             None => (0, 0, 0, 0, 0, 0, [0; 4]),
         };
-        let profile = fa
-            .and_then(|f| f.profile)
-            .or_else(|| fb.and_then(|f| f.profile))
-            .map(|p| [p.broadphase_us, p.narrowphase_us, p.solver_us, p.total_us])
-            .unwrap_or(profile);
 
         let mut divergent_bodies = 0u32;
         let mut max_pos_delta = 0.0_f32;
@@ -743,6 +896,32 @@ impl ReplayerState {
             .map(|t| t.to_string())
             .unwrap_or_default();
 
+        let safe_max_pos_delta = if max_pos_delta.is_finite() && max_pos_delta >= 0.0 {
+            max_pos_delta
+        } else {
+            0.0
+        };
+        let note_a = self
+            .peer_a
+            .as_ref()
+            .and_then(|a| {
+                a.frames
+                    .get(idx)
+                    .and_then(|f| f.note.as_ref())
+                    .map(|n| n.as_str(&a.bytes))
+            })
+            .unwrap_or("");
+        let note_b = self
+            .peer_b
+            .as_ref()
+            .and_then(|b| {
+                b.frames
+                    .get(idx)
+                    .and_then(|f| f.note.as_ref())
+                    .map(|n| n.as_str(&b.bytes))
+            })
+            .unwrap_or("");
+
         let mut json = String::with_capacity(768);
         let _ = write!(
             json,
@@ -784,8 +963,8 @@ impl ReplayerState {
             self.first_diff_index,
             first_diff_tick_num,
             first_diff_tick_str,
-            escape_json(fa.and_then(|f| f.note.as_deref()).unwrap_or("")),
-            escape_json(fb.and_then(|f| f.note.as_deref()).unwrap_or("")),
+            escape_json(note_a),
+            escape_json(note_b),
             bodies,
             awake,
             sleeping,
@@ -797,7 +976,7 @@ impl ReplayerState {
             profile[2],
             profile[3],
             divergent_bodies,
-            max_pos_delta,
+            safe_max_pos_delta,
             diff_kind,
             escape_json(&diff_target),
             escape_json(&diff_field),
@@ -1015,7 +1194,9 @@ fn count_divergent_bodies_3d(wa: &World3d, wb: &World3d) -> (u32, f32) {
         let (div, dp) = body_diverges_3d(wa, wb, id);
         if div {
             count += 1;
-            max_dp = verim::math::max_f32(max_dp, dp);
+            if dp.is_finite() {
+                max_dp = verim::math::max_f32(max_dp, dp);
+            }
         }
     }
     (count, max_dp)
@@ -1036,7 +1217,9 @@ fn count_divergent_bodies_2d(wa: &World2d, wb: &World2d) -> (u32, f32) {
         let (div, dp) = body_diverges_2d(wa, wb, id);
         if div {
             count += 1;
-            max_dp = verim::math::max_f32(max_dp, dp);
+            if dp.is_finite() {
+                max_dp = verim::math::max_f32(max_dp, dp);
+            }
         }
     }
     (count, max_dp)
@@ -2308,6 +2491,215 @@ mod tests {
         assert!(
             s.contains("\"profile\":{\"broadphase_us\":11,\"narrowphase_us\":22,\"solver_us\":33,\"total_us\":77}"),
             "expected embedded v2 profile in summary: {s}"
+        );
+    }
+
+    #[test]
+    fn sparse_replay_step_gap_exceeding_limit_is_rejected_for_2d_and_3d() {
+        use baryx::recording::{RecordingArchive, RecordingEncodeOptions, RecordingFrame};
+        let dt = 1.0 / 60.0;
+        let bad_tick = RecordingLimits::default().max_frames as u64 + 5;
+
+        // 2D sparse archive with huge tick gap.
+        let w2 = World2d::new();
+        let mut blob2 = Vec::new();
+        w2.encode_binary_state(&mut blob2).unwrap();
+        let d2 = w2.canonical_digest(DigestMode::ExactInternal).unwrap();
+        let archive2 = RecordingArchive {
+            world_kind: WorldKind::World2d,
+            fixed_dt: dt,
+            label: "dos-2d".to_string(),
+            frames: vec![
+                RecordingFrame {
+                    tick: 0,
+                    digest: d2,
+                    world_state: Some(blob2),
+                    note: None,
+                    commands: None,
+                    profile: None,
+                },
+                RecordingFrame::new(bad_tick, d2),
+            ],
+        };
+        let mut bytes2 = Vec::new();
+        baryx::recording::encode_recording_with_options(
+            &archive2,
+            RecordingEncodeOptions::default(),
+            &mut bytes2,
+        )
+        .unwrap();
+        let mut track2 = LoadedTrack::from_bytes(bytes2).unwrap();
+        assert_eq!(
+            track2.seek(1),
+            Err("Sparse replay step gap exceeds safe limit")
+        );
+
+        // 3D sparse archive with huge tick gap.
+        let w3 = World3d::new();
+        let mut blob3 = Vec::new();
+        w3.encode_binary_state(&mut blob3).unwrap();
+        let d3 = w3.state_digest(DigestMode::ExactInternal).unwrap();
+        let archive3 = RecordingArchive {
+            world_kind: WorldKind::World3d,
+            fixed_dt: dt,
+            label: "dos-3d".to_string(),
+            frames: vec![
+                RecordingFrame {
+                    tick: 0,
+                    digest: d3,
+                    world_state: Some(blob3),
+                    note: None,
+                    commands: None,
+                    profile: None,
+                },
+                RecordingFrame::new(bad_tick, d3),
+            ],
+        };
+        let mut bytes3 = Vec::new();
+        baryx::recording::encode_recording_with_options(
+            &archive3,
+            RecordingEncodeOptions::default(),
+            &mut bytes3,
+        )
+        .unwrap();
+        let mut track3 = LoadedTrack::from_bytes(bytes3).unwrap();
+        assert_eq!(
+            track3.seek(1),
+            Err("Sparse replay step gap exceeds safe limit")
+        );
+    }
+
+    #[test]
+    fn zero_copy_uncompressed_and_same_peer_stats_profile_consistency() {
+        use baryx::recording::{
+            RecordingArchive, RecordingEncodeOptions, RecordingFrame, RecordingStepProfile,
+            StreamChunkConfig,
+        };
+        let dt = 1.0 / 60.0;
+
+        // 1. Uncompressed single-archive BARYXREC keeps Slice zero-copy storage;
+        //    compressed v2 and BARYXSTR fall back to Owned storage.
+        let mut w = World2d::new();
+        w.create_body(BodyDesc2d::dynamic_at(Vec2::ZERO)).unwrap();
+        let mut rec = WorldRecorder2d::try_new(dt, "zc").unwrap();
+        rec.record_frame(&w, Some("hello")).unwrap();
+        let uncompressed = rec.to_bytes().unwrap();
+        let track_zc = LoadedTrack::from_bytes(uncompressed).unwrap();
+        assert!(matches!(
+            track_zc.frames[0].world_state,
+            Some(FrameStorage::Slice(_, _))
+        ));
+        assert!(matches!(
+            track_zc.frames[0].note,
+            Some(FrameStorage::Slice(_, _))
+        ));
+
+        let mut compressed = Vec::new();
+        rec.encode_with_options(
+            RecordingEncodeOptions {
+                compress: true,
+                force_v2: true,
+            },
+            &mut compressed,
+        )
+        .unwrap();
+        let track_comp = LoadedTrack::from_bytes(compressed).unwrap();
+        assert!(matches!(
+            track_comp.frames[0].world_state,
+            Some(FrameStorage::Owned(_))
+        ));
+
+        let chunked = rec.to_chunked_bytes(StreamChunkConfig::default()).unwrap();
+        let track_stream = LoadedTrack::from_bytes(chunked).unwrap();
+        assert!(matches!(
+            track_stream.frames[0].world_state,
+            Some(FrameStorage::Owned(_))
+        ));
+
+        // 2. Metadata-only track with embedded RecordingStepProfile populates entity counts + profile.
+        let meta_profile = RecordingStepProfile {
+            broadphase_us: 15,
+            narrowphase_us: 25,
+            solver_us: 40,
+            total_us: 90,
+            body_count: 12,
+            awake_count: 9,
+            sleeping_count: 3,
+            contact_count: 18,
+            joint_count: 4,
+            extension_count: 0,
+            max_penetration_m: 0.0,
+            max_contact_impulse: 0.0,
+        };
+        let meta_archive = RecordingArchive {
+            world_kind: WorldKind::World2d,
+            fixed_dt: dt,
+            label: "meta-prof".to_string(),
+            frames: vec![RecordingFrame {
+                tick: 0,
+                digest: [7u8; 32],
+                world_state: None,
+                note: Some("digest-only".to_string()),
+                commands: None,
+                profile: Some(meta_profile),
+            }],
+        };
+        let mut meta_bytes = Vec::new();
+        baryx::recording::encode_recording_with_options(
+            &meta_archive,
+            RecordingEncodeOptions::default(),
+            &mut meta_bytes,
+        )
+        .unwrap();
+        let _ = replayer_clear_b();
+        with_replayer(|r| r.staging = meta_bytes);
+        assert_eq!(replayer_commit_a(), 1);
+        let sm = summary_str();
+        assert!(sm.contains("\"bodies\":12"), "{sm}");
+        assert!(sm.contains("\"awake\":9"), "{sm}");
+        assert!(sm.contains("\"sleeping\":3"), "{sm}");
+        assert!(sm.contains("\"contacts\":18"), "{sm}");
+        assert!(sm.contains("\"joints\":4"), "{sm}");
+        assert!(
+            sm.contains("\"profile\":{\"broadphase_us\":15,\"narrowphase_us\":25,\"solver_us\":40,\"total_us\":90}"),
+            "{sm}"
+        );
+
+        // 3. Peer A (without embedded profile) + Peer B (with embedded profile): Peer A's frame
+        //    must NOT borrow Peer B's embedded profile.
+        let mut ra = WorldRecorder2d::try_new(dt, "peer-a-noprof").unwrap();
+        ra.record_frame(&w, None).unwrap();
+        let mut rb_archive = ra.archive().clone();
+        rb_archive.label = "peer-b-prof".to_string();
+        rb_archive.frames[0].profile = Some(RecordingStepProfile {
+            broadphase_us: 777,
+            narrowphase_us: 888,
+            solver_us: 999,
+            total_us: 2777,
+            body_count: 1,
+            awake_count: 1,
+            sleeping_count: 0,
+            contact_count: 0,
+            joint_count: 0,
+            extension_count: 0,
+            max_penetration_m: 0.0,
+            max_contact_impulse: 0.0,
+        });
+        let mut bytes_b = Vec::new();
+        baryx::recording::encode_recording_with_options(
+            &rb_archive,
+            RecordingEncodeOptions::default(),
+            &mut bytes_b,
+        )
+        .unwrap();
+        with_replayer(|r| r.staging = ra.to_bytes().unwrap());
+        assert_eq!(replayer_commit_a(), 1);
+        with_replayer(|r| r.staging = bytes_b);
+        assert_eq!(replayer_commit_b(), 1);
+        let s_same = summary_str();
+        assert!(
+            !s_same.contains("\"broadphase_us\":777"),
+            "Peer A summary leaked Peer B's embedded profile: {s_same}"
         );
     }
 }

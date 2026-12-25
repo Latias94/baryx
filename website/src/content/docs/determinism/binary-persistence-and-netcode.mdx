@@ -122,7 +122,8 @@ fn main() -> Result<(), baryx::d3::PhysicsError> {
 }
 ```
 
-## `BARYXREC` v2 recordings & Live Inspector protocol
+## `BARYXREC` v1/v2 archives, `BARYXSTR` v2 streams & Live Inspector
 
-- **`BARYXREC` v2**: Extends `BARYXREC` v1's tick digests and `BARYXWLD` keyframes with optional recorded command streams, per-frame `StepProfile` timing payloads, optional payload compression, and chunked streaming for long playtest captures while remaining readable in the browser [Dual-Peer Diff Replayer](/baryx/showcase/replayer/).
+- **`BARYXREC` v1/v2 single-archive container (`b"BARYXREC"`)**: Extends `BARYXREC` v1's per-tick digests, optional `BARYXWLD` keyframes, and UTF-8 notes with optional recorded command streams, per-frame 64-byte `RecordingStepProfile` timing payloads, and optional deterministic `BXLZ` block compression. Uncompressed single-archive `BARYXREC` v1/v2 recordings support zero-copy borrowed decoding via `decode_recording`.
+- **`BARYXSTR` v2 streaming chunked container (`b"BARYXSTR"`)**: Bounded-RAM incremental streaming format (`ChunkedRecordingWriter` / `StreamingRecordingWriter`) that emits independently BLAKE3-authenticated chunks plus a final stream-digest EOS footer for long playtest captures. Both `BARYXREC` v1/v2 (compressed or uncompressed) and `BARYXSTR` v2 are unified on read by `decode_recording_owned` and load directly in the browser [Dual-Peer Diff Replayer](/baryx/showcase/replayer/).
 - **Live WebSocket Inspector (`LiveInspectorFrame` v1)**: Host servers can stream JSON frames (`v: 1`, `dim`, `tick`, `digest`, `label`, `fixed_dt`, `profile`, `stats`, `bodies`) over `ws://127.0.0.1:9001` directly into the browser Replayer's **Live Inspector** bar for real-time 2D/3D inspection and `StepProfile` telemetry without compiling an editor UI into the game server.

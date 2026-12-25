@@ -122,7 +122,8 @@ fn main() -> Result<(), baryx::d3::PhysicsError> {
 }
 ```
 
-## `BARYXREC` v2 录制与实时调试协议（Live Inspector）
+## `BARYXREC` v1/v2 单文件归档、`BARYXSTR` v2 流式分段与实时调试协议
 
-- **`BARYXREC` v2**：在 `BARYXREC` v1 逐帧摘要与 `BARYXWLD` 关键帧基础上，扩展支持命令流记录、每帧 `StepProfile` 耗时分解载荷、可选压缩以及面向长时压测的流式分段写入，并可在浏览器端的[双端 Diff 离线回放与实时调试器](/baryx/zh-cn/showcase/replayer/)中直接查看。
+- **`BARYXREC` v1/v2 单文件归档容器（魔数 `b"BARYXREC"`）**：在 `BARYXREC` v1 逐帧摘要、可选 `BARYXWLD` 关键帧与 UTF-8 注释的基础上，v2 扩展支持可选确定性命令流、每帧 64 字节 `RecordingStepProfile` 耗时分解载荷以及可选确定性 `BXLZ` 块压缩；未压缩的 `BARYXREC` v1/v2 单文件归档支持通过 `decode_recording` 零拷贝借用解码。
+- **`BARYXSTR` v2 流式分段容器（魔数 `b"BARYXSTR"`）**：面向长时压测的有界内存流式格式（`ChunkedRecordingWriter` / `StreamingRecordingWriter`），逐块写出带 BLAKE3 认证的数据块并在结尾附加全流摘要 EOS 尾部。读端通过 `decode_recording_owned` 统一解码 `BARYXREC` v1/v2（含压缩）与 `BARYXSTR` v2，并可在浏览器端的[双端 Diff 离线回放与实时调试器](/baryx/zh-cn/showcase/replayer/)中直接加载。
 - **实时 WebSocket 调试协议（`LiveInspectorFrame` v1）**：游戏服务端可通过 `ws://127.0.0.1:9001` 推送结构化 JSON 帧（包含 `v: 1`、`dim`、`tick`、`digest`、`label`、`fixed_dt`、`profile`、`stats`、`bodies`），直接接入浏览器回放器的 **实时调试连接** 栏，实现零编辑器依赖的实时 2D/3D 画面与 `StepProfile` 耗时监控。
