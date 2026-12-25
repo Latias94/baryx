@@ -219,7 +219,9 @@ static int query(void *p, const QueryBatch *batch, Hit *hits) {
     }
     return 1;
 }
+#ifndef BOX_DRIVER_NO_MAIN
 int main(int argc, char **argv) {
     const Adapter adapter = {LABEL, DIM, create, destroy, command, step, read_states, query};
     return benchmark_main(argc, (const char *const *)argv, &adapter, 1);
 }
+#endif

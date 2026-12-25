@@ -93,3 +93,68 @@ a threaded host. A local pass covers only the verified host backends.
 | **D9 — `World3dF64` Dual Islands** | Two islands 50 km apart at `+-1e8 m` moving `1 mm/tick` for 600 ticks: drift `<= 0.1 mm`, local contact matches origin. |
 | **D10 — Far Chunk Raycast** | 50 km ray distinguishing `1 mm`-spaced surfaces across `>= 200` chunks (incl. negative coords & ties): error `<= 0.25 mm`. |
 | **D11 — Miri Soundness** | `cargo +nightly miri` passes mini-step solver, duplicate-index rejection, static dummy lanes, and concurrent batch scatter. |
+
+## Cross-Engine Differential Oracle (`--diff-oracle`)
+
+`physics-compare --diff-oracle` runs deterministic SplitMix64-seeded randomized 3D and 2D physics
+scenes comparing Baryx against independent reference engines:
+
+- **Built-in (always compiled)**: `rapier3d` 0.36.1 (3D) and `rapier2d` 0.36.1 (2D).
+- **Optional native workers** (`--jolt-bin` / `--box2d-bin` or `BARYX_JOLT_BENCH` / `BARYX_BOX2D_BENCH`):
+  `jolt_bench --diff-worker` (JoltPhysics 5.7.0, 3D) and `box2d_bench --diff-worker` (Box2D 3.3.0, 2D).
+
+Each seed exercises four categories per dimension:
+
+1. **Drop & Bounce** (`Box`, `Sphere`/`Circle`, `Capsule`, `Cylinder` 3D, `ConvexHull` 3D / `ConvexPolygon` 2D):
+   randomized mass ratios (`1:1`–`100:1`), friction (`0.0`–`1.0`), restitution (`0.0`–`0.8`), poses, and velocities over 180 ticks.
+2. **Inclined Ramp Friction**: randomized slope angles (`5°`–`45°`) and shared friction coefficients (`0.05`–`1.0`),
+   plus rolling circle parity in 2D.
+3. **Stack / Pyramid Stability & Sleep**: multi-layer stacks and pyramids checking penetration, COM envelope, and sleep convergence.
+4. **Spatial Query Parity**: 100 randomized queries per seed (`Raycast` + `CapsuleSweep` in 3D against boxes/spheres/capsules/trimesh;
+   `Raycast` + `CircleSweep` in 2D against boxes/circles/capsules/polygons), verifying hit/miss agreement and `t` tolerance.
+
+```powershell
+cargo run --locked --release --manifest-path bench/compare/Cargo.toml --bin physics-compare -- `
+  --diff-oracle --seeds 16 --dim both --shrink
+# Also include native Jolt (3D) and Box2D v3 (2D) when built in $nativeBuild:
+cargo run --locked --release --manifest-path bench/compare/Cargo.toml --bin physics-compare -- `
+  --diff-oracle --seeds 16 --dim both --ref all --shrink `
+  --jolt-bin "$nativeBuild/Release/jolt_bench.exe" `
+  --box2d-bin "$nativeBuild/Release/box2d_bench.exe"
+```
+
+When `--shrink` is enabled and any seed diverges beyond physical envelopes, an automatic
+delta-debugging (`ddmin`) shrinker minimizes the tick horizon and body/query set to emit a minimal
+reproducible JSON descriptor and copy-ready Rust snippet.
+
+## Long-Horizon Multi-Minute Soak Gate (`--gate soak20k`)
+
+`baryx-bench --gate soak20k [--soak-ticks N]` (default `20,000` ticks = 5.5+ minutes at 60 Hz;
+fast smoke mode `--soak-ticks 1500` or automated test `1,200` ticks) runs a continuous open-world
+stress loop across `World3d` and `World2d` simultaneously:
+
+- Continuous dynamic body spawn and destroy churn (`Box`, `Sphere`/`Circle`, `Capsule`, `Cylinder`/`ConvexPolygon`);
+- Streaming static `TriMesh` chunk mount and unmount (`World3d`);
+- Periodic `shift_origin` floating-origin rebasing;
+- Settled 3D and 2D sleeping stacks alongside active `VehicleController3d`, `CharacterVirtual3d`,
+  `RagdollPool3d`, and `SoftBodyController3d` controllers interacting with dynamic props;
+- Periodic `capture_snapshot` / `restore_snapshot` rollback cycles verified bit-exact via BLAKE3 digests.
+
+Comparing the early window (`[20%..40%]`) against the late window (`[80%..100%]`), the gate asserts
+four flat drift curves:
+
+1. **Steady-State Allocations (`CountingSystem`)**: strictly `0` allocations and `0` reallocations
+   during pure step / snapshot / restore / raycast audit bursts after warmup.
+2. **Broadphase / Query Latency Stability**: fixed 1,000-raycast batches show no monotonic BVH
+   degradation (`late_median <= 2.0 * early_median` for both 3D and 2D).
+3. **Memory / Slot / Contact-Table Watermarks**: live body counts, peak recycled `BodyId` slot
+   indices, and Tier-1 snapshot payload bytes remain strictly bounded across churn.
+4. **Sleeper Stability**: settled 3D and 2D stacks exhibit `< 1 mm` logical drift across repeated
+   origin shifts and `0` spurious wake oscillations.
+
+```powershell
+cargo run --locked --release --manifest-path bench/Cargo.toml --bin baryx-bench -- `
+  --gate soak20k --soak-ticks 1500
+# Full 20,000-tick (~5.5 min sim time) open-world soak:
+cargo run --locked --release --manifest-path bench/Cargo.toml --bin baryx-bench -- --gate soak20k
+```

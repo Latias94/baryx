@@ -1,4 +1,3 @@
-use baryx_compare as _;
 #[path = "../physics/baryx_engine.rs"]
 mod baryx_engine;
 #[cfg(feature = "physx")]
@@ -16,6 +15,10 @@ fn physx(_: &protocol::Fixture, _: u32) -> protocol::Result<Box<dyn protocol::En
 #[cfg(feature = "physx")]
 use physx_engine::build as physx;
 fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--diff-oracle") {
+        std::process::exit(baryx_compare::diff_oracle::run_cli(&args));
+    }
     use protocol::adapter;
     std::process::exit(protocol::run(&[
         adapter!(c"baryx", 3, baryx_engine::build),

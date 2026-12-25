@@ -1,1 +1,3 @@
-//! Isolated cross-engine comparison benchmarks for Baryx and Verim.
+//! Isolated cross-engine comparison benchmarks and differential oracle for Baryx and Verim.
+
+pub mod diff_oracle;

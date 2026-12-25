@@ -21,10 +21,13 @@ mod cold;
 pub mod extensions;
 mod parity;
 mod physics;
+pub mod soak;
 mod spatial;
 
 #[cfg(feature = "extensions")]
 pub use extensions::ExtensionRecord;
+
+pub use soak::{DEFAULT_SOAK_TICKS, SMOKE_SOAK_TICKS, SoakReport, SoakSample, run_soak};
 
 /// Run the compact E1-E9 extension smoke protocol.
 #[cfg(feature = "extensions")]
@@ -228,6 +231,8 @@ pub struct Options {
     pub lab_grid: bool,
     /// Select the versioned digest workloads by default.
     pub dump_parity: bool,
+    /// Optional tick override for the `soak20k` long-horizon gate (default 20,000).
+    pub soak_ticks: Option<usize>,
 }
 const GATES: [&str; 22] = [
     "b1", "b2", "b3", "b4", "b5", "b6", "b7", "b8", "b9", "b10", "b11", "b12", "d1", "d2", "d3",
@@ -240,12 +245,14 @@ fn select(opt: Options, mut gates: Vec<String>) -> Option<Vec<String>> {
         (false, true) => &["d1", "d2", "d9", "d10"],
         _ => &GATES,
     };
+    let allow_opt_in = !opt.lab_grid && !opt.dump_parity;
     if gates.is_empty() {
         gates.extend(allowed.iter().map(|g| g.to_string()));
     }
-    let mut unique = Vec::with_capacity(allowed.len());
+    let mut unique = Vec::with_capacity(allowed.len() + 1);
     for g in gates {
-        if !allowed.contains(&g.as_str()) {
+        let is_opt_in = allow_opt_in && g == "soak20k";
+        if !allowed.contains(&g.as_str()) && !is_opt_in {
             return None;
         }
         if !unique.contains(&g) {
@@ -282,6 +289,7 @@ fn execute(g: &str, opt: Options, mode: SimdMode, cores: usize) -> Outcome {
         }
         "d9" => spatial::islands(mode),
         "d10" => spatial::ray(mode),
+        "soak20k" => return soak::gate(opt, mode),
         _ => unreachable!(),
     }
     Outcome {

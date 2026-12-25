@@ -42,9 +42,22 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             }
+            "--soak-ticks" => {
+                let Some(raw) = args.next() else {
+                    return ExitCode::from(2);
+                };
+                let Ok(ticks) = raw.parse::<usize>() else {
+                    return ExitCode::from(2);
+                };
+                if ticks < 200 {
+                    eprintln!("--soak-ticks must be >= 200");
+                    return ExitCode::from(2);
+                }
+                options.soak_ticks = Some(ticks);
+            }
             _ => {
                 eprintln!(
-                    "baryx-bench [--quick|--soak|--full] [--gate b1 ...] [--suite extensions] [--extension E1 ...] [--json] [--profile] [--simd-compare] [--lab-grid|--dump-parity]"
+                    "baryx-bench [--quick|--soak|--full] [--gate b1 ... | --gate soak20k] [--soak-ticks N] [--suite extensions] [--extension E1 ...] [--json] [--profile] [--simd-compare] [--lab-grid|--dump-parity]"
                 );
                 return ExitCode::from(if a == "--help" { 0 } else { 2 });
             }
