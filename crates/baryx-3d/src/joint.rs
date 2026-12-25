@@ -520,27 +520,35 @@ impl Joint {
         ) {
             return self.solve_mechanism(a, b, ra, rb, h, phase);
         }
-        if matches!(
-            self.kind,
-            JointKind3d::Fixed | JointKind3d::Revolute(..) | JointKind3d::SwingTwist(_)
-        ) {
+        let solve_linear_anchor = |joint: &mut Self, a: &mut Rigid, b: &mut Rigid| {
             let p = if matches!(phase, Phase::Warm) {
-                self.linear
+                joint.linear
             } else {
                 let v = b.velocity_at(rb) - a.velocity_at(ra);
                 let mass = anchor_mass(a, b, ra, rb);
-                let dp = if matches!(phase, Phase::Relax) && !self.is_soft() {
+                let dp = if matches!(phase, Phase::Relax) && !joint.is_soft() {
                     mass.mul_vec3(-v)
                 } else {
-                    let s = self.soft;
-                    let gap = self.base + (b.state.delta_pos - a.state.delta_pos) + (rb - ra);
+                    let s = joint.soft;
+                    let gap = joint.base + (b.state.delta_pos - a.state.delta_pos) + (rb - ra);
                     mass.mul_vec3(v + gap * s.bias_rate) * (-s.mass_scale)
-                        - self.linear * s.impulse_scale
+                        - joint.linear * s.impulse_scale
                 };
-                self.linear = (self.linear + dp).flush_subnormal();
+                joint.linear = (joint.linear + dp).flush_subnormal();
                 dp
             };
             apply(a, b, ra, rb, p);
+        };
+        if matches!(self.kind, JointKind3d::SwingTwist(_)) {
+            // Solve angular motor & swing/twist limits BEFORE the 3D point-to-point anchor
+            // (matching Jolt SwingTwistConstraint::SolveVelocityConstraint) so angular impulses
+            // applied at offset bone pivots never tear open the anchor on the final iteration.
+            self.solve_remaining(a, b, ra, rb, h, phase);
+            solve_linear_anchor(self, a, b);
+            return;
+        }
+        if matches!(self.kind, JointKind3d::Fixed | JointKind3d::Revolute(..)) {
+            solve_linear_anchor(self, a, b);
         }
         self.solve_remaining(a, b, ra, rb, h, phase);
     }
