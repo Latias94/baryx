@@ -315,44 +315,6 @@ impl<P: WorldPos3> Trees<P> {
         }
         d.cache.clone_from(&self.cache);
     }
-    pub(super) fn non_default_combine_rules(&self) -> Vec<(u32, u32, u8, u8)> {
-        let mut out = Vec::new();
-        for (ei, entry) in self.entries.iter().enumerate() {
-            for (si, collider) in entry.shapes.iter().enumerate() {
-                let d = &collider.desc;
-                if d.friction_combine_rule != CoefficientCombineRule::DEFAULT_FRICTION
-                    || d.restitution_combine_rule != CoefficientCombineRule::DEFAULT_RESTITUTION
-                {
-                    out.push((
-                        ei as u32,
-                        si as u32,
-                        d.friction_combine_rule as u8,
-                        d.restitution_combine_rule as u8,
-                    ));
-                }
-            }
-        }
-        out
-    }
-    pub(super) fn apply_combine_rule(
-        &mut self,
-        entry_idx: u32,
-        shape_idx: u32,
-        fric: CoefficientCombineRule,
-        rest: CoefficientCombineRule,
-    ) -> Res {
-        let entry = self
-            .entries
-            .get_mut(entry_idx as usize)
-            .ok_or(PhysicsError::BinaryMalformed)?;
-        let shapes = Arc::make_mut(&mut entry.shapes);
-        let collider = shapes
-            .get_mut(shape_idx as usize)
-            .ok_or(PhysicsError::BinaryMalformed)?;
-        collider.desc.friction_combine_rule = fric;
-        collider.desc.restitution_combine_rule = rest;
-        Ok(())
-    }
     pub fn hash(&self, h: &mut CanonicalHasher, exact: bool) -> Res {
         if self.ids.epoch() == 0 {
             return Ok(());

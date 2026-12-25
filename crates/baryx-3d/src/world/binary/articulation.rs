@@ -14,31 +14,19 @@ fn matrix(r: &mut BinaryReader<'_>) -> Res<SpatialMat6> {
     }
     Ok(m)
 }
-const TREE_V04_SUFFIX_MAGIC: u64 = 0xFFFF_FFFF_5733_534C;
-const TREE_V04_SUFFIX_VERSION: u32 = 1;
-
-fn check_records(raw: u64, remaining: usize, limit: usize, width: usize) -> Res<usize> {
-    let n = usize::try_from(raw).map_err(|_| PhysicsError::CapacityExceeded)?;
-    if n > limit || n > remaining {
-        return Err(PhysicsError::CapacityExceeded);
-    }
-    if n > remaining / width {
-        return Err(PhysicsError::BinaryMalformed);
-    }
-    Ok(n)
-}
 
 fn write_tree(w: &mut BinaryWriter<'_>, t: &ArticulationTree) -> Res {
     w.u64(t.link_count() as u64)?;
     w.finite_f64(t.max_mass)?;
     w.finite_f64(t.min_mass_moment)?;
     w.u8(t.self_collision as u8)?;
+    w.finite_f32(t.gravity_compensation)?;
     w.u64(t.disabled_pairs.len() as u64)?;
     for &(a, b) in &t.disabled_pairs {
         w.u64(a as u64)?;
         w.u64(b as u64)?;
     }
-    for (l, s) in t.links.iter().zip(&t.states) {
+    for (i, (l, s)) in t.links.iter().zip(&t.states).enumerate() {
         w.u64(l.parent as u64)?;
         w.u8(l.n as u8)?;
         tfw(w, l.rest)?;
@@ -100,49 +88,21 @@ fn write_tree(w: &mut BinaryWriter<'_>, t: &ArticulationTree) -> Res {
         w.finite_f32(s.joint.position)?;
         qw(w, s.joint.orientation)?;
         v3w(w, s.joint.velocity)?;
-    }
-    if t.has_v04_ext() {
-        let has_gc = t.gravity_compensation != 0.;
-        let has_soft = t.soft_limits.iter().skip(1).any(|s| s.is_soft());
-        let has_ff = t.feedforward_tau.iter().skip(1).any(|&v| v != Vec3::ZERO);
-        let has_twist = t.soft_twist_branch.iter().skip(1).any(|b| b.is_some());
-        let flags = u8::from(has_gc)
-            | (u8::from(has_soft) << 1)
-            | (u8::from(has_ff) << 2)
-            | (u8::from(has_twist) << 3);
-        w.u64(TREE_V04_SUFFIX_MAGIC)?;
-        w.u32(TREE_V04_SUFFIX_VERSION)?;
-        w.u8(flags)?;
-        if has_gc {
-            w.finite_f32(t.gravity_compensation)?;
-        }
-        if has_soft {
-            for s in t.soft_limits.iter().skip(1) {
-                w.finite_f32(s.stiffness)?;
-                w.finite_f32(s.damping)?;
-            }
-        }
-        if has_ff {
-            for &ff in t.feedforward_tau.iter().skip(1) {
-                v3w(w, ff)?;
-            }
-        }
-        if has_twist {
-            for &b in t.soft_twist_branch.iter().skip(1) {
-                w.u8(b.is_some() as u8)?;
-                if let Some(ang) = b {
-                    w.finite_f32(ang)?;
-                }
+        if i > 0 {
+            let soft = t.soft_limits[i];
+            w.finite_f32(soft.stiffness)?;
+            w.finite_f32(soft.damping)?;
+            v3w(w, t.feedforward_tau[i])?;
+            let branch = t.soft_twist_branch[i];
+            w.u8(branch.is_some() as u8)?;
+            if let Some(ang) = branch {
+                w.finite_f32(ang)?;
             }
         }
     }
     Ok(())
 }
-fn read_tree(
-    r: &mut BinaryReader<'_>,
-    remaining: &mut usize,
-    max_shapes: usize,
-) -> Res<(ArticulationTree, usize)> {
+fn read_tree(r: &mut BinaryReader<'_>, remaining: &mut usize) -> Res<ArticulationTree> {
     let count = count(r, *remaining)?;
     check(count > 0 && count <= r.remaining() / 864)?;
     *remaining -= count;
@@ -151,6 +111,9 @@ fn read_tree(
     t.min_mass_moment = r.finite_f64()?;
     check(t.max_mass >= 0. && t.min_mass_moment > 0.)?;
     t.self_collision = flag(r)?;
+    let gc = r.finite_f32()?;
+    check((0.0..=1.0).contains(&gc) && gc == foundation::math::flush_subnormal_f32(gc))?;
+    t.gravity_compensation = gc;
     let pair_count = records(r, count.saturating_mul(count), 16)?;
     let mut disabled_pairs = vec_reserve(pair_count)?;
     for _ in 0..pair_count {
@@ -160,6 +123,9 @@ fn read_tree(
         disabled_pairs.push((a, b));
     }
     t.disabled_pairs = disabled_pairs;
+    t.soft_limits = alloc::vec![ArticulationSoftLimit::HARD; count];
+    t.feedforward_tau = alloc::vec![Vec3::ZERO; count];
+    t.soft_twist_branch = alloc::vec![None; count];
     let mut links = vec_reserve(count)?;
     t.states.clear();
     for i in 0..count {
@@ -240,6 +206,41 @@ fn read_tree(
             orientation: qr(r)?,
             velocity: v3r(r)?,
         };
+        if i > 0 {
+            let raw_soft = ArticulationSoftLimit::new(r.finite_f32()?, r.finite_f32()?);
+            let validated = raw_soft.validated()?;
+            check(validated == raw_soft)?;
+            if validated.is_soft() {
+                check(!matches!(joint, Joint::Fixed))?;
+            }
+            t.soft_limits[i] = validated;
+
+            let ff = v3r(r)?;
+            check(ff == ff.flush_subnormal())?;
+            match joint {
+                Joint::Fixed => check(ff == Vec3::ZERO)?,
+                Joint::Revolute { .. } | Joint::Prismatic { .. } => {
+                    check(ff.y == 0. && ff.z == 0.)?
+                }
+                Joint::Spherical { .. } => (),
+            }
+            t.feedforward_tau[i] = ff;
+
+            if flag(r)? {
+                let ang = r.finite_f32()?;
+                check(
+                    t.soft_limits[i].is_soft()
+                        && matches!(
+                            joint,
+                            Joint::Spherical {
+                                twist_limit: Some((lo, hi)),
+                                ..
+                            } if lo < hi
+                        ),
+                )?;
+                t.soft_twist_branch[i] = Some(ang);
+            }
+        }
         links.push(art::Link {
             parent,
             n,
@@ -260,90 +261,6 @@ fn read_tree(
             v,
         });
     }
-    t.soft_limits = alloc::vec![ArticulationSoftLimit::HARD; count];
-    t.gravity_compensation = 0.;
-    t.feedforward_tau = alloc::vec![Vec3::ZERO; count];
-    t.soft_twist_branch = alloc::vec![None; count];
-
-    let next_word = r.u64()?;
-    let shape_count_raw = if next_word == TREE_V04_SUFFIX_MAGIC {
-        let version = r.u32()?;
-        if version != TREE_V04_SUFFIX_VERSION {
-            return Err(PhysicsError::BinaryMalformed);
-        }
-        let flags = r.u8()?;
-        if flags == 0 || (flags & !0b1111) != 0 {
-            return Err(PhysicsError::BinaryMalformed);
-        }
-        if flags & 1 != 0 {
-            let gc = r.finite_f32()?;
-            check(gc > 0. && gc <= 1.)?;
-            t.gravity_compensation = gc;
-        }
-        if flags & 2 != 0 {
-            let mut any_soft = false;
-            for i in 1..count {
-                let raw_soft = ArticulationSoftLimit::new(r.finite_f32()?, r.finite_f32()?);
-                let validated = raw_soft.validated()?;
-                check(validated == raw_soft)?;
-                if validated.is_soft() {
-                    check(!matches!(links[i].joint, Joint::Fixed))?;
-                    any_soft = true;
-                }
-                t.soft_limits[i] = validated;
-            }
-            if !any_soft {
-                return Err(PhysicsError::BinaryMalformed);
-            }
-        }
-        if flags & 4 != 0 {
-            let mut any_ff = false;
-            for i in 1..count {
-                let ff = v3r(r)?;
-                match links[i].joint {
-                    Joint::Fixed => check(ff == Vec3::ZERO)?,
-                    Joint::Revolute { .. } | Joint::Prismatic { .. } => {
-                        check(ff.y == 0. && ff.z == 0.)?
-                    }
-                    Joint::Spherical { .. } => (),
-                }
-                if ff != Vec3::ZERO {
-                    any_ff = true;
-                }
-                t.feedforward_tau[i] = ff;
-            }
-            if !any_ff {
-                return Err(PhysicsError::BinaryMalformed);
-            }
-        }
-        if flags & 8 != 0 {
-            let mut any_twist = false;
-            for i in 1..count {
-                if flag(r)? {
-                    let ang = r.finite_f32()?;
-                    check(
-                        t.soft_limits[i].is_soft()
-                            && matches!(
-                                links[i].joint,
-                                Joint::Spherical {
-                                    twist_limit: Some((lo, hi)),
-                                    ..
-                                } if lo < hi
-                            ),
-                    )?;
-                    t.soft_twist_branch[i] = Some(ang);
-                    any_twist = true;
-                }
-            }
-            if !any_twist {
-                return Err(PhysicsError::BinaryMalformed);
-            }
-        }
-        r.u64()?
-    } else {
-        next_word
-    };
-    let shape_count = check_records(shape_count_raw, r.remaining(), max_shapes, 24)?;
 
     // Validate joint coordinates AFTER restoring `soft_limits`, so soft-limited links accept
     // valid compliant overshoot while still enforcing finiteness, unit orientation, and locked axes.
@@ -384,7 +301,7 @@ fn read_tree(
     t.recompute_mass_bounds()?;
     check(bounds == (t.max_mass, t.min_mass_moment))?;
     t.reset_binary_scratch();
-    Ok((t, shape_count))
+    Ok(t)
 }
 impl<P: WorldPos3> Trees<P> {
     pub(in crate::world) fn persisted(&self) -> bool {
@@ -462,7 +379,8 @@ impl<P: WorldPos3> Trees<P> {
             let sleep_time = r.finite_f32()?;
             check(sleep_time >= 0.)?;
             let sleeping = flag(r)?;
-            let (tree, shape_count) = read_tree(r, &mut remaining, l.max_shapes)?;
+            let tree = read_tree(r, &mut remaining)?;
+            let shape_count = records(r, l.max_shapes, 92)?;
             let mut shapes = Vec::new();
             for _ in 0..shape_count {
                 let id = shape_id(r)?;
@@ -541,7 +459,7 @@ impl<P: WorldPos3> Trees<P> {
 }
 
 #[cfg(test)]
-mod v04_tree_binary_tests {
+mod flat_v1_tree_binary_tests {
     use super::*;
 
     fn single_revolute_tree(limits: Option<(f32, f32)>) -> ArticulationTree {
@@ -562,67 +480,92 @@ mod v04_tree_binary_tests {
         tree
     }
 
+    fn single_fixed_child_tree() -> ArticulationTree {
+        let mut tree = ArticulationTree::new(Base::Fixed, Transform3::IDENTITY).unwrap();
+        let body = LinkBody::from_diagonal(1.0, Vec3::new(0.5, 0.0, 0.0), Vec3::splat(0.1));
+        tree.add_link(
+            0,
+            Transform3::IDENTITY,
+            body,
+            Joint::Fixed,
+            JointState::default(),
+        )
+        .unwrap();
+        tree
+    }
+
     #[test]
-    fn read_tree_rejects_redundant_all_default_v04_suffixes() {
-        let tree = single_revolute_tree(Some((-1.0, 1.0)));
-        let mut base = Vec::new();
-        write_tree(&mut BinaryWriter::new(&mut base), &tree).unwrap();
+    fn write_and_read_tree_flat_v1_roundtrip_and_defensive_validation() {
+        // Default tree round-trips cleanly with exact buffer consumption.
+        let base_tree = single_revolute_tree(Some((-1.0, 1.0)));
+        let mut base_bytes = Vec::new();
+        write_tree(&mut BinaryWriter::new(&mut base_bytes), &base_tree).unwrap();
+        let mut r = BinaryReader::new(&base_bytes);
+        let mut rem = 64usize;
+        let decoded = read_tree(&mut r, &mut rem).unwrap();
+        assert_eq!(r.remaining(), 0);
+        assert_eq!(decoded.gravity_compensation, 0.0);
+        assert_eq!(decoded.soft_limits[1], ArticulationSoftLimit::HARD);
+        assert_eq!(decoded.feedforward_tau[1], Vec3::ZERO);
+        assert_eq!(decoded.soft_twist_branch[1], None);
 
-        // Crafted suffix cases that must all be rejected as non-canonical / malformed:
-        // 1. flags == 0
-        // 2. flags == 2 (soft_limits block with all HARD)
-        // 3. flags == 4 (feedforward block with all Vec3::ZERO)
-        // 4. flags == 8 (soft_twist_branch block with all None)
-        let bad_payloads: [Vec<u8>; 4] = [
-            {
-                let mut v = base.clone();
-                let mut w = BinaryWriter::new(&mut v);
-                w.u64(TREE_V04_SUFFIX_MAGIC).unwrap();
-                w.u32(TREE_V04_SUFFIX_VERSION).unwrap();
-                w.u8(0).unwrap();
-                w.u64(0).unwrap();
-                v
-            },
-            {
-                let mut v = base.clone();
-                let mut w = BinaryWriter::new(&mut v);
-                w.u64(TREE_V04_SUFFIX_MAGIC).unwrap();
-                w.u32(TREE_V04_SUFFIX_VERSION).unwrap();
-                w.u8(2).unwrap();
-                w.finite_f32(0.0).unwrap();
-                w.finite_f32(0.0).unwrap();
-                w.u64(0).unwrap();
-                v
-            },
-            {
-                let mut v = base.clone();
-                let mut w = BinaryWriter::new(&mut v);
-                w.u64(TREE_V04_SUFFIX_MAGIC).unwrap();
-                w.u32(TREE_V04_SUFFIX_VERSION).unwrap();
-                w.u8(4).unwrap();
-                v3w(&mut w, Vec3::ZERO).unwrap();
-                w.u64(0).unwrap();
-                v
-            },
-            {
-                let mut v = base.clone();
-                let mut w = BinaryWriter::new(&mut v);
-                w.u64(TREE_V04_SUFFIX_MAGIC).unwrap();
-                w.u32(TREE_V04_SUFFIX_VERSION).unwrap();
-                w.u8(8).unwrap();
-                w.u8(0).unwrap();
-                w.u64(0).unwrap();
-                v
-            },
-        ];
-
-        for (case_idx, payload) in bad_payloads.iter().enumerate() {
+        // Out-of-range gravity compensation (< 0 or > 1) must be rejected.
+        for bad_gc in [-0.1_f32, 1.01_f32] {
+            let mut bad = base_tree.clone();
+            bad.gravity_compensation = bad_gc;
+            let mut buf = Vec::new();
+            write_tree(&mut BinaryWriter::new(&mut buf), &bad).unwrap();
             let mut rem = 64usize;
-            let res = read_tree(&mut BinaryReader::new(payload), &mut rem, 64);
-            assert!(
-                res.is_err(),
-                "case {case_idx} should reject redundant all-default v0.4 tree suffix"
-            );
+            assert!(read_tree(&mut BinaryReader::new(&buf), &mut rem).is_err());
+        }
+
+        // Invalid soft limit (stiffness == 0 with damping > 0) must be rejected.
+        {
+            let mut bad = base_tree.clone();
+            bad.soft_limits[1] = ArticulationSoftLimit::new(0.0, 1.0);
+            let mut buf = Vec::new();
+            write_tree(&mut BinaryWriter::new(&mut buf), &bad).unwrap();
+            let mut rem = 64usize;
+            assert!(read_tree(&mut BinaryReader::new(&buf), &mut rem).is_err());
+        }
+
+        // Non-zero unused feedforward component on 1-DOF revolute joint must be rejected.
+        {
+            let mut bad = base_tree.clone();
+            bad.feedforward_tau[1] = Vec3::new(1.0, 0.5, 0.0);
+            let mut buf = Vec::new();
+            write_tree(&mut BinaryWriter::new(&mut buf), &bad).unwrap();
+            let mut rem = 64usize;
+            assert!(read_tree(&mut BinaryReader::new(&buf), &mut rem).is_err());
+        }
+
+        // Soft limit or feedforward torque on a Fixed child joint must be rejected.
+        {
+            let mut bad_soft_fixed = single_fixed_child_tree();
+            bad_soft_fixed.soft_limits[1] = ArticulationSoftLimit::new(10.0, 1.0);
+            let mut buf = Vec::new();
+            write_tree(&mut BinaryWriter::new(&mut buf), &bad_soft_fixed).unwrap();
+            let mut rem = 64usize;
+            assert!(read_tree(&mut BinaryReader::new(&buf), &mut rem).is_err());
+
+            let mut bad_ff_fixed = single_fixed_child_tree();
+            bad_ff_fixed.feedforward_tau[1] = Vec3::X;
+            let mut buf2 = Vec::new();
+            write_tree(&mut BinaryWriter::new(&mut buf2), &bad_ff_fixed).unwrap();
+            let mut rem2 = 64usize;
+            assert!(read_tree(&mut BinaryReader::new(&buf2), &mut rem2).is_err());
+        }
+
+        // Spurious soft_twist_branch on a non-spherical joint must be rejected.
+        {
+            let mut bad = base_tree;
+            bad.set_joint_soft_limit(1, ArticulationSoftLimit::new(50.0, 2.0))
+                .unwrap();
+            bad.soft_twist_branch[1] = Some(0.0);
+            let mut buf = Vec::new();
+            write_tree(&mut BinaryWriter::new(&mut buf), &bad).unwrap();
+            let mut rem = 64usize;
+            assert!(read_tree(&mut BinaryReader::new(&buf), &mut rem).is_err());
         }
     }
 
@@ -634,12 +577,34 @@ mod v04_tree_binary_tests {
         // Force an illegal locked-axis position directly in internal state and verify `read_tree` rejects it.
         tree.states[1].joint.position = 0.25;
         let mut buf = Vec::new();
-        {
-            let mut w = BinaryWriter::new(&mut buf);
-            write_tree(&mut w, &tree).unwrap();
-            w.u64(0).unwrap();
-        }
+        write_tree(&mut BinaryWriter::new(&mut buf), &tree).unwrap();
         let mut rem = 64usize;
-        assert!(read_tree(&mut BinaryReader::new(&buf), &mut rem, 64).is_err());
+        assert!(read_tree(&mut BinaryReader::new(&buf), &mut rem).is_err());
+    }
+
+    #[test]
+    fn articulation_collider_combine_rules_roundtrip_flat_without_sv04() {
+        let mut world = World3d::new();
+        let tree = single_revolute_tree(Some((-1.0, 1.0)));
+        let aid = world.create_articulation(tree).unwrap();
+        let link1 = world.articulation_link(aid, 1).unwrap();
+        let mut desc = ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.25).unwrap()));
+        desc.friction_combine_rule = CoefficientCombineRule::Average;
+        desc.restitution_combine_rule = CoefficientCombineRule::Multiply;
+        world.attach_articulation_shape(link1, desc).unwrap();
+
+        let mut bytes = Vec::new();
+        world.encode_binary_state(&mut bytes).unwrap();
+        assert!(!bytes.windows(4).any(|w| w == b"SV04"));
+
+        let mut decoded = World3d::new();
+        decoded.decode_binary_state(&bytes).unwrap();
+        assert_eq!(
+            world.state_digest(DigestMode::ExactInternal).unwrap(),
+            decoded.state_digest(DigestMode::ExactInternal).unwrap()
+        );
+        let mut reencoded = Vec::new();
+        decoded.encode_binary_state(&mut reencoded).unwrap();
+        assert_eq!(bytes, reencoded);
     }
 }

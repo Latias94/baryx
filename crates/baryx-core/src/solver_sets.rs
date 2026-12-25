@@ -517,33 +517,6 @@ pub struct SolverConfig {
 }
 
 impl SolverConfig {
-    /// Returns `true` when all v0.4 additive solver fields remain at their v0.3 defaults.
-    #[inline]
-    pub fn has_default_v04_extensions(&self) -> bool {
-        self.hit_event_speed_threshold == 0.0
-            && !self.enable_restitution_propagation
-            && self.restitution_iterations == 1
-            && self.enable_dynamic_ccd
-    }
-
-    /// Appends any non-default v0.4 solver options to a canonical state hasher.
-    ///
-    /// Writes nothing when [`Self::has_default_v04_extensions`] is `true`, keeping all v0.3
-    /// golden digests byte-for-byte identical.
-    pub fn hash_v04_extensions(
-        &self,
-        h: &mut baryx_foundation::hash::CanonicalHasher,
-    ) -> Result<(), PhysicsError> {
-        if !self.has_default_v04_extensions() {
-            h.push_u32(u32::from_le_bytes(*b"CV04"));
-            h.push_f32(self.hit_event_speed_threshold)?;
-            h.push_u32(u32::from(self.enable_restitution_propagation));
-            h.push_u32(self.restitution_iterations);
-            h.push_u32(u32::from(self.enable_dynamic_ccd));
-        }
-        Ok(())
-    }
-
     /// Check the shared solver parameter ranges before changing a world.
     pub fn validate(&self) -> Result<(), PhysicsError> {
         let a = [

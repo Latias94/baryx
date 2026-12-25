@@ -655,7 +655,10 @@ impl<P: WorldPos3> World3dCore<P> {
             ] {
                 h.push_f32(v)?;
             }
-            c.hash_v04_extensions(&mut h)?;
+            h.push_f32(c.hit_event_speed_threshold)?;
+            h.push_u32(u32::from(c.enable_restitution_propagation));
+            h.push_u32(c.restitution_iterations);
+            h.push_u32(u32::from(c.enable_dynamic_ccd));
             for pool in [&s.ids.body, &s.ids.shape, &s.ids.joint, &s.chunks.ids] {
                 h.push_u64(pool.epoch());
                 h.push_u64(pool.high_water_mark() as u64);

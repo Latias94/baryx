@@ -755,18 +755,22 @@ fn w2_02_step_trial_does_not_resurrect_removed_custom_constraint() {
 }
 
 // ============================================================================
-// Finding 3 [P1]: V04A binary codec preserves custom.next, dynamic supports,
+// Finding 3 [P1]: Flat v1 + CUST binary codec preserves custom.next, dynamic supports,
 // and receiver friction/restitution combiners
 // ============================================================================
 
 #[test]
 fn w2_03_v04_binary_codec_preserves_custom_next_supports_and_combiners() {
     // Part A: `custom.next` preserved across binary encode/decode even when all blocks removed;
-    // untouched world emits 0 V04A bytes.
+    // untouched world omits the optional `CUST` section, and no legacy `V04A` tag is ever emitted.
     let mut clean = World2d::new();
     let _ = clean.create_body(BodyDesc2d::dynamic_at(Vec2::Y)).unwrap();
     let mut clean_bytes = Vec::new();
     clean.encode_binary_state(&mut clean_bytes).unwrap();
+    assert!(
+        !clean_bytes.windows(4).any(|w| w == b"CUST" || w == b"V04A"),
+        "untouched world must emit neither CUST nor legacy V04A sections"
+    );
 
     let mut w = World2d::new();
     let b = w.create_body(BodyDesc2d::dynamic_at(Vec2::Y)).unwrap();
@@ -786,7 +790,15 @@ fn w2_03_v04_binary_codec_preserves_custom_next_supports_and_combiners() {
         .unwrap();
     assert!(
         encoded.len() > clean_bytes.len(),
-        "deleted custom constraint ID history must emit V04A trailer"
+        "deleted custom constraint ID history must emit CUST section"
+    );
+    assert!(
+        encoded.windows(4).any(|w| w == b"CUST"),
+        "deleted custom constraint ID history must emit dedicated CUST section"
+    );
+    assert!(
+        !encoded.windows(4).any(|w| w == b"V04A"),
+        "flat v1 codec must never emit legacy V04A section"
     );
 
     let mut decoded = World2d::new();
@@ -817,7 +829,7 @@ fn w2_03_v04_binary_codec_preserves_custom_next_supports_and_combiners() {
         .unwrap();
     assert_eq!(next_id, orig_next_id);
 
-    // Part B: Dynamic `supports` persisted & hashed in V04A so `set_body_sleeping(A, true)`
+    // Part B: Dynamic `supports` persisted & hashed in CUST so `set_body_sleeping(A, true)`
     // matches identically between binary decode and in-memory snapshot.
     let mut ws = World2d::try_with_config(Vec2::ZERO, SolverConfig::default()).unwrap();
     let a = ws

@@ -291,6 +291,8 @@ pub(in crate::world) fn encode_desc(
     ] {
         f32w(w, x)?;
     }
+    w.u8(d.friction_combine_rule as u8)?;
+    w.u8(d.restitution_combine_rule as u8)?;
     w.u32(d.filter.memberships)?;
     w.u32(d.filter.filters)?;
     w.u8(d.is_sensor as u8)?;
@@ -310,6 +312,10 @@ pub(in crate::world) fn decode_desc(
     let restitution = f32r(r)?;
     let rolling_resistance = f32r(r)?;
     let tangent_speed = f32r(r)?;
+    let friction_combine_rule =
+        CoefficientCombineRule::from_u8(r.u8()?).ok_or(PhysicsError::BinaryMalformed)?;
+    let restitution_combine_rule =
+        CoefficientCombineRule::from_u8(r.u8()?).ok_or(PhysicsError::BinaryMalformed)?;
     let filter = CollisionFilter {
         memberships: r.u32()?,
         filters: r.u32()?,
@@ -325,8 +331,8 @@ pub(in crate::world) fn decode_desc(
         density,
         friction,
         restitution,
-        friction_combine_rule: CoefficientCombineRule::DEFAULT_FRICTION,
-        restitution_combine_rule: CoefficientCombineRule::DEFAULT_RESTITUTION,
+        friction_combine_rule,
+        restitution_combine_rule,
         rolling_resistance,
         tangent_speed,
         filter,

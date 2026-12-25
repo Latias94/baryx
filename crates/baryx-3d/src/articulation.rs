@@ -1464,14 +1464,8 @@ pub struct ArticulationTree {
     pub(crate) disabled_pairs: Vec<(usize, usize)>,
 }
 impl ArticulationTree {
-    pub(crate) fn has_v04_ext(&self) -> bool {
-        self.gravity_compensation != 0.
-            || self.soft_limits.iter().any(|s| s.is_soft())
-            || self.feedforward_tau.iter().any(|&t| t != Vec3::ZERO)
-            || self.soft_twist_branch.iter().any(|b| b.is_some())
-    }
     // Reinitialize per-step scratch buffers only after all wire records have been checked.
-    // Preserves persistent v0.4 fields (`soft_limits`, `gravity_compensation`,
+    // Preserves persistent fields (`soft_limits`, `gravity_compensation`,
     // `feedforward_tau`, `soft_twist_branch`) already populated by `read_tree`.
     pub(crate) fn reset_binary_scratch(&mut self) {
         let n = self.states.len();
