@@ -53,6 +53,40 @@ mod d2_delta {
     }
 
     #[inline]
+    fn quant_vec2(v: Vec2, frac_bits: u8) -> Vec2 {
+        Vec2::new(
+            quant_f32_canon(v.x, frac_bits),
+            quant_f32_canon(v.y, frac_bits),
+        )
+    }
+
+    #[inline]
+    fn checked_quant_f32_canon(v: f32, frac_bits: u8) -> Result<f32, PhysicsError> {
+        let vf = f64::from(v);
+        if !vf.is_finite() {
+            return Err(PhysicsError::NonFinite);
+        }
+        const LIMIT: f64 = 9_223_372_036_854_775_808.0; // 2^63
+        let fb = u32::from(frac_bits);
+        let scale = f64::from_bits(u64::from(1023 + fb) << 52);
+        let scaled = vf * scale;
+        if !scaled.is_finite() || scaled >= LIMIT || scaled < -LIMIT {
+            return Err(PhysicsError::CapacityExceeded);
+        }
+        let q = quantize_dyadic_i64(vf, fb);
+        let dq = dequantize_dyadic_i64(q, fb) as f32;
+        Ok(if dq == 0.0 { 0.0 } else { dq })
+    }
+
+    #[inline]
+    fn checked_quant_vec2(v: Vec2, frac_bits: u8) -> Result<Vec2, PhysicsError> {
+        Ok(Vec2::new(
+            checked_quant_f32_canon(v.x, frac_bits)?,
+            checked_quant_f32_canon(v.y, frac_bits)?,
+        ))
+    }
+
+    #[inline]
     fn vec2_bits_eq(a: Vec2, b: Vec2) -> bool {
         let canon = |x: f32| (if x == 0.0 { 0.0 } else { x }).to_bits();
         canon(a.x) == canon(b.x) && canon(a.y) == canon(b.y)
@@ -112,7 +146,16 @@ mod d2_delta {
         pub fn sync_baseline(&mut self, world: &World2d) {
             self.baseline.clear();
             world.visit_bodies(|id, tf| {
-                let (lin_vel, ang_vel) = world.body_velocity(id).unwrap_or((Vec2::ZERO, 0.0));
+                let is_static = world.body_type(id) == Some(BodyType::Static);
+                let (lin_vel, ang_vel) = if is_static {
+                    (Vec2::ZERO, 0.0)
+                } else {
+                    let (lv, av) = world.body_velocity(id).unwrap_or((Vec2::ZERO, 0.0));
+                    (
+                        quant_vec2(lv, self.quant.velocity_frac_bits),
+                        quant_f32_canon(av, self.quant.velocity_frac_bits),
+                    )
+                };
                 let awake = world.is_body_awake(id).unwrap_or(false);
                 self.baseline.insert(
                     id,
@@ -175,7 +218,17 @@ mod d2_delta {
                 let rot_bits = pack_rot2_u16(tf.q);
                 let (lin_vel, ang_vel) = world.body_velocity(id).unwrap_or((Vec2::ZERO, 0.0));
                 let awake = world.is_body_awake(id).unwrap_or(false);
-                let is_static = world.body_type(id) == Some(BodyType::Static);
+                let body_type = world.body_type(id);
+                let is_static = body_type == Some(BodyType::Static);
+                let is_dynamic = body_type == Some(BodyType::Dynamic);
+                let (q_lin, q_ang) = if is_static {
+                    (Vec2::ZERO, 0.0)
+                } else {
+                    (
+                        checked_quant_vec2(lin_vel, self.quant.velocity_frac_bits)?,
+                        checked_quant_f32_canon(ang_vel, self.quant.velocity_frac_bits)?,
+                    )
+                };
                 let (moved_sleep, teleported) =
                     moved_flags.get(&id).copied().unwrap_or((false, false));
 
@@ -185,16 +238,15 @@ mod d2_delta {
                             DeltaPosition2d::absolute_dvec2(pos_d, self.quant.position_frac_bits)?;
                         let resolved =
                             qpos.resolve_vec2(Vec2::ZERO, self.quant.position_frac_bits)?;
-                        let q_lin = if is_static { None } else { Some(lin_vel) };
-                        let q_ang = if is_static { None } else { Some(ang_vel) };
+                        let went_to_sleep = is_dynamic && !awake;
                         let entry = BodyDelta2d {
                             body_id: id,
                             position: Some(qpos),
                             rotation: Some(tf.q),
-                            linear_velocity: q_lin,
-                            angular_velocity: q_ang,
+                            linear_velocity: (!is_static).then_some(q_lin),
+                            angular_velocity: (!is_static).then_some(q_ang),
                             flags: BodyDeltaFlags {
-                                went_to_sleep: moved_sleep,
+                                went_to_sleep,
                                 woke_up: false,
                                 teleported,
                             },
@@ -205,26 +257,15 @@ mod d2_delta {
                             Baseline2d {
                                 pos: DVec2::new(f64::from(resolved.x), f64::from(resolved.y)),
                                 rot_bits,
-                                lin_vel: if is_static {
-                                    Vec2::ZERO
-                                } else {
-                                    Vec2::new(
-                                        quant_f32_canon(lin_vel.x, self.quant.velocity_frac_bits),
-                                        quant_f32_canon(lin_vel.y, self.quant.velocity_frac_bits),
-                                    )
-                                },
-                                ang_vel: if is_static {
-                                    0.0
-                                } else {
-                                    quant_f32_canon(ang_vel, self.quant.velocity_frac_bits)
-                                },
+                                lin_vel: q_lin,
+                                ang_vel: q_ang,
                                 awake,
                             },
                         );
                     }
                     Some(prev) => {
-                        let went_to_sleep = moved_sleep || (prev.awake && !awake);
-                        let woke_up = !prev.awake && awake;
+                        let went_to_sleep = is_dynamic && !awake && (moved_sleep || prev.awake);
+                        let woke_up = is_dynamic && awake && !prev.awake;
                         let pos_delta = DeltaPosition2d::relative_dvec2(
                             prev.pos,
                             pos_d,
@@ -232,8 +273,8 @@ mod d2_delta {
                         )?;
                         let pos_changed = !matches!(pos_delta, DeltaPosition2d::Relative([0, 0]));
                         let rot_changed = rot_bits != prev.rot_bits;
-                        let lin_changed = !is_static && !vec2_bits_eq(lin_vel, prev.lin_vel);
-                        let ang_changed = !is_static && !f32_bits_eq(ang_vel, prev.ang_vel);
+                        let lin_changed = !is_static && !vec2_bits_eq(q_lin, prev.lin_vel);
+                        let ang_changed = !is_static && !f32_bits_eq(q_ang, prev.ang_vel);
                         let flag_changed = went_to_sleep || woke_up || teleported;
 
                         if pos_changed || rot_changed || lin_changed || ang_changed || flag_changed
@@ -251,8 +292,8 @@ mod d2_delta {
                                 body_id: id,
                                 position: pos_changed.then_some(pos_delta),
                                 rotation: rot_changed.then_some(tf.q),
-                                linear_velocity: lin_changed.then_some(lin_vel),
-                                angular_velocity: ang_changed.then_some(ang_vel),
+                                linear_velocity: lin_changed.then_some(q_lin),
+                                angular_velocity: ang_changed.then_some(q_ang),
                                 flags: BodyDeltaFlags {
                                     went_to_sleep,
                                     woke_up,
@@ -264,25 +305,8 @@ mod d2_delta {
                                 Baseline2d {
                                     pos: resolved_pos,
                                     rot_bits: if rot_changed { rot_bits } else { prev.rot_bits },
-                                    lin_vel: if lin_changed {
-                                        Vec2::new(
-                                            quant_f32_canon(
-                                                lin_vel.x,
-                                                self.quant.velocity_frac_bits,
-                                            ),
-                                            quant_f32_canon(
-                                                lin_vel.y,
-                                                self.quant.velocity_frac_bits,
-                                            ),
-                                        )
-                                    } else {
-                                        prev.lin_vel
-                                    },
-                                    ang_vel: if ang_changed {
-                                        quant_f32_canon(ang_vel, self.quant.velocity_frac_bits)
-                                    } else {
-                                        prev.ang_vel
-                                    },
+                                    lin_vel: if lin_changed { q_lin } else { prev.lin_vel },
+                                    ang_vel: if ang_changed { q_ang } else { prev.ang_vel },
                                     awake,
                                 },
                             );
@@ -471,13 +495,33 @@ mod d2_delta {
             }
         }
 
+        /// Active quantization configuration.
+        pub fn quant(&self) -> DeltaQuantConfig {
+            self.quant
+        }
+
+        /// Clears tracked baseline state (call after resetting or switching worlds).
+        pub fn reset(&mut self) {
+            self.initialized = false;
+            self.last_tick = 0;
+            self.baseline.clear();
+        }
+
         /// Captures `world`'s authoritative `f64` body poses as baseline without emitting a frame.
         pub fn sync_baseline(&mut self, world: &baryx_2d::World2dF64) {
             self.baseline.clear();
             world.inner().visit_bodies(|id, _| {
                 if let Some(tf) = world.body_transform_f64(id) {
-                    let (lin_vel, ang_vel) =
-                        world.inner().body_velocity(id).unwrap_or((Vec2::ZERO, 0.0));
+                    let is_static = world.inner().body_type(id) == Some(BodyType::Static);
+                    let (lin_vel, ang_vel) = if is_static {
+                        (Vec2::ZERO, 0.0)
+                    } else {
+                        let (lv, av) = world.inner().body_velocity(id).unwrap_or((Vec2::ZERO, 0.0));
+                        (
+                            quant_vec2(lv, self.quant.velocity_frac_bits),
+                            quant_f32_canon(av, self.quant.velocity_frac_bits),
+                        )
+                    };
                     let awake = world.inner().is_body_awake(id).unwrap_or(false);
                     self.baseline.insert(
                         id,
@@ -541,7 +585,17 @@ mod d2_delta {
                 let (lin_vel, ang_vel) =
                     world.inner().body_velocity(id).unwrap_or((Vec2::ZERO, 0.0));
                 let awake = world.inner().is_body_awake(id).unwrap_or(false);
-                let is_static = world.inner().body_type(id) == Some(BodyType::Static);
+                let body_type = world.inner().body_type(id);
+                let is_static = body_type == Some(BodyType::Static);
+                let is_dynamic = body_type == Some(BodyType::Dynamic);
+                let (q_lin, q_ang) = if is_static {
+                    (Vec2::ZERO, 0.0)
+                } else {
+                    (
+                        checked_quant_vec2(lin_vel, self.quant.velocity_frac_bits)?,
+                        checked_quant_f32_canon(ang_vel, self.quant.velocity_frac_bits)?,
+                    )
+                };
                 let (moved_sleep, teleported) =
                     moved_flags.get(&id).copied().unwrap_or((false, false));
 
@@ -551,14 +605,15 @@ mod d2_delta {
                             DeltaPosition2d::absolute_dvec2(tf.p, self.quant.position_frac_bits)?;
                         let resolved =
                             qpos.resolve_dvec2(DVec2::ZERO, self.quant.position_frac_bits)?;
+                        let went_to_sleep = is_dynamic && !awake;
                         bodies.push(BodyDelta2d {
                             body_id: id,
                             position: Some(qpos),
                             rotation: Some(tf.q),
-                            linear_velocity: (!is_static).then_some(lin_vel),
-                            angular_velocity: (!is_static).then_some(ang_vel),
+                            linear_velocity: (!is_static).then_some(q_lin),
+                            angular_velocity: (!is_static).then_some(q_ang),
                             flags: BodyDeltaFlags {
-                                went_to_sleep: moved_sleep,
+                                went_to_sleep,
                                 woke_up: false,
                                 teleported,
                             },
@@ -568,26 +623,15 @@ mod d2_delta {
                             Baseline2d {
                                 pos: resolved,
                                 rot_bits,
-                                lin_vel: if is_static {
-                                    Vec2::ZERO
-                                } else {
-                                    Vec2::new(
-                                        quant_f32_canon(lin_vel.x, self.quant.velocity_frac_bits),
-                                        quant_f32_canon(lin_vel.y, self.quant.velocity_frac_bits),
-                                    )
-                                },
-                                ang_vel: if is_static {
-                                    0.0
-                                } else {
-                                    quant_f32_canon(ang_vel, self.quant.velocity_frac_bits)
-                                },
+                                lin_vel: q_lin,
+                                ang_vel: q_ang,
                                 awake,
                             },
                         );
                     }
                     Some(prev) => {
-                        let went_to_sleep = moved_sleep || (prev.awake && !awake);
-                        let woke_up = !prev.awake && awake;
+                        let went_to_sleep = is_dynamic && !awake && (moved_sleep || prev.awake);
+                        let woke_up = is_dynamic && awake && !prev.awake;
                         let pos_delta = DeltaPosition2d::relative_dvec2(
                             prev.pos,
                             tf.p,
@@ -595,8 +639,8 @@ mod d2_delta {
                         )?;
                         let pos_changed = !matches!(pos_delta, DeltaPosition2d::Relative([0, 0]));
                         let rot_changed = rot_bits != prev.rot_bits;
-                        let lin_changed = !is_static && !vec2_bits_eq(lin_vel, prev.lin_vel);
-                        let ang_changed = !is_static && !f32_bits_eq(ang_vel, prev.ang_vel);
+                        let lin_changed = !is_static && !vec2_bits_eq(q_lin, prev.lin_vel);
+                        let ang_changed = !is_static && !f32_bits_eq(q_ang, prev.ang_vel);
                         let flag_changed = went_to_sleep || woke_up || teleported;
 
                         if pos_changed || rot_changed || lin_changed || ang_changed || flag_changed
@@ -610,8 +654,8 @@ mod d2_delta {
                                 body_id: id,
                                 position: pos_changed.then_some(pos_delta),
                                 rotation: rot_changed.then_some(tf.q),
-                                linear_velocity: lin_changed.then_some(lin_vel),
-                                angular_velocity: ang_changed.then_some(ang_vel),
+                                linear_velocity: lin_changed.then_some(q_lin),
+                                angular_velocity: ang_changed.then_some(q_ang),
                                 flags: BodyDeltaFlags {
                                     went_to_sleep,
                                     woke_up,
@@ -623,25 +667,8 @@ mod d2_delta {
                                 Baseline2d {
                                     pos: resolved_pos,
                                     rot_bits: if rot_changed { rot_bits } else { prev.rot_bits },
-                                    lin_vel: if lin_changed {
-                                        Vec2::new(
-                                            quant_f32_canon(
-                                                lin_vel.x,
-                                                self.quant.velocity_frac_bits,
-                                            ),
-                                            quant_f32_canon(
-                                                lin_vel.y,
-                                                self.quant.velocity_frac_bits,
-                                            ),
-                                        )
-                                    } else {
-                                        prev.lin_vel
-                                    },
-                                    ang_vel: if ang_changed {
-                                        quant_f32_canon(ang_vel, self.quant.velocity_frac_bits)
-                                    } else {
-                                        prev.ang_vel
-                                    },
+                                    lin_vel: if lin_changed { q_lin } else { prev.lin_vel },
+                                    ang_vel: if ang_changed { q_ang } else { prev.ang_vel },
                                     awake,
                                 },
                             );
@@ -779,6 +806,10 @@ mod d2_delta {
                     }
                     if b.flags.woke_up {
                         world.wake_body(b.body_id)?;
+                    } else if b.flags.went_to_sleep
+                        && world.inner().body_type(b.body_id) == Some(BodyType::Dynamic)
+                    {
+                        let _ = world.set_body_sleeping(b.body_id, true);
                     }
                 }
                 Ok(())
@@ -830,6 +861,33 @@ mod d3_delta {
             quant_f32_canon(v.y, frac_bits),
             quant_f32_canon(v.z, frac_bits),
         )
+    }
+
+    #[inline]
+    fn checked_quant_f32_canon(v: f32, frac_bits: u8) -> Result<f32, PhysicsError> {
+        let vf = f64::from(v);
+        if !vf.is_finite() {
+            return Err(PhysicsError::NonFinite);
+        }
+        const LIMIT: f64 = 9_223_372_036_854_775_808.0; // 2^63
+        let fb = u32::from(frac_bits);
+        let scale = f64::from_bits(u64::from(1023 + fb) << 52);
+        let scaled = vf * scale;
+        if !scaled.is_finite() || scaled >= LIMIT || scaled < -LIMIT {
+            return Err(PhysicsError::CapacityExceeded);
+        }
+        let q = quantize_dyadic_i64(vf, fb);
+        let dq = dequantize_dyadic_i64(q, fb) as f32;
+        Ok(if dq == 0.0 { 0.0 } else { dq })
+    }
+
+    #[inline]
+    fn checked_quant_vec3(v: Vec3, frac_bits: u8) -> Result<Vec3, PhysicsError> {
+        Ok(Vec3::new(
+            checked_quant_f32_canon(v.x, frac_bits)?,
+            checked_quant_f32_canon(v.y, frac_bits)?,
+            checked_quant_f32_canon(v.z, frac_bits)?,
+        ))
     }
 
     #[inline]
@@ -885,8 +943,16 @@ mod d3_delta {
         pub fn sync_baseline(&mut self, world: &World3d) {
             self.baseline.clear();
             world.visit_bodies(|id, pose| {
-                let (lin_vel, ang_vel) =
-                    world.body_velocity(id).unwrap_or((Vec3::ZERO, Vec3::ZERO));
+                let is_static = world.body_type(id) == Some(BodyType::Static);
+                let (lin_vel, ang_vel) = if is_static {
+                    (Vec3::ZERO, Vec3::ZERO)
+                } else {
+                    let (lv, av) = world.body_velocity(id).unwrap_or((Vec3::ZERO, Vec3::ZERO));
+                    (
+                        quant_vec3(lv, self.quant.velocity_frac_bits),
+                        quant_vec3(av, self.quant.velocity_frac_bits),
+                    )
+                };
                 let awake = world.is_body_awake(id).unwrap_or(false);
                 if let Ok(rot) = DeltaRotation3d::from_quat(pose.q, self.quant.quat_precision) {
                     self.baseline.insert(
@@ -958,7 +1024,17 @@ mod d3_delta {
                 let (lin_vel, ang_vel) =
                     world.body_velocity(id).unwrap_or((Vec3::ZERO, Vec3::ZERO));
                 let awake = world.is_body_awake(id).unwrap_or(false);
-                let is_static = world.body_type(id) == Some(BodyType::Static);
+                let body_type = world.body_type(id);
+                let is_static = body_type == Some(BodyType::Static);
+                let is_dynamic = body_type == Some(BodyType::Dynamic);
+                let (q_lin, q_ang) = if is_static {
+                    (Vec3::ZERO, Vec3::ZERO)
+                } else {
+                    (
+                        checked_quant_vec3(lin_vel, self.quant.velocity_frac_bits)?,
+                        checked_quant_vec3(ang_vel, self.quant.velocity_frac_bits)?,
+                    )
+                };
                 let (moved_sleep, moved_wake, teleported) = moved_flags
                     .get(&id)
                     .copied()
@@ -970,15 +1046,17 @@ mod d3_delta {
                             DeltaPosition3d::absolute_dvec3(pos_d, self.quant.position_frac_bits)?;
                         let resolved =
                             qpos.resolve_vec3(Vec3::ZERO, self.quant.position_frac_bits)?;
+                        let went_to_sleep = is_dynamic && !awake;
+                        let woke_up = is_dynamic && awake && moved_wake;
                         bodies.push(BodyDelta3d {
                             body_id: id,
                             position: Some(qpos),
                             rotation: Some(packed_rot),
-                            linear_velocity: (!is_static).then_some(lin_vel),
-                            angular_velocity: (!is_static).then_some(ang_vel),
+                            linear_velocity: (!is_static).then_some(q_lin),
+                            angular_velocity: (!is_static).then_some(q_ang),
                             flags: BodyDeltaFlags {
-                                went_to_sleep: moved_sleep,
-                                woke_up: moved_wake,
+                                went_to_sleep,
+                                woke_up,
                                 teleported,
                             },
                         });
@@ -991,23 +1069,15 @@ mod d3_delta {
                                     f64::from(resolved.z),
                                 ),
                                 rot: packed_rot,
-                                lin_vel: if is_static {
-                                    Vec3::ZERO
-                                } else {
-                                    quant_vec3(lin_vel, self.quant.velocity_frac_bits)
-                                },
-                                ang_vel: if is_static {
-                                    Vec3::ZERO
-                                } else {
-                                    quant_vec3(ang_vel, self.quant.velocity_frac_bits)
-                                },
+                                lin_vel: q_lin,
+                                ang_vel: q_ang,
                                 awake,
                             },
                         );
                     }
                     Some(prev) => {
-                        let went_to_sleep = moved_sleep || (prev.awake && !awake);
-                        let woke_up = moved_wake || (!prev.awake && awake);
+                        let went_to_sleep = is_dynamic && !awake && (moved_sleep || prev.awake);
+                        let woke_up = is_dynamic && awake && (moved_wake || !prev.awake);
                         let pos_delta = DeltaPosition3d::relative_dvec3(
                             prev.pos,
                             pos_d,
@@ -1016,8 +1086,8 @@ mod d3_delta {
                         let pos_changed =
                             !matches!(pos_delta, DeltaPosition3d::Relative([0, 0, 0]));
                         let rot_changed = packed_rot != prev.rot;
-                        let lin_changed = !is_static && !vec3_bits_eq(lin_vel, prev.lin_vel);
-                        let ang_changed = !is_static && !vec3_bits_eq(ang_vel, prev.ang_vel);
+                        let lin_changed = !is_static && !vec3_bits_eq(q_lin, prev.lin_vel);
+                        let ang_changed = !is_static && !vec3_bits_eq(q_ang, prev.ang_vel);
                         let flag_changed = went_to_sleep || woke_up || teleported;
 
                         if pos_changed || rot_changed || lin_changed || ang_changed || flag_changed
@@ -1039,8 +1109,8 @@ mod d3_delta {
                                 body_id: id,
                                 position: pos_changed.then_some(pos_delta),
                                 rotation: rot_changed.then_some(packed_rot),
-                                linear_velocity: lin_changed.then_some(lin_vel),
-                                angular_velocity: ang_changed.then_some(ang_vel),
+                                linear_velocity: lin_changed.then_some(q_lin),
+                                angular_velocity: ang_changed.then_some(q_ang),
                                 flags: BodyDeltaFlags {
                                     went_to_sleep,
                                     woke_up,
@@ -1052,16 +1122,8 @@ mod d3_delta {
                                 Baseline3d {
                                     pos: resolved_pos,
                                     rot: if rot_changed { packed_rot } else { prev.rot },
-                                    lin_vel: if lin_changed {
-                                        quant_vec3(lin_vel, self.quant.velocity_frac_bits)
-                                    } else {
-                                        prev.lin_vel
-                                    },
-                                    ang_vel: if ang_changed {
-                                        quant_vec3(ang_vel, self.quant.velocity_frac_bits)
-                                    } else {
-                                        prev.ang_vel
-                                    },
+                                    lin_vel: if lin_changed { q_lin } else { prev.lin_vel },
+                                    ang_vel: if ang_changed { q_ang } else { prev.ang_vel },
                                     awake,
                                 },
                             );
@@ -1250,12 +1312,32 @@ mod d3_delta {
             }
         }
 
+        /// Active quantization configuration.
+        pub fn quant(&self) -> DeltaQuantConfig {
+            self.quant
+        }
+
+        /// Clears tracked baseline state.
+        pub fn reset(&mut self) {
+            self.initialized = false;
+            self.last_tick = 0;
+            self.baseline.clear();
+        }
+
         /// Captures `world`'s authoritative `DVec3` body poses as baseline without emitting a frame.
         pub fn sync_baseline(&mut self, world: &baryx_3d::World3dF64) {
             self.baseline.clear();
             world.visit_bodies(|id, pose| {
-                let (lin_vel, ang_vel) =
-                    world.body_velocity(id).unwrap_or((Vec3::ZERO, Vec3::ZERO));
+                let is_static = world.body_type(id) == Some(BodyType::Static);
+                let (lin_vel, ang_vel) = if is_static {
+                    (Vec3::ZERO, Vec3::ZERO)
+                } else {
+                    let (lv, av) = world.body_velocity(id).unwrap_or((Vec3::ZERO, Vec3::ZERO));
+                    (
+                        quant_vec3(lv, self.quant.velocity_frac_bits),
+                        quant_vec3(av, self.quant.velocity_frac_bits),
+                    )
+                };
                 let awake = world.is_body_awake(id).unwrap_or(false);
                 if let Ok(rot) = DeltaRotation3d::from_quat(pose.q, self.quant.quat_precision) {
                     self.baseline.insert(
@@ -1318,7 +1400,17 @@ mod d3_delta {
                 let (lin_vel, ang_vel) =
                     world.body_velocity(id).unwrap_or((Vec3::ZERO, Vec3::ZERO));
                 let awake = world.is_body_awake(id).unwrap_or(false);
-                let is_static = world.body_type(id) == Some(BodyType::Static);
+                let body_type = world.body_type(id);
+                let is_static = body_type == Some(BodyType::Static);
+                let is_dynamic = body_type == Some(BodyType::Dynamic);
+                let (q_lin, q_ang) = if is_static {
+                    (Vec3::ZERO, Vec3::ZERO)
+                } else {
+                    (
+                        checked_quant_vec3(lin_vel, self.quant.velocity_frac_bits)?,
+                        checked_quant_vec3(ang_vel, self.quant.velocity_frac_bits)?,
+                    )
+                };
                 let (moved_sleep, moved_wake, teleported) = moved_flags
                     .get(&id)
                     .copied()
@@ -1330,15 +1422,17 @@ mod d3_delta {
                             DeltaPosition3d::absolute_dvec3(pose.p, self.quant.position_frac_bits)?;
                         let resolved =
                             qpos.resolve_dvec3(DVec3::ZERO, self.quant.position_frac_bits)?;
+                        let went_to_sleep = is_dynamic && !awake;
+                        let woke_up = is_dynamic && awake && moved_wake;
                         bodies.push(BodyDelta3d {
                             body_id: id,
                             position: Some(qpos),
                             rotation: Some(packed_rot),
-                            linear_velocity: (!is_static).then_some(lin_vel),
-                            angular_velocity: (!is_static).then_some(ang_vel),
+                            linear_velocity: (!is_static).then_some(q_lin),
+                            angular_velocity: (!is_static).then_some(q_ang),
                             flags: BodyDeltaFlags {
-                                went_to_sleep: moved_sleep,
-                                woke_up: moved_wake,
+                                went_to_sleep,
+                                woke_up,
                                 teleported,
                             },
                         });
@@ -1347,23 +1441,15 @@ mod d3_delta {
                             Baseline3d {
                                 pos: resolved,
                                 rot: packed_rot,
-                                lin_vel: if is_static {
-                                    Vec3::ZERO
-                                } else {
-                                    quant_vec3(lin_vel, self.quant.velocity_frac_bits)
-                                },
-                                ang_vel: if is_static {
-                                    Vec3::ZERO
-                                } else {
-                                    quant_vec3(ang_vel, self.quant.velocity_frac_bits)
-                                },
+                                lin_vel: q_lin,
+                                ang_vel: q_ang,
                                 awake,
                             },
                         );
                     }
                     Some(prev) => {
-                        let went_to_sleep = moved_sleep || (prev.awake && !awake);
-                        let woke_up = moved_wake || (!prev.awake && awake);
+                        let went_to_sleep = is_dynamic && !awake && (moved_sleep || prev.awake);
+                        let woke_up = is_dynamic && awake && (moved_wake || !prev.awake);
                         let pos_delta = DeltaPosition3d::relative_dvec3(
                             prev.pos,
                             pose.p,
@@ -1372,8 +1458,8 @@ mod d3_delta {
                         let pos_changed =
                             !matches!(pos_delta, DeltaPosition3d::Relative([0, 0, 0]));
                         let rot_changed = packed_rot != prev.rot;
-                        let lin_changed = !is_static && !vec3_bits_eq(lin_vel, prev.lin_vel);
-                        let ang_changed = !is_static && !vec3_bits_eq(ang_vel, prev.ang_vel);
+                        let lin_changed = !is_static && !vec3_bits_eq(q_lin, prev.lin_vel);
+                        let ang_changed = !is_static && !vec3_bits_eq(q_ang, prev.ang_vel);
                         let flag_changed = went_to_sleep || woke_up || teleported;
 
                         if pos_changed || rot_changed || lin_changed || ang_changed || flag_changed
@@ -1387,8 +1473,8 @@ mod d3_delta {
                                 body_id: id,
                                 position: pos_changed.then_some(pos_delta),
                                 rotation: rot_changed.then_some(packed_rot),
-                                linear_velocity: lin_changed.then_some(lin_vel),
-                                angular_velocity: ang_changed.then_some(ang_vel),
+                                linear_velocity: lin_changed.then_some(q_lin),
+                                angular_velocity: ang_changed.then_some(q_ang),
                                 flags: BodyDeltaFlags {
                                     went_to_sleep,
                                     woke_up,
@@ -1400,16 +1486,8 @@ mod d3_delta {
                                 Baseline3d {
                                     pos: resolved_pos,
                                     rot: if rot_changed { packed_rot } else { prev.rot },
-                                    lin_vel: if lin_changed {
-                                        quant_vec3(lin_vel, self.quant.velocity_frac_bits)
-                                    } else {
-                                        prev.lin_vel
-                                    },
-                                    ang_vel: if ang_changed {
-                                        quant_vec3(ang_vel, self.quant.velocity_frac_bits)
-                                    } else {
-                                        prev.ang_vel
-                                    },
+                                    lin_vel: if lin_changed { q_lin } else { prev.lin_vel },
+                                    ang_vel: if ang_changed { q_ang } else { prev.ang_vel },
                                     awake,
                                 },
                             );

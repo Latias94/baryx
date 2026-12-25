@@ -750,11 +750,15 @@ mod live_inspector_tests {
             for axis in he {
                 assert!(axis.as_f64() > 0.0);
             }
+            assert_eq!(b.get("center").as_arr().len(), 3);
+            assert_eq!(b.get("com").as_arr().len(), 3);
             if expected_dim == 2 {
                 assert_eq!(b.get("pos").as_arr()[2].as_f64(), 0.0);
                 assert_eq!(b.get("rot").as_arr()[0].as_f64(), 0.0);
                 assert_eq!(b.get("rot").as_arr()[1].as_f64(), 0.0);
                 assert_eq!(b.get("vel").as_arr()[2].as_f64(), 0.0);
+                assert_eq!(b.get("center").as_arr()[2].as_f64(), 0.0);
+                assert_eq!(b.get("com").as_arr()[2].as_f64(), 0.0);
                 assert!((he[2].as_f64() - 0.1).abs() < 1e-5);
             }
         }
@@ -955,5 +959,489 @@ mod live_inspector_tests {
         assert_eq!(close_op, 0x8);
         assert_eq!(close_payload, 1000u16.to_be_bytes());
         assert_eq!(server.client_count(), 0);
+    }
+
+    fn write_masked_client_ws_frame_raw(
+        stream: &mut TcpStream,
+        b0: u8,
+        payload: &[u8],
+        force_extended_len: bool,
+    ) {
+        let mask = [0x37u8, 0xFA, 0x21, 0x3D];
+        let mut frame = Vec::with_capacity(14 + payload.len());
+        frame.push(b0);
+        if !force_extended_len && payload.len() <= 125 {
+            frame.push(0x80 | (payload.len() as u8));
+        } else {
+            frame.push(0x80 | 126);
+            frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        }
+        frame.extend_from_slice(&mask);
+        for (i, &b) in payload.iter().enumerate() {
+            frame.push(b ^ mask[i & 3]);
+        }
+        stream.write_all(&frame).unwrap();
+        stream.flush().unwrap();
+    }
+
+    fn handshake_client(
+        server: &mut LiveInspectorServer,
+        upgrade_header: &str,
+        extra_headers: &str,
+        piggyback: &[u8],
+    ) -> (TcpStream, String) {
+        let addr = server.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let req = format!(
+            "GET /inspector HTTP/1.1\r\n\
+             Host: {addr}\r\n\
+             Upgrade: {upgrade_header}\r\n\
+             Connection: keep-alive, Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n\
+             {extra_headers}\r\n"
+        );
+        let mut buf = req.into_bytes();
+        buf.extend_from_slice(piggyback);
+        client.write_all(&buf).unwrap();
+        client.flush().unwrap();
+
+        for _ in 0..300 {
+            if server.accept_pending() >= 1 {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        let mut resp = Vec::new();
+        let mut b = [0u8; 1];
+        while !resp.ends_with(b"\r\n\r\n") {
+            client.read_exact(&mut b).unwrap();
+            resp.push(b[0]);
+            assert!(resp.len() < 2048);
+        }
+        (client, String::from_utf8(resp).unwrap())
+    }
+
+    #[test]
+    fn live_inspector_offset_shape_center_and_true_com_2d_and_3d() {
+        let dt = 1.0 / 60.0;
+
+        // 2D: rotated body at (2, 1) with shape offset at local (1, 0) and custom COM at local (0, 2).
+        let mut w2 = d2::World2d::new();
+        let mut desc2 = d2::BodyDesc2d::dynamic_at(d2::Vec2::new(2.0, 1.0));
+        desc2.rotation = d2::Rot2::from_radians(core::f32::consts::FRAC_PI_2);
+        let b2 = w2.create_body(desc2).unwrap();
+        let mut s2 = d2::ShapeDesc2d::new(d2::Shape2d::Box(
+            d2::Box2d::try_new(d2::Vec2::new(0.5, 0.25)).unwrap(),
+        ));
+        s2.local_transform.p = d2::Vec2::new(1.0, 0.0);
+        w2.attach_shape(b2, s2).unwrap();
+        w2.set_body_mass_properties(b2, 2.0, d2::Vec2::new(0.0, 2.0), 1.0)
+            .unwrap();
+
+        let f2 = capture_live_frame_2d(&w2, "offset-2d", dt).unwrap();
+        assert_eq!(f2.bodies.len(), 1);
+        let body2 = f2.bodies[0];
+        // Local (1, 0) rotated +90 deg = (0, 1) -> world center = (2, 2, 0).
+        assert!(abs_f32(body2.center[0] - 2.0) < 1e-4);
+        assert!(abs_f32(body2.center[1] - 2.0) < 1e-4);
+        assert_eq!(body2.center[2], 0.0);
+        // Local COM (0, 2) rotated +90 deg = (-2, 0) -> world com = (0, 1, 0).
+        assert!(abs_f32(body2.com[0] - 0.0) < 1e-4);
+        assert!(abs_f32(body2.com[1] - 1.0) < 1e-4);
+        assert_eq!(body2.com[2], 0.0);
+
+        // 3D: OffsetCenterOfMassShape3d + offset local shape transform on rotated body.
+        let mut w3 = d3::World3d::new();
+        let mut desc3 = d3::BodyDesc3d::dynamic_at(d3::Vec3::new(3.0, 4.0, 5.0));
+        desc3.rotation = d3::Quat::from_axis_angle(d3::Vec3::Y, core::f32::consts::FRAC_PI_2);
+        let b3 = w3.create_body(desc3).unwrap();
+        let ocom = d3::Shape3d::OffsetCenterOfMass(std::sync::Arc::new(
+            d3::OffsetCenterOfMassShape3d::try_new(
+                std::sync::Arc::new(d3::Shape3d::Box(
+                    d3::Box3d::try_new(d3::Vec3::splat(0.5)).unwrap(),
+                )),
+                d3::Vec3::new(0.0, -0.5, 0.0),
+            )
+            .unwrap(),
+        ));
+        let mut s3 = d3::ShapeDesc3d::new(ocom);
+        s3.local_transform.p = d3::Vec3::new(1.0, 0.0, 0.0);
+        w3.attach_shape(b3, s3).unwrap();
+
+        let f3 = capture_live_frame_3d(&w3, "offset-3d", dt).unwrap();
+        assert_eq!(f3.bodies.len(), 1);
+        let body3 = f3.bodies[0];
+        // Local (1, 0, 0) rotated +90 deg around Y = (0, 0, -1) -> world center = (3, 4, 4).
+        assert!(abs_f32(body3.center[0] - 3.0) < 1e-4);
+        assert!(abs_f32(body3.center[1] - 4.0) < 1e-4);
+        assert!(abs_f32(body3.center[2] - 4.0) < 1e-4);
+        // True world COM includes OffsetCenterOfMass (-0.5 on Y) -> (3, 3.5, 4).
+        assert!(abs_f32(body3.com[0] - 3.0) < 1e-4);
+        assert!(abs_f32(body3.com[1] - 3.5) < 1e-4);
+        assert!(abs_f32(body3.com[2] - 4.0) < 1e-4);
+    }
+
+    #[test]
+    fn rfc6455_burst_piggyback_comma_upgrade_http10_and_control_frame_compliance() {
+        let mut server = LiveInspectorServer::bind("127.0.0.1:0").unwrap();
+
+        // 1. 4000-byte HTTP/1.1 upgrade with comma-separated Upgrade header + piggybacked WS Ping.
+        let padding_hdr = format!("X-Pad: {}\r\n", "a".repeat(3650));
+        let mut piggy = Vec::new();
+        {
+            let mask = [0x11u8, 0x22, 0x33, 0x44];
+            piggy.push(0x89); // FIN + Ping
+            piggy.push(0x84); // MASK + len 4
+            piggy.extend_from_slice(&mask);
+            for (i, &b) in b"pigg".iter().enumerate() {
+                piggy.push(b ^ mask[i & 3]);
+            }
+        }
+        let (mut c1, resp1) = handshake_client(&mut server, "h2c, websocket", &padding_hdr, &piggy);
+        assert!(resp1.starts_with("HTTP/1.1 101 Switching Protocols\r\n"));
+        assert_eq!(server.client_count(), 1);
+        let (op, pl) = read_ws_frame(&mut c1);
+        assert_eq!(op, 0xA);
+        assert_eq!(pl, b"pigg");
+
+        // 2. Burst of 10 x 2 KiB masked client text frames drains cleanly without disconnecting!
+        let payload_2k = vec![b'B'; 2048];
+        for _ in 0..10 {
+            write_masked_client_ws_frame_raw(&mut c1, 0x81, &payload_2k, false);
+        }
+        write_masked_client_ws_frame(&mut c1, 0x9, b"still-ok");
+        for _ in 0..300 {
+            server.accept_pending();
+            std::thread::yield_now();
+        }
+        assert_eq!(server.client_count(), 1);
+        let (op_ok, pl_ok) = read_ws_frame(&mut c1);
+        assert_eq!(op_ok, 0xA);
+        assert_eq!(pl_ok, b"still-ok");
+        drop(c1);
+        for _ in 0..100 {
+            if server.accept_pending() == 0 {
+                break;
+            }
+            std::thread::yield_now();
+        }
+
+        // 3. HTTP/1.0 upgrade request is rejected with 400 Bad Request.
+        let addr = server.local_addr().unwrap();
+        let mut c_http10 = TcpStream::connect(addr).unwrap();
+        c_http10
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let bad_req = format!(
+            "GET /inspector HTTP/1.0\r\n\
+             Host: {addr}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n\r\n"
+        );
+        c_http10.write_all(bad_req.as_bytes()).unwrap();
+        c_http10.flush().unwrap();
+        for _ in 0..200 {
+            server.accept_pending();
+            std::thread::yield_now();
+        }
+        let mut resp400 = [0u8; 64];
+        let n = c_http10.read(&mut resp400).unwrap();
+        assert!(
+            core::str::from_utf8(&resp400[..n])
+                .unwrap()
+                .contains("400 Bad Request")
+        );
+        assert_eq!(server.client_count(), 0);
+
+        // 4. Protocol violations send 1002 Close frame before closing:
+        //    (a) RSV1 set, (b) fragmented Ping FIN=0, (c) Ping len=126 (>125), (d) 1-byte Close.
+        let cases: &[(&str, u8, Vec<u8>, bool)] = &[
+            ("rsv1-nonzero", 0xC1, b"hi".to_vec(), false),
+            ("fragmented-ping", 0x09, b"hi".to_vec(), false),
+            ("oversized-ping", 0x89, vec![0x55; 126], true),
+            ("1-byte-close", 0x88, vec![0x03], false),
+        ];
+        for (name, b0, payload, ext) in cases {
+            let (mut cli, resp) = handshake_client(&mut server, "websocket", "", &[]);
+            assert!(resp.starts_with("HTTP/1.1 101"), "case {name}");
+            write_masked_client_ws_frame_raw(&mut cli, *b0, payload, *ext);
+            for _ in 0..300 {
+                if server.accept_pending() == 0 {
+                    break;
+                }
+                std::thread::yield_now();
+            }
+            let (close_op, close_pl) = read_ws_frame(&mut cli);
+            assert_eq!(close_op, 0x8, "case {name} must receive Close frame");
+            assert_eq!(
+                close_pl,
+                1002u16.to_be_bytes(),
+                "case {name} must receive 1002 protocol error"
+            );
+            assert_eq!(server.client_count(), 0, "case {name}");
+        }
+
+        // 5. Oversized single frame whose total wire length exceeds MAX_READ_BUF_BYTES (16,384)
+        //    is rejected immediately with 1009 (Message Too Big) without hanging.
+        let (mut cli_big, resp_big) = handshake_client(&mut server, "websocket", "", &[]);
+        assert!(resp_big.starts_with("HTTP/1.1 101"));
+        // 8-byte header + 16,380-byte payload => frame_end = 16,388 > 16,384.
+        let mut hdr_big = Vec::new();
+        hdr_big.push(0x81);
+        hdr_big.push(0x80 | 126);
+        hdr_big.extend_from_slice(&16_380u16.to_be_bytes());
+        hdr_big.extend_from_slice(&[0x11, 0x22, 0x33, 0x44]);
+        cli_big.write_all(&hdr_big).unwrap();
+        cli_big.flush().unwrap();
+        for _ in 0..300 {
+            if server.accept_pending() == 0 {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        let (big_op, big_pl) = read_ws_frame(&mut cli_big);
+        assert_eq!(big_op, 0x8);
+        assert_eq!(big_pl, 1009u16.to_be_bytes());
+        assert_eq!(server.client_count(), 0);
+    }
+}
+
+// ============================================================================
+// Wave 4 Audit Regression Tests: Delta Quantized Velocity Zero-Spam,
+// Sleep/Wake Authority & World2dF64 Sleep Propagation
+// ============================================================================
+
+#[cfg(all(feature = "2d", feature = "3d"))]
+mod delta_audit_regressions {
+    use super::*;
+    use baryx::d2::prelude as d2;
+    use baryx::d3::prelude as d3;
+    use baryx::delta::{DeltaDecoder2d, DeltaDecoder3d, DeltaEncoder2d, DeltaEncoder3d};
+
+    #[test]
+    fn constant_non_dyadic_velocity_and_sub_quantum_noise_do_not_spam_deltas() {
+        // Zero gravity so velocity stays constant at non-dyadic 0.1 / -0.3 / 0.7!
+        let mut w2 =
+            d2::World2d::try_with_config(d2::Vec2::ZERO, d2::SolverConfig::default()).unwrap();
+        let b2 = w2
+            .create_body(d2::BodyDesc2d::dynamic_at(d2::Vec2::ZERO))
+            .unwrap();
+        w2.attach_shape(
+            b2,
+            d2::ShapeDesc2d::new(d2::Shape2d::Circle(d2::Circle2d::try_new(0.5).unwrap())),
+        )
+        .unwrap();
+        w2.set_body_velocity(b2, d2::Vec2::new(0.1, -0.3), 0.7)
+            .unwrap();
+
+        let mut enc2 = DeltaEncoder2d::new();
+        enc2.sync_baseline(&w2);
+        let mut buf = Vec::new();
+        // Same non-dyadic velocity, zero movement -> exact 92-byte empty delta!
+        let f2 = enc2.encode_delta(&w2, &mut buf).unwrap();
+        assert!(
+            f2.bodies.is_empty(),
+            "constant non-dyadic velocity must not spam 2D delta"
+        );
+        assert_eq!(buf.len(), DELTA_HEADER_LEN);
+
+        // Sub-quantum velocity perturbation (< 0.25 * 2^-12) -> still zero delta!
+        w2.set_body_velocity(b2, d2::Vec2::new(0.1 + 1e-6, -0.3 - 1e-6), 0.7 + 1e-6)
+            .unwrap();
+        let f2_noise = enc2.encode_delta(&w2, &mut buf).unwrap();
+        assert!(f2_noise.bodies.is_empty());
+
+        // Same verification in 3D.
+        let mut w3 =
+            d3::World3d::try_with_config(d3::Vec3::ZERO, d3::SolverConfig::default()).unwrap();
+        let b3 = w3
+            .create_body(d3::BodyDesc3d::dynamic_at(d3::Vec3::ZERO))
+            .unwrap();
+        w3.attach_shape(
+            b3,
+            d3::ShapeDesc3d::new(d3::Shape3d::Sphere(d3::Sphere3d::try_new(0.5).unwrap())),
+        )
+        .unwrap();
+        w3.set_body_velocity(
+            b3,
+            d3::Vec3::new(0.1, -0.3, 0.7),
+            d3::Vec3::new(0.1, 0.2, -0.3),
+        )
+        .unwrap();
+
+        let mut enc3 = DeltaEncoder3d::new();
+        enc3.sync_baseline(&w3);
+        let f3 = enc3.encode_delta(&w3, &mut buf).unwrap();
+        assert!(
+            f3.bodies.is_empty(),
+            "constant non-dyadic velocity must not spam 3D delta"
+        );
+        assert_eq!(buf.len(), DELTA_HEADER_LEN);
+
+        w3.set_body_velocity(
+            b3,
+            d3::Vec3::new(0.1 + 1e-6, -0.3 - 1e-6, 0.7 + 1e-6),
+            d3::Vec3::new(0.1 - 1e-6, 0.2 + 1e-6, -0.3 + 1e-6),
+        )
+        .unwrap();
+        let f3_noise = enc3.encode_delta(&w3, &mut buf).unwrap();
+        assert!(f3_noise.bodies.is_empty());
+    }
+
+    #[test]
+    fn initial_start_asleep_sync_and_mutually_exclusive_sleep_wake_flags() {
+        // 2D: start_asleep dynamic body emits went_to_sleep=true on initial delta and sleeps client.
+        let mut s2 = d2::World2d::new();
+        let mut c2 = d2::World2d::new();
+        let mut asleep_desc2 = d2::BodyDesc2d::dynamic_at(d2::Vec2::new(0.0, 2.0));
+        asleep_desc2.start_asleep = true;
+        let b2_s = s2.create_body(asleep_desc2).unwrap();
+        let b2_c = c2
+            .create_body(d2::BodyDesc2d::dynamic_at(d2::Vec2::new(0.0, 2.0)))
+            .unwrap();
+        assert_eq!(b2_s, b2_c);
+        s2.attach_shape(
+            b2_s,
+            d2::ShapeDesc2d::new(d2::Shape2d::Circle(d2::Circle2d::try_new(0.5).unwrap())),
+        )
+        .unwrap();
+        c2.attach_shape(
+            b2_c,
+            d2::ShapeDesc2d::new(d2::Shape2d::Circle(d2::Circle2d::try_new(0.5).unwrap())),
+        )
+        .unwrap();
+        // Static body must never emit went_to_sleep / woke_up.
+        let st2_s = s2
+            .create_body(d2::BodyDesc2d::static_at(d2::Vec2::new(0.0, -2.0)))
+            .unwrap();
+        let st2_c = c2
+            .create_body(d2::BodyDesc2d::static_at(d2::Vec2::new(0.0, -2.0)))
+            .unwrap();
+        assert_eq!(st2_s, st2_c);
+
+        assert_eq!(s2.is_body_awake(b2_s), Some(false));
+        assert_eq!(c2.is_body_awake(b2_c), Some(true));
+
+        let mut enc2 = DeltaEncoder2d::new();
+        let dec2 = DeltaDecoder2d::new();
+        let mut wire = Vec::new();
+        let init_f2 = enc2.encode_delta(&s2, &mut wire).unwrap();
+        let dyn_entry = init_f2.bodies.iter().find(|b| b.body_id == b2_s).unwrap();
+        assert!(dyn_entry.flags.went_to_sleep);
+        assert!(!dyn_entry.flags.woke_up);
+        let static_entry = init_f2.bodies.iter().find(|b| b.body_id == st2_s).unwrap();
+        assert!(!static_entry.flags.went_to_sleep && !static_entry.flags.woke_up);
+
+        dec2.apply_delta(&mut c2, &wire).unwrap();
+        assert_eq!(c2.is_body_awake(b2_c), Some(false));
+
+        // 3D: same check for initial start_asleep & static exclusion.
+        let mut s3 = d3::World3d::new();
+        let mut c3 = d3::World3d::new();
+        let mut asleep_desc3 = d3::BodyDesc3d::dynamic_at(d3::Vec3::new(0.0, 2.0, 0.0));
+        asleep_desc3.start_asleep = true;
+        let b3_s = s3.create_body(asleep_desc3).unwrap();
+        let b3_c = c3
+            .create_body(d3::BodyDesc3d::dynamic_at(d3::Vec3::new(0.0, 2.0, 0.0)))
+            .unwrap();
+        assert_eq!(b3_s, b3_c);
+        s3.attach_shape(
+            b3_s,
+            d3::ShapeDesc3d::new(d3::Shape3d::Sphere(d3::Sphere3d::try_new(0.5).unwrap())),
+        )
+        .unwrap();
+        c3.attach_shape(
+            b3_c,
+            d3::ShapeDesc3d::new(d3::Shape3d::Sphere(d3::Sphere3d::try_new(0.5).unwrap())),
+        )
+        .unwrap();
+        let st3_s = s3
+            .create_body(d3::BodyDesc3d::static_at(d3::Vec3::new(0.0, -2.0, 0.0)))
+            .unwrap();
+        let st3_c = c3
+            .create_body(d3::BodyDesc3d::static_at(d3::Vec3::new(0.0, -2.0, 0.0)))
+            .unwrap();
+        assert_eq!(st3_s, st3_c);
+
+        let mut enc3 = DeltaEncoder3d::new();
+        let dec3 = DeltaDecoder3d::new();
+        let init_f3 = enc3.encode_delta(&s3, &mut wire).unwrap();
+        let d3e = init_f3.bodies.iter().find(|b| b.body_id == b3_s).unwrap();
+        assert!(d3e.flags.went_to_sleep && !d3e.flags.woke_up);
+        let s3e = init_f3.bodies.iter().find(|b| b.body_id == st3_s).unwrap();
+        assert!(!s3e.flags.went_to_sleep && !s3e.flags.woke_up);
+
+        dec3.apply_delta(&mut c3, &wire).unwrap();
+        assert_eq!(c3.is_body_awake(b3_c), Some(false));
+    }
+
+    #[cfg(feature = "f64-world")]
+    #[test]
+    fn world2d_f64_set_body_sleeping_propagates_through_delta_and_f64_encoders_have_quant_reset() {
+        let mut s = d2::World2dF64::new();
+        let mut c = d2::World2dF64::new();
+        let bs = s
+            .create_body_f64(d2::DVec2::new(500.0, 2.0), d2::BodyDesc2d::default())
+            .unwrap();
+        let bc = c
+            .create_body_f64(d2::DVec2::new(500.0, 2.0), d2::BodyDesc2d::default())
+            .unwrap();
+        assert_eq!(bs, bc);
+        let shape = d2::ShapeDesc2d::new(d2::Shape2d::Circle(d2::Circle2d::try_new(0.5).unwrap()));
+        s.attach_shape(bs, shape.clone()).unwrap();
+        c.attach_shape(bc, shape).unwrap();
+
+        let mut enc2 = baryx::delta::DeltaEncoder2dF64::new();
+        let dec2 = baryx::delta::DeltaDecoder2dF64::new();
+        assert_eq!(enc2.quant(), DeltaQuantConfig::default());
+        enc2.sync_baseline(&s);
+
+        // Put body to sleep on server via new World2dF64::set_body_sleeping -> syncs to client!
+        s.set_body_sleeping(bs, true).unwrap();
+        assert_eq!(s.is_body_awake(bs), Some(false));
+        assert_eq!(c.is_body_awake(bc), Some(true));
+
+        let mut wire = Vec::new();
+        let frame = enc2.encode_delta(&s, &mut wire).unwrap();
+        assert_eq!(frame.bodies.len(), 1);
+        assert!(frame.bodies[0].flags.went_to_sleep);
+        assert!(!frame.bodies[0].flags.woke_up);
+
+        dec2.apply_delta(&mut c, &wire).unwrap();
+        assert_eq!(c.is_body_awake(bc), Some(false));
+
+        // Verify reset() clears baseline and emits full sync again.
+        enc2.reset();
+        let after_reset = enc2.encode_delta(&s, &mut wire).unwrap();
+        assert_eq!(after_reset.bodies.len(), 1);
+        assert!(after_reset.bodies[0].flags.went_to_sleep);
+
+        // Verify DeltaEncoder3dF64 quant() / reset() symmetry & constant non-dyadic velocity zero-spam.
+        let mut w3 =
+            d3::World3dF64::try_with_config(d3::Vec3::ZERO, d3::SolverConfig::default()).unwrap();
+        let b3 = w3
+            .create_body(d3::BodyDesc3d::dynamic_at(d3::DVec3::new(1000.0, 0.0, 0.0)))
+            .unwrap();
+        w3.attach_shape(
+            b3,
+            d3::ShapeDesc3d::new(d3::Shape3d::Sphere(d3::Sphere3d::try_new(0.5).unwrap())),
+        )
+        .unwrap();
+        w3.set_body_velocity(b3, d3::Vec3::new(0.1, -0.3, 0.7), d3::Vec3::ZERO)
+            .unwrap();
+        let mut enc3 = baryx::delta::DeltaEncoder3dF64::new();
+        assert_eq!(enc3.quant(), DeltaQuantConfig::default());
+        enc3.sync_baseline(&w3);
+        let f3_empty = enc3.encode_delta(&w3, &mut wire).unwrap();
+        assert!(f3_empty.bodies.is_empty());
+        enc3.reset();
+        let f3_full = enc3.encode_delta(&w3, &mut wire).unwrap();
+        assert_eq!(f3_full.bodies.len(), 1);
     }
 }

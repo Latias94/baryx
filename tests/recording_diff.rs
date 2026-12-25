@@ -1285,3 +1285,482 @@ mod v2_recording_3d_tests {
         );
     }
 }
+
+// ============================================================================
+// Wave 4 Audit Regression Tests: Tick-Gap DoS, Scaled/OffsetCOM Command Parity,
+// and Atomic apply_commands / step_and_record Rollback
+// ============================================================================
+
+#[cfg(feature = "2d")]
+mod audit_regression_2d_tests {
+    use super::*;
+    use baryx::core::rollback::DigestMode;
+    use baryx::d2::prelude as d2;
+    use baryx::recording::{
+        RecordedCommand2d, RecordingFrame, StreamChunkConfig, StreamingWorldRecorder2d,
+        WorldRecorder2d, WorldReplayer2d, apply_commands_2d,
+    };
+    use std::sync::Arc;
+
+    #[test]
+    fn huge_tick_gap_u64_max_is_rejected_without_looping_2d() {
+        let dt = 1.0 / 60.0;
+        let mut w = d2::World2d::new();
+        let mut kf_blob = Vec::new();
+        w.encode_binary_state(&mut kf_blob).unwrap();
+        let d0 = w.canonical_digest(DigestMode::ExactInternal).unwrap();
+
+        let archive = RecordingArchive {
+            world_kind: baryx::foundation::binary::WorldKind::World2d,
+            fixed_dt: dt,
+            label: "gap-2d".to_string(),
+            frames: vec![
+                RecordingFrame {
+                    tick: 0,
+                    digest: d0,
+                    world_state: Some(kf_blob),
+                    note: None,
+                    commands: None,
+                    profile: None,
+                },
+                RecordingFrame::new(u64::MAX, [0x77; 32]),
+            ],
+        };
+        let mut bytes = Vec::new();
+        encode_recording(&archive, &mut bytes).unwrap();
+        let replayer = WorldReplayer2d::from_bytes(&bytes).unwrap();
+        let before = w.canonical_digest(DigestMode::ExactInternal).unwrap();
+        assert_eq!(
+            replayer.restore_frame(1, &mut w),
+            Err(PhysicsError::CapacityExceeded)
+        );
+        assert_eq!(
+            w.canonical_digest(DigestMode::ExactInternal).unwrap(),
+            before
+        );
+    }
+
+    #[test]
+    fn scaled_shape_2d_command_stream_replay_preserves_0_bit_parity() {
+        let dt = 1.0 / 60.0;
+        let mut world = d2::World2d::new();
+        let ground = world
+            .create_body(d2::BodyDesc2d::static_at(d2::Vec2::new(0.0, -0.5)))
+            .unwrap();
+        world
+            .attach_shape(
+                ground,
+                d2::ShapeDesc2d::new(d2::Shape2d::Box(
+                    d2::Box2d::try_new(d2::Vec2::new(15.0, 0.5)).unwrap(),
+                )),
+            )
+            .unwrap();
+
+        let mut rec = WorldRecorder2d::try_new(dt, "scaled-2d")
+            .unwrap()
+            .with_keyframe_interval(100);
+        rec.record_frame(&world, Some("kf0")).unwrap();
+
+        let pentagon = d2::ConvexPolygon2d::try_from_points(
+            &[
+                d2::Vec2::new(-0.5, -0.4),
+                d2::Vec2::new(0.5, -0.35),
+                d2::Vec2::new(0.6, 0.25),
+                d2::Vec2::new(0.0, 0.55),
+                d2::Vec2::new(-0.55, 0.2),
+            ],
+            0.0,
+        )
+        .unwrap();
+        let scaled_poly = d2::Shape2d::Scaled(Arc::new(
+            d2::ScaledShape2d::try_new(d2::Shape2d::Polygon(pentagon), d2::Vec2::new(-1.3, 1.15))
+                .unwrap(),
+        ));
+        let scaled_box = d2::Shape2d::Scaled(Arc::new(
+            d2::ScaledShape2d::try_new(
+                d2::Shape2d::Box(d2::Box2d::try_new(d2::Vec2::new(0.3, 0.2)).unwrap()),
+                d2::Vec2::new(1.5, 2.0),
+            )
+            .unwrap(),
+        ));
+
+        let mut digests = vec![world.canonical_digest(DigestMode::ExactInternal).unwrap()];
+        for tick in 1..=20u64 {
+            let cmds = match tick {
+                2 => vec![RecordedCommand2d::CreateBody {
+                    desc: d2::BodyDesc2d::dynamic_at(d2::Vec2::new(-0.5, 1.8)),
+                    shapes: vec![d2::ShapeDesc2d::new(scaled_poly.clone())],
+                }],
+                5 => vec![RecordedCommand2d::CreateBody {
+                    desc: d2::BodyDesc2d::dynamic_at(d2::Vec2::new(0.8, 2.0)),
+                    shapes: vec![d2::ShapeDesc2d::new(scaled_box.clone())],
+                }],
+                _ => vec![],
+            };
+            rec.step_and_record(&mut world, &cmds, None).unwrap();
+            digests.push(world.canonical_digest(DigestMode::ExactInternal).unwrap());
+        }
+
+        let bytes = rec.to_bytes().unwrap();
+        let rep = WorldReplayer2d::from_bytes(&bytes).unwrap();
+        assert!(rep.frame(20).unwrap().world_state.is_none());
+
+        let mut probe = d2::World2d::new();
+        assert_eq!(rep.restore_frame(20, &mut probe).unwrap(), 20);
+        assert_eq!(
+            probe.canonical_digest(DigestMode::ExactInternal).unwrap(),
+            digests[20]
+        );
+        // Verify Shape2d::Scaled survived command encode/decode intact.
+        let mut scaled_count = 0usize;
+        probe.visit_shapes(|_, _, desc| {
+            if matches!(desc.shape, d2::Shape2d::Scaled(_)) {
+                scaled_count += 1;
+            }
+        });
+        assert_eq!(scaled_count, 2);
+    }
+
+    #[test]
+    fn apply_commands_and_step_and_record_2d_are_atomic_on_error() {
+        let dt = 1.0 / 60.0;
+        let mut world = d2::World2d::new();
+        let b0 = world
+            .create_body(d2::BodyDesc2d::dynamic_at(d2::Vec2::new(0.0, 2.0)))
+            .unwrap();
+        world
+            .attach_shape(
+                b0,
+                d2::ShapeDesc2d::new(d2::Shape2d::Circle(d2::Circle2d::try_new(0.5).unwrap())),
+            )
+            .unwrap();
+        let snap_digest = world.canonical_digest(DigestMode::ExactInternal).unwrap();
+
+        // 1. apply_commands_2d rolls back partial CreateBody + second failing command.
+        let bad_cmds = vec![
+            RecordedCommand2d::CreateBody {
+                desc: d2::BodyDesc2d::dynamic_at(d2::Vec2::new(5.0, 5.0)),
+                shapes: vec![d2::ShapeDesc2d::new(d2::Shape2d::Circle(
+                    d2::Circle2d::try_new(0.3).unwrap(),
+                ))],
+            },
+            RecordedCommand2d::DestroyBody {
+                body_id: d2::BodyId::from_raw(999, 1),
+            },
+        ];
+        assert_eq!(
+            apply_commands_2d(&mut world, &bad_cmds),
+            Err(PhysicsError::InvalidHandle)
+        );
+        assert_eq!(world.body_count(), 1);
+        assert_eq!(
+            world.canonical_digest(DigestMode::ExactInternal).unwrap(),
+            snap_digest
+        );
+
+        // 2. WorldRecorder2d::step_and_record rolls back on oversized note / invalid command.
+        let mut rec = WorldRecorder2d::try_new(dt, "atomic-2d").unwrap();
+        let huge_note = "x".repeat(2048);
+        assert_eq!(
+            rec.step_and_record(&mut world, &[], Some(&huge_note)),
+            Err(PhysicsError::InvalidParameter)
+        );
+        assert_eq!(world.step_index(), 0);
+        assert_eq!(rec.frame_count(), 0);
+        assert_eq!(
+            world.canonical_digest(DigestMode::ExactInternal).unwrap(),
+            snap_digest
+        );
+
+        assert_eq!(
+            rec.step_and_record(&mut world, &bad_cmds, None),
+            Err(PhysicsError::InvalidHandle)
+        );
+        assert_eq!(world.step_index(), 0);
+        assert_eq!(rec.frame_count(), 0);
+        assert_eq!(
+            world.canonical_digest(DigestMode::ExactInternal).unwrap(),
+            snap_digest
+        );
+
+        // 3. StreamingWorldRecorder2d::step_and_record rolls back when sink write fails!
+        struct FailingWriter {
+            allow_writes: usize,
+        }
+        impl std::io::Write for FailingWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if self.allow_writes == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "disk full",
+                    ));
+                }
+                self.allow_writes -= 1;
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        // Allow header write (1 write), then fail on first flushed chunk.
+        let mut sw = StreamingWorldRecorder2d::try_new(
+            FailingWriter { allow_writes: 1 },
+            dt,
+            "atomic-stream-2d",
+            StreamChunkConfig {
+                frames_per_chunk: 1,
+                max_chunk_bytes: 1 << 16,
+                compress: false,
+            },
+        )
+        .unwrap();
+        assert!(sw.step_and_record(&mut world, &[], None).is_err());
+        assert_eq!(world.step_index(), 0);
+        assert_eq!(
+            world.canonical_digest(DigestMode::ExactInternal).unwrap(),
+            snap_digest
+        );
+    }
+}
+
+#[cfg(feature = "3d")]
+mod audit_regression_3d_tests {
+    use super::*;
+    use baryx::core::rollback::DigestMode;
+    use baryx::d3::prelude as d3;
+    use baryx::recording::{
+        RecordedCommand3d, RecordingFrame, StreamChunkConfig, StreamingWorldRecorder3d,
+        WorldRecorder3d, WorldReplayer3d, apply_commands_3d,
+    };
+    use std::sync::Arc;
+
+    #[test]
+    fn huge_tick_gap_u64_max_is_rejected_without_looping_3d() {
+        let dt = 1.0 / 60.0;
+        let mut w = d3::World3d::new();
+        let mut kf_blob = Vec::new();
+        w.encode_binary_state(&mut kf_blob).unwrap();
+        let d0 = w.state_digest(DigestMode::ExactInternal).unwrap();
+
+        let archive = RecordingArchive {
+            world_kind: baryx::foundation::binary::WorldKind::World3d,
+            fixed_dt: dt,
+            label: "gap-3d".to_string(),
+            frames: vec![
+                RecordingFrame {
+                    tick: 0,
+                    digest: d0,
+                    world_state: Some(kf_blob),
+                    note: None,
+                    commands: None,
+                    profile: None,
+                },
+                RecordingFrame::new(u64::MAX, [0x88; 32]),
+            ],
+        };
+        let mut bytes = Vec::new();
+        encode_recording(&archive, &mut bytes).unwrap();
+        let replayer = WorldReplayer3d::from_bytes(&bytes).unwrap();
+        let before = w.state_digest(DigestMode::ExactInternal).unwrap();
+        assert_eq!(
+            replayer.restore_frame(1, &mut w),
+            Err(PhysicsError::CapacityExceeded)
+        );
+        assert_eq!(w.state_digest(DigestMode::ExactInternal).unwrap(), before);
+    }
+
+    #[test]
+    fn scaled_and_offset_com_shapes_3d_command_replay_0_bit_parity() {
+        let dt = 1.0 / 60.0;
+        let mut world = d3::World3d::new();
+        let ground = world
+            .create_body(d3::BodyDesc3d::static_at(d3::Vec3::new(0.0, -0.5, 0.0)))
+            .unwrap();
+        world
+            .attach_shape(
+                ground,
+                d3::ShapeDesc3d::new(d3::Shape3d::Box(
+                    d3::Box3d::try_new(d3::Vec3::new(15.0, 0.5, 15.0)).unwrap(),
+                )),
+            )
+            .unwrap();
+
+        let mut rec = WorldRecorder3d::try_new(dt, "scaled-com-3d")
+            .unwrap()
+            .with_keyframe_interval(100);
+        rec.record_frame(&world, Some("kf0")).unwrap();
+
+        let hull = Arc::new(
+            d3::ConvexHull3d::try_from_points(
+                &[
+                    d3::Vec3::new(-0.4, -0.3, -0.3),
+                    d3::Vec3::new(0.5, -0.3, -0.2),
+                    d3::Vec3::new(0.1, -0.3, 0.5),
+                    d3::Vec3::new(0.0, 0.6, 0.0),
+                ],
+                0.0,
+            )
+            .unwrap(),
+        );
+        let scaled_hull = d3::Shape3d::Scaled(Arc::new(
+            d3::ScaledShape3d::try_new(
+                d3::Shape3d::ConvexHull(hull),
+                d3::Vec3::new(-1.1, 1.25, 0.9),
+            )
+            .unwrap(),
+        ));
+        let offset_com_box = d3::Shape3d::OffsetCenterOfMass(Arc::new(
+            d3::OffsetCenterOfMassShape3d::try_new(
+                Arc::new(d3::Shape3d::Scaled(Arc::new(
+                    d3::ScaledShape3d::try_new(
+                        d3::Shape3d::Box(d3::Box3d::try_new(d3::Vec3::splat(0.3)).unwrap()),
+                        d3::Vec3::new(1.5, 1.0, 2.0),
+                    )
+                    .unwrap(),
+                ))),
+                d3::Vec3::new(0.0, -0.25, 0.1),
+            )
+            .unwrap(),
+        ));
+
+        let mut digests = vec![world.state_digest(DigestMode::ExactInternal).unwrap()];
+        for tick in 1..=20u64 {
+            let cmds = match tick {
+                2 => vec![RecordedCommand3d::CreateBody {
+                    desc: d3::BodyDesc3d::dynamic_at(d3::Vec3::new(-1.0, 2.0, 0.0)),
+                    shapes: vec![d3::ShapeDesc3d::new(scaled_hull.clone())],
+                }],
+                5 => vec![RecordedCommand3d::CreateBody {
+                    desc: d3::BodyDesc3d::dynamic_at(d3::Vec3::new(1.0, 2.2, 0.0)),
+                    shapes: vec![d3::ShapeDesc3d::new(offset_com_box.clone())],
+                }],
+                _ => vec![],
+            };
+            rec.step_and_record(&mut world, &cmds, None).unwrap();
+            digests.push(world.state_digest(DigestMode::ExactInternal).unwrap());
+        }
+
+        let bytes = rec.to_bytes().unwrap();
+        let rep = WorldReplayer3d::from_bytes(&bytes).unwrap();
+        assert!(rep.frame(20).unwrap().world_state.is_none());
+
+        let mut probe = d3::World3d::new();
+        assert_eq!(rep.restore_frame(20, &mut probe).unwrap(), 20);
+        assert_eq!(
+            probe.state_digest(DigestMode::ExactInternal).unwrap(),
+            digests[20]
+        );
+
+        let mut has_scaled = false;
+        let mut has_offset_com = false;
+        probe.visit_shapes(|_, _, desc| match &desc.shape {
+            d3::Shape3d::Scaled(_) => has_scaled = true,
+            d3::Shape3d::OffsetCenterOfMass(oc) => {
+                has_offset_com = matches!(oc.inner().as_ref(), d3::Shape3d::Scaled(_));
+            }
+            _ => {}
+        });
+        assert!(has_scaled, "Shape3d::Scaled must survive replay");
+        assert!(
+            has_offset_com,
+            "Shape3d::OffsetCenterOfMass(Scaled) must survive replay"
+        );
+    }
+
+    #[test]
+    fn apply_commands_and_step_and_record_3d_are_atomic_on_error() {
+        let dt = 1.0 / 60.0;
+        let mut world = d3::World3d::new();
+        let b0 = world
+            .create_body(d3::BodyDesc3d::dynamic_at(d3::Vec3::new(0.0, 2.0, 0.0)))
+            .unwrap();
+        world
+            .attach_shape(
+                b0,
+                d3::ShapeDesc3d::new(d3::Shape3d::Sphere(d3::Sphere3d::try_new(0.5).unwrap())),
+            )
+            .unwrap();
+        let snap_digest = world.state_digest(DigestMode::ExactInternal).unwrap();
+
+        let bad_cmds = vec![
+            RecordedCommand3d::CreateBody {
+                desc: d3::BodyDesc3d::dynamic_at(d3::Vec3::new(5.0, 5.0, 0.0)),
+                shapes: vec![d3::ShapeDesc3d::new(d3::Shape3d::Sphere(
+                    d3::Sphere3d::try_new(0.3).unwrap(),
+                ))],
+            },
+            RecordedCommand3d::DestroyBody {
+                body_id: d3::BodyId::from_raw(999, 1),
+            },
+        ];
+        assert_eq!(
+            apply_commands_3d(&mut world, &bad_cmds),
+            Err(PhysicsError::InvalidHandle)
+        );
+        assert_eq!(world.body_count(), 1);
+        assert_eq!(
+            world.state_digest(DigestMode::ExactInternal).unwrap(),
+            snap_digest
+        );
+
+        let mut rec = WorldRecorder3d::try_new(dt, "atomic-3d").unwrap();
+        let huge_note = "y".repeat(2048);
+        assert_eq!(
+            rec.step_and_record(&mut world, &[], Some(&huge_note)),
+            Err(PhysicsError::InvalidParameter)
+        );
+        assert_eq!(world.step_index(), 0);
+        assert_eq!(rec.frame_count(), 0);
+        assert_eq!(
+            world.state_digest(DigestMode::ExactInternal).unwrap(),
+            snap_digest
+        );
+
+        assert_eq!(
+            rec.step_and_record(&mut world, &bad_cmds, None),
+            Err(PhysicsError::InvalidHandle)
+        );
+        assert_eq!(world.step_index(), 0);
+        assert_eq!(rec.frame_count(), 0);
+        assert_eq!(
+            world.state_digest(DigestMode::ExactInternal).unwrap(),
+            snap_digest
+        );
+
+        struct FailingWriter {
+            allow_writes: usize,
+        }
+        impl std::io::Write for FailingWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if self.allow_writes == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "disk full",
+                    ));
+                }
+                self.allow_writes -= 1;
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut sw = StreamingWorldRecorder3d::try_new(
+            FailingWriter { allow_writes: 1 },
+            dt,
+            "atomic-stream-3d",
+            StreamChunkConfig {
+                frames_per_chunk: 1,
+                max_chunk_bytes: 1 << 16,
+                compress: false,
+            },
+        )
+        .unwrap();
+        assert!(sw.step_and_record(&mut world, &[], None).is_err());
+        assert_eq!(world.step_index(), 0);
+        assert_eq!(
+            world.state_digest(DigestMode::ExactInternal).unwrap(),
+            snap_digest
+        );
+    }
+}
