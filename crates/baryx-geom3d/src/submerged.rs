@@ -73,20 +73,144 @@ pub fn submerged_volume_3d(
     if !valid_tf(tf) {
         return Err(PhysicsError::InvalidParameter);
     }
+    let (total, wet, local_cob, _full_center, exact) = submerged_local_f64(
+        shape,
+        wide(tf.p),
+        Transform3 {
+            p: Vec3::ZERO,
+            q: tf.q,
+        },
+        wide(plane.point),
+        plane.normal,
+    )?;
+    let q = DQuat::from_f32(tf.q).normalize_or_identity();
+    let center_of_buoyancy = (wide(tf.p) + q * local_cob).narrow();
+    if !center_of_buoyancy.is_finite() || !total.is_finite() || !wet.is_finite() || total <= 0. {
+        return Err(PhysicsError::NonFinite);
+    }
+    let submerged_volume = clamp_f64(wet, 0., total);
+    Ok(SubmergedVolume3d {
+        total_volume: total,
+        submerged_volume,
+        submerged_fraction: (submerged_volume / total) as f32,
+        center_of_buoyancy,
+        exact,
+    })
+}
+
+/// Clips a solid at world pose `(origin + rel_tf.p, rel_tf.q)` against an `f64` fluid plane and
+/// returns [`SubmergedVolume3d`] with `center_of_buoyancy` expressed **relative to `origin`**
+/// in world orientation (`world_cob - origin`).
+///
+/// Shifting the plane in `f64` avoids `f32` cancellation far from the world origin (e.g.
+/// `x = 1_000_000 m`) so callers can compute exact moment arms `relative_cob - rot * local_com`,
+/// and performs an `f64` bounding-sphere early-out so extremely distant dry/immersed planes
+/// (e.g. `1e39 m`) resolve cleanly without `f32` overflow.
+pub fn submerged_volume_relative_3d(
+    shape: &Shape3d,
+    origin: DVec3,
+    rel_tf: Transform3,
+    plane_point: DVec3,
+    plane_normal: Vec3,
+) -> Result<SubmergedVolume3d, PhysicsError> {
+    let (total, wet, rel_cob, _full_rel, exact) =
+        submerged_relative_f64(shape, origin, rel_tf, plane_point, plane_normal)?;
+    let center_of_buoyancy = rel_cob.narrow();
+    if !center_of_buoyancy.is_finite() || !total.is_finite() || !wet.is_finite() || total <= 0. {
+        return Err(PhysicsError::NonFinite);
+    }
+    let submerged_volume = clamp_f64(wet, 0., total);
+    Ok(SubmergedVolume3d {
+        total_volume: total,
+        submerged_volume,
+        submerged_fraction: (submerged_volume / total) as f32,
+        center_of_buoyancy,
+        exact,
+    })
+}
+
+/// Internal `f64` relative submerged-volume kernel returning
+/// `(total_volume, submerged_volume, cob_rel_f64, full_centroid_rel_f64, exact)`.
+pub(crate) fn submerged_relative_f64(
+    shape: &Shape3d,
+    origin: DVec3,
+    rel_tf: Transform3,
+    plane_point: DVec3,
+    plane_normal: Vec3,
+) -> Result<(f64, f64, DVec3, DVec3, bool), PhysicsError> {
+    let plane = FluidPlane3d::try_new(plane_point, plane_normal)?;
+    if !origin.is_finite() || !rel_tf.p.is_finite() || !rel_tf.q.is_finite() {
+        return Err(PhysicsError::NonFinite);
+    }
+    if !valid_tf(rel_tf) {
+        return Err(PhysicsError::InvalidParameter);
+    }
+    let (total, wet, local_cob, local_full, exact) =
+        submerged_local_f64(shape, origin, rel_tf, plane.point, plane.normal)?;
+    let q = DQuat::from_f32(rel_tf.q).normalize_or_identity();
+    let p = wide(rel_tf.p);
+    let rel_cob = p + q * local_cob;
+    let rel_full = p + q * local_full;
+    if !rel_cob.is_finite() || !rel_full.is_finite() || !total.is_finite() || !wet.is_finite() {
+        return Err(PhysicsError::NonFinite);
+    }
+    Ok((total, clamp_f64(wet, 0., total), rel_cob, rel_full, exact))
+}
+
+fn plane_signed_offset_f64(normal: DVec3, plane_point: DVec3, origin: DVec3, rel_p: Vec3) -> f64 {
+    let mut d = 0.0;
+    if normal.x != 0.0 {
+        d += normal.x * ((plane_point.x - origin.x) - f64::from(rel_p.x));
+    }
+    if normal.y != 0.0 {
+        d += normal.y * ((plane_point.y - origin.y) - f64::from(rel_p.y));
+    }
+    if normal.z != 0.0 {
+        d += normal.z * ((plane_point.z - origin.z) - f64::from(rel_p.z));
+    }
+    d
+}
+
+fn submerged_local_f64(
+    shape: &Shape3d,
+    origin: DVec3,
+    rel_tf: Transform3,
+    plane_point: DVec3,
+    plane_normal: Vec3,
+) -> Result<(f64, f64, DVec3, DVec3, bool), PhysicsError> {
     let shape = shape.baked();
     shape.validate()?;
-    let q = DQuat::from_f32(tf.q).normalize_or_identity();
-    let normal = wide(plane.normal).normalize_or_zero();
+    let q = DQuat::from_f32(rel_tf.q).normalize_or_identity();
+    let normal = wide(plane_normal).normalize_or_zero();
     let n = (q.conjugate() * normal).normalize_or_zero();
-    let d = normal.dot(wide(plane.point) - wide(tf.p));
-    let (total, wet, center) = match shape {
+    let d = plane_signed_offset_f64(normal, plane_point, origin, rel_tf.p);
+    if d.is_nan() {
+        return Err(PhysicsError::NonFinite);
+    }
+    let exact = !matches!(shape, Shape3d::ConvexHull(h) if h.radius() > 0.);
+    let (total, wet, wet_center, full_center) = match shape {
         Shape3d::Box(b) => {
-            let vertices = core::array::from_fn::<_, 8, _>(|i| wide(box_vertex(b.half_extents, i)));
-            let mut poly = Polyhedron::new(n, d, vertices.iter().copied());
-            for face in BOX_FACES {
-                poly.face(face.into_iter().map(|i| vertices[i]));
+            let (hx, hy, hz) = (
+                f64::from(b.half_extents.x),
+                f64::from(b.half_extents.y),
+                f64::from(b.half_extents.z),
+            );
+            let total = 8.0 * hx * hy * hz;
+            let bound = sqrt_f64(hx * hx + hy * hy + hz * hz);
+            if d <= -bound {
+                (total, 0.0, DVec3::ZERO, DVec3::ZERO)
+            } else if d >= bound {
+                (total, total, DVec3::ZERO, DVec3::ZERO)
+            } else {
+                let vertices =
+                    core::array::from_fn::<_, 8, _>(|i| wide(box_vertex(b.half_extents, i)));
+                let mut poly = Polyhedron::new(n, d, vertices.iter().copied());
+                for face in BOX_FACES {
+                    poly.face(face.into_iter().map(|i| vertices[i]));
+                }
+                let (t, w, c) = poly.finish();
+                (t, w, c, DVec3::ZERO)
             }
-            poly.finish()
         }
         Shape3d::ConvexHull(h) => {
             let vertex = |i: u16| wide(h.vertices()[i as usize]);
@@ -99,55 +223,108 @@ pub fn submerged_volume_3d(
                     vertex(e.origin)
                 }));
             }
-            poly.finish()
+            let full_c = poly.full.center();
+            let (t, w, c) = poly.finish();
+            (t, w, c, full_c)
         }
-        Shape3d::Sphere(s) => sphere(wide(s.center), s.radius as f64, n, d),
+        Shape3d::Sphere(s) => {
+            let center = wide(s.center);
+            let r = f64::from(s.radius);
+            let total = 4.0 * PI * r * r * r / 3.0;
+            let proj = n.dot(center);
+            if d <= proj - r {
+                (total, 0.0, center, center)
+            } else if d >= proj + r {
+                (total, total, center, center)
+            } else {
+                let (t, w, c) = sphere(center, r, n, d);
+                (t, w, c, center)
+            }
+        }
         Shape3d::TaperedCapsule(c) => {
             if let Some(simple) = c.simple() {
-                return submerged_volume_3d(&simple, tf, plane_point, plane_normal);
+                return submerged_local_f64(&simple, origin, rel_tf, plane_point, plane_normal);
             }
-            tapered(*c, n, d)
+            let a = wide(c.a);
+            let b = wide(c.b);
+            let (ra, rb) = (f64::from(c.radius_a), f64::from(c.radius_b));
+            let lo = baryx_foundation::math::min_f64(n.dot(a) - ra, n.dot(b) - rb);
+            let hi = baryx_foundation::math::max_f64(n.dot(a) + ra, n.dot(b) + rb);
+            let [total, m1, _, _] = c.moments();
+            let full_c = a + (b - a).normalize_or_zero() * (m1 / total);
+            if d <= lo {
+                (total, 0.0, full_c, full_c)
+            } else if d >= hi {
+                (total, total, full_c, full_c)
+            } else {
+                let (t, w, wet_c) = tapered(*c, n, d);
+                (t, w, wet_c, full_c)
+            }
         }
-        Shape3d::Cylinder(c) => revolution(
-            DVec3::ZERO,
-            DVec3::Y,
-            c.half_height as f64,
-            c.radius as f64,
-            false,
-            n,
-            d,
-        ),
+        Shape3d::Cylinder(c) => {
+            let hh = f64::from(c.half_height);
+            let r = f64::from(c.radius);
+            let total = 2.0 * PI * r * r * hh;
+            let bound = sqrt_f64(hh * hh + r * r);
+            if d <= -bound {
+                (total, 0.0, DVec3::ZERO, DVec3::ZERO)
+            } else if d >= bound {
+                (total, total, DVec3::ZERO, DVec3::ZERO)
+            } else {
+                let (t, w, wet_c) = revolution(DVec3::ZERO, DVec3::Y, hh, r, false, n, d);
+                (t, w, wet_c, DVec3::ZERO)
+            }
+        }
         Shape3d::Capsule(c) => {
             let (a, b) = (wide(c.a), wide(c.b));
+            let r = f64::from(c.radius);
+            let center = (a + b) * 0.5;
             let axis = b - a;
-            if a == b {
-                sphere(a, c.radius as f64, n, d)
+            let hh = axis.length() * 0.5;
+            let total = PI * r * r * (2.0 * hh + 4.0 * r / 3.0);
+            let proj = n.dot(center);
+            let bound = hh + r;
+            if d <= proj - bound {
+                (total, 0.0, center, center)
+            } else if d >= proj + bound {
+                (total, total, center, center)
+            } else if a == b {
+                let (t, w, wet_c) = sphere(a, r, n, d);
+                (t, w, wet_c, center)
             } else {
-                revolution(
-                    (a + b) * 0.5,
-                    axis.normalize_or_zero(),
-                    axis.length() * 0.5,
-                    c.radius as f64,
-                    true,
-                    n,
-                    d,
-                )
+                let (t, w, wet_c) = revolution(center, axis.normalize_or_zero(), hh, r, true, n, d);
+                (t, w, wet_c, center)
             }
         }
         _ => return Err(PhysicsError::InvalidParameter),
     };
-    let center_of_buoyancy = (wide(tf.p) + q * center).narrow();
-    if !center_of_buoyancy.is_finite() || !total.is_finite() || !wet.is_finite() || total <= 0. {
-        return Err(PhysicsError::NonFinite);
+    Ok((total, wet, wet_center, full_center, exact))
+}
+
+impl Shape3d {
+    /// Computes submerged volume and world center of buoyancy below the fluid plane
+    /// `(x - plane_point) · plane_normal <= 0`.
+    pub fn submerged_volume(
+        &self,
+        tf: Transform3,
+        plane_point: Vec3,
+        plane_normal: Vec3,
+    ) -> Result<SubmergedVolume3d, PhysicsError> {
+        submerged_volume_3d(self, tf, plane_point, plane_normal)
     }
-    let submerged_volume = clamp_f64(wet, 0., total);
-    Ok(SubmergedVolume3d {
-        total_volume: total,
-        submerged_volume,
-        submerged_fraction: (submerged_volume / total) as f32,
-        center_of_buoyancy,
-        exact: !matches!(shape, Shape3d::ConvexHull(h) if h.radius() > 0.),
-    })
+
+    /// Computes submerged volume and center of buoyancy relative to `origin` in world orientation
+    /// (`world_cob - origin`), shifting the plane in `f64` for large-world precision and
+    /// far-plane early-out.
+    pub fn submerged_volume_relative(
+        &self,
+        origin: DVec3,
+        rel_tf: Transform3,
+        plane_point: DVec3,
+        plane_normal: Vec3,
+    ) -> Result<SubmergedVolume3d, PhysicsError> {
+        submerged_volume_relative_3d(self, origin, rel_tf, plane_point, plane_normal)
+    }
 }
 
 // Six times signed volume and 24 times first moment about a nearby apex.

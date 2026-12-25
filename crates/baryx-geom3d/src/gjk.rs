@@ -614,7 +614,7 @@ fn epa(pair: &Pair<'_>, s: Simplex) -> EpaOutcome {
         let mut best_idx = None;
         let mut best_d = f32::INFINITY;
         for (idx, f) in faces[..count].iter().enumerate() {
-            if !f.removed && f.d >= -1.0e-6 && f.d < best_d {
+            if !f.removed && f.d >= -1.0e-5 && f.d < best_d {
                 best_d = f.d;
                 best_idx = Some(idx);
             }

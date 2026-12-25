@@ -508,6 +508,93 @@ impl Simd4Dispatch for ProjectQuery<'_> {
         found.then_some((best_d2, best_q, best_n, best_id))
     }
 }
+struct SoftBodyVertexQuery<'a> {
+    mesh: &'a TriMesh3d,
+    p: DVec3,
+    vertex_radius: f32,
+    triangle_thickness: f32,
+    visited_leaves: &'a mut usize,
+}
+impl Simd4Dispatch for SoftBodyVertexQuery<'_> {
+    type Output = Option<crate::SoftBodyVertexHit3d>;
+    fn call<S: Simd4>(self, s: S) -> Self::Output {
+        let tree = &self.mesh.accel;
+        if tree.nodes.is_empty() {
+            return None;
+        }
+        let p = self.p;
+        let p_arr = [p.x, p.y, p.z];
+        let mut acc = crate::softbody::SoftBodyTriAccumulator::new(
+            self.vertex_radius,
+            self.triangle_thickness,
+            self.mesh.back_face_mode(),
+        );
+        let mut stack = [(0.0_f64, 0u32); 64];
+        stack[0] = (0.0, (tree.nodes.len() - 1) as u32);
+        let mut len = 1usize;
+
+        while len != 0 {
+            len -= 1;
+            let (node_d2, id) = stack[len];
+            if node_d2 > acc.best_d2 {
+                continue;
+            }
+            if id & LEAF != 0 {
+                *self.visited_leaves += 1;
+                let packet = &tree.packets[(id & !LEAF) as usize];
+                let mut mask = packet.valid;
+                while mask != 0 {
+                    let l = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let face = SurfaceTriangle {
+                        vertices: packet.vertices(l),
+                        normal: packet.normal(l),
+                        angles: packet.angles[l],
+                        id: self.mesh.originals[packet.ids[l] as usize],
+                        tri_idx: packet.ids[l],
+                    };
+                    acc.test_triangle(p, face);
+                }
+            } else {
+                let node = &tree.nodes[id as usize];
+                let mut lo_arr = [[0.0_f32; 4]; 3];
+                let mut hi_arr = [[0.0_f32; 4]; 3];
+                for k in 0..3 {
+                    let (lo, hi) = tree.slab(s, node, k);
+                    s.store_f32s(lo, &mut lo_arr[k]);
+                    s.store_f32s(hi, &mut hi_arr[k]);
+                }
+                let base = len;
+                for l in 0..4 {
+                    if node.child[l] == EMPTY {
+                        continue;
+                    }
+                    let mut d2 = 0.0;
+                    for k in 0..3 {
+                        let d = max_f64(
+                            0.0,
+                            max_f64(
+                                lo_arr[k][l] as f64 - p_arr[k],
+                                p_arr[k] - hi_arr[k][l] as f64,
+                            ),
+                        );
+                        d2 += d * d;
+                    }
+                    if d2 <= acc.best_d2 && len < stack.len() {
+                        let mut pos = len;
+                        while pos > base && stack[pos - 1].0 < d2 {
+                            stack[pos] = stack[pos - 1];
+                            pos -= 1;
+                        }
+                        stack[pos] = (d2, node.child[l]);
+                        len += 1;
+                    }
+                }
+            }
+        }
+        acc.finish(p)
+    }
+}
 impl TriMesh3d {
     pub(crate) fn visit_packets(
         &self,
@@ -541,6 +628,27 @@ impl TriMesh3d {
                 mesh: self,
                 p,
                 max_dist_sq,
+            },
+        )
+    }
+    /// Distance-pruned best-first QBVH soft-body vertex collision with single-sided triangle
+    /// thickness, zero allocations, and leaf-visit counter for pruning verification.
+    pub(crate) fn collide_softbody_vertex_counted(
+        &self,
+        p: DVec3,
+        vertex_radius: f32,
+        triangle_thickness: f32,
+        mode: SimdMode,
+        visited_leaves: &mut usize,
+    ) -> Option<crate::SoftBodyVertexHit3d> {
+        dispatch_simd4(
+            mode,
+            SoftBodyVertexQuery {
+                mesh: self,
+                p,
+                vertex_radius,
+                triangle_thickness,
+                visited_leaves,
             },
         )
     }

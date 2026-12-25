@@ -68,14 +68,11 @@ impl ConvexHull3d {
     pub fn from_box(half_extents: Vec3) -> Result<Self, PhysicsError> {
         let h = Box3d::try_new(half_extents)?.half_extents;
         let vertices = (0..8).map(|i| box_vertex(h, i)).collect();
-        let mut hull = Self::assemble(
+        Self::assemble(
             vertices,
             BOX_FACES.iter().map(|f| f.to_vec()).collect(),
             0.0,
-        )?;
-        hull.unit_mass = crate::Shape3d::Box(Box3d { half_extents }).compute_mass_properties(1.0);
-        hull.centroid = Vec3::ZERO;
-        Ok(hull)
+        )
     }
     /// Cooks a point cloud in canonical order, dropping duplicate and interior points.
     /// The radius expands the result for contacts but does not change the solid's mass.
@@ -112,6 +109,148 @@ impl ConvexHull3d {
             *i = remap[*i]
         }
         Self::assemble(vertices, polygons, radius)
+    }
+    /// Reconstructs a convex hull from explicit ordered vertices and flat CCW face loops,
+    /// preserving exact vertex order, face order, half-edge order, and undirected edge IDs.
+    ///
+    /// Validates finiteness, `convex_radius >= 0`, Euler closure (`V + F == E + 2`), vertex
+    /// degrees (`>= 3`), per-face planarity and CCW convexity, outward half-space convexity,
+    /// twin-edge manifoldness, single connected component, minimum thickness, and positive volume.
+    pub fn from_verified_topology(
+        vertices: &[Vec3],
+        face_indices: &[u16],
+        face_counts: &[u16],
+        convex_radius: f32,
+    ) -> Result<Self, PhysicsError> {
+        if !convex_radius.is_finite() || vertices.iter().any(|p| !p.is_finite()) {
+            return Err(NonFinite);
+        }
+        if convex_radius < 0.0 || vertices.len() < 4 || face_counts.len() < 4 {
+            return Err(DegenerateShape);
+        }
+        if vertices.len() > u16::MAX as usize || face_counts.len() > u16::MAX as usize {
+            return Err(CapacityExceeded);
+        }
+        let mut total_edges = 0usize;
+        for &count in face_counts {
+            if count < 3 {
+                return Err(DegenerateShape);
+            }
+            total_edges = total_edges
+                .checked_add(count as usize)
+                .ok_or(CapacityExceeded)?;
+        }
+        if total_edges != face_indices.len() {
+            return Err(PhysicsError::InvalidParameter);
+        }
+        if total_edges > u16::MAX as usize {
+            return Err(CapacityExceeded);
+        }
+        if !total_edges.is_multiple_of(2)
+            || vertices.len() + face_counts.len() != total_edges / 2 + 2
+        {
+            return Err(DegenerateShape);
+        }
+
+        let mut vmin = vertices[0];
+        let mut vmax = vertices[0];
+        for &p in &vertices[1..] {
+            vmin = vmin.min(p);
+            vmax = vmax.max(p);
+        }
+        let abs_max = vmin.abs().max(vmax.abs());
+        let max_extent = abs_max.x + abs_max.y + abs_max.z;
+        let plane_tol = max_f32(2.0e-5, 16.0 * f32::EPSILON * max_extent);
+
+        let mut vertex_degree = vec![0u32; vertices.len()];
+        let mut seen_in_face = vec![u32::MAX; vertices.len()];
+        let mut polygons = Vec::with_capacity(face_counts.len());
+        let mut cursor = 0usize;
+        for (face_idx, &count) in face_counts.iter().enumerate() {
+            let n = count as usize;
+            let slice = &face_indices[cursor..cursor + n];
+            cursor += n;
+            let mut poly = Vec::with_capacity(n);
+            for &raw_idx in slice {
+                let idx = raw_idx as usize;
+                if idx >= vertices.len() || seen_in_face[idx] == face_idx as u32 {
+                    return Err(DegenerateShape);
+                }
+                seen_in_face[idx] = face_idx as u32;
+                vertex_degree[idx] += 1;
+                poly.push(idx);
+            }
+            // Verify face planarity and CCW polygon convexity before full assembly.
+            let origin = wide(vertices[poly[0]]);
+            let mut area = wide(Vec3::ZERO);
+            for i in 0..n {
+                let a = wide(vertices[poly[i]]);
+                let b = wide(vertices[poly[(i + 1) % n]]);
+                area = area.add(a.sub(origin).cross(b.sub(origin)));
+            }
+            let area_len = crate::precision::sqrt(area.norm2());
+            if !area_len.is_finite() || area_len <= 0.0 {
+                return Err(DegenerateShape);
+            }
+            let inv_area = 1.0 / area_len;
+            let face_n = area.scale(inv_area);
+            for &idx in &poly {
+                let d = (face_n.dot(origin.sub(wide(vertices[idx])))) as f32;
+                if !d.is_finite() || abs_f32(d) > plane_tol {
+                    return Err(DegenerateShape);
+                }
+            }
+            for i in 0..n {
+                let prev = wide(vertices[poly[(i + n - 1) % n]]);
+                let curr = wide(vertices[poly[i]]);
+                let next = wide(vertices[poly[(i + 1) % n]]);
+                let e1 = curr.sub(prev);
+                let e2 = next.sub(curr);
+                let corner = e1.cross(e2).dot(face_n);
+                let edge_scale = crate::precision::sqrt(e1.norm2() * e2.norm2());
+                if !corner.is_finite() || corner < -f64::from(plane_tol) * edge_scale {
+                    return Err(DegenerateShape);
+                }
+            }
+            polygons.push(poly);
+        }
+        if vertex_degree.iter().any(|&deg| deg < 3) {
+            return Err(DegenerateShape);
+        }
+
+        let hull = Self::assemble(vertices.to_vec(), polygons, convex_radius)?;
+
+        // Reject self-adjacent faces and disconnected multi-component hulls.
+        for e in &hull.half_edges {
+            if hull.half_edges[e.twin as usize].face == e.face {
+                return Err(DegenerateShape);
+            }
+        }
+        let mut visited = vec![false; hull.faces.len()];
+        let mut queue = Vec::with_capacity(hull.faces.len());
+        visited[0] = true;
+        queue.push(0usize);
+        let mut head = 0usize;
+        while head < queue.len() {
+            let f_idx = queue[head];
+            head += 1;
+            let f = hull.faces[f_idx];
+            let mut e_idx = f.first_edge;
+            for _ in 0..f.edge_count {
+                let e = hull.half_edges[e_idx as usize];
+                let nb = hull.half_edges[e.twin as usize].face as usize;
+                if !visited[nb] {
+                    visited[nb] = true;
+                    queue.push(nb);
+                }
+                e_idx = e.next;
+            }
+        }
+        if queue.len() != hull.faces.len() {
+            return Err(DegenerateShape);
+        }
+
+        Ok(hull)
     }
     // An invertible diagonal map preserves incidence. Reuse the exact face loops
     // instead of reclassifying nearly coplanar points with QuickHull tolerances.
@@ -237,11 +376,31 @@ impl ConvexHull3d {
                 next_edge_id += 1;
             }
         }
-        let unit_mass = integrate(&vertices, &polygons);
+        let is_canonical_box = vertices.len() == 8
+            && radius == 0.0
+            && polygons.len() == 6
+            && Box3d::try_new(vertices[7]).is_ok()
+            && (0..8).all(|i| vertices[i] == box_vertex(vertices[7], i))
+            && polygons
+                .iter()
+                .zip(BOX_FACES.iter())
+                .all(|(p, f)| p.as_slice() == f.as_slice());
+        let unit_mass = if is_canonical_box {
+            crate::Shape3d::Box(Box3d {
+                half_extents: vertices[7],
+            })
+            .compute_mass_properties(1.0)
+        } else {
+            integrate(&vertices, &polygons)
+        };
         if unit_mass.mass <= 0.0 {
             return Err(DegenerateShape);
         }
-        let centroid = unit_mass.center;
+        let centroid = if is_canonical_box {
+            Vec3::ZERO
+        } else {
+            unit_mass.center
+        };
         let inscribed_radius = planes.iter().zip(&polygons).fold(f32::MAX, |r, (p, f)| {
             min_f32(r, p.normal.dot(vertices[f[0]] - centroid))
         });
@@ -289,6 +448,39 @@ impl ConvexHull3d {
     /// All directed edges, including twins.
     pub fn half_edges(&self) -> &[HullHalfEdge] {
         &self.half_edges
+    }
+    /// Dense undirected edge index per half-edge (`0..128` for `FastSimdSat` hulls).
+    pub fn edge_ids(&self) -> &[u8] {
+        &self.edge_ids
+    }
+    /// Iterates the ordered CCW vertex indices of `face_index` without allocation.
+    /// Returns an empty iterator if `face_index` is out of bounds.
+    pub fn face_vertex_indices(&self, face_index: usize) -> impl Iterator<Item = u16> + '_ {
+        let (mut edge, remaining) = self
+            .faces
+            .get(face_index)
+            .map_or((0u16, 0u16), |f| (f.first_edge, f.edge_count));
+        (0..remaining).map(move |_| {
+            let e = self.half_edges[edge as usize];
+            edge = e.next;
+            e.origin
+        })
+    }
+    /// Exports exact ordered CCW face vertex loops as flat `(face_indices, face_counts)`
+    /// suitable for [`Self::from_verified_topology`].
+    pub fn face_loops_flat(&self) -> (Vec<u16>, Vec<u16>) {
+        let mut indices = Vec::with_capacity(self.half_edges.len());
+        let mut counts = Vec::with_capacity(self.faces.len());
+        for face in &self.faces {
+            counts.push(face.edge_count);
+            let mut edge = face.first_edge;
+            for _ in 0..face.edge_count {
+                let e = self.half_edges[edge as usize];
+                indices.push(e.origin);
+                edge = e.next;
+            }
+        }
+        (indices, counts)
     }
     /// Volume centroid.
     pub fn centroid(&self) -> Vec3 {
