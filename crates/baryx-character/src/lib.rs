@@ -6,7 +6,8 @@
 //!
 //! ## Tick order
 //!
-//! Set platform targets first. Supply ground-relative velocity, run `extended_update`,
+//! Set platform targets first. Supply ground-relative velocity, run `extended_update` (or
+//! `extended_update_with` for character-vs-character peers and contact policy hooks),
 //! apply the ordered command stream, then step the world. Reuse the controller and
 //! buffers to retain sweep capacity. For deterministic replay, snapshot externally owned
 //! controllers alongside the world and notify them when shifting the origin.
@@ -73,4 +74,7 @@ pub use d2::*;
 #[cfg(feature = "3d")]
 pub use d3::*;
 #[cfg(any(feature = "2d", feature = "3d"))]
-pub use state::{CharacterContact, CharacterShapeId, GroundState, UpdateSettings};
+pub use state::{
+    CharacterContact, CharacterContactListener, CharacterContactSettings, CharacterShapeId,
+    DefaultContactListener, GroundState, MAX_ACTIVE_CONTACTS, SupportingPlane, UpdateSettings,
+};

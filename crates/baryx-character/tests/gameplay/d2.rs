@@ -228,7 +228,11 @@ fn exact_moving_platform_point_velocity_includes_angular_arm() {
         .unwrap();
     world.sync_queries();
     let start = Vec2::new(2., 0.82);
-    let mut player = CharacterVirtual2d::new(CharacterSettings2d::default(), start).unwrap();
+    let settings = CharacterSettings2d {
+        follow_platform_rotation: true,
+        ..Default::default()
+    };
+    let mut player = CharacterVirtual2d::new(settings.clone(), start).unwrap();
     let mut commands = CharacterCommandBuffer2d::new();
     walk(&mut player, &world, DT, Vec2::ZERO, &mut commands);
     let linear = Vec2::new(1.4, 0.2);
@@ -242,7 +246,7 @@ fn exact_moving_platform_point_velocity_includes_angular_arm() {
     assert_eq!(player.ground_velocity(), expected);
     let mut bytes = Vec::new();
     player.capture_state(&mut bytes);
-    let mut corrected = CharacterVirtual2d::new(CharacterSettings2d::default(), start).unwrap();
+    let mut corrected = CharacterVirtual2d::new(settings, start).unwrap();
     corrected.restore_state(&bytes).unwrap();
     let target = corrected.position() + Vec2::X * 0.001;
     let velocity = expected + Vec2::X;

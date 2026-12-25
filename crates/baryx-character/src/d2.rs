@@ -6,16 +6,20 @@ use crate::{
 };
 use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
 use baryx_2d::{
-    InternalEdgeRemovingCollector2d, OneWaySurface2d, QueryFilter2d, QueryView2d,
-    ShapeCastStatus2d, World2d, WorldShapeCastHit2d,
-    geom::{Capsule2d, Shape2d},
+    BackFaceMode2d, BodyWrite2d, CommandBuffer2d, InternalEdgeRemovingCollector2d, OneWaySurface2d,
+    QueryFilter2d, QueryView2d, ShapeCastOptions2d, ShapeCastStatus2d, ShapeDesc2d, World2d,
+    WorldShapeCastHit2d,
+    geom::{
+        Capsule2d, Circle2d, Shape2d, ShapeCastHit2d, cast_relative_2d, collide_shape_2d,
+        target_surface_2d,
+    },
 };
-use baryx_core::{extension::WorldExtension, solver_sets::BodyType};
+use baryx_core::{SensorMode, extension::WorldExtension, solver_sets::BodyType};
 use baryx_foundation::{
     error::PhysicsError,
     hash::CanonicalHasher,
     id::{BodyId, ShapeId},
-    math::{Rot2, Transform2, Vec2, atan2},
+    math::{DVec2, Rot2, Transform2, Vec2, atan2},
 };
 use core::{
     array,
@@ -23,32 +27,62 @@ use core::{
     sync::atomic::{AtomicU32, Ordering},
 };
 #[cfg(feature = "f64-world")]
-use {
-    baryx_2d::World2dF64,
-    baryx_foundation::math::{DVec2, WorldTransform2F64},
-};
+use {baryx_2d::World2dF64, baryx_foundation::math::WorldTransform2F64};
 
 /// Support classification for a 2D character.
 pub type GroundState2d = GroundState;
-/// Supporting contact in 2D, using the world's position precision.
+/// Contact in 2D, using the world's position precision.
 pub type CharacterContact2d<P = Vec2> = CharacterContact<Vec2, P>;
-/// Supporting contact in an f64 world.
+/// Contact in an f64 2D world.
 #[cfg(feature = "f64-world")]
 pub type CharacterContact2dF64 = CharacterContact2d<DVec2>;
 /// Per-tick stair and snap assists for 2D.
 pub type CharacterUpdateSettings2d = UpdateSettings;
+/// Local-space ground-support bounding plane in 2D.
+pub type SupportingPlane2d = SupportingPlane<Vec2>;
+
+/// Read-only peer snapshot for deterministic 2D character-vs-character collision.
+///
+/// Supply a slice sorted strictly ascending by `id` to [`CharacterVirtual2d::extended_update_with`]
+/// or [`CharacterVirtual2d::update_with`]. Peers whose `id` matches `self.peer_id()` are skipped.
+#[derive(Clone, Copy, Debug)]
+pub struct CharacterPeer2d<'a, P = Vec2> {
+    /// Stable unique peer identifier for deterministic tie-breaking and self-exclusion.
+    pub id: u64,
+    /// Active solid convex shape of the peer character.
+    pub shape: &'a Shape2d,
+    /// World position of the peer's collision shape (including any `shape_offset`).
+    pub position: P,
+    /// Normalized world orientation of the peer.
+    pub rotation: Rot2,
+    /// World linear velocity of the peer.
+    pub linear_velocity: Vec2,
+    /// Peer character padding in meters (combined with `self`'s padding).
+    pub padding: f32,
+    /// Peer virtual mass in kilograms.
+    pub mass: f32,
+}
+
+/// Read-only peer snapshot in an `f64` 2D world.
+#[cfg(feature = "f64-world")]
+pub type CharacterPeer2dF64<'a> = CharacterPeer2d<'a, DVec2>;
 
 character_settings!(
     CharacterSettings2d,
     Shape2d,
     Vec2,
     QueryFilter2d,
+    BackFaceMode2d,
     Shape2d::Capsule(Capsule2d {
         a: Vec2::new(0., -0.5),
         b: Vec2::new(0., 0.5),
         radius: 0.3
     }),
-    true
+    true,
+    /// Whether a platformer (`up != ZERO`) tilts its shape to match rotating platforms.
+    /// Defaults to `false` so 2D platformer capsules stay upright on seesaws (`P1-5`).
+    /// Top-down mode (`up == ZERO`) always follows platform rotation.
+    follow_platform_rotation: bool = false
 );
 
 /// One-way policies mirrored from the host's fixture registrations.
@@ -129,20 +163,26 @@ impl OneWaySurfaces2d {
     }
 }
 
-/// One capped, center-of-mass impulse for a dynamic body.
+/// One capped impulse applied at a world contact point on a dynamic 2D body.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CharacterImpulse2d<P = Vec2> {
-    /// Dynamic target.
+    /// Dynamic target body.
     pub body: BodyId,
-    /// Witness used to estimate the target's effective inverse mass.
+    /// World-space application point (induces linear and angular response).
     pub point: P,
     /// World-space linear impulse.
     pub impulse: Vec2,
 }
 
-/// Reusable ordered 2D push stream. Submit streams in stable producer order after releasing the view.
+/// Reusable ordered 2D character command stream (impulses, inner-body poses, and shape updates).
+///
+/// Both `CharacterCommandBuffer2d<P>` and [`baryx_2d::CommandBuffer2d<P>`] implement
+/// [`CharacterCommands2d<P>`] and may be passed directly to `update` / `extended_update` /
+/// `sync_inner_body`.
 pub struct CharacterCommandBuffer2d<P = Vec2> {
     impulses: Vec<CharacterImpulse2d<P>>,
+    poses: Vec<(BodyId, P, Rot2)>,
+    shape_updates: Vec<(BodyId, ShapeId, ShapeDesc2d)>,
 }
 
 impl<P> Default for CharacterCommandBuffer2d<P> {
@@ -156,17 +196,50 @@ impl<P> CharacterCommandBuffer2d<P> {
     pub const fn new() -> Self {
         Self {
             impulses: Vec::new(),
+            poses: Vec::new(),
+            shape_updates: Vec::new(),
         }
     }
 
-    /// Returns pushes in emission order. Each character emits at most one per target per tick.
+    /// Returns impulse writes in emission order.
     pub fn impulses(&self) -> &[CharacterImpulse2d<P>] {
         &self.impulses
+    }
+
+    /// Returns queued inner-body pose teleports in emission order.
+    pub fn poses(&self) -> &[(BodyId, P, Rot2)] {
+        &self.poses
+    }
+
+    /// Returns queued inner-body shape replacements in emission order.
+    pub fn shape_updates(&self) -> &[(BodyId, ShapeId, ShapeDesc2d)] {
+        &self.shape_updates
     }
 
     /// Clears submitted or abandoned commands without releasing their storage.
     pub fn clear(&mut self) {
         self.impulses.clear();
+        self.poses.clear();
+        self.shape_updates.clear();
+    }
+
+    /// Moves all recorded writes into an ordered [`CommandBuffer2d`] and clears `self`.
+    pub fn drain_into(&mut self, out: &mut CommandBuffer2d<P>)
+    where
+        P: Copy,
+    {
+        for push in self.impulses.drain(..) {
+            out.push(
+                push.body,
+                BodyWrite2d::ImpulseAtPoint(push.impulse, push.point),
+            );
+        }
+        for (body, pos, rot) in self.poses.drain(..) {
+            out.push(body, BodyWrite2d::Pose(pos, rot));
+        }
+        for (body, sid, desc) in self.shape_updates.drain(..) {
+            out.push(body, BodyWrite2d::SetShape(sid, desc));
+        }
     }
 }
 
@@ -174,8 +247,72 @@ impl<P> CharacterCommandBuffer2d<P> {
 #[cfg(feature = "f64-world")]
 pub type CharacterCommandBuffer2dF64 = CharacterCommandBuffer2d<DVec2>;
 
+mod sealed {
+    pub trait Sealed {}
+}
+
+/// Command sink accepted by 2D character updates and inner-body synchronization.
+///
+/// Implemented for both [`CharacterCommandBuffer2d<P>`] and [`baryx_2d::CommandBuffer2d<P>`].
+pub trait CharacterCommands2d<P>: sealed::Sealed {
+    /// Records an impulse at a world-space application point.
+    fn push_impulse_at_point(&mut self, body: BodyId, impulse: Vec2, point: P);
+    /// Records an inner-body pose update without synthetic velocity.
+    fn push_proxy_pose(&mut self, body: BodyId, position: P, rotation: Rot2);
+    /// Records an inner-body fixture replacement.
+    fn push_proxy_shape(&mut self, body: BodyId, shape: ShapeId, desc: ShapeDesc2d);
+}
+
+impl<P> sealed::Sealed for CharacterCommandBuffer2d<P> {}
+impl<P: Copy> CharacterCommands2d<P> for CharacterCommandBuffer2d<P> {
+    fn push_impulse_at_point(&mut self, body: BodyId, impulse: Vec2, point: P) {
+        self.impulses.push(CharacterImpulse2d {
+            body,
+            point,
+            impulse,
+        });
+    }
+
+    fn push_proxy_pose(&mut self, body: BodyId, position: P, rotation: Rot2) {
+        self.poses.push((body, position, rotation));
+    }
+
+    fn push_proxy_shape(&mut self, body: BodyId, shape: ShapeId, desc: ShapeDesc2d) {
+        self.shape_updates.push((body, shape, desc));
+    }
+}
+
+impl<P> sealed::Sealed for CommandBuffer2d<P> {}
+impl<P: Copy> CharacterCommands2d<P> for CommandBuffer2d<P> {
+    fn push_impulse_at_point(&mut self, body: BodyId, impulse: Vec2, point: P) {
+        self.push(body, BodyWrite2d::ImpulseAtPoint(impulse, point));
+    }
+
+    fn push_proxy_pose(&mut self, body: BodyId, position: P, rotation: Rot2) {
+        self.push(body, BodyWrite2d::Pose(position, rotation));
+    }
+
+    fn push_proxy_shape(&mut self, body: BodyId, shape: ShapeId, desc: ShapeDesc2d) {
+        self.push(body, BodyWrite2d::SetShape(shape, desc));
+    }
+}
+
 fn rotation_valid(rotation: Rot2) -> bool {
     (rotation.cos * rotation.cos + rotation.sin * rotation.sin - 1.).abs() <= 1e-4
+}
+
+fn validate_rotation(rotation: Rot2) -> Result<Rot2> {
+    finite(rotation.is_finite())?;
+    check(rotation_valid(rotation))?;
+    Ok(rotation.normalize())
+}
+
+fn rotation_distance(a: Rot2, b: Rot2) -> f32 {
+    let rel = Rot2 {
+        cos: a.cos * b.cos + a.sin * b.sin,
+        sin: a.cos * b.sin - a.sin * b.cos,
+    };
+    atan2(rel.sin, rel.cos).abs()
 }
 
 impl Rotation<Vec2> for Rot2 {
@@ -229,6 +366,129 @@ fn bottom(shape: &Shape2d, rotation: Rot2, up: Vec2) -> f32 {
         .y
 }
 
+fn mid_up(shape: &Shape2d, rotation: Rot2, up: Vec2) -> f32 {
+    let up_frame = align_up(up);
+    let local_rotation = (Rot2 {
+        cos: up_frame.cos,
+        sin: -up_frame.sin,
+    } * rotation)
+        .normalize();
+    let aabb = shape.compute_aabb(Transform2 {
+        p: Vec2::ZERO,
+        q: local_rotation,
+    });
+    (aabb.min.y + aabb.max.y) * 0.5
+}
+
+fn shape_radius_2d(shape: &Shape2d) -> f32 {
+    match shape.primitive() {
+        Shape2d::Circle(c) => c.radius,
+        Shape2d::Capsule(c) => c.radius + (c.b - c.a).length() * 0.5,
+        _ => {
+            let aabb = shape.compute_aabb(Transform2::default());
+            (aabb.max - aabb.min).length() * 0.5
+        }
+    }
+}
+
+fn inflate_shape_2d(shape: &Shape2d, extra: f32) -> Shape2d {
+    if extra <= 0. {
+        return shape.clone();
+    }
+    match shape.primitive() {
+        Shape2d::Circle(c) => Shape2d::Circle(Circle2d {
+            center: c.center,
+            radius: c.radius + extra,
+        }),
+        Shape2d::Capsule(c) => Shape2d::Capsule(Capsule2d {
+            a: c.a,
+            b: c.b,
+            radius: c.radius + extra,
+        }),
+        Shape2d::Box(b) => {
+            let mut poly = b.to_polygon();
+            poly.radius += extra;
+            Shape2d::Polygon(poly)
+        }
+        Shape2d::Polygon(p) => {
+            let mut poly = *p;
+            poly.radius += extra;
+            Shape2d::Polygon(poly)
+        }
+        _ => shape.clone(),
+    }
+}
+
+fn merge_proxy_filter_2d(
+    mut filter: QueryFilter2d,
+    proxy: Option<BodyId>,
+) -> (QueryFilter2d, Option<BodyId>) {
+    let mut overflow_excluded = None;
+    if let Some(proxy_id) = proxy {
+        // Exclude BOTH proxy and user exclude_body BEFORE narrowphase and InternalEdgeRemovingCollector2d (CPR-P1-11).
+        if filter.exclude_body.is_none() || filter.exclude_body == Some(proxy_id) {
+            filter.exclude_body = Some(proxy_id);
+        } else if filter.excluded_bodies.contains(&Some(proxy_id)) {
+            // Already excluded inline.
+        } else if let Some(slot) = filter.excluded_bodies.iter_mut().find(|s| s.is_none()) {
+            *slot = Some(proxy_id);
+        } else {
+            overflow_excluded = filter.exclude_body;
+            filter.exclude_body = Some(proxy_id);
+        }
+    }
+    (filter, overflow_excluded)
+}
+
+fn conveyor_velocity_2d(world: &World2d, contact: CharacterContact<Vec2, impl Copy>) -> Vec2 {
+    if contact.peer.is_some() {
+        return Vec2::ZERO;
+    }
+    let Some(desc) = world.shape(contact.shape) else {
+        return Vec2::ZERO;
+    };
+    if desc.tangent_speed == 0. || !desc.tangent_speed.is_finite() {
+        return Vec2::ZERO;
+    }
+    let n = contact.surface_normal.normalize_or_zero();
+    if n == Vec2::ZERO {
+        return Vec2::ZERO;
+    }
+    // Matches crates/baryx-2d/src/solver.rs:930 (`t = (n.y, -n.x)`).
+    (Vec2::new(n.y, -n.x) * desc.tangent_speed).flush_subnormal()
+}
+
+fn validate_peers_2d<P: Position<Vec2>>(peers: &[CharacterPeer2d<'_, P>]) -> Result {
+    let mut prev_id: Option<u64> = None;
+    for peer in peers {
+        if let Some(prev) = prev_id {
+            if peer.id == prev {
+                return Err(PhysicsError::DuplicateOrderKey);
+            }
+            check(peer.id > prev)?;
+        }
+        prev_id = Some(peer.id);
+        finite(
+            Position::finite(peer.position)
+                && peer.rotation.is_finite()
+                && peer.linear_velocity.is_finite()
+                && peer.padding.is_finite()
+                && peer.mass.is_finite(),
+        )?;
+        check(
+            rotation_valid(peer.rotation)
+                && peer.padding >= 0.
+                && peer.mass > 0.
+                && !matches!(
+                    peer.shape.primitive(),
+                    Shape2d::Segment(_) | Shape2d::ChainSegment(_)
+                ),
+        )?;
+        peer.shape.validate()?;
+    }
+    Ok(())
+}
+
 fn profile(shape: Shape2d) -> Result<Profile<Shape2d>> {
     shape.validate()?;
     let bounds = shape.compute_aabb(Transform2::default());
@@ -271,13 +531,15 @@ fn profile(shape: Shape2d) -> Result<Profile<Shape2d>> {
     })
 }
 
-fn lift<P: Copy>(hit: WorldShapeCastHit2d<P>) -> Hit<Vec2, P> {
+fn lift<P: Copy>(world: &World2d, hit: WorldShapeCastHit2d<P>) -> Hit<Vec2, P> {
+    let is_sensor = world.shape(hit.shape).is_some_and(|desc| desc.is_sensor);
     Hit {
         fraction: hit.fraction,
         status: hit.status.into(),
         contact: CharacterContact {
             body: hit.body,
             shape: hit.shape,
+            peer: None,
             subshape: hit.subshape,
             material: u32::from(hit.material),
             position: hit.witness_target,
@@ -285,6 +547,10 @@ fn lift<P: Copy>(hit: WorldShapeCastHit2d<P>) -> Hit<Vec2, P> {
             surface_normal: hit.surface_normal,
             velocity: Vec2::ZERO,
             separation: hit.separation,
+            is_sensor,
+            can_push_character: !is_sensor,
+            can_receive_impulses: !is_sensor,
+            had_collision: false,
         },
     }
 }
@@ -306,7 +572,7 @@ impl<P> Default for QueryScratch2d<P> {
 }
 
 macro_rules! bind_scene {
-    ($owner:ident, $scene:ident, $query:ident, $id:expr, $passages:ident) => {{
+    ($owner:ident, $scene:ident, $query:ident, $id:expr, $rotation:expr, $cfg:expr, $passages:ident, $peers:expr) => {{
         let shape = &$owner
             .profiles
             .get($id.0 as usize)
@@ -314,23 +580,33 @@ macro_rules! bind_scene {
             .shape;
         let bounds = shape.compute_aabb(Transform2 {
             p: Vec2::ZERO,
-            q: $owner.rotation,
+            q: $rotation,
         });
         let radius = (bounds.max - bounds.min).length() * 0.5;
-        let mut filter = $owner.filter;
-        filter.exclude_body = $owner.proxy.or($owner.filter.exclude_body);
+        let (effective_filter, overflow_excluded) =
+            merge_proxy_filter_2d($owner.filter, $owner.proxy);
+        let solid_filter = QueryFilter2d {
+            sensor_mode: SensorMode::Exclude,
+            ..effective_filter
+        };
         $scene {
             query: $query,
             shape,
-            rotation: $owner.rotation,
-            start_rotation: $owner.rotation,
-            filter,
-            excluded: $owner.filter.exclude_body,
+            rotation: $rotation,
+            start_rotation: $rotation,
+            shape_offset: $cfg.shape_offset,
+            filter: effective_filter,
+            solid_filter,
+            back_face_mode: $owner.back_face_mode,
+            follow_platform_rotation: $owner.follow_platform_rotation,
+            overflow_excluded,
             scratch: &mut $owner.query_scratch,
             surfaces: &$owner.surfaces,
             ignored: $owner.ignored_surface,
             passages: &mut $owner.$passages,
-            margin: $owner.cfg.margin(),
+            peers: $peers,
+            self_peer_id: $owner.peer_id,
+            margin: $cfg.margin(),
             radius,
         }
     }};
@@ -340,6 +616,7 @@ trait Position2dWords: Position<Vec2> {
     fn to_words(self) -> [u32; 4];
     fn from_words(words: [u32; 4]) -> Self;
     fn subtract_vec2(self, delta: Vec2) -> Self;
+    fn difference_dvec2(self, origin: Self) -> DVec2;
 }
 
 impl Position2dWords for Vec2 {
@@ -353,6 +630,13 @@ impl Position2dWords for Vec2 {
 
     fn subtract_vec2(self, delta: Vec2) -> Self {
         self - delta
+    }
+
+    fn difference_dvec2(self, origin: Self) -> DVec2 {
+        DVec2::new(
+            f64::from(self.x) - f64::from(origin.x),
+            f64::from(self.y) - f64::from(origin.y),
+        )
     }
 }
 
@@ -374,19 +658,78 @@ impl Position2dWords for DVec2 {
     fn subtract_vec2(self, delta: Vec2) -> Self {
         self - Self::from(delta)
     }
+
+    fn difference_dvec2(self, origin: Self) -> DVec2 {
+        self - origin
+    }
 }
 
-const SHARED_2D_WORDS: usize = 36;
+const CONTACT_2D_WORDS: usize = 21;
+const SHARED_2D_HEADER_WORDS: usize = 59;
+const MIN_SHARED_SURFACES: usize = 64;
+
+fn write_contact_2d<P: Position2dWords>(w: &mut AtomicWriter<'_>, c: CharacterContact<Vec2, P>) {
+    w.wide(c.body.raw());
+    w.wide(c.shape.raw());
+    w.word(u32::from(c.peer.is_some()));
+    w.wide(c.peer.unwrap_or(0));
+    w.word(c.subshape);
+    w.word(c.material);
+    for word in c.position.to_words() {
+        w.word(word);
+    }
+    for v in [c.normal, c.surface_normal, c.velocity] {
+        w.word(v.x.to_bits());
+        w.word(v.y.to_bits());
+    }
+    w.word(c.separation.to_bits());
+    w.word(c.flags_bits());
+}
+
+fn read_contact_2d<P: Position2dWords>(r: &mut AtomicReader<'_>) -> CharacterContact<Vec2, P> {
+    let body = read_body(r.wide());
+    let shape = read_shape(r.wide());
+    let has_peer = r.word();
+    let peer_raw = r.wide();
+    let peer = (has_peer != 0).then_some(peer_raw);
+    let subshape = r.word();
+    let material = r.word();
+    let position = P::from_words([r.word(), r.word(), r.word(), r.word()]);
+    let mut get_vec = || Vec2::new(f32::from_bits(r.word()), f32::from_bits(r.word()));
+    let normal = get_vec();
+    let surface_normal = get_vec();
+    let velocity = get_vec();
+    let separation = f32::from_bits(r.word());
+    let flags = r.word();
+    CharacterContact {
+        body,
+        shape,
+        peer,
+        subshape,
+        material,
+        position,
+        normal,
+        surface_normal,
+        velocity,
+        separation,
+        is_sensor: flags & CONTACT_FLAG_SENSOR != 0,
+        can_push_character: flags & CONTACT_FLAG_CAN_PUSH != 0,
+        can_receive_impulses: flags & CONTACT_FLAG_CAN_RECEIVE != 0,
+        had_collision: flags & CONTACT_FLAG_HAD_COLLISION != 0,
+    }
+}
 
 struct Shared2d<P> {
     extension_id: u32,
-    cfg: Tuning<Vec2>,
+    static_cfg: StaticConfig,
     config_digest: [u8; 32],
-    surface_digest: [u8; 32],
-    surface_shapes: Box<[ShapeId]>,
+    surface_digest: [AtomicU32; 8],
+    surface_count: AtomicU32,
+    surface_shapes: Box<[[AtomicU32; 2]]>,
     local_origin_shift: bool,
     lock: SpinLock,
-    words: [AtomicU32; SHARED_2D_WORDS],
+    words: [AtomicU32; SHARED_2D_HEADER_WORDS],
+    active_words: Box<[AtomicU32]>,
     passages_len: AtomicU32,
     passages: Box<[AtomicU32]>,
     profiles: AtomicProfiles,
@@ -397,7 +740,7 @@ impl<P: Position2dWords> Shared2d<P> {
     #[allow(clippy::too_many_arguments)]
     fn new(
         extension_id: u32,
-        cfg: Tuning<Vec2>,
+        static_cfg: StaticConfig,
         config_digest: [u8; 32],
         surface_digest: [u8; 32],
         surfaces: &OneWaySurfaces2d,
@@ -406,15 +749,18 @@ impl<P: Position2dWords> Shared2d<P> {
         rotation: Rot2,
         ignored: Option<Surface>,
         passages: &[Surface],
+        active: &[CharacterContact<Vec2, P>],
         profiles: &[Profile<Shape2d>],
     ) -> Result<Self> {
-        let surface_count = surfaces.entries.len();
+        let surface_cap = surfaces.entries.len().max(MIN_SHARED_SURFACES);
         let mut surface_shapes = Vec::new();
         surface_shapes
-            .try_reserve_exact(surface_count)
+            .try_reserve_exact(surface_cap)
             .map_err(|_| PhysicsError::CapacityExceeded)?;
-        surface_shapes.extend(surfaces.entries.iter().map(|&(shape, _)| shape));
-        let passage_words_len = surface_count
+        for _ in 0..surface_cap {
+            surface_shapes.push([AtomicU32::new(0), AtomicU32::new(0)]);
+        }
+        let passage_words_len = surface_cap
             .checked_mul(4)
             .ok_or(PhysicsError::CapacityExceeded)?;
         let mut passage_words = Vec::new();
@@ -424,28 +770,79 @@ impl<P: Position2dWords> Shared2d<P> {
         for _ in 0..passage_words_len {
             passage_words.push(AtomicU32::new(0));
         }
+        let total_active_words = MAX_ACTIVE_CONTACTS * CONTACT_2D_WORDS;
+        let mut active_storage = Vec::new();
+        active_storage
+            .try_reserve_exact(total_active_words)
+            .map_err(|_| PhysicsError::CapacityExceeded)?;
+        for _ in 0..total_active_words {
+            active_storage.push(AtomicU32::new(0));
+        }
+        let digest_words = array::from_fn(|_| AtomicU32::new(0));
+        write_digest_words(&digest_words, surface_digest);
+        for (slot, &(shape, _)) in surface_shapes.iter().zip(&surfaces.entries) {
+            let [lo, hi] = split_u64(shape.raw());
+            slot[0].store(lo, Ordering::Relaxed);
+            slot[1].store(hi, Ordering::Relaxed);
+        }
         let shared = Self {
             extension_id,
-            cfg,
+            static_cfg,
             config_digest,
-            surface_digest,
+            surface_digest: digest_words,
+            surface_count: AtomicU32::new(surfaces.entries.len() as u32),
             surface_shapes: surface_shapes.into_boxed_slice(),
             local_origin_shift,
             lock: SpinLock::new(),
             words: array::from_fn(|_| AtomicU32::new(0)),
+            active_words: active_storage.into_boxed_slice(),
             passages_len: AtomicU32::new(0),
             passages: passage_words.into_boxed_slice(),
             profiles: AtomicProfiles::new(profiles)?,
             _marker: PhantomData,
         };
-        shared.store(state, rotation, ignored, passages);
+        shared.store(state, rotation, ignored, passages, active);
         Ok(shared)
     }
 
-    fn has_surface(&self, shape: ShapeId) -> bool {
-        self.surface_shapes
-            .binary_search_by_key(&shape.raw(), |entry| entry.raw())
-            .is_ok()
+    fn has_surface_locked(&self, shape: ShapeId) -> bool {
+        let count = self.surface_count.load(Ordering::Relaxed) as usize;
+        let target = shape.raw();
+        let mut lo = 0usize;
+        let mut hi = count;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let raw = join_u64(
+                self.surface_shapes[mid][0].load(Ordering::Relaxed),
+                self.surface_shapes[mid][1].load(Ordering::Relaxed),
+            );
+            if raw == target {
+                return true;
+            }
+            if raw < target {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        false
+    }
+
+    fn update_surfaces(&self, surfaces: &OneWaySurfaces2d, digest: [u8; 32]) -> Result {
+        let _guard = self.lock.lock();
+        if surfaces.entries.len() > self.surface_shapes.len() {
+            return Err(PhysicsError::CapacityExceeded);
+        }
+        write_digest_words(&self.surface_digest, digest);
+        self.surface_count
+            .store(surfaces.entries.len() as u32, Ordering::Relaxed);
+        for (slot, &(shape, _)) in self.surface_shapes.iter().zip(&surfaces.entries) {
+            let [lo, hi] = split_u64(shape.raw());
+            slot[0].store(lo, Ordering::Relaxed);
+            slot[1].store(hi, Ordering::Relaxed);
+        }
+        self.passages_len.store(0, Ordering::Relaxed);
+        Ok(())
     }
 
     fn store_header_locked(
@@ -453,6 +850,7 @@ impl<P: Position2dWords> Shared2d<P> {
         state: Runtime<Vec2, P>,
         rotation: Rot2,
         ignored: Option<Surface>,
+        active: &[CharacterContact<Vec2, P>],
     ) {
         let mut w = AtomicWriter::new(&self.words);
         let put_vec = |w: &mut AtomicWriter<'_>, v: Vec2| {
@@ -473,23 +871,40 @@ impl<P: Position2dWords> Shared2d<P> {
         w.word(state.profile.0);
         if let Some(contact) = state.support {
             w.word(1);
-            w.wide(contact.body.raw());
-            w.wide(contact.shape.raw());
-            w.word(contact.subshape);
-            w.word(contact.material);
-            put_pos(&mut w, contact.position);
-            put_vec(&mut w, contact.normal);
-            put_vec(&mut w, contact.surface_normal);
-            put_vec(&mut w, contact.velocity);
-            w.word(contact.separation.to_bits());
+            write_contact_2d(&mut w, contact);
         } else {
-            w.zeros(18);
+            w.zeros(1 + CONTACT_2D_WORDS);
         }
         w.surface_opt(state.departed);
+        put_vec(&mut w, state.params.up);
+        w.word(state.params.slope_cos.to_bits());
+        w.word(state.params.mass.to_bits());
+        w.word(state.params.max_strength.to_bits());
+        put_vec(&mut w, state.params.shape_offset);
+        if let Some(plane) = state.params.supporting_volume {
+            w.word(1);
+            put_vec(&mut w, plane.normal);
+            w.word(plane.offset.to_bits());
+        } else {
+            w.zeros(4);
+        }
+        put_vec(&mut w, state.params.step_up);
+        put_vec(&mut w, state.params.step_extra);
+        put_vec(&mut w, state.params.snap);
+        w.word(state.flags_bits());
+        let count = active.len().min(MAX_ACTIVE_CONTACTS);
+        w.word(count as u32);
         w.finish();
+
+        for (index, &contact) in active[..count].iter().enumerate() {
+            let base = index * CONTACT_2D_WORDS;
+            let mut cw = AtomicWriter::new(&self.active_words[base..base + CONTACT_2D_WORDS]);
+            write_contact_2d(&mut cw, contact);
+            cw.finish();
+        }
     }
 
-    fn load_header_locked(&self) -> (Runtime<Vec2, P>, Rot2, Option<Surface>) {
+    fn load_header_locked(&self) -> (Runtime<Vec2, P>, Rot2, Option<Surface>, usize) {
         let mut r = AtomicReader::new(&self.words);
         let get_vec = |r: &mut AtomicReader<'_>| {
             Vec2::new(f32::from_bits(r.word()), f32::from_bits(r.word()))
@@ -506,22 +921,30 @@ impl<P: Position2dWords> Shared2d<P> {
         let ground = decode_ground(r.word());
         let profile = CharacterShapeId(r.word());
         let support = if r.word() != 0 {
-            Some(CharacterContact {
-                body: read_body(r.wide()),
-                shape: read_shape(r.wide()),
-                subshape: r.word(),
-                material: r.word(),
-                position: get_pos(&mut r),
-                normal: get_vec(&mut r),
-                surface_normal: get_vec(&mut r),
-                velocity: get_vec(&mut r),
-                separation: f32::from_bits(r.word()),
-            })
+            Some(read_contact_2d(&mut r))
         } else {
-            r.skip(17);
+            r.skip(CONTACT_2D_WORDS);
             None
         };
         let departed = r.surface_opt();
+        let up = get_vec(&mut r);
+        let slope_cos = f32::from_bits(r.word());
+        let mass = f32::from_bits(r.word());
+        let max_strength = f32::from_bits(r.word());
+        let shape_offset = get_vec(&mut r);
+        let supporting_volume = if r.word() != 0 {
+            let normal = get_vec(&mut r);
+            let offset = f32::from_bits(r.word());
+            Some(SupportingPlane { normal, offset })
+        } else {
+            r.skip(3);
+            None
+        };
+        let step_up = get_vec(&mut r);
+        let step_extra = get_vec(&mut r);
+        let snap = get_vec(&mut r);
+        let flags = r.word();
+        let active_count = (r.word() as usize).min(MAX_ACTIVE_CONTACTS);
         r.finish();
         (
             Runtime {
@@ -531,10 +954,32 @@ impl<P: Position2dWords> Shared2d<P> {
                 support,
                 profile,
                 departed,
+                params: DynamicTuning {
+                    up,
+                    slope_cos,
+                    mass,
+                    max_strength,
+                    shape_offset,
+                    supporting_volume,
+                    step_up,
+                    step_extra,
+                    snap,
+                },
+                max_hits_exceeded: flags & RUNTIME_FLAG_MAX_HITS_EXCEEDED != 0,
+                proxy_shape_dirty: flags & RUNTIME_FLAG_PROXY_SHAPE_DIRTY != 0,
             },
             rotation,
             ignored,
+            active_count,
         )
+    }
+
+    fn load_active_contact_locked(&self, index: usize) -> CharacterContact<Vec2, P> {
+        let base = index * CONTACT_2D_WORDS;
+        let mut r = AtomicReader::new(&self.active_words[base..base + CONTACT_2D_WORDS]);
+        let c = read_contact_2d(&mut r);
+        r.finish();
+        c
     }
 
     fn load_passage_locked(&self, index: usize) -> Surface {
@@ -551,7 +996,8 @@ impl<P: Position2dWords> Shared2d<P> {
     }
 
     fn store_passages_locked(&self, passages: &[Surface]) {
-        let count = passages.len().min(self.surface_shapes.len());
+        let cap = self.surface_count.load(Ordering::Relaxed) as usize;
+        let count = passages.len().min(cap);
         self.passages_len.store(count as u32, Ordering::Relaxed);
         for (index, surface) in passages[..count].iter().enumerate() {
             let base = index * 4;
@@ -566,21 +1012,27 @@ impl<P: Position2dWords> Shared2d<P> {
 
     fn load_header(&self) -> (Runtime<Vec2, P>, Rot2, Option<Surface>) {
         let _guard = self.lock.lock();
-        self.load_header_locked()
+        let (state, rotation, ignored, _) = self.load_header_locked();
+        (state, rotation, ignored)
     }
 
     fn load_full(
         &self,
         passages_out: &mut Vec<Surface>,
+        active_out: &mut Vec<CharacterContact<Vec2, P>>,
     ) -> (Runtime<Vec2, P>, Rot2, Option<Surface>) {
         let _guard = self.lock.lock();
-        let header = self.load_header_locked();
+        let (state, rotation, ignored, active_count) = self.load_header_locked();
         let count = self.passages_len.load(Ordering::Relaxed) as usize;
         passages_out.clear();
         for index in 0..count {
             passages_out.push(self.load_passage_locked(index));
         }
-        header
+        active_out.clear();
+        for index in 0..active_count {
+            active_out.push(self.load_active_contact_locked(index));
+        }
+        (state, rotation, ignored)
     }
 
     fn store(
@@ -589,9 +1041,10 @@ impl<P: Position2dWords> Shared2d<P> {
         rotation: Rot2,
         ignored: Option<Surface>,
         passages: &[Surface],
+        active: &[CharacterContact<Vec2, P>],
     ) {
         let _guard = self.lock.lock();
-        self.store_header_locked(state, rotation, ignored);
+        self.store_header_locked(state, rotation, ignored, active);
         self.store_passages_locked(passages);
     }
 
@@ -603,15 +1056,36 @@ impl<P: Position2dWords> Shared2d<P> {
 
     fn write_state(&self, out: &mut impl Write) {
         let _guard = self.lock.lock();
-        let (state, rotation, ignored) = self.load_header_locked();
+        let (state, rotation, ignored, active_count) = self.load_header_locked();
         let count = self.passages_len.load(Ordering::Relaxed) as usize;
+        let mut active_buf = [CharacterContact {
+            body: BodyId::NULL,
+            shape: ShapeId::NULL,
+            peer: None,
+            subshape: 0,
+            material: 0,
+            position: P::default(),
+            normal: Vec2::ZERO,
+            surface_normal: Vec2::ZERO,
+            velocity: Vec2::ZERO,
+            separation: 0.,
+            is_sensor: false,
+            can_push_character: false,
+            can_receive_impulses: false,
+            had_collision: false,
+        }; MAX_ACTIVE_CONTACTS];
+        for (i, slot) in active_buf[..active_count].iter_mut().enumerate() {
+            *slot = self.load_active_contact_locked(i);
+        }
         out.word(STATE_VERSION);
         out.signature(self.config_digest);
-        out.signature(self.surface_digest);
+        out.signature(read_digest_words(&self.surface_digest));
         out.float(rotation.cos);
         out.float(rotation.sin);
         Surface::write_optional(ignored, out);
-        state.write_with(out, |id| self.profiles.digest_locked(id).unwrap_or([0; 32]));
+        state.write_with(out, &active_buf[..active_count], |id| {
+            self.profiles.digest_locked(id).unwrap_or([0; 32])
+        });
         out.wide(count as u64);
         for index in 0..count {
             self.load_passage_locked(index).write(out);
@@ -620,16 +1094,35 @@ impl<P: Position2dWords> Shared2d<P> {
 
     fn read_state(&self, bytes: &[u8]) -> Result {
         let _guard = self.lock.lock();
-        let (state, rotation, ignored, count, passages_bytes) = parse_state_2d(
+        let surface_digest = read_digest_words(&self.surface_digest);
+        let surface_count = self.surface_count.load(Ordering::Relaxed) as usize;
+        let mut active_buf = [CharacterContact {
+            body: BodyId::NULL,
+            shape: ShapeId::NULL,
+            peer: None,
+            subshape: 0,
+            material: 0,
+            position: P::default(),
+            normal: Vec2::ZERO,
+            surface_normal: Vec2::ZERO,
+            velocity: Vec2::ZERO,
+            separation: 0.,
+            is_sensor: false,
+            can_push_character: false,
+            can_receive_impulses: false,
+            had_collision: false,
+        }; MAX_ACTIVE_CONTACTS];
+        let (state, rotation, ignored, active_count, count, passages_bytes) = parse_state_2d_array(
             bytes,
             self.config_digest,
-            self.surface_digest,
-            self.cfg,
-            self.surface_shapes.len(),
-            |shape| self.has_surface(shape),
+            surface_digest,
+            self.static_cfg,
+            surface_count,
+            |shape| self.has_surface_locked(shape),
             |id| self.profiles.digest_locked(id),
+            &mut active_buf,
         )?;
-        self.store_header_locked(state, rotation, ignored);
+        self.store_header_locked(state, rotation, ignored, &active_buf[..active_count]);
         self.passages_len.store(count as u32, Ordering::Relaxed);
         let mut cursor = Read(passages_bytes);
         for index in 0..count {
@@ -650,9 +1143,32 @@ impl<P: Position2dWords> Shared2d<P> {
         finite(delta.is_finite())?;
         if self.local_origin_shift {
             let _guard = self.lock.lock();
-            let (mut state, rotation, ignored) = self.load_header_locked();
+            let (mut state, rotation, ignored, active_count) = self.load_header_locked();
+            let mut active_buf = [CharacterContact {
+                body: BodyId::NULL,
+                shape: ShapeId::NULL,
+                peer: None,
+                subshape: 0,
+                material: 0,
+                position: P::default(),
+                normal: Vec2::ZERO,
+                surface_normal: Vec2::ZERO,
+                velocity: Vec2::ZERO,
+                separation: 0.,
+                is_sensor: false,
+                can_push_character: false,
+                can_receive_impulses: false,
+                had_collision: false,
+            }; MAX_ACTIVE_CONTACTS];
+            for (i, slot) in active_buf[..active_count].iter_mut().enumerate() {
+                let mut c = self.load_active_contact_locked(i);
+                let shifted = c.position.subtract_vec2(delta);
+                finite(Position::finite(shifted))?;
+                c.position = shifted;
+                *slot = c;
+            }
             state.rebase(|p| p.subtract_vec2(delta))?;
-            self.store_header_locked(state, rotation, ignored);
+            self.store_header_locked(state, rotation, ignored, &active_buf[..active_count]);
         }
         Ok(())
     }
@@ -688,16 +1204,24 @@ impl<P: Position2dWords> WorldExtension for CharacterExtension2d<P> {
     }
 }
 
-#[allow(clippy::type_complexity)]
-fn parse_state_2d<P: Position<Vec2>>(
-    bytes: &[u8],
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
+fn parse_state_2d_array<'a, P: Position<Vec2>>(
+    bytes: &'a [u8],
     config_digest: [u8; 32],
     surface_digest: [u8; 32],
-    cfg: Tuning<Vec2>,
+    static_cfg: StaticConfig,
     surface_count: usize,
     has_surface: impl Fn(ShapeId) -> bool,
     digest_of: impl Fn(CharacterShapeId) -> Option<[u8; 32]>,
-) -> Result<(Runtime<Vec2, P>, Rot2, Option<Surface>, usize, &[u8])> {
+    active_buf: &mut [CharacterContact<Vec2, P>; MAX_ACTIVE_CONTACTS],
+) -> Result<(
+    Runtime<Vec2, P>,
+    Rot2,
+    Option<Surface>,
+    usize,
+    usize,
+    &'a [u8],
+)> {
     let mut input = Read(bytes);
     input.read_header(config_digest)?;
     check(input.take::<32>()? == surface_digest)?;
@@ -707,7 +1231,70 @@ fn parse_state_2d<P: Position<Vec2>>(
     };
     check(rotation_valid(rotation))?;
     let ignored = Surface::read_optional(&mut input)?;
-    let state = Runtime::<Vec2, P>::read_with(&mut input, digest_of, cfg)?;
+    let params = DynamicTuning::<Vec2>::read(&mut input, true)?;
+    let cfg = Tuning::from_parts(static_cfg, params);
+    let flags = input.word()?;
+    check(flags & !RUNTIME_FLAG_ALL == 0)?;
+    let max_hits_exceeded = flags & RUNTIME_FLAG_MAX_HITS_EXCEEDED != 0;
+    let proxy_shape_dirty = flags & RUNTIME_FLAG_PROXY_SHAPE_DIRTY != 0;
+    let position = P::read(&mut input)?;
+    let velocity = <Vec2 as Vector>::read(&mut input)?;
+    let ground = match input.word()? {
+        0 => GroundState::OnGround,
+        1 => GroundState::OnSteepGround,
+        2 => GroundState::NotSupported,
+        3 => GroundState::InAir,
+        _ => return Err(PhysicsError::InvalidParameter),
+    };
+    let profile = CharacterShapeId(input.word()?);
+    let signature = input.take::<32>()?;
+    check(digest_of(profile).is_some_and(|expected| expected == signature))?;
+    let support = if matches!(ground, GroundState::OnGround | GroundState::OnSteepGround) {
+        let contact = CharacterContact::<Vec2, P>::read(&mut input)?;
+        check(
+            !contact.is_sensor
+                && contact.normal.dot(cfg.up) > 1e-3
+                && contact.surface_normal.dot(cfg.up) > 1e-3
+                && cfg.in_support_band(contact.separation),
+        )?;
+        Some(contact)
+    } else {
+        None
+    };
+    let departed = Surface::read_optional(&mut input)?;
+    check(departed.is_none() || support.is_none())?;
+    let active_count = input.word()? as usize;
+    check(active_count <= MAX_ACTIVE_CONTACTS)?;
+    let mut last_key = None;
+    let mut solid_active = 0usize;
+    for slot in active_buf[..active_count].iter_mut() {
+        let contact = CharacterContact::<Vec2, P>::read(&mut input)?;
+        let key = contact.identity_key();
+        check(last_key.is_none_or(|prev| prev < key))?;
+        last_key = Some(key);
+        if !contact.is_sensor {
+            solid_active += 1;
+        }
+        *slot = contact;
+    }
+    if let Some(contact) = support {
+        if ground == GroundState::OnSteepGround {
+            check(cfg.steep(contact.surface_normal))?;
+        } else {
+            check(!cfg.steep(contact.surface_normal) || solid_active >= 2)?;
+        }
+    }
+    let state = Runtime {
+        position,
+        velocity,
+        ground,
+        support,
+        profile,
+        departed,
+        params,
+        max_hits_exceeded,
+        proxy_shape_dirty,
+    };
     let allowed = |shape| {
         state.support.is_none_or(|contact| contact.shape != shape)
             && state.departed.is_none_or(|surface| surface.shape != shape)
@@ -729,21 +1316,34 @@ fn parse_state_2d<P: Position<Vec2>>(
     }
     finite((state.velocity + state.carry()).is_finite())?;
     check(input.0.is_empty())?;
-    Ok((state, rotation, ignored, count, passages_bytes))
+    Ok((
+        state,
+        rotation,
+        ignored,
+        active_count,
+        count,
+        passages_bytes,
+    ))
 }
 
 macro_rules! controller2d {
     ($controller:ident, $scene:ident, $world:ty, $point:ty, $transform:ident, $local:expr, $id:expr, $doc:literal) => {
         #[doc = $doc]
         /// Use an up axis for a platformer or a zero up vector and zero gravity for top-down sliding.
-        /// The host owns any optional proxy body and is responsible for publishing its transform.
+        /// For an optional kinematic proxy, both [`CharacterCommandBuffer2d`] and [`CommandBuffer2d`]
+        /// emit `Pose` and `SetShape` updates alongside `ImpulseAtPoint` pushes.
         pub struct $controller {
-            cfg: Tuning<Vec2>,
+            static_cfg: StaticConfig,
             filter: QueryFilter2d,
+            back_face_mode: BackFaceMode2d,
+            follow_platform_rotation: bool,
             proxy: Option<BodyId>,
+            proxy_shape: Option<ShapeId>,
+            peer_id: Option<u64>,
             config_digest: [u8; 32],
             state: Runtime<Vec2, $point>,
             rotation: Rot2,
+            active_contacts: ActiveContacts<Vec2, $point>,
             profiles: Vec<Profile<Shape2d>>,
             surfaces: OneWaySurfaces2d,
             surface_digest: [u8; 32],
@@ -759,19 +1359,28 @@ macro_rules! controller2d {
         impl Clone for $controller {
             fn clone(&self) -> Self {
                 let mut passages = Vec::new();
+                let mut active_contacts = ActiveContacts::new();
                 let (state, rotation, ignored_surface) = if let Some(shared) = &self.shared {
-                    shared.load_full(&mut passages)
+                    shared.load_full(&mut passages, &mut active_contacts.entries)
                 } else {
                     passages.clone_from(&self.passages);
+                    active_contacts
+                        .entries
+                        .clone_from(&self.active_contacts.entries);
                     (self.state, self.rotation, self.ignored_surface)
                 };
                 Self {
-                    cfg: self.cfg,
+                    static_cfg: self.static_cfg,
                     filter: self.filter,
+                    back_face_mode: self.back_face_mode,
+                    follow_platform_rotation: self.follow_platform_rotation,
                     proxy: self.proxy,
+                    proxy_shape: self.proxy_shape,
+                    peer_id: self.peer_id,
                     config_digest: self.config_digest,
                     state,
                     rotation,
+                    active_contacts,
                     profiles: self.profiles.clone(),
                     surfaces: self.surfaces.clone(),
                     surface_digest: self.surface_digest,
@@ -790,24 +1399,35 @@ macro_rules! controller2d {
             /// Creates a controller with local Y aligned to up, or identity in top-down mode.
             pub fn new(settings: CharacterSettings2d, position: $point) -> Result<Self> {
                 finite(Position::finite(position))?;
-                let cfg = settings.tuning()?;
-                let rotation = align_up(cfg.up);
+                let (static_cfg, dynamic_cfg) = settings.split_tuning()?;
+                let rotation = align_up(dynamic_cfg.up);
                 let filter = settings.filter;
+                let back_face_mode = settings.back_face_mode;
+                let follow_platform_rotation = settings.follow_platform_rotation;
                 let proxy = settings.enable_inner_body;
-                let mut digest = CanonicalHasher::new("baryx.character.2d.v1");
+                let proxy_shape = settings.enable_inner_body_shape;
+                let mut digest = CanonicalHasher::new("baryx.character.2d.v2");
                 digest.word(size_of::<$point>() as u32);
-                cfg.write(&mut digest);
+                static_cfg.write(&mut digest);
+                digest.word(back_face_mode as u32);
+                digest.word(u32::from(follow_platform_rotation));
                 settings.write_filter(&mut digest);
                 digest.wide(proxy.unwrap_or(BodyId::NULL).raw());
+                digest.wide(proxy_shape.unwrap_or(ShapeId::NULL).raw());
                 let surfaces = OneWaySurfaces2d::default();
                 let surface_digest = surfaces.digest();
                 Ok(Self {
-                    cfg,
+                    static_cfg,
                     filter,
+                    back_face_mode,
+                    follow_platform_rotation,
                     proxy,
+                    proxy_shape,
+                    peer_id: None,
                     config_digest: digest.finalize(),
-                    state: Runtime::new(position),
+                    state: Runtime::new(position, dynamic_cfg),
                     rotation,
+                    active_contacts: ActiveContacts::new(),
                     profiles: vec![profile(settings.shape)?],
                     surfaces,
                     surface_digest,
@@ -863,7 +1483,7 @@ macro_rules! controller2d {
                     .map_err(|_| PhysicsError::CapacityExceeded)?;
                 let shared = Arc::new(Shared2d::new(
                     extension_id,
-                    controller.cfg,
+                    controller.static_cfg,
                     controller.config_digest,
                     controller.surface_digest,
                     &controller.surfaces,
@@ -872,6 +1492,7 @@ macro_rules! controller2d {
                     controller.rotation,
                     controller.ignored_surface,
                     &controller.passages,
+                    controller.active_contacts.as_slice(),
                     &controller.profiles,
                 )?);
                 world.register_extension(CharacterExtension2d(Arc::clone(&shared)))?;
@@ -890,7 +1511,8 @@ macro_rules! controller2d {
 
             fn sync_from_shared(&mut self) {
                 if let Some(shared) = &self.shared {
-                    let (state, rotation, ignored) = shared.load_full(&mut self.passages);
+                    let (state, rotation, ignored) =
+                        shared.load_full(&mut self.passages, &mut self.active_contacts.entries);
                     self.state = state;
                     self.rotation = rotation;
                     self.ignored_surface = ignored;
@@ -904,6 +1526,7 @@ macro_rules! controller2d {
                         self.rotation,
                         self.ignored_surface,
                         &self.passages,
+                        self.active_contacts.as_slice(),
                     );
                 }
             }
@@ -922,13 +1545,158 @@ macro_rules! controller2d {
                 Ok(())
             }
 
-            controller_accessors!($point, Vec2, Shape2d, Rot2, CharacterContact2d<$point>);
+            fn live_active_contact_count(&self) -> usize {
+                if let Some(shared) = &self.shared {
+                    let _guard = shared.lock.lock();
+                    shared.load_header_locked().3
+                } else {
+                    self.active_contacts.entries.len()
+                }
+            }
 
-            /// Installs immutable one-way fixture rules on a standalone controller before
-            /// manual registration. Restore requires a matching table. For a world-registered
-            /// controller, pass the table to [Self::register_with_one_way_surfaces].
-            pub fn with_one_way_surfaces(mut self, surfaces: OneWaySurfaces2d) -> Self {
+            fn live_active_contact(&self, index: usize) -> Option<CharacterContact2d<$point>> {
+                if let Some(shared) = &self.shared {
+                    let _guard = shared.lock.lock();
+                    let count = shared.load_header_locked().3;
+                    (index < count).then(|| shared.load_active_contact_locked(index))
+                } else {
+                    self.active_contacts.entries.get(index).copied()
+                }
+            }
+
+            fn copy_live_active_contacts(&self, out: &mut Vec<CharacterContact2d<$point>>) {
+                if let Some(shared) = &self.shared {
+                    let _guard = shared.lock.lock();
+                    let count = shared.load_header_locked().3;
+                    out.clear();
+                    for i in 0..count {
+                        out.push(shared.load_active_contact_locked(i));
+                    }
+                } else {
+                    out.clear();
+                    out.extend_from_slice(self.active_contacts.as_slice());
+                }
+            }
+
+            fn live_has_collided_with(&self, body: BodyId) -> bool {
+                if let Some(shared) = &self.shared {
+                    let _guard = shared.lock.lock();
+                    let count = shared.load_header_locked().3;
+                    (0..count).any(|i| {
+                        let c = shared.load_active_contact_locked(i);
+                        c.peer.is_none() && c.body == body
+                    })
+                } else {
+                    self.active_contacts
+                        .entries
+                        .iter()
+                        .any(|c| c.peer.is_none() && c.body == body)
+                }
+            }
+
+            fn live_has_collided_with_peer(&self, peer_id: u64) -> bool {
+                if let Some(shared) = &self.shared {
+                    let _guard = shared.lock.lock();
+                    let count = shared.load_header_locked().3;
+                    (0..count).any(|i| shared.load_active_contact_locked(i).peer == Some(peer_id))
+                } else {
+                    self.active_contacts
+                        .entries
+                        .iter()
+                        .any(|c| c.peer == Some(peer_id))
+                }
+            }
+
+            fn live_can_walk_stairs(&self, displacement: Vec2) -> bool {
+                if let Some(shared) = &self.shared {
+                    let _guard = shared.lock.lock();
+                    let (state, _, _, count) = shared.load_header_locked();
+                    let cfg = state.tuning(self.static_cfg);
+                    let mut buf = [CharacterContact {
+                        body: BodyId::NULL,
+                        shape: ShapeId::NULL,
+                        peer: None,
+                        subshape: 0,
+                        material: 0,
+                        position: <$point>::default(),
+                        normal: Vec2::ZERO,
+                        surface_normal: Vec2::ZERO,
+                        velocity: Vec2::ZERO,
+                        separation: 0.,
+                        is_sensor: false,
+                        can_push_character: false,
+                        can_receive_impulses: false,
+                        had_collision: false,
+                    }; MAX_ACTIVE_CONTACTS];
+                    for (i, slot) in buf[..count].iter_mut().enumerate() {
+                        *slot = shared.load_active_contact_locked(i);
+                    }
+                    motion::can_step(cfg, state, &buf[..count], displacement)
+                } else {
+                    let cfg = self.state.tuning(self.static_cfg);
+                    motion::can_step(
+                        cfg,
+                        self.state,
+                        self.active_contacts.as_slice(),
+                        displacement,
+                    )
+                }
+            }
+
+            controller_accessors!(
+                $point,
+                Vec2,
+                Shape2d,
+                Rot2,
+                CharacterContact2d<$point>,
+                true
+            );
+
+            /// Builds a read-only peer snapshot for character-vs-character collision with other 2D controllers.
+            pub fn as_peer(&self, id: u64) -> CharacterPeer2d<'_, $point> {
+                let (state, rotation) = self.live_state();
+                let shape_pos = state
+                    .position
+                    .shifted(rotation.rotate(state.params.shape_offset));
+                CharacterPeer2d {
+                    id,
+                    shape: &self.profiles[state.profile.0 as usize].shape,
+                    position: shape_pos,
+                    rotation,
+                    linear_velocity: (state.velocity + state.carry()).flush_subnormal(),
+                    padding: self.static_cfg.padding,
+                    mass: state.params.mass,
+                }
+            }
+
+            /// Checked builder installing one-way rules before world registration (`P2-3a`).
+            /// Returns `Err(PhysicsError::InvalidParameter)` if called on an already registered controller.
+            pub fn try_with_one_way_surfaces(mut self, surfaces: OneWaySurfaces2d) -> Result<Self> {
+                if self.shared.is_some() {
+                    return Err(PhysicsError::InvalidParameter);
+                }
                 self.surface_digest = surfaces.digest();
+                self.surfaces = surfaces;
+                self.reset_support();
+                Ok(self)
+            }
+
+            /// Installs one-way fixture rules on a controller. If already registered in a world,
+            /// synchronizes the shared rollback table atomically when within capacity (`P2-3a`);
+            /// prefer [`Self::register_with_one_way_surfaces`] or [`Self::try_with_one_way_surfaces`].
+            pub fn with_one_way_surfaces(mut self, surfaces: OneWaySurfaces2d) -> Self {
+                let digest = surfaces.digest();
+                if let Some(shared) = &self.shared {
+                    if shared.update_surfaces(&surfaces, digest).is_ok() {
+                        self.sync_from_shared();
+                        self.surface_digest = digest;
+                        self.surfaces = surfaces;
+                        self.reset_support();
+                        self.publish_shared();
+                    }
+                    return self;
+                }
+                self.surface_digest = digest;
                 self.surfaces = surfaces;
                 self.reset_support();
                 self
@@ -939,7 +1707,8 @@ macro_rules! controller2d {
             pub fn request_drop_through(&mut self) -> bool {
                 self.sync_from_shared();
                 let Some(contact) = self.state.support.filter(|hit| {
-                    self.state.ground == GroundState::OnGround
+                    hit.peer.is_none()
+                        && self.state.ground == GroundState::OnGround
                         && self.surfaces.get(hit.shape).is_some()
                 }) else {
                     return false;
@@ -952,28 +1721,212 @@ macro_rules! controller2d {
                 true
             }
 
-            /// Subtracts an absolute coordinate delta from the character and cached witness.
+            /// Subtracts an absolute coordinate delta from the character, cached support, and active contacts.
             /// A hybrid world's local frame change alone leaves absolute coordinates intact.
             pub fn shift_origin(&mut self, delta: $point) -> Result {
                 self.sync_from_shared();
-                self.state.rebase(|p| p - delta)?;
+                let mut next = self.state;
+                next.rebase(|p| p - delta)?;
+                self.active_contacts.rebase(|p| p - delta)?;
+                self.state = next;
                 self.publish_shared();
                 Ok(())
             }
 
-            /// Refreshes the exact cached support point velocity from this query epoch.
+            fn validate_proxy(&self, query: &QueryView2d<'_, $world>) -> Result {
+                if let Some(body) = self.proxy {
+                    let kind = query.body_type(body).ok_or(PhysicsError::InvalidHandle)?;
+                    check(
+                        kind == BodyType::Kinematic && query.is_body_enabled(body) == Some(true),
+                    )?;
+                }
+                if let Some(shape) = self.proxy_shape
+                    && query.shape(shape).is_none()
+                {
+                    return Err(PhysicsError::InvalidHandle);
+                }
+                Ok(())
+            }
+
+            fn proxy_pose_for(state: Runtime<Vec2, $point>, rotation: Rot2) -> ($point, Rot2) {
+                let pos = if state.params.shape_offset == Vec2::ZERO {
+                    state.position
+                } else {
+                    state
+                        .position
+                        .shifted(rotation.rotate(state.params.shape_offset))
+                };
+                (pos, rotation)
+            }
+
+            fn probe_proxy_shape(
+                &mut self,
+                query: &QueryView2d<'_, $world>,
+                proxy: BodyId,
+            ) -> Result<Option<ShapeId>> {
+                let Some(tf) = query.body_transform(proxy) else {
+                    return Ok(None);
+                };
+                let filter = QueryFilter2d {
+                    body_types: 1 << (BodyType::Kinematic as u8),
+                    sensor_mode: SensorMode::Include,
+                    ..QueryFilter2d::ALL
+                };
+                let probe_shape = &self.profiles[self.state.profile.0 as usize].shape;
+                query.collide_shape(
+                    probe_shape,
+                    $transform { p: tf.p, q: tf.q },
+                    0.01,
+                    filter,
+                    &mut self.query_scratch.hits,
+                )?;
+                Ok(self
+                    .query_scratch
+                    .hits
+                    .iter()
+                    .find(|hit| hit.body == proxy)
+                    .map(|hit| hit.shape))
+            }
+
+            fn emit_proxy_sync(
+                &mut self,
+                query: &QueryView2d<'_, $world>,
+                commands: &mut impl CharacterCommands2d<$point>,
+                sync_shape: bool,
+            ) -> Result {
+                let Some(proxy) = self.proxy else {
+                    return Ok(());
+                };
+                let (pos, rot) = Self::proxy_pose_for(self.state, self.rotation);
+                // Always emit Pose (not Target!) for 2D/3D InnerBody parity (P0-7).
+                commands.push_proxy_pose(proxy, pos, rot);
+                if sync_shape && self.state.proxy_shape_dirty {
+                    let target_shape_id = if let Some(sid) = self.proxy_shape {
+                        Some(sid)
+                    } else {
+                        self.probe_proxy_shape(query, proxy)?
+                    };
+                    if let Some(sid) = target_shape_id
+                        && let Some(mut desc) = query.shape(sid)
+                    {
+                        desc.shape = self.profiles[self.state.profile.0 as usize].shape.clone();
+                        commands.push_proxy_shape(proxy, sid, desc);
+                    }
+                    self.state.proxy_shape_dirty = false;
+                    self.publish_shared();
+                }
+                Ok(())
+            }
+
+            /// Queues the current inner-body pose (`Pose`) and any pending shape change (`SetShape`)
+            /// into either [`CharacterCommandBuffer2d`] or [`CommandBuffer2d`] (`P0-7`).
+            pub fn sync_inner_body(
+                &mut self,
+                query: &QueryView2d<'_, $world>,
+                commands: &mut impl CharacterCommands2d<$point>,
+            ) -> Result {
+                self.validate_proxy(query)?;
+                self.sync_from_shared();
+                self.emit_proxy_sync(query, commands, true)
+            }
+
+            /// Refreshes the cached support point velocity plus conveyor tangent speed from this query epoch.
             pub fn update_ground_velocity(&mut self, query: &QueryView2d<'_, $world>) -> Result {
                 self.sync_from_shared();
-                motion::refresh_velocity(&mut self.state, |body, point| {
-                    if query.is_body_enabled(body) == Some(true) {
-                        query
-                            .velocity_at_point(body, point)
-                            .map(Some)
-                            .ok_or(PhysicsError::NonFinite)
+                motion::refresh_velocity(&mut self.state, |contact| {
+                    if contact.peer.is_some() {
+                        return Ok(Some(contact.velocity));
+                    }
+                    if query.is_body_enabled(contact.body) == Some(true) {
+                        let base = query
+                            .velocity_at_point(contact.body, contact.position)
+                            .ok_or(PhysicsError::NonFinite)?;
+                        let conv = conveyor_velocity_2d(query, contact);
+                        Ok(Some((base + conv).flush_subnormal()))
                     } else {
                         Ok(None)
                     }
                 })?;
+                self.publish_shared();
+                Ok(())
+            }
+
+            /// Refreshes the cached support velocity matching `step()`'s predicted kinematic arc chord
+            /// plus conveyor tangent speed (`P1-3`).
+            pub fn update_ground_velocity_for_step(
+                &mut self,
+                query: &QueryView2d<'_, $world>,
+                dt: f32,
+            ) -> Result {
+                finite(dt.is_finite())?;
+                check(dt > 0.)?;
+                self.sync_from_shared();
+                motion::refresh_velocity(&mut self.state, |contact| {
+                    if contact.peer.is_some() {
+                        return Ok(Some(contact.velocity));
+                    }
+                    if query.is_body_enabled(contact.body) != Some(true) {
+                        return Ok(None);
+                    }
+                    let conv = conveyor_velocity_2d(query, contact);
+                    match query.body_type(contact.body) {
+                        Some(BodyType::Kinematic) => {
+                            let start = query
+                                .body_transform(contact.body)
+                                .ok_or(PhysicsError::InvalidHandle)?;
+                            let end = query.predicted_step_pose(contact.body, dt)?;
+                            let motion = StepMotion::new(start.p, end.p, start.q, end.q);
+                            let chord = motion.displacement(contact.position, 1.) * (1. / dt);
+                            Ok(Some((chord + conv).flush_subnormal()))
+                        }
+                        Some(BodyType::Dynamic) => {
+                            let base = query
+                                .velocity_at_point(contact.body, contact.position)
+                                .ok_or(PhysicsError::NonFinite)?;
+                            Ok(Some((base + conv).flush_subnormal()))
+                        }
+                        Some(BodyType::Static) => Ok(Some(conv.flush_subnormal())),
+                        None => Ok(None),
+                    }
+                })?;
+                self.publish_shared();
+                Ok(())
+            }
+
+            /// Re-queries active contacts and ground support at the current pose without moving (`P1-7`).
+            pub fn refresh_contacts(&mut self, query: &QueryView2d<'_, $world>) -> Result {
+                self.refresh_contacts_with(query, &[], &mut DefaultContactListener)
+            }
+
+            /// Re-queries active contacts and ground support with optional peer characters and a contact listener.
+            pub fn refresh_contacts_with(
+                &mut self,
+                query: &QueryView2d<'_, $world>,
+                peers: &[CharacterPeer2d<'_, $point>],
+                listener: &mut impl CharacterContactListener<Vec2, $point>,
+            ) -> Result {
+                self.validate_proxy(query)?;
+                validate_peers_2d(peers)?;
+                self.sync_from_shared();
+                let cfg = self.state.tuning(self.static_cfg);
+                let mut scene = bind_scene!(
+                    self,
+                    $scene,
+                    query,
+                    self.state.profile,
+                    self.rotation,
+                    cfg,
+                    passages,
+                    peers
+                );
+                motion::refresh_contacts(
+                    cfg,
+                    &mut self.state,
+                    &mut self.active_contacts,
+                    &mut scene,
+                    listener,
+                    &mut self.scratch,
+                )?;
                 self.publish_shared();
                 Ok(())
             }
@@ -984,7 +1937,7 @@ macro_rules! controller2d {
                 dt: f32,
                 gravity: Vec2,
                 query: &QueryView2d<'_, $world>,
-                commands: &mut CharacterCommandBuffer2d<$point>,
+                commands: &mut impl CharacterCommands2d<$point>,
             ) -> Result {
                 self.extended_update(
                     dt,
@@ -998,45 +1951,98 @@ macro_rules! controller2d {
                 )
             }
 
-            /// Runs one fixed-duration motion tick and appends ordered pushes to the reusable stream.
+            /// Runs recovery, sliding and pushing with optional peer characters and a contact listener.
+            #[allow(clippy::too_many_arguments)]
+            pub fn update_with(
+                &mut self,
+                dt: f32,
+                gravity: Vec2,
+                query: &QueryView2d<'_, $world>,
+                peers: &[CharacterPeer2d<'_, $point>],
+                listener: &mut impl CharacterContactListener<Vec2, $point>,
+                commands: &mut impl CharacterCommands2d<$point>,
+            ) -> Result {
+                self.extended_update_with(
+                    dt,
+                    gravity,
+                    UpdateSettings {
+                        walk_stairs: false,
+                        stick_to_floor: false,
+                    },
+                    query,
+                    peers,
+                    listener,
+                    commands,
+                )
+            }
+
+            /// Runs one fixed-duration motion tick and appends ordered pushes and proxy commands.
             pub fn extended_update(
                 &mut self,
                 dt: f32,
                 gravity: Vec2,
                 settings: CharacterUpdateSettings2d,
                 query: &QueryView2d<'_, $world>,
-                commands: &mut CharacterCommandBuffer2d<$point>,
+                commands: &mut impl CharacterCommands2d<$point>,
             ) -> Result {
-                if self
-                    .proxy
-                    .is_some_and(|body| query.body_transform(body).is_none())
-                {
-                    return Err(PhysicsError::InvalidHandle);
-                }
+                self.extended_update_with(
+                    dt,
+                    gravity,
+                    settings,
+                    query,
+                    &[],
+                    &mut DefaultContactListener,
+                    commands,
+                )
+            }
+
+            /// Runs one fixed-duration motion tick with character-vs-character peers and a contact listener.
+            #[allow(clippy::too_many_arguments)]
+            pub fn extended_update_with(
+                &mut self,
+                dt: f32,
+                gravity: Vec2,
+                settings: CharacterUpdateSettings2d,
+                query: &QueryView2d<'_, $world>,
+                peers: &[CharacterPeer2d<'_, $point>],
+                listener: &mut impl CharacterContactListener<Vec2, $point>,
+                commands: &mut impl CharacterCommands2d<$point>,
+            ) -> Result {
+                self.validate_proxy(query)?;
+                validate_peers_2d(peers)?;
                 self.sync_from_shared();
+                let cfg = self.state.tuning(self.static_cfg);
                 self.next_passages.clone_from(&self.passages);
-                let mut scene = bind_scene!(self, $scene, query, self.state.profile, next_passages);
+                let mut scene = bind_scene!(
+                    self,
+                    $scene,
+                    query,
+                    self.state.profile,
+                    self.rotation,
+                    cfg,
+                    next_passages,
+                    peers
+                );
                 let state = motion::step(
-                    self.cfg,
+                    cfg,
                     self.state,
+                    &mut self.active_contacts,
                     dt,
                     gravity,
                     settings,
                     &mut scene,
+                    listener,
                     &mut self.scratch,
                 )?;
                 let ignored = scene.retained_drop_through(state.position, dt)?;
                 self.rotation = scene.rotation;
-                commands
-                    .impulses
-                    .extend(self.scratch.pushes.iter().map(|push| CharacterImpulse2d {
-                        body: push.body,
-                        point: push.point,
-                        impulse: push.impulse,
-                    }));
+                for push in &self.scratch.pushes {
+                    commands.push_impulse_at_point(push.body, push.impulse, push.point);
+                }
                 self.state = state;
                 self.ignored_surface = ignored;
                 core::mem::swap(&mut self.passages, &mut self.next_passages);
+                self.emit_proxy_sync(query, commands, true)?;
                 self.publish_shared();
                 Ok(())
             }
@@ -1047,20 +2053,45 @@ macro_rules! controller2d {
                 displacement: Vec2,
                 query: &QueryView2d<'_, $world>,
             ) -> Result<bool> {
+                self.validate_proxy(query)?;
                 finite(displacement.length_squared().is_finite())?;
                 self.sync_from_shared();
-                if !motion::can_step(self.cfg, self.state, displacement) {
+                let cfg = self.state.tuning(self.static_cfg);
+                if !motion::stair_preconditions(cfg, self.state, displacement) {
                     return Ok(false);
                 }
-                let mut scene = bind_scene!(self, $scene, query, self.state.profile, passages);
-                let Some((position, contact)) =
-                    motion::stairs(self.cfg, self.state.position, displacement, &mut scene)?
+                let mut scene = bind_scene!(
+                    self,
+                    $scene,
+                    query,
+                    self.state.profile,
+                    self.rotation,
+                    cfg,
+                    passages,
+                    &[]
+                );
+                let mut listener = DefaultContactListener;
+                let Some((position, contact)) = motion::stairs(
+                    cfg,
+                    self.state.position,
+                    displacement,
+                    &mut scene,
+                    &mut listener,
+                    &mut self.scratch,
+                )?
                 else {
                     return Ok(false);
                 };
                 let mut state = self.state;
                 state.position = position;
-                motion::install_ground(self.cfg, &mut state, contact, &scene)?;
+                motion::install_ground(
+                    cfg,
+                    &mut state,
+                    &mut self.active_contacts,
+                    contact,
+                    &scene,
+                    &mut listener,
+                )?;
                 self.state = state;
                 self.publish_shared();
                 Ok(true)
@@ -1068,9 +2099,27 @@ macro_rules! controller2d {
 
             /// Tries a downward support sweep. Does nothing in top-down mode or during a jump.
             pub fn stick_to_floor(&mut self, query: &QueryView2d<'_, $world>) -> Result<bool> {
+                self.validate_proxy(query)?;
                 self.sync_from_shared();
-                let mut scene = bind_scene!(self, $scene, query, self.state.profile, passages);
-                let snapped = motion::stick_to_floor(self.cfg, &mut self.state, &mut scene)?;
+                let cfg = self.state.tuning(self.static_cfg);
+                let mut scene = bind_scene!(
+                    self,
+                    $scene,
+                    query,
+                    self.state.profile,
+                    self.rotation,
+                    cfg,
+                    passages,
+                    &[]
+                );
+                let mut listener = DefaultContactListener;
+                let snapped = motion::stick_to_floor(
+                    cfg,
+                    &mut self.state,
+                    &mut self.active_contacts,
+                    &mut scene,
+                    &mut listener,
+                )?;
                 if snapped {
                     self.publish_shared();
                 }
@@ -1084,28 +2133,56 @@ macro_rules! controller2d {
                 id: CharacterShapeId,
                 query: &QueryView2d<'_, $world>,
             ) -> Result<bool> {
+                self.set_shape_with_tolerance(id, self.static_cfg.tolerance, None, query)
+            }
+
+            /// Tries a registered shape allowing up to `max_penetration_depth` overlap and optional `dt` (`P1-7`).
+            pub fn set_shape_with_tolerance(
+                &mut self,
+                id: CharacterShapeId,
+                max_penetration_depth: f32,
+                dt: Option<f32>,
+                query: &QueryView2d<'_, $world>,
+            ) -> Result<bool> {
+                self.validate_proxy(query)?;
+                if let Some(dt) = dt {
+                    finite(dt.is_finite())?;
+                    check(dt > 0.)?;
+                }
                 self.sync_from_shared();
+                let cfg = self.state.tuning(self.static_cfg);
                 let shape = &self
                     .profiles
                     .get(id.0 as usize)
                     .ok_or(PhysicsError::InvalidHandle)?
                     .shape;
                 let current_shape = &self.profiles[self.state.profile.0 as usize].shape;
-                let position = if self.cfg.up == Vec2::ZERO {
+                let position = if cfg.up == Vec2::ZERO {
                     self.state.position
                 } else {
-                    let change = bottom(current_shape, self.rotation, self.cfg.up)
-                        - bottom(shape, self.rotation, self.cfg.up);
-                    self.state.position.shifted(self.cfg.up * change)
+                    let change = bottom(current_shape, self.rotation, cfg.up)
+                        - bottom(shape, self.rotation, cfg.up);
+                    self.state.position.shifted(cfg.up * change)
                 };
-                let mut scene = bind_scene!(self, $scene, query, id, passages);
+                let mut scene =
+                    bind_scene!(self, $scene, query, id, self.rotation, cfg, passages, &[]);
                 let candidate = Runtime {
                     position,
                     profile: id,
+                    proxy_shape_dirty: self.state.proxy_shape_dirty || id != self.state.profile,
                     ..self.state
                 };
-                let Some(state) =
-                    motion::swap_shape(self.cfg, candidate, &mut scene, &mut self.scratch)?
+                let mut listener = DefaultContactListener;
+                let Some(state) = motion::swap_shape(
+                    cfg,
+                    candidate,
+                    &mut self.active_contacts,
+                    max_penetration_depth,
+                    dt,
+                    &mut scene,
+                    &mut listener,
+                    &mut self.scratch,
+                )?
                 else {
                     return Ok(false);
                 };
@@ -1114,11 +2191,73 @@ macro_rules! controller2d {
                 Ok(true)
             }
 
+            /// Tries a registered shape and immediately queues inner-body `Pose` + `SetShape` commands on success.
+            pub fn set_shape_with_commands(
+                &mut self,
+                id: CharacterShapeId,
+                max_penetration_depth: f32,
+                dt: Option<f32>,
+                query: &QueryView2d<'_, $world>,
+                commands: &mut impl CharacterCommands2d<$point>,
+            ) -> Result<bool> {
+                let swapped =
+                    self.set_shape_with_tolerance(id, max_penetration_depth, dt, query)?;
+                if swapped {
+                    self.emit_proxy_sync(query, commands, true)?;
+                }
+                Ok(swapped)
+            }
+
+            /// Clearance-checked rotation update rejecting orientations penetrating beyond `max_penetration_depth`.
+            pub fn set_rotation_checked(
+                &mut self,
+                rotation: Rot2,
+                max_penetration_depth: f32,
+                query: &QueryView2d<'_, $world>,
+            ) -> Result<bool> {
+                let rotation = validate_rotation(rotation)?;
+                finite(max_penetration_depth.is_finite())?;
+                check(max_penetration_depth >= 0.)?;
+                self.validate_proxy(query)?;
+                self.sync_from_shared();
+                let cfg = self.state.tuning(self.static_cfg);
+                let mut scene = bind_scene!(
+                    self,
+                    $scene,
+                    query,
+                    self.state.profile,
+                    rotation,
+                    cfg,
+                    passages,
+                    &[]
+                );
+                let mut listener = DefaultContactListener;
+                let Some(state) = motion::swap_shape(
+                    cfg,
+                    self.state,
+                    &mut self.active_contacts,
+                    max_penetration_depth,
+                    None,
+                    &mut scene,
+                    &mut listener,
+                    &mut self.scratch,
+                )?
+                else {
+                    return Ok(false);
+                };
+                self.rotation = rotation;
+                self.state = state;
+                self.publish_shared();
+                Ok(true)
+            }
+
             fn reset_support(&mut self) {
                 self.state.detach();
                 self.state.departed = None;
+                self.state.max_hits_exceeded = false;
                 self.ignored_surface = None;
                 self.passages.clear();
+                self.active_contacts.clear();
             }
 
             fn write_state(&self, out: &mut impl Write) {
@@ -1133,7 +2272,9 @@ macro_rules! controller2d {
                 out.float(self.rotation.sin);
                 Surface::write_optional(self.ignored_surface, out);
                 self.state
-                    .write_with(out, |id| self.profiles[id.0 as usize].digest);
+                    .write_with(out, self.active_contacts.as_slice(), |id| {
+                        self.profiles[id.0 as usize].digest
+                    });
                 out.wide(self.passages.len() as u64);
                 for &surface in &self.passages {
                     surface.write(out);
@@ -1146,15 +2287,33 @@ macro_rules! controller2d {
                     self.sync_from_shared();
                     return Ok(());
                 }
-                let (state, rotation, ignored, count, passages_bytes) = parse_state_2d(
-                    bytes,
-                    self.config_digest,
-                    self.surface_digest,
-                    self.cfg,
-                    self.surfaces.entries.len(),
-                    |shape| self.surfaces.get(shape).is_some(),
-                    |id| self.profiles.get(id.0 as usize).map(|entry| entry.digest),
-                )?;
+                let mut active_buf = [CharacterContact {
+                    body: BodyId::NULL,
+                    shape: ShapeId::NULL,
+                    peer: None,
+                    subshape: 0,
+                    material: 0,
+                    position: <$point>::default(),
+                    normal: Vec2::ZERO,
+                    surface_normal: Vec2::ZERO,
+                    velocity: Vec2::ZERO,
+                    separation: 0.,
+                    is_sensor: false,
+                    can_push_character: false,
+                    can_receive_impulses: false,
+                    had_collision: false,
+                }; MAX_ACTIVE_CONTACTS];
+                let (state, rotation, ignored, active_count, count, passages_bytes) =
+                    parse_state_2d_array(
+                        bytes,
+                        self.config_digest,
+                        self.surface_digest,
+                        self.static_cfg,
+                        self.surfaces.entries.len(),
+                        |shape| self.surfaces.get(shape).is_some(),
+                        |id| self.profiles.get(id.0 as usize).map(|entry| entry.digest),
+                        &mut active_buf,
+                    )?;
                 self.next_passages.clear();
                 let mut cursor = Read(passages_bytes);
                 for _ in 0..count {
@@ -1162,6 +2321,10 @@ macro_rules! controller2d {
                         Surface::read_optional(&mut cursor)?.ok_or(PhysicsError::InvalidHandle)?;
                     self.next_passages.push(surface);
                 }
+                self.active_contacts.entries.clear();
+                self.active_contacts
+                    .entries
+                    .extend_from_slice(&active_buf[..active_count]);
                 self.state = state;
                 self.rotation = rotation;
                 self.ignored_surface = ignored;
@@ -1189,18 +2352,31 @@ macro_rules! controller2d {
         }
 
         impl CharacterCommandBuffer2d<$point> {
-            /// Applies center impulses in order and consumes the stream on success.
-            /// Submit to the same world epoch used to generate the commands.
+            /// Applies inner-body shape updates, pose teleports, and off-center point impulses
+            /// in order, consuming the stream on success.
             pub fn apply(&mut self, world: &mut $world) -> Result {
                 if self
                     .impulses
                     .iter()
                     .any(|push| world.body_transform(push.body).is_none())
+                    || self
+                        .poses
+                        .iter()
+                        .any(|&(body, _, _)| world.body_transform(body).is_none())
+                    || self.shape_updates.iter().any(|(body, sid, _)| {
+                        world.body_transform(*body).is_none() || world.shape(*sid).is_none()
+                    })
                 {
                     return Err(PhysicsError::InvalidHandle);
                 }
+                for (_, sid, desc) in &self.shape_updates {
+                    world.replace_shape(*sid, desc.clone())?;
+                }
+                for &(body, pos, rot) in &self.poses {
+                    world.set_body_transform(body, $transform { p: pos, q: rot })?;
+                }
                 for push in &self.impulses {
-                    world.apply_impulse(push.body, push.impulse)?;
+                    world.apply_impulse_at_point(push.body, push.impulse, push.point)?;
                 }
                 self.clear();
                 Ok(())
@@ -1212,26 +2388,46 @@ macro_rules! controller2d {
             shape: &'a Shape2d,
             rotation: Rot2,
             start_rotation: Rot2,
+            shape_offset: Vec2,
             filter: QueryFilter2d,
-            excluded: Option<BodyId>,
+            solid_filter: QueryFilter2d,
+            back_face_mode: BackFaceMode2d,
+            follow_platform_rotation: bool,
+            overflow_excluded: Option<BodyId>,
             scratch: &'a mut QueryScratch2d<$point>,
             surfaces: &'a OneWaySurfaces2d,
             ignored: Option<Surface>,
             passages: &'a mut Vec<Surface>,
+            peers: &'a [CharacterPeer2d<'a, $point>],
+            self_peer_id: Option<u64>,
             margin: f32,
             radius: f32,
         }
 
         impl $scene<'_> {
+            fn shape_pos(&self, position: $point, rotation: Rot2) -> $point {
+                if self.shape_offset == Vec2::ZERO {
+                    position
+                } else {
+                    position.shifted(rotation.rotate(self.shape_offset))
+                }
+            }
+
+            fn peer_by_id(&self, id: u64) -> Option<&CharacterPeer2d<'_, $point>> {
+                let idx = self.peers.binary_search_by_key(&id, |p| p.id).ok()?;
+                self.peers.get(idx)
+            }
+
             fn collect_raw(&mut self, position: $point, rotation: Rot2, margin: f32) -> Result {
+                let shape_pos = self.shape_pos(position, rotation);
                 self.query.collide_shape(
                     self.shape,
                     $transform {
-                        p: position,
+                        p: shape_pos,
                         q: rotation,
                     },
                     margin,
-                    self.filter,
+                    self.solid_filter,
                     &mut self.scratch.hits,
                 )
             }
@@ -1276,7 +2472,8 @@ macro_rules! controller2d {
             }
 
             fn foot(&self, position: $point, rotation: Rot2, witness: $point, normal: Vec2) -> f32 {
-                position.difference(witness).dot(normal) + bottom(self.shape, rotation, normal)
+                let shape_pos = self.shape_pos(position, rotation);
+                shape_pos.difference(witness).dot(normal) + bottom(self.shape, rotation, normal)
             }
 
             fn solid(
@@ -1290,7 +2487,8 @@ macro_rules! controller2d {
                     body: hit.body,
                     shape: hit.shape,
                 };
-                if self.excluded == Some(hit.body)
+                if self.overflow_excluded == Some(hit.body)
+                    || (self.back_face_mode == BackFaceMode2d::IgnoreBackFaces && hit.back_face)
                     || self.ignored == Some(surface)
                     || self.passages.binary_search(&surface).is_ok()
                 {
@@ -1322,6 +2520,15 @@ macro_rules! controller2d {
 
             fn foot_offset(&self, up: Vec2) -> f32 {
                 bottom(self.shape, self.rotation, up)
+                    + self.rotation.rotate(self.shape_offset).dot(up)
+            }
+
+            fn shape_mid_up(&self, up: Vec2) -> f32 {
+                mid_up(self.shape, self.rotation, up)
+            }
+
+            fn shape_radius(&self) -> f32 {
+                shape_radius_2d(self.shape)
             }
 
             fn contacts_at(
@@ -1329,12 +2536,14 @@ macro_rules! controller2d {
                 position: $point,
                 rotation: Rot2,
                 margin: f32,
+                _movement_hint: Option<Vec2>,
                 out: &mut Vec<Hit<Vec2, $point>>,
             ) -> Result {
+                let shape_pos = self.shape_pos(position, rotation);
                 self.query.collide_shape_with_collector(
                     self.shape,
                     $transform {
-                        p: position,
+                        p: shape_pos,
                         q: rotation,
                     },
                     margin,
@@ -1344,14 +2553,70 @@ macro_rules! controller2d {
                     &mut self.scratch.hits,
                 )?;
                 out.clear();
-                out.extend(
-                    self.scratch
-                        .hits
-                        .iter()
-                        .copied()
-                        .filter(|hit| self.solid(position, rotation, hit, None))
-                        .map(lift),
-                );
+                for &hit in &self.scratch.hits {
+                    if self.overflow_excluded == Some(hit.body) {
+                        continue;
+                    }
+                    let lifted = lift(self.query, hit);
+                    if lifted.contact.is_sensor {
+                        out.push(lifted);
+                    } else if self.solid(position, rotation, &hit, None) {
+                        out.push(lifted);
+                    }
+                }
+
+                // Pure read-only peer character-vs-character contacts with combined padding (P0-7).
+                let simd_mode = self.query.config().simd_mode;
+                let ta = Transform2 {
+                    p: Vec2::ZERO,
+                    q: rotation,
+                };
+                for peer in self.peers {
+                    if self.self_peer_id == Some(peer.id) {
+                        continue;
+                    }
+                    let rel_p = peer.position.difference(shape_pos);
+                    if !rel_p.is_finite() {
+                        continue;
+                    }
+                    let tb = Transform2 {
+                        p: rel_p,
+                        q: peer.rotation,
+                    };
+                    let m = collide_shape_2d(
+                        self.shape,
+                        ta,
+                        peer.shape,
+                        tb,
+                        margin + peer.padding,
+                        simd_mode,
+                    );
+                    for i in 0..m.points().len() {
+                        if let Some(h) = ShapeCastHit2d::from_manifold(&m, i, ta, tb, 0) {
+                            let (sn, _) = target_surface_2d(peer.shape, tb, h.contact_normal);
+                            out.push(Hit {
+                                fraction: 0.,
+                                status: h.status.into(),
+                                contact: CharacterContact {
+                                    body: BodyId::NULL,
+                                    shape: ShapeId::NULL,
+                                    peer: Some(peer.id),
+                                    subshape: 0,
+                                    material: 0,
+                                    position: shape_pos.shifted(h.witness_target),
+                                    normal: h.contact_normal,
+                                    surface_normal: sn,
+                                    velocity: peer.linear_velocity,
+                                    separation: h.separation - peer.padding,
+                                    is_sensor: false,
+                                    can_push_character: true,
+                                    can_receive_impulses: false,
+                                    had_collision: false,
+                                },
+                            });
+                        }
+                    }
+                }
                 Ok(())
             }
 
@@ -1360,20 +2625,105 @@ macro_rules! controller2d {
                 position: $point,
                 rotation: Rot2,
                 delta: Vec2,
+                extra_radius: f32,
                 _support: Option<CharacterContact<Vec2, $point>>,
                 mut accept: impl FnMut(Hit<Vec2, $point>) -> bool,
             ) -> Result<Option<Hit<Vec2, $point>>> {
-                let hit = self.query.cast_shape_with_collector(
-                    self.shape,
-                    $transform {
-                        p: position,
+                let shape_pos = self.shape_pos(position, rotation);
+                let options = ShapeCastOptions2d {
+                    extra_convex_radius: extra_radius,
+                    back_face_mode: self.back_face_mode,
+                    weld_internal_edges: true,
+                };
+                let mut best = self
+                    .query
+                    .cast_shape_with_options(
+                        self.shape,
+                        $transform {
+                            p: shape_pos,
+                            q: rotation,
+                        },
+                        delta,
+                        self.solid_filter,
+                        options,
+                        |hit| {
+                            self.solid(position, rotation, hit, Some(delta))
+                                && accept(lift(self.query, *hit))
+                        },
+                    )?
+                    .map(|h| lift(self.query, h));
+
+                // Pure read-only peer sweeps with combined padding (P0-7).
+                if !self.peers.is_empty() {
+                    let ta = Transform2 {
+                        p: Vec2::ZERO,
                         q: rotation,
-                    },
-                    delta,
-                    self.filter,
-                    |hit| self.solid(position, rotation, hit, Some(delta)) && accept(lift(*hit)),
-                )?;
-                Ok(hit.map(lift))
+                    };
+                    for peer in self.peers {
+                        if self.self_peer_id == Some(peer.id) {
+                            continue;
+                        }
+                        let offset = peer.position.difference_dvec2(shape_pos);
+                        if !offset.is_finite() {
+                            continue;
+                        }
+                        let inflated_storage;
+                        let query_shape = if extra_radius + peer.padding > 0. {
+                            inflated_storage =
+                                inflate_shape_2d(self.shape, extra_radius + peer.padding);
+                            &inflated_storage
+                        } else {
+                            self.shape
+                        };
+                        if let Some(h) = cast_relative_2d(
+                            query_shape,
+                            ta,
+                            Vec2::ZERO,
+                            delta,
+                            0.,
+                            peer.shape,
+                            offset,
+                            peer.rotation,
+                            Vec2::ZERO,
+                            0.,
+                            1.,
+                            64,
+                        ) {
+                            let candidate = Hit {
+                                fraction: h.fraction,
+                                status: h.status.into(),
+                                contact: CharacterContact {
+                                    body: BodyId::NULL,
+                                    shape: ShapeId::NULL,
+                                    peer: Some(peer.id),
+                                    subshape: h.subshape,
+                                    material: 0,
+                                    position: shape_pos.shifted(h.witness_target),
+                                    normal: h.contact_normal,
+                                    surface_normal: h.surface_normal,
+                                    velocity: peer.linear_velocity,
+                                    separation: h.separation,
+                                    is_sensor: false,
+                                    can_push_character: true,
+                                    can_receive_impulses: false,
+                                    had_collision: false,
+                                },
+                            };
+                            if accept(candidate)
+                                && best.is_none_or(|old| {
+                                    candidate
+                                        .fraction
+                                        .total_cmp(&old.fraction)
+                                        .then(candidate.contact.peer.cmp(&old.contact.peer))
+                                        .is_lt()
+                                })
+                            {
+                                best = Some(candidate);
+                            }
+                        }
+                    }
+                }
+                Ok(best)
             }
 
             fn step_motion(
@@ -1381,8 +2731,9 @@ macro_rules! controller2d {
                 body: BodyId,
                 dt: f32,
             ) -> Result<Option<StepMotion<Vec2, $point, Rot2>>> {
+                // Restrict predicted_step_pose carrier tracking strictly to Kinematic supports (P0-3).
                 if self.query.is_body_enabled(body) != Some(true)
-                    || self.query.body_type(body) == Some(BodyType::Static)
+                    || self.query.body_type(body) != Some(BodyType::Kinematic)
                 {
                     return Ok(None);
                 }
@@ -1401,17 +2752,22 @@ macro_rules! controller2d {
                 body: BodyId,
                 rotation: Rot2,
             ) -> Result {
+                // Keep 2D platformer capsules upright unless explicitly opted in (P1-5).
+                if cfg.up != Vec2::ZERO && !self.follow_platform_rotation {
+                    return Ok(());
+                }
                 let angle = atan2(rotation.sin, rotation.cos);
                 if angle != 0. {
+                    let shape_pos = self.shape_pos(position, self.rotation);
                     let hit = self.query.cast_shape_nonlinear_with_collector(
                         self.shape,
                         $transform {
-                            p: position,
+                            p: shape_pos,
                             q: self.rotation,
                         },
                         Vec2::ZERO,
                         angle,
-                        self.filter,
+                        self.solid_filter,
                         |hit| {
                             self.solid(position, self.rotation, hit, None)
                                 && !(hit.body == body
@@ -1429,18 +2785,38 @@ macro_rules! controller2d {
                 Ok(())
             }
 
-            fn predicted_velocity(
+            fn predicted_contact_velocity(
                 &self,
-                body: BodyId,
-                point: $point,
+                contact: CharacterContact<Vec2, $point>,
                 dt: f32,
             ) -> Result<Option<Vec2>> {
-                if self.query.is_body_enabled(body) != Some(true) {
+                if let Some(peer_id) = contact.peer {
+                    return Ok(self.peer_by_id(peer_id).map(|p| p.linear_velocity));
+                }
+                if self.query.is_body_enabled(contact.body) != Some(true) {
                     return Ok(None);
                 }
-                self.query
-                    .try_predicted_velocity_at_point(body, point, dt)
-                    .map(Some)
+                let conv = conveyor_velocity_2d(self.query, contact);
+                match self.query.body_type(contact.body) {
+                    Some(BodyType::Static) => Ok(Some(conv)),
+                    Some(BodyType::Kinematic) => {
+                        let base = self.query.try_predicted_velocity_at_point(
+                            contact.body,
+                            contact.position,
+                            dt,
+                        )?;
+                        Ok(Some((base + conv).flush_subnormal()))
+                    }
+                    Some(BodyType::Dynamic) => {
+                        // Instantaneous velocity for Dynamic supports (P0-3).
+                        let base = self
+                            .query
+                            .velocity_at_point(contact.body, contact.position)
+                            .ok_or(PhysicsError::NonFinite)?;
+                        Ok(Some((base + conv).flush_subnormal()))
+                    }
+                    None => Ok(None),
+                }
             }
 
             fn track_passages(
@@ -1468,7 +2844,7 @@ macro_rules! controller2d {
                             body: hit.body,
                             shape: hit.shape,
                         };
-                        (self.excluded != Some(hit.body)
+                        (self.overflow_excluded != Some(hit.body)
                             && ignored != Some(surface)
                             && self.surfaces.get(hit.shape).is_some())
                         .then_some(surface)
@@ -1517,8 +2893,27 @@ macro_rules! controller2d {
                 Ok(())
             }
 
-            fn velocity(&self, body: BodyId, point: $point) -> Option<Vec2> {
-                self.query.velocity_at_point(body, point)
+            fn contact_velocity(&self, contact: CharacterContact<Vec2, $point>) -> Option<Vec2> {
+                if let Some(peer_id) = contact.peer {
+                    return self.peer_by_id(peer_id).map(|p| p.linear_velocity);
+                }
+                let base = self
+                    .query
+                    .velocity_at_point(contact.body, contact.position)?;
+                let conv = conveyor_velocity_2d(self.query, contact);
+                Some((base + conv).flush_subnormal())
+            }
+
+            fn conveyor_velocity(&self, contact: CharacterContact<Vec2, $point>) -> Vec2 {
+                conveyor_velocity_2d(self.query, contact)
+            }
+
+            fn body_type(&self, body: BodyId) -> Option<BodyType> {
+                self.query.body_type(body)
+            }
+
+            fn is_body_awake(&self, body: BodyId) -> Option<bool> {
+                self.query.is_body_awake(body)
             }
 
             fn inverse_mass(&self, body: BodyId, point: $point, direction: Vec2) -> Option<f32> {

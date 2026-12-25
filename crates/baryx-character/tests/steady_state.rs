@@ -242,3 +242,132 @@ fn check_registered_3d() {
         world.restore_snapshot(&end_of_tick).unwrap();
     });
 }
+
+#[test]
+fn peers_sensors_and_active_contacts_do_not_allocate_in_steady_state() {
+    #[cfg(feature = "2d")]
+    check_peers_and_sensors_2d();
+    #[cfg(feature = "3d")]
+    check_peers_and_sensors_3d();
+}
+
+#[cfg(feature = "2d")]
+fn check_peers_and_sensors_2d() {
+    use baryx_2d::{
+        BodyDesc2d, CommandBuffer2d, SensorMode, ShapeDesc2d, World2d,
+        foundation::math::Vec2,
+        geom::{Box2d, Shape2d},
+    };
+    use baryx_character::{
+        CharacterSettings2d, CharacterVirtual2d, DefaultContactListener, UpdateSettings,
+    };
+    let mut world = World2d::new();
+    let floor = world
+        .create_body(BodyDesc2d::static_at(-Vec2::Y * 0.25))
+        .unwrap();
+    world
+        .attach_shape(
+            floor,
+            ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::new(4., 0.25)).unwrap())),
+        )
+        .unwrap();
+    let sensor = world
+        .create_body(BodyDesc2d::static_at(Vec2::new(0.2, 0.8)))
+        .unwrap();
+    let mut sensor_desc =
+        ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::new(0.4, 0.8)).unwrap()));
+    sensor_desc.is_sensor = true;
+    world.attach_shape(sensor, sensor_desc).unwrap();
+    world.sync_queries();
+    let query = world.query_view().unwrap();
+    let mut settings = CharacterSettings2d::default();
+    settings.filter.sensor_mode = SensorMode::Include;
+    let mut alice = CharacterVirtual2d::new(settings.clone(), Vec2::Y * 0.82).unwrap();
+    let bob = CharacterVirtual2d::new(settings, Vec2::new(0.75, 0.82)).unwrap();
+    let peers = [bob.as_peer(2)];
+    let mut listener = DefaultContactListener;
+    let mut commands = CommandBuffer2d::default();
+    let mut checkpoint = Vec::new();
+    let mut out = Vec::new();
+    alice.set_relative_velocity(Vec2::X * 2.).unwrap();
+    alice.capture_state(&mut checkpoint);
+    assert_reuses_allocations(|index| {
+        commands.clear(index);
+        alice.restore_state(&checkpoint).unwrap();
+        alice
+            .extended_update_with(
+                0.1,
+                -Vec2::Y * 9.81,
+                UpdateSettings::default(),
+                &query,
+                &peers,
+                &mut listener,
+                &mut commands,
+            )
+            .unwrap();
+        assert!(alice.has_collided_with_peer(2));
+        assert!(alice.active_contacts().iter().any(|c| c.is_sensor));
+        alice.capture_state(&mut out);
+    });
+}
+
+#[cfg(feature = "3d")]
+fn check_peers_and_sensors_3d() {
+    use baryx_3d::{
+        BodyDesc3d, Box3d, CommandBuffer3d, SensorMode, Shape3d, ShapeDesc3d, Vec3, World3d,
+    };
+    use baryx_character::{
+        CharacterSettings3d, CharacterVirtual3d, DefaultContactListener, UpdateSettings,
+    };
+    let mut world = World3d::new();
+    let floor = world
+        .create_body(BodyDesc3d::static_at(-Vec3::Y * 0.25))
+        .unwrap();
+    world
+        .attach_shape(
+            floor,
+            ShapeDesc3d::new(Shape3d::Box(
+                Box3d::try_new(Vec3::new(4., 0.25, 4.)).unwrap(),
+            )),
+        )
+        .unwrap();
+    let sensor = world
+        .create_body(BodyDesc3d::static_at(Vec3::new(0.2, 0.8, 0.)))
+        .unwrap();
+    let mut sensor_desc = ShapeDesc3d::new(Shape3d::Box(
+        Box3d::try_new(Vec3::new(0.4, 0.8, 1.)).unwrap(),
+    ));
+    sensor_desc.is_sensor = true;
+    world.attach_shape(sensor, sensor_desc).unwrap();
+    world.sync_queries().unwrap();
+    let query = world.query_view().unwrap();
+    let mut settings = CharacterSettings3d::default();
+    settings.filter.sensor_mode = SensorMode::Include;
+    let mut alice = CharacterVirtual3d::new(settings.clone(), Vec3::Y * 0.82).unwrap();
+    let bob = CharacterVirtual3d::new(settings, Vec3::new(0.75, 0.82, 0.)).unwrap();
+    let peers = [bob.as_peer(2)];
+    let mut listener = DefaultContactListener;
+    let mut commands = CommandBuffer3d::default();
+    let mut checkpoint = Vec::new();
+    let mut out = Vec::new();
+    alice.set_relative_velocity(Vec3::X * 2.).unwrap();
+    alice.capture_state(&mut checkpoint);
+    assert_reuses_allocations(|index| {
+        commands.clear(index);
+        alice.restore_state(&checkpoint).unwrap();
+        alice
+            .extended_update_with(
+                0.1,
+                -Vec3::Y * 9.81,
+                UpdateSettings::default(),
+                &query,
+                &peers,
+                &mut listener,
+                &mut commands,
+            )
+            .unwrap();
+        assert!(alice.has_collided_with_peer(2));
+        assert!(alice.active_contacts().iter().any(|c| c.is_sensor));
+        alice.capture_state(&mut out);
+    });
+}

@@ -1,4 +1,5 @@
 use super::*;
+use crate::state::{DefaultContactListener, DynamicTuning, StaticConfig};
 use baryx_2d::ShapeCastStatus2d;
 use baryx_foundation::{
     id::ShapeId,
@@ -18,7 +19,22 @@ impl Scene<Vec2, Vec2> for SweepSample {
         0.
     }
 
-    fn contacts_at(&mut self, _: Vec2, _: Rot2, _: f32, out: &mut Vec<Hit<Vec2, Vec2>>) -> Result {
+    fn shape_mid_up(&self, _: Vec2) -> f32 {
+        0.
+    }
+
+    fn shape_radius(&self) -> f32 {
+        0.3
+    }
+
+    fn contacts_at(
+        &mut self,
+        _: Vec2,
+        _: Rot2,
+        _: f32,
+        _: Option<Vec2>,
+        out: &mut Vec<Hit<Vec2, Vec2>>,
+    ) -> Result {
         out.clear();
         Ok(())
     }
@@ -28,6 +44,7 @@ impl Scene<Vec2, Vec2> for SweepSample {
         _: Vec2,
         _: Rot2,
         _: Vec2,
+        _: f32,
         _: Option<CharacterContact<Vec2>>,
         mut accept: impl FnMut(Hit<Vec2, Vec2>) -> bool,
     ) -> Result<Option<Hit<Vec2, Vec2>>> {
@@ -37,6 +54,7 @@ impl Scene<Vec2, Vec2> for SweepSample {
             contact: CharacterContact {
                 body: BodyId::from_raw(0, 1),
                 shape: ShapeId::from_raw(0, 1),
+                peer: None,
                 subshape: 0,
                 material: 0,
                 position: Vec2::ZERO,
@@ -48,6 +66,10 @@ impl Scene<Vec2, Vec2> for SweepSample {
                 } else {
                     0.001
                 },
+                is_sensor: false,
+                can_push_character: true,
+                can_receive_impulses: true,
+                had_collision: false,
             },
         };
         Ok(accept(hit).then_some(hit))
@@ -61,12 +83,28 @@ impl Scene<Vec2, Vec2> for SweepSample {
         Ok(())
     }
 
-    fn predicted_velocity(&self, _: BodyId, _: Vec2, _: f32) -> Result<Option<Vec2>> {
+    fn predicted_contact_velocity(
+        &self,
+        _: CharacterContact<Vec2, Vec2>,
+        _: f32,
+    ) -> Result<Option<Vec2>> {
         Ok(Some(Vec2::ZERO))
     }
 
-    fn velocity(&self, _: BodyId, _: Vec2) -> Option<Vec2> {
+    fn contact_velocity(&self, _: CharacterContact<Vec2, Vec2>) -> Option<Vec2> {
         Some(Vec2::ZERO)
+    }
+
+    fn conveyor_velocity(&self, _: CharacterContact<Vec2, Vec2>) -> Vec2 {
+        Vec2::ZERO
+    }
+
+    fn body_type(&self, _: BodyId) -> Option<BodyType> {
+        Some(BodyType::Dynamic)
+    }
+
+    fn is_body_awake(&self, _: BodyId) -> Option<bool> {
+        Some(true)
     }
 
     fn inverse_mass(&self, _: BodyId, _: Vec2, _: Vec2) -> Option<f32> {
@@ -76,11 +114,7 @@ impl Scene<Vec2, Vec2> for SweepSample {
 
 #[test]
 fn iteration_cap_limits_travel_without_support_stairs_or_dynamic_push() {
-    let cfg = Tuning {
-        up: Vec2::Y,
-        slope_cos: 0.6,
-        inverse_mass: 1.,
-        max_strength: 100.,
+    let static_cfg = StaticConfig {
         predictive: 0.1,
         recovery: 1.,
         sweeps: 8,
@@ -90,26 +124,41 @@ fn iteration_cap_limits_travel_without_support_stairs_or_dynamic_push() {
         padding: 0.02,
         max_hits: 32,
         reduction_cos: 0.999,
-        step_up: Vec2::Y * 0.4,
         step_test: 0.15,
+        min_step_forward: 0.02,
+        cos_angle_forward_contact: 0.258_819_04,
+    };
+    let dynamic_cfg = DynamicTuning {
+        up: Vec2::Y,
+        slope_cos: 0.6,
+        mass: 1.,
+        max_strength: 100.,
+        shape_offset: Vec2::ZERO,
+        supporting_volume: None,
+        step_up: Vec2::Y * 0.4,
         step_extra: -Vec2::Y * 0.05,
         snap: -Vec2::Y * 0.5,
     };
+    let cfg = Tuning::from_parts(static_cfg, dynamic_cfg);
     for (status, confirmed) in [
         (ShapeCastStatus2d::Hit, true),
         (ShapeCastStatus2d::IterationCap, false),
     ] {
         let mut scene = SweepSample(status);
-        let mut state = Runtime::new(Vec2::Y);
+        let mut state = Runtime::new(Vec2::Y, dynamic_cfg);
         state.velocity = -Vec2::Y;
+        let mut active = ActiveContacts::new();
         let mut scratch = Scratch::default();
+        let mut listener = DefaultContactListener;
         let stopped = step(
             cfg,
             state,
+            &mut active,
             1.,
             Vec2::ZERO,
             UpdateSettings::default(),
             &mut scene,
+            &mut listener,
             &mut scratch,
         )
         .unwrap();
@@ -117,13 +166,20 @@ fn iteration_cap_limits_travel_without_support_stairs_or_dynamic_push() {
         assert!(stopped.support.is_none());
         assert_eq!(!scratch.pushes.is_empty(), confirmed);
         assert_eq!(
-            stairs(cfg, state.position, Vec2::X * 0.3, &mut scene)
-                .unwrap()
-                .is_some(),
+            stairs(
+                cfg,
+                state.position,
+                Vec2::X * 0.3,
+                &mut scene,
+                &mut listener,
+                &mut scratch,
+            )
+            .unwrap()
+            .is_some(),
             confirmed
         );
         assert_eq!(
-            stick_to_floor(cfg, &mut state, &mut scene).unwrap(),
+            stick_to_floor(cfg, &mut state, &mut active, &mut scene, &mut listener).unwrap(),
             confirmed
         );
         assert_eq!(state.support.is_some(), confirmed);

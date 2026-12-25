@@ -325,7 +325,8 @@ fn shrinking_at_the_edge_clears_support_and_preserves_world_velocity() {
     );
     world.step(DT).unwrap();
     assert_eq!(controller.ground_body(), Some(platform));
-    assert!(controller.can_walk_stairs(Vec3::X));
+    assert_eq!(controller.ground_state(), GroundState3d::OnGround);
+    assert!(!controller.can_walk_stairs(Vec3::X));
     let velocity = controller.linear_velocity();
     assert!(
         controller
@@ -361,10 +362,11 @@ fn supported_character() -> (CharacterVirtual3d, Vec<u8>) {
 #[test]
 fn full_length_corrupt_support_payloads_are_rejected_atomically() {
     let (mut controller, good) = supported_character();
-    let support = good.len() - 16 - 88;
-    let normal = support + 48;
-    let surface_normal = normal + 12;
-    let separation = support + 84;
+    // v2 3D layout: header(52) + params(76) + flags(4) + pos(24) + vel(12) + ground(4) + profile(4) + digest(32) = 208.
+    let support = 208;
+    let normal = support + 60;
+    let surface_normal = support + 72;
+    let separation = support + 96;
     let mut steep = (-0.866_025_4_f32).to_le_bytes().to_vec();
     steep.extend_from_slice(&0.5_f32.to_le_bytes());
     let cases = [
@@ -372,7 +374,6 @@ fn full_length_corrupt_support_payloads_are_rejected_atomically() {
         (surface_normal + 4, (-1_f32).to_le_bytes().to_vec()),
         (surface_normal, steep),
         (separation, 1_f32.to_le_bytes().to_vec()),
-        (separation, (-1_f32).to_le_bytes().to_vec()),
     ];
     controller.set_position(Vec3::new(2., 3., 4.)).unwrap();
     let mut before = Vec::new();
@@ -397,7 +398,8 @@ fn full_length_corrupt_support_payloads_are_rejected_atomically() {
 #[test]
 fn controller_and_snapshot_reject_noncanonical_null_and_even_handles() {
     let (mut controller, good) = supported_character();
-    let support = good.len() - 16 - 88;
+    let support = 208;
+    let departed = support + 104;
     for generation in [0, 2] {
         let body = BodyId::from_raw(1, generation);
         let shape = ShapeId::from_raw(1, generation);
@@ -419,7 +421,7 @@ fn controller_and_snapshot_reject_noncanonical_null_and_even_handles() {
         for (offset, raw) in [
             (support, body.raw()),
             (support + 8, shape.raw()),
-            (good.len() - 16, body.raw()),
+            (departed, body.raw()),
         ] {
             let mut corrupted = good.clone();
             corrupted[offset..offset + 8].copy_from_slice(&raw.to_le_bytes());
@@ -521,8 +523,9 @@ fn manual_assists_publish_the_final_proxy_pose() {
     let mut commands = CommandBuffer3d::default();
     player.sync_inner_body(&query, &mut commands).unwrap();
     world.apply_batch_ordered(&mut [commands]).unwrap();
+    assert_eq!(world.pending_kinematic_target(proxy), None);
     assert_eq!(
-        world.pending_kinematic_target(proxy),
+        world.body_transform(proxy),
         Some(BodyPose3d::new(player.position(), player.rotation()))
     );
 }

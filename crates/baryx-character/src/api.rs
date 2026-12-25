@@ -1,25 +1,45 @@
 macro_rules! character_settings {
-    ($name:ident, $shape:ty, $vec:ty, $filter:ident, $default_shape:expr, $zero_up:expr) => {
-        /// Immutable controller configuration. Distances are in meters and angles in radians.
+    (
+        $name:ident,
+        $shape:ty,
+        $vec:ty,
+        $filter:ident,
+        $back_face:ty,
+        $default_shape:expr,
+        $zero_up:expr
+        $(, $(#[$extra_meta:meta])* $extra_field:ident : $extra_ty:ty = $extra_default:expr )*
+    ) => {
+        /// Controller configuration. Distances are in meters and angles in radians.
+        ///
+        /// Structural query/solver parameters (`predictive_contact_distance`, `character_padding`,
+        /// `collision_tolerance`, `filter`, `back_face_mode`, `enable_inner_body`, etc.) are fixed
+        /// at creation time and hashed into rollback headers. Locomotion parameters (`up`,
+        /// `max_slope_angle`, `mass`, `max_strength`, `shape_offset`, `supporting_volume`) are
+        /// snapshotted in runtime state and may be changed via setters after construction.
         #[derive(Clone, Debug)]
         pub struct $name {
             /// Initial solid convex shape in character-local coordinates.
             pub shape: $shape,
             /// Unit up direction (default +Y). In 2D only, zero selects top-down mode.
             pub up: $vec,
-            /// Maximum walkable slope in radians, in [0, π/2). Defaults to 50 degrees.
+            /// Maximum walkable slope in radians, in `[0, π/2)`. Defaults to 50 degrees.
             pub max_slope_angle: f32,
-            /// Virtual mass in kilograms, used when sharing an impact with a dynamic target.
+            /// Virtual mass in kilograms, used for dynamic pushes and gravitational support weight.
             pub mass: f32,
-            /// Total push force budget in newtons. Zero disables pushing.
+            /// Total lateral push force budget in newtons. Zero disables pushing.
             pub max_strength: f32,
+            /// Local-space offset applied to the collision shape relative to `position()`.
+            pub shape_offset: $vec,
+            /// Optional local-space plane bounding the foot region eligible for ground support.
+            /// When `None`, contacts strictly in the active shape's upper half are rejected.
+            pub supporting_volume: Option<SupportingPlane<$vec>>,
             /// Extra contact search distance beyond the resting band (default 0.1 m).
             pub predictive_contact_distance: f32,
-            /// Fraction of penetration recovered per iteration, in [0, 1].
+            /// Fraction of penetration recovered per iteration, in `[0, 1]`.
             pub penetration_recovery_speed: f32,
-            /// Maximum motion sweeps and recovery passes, in [1, 64].
+            /// Maximum motion sweeps and recovery passes, in `[1, 64]`.
             pub max_collision_iterations: u32,
-            /// Maximum active half-spaces and slide refinements, in [1, 16].
+            /// Maximum active half-spaces and slide refinements, in `[1, 16]`.
             pub max_constraint_iterations: u32,
             /// Discard residual motion after less than this many seconds remain.
             pub min_time_remaining: f32,
@@ -27,22 +47,34 @@ macro_rules! character_settings {
             pub collision_tolerance: f32,
             /// Skin gap left along the blocking normal, or along up for landing sweeps.
             pub character_padding: f32,
-            /// Maximum predictive samples used to seed a solve, in [1, 256].
+            /// Maximum reduced predictive samples used to seed a solve, in `[1, 256]`.
             pub max_num_hits: usize,
-            /// Cosine threshold for merging adjacent, same-body predictive samples.
+            /// Cosine threshold for merging same-body near-parallel predictive samples.
             pub hit_reduction_cos_max_angle: f32,
             /// Maximum stair lift along up.
             pub step_up: $vec,
-            /// Minimum forward distance to test for walkable stair support.
+            /// Forward distance to probe past a rounded stair lip when the initial landing is steep.
             pub step_forward_test: f32,
+            /// Minimum forward step length used during automatic stair climbing (default 0.02 m).
+            pub walk_stairs_min_step_forward: f32,
+            /// Minimum cosine between desired direction and opposing steep contact normal for stair steering (default cos 75°).
+            pub walk_stairs_cos_angle_forward_contact: f32,
             /// Extra landing sweep opposite up after the stair trial.
             pub step_down_extra: $vec,
             /// Maximum floor snap vector opposite up, default -0.5 m along Y.
             pub stick_to_floor_step_down: $vec,
+            /// Back-face culling policy for single-sided surfaces.
+            pub back_face_mode: $back_face,
             /// Query filter, excluding sensors by default.
             pub filter: $filter,
-            /// Optional host-owned proxy omitted from all character queries.
+            /// Optional host-owned kinematic proxy omitted from all character queries.
             pub enable_inner_body: Option<BodyId>,
+            /// Optional primary fixture handle on `enable_inner_body` updated when `set_shape` succeeds.
+            pub enable_inner_body_shape: Option<ShapeId>,
+            $(
+                $(#[$extra_meta])*
+                pub $extra_field: $extra_ty,
+            )*
         }
 
         impl $name {
@@ -54,6 +86,8 @@ macro_rules! character_settings {
                     max_slope_angle: 50. * core::f32::consts::PI / 180.,
                     mass: 70.,
                     max_strength: 100.,
+                    shape_offset: <$vec>::ZERO,
+                    supporting_volume: None,
                     predictive_contact_distance: 0.1,
                     penetration_recovery_speed: 1.,
                     max_collision_iterations: 8,
@@ -65,13 +99,20 @@ macro_rules! character_settings {
                     hit_reduction_cos_max_angle: 0.999,
                     step_up: <$vec>::Y * 0.4,
                     step_forward_test: 0.15,
+                    walk_stairs_min_step_forward: 0.02,
+                    walk_stairs_cos_angle_forward_contact: 0.258_819_04,
                     step_down_extra: <$vec>::Y * -0.05,
                     stick_to_floor_step_down: <$vec>::Y * -0.5,
+                    back_face_mode: <$back_face>::CollideWithBackFaces,
                     filter: $filter {
                         sensor_mode: baryx_core::SensorMode::Exclude,
                         ..<$filter>::ALL
                     },
                     enable_inner_body: None,
+                    enable_inner_body_shape: None,
+                    $(
+                        $extra_field: $extra_default,
+                    )*
                 }
             }
 
@@ -101,10 +142,13 @@ macro_rules! character_settings {
                 digest.wide(filter.exclude_shape.unwrap_or(ShapeId::NULL).raw());
             }
 
-            fn tuning(&self) -> Result<Tuning<$vec>> {
+            fn split_tuning(&self) -> Result<(StaticConfig, DynamicTuning<$vec>)> {
                 finite(self.mass.is_finite())?;
                 check(self.mass > 0. && self.filter.body_types & !7 == 0)?;
                 if self.enable_inner_body.is_some_and(|body| !live_body(body))
+                    || self
+                        .enable_inner_body_shape
+                        .is_some_and(|shape| !live_shape(shape))
                     || self
                         .filter
                         .exclude_body
@@ -122,11 +166,10 @@ macro_rules! character_settings {
                 {
                     return Err(PhysicsError::InvalidHandle);
                 }
-                Tuning {
-                    up: self.up,
-                    slope_cos: Tuning::<$vec>::new_slope(self.max_slope_angle)?,
-                    inverse_mass: 1. / self.mass,
-                    max_strength: self.max_strength,
+                if self.enable_inner_body_shape.is_some() && self.enable_inner_body.is_none() {
+                    return Err(PhysicsError::InvalidParameter);
+                }
+                let static_cfg = StaticConfig {
                     predictive: self.predictive_contact_distance,
                     recovery: self.penetration_recovery_speed,
                     sweeps: self.max_collision_iterations,
@@ -136,12 +179,24 @@ macro_rules! character_settings {
                     padding: self.character_padding,
                     max_hits: self.max_num_hits,
                     reduction_cos: self.hit_reduction_cos_max_angle,
-                    step_up: self.step_up,
                     step_test: self.step_forward_test,
+                    min_step_forward: self.walk_stairs_min_step_forward,
+                    cos_angle_forward_contact: self.walk_stairs_cos_angle_forward_contact,
+                }
+                .validate()?;
+                let dynamic_cfg = DynamicTuning {
+                    up: self.up,
+                    slope_cos: Tuning::<$vec>::new_slope(self.max_slope_angle)?,
+                    mass: self.mass,
+                    max_strength: self.max_strength,
+                    shape_offset: self.shape_offset,
+                    supporting_volume: self.supporting_volume,
+                    step_up: self.step_up,
                     step_extra: self.step_down_extra,
                     snap: self.stick_to_floor_step_down,
                 }
-                .validate($zero_up)
+                .validate($zero_up)?;
+                Ok((static_cfg, dynamic_cfg))
             }
         }
 
@@ -154,19 +209,35 @@ macro_rules! character_settings {
 }
 
 macro_rules! controller_accessors {
-    ($point:ty, $vec:ty, $shape:ty, $rotation:ty, $contact:ty) => {
+    ($point:ty, $vec:ty, $shape:ty, $rotation:ty, $contact:ty, $zero_up:expr) => {
         /// Overrides the stable extension ID before registration. Use distinct IDs for each controller.
         pub fn with_extension_id(mut self, id: u32) -> Self {
             self.extension_id = id;
             self
         }
 
-        /// The origin of the active shape in world position precision.
+        /// Assigns a stable peer identifier for character-vs-character self-exclusion.
+        pub fn with_peer_id(mut self, id: u64) -> Self {
+            self.peer_id = Some(id);
+            self
+        }
+
+        /// Returns the configured peer identifier, if any.
+        pub fn peer_id(&self) -> Option<u64> {
+            self.peer_id
+        }
+
+        /// Sets or clears the peer identifier used for character-vs-character self-exclusion.
+        pub fn set_peer_id(&mut self, id: Option<u64>) {
+            self.peer_id = id;
+        }
+
+        /// The origin of the character in world position precision.
         pub fn position(&self) -> $point {
             self.live_state().0.position
         }
 
-        /// Teleports without clearance testing and invalidates cached support.
+        /// Teleports without clearance testing and invalidates cached support and active contacts.
         pub fn set_position(&mut self, position: $point) -> Result {
             finite(Position::finite(position))?;
             self.sync_from_shared();
@@ -185,26 +256,51 @@ macro_rules! controller_accessors {
             velocity: $vec,
             policy: baryx_core::ReconcilePolicy,
         ) -> Result<baryx_core::ReconcileOutcome> {
+            let rotation = self.rotation();
+            self.reconcile_state_with_rotation(position, rotation, velocity, policy)
+        }
+
+        /// Apply authoritative position, orientation, and world-space velocity.
+        /// Within position and angular tolerances, retains cached support, carry, and active contacts.
+        /// Larger corrections teleport and detach support; call `refresh_contacts` to re-ground immediately.
+        pub fn reconcile_state_with_rotation(
+            &mut self,
+            position: $point,
+            rotation: $rotation,
+            velocity: $vec,
+            policy: baryx_core::ReconcilePolicy,
+        ) -> Result<baryx_core::ReconcileOutcome> {
             use baryx_core::ReconcileOutcome;
             policy.validate()?;
+            let rotation = validate_rotation(rotation)?;
             finite(Position::finite(position) && velocity.is_finite())?;
             self.sync_from_shared();
             let current_position = self.state.position;
+            let current_rotation = self.rotation;
             let current_velocity = (self.state.velocity + self.state.carry()).flush_subnormal();
-            if !policy.allows_soft(Position::distance_squared(position, current_position), 0.) {
+            let angular_error = rotation_distance(rotation, current_rotation);
+            if !policy.allows_soft(
+                Position::distance_squared(position, current_position),
+                angular_error,
+            ) {
                 self.state.position = position;
+                self.rotation = rotation;
                 self.reset_support();
                 self.state.velocity = velocity.flush_subnormal();
                 self.publish_shared();
                 return Ok(ReconcileOutcome::Teleported);
             }
-            if current_position == position && current_velocity == velocity {
+            if current_position == position
+                && current_rotation == rotation
+                && current_velocity == velocity
+            {
                 return Ok(ReconcileOutcome::Skipped);
             }
             let relative = velocity - self.state.carry();
             finite(relative.is_finite() && (relative + self.state.carry()).is_finite())?;
             self.state.velocity = relative.flush_subnormal();
             self.state.position = position;
+            self.rotation = rotation;
             self.publish_shared();
             Ok(ReconcileOutcome::SoftReconciled)
         }
@@ -212,6 +308,123 @@ macro_rules! controller_accessors {
         /// Current normalized collision-shape orientation.
         pub fn rotation(&self) -> $rotation {
             self.live_state().1
+        }
+
+        /// Sets the collision-shape orientation directly without clearance testing.
+        pub fn set_rotation(&mut self, rotation: $rotation) -> Result {
+            let rotation = validate_rotation(rotation)?;
+            self.sync_from_shared();
+            self.rotation = rotation;
+            self.publish_shared();
+            Ok(())
+        }
+
+        /// Active up vector (or zero in 2D top-down mode).
+        pub fn up(&self) -> $vec {
+            self.live_state().0.params.up
+        }
+
+        /// Updates the character's up axis and realigns stair/snap directions atomically.
+        pub fn set_up(&mut self, up: $vec) -> Result {
+            finite(up.is_finite())?;
+            check(($zero_up && up == <$vec>::ZERO) || (up.length_squared() - 1.).abs() <= 1e-4)?;
+            let unit_up = up.normalize_or_zero();
+            self.sync_from_shared();
+            let mut next = self.state.params;
+            next.up = unit_up;
+            next.step_up = unit_up * next.step_up.length();
+            next.step_extra = -unit_up * next.step_extra.length();
+            next.snap = -unit_up * next.snap.length();
+            let validated = next.validate($zero_up)?;
+            self.state.params = validated;
+            self.reset_support();
+            self.publish_shared();
+            Ok(())
+        }
+
+        /// Active maximum walkable slope angle in radians.
+        pub fn max_slope_angle(&self) -> f32 {
+            baryx_foundation::math::acos(self.live_state().0.params.slope_cos)
+        }
+
+        /// Updates the maximum walkable slope angle in radians, in `[0, π/2)`.
+        pub fn set_max_slope_angle(&mut self, angle: f32) -> Result {
+            let slope_cos = Tuning::<$vec>::new_slope(angle)?;
+            self.sync_from_shared();
+            self.state.params.slope_cos = slope_cos;
+            if let Some(contact) = self.state.support
+                && matches!(
+                    self.state.ground,
+                    GroundState::OnGround | GroundState::OnSteepGround
+                )
+            {
+                let cfg = self.state.tuning(self.static_cfg);
+                if cfg.steep(contact.surface_normal) {
+                    self.state.ground = GroundState::OnSteepGround;
+                } else {
+                    self.state.ground = GroundState::OnGround;
+                }
+            }
+            self.publish_shared();
+            Ok(())
+        }
+
+        /// Active virtual mass in kilograms.
+        pub fn mass(&self) -> f32 {
+            self.live_state().0.params.mass
+        }
+
+        /// Updates the virtual mass in kilograms (must be finite and strictly positive).
+        pub fn set_mass(&mut self, mass: f32) -> Result {
+            finite(mass.is_finite())?;
+            check(mass > 0. && (1. / mass).is_finite())?;
+            self.sync_from_shared();
+            self.state.params.mass = mass;
+            self.publish_shared();
+            Ok(())
+        }
+
+        /// Active lateral push strength budget in newtons.
+        pub fn max_strength(&self) -> f32 {
+            self.live_state().0.params.max_strength
+        }
+
+        /// Updates the lateral push strength budget in newtons (`>= 0`, zero disables pushing).
+        pub fn set_max_strength(&mut self, max_strength: f32) -> Result {
+            finite(max_strength.is_finite())?;
+            check(max_strength >= 0.)?;
+            self.sync_from_shared();
+            self.state.params.max_strength = max_strength;
+            self.publish_shared();
+            Ok(())
+        }
+
+        /// Active local-space shape offset relative to `position()`.
+        pub fn shape_offset(&self) -> $vec {
+            self.live_state().0.params.shape_offset
+        }
+
+        /// Updates the local-space collision shape offset relative to `position()`.
+        pub fn set_shape_offset(&mut self, offset: $vec) -> Result {
+            finite(offset.is_finite() && offset.length_squared().is_finite())?;
+            self.sync_from_shared();
+            self.state.params.shape_offset = offset.flush_subnormal();
+            self.publish_shared();
+            Ok(())
+        }
+
+        /// Active optional local-space ground-support bounding plane.
+        pub fn supporting_volume(&self) -> Option<SupportingPlane<$vec>> {
+            self.live_state().0.params.supporting_volume
+        }
+
+        /// Updates the optional local-space ground-support bounding plane.
+        pub fn set_supporting_volume(&mut self, plane: Option<SupportingPlane<$vec>>) -> Result {
+            let validated = plane.map(SupportingPlane::validate).transpose()?;
+            self.sync_from_shared();
+            self.state.params.supporting_volume = validated;
+            self.publish_shared();
+            Ok(())
         }
 
         /// Locomotion velocity in world axes, including any inherited support velocity.
@@ -276,7 +489,7 @@ macro_rules! controller_accessors {
             Ok(CharacterShapeId(index))
         }
 
-        /// Latest support classification, refreshed by a successful update.
+        /// Latest support classification, refreshed by a successful update or `refresh_contacts`.
         pub fn ground_state(&self) -> GroundState {
             self.live_state().0.ground
         }
@@ -310,12 +523,20 @@ macro_rules! controller_accessors {
 
         /// Body under the latest support contact.
         pub fn ground_body(&self) -> Option<BodyId> {
-            self.live_state().0.support.map(|hit| hit.body)
+            self.live_state()
+                .0
+                .support
+                .filter(|hit| hit.peer.is_none())
+                .map(|hit| hit.body)
         }
 
         /// Fixture or instance under the latest support contact.
         pub fn ground_shape(&self) -> Option<ShapeId> {
-            self.live_state().0.support.map(|hit| hit.shape)
+            self.live_state()
+                .0
+                .support
+                .filter(|hit| hit.peer.is_none())
+                .map(|hit| hit.shape)
         }
 
         /// Ground material, zero if there is no support.
@@ -323,14 +544,57 @@ macro_rules! controller_accessors {
             self.live_state().0.support.map_or(0, |hit| hit.material)
         }
 
-        /// Tests an outward unit surface normal against the configured slope limit.
-        pub fn is_slope_too_steep(&self, normal: $vec) -> bool {
-            self.cfg.steep(normal)
+        /// Synchronizes from shared world state (if registered) and returns the active contacts
+        /// recorded during the latest update, `refresh_contacts`, `restore_state`, or rollback.
+        ///
+        /// For immutable `&self` reads directly from shared rollback state, use
+        /// [`Self::active_contact_count`], [`Self::active_contact`],
+        /// [`Self::copy_active_contacts`], or [`Self::has_collided_with`].
+        pub fn active_contacts(&mut self) -> &[$contact] {
+            self.sync_from_shared();
+            self.active_contacts.as_slice()
         }
 
-        /// Tests whether the cached ground and a requested displacement permit a stair trial.
+        /// Number of active contacts in live synchronized state.
+        pub fn active_contact_count(&self) -> usize {
+            self.live_active_contact_count()
+        }
+
+        /// Reads the `index`-th active contact from live synchronized state.
+        pub fn active_contact(&self, index: usize) -> Option<$contact> {
+            self.live_active_contact(index)
+        }
+
+        /// Copies all live synchronized active contacts into `out`, reusing its capacity.
+        pub fn copy_active_contacts(&self, out: &mut Vec<$contact>) {
+            self.copy_live_active_contacts(out);
+        }
+
+        /// Returns whether the character collided with `body` during the latest update.
+        pub fn has_collided_with(&self, body: BodyId) -> bool {
+            self.live_has_collided_with(body)
+        }
+
+        /// Returns whether the character collided with peer character `peer_id` during the latest update.
+        pub fn has_collided_with_peer(&self, peer_id: u64) -> bool {
+            self.live_has_collided_with_peer(peer_id)
+        }
+
+        /// Returns whether the latest contact gather exceeded `max_num_hits` after hit reduction.
+        pub fn max_hits_exceeded(&self) -> bool {
+            self.live_state().0.max_hits_exceeded
+        }
+
+        /// Tests an outward unit surface normal against the active slope limit.
+        pub fn is_slope_too_steep(&self, normal: $vec) -> bool {
+            let state = self.live_state().0;
+            state.tuning(self.static_cfg).steep(normal)
+        }
+
+        /// Tests whether the cached ground, active steep/riser contacts, and desired
+        /// horizontal displacement permit a stair trial.
         pub fn can_walk_stairs(&self, displacement: $vec) -> bool {
-            motion::can_step(self.cfg, self.live_state().0, displacement)
+            self.live_can_walk_stairs(displacement)
         }
 
         /// Writes a standalone rollback payload, reusing the caller's buffer.
@@ -339,7 +603,7 @@ macro_rules! controller_accessors {
             self.write_state(out);
         }
 
-        /// Restores a payload atomically. The settings and the referenced palette entry must match.
+        /// Restores a payload atomically. The structural settings and referenced shape profile must match.
         pub fn restore_state(&mut self, bytes: &[u8]) -> Result {
             self.read_state(bytes)
         }
