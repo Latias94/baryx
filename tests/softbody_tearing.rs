@@ -50,21 +50,52 @@ fn cut(s: &mut SoftBodyController3d) {
 }
 
 #[derive(Default)]
-struct Draw {
+struct Draw<'a> {
+    controller: Option<&'a SoftBodyController3d>,
     lines: usize,
     faces: usize,
+    points: usize,
 }
-impl DebugDraw3d for Draw {
+impl Draw<'_> {
+    fn query_controller(&self) {
+        if let Some(s) = self.controller {
+            assert!(s.torn_edge_count() > 0 && s.torn_face_count() > 0);
+            let _ = (s.is_edge_torn(0), s.is_face_torn(0));
+            assert!(s.particle_position(0).unwrap().is_finite());
+            s.cast_ray(GAP, -Vec3::Z, 2.).unwrap();
+        }
+    }
+}
+impl DebugDraw3d for Draw<'_> {
     fn line(&mut self, a: Vec3, b: Vec3, _: u32) {
+        self.query_controller();
         assert!(a.is_finite() && b.is_finite());
         self.lines += 1;
     }
     fn point(&mut self, p: Vec3, _: f32, _: u32) {
+        self.query_controller();
         assert!(p.is_finite());
+        self.points += 1;
     }
     fn triangle(&mut self, _: Vec3, _: Vec3, _: Vec3, _: u32) {
+        self.query_controller();
         self.faces += 1;
     }
+}
+
+#[test]
+fn debug_draw_callbacks_can_query_the_same_controller() {
+    let mut w = World3d::new();
+    let mut s = register(&mut w, curtain(), 0.);
+    cut(&mut s);
+    let mut draw = Draw {
+        controller: Some(&s),
+        ..Default::default()
+    };
+    s.debug_draw_relative_to(Vec3::X, &mut draw);
+    assert_eq!(draw.points, s.particle_count());
+    assert_eq!(draw.faces, s.asset().faces().len() - s.torn_face_count());
+    assert!(draw.lines > 64 && draw.faces > 64);
 }
 
 #[test]
@@ -200,6 +231,39 @@ fn baryxwld_mid_tear_preserves_masks_and_continuation() {
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 #[test]
 fn auto_tear_trace_matches_across_simd_and_workers() {
+    use baryx_core::scheduler::TaskKind;
+    use baryx_foundation::simd::SimdLevel;
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    struct RecordingScheduler<'a> {
+        pool: &'a dyn TaskScheduler,
+        max_active_workers: AtomicUsize,
+    }
+    impl TaskScheduler for RecordingScheduler<'_> {
+        fn worker_count(&self) -> usize {
+            self.pool.worker_count()
+        }
+        fn scope_workers(&self, kind: TaskKind, count: usize, f: &(dyn Fn(usize) + Send + Sync)) {
+            let seen = AtomicUsize::new(0);
+            self.pool.scope_workers(kind, count, &|worker| {
+                f(worker);
+                seen.fetch_or(1 << worker, Relaxed);
+            });
+            if kind == TaskKind::SolverGang {
+                let active = seen.load(Relaxed).count_ones() as usize;
+                assert_eq!(active, count);
+                self.max_active_workers.fetch_max(active, Relaxed);
+            }
+        }
+    }
+
+    // A distance color needs more than 15 * 32 rows to dispatch all 16 workers.
+    let asset = SoftBodyAsset3d::cloth_grid(33, 32, 0.125, 0.1, 0.001, 0.005).unwrap();
+    assert!(
+        asset.constraint_batches()[0]
+            .iter()
+            .any(|batch| batch.len() > 15 * 32)
+    );
     let trace = |mode, scheduler: &dyn TaskScheduler| {
         let mut w = World3d::try_with_config(
             -Vec3::Y * 9.81,
@@ -209,13 +273,23 @@ fn auto_tear_trace_matches_across_simd_and_workers() {
             },
         )
         .unwrap();
-        let asset = SoftBodyAsset3d::cloth_grid(25, 22, 0.125, 0.1, 0.001, 0.005).unwrap();
-        let mut s = register(&mut w, asset, 0.08);
+        assert_eq!(w.provenance().simd_level, SimdLevel::resolve(mode));
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(miri)))]
+        if mode == SimdMode::Auto && std::is_x86_feature_detected!("avx2") {
+            assert_eq!(w.provenance().simd_level, SimdLevel::Avx2);
+        }
+        let recording = RecordingScheduler {
+            pool: scheduler,
+            max_active_workers: AtomicUsize::new(0),
+        };
+        let mut s = register(&mut w, asset.clone(), 0.08);
         pull(&mut s);
         let mut trace = Vec::new();
         let mut total = 0;
         for _ in 0..4 {
-            s.step_with_scheduler(&mut w, DT, scheduler).unwrap();
+            // Count only soft-body colors. A rigid solver gang cannot satisfy this assertion.
+            s.prepare_step(&mut w, DT, &recording).unwrap();
+            w.step_with_scheduler(DT, scheduler).unwrap();
             assert!(s.particle_positions().iter().all(|p| p.is_finite()));
             assert!(s.particle_velocities().iter().all(|v| v.is_finite()));
             let events = s.tear_events();
@@ -233,15 +307,50 @@ fn auto_tear_trace_matches_across_simd_and_workers() {
             trace.push((digests(&w, &s), events.to_vec()));
         }
         assert!(total > 2 && s.torn_face_count() > 0);
+        if scheduler.worker_count() > 1 {
+            assert_eq!(
+                recording.max_active_workers.load(Relaxed),
+                scheduler.worker_count()
+            );
+        }
         trace
     };
     let reference = trace(SimdMode::Scalar4, &InlineScheduler);
     for workers in 1..=16 {
         let pool = ResidentThreadPool::new(workers);
+        assert_eq!(pool.worker_count(), workers);
         for mode in [SimdMode::Scalar4, SimdMode::Wide4, SimdMode::Auto] {
             assert_eq!(trace(mode, &pool), reference, "{workers} workers {mode:?}");
         }
     }
+}
+
+#[cfg(feature = "f64-world")]
+#[test]
+fn zero_radius_cut_preserves_sub_f32_offsets_at_far_origin() {
+    let origin = DVec3::new(1e8, 0., 0.);
+    let asset = SoftBodyAsset3d::try_new(
+        vec![Vec3::X, Vec3::X + Vec3::Y],
+        vec![1.; 2],
+        vec![0.; 2],
+        vec![DistanceConstraint3d::new([0, 1], 1., 0.)],
+        vec![],
+        vec![],
+    )
+    .unwrap();
+    let mut w = World3dF64::new();
+    let mut s = SoftBodyController3dF64::register(
+        &mut w,
+        1,
+        asset,
+        BodyPose3d::new(origin, Quat::IDENTITY),
+        Default::default(),
+    )
+    .unwrap();
+    let hit = origin + DVec3::new(1., 0.5, 0.);
+    let miss = hit + DVec3::X * (1. / (1u32 << 25) as f64);
+    assert_eq!(s.tear_in_sphere(miss, 0.).unwrap(), 0);
+    assert_eq!(s.tear_in_sphere(hit, 0.).unwrap(), 1);
 }
 
 #[cfg(feature = "f64-world")]
@@ -288,7 +397,18 @@ fn steady_state_tear_allocations() {
     }
     let mut w = World3d::new();
     w.reserve_rollback_capacity(8, 8, 16, 12).unwrap();
-    let mut s = register(&mut w, curtain(), 0.15);
+    let mut s = SoftBodyController3d::register(
+        &mut w,
+        7,
+        curtain(),
+        BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
+        SoftBodyConfig3d {
+            max_edge_strain: 0.15,
+            enable_self_collision: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     let mut start = World3dSnapshot::default();
     let mut torn = World3dSnapshot::default();
     w.capture_snapshot(&mut start);
@@ -303,10 +423,13 @@ fn steady_state_tear_allocations() {
         s.step(&mut w, DT).unwrap();
         w.restore_snapshot(&torn).unwrap();
         s.cast_ray(GAP, -Vec3::Z, 2.).unwrap();
-        let mut draw = Draw::default();
+        let mut draw = Draw {
+            controller: Some(&s),
+            ..Default::default()
+        };
         s.debug_draw(&mut draw);
         s.debug_draw_relative_to(Vec3::X, &mut draw);
-        assert!(draw.faces > 0);
+        assert!(draw.faces > 0 && draw.lines > 0 && draw.points > 0);
     };
     for _ in 0..4 {
         cycle();

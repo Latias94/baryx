@@ -3,8 +3,9 @@ use crate::{
     coloring::{anchor_hops, batches_ordered},
     constraints::{bending, volume},
     finite, require,
+    state::{is_bit_set, set_bit},
 };
-use alloc::{vec, vec::Vec};
+use alloc::{sync::Arc, vec, vec::Vec};
 use baryx_3d::{PhysicsError, Vec3};
 use baryx_foundation::{
     fp_guard::DeterministicFpGuard,
@@ -197,13 +198,14 @@ pub struct SoftBodyAsset3d {
     pub(crate) volumes: Vec<VolumeConstraint3d>,
     pub(crate) faces: Vec<[usize; 3]>,
     pub(crate) lra: Vec<LraConstraint3d>,
+    pub(crate) lra_graph_connected: Vec<u32>,
     pub(crate) skinned: Vec<SkinnedConstraint3d>,
     pub(crate) colors: [Vec<Vec<usize>>; 3],
     pub(crate) adj_offsets: Vec<u32>,
     pub(crate) adj_neighbors: Vec<u32>,
     pub(crate) vert_edges: Csr,
-    pub(crate) edge_faces: Csr,
-    pub(crate) edge_bends: Csr,
+    pub(crate) vert_faces: Csr,
+    pub(crate) tears: Arc<TearAdjacency>,
     pub(crate) max_radius: f32,
     pub(crate) default_inv_mass: f32,
 }
@@ -243,18 +245,39 @@ fn edge_key(u: usize, v: usize) -> [u32; 2] {
     [u.min(v) as u32, u.max(v) as u32]
 }
 
+/// Shared by live cuts and Tier-1 validation so both derive exactly the same masks.
+#[derive(Debug)]
+pub(crate) struct TearAdjacency {
+    edge_faces: Csr,
+    edge_bends: Csr,
+}
+
+impl TearAdjacency {
+    pub fn mark_dependents(&self, edge: usize, faces: &mut [u32], bends: &mut [u32]) {
+        for &face in self.edge_faces.row(edge) {
+            set_bit(faces, face as usize);
+        }
+        for &bend in self.edge_bends.row(edge) {
+            set_bit(bends, bend as usize);
+        }
+    }
+}
+
 fn tear_adjacency(
+    n: usize,
     distances: &[DistanceConstraint3d],
     bends: &[DihedralBendConstraint3d],
     faces: &[[usize; 3]],
-) -> Result<(Csr, Csr)> {
+) -> Result<(Csr, Arc<TearAdjacency>)> {
     let keys = distances
         .iter()
         .map(|e| edge_key(e.vertices[0], e.vertices[1]));
     let mut face_edges = Vec::new();
+    let mut incident = Vec::new();
     let mut triangles = Vec::with_capacity(faces.len());
     for (i, &[a, b, c]) in faces.iter().enumerate() {
         let i = u32::try_from(i).map_err(|_| PhysicsError::CapacityExceeded)?;
+        incident.extend([a, b, c].map(|v| (v as u32, i)));
         for (u, v) in [(a, b), (b, c), (c, a)] {
             face_edges.push((edge_key(u, v), i));
         }
@@ -279,7 +302,15 @@ fn tear_adjacency(
             }
         }
     }
-    Ok((edge_faces, Csr::build(keys, bend_edges)?))
+    let vert_faces = Csr::build(0..n as u32, incident)?;
+    let edge_bends = Csr::build(keys, bend_edges)?;
+    Ok((
+        vert_faces,
+        Arc::new(TearAdjacency {
+            edge_faces,
+            edge_bends,
+        }),
+    ))
 }
 
 pub(crate) fn grid(dims: &[usize], spacing: f32, mass: f32) -> Result<usize> {
@@ -419,7 +450,7 @@ impl SoftBodyAsset3d {
             incident.extend(edge.vertices.map(|v| (v as u32, i)));
         }
         let vert_edges = Csr::build(0..n as u32, incident)?;
-        let (edge_faces, edge_bends) = tear_adjacency(&distances, &bends, &[])?;
+        let (vert_faces, tears) = tear_adjacency(n, &distances, &bends, &[])?;
         let (adj_offsets, adj_neighbors) = build_adjacency(n, &distances, &[]);
         let hops = anchor_hops(n, &weights, &adj_offsets, &adj_neighbors);
         let colors = [
@@ -436,13 +467,14 @@ impl SoftBodyAsset3d {
             volumes,
             faces: Vec::new(),
             lra: Vec::new(),
+            lra_graph_connected: Vec::new(),
             skinned: Vec::new(),
             colors,
             adj_offsets,
             adj_neighbors,
             vert_edges,
-            edge_faces,
-            edge_bends,
+            vert_faces,
+            tears,
             max_radius,
             default_inv_mass,
         })
@@ -462,7 +494,7 @@ impl SoftBodyAsset3d {
                     .all(|&i| (i as usize) < faces.len()),
             )?;
         }
-        (self.edge_faces, self.edge_bends) = tear_adjacency(&self.distances, &self.bends, &faces)?;
+        (self.vert_faces, self.tears) = tear_adjacency(n, &self.distances, &self.bends, &faces)?;
         self.faces = faces;
         let (adj_offsets, adj_neighbors) = build_adjacency(n, &self.distances, &self.faces);
         self.adj_offsets = adj_offsets;
@@ -476,7 +508,54 @@ impl SoftBodyAsset3d {
         self.with_faces(faces)
     }
 
-    /// Attaches explicit long-range attachment constraints.
+    /// Label distance components by their lowest vertex plus one. Faces never link LRA islands.
+    pub(crate) fn distance_components(
+        &self,
+        component: &mut [u32],
+        queue: &mut Vec<usize>,
+        torn: impl Fn(usize) -> bool,
+    ) {
+        component.fill(0);
+        for root in 0..component.len() {
+            if component[root] != 0 {
+                continue;
+            }
+            let id = root as u32 + 1;
+            component[root] = id;
+            queue.clear();
+            queue.push(root);
+            let mut head = 0;
+            while head < queue.len() {
+                let u = queue[head];
+                head += 1;
+                for &edge in self.vert_edges.row(u) {
+                    let edge = edge as usize;
+                    if torn(edge) {
+                        continue;
+                    }
+                    let [a, b] = self.distances[edge].vertices;
+                    let v = if u == a { b } else { a };
+                    if component[v] == 0 {
+                        component[v] = id;
+                        queue.push(v);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn still_adjacent(&self, i: usize, j: usize, edges: &[u32], faces: &[u32]) -> bool {
+        self.vert_edges.row(i).iter().any(|&edge| {
+            let edge = edge as usize;
+            !is_bit_set(edges, edge) && self.distances[edge].vertices.contains(&j)
+        }) || self.vert_faces.row(i).iter().any(|&face| {
+            let face = face as usize;
+            !is_bit_set(faces, face) && self.faces[face].contains(&j)
+        })
+    }
+
+    /// Attaches explicit long-range attachment constraints. Tethers between disconnected
+    /// rest components are independent of distance-edge tears.
     pub fn with_lra_constraints(mut self, lra: Vec<LraConstraint3d>) -> Result<Self> {
         let n = self.rest.len();
         for row in &lra {
@@ -487,6 +566,16 @@ impl SoftBodyAsset3d {
                     && row.anchor != row.vertex
                     && row.max_distance > 0.0,
             )?;
+        }
+        self.lra_graph_connected = vec![0; lra.len().div_ceil(32)];
+        if !lra.is_empty() {
+            let mut component = vec![0; n];
+            self.distance_components(&mut component, &mut Vec::with_capacity(n), |_| false);
+            for (i, row) in lra.iter().enumerate() {
+                if component[row.anchor] == component[row.vertex] {
+                    set_bit(&mut self.lra_graph_connected, i);
+                }
+            }
         }
         self.lra = lra;
         Ok(self)

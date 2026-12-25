@@ -22,12 +22,8 @@ pub(crate) fn mark_edge_torn<P>(a: &SoftBodyAsset3d, f: &mut Frame<P>, edge: usi
         return false;
     }
     set_bit(&mut f.torn_edges, edge);
-    for &face in a.edge_faces.row(edge) {
-        set_bit(&mut f.torn_faces, face as usize);
-    }
-    for &bend in a.edge_bends.row(edge) {
-        set_bit(&mut f.torn_bends, bend as usize);
-    }
+    a.tears
+        .mark_dependents(edge, &mut f.torn_faces, &mut f.torn_bends);
     true
 }
 
