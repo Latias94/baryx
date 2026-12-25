@@ -1,0 +1,127 @@
+//! Overlap identity survives independently parked solver components.
+use super::*;
+#[derive(Default)]
+pub(super) struct SensorTable {
+    pub ids: Vec<ShapeId>,
+    pub prev: Vec<SensorEvent>,
+    pub next: Vec<SensorEvent>,
+    pub passes: Vec<(f32, SensorEvent)>,
+}
+pub(super) fn key(e: &SensorEvent) -> (ShapeId, ShapeId) {
+    (e.sensor_shape, e.visitor_shape)
+}
+impl SensorTable {
+    pub fn register(&mut self, id: ShapeId, enabled: bool) {
+        match self.ids.binary_search(&id) {
+            Ok(i) if !enabled => {
+                self.ids.remove(i);
+            }
+            Err(i) if enabled => self.ids.insert(i, id),
+            _ => (),
+        }
+    }
+    pub fn retire(&mut self, id: BodyId, shape: Option<ShapeId>, pending: &mut PendingEvents) {
+        self.prev.retain(|e| {
+            let remove = shape.map_or(e.sensor_body == id || e.visitor_body == id, |sh| {
+                sh == e.sensor_shape || sh == e.visitor_shape
+            });
+            if remove {
+                pending.sensor_exit(*e);
+            }
+            !remove
+        });
+    }
+    pub fn advance(&mut self, out: &mut StepEvents) {
+        self.next.sort_unstable_by_key(key);
+        self.next.dedup_by_key(|e| key(e));
+        let mut old = self.prev.iter().peekable();
+        for e in &self.next {
+            while old.peek().is_some_and(|x| key(x) < key(e)) {
+                if let Some(x) = old.next() {
+                    out.sensors.push(SensorEvent {
+                        entered: false,
+                        ..*x
+                    });
+                }
+            }
+            if old.peek().is_some_and(|x| key(x) == key(e)) {
+                old.next();
+            } else {
+                out.sensors.push(*e);
+            }
+        }
+        out.sensors.extend(old.map(|e| SensorEvent {
+            entered: false,
+            ..*e
+        }));
+        ::core::mem::swap(&mut self.prev, &mut self.next);
+    }
+    pub fn publish_passes(&mut self, events: &mut StepEvents) {
+        self.passes
+            .sort_unstable_by_key(|(t, e)| (key(e), t.to_bits()));
+        self.passes.dedup_by_key(|(_, e)| key(e));
+        self.passes
+            .sort_unstable_by_key(|(t, e)| (t.to_bits(), key(e)));
+        for (_, e) in self.passes.drain(..) {
+            events.sensors.push(e);
+            events.sensors.push(SensorEvent {
+                entered: false,
+                ..e
+            });
+        }
+    }
+}
+impl<P: WorldPos3> State<P> {
+    pub(super) fn sleeping_sensor_pairs(
+        &self,
+        tree: &Bvh4Tree3d,
+        out: &mut Vec<PairKey>,
+        limit: usize,
+    ) -> Res {
+        if self.sensors.ids.is_empty() {
+            return Ok(());
+        }
+        let n = out.len();
+        for slab in self.sets.sleeping_directory().iter().flatten() {
+            for b in &slab.bodies {
+                let mut cursor = b.head;
+                while let Some(id) = cursor {
+                    let sh = self.shape(id)?;
+                    cursor = sh.next;
+                    let a = self.bounds(sh);
+                    let d = sh.data();
+                    let mut add = |i| {
+                        let other = self.by_index(i);
+                        if other.owner != b.id
+                            && (other.data().is_sensor || d.is_sensor)
+                            && self.bounds(other).intersects(a)
+                            && (id < other.id
+                                || self
+                                    .slot(other.owner)
+                                    .is_ok_and(|s| s.set_index == SET_STATIC))
+                        {
+                            out.push(PairKey::new(id.index, i));
+                        }
+                    };
+                    tree.query_aabb_with(a, d.filter, self.config.simd_mode, &mut add);
+                    for &plane in &self.ids.planes {
+                        let p = self.shape(plane)?;
+                        if (p.data().is_sensor || d.is_sensor)
+                            && planes::intersects(self.sim(self.slot(p.owner)?), p.data(), a, 0.)
+                        {
+                            out.push(PairKey::new(id.index, plane.index));
+                        }
+                    }
+                    if out.len() > limit {
+                        return Err(PhysicsError::CapacityExceeded);
+                    }
+                }
+            }
+        }
+        if out.len() > n {
+            out.sort_unstable();
+            out.dedup();
+        }
+        Ok(())
+    }
+}

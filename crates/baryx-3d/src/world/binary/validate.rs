@@ -324,7 +324,7 @@ pub(super) fn restore<P: WorldPos3>(
         // so a small frame cannot request multi-GB pools.
         let max_pairs =
             (limits.max_total_bytes / 4096).min(limits.max_shapes.max(64).saturating_mul(64));
-        let max_pages = 1024usize;
+        let max_pages = 8192usize;
         let est_bytes = b
             .saturating_mul(1024)
             .saturating_add(s.saturating_mul(512))

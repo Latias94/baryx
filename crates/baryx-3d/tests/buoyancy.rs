@@ -194,6 +194,8 @@ fn compound_shapes_are_volume_weighted_and_sensors_are_ignored() {
     let r = w.apply_buoyancy_impulse(id, &water(), 0.125).unwrap();
     assert!(r.applied);
     assert_eq!(r.buoyancy_impulse, -w.gravity() * 187.5);
+    assert_eq!(w.body_velocity(id).unwrap().1, Vec3::ZERO);
+    w.step(0.125).unwrap();
     assert!(w.body_velocity(id).unwrap().1.z > 0.);
 }
 

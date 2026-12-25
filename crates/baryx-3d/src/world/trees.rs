@@ -24,7 +24,7 @@ impl ArticulationLinkId {
 // Rigid handles always have odd generations. Even generations are reserved
 // here for callback identity only and never resolve through the rigid pools.
 impl ArticulationId {
-    fn body(self) -> BodyId {
+    pub(super) fn body(self) -> BodyId {
         BodyId::from_raw(self.0, !self.1)
     }
 }
@@ -162,6 +162,8 @@ pub(super) struct Trees<P> {
     ids: IdPool,
     shape_ids: IdPool,
     entries: Vec<Entry<P>>,
+    spare: Vec<Entry<P>>,
+    empty: EmptyTopology,
     cache: Vec<Impulse>,
     rows: Vec<Row>,
     order: Vec<(usize, usize)>,
@@ -175,6 +177,39 @@ pub(super) struct Trees<P> {
     late: Vec<(BodyId, BodyState3d)>,
 }
 impl<P: WorldPos3> Trees<P> {
+    pub(super) fn ccd_links(
+        &self,
+        area: Aabb3,
+        origin: DVec3,
+        mut visit: impl FnMut(ArticulationLinkId, ShapeId, &ShapeDesc3d, Transform3) -> Res,
+    ) -> Res {
+        for e in &self.entries {
+            if !e.cached_aabb.intersects(area) {
+                continue;
+            }
+            for c in e.shapes.iter() {
+                let mut t = e.tree.link_world_pose(c.link)? * c.desc.local_transform;
+                t.p = host::subtract(e.origin.to_dvec3(), origin)
+                    .offset(t.p)
+                    .sub_to_f32(DVec3::ZERO);
+                visit(ArticulationLinkId(e.id, c.link), c.id, &c.desc, t)?;
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn ccd_response(
+        &mut self,
+        id: ArticulationLinkId,
+        p: P,
+        n: Vec3,
+    ) -> Res<(Vec3, f32)> {
+        let e = self.get_mut(id.0)?;
+        let x = p.sub_to_f32(e.origin);
+        Ok((
+            e.tree.link_velocity_at_point(id.1, x)?,
+            e.tree.link_impulse_response(id.1, x, n)?,
+        ))
+    }
     pub(super) fn release_checkpoint_roots(&mut self, empty: &EmptyTopology) {
         for entry in &mut self.entries {
             entry.shapes.clone_from(&empty.shapes);
@@ -217,7 +252,24 @@ impl<P: WorldPos3> Trees<P> {
         d.late.clear();
         self.ids.copy_into(&mut d.ids);
         self.shape_ids.copy_into(&mut d.shape_ids);
-        d.entries.clone_from(&self.entries);
+        while d.entries.len() > self.entries.len() {
+            if let Some(mut entry) = d.entries.pop() {
+                entry.shapes.clone_from(&d.empty.shapes);
+                entry.tree.release_checkpoint_links(&d.empty.links);
+                d.spare.push(entry);
+            }
+        }
+        for (i, b) in self.entries.iter().enumerate() {
+            if i == d.entries.len() {
+                if let Some(entry) = d.spare.pop() {
+                    d.entries.push(entry);
+                } else {
+                    d.entries.push(b.clone());
+                    continue;
+                }
+            }
+            d.entries[i].clone_from(b);
+        }
         d.cache.clone_from(&self.cache);
     }
     pub fn hash(&self, h: &mut CanonicalHasher, exact: bool) -> Res {

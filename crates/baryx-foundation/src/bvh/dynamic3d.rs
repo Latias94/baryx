@@ -1023,6 +1023,8 @@ pub struct DynamicBvh4_3d {
     removed: Vec<usize>,
     vacant: Vec<Parent>,
     rebuilds: u64,
+    quality_cost: f64,
+    dirty_paths: usize,
     links: Topology,
     build: Build,
     front: Arc<Bvh4Tree3d>,
@@ -1231,11 +1233,11 @@ impl DynamicBvh4_3d {
         if !tight.intersects(tight) {
             return Err(PhysicsError::DegenerateShape);
         }
+        let fat = fatten(tight, displacement, self.margin);
         if p.fat_aabb.union(tight) == p.fat_aabb {
             p.tight_aabb = tight;
             return Ok(false);
         }
-        let fat = fatten(tight, displacement, self.margin);
         p.tight_aabb = tight;
         p.fat_aabb = fat;
         if !p.moved {
@@ -1243,6 +1245,32 @@ impl DynamicBvh4_3d {
             p.moved = true;
         }
         Ok(true)
+    }
+    /// Queue a contained edit for pair rediscovery without changing tree topology.
+    pub fn mark_proxy_moved(&mut self, id: DynamicProxyId) -> Result<(), PhysicsError> {
+        let p = self
+            .proxies
+            .get_mut(id.0 as usize)
+            .and_then(Option::as_mut)
+            .ok_or(PhysicsError::InvalidHandle)?;
+        if !p.moved {
+            p.moved = true;
+            self.pending.push(id);
+        }
+        Ok(())
+    }
+    /// Flush bounds for a cold query while retaining the moved set for publication.
+    pub fn flush_sparse_bounds(&mut self) {
+        if self.pending.is_empty() && !self.topology_dirty {
+            return;
+        }
+        self.commit_sparse_updates();
+        for &id in &self.moved {
+            if let Some(p) = &mut self.proxies[id.0 as usize] {
+                p.moved = true;
+                self.pending.push(id);
+            }
+        }
     }
     /// Number of full SAH builds, excluding sparse path updates.
     pub fn rebuild_count(&self) -> u64 {
@@ -1333,6 +1361,9 @@ impl DynamicBvh4_3d {
         other.leaves.clone_from(&t.leaves);
         other.filters.clone_from(&t.filters);
         self.back_dirty.clear();
+        self.quality_cost = tree_cost(&self.front);
+        self.dirty_paths = 0;
+        debug_assert!(tree_depth(&self.front) <= 20);
     }
     fn writable_tree(buffer: &mut Arc<Bvh4Tree3d>) -> &mut Storage {
         if Arc::get_mut(buffer).is_none() || !matches!(buffer.storage, Storage::Dynamic(_)) {
@@ -1427,6 +1458,28 @@ impl DynamicBvh4_3d {
                 }
                 continue;
             }
+            // Prefer a nearby empty lane over the last unrelated removal.
+            let score = |parent: &Parent| {
+                let node = &a.nodes[parent.node as usize];
+                let mut merged = p.fat_aabb;
+                for (slot, &child) in node.child_id.iter().enumerate() {
+                    if child != EMPTY_SLOT {
+                        merged = merged.union(bounds(node, slot));
+                    }
+                }
+                surface_cost(merged)
+            };
+            if let Some((k, _)) = self
+                .vacant
+                .iter()
+                .enumerate()
+                .rev()
+                .take(32)
+                .min_by(|a, b| score(a.1).total_cmp(&score(b.1)))
+            {
+                let last = self.vacant.len() - 1;
+                self.vacant.swap(k, last);
+            }
             let Some(parent) = self.vacant.pop() else {
                 return false;
             };
@@ -1476,6 +1529,17 @@ impl DynamicBvh4_3d {
             self.removed.clear();
         } else if !self.pending.is_empty() {
             self.refit_pending();
+        }
+        // Refits and vacant-slot replacement never change internal links or
+        // height. Amortize the quality scan over a batch of dirty paths.
+        self.dirty_paths = self.dirty_paths.saturating_add(self.pending.len());
+        if self.active.len() >= 32 && self.dirty_paths >= self.active.len().div_ceil(2) {
+            self.dirty_paths = 0;
+            // The deepest traversal has a 64-slot stack with at most
+            // three siblings per level. Refit preserves the whole topology.
+            if tree_depth(&self.front) > 20 || tree_cost(&self.front) > self.quality_cost * 4. {
+                self.rebuild();
+            }
         }
         self.topology_dirty = false;
         self.moved_leaves.clear();
@@ -1527,6 +1591,8 @@ impl DynamicBvh4_3d {
         dst.vacant.clone_from(&self.vacant);
         dst.rebuilds = self.rebuilds;
         dst.margin = self.margin;
+        dst.quality_cost = self.quality_cost;
+        dst.dirty_paths = self.dirty_paths;
         dst.topology_dirty = self.topology_dirty;
         dst.front.clone_from(&self.front);
         dst.back = None;
@@ -1541,6 +1607,49 @@ impl DynamicBvh4_3d {
         dst.links.leaf_parent.clone_from(&self.links.leaf_parent);
         dst.links.leaf_proxy.clone_from(&self.links.leaf_proxy);
     }
+}
+
+fn surface_cost(b: Aabb3) -> f64 {
+    let x = b.max.x as f64 - b.min.x as f64;
+    let y = b.max.y as f64 - b.min.y as f64;
+    let z = b.max.z as f64 - b.min.z as f64;
+    x * y + y * z + z * x
+}
+fn tree_cost(tree: &Bvh4Tree3d) -> f64 {
+    let mut cost = 0.;
+    for node in tree.nodes() {
+        for (slot, &child) in node.child_id.iter().enumerate() {
+            if child != EMPTY_SLOT && child & IS_LEAF_BIT == 0 {
+                let b = bounds(node, slot);
+                if b.intersects(b) {
+                    cost += surface_cost(b);
+                }
+            }
+        }
+    }
+    cost
+}
+fn tree_depth(tree: &Bvh4Tree3d) -> usize {
+    let nodes = tree.nodes();
+    if nodes.is_empty() {
+        return 0;
+    }
+    fn visit(nodes: &[Bvh4Node3d], index: usize, parent: usize) -> usize {
+        let node = &nodes[index];
+        let mut best = parent;
+        for &child in &node.child_id {
+            if child == EMPTY_SLOT || child & IS_LEAF_BIT != 0 {
+                continue;
+            }
+            best = best.max(visit(
+                nodes,
+                (child & CHILD_INDEX_MASK) as usize,
+                parent + 1,
+            ));
+        }
+        best
+    }
+    visit(nodes, 0, 1)
 }
 
 #[cfg(test)]

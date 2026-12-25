@@ -53,6 +53,8 @@ impl<P: WorldPos3> State<P> {
         size_of::<Self>()
             + self.pending_moves.len() * size_of::<BodyMoveRecord3d<P>>()
             + self.continuous.len() * size_of::<BodyId>()
+            + self.sensors.ids.len() * size_of::<ShapeId>()
+            + self.sensors.prev.len() * size_of::<SensorEvent>()
             + self.queue.len() * size_of::<query::streaming::Operation>()
             + extra
             + self.sets.awake_set.sims.len()
@@ -63,6 +65,8 @@ impl<P: WorldPos3> State<P> {
     }
     fn copy_to(&self, d: &mut Self, pools: &mut Pools<P>) {
         d.pending_moves.clone_from(&self.pending_moves);
+        d.sensors.ids.clone_from(&self.sensors.ids);
+        d.sensors.prev.clone_from(&self.sensors.prev);
         d.ignored.clone_from(&self.ignored);
         d.tick = self.tick;
         d.continuous.clone_from(&self.continuous);
@@ -95,6 +99,7 @@ impl<P: WorldPos3> State<P> {
 }
 impl CowPools {
     fn reserve(&mut self, bodies: usize, shapes: usize, pages: usize) -> Res {
+        self.budget = pages;
         self.body.try_reserve_pages(pages)?;
         self.shape.try_reserve_pages(pages)?;
         self.user.try_reserve_pages(pages)?;
@@ -119,11 +124,13 @@ impl<P> Pools<P> {
             && undo.original.is_none()
         {
             undo.original = Some(original);
+        } else {
+            self.spare_cow = Some(original);
         }
     }
 }
 impl<P: WorldPos3> World3dCore<P> {
-    /// Install a uniquely identified, versioned extension in registration order.
+    /// Install a uniquely identified, versioned extension in canonical ID order.
     pub fn register_extension(&mut self, e: Box<dyn WorldExtension + Send + Sync>) -> Res {
         if self
             .extensions
@@ -132,7 +139,27 @@ impl<P: WorldPos3> World3dCore<P> {
         {
             return Err(PhysicsError::DuplicateOrderKey);
         }
-        self.extensions.push(e);
+        let index = self
+            .extensions
+            .partition_point(|x| x.extension_id() < e.extension_id());
+        self.extensions.insert(index, e);
+        self.owner_checks.insert(index, None);
+        Ok(())
+    }
+    /// Register an extension whose opaque bytes contain required body owners.
+    /// The validator receives a live-handle lookup in the staged world. Only
+    /// required owners should be checked. Historical contact IDs may be stale.
+    /// Validation precedes all restore callbacks for snapshots and binary frames.
+    pub fn register_extension_with_owner_check(
+        &mut self,
+        e: Box<dyn WorldExtension + Send + Sync>,
+        validate: OwnerCheck,
+    ) -> Res {
+        let index = self
+            .extensions
+            .partition_point(|x| x.extension_id() < e.extension_id());
+        self.register_extension(e)?;
+        self.owner_checks[index] = Some(validate);
         Ok(())
     }
     /// Estimate current hot payload before extension serialization.
@@ -180,7 +207,11 @@ impl<P: WorldPos3> World3dCore<P> {
         self.s.contacts.reserve(pairs)?;
         self.s.pending.try_reserve(pairs)?;
         reserve(&mut self.events.contacts, pairs)?;
-        reserve(&mut self.events.sensors, pairs)?;
+        reserve(&mut self.s.sensors.ids, shapes)?;
+        reserve(&mut self.s.sensors.prev, pairs)?;
+        reserve(&mut self.s.sensors.next, pairs)?;
+        reserve(&mut self.s.sensors.passes, pairs)?;
+        reserve(&mut self.events.sensors, pairs.saturating_mul(2))?;
         reserve(&mut self.events.quarantined, bodies)?;
         reserve(&mut self.events.broken_joints, pairs)?;
         reserve(&mut self.spare_events.contacts, pairs)?;
@@ -209,7 +240,16 @@ impl<P: WorldPos3> World3dCore<P> {
             shapes.max(self.s.shapes.len()),
         );
         if pages != self.pages || self.limits.is_none() {
-            let mut next = CowPools::default();
+            let mut next = if self
+                .pools
+                .spare_cow
+                .as_ref()
+                .is_some_and(|p| p.budget == pages)
+            {
+                self.pools.spare_cow.take().ok_or(BAD)?
+            } else {
+                CowPools::default()
+            };
             next.reserve(widths.0, widths.1, pages)?;
             self.pools.install_cow(next);
         } else {
@@ -250,6 +290,11 @@ impl<P: WorldPos3> World3dCore<P> {
         {
             return Err(BAD);
         }
+        for (check, record) in self.owner_checks.iter().zip(&snap.extensions) {
+            if let Some(validate) = check {
+                validate(&record.bytes, &|id| snap.s.slot(id).is_ok())?;
+            }
+        }
         let next = self.prepare_restore_pools(snap)?;
         self.restore_extensions(snap)?;
         self.restore_core(snap, next)?;
@@ -260,8 +305,27 @@ impl<P: WorldPos3> World3dCore<P> {
     fn prepare_restore_pools(&mut self, snap: &Snapshot<P>) -> Res<Option<CowPools>> {
         let mut next = None;
         if snap.limits.is_some() && (self.limits.is_none() || self.pages != snap.pages) {
-            let mut pools = CowPools::default();
-            pools.reserve(snap.s.slots.len(), snap.s.shapes.len(), snap.pages)?;
+            // Retain one idle physical pool. Each pool owns its own hard
+            // recycling limit, so a smaller logical budget never sees surplus pages.
+            let mut pools = if self
+                .pools
+                .spare_cow
+                .as_ref()
+                .is_some_and(|p| p.budget == snap.pages)
+            {
+                self.pools.spare_cow.take().ok_or(BAD)?
+            } else {
+                let mut p = CowPools::default();
+                p.reserve(snap.s.slots.len(), snap.s.shapes.len(), snap.pages)?;
+                p
+            };
+            let (b, s, u) = pools.widths;
+            if snap.s.slots.page_count() > b
+                || snap.s.shapes.page_count() > s
+                || snap.s.users.page_count() > u
+            {
+                pools.reserve(snap.s.slots.len(), snap.s.shapes.len(), snap.pages)?;
+            }
             next = Some(pools);
         } else if snap.limits.is_some() {
             let cow = &mut self.pools.cow;
@@ -498,6 +562,13 @@ impl<P: WorldPos3> World3dCore<P> {
                 );
             }
         }
+        h.push_u64(s.sensors.prev.len() as u64);
+        for e in &s.sensors.prev {
+            h.push_u64(e.sensor_shape.raw());
+            h.push_u64(e.visitor_shape.raw());
+            h.push_u64(e.sensor_body.raw());
+            h.push_u64(e.visitor_body.raw());
+        }
         h.push_u64(s.tick);
         h.push_u32(exact as u32);
         if exact {
@@ -536,6 +607,12 @@ impl<P: WorldPos3> World3dCore<P> {
                 }
             }
             s.ids.compounds.hash(&mut h);
+            for &(id, (p, inv, t)) in &s.ids.overrides {
+                h.push_u64(id.raw());
+                for v in [p.x, p.y, p.z, inv, t.xx, t.yy, t.zz, t.xy, t.xz, t.yz] {
+                    h.push_f32(v)?;
+                }
+            }
             if let Some((a, b, c)) = self.limits {
                 h.push_u32(1);
                 for n in [a, b, c, self.pages] {

@@ -60,6 +60,7 @@ impl<P: WorldPos3> World3dCore<P> {
             let mut next = self.spare_ids.take().unwrap_or_default();
             let ids = Arc::make_mut(&mut next);
             // A recovered world can fracture before it has recycled a matching directory.
+            ids.overrides.clone_from(&self.s.ids.overrides);
             ids.planes.clone_from(&self.s.ids.planes);
             self.s.ids.compounds.copy_into(&mut ids.compounds);
             self.s.ids.body.copy_into(&mut ids.body);

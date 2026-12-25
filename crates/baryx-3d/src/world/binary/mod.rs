@@ -12,6 +12,9 @@ use baryx_foundation::{
 };
 
 const META: u32 = 0x4154_454d;
+mod outputs;
+const OUTPUTS: u32 = u32::from_le_bytes(*b"OUTP");
+const SHAPETABLE: u32 = u32::from_le_bytes(*b"SHAP");
 const STATE: u32 = u32::from_le_bytes(*b"STAT");
 const EXTENSIONS: u32 = 0x5458_4545;
 trait BinaryKind {
@@ -177,7 +180,11 @@ pub(super) fn posr<P: WorldPos3>(r: &mut BinaryReader<'_>) -> Result<P, PhysicsE
     Ok(value)
 }
 
-fn encode_state3<P: WorldPos3>(w: &mut BinaryWriter<'_>, s: &State<P>) -> Result<(), PhysicsError> {
+fn encode_state3<P: WorldPos3>(
+    w: &mut BinaryWriter<'_>,
+    s: &State<P>,
+    table: &mut ShapeTable,
+) -> Result<(), PhysicsError> {
     w.u64(s.tick)?;
     v3w(w, s.gravity)?;
     let mut c = Vec::new();
@@ -218,7 +225,7 @@ fn encode_state3<P: WorldPos3>(w: &mut BinaryWriter<'_>, s: &State<P>) -> Result
         }
         w.u8(x.desc.is_some() as u8)?;
         if let Some(d) = &x.desc {
-            encode_desc(w, d)?;
+            encode_desc(w, d, table)?;
         }
         w.u8(x.proxy_owner as u8)?;
     }
@@ -226,29 +233,31 @@ fn encode_state3<P: WorldPos3>(w: &mut BinaryWriter<'_>, s: &State<P>) -> Result
     encode_links(w, &s.links)?;
     encode_contacts(w, &s.contacts)?;
     encode_pending(w, &s.pending)?;
-    w.u64(s.continuous.len() as u64)?;
-    for &id in &s.continuous {
+    w.u64(s.sensors.prev.len() as u64)?;
+    for e in &s.sensors.prev {
+        for id in [
+            e.sensor_shape.raw(),
+            e.visitor_shape.raw(),
+            e.sensor_body.raw(),
+            e.visitor_body.raw(),
+        ] {
+            w.u64(id)?;
+        }
+    }
+    w.u64(s.ids.overrides.len() as u64)?;
+    for &(id, (center, inv, inertia)) in &s.ids.overrides {
         idw(w, id.raw())?;
+        v3w(w, center)?;
+        f32w(w, inv)?;
+        sw(w, inertia)?;
     }
-    w.u64(s.pending_moves.len() as u64)?;
-    for m in &s.pending_moves {
-        idw(w, m.body_id.raw())?;
-        posw(w, m.prev_pose.p)?;
-        qw(w, m.prev_pose.q)?;
-        w.u64(m.user_data)?;
-        posw(w, m.pose.p)?;
-        qw(w, m.pose.q)?;
-        v3w(w, m.linear_velocity)?;
-        v3w(w, m.angular_velocity)?;
-        w.u8(m.went_to_sleep as u8)?;
-        w.u8(m.woke_up as u8)?;
-        w.u8(m.teleported as u8)?;
-    }
+    outputs::write_moves(w, &s.pending_moves)?;
     Ok(())
 }
 fn decode_state3<P: WorldPos3>(
     r: &mut BinaryReader<'_>,
     l: BinaryLimits,
+    table: &[Shape3d],
 ) -> Result<State<P>, PhysicsError> {
     let tick = r.u64()?;
     let gravity = v3r(r)?;
@@ -292,7 +301,7 @@ fn decode_state3<P: WorldPos3>(
         let owner = body(r)?;
         let next = if flag(r)? { Some(shape_id(r)?) } else { None };
         let desc = if flag(r)? {
-            Some(decode_desc(r, l)?)
+            Some(decode_desc(r, l, table)?)
         } else {
             None
         };
@@ -315,32 +324,54 @@ fn decode_state3<P: WorldPos3>(
     let links = decode_links(r, l)?;
     let contacts = decode_contacts(r, l)?;
     let pending = decode_pending(r, l)?;
-    let continuous_n = records(r, l.max_bodies, 8)?;
-    let mut continuous = vec_reserve(continuous_n)?;
-    for _ in 0..continuous_n {
-        continuous.push(body(r)?);
+    let mut sensors = sensors::SensorTable::default();
+    for i in 0..ns {
+        let sh = shapes.get(i).ok_or(BAD)?;
+        if sh.desc.as_ref().is_some_and(|d| d.is_sensor) {
+            sensors.ids.push(sh.id);
+        }
     }
-    let move_n = records(r, l.max_bodies, 100)?;
-    let mut pending_moves = vec_reserve(move_n)?;
-    for _ in 0..move_n {
-        let id = body(r)?;
-        let p = posr(r)?;
-        let q = qr(r)?;
-        pending_moves.push(BodyMoveRecord3d {
-            body_id: id,
-            user_data: r.u64()?,
-            prev_pose: BodyPose3d { p, q },
-            pose: BodyPose3d {
-                p: posr(r)?,
-                q: qr(r)?,
-            },
-            linear_velocity: v3r(r)?,
-            angular_velocity: v3r(r)?,
-            went_to_sleep: flag(r)?,
-            woke_up: flag(r)?,
-            teleported: flag(r)?,
+    sensors.ids.sort_unstable();
+    for _ in 0..records(r, l.max_total_bytes / 32, 32)? {
+        sensors.prev.push(SensorEvent {
+            sensor_shape: shape_id(r)?,
+            visitor_shape: shape_id(r)?,
+            sensor_body: body(r)?,
+            visitor_body: body(r)?,
+            entered: true,
         });
     }
+    check(
+        sensors
+            .prev
+            .windows(2)
+            .all(|w| sensors::key(&w[0]) < sensors::key(&w[1])),
+    )?;
+    let mut continuous = vec_reserve(awake_set.sims.len())?;
+    for b in &awake_set.sims {
+        let slot = slots.get(b.id.index as usize).ok_or(BAD)?;
+        if slot.body_type() == BodyType::Kinematic || slot.flags() & body_flags::IS_BULLET != 0 {
+            continuous.push(b.id);
+        }
+    }
+    continuous.sort_unstable();
+    let n = records(r, l.max_bodies, 48)?;
+    let mut overrides = vec_reserve(n)?;
+    for _ in 0..n {
+        let id = body(r)?;
+        let center = v3r(r)?;
+        let inv = f32r(r)?;
+        let inertia = sr(r)?;
+        check(
+            body_ids.is_valid(id.index, id.generation)
+                && inv > 0.
+                && inertia.is_positive_definite_f64()
+                && finite_tensor(inertia.inverse_or_zero()),
+        )?;
+        overrides.push((id, (center, inv, inertia)));
+    }
+    check(overrides.windows(2).all(|p| p[0].0 < p[1].0))?;
+    let pending_moves = outputs::read_moves(r, l)?;
     let mut sets = Sets::default();
     sets.awake_set = awake_set;
     sets.replace_sleeping_directory(sleeping);
@@ -349,6 +380,7 @@ fn decode_state3<P: WorldPos3>(
     cold.disabled_set = disabled_set;
     let ids = Arc::new(Ids {
         planes: Vec::new(),
+        overrides,
         compounds: Default::default(),
         body: body_ids,
         shape: shape_ids,
@@ -380,24 +412,29 @@ fn decode_state3<P: WorldPos3>(
         links,
         contacts,
         pending,
+        sensors,
         #[cfg(feature = "articulation")]
         trees: Default::default(),
     })
 }
-type Sections<'a> = (&'a [u8], &'a [u8], &'a [u8]);
+type Sections<'a> = (&'a [u8], &'a [u8], &'a [u8], &'a [u8], &'a [u8]);
 fn sections(payload: &[u8]) -> Res<Sections<'_>> {
     let mut r = BinaryReader::new(payload);
     let mut m = None;
     let mut s = None;
     let mut e = None;
+    let mut o = None;
+    let mut t = None;
     while r.remaining() != 0 {
         let tag = r.u32()?;
-        if r.u16()? != 1 || r.u16()? != 0 {
+        if r.u16()? != (if tag == STATE { 2 } else { 1 }) || r.u16()? != 0 {
             return Err(PhysicsError::BinaryMalformed);
         }
         let n = usize::try_from(r.u64()?).map_err(|_| PhysicsError::CapacityExceeded)?;
         let b = r.bytes(n)?;
         match tag {
+            OUTPUTS if o.is_none() => o = Some(b),
+            SHAPETABLE if t.is_none() => t = Some(b),
             META if m.is_none() => m = Some(b),
             STATE if s.is_none() => s = Some(b),
             EXTENSIONS if e.is_none() => e = Some(b),
@@ -408,6 +445,8 @@ fn sections(payload: &[u8]) -> Res<Sections<'_>> {
         m.ok_or(PhysicsError::BinaryMalformed)?,
         s.ok_or(PhysicsError::BinaryMalformed)?,
         e.ok_or(PhysicsError::BinaryMalformed)?,
+        o.ok_or(PhysicsError::BinaryMalformed)?,
+        t.ok_or(PhysicsError::BinaryMalformed)?,
     ))
 }
 fn encode_meta<P: WorldPos3>(w: &World3dCore<P>, out: &mut Vec<u8>) -> Result<(), PhysicsError> {
@@ -446,7 +485,7 @@ fn decode_meta(r: &mut BinaryReader<'_>) -> Result<([u8; 32], Option<Budget>), P
 
 mod shapes;
 use shapes::*;
-pub(super) use shapes::{decode_desc, encode_desc};
+pub(super) use shapes::{ShapeTable, decode_desc, encode_desc};
 
 mod constraints;
 use constraints::*;
@@ -498,17 +537,20 @@ impl<P: WorldPos3 + BinaryKind> World3dCore<P> {
         encode_meta(self, &mut meta)?;
         let mut state = Vec::new();
         let w = &mut BinaryWriter::new(&mut state);
-        encode_state3(w, &self.s)?;
-        encode_stream(w, &self.s)?;
+        let mut table = ShapeTable::default();
+        encode_state3(w, &self.s, &mut table)?;
+        encode_stream(w, &self.s, &mut table)?;
         #[cfg(feature = "articulation")]
         if caps & capability::ARTICULATION != 0 {
-            self.s.trees.encode(w, &self.s.passage)?;
+            self.s.trees.encode(w, &self.s.passage, &mut table)?;
         }
         bindings::encode(w, &self.s)?;
         self.s.custom.encode(w, registry)?;
         let mut payload = Vec::new();
         append_section(&mut payload, META, 1, &meta)?;
-        append_section(&mut payload, STATE, 1, &state)?;
+        append_section(&mut payload, STATE, 2, &state)?;
+        append_section(&mut payload, SHAPETABLE, 1, &table.bytes()?)?;
+        append_section(&mut payload, OUTPUTS, 1, &outputs::encode(self)?)?;
         append_section(&mut payload, EXTENSIONS, 1, &extensions::encode(self)?)?;
         encode_frame(out, P::KIND, caps, &payload)
     }
@@ -549,15 +591,16 @@ impl<P: WorldPos3 + BinaryKind> World3dCore<P> {
         if caps & !supported != 0 {
             return Err(PhysicsError::BinaryCapabilityMissing);
         }
-        check(limits.max_sections >= 3)?;
-        let (meta, state, ext) = sections(frame.payload)?;
+        check(limits.max_sections >= 5)?;
+        let (meta, state, ext, out, assets) = sections(frame.payload)?;
+        let table = read_table(assets, limits)?;
         let (digest, budget) = decode_meta(&mut BinaryReader::new(meta))?;
         let r = &mut BinaryReader::new(state);
-        let mut s = decode_state3::<P>(r, limits)?;
-        decode_stream(r, limits, &mut s)?;
+        let mut s = decode_state3::<P>(r, limits, &table)?;
+        decode_stream(r, limits, &mut s, &table)?;
         #[cfg(feature = "articulation")]
         if caps & capability::ARTICULATION != 0 {
-            trees::Trees::decode(r, limits, &mut s)?;
+            trees::Trees::decode(r, limits, &mut s, &table)?;
         }
         bindings::decode(r, limits, &mut s)?;
         s.custom = custom::Custom::decode(r, limits, registry, &s)?;
@@ -567,6 +610,16 @@ impl<P: WorldPos3 + BinaryKind> World3dCore<P> {
         s.config.simd_mode = self.s.config.simd_mode;
         let mut staged = Self { s, ..Self::new() };
         validate::restore(&mut staged, budget, limits)?;
+        for e in &staged.s.sensors.prev {
+            let sensor = staged.s.shape(e.sensor_shape)?;
+            check(
+                sensor.owner == e.sensor_body
+                    && sensor.data().is_sensor
+                    && staged.s.shape(e.visitor_shape)?.owner == e.visitor_body
+                    && e.sensor_body != e.visitor_body,
+            )?;
+        }
+        outputs::decode(out, &mut staged, limits)?;
         extensions::commit(self, staged, ext, digest, limits)
     }
 }

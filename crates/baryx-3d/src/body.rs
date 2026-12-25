@@ -280,6 +280,7 @@ pub(crate) fn mask(v: Vec3, bits: u8) -> Vec3 {
         if bits & 2 == 0 { v.y } else { 0.0 },
         if bits & 4 == 0 { v.z } else { 0.0 },
     )
+    .flush_subnormal()
 }
 pub(crate) fn product(x: Vec3, y: Vec3) -> Vec3 {
     Vec3::new(x.x * y.x, x.y * y.y, x.z * y.z)

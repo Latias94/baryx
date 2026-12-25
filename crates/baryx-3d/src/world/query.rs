@@ -515,16 +515,14 @@ impl<P: WorldPos3> World3dCore<P> {
     ) -> Res<Option<WorldRayHit3d<P>>> {
         let mut best: Option<WorldRayHit3d<P>> = None;
         self.cast_ray_impl::<false>(o, dir, max_t, f.into(), |hit| {
-            if accept(hit) {
-                if best.as_ref().is_none_or(|b| {
+            if accept(hit)
+                && best.as_ref().is_none_or(|b| {
                     (hit.t, hit.shape_id, hit.subshape_id) < (b.t, b.shape_id, b.subshape_id)
-                }) {
-                    best = Some(*hit);
-                }
-                CastControl3d::Clip(hit.t)
-            } else {
-                CastControl3d::Continue
+                })
+            {
+                best = Some(*hit);
             }
+            CastControl3d::Continue
         })?;
         Ok(best)
     }

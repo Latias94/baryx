@@ -101,6 +101,18 @@ impl PendingEvents {
         out.sensor_order.extend(0..out.events.sensors().len());
         out
     }
+    pub(super) fn sensor_exit(&mut self, e: SensorEvent) {
+        let key = (e.sensor_shape, e.visitor_shape);
+        let events = self.events.sensors();
+        if let Err(i) = self
+            .sensor_order
+            .binary_search_by_key(&key, |&j| (events[j].sensor_shape, events[j].visitor_shape))
+        {
+            self.sensor_order.insert(i, events.len());
+            self.events
+                .push_sensor_exit(key.0, key.1, e.sensor_body, e.visitor_body);
+        }
+    }
     fn push(&mut self, p: &Pair) {
         if let Some(i) = p.sensor {
             let key = (p.shapes[i], p.shapes[1 - i]);
@@ -461,6 +473,7 @@ impl NarrowBlock {
         &mut self,
         s: &State<P>,
         keys: &[PairKey],
+        cold: &Bvh4Tree3d,
         suppressed: &[(BodyId, BodyId)],
         filter: &dyn PureParallelContactFilter,
         clock: Option<fn() -> u64>,
@@ -631,6 +644,66 @@ impl NarrowBlock {
                 }
             }
 
+            // A speculative witness segment cannot transmit load across a wall.
+            if sensor.is_none()
+                && sa.body_type() == BodyType::Dynamic
+                && sc.body_type() == BodyType::Dynamic
+                && cold.leaf_count() != 0
+            {
+                for m in &mut self.manifolds[start..] {
+                    let mut n = 0;
+                    for i in 0..m.point_count as usize {
+                        let p = m.points[i];
+                        let mut blocked = false;
+                        if p.separation > 0. {
+                            let x = ta.transform_point(p.local_anchor_a);
+                            let y = tc.transform_point(p.local_anchor_b);
+                            let ray = Ray3d {
+                                origin: x,
+                                dir: y - x,
+                                max_t: 1.,
+                            };
+                            let area = Aabb3::from_f64_offset(
+                                Aabb3::new(x.min(y), x.max(y)),
+                                ba.position.to_dvec3(),
+                            );
+                            cold.query_aabb_with(area, da.filter, mode, |j| {
+                                let sh = s.by_index(j);
+                                let d = sh.data();
+                                if !blocked
+                                    && !d.is_sensor
+                                    && d.filter.matches(dc.filter)
+                                    && let Ok(slot) = s.slot(sh.owner)
+                                    && slot.body_type() == BodyType::Static
+                                {
+                                    blocked = geom::raycast_shape_3d(
+                                        &d.shape,
+                                        pose(s.sim(slot), ba.position, d),
+                                        ray,
+                                        mode,
+                                    )
+                                    .is_some_and(|h| h.t > 0. && h.t < 1.);
+                                }
+                            });
+                        }
+                        if !blocked {
+                            m.points[n] = p;
+                            n += 1;
+                        }
+                    }
+                    m.point_count = n as u8;
+                }
+                let mut write = start;
+                for read in start..self.manifolds.len() {
+                    if self.manifolds[read].point_count != 0 {
+                        if read != write {
+                            self.manifolds[write] = self.manifolds[read];
+                        }
+                        write += 1;
+                    }
+                }
+                self.manifolds.truncate(write);
+            }
             let count = self.manifolds.len() - start;
             if count > 8 {
                 return Err(PhysicsError::CapacityExceeded);
@@ -641,12 +714,15 @@ impl NarrowBlock {
                         self.penetration = max_f32(self.penetration, -p.separation);
                     }
                 }
-                if sensor.is_none() && !boxes {
+                if sensor.is_none() {
                     for (target, query, slot, flip) in [(a, c, sa, true), (c, a, sc, false)] {
-                        if slot.body_type() == BodyType::Static
+                        if slot.body_type() != BodyType::Dynamic
                             && matches!(
                                 target.data().shape.baked(),
-                                Shape3d::HeightField(_) | Shape3d::Voxels(_) | Shape3d::Box(_)
+                                Shape3d::HeightField(_)
+                                    | Shape3d::Voxels(_)
+                                    | Shape3d::TriMesh(_)
+                                    | Shape3d::Box(_)
                             )
                         {
                             for index in start..start + count {
@@ -720,11 +796,21 @@ impl Broad {
 }
 #[derive(Clone, Copy)]
 pub(super) struct Finalized<P> {
-    sim: BodySim3d<P>,
+    pub(super) sim: BodySim3d<P>,
     state: BodyState3d,
     single: Option<(DynamicProxyId, Aabb3)>,
     movement: Vec3,
     quarantined: bool,
+}
+fn extent<P: WorldPos3>(b: &BodySim3d<P>, d: &ShapeDesc3d) -> f32 {
+    if d.is_sensor || matches!(d.shape, Shape3d::HalfSpace(_)) {
+        return 0.;
+    }
+    let a = d.shape.compute_aabb(d.local_transform);
+    (a.max - b.center)
+        .abs()
+        .max((a.min - b.center).abs())
+        .length()
 }
 fn finish_body<P: WorldPos3>(
     b: BodySim3d<P>,
@@ -732,6 +818,7 @@ fn finish_body<P: WorldPos3>(
     slot: BodySlot,
     c: SolverConfig,
     dt: f32,
+    extent: f32,
 ) -> (BodySim3d<P>, BodyState3d, Vec3, bool) {
     let mut quarantined = false;
     let (p, q) = b.integrated_pose(v);
@@ -759,12 +846,15 @@ fn finish_body<P: WorldPos3>(
     }
     sim.clear_forces();
     let movement = sim.position.sub_to_f32(b.position);
+    let turn = 2. * Vec3::new(v.delta_rot.x, v.delta_rot.y, v.delta_rot.z).length();
+    let drift = v.delta_pos.length() + turn * extent;
     v.delta_pos = Vec3::ZERO;
     v.delta_rot = Quat::IDENTITY;
     if c.enable_sleeping
         && slot.body_type() == BodyType::Dynamic
         && slot.flags() & body_flags::ENABLE_SLEEP != 0
-        && v.lin_vel.length_squared() <= c.sleep_linear_threshold * c.sleep_linear_threshold
+        && drift <= 2. * dt * c.sleep_linear_threshold
+        && v.lin_vel.length() + v.ang_vel.length() * extent <= c.sleep_linear_threshold
         && v.ang_vel.length_squared() <= c.sleep_angular_threshold * c.sleep_angular_threshold
     {
         sim.sleep += dt;
@@ -777,6 +867,8 @@ fn finish_body<P: WorldPos3>(
 #[derive(Default)]
 pub(super) struct Broad {
     pub contact_index: ContactIndex,
+    pub sleep_graph: PersistentIslandGraph,
+    sleep_nodes: Vec<u32>,
     retiring: Vec<usize>,
     pub ccd: CcdScratch,
     seams: Vec<Seam>,
@@ -904,6 +996,9 @@ impl<P: WorldPos3> World3dCore<P> {
         if self.s.sets.sleeping_directory().is_empty() {
             return;
         }
+        if self.broad.cold_changed {
+            self.inactive.flush_sparse_bounds();
+        }
         self.inactive
             .snapshot()
             .query_aabb_with(area, filter, self.s.config.simd_mode, |i| {
@@ -1003,10 +1098,9 @@ impl<P: WorldPos3> World3dCore<P> {
         Ok(())
     }
     pub(super) fn unlink(&mut self, a: BodyId, b: BodyId) {
-        if let Some(i) = self
-            .islands
-            .island_of(a.index)
-            .or_else(|| self.islands.island_of(b.index))
+        if let Some(i) = self.islands.island_of(a.index)
+            && self.islands.island_of(b.index) == Some(i)
+            && self.islands.body_count(i) > 1
         {
             self.islands.mark_edge_removed(i);
         }
@@ -1061,6 +1155,19 @@ impl<P: WorldPos3> World3dCore<P> {
             } else {
                 self.collect_overlaps(self.s.bounds(old), old.data().filter);
             }
+            for event in &self.s.sensors.prev {
+                if event.sensor_shape == shape || event.visitor_shape == shape {
+                    for other in [event.sensor_body, event.visitor_body] {
+                        if self
+                            .s
+                            .slot(other)
+                            .is_ok_and(|slot| slot.set_index >= FIRST_SLEEPING_SET)
+                        {
+                            self.broad.static_wakes.push(other);
+                        }
+                    }
+                }
+            }
             // A cached sensor witness can outlive geometric overlap at freeze.
             if let Some(list) = self.broad.supports.get(id.index as usize) {
                 for &other in list {
@@ -1092,6 +1199,7 @@ impl<P: WorldPos3> World3dCore<P> {
     pub(super) fn retire_contacts(&mut self, id: BodyId, shape: Option<ShapeId>) {
         self.broad.contacts_mutated = true;
         self.forget(id.index, shape);
+        self.s.sensors.retire(id, shape, &mut self.s.pending);
         let s = &mut self.s;
         let b = &mut self.broad;
         if s.contacts.len() == 0 {
@@ -1110,10 +1218,11 @@ impl<P: WorldPos3> World3dCore<P> {
             if p.touching {
                 s.pending.push(p);
             }
-            for body in p.bodies {
-                if let Some(island) = self.islands.island_of(body.index) {
-                    self.islands.mark_edge_removed(island);
-                }
+            if let Some(i) = self.islands.island_of(p.bodies[0].index)
+                && self.islands.island_of(p.bodies[1].index) == Some(i)
+                && self.islands.body_count(i) > 1
+            {
+                self.islands.mark_edge_removed(i);
             }
             p.shapes[0] = ShapeId::NULL;
             s.contacts.retired += 1;
@@ -1286,6 +1395,7 @@ impl<P: WorldPos3> World3dCore<P> {
                         b.preview.collide(
                             s,
                             ::core::slice::from_ref(key),
+                            self.inactive.committed(),
                             &b.suppressed,
                             filter,
                             None,
@@ -1435,6 +1545,13 @@ impl<P: WorldPos3> World3dCore<P> {
                 }
             }
 
+            if !self.s.sets.sleeping_directory().is_empty() {
+                self.s.sleeping_sensor_pairs(
+                    self.inactive.committed(),
+                    &mut b.candidates,
+                    limit,
+                )?;
+            }
             if !self.s.ids.planes.is_empty() {
                 for body in &self.s.sets.awake_set.sims {
                     self.s.plane_pairs(body, &mut b.candidates, limit)?;
@@ -1518,7 +1635,14 @@ impl<P: WorldPos3> World3dCore<P> {
                         let lo = offsets[idx];
                         let hi = offsets[idx + 1];
                         block.error = block
-                            .collide(s, &keys[lo..hi], suppressed, filter, clock)
+                            .collide(
+                                s,
+                                &keys[lo..hi],
+                                self.inactive.committed(),
+                                suppressed,
+                                filter,
+                                clock,
+                            )
                             .err();
                         block.persistent = reuse
                             && block.error.is_none()
@@ -1571,6 +1695,16 @@ impl<P: WorldPos3> World3dCore<P> {
                         if s.by_index(x).data().is_sensor || s.by_index(y).data().is_sensor {
                             continue;
                         }
+                        let sa = s.slot(s.by_index(x).owner)?;
+                        let sc = s.slot(s.by_index(y).owner)?;
+                        if [sa, sc].iter().any(|&sl| {
+                            sl.body_type() == BodyType::Kinematic
+                                && s.state(sl).lin_vel == Vec3::ZERO
+                                && s.state(sl).ang_vel == Vec3::ZERO
+                                && s.sim(sl).target.is_none()
+                        }) {
+                            continue;
+                        }
                         for i in [x, y] {
                             let id = s.by_index(i).owner;
                             if s.slot(id)?.set_index >= FIRST_SLEEPING_SET {
@@ -1599,6 +1733,8 @@ impl<P: WorldPos3> World3dCore<P> {
                 s.contacts.pairs.sort_unstable_by_key(|p| p.key);
             }
             s.links.sort_unstable_by_key(|j| j.id);
+            s.sensors.next.clear();
+            s.sensors.passes.clear();
             if persistent {
                 let pairs = &mut s.contacts.pairs;
                 b.transitions.resize(pairs.len(), false);
@@ -1672,6 +1808,24 @@ impl<P: WorldPos3> World3dCore<P> {
                     } else {
                         None
                     };
+                    if let Some(i) = sensor {
+                        let [sensor, visitor] = if i == 0 { [a, c] } else { [c, a] };
+                        if ms.iter().any(|m| is_touching(m, false)) {
+                            s.sensors.next.push(SensorEvent {
+                                sensor_shape: sensor.id,
+                                visitor_shape: visitor.id,
+                                sensor_body: sensor.owner,
+                                visitor_body: visitor.owner,
+                                entered: true,
+                            });
+                        }
+                        continue;
+                    }
+                    if s.slot(a.owner)?.set_index >= FIRST_SLEEPING_SET
+                        || s.slot(c.owner)?.set_index >= FIRST_SLEEPING_SET
+                    {
+                        continue;
+                    }
                     while prev < s.contacts.pairs.len() && s.contacts.pairs[prev].key < key {
                         prev += 1;
                     }
@@ -1777,10 +1931,9 @@ impl<P: WorldPos3> World3dCore<P> {
                 }
                 if q.is_none()
                     && p.sensor.is_none()
-                    && let Some(i) = p
-                        .bodies
-                        .iter()
-                        .find_map(|b| self.islands.island_of(b.index))
+                    && let Some(i) = self.islands.island_of(p.bodies[0].index)
+                    && self.islands.island_of(p.bodies[1].index) == Some(i)
+                    && self.islands.body_count(i) > 1
                 {
                     self.islands.mark_edge_removed(i);
                 }
@@ -1790,6 +1943,7 @@ impl<P: WorldPos3> World3dCore<P> {
             ::core::mem::swap(&mut s.contacts, &mut b.next);
             b.contact_index.reset();
         }
+        s.sensors.advance(&mut self.events);
         b.persistent_contacts = persistent && !mutated;
         if s.config.enable_determinism_log {
             let mut h = CanonicalHasher::new("pairs");
@@ -1816,6 +1970,31 @@ impl<P: WorldPos3> World3dCore<P> {
             );
         }
         self.profile.mark(2);
+        Ok(())
+    }
+    // Prescribed endpoints synchronize integration budgets but never join
+    // independent stacks for sleeping. Reuse the graph's node storage.
+    pub(super) fn sleep_components(&mut self) -> Res {
+        let g = &mut self.broad.sleep_graph;
+        for i in self.broad.sleep_nodes.drain(..) {
+            g.remove_body(i);
+        }
+        for b in &self.s.sets.awake_set.sims {
+            if self.s.slot(b.id)?.body_type() == BodyType::Dynamic {
+                let root = g.try_add_body(b.id.index, true)?;
+                g.set_state(root, true, f32::MAX, 0, 0);
+                self.broad.sleep_nodes.push(b.id.index);
+            }
+        }
+        for p in self.s.contacts.live_pairs().filter(|p| p.sensor.is_none()) {
+            g.link_bodies(p.bodies[0].index, p.bodies[1].index);
+        }
+        for j in &self.s.links {
+            g.link_bodies(j.desc.body_a.index, j.desc.body_b.index);
+        }
+        for (a, b) in self.s.custom.edges(&self.s) {
+            g.link_bodies(a, b);
+        }
         Ok(())
     }
     pub(super) fn finalize(
@@ -1857,9 +2036,7 @@ impl<P: WorldPos3> World3dCore<P> {
                     let d = sh.data();
                     if !staged
                         && slot.body_type() == BodyType::Dynamic
-                        && (v.delta_pos != Vec3::ZERO
-                            || (slot.flags() & body_flags::IS_BULLET != 0
-                                && v.delta_rot != Quat::IDENTITY))
+                        && (v.delta_pos != Vec3::ZERO || v.delta_rot != Quat::IDENTITY)
                         && !d.is_sensor
                     {
                         if slot.flags() & body_flags::IS_BULLET != 0 {
@@ -1867,7 +2044,10 @@ impl<P: WorldPos3> World3dCore<P> {
                         }
                         let cap = max_f32(c.speculative_distance, c.linear_slop);
                         let dist_sq = v.delta_pos.length_squared();
-                        if dist_sq >= cap * cap {
+                        if dist_sq >= cap * cap
+                            || (v.delta_rot != Quat::IDENTITY
+                                && !matches!(d.shape.baked(),Shape3d::Sphere(s) if s.center==Vec3::ZERO && d.local_transform.p==sim.center))
+                        {
                             continue;
                         }
                         // Fast conservative lower bound on world AABB width avoids a
@@ -1896,7 +2076,8 @@ impl<P: WorldPos3> World3dCore<P> {
                             }
                         }
                     }
-                    let (next, state, movement, quarantined) = finish_body(*sim, *v, slot, c, dt);
+                    let (next, state, movement, quarantined) =
+                        finish_body(*sim, *v, slot, c, dt, extent(sim, d));
                     let bounds = proxy_bounds(&next, d, c.speculative_distance);
                     if bounds.min.is_finite()
                         && bounds.max.is_finite()
@@ -1927,7 +2108,16 @@ impl<P: WorldPos3> World3dCore<P> {
                 self.sweep(&b, &mut v, filter, hooks)?;
             }
             let (mut sim, mut state, mut movement, mut quarantined) =
-                finish_body(b, v, slot, c, dt);
+                finish_body(b, v, slot, c, dt, {
+                    let mut e = 0.;
+                    let mut cursor = b.head;
+                    while let Some(id) = cursor {
+                        let sh = self.s.shape(id)?;
+                        cursor = sh.next;
+                        e = max_f32(e, extent(&b, sh.data()));
+                    }
+                    e
+                });
             if !movement.is_finite()
                 || self
                     .validate_pose(&sim, sim.position, sim.rotation)
@@ -1948,6 +2138,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 quarantined,
             });
         }
+        self.sensor_sweeps(filter, staged)?;
         // Relax has accumulated the predicted substep motion. Apply only
         // the residual from that prediction to the final CCD pose, once per
         // endpoint, before replacing the tick-start sims.
@@ -1982,6 +2173,9 @@ impl<P: WorldPos3> World3dCore<P> {
                     );
                 }
             }
+        }
+        if c.enable_sleeping {
+            self.sleep_components()?;
         }
         // Publish in awake index order. Mark dirty before any fallible proxy write.
         let mut dirty = self.dirty;
@@ -2020,11 +2214,16 @@ impl<P: WorldPos3> World3dCore<P> {
                 });
             }
             if c.enable_sleeping
-                && let Some(root) = self.islands.island_of(sim.id.index)
+                && let Some(root) = self.broad.sleep_graph.island_of(sim.id.index)
             {
-                let (_, time, steps, iters) = self.islands.state(root).ok_or(BAD)?;
-                self.islands
-                    .set_state(root, true, min_f32(time, sim.sleep), steps, iters);
+                let (_, time, steps, iters) = self.broad.sleep_graph.state(root).ok_or(BAD)?;
+                self.broad.sleep_graph.set_state(
+                    root,
+                    true,
+                    min_f32(time, sim.sleep),
+                    steps,
+                    iters,
+                );
                 if sim.sleep > 0.0 && sim.sleep >= c.sleep_time_threshold {
                     self.broad.sleep.push(root);
                 }
@@ -2048,26 +2247,31 @@ impl<P: WorldPos3> World3dCore<P> {
                         }
                         let sim = self.s.sim_mut(slot);
                         sim.sleep = 0.;
-                        if let Some(id) = self.islands.island_of(sim.id.index)
-                            && let Some((_, _, x, y)) = self.islands.state(id)
+                        if let Some(id) = self.broad.sleep_graph.island_of(sim.id.index)
+                            && let Some((_, _, x, y)) = self.broad.sleep_graph.state(id)
                         {
-                            self.islands.set_state(id, true, 0., x, y);
+                            self.broad.sleep_graph.set_state(id, true, 0., x, y);
                         }
                     }
                 }
             }
         }
-        for body in self.s.custom.sleep_preventing_bodies() {
-            if let Some(id) = self.islands.island_of(body.index)
-                && let Some((_, _, x, y)) = self.islands.state(id)
+        for body in self.s.custom.sleep_preventing_bodies().chain(
+            self.events
+                .broken_joints
+                .iter()
+                .flat_map(|e| [e.body_a, e.body_b]),
+        ) {
+            if let Some(id) = self.broad.sleep_graph.island_of(body.index)
+                && let Some((_, _, x, y)) = self.broad.sleep_graph.state(id)
             {
-                self.islands.set_state(id, true, 0., x, y);
+                self.broad.sleep_graph.set_state(id, true, 0., x, y);
             }
         }
         self.broad.sleep.sort_unstable();
         self.broad.sleep.dedup();
 
-        let islands = &self.islands;
+        let islands = &self.broad.sleep_graph;
         self.broad.sleep.retain(|&root| {
             islands
                 .state(root)
@@ -2077,7 +2281,7 @@ impl<P: WorldPos3> World3dCore<P> {
             // Only newly parked islands generate a transition. A soft pose
             // correction can also stage a body that was already asleep.
             for record in &mut self.staging {
-                if let Some(root) = self.islands.island_of(record.body_id.index)
+                if let Some(root) = self.broad.sleep_graph.island_of(record.body_id.index)
                     && self.broad.sleep.binary_search(&root).is_ok()
                 {
                     record.went_to_sleep = true;
@@ -2124,7 +2328,7 @@ impl<P: WorldPos3> World3dCore<P> {
     // assign sleeping set IDs in order of the lowest member handle.
     pub(super) fn freeze_ready(&mut self) -> Res {
         self.solver.invalidate_plan();
-        let graph = &self.islands;
+        let graph = &self.broad.sleep_graph;
         let members = &mut self.broad.members;
         members.clear();
         members.resize(self.s.sets.awake_set.sims.len(), NULL_INDEX);
@@ -2158,17 +2362,7 @@ impl<P: WorldPos3> World3dCore<P> {
         let contacts = &mut self.s.contacts;
         for &p in contacts.live_pairs() {
             let w = contacts.warm(&p);
-            // A sensor can span independently sleeping islands. Keep its
-            // transition in the live table while either dynamic endpoint moves.
-            let live_sensor = p.sensor.is_some()
-                && p.bodies.iter().any(|id| {
-                    self.s
-                        .slots
-                        .get(id.index as usize)
-                        .is_some_and(|s| s.set_index == SET_AWAKE)
-                        && job(*id).is_none()
-                });
-            if !live_sensor && let Some(i) = p.bodies.into_iter().find_map(job) {
+            if let Some(i) = p.bodies.into_iter().find_map(job) {
                 Arc::get_mut(&mut jobs[i]).ok_or(BAD)?.contacts.add(p, w);
             } else {
                 retained.add(p, w);
@@ -2624,6 +2818,11 @@ impl<P: WorldPos3> World3dCore<P> {
             if d == Vec3::ZERO && spin == Vec3::ZERO {
                 continue;
             }
+            if slot.body_type() == BodyType::Kinematic
+                && let Some(ids) = self.broad.supports.get(body.index as usize)
+            {
+                self.broad.static_wakes.extend_from_slice(ids);
+            }
             let mut cursor = b.head;
             while let Some(id) = cursor {
                 let sh = self.s.shape(id)?;
@@ -2752,6 +2951,7 @@ struct Seam {
     target: ShapeId,
     block: usize,
     index: usize,
+    point: usize,
     hit: ShapeCastHit3d,
     material: u16,
     layer: CollisionFilter,
@@ -2776,67 +2976,94 @@ fn weld<P: WorldPos3>(
             let tb = pose(s.sim(s.slot(sh.owner)?), body.position, d);
             let m = b.manifolds[index];
             let m = if flip { m.flip() } else { m };
-            let Some(mut hit) = ShapeCastHit3d::from_manifold(&m, 0, ta, tb, 0) else {
-                continue;
-            };
-            let local = tb.q.inv_rotate(hit.contact_normal);
-            let (n, material) = match d.shape.baked() {
-                Shape3d::Voxels(grid) => {
-                    let Some(surface) = grid.surface_at(m.points[0].local_anchor_b, local) else {
-                        continue;
-                    };
-                    surface
-                }
-                Shape3d::HeightField(grid) => {
-                    let p = m.points[0].local_anchor_b;
-                    let scale = grid.scale();
-                    let x = ((p.x / scale.x) as u32).min(grid.cols() - 2);
-                    let z = ((p.z / scale.z) as u32).min(grid.rows() - 2);
-                    let side = u8::from(p.x / scale.x - x as f32 > p.z / scale.z - z as f32);
-                    let Some([a, b, c]) = grid.triangle(x, z, side) else {
-                        continue;
-                    };
-                    (
-                        (b - a).cross(c - a).normalize_or_zero(),
-                        grid.cell_material(x, z),
-                    )
-                }
-                Shape3d::Box(_) => {
-                    let v = local.abs();
-                    (
-                        if v.x >= v.y && v.x >= v.z {
-                            Vec3::X
-                        } else if v.y >= v.z {
-                            Vec3::Y
-                        } else {
-                            Vec3::Z
-                        },
-                        0,
-                    )
-                }
-                _ => continue,
-            };
-            hit.surface_normal = tb.q.rotate(if n.dot(local) < 0. { -n } else { n });
-            let radius = match a.shape.baked() {
-                Shape3d::Sphere(ball) => ball.radius,
-                _ => {
-                    let bounds = a.shape.compute_aabb(ta);
-                    (bounds.max - bounds.min).length() * 0.5
-                }
-            };
-            items.push(Seam {
-                mover,
-                target,
-                block,
-                index,
-                hit,
-                material,
-                layer: d.filter,
-                radius,
-            });
+            for point in 0..m.point_count as usize {
+                let Some(mut hit) = ShapeCastHit3d::from_manifold(&m, point, ta, tb, 0) else {
+                    continue;
+                };
+                let local = tb.q.inv_rotate(hit.contact_normal);
+                let (n, material) = match d.shape.baked() {
+                    Shape3d::TriMesh(mesh) => {
+                        let p = m.points[point].local_anchor_b;
+                        let pad = Vec3::splat(0.0001);
+                        let mut best = None;
+                        mesh.bvh().query_aabb_with(
+                            Aabb3::new(p - pad, p + pad),
+                            CollisionFilter::ALL,
+                            s.config.simd_mode,
+                            |i| {
+                                let k = i as usize;
+                                let n = mesh.normals()[k];
+                                let a = mesh.vertices()[mesh.indices()[k][0] as usize];
+                                let dist = n.dot(p - a).abs();
+                                if dist <= 0.0001 && best.is_none_or(|old| (dist, k) < old) {
+                                    best = Some((dist, k));
+                                }
+                            },
+                        );
+                        let Some((_, k)) = best else {
+                            continue;
+                        };
+                        (mesh.normals()[k], 0)
+                    }
+                    Shape3d::Voxels(grid) => {
+                        let Some(surface) = grid.surface_at(m.points[point].local_anchor_b, local)
+                        else {
+                            continue;
+                        };
+                        surface
+                    }
+                    Shape3d::HeightField(grid) => {
+                        let p = m.points[point].local_anchor_b;
+                        let scale = grid.scale();
+                        let x = ((p.x / scale.x) as u32).min(grid.cols() - 2);
+                        let z = ((p.z / scale.z) as u32).min(grid.rows() - 2);
+                        let side = u8::from(p.x / scale.x - x as f32 > p.z / scale.z - z as f32);
+                        let Some([a, b, c]) = grid.triangle(x, z, side) else {
+                            continue;
+                        };
+                        (
+                            (b - a).cross(c - a).normalize_or_zero(),
+                            grid.cell_material(x, z),
+                        )
+                    }
+                    Shape3d::Box(_) => {
+                        let v = local.abs();
+                        (
+                            if v.x >= v.y && v.x >= v.z {
+                                Vec3::X
+                            } else if v.y >= v.z {
+                                Vec3::Y
+                            } else {
+                                Vec3::Z
+                            },
+                            0,
+                        )
+                    }
+                    _ => continue,
+                };
+                hit.surface_normal = tb.q.rotate(if n.dot(local) < 0. { -n } else { n });
+                let radius = match a.shape.baked() {
+                    Shape3d::Sphere(ball) => ball.radius,
+                    _ => {
+                        let bounds = a.shape.compute_aabb(ta);
+                        (bounds.max - bounds.min).length() * 0.5
+                    }
+                };
+                items.push(Seam {
+                    mover,
+                    target,
+                    block,
+                    index,
+                    hit,
+                    material,
+                    layer: d.filter,
+                    radius,
+                    point,
+                });
+            }
         }
     }
-    items.sort_unstable_by_key(|x| x.mover);
+    items.sort_unstable_by_key(|x| (x.mover, x.block, x.index, ::core::cmp::Reverse(x.point)));
     let mut changed = false;
     for group in items.chunk_by(|a, b| a.mover == b.mover) {
         for e in group {
@@ -2852,7 +3079,10 @@ fn weld<P: WorldPos3>(
                         )
                 })
             {
-                blocks[e.block].manifolds[e.index].point_count = 0;
+                let m = &mut blocks[e.block].manifolds[e.index];
+                m.points
+                    .copy_within(e.point + 1..m.point_count as usize, e.point);
+                m.point_count -= 1;
                 changed = true;
             }
         }
