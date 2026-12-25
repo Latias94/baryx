@@ -13,7 +13,7 @@ fail-fast = true
 slow-timeout = { period = "30s", terminate-after = 4 }
 
 [[profile.default.overrides]]
-filter = 'test(/worker_parity|combined_arms/)'
+filter = 'test(/worker_parity|combined_arms|parallel_kinematic_joint_fan/)'
 test-group = 'torture'
 
 [[profile.default.overrides]]
@@ -26,7 +26,7 @@ default-filter = 'not test(/soak|fuzz_long|repro_wasm/)'
 slow-timeout = { period = "15s", terminate-after = 3 }
 
 [[profile.fast.overrides]]
-filter = 'test(/worker_parity|combined_arms/)'
+filter = 'test(/worker_parity|combined_arms|parallel_kinematic_joint_fan/)'
 test-group = 'torture'
 slow-timeout = { period = "30s", terminate-after = 3 }
 
@@ -35,7 +35,7 @@ fail-fast = false
 slow-timeout = { period = "45s", terminate-after = 4 }
 
 [[profile.ci.overrides]]
-filter = 'test(/worker_parity|combined_arms/)'
+filter = 'test(/worker_parity|combined_arms|parallel_kinematic_joint_fan/)'
 test-group = 'torture'
 
 [[profile.ci.overrides]]

@@ -1,0 +1,70 @@
+[package]
+name = "baryx-fuzz"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.0"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Isolated LibFuzzer and deterministic seed-harness targets for untrusted Baryx parsers and geometry."
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+baryx-foundation = { path = "../crates/baryx-foundation" }
+baryx-geom3d = { path = "../crates/baryx-geom3d" }
+baryx-2d = { path = "../crates/baryx-2d" }
+baryx-3d = { path = "../crates/baryx-3d", features = ["articulation"] }
+baryx-vhacd = { path = "../crates/baryx-vhacd" }
+
+[target.'cfg(fuzzing)'.dependencies]
+libfuzzer-sys = "0.4"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = 0
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "deny"
+
+[[bin]]
+name = "baryxwld_decode"
+path = "fuzz_targets/baryxwld_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "baryxmsh_decode"
+path = "fuzz_targets/baryxmsh_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "convex_hull_points"
+path = "fuzz_targets/convex_hull_points.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "vhacd_decompose"
+path = "fuzz_targets/vhacd_decompose.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "gjk_epa_clouds"
+path = "fuzz_targets/gjk_epa_clouds.rs"
+test = false
+doc = false
+bench = false

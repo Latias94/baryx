@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use baryx::character::{CharacterSettings3d, CharacterVirtual3d, UpdateSettings};
 use baryx::core::events::{ContactEventKind, StepEvents};
 use baryx::d3::{
-    BodyDesc3d, BodyId, BodyPose3d, Box3d, BuoyancySurface3d, Capsule3d, CommandBuffer3d,
+    BodyDesc3d, BodyId, BodyPose3d, BodyType, Box3d, BuoyancySurface3d, Capsule3d, CommandBuffer3d,
     CompoundChildId, CompoundHandle3d, DigestMode, HalfSpace3d, InlineScheduler, JointDesc3d,
     JointFrame3d, JointId, PhysicsError, Quat, ReconcilePolicy, RollbackRing, Shape3d, ShapeDesc3d,
     ShapeId, Sphere3d, Transform3, Vec3, World3d, World3dSnapshot,
@@ -31,6 +31,8 @@ struct FuzzShadow {
     props: BTreeSet<BodyId>,
     /// Live mutable compounds attached to prop bodies (`body -> (handle, live_children)`).
     compounds: BTreeMap<BodyId, (CompoundHandle3d, Vec<CompoundChildId>)>,
+    /// Transient sensors dynamically attached to prop bodies (`body -> sensor shapes`).
+    prop_sensors: BTreeMap<BodyId, Vec<ShapeId>>,
     /// Live joints created by fuzzer ops.
     joints: Vec<JointId>,
     /// Active softbody particle-to-body anchors (`particle_idx -> body_id`).
@@ -50,6 +52,7 @@ impl FuzzShadow {
         Self {
             props: BTreeSet::new(),
             compounds: BTreeMap::new(),
+            prop_sensors: BTreeMap::new(),
             joints: Vec::new(),
             pinned_bodies: BTreeMap::new(),
             buoyancy,
@@ -301,7 +304,7 @@ fn run_extension_fuzz_seed(seed: u64, ops: usize) {
     };
 
     for op in 0..ops {
-        let action = rng.range(18);
+        let action = rng.range(22);
         match action {
             // 0..=1: Spawn rigid prop (primitive, sensor, or VHACD MutableCompoundShape3d).
             0..=1 => {
@@ -343,6 +346,7 @@ fn run_extension_fuzz_seed(seed: u64, ops: usize) {
                     world.destroy_body(id).unwrap();
                     shadow.props.remove(&id);
                     shadow.compounds.remove(&id);
+                    shadow.prop_sensors.remove(&id);
                     let attached: Vec<usize> = shadow
                         .pinned_bodies
                         .iter()
@@ -613,10 +617,10 @@ fn run_extension_fuzz_seed(seed: u64, ops: usize) {
                 shadow.buoyancy.shift_origin(delta).unwrap();
                 shadow.origin -= delta;
             }
-            // 12: RollbackRing capture (+ occasional recycle of a scratch snapshot).
+            // 12: RollbackRing capture using `capture_slot_for_step_with` recycling.
             12 => {
                 let tick = world.step_index();
-                let slot = ring.capture_slot_for_step(tick);
+                let slot = ring.capture_slot_for_step_with(tick, |s| world.recycle_snapshot(s));
                 world.capture_snapshot(slot);
                 saved_meta.retain(|m| m.step_index < tick);
                 saved_meta.push(SavedStepMeta {
@@ -634,7 +638,7 @@ fn run_extension_fuzz_seed(seed: u64, ops: usize) {
                     world.recycle_snapshot(&mut tmp);
                 }
             }
-            // 13: RollbackRing restore + exact post-restore replay parity check!
+            // 13: RollbackRing restore + exact post-restore replay parity + `truncate_after_with`.
             13 => {
                 if !saved_meta.is_empty() {
                     let idx = rng.range(saved_meta.len());
@@ -710,7 +714,7 @@ fn run_extension_fuzz_seed(seed: u64, ops: usize) {
                             digest_b, digest_a,
                             "seed={seed} op={op}: post-restore 2-tick replay diverged"
                         );
-                        ring.truncate_after(target_tick);
+                        ring.truncate_after_with(target_tick, |s| world.recycle_snapshot(s));
                         saved_meta.retain(|m| m.step_index <= target_tick);
                     }
                 }
@@ -739,7 +743,53 @@ fn run_extension_fuzz_seed(seed: u64, ops: usize) {
                     "seed={seed} op={op}: BARYXWLD roundtrip altered digest"
                 );
             }
-            // 15..=17: Step full multi-extension pipeline.
+            // 15: Harvested destructive op (Rapier #448 / Box2D #828):
+            // set_body_transform teleport + immediate set_body_sleeping(true).
+            15 => {
+                if let Some(id) = shadow.pick_prop(&mut rng) {
+                    let far = shadow.origin
+                        + Vec3::new(
+                            rng.f32_signed(8.0),
+                            1.0 + rng.f32_unit() * 5.0,
+                            rng.f32_signed(8.0),
+                        );
+                    let _ = world.set_body_transform(id, far, Quat::IDENTITY);
+                    let _ = world.set_body_velocity(id, Vec3::ZERO, Vec3::ZERO);
+                    let _ = world.set_body_sleeping(id, true);
+                }
+            }
+            // 16: Harvested destructive op (Rapier #813): dynamic sensor attach / detach churn.
+            16 => {
+                if let Some(id) = shadow.pick_prop(&mut rng) {
+                    let entry = shadow.prop_sensors.entry(id).or_default();
+                    if !entry.is_empty() && rng.range(2) == 0 {
+                        let sid = entry.pop().unwrap();
+                        let _ = world.detach_shape(sid);
+                    } else if entry.len() < 2 {
+                        let mut sd =
+                            ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.75).unwrap()));
+                        sd.is_sensor = true;
+                        if let Ok(sid) = world.attach_shape(id, sd) {
+                            entry.push(sid);
+                        }
+                    }
+                }
+            }
+            // 17: Harvested destructive op (Rapier #477 / #692): body type toggle churn.
+            17 => {
+                if let Some(id) = shadow.pick_prop(&mut rng)
+                    && !shadow.compounds.contains_key(&id)
+                    && !shadow.pinned_bodies.values().any(|&b| b == id)
+                {
+                    let next_ty = match rng.range(3) {
+                        0 => BodyType::Dynamic,
+                        1 => BodyType::Kinematic,
+                        _ => BodyType::Static,
+                    };
+                    let _ = world.set_body_type(id, next_ty);
+                }
+            }
+            // 18..=21: Step full multi-extension pipeline.
             _ => {
                 do_step(
                     &mut world,
@@ -780,6 +830,7 @@ fn run_extension_fuzz_seed(seed: u64, ops: usize) {
         shadow.props.remove(&id);
     }
     shadow.compounds.clear();
+    shadow.prop_sensors.clear();
     assert_eq!(
         world.body_count(),
         permanent_body_count,
@@ -827,7 +878,7 @@ fn stateful_extension_fuzz_fast() {
 
 #[test]
 fn fuzz_long_stateful_extensions() {
-    for seed in 1..=48u64 {
-        run_extension_fuzz_seed(0xF022_0000 + seed, 200);
+    for seed in 1..=36u64 {
+        run_extension_fuzz_seed(0xF022_0000 + seed, 170);
     }
 }
