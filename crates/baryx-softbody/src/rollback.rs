@@ -1,6 +1,6 @@
 use crate::{
     Result, SoftBodyRayHit3d, finite, require,
-    state::{Frame, Pin},
+    state::{Frame, Pin, count_bits},
 };
 use alloc::{sync::Arc, vec::Vec};
 use baryx_3d::{Aabb3, BodyId, DVec3, Vec3, WorldExtension, WorldPos3};
@@ -8,6 +8,7 @@ use baryx_foundation::{
     hash::CanonicalHasher,
     math::{abs_f64, canonicalize_zero_f64, clamp_f64, flush_subnormal_f32, min_f64, sqrt_f64},
 };
+use core::ops::Range;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 const HEADER_WORDS: usize = 18;
@@ -29,6 +30,9 @@ pub(crate) struct Shared {
     config: [u8; 32],
     locked: AtomicBool,
     words: Vec<AtomicU32>,
+    edges: Range<usize>,
+    bends: Range<usize>,
+    faces: Range<usize>,
 }
 
 struct Guard<'a>(&'a AtomicBool);
@@ -44,6 +48,18 @@ pub(crate) struct SharedDebugReader<'a> {
 }
 
 impl SharedDebugReader<'_> {
+    pub fn edge_torn(&self, i: usize) -> bool {
+        self.shared.bit(self.shared.edges.start, i)
+    }
+
+    pub fn bend_torn(&self, i: usize) -> bool {
+        self.shared.bit(self.shared.bends.start, i)
+    }
+
+    pub fn face_torn(&self, i: usize) -> bool {
+        self.shared.bit(self.shared.faces.start, i)
+    }
+
     #[inline]
     pub fn x(&self, index: usize) -> Vec3 {
         self.shared
@@ -82,7 +98,17 @@ impl Shared {
     pub fn new<P: WorldPos3>(id: u32, config: [u8; 32], frame: &Frame<P>) -> Self {
         let mut words = Vec::new();
         frame.encode(|v| words.push(AtomicU32::new(v)));
+        let start = HEADER_WORDS
+            + frame.x.len() * PARTICLE_STRIDE
+            + frame.skinned_curr.len() * SKINNED_STRIDE;
+        let edges = start..start + frame.torn_edges.len();
+        let bends = edges.end..edges.end + frame.torn_bends.len();
+        let faces = bends.end..bends.end + frame.torn_faces.len();
+        debug_assert_eq!(faces.end, words.len());
         Self {
+            edges,
+            bends,
+            faces,
             id,
             config,
             locked: AtomicBool::new(false),
@@ -134,9 +160,47 @@ impl Shared {
             h.push_u32(u32::from_le_bytes(*w));
         }
         let _guard = self.lock();
-        for w in self.read() {
+        // The original digest implicitly represents an intact mesh. The wire image always
+        // includes the full suffix, and any nonzero word commits all three masks to the hash.
+        let end = if self.words[self.edges.start..]
+            .iter()
+            .any(|w| w.load(Ordering::Relaxed) != 0)
+        {
+            self.words.len()
+        } else {
+            self.edges.start
+        };
+        for w in self.read().take(end) {
             h.push_u32(w);
         }
+    }
+
+    // Caller holds the shared guard throughout each lookup or traversal.
+    fn bit(&self, start: usize, i: usize) -> bool {
+        self.words[start + i / 32].load(Ordering::Relaxed) & (1 << (i % 32)) != 0
+    }
+
+    pub fn is_edge_torn(&self, i: usize) -> bool {
+        let _guard = self.lock();
+        self.bit(self.edges.start, i)
+    }
+
+    pub fn is_face_torn(&self, i: usize) -> bool {
+        let _guard = self.lock();
+        self.bit(self.faces.start, i)
+    }
+
+    fn count(&self, range: Range<usize>) -> usize {
+        let _guard = self.lock();
+        count_bits(self.words[range].iter().map(|w| w.load(Ordering::Relaxed)))
+    }
+
+    pub fn torn_edge_count(&self) -> usize {
+        self.count(self.edges.clone())
+    }
+
+    pub fn torn_face_count(&self) -> usize {
+        self.count(self.faces.clone())
     }
 
     pub fn is_sleeping(&self) -> bool {
@@ -287,6 +351,9 @@ impl Shared {
 
         let mut best: Option<(f64, usize, [f32; 3], Vec3, bool)> = None;
         for (face_index, &[i0, i1, i2]) in faces.iter().enumerate() {
+            if self.bit(self.faces.start, face_index) {
+                continue;
+            }
             let p0 = self.load_vec3(HEADER_WORDS + i0 * PARTICLE_STRIDE + PARTICLE_X_OFFSET);
             let p1 = self.load_vec3(HEADER_WORDS + i1 * PARTICLE_STRIDE + PARTICLE_X_OFFSET);
             let p2 = self.load_vec3(HEADER_WORDS + i2 * PARTICLE_STRIDE + PARTICLE_X_OFFSET);
@@ -518,6 +585,9 @@ impl<P: WorldPos3> Frame<P> {
                 xyz(v).into_iter().for_each(&mut emit);
             }
         }
+        for mask in [&self.torn_edges, &self.torn_bends, &self.torn_faces] {
+            mask.iter().copied().for_each(&mut emit);
+        }
     }
 
     // Length is fixed by the validated asset and checked before decoding external bytes.
@@ -561,5 +631,56 @@ impl<P: WorldPos3> Frame<P> {
             self.skinned_prev[k] = vector(&mut word);
             self.skinned_normals[k] = vector(&mut word);
         }
+        for mask in [
+            &mut self.torn_edges,
+            &mut self.torn_bends,
+            &mut self.torn_faces,
+        ] {
+            for dst in mask {
+                *dst = word();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{SoftBodyAsset3d, state::mark_edge_torn};
+    use baryx_3d::{BodyPose3d, PhysicsError, Quat};
+
+    #[test]
+    fn forged_tail_bits_are_rejected_without_publishing() {
+        let asset = SoftBodyAsset3d::cloth_grid(2, 2, 1., 1., 0., 0.).unwrap();
+        let mut frame = Frame::new(&asset, BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY)).unwrap();
+        let shared = Arc::new(Shared::new(1, [0; 32], &frame));
+        let mut ext = Extension {
+            shared: shared.clone(),
+            scratch: frame.clone(),
+        };
+        let mut clean = Vec::new();
+        ext.capture_tier1(&mut clean);
+        assert!(mark_edge_torn(&asset, &mut frame, 0));
+        shared.store(&frame);
+        let mut cut = Vec::new();
+        ext.capture_tier1(&mut cut);
+        assert_eq!(clean.len(), cut.len());
+        assert_eq!(frame.torn_bends, [1]); // Side of the face, not the hinge itself.
+        assert_eq!(frame.torn_faces, [2]);
+        for offset in [shared.edges.start, shared.bends.start, shared.faces.start] {
+            let mut invalid = clean.clone();
+            invalid[32 + offset * 4 + 3] |= 0x80;
+            assert_eq!(
+                ext.restore_tier1(&invalid),
+                Err(PhysicsError::InvalidParameter)
+            );
+            let mut actual = Vec::new();
+            ext.capture_tier1(&mut actual);
+            assert_eq!(actual, cut);
+        }
+        ext.restore_tier1(&clean).unwrap();
+        assert_eq!(shared.torn_edge_count(), 0);
+        ext.restore_tier1(&cut).unwrap();
+        assert_eq!(shared.torn_face_count(), 1);
     }
 }

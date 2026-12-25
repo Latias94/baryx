@@ -1,4 +1,5 @@
 use crate::SoftBodyAsset3d;
+use crate::state::is_bit_set;
 use alloc::vec::Vec;
 use baryx_3d::{TaskScheduler, Vec3};
 use baryx_core::scheduler::TaskKind;
@@ -26,6 +27,7 @@ pub(crate) fn scratch(a: &SoftBodyAsset3d) -> Vec<Output> {
 
 pub(crate) struct Pass<'a> {
     pub asset: &'a SoftBodyAsset3d,
+    pub torn_edges: &'a [u32],
     pub x: &'a mut [Vec3],
     pub weights: &'a [f32],
     pub lambda: &'a mut [f32],
@@ -71,6 +73,10 @@ impl SimdDispatch for Pass<'_> {
                     let mut old_l = [0.0f32; 8];
 
                     for (lane, &id) in group.iter().enumerate() {
+                        // Zero-filled lanes fail the existing weight and geometry masks.
+                        if is_bit_set(self.torn_edges, id) {
+                            continue;
+                        }
                         let e = self.asset.distances[id];
                         let [i, j] = e.vertices;
                         let r = self.x[j] - self.x[i];
@@ -152,6 +158,9 @@ impl SimdDispatch for Pass<'_> {
                 run(0);
             }
             for (&id, out) in ids.iter().zip(self.out) {
+                if is_bit_set(self.torn_edges, id) {
+                    continue;
+                }
                 let [i, j] = self.asset.distances[id].vertices;
                 let dl = f32::from_bits(out.dl.load(Relaxed));
                 let corr = Vec3::new(

@@ -8,6 +8,7 @@ const PARTICLE_SLEEPING: u32 = 0x5c7aa8ff;
 const PARTICLE_PIN_FIXED: u32 = 0xffb040ff;
 const PARTICLE_PIN_BODY: u32 = 0xe066ffff;
 const EDGE_STRUCTURAL: u32 = 0x45efb5ff;
+const SURFACE: u32 = 0x45efb540;
 const EDGE_BEND: u32 = 0x38dffaff;
 const EDGE_TET: u32 = 0xffd54fff;
 const SKINNED_TARGET: u32 = 0x78ee88ff;
@@ -39,15 +40,27 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
                     .sub_to_f32(DVec3::ZERO)
                 };
 
+                for (i, &[a, b, c]) in asset.faces.iter().enumerate() {
+                    if !r.face_torn(i) {
+                        sink.triangle(to_rel(r.x(a)), to_rel(r.x(b)), to_rel(r.x(c)), SURFACE);
+                    }
+                }
+
                 // Structural / distance constraints
-                for d in &asset.distances {
+                for (i, d) in asset.distances.iter().enumerate() {
+                    if r.edge_torn(i) {
+                        continue;
+                    }
                     let a = to_rel(r.x(d.vertices[0]));
                     let b = to_rel(r.x(d.vertices[1]));
                     sink.line(a, b, EDGE_STRUCTURAL);
                 }
 
                 // Dihedral bend edges (hinge edge + opposite-vertex span)
-                for b in &asset.bends {
+                for (i, b) in asset.bends.iter().enumerate() {
+                    if r.bend_torn(i) {
+                        continue;
+                    }
                     let opp_a = to_rel(r.x(b.vertices[2]));
                     let opp_b = to_rel(r.x(b.vertices[3]));
                     sink.line(opp_a, opp_b, EDGE_BEND);
@@ -58,6 +71,13 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
                     [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)];
                 for t in &asset.volumes {
                     for (i, j) in TET_EDGES {
+                        let (u, v) = (t.vertices[i], t.vertices[j]);
+                        if asset.vert_edges.row(u).iter().any(|&id| {
+                            r.edge_torn(id as usize)
+                                && asset.distances[id as usize].vertices.contains(&v)
+                        }) {
+                            continue;
+                        }
                         let a = to_rel(r.x(t.vertices[i]));
                         let b = to_rel(r.x(t.vertices[j]));
                         sink.line(a, b, EDGE_TET);

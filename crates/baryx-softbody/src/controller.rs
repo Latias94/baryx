@@ -4,12 +4,12 @@ use crate::{
     finite, require,
     rollback::{Extension, Shared},
     solver::Solver,
-    state::{Frame, Pin},
+    state::{Frame, Pin, is_bit_set, mark_edge_torn},
 };
 use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
 use baryx_3d::{
-    Aabb3, BodyId, BodyPose3d, CollisionFilter, CoreCheckpoint3d, InlineScheduler, TaskScheduler,
-    Vec3, World3dCore, WorldPos3,
+    Aabb3, BodyId, BodyPose3d, CollisionFilter, CoreCheckpoint3d, DVec3, InlineScheduler,
+    TaskScheduler, Vec3, World3dCore, WorldPos3,
 };
 use baryx_foundation::{fp_guard::DeterministicFpGuard, hash::CanonicalHasher};
 
@@ -30,6 +30,17 @@ pub struct SoftBodyRayHit3d<P = Vec3> {
     pub back_face: bool,
 }
 
+/// A distance constraint broken by excess strain during a simulation tick.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SoftBodyTearEvent {
+    /// Permanent index into the asset's distance constraints.
+    pub edge_index: usize,
+    /// Endpoints in asset order.
+    pub vertices: [usize; 2],
+    /// Fractional extension (length divided by rest length minus one) at failure.
+    pub strain: f32,
+}
+
 /// Fixed simulation settings included in the rollback fingerprint.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SoftBodyConfig3d {
@@ -37,6 +48,8 @@ pub struct SoftBodyConfig3d {
     pub substeps: u32,
     /// Constraint sweeps per substep, 1 through 1024.
     pub iterations: u32,
+    /// Break edges stretched beyond this fractional extension. Zero disables automatic tearing.
+    pub max_edge_strain: f32,
     /// Nonnegative velocity damping rate in inverse seconds.
     pub damping: f32,
     /// Coulomb sliding coefficient (combined geometrically with rigid shape friction).
@@ -84,6 +97,7 @@ impl Default for SoftBodyConfig3d {
         Self {
             substeps: 4,
             iterations: 2,
+            max_edge_strain: 0.0,
             damping: 0.5,
             friction: 0.4,
             restitution: 0.0,
@@ -152,6 +166,11 @@ impl SoftBodyConfig3d {
         require(self.max_linear_velocity > 0.0)?;
         h.push_f32(self.gravity_scale)?;
         a.hash(&mut h)?;
+        // Zero is the original, implicit default in the v2 asset fingerprint.
+        if self.max_edge_strain != 0.0 {
+            h.push_f32(self.max_edge_strain)?;
+            require(self.max_edge_strain > 0.0)?;
+        }
         Ok(h.finalize())
     }
 }
@@ -221,6 +240,87 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
     /// Read-only contact manifold collected on the most recent tick.
     pub fn manifold(&self) -> &SoftBodyManifold3d {
         &self.solver.manifold
+    }
+
+    /// Sever a distance constraint, its incident faces and dependent hinges.
+    /// Returns true and wakes the body only on the first cut. Invalid indices return an error.
+    pub fn tear_edge(&mut self, edge_index: usize) -> Result<bool> {
+        require(edge_index < self.asset.distances.len())?;
+        self.shared.load(&mut self.frame);
+        let changed = mark_edge_torn(&self.asset, &mut self.frame, edge_index);
+        if changed {
+            self.frame.wake();
+            self.shared.store(&self.frame);
+        }
+        Ok(changed)
+    }
+
+    /// Cut all current distance segments intersecting a closed world-space sphere.
+    /// Returns the number of newly cut edges. The radius must be finite and nonnegative.
+    pub fn tear_in_sphere(&mut self, center: P, radius: f32) -> Result<usize> {
+        let _fp = DeterministicFpGuard::enter();
+        finite(center.to_dvec3().is_finite() && radius.is_finite())?;
+        require(radius >= 0.0)?;
+        self.shared.load(&mut self.frame);
+        let local = center.sub_to_f32(self.frame.origin);
+        finite(local.is_finite())?;
+        // Widen only the local f32 geometry for products so large finite radii cannot overflow.
+        let center = DVec3::from(local);
+        let r2 = f64::from(radius) * f64::from(radius);
+        let mut count = 0;
+        for (i, edge) in self.asset.distances.iter().enumerate() {
+            if is_bit_set(&self.frame.torn_edges, i) {
+                continue;
+            }
+            let [a, b] = edge.vertices.map(|v| DVec3::from(self.frame.x[v]));
+            let ab = b - a;
+            let ac = center - a;
+            let projection = ac.dot(ab);
+            let len2 = ab.dot(ab);
+            let hit = if projection <= 0.0 {
+                ac.dot(ac) <= r2
+            } else if projection >= len2 {
+                let bc = center - b;
+                bc.dot(bc) <= r2
+            } else {
+                let cross = ac.cross(ab);
+                cross.dot(cross) <= r2 * len2
+            };
+            if hit && mark_edge_torn(&self.asset, &mut self.frame, i) {
+                count += 1;
+            }
+        }
+        if count > 0 {
+            self.frame.wake();
+            self.shared.store(&self.frame);
+        }
+        Ok(count)
+    }
+
+    /// Whether this distance constraint has been cut. Out-of-range indices return false.
+    pub fn is_edge_torn(&self, edge_index: usize) -> bool {
+        edge_index < self.asset.distances.len() && self.shared.is_edge_torn(edge_index)
+    }
+
+    /// Whether this surface triangle has been removed. Out-of-range indices return false.
+    pub fn is_face_torn(&self, face_index: usize) -> bool {
+        face_index < self.asset.faces.len() && self.shared.is_face_torn(face_index)
+    }
+
+    /// Number of severed distance constraints in the current world state.
+    pub fn torn_edge_count(&self) -> usize {
+        self.shared.torn_edge_count()
+    }
+
+    /// Number of removed surface triangles in the current world state.
+    pub fn torn_face_count(&self) -> usize {
+        self.shared.torn_face_count()
+    }
+
+    /// Automatic tears from the last step attempt in ascending edge order.
+    /// Events are transient and exclude manual cuts. Snapshots store only the resulting topology.
+    pub fn tear_events(&self) -> &[SoftBodyTearEvent] {
+        &self.solver.tear_events
     }
 
     /// Returns true if the soft body is currently asleep.
@@ -455,8 +555,12 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
             } else if by_vertex && self.asset.skinned[k].normal_face_count > 0 {
                 let row = self.asset.skinned[k];
                 let mut sum = Vec3::ZERO;
-                for fi in 0..row.normal_face_count as usize {
-                    let [a, b, c] = self.asset.faces[row.normal_face_indices[fi] as usize];
+                for &fi in &row.normal_face_indices[..row.normal_face_count as usize] {
+                    let face = fi as usize;
+                    if is_bit_set(&self.frame.torn_faces, face) {
+                        continue;
+                    }
+                    let [a, b, c] = self.asset.faces[face];
                     let p0 = targets[a].sub_to_f32(origin);
                     let p1 = targets[b].sub_to_f32(origin);
                     let p2 = targets[c].sub_to_f32(origin);
@@ -550,6 +654,7 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
         listener: Option<&mut (dyn SoftBodyContactListener + '_)>,
     ) -> Result {
         let _fp = DeterministicFpGuard::enter();
+        self.solver.tear_events.clear();
         finite(dt.is_finite())?;
         require((1e-8..=1e3).contains(&dt))?;
         self.shared.load(&mut self.frame);
@@ -579,9 +684,118 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
             }
             Ok(())
         });
-        if result.is_err() && published {
-            self.shared.store(&self.backup);
+        if result.is_err() {
+            self.solver.tear_events.clear();
+            if published {
+                self.shared.store(&self.backup);
+            }
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::DistanceConstraint3d;
+    use baryx_3d::{Quat, World3d};
+
+    #[test]
+    fn strict_threshold_and_wake_only_on_new_cuts() {
+        let a = SoftBodyAsset3d::cloth_grid(2, 2, 1., 1., 0., 0.).unwrap();
+        let mut w = World3d::new();
+        let mut s = SoftBodyController3d::register(
+            &mut w,
+            1,
+            a,
+            BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
+            SoftBodyConfig3d {
+                gravity_scale: 0.,
+                allow_sleeping: true,
+                sleep_time_threshold: 0.,
+                max_edge_strain: 0.5,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // Pin all vertices and stretch to exactly the configured limit along X.
+        for i in 0..4 {
+            let mut p = s.asset.rest[i];
+            p.x *= 1.5;
+            s.set_particle_pin(i, p).unwrap();
+        }
+        s.step(&mut w, 0.01).unwrap();
+        assert!(s.is_sleeping() && s.tear_events().is_empty());
+        assert!(s.tear_edge(0).unwrap());
+        assert!(!s.is_sleeping());
+        s.step(&mut w, 0.01).unwrap();
+        assert!(!s.tear_edge(0).unwrap());
+        assert!(s.is_sleeping());
+        assert_eq!(
+            s.tear_in_sphere(Vec3::new(0., -0.5, 0.25), 0.25).unwrap(),
+            1
+        );
+        assert!(!s.is_sleeping());
+        s.set_particle_pin(3, Vec3::new(1.75, -1., 0.)).unwrap();
+        s.step(&mut w, 0.01).unwrap();
+        assert_eq!(
+            s.tear_events(),
+            &[SoftBodyTearEvent {
+                edge_index: 3,
+                vertices: [2, 3],
+                strain: 0.75
+            }]
+        );
+        s.step(&mut w, 0.01).unwrap();
+        assert!(s.tear_events().is_empty());
+    }
+
+    #[test]
+    fn later_substep_breaks_lower_id_and_events_are_sorted() {
+        let asset = SoftBodyAsset3d::try_new(
+            vec![Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::X + Vec3::Y],
+            vec![0., 1., 0., 1.],
+            vec![0.; 4],
+            vec![
+                DistanceConstraint3d::new([0, 1], 1., 1e6),
+                DistanceConstraint3d::new([2, 3], 1., 1e6),
+            ],
+            vec![],
+            vec![],
+        )
+        .unwrap();
+        let mut w = World3d::new();
+        let mut s = SoftBodyController3d::register(
+            &mut w,
+            1,
+            asset,
+            BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
+            SoftBodyConfig3d {
+                substeps: 2,
+                gravity_scale: 0.,
+                damping: 0.,
+                max_edge_strain: 0.5,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        s.apply_particle_impulse(1, Vec3::X * 3.).unwrap();
+        s.apply_particle_impulse(3, Vec3::X * 8.).unwrap();
+        s.step(&mut w, 0.25).unwrap();
+        assert_eq!(
+            s.tear_events(),
+            &[
+                SoftBodyTearEvent {
+                    edge_index: 0,
+                    vertices: [0, 1],
+                    strain: 0.75
+                },
+                SoftBodyTearEvent {
+                    edge_index: 1,
+                    vertices: [2, 3],
+                    strain: 1.0
+                },
+            ]
+        );
     }
 }

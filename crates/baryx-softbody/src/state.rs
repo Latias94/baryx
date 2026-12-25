@@ -1,6 +1,35 @@
-use crate::{Result, SoftBodyAsset3d, finite};
+use crate::{Result, SoftBodyAsset3d, finite, require};
 use alloc::{vec, vec::Vec};
 use baryx_3d::{BodyId, BodyPose3d, Vec3, WorldPos3};
+
+#[inline]
+pub(crate) fn is_bit_set(words: &[u32], i: usize) -> bool {
+    words[i / 32] & (1 << (i % 32)) != 0
+}
+
+#[inline]
+pub(crate) fn set_bit(words: &mut [u32], i: usize) {
+    words[i / 32] |= 1 << (i % 32);
+}
+
+pub(crate) fn count_bits(words: impl Iterator<Item = u32>) -> usize {
+    words.map(|w| w.count_ones() as usize).sum()
+}
+
+/// Readers see all three masks together at the next locked publish.
+pub(crate) fn mark_edge_torn<P>(a: &SoftBodyAsset3d, f: &mut Frame<P>, edge: usize) -> bool {
+    if is_bit_set(&f.torn_edges, edge) {
+        return false;
+    }
+    set_bit(&mut f.torn_edges, edge);
+    for &face in a.edge_faces.row(edge) {
+        set_bit(&mut f.torn_faces, face as usize);
+    }
+    for &bend in a.edge_bends.row(edge) {
+        set_bit(&mut f.torn_bends, bend as usize);
+    }
+    true
+}
 
 #[derive(Clone, Copy, Default, PartialEq)]
 pub(crate) enum Pin {
@@ -29,6 +58,11 @@ pub(crate) struct Frame<P> {
     pub x: Vec<Vec3>,
     pub velocity: Vec<Vec3>,
     pub pins: Vec<Pin>,
+    pub torn_edges: Vec<u32>,
+    pub torn_bends: Vec<u32>,
+    pub torn_faces: Vec<u32>,
+    // Immutable asset metadata, never decoded from untrusted bytes.
+    tear_counts: [usize; 3],
     pub skinned_curr: Vec<Vec3>,
     pub skinned_prev: Vec<Vec3>,
     pub skinned_normals: Vec<Vec3>,
@@ -65,6 +99,10 @@ impl<P: WorldPos3> Frame<P> {
             x,
             velocity: vec![Vec3::ZERO; n],
             pins,
+            torn_edges: vec![0; a.distances.len().div_ceil(32)],
+            torn_bends: vec![0; a.bends.len().div_ceil(32)],
+            torn_faces: vec![0; a.faces.len().div_ceil(32)],
+            tear_counts: [a.distances.len(), a.bends.len(), a.faces.len()],
             skinned_curr,
             skinned_prev,
             skinned_normals,
@@ -99,6 +137,14 @@ impl<P: WorldPos3> Frame<P> {
     }
 
     pub fn validate(&self) -> Result {
+        for (mask, count) in [&self.torn_edges, &self.torn_bends, &self.torn_faces]
+            .into_iter()
+            .zip(self.tear_counts)
+        {
+            if !count.is_multiple_of(32) {
+                require(mask[count / 32] >> (count % 32) == 0)?;
+            }
+        }
         let point = |p: Vec3| p.is_finite() && self.origin.add_f32(p).to_dvec3().is_finite();
         finite(
             self.origin.to_dvec3().is_finite()
