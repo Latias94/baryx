@@ -59,6 +59,9 @@ pub struct WheelState3d<P = Vec3> {
     pub longitudinal_force: f32,
     /// Lateral component of the tire force in newtons.
     pub lateral_force: f32,
+    /// Self-aligning torque about the steering axis in N·m (from pneumatic trail or custom tire
+    /// force callback). Zero by default.
+    pub aligning_torque: f32,
     /// Mesh pose for a wheel with its axle on mesh-local +Y, like [baryx_3d::Cylinder3d].
     pub world_wheel_transform: BodyPose3d<P>,
 }
@@ -85,6 +88,7 @@ impl<P: WorldPos3> Default for WheelState3d<P> {
             spin_angle: 0.0,
             longitudinal_force: 0.0,
             lateral_force: 0.0,
+            aligning_torque: 0.0,
             world_wheel_transform: BodyPose3d::new(P::default(), Quat::IDENTITY),
         }
     }
@@ -293,10 +297,56 @@ impl Corner {
         })
     }
 }
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub(crate) struct CornerExt {
+    pub rubble_attenuation: f32,
+    pub custom_tire_active: f32,
+    pub custom_long_impulse: f32,
+    pub custom_lat_impulse: f32,
+    pub custom_ref_suspension_impulse: f32,
+    pub custom_aligning_torque: f32,
+}
+
+impl CornerExt {
+    fn words(self, aligning_torque: f32) -> [u32; EXT_WHEEL_WORDS] {
+        [
+            self.rubble_attenuation,
+            self.custom_tire_active,
+            self.custom_long_impulse,
+            self.custom_lat_impulse,
+            self.custom_ref_suspension_impulse,
+            self.custom_aligning_torque,
+            aligning_torque,
+        ]
+        .map(bits)
+    }
+
+    fn read<I: Iterator<Item = u32>>(reader: &mut Reader<I>) -> Result<(Self, f32)> {
+        let ext = Self {
+            rubble_attenuation: reader.scalar()?,
+            custom_tire_active: reader.scalar()?,
+            custom_long_impulse: reader.scalar()?,
+            custom_lat_impulse: reader.scalar()?,
+            custom_ref_suspension_impulse: reader.scalar()?,
+            custom_aligning_torque: reader.scalar()?,
+        };
+        let aligning_torque = reader.scalar()?;
+        require(
+            (0.0..=1.0).contains(&ext.rubble_attenuation)
+                && (ext.custom_tire_active == 0.0 || ext.custom_tire_active == 1.0)
+                && ext.custom_long_impulse >= 0.0
+                && ext.custom_lat_impulse >= 0.0
+                && ext.custom_ref_suspension_impulse >= 0.0,
+        )?;
+        Ok((ext, aligning_torque))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Frame<P> {
     pub setup: Setup,
     pub corners: [Corner; MAX_WHEELS],
+    pub ext_corners: [CornerExt; MAX_WHEELS],
     pub excluded: [Option<BodyId>; 4],
     pub controls: Controls,
     pub wheels: [WheelState3d<P>; MAX_WHEELS],
@@ -310,6 +360,7 @@ impl<P: WorldPos3> Frame<P> {
         Self {
             setup: Default::default(),
             corners: [Corner::default(); MAX_WHEELS],
+            ext_corners: [CornerExt::default(); MAX_WHEELS],
             excluded: [None; 4],
             controls: Controls::Car,
             wheels: [WheelState3d::default(); MAX_WHEELS],
@@ -325,6 +376,7 @@ impl<P: WorldPos3> Frame<P> {
 
 const HEADER_WORDS: usize = 6;
 const WHEEL_WORDS: usize = 38;
+const EXT_WHEEL_WORDS: usize = 7;
 
 // The world owns its extension and exposes no mutable downcast. Both sides
 // share this fixed-size wire record. A short guard serializes access even when
@@ -341,6 +393,7 @@ pub(crate) struct SharedState<P> {
     corners: Vec<[AtomicU32; 37]>,
     header: [AtomicU32; HEADER_WORDS],
     wheels: Vec<[AtomicU32; WHEEL_WORDS]>,
+    ext_wheels: Vec<[AtomicU32; EXT_WHEEL_WORDS]>,
     position: PhantomData<P>,
 }
 
@@ -379,6 +432,9 @@ impl<P: WorldPos3> SharedState<P> {
             wheels: (0..wheel_count)
                 .map(|_| array::from_fn(|_| AtomicU32::new(0)))
                 .collect(),
+            ext_wheels: (0..wheel_count)
+                .map(|_| array::from_fn(|_| AtomicU32::new(0)))
+                .collect(),
             position: PhantomData,
         }
     }
@@ -405,6 +461,17 @@ impl<P: WorldPos3> SharedState<P> {
             .map(|word| word.load(Ordering::Relaxed))
     }
 
+    fn ext_words(&self) -> impl Iterator<Item = u32> + '_ {
+        self.ext_wheels
+            .iter()
+            .flatten()
+            .map(|word| word.load(Ordering::Relaxed))
+    }
+
+    fn has_ext_payload(&self) -> bool {
+        self.ext_words().any(|word| word != 0)
+    }
+
     fn byte_len(&self) -> usize {
         (HEADER_WORDS
             + self.controls.words().len()
@@ -414,7 +481,11 @@ impl<P: WorldPos3> SharedState<P> {
             * 4
     }
 
-    fn decode(&self, words: impl Iterator<Item = u32>) -> Result<Frame<P>> {
+    fn ext_byte_len(&self) -> usize {
+        EXT_WHEEL_WORDS * self.wheels.len() * 4
+    }
+
+    fn decode(&self, words: impl Iterator<Item = u32>, with_ext: bool) -> Result<Frame<P>> {
         let mut reader = Reader(words);
         let (drivetrain, shift_time, prepared_tick) = reader.header(self.gear_count)?;
         let mut frame = Frame::new(drivetrain.engine_rpm);
@@ -497,12 +568,22 @@ impl<P: WorldPos3> SharedState<P> {
             *wheel = reader.wheel()?;
             require(!wheel.grounded || (c.alignment >= 0.5 && c.reference_speed > 0.))?;
         }
+        if with_ext {
+            for (ext, wheel) in frame.ext_corners[..self.wheels.len()]
+                .iter_mut()
+                .zip(&mut frame.wheels[..self.wheels.len()])
+            {
+                let (e, aligning_torque) = CornerExt::read(&mut reader)?;
+                *ext = e;
+                wheel.aligning_torque = aligning_torque;
+            }
+        }
         Ok(frame)
     }
 
     pub fn load(&self) -> Result<Frame<P>> {
         let _guard = self.lock();
-        self.decode(self.words())
+        self.decode(self.words().chain(self.ext_words()), true)
     }
 
     pub fn wheel(&self, index: usize) -> Result<WheelState3d<P>> {
@@ -510,8 +591,13 @@ impl<P: WorldPos3> SharedState<P> {
             .wheels
             .get(index)
             .ok_or(PhysicsError::InvalidParameter)?;
+        let ext = &self.ext_wheels[index];
         let _guard = self.lock();
-        Reader(words.iter().map(|word| word.load(Ordering::Relaxed))).wheel()
+        let mut wheel = Reader(words.iter().map(|word| word.load(Ordering::Relaxed))).wheel()?;
+        let torque = f32::from_bits(ext[EXT_WHEEL_WORDS - 1].load(Ordering::Relaxed));
+        finite(torque.is_finite())?;
+        wheel.aligning_torque = torque;
+        Ok(wheel)
     }
 
     pub fn drivetrain(&self) -> Result<DrivetrainState> {
@@ -624,6 +710,13 @@ impl<P: WorldPos3> SharedState<P> {
                 ],
             );
         }
+        for (words, (ext, wheel)) in self
+            .ext_wheels
+            .iter()
+            .zip(frame.ext_corners.iter().zip(&frame.wheels))
+        {
+            write(words, ext.words(wheel.aligning_torque));
+        }
     }
 
     pub fn shift_origin(&self, delta: DVec3) -> Result {
@@ -633,7 +726,7 @@ impl<P: WorldPos3> SharedState<P> {
         };
         finite(delta.is_finite())?;
         let _guard = self.lock();
-        let mut frame = self.decode(self.words())?;
+        let mut frame = self.decode(self.words().chain(self.ext_words()), true)?;
         for wheel in &mut frame.wheels[..self.wheels.len()] {
             if wheel.grounded {
                 wheel.contact_point = shift(wheel.contact_point);
@@ -664,11 +757,19 @@ impl<P: WorldPos3> WorldExtension for VehicleExtension<P> {
 
     fn capture_tier1(&self, out: &mut Vec<u8>) {
         let state = &self.0;
-        out.reserve(state.config.len() + state.byte_len());
-        out.extend_from_slice(&state.config);
         let _guard = state.lock();
+        let has_ext = state.has_ext_payload();
+        out.reserve(
+            state.config.len() + state.byte_len() + if has_ext { state.ext_byte_len() } else { 0 },
+        );
+        out.extend_from_slice(&state.config);
         for word in state.words() {
             out.extend_from_slice(&word.to_le_bytes());
+        }
+        if has_ext {
+            for word in state.ext_words() {
+                out.extend_from_slice(&word.to_le_bytes());
+            }
         }
     }
 
@@ -677,14 +778,23 @@ impl<P: WorldPos3> WorldExtension for VehicleExtension<P> {
         let (config, bytes) = bytes
             .split_at_checked(state.config.len())
             .ok_or(PhysicsError::InvalidParameter)?;
-        require(config == state.config && bytes.len() == state.byte_len())?;
+        let base_len = state.byte_len();
+        let ext_len = state.ext_byte_len();
+        let with_ext = if bytes.len() == base_len {
+            false
+        } else if bytes.len() == base_len + ext_len {
+            true
+        } else {
+            return Err(PhysicsError::InvalidParameter);
+        };
+        require(config == state.config)?;
         let words = bytes
             .as_chunks::<4>()
             .0
             .iter()
             .copied()
             .map(u32::from_le_bytes);
-        let frame = state.decode(words)?;
+        let frame = state.decode(words, with_ext)?;
         state.store(&frame);
         Ok(())
     }
@@ -697,6 +807,11 @@ impl<P: WorldPos3> WorldExtension for VehicleExtension<P> {
         let _guard = state.lock();
         for word in state.words() {
             hasher.push_u32(word);
+        }
+        if state.has_ext_payload() {
+            for word in state.ext_words() {
+                hasher.push_u32(word);
+            }
         }
     }
 }
@@ -811,6 +926,7 @@ impl<I: Iterator<Item = u32>> Reader<I> {
             spin_angle: self.scalar()?,
             longitudinal_force: self.scalar()?,
             lateral_force: self.scalar()?,
+            aligning_torque: 0.0,
             world_wheel_transform: BodyPose3d::new(
                 self.position()?,
                 Quat::from_xyzw(

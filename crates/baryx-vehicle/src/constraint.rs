@@ -16,7 +16,7 @@ use baryx_3d::{
 };
 use baryx_foundation::{
     hash::CanonicalHasher,
-    math::{Vec2, abs_f32, atan2, clamp_f32, max_f32, max_zero_f32, sin_cos},
+    math::{Vec2, abs_f32, atan2, clamp_f32, flush_subnormal_f32, max_f32, max_zero_f32, sin_cos},
 };
 use core::{
     any::Any,
@@ -198,7 +198,13 @@ impl<P: WorldPos3 + 'static> UserConstraint3d for VehicleConstraint<P> {
         if chassis {
             (n, c.arm.cross(n))
         } else {
-            (-n, c.ground_arm.cross(-n))
+            let atten = f.ext_corners[i].rubble_attenuation;
+            if atten == 0.0 {
+                (-n, c.ground_arm.cross(-n))
+            } else {
+                let s = 1.0 - atten;
+                (-n * s, c.ground_arm.cross(-n) * s)
+            }
         }
     }
     fn row_velocity(&mut self, i: usize, v: f32) {
@@ -245,6 +251,7 @@ impl<P: WorldPos3 + 'static> UserConstraint for VehicleConstraint<P> {
                 w.contact_normal,
                 r,
                 self.work.drive.wheel(i).inertia,
+                1.0 - f.ext_corners[i].rubble_attenuation,
             );
             self.work.support[i] = (self.first..i)
                 .find(|&j| f.wheels[j].contact_body == w.contact_body)
@@ -256,6 +263,7 @@ impl<P: WorldPos3 + 'static> UserConstraint for VehicleConstraint<P> {
             return;
         }
         let step = ctx.substep;
+        let h = ctx.h;
         let rows = ctx.rows_mut();
         for (k, i) in (self.first..self.end).enumerate() {
             let p = &mut self.work.patches[i];
@@ -269,11 +277,25 @@ impl<P: WorldPos3 + 'static> UserConstraint for VehicleConstraint<P> {
             // spring and projected passive lateral impulse are safe to seed.
             row[1].impulse = 0.;
             row[2].impulse = 0.;
-            row[3].impulse = ellipse(
-                Vec2::new(0., row[3].impulse),
-                budget(w.grip, row[0].impulse),
-            )
-            .y;
+            let ext = self.work.frame.ext_corners[i];
+            let d = self.binding.desc.wheels[i];
+            let warm_budget = if ext.custom_tire_active > 0.0 {
+                let scale = if ext.custom_ref_suspension_impulse > 0.0 {
+                    row[0].impulse / ext.custom_ref_suspension_impulse
+                } else {
+                    h / self.work.frame.setup.dt
+                };
+                Vec2::new(
+                    ext.custom_long_impulse * scale,
+                    ext.custom_lat_impulse * scale,
+                )
+            } else if d.tire.load_sensitivity > 0.0 {
+                let ls = d.tire.load_sensitivity_scale(row[0].impulse / h);
+                budget([w.grip[0] * ls, w.grip[1] * ls], row[0].impulse)
+            } else {
+                budget(w.grip, row[0].impulse)
+            };
+            row[3].impulse = ellipse(Vec2::new(0., row[3].impulse), warm_budget).y;
             p.spring = 0.;
             p.stop = 0.;
             p.tire = Vec2::ZERO;
@@ -334,17 +356,40 @@ impl<P: WorldPos3 + 'static> UserConstraint for VehicleConstraint<P> {
                 angle
             };
             if w.grounded {
+                let ext = frame.ext_corners[i];
                 let speed = w.angular_velocity * d.radius;
                 let reference = max_f32(abs_f32(p.speed.x), d.tire.static_speed);
                 w.longitudinal_slip = (speed - p.speed.x) / max_f32(reference, abs_f32(speed));
                 w.lateral_slip = atan2(p.speed.y, reference);
                 w.suspension_force = p.total.y / dt;
-                let j = ellipse(
-                    Vec2::new(p.total.x / dt, p.total.z / dt),
-                    budget(w.grip, w.suspension_force),
-                );
+                let force_budget = if ext.custom_tire_active > 0.0 {
+                    let scale = if ext.custom_ref_suspension_impulse > 0.0 {
+                        w.suspension_force / (ext.custom_ref_suspension_impulse / dt)
+                    } else {
+                        1.0
+                    };
+                    Vec2::new(
+                        (ext.custom_long_impulse / dt) * scale,
+                        (ext.custom_lat_impulse / dt) * scale,
+                    )
+                } else if d.tire.load_sensitivity > 0.0 {
+                    let ls = d.tire.load_sensitivity_scale(w.suspension_force);
+                    budget([w.grip[0] * ls, w.grip[1] * ls], w.suspension_force)
+                } else {
+                    budget(w.grip, w.suspension_force)
+                };
+                let j = ellipse(Vec2::new(p.total.x / dt, p.total.z / dt), force_budget);
                 w.longitudinal_force = j.x;
                 w.lateral_force = j.y;
+                w.aligning_torque = if ext.custom_tire_active > 0.0 {
+                    ext.custom_aligning_torque
+                } else if d.tire.pneumatic_trail > 0.0 {
+                    flush_subnormal_f32(-d.tire.pneumatic_trail * w.lateral_force)
+                } else {
+                    0.0
+                };
+            } else {
+                w.aligning_torque = 0.0;
             }
         }
         if self.first == 0
@@ -423,6 +468,7 @@ impl<P: WorldPos3 + 'static> VehicleConstraint<P> {
                     ..Default::default()
                 };
                 work.frame.corners[i] = Default::default();
+                work.frame.ext_corners[i] = Default::default();
             }
         }
         let f = &work.frame;
@@ -434,10 +480,22 @@ impl<P: WorldPos3 + 'static> VehicleConstraint<P> {
         let mut chassis = Motion::default();
         let mut supports = [Motion::default(); MAX_WHEELS];
         let mut transfer = [0.; MAX_WHEELS];
+        let sweeps = if desc.min_solver_substeps > 0 {
+            let host_steps = ((setup.dt / h) + 0.5) as u32;
+            let host_steps = if host_steps == 0 { 1 } else { host_steps };
+            let ratio = desc.min_solver_substeps.div_ceil(host_steps);
+            let ratio = if ratio == 0 { 1 } else { ratio };
+            (6usize * ratio as usize).min(48)
+        } else {
+            6usize
+        };
+        let max_normal_substep = desc
+            .max_wheel_impulse
+            .map_or(0.0, |limit| limit * (h / setup.dt));
 
         // In-block PGS updates use the current host Jv. Accumulate only this
         // pass's changes locally, then let the host scatter the row deltas.
-        for sweep in 0..6 {
+        for sweep in 0..sweeps {
             for bar in &desc.anti_roll_bars {
                 let (l, r) = (bar.left, bar.right);
                 let a = f.corners[l];
@@ -468,10 +526,16 @@ impl<P: WorldPos3 + 'static> VehicleConstraint<P> {
                     continue;
                 }
                 let c = f.corners[i];
+                let atten = f.ext_corners[i].rubble_attenuation;
                 let normal = wheel.contact_normal;
                 let ground = &mut supports[work.support[i]];
+                let ground_vel = if atten == 0.0 {
+                    ground.at(c.ground_arm)
+                } else {
+                    ground.at(c.ground_arm) * (1.0 - atten)
+                };
                 let speed = work.velocity[k * STRIDE]
-                    + normal.dot(chassis.at(c.arm) - ground.at(c.ground_arm) - c.prescribed);
+                    + normal.dot(chassis.at(c.arm) - ground_vel - c.prescribed);
                 let p = &mut work.patches[i];
                 let j = normal
                     * p.suspension(
@@ -482,9 +546,14 @@ impl<P: WorldPos3 + 'static> VehicleConstraint<P> {
                         push,
                         setup.push_limit,
                         desc.wheels[i].suspension.bump_stop_compliance,
+                        max_normal_substep,
                     );
                 chassis.add(mass, c.arm, j);
-                ground.add(c.ground, c.ground_arm, -j);
+                ground.add(
+                    c.ground,
+                    c.ground_arm,
+                    if atten == 0.0 { -j } else { -j * (1.0 - atten) },
+                );
                 pivot += c.arm * p.normal();
                 load += p.normal();
             }
@@ -556,24 +625,55 @@ impl<P: WorldPos3 + 'static> VehicleConstraint<P> {
                     continue;
                 }
                 let c = f.corners[i];
+                let ext = f.ext_corners[i];
+                let atten = ext.rubble_attenuation;
                 let ground = &mut supports[work.support[i]];
-                let delta = chassis.at(c.arm) - ground.at(c.ground_arm) - c.prescribed;
+                let ground_vel = if atten == 0.0 {
+                    ground.at(c.ground_arm)
+                } else {
+                    ground.at(c.ground_arm) * (1.0 - atten)
+                };
+                let delta = chassis.at(c.arm) - ground_vel - c.prescribed;
                 let velocity = Vec2::new(
                     work.velocity[k * STRIDE + 2] + delta.dot(c.forward),
                     work.velocity[k * STRIDE + 3] + delta.dot(c.right),
                 );
                 let p = &mut work.patches[i];
                 let d = desc.wheels[i];
+                let (wheel_budget, custom_budget) = if ext.custom_tire_active > 0.0 {
+                    let scale = if ext.custom_ref_suspension_impulse > 0.0 {
+                        p.normal() / ext.custom_ref_suspension_impulse
+                    } else {
+                        h / setup.dt
+                    };
+                    (
+                        Vec2::new(
+                            ext.custom_long_impulse * scale,
+                            ext.custom_lat_impulse * scale,
+                        ),
+                        true,
+                    )
+                } else if d.tire.load_sensitivity > 0.0 {
+                    let ls = d.tire.load_sensitivity_scale(p.normal() / h);
+                    (budget([w.grip[0] * ls, w.grip[1] * ls], p.normal()), false)
+                } else {
+                    (budget(w.grip, p.normal()), false)
+                };
                 let change = p.solve_tire(
                     velocity,
                     d,
                     work.drive.wheel_mut(i),
                     if tracks { 1. } else { d.radius },
-                    budget(w.grip, p.normal()),
+                    wheel_budget,
+                    custom_budget,
                 )?;
                 let j = c.forward * change.x + c.right * change.y;
                 chassis.add(mass, c.arm, j);
-                ground.add(c.ground, c.ground_arm, -j);
+                ground.add(
+                    c.ground,
+                    c.ground_arm,
+                    if atten == 0.0 { -j } else { -j * (1.0 - atten) },
+                );
                 if tracks {
                     work.drive
                         .sync(n / 2, [setup.shaft_left, setup.shaft_right]);
@@ -586,7 +686,13 @@ impl<P: WorldPos3 + 'static> VehicleConstraint<P> {
             if !f.wheels[i].grounded {
                 continue;
             }
-            let v = chassis.at(c.arm) - supports[work.support[i]].at(c.ground_arm) - c.prescribed;
+            let atten = f.ext_corners[i].rubble_attenuation;
+            let ground_vel = if atten == 0.0 {
+                supports[work.support[i]].at(c.ground_arm)
+            } else {
+                supports[work.support[i]].at(c.ground_arm) * (1.0 - atten)
+            };
+            let v = chassis.at(c.arm) - ground_vel - c.prescribed;
             p.speed = Vec2::new(
                 work.velocity[k * STRIDE + 2] + v.dot(c.forward),
                 work.velocity[k * STRIDE + 3] + v.dot(c.right),

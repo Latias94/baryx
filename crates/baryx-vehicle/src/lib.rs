@@ -86,6 +86,7 @@
 
 extern crate alloc;
 
+mod callbacks;
 mod constraint;
 mod controller;
 mod debug;
@@ -96,16 +97,22 @@ mod motorcycle;
 mod patch;
 mod state;
 mod tracked;
+mod trailer;
 
+pub use callbacks::{
+    AbsTcsEscAssist, FrictionCombiner, PacejkaCurve, PacejkaTireParams, TireForceCallback,
+    TireForceInput, TireForceOutput, VehicleHookContext, VehicleStepHooks, WheelSurfaceContact,
+    evaluate_pacejka_magic_formula,
+};
 pub use controller::{VehicleController3d, WheelCorrection3d};
 /// Wheeled vehicle controller with double-precision world positions.
 #[cfg(feature = "f64-world")]
 pub type VehicleController3dF64 = VehicleController3d<baryx_3d::DVec3>;
 pub use desc::{
-    AntiRollBarDesc, DifferentialDesc, DifferentialKind, EngineSettings, Gear, SlipCurve,
-    SpringSettings, SteeringSettings, SuspensionSettings, TireSettings, TorquePoint,
-    TransmissionMode, TransmissionSettings, VehicleDesc3d, VehicleInput, WheelDesc3d,
-    WheelProbeMode,
+    AeroSettings, AntiRollBarDesc, DifferentialDesc, DifferentialKind, EngineSettings, Gear,
+    SelfRightingSettings, SlipCurve, SpringSettings, SteeringSettings, SuspensionSettings,
+    TireSettings, TorquePoint, TransmissionMode, TransmissionSettings, VehicleDesc3d, VehicleInput,
+    WheelDesc3d, WheelProbeMode,
 };
 pub use motorcycle::{
     MotorcycleController3d, MotorcycleDesc3d, MotorcycleInput3d, MotorcycleState3d,
@@ -122,6 +129,10 @@ pub use tracked::{
 /// Tracked vehicle controller with double-precision world positions.
 #[cfg(feature = "f64-world")]
 pub type TrackedVehicleController3dF64 = TrackedVehicleController3d<baryx_3d::DVec3>;
+pub use trailer::{
+    TrailerHitchDesc3d, TrailerHitchKind, attach_trailer_hitch, couple_trailer_controllers,
+    trailer_yaw_angle,
+};
 
 use baryx_3d::PhysicsError;
 
