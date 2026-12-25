@@ -8,12 +8,14 @@ use baryx_foundation::{
 };
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
-// Two scratch scalars per independent row. Relaxed accesses are ordered by
-// the scheduler's fork/join boundary. No aliased particle writes on workers.
+// Precomputed SIMD correction vector (`direction * dl`) plus scalar `dl` per independent row.
+// Relaxed accesses are ordered by the scheduler's fork/join boundary; workers write disjoint slots.
 #[derive(Default)]
 pub(crate) struct Output {
     dl: AtomicU32,
-    scale: AtomicU32,
+    cx: AtomicU32,
+    cy: AtomicU32,
+    cz: AtomicU32,
 }
 
 pub(crate) fn scratch(a: &SoftBodyAsset3d) -> Vec<Output> {
@@ -36,6 +38,9 @@ impl SimdDispatch for Pass<'_> {
     type Output = ();
     fn call<S: Simd>(self, s: S) {
         for ids in &self.asset.colors[0] {
+            if ids.is_empty() {
+                continue;
+            }
             let workers = self
                 .scheduler
                 .worker_count()
@@ -43,57 +48,100 @@ impl SimdDispatch for Pass<'_> {
                 .min(ids.len().div_ceil(32));
             let run = |worker: usize| {
                 let _fp = DeterministicFpGuard::enter();
+                let zero = s.splat_f32(0.0);
+                let one = s.splat_f32(1.0);
+                let den_eps = s.splat_f32(1e-30);
+                let len_eps = s.splat_f32(1e-20);
+                let hh_v = s.splat_f32(self.hh);
                 for (batch, group) in ids
                     .chunks(S::LANES)
                     .enumerate()
                     .skip(worker)
                     .step_by(workers)
                 {
-                    let mut data = [[0.; 8]; 7];
+                    let mut rx = [0.0f32; 8];
+                    let mut ry = [0.0f32; 8];
+                    let mut rz = [0.0f32; 8];
+                    let mut fx = [0.0f32; 8];
+                    let mut fy = [0.0f32; 8];
+                    let mut fz = [0.0f32; 8];
+                    let mut rest = [0.0f32; 8];
+                    let mut wsum = [0.0f32; 8];
+                    let mut comp = [0.0f32; 8];
+                    let mut old_l = [0.0f32; 8];
+
                     for (lane, &id) in group.iter().enumerate() {
                         let e = self.asset.distances[id];
                         let [i, j] = e.vertices;
                         let r = self.x[j] - self.x[i];
-                        for (col, v) in [
-                            r.x,
-                            r.y,
-                            r.z,
-                            e.rest_length,
-                            self.weights[i] + self.weights[j],
-                            e.compliance,
-                            self.lambda[id],
-                        ]
-                        .into_iter()
-                        .enumerate()
-                        {
-                            data[col][lane] = v;
-                        }
+                        rx[lane] = r.x;
+                        ry[lane] = r.y;
+                        rz[lane] = r.z;
+                        // Fallback direction for coincident particles, precomputed in rest space.
+                        let rest_vec = self.asset.rest[j] - self.asset.rest[i];
+                        let rest_len = rest_vec.length();
+                        let fb = if rest_len > 1e-20 {
+                            rest_vec * (1.0 / rest_len)
+                        } else if (i ^ j) & 1 == 0 {
+                            Vec3::X
+                        } else {
+                            Vec3::Y
+                        };
+                        fx[lane] = fb.x;
+                        fy[lane] = fb.y;
+                        fz[lane] = fb.z;
+                        rest[lane] = e.rest_length;
+                        wsum[lane] = self.weights[i] + self.weights[j];
+                        comp[lane] = e.compliance;
+                        old_l[lane] = self.lambda[id];
                     }
-                    let [x, y, z, rest, w, c, old] = data.map(|v| s.load_f32s(&v));
+
+                    let x = s.load_f32s(&rx);
+                    let y = s.load_f32s(&ry);
+                    let z = s.load_f32s(&rz);
+                    let rest_v = s.load_f32s(&rest);
+                    let w = s.load_f32s(&wsum);
+                    let c = s.load_f32s(&comp);
+                    let old = s.load_f32s(&old_l);
+
                     let len = s.sqrt(s.add(s.add(s.mul(x, x), s.mul(y, y)), s.mul(z, z)));
-                    let den = s.add(s.mul(w, s.splat_f32(self.hh)), c);
-                    let zero = s.splat_f32(0.);
-                    let one = s.splat_f32(1.);
+                    let den = s.add(s.mul(w, hh_v), c);
+                    // Guard `den > 1e-30` directly so tiny `dt` / heavy particles never trigger `0/0 = NaN`.
                     let mask = s.mask_and(
                         s.active_lanes_mask(group.len()),
-                        s.mask_and(s.cmp_ge(len, zero), s.cmp_gt(w, zero)),
-                    );
-                    let dl = s.select(
-                        mask,
-                        s.div(
-                            s.sub(s.mul(s.sub(rest, len), s.splat_f32(self.hh)), s.mul(c, old)),
-                            s.select(mask, den, one),
+                        s.mask_and(
+                            s.cmp_gt(w, zero),
+                            s.mask_and(s.cmp_gt(den, den_eps), s.cmp_ge(len, zero)),
                         ),
-                        zero,
                     );
-                    let mut delta = [0.; 8];
-                    let mut scale = [0.; 8];
-                    s.store_f32s(dl, &mut delta);
-                    s.store_f32s(dl, &mut scale);
+                    let num = s.sub(s.mul(s.sub(rest_v, len), hh_v), s.mul(c, old));
+                    let dl = s.select(mask, s.div(num, s.select(mask, den, one)), zero);
+
+                    let has_dir = s.cmp_gt(len, len_eps);
+                    let inv_len = s.div(one, s.select(has_dir, len, one));
+                    let dx = s.select(has_dir, s.mul(x, inv_len), s.load_f32s(&fx));
+                    let dy = s.select(has_dir, s.mul(y, inv_len), s.load_f32s(&fy));
+                    let dz = s.select(has_dir, s.mul(z, inv_len), s.load_f32s(&fz));
+
+                    let cx = s.mul(dx, dl);
+                    let cy = s.mul(dy, dl);
+                    let cz = s.mul(dz, dl);
+
+                    let mut dl_buf = [0.0f32; 8];
+                    let mut cx_buf = [0.0f32; 8];
+                    let mut cy_buf = [0.0f32; 8];
+                    let mut cz_buf = [0.0f32; 8];
+                    s.store_f32s(dl, &mut dl_buf);
+                    s.store_f32s(cx, &mut cx_buf);
+                    s.store_f32s(cy, &mut cy_buf);
+                    s.store_f32s(cz, &mut cz_buf);
+
                     for lane in 0..group.len() {
                         let out = &self.out[batch * S::LANES + lane];
-                        out.dl.store(delta[lane].to_bits(), Relaxed);
-                        out.scale.store(scale[lane].to_bits(), Relaxed);
+                        out.dl.store(dl_buf[lane].to_bits(), Relaxed);
+                        out.cx.store(cx_buf[lane].to_bits(), Relaxed);
+                        out.cy.store(cy_buf[lane].to_bits(), Relaxed);
+                        out.cz.store(cz_buf[lane].to_bits(), Relaxed);
                     }
                 }
             };
@@ -105,26 +153,15 @@ impl SimdDispatch for Pass<'_> {
             }
             for (&id, out) in ids.iter().zip(self.out) {
                 let [i, j] = self.asset.distances[id].vertices;
-                let r = self.x[j] - self.x[i];
-                let len = r.length();
-                let dl = f32::from_bits(out.scale.load(Relaxed));
-                let direction = if len > 1e-20 {
-                    r * (1. / len)
-                } else {
-                    let rest = self.asset.rest[j] - self.asset.rest[i];
-                    let rest_len = rest.length();
-                    if rest_len > 1e-20 {
-                        rest * (1. / rest_len)
-                    } else if (i ^ j) & 1 == 0 {
-                        Vec3::X
-                    } else {
-                        Vec3::Y
-                    }
-                };
-                let correction = direction * dl;
-                self.lambda[id] += f32::from_bits(out.dl.load(Relaxed));
-                self.x[i] -= correction * self.weights[i];
-                self.x[j] += correction * self.weights[j];
+                let dl = f32::from_bits(out.dl.load(Relaxed));
+                let corr = Vec3::new(
+                    f32::from_bits(out.cx.load(Relaxed)),
+                    f32::from_bits(out.cy.load(Relaxed)),
+                    f32::from_bits(out.cz.load(Relaxed)),
+                );
+                self.lambda[id] += dl;
+                self.x[i] -= corr * self.weights[i];
+                self.x[j] += corr * self.weights[j];
             }
         }
     }

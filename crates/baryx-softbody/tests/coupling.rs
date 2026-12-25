@@ -83,7 +83,8 @@ fn pinned_trampoline_catches_and_returns_load() {
         } else {
             body(&mut w, desc, 0.16, 6.)
         };
-        let a = SoftBodyAsset3d::cloth_grid(11, 11, 0.14, 0.012, 0.00001, 0.001).unwrap();
+        // Signed dihedral bend compliance has SI units rad^2/(N*m) ~= isometric_m_per_N / spacing^2.
+        let a = SoftBodyAsset3d::cloth_grid(11, 11, 0.14, 0.012, 0.00001, 0.05).unwrap();
         let pose = BodyPose3d::new(
             Vec3::new(-0.7, 0., 0.7),
             Quat::from_axis_angle(Vec3::X, std::f32::consts::FRAC_PI_2),

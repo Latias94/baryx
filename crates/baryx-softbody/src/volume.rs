@@ -7,8 +7,9 @@ use baryx_3d::{PhysicsError, Vec3};
 use baryx_foundation::fp_guard::DeterministicFpGuard;
 
 impl SoftBodyAsset3d {
-    /// Builds nx by ny by nz **cells** from zero along positive axes, with mass
-    /// in kg per vertex. Six conforming tetrahedra share each cell's body diagonal.
+    /// Builds `nx` by `ny` by `nz` **cells** from zero along positive axes, with mass
+    /// in kg per vertex. Six conforming tetrahedra share each cell's body diagonal, and
+    /// exterior boundary faces are populated automatically.
     pub fn tetrahedral_box(
         nx: usize,
         ny: usize,
@@ -80,13 +81,16 @@ impl SoftBodyAsset3d {
                 }
             }
         }
-        Self::try_new(
+        let inv_mass = 1.0 / mass;
+        let mut asset = Self::try_new(
             rest,
-            vec![1. / mass; n],
+            vec![inv_mass; n],
             vec![cell_size * 0.4; n],
             edges,
             Vec::new(),
             tets,
-        )
+        )?;
+        asset.default_inv_mass = inv_mass;
+        asset.with_tet_surface_faces()
     }
 }

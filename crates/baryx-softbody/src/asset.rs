@@ -1,75 +1,213 @@
 use crate::{
     Result,
-    coloring::batches,
+    coloring::{anchor_hops, batches_ordered},
     constraints::{bending, volume},
     finite, require,
 };
-use alloc::vec::Vec;
+use alloc::{vec, vec::Vec};
 use baryx_3d::{PhysicsError, Vec3};
-use baryx_foundation::{fp_guard::DeterministicFpGuard, hash::CanonicalHasher};
+use baryx_foundation::{
+    fp_guard::DeterministicFpGuard,
+    hash::CanonicalHasher,
+    math::{abs_f32, max_f32},
+};
+use core::f32::consts::PI;
 
-macro_rules! row {
-    ($name:ident,$n:literal,$doc:literal,$rest:ident,$units:literal) => {
-        #[doc=$doc]
-        #[derive(Clone, Copy, Debug, PartialEq)]
-        pub struct $name {
-            /// Zero-based particle indices in the rest array.
-            pub vertices: [usize; $n],
-            #[doc=$units]
-            pub $rest: f32,
-            /// Nonnegative inverse stiffness. Zero enforces a hard constraint.
-            pub compliance: f32,
-        }
-        impl $name {
-            /// Creates a row for validation by [SoftBodyAsset3d::try_new].
-            pub const fn new(vertices: [usize; $n], $rest: f32, compliance: f32) -> Self {
-                Self {
-                    vertices,
-                    $rest,
-                    compliance,
-                }
-            }
-        }
-    };
+/// Stretch or shear edge constraint between two particles.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DistanceConstraint3d {
+    /// Zero-based particle indices in the rest array.
+    pub vertices: [usize; 2],
+    /// Rest length in metres (`> 0.0`).
+    pub rest_length: f32,
+    /// Nonnegative inverse stiffness. Zero enforces a hard constraint.
+    pub compliance: f32,
 }
 
-row!(
-    DistanceConstraint3d,
-    2,
-    "Stretch or shear edge.",
-    rest_length,
-    "Rest length in metres."
-);
-row!(
-    BendingConstraint3d,
-    4,
-    "Isometric hinge [edge start, edge end, opposite A, opposite B].",
-    rest_length,
-    "Rest magnitude of the weighted height sum in metres. Zero is flat."
-);
-row!(
-    VolumeConstraint3d,
-    4,
-    "Positively oriented tetrahedron.",
-    rest_volume,
-    "Positive rest volume in cubic metres."
-);
-/// Immutable rest geometry, mass data and conflict-free execution order.
+impl DistanceConstraint3d {
+    /// Creates a distance constraint row for validation by [`SoftBodyAsset3d::try_new`].
+    pub const fn new(vertices: [usize; 2], rest_length: f32, compliance: f32) -> Self {
+        Self {
+            vertices,
+            rest_length,
+            compliance,
+        }
+    }
+}
+
+/// Signed dihedral bending hinge `[edge_start, edge_end, opposite_a, opposite_b]`.
+///
+/// Uses Bridson/Muller gradients strictly orthogonal to the two triangle faces so in-plane
+/// stretching never fights bending, 180-degree folds never collapse triangle area, and
+/// curved rest shapes remain free of sign-flipping bistable minima.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DihedralBendConstraint3d {
+    /// Zero-based particle indices `[x0, x1, x2, x3]` where `(x0, x1)` is the shared edge
+    /// and `x2`, `x3` are the two opposite vertices.
+    pub vertices: [usize; 4],
+    /// Signed rest dihedral angle in radians, in `[-PI, PI]`. Zero is flat.
+    pub rest_angle: f32,
+    /// Nonnegative inverse stiffness. Zero enforces a hard constraint.
+    pub compliance: f32,
+}
+
+impl DihedralBendConstraint3d {
+    /// Creates a signed dihedral hinge with an explicit rest angle in `[-PI, PI]`.
+    pub const fn new(vertices: [usize; 4], rest_angle: f32, compliance: f32) -> Self {
+        Self {
+            vertices,
+            rest_angle,
+            compliance,
+        }
+    }
+
+    /// Computes the exact signed dihedral rest angle from `rest` vertex positions.
+    pub fn from_rest(vertices: [usize; 4], rest: &[Vec3], compliance: f32) -> Result<Self> {
+        let n = rest.len();
+        require(
+            vertices
+                .iter()
+                .enumerate()
+                .all(|(j, &i)| i < n && !vertices[..j].contains(&i)),
+        )?;
+        finite(compliance.is_finite())?;
+        require(compliance >= 0.0)?;
+        let angle = bending::rest_angle(vertices.map(|i| rest[i]))?;
+        Ok(Self {
+            vertices,
+            rest_angle: angle,
+            compliance,
+        })
+    }
+}
+
+/// Backwards-compatible alias for [`DihedralBendConstraint3d`].
+pub type BendingConstraint3d = DihedralBendConstraint3d;
+
+/// Positively oriented tetrahedral volume preservation constraint.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VolumeConstraint3d {
+    /// Zero-based particle indices in the rest array.
+    pub vertices: [usize; 4],
+    /// Positive rest volume in cubic metres.
+    pub rest_volume: f32,
+    /// Nonnegative inverse stiffness. Zero enforces a hard constraint.
+    pub compliance: f32,
+}
+
+impl VolumeConstraint3d {
+    /// Creates a volume constraint row for validation by [`SoftBodyAsset3d::try_new`].
+    pub const fn new(vertices: [usize; 4], rest_volume: f32, compliance: f32) -> Self {
+        Self {
+            vertices,
+            rest_volume,
+            compliance,
+        }
+    }
+}
+
+/// Metric used when generating [`LraConstraint3d`] lengths from pinned anchors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LraDistanceMode {
+    /// Straight-line Euclidean distance between anchor and vertex in rest pose.
+    Euclidean,
+    /// Shortest graph path (Dijkstra geodesic) along distance constraints.
+    Geodesic,
+}
+
+/// Unilateral long-range attachment clamping `|x[vertex] - x[anchor]| <= max_distance`.
+///
+/// At runtime this row activates only while `anchor` is currently pinned and `vertex` is
+/// movable, keeping mutable runtime pins and rollback safe.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LraConstraint3d {
+    /// Zero-based index of the pinned anchor particle.
+    pub anchor: usize,
+    /// Zero-based index of the constrained movable particle.
+    pub vertex: usize,
+    /// Maximum allowed distance in metres (`> 0.0`).
+    pub max_distance: f32,
+}
+
+impl LraConstraint3d {
+    /// Creates a long-range attachment row.
+    pub const fn new(anchor: usize, vertex: usize, max_distance: f32) -> Self {
+        Self {
+            anchor,
+            vertex,
+            max_distance,
+        }
+    }
+}
+
+/// Soft-skinning constraint limiting a vertex to a sphere around an animated skinned target,
+/// with an optional spherical backstop along `-normal` to prevent character body penetration.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SkinnedConstraint3d {
+    /// Zero-based index of the constrained particle.
+    pub vertex: usize,
+    /// Maximum allowed distance from the animated target in metres (`>= 0.0`).
+    /// `0.0` kinematically locks the particle to the target; `f32::MAX` disables the outer clamp.
+    pub max_distance: f32,
+    /// Distance from the target along `-normal` to the backstop surface (`>= 0.0`).
+    /// Active only when `backstop_radius > 0.0` and `backstop_distance < max_distance`.
+    pub backstop_distance: f32,
+    /// Radius of the backstop exclusion sphere in metres (`>= 0.0`). `0.0` disables backstop.
+    pub backstop_radius: f32,
+    /// Optional surface face indices (up to 4) used to derive normals when explicit normals are omitted.
+    pub normal_face_indices: [u32; 4],
+    /// Number of valid entries in `normal_face_indices` (`0..=4`).
+    pub normal_face_count: u8,
+}
+
+impl SkinnedConstraint3d {
+    /// Creates a skinned constraint with no explicit normal faces.
+    pub const fn new(
+        vertex: usize,
+        max_distance: f32,
+        backstop_distance: f32,
+        backstop_radius: f32,
+    ) -> Self {
+        Self {
+            vertex,
+            max_distance,
+            backstop_distance,
+            backstop_radius,
+            normal_face_indices: [0; 4],
+            normal_face_count: 0,
+        }
+    }
+
+    /// Attaches up to 4 surface face indices used to compute averaged animated surface normals.
+    pub const fn with_normal_faces(mut self, face_indices: [u32; 4], count: u8) -> Self {
+        self.normal_face_indices = face_indices;
+        self.normal_face_count = count;
+        self
+    }
+}
+
+/// Immutable rest geometry, surface topology, mass data, constraints and conflict-free batches.
 #[derive(Clone, Debug)]
 pub struct SoftBodyAsset3d {
     pub(crate) rest: Vec<Vec3>,
     pub(crate) weights: Vec<f32>,
     pub(crate) radii: Vec<f32>,
     pub(crate) distances: Vec<DistanceConstraint3d>,
-    pub(crate) bends: Vec<BendingConstraint3d>,
+    pub(crate) bends: Vec<DihedralBendConstraint3d>,
     pub(crate) volumes: Vec<VolumeConstraint3d>,
-    pub(crate) coefficients: Vec<[f32; 4]>,
+    pub(crate) faces: Vec<[usize; 3]>,
+    pub(crate) lra: Vec<LraConstraint3d>,
+    pub(crate) skinned: Vec<SkinnedConstraint3d>,
     pub(crate) colors: [Vec<Vec<usize>>; 3],
+    pub(crate) adj_offsets: Vec<u32>,
+    pub(crate) adj_neighbors: Vec<u32>,
+    pub(crate) max_radius: f32,
+    pub(crate) default_inv_mass: f32,
 }
 
 pub(crate) fn grid(dims: &[usize], spacing: f32, mass: f32) -> Result<usize> {
     finite(spacing.is_finite() && mass.is_finite())?;
-    require(spacing > 0. && mass > 0. && (1. / mass).is_finite())?;
+    require(spacing > 0.0 && mass > 0.0 && (1.0 / mass).is_finite())?;
     let n = dims
         .iter()
         .try_fold(1usize, |n, &d| n.checked_mul(d))
@@ -82,15 +220,76 @@ pub(crate) fn grid(dims: &[usize], spacing: f32, mass: f32) -> Result<usize> {
 
 const MAX_PARTICLES: usize = 1 << 20;
 
-fn validate<const N: usize>(v: [usize; N], n: usize, r: f32, c: f32) -> Result {
-    finite(r.is_finite() && c.is_finite())?;
+fn validate_vertices<const N: usize>(v: [usize; N], n: usize) -> Result {
     require(
-        c >= 0.
-            && r >= 0.
-            && v.iter()
-                .enumerate()
-                .all(|(j, &i)| i < n && !v[..j].contains(&i)),
+        v.iter()
+            .enumerate()
+            .all(|(j, &i)| i < n && !v[..j].contains(&i)),
     )
+}
+
+fn validate_nonneg<const N: usize>(v: [usize; N], n: usize, r: f32, c: f32) -> Result {
+    finite(r.is_finite() && c.is_finite())?;
+    require(c >= 0.0 && r >= 0.0)?;
+    validate_vertices(v, n)
+}
+
+fn build_adjacency(
+    n: usize,
+    distances: &[DistanceConstraint3d],
+    faces: &[[usize; 3]],
+) -> (Vec<u32>, Vec<u32>) {
+    let mut pairs: Vec<(u32, u32)> = Vec::with_capacity(distances.len() * 2 + faces.len() * 6);
+    for e in distances {
+        let (a, b) = (e.vertices[0] as u32, e.vertices[1] as u32);
+        pairs.push((a, b));
+        pairs.push((b, a));
+    }
+    for &[a, b, c] in faces {
+        for (u, v) in [(a, b), (b, c), (c, a)] {
+            pairs.push((u as u32, v as u32));
+            pairs.push((v as u32, u as u32));
+        }
+    }
+    pairs.sort_unstable();
+    pairs.dedup();
+
+    let mut offsets = vec![0u32; n + 1];
+    for &(u, _) in &pairs {
+        offsets[u as usize + 1] += 1;
+    }
+    for i in 0..n {
+        offsets[i + 1] += offsets[i];
+    }
+    let neighbors = pairs.into_iter().map(|(_, v)| v).collect();
+    (offsets, neighbors)
+}
+
+fn extract_tet_surface_faces(volumes: &[VolumeConstraint3d]) -> Vec<[usize; 3]> {
+    // For a positively oriented tet [v0, v1, v2, v3], these 4 faces have outward CCW normals.
+    let mut all: Vec<([usize; 3], [usize; 3])> = Vec::with_capacity(volumes.len() * 4);
+    for t in volumes {
+        let [v0, v1, v2, v3] = t.vertices;
+        for face in [[v0, v2, v1], [v0, v1, v3], [v0, v3, v2], [v1, v2, v3]] {
+            let mut key = face;
+            key.sort_unstable();
+            all.push((key, face));
+        }
+    }
+    all.sort_unstable_by_key(|&(key, _)| key);
+    let mut boundary = Vec::new();
+    let mut i = 0;
+    while i < all.len() {
+        let mut j = i + 1;
+        while j < all.len() && all[j].0 == all[i].0 {
+            j += 1;
+        }
+        if j - i == 1 {
+            boundary.push(all[i].1);
+        }
+        i = j;
+    }
+    boundary
 }
 
 impl SoftBodyAsset3d {
@@ -102,7 +301,7 @@ impl SoftBodyAsset3d {
         weights: Vec<f32>,
         radii: Vec<f32>,
         distances: Vec<DistanceConstraint3d>,
-        bends: Vec<BendingConstraint3d>,
+        bends: Vec<DihedralBendConstraint3d>,
         volumes: Vec<VolumeConstraint3d>,
     ) -> Result<Self> {
         let _fp = DeterministicFpGuard::enter();
@@ -111,30 +310,38 @@ impl SoftBodyAsset3d {
             return Err(PhysicsError::CapacityExceeded);
         }
         require(n == weights.len() && n == radii.len())?;
+        let mut max_radius = 0.0_f32;
         for i in 0..n {
             finite(rest[i].is_finite() && weights[i].is_finite() && radii[i].is_finite())?;
-            require(weights[i] >= 0. && radii[i] >= 0.)?;
+            require(weights[i] >= 0.0 && radii[i] >= 0.0)?;
+            max_radius = max_f32(max_radius, radii[i]);
         }
-        require(weights.iter().any(|&w| w > 0.))?;
+        let default_inv_mass = weights
+            .iter()
+            .copied()
+            .find(|&w| w > 0.0)
+            .ok_or(PhysicsError::InvalidParameter)?;
         for e in &distances {
-            validate(e.vertices, n, e.rest_length, e.compliance)?;
-            require(e.rest_length > 0.)?;
+            validate_nonneg(e.vertices, n, e.rest_length, e.compliance)?;
+            require(e.rest_length > 0.0)?;
         }
-        let mut coefficients = Vec::with_capacity(bends.len());
         for b in &bends {
-            validate(b.vertices, n, b.rest_length, b.compliance)?;
-            coefficients.push(bending::coefficients(b.vertices.map(|i| rest[i]))?);
+            finite(b.rest_angle.is_finite() && b.compliance.is_finite())?;
+            require(b.compliance >= 0.0 && abs_f32(b.rest_angle) <= PI + 1e-4)?;
+            validate_vertices(b.vertices, n)?;
         }
         for t in &volumes {
-            validate(t.vertices, n, t.rest_volume, t.compliance)?;
+            validate_nonneg(t.vertices, n, t.rest_volume, t.compliance)?;
             let v = volume::signed(t.vertices.map(|i| rest[i]));
             finite(v.is_finite())?;
-            require(t.rest_volume > 0. && v > 0.)?;
+            require(t.rest_volume > 0.0 && v > 0.0)?;
         }
+        let (adj_offsets, adj_neighbors) = build_adjacency(n, &distances, &[]);
+        let hops = anchor_hops(n, &weights, &adj_offsets, &adj_neighbors);
         let colors = [
-            batches(n, distances.iter().map(|e| e.vertices)),
-            batches(n, bends.iter().map(|e| e.vertices)),
-            batches(n, volumes.iter().map(|e| e.vertices)),
+            batches_ordered(n, &hops, distances.iter().map(|e| e.vertices)),
+            batches_ordered(n, &hops, bends.iter().map(|e| e.vertices)),
+            batches_ordered(n, &hops, volumes.iter().map(|e| e.vertices)),
         ];
         Ok(Self {
             rest,
@@ -143,9 +350,216 @@ impl SoftBodyAsset3d {
             distances,
             bends,
             volumes,
-            coefficients,
+            faces: Vec::new(),
+            lra: Vec::new(),
+            skinned: Vec::new(),
             colors,
+            adj_offsets,
+            adj_neighbors,
+            max_radius,
+            default_inv_mass,
         })
+    }
+
+    /// Attaches surface triangle topology used for raycasts, aerodynamic drag/lift,
+    /// internal gas pressure, and moving-rigid face CCD.
+    pub fn with_faces(mut self, faces: Vec<[usize; 3]>) -> Result<Self> {
+        let n = self.rest.len();
+        for &f in &faces {
+            validate_vertices(f, n)?;
+        }
+        self.faces = faces;
+        let (adj_offsets, adj_neighbors) = build_adjacency(n, &self.distances, &self.faces);
+        self.adj_offsets = adj_offsets;
+        self.adj_neighbors = adj_neighbors;
+        Ok(self)
+    }
+
+    /// Extracts outward-oriented boundary triangles from this asset's tetrahedral volume constraints.
+    pub fn with_tet_surface_faces(self) -> Result<Self> {
+        let faces = extract_tet_surface_faces(&self.volumes);
+        self.with_faces(faces)
+    }
+
+    /// Attaches explicit long-range attachment constraints.
+    pub fn with_lra_constraints(mut self, lra: Vec<LraConstraint3d>) -> Result<Self> {
+        let n = self.rest.len();
+        for row in &lra {
+            finite(row.max_distance.is_finite())?;
+            require(
+                row.anchor < n
+                    && row.vertex < n
+                    && row.anchor != row.vertex
+                    && row.max_distance > 0.0,
+            )?;
+        }
+        self.lra = lra;
+        Ok(self)
+    }
+
+    /// Generates [`LraConstraint3d`] rows from all asset-pinned vertices (`weights[i] == 0.0`)
+    /// using deterministic Dijkstra traversal over distance constraints.
+    pub fn with_generated_lra(
+        self,
+        mode: LraDistanceMode,
+        max_distance_multiplier: f32,
+    ) -> Result<Self> {
+        let _fp = DeterministicFpGuard::enter();
+        finite(max_distance_multiplier.is_finite())?;
+        require(max_distance_multiplier > 0.0)?;
+        let n = self.rest.len();
+
+        // Build deterministic undirected edge list from distance constraints.
+        let mut deg = vec![0usize; n + 1];
+        for e in &self.distances {
+            deg[e.vertices[0] + 1] += 1;
+            deg[e.vertices[1] + 1] += 1;
+        }
+        for i in 0..n {
+            deg[i + 1] += deg[i];
+        }
+        let mut cursor = deg.clone();
+        let mut adj = vec![(0usize, 0.0_f32); deg[n]];
+        for e in &self.distances {
+            let [a, b] = e.vertices;
+            let len = (self.rest[b] - self.rest[a]).length();
+            adj[cursor[a]] = (b, len);
+            cursor[a] += 1;
+            adj[cursor[b]] = (a, len);
+            cursor[b] += 1;
+        }
+        for i in 0..n {
+            adj[deg[i]..deg[i + 1]].sort_unstable_by_key(|&(v, _)| v);
+        }
+
+        // Deterministic binary min-heap Dijkstra keyed by (distance, vertex).
+        let mut dist = vec![f32::INFINITY; n];
+        let mut root = vec![usize::MAX; n];
+        let mut heap: Vec<(f32, usize)> = Vec::new();
+        let heap_push = |h: &mut Vec<(f32, usize)>, item: (f32, usize)| {
+            h.push(item);
+            let mut idx = h.len() - 1;
+            while idx > 0 {
+                let parent = (idx - 1) / 2;
+                let better =
+                    h[idx].0 < h[parent].0 || (h[idx].0 == h[parent].0 && h[idx].1 < h[parent].1);
+                if better {
+                    h.swap(idx, parent);
+                    idx = parent;
+                } else {
+                    break;
+                }
+            }
+        };
+        let heap_pop = |h: &mut Vec<(f32, usize)>| -> Option<(f32, usize)> {
+            if h.is_empty() {
+                return None;
+            }
+            let top = h.swap_remove(0);
+            let mut idx = 0;
+            loop {
+                let left = idx * 2 + 1;
+                let right = left + 1;
+                let mut best = idx;
+                for cand in [left, right] {
+                    if cand < h.len()
+                        && (h[cand].0 < h[best].0
+                            || (h[cand].0 == h[best].0 && h[cand].1 < h[best].1))
+                    {
+                        best = cand;
+                    }
+                }
+                if best != idx {
+                    h.swap(idx, best);
+                    idx = best;
+                } else {
+                    break;
+                }
+            }
+            Some(top)
+        };
+
+        for (i, &w) in self.weights.iter().enumerate() {
+            if w == 0.0 {
+                dist[i] = 0.0;
+                root[i] = i;
+                heap_push(&mut heap, (0.0, i));
+            }
+        }
+        while let Some((d, u)) = heap_pop(&mut heap) {
+            if d > dist[u] {
+                continue;
+            }
+            for &(v, edge_len) in &adj[deg[u]..deg[u + 1]] {
+                let nd = d + edge_len;
+                if nd < dist[v] || (nd == dist[v] && root[u] < root[v]) {
+                    dist[v] = nd;
+                    root[v] = root[u];
+                    heap_push(&mut heap, (nd, v));
+                }
+            }
+        }
+
+        let mut lra = Vec::new();
+        for v in 0..n {
+            if self.weights[v] > 0.0 && root[v] != usize::MAX {
+                let anchor = root[v];
+                let base_len = match mode {
+                    LraDistanceMode::Euclidean => (self.rest[v] - self.rest[anchor]).length(),
+                    LraDistanceMode::Geodesic => dist[v],
+                };
+                let max_d = base_len * max_distance_multiplier;
+                if max_d.is_finite() && max_d > 0.0 {
+                    lra.push(LraConstraint3d::new(anchor, v, max_d));
+                }
+            }
+        }
+        self.with_lra_constraints(lra)
+    }
+
+    /// Attaches soft-skinning constraints with optional spherical backstops.
+    pub fn with_skinned_constraints(
+        mut self,
+        mut skinned: Vec<SkinnedConstraint3d>,
+    ) -> Result<Self> {
+        let n = self.rest.len();
+        let face_count = self.faces.len();
+        let mut seen = vec![false; n];
+        for row in &mut skinned {
+            finite(
+                row.max_distance.is_finite()
+                    && row.backstop_distance.is_finite()
+                    && row.backstop_radius.is_finite(),
+            )?;
+            require(
+                row.vertex < n
+                    && !seen[row.vertex]
+                    && row.max_distance >= 0.0
+                    && row.backstop_distance >= 0.0
+                    && row.backstop_radius >= 0.0
+                    && row.normal_face_count <= 4,
+            )?;
+            seen[row.vertex] = true;
+            for &fi in &row.normal_face_indices[..row.normal_face_count as usize] {
+                require((fi as usize) < face_count)?;
+            }
+            // Populate up to 4 incident surface faces automatically if none were specified.
+            if row.normal_face_count == 0 && !self.faces.is_empty() {
+                let mut count = 0usize;
+                for (fi, &tri) in self.faces.iter().enumerate() {
+                    if tri.contains(&row.vertex) {
+                        row.normal_face_indices[count] = fi as u32;
+                        count += 1;
+                        if count == 4 {
+                            break;
+                        }
+                    }
+                }
+                row.normal_face_count = count as u8;
+            }
+        }
+        self.skinned = skinned;
+        Ok(self)
     }
 
     /// Particle count.
@@ -173,8 +587,13 @@ impl SoftBodyAsset3d {
         &self.distances
     }
 
-    /// Hinge rows in stable ID order.
-    pub fn bending_constraints(&self) -> &[BendingConstraint3d] {
+    /// Signed dihedral bending hinges in stable ID order.
+    pub fn bending_constraints(&self) -> &[DihedralBendConstraint3d] {
+        &self.bends
+    }
+
+    /// Signed dihedral bending hinges in stable ID order.
+    pub fn dihedral_bend_constraints(&self) -> &[DihedralBendConstraint3d] {
         &self.bends
     }
 
@@ -183,12 +602,38 @@ impl SoftBodyAsset3d {
         &self.volumes
     }
 
+    /// Surface triangle indices `[a, b, c]` in CCW outward winding order.
+    pub fn faces(&self) -> &[[usize; 3]] {
+        &self.faces
+    }
+
+    /// Long-range attachment constraints.
+    pub fn lra_constraints(&self) -> &[LraConstraint3d] {
+        &self.lra
+    }
+
+    /// Soft-skinning constraints with optional backstop spheres.
+    pub fn skinned_constraints(&self) -> &[SkinnedConstraint3d] {
+        &self.skinned
+    }
+
     /// Conflict-free row IDs grouped by color for distance, bending and volume respectively.
     pub fn constraint_batches(&self) -> &[Vec<Vec<usize>>; 3] {
         &self.colors
     }
+
+    #[inline]
+    pub(crate) fn are_adjacent(&self, i: usize, j: usize) -> bool {
+        let start = self.adj_offsets[i] as usize;
+        let end = self.adj_offsets[i + 1] as usize;
+        self.adj_neighbors[start..end]
+            .binary_search(&(j as u32))
+            .is_ok()
+    }
+
     pub(crate) fn hash(&self, h: &mut CanonicalHasher) -> Result {
         h.push_u64(self.rest.len() as u64);
+        h.push_f32(self.default_inv_mass)?;
         for i in 0..self.rest.len() {
             h.push_vec3(self.rest[i])?;
             h.push_f32(self.weights[i])?;
@@ -207,8 +652,31 @@ impl SoftBodyAsset3d {
             }};
         }
         rows!(self.distances, rest_length);
-        rows!(self.bends, rest_length);
+        rows!(self.bends, rest_angle);
         rows!(self.volumes, rest_volume);
+        h.push_u64(self.faces.len() as u64);
+        for &[a, b, c] in &self.faces {
+            h.push_u64(a as u64);
+            h.push_u64(b as u64);
+            h.push_u64(c as u64);
+        }
+        h.push_u64(self.lra.len() as u64);
+        for row in &self.lra {
+            h.push_u64(row.anchor as u64);
+            h.push_u64(row.vertex as u64);
+            h.push_f32(row.max_distance)?;
+        }
+        h.push_u64(self.skinned.len() as u64);
+        for row in &self.skinned {
+            h.push_u64(row.vertex as u64);
+            h.push_f32(row.max_distance)?;
+            h.push_f32(row.backstop_distance)?;
+            h.push_f32(row.backstop_radius)?;
+            h.push_u32(u32::from(row.normal_face_count));
+            for &fi in &row.normal_face_indices {
+                h.push_u32(fi);
+            }
+        }
         Ok(())
     }
 }
