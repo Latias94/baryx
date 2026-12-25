@@ -15,8 +15,9 @@
 //! ## Fixed tick
 //!
 //! Preallocate and register a [RagdollPool3d] before taking rollback snapshots. Use
-//! [RagdollPool3d::step] to run the pool's drives, swing limits and contact filter,
-//! or compose those stages with other gameplay extensions on the same world.
+//! [RagdollPool3d::step] to publish active targets and advance the world. With multiple
+//! pools call [RagdollPool3d::prepare_step] on each, then step once. The world owns
+//! swing-twist limits and collision exclusions, including during passive simulation.
 //!
 //! ```rust
 //! use baryx_3d::{BodyPose3d, PhysicsError, Quat, Vec3, World3d};
@@ -56,7 +57,9 @@ extern crate alloc;
 mod asset;
 mod drive;
 mod filter;
+mod mapper;
 mod math;
+pub use mapper::SkeletonMapper;
 mod pool;
 mod preset;
 mod state;
@@ -67,8 +70,8 @@ mod articulated;
 #[cfg(feature = "articulation")]
 pub use articulated::ArticulatedRagdoll3d;
 pub use asset::{
-    RagdollAsset3d, RagdollBoneDesc3d, RagdollDrive3d, RagdollJointDesc3d, RagdollJointLimits3d,
-    RagdollMaterial3d,
+    AdditionalJointDesc3d, RagdollAsset3d, RagdollBoneDesc3d, RagdollDrive3d, RagdollJointDesc3d,
+    RagdollJointLimits3d, RagdollMaterial3d, StabilizeParams,
 };
 pub use filter::RagdollCollisionFilter;
 pub use pool::{RagdollInstance3d, RagdollPool3d};

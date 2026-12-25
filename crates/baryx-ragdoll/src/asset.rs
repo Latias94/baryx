@@ -2,11 +2,12 @@ use alloc::{sync::Arc, vec::Vec};
 use baryx_3d::{
     BodyPose3d, JointFrame3d, PhysicsError, Quat, Shape3d, ShapeDesc3d, Transform3, Vec3, WorldPos3,
 };
-use baryx_foundation::math::{Mat3, SymMat3, flush_subnormal_f32, min_f32};
+use baryx_foundation::math::{Mat3, SymMat3, flush_subnormal_f32, max_f32, min_f32, sin, sqrt_f32};
+use baryx_geom3d::{MassProperties3d, collide_shape_3d, overlap_shape_3d};
 use core::f32::consts::PI;
 
 use crate::math::{
-    Res, check, clamp_angle, compose, finite, rotation, swing_twist, transform, validate_position,
+    Res, check, clamp_angle, compose, finite, rotation, transform, validate_position,
 };
 
 /// Surface properties used by the limb collider.
@@ -27,14 +28,14 @@ impl Default for RagdollMaterial3d {
     }
 }
 
-/// Angular PD gains and a total per-joint torque budget.
+/// Angular PD gains and torque budget for each native motor channel.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct RagdollDrive3d {
     /// Spring stiffness in N·m/rad.
     pub stiffness: f32,
     /// Viscous damping in N·m·s/rad.
     pub damping: f32,
-    /// Torque magnitude cap in N·m. Zero disables the drive.
+    /// Torque magnitude cap in N·m per swing or twist channel (combined on ABA). Zero disables the drive.
     pub max_torque: f32,
 }
 
@@ -69,6 +70,15 @@ pub enum RagdollJointLimits3d {
         /// Inclusive, ordered twist bounds in radians.
         twist: (f32, f32),
     },
+    /// Ellipse in the joint swing quaternion's Y/Z components.
+    EllipticalSwingTwist {
+        /// Half angle toward the normal (about Z).
+        normal_cone: f32,
+        /// Half angle in the plane (about Y).
+        plane_cone: f32,
+        /// Inclusive, ordered twist bounds in radians.
+        twist: (f32, f32),
+    },
     /// A single angular degree of freedom about local X.
     Revolute {
         /// Inclusive, ordered hinge bounds in radians.
@@ -89,6 +99,21 @@ impl RagdollJointLimits3d {
             Self::Revolute { angle } => Self::Revolute {
                 angle: interval(angle)?,
             },
+            Self::EllipticalSwingTwist {
+                normal_cone,
+                plane_cone,
+                twist,
+            } => {
+                for cone in [normal_cone, plane_cone] {
+                    finite(cone.is_finite())?;
+                    check((0.0..=PI).contains(&cone))?;
+                }
+                Self::EllipticalSwingTwist {
+                    normal_cone: flush_subnormal_f32(normal_cone),
+                    plane_cone: flush_subnormal_f32(plane_cone),
+                    twist: interval(twist)?,
+                }
+            }
             Self::SwingTwist { swing, twist } => {
                 finite(swing.is_finite())?;
                 check((0.0..=PI).contains(&swing))?;
@@ -100,23 +125,46 @@ impl RagdollJointLimits3d {
         })
     }
 
-    pub(crate) fn project(self, q: Quat) -> Quat {
-        let (swing_vector, twist_angle) = swing_twist(q);
-        let (swing, (lo, hi)) = match self {
-            Self::Revolute { angle } => (0.0, angle),
-            Self::SwingTwist { swing, twist } => (swing, twist),
+    pub(crate) fn settings(self) -> baryx_3d::SwingTwistJoint3d {
+        let (normal, plane, (lo, hi)) = match self {
+            Self::Revolute { angle } => (0., 0., angle),
+            Self::SwingTwist { swing, twist } => (swing, swing, twist),
+            Self::EllipticalSwingTwist {
+                normal_cone,
+                plane_cone,
+                twist,
+            } => (normal_cone, plane_cone, twist),
         };
-        let twist = clamp_angle(twist_angle, lo, hi);
-        let tilt = swing_vector.length();
-        if tilt <= swing && twist == twist_angle {
+        baryx_3d::SwingTwistJoint3d::new(normal, plane, lo, hi)
+    }
+
+    pub(crate) fn project(self, q: Quat) -> Quat {
+        let st = self.settings();
+        let angle = q.twist_angle(Vec3::X);
+        let twist = match baryx_3d::normalize_angular_limits(st.twist_min, st.twist_max) {
+            baryx_3d::AngularLimitRange3d::Free => angle,
+            baryx_3d::AngularLimitRange3d::Locked(x) => x,
+            baryx_3d::AngularLimitRange3d::Limited(lo, hi) => clamp_angle(angle, lo, hi),
+        };
+        let swing = (q * Quat::from_axis_angle(Vec3::X, -angle)).canonical_hemisphere();
+        // Radial projection in the same sin(half-angle) ellipse as the native stop.
+        let component = |x: f32, limit: f32| {
+            if limit <= 1e-4 {
+                (0., 0.)
+            } else {
+                (x, x / sin(0.5 * limit))
+            }
+        };
+        let (y, ny) = component(swing.y, st.plane_half_cone_angle);
+        let (z, nz) = component(swing.z, st.normal_half_cone_angle);
+        let norm = ny * ny + nz * nz;
+        if norm <= 1. && y == swing.y && z == swing.z && angle == twist {
             return q;
         }
-        let limited_swing = if tilt > 1e-8 && swing > 0.0 {
-            Quat::from_axis_angle(swing_vector * (1.0 / tilt), min_f32(tilt, swing))
-        } else {
-            Quat::IDENTITY
-        };
-        (limited_swing * Quat::from_axis_angle(Vec3::X, twist))
+        let scale = 1. / sqrt_f32(max_f32(1., norm));
+        let (y, z) = (y * scale, z * scale);
+        let limited = Quat::from_xyzw(0., y, z, sqrt_f32(max_f32(0., 1. - y * y - z * z)));
+        (limited * Quat::from_axis_angle(Vec3::X, twist))
             .normalize()
             .canonical_hemisphere()
     }
@@ -188,12 +236,26 @@ impl RagdollBoneDesc3d {
     }
 }
 
-#[derive(Debug)]
+/// Passive closed-loop joint between two bones, in addition to their tree joints.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AdditionalJointDesc3d {
+    /// First bone index.
+    pub bone_a: usize,
+    /// Second bone index.
+    pub bone_b: usize,
+    /// Local pivots and orientations on the two bones.
+    pub frame: JointFrame3d,
+    /// Angular stops. A full sphere with free twist gives a ball joint.
+    pub limits: RagdollJointLimits3d,
+}
+
+#[derive(Clone, Debug)]
 struct Asset {
     bones: Vec<RagdollBoneDesc3d>,
     bind_poses: Vec<Transform3>,
-    centers: Vec<Vec3>,
-    inverse_inertias: Vec<SymMat3>,
+    masses: Vec<MassProperties3d>,
+    stabilized: bool,
+    additional: Vec<AdditionalJointDesc3d>,
     disabled: Vec<(usize, usize)>,
 }
 
@@ -212,8 +274,7 @@ impl RagdollAsset3d {
     ) -> Res<Self> {
         check(!bones.is_empty())?;
         let mut bind_poses = Vec::with_capacity(bones.len());
-        let mut centers = Vec::with_capacity(bones.len());
-        let mut inverse_inertias = Vec::with_capacity(bones.len());
+        let mut masses = Vec::with_capacity(bones.len());
         let mut disabled = Vec::new();
         for (index, bone) in bones.iter_mut().enumerate() {
             bone.bind_pose = transform(bone.bind_pose)?;
@@ -251,8 +312,12 @@ impl RagdollAsset3d {
                 )?;
                 check(i.xx > 0.0 && i.yy > 0.0 && i.zz > 0.0)?;
             }
-            centers.push(center);
-            inverse_inertias.push(inverse);
+            masses.push(MassProperties3d {
+                center,
+                inertia,
+                inv_inertia: inverse,
+                ..mass
+            });
 
             let bind = match (index, bone.parent, &mut bone.joint) {
                 (0, None, None) => bone.bind_pose,
@@ -285,8 +350,9 @@ impl RagdollAsset3d {
         Ok(Self(Arc::new(Asset {
             bones,
             bind_poses,
-            centers,
-            inverse_inertias,
+            masses,
+            stabilized: false,
+            additional: Vec::new(),
             disabled,
         })))
     }
@@ -324,11 +390,117 @@ impl RagdollAsset3d {
         Ok(())
     }
 
-    pub(crate) fn centers(&self) -> &[Vec3] {
-        &self.0.centers
+    /// Central mass properties in bone-local coordinates, including any explicit stabilization.
+    pub fn mass_properties(&self) -> &[MassProperties3d] {
+        &self.0.masses
     }
 
-    pub(crate) fn inverse_inertias(&self) -> &[SymMat3] {
-        &self.0.inverse_inertias
+    /// Whether to override shape-derived mass whenever a dynamic limb is enabled.
+    pub fn is_stabilized(&self) -> bool {
+        self.0.stabilized
+    }
+
+    /// Compile touching pairs and gaps up to the given distance in metres into the exclusion list.
+    pub fn with_auto_disabled_overlaps(&self, min_separation: f32) -> Res<Self> {
+        use baryx_3d::SimdMode::Scalar4;
+        finite(min_separation.is_finite())?;
+        check(min_separation >= 0.)?;
+        let mut asset = (*self.0).clone();
+        let bones = self.bones();
+        let poses: Vec<_> = bones
+            .iter()
+            .zip(self.bind_poses())
+            .map(|(b, &p)| transform(p * b.shape_local_pose))
+            .collect::<Res<_>>()?;
+        for (i, a) in bones.iter().enumerate() {
+            for (j, b) in bones.iter().enumerate().skip(i + 1) {
+                if self.disabled_pairs().binary_search(&(i, j)).is_ok() {
+                    continue;
+                }
+                let hit = if min_separation == 0. {
+                    overlap_shape_3d(&a.shape, poses[i], &b.shape, poses[j], Scalar4)
+                } else {
+                    collide_shape_3d(
+                        &a.shape,
+                        poses[i],
+                        &b.shape,
+                        poses[j],
+                        min_separation,
+                        Scalar4,
+                    )
+                    .point_count
+                        != 0
+                };
+                if hit {
+                    asset.disabled.push((i, j));
+                }
+            }
+        }
+        asset.disabled.sort_unstable();
+        Ok(Self(Arc::new(asset)))
+    }
+
+    /// Append passive loop constraints. Pivot origins must agree at bind just like tree joints.
+    pub fn with_additional_joints(&self, joints: &[AdditionalJointDesc3d]) -> Res<Self> {
+        let mut asset = (*self.0).clone();
+        for mut desc in joints.iter().copied() {
+            let (i, j) = (desc.bone_a, desc.bone_b);
+            check(i != j && i < asset.bones.len() && j < asset.bones.len())?;
+            let f = &mut desc.frame;
+            f.local_rot_a = rotation(f.local_rot_a)?;
+            f.local_rot_b = rotation(f.local_rot_b)?;
+            let a = transform(
+                asset.bind_poses[i]
+                    * Transform3 {
+                        p: f.local_anchor_a,
+                        q: f.local_rot_a,
+                    },
+            )?;
+            let b = transform(
+                asset.bind_poses[j]
+                    * Transform3 {
+                        p: f.local_anchor_b,
+                        q: f.local_rot_b,
+                    },
+            )?;
+            desc.limits = desc.limits.validated()?;
+            let q = a.q.inv_mul(b.q);
+            check(
+                (a.p - b.p).length() <= 1e-4
+                    && crate::math::rotvec(q * desc.limits.project(q).conjugate()).length() <= 1e-4,
+            )?;
+            asset.additional.push(desc);
+        }
+        Ok(Self(Arc::new(asset)))
+    }
+
+    /// Loop constraints in creation order, following the tree joints in each slot.
+    pub fn additional_joints(&self) -> &[AdditionalJointDesc3d] {
+        &self.0.additional
+    }
+
+    /// Compose parent-local samples with a spawn frame, retaining position precision.
+    /// Use an identity rotation and the readback origin to invert local pose readback.
+    pub fn local_to_world_poses<P: WorldPos3>(
+        &self,
+        mut root: BodyPose3d<P>,
+        local: &[Transform3],
+        out: &mut [BodyPose3d<P>],
+    ) -> Res {
+        check(local.len() == self.bones().len() && out.len() == local.len())?;
+        validate_position(root.p)?;
+        root.q = rotation(root.q)?;
+        for (i, bone) in self.bones().iter().enumerate() {
+            let pose = compose(
+                bone.parent.map_or(root, |parent| out[parent]),
+                transform(local[i])?,
+            );
+            validate_position(pose.p)?;
+            out[i] = pose;
+        }
+        Ok(())
     }
 }
+
+mod stabilize;
+pub use stabilize::StabilizeParams;

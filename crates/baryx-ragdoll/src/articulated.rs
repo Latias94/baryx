@@ -1,13 +1,13 @@
 use alloc::{boxed::Box, vec, vec::Vec};
 use baryx_3d::{
-    ArticulationId, ArticulationJoint, ArticulationLinkId, ArticulationTree, Base, BodyPose3d,
-    CoreCheckpoint3d, Drive, JointState, LinkBody, PhysicsError, Transform3, Vec3, World3dCore,
-    WorldPos3,
+    AngularLimitRange3d, ArticulationId, ArticulationJoint, ArticulationJointDynamics,
+    ArticulationLinkId, ArticulationTree, Base, BodyPose3d, CoreCheckpoint3d, Drive, JointState,
+    LinkBody, PhysicsError, Transform3, Vec3, World3dCore, WorldPos3, normalize_angular_limits,
 };
 use baryx_foundation::math::{Mat3, SymMat3};
 
 use crate::math::{
-    Res, check, clamp_angle, compose, finite, read_poses, rotation, rotvec, transform,
+    Res, check, clamp_angle, compose, finite, read_poses, rotation, timestep, transform,
     validate_position,
 };
 use crate::{RagdollAsset3d, RagdollBoneDesc3d, RagdollDrive3d, RagdollJointLimits3d};
@@ -27,16 +27,29 @@ pub struct ArticulatedRagdoll3d {
 impl ArticulatedRagdoll3d {
     /// Builds a floating pelvis and parent-first revolute or spherical links at the bind pose.
     ///
-    /// Each collider retains its original geometry, COM and mass. The native ABA API accepts
-    /// only diagonal inertia in the link frame: for non-principal pivot frames the diagonal
-    /// moments are retained, and products of inertia are omitted.
-    /// Intra-tree contacts are excluded by the native articulation channel; links still contact
-    /// terrain, rigid bodies, and other trees.
+    /// Uses the full central tensor in the pivot frame. The tree backend supports circular
+    /// cones and tree edges only. Unequal half angles or loop joints return InvalidParameter.
     pub fn spawn<P: WorldPos3>(
         world: &mut World3dCore<P>,
         asset: RagdollAsset3d,
         origin: BodyPose3d<P>,
     ) -> Res<Self> {
+        Self::spawn_with_options(world, asset, origin, false, &[])
+    }
+
+    /// Configure intra-tree collisions and optional armature, damping and friction per
+    /// child in bone order. An empty slice selects native defaults for all child links.
+    pub fn spawn_with_options<P: WorldPos3>(
+        world: &mut World3dCore<P>,
+        asset: RagdollAsset3d,
+        origin: BodyPose3d<P>,
+        self_collision: bool,
+        dynamics: &[ArticulationJointDynamics],
+    ) -> Res<Self> {
+        check(
+            asset.additional_joints().is_empty()
+                && (dynamics.is_empty() || dynamics.len() == asset.bones().len() - 1),
+        )?;
         validate_position(origin.p)?;
         let spawn = Transform3 {
             p: Vec3::ZERO,
@@ -45,7 +58,7 @@ impl ArticulatedRagdoll3d {
         let bones = asset.bones();
         let root = spawn * bones[0].bind_pose;
         let mut tree = ArticulationTree::new(
-            Base::Floating(link_body(&bones[0], Transform3::IDENTITY)?),
+            Base::Floating(link_body(&asset, 0, Transform3::IDENTITY)),
             root,
         )?;
         let mut bone_in_link = vec![Transform3::IDENTITY; bones.len()];
@@ -55,41 +68,53 @@ impl ArticulatedRagdoll3d {
             bone_in_link[index] = desc.child_frame.inv_mul(Transform3::IDENTITY);
             let rest = bone_in_link[parent] * desc.parent_frame;
             let bind = desc.target(bone.bind_pose.q);
-            let (joint, initial) = match desc.limits {
-                RagdollJointLimits3d::Revolute { angle }
-                | RagdollJointLimits3d::SwingTwist {
-                    swing: 0.0,
-                    twist: angle,
-                } => (
+            let st = desc.limits.settings();
+            check(st.normal_half_cone_angle == st.plane_half_cone_angle)?;
+            let limits = twist_limits(desc.limits);
+            let (joint, initial) = if let Some((lo, hi)) = limits
+                && st.normal_half_cone_angle == 0.
+            {
+                (
                     ArticulationJoint::Revolute {
                         axis: Vec3::X,
-                        limits: Some(angle),
+                        limits,
                         drive: None,
                     },
                     JointState {
-                        position: clamp_angle(bind.twist_angle(Vec3::X), angle.0, angle.1),
-                        ..JointState::default()
+                        position: clamp_angle(bind.twist_angle(Vec3::X), lo, hi),
+                        ..Default::default()
                     },
-                ),
-                RagdollJointLimits3d::SwingTwist { swing, twist } => (
+                )
+            } else {
+                // A free hinge uses a swing-locked quaternion so the servo wraps across pi.
+                (
                     ArticulationJoint::Spherical {
-                        swing_limit: Some(swing),
-                        twist_limit: Some(twist),
+                        swing_limit: Some(st.normal_half_cone_angle),
+                        twist_limit: limits,
                         drive: None,
                     },
                     JointState {
                         orientation: bind,
-                        ..JointState::default()
+                        ..Default::default()
                     },
-                ),
+                )
             };
             tree.add_link(
                 parent,
                 rest,
-                link_body(bone, bone_in_link[index])?,
+                link_body(&asset, index, bone_in_link[index]),
                 joint,
                 initial,
             )?;
+            if let Some(&d) = dynamics.get(index - 1) {
+                tree.set_joint_dynamics(index, d)?;
+            }
+        }
+        tree.set_self_collision(self_collision);
+        for &(a, b) in asset.disabled_pairs() {
+            if bones[b].parent != Some(a) {
+                tree.disable_self_collision_pair(a, b)?;
+            }
         }
         for (index, bone) in bones.iter().enumerate() {
             let collider =
@@ -182,36 +207,68 @@ impl ArticulatedRagdoll3d {
         local_poses: &[Transform3],
         gains: RagdollDrive3d,
     ) -> Res {
-        check(local_poses.len() == self.links.len())?;
+        self.set_targets(world, None, local_poses, 1., gains)
+    }
+
+    /// Set native orientation and parent-frame velocity targets from consecutive samples.
+    pub fn set_active_target_with_velocity<P: WorldPos3>(
+        &self,
+        world: &mut World3dCore<P>,
+        prev_local: &[Transform3],
+        curr_local: &[Transform3],
+        dt: f32,
+        gains: RagdollDrive3d,
+    ) -> Res {
+        timestep(dt)?;
+        self.set_targets(world, Some(prev_local), curr_local, dt, gains)
+    }
+
+    fn set_targets<P: WorldPos3>(
+        &self,
+        world: &mut World3dCore<P>,
+        previous: Option<&[Transform3]>,
+        current: &[Transform3],
+        dt: f32,
+        gains: RagdollDrive3d,
+    ) -> Res {
+        check(
+            current.len() == self.links.len() && previous.is_none_or(|p| p.len() == current.len()),
+        )?;
         let gains = gains.validated()?;
-        transform(local_poses[0])?;
-        let targets = self.asset.bones()[1..]
+        transform(current[0])?;
+        if let Some(prev) = previous {
+            transform(prev[0])?;
+        }
+        let targets = self
+            .asset
+            .bones()
             .iter()
-            .zip(&local_poses[1..])
-            .map(|(bone, &pose)| {
+            .enumerate()
+            .skip(1)
+            .map(|(i, bone)| {
                 let joint = bone.joint.ok_or(PhysicsError::InvalidParameter)?;
-                let target = joint.target(transform(pose)?.q);
+                let prev = previous.map(|p| transform(p[i])).transpose()?.map(|p| p.q);
+                let target = joint.sample(prev, transform(current[i])?.q, dt);
                 let gains = gains.limited_by(joint.drive);
-                let (target_pos, target_orientation) = match joint.limits {
-                    RagdollJointLimits3d::Revolute { angle }
-                    | RagdollJointLimits3d::SwingTwist {
-                        swing: 0.0,
-                        twist: angle,
-                    } => (
-                        Vec3::X * clamp_angle(target.twist_angle(Vec3::X), angle.0, angle.1),
+                let (target_pos, target_orientation) = if let Some((lo, hi)) =
+                    twist_limits(joint.limits)
+                    && joint.limits.settings().normal_half_cone_angle == 0.
+                {
+                    (
+                        Vec3::X * clamp_angle(target.orientation.twist_angle(Vec3::X), lo, hi),
                         None,
-                    ),
-                    RagdollJointLimits3d::SwingTwist { .. } => (rotvec(target), Some(target)),
+                    )
+                } else {
+                    (Vec3::ZERO, Some(target.orientation))
                 };
-                let drive = (gains.max_torque > 0.0).then_some(Drive {
+                Ok((gains.max_torque > 0.).then_some(Drive {
                     stiffness: gains.stiffness,
                     damping: gains.damping,
                     max_force: gains.max_torque,
                     target_pos,
-                    target_vel: Vec3::ZERO,
                     target_orientation,
-                });
-                Ok(drive)
+                    target_vel: target.velocity,
+                }))
             });
         world.set_articulation_targets(self.id, targets)
     }
@@ -235,15 +292,22 @@ impl ArticulatedRagdoll3d {
     }
 }
 
-fn link_body(bone: &RagdollBoneDesc3d, bone_in_link: Transform3) -> Res<LinkBody> {
-    let collider = bone_in_link * bone.shape_local_pose;
-    let mass = bone.shape.try_mass_properties(bone.density)?;
-    let inertia = SymMat3::rotate_sym(Mat3::from_quat(collider.q), mass.inertia);
-    Ok(LinkBody {
-        mass: mass.mass,
-        com: collider.transform_point(mass.center),
-        inertia,
-    })
+fn twist_limits(limits: RagdollJointLimits3d) -> Option<(f32, f32)> {
+    let st = limits.settings();
+    match normalize_angular_limits(st.twist_min, st.twist_max) {
+        AngularLimitRange3d::Free => None,
+        AngularLimitRange3d::Locked(x) => Some((x, x)),
+        AngularLimitRange3d::Limited(lo, hi) => Some((lo, hi)),
+    }
+}
+
+fn link_body(asset: &RagdollAsset3d, index: usize, bone_in_link: Transform3) -> LinkBody {
+    let m = asset.mass_properties()[index];
+    LinkBody {
+        mass: m.mass,
+        com: bone_in_link.transform_point(m.center),
+        inertia: SymMat3::rotate_sym(Mat3::from_quat(bone_in_link.q), m.inertia),
+    }
 }
 
 fn attach_colliders<P: WorldPos3>(

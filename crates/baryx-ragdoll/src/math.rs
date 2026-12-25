@@ -73,12 +73,6 @@ pub(crate) fn rotvec(q: Quat) -> Vec3 {
     (imaginary * scale).flush_subnormal()
 }
 
-pub(crate) fn swing_twist(q: Quat) -> (Vec3, f32) {
-    let twist = q.twist_angle(Vec3::X);
-    let swing = rotvec(q * Quat::from_axis_angle(Vec3::X, -twist));
-    (swing, twist)
-}
-
 // Differences of two principal angles are at most one turn apart.
 pub(crate) fn wrap_pi(delta: f32) -> f32 {
     if delta > PI {

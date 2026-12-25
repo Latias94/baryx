@@ -207,6 +207,7 @@ fn stored_limits_canonicalize_tiny_angles_and_negative_zero() {
         bones[1].joint.as_mut().unwrap().limits = limits;
         let asset = RagdollAsset3d::new(bones, &[]).unwrap();
         let (lo, hi) = match asset.bones()[1].joint.unwrap().limits {
+            baryx_ragdoll::RagdollJointLimits3d::EllipticalSwingTwist { .. } => unreachable!(),
             Revolute { angle } => angle,
             SwingTwist { swing, twist } => {
                 assert_eq!(swing.to_bits(), 0);

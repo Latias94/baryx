@@ -1,5 +1,5 @@
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
-use baryx_3d::{PhysicsError, Quat, WorldExtension};
+use baryx_3d::{PhysicsError, Quat, Vec3, WorldExtension};
 use baryx_foundation::hash::CanonicalHasher;
 use core::{
     hint::spin_loop,
@@ -8,6 +8,7 @@ use core::{
 
 use crate::{
     RagdollDrive3d,
+    drive::Target,
     math::{Res, check, unit},
 };
 
@@ -101,19 +102,21 @@ impl RagdollMode {
 
 pub(crate) struct SlotState {
     busy: AtomicBool,
+    mode_epoch: AtomicU32,
     words: Box<[AtomicU32]>,
 }
 
 impl SlotState {
-    pub(crate) fn new(targets: &[Quat]) -> Self {
+    pub(crate) fn new(targets: &[Target]) -> Self {
         let words = RagdollMode::Parked
             .words()
             .into_iter()
-            .chain(targets.iter().copied().flat_map(quat_words))
+            .chain(targets.iter().copied().flat_map(target_words))
             .map(AtomicU32::new)
             .collect();
         Self {
             busy: AtomicBool::new(false),
+            mode_epoch: AtomicU32::new(0),
             words,
         }
     }
@@ -129,18 +132,33 @@ impl SlotState {
         StateGuard(self)
     }
 
+    // Polling mode never holds up a writer or waits for a target array copy.
+    pub(crate) fn mode(&self) -> RagdollMode {
+        loop {
+            let before = self.mode_epoch.load(Ordering::SeqCst);
+            let words = core::array::from_fn(|i| self.words[i].load(Ordering::SeqCst));
+            if before.is_multiple_of(2) && before == self.mode_epoch.load(Ordering::SeqCst) {
+                return RagdollMode::from_words(words);
+            }
+            spin_loop();
+        }
+    }
+
     fn decode(&self, bytes: &mut &[u8], write: bool) -> Res {
         let mode = take_words(bytes)?;
         check(RagdollMode::from_words(mode).validated()?.words() == mode)?;
         let guard = write.then(|| self.lock());
         if let Some(guard) = &guard {
-            guard.write(0, mode);
+            guard.set_mode(RagdollMode::from_words(mode));
         }
-        for offset in (4..self.words.len()).step_by(4) {
+        for offset in (4..self.words.len()).step_by(8) {
             let words = take_words(bytes)?;
             unit(to_quat(words))?;
+            let velocity = take_words(bytes)?;
+            check(velocity[3] == 0 && to_vec(velocity).is_finite())?;
             if let Some(guard) = &guard {
                 guard.write(offset, words);
+                guard.write(offset + 4, velocity);
             }
         }
         Ok(())
@@ -170,17 +188,29 @@ impl StateGuard<'_> {
         RagdollMode::from_words(self.read(0))
     }
 
-    pub(crate) fn target(&self, bone: usize) -> Quat {
-        to_quat(self.read(4 + 4 * bone))
+    pub(crate) fn target(&self, bone: usize) -> Target {
+        Target {
+            orientation: to_quat(self.read(4 + 8 * bone)),
+            velocity: to_vec(self.read(8 + 8 * bone)),
+        }
     }
 
     pub(crate) fn set_mode(&self, mode: RagdollMode) {
-        self.write(0, mode.words());
+        self.0.mode_epoch.fetch_add(1, Ordering::SeqCst);
+        for (dst, word) in self.0.words.iter().zip(mode.words()) {
+            dst.store(word, Ordering::SeqCst);
+        }
+        self.0.mode_epoch.fetch_add(1, Ordering::SeqCst);
     }
 
-    pub(crate) fn set_targets(&self, targets: &[Quat]) {
+    pub(crate) fn set_targets(&self, targets: &[Target]) {
         for (index, &target) in targets.iter().enumerate() {
-            self.write(4 + 4 * index, quat_words(target));
+            for (dst, word) in self.0.words[4 + 8 * index..]
+                .iter()
+                .zip(target_words(target))
+            {
+                dst.store(word, Ordering::Relaxed);
+            }
         }
     }
 
@@ -191,8 +221,16 @@ impl StateGuard<'_> {
     }
 }
 
-fn quat_words(q: Quat) -> [u32; 4] {
-    [q.x.to_bits(), q.y.to_bits(), q.z.to_bits(), q.w.to_bits()]
+fn to_vec(words: [u32; 4]) -> Vec3 {
+    let [x, y, z, _] = words.map(f32::from_bits);
+    Vec3::new(x, y, z)
+}
+fn target_words(target: Target) -> [u32; 8] {
+    let Target {
+        orientation: q,
+        velocity: v,
+    } = target;
+    [q.x, q.y, q.z, q.w, v.x, v.y, v.z, 0.].map(f32::to_bits)
 }
 
 fn to_quat(words: [u32; 4]) -> Quat {
@@ -211,11 +249,11 @@ fn take_words(bytes: &mut &[u8]) -> Res<[u32; 4]> {
     }))
 }
 
-// A pool and its world share one preparation marker. The first slot's guard
-// serializes the three words just like a pose, including on 32-bit targets.
+// A separate sequence protects the three-word preparation marker on 32-bit targets.
 pub(crate) struct PoolState {
     pub(crate) slots: Box<[Arc<SlotState>]>,
     tick: [AtomicU32; 3],
+    epoch: AtomicU32,
 }
 
 impl PoolState {
@@ -223,20 +261,28 @@ impl PoolState {
         Self {
             slots,
             tick: Default::default(),
+            epoch: AtomicU32::new(0),
         }
     }
 
     pub(crate) fn prepared_tick(&self) -> Option<u64> {
-        let _guard = self.slots[0].lock();
-        let [present, lo, hi] = self.tick.each_ref().map(|v| v.load(Ordering::Relaxed));
-        (present != 0).then_some(u64::from(lo) | (u64::from(hi) << 32))
+        loop {
+            let before = self.epoch.load(Ordering::SeqCst);
+            let [present, lo, hi] = self.tick.each_ref().map(|v| v.load(Ordering::SeqCst));
+            if before.is_multiple_of(2) && before == self.epoch.load(Ordering::SeqCst) {
+                return (present != 0).then_some(u64::from(lo) | (u64::from(hi) << 32));
+            }
+            spin_loop();
+        }
     }
 
     pub(crate) fn set_prepared_tick(&self, tick: Option<u64>) {
-        let _guard = self.slots[0].lock();
+        // Preparation and restore both require exclusive access to the owning world.
+        self.epoch.fetch_add(1, Ordering::SeqCst);
         for (dst, word) in self.tick.iter().zip(tick_words(tick)) {
-            dst.store(word, Ordering::Relaxed);
+            dst.store(word, Ordering::SeqCst);
         }
+        self.epoch.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -257,7 +303,7 @@ impl WorldExtension for PoolExtension {
     }
 
     fn schema_version(&self) -> u32 {
-        2
+        3
     }
 
     fn capture_tier1(&self, out: &mut Vec<u8>) {

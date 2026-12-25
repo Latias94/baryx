@@ -3,6 +3,7 @@
 
 mod fuzz;
 mod joints;
+mod lifecycle;
 mod rigid;
 mod validation;
 
