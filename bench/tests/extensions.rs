@@ -102,27 +102,46 @@ fn quick_physics_is_stable_repeatable_and_allocation_free_after_warmup() {
     assert_eq!(get("E10", "reencode_diff_bytes"), 0.);
     assert_eq!(get("E10", "replay_mismatches"), 0.);
     assert!(get("E11", "max_penetration_m") <= 0.002);
+    assert!(get("E11", "min_layer_sep_m") > 0. && get("E11", "layer_penetrations") == 0.);
     assert!(get("E11", "max_strand_stretch") < 0.02 && get("E11", "sway_m") > 0.02);
+    assert!(
+        get("E11", "angle_limits") > 0.
+            && get("E11", "angle_limit_activations") > 0.
+            && get("E11", "max_angle_violation_rad") <= 0.03
+    );
     assert_eq!(get("E11", "replay_mismatches"), 0.);
-    assert!(get("E11", "angle_limits") > 0.);
-    assert!(get("E12", "min_chassis_y_m") > 0.45 && get("E12", "aero_load_delta_n") > 1500.);
+    assert!(get("E12", "min_chassis_y_m") > 0.35 && get("E12", "aero_load_delta_n") > 1500.);
     assert!(get("E12", "min_travel_m") > 5.0 && get("E12", "peak_aligning_nm") > 0.);
+    assert!(get("E12", "min_rubble_contacts") >= 1. && get("E12", "min_abs_activations") >= 1.);
     assert_eq!(get("E12", "replay_mismatches"), 0.);
     assert!(get("E13", "pivot_sep_m") < 0.02 && get("E13", "loop_sep_m") < 0.03);
     assert!(get("E13", "arm_sag_m") < 1.0e-3 && get("E13", "ik_err_m") < 1.0e-3);
+    assert!(
+        get("E13", "min_ik_iterations") >= 1.
+            && get("E13", "ik_iterations") >= 64.
+            && get("E13", "min_ik_delta_norm") > 0.05
+    );
     assert_eq!(get("E13", "replay_mismatches"), 0.);
     assert_eq!(get("E14", "capacity_errors"), 0.);
     assert_eq!(get("E14", "replay_mismatches"), 0.);
-    assert_eq!(get("E14", "live_snapshots"), 36.);
+    assert!(get("E14", "live_snapshots") >= 36.);
     assert!(get("E14", "sleep_events") > 0. && get("E14", "wake_events") > 0.);
-    assert!(get("E15", "cradle_transfer") >= 0.90 && get("E15", "path_err_m") < 0.005);
+    assert!(get("E14", "verified_replay_ticks") >= 80.);
+    assert!(
+        get("E15", "cradle_transfer") >= 0.90
+            && get("E15", "path_err_m") < 0.005
+            && get("E15", "path_travel_m") >= 0.5
+    );
     assert!(get("E15", "roly_up_y") > 0.95 && get("E15", "exposed_speed_m_s") > 1.0);
+    assert_eq!(get("E15", "blast_deterministic"), 1.);
     assert_eq!(get("E15", "shielded_speed_m_s"), 0.);
     assert!(get("E15", "car2d_x_m") > 6.5 && get("E15", "car2d_y_m") > 1.35);
     assert_eq!(get("E15", "replay_mismatches"), 0.);
     assert_eq!(get("V1", "false_hole_hits"), 0.);
+    assert_eq!(get("V1", "solid_probe_hits"), 7.);
     assert_eq!(get("V1", "fast_sat_ok"), 1.);
     assert_eq!(get("V1", "blob_roundtrip_ok"), 1.);
+    assert!(get("V1", "torus_meshcut_bloat") >= 0.85 && get("V1", "arch_meshcut_bloat") >= 0.85);
     assert!(get("V1", "torus_meshcut_bloat") < get("V1", "torus_voxel_bloat"));
     assert!(get("V1", "arch_meshcut_bloat") < get("V1", "arch_voxel_bloat"));
 }

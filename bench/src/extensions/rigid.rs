@@ -231,8 +231,81 @@ pub(super) fn bridge(scale: Scale) -> ExtensionRecord {
     )
 }
 
+struct RingTickTracker<const N: usize> {
+    ticks: [u64; N],
+    len: usize,
+}
+
+impl<const N: usize> RingTickTracker<N> {
+    fn new() -> Self {
+        Self {
+            ticks: [0; N],
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, tick: u64) {
+        if self.len == N {
+            self.ticks.copy_within(1..N, 0);
+            self.ticks[N - 1] = tick;
+        } else {
+            self.ticks[self.len] = tick;
+            self.len += 1;
+        }
+    }
+
+    fn truncate_after(&mut self, tick: u64) {
+        let mut write = 0;
+        for read in 0..self.len {
+            if self.ticks[read] <= tick {
+                self.ticks[write] = self.ticks[read];
+                write += 1;
+            }
+        }
+        self.len = write;
+    }
+
+    fn as_slice(&self) -> &[u64] {
+        &self.ticks[..self.len]
+    }
+}
+
+fn count_live_distinct_snapshots<const N: usize>(
+    ring: &RollbackRing<World3dSnapshot>,
+    tracker: &RingTickTracker<N>,
+    extra: [&World3dSnapshot; 4],
+    probe_body: BodyId,
+) -> usize {
+    let mut ticks = [0u64; 40];
+    let mut count = 0usize;
+    for &t in tracker.as_slice() {
+        if let Some(snap) = ring.find_step(t)
+            && snap.step_index() == t
+            && snap.body_transform(probe_body).is_some()
+        {
+            ticks[count] = t;
+            count += 1;
+        }
+    }
+    for snap in extra {
+        if snap.body_transform(probe_body).is_some() {
+            ticks[count] = snap.step_index();
+            count += 1;
+        }
+    }
+    ticks[..count].sort_unstable();
+    let mut distinct = 0usize;
+    for i in 0..count {
+        if i == 0 || ticks[i] != ticks[i - 1] {
+            distinct += 1;
+        }
+    }
+    distinct
+}
+
 pub(super) fn deep_rollback(scale: Scale) -> ExtensionRecord {
-    const LIVE_SLOTS: usize = 36;
+    const RING_SLOTS: usize = 32;
+    const LIVE_SLOTS: usize = RING_SLOTS + 4;
     let mut w = World3d::try_with_config(
         -Vec3::Y * 9.81,
         SolverConfig {
@@ -253,6 +326,7 @@ pub(super) fn deep_rollback(scale: Scale) -> ExtensionRecord {
         )
         .0;
     }
+    let probe_body = bodies[0];
 
     let drive_frame = |w: &mut World3d, frame: u64, cap_errs: &mut usize| -> bool {
         let target = bodies[(frame as usize) % bodies.len()];
@@ -288,150 +362,234 @@ pub(super) fn deep_rollback(scale: Scale) -> ExtensionRecord {
         }
     };
 
-    // 32-slot rollback ring + 2 rescue slots + 2 replay scratch = 36 live snapshots.
-    let mut ring = RollbackRing::<World3dSnapshot>::try_with_capacity(32).unwrap();
+    // 32-slot rollback ring + 2 rescue slots + 2 replay slots = 36 distinct live snapshots.
+    let mut ring = RollbackRing::<World3dSnapshot>::try_with_capacity(RING_SLOTS).unwrap();
+    let mut ring_tracker = RingTickTracker::<RING_SLOTS>::new();
     let mut rescue_a = World3dSnapshot::default();
     let mut rescue_b = World3dSnapshot::default();
     let mut replay_a = World3dSnapshot::default();
     let mut replay_b = World3dSnapshot::default();
 
     let mut capacity_errors = 0usize;
-    let mut sleep_events = 0usize;
-    let mut wake_events = 0usize;
+    let mut warmup_sleep_events = 0usize;
+    let mut warmup_wake_events = 0usize;
+    let mut measured_sleep_events = 0usize;
+    let mut measured_wake_events = 0usize;
+    let mut max_live_during_write = 0usize;
     let mut frame = 0u64;
     let mut m = Meter::default();
 
-    // Warm all 36 snapshot slots, CoW pages, and sleeping slabs (including slabs with floor contacts).
+    // Fill all 36 snapshot slots with 36 strictly distinct ticks (1..=36).
     for step_idx in 0..LIVE_SLOTS {
         m.check(drive_frame(&mut w, frame, &mut capacity_errors));
         for mv in w.moved_bodies() {
-            sleep_events += usize::from(mv.went_to_sleep);
-            wake_events += usize::from(mv.woke_up);
+            warmup_sleep_events += usize::from(mv.went_to_sleep);
+            warmup_wake_events += usize::from(mv.woke_up);
         }
         frame += 1;
         match step_idx {
-            0..32 => w.capture_snapshot(ring.next_capture_slot()),
-            32 => w.capture_snapshot(&mut rescue_a),
-            33 => w.capture_snapshot(&mut rescue_b),
-            34 => w.capture_snapshot(&mut replay_a),
-            _ => w.capture_snapshot(&mut replay_b),
+            0 => w.capture_snapshot(&mut rescue_a),
+            1 => w.capture_snapshot(&mut replay_a),
+            2 => w.capture_snapshot(&mut replay_b),
+            3 => w.capture_snapshot(&mut rescue_b),
+            _ => {
+                let slot = ring.next_capture_slot();
+                w.capture_snapshot(slot);
+                ring_tracker.push(w.step_index());
+            }
         }
     }
-    for _ in 0..96 {
-        let slot = ring.next_capture_slot();
-        w.recycle_snapshot(slot);
+
+    // Warm CoW pages, sleeping slabs, and recycling paths while keeping 36 distinct ticks live
+    // before every CoW mutation + step(), and only recycling a slot afterwards.
+    for warm_idx in 0..96usize {
+        let live_now = count_live_distinct_snapshots(
+            &ring,
+            &ring_tracker,
+            [&rescue_a, &rescue_b, &replay_a, &replay_b],
+            probe_body,
+        );
+        m.check(live_now == LIVE_SLOTS);
         m.check(drive_frame(&mut w, frame, &mut capacity_errors));
         for mv in w.moved_bodies() {
-            sleep_events += usize::from(mv.went_to_sleep);
-            wake_events += usize::from(mv.woke_up);
+            warmup_sleep_events += usize::from(mv.went_to_sleep);
+            warmup_wake_events += usize::from(mv.woke_up);
         }
         frame += 1;
-        w.capture_snapshot(slot);
-        match frame % 4 {
+        match warm_idx % 16 {
             0 => {
                 w.recycle_snapshot(&mut rescue_a);
                 w.capture_snapshot(&mut rescue_a);
             }
-            1 => {
-                w.recycle_snapshot(&mut rescue_b);
-                w.capture_snapshot(&mut rescue_b);
-            }
-            2 => {
+            4 => {
                 w.recycle_snapshot(&mut replay_a);
                 w.capture_snapshot(&mut replay_a);
             }
-            _ => {
+            8 => {
                 w.recycle_snapshot(&mut replay_b);
                 w.capture_snapshot(&mut replay_b);
             }
+            12 => {
+                w.recycle_snapshot(&mut rescue_b);
+                w.capture_snapshot(&mut rescue_b);
+            }
+            _ => {
+                let slot = ring.next_capture_slot_with(|evicted| w.recycle_snapshot(evicted));
+                w.capture_snapshot(slot);
+                ring_tracker.push(w.step_index());
+            }
         }
     }
 
-    // Warm the rollback + replay cycle before steady-state measurement.
-    let window = scale.size(20, 32) as u64;
-    let mut run_cycle = |w: &mut World3d, frame: &mut u64, timed: bool, m: &mut Meter| -> usize {
-        w.recycle_snapshot(&mut rescue_b);
-        w.capture_snapshot(&mut rescue_b);
-        let start = *frame;
-        for step in 0..window {
-            let f = start + step;
-            let slot = ring.next_capture_slot();
-            let mut ok = true;
-            let mut body = |w: &mut World3d| {
-                w.recycle_snapshot(slot);
-                ok = drive_frame(w, f, &mut capacity_errors);
-                w.capture_snapshot(slot);
-                if step == window / 4 {
-                    w.recycle_snapshot(&mut rescue_a);
-                    w.capture_snapshot(&mut rescue_a);
-                } else if step == window / 2 {
-                    w.recycle_snapshot(&mut replay_b);
-                    w.capture_snapshot(&mut replay_b);
-                } else if step == (3 * window) / 4 {
-                    w.recycle_snapshot(&mut replay_a);
-                    w.capture_snapshot(&mut replay_a);
+    // Preallocate per-tick digest buffer outside the timed window.
+    let window = scale.size(20, 32);
+    let mut expected_digests = vec![[0u8; 32]; window];
+
+    let mut run_cycle = |w: &mut World3d,
+                         frame: &mut u64,
+                         timed: bool,
+                         m: &mut Meter,
+                         expected_digests: &mut [[u8; 32]]|
+     -> usize {
+        let mut execute_cycle = |w: &mut World3d| -> (bool, usize) {
+            let mut cycle_ok = true;
+            let mut cycle_mismatches = 0usize;
+
+            // Rotate rescue/replay slots on distinct ticks so all 4 named slots are exercised
+            // inside the measured window while retaining 36 distinct ticks during every write.
+            for slot_kind in 0..4usize {
+                let live_now = count_live_distinct_snapshots(
+                    &ring,
+                    &ring_tracker,
+                    [&rescue_a, &rescue_b, &replay_a, &replay_b],
+                    probe_body,
+                );
+                if timed {
+                    max_live_during_write = max_live_during_write.max(live_now);
                 }
-            };
-            if timed {
-                m.sample(|| body(w));
-            } else {
-                body(w);
+                cycle_ok &= live_now == LIVE_SLOTS;
+                cycle_ok &= drive_frame(w, *frame, &mut capacity_errors);
+                for mv in w.moved_bodies() {
+                    if timed {
+                        measured_sleep_events += usize::from(mv.went_to_sleep);
+                        measured_wake_events += usize::from(mv.woke_up);
+                    } else {
+                        warmup_sleep_events += usize::from(mv.went_to_sleep);
+                        warmup_wake_events += usize::from(mv.woke_up);
+                    }
+                }
+                *frame += 1;
+                match slot_kind {
+                    0 => {
+                        w.recycle_snapshot(&mut rescue_a);
+                        w.capture_snapshot(&mut rescue_a);
+                    }
+                    1 => {
+                        w.recycle_snapshot(&mut replay_a);
+                        w.capture_snapshot(&mut replay_a);
+                    }
+                    2 => {
+                        w.recycle_snapshot(&mut replay_b);
+                        w.capture_snapshot(&mut replay_b);
+                    }
+                    _ => {
+                        w.recycle_snapshot(&mut rescue_b);
+                        w.capture_snapshot(&mut rescue_b);
+                    }
+                }
             }
-            m.check(ok);
-            for mv in w.moved_bodies() {
-                sleep_events += usize::from(mv.went_to_sleep);
-                wake_events += usize::from(mv.woke_up);
-            }
-        }
-        let continuous_digest = digest(w);
 
-        let mut restored_ok = true;
-        if timed {
-            m.sample(|| {
-                restored_ok = w.restore_snapshot(&rescue_b).is_ok();
-            });
-        } else {
-            restored_ok = w.restore_snapshot(&rescue_b).is_ok();
-        }
-        m.check(restored_ok);
+            let anchor_tick = w.step_index();
+            let start_frame = *frame;
 
-        for step in 0..window {
-            let f = start + step;
-            let slot = ring.next_capture_slot();
-            let mut ok = true;
-            if timed {
-                m.sample(|| {
-                    w.recycle_snapshot(slot);
-                    ok = drive_frame(w, f, &mut capacity_errors);
-                    w.capture_snapshot(slot);
-                });
-            } else {
-                w.recycle_snapshot(slot);
-                ok = drive_frame(w, f, &mut capacity_errors);
+            // Forward reference pass: retain 36 distinct snapshots BEFORE CoW sleep/wake + step(),
+            // and recycle the oldest ring slot ONLY AFTER the step completes.
+            for (step, slot_digest) in expected_digests.iter_mut().enumerate() {
+                let f = start_frame + step as u64;
+                let live_now = count_live_distinct_snapshots(
+                    &ring,
+                    &ring_tracker,
+                    [&rescue_a, &rescue_b, &replay_a, &replay_b],
+                    probe_body,
+                );
+                if timed {
+                    max_live_during_write = max_live_during_write.max(live_now);
+                }
+                cycle_ok &= live_now == LIVE_SLOTS;
+                cycle_ok &= drive_frame(w, f, &mut capacity_errors);
+                for mv in w.moved_bodies() {
+                    if timed {
+                        measured_sleep_events += usize::from(mv.went_to_sleep);
+                        measured_wake_events += usize::from(mv.woke_up);
+                    } else {
+                        warmup_sleep_events += usize::from(mv.went_to_sleep);
+                        warmup_wake_events += usize::from(mv.woke_up);
+                    }
+                }
+                let slot = ring.next_capture_slot_with(|evicted| w.recycle_snapshot(evicted));
                 w.capture_snapshot(slot);
+                ring_tracker.push(w.step_index());
+                *slot_digest = digest(w);
             }
-            m.check(ok);
-        }
-        let replay_digest = digest(w);
-        *frame = start + window;
-        usize::from(replay_digest != continuous_digest)
+
+            // Roll back to `rescue_b` and invalidate stale future ring slots cleanly.
+            cycle_ok &= w.restore_snapshot(&rescue_b).is_ok();
+            cycle_ok &= w.step_index() == anchor_tick;
+            ring.truncate_after_with(anchor_tick, |stale| w.recycle_snapshot(stale));
+            ring_tracker.truncate_after(anchor_tick);
+
+            // Replay pass: verify EVERY single tick's ExactInternal digest against reference.
+            for (step, expected) in expected_digests.iter().enumerate() {
+                let f = start_frame + step as u64;
+                cycle_ok &= drive_frame(w, f, &mut capacity_errors);
+                for mv in w.moved_bodies() {
+                    if timed {
+                        measured_sleep_events += usize::from(mv.went_to_sleep);
+                        measured_wake_events += usize::from(mv.woke_up);
+                    } else {
+                        warmup_sleep_events += usize::from(mv.went_to_sleep);
+                        warmup_wake_events += usize::from(mv.woke_up);
+                    }
+                }
+                let tick = w.step_index();
+                let slot =
+                    ring.capture_slot_for_step_with(tick, |evicted| w.recycle_snapshot(evicted));
+                w.capture_snapshot(slot);
+                ring_tracker.push(tick);
+                cycle_mismatches += usize::from(digest(w) != *expected);
+            }
+
+            *frame = start_frame + expected_digests.len() as u64;
+            (cycle_ok, cycle_mismatches)
+        };
+
+        let (cycle_ok, cycle_mismatches) = if timed {
+            m.sample(|| execute_cycle(w))
+        } else {
+            execute_cycle(w)
+        };
+        m.check(cycle_ok);
+        cycle_mismatches
     };
 
+    // Warm the complete rollback + replay cycle before entering the metered window.
     for _ in 0..2 {
-        let mm = run_cycle(&mut w, &mut frame, false, &mut m);
+        let mm = run_cycle(&mut w, &mut frame, false, &mut m, &mut expected_digests);
         m.check(mm == 0);
     }
 
-    let cycles = scale.size(2, 4);
+    let cycles = scale.size(4, 8);
     let mut mismatches = 0usize;
     for _ in 0..cycles {
-        mismatches += run_cycle(&mut w, &mut frame, true, &mut m);
+        mismatches += run_cycle(&mut w, &mut frame, true, &mut m, &mut expected_digests);
     }
 
+    let verified_replay_ticks = cycles * window;
     let passed = capacity_errors == 0
         && mismatches == 0
-        && sleep_events > 0
-        && wake_events > 0
+        && max_live_during_write >= LIVE_SLOTS
+        && measured_sleep_events > 0
+        && measured_wake_events > 0
         && m.peak == 0;
     m.finish(
         "E14",
@@ -439,10 +597,13 @@ pub(super) fn deep_rollback(scale: Scale) -> ExtensionRecord {
         vec![
             ("capacity_errors", capacity_errors as f64),
             ("replay_mismatches", mismatches as f64),
-            ("live_snapshots", LIVE_SLOTS as f64),
-            ("sleep_events", sleep_events as f64),
-            ("wake_events", wake_events as f64),
+            ("live_snapshots", max_live_during_write as f64),
+            ("sleep_events", measured_sleep_events as f64),
+            ("wake_events", measured_wake_events as f64),
+            ("warmup_sleep_events", warmup_sleep_events as f64),
+            ("warmup_wake_events", warmup_wake_events as f64),
             ("rollback_cycles", cycles as f64),
+            ("verified_replay_ticks", verified_replay_ticks as f64),
         ],
     )
 }
@@ -559,6 +720,8 @@ pub(super) fn core_v04_showcase(scale: Scale) -> ExtensionRecord {
     let roly = add(&mut w3, roly_desc, ShapeDesc3d::new(lowered_sphere)).0;
 
     // 1d. explode_3d with static wall occlusion (placed at z = +10, clear of other props).
+    // Capture the pre-explosion snapshot before applying the setup blast impulse so both the
+    // reference trajectory and the replay re-execute `explode_3d` identically.
     let blast_origin = Vec3::new(0.0, 1.0, 10.0);
     add(
         &mut w3,
@@ -571,12 +734,7 @@ pub(super) fn core_v04_showcase(scale: Scale) -> ExtensionRecord {
     let mut sh_desc = BodyDesc3d::dynamic_at(blast_origin + Vec3::new(3.0, 0.0, 0.0));
     sh_desc.gravity_scale = 0.0;
     let shielded_box = add(&mut w3, sh_desc, cube(Vec3::splat(0.25))).0;
-    w3.sync_queries().unwrap();
-    let blast_affected = w3
-        .explode(ExplosionDesc3d::new(blast_origin, 4.0, 2.0, 10.0))
-        .unwrap();
-    let exposed_speed = w3.body_velocity(exposed_box).unwrap().0.length();
-    let shielded_speed = w3.body_velocity(shielded_box).unwrap().0.length();
+    let blast_desc = ExplosionDesc3d::new(blast_origin, 4.0, 2.0, 10.0);
 
     // 2. Build 2D WheelJoint2d + Chain2d hill climb world.
     let cfg2 = SolverConfig {
@@ -649,12 +807,20 @@ pub(super) fn core_v04_showcase(scale: Scale) -> ExtensionRecord {
         wheels2d.push((wh, x_off));
     }
 
-    // 3. Snapshot tick 0, warm all buffers on reference run, then restore and time steady-state replay.
+    // 3. Snapshot pre-explosion tick 0, run reference blast + trajectory to warm all buffers,
+    //    then restore pre-explosion tick 0, re-verify identical blast impulse (setup phase),
+    //    and meter the zero-allocation stepped replay loop.
     let total_ticks = scale.size(180, 240);
     let mut snap3 = World3dSnapshot::default();
     let mut snap2 = d2::World2dSnapshot::default();
+    w3.sync_queries().unwrap();
     w3.capture_snapshot(&mut snap3);
     w2.capture_snapshot(&mut snap2);
+
+    let ref_blast_affected = w3.explode(blast_desc).unwrap();
+    let ref_exposed_vel = w3.body_velocity(exposed_box).unwrap();
+    let ref_shielded_vel = w3.body_velocity(shielded_box).unwrap();
+    let ref_post_blast_digest = digest(&w3);
 
     let mut history3 = Vec::with_capacity(total_ticks);
     let mut history2 = Vec::with_capacity(total_ticks);
@@ -666,11 +832,25 @@ pub(super) fn core_v04_showcase(scale: Scale) -> ExtensionRecord {
         history3.push(digest(&w3));
         history2.push(w2.canonical_digest(DigestMode::ExactInternal).unwrap());
     }
+
     w3.restore_snapshot(&snap3).unwrap();
     w2.restore_snapshot(&snap2).unwrap();
     drop((snap3, snap2));
+    w3.sync_queries().unwrap();
+    let blast_affected = w3.explode(blast_desc).unwrap();
+    let replay_exposed_vel = w3.body_velocity(exposed_box).unwrap();
+    let replay_shielded_vel = w3.body_velocity(shielded_box).unwrap();
+    let replay_post_blast_digest = digest(&w3);
+    let blast_deterministic = ref_blast_affected == blast_affected
+        && ref_exposed_vel == replay_exposed_vel
+        && ref_shielded_vel == replay_shielded_vel
+        && ref_post_blast_digest == replay_post_blast_digest;
+    let exposed_speed = replay_exposed_vel.0.length();
+    let shielded_speed = replay_shielded_vel.0.length();
 
     let mut path_hint = 0.0_f32;
+    let mut prev_cart_p = pos(&w3, cart);
+    let mut path_travel_m = 0.0_f32;
     let mut max_path_err = 0.0_f32;
     let mut cradle_transfer = 0.0_f32;
     let mut max_axle_err = 0.0_f32;
@@ -694,6 +874,8 @@ pub(super) fn core_v04_showcase(scale: Scale) -> ExtensionRecord {
         path_hint = frac;
         let sample = path.evaluate(frac);
         max_path_err = max_f32(max_path_err, (cart_p - sample.position).length());
+        path_travel_m += (cart_p - prev_cart_p).dot(sample.tangent);
+        prev_cart_p = cart_p;
 
         let tf2 = w2.body_transform(car2d).unwrap();
         let lateral = tf2.q.rotate(d2::Vec2::X);
@@ -704,13 +886,16 @@ pub(super) fn core_v04_showcase(scale: Scale) -> ExtensionRecord {
         }
     }
 
+    let min_path_travel = if scale == Scale::Quick { 0.5 } else { 1.0 };
     let roly_up = w3.body_transform(roly).unwrap().q.rotate(Vec3::Y).y;
     let frustum_y = pos(&w3, frustum_body).y;
     let car2d_end = w2.body_transform(car2d).unwrap().p;
     let passed = cradle_transfer >= 0.90
         && max_path_err < 0.005
+        && path_travel_m >= min_path_travel
         && roly_up > 0.95
         && (0.35..=0.60).contains(&frustum_y)
+        && blast_deterministic
         && blast_affected == 1
         && exposed_speed > 1.0
         && shielded_speed == 0.0
@@ -726,7 +911,12 @@ pub(super) fn core_v04_showcase(scale: Scale) -> ExtensionRecord {
         vec![
             ("cradle_transfer", cradle_transfer.into()),
             ("path_err_m", max_path_err.into()),
+            ("path_travel_m", path_travel_m.into()),
             ("roly_up_y", roly_up.into()),
+            (
+                "blast_deterministic",
+                f64::from(u8::from(blast_deterministic)),
+            ),
             ("exposed_speed_m_s", exposed_speed.into()),
             ("shielded_speed_m_s", shielded_speed.into()),
             ("car2d_x_m", car2d_end.x.into()),

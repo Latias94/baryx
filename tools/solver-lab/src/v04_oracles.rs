@@ -15,6 +15,29 @@ fn euler_bernoulli_tip_deflection(force: f32, length: f32, flexural_rigidity_ei:
     (force * length * length * length) / (3.0 * flexural_rigidity_ei)
 }
 
+/// Independent discrete clamped-root Cosserat cantilever small-deflection analytical reference.
+///
+/// With `segs` segments of length `seg_len`, clamped root rod `0`, and constant flexural rigidity
+/// `EI`, each internal bend joint `k in 1..segs` carries tip moment `M_k = F * (segs - k) * seg_len`
+/// and bends by `dtheta_k = M_k * seg_len / EI`. Summing tip displacements plus axial/shear compliance
+/// `segs * F * stretch_compliance` converges to `F * L^3 / (3 * E * I)` as `segs -> inf`.
+fn discrete_cantilever_tip_deflection(
+    segs: usize,
+    seg_len: f32,
+    flexural_rigidity_ei: f32,
+    force: f32,
+    stretch_compliance: f32,
+) -> f32 {
+    let mut sum_sq = 0.0_f32;
+    for k in 1..segs {
+        let rem = (segs - k) as f32;
+        sum_sq += rem * rem;
+    }
+    let bend = (force * seg_len * seg_len * seg_len / flexural_rigidity_ei) * sum_sq;
+    let shear = segs as f32 * force * stretch_compliance;
+    bend + shear
+}
+
 /// Closed-form static gravitational torque at joint `j` (0-indexed from base) of an `n`-link
 /// horizontal cantilever chain with uniform link mass `m` and length `l` (COM at midpoint `l/2`):
 /// `tau_j = sum_{k=j..n} m * g * ((k - j) * l + l/2) = 0.5 * m * g * l * (n - j)^2`.
@@ -64,23 +87,28 @@ fn v04_oracle_cosserat_cantilever_euler_bernoulli_and_bishop_continuity() {
         SoftBodyController3d, StrandGradient3d,
     };
 
-    // Sanity check the analytical Euler-Bernoulli reference formula itself.
+    // Sanity check the analytical Euler-Bernoulli reference formula itself (1.5x length ratio:
+    // L^2 = 2.25, L^3 = 3.375, L^4 = 5.0625).
     let ref_base = euler_bernoulli_tip_deflection(0.05, 0.8, 50.0);
     let ref_2f = euler_bernoulli_tip_deflection(0.10, 0.8, 50.0);
     let ref_half_ei = euler_bernoulli_tip_deflection(0.05, 0.8, 25.0);
-    let ref_longer = euler_bernoulli_tip_deflection(0.05, 1.0, 50.0);
+    let ref_longer = euler_bernoulli_tip_deflection(0.05, 1.2, 50.0);
     assert!(abs_f32(ref_2f / ref_base - 2.0) < 1.0e-6);
     assert!(abs_f32(ref_half_ei / ref_base - 2.0) < 1.0e-6);
-    assert!(abs_f32(ref_longer / ref_base - 1.25 * 1.25 * 1.25) < 1.0e-5);
+    assert!(abs_f32(ref_longer / ref_base - 1.5 * 1.5 * 1.5) < 1.0e-5);
 
-    let measure_deflection = |segs: usize, seg_len: f32, bend_comp: f32, tip_force: f32| -> f32 {
+    // Calibrate per-joint XPBD bend compliance to constant flexural rigidity EI:
+    // in Cosserat XPBD, `dtheta_k = 4 * alpha_b * M_k`, while Euler-Bernoulli gives
+    // `dtheta_k = M_k * seg_len / EI`, so `alpha_b = seg_len / (4 * EI)`.
+    const STRETCH_COMP: f32 = 1.0e-8;
+    let measure_deflection = |segs: usize, seg_len: f32, ei: f32, tip_force: f32| -> f32 {
         let pts: Vec<Vec3> = (0..=segs)
             .map(|k| Vec3::new(k as f32 * seg_len, 0.0, 0.0))
             .collect();
         let mut desc = HairStrandDesc3d::new(pts, 0.05);
         desc.material.gravity_factor = StrandGradient3d::constant(0.0);
-        desc.material.bend_compliance = bend_comp;
-        desc.material.stretch_compliance = 1.0e-8;
+        desc.material.bend_compliance = seg_len / (4.0 * ei);
+        desc.material.stretch_compliance = STRETCH_COMP;
         desc.material.enable_lra = false;
         desc.material.linear_damping_scale = 4.0;
         desc.material.angular_damping = 6.0;
@@ -93,7 +121,7 @@ fn v04_oracle_cosserat_cantilever_euler_bernoulli_and_bishop_continuity() {
             BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY),
             SoftBodyConfig3d {
                 substeps: 8,
-                iterations: 8,
+                iterations: 12,
                 gravity_scale: 0.0,
                 damping: 3.0,
                 enable_rigid_coupling: false,
@@ -102,7 +130,7 @@ fn v04_oracle_cosserat_cantilever_euler_bernoulli_and_bishop_continuity() {
         )
         .unwrap();
         let tip = ctrl.particle_count() - 1;
-        for _ in 0..240 {
+        for _ in 0..360 {
             ctrl.apply_particle_impulse(tip, Vec3::new(0.0, -tip_force * DT, 0.0))
                 .unwrap();
             ctrl.step(&mut w, DT).unwrap();
@@ -110,36 +138,62 @@ fn v04_oracle_cosserat_cantilever_euler_bernoulli_and_bishop_continuity() {
         -ctrl.particle_position(tip).unwrap().y
     };
 
-    // Baseline: L = 0.8 m (8 * 0.1 m), bend_compliance = 0.02 (~ 1/EI), F = 0.05 N.
-    let d_base = measure_deflection(8, 0.1, 0.02, 0.05);
-    let d_2f = measure_deflection(8, 0.1, 0.02, 0.10);
-    let d_2c = measure_deflection(8, 0.1, 0.04, 0.05);
-    let d_longer = measure_deflection(8, 0.125, 0.02, 0.05); // L_ratio = 1.25 -> L^3 = 1.953125
+    // Small-deflection linear regime (delta / L <= 4%):
+    // Baseline L = 0.8 m (8 * 0.10 m), EI = 1.0 N*m^2, F = 0.025 N.
+    // Scaled length L = 1.2 m (8 * 0.15 m, 1.5x ratio -> L^2=2.25, L^3=3.375, L^4=5.0625).
+    let ei_base = 1.0_f32;
+    let f_base = 0.025_f32;
+    let d_base = measure_deflection(8, 0.10, ei_base, f_base);
+    let d_2f = measure_deflection(8, 0.10, ei_base, 2.0 * f_base);
+    let d_half_ei = measure_deflection(8, 0.10, 0.5 * ei_base, f_base);
+    let d_longer = measure_deflection(8, 0.15, ei_base, f_base);
 
-    assert!(d_base > 0.005 && d_base < 0.25, "d_base={d_base}");
+    let ana_base = discrete_cantilever_tip_deflection(8, 0.10, ei_base, f_base, STRETCH_COMP);
+    let ana_2f = discrete_cantilever_tip_deflection(8, 0.10, ei_base, 2.0 * f_base, STRETCH_COMP);
+    let ana_half_ei =
+        discrete_cantilever_tip_deflection(8, 0.10, 0.5 * ei_base, f_base, STRETCH_COMP);
+    let ana_longer = discrete_cantilever_tip_deflection(8, 0.15, ei_base, f_base, STRETCH_COMP);
+
+    for (label, sim, ana) in [
+        ("base", d_base, ana_base),
+        ("2F", d_2f, ana_2f),
+        ("EI/2", d_half_ei, ana_half_ei),
+        ("1.5L", d_longer, ana_longer),
+    ] {
+        let rel_err = abs_f32(sim - ana) / ana;
+        assert!(
+            rel_err < 0.08,
+            "Cosserat cantilever {label}: sim={sim:.6} m vs discrete analytical={ana:.6} m (err {:.2}%)",
+            rel_err * 100.0
+        );
+    }
+
     let f_ratio = d_2f / d_base;
     assert!(
-        (1.65..=2.25).contains(&f_ratio),
-        "Cosserat cantilever force scaling ratio={f_ratio} (expected ~2.0)"
+        (1.85..=2.15).contains(&f_ratio),
+        "Cosserat cantilever force scaling ratio={f_ratio:.4} (expected 2.0)"
     );
-    let c_ratio = d_2c / d_base;
+    let ei_ratio = d_half_ei / d_base;
     assert!(
-        (1.65..=2.25).contains(&c_ratio),
-        "Cosserat cantilever compliance (1/EI) scaling ratio={c_ratio} (expected ~2.0)"
+        (1.85..=2.15).contains(&ei_ratio),
+        "Cosserat cantilever 1/EI scaling ratio={ei_ratio:.4} (expected 2.0)"
     );
+    // Strict exclusion of L^2 (2.25) and L^4 (5.0625) around exact L^3 = 3.375.
     let l_ratio = d_longer / d_base;
     assert!(
-        (1.55..=2.60).contains(&l_ratio),
-        "Cosserat cantilever L^3 scaling ratio={l_ratio} (expected ~1.953)"
+        (3.05..=3.70).contains(&l_ratio),
+        "Cosserat cantilever 1.5x L^3 scaling ratio={l_ratio:.4} (expected 3.375; L^2=2.25, L^4=5.0625)"
     );
 
-    // Twist-frame continuity under high-speed 720 deg/s spin + crosswind: zero 180° Bishop flips.
+    // Twist-frame continuity under high-speed 720 deg/s spin + crosswind:
+    // verify BOTH spatial AND temporal Bishop-frame continuity (catching whole-strand 180° flips)
+    // and verify the pinned root segment tracks the rotating character reference frame.
     let segs = 10;
     let seg_len = 0.08;
     let pts: Vec<Vec3> = (0..=segs)
         .map(|k| Vec3::new(0.08, -(k as f32) * seg_len, 0.0))
         .collect();
-    let mut desc = HairStrandDesc3d::new(pts, 0.01);
+    let mut desc = HairStrandDesc3d::new(pts.clone(), 0.01);
     desc.material.bend_compliance = 2.0e-4;
     desc.material.stretch_compliance = 1.0e-8;
     desc.material.global_pose_stiffness = StrandGradient3d::new(0.08, 0.0, 0.0, 0.4);
@@ -172,35 +226,74 @@ fn v04_oracle_cosserat_cantilever_euler_bernoulli_and_bishop_continuity() {
 
     let rod_n = asset.rod_stretch_shear_constraints().len();
     let mut rots = vec![Quat::IDENTITY; rod_n];
+    ctrl.read_rod_rotations(&mut rots).unwrap();
+    let initial_root_rot = rots[0];
+    let mut prev_local_rots = rots.clone();
     let omega = 4.0 * PI;
     for tick in 1..=240 {
         let t = tick as f32 * DT;
-        ctrl.set_reference_frame(
-            BodyPose3d::new(Vec3::ZERO, Quat::from_axis_angle(Vec3::Y, omega * t)),
-            DT,
-        )
-        .unwrap();
+        let ref_rot = Quat::from_axis_angle(Vec3::Y, omega * t);
+        ctrl.set_reference_frame(BodyPose3d::new(Vec3::ZERO, ref_rot), DT)
+            .unwrap();
         ctrl.step(&mut w, DT).unwrap();
         ctrl.read_rod_rotations(&mut rots).unwrap();
+
+        let ref_inv = ref_rot.conjugate();
+        let mut local_rots = vec![Quat::IDENTITY; rod_n];
         for r in 0..rod_n {
             assert!(rots[r].is_finite());
+            local_rots[r] = (ref_inv * rots[r]).normalize();
+
+            // Temporal continuity after undoing the character reference rotation catches
+            // both single-rod and whole-strand 180° Bishop flips.
+            let prev_n = prev_local_rots[r].rotate(Vec3::X);
+            let cur_n = local_rots[r].rotate(Vec3::X);
+            let prev_b = prev_local_rots[r].rotate(Vec3::Y);
+            let cur_b = local_rots[r].rotate(Vec3::Y);
+            assert!(
+                prev_n.dot(cur_n) > 0.5 && prev_b.dot(cur_b) > 0.5,
+                "temporal Bishop flip at tick {tick}, rod {r}: dot_n={}, dot_b={}",
+                prev_n.dot(cur_n),
+                prev_b.dot(cur_b)
+            );
             if r > 0 {
-                let n0 = rots[r - 1].rotate(Vec3::X);
-                let n1 = rots[r].rotate(Vec3::X);
+                let n0 = local_rots[r - 1].rotate(Vec3::X);
+                let n1 = local_rots[r].rotate(Vec3::X);
                 assert!(
-                    n0.dot(n1) > 0.2,
-                    "180-deg Bishop flip at tick {tick}, rod {r}: dot={}",
+                    n0.dot(n1) > 0.5,
+                    "spatial Bishop flip at tick {tick}, rod {r}: dot={}",
                     n0.dot(n1)
                 );
             }
         }
+
+        // Pinned root segment (rod 0) and root vertex must track the rotating character frame.
+        let root_n_dot = local_rots[0]
+            .rotate(Vec3::X)
+            .dot(initial_root_rot.rotate(Vec3::X));
+        let root_t_dot = local_rots[0]
+            .rotate(Vec3::Z)
+            .dot(initial_root_rot.rotate(Vec3::Z));
+        assert!(
+            root_n_dot > 0.99 && root_t_dot > 0.99,
+            "pinned root rod drifted from character frame at tick {tick}: dot_n={root_n_dot}, dot_t={root_t_dot}"
+        );
         let p = ctrl.particle_positions();
+        let expected_root_p = ref_rot.rotate(pts[0]);
+        assert!(
+            (p[0] - expected_root_p).length() < 1.0e-4,
+            "pinned root vertex drifted at tick {tick}: got {:?}, expected {:?}",
+            p[0],
+            expected_root_p
+        );
+
         let cur_len: f32 = (0..segs).map(|k| (p[k + 1] - p[k]).length()).sum();
         let drift = abs_f32(cur_len - rest_len) / rest_len;
         assert!(
             drift < 0.01,
             "rod length drift {drift} >= 1% at tick {tick}"
         );
+        prev_local_rots = local_rots;
     }
 }
 
@@ -243,19 +336,23 @@ fn v04_oracle_newtons_cradle_2d_and_3d_restitution_propagation() {
         for _ in 0..10 {
             w.step_default(DT).unwrap();
         }
-        let vxs: Vec<f32> = balls
+        let states: Vec<(Vec2, f32)> = balls.iter().map(|&b| w.body_velocity(b).unwrap()).collect();
+        let vxs: Vec<f32> = states.iter().map(|(v, _)| v.x).collect();
+        let p_out_x: f32 = states.iter().map(|(v, _)| v.x).sum();
+        let p_out_y: f32 = states.iter().map(|(v, _)| v.y).sum();
+        // Uniform 2D disk has I / m = 0.5 * r^2.
+        let i_over_m = 0.5 * r * r;
+        let ke_out: f32 = states
             .iter()
-            .map(|&b| w.body_velocity(b).unwrap().0.x)
-            .collect();
-        let p_out: f32 = vxs.iter().sum();
-        let ke_out: f32 = vxs.iter().map(|&v| 0.5 * v * v).sum();
+            .map(|&(v, omega)| 0.5 * v.length_squared() + 0.5 * i_over_m * omega * omega)
+            .sum();
         assert!(
-            abs_f32(p_out - p_in) / p_in < 1.0e-3,
-            "2D cradle momentum drift: p_in={p_in}, p_out={p_out}, vxs={vxs:?}"
+            abs_f32(p_out_x - p_in) / p_in < 1.0e-3 && abs_f32(p_out_y) < 1.0e-3 * p_in,
+            "2D cradle momentum drift: p_in={p_in}, p_out=({p_out_x}, {p_out_y}), states={states:?}"
         );
         assert!(
             ke_out / ke_in <= 1.001 && ke_out / ke_in >= 0.90,
-            "2D cradle KE ratio out of bounds: {}/{} = {}, vxs={vxs:?}",
+            "2D cradle total KE ratio out of bounds: {}/{} = {}, states={states:?}",
             ke_out,
             ke_in,
             ke_out / ke_in
@@ -265,12 +362,23 @@ fn v04_oracle_newtons_cradle_2d_and_3d_restitution_propagation() {
             "2D cradle end ball vx={} < 0.95*v0, vxs={vxs:?}",
             vxs[4]
         );
-        for (idx, &vx) in vxs[1..4].iter().enumerate() {
+        for (idx, &(v, omega)) in states.iter().enumerate() {
             assert!(
-                abs_f32(vx) < 0.05 * v0,
-                "2D cradle middle ball {} vx={vx} >= 0.05*v0",
-                idx + 1
+                abs_f32(v.y) < 1.0e-3 * v0,
+                "2D cradle ball {idx} lateral vy={} exceeds 1e-3*v0",
+                v.y
             );
+            assert!(
+                abs_f32(omega) < 1.0e-3,
+                "2D cradle ball {idx} spurious spin omega={omega} exceeds 1e-3 rad/s"
+            );
+            if idx < 4 {
+                assert!(
+                    abs_f32(v.x) < 0.05 * v0,
+                    "2D cradle non-final ball {idx} vx={} >= 0.05*v0, vxs={vxs:?}",
+                    v.x
+                );
+            }
         }
     }
 
@@ -309,19 +417,26 @@ fn v04_oracle_newtons_cradle_2d_and_3d_restitution_propagation() {
         for _ in 0..10 {
             w.step(DT).unwrap();
         }
-        let vxs: Vec<f32> = balls
+        let states: Vec<(Vec3, Vec3)> = balls
             .iter()
-            .map(|&id| w.body_velocity(id).unwrap().0.x)
+            .map(|&id| w.body_velocity(id).unwrap())
             .collect();
-        let p_out: f32 = vxs.iter().sum();
-        let ke_out: f32 = vxs.iter().map(|&v| 0.5 * v * v).sum();
+        let vxs: Vec<f32> = states.iter().map(|(v, _)| v.x).collect();
+        let p_out: Vec3 = states.iter().fold(Vec3::ZERO, |acc, &(v, _)| acc + v);
+        // Uniform solid 3D sphere has I / m = 0.4 * r^2.
+        let i_over_m = 0.4 * r * r;
+        let ke_out: f32 = states
+            .iter()
+            .map(|&(v, omega)| 0.5 * v.length_squared() + 0.5 * i_over_m * omega.length_squared())
+            .sum();
+        let p_lat = sqrt_f32(p_out.y * p_out.y + p_out.z * p_out.z);
         assert!(
-            abs_f32(p_out - p_in) / p_in < 1.0e-3,
-            "3D cradle momentum drift: p_in={p_in}, p_out={p_out}, vxs={vxs:?}"
+            abs_f32(p_out.x - p_in) / p_in < 1.0e-3 && p_lat < 1.0e-3 * p_in,
+            "3D cradle momentum drift: p_in={p_in}, p_out={p_out:?}, states={states:?}"
         );
         assert!(
             ke_out / ke_in <= 1.001 && ke_out / ke_in >= 0.90,
-            "3D cradle KE ratio out of bounds: {}/{} = {}, vxs={vxs:?}",
+            "3D cradle total KE ratio out of bounds: {}/{} = {}, states={states:?}",
             ke_out,
             ke_in,
             ke_out / ke_in
@@ -331,12 +446,24 @@ fn v04_oracle_newtons_cradle_2d_and_3d_restitution_propagation() {
             "3D cradle end ball vx={} < 0.95*v0, vxs={vxs:?}",
             vxs[4]
         );
-        for (idx, &vx) in vxs[1..4].iter().enumerate() {
+        for (idx, &(v, omega)) in states.iter().enumerate() {
+            let v_lat = sqrt_f32(v.y * v.y + v.z * v.z);
             assert!(
-                abs_f32(vx) < 0.05 * v0,
-                "3D cradle middle ball {} vx={vx} >= 0.05*v0",
-                idx + 1
+                v_lat < 1.0e-3 * v0,
+                "3D cradle ball {idx} lateral speed {v_lat} exceeds 1e-3*v0 (v={v:?})"
             );
+            assert!(
+                omega.length() < 1.0e-3,
+                "3D cradle ball {idx} spurious spin {} exceeds 1e-3 rad/s (omega={omega:?})",
+                omega.length()
+            );
+            if idx < 4 {
+                assert!(
+                    abs_f32(v.x) < 0.05 * v0,
+                    "3D cradle non-final ball {idx} vx={} >= 0.05*v0, vxs={vxs:?}",
+                    v.x
+                );
+            }
         }
     }
 }
@@ -413,19 +540,28 @@ fn v04_oracle_featherstone_rnea_gravity_compensation() {
     let start_comp = tip_start(&world, tip_comp);
     let start_free = tip_start(&world, tip_free);
 
+    let mut max_sag_comp = 0.0_f32;
+    let mut min_delta_y_free = 0.0_f32;
+    let mut max_delta_y_free = 0.0_f32;
     for _ in 0..120 {
         world.step(DT).unwrap();
+        let cur_comp = tip_start(&world, tip_comp);
+        let cur_free = tip_start(&world, tip_free);
+        max_sag_comp = max_f32(max_sag_comp, (cur_comp - start_comp).length());
+        let dy_free = cur_free.y - start_free.y;
+        if dy_free < min_delta_y_free {
+            min_delta_y_free = dy_free;
+        }
+        max_delta_y_free = max_f32(max_delta_y_free, dy_free);
     }
 
-    let sag_comp = (tip_start(&world, tip_comp) - start_comp).length();
-    let sag_free = (tip_start(&world, tip_free) - start_free).length();
     assert!(
-        sag_comp < 1.0e-4,
-        "RNEA gravity-compensated 3-link arm tip sag {sag_comp} m >= 1e-4 m"
+        max_sag_comp < 1.0e-4,
+        "RNEA gravity-compensated 3-link arm peak tip sag across 120 ticks {max_sag_comp} m >= 1e-4 m"
     );
     assert!(
-        sag_free > 1.0,
-        "uncompensated control arm should drop significantly, got {sag_free} m"
+        min_delta_y_free < -1.0 && max_delta_y_free < 0.05,
+        "uncompensated control arm must drop strictly downward along gravity without energy blowup: min_dy={min_delta_y_free} m, max_dy={max_delta_y_free} m"
     );
 }
 
@@ -549,6 +685,66 @@ fn v04_oracle_wheel_joint_2d_natural_frequency_and_zero_lateral_drift() {
     assert!(
         abs_f32(settled_sag - expected_sag) / expected_sag < 0.02,
         "static sag {settled_sag:.5} m vs analytical {expected_sag:.5} m"
+    );
+
+    // 3. Genuine lateral excitation perpendicular to the suspension axis (initial vx + repeated
+    //    lateral impulses): the lateral axle constraint must suppress drift (< 1 mm) and damp
+    //    residual lateral speed while an unconstrained control wheel flies away laterally.
+    let mut wl = World2d::try_with_config(
+        Vec2::ZERO,
+        SolverConfig {
+            enable_sleeping: false,
+            substeps: 8,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let ch_l = wl.create_body(BodyDesc2d::static_at(Vec2::ZERO)).unwrap();
+    let mut wh_desc = BodyDesc2d::dynamic_at(Vec2::ZERO);
+    wh_desc.linear_velocity = Vec2::new(5.0, 0.0);
+    let wh_l = wl.create_body(wh_desc).unwrap();
+    wl.attach_shape(
+        wh_l,
+        ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.3).unwrap())),
+    )
+    .unwrap();
+    wl.create_joint(make_wheel(ch_l, wh_l, 3.0, 0.8)).unwrap();
+
+    let mut ctrl_desc = BodyDesc2d::dynamic_at(Vec2::new(0.0, 5.0));
+    ctrl_desc.linear_velocity = Vec2::new(5.0, 0.0);
+    let wh_free = wl.create_body(ctrl_desc).unwrap();
+    wl.attach_shape(
+        wh_free,
+        ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.3).unwrap())),
+    )
+    .unwrap();
+
+    let mut max_lat_loaded = 0.0_f32;
+    let mut max_residual_vx = 0.0_f32;
+    for step in 1..=120 {
+        if step == 30 {
+            wl.apply_impulse(wh_l, Vec2::new(-1.2, 0.0)).unwrap();
+        } else if step == 75 {
+            wl.apply_impulse(wh_l, Vec2::new(1.5, 0.0)).unwrap();
+        }
+        wl.step_default(DT).unwrap();
+        let p = wl.body_transform(wh_l).unwrap().p;
+        let (v, _) = wl.body_velocity(wh_l).unwrap();
+        max_lat_loaded = max_f32(max_lat_loaded, abs_f32(p.x));
+        max_residual_vx = max_f32(max_residual_vx, abs_f32(v.x));
+    }
+    let free_drift_x = wl.body_transform(wh_free).unwrap().p.x;
+    assert!(
+        free_drift_x > 9.0,
+        "unconstrained control wheel should travel laterally (~10 m), got {free_drift_x} m"
+    );
+    assert!(
+        max_lat_loaded < 1.0e-3,
+        "WheelJoint2d lateral drift under lateral excitation {max_lat_loaded} >= 1e-3 m"
+    );
+    assert!(
+        max_residual_vx < 5.0e-2,
+        "WheelJoint2d residual lateral velocity {max_residual_vx} >= 0.05 m/s"
     );
 }
 
