@@ -9,7 +9,7 @@
 
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use baryx_foundation::error::PhysicsError;
 use baryx_foundation::fp_guard::DeterministicFpGuard;
@@ -283,6 +283,105 @@ impl<'a, const W: usize> VerifiedColorPairs<'a, W> {
     }
 }
 
+/// Owned, immutable-once-verified color index table reusable across ticks when topology is steady.
+///
+/// Any mutable edit through [`Self::rebuild`] clears validity before exposing the index buffer,
+/// so safe callers cannot invalidate a cached proof without re-running [`Self::verify_stages`].
+#[derive(Clone, Debug)]
+pub struct VerifiedColorTable<const W: usize> {
+    indices: Vec<([u32; W], [u32; W])>,
+    stages: Vec<(usize, usize, bool)>,
+    dynamic_len: usize,
+    readonly_len: usize,
+    valid: bool,
+}
+impl<const W: usize> Default for VerifiedColorTable<W> {
+    fn default() -> Self {
+        Self {
+            indices: Vec::new(),
+            stages: Vec::new(),
+            dynamic_len: 0,
+            readonly_len: 0,
+            valid: false,
+        }
+    }
+}
+impl<const W: usize> VerifiedColorTable<W> {
+    /// Clears cached verification state without releasing buffer capacity.
+    #[inline]
+    pub fn invalidate(&mut self) {
+        self.valid = false;
+    }
+
+    /// Returns `true` if the stored proofs are valid for the given state slice lengths.
+    #[inline]
+    pub fn is_valid_for(&self, dynamic_len: usize, readonly_len: usize) -> bool {
+        self.valid && self.dynamic_len == dynamic_len && self.readonly_len == readonly_len
+    }
+
+    /// Read-only view over all stored packed index pairs (including serial overflow stages).
+    #[inline]
+    pub fn indices(&self) -> &[([u32; W], [u32; W])] {
+        &self.indices
+    }
+
+    /// Invalidates existing proofs and allows `fill` to repopulate the owned index buffer in place.
+    pub fn rebuild<F>(&mut self, fill: F) -> Result<(), PhysicsError>
+    where
+        F: FnOnce(&mut Vec<([u32; W], [u32; W])>) -> Result<(), PhysicsError>,
+    {
+        self.valid = false;
+        fill(&mut self.indices)
+    }
+
+    /// Verifies every non-overflow stage range `(start, end, verify)` once and caches the proofs.
+    pub fn verify_stages(
+        &mut self,
+        dynamic_len: usize,
+        readonly_len: usize,
+        stages: &[(usize, usize, bool)],
+        verifier: &mut DisjointVerifier,
+    ) -> Result<(), PhysicsError> {
+        self.valid = false;
+        crate::check_dense_len(dynamic_len)?;
+        crate::check_dense_len(readonly_len)?;
+        for &(start, end, check) in stages {
+            if start > end || end > self.indices.len() {
+                return Err(PhysicsError::InvalidHandle);
+            }
+            if check && end > start {
+                if readonly_len == 0 {
+                    return Err(PhysicsError::InvalidHandle);
+                }
+                verifier.verify_pairs(dynamic_len, readonly_len, &self.indices[start..end])?;
+            }
+        }
+        self.stages.clear();
+        self.stages.extend_from_slice(stages);
+        self.dynamic_len = dynamic_len;
+        self.readonly_len = readonly_len;
+        self.valid = true;
+        Ok(())
+    }
+
+    /// Borrows a cached [`VerifiedColorPairs`] proof for `stage`, or `None` if overflow/empty/unverified.
+    #[inline]
+    pub fn stage_proof(&self, stage: usize) -> Option<VerifiedColorPairs<'_, W>> {
+        if !self.valid {
+            return None;
+        }
+        let &(start, end, checked) = self.stages.get(stage)?;
+        if !checked || end <= start {
+            return None;
+        }
+        Some(VerifiedColorPairs {
+            dynamic_len: self.dynamic_len,
+            readonly_len: self.readonly_len,
+            pairs: &self.indices[start..end],
+        })
+    }
+}
+
 impl DisjointVerifier {
     /// Verifies one color once for reuse across all passes with the same topology.
     pub fn verify_into_batch_view<'a, const W: usize>(
@@ -384,6 +483,28 @@ impl<'a, T: Copy + Default, B, const W: usize> DisjointColorSlice<'a, T, B, W> {
             // SAFETY: Same uniqueness proof; raw-pointer scatter never creates overlapping `&mut`.
             unsafe {
                 self.states.scatter_batch(idx_a, &sa);
+                self.states.scatter_batch(idx_b, &sb);
+            }
+        }
+    }
+
+    /// Iterates over every batch owned by this worker when all A endpoints are known static
+    /// read-only lanes, gathering and scattering only B endpoints.
+    #[inline(always)]
+    pub fn for_each_batch_b_only<F>(&mut self, mut f: F)
+    where
+        F: FnMut(&mut B, &mut [T; W]),
+    {
+        for (local_i, batch) in self.batches.iter_mut().enumerate() {
+            let (_idx_a, idx_b) = &self.pairs[self.batch_start + local_i];
+            // SAFETY: `run_disjoint_color_stage` / `run_solver_gang` proved via
+            // `DisjointVerifier` that all dynamic indices across all pairs in this color are
+            // strictly unique and in bounds, and capped atomic chunk claiming guarantees each
+            // chunk is visited at most once.
+            let mut sb = unsafe { self.states.gather_batch(idx_b) };
+            f(batch, &mut sb);
+            // SAFETY: Same uniqueness proof; raw-pointer scatter never creates overlapping `&mut`.
+            unsafe {
                 self.states.scatter_batch(idx_b, &sb);
             }
         }
@@ -683,6 +804,760 @@ where
     )
 }
 
+/// Mutable slice bundle managed by [`run_solver_gang`] across consecutive solver stages.
+pub struct GangSlices<'a, T, U, A, B, C, E> {
+    /// Awake dynamic body states (`len == N`).
+    pub states: &'a mut [T],
+    /// Read-only static dummy at `0` plus kinematic mirror in `1..=N` (`len == N + 1`).
+    pub read: &'a mut [T],
+    /// Per-body solver budgets (`len == N`).
+    pub budgets: &'a mut [U],
+    /// First constraint batch storage (e.g. contacts).
+    pub s0: &'a mut [A],
+    /// Second constraint batch storage (e.g. spherical joints).
+    pub s1: &'a mut [B],
+    /// Third constraint batch storage (e.g. general joints).
+    pub s2: &'a mut [C],
+    /// Caller-thread-only extra state accessible inside [`GangWorker::serial`].
+    pub extra: &'a mut E,
+}
+
+#[repr(align(64))]
+#[derive(Default)]
+struct PaddedAtomicUsize(AtomicUsize);
+
+#[repr(align(64))]
+#[derive(Default)]
+struct PaddedAtomicBool(AtomicBool);
+
+#[cfg(feature = "std")]
+#[repr(align(64))]
+#[derive(Default)]
+struct BarrierPark {
+    parked: AtomicUsize,
+    lock: std::sync::Mutex<()>,
+    wake: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct BarrierSlot {
+    next: PaddedAtomicUsize,
+    arrived: PaddedAtomicUsize,
+    sense: PaddedAtomicBool,
+    #[cfg(feature = "std")]
+    park: BarrierPark,
+}
+
+impl BarrierSlot {
+    #[cfg(feature = "std")]
+    #[inline(always)]
+    fn wake_if_parked(&self) {
+        if self.park.parked.load(Ordering::SeqCst) != 0 {
+            let _guard = self
+                .park
+                .lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.park.wake.notify_all();
+        }
+    }
+}
+
+struct GangShared<T, U, A, B, C, E> {
+    workers: usize,
+    barriers: [BarrierSlot; 2],
+    aborted: AtomicBool,
+    states: SyncBatchPtr<T>,
+    read: SyncBatchPtr<T>,
+    budgets: SyncBatchPtr<U>,
+    s0: SyncBatchPtr<A>,
+    s1: SyncBatchPtr<B>,
+    s2: SyncBatchPtr<C>,
+    extra: *mut E,
+}
+
+impl<T, U, A, B, C, E> GangShared<T, U, A, B, C, E> {
+    fn abort(&self) {
+        self.aborted.store(true, Ordering::SeqCst);
+        #[cfg(feature = "std")]
+        for slot in &self.barriers {
+            slot.wake_if_parked();
+        }
+    }
+}
+
+// SAFETY: `states`, `read`, `budgets`, `s0`, `s1`, `s2` carry full-slice `SharedReadWrite`
+// provenance and are accessed strictly under barrier-separated phases:
+// - parallel dense phases hand out disjoint `[start..end)` subslices via atomic chunk claiming,
+// - parallel color phases use `DisjointBodyStates` with `VerifiedColorPairs` uniqueness proofs
+//   and disjoint batch subslices,
+// - serial phases run exclusively on worker 0 (the calling thread) while all helpers are barred.
+// `extra` is strictly accessed on worker 0 (the calling thread) and never touched by helper threads.
+unsafe impl<T: Copy + Send + Sync, U: Send + Sync, A: Send, B: Send, C: Send, E> Sync
+    for GangShared<T, U, A, B, C, E>
+{
+}
+
+#[cfg_attr(not(feature = "std"), allow(dead_code))]
+enum GangMode<'a> {
+    Inline,
+    Persistent,
+    Fallback(&'a dyn TaskScheduler),
+}
+
+/// Per-worker handle inside [`run_solver_gang`] providing barrier-synchronized parallel and
+/// coalesced serial stage primitives with zero `unsafe` required in caller crates.
+pub struct GangWorker<'a, T, U, A, B, C, E> {
+    shared: &'a GangShared<T, U, A, B, C, E>,
+    mode: GangMode<'a>,
+    worker_id: usize,
+    phase: usize,
+    local_sense: [bool; 2],
+    serial_pending: bool,
+}
+
+impl<'a, T, U, A, B, C, E> GangWorker<'a, T, U, A, B, C, E>
+where
+    T: Copy + Default + Send + Sync,
+    U: Send + Sync,
+    A: Send,
+    B: Send,
+    C: Send,
+{
+    fn abort(&self) {
+        self.shared.abort();
+    }
+
+    fn wait_barrier(&mut self) -> bool {
+        if !matches!(self.mode, GangMode::Persistent) {
+            return true;
+        }
+        let idx = self.phase & 1;
+        let slot = &self.shared.barriers[idx];
+        let my_sense = !self.local_sense[idx];
+        self.local_sense[idx] = my_sense;
+        self.phase = self.phase.wrapping_add(1);
+        if slot.arrived.0.fetch_add(1, Ordering::AcqRel) + 1 == self.shared.workers {
+            slot.arrived.0.store(0, Ordering::Relaxed);
+            slot.next.0.store(0, Ordering::Relaxed);
+            slot.sense.0.store(my_sense, Ordering::SeqCst);
+            #[cfg(feature = "std")]
+            slot.wake_if_parked();
+            !self.shared.aborted.load(Ordering::Acquire)
+        } else {
+            let max_spins = if cfg!(miri) { 0u32 } else { 8192u32 };
+            let mut spins = 0u32;
+            while slot.sense.0.load(Ordering::Acquire) != my_sense {
+                if spins & 63 == 0 && self.shared.aborted.load(Ordering::Acquire) {
+                    return false;
+                }
+                if spins < max_spins {
+                    spins = spins.wrapping_add(1);
+                    core::hint::spin_loop();
+                    continue;
+                }
+                #[cfg(feature = "std")]
+                {
+                    let mut guard = slot
+                        .park
+                        .lock
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    slot.park.parked.fetch_add(1, Ordering::SeqCst);
+                    while slot.sense.0.load(Ordering::SeqCst) != my_sense
+                        && !self.shared.aborted.load(Ordering::SeqCst)
+                    {
+                        guard = slot
+                            .park
+                            .wake
+                            .wait(guard)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                    slot.park.parked.fetch_sub(1, Ordering::SeqCst);
+                    break;
+                }
+                #[cfg(not(feature = "std"))]
+                core::hint::spin_loop();
+            }
+            !self.shared.aborted.load(Ordering::Acquire)
+        }
+    }
+
+    #[inline(always)]
+    fn flush_serial(&mut self) -> bool {
+        if self.serial_pending {
+            self.serial_pending = false;
+            self.wait_barrier()
+        } else {
+            !self.shared.aborted.load(Ordering::Acquire)
+        }
+    }
+
+    /// Runs `f` exclusively on worker 0. Consecutive serial stages coalesce with zero barriers
+    /// until the next parallel stage or gang exit.
+    pub fn serial<F>(&mut self, f: F) -> Result<(), PhysicsError>
+    where
+        F: FnOnce(
+            &mut [T],
+            &mut [T],
+            &mut [U],
+            &mut [A],
+            &mut [B],
+            &mut [C],
+            &mut E,
+        ) -> Result<(), PhysicsError>,
+    {
+        self.serial_pending = true;
+        if self.worker_id != 0 {
+            return Ok(());
+        }
+        // SAFETY: Worker 0 is the calling thread; either every helper has passed the prior
+        // barrier and is advancing to the next parallel barrier without touching shared data,
+        // or the gang is running in Inline/Fallback mode with no concurrent helpers.
+        let res = unsafe {
+            let states = self.shared.states.subslice_mut(0, self.shared.states.len);
+            let read = self.shared.read.subslice_mut(0, self.shared.read.len);
+            let budgets = self.shared.budgets.subslice_mut(0, self.shared.budgets.len);
+            let s0 = self.shared.s0.subslice_mut(0, self.shared.s0.len);
+            let s1 = self.shared.s1.subslice_mut(0, self.shared.s1.len);
+            let s2 = self.shared.s2.subslice_mut(0, self.shared.s2.len);
+            let extra = &mut *self.shared.extra;
+            f(states, read, budgets, s0, s1, s2, extra)
+        };
+        if res.is_err() {
+            self.abort();
+        }
+        res
+    }
+
+    /// Processes `(states[start..end], budgets[start..end], read[1+start..1+end])` in parallel
+    /// disjoint chunks, followed by a stage barrier.
+    pub fn for_each_dense_tri<F>(&mut self, chunk: usize, f: F) -> Result<(), PhysicsError>
+    where
+        F: Fn(usize, &mut [T], &mut [U], &mut [T]) + Sync,
+    {
+        if chunk == 0 {
+            self.abort();
+            return Err(PhysicsError::InvalidParameter);
+        }
+        let len = self.shared.states.len;
+        if len == 0 {
+            return Ok(());
+        }
+        match self.mode {
+            GangMode::Inline => {
+                // SAFETY: Single-threaded execution; slices are disjoint (`read[1..]` vs `states`).
+                unsafe {
+                    let states = self.shared.states.subslice_mut(0, len);
+                    let budgets = self.shared.budgets.subslice_mut(0, len);
+                    let mirror = self.shared.read.subslice_mut(1, 1 + len);
+                    f(0, states, budgets, mirror);
+                }
+                Ok(())
+            }
+            GangMode::Fallback(scheduler) => {
+                // SAFETY: Single caller thread delegates disjoint chunks to `scheduler` and joins.
+                unsafe {
+                    let states = self.shared.states.subslice_mut(0, len);
+                    let budgets = self.shared.budgets.subslice_mut(0, len);
+                    let mirror = self.shared.read.subslice_mut(1, 1 + len);
+                    for_each_dense_indexed(
+                        states,
+                        budgets,
+                        mirror,
+                        TaskKind::SolverGang,
+                        scheduler,
+                        f,
+                    )
+                }
+            }
+            GangMode::Persistent => {
+                if !self.flush_serial() {
+                    return Ok(());
+                }
+                let total_chunks = len.div_ceil(chunk);
+                let slot = &self.shared.barriers[self.phase & 1];
+                loop {
+                    let c = slot.next.0.fetch_add(1, Ordering::Relaxed);
+                    if c >= total_chunks {
+                        break;
+                    }
+                    let start = c * chunk;
+                    let end = start.saturating_add(chunk).min(len);
+                    // SAFETY: Atomic chunk index `c` is claimed at most once; ranges `[start..end)`
+                    // and `[1+start..1+end)` are strictly disjoint across workers and end before barrier.
+                    unsafe {
+                        let states = self.shared.states.subslice_mut(start, end);
+                        let budgets = self.shared.budgets.subslice_mut(start, end);
+                        let mirror = self.shared.read.subslice_mut(1 + start, 1 + end);
+                        f(start, states, budgets, mirror);
+                    }
+                }
+                self.wait_barrier();
+                Ok(())
+            }
+        }
+    }
+
+    fn run_dense_slice<X: Send, F>(
+        &mut self,
+        ptr: &SyncBatchPtr<X>,
+        chunk: usize,
+        f: F,
+    ) -> Result<(), PhysicsError>
+    where
+        F: Fn(&[U], &mut [X]) + Sync,
+    {
+        if chunk == 0 {
+            self.abort();
+            return Err(PhysicsError::InvalidParameter);
+        }
+        let len = ptr.len;
+        if len == 0 {
+            return Ok(());
+        }
+        match self.mode {
+            GangMode::Inline => {
+                // SAFETY: Single-threaded execution; `budgets` and `ptr` are independent allocations.
+                unsafe {
+                    let budgets = core::slice::from_raw_parts(
+                        self.shared.budgets.base as *const U,
+                        self.shared.budgets.len,
+                    );
+                    let slice = ptr.subslice_mut(0, len);
+                    f(budgets, slice);
+                }
+                Ok(())
+            }
+            GangMode::Fallback(scheduler) => {
+                // SAFETY: `budgets` is read-only for this stage; `ptr` is disjointly chunked by `scheduler`.
+                unsafe {
+                    let budgets = core::slice::from_raw_parts(
+                        self.shared.budgets.base as *const U,
+                        self.shared.budgets.len,
+                    );
+                    let slice = ptr.subslice_mut(0, len);
+                    for_each_dense_chunk(slice, chunk, TaskKind::SolverGang, scheduler, |_, s| {
+                        f(budgets, s);
+                    })
+                }
+            }
+            GangMode::Persistent => {
+                if !self.flush_serial() {
+                    return Ok(());
+                }
+                let total_chunks = len.div_ceil(chunk);
+                let slot = &self.shared.barriers[self.phase & 1];
+                // SAFETY: All writes to `budgets` completed before the prior barrier; strictly read-only here.
+                let budgets = unsafe {
+                    core::slice::from_raw_parts(
+                        self.shared.budgets.base as *const U,
+                        self.shared.budgets.len,
+                    )
+                };
+                loop {
+                    let c = slot.next.0.fetch_add(1, Ordering::Relaxed);
+                    if c >= total_chunks {
+                        break;
+                    }
+                    let start = c * chunk;
+                    let end = start.saturating_add(chunk).min(len);
+                    // SAFETY: Unique chunk `c` owns `[start..end)` exclusively until dropped before barrier.
+                    unsafe {
+                        let slice = ptr.subslice_mut(start, end);
+                        f(budgets, slice);
+                    }
+                }
+                self.wait_barrier();
+                Ok(())
+            }
+        }
+    }
+
+    /// Processes `s0` in parallel disjoint chunks with read-only access to `budgets`.
+    pub fn for_each_dense_s0<F>(&mut self, chunk: usize, f: F) -> Result<(), PhysicsError>
+    where
+        F: Fn(&[U], &mut [A]) + Sync,
+    {
+        self.run_dense_slice(&self.shared.s0, chunk, f)
+    }
+
+    /// Processes `s1` in parallel disjoint chunks with read-only access to `budgets`.
+    pub fn for_each_dense_s1<F>(&mut self, chunk: usize, f: F) -> Result<(), PhysicsError>
+    where
+        F: Fn(&[U], &mut [B]) + Sync,
+    {
+        self.run_dense_slice(&self.shared.s1, chunk, f)
+    }
+
+    /// Processes `s2` in parallel disjoint chunks with read-only access to `budgets`.
+    pub fn for_each_dense_s2<F>(&mut self, chunk: usize, f: F) -> Result<(), PhysicsError>
+    where
+        F: Fn(&[U], &mut [C]) + Sync,
+    {
+        self.run_dense_slice(&self.shared.s2, chunk, f)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_color_slice<X: Send, const W: usize, F>(
+        &mut self,
+        ptr: &SyncBatchPtr<X>,
+        range: core::ops::Range<usize>,
+        verified: &VerifiedColorPairs<'_, W>,
+        total_constraints: usize,
+        min_parallel_constraints: usize,
+        grain: usize,
+        worker_stage: F,
+    ) -> Result<(), PhysicsError>
+    where
+        F: Fn(DisjointColorSlice<'_, T, X, W>) + Send + Sync,
+    {
+        if grain == 0 {
+            self.abort();
+            return Err(PhysicsError::InvalidParameter);
+        }
+        if verified.dynamic_len != self.shared.states.len
+            || verified.readonly_len != self.shared.read.len
+            || range.start > range.end
+            || range.end > ptr.len
+        {
+            self.abort();
+            return Err(PhysicsError::InvalidHandle);
+        }
+        let pairs = verified.pairs;
+        let batch_len = range.end - range.start;
+        if pairs.len() != batch_len {
+            self.abort();
+            return Err(PhysicsError::InvalidHandle);
+        }
+        if pairs.is_empty() {
+            return Ok(());
+        }
+        if total_constraints < min_parallel_constraints || matches!(self.mode, GangMode::Inline) {
+            if matches!(self.mode, GangMode::Persistent) {
+                self.serial_pending = true;
+                if self.worker_id != 0 {
+                    return Ok(());
+                }
+            }
+            // SAFETY: Either single-threaded or worker 0 in a serial coalesced phase while
+            // helpers wait at the next barrier; `verified` proves all indices are in bounds.
+            unsafe {
+                let dynamic = core::slice::from_raw_parts(
+                    self.shared.states.base.cast::<UnsafeCell<T>>(),
+                    self.shared.states.len,
+                );
+                let readonly = core::slice::from_raw_parts(
+                    self.shared.read.base as *const T,
+                    self.shared.read.len,
+                );
+                let view = DisjointBodyStates { dynamic, readonly };
+                let batches = ptr.subslice_mut(range.start, range.end);
+                worker_stage(DisjointColorSlice {
+                    states: &view,
+                    pairs,
+                    batches,
+                    batch_start: 0,
+                });
+            }
+            return Ok(());
+        }
+        match self.mode {
+            GangMode::Inline => unreachable!(),
+            GangMode::Fallback(scheduler) => {
+                // SAFETY: Single caller thread delegates to verified color stage and joins.
+                unsafe {
+                    let states = self.shared.states.subslice_mut(0, self.shared.states.len);
+                    let read = core::slice::from_raw_parts(
+                        self.shared.read.base as *const T,
+                        self.shared.read.len,
+                    );
+                    let batches = ptr.subslice_mut(range.start, range.end);
+                    run_verified_color_stage_with_grain(
+                        states,
+                        read,
+                        verified,
+                        batches,
+                        total_constraints,
+                        scheduler,
+                        min_parallel_constraints,
+                        grain,
+                        worker_stage,
+                    )
+                }
+            }
+            GangMode::Persistent => {
+                let per_batch = W.max(total_constraints.div_ceil(batch_len)).max(1);
+                let chunk = grain
+                    .div_ceil(per_batch)
+                    .max(batch_len / (self.shared.workers * 4))
+                    .max(1);
+                if chunk >= batch_len {
+                    self.serial_pending = true;
+                    if self.worker_id != 0 {
+                        return Ok(());
+                    }
+                    // SAFETY: Coalesced single-chunk serial execution on worker 0.
+                    unsafe {
+                        let dynamic = core::slice::from_raw_parts(
+                            self.shared.states.base.cast::<UnsafeCell<T>>(),
+                            self.shared.states.len,
+                        );
+                        let readonly = core::slice::from_raw_parts(
+                            self.shared.read.base as *const T,
+                            self.shared.read.len,
+                        );
+                        let view = DisjointBodyStates { dynamic, readonly };
+                        let batches = ptr.subslice_mut(range.start, range.end);
+                        worker_stage(DisjointColorSlice {
+                            states: &view,
+                            pairs,
+                            batches,
+                            batch_start: 0,
+                        });
+                    }
+                    return Ok(());
+                }
+                if !self.flush_serial() {
+                    return Ok(());
+                }
+                let total_chunks = batch_len.div_ceil(chunk);
+                let slot = &self.shared.barriers[self.phase & 1];
+                {
+                    // SAFETY: `states` carries full-slice `SharedReadWrite` provenance and `read`
+                    // is immutable during this color stage; `verified` proves all dynamic indices
+                    // across `pairs` are unique and in bounds. Views end before `wait_barrier`.
+                    let view = unsafe {
+                        DisjointBodyStates {
+                            dynamic: core::slice::from_raw_parts(
+                                self.shared.states.base.cast::<UnsafeCell<T>>(),
+                                self.shared.states.len,
+                            ),
+                            readonly: core::slice::from_raw_parts(
+                                self.shared.read.base as *const T,
+                                self.shared.read.len,
+                            ),
+                        }
+                    };
+                    loop {
+                        let c = slot.next.0.fetch_add(1, Ordering::Relaxed);
+                        if c >= total_chunks {
+                            break;
+                        }
+                        let start = c * chunk;
+                        let end = start.saturating_add(chunk).min(batch_len);
+                        // SAFETY: Unique chunk `c` exclusively borrows `range.start + [start..end)`.
+                        let batches =
+                            unsafe { ptr.subslice_mut(range.start + start, range.start + end) };
+                        worker_stage(DisjointColorSlice {
+                            states: &view,
+                            pairs,
+                            batches,
+                            batch_start: start,
+                        });
+                    }
+                }
+                self.wait_barrier();
+                Ok(())
+            }
+        }
+    }
+
+    /// Runs a verified parallel color stage over `s0[range]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn for_each_color_s0<const W: usize, F>(
+        &mut self,
+        range: core::ops::Range<usize>,
+        verified: &VerifiedColorPairs<'_, W>,
+        total_constraints: usize,
+        min_parallel_constraints: usize,
+        grain: usize,
+        worker_stage: F,
+    ) -> Result<(), PhysicsError>
+    where
+        F: Fn(DisjointColorSlice<'_, T, A, W>) + Send + Sync,
+    {
+        self.run_color_slice(
+            &self.shared.s0,
+            range,
+            verified,
+            total_constraints,
+            min_parallel_constraints,
+            grain,
+            worker_stage,
+        )
+    }
+
+    /// Runs a verified parallel color stage over `s1[range]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn for_each_color_s1<const W: usize, F>(
+        &mut self,
+        range: core::ops::Range<usize>,
+        verified: &VerifiedColorPairs<'_, W>,
+        total_constraints: usize,
+        min_parallel_constraints: usize,
+        grain: usize,
+        worker_stage: F,
+    ) -> Result<(), PhysicsError>
+    where
+        F: Fn(DisjointColorSlice<'_, T, B, W>) + Send + Sync,
+    {
+        self.run_color_slice(
+            &self.shared.s1,
+            range,
+            verified,
+            total_constraints,
+            min_parallel_constraints,
+            grain,
+            worker_stage,
+        )
+    }
+
+    /// Runs a verified parallel color stage over `s2[range]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn for_each_color_s2<const W: usize, F>(
+        &mut self,
+        range: core::ops::Range<usize>,
+        verified: &VerifiedColorPairs<'_, W>,
+        total_constraints: usize,
+        min_parallel_constraints: usize,
+        grain: usize,
+        worker_stage: F,
+    ) -> Result<(), PhysicsError>
+    where
+        F: Fn(DisjointColorSlice<'_, T, C, W>) + Send + Sync,
+    {
+        self.run_color_slice(
+            &self.shared.s2,
+            range,
+            verified,
+            total_constraints,
+            min_parallel_constraints,
+            grain,
+            worker_stage,
+        )
+    }
+}
+
+/// Executes a multi-stage solver loop inside a single `TaskScheduler::scope_workers` entry on
+/// [`crate::scheduler::ResidentThreadPool`] using lightweight sense-reversing atomic barriers
+/// between stages, coalescing consecutive serial stages with zero barriers.
+///
+/// On single-worker or non-resident schedulers (such as `InlineScheduler`, `ScopedThreadScheduler`,
+/// recursive dispatches, or custom host schedulers), automatically executes deadlock-free via
+/// inline or per-stage scheduler dispatch.
+pub fn run_solver_gang<T, U, A, B, C, E, F>(
+    slices: GangSlices<'_, T, U, A, B, C, E>,
+    scheduler: &dyn TaskScheduler,
+    body: F,
+) -> Result<(), PhysicsError>
+where
+    T: Copy + Default + Send + Sync,
+    U: Send + Sync,
+    A: Send,
+    B: Send,
+    C: Send,
+    F: Fn(&mut GangWorker<'_, T, U, A, B, C, E>) -> Result<(), PhysicsError> + Sync,
+{
+    if slices.read.len() != slices.states.len() + 1 || slices.budgets.len() != slices.states.len() {
+        return Err(PhysicsError::InvalidHandle);
+    }
+    let workers = scheduler.worker_count().clamp(1, MAX_WORKERS);
+    let shared = GangShared {
+        workers,
+        barriers: [BarrierSlot::default(), BarrierSlot::default()],
+        aborted: AtomicBool::new(false),
+        states: SyncBatchPtr::from_slice(slices.states),
+        read: SyncBatchPtr::from_slice(slices.read),
+        budgets: SyncBatchPtr::from_slice(slices.budgets),
+        s0: SyncBatchPtr::from_slice(slices.s0),
+        s1: SyncBatchPtr::from_slice(slices.s1),
+        s2: SyncBatchPtr::from_slice(slices.s2),
+        extra: slices.extra as *mut E,
+    };
+    if workers <= 1 {
+        let _fp = DeterministicFpGuard::enter();
+        let mut gang = GangWorker {
+            shared: &shared,
+            mode: GangMode::Inline,
+            worker_id: 0,
+            phase: 0,
+            local_sense: [false; 2],
+            serial_pending: false,
+        };
+        return body(&mut gang);
+    }
+    #[cfg(feature = "std")]
+    {
+        struct AbortOnUnwind<'a, T, U, A, B, C, E>(&'a GangShared<T, U, A, B, C, E>, bool);
+        impl<T, U, A, B, C, E> Drop for AbortOnUnwind<'_, T, U, A, B, C, E> {
+            fn drop(&mut self) {
+                if self.1 {
+                    self.0.abort();
+                }
+            }
+        }
+        let ran_persistent = AtomicBool::new(false);
+        struct ResultSlot(UnsafeCell<Result<(), PhysicsError>>);
+        // SAFETY: Only worker 0 (the calling thread) writes `ResultSlot`, strictly before
+        // `scope_workers` returns.
+        unsafe impl Sync for ResultSlot {}
+        impl ResultSlot {
+            unsafe fn write(&self, res: Result<(), PhysicsError>) {
+                // SAFETY: Exclusive write by worker 0 before `scope_workers` joins.
+                unsafe {
+                    *self.0.get() = res;
+                }
+            }
+        }
+        let result_slot = ResultSlot(UnsafeCell::new(Ok(())));
+
+        scheduler.scope_workers(TaskKind::SolverGang, workers, &|worker_id| {
+            if resident::active_gang_workers() != workers {
+                return;
+            }
+            if worker_id == 0 {
+                ran_persistent.store(true, Ordering::Relaxed);
+            }
+            let mut guard = AbortOnUnwind(&shared, true);
+            let mut gang = GangWorker {
+                shared: &shared,
+                mode: GangMode::Persistent,
+                worker_id,
+                phase: 0,
+                local_sense: [false; 2],
+                serial_pending: false,
+            };
+            let res = body(&mut gang);
+            if res.is_err() {
+                shared.abort();
+            } else {
+                // Ensure any trailing serial work on worker 0 completes before gang exit.
+                gang.flush_serial();
+            }
+            if worker_id == 0 {
+                // SAFETY: Exclusive write by worker 0 before `scope_workers` joins.
+                unsafe {
+                    result_slot.write(res);
+                }
+            }
+            guard.1 = false;
+        });
+        if ran_persistent.load(Ordering::Relaxed) {
+            return result_slot.0.into_inner();
+        }
+    }
+    let mut gang = GangWorker {
+        shared: &shared,
+        mode: GangMode::Fallback(scheduler),
+        worker_id: 0,
+        phase: 0,
+        local_sense: [false; 2],
+        serial_pending: false,
+    };
+    body(&mut gang)
+}
+
 // The callback borrows solver scratch. Keep lifetime erasure and the entire join protocol
 // private together so safe callers cannot retain a callback or forge a completion.
 #[cfg(feature = "std")]
@@ -704,10 +1579,22 @@ pub(crate) mod resident {
         solver: bool,
     }
     use core::{
-        cell::UnsafeCell,
+        cell::{Cell, UnsafeCell},
         hint::spin_loop,
         sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     };
+    std::thread_local! {
+        static ACTIVE_GANG: Cell<usize> = const { Cell::new(0) };
+    }
+    struct GangGuard(usize);
+    impl Drop for GangGuard {
+        fn drop(&mut self) {
+            ACTIVE_GANG.with(|c| c.set(self.0));
+        }
+    }
+    pub(crate) fn active_gang_workers() -> usize {
+        ACTIVE_GANG.with(Cell::get)
+    }
 
     // The publisher and waiters use the same lock when parking. Sequentially
     // consistent registration and recheck prevent a lost notification even
@@ -780,6 +1667,12 @@ pub(crate) mod resident {
             // SAFETY: The dispatcher's stack borrow survives the join, including unwind.
             let callback = unsafe { &*job.callback };
             let _fp = DeterministicFpGuard::enter();
+            let gang_size = if job.stride > 1 && job.count == job.stride {
+                job.stride
+            } else {
+                0
+            };
+            let _gang = GangGuard(ACTIVE_GANG.with(|c| c.replace(gang_size)));
             for i in (worker..job.count).step_by(job.stride) {
                 callback(i);
             }
@@ -802,7 +1695,13 @@ pub(crate) mod resident {
             if let Some(job) = unsafe { *shared.job.get() } {
                 // Adjacent solver colors arrive in bursts. Bound spinning so an
                 // idle pool returns to sleep after the last color.
-                spins = if job.solver && !cfg!(miri) { 2048 } else { 480 };
+                spins = if cfg!(miri) {
+                    0
+                } else if job.solver {
+                    4096
+                } else {
+                    480
+                };
                 execute(worker, shared, job);
             }
             if shared.remaining.value.fetch_sub(1, Ordering::SeqCst) == 1 {
@@ -872,7 +1771,14 @@ pub(crate) mod resident {
                 ready.notify();
             }
             execute(0, shared, job);
-            shared.remaining.wait(480, |v| v != 0);
+            let wait_spins = if cfg!(miri) {
+                0
+            } else if solver {
+                4096
+            } else {
+                480
+            };
+            shared.remaining.wait(wait_spins, |v| v != 0);
             // SAFETY: Acquire of zero joins the release sequence of every helper.
             unsafe {
                 *shared.job.get() = None;
@@ -1227,5 +2133,203 @@ mod tests {
             ),
             Err(PhysicsError::InvalidHandle)
         );
+    }
+
+    #[test]
+    fn verified_color_table_caches_and_invalidates_cleanly() {
+        let mut verifier = DisjointVerifier::default();
+        let mut table = VerifiedColorTable::<2>::default();
+        table
+            .rebuild(|indices| {
+                indices.clear();
+                indices.push(([encode_dynamic_state(0), encode_dynamic_state(1)], [0; 2]));
+                indices.push(([encode_dynamic_state(2), 0], [0; 2]));
+                // Overflow stage with duplicate dynamic index 0 (not verified).
+                indices.push(([encode_dynamic_state(0), 0], [0; 2]));
+                Ok(())
+            })
+            .unwrap();
+        assert!(!table.is_valid_for(3, 1));
+        assert!(table.stage_proof(0).is_none());
+
+        table
+            .verify_stages(3, 1, &[(0, 2, true), (2, 3, false)], &mut verifier)
+            .unwrap();
+        assert!(table.is_valid_for(3, 1));
+        assert!(!table.is_valid_for(4, 1));
+        assert!(table.stage_proof(1).is_none());
+
+        let proof = table.stage_proof(0).unwrap();
+        assert_eq!(proof.pairs().len(), 2);
+        let mut dynamic = [0u32; 3];
+        let mut batches = [0u32; 2];
+        #[cfg(feature = "std")]
+        let sched = crate::scheduler::ResidentThreadPool::new(2);
+        #[cfg(not(feature = "std"))]
+        let sched = crate::scheduler::InlineScheduler;
+        run_verified_color_stage(
+            &mut dynamic,
+            &[7],
+            &proof,
+            &mut batches,
+            3,
+            &sched,
+            1,
+            |mut s| {
+                s.for_each_batch(|b, a, r| {
+                    *b += 1;
+                    for i in 0..2 {
+                        a[i] += r[i];
+                    }
+                });
+            },
+        )
+        .unwrap();
+        assert_eq!(dynamic, [7, 7, 7]);
+        assert_eq!(batches, [1, 1]);
+
+        // Rebuilding with duplicate index fails verification and clears validity.
+        table
+            .rebuild(|indices| {
+                indices[1] = ([encode_dynamic_state(0), 0], [0; 2]);
+                Ok(())
+            })
+            .unwrap();
+        assert!(!table.is_valid_for(3, 1));
+        assert_eq!(
+            table.verify_stages(3, 1, &[(0, 2, true)], &mut verifier),
+            Err(PhysicsError::InvalidHandle)
+        );
+        assert!(!table.is_valid_for(3, 1));
+        assert!(table.stage_proof(0).is_none());
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn persistent_solver_gang_is_miri_clean_and_panic_safe() {
+        use crate::scheduler::{InlineScheduler, ResidentThreadPool, ScopedThreadScheduler};
+        let mut verifier = DisjointVerifier::default();
+        // 8 batches of width 2 = 16 disjoint dynamic bodies in color 0, and 4 batches in color 1.
+        let mut pairs0 = Vec::new();
+        for b in 0..8u32 {
+            let base = b * 4;
+            pairs0.push((
+                [encode_dynamic_state(base), encode_dynamic_state(base + 2)],
+                [
+                    encode_dynamic_state(base + 1),
+                    encode_dynamic_state(base + 3),
+                ],
+            ));
+        }
+        let pairs1 = [
+            ([0; 2], [encode_dynamic_state(0), encode_dynamic_state(4)]),
+            ([0; 2], [encode_dynamic_state(8), encode_dynamic_state(12)]),
+        ];
+        let p0 = verifier.verify_into_batch_view(32, 33, &pairs0).unwrap();
+        let p1 = verifier.verify_into_batch_view(32, 33, &pairs1).unwrap();
+
+        let run_with = |sched: &dyn TaskScheduler| {
+            let mut states = vec![0u32; 32];
+            let mut read = vec![0u32; 33];
+            let mut budgets = vec![1u32; 32];
+            let mut s0 = vec![10u32; 10];
+            let mut s1 = vec![0u32; 4];
+            let mut s2 = vec![0u32; 2];
+            let mut extra = 0usize;
+            run_solver_gang(
+                GangSlices {
+                    states: &mut states,
+                    read: &mut read,
+                    budgets: &mut budgets,
+                    s0: &mut s0,
+                    s1: &mut s1,
+                    s2: &mut s2,
+                    extra: &mut extra,
+                },
+                sched,
+                |gang| {
+                    for step in 0..3u32 {
+                        gang.for_each_dense_tri(4, |base, st, bg, mirror| {
+                            for (i, ((v, b), m)) in st.iter_mut().zip(bg).zip(mirror).enumerate() {
+                                *v += *b + step;
+                                *m = (base + i) as u32;
+                            }
+                        })?;
+                        // Parallel color stage over s0[0..8]
+                        gang.for_each_color_s0(0..8, &p0, 16, 1, 2, |mut slice| {
+                            slice.for_each_batch(|batch, a, b| {
+                                for i in 0..2 {
+                                    a[i] += *batch;
+                                    b[i] += *batch;
+                                }
+                                *batch += 1;
+                            });
+                        })?;
+                        // Two consecutive serial stages coalesce with zero barrier in between.
+                        gang.serial(|st, _, _, _, _, _, ex| {
+                            st[0] += 1;
+                            *ex += 1;
+                            Ok(())
+                        })?;
+                        gang.for_each_color_s0(8..10, &p1, 4, 100, 2, |mut slice| {
+                            slice.for_each_batch_b_only(|batch, b| {
+                                for item in b.iter_mut() {
+                                    *item += 2;
+                                }
+                                *batch += 1;
+                            });
+                        })?;
+                        // Dense refresh stage reading budgets & mutating s0
+                        gang.for_each_dense_s0(2, |bg, batches| {
+                            for b in batches {
+                                *b += bg[0];
+                            }
+                        })?;
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+            (states, read, s0, extra)
+        };
+
+        let expected = run_with(&InlineScheduler);
+        assert_eq!(run_with(&ScopedThreadScheduler::new(4)), expected);
+        let pool = ResidentThreadPool::new(4);
+        assert_eq!(run_with(&pool), expected);
+
+        // Verify worker panic propagates cleanly without hanging peer workers.
+        let mut states = vec![0u32; 32];
+        let mut read = vec![0u32; 33];
+        let mut budgets = vec![1u32; 32];
+        let mut s0 = vec![0u32; 8];
+        let mut s1 = vec![0u32; 0];
+        let mut s2 = vec![0u32; 0];
+        let mut extra = ();
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = run_solver_gang(
+                GangSlices {
+                    states: &mut states,
+                    read: &mut read,
+                    budgets: &mut budgets,
+                    s0: &mut s0,
+                    s1: &mut s1,
+                    s2: &mut s2,
+                    extra: &mut extra,
+                },
+                &pool,
+                |gang| {
+                    gang.for_each_dense_tri(4, |base, _, _, _| {
+                        if base == 8 {
+                            panic!("synthetic worker panic");
+                        }
+                    })?;
+                    gang.for_each_dense_s0(2, |_, _| {})
+                },
+            );
+        }));
+        assert!(panic.is_err());
+        // Pool remains reusable after a gang panic.
+        assert_eq!(run_with(&pool), expected);
     }
 }
