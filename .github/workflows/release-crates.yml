@@ -115,8 +115,9 @@ jobs:
             jq -e '((.crates | length) == 13 and .crates[0] == "verim" and .crates[-1] == "baryx") or ((.crates | length) == 12 and (.crates | index("verim") == null) and .crates[-1] == "baryx")' "$RUNNER_TEMP/plan.json"
           fi
 
-      # Verify sources together before packaging to support unpublished path dependencies.
-      - name: Check all features and assemble target crate(s), including on dry runs
+      # Verify sources together before packaging to support unpublished path dependencies,
+      # and preflight any decoupled crates.io external dependencies before tag reservation.
+      - name: Check all features, external deps and assemble target crate(s), including on dry runs
         env:
           RELEASE_SCOPE: ${{ steps.bind.outputs.scope }}
         shell: bash
@@ -124,11 +125,11 @@ jobs:
           if [[ "$RELEASE_SCOPE" == "verim" ]]; then
             cargo check --locked -p verim --all-features
             cargo check --locked -p verim --no-default-features
-            cargo package --locked -p verim --no-verify
           else
             cargo check --locked --workspace --all-features
-            cargo package --locked --workspace --no-verify
           fi
+          python3 tools/publish.py --tag "$RELEASE_TAG" --check-external-deps --index-timeout 60
+          python3 tools/publish.py --tag "$RELEASE_TAG" --package-only --publish-timeout 300
 
   publish-crates:
     needs: validate
@@ -218,3 +219,4 @@ jobs:
           name: ${{ inputs.tag }}
           body_path: ${{ runner.temp }}/release-notes.md
           prerelease: ${{ contains(needs.validate.outputs.version, '-') }}
+          make_latest: ${{ needs.validate.outputs.scope != 'verim' && !contains(needs.validate.outputs.version, '-') && 'true' || 'false' }}

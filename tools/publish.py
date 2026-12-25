@@ -2,6 +2,7 @@
 """Plan, publish and verify the Baryx workspace or standalone verim on crates.io (Python 3.9+)."""
 
 import argparse
+import functools
 import hashlib
 import json
 import os
@@ -26,7 +27,7 @@ SEMVER_RE = re.compile(
     rf"^(?P<major>{_NUM})\.(?P<minor>{_NUM})\.(?P<patch>{_NUM})(?:-(?P<pre>{_PRE}(?:\.{_PRE})*))?(?:\+[0-9A-Za-z.-]+)?$"
 )
 COMP_RE = re.compile(
-    r"^(?P<op>\^|~|>=|<=|=|>|<)?\s*(?P<major>0|[1-9][0-9]*)(?:\.(?P<minor>0|[1-9][0-9]*)(?:\.(?P<patch>0|[1-9][0-9]*))?)?(?:-(?P<pre>[0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$"
+    r"^(?P<op>\^|~|>=|<=|=|>|<)?\s*(?P<major>0|[1-9][0-9]*)(?:\.(?P<minor>\*|x|X|0|[1-9][0-9]*)(?:\.(?P<patch>\*|x|X|0|[1-9][0-9]*))?)?(?:-(?P<pre>[0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$"
 )
 
 
@@ -97,16 +98,33 @@ def compare_semver(a, b):
 
 def _parse_comparator(clause):
     clause = clause.strip()
-    if clause == "*":
+    if clause in ("*", "x", "X"):
         return None
     match = COMP_RE.fullmatch(clause)
     if not match:
         raise ValueError(f"Unsupported SemVer requirement comparator: {clause!r}")
-    op = match.group("op") or "^"
+    op = match.group("op")
     major = int(match.group("major"))
-    minor = int(match.group("minor")) if match.group("minor") is not None else None
-    patch = int(match.group("patch")) if match.group("patch") is not None else None
+    minor_raw = match.group("minor")
+    patch_raw = match.group("patch")
     pre_raw = match.group("pre")
+
+    is_wild_minor = minor_raw in ("*", "x", "X")
+    is_wild_patch = patch_raw in ("*", "x", "X")
+    if is_wild_minor or is_wild_patch:
+        if op not in (None, "=") or pre_raw is not None:
+            raise ValueError(f"Unsupported wildcard SemVer comparator: {clause!r}")
+        if is_wild_minor:
+            if patch_raw is not None and not is_wild_patch:
+                raise ValueError(f"Unsupported wildcard SemVer comparator: {clause!r}")
+            return "=", major, None, None, ()
+        return "=", major, int(minor_raw), None, ()
+
+    op = op or "^"
+    minor = int(minor_raw) if minor_raw is not None else None
+    patch = int(patch_raw) if patch_raw is not None else None
+    if pre_raw is not None and (minor is None or patch is None):
+        raise ValueError(f"Unsupported partial prerelease comparator: {clause!r}")
     pre = () if pre_raw is None else tuple(
         (0, int(part)) if part.isdigit() else (1, part)
         for part in pre_raw.split(".")
@@ -115,51 +133,74 @@ def _parse_comparator(clause):
 
 
 def _comparator_matches(ver, comp):
+    """Match Rust `semver::Comparator` semantics exactly, including partial/wildcard & prerelease bounds."""
     if comp is None:
         return True
     op, major, minor, patch, pre = comp
     lo = (major, minor or 0, patch or 0, pre)
 
     if op == "=":
-        if minor is None:
-            return ver[0] == major and not ver[3]
-        if patch is None:
-            return ver[:2] == (major, minor) and not ver[3]
-        return compare_semver(ver, lo) == 0
+        if ver[0] != major:
+            return False
+        if minor is not None and ver[1] != minor:
+            return False
+        if patch is not None:
+            return ver[2] == patch and ver[3] == pre
+        return True
     if op == ">":
+        if ver[0] != major:
+            return ver[0] > major
         if minor is None:
-            return compare_semver(ver, (major + 1, 0, 0, ())) >= 0
+            return False
+        if ver[1] != minor:
+            return ver[1] > minor
         if patch is None:
-            return compare_semver(ver, (major, minor + 1, 0, ())) >= 0
+            return False
         return compare_semver(ver, lo) > 0
     if op == ">=":
         return compare_semver(ver, lo) >= 0
     if op == "<":
+        if ver[0] != major:
+            return ver[0] < major
+        if minor is None:
+            return False
+        if ver[1] != minor:
+            return ver[1] < minor
+        if patch is None:
+            return False
         return compare_semver(ver, lo) < 0
     if op == "<=":
+        if ver[0] != major:
+            return ver[0] < major
         if minor is None:
-            return compare_semver(ver, (major + 1, 0, 0, ())) < 0
+            return True
+        if ver[1] != minor:
+            return ver[1] < minor
         if patch is None:
-            return compare_semver(ver, (major, minor + 1, 0, ())) < 0
+            return True
         return compare_semver(ver, lo) <= 0
     if op == "~":
-        if minor is None:
-            hi = (major + 1, 0, 0, ())
-        else:
-            hi = (major, minor + 1, 0, ())
-        return compare_semver(ver, lo) >= 0 and compare_semver(ver, hi) < 0
+        if compare_semver(ver, lo) < 0:
+            return False
+        if ver[0] != major:
+            return False
+        if minor is not None and ver[1] != minor:
+            return False
+        return True
     if op == "^":
+        if compare_semver(ver, lo) < 0:
+            return False
+        if ver[0] != major:
+            return False
+        if minor is None:
+            return True
         if major > 0:
-            hi = (major + 1, 0, 0, ())
-        elif minor is None:
-            hi = (1, 0, 0, ())
-        elif minor > 0:
-            hi = (0, minor + 1, 0, ())
-        elif patch is None:
-            hi = (0, 1, 0, ())
-        else:
-            hi = (0, 0, patch + 1, ())
-        return compare_semver(ver, lo) >= 0 and compare_semver(ver, hi) < 0
+            return True
+        if ver[1] != minor:
+            return False
+        if patch is None or minor > 0:
+            return True
+        return ver[2] == patch
     raise ValueError(f"Unknown comparator operator: {op!r}")
 
 
@@ -395,7 +436,7 @@ def visible_requirement(name, reqs, timeout):
                         matched.append(vers)
             if not matched:
                 return None
-            matched.sort(key=parse_semver)
+            matched.sort(key=functools.cmp_to_key(lambda a, b: compare_semver(parse_semver(a), parse_semver(b))))
             return matched[-1]
     except HTTPError as error:
         if error.code == 404:
@@ -523,6 +564,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--plan-only", action="store_true")
+    mode.add_argument("--check-external-deps", action="store_true")
+    mode.add_argument("--package-only", action="store_true")
     mode.add_argument("--check-changelog", metavar="VERSION")
     mode.add_argument("--extract-notes", metavar="VERSION")
     mode.add_argument("--verify-published", action="store_true")
@@ -578,6 +621,30 @@ def main():
         if plan.external_reqs:
             payload["external_dependencies"] = plan.external_reqs
         print(json.dumps(payload, indent=2))
+        return
+
+    if args.check_external_deps:
+        if plan.external_reqs:
+            resolved = check_external_requirements(
+                plan.external_reqs, time.monotonic() + args.index_timeout, args.poll_interval
+            )
+            for dep_name, dep_ver in resolved.items():
+                print(
+                    f"Verified published dependency {dep_name} {dep_ver} satisfies {plan.external_reqs[dep_name]}"
+                )
+        else:
+            print("No external decoupled workspace dependencies to check.")
+        return
+
+    if args.package_only:
+        if scope == "all" and plan.external_reqs:
+            raise ValueError(
+                f"Workspace has decoupled verim ({plan.verim_version}) vs Baryx ({plan.version}); "
+                "specify --scope baryx, --scope verim, or --tag to package"
+            )
+        checksums = release_checksums(args, plan)
+        for name in plan.order:
+            print(f"{checksums[name]}  {name}-{plan.version}.crate")
         return
 
     if scope == "all" and plan.external_reqs:
@@ -671,6 +738,16 @@ class PublishTests(unittest.TestCase):
         self.assertFalse(semver_matches("0.2.9", "^0.3.0"))
         self.assertFalse(semver_matches("0.3.1-rc.1", "^0.3.0"))
         self.assertTrue(semver_matches("0.3.1-rc.2", "^0.3.1-rc.1"))
+        # Compound prerelease must not cross caret/tilde minor/major boundaries.
+        self.assertFalse(semver_matches("0.4.0-rc.1", "^0.3.0, <0.4.0-rc.2"))
+        self.assertFalse(semver_matches("0.4.0-rc.1", "~0.3.0, <0.4.0-rc.2"))
+        self.assertFalse(semver_matches("2.0.0-rc.1", "^1.2.3, <2.0.0-rc.2"))
+        # Partial wildcards supported by Cargo.
+        self.assertTrue(semver_matches("0.3.5", "0.3.*"))
+        self.assertFalse(semver_matches("0.4.0", "0.3.*"))
+        self.assertTrue(semver_matches("1.9.4", "1.*"))
+        self.assertFalse(semver_matches("2.0.0", "1.*"))
+        self.assertTrue(semver_matches("1.2.7", "1.2.x"))
         self.assertTrue(semver_matches("1.5.2", "^1.2.3"))
         self.assertFalse(semver_matches("2.0.0", "^1.2.3"))
         self.assertTrue(semver_matches("0.3.4", ">=0.3.0, <0.4.0"))
@@ -726,6 +803,16 @@ class PublishTests(unittest.TestCase):
         with patch(__name__ + ".urlopen", return_value=BytesIO(yanked_only)):
             with self.assertRaisesRegex(RuntimeError, "does not satisfy"):
                 check_external_requirements({"verim": ["^0.3.0"]}, time.monotonic() + 1, 0)
+
+        # Stable release must sort strictly higher than prereleases of the same triple.
+        mixed_pre = "\n".join([
+            json.dumps({"name": "verim", "vers": "0.4.0", "yanked": False}),
+            json.dumps({"name": "verim", "vers": "0.4.0-rc.1", "yanked": False}),
+            json.dumps({"name": "verim", "vers": "0.4.0-rc.2", "yanked": False}),
+        ]).encode()
+        with patch(__name__ + ".urlopen", return_value=BytesIO(mixed_pre)):
+            resolved = check_external_requirements({"verim": ["^0.4.0-rc.1"]}, time.monotonic() + 1, 0)
+            self.assertEqual(resolved, {"verim": "0.4.0"})
 
     def test_changelog_extraction_for_baryx_and_verim(self):
         baryx_notes = release_notes("0.3.0", scope="baryx")
