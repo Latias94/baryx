@@ -267,9 +267,11 @@ fn warmed_v04_features_do_not_allocate() {
     );
     let mut body = BodyDesc3d::dynamic_at(Vec3::Y * 0.66);
     body.enable_sleep = false;
+    body.linear_velocity = Vec3::Z * 6.0;
     let id = spawn(body, Vec3::new(0.8, 0.2, 1.45), 1200.0);
     let mut trailer_body = BodyDesc3d::dynamic_at(Vec3::new(0.0, 0.66, -3.8));
     trailer_body.enable_sleep = false;
+    trailer_body.linear_velocity = Vec3::Z * 6.0;
     let trailer_id = spawn(trailer_body, Vec3::new(0.75, 0.2, 1.5), 600.0);
     let wheels = [(-0.82, 1.25), (0.82, 1.25), (-0.82, -1.25), (0.82, -1.25)]
         .into_iter()
@@ -358,4 +360,28 @@ fn warmed_v04_features_do_not_allocate() {
         step_once(tick);
     }
     assert_eq!(COUNTER.counts(), before);
+
+    // Also verify `step_with_stage_hooks` (which captures and recycles a reusable full
+    // `Snapshot<P>` for atomic multi-vehicle rollback) allocates zero bytes in steady state.
+    let mut stage_step = |tick: usize| {
+        let cmd = VehicleInput {
+            throttle: if tick % 20 < 12 { 0.7 } else { 0.0 },
+            brake: if tick % 20 >= 12 { 0.8 } else { 0.0 },
+            steer: 0.2,
+            ..Default::default()
+        };
+        trailer
+            .prepare_step(&mut w, 1.0 / 60.0, VehicleInput::default())
+            .unwrap();
+        car.step_with_stage_hooks(&mut w, 1.0 / 60.0, cmd, &mut assist)
+            .unwrap();
+    };
+    for tick in 0..40 {
+        stage_step(tick);
+    }
+    let before_stage = COUNTER.counts();
+    for tick in 40..120 {
+        stage_step(tick);
+    }
+    assert_eq!(COUNTER.counts(), before_stage);
 }

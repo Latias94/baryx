@@ -232,19 +232,27 @@ impl Default for TireSettings {
 
 /// Aerodynamic drag and downforce settings applied to a vehicle chassis.
 ///
+/// Drag acts through the chassis center of mass with implicit stability clamping so velocity
+/// asymptotically decays toward zero without overshooting or reversing. Downforce acts at
+/// [`Self::pressure_center_local`] in chassis-local transform coordinates (relative to the body
+/// origin, so an offset-COM chassis receives the physical pitching/rolling moment even when
+/// `pressure_center_local == Vec3::ZERO`).
+///
 /// Disabled by default (`drag_coefficient = 0.0`, `downforce_coefficient = 0.0`) so existing
 /// simulations and golden hashes remain bit-identical.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AeroSettings {
-    /// Dimensionless drag coefficient `C_D >= 0.0`. Zero disables aerodynamic drag.
+    /// Dimensionless drag coefficient `C_D >= 0.0` (applied at chassis COM). Zero disables drag.
     pub drag_coefficient: f32,
-    /// Dimensionless downforce coefficient `C_L >= 0.0`. Zero disables aerodynamic downforce.
+    /// Dimensionless downforce coefficient `C_L >= 0.0` (applied at `pressure_center_local`).
+    /// Zero disables aerodynamic downforce.
     pub downforce_coefficient: f32,
     /// Reference frontal area `A` in m² (`>= 0.0`, default `2.2`).
     pub frontal_area: f32,
     /// Air density `rho` in kg/m³ (`>= 0.0`, default `1.225`).
     pub air_density: f32,
-    /// Aerodynamic center of pressure in chassis-local metres (default `Vec3::ZERO`).
+    /// Aerodynamic downforce center of pressure in chassis-local body-origin metres
+    /// (default `Vec3::ZERO`).
     pub pressure_center_local: Vec3,
 }
 

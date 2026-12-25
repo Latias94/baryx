@@ -322,21 +322,36 @@ impl CornerExt {
     }
 
     fn read<I: Iterator<Item = u32>>(reader: &mut Reader<I>) -> Result<(Self, f32)> {
-        let ext = Self {
-            rubble_attenuation: reader.scalar()?,
-            custom_tire_active: reader.scalar()?,
-            custom_long_impulse: reader.scalar()?,
-            custom_lat_impulse: reader.scalar()?,
-            custom_ref_suspension_impulse: reader.scalar()?,
-            custom_aligning_torque: reader.scalar()?,
+        let mut canonical = || -> Result<(u32, f32)> {
+            let raw = reader.word()?;
+            let val = f32::from_bits(raw);
+            finite(val.is_finite())?;
+            require(raw == bits(val))?;
+            Ok((raw, val))
         };
-        let aligning_torque = reader.scalar()?;
+        let (_, rubble_attenuation) = canonical()?;
+        let (_, custom_tire_active) = canonical()?;
+        let (long_bits, custom_long_impulse) = canonical()?;
+        let (lat_bits, custom_lat_impulse) = canonical()?;
+        let (ref_bits, custom_ref_suspension_impulse) = canonical()?;
+        let (custom_mz_bits, custom_aligning_torque) = canonical()?;
+        let (_, aligning_torque) = canonical()?;
+        let ext = Self {
+            rubble_attenuation,
+            custom_tire_active,
+            custom_long_impulse,
+            custom_lat_impulse,
+            custom_ref_suspension_impulse,
+            custom_aligning_torque,
+        };
         require(
             (0.0..=1.0).contains(&ext.rubble_attenuation)
                 && (ext.custom_tire_active == 0.0 || ext.custom_tire_active == 1.0)
                 && ext.custom_long_impulse >= 0.0
                 && ext.custom_lat_impulse >= 0.0
-                && ext.custom_ref_suspension_impulse >= 0.0,
+                && ext.custom_ref_suspension_impulse >= 0.0
+                && (ext.custom_tire_active == 1.0
+                    || (long_bits == 0 && lat_bits == 0 && ref_bits == 0 && custom_mz_bits == 0)),
         )?;
         Ok((ext, aligning_torque))
     }
@@ -783,6 +798,7 @@ impl<P: WorldPos3> WorldExtension for VehicleExtension<P> {
         let with_ext = if bytes.len() == base_len {
             false
         } else if bytes.len() == base_len + ext_len {
+            require(bytes[base_len..].iter().any(|&b| b != 0))?;
             true
         } else {
             return Err(PhysicsError::InvalidParameter);
@@ -947,5 +963,74 @@ impl<I: Iterator<Item = u32>> Reader<I> {
                 && wheel.suspension_force >= 0.0,
         )?;
         Ok(wheel)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_extension() -> VehicleExtension<Vec3> {
+        let shared = Arc::new(SharedState::new(7, [0xA5; 32], 5, 2, Controls::Car));
+        let frame = Frame::<Vec3>::new(850.0);
+        shared.store(&frame);
+        VehicleExtension(shared)
+    }
+
+    #[test]
+    fn restore_tier1_rejects_noncanonical_ext_tails_and_inactive_custom_fields() {
+        let mut ext = test_extension();
+        let mut base = Vec::new();
+        ext.capture_tier1(&mut base);
+        let ext_len = ext.0.ext_byte_len();
+
+        // 1. Non-canonical all-zero extension tail must be rejected.
+        let mut all_zero_tail = base.clone();
+        all_zero_tail.resize(base.len() + ext_len, 0);
+        assert_eq!(
+            ext.restore_tier1(&all_zero_tail),
+            Err(PhysicsError::InvalidParameter)
+        );
+
+        // 2. Non-canonical -0.0 or subnormal in aligning_torque word must be rejected.
+        for bad_word in [(-0.0f32).to_bits(), (1.0e-30f32).to_bits()] {
+            let mut payload = all_zero_tail.clone();
+            let off = base.len() + (EXT_WHEEL_WORDS - 1) * 4;
+            payload[off..off + 4].copy_from_slice(&bad_word.to_le_bytes());
+            assert_eq!(
+                ext.restore_tier1(&payload),
+                Err(PhysicsError::InvalidParameter)
+            );
+        }
+
+        // 3. When custom_tire_active == 0.0, any non-zero, -0.0, or subnormal custom_* field
+        //    must be rejected even when aligning_torque is valid and non-zero.
+        for field_word in 2..=5usize {
+            for bad_word in [
+                1.0f32.to_bits(),
+                (-0.0f32).to_bits(),
+                (1.0e-30f32).to_bits(),
+            ] {
+                let mut payload = all_zero_tail.clone();
+                let off = base.len() + field_word * 4;
+                payload[off..off + 4].copy_from_slice(&bad_word.to_le_bytes());
+                let mz_off = base.len() + (EXT_WHEEL_WORDS - 1) * 4;
+                payload[mz_off..mz_off + 4].copy_from_slice(&12.5f32.to_bits().to_le_bytes());
+                assert_eq!(
+                    ext.restore_tier1(&payload),
+                    Err(PhysicsError::InvalidParameter),
+                    "field {field_word} with bits {bad_word:#x} should be rejected"
+                );
+            }
+        }
+
+        // 4. Canonical non-zero aligning_torque with all custom_* == +0.0 round-trips identically.
+        let mut valid = all_zero_tail;
+        let mz_off = base.len() + (EXT_WHEEL_WORDS - 1) * 4;
+        valid[mz_off..mz_off + 4].copy_from_slice(&12.5f32.to_bits().to_le_bytes());
+        ext.restore_tier1(&valid).unwrap();
+        let mut reencoded = Vec::new();
+        ext.capture_tier1(&mut reencoded);
+        assert_eq!(reencoded, valid);
     }
 }

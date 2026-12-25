@@ -160,16 +160,23 @@ pub fn attach_trailer_hitch<P: WorldPos3 + 'static>(
 }
 
 /// Couples a tractor [`VehicleController3d`] and a towed trailer [`VehicleController3d`] via
-/// [`attach_trailer_hitch`] and excludes each chassis from the other controller's wheel probes.
+/// [`attach_trailer_hitch`] and appends each chassis to the other controller's excluded wheel-probe
+/// body list (preserving and deduplicating existing exclusions, and preflighting capacity before
+/// creating the joint).
 pub fn couple_trailer_controllers<P: WorldPos3 + 'static>(
     world: &mut World3dCore<P>,
     tractor: &mut VehicleController3d<P>,
     trailer: &mut VehicleController3d<P>,
     desc: TrailerHitchDesc3d,
 ) -> Result<JointId> {
+    let _fp = DeterministicFpGuard::enter();
+    require(tractor.chassis() != trailer.chassis())?;
+    desc.validate()?;
+    let tractor_excluded = tractor.plan_excluded_with(trailer.chassis())?;
+    let trailer_excluded = trailer.plan_excluded_with(tractor.chassis())?;
     let joint = attach_trailer_hitch(world, tractor.chassis(), trailer.chassis(), desc)?;
-    tractor.set_excluded_bodies(&[trailer.chassis()])?;
-    trailer.set_excluded_bodies(&[tractor.chassis()])?;
+    tractor.store_excluded_bodies(tractor_excluded)?;
+    trailer.store_excluded_bodies(trailer_excluded)?;
     Ok(joint)
 }
 

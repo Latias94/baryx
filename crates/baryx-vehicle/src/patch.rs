@@ -342,14 +342,22 @@ impl Probe {
             let (comb_long, comb_lat) = combiner.combine(&contact);
             finite(comb_long.is_finite() && comb_lat.is_finite())?;
             require(comb_long >= 0.0 && comb_lat >= 0.0)?;
-            let avg = flush_subnormal_f32(0.5 * (comb_long + comb_lat));
+            let avg =
+                flush_subnormal_f32((0.5 * (f64::from(comb_long) + f64::from(comb_lat))) as f32);
             let g = [
                 flush_subnormal_f32(comb_long * context.grip[0]),
                 flush_subnormal_f32(comb_lat * context.grip[1]),
             ];
+            let max_mu = max_f32(max_f32(comb_long, comb_lat), max_f32(g[0], g[1]));
+            let nominal_load = f64::from(max_zero_f32(suspension.preload))
+                + f64::from(rates.stiffness) * f64::from(suspension.max_length);
+            let load_scale = max_f64(f64::from(max_zero_f32(load)), min_f64(nominal_load, 1.0e6));
             finite(
-                (max_f32(comb_long, comb_lat) * (max_zero_f32(load) * context.dt)).is_finite()
-                    && g.iter().all(|v| v.is_finite()),
+                avg.is_finite()
+                    && g.iter().all(|v| v.is_finite())
+                    && ((f64::from(max_mu) * load_scale) as f32).is_finite()
+                    && ((f64::from(max_mu) * (load_scale * f64::from(context.dt))) as f32)
+                        .is_finite(),
             )?;
             (avg, g)
         } else {
@@ -519,22 +527,8 @@ pub(crate) struct Patch {
     pub speed: Vec2,
 }
 impl Patch {
-    pub fn new(
-        c: Corner,
-        chassis: Mobility,
-        n: Vec3,
-        radius: f32,
-        inertia: f32,
-        support_scale: f32,
-    ) -> Self {
-        let response = |dir| {
-            if support_scale == 1.0 {
-                chassis.response(c.arm, dir) + c.ground.response(c.ground_arm, dir)
-            } else {
-                chassis.response(c.arm, dir)
-                    + c.ground.response(c.ground_arm, dir) * (support_scale * support_scale)
-            }
-        };
+    pub fn new(c: Corner, chassis: Mobility, n: Vec3, radius: f32, inertia: f32) -> Self {
+        let response = |dir| chassis.response(c.arm, dir) + c.ground.response(c.ground_arm, dir);
         let xx = f64::from(max_zero_f32(c.forward.dot(response(c.forward))));
         let xy = f64::from(c.right.dot(response(c.forward)));
         let yy = f64::from(max_zero_f32(c.right.dot(response(c.right))));
@@ -568,12 +562,13 @@ impl Patch {
         push: bool,
         limit: f32,
         compliance: f32,
+        damping_scale: f32,
         max_normal_impulse: f32,
     ) -> f32 {
         let old = self.normal();
         let k = self.normal_inverse;
         let free = speed - old * k;
-        let damper = if speed < 0. { c.bump } else { c.rebound };
+        let damper = (if speed < 0. { c.bump } else { c.rebound }) * damping_scale;
         let d = (damper + c.stiffness * h) * h / c.alignment;
         let load = c.load - c.stiffness * self.travel + transfer;
         self.spring = max_zero_f32((load * h / c.alignment - d * free) / (1. + d * k));

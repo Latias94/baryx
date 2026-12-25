@@ -429,7 +429,11 @@ impl Default for AbsTcsEscAssist {
 
 impl<P: WorldPos3> VehicleStepHooks<P> for AbsTcsEscAssist {
     fn pre_step(&mut self, ctx: &mut VehicleHookContext<'_, P>) {
-        if self.speed_steer_factor > 0.0 {
+        if self.speed_steer_factor.is_finite()
+            && self.speed_steer_factor > 0.0
+            && ctx.input.steer.is_finite()
+            && (-1.0..=1.0).contains(&ctx.input.steer)
+        {
             let v = ctx.forward_speed();
             let scale = 1.0 / (1.0 + self.speed_steer_factor * v * v);
             ctx.input.steer = clamp_f32(ctx.input.steer * scale, -1.0, 1.0);
@@ -481,14 +485,26 @@ impl<P: WorldPos3> VehicleStepHooks<P> for AbsTcsEscAssist {
             }
         }
 
-        // 2. TCS: suppress excessive positive longitudinal wheelspin on driven wheels.
-        if self.tcs_enabled && ctx.input.throttle > 0.0 {
+        // 2. TCS: suppress excessive positive longitudinal wheelspin on driven wheels
+        //    in the engaged gear direction (including reverse & auto_reverse from rest).
+        let effective_throttle =
+            if ctx.descriptor.transmission.auto_reverse && ctx.input.gear.is_none() {
+                abs_f32(ctx.input.throttle)
+            } else {
+                ctx.input.throttle
+            };
+        let drive_dir = match ctx.drivetrain.gear {
+            crate::Gear::Forward(_) => 1.0,
+            crate::Gear::Reverse => -1.0,
+            crate::Gear::Neutral => 0.0,
+        };
+        if self.tcs_enabled && effective_throttle > 0.0 && drive_dir != 0.0 {
             let thresh = max_f32(0.02, self.tcs_slip_threshold);
             for (i, &w_state) in ctx.wheels.iter().enumerate() {
                 if !w_state.grounded || !ctx.descriptor.is_wheel_driven(i) {
                     continue;
                 }
-                let drive_slip = w_state.longitudinal_slip * dir;
+                let drive_slip = w_state.longitudinal_slip * drive_dir;
                 if drive_slip > thresh {
                     let excess = clamp_f32((drive_slip - thresh) / thresh, 0.0, 1.0);
                     ctx.drive_torque_scales[i] = self.tcs_min_drive_scale

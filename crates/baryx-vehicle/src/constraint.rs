@@ -7,7 +7,7 @@ use crate::{
     mobility::Motion,
     patch::{Patch, budget, ellipse},
     require,
-    state::{Controls, Frame, SharedState},
+    state::{Controls, CornerExt, Frame, SharedState},
 };
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use baryx_3d::{
@@ -16,7 +16,10 @@ use baryx_3d::{
 };
 use baryx_foundation::{
     hash::CanonicalHasher,
-    math::{Vec2, abs_f32, atan2, clamp_f32, flush_subnormal_f32, max_f32, max_zero_f32, sin_cos},
+    math::{
+        Vec2, abs_f32, atan2, clamp_f32, flush_subnormal_f32, max_f32, max_zero_f32, min_f32,
+        narrow_down_f32, sin_cos, sqrt_f32,
+    },
 };
 use core::{
     any::Any,
@@ -198,13 +201,7 @@ impl<P: WorldPos3 + 'static> UserConstraint3d for VehicleConstraint<P> {
         if chassis {
             (n, c.arm.cross(n))
         } else {
-            let atten = f.ext_corners[i].rubble_attenuation;
-            if atten == 0.0 {
-                (-n, c.ground_arm.cross(-n))
-            } else {
-                let s = 1.0 - atten;
-                (-n * s, c.ground_arm.cross(-n) * s)
-            }
+            (-n, c.ground_arm.cross(-n))
         }
     }
     fn row_velocity(&mut self, i: usize, v: f32) {
@@ -251,7 +248,6 @@ impl<P: WorldPos3 + 'static> UserConstraint for VehicleConstraint<P> {
                 w.contact_normal,
                 r,
                 self.work.drive.wheel(i).inertia,
-                1.0 - f.ext_corners[i].rubble_attenuation,
             );
             self.work.support[i] = (self.first..i)
                 .find(|&j| f.wheels[j].contact_body == w.contact_body)
@@ -280,15 +276,7 @@ impl<P: WorldPos3 + 'static> UserConstraint for VehicleConstraint<P> {
             let ext = self.work.frame.ext_corners[i];
             let d = self.binding.desc.wheels[i];
             let warm_budget = if ext.custom_tire_active > 0.0 {
-                let scale = if ext.custom_ref_suspension_impulse > 0.0 {
-                    row[0].impulse / ext.custom_ref_suspension_impulse
-                } else {
-                    h / self.work.frame.setup.dt
-                };
-                Vec2::new(
-                    ext.custom_long_impulse * scale,
-                    ext.custom_lat_impulse * scale,
-                )
+                custom_substep_budget(ext, row[0].impulse, h, self.work.frame.setup.dt)
             } else if d.tire.load_sensitivity > 0.0 {
                 let ls = d.tire.load_sensitivity_scale(row[0].impulse / h);
                 budget([w.grip[0] * ls, w.grip[1] * ls], row[0].impulse)
@@ -363,15 +351,7 @@ impl<P: WorldPos3 + 'static> UserConstraint for VehicleConstraint<P> {
                 w.lateral_slip = atan2(p.speed.y, reference);
                 w.suspension_force = p.total.y / dt;
                 let force_budget = if ext.custom_tire_active > 0.0 {
-                    let scale = if ext.custom_ref_suspension_impulse > 0.0 {
-                        w.suspension_force / (ext.custom_ref_suspension_impulse / dt)
-                    } else {
-                        1.0
-                    };
-                    Vec2::new(
-                        (ext.custom_long_impulse / dt) * scale,
-                        (ext.custom_lat_impulse / dt) * scale,
-                    )
+                    custom_tick_budget(ext, p.total.y, dt)
                 } else if d.tire.load_sensitivity > 0.0 {
                     let ls = d.tire.load_sensitivity_scale(w.suspension_force);
                     budget([w.grip[0] * ls, w.grip[1] * ls], w.suspension_force)
@@ -382,7 +362,11 @@ impl<P: WorldPos3 + 'static> UserConstraint for VehicleConstraint<P> {
                 w.longitudinal_force = j.x;
                 w.lateral_force = j.y;
                 w.aligning_torque = if ext.custom_tire_active > 0.0 {
-                    ext.custom_aligning_torque
+                    if p.total.y > 0.0 {
+                        ext.custom_aligning_torque
+                    } else {
+                        0.0
+                    }
                 } else if d.tire.pneumatic_trail > 0.0 {
                     flush_subnormal_f32(-d.tire.pneumatic_trail * w.lateral_force)
                 } else {
@@ -529,14 +513,37 @@ impl<P: WorldPos3 + 'static> VehicleConstraint<P> {
                 let atten = f.ext_corners[i].rubble_attenuation;
                 let normal = wheel.contact_normal;
                 let ground = &mut supports[work.support[i]];
-                let ground_vel = if atten == 0.0 {
-                    ground.at(c.ground_arm)
-                } else {
-                    ground.at(c.ground_arm) * (1.0 - atten)
-                };
                 let speed = work.velocity[k * STRIDE]
-                    + normal.dot(chassis.at(c.arm) - ground_vel - c.prescribed);
+                    + normal.dot(chassis.at(c.arm) - ground.at(c.ground_arm) - c.prescribed);
+                let mut compliance = desc.wheels[i].suspension.bump_stop_compliance;
+                let mut damping_scale = 1.0;
+                let mut max_normal = max_normal_substep;
                 let p = &mut work.patches[i];
+                if atten > 0.0 {
+                    // Keep the suspension damping ratio consistent with the true two-body
+                    // effective mass `1 / K_full` so chassis-tuned dampers do not overdamp
+                    // a light dynamic rubble support into zero lift, soften bump-stop push,
+                    // and bound the pairwise normal impulse by the light support's mass.
+                    let chassis_k = max_zero_f32(normal.dot(mass.response(c.arm, normal)));
+                    if p.normal_inverse > chassis_k && chassis_k > 0.0 {
+                        damping_scale = sqrt_f32(clamp_f32(chassis_k / p.normal_inverse, 0.0, 1.0));
+                    }
+                    let softened = compliance * (1.0 + 2.0 * atten);
+                    if softened.is_finite() {
+                        compliance = softened;
+                    }
+                    let ground_inv = normal.dot(c.ground.translate(normal));
+                    if ground_inv > 0.0 {
+                        let rubble_cap = (1.0 / ground_inv) * (12.0 * (h / setup.dt));
+                        if rubble_cap.is_finite() && rubble_cap > 0.0 {
+                            max_normal = if max_normal > 0.0 {
+                                min_f32(max_normal, rubble_cap)
+                            } else {
+                                rubble_cap
+                            };
+                        }
+                    }
+                }
                 let j = normal
                     * p.suspension(
                         c,
@@ -545,15 +552,12 @@ impl<P: WorldPos3 + 'static> VehicleConstraint<P> {
                         h,
                         push,
                         setup.push_limit,
-                        desc.wheels[i].suspension.bump_stop_compliance,
-                        max_normal_substep,
+                        compliance,
+                        damping_scale,
+                        max_normal,
                     );
                 chassis.add(mass, c.arm, j);
-                ground.add(
-                    c.ground,
-                    c.ground_arm,
-                    if atten == 0.0 { -j } else { -j * (1.0 - atten) },
-                );
+                ground.add(c.ground, c.ground_arm, -j);
                 pivot += c.arm * p.normal();
                 load += p.normal();
             }
@@ -626,14 +630,8 @@ impl<P: WorldPos3 + 'static> VehicleConstraint<P> {
                 }
                 let c = f.corners[i];
                 let ext = f.ext_corners[i];
-                let atten = ext.rubble_attenuation;
                 let ground = &mut supports[work.support[i]];
-                let ground_vel = if atten == 0.0 {
-                    ground.at(c.ground_arm)
-                } else {
-                    ground.at(c.ground_arm) * (1.0 - atten)
-                };
-                let delta = chassis.at(c.arm) - ground_vel - c.prescribed;
+                let delta = chassis.at(c.arm) - ground.at(c.ground_arm) - c.prescribed;
                 let velocity = Vec2::new(
                     work.velocity[k * STRIDE + 2] + delta.dot(c.forward),
                     work.velocity[k * STRIDE + 3] + delta.dot(c.right),
@@ -641,18 +639,7 @@ impl<P: WorldPos3 + 'static> VehicleConstraint<P> {
                 let p = &mut work.patches[i];
                 let d = desc.wheels[i];
                 let (wheel_budget, custom_budget) = if ext.custom_tire_active > 0.0 {
-                    let scale = if ext.custom_ref_suspension_impulse > 0.0 {
-                        p.normal() / ext.custom_ref_suspension_impulse
-                    } else {
-                        h / setup.dt
-                    };
-                    (
-                        Vec2::new(
-                            ext.custom_long_impulse * scale,
-                            ext.custom_lat_impulse * scale,
-                        ),
-                        true,
-                    )
+                    (custom_substep_budget(ext, p.normal(), h, setup.dt), true)
                 } else if d.tire.load_sensitivity > 0.0 {
                     let ls = d.tire.load_sensitivity_scale(p.normal() / h);
                     (budget([w.grip[0] * ls, w.grip[1] * ls], p.normal()), false)
@@ -669,11 +656,7 @@ impl<P: WorldPos3 + 'static> VehicleConstraint<P> {
                 )?;
                 let j = c.forward * change.x + c.right * change.y;
                 chassis.add(mass, c.arm, j);
-                ground.add(
-                    c.ground,
-                    c.ground_arm,
-                    if atten == 0.0 { -j } else { -j * (1.0 - atten) },
-                );
+                ground.add(c.ground, c.ground_arm, -j);
                 if tracks {
                     work.drive
                         .sync(n / 2, [setup.shaft_left, setup.shaft_right]);
@@ -686,13 +669,7 @@ impl<P: WorldPos3 + 'static> VehicleConstraint<P> {
             if !f.wheels[i].grounded {
                 continue;
             }
-            let atten = f.ext_corners[i].rubble_attenuation;
-            let ground_vel = if atten == 0.0 {
-                supports[work.support[i]].at(c.ground_arm)
-            } else {
-                supports[work.support[i]].at(c.ground_arm) * (1.0 - atten)
-            };
-            let v = chassis.at(c.arm) - ground_vel - c.prescribed;
+            let v = chassis.at(c.arm) - supports[work.support[i]].at(c.ground_arm) - c.prescribed;
             p.speed = Vec2::new(
                 work.velocity[k * STRIDE + 2] + v.dot(c.forward),
                 work.velocity[k * STRIDE + 3] + v.dot(c.right),
@@ -711,4 +688,48 @@ impl<P: WorldPos3 + 'static> VehicleConstraint<P> {
         }
         Ok(())
     }
+}
+
+fn custom_substep_budget(ext: CornerExt, normal_impulse: f32, h: f32, dt: f32) -> Vec2 {
+    if normal_impulse <= 0.0 || h <= 0.0 || dt <= 0.0 {
+        return Vec2::ZERO;
+    }
+    let max_scale = clamp_f32(narrow_down_f32(f64::from(h) / f64::from(dt)), 0.0, 1.0);
+    let scale = if ext.custom_ref_suspension_impulse > 0.0
+        && f64::from(normal_impulse)
+            < f64::from(ext.custom_ref_suspension_impulse) * f64::from(max_scale)
+    {
+        clamp_f32(
+            (f64::from(normal_impulse) / f64::from(ext.custom_ref_suspension_impulse)) as f32,
+            0.0,
+            max_scale,
+        )
+    } else {
+        max_scale
+    };
+    Vec2::new(
+        flush_subnormal_f32(ext.custom_long_impulse * scale),
+        flush_subnormal_f32(ext.custom_lat_impulse * scale),
+    )
+}
+
+fn custom_tick_budget(ext: CornerExt, total_normal_impulse: f32, dt: f32) -> Vec2 {
+    if total_normal_impulse <= 0.0 || dt <= 0.0 {
+        return Vec2::ZERO;
+    }
+    let scale = if ext.custom_ref_suspension_impulse > 0.0
+        && total_normal_impulse < ext.custom_ref_suspension_impulse
+    {
+        clamp_f32(
+            (f64::from(total_normal_impulse) / f64::from(ext.custom_ref_suspension_impulse)) as f32,
+            0.0,
+            1.0,
+        )
+    } else {
+        1.0
+    };
+    Vec2::new(
+        flush_subnormal_f32((ext.custom_long_impulse / dt) * scale),
+        flush_subnormal_f32((ext.custom_lat_impulse / dt) * scale),
+    )
 }

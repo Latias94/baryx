@@ -1522,3 +1522,693 @@ fn validation_rejects_invalid_v04_settings_atomically() {
     );
     assert!(attach_trailer_hitch(&mut w, body, body, TrailerHitchDesc3d::default()).is_err());
 }
+
+// ============================================================================
+// Layer 5: Wave 3 Cross-Audit Regression Suite (Fixes 1-8)
+// ============================================================================
+
+#[test]
+fn audit_fix1_rubble_1000kg_over_0_5kg_no_launch_and_comoving_galilean_invariance() {
+    // 1. 1,000 kg car driving over 0.5 kg rubble (2,000:1 mass ratio) with NO max_wheel_impulse:
+    //    must neither launch upward nor dip/collapse.
+    let mut w = world();
+    large_floor(&mut w, Vec3::ZERO);
+    let mut rubble_ids = Vec::new();
+    for row in 0..4usize {
+        for side in [-0.82f32, 0.82] {
+            let id = box_body(
+                &mut w,
+                BodyDesc3d::dynamic_at(Vec3::new(side, 0.05, 2.0 + row as f32 * 1.4)),
+                Vec3::new(0.20, 0.05, 0.20),
+                0.5,
+            );
+            rubble_ids.push(id);
+        }
+    }
+    let mut desc = car_desc(WheelProbeMode::SphereCast);
+    desc.rubble_mass_ratio_threshold = 10.0;
+    desc.max_wheel_impulse = None;
+    let car_mass = 1_000.0;
+    let car_ride = 0.35 + 0.4 - car_mass * G / (4.0 * STIFFNESS);
+    let mut body = BodyDesc3d::dynamic_at(Vec3::new(0.0, car_ride, -1.5));
+    body.enable_sleep = false;
+    body.linear_velocity = Vec3::Z * 6.0;
+    let chassis = box_body(&mut w, body, Vec3::new(0.8, 0.2, 1.45), car_mass);
+    let mut car = VehicleController3d::register(&mut w, 101, chassis, desc).unwrap();
+
+    let mut min_y = f32::MAX;
+    let mut max_y = 0.0f32;
+    let mut max_vy = 0.0f32;
+    let mut touched_rubble = false;
+    for _ in 0..160 {
+        car.step(
+            &mut w,
+            DT,
+            VehicleInput {
+                throttle: 0.4,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let p = w.body_transform(chassis).unwrap().p;
+        let (v, _) = w.body_velocity(chassis).unwrap();
+        assert!(p.is_finite() && v.is_finite());
+        min_y = baryx_foundation::math::min_f32(min_y, p.y);
+        max_y = max_f32(max_y, p.y);
+        max_vy = max_f32(max_vy, v.y);
+        for i in 0..4 {
+            if let Some(cb) = car.wheel_state(i).unwrap().contact_body
+                && rubble_ids.contains(&cb)
+            {
+                touched_rubble = true;
+            }
+        }
+        if p.z > 9.0 {
+            break;
+        }
+    }
+    assert!(touched_rubble, "car should drive over the 0.5 kg rubble");
+    assert!(
+        max_vy < 1.2 && max_y < car_ride + 0.25 && min_y > car_ride - 0.20,
+        "1000kg car over 0.5kg rubble launched or dipped: y in [{min_y}, {max_y}], max_vy={max_vy}, ride={car_ride}"
+    );
+    for id in rubble_ids {
+        let (v, _) = w.body_velocity(id).unwrap();
+        assert!(v.is_finite() && v.length() < 40.0, "rubble exploded: {v:?}");
+    }
+
+    // 2. Exact Galilean invariance: 1,000 kg car + 0.5 kg rubble co-moving at +10 m/s
+    //    must produce ZERO phantom slip and ZERO tangential impulse.
+    for drift_vel in [Vec3::new(10.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 10.0)] {
+        let mut w = World3d::try_with_config(Vec3::ZERO, SolverConfig::default()).unwrap();
+        let mut slab_desc = BodyDesc3d::dynamic_at(Vec3::new(0.0, -0.05, 0.0));
+        slab_desc.enable_sleep = false;
+        slab_desc.linear_velocity = drift_vel;
+        let slab = box_body(&mut w, slab_desc, Vec3::new(2.0, 0.05, 2.0), 0.5);
+
+        let mut wheel = WheelDesc3d::new(Vec3::ZERO);
+        wheel.suspension.preload = 1_000.0;
+        wheel.suspension.rest_length = 0.4;
+        wheel.tire.friction = 1.0;
+        let mut desc = VehicleDesc3d::new(vec![wheel]);
+        desc.rubble_mass_ratio_threshold = 10.0;
+
+        let mut car_body = BodyDesc3d::dynamic_at(Vec3::new(0.0, 0.75, 0.0));
+        car_body.enable_sleep = false;
+        car_body.linear_velocity = drift_vel;
+        let chassis = box_body(&mut w, car_body, Vec3::new(0.8, 0.2, 1.4), 1_000.0);
+        let mut car = VehicleController3d::register(&mut w, 102, chassis, desc).unwrap();
+
+        car.step(&mut w, DT, VehicleInput::default()).unwrap();
+        let ws = car.wheel_state(0).unwrap();
+        assert_eq!(ws.contact_body, Some(slab));
+        assert!(
+            abs_f32(ws.longitudinal_force) < 1.0e-5 && abs_f32(ws.lateral_force) < 1.0e-5,
+            "co-moving {drift_vel:?} injected phantom tangential force: long={}, lat={}",
+            ws.longitudinal_force,
+            ws.lateral_force
+        );
+        assert!(
+            abs_f32(ws.longitudinal_slip) < 1.0e-5 && abs_f32(ws.lateral_slip) < 1.0e-5,
+            "co-moving {drift_vel:?} injected phantom slip: long={}, lat={}",
+            ws.longitudinal_slip,
+            ws.lateral_slip
+        );
+        let (vc, _) = w.body_velocity(chassis).unwrap();
+        let (vs, _) = w.body_velocity(slab).unwrap();
+        assert!(
+            abs_f32(vc.x - drift_vel.x) < 1.0e-4 && abs_f32(vc.z - drift_vel.z) < 1.0e-4,
+            "chassis tangential velocity drifted: {vc:?} vs {drift_vel:?}"
+        );
+        assert!(
+            abs_f32(vs.x - drift_vel.x) < 1.0e-4 && abs_f32(vs.z - drift_vel.z) < 1.0e-4,
+            "rubble tangential velocity drifted: {vs:?} vs {drift_vel:?}"
+        );
+    }
+}
+
+#[test]
+fn audit_fix2_aero_drag_stability_clamp_and_offset_com_pressure_center() {
+    // 1. Extreme drag stability: mass = 1 kg, speed = 100 m/s, C_D = 2, A = 2, dt = 1/60
+    //    must asymptotically brake toward 0 without reversing or adding kinetic energy.
+    let mut w = World3d::try_with_config(Vec3::ZERO, SolverConfig::default()).unwrap();
+    let mut desc = VehicleDesc3d::new(vec![WheelDesc3d::new(Vec3::ZERO)]);
+    desc.aero = AeroSettings {
+        drag_coefficient: 2.0,
+        downforce_coefficient: 0.0,
+        frontal_area: 2.0,
+        air_density: 1.225,
+        pressure_center_local: Vec3::ZERO,
+    };
+    let mut body = BodyDesc3d::dynamic_at(Vec3::Y * 5.0);
+    body.enable_sleep = false;
+    body.fixed_rotation = true;
+    body.linear_velocity = Vec3::Z * 100.0;
+    let chassis = box_body(&mut w, body, Vec3::splat(0.5), 1.0);
+    let mut car = VehicleController3d::register(&mut w, 103, chassis, desc).unwrap();
+
+    let mut prev_vz = 100.0f32;
+    for tick in 0..60 {
+        car.step(&mut w, DT, VehicleInput::default()).unwrap();
+        let vz = w.body_velocity(chassis).unwrap().0.z;
+        assert!(
+            vz.is_finite() && vz > 0.0 && vz < prev_vz,
+            "tick {tick}: aero drag reversed or added KE: prev={prev_vz}, now={vz}"
+        );
+        prev_vz = vz;
+    }
+    assert!(prev_vz < 5.0, "expected strong decay, got {prev_vz}");
+
+    // 2. Offset-COM chassis with pressure_center_local = Vec3::ZERO must receive the physical
+    //    pitching moment `(cp_world - com_world) x downforce` instead of skipping offset COM.
+    let run_offset_com = |pressure_center_local: Vec3| {
+        let mut w = World3d::try_with_config(Vec3::ZERO, SolverConfig::default()).unwrap();
+        let mut desc = VehicleDesc3d::new(vec![WheelDesc3d::new(Vec3::ZERO)]);
+        desc.aero = AeroSettings {
+            drag_coefficient: 0.0,
+            downforce_coefficient: 2.0,
+            frontal_area: 2.2,
+            air_density: 1.225,
+            pressure_center_local,
+        };
+        let mut body = BodyDesc3d::dynamic_at(Vec3::Y * 5.0);
+        body.enable_sleep = false;
+        body.linear_velocity = Vec3::Z * 30.0;
+        let chassis = w.create_body(body).unwrap();
+        let mut hull = box_shape(Vec3::new(0.8, 0.2, 1.0), 1_000.0);
+        // Offset the entire hull +0.8 m forward so COM is at local (0, 0, +0.8).
+        hull.local_transform.p = Vec3::new(0.0, 0.0, 0.8);
+        w.attach_shape(chassis, hull).unwrap();
+        let mut car = VehicleController3d::register(&mut w, 104, chassis, desc).unwrap();
+        car.step(&mut w, DT, VehicleInput::default()).unwrap();
+        w.body_velocity(chassis).unwrap().1
+    };
+    let omega_at_origin = run_offset_com(Vec3::ZERO);
+    let omega_at_com = run_offset_com(Vec3::new(0.0, 0.0, 0.8));
+    // cp = (0, 0, 0), com = (0, 0, +0.8) => arm = (0, 0, -0.8), downforce = (0, -F, 0)
+    // => torque = arm x F = (-0.8 * F, 0, 0) => omega.x < 0.
+    assert!(
+        omega_at_origin.x < -0.05,
+        "offset-COM chassis with pressure_center_local=ZERO missed pitching torque: {omega_at_origin:?}"
+    );
+    assert!(
+        abs_f32(omega_at_com.x) < 1.0e-5,
+        "downforce at COM should produce zero pitch torque: {omega_at_com:?}"
+    );
+}
+
+#[test]
+fn audit_fix3_multi_vehicle_step_with_stage_hooks_post_step_error_rolls_back_all_extensions() {
+    struct BadPostStepHook;
+    impl VehicleStepHooks for BadPostStepHook {
+        fn post_step(&mut self, ctx: &mut VehicleHookContext<'_>) {
+            ctx.add_chassis_impulse(Vec3::new(f32::NAN, 0.0, 0.0));
+        }
+    }
+    struct CleanHook;
+    impl VehicleStepHooks for CleanHook {}
+
+    let mut w = world();
+    large_floor(&mut w, Vec3::ZERO);
+    let mut car_a = spawn_car(
+        &mut w,
+        105,
+        BodyDesc3d::dynamic_at(Vec3::new(-4.0, RIDE, 0.0)),
+        car_desc(WheelProbeMode::Raycast),
+    );
+    let mut car_b = spawn_car(
+        &mut w,
+        106,
+        BodyDesc3d::dynamic_at(Vec3::new(4.0, RIDE, 0.0)),
+        car_desc(WheelProbeMode::Raycast),
+    );
+    // Advance both vehicles so both are grounded and moving.
+    for _ in 0..15 {
+        car_a
+            .prepare_step(
+                &mut w,
+                DT,
+                VehicleInput {
+                    throttle: 0.7,
+                    steer: 0.15,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        car_b
+            .prepare_step(
+                &mut w,
+                DT,
+                VehicleInput {
+                    throttle: 0.5,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        w.step(DT).unwrap();
+    }
+
+    // Prepare Vehicle A for the current tick, snapshot exact state, then fail Vehicle B in post_step.
+    car_a
+        .prepare_step(
+            &mut w,
+            DT,
+            VehicleInput {
+                throttle: 0.9,
+                steer: -0.2,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let before_digest = digest(&w);
+    let before_tick = w.step_index();
+    let before_a_wheels: [_; 4] = std::array::from_fn(|i| car_a.wheel_state(i).unwrap());
+    let before_a_drive = car_a.drivetrain_state().unwrap();
+    let before_b_wheels: [_; 4] = std::array::from_fn(|i| car_b.wheel_state(i).unwrap());
+    let before_b_drive = car_b.drivetrain_state().unwrap();
+
+    let err = car_b.step_with_stage_hooks(
+        &mut w,
+        DT,
+        VehicleInput {
+            throttle: 0.6,
+            ..Default::default()
+        },
+        &mut BadPostStepHook,
+    );
+    assert_eq!(err, Err(PhysicsError::NonFinite));
+    assert_eq!(w.step_index(), before_tick);
+    assert_eq!(digest(&w), before_digest);
+    assert_eq!(
+        std::array::from_fn::<_, 4, _>(|i| car_a.wheel_state(i).unwrap()),
+        before_a_wheels,
+        "Vehicle A wheel state leaked after Vehicle B post_step failure"
+    );
+    assert_eq!(car_a.drivetrain_state().unwrap(), before_a_drive);
+    assert_eq!(
+        std::array::from_fn::<_, 4, _>(|i| car_b.wheel_state(i).unwrap()),
+        before_b_wheels
+    );
+    assert_eq!(car_b.drivetrain_state().unwrap(), before_b_drive);
+
+    // Retry on the same tick with clean hooks must succeed cleanly.
+    car_b
+        .step_with_stage_hooks(
+            &mut w,
+            DT,
+            VehicleInput {
+                throttle: 0.6,
+                ..Default::default()
+            },
+            &mut CleanHook,
+        )
+        .unwrap();
+    assert_eq!(w.step_index(), before_tick + 1);
+}
+
+#[test]
+fn audit_fix4_post_collide_preserves_slip_for_shifts_and_refreshes_patch_vels() {
+    // 1. Preserving pre-probe longitudinal_slip prevents spurious upshifts when post_collide
+    //    modulates drive torque during wheelspin on ice.
+    struct ModulateDriveHook;
+    impl VehicleStepHooks for ModulateDriveHook {
+        fn post_collide(&mut self, ctx: &mut VehicleHookContext<'_>) {
+            for s in ctx.drive_torque_scales.iter_mut() {
+                *s = 0.85;
+            }
+        }
+    }
+    let mut w = world();
+    large_floor(&mut w, Vec3::ZERO);
+    let mut desc = car_desc(WheelProbeMode::Raycast);
+    desc.transmission.upshift_rpm = 3_000.0;
+    desc.transmission.downshift_rpm = 1_200.0;
+    let mut car = spawn_car(&mut w, 107, BodyDesc3d::dynamic_at(Vec3::Y * RIDE), desc);
+    car.set_friction_combiner(Some(Arc::new(|_: &WheelSurfaceContact| (0.05, 0.05))));
+    let mut hooks = ModulateDriveHook;
+    for tick in 0..45 {
+        car.step_with_stage_hooks(
+            &mut w,
+            DT,
+            VehicleInput {
+                throttle: 1.0,
+                ..Default::default()
+            },
+            &mut hooks,
+        )
+        .unwrap();
+        let slip = abs_f32(car.wheel_state(2).unwrap().longitudinal_slip);
+        if tick > 3 && slip > car.descriptor().wheels[2].tire.longitudinal.peak_slip {
+            assert_eq!(
+                car.drivetrain_state().unwrap().gear,
+                Gear::Forward(1),
+                "tick {tick}: spurious upshift while spinning (slip={slip})"
+            );
+        }
+    }
+
+    // 2. Immediate chassis impulse in post_collide refreshes patch_vels BEFORE TireForceCallback.
+    struct LateralImpulseHook;
+    impl VehicleStepHooks for LateralImpulseHook {
+        fn post_collide(&mut self, ctx: &mut VehicleHookContext<'_>) {
+            ctx.add_chassis_impulse(Vec3::X * (MASS * 8.0));
+        }
+    }
+    let mut w = world();
+    large_floor(&mut w, Vec3::ZERO);
+    let mut car = spawn_car(
+        &mut w,
+        108,
+        BodyDesc3d::dynamic_at(Vec3::Y * RIDE),
+        car_desc(WheelProbeMode::Raycast),
+    );
+    let seen_lat_slip = Arc::new(std::sync::Mutex::new(0.0f32));
+    let seen_clone = Arc::clone(&seen_lat_slip);
+    car.set_tire_force_callback(Some(Arc::new(move |input: &TireForceInput| {
+        if input.wheel_index == 0 {
+            *seen_clone.lock().unwrap() = input.lateral_slip;
+        }
+        TireForceOutput {
+            max_longitudinal_impulse: input.suspension_impulse,
+            max_lateral_impulse: input.suspension_impulse,
+            aligning_torque: 0.0,
+        }
+    })));
+    car.step_with_stage_hooks(&mut w, DT, VehicleInput::default(), &mut LateralImpulseHook)
+        .unwrap();
+    let observed = *seen_lat_slip.lock().unwrap();
+    assert!(
+        observed > 0.5,
+        "TireForceCallback saw stale pre-impulse lateral_slip={observed}"
+    );
+}
+
+#[test]
+fn audit_fix5_tire_force_callback_hard_budget_zero_load_and_tiny_ref_guards() {
+    // 1. Hard whole-tick budget cap: even during a hard landing where solved p.normal() >>
+    //    pre-solve elastic suspension_impulse, tire impulse must NEVER exceed callback max.
+    let mut w = world();
+    large_floor(&mut w, Vec3::ZERO);
+    let mut body = BodyDesc3d::dynamic_at(Vec3::Y * (RIDE + 0.06));
+    body.linear_velocity = Vec3::new(10.0, -4.5, 0.0);
+    let mut car = spawn_car(&mut w, 109, body, car_desc(WheelProbeMode::Raycast));
+    let hard_cap = 10.0f32;
+    car.set_tire_force_callback(Some(Arc::new(move |_: &TireForceInput| TireForceOutput {
+        max_longitudinal_impulse: hard_cap,
+        max_lateral_impulse: hard_cap,
+        aligning_torque: 0.0,
+    })));
+    let vx_before = w.body_velocity(car.chassis()).unwrap().0.x;
+    car.step(&mut w, DT, VehicleInput::default()).unwrap();
+    let vx_after = w.body_velocity(car.chassis()).unwrap().0.x;
+    let total_lat_imp = abs_f32(vx_after - vx_before) * MASS;
+    assert!(
+        total_lat_imp <= 4.0 * hard_cap + 1.0e-2,
+        "TireForceCallback hard budget amplified: total_lat_imp={total_lat_imp} > {}",
+        4.0 * hard_cap
+    );
+    for i in 0..4 {
+        let ws = car.wheel_state(i).unwrap();
+        assert!(
+            abs_f32(ws.lateral_force) * DT <= hard_cap + 1.0e-3
+                && abs_f32(ws.longitudinal_force) * DT <= hard_cap + 1.0e-3,
+            "wheel {i} reported force*dt above hard cap {hard_cap}: {:?}",
+            (ws.longitudinal_force * DT, ws.lateral_force * DT)
+        );
+    }
+
+    // 2. Unloaded extension (`p.normal() <= 0.0`): must produce ZERO phantom grip even when
+    //    callback returns a large fixed impulse budget.
+    let mut w = World3d::try_with_config(Vec3::ZERO, SolverConfig::default()).unwrap();
+    large_floor(&mut w, Vec3::ZERO);
+    let mut body = BodyDesc3d::dynamic_at(Vec3::Y * (0.35 + 0.4));
+    body.enable_sleep = false;
+    body.linear_velocity = Vec3::new(8.0, 5.0, 0.0);
+    let mut wheel = WheelDesc3d::new(Vec3::ZERO);
+    wheel.suspension.preload = 0.0;
+    let chassis = box_body(&mut w, body, Vec3::new(0.8, 0.2, 1.4), MASS);
+    let mut car =
+        VehicleController3d::register(&mut w, 110, chassis, VehicleDesc3d::new(vec![wheel]))
+            .unwrap();
+    car.set_tire_force_callback(Some(Arc::new(|_: &TireForceInput| TireForceOutput {
+        max_longitudinal_impulse: 500.0,
+        max_lateral_impulse: 500.0,
+        aligning_torque: 25.0,
+    })));
+    car.step(&mut w, DT, VehicleInput::default()).unwrap();
+    let ws = car.wheel_state(0).unwrap();
+    assert_eq!(ws.suspension_force, 0.0);
+    assert_eq!(ws.longitudinal_force, 0.0);
+    assert_eq!(ws.lateral_force, 0.0);
+    assert_eq!(ws.aligning_torque, 0.0);
+    assert!(abs_f32(w.body_velocity(chassis).unwrap().0.x - 8.0) < 1.0e-5);
+
+    // 3. Tiny reference suspension impulse guard (`preload = 1e-18`): must never divide by
+    //    near-zero into Inf/NaN when landing hard.
+    let mut w = world();
+    large_floor(&mut w, Vec3::ZERO);
+    let mut body = BodyDesc3d::dynamic_at(Vec3::Y * (0.35 + 0.4));
+    body.enable_sleep = false;
+    body.linear_velocity = Vec3::new(6.0, -5.0, 0.0);
+    let mut wheel = WheelDesc3d::new(Vec3::ZERO);
+    wheel.suspension.preload = 1.0e-18;
+    let chassis = box_body(&mut w, body, Vec3::new(0.8, 0.2, 1.4), MASS);
+    let mut car =
+        VehicleController3d::register(&mut w, 111, chassis, VehicleDesc3d::new(vec![wheel]))
+            .unwrap();
+    car.set_tire_force_callback(Some(Arc::new(|_: &TireForceInput| TireForceOutput {
+        max_longitudinal_impulse: 20.0,
+        max_lateral_impulse: 20.0,
+        aligning_torque: 0.0,
+    })));
+    car.step(&mut w, DT, VehicleInput::default()).unwrap();
+    let ws = car.wheel_state(0).unwrap();
+    assert!(ws.lateral_force.is_finite() && abs_f32(ws.lateral_force) * DT <= 20.0 + 1.0e-3);
+}
+
+#[test]
+fn audit_fix6_friction_combiner_2e38_overflow_fails_atomically_without_poisoning() {
+    for zero_load in [false, true] {
+        let mut w = if zero_load {
+            World3d::try_with_config(Vec3::ZERO, SolverConfig::default()).unwrap()
+        } else {
+            world()
+        };
+        large_floor(&mut w, Vec3::ZERO);
+        let y = if zero_load { 0.35 + 0.4 } else { RIDE };
+        let mut car = spawn_car(
+            &mut w,
+            112,
+            BodyDesc3d::dynamic_at(Vec3::Y * y),
+            car_desc(WheelProbeMode::Raycast),
+        );
+        let before = digest(&w);
+        car.set_friction_combiner(Some(Arc::new(|_: &WheelSurfaceContact| (2.0e38, 2.0e38))));
+        assert_eq!(
+            car.step(&mut w, DT, VehicleInput::default()),
+            Err(PhysicsError::NonFinite),
+            "zero_load={zero_load}: (2e38, 2e38) combiner should fail atomically with NonFinite"
+        );
+        assert_eq!(digest(&w), before);
+        // SharedState must not be poisoned: wheel_state reads succeed and stay finite.
+        for i in 0..4 {
+            let ws = car.wheel_state(i).unwrap();
+            assert!(ws.friction.is_finite() && ws.grip[0].is_finite() && ws.grip[1].is_finite());
+        }
+        car.set_friction_combiner(None);
+        car.step(&mut w, DT, VehicleInput::default()).unwrap();
+    }
+}
+
+#[test]
+fn audit_fix7_abs_tcs_esc_nan_steer_passthrough_and_auto_reverse_tcs() {
+    // 1. NaN / Inf / out-of-range steering must pass untouched to input validation.
+    let mut w = world();
+    large_floor(&mut w, Vec3::ZERO);
+    let mut car = spawn_car(
+        &mut w,
+        113,
+        BodyDesc3d::dynamic_at(Vec3::Y * RIDE),
+        car_desc(WheelProbeMode::Raycast),
+    );
+    let mut assist = AbsTcsEscAssist {
+        speed_steer_factor: 0.05,
+        ..AbsTcsEscAssist::default()
+    };
+    let before = digest(&w);
+    assert_eq!(
+        car.step_with_stage_hooks(
+            &mut w,
+            DT,
+            VehicleInput {
+                steer: f32::NAN,
+                ..Default::default()
+            },
+            &mut assist,
+        ),
+        Err(PhysicsError::NonFinite)
+    );
+    assert_eq!(
+        car.step_with_stage_hooks(
+            &mut w,
+            DT,
+            VehicleInput {
+                steer: f32::INFINITY,
+                ..Default::default()
+            },
+            &mut assist,
+        ),
+        Err(PhysicsError::NonFinite)
+    );
+    assert_eq!(
+        car.step_with_stage_hooks(
+            &mut w,
+            DT,
+            VehicleInput {
+                steer: 2.5,
+                ..Default::default()
+            },
+            &mut assist,
+        ),
+        Err(PhysicsError::InvalidParameter)
+    );
+    assert_eq!(digest(&w), before);
+
+    // 2. TCS in reverse from zero speed: both auto_reverse (negative throttle) and explicit
+    //    Gear::Reverse (positive throttle) must trigger TCS and curb reverse wheelspin.
+    let run_reverse = |auto_reverse: bool, use_tcs: bool| {
+        let mut w = world();
+        large_floor(&mut w, Vec3::ZERO);
+        let mut desc = car_desc(WheelProbeMode::Raycast);
+        desc.transmission.auto_reverse = auto_reverse;
+        let mut car = spawn_car(&mut w, 114, BodyDesc3d::dynamic_at(Vec3::Y * RIDE), desc);
+        car.set_friction_combiner(Some(Arc::new(|_: &WheelSurfaceContact| (0.15, 0.15))));
+        let mut assist = AbsTcsEscAssist {
+            abs_enabled: false,
+            tcs_enabled: use_tcs,
+            esc_enabled: false,
+            ..AbsTcsEscAssist::default()
+        };
+        let cmd = if auto_reverse {
+            VehicleInput {
+                throttle: -1.0,
+                ..Default::default()
+            }
+        } else {
+            VehicleInput {
+                throttle: 1.0,
+                gear: Some(Gear::Reverse),
+                ..Default::default()
+            }
+        };
+        let mut max_rev_spin = 0.0f32;
+        let mut tcs_triggered = false;
+        for _ in 0..45 {
+            if use_tcs {
+                car.step_with_stage_hooks(&mut w, DT, cmd, &mut assist)
+                    .unwrap();
+                tcs_triggered |= assist.tcs_active;
+            } else {
+                car.step(&mut w, DT, cmd).unwrap();
+            }
+            max_rev_spin = max_f32(
+                max_rev_spin,
+                abs_f32(car.wheel_state(2).unwrap().angular_velocity),
+            );
+        }
+        (max_rev_spin, tcs_triggered)
+    };
+    for auto_rev in [true, false] {
+        let (spin_open, _) = run_reverse(auto_rev, false);
+        let (spin_tcs, triggered) = run_reverse(auto_rev, true);
+        assert!(
+            triggered,
+            "TCS did not activate in reverse (auto_reverse={auto_rev})"
+        );
+        assert!(
+            spin_tcs < spin_open * 0.75,
+            "reverse TCS failed to curb wheelspin (auto_reverse={auto_rev}): tcs={spin_tcs}, open={spin_open}"
+        );
+    }
+}
+
+#[test]
+fn audit_fix8_road_train_merges_exclusions_and_preflights_capacity_atomically() {
+    let mut w = world();
+    large_floor(&mut w, Vec3::ZERO);
+
+    let spawn_unit = |w: &mut World3d, ext_id: u32, z: f32, half_z: f32| {
+        let mut body = BodyDesc3d::dynamic_at(Vec3::new(0.0, RIDE, z));
+        body.enable_sleep = false;
+        let id = box_body(w, body, Vec3::new(0.8, 0.2, half_z), 800.0);
+        // Place front & rear wheel mounts overlapping the neighboring unit hulls if not excluded.
+        let wheels = [(-0.4, 2.2), (0.4, 2.2), (-0.4, -2.2), (0.4, -2.2)]
+            .map(|(x, wz)| WheelDesc3d::new(Vec3::new(x, 0.35, wz)));
+        VehicleController3d::register(w, ext_id, id, VehicleDesc3d::new(wheels.into())).unwrap()
+    };
+
+    let mut tractor = spawn_unit(&mut w, 120, 0.0, 1.5);
+    let mut trailer1 = spawn_unit(&mut w, 121, -3.4, 1.5);
+    let mut trailer2 = spawn_unit(&mut w, 122, -6.8, 1.5);
+
+    couple_trailer_controllers(
+        &mut w,
+        &mut tractor,
+        &mut trailer1,
+        TrailerHitchDesc3d::new(Vec3::new(0.0, 0.0, -1.7), Vec3::new(0.0, 0.0, 1.7)),
+    )
+    .unwrap();
+    couple_trailer_controllers(
+        &mut w,
+        &mut trailer1,
+        &mut trailer2,
+        TrailerHitchDesc3d::new(Vec3::new(0.0, 0.0, -1.7), Vec3::new(0.0, 0.0, 1.7)),
+    )
+    .unwrap();
+
+    // Probe trailer1: its front probes overhang tractor (z = -1.2, inside tractor [-1.5, 1.5])
+    // and its rear probes overhang trailer2 (z = -5.6, inside trailer2 [-8.3, -5.3]).
+    // Because both exclusions were merged rather than overwritten, trailer1 must hit ONLY floor.
+    trailer1
+        .prepare_step(&mut w, DT, VehicleInput::default())
+        .unwrap();
+    for i in 0..4 {
+        let cb = trailer1.wheel_state(i).unwrap().contact_body;
+        assert_ne!(
+            cb,
+            Some(tractor.chassis()),
+            "trailer1 wheel {i} hit tractor after coupling trailer2"
+        );
+        assert_ne!(
+            cb,
+            Some(trailer2.chassis()),
+            "trailer1 wheel {i} hit trailer2"
+        );
+    }
+
+    // Capacity preflight: if a controller already excludes 4 other bodies, coupling must fail
+    // with CapacityExceeded BEFORE creating an orphan hitch joint in the world.
+    let dummies: [BodyId; 4] = std::array::from_fn(|k| {
+        box_body(
+            &mut w,
+            BodyDesc3d::static_at(Vec3::new(20.0 + k as f32 * 2.0, 5.0, 0.0)),
+            Vec3::splat(0.2),
+            0.0,
+        )
+    });
+    let mut extra = spawn_unit(&mut w, 123, -10.2, 1.5);
+    trailer2.set_excluded_bodies(&dummies).unwrap();
+    let before = digest(&w);
+    let err = couple_trailer_controllers(
+        &mut w,
+        &mut trailer2,
+        &mut extra,
+        TrailerHitchDesc3d::new(Vec3::new(0.0, 0.0, -1.7), Vec3::new(0.0, 0.0, 1.7)),
+    );
+    assert_eq!(err, Err(PhysicsError::CapacityExceeded));
+    assert_eq!(
+        digest(&w),
+        before,
+        "failed couple_trailer_controllers leaked a hitch joint into the world"
+    );
+}

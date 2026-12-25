@@ -341,6 +341,28 @@ fn advance_with_modulation<P: WorldPos3>(
         weights[diff.left] += share * left_fraction;
         weights[diff.right] += share * right_fraction;
     }
+    let drive_scale_total = if let Some(m) = &modulation {
+        let mut axis_drive_scale = [1.0f32; MAX_WHEELS];
+        for (index, &s) in m.drive_scales.iter().enumerate().take(desc.wheels.len()) {
+            let ax = drivetrain.wheel_axes[index];
+            axis_drive_scale[ax] = baryx_foundation::math::min_f32(axis_drive_scale[ax], s);
+        }
+        let mut scale_sum = 0.0f64;
+        for (w, &drive_scale) in weights.iter_mut().zip(&axis_drive_scale) {
+            *w *= f64::from(drive_scale);
+            scale_sum += *w;
+        }
+        if scale_sum > 0.0 {
+            for w in &mut weights {
+                *w /= scale_sum;
+            }
+        } else {
+            weights.fill(0.0);
+        }
+        scale_sum
+    } else {
+        1.0
+    };
     let h = f64::from(dt);
     let scale = 60. / core::f64::consts::TAU;
     let idle = f64::from(engine.idle_rpm);
@@ -351,10 +373,11 @@ fn advance_with_modulation<P: WorldPos3>(
         frame.drivetrain.engine_rpm = (previous + (target - previous) * h / (0.15 + h)) as f32;
     } else {
         // Eliminate all wheel unknowns from the implicit clutch equation.
-        // The same torque weights appear on both sides of the power port.
+        // The same modulated torque weights appear on both sides of the power port.
         let inv = 1. / f64::from(engine.inertia);
         let damping = 1. + h * f64::from(engine.angular_damping);
-        let free = (previous / scale + h * inv * f64::from(motor)) / damping;
+        let motor_eff = f64::from(motor) * drive_scale_total;
+        let free = (previous / scale + h * inv * motor_eff) / damping;
         let mut shaft = 0.;
         let mut mobility = inv / damping;
         for (axis, w) in drivetrain.axes.iter().zip(weights) {
@@ -365,42 +388,22 @@ fn advance_with_modulation<P: WorldPos3>(
             }
         }
         let k = h * f64::from(engine.clutch_strength) * f64::from(engagement);
-        let mut impulse = if total > 0. {
+        let mut impulse = if total > 0. && drive_scale_total > 0. {
             k * (free - shaft) / (1. + k * mobility)
         } else {
             0.
         };
         // Slip at launch without driving a stopped vehicle from idle alone.
-        let available = h * f64::from(motor) + (previous - idle) / scale / inv;
+        let available = h * motor_eff + (previous - idle) / scale / inv;
         if impulse > available {
             impulse = available;
         }
         frame.drivetrain.engine_rpm =
             clamp_f64((free - impulse * inv / damping) * scale, idle, red) as f32;
-        if let Some(m) = &modulation {
-            let mut axis_drive_scale = [1.0f32; MAX_WHEELS];
-            for (index, &s) in m.drive_scales.iter().enumerate().take(desc.wheels.len()) {
-                let ax = drivetrain.wheel_axes[index];
-                axis_drive_scale[ax] = baryx_foundation::math::min_f32(axis_drive_scale[ax], s);
-            }
-            for ((axis, w), drive_scale) in drivetrain
-                .axes
-                .iter_mut()
-                .zip(weights)
-                .zip(axis_drive_scale)
-            {
-                if w > 0. {
-                    axis.angular_velocity +=
-                        (impulse * f64::from(ratio) * w * f64::from(drive_scale)
-                            / f64::from(axis.inertia)) as f32;
-                }
-            }
-        } else {
-            for (axis, w) in drivetrain.axes.iter_mut().zip(weights) {
-                if w > 0. {
-                    axis.angular_velocity +=
-                        (impulse * f64::from(ratio) * w / f64::from(axis.inertia)) as f32;
-                }
+        for (axis, w) in drivetrain.axes.iter_mut().zip(weights) {
+            if w > 0. {
+                axis.angular_velocity +=
+                    (impulse * f64::from(ratio) * w / f64::from(axis.inertia)) as f32;
             }
         }
     }
@@ -580,5 +583,81 @@ mod tests {
             result
         };
         assert_eq!(run(0, 1), run(1, 0));
+    }
+
+    #[test]
+    fn advance_modulated_zero_drive_scale_disconnects_wheel_from_clutch_backdrive() {
+        let mut desc = driven_axle();
+        for w in &mut desc.wheels {
+            w.angular_damping = 0.0;
+        }
+        desc.engine.angular_damping = 0.0;
+        desc.engine.clutch_strength = 40.0;
+        desc.transmission.mode = TransmissionMode::Manual;
+        desc.validate().unwrap();
+
+        let dt = 1.0 / 60.0;
+        // 1. Both wheels disconnected (`drive_scales = [0.0, 0.0]`): fast-spinning wheel 0
+        //    must neither back-drive the engine nor be braked by the clutch.
+        let mut frame = Frame::<Vec3>::new(desc.engine.idle_rpm);
+        frame.drivetrain.gear = Gear::Forward(1);
+        frame.wheels[0].angular_velocity = 50.0;
+        frame.wheels[1].angular_velocity = 0.0;
+        let mut drive = Drivetrain::new(&desc);
+        advance_modulated(
+            &desc,
+            &mut frame,
+            VehicleInput::default(),
+            dt,
+            &mut drive,
+            DrivetrainModulation {
+                drive_scales: &[0.0, 0.0],
+                brake_scales: &[1.0, 1.0],
+                extra_brakes: &[0.0, 0.0],
+            },
+        )
+        .unwrap();
+        assert_eq!(frame.wheels[0].angular_velocity, 50.0);
+        assert_eq!(frame.wheels[1].angular_velocity, 0.0);
+        assert_eq!(frame.drivetrain.engine_rpm, desc.engine.idle_rpm);
+
+        // 2. Single wheel disconnected (`drive_scales = [0.0, 1.0]`): wheel 0 (50 rad/s) is
+        //    completely decoupled from shaft speed, mobility, engine RPM, and impulse, while
+        //    wheel 1 (0 rad/s) and the engine share one passive bidirectional clutch port.
+        let mut frame_one = Frame::<Vec3>::new(desc.engine.idle_rpm);
+        frame_one.drivetrain.gear = Gear::Forward(1);
+        frame_one.drivetrain.engine_rpm = 3000.0;
+        frame_one.wheels[0].angular_velocity = 50.0;
+        frame_one.wheels[1].angular_velocity = 0.0;
+        let mut drive_one = Drivetrain::new(&desc);
+        let ke_before = 0.5
+            * f64::from(desc.engine.inertia)
+            * (f64::from(frame_one.drivetrain.engine_rpm) * core::f64::consts::TAU / 60.0).powi(2);
+        advance_modulated(
+            &desc,
+            &mut frame_one,
+            VehicleInput::default(),
+            dt,
+            &mut drive_one,
+            DrivetrainModulation {
+                drive_scales: &[0.0, 1.0],
+                brake_scales: &[1.0, 1.0],
+                extra_brakes: &[0.0, 0.0],
+            },
+        )
+        .unwrap();
+        assert_eq!(frame_one.wheels[0].angular_velocity, 50.0);
+        assert!(frame_one.wheels[1].angular_velocity > 0.0);
+        assert!(frame_one.drivetrain.engine_rpm < 3000.0);
+        let ke_after = 0.5
+            * f64::from(desc.engine.inertia)
+            * (f64::from(frame_one.drivetrain.engine_rpm) * core::f64::consts::TAU / 60.0).powi(2)
+            + 0.5
+                * f64::from(desc.wheels[1].inertia)
+                * f64::from(frame_one.wheels[1].angular_velocity).powi(2);
+        assert!(
+            ke_after <= ke_before + 1.0e-5,
+            "passive modulated clutch port injected energy: {ke_before} -> {ke_after}"
+        );
     }
 }
