@@ -15,6 +15,7 @@ static COUNTER: CountingSystem = CountingSystem::new();
 fn warmed_vehicle_step_snapshot_and_restore_do_not_allocate() {
     warmed_motorcycle_and_tracks();
     warmed_dynamic_support();
+    warmed_v04_features_do_not_allocate();
     for mode in [
         WheelProbeMode::Raycast,
         WheelProbeMode::SphereCast,
@@ -245,4 +246,116 @@ fn warmed_dynamic_support() {
     }
     assert_eq!(COUNTER.counts(), before_draw);
     assert!(car_sink.lines > 0 && car_sink.points > 0);
+}
+
+fn warmed_v04_features_do_not_allocate() {
+    let mut w = World3d::new();
+    w.reserve_rollback_capacity(12, 12, 32, 16).unwrap();
+    let mut spawn = |body, half, mass| {
+        let id = w.create_body(body).unwrap();
+        let mut hull = ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(half).unwrap()));
+        if mass > 0.0 {
+            hull.density = mass / (8.0 * half.x * half.y * half.z);
+        }
+        w.attach_shape(id, hull).unwrap();
+        id
+    };
+    spawn(
+        BodyDesc3d::static_at(-Vec3::Y * 0.5),
+        Vec3::new(120.0, 0.5, 120.0),
+        0.0,
+    );
+    let mut body = BodyDesc3d::dynamic_at(Vec3::Y * 0.66);
+    body.enable_sleep = false;
+    let id = spawn(body, Vec3::new(0.8, 0.2, 1.45), 1200.0);
+    let mut trailer_body = BodyDesc3d::dynamic_at(Vec3::new(0.0, 0.66, -3.8));
+    trailer_body.enable_sleep = false;
+    let trailer_id = spawn(trailer_body, Vec3::new(0.75, 0.2, 1.5), 600.0);
+    let wheels = [(-0.82, 1.25), (0.82, 1.25), (-0.82, -1.25), (0.82, -1.25)]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (x, z))| {
+            let mut wheel = WheelDesc3d::new(Vec3::new(x, 0.0, z));
+            wheel.steer = i < 2;
+            wheel.tire.load_sensitivity = 0.25;
+            wheel.tire.reference_load = 3_000.0;
+            wheel.tire.pneumatic_trail = 0.035;
+            wheel
+        })
+        .collect();
+    let mut desc = VehicleDesc3d::new(wheels);
+    desc.differentials.push(DifferentialDesc {
+        left: 2,
+        right: 3,
+        kind: DifferentialKind::Open,
+        torque_share: 1.0,
+    });
+    desc.aero = AeroSettings {
+        drag_coefficient: 0.35,
+        downforce_coefficient: 1.2,
+        frontal_area: 2.2,
+        air_density: 1.225,
+        pressure_center_local: Vec3::new(0.0, 0.0, -0.1),
+    };
+    desc.self_righting = SelfRightingSettings::with_torque(12_000.0);
+    desc.rubble_mass_ratio_threshold = 10.0;
+    desc.min_solver_substeps = 8;
+    desc.max_wheel_impulse = Some(180.0);
+
+    let mut car = VehicleController3d::register(&mut w, 7, id, desc).unwrap();
+    car.set_friction_combiner(Some(Arc::new(|c: &WheelSurfaceContact| {
+        (
+            c.tire_longitudinal_friction * 0.9,
+            c.tire_lateral_friction * 0.9,
+        )
+    })));
+    car.set_tire_force_callback(Some(Arc::new(
+        PacejkaTireParams::default().with_static_floor(0.1),
+    )));
+
+    let trailer_wheels = [(-0.8, -0.8), (0.8, -0.8)]
+        .into_iter()
+        .map(|(x, z)| WheelDesc3d::new(Vec3::new(x, 0.0, z)))
+        .collect();
+    let mut trailer =
+        VehicleController3d::register(&mut w, 8, trailer_id, VehicleDesc3d::new(trailer_wheels))
+            .unwrap();
+    couple_trailer_controllers(
+        &mut w,
+        &mut car,
+        &mut trailer,
+        TrailerHitchDesc3d {
+            tractor_anchor: Vec3::new(0.0, 0.0, -1.6),
+            trailer_anchor: Vec3::new(0.0, 0.0, 2.2),
+            ..TrailerHitchDesc3d::default()
+        },
+    )
+    .unwrap();
+
+    let mut assist = AbsTcsEscAssist::default();
+    let mut snap = World3dSnapshot::default();
+    let mut step_once = |tick: usize| {
+        let cmd = VehicleInput {
+            throttle: if tick % 20 < 12 { 0.7 } else { 0.0 },
+            brake: if tick % 20 >= 12 { 0.8 } else { 0.0 },
+            steer: 0.2,
+            ..Default::default()
+        };
+        car.prepare_step_with_hooks(&mut w, 1.0 / 60.0, cmd, &mut assist)
+            .unwrap();
+        trailer
+            .prepare_step(&mut w, 1.0 / 60.0, VehicleInput::default())
+            .unwrap();
+        w.step(1.0 / 60.0).unwrap();
+        w.capture_snapshot(&mut snap);
+        w.restore_snapshot(&snap).unwrap();
+    };
+    for tick in 0..40 {
+        step_once(tick);
+    }
+    let before = COUNTER.counts();
+    for tick in 40..120 {
+        step_once(tick);
+    }
+    assert_eq!(COUNTER.counts(), before);
 }

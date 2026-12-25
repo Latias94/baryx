@@ -6,14 +6,16 @@ use baryx_3d::{
 };
 use baryx_foundation::{
     fp_guard::DeterministicFpGuard,
-    math::{abs_f32, atan2, clamp_f32, flush_subnormal_f32, max_f32, max_zero_f32},
+    math::{Vec2, abs_f32, atan2, clamp_f32, flush_subnormal_f32, max_f32, max_zero_f32},
 };
 
 use crate::{
-    DrivetrainState, MotorcycleDesc3d, MotorcycleInput3d, Result, TrackedVehicleDesc3d,
-    TrackedVehicleInput3d, VehicleDesc3d, VehicleInput, WheelState3d,
+    DrivetrainState, FrictionCombiner, MotorcycleDesc3d, MotorcycleInput3d, Result,
+    TireForceCallback, TireForceInput, TrackedVehicleDesc3d, TrackedVehicleInput3d, VehicleDesc3d,
+    VehicleHookContext, VehicleInput, VehicleStepHooks, WheelState3d,
     constraint::Binding,
-    drivetrain::{self, Drivetrain},
+    desc::MAX_WHEELS,
+    drivetrain::{self, Drivetrain, DrivetrainModulation},
     finite,
     mobility::Mobility,
     patch::{self, Probe, ProbeContext},
@@ -72,6 +74,9 @@ pub struct VehicleController3d<P: WorldPos3 = Vec3> {
     drivetrain: Drivetrain,
     contacts: ContactScratch,
     checkpoint: CoreCheckpoint3d<P>,
+    friction_combiner: Option<Arc<dyn FrictionCombiner>>,
+    tire_force_callback: Option<Arc<dyn TireForceCallback>>,
+    step_hooks: Option<Box<dyn VehicleStepHooks<P> + Send + Sync>>,
 }
 
 #[derive(Clone, Copy)]
@@ -182,7 +187,31 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
             drivetrain,
             contacts,
             checkpoint,
+            friction_combiner: None,
+            tire_force_callback: None,
+            step_hooks: None,
         })
+    }
+    /// Sets or clears a custom per-wheel surface friction combiner callback
+    /// (analogous to Jolt `SetCombineFriction`).
+    ///
+    /// Pass `None` to restore the default geometric-mean combiner `sqrt(tire * road)`.
+    pub fn set_friction_combiner(&mut self, combiner: Option<Arc<dyn FrictionCombiner>>) {
+        self.friction_combiner = combiner;
+    }
+
+    /// Sets or clears a custom per-wheel tire force callback (Pacejka Magic Formula, drift
+    /// curves, or arcade models, analogous to Jolt `SetTireMaxImpulseCallback`).
+    ///
+    /// Pass `None` to restore the built-in anisotropic brush tire model.
+    pub fn set_tire_force_callback(&mut self, callback: Option<Arc<dyn TireForceCallback>>) {
+        self.tire_force_callback = callback;
+    }
+
+    /// Sets or clears persistent three-stage [`VehicleStepHooks`] invoked automatically by
+    /// [`Self::prepare_step`], [`Self::step`], and [`Self::step_with_scheduler`].
+    pub fn set_step_hooks(&mut self, hooks: Option<Box<dyn VehicleStepHooks<P> + Send + Sync>>) {
+        self.step_hooks = hooks;
     }
     /// Bind the controller to a local BARYXWLD registry for encoding or decoding.
     pub fn register_codec(&self, registry: &mut baryx_3d::CustomConstraintRegistry3d) -> Result {
@@ -404,6 +433,46 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
         )
     }
 
+    /// Prepares one tick while invoking three-stage [`VehicleStepHooks`] (`pre_step`,
+    /// `post_collide`, and `post_step`) without heap allocations.
+    ///
+    /// `post_step` runs at the end of preparation (before the caller invokes `world.step(dt)`),
+    /// matching Jolt's `OnStep` callback order so multi-vehicle loops can apply mid-air attitude
+    /// torques or boost impulses prior to world integration.
+    pub fn prepare_step_with_hooks(
+        &mut self,
+        world: &mut World3dCore<P>,
+        dt: f32,
+        input: VehicleInput,
+        hooks: &mut impl VehicleStepHooks<P>,
+    ) -> Result {
+        self.advance_with_stage_hooks(world, dt, input, None, hooks)
+    }
+
+    /// Prepares this vehicle and advances the world by one fixed tick while invoking three-stage
+    /// [`VehicleStepHooks`] (`pre_step`, `post_collide`, and post-integration `post_step`).
+    pub fn step_with_stage_hooks(
+        &mut self,
+        world: &mut World3dCore<P>,
+        dt: f32,
+        input: VehicleInput,
+        hooks: &mut impl VehicleStepHooks<P>,
+    ) -> Result {
+        self.step_with_stage_hooks_and_scheduler(world, dt, input, hooks, &InlineScheduler)
+    }
+
+    /// Like [`Self::step_with_stage_hooks`], using a caller-provided task scheduler.
+    pub fn step_with_stage_hooks_and_scheduler(
+        &mut self,
+        world: &mut World3dCore<P>,
+        dt: f32,
+        input: VehicleInput,
+        hooks: &mut impl VehicleStepHooks<P>,
+        scheduler: &dyn TaskScheduler,
+    ) -> Result {
+        self.advance_with_stage_hooks(world, dt, input, Some(scheduler), hooks)
+    }
+
     pub(crate) fn advance(
         &mut self,
         world: &mut World3dCore<P>,
@@ -411,7 +480,402 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
         drive: Drive<'_>,
         scheduler: Option<&dyn TaskScheduler>,
     ) -> Result {
+        if let Drive::Car(input) = drive
+            && let Some(mut hooks) = self.step_hooks.take()
+        {
+            let result = self.advance_with_stage_hooks(world, dt, input, scheduler, &mut *hooks);
+            self.step_hooks = Some(hooks);
+            return result;
+        }
         self.advance_with_hooks(world, dt, drive, scheduler, |_, _| {}, |_| {})
+    }
+
+    fn advance_with_stage_hooks(
+        &mut self,
+        world: &mut World3dCore<P>,
+        dt: f32,
+        mut input: VehicleInput,
+        scheduler: Option<&dyn TaskScheduler>,
+        hooks: &mut (impl VehicleStepHooks<P> + ?Sized),
+    ) -> Result {
+        let _fp = DeterministicFpGuard::enter();
+        finite(dt.is_finite())?;
+        require((1.0e-8..=1.0e3).contains(&dt))?;
+        let previous = self.shared.load()?;
+        let mut frame = previous.clone();
+        let tick = world.step_index();
+        require(frame.prepared_tick != Some(tick))?;
+        let pose = world
+            .body_transform(self.chassis)
+            .ok_or(PhysicsError::InvalidHandle)?;
+        check_mobility(world, self.chassis, pose.p)?;
+        let (lin_vel, ang_vel) = world
+            .body_velocity(self.chassis)
+            .ok_or(PhysicsError::InvalidHandle)?;
+
+        let n = self.desc.wheels.len();
+        let mut pre_drive_omega = [0.0f32; MAX_WHEELS];
+        for (slot, w) in pre_drive_omega.iter_mut().zip(&previous.wheels[..n]) {
+            *slot = w.angular_velocity;
+        }
+        let mut grip_scales = [[1.0f32; 2]; MAX_WHEELS];
+        let mut brake_torque_scales = [1.0f32; MAX_WHEELS];
+        let mut extra_brake_torques = [0.0f32; MAX_WHEELS];
+        let mut drive_torque_scales = [1.0f32; MAX_WHEELS];
+
+        // Stage 1: pre_step
+        let pre_wrenches = {
+            let mut ctx = VehicleHookContext {
+                dt,
+                chassis: self.chassis,
+                chassis_pose: pose,
+                chassis_linear_velocity: lin_vel,
+                chassis_angular_velocity: ang_vel,
+                descriptor: &self.desc,
+                drivetrain: frame.drivetrain,
+                input,
+                wheels: &previous.wheels[..n],
+                pre_drive_angular_velocities: &pre_drive_omega[..n],
+                grip_scales: &mut grip_scales[..n],
+                brake_torque_scales: &mut brake_torque_scales[..n],
+                extra_brake_torques: &mut extra_brake_torques[..n],
+                drive_torque_scales: &mut drive_torque_scales[..n],
+                extra_force: Vec3::ZERO,
+                extra_torque: Vec3::ZERO,
+                extra_impulse: Vec3::ZERO,
+                extra_angular_impulse: Vec3::ZERO,
+            };
+            hooks.pre_step(&mut ctx);
+            input = ctx.input;
+            Wrenches {
+                force: ctx.extra_force,
+                torque: ctx.extra_torque,
+                impulse: ctx.extra_impulse,
+                angular_impulse: ctx.extra_angular_impulse,
+            }
+        };
+        pre_wrenches.validate()?;
+        input.validate(&self.desc.transmission)?;
+
+        let desc = &self.desc;
+        let (mass, com) = Mobility::sample(world, self.chassis, pose.p)?;
+        let gravity = world.gravity()
+            * world
+                .body_gravity_scale(self.chassis)
+                .ok_or(PhysicsError::InvalidHandle)?;
+        let g = desc.gravity_override.unwrap_or(gravity);
+        let vertical = if g.length_squared() > 1e-12 {
+            -g.normalize_or_zero()
+        } else {
+            Vec3::Y
+        };
+        frame.setup.gravity_delta = g - gravity;
+        frame.setup.dt = dt;
+        frame.setup.chassis = mass;
+        frame.setup.push_limit = world.config().max_contact_push_speed;
+        if let Some(angle) = desc.max_pitch_roll_angle {
+            let up = pose.q.rotate(Vec3::Y);
+            let cross = up.cross(vertical);
+            let excess = atan2(cross.length(), up.dot(vertical)) - angle;
+            frame.setup.cone_axis = if excess > 0. {
+                if cross == Vec3::ZERO {
+                    pose.q.rotate(Vec3::X)
+                } else {
+                    cross.normalize_or_zero()
+                }
+            } else {
+                Vec3::ZERO
+            };
+            frame.setup.cone_error = max_zero_f32(excess);
+        }
+
+        let mut effective_input = input;
+        if desc.transmission.auto_reverse
+            && effective_input.gear.is_none()
+            && effective_input.throttle != 0.
+        {
+            effective_input.gear = Some(if effective_input.throttle < 0. {
+                crate::Gear::Reverse
+            } else {
+                crate::Gear::Forward(1)
+            });
+            effective_input.throttle = abs_f32(effective_input.throttle);
+        }
+        let pre_drive_drivetrain = frame.drivetrain;
+        let pre_drive_shift_time = frame.shift_time;
+        let pre_drive_prev_rpm = frame.setup.previous_rpm;
+        drivetrain::advance(desc, &mut frame, effective_input, dt, &mut self.drivetrain)?;
+        for (&d, w) in desc.wheels.iter().zip(&mut frame.wheels) {
+            w.steer_angle = patch::steer(d, desc.steering, effective_input.steer);
+        }
+        let active = effective_input.throttle > 0. || frame.shift_time > 0.;
+        frame.setup.drive_active = active as u8 as f32;
+
+        let result = world.try_core_transaction(&mut self.checkpoint, |world| {
+            let mut wake = active || pre_wrenches.is_nonzero();
+            pre_wrenches.apply(world, self.chassis)?;
+            world.commit_static_chunks()?;
+            let query = world.sync_queries()?;
+            let mut context = ProbeContext {
+                world: &query,
+                chassis: self.chassis,
+                pose,
+                dt,
+                vertical,
+                com,
+                grip: [1.0, 1.0],
+                min_dot: desc.min_support_dot,
+                predict: false,
+                wheel_index: 0,
+                chassis_mobility: mass,
+                rubble_mass_ratio_threshold: desc.rubble_mass_ratio_threshold,
+                friction_combiner: self.friction_combiner.as_deref(),
+                filter: QueryFilter3d {
+                    collision: desc.probe_filter,
+                    sensor_mode: baryx_core::SensorMode::Exclude,
+                    exclude_body: Some(self.chassis),
+                    excluded_bodies: frame.excluded,
+                    ..QueryFilter3d::ALL
+                },
+            };
+            let mut patch_vels = [Vec2::ZERO; MAX_WHEELS];
+            for (i, (&d, probe)) in desc.wheels.iter().zip(&self.contacts.probes).enumerate() {
+                context.wheel_index = i;
+                context.predict = !(tick
+                    .wrapping_add(u64::from(self.chassis.index))
+                    .wrapping_add(i as u64))
+                .is_multiple_of(1 + u64::from(desc.probe_skip_ticks));
+                let w = &mut frame.wheels[i];
+                let (mut c, ext, patch_v) =
+                    probe.sample(&context, d, w, &mut self.contacts.sweep)?;
+                let axis = self.drivetrain.wheel(i);
+                c.brake = axis.limit;
+                c.brake_used = axis.impulse;
+                wake |= w.contact_body != previous.wheels[i].contact_body
+                    || c.prescribed != Vec3::ZERO
+                    || abs_f32(previous.wheels[i].compression - w.compression) > 0.001;
+                frame.corners[i] = c;
+                frame.ext_corners[i] = ext;
+                patch_vels[i] = patch_v;
+                w.world_wheel_transform = patch::mesh_pose(pose, d, w)?;
+                w.suspension_force = max_zero_f32(c.load);
+            }
+            for bar in &desc.anti_roll_bars {
+                let (l, r) = (bar.left, bar.right);
+                if frame.wheels[l].grounded && frame.wheels[r].grounded {
+                    let delta = clamp_f32(
+                        bar.stiffness
+                            * (frame.corners[l].compression - frame.corners[r].compression),
+                        -frame.wheels[l].suspension_force,
+                        frame.wheels[r].suspension_force,
+                    );
+                    frame.wheels[l].suspension_force += delta;
+                    frame.wheels[r].suspension_force -= delta;
+                }
+            }
+
+            // Stage 2: post_collide (exposes live post-probe slip estimates without altering
+            // canonical frame fields unless modulated).
+            let mut hook_wheels = frame.wheels;
+            for (i, (&d, w)) in desc.wheels.iter().zip(&mut hook_wheels[..n]).enumerate() {
+                if w.grounded {
+                    let (long_slip, lat_slip) =
+                        pre_solve_slip(d, w.angular_velocity, patch_vels[i]);
+                    w.longitudinal_slip = long_slip;
+                    w.lateral_slip = lat_slip;
+                }
+            }
+            grip_scales[..n].fill([1.0, 1.0]);
+            brake_torque_scales[..n].fill(1.0);
+            extra_brake_torques[..n].fill(0.0);
+            drive_torque_scales[..n].fill(1.0);
+            let (cur_v, cur_w) = world
+                .body_velocity(self.chassis)
+                .ok_or(PhysicsError::InvalidHandle)?;
+            let collide_wrenches = {
+                let mut ctx = VehicleHookContext {
+                    dt,
+                    chassis: self.chassis,
+                    chassis_pose: pose,
+                    chassis_linear_velocity: cur_v,
+                    chassis_angular_velocity: cur_w,
+                    descriptor: desc,
+                    drivetrain: frame.drivetrain,
+                    input,
+                    wheels: &hook_wheels[..n],
+                    pre_drive_angular_velocities: &pre_drive_omega[..n],
+                    grip_scales: &mut grip_scales[..n],
+                    brake_torque_scales: &mut brake_torque_scales[..n],
+                    extra_brake_torques: &mut extra_brake_torques[..n],
+                    drive_torque_scales: &mut drive_torque_scales[..n],
+                    extra_force: Vec3::ZERO,
+                    extra_torque: Vec3::ZERO,
+                    extra_impulse: Vec3::ZERO,
+                    extra_angular_impulse: Vec3::ZERO,
+                };
+                hooks.post_collide(&mut ctx);
+                Wrenches {
+                    force: ctx.extra_force,
+                    torque: ctx.extra_torque,
+                    impulse: ctx.extra_impulse,
+                    angular_impulse: ctx.extra_angular_impulse,
+                }
+            };
+            collide_wrenches.validate()?;
+            for (w, scale) in frame.wheels[..n].iter_mut().zip(&grip_scales[..n]) {
+                for (grip, &k) in w.grip.iter_mut().zip(scale) {
+                    finite(k.is_finite())?;
+                    require(k >= 0.0)?;
+                    *grip *= k;
+                    finite(grip.is_finite())?;
+                }
+            }
+            let mut modulated = false;
+            for i in 0..n {
+                let bs = brake_torque_scales[i];
+                let eb = extra_brake_torques[i];
+                let ds = drive_torque_scales[i];
+                finite(bs.is_finite() && eb.is_finite() && ds.is_finite())?;
+                require(bs >= 0.0 && eb >= 0.0 && (0.0..=1.0).contains(&ds))?;
+                modulated |= bs != 1.0 || eb != 0.0 || ds != 1.0;
+                wake |= eb > 0.0;
+            }
+            if modulated {
+                for i in 0..n {
+                    frame.wheels[i].angular_velocity = pre_drive_omega[i];
+                }
+                frame.drivetrain = pre_drive_drivetrain;
+                frame.shift_time = pre_drive_shift_time;
+                frame.setup.previous_rpm = pre_drive_prev_rpm;
+                drivetrain::advance_modulated(
+                    desc,
+                    &mut frame,
+                    effective_input,
+                    dt,
+                    &mut self.drivetrain,
+                    DrivetrainModulation {
+                        drive_scales: &drive_torque_scales[..n],
+                        brake_scales: &brake_torque_scales[..n],
+                        extra_brakes: &extra_brake_torques[..n],
+                    },
+                )?;
+                for (i, corner) in frame.corners.iter_mut().enumerate().take(n) {
+                    let axis = self.drivetrain.wheel(i);
+                    corner.brake = axis.limit;
+                    corner.brake_used = axis.impulse;
+                }
+            }
+            wake |= collide_wrenches.is_nonzero();
+            collide_wrenches.apply(world, self.chassis)?;
+
+            apply_tire_callback(
+                self.tire_force_callback.as_deref(),
+                desc,
+                &mut frame,
+                &patch_vels[..n],
+                dt,
+            )?;
+            wake |= apply_chassis_assists(world, self.chassis, pose, vertical, desc)?;
+
+            frame.prepared_tick = Some(tick);
+            if wake && world.is_body_awake(self.chassis) == Some(false) {
+                world.wake_body(self.chassis)?;
+            }
+            self.shared.store(&frame);
+
+            // Stage 3: post_step
+            if let Some(scheduler) = scheduler {
+                world.step_with_scheduler(dt, scheduler)?;
+                frame = self.shared.load()?;
+                let final_pose = world
+                    .body_transform(self.chassis)
+                    .ok_or(PhysicsError::InvalidHandle)?;
+                for (&d, w) in desc.wheels.iter().zip(&mut frame.wheels) {
+                    w.world_wheel_transform = patch::mesh_pose(final_pose, d, w)?;
+                }
+                self.shared.store(&frame);
+                let (fv, fw) = world
+                    .body_velocity(self.chassis)
+                    .ok_or(PhysicsError::InvalidHandle)?;
+                let post_wrenches = {
+                    let mut ctx = VehicleHookContext {
+                        dt,
+                        chassis: self.chassis,
+                        chassis_pose: final_pose,
+                        chassis_linear_velocity: fv,
+                        chassis_angular_velocity: fw,
+                        descriptor: desc,
+                        drivetrain: frame.drivetrain,
+                        input,
+                        wheels: &frame.wheels[..n],
+                        pre_drive_angular_velocities: &pre_drive_omega[..n],
+                        grip_scales: &mut grip_scales[..n],
+                        brake_torque_scales: &mut brake_torque_scales[..n],
+                        extra_brake_torques: &mut extra_brake_torques[..n],
+                        drive_torque_scales: &mut drive_torque_scales[..n],
+                        extra_force: Vec3::ZERO,
+                        extra_torque: Vec3::ZERO,
+                        extra_impulse: Vec3::ZERO,
+                        extra_angular_impulse: Vec3::ZERO,
+                    };
+                    hooks.post_step(&mut ctx);
+                    Wrenches {
+                        force: ctx.extra_force,
+                        torque: ctx.extra_torque,
+                        impulse: ctx.extra_impulse,
+                        angular_impulse: ctx.extra_angular_impulse,
+                    }
+                };
+                post_wrenches.validate()?;
+                if post_wrenches.is_nonzero() && world.is_body_awake(self.chassis) == Some(false) {
+                    world.wake_body(self.chassis)?;
+                }
+                post_wrenches.apply(world, self.chassis)?;
+            } else {
+                let (pv, pw) = world
+                    .body_velocity(self.chassis)
+                    .ok_or(PhysicsError::InvalidHandle)?;
+                let post_wrenches = {
+                    let mut ctx = VehicleHookContext {
+                        dt,
+                        chassis: self.chassis,
+                        chassis_pose: pose,
+                        chassis_linear_velocity: pv,
+                        chassis_angular_velocity: pw,
+                        descriptor: desc,
+                        drivetrain: frame.drivetrain,
+                        input,
+                        wheels: &frame.wheels[..n],
+                        pre_drive_angular_velocities: &pre_drive_omega[..n],
+                        grip_scales: &mut grip_scales[..n],
+                        brake_torque_scales: &mut brake_torque_scales[..n],
+                        extra_brake_torques: &mut extra_brake_torques[..n],
+                        drive_torque_scales: &mut drive_torque_scales[..n],
+                        extra_force: Vec3::ZERO,
+                        extra_torque: Vec3::ZERO,
+                        extra_impulse: Vec3::ZERO,
+                        extra_angular_impulse: Vec3::ZERO,
+                    };
+                    hooks.post_step(&mut ctx);
+                    Wrenches {
+                        force: ctx.extra_force,
+                        torque: ctx.extra_torque,
+                        impulse: ctx.extra_impulse,
+                        angular_impulse: ctx.extra_angular_impulse,
+                    }
+                };
+                post_wrenches.validate()?;
+                if post_wrenches.is_nonzero() && world.is_body_awake(self.chassis) == Some(false) {
+                    world.wake_body(self.chassis)?;
+                }
+                post_wrenches.apply(world, self.chassis)?;
+            }
+            Ok(())
+        });
+        if result.is_err() {
+            self.shared.store(&previous);
+        }
+        result
     }
 
     pub(crate) fn advance_with_hooks(
@@ -516,6 +980,10 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
                 grip,
                 min_dot: desc.min_support_dot,
                 predict: false,
+                wheel_index: 0,
+                chassis_mobility: mass,
+                rubble_mass_ratio_threshold: desc.rubble_mass_ratio_threshold,
+                friction_combiner: self.friction_combiner.as_deref(),
                 filter: QueryFilter3d {
                     collision: desc.probe_filter,
                     sensor_mode: baryx_core::SensorMode::Exclude,
@@ -525,13 +993,16 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
                 },
             };
             let mut wake = active;
+            let mut patch_vels = [Vec2::ZERO; MAX_WHEELS];
             for (i, (&d, probe)) in desc.wheels.iter().zip(&self.contacts.probes).enumerate() {
+                context.wheel_index = i;
                 context.predict = !(tick
                     .wrapping_add(u64::from(self.chassis.index))
                     .wrapping_add(i as u64))
                 .is_multiple_of(1 + u64::from(desc.probe_skip_ticks));
                 let w = &mut frame.wheels[i];
-                let mut c = probe.sample(&context, d, w, &mut self.contacts.sweep)?;
+                let (mut c, ext, patch_v) =
+                    probe.sample(&context, d, w, &mut self.contacts.sweep)?;
                 let axis = self.drivetrain.wheel(i);
                 c.brake = axis.limit;
                 c.brake_used = axis.impulse;
@@ -539,6 +1010,8 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
                     || c.prescribed != Vec3::ZERO
                     || abs_f32(previous.wheels[i].compression - w.compression) > 0.001;
                 frame.corners[i] = c;
+                frame.ext_corners[i] = ext;
+                patch_vels[i] = patch_v;
                 w.world_wheel_transform = patch::mesh_pose(pose, d, w)?;
                 w.suspension_force = max_zero_f32(c.load);
             }
@@ -569,6 +1042,14 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
                     finite(grip.is_finite())?;
                 }
             }
+            apply_tire_callback(
+                self.tire_force_callback.as_deref(),
+                desc,
+                &mut frame,
+                &patch_vels[..n],
+                dt,
+            )?;
+            wake |= apply_chassis_assists(world, self.chassis, pose, vertical, desc)?;
             frame.prepared_tick = Some(tick);
             if wake && world.is_body_awake(self.chassis) == Some(false) {
                 world.wake_body(self.chassis)?;
@@ -593,6 +1074,185 @@ impl<P: WorldPos3 + 'static> VehicleController3d<P> {
         }
         result
     }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Wrenches {
+    force: Vec3,
+    torque: Vec3,
+    impulse: Vec3,
+    angular_impulse: Vec3,
+}
+
+impl Wrenches {
+    fn is_nonzero(self) -> bool {
+        self.force != Vec3::ZERO
+            || self.torque != Vec3::ZERO
+            || self.impulse != Vec3::ZERO
+            || self.angular_impulse != Vec3::ZERO
+    }
+
+    fn validate(self) -> Result {
+        finite(
+            self.force.length_squared().is_finite()
+                && self.torque.length_squared().is_finite()
+                && self.impulse.length_squared().is_finite()
+                && self.angular_impulse.length_squared().is_finite(),
+        )
+    }
+
+    fn apply<P: WorldPos3>(self, world: &mut World3dCore<P>, chassis: BodyId) -> Result {
+        if self.force != Vec3::ZERO {
+            world.apply_force(chassis, self.force)?;
+        }
+        if self.torque != Vec3::ZERO {
+            world.apply_torque(chassis, self.torque)?;
+        }
+        if self.impulse != Vec3::ZERO {
+            world.apply_impulse(chassis, self.impulse)?;
+        }
+        if self.angular_impulse != Vec3::ZERO {
+            world.apply_angular_impulse(chassis, self.angular_impulse)?;
+        }
+        Ok(())
+    }
+}
+
+fn pre_solve_slip(desc: crate::WheelDesc3d, angular_velocity: f32, patch_vel: Vec2) -> (f32, f32) {
+    let speed = angular_velocity * desc.radius;
+    let reference = max_f32(abs_f32(patch_vel.x), desc.tire.static_speed);
+    let long_slip = (speed - patch_vel.x) / max_f32(reference, abs_f32(speed));
+    let lat_slip = atan2(patch_vel.y, reference);
+    (long_slip, lat_slip)
+}
+
+fn apply_tire_callback<P: WorldPos3>(
+    callback: Option<&dyn TireForceCallback>,
+    desc: &VehicleDesc3d,
+    frame: &mut Frame<P>,
+    patch_vels: &[Vec2],
+    dt: f32,
+) -> Result {
+    let Some(cb) = callback else {
+        return Ok(());
+    };
+    for (i, ((&d, w), &patch_v)) in desc
+        .wheels
+        .iter()
+        .zip(&mut frame.wheels[..desc.wheels.len()])
+        .zip(patch_vels)
+        .enumerate()
+    {
+        if !w.grounded {
+            continue;
+        }
+        let (long_slip, lat_slip) = pre_solve_slip(d, w.angular_velocity, patch_v);
+        let ls = d.tire.load_sensitivity_scale(w.suspension_force);
+        let susp_imp = w.suspension_force * dt;
+        let out = cb.evaluate(&TireForceInput {
+            wheel_index: i,
+            suspension_impulse: susp_imp,
+            longitudinal_friction: w.grip[0] * ls,
+            lateral_friction: w.grip[1] * ls,
+            longitudinal_slip: long_slip,
+            lateral_slip: lat_slip,
+            dt,
+        });
+        finite(
+            out.max_longitudinal_impulse.is_finite()
+                && out.max_lateral_impulse.is_finite()
+                && out.aligning_torque.is_finite(),
+        )?;
+        require(out.max_longitudinal_impulse >= 0.0 && out.max_lateral_impulse >= 0.0)?;
+        let ext = &mut frame.ext_corners[i];
+        ext.custom_tire_active = 1.0;
+        ext.custom_long_impulse = flush_subnormal_f32(out.max_longitudinal_impulse);
+        ext.custom_lat_impulse = flush_subnormal_f32(out.max_lateral_impulse);
+        ext.custom_ref_suspension_impulse = flush_subnormal_f32(susp_imp);
+        ext.custom_aligning_torque = flush_subnormal_f32(out.aligning_torque);
+        w.aligning_torque = ext.custom_aligning_torque;
+    }
+    Ok(())
+}
+
+fn apply_chassis_assists<P: WorldPos3>(
+    world: &mut World3dCore<P>,
+    chassis: BodyId,
+    pose: BodyPose3d<P>,
+    vertical: Vec3,
+    desc: &VehicleDesc3d,
+) -> Result<bool> {
+    let aero_on = desc.aero.is_enabled();
+    let sr_on = desc.self_righting.is_enabled();
+    if !aero_on && !sr_on {
+        return Ok(false);
+    }
+    let (lin_vel, ang_vel) = world
+        .body_velocity(chassis)
+        .ok_or(PhysicsError::InvalidHandle)?;
+    let mut wake = false;
+    if aero_on {
+        let aero = desc.aero;
+        let q = 0.5 * aero.air_density * aero.frontal_area;
+        if aero.drag_coefficient > 0.0 {
+            let speed = lin_vel.length();
+            if speed > 0.0 {
+                let drag = -lin_vel * (q * aero.drag_coefficient * speed);
+                finite(drag.length_squared().is_finite())?;
+                if drag != Vec3::ZERO {
+                    world.apply_force(chassis, drag)?;
+                }
+            }
+        }
+        if aero.downforce_coefficient > 0.0 {
+            let forward = pose.q.rotate(Vec3::Z);
+            let up = pose.q.rotate(Vec3::Y);
+            let v_fwd = lin_vel.dot(forward);
+            let mag = q * aero.downforce_coefficient * v_fwd * v_fwd;
+            if mag > 0.0 {
+                let downforce = -up * mag;
+                finite(downforce.length_squared().is_finite())?;
+                if aero.pressure_center_local == Vec3::ZERO {
+                    world.apply_force(chassis, downforce)?;
+                } else {
+                    let cp = pose.p.add_f32(pose.q.rotate(aero.pressure_center_local));
+                    world.apply_force_at_point(chassis, downforce, cp)?;
+                }
+            }
+        }
+    }
+    if sr_on {
+        let sr = desc.self_righting;
+        let up = pose.q.rotate(Vec3::Y);
+        let cross = up.cross(vertical);
+        let tilt = atan2(cross.length(), up.dot(vertical));
+        if tilt > sr.trigger_angle && lin_vel.length() <= sr.max_speed {
+            let axis = if cross.length_squared() > 1.0e-6 {
+                cross.normalize_or_zero()
+            } else {
+                let roll = pose.q.rotate(Vec3::Z);
+                if roll.length_squared() > 1.0e-6 {
+                    roll.normalize_or_zero()
+                } else {
+                    Vec3::Z
+                }
+            };
+            let strength = clamp_f32((tilt - sr.trigger_angle) / 0.35, 0.25, 1.0);
+            let spin = ang_vel.dot(axis);
+            let torque_mag = clamp_f32(
+                sr.torque * strength - sr.damping * spin,
+                -sr.torque,
+                sr.torque,
+            );
+            let torque = axis * torque_mag;
+            finite(torque.length_squared().is_finite())?;
+            if torque != Vec3::ZERO {
+                world.apply_torque(chassis, torque)?;
+                wake = true;
+            }
+        }
+    }
+    Ok(wake)
 }
 
 fn check_mobility<P: WorldPos3>(world: &World3dCore<P>, chassis: BodyId, position: P) -> Result {
@@ -673,6 +1333,20 @@ macro_rules! controller_api {
             /// Exclude up to four additional bodies from wheel queries.
             pub fn set_excluded_bodies(&mut self, ids: &[BodyId]) -> Result {
                 self.vehicle.set_excluded_bodies(ids)
+            }
+            /// Sets or clears a custom per-wheel surface friction combiner callback.
+            pub fn set_friction_combiner(
+                &mut self,
+                combiner: Option<alloc::sync::Arc<dyn crate::FrictionCombiner>>,
+            ) {
+                self.vehicle.set_friction_combiner(combiner);
+            }
+            /// Sets or clears a custom per-wheel tire force callback.
+            pub fn set_tire_force_callback(
+                &mut self,
+                callback: Option<alloc::sync::Arc<dyn crate::TireForceCallback>>,
+            ) {
+                self.vehicle.set_tire_force_callback(callback);
             }
             /// Dynamic body receiving the wheel loads.
             pub fn chassis(&self) -> BodyId {

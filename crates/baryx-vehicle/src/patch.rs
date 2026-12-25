@@ -9,12 +9,12 @@ use baryx_foundation::math::{
 };
 
 use crate::{
-    Result, SteeringSettings, WheelDesc3d, WheelState3d,
+    FrictionCombiner, Result, SteeringSettings, WheelDesc3d, WheelState3d, WheelSurfaceContact,
     drivetrain::WheelSpin,
     finite,
     mobility::Mobility,
     require,
-    state::{Corner, MAX_COMPRESSION},
+    state::{Corner, CornerExt, MAX_COMPRESSION},
 };
 
 // A near-vertical witness is a curb face rather than a support. Rounded edge
@@ -37,6 +37,10 @@ pub(crate) struct ProbeContext<'a, P: WorldPos3> {
     pub com: P,
     pub predict: bool,
     pub grip: [f32; 2],
+    pub wheel_index: usize,
+    pub chassis_mobility: Mobility,
+    pub rubble_mass_ratio_threshold: f32,
+    pub friction_combiner: Option<&'a dyn FrictionCombiner>,
 }
 
 #[derive(Clone, Copy)]
@@ -245,7 +249,7 @@ impl Probe {
         desc: WheelDesc3d,
         wheel: &mut WheelState3d<P>,
         scratch: &mut ShapeCastScratch3d,
-    ) -> Result<Corner> {
+    ) -> Result<(Corner, CornerExt, Vec2)> {
         let world = context.world;
         let pose = context.pose;
         let old = *wheel;
@@ -294,7 +298,7 @@ impl Probe {
             Some(h) => h,
             None => {
                 let Some(h) = self.sweep(context, mount, up, desc, scratch)? else {
-                    return Ok(Corner::default());
+                    return Ok((Corner::default(), CornerExt::default(), Vec2::ZERO));
                 };
                 h
             }
@@ -320,21 +324,52 @@ impl Probe {
             .spring
             .at_mass(if inverse > 0. { 1. / inverse } else { 1. })?;
         let load = suspension.preload + rates.stiffness * compression;
-        let grip = [
-            hit.friction * desc.tire.longitudinal.peak * context.grip[0],
-            hit.friction * desc.tire.lateral.peak * context.grip[1],
-        ];
-        finite(
-            (desc.tire.friction * (max_zero_f32(load) * context.dt)).is_finite()
-                && grip.iter().all(|v| v.is_finite()),
-        )?;
+        let (wheel_friction, grip) = if let Some(combiner) = context.friction_combiner {
+            let road_friction = world
+                .shape(hit.shape_id)
+                .ok_or(baryx_3d::PhysicsError::InvalidHandle)?
+                .friction;
+            let contact = WheelSurfaceContact {
+                wheel_index: context.wheel_index,
+                tire_longitudinal_friction: desc.tire.friction * desc.tire.longitudinal.peak,
+                tire_lateral_friction: desc.tire.friction * desc.tire.lateral.peak,
+                ground_friction: road_friction,
+                ground_body: hit.body,
+                ground_shape: hit.shape_id,
+                ground_material_id: shape_material(world, hit.shape_id, hit.subshape_id),
+                subshape_id: hit.subshape_id,
+            };
+            let (comb_long, comb_lat) = combiner.combine(&contact);
+            finite(comb_long.is_finite() && comb_lat.is_finite())?;
+            require(comb_long >= 0.0 && comb_lat >= 0.0)?;
+            let avg = flush_subnormal_f32(0.5 * (comb_long + comb_lat));
+            let g = [
+                flush_subnormal_f32(comb_long * context.grip[0]),
+                flush_subnormal_f32(comb_lat * context.grip[1]),
+            ];
+            finite(
+                (max_f32(comb_long, comb_lat) * (max_zero_f32(load) * context.dt)).is_finite()
+                    && g.iter().all(|v| v.is_finite()),
+            )?;
+            (avg, g)
+        } else {
+            let g = [
+                hit.friction * desc.tire.longitudinal.peak * context.grip[0],
+                hit.friction * desc.tire.lateral.peak * context.grip[1],
+            ];
+            finite(
+                (desc.tire.friction * (max_zero_f32(load) * context.dt)).is_finite()
+                    && g.iter().all(|v| v.is_finite()),
+            )?;
+            (hit.friction, g)
+        };
         wheel.grounded = true;
         wheel.contact_body = Some(hit.body);
         wheel.contact_point = hit.point;
         wheel.contact_normal = normal;
         wheel.shape_id = Some(hit.shape_id);
         wheel.subshape_id = hit.subshape_id;
-        wheel.friction = hit.friction;
+        wheel.friction = wheel_friction;
         wheel.grip = grip;
         wheel.suspension_length =
             clamp_f32(hit.length, suspension.min_length, suspension.max_length);
@@ -352,6 +387,7 @@ impl Probe {
             stop: suspension.min_length - hit.length,
             ..Default::default()
         };
+        let mut ext = CornerExt::default();
         let ground_v = world.try_predicted_velocity_at_point(hit.body, hit.point, context.dt)?;
         let v = world.try_velocity_at_point(context.chassis, force_point)? - ground_v;
         match world.body_type(hit.body) {
@@ -369,18 +405,35 @@ impl Probe {
                     c.dynamic = 1.;
                     c.ground = ground;
                     c.ground_arm = hit.point.sub_to_f32(com);
+                    if context.rubble_mass_ratio_threshold > 0.0 {
+                        let chassis_inv = normal.dot(context.chassis_mobility.translate(normal));
+                        let ground_inv = normal.dot(ground.translate(normal));
+                        if chassis_inv > 0.0 && ground_inv > 0.0 {
+                            let mass_ratio = ground_inv / chassis_inv;
+                            if mass_ratio > context.rubble_mass_ratio_threshold {
+                                let scale = clamp_f32(
+                                    context.rubble_mass_ratio_threshold / mass_ratio,
+                                    0.0,
+                                    1.0,
+                                );
+                                ext.rubble_attenuation = flush_subnormal_f32(1.0 - scale);
+                            }
+                        }
+                    }
                 }
             }
             Some(BodyType::Kinematic) => c.prescribed = ground_v,
             _ => {}
         }
+        let v_long = v.dot(forward);
+        let v_lat = v.dot(right);
         let speed = max_f32(
-            abs_f32(v.dot(forward)),
+            abs_f32(v_long),
             abs_f32(wheel.angular_velocity * desc.radius),
         );
         c.reference_speed = max_f32(speed, desc.tire.static_speed);
         let blend = clamp_f32(
-            max_f32(speed, abs_f32(v.dot(right))) / desc.tire.static_speed - 1.,
+            max_f32(speed, abs_f32(v_lat)) / desc.tire.static_speed - 1.,
             0.,
             1.,
         );
@@ -392,7 +445,21 @@ impl Probe {
         {
             c.warm = 1.;
         }
-        Ok(c)
+        Ok((c, ext, Vec2::new(v_long, v_lat)))
+    }
+}
+fn shape_material<P: WorldPos3>(world: &World3dCore<P>, id: ShapeId, subshape: u32) -> u16 {
+    let Some(desc) = world.shape(id) else {
+        return 0;
+    };
+    match desc.shape.baked() {
+        Shape3d::Voxels(grid) => grid
+            .decode_subshape_id(subshape)
+            .map_or(0, |(x, y, z, _, _)| grid.cell_material(x, y, z)),
+        Shape3d::HeightField(grid) => grid
+            .decode_subshape_id(subshape)
+            .map_or(0, |(x, z, _)| grid.cell_material(x, z)),
+        _ => 0,
     }
 }
 fn combined<P: WorldPos3>(world: &World3dCore<P>, id: ShapeId, tire: f32) -> Result<f32> {
@@ -452,8 +519,22 @@ pub(crate) struct Patch {
     pub speed: Vec2,
 }
 impl Patch {
-    pub fn new(c: Corner, chassis: Mobility, n: Vec3, radius: f32, inertia: f32) -> Self {
-        let response = |dir| chassis.response(c.arm, dir) + c.ground.response(c.ground_arm, dir);
+    pub fn new(
+        c: Corner,
+        chassis: Mobility,
+        n: Vec3,
+        radius: f32,
+        inertia: f32,
+        support_scale: f32,
+    ) -> Self {
+        let response = |dir| {
+            if support_scale == 1.0 {
+                chassis.response(c.arm, dir) + c.ground.response(c.ground_arm, dir)
+            } else {
+                chassis.response(c.arm, dir)
+                    + c.ground.response(c.ground_arm, dir) * (support_scale * support_scale)
+            }
+        };
         let xx = f64::from(max_zero_f32(c.forward.dot(response(c.forward))));
         let xy = f64::from(c.right.dot(response(c.forward)));
         let yy = f64::from(max_zero_f32(c.right.dot(response(c.right))));
@@ -487,6 +568,7 @@ impl Patch {
         push: bool,
         limit: f32,
         compliance: f32,
+        max_normal_impulse: f32,
     ) -> f32 {
         let old = self.normal();
         let k = self.normal_inverse;
@@ -510,6 +592,18 @@ impl Patch {
         } else {
             0.
         };
+        if max_normal_impulse > 0.0 {
+            let total = self.spring + self.stop;
+            if total > max_normal_impulse {
+                let excess = total - max_normal_impulse;
+                let stop_cut = baryx_foundation::math::min_f32(self.stop, excess);
+                self.stop -= stop_cut;
+                let rem = excess - stop_cut;
+                if rem > 0.0 {
+                    self.spring = max_zero_f32(self.spring - rem);
+                }
+            }
+        }
         self.normal_speed = free + k * self.normal();
         self.normal() - old
     }
@@ -520,6 +614,7 @@ impl Patch {
         axis: &mut WheelSpin,
         radius: f32,
         budget: Vec2,
+        custom_budget: bool,
     ) -> Result<Vec2> {
         let old = self.tire;
         let mut target = Vec2::ZERO;
@@ -536,7 +631,7 @@ impl Patch {
                 self.rolling_inverse.mul_vec2(rhs)
             };
             target = old + rolling_stop;
-            if self.brush_blend > 0.0 {
+            if !custom_budget && self.brush_blend > 0.0 {
                 let radius = f64::from(radius);
                 let long_speed = f64::from(velocity.x);
                 let longitudinal = self.tangents.xx;

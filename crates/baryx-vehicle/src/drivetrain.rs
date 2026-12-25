@@ -173,12 +173,40 @@ impl Drivetrain {
     }
 }
 
+pub(crate) struct DrivetrainModulation<'a> {
+    pub drive_scales: &'a [f32],
+    pub brake_scales: &'a [f32],
+    pub extra_brakes: &'a [f32],
+}
+
 pub(crate) fn advance<P: WorldPos3>(
     desc: &VehicleDesc3d,
     frame: &mut Frame<P>,
     input: VehicleInput,
     dt: f32,
     drivetrain: &mut Drivetrain,
+) -> Result {
+    advance_with_modulation(desc, frame, input, dt, drivetrain, None)
+}
+
+pub(crate) fn advance_modulated<P: WorldPos3>(
+    desc: &VehicleDesc3d,
+    frame: &mut Frame<P>,
+    input: VehicleInput,
+    dt: f32,
+    drivetrain: &mut Drivetrain,
+    modulation: DrivetrainModulation<'_>,
+) -> Result {
+    advance_with_modulation(desc, frame, input, dt, drivetrain, Some(modulation))
+}
+
+fn advance_with_modulation<P: WorldPos3>(
+    desc: &VehicleDesc3d,
+    frame: &mut Frame<P>,
+    input: VehicleInput,
+    dt: f32,
+    drivetrain: &mut Drivetrain,
+    modulation: Option<DrivetrainModulation<'_>>,
 ) -> Result {
     let engine = &desc.engine;
     let transmission = &desc.transmission;
@@ -349,17 +377,44 @@ pub(crate) fn advance<P: WorldPos3>(
         }
         frame.drivetrain.engine_rpm =
             clamp_f64((free - impulse * inv / damping) * scale, idle, red) as f32;
-        for (axis, w) in drivetrain.axes.iter_mut().zip(weights) {
-            if w > 0. {
-                axis.angular_velocity +=
-                    (impulse * f64::from(ratio) * w / f64::from(axis.inertia)) as f32;
+        if let Some(m) = &modulation {
+            let mut axis_drive_scale = [1.0f32; MAX_WHEELS];
+            for (index, &s) in m.drive_scales.iter().enumerate().take(desc.wheels.len()) {
+                let ax = drivetrain.wheel_axes[index];
+                axis_drive_scale[ax] = baryx_foundation::math::min_f32(axis_drive_scale[ax], s);
+            }
+            for ((axis, w), drive_scale) in drivetrain
+                .axes
+                .iter_mut()
+                .zip(weights)
+                .zip(axis_drive_scale)
+            {
+                if w > 0. {
+                    axis.angular_velocity +=
+                        (impulse * f64::from(ratio) * w * f64::from(drive_scale)
+                            / f64::from(axis.inertia)) as f32;
+                }
+            }
+        } else {
+            for (axis, w) in drivetrain.axes.iter_mut().zip(weights) {
+                if w > 0. {
+                    axis.angular_velocity +=
+                        (impulse * f64::from(ratio) * w / f64::from(axis.inertia)) as f32;
+                }
             }
         }
     }
     for (index, wheel) in desc.wheels.iter().enumerate() {
         let axis = drivetrain.wheel_mut(index);
-        axis.limit +=
-            (wheel.brake_torque * input.brake + wheel.handbrake_torque * input.handbrake) * dt;
+        if let Some(m) = &modulation {
+            axis.limit += (wheel.brake_torque * input.brake * m.brake_scales[index]
+                + wheel.handbrake_torque * input.handbrake
+                + m.extra_brakes[index])
+                * dt;
+        } else {
+            axis.limit +=
+                (wheel.brake_torque * input.brake + wheel.handbrake_torque * input.handbrake) * dt;
+        }
         finite(axis.limit.is_finite())?;
     }
     for axis in drivetrain.axes.iter_mut().filter(|axis| axis.inertia > 0.0) {

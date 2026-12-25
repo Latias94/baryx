@@ -178,6 +178,40 @@ pub struct TireSettings {
     /// Speed in m/s below which the solver uses static grip. The transition to
     /// the rolling brush model ends at twice this speed.
     pub static_speed: f32,
+    /// Sublinear load sensitivity coefficient `k_ls >= 0.0`. Zero (default) gives linear Coulomb grip.
+    pub load_sensitivity: f32,
+    /// Reference normal load `F_z0` in newtons for load-sensitivity scaling (default `3_000.0`).
+    /// Must be positive when `load_sensitivity > 0.0`.
+    pub reference_load: f32,
+    /// Pneumatic trail `t_p` in metres (`>= 0.0`, default `0.0`) for self-aligning torque
+    /// `M_z = -t_p * F_lat` reported in [`crate::WheelState3d::aligning_torque`].
+    pub pneumatic_trail: f32,
+}
+
+pub(crate) const DEFAULT_TIRE_REFERENCE_LOAD: f32 = 3_000.0;
+
+impl TireSettings {
+    /// Evaluates the sublinear load-sensitivity friction multiplier for `normal_force` (N).
+    ///
+    /// Returns `1.0` when `load_sensitivity == 0.0`, and
+    /// `max(0.2, 1.0 - load_sensitivity * (F_z - F_z0) / F_z0)` otherwise.
+    #[inline]
+    pub fn load_sensitivity_scale(self, normal_force: f32) -> f32 {
+        if self.load_sensitivity == 0.0 {
+            return 1.0;
+        }
+        baryx_foundation::math::max_f32(
+            0.2,
+            1.0 - self.load_sensitivity * (normal_force - self.reference_load)
+                / self.reference_load,
+        )
+    }
+
+    pub(crate) fn uses_v03_defaults(self) -> bool {
+        self.load_sensitivity == 0.0
+            && self.pneumatic_trail == 0.0
+            && self.reference_load == DEFAULT_TIRE_REFERENCE_LOAD
+    }
 }
 
 impl Default for TireSettings {
@@ -189,7 +223,117 @@ impl Default for TireSettings {
             longitudinal_stiffness: 12.0,
             lateral_stiffness: 9.0,
             static_speed: 0.5,
+            load_sensitivity: 0.0,
+            reference_load: DEFAULT_TIRE_REFERENCE_LOAD,
+            pneumatic_trail: 0.0,
         }
+    }
+}
+
+/// Aerodynamic drag and downforce settings applied to a vehicle chassis.
+///
+/// Disabled by default (`drag_coefficient = 0.0`, `downforce_coefficient = 0.0`) so existing
+/// simulations and golden hashes remain bit-identical.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AeroSettings {
+    /// Dimensionless drag coefficient `C_D >= 0.0`. Zero disables aerodynamic drag.
+    pub drag_coefficient: f32,
+    /// Dimensionless downforce coefficient `C_L >= 0.0`. Zero disables aerodynamic downforce.
+    pub downforce_coefficient: f32,
+    /// Reference frontal area `A` in m² (`>= 0.0`, default `2.2`).
+    pub frontal_area: f32,
+    /// Air density `rho` in kg/m³ (`>= 0.0`, default `1.225`).
+    pub air_density: f32,
+    /// Aerodynamic center of pressure in chassis-local metres (default `Vec3::ZERO`).
+    pub pressure_center_local: Vec3,
+}
+
+impl Default for AeroSettings {
+    fn default() -> Self {
+        Self {
+            drag_coefficient: 0.0,
+            downforce_coefficient: 0.0,
+            frontal_area: 2.2,
+            air_density: 1.225,
+            pressure_center_local: Vec3::ZERO,
+        }
+    }
+}
+
+impl AeroSettings {
+    /// Returns whether either drag or downforce is active with positive area and density.
+    #[inline]
+    pub fn is_enabled(self) -> bool {
+        (self.drag_coefficient > 0.0 || self.downforce_coefficient > 0.0)
+            && self.frontal_area > 0.0
+            && self.air_density > 0.0
+    }
+
+    pub(crate) fn validate(self) -> Result {
+        nonnegative(&[
+            self.drag_coefficient,
+            self.downforce_coefficient,
+            self.frontal_area,
+            self.air_density,
+        ])?;
+        finite(self.pressure_center_local.length_squared().is_finite())
+    }
+}
+
+/// Optional anti-rollover self-righting torque assist for flipped or tipped vehicles at low speed.
+///
+/// Disabled by default (`enabled = false`, `torque = 0.0`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SelfRightingSettings {
+    /// Enables the uprighting torque assist.
+    pub enabled: bool,
+    /// Chassis tilt angle from gravity up in radians above which uprighting engages
+    /// (default `1.05` rad, approximately 60°).
+    pub trigger_angle: f32,
+    /// Maximum linear speed in m/s below which uprighting engages (default `3.0`).
+    pub max_speed: f32,
+    /// Maximum uprighting torque magnitude in N·m (default `0.0`).
+    pub torque: f32,
+    /// Angular damping torque gain in N·m·s/rad applied along the righting axis (default `800.0`).
+    pub damping: f32,
+}
+
+impl Default for SelfRightingSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            trigger_angle: 1.05,
+            max_speed: 3.0,
+            torque: 0.0,
+            damping: 800.0,
+        }
+    }
+}
+
+impl SelfRightingSettings {
+    /// Creates an enabled self-righting configuration with the given uprighting torque in N·m.
+    pub fn with_torque(torque: f32) -> Self {
+        Self {
+            enabled: true,
+            torque,
+            ..Self::default()
+        }
+    }
+
+    /// Returns whether uprighting torque is enabled and positive.
+    #[inline]
+    pub fn is_enabled(self) -> bool {
+        self.enabled && self.torque > 0.0
+    }
+
+    pub(crate) fn validate(self) -> Result {
+        nonnegative(&[
+            self.trigger_angle,
+            self.max_speed,
+            self.torque,
+            self.damping,
+        ])?;
+        require(self.trigger_angle <= core::f32::consts::PI)
     }
 }
 
@@ -319,9 +463,15 @@ impl WheelDesc3d {
             s.min_length,
             s.preload,
             t.friction,
+            t.load_sensitivity,
+            t.reference_load,
+            t.pneumatic_trail,
             self.brake_torque,
             self.handbrake_torque,
         ])?;
+        if t.load_sensitivity > 0.0 {
+            positive(&[t.reference_load])?;
+        }
         require(
             s.min_length < s.max_length && (s.min_length..=s.max_length).contains(&s.rest_length),
         )?;
@@ -593,6 +743,20 @@ pub struct VehicleDesc3d {
     pub steering: SteeringSettings,
     /// Collision layers for the wheel probes. Sensors and the chassis are always excluded.
     pub probe_filter: CollisionFilter,
+    /// Optional aerodynamic drag and downforce model (default disabled).
+    pub aero: AeroSettings,
+    /// Optional low-speed anti-rollover uprighting assist (default disabled).
+    pub self_righting: SelfRightingSettings,
+    /// Dynamic-support mass-ratio threshold (`chassis_mass / support_mass`) above which wheel
+    /// reaction impulses and effective compliance are attenuated for light rubble stability.
+    /// Zero (default) disables attenuation and preserves exact equal-and-opposite coupling.
+    pub rubble_mass_ratio_threshold: f32,
+    /// Optional minimum effective wheel-solve substep resolution (`0` = default 6 PGS sweeps,
+    /// max `64`). Increases in-block wheel PGS sweeps when larger than the host substep count.
+    pub min_solver_substeps: u32,
+    /// Optional upper bound on per-wheel normal impulse (suspension + bump stop) over one tick
+    /// `dt`, in N·s (`None` = unlimited). Helps prevent velocity spikes on sharp rubble corners.
+    pub max_wheel_impulse: Option<f32>,
 }
 
 impl VehicleDesc3d {
@@ -612,7 +776,21 @@ impl VehicleDesc3d {
             transmission: TransmissionSettings::default(),
             steering: SteeringSettings::default(),
             probe_filter: CollisionFilter::ALL,
+            aero: AeroSettings::default(),
+            self_righting: SelfRightingSettings::default(),
+            rubble_mass_ratio_threshold: 0.0,
+            min_solver_substeps: 0,
+            max_wheel_impulse: None,
         }
+    }
+
+    pub(crate) fn uses_v03_defaults(&self) -> bool {
+        self.aero == AeroSettings::default()
+            && self.self_righting == SelfRightingSettings::default()
+            && self.rubble_mass_ratio_threshold == 0.0
+            && self.min_solver_substeps == 0
+            && self.max_wheel_impulse.is_none()
+            && self.wheels.iter().all(|w| w.tire.uses_v03_defaults())
     }
 
     /// Returns whether an existing wheel receives torque through a differential.
@@ -688,6 +866,13 @@ impl VehicleDesc3d {
             }
         }
         finite(total_share.is_finite())?;
+        self.aero.validate()?;
+        self.self_righting.validate()?;
+        nonnegative(&[self.rubble_mass_ratio_threshold])?;
+        require(self.min_solver_substeps <= 64)?;
+        if let Some(limit) = self.max_wheel_impulse {
+            positive(&[limit])?;
+        }
         self.validate_drivetrain()
     }
 
@@ -886,6 +1071,38 @@ impl VehicleDesc3d {
             t.shift_interval,
         ]) {
             h.push_f32(ratio)?;
+        }
+        if !self.uses_v03_defaults() {
+            // Domain-separated v0.4 config extension; omitted when all v0.4 fields are default
+            // so v0.3 golden archives stay byte-identical.
+            h.push_u32(0x7630_3400);
+            for x in [
+                self.aero.drag_coefficient,
+                self.aero.downforce_coefficient,
+                self.aero.frontal_area,
+                self.aero.air_density,
+            ] {
+                h.push_f32(x)?;
+            }
+            h.push_vec3(self.aero.pressure_center_local)?;
+            h.push_u32(u32::from(self.self_righting.enabled));
+            for x in [
+                self.self_righting.trigger_angle,
+                self.self_righting.max_speed,
+                self.self_righting.torque,
+                self.self_righting.damping,
+                self.rubble_mass_ratio_threshold,
+            ] {
+                h.push_f32(x)?;
+            }
+            h.push_u32(self.min_solver_substeps);
+            h.push_u32(u32::from(self.max_wheel_impulse.is_some()));
+            h.push_f32(self.max_wheel_impulse.unwrap_or(0.0))?;
+            for w in &self.wheels {
+                h.push_f32(w.tire.load_sensitivity)?;
+                h.push_f32(w.tire.reference_load)?;
+                h.push_f32(w.tire.pneumatic_trail)?;
+            }
         }
         Ok(h.finalize())
     }
