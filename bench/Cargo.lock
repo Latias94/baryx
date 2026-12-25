@@ -10,7 +10,7 @@ checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
 
 [[package]]
 name = "baryx"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "baryx-2d",
  "baryx-3d",
@@ -25,7 +25,7 @@ dependencies = [
 
 [[package]]
 name = "baryx-2d"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "baryx-core",
  "baryx-foundation",
@@ -34,7 +34,7 @@ dependencies = [
 
 [[package]]
 name = "baryx-3d"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "baryx-core",
  "baryx-foundation",
@@ -56,7 +56,7 @@ dependencies = [
 
 [[package]]
 name = "baryx-character"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "baryx-2d",
  "baryx-3d",
@@ -68,14 +68,14 @@ dependencies = [
 
 [[package]]
 name = "baryx-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "baryx-foundation",
 ]
 
 [[package]]
 name = "baryx-foundation"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "verim",
@@ -83,21 +83,21 @@ dependencies = [
 
 [[package]]
 name = "baryx-geom2d"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "baryx-foundation",
 ]
 
 [[package]]
 name = "baryx-geom3d"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "baryx-foundation",
 ]
 
 [[package]]
 name = "baryx-ragdoll"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "baryx-3d",
  "baryx-core",
@@ -107,7 +107,7 @@ dependencies = [
 
 [[package]]
 name = "baryx-softbody"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "baryx-3d",
  "baryx-core",
@@ -117,7 +117,7 @@ dependencies = [
 
 [[package]]
 name = "baryx-vehicle"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "baryx-3d",
  "baryx-core",
@@ -127,7 +127,7 @@ dependencies = [
 
 [[package]]
 name = "baryx-vhacd"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "baryx-foundation",
  "baryx-geom3d",
@@ -295,7 +295,7 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "verim"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "winapi"

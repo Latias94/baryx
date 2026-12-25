@@ -4,6 +4,8 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 
 ## [Unreleased]
 
+## [0.2.0]
+
 ### Highlights
 
 - Expanded the workspace to 13 `#![no_std]` libraries by adding `baryx-softbody` (deterministic XPBD cloth and volumetric Neo-Hookean soft bodies with two-way rigid coupling) and `baryx-vhacd` (pure-Rust deterministic offline convex decomposition), both `#![forbid(unsafe_code)]`.

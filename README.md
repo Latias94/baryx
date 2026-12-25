@@ -55,7 +55,7 @@ To add the facade crate to a project:
 
 ```toml
 [dependencies]
-baryx = "0.1"
+baryx = "0.2"
 ```
 
 ### 2D · Step a falling circle
@@ -169,7 +169,7 @@ For a lean 3D-only `no_std` + `alloc` build:
 
 ```toml
 [dependencies]
-baryx = { version = "0.1", default-features = false, features = ["3d"] }
+baryx = { version = "0.2", default-features = false, features = ["3d"] }
 ```
 
 | Feature | Effect |

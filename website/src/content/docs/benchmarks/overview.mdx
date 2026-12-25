@@ -8,7 +8,7 @@ A fast step is useful only if the bodies stay where the fixture expects them. Th
 **How to read these tables**
 - **Lower is faster** in every timing cell (`p50 / p99 ms` per step for simulation; `ns` per query for queries; `ns` per item for `verim`).
 - **`FAIL` means the stability oracle disqualified the run**, not a crash: the engine exceeded the shared penetration, drift, joint error, tunneling, or sleep-partition threshold (for example, `≤ 10 mm` stack penetration and `≤ 0.1 m` drift, or zero bullet tunnels). Disqualified runs are excluded from bolded timing winners.
-- **Test machine**: Windows x64, 8C/16T AVX2, Rust 1.100.0, sequential idle-CPU release runs (core profile: 60 warm-up ticks, 120 timed ticks, 60 tail ticks, 9 query batches of 10,000 queries; medians across three sequential runs for Baryx on the current `v0.2` branch and unchanged competitor baselines captured on the same machine and harness).
+- **Test machine**: Windows x64, 8C/16T AVX2, Rust 1.100.0, sequential idle-CPU release runs (core profile: 60 warm-up ticks, 120 timed ticks, 60 tail ticks, 9 query batches of 10,000 queries; medians across three sequential runs for Baryx `v0.2.0` and unchanged competitor baselines captured on the same machine and harness).
 
 ## Stability pass-rate summary
 
