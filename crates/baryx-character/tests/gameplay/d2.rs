@@ -511,3 +511,234 @@ fn sub_ulp_motion_and_absolute_contacts_survive_f64_rebase() {
         .unwrap();
     assert!((player.position().x - start.x - 0.0008).abs() < 1e-8);
 }
+
+#[test]
+fn registered_character2d_auto_rollback_shift_and_binary_roundtrip() {
+    let mut world = World2d::new();
+    let (floor_id, _) = floor(&mut world);
+    let (_, one_way_shape) = slab(&mut world, Vec2::new(2.0, 0.6), Vec2::new(1.5, 0.05));
+    let mut surfaces = OneWaySurfaces2d::default();
+    surfaces
+        .insert(
+            one_way_shape,
+            OneWaySurface2d {
+                normal: Vec2::Y,
+                tolerance: 0.02,
+            },
+            Rot2::IDENTITY,
+        )
+        .unwrap();
+    let target = world
+        .create_body(BodyDesc2d::dynamic_at(Vec2::new(1.4, 0.28)))
+        .unwrap();
+    world
+        .attach_shape(target, ShapeDesc2d::new(cuboid(Vec2::splat(0.25))))
+        .unwrap();
+    let mut player = CharacterVirtual2d::register_with_one_way_surfaces(
+        &mut world,
+        42,
+        CharacterSettings2d::default(),
+        Vec2::Y * 0.82,
+        surfaces.clone(),
+    )
+    .unwrap();
+    // Duplicate extension IDs must fail without mutating the world.
+    assert!(
+        CharacterVirtual2d::register(&mut world, 42, CharacterSettings2d::default(), Vec2::ZERO)
+            .is_err()
+    );
+    let crouch_shape = cuboid(Vec2::new(0.25, 0.32));
+    let crouched = player.register_shape(crouch_shape.clone()).unwrap();
+    let standing = player.shape_id();
+    world.sync_queries();
+
+    let mut commands = CharacterCommandBuffer2d::new();
+    walk(&mut player, &world, DT, Vec2::ZERO, &mut commands);
+    assert_eq!(player.ground_body(), Some(floor_id));
+
+    let mut snapshot = World2dSnapshot::default();
+    world.capture_snapshot(&mut snapshot);
+    let mut binary = Vec::new();
+    world.encode_binary_state(&mut binary).unwrap();
+    let saved_pos = player.position();
+    let saved_support = player.ground_position();
+    let saved_digest = world.canonical_digest(DigestMode::ExactInternal).unwrap();
+
+    let run = |world: &mut World2d, player: &mut CharacterVirtual2d| {
+        let mut hashes = Vec::new();
+        let mut commands = CharacterCommandBuffer2d::default();
+        for tick in 0..20 {
+            let view = world.query_view().unwrap();
+            if tick == 5 {
+                assert!(player.set_shape(crouched, &view).unwrap());
+            }
+            let vel = if tick == 12 {
+                Vec2::new(1.5, 3.0)
+            } else {
+                Vec2::X * 2.5
+            };
+            player.set_relative_velocity(vel).unwrap();
+            player
+                .extended_update(DT, G, UpdateSettings::default(), &view, &mut commands)
+                .unwrap();
+            commands.apply(world).unwrap();
+            world.step(DT, &InlineScheduler).unwrap();
+            let mut digest = CanonicalHasher::new("character.2d.registered");
+            player.encode_deterministic(&mut digest);
+            hashes.push((
+                world.canonical_digest(DigestMode::ExactInternal).unwrap(),
+                digest.finalize(),
+            ));
+        }
+        hashes
+    };
+
+    let expected = run(&mut world, &mut player);
+    assert_ne!(player.position(), saved_pos);
+    assert_eq!(player.shape_id(), crouched);
+
+    // 1. Snapshot restore updates the live handle automatically without manual restore_state.
+    world.restore_snapshot(&snapshot).unwrap();
+    assert_eq!(player.position(), saved_pos);
+    assert_eq!(player.ground_position(), saved_support);
+    assert_eq!(player.ground_body(), Some(floor_id));
+    assert_eq!(player.shape_id(), standing);
+    assert_eq!(
+        world.canonical_digest(DigestMode::ExactInternal).unwrap(),
+        saved_digest
+    );
+    assert_eq!(run(&mut world, &mut player), expected);
+
+    // 2. Origin shift on the world shifts the live handle and its cached support automatically.
+    world.restore_snapshot(&snapshot).unwrap();
+    let shift = Vec2::new(7.5, -2.25);
+    world.shift_origin(shift).unwrap();
+    assert_eq!(player.position(), saved_pos - shift);
+    assert_eq!(player.ground_position(), saved_support - shift);
+    world.sync_queries();
+    walk(&mut player, &world, DT, Vec2::X * 2.0, &mut commands);
+    assert!(player.position().x > (saved_pos - shift).x);
+
+    // 3. BARYXWLD binary state round-trip restores both in-place and fresh worlds + handles.
+    world.decode_binary_state(&binary).unwrap();
+    assert_eq!(player.position(), saved_pos);
+    assert_eq!(player.ground_body(), Some(floor_id));
+    assert_eq!(
+        world.canonical_digest(DigestMode::ExactInternal).unwrap(),
+        saved_digest
+    );
+    assert_eq!(run(&mut world, &mut player), expected);
+
+    let mut fresh_world = World2d::new();
+    let mut fresh_player = CharacterVirtual2d::register_with_one_way_surfaces(
+        &mut fresh_world,
+        42,
+        CharacterSettings2d::default(),
+        Vec2::ZERO,
+        surfaces,
+    )
+    .unwrap();
+    let fresh_crouched = fresh_player.register_shape(crouch_shape).unwrap();
+    assert_eq!(fresh_crouched, crouched);
+    fresh_world.decode_binary_state(&binary).unwrap();
+    assert_eq!(fresh_player.position(), saved_pos);
+    assert_eq!(fresh_player.ground_body(), Some(floor_id));
+    assert_eq!(
+        fresh_world
+            .canonical_digest(DigestMode::ExactInternal)
+            .unwrap(),
+        saved_digest
+    );
+    assert_eq!(run(&mut fresh_world, &mut fresh_player), expected);
+}
+
+#[cfg(feature = "f64-world")]
+#[test]
+fn registered_character2d_f64_auto_rollback_shift_and_binary_roundtrip() {
+    use baryx_2d::{World2dF64, World2dF64Snapshot, foundation::math::DVec2};
+    use baryx_character::{CharacterCommandBuffer2dF64, CharacterVirtual2dF64};
+
+    let origin = DVec2::new(50_000., 50_000.);
+    let mut world = World2dF64::new();
+    let floor_id = world
+        .create_body_f64(
+            origin.offset(Vec2::new(0., -0.25)),
+            BodyDesc2d::static_at(Vec2::ZERO),
+        )
+        .unwrap();
+    world
+        .attach_shape(floor_id, ShapeDesc2d::new(cuboid(Vec2::new(6., 0.25))))
+        .unwrap();
+    world.shift_origin(origin).unwrap();
+    world.sync_queries();
+
+    let start = origin.offset(Vec2::Y * 0.82);
+    let mut player =
+        CharacterVirtual2dF64::register(&mut world, 77, CharacterSettings2d::default(), start)
+            .unwrap();
+    let mut commands = CharacterCommandBuffer2dF64::new();
+    player.set_relative_velocity(Vec2::X * 0.4).unwrap();
+    player
+        .extended_update(
+            DT,
+            G,
+            UpdateSettings::default(),
+            &world.query_view().unwrap(),
+            &mut commands,
+        )
+        .unwrap();
+    assert_eq!(player.ground_body(), Some(floor_id));
+
+    let mut snap = World2dF64Snapshot::default();
+    world.capture_snapshot(&mut snap);
+    let mut binary = Vec::new();
+    world.encode_binary_state(&mut binary).unwrap();
+    let saved_pos = player.position();
+    let saved_support = player.ground_position();
+
+    for _ in 0..8 {
+        player.set_relative_velocity(Vec2::X * 1.5).unwrap();
+        player
+            .extended_update(
+                DT,
+                G,
+                UpdateSettings::default(),
+                &world.query_view().unwrap(),
+                &mut commands,
+            )
+            .unwrap();
+        world.step(DT, &InlineScheduler).unwrap();
+    }
+    let advanced_pos = player.position();
+    assert!(advanced_pos.x > saved_pos.x + 0.1);
+
+    // Snapshot restore syncs the live f64 handle automatically.
+    world.restore_snapshot(&snap).unwrap();
+    assert_eq!(player.position(), saved_pos);
+    assert_eq!(player.ground_position(), saved_support);
+
+    // Hybrid local frame shift keeps absolute DVec2 character coordinates intact.
+    let next = origin.offset(Vec2::new(100., 25.));
+    world.shift_origin(next).unwrap();
+    assert_eq!(player.position(), saved_pos);
+    assert_eq!(player.ground_position(), saved_support);
+
+    // BARYXWLD binary round-trip restores the live handle and replays identically.
+    world.decode_binary_state(&binary).unwrap();
+    assert_eq!(player.position(), saved_pos);
+    assert_eq!(player.ground_body(), Some(floor_id));
+    for _ in 0..8 {
+        player.set_relative_velocity(Vec2::X * 1.5).unwrap();
+        player
+            .extended_update(
+                DT,
+                G,
+                UpdateSettings::default(),
+                &world.query_view().unwrap(),
+                &mut commands,
+            )
+            .unwrap();
+        world.step(DT, &InlineScheduler).unwrap();
+    }
+    assert_eq!(player.position(), advanced_pos);
+}

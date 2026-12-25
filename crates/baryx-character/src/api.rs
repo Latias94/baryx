@@ -163,14 +163,16 @@ macro_rules! controller_accessors {
 
         /// The origin of the active shape in world position precision.
         pub fn position(&self) -> $point {
-            self.state.position
+            self.live_state().0.position
         }
 
         /// Teleports without clearance testing and invalidates cached support.
         pub fn set_position(&mut self, position: $point) -> Result {
             finite(Position::finite(position))?;
+            self.sync_from_shared();
             self.state.position = position;
             self.reset_support();
+            self.publish_shared();
             Ok(())
         }
 
@@ -186,54 +188,70 @@ macro_rules! controller_accessors {
             use baryx_core::ReconcileOutcome;
             policy.validate()?;
             finite(Position::finite(position) && velocity.is_finite())?;
-            if !policy.allows_soft(Position::distance_squared(position, self.position()), 0.) {
-                self.set_position(position)?;
+            self.sync_from_shared();
+            let current_position = self.state.position;
+            let current_velocity = (self.state.velocity + self.state.carry()).flush_subnormal();
+            if !policy.allows_soft(Position::distance_squared(position, current_position), 0.) {
+                self.state.position = position;
+                self.reset_support();
                 self.state.velocity = velocity.flush_subnormal();
+                self.publish_shared();
                 return Ok(ReconcileOutcome::Teleported);
             }
-            if self.position() == position && self.linear_velocity() == velocity {
+            if current_position == position && current_velocity == velocity {
                 return Ok(ReconcileOutcome::Skipped);
             }
-            self.set_linear_velocity(velocity)?;
+            let relative = velocity - self.state.carry();
+            finite(relative.is_finite() && (relative + self.state.carry()).is_finite())?;
+            self.state.velocity = relative.flush_subnormal();
             self.state.position = position;
+            self.publish_shared();
             Ok(ReconcileOutcome::SoftReconciled)
         }
 
         /// Current normalized collision-shape orientation.
         pub fn rotation(&self) -> $rotation {
-            self.rotation
+            self.live_state().1
         }
 
         /// Locomotion velocity in world axes, including any inherited support velocity.
         pub fn linear_velocity(&self) -> $vec {
-            (self.state.velocity + self.state.carry()).flush_subnormal()
+            let state = self.live_state().0;
+            (state.velocity + state.carry()).flush_subnormal()
         }
 
         /// Assigns a world-space velocity. On walkable ground, subtracts the cached carry velocity.
         pub fn set_linear_velocity(&mut self, velocity: $vec) -> Result {
-            self.set_relative_velocity(velocity - self.state.carry())
+            self.sync_from_shared();
+            let relative = velocity - self.state.carry();
+            finite(relative.is_finite() && (relative + self.state.carry()).is_finite())?;
+            self.state.velocity = relative.flush_subnormal();
+            self.publish_shared();
+            Ok(())
         }
 
         /// Locomotion velocity relative to walkable ground, otherwise world velocity.
         pub fn relative_velocity(&self) -> $vec {
-            self.state.velocity
+            self.live_state().0.velocity
         }
 
         /// Assigns locomotion velocity relative to walkable ground. A positive up component jumps.
         pub fn set_relative_velocity(&mut self, velocity: $vec) -> Result {
+            self.sync_from_shared();
             finite(velocity.is_finite() && (velocity + self.state.carry()).is_finite())?;
             self.state.velocity = velocity.flush_subnormal();
+            self.publish_shared();
             Ok(())
         }
 
         /// ID of the active shape in this character's palette.
         pub fn shape_id(&self) -> CharacterShapeId {
-            self.state.profile
+            self.live_state().0.profile
         }
 
         /// Active solid geometry.
         pub fn shape(&self) -> &$shape {
-            &self.profiles[self.state.profile.0 as usize].shape
+            &self.profiles[self.shape_id().0 as usize].shape
         }
 
         /// Adds a validated immutable shape for future clearance-tested swaps.
@@ -249,55 +267,60 @@ macro_rules! controller_accessors {
             }
             let index =
                 u32::try_from(self.profiles.len()).map_err(|_| PhysicsError::CapacityExceeded)?;
+            self.ensure_shared_profile_capacity(self.profiles.len())?;
             self.profiles
                 .try_reserve(1)
                 .map_err(|_| PhysicsError::CapacityExceeded)?;
+            self.push_shared_profile(new.digest)?;
             self.profiles.push(new);
             Ok(CharacterShapeId(index))
         }
 
         /// Latest support classification, refreshed by a successful update.
         pub fn ground_state(&self) -> GroundState {
-            self.state.ground
+            self.live_state().0.ground
         }
 
         /// Cached upward support contact, including steep ground if present.
         pub fn ground_contact(&self) -> Option<$contact> {
-            self.state.support
+            self.live_state().0.support
         }
 
         /// Supporting surface normal, or zero without upward support.
         pub fn ground_normal(&self) -> $vec {
-            self.state
+            self.live_state()
+                .0
                 .support
                 .map_or(<$vec>::ZERO, |hit| hit.surface_normal)
         }
 
         /// Supporting target witness, or the character origin without support.
         pub fn ground_position(&self) -> $point {
-            self.state
-                .support
-                .map_or(self.state.position, |hit| hit.position)
+            let state = self.live_state().0;
+            state.support.map_or(state.position, |hit| hit.position)
         }
 
         /// Cached support velocity at the ground witness.
         pub fn ground_velocity(&self) -> $vec {
-            self.state.support.map_or(<$vec>::ZERO, |hit| hit.velocity)
+            self.live_state()
+                .0
+                .support
+                .map_or(<$vec>::ZERO, |hit| hit.velocity)
         }
 
         /// Body under the latest support contact.
         pub fn ground_body(&self) -> Option<BodyId> {
-            self.state.support.map(|hit| hit.body)
+            self.live_state().0.support.map(|hit| hit.body)
         }
 
         /// Fixture or instance under the latest support contact.
         pub fn ground_shape(&self) -> Option<ShapeId> {
-            self.state.support.map(|hit| hit.shape)
+            self.live_state().0.support.map(|hit| hit.shape)
         }
 
         /// Ground material, zero if there is no support.
         pub fn ground_material(&self) -> u32 {
-            self.state.support.map_or(0, |hit| hit.material)
+            self.live_state().0.support.map_or(0, |hit| hit.material)
         }
 
         /// Tests an outward unit surface normal against the configured slope limit.
@@ -307,7 +330,7 @@ macro_rules! controller_accessors {
 
         /// Tests whether the cached ground and a requested displacement permit a stair trial.
         pub fn can_walk_stairs(&self, displacement: $vec) -> bool {
-            motion::can_step(self.cfg, self.state, displacement)
+            motion::can_step(self.cfg, self.live_state().0, displacement)
         }
 
         /// Writes a standalone rollback payload, reusing the caller's buffer.

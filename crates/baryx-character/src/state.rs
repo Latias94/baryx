@@ -1,14 +1,208 @@
-use alloc::vec::Vec;
+use alloc::{boxed::Box, vec::Vec};
 use baryx_foundation::{
     error::PhysicsError,
     hash::CanonicalHasher,
     id::{BodyId, ShapeId},
     math::{canonicalize_zero_f32, sin_cos},
 };
-use core::ops::{Add, Mul, Neg, Sub};
+use core::{
+    array,
+    hint::spin_loop,
+    ops::{Add, Mul, Neg, Sub},
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
+};
 
 pub(crate) type Result<T = ()> = core::result::Result<T, PhysicsError>;
 pub(crate) const STATE_VERSION: u32 = 1;
+pub(crate) const MAX_SHARED_PROFILES: usize = 64;
+
+pub(crate) struct SpinLock(AtomicBool);
+
+pub(crate) struct SpinGuard<'a>(&'a AtomicBool);
+
+impl Drop for SpinGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+impl SpinLock {
+    pub(crate) const fn new() -> Self {
+        Self(AtomicBool::new(false))
+    }
+
+    pub(crate) fn lock(&self) -> SpinGuard<'_> {
+        while self
+            .0
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            spin_loop();
+        }
+        SpinGuard(&self.0)
+    }
+}
+
+pub(crate) struct AtomicProfiles {
+    count: AtomicU32,
+    digests: Box<[[AtomicU32; 8]]>,
+}
+
+impl AtomicProfiles {
+    pub(crate) fn new<S>(initial: &[Profile<S>]) -> Result<Self> {
+        if initial.len() > MAX_SHARED_PROFILES {
+            return Err(PhysicsError::CapacityExceeded);
+        }
+        let mut storage = Vec::new();
+        storage
+            .try_reserve_exact(MAX_SHARED_PROFILES)
+            .map_err(|_| PhysicsError::CapacityExceeded)?;
+        for _ in 0..MAX_SHARED_PROFILES {
+            storage.push(array::from_fn(|_| AtomicU32::new(0)));
+        }
+        let table = Self {
+            count: AtomicU32::new(initial.len() as u32),
+            digests: storage.into_boxed_slice(),
+        };
+        for (slot, entry) in table.digests.iter().zip(initial) {
+            write_digest_words(slot, entry.digest);
+        }
+        Ok(table)
+    }
+
+    pub(crate) fn push_locked(&self, digest: [u8; 32]) -> Result<u32> {
+        let index = self.count.load(Ordering::Relaxed) as usize;
+        if index >= self.digests.len() {
+            return Err(PhysicsError::CapacityExceeded);
+        }
+        write_digest_words(&self.digests[index], digest);
+        self.count.store((index + 1) as u32, Ordering::Relaxed);
+        Ok(index as u32)
+    }
+
+    pub(crate) fn digest_locked(&self, id: CharacterShapeId) -> Option<[u8; 32]> {
+        let index = id.0 as usize;
+        if index >= self.count.load(Ordering::Relaxed) as usize {
+            return None;
+        }
+        Some(read_digest_words(&self.digests[index]))
+    }
+}
+
+fn write_digest_words(dst: &[AtomicU32; 8], digest: [u8; 32]) {
+    for (slot, chunk) in dst.iter().zip(digest.as_chunks::<4>().0) {
+        slot.store(u32::from_le_bytes(*chunk), Ordering::Relaxed);
+    }
+}
+
+fn read_digest_words(src: &[AtomicU32; 8]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for (index, word) in src.iter().enumerate() {
+        out[index * 4..(index + 1) * 4]
+            .copy_from_slice(&word.load(Ordering::Relaxed).to_le_bytes());
+    }
+    out
+}
+
+pub(crate) fn split_u64(value: u64) -> [u32; 2] {
+    [value as u32, (value >> 32) as u32]
+}
+
+pub(crate) fn join_u64(lo: u32, hi: u32) -> u64 {
+    u64::from(lo) | (u64::from(hi) << 32)
+}
+
+pub(crate) fn decode_ground(word: u32) -> GroundState {
+    match word {
+        0 => GroundState::OnGround,
+        1 => GroundState::OnSteepGround,
+        2 => GroundState::NotSupported,
+        _ => GroundState::InAir,
+    }
+}
+
+pub(crate) struct AtomicWriter<'a> {
+    words: &'a [AtomicU32],
+    cursor: usize,
+}
+
+impl<'a> AtomicWriter<'a> {
+    pub(crate) fn new(words: &'a [AtomicU32]) -> Self {
+        Self { words, cursor: 0 }
+    }
+
+    pub(crate) fn word(&mut self, value: u32) {
+        self.words[self.cursor].store(value, Ordering::Relaxed);
+        self.cursor += 1;
+    }
+
+    pub(crate) fn wide(&mut self, value: u64) {
+        for word in split_u64(value) {
+            self.word(word);
+        }
+    }
+
+    pub(crate) fn zeros(&mut self, count: usize) {
+        for _ in 0..count {
+            self.word(0);
+        }
+    }
+
+    pub(crate) fn surface_opt(&mut self, surface: Option<Surface>) {
+        if let Some(surface) = surface {
+            self.wide(surface.body.raw());
+            self.wide(surface.shape.raw());
+        } else {
+            self.wide(BodyId::NULL.raw());
+            self.wide(ShapeId::NULL.raw());
+        }
+    }
+
+    pub(crate) fn finish(self) {
+        debug_assert_eq!(self.cursor, self.words.len());
+    }
+}
+
+pub(crate) struct AtomicReader<'a> {
+    words: &'a [AtomicU32],
+    cursor: usize,
+}
+
+impl<'a> AtomicReader<'a> {
+    pub(crate) fn new(words: &'a [AtomicU32]) -> Self {
+        Self { words, cursor: 0 }
+    }
+
+    pub(crate) fn word(&mut self) -> u32 {
+        let value = self.words[self.cursor].load(Ordering::Relaxed);
+        self.cursor += 1;
+        value
+    }
+
+    pub(crate) fn wide(&mut self) -> u64 {
+        let lo = self.word();
+        let hi = self.word();
+        join_u64(lo, hi)
+    }
+
+    pub(crate) fn skip(&mut self, count: usize) {
+        self.cursor += count;
+    }
+
+    pub(crate) fn surface_opt(&mut self) -> Option<Surface> {
+        let body = read_body(self.wide());
+        let shape = read_shape(self.wide());
+        if body.raw() == 0 && shape.raw() == 0 {
+            None
+        } else {
+            Some(Surface { body, shape })
+        }
+    }
+
+    pub(crate) fn finish(self) {
+        debug_assert_eq!(self.cursor, self.words.len());
+    }
+}
 
 pub(crate) fn check(valid: bool) -> Result {
     valid.then_some(()).ok_or(PhysicsError::InvalidParameter)
@@ -416,12 +610,16 @@ impl<V: Vector, P: Position<V>> Runtime<V, P> {
         Ok(())
     }
 
-    pub(crate) fn write<S>(&self, out: &mut impl Write, profiles: &[Profile<S>]) {
+    pub(crate) fn write_with(
+        &self,
+        out: &mut impl Write,
+        digest_of: impl Fn(CharacterShapeId) -> [u8; 32],
+    ) {
         self.position.write(out);
         self.velocity.write(out);
         out.word(self.ground as u32);
         out.word(self.profile.0);
-        out.signature(profiles[self.profile.0 as usize].digest);
+        out.signature(digest_of(self.profile));
         if let Some(contact) = self.support {
             out.wide(contact.body.raw());
             out.wide(contact.shape.raw());
@@ -436,9 +634,9 @@ impl<V: Vector, P: Position<V>> Runtime<V, P> {
         Surface::write_optional(self.departed, out);
     }
 
-    pub(crate) fn read<S>(
+    pub(crate) fn read_with(
         input: &mut Read<'_>,
-        profiles: &[Profile<S>],
+        digest_of: impl Fn(CharacterShapeId) -> Option<[u8; 32]>,
         cfg: Tuning<V>,
     ) -> Result<Self> {
         let position = P::read(input)?;
@@ -452,11 +650,7 @@ impl<V: Vector, P: Position<V>> Runtime<V, P> {
         };
         let profile = CharacterShapeId(input.word()?);
         let signature = input.take::<32>()?;
-        check(
-            profiles
-                .get(profile.0 as usize)
-                .is_some_and(|entry| entry.digest == signature),
-        )?;
+        check(digest_of(profile).is_some_and(|expected| expected == signature))?;
         let support = if matches!(ground, GroundState::OnGround | GroundState::OnSteepGround) {
             let body = read_body(input.wide()?);
             let shape = read_shape(input.wide()?);

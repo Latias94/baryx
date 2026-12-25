@@ -95,6 +95,9 @@ mod state;
 mod tracked;
 
 pub use controller::{VehicleController3d, WheelCorrection3d};
+/// Wheeled vehicle controller with double-precision world positions.
+#[cfg(feature = "f64-world")]
+pub type VehicleController3dF64 = VehicleController3d<baryx_3d::DVec3>;
 pub use desc::{
     AntiRollBarDesc, DifferentialDesc, DifferentialKind, EngineSettings, Gear, SpringSettings,
     SteeringSettings, SuspensionSettings, TireSettings, TorquePoint, TransmissionMode,
@@ -104,11 +107,17 @@ pub use motorcycle::{
     MotorcycleController3d, MotorcycleDesc3d, MotorcycleInput3d, MotorcycleState3d,
     MotorcycleTelemetry3d,
 };
+/// Motorcycle controller with double-precision world positions.
+#[cfg(feature = "f64-world")]
+pub type MotorcycleController3dF64 = MotorcycleController3d<baryx_3d::DVec3>;
 pub use state::{DrivetrainState, WheelState3d};
 pub use tracked::{
     TrackTelemetry3d, TrackedVehicleController3d, TrackedVehicleDesc3d, TrackedVehicleInput3d,
     TrackedVehicleState3d, TrackedVehicleTelemetry3d,
 };
+/// Tracked vehicle controller with double-precision world positions.
+#[cfg(feature = "f64-world")]
+pub type TrackedVehicleController3dF64 = TrackedVehicleController3d<baryx_3d::DVec3>;
 
 use baryx_3d::PhysicsError;
 
@@ -127,5 +136,69 @@ fn finite(condition: bool) -> Result {
         Ok(())
     } else {
         Err(PhysicsError::NonFinite)
+    }
+}
+
+#[cfg(all(test, feature = "f64-world"))]
+mod f64_alias_tests {
+    use super::*;
+    use alloc::vec;
+    use baryx_3d::{BodyDesc3d, Box3d, DVec3, Shape3d, ShapeDesc3d, Vec3, World3dF64};
+
+    fn chassis(world: &mut World3dF64, origin: DVec3) -> baryx_3d::BodyId {
+        let body = world.create_body(BodyDesc3d::dynamic_at(origin)).unwrap();
+        let hull = Shape3d::Box(Box3d::try_new(Vec3::new(0.8, 0.2, 1.5)).unwrap());
+        world.attach_shape(body, ShapeDesc3d::new(hull)).unwrap();
+        body
+    }
+
+    #[test]
+    fn f64_controller_aliases_register_and_step() {
+        let mut world = World3dF64::new();
+        let origin = DVec3::new(10_000.0, 2.0, -10_000.0);
+        let car_body = chassis(&mut world, origin);
+        let bike_body = chassis(&mut world, origin + DVec3::new(10.0, 0.0, 0.0));
+        let tank_body = chassis(&mut world, origin + DVec3::new(20.0, 0.0, 0.0));
+
+        let wheels = vec![
+            WheelDesc3d::new(Vec3::new(-0.8, 0.0, 1.2)),
+            WheelDesc3d::new(Vec3::new(0.8, 0.0, 1.2)),
+            WheelDesc3d::new(Vec3::new(-0.8, 0.0, -1.2)),
+            WheelDesc3d::new(Vec3::new(0.8, 0.0, -1.2)),
+        ];
+        let mut car: VehicleController3dF64 =
+            VehicleController3dF64::register(&mut world, 1, car_body, VehicleDesc3d::new(wheels))
+                .unwrap();
+        let mut bike: MotorcycleController3dF64 =
+            MotorcycleController3dF64::register(&mut world, 2, bike_body, Default::default())
+                .unwrap();
+        let mut tank: TrackedVehicleController3dF64 =
+            TrackedVehicleController3dF64::register(&mut world, 3, tank_body, Default::default())
+                .unwrap();
+
+        let dt = 1.0 / 60.0;
+        car.prepare_step(&mut world, dt, VehicleInput::default())
+            .unwrap();
+        bike.prepare_step(&mut world, dt, MotorcycleInput3d::default())
+            .unwrap();
+        tank.prepare_step(&mut world, dt, TrackedVehicleInput3d::default())
+            .unwrap();
+        world.step(dt).unwrap();
+
+        assert!((car.wheel_state(0).unwrap().world_wheel_transform.p.x - 10_000.0).abs() < 2.0);
+        assert!((bike.telemetry().unwrap().front.world_wheel_transform.p.x - 10_010.0).abs() < 2.0);
+        assert!(
+            (tank
+                .telemetry()
+                .unwrap()
+                .left
+                .front
+                .world_wheel_transform
+                .p
+                .x
+                - 10_020.0)
+                .abs()
+                < 2.0
+        );
     }
 }

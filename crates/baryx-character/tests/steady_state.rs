@@ -129,3 +129,116 @@ fn check_3d() {
     world.apply_batch_ordered(&mut commands).unwrap();
     assert!(world.body_velocity(target).unwrap().0.x > 0.);
 }
+
+#[test]
+fn registered_character_world_snapshots_do_not_allocate() {
+    #[cfg(feature = "2d")]
+    check_registered_2d();
+    #[cfg(feature = "3d")]
+    check_registered_3d();
+}
+
+#[cfg(feature = "2d")]
+fn check_registered_2d() {
+    use baryx_2d::{
+        BodyDesc2d, ShapeDesc2d, World2d, World2dSnapshot,
+        foundation::math::Vec2,
+        geom::{Box2d, Shape2d},
+    };
+    use baryx_character::{
+        CharacterCommandBuffer2d, CharacterSettings2d, CharacterVirtual2d, UpdateSettings,
+    };
+    let mut world = World2d::new();
+    let floor = world
+        .create_body(BodyDesc2d::static_at(-Vec2::Y * 0.25))
+        .unwrap();
+    world
+        .attach_shape(
+            floor,
+            ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::new(4., 0.25)).unwrap())),
+        )
+        .unwrap();
+    world.sync_queries();
+    let mut player = CharacterVirtual2d::register(
+        &mut world,
+        11,
+        CharacterSettings2d::default(),
+        Vec2::Y * 0.82,
+    )
+    .unwrap();
+    let mut commands = CharacterCommandBuffer2d::new();
+    let mut snap = World2dSnapshot::default();
+    let mut end_of_tick = World2dSnapshot::default();
+    player.set_relative_velocity(Vec2::X * 2.).unwrap();
+    world.capture_snapshot(&mut snap);
+    world.capture_snapshot(&mut end_of_tick);
+    assert_reuses_allocations(|_| {
+        commands.clear();
+        world.restore_snapshot(&snap).unwrap();
+        world.sync_queries();
+        player
+            .extended_update(
+                0.25,
+                -Vec2::Y * 9.81,
+                UpdateSettings::default(),
+                &world.query_view().unwrap(),
+                &mut commands,
+            )
+            .unwrap();
+        assert_eq!(player.ground_body(), Some(floor));
+        world.capture_snapshot(&mut end_of_tick);
+        world.restore_snapshot(&end_of_tick).unwrap();
+    });
+}
+
+#[cfg(feature = "3d")]
+fn check_registered_3d() {
+    use baryx_3d::{
+        BodyDesc3d, Box3d, CommandBuffer3d, Shape3d, ShapeDesc3d, Vec3, World3d, World3dSnapshot,
+    };
+    use baryx_character::{CharacterSettings3d, CharacterVirtual3d, UpdateSettings};
+    let mut world = World3d::new();
+    world.reserve_rollback_capacity(8, 8, 16, 12).unwrap();
+    let floor = world
+        .create_body(BodyDesc3d::static_at(-Vec3::Y * 0.25))
+        .unwrap();
+    world
+        .attach_shape(
+            floor,
+            ShapeDesc3d::new(Shape3d::Box(
+                Box3d::try_new(Vec3::new(4., 0.25, 4.)).unwrap(),
+            )),
+        )
+        .unwrap();
+    world.sync_queries().unwrap();
+    let mut player = CharacterVirtual3d::register(
+        &mut world,
+        11,
+        CharacterSettings3d::default(),
+        Vec3::Y * 0.82,
+    )
+    .unwrap();
+    let mut commands = CommandBuffer3d::default();
+    let mut snap = World3dSnapshot::default();
+    let mut end_of_tick = World3dSnapshot::default();
+    player.set_relative_velocity(Vec3::X * 2.).unwrap();
+    world.capture_snapshot(&mut snap);
+    world.capture_snapshot(&mut end_of_tick);
+    assert_reuses_allocations(|index| {
+        commands.clear(index);
+        world.restore_snapshot(&snap).unwrap();
+        world.sync_queries().unwrap();
+        player
+            .extended_update(
+                0.25,
+                -Vec3::Y * 9.81,
+                UpdateSettings::default(),
+                &world.query_view().unwrap(),
+                &mut commands,
+            )
+            .unwrap();
+        assert_eq!(player.ground_body(), Some(floor));
+        world.capture_snapshot(&mut end_of_tick);
+        world.restore_snapshot(&end_of_tick).unwrap();
+    });
+}

@@ -109,13 +109,41 @@ pub mod prelude {
 }
 
 pub use baryx_core::{
-    scheduler::InlineScheduler,
+    events::*,
+    rollback::{RollbackRing, RollbackSnapshot},
+    scheduler::*,
     solver_sets::{BodyType, SolverConfig},
 };
 pub use foundation::{
     bvh::{CollisionFilter, Ray2d},
     error::PhysicsError,
     id::{BodyId, JointId, ShapeId},
-    math::{Aabb2, Rot2, Transform2, Vec2},
+    math::{Aabb2, DVec2, Rot2, Transform2, Vec2, WorldTransform2F64},
+    simd::SimdMode,
 };
-pub use geom::{Box2d, Capsule2d, Circle2d, Shape2d};
+pub use geom::{Box2d, Capsule2d, ChainSegment2d, Circle2d, ConvexPolygon2d, Segment2d, Shape2d};
+
+#[cfg(test)]
+mod reexport_tests {
+    #[test]
+    fn crate_root_and_prelude_expose_ergonomic_types() {
+        use crate::prelude::{
+            ChainSegment2d, ContactEvent, ContactEventKind, ConvexPolygon2d, DVec2,
+            InlineScheduler, RollbackRing, RollbackSnapshot, Segment2d, SimdMode, StepEvents,
+            TaskScheduler, World2dSnapshot, WorldTransform2F64,
+        };
+        let _: SimdMode = SimdMode::Auto;
+        let _: DVec2 = DVec2::ZERO;
+        let _: WorldTransform2F64 = WorldTransform2F64::IDENTITY;
+        let _: InlineScheduler = InlineScheduler;
+        let _: ContactEventKind = ContactEventKind::Begin;
+        let _events = StepEvents::default();
+        let _ring = RollbackRing::<World2dSnapshot>::try_with_capacity(2).unwrap();
+        fn assert_traits<S: RollbackSnapshot, T: TaskScheduler>() {}
+        assert_traits::<World2dSnapshot, InlineScheduler>();
+        let _ = core::any::type_name::<ContactEvent>();
+        let _ = core::any::type_name::<ConvexPolygon2d>();
+        let _ = core::any::type_name::<Segment2d>();
+        let _ = core::any::type_name::<ChainSegment2d>();
+    }
+}

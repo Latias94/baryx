@@ -4,7 +4,7 @@ use crate::{
     motion::{self, Hit, Rotation, Scene, Scratch, StepMotion},
     state::*,
 };
-use alloc::{vec, vec::Vec};
+use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
 use baryx_2d::{
     InternalEdgeRemovingCollector2d, OneWaySurface2d, QueryFilter2d, QueryView2d,
     ShapeCastStatus2d, World2d, WorldShapeCastHit2d,
@@ -16,6 +16,11 @@ use baryx_foundation::{
     hash::CanonicalHasher,
     id::{BodyId, ShapeId},
     math::{Rot2, Transform2, Vec2, atan2},
+};
+use core::{
+    array,
+    marker::PhantomData,
+    sync::atomic::{AtomicU32, Ordering},
 };
 #[cfg(feature = "f64-world")]
 use {
@@ -331,6 +336,402 @@ macro_rules! bind_scene {
     }};
 }
 
+trait Position2dWords: Position<Vec2> {
+    fn to_words(self) -> [u32; 4];
+    fn from_words(words: [u32; 4]) -> Self;
+    fn subtract_vec2(self, delta: Vec2) -> Self;
+}
+
+impl Position2dWords for Vec2 {
+    fn to_words(self) -> [u32; 4] {
+        [self.x.to_bits(), self.y.to_bits(), 0, 0]
+    }
+
+    fn from_words(words: [u32; 4]) -> Self {
+        Self::new(f32::from_bits(words[0]), f32::from_bits(words[1]))
+    }
+
+    fn subtract_vec2(self, delta: Vec2) -> Self {
+        self - delta
+    }
+}
+
+#[cfg(feature = "f64-world")]
+impl Position2dWords for DVec2 {
+    fn to_words(self) -> [u32; 4] {
+        let [xl, xh] = split_u64(self.x.to_bits());
+        let [yl, yh] = split_u64(self.y.to_bits());
+        [xl, xh, yl, yh]
+    }
+
+    fn from_words(words: [u32; 4]) -> Self {
+        Self::new(
+            f64::from_bits(join_u64(words[0], words[1])),
+            f64::from_bits(join_u64(words[2], words[3])),
+        )
+    }
+
+    fn subtract_vec2(self, delta: Vec2) -> Self {
+        self - Self::from(delta)
+    }
+}
+
+const SHARED_2D_WORDS: usize = 36;
+
+struct Shared2d<P> {
+    extension_id: u32,
+    cfg: Tuning<Vec2>,
+    config_digest: [u8; 32],
+    surface_digest: [u8; 32],
+    surface_shapes: Box<[ShapeId]>,
+    local_origin_shift: bool,
+    lock: SpinLock,
+    words: [AtomicU32; SHARED_2D_WORDS],
+    passages_len: AtomicU32,
+    passages: Box<[AtomicU32]>,
+    profiles: AtomicProfiles,
+    _marker: PhantomData<fn() -> P>,
+}
+
+impl<P: Position2dWords> Shared2d<P> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        extension_id: u32,
+        cfg: Tuning<Vec2>,
+        config_digest: [u8; 32],
+        surface_digest: [u8; 32],
+        surfaces: &OneWaySurfaces2d,
+        local_origin_shift: bool,
+        state: Runtime<Vec2, P>,
+        rotation: Rot2,
+        ignored: Option<Surface>,
+        passages: &[Surface],
+        profiles: &[Profile<Shape2d>],
+    ) -> Result<Self> {
+        let surface_count = surfaces.entries.len();
+        let mut surface_shapes = Vec::new();
+        surface_shapes
+            .try_reserve_exact(surface_count)
+            .map_err(|_| PhysicsError::CapacityExceeded)?;
+        surface_shapes.extend(surfaces.entries.iter().map(|&(shape, _)| shape));
+        let passage_words_len = surface_count
+            .checked_mul(4)
+            .ok_or(PhysicsError::CapacityExceeded)?;
+        let mut passage_words = Vec::new();
+        passage_words
+            .try_reserve_exact(passage_words_len)
+            .map_err(|_| PhysicsError::CapacityExceeded)?;
+        for _ in 0..passage_words_len {
+            passage_words.push(AtomicU32::new(0));
+        }
+        let shared = Self {
+            extension_id,
+            cfg,
+            config_digest,
+            surface_digest,
+            surface_shapes: surface_shapes.into_boxed_slice(),
+            local_origin_shift,
+            lock: SpinLock::new(),
+            words: array::from_fn(|_| AtomicU32::new(0)),
+            passages_len: AtomicU32::new(0),
+            passages: passage_words.into_boxed_slice(),
+            profiles: AtomicProfiles::new(profiles)?,
+            _marker: PhantomData,
+        };
+        shared.store(state, rotation, ignored, passages);
+        Ok(shared)
+    }
+
+    fn has_surface(&self, shape: ShapeId) -> bool {
+        self.surface_shapes
+            .binary_search_by_key(&shape.raw(), |entry| entry.raw())
+            .is_ok()
+    }
+
+    fn store_header_locked(
+        &self,
+        state: Runtime<Vec2, P>,
+        rotation: Rot2,
+        ignored: Option<Surface>,
+    ) {
+        let mut w = AtomicWriter::new(&self.words);
+        let put_vec = |w: &mut AtomicWriter<'_>, v: Vec2| {
+            w.word(v.x.to_bits());
+            w.word(v.y.to_bits());
+        };
+        let put_pos = |w: &mut AtomicWriter<'_>, p: P| {
+            for word in p.to_words() {
+                w.word(word);
+            }
+        };
+        w.word(rotation.cos.to_bits());
+        w.word(rotation.sin.to_bits());
+        w.surface_opt(ignored);
+        put_pos(&mut w, state.position);
+        put_vec(&mut w, state.velocity);
+        w.word(state.ground as u32);
+        w.word(state.profile.0);
+        if let Some(contact) = state.support {
+            w.word(1);
+            w.wide(contact.body.raw());
+            w.wide(contact.shape.raw());
+            w.word(contact.subshape);
+            w.word(contact.material);
+            put_pos(&mut w, contact.position);
+            put_vec(&mut w, contact.normal);
+            put_vec(&mut w, contact.surface_normal);
+            put_vec(&mut w, contact.velocity);
+            w.word(contact.separation.to_bits());
+        } else {
+            w.zeros(18);
+        }
+        w.surface_opt(state.departed);
+        w.finish();
+    }
+
+    fn load_header_locked(&self) -> (Runtime<Vec2, P>, Rot2, Option<Surface>) {
+        let mut r = AtomicReader::new(&self.words);
+        let get_vec = |r: &mut AtomicReader<'_>| {
+            Vec2::new(f32::from_bits(r.word()), f32::from_bits(r.word()))
+        };
+        let get_pos =
+            |r: &mut AtomicReader<'_>| P::from_words([r.word(), r.word(), r.word(), r.word()]);
+        let rotation = Rot2 {
+            cos: f32::from_bits(r.word()),
+            sin: f32::from_bits(r.word()),
+        };
+        let ignored = r.surface_opt();
+        let position = get_pos(&mut r);
+        let velocity = get_vec(&mut r);
+        let ground = decode_ground(r.word());
+        let profile = CharacterShapeId(r.word());
+        let support = if r.word() != 0 {
+            Some(CharacterContact {
+                body: read_body(r.wide()),
+                shape: read_shape(r.wide()),
+                subshape: r.word(),
+                material: r.word(),
+                position: get_pos(&mut r),
+                normal: get_vec(&mut r),
+                surface_normal: get_vec(&mut r),
+                velocity: get_vec(&mut r),
+                separation: f32::from_bits(r.word()),
+            })
+        } else {
+            r.skip(17);
+            None
+        };
+        let departed = r.surface_opt();
+        r.finish();
+        (
+            Runtime {
+                position,
+                velocity,
+                ground,
+                support,
+                profile,
+                departed,
+            },
+            rotation,
+            ignored,
+        )
+    }
+
+    fn load_passage_locked(&self, index: usize) -> Surface {
+        let base = index * 4;
+        let body = read_body(join_u64(
+            self.passages[base].load(Ordering::Relaxed),
+            self.passages[base + 1].load(Ordering::Relaxed),
+        ));
+        let shape = read_shape(join_u64(
+            self.passages[base + 2].load(Ordering::Relaxed),
+            self.passages[base + 3].load(Ordering::Relaxed),
+        ));
+        Surface { body, shape }
+    }
+
+    fn store_passages_locked(&self, passages: &[Surface]) {
+        let count = passages.len().min(self.surface_shapes.len());
+        self.passages_len.store(count as u32, Ordering::Relaxed);
+        for (index, surface) in passages[..count].iter().enumerate() {
+            let base = index * 4;
+            let [bl, bh] = split_u64(surface.body.raw());
+            let [sl, sh] = split_u64(surface.shape.raw());
+            self.passages[base].store(bl, Ordering::Relaxed);
+            self.passages[base + 1].store(bh, Ordering::Relaxed);
+            self.passages[base + 2].store(sl, Ordering::Relaxed);
+            self.passages[base + 3].store(sh, Ordering::Relaxed);
+        }
+    }
+
+    fn load_header(&self) -> (Runtime<Vec2, P>, Rot2, Option<Surface>) {
+        let _guard = self.lock.lock();
+        self.load_header_locked()
+    }
+
+    fn load_full(
+        &self,
+        passages_out: &mut Vec<Surface>,
+    ) -> (Runtime<Vec2, P>, Rot2, Option<Surface>) {
+        let _guard = self.lock.lock();
+        let header = self.load_header_locked();
+        let count = self.passages_len.load(Ordering::Relaxed) as usize;
+        passages_out.clear();
+        for index in 0..count {
+            passages_out.push(self.load_passage_locked(index));
+        }
+        header
+    }
+
+    fn store(
+        &self,
+        state: Runtime<Vec2, P>,
+        rotation: Rot2,
+        ignored: Option<Surface>,
+        passages: &[Surface],
+    ) {
+        let _guard = self.lock.lock();
+        self.store_header_locked(state, rotation, ignored);
+        self.store_passages_locked(passages);
+    }
+
+    fn push_profile(&self, digest: [u8; 32]) -> Result {
+        let _guard = self.lock.lock();
+        self.profiles.push_locked(digest)?;
+        Ok(())
+    }
+
+    fn write_state(&self, out: &mut impl Write) {
+        let _guard = self.lock.lock();
+        let (state, rotation, ignored) = self.load_header_locked();
+        let count = self.passages_len.load(Ordering::Relaxed) as usize;
+        out.word(STATE_VERSION);
+        out.signature(self.config_digest);
+        out.signature(self.surface_digest);
+        out.float(rotation.cos);
+        out.float(rotation.sin);
+        Surface::write_optional(ignored, out);
+        state.write_with(out, |id| self.profiles.digest_locked(id).unwrap_or([0; 32]));
+        out.wide(count as u64);
+        for index in 0..count {
+            self.load_passage_locked(index).write(out);
+        }
+    }
+
+    fn read_state(&self, bytes: &[u8]) -> Result {
+        let _guard = self.lock.lock();
+        let (state, rotation, ignored, count, passages_bytes) = parse_state_2d(
+            bytes,
+            self.config_digest,
+            self.surface_digest,
+            self.cfg,
+            self.surface_shapes.len(),
+            |shape| self.has_surface(shape),
+            |id| self.profiles.digest_locked(id),
+        )?;
+        self.store_header_locked(state, rotation, ignored);
+        self.passages_len.store(count as u32, Ordering::Relaxed);
+        let mut cursor = Read(passages_bytes);
+        for index in 0..count {
+            let surface =
+                Surface::read_optional(&mut cursor)?.ok_or(PhysicsError::InvalidHandle)?;
+            let base = index * 4;
+            let [bl, bh] = split_u64(surface.body.raw());
+            let [sl, sh] = split_u64(surface.shape.raw());
+            self.passages[base].store(bl, Ordering::Relaxed);
+            self.passages[base + 1].store(bh, Ordering::Relaxed);
+            self.passages[base + 2].store(sl, Ordering::Relaxed);
+            self.passages[base + 3].store(sh, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    fn on_shift_origin_2d(&self, delta: Vec2) -> Result {
+        finite(delta.is_finite())?;
+        if self.local_origin_shift {
+            let _guard = self.lock.lock();
+            let (mut state, rotation, ignored) = self.load_header_locked();
+            state.rebase(|p| p.subtract_vec2(delta))?;
+            self.store_header_locked(state, rotation, ignored);
+        }
+        Ok(())
+    }
+}
+
+struct CharacterExtension2d<P>(Arc<Shared2d<P>>);
+
+impl<P> Clone for CharacterExtension2d<P> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<P: Position2dWords> WorldExtension for CharacterExtension2d<P> {
+    fn extension_id(&self) -> u32 {
+        self.0.extension_id
+    }
+
+    fn capture_tier1(&self, out: &mut Vec<u8>) {
+        self.0.write_state(out);
+    }
+
+    fn restore_tier1(&mut self, bytes: &[u8]) -> Result {
+        self.0.read_state(bytes)
+    }
+
+    fn encode_deterministic(&self, hasher: &mut CanonicalHasher) {
+        self.0.write_state(hasher);
+    }
+
+    fn on_shift_origin_2d(&mut self, delta: Vec2) -> Result {
+        self.0.on_shift_origin_2d(delta)
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn parse_state_2d<P: Position<Vec2>>(
+    bytes: &[u8],
+    config_digest: [u8; 32],
+    surface_digest: [u8; 32],
+    cfg: Tuning<Vec2>,
+    surface_count: usize,
+    has_surface: impl Fn(ShapeId) -> bool,
+    digest_of: impl Fn(CharacterShapeId) -> Option<[u8; 32]>,
+) -> Result<(Runtime<Vec2, P>, Rot2, Option<Surface>, usize, &[u8])> {
+    let mut input = Read(bytes);
+    input.read_header(config_digest)?;
+    check(input.take::<32>()? == surface_digest)?;
+    let rotation = Rot2 {
+        cos: input.float()?,
+        sin: input.float()?,
+    };
+    check(rotation_valid(rotation))?;
+    let ignored = Surface::read_optional(&mut input)?;
+    let state = Runtime::<Vec2, P>::read_with(&mut input, digest_of, cfg)?;
+    let allowed = |shape| {
+        state.support.is_none_or(|contact| contact.shape != shape)
+            && state.departed.is_none_or(|surface| surface.shape != shape)
+            && has_surface(shape)
+    };
+    check(ignored.is_none_or(|ignored| allowed(ignored.shape)))?;
+    let count = usize::try_from(input.wide()?).map_err(|_| PhysicsError::InvalidParameter)?;
+    check(count <= surface_count && count <= input.0.len() / 16)?;
+    let passages_bytes = input.0;
+    let mut last_shape: Option<ShapeId> = None;
+    for _ in 0..count {
+        let surface = Surface::read_optional(&mut input)?.ok_or(PhysicsError::InvalidHandle)?;
+        check(
+            allowed(surface.shape)
+                && ignored.is_none_or(|ignored| ignored.shape != surface.shape)
+                && last_shape.is_none_or(|last| last < surface.shape),
+        )?;
+        last_shape = Some(surface.shape);
+    }
+    finite((state.velocity + state.carry()).is_finite())?;
+    check(input.0.is_empty())?;
+    Ok((state, rotation, ignored, count, passages_bytes))
+}
+
 macro_rules! controller2d {
     ($controller:ident, $scene:ident, $world:ty, $point:ty, $transform:ident, $local:expr, $id:expr, $doc:literal) => {
         #[doc = $doc]
@@ -350,26 +751,35 @@ macro_rules! controller2d {
             passages: Vec<Surface>,
             next_passages: Vec<Surface>,
             extension_id: u32,
+            shared: Option<Arc<Shared2d<$point>>>,
             query_scratch: QueryScratch2d<$point>,
             scratch: Scratch<Vec2, $point>,
         }
 
         impl Clone for $controller {
             fn clone(&self) -> Self {
+                let mut passages = Vec::new();
+                let (state, rotation, ignored_surface) = if let Some(shared) = &self.shared {
+                    shared.load_full(&mut passages)
+                } else {
+                    passages.clone_from(&self.passages);
+                    (self.state, self.rotation, self.ignored_surface)
+                };
                 Self {
                     cfg: self.cfg,
                     filter: self.filter,
                     proxy: self.proxy,
                     config_digest: self.config_digest,
-                    state: self.state,
-                    rotation: self.rotation,
+                    state,
+                    rotation,
                     profiles: self.profiles.clone(),
                     surfaces: self.surfaces.clone(),
                     surface_digest: self.surface_digest,
-                    ignored_surface: self.ignored_surface,
-                    passages: self.passages.clone(),
+                    ignored_surface,
+                    passages,
                     next_passages: Vec::new(),
                     extension_id: self.extension_id,
+                    shared: None,
                     query_scratch: QueryScratch2d::default(),
                     scratch: Scratch::default(),
                 }
@@ -405,14 +815,118 @@ macro_rules! controller2d {
                     passages: Vec::new(),
                     next_passages: Vec::new(),
                     extension_id: u32::from_le_bytes(*$id),
+                    shared: None,
                     query_scratch: QueryScratch2d::default(),
                     scratch: Scratch::default(),
                 })
             }
 
+            /// Creates a controller and registers its rollback extension in `world` under
+            /// the caller's stable, world-unique `extension_id`.
+            ///
+            /// Snapshot capture/restore, floating-origin shifts, and `BARYXWLD` binary state
+            /// round-trips automatically synchronize with this live handle.
+            pub fn register(
+                world: &mut $world,
+                extension_id: u32,
+                settings: CharacterSettings2d,
+                position: $point,
+            ) -> Result<Self> {
+                Self::register_with_one_way_surfaces(
+                    world,
+                    extension_id,
+                    settings,
+                    position,
+                    OneWaySurfaces2d::default(),
+                )
+            }
+
+            /// Creates a controller with immutable one-way fixture rules and registers its
+            /// rollback extension in `world` under `extension_id`.
+            pub fn register_with_one_way_surfaces(
+                world: &mut $world,
+                extension_id: u32,
+                settings: CharacterSettings2d,
+                position: $point,
+                surfaces: OneWaySurfaces2d,
+            ) -> Result<Self> {
+                let mut controller = Self::new(settings, position)?
+                    .with_extension_id(extension_id)
+                    .with_one_way_surfaces(surfaces);
+                controller
+                    .passages
+                    .try_reserve(controller.surfaces.entries.len())
+                    .map_err(|_| PhysicsError::CapacityExceeded)?;
+                controller
+                    .next_passages
+                    .try_reserve(controller.surfaces.entries.len())
+                    .map_err(|_| PhysicsError::CapacityExceeded)?;
+                let shared = Arc::new(Shared2d::new(
+                    extension_id,
+                    controller.cfg,
+                    controller.config_digest,
+                    controller.surface_digest,
+                    &controller.surfaces,
+                    $local,
+                    controller.state,
+                    controller.rotation,
+                    controller.ignored_surface,
+                    &controller.passages,
+                    &controller.profiles,
+                )?);
+                world.register_extension(CharacterExtension2d(Arc::clone(&shared)))?;
+                controller.shared = Some(shared);
+                Ok(controller)
+            }
+
+            fn live_state(&self) -> (Runtime<Vec2, $point>, Rot2) {
+                if let Some(shared) = &self.shared {
+                    let (state, rotation, _) = shared.load_header();
+                    (state, rotation)
+                } else {
+                    (self.state, self.rotation)
+                }
+            }
+
+            fn sync_from_shared(&mut self) {
+                if let Some(shared) = &self.shared {
+                    let (state, rotation, ignored) = shared.load_full(&mut self.passages);
+                    self.state = state;
+                    self.rotation = rotation;
+                    self.ignored_surface = ignored;
+                }
+            }
+
+            fn publish_shared(&self) {
+                if let Some(shared) = &self.shared {
+                    shared.store(
+                        self.state,
+                        self.rotation,
+                        self.ignored_surface,
+                        &self.passages,
+                    );
+                }
+            }
+
+            fn ensure_shared_profile_capacity(&self, current_len: usize) -> Result {
+                if self.shared.is_some() && current_len >= MAX_SHARED_PROFILES {
+                    return Err(PhysicsError::CapacityExceeded);
+                }
+                Ok(())
+            }
+
+            fn push_shared_profile(&self, digest: [u8; 32]) -> Result {
+                if let Some(shared) = &self.shared {
+                    shared.push_profile(digest)?;
+                }
+                Ok(())
+            }
+
             controller_accessors!($point, Vec2, Shape2d, Rot2, CharacterContact2d<$point>);
 
-            /// Installs immutable one-way fixture rules. Restore requires a matching table.
+            /// Installs immutable one-way fixture rules on a standalone controller before
+            /// manual registration. Restore requires a matching table. For a world-registered
+            /// controller, pass the table to [Self::register_with_one_way_surfaces].
             pub fn with_one_way_surfaces(mut self, surfaces: OneWaySurfaces2d) -> Self {
                 self.surface_digest = surfaces.digest();
                 self.surfaces = surfaces;
@@ -423,6 +937,7 @@ macro_rules! controller2d {
             /// Drops through the current one-way support, ignoring it until leaving its contact band.
             /// Returns false if the character has no registered walkable one-way support.
             pub fn request_drop_through(&mut self) -> bool {
+                self.sync_from_shared();
                 let Some(contact) = self.state.support.filter(|hit| {
                     self.state.ground == GroundState::OnGround
                         && self.surfaces.get(hit.shape).is_some()
@@ -433,17 +948,22 @@ macro_rules! controller2d {
                 self.state.velocity = (self.state.velocity + self.state.carry()).flush_subnormal();
                 self.state.detach();
                 self.state.departed = None;
+                self.publish_shared();
                 true
             }
 
             /// Subtracts an absolute coordinate delta from the character and cached witness.
             /// A hybrid world's local frame change alone leaves absolute coordinates intact.
             pub fn shift_origin(&mut self, delta: $point) -> Result {
-                self.state.rebase(|p| p - delta)
+                self.sync_from_shared();
+                self.state.rebase(|p| p - delta)?;
+                self.publish_shared();
+                Ok(())
             }
 
             /// Refreshes the exact cached support point velocity from this query epoch.
             pub fn update_ground_velocity(&mut self, query: &QueryView2d<'_, $world>) -> Result {
+                self.sync_from_shared();
                 motion::refresh_velocity(&mut self.state, |body, point| {
                     if query.is_body_enabled(body) == Some(true) {
                         query
@@ -453,7 +973,9 @@ macro_rules! controller2d {
                     } else {
                         Ok(None)
                     }
-                })
+                })?;
+                self.publish_shared();
+                Ok(())
             }
 
             /// Runs recovery, sliding and pushing without stair or floor assists.
@@ -491,6 +1013,7 @@ macro_rules! controller2d {
                 {
                     return Err(PhysicsError::InvalidHandle);
                 }
+                self.sync_from_shared();
                 self.next_passages.clone_from(&self.passages);
                 let mut scene = bind_scene!(self, $scene, query, self.state.profile, next_passages);
                 let state = motion::step(
@@ -514,6 +1037,7 @@ macro_rules! controller2d {
                 self.state = state;
                 self.ignored_surface = ignored;
                 core::mem::swap(&mut self.passages, &mut self.next_passages);
+                self.publish_shared();
                 Ok(())
             }
 
@@ -524,7 +1048,8 @@ macro_rules! controller2d {
                 query: &QueryView2d<'_, $world>,
             ) -> Result<bool> {
                 finite(displacement.length_squared().is_finite())?;
-                if !self.can_walk_stairs(displacement) {
+                self.sync_from_shared();
+                if !motion::can_step(self.cfg, self.state, displacement) {
                     return Ok(false);
                 }
                 let mut scene = bind_scene!(self, $scene, query, self.state.profile, passages);
@@ -537,13 +1062,19 @@ macro_rules! controller2d {
                 state.position = position;
                 motion::install_ground(self.cfg, &mut state, contact, &scene)?;
                 self.state = state;
+                self.publish_shared();
                 Ok(true)
             }
 
             /// Tries a downward support sweep. Does nothing in top-down mode or during a jump.
             pub fn stick_to_floor(&mut self, query: &QueryView2d<'_, $world>) -> Result<bool> {
+                self.sync_from_shared();
                 let mut scene = bind_scene!(self, $scene, query, self.state.profile, passages);
-                motion::stick_to_floor(self.cfg, &mut self.state, &mut scene)
+                let snapped = motion::stick_to_floor(self.cfg, &mut self.state, &mut scene)?;
+                if snapped {
+                    self.publish_shared();
+                }
+                Ok(snapped)
             }
 
             /// Tries a registered shape, preserving foot height in platformer mode.
@@ -553,15 +1084,17 @@ macro_rules! controller2d {
                 id: CharacterShapeId,
                 query: &QueryView2d<'_, $world>,
             ) -> Result<bool> {
+                self.sync_from_shared();
                 let shape = &self
                     .profiles
                     .get(id.0 as usize)
                     .ok_or(PhysicsError::InvalidHandle)?
                     .shape;
+                let current_shape = &self.profiles[self.state.profile.0 as usize].shape;
                 let position = if self.cfg.up == Vec2::ZERO {
                     self.state.position
                 } else {
-                    let change = bottom(self.shape(), self.rotation, self.cfg.up)
+                    let change = bottom(current_shape, self.rotation, self.cfg.up)
                         - bottom(shape, self.rotation, self.cfg.up);
                     self.state.position.shifted(self.cfg.up * change)
                 };
@@ -577,6 +1110,7 @@ macro_rules! controller2d {
                     return Ok(false);
                 };
                 self.state = state;
+                self.publish_shared();
                 Ok(true)
             }
 
@@ -588,13 +1122,18 @@ macro_rules! controller2d {
             }
 
             fn write_state(&self, out: &mut impl Write) {
+                if let Some(shared) = &self.shared {
+                    shared.write_state(out);
+                    return;
+                }
                 out.word(STATE_VERSION);
                 out.signature(self.config_digest);
                 out.signature(self.surface_digest);
                 out.float(self.rotation.cos);
                 out.float(self.rotation.sin);
                 Surface::write_optional(self.ignored_surface, out);
-                self.state.write(out, &self.profiles);
+                self.state
+                    .write_with(out, |id| self.profiles[id.0 as usize].digest);
                 out.wide(self.passages.len() as u64);
                 for &surface in &self.passages {
                     surface.write(out);
@@ -602,41 +1141,27 @@ macro_rules! controller2d {
             }
 
             fn read_state(&mut self, bytes: &[u8]) -> Result {
-                let mut input = Read(bytes);
-                input.read_header(self.config_digest)?;
-                check(input.take::<32>()? == self.surface_digest)?;
-                let rotation = Rot2 {
-                    cos: input.float()?,
-                    sin: input.float()?,
-                };
-                check(rotation_valid(rotation))?;
-                let ignored = Surface::read_optional(&mut input)?;
-                let state = Runtime::<Vec2, $point>::read(&mut input, &self.profiles, self.cfg)?;
-                let allowed = |shape| {
-                    state.support.is_none_or(|contact| contact.shape != shape)
-                        && state.departed.is_none_or(|surface| surface.shape != shape)
-                        && self.surfaces.get(shape).is_some()
-                };
-                check(ignored.is_none_or(|ignored| allowed(ignored.shape)))?;
-                let count =
-                    usize::try_from(input.wide()?).map_err(|_| PhysicsError::InvalidParameter)?;
-                check(count <= self.surfaces.entries.len() && count <= input.0.len() / 16)?;
+                if let Some(shared) = &self.shared {
+                    shared.read_state(bytes)?;
+                    self.sync_from_shared();
+                    return Ok(());
+                }
+                let (state, rotation, ignored, count, passages_bytes) = parse_state_2d(
+                    bytes,
+                    self.config_digest,
+                    self.surface_digest,
+                    self.cfg,
+                    self.surfaces.entries.len(),
+                    |shape| self.surfaces.get(shape).is_some(),
+                    |id| self.profiles.get(id.0 as usize).map(|entry| entry.digest),
+                )?;
                 self.next_passages.clear();
+                let mut cursor = Read(passages_bytes);
                 for _ in 0..count {
                     let surface =
-                        Surface::read_optional(&mut input)?.ok_or(PhysicsError::InvalidHandle)?;
-                    check(
-                        allowed(surface.shape)
-                            && ignored.is_none_or(|ignored| ignored.shape != surface.shape)
-                            && self
-                                .next_passages
-                                .last()
-                                .is_none_or(|last| last.shape < surface.shape),
-                    )?;
+                        Surface::read_optional(&mut cursor)?.ok_or(PhysicsError::InvalidHandle)?;
                     self.next_passages.push(surface);
                 }
-                finite((state.velocity + state.carry()).is_finite())?;
-                check(input.0.is_empty())?;
                 self.state = state;
                 self.rotation = rotation;
                 self.ignored_surface = ignored;
@@ -649,6 +1174,11 @@ macro_rules! controller2d {
             extension_payload!();
 
             fn on_shift_origin_2d(&mut self, delta: Vec2) -> Result {
+                if let Some(shared) = &self.shared {
+                    shared.on_shift_origin_2d(delta)?;
+                    self.sync_from_shared();
+                    return Ok(());
+                }
                 // Hybrid queries already expose absolute positions across local frame shifts.
                 finite(delta.is_finite())?;
                 if $local {

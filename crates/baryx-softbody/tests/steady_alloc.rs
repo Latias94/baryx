@@ -52,6 +52,9 @@ fn step_capture_restore_reuse_storage() {
     );
     let mut ring = RollbackRing::<World3dSnapshot>::try_with_capacity(4).unwrap();
     let pool = ResidentThreadPool::new(4);
+    let mut cube_pos = vec![Vec3::ZERO; cube.particle_count()];
+    let mut sheet_vel = vec![Vec3::ZERO; sheet.particle_count()];
+    let mut sheet_rel = vec![Vec3::ZERO; sheet.particle_count()];
     let mut tick = |parallel: bool| {
         let dt = 1. / 60.;
         cube.prepare_step(&mut w, dt, &InlineScheduler).unwrap();
@@ -63,6 +66,21 @@ fn step_capture_restore_reuse_storage() {
         let index = w.step_index();
         w.capture_snapshot(ring.capture_slot_for_step(index));
         w.restore_snapshot(ring.find_step(index).unwrap()).unwrap();
+        assert_eq!(cube.read_positions(&mut cube_pos).unwrap(), cube_pos.len());
+        assert!(cube_pos[0].y >= 0.04);
+        let bounds = cube.world_aabb();
+        assert!(bounds.min.is_finite() && bounds.max.y > bounds.min.y);
+        assert_eq!(
+            sheet.read_velocities(&mut sheet_vel).unwrap(),
+            sheet_vel.len()
+        );
+        assert!(sheet_vel[80].is_finite());
+        assert_eq!(
+            sheet
+                .read_positions_relative_to(Vec3::Y * 0.9, &mut sheet_rel)
+                .unwrap(),
+            sheet_rel.len()
+        );
         assert!(cube.particle_positions()[0].y >= 0.04);
         assert!(sheet.particle_velocities()[80].is_finite());
     };
