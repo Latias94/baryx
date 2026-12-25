@@ -97,7 +97,7 @@ pub mod delta;
 /// Live Inspector deterministic JSON frame protocol and `std`-gated zero-dep WebSocket bridge.
 pub mod live_inspector;
 
-/// Offline deterministic `BARYXREC` v1/v2 & streaming `BARYXSTR` recording, command-stream
+/// Offline deterministic `BARYXREC` v1 & streaming `BARYXSTR` v1 recording, command-stream
 /// replay, keyframe seeking, and dual-peer 1-ULP diffing.
 pub mod recording;
 

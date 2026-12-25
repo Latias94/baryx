@@ -1,6 +1,6 @@
 //! Deterministic, `#![no_std]`, zero-`unsafe`, OOM-hardened LZ77/RLE block codec (`BXLZ`).
 //!
-//! Used by `BARYXREC` v2 and `BARYXSTR` streaming recordings when `RECORDING_FLAG_COMPRESSED`
+//! Used by `BARYXREC` v1 and `BARYXSTR` v1 streaming recordings when `RECORDING_FLAG_COMPRESSED`
 //! is enabled. The decoder verifies exact uncompressed size bounds before every write and
 //! never trusts the declared uncompressed size for upfront full allocation, preventing memory
 //! exhaustion from adversarial or truncated inputs.
