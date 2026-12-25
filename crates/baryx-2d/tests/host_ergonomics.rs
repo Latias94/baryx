@@ -274,6 +274,7 @@ fn host_contracts() {
     contacts_and_rollback();
     properties_and_joints();
     dimension_specific();
+    wave4b_debug_draw_stats_profile_and_diff();
     steady_state();
     let oracle = exercise(SimdMode::Scalar4, 1);
     for mode in [
@@ -343,4 +344,543 @@ fn static_floor_then_start_asleep_stays_asleep() {
     assert_eq!(digest(&w), d0);
     w.step_default(DT).unwrap();
     assert_eq!(w.is_body_awake(sleeper), Some(false));
+}
+
+#[derive(Default)]
+struct CountSink2d {
+    lines: usize,
+    points: usize,
+    first_line_color: Option<u32>,
+    min_x: f32,
+    max_x: f32,
+    min_y: f32,
+    max_y: f32,
+}
+
+impl CountSink2d {
+    fn new() -> Self {
+        Self {
+            min_x: f32::INFINITY,
+            max_x: f32::NEG_INFINITY,
+            min_y: f32::INFINITY,
+            max_y: f32::NEG_INFINITY,
+            ..Default::default()
+        }
+    }
+}
+
+impl DebugDraw2d for CountSink2d {
+    fn line(&mut self, a: Vec2, b: Vec2, color: u32) {
+        assert!(a.is_finite() && b.is_finite());
+        self.lines += 1;
+        if self.first_line_color.is_none() {
+            self.first_line_color = Some(color);
+        }
+        for p in [a, b] {
+            if p.x < self.min_x {
+                self.min_x = p.x;
+            }
+            if p.x > self.max_x {
+                self.max_x = p.x;
+            }
+            if p.y < self.min_y {
+                self.min_y = p.y;
+            }
+            if p.y > self.max_y {
+                self.max_y = p.y;
+            }
+        }
+    }
+    fn point(&mut self, p: Vec2, size: f32, _: u32) {
+        assert!(p.is_finite() && size.is_finite());
+        self.points += 1;
+    }
+}
+
+fn wave4b_debug_draw_stats_profile_and_diff() {
+    use std::sync::Arc;
+
+    // 1. Shape2d::Scaled emits exact finite scaled wireframes for all primitive kinds.
+    {
+        let mut w = World2d::new();
+        let scaled_shapes = [
+            Shape2d::Scaled(Arc::new(
+                ScaledShape2d::try_new(
+                    Shape2d::Box(Box2d::try_new(Vec2::new(0.5, 0.5)).unwrap()),
+                    Vec2::new(2.0, 3.0),
+                )
+                .unwrap(),
+            )),
+            Shape2d::Scaled(Arc::new(
+                ScaledShape2d::try_new(
+                    Shape2d::Polygon(
+                        ConvexPolygon2d::try_from_points(
+                            &[
+                                Vec2::new(-0.5, -0.5),
+                                Vec2::new(0.5, -0.5),
+                                Vec2::new(0.0, 0.5),
+                            ],
+                            0.0,
+                        )
+                        .unwrap(),
+                    ),
+                    Vec2::new(2.0, 2.0),
+                )
+                .unwrap(),
+            )),
+            Shape2d::Scaled(Arc::new(
+                ScaledShape2d::try_new(
+                    Shape2d::Circle(Circle2d::try_new(0.4).unwrap()),
+                    Vec2::new(2.0, 2.0),
+                )
+                .unwrap(),
+            )),
+            Shape2d::Scaled(Arc::new(
+                ScaledShape2d::try_new(
+                    Shape2d::Capsule(
+                        Capsule2d::try_from_segment(
+                            Vec2::new(0.0, -0.25),
+                            Vec2::new(0.0, 0.25),
+                            0.2,
+                        )
+                        .unwrap(),
+                    ),
+                    Vec2::new(2.0, 2.0),
+                )
+                .unwrap(),
+            )),
+            Shape2d::Scaled(Arc::new(
+                ScaledShape2d::try_new(
+                    Shape2d::Segment(
+                        Segment2d::try_new(Vec2::new(-0.5, 0.0), Vec2::new(0.5, 0.0)).unwrap(),
+                    ),
+                    Vec2::new(3.0, 1.0),
+                )
+                .unwrap(),
+            )),
+        ];
+        for (idx, shape) in scaled_shapes.into_iter().enumerate() {
+            let mut single = World2d::new();
+            let b = single
+                .create_body(BodyDesc2d::static_at(Vec2::ZERO))
+                .unwrap();
+            single
+                .attach_shape(b, ShapeDesc2d::new(shape.clone()))
+                .unwrap();
+            let mut s = CountSink2d::new();
+            single.debug_draw(
+                DebugDrawFlags {
+                    bodies: true,
+                    ..Default::default()
+                },
+                &mut s,
+            );
+            assert!(s.lines > 0, "scaled shape {idx} drew zero lines");
+            if idx == 0 {
+                // Box(0.5, 0.5) scaled by (2.0, 3.0) => extents [-1, 1] x [-1.5, 1.5]
+                assert!(baryx_2d::foundation::math::abs_f32(s.max_x - 1.0) < 1e-4);
+                assert!(baryx_2d::foundation::math::abs_f32(s.max_y - 1.5) < 1e-4);
+            }
+            if idx == 4 {
+                // Segment(-0.5..0.5) scaled by 3.0 => [-1.5, 1.5]
+                assert!(baryx_2d::foundation::math::abs_f32(s.max_x - 1.5) < 1e-4);
+            }
+            let b_all = w
+                .create_body(BodyDesc2d::static_at(Vec2::X * (idx as f32 * 5.0)))
+                .unwrap();
+            w.attach_shape(b_all, ShapeDesc2d::new(shape)).unwrap();
+        }
+    }
+
+    // 2. Color modes, layers, bounds culling, WorldStats2d, StepProfile2d, and zero-alloc draw/stats/diff.
+    let mut w = World2d::new();
+    let floor = w
+        .create_body(BodyDesc2d::static_at(Vec2::new(0.0, -0.5)))
+        .unwrap();
+    w.attach_shape(
+        floor,
+        ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::new(20.0, 0.5)).unwrap())),
+    )
+    .unwrap();
+    let mut sensor_desc = ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.4).unwrap()));
+    sensor_desc.is_sensor = true;
+    w.attach_shape(floor, sensor_desc).unwrap();
+
+    let kin = w
+        .create_body(BodyDesc2d::kinematic_at(Vec2::new(-5.0, 2.0)))
+        .unwrap();
+    w.attach_shape(
+        kin,
+        ShapeDesc2d::new(Shape2d::Capsule(
+            Capsule2d::try_from_segment(Vec2::new(0.0, -0.3), Vec2::new(0.0, 0.3), 0.2).unwrap(),
+        )),
+    )
+    .unwrap();
+    w.set_body_velocity(kin, Vec2::new(1.0, 0.0), 0.0).unwrap();
+
+    // Awake island 1: resting box on floor with revolute limit joint to a linked box.
+    let dyn_a = w
+        .create_body(BodyDesc2d::dynamic_at(Vec2::new(0.0, 0.48)))
+        .unwrap();
+    w.attach_shape(
+        dyn_a,
+        ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::splat(0.5)).unwrap())),
+    )
+    .unwrap();
+    let dyn_b = w
+        .create_body(BodyDesc2d::dynamic_at(Vec2::new(1.0, 0.98)))
+        .unwrap();
+    w.attach_shape(
+        dyn_b,
+        ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.4).unwrap())),
+    )
+    .unwrap();
+    let mut rev = JointDesc2d::revolute(dyn_a, dyn_b, Vec2::new(0.5, 0.5), Vec2::new(-0.5, 0.0));
+    if let JointKind2d::Revolute {
+        enable_limit,
+        lower_angle,
+        upper_angle,
+        ..
+    } = &mut rev.kind
+    {
+        *enable_limit = true;
+        *lower_angle = -0.5;
+        *upper_angle = 0.5;
+    }
+    let j_rev = w.create_joint(rev).unwrap();
+
+    // Awake island 2: far away body for distinct island color & bounds culling.
+    let dyn_far = w
+        .create_body(BodyDesc2d::dynamic_at(Vec2::new(100.0, 2.0)))
+        .unwrap();
+    w.attach_shape(
+        dyn_far,
+        ShapeDesc2d::new(Shape2d::Polygon(
+            ConvexPolygon2d::try_from_points(
+                &[
+                    Vec2::new(-0.4, -0.4),
+                    Vec2::new(0.4, -0.4),
+                    Vec2::new(0.0, 0.4),
+                ],
+                0.0,
+            )
+            .unwrap(),
+        )),
+    )
+    .unwrap();
+    w.set_body_velocity(dyn_far, Vec2::new(0.0, -2.0), 0.0)
+        .unwrap();
+
+    // Sleeping body (island 3)
+    let mut sleep_desc = BodyDesc2d::dynamic_at(Vec2::new(-10.0, 4.0));
+    sleep_desc.start_asleep = true;
+    let sleeper = w.create_body(sleep_desc).unwrap();
+    w.attach_shape(
+        sleeper,
+        ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.3).unwrap())),
+    )
+    .unwrap();
+
+    // Disabled body
+    let disabled = w
+        .create_body(BodyDesc2d::dynamic_at(Vec2::new(10.0, 4.0)))
+        .unwrap();
+    w.attach_shape(
+        disabled,
+        ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.3).unwrap())),
+    )
+    .unwrap();
+    w.set_body_enabled(disabled, false).unwrap();
+
+    // Step with optional profile clock
+    fn fake_clock() -> u64 {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static T: AtomicU64 = AtomicU64::new(1000);
+        T.fetch_add(100, Ordering::Relaxed)
+    }
+    w.set_profile_clock(Some(fake_clock));
+    for _ in 0..4 {
+        w.step_default(DT).unwrap();
+    }
+
+    // Verify StepProfile2d populated non-zero counts
+    let prof = w.step_profile();
+    assert!(prof.broadphase_pairs > 0);
+    assert!(prof.narrowphase_manifolds > 0);
+    assert_eq!(prof.active_joints, 1);
+    assert!(prof.substeps >= 1);
+    assert_eq!(prof.awake_bodies, 3);
+    assert!(prof.islands >= 2);
+    assert_eq!(prof.sleeping_bodies, 1);
+    assert!(prof.nanos.iter().sum::<u64>() > 0);
+
+    // Verify WorldStats2d matches exact counts
+    let stats = w.stats();
+    assert_eq!(stats.body_count, 7);
+    assert_eq!(stats.static_body_count, 1);
+    assert_eq!(stats.kinematic_body_count, 1);
+    assert_eq!(stats.dynamic_body_count, 4);
+    assert_eq!(stats.awake_dynamic_body_count, 3);
+    assert_eq!(stats.sleeping_dynamic_body_count, 1);
+    assert_eq!(stats.disabled_body_count, 1);
+    assert_eq!(stats.shape_count, 8);
+    assert_eq!(stats.sensor_shape_count, 1);
+    assert_eq!(stats.joint_count, 1);
+    assert!(stats.contact_pair_count >= 1);
+    assert!(stats.contact_point_count >= 1);
+    assert_eq!(stats.awake_island_count, 2);
+    assert_eq!(stats.sleeping_island_count, 1);
+    assert!(stats.broadphase_node_count >= 1);
+
+    // Verify DebugColorMode distinct colors via tight AABB queries on individual bodies
+    let sample_color = |world: &World2d, center: Vec2, mode: DebugColorMode| -> u32 {
+        let mut s = CountSink2d::new();
+        let clip = Aabb2::new(center - Vec2::splat(0.15), center + Vec2::splat(0.15));
+        world.debug_draw_in_bounds(
+            Some(clip),
+            DebugDrawFlags {
+                bodies: true,
+                color_mode: mode,
+                ..Default::default()
+            },
+            &mut s,
+        );
+        s.first_line_color.expect("expected wireframe line in clip")
+    };
+    let c_static = sample_color(&w, Vec2::new(0.0, -0.5), DebugColorMode::MotionType);
+    let c_kin = sample_color(
+        &w,
+        w.body_transform(kin).unwrap().p,
+        DebugColorMode::MotionType,
+    );
+    let c_dyn = sample_color(
+        &w,
+        w.body_transform(dyn_far).unwrap().p,
+        DebugColorMode::MotionType,
+    );
+    assert_ne!(c_static, c_kin);
+    assert_ne!(c_kin, c_dyn);
+    assert_ne!(c_static, c_dyn);
+
+    let c_awake = sample_color(
+        &w,
+        w.body_transform(dyn_far).unwrap().p,
+        DebugColorMode::SleepState,
+    );
+    let c_sleep = sample_color(
+        &w,
+        w.body_transform(sleeper).unwrap().p,
+        DebugColorMode::SleepState,
+    );
+    let c_dis = sample_color(
+        &w,
+        w.body_transform(disabled).unwrap().p,
+        DebugColorMode::SleepState,
+    );
+    assert_ne!(c_awake, c_sleep);
+    assert_ne!(c_awake, c_dis);
+    assert_ne!(c_sleep, c_dis);
+
+    let c_isl_a = sample_color(
+        &w,
+        w.body_transform(dyn_b).unwrap().p,
+        DebugColorMode::Island,
+    );
+    let c_isl_far = sample_color(
+        &w,
+        w.body_transform(dyn_far).unwrap().p,
+        DebugColorMode::Island,
+    );
+    assert_ne!(c_isl_a, c_isl_far);
+
+    let c_box = sample_color(&w, Vec2::new(0.0, -0.5), DebugColorMode::ShapeType);
+    let c_cap = sample_color(
+        &w,
+        w.body_transform(kin).unwrap().p,
+        DebugColorMode::ShapeType,
+    );
+    let c_cir = sample_color(
+        &w,
+        w.body_transform(dyn_b).unwrap().p,
+        DebugColorMode::ShapeType,
+    );
+    let c_poly = sample_color(
+        &w,
+        w.body_transform(dyn_far).unwrap().p,
+        DebugColorMode::ShapeType,
+    );
+    assert_ne!(c_box, c_cap);
+    assert_ne!(c_box, c_cir);
+    assert_ne!(c_cir, c_poly);
+
+    // Verify bounds culling excludes dyn_far at x = 100
+    let mut near_sink = CountSink2d::new();
+    w.debug_draw_in_bounds(
+        Some(Aabb2::new(Vec2::new(-2.0, -2.0), Vec2::new(3.0, 3.0))),
+        DebugDrawFlags {
+            bodies: true,
+            ..Default::default()
+        },
+        &mut near_sink,
+    );
+    assert!(near_sink.lines > 0 && near_sink.max_x < 50.0);
+
+    // Verify new layers emit geometry
+    for layer_flags in [
+        DebugDrawFlags {
+            center_of_mass: true,
+            ..Default::default()
+        },
+        DebugDrawFlags {
+            velocities: true,
+            ..Default::default()
+        },
+        DebugDrawFlags {
+            joint_limits: true,
+            ..Default::default()
+        },
+        DebugDrawFlags {
+            contact_impulses: true,
+            ..Default::default()
+        },
+        DebugDrawFlags {
+            contacts: true,
+            joints: true,
+            graph_colors: true,
+            ..Default::default()
+        },
+    ] {
+        let mut s = CountSink2d::new();
+        w.debug_draw(layer_flags, &mut s);
+        assert!(s.lines > 0, "expected lines for {layer_flags:?}");
+    }
+
+    // 3. Offline diff_world_state_2d: None on identical worlds, exact 1-ULP pinpointing on divergence.
+    let clone_base = w.clone();
+    assert_eq!(diff_world_state_2d(&w, &clone_base), None);
+
+    // 1-ULP position diff
+    let mut w_pos = w.clone();
+    let mut tf = w_pos.body_transform(dyn_far).unwrap();
+    let orig_bits = tf.p.x.to_bits();
+    let ulp_x = f32::from_bits(orig_bits + 1);
+    tf.p.x = ulp_x;
+    w_pos.set_body_transform(dyn_far, tf).unwrap();
+    assert_eq!(
+        diff_world_state_2d(&w, &w_pos),
+        Some(WorldStateDiff2d::BodyField {
+            id: dyn_far,
+            field: "position.x",
+            a_bits: u64::from(orig_bits),
+            b_bits: u64::from(orig_bits + 1),
+        })
+    );
+
+    // 1-ULP velocity diff
+    let mut w_vel = w.clone();
+    let (mut v, ang) = w_vel.body_velocity(dyn_far).unwrap();
+    let vy_bits = v.y.to_bits();
+    v.y = f32::from_bits(vy_bits + 1);
+    w_vel.set_body_velocity(dyn_far, v, ang).unwrap();
+    assert_eq!(
+        diff_world_state_2d(&w, &w_vel),
+        Some(WorldStateDiff2d::BodyField {
+            id: dyn_far,
+            field: "linear_velocity.y",
+            a_bits: u64::from(vy_bits),
+            b_bits: u64::from(vy_bits + 1),
+        })
+    );
+
+    // Sleep state diff
+    let mut w_sleep = w.clone();
+    w_sleep.set_body_sleeping(sleeper, false).unwrap();
+    assert_eq!(
+        diff_world_state_2d(&w, &w_sleep),
+        Some(WorldStateDiff2d::BodyField {
+            id: sleeper,
+            field: "awake",
+            a_bits: 0,
+            b_bits: 1,
+        })
+    );
+
+    // Joint parameter diff
+    let mut w_joint = w.clone();
+    let mut jd = *w_joint.joint_desc(j_rev).unwrap();
+    let h_before = jd.hertz.to_bits();
+    jd.hertz = 12.0;
+    w_joint.set_joint_parameters(j_rev, jd).unwrap();
+    assert_eq!(
+        diff_world_state_2d(&w, &w_joint),
+        Some(WorldStateDiff2d::JointField {
+            id: j_rev,
+            field: "hertz",
+            a_bits: u64::from(h_before),
+            b_bits: u64::from(12.0_f32.to_bits()),
+        })
+    );
+
+    // Zero-allocation check on debug_draw, stats, and diff_world_state_2d
+    let mut zero_sink = CountSink2d::new();
+    let before_alloc = COUNTER.counts();
+    w.debug_draw(DebugDrawFlags::ALL, &mut zero_sink);
+    w.debug_draw_in_bounds(
+        Some(Aabb2::new(Vec2::splat(-5.0), Vec2::splat(5.0))),
+        DebugDrawFlags::ALL,
+        &mut zero_sink,
+    );
+    let _ = w.stats();
+    let _ = diff_world_state_2d(&w, &clone_base);
+    assert_eq!(COUNTER.counts(), before_alloc);
+
+    // 4. World2dF64 debug_draw_relative_to precision at 100 km + 1-ULP f64 diff
+    #[cfg(feature = "f64-world")]
+    {
+        let origin = DVec2::new(100_000.0, -100_000.0);
+        let mut wf = World2dF64::new();
+        let b_near = wf
+            .create_body_f64(
+                DVec2::new(origin.x + 0.25, origin.y - 0.125),
+                BodyDesc2d::static_at(Vec2::ZERO),
+            )
+            .unwrap();
+        wf.attach_shape(b_near, ShapeDesc2d::new(sphere())).unwrap();
+        let b_far = wf
+            .create_body_f64(
+                DVec2::new(origin.x + 50.0, origin.y),
+                BodyDesc2d::static_at(Vec2::ZERO),
+            )
+            .unwrap();
+        wf.attach_shape(b_far, ShapeDesc2d::new(sphere())).unwrap();
+
+        let mut sink = Sink::default();
+        wf.debug_draw_relative_to_in_bounds(
+            origin,
+            Some(Aabb2::new(Vec2::splat(-2.0), Vec2::splat(2.0))),
+            DebugDrawFlags {
+                bodies: true,
+                ..Default::default()
+            },
+            &mut sink,
+        );
+        assert_eq!(sink.points, [Vec2::new(0.25, -0.125)]);
+        assert_eq!(wf.stats().body_count, 2);
+
+        let mut wf2 = wf.clone();
+        assert_eq!(diff_world_state_2d_f64(&wf, &wf2), None);
+        let mut tf64 = wf2.body_transform_f64(b_near).unwrap();
+        let x64_bits = tf64.p.x.to_bits();
+        tf64.p.x = f64::from_bits(x64_bits + 1);
+        wf2.set_body_transform_f64(b_near, tf64).unwrap();
+        assert_eq!(
+            diff_world_state_2d_f64(&wf, &wf2),
+            Some(WorldStateDiff2d::BodyField {
+                id: b_near,
+                field: "world_position.x",
+                a_bits: x64_bits,
+                b_bits: x64_bits + 1,
+            })
+        );
+    }
 }

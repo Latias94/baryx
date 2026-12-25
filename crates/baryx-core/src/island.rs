@@ -461,6 +461,28 @@ impl PersistentIslandGraph {
             .copied()
             .unwrap_or(0)
     }
+    /// Number of live canonical islands currently tracked.
+    pub fn island_count(&self) -> usize {
+        self.island_body_count.iter().filter(|&&c| c > 0).count()
+    }
+    /// Counts live canonical islands that contain at least one body matching `predicate`.
+    pub fn count_islands_matching(&self, mut predicate: impl FnMut(u32) -> bool) -> usize {
+        let mut count = 0usize;
+        for (id, &body_count) in self.island_body_count.iter().enumerate() {
+            if body_count == 0 {
+                continue;
+            }
+            let mut body = self.island_head[id];
+            while body != NULL_INDEX {
+                if predicate(body) {
+                    count += 1;
+                    break;
+                }
+                body = self.body_next[body as usize];
+            }
+        }
+        count
+    }
     /// Traverses just the component in intrusive list order.
     pub fn visit_bodies(&self, id: u32, mut visit: impl FnMut(u32)) {
         if self.body_count(id) == 0 {

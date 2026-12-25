@@ -102,7 +102,7 @@ pub use baryx_core::rollback::DigestMode;
 /// ```
 mod private_records {}
 
-pub use baryx_core::{DebugDrawFlags, SensorMode};
+pub use baryx_core::{DebugColorMode, DebugDrawFlags, SensorMode};
 /// Common world, descriptor and query types for host applications.
 pub mod prelude {
     pub use crate::*;

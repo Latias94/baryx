@@ -130,6 +130,20 @@ impl SensorMode {
         }
     }
 }
+/// Coloring scheme for debug-drawn bodies and shapes.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub enum DebugColorMode {
+    /// Color rigid bodies by mobility class (static, kinematic, dynamic).
+    #[default]
+    MotionType,
+    /// Color rigid bodies by activity state (awake, sleeping, disabled, static).
+    SleepState,
+    /// Color dynamic bodies by their deterministic simulation island identifier.
+    Island,
+    /// Color shapes by their underlying collision primitive type.
+    ShapeType,
+}
+
 /// Select geometry to emit to a host debug renderer.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct DebugDrawFlags {
@@ -145,9 +159,23 @@ pub struct DebugDrawFlags {
     pub aabbs: bool,
     /// Published broadphase hierarchy.
     pub bvh: bool,
+    /// Coloring scheme applied to rigid body wireframes.
+    pub color_mode: DebugColorMode,
+    /// Body center-of-mass cross or triad markers.
+    pub center_of_mass: bool,
+    /// Linear velocity arrows originating at body centers of mass.
+    pub velocities: bool,
+    /// Joint angular arcs, prismatic rails, and swing-twist limit cones.
+    pub joint_limits: bool,
+    /// Contact normal impulse arrows scaled proportionally to solved impulse.
+    pub contact_impulses: bool,
+    /// Color constraints by deterministic solver graph color instead of fixed layer colors.
+    pub graph_colors: bool,
+    /// Reduced-coordinate articulation link frames, parent-child bones, and joint axes.
+    pub articulations: bool,
 }
 impl DebugDrawFlags {
-    /// Draw every layer.
+    /// Draw every layer using the default [`DebugColorMode::MotionType`] palette.
     pub const ALL: Self = Self {
         bodies: true,
         sensors: true,
@@ -155,6 +183,13 @@ impl DebugDrawFlags {
         contacts: true,
         aabbs: true,
         bvh: true,
+        color_mode: DebugColorMode::MotionType,
+        center_of_mass: true,
+        velocities: true,
+        joint_limits: true,
+        contact_impulses: true,
+        graph_colors: true,
+        articulations: true,
     };
 }
 

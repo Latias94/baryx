@@ -15,6 +15,8 @@ const FLAGS_OFFSET: usize = 17;
 const PARTICLE_STRIDE: usize = 12;
 const PARTICLE_X_OFFSET: usize = 3;
 const PARTICLE_VEL_OFFSET: usize = 6;
+const PARTICLE_ANCHOR_OFFSET: usize = 9;
+const SKINNED_STRIDE: usize = 9;
 
 const FLAG_SLEEPING: u32 = 1 << 0;
 const FLAG_SKINNED_INIT: u32 = 1 << 1;
@@ -33,6 +35,46 @@ struct Guard<'a>(&'a AtomicBool);
 impl Drop for Guard<'_> {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release)
+    }
+}
+
+pub(crate) struct SharedDebugReader<'a> {
+    shared: &'a Shared,
+    particle_count: usize,
+}
+
+impl SharedDebugReader<'_> {
+    #[inline]
+    pub fn x(&self, index: usize) -> Vec3 {
+        self.shared
+            .load_vec3(HEADER_WORDS + index * PARTICLE_STRIDE + PARTICLE_X_OFFSET)
+    }
+
+    #[inline]
+    pub fn pin_tag(&self, index: usize) -> u32 {
+        self.shared.words[HEADER_WORDS + index * PARTICLE_STRIDE].load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn pin_anchor(&self, index: usize) -> Vec3 {
+        self.shared
+            .load_vec3(HEADER_WORDS + index * PARTICLE_STRIDE + PARTICLE_ANCHOR_OFFSET)
+    }
+
+    #[inline]
+    pub fn skinned_target(&self, skinned_index: usize) -> Vec3 {
+        let base =
+            HEADER_WORDS + self.particle_count * PARTICLE_STRIDE + skinned_index * SKINNED_STRIDE;
+        self.shared.load_vec3(base)
+    }
+
+    #[inline]
+    pub fn skinned_normal(&self, skinned_index: usize) -> Vec3 {
+        let base = HEADER_WORDS
+            + self.particle_count * PARTICLE_STRIDE
+            + skinned_index * SKINNED_STRIDE
+            + 6;
+        self.shared.load_vec3(base)
     }
 }
 
@@ -100,6 +142,23 @@ impl Shared {
     pub fn is_sleeping(&self) -> bool {
         let _guard = self.lock();
         (self.words[FLAGS_OFFSET].load(Ordering::Relaxed) & FLAG_SLEEPING) != 0
+    }
+
+    pub(crate) fn debug_visit<P: WorldPos3>(
+        &self,
+        particle_count: usize,
+        f: impl FnOnce(P, bool, bool, &SharedDebugReader<'_>),
+    ) {
+        let _guard = self.lock();
+        let origin = self.load_origin::<P>();
+        let flags = self.words[FLAGS_OFFSET].load(Ordering::Relaxed);
+        let sleeping = (flags & FLAG_SLEEPING) != 0;
+        let skinned_init = (flags & FLAG_SKINNED_INIT) != 0;
+        let reader = SharedDebugReader {
+            shared: self,
+            particle_count,
+        };
+        f(origin, sleeping, skinned_init, &reader);
     }
 
     fn load_origin<P: WorldPos3>(&self) -> P {

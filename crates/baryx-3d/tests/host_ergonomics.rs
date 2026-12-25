@@ -286,6 +286,7 @@ fn host_contracts() {
     contacts_and_rollback();
     properties_and_joints();
     dimension_specific();
+    wave4b_debug_draw_stats_and_diff_3d();
     steady_state();
     let oracle = exercise(SimdMode::Scalar4, 1);
     for mode in [
@@ -465,4 +466,438 @@ fn mixed() {
     w.destroy_articulation(id).unwrap();
     assert!(w.query_view().is_err());
     assert!(w.sync_queries().unwrap().epoch > before);
+}
+
+#[derive(Default)]
+struct CountSink3d {
+    lines: usize,
+    points: usize,
+    first_line_color: Option<u32>,
+    max_x: f32,
+}
+
+impl CountSink3d {
+    fn new() -> Self {
+        Self {
+            max_x: f32::NEG_INFINITY,
+            ..Default::default()
+        }
+    }
+}
+
+impl DebugDraw3d for CountSink3d {
+    fn line(&mut self, a: Vec3, b: Vec3, color: u32) {
+        assert!(a.is_finite() && b.is_finite());
+        self.lines += 1;
+        if self.first_line_color.is_none() {
+            self.first_line_color = Some(color);
+        }
+        for p in [a, b] {
+            if p.x > self.max_x {
+                self.max_x = p.x;
+            }
+        }
+    }
+    fn point(&mut self, p: Vec3, size: f32, _: u32) {
+        assert!(p.is_finite() && size.is_finite());
+        self.points += 1;
+    }
+}
+
+fn wave4b_debug_draw_stats_and_diff_3d() {
+    let mut w = World3d::new();
+    let floor = w
+        .create_body(BodyDesc3d::static_at(Vec3::new(0.0, -0.5, 0.0)))
+        .unwrap();
+    w.attach_shape(
+        floor,
+        ShapeDesc3d::new(Shape3d::Box(
+            Box3d::try_new(Vec3::new(20.0, 0.5, 20.0)).unwrap(),
+        )),
+    )
+    .unwrap();
+    let mut sensor_desc = ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.4).unwrap()));
+    sensor_desc.is_sensor = true;
+    w.attach_shape(floor, sensor_desc).unwrap();
+
+    let kin = w
+        .create_body(BodyDesc3d::kinematic_at(Vec3::new(-5.0, 2.0, 0.0)))
+        .unwrap();
+    w.attach_shape(
+        kin,
+        ShapeDesc3d::new(Shape3d::Capsule(
+            Capsule3d::try_from_segment(Vec3::new(0.0, -0.3, 0.0), Vec3::new(0.0, 0.3, 0.0), 0.2)
+                .unwrap(),
+        )),
+    )
+    .unwrap();
+    w.set_body_velocity(kin, Vec3::new(1.0, 0.0, 0.0), Vec3::ZERO)
+        .unwrap();
+
+    // Awake island 1: resting box + swing-twist linked cylinder
+    let dyn_a = w
+        .create_body(BodyDesc3d::dynamic_at(Vec3::new(0.0, 0.48, 0.0)))
+        .unwrap();
+    w.attach_shape(
+        dyn_a,
+        ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.5)).unwrap())),
+    )
+    .unwrap();
+    let dyn_b = w
+        .create_body(BodyDesc3d::dynamic_at(Vec3::new(1.0, 0.98, 0.0)))
+        .unwrap();
+    w.attach_shape(
+        dyn_b,
+        ShapeDesc3d::new(Shape3d::Cylinder(Cylinder3d::try_new(0.4, 0.3).unwrap())),
+    )
+    .unwrap();
+    let j_st = w
+        .create_joint(JointDesc3d::new(
+            dyn_a,
+            dyn_b,
+            JointFrame3d {
+                local_anchor_a: Vec3::new(0.5, 0.5, 0.0),
+                local_anchor_b: Vec3::new(-0.5, 0.0, 0.0),
+                ..Default::default()
+            },
+            JointKind3d::SwingTwist(SwingTwistJoint3d::new(0.6, 0.4, -0.5, 0.5)),
+        ))
+        .unwrap();
+    let mut rev_desc = JointDesc3d::revolute(
+        floor,
+        dyn_a,
+        JointFrame3d {
+            local_anchor_a: Vec3::new(0.0, 0.98, 0.0),
+            local_anchor_b: Vec3::ZERO,
+            ..Default::default()
+        },
+        Some((-0.4, 0.4)),
+        None,
+    );
+    rev_desc.collide_connected = true;
+    let j_rev = w.create_joint(rev_desc).unwrap();
+
+    // Awake island 2: far dynamic sphere (also verifies bounds culling)
+    let dyn_far = w
+        .create_body(BodyDesc3d::dynamic_at(Vec3::new(100.0, 2.0, 0.0)))
+        .unwrap();
+    w.attach_shape(dyn_far, ShapeDesc3d::new(sphere())).unwrap();
+    w.set_body_velocity(dyn_far, Vec3::new(0.0, -2.0, 0.0), Vec3::ZERO)
+        .unwrap();
+
+    // Sleeping dynamic body
+    let mut sleep_desc = BodyDesc3d::dynamic_at(Vec3::new(-10.0, 4.0, 0.0));
+    sleep_desc.start_asleep = true;
+    let sleeper = w.create_body(sleep_desc).unwrap();
+    w.attach_shape(sleeper, ShapeDesc3d::new(sphere())).unwrap();
+
+    // Disabled body
+    let disabled = w
+        .create_body(BodyDesc3d::dynamic_at(Vec3::new(10.0, 4.0, 0.0)))
+        .unwrap();
+    w.attach_shape(disabled, ShapeDesc3d::new(sphere()))
+        .unwrap();
+    w.set_body_enabled(disabled, false).unwrap();
+
+    #[cfg(feature = "articulation")]
+    {
+        let mut tree = ArticulationTree::new(
+            Base::Fixed,
+            Transform3 {
+                p: Vec3::new(0.0, 3.0, 3.0),
+                q: Quat::IDENTITY,
+            },
+        )
+        .unwrap();
+        tree.add_link(
+            0,
+            Transform3 {
+                p: Vec3::new(0.0, -0.5, 0.0),
+                q: Quat::IDENTITY,
+            },
+            LinkBody::from_diagonal(1.0, Vec3::ZERO, Vec3::splat(0.1)),
+            ArticulationJoint::Revolute {
+                axis: Vec3::X,
+                limits: Some((-1.0, 1.0)),
+                drive: None,
+            },
+            JointState::default(),
+        )
+        .unwrap();
+        let art_id = w.create_articulation(tree).unwrap();
+        let link = w.articulation_link(art_id, 1).unwrap();
+        w.attach_articulation_shape(link, ShapeDesc3d::new(sphere()))
+            .unwrap();
+    }
+
+    for _ in 0..4 {
+        w.step(DT).unwrap();
+    }
+
+    // Verify WorldStats3d
+    let stats = w.stats();
+    assert_eq!(stats.body_count, 7);
+    assert_eq!(stats.static_body_count, 1);
+    assert_eq!(stats.kinematic_body_count, 1);
+    assert_eq!(stats.dynamic_body_count, 4);
+    assert_eq!(stats.awake_dynamic_body_count, 3);
+    assert_eq!(stats.sleeping_dynamic_body_count, 1);
+    assert_eq!(stats.disabled_body_count, 1);
+    assert_eq!(stats.shape_count, 8);
+    assert_eq!(stats.sensor_shape_count, 1);
+    assert_eq!(stats.joint_count, 2);
+    #[cfg(feature = "articulation")]
+    assert_eq!(stats.articulation_count, 1);
+    assert!(stats.contact_pair_count >= 1);
+    assert!(stats.contact_point_count >= 1);
+    assert_eq!(stats.awake_island_count, 2);
+    assert_eq!(stats.sleeping_island_count, 1);
+    assert!(stats.broadphase_node_count >= 1);
+    assert_eq!(stats.static_chunk_count, 0);
+
+    // Verify DebugColorMode distinct colors
+    let sample_color = |world: &World3d, center: Vec3, mode: DebugColorMode| -> u32 {
+        let mut s = CountSink3d::new();
+        let clip = Aabb3::new(center - Vec3::splat(0.15), center + Vec3::splat(0.15));
+        world.debug_draw_relative_to_in_bounds(
+            Vec3::ZERO,
+            Some(clip),
+            DebugDrawFlags {
+                bodies: true,
+                color_mode: mode,
+                ..Default::default()
+            },
+            &mut s,
+        );
+        s.first_line_color.expect("expected wireframe line in clip")
+    };
+    let c_static = sample_color(&w, Vec3::new(0.0, -0.5, 0.0), DebugColorMode::MotionType);
+    let c_kin = sample_color(
+        &w,
+        w.body_transform(kin).unwrap().p,
+        DebugColorMode::MotionType,
+    );
+    let c_dyn = sample_color(
+        &w,
+        w.body_transform(dyn_far).unwrap().p,
+        DebugColorMode::MotionType,
+    );
+    assert_ne!(c_static, c_kin);
+    assert_ne!(c_kin, c_dyn);
+    assert_ne!(c_static, c_dyn);
+
+    let c_awake = sample_color(
+        &w,
+        w.body_transform(dyn_far).unwrap().p,
+        DebugColorMode::SleepState,
+    );
+    let c_sleep = sample_color(
+        &w,
+        w.body_transform(sleeper).unwrap().p,
+        DebugColorMode::SleepState,
+    );
+    let c_dis = sample_color(
+        &w,
+        w.body_transform(disabled).unwrap().p,
+        DebugColorMode::SleepState,
+    );
+    assert_ne!(c_awake, c_sleep);
+    assert_ne!(c_awake, c_dis);
+    assert_ne!(c_sleep, c_dis);
+
+    let c_isl_a = sample_color(
+        &w,
+        w.body_transform(dyn_b).unwrap().p,
+        DebugColorMode::Island,
+    );
+    let c_isl_far = sample_color(
+        &w,
+        w.body_transform(dyn_far).unwrap().p,
+        DebugColorMode::Island,
+    );
+    assert_ne!(c_isl_a, c_isl_far);
+
+    let c_box = sample_color(&w, Vec3::new(0.0, -0.5, 0.0), DebugColorMode::ShapeType);
+    let c_cap = sample_color(
+        &w,
+        w.body_transform(kin).unwrap().p,
+        DebugColorMode::ShapeType,
+    );
+    let c_cyl = sample_color(
+        &w,
+        w.body_transform(dyn_b).unwrap().p,
+        DebugColorMode::ShapeType,
+    );
+    let c_sph = sample_color(
+        &w,
+        w.body_transform(dyn_far).unwrap().p,
+        DebugColorMode::ShapeType,
+    );
+    assert_ne!(c_box, c_cap);
+    assert_ne!(c_box, c_cyl);
+    assert_ne!(c_cyl, c_sph);
+
+    // Bounds culling excludes dyn_far at x = 100
+    let mut near_sink = CountSink3d::new();
+    w.debug_draw_relative_to_in_bounds(
+        Vec3::ZERO,
+        Some(Aabb3::new(
+            Vec3::new(-2.0, -2.0, -2.0),
+            Vec3::new(3.0, 3.0, 3.0),
+        )),
+        DebugDrawFlags {
+            bodies: true,
+            ..Default::default()
+        },
+        &mut near_sink,
+    );
+    assert!(near_sink.lines > 0 && near_sink.max_x < 50.0);
+
+    // All new layers emit finite geometry
+    for layer_flags in [
+        DebugDrawFlags {
+            center_of_mass: true,
+            ..Default::default()
+        },
+        DebugDrawFlags {
+            velocities: true,
+            ..Default::default()
+        },
+        DebugDrawFlags {
+            joint_limits: true,
+            ..Default::default()
+        },
+        DebugDrawFlags {
+            contact_impulses: true,
+            ..Default::default()
+        },
+        DebugDrawFlags {
+            contacts: true,
+            joints: true,
+            graph_colors: true,
+            ..Default::default()
+        },
+        #[cfg(feature = "articulation")]
+        DebugDrawFlags {
+            articulations: true,
+            ..Default::default()
+        },
+    ] {
+        let mut s = CountSink3d::new();
+        w.debug_draw(layer_flags, &mut s);
+        assert!(s.lines > 0, "expected lines for {layer_flags:?}");
+    }
+
+    // Offline diff_world_state_3d: identical worlds => None, 1-ULP diffs => exact field & bits.
+    let mut snap = World3dSnapshot::default();
+    w.capture_snapshot(&mut snap);
+    let mut w2 = World3d::new();
+    w2.restore_snapshot(&snap).unwrap();
+    assert_eq!(diff_world_state_3d(&w, &w2), None);
+
+    // 1-ULP position diff
+    let pose = w2.body_transform(dyn_far).unwrap();
+    let x_bits = pose.p.x.to_bits();
+    let mut p_ulp = pose.p;
+    p_ulp.x = f32::from_bits(x_bits + 1);
+    w2.set_body_transform(dyn_far, p_ulp, pose.q).unwrap();
+    assert_eq!(
+        diff_world_state_3d(&w, &w2),
+        Some(WorldStateDiff3d::BodyPosition {
+            id: dyn_far,
+            field: "position.x",
+            a: pose.p,
+            b: p_ulp,
+            a_bits: u64::from(x_bits),
+            b_bits: u64::from(x_bits + 1),
+        })
+    );
+
+    // 1-ULP velocity diff
+    w2.restore_snapshot(&snap).unwrap();
+    let (mut v, ang) = w2.body_velocity(dyn_far).unwrap();
+    let vy_bits = v.y.to_bits();
+    v.y = f32::from_bits(vy_bits + 1);
+    w2.set_body_velocity(dyn_far, v, ang).unwrap();
+    assert_eq!(
+        diff_world_state_3d(&w, &w2),
+        Some(WorldStateDiff3d::BodyField {
+            id: dyn_far,
+            field: "linear_velocity.y",
+            a_bits: u64::from(vy_bits),
+            b_bits: u64::from(vy_bits + 1),
+        })
+    );
+
+    // Sleep state diff
+    w2.restore_snapshot(&snap).unwrap();
+    w2.set_body_sleeping(sleeper, false).unwrap();
+    assert!(matches!(
+        diff_world_state_3d(&w, &w2),
+        Some(WorldStateDiff3d::BodyField {
+            id,
+            field: "set_index",
+            ..
+        }) if id == sleeper
+    ));
+
+    // Joint parameter diff
+    w2.restore_snapshot(&snap).unwrap();
+    let mut jd = *w2.joint_desc(j_st).unwrap();
+    let hz_before = jd.hertz.to_bits();
+    jd.hertz = 9.0;
+    w2.set_joint_parameters(j_st, jd).unwrap();
+    assert_eq!(
+        diff_world_state_3d(&w, &w2),
+        Some(WorldStateDiff3d::JointField {
+            id: j_st,
+            field: "hertz",
+            a_bits: u64::from(hz_before),
+            b_bits: u64::from(9.0_f32.to_bits()),
+        })
+    );
+    let _ = j_rev;
+
+    // Zero-allocation verification for debug_draw, stats, and diff_world_state_3d
+    w2.restore_snapshot(&snap).unwrap();
+    let mut zero_sink = CountSink3d::new();
+    let before_alloc = COUNTER.counts();
+    w.debug_draw_relative_to_in_bounds(Vec3::ZERO, None, DebugDrawFlags::ALL, &mut zero_sink);
+    w.debug_draw_relative_to_in_bounds(
+        Vec3::ZERO,
+        Some(Aabb3::new(Vec3::splat(-5.0), Vec3::splat(5.0))),
+        DebugDrawFlags::ALL,
+        &mut zero_sink,
+    );
+    let _ = w.stats();
+    let _ = diff_world_state_3d(&w, &w2);
+    assert_eq!(COUNTER.counts(), before_alloc);
+
+    // f64 1-ULP position diff at 100 km
+    #[cfg(feature = "f64-world")]
+    {
+        let origin = DVec3::new(100_000.0, 0.0, -100_000.0);
+        let mut wa = World3dF64::new();
+        let id = wa.create_body(BodyDesc3d::dynamic_at(origin)).unwrap();
+        let mut s64 = World3dF64Snapshot::default();
+        wa.capture_snapshot(&mut s64);
+        let mut wb = World3dF64::new();
+        wb.restore_snapshot(&s64).unwrap();
+        assert_eq!(diff_world_state_3d(&wa, &wb), None);
+        let mut p_next = origin;
+        let bits = origin.x.to_bits();
+        p_next.x = f64::from_bits(bits + 1);
+        wb.set_body_transform(id, p_next, Quat::IDENTITY).unwrap();
+        assert_eq!(
+            diff_world_state_3d(&wa, &wb),
+            Some(WorldStateDiff3d::BodyPosition {
+                id,
+                field: "position.x",
+                a: origin,
+                b: p_next,
+                a_bits: bits,
+                b_bits: bits + 1,
+            })
+        );
+    }
 }

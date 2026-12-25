@@ -219,6 +219,40 @@ impl<P: WorldPos3> Trees<P> {
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+    pub(super) fn entry_parts(
+        &self,
+        index: usize,
+    ) -> (
+        ArticulationId,
+        P,
+        &ArticulationTree,
+        bool,
+        f32,
+        Aabb3,
+        usize,
+    ) {
+        let e = &self.entries[index];
+        (
+            e.id,
+            e.origin,
+            &e.tree,
+            e.sleeping,
+            e.sleep_time,
+            e.cached_aabb,
+            e.shapes.len(),
+        )
+    }
+    pub(super) fn entry_shape(
+        &self,
+        entry_index: usize,
+        shape_index: usize,
+    ) -> (ShapeId, usize, &ShapeDesc3d) {
+        let c = &self.entries[entry_index].shapes[shape_index];
+        (c.id, c.link, &c.desc)
+    }
     pub fn any_awake(&self) -> bool {
         self.entries.iter().any(|e| !e.sleeping)
     }
@@ -432,6 +466,13 @@ impl<P: WorldPos3> World3dCore<P> {
         e.tree.set_targets(targets)?;
         e.wake();
         Ok(())
+    }
+
+    /// Read the active joint motor drive on a child link, if any.
+    pub fn articulation_joint_drive(&self, id: ArticulationLinkId) -> Res<Option<Drive>> {
+        let e = self.s.trees.get(id.0)?;
+        let link = e.tree.links.get(id.1).ok_or(BAD)?;
+        Ok(link.joint.drive())
     }
 
     /// Configure a joint motor, or disable it with None.

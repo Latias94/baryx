@@ -149,6 +149,15 @@ impl ArticulatedRagdoll3d {
         &self.links
     }
 
+    /// Immutable skeleton asset compiled into this articulated ragdoll.
+    pub fn asset(&self) -> &RagdollAsset3d {
+        &self.asset
+    }
+
+    pub(crate) fn bone_in_link(&self) -> &[Transform3] {
+        &self.bone_in_link
+    }
+
     /// Writes each bone's world transform, not its inboard pivot transform.
     pub fn read_world_poses<P: WorldPos3>(
         &self,

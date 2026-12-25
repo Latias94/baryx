@@ -55,6 +55,7 @@
 extern crate alloc;
 
 mod asset;
+mod debug;
 mod drive;
 mod filter;
 mod mapper;

@@ -15,6 +15,8 @@ mod bvh;
 mod ccd;
 mod commands;
 pub use commands::*;
+mod diff;
+pub use diff::*;
 pub(crate) mod extension;
 mod hooks;
 mod inspect;
@@ -278,6 +280,68 @@ pub struct World2d {
     moved_bodies: Vec<BodyMoveRecord2d>,
     events: StepEvents,
     last_log: DeterminismLog,
+    profile: StepProfile2d,
+}
+
+/// Per-step observations excluded from snapshots and deterministic state.
+#[derive(Default, Clone, Debug)]
+pub struct StepProfile2d {
+    clock: Option<fn() -> u64>,
+    last: u64,
+    /// Wall time in nanoseconds indexed by [`Self::PHASES`].
+    pub nanos: [u64; 7],
+    /// Candidate shape pairs emitted by broadphase.
+    pub broadphase_pairs: usize,
+    /// Active non-empty solid contact manifolds after narrowphase.
+    pub narrowphase_manifolds: usize,
+    /// Active joints solved during the step.
+    pub active_joints: usize,
+    /// Solver substeps executed during the step.
+    pub substeps: u32,
+    /// Awake dynamic bodies solved during the step.
+    pub awake_bodies: usize,
+    /// Islands finalized during the step.
+    pub islands: usize,
+    /// Live sleeping dynamic bodies after sleep transitions.
+    pub sleeping_bodies: usize,
+    /// Deepest detected contact penetration in metres, sampled before solving.
+    pub max_penetration: f32,
+}
+
+impl StepProfile2d {
+    /// Non-overlapping wall clock intervals recorded during a 2D step.
+    pub const PHASES: [&'static str; 7] = [
+        "broadphase",
+        "narrowphase",
+        "islands",
+        "graph",
+        "solve",
+        "finalize",
+        "republish",
+    ];
+
+    fn begin(&mut self) {
+        self.broadphase_pairs = 0;
+        self.narrowphase_manifolds = 0;
+        self.active_joints = 0;
+        self.substeps = 0;
+        self.awake_bodies = 0;
+        self.islands = 0;
+        self.sleeping_bodies = 0;
+        self.max_penetration = 0.0;
+        if let Some(clock) = self.clock {
+            self.nanos.fill(0);
+            self.last = clock();
+        }
+    }
+
+    fn mark(&mut self, i: usize) {
+        if let Some(clock) = self.clock {
+            let t = clock();
+            self.nanos[i] += t.saturating_sub(self.last);
+            self.last = t;
+        }
+    }
 }
 
 impl Default for World2d {
@@ -362,6 +426,7 @@ impl World2d {
             moved_bodies: Vec::new(),
             events: StepEvents::default(),
             last_log: DeterminismLog::default(),
+            profile: StepProfile2d::default(),
         }
     }
 
@@ -1081,6 +1146,20 @@ impl World2d {
         &self.last_log
     }
 
+    /// Enable optional wall time sampling using a monotonic nanosecond clock.
+    pub fn set_profile_clock(&mut self, clock: Option<fn() -> u64>) {
+        self.profile = StepProfile2d {
+            clock,
+            ..Default::default()
+        };
+    }
+
+    /// Diagnostics from the last step. Timing is disabled by default.
+    #[inline(always)]
+    pub fn step_profile(&self) -> &StepProfile2d {
+        &self.profile
+    }
+
     /// Advances the simulation by fixed timestep `dt` (`> 0.0`) using `scheduler`.
     ///
     /// Performs **zero heap allocations in steady state** once internal scratch capacities warm up.
@@ -1151,6 +1230,7 @@ impl World2d {
         mut positions: Option<WorldPositions<'_>>,
         isolated: &[BodyId],
     ) -> Result<(), PhysicsError> {
+        self.profile.begin();
         let filter = filter.unwrap_or(&AllowAllContactFilter);
         if !self.targets.is_empty() {
             self.drive_targets(dt)?;
@@ -1259,6 +1339,8 @@ impl World2d {
             self.rebuild_broadphase();
         }
         self.gather_pairs();
+        self.profile.broadphase_pairs = self.candidate_pairs.len();
+        self.profile.mark(0);
         self.record_stage_digest(tick, DeterminismStage::BroadPhasePairs, positions.as_ref());
 
         // Stage 2: Narrowphase & sorted $O(C + P)$ merge-join persistence with warm-start matching.
@@ -1298,6 +1380,22 @@ impl World2d {
             self.gather_pairs();
             self.update_contacts_narrowphase(filter, scheduler)?;
         }
+        self.profile.broadphase_pairs = self.candidate_pairs.len();
+        let mut active_manifolds = 0usize;
+        let mut max_penetration = 0.0_f32;
+        for c in &self.contacts {
+            if !c.retired && !c.is_sensor && c.has_manifold && c.manifold.point_count > 0 {
+                active_manifolds += 1;
+                for p in c.manifold.points() {
+                    if p.separation < 0.0 {
+                        max_penetration = max_f32(max_penetration, -p.separation);
+                    }
+                }
+            }
+        }
+        self.profile.narrowphase_manifolds = active_manifolds;
+        self.profile.max_penetration = max_penetration;
+        self.profile.mark(1);
         self.record_stage_digest(
             tick,
             DeterminismStage::NarrowPhaseManifolds,
@@ -1327,10 +1425,15 @@ impl World2d {
         if !reuse {
             self.connect_active(false)?;
         }
+        self.profile.islands = self.islands.islands().len();
+        self.profile.mark(2);
 
         // Stage 4: Build awake solver states + 32-color `ConstraintGraph`.
         self.build_constraint_graph_and_states(reuse)?;
         self.extensions.reserve(&mut self.graph, &self.dense)?;
+        self.profile.awake_bodies = self.solver_scratch.dynamic_awake_bodies.len();
+        self.profile.active_joints = self.active_joints.len();
+        self.profile.mark(3);
         self.record_stage_digest(
             tick,
             DeterminismStage::IslandsAndColoring,
@@ -1375,6 +1478,13 @@ impl World2d {
             scheduler,
         )?;
         self.joint_topology_len = cacheable.then_some(self.active.len());
+        let total_substeps = self
+            .config
+            .substeps
+            .saturating_add(self.config.extra_substeps)
+            .max(1);
+        self.profile.substeps = total_substeps;
+        self.profile.mark(4);
         if self.config.enable_determinism_log {
             self.last_log
                 .record(tick, DeterminismStage::PostWarmStart, post_warm_digest);
@@ -1391,6 +1501,21 @@ impl World2d {
         self.prune_passages(false);
         self.prune_latches();
         self.pending_lifecycle_events.clear_preserving_capacity();
+        self.profile.islands = self.islands.islands().len();
+        let mut sleeping_bodies = 0usize;
+        for (idx, b) in self.bodies.iter().enumerate() {
+            if let Some(slot) = self.body_slots.get(idx)
+                && slot.is_alive()
+                && slot.body_type() == BodyType::Dynamic
+                && !b.disabled
+                && !b.quarantined
+                && !b.awake
+            {
+                sleeping_bodies += 1;
+            }
+        }
+        self.profile.sleeping_bodies = sleeping_bodies;
+        self.profile.mark(5);
         // Keep exact fixture bounds current. Reuse the tree while every padded
         // bound still fits the proxy used for its last build.
         if self.sleeping_bvh_dirty || !self.events.quarantined.is_empty() {
@@ -1400,14 +1525,10 @@ impl World2d {
             self.update_awake_bounds();
         }
         self.rebuild_broadphase();
-        let total_substeps = self
-            .config
-            .substeps
-            .saturating_add(self.config.extra_substeps)
-            .max(1);
         self.prev_substep_h = dt / (total_substeps as f32);
         self.unstepped_start_asleep.clear();
         self.step_index = tick;
+        self.profile.mark(6);
 
         Ok(())
     }
@@ -3475,6 +3596,24 @@ impl World2dF64 {
     #[inline(always)]
     pub fn inner(&self) -> &World2d {
         &self.inner
+    }
+
+    /// Enable optional wall time sampling using a monotonic nanosecond clock.
+    #[inline]
+    pub fn set_profile_clock(&mut self, clock: Option<fn() -> u64>) {
+        self.inner.set_profile_clock(clock);
+    }
+
+    /// Diagnostics from the last step. Timing is disabled by default.
+    #[inline(always)]
+    pub fn step_profile(&self) -> &StepProfile2d {
+        self.inner.step_profile()
+    }
+
+    /// Live entity, constraint, island, and broadphase statistics.
+    #[inline]
+    pub fn stats(&self) -> WorldStats2d {
+        self.inner.stats()
     }
 }
 

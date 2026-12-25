@@ -18,6 +18,7 @@ mod constraints {
 }
 mod controller;
 mod coupling;
+mod debug;
 mod rollback;
 mod solver;
 mod state;

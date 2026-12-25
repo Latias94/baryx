@@ -24,6 +24,7 @@ fn warmed_sweeps_pushes_and_rollback_do_not_allocate() {
     check_2d();
     #[cfg(feature = "3d")]
     check_3d();
+    check_character_debug_draw_zero_alloc();
 }
 
 #[cfg(feature = "2d")]
@@ -370,4 +371,127 @@ fn check_peers_and_sensors_3d() {
         assert!(alice.active_contacts().iter().any(|c| c.is_sensor));
         alice.capture_state(&mut out);
     });
+}
+
+fn check_character_debug_draw_zero_alloc() {
+    #[cfg(feature = "2d")]
+    {
+        use baryx_2d::{
+            BodyDesc2d, Box2d, CommandBuffer2d, DebugDraw2d, Shape2d, ShapeDesc2d, Vec2, World2d,
+        };
+        use baryx_character::{CharacterSettings2d, CharacterVirtual2d, UpdateSettings};
+
+        #[derive(Default)]
+        struct Sink2d {
+            lines: usize,
+            points: usize,
+        }
+        impl DebugDraw2d for Sink2d {
+            fn line(&mut self, a: Vec2, b: Vec2, _: u32) {
+                assert!(a.is_finite() && b.is_finite());
+                self.lines += 1;
+            }
+            fn point(&mut self, p: Vec2, size: f32, _: u32) {
+                assert!(p.is_finite() && size.is_finite());
+                self.points += 1;
+            }
+        }
+
+        let mut world = World2d::new();
+        let floor = world
+            .create_body(BodyDesc2d::static_at(-Vec2::Y * 0.25))
+            .unwrap();
+        world
+            .attach_shape(
+                floor,
+                ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::new(6.0, 0.25)).unwrap())),
+            )
+            .unwrap();
+        world.sync_queries();
+        let query = world.query_view().unwrap();
+        let mut player =
+            CharacterVirtual2d::new(CharacterSettings2d::default(), Vec2::Y * 0.82).unwrap();
+        let mut cmds = CommandBuffer2d::default();
+        player.set_relative_velocity(Vec2::new(1.5, 0.0)).unwrap();
+        player
+            .extended_update(
+                1.0 / 60.0,
+                -Vec2::Y * 9.81,
+                UpdateSettings::default(),
+                &query,
+                &mut cmds,
+            )
+            .unwrap();
+
+        let mut sink = Sink2d::default();
+        let before = COUNTER.counts();
+        for _ in 0..16 {
+            player.debug_draw(&mut sink);
+            player.debug_draw_relative_to(Vec2::new(1.0, 0.0), &mut sink);
+        }
+        assert_eq!(COUNTER.counts(), before);
+        assert!(sink.lines > 0 && sink.points > 0);
+    }
+
+    #[cfg(feature = "3d")]
+    {
+        use baryx_3d::{
+            BodyDesc3d, Box3d, CommandBuffer3d, DebugDraw3d, Shape3d, ShapeDesc3d, Vec3, World3d,
+        };
+        use baryx_character::{CharacterSettings3d, CharacterVirtual3d, UpdateSettings};
+
+        #[derive(Default)]
+        struct Sink3d {
+            lines: usize,
+            points: usize,
+        }
+        impl DebugDraw3d for Sink3d {
+            fn line(&mut self, a: Vec3, b: Vec3, _: u32) {
+                assert!(a.is_finite() && b.is_finite());
+                self.lines += 1;
+            }
+            fn point(&mut self, p: Vec3, size: f32, _: u32) {
+                assert!(p.is_finite() && size.is_finite());
+                self.points += 1;
+            }
+        }
+
+        let mut world = World3d::new();
+        let floor = world
+            .create_body(BodyDesc3d::static_at(-Vec3::Y * 0.25))
+            .unwrap();
+        world
+            .attach_shape(
+                floor,
+                ShapeDesc3d::new(Shape3d::Box(
+                    Box3d::try_new(Vec3::new(6.0, 0.25, 6.0)).unwrap(),
+                )),
+            )
+            .unwrap();
+        world.sync_queries().unwrap();
+        let query = world.query_view().unwrap();
+        let mut player =
+            CharacterVirtual3d::new(CharacterSettings3d::default(), Vec3::Y * 0.82).unwrap();
+        let mut cmds = CommandBuffer3d::default();
+        player
+            .set_relative_velocity(Vec3::new(1.5, 0.0, 0.0))
+            .unwrap();
+        player
+            .extended_update(
+                1.0 / 60.0,
+                -Vec3::Y * 9.81,
+                UpdateSettings::default(),
+                &query,
+                &mut cmds,
+            )
+            .unwrap();
+
+        let mut sink = Sink3d::default();
+        let before = COUNTER.counts();
+        for _ in 0..16 {
+            player.debug_draw_relative_to(Vec3::new(1.0, 0.0, 0.0), &mut sink);
+        }
+        assert_eq!(COUNTER.counts(), before);
+        assert!(sink.lines > 0 && sink.points > 0);
+    }
 }

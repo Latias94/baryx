@@ -20,6 +20,7 @@ fn warmed_pool_operations_reuse_storage() {
     failed_multi_body_transitions();
     #[cfg(feature = "f64-world")]
     high_precision_active_ragdoll_readback_and_rollback_do_not_allocate();
+    ragdoll_debug_draw_zero_alloc();
 }
 
 struct RejectRestore;
@@ -279,4 +280,68 @@ fn high_precision_active_ragdoll_readback_and_rollback_do_not_allocate() {
             assert_eq!(COUNTER.counts(), before);
         }
     }
+}
+
+fn ragdoll_debug_draw_zero_alloc() {
+    #[derive(Default)]
+    struct RagSink {
+        lines: usize,
+        points: usize,
+    }
+    impl baryx_3d::DebugDraw3d for RagSink {
+        fn line(&mut self, a: Vec3, b: Vec3, _: u32) {
+            assert!(a.is_finite() && b.is_finite());
+            self.lines += 1;
+        }
+        fn point(&mut self, p: Vec3, size: f32, _: u32) {
+            assert!(p.is_finite() && size.is_finite());
+            self.points += 1;
+        }
+    }
+
+    let dt = 1.0 / 60.0;
+    let mut world = World3d::new();
+    let asset = RagdollAsset3d::humanoid_preset().unwrap();
+    let origin = BodyPose3d::new(Vec3::Y * 2.0, Quat::IDENTITY);
+    let mut poses = vec![origin; asset.bones().len()];
+    asset.write_bind_poses(origin, &mut poses).unwrap();
+    let mut pool = RagdollPool3d::new(&mut world, asset.clone(), 1, origin).unwrap();
+    let mode = RagdollMode::ActiveDrive {
+        stiffness: 120.0,
+        damping: 18.0,
+        max_torque: 50.0,
+    };
+    let slot = pool.spawn(&mut world, mode, &poses, &poses, dt).unwrap();
+    let local: Vec<_> = asset.bones().iter().map(|b| b.bind_pose).collect();
+    pool.set_active_target(slot, &local).unwrap();
+    pool.step(&mut world, dt).unwrap();
+
+    #[cfg(feature = "articulation")]
+    let articulated = {
+        let art_origin = BodyPose3d::new(Vec3::new(3.0, 2.0, 0.0), Quat::IDENTITY);
+        let art = baryx_ragdoll::ArticulatedRagdoll3d::spawn(&mut world, asset.clone(), art_origin)
+            .unwrap();
+        art.set_active_target(
+            &mut world,
+            &local,
+            baryx_ragdoll::RagdollDrive3d {
+                stiffness: 120.0,
+                damping: 18.0,
+                max_torque: 50.0,
+            },
+        )
+        .unwrap();
+        world.step(dt).unwrap();
+        art
+    };
+
+    let mut sink = RagSink::default();
+    let before = COUNTER.counts();
+    for _ in 0..16 {
+        pool.debug_draw_relative_to(&world, Vec3::ZERO, &mut sink);
+        #[cfg(feature = "articulation")]
+        articulated.debug_draw_relative_to(&world, Vec3::ZERO, &mut sink);
+    }
+    assert_eq!(COUNTER.counts(), before);
+    assert!(sink.lines > 0 && sink.points > 0);
 }

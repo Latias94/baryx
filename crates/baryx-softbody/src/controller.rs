@@ -161,7 +161,7 @@ impl SoftBodyConfig3d {
 pub struct SoftBodyController3d<P: WorldPos3 = Vec3> {
     asset: SoftBodyAsset3d,
     config: SoftBodyConfig3d,
-    shared: Arc<Shared>,
+    pub(crate) shared: Arc<Shared>,
     frame: Frame<P>,
     backup: Frame<P>,
     positions: Vec<P>,
