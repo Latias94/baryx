@@ -170,100 +170,107 @@ fn box_ball_overlap(b: Box3d, tb: Transform3, s: Sphere3d, ts: Transform3) -> Op
     (gap.abs() > pad).then_some(gap < 0.)
 }
 
-struct AxialCapsule {
-    axis: usize,
-    cap: u8,
-    normal: Vec3,
-    speed: f64,
-    tip: [f64; 3],
-    radius: f64,
+struct SweepAcc<'a> {
+    first: Option<(ShapeCastHit3d, u16, u32)>,
+    local: Option<[(ShapeCastHit3d, u16, u32); 16]>,
+    spill: &'a mut Vec<(ShapeCastHit3d, u16, u32)>,
+    len: usize,
+    limit_f32: f32,
+    leaf_max_t: f64,
 }
 
-impl AxialCapsule {
-    fn new(shape: &Shape3d, q: Quat, d: Vec3, angular: Vec3) -> Option<Self> {
-        let Shape3d::Capsule(c) = shape.baked() else {
-            return None;
-        };
-        if q != Quat::IDENTITY || angular != Vec3::ZERO || c.a == c.b {
-            return None;
+impl<'a> SweepAcc<'a> {
+    #[inline(always)]
+    fn new(spill: &'a mut Vec<(ShapeCastHit3d, u16, u32)>) -> Self {
+        spill.clear();
+        Self {
+            first: None,
+            local: None,
+            spill,
+            len: 0,
+            limit_f32: 1.0,
+            leaf_max_t: 1.0,
         }
-        let (axis, unit, v) = match (d.x == 0., d.y == 0., d.z == 0.) {
-            (false, true, true) => (0, Vec3::X, d.x),
-            (true, false, true) => (1, Vec3::Y, d.y),
-            (true, true, false) => (2, Vec3::Z, d.z),
-            _ => return None,
-        };
-        let segment = c.b - c.a;
-        if segment != unit * segment.dot(unit) {
-            return None;
-        }
-        let normal = if v < 0. { unit } else { -unit };
-        let cap = u8::from(c.b.dot(normal) < c.a.dot(normal));
-        let tip = if cap == 0 { c.a } else { c.b };
-        Some(Self {
-            axis,
-            cap,
-            normal,
-            speed: v.abs() as f64,
-            tip: [tip.x as f64, tip.y as f64, tip.z as f64],
-            radius: c.radius as f64,
-        })
     }
 
-    /// A leading cap within the face footprint has an exact axial contact.
-    /// The general cast handles rim contacts and bodies already touching.
-    fn cast(&self, cube: Box3d, delta: DVec3) -> Option<Option<ShapeCastHit3d>> {
-        let k = self.axis;
-        let h = [
-            cube.half_extents.x,
-            cube.half_extents.y,
-            cube.half_extents.z,
-        ]
-        .map(f64::from);
-        let p = [delta.x, delta.y, delta.z];
-        let positive = self.normal.dot(Vec3::splat(1.)) > 0.;
-        let sign = if positive { 1. } else { -1. };
-        let gap = sign * (self.tip[k] - p[k]) - (h[k] + self.radius);
-        let error =
-            8. * f32::EPSILON as f64 * (h[k] + self.radius + p[k].abs() + self.tip[k].abs() + 1.);
-        if !gap.is_finite() || gap <= error {
-            return None;
-        }
-        if gap > self.speed + error {
-            return Some(None);
-        }
-        for j in [(k + 1) % 3, (k + 2) % 3] {
-            let dist = (self.tip[j] - p[j]).abs();
-            let pad = 8. * f32::EPSILON as f64 * (h[j] + self.tip[j].abs() + p[j].abs() + 1.);
-            if dist >= h[j] - pad {
-                return None;
+    #[inline(always)]
+    fn push(
+        &mut self,
+        hit: ShapeCastHit3d,
+        mat: u16,
+        layer: u32,
+        closest_linear: bool,
+        tightened: &mut Option<f32>,
+    ) {
+        const INLINE: usize = 16;
+        let is_face = hit.contact_normal.dot(hit.surface_normal) >= 0.99999;
+        if closest_linear {
+            let next_limit = if is_face {
+                narrow_up_f32(hit.precise_fraction)
+            } else {
+                let cap = if hit.fraction == 0.0 {
+                    f32::MIN_POSITIVE
+                } else {
+                    hit.fraction.next_up()
+                };
+                max_f32(narrow_up_f32(hit.precise_fraction), cap)
+            };
+            if next_limit < self.limit_f32 {
+                self.limit_f32 = next_limit;
+                self.leaf_max_t = min_f64(1.0, f64::from(self.limit_f32).next_up().next_up());
+                *tightened = Some(self.limit_f32);
             }
         }
-        let time = (gap / self.speed).next_down();
-        if time > 1. {
-            return None;
+        let item = (hit, mat, layer);
+        if closest_linear
+            && self.len == 1
+            && self.local.is_none()
+            && let Some((prev, _, _)) = self.first
+        {
+            let prev_is_face = prev.contact_normal.dot(prev.surface_normal) >= 0.99999;
+            if prev_is_face && hit.fraction > prev.fraction {
+                return;
+            }
+            if is_face && hit.fraction < prev.fraction {
+                self.first = Some(item);
+                return;
+            }
         }
-        let mut witness = self.tip;
-        witness[k] = p[k] + sign * h[k];
-        let witness = DVec3::new(witness[0], witness[1], witness[2]);
-        let point = witness.sub_to_f32(DVec3::ZERO);
-        let mut m = Manifold3d {
-            normal: -self.normal,
-            point_count: 1,
-            ..Manifold3d::default()
-        };
-        m.points[0].local_anchor_a = point;
-        m.points[0].local_anchor_b = point;
-        m.points[0].feature_id =
-            FeatureId3d::new(4, 2 * k as u8 + u8::from(positive), self.cap, true);
-        let mut hit =
-            ShapeCastHit3d::from_manifold(&m, 0, Transform3::default(), Transform3::default(), 0)?;
-        hit.status = ShapeCastStatus::Hit;
-        hit.fraction = narrow_down_f32(time);
-        hit.precise_fraction = time;
-        hit.precise_witnesses = [witness; 2];
-        Some(Some(hit))
+        match self.len {
+            0 => self.first = Some(item),
+            1 => {
+                let items = self.local.insert([item; INLINE]);
+                items[0] = self.first.unwrap_or(item);
+            }
+            i if i < INLINE => {
+                if let Some(items) = &mut self.local {
+                    items[i] = item;
+                }
+            }
+            _ => self.spill.push(item),
+        }
+        self.len += 1;
     }
+}
+
+#[inline(always)]
+fn box_surface_normal(contact_normal: Vec3, q: Quat) -> Vec3 {
+    let n = if q == Quat::IDENTITY {
+        contact_normal
+    } else {
+        q.inv_rotate(contact_normal)
+    };
+    let v = n.abs();
+    let s = if v.x >= v.y && v.x >= v.z {
+        if n.x < 0.0 { -Vec3::X } else { Vec3::X }
+    } else if v.y >= v.z {
+        if n.y < 0.0 { -Vec3::Y } else { Vec3::Y }
+    } else if n.z < 0.0 {
+        -Vec3::Z
+    } else {
+        Vec3::Z
+    };
+    if q == Quat::IDENTITY { s } else { q.rotate(s) }
 }
 impl<P: WorldPos3> World3dCore<P> {
     /// Linear convex sweep over the entire displacement.
@@ -274,15 +281,192 @@ impl<P: WorldPos3> World3dCore<P> {
         d: Vec3,
         f: impl Into<QueryFilter3d>,
     ) -> Res<Option<WorldShapeCastHit3d<P>>> {
+        let t = t.into();
+        let f = f.into();
+        if !self.dirty
+            && [d.x, d.y, d.z].iter().all(|&v| {
+                v == 0.0 || (abs_f32(v) > 1.0e-20 && abs_f32(v) <= 1.0 / f32::MIN_POSITIVE)
+            })
+        {
+            return self.cast_shape_closest_linear(a, t, d, f);
+        }
         self.cast_shape_impl(
             a,
-            t.into(),
+            t,
             d,
             Vec3::ZERO,
-            f.into(),
+            f,
             &mut ShapeCastScratch3d::default(),
             None::<fn(&WorldShapeCastHit3d<P>) -> bool>,
         )
+    }
+
+    fn cast_shape_closest_linear(
+        &self,
+        a: &Shape3d,
+        t: BodyPose3d<P>,
+        d: Vec3,
+        f: QueryFilter3d,
+    ) -> Res<Option<WorldShapeCastHit3d<P>>> {
+        let ta = start(a, t)?;
+        finite(d.is_finite())?;
+        let f = f.validated()?;
+        let rounded_box = geom::LinearRoundedBoxSweep3d::new(a, ta, d);
+        let bounds = match a.baked() {
+            Shape3d::Sphere(s) if ta.q == Quat::IDENTITY => {
+                let r = Vec3::splat(s.radius);
+                Aabb3::new(s.center - r, s.center + r)
+            }
+            Shape3d::Capsule(c) if ta.q == Quat::IDENTITY => {
+                let r = Vec3::splat(c.radius);
+                Aabb3::new(c.a.min(c.b) - r, c.a.max(c.b) + r)
+            }
+            _ => a.compute_aabb(ta),
+        };
+        let origin = t.p.to_dvec3();
+        let q0 = t.p.conservative_world_aabb(bounds);
+        let q1 = Aabb3::from_f64_offset(bounds, origin.offset(d));
+        finite(
+            q0.min.is_finite() && q0.max.is_finite() && q1.min.is_finite() && q1.max.is_finite(),
+        )?;
+        let fast_all = f.exclude_body.is_none()
+            && f.excluded_bodies == [None; 4]
+            && f.exclude_shape.is_none()
+            && matches!(f.sensor_mode, SensorMode::Include)
+            && f.body_types == QueryFilter3d::ALL.body_types
+            && f.collision == CollisionFilter::ALL;
+        let simd_mode = self.s.config.simd_mode;
+        let mut acc = ClosestLinearAcc {
+            best: None,
+            limit_f32: 1.0,
+            leaf_max_t: 1.0,
+            need_seam_pass: false,
+        };
+
+        let test_leaf =
+            |acc: &mut ClosestLinearAcc, sh: &ShapeSlot3d, b: &BodySim3d<P>| -> Option<f32> {
+                let desc = sh.data();
+                let target = if desc.local_transform.p == Vec3::ZERO {
+                    b.position.to_dvec3()
+                } else {
+                    instance(b, desc)
+                };
+                let delta = DVec3::new(
+                    target.x - origin.x,
+                    target.y - origin.y,
+                    target.z - origin.z,
+                );
+                let q = if desc.local_transform.q == Quat::IDENTITY {
+                    b.rotation
+                } else {
+                    b.rotation * desc.local_transform.q
+                };
+                let leaf_max_t = acc.leaf_max_t;
+                let mut tightened = None;
+                if let (Some(sweep), Shape3d::Box(cube)) = (&rounded_box, desc.shape.baked())
+                    && let Some(hit) = sweep.cast_box(*cube, delta, q, leaf_max_t)
+                {
+                    if let Some(mut hit) = hit {
+                        hit.target_id = sh.id.raw();
+                        hit.surface_normal = box_surface_normal(hit.contact_normal, q);
+                        acc.record(hit, &mut tightened);
+                    }
+                    return tightened;
+                }
+                test_leaf_general(
+                    a,
+                    ta,
+                    d,
+                    bounds,
+                    sh,
+                    desc,
+                    delta,
+                    q,
+                    leaf_max_t,
+                    simd_mode,
+                    acc,
+                    &mut tightened,
+                );
+                tightened
+            };
+
+        if !self.s.ids.planes.is_empty() {
+            for &id in &self.s.ids.planes {
+                let sh = self.s.by_index(id.index);
+                if let Ok(slot) = self.s.slot(sh.owner)
+                    && f.accepts(sh, slot)
+                {
+                    let _ = test_leaf(&mut acc, sh, self.s.sim(slot));
+                }
+            }
+        }
+        for tree in [&self.awake, &self.inactive] {
+            if tree.committed().node_count() == 0 {
+                continue;
+            }
+            tree.visit_aabb_sweep_closest(q0, d, acc.limit_f32, f.collision, simd_mode, |i| {
+                let sh = self.s.by_index(i);
+                let slot = *self.s.slots.get(sh.owner.index as usize)?;
+                if fast_all {
+                    if slot.set_index == SET_DISABLED {
+                        return None;
+                    }
+                } else if !f.accepts(sh, slot) {
+                    return None;
+                }
+                test_leaf(&mut acc, sh, self.s.sim(slot))
+            });
+        }
+        if !self.s.chunks.entries.is_empty() && !acc.need_seam_pass {
+            self.s.chunks.tree.visit_aabb_sweep_closest(
+                q0,
+                d,
+                acc.limit_f32,
+                f.collision,
+                simd_mode,
+                |chunk_idx| {
+                    let c = &self.s.chunks.entries[chunk_idx as usize];
+                    let o = c.blas.origin;
+                    let q0_local = Aabb3::from_f64_offset(
+                        bounds,
+                        DVec3::new(origin.x - o.x, origin.y - o.y, origin.z - o.z),
+                    );
+                    let prev_limit = acc.limit_f32;
+                    c.blas.tree.visit_aabb_sweep_closest(
+                        q0_local,
+                        d,
+                        prev_limit,
+                        f.collision,
+                        simd_mode,
+                        |leaf_k| {
+                            let id = c.shape(leaf_k)?;
+                            let sh = self.s.by_index(id.index);
+                            let slot = self.s.slot(sh.owner).ok()?;
+                            if !f.accepts(sh, slot) {
+                                return None;
+                            }
+                            test_leaf(&mut acc, sh, self.s.sim(slot))
+                        },
+                    );
+                    (acc.limit_f32 < prev_limit).then_some(acc.limit_f32)
+                },
+            );
+        }
+        if acc.need_seam_pass {
+            return self.cast_shape_impl(
+                a,
+                t,
+                d,
+                Vec3::ZERO,
+                f,
+                &mut ShapeCastScratch3d::default(),
+                None::<fn(&WorldShapeCastHit3d<P>) -> bool>,
+            );
+        }
+        Ok(acc.best.map(|hit| {
+            let sh = self.s.by_index((hit.target_id >> 32) as u32);
+            cast_sample(t.p, origin, sh, hit)
+        }))
     }
     /// Reject individual hits, including triangles of the same mesh, before internal-edge removal.
     pub fn cast_shape_with_collector(
@@ -368,136 +552,179 @@ impl<P: WorldPos3> World3dCore<P> {
     ) -> Res<Option<WorldShapeCastHit3d<P>>> {
         let ta = start(a, t)?;
         finite(d.is_finite() && angular.length_squared().is_finite())?;
-        let capsule = AxialCapsule::new(a, ta.q, d, angular);
+        let rounded_box = (angular == Vec3::ZERO)
+            .then(|| geom::LinearRoundedBoxSweep3d::new(a, ta, d))
+            .flatten();
         let mut bounds = a.compute_aabb(ta);
         if angular != Vec3::ZERO {
             let r = Vec3::splat(bounds.min.abs().max(bounds.max.abs()).length());
             bounds = Aabb3::new(-r, r);
         }
-        let area =
-            t.p.conservative_world_aabb(bounds)
-                .union(Aabb3::from_f64_offset(bounds, t.p.to_dvec3().offset(d)));
-        finite(area.min.is_finite() && area.max.is_finite())?;
-        const INLINE: usize = 16;
-        let mut first = None;
-        let mut local = None;
-        let spill = &mut scratch.spill;
-        spill.clear();
-        let mut len = 0;
         let origin = t.p.to_dvec3();
-        self.visit(area, f.validated()?, true, |sh, b| {
-            let desc = sh.data();
-            let target = instance(b, desc);
-            let delta = DVec3::new(
-                target.x - origin.x,
-                target.y - origin.y,
-                target.z - origin.z,
-            );
-            let q = b.rotation * desc.local_transform.q;
-            let mut record = |mut hit: ShapeCastHit3d| {
-                hit.target_id = sh.id.raw();
-                if matches!(desc.shape.baked(), Shape3d::Box(_)) {
-                    let n = q.inv_rotate(hit.contact_normal);
-                    let v = n.abs();
-                    let axis = if v.x >= v.y && v.x >= v.z {
-                        Vec3::X
-                    } else if v.y >= v.z {
-                        Vec3::Y
-                    } else {
-                        Vec3::Z
-                    };
-                    hit.surface_normal = q.rotate(if n.dot(axis) < 0. { -axis } else { axis });
-                }
-                if let Some(accept) = &mut accept
-                    && !accept(&cast_sample(t.p, origin, sh, hit))
-                {
-                    return;
-                }
-                let item = (
-                    hit,
-                    material(&desc.shape, hit.subshape),
-                    desc.filter.memberships,
+        let q0 = t.p.conservative_world_aabb(bounds);
+        let area = q0.union(Aabb3::from_f64_offset(bounds, origin.offset(d)));
+        finite(area.min.is_finite() && area.max.is_finite())?;
+        let f = f.validated()?;
+        let closest_linear = accept.is_none()
+            && angular == Vec3::ZERO
+            && !self.dirty
+            && [d.x, d.y, d.z].iter().all(|&v| {
+                v == 0.0 || (abs_f32(v) > 1.0e-20 && abs_f32(v) <= 1.0 / f32::MIN_POSITIVE)
+            });
+        let mut acc = SweepAcc::new(&mut scratch.spill);
+        let simd_mode = self.s.config.simd_mode;
+        let mut test_shape =
+            |acc: &mut SweepAcc<'_>, sh: &ShapeSlot3d, b: &BodySim3d<P>| -> Option<f32> {
+                let desc = sh.data();
+                let target = if desc.local_transform.p == Vec3::ZERO {
+                    b.position.to_dvec3()
+                } else {
+                    instance(b, desc)
+                };
+                let delta = DVec3::new(
+                    target.x - origin.x,
+                    target.y - origin.y,
+                    target.z - origin.z,
                 );
-                match len {
-                    0 => first = Some(item),
-                    1 => {
-                        let items = local.insert([item; INLINE]);
-                        items[0] = first.unwrap_or(item);
+                let q = if desc.local_transform.q == Quat::IDENTITY {
+                    b.rotation
+                } else {
+                    b.rotation * desc.local_transform.q
+                };
+                let leaf_max_t = acc.leaf_max_t;
+                let mut tightened = None;
+                let mut record = |mut hit: ShapeCastHit3d| {
+                    hit.target_id = sh.id.raw();
+                    if matches!(desc.shape.baked(), Shape3d::Box(_)) {
+                        hit.surface_normal = box_surface_normal(hit.contact_normal, q);
                     }
-                    i if i < INLINE => {
-                        if let Some(items) = &mut local {
-                            items[i] = item;
-                        }
+                    if let Some(accept) = &mut accept
+                        && !accept(&cast_sample(t.p, origin, sh, hit))
+                    {
+                        return;
                     }
-                    _ => spill.push(item),
+                    acc.push(
+                        hit,
+                        material(&desc.shape, hit.subshape),
+                        desc.filter.memberships,
+                        closest_linear,
+                        &mut tightened,
+                    );
+                };
+                if let (Some(sweep), Shape3d::Box(cube)) = (&rounded_box, desc.shape.baked())
+                    && let Some(hit) = sweep.cast_box(*cube, delta, q, leaf_max_t)
+                {
+                    if let Some(hit) = hit {
+                        record(hit);
+                    }
+                    return tightened;
                 }
-                len += 1;
+                let tb = Transform3 { p: Vec3::ZERO, q };
+                let other = desc.shape.compute_aabb(tb);
+                if !matches!(desc.shape, Shape3d::HalfSpace(_))
+                    && !swept_interval(delta, d, bounds, other, leaf_max_t)
+                {
+                    return None;
+                }
+                geom::visit_wide_cast_hits_3d(
+                    a,
+                    ta,
+                    d,
+                    angular,
+                    &desc.shape,
+                    delta,
+                    q,
+                    simd_mode,
+                    record,
+                );
+                tightened
             };
-            if q == Quat::IDENTITY
-                && let (Some(capsule), Shape3d::Box(cube)) = (&capsule, desc.shape.baked())
-                && let Some(hit) = capsule.cast(*cube, delta)
-            {
-                if let Some(hit) = hit {
-                    record(hit);
+        if closest_linear {
+            for &id in &self.s.ids.planes {
+                let sh = self.s.by_index(id.index);
+                if let Ok(slot) = self.s.slot(sh.owner)
+                    && f.accepts(sh, slot)
+                {
+                    let _ = test_shape(&mut acc, sh, self.s.sim(slot));
                 }
-                return;
             }
-            let tb = Transform3 { p: Vec3::ZERO, q };
-            let other = desc.shape.compute_aabb(tb);
-            if !matches!(desc.shape, Shape3d::HalfSpace(_))
-                && !swept_interval(delta, d, bounds, other)
-            {
-                return;
+            for tree in [&self.awake, &self.inactive] {
+                tree.visit_aabb_sweep_closest(q0, d, acc.limit_f32, f.collision, simd_mode, |i| {
+                    let sh = self.s.by_index(i);
+                    let slot = *self.s.slots.get(sh.owner.index as usize)?;
+                    if !f.accepts(sh, slot) {
+                        return None;
+                    }
+                    test_shape(&mut acc, sh, self.s.sim(slot))
+                });
             }
-            geom::visit_wide_cast_hits_3d(
-                a,
-                ta,
-                d,
-                angular,
-                &desc.shape,
-                delta,
-                q,
-                self.s.config.simd_mode,
-                record,
-            );
-        });
+            if !self.s.chunks.entries.is_empty() {
+                self.s.chunks.tree.visit_aabb_sweep_closest(
+                    q0,
+                    d,
+                    acc.limit_f32,
+                    f.collision,
+                    simd_mode,
+                    |chunk_idx| {
+                        let c = &self.s.chunks.entries[chunk_idx as usize];
+                        let o = c.blas.origin;
+                        let q0_local = Aabb3::from_f64_offset(
+                            bounds,
+                            DVec3::new(origin.x - o.x, origin.y - o.y, origin.z - o.z),
+                        );
+                        let prev_limit = acc.limit_f32;
+                        c.blas.tree.visit_aabb_sweep_closest(
+                            q0_local,
+                            d,
+                            acc.limit_f32,
+                            f.collision,
+                            simd_mode,
+                            |leaf_k| {
+                                let id = c.shape(leaf_k)?;
+                                let sh = self.s.by_index(id.index);
+                                let slot = self.s.slot(sh.owner).ok()?;
+                                if !f.accepts(sh, slot) {
+                                    return None;
+                                }
+                                test_shape(&mut acc, sh, self.s.sim(slot))
+                            },
+                        );
+                        (acc.limit_f32 < prev_limit).then_some(acc.limit_f32)
+                    },
+                );
+            }
+        } else {
+            self.visit(area, f, true, |sh, b| {
+                let _ = test_shape(&mut acc, sh, b);
+            });
+        }
         let sample = |hit: ShapeCastHit3d| {
             let sh = self.s.by_index((hit.target_id >> 32) as u32);
             cast_sample(t.p, origin, sh, hit)
         };
-        let Some(local) = local else {
-            return Ok(first.map(|(hit, _, _)| sample(hit)));
+        let Some(local) = acc.local else {
+            return Ok(acc.first.map(|(hit, _, _)| sample(hit)));
         };
         let radius = match a.baked() {
             Shape3d::Sphere(s) => s.radius,
             _ => (bounds.max - bounds.min).length() * 0.5,
         };
-        let hits = || local[..len.min(INLINE)].iter().chain(spill.iter()).copied();
+        const INLINE: usize = 16;
+        let hits = || {
+            local[..acc.len.min(INLINE)]
+                .iter()
+                .chain(acc.spill.iter())
+                .copied()
+        };
         let mut best = None;
         for (hit, m, l) in hits() {
             if hit.contact_normal.dot(hit.surface_normal) < 0.99999
-                && hits().any(|(mut face, mat, layer)| {
+                && hits().any(|(face, mat, layer)| {
                     if m != mat
                         || l != layer
                         || face.contact_normal.dot(face.surface_normal) < 0.99999
                     {
                         return false;
-                    }
-                    // Axial face hits carry the same linear displacement as
-                    // the general casts. Check support at the later time
-                    // before handing their original witnesses to the seam test.
-                    let dt = hit.fraction - face.fraction;
-                    if capsule.is_some() && dt > 0. {
-                        let shift = d * dt;
-                        let n = face.surface_normal;
-                        let centers = hit.witness_query - face.witness_query
-                            + (hit.contact_normal - face.contact_normal) * radius;
-                        if shift.dot(n) <= 0.
-                            && shift.length_squared() <= radius * radius
-                            && (centers - shift).length_squared() <= 1e-8
-                        {
-                            face.fraction = hit.fraction;
-                        }
                     }
                     InternalEdgeRemovingCollector3d::hides(face, hit, radius, true)
                 })
@@ -550,7 +777,17 @@ impl<P: WorldPos3> World3dCore<P> {
         let ta = start(a, t)?;
         finite(margin.is_finite())?;
         check(margin >= 0.)?;
-        let bounds = a.compute_aabb(ta);
+        let bounds = match a.baked() {
+            Shape3d::Sphere(s) if ta.q == Quat::IDENTITY => {
+                let r = Vec3::splat(s.radius);
+                Aabb3::new(s.center - r, s.center + r)
+            }
+            Shape3d::Capsule(c) if ta.q == Quat::IDENTITY => {
+                let r = Vec3::splat(c.radius);
+                Aabb3::new(c.a.min(c.b) - r, c.a.max(c.b) + r)
+            }
+            _ => a.compute_aabb(ta),
+        };
         let pad = Vec3::splat(margin);
         let area =
             t.p.conservative_world_aabb(Aabb3::new(bounds.min - pad, bounds.max + pad));
@@ -669,8 +906,8 @@ impl<P: WorldPos3> World3dCore<P> {
 
 // Minkowski slab interval. Expanding the box in f32 first can lose an
 // inclusive endpoint even when both shapes are close to their local origins.
-fn swept_interval(delta: DVec3, d: Vec3, a: Aabb3, b: Aabb3) -> bool {
-    let (mut enter, mut exit) = (0., 1.);
+fn swept_interval(delta: DVec3, d: Vec3, a: Aabb3, b: Aabb3, max_t: f64) -> bool {
+    let (mut enter, mut exit) = (0., max_t);
     for (o, v, lo, hi, x, y) in [
         (delta.x, d.x, b.min.x, b.max.x, a.min.x, a.max.x),
         (delta.y, d.y, b.min.y, b.max.y, a.min.y, a.max.y),
@@ -719,5 +956,244 @@ where
 {
     fn from(pose: BodyPose3d) -> Self {
         Transform3::from(pose).into()
+    }
+}
+
+struct ClosestLinearAcc {
+    best: Option<ShapeCastHit3d>,
+    limit_f32: f32,
+    leaf_max_t: f64,
+    need_seam_pass: bool,
+}
+
+impl ClosestLinearAcc {
+    #[inline(always)]
+    fn record(&mut self, hit: ShapeCastHit3d, tightened: &mut Option<f32>) {
+        let is_face = hit.contact_normal.dot(hit.surface_normal) >= 0.99999;
+        let next_limit = if is_face {
+            narrow_up_f32(hit.precise_fraction)
+        } else {
+            let cap = if hit.fraction == 0.0 {
+                f32::MIN_POSITIVE
+            } else {
+                hit.fraction.next_up()
+            };
+            max_f32(narrow_up_f32(hit.precise_fraction), cap)
+        };
+        if next_limit < self.limit_f32 {
+            self.limit_f32 = next_limit;
+            self.leaf_max_t = min_f64(1.0, f64::from(self.limit_f32).next_up().next_up());
+            *tightened = Some(self.limit_f32);
+        }
+        if let Some(prev) = self.best {
+            let prev_is_face = prev.contact_normal.dot(prev.surface_normal) >= 0.99999;
+            if prev_is_face && hit.fraction > prev.fraction {
+                return;
+            }
+            if is_face && hit.fraction < prev.fraction {
+                self.best = Some(hit);
+                return;
+            }
+            self.need_seam_pass = true;
+        } else {
+            self.best = Some(hit);
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn test_leaf_general(
+    a: &Shape3d,
+    ta: Transform3,
+    d: Vec3,
+    bounds: Aabb3,
+    sh: &ShapeSlot3d,
+    desc: &ShapeDesc3d,
+    delta: DVec3,
+    q: Quat,
+    leaf_max_t: f64,
+    simd_mode: SimdMode,
+    acc: &mut ClosestLinearAcc,
+    tightened: &mut Option<f32>,
+) {
+    let tb = Transform3 { p: Vec3::ZERO, q };
+    let other = desc.shape.compute_aabb(tb);
+    if !matches!(desc.shape, Shape3d::HalfSpace(_))
+        && !swept_interval(delta, d, bounds, other, leaf_max_t)
+    {
+        return;
+    }
+    geom::visit_wide_cast_hits_3d(
+        a,
+        ta,
+        d,
+        Vec3::ZERO,
+        &desc.shape,
+        delta,
+        q,
+        simd_mode,
+        |mut hit| {
+            hit.target_id = sh.id.raw();
+            if matches!(desc.shape.baked(), Shape3d::Box(_)) {
+                hit.surface_normal = box_surface_normal(hit.contact_normal, q);
+            }
+            acc.record(hit, tightened);
+        },
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn splitmix64(state: &mut u64) -> u64 {
+        *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = *state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn rf(state: &mut u64, lo: f32, hi: f32) -> f32 {
+        let u = ((splitmix64(state) >> 40) as f32) / ((1u32 << 24) as f32);
+        lo + u * (hi - lo)
+    }
+
+    #[test]
+    fn closest_linear_sweep_matches_collector_and_simd_modes_on_multi_layer_grid() {
+        let build_world = |mode: SimdMode| {
+            let mut w = World3d::try_with_config(
+                Vec3::ZERO,
+                SolverConfig {
+                    simd_mode: mode,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let unit = Shape3d::Box(Box3d::try_new(Vec3::splat(0.5)).unwrap());
+            for layer in 0..3 {
+                for z in 0..5 {
+                    for x in 0..5 {
+                        let mut b = BodyDesc3d::static_at(Vec3::new(
+                            x as f32 * 2.0,
+                            layer as f32 * 4.0,
+                            z as f32 * 2.0,
+                        ));
+                        if (x + z + layer) % 7 == 0 {
+                            b.rotation = Quat::from_axis_angle(Vec3::Y, 0.45);
+                        }
+                        let id = w.create_body(b).unwrap();
+                        let mut desc = ShapeDesc3d::new(unit.clone());
+                        desc.filter = CollisionFilter::new(1 << ((x + z) % 3), 0b111);
+                        w.attach_shape(id, desc).unwrap();
+                    }
+                }
+            }
+            // Add an adjacent coplanar box seam pair.
+            for sx in [-0.5_f32, 0.5_f32] {
+                let id = w
+                    .create_body(BodyDesc3d::static_at(Vec3::new(sx, -5.5, 0.0)))
+                    .unwrap();
+                w.attach_shape(id, ShapeDesc3d::new(unit.clone())).unwrap();
+            }
+            w.sync_queries().unwrap();
+            w
+        };
+
+        let w_s = build_world(SimdMode::Scalar4);
+        let w_w = build_world(SimdMode::Wide4);
+        let w_a = build_world(SimdMode::Auto);
+        #[cfg(target_arch = "x86_64")]
+        let w_avx = build_world(SimdMode::Avx2);
+
+        let capsule = Shape3d::Capsule(Capsule3d::try_vertical(0.25, 0.2).unwrap());
+        let sphere = Shape3d::Sphere(Sphere3d::try_new(0.25).unwrap());
+        let mut rng = 0xB4A9_50E3_0001_u64;
+
+        for i in 0..96 {
+            let shape = if i % 3 == 0 { &sphere } else { &capsule };
+            let pose = if i < 8 {
+                // Seam overlap and rim queries on the coplanar box pair.
+                BodyPose3d::new(
+                    Vec3::new(0.05 * (i as f32 - 3.0), -4.51, 0.0),
+                    Quat::IDENTITY,
+                )
+            } else {
+                BodyPose3d::new(
+                    Vec3::new(
+                        rf(&mut rng, -0.5, 9.0),
+                        rf(&mut rng, 6.0, 11.5),
+                        rf(&mut rng, -0.5, 9.0),
+                    ),
+                    Quat::IDENTITY,
+                )
+            };
+            let d = match i % 4 {
+                0 => Vec3::new(0.0, -12.0, 0.0),
+                1 => Vec3::new(0.0, -4.0, 0.0),
+                2 => Vec3::new(rf(&mut rng, -3.0, 3.0), -10.0, rf(&mut rng, -3.0, 3.0)),
+                _ => Vec3::new(
+                    rf(&mut rng, -4.0, 4.0),
+                    rf(&mut rng, -8.0, 2.0),
+                    rf(&mut rng, -4.0, 4.0),
+                ),
+            };
+            let filter = if i % 5 == 0 {
+                QueryFilter3d::from(CollisionFilter::new(0b111, 0b011))
+            } else {
+                QueryFilter3d::ALL
+            };
+            let fast = w_s.cast_shape(shape, pose, d, filter).unwrap();
+            let collector = w_s
+                .cast_shape_with_collector(shape, pose, d, filter, |_| true)
+                .unwrap();
+            assert_eq!(fast, collector, "fast vs collector mismatch on query {i}");
+            assert_eq!(
+                fast,
+                w_w.cast_shape(shape, pose, d, filter).unwrap(),
+                "Scalar4 vs Wide4 mismatch on query {i}"
+            );
+            assert_eq!(
+                fast,
+                w_a.cast_shape(shape, pose, d, filter).unwrap(),
+                "Scalar4 vs Auto mismatch on query {i}"
+            );
+            #[cfg(target_arch = "x86_64")]
+            assert_eq!(
+                fast,
+                w_avx.cast_shape(shape, pose, d, filter).unwrap(),
+                "Scalar4 vs Avx2 mismatch on query {i}"
+            );
+        }
+    }
+
+    #[cfg(feature = "f64-world")]
+    #[test]
+    fn closest_linear_sweep_f64_world_preserves_submillimeter_order() {
+        let mut w = World3dF64::new();
+        let base = 100_000_000.0_f64;
+        let unit = Shape3d::Box(Box3d::try_new(Vec3::splat(0.5)).unwrap());
+        let mut shapes = Vec::new();
+        for dx in [0.001_f64, 0.0_f64] {
+            let b = w
+                .create_body(BodyDesc3d::static_at(DVec3::new(base + dx, 0.0, 0.0)))
+                .unwrap();
+            shapes.push(w.attach_shape(b, ShapeDesc3d::new(unit.clone())).unwrap());
+        }
+        w.sync_queries().unwrap();
+        let cap = Shape3d::Capsule(Capsule3d::try_vertical(0.25, 0.2).unwrap());
+        let hit = w
+            .cast_shape(
+                &cap,
+                BodyPose3d::new(DVec3::new(base - 3.0, 0.0, 0.0), Quat::IDENTITY),
+                Vec3::X * 5.0,
+                QueryFilter3d::ALL,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(hit.shape, shapes[1]);
+        assert!(abs_f64(hit.witness_target.x - (base - 0.5)) < 1.0e-6);
     }
 }
