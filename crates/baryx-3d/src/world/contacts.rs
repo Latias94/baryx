@@ -1108,7 +1108,7 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         self.s.contacts.mutated = true;
         self.s.links.extend_from_slice(&slab.joints);
-        if Arc::strong_count(&slab) == 1 {
+        if Arc::strong_count(&slab) == 1 && self.pools.sleep.len() < self.pools.sleep.capacity() {
             self.pools.sleep.push(slab);
         }
         Ok(())

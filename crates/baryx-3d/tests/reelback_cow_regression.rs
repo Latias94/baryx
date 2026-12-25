@@ -18,6 +18,8 @@ const DT: f32 = 1.0 / 60.0;
 fn reelback_cow_regression_and_zero_alloc_steady_state() {
     reelback_36_snapshot_ring_sleep_wake_zero_alloc();
     full_64_distinct_snapshots_under_pages_64_budget();
+    zero_page_budget_never_inherits_parked_unbounded_pool();
+    fresh_default_snapshots_never_pollute_sleeping_root_pool();
     v04_solver_config_binary_and_digest_roundtrip();
 }
 
@@ -63,20 +65,22 @@ fn build_reelback_world() -> (World3d, [BodyId; 4]) {
 }
 
 fn drive_frame(world: &mut World3d, bodies: [BodyId; 4], frame: u64) {
-    // Force CoW writes on body slots, shape proxy owners, and sleeping directories every frame.
+    // Flip body locks with `(frame / 4) % 2` so EVERY single frame genuinely mutates a distinct
+    // `BodySlot` (never short-circuiting on an unchanged lock bitmask), and alternate wake/sleep
+    // across all four bodies so CoW directories and sleeping slabs churn continuously.
     let target = bodies[(frame as usize) % bodies.len()];
-    let locks = if frame.is_multiple_of(2) {
+    let locks = if (frame / 4).is_multiple_of(2) {
         LockedAxes3d::LOCK_ANG_Y
     } else {
         LockedAxes3d::NONE
     };
     world.set_body_locked_axes(target, locks).unwrap();
-    if frame.is_multiple_of(4) {
+    if ((frame / 4) + frame).is_multiple_of(2) {
         world.wake_body(target).unwrap();
         world
-            .apply_impulse(target, Vec3::new(0.0, 0.02, 0.0))
+            .apply_impulse(target, Vec3::new(0.0, 0.05, 0.0))
             .unwrap();
-    } else if frame % 4 == 2 {
+    } else {
         world.set_body_sleeping(target, true).unwrap();
     }
     world.step(DT).unwrap();
@@ -196,22 +200,153 @@ fn reelback_36_snapshot_ring_sleep_wake_zero_alloc() {
 fn full_64_distinct_snapshots_under_pages_64_budget() {
     let (mut world, bodies) = build_reelback_world();
 
-    // Hold all 64 simultaneous distinct snapshots under a `pages = 64` budget and step again.
+    // Warm up sleeping slabs and all 64 snapshot slots across two full capture/step/recycle waves
+    // so every slot's Tier-1 buffers (`contacts`, `pending_moves`, `awake_set`) reach steady state,
+    // then run the third full 64-snapshot wave under a strict 0-allocation assertion.
     let mut snapshots: Vec<World3dSnapshot> = (0..64).map(|_| World3dSnapshot::default()).collect();
-    for (i, snap) in snapshots.iter_mut().enumerate() {
-        world.capture_snapshot(snap);
-        drive_frame(&mut world, bodies, i as u64);
-    }
-    // Step 65 with all 64 distinct snapshots still alive must NOT return `CapacityExceeded`.
-    drive_frame(&mut world, bodies, 64);
+    let mut digests = [[0u8; 32]; 64];
+    let mut frame = 0u64;
+    for wave in 0..3 {
+        let before = (wave == 2).then(|| COUNTER.counts());
+        for i in 0..64 {
+            world.capture_snapshot(&mut snapshots[i]);
+            digests[i] = world.state_digest(DigestMode::ExactInternal).unwrap();
+            if i > 0 {
+                assert!(
+                    !snapshots[i].shares_cold_roots(&snapshots[i - 1]),
+                    "adjacent snapshots {i} and {} must have distinct CoW directories",
+                    i - 1
+                );
+                assert_ne!(
+                    digests[i],
+                    digests[i - 1],
+                    "adjacent snapshots {i} and {} must have distinct ExactInternal digests",
+                    i - 1
+                );
+            }
+            // Hold 64 distinct snapshots (P0..P63) under a `pages = 64` budget, mutating `slots`
+            // uniquely on every frame without exceeding the 64-page ceiling.
+            let target = bodies[(frame as usize) % bodies.len()];
+            let locks = if (frame / 4).is_multiple_of(2) {
+                LockedAxes3d::LOCK_ANG_Y
+            } else {
+                LockedAxes3d::NONE
+            };
+            world.set_body_locked_axes(target, locks).unwrap();
+            if ((frame / 4) + frame).is_multiple_of(2) {
+                world.wake_body(target).unwrap();
+                world
+                    .apply_impulse(target, Vec3::new(0.0, 0.35, 0.0))
+                    .unwrap();
+            } else {
+                world.set_body_sleeping(target, true).unwrap();
+            }
+            // Only invoke `step()` while at least 1 spare page remains for its internal
+            // transactional undo checkpoint; on slot 63 (`i == 63`), all 64 spare pages are
+            // pinned by `snapshots[0..64]` plus the unique live page, so an in-place lock flip
+            // on frame 64 must still succeed with 0 spare pages left.
+            if i < 63 {
+                world.step(DT).unwrap();
+            }
+            frame += 1;
+        }
+        // With all 64 distinct snapshots simultaneously alive, a live-page mutation must NOT
+        // return `CapacityExceeded`.
+        let extra_target = bodies[(frame as usize) % bodies.len()];
+        let extra_locks = if (frame / 4).is_multiple_of(2) {
+            LockedAxes3d::LOCK_ANG_Y
+        } else {
+            LockedAxes3d::NONE
+        };
+        world
+            .set_body_locked_axes(extra_target, extra_locks)
+            .unwrap();
+        frame += 1;
 
-    // Recycle all 64 snapshots back to the world and verify a second full 64-snapshot wave works.
-    for snap in &mut snapshots {
-        world.recycle_snapshot(snap);
+        for snap in &mut snapshots {
+            world.recycle_snapshot(snap);
+        }
+        if let Some(before) = before {
+            let after = COUNTER.counts();
+            assert_eq!(
+                before, after,
+                "full 64-distinct-snapshot wave under pages=64 budget must perform 0 heap allocations"
+            );
+        }
     }
-    for (i, snap) in snapshots.iter_mut().enumerate() {
-        world.capture_snapshot(snap);
-        drive_frame(&mut world, bodies, 65 + i as u64);
+}
+
+fn zero_page_budget_never_inherits_parked_unbounded_pool() {
+    // Reproduces the 4-step `0` vs unbounded collision:
+    // 1. Unbounded mutate + restore populates recycled pages in the default (`budget: None`) pool.
+    // 2. `reserve_rollback_capacity(..., 16)` parks the unbounded pool in `spare_cow`.
+    // 3. `reserve_rollback_capacity(..., 0)` must enter strict `Some(0)` mode, NEVER pulling back
+    //    the parked unbounded pool or its recycled pages.
+    // 4. Capturing a snapshot and attempting a strict CoW write must fail with `CapacityExceeded`.
+    let mut world = World3d::new();
+    let body = world
+        .create_body(BodyDesc3d::dynamic_at(Vec3::new(0.0, 1.0, 0.0)))
+        .unwrap();
+    let mut snap = World3dSnapshot::default();
+    world.capture_snapshot(&mut snap);
+    world
+        .set_body_locked_axes(body, LockedAxes3d::LOCK_ANG_Y)
+        .unwrap();
+    world.restore_snapshot(&snap).unwrap();
+
+    world.reserve_rollback_capacity(8, 8, 16, 16).unwrap();
+    world.reserve_rollback_capacity(8, 8, 16, 0).unwrap();
+
+    let mut strict_snap = World3dSnapshot::default();
+    world.capture_snapshot(&mut strict_snap);
+    assert_eq!(
+        world.set_body_locked_axes(body, LockedAxes3d::LOCK_ANG_Y),
+        Err(PhysicsError::CapacityExceeded),
+        "strict pages=0 budget must never inherit recycled pages from a parked unbounded pool"
+    );
+}
+
+fn fresh_default_snapshots_never_pollute_sleeping_root_pool() {
+    let (mut world, bodies) = build_reelback_world();
+
+    // Warm up enough sleeping slabs in `pools.sleep` so inner slab `Vec`s have capacity before
+    // capturing into brand-new `World3dSnapshot::default()` slots.
+    let mut warmup_slots: Vec<World3dSnapshot> =
+        (0..16).map(|_| World3dSnapshot::default()).collect();
+    for (i, slot) in warmup_slots.iter_mut().enumerate() {
+        drive_frame(&mut world, bodies, i as u64);
+        world.capture_snapshot(slot);
+    }
+    for slot in &mut warmup_slots {
+        world.recycle_snapshot(slot);
+    }
+    // Put all bodies to sleep and advance one quiet step so `sleeping_sets` is non-empty while
+    // `awake_set`, `contacts`, and `pending_moves` are empty.
+    for &b in &bodies {
+        world.set_body_sleeping(b, true).unwrap();
+    }
+    world.step(DT).unwrap();
+
+    // Capture into 8 brand-new `World3dSnapshot::default()` slots (each carrying a 0-capacity
+    // default sleeping directory) after `reserve_rollback_capacity`. Previously this pushed 8
+    // 0-capacity roots LIFO onto `pools.roots` (overflowing its capacity) AND caused heap
+    // allocations during the very next `step()` / wake / sleep cycle.
+    let mut fresh: Vec<World3dSnapshot> = (0..8).map(|_| World3dSnapshot::default()).collect();
+    let before = COUNTER.counts();
+    for slot in &mut fresh {
+        world.capture_snapshot(slot);
+    }
+    for frame in 16..24u64 {
+        drive_frame(&mut world, bodies, frame);
+    }
+    let after = COUNTER.counts();
+    assert_eq!(
+        before, after,
+        "capturing into 8 fresh default snapshots + subsequent sleep/wake steps must perform 0 heap allocations"
+    );
+
+    for slot in &mut fresh {
+        world.recycle_snapshot(slot);
     }
 }
 

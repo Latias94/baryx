@@ -13,16 +13,17 @@ const MAX_AUTO_RECYCLE_ROOTS: usize = 64;
 
 /// Bounded cache of unique page and directory allocations for sleeping-set migration.
 ///
-/// In explicit hard-budget mode (`try_reserve_pages` / `try_reserve_directories`), recycled
-/// resources are strictly capped to the reserved limits. In default unbounded mode
-/// (`page_limit == 0` / `root_limit == 0`), the pool tracks the observed high-water mark of
+/// In explicit hard-budget mode (`try_reserve_pages` / `try_reserve_pages_only` /
+/// `try_reserve_directories`), recycled resources are strictly capped to the reserved limits
+/// (`Some(limit)`), including strict zero-page budgets (`Some(0)`). In default unbounded mode
+/// (`page_limit == None` / `root_limit == None`), the pool tracks the observed high-water mark of
 /// fallback allocations so repeated restore/write cycles reach steady-state zero allocations.
 #[derive(Debug, Default)]
 pub struct CowPagePool<T: Clone + Default, const N: usize> {
     pages: Vec<Page<T, N>>,
     roots: Vec<Directory<T, N>>,
-    page_limit: usize,
-    root_limit: usize,
+    page_limit: Option<usize>,
+    root_limit: Option<usize>,
     root_width: usize,
     auto_page_cap: usize,
     auto_root_cap: usize,
@@ -33,10 +34,40 @@ impl<T: Clone + Default, const N: usize> CowPagePool<T, N> {
         Self::default()
     }
 
+    /// Ensures at least `count` spare pages are pre-allocated in the pool without touching
+    /// directory count or width.
+    ///
+    /// Transitions the page pool into explicit hard-budget mode (`Some(limit)`), including
+    /// strict zero-page budgets when `count == 0` (discarding any previously auto-recycled
+    /// pages from unbounded mode). Call [`Self::try_reserve_directories`] separately to
+    /// configure directory count and width.
+    /// Vector capacity and allocation errors return [`PhysicsError::CapacityExceeded`].
+    /// Individual `Arc` allocations and `T::default` remain infallible APIs on stable Rust.
+    pub fn try_reserve_pages_only(&mut self, count: usize) -> Result<(), PhysicsError> {
+        core::alloc::Layout::array::<[T; N]>(count).map_err(|_| CapacityExceeded)?;
+        self.pages
+            .try_reserve(count.saturating_sub(self.pages.len()))
+            .map_err(|_| CapacityExceeded)?;
+        let limit = self.page_limit.map_or(count, |limit| limit.max(count));
+        if self.pages.len() > limit {
+            self.pages.truncate(limit);
+        }
+        while self.pages.len() < count {
+            self.pages
+                .push(Arc::new(core::array::from_fn(|_| T::default())));
+        }
+        self.page_limit = Some(limit);
+        Ok(())
+    }
+
     /// Ensures at least `count` spare pages are pre-allocated in the pool.
     ///
-    /// Reserves page storage only without allocating or widening directories; call
-    /// [`Self::try_reserve_directories`] separately to configure directory count and width.
+    /// For backward compatibility with single-page callers that do not call
+    /// [`Self::try_reserve_directories`], when `count > 0` and no directory budget has been
+    /// configured yet (`root_limit` is unset), this also reserves 1 directory of width
+    /// `self.root_width.max(1)` without inflating `root_width` to `count`. Callers that
+    /// configure directories explicitly should prefer [`Self::try_reserve_pages_only`] followed
+    /// by [`Self::try_reserve_directories`].
     /// Vector capacity and allocation errors return [`PhysicsError::CapacityExceeded`].
     /// Individual `Arc` allocations and `T::default` remain infallible APIs on stable Rust.
     pub fn try_reserve_pages(&mut self, count: usize) -> Result<(), PhysicsError> {
@@ -44,12 +75,10 @@ impl<T: Clone + Default, const N: usize> CowPagePool<T, N> {
         self.pages
             .try_reserve(count.saturating_sub(self.pages.len()))
             .map_err(|_| CapacityExceeded)?;
-        while self.pages.len() < count {
-            self.pages
-                .push(Arc::new(core::array::from_fn(|_| T::default())));
+        if count > 0 && self.root_limit.is_none() {
+            self.try_reserve_directories(1, self.root_width.max(1))?;
         }
-        self.page_limit = self.page_limit.max(count);
-        Ok(())
+        self.try_reserve_pages_only(count)
     }
 
     /// Prepares spare directories separately for large worlds with sparse writes.
@@ -61,8 +90,9 @@ impl<T: Clone + Default, const N: usize> CowPagePool<T, N> {
         width: usize,
     ) -> Result<(), PhysicsError> {
         let width = self.root_width.max(width);
+        let limit = self.root_limit.map_or(count, |limit| limit.max(count));
         let slots = count
-            .max(self.roots.len())
+            .max(self.roots.len().min(limit))
             .max(1)
             .checked_mul(width)
             .ok_or(CapacityExceeded)?;
@@ -70,6 +100,9 @@ impl<T: Clone + Default, const N: usize> CowPagePool<T, N> {
         self.roots
             .try_reserve(count.saturating_sub(self.roots.len()))
             .map_err(|_| CapacityExceeded)?;
+        if self.roots.len() > limit {
+            self.roots.truncate(limit);
+        }
         for root in &mut self.roots {
             let entries = Arc::get_mut(root).ok_or(CapacityExceeded)?;
             entries.try_reserve(width).map_err(|_| CapacityExceeded)?;
@@ -79,27 +112,19 @@ impl<T: Clone + Default, const N: usize> CowPagePool<T, N> {
             entries.try_reserve(width).map_err(|_| CapacityExceeded)?;
             self.roots.push(Arc::new(entries));
         }
-        self.root_limit = self.root_limit.max(count);
+        self.root_limit = Some(limit);
         self.root_width = width;
         Ok(())
     }
 
     #[inline]
     fn effective_page_limit(&self) -> usize {
-        if self.page_limit > 0 {
-            self.page_limit
-        } else {
-            self.auto_page_cap
-        }
+        self.page_limit.unwrap_or(self.auto_page_cap)
     }
 
     #[inline]
     fn effective_root_limit(&self) -> usize {
-        if self.root_limit > 0 {
-            self.root_limit
-        } else {
-            self.auto_root_cap
-        }
+        self.root_limit.unwrap_or(self.auto_root_cap)
     }
 
     fn take_or_alloc_root(&mut self, min_width: usize) -> Directory<T, N> {
@@ -109,7 +134,7 @@ impl<T: Clone + Default, const N: usize> CowPagePool<T, N> {
         if let Some(root) = self.roots.pop() {
             return root;
         }
-        if self.root_limit == 0 && self.auto_root_cap < MAX_AUTO_RECYCLE_ROOTS {
+        if self.root_limit.is_none() && self.auto_root_cap < MAX_AUTO_RECYCLE_ROOTS {
             self.auto_root_cap += 1;
             let need = self.auto_root_cap.saturating_sub(self.roots.len());
             let _ = self.roots.try_reserve(need);
@@ -132,7 +157,7 @@ impl<T: Clone + Default, const N: usize> CowPagePool<T, N> {
         if let Some(page) = self.pages.pop() {
             return page;
         }
-        if self.page_limit == 0 && self.auto_page_cap < MAX_AUTO_RECYCLE_PAGES {
+        if self.page_limit.is_none() && self.auto_page_cap < MAX_AUTO_RECYCLE_PAGES {
             self.auto_page_cap += 1;
             let need = self.auto_page_cap.saturating_sub(self.pages.len());
             let _ = self.pages.try_reserve(need);
@@ -479,12 +504,12 @@ mod tests {
         assert!(values.shares_page_with(&snapshot, 0));
         assert_eq!(
             (pool.page_limit, pool.root_limit, pool.root_width),
-            (0, 0, 0)
+            (None, None, 0)
         );
         pool.try_reserve_pages(2).unwrap();
         assert_eq!(
             (pool.pages.len(), pool.roots.len(), pool.root_width),
-            (2, 0, 0)
+            (2, 1, 1)
         );
         pool.try_reserve_directories(1, 2).unwrap();
         assert_eq!(
@@ -566,7 +591,7 @@ mod tests {
         snapshot.try_resize_default(16).unwrap();
         let mut live = snapshot.clone();
         let mut pool = CowPagePool::new();
-        assert_eq!((pool.page_limit, pool.root_limit), (0, 0));
+        assert_eq!((pool.page_limit, pool.root_limit), (None, None));
 
         // First cycle warms the high-water mark for 1 root + 2 touched pages.
         *live.get_mut_pooled(0, &mut pool).unwrap() = 11;
@@ -615,6 +640,34 @@ mod tests {
     }
 
     #[test]
+    fn try_reserve_pages_alone_preserves_v03_single_page_compat() {
+        let mut live = PagedCowVec::<u32, 4>::new();
+        live.try_resize_default(4).unwrap();
+        assert_eq!(live.page_count(), 1);
+        let snap = live.clone();
+
+        // Calling ONLY `try_reserve_pages(1)` (without `try_reserve_directories`) must keep
+        // working identically to v0.3.0 on a 1-page `PagedCowVec`.
+        let mut pool = CowPagePool::<u32, 4>::new();
+        pool.try_reserve_pages(1).unwrap();
+        assert_eq!(
+            (
+                pool.pages.len(),
+                pool.roots.len(),
+                pool.page_limit,
+                pool.root_limit,
+                pool.root_width
+            ),
+            (1, 1, Some(1), Some(1), 1)
+        );
+        *live.try_get_mut_pooled(0, &mut pool).unwrap().unwrap() = 77;
+        assert_eq!(live.get(0), Some(&77));
+        assert_eq!(snap.get(0), Some(&0));
+        live.restore_from_pooled(&snap, &mut pool);
+        assert_eq!((pool.pages.len(), pool.roots.len()), (1, 1));
+    }
+
+    #[test]
     fn try_reserve_pages_does_not_inflate_root_width_or_drop_initial_root() {
         // Reproduce Reelback's exact scenario: small world (`width == 1`), large `pages == 64`
         // budget, and 36+ simultaneous held snapshots recycling directories continuously.
@@ -627,7 +680,7 @@ mod tests {
         pool.try_reserve_pages(64).unwrap();
         assert_eq!(
             (pool.pages.len(), pool.roots.len(), pool.root_width),
-            (64, 0, 0)
+            (64, 1, 1)
         );
 
         pool.try_reserve_directories(64, live.page_count()).unwrap();
@@ -668,9 +721,9 @@ mod tests {
     }
 
     #[test]
-    fn try_reserve_pages_zero_leaves_directory_budget_untouched() {
+    fn try_reserve_pages_only_and_zero_budget_strict_isolation() {
         let mut pool = CowPagePool::<u32, 4>::new();
-        pool.try_reserve_pages(0).unwrap();
+        pool.try_reserve_pages_only(4).unwrap();
         assert_eq!(
             (
                 pool.pages.len(),
@@ -679,7 +732,42 @@ mod tests {
                 pool.root_limit,
                 pool.root_width
             ),
-            (0, 0, 0, 0, 0)
+            (4, 0, Some(4), None, 0)
+        );
+
+        // Unbounded pool accumulates recycled pages; transitioning to strict 0-page budget
+        // must discard auto-recycled pages and refuse further strict writes and recycling.
+        let mut live = PagedCowVec::<u32, 4>::new();
+        live.try_resize_default(4).unwrap();
+        let snap = live.clone();
+        let mut zero_pool = CowPagePool::<u32, 4>::new();
+        *live.get_mut_pooled(0, &mut zero_pool).unwrap() = 11;
+        live.restore_from_pooled(&snap, &mut zero_pool);
+        assert_eq!(zero_pool.pages.len(), 1);
+        assert_eq!(zero_pool.page_limit, None);
+
+        zero_pool.try_reserve_pages(0).unwrap();
+        assert_eq!(
+            (
+                zero_pool.pages.len(),
+                zero_pool.page_limit,
+                zero_pool.root_limit,
+                zero_pool.root_width
+            ),
+            (0, Some(0), None, 0)
+        );
+        zero_pool.try_reserve_directories(2, 1).unwrap();
+        assert_eq!(
+            live.try_get_mut_pooled(0, &mut zero_pool),
+            Err(CapacityExceeded)
+        );
+        // Flexible write + restore into a Some(0) pool must not re-populate spare pages.
+        *live.get_mut_pooled(0, &mut zero_pool).unwrap() = 22;
+        live.restore_from_pooled(&snap, &mut zero_pool);
+        assert_eq!(zero_pool.pages.len(), 0);
+        assert_eq!(
+            live.try_get_mut_pooled(0, &mut zero_pool),
+            Err(CapacityExceeded)
         );
     }
 }

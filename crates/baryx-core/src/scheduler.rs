@@ -306,13 +306,13 @@ impl StepBatch<'_> {
             return;
         }
         let count = self.len();
-        self.sync.started.fetch_add(count, Ordering::Release);
         {
             let _fp = DeterministicFpGuard::enter();
             for index in self.start..self.end {
                 if self.aborted.load(Ordering::Acquire) {
                     return;
                 }
+                self.sync.started.fetch_add(1, Ordering::Release);
                 run(self.kind, self.stage, index);
             }
         }
@@ -387,9 +387,26 @@ impl StepSession {
     pub fn stage(&self, index: usize) -> Option<StepStage> {
         self.stages.get(index).map(|s| s.0)
     }
-    /// Returns the currently active stage ordinal (`stage_count()` once complete).
+    /// Returns the currently active stage ordinal (`stage_count()` once complete),
+    /// advancing past completed or empty stages so `finish() == true` always implies
+    /// `current_stage() == stage_count()`.
     pub fn current_stage(&self) -> usize {
-        self.current.load(Ordering::Acquire)
+        let mut stage = self.current.load(Ordering::Acquire);
+        while let Some((desc, sync)) = self.stages.get(stage) {
+            if sync.completed.load(Ordering::Acquire) != desc.units {
+                break;
+            }
+            match self.current.compare_exchange(
+                stage,
+                stage + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => stage += 1,
+                Err(actual) => stage = actual,
+            }
+        }
+        stage
     }
     /// Returns `true` if a claim in this generation was dropped or unwound.
     pub fn is_aborted(&self) -> bool {
@@ -854,6 +871,61 @@ mod tests {
         session.begin_step(10, &plan);
         assert!(!session.is_aborted());
         assert!(session.drain_batched(&InlineScheduler, 4, |_, _, _| {}));
+    }
+
+    #[test]
+    fn batch_started_counts_per_unit_and_current_stage_advances_without_extra_poll() {
+        // 1. Mid-batch abort must count only units that actually started, never skipped units.
+        let plan = [StepStage {
+            kind: TaskKind::SolverGang,
+            units: 5,
+        }];
+        let session = StepSession::new(1, &plan);
+        let StepBatchPoll::Work(b1) = session.poll_batch(4) else {
+            panic!();
+        };
+        let StepBatchPoll::Work(b2) = session.poll_batch(1) else {
+            panic!();
+        };
+        let mut peer = Some(b2);
+        let mut observed_progress = Vec::new();
+        b1.execute(|_, _, idx| {
+            observed_progress.push((idx, session.stage_sync(0).unwrap().progress()));
+            if idx == 1 {
+                // Dropping the sibling claim aborts the generation mid-batch.
+                drop(peer.take());
+            }
+        });
+        assert_eq!(observed_progress, [(0, (5, 1, 0)), (1, (5, 2, 0))]);
+        assert!(session.is_aborted());
+        assert_eq!(session.stage_sync(0).unwrap().progress(), (5, 2, 0));
+
+        // 2. Completing the final unit (plus trailing empty stages) advances `current_stage()`
+        //    to `stage_count()` immediately without requiring an extra `poll_work`/`poll_batch`.
+        let multi = [
+            StepStage {
+                kind: TaskKind::IslandSplit,
+                units: 0,
+            },
+            StepStage {
+                kind: TaskKind::NarrowPhaseCollide,
+                units: 2,
+            },
+            StepStage {
+                kind: TaskKind::FinalizeBodies,
+                units: 0,
+            },
+        ];
+        let session = StepSession::new(2, &multi);
+        // Leading empty stage is skipped immediately by `current_stage()`.
+        assert_eq!(session.current_stage(), 1);
+        let StepBatchPoll::Work(batch) = session.poll_batch(2) else {
+            panic!();
+        };
+        assert_eq!(session.current_stage(), 1);
+        batch.execute(|_, _, _| {});
+        assert!(session.finish());
+        assert_eq!(session.current_stage(), session.stage_count());
     }
 
     #[cfg(feature = "std")]

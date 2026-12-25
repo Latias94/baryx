@@ -236,31 +236,33 @@ impl<P: WorldPos3> World3dCore<P> {
             return Ok(());
         }
         self.sleep_components()?;
-        let graph = &self.broad.sleep_graph;
-        let root = graph.island_of(id.index).ok_or(BAD)?;
-        let mut members = Vec::new();
-        graph.visit_bodies(root, |i| members.push(i));
+        let b = &mut self.broad;
+        let root = b.sleep_graph.island_of(id.index).ok_or(BAD)?;
+        b.members.clear();
+        b.sleep_graph.visit_bodies(root, |i| b.members.push(i));
         check(
             !self
                 .s
                 .custom
                 .sleep_preventing_bodies()
-                .any(|b| graph.island_of(b.index) == Some(root)),
+                .any(|b| self.broad.sleep_graph.island_of(b.index) == Some(root)),
         )?;
-        for &i in &members {
+        for k in 0..self.broad.members.len() {
+            let i = self.broad.members[k];
             let s = *self.s.slots.get(i as usize).ok_or(BAD)?;
             check(s.body_type() == BodyType::Dynamic && s.flags() & body_flags::ENABLE_SLEEP != 0)?;
             self.preflight_body(self.s.sim(s).id)?;
         }
         if self.limits.is_some() {
-            for k in 0..members.len() {
+            for k in 0..self.broad.members.len() {
                 let i = self.s.sets.awake_set.sims[self.s.sets.awake_set.sims.len() - 1 - k]
                     .id
                     .index;
                 self.slot_mut(i)?;
             }
         }
-        for i in members {
+        for k in 0..self.broad.members.len() {
+            let i = self.broad.members[k];
             let s = *self.s.slots.get(i as usize).ok_or(BAD)?;
             let threshold = self.s.config.sleep_time_threshold;
             let b = self.s.sim_mut(s);
