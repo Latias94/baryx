@@ -31,3 +31,9 @@ Without `--cfg fuzzing`, every target compiles as a standalone deterministic see
 cargo test --manifest-path fuzz/Cargo.toml
 cargo run --manifest-path fuzz/Cargo.toml --bin baryxwld_decode
 ```
+
+## Scheduled & On-Demand CI (`.github/workflows/fuzz.yml`)
+
+GitHub Actions runs all 5 targets on a weekly schedule (Sunday 04:00 UTC, 120s per target under ASan)
+and supports manual `workflow_dispatch` runs for a single target or `all` with custom duration and
+sanitizer settings, uploading `fuzz/artifacts/<target>/` crash reproducers on failure.
