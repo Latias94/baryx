@@ -343,7 +343,7 @@ impl ArticulationSoftLimit {
     pub const fn is_soft(self) -> bool {
         self.stiffness > 0.0
     }
-    fn validated(mut self) -> Checked<Self> {
+    pub(crate) fn validated(mut self) -> Checked<Self> {
         self.stiffness = finite(self.stiffness)?;
         self.damping = finite(self.damping)?;
         if self.stiffness < 0. || self.damping < 0. {
@@ -455,7 +455,7 @@ impl Default for IkSettings3d {
     }
 }
 impl IkSettings3d {
-    fn validated(mut self) -> Checked<Self> {
+    pub(crate) fn validated(mut self) -> Checked<Self> {
         self.damping = finite(self.damping)?;
         self.max_step = finite(self.max_step)?;
         self.position_tolerance = finite(self.position_tolerance)?;
@@ -506,7 +506,7 @@ pub struct Drive {
 }
 
 impl Drive {
-    fn validated(mut self) -> Checked<Self> {
+    pub(crate) fn validated(mut self) -> Checked<Self> {
         self.stiffness = finite(self.stiffness)?;
         self.damping = finite(self.damping)?;
         self.max_force = finite(self.max_force)?;
@@ -596,6 +596,64 @@ fn safe_twist_axis(q: Quat) -> Option<Vec3> {
     )
     .normalize_or_zero();
     if axis == Vec3::ZERO { None } else { Some(axis) }
+}
+// Exact unnormalized gradient d(twist)/d(r_child) with magnitude 1 / sqrt(q.w^2 + q.x^2).
+// Used for spherical soft-limit springs and implicit damping so potential energy and
+// Rayleigh dissipation are exact even at large swing angles (e.g. 120 deg).
+fn safe_twist_gradient(q: Quat) -> Option<[f64; 3]> {
+    let qw = q.w as f64;
+    let qx = q.x as f64;
+    let qy = q.y as f64;
+    let qz = q.z as f64;
+    let s = qw * qw + qx * qx;
+    if s < 1e-6 {
+        return None;
+    }
+    Some([1.0, (qx * qy - qw * qz) / s, (qw * qy + qx * qz) / s])
+}
+fn floor_f64_int(x: f64) -> f64 {
+    if abs_f64(x) >= 4_503_599_627_370_496.0 {
+        return x;
+    }
+    let i = x as i64;
+    let f = i as f64;
+    if x < f { (i - 1) as f64 } else { f }
+}
+fn unwrap_twist_f64(prev_unwrapped: f64, raw: f64) -> f64 {
+    const PI_64: f64 = core::f64::consts::PI;
+    const TAU_64: f64 = core::f64::consts::TAU;
+    let diff = raw - prev_unwrapped;
+    let turns = floor_f64_int((diff + PI_64) / TAU_64);
+    raw - turns * TAU_64
+}
+pub(crate) fn init_soft_twist_branch(
+    joint: ArticulationJoint,
+    q: Quat,
+    soft: ArticulationSoftLimit,
+) -> Option<f32> {
+    if !soft.is_soft() {
+        return None;
+    }
+    if let Spherical {
+        twist_limit: Some((lo, hi)),
+        ..
+    } = joint
+        && lo < hi
+        && safe_twist_axis(q).is_some()
+    {
+        let (_, raw) = swing_twist_parts(q);
+        Some(flush_subnormal_f32(raw))
+    } else {
+        None
+    }
+}
+pub(crate) fn verify_soft_twist_branch_matches(q: Quat, branch: f32) -> bool {
+    if !branch.is_finite() || safe_twist_axis(q).is_none() {
+        return false;
+    }
+    let (_, raw) = swing_twist_parts(q);
+    let expected = unwrap_twist_f64(branch as f64, raw as f64);
+    abs_f64(expected - branch as f64) <= 1e-4
 }
 fn swing_twist_parts(q: Quat) -> (Vec3, f32) {
     let (q_swing, q_twist) = crate::joint::decompose_swing_twist_x(q);
@@ -696,6 +754,85 @@ impl ArticulationJoint {
         }
         Ok(())
     }
+    // Validate joint descriptor and state when compliant soft limits are enabled:
+    // enforces finiteness, unit orientation, drive validity, and locked axes (`lo == hi`,
+    // `swing_limit == Some(0.)`, `twist_limit == Some((a, a))`) without clamping compliant
+    // overshoot on non-locked axes.
+    pub(crate) fn validate_soft(&mut self, state: &mut JointState) -> Checked<()> {
+        state.position = finite(state.position)?;
+        state.velocity = vector(state.velocity)?;
+        state.orientation = rotation(state.orientation)?;
+        if let Some(Some(d)) = self.drive_mut() {
+            *d = d.validated()?;
+        }
+        match self {
+            Fixed => {
+                if *state != JointState::default() {
+                    return Err(INVALID);
+                }
+            }
+            Revolute { axis, limits, .. } | Prismatic { axis, limits, .. } => {
+                bounds(limits)?;
+                *axis = vector(*axis)?.normalize_or_zero().flush_subnormal();
+                if *axis == Vec3::ZERO
+                    || state.orientation != Quat::IDENTITY
+                    || state.velocity.y != 0.
+                    || state.velocity.z != 0.
+                    || limits.is_some_and(|(a, b)| a == b && state.position != a)
+                {
+                    return Err(INVALID);
+                }
+                if limits.is_some_and(|(a, b)| a == b) {
+                    state.velocity = Vec3::ZERO;
+                }
+            }
+            Spherical {
+                swing_limit,
+                twist_limit,
+                ..
+            } => {
+                bounds(twist_limit)?;
+                if state.position != 0. || twist_limit.is_some_and(|(a, b)| a < -PI || b > PI) {
+                    return Err(INVALID);
+                }
+                if let Some((lo, hi)) = *twist_limit {
+                    match crate::joint::normalize_angular_limits(lo, hi) {
+                        crate::joint::AngularLimitRange3d::Free => *twist_limit = None,
+                        crate::joint::AngularLimitRange3d::Locked(a) => *twist_limit = Some((a, a)),
+                        crate::joint::AngularLimitRange3d::Limited(a, b) => {
+                            *twist_limit = Some((a, b))
+                        }
+                    }
+                }
+                if let Some(angle) = swing_limit {
+                    *angle = finite(*angle)?;
+                    if !(0.0..=PI).contains(angle) {
+                        return Err(INVALID);
+                    }
+                    if *angle >= PI - 1e-5 {
+                        *swing_limit = None;
+                    }
+                }
+                let lock_swing = *swing_limit == Some(0.);
+                let lock_twist = twist_limit.is_some_and(|(a, b)| a == b);
+                if lock_swing || lock_twist {
+                    Spherical {
+                        swing_limit: lock_swing.then_some(0.),
+                        twist_limit: lock_twist.then_some(twist_limit.unwrap()),
+                        drive: None,
+                    }
+                    .limit_ball_pose(state, None, true)?;
+                }
+                if lock_swing {
+                    state.velocity = Vec3::X * state.velocity.x;
+                }
+                if lock_twist && let Some(axis) = safe_twist_axis(state.orientation) {
+                    state.velocity -= axis * state.velocity.dot(axis);
+                }
+            }
+        }
+        Ok(())
+    }
     fn limit_ball_pose(
         self,
         state: &mut JointState,
@@ -717,11 +854,7 @@ impl ArticulationJoint {
         let (swing, mut twist) = swing_twist_parts(q);
         let tilt = swing.length();
         if let Some(start) = previous {
-            if twist - start > PI {
-                twist -= 2. * PI;
-            } else if twist - start < -PI {
-                twist += 2. * PI;
-            }
+            twist = unwrap_twist_f64(start as f64, twist as f64) as f32;
         }
         let t = twist_limit.map_or(twist, |(a, b)| clamp_f32(twist, a, b));
         let s = min_f32(tilt, swing_limit.unwrap_or(PI));
@@ -1009,6 +1142,7 @@ impl Work {
         q: JointState,
         h: f32,
         soft: ArticulationSoftLimit,
+        soft_twist_branch: Option<f32>,
     ) {
         if !soft.is_soft() || h <= 0. {
             return;
@@ -1027,15 +1161,20 @@ impl Work {
                 if lo == hi {
                     return;
                 }
+                let pos = q.position as f64;
                 let v = q.velocity.x as f64;
-                if q.position < lo {
-                    let tau = k * (lo as f64 - q.position as f64) - hk_c * v;
+                let q_pred = pos + h64 * v;
+                let lo64 = lo as f64;
+                let hi64 = hi as f64;
+                if pos < lo64 || q_pred < lo64 {
+                    let tau = k * (lo64 - pos) - hk_c * v;
                     if tau > 0. {
                         self.passive_tau[0] += tau;
                         self.soft_gamma[0][0] += gamma;
                     }
-                } else if q.position > hi {
-                    let tau = -k * (q.position as f64 - hi as f64) - hk_c * v;
+                }
+                if pos > hi64 || q_pred > hi64 {
+                    let tau = -k * (pos - hi64) - hk_c * v;
                     if tau < 0. {
                         self.passive_tau[0] += tau;
                         self.soft_gamma[0][0] += gamma;
@@ -1047,17 +1186,32 @@ impl Work {
                 twist_limit,
                 ..
             } => {
-                let (swing, twist) = swing_twist_parts(q.orientation);
+                let (swing, raw_twist) = swing_twist_parts(q.orientation);
                 if let Some(limit) = swing_limit
                     && limit > 0.
                     && limit < PI - 1e-5
                 {
-                    let tilt = swing.length();
-                    if tilt > limit {
-                        let outward = q.orientation.inv_rotate(swing.normalize_or_zero());
-                        if outward != Vec3::ZERO {
-                            let v_out = q.velocity.dot(outward) as f64;
-                            let mag = k * (tilt as f64 - limit as f64) + hk_c * v_out;
+                    let limit64 = limit as f64;
+                    let tilt = swing.length() as f64;
+                    let outward = if tilt > 1e-7 {
+                        q.orientation.inv_rotate(swing.normalize_or_zero())
+                    } else if let Ok(step_q) = exp(q.velocity * h)
+                        && let Ok(q_pred) = rotation(q.orientation * step_q)
+                    {
+                        let (swing_pred, _) = swing_twist_parts(q_pred);
+                        if swing_pred.length() > limit {
+                            q.orientation.inv_rotate(swing_pred.normalize_or_zero())
+                        } else {
+                            Vec3::ZERO
+                        }
+                    } else {
+                        Vec3::ZERO
+                    };
+                    if outward != Vec3::ZERO {
+                        let v_out = q.velocity.dot(outward) as f64;
+                        let tilt_pred = tilt + h64 * v_out;
+                        if tilt > limit64 || tilt_pred > limit64 {
+                            let mag = k * (tilt - limit64) + hk_c * v_out;
                             if mag > 0. {
                                 let n = [outward.x as f64, outward.y as f64, outward.z as f64];
                                 for i in 0..3 {
@@ -1072,24 +1226,33 @@ impl Work {
                 }
                 if let Some((lo, hi)) = twist_limit
                     && lo < hi
-                    && let Some(axis) = safe_twist_axis(q.orientation)
+                    && let Some(grad) = safe_twist_gradient(q.orientation)
                 {
-                    let v_tw = q.velocity.dot(axis) as f64;
-                    let signed_mag = if twist < lo {
-                        let m = k * (lo as f64 - twist as f64) - hk_c * v_tw;
-                        if m > 0. { m } else { 0. }
-                    } else if twist > hi {
-                        let m = k * (twist as f64 - hi as f64) + hk_c * v_tw;
-                        if m > 0. { -m } else { 0. }
-                    } else {
-                        0.
-                    };
+                    let twist = soft_twist_branch.unwrap_or(raw_twist) as f64;
+                    let v_tw = grad[0] * q.velocity.x as f64
+                        + grad[1] * q.velocity.y as f64
+                        + grad[2] * q.velocity.z as f64;
+                    let twist_pred = twist + h64 * v_tw;
+                    let lo64 = lo as f64;
+                    let hi64 = hi as f64;
+                    let mut signed_mag = 0.0f64;
+                    if twist < lo64 || twist_pred < lo64 {
+                        let m = k * (lo64 - twist) - hk_c * v_tw;
+                        if m > 0. {
+                            signed_mag = m;
+                        }
+                    }
+                    if twist > hi64 || twist_pred > hi64 {
+                        let m = k * (twist - hi64) + hk_c * v_tw;
+                        if m > 0. {
+                            signed_mag = -m;
+                        }
+                    }
                     if signed_mag != 0. {
-                        let n = [axis.x as f64, axis.y as f64, axis.z as f64];
                         for i in 0..3 {
-                            self.passive_tau[i] += n[i] * signed_mag;
+                            self.passive_tau[i] += grad[i] * signed_mag;
                             for j in 0..3 {
-                                self.soft_gamma[i][j] += gamma * n[i] * n[j];
+                                self.soft_gamma[i][j] += gamma * grad[i] * grad[j];
                             }
                         }
                     }
@@ -1097,7 +1260,13 @@ impl Work {
             }
         }
     }
-    fn motor(&mut self, joint: ArticulationJoint, q: JointState, h: f32) -> Checked<()> {
+    fn motor(
+        &mut self,
+        joint: ArticulationJoint,
+        q: JointState,
+        h: f32,
+        soft_twist_branch: Option<f32>,
+    ) -> Checked<()> {
         let Some(d) = joint.drive() else {
             return Ok(());
         };
@@ -1110,7 +1279,7 @@ impl Work {
                 && hi - lo < 2. * PI - 1e-5
                 && let Some(axis) = safe_twist_axis(q.orientation)
             {
-                let (_, from) = swing_twist_parts(q.orientation);
+                let from = soft_twist_branch.unwrap_or_else(|| swing_twist_parts(q.orientation).1);
                 let (_, to) = swing_twist_parts(goal);
                 let delta = clamp_f32(to, lo, hi) - from;
                 // Follow the admissible interval across a wide cone. Compare
@@ -1278,9 +1447,12 @@ pub struct ArticulationTree {
     limit_rows: Vec<LimitRow>,
     targets: Vec<Option<Drive>>,
     checkpoint: Vec<State>,
-    soft_limits: Vec<ArticulationSoftLimit>,
-    gravity_compensation: f32,
-    feedforward_tau: Vec<Vec3>,
+    pub(crate) soft_limits: Vec<ArticulationSoftLimit>,
+    pub(crate) gravity_compensation: f32,
+    pub(crate) feedforward_tau: Vec<Vec3>,
+    pub(crate) soft_twist_branch: Vec<Option<f32>>,
+    next_soft_twist_branch: Vec<Option<f32>>,
+    checkpoint_soft_twist_branch: Vec<Option<f32>>,
     rnea_a: Vec<Six>,
     rnea_f: Vec<Six>,
     ik_chain: Vec<usize>,
@@ -1292,7 +1464,15 @@ pub struct ArticulationTree {
     pub(crate) disabled_pairs: Vec<(usize, usize)>,
 }
 impl ArticulationTree {
-    // Reinitialize per-step buffers only after all wire records have been checked.
+    pub(crate) fn has_v04_ext(&self) -> bool {
+        self.gravity_compensation != 0.
+            || self.soft_limits.iter().any(|s| s.is_soft())
+            || self.feedforward_tau.iter().any(|&t| t != Vec3::ZERO)
+            || self.soft_twist_branch.iter().any(|b| b.is_some())
+    }
+    // Reinitialize per-step scratch buffers only after all wire records have been checked.
+    // Preserves persistent v0.4 fields (`soft_limits`, `gravity_compensation`,
+    // `feedforward_tau`, `soft_twist_branch`) already populated by `read_tree`.
     pub(crate) fn reset_binary_scratch(&mut self) {
         let n = self.states.len();
         self.next.clone_from(&self.states);
@@ -1303,9 +1483,19 @@ impl ArticulationTree {
         self.limit_rows.clear();
         self.limit_rows.reserve(n * 4);
         self.targets.resize(n.saturating_sub(1), None);
-        self.soft_limits.resize(n, ArticulationSoftLimit::HARD);
-        self.gravity_compensation = 0.;
-        self.feedforward_tau.resize(n, Vec3::ZERO);
+        if self.soft_limits.len() != n {
+            self.soft_limits.resize(n, ArticulationSoftLimit::HARD);
+        }
+        if self.feedforward_tau.len() != n {
+            self.feedforward_tau.resize(n, Vec3::ZERO);
+        }
+        if self.soft_twist_branch.len() != n {
+            self.soft_twist_branch.resize(n, None);
+        }
+        self.next_soft_twist_branch
+            .clone_from(&self.soft_twist_branch);
+        self.checkpoint_soft_twist_branch
+            .clone_from(&self.soft_twist_branch);
         self.rnea_a.resize(n, ZERO);
         self.rnea_f.resize(n, ZERO);
         self.ik_chain.clear();
@@ -1350,6 +1540,9 @@ impl ArticulationTree {
             soft_limits: vec![ArticulationSoftLimit::HARD],
             gravity_compensation: 0.,
             feedforward_tau: vec![Vec3::ZERO],
+            soft_twist_branch: vec![None],
+            next_soft_twist_branch: vec![None],
+            checkpoint_soft_twist_branch: vec![None],
             rnea_a: vec![ZERO],
             rnea_f: vec![ZERO],
             ik_chain: Vec::with_capacity(1),
@@ -1429,6 +1622,9 @@ impl ArticulationTree {
         self.checkpoint.push(state);
         self.soft_limits.push(ArticulationSoftLimit::HARD);
         self.feedforward_tau.push(Vec3::ZERO);
+        self.soft_twist_branch.push(None);
+        self.next_soft_twist_branch.push(None);
+        self.checkpoint_soft_twist_branch.push(None);
         self.rnea_a.push(ZERO);
         self.rnea_f.push(ZERO);
         self.ik_chain.reserve(1);
@@ -1757,14 +1953,14 @@ impl ArticulationTree {
                 }
                 let soft = self.soft_limits[i];
                 if soft.is_soft() {
-                    w.soft_limit(link.joint, s.joint, h, soft);
+                    w.soft_limit(link.joint, s.joint, h, soft, self.soft_twist_branch[i]);
                 }
             }
             if project {
                 w.motor_tau = self.work[i].motor_tau;
                 w.motor_gamma = self.work[i].motor_gamma;
             } else {
-                w.motor(link.joint, s.joint, h)?;
+                w.motor(link.joint, s.joint, h, self.soft_twist_branch[i])?;
             }
             self.work[i] = w;
         }
@@ -1832,9 +2028,15 @@ impl ArticulationTree {
             return self.advance(h, gravity);
         }
         self.checkpoint.copy_from_slice(&self.states);
+        self.checkpoint_soft_twist_branch
+            .copy_from_slice(&self.soft_twist_branch);
         for _ in 0..count {
             if let Err(e) = self.advance(h / count as f32, gravity) {
                 core::mem::swap(&mut self.states, &mut self.checkpoint);
+                core::mem::swap(
+                    &mut self.soft_twist_branch,
+                    &mut self.checkpoint_soft_twist_branch,
+                );
                 self.ab_cache_valid = false;
                 return Err(e);
             }
@@ -1882,6 +2084,10 @@ impl ArticulationTree {
             self.balance(target)?;
         }
         core::mem::swap(&mut self.states, &mut self.next);
+        core::mem::swap(
+            &mut self.soft_twist_branch,
+            &mut self.next_soft_twist_branch,
+        );
         // `translate_com` shifts world origins uniformly (preserving relative `x`)
         // and `balance` only adjusts velocities, so the cache built on `self.next`
         // remains valid for `self.states` during `Pass::Relax` and `Pass::Finish`.
@@ -2325,6 +2531,50 @@ impl ArticulationTree {
             if i == 0 {
                 continue;
             }
+            if self.soft_limits[i].is_soft() {
+                const SOFT_OVERSHOOT_TOL: f32 = 1e-6;
+                match l.joint {
+                    Fixed => (),
+                    Revolute {
+                        limits: Some((lo, hi)),
+                        ..
+                    }
+                    | Prismatic {
+                        limits: Some((lo, hi)),
+                        ..
+                    } if lo < hi => {
+                        if s.joint.position < lo - SOFT_OVERSHOOT_TOL
+                            || s.joint.position > hi + SOFT_OVERSHOOT_TOL
+                        {
+                            return false;
+                        }
+                    }
+                    Spherical {
+                        swing_limit,
+                        twist_limit,
+                        ..
+                    } => {
+                        let (swing, raw_twist) = swing_twist_parts(s.joint.orientation);
+                        if let Some(limit) = swing_limit
+                            && limit > 0.
+                            && limit < PI - 1e-5
+                            && swing.length() > limit + SOFT_OVERSHOOT_TOL
+                        {
+                            return false;
+                        }
+                        if let Some((lo, hi)) = twist_limit
+                            && lo < hi
+                            && safe_twist_axis(s.joint.orientation).is_some()
+                        {
+                            let twist = self.soft_twist_branch[i].unwrap_or(raw_twist);
+                            if twist < lo - SOFT_OVERSHOOT_TOL || twist > hi + SOFT_OVERSHOOT_TOL {
+                                return false;
+                            }
+                        }
+                    }
+                    _ => (),
+                }
+            }
             if let Some(d) = l.joint.drive()
                 && d.max_force > 0.
             {
@@ -2367,6 +2617,10 @@ impl ArticulationTree {
     }
     fn integrate(&mut self, scale: f32, advance: bool) -> Checked<()> {
         self.next.copy_from_slice(&self.states);
+        if advance {
+            self.next_soft_twist_branch
+                .copy_from_slice(&self.soft_twist_branch);
+        }
         let root = &mut self.next[0];
         if self.links[0].n == 6 {
             let mut v = root.v.wide();
@@ -2385,8 +2639,26 @@ impl ArticulationTree {
             let dv = narrow(self.work[i].qdd)?.angular;
             s.joint.velocity = vector(s.joint.velocity + dv * scale)?;
             if advance {
-                link.joint
-                    .advance(&mut s.joint, scale, self.soft_limits[i].is_soft())?;
+                let soft = self.soft_limits[i].is_soft();
+                link.joint.advance(&mut s.joint, scale, soft)?;
+                if soft
+                    && let Spherical {
+                        twist_limit: Some((lo, hi)),
+                        ..
+                    } = link.joint
+                    && lo < hi
+                {
+                    if safe_twist_axis(s.joint.orientation).is_some() {
+                        let (_, raw) = swing_twist_parts(s.joint.orientation);
+                        let next_ang = match self.soft_twist_branch[i] {
+                            Some(prev) => unwrap_twist_f64(prev as f64, raw as f64) as f32,
+                            None => raw,
+                        };
+                        self.next_soft_twist_branch[i] = Some(finite(next_ang)?);
+                    } else {
+                        self.next_soft_twist_branch[i] = None;
+                    }
+                }
                 s.refresh(link, parent)?;
             } else {
                 s.refresh_velocity(link, parent.v)?;
@@ -2683,6 +2955,152 @@ impl ArticulationTree {
         core::mem::swap(&mut self.states, &mut self.next);
         Ok(())
     }
+    /// Exact 6x6 symmetric positive-semidefinite inverse effective mass/inertia matrix
+    /// `J M⁻¹ Jᵀ` at `world_point` on `link` in linear-first world coordinates
+    /// `[vx, vy, vz, wx, wy, wz]` per `[px, py, pz, tx, ty, tz]`.
+    pub fn link_spatial_impulse_response(
+        &mut self,
+        link: usize,
+        world_point: Vec3,
+    ) -> Checked<[[f64; 6]; 6]> {
+        let world = self.get(link)?.world;
+        let point = vector(world_point)?;
+        let arm = vector(point - world.p)?;
+        let inv_q = world.q.conjugate();
+        self.ensure_ab_cache()?;
+        let mut out = [[0.0f64; 6]; 6];
+        for col in 0..6 {
+            let (linear, angular) = if col < 3 {
+                (AXES[col], Vec3::ZERO)
+            } else {
+                (Vec3::ZERO, AXES[col - 3])
+            };
+            let wrench = SpatialVec6 {
+                linear,
+                angular: angular + arm.cross(linear),
+            };
+            let neg_local = wrench.rotate(inv_q).checked()?.wide().map(|x| -x);
+            for w in &mut self.work {
+                w.p = ZERO;
+                w.passive_tau = ZERO;
+                w.motor_tau = ZERO;
+            }
+            self.work[link].p = neg_local;
+            Self::solve_rhs_cached(&self.links, &self.states, &self.ab_cache, &mut self.work)?;
+            let acc_local = self.work[link].a;
+            let acc_w = SpatialVec6 {
+                angular: Vec3::new(
+                    acc_local[0] as f32,
+                    acc_local[1] as f32,
+                    acc_local[2] as f32,
+                ),
+                linear: Vec3::new(
+                    acc_local[3] as f32,
+                    acc_local[4] as f32,
+                    acc_local[5] as f32,
+                ),
+            }
+            .rotate(world.q);
+            let dv = vector(acc_w.linear + acc_w.angular.cross(arm))?;
+            let dw = vector(acc_w.angular)?;
+            out[0][col] = dv.x as f64;
+            out[1][col] = dv.y as f64;
+            out[2][col] = dv.z as f64;
+            out[3][col] = dw.x as f64;
+            out[4][col] = dw.y as f64;
+            out[5][col] = dw.z as f64;
+        }
+        for i in 0..6 {
+            for j in (i + 1)..6 {
+                let sym = 0.5 * (out[i][j] + out[j][i]);
+                out[i][j] = sym;
+                out[j][i] = sym;
+            }
+            if out[i][i] < 0.0 {
+                out[i][i] = 0.0;
+            }
+        }
+        Ok(out)
+    }
+    /// Exact 6x6 paired inverse effective mass/inertia matrix `(J_a - J_b) M⁻¹ (J_a - J_b)ᵀ`
+    /// between `link_a` at `p_a` and `link_b` at `p_b` in linear-first world coordinates.
+    pub fn paired_spatial_impulse_response(
+        &mut self,
+        link_a: usize,
+        p_a: Vec3,
+        link_b: usize,
+        p_b: Vec3,
+    ) -> Checked<[[f64; 6]; 6]> {
+        if link_a == link_b {
+            return Err(INVALID);
+        }
+        let world_a = self.get(link_a)?.world;
+        let world_b = self.get(link_b)?.world;
+        let arm_a = vector(vector(p_a)? - world_a.p)?;
+        let arm_b = vector(vector(p_b)? - world_b.p)?;
+        let inv_qa = world_a.q.conjugate();
+        let inv_qb = world_b.q.conjugate();
+        self.ensure_ab_cache()?;
+        let mut out = [[0.0f64; 6]; 6];
+        for col in 0..6 {
+            let (linear, angular) = if col < 3 {
+                (AXES[col], Vec3::ZERO)
+            } else {
+                (Vec3::ZERO, AXES[col - 3])
+            };
+            let wrench_a = SpatialVec6 {
+                linear,
+                angular: angular + arm_a.cross(linear),
+            };
+            let wrench_b = SpatialVec6 {
+                linear: -linear,
+                angular: -angular + arm_b.cross(-linear),
+            };
+            let neg_a = wrench_a.rotate(inv_qa).checked()?.wide().map(|x| -x);
+            let neg_b = wrench_b.rotate(inv_qb).checked()?.wide().map(|x| -x);
+            for w in &mut self.work {
+                w.p = ZERO;
+                w.passive_tau = ZERO;
+                w.motor_tau = ZERO;
+            }
+            self.work[link_a].p = neg_a;
+            self.work[link_b].p = neg_b;
+            Self::solve_rhs_cached(&self.links, &self.states, &self.ab_cache, &mut self.work)?;
+            let read_resp = |idx: usize, w_pose: Transform3, arm: Vec3| -> Checked<(Vec3, Vec3)> {
+                let a = self.work[idx].a;
+                let aw = SpatialVec6 {
+                    angular: Vec3::new(a[0] as f32, a[1] as f32, a[2] as f32),
+                    linear: Vec3::new(a[3] as f32, a[4] as f32, a[5] as f32),
+                }
+                .rotate(w_pose.q);
+                Ok((
+                    vector(aw.linear + aw.angular.cross(arm))?,
+                    vector(aw.angular)?,
+                ))
+            };
+            let (dv_a, dw_a) = read_resp(link_a, world_a, arm_a)?;
+            let (dv_b, dw_b) = read_resp(link_b, world_b, arm_b)?;
+            let dv = dv_a - dv_b;
+            let dw = dw_a - dw_b;
+            out[0][col] = dv.x as f64;
+            out[1][col] = dv.y as f64;
+            out[2][col] = dv.z as f64;
+            out[3][col] = dw.x as f64;
+            out[4][col] = dw.y as f64;
+            out[5][col] = dw.z as f64;
+        }
+        for i in 0..6 {
+            for j in (i + 1)..6 {
+                let sym = 0.5 * (out[i][j] + out[j][i]);
+                out[i][j] = sym;
+                out[j][i] = sym;
+            }
+            if out[i][i] < 0.0 {
+                out[i][i] = 0.0;
+            }
+        }
+        Ok(out)
+    }
 }
 fn about(world: Transform3, origin: Vec3) -> SpatialMat6 {
     SpatialMat6::x(Transform3 {
@@ -2710,6 +3128,9 @@ impl Clone for ArticulationTree {
             soft_limits: self.soft_limits.clone(),
             gravity_compensation: self.gravity_compensation,
             feedforward_tau: self.feedforward_tau.clone(),
+            soft_twist_branch: self.soft_twist_branch.clone(),
+            next_soft_twist_branch: vec![None; n],
+            checkpoint_soft_twist_branch: vec![None; n],
             rnea_a: vec![ZERO; n],
             rnea_f: vec![ZERO; n],
             ik_chain: Vec::with_capacity(n),
@@ -2735,6 +3156,9 @@ impl Clone for ArticulationTree {
         self.soft_limits.clone_from(&src.soft_limits);
         self.gravity_compensation = src.gravity_compensation;
         self.feedforward_tau.clone_from(&src.feedforward_tau);
+        self.soft_twist_branch.clone_from(&src.soft_twist_branch);
+        self.next_soft_twist_branch.resize(n, None);
+        self.checkpoint_soft_twist_branch.resize(n, None);
         self.rnea_a.resize(n, ZERO);
         self.rnea_f.resize(n, ZERO);
         self.ik_chain.clear();
@@ -2747,8 +3171,46 @@ impl Clone for ArticulationTree {
     }
 }
 impl ArticulationTree {
+    // Copy committed tree state without sharing `Arc<Vec<Link>>`, so subsequent in-place
+    // mutations (`set_targets`, `set_joint_drive`) never trigger `Arc::make_mut` heap clones.
+    pub(crate) fn copy_state_uniquely_from(&mut self, src: &Self) {
+        if let Some(dst_links) = Arc::get_mut(&mut self.links) {
+            dst_links.clone_from(&src.links);
+        } else {
+            self.links = Arc::new((*src.links).clone());
+        }
+        self.states.clone_from(&src.states);
+        let n = self.states.len();
+        self.next.resize(n, State::default());
+        self.checkpoint.resize(n, State::default());
+        self.work.resize(n, Work::default());
+        self.ab_cache.resize(n, CachedAbLink::default());
+        self.ab_cache_valid = false;
+        self.limit_rows.clear();
+        self.targets.resize(n.saturating_sub(1), None);
+        self.soft_limits.clone_from(&src.soft_limits);
+        self.gravity_compensation = src.gravity_compensation;
+        self.feedforward_tau.clone_from(&src.feedforward_tau);
+        self.soft_twist_branch.clone_from(&src.soft_twist_branch);
+        self.next_soft_twist_branch.resize(n, None);
+        self.checkpoint_soft_twist_branch.resize(n, None);
+        self.rnea_a.resize(n, ZERO);
+        self.rnea_f.resize(n, ZERO);
+        self.ik_chain.clear();
+        self.ik_jac.clear();
+        self.ik_delta.clear();
+        self.max_mass = src.max_mass;
+        self.min_mass_moment = src.min_mass_moment;
+        self.self_collision = src.self_collision;
+        self.disabled_pairs.clone_from(&src.disabled_pairs);
+    }
     pub(crate) fn state_bytes(&self) -> usize {
-        self.states.len() * size_of::<State>()
+        self.states.len()
+            * (size_of::<State>()
+                + size_of::<ArticulationSoftLimit>()
+                + size_of::<Vec3>()
+                + size_of::<Option<f32>>())
+            + size_of::<f32>()
     }
     /// Number of frames, including the base.
     pub fn link_count(&self) -> usize {
@@ -2784,6 +3246,20 @@ impl ArticulationTree {
         Ok(())
     }
 
+    /// Replaces the motor drive on child link `i` without re-projecting joint coordinates,
+    /// so drive gains can be updated while a soft-limited joint is compliantly overshooting.
+    pub(crate) fn set_joint_drive(&mut self, i: usize, value: Option<Drive>) -> Checked<()> {
+        self.joint_state(i)?;
+        if matches!(self.links[i].joint, Fixed) {
+            return Err(INVALID);
+        }
+        let validated = value.map(Drive::validated).transpose()?;
+        if let Some(drive) = Arc::make_mut(&mut self.links)[i].joint.drive_mut() {
+            *drive = validated;
+        }
+        Ok(())
+    }
+
     pub(crate) fn configure(
         &mut self,
         i: usize,
@@ -2792,7 +3268,11 @@ impl ArticulationTree {
         let mut state = self.joint_state(i)?;
         let mut joint = self.links[i].joint;
         change(&mut joint)?;
-        joint.validate(&mut state)?;
+        if self.soft_limits[i].is_soft() {
+            joint.validate_soft(&mut state)?;
+        } else {
+            joint.validate(&mut state)?;
+        }
         let mut link = self.links[i];
         link.joint = joint;
         self.next.copy_from_slice(&self.states);
@@ -2804,6 +3284,8 @@ impl ArticulationTree {
         }
         Arc::make_mut(&mut self.links)[i] = link;
         core::mem::swap(&mut self.states, &mut self.next);
+        self.soft_twist_branch[i] =
+            init_soft_twist_branch(joint, self.states[i].joint.orientation, self.soft_limits[i]);
         self.ab_cache_valid = false;
         Ok(())
     }
@@ -2892,7 +3374,8 @@ impl ArticulationTree {
             }
             let has_soft = self.soft_limits.iter().any(|s| s.is_soft());
             let has_ff = self.feedforward_tau.iter().any(|&t| t != Vec3::ZERO);
-            if self.gravity_compensation != 0. || has_soft || has_ff {
+            let has_twist_branch = self.soft_twist_branch.iter().any(|b| b.is_some());
+            if self.gravity_compensation != 0. || has_soft || has_ff || has_twist_branch {
                 h.push_u32(0x5733_534C);
                 h.push_f32(self.gravity_compensation)?;
                 for s in &self.soft_limits {
@@ -2901,6 +3384,15 @@ impl ArticulationTree {
                 }
                 for &t in &self.feedforward_tau {
                     h.push_vec3(t)?;
+                }
+                if has_twist_branch {
+                    h.push_u32(0x5457_4252);
+                    for &b in &self.soft_twist_branch {
+                        h.push_u32(b.is_some() as u32);
+                        if let Some(ang) = b {
+                            h.push_f32(ang)?;
+                        }
+                    }
                 }
             }
         }
@@ -2988,7 +3480,8 @@ impl ArticulationTree {
 
     /// Configures optional compliant soft-limit spring-damper parameters on a child link.
     ///
-    /// Pass [`ArticulationSoftLimit::HARD`] (`stiffness = 0.0`) to restore hard stops.
+    /// Pass [`ArticulationSoftLimit::HARD`] (`stiffness = 0.0`) to restore hard stops; any
+    /// compliant overshoot on `link` is projected cleanly back inside hard limits and FK refreshed.
     pub fn set_joint_soft_limit(
         &mut self,
         link: usize,
@@ -2997,12 +3490,76 @@ impl ArticulationTree {
         if link == 0 {
             return Err(INVALID);
         }
-        let cur = self.links.get(link).ok_or(PhysicsError::InvalidHandle)?;
+        let cur = *self.links.get(link).ok_or(PhysicsError::InvalidHandle)?;
         let soft_limit = soft_limit.validated()?;
         if matches!(cur.joint, Fixed) && soft_limit.is_soft() {
             return Err(INVALID);
         }
+        if soft_limit.is_soft() {
+            let prev = self.soft_twist_branch[link];
+            self.soft_limits[link] = soft_limit;
+            self.soft_twist_branch[link] = prev.or_else(|| {
+                init_soft_twist_branch(cur.joint, self.states[link].joint.orientation, soft_limit)
+            });
+            return Ok(());
+        }
+        let mut state = self.states[link].joint;
+        match cur.joint {
+            Fixed => (),
+            Revolute {
+                limits: Some((lo, hi)),
+                ..
+            }
+            | Prismatic {
+                limits: Some((lo, hi)),
+                ..
+            } => {
+                if lo == hi {
+                    state.position = lo;
+                    state.velocity = Vec3::ZERO;
+                } else if state.position < lo {
+                    state.position = lo;
+                    if state.velocity.x < 0. {
+                        state.velocity.x = 0.;
+                    }
+                } else if state.position > hi {
+                    state.position = hi;
+                    if state.velocity.x > 0. {
+                        state.velocity.x = 0.;
+                    }
+                }
+            }
+            Spherical {
+                swing_limit,
+                twist_limit,
+                ..
+            } => {
+                let prev_twist = self.soft_twist_branch[link];
+                cur.joint.limit_ball_pose(&mut state, prev_twist, true)?;
+                if swing_limit == Some(0.) {
+                    state.velocity = Vec3::X * state.velocity.x;
+                }
+                if twist_limit.is_some_and(|(a, b)| a == b)
+                    && let Some(axis) = safe_twist_axis(state.orientation)
+                {
+                    state.velocity -= axis * state.velocity.dot(axis);
+                }
+            }
+            _ => (),
+        }
+        if state != self.states[link].joint {
+            self.next.copy_from_slice(&self.states);
+            self.next[link].joint = state;
+            for j in link..self.links.len() {
+                let l = &self.links[j];
+                let parent = self.next[l.parent];
+                self.next[j].refresh(l, parent)?;
+            }
+            core::mem::swap(&mut self.states, &mut self.next);
+            self.ab_cache_valid = false;
+        }
         self.soft_limits[link] = soft_limit;
+        self.soft_twist_branch[link] = None;
         Ok(())
     }
 
@@ -3068,29 +3625,7 @@ impl ArticulationTree {
             .ok_or(PhysicsError::InvalidHandle)?
             .joint;
         if self.soft_limits[link].is_soft() {
-            state.position = finite(state.position)?;
-            state.velocity = vector(state.velocity)?;
-            state.orientation = rotation(state.orientation)?;
-            match joint {
-                Fixed => {
-                    if state != JointState::default() {
-                        return Err(INVALID);
-                    }
-                }
-                Revolute { .. } | Prismatic { .. } => {
-                    if state.orientation != Quat::IDENTITY
-                        || state.velocity.y != 0.
-                        || state.velocity.z != 0.
-                    {
-                        return Err(INVALID);
-                    }
-                }
-                Spherical { .. } => {
-                    if state.position != 0. {
-                        return Err(INVALID);
-                    }
-                }
-            }
+            joint.validate_soft(&mut state)?;
         } else {
             joint.validate(&mut state)?;
         }
@@ -3102,6 +3637,11 @@ impl ArticulationTree {
             self.next[j].refresh(l, parent)?;
         }
         core::mem::swap(&mut self.states, &mut self.next);
+        self.soft_twist_branch[link] = init_soft_twist_branch(
+            joint,
+            self.states[link].joint.orientation,
+            self.soft_limits[link],
+        );
         self.ab_cache_valid = false;
         Ok(())
     }
@@ -3290,12 +3830,55 @@ impl ArticulationTree {
         self.ik_chain.reverse();
 
         self.next.copy_from_slice(&self.states);
+        // Project constrained IK joints strictly inside hard limits and refresh FK before
+        // checking initial convergence so an out-of-limit soft-limit overshoot never reports
+        // `converged = true` without projecting back into limits.
+        let mut projected_any = false;
+        for &idx in &self.ik_chain {
+            if idx == 0 {
+                continue;
+            }
+            let link = &self.links[idx];
+            match link.joint {
+                Fixed => (),
+                Revolute {
+                    limits: Some((lo, hi)),
+                    ..
+                }
+                | Prismatic {
+                    limits: Some((lo, hi)),
+                    ..
+                } => {
+                    let clamped = finite(clamp_f32(self.next[idx].joint.position, lo, hi))?;
+                    if clamped != self.next[idx].joint.position {
+                        self.next[idx].joint.position = clamped;
+                        projected_any = true;
+                    }
+                }
+                Spherical { .. } => {
+                    let before = self.next[idx].joint.orientation;
+                    let previous = self.soft_twist_branch[idx]
+                        .or_else(|| safe_twist_axis(before).map(|_| swing_twist_parts(before).1));
+                    link.joint
+                        .limit_ball_pose(&mut self.next[idx].joint, previous, false)?;
+                    if self.next[idx].joint.orientation != before {
+                        projected_any = true;
+                    }
+                }
+                _ => (),
+            }
+            if projected_any {
+                let parent = self.next[link.parent];
+                self.next[idx].refresh(link, parent)?;
+            }
+        }
         let has_ori = target.target_orientation.is_some() && target.orientation_weight > 0.;
         let dim = if has_ori { 6 } else { 3 };
         let w_p = target.position_weight as f64;
         let w_r = target.orientation_weight as f64;
         let lam2 = settings.damping as f64 * settings.damping as f64;
         let mut result = IkResult3d::default();
+        let mut escape_probe = 0usize;
 
         for iter in 0..settings.max_iterations {
             let eff_world = self.next[target.link].world;
@@ -3429,11 +4012,87 @@ impl ArticulationTree {
                 self.ik_delta.push(dq);
             }
 
-            // Deterministic collinear singularity escape on first iteration.
+            // Deterministic collinear singularity escape: skip when position is unweighted,
+            // and probe available `+` and `-` directions across DOFs that have limit headroom.
             if max_abs <= 1e-10 {
-                if iter == 0 && pos_err > settings.position_tolerance {
-                    self.ik_delta[0] = min_f64(0.05, settings.max_step as f64);
-                    max_abs = self.ik_delta[0];
+                if target.position_weight > 0. && pos_err > settings.position_tolerance {
+                    let kick = min_f64(0.05, settings.max_step as f64);
+                    let total_probes = self.ik_jac.len() * 2;
+                    let mut escaped = false;
+                    while escape_probe < total_probes {
+                        let target_col = escape_probe / 2;
+                        let sign = if escape_probe.is_multiple_of(2) {
+                            1.0
+                        } else {
+                            -1.0
+                        };
+                        escape_probe += 1;
+                        let mut col_cursor = 0usize;
+                        let mut candidate_step = None;
+                        for &idx in &self.ik_chain {
+                            let link = &self.links[idx];
+                            if idx == 0 {
+                                if link.n == 6 && settings.allow_floating_base {
+                                    if target_col < col_cursor + 6 {
+                                        candidate_step = Some(sign * kick);
+                                        break;
+                                    }
+                                    col_cursor += 6;
+                                }
+                                continue;
+                            }
+                            match link.joint {
+                                Fixed => (),
+                                Revolute { limits, .. } | Prismatic { limits, .. } => {
+                                    if target_col == col_cursor {
+                                        let q = self.next[idx].joint.position as f64;
+                                        let room = match limits {
+                                            None => kick,
+                                            Some((lo, hi)) => {
+                                                if sign > 0. {
+                                                    hi as f64 - q
+                                                } else {
+                                                    q - lo as f64
+                                                }
+                                            }
+                                        };
+                                        if room > 1e-5 {
+                                            candidate_step = Some(sign * min_f64(kick, room));
+                                        }
+                                        break;
+                                    }
+                                    col_cursor += 1;
+                                }
+                                Spherical { .. } => {
+                                    if target_col < col_cursor + 3 {
+                                        let axis = AXES[target_col - col_cursor];
+                                        let before = self.next[idx].joint.orientation;
+                                        let mut cand = self.next[idx].joint;
+                                        cand.orientation =
+                                            rotation(before * exp(axis * (sign * kick) as f32)?)?;
+                                        let prev = safe_twist_axis(before)
+                                            .map(|_| swing_twist_parts(before).1);
+                                        link.joint.limit_ball_pose(&mut cand, prev, false)?;
+                                        if log(before.inv_mul(cand.orientation)).length() > 1e-5 {
+                                            candidate_step = Some(sign * kick);
+                                        }
+                                        break;
+                                    }
+                                    col_cursor += 3;
+                                }
+                            }
+                        }
+                        if let Some(step) = candidate_step {
+                            self.ik_delta.fill(0.0);
+                            self.ik_delta[target_col] = step;
+                            max_abs = abs_f64(step);
+                            escaped = true;
+                            break;
+                        }
+                    }
+                    if !escaped {
+                        break;
+                    }
                 } else {
                     break;
                 }
@@ -3561,6 +4220,15 @@ impl ArticulationTree {
                 self.next[j].refresh(l, parent)?;
             }
             core::mem::swap(&mut self.states, &mut self.next);
+            for &idx in &self.ik_chain {
+                if idx > 0 {
+                    self.soft_twist_branch[idx] = init_soft_twist_branch(
+                        self.links[idx].joint,
+                        self.states[idx].joint.orientation,
+                        self.soft_limits[idx],
+                    );
+                }
+            }
             self.ab_cache_valid = false;
         }
         Ok(result)
@@ -3921,5 +4589,441 @@ mod wave3_articulation_tests {
         );
         let final_q = soft.joint_state(1).unwrap().position;
         assert!(final_q <= 0.52, "soft limit failed to rebound: {final_q}");
+    }
+
+    #[test]
+    fn spherical_soft_twist_pi_crossing_continuity_and_exact_unnormalized_gradient() {
+        // 1. Crossing +pi on twist_limit = [-0.1, 3.14] stays continuous and bounded in energy.
+        let mut tree = ArticulationTree::new(Base::Fixed, Transform3::IDENTITY).unwrap();
+        let body = LinkBody::from_diagonal(1.0, Vec3::ZERO, Vec3::splat(0.2));
+        tree.add_link(
+            0,
+            Transform3::IDENTITY,
+            body,
+            ArticulationJoint::Spherical {
+                swing_limit: Some(0.0),
+                twist_limit: Some((-0.1, PI - 0.0015)),
+                drive: None,
+            },
+            JointState {
+                orientation: Quat::from_axis_angle(Vec3::X, 3.05),
+                velocity: Vec3::new(4.0, 0.0, 0.0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        tree.set_joint_soft_limit(1, ArticulationSoftLimit::new(200.0, 8.0))
+            .unwrap();
+        let e0 = tree.total_mechanical_energy(Vec3::ZERO).unwrap();
+        let mut crossed_pi = false;
+        let mut prev_branch = tree.soft_twist_branch[1].unwrap();
+        let dt = 1.0 / 120.0;
+        for _ in 0..180 {
+            tree.substep(dt, Vec3::ZERO).unwrap();
+            let branch = tree.soft_twist_branch[1].unwrap();
+            assert!(
+                abs_f32(branch - prev_branch) < 0.15,
+                "discontinuous twist branch jump: prev={prev_branch} now={branch}"
+            );
+            prev_branch = branch;
+            if branch > PI {
+                crossed_pi = true;
+            }
+            let ke = tree.total_mechanical_energy(Vec3::ZERO).unwrap();
+            assert!(
+                ke <= e0 + 0.05,
+                "energy spiked across +-pi crossing: ke={ke} e0={e0} branch={branch}"
+            );
+        }
+        assert!(crossed_pi, "expected twist to compliantly overshoot +pi");
+        let final_branch = tree.soft_twist_branch[1].unwrap();
+        assert!(
+            (-0.15..=PI).contains(&final_branch),
+            "expected twist to rebound into legal range [-0.1, pi], got {final_branch}"
+        );
+
+        // 2. Exact unnormalized twist gradient at 120 deg swing has magnitude 1/cos(60 deg) = 2.0.
+        let swing_120 = Quat::from_axis_angle(Vec3::Y, 2.0 * PI / 3.0);
+        let twist_06 = Quat::from_axis_angle(Vec3::X, 0.6);
+        let q = (swing_120 * twist_06).normalize().canonical_hemisphere();
+        let grad = safe_twist_gradient(q).unwrap();
+        let grad_norm = sqrt_f64(grad[0] * grad[0] + grad[1] * grad[1] + grad[2] * grad[2]);
+        assert!(
+            abs_f64(grad_norm - 2.0) < 1e-4,
+            "expected twist gradient norm 2.0 at 120 deg swing, got {grad_norm}"
+        );
+
+        // Verify torque applied by Work::soft_limit scales with unnormalized gradient (2x unit axis).
+        let mut w = Work::default();
+        let joint = ArticulationJoint::Spherical {
+            swing_limit: None,
+            twist_limit: Some((-0.5, 0.5)),
+            drive: None,
+        };
+        let state = JointState {
+            orientation: q,
+            velocity: Vec3::ZERO,
+            ..Default::default()
+        };
+        w.soft_limit(
+            joint,
+            state,
+            dt,
+            ArticulationSoftLimit::new(100.0, 0.0),
+            Some(0.6),
+        );
+        let tau_norm = sqrt_f64(
+            w.passive_tau[0] * w.passive_tau[0]
+                + w.passive_tau[1] * w.passive_tau[1]
+                + w.passive_tau[2] * w.passive_tau[2],
+        );
+        // k * (0.6 - 0.5) * |grad| = 100 * 0.1 * 2.0 = 20.0 N m
+        assert!(
+            abs_f64(tau_norm - 20.0) < 0.05,
+            "expected ~20 N m restoring torque at 120 deg swing, got {tau_norm}"
+        );
+    }
+
+    #[test]
+    fn soft_limit_predictive_first_crossing_is_passive_for_undamped_boundary_start() {
+        let mut tree = ArticulationTree::new(Base::Fixed, Transform3::IDENTITY).unwrap();
+        let body = LinkBody::from_diagonal(1.0, Vec3::ZERO, Vec3::splat(0.1));
+        tree.add_link(
+            0,
+            Transform3::IDENTITY,
+            body,
+            ArticulationJoint::Prismatic {
+                axis: Vec3::X,
+                limits: Some((-0.5, 0.5)),
+                drive: None,
+            },
+            JointState {
+                position: 0.5,
+                velocity: Vec3::new(1.0, 0.0, 0.0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let k = 400.0f32;
+        tree.set_joint_soft_limit(1, ArticulationSoftLimit::new(k, 0.0))
+            .unwrap();
+        let dt = 1.0 / 60.0;
+        let e0 = 0.5 * 1.0 * 1.0_f64;
+        tree.substep(dt, Vec3::ZERO).unwrap();
+        let js = tree.joint_state(1).unwrap();
+        assert!(
+            js.velocity.x < 1.0 - 1e-3,
+            "expected immediate implicit deceleration on first crossing step, got v={}",
+            js.velocity.x
+        );
+        let overshoot = max_f64(0.0, js.position as f64 - 0.5);
+        let e1 = 0.5 * (js.velocity.x as f64).powi(2) + 0.5 * (k as f64) * overshoot * overshoot;
+        assert!(
+            e1 <= e0 + 1e-6,
+            "undamped boundary crossing gained energy: e0={e0} e1={e1}"
+        );
+    }
+
+    #[test]
+    fn soft_limit_lifecycle_drive_update_hard_clamp_locked_axes_sleep_and_binary_roundtrip() {
+        use crate::{DigestMode, World3d};
+
+        let mut tree = ArticulationTree::new(Base::Fixed, Transform3::IDENTITY).unwrap();
+        let body = LinkBody::from_diagonal(1.0, Vec3::new(0.5, 0.0, 0.0), Vec3::splat(0.15));
+        // Link 1: soft-limited revolute
+        tree.add_link(
+            0,
+            Transform3::IDENTITY,
+            body,
+            ArticulationJoint::Revolute {
+                axis: Vec3::Z,
+                limits: Some((-0.5, 0.5)),
+                drive: None,
+            },
+            JointState::default(),
+        )
+        .unwrap();
+        // Link 2: soft-limited spherical with locked swing=0 and twist in [-0.1, 3.14]
+        tree.add_link(
+            1,
+            Transform3 {
+                p: Vec3::new(1.0, 0.0, 0.0),
+                q: Quat::IDENTITY,
+            },
+            body,
+            ArticulationJoint::Spherical {
+                swing_limit: Some(0.0),
+                twist_limit: Some((-0.1, PI - 0.0015)),
+                drive: None,
+            },
+            JointState {
+                orientation: Quat::from_axis_angle(Vec3::X, 3.05),
+                velocity: Vec3::new(3.5, 0.0, 0.0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // Link 3: locked revolute (lo == hi) with soft limit enabled
+        tree.add_link(
+            2,
+            Transform3 {
+                p: Vec3::new(1.0, 0.0, 0.0),
+                q: Quat::IDENTITY,
+            },
+            body,
+            ArticulationJoint::Revolute {
+                axis: Vec3::Z,
+                limits: Some((0.2, 0.2)),
+                drive: None,
+            },
+            JointState {
+                position: 0.2,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        tree.set_joint_soft_limit(1, ArticulationSoftLimit::new(120.0, 10.0))
+            .unwrap();
+        tree.set_joint_soft_limit(2, ArticulationSoftLimit::new(150.0, 8.0))
+            .unwrap();
+        tree.set_joint_soft_limit(3, ArticulationSoftLimit::new(100.0, 5.0))
+            .unwrap();
+        tree.set_gravity_compensation(0.75).unwrap();
+        tree.set_joint_feedforward_torque(1, Vec3::X * 2.5).unwrap();
+
+        // Locked axes must still be enforced in `set_joint_state` even when soft limits are active.
+        assert_eq!(
+            tree.set_joint_state(
+                3,
+                JointState {
+                    position: 0.4,
+                    ..Default::default()
+                }
+            ),
+            Err(PhysicsError::InvalidParameter)
+        );
+        // Non-locked overshoot is allowed on link 1.
+        tree.set_joint_state(
+            1,
+            JointState {
+                position: 0.72,
+                velocity: Vec3::ZERO,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // `can_sleep` must return false whenever any soft-limited link is overshooting.
+        let mut sleep_tree = tree.clone();
+        sleep_tree
+            .set_joint_feedforward_torque(1, Vec3::ZERO)
+            .unwrap();
+        sleep_tree.zero_velocities();
+        assert!(!sleep_tree.can_sleep(1e-2, 1e-2));
+
+        // Step link 2 across +pi so `soft_twist_branch[2] > pi`.
+        for _ in 0..8 {
+            tree.substep(1.0 / 120.0, Vec3::ZERO).unwrap();
+        }
+        assert!(tree.soft_twist_branch[2].unwrap() > PI);
+        assert!(tree.state_bytes() > tree.link_count() * size_of::<State>());
+
+        // Binary persistence with active soft-limit overshoot, gravity comp, feedforward, and twist branch.
+        let mut world = World3d::new();
+        let aid = world.create_articulation(tree).unwrap();
+        let link1 = world.articulation_link(aid, 1).unwrap();
+        let link2 = world.articulation_link(aid, 2).unwrap();
+
+        // Updating drive gains while link 1 is overshooting must succeed without clamping.
+        let pos_before = world.articulation_joint_state(link1).unwrap().position;
+        assert!(pos_before > 0.55);
+        world
+            .set_articulation_joint_drive(
+                link1,
+                Some(Drive {
+                    stiffness: 20.0,
+                    damping: 2.0,
+                    max_force: 50.0,
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+        assert_eq!(
+            world.articulation_joint_state(link1).unwrap().position,
+            pos_before
+        );
+
+        let digest_before = world.state_digest(DigestMode::ExactInternal).unwrap();
+        let mut bytes = Vec::new();
+        world.encode_binary_state(&mut bytes).unwrap();
+        let mut decoded = World3d::new();
+        decoded.decode_binary_state(&bytes).unwrap();
+        assert_eq!(
+            decoded.state_digest(DigestMode::ExactInternal).unwrap(),
+            digest_before
+        );
+        let mut reencoded = Vec::new();
+        decoded.encode_binary_state(&mut reencoded).unwrap();
+        assert_eq!(bytes, reencoded);
+        assert_eq!(
+            decoded.articulation_gravity_compensation(aid).unwrap(),
+            0.75
+        );
+        assert_eq!(
+            decoded
+                .articulation_joint_feedforward_torque(link1)
+                .unwrap(),
+            Vec3::X * 2.5
+        );
+        assert_eq!(
+            decoded.articulation_joint_soft_limit(link1).unwrap(),
+            ArticulationSoftLimit::new(120.0, 10.0)
+        );
+        for _ in 0..10 {
+            world.step(1.0 / 120.0).unwrap();
+            decoded.step(1.0 / 120.0).unwrap();
+        }
+        assert_eq!(
+            world.state_digest(DigestMode::ExactInternal).unwrap(),
+            decoded.state_digest(DigestMode::ExactInternal).unwrap()
+        );
+
+        // Restoring HARD limits clamps overshooting 1-DOF and spherical twist cleanly back inside limits.
+        decoded
+            .set_articulation_joint_soft_limit(link1, ArticulationSoftLimit::HARD)
+            .unwrap();
+        assert!(decoded.articulation_joint_state(link1).unwrap().position <= 0.5001);
+        decoded
+            .set_articulation_joint_soft_limit(link2, ArticulationSoftLimit::HARD)
+            .unwrap();
+        let (_, tw2) =
+            swing_twist_parts(decoded.articulation_joint_state(link2).unwrap().orientation);
+        assert!(
+            (-0.1001..=3.1401).contains(&tw2),
+            "spherical twist not clamped on HARD transition: {tw2}"
+        );
+    }
+
+    #[test]
+    fn multibody_ik_projects_initial_overshoot_and_escapes_asymmetric_collinear_singularity() {
+        // 1. Out-of-limit soft-limited joint already at target must project inside limits before
+        //    checking convergence (never returning converged=true with out-of-limit coordinates).
+        let mut tree = three_link_arm(Some((-0.5, 0.5)));
+        tree.set_joint_soft_limit(1, ArticulationSoftLimit::new(100.0, 5.0))
+            .unwrap();
+        tree.set_joint_state(
+            1,
+            JointState {
+                position: 1.2,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let overshoot_tip = tree
+            .link_world_pose(3)
+            .unwrap()
+            .transform_point(Vec3::new(1.0, 0.0, 0.0));
+        let res = tree
+            .solve_ik_target(
+                IkTarget3d::position(3, Vec3::new(1.0, 0.0, 0.0), overshoot_tip),
+                IkSettings3d {
+                    apply_to_tree: true,
+                    ..IkSettings3d::default()
+                },
+                None,
+            )
+            .unwrap();
+        assert!(
+            tree.joint_state(1).unwrap().position <= 0.5001,
+            "IK left joint 1 out of limits: {}",
+            tree.joint_state(1).unwrap().position
+        );
+        let projected_tip = tree
+            .link_world_pose(3)
+            .unwrap()
+            .transform_point(Vec3::new(1.0, 0.0, 0.0));
+        if res.converged {
+            assert!((projected_tip - overshoot_tip).length() <= 1e-4);
+        }
+
+        // 2. Codex's asymmetric collinear 2-link arm: q1 in [-pi, 0], q2 in [0, pi], target (1, 0, 0).
+        let mut arm = ArticulationTree::new(Base::Fixed, Transform3::IDENTITY).unwrap();
+        let body = LinkBody::from_diagonal(1.0, Vec3::new(0.5, 0.0, 0.0), Vec3::splat(0.1));
+        arm.add_link(
+            0,
+            Transform3::IDENTITY,
+            body,
+            ArticulationJoint::Revolute {
+                axis: Vec3::Z,
+                limits: Some((-PI, 0.0)),
+                drive: None,
+            },
+            JointState::default(),
+        )
+        .unwrap();
+        arm.add_link(
+            1,
+            Transform3 {
+                p: Vec3::new(1.0, 0.0, 0.0),
+                q: Quat::IDENTITY,
+            },
+            body,
+            ArticulationJoint::Revolute {
+                axis: Vec3::Z,
+                limits: Some((0.0, PI)),
+                drive: None,
+            },
+            JointState::default(),
+        )
+        .unwrap();
+        let ik = arm
+            .solve_ik_target(
+                IkTarget3d::position(2, Vec3::new(1.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0)),
+                IkSettings3d {
+                    damping: 0.05,
+                    max_iterations: 64,
+                    max_step: 0.4,
+                    position_tolerance: 1e-4,
+                    orientation_tolerance: 1e-3,
+                    allow_floating_base: false,
+                    apply_to_tree: true,
+                },
+                None,
+            )
+            .unwrap();
+        assert!(ik.converged, "asymmetric collinear arm failed IK: {ik:?}");
+        assert!(ik.position_error < 1e-3, "pos_err={}", ik.position_error);
+        let q1 = arm.joint_state(1).unwrap().position;
+        let q2 = arm.joint_state(2).unwrap().position;
+        assert!((-PI - 1e-4..=1e-4).contains(&q1), "q1={q1}");
+        assert!((-1e-4..=PI + 1e-4).contains(&q2), "q2={q2}");
+
+        // 3. Orientation-only target (position_weight == 0.0) must skip collinearity kick.
+        let mut ori_arm = ArticulationTree::new(Base::Fixed, Transform3::IDENTITY).unwrap();
+        ori_arm
+            .add_link(
+                0,
+                Transform3::IDENTITY,
+                body,
+                ArticulationJoint::Revolute {
+                    axis: Vec3::Z,
+                    limits: Some((-PI, PI)),
+                    drive: None,
+                },
+                JointState::default(),
+            )
+            .unwrap();
+        let mut ori_target = IkTarget3d::pose(
+            1,
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(-1.0, 0.0, 0.0), // collinear far position, ignored because position_weight=0
+            Quat::IDENTITY,
+        );
+        ori_target.position_weight = 0.0;
+        let ori_res = ori_arm
+            .solve_ik_target(ori_target, IkSettings3d::default(), None)
+            .unwrap();
+        assert!(ori_res.converged);
+        assert_eq!(ori_arm.joint_state(1).unwrap().position, 0.0);
     }
 }

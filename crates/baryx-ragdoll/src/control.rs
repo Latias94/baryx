@@ -4,10 +4,10 @@ use alloc::vec::Vec;
 #[cfg(feature = "articulation")]
 use baryx_3d::ArticulationLinkId;
 use baryx_3d::{
-    BodyId, BodyPose3d, JointDesc3d, JointFrame3d, JointId, PhysicsError, Quat, Vec3, World3dCore,
-    WorldPos3,
+    BodyId, BodyPose3d, BodyType, JointDesc3d, JointFrame3d, JointId, PhysicsError, Quat, Vec3,
+    World3dCore, WorldPos3,
 };
-use baryx_foundation::math::{clamp_f32, flush_subnormal_f32, max_f32};
+use baryx_foundation::math::{clamp_f32, flush_subnormal_f32, max_f32, max_f64, sqrt_f64};
 
 use crate::RagdollJointLimits3d;
 use crate::math::{Res, check, finite, rotation, rotvec, timestep};
@@ -356,7 +356,10 @@ impl ClosedLoopEndpoint3d {
         }
     }
 
-    fn world_state<P: WorldPos3>(self, world: &World3dCore<P>) -> Res<(BodyPose3d<P>, Vec3, Vec3)> {
+    fn world_state<P: WorldPos3>(
+        self,
+        world: &World3dCore<P>,
+    ) -> Res<(BodyPose3d<P>, Vec3, Vec3, bool)> {
         match self {
             #[cfg(feature = "articulation")]
             Self::ArticulationLink {
@@ -368,12 +371,15 @@ impl ClosedLoopEndpoint3d {
                 let vel = world.articulation_link_velocity(link)?;
                 let arm = pose.q.rotate(local_anchor);
                 let anchor_pos = pose.p.add_f32(arm);
+                crate::math::validate_position(anchor_pos)?;
                 let anchor_rot = (pose.q * local_rot).normalize().canonical_hemisphere();
                 let anchor_vel = vel.linear + vel.angular.cross(arm);
+                finite(anchor_vel.is_finite() && vel.angular.is_finite())?;
                 Ok((
                     BodyPose3d::new(anchor_pos, anchor_rot),
                     anchor_vel,
                     vel.angular,
+                    true,
                 ))
             }
             Self::RigidBody {
@@ -381,6 +387,11 @@ impl ClosedLoopEndpoint3d {
                 local_anchor,
                 local_rot,
             } => {
+                let ty = world.body_type(body).ok_or(PhysicsError::InvalidHandle)?;
+                let enabled = world
+                    .is_body_enabled(body)
+                    .ok_or(PhysicsError::InvalidHandle)?;
+                check(enabled)?;
                 let pose = world
                     .body_transform(body)
                     .ok_or(PhysicsError::InvalidHandle)?;
@@ -389,27 +400,37 @@ impl ClosedLoopEndpoint3d {
                     .ok_or(PhysicsError::InvalidHandle)?;
                 let arm = pose.q.rotate(local_anchor);
                 let anchor_pos = pose.p.add_f32(arm);
+                crate::math::validate_position(anchor_pos)?;
                 let anchor_rot = (pose.q * local_rot).normalize().canonical_hemisphere();
                 let anchor_vel = world
                     .velocity_at_point(body, anchor_pos)
                     .ok_or(PhysicsError::InvalidHandle)?;
-                Ok((BodyPose3d::new(anchor_pos, anchor_rot), anchor_vel, ang_vel))
+                finite(anchor_vel.is_finite() && ang_vel.is_finite())?;
+                Ok((
+                    BodyPose3d::new(anchor_pos, anchor_rot),
+                    anchor_vel,
+                    ang_vel,
+                    ty == BodyType::Dynamic,
+                ))
             }
         }
     }
 
-    fn inv_mass_along<P: WorldPos3>(
-        &self,
-        world: &World3dCore<P>,
+    fn spatial_response<P: WorldPos3>(
+        self,
+        world: &mut World3dCore<P>,
         anchor_pos: P,
-        axis: Vec3,
-    ) -> f32 {
-        match *self {
+        is_dynamic: bool,
+    ) -> Res<[[f64; 6]; 6]> {
+        if !is_dynamic {
+            return Ok([[0.0; 6]; 6]);
+        }
+        match self {
             #[cfg(feature = "articulation")]
-            Self::ArticulationLink { .. } => 1.0,
-            Self::RigidBody { body, .. } => world
-                .inverse_mass_at_point(body, anchor_pos, axis)
-                .unwrap_or(0.0),
+            Self::ArticulationLink { link, .. } => {
+                world.articulation_link_spatial_response(link, anchor_pos)
+            }
+            Self::RigidBody { body, .. } => rigid_body_spatial_response(world, body, anchor_pos),
         }
     }
 
@@ -419,7 +440,11 @@ impl ClosedLoopEndpoint3d {
         anchor_pos: P,
         linear: Vec3,
         angular: Vec3,
+        is_dynamic: bool,
     ) -> Res {
+        if !is_dynamic || (linear == Vec3::ZERO && angular == Vec3::ZERO) {
+            return Ok(());
+        }
         match self {
             #[cfg(feature = "articulation")]
             Self::ArticulationLink { link, .. } => {
@@ -436,6 +461,187 @@ impl ClosedLoopEndpoint3d {
             }
         }
     }
+}
+
+// Reconstructs the exact 6x6 rigid-body Delassus matrix at `anchor_pos`
+// `[m⁻¹ + [r]×ᵀ I⁻¹ [r]×, -[r]× I⁻¹; I⁻¹ [r]×, I⁻¹]` from `try_inverse_mass_at_point`
+// via polarization and centered spatial differences, zero heap allocations.
+fn rigid_body_spatial_response<P: WorldPos3>(
+    world: &World3dCore<P>,
+    body: BodyId,
+    p: P,
+) -> Res<[[f64; 6]; 6]> {
+    const INV_SQRT2: f32 = core::f32::consts::FRAC_1_SQRT_2;
+    let eval =
+        |pt: P, n: Vec3| -> Res<f64> { Ok(world.try_inverse_mass_at_point(body, pt, n)? as f64) };
+    let mut k = [[0.0f64; 6]; 6];
+
+    // Linear 3x3 block K_ll = m⁻¹ + [r]×ᵀ I⁻¹ [r]×
+    let f_x = eval(p, Vec3::X)?;
+    let f_y = eval(p, Vec3::Y)?;
+    let f_z = eval(p, Vec3::Z)?;
+    let f_xy = eval(p, Vec3::new(INV_SQRT2, INV_SQRT2, 0.0))?;
+    let f_xz = eval(p, Vec3::new(INV_SQRT2, 0.0, INV_SQRT2))?;
+    let f_yz = eval(p, Vec3::new(0.0, INV_SQRT2, INV_SQRT2))?;
+    k[0][0] = f_x;
+    k[1][1] = f_y;
+    k[2][2] = f_z;
+    let k_xy = f_xy - 0.5 * (f_x + f_y);
+    let k_xz = f_xz - 0.5 * (f_x + f_z);
+    let k_yz = f_yz - 0.5 * (f_y + f_z);
+    k[0][1] = k_xy;
+    k[1][0] = k_xy;
+    k[0][2] = k_xz;
+    k[2][0] = k_xz;
+    k[1][2] = k_yz;
+    k[2][1] = k_yz;
+
+    // Centered differences around `p` recover exact world inverse inertia `K_aa = I_w⁻¹`
+    // and cross-coupling `K_la = -[r]× I_w⁻¹` (`d × n` picks the torque direction):
+    //   0.5 * (f(p+d, n) + f(p-d, n)) - f(p, n) = (d × n)ᵀ I_w⁻¹ (d × n)
+    //   0.25 * (f(p+d, n) - f(p-d, n))          = nᵀ K_la (d × n)
+    let diff_pair = |d: Vec3, n: Vec3, f0: f64| -> Res<(f64, f64)> {
+        let fp = eval(p.add_f32(d), n)?;
+        let fm = eval(p.add_f32(-d), n)?;
+        Ok((0.5 * (fp + fm) - f0, 0.25 * (fp - fm)))
+    };
+
+    // d = +Y, n = +Z -> d × n = +X  => (I_xx, K_la[2][0])
+    let (i_xx, kla_20) = diff_pair(Vec3::Y, Vec3::Z, f_z)?;
+    // d = +Z, n = +X -> d × n = +Y  => (I_yy, K_la[0][1])
+    let (i_yy, kla_01) = diff_pair(Vec3::Z, Vec3::X, f_x)?;
+    // d = +X, n = +Y -> d × n = +Z  => (I_zz, K_la[1][2])
+    let (i_zz, kla_12) = diff_pair(Vec3::X, Vec3::Y, f_y)?;
+
+    // Remaining off-diagonal K_la entries:
+    // d = -Z, n = +Y -> d × n = +X  => K_la[1][0]
+    let (_, kla_10) = diff_pair(-Vec3::Z, Vec3::Y, f_y)?;
+    // d = -X, n = +Z -> d × n = +Y  => K_la[2][1]
+    let (_, kla_21) = diff_pair(-Vec3::X, Vec3::Z, f_z)?;
+    // d = -Y, n = +X -> d × n = +Z  => K_la[0][2]
+    let (_, kla_02) = diff_pair(-Vec3::Y, Vec3::X, f_x)?;
+
+    // Off-diagonal I_w⁻¹ entries:
+    // d = (X-Y)/√2, n = Z -> d × n = (-Y-X)/√2 => 0.5*(I_xx + I_yy + 2*I_xy)
+    let (s_xy, _) = diff_pair(Vec3::new(INV_SQRT2, -INV_SQRT2, 0.0), Vec3::Z, f_z)?;
+    // d = (X-Z)/√2, n = Y -> d × n = (Z+X)/√2  => 0.5*(I_xx + I_zz + 2*I_xz)
+    let (s_xz, _) = diff_pair(Vec3::new(INV_SQRT2, 0.0, -INV_SQRT2), Vec3::Y, f_y)?;
+    // d = (Y-Z)/√2, n = X -> d × n = (-Z-Y)/√2 => 0.5*(I_yy + I_zz + 2*I_yz)
+    let (s_yz, _) = diff_pair(Vec3::new(0.0, INV_SQRT2, -INV_SQRT2), Vec3::X, f_x)?;
+
+    let i_xx = if i_xx > 1e-12 { i_xx } else { 0.0 };
+    let i_yy = if i_yy > 1e-12 { i_yy } else { 0.0 };
+    let i_zz = if i_zz > 1e-12 { i_zz } else { 0.0 };
+    let i_xy = if i_xx > 0.0 && i_yy > 0.0 {
+        s_xy - 0.5 * (i_xx + i_yy)
+    } else {
+        0.0
+    };
+    let i_xz = if i_xx > 0.0 && i_zz > 0.0 {
+        s_xz - 0.5 * (i_xx + i_zz)
+    } else {
+        0.0
+    };
+    let i_yz = if i_yy > 0.0 && i_zz > 0.0 {
+        s_yz - 0.5 * (i_yy + i_zz)
+    } else {
+        0.0
+    };
+    k[3][3] = i_xx;
+    k[4][4] = i_yy;
+    k[5][5] = i_zz;
+    k[3][4] = i_xy;
+    k[4][3] = i_xy;
+    k[3][5] = i_xz;
+    k[5][3] = i_xz;
+    k[4][5] = i_yz;
+    k[5][4] = i_yz;
+
+    // Diagonal K_la entries from traceless identity tr(-[r]× I_w⁻¹) = 0 plus two orthogonal pairs:
+    let (_, diff_xy) = diff_pair(Vec3::Z, Vec3::new(INV_SQRT2, INV_SQRT2, 0.0), f_xy)?;
+    let (_, diff_yz) = diff_pair(Vec3::X, Vec3::new(0.0, INV_SQRT2, INV_SQRT2), f_yz)?;
+    let delta_10 = 2.0 * diff_xy + kla_10 - kla_01;
+    let delta_21 = 2.0 * diff_yz + kla_21 - kla_12;
+    let kla_11 = (delta_10 - delta_21) / 3.0;
+    let kla_00 = kla_11 - delta_10;
+    let kla_22 = kla_11 + delta_21;
+
+    let kla = [
+        [kla_00, kla_01, kla_02],
+        [kla_10, kla_11, kla_12],
+        [kla_20, kla_21, kla_22],
+    ];
+    for r in 0..3 {
+        for c in 0..3 {
+            let val = if k[3 + c][3 + c] > 0.0 {
+                kla[r][c]
+            } else {
+                0.0
+            };
+            k[r][3 + c] = val;
+            k[3 + c][r] = val;
+        }
+    }
+    Ok(k)
+}
+
+fn solve_spd<const N: usize>(a: [[f64; N]; N], b: [f64; N]) -> Option<[f64; N]> {
+    let mut l = [[0.0f64; N]; N];
+    for i in 0..N {
+        for j in 0..=i {
+            let mut sum = a[i][j];
+            for k in 0..j {
+                sum -= l[i][k] * l[j][k];
+            }
+            if i == j {
+                if !sum.is_finite() || sum <= 1e-30 {
+                    return None;
+                }
+                l[i][j] = sqrt_f64(sum);
+            } else {
+                l[i][j] = sum / l[j][j];
+            }
+        }
+    }
+    let mut y = [0.0f64; N];
+    for i in 0..N {
+        let mut sum = b[i];
+        for k in 0..i {
+            sum -= l[i][k] * y[k];
+        }
+        y[i] = sum / l[i][i];
+    }
+    let mut x = [0.0f64; N];
+    for i in (0..N).rev() {
+        let mut sum = y[i];
+        for k in (i + 1)..N {
+            sum -= l[k][i] * x[k];
+        }
+        x[i] = sum / l[i][i];
+        if !x[i].is_finite() {
+            return None;
+        }
+    }
+    Some(x)
+}
+
+fn solve_block_3(k: [[f64; 3]; 3], cfm: f64, rhs: [f64; 3], max_impulse: f32) -> Vec3 {
+    let mut a = k;
+    for (i, row) in a.iter_mut().enumerate() {
+        row[i] += cfm;
+    }
+    let sol = solve_spd::<3>(a, rhs).unwrap_or_else(|| {
+        [
+            rhs[0] / (max_f64(k[0][0], 0.0) + cfm),
+            rhs[1] / (max_f64(k[1][1], 0.0) + cfm),
+            rhs[2] / (max_f64(k[2][2], 0.0) + cfm),
+        ]
+    });
+    clamp_vec3_len(
+        Vec3::new(sol[0] as f32, sol[1] as f32, sol[2] as f32),
+        max_impulse,
+    )
+    .flush_subnormal()
 }
 
 /// Ergonomic closed-loop attachment connecting two articulation links or an articulation link
@@ -523,51 +729,170 @@ impl ClosedLoopJoint3d {
     /// timestep `dt`. Returns the current anchor separation in metres.
     pub fn solve<P: WorldPos3>(&self, world: &mut World3dCore<P>, dt: f32) -> Res<f32> {
         timestep(dt)?;
-        let (pose_a, vel_a, ang_a) = self.end_a.world_state(world)?;
-        let (pose_b, vel_b, ang_b) = self.end_b.world_state(world)?;
+        // Reject self-loops on the same body or link before mutating any state.
+        match (self.end_a, self.end_b) {
+            (
+                ClosedLoopEndpoint3d::RigidBody { body: a, .. },
+                ClosedLoopEndpoint3d::RigidBody { body: b, .. },
+            ) if a == b => return Err(PhysicsError::InvalidParameter),
+            #[cfg(feature = "articulation")]
+            (
+                ClosedLoopEndpoint3d::ArticulationLink { link: a, .. },
+                ClosedLoopEndpoint3d::ArticulationLink { link: b, .. },
+            ) if a == b => return Err(PhysicsError::InvalidParameter),
+            _ => (),
+        }
+        // Pre-validate BOTH endpoints before computing or applying any impulse.
+        let (pose_a, vel_a, ang_a, dyn_a) = self.end_a.world_state(world)?;
+        let (pose_b, vel_b, ang_b, dyn_b) = self.end_b.world_state(world)?;
         let err_p = pose_b.p.sub_to_f32(pose_a.p);
-        let rel_v = vel_b - vel_a;
-        let lin_imp =
-            if self.max_force > 0.0 && (self.linear_stiffness > 0.0 || self.linear_damping > 0.0) {
-                let k = self.linear_stiffness;
-                let c = self.linear_damping;
-                let denom_kc = c + dt * k;
-                let cfm = 1.0 / (dt * denom_kc);
-                let bias_rate = k / denom_kc;
-                let axes = [Vec3::X, Vec3::Y, Vec3::Z];
-                let mut imp = Vec3::ZERO;
-                for axis in axes {
-                    let inv_m = self.end_a.inv_mass_along(world, pose_a.p, axis)
-                        + self.end_b.inv_mass_along(world, pose_b.p, axis);
-                    let v_err = rel_v.dot(axis) + bias_rate * err_p.dot(axis);
-                    let j = v_err / (inv_m + cfm);
-                    imp += axis * j;
+        finite(err_p.is_finite())?;
+        if !dyn_a && !dyn_b {
+            return Ok(err_p.length());
+        }
+
+        let lin_active =
+            self.max_force > 0.0 && (self.linear_stiffness > 0.0 || self.linear_damping > 0.0);
+        let ang_active =
+            self.max_torque > 0.0 && (self.angular_stiffness > 0.0 || self.angular_damping > 0.0);
+        if !lin_active && !ang_active {
+            return Ok(err_p.length());
+        }
+
+        let dt64 = dt as f64;
+        #[cfg(feature = "articulation")]
+        let same_tree_pair = match (self.end_a, self.end_b) {
+            (
+                ClosedLoopEndpoint3d::ArticulationLink { link: la, .. },
+                ClosedLoopEndpoint3d::ArticulationLink { link: lb, .. },
+            ) => {
+                // Probe paired response when both links belong to the same tree.
+                match world.articulation_paired_spatial_response(la, pose_a.p, lb, pose_b.p) {
+                    Ok(k_paired) => Some((la, lb, k_paired)),
+                    Err(PhysicsError::InvalidParameter) => None,
+                    Err(err) => return Err(err),
                 }
-                clamp_vec3_len(imp, self.max_force * dt).flush_subnormal()
-            } else {
-                Vec3::ZERO
-            };
-        let ang_imp = if self.max_torque > 0.0
-            && (self.angular_stiffness > 0.0 || self.angular_damping > 0.0)
-        {
-            let err_q = rotvec(pose_b.q * pose_a.q.conjugate());
-            let rel_w = ang_b - ang_a;
-            let k = self.angular_stiffness;
-            let c = self.angular_damping;
-            let denom_kc = c + dt * k;
-            let cfm = 1.0 / (dt * denom_kc);
-            let bias_rate = k / denom_kc;
-            let w_err = rel_w + err_q * bias_rate;
-            let imp = w_err * (1.0 / (2.0 + cfm));
-            clamp_vec3_len(imp, self.max_torque * dt).flush_subnormal()
-        } else {
-            Vec3::ZERO
+            }
+            _ => None,
         };
+        #[cfg(feature = "articulation")]
+        let paired_k = same_tree_pair.map(|(_, _, k_paired)| k_paired);
+        #[cfg(not(feature = "articulation"))]
+        let paired_k: Option<[[f64; 6]; 6]> = None;
+        let k_total = if let Some(k_paired) = paired_k {
+            k_paired
+        } else {
+            let k_a = self.end_a.spatial_response(world, pose_a.p, dyn_a)?;
+            let k_b = self.end_b.spatial_response(world, pose_b.p, dyn_b)?;
+            let mut sum = [[0.0f64; 6]; 6];
+            for r in 0..6 {
+                for c in 0..6 {
+                    sum[r][c] = k_a[r][c] + k_b[r][c];
+                }
+            }
+            sum
+        };
+
+        let rel_v = vel_b - vel_a;
+        let rel_w = ang_b - ang_a;
+        let (lin_cfm, rhs_l) = if lin_active {
+            let k = self.linear_stiffness as f64;
+            let c = self.linear_damping as f64;
+            let denom_kc = c + dt64 * k;
+            let cfm = 1.0 / (dt64 * denom_kc);
+            let bias_rate = k / denom_kc;
+            let v_err = [
+                rel_v.x as f64 + bias_rate * err_p.x as f64,
+                rel_v.y as f64 + bias_rate * err_p.y as f64,
+                rel_v.z as f64 + bias_rate * err_p.z as f64,
+            ];
+            (cfm, v_err)
+        } else {
+            (0.0, [0.0; 3])
+        };
+        let (ang_cfm, rhs_a) = if ang_active {
+            let err_q = rotvec(pose_b.q * pose_a.q.conjugate());
+            let k = self.angular_stiffness as f64;
+            let c = self.angular_damping as f64;
+            let denom_kc = c + dt64 * k;
+            let cfm = 1.0 / (dt64 * denom_kc);
+            let bias_rate = k / denom_kc;
+            let w_err = [
+                rel_w.x as f64 + bias_rate * err_q.x as f64,
+                rel_w.y as f64 + bias_rate * err_q.y as f64,
+                rel_w.z as f64 + bias_rate * err_q.z as f64,
+            ];
+            (cfm, w_err)
+        } else {
+            (0.0, [0.0; 3])
+        };
+
+        let max_lin_imp = self.max_force * dt;
+        let max_ang_imp = self.max_torque * dt;
+        let k_ll = [
+            [k_total[0][0], k_total[0][1], k_total[0][2]],
+            [k_total[1][0], k_total[1][1], k_total[1][2]],
+            [k_total[2][0], k_total[2][1], k_total[2][2]],
+        ];
+        let k_aa = [
+            [k_total[3][3], k_total[3][4], k_total[3][5]],
+            [k_total[4][3], k_total[4][4], k_total[4][5]],
+            [k_total[5][3], k_total[5][4], k_total[5][5]],
+        ];
+
+        let (lin_imp, ang_imp) = if lin_active && ang_active {
+            let mut a6 = k_total;
+            for i in 0..3 {
+                a6[i][i] += lin_cfm;
+                a6[3 + i][3 + i] += ang_cfm;
+            }
+            let rhs6 = [rhs_l[0], rhs_l[1], rhs_l[2], rhs_a[0], rhs_a[1], rhs_a[2]];
+            let coupled = solve_spd::<6>(a6, rhs6).and_then(|sol| {
+                let l = Vec3::new(sol[0] as f32, sol[1] as f32, sol[2] as f32);
+                let a = Vec3::new(sol[3] as f32, sol[4] as f32, sol[5] as f32);
+                if l.length_squared() <= max_lin_imp * max_lin_imp
+                    && a.length_squared() <= max_ang_imp * max_ang_imp
+                {
+                    Some((l.flush_subnormal(), a.flush_subnormal()))
+                } else {
+                    None
+                }
+            });
+            if let Some(pair) = coupled {
+                pair
+            } else {
+                // When a cap saturates, solve sequential radially-clamped 3x3 blocks so each
+                // block remains individually passive under pure damping.
+                let l = solve_block_3(k_ll, lin_cfm, rhs_l, max_lin_imp);
+                let l64 = [l.x as f64, l.y as f64, l.z as f64];
+                let mut rhs_a_adj = rhs_a;
+                for r in 0..3 {
+                    for c in 0..3 {
+                        rhs_a_adj[r] -= k_total[3 + r][c] * l64[c];
+                    }
+                }
+                let a = solve_block_3(k_aa, ang_cfm, rhs_a_adj, max_ang_imp);
+                (l, a)
+            }
+        } else if lin_active {
+            (solve_block_3(k_ll, lin_cfm, rhs_l, max_lin_imp), Vec3::ZERO)
+        } else {
+            (Vec3::ZERO, solve_block_3(k_aa, ang_cfm, rhs_a, max_ang_imp))
+        };
+
+        finite(lin_imp.is_finite() && ang_imp.is_finite())?;
         if lin_imp != Vec3::ZERO || ang_imp != Vec3::ZERO {
+            #[cfg(feature = "articulation")]
+            if let Some((la, lb, _)) = same_tree_pair {
+                world.apply_articulation_paired_impulse(
+                    la, pose_a.p, lb, pose_b.p, lin_imp, ang_imp,
+                )?;
+                return Ok(err_p.length());
+            }
             self.end_a
-                .apply_impulse(world, pose_a.p, lin_imp, ang_imp)?;
+                .apply_impulse(world, pose_a.p, lin_imp, ang_imp, dyn_a)?;
             self.end_b
-                .apply_impulse(world, pose_b.p, -lin_imp, -ang_imp)?;
+                .apply_impulse(world, pose_b.p, -lin_imp, -ang_imp, dyn_b)?;
         }
         Ok(err_p.length())
     }

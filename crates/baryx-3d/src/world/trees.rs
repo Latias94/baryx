@@ -10,6 +10,10 @@ impl ArticulationId {
     pub fn solver_owner(self) -> SolverOwner {
         SolverOwner::Articulation(self.0)
     }
+    /// Packs `(index, generation)` into a canonical 64-bit identifier.
+    pub const fn raw(self) -> u64 {
+        ((self.0 as u64) << 32) | (self.1 as u64)
+    }
 }
 /// Link handle. Dense link indices are immutable for the lifetime of their tree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -524,17 +528,8 @@ impl<P: WorldPos3> World3dCore<P> {
         id: ArticulationLinkId,
         value: Option<Drive>,
     ) -> Res {
-        use ArticulationJoint::*;
         let e = self.s.trees.get_mut(id.0)?;
-        e.tree.configure(id.1, |j| {
-            match j {
-                Fixed => return Err(PhysicsError::InvalidParameter),
-                Revolute { drive, .. } | Prismatic { drive, .. } | Spherical { drive, .. } => {
-                    *drive = value
-                }
-            }
-            Ok(())
-        })?;
+        e.tree.set_joint_drive(id.1, value)?;
         e.wake();
         Ok(())
     }
@@ -639,6 +634,200 @@ impl<P: WorldPos3> World3dCore<P> {
             .apply_external_impulse(id.1, p.sub_to_f32(e.origin), linear, angular)?;
         e.wake();
         Ok(())
+    }
+    /// Apply equal-and-opposite internal impulses between two distinct links in the same tree.
+    pub fn apply_articulation_paired_impulse(
+        &mut self,
+        link_a: ArticulationLinkId,
+        p_a: P,
+        link_b: ArticulationLinkId,
+        p_b: P,
+        linear: Vec3,
+        angular: Vec3,
+    ) -> Res {
+        check(link_a.0 == link_b.0)?;
+        let e = self.s.trees.get_mut(link_a.0)?;
+        let origin = e.origin;
+        e.tree.apply_paired_impulse(
+            link_a.1,
+            p_a.sub_to_f32(origin),
+            link_b.1,
+            p_b.sub_to_f32(origin),
+            linear,
+            angular,
+        )?;
+        e.wake();
+        Ok(())
+    }
+    /// Directional inverse effective mass of an articulation link along `unit_dir` at `world_point`.
+    pub fn articulation_link_impulse_response(
+        &mut self,
+        id: ArticulationLinkId,
+        world_point: P,
+        unit_dir: Vec3,
+    ) -> Res<f32> {
+        finite(valid_pos(world_point))?;
+        let e = self.s.trees.get_mut(id.0)?;
+        e.tree
+            .link_impulse_response(id.1, world_point.sub_to_f32(e.origin), unit_dir)
+    }
+    /// Rotational inverse effective inertia of an articulation link around `unit_axis`.
+    pub fn articulation_link_angular_response(
+        &mut self,
+        id: ArticulationLinkId,
+        unit_axis: Vec3,
+    ) -> Res<f32> {
+        finite(unit_axis.is_finite())?;
+        check(abs_f32(unit_axis.length_squared() - 1.) <= 1e-5)?;
+        let e = self.s.trees.get_mut(id.0)?;
+        Ok(max_zero_f32(e.tree.angular_response(id.1, unit_axis)?))
+    }
+    /// Exact 6x6 symmetric positive-semidefinite inverse mass/inertia matrix at `world_point`
+    /// in linear-first world coordinates `[vx, vy, vz, wx, wy, wz]` per `[px, py, pz, tx, ty, tz]`.
+    pub fn articulation_link_spatial_response(
+        &mut self,
+        id: ArticulationLinkId,
+        world_point: P,
+    ) -> Res<[[f64; 6]; 6]> {
+        finite(valid_pos(world_point))?;
+        let e = self.s.trees.get_mut(id.0)?;
+        e.tree
+            .link_spatial_impulse_response(id.1, world_point.sub_to_f32(e.origin))
+    }
+    /// Paired same-tree directional inverse effective mass `(J_a - J_b) M⁻¹ (J_a - J_b)ᵀ` along `unit_dir`.
+    pub fn articulation_paired_impulse_response(
+        &mut self,
+        link_a: ArticulationLinkId,
+        p_a: P,
+        link_b: ArticulationLinkId,
+        p_b: P,
+        unit_dir: Vec3,
+    ) -> Res<f32> {
+        check(link_a.0 == link_b.0)?;
+        finite(valid_pos(p_a) && valid_pos(p_b))?;
+        let e = self.s.trees.get_mut(link_a.0)?;
+        let origin = e.origin;
+        e.tree.paired_impulse_response(
+            link_a.1,
+            p_a.sub_to_f32(origin),
+            link_b.1,
+            p_b.sub_to_f32(origin),
+            unit_dir,
+        )
+    }
+    /// Paired same-tree rotational inverse effective inertia around `unit_axis`.
+    pub fn articulation_paired_angular_response(
+        &mut self,
+        link_a: ArticulationLinkId,
+        link_b: ArticulationLinkId,
+        unit_axis: Vec3,
+    ) -> Res<f32> {
+        check(link_a.0 == link_b.0)?;
+        finite(unit_axis.is_finite())?;
+        check(abs_f32(unit_axis.length_squared() - 1.) <= 1e-5)?;
+        let e = self.s.trees.get_mut(link_a.0)?;
+        e.tree
+            .paired_angular_response(link_a.1, link_b.1, unit_axis)
+    }
+    /// Paired same-tree 6x6 symmetric positive-semidefinite inverse mass/inertia matrix in
+    /// linear-first world coordinates `[vx, vy, vz, wx, wy, wz]` per `[px, py, pz, tx, ty, tz]`.
+    pub fn articulation_paired_spatial_response(
+        &mut self,
+        link_a: ArticulationLinkId,
+        p_a: P,
+        link_b: ArticulationLinkId,
+        p_b: P,
+    ) -> Res<[[f64; 6]; 6]> {
+        check(link_a.0 == link_b.0)?;
+        finite(valid_pos(p_a) && valid_pos(p_b))?;
+        let e = self.s.trees.get_mut(link_a.0)?;
+        let origin = e.origin;
+        e.tree.paired_spatial_impulse_response(
+            link_a.1,
+            p_a.sub_to_f32(origin),
+            link_b.1,
+            p_b.sub_to_f32(origin),
+        )
+    }
+    /// Read the compliant soft-limit spring-damper descriptor on a child link.
+    pub fn articulation_joint_soft_limit(
+        &self,
+        id: ArticulationLinkId,
+    ) -> Res<ArticulationSoftLimit> {
+        self.s.trees.get(id.0)?.tree.joint_soft_limit(id.1)
+    }
+    /// Configure compliant soft-limit parameters on a child link (clamping overshoot on `HARD`).
+    pub fn set_articulation_joint_soft_limit(
+        &mut self,
+        id: ArticulationLinkId,
+        soft_limit: ArticulationSoftLimit,
+    ) -> Res {
+        let pad = self.s.config.speculative_distance;
+        let e = self.s.trees.get_mut(id.0)?;
+        e.tree.set_joint_soft_limit(id.1, soft_limit)?;
+        e.wake();
+        e.refresh_aabb(pad)
+    }
+    /// Read the native RNEA gravity-compensation fraction on a tree (`0.0..=1.0`).
+    pub fn articulation_gravity_compensation(&self, id: ArticulationId) -> Res<f32> {
+        Ok(self.s.trees.get(id)?.tree.gravity_compensation())
+    }
+    /// Configure the native RNEA gravity-compensation fraction (`0.0..=1.0`) on a tree.
+    pub fn set_articulation_gravity_compensation(
+        &mut self,
+        id: ArticulationId,
+        factor: f32,
+    ) -> Res {
+        let e = self.s.trees.get_mut(id)?;
+        e.tree.set_gravity_compensation(factor)?;
+        e.wake();
+        Ok(())
+    }
+    /// Read the persistent generalized feedforward torque/force vector on a child link.
+    pub fn articulation_joint_feedforward_torque(&self, id: ArticulationLinkId) -> Res<Vec3> {
+        self.s.trees.get(id.0)?.tree.joint_feedforward_torque(id.1)
+    }
+    /// Set a persistent generalized feedforward torque/force on a child link (1-DOF joints use `.x`).
+    pub fn set_articulation_joint_feedforward_torque(
+        &mut self,
+        id: ArticulationLinkId,
+        torque: Vec3,
+    ) -> Res {
+        let e = self.s.trees.get_mut(id.0)?;
+        let prev = e.tree.joint_feedforward_torque(id.1)?;
+        e.tree.set_joint_feedforward_torque(id.1, torque)?;
+        if e.tree.joint_feedforward_torque(id.1)? != prev || torque != Vec3::ZERO {
+            e.wake();
+        }
+        Ok(())
+    }
+    /// Copy a live articulation tree's state and sleep metadata into a reusable scratch buffer.
+    pub fn save_articulation_state(
+        &self,
+        id: ArticulationId,
+        out: &mut ArticulationTree,
+    ) -> Res<(bool, f32)> {
+        let e = self.s.trees.get(id)?;
+        out.copy_state_uniquely_from(&e.tree);
+        Ok((e.sleeping, e.sleep_time))
+    }
+    /// Restore a live articulation tree's state and sleep metadata from a matching snapshot buffer.
+    pub fn restore_articulation_state(
+        &mut self,
+        id: ArticulationId,
+        src: &ArticulationTree,
+        sleeping: bool,
+        sleep_time: f32,
+    ) -> Res {
+        finite(sleep_time.is_finite())?;
+        check(sleep_time >= 0.)?;
+        let pad = self.s.config.speculative_distance;
+        let e = self.s.trees.get_mut(id)?;
+        check(e.tree.link_count() == src.link_count())?;
+        e.tree.copy_state_uniquely_from(src);
+        e.sleeping = sleeping;
+        e.sleep_time = sleep_time;
+        e.refresh_aabb(pad)
     }
 }
 

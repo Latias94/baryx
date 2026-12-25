@@ -1425,3 +1425,810 @@ fn layer6_fifty_cycle_pool_reuse_determinism_rollback_and_f64_25km() {
         );
     }
 }
+
+// ============================================================================
+// Wave 3 Audit Regression Suite (Findings 5, 6, 7, 8)
+// ============================================================================
+
+#[cfg(feature = "articulation")]
+#[test]
+fn audit_f5_closed_loop_real_effective_inertia_passivity_and_kinematic_atomicity() {
+    // 5A: 0.1 kg articulation link & 0.1 kg rigid body with pure damping (k = 0, c > 0)
+    // must be unconditionally passive (never inject kinetic energy), including linear + angular!
+    let mut world = World3d::new();
+    world.set_gravity(Vec3::ZERO).unwrap();
+
+    let light_body = LinkBody::from_diagonal(0.1, Vec3::ZERO, Vec3::splat(0.002));
+    let mut tree = ArticulationTree::new(Base::Floating(light_body), Transform3::IDENTITY).unwrap();
+    let l1 = tree
+        .add_link(
+            0,
+            Transform3 {
+                p: Vec3::new(0.25, 0.0, 0.0),
+                q: Quat::IDENTITY,
+            },
+            light_body,
+            ArticulationJoint::Spherical {
+                swing_limit: None,
+                twist_limit: None,
+                drive: None,
+            },
+            JointState {
+                velocity: Vec3::new(4.0, -3.0, 5.0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    tree.set_base_state(
+        Transform3::IDENTITY,
+        SpatialVec6 {
+            linear: Vec3::new(2.0, -1.5, 1.0),
+            angular: Vec3::new(-2.0, 3.0, 1.5),
+        },
+    )
+    .unwrap();
+    let aid = world.create_articulation(tree).unwrap();
+    let link0 = world.articulation_link(aid, 0).unwrap();
+    let link1 = world.articulation_link(aid, l1).unwrap();
+
+    // Paired same-tree pure damping loop (linear + angular, high damping c = 500)
+    let paired_damp = ClosedLoopJoint3d::new(
+        ClosedLoopEndpoint3d::ArticulationLink {
+            link: link0,
+            local_anchor: Vec3::new(0.1, 0.05, 0.0),
+            local_rot: Quat::IDENTITY,
+        },
+        ClosedLoopEndpoint3d::ArticulationLink {
+            link: link1,
+            local_anchor: Vec3::new(0.15, -0.05, 0.0),
+            local_rot: Quat::IDENTITY,
+        },
+        0.0,
+        500.0,
+        10_000.0,
+        0.0,
+        500.0,
+        10_000.0,
+    )
+    .unwrap();
+
+    let kinetic_tree = |w: &World3d| -> f32 {
+        let mut ke = 0.0f32;
+        for l in [link0, link1] {
+            let v = w.articulation_link_velocity(l).unwrap();
+            ke += 0.5 * 0.1 * v.linear.length_squared() + 0.5 * 0.002 * v.angular.length_squared();
+        }
+        ke
+    };
+    let ke_before = kinetic_tree(&world);
+    assert!(ke_before > 0.05);
+    paired_damp.solve(&mut world, DT).unwrap();
+    let ke_after = kinetic_tree(&world);
+    assert!(
+        ke_after <= ke_before + 1e-5,
+        "paired 0.1 kg pure damping loop injected energy: before={ke_before} after={ke_after}"
+    );
+
+    // 5B: Dynamic articulation link vs Kinematic rigid anchor succeeds atomically and never
+    // modifies the kinematic anchor; Dynamic vs Static anchor also succeeds; invalid second
+    // endpoint leaves first endpoint completely untouched!
+    let kin = world
+        .create_body(BodyDesc3d::kinematic_at(Vec3::new(0.5, 0.0, 0.0)))
+        .unwrap();
+    world
+        .set_body_linear_velocity(kin, Vec3::new(0.0, 1.0, 0.0))
+        .unwrap();
+    let dyn_vs_kin = ClosedLoopJoint3d::new(
+        ClosedLoopEndpoint3d::ArticulationLink {
+            link: link1,
+            local_anchor: Vec3::ZERO,
+            local_rot: Quat::IDENTITY,
+        },
+        ClosedLoopEndpoint3d::RigidBody {
+            body: kin,
+            local_anchor: Vec3::ZERO,
+            local_rot: Quat::IDENTITY,
+        },
+        200.0,
+        50.0,
+        1000.0,
+        50.0,
+        10.0,
+        500.0,
+    )
+    .unwrap();
+    dyn_vs_kin.solve(&mut world, DT).unwrap();
+    assert_eq!(
+        world.body_velocity(kin).unwrap(),
+        (Vec3::new(0.0, 1.0, 0.0), Vec3::ZERO)
+    );
+
+    let stat = world
+        .create_body(BodyDesc3d::static_at(Vec3::new(0.5, 0.2, 0.0)))
+        .unwrap();
+    let dyn_vs_stat = ClosedLoopJoint3d::spherical(
+        ClosedLoopEndpoint3d::ArticulationLink {
+            link: link1,
+            local_anchor: Vec3::ZERO,
+            local_rot: Quat::IDENTITY,
+        },
+        ClosedLoopEndpoint3d::RigidBody {
+            body: stat,
+            local_anchor: Vec3::ZERO,
+            local_rot: Quat::IDENTITY,
+        },
+        200.0,
+        50.0,
+        1000.0,
+    )
+    .unwrap();
+    dyn_vs_stat.solve(&mut world, DT).unwrap();
+
+    // Invalid second endpoint must fail BEFORE mutating endpoint A!
+    let dead = world
+        .create_body(BodyDesc3d::dynamic_at(Vec3::ZERO))
+        .unwrap();
+    world.destroy_body(dead).unwrap();
+    let before_digest = world.state_digest(DigestMode::ExactInternal).unwrap();
+    let broken_loop = ClosedLoopJoint3d::spherical(
+        ClosedLoopEndpoint3d::ArticulationLink {
+            link: link1,
+            local_anchor: Vec3::ZERO,
+            local_rot: Quat::IDENTITY,
+        },
+        ClosedLoopEndpoint3d::RigidBody {
+            body: dead,
+            local_anchor: Vec3::ZERO,
+            local_rot: Quat::IDENTITY,
+        },
+        200.0,
+        50.0,
+        1000.0,
+    )
+    .unwrap();
+    assert_eq!(
+        broken_loop.solve(&mut world, DT),
+        Err(baryx_3d::PhysicsError::InvalidHandle)
+    );
+    assert_eq!(
+        world.state_digest(DigestMode::ExactInternal).unwrap(),
+        before_digest
+    );
+}
+
+#[cfg(feature = "articulation")]
+#[test]
+fn audit_f6_articulated_per_bone_grav_comp_native_feedforward_and_transactional_step() {
+    let mut world = World3d::new();
+    let asset = RagdollAsset3d::humanoid_preset().unwrap();
+    // Pitch the skeleton forward so elbow hinge (local X) has a strong gravitational moment.
+    let origin = BodyPose3d::new(
+        Vec3::new(0.0, 2.0, 0.0),
+        Quat::from_axis_angle(Vec3::X, PI * 0.4),
+    );
+    let local_bind: Vec<_> = asset.bones().iter().map(|b| b.bind_pose).collect();
+
+    let mut bone_controls = vec![BoneControl3d::default(); asset.bones().len()];
+    // Disable gravity compensation on bone 5 ONLY while global gravity_compensation == 1.0
+    // (which equals native_gc == 1.0!).
+    bone_controls[5].gravity_compensation_scale = 0.0;
+    let mut art = ArticulatedRagdoll3d::spawn_with_control(
+        &mut world,
+        asset.clone(),
+        origin,
+        false,
+        &[],
+        &[],
+        PhysicsControlSettings3d {
+            enabled: true,
+            gravity_compensation: 1.0,
+            world_controls: vec![WorldSpaceControl3d::upright_pelvis()],
+            bone_controls,
+        },
+    )
+    .unwrap();
+
+    // Use max_torque = 0.0 to prove native feedforward handles per-bone gravity compensation
+    // without ever hijacking target_vel or overriding max_torque = 0!
+    let zero_gains = RagdollDrive3d {
+        stiffness: 0.0,
+        damping: 0.0,
+        max_torque: 0.0,
+    };
+    art.prepare_control(&mut world, &local_bind, zero_gains, DT)
+        .unwrap();
+    // All drives must remain None (max_torque = 0 respected!).
+    for &link in art.link_ids().iter().skip(1) {
+        assert_eq!(world.articulation_joint_drive(link).unwrap(), None);
+    }
+    // Bone 5 must have non-zero native feedforward torque cancelling native gravity comp,
+    // while bone 6 (bone_scale = 1.0 == native_gc) has exact zero feedforward!
+    assert_eq!(
+        world
+            .articulation_joint_feedforward_torque(art.link_ids()[6])
+            .unwrap(),
+        Vec3::ZERO
+    );
+    let ff5 = world
+        .articulation_joint_feedforward_torque(art.link_ids()[5])
+        .unwrap();
+    assert!(
+        ff5.length() > 1e-4,
+        "expected non-zero residual feedforward torque on bone 5, got {ff5:?}"
+    );
+
+    // Transactional step_control rollback: fail via NaN in local_targets / invalid dt
+    // and confirm drives, feedforward, world-control impulses, and hit_reaction all roll back!
+    art.apply_hit_reaction(&mut world, 2, Vec3::new(0.0, 0.0, 5.0), 0.7, 0.25)
+        .unwrap();
+    let hit_before = art.hit_reaction();
+    let digest_before = world.state_digest(DigestMode::ExactInternal).unwrap();
+    assert_eq!(
+        art.step_control(&mut world, &local_bind, zero_gains, f32::NAN),
+        Err(baryx_3d::PhysicsError::NonFinite)
+    );
+    assert_eq!(art.hit_reaction(), hit_before);
+    assert_eq!(
+        world.state_digest(DigestMode::ExactInternal).unwrap(),
+        digest_before
+    );
+
+    // Trigger failure inside `world.step` (dt = 100.0 passes `timestep(dt)` <= 1e3, fails world step
+    // or invalid target fails prepare_control): verify full rollback!
+    let mut bad_targets = local_bind.clone();
+    bad_targets.last_mut().unwrap().q.x = f32::NAN;
+    assert_eq!(
+        art.step_control(
+            &mut world,
+            &bad_targets,
+            RagdollDrive3d {
+                stiffness: 100.0,
+                damping: 10.0,
+                max_torque: 50.0,
+            },
+            DT,
+        ),
+        Err(baryx_3d::PhysicsError::NonFinite)
+    );
+    assert_eq!(art.hit_reaction(), hit_before);
+    assert_eq!(
+        world.state_digest(DigestMode::ExactInternal).unwrap(),
+        digest_before
+    );
+}
+
+#[test]
+fn audit_f7_physics_control_rollback_binary_shift_origin_bone_origin_vel_and_atomic_poses() {
+    // 7A: RagdollPool3d controls + world_targets + hit_reaction survive snapshot, binary,
+    // ExactInternal digest, and shift_origin(512.0)!
+    {
+        let mut world = World3d::new();
+        let asset = RagdollAsset3d::humanoid_preset().unwrap();
+        let origin = BodyPose3d::new(Vec3::new(512.0, 2.0, 0.0), Quat::IDENTITY);
+        let poses = bind_poses(&asset, origin);
+        let local_bind: Vec<_> = asset.bones().iter().map(|b| b.bind_pose).collect();
+        let mut pool = RagdollPool3d::new(&mut world, asset.clone(), 1, origin).unwrap();
+        let mode = RagdollMode::ActiveDrive {
+            stiffness: 600.0,
+            damping: 40.0,
+            max_torque: 160.0,
+        };
+        let slot = pool.spawn(&mut world, mode, &poses, &poses, DT).unwrap();
+        pool.set_active_target(slot, &local_bind).unwrap();
+
+        let ctrl_a = PhysicsControlSettings3d {
+            enabled: true,
+            gravity_compensation: 0.9,
+            world_controls: vec![WorldSpaceControl3d {
+                gravity_support: 1.0,
+                ..WorldSpaceControl3d::upright_pelvis()
+            }],
+            bone_controls: Vec::new(),
+        };
+        pool.set_physics_control(slot, ctrl_a.clone()).unwrap();
+        pool.set_world_control_poses(slot, &poses).unwrap();
+
+        // Atomic set_world_control_poses: NaN in last entry must not overwrite earlier targets!
+        let digest_pre_bad = world.state_digest(DigestMode::ExactInternal).unwrap();
+        let mut bad_poses = poses.clone();
+        bad_poses[0].p.x += 10.0;
+        bad_poses.last_mut().unwrap().p.y = f32::NAN;
+        assert_eq!(
+            pool.set_world_control_poses(slot, &bad_poses),
+            Err(baryx_3d::PhysicsError::NonFinite)
+        );
+        assert_eq!(
+            world.state_digest(DigestMode::ExactInternal).unwrap(),
+            digest_pre_bad
+        );
+
+        // Snapshot + mutate controls + restore -> must restore `ctrl_a` and digest identically!
+        let mut snap = World3dSnapshot::default();
+        world.capture_snapshot(&mut snap);
+        let digest_a = world.state_digest(DigestMode::ExactInternal).unwrap();
+
+        pool.set_physics_control(slot, PhysicsControlSettings3d::default())
+            .unwrap();
+        assert_ne!(
+            world.state_digest(DigestMode::ExactInternal).unwrap(),
+            digest_a
+        );
+        world.restore_snapshot(&snap).unwrap();
+        assert_eq!(pool.physics_control(slot), Some(ctrl_a.clone()));
+        assert_eq!(
+            world.state_digest(DigestMode::ExactInternal).unwrap(),
+            digest_a
+        );
+
+        // Binary encode/decode roundtrip into a second pool with same topology!
+        let mut bytes = Vec::new();
+        world.encode_binary_state(&mut bytes).unwrap();
+        let mut world2 = World3d::new();
+        let pool2 = RagdollPool3d::new(&mut world2, asset.clone(), 1, origin).unwrap();
+        world2.decode_binary_state(&bytes).unwrap();
+        assert_eq!(pool2.physics_control(0), Some(ctrl_a.clone()));
+        assert_eq!(
+            world2.state_digest(DigestMode::ExactInternal).unwrap(),
+            digest_a
+        );
+
+        // shift_origin(512.0, 0, 0) shifts world_targets in lockstep -> zero tracking error!
+        world.set_gravity(Vec3::ZERO).unwrap();
+        world.shift_origin(Vec3::new(512.0, 0.0, 0.0)).unwrap();
+        let pelvis_before = world
+            .body_transform(pool.instance(slot).unwrap().body_ids()[0])
+            .unwrap();
+        assert!(pelvis_before.p.x.abs() < 1e-4);
+        pool.step(&mut world, DT).unwrap();
+        let pelvis_after = world
+            .body_transform(pool.instance(slot).unwrap().body_ids()[0])
+            .unwrap();
+        assert!(
+            (pelvis_after.p - pelvis_before.p).length() < 1e-4,
+            "shift_origin left unshifted world_targets: before={pelvis_before:?} after={pelvis_after:?}"
+        );
+    }
+
+    // 7B: ArticulatedRagdoll3d controls + world_targets + hit_reaction survive snapshot,
+    // binary, digest, shift_origin(512.0), and atomic set_world_control_poses!
+    #[cfg(feature = "articulation")]
+    {
+        let mut world = World3d::new();
+        world.set_gravity(Vec3::ZERO).unwrap();
+        let asset = RagdollAsset3d::humanoid_preset().unwrap();
+        let origin = BodyPose3d::new(Vec3::new(512.0, 2.0, 0.0), Quat::IDENTITY);
+        let poses = bind_poses(&asset, origin);
+        let local_bind: Vec<_> = asset.bones().iter().map(|b| b.bind_pose).collect();
+        let ctrl = PhysicsControlSettings3d {
+            enabled: true,
+            gravity_compensation: 0.0,
+            world_controls: vec![WorldSpaceControl3d::upright_pelvis()],
+            bone_controls: Vec::new(),
+        };
+        let mut art = ArticulatedRagdoll3d::spawn_with_control(
+            &mut world,
+            asset.clone(),
+            origin,
+            false,
+            &[],
+            &[],
+            ctrl.clone(),
+        )
+        .unwrap();
+        art.set_world_control_poses(&poses).unwrap();
+
+        let digest0 = world.state_digest(DigestMode::ExactInternal).unwrap();
+        let mut bad_poses = poses.clone();
+        bad_poses[0].p.x += 5.0;
+        bad_poses.last_mut().unwrap().q.w = f32::NAN;
+        assert_eq!(
+            art.set_world_control_poses(&bad_poses),
+            Err(baryx_3d::PhysicsError::NonFinite)
+        );
+        assert_eq!(
+            world.state_digest(DigestMode::ExactInternal).unwrap(),
+            digest0
+        );
+
+        let mut snap = World3dSnapshot::default();
+        world.capture_snapshot(&mut snap);
+        art.set_physics_control(PhysicsControlSettings3d::default())
+            .unwrap();
+        assert_ne!(
+            world.state_digest(DigestMode::ExactInternal).unwrap(),
+            digest0
+        );
+        world.restore_snapshot(&snap).unwrap();
+        assert_eq!(art.physics_control(), ctrl);
+        assert_eq!(
+            world.state_digest(DigestMode::ExactInternal).unwrap(),
+            digest0
+        );
+
+        world.shift_origin(Vec3::new(512.0, 0.0, 0.0)).unwrap();
+        let p0 = world.articulation_link_pose(art.link_ids()[0]).unwrap().p;
+        assert!(p0.x.abs() < 1e-4);
+        let gains = RagdollDrive3d {
+            stiffness: 200.0,
+            damping: 20.0,
+            max_torque: 100.0,
+        };
+        art.step_control(&mut world, &local_bind, gains, DT)
+            .unwrap();
+        let p1 = world.articulation_link_pose(art.link_ids()[0]).unwrap().p;
+        assert!(
+            (p1 - p0).length() < 1e-4,
+            "ArticulatedRagdoll3d shift_origin left unshifted world_targets: p0={p0:?} p1={p1:?}"
+        );
+    }
+
+    // 7B-f64: f64 shift_origin(512.0) on BOTH RagdollPool3dF64 and ArticulatedRagdoll3d!
+    #[cfg(feature = "f64-world")]
+    {
+        let mut world = World3dF64::new();
+        world.set_gravity(Vec3::ZERO).unwrap();
+        let asset = RagdollAsset3d::humanoid_preset().unwrap();
+        let origin = BodyPose3d::new(DVec3::new(1024.0, 2.0, -512.0), Quat::IDENTITY);
+        let mut poses = vec![origin; asset.bones().len()];
+        asset.write_bind_poses(origin, &mut poses).unwrap();
+        let local_bind: Vec<_> = asset.bones().iter().map(|b| b.bind_pose).collect();
+        let mut pool: RagdollPool3dF64 =
+            RagdollPool3dF64::new(&mut world, asset.clone(), 1, origin).unwrap();
+        let slot = pool
+            .spawn(
+                &mut world,
+                RagdollMode::ActiveDrive {
+                    stiffness: 600.0,
+                    damping: 40.0,
+                    max_torque: 160.0,
+                },
+                &poses,
+                &poses,
+                DT,
+            )
+            .unwrap();
+        pool.set_active_target(slot, &local_bind).unwrap();
+        pool.set_physics_control(
+            slot,
+            PhysicsControlSettings3d {
+                enabled: true,
+                gravity_compensation: 0.0,
+                world_controls: vec![WorldSpaceControl3d::upright_pelvis()],
+                bone_controls: Vec::new(),
+            },
+        )
+        .unwrap();
+        pool.set_world_control_poses(slot, &poses).unwrap();
+
+        #[cfg(feature = "articulation")]
+        let mut art = {
+            let art_origin = BodyPose3d::new(DVec3::new(1028.0, 2.0, -512.0), Quat::IDENTITY);
+            let mut art_poses = vec![art_origin; asset.bones().len()];
+            asset.write_bind_poses(art_origin, &mut art_poses).unwrap();
+            let mut a = ArticulatedRagdoll3d::spawn_with_control(
+                &mut world,
+                asset.clone(),
+                art_origin,
+                false,
+                &[],
+                &[],
+                PhysicsControlSettings3d {
+                    enabled: true,
+                    gravity_compensation: 0.0,
+                    world_controls: vec![WorldSpaceControl3d::upright_pelvis()],
+                    bone_controls: Vec::new(),
+                },
+            )
+            .unwrap();
+            a.set_world_control_poses(&art_poses).unwrap();
+            a
+        };
+
+        world.shift_origin(DVec3::new(512.0, 0.0, -512.0)).unwrap();
+        let p_pool_before = world
+            .body_transform(pool.instance(slot).unwrap().body_ids()[0])
+            .unwrap()
+            .p;
+        #[cfg(feature = "articulation")]
+        let p_art_before = world.articulation_link_pose(art.link_ids()[0]).unwrap().p;
+
+        pool.prepare_step(&mut world, DT).unwrap();
+        #[cfg(feature = "articulation")]
+        art.prepare_control(
+            &mut world,
+            &local_bind,
+            RagdollDrive3d {
+                stiffness: 200.0,
+                damping: 20.0,
+                max_torque: 100.0,
+            },
+            DT,
+        )
+        .unwrap();
+        world.step(DT).unwrap();
+
+        let p_pool_after = world
+            .body_transform(pool.instance(slot).unwrap().body_ids()[0])
+            .unwrap()
+            .p;
+        assert!(p_pool_after.sub_to_f32(p_pool_before).length() < 1e-4);
+        #[cfg(feature = "articulation")]
+        {
+            let p_art_after = world.articulation_link_pose(art.link_ids()[0]).unwrap().p;
+            assert!(p_art_after.sub_to_f32(p_art_before).length() < 1e-4);
+        }
+    }
+
+    // 7C: Bone with non-zero COM offset spinning purely around COM (v_com == 0, v_origin != 0)
+    // under pure world-space linear damping (k = 0, c > 0) must strictly lose kinetic energy!
+    {
+        let mut world = World3d::new();
+        world.set_gravity(Vec3::ZERO).unwrap();
+        let mut root = RagdollAsset3d::humanoid_preset().unwrap().bones()[0].clone();
+        root.shape_local_pose = Transform3 {
+            p: Vec3::new(0.5, 0.0, 0.0), // COM offset 0.5 m from bone origin
+            q: Quat::IDENTITY,
+        };
+        let asset = RagdollAsset3d::new(vec![root], &[]).unwrap();
+        let origin = BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY);
+        let poses = [origin];
+        let mut pool = RagdollPool3d::new(&mut world, asset.clone(), 1, origin).unwrap();
+        let slot = pool
+            .spawn(&mut world, RagdollMode::Dynamic, &poses, &poses, DT)
+            .unwrap();
+        pool.set_physics_control(
+            slot,
+            PhysicsControlSettings3d {
+                enabled: true,
+                gravity_compensation: 0.0,
+                world_controls: vec![WorldSpaceControl3d {
+                    bone_index: 0,
+                    linear_stiffness: Vec3::ZERO,
+                    linear_damping: Vec3::splat(20.0),
+                    max_force: 1000.0,
+                    angular_stiffness: 0.0,
+                    angular_damping: 0.0,
+                    max_torque: 0.0,
+                    gravity_support: 0.0,
+                }],
+                bone_controls: Vec::new(),
+            },
+        )
+        .unwrap();
+        let body = pool.instance(slot).unwrap().body_ids()[0];
+        let m = asset.mass_properties()[0];
+        // Pure spin around COM: v_com == 0, w == (0, 0, 4) -> v_origin = w x (-0.5, 0, 0) = (0, -2, 0).
+        world
+            .set_body_velocity(body, Vec3::ZERO, Vec3::new(0.0, 0.0, 4.0))
+            .unwrap();
+        let ke = |w: &World3d| -> f32 {
+            let (v, omega) = w.body_velocity(body).unwrap();
+            let q = w.body_transform(body).unwrap().q;
+            let wl = q.inv_rotate(omega);
+            0.5 * (m.mass * v.length_squared() + wl.dot(m.inertia.mul_vec3(wl)))
+        };
+        let ke0 = ke(&world);
+        pool.step(&mut world, DT).unwrap();
+        let ke1 = ke(&world);
+        assert!(
+            ke1 < ke0,
+            "pure world-space linear damping at bone origin failed to dissipate spin energy: ke0={ke0} ke1={ke1}"
+        );
+    }
+}
+
+#[test]
+fn audit_f8_pool_atomicity_autobreak_braces_subtree_root_and_respawn_parity() {
+    use baryx_ragdoll::AdditionalJointDesc3d;
+
+    // 8A: Auto-break destroys cross-cut additional_joints (shoulder brace), park->respawn
+    // restores priority-sorted braces with extra_solver_iterations = 4 AND resets limb break
+    // thresholds to asset defaults (None, None)!
+    {
+        let raw = RagdollAsset3d::humanoid_preset().unwrap();
+        let pivot = raw.bind_poses()[2].p;
+        let brace = AdditionalJointDesc3d {
+            bone_a: 4,
+            bone_b: 6,
+            frame: JointFrame3d {
+                local_anchor_a: pivot - raw.bind_poses()[4].p,
+                local_anchor_b: pivot - raw.bind_poses()[6].p,
+                ..Default::default()
+            },
+            limits: RagdollJointLimits3d::SwingTwist {
+                swing: PI,
+                twist: (-PI, PI),
+            },
+        };
+        let asset = raw
+            .with_additional_joints(&[brace])
+            .unwrap()
+            .calculate_constraint_priorities(0)
+            .unwrap();
+        let mut world = World3d::new();
+        let origin = BodyPose3d::new(Vec3::new(0.0, 2.0, 0.0), Quat::IDENTITY);
+        let poses = bind_poses(&asset, origin);
+        let mut pool = RagdollPool3d::new(&mut world, asset.clone(), 1, origin).unwrap();
+        let slot = pool
+            .spawn(&mut world, RagdollMode::Dynamic, &poses, &poses, DT)
+            .unwrap();
+        let brace_idx = asset.bones().len() - 1;
+        assert!(
+            pool.instance(slot)
+                .unwrap()
+                .live_joint_id(brace_idx)
+                .is_some()
+        );
+
+        // Set break threshold on bone 4 (left upper arm) and break it via impulse.
+        pool.set_limb_break_thresholds(&mut world, slot, 4, Some(40.0), Some(10.0))
+            .unwrap();
+        // Also set break threshold on bone 6 (right upper arm) WITHOUT breaking it, to verify
+        // activate resets unbroken thresholds too!
+        pool.set_limb_break_thresholds(&mut world, slot, 6, Some(999.0), Some(999.0))
+            .unwrap();
+
+        let left_arm = pool.instance(slot).unwrap().body_ids()[4];
+        world
+            .apply_impulse(left_arm, Vec3::new(-45.0, 0.0, 0.0))
+            .unwrap();
+        for _ in 0..8 {
+            pool.step(&mut world, DT).unwrap();
+        }
+        assert_eq!(pool.is_limb_detached(slot, 4), Some(true));
+        // Cross-cut shoulder brace (4 <-> 6) MUST be destroyed automatically!
+        assert!(
+            pool.instance(slot)
+                .unwrap()
+                .live_joint_id(brace_idx)
+                .is_none(),
+            "auto-break left cross-cut shoulder brace alive"
+        );
+
+        // Park -> respawn restores brace with extra_solver_iterations = 4 AND clears bone 6 thresholds!
+        pool.park(&mut world, slot).unwrap();
+        pool.spawn(&mut world, RagdollMode::Dynamic, &poses, &poses, DT)
+            .unwrap();
+        let restored_brace = pool
+            .instance(slot)
+            .unwrap()
+            .live_joint_id(brace_idx)
+            .expect("brace must be restored on respawn");
+        assert_eq!(
+            world
+                .joint_desc(restored_brace)
+                .unwrap()
+                .extra_solver_iterations,
+            4
+        );
+        let j6 = pool.instance(slot).unwrap().live_joint_id(5).unwrap();
+        let d6 = world.joint_desc(j6).unwrap();
+        assert_eq!(d6.break_force, None);
+        assert_eq!(d6.break_torque, None);
+    }
+
+    // 8B: set_subtree_mode(slot, 0, mode) delegates to set_mode and syncs uniform mode.
+    {
+        let mut world = World3d::new();
+        let asset = RagdollAsset3d::humanoid_preset().unwrap();
+        let origin = BodyPose3d::new(Vec3::Y * 2.0, Quat::IDENTITY);
+        let poses = bind_poses(&asset, origin);
+        let mut pool = RagdollPool3d::new(&mut world, asset, 1, origin).unwrap();
+        let slot = pool
+            .spawn(&mut world, RagdollMode::Kinematic, &poses, &poses, DT)
+            .unwrap();
+        pool.set_subtree_mode(&mut world, slot, 1, RagdollMode::Dynamic)
+            .unwrap();
+        assert!(pool.instance(slot).unwrap().is_partial());
+        pool.set_subtree_mode(&mut world, slot, 0, RagdollMode::Dynamic)
+            .unwrap();
+        assert_eq!(pool.instance(slot).unwrap().mode(), RagdollMode::Dynamic);
+        assert!(!pool.instance(slot).unwrap().is_partial());
+    }
+
+    // 8C: Failed prepare_step rolls back SlotState (hit_reaction, detached, live_joints, tick) atomically!
+    {
+        let mut world = World3d::new();
+        let asset = RagdollAsset3d::humanoid_preset().unwrap();
+        let origin = BodyPose3d::new(Vec3::Y * 2.0, Quat::IDENTITY);
+        let poses = bind_poses(&asset, origin);
+        let mut pool = RagdollPool3d::new(&mut world, asset, 2, origin).unwrap();
+        pool.activate(&mut world, 0, RagdollMode::Dynamic, &poses, &poses, DT)
+            .unwrap();
+        pool.activate(&mut world, 1, RagdollMode::Dynamic, &poses, &poses, DT)
+            .unwrap();
+        pool.apply_hit_reaction(&mut world, 0, 2, Vec3::new(0.0, 0.0, 10.0), 0.7, 0.25)
+            .unwrap();
+        let hit0_before = pool.hit_reaction(0).unwrap();
+        // Destroy a body in slot 1 so `prepare_step` advances slot 0 then fails on slot 1!
+        let bad_body = pool.instance(1).unwrap().body_ids()[0];
+        world.destroy_body(bad_body).unwrap();
+        let digest_before = world.state_digest(DigestMode::ExactInternal).unwrap();
+        assert_eq!(
+            pool.prepare_step(&mut world, DT),
+            Err(baryx_3d::PhysicsError::InvalidHandle)
+        );
+        assert_eq!(
+            pool.hit_reaction(0).unwrap(),
+            hit0_before,
+            "failed prepare_step leaked slot 0 hit_reaction advance"
+        );
+        assert_eq!(
+            world.state_digest(DigestMode::ExactInternal).unwrap(),
+            digest_before
+        );
+    }
+
+    // 8D: Mid-activate and mid-park CapacityExceeded (tight 1-page CoW budget pinned by snapshot)
+    // rolls back ALL bodies atomically so controller & world never desync!
+    {
+        let mut world = World3d::new();
+        // Create 256 filler bodies so the ragdoll's bodies straddle CoW page 0 and page 1.
+        for i in 0..250 {
+            world
+                .create_body(BodyDesc3d::static_at(Vec3::new(
+                    100.0 + i as f32,
+                    -10.0,
+                    0.0,
+                )))
+                .unwrap();
+        }
+        let asset = RagdollAsset3d::humanoid_preset().unwrap();
+        let origin = BodyPose3d::new(Vec3::Y * 2.0, Quat::IDENTITY);
+        let poses = bind_poses(&asset, origin);
+        let mut pool = RagdollPool3d::new(&mut world, asset, 1, origin).unwrap();
+        // Reserve only 1 spare CoW page while ragdoll spans 2 body pages; capture a snapshot to
+        // share both pages, so migrating body #0 consumes the lone spare page and body #6 fails
+        // with CapacityExceeded!
+        world.reserve_rollback_capacity(280, 64, 64, 1).unwrap();
+        let mut snap = World3dSnapshot::default();
+        world.capture_snapshot(&mut snap);
+        let digest_parked = world.state_digest(DigestMode::ExactInternal).unwrap();
+        assert_eq!(
+            pool.activate(&mut world, 0, RagdollMode::Dynamic, &poses, &poses, DT),
+            Err(baryx_3d::PhysicsError::CapacityExceeded)
+        );
+        assert_eq!(pool.instance(0).unwrap().mode(), RagdollMode::Parked);
+        assert!(
+            pool.instance(0)
+                .unwrap()
+                .body_ids()
+                .iter()
+                .all(|&b| world.is_body_enabled(b) == Some(false)),
+            "failed mid-activate left partial bodies enabled"
+        );
+        assert_eq!(
+            world.state_digest(DigestMode::ExactInternal).unwrap(),
+            digest_parked
+        );
+
+        // Now drop the snapshot, allow 2 spare pages so activate succeeds cleanly, then drop back
+        // to 1 spare page with a fresh snapshot pinning both pages and verify mid-park
+        // CapacityExceeded also rolls back atomically!
+        drop(snap);
+        world.reserve_rollback_capacity(280, 64, 64, 2).unwrap();
+        pool.activate(&mut world, 0, RagdollMode::Dynamic, &poses, &poses, DT)
+            .unwrap();
+        world.reserve_rollback_capacity(280, 64, 64, 1).unwrap();
+        let mut snap_live = World3dSnapshot::default();
+        world.capture_snapshot(&mut snap_live);
+        let digest_live = world.state_digest(DigestMode::ExactInternal).unwrap();
+        assert_eq!(
+            pool.park(&mut world, 0),
+            Err(baryx_3d::PhysicsError::CapacityExceeded)
+        );
+        assert_eq!(pool.instance(0).unwrap().mode(), RagdollMode::Dynamic);
+        assert!(
+            pool.instance(0)
+                .unwrap()
+                .body_ids()
+                .iter()
+                .all(|&b| world.is_body_enabled(b) == Some(true)),
+            "failed mid-park left partial bodies disabled"
+        );
+        assert_eq!(
+            world.state_digest(DigestMode::ExactInternal).unwrap(),
+            digest_live
+        );
+    }
+}

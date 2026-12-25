@@ -1,35 +1,36 @@
-use alloc::{boxed::Box, vec, vec::Vec};
+use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
 use baryx_3d::{
     AngularLimitRange3d, ArticulationId, ArticulationJoint, ArticulationJointDynamics,
     ArticulationLinkId, ArticulationSoftLimit, ArticulationTree, Base, BodyPose3d,
     CoreCheckpoint3d, DVec3, Drive, IkResult3d, IkSettings3d, IkTarget3d, JointState, LinkBody,
     PhysicsError, Transform3, Vec3, World3dCore, WorldPos3, normalize_angular_limits,
 };
-use baryx_foundation::math::{Mat3, SymMat3, abs_f32, flush_subnormal_f32, max_f32};
+use baryx_foundation::hash::CanonicalHasher;
+use baryx_foundation::math::{Mat3, SymMat3, abs_f32, flush_subnormal_f32};
 
 use crate::control::{HitReactionBlend3d, PhysicsControlSettings3d};
 use crate::math::{
     Res, check, clamp_angle, compose, finite, read_poses, rotation, timestep, transform,
     validate_position,
 };
+use crate::state::{ArticulatedControlState, ArticulatedExtension};
 use crate::{RagdollAsset3d, RagdollBoneDesc3d, RagdollDrive3d, RagdollJointLimits3d};
 
 /// A floating-base Featherstone ragdoll compiled from the same asset as an impulse pool.
 ///
-/// The world owns generalized coordinates, motor targets, and collider state, so its normal
-/// snapshots and digests cover the whole tree. Create the tree before taking snapshots you
-/// intend to replay through this handle. Parked pooling is specific to the impulse backend.
+/// The world owns generalized coordinates, motor targets, collider state, and the registered
+/// control rollback extension (`controls`, `world_targets`, and `hit_reaction`), so world
+/// snapshots, binary frames, `ExactInternal` digests, and `shift_origin` cover the entire
+/// articulated controller deterministically. Parked pooling is specific to the impulse backend.
 pub struct ArticulatedRagdoll3d {
     asset: RagdollAsset3d,
     id: ArticulationId,
     links: Box<[ArticulationLinkId]>,
     bone_in_link: Vec<Transform3>,
     shadow: ArticulationTree,
+    rollback_tree: ArticulationTree,
     tau_scratch: Vec<f32>,
-    control: PhysicsControlSettings3d,
-    world_targets: Vec<(BodyPose3d<DVec3>, Vec3, Vec3)>,
-    hit_reaction: HitReactionBlend3d,
-    native_gravity_compensation: f32,
+    state: Arc<ArticulatedControlState>,
 }
 
 impl ArticulatedRagdoll3d {
@@ -171,18 +172,24 @@ impl ArticulatedRagdoll3d {
         }
 
         let shadow = tree.clone();
+        let rollback_tree = tree.clone();
         let tau_scratch = vec![0.0f32; shadow.dof_count()];
         let mut bind_p = vec![origin; bones.len()];
         asset.write_bind_poses(origin, &mut bind_p)?;
-        let world_targets = bind_p
-            .into_iter()
-            .map(|p| (BodyPose3d::new(p.p.to_dvec3(), p.q), Vec3::ZERO, Vec3::ZERO))
-            .collect();
+        let state = Arc::new(ArticulatedControlState::new(&bind_p, &control)?);
+        let is_f64 = core::mem::size_of::<P>() == core::mem::size_of::<DVec3>();
 
         let (id, links) =
             world.try_core_transaction(&mut CoreCheckpoint3d::default(), |world| {
                 let id = world.create_articulation_at(tree, origin.p)?;
                 let links = attach_colliders(world, id, bones, &bone_in_link)?;
+                let topology = articulated_topology_digest(&asset, id)?;
+                world.register_extension(Box::new(ArticulatedExtension {
+                    id: articulated_extension_id(id),
+                    topology,
+                    state: state.clone(),
+                    is_f64,
+                }))?;
                 Ok((id, links))
             })?;
         Ok(Self {
@@ -191,11 +198,9 @@ impl ArticulatedRagdoll3d {
             links,
             bone_in_link,
             shadow,
+            rollback_tree,
             tau_scratch,
-            control,
-            world_targets,
-            hit_reaction: HitReactionBlend3d::default(),
-            native_gravity_compensation,
+            state,
         })
     }
 
@@ -220,13 +225,13 @@ impl ArticulatedRagdoll3d {
 
     /// Updates dual-space [`PhysicsControlSettings3d`] for this articulated ragdoll.
     pub fn set_physics_control(&mut self, settings: PhysicsControlSettings3d) -> Res {
-        self.control = settings.validated(self.links.len())?;
-        Ok(())
+        let validated = settings.validated(self.links.len())?;
+        self.state.lock().control().set_settings(&validated)
     }
 
-    /// Borrows the active [`PhysicsControlSettings3d`].
-    pub fn physics_control(&self) -> &PhysicsControlSettings3d {
-        &self.control
+    /// Reads the rollback-authoritative [`PhysicsControlSettings3d`] for this articulated ragdoll.
+    pub fn physics_control(&self) -> PhysicsControlSettings3d {
+        self.state.lock().control().to_settings()
     }
 
     /// Updates the desired world-space pose and velocity for a controlled bone without allocating.
@@ -237,34 +242,22 @@ impl ArticulatedRagdoll3d {
         linear_vel: Vec3,
         angular_vel: Vec3,
     ) -> Res {
-        let dst = self
-            .world_targets
-            .get_mut(bone_index)
-            .ok_or(PhysicsError::InvalidParameter)?;
-        validate_position(pose.p)?;
-        let q = rotation(pose.q)?;
-        finite(linear_vel.is_finite() && angular_vel.is_finite())?;
-        *dst = (
-            BodyPose3d::new(pose.p.to_dvec3(), q),
-            linear_vel.flush_subnormal(),
-            angular_vel.flush_subnormal(),
-        );
-        Ok(())
+        self.state.lock().control().set_world_target(
+            bone_index,
+            pose,
+            linear_vel,
+            angular_vel,
+            true,
+        )
     }
 
-    /// Updates all bone world-space control targets from a world-space animation pose slice.
+    /// Atomically validates and updates all bone world-space control targets from a world-space
+    /// animation pose slice. Any invalid pose leaves existing targets untouched.
     pub fn set_world_control_poses<P: WorldPos3>(&mut self, poses: &[BodyPose3d<P>]) -> Res {
-        check(poses.len() == self.world_targets.len())?;
-        for (dst, &pose) in self.world_targets.iter_mut().zip(poses) {
-            validate_position(pose.p)?;
-            let q = rotation(pose.q)?;
-            *dst = (
-                BodyPose3d::new(pose.p.to_dvec3(), q),
-                Vec3::ZERO,
-                Vec3::ZERO,
-            );
-        }
-        Ok(())
+        self.state
+            .lock()
+            .control()
+            .set_world_targets_from_poses(poses, true)
     }
 
     /// Applies an impact impulse to `bone_index` and relaxes stiffness across its subtree,
@@ -296,13 +289,13 @@ impl ArticulatedRagdoll3d {
             impulse.flush_subnormal(),
             Vec3::ZERO,
         )?;
-        self.hit_reaction = hit;
+        self.state.lock().set_hit_reaction(hit);
         Ok(())
     }
 
     /// Returns the currently active localized hit-reaction state.
     pub fn hit_reaction(&self) -> HitReactionBlend3d {
-        self.hit_reaction
+        self.state.lock().hit_reaction()
     }
 
     /// Computes exact RNEA generalized gravity torques `g(q)` into `out_tau` (`len == dof_count`)
@@ -365,10 +358,34 @@ impl ArticulatedRagdoll3d {
         Ok(result)
     }
 
-    /// Publishes dual-space `PhysicsControl` parent-space drives (scaled by [`crate::BoneControl3d`]
-    /// and [`HitReactionBlend3d`]), residual RNEA gravity compensation feedforward, and
-    /// [`crate::WorldSpaceControl3d`] root/chest balance impulses before a world step.
+    /// Atomically publishes dual-space `PhysicsControl` parent-space drives (scaled by
+    /// [`crate::BoneControl3d`] and [`HitReactionBlend3d`]), per-bone residual RNEA gravity
+    /// compensation via native feedforward torques, and [`crate::WorldSpaceControl3d`] root/chest
+    /// balance impulses before a world step.
     pub fn prepare_control<P: WorldPos3>(
+        &mut self,
+        world: &mut World3dCore<P>,
+        local_targets: &[Transform3],
+        base_gains: RagdollDrive3d,
+        dt: f32,
+    ) -> Res {
+        let (was_sleeping, old_sleep_time) =
+            world.save_articulation_state(self.id, &mut self.rollback_tree)?;
+        let old_hit = self.state.lock().hit_reaction();
+        let res = self.prepare_control_inner(world, local_targets, base_gains, dt);
+        if res.is_err() {
+            let _ = world.restore_articulation_state(
+                self.id,
+                &self.rollback_tree,
+                was_sleeping,
+                old_sleep_time,
+            );
+            self.state.lock().set_hit_reaction(old_hit);
+        }
+        res
+    }
+
+    fn prepare_control_inner<P: WorldPos3>(
         &mut self,
         world: &mut World3dCore<P>,
         local_targets: &[Transform3],
@@ -380,32 +397,47 @@ impl ArticulatedRagdoll3d {
         let base_gains = base_gains.validated()?;
         transform(local_targets[0])?;
 
-        let hit = self.hit_reaction;
+        let guard = self.state.lock();
+        let control = guard.control();
+        let ctrl_enabled = control.control_enabled();
+        let base_gc = if ctrl_enabled {
+            control.gravity_compensation()
+        } else {
+            0.0
+        };
+        let mut hit = guard.hit_reaction();
         let hit_active = hit.is_active();
         let hit_stiff = hit.stiffness_scale();
         let hit_damp = hit.damping_scale();
 
-        let residual_gc = if self.control.enabled {
-            self.control.gravity_compensation - self.native_gravity_compensation
-        } else {
-            -self.native_gravity_compensation
-        };
-        let need_rnea = abs_f32(residual_gc) > 1e-6 && world.gravity() != Vec3::ZERO;
+        let gravity = world.gravity();
+        let native_gc = world.articulation_gravity_compensation(self.id)?;
+        let need_rnea = gravity != Vec3::ZERO
+            && (1..self.links.len()).any(|i| {
+                let bone_scale = if ctrl_enabled {
+                    control.bone_control(i).gravity_compensation_scale
+                } else {
+                    0.0
+                };
+                let eff_scale = base_gc * bone_scale - native_gc;
+                abs_f32(eff_scale) > 1e-6
+            });
+        drop(guard);
+
         if need_rnea {
             self.sync_shadow(world)?;
             self.shadow
-                .compute_generalized_gravity_force(world.gravity(), &mut self.tau_scratch)?;
+                .compute_generalized_gravity_force(gravity, &mut self.tau_scratch)?;
         }
 
+        let guard = self.state.lock();
+        let control = guard.control();
         let bones = self.asset.bones();
-        let shadow = &self.shadow;
-        let tau_scratch = &self.tau_scratch;
-        let control = &self.control;
         let targets = bones.iter().enumerate().skip(1).map(|(i, bone)| {
             let joint = bone.joint.ok_or(PhysicsError::InvalidParameter)?;
             let target = joint.sample(None, transform(local_targets[i])?.q, dt);
             let mut g = base_gains;
-            if control.enabled {
+            if ctrl_enabled {
                 let bc = control.bone_control(i);
                 g.stiffness = flush_subnormal_f32(g.stiffness * bc.stiffness_scale);
                 g.damping = flush_subnormal_f32(g.damping * bc.damping_scale);
@@ -427,65 +459,68 @@ impl ArticulatedRagdoll3d {
             } else {
                 (Vec3::ZERO, Some(target.orientation))
             };
-            let mut damping = gains.damping;
-            let mut max_force = gains.max_torque;
-            let mut target_vel = target.velocity;
-            if need_rnea {
-                let (off, n) = shadow.link_dof_range(i)?;
-                let bone_gc = if control.enabled {
-                    residual_gc * control.bone_control(i).gravity_compensation_scale
-                } else {
-                    residual_gc
-                };
-                let tau_vec = match n {
-                    1 => Vec3::X * (tau_scratch[off] * bone_gc),
-                    3 => Vec3::new(
-                        tau_scratch[off] * bone_gc,
-                        tau_scratch[off + 1] * bone_gc,
-                        tau_scratch[off + 2] * bone_gc,
-                    ),
-                    _ => Vec3::ZERO,
-                };
-                if tau_vec != Vec3::ZERO {
-                    if damping <= 1e-4 {
-                        damping = 1e-4;
-                    }
-                    let ff_vel = if is_revolute {
-                        tau_vec * (1.0 / damping)
-                    } else {
-                        let q_cur = shadow.joint_state(i)?.orientation;
-                        q_cur.rotate(tau_vec * (1.0 / damping))
-                    };
-                    target_vel = (target_vel + ff_vel).flush_subnormal();
-                    max_force = max_f32(max_force, tau_vec.length() * 2.0 + 1.0);
-                }
-            }
             Ok(
-                (max_force > 0. && (gains.stiffness > 0. || damping > 0.)).then_some(Drive {
-                    stiffness: gains.stiffness,
-                    damping,
-                    max_force,
-                    target_pos,
-                    target_orientation,
-                    target_vel,
-                }),
+                (gains.max_torque > 0. && (gains.stiffness > 0. || gains.damping > 0.)).then_some(
+                    Drive {
+                        stiffness: gains.stiffness,
+                        damping: gains.damping,
+                        max_force: gains.max_torque,
+                        target_pos,
+                        target_orientation,
+                        target_vel: target.velocity,
+                    },
+                ),
             )
         });
         world.set_articulation_targets(self.id, targets)?;
 
-        if self.control.enabled && !self.control.world_controls.is_empty() {
-            let gravity = world.gravity();
+        // Apply per-link residual RNEA gravity compensation via native feedforward torques
+        // without hijacking drive damping, target_vel, or max_torque caps.
+        for i in 1..self.links.len() {
+            let ff_tau = if need_rnea {
+                let bone_scale = if ctrl_enabled {
+                    control.bone_control(i).gravity_compensation_scale
+                } else {
+                    0.0
+                };
+                let eff_scale = base_gc * bone_scale - native_gc;
+                if abs_f32(eff_scale) > 1e-6 {
+                    let (off, n) = self.shadow.link_dof_range(i)?;
+                    match n {
+                        1 => Vec3::X * flush_subnormal_f32(self.tau_scratch[off] * eff_scale),
+                        3 => Vec3::new(
+                            self.tau_scratch[off] * eff_scale,
+                            self.tau_scratch[off + 1] * eff_scale,
+                            self.tau_scratch[off + 2] * eff_scale,
+                        )
+                        .flush_subnormal(),
+                        _ => Vec3::ZERO,
+                    }
+                } else {
+                    Vec3::ZERO
+                }
+            } else {
+                Vec3::ZERO
+            };
+            if world.articulation_joint_feedforward_torque(self.links[i])? != ff_tau {
+                world.set_articulation_joint_feedforward_torque(self.links[i], ff_tau)?;
+            }
+        }
+
+        if ctrl_enabled && control.world_control_count() > 0 {
             let total_mass: f32 = self.asset.mass_properties().iter().map(|m| m.mass).sum();
-            for ctrl in &self.control.world_controls {
+            let wc_count = control.world_control_count();
+            for wc_idx in 0..wc_count {
+                let ctrl = control.world_control(wc_idx);
                 let idx = ctrl.bone_index;
                 let bone_pose = self.pose(world, idx)?;
                 let link_pose = world.articulation_link_pose(self.links[idx])?;
                 let link_vel = world.articulation_link_velocity(self.links[idx])?;
-                let com_offset_world = bone_pose.q.rotate(self.asset.mass_properties()[idx].center);
-                let com_world = bone_pose.p.add_f32(com_offset_world);
-                let arm_from_link = com_world.sub_to_f32(link_pose.p);
-                let lin_vel = link_vel.linear + link_vel.angular.cross(arm_from_link);
-                let (target_d, target_lin, target_ang) = self.world_targets[idx];
+                // Evaluate PD damping velocity at the bone origin (`v_link + w_link x r_bone`)
+                // so it is work-conjugate to bone-origin position error.
+                let r_bone = bone_pose.p.sub_to_f32(link_pose.p);
+                let lin_vel = link_vel.linear + link_vel.angular.cross(r_bone);
+                let (target_d, target_lin, target_ang) = control.world_target(idx);
                 let target_pose = BodyPose3d::new(P::from_dvec3(target_d.p), target_d.q);
                 let relax_scale = if hit_active && self.asset.is_in_subtree(idx, hit.bone_index) {
                     hit_stiff
@@ -508,7 +543,7 @@ impl ArticulatedRagdoll3d {
                 if lin_imp != Vec3::ZERO || ang_imp != Vec3::ZERO {
                     world.apply_articulation_link_impulse(
                         self.links[idx],
-                        com_world,
+                        bone_pose.p,
                         lin_imp,
                         ang_imp,
                     )?;
@@ -516,12 +551,15 @@ impl ArticulatedRagdoll3d {
             }
         }
         if hit_active {
-            self.hit_reaction.advance(dt);
+            hit.advance(dt);
+            guard.set_hit_reaction(hit);
         }
         Ok(())
     }
 
-    /// Calls [`Self::prepare_control`] and advances the world by `dt`.
+    /// Atomically calls [`Self::prepare_control`] and advances the world by `dt`.
+    /// On any error, rolls back drives, feedforward torques, world-control impulses,
+    /// sleep state, and [`HitReactionBlend3d`] without allocating.
     pub fn step_control<P: WorldPos3>(
         &mut self,
         world: &mut World3dCore<P>,
@@ -529,8 +567,22 @@ impl ArticulatedRagdoll3d {
         base_gains: RagdollDrive3d,
         dt: f32,
     ) -> Res {
-        self.prepare_control(world, local_targets, base_gains, dt)?;
-        world.step(dt)
+        let (was_sleeping, old_sleep_time) =
+            world.save_articulation_state(self.id, &mut self.rollback_tree)?;
+        let old_hit = self.state.lock().hit_reaction();
+        let res = self
+            .prepare_control_inner(world, local_targets, base_gains, dt)
+            .and_then(|()| world.step(dt));
+        if res.is_err() {
+            let _ = world.restore_articulation_state(
+                self.id,
+                &self.rollback_tree,
+                was_sleeping,
+                old_sleep_time,
+            );
+            self.state.lock().set_hit_reaction(old_hit);
+        }
+        res
     }
 
     /// Writes each bone's world transform, not its inboard pivot transform.
@@ -681,6 +733,10 @@ impl ArticulatedRagdoll3d {
             root_vel,
         )?;
         for i in 1..self.links.len() {
+            let sl = world.articulation_joint_soft_limit(self.links[i])?;
+            if self.shadow.joint_soft_limit(i)? != sl {
+                self.shadow.set_joint_soft_limit(i, sl)?;
+            }
             let js = world.articulation_joint_state(self.links[i])?;
             self.shadow.set_joint_state(i, js)?;
         }
@@ -691,6 +747,28 @@ impl ArticulatedRagdoll3d {
         let link = world.articulation_link_pose(self.links[index])?;
         Ok(compose(link, self.bone_in_link[index]))
     }
+}
+
+fn articulated_extension_id(id: ArticulationId) -> u32 {
+    let raw = id.raw();
+    let slot = (raw >> 32) as u32;
+    let generation = raw as u32;
+    0x4152_0000u32
+        .wrapping_add(slot.wrapping_mul(257))
+        .wrapping_add(generation.wrapping_mul(17))
+}
+
+fn articulated_topology_digest(asset: &RagdollAsset3d, id: ArticulationId) -> Res<[u8; 32]> {
+    let mut hash = CanonicalHasher::new("baryx.ragdoll.articulated.v1");
+    hash.push_u64(id.raw());
+    hash.push_u64(asset.bones().len() as u64);
+    for (bone, mass) in asset.bones().iter().zip(asset.mass_properties()) {
+        hash.push_vec3(mass.center)?;
+        hash.push_f32(mass.mass)?;
+        hash.push_vec3(bone.bind_pose.p)?;
+        hash.push_quat(bone.bind_pose.q)?;
+    }
+    Ok(hash.finalize())
 }
 
 fn twist_limits(limits: RagdollJointLimits3d) -> Option<(f32, f32)> {
