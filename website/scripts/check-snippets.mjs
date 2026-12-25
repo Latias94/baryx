@@ -11,7 +11,7 @@ mkdirSync(resolve(dir, 'src'), { recursive: true });
 writeFileSync(resolve(dir, 'Cargo.toml'), [
   '[package]', 'name = "baryx-tutorials"', 'version = "0.0.0"', 'edition = "2024"',
   '[workspace]', '[dependencies]',
-  'baryx = { path = "../../..", features = ["character", "vehicle", "ragdoll", "articulation", "f64-world"] }',
+  'baryx = { path = "../../..", features = ["character", "vehicle", "ragdoll", "softbody", "vhacd", "articulation", "f64-world"] }',
   'verim = { path = "../../../crates/verim" }',
 ].join('\n'));
 const modules = ['#![allow(dead_code)]'];

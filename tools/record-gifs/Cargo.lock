@@ -76,11 +76,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "baryx-softbody"
+version = "0.2.0"
+dependencies = [
+ "baryx-3d",
+ "baryx-core",
+ "baryx-foundation",
+ "baryx-geom3d",
+]
+
+[[package]]
 name = "baryx-vehicle"
 version = "0.2.0"
 dependencies = [
  "baryx-3d",
  "baryx-core",
+ "baryx-foundation",
+ "baryx-geom3d",
+]
+
+[[package]]
+name = "baryx-vhacd"
+version = "0.2.0"
+dependencies = [
  "baryx-foundation",
  "baryx-geom3d",
 ]
@@ -152,7 +170,9 @@ dependencies = [
  "baryx-3d",
  "baryx-character",
  "baryx-ragdoll",
+ "baryx-softbody",
  "baryx-vehicle",
+ "baryx-vhacd",
 ]
 
 [[package]]

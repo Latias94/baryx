@@ -27,6 +27,25 @@
 //! To record checkpoints, set [solver_sets::SolverConfig::enable_determinism_log]
 //! to `true` at runtime. Determinism is always on.
 //!
+//! ## Safety & Unsafe Confinement
+//!
+//! `baryx-core` is one of only two workspace library crates permitted to contain `unsafe`
+//! code (11 of 13 Baryx workspace libraries enforce `#![forbid(unsafe_code)]`). All
+//! `unsafe` code in this crate is mechanically confined by `ci/check_boundaries.py` to
+//! [disjoint]:
+//!
+//! - Graph-colored parallel state gather/scatter (`DisjointBodyStates`, `DisjointColorSlice`)
+//!   downgrades `&mut [T]` to `&[UnsafeCell<T>]` before dispatch and performs raw-pointer-only
+//!   reads/writes—never materializing overlapping `&mut T`—after `DisjointVerifier` proves
+//!   bounds and whole-color dynamic-index uniqueness across all batches.
+//! - Contiguous dense-slice chunking and the lock-free resident thread pool
+//!   (`ResidentThreadPool`) enforce capped atomic chunk claims and strict fork-join
+//!   synchronization before returning control to callers.
+//!
+//! Every `unsafe` block carries a `// SAFETY:` proof (`undocumented_unsafe_blocks` and
+//! `unsafe_op_in_unsafe_fn` are denied), and the module is continuously audited under
+//! `cargo +nightly miri test --locked --lib -p verim -p baryx-core`.
+//!
 //! ## Cargo features
 //!
 //! | Feature | Effect |

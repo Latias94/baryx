@@ -1,0 +1,84 @@
+---
+title: "Binary persistence & netcode"
+description: "Serialize full simulation state in canonical BARYXWLD v1 framing, reconcile client predictions without breaking warm-starts, and recycle CoW snapshots."
+---
+
+Pair two-tier CoW [rollback snapshots](/baryx/determinism/rollback-snapshots/) with canonical `BARYXWLD` v1 binary persistence for late-join synchronization, save games, and non-destructive client-prediction reconciliation.
+
+## Canonical `BARYXWLD` v1 persistence
+
+Both 2D and 3D worlds (`World2d`, `World2dF64`, `World3d`, `World3dF64`) serialize complete authoritative state—including rigid bodies, shapes, joints, sleeping islands, contact warm-starts, generational ID pools, and registered extensions—into a single deterministic `BARYXWLD` v1 frame:
+
+- `world.encode_binary_state(&mut bytes)` writes a canonical little-endian frame starting with magic `b"BARYXWLD"`.
+- `world.decode_binary_state(&bytes)` (or `decode_binary_state_with_limits(&bytes, limits)` for untrusted network payloads) restores the world transactionally; malformed or oversized payloads leave the target world untouched.
+- Decoding into a fresh peer world yields a 0-bit identical `state_digest(DigestMode::ExactInternal)` and bit-exact subsequent stepping.
+
+## Non-destructive client reconciliation
+
+When an authoritative server correction arrives for a predicted body, avoid blanket `set_body_transform` teleports that discard contact warm-start impulses and wake sleeping stacks. Use `world.reconcile_body_state(id, pose, lin_vel, ang_vel, policy)` instead:
+
+| `ReconcileOutcome` | Meaning |
+| --- | --- |
+| `Skipped` | Effective state already matched within sleep/velocity tolerances |
+| `SoftReconciled` | Within `position_snap_threshold` and `rotation_snap_threshold`; preserves contact warm-starts and updates broadphase proxies incrementally |
+| `Teleported` | Exceeded thresholds (or `preserve_warm_start: false`); resets stale contacts cleanly |
+
+Compare a retained snapshot against the live world without restoring it via `snapshot.body_change_flags(&world, id)` (`BodyChangeFlags::{POSE, VELOCITY, SLEEP, TOPOLOGY, CREATED, DESTROYED}`).
+
+## Recycling CoW snapshots in `RollbackRing`
+
+When evicting or truncating speculative branches in a `RollbackRing`, pass `|old| world.recycle_snapshot(old)` to `capture_slot_for_step_with` and `truncate_after_with`. This immediately returns exclusive CoW pages and sleeping slabs to the world's pool while keeping hot buffers warm for zero steady-state allocations.
+
+## Late-join sync & soft reconciliation
+
+```rust
+use baryx::core::rollback::RollbackRing;
+use baryx::core::{BodyChangeFlags, ReconcileOutcome, ReconcilePolicy};
+use baryx::d3::*;
+
+fn main() -> Result<(), PhysicsError> {
+    let mut server = World3d::new();
+    let ball = server.create_body(BodyDesc3d::dynamic_at(Vec3::Y * 2.0))?;
+    server.attach_shape(ball, ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.4)?)))?;
+    for _ in 0..15 {
+        server.step(1.0 / 60.0)?;
+    }
+
+    // Encode authoritative server state and hydrate a late-joining client.
+    let mut bytes = Vec::new();
+    server.encode_binary_state(&mut bytes)?;
+    assert_eq!(&bytes[..8], b"BARYXWLD");
+
+    let mut client = World3d::new();
+    client.decode_binary_state(&bytes)?;
+    assert_eq!(
+        client.state_digest(DigestMode::ExactInternal)?,
+        server.state_digest(DigestMode::ExactInternal)?
+    );
+
+    // Capture into a RollbackRing with CoW page recycling and diff against a stepped state.
+    let mut ring = RollbackRing::<World3dSnapshot>::try_with_capacity(8)?;
+    let slot = ring.capture_slot_for_step_with(client.step_index(), |old| {
+        client.recycle_snapshot(old);
+    });
+    client.capture_snapshot(slot);
+    client.step(1.0 / 60.0)?;
+    let flags = ring.find_step(15).unwrap().body_change_flags(&client, ball);
+    assert!(flags.contains(BodyChangeFlags::POSE));
+
+    // Small authoritative correction preserves contact warm-starts.
+    let pose = client.body_transform(ball).unwrap();
+    let (v, w) = client.body_velocity(ball).unwrap();
+    let outcome = client.reconcile_body_state(
+        ball,
+        BodyPose3d::new(pose.p + Vec3::new(0.02, 0.0, 0.0), pose.q),
+        v,
+        w,
+        ReconcilePolicy::default(),
+    )?;
+    assert_eq!(outcome, ReconcileOutcome::SoftReconciled);
+    Ok(())
+}
+```
+
+See [binary_persistence_and_reconcile.rs](https://github.com/Latias94/baryx/blob/main/examples/binary_persistence_and_reconcile.rs) for the complete late-join, reconciliation, and rewind/replay loop.

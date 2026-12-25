@@ -305,6 +305,143 @@ pub extern "C" fn get_cloth_vertex_coord(index: u32, axis: u32) -> f32 {
     })
 }
 
+#[derive(Clone, Copy)]
+struct TelemetrySnapshot {
+    nonfinite: u32,
+    min_y: f32,
+    max_y: f32,
+    max_radius: f32,
+    max_lin_speed: f32,
+    max_ang_speed: f32,
+}
+
+fn sample_telemetry(d: &mut Demo) -> TelemetrySnapshot {
+    let mut nonfinite = 0u32;
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    let mut max_radius = 0.0_f32;
+    let mut max_lin_speed = 0.0_f32;
+    let mut max_ang_speed = 0.0_f32;
+
+    match &mut d.scene {
+        Scene::Plane(t) => {
+            t.world.visit_bodies(|id, pose| {
+                let finite_pose =
+                    pose.p.is_finite() && pose.q.cos.is_finite() && pose.q.sin.is_finite();
+                if !finite_pose {
+                    nonfinite += 1;
+                    return;
+                }
+                if let Some((v, w)) = t.world.body_velocity(id) {
+                    if !v.is_finite() || !w.is_finite() {
+                        nonfinite += 1;
+                    } else if t.world.body_type(id) == Some(baryx_2d::BodyType::Dynamic) {
+                        max_lin_speed = max_f32(max_lin_speed, v.length());
+                        max_ang_speed = max_f32(max_ang_speed, verim::math::abs_f32(w));
+                    }
+                }
+                if t.world.body_type(id) == Some(baryx_2d::BodyType::Dynamic) {
+                    min_y = verim::math::min_f32(min_y, pose.p.y);
+                    max_y = max_f32(max_y, pose.p.y);
+                    max_radius = max_f32(max_radius, pose.p.length());
+                }
+            });
+        }
+        Scene::Space(s) => {
+            s.world.visit_bodies(|id, pose| {
+                if !pose.p.is_finite() || !pose.q.is_finite() {
+                    nonfinite += 1;
+                    return;
+                }
+                if let Some((v, w)) = s.world.body_velocity(id) {
+                    if !v.is_finite() || !w.is_finite() {
+                        nonfinite += 1;
+                    } else if s.world.body_type(id) == Some(BodyType::Dynamic) {
+                        max_lin_speed = max_f32(max_lin_speed, v.length());
+                        max_ang_speed = max_f32(max_ang_speed, w.length());
+                    }
+                }
+                if s.world.body_type(id) == Some(BodyType::Dynamic) {
+                    min_y = verim::math::min_f32(min_y, pose.p.y);
+                    max_y = max_f32(max_y, pose.p.y);
+                    let r_xz = verim::math::sqrt_f32(pose.p.x * pose.p.x + pose.p.z * pose.p.z);
+                    max_radius = max_f32(max_radius, r_xz);
+                }
+            });
+            if let Some(walker) = &s.walker {
+                let p = walker.actor.position();
+                if !p.is_finite() {
+                    nonfinite += 1;
+                } else {
+                    min_y = verim::math::min_f32(min_y, p.y);
+                    max_y = max_f32(max_y, p.y);
+                    let r_xz = verim::math::sqrt_f32(p.x * p.x + p.z * p.z);
+                    max_radius = max_f32(max_radius, r_xz);
+                }
+            }
+            if let Some(cloth) = &mut s.cloth {
+                for &p in cloth.particle_positions() {
+                    if !p.is_finite() {
+                        nonfinite += 1;
+                    } else {
+                        min_y = verim::math::min_f32(min_y, p.y);
+                        max_y = max_f32(max_y, p.y);
+                        let r_xz = verim::math::sqrt_f32(p.x * p.x + p.z * p.z);
+                        max_radius = max_f32(max_radius, r_xz);
+                    }
+                }
+                for &v in cloth.particle_velocities() {
+                    if !v.is_finite() {
+                        nonfinite += 1;
+                    } else {
+                        max_lin_speed = max_f32(max_lin_speed, v.length());
+                    }
+                }
+            }
+        }
+    }
+
+    if !min_y.is_finite() {
+        min_y = 0.0;
+    }
+    if !max_y.is_finite() {
+        max_y = 0.0;
+    }
+    TelemetrySnapshot {
+        nonfinite,
+        min_y,
+        max_y,
+        max_radius,
+        max_lin_speed,
+        max_ang_speed,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn telemetry_nonfinite_count() -> u32 {
+    read(|d| sample_telemetry(d).nonfinite)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn telemetry_min_body_y() -> f32 {
+    read(|d| sample_telemetry(d).min_y)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn telemetry_max_body_y() -> f32 {
+    read(|d| sample_telemetry(d).max_y)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn telemetry_max_radius_xz() -> f32 {
+    read(|d| sample_telemetry(d).max_radius)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn telemetry_max_lin_speed() -> f32 {
+    read(|d| sample_telemetry(d).max_lin_speed)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn telemetry_max_ang_speed() -> f32 {
+    read(|d| sample_telemetry(d).max_ang_speed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

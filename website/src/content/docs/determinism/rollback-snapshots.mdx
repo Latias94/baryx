@@ -47,4 +47,12 @@ fn main() -> Result<(), PhysicsError> {
 }
 ```
 
-For 2D use `World2dSnapshot`, `try_restore_snapshot` and `canonical_digest`. Rewind host-side inputs, controller state and event deduplication too. Suppress duplicate presentation effects during resimulation. Try [a live rewind](/baryx/showcase/playground/).
+For 2D use `World2dSnapshot`, `try_restore_snapshot` and `canonical_digest`. Rewind host-side inputs, controller state and event deduplication too. Suppress duplicate presentation effects during resimulation.
+
+## CoW recycling, reconciliation, and binary sync
+
+- **Recycle evicted snapshots**: pass `|old| world.recycle_snapshot(old)` to `RollbackRing::capture_slot_for_step_with` and `truncate_after_with` so exclusive CoW pages and sleeping slabs return immediately without heap churn.
+- **Soft client reconciliation**: use `world.reconcile_body_state(id, pose, v, w, ReconcilePolicy::default())` and `snapshot.body_change_flags(&world, id)` to apply small authoritative corrections without clearing contact warm-starts.
+- **Late-join & save/load**: serialize complete world and extension state with `encode_binary_state` / `decode_binary_state` (`BARYXWLD` v1).
+
+Read [Binary persistence & netcode](/baryx/determinism/binary-persistence-and-netcode/) for full details, or try [a live rewind](/baryx/showcase/playground/).

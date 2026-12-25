@@ -79,6 +79,23 @@
 //! assert!(pose.dot(decoded).abs() > 0.99999);
 //! ```
 //!
+//! # Safety & Unsafe Confinement
+//!
+//! `verim` is one of only two workspace library crates permitted to contain `unsafe` code
+//! (11 of 13 Baryx workspace libraries enforce `#![forbid(unsafe_code)]`). All `unsafe`
+//! blocks in `verim` are mechanically restricted by `ci/check_boundaries.py` to two
+//! low-level modules:
+//!
+//! - [simd]: `core::arch` hardware SIMD intrinsics (`Sse2`, `Avx2`, `Neon`, and `Wasm128`)
+//!   backing the safe [simd::Simd] abstraction, alongside the 100% safe portable `Scalar4`
+//!   reference backend.
+//! - [fp_guard]: platform-specific CPU floating-point control register reads/writes
+//!   (x86 MXCSR / AArch64 FPCR) encapsulated behind the RAII [fp_guard::DeterministicFpGuard].
+//!
+//! Every `unsafe` block carries an explicit `// SAFETY:` proof (`undocumented_unsafe_blocks`
+//! and `unsafe_op_in_unsafe_fn` are denied), and the crate is continuously verified under
+//! `cargo +nightly miri test --locked --lib -p verim -p baryx-core`.
+//!
 //! # Cargo features
 //!
 //! | Feature | Effect |

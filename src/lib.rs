@@ -36,6 +36,25 @@
 //! To record checkpoints, set [core::solver_sets::SolverConfig::enable_determinism_log]
 //! to `true` at runtime. Determinism is always on.
 //!
+//! ## Safety & Unsafe Confinement
+//!
+//! Eleven of the thirteen workspace library crates—including this facade, [foundation],
+//! both geometry crates, both physics engines, `baryx-vhacd`, and all four gameplay
+//! extensions—enforce `#![forbid(unsafe_code)]`, checked mechanically in CI by
+//! `ci/check_boundaries.py`.
+//!
+//! Library `unsafe` is strictly confined to two leaf/infrastructure crates:
+//!
+//! - `verim`: `core::arch` hardware SIMD intrinsics (`simd/`) and CPU floating-point
+//!   control register guards (`fp_guard/`).
+//! - [crate::core]: [core::disjoint] for graph-colored disjoint state gather/scatter via
+//!   `&[UnsafeCell<T>]` raw pointers after whole-color uniqueness verification
+//!   (`DisjointVerifier`), plus the lock-free resident thread pool (`ResidentThreadPool`).
+//!
+//! Every `unsafe` block requires a `// SAFETY:` justification (`undocumented_unsafe_blocks`
+//! and `unsafe_op_in_unsafe_fn` are denied workspace-wide), and both confined crates are
+//! continuously audited with `cargo +nightly miri test --locked --lib -p verim -p baryx-core`.
+//!
 //! ## Cargo features
 //!
 //! | Feature | Effect |

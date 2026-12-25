@@ -14,6 +14,8 @@ TITLES = {
     'character-stairs': 'Virtual character', 'tumbler-2d': 'Rotating tumbler',
     'ragdoll-active': 'Pose recovery', 'large-world-f64': 'Precision at 50 km',
     'vehicle-3d': '3D vehicle', 'joints-bridge': 'Revolute bridge',
+    'softbody-cloth': 'SoftBody cloth & volume', 'buoyancy-raft': 'Buoyancy & raft',
+    'breakable-bridge': 'Breakable bridge', 'voxel-vhacd': 'Voxel & VHACD arch',
 }
 W, H, SS = 480, 300, 3
 BG, GRID, EDGE = '#0f172a', '#1d2e46', '#344c68'
@@ -98,7 +100,7 @@ class Canvas:
         self.text(40, 20, TITLES[name], WHITE, 17)
         self.text(345, 21, f'TICK  {int(tick):03}', GREY, 12, 'rm')
         self.text(464, 21, f'BODIES  {int(count):02}', GREY, 12, 'rm')
-        color = RED if 'DIVERGED' in status else MINT
+        color = RED if ('DIVERGED' in status or 'FRACTURED' in status) else MINT
         self.dot((19, 284), 3, color)
         self.text(30, 284, status, color)
         self.line((361, 284), (464, 284), EDGE, 2)
@@ -197,6 +199,42 @@ def render(name, raw, frame, length, pal):
                 shape = i // 12
                 c = EDGE if shape == 0 else GREY if shape in (1, 2) else GOLD if shape >= 10 else CYAN
                 canvas.line(project(a), project(b), c, 1.5)
+    elif name in ('softbody-cloth', 'buoyancy-raft', 'breakable-bridge', 'voxel-vhacd'):
+        ink_map = {
+            '344c68ff': (EDGE, 1.0),
+            'a3b9d3ff': (GREY, 1.3),
+            'f1f5f9ff': (WHITE, 1.6),
+            '39dbffff': (CYAN, 1.5),
+            '45efb5ff': (MINT, 1.5),
+            'ffc55cff': (GOLD, 1.7),
+            'ff796eff': (RED, 2.1),
+        }
+        if name == 'softbody-cloth':
+            def project(p):
+                return 240 + 62 * (p[0] + 0.32 * p[2]), 246 - 62 * (p[1] - 0.16 * p[2])
+            canvas.floor(246)
+        elif name == 'buoyancy-raft':
+            def project(p):
+                return 240 + 54 * (p[0] + 0.30 * p[2]), 188 - 54 * (p[1] - 0.18 * p[2])
+        elif name == 'breakable-bridge':
+            def project(p):
+                return 240 + 44 * (p[0] + 0.25 * p[2]), 248 - 44 * (p[1] - 0.16 * p[2])
+            canvas.floor(248)
+        else:
+            def project(p):
+                return 240 + 46 * (0.78 * p[2] + 0.56 * p[0]), 216 - 46 * (p[1] - 0.24 * p[0] + 0.14 * p[2])
+        for ink, a, b in colored_lines:
+            if ink in ink_map:
+                c, w = ink_map[ink]
+                canvas.line(project(a), project(b), c, w)
+            elif name == 'breakable-bridge':
+                canvas.line(project(a), project(b), MINT, 1.9)
+                canvas.dot(project(b), 2.3, WHITE)
+        for record in records:
+            kind, ink, *coords = record.split()
+            if kind == 'point' and ink in ink_map:
+                c, _ = ink_map[ink]
+                canvas.dot(project(tuple(map(float, coords))), 2.8, c)
     else:
         stairs = name == 'character-stairs'
         scale, x, y = {'pyramid-3d': (35, 236, 243), 'character-stairs': (46, 110, 244),

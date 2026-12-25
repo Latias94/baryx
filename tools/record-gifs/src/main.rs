@@ -4,10 +4,12 @@ use baryx_2d as d2;
 use baryx_3d::prelude::*;
 use baryx_character::{CharacterSettings3d, CharacterVirtual3d, UpdateSettings};
 use baryx_ragdoll::{RagdollAsset3d, RagdollMode, RagdollPool3d};
+use baryx_softbody::{LraDistanceMode, SoftBodyAsset3d, SoftBodyConfig3d, SoftBodyController3d};
 use baryx_vehicle::{
     DifferentialDesc, DifferentialKind, Gear, SteeringSettings, VehicleController3d, VehicleDesc3d,
     VehicleInput, WheelDesc3d,
 };
+use baryx_vhacd::{FillMode, VhacdParams, decompose_mesh};
 use std::io::{self, Write};
 
 mod scenes;
@@ -77,6 +79,10 @@ fn main() -> Result {
         Some("large-world-f64") => scenes::precision(frame),
         Some("vehicle-3d") => scenes::vehicle(frame),
         Some("joints-bridge") => scenes::joints_bridge(frame),
+        Some("softbody-cloth") => scenes::softbody_cloth(frame),
+        Some("buoyancy-raft") => scenes::buoyancy_raft(frame),
+        Some("breakable-bridge") => scenes::breakable_bridge(frame),
+        Some("voxel-vhacd") => scenes::voxel_vhacd(frame),
         _ => Err(PhysicsError::InvalidParameter),
     }
 }

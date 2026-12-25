@@ -1,0 +1,74 @@
+---
+title: "Buoyancy & destructible compounds"
+description: "Apply planar hydrostatic lift and drag with BuoyancySurface3d, and detach sub-shapes dynamically using MutableCompoundShape3d."
+---
+import Preview from '../../../components/Preview.astro';
+
+`BuoyancySurface3d` computes exact submerged volumes and centers of buoyancy against an arbitrary fluid plane, while `MutableCompoundShape3d` lets you add, move, or detach sub-shapes on a live rigid body without rebuilding the entity.
+
+<Preview name="buoyancy-raft" flow="Submerged volume|Lift + drag|Detach child" />
+
+## Hydrostatic surfaces
+
+`BuoyancySurface3d` is a host-owned value representing a planar fluid surface in the current world coordinate frame. If you rebase the world with `shift_origin`, call `surface.shift_origin(delta)?` once on the same tick.
+
+| Field | Default | Effect |
+| --- | --- | --- |
+| `fluid_density` | Required | Density in kg/m³ (fresh water ≈ `1000.0`) |
+| `fluid_velocity` | `Vec3::ZERO` | World-space current velocity in m/s |
+| `linear_drag` | `0.0` | Dimensionless drag damping applied at the center of buoyancy |
+| `angular_drag` | `0.0` | Dimensionless spin damping resisting roll/yaw in fluid |
+| `buoyancy_scale` | `1.0` | Multiplier on the upthrust impulse |
+
+Use `world.query_buoyancy(body, &surface)` to inspect `submerged_volume`, `submerged_fraction`, and `center_of_buoyancy` without modifying velocity, or `world.apply_buoyancy_impulse(body, &surface, dt)` before `world.step(dt)` to apply hydrostatic lift and energy-bounded drag.
+
+## Runtime destructible compounds
+
+Build a `MutableCompoundShape3d` descriptor (or cook one from convex decomposition hulls with `MutableCompoundShape3d::from_hulls`), attach it via `world.attach_mutable_compound(body, &desc)?`, and mutate parts at runtime:
+
+- `world.add_compound_child(handle, child)` attaches a new convex sub-shape or sensor.
+- `world.remove_compound_child(handle, child_id)` retires only the damaged piece, recomputes mass and inertia atomically, and wakes neighboring bodies.
+- `world.update_compound_child_transform(handle, child_id, tf)` moves a part in local space without changing handles.
+- `world.compound_child_shape_id(handle, child_id)` resolves a child to its ordinary `ShapeId` for contact and raycast correlation.
+
+## Float a raft and detach a pontoon
+
+```rust
+use baryx::d3::*;
+
+fn main() -> Result<(), PhysicsError> {
+    let mut world = World3d::new();
+    let mut water = BuoyancySurface3d::try_new(Vec3::ZERO, Vec3::Y, 1000.0)?;
+    water.linear_drag = 2.0;
+    water.angular_drag = 2.5;
+
+    let mut compound = MutableCompoundShape3d::new();
+    let deck = Shape3d::Box(Box3d::try_new(Vec3::new(1.2, 0.14, 0.8))?);
+    let pontoon = Shape3d::Box(Box3d::try_new(Vec3::new(0.4, 0.22, 0.35))?);
+    compound.add_child(deck, Transform3::IDENTITY, 450.0)?;
+    compound.add_child(pontoon.clone(), Transform3 { p: Vec3::new(-1.0, -0.18, 0.0), q: Quat::IDENTITY }, 250.0)?;
+    let right_pontoon = compound.add_child(
+        pontoon,
+        Transform3 { p: Vec3::new(1.0, -0.18, 0.0), q: Quat::IDENTITY },
+        250.0,
+    )?;
+
+    let raft = world.create_body(BodyDesc3d::dynamic_at(Vec3::new(0.0, 0.5, 0.0)))?;
+    let handle = world.attach_mutable_compound(raft, &compound)?;
+
+    let dt = 1.0 / 60.0;
+    for tick in 0..120 {
+        if tick == 60 {
+            world.remove_compound_child(handle, right_pontoon)?;
+        }
+        world.apply_buoyancy_impulse(raft, &water, dt)?;
+        world.step(dt)?;
+    }
+
+    let result = world.query_buoyancy(raft, &water)?;
+    assert!(result.submerged_fraction > 0.1 && result.submerged_fraction < 0.9);
+    Ok(())
+}
+```
+
+For double-precision open worlds (`f64-world`), use `BuoyancySurface3dF64` with `World3dF64`. See [buoyancy_and_destruction.rs](https://github.com/Latias94/baryx/blob/main/examples/buoyancy_and_destruction.rs) for a full scene that spawns the detached pontoon as floating debris.
