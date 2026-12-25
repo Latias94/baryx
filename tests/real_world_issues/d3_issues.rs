@@ -3,26 +3,34 @@
 
 use std::f32::consts::{FRAC_PI_4, PI};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use baryx::character::{
     CharacterSettings3d, CharacterVirtual3d, DefaultContactListener, GroundState3d, UpdateSettings,
 };
+use baryx::core::events::ContactEventKind;
 use baryx::core::scheduler::ScopedThreadScheduler;
 use baryx::core::solver_sets::SolverConfig;
 use baryx::d3::{
     AngularMotor3d, AngularMotorSpring3d, ArticulationJoint, ArticulationTree, BackFaceMode, Base,
-    BodyDesc3d, BodyId, BodyPose3d, Box3d, Capsule3d, CommandBuffer3d, Cylinder3d, DigestMode,
-    HalfSpace3d, HeightField3d, InlineScheduler, JointDesc3d, JointFrame3d, JointState, LinkBody,
-    Quat, QueryFilter3d, Ray3d, Shape3d, ShapeCastStatus, ShapeDesc3d, Sphere3d, SwingTwistJoint3d,
-    SymMat3, TaperedCapsule3d, Transform3, TriMesh3d, Vec3, World3d,
+    BodyDesc3d, BodyId, BodyPose3d, Box3d, BuoyancySurface3d, Capsule3d, CommandBuffer3d,
+    ConvexHull3d, Cylinder3d, DigestMode, HalfSpace3d, HeightField3d, InlineScheduler, JointDesc3d,
+    JointFrame3d, JointState, LinkBody, PhysicsHooks3d, Quat, QueryFilter3d, Ray3d, ScaledShape3d,
+    Shape3d, ShapeCastStatus, ShapeDesc3d, SolverContact3d, Sphere3d, SwingTwistJoint3d, SymMat3,
+    TaperedCapsule3d, Transform3, TriMesh3d, Vec3, World3d, World3dSnapshot,
 };
 #[cfg(feature = "f64-world")]
 use baryx::d3::{DVec3, World3dF64};
 use baryx::foundation::simd::SimdMode;
 use baryx::geom3d::{HullDispatchTier, cast_shape_3d, collide_shape_trimesh_3d};
-use baryx::math::{Mat3, abs_f32, abs_f64, acos, clamp_f32, max_f32, min_f32, sin_cos};
+use baryx::math::{Mat3, abs_f32, abs_f64, acos, clamp_f32, max_f32, min_f32, sin_cos, sqrt_f32};
+use baryx::ragdoll::{RagdollAsset3d, RagdollMode, RagdollPool3d, StabilizeParams};
 use baryx::softbody::{
     LraDistanceMode, SkinnedConstraint3d, SoftBodyAsset3d, SoftBodyConfig3d, SoftBodyController3d,
+};
+use baryx::vehicle::{
+    DifferentialDesc, DifferentialKind, SteeringSettings, VehicleController3d, VehicleDesc3d,
+    VehicleInput, WheelDesc3d, WheelProbeMode,
 };
 use baryx::vhacd::{FillMode, VhacdParams, decompose_mesh};
 
@@ -1530,5 +1538,1114 @@ fn vhacd_duplicate_face_parity_65_boxes_and_100m_l_beam() {
             "VHACD emitted hull outside FastSimdSat tier"
         );
     }
-    let _ = FRAC_PI_4;
+}
+
+// 34. Upstream: Rapier #545/#666, Jolt #424 (I1)
+#[test]
+fn rapier_545_666_jolt_424_zero_density_dynamic_sensor_attachment_3d() {
+    let mut world = World3d::try_with_config(
+        GRAVITY_3D,
+        SolverConfig {
+            enable_sleeping: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Two static solid pillars beside x = 1.2: upper overlaps the sensor at spawn,
+    // lower catches the sensor during free-fall once a solid shape is attached.
+    let upper = world
+        .create_body(BodyDesc3d::static_at(Vec3::new(1.2, 5.0, 0.0)))
+        .unwrap();
+    let upper_shape = world.attach_shape(upper, box_sd(0.3, 0.4, 0.3)).unwrap();
+    let lower = world
+        .create_body(BodyDesc3d::static_at(Vec3::new(1.2, 2.5, 0.0)))
+        .unwrap();
+    let lower_shape = world.attach_shape(lower, box_sd(0.3, 0.5, 0.3)).unwrap();
+
+    // Dynamic body with ONLY a zero-density sensor shape.
+    let body = world
+        .create_body(BodyDesc3d::dynamic_at(Vec3::new(0.0, 5.0, 0.0)))
+        .unwrap();
+    let mut sensor_sd = box_sd(1.1, 0.5, 0.5);
+    sensor_sd.is_sensor = true;
+    sensor_sd.density = 0.0;
+    let sensor_shape = world.attach_shape(body, sensor_sd).unwrap();
+
+    assert_eq!(
+        world.inverse_mass_at_point(body, Vec3::new(0.0, 5.0, 0.0), Vec3::Y),
+        Some(0.0),
+        "I1: sensor-only dynamic body must have zero inverse mass"
+    );
+
+    let mut saw_upper_enter = false;
+    for tick in 0..30 {
+        world.step(DT).unwrap();
+        assert!(
+            world.events().quarantined.is_empty(),
+            "I1: zero-density sensor triggered quarantine at tick {tick}"
+        );
+        for e in &world.events().sensors {
+            if e.entered && e.sensor_shape == sensor_shape && e.visitor_shape == upper_shape {
+                saw_upper_enter = true;
+            }
+        }
+        let tf = world.body_transform(body).unwrap();
+        let (v, w) = world.body_velocity(body).unwrap();
+        assert!(
+            tf.p.is_finite() && tf.q.is_finite() && v.is_finite() && w.is_finite(),
+            "I1: non-finite state on sensor-only dynamic body"
+        );
+        assert_eq!(
+            tf.p,
+            Vec3::new(0.0, 5.0, 0.0),
+            "I1: zero-mass sensor-only dynamic body fell under gravity at tick {tick}"
+        );
+        assert_eq!(v, Vec3::ZERO);
+    }
+    assert!(
+        saw_upper_enter,
+        "I1: zero-density sensor failed to emit initial overlap event"
+    );
+
+    // Attaching a positive-density solid shape activates normal free-fall while keeping sensor events.
+    let mut solid_sd = sphere_sd(0.3);
+    solid_sd.density = 2.0;
+    world.attach_shape(body, solid_sd).unwrap();
+    let inv_mass = world
+        .inverse_mass_at_point(body, Vec3::new(0.0, 5.0, 0.0), Vec3::Y)
+        .unwrap();
+    assert!(
+        inv_mass > 0.0 && inv_mass.is_finite(),
+        "I1: attaching solid shape failed to activate positive inverse mass: {inv_mass}"
+    );
+
+    let mut saw_upper_exit = false;
+    let mut saw_lower_enter = false;
+    let mut y_at_30 = 0.0_f32;
+    let mut vy_at_30 = 0.0_f32;
+    for tick in 1..=60 {
+        world.step(DT).unwrap();
+        assert!(world.events().quarantined.is_empty());
+        for e in &world.events().sensors {
+            if e.sensor_shape == sensor_shape && e.visitor_shape == upper_shape && !e.entered {
+                saw_upper_exit = true;
+            }
+            if e.sensor_shape == sensor_shape && e.visitor_shape == lower_shape && e.entered {
+                saw_lower_enter = true;
+            }
+        }
+        if tick == 30 {
+            y_at_30 = world.body_transform(body).unwrap().p.y;
+            vy_at_30 = world.body_velocity(body).unwrap().0.y;
+        }
+    }
+
+    // Free-fall oracle at t = 0.5 s: vy = -9.81 * 0.5 = -4.905 m/s, y ~= 5.0 - 0.5 * 9.81 * 0.25 = 3.77375 m.
+    let expected_vy = -9.81 * 0.5;
+    let expected_y = 5.0 - 0.5 * 9.81 * 0.25;
+    assert!(
+        abs_f32(vy_at_30 - expected_vy) < 0.05 && abs_f32(y_at_30 - expected_y) < 0.08,
+        "I1: free-fall kinematics mismatch after solid attach: y={y_at_30} (exp {expected_y}), vy={vy_at_30} (exp {expected_vy})"
+    );
+    assert!(
+        saw_upper_exit && saw_lower_enter,
+        "I1: sensor events broke after solid attach: upper_exit={saw_upper_exit} lower_enter={saw_lower_enter}"
+    );
+}
+
+// 35. Upstream: Jolt #1138 (I2)
+#[test]
+fn jolt_1138_halfspace_sensor_detects_spawned_sleeping_dynamic_3d() {
+    let mut world = World3d::try_with_config(GRAVITY_3D, SolverConfig::default()).unwrap();
+
+    let plane = world
+        .create_body(BodyDesc3d::static_at(Vec3::ZERO))
+        .unwrap();
+    let mut plane_sd = ShapeDesc3d::new(Shape3d::HalfSpace(
+        HalfSpace3d::try_new(Vec3::Y, 0.0).unwrap(),
+    ));
+    plane_sd.is_sensor = true;
+    let sensor_shape = world.attach_shape(plane, plane_sd).unwrap();
+
+    let mut intersecting_desc = BodyDesc3d::dynamic_at(Vec3::new(0.0, 0.25, 0.0));
+    intersecting_desc.start_asleep = true;
+    let intersecting = world.create_body(intersecting_desc).unwrap();
+    let intersecting_shape = world.attach_shape(intersecting, sphere_sd(0.5)).unwrap();
+
+    let mut submerged_desc = BodyDesc3d::dynamic_at(Vec3::new(3.0, -2.0, 0.0));
+    submerged_desc.start_asleep = true;
+    let submerged = world.create_body(submerged_desc).unwrap();
+    let submerged_shape = world
+        .attach_shape(submerged, box_sd(0.5, 0.5, 0.5))
+        .unwrap();
+
+    let mut above_desc = BodyDesc3d::dynamic_at(Vec3::new(-3.0, 2.0, 0.0));
+    above_desc.start_asleep = true;
+    let above = world.create_body(above_desc).unwrap();
+    let above_shape = world.attach_shape(above, sphere_sd(0.5)).unwrap();
+
+    for id in [intersecting, submerged, above] {
+        assert_eq!(world.is_body_awake(id), Some(false));
+    }
+
+    // Tick 1 must emit Enter events for both intersecting sleeping bodies without waking them.
+    world.step(DT).unwrap();
+    let events = &world.events().sensors;
+    assert_eq!(
+        events.len(),
+        2,
+        "Jolt #1138: expected exactly 2 HalfSpace sensor enter events on tick 1, got {events:?}"
+    );
+    assert!(events.iter().any(|e| {
+        e.entered && e.sensor_shape == sensor_shape && e.visitor_shape == intersecting_shape
+    }));
+    assert!(events.iter().any(|e| {
+        e.entered && e.sensor_shape == sensor_shape && e.visitor_shape == submerged_shape
+    }));
+    assert!(events.iter().all(|e| e.visitor_shape != above_shape));
+
+    for (id, pos) in [
+        (intersecting, Vec3::new(0.0, 0.25, 0.0)),
+        (submerged, Vec3::new(3.0, -2.0, 0.0)),
+        (above, Vec3::new(-3.0, 2.0, 0.0)),
+    ] {
+        assert_eq!(
+            world.is_body_awake(id),
+            Some(false),
+            "Jolt #1138: HalfSpace sensor woke sleeping body {id:?}"
+        );
+        assert_eq!(world.body_transform(id).unwrap().p, pos);
+    }
+
+    // Tick 2 emits no duplicate Enter events and keeps bodies asleep.
+    world.step(DT).unwrap();
+    assert!(world.events().sensors.is_empty());
+    assert_eq!(world.is_body_awake(intersecting), Some(false));
+
+    // Launch `intersecting` upward out of the HalfSpace and verify clean Exit bookending.
+    world
+        .set_body_velocity(intersecting, Vec3::new(0.0, 12.0, 0.0), Vec3::ZERO)
+        .unwrap();
+    let mut saw_exit = false;
+    for _ in 0..20 {
+        world.step(DT).unwrap();
+        if world.events().sensors.iter().any(|e| {
+            !e.entered && e.sensor_shape == sensor_shape && e.visitor_shape == intersecting_shape
+        }) {
+            saw_exit = true;
+            break;
+        }
+    }
+    assert!(
+        saw_exit,
+        "Jolt #1138: exiting HalfSpace sensor failed to emit matched Exit event"
+    );
+}
+
+// 36. Upstream: Rapier #1106 (S2 / CQ-04)
+#[test]
+fn rapier_1106_thin_static_wall_speculative_occlusion_3d() {
+    for angle in [0.0_f32, FRAC_PI_4] {
+        let mut world = World3d::try_with_config(
+            Vec3::ZERO,
+            SolverConfig {
+                enable_sleeping: false,
+                speculative_distance: 0.05,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let rot = Quat::from_axis_angle(Vec3::Y, angle);
+        let axis = rot.rotate(Vec3::X);
+
+        // Thin 2 cm static slab (< 5 cm speculative margin).
+        let mut wall_desc = BodyDesc3d::static_at(Vec3::ZERO);
+        wall_desc.rotation = rot;
+        let wall = world.create_body(wall_desc).unwrap();
+        world.attach_shape(wall, box_sd(0.01, 2.0, 2.0)).unwrap();
+
+        // Striker approaches wall from -axis within speculative range of bystander on +axis:
+        // surface-to-surface distance between A and B is 0.445 - 0.400 = 0.045 m < 0.05 m margin.
+        let mut striker_desc = BodyDesc3d::dynamic_at(-axis * 0.23);
+        striker_desc.linear_velocity = axis * 2.0;
+        striker_desc.is_bullet = false;
+        let striker = world.create_body(striker_desc).unwrap();
+        world.attach_shape(striker, sphere_sd(0.2)).unwrap();
+
+        let bystander_pos = axis * 0.215;
+        let bystander = world
+            .create_body(BodyDesc3d::dynamic_at(bystander_pos))
+            .unwrap();
+        world.attach_shape(bystander, sphere_sd(0.2)).unwrap();
+
+        for tick in 0..30 {
+            world.step(DT).unwrap();
+            let (vb, wb) = world.body_velocity(bystander).unwrap();
+            let pb = world.body_transform(bystander).unwrap().p;
+            let pa = world.body_transform(striker).unwrap().p;
+            assert_eq!(
+                vb,
+                Vec3::ZERO,
+                "Rapier #1106: speculative impulse leaked across thin wall at angle={angle} tick={tick}: vb={vb:?}"
+            );
+            assert_eq!(wb, Vec3::ZERO);
+            assert!(
+                (pb - bystander_pos).length() < 1e-6,
+                "Rapier #1106: bystander moved behind thin wall: pb={pb:?}"
+            );
+            assert!(
+                pa.dot(axis) < -0.19,
+                "Rapier #1106: striker penetrated thin wall at tick={tick}: proj={}",
+                pa.dot(axis)
+            );
+        }
+    }
+}
+
+// 37. Upstream: Box2D #872 (LC-04, 3D)
+#[test]
+fn box2d_872_set_shape_material_conveyor_zero_contact_flicker_3d() {
+    // Part A: In-place `World3d::set_shape_material` repeated edits across ticks on a conveyor floor.
+    {
+        let mut world = World3d::try_with_config(
+            GRAVITY_3D,
+            SolverConfig {
+                enable_sleeping: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let floor = world
+            .create_body(BodyDesc3d::static_at(Vec3::new(0.0, -0.5, 0.0)))
+            .unwrap();
+        let mut floor_sd = box_sd(100.0, 0.5, 100.0);
+        floor_sd.friction = 0.0;
+        floor_sd.tangent_speed = 4.0;
+        let floor_shape = world.attach_shape(floor, floor_sd).unwrap();
+
+        let mut box_desc = BodyDesc3d::dynamic_at(Vec3::new(0.0, 0.5, 0.0));
+        box_desc.fixed_rotation = true;
+        let crate_id = world.create_body(box_desc).unwrap();
+        let mut crate_sd = box_sd(0.5, 0.5, 0.5);
+        crate_sd.friction = 0.8;
+        let crate_shape = world.attach_shape(crate_id, crate_sd).unwrap();
+
+        let mut begin_count = 0usize;
+        let mut end_count = 0usize;
+        for _ in 0..15 {
+            world.step(DT).unwrap();
+            for e in &world.events().contacts {
+                match e.kind {
+                    ContactEventKind::Begin => begin_count += 1,
+                    ContactEventKind::End => end_count += 1,
+                    ContactEventKind::Hit { .. } => {}
+                }
+            }
+        }
+        assert_eq!(begin_count, 1, "box should establish one floor contact");
+        assert_eq!(end_count, 0);
+        let (v0, _) = world.body_velocity(crate_id).unwrap();
+        let h_speed_0 = sqrt_f32(v0.x * v0.x + v0.z * v0.z);
+        assert!(
+            h_speed_0 < 1e-4,
+            "frictionless conveyor must not move box before material edit: v={v0:?}"
+        );
+
+        // Repeatedly edit material on both floor and dynamic box every tick — zero End/Begin flicker!
+        let frictions = [0.25_f32, 0.5, 0.85, 0.4, 0.9, 0.65];
+        for tick in 0..60 {
+            let mu = frictions[tick % frictions.len()];
+            world
+                .set_shape_material(floor_shape, mu, 0.0, 0.0, 0.0)
+                .unwrap();
+            world
+                .set_shape_material(crate_shape, 0.7 + 0.1 * ((tick % 3) as f32), 0.0, 0.0, 0.0)
+                .unwrap();
+            world.step(DT).unwrap();
+            for e in &world.events().contacts {
+                assert!(
+                    !matches!(e.kind, ContactEventKind::Begin | ContactEventKind::End),
+                    "Box2D #872: set_shape_material emitted contact flicker on tick {tick}: {e:?}"
+                );
+            }
+        }
+
+        let (v_end, _) = world.body_velocity(crate_id).unwrap();
+        let h_speed_end = sqrt_f32(v_end.x * v_end.x + v_end.z * v_end.z);
+        let pos_end = world.body_transform(crate_id).unwrap().p;
+        let h_disp = sqrt_f32(pos_end.x * pos_end.x + pos_end.z * pos_end.z);
+        assert!(
+            h_speed_end > 3.5 && h_disp > 1.5,
+            "Box2D #872: box failed to accelerate along conveyor after in-place material edits: speed={h_speed_end} disp={h_disp}"
+        );
+    }
+
+    // Part B: Dynamic conveyor speed + friction updates via PhysicsHooks3d with zero End/Begin flicker.
+    {
+        struct DynamicConveyor {
+            friction_bits: AtomicU32,
+            speed_bits: AtomicU32,
+        }
+        impl PhysicsHooks3d for DynamicConveyor {
+            fn modify_solver_contacts(&self, contact: &mut SolverContact3d) {
+                contact.friction = f32::from_bits(self.friction_bits.load(Ordering::Relaxed));
+                contact.tangent_velocity = f32::from_bits(self.speed_bits.load(Ordering::Relaxed));
+            }
+        }
+
+        let mut world = World3d::try_with_config(
+            GRAVITY_3D,
+            SolverConfig {
+                enable_sleeping: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        static_floor_3d(&mut world, 100.0, 0.0, 0.5);
+        let mut bd = BodyDesc3d::dynamic_at(Vec3::new(0.0, 0.5, 0.0));
+        bd.fixed_rotation = true;
+        let crate_id = world.create_body(bd).unwrap();
+        world.attach_shape(crate_id, box_sd(0.5, 0.5, 0.5)).unwrap();
+
+        let hook = DynamicConveyor {
+            friction_bits: AtomicU32::new(0.8_f32.to_bits()),
+            speed_bits: AtomicU32::new(3.0_f32.to_bits()),
+        };
+        world.step_with_hooks(DT, &hook).unwrap();
+        assert_eq!(world.events().contacts.len(), 1);
+        assert_eq!(world.events().contacts[0].kind, ContactEventKind::Begin);
+
+        let mut vx_mid = 0.0_f32;
+        for tick in 0..70 {
+            let speed = if tick < 25 { 3.0_f32 } else { -3.0_f32 };
+            let mu = if tick % 2 == 0 { 0.8_f32 } else { 0.6_f32 };
+            hook.speed_bits.store(speed.to_bits(), Ordering::Relaxed);
+            hook.friction_bits.store(mu.to_bits(), Ordering::Relaxed);
+            world.step_with_hooks(DT, &hook).unwrap();
+            for e in &world.events().contacts {
+                assert!(
+                    !matches!(e.kind, ContactEventKind::Begin | ContactEventKind::End),
+                    "Box2D #872 hook conveyor emitted flicker on tick {tick}: {e:?}"
+                );
+            }
+            if tick == 24 {
+                vx_mid = world.body_velocity(crate_id).unwrap().0.x;
+            }
+        }
+        let v_final = world.body_velocity(crate_id).unwrap().0;
+        assert!(
+            vx_mid > 1.5 && v_final.x < -1.5,
+            "Box2D #872 hook conveyor failed to drive and reverse box: vx_mid={vx_mid} v_final={v_final:?}"
+        );
+    }
+}
+
+// 38. Upstream: Box2D #1046, Rapier #866 (LC-06, 3D)
+#[test]
+fn box2d_1046_rapier_866_set_joint_collide_connected_toggle_and_replay_3d() {
+    let mut world = World3d::try_with_config(Vec3::ZERO, SolverConfig::default()).unwrap();
+
+    // Two deeply overlapping dynamic spheres (radii 0.5 + 0.5 = 1.0, initial distance = 0.4).
+    let a = world
+        .create_body(BodyDesc3d::dynamic_at(Vec3::new(-0.2, 0.0, 0.0)))
+        .unwrap();
+    let sa = world.attach_shape(a, sphere_sd(0.5)).unwrap();
+    let b = world
+        .create_body(BodyDesc3d::dynamic_at(Vec3::new(0.2, 0.0, 0.0)))
+        .unwrap();
+    let sb = world.attach_shape(b, sphere_sd(0.5)).unwrap();
+
+    // Soft Distance spring targeting 0.40 m (< 1.0 m diameter sum) so enabling collision pushes
+    // them apart against the spring while maintaining active contact, and toggling back to false
+    // retires the contact and lets the spring pull them back into overlap.
+    let mut jd = JointDesc3d::distance(a, b, JointFrame3d::default(), 0.40, 0.40);
+    jd.hertz = 3.0;
+    jd.zeta = 0.9;
+    jd.collide_connected = false;
+    let joint = world.create_joint(jd).unwrap();
+
+    // Phase 1 (`collide_connected == false`): bodies pass through each other with zero contacts.
+    for _ in 0..10 {
+        world.step(DT).unwrap();
+        assert!(
+            world.events().contacts.is_empty(),
+            "LC-06: unexpected contact while collide_connected == false"
+        );
+    }
+    assert_eq!(world.manifold_count(sa, sb), 0);
+    let d_phase1 =
+        (world.body_transform(b).unwrap().p - world.body_transform(a).unwrap().p).length();
+    assert!(
+        abs_f32(d_phase1 - 0.4) < 1e-4,
+        "LC-06: overlapping bodies pushed apart while collide_connected == false: d={d_phase1}"
+    );
+
+    // Capture rollback snapshot right before toggling collide_connected true -> false.
+    let mut snap = World3dSnapshot::default();
+    world.capture_snapshot(&mut snap);
+
+    let run_toggle_sequence = |w: &mut World3d| -> ([u8; 32], usize, usize) {
+        w.set_joint_collide_connected(joint, true).unwrap();
+        let mut begins = 0usize;
+        let mut ends = 0usize;
+        for _ in 0..25 {
+            w.step(DT).unwrap();
+            for e in &w.events().contacts {
+                if (e.shape_a == sa && e.shape_b == sb) || (e.shape_a == sb && e.shape_b == sa) {
+                    match e.kind {
+                        ContactEventKind::Begin => begins += 1,
+                        ContactEventKind::End => ends += 1,
+                        ContactEventKind::Hit { .. } => {}
+                    }
+                }
+            }
+        }
+        let d_phase2 = (w.body_transform(b).unwrap().p - w.body_transform(a).unwrap().p).length();
+        assert!(
+            d_phase2 > 0.85,
+            "LC-06: enabling collide_connected failed to separate overlapping spheres: d={d_phase2}"
+        );
+        assert!(
+            begins >= 1 && w.manifold_count(sa, sb) > 0,
+            "LC-06: expected active touching contact after enabling collide_connected: begins={begins} manifolds={}",
+            w.manifold_count(sa, sb)
+        );
+
+        // Phase 3: toggle back to `false` -> contact retires cleanly and emits matched End event.
+        w.set_joint_collide_connected(joint, false).unwrap();
+        for _ in 0..15 {
+            w.step(DT).unwrap();
+            for e in &w.events().contacts {
+                if (e.shape_a == sa && e.shape_b == sb) || (e.shape_a == sb && e.shape_b == sa) {
+                    match e.kind {
+                        ContactEventKind::Begin => begins += 1,
+                        ContactEventKind::End => ends += 1,
+                        ContactEventKind::Hit { .. } => {}
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            w.manifold_count(sa, sb),
+            0,
+            "LC-06: disabling collide_connected left stale active manifold"
+        );
+        assert_eq!(
+            begins, ends,
+            "LC-06: unbalanced Begin/End after toggling collide_connected off: begins={begins} ends={ends}"
+        );
+        let d_phase3 = (w.body_transform(b).unwrap().p - w.body_transform(a).unwrap().p).length();
+        assert!(
+            d_phase3 < d_phase2 - 0.15,
+            "LC-06: spheres failed to pull back into overlap after disabling collide_connected: d2={d_phase2} d3={d_phase3}"
+        );
+        (
+            w.state_digest(DigestMode::ExactInternal).unwrap(),
+            begins,
+            ends,
+        )
+    };
+
+    let (digest_1, begins_1, ends_1) = run_toggle_sequence(&mut world);
+
+    // Rollback replay determinism check: restore pre-toggle snapshot and replay identically.
+    world.restore_snapshot(&snap).unwrap();
+    let (digest_2, begins_2, ends_2) = run_toggle_sequence(&mut world);
+    assert_eq!(
+        digest_1, digest_2,
+        "LC-06: rollback replay digest diverged across set_joint_collide_connected toggle"
+    );
+    assert_eq!((begins_1, ends_1), (begins_2, ends_2));
+}
+
+// 39. Upstream: Baryx M7-P0-BU2 (BU2)
+#[test]
+fn baryx_bu2_four_substep_seabed_buoyancy_zero_hover_and_sleep_3d() {
+    let mut world = World3d::try_with_config(
+        GRAVITY_3D,
+        SolverConfig {
+            substeps: 4,
+            enable_sleeping: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(world.config().substeps, 4);
+
+    // Static seabed top surface at y = -2.0.
+    static_floor_3d(&mut world, 20.0, -2.0, 0.6);
+
+    let mut fluid = BuoyancySurface3d::try_new(Vec3::ZERO, Vec3::Y, 1000.0).unwrap();
+    fluid.linear_drag = 1.5;
+    fluid.angular_drag = 1.5;
+
+    // Dense cube (1.0 m^3, 1500 kg/m^3 > water 1000 kg/m^3) starts submerged above seabed.
+    let sinker = world
+        .create_body(BodyDesc3d::dynamic_at(Vec3::new(0.0, -0.8, 0.0)))
+        .unwrap();
+    let mut cube_sd = box_sd(0.5, 0.5, 0.5);
+    cube_sd.density = 1500.0;
+    world.attach_shape(sinker, cube_sd).unwrap();
+
+    // Neutral cube (1000 kg/m^3) submerged well clear of seabed stays motionless and sleeps.
+    let neutral = world
+        .create_body(BodyDesc3d::dynamic_at(Vec3::new(5.0, -1.0, 0.0)))
+        .unwrap();
+    let mut neutral_sd = box_sd(0.5, 0.5, 0.5);
+    neutral_sd.density = 1000.0;
+    world.attach_shape(neutral, neutral_sd).unwrap();
+
+    for _ in 0..300 {
+        world.apply_buoyancy_impulse(sinker, &fluid, DT).unwrap();
+        world.apply_buoyancy_impulse(neutral, &fluid, DT).unwrap();
+        world.step(DT).unwrap();
+    }
+
+    let y_sinker = world.body_transform(sinker).unwrap().p.y;
+    let gap_mm = abs_f32(y_sinker - (-1.5)) * 1000.0;
+    assert!(
+        gap_mm < 5.0,
+        "BU2: submerged dense body hovered above seabed under 4 substeps: y={y_sinker} (gap={gap_mm:.3} mm)"
+    );
+    assert_eq!(
+        world.is_body_awake(sinker),
+        Some(false),
+        "BU2: settled seabed body failed to enter sleep under 4 substeps"
+    );
+    assert_eq!(
+        world.is_body_awake(neutral),
+        Some(false),
+        "BU2: neutrally buoyant body failed to enter sleep under 4 substeps"
+    );
+    assert!(
+        (world.body_transform(neutral).unwrap().p - Vec3::new(5.0, -1.0, 0.0)).length() < 1e-4,
+        "BU2: neutrally buoyant body drifted under 4 substeps"
+    );
+
+    // Continued buoyancy sampling preserves sleep and keeps seabed gap < 5 mm.
+    for _ in 0..30 {
+        world.apply_buoyancy_impulse(sinker, &fluid, DT).unwrap();
+        world.step(DT).unwrap();
+        assert_eq!(world.is_body_awake(sinker), Some(false));
+    }
+    assert!(abs_f32(world.body_transform(sinker).unwrap().p.y - (-1.5)) < 0.005);
+}
+
+// 40. Upstream: Baryx CPR-P0-1
+#[test]
+fn baryx_cpr_p0_1_mirrored_convex_hull_binary_roundtrip_3d() {
+    // Asymmetric beveled prism so odd-parity reflections flip real face winding and inertia axes.
+    let raw_pts = [
+        Vec3::new(-0.6, -0.4, -0.5),
+        Vec3::new(0.8, -0.4, -0.4),
+        Vec3::new(0.7, -0.4, 0.6),
+        Vec3::new(-0.5, -0.4, 0.5),
+        Vec3::new(-0.3, 0.5, -0.2),
+        Vec3::new(0.5, 0.6, -0.1),
+        Vec3::new(0.2, 0.45, 0.55),
+    ];
+    let base_hull = Arc::new(ConvexHull3d::try_from_points(&raw_pts, 0.0).unwrap());
+
+    let mut world = World3d::try_with_config(
+        GRAVITY_3D,
+        SolverConfig {
+            enable_sleeping: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    static_floor_3d(&mut world, 60.0, 0.0, 0.5);
+
+    let mut dyn_bodies = Vec::with_capacity(8);
+    for bits in 0..8usize {
+        let sx = if bits & 1 == 0 { 1.15_f32 } else { -1.15_f32 };
+        let sy = if bits & 2 == 0 { 0.90_f32 } else { -0.90_f32 };
+        let sz = if bits & 4 == 0 { 1.05_f32 } else { -1.05_f32 };
+        let scale = Vec3::new(sx, sy, sz);
+        let x = (bits as f32) * 5.0;
+
+        // Static mirrored anvil hull.
+        let anvil_shape = ScaledShape3d::try_new(
+            Shape3d::ConvexHull(Arc::clone(&base_hull)),
+            Vec3::new(sx.signum(), sy.signum(), sz.signum()),
+        )
+        .unwrap();
+        let anvil = world
+            .create_body(BodyDesc3d::static_at(Vec3::new(x, 0.5, 0.0)))
+            .unwrap();
+        world
+            .attach_shape(
+                anvil,
+                ShapeDesc3d::new(Shape3d::Scaled(Arc::new(anvil_shape))),
+            )
+            .unwrap();
+
+        // Dynamic mirrored hull dropping onto the mirrored anvil.
+        let dyn_shape =
+            ScaledShape3d::try_new(Shape3d::ConvexHull(Arc::clone(&base_hull)), scale).unwrap();
+        let mut bd = BodyDesc3d::dynamic_at(Vec3::new(x + 0.15, 2.2, 0.05));
+        bd.rotation = Quat::from_axis_angle(Vec3::new(0.3, 1.0, -0.2).normalize_or_zero(), 0.35);
+        let body = world.create_body(bd).unwrap();
+        world
+            .attach_shape(body, ShapeDesc3d::new(Shape3d::Scaled(Arc::new(dyn_shape))))
+            .unwrap();
+        dyn_bodies.push(body);
+    }
+
+    // Step through active collisions with all 8 reflection parities.
+    for _ in 0..25 {
+        world.step(DT).unwrap();
+        assert!(world.events().quarantined.is_empty());
+    }
+
+    let before_digest = world.state_digest(DigestMode::ExactInternal).unwrap();
+    let mut bytes = Vec::new();
+    world.encode_binary_state(&mut bytes).unwrap();
+    assert!(bytes.starts_with(b"BARYXWLD"));
+
+    let mut restored = World3d::new();
+    restored.decode_binary_state(&bytes).unwrap();
+    assert_eq!(
+        before_digest,
+        restored.state_digest(DigestMode::ExactInternal).unwrap(),
+        "CPR-P0-1: immediate ExactInternal digest mismatch after mirrored hull binary decode"
+    );
+
+    let mut reencoded = Vec::new();
+    restored.encode_binary_state(&mut reencoded).unwrap();
+    assert_eq!(
+        bytes, reencoded,
+        "CPR-P0-1: re-encoded BARYXWLD stream diverged on mirrored ConvexHull3d"
+    );
+
+    // Step both worlds 60 ticks forward and assert 0-bit identical trajectory.
+    for tick in 0..60 {
+        world.step(DT).unwrap();
+        restored.step(DT).unwrap();
+        assert_eq!(
+            world.state_digest(DigestMode::ExactInternal).unwrap(),
+            restored.state_digest(DigestMode::ExactInternal).unwrap(),
+            "CPR-P0-1: stepped trajectory diverged at tick {tick} after binary round-trip"
+        );
+    }
+    for &b in &dyn_bodies {
+        assert_eq!(world.body_transform(b), restored.body_transform(b));
+        assert_eq!(world.body_velocity(b), restored.body_velocity(b));
+    }
+}
+
+// 41. Upstream: Baryx CPR-P0-2
+#[test]
+fn baryx_cpr_p0_2_fast_kinematic_concave_trimesh_heightfield_ccd_3d() {
+    // Part A: Fast kinematic TriMesh paddle sweeping across a dynamic sphere (bullet & non-bullet).
+    for is_bullet in [false, true] {
+        let mut world = World3d::try_with_config(
+            Vec3::ZERO,
+            SolverConfig {
+                enable_sleeping: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let mut ball_desc = BodyDesc3d::dynamic_at(Vec3::ZERO);
+        ball_desc.is_bullet = is_bullet;
+        let ball = world.create_body(ball_desc).unwrap();
+        world.attach_shape(ball, sphere_sd(0.2)).unwrap();
+
+        let paddle_mesh = Arc::new(
+            TriMesh3d::try_new(
+                vec![
+                    Vec3::new(0.0, -3.0, -3.0),
+                    Vec3::new(0.0, 3.0, -3.0),
+                    Vec3::new(0.0, 3.0, 3.0),
+                    Vec3::new(0.0, -3.0, 3.0),
+                ],
+                vec![[0, 1, 2], [0, 2, 3]],
+            )
+            .unwrap(),
+        );
+        let paddle = world
+            .create_body(BodyDesc3d::kinematic_at(Vec3::new(-2.0, 0.0, 0.0)))
+            .unwrap();
+        world
+            .attach_shape(paddle, ShapeDesc3d::new(Shape3d::TriMesh(paddle_mesh)))
+            .unwrap();
+
+        // Sweep 4.0 m in one tick (240 m/s = 10x sphere diameter).
+        world
+            .set_kinematic_target(paddle, Vec3::new(2.0, 0.0, 0.0), Quat::IDENTITY)
+            .unwrap();
+        world.step(DT).unwrap();
+
+        let pos = world.body_transform(ball).unwrap().p;
+        let (vel, _) = world.body_velocity(ball).unwrap();
+        assert!(world.events().quarantined.is_empty());
+        assert!(
+            pos.x > 2.15 && vel.x > 0.0 && vel.is_finite(),
+            "CPR-P0-2 TriMesh (bullet={is_bullet}): sphere tunneled through fast kinematic paddle: pos={pos:?} vel={vel:?}"
+        );
+    }
+
+    // Part B: Fast kinematic HeightField platform sweeping upward into a dynamic sphere.
+    {
+        let mut world = World3d::try_with_config(
+            Vec3::ZERO,
+            SolverConfig {
+                enable_sleeping: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let ball = world
+            .create_body(BodyDesc3d::dynamic_at(Vec3::new(2.0, 0.5, 2.0)))
+            .unwrap();
+        world.attach_shape(ball, sphere_sd(0.2)).unwrap();
+
+        let hf = Arc::new(
+            HeightField3d::try_new(5, 5, Vec3::ONE, vec![0.0_f32; 25], None, None).unwrap(),
+        );
+        let lift = world
+            .create_body(BodyDesc3d::kinematic_at(Vec3::new(0.0, -1.0, 0.0)))
+            .unwrap();
+        world
+            .attach_shape(lift, ShapeDesc3d::new(Shape3d::HeightField(hf)))
+            .unwrap();
+
+        world
+            .set_kinematic_target(lift, Vec3::new(0.0, 2.0, 0.0), Quat::IDENTITY)
+            .unwrap();
+        world.step(DT).unwrap();
+
+        let pos = world.body_transform(ball).unwrap().p;
+        let (vel, _) = world.body_velocity(ball).unwrap();
+        assert!(world.events().quarantined.is_empty());
+        assert!(
+            pos.y > 2.15 && vel.y > 0.0 && vel.is_finite(),
+            "CPR-P0-2 HeightField: sphere tunneled through fast kinematic lift: pos={pos:?} vel={vel:?}"
+        );
+    }
+}
+
+// 42. Upstream: Baryx M6-01/02 (Vehicle)
+#[test]
+fn baryx_m6_vehicle_dynamic_ferry_coupling_sleep_and_removal_3d() {
+    const MASS: f32 = 1200.0;
+    const STIFFNESS: f32 = 32_000.0;
+    const RIDE: f32 = 0.35 + 0.4 - MASS * 9.81 / (4.0 * STIFFNESS);
+
+    let make_box_sd = |half: Vec3, mass: f32| -> ShapeDesc3d {
+        let mut sd = box_sd(half.x, half.y, half.z);
+        if mass > 0.0 {
+            sd.density = mass / (8.0 * half.x * half.y * half.z);
+        }
+        sd
+    };
+    let make_vehicle_desc = || -> VehicleDesc3d {
+        let wheels = [(-0.82, 1.25), (0.82, 1.25), (-0.82, -1.25), (0.82, -1.25)]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (x, z))| {
+                let mut wheel = WheelDesc3d::new(Vec3::new(x, 0.0, z));
+                wheel.probe = WheelProbeMode::Raycast;
+                wheel.steer = i < 2;
+                wheel.handbrake_torque = if i >= 2 { 2200.0 } else { 0.0 };
+                wheel
+            })
+            .collect();
+        let mut desc = VehicleDesc3d::new(wheels);
+        desc.steering = SteeringSettings::Ackermann {
+            max_angle: 0.55,
+            wheelbase: 2.5,
+        };
+        desc.differentials.push(DifferentialDesc {
+            left: 2,
+            right: 3,
+            kind: DifferentialKind::Open,
+            torque_share: 1.0,
+        });
+        desc
+    };
+
+    // Part A: Floating dynamic ferry plank (gravity_scale = 0) receives measurable downward reaction load.
+    {
+        let mut world = World3d::try_with_config(
+            GRAVITY_3D,
+            SolverConfig {
+                enable_sleeping: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut ferry_desc = BodyDesc3d::dynamic_at(Vec3::new(0.0, -0.1, 0.0));
+        ferry_desc.gravity_scale = 0.0;
+        ferry_desc.fixed_rotation = true;
+        let ferry = world.create_body(ferry_desc).unwrap();
+        world
+            .attach_shape(ferry, make_box_sd(Vec3::new(3.0, 0.1, 5.0), 2000.0))
+            .unwrap();
+
+        let chassis = world
+            .create_body(BodyDesc3d::dynamic_at(Vec3::new(0.0, RIDE, 0.0)))
+            .unwrap();
+        world
+            .attach_shape(chassis, make_box_sd(Vec3::new(0.8, 0.2, 1.45), MASS))
+            .unwrap();
+        let mut car =
+            VehicleController3d::register(&mut world, 1, chassis, make_vehicle_desc()).unwrap();
+
+        for _ in 0..30 {
+            car.step(&mut world, DT, VehicleInput::default()).unwrap();
+        }
+        let ferry_tf = world.body_transform(ferry).unwrap();
+        let (ferry_v, _) = world.body_velocity(ferry).unwrap();
+        let car_tf = world.body_transform(chassis).unwrap();
+        assert!(
+            ferry_v.y < -1.0 && ferry_tf.p.y < -0.3,
+            "M6-01: vehicle failed to impart measurable downward reaction load onto floating ferry: v={ferry_v:?} p={ferry_tf:?}"
+        );
+        assert!(
+            car_tf.q.rotate(Vec3::Y).y > 0.995,
+            "M6-01: vehicle pitched/rolled on floating ferry: up={:?}",
+            car_tf.q.rotate(Vec3::Y)
+        );
+        for i in 0..4 {
+            let ws = car.wheel_state(i).unwrap();
+            assert!(ws.grounded && ws.contact_body == Some(ferry));
+            assert!(ws.suspension_force > 500.0);
+        }
+    }
+
+    // Part B: Rest-sleep convergence on dynamic ferry plank, coupled wake, and safe plank removal.
+    {
+        let mut world = World3d::try_with_config(GRAVITY_3D, SolverConfig::default()).unwrap();
+        static_floor_3d(&mut world, 80.0, 0.0, 0.8);
+
+        let ferry = world
+            .create_body(BodyDesc3d::dynamic_at(Vec3::new(0.0, 0.1, 0.0)))
+            .unwrap();
+        world
+            .attach_shape(ferry, make_box_sd(Vec3::new(3.0, 0.1, 5.0), 400.0))
+            .unwrap();
+
+        let chassis = world
+            .create_body(BodyDesc3d::dynamic_at(Vec3::new(0.0, RIDE + 0.2, 0.0)))
+            .unwrap();
+        world
+            .attach_shape(chassis, make_box_sd(Vec3::new(0.8, 0.2, 1.45), MASS))
+            .unwrap();
+        let mut car =
+            VehicleController3d::register(&mut world, 2, chassis, make_vehicle_desc()).unwrap();
+
+        for _ in 0..240 {
+            car.step(&mut world, DT, VehicleInput::default()).unwrap();
+        }
+        let car_tf = world.body_transform(chassis).unwrap();
+        let ferry_tf = world.body_transform(ferry).unwrap();
+        assert!(
+            abs_f32((car_tf.p.y - ferry_tf.p.y) - (RIDE + 0.1)) < 0.015,
+            "M6-02: vehicle ride height drifted on ferry: car_y={} ferry_y={}",
+            car_tf.p.y,
+            ferry_tf.p.y
+        );
+        assert!(car_tf.q.rotate(Vec3::Y).y > 0.999);
+        assert_eq!(
+            world.is_body_awake(chassis),
+            Some(false),
+            "M6-02: resting vehicle on dynamic ferry failed to sleep"
+        );
+        assert_eq!(
+            world.is_body_awake(ferry),
+            Some(false),
+            "M6-02: ferry supporting resting vehicle failed to sleep"
+        );
+
+        // Moving ferry wakes vehicle cleanly; removing ferry mid-sim drops vehicle safely onto floor.
+        world
+            .apply_impulse(ferry, Vec3::new(0.0, 0.0, 400.0))
+            .unwrap();
+        car.step(&mut world, DT, VehicleInput::default()).unwrap();
+        assert_eq!(world.is_body_awake(chassis), Some(true));
+        assert_eq!(world.is_body_awake(ferry), Some(true));
+
+        world.destroy_body(ferry).unwrap();
+        for tick in 0..120 {
+            car.step(&mut world, DT, VehicleInput::default()).unwrap();
+            let tf = world.body_transform(chassis).unwrap();
+            let (v, w) = world.body_velocity(chassis).unwrap();
+            assert!(
+                tf.p.is_finite()
+                    && tf.q.is_finite()
+                    && v.is_finite()
+                    && w.is_finite()
+                    && world.events().quarantined.is_empty(),
+                "M6-02: ferry removal caused NaN/quarantine at tick {tick}"
+            );
+        }
+        let landed_tf = world.body_transform(chassis).unwrap();
+        assert!(
+            abs_f32(landed_tf.p.y - RIDE) < 0.015 && landed_tf.q.rotate(Vec3::Y).y > 0.99,
+            "M6-02: vehicle failed to settle upright after ferry removal: tf={landed_tf:?}"
+        );
+        for i in 0..4 {
+            assert_ne!(car.wheel_state(i).unwrap().contact_body, Some(ferry));
+        }
+    }
+}
+
+// 43. Upstream: Baryx M8-R2/R5 (Ragdoll)
+#[test]
+fn baryx_m8_ragdoll_swing_twist_drive_park_mass_and_replay_3d() {
+    const RAGDOLL_DT: f32 = 1.0 / 120.0;
+
+    // Build an extreme 400:1 mass-ratio humanoid and stabilize via `asset.stabilized()`.
+    let preset = RagdollAsset3d::humanoid_preset().unwrap();
+    let mut bones = preset.bones().to_vec();
+    for (i, mass) in [(2usize, 20.0_f32), (4, 0.05), (6, 0.05)] {
+        bones[i].density *= mass / preset.mass_properties()[i].mass;
+    }
+    let raw = RagdollAsset3d::new(bones, preset.disabled_pairs()).unwrap();
+    let raw_total: f32 = raw.mass_properties().iter().map(|m| m.mass).sum();
+    let asset = raw.stabilized(StabilizeParams::default()).unwrap();
+    let stable_total: f32 = asset.mass_properties().iter().map(|m| m.mass).sum();
+    assert!(
+        abs_f32(stable_total - raw_total) < raw_total * 1e-4,
+        "M8-R5: stabilization failed to conserve total mass: {stable_total} vs {raw_total}"
+    );
+
+    let mut world = World3d::new();
+    static_floor_3d(&mut world, 12.0, 0.0, 0.9);
+
+    let origin = BodyPose3d::new(Vec3::new(0.0, 0.876, 0.0), Quat::IDENTITY);
+    let mut animation = vec![origin; asset.bones().len()];
+    asset.write_bind_poses(origin, &mut animation).unwrap();
+
+    let mut target: Vec<_> = asset.bones().iter().map(|b| b.bind_pose).collect();
+    target[5].q = Quat::from_axis_angle(Vec3::X, -0.55);
+
+    let active_mode = RagdollMode::ActiveDrive {
+        stiffness: 1400.0,
+        damping: 75.0,
+        max_torque: 290.0,
+    };
+
+    let mut pool = RagdollPool3d::new(&mut world, asset.clone(), 1, origin).unwrap();
+    let slot = pool
+        .spawn(&mut world, active_mode, &animation, &animation, RAGDOLL_DT)
+        .unwrap();
+    pool.set_active_target(slot, &target).unwrap();
+
+    let body_ids = pool.instance(slot).unwrap().body_ids().to_vec();
+    let root = body_ids[0];
+
+    let assert_stabilized_masses = |w: &World3d, stage: &str| {
+        for (idx, (&id, m)) in body_ids.iter().zip(asset.mass_properties()).enumerate() {
+            let pose = w.body_transform(id).unwrap();
+            let world_com = pose.p + pose.q.rotate(m.center);
+            assert_eq!(
+                w.inverse_mass_at_point(id, world_com, Vec3::X),
+                Some(m.inv_mass),
+                "M8-R5: bone {idx} lost stabilized inverse mass at stage '{stage}'"
+            );
+        }
+    };
+    let balanced_step = |w: &mut World3d, p: &mut RagdollPool3d| {
+        let pose = w.body_transform(root).unwrap();
+        let (lin, ang) = w.body_velocity(root).unwrap();
+        let force =
+            Vec3::new(pose.p.x, 0.0, pose.p.z) * -300.0 - Vec3::new(lin.x, 0.0, lin.z) * 90.0;
+        let forward = pose.q.rotate(Vec3::Z);
+        let torque = pose.q.rotate(Vec3::Y).cross(Vec3::Y) * 150.0 + Vec3::Y * (-forward.x * 80.0)
+            - ang * 7.0;
+        w.apply_force(root, force).unwrap();
+        w.apply_torque(root, torque).unwrap();
+        p.step(w, RAGDOLL_DT).unwrap();
+    };
+
+    assert_stabilized_masses(&world, "initial_spawn");
+
+    // Step active drive and verify native SwingTwist elbow tracking accuracy.
+    for _ in 0..80 {
+        balanced_step(&mut world, &mut pool);
+        assert!(world.events().quarantined.is_empty());
+    }
+    let mut poses = vec![Transform3::IDENTITY; asset.bones().len()];
+    pool.instance(slot)
+        .unwrap()
+        .read_local_bone_poses(&world, &mut poses)
+        .unwrap();
+    assert!(
+        abs_f32(poses[5].q.dot(target[5].q)) > 0.99,
+        "M8-R2: native SwingTwist active drive missed elbow target: got={:?} target={:?}",
+        poses[5].q,
+        target[5].q
+    );
+
+    // Park -> re-spawn cycle must preserve stabilized mass properties on every bone.
+    pool.park(&mut world, slot).unwrap();
+    assert_eq!(pool.instance(slot).unwrap().mode(), RagdollMode::Parked);
+    pool.step(&mut world, RAGDOLL_DT).unwrap();
+
+    let slot2 = pool
+        .spawn(&mut world, active_mode, &animation, &animation, RAGDOLL_DT)
+        .unwrap();
+    assert_eq!(slot2, slot);
+    pool.set_active_target(slot2, &target).unwrap();
+    assert_stabilized_masses(&world, "after_park_and_respawn");
+
+    // Capture rollback snapshot, run perturbed active-drive replay, park, restore, and verify 0-bit match.
+    let mut snapshot = World3dSnapshot::default();
+    world.capture_snapshot(&mut snapshot);
+    let before_digest = world.state_digest(DigestMode::ExactInternal).unwrap();
+
+    let run_replay = |w: &mut World3d, p: &mut RagdollPool3d| -> ([u8; 32], Vec<Transform3>) {
+        w.apply_impulse(root, Vec3::new(1.5, 0.0, 0.5)).unwrap();
+        for _ in 0..120 {
+            balanced_step(w, p);
+            assert!(w.events().quarantined.is_empty());
+        }
+        let mut out = vec![Transform3::IDENTITY; asset.bones().len()];
+        p.instance(slot2)
+            .unwrap()
+            .read_local_bone_poses(w, &mut out)
+            .unwrap();
+        assert!(
+            out[0].p.y > 0.72 && out[0].q.rotate(Vec3::Y).y > 0.90,
+            "M8-R2: active-drive ragdoll collapsed during replay: root={:?}",
+            out[0]
+        );
+        assert!(
+            abs_f32(out[5].q.dot(target[5].q)) > 0.99,
+            "M8-R2: elbow tracking drifted after park/spawn: elbow={:?}",
+            out[5].q
+        );
+        (w.state_digest(DigestMode::ExactInternal).unwrap(), out)
+    };
+
+    let (expected_digest, expected_poses) = run_replay(&mut world, &mut pool);
+
+    // Park and overwrite targets, then restore snapshot and assert exact mass & bit-identical replay.
+    pool.set_active_target(slot2, &vec![Transform3::IDENTITY; asset.bones().len()])
+        .unwrap();
+    pool.park(&mut world, slot2).unwrap();
+    world.restore_snapshot(&snapshot).unwrap();
+
+    assert_eq!(
+        world.state_digest(DigestMode::ExactInternal).unwrap(),
+        before_digest,
+        "M8-R5: snapshot restore digest mismatch"
+    );
+    assert_eq!(pool.instance(slot2).unwrap().mode(), active_mode);
+    assert_stabilized_masses(&world, "after_snapshot_restore");
+
+    let (replayed_digest, replayed_poses) = run_replay(&mut world, &mut pool);
+    assert_eq!(
+        expected_digest, replayed_digest,
+        "M8-R5: rollback replay diverged from live run"
+    );
+    assert_eq!(expected_poses, replayed_poses);
 }
