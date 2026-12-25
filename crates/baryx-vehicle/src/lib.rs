@@ -86,9 +86,11 @@
 
 extern crate alloc;
 
+mod constraint;
 mod controller;
 mod desc;
 mod drivetrain;
+mod mobility;
 mod motorcycle;
 mod patch;
 mod state;
@@ -99,9 +101,10 @@ pub use controller::{VehicleController3d, WheelCorrection3d};
 #[cfg(feature = "f64-world")]
 pub type VehicleController3dF64 = VehicleController3d<baryx_3d::DVec3>;
 pub use desc::{
-    AntiRollBarDesc, DifferentialDesc, DifferentialKind, EngineSettings, Gear, SpringSettings,
-    SteeringSettings, SuspensionSettings, TireSettings, TorquePoint, TransmissionMode,
-    TransmissionSettings, VehicleDesc3d, VehicleInput, WheelDesc3d, WheelProbeMode,
+    AntiRollBarDesc, DifferentialDesc, DifferentialKind, EngineSettings, Gear, SlipCurve,
+    SpringSettings, SteeringSettings, SuspensionSettings, TireSettings, TorquePoint,
+    TransmissionMode, TransmissionSettings, VehicleDesc3d, VehicleInput, WheelDesc3d,
+    WheelProbeMode,
 };
 pub use motorcycle::{
     MotorcycleController3d, MotorcycleDesc3d, MotorcycleInput3d, MotorcycleState3d,

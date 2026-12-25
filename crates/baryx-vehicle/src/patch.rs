@@ -1,27 +1,29 @@
 use baryx_3d::{
     BodyId, BodyPose3d, BodyType, Quat, QueryFilter3d, Shape3d, ShapeCastScratch3d,
-    ShapeCastStatus, Transform3, Vec3, World3dCore, WorldPos3, WorldRayHit3d,
+    ShapeCastStatus, ShapeId, Transform3, Vec3, World3dCore, WorldPos3, WorldRayHit3d,
     geom::{PointProjection3d, project_point_3d},
 };
 use baryx_foundation::math::{
-    Vec2, abs_f32, abs_f64, atan2, clamp_f32, clamp_f64, flush_subnormal_f32, max_f32, max_f64,
-    max_zero_f32, min_f64, narrow_down_f32, sin_cos,
+    Vec2, abs_f32, abs_f64, atan2, clamp_f32, flush_subnormal_f32, max_f32, max_f64, max_zero_f32,
+    min_f64, narrow_down_f32, sin_cos,
 };
 
 use crate::{
-    Result, SteeringSettings, WheelDesc3d, WheelState3d, desc::SpringRates, drivetrain::WheelSpin,
-    finite, require,
+    Result, SteeringSettings, WheelDesc3d, WheelState3d,
+    drivetrain::WheelSpin,
+    finite,
+    mobility::Mobility,
+    require,
+    state::{Corner, MAX_COMPRESSION},
 };
 
 // A near-vertical witness is a curb face rather than a support. Rounded edge
 // witnesses with an upward component can still lift the wheel over the curb.
-const MIN_SUPPORT_DOT: f32 = 0.15;
+
 const TREAD_PLANE_TOLERANCE: f32 = 1.0e-3;
 
 pub(crate) struct Probe {
     shape: Option<Shape3d>,
-    rates: SpringRates,
-    spin_inverse: f64,
 }
 
 pub(crate) struct ProbeContext<'a, P: WorldPos3> {
@@ -30,10 +32,18 @@ pub(crate) struct ProbeContext<'a, P: WorldPos3> {
     pub pose: BodyPose3d<P>,
     pub dt: f32,
     pub filter: QueryFilter3d,
+    pub vertical: Vec3,
+    pub min_dot: f32,
+    pub com: P,
+    pub predict: bool,
+    pub grip: [f32; 2],
 }
 
 #[derive(Clone, Copy)]
 struct Hit<P> {
+    shape_id: ShapeId,
+    subshape_id: u32,
+    friction: f32,
     point: P,
     normal: Vec3,
     body: BodyId,
@@ -41,25 +51,31 @@ struct Hit<P> {
 }
 
 impl Probe {
-    pub fn new(wheel: WheelDesc3d, spin_inertia: f32) -> Result<Self> {
+    pub fn new(wheel: WheelDesc3d) -> Result<Self> {
         Ok(Self {
             shape: wheel.shape()?,
-            rates: wheel.suspension.spring.rates()?,
-            spin_inverse: f64::from(wheel.radius) * f64::from(wheel.radius)
-                / f64::from(spin_inertia),
         })
     }
 
     fn sweep<P: WorldPos3>(
         &self,
-        query: &World3dCore<P>,
+        context: &ProbeContext<'_, P>,
         mount: BodyPose3d<P>,
         up: Vec3,
         wheel: WheelDesc3d,
-        filter: QueryFilter3d,
         scratch: &mut ShapeCastScratch3d,
     ) -> Result<Option<Hit<P>>> {
-        let droop = wheel.suspension.max_length;
+        let query = context.world;
+        let filter = context.filter;
+        let support_normal =
+            |n: Vec3| n.dot(context.vertical) >= context.min_dot && n.dot(up) > 0.05;
+        let friction = |id| combined(query, id, wheel.tire.friction);
+        let offset = if matches!(self.shape, Some(Shape3d::Sphere(_))) {
+            wheel.radius - wheel.probe_radius.unwrap_or(wheel.radius)
+        } else {
+            0.
+        };
+        let droop = wheel.suspension.max_length + offset;
         if let Some(shape) = &self.shape {
             let pose = BodyPose3d::new(mount.p, mount.q * axle_orientation());
             let Some(hit) = query.cast_shape_with_scratch(
@@ -72,11 +88,56 @@ impl Probe {
                     matches!(
                         hit.status,
                         ShapeCastStatus::Hit | ShapeCastStatus::InitialOverlap
-                    ) && hit.contact_normal.dot(up) >= MIN_SUPPORT_DOT
+                    ) && support_normal(hit.contact_normal)
                 },
             )?
             else {
-                return Ok(None);
+                // A parallel barrel can make the convex cast degenerate.
+                // Confirm the projected median on the same supporting fixture.
+                let Shape3d::Cylinder(cylinder) = shape else {
+                    return Ok(None);
+                };
+                let axle = mount.q.rotate(Vec3::X);
+                let Some(ray) = query.cast_ray_f64_with_collector(
+                    mount.p.to_dvec3(),
+                    -up,
+                    f64::from(droop + cylinder.radius * 2.),
+                    filter,
+                    |r| r.t > 0. && support_normal(r.normal) && abs_f32(axle.dot(r.normal)) <= 1e-4,
+                )?
+                else {
+                    return Ok(None);
+                };
+                let n = ray.normal;
+                let length = ray.t as f32 - cylinder.radius / up.dot(n);
+                if length > droop {
+                    return Ok(None);
+                }
+                let center = mount.p.to_dvec3().offset(-up * length);
+                let Some(surface) = query.cast_ray_f64_with_collector(
+                    center,
+                    -n,
+                    f64::from(cylinder.radius + TREAD_PLANE_TOLERANCE),
+                    filter,
+                    |h| {
+                        h.shape_id == ray.shape_id
+                            && h.normal.dot(n) >= 0.99999
+                            && abs_f64(h.t - f64::from(cylinder.radius))
+                                <= f64::from(TREAD_PLANE_TOLERANCE)
+                    },
+                )?
+                else {
+                    return Ok(None);
+                };
+                return Ok(Some(Hit {
+                    point: surface.point,
+                    normal: n,
+                    body: surface.body_id,
+                    shape_id: surface.shape_id,
+                    subshape_id: surface.subshape_id,
+                    friction: friction(surface.shape_id)?,
+                    length,
+                }));
             };
             // Strip the conservative cast tolerance from the travel.
             // A convex sweep reports contact as soon as its separation
@@ -88,8 +149,12 @@ impl Probe {
                 Shape3d::Sphere(sphere) => sphere.radius,
                 Shape3d::Cylinder(cylinder) => {
                     let axle = mount.q.rotate(Vec3::X);
-                    cylinder.radius * axle.cross(normal).length()
-                        + cylinder.half_height * abs_f32(axle.dot(normal))
+                    // Sweep the enclosing cylinder, then evaluate the support
+                    // of a smaller core dilated by the shoulder radius.
+                    let bevel = wheel.shoulder_radius;
+                    (cylinder.radius - bevel) * axle.cross(normal).length()
+                        + (cylinder.half_height - bevel) * abs_f32(axle.dot(normal))
+                        + bevel
                 }
                 _ => 0.0,
             };
@@ -100,19 +165,26 @@ impl Probe {
             // force instead of a distributed patch excites body roll.
             let point = if matches!(shape, Shape3d::Cylinder(_))
                 && normal.dot(hit.surface_normal) >= 0.99999
-                && alignment >= 0.995
+                && abs_f32(mount.q.rotate(Vec3::X).dot(normal)) <= 1.0e-4
             {
                 let center_offset = -up * length;
                 let distance = (center_from_surface + center_offset).dot(normal);
                 let center = mount.p.add_f32(center_offset - normal * distance);
                 // The median plane point is a valid witness only if the
                 // same support actually passes through that part of the tread.
-                let origin = center.to_dvec3().offset(normal * TREAD_PLANE_TOLERANCE);
+                let tolerance = baryx_foundation::math::min_f32(
+                    max_f32(
+                        TREAD_PLANE_TOLERANCE,
+                        center.sub_to_f32(P::default()).length() * f32::EPSILON * 2.,
+                    ),
+                    0.02,
+                );
+                let origin = center.to_dvec3().offset(normal * tolerance);
                 query
                     .cast_ray_f64_with_collector(
                         origin,
                         -normal,
-                        f64::from(2.0 * TREAD_PLANE_TOLERANCE),
+                        f64::from(2.0 * tolerance),
                         filter,
                         |surface| {
                             surface.shape_id == hit.shape
@@ -128,23 +200,23 @@ impl Probe {
                 point,
                 normal,
                 body: hit.body,
-                length,
+                shape_id: hit.shape,
+                subshape_id: hit.subshape,
+                friction: friction(hit.shape)?,
+                length: length - offset,
             }))
         } else {
-            let max_t = droop + wheel.radius;
+            let max_t = droop + wheel.radius + wheel.probe_clearance;
             let hit = query.cast_ray_f64_with_collector(
-                mount.p.to_dvec3(),
+                mount.p.to_dvec3().offset(up * wheel.probe_clearance),
                 -up,
                 f64::from(max_t),
                 filter,
                 |hit| {
-                    interior_boundary(query, hit)
-                        .map_or(hit.normal, |p| p.normal)
-                        .dot(up)
-                        >= MIN_SUPPORT_DOT
+                    support_normal(interior_boundary(query, hit).map_or(hit.normal, |p| p.normal))
                 },
             )?;
-            Ok(hit.map(|hit| {
+            hit.map(|hit| {
                 let (point, normal, t) =
                     interior_boundary(query, &hit).map_or((hit.point, hit.normal, hit.t), |p| {
                         (
@@ -153,13 +225,17 @@ impl Probe {
                             -f64::from(p.distance) / f64::from(p.normal.dot(up)),
                         )
                     });
-                Hit {
+                Ok(Hit {
+                    shape_id: hit.shape_id,
+                    subshape_id: hit.subshape_id,
+                    friction: friction(hit.shape_id)?,
                     point,
                     normal,
                     body: hit.body_id,
-                    length: (t - f64::from(wheel.radius)) as f32,
-                }
-            }))
+                    length: (t - f64::from(wheel.radius) - f64::from(wheel.probe_clearance)) as f32,
+                })
+            })
+            .transpose()
         }
     }
 
@@ -169,109 +245,162 @@ impl Probe {
         desc: WheelDesc3d,
         wheel: &mut WheelState3d<P>,
         scratch: &mut ShapeCastScratch3d,
-    ) -> Result<Option<Patch<P>>> {
-        let ProbeContext {
-            world,
-            chassis,
-            pose,
-            dt,
-            filter,
-        } = *context;
+    ) -> Result<Corner> {
+        let world = context.world;
+        let pose = context.pose;
+        let old = *wheel;
         let suspension = desc.suspension;
         *wheel = WheelState3d {
             suspension_length: suspension.max_length,
-            angular_velocity: wheel.angular_velocity,
-            spin_angle: wheel.spin_angle,
-            steer_angle: wheel.steer_angle,
-            ..WheelState3d::default()
+            angular_velocity: old.angular_velocity,
+            spin_angle: old.spin_angle,
+            steer_angle: old.steer_angle,
+            ..Default::default()
         };
-        let up = pose.q.rotate(Vec3::Y);
-        let steered = pose.q * Quat::from_axis_angle(Vec3::Y, wheel.steer_angle);
+        let up = pose.q.rotate(-desc.suspension_direction);
+        let steered = pose.q
+            * Quat::from_axis_angle(desc.steering_axis, wheel.steer_angle)
+            * desc.orientation;
         let mount = BodyPose3d::new(pose.p.add_f32(pose.q.rotate(desc.mount)), steered);
-        let Some(hit) = self.sweep(world, mount, up, desc, filter, scratch)? else {
-            return Ok(None);
+        let predicted = if context.predict
+            && let (Some(body), Some(shape_id)) = (old.contact_body, old.shape_id)
+            && world.body_type(body) == Some(BodyType::Static)
+            && world.is_body_enabled(body) == Some(true)
+            && world.shape(shape_id).is_some_and(|s| !s.is_sensor)
+            && !context.filter.excluded_bodies.contains(&Some(body))
+            && old.contact_normal.dot(up) > 0.2
+            && old.contact_normal.dot(context.vertical) >= context.min_dot
+        {
+            let n = old.contact_normal;
+            let delta = mount.p.sub_to_f32(old.contact_point);
+            let length = old.suspension_length
+                + (delta.dot(n) - desc.radius - old.suspension_length * up.dot(n)) / up.dot(n);
+            let point = mount.p.add_f32(-up * length - n * desc.radius);
+            (length <= suspension.max_length
+                && point.sub_to_f32(old.contact_point).length() < desc.width * 0.5)
+                .then_some(Hit {
+                    point,
+                    normal: n,
+                    length,
+                    body,
+                    shape_id,
+                    subshape_id: old.subshape_id,
+                    friction: combined(world, shape_id, desc.tire.friction)?,
+                })
+        } else {
+            None
+        };
+        let hit = match predicted {
+            Some(h) => h,
+            None => {
+                let Some(h) = self.sweep(context, mount, up, desc, scratch)? else {
+                    return Ok(Corner::default());
+                };
+                h
+            }
         };
         let normal = hit.normal.normalize_or_zero();
-        let right = steered.rotate(Vec3::X);
-        let forward = right.cross(normal).normalize_or_zero();
+        let heading = steered.rotate(Vec3::Z);
+        let mut forward = steered.rotate(Vec3::X).cross(normal).normalize_or_zero();
+        if forward == Vec3::ZERO {
+            forward = (heading - normal * normal.dot(heading)).normalize_or_zero();
+        }
+        if forward.dot(heading) < 0. {
+            forward = -forward;
+        }
         let right = normal.cross(forward).normalize_or_zero();
-        let alignment = normal.dot(up);
-        require(alignment > 0.0 && forward != Vec3::ZERO && right != Vec3::ZERO)?;
-
+        require(forward != Vec3::ZERO && right != Vec3::ZERO)?;
         let compression = suspension.rest_length - hit.length;
-        let bump_travel = suspension.min_length - hit.length;
-        let bump_rate = 1.0 / suspension.bump_stop_compliance;
-        let load = suspension.preload + self.rates.stiffness * compression;
+        require(compression <= MAX_COMPRESSION)?;
+        let force_point = desc
+            .force_point
+            .map_or(hit.point, |p| pose.p.add_f32(pose.q.rotate(p)));
+        let inverse = world.try_inverse_mass_at_point(context.chassis, force_point, up)?;
+        let rates = suspension
+            .spring
+            .at_mass(if inverse > 0. { 1. / inverse } else { 1. })?;
+        let load = suspension.preload + rates.stiffness * compression;
+        let grip = [
+            hit.friction * desc.tire.longitudinal.peak * context.grip[0],
+            hit.friction * desc.tire.lateral.peak * context.grip[1],
+        ];
         finite(
-            (load + bump_rate * max_zero_f32(bump_travel)).is_finite() && compression.is_finite(),
+            (desc.tire.friction * (max_zero_f32(load) * context.dt)).is_finite()
+                && grip.iter().all(|v| v.is_finite()),
         )?;
         wheel.grounded = true;
         wheel.contact_body = Some(hit.body);
         wheel.contact_point = hit.point;
         wheel.contact_normal = normal;
+        wheel.shape_id = Some(hit.shape_id);
+        wheel.subshape_id = hit.subshape_id;
+        wheel.friction = hit.friction;
+        wheel.grip = grip;
         wheel.suspension_length =
             clamp_f32(hit.length, suspension.min_length, suspension.max_length);
         wheel.compression = max_zero_f32(compression);
-
-        let inverse = |direction| -> Result<(f32, f32)> {
-            let car = world.try_inverse_mass_at_point(chassis, hit.point, direction)?;
-            let ground = world.try_inverse_mass_at_point(hit.body, hit.point, direction)?;
-            let total = max_zero_f32(car) + max_zero_f32(ground);
-            finite(total.is_finite())?;
-            Ok((total, ground))
-        };
-        let (normal_inverse, ground_n) = inverse(normal)?;
-        let (long_inverse, ground_x) = inverse(forward)?;
-        let (lat_inverse, ground_y) = inverse(right)?;
-        let xx = f64::from(long_inverse);
-        let yy = f64::from(lat_inverse);
-        let (xy, cross_error) = if xx > 0.0 && yy > 0.0 {
-            let (diagonal, _) = inverse(forward + right)?;
-            (
-                f64::from(diagonal) - 0.5 * (xx + yy),
-                (xx + yy) * 4.0 * f64::from(f32::EPSILON),
-            )
-        } else {
-            (0.0, 0.0)
-        };
-        let tangents = TangentMass { xx, xy, yy };
-        let rolling_tangents = TangentMass {
-            xx: tangents.xx + self.spin_inverse,
-            ..tangents
-        };
-        let velocity = relative(world, chassis, hit.body, hit.point, dt)?;
-        let speed = max_f32(
-            abs_f32(velocity.dot(forward)),
-            abs_f32(wheel.angular_velocity * desc.radius),
-        );
-        let lateral_speed = abs_f32(velocity.dot(right));
-        finite(speed.is_finite() && lateral_speed.is_finite())?;
-        let roll = max_f32(speed, lateral_speed);
-        let blend = clamp_f32(roll / desc.tire.static_speed - 1.0, 0.0, 1.0);
-        Ok(Some(Patch {
-            body: hit.body,
-            point: hit.point,
-            dynamic_ground: world.body_type(hit.body) == Some(BodyType::Dynamic)
-                && (ground_n > 0.0 || ground_x > 0.0 || ground_y > 0.0),
-            normal,
+        let mut c = Corner {
+            arm: force_point.sub_to_f32(context.com),
             forward,
             right,
-            alignment,
-            rates: self.rates,
-            bump_travel,
-            bump_rate,
+            alignment: max_f32(0.5, normal.dot(up)),
             compression,
             load,
-            normal_inverse,
-            tangents,
-            static_inverse: tangents.pseudoinverse(cross_error),
-            rolling_inverse: rolling_tangents.pseudoinverse(cross_error),
-            brush_blend: blend * blend * (3.0 - 2.0 * blend),
-            reference_speed: max_f32(speed, desc.tire.static_speed),
-            normal_impulse: 0.0,
-            tire_impulse: Vec2::ZERO,
-        }))
+            stiffness: rates.stiffness,
+            bump: rates.bump,
+            rebound: rates.rebound,
+            stop: suspension.min_length - hit.length,
+            ..Default::default()
+        };
+        let ground_v = world.try_predicted_velocity_at_point(hit.body, hit.point, context.dt)?;
+        let v = world.try_velocity_at_point(context.chassis, force_point)? - ground_v;
+        match world.body_type(hit.body) {
+            Some(BodyType::Dynamic) => {
+                if load > 0.
+                    || v.dot(normal) < 0.
+                    || world.gravity() != Vec3::ZERO
+                    || world.is_body_awake(hit.body) == Some(true)
+                {
+                    let origin = world
+                        .body_transform(hit.body)
+                        .ok_or(baryx_3d::PhysicsError::InvalidHandle)?
+                        .p;
+                    let (ground, com) = Mobility::sample(world, hit.body, origin)?;
+                    c.dynamic = 1.;
+                    c.ground = ground;
+                    c.ground_arm = hit.point.sub_to_f32(com);
+                }
+            }
+            Some(BodyType::Kinematic) => c.prescribed = ground_v,
+            _ => {}
+        }
+        let speed = max_f32(
+            abs_f32(v.dot(forward)),
+            abs_f32(wheel.angular_velocity * desc.radius),
+        );
+        c.reference_speed = max_f32(speed, desc.tire.static_speed);
+        let blend = clamp_f32(
+            max_f32(speed, abs_f32(v.dot(right))) / desc.tire.static_speed - 1.,
+            0.,
+            1.,
+        );
+        c.blend = blend * blend * (3. - 2. * blend);
+        if old.shape_id == wheel.shape_id
+            && old.subshape_id == wheel.subshape_id
+            && old.contact_body == wheel.contact_body
+            && old.contact_normal.dot(normal) > 0.99
+        {
+            c.warm = 1.;
+        }
+        Ok(c)
     }
+}
+fn combined<P: WorldPos3>(world: &World3dCore<P>, id: ShapeId, tire: f32) -> Result<f32> {
+    let road = world
+        .shape(id)
+        .ok_or(baryx_3d::PhysicsError::InvalidHandle)?
+        .friction;
+    Ok(baryx_foundation::math::sqrt_f32(road) * baryx_foundation::math::sqrt_f32(tire))
 }
 
 // The host can return a synthetic upward ray normal when the hardpoint is
@@ -305,177 +434,128 @@ fn interior_boundary<P: WorldPos3>(
     boundary.inside.then_some(boundary)
 }
 
-fn relative<P: WorldPos3>(
-    world: &World3dCore<P>,
-    chassis: BodyId,
-    ground: BodyId,
-    point: P,
-    dt: f32,
-) -> Result<Vec3> {
-    let v = world.try_free_velocity_at_point(chassis, point, dt)?
-        - world.try_free_velocity_at_point(ground, point, dt)?;
-    finite(v.is_finite())?;
-    Ok(v)
-}
-
-pub(crate) struct Patch<P> {
-    pub body: BodyId,
-    pub point: P,
-    pub dynamic_ground: bool,
-    normal: Vec3,
-    forward: Vec3,
-    right: Vec3,
-    alignment: f32,
-    rates: SpringRates,
-    bump_travel: f32,
-    bump_rate: f32,
-    pub compression: f32,
-    pub load: f32,
-    normal_inverse: f32,
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Patch {
     tangents: TangentMass,
     static_inverse: TangentMass,
     rolling_inverse: TangentMass,
     brush_blend: f32,
     reference_speed: f32,
-    normal_impulse: f32,
-    tire_impulse: Vec2,
+    pub normal_inverse: f32,
+    pub spring: f32,
+    pub stop: f32,
+    pub tire: Vec2,
+    pub travel: f32,
+    pub normal_speed: f32,
+    pub total: Vec3,
+    pub total_stop: f32,
+    pub speed: Vec2,
 }
-
-impl<P: WorldPos3> Patch<P> {
-    pub fn supporting(&self) -> bool {
-        self.normal_impulse > 0.0
-    }
-
-    pub fn available_load(&self) -> f32 {
-        max_zero_f32(self.load + self.bump_rate * max_zero_f32(self.bump_travel))
-    }
-
-    // The host submits the converged load as a force across all substeps.
-    // Apply only each row's delta in the trial, with the same damping history.
-    fn trial_load(
-        &self,
-        world: &mut World3dCore<P>,
-        chassis: BodyId,
-        delta: Vec3,
-        dt: f32,
-    ) -> Result {
-        if delta != Vec3::ZERO {
-            let force = delta * (1. / dt);
-            world.apply_force_at_point(chassis, force, self.point)?;
-            if self.dynamic_ground {
-                world.apply_force_at_point(self.body, -force, self.point)?;
-            }
+impl Patch {
+    pub fn new(c: Corner, chassis: Mobility, n: Vec3, radius: f32, inertia: f32) -> Self {
+        let response = |dir| chassis.response(c.arm, dir) + c.ground.response(c.ground_arm, dir);
+        let xx = f64::from(max_zero_f32(c.forward.dot(response(c.forward))));
+        let xy = f64::from(c.right.dot(response(c.forward)));
+        let yy = f64::from(max_zero_f32(c.right.dot(response(c.right))));
+        let cross_error = (xx + yy) * 4. * f64::from(f32::EPSILON);
+        let tangents = TangentMass { xx, xy, yy };
+        let rolling = TangentMass {
+            xx: xx + f64::from(radius) * f64::from(radius) / f64::from(inertia),
+            xy,
+            yy,
+        };
+        Self {
+            normal_inverse: max_zero_f32(n.dot(response(n))),
+            tangents,
+            static_inverse: tangents.pseudoinverse(cross_error),
+            rolling_inverse: rolling.pseudoinverse(cross_error),
+            brush_blend: c.blend,
+            reference_speed: c.reference_speed,
+            ..Default::default()
         }
-        Ok(())
     }
-
-    pub fn solve_suspension(
+    pub fn normal(&self) -> f32 {
+        self.spring + self.stop
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn suspension(
         &mut self,
-        world: &mut World3dCore<P>,
-        chassis: BodyId,
-        dt: f32,
-        push_limit: f32,
-    ) -> Result {
-        let speed = relative(world, chassis, self.body, self.point, dt)?.dot(self.normal);
-        let old = self.normal_impulse;
-        let damper = if speed < 0.0 {
-            self.rates.bump
+        c: Corner,
+        speed: f32,
+        transfer: f32,
+        h: f32,
+        push: bool,
+        limit: f32,
+        compliance: f32,
+    ) -> f32 {
+        let old = self.normal();
+        let k = self.normal_inverse;
+        let free = speed - old * k;
+        let damper = if speed < 0. { c.bump } else { c.rebound };
+        let d = (damper + c.stiffness * h) * h / c.alignment;
+        let load = c.load - c.stiffness * self.travel + transfer;
+        self.spring = max_zero_f32((load * h / c.alignment - d * free) / (1. + d * k));
+        // Speculate only up to the stop. Push corrects penetration, Relax removes
+        // its separating velocity without unwinding physical spring momentum.
+        let depth = (c.stop - self.travel) * c.alignment;
+        let target = if depth < 0. {
+            depth / h
+        } else if push {
+            clamp_f32(depth * h / (h * h + compliance * k), 0., limit)
         } else {
-            self.rates.rebound
+            0.
         };
-        // Backward Euler for the spring and damper at the end-of-tick speed.
-        // d(length)/dt = relative normal speed / alignment, and virtual work
-        // maps the axial force back to the normal with the same factor.
-        let h = f64::from(dt);
-        let alignment = f64::from(self.alignment);
-        let inverse = f64::from(self.normal_inverse);
-        let free_speed = f64::from(speed) - f64::from(old) * inverse;
-        let cap = if inverse > 0.0 {
-            max_f64(0.0, (f64::from(push_limit) - free_speed) / inverse)
+        self.stop = if k > 0. {
+            max_zero_f32((target - free) / k - self.spring)
         } else {
-            f64::INFINITY
+            0.
         };
-        let solve = |load: f64, stiffness: f64| {
-            let compliance = (f64::from(damper) + stiffness * h) * h / (alignment * alignment);
-            let target = load * h / alignment;
-            clamp_f64(
-                (target - compliance * free_speed) / (1.0 + compliance * inverse),
-                0.0,
-                cap,
-            )
-        };
-        let bump_travel = f64::from(self.bump_travel);
-        let end_bump = |impulse| bump_travel - (free_speed + impulse * inverse) * h / alignment;
-        let load = f64::from(self.load);
-        let stiffness = f64::from(self.rates.stiffness);
-        let normal = solve(load, stiffness);
-        let next = if end_bump(normal) > 0.0 {
-            let bump_rate = f64::from(self.bump_rate);
-            let stopped = solve(load + bump_rate * bump_travel, stiffness + bump_rate);
-            if end_bump(stopped) < 0.0 && inverse > 0.0 {
-                // Round-off at the branch boundary can put the active solution
-                // just past min_length. In that case use the boundary itself.
-                clamp_f64(
-                    (bump_travel * alignment / h - free_speed) / inverse,
-                    normal,
-                    cap,
-                )
-            } else {
-                stopped
-            }
-        } else {
-            normal
-        } as f32;
-        finite(next.is_finite())?;
-        if inverse > 0.0 {
-            self.trial_load(world, chassis, self.normal * (next - old), dt)?;
-        }
-        self.normal_impulse = next;
-        Ok(())
+        self.normal_speed = free + k * self.normal();
+        self.normal() - old
     }
-
     pub fn solve_tire(
         &mut self,
-        world: &mut World3dCore<P>,
-        chassis: BodyId,
-        dt: f32,
+        velocity: Vec2,
         desc: WheelDesc3d,
         axis: &mut WheelSpin,
-        lateral_fraction: f32,
-    ) -> Result {
-        let budget = desc.tire.friction * self.normal_impulse;
-        finite(budget.is_finite())?;
-        let old = self.tire_impulse;
-        let v = relative(world, chassis, self.body, self.point, dt)?;
-        let velocity = Vec2::new(v.dot(self.forward), v.dot(self.right));
+        radius: f32,
+        budget: Vec2,
+    ) -> Result<Vec2> {
+        let old = self.tire;
         let mut target = Vec2::ZERO;
-        if budget > 0.0 {
+        if budget.x > 0. || budget.y > 0. {
             let stop = self.static_inverse.mul_vec2(-velocity);
-            let stop_brake = axis.stop_impulse(stop.x * desc.radius);
+            let stop_brake = axis.stop_impulse(stop.x * radius);
             let rolling_stop = if axis.can_hold(stop_brake) {
                 stop
             } else {
                 let spin = axis.spin_at_limit(stop_brake);
                 // At the selected brake limit, the tire and wheel inertia both
                 // contribute to the longitudinal row.
-                let rhs = Vec2::new(spin * desc.radius - velocity.x, -velocity.y);
+                let rhs = Vec2::new(spin * radius - velocity.x, -velocity.y);
                 self.rolling_inverse.mul_vec2(rhs)
             };
             target = old + rolling_stop;
             if self.brush_blend > 0.0 {
-                let radius = f64::from(desc.radius);
+                let radius = f64::from(radius);
                 let long_speed = f64::from(velocity.x);
                 let longitudinal = self.tangents.xx;
                 let long = brush_impulse(
                     f64::from(old.x) + axis.zero_slip_delta(radius, long_speed, longitudinal),
                     longitudinal + radius * radius / f64::from(axis.inertia),
                     self.reference_speed,
+                    budget.x,
                     |j| {
                         let delta = j - f64::from(old.x);
                         let spin = axis.spin_after(delta * radius);
                         let slip = (spin * radius - (long_speed + longitudinal * delta))
                             / f64::from(self.reference_speed);
-                        budget * brush(desc.tire.longitudinal_stiffness * slip as f32)
+                        budget.x
+                            * response(
+                                desc.tire.longitudinal,
+                                desc.tire.longitudinal_stiffness,
+                                slip as f32,
+                            )
                     },
                 );
                 let lat_speed = f64::from(velocity.y);
@@ -487,78 +567,73 @@ impl<P: WorldPos3> Patch<P> {
                 } else {
                     f64::INFINITY
                 };
-                let lat = brush_impulse(lat_stop, lateral, self.reference_speed, |j| {
+                let lat = brush_impulse(lat_stop, lateral, self.reference_speed, budget.y, |j| {
                     let speed = (lat_speed + lateral * (j - f64::from(old.y))) as f32;
-                    budget
-                        * brush(-desc.tire.lateral_stiffness * atan2(speed, self.reference_speed))
+                    budget.y
+                        * response(
+                            desc.tire.lateral,
+                            desc.tire.lateral_stiffness,
+                            -atan2(speed, self.reference_speed),
+                        )
                 });
-                target = circle(target, f64::from(budget)) * (1.0 - self.brush_blend)
+                target = ellipse(target, budget) * (1.0 - self.brush_blend)
                     + Vec2::new(long, lat) * self.brush_blend;
             }
         }
         finite(target.is_finite())?;
-        // Limit lateral scrub on tracks before projecting onto the grip circle.
-        if lateral_fraction < 1.0 {
-            let limit = lateral_fraction * budget;
-            target.y = clamp_f32(target.y, -limit, limit);
-        }
-        let next = circle(target, f64::from(budget));
+        let next = ellipse(target, budget);
         let delta = next - old;
-        self.trial_load(
-            world,
-            chassis,
-            self.forward * delta.x + self.right * delta.y,
-            dt,
-        )?;
         axis.angular_velocity = (f64::from(axis.angular_velocity)
-            - f64::from(delta.x) * f64::from(desc.radius) / f64::from(axis.inertia))
+            - f64::from(delta.x) * f64::from(radius) / f64::from(axis.inertia))
             as f32;
         axis.solve_brake()?;
-        self.tire_impulse = next;
-        Ok(())
+        self.tire = next;
+        self.speed = velocity
+            + Vec2::new(
+                (self.tangents.xx * f64::from(delta.x) + self.tangents.xy * f64::from(delta.y))
+                    as f32,
+                (self.tangents.yy * f64::from(delta.y) + self.tangents.xy * f64::from(delta.x))
+                    as f32,
+            );
+        Ok(delta)
     }
+}
 
-    pub fn finish(
-        &self,
-        world: &World3dCore<P>,
-        chassis: BodyId,
-        desc: WheelDesc3d,
-        wheel: &mut WheelState3d<P>,
-        dt: f32,
-    ) -> Result {
-        let velocity = relative(world, chassis, self.body, self.point, dt)?;
-        let contact_speed = velocity.dot(self.forward);
-        let wheel_speed = wheel.angular_velocity * desc.radius;
-        let speed = max_f32(
-            desc.tire.static_speed,
-            max_f32(abs_f32(contact_speed), abs_f32(wheel_speed)),
-        );
-        wheel.longitudinal_slip = (wheel_speed - contact_speed) / speed;
-        wheel.lateral_slip = atan2(
-            velocity.dot(self.right),
-            max_f32(desc.tire.static_speed, abs_f32(contact_speed)),
-        );
-        wheel.suspension_force = self.normal_impulse / dt;
-        let tire_force = self.tire_impulse * (1.0 / dt);
-        finite(tire_force.is_finite() && wheel.suspension_force.is_finite())?;
-        let force = circle(
-            tire_force,
-            f64::from(desc.tire.friction) * f64::from(wheel.suspension_force),
-        );
-        wheel.longitudinal_force = force.x;
-        wheel.lateral_force = force.y;
-        finite(
-            force.is_finite()
-                && wheel.longitudinal_slip.is_finite()
-                && wheel.lateral_slip.is_finite(),
-        )
+pub(crate) fn budget(grip: [f32; 2], load: f32) -> Vec2 {
+    Vec2::new(grip[0] * load, grip[1] * load)
+}
+pub(crate) fn ellipse(mut j: Vec2, limit: Vec2) -> Vec2 {
+    if limit.x == limit.y {
+        return circle(j, f64::from(limit.x));
     }
-
-    pub fn force(&self, wheel: &WheelState3d<P>) -> Vec3 {
-        self.normal * wheel.suspension_force
-            + self.forward * wheel.longitudinal_force
-            + self.right * wheel.lateral_force
+    if limit.x <= 0. {
+        return Vec2::new(0., clamp_f32(j.y, -limit.y, limit.y));
     }
+    if limit.y <= 0. {
+        return Vec2::new(clamp_f32(j.x, -limit.x, limit.x), 0.);
+    }
+    let x = f64::from(j.x) / f64::from(limit.x);
+    let y = f64::from(j.y) / f64::from(limit.y);
+    if x * x + y * y > 1. {
+        j = j * ((1. - 4. * f32::EPSILON) / baryx_foundation::math::sqrt_f64(x * x + y * y) as f32);
+    }
+    j
+}
+fn response(curve: crate::SlipCurve, stiffness: f32, slip: f32) -> f32 {
+    let x = abs_f32(slip);
+    let grip = if x < curve.peak_slip {
+        let t = x / curve.peak_slip;
+        let a = clamp_f32(stiffness * curve.peak_slip, 0., 3.);
+        t * (a + t * (3. - 2. * a + t * (a - 2.)))
+    } else {
+        1. - (1. - curve.sliding)
+            * clamp_f32(
+                (x - curve.peak_slip) / (curve.slide_slip - curve.peak_slip),
+                0.,
+                1.,
+            )
+    };
+    if slip < 0. { -grip } else { grip }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -623,18 +698,19 @@ fn circle(impulse: Vec2, limit: f64) -> Vec2 {
     )
 }
 
-fn brush(value: f32) -> f32 {
-    let x = clamp_f32(value * (1.0 / 3.0), -1.0, 1.0);
-    x * (3.0 - 3.0 * abs_f32(x) + x * x)
-}
-
-fn brush_impulse(zero_slip: f64, slope: f64, speed: f32, demand: impl Fn(f64) -> f32) -> f32 {
-    // The zero-impulse demand is already in the Coulomb budget. Intersect
-    // that bound with the impulse at which the relative slip reverses.
+fn brush_impulse(
+    zero_slip: f64,
+    slope: f64,
+    speed: f32,
+    peak: f32,
+    demand: impl Fn(f64) -> f32,
+) -> f32 {
+    // Bracket by peak grip and the zero-slip impulse. The descending branch
+    // can exceed the initial demand, so only the sign comes from free slip.
     let free = f64::from(demand(0.0));
     let sign = if free < 0.0 { -1.0 } else { 1.0 };
     let mut low = 0.0;
-    let mut high = max_f64(0.0, min_f64(sign * free, sign * zero_slip));
+    let mut high = max_f64(0.0, min_f64(f64::from(peak), sign * zero_slip));
     for _ in 0..52 {
         if (high - low) * slope <= f64::from(speed) * 1.0e-7 && high - low <= high * 1.0e-7 {
             break;
@@ -675,9 +751,9 @@ pub(crate) fn mesh_pose<P: WorldPos3>(
     desc: WheelDesc3d,
     wheel: &WheelState3d<P>,
 ) -> Result<BodyPose3d<P>> {
-    let center = desc.mount - Vec3::Y * wheel.suspension_length;
+    let center = desc.mount + desc.suspension_direction * wheel.suspension_length;
     let p = chassis.p.add_f32(chassis.q.rotate(center));
-    let steer = Quat::from_axis_angle(Vec3::Y, wheel.steer_angle);
+    let steer = Quat::from_axis_angle(desc.steering_axis, wheel.steer_angle) * desc.orientation;
     let spin = Quat::from_axis_angle(Vec3::X, wheel.spin_angle);
     let q = (chassis.q * steer * spin * axle_orientation())
         .normalize()

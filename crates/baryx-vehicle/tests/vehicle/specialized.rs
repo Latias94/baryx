@@ -96,10 +96,16 @@ fn tracks_pivot_and_differential() {
                 let sample = t.telemetry().unwrap();
                 assert!(sample.left.angular_velocity > 0.0 && sample.right.angular_velocity < 0.0);
                 if tick == 90 {
-                    assert!(spin.y > 1.5 && pose.q.rotate(Vec3::Z).x > 0.95);
+                    assert!(
+                        spin.y > 1.5 && pose.q.rotate(Vec3::Z).x > 0.95,
+                        "{spin:?} {pose:?}"
+                    );
                 }
             } else if tick > 90 {
-                assert!(spin.y > 0.05 && pose.p.x > 0.2 && pose.p.z > 3.0);
+                assert!(
+                    spin.y > 0.05 && pose.p.x > 0.2 && pose.p.z > 3.0,
+                    "{spin:?} {pose:?}"
+                );
             }
         }
     }
@@ -309,7 +315,7 @@ fn single_track_support_and_independent_brakes() {
             assert_eq!(s.right.suspension_force, 0.0);
             assert_eq!(s.right.longitudinal_force, 0.0);
             if tick == 4 {
-                assert!(s.right.angular_velocity > s.left.angular_velocity);
+                assert_eq!(s.right.belt_velocity, s.left.belt_velocity);
             }
             if tick == 9 {
                 assert_eq!(s.right.angular_velocity, 0.0);
@@ -628,12 +634,93 @@ fn fully_airborne_banks_spin_independently_and_brake_to_rest() {
     )
     .unwrap();
     assert_eq!(t.telemetry().unwrap().left.angular_velocity, 0.0);
-    assert_eq!(
+    near(
         t.telemetry().unwrap().right.angular_velocity,
-        sample.right.angular_velocity
+        sample.right.angular_velocity / (1. + DT * t.descriptor().roadwheel.angular_damping),
+        2e-6,
     );
     assert_eq!(
         w.body_velocity(t.chassis()).unwrap(),
         (Vec3::ZERO, Vec3::ZERO)
     );
+}
+#[test]
+fn signed_lean_airborne_decay_and_high_speed_lock() {
+    for speed in [-4., 30.] {
+        let mut w = world();
+        floor(&mut w);
+        let mut body = BodyDesc3d::dynamic_at(Vec3::new(0., 0.71, -30.));
+        body.linear_velocity = Vec3::Z * speed;
+        let mut bike = bike(&mut w, body, Default::default());
+        let input = MotorcycleInput3d {
+            steer: if speed < 0. { 0.4 } else { 1. },
+            ..Default::default()
+        };
+        for i in 0..if speed < 0. { 60 } else { 240 } {
+            let pose = w.body_transform(bike.chassis()).unwrap();
+            let v = w
+                .body_velocity(bike.chassis())
+                .unwrap()
+                .0
+                .dot(pose.q.rotate(Vec3::Z));
+            bike.step(&mut w, DT, input).unwrap();
+            let t = bike.telemetry().unwrap();
+            let (s, c) = foundation::math::sin_cos(bike.descriptor().max_lean_angle);
+            let lock = foundation::math::atan2(G * 1.6 * s, v * v * c);
+            assert!(t.front.steer_angle.abs() <= lock + 1e-6, "{i} {t:?}");
+            assert!(pose.q.rotate(Vec3::Y).y > 0.5, "{speed} {i} {t:?}");
+            if speed < 0. && i == 59 {
+                assert!(t.lean_angle < 0., "{t:?}");
+            }
+        }
+        let pose = w.body_transform(bike.chassis()).unwrap();
+        w.set_body_transform(bike.chassis(), pose.p + Vec3::Y * 30., pose.q)
+            .unwrap();
+        let mut previous = bike.telemetry().unwrap().filtered_lean_angle.abs();
+        for _ in 0..60 {
+            bike.step(&mut w, DT, input).unwrap();
+            let t = bike.telemetry().unwrap();
+            assert!(
+                !t.balance_active && t.lean_torque == 0. && t.filtered_lean_angle.abs() <= previous
+            );
+            previous = t.filtered_lean_angle.abs();
+        }
+    }
+}
+#[test]
+fn bank_feedback_and_loaded_pivot_only() {
+    for front_loaded in [true, false] {
+        let mut w = world();
+        let q = Quat::from_axis_angle(Vec3::Z, 0.12);
+        let mut ground = BodyDesc3d::static_at(q.rotate(-Vec3::Y * 0.5));
+        ground.rotation = q;
+        let road = w.create_body(ground).unwrap();
+        let mut shape = box_shape(Vec3::new(20., 0.5, 20.), 0.);
+        shape.friction = 0.;
+        w.attach_shape(road, shape).unwrap();
+        let mut body = BodyDesc3d::dynamic_at(q.rotate(Vec3::Y * 0.69));
+        body.rotation = q;
+        let mut d = MotorcycleDesc3d::default();
+        if !front_loaded {
+            d.front.mount.y += 0.5;
+        }
+        let mut bike = bike(&mut w, body, d);
+        bike.step(&mut w, DT, Default::default()).unwrap();
+        let s = bike.telemetry().unwrap();
+        assert_eq!(s.balance_active, front_loaded);
+        if front_loaded {
+            let (v, a) = w.body_velocity(bike.chassis()).unwrap();
+            let arm = s.front.contact_point - w.body_transform(bike.chassis()).unwrap().p;
+            let lateral = q.rotate(Vec3::X);
+            let patch = (v + Vec3::Y * (G * DT) + a.cross(arm)).dot(lateral);
+            assert!(
+                a.z.abs() > 0.01 && patch.abs() < 0.01,
+                "{v:?} {a:?} {patch}"
+            );
+            bike.step(&mut w, DT, Default::default()).unwrap();
+            assert!(bike.telemetry().unwrap().target_lean_angle < 0.);
+        } else {
+            assert_eq!(s.lean_torque, 0.);
+        }
+    }
 }

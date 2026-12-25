@@ -10,7 +10,7 @@ use alloc::vec;
 use baryx_3d::{BodyId, BodyPose3d, CollisionFilter, PhysicsError, Vec3, World3dCore, WorldPos3};
 use baryx_foundation::{
     fp_guard::DeterministicFpGuard,
-    math::{abs_f32, atan2, clamp_f32, max_zero_f32, sin_cos},
+    math::{abs_f32, atan2, clamp_f32, sin_cos},
 };
 
 /// Inline front and rear suspension, rear motor and roll control settings.
@@ -22,6 +22,10 @@ pub struct MotorcycleDesc3d {
     pub rear: WheelDesc3d,
     /// Layers visible to both probes.
     pub probe_filter: CollisionFilter,
+    /// Replace the chassis gravity vector for suspension and balance.
+    pub gravity_override: Option<Vec3>,
+    /// Number of ticks between static plane refreshes, zero for every tick.
+    pub probe_skip_ticks: u8,
     /// Rear wheel stall torque in N·m.
     pub drive_torque: f32,
     /// Rear wheel no-load speed in rad/s.
@@ -62,12 +66,14 @@ impl MotorcycleDesc3d {
             front,
             rear,
             probe_filter: CollisionFilter::ALL,
+            gravity_override: None,
+            probe_skip_ticks: 0,
             drive_torque: 360.0,
             max_angular_velocity: 120.0,
             max_steer_angle: 0.5,
             max_lean_angle: 0.72,
             crash_angle: 1.1,
-            lean_stiffness: 6500.0,
+            lean_stiffness: 9500.0,
             lean_damping: 1400.0,
             max_lean_torque: 1800.0,
             lean_response_time: 0.14,
@@ -106,6 +112,8 @@ impl MotorcycleDesc3d {
         desc.wheels[0].steer = true;
         desc.wheels[1].steer = false;
         desc.probe_filter = self.probe_filter;
+        desc.gravity_override = self.gravity_override;
+        desc.probe_skip_ticks = self.probe_skip_ticks;
         Ok(desc)
     }
 
@@ -148,7 +156,7 @@ impl MotorcycleDesc3d {
             };
             drive.motor(
                 i,
-                wheel.angular_velocity,
+                wheel.angular_velocity / (1. + dt * desc.angular_damping),
                 torque,
                 self.max_angular_velocity,
                 desc.brake_torque * input.brake,
@@ -166,22 +174,22 @@ impl MotorcycleDesc3d {
         pose: BodyPose3d<P>,
         frame: &mut Frame<P>,
         dt: f32,
-    ) -> Result<Balance<P>> {
+    ) -> Result {
         let Controls::Motorcycle(input, lean) = &mut frame.controls else {
             return Err(PhysicsError::InvalidParameter);
         };
         let forward = pose.q.rotate(Vec3::Z);
         let up = pose.q.rotate(Vec3::Y);
         let right = pose.q.rotate(Vec3::X);
-        let velocity = world
+        let (velocity, omega) = world
             .body_velocity(chassis)
-            .ok_or(PhysicsError::InvalidHandle)?
-            .0;
+            .ok_or(PhysicsError::InvalidHandle)?;
         let speed = velocity.dot(forward);
         let gravity = world.gravity()
             * world
                 .body_gravity_scale(chassis)
                 .ok_or(PhysicsError::InvalidHandle)?;
+        let gravity = self.gravity_override.unwrap_or(gravity);
         let g = gravity.length();
         let vertical = if g > 1.0e-10 {
             -gravity * (1.0 / g)
@@ -196,7 +204,7 @@ impl MotorcycleDesc3d {
         // atan2 avoids dividing by gravity, wheelbase or the steering cosine.
         lean.target = if gl > 0.0 {
             clamp_f32(
-                atan2(v2 * sin, gl * cos),
+                atan2(speed * abs_f32(speed) * sin, gl * cos),
                 -self.max_lean_angle,
                 self.max_lean_angle,
             )
@@ -204,54 +212,71 @@ impl MotorcycleDesc3d {
             0.0
         };
         lean.angle = atan2(-right.dot(vertical), up.dot(vertical));
-        lean.filtered += (lean.target - lean.filtered) * (dt / (dt + self.lean_response_time));
+        // Feed back the last solved resultant, including bank and lateral slip.
+        let mut resultant = Vec3::ZERO;
+        for (w, c) in frame.wheels[..2].iter().zip(&frame.corners) {
+            resultant += w.contact_normal * w.suspension_force
+                + c.right * w.lateral_force
+                + c.forward * w.longitudinal_force;
+        }
+        if resultant.dot(vertical) > 0. {
+            let horizontal = vertical.cross(forward).normalize_or_zero();
+            let measured = atan2(resultant.dot(horizontal), resultant.dot(vertical));
+            let signed = if speed < 0. { -measured } else { measured };
+            lean.target = clamp_f32(
+                0.2 * lean.target
+                    + 0.25 * signed
+                    + 0.55 * atan2(abs_f32(speed) * omega.dot(vertical), g),
+                -self.max_lean_angle,
+                self.max_lean_angle,
+            );
+        }
+        let filtered =
+            lean.filtered + (lean.target - lean.filtered) * (dt / (dt + self.lean_response_time));
         lean.active = false;
         lean.torque = 0.0;
         // As the rider leans in, unwind the transient opposite lock. Limit
         // sustained curvature to what the maximum bank angle can support.
         let (s, c) = sin_cos(self.max_lean_angle);
         let lock = if v2 > 0.0 && gl > 0.0 {
-            atan2(gl * s, v2 * c)
+            baryx_foundation::math::min_f32(
+                atan2(gl * s, v2 * c * abs_f32(self.front.steering_axis.y)),
+                self.max_steer_angle,
+            )
         } else {
             self.max_steer_angle
         };
-        let counter = self.counter_steer * (lean.target - lean.filtered);
-        frame.wheels[0].steer_angle = clamp_f32(
-            clamp_f32(steer, -lock, lock) - counter,
-            -self.max_steer_angle,
-            self.max_steer_angle,
+        let counter = clamp_f32(
+            self.counter_steer * (lean.target - filtered),
+            -1.5 * lock,
+            1.5 * lock,
         );
+        frame.wheels[0].steer_angle =
+            clamp_f32(clamp_f32(steer, -lock, lock) - counter, -lock, lock);
         finite(
             lean.angle.is_finite()
                 && lean.filtered.is_finite()
                 && frame.wheels[0].steer_angle.is_finite(),
         )?;
 
-        // The symmetric second difference cancels translation and the COM
-        // offset in the point mobility, leaving the inverse roll inertia.
-        let upper = pose.p.add_f32(up);
-        let lower = pose.p.add_f32(-up);
-        let inverse = |point| world.try_inverse_mass_at_point(chassis, point, right);
-        let mobility =
-            max_zero_f32(0.5 * inverse(upper)? + 0.5 * inverse(lower)? - inverse(pose.p)?);
-        let damping = self.lean_damping + dt * self.lean_stiffness;
-        let spring = self.lean_stiffness * (lean.angle - lean.filtered);
-        let denominator = 1.0 + damping * dt * mobility;
-        finite(denominator.is_finite() && spring.is_finite())?;
-        Ok(Balance {
-            forward,
-            right,
-            upper,
-            lower,
-            spring,
-            damping,
-            denominator,
-            limit: self.max_lean_torque,
-            enabled: g > 1.0e-10
-                && mobility > 0.0
-                && abs_f32(lean.angle) < self.crash_angle
-                && up.dot(vertical) > 0.0,
-        })
+        frame.setup.roll_axis = forward;
+        frame.setup.lean_limit =
+            if g > 1e-10 && abs_f32(lean.angle) < self.crash_angle && up.dot(vertical) > 0. {
+                self.max_lean_torque
+            } else {
+                0.
+            };
+        frame.setup.lean_spring = self.lean_stiffness * (lean.angle - filtered);
+        frame.setup.lean_damping = self.lean_damping + dt * self.lean_stiffness;
+        finite(frame.setup.lean_spring.is_finite() && frame.setup.lean_damping.is_finite())
+    }
+    pub(crate) fn filter<P>(&self, frame: &mut Frame<P>, dt: f32, supported: bool) {
+        if let Controls::Motorcycle(_, ref mut lean) = frame.controls {
+            if !supported {
+                lean.target = 0.;
+            }
+            lean.filtered += (lean.target - lean.filtered) * (dt / (dt + self.lean_response_time));
+        }
     }
 }
 
@@ -284,51 +309,6 @@ pub(crate) struct Lean {
     pub filtered: f32,
     pub torque: f32,
     pub active: bool,
-}
-
-pub(crate) struct Balance<P> {
-    pub forward: Vec3,
-    right: Vec3,
-    upper: P,
-    lower: P,
-    spring: f32,
-    damping: f32,
-    denominator: f32,
-    limit: f32,
-    enabled: bool,
-}
-
-impl<P: WorldPos3> Balance<P> {
-    pub fn solve(
-        &self,
-        world: &mut World3dCore<P>,
-        chassis: BodyId,
-        dt: f32,
-        supported: bool,
-        lean: &mut Lean,
-    ) -> Result {
-        lean.active = supported && self.enabled;
-        let next = if lean.active {
-            // Backward-Euler PD. The trial velocity already includes the
-            // previous iterate's torque, so solve only for its correction.
-            let velocity = |p| world.try_free_velocity_at_point(chassis, p, dt);
-            let rate = 0.5 * (velocity(self.lower)? - velocity(self.upper)?).dot(self.right);
-            let error = self.spring - self.damping * rate - lean.torque;
-            finite(error.is_finite())?;
-            clamp_f32(
-                lean.torque + error / self.denominator,
-                -self.limit,
-                self.limit,
-            )
-        } else {
-            0.0
-        };
-        if next != lean.torque {
-            world.apply_torque(chassis, self.forward * (next - lean.torque))?;
-        }
-        lean.torque = next;
-        Ok(())
-    }
 }
 
 /// Probe and balance sample. Angles are measured before host integration.

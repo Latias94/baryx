@@ -1473,17 +1473,32 @@ fn combined_arms_reconcile_and_baryxwld_mid_chaos_fork() {
 
     // Encode mid-chaos BARYXWLD frame.
     let mut encoded = Vec::new();
-    scene.world.encode_binary_state(&mut encoded).unwrap();
+    let mut registry = baryx::d3::CustomConstraintRegistry3d::new();
+    scene.car.register_codec(&mut registry).unwrap();
+    scene.bike.register_codec(&mut registry).unwrap();
+    scene.tank.register_codec(&mut registry).unwrap();
+    scene
+        .world
+        .encode_binary_state_with_registry(&mut encoded, &registry)
+        .unwrap();
 
     // Decode into a brand-new World3d with matching registered extensions.
     let mut fork = CombinedArmsScene::<Vec3>::build(Vec3::ZERO, SolverConfig::default(), false);
     fork.origin = scene.origin;
     fork.buoyancy_surface = scene.buoyancy_surface;
-    fork.world.decode_binary_state(&encoded).unwrap();
+    let mut registry = baryx::d3::CustomConstraintRegistry3d::new();
+    fork.car.register_codec(&mut registry).unwrap();
+    fork.bike.register_codec(&mut registry).unwrap();
+    fork.tank.register_codec(&mut registry).unwrap();
+    fork.world
+        .decode_binary_state_with_registry(&encoded, &registry)
+        .unwrap();
 
     // Verify byte-identical re-encode immediately after decode.
     let mut reencoded = Vec::new();
-    fork.world.encode_binary_state(&mut reencoded).unwrap();
+    fork.world
+        .encode_binary_state_with_registry(&mut reencoded, &registry)
+        .unwrap();
     assert_eq!(
         reencoded, encoded,
         "BARYXWLD re-encode after mid-chaos decode must be byte-identical"

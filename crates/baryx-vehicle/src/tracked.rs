@@ -16,6 +16,14 @@ use baryx_foundation::{
 /// Two parallel banks of equally spaced, independently suspended roadwheels.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TrackedVehicleDesc3d {
+    /// Optional individual wheel geometry, left then right, front to rear.
+    pub wheels: [Option<WheelDesc3d>; MAX_WHEELS],
+    /// Motor torque reduction ratio at the sprocket.
+    pub reduction: f32,
+    /// Longitudinal grouser grip multiplier.
+    pub longitudinal_grip: f32,
+    /// Couple belt velocities through the steering cross-shaft.
+    pub synchronize: bool,
     /// Number of roadwheels on each track, from 2 through 16.
     pub roadwheels_per_side: usize,
     /// Distance between track centerlines, in metres.
@@ -33,6 +41,10 @@ pub struct TrackedVehicleDesc3d {
     pub lateral_grip: f32,
     /// Layers visible to the roadwheel probes.
     pub probe_filter: CollisionFilter,
+    /// Replace the chassis gravity vector for suspension and balance.
+    pub gravity_override: Option<Vec3>,
+    /// Number of ticks between static plane refreshes, zero for every tick.
+    pub probe_skip_ticks: u8,
 }
 
 impl Default for TrackedVehicleDesc3d {
@@ -51,8 +63,14 @@ impl TrackedVehicleDesc3d {
             roadwheel: WheelDesc3d::new(Vec3::ZERO),
             drive_torque: 1600.0,
             max_angular_velocity: 42.0,
-            lateral_grip: 0.22,
+            wheels: [None; MAX_WHEELS],
+            reduction: 1.9,
+            longitudinal_grip: 1.6,
+            synchronize: true,
+            lateral_grip: 1.,
             probe_filter: CollisionFilter::ALL,
+            gravity_override: None,
+            probe_skip_ticks: 0,
         }
     }
 
@@ -67,6 +85,9 @@ impl TrackedVehicleDesc3d {
         require((2..=MAX_WHEELS / 2).contains(&n))?;
         positive(&[
             self.track_width,
+            self.reduction,
+            self.longitudinal_grip,
+            self.roadwheel.radius,
             self.track_length,
             self.max_angular_velocity,
         ])?;
@@ -83,11 +104,15 @@ impl TrackedVehicleDesc3d {
                 wheel.steer = false;
                 let z = (n as f32 - 1.0 - 2.0 * i as f32) / (2.0 * (n - 1) as f32);
                 wheel.mount += Vec3::new(side * self.track_width, 0.0, z * self.track_length);
+                wheel = self.wheels[wheels.len()].unwrap_or(wheel);
+                wheel.steer = false;
                 wheels.push(wheel);
             }
         }
         let mut desc = VehicleDesc3d::new(wheels);
         desc.probe_filter = self.probe_filter;
+        desc.gravity_override = self.gravity_override;
+        desc.probe_skip_ticks = self.probe_skip_ticks;
         Ok(desc)
     }
 
@@ -99,6 +124,10 @@ impl TrackedVehicleDesc3d {
                 self.drive_torque,
                 self.max_angular_velocity,
                 self.lateral_grip,
+                self.longitudinal_grip,
+                self.reduction,
+                self.roadwheel.radius,
+                self.synchronize as u8 as f32,
             ],
         )
     }
@@ -111,23 +140,49 @@ impl TrackedVehicleDesc3d {
         dt: f32,
     ) -> Result {
         frame.controls = Controls::Tracked(input);
+        let ratios = if !self.synchronize || input.left_brake != input.right_brake {
+            [0., 0.]
+        } else if input.left_drive == 0. && input.right_drive == 0. {
+            [1., 1.]
+        } else {
+            [input.left_drive, input.right_drive]
+        };
+        [frame.setup.shaft_left, frame.setup.shaft_right] = ratios;
         let n = self.roadwheels_per_side;
         for (start, throttle, brake) in [
             (0, input.left_drive, input.left_brake),
             (n, input.right_drive, input.right_brake),
         ] {
-            let speed = frame.wheels[start].angular_velocity;
+            let speed = if start == 0 {
+                frame.setup.belt_left
+            } else {
+                frame.setup.belt_right
+            };
+            let mut drag = 0.;
+            let mut braking = 0.;
+            for i in start..start + n {
+                let w = self.wheels[i].unwrap_or(self.roadwheel);
+                drag += w.angular_damping * w.inertia / (w.radius * w.radius);
+                braking += w.brake_torque / w.radius;
+            }
+            let speed = speed / (1. + dt * drag / drive.wheel(start).inertia);
             drive.motor(
                 start,
                 speed,
-                throttle * self.drive_torque,
-                self.max_angular_velocity,
-                self.roadwheel.brake_torque * n as f32 * brake,
+                throttle * self.drive_torque * self.reduction
+                    / (self.roadwheel.radius
+                        * (1. + 0.4 * max_f32(0., -input.left_drive * input.right_drive))),
+                self.max_angular_velocity * self.roadwheel.radius,
+                braking * brake,
                 dt,
             )?;
-            for wheel in &mut frame.wheels[start..start + n] {
-                wheel.angular_velocity = drive.wheel(start).angular_velocity;
-            }
+        }
+        drive.sync(n, ratios);
+        frame.setup.belt_left = drive.wheel(0).angular_velocity;
+        frame.setup.belt_right = drive.wheel(n).angular_velocity;
+        for i in 0..2 * n {
+            frame.wheels[i].angular_velocity =
+                drive.wheel(i).angular_velocity / self.wheels[i].unwrap_or(self.roadwheel).radius;
         }
         Ok(())
     }
@@ -186,7 +241,9 @@ pub struct TrackTelemetry3d<P = Vec3> {
     pub front: WheelState3d<P>,
     /// Last roadwheel sample.
     pub rear: WheelState3d<P>,
-    /// Speed shared by every wheel on this track, in rad/s.
+    /// Shared linear belt velocity in metres per second.
+    pub belt_velocity: f32,
+    /// Angular speed of the first wheel, in rad/s.
     pub angular_velocity: f32,
     /// Number of roadwheels with a supporting surface within probe range.
     pub grounded_wheels: usize,
@@ -230,6 +287,11 @@ impl<P: WorldPos3 + 'static> TrackedVehicleController3d<P> {
             TrackTelemetry3d {
                 front: wheels[0],
                 rear: wheels[n - 1],
+                belt_velocity: if start == 0 {
+                    frame.setup.belt_left
+                } else {
+                    frame.setup.belt_right
+                },
                 angular_velocity: wheels[0].angular_velocity,
                 grounded_wheels: wheels.iter().filter(|w| w.grounded).count(),
                 suspension_force: wheels.iter().map(|w| f64::from(w.suspension_force)).sum(),

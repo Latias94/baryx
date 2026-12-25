@@ -15,6 +15,8 @@ mod contact_regressions;
 mod driving;
 #[path = "vehicle/fuzz.rs"]
 mod fuzz;
+#[path = "vehicle/island.rs"]
+mod island;
 #[path = "vehicle/probe_regressions.rs"]
 mod probe_regressions;
 #[path = "vehicle/replay.rs"]

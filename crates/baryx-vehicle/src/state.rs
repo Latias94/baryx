@@ -1,4 +1,6 @@
+use crate::mobility::Mobility;
 use alloc::{sync::Arc, vec::Vec};
+use baryx_3d::{ShapeId, SymMat3};
 use core::{
     array,
     marker::PhantomData,
@@ -27,10 +29,20 @@ pub struct WheelState3d<P = Vec3> {
     pub contact_normal: Vec3,
     /// Generational handle of the surface's owner, if grounded.
     pub contact_body: Option<BodyId>,
+    /// Fixture and subshape used for this contact.
+    pub shape_id: Option<ShapeId>,
+    /// Child, triangle or terrain cell identifier.
+    pub subshape_id: u32,
+    /// Combined tire and road friction before directional multipliers.
+    pub friction: f32,
+    /// Peak longitudinal and lateral grip per unit load.
+    pub grip: [f32; 2],
     /// Clamped hardpoint-to-center length in metres.
     pub suspension_length: f32,
     /// Metres shorter than the rest length. Includes travel into the bump stop.
     pub compression: f32,
+    /// Accumulated inelastic stop impulse in N s.
+    pub bump_impulse: f32,
     /// Normal load in newtons, including damping, bump stop and anti-roll transfer.
     pub suspension_force: f32,
     /// Signed longitudinal slip ratio. Positive means the tire is driving forward.
@@ -58,8 +70,13 @@ impl<P: WorldPos3> Default for WheelState3d<P> {
             contact_point: P::default(),
             contact_normal: Vec3::ZERO,
             contact_body: None,
+            shape_id: None,
+            subshape_id: 0,
+            friction: 0.,
+            grip: [0.; 2],
             suspension_length: 0.0,
             compression: 0.0,
+            bump_impulse: 0.,
             suspension_force: 0.0,
             longitudinal_slip: 0.0,
             lateral_slip: 0.0,
@@ -89,8 +106,7 @@ pub(crate) enum Controls {
     Tracked(TrackedVehicleInput3d),
 }
 
-// The descriptor fingerprint selects the wire schema. Ordinary cars keep
-// their original header followed immediately by the wheel records.
+// The controller kind determines the control words between header and setup.
 enum ControlRecord {
     Car,
     Motorcycle([AtomicU32; 8]),
@@ -107,8 +123,181 @@ impl ControlRecord {
     }
 }
 
+// Shared bound for probe overtravel, reconciliation and detached state.
+pub(crate) const MAX_COMPRESSION: f32 = 1.0e6;
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub(crate) struct Setup {
+    pub dt: f32,
+    pub push_limit: f32,
+    pub drive_active: f32,
+    pub shaft_left: f32,
+    pub shaft_right: f32,
+    pub cone_error: f32,
+    pub lean_spring: f32,
+    pub lean_damping: f32,
+    pub lean_limit: f32,
+    pub clutch: f32,
+    pub previous_rpm: f32,
+    pub belt_left: f32,
+    pub belt_right: f32,
+    pub roll_axis: Vec3,
+    pub cone_axis: Vec3,
+    pub gravity_delta: Vec3,
+    pub chassis: Mobility,
+}
+impl Setup {
+    fn words(self) -> [u32; 31] {
+        [
+            self.dt,
+            self.push_limit,
+            self.drive_active,
+            self.shaft_left,
+            self.shaft_right,
+            self.cone_error,
+            self.lean_spring,
+            self.lean_damping,
+            self.lean_limit,
+            self.clutch,
+            self.previous_rpm,
+            self.belt_left,
+            self.belt_right,
+            self.roll_axis.x,
+            self.roll_axis.y,
+            self.roll_axis.z,
+            self.cone_axis.x,
+            self.cone_axis.y,
+            self.cone_axis.z,
+            self.gravity_delta.x,
+            self.gravity_delta.y,
+            self.gravity_delta.z,
+            self.chassis.linear.x,
+            self.chassis.linear.y,
+            self.chassis.linear.z,
+            self.chassis.angular.xx,
+            self.chassis.angular.yy,
+            self.chassis.angular.zz,
+            self.chassis.angular.xy,
+            self.chassis.angular.xz,
+            self.chassis.angular.yz,
+        ]
+        .map(bits)
+    }
+    fn read<I: Iterator<Item = u32>>(reader: &mut Reader<I>) -> Result<Self> {
+        Ok(Self {
+            dt: reader.scalar()?,
+            push_limit: reader.scalar()?,
+            drive_active: reader.scalar()?,
+            shaft_left: reader.scalar()?,
+            shaft_right: reader.scalar()?,
+            cone_error: reader.scalar()?,
+            lean_spring: reader.scalar()?,
+            lean_damping: reader.scalar()?,
+            lean_limit: reader.scalar()?,
+            clutch: reader.scalar()?,
+            previous_rpm: reader.scalar()?,
+            belt_left: reader.scalar()?,
+            belt_right: reader.scalar()?,
+            roll_axis: reader.vector()?,
+            cone_axis: reader.vector()?,
+            gravity_delta: reader.vector()?,
+            chassis: reader.mobility()?,
+        })
+    }
+}
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub(crate) struct Corner {
+    pub dynamic: f32,
+    pub alignment: f32,
+    pub compression: f32,
+    pub load: f32,
+    pub stiffness: f32,
+    pub bump: f32,
+    pub rebound: f32,
+    pub stop: f32,
+    pub brake: f32,
+    pub brake_used: f32,
+    pub reference_speed: f32,
+    pub blend: f32,
+    pub warm: f32,
+    pub arm: Vec3,
+    pub ground_arm: Vec3,
+    pub prescribed: Vec3,
+    pub forward: Vec3,
+    pub right: Vec3,
+    pub ground: Mobility,
+}
+impl Corner {
+    fn words(self) -> [u32; 37] {
+        [
+            self.dynamic,
+            self.alignment,
+            self.compression,
+            self.load,
+            self.stiffness,
+            self.bump,
+            self.rebound,
+            self.stop,
+            self.brake,
+            self.brake_used,
+            self.reference_speed,
+            self.blend,
+            self.warm,
+            self.arm.x,
+            self.arm.y,
+            self.arm.z,
+            self.ground_arm.x,
+            self.ground_arm.y,
+            self.ground_arm.z,
+            self.prescribed.x,
+            self.prescribed.y,
+            self.prescribed.z,
+            self.forward.x,
+            self.forward.y,
+            self.forward.z,
+            self.right.x,
+            self.right.y,
+            self.right.z,
+            self.ground.linear.x,
+            self.ground.linear.y,
+            self.ground.linear.z,
+            self.ground.angular.xx,
+            self.ground.angular.yy,
+            self.ground.angular.zz,
+            self.ground.angular.xy,
+            self.ground.angular.xz,
+            self.ground.angular.yz,
+        ]
+        .map(bits)
+    }
+    fn read<I: Iterator<Item = u32>>(reader: &mut Reader<I>) -> Result<Self> {
+        Ok(Self {
+            dynamic: reader.scalar()?,
+            alignment: reader.scalar()?,
+            compression: reader.scalar()?,
+            load: reader.scalar()?,
+            stiffness: reader.scalar()?,
+            bump: reader.scalar()?,
+            rebound: reader.scalar()?,
+            stop: reader.scalar()?,
+            brake: reader.scalar()?,
+            brake_used: reader.scalar()?,
+            reference_speed: reader.scalar()?,
+            blend: reader.scalar()?,
+            warm: reader.scalar()?,
+            arm: reader.vector()?,
+            ground_arm: reader.vector()?,
+            prescribed: reader.vector()?,
+            forward: reader.vector()?,
+            right: reader.vector()?,
+            ground: reader.mobility()?,
+        })
+    }
+}
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Frame<P> {
+    pub setup: Setup,
+    pub corners: [Corner; MAX_WHEELS],
+    pub excluded: [Option<BodyId>; 4],
     pub controls: Controls,
     pub wheels: [WheelState3d<P>; MAX_WHEELS],
     pub drivetrain: DrivetrainState,
@@ -119,6 +308,9 @@ pub(crate) struct Frame<P> {
 impl<P: WorldPos3> Frame<P> {
     pub fn new(idle_rpm: f32) -> Self {
         Self {
+            setup: Default::default(),
+            corners: [Corner::default(); MAX_WHEELS],
+            excluded: [None; 4],
             controls: Controls::Car,
             wheels: [WheelState3d::default(); MAX_WHEELS],
             drivetrain: DrivetrainState {
@@ -132,18 +324,21 @@ impl<P: WorldPos3> Frame<P> {
 }
 
 const HEADER_WORDS: usize = 6;
-const WHEEL_WORDS: usize = 31;
+const WHEEL_WORDS: usize = 38;
 
 // The world owns its extension and exposes no mutable downcast. Both sides
 // share this fixed-size wire record. A short guard serializes access even when
 // telemetry is read on another thread during a restore. No world calls or user
 // callbacks run under the guard.
 pub(crate) struct SharedState<P> {
-    id: u32,
+    pub id: u32,
     pub config: [u8; 32],
     controls: ControlRecord,
     gear_count: usize,
     locked: AtomicBool,
+    setup: [AtomicU32; 31],
+    excluded: [AtomicU32; 8],
+    corners: Vec<[AtomicU32; 37]>,
     header: [AtomicU32; HEADER_WORDS],
     wheels: Vec<[AtomicU32; WHEEL_WORDS]>,
     position: PhantomData<P>,
@@ -175,6 +370,11 @@ impl<P: WorldPos3> SharedState<P> {
                 Controls::Tracked(_) => ControlRecord::Tracked(Default::default()),
             },
             locked: AtomicBool::new(false),
+            setup: array::from_fn(|_| AtomicU32::new(0)),
+            excluded: Default::default(),
+            corners: (0..wheel_count)
+                .map(|_| array::from_fn(|_| AtomicU32::new(0)))
+                .collect(),
             header: array::from_fn(|_| AtomicU32::new(0)),
             wheels: (0..wheel_count)
                 .map(|_| array::from_fn(|_| AtomicU32::new(0)))
@@ -198,12 +398,20 @@ impl<P: WorldPos3> SharedState<P> {
         self.header
             .iter()
             .chain(self.controls.words())
+            .chain(&self.setup)
+            .chain(&self.excluded)
+            .chain(self.corners.iter().flatten())
             .chain(self.wheels.iter().flatten())
             .map(|word| word.load(Ordering::Relaxed))
     }
 
     fn byte_len(&self) -> usize {
-        (HEADER_WORDS + self.controls.words().len() + WHEEL_WORDS * self.wheels.len()) * 4
+        (HEADER_WORDS
+            + self.controls.words().len()
+            + self.setup.len()
+            + 8
+            + (WHEEL_WORDS + 37) * self.wheels.len())
+            * 4
     }
 
     fn decode(&self, words: impl Iterator<Item = u32>) -> Result<Frame<P>> {
@@ -248,8 +456,46 @@ impl<P: WorldPos3> SharedState<P> {
             }
         };
         frame.prepared_tick = prepared_tick;
-        for wheel in &mut frame.wheels[..self.wheels.len()] {
+        frame.setup = Setup::read(&mut reader)?;
+        let setup = frame.setup;
+        require(
+            (if prepared_tick.is_some() {
+                (1e-8..=1e3).contains(&setup.dt)
+            } else {
+                setup.dt == 0.
+            }) && (0.0..=1.).contains(&setup.clutch)
+                && setup.push_limit >= 0.
+                && (setup.drive_active == 0. || setup.drive_active == 1.)
+                && setup.lean_limit >= 0.
+                && setup.lean_damping >= 0.
+                && setup.cone_error >= 0.
+                && (-1.0..=1.).contains(&setup.shaft_left)
+                && (-1.0..=1.).contains(&setup.shaft_right),
+        )?;
+        for item in &mut frame.excluded {
+            let id = BodyId::from_raw(reader.word()?, reader.word()?);
+            *item = (!id.is_null()).then_some(id);
+        }
+        for c in &mut frame.corners[..self.wheels.len()] {
+            *c = Corner::read(&mut reader)?;
+            require(
+                c.brake >= 0.
+                    && c.brake_used.abs() <= c.brake
+                    && c.alignment >= 0.
+                    && c.stiffness >= 0.
+                    && c.bump >= 0.
+                    && c.rebound >= 0.
+                    && (0.0..=1.).contains(&c.blend)
+                    && (c.warm == 0. || c.warm == 1.)
+                    && (c.dynamic == 0. || c.dynamic == 1.),
+            )?;
+        }
+        for (wheel, c) in frame.wheels[..self.wheels.len()]
+            .iter_mut()
+            .zip(&frame.corners)
+        {
             *wheel = reader.wheel()?;
+            require(!wheel.grounded || (c.alignment >= 0.5 && c.reference_speed > 0.))?;
         }
         Ok(frame)
     }
@@ -316,7 +562,19 @@ impl<P: WorldPos3> SharedState<P> {
                 ],
             ),
         }
+        write(&self.setup, frame.setup.words());
+        write::<8>(
+            &self.excluded,
+            array::from_fn(|i| {
+                let id = frame.excluded[i / 2].unwrap_or(BodyId::NULL);
+                if i % 2 == 0 { id.index } else { id.generation }
+            }),
+        );
+        for (words, c) in self.corners.iter().zip(frame.corners) {
+            write(words, c.words());
+        }
         for (words, wheel) in self.wheels.iter().zip(&frame.wheels) {
+            let shape = wheel.shape_id.unwrap_or(ShapeId::NULL);
             let body = wheel.contact_body.unwrap_or(BodyId::NULL);
             let [px, py, pz, pw, pu, pv] = position(wheel.contact_point);
             let [wx, wy, wz, ww, wu, wv] = position(wheel.world_wheel_transform.p);
@@ -327,6 +585,12 @@ impl<P: WorldPos3> SharedState<P> {
                 [
                     body.index,
                     body.generation,
+                    shape.index,
+                    shape.generation,
+                    wheel.subshape_id,
+                    bits(wheel.friction),
+                    bits(wheel.grip[0]),
+                    bits(wheel.grip[1]),
                     px,
                     py,
                     pz,
@@ -338,6 +602,7 @@ impl<P: WorldPos3> SharedState<P> {
                     bits(n.z),
                     bits(wheel.suspension_length),
                     bits(wheel.compression),
+                    bits(wheel.bump_impulse),
                     bits(wheel.suspension_force),
                     bits(wheel.longitudinal_slip),
                     bits(wheel.lateral_slip),
@@ -386,6 +651,9 @@ impl<P: WorldPos3> SharedState<P> {
 pub(crate) struct VehicleExtension<P>(pub Arc<SharedState<P>>);
 
 impl<P: WorldPos3> WorldExtension for VehicleExtension<P> {
+    fn schema_version(&self) -> u32 {
+        2
+    }
     fn extension_id(&self) -> u32 {
         self.0.id
     }
@@ -462,6 +730,22 @@ impl<I: Iterator<Item = u32>> Reader<I> {
         self.0.next().ok_or(PhysicsError::InvalidParameter)
     }
 
+    fn vector(&mut self) -> Result<Vec3> {
+        Ok(Vec3::new(self.scalar()?, self.scalar()?, self.scalar()?))
+    }
+    fn mobility(&mut self) -> Result<Mobility> {
+        Ok(Mobility {
+            linear: self.vector()?,
+            angular: SymMat3 {
+                xx: self.scalar()?,
+                yy: self.scalar()?,
+                zz: self.scalar()?,
+                xy: self.scalar()?,
+                xz: self.scalar()?,
+                yz: self.scalar()?,
+            },
+        })
+    }
     fn double_word(&mut self) -> Result<u64> {
         Ok(u64::from(self.word()?) | (u64::from(self.word()?) << 32))
     }
@@ -506,13 +790,19 @@ impl<I: Iterator<Item = u32>> Reader<I> {
         let body = BodyId::from_raw(self.word()?, self.word()?);
         require(body.is_null() || body.generation % 2 == 1)?;
         let contact_body = (!body.is_null()).then_some(body);
+        let shape = ShapeId::from_raw(self.word()?, self.word()?);
         let wheel = WheelState3d {
+            shape_id: (!shape.is_null()).then_some(shape),
+            subshape_id: self.word()?,
+            friction: self.scalar()?,
+            grip: [self.scalar()?, self.scalar()?],
             grounded: contact_body.is_some(),
             contact_body,
             contact_point: self.position()?,
             contact_normal: Vec3::new(self.scalar()?, self.scalar()?, self.scalar()?),
             suspension_length: self.scalar()?,
             compression: self.scalar()?,
+            bump_impulse: self.scalar()?,
             suspension_force: self.scalar()?,
             longitudinal_slip: self.scalar()?,
             lateral_slip: self.scalar()?,
@@ -533,7 +823,11 @@ impl<I: Iterator<Item = u32>> Reader<I> {
         };
         require(
             wheel.suspension_length >= 0.0
-                && wheel.compression >= 0.0
+                && (0.0..=MAX_COMPRESSION).contains(&wheel.compression)
+                && wheel.grounded == wheel.shape_id.is_some()
+                && wheel.bump_impulse >= 0.
+                && wheel.friction >= 0.
+                && wheel.grip.iter().all(|v| *v >= 0.)
                 && wheel.suspension_force >= 0.0,
         )?;
         Ok(wheel)

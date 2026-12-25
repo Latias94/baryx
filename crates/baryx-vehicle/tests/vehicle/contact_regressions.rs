@@ -38,6 +38,20 @@ fn equal_gravity_free_fall_has_no_contact_impulse_or_relative_velocity() {
     }
 }
 
+// Independently integrate the implicit spring on the host time grid.
+fn spring_oracle(steps: u32, mut load: f32, mut speed: f32, damping: f32) -> f32 {
+    let h = DT / steps as f32;
+    let mut total = 0.;
+    for _ in 0..steps {
+        let d = damping + STIFFNESS * h;
+        let j = h * (load - d * speed) / (1. + h * d / TEST_MASS);
+        speed += j / TEST_MASS;
+        load -= h * STIFFNESS * speed;
+        total += j;
+    }
+    total
+}
+
 fn kinematic_deck(w: &mut World3d) -> BodyId {
     box_body(
         w,
@@ -114,8 +128,8 @@ fn lifting_kinematic_target_contributes_to_suspension_damping() {
 
     vehicle.step(&mut w, DT, VehicleInput::default()).unwrap();
 
-    let effective_damping = 3400.0 + STIFFNESS * DT;
-    let expected_force = effective_damping * lift / (1.0 + effective_damping * DT / TEST_MASS);
+    let impulse = spring_oracle(w.config().substeps, 0., -lift, 3400.);
+    let expected_force = impulse / DT;
     let wheel = vehicle.wheel_state(0).unwrap();
     assert_eq!(wheel.contact_body, Some(ground));
     near(wheel.suspension_force, expected_force, 0.004);
@@ -197,7 +211,11 @@ fn passive_small_inertia_tire_stays_below_zero_slip_and_dissipates_energy() {
     assert!(wheel.angular_velocity > 0.0);
     assert!(wheel.angular_velocity * desc.radius <= v);
     assert!(wheel.longitudinal_slip.abs() < 1.0e-6);
-    near(wheel.suspension_force * DT, 50.0, 0.002);
+    near(
+        wheel.suspension_force * DT,
+        spring_oracle(w.config().substeps, desc.suspension.preload, 0., 4200.),
+        0.002,
+    );
     let spin_energy = 0.5 * desc.inertia * wheel.angular_velocity * wheel.angular_velocity;
     assert!(0.5 * TEST_MASS * v * v + spin_energy <= 0.5 * TEST_MASS * 4.0);
     // The chassis delta is below one f32 ULP here. Recover it from the
@@ -270,16 +288,19 @@ fn bump_crossing(initial_length: f32, initial_speed: f32, enters: bool) {
     body.fixed_rotation = true;
     body.linear_velocity = Vec3::Y * initial_speed;
     let mut vehicle = single_wheel(&mut w, body, wheel);
-    let mut rate = spring;
-    let mut load_at_start = spring * (rest_length - initial_length);
-    if enters {
-        rate += bump;
-        load_at_start += bump * (min_length - initial_length);
+    let mut expected_speed = initial_speed;
+    let mut length = initial_length;
+    let mut stopped = false;
+    let h = dt / w.config().substeps as f32;
+    for _ in 0..w.config().substeps {
+        let velocity = (TEST_MASS * expected_speed + h * spring * (rest_length - length))
+            / (TEST_MASS + h * damper + h * h * spring);
+        let bound = min_f32(min_length - length, 0.) / h;
+        stopped |= velocity < bound;
+        expected_speed = baryx_foundation::math::max_f32(velocity, bound);
+        length += expected_speed * h;
     }
-    let expected_speed = (TEST_MASS * initial_speed + dt * load_at_start)
-        / (TEST_MASS + dt * damper + dt * dt * rate);
-    assert_eq!(initial_length + dt * expected_speed < min_length, enters);
-
+    assert_eq!(stopped, enters);
     vehicle.step(&mut w, dt, VehicleInput::default()).unwrap();
 
     near(velocity(&w, &vehicle).y, expected_speed, 3.0e-6);
