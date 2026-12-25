@@ -1015,7 +1015,11 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                 lever: r,
                                 bounce: material.restitution,
                                 friction: material.friction,
-                                tangent_speed: material.tangent_velocity,
+                                tangent_speed: if a.id == id {
+                                    material.tangent_velocity
+                                } else {
+                                    flush_subnormal_f32(-material.tangent_velocity)
+                                },
                                 normal: -hit.normal,
                             });
                         }
@@ -1157,30 +1161,51 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                         && best.as_ref().is_none_or(|old| key < old.key))
                                 {
                                     let normal = -h.contact_normal;
-                                    let (friction, restitution) = hooks::combine_material_coeffs(
-                                        da,
-                                        sqrt_f32(da.friction),
-                                        desc,
-                                        sqrt_f32(desc.friction),
-                                        self.combiners,
-                                    )?;
+                                    let rigid_first = id <= sid;
+                                    let (friction, restitution) =
+                                        hooks::combine_material_coeffs_ordered(
+                                            id,
+                                            da,
+                                            sqrt_f32(da.friction),
+                                            sid,
+                                            desc,
+                                            sqrt_f32(desc.friction),
+                                            self.combiners,
+                                        )?;
                                     let mut edit = SolverContact3d {
-                                        shapes: [id, sid],
-                                        bodies: [b.id, owner],
-                                        articulation_links: [None, Some(link)],
-                                        normal,
+                                        shapes: if rigid_first { [id, sid] } else { [sid, id] },
+                                        bodies: if rigid_first {
+                                            [b.id, owner]
+                                        } else {
+                                            [owner, b.id]
+                                        },
+                                        articulation_links: if rigid_first {
+                                            [None, Some(link)]
+                                        } else {
+                                            [Some(link), None]
+                                        },
+                                        normal: if rigid_first { normal } else { -normal },
                                         separation: h.separation,
                                         enabled: true,
                                         latch_state: 0,
                                         friction,
                                         restitution,
-                                        tangent_velocity: da.tangent_speed - desc.tangent_speed,
+                                        tangent_velocity: if rigid_first {
+                                            da.tangent_speed - desc.tangent_speed
+                                        } else {
+                                            desc.tangent_speed - da.tangent_speed
+                                        },
                                     };
                                     if let Some((hook, cache)) =
                                         effects.as_mut().and_then(|x| x.hooks.as_mut())
                                     {
                                         edit = cache.apply_link(*hook, edit, 0)?;
                                     }
+                                    let hit_tangent_speed = if rigid_first {
+                                        edit.tangent_velocity
+                                    } else {
+                                        flush_subnormal_f32(-edit.tangent_velocity)
+                                    };
                                     if edit.enabled {
                                         fraction = time;
                                         let motion = (
@@ -1202,7 +1227,7 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                             target_lever: Vec3::ZERO,
                                             bounce: edit.restitution,
                                             friction: edit.friction,
-                                            tangent_speed: edit.tangent_velocity,
+                                            tangent_speed: hit_tangent_speed,
                                         });
                                     }
                                 }

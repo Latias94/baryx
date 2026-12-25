@@ -261,7 +261,7 @@ impl<P: WorldPos3> World3dCore<P> {
                             None => sim.head.ok_or(BAD)?,
                         };
                         check(
-                            !matches!(shape.baked(), Shape3d::HalfSpace(_))
+                            !matches!(shape.baked(), Shape3d::HalfSpace(_) | Shape3d::Empty(_))
                                 || !self
                                     .s
                                     .ids

@@ -39,6 +39,108 @@ impl<P: WorldPos3> ExplosionDesc3d<P> {
     }
 }
 
+/// Exact 2D convex-hull area of two disks with radii `r1`, `r2` separated by distance `d`.
+fn two_disk_hull_area(r1: f32, r2: f32, d: f32) -> f32 {
+    let big = max_f32(r1, r2);
+    let small = min_f32(r1, r2);
+    let dr = big - small;
+    if d <= dr {
+        return PI * big * big;
+    }
+    let chord = sqrt_f32(max_f32(0.0, d * d - dr * dr));
+    let alpha = atan2(dr, chord);
+    let half_pi = ::core::f32::consts::FRAC_PI_2;
+    big * big * (half_pi + alpha) + small * small * (half_pi - alpha) + (big + small) * chord
+}
+
+/// Exact projected silhouette area of a sharp or Minkowski-rounded frustum along unit `u`.
+fn tapered_cylinder_projected_area(c: &TaperedCylinder3d, u: Vec3) -> f32 {
+    let cos_t = abs_f32(u.y);
+    let sin_t = sqrt_f32(max_f32(0.0, u.x * u.x + u.z * u.z));
+    let r_cvx = c.convex_radius;
+    // Compute shrunken core frustum dimensions (matching `TaperedCylinder3d::core_frustum`).
+    let (h_core, rt_core, rb_core) = if r_cvx <= 0.0 {
+        (c.half_height, c.top_radius, c.bottom_radius)
+    } else {
+        let h = c.half_height;
+        let rt = c.top_radius;
+        let rb = c.bottom_radius;
+        let height = 2.0 * h;
+        let dr = rt - rb;
+        let side_len = sqrt_f32(dr * dr + height * height);
+        let n_r = height / side_len;
+        let n_y = -dr / side_len;
+        let mut y_top = h - r_cvx;
+        let mut r_top = rt - r_cvx * (1.0 - n_y) / n_r;
+        if r_top < 0.0 {
+            r_top = 0.0;
+            if n_y > 0.0 {
+                y_top = h + (rt * n_r - r_cvx) / n_y;
+            }
+        }
+        let mut y_bot = -h + r_cvx;
+        let mut r_bot = rb - r_cvx * (1.0 + n_y) / n_r;
+        if r_bot < 0.0 {
+            r_bot = 0.0;
+            if n_y < 0.0 {
+                y_bot = -h + (rb * n_r - r_cvx) / n_y;
+            }
+        }
+        (max_f32(0.0, 0.5 * (y_top - y_bot)), r_top, r_bot)
+    };
+
+    let big = max_f32(rt_core, rb_core);
+    let small = min_f32(rt_core, rb_core);
+    let dr = big - small;
+    let d_proj = 2.0 * h_core * sin_t;
+
+    let (core_area, core_perim) = if cos_t <= 1.0e-7 {
+        // Pure side silhouette: trapezoid of width 2*big .. 2*small and height 2*h_core.
+        let area = d_proj * (big + small);
+        let slant = sqrt_f32(dr * dr + d_proj * d_proj);
+        let perim = 2.0 * (big + small + slant);
+        (area, perim)
+    } else if d_proj <= cos_t * dr {
+        // Smaller cap projects strictly inside larger cap ellipse.
+        let area = PI * big * big * cos_t;
+        // Ramanujan ellipse perimeter approximation (accurate to < 0.005% for all cos_t in [0, 1]).
+        let perim = if r_cvx > 0.0 {
+            PI * big * (3.0 * (1.0 + cos_t) - sqrt_f32((3.0 + cos_t) * (1.0 + 3.0 * cos_t)))
+        } else {
+            0.0
+        };
+        (area, perim)
+    } else {
+        // Affine stretch by 1/cos_t maps both coaxial cap ellipses into circles (big, small)
+        // separated by d_proj / cos_t.
+        let c_dr = cos_t * dr;
+        let chord = sqrt_f32(max_f32(0.0, d_proj * d_proj - c_dr * c_dr));
+        let alpha = atan2(c_dr, chord);
+        let half_pi = ::core::f32::consts::FRAC_PI_2;
+        let area = cos_t * (big * big * (half_pi + alpha) + small * small * (half_pi - alpha))
+            + (big + small) * chord;
+        let perim = if r_cvx > 0.0 {
+            let sin_a = c_dr / d_proj;
+            let cos_a = chord / d_proj;
+            let tx = dr * cos_a;
+            let ty = d_proj - dr * cos_t * sin_a;
+            let tangent_seg = sqrt_f32(tx * tx + ty * ty);
+            let ell_factor = 3.0 * (1.0 + cos_t) - sqrt_f32((3.0 + cos_t) * (1.0 + 3.0 * cos_t));
+            let big_arc = big * ell_factor * (half_pi + alpha);
+            let small_arc = small * ell_factor * (half_pi - alpha);
+            2.0 * tangent_seg + big_arc + small_arc
+        } else {
+            0.0
+        };
+        (area, perim)
+    };
+    if r_cvx > 0.0 {
+        core_area + core_perim * r_cvx + PI * r_cvx * r_cvx
+    } else {
+        core_area
+    }
+}
+
 /// Analytic projected cross-sectional area of a convex shape along a unit local direction `u`.
 fn projected_area_3d(shape: &Shape3d, u: Vec3) -> f32 {
     let au = u.abs();
@@ -53,24 +155,19 @@ fn projected_area_3d(shape: &Shape3d, u: Vec3) -> f32 {
             PI * c.radius * c.radius + 2.0 * c.radius * axis.cross(u).length()
         }
         Shape3d::TaperedCapsule(c) => {
-            let axis = c.b - c.a;
-            0.5 * PI * (c.radius_a * c.radius_a + c.radius_b * c.radius_b)
-                + (c.radius_a + c.radius_b) * axis.cross(u).length()
+            let d = (c.b - c.a).cross(u).length();
+            two_disk_hull_area(c.radius_a, c.radius_b, d)
         }
         Shape3d::Cylinder(c) => {
             let sin_theta = sqrt_f32(max_f32(0.0, u.x * u.x + u.z * u.z));
             PI * c.radius * c.radius * au.y + 4.0 * c.radius * c.half_height * sin_theta
         }
-        Shape3d::TaperedCylinder(c) => {
-            let sin_theta = sqrt_f32(max_f32(0.0, u.x * u.x + u.z * u.z));
-            let r_max = max_f32(c.top_radius, c.bottom_radius);
-            PI * r_max * r_max * au.y
-                + 2.0 * (c.top_radius + c.bottom_radius) * c.half_height * sin_theta
-        }
+        Shape3d::TaperedCylinder(c) => tapered_cylinder_projected_area(c, u),
         Shape3d::ConvexHull(h) => {
             let verts = h.vertices();
+            let planes = h.planes();
             let mut sum = 0.0_f32;
-            for (fi, plane) in h.planes().iter().enumerate() {
+            for (fi, plane) in planes.iter().enumerate() {
                 let mut it = h.face_vertex_indices(fi);
                 let Some(i0) = it.next() else { continue };
                 let Some(mut prev) = it.next() else { continue };
@@ -84,7 +181,27 @@ fn projected_area_3d(shape: &Shape3d, u: Vec3) -> f32 {
                 }
                 sum += face_area * abs_f32(plane.normal.dot(u));
             }
-            0.5 * sum + PI * h.radius() * h.radius()
+            let r = h.radius();
+            let mut perim = 0.0_f32;
+            if r > 0.0 {
+                // Exact 2D Steiner perimeter term: sum projected lengths of silhouette edges
+                // separating front-facing and back-facing faces along `u`.
+                let edges = h.half_edges();
+                for (ei, e) in edges.iter().enumerate() {
+                    let twin_idx = e.twin as usize;
+                    if ei >= twin_idx {
+                        continue;
+                    }
+                    let t = edges[twin_idx];
+                    let front_a = planes[e.face as usize].normal.dot(u) > 0.0;
+                    let front_b = planes[t.face as usize].normal.dot(u) > 0.0;
+                    if front_a != front_b {
+                        let ev = verts[t.origin as usize] - verts[e.origin as usize];
+                        perim += ev.cross(u).length();
+                    }
+                }
+            }
+            0.5 * sum + perim * r + PI * r * r
         }
         Shape3d::HalfSpace(_)
         | Shape3d::Empty(_)
@@ -209,12 +326,13 @@ impl<P: WorldPos3> World3dCore<P> {
             }
             let shape_center_rel = rel_tf.transform_point(shape_local_center_3d(&d.shape));
 
-            if desc.occlusion {
-                let to_center_len = shape_center_rel.length();
-                if to_center_len > 1.0e-4 {
-                    let ray_dir = shape_center_rel * (1.0 / to_center_len);
+            if desc.occlusion && !proj.inside {
+                let target_rel = proj.point;
+                let target_len = target_rel.length();
+                if target_len > 1.0e-4 {
+                    let ray_dir = target_rel * (1.0 / target_len);
                     let occ_filter = QueryFilter3d {
-                        collision: filter.collision,
+                        collision: CollisionFilter::ALL,
                         exclude_body: Some(body_id),
                         excluded_bodies: [None; 4],
                         exclude_shape: None,
@@ -223,7 +341,7 @@ impl<P: WorldPos3> World3dCore<P> {
                         back_face_mode: BackFaceMode::CollideWithBackFaces,
                         treat_convex_as_solid: true,
                     };
-                    let max_t = max_f32(0.0, to_center_len - 1.0e-4) as f64;
+                    let max_t = max_f32(0.0, target_len - 1.0e-4) as f64;
                     if max_t > 0.0
                         && self
                             .cast_ray_f64(blast_d, ray_dir, max_t, occ_filter)?
@@ -273,9 +391,43 @@ impl<P: WorldPos3> World3dCore<P> {
             finite(j.is_finite() && torque.is_finite())?;
             cur_lin = (cur_lin + j).flush_subnormal();
             cur_ang = (cur_ang + torque).flush_subnormal();
+            finite(cur_lin.is_finite() && cur_ang.is_finite())?;
             cur_hit = true;
         }
         flush_body(&mut impulses, cur_body, cur_lin, cur_ang, cur_hit);
+
+        // Pre-validate resulting velocities against actual inverse mass & inertia AND wake
+        // capacity limits for ALL affected bodies BEFORE waking or mutating ANY body.
+        for &(body_id, lin_j, ang_j) in &impulses {
+            let slot = self.s.editable(body_id)?;
+            check(slot.body_type() == BodyType::Dynamic && slot.set_index != SET_DISABLED)?;
+            let sim = self.s.sim(slot);
+            let st = self.s.state(slot);
+            let r = sim.rigid(slot.locked_axes().0);
+            let next_lin = (st.lin_vel + product(lin_j, r.inv_mass)).flush_subnormal();
+            let next_ang = (st.ang_vel + r.inv_i.mul_vec3(ang_j)).flush_subnormal();
+            finite(next_lin.is_finite() && next_ang.is_finite())?;
+        }
+        if self.limits.is_some() {
+            let mut plan = ::core::mem::take(&mut self.pools.plan);
+            plan.clear();
+            let mut plan_err = Ok(());
+            for &(body_id, _, _) in &impulses {
+                if let Ok(slot) = self.s.slot(body_id) {
+                    if let Err(e) = plan.wake(&self.s, slot) {
+                        plan_err = Err(e);
+                        break;
+                    }
+                    if let Err(e) = plan.body(&self.s, self.s.sim(slot)) {
+                        plan_err = Err(e);
+                        break;
+                    }
+                }
+            }
+            let result = plan_err.and_then(|()| plan.check(self));
+            self.pools.plan = plan;
+            result?;
+        }
 
         // Apply deterministically in canonical BodyId order, waking sleeping bodies.
         let mut affected = 0usize;

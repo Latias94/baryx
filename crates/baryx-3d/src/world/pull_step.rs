@@ -29,6 +29,8 @@ pub struct WorldStepExecutor3d<'a, P: WorldPos3 = Vec3> {
     filter: &'a dyn PureParallelContactFilter,
     hooks: Option<&'a dyn PhysicsHooks3d>,
     journaled: bool,
+    generation: u64,
+    executed_stages: usize,
     failed: Option<PhysicsError>,
     checkpoint: Option<Box<CoreCheckpoint3d<P>>>,
     saved_epoch: u64,
@@ -44,23 +46,44 @@ impl<P: WorldPos3> WorldStepExecutor3d<'_, P> {
         if let Some(err) = self.failed {
             return Err(err);
         }
+        if batch.generation() != self.generation {
+            self.failed = Some(PhysicsError::InvalidParameter);
+            return Err(PhysicsError::InvalidParameter);
+        }
         let mut stage_err: Option<PhysicsError> = None;
-        batch.execute(|kind, _, _| {
-            if stage_err.is_none()
-                && let Err(e) = self.world.execute_step_stage(
-                    kind,
-                    self.dt,
-                    self.scheduler,
-                    self.filter,
-                    self.hooks,
-                )
+        let mut ran_any = false;
+        batch.execute(|kind, stage, index| {
+            if stage_err.is_some() {
+                return;
+            }
+            ran_any = true;
+            if stage != self.executed_stages
+                || stage >= STEP_PLAN.len()
+                || kind != STEP_PLAN[stage].kind
+                || index != 0
             {
+                stage_err = Some(PhysicsError::InvalidParameter);
+                return;
+            }
+            if let Err(e) = self.world.execute_step_stage(
+                kind,
+                self.dt,
+                self.scheduler,
+                self.filter,
+                self.hooks,
+            ) {
                 stage_err = Some(e);
+            } else {
+                self.executed_stages += 1;
             }
         });
         if let Some(e) = stage_err {
             self.failed = Some(e);
             return Err(e);
+        }
+        if !ran_any {
+            self.failed = Some(PhysicsError::InvalidParameter);
+            return Err(PhysicsError::InvalidParameter);
         }
         Ok(())
     }
@@ -70,8 +93,22 @@ impl<P: WorldPos3> WorldStepExecutor3d<'_, P> {
         if let Some(err) = self.failed {
             return Err(err);
         }
+        if work.generation() != self.generation {
+            self.failed = Some(PhysicsError::InvalidParameter);
+            return Err(PhysicsError::InvalidParameter);
+        }
         let mut stage_err: Option<PhysicsError> = None;
-        work.execute(|kind, _, _| {
+        let mut ran = false;
+        work.execute(|kind, stage, index| {
+            ran = true;
+            if stage != self.executed_stages
+                || stage >= STEP_PLAN.len()
+                || kind != STEP_PLAN[stage].kind
+                || index != 0
+            {
+                stage_err = Some(PhysicsError::InvalidParameter);
+                return;
+            }
             if let Err(e) = self.world.execute_step_stage(
                 kind,
                 self.dt,
@@ -80,11 +117,17 @@ impl<P: WorldPos3> WorldStepExecutor3d<'_, P> {
                 self.hooks,
             ) {
                 stage_err = Some(e);
+            } else {
+                self.executed_stages += 1;
             }
         });
         if let Some(e) = stage_err {
             self.failed = Some(e);
             return Err(e);
+        }
+        if !ran {
+            self.failed = Some(PhysicsError::InvalidParameter);
+            return Err(PhysicsError::InvalidParameter);
         }
         Ok(())
     }
@@ -167,32 +210,43 @@ pub struct WorldStep3d<'a, P: WorldPos3 = Vec3> {
 }
 
 impl<'a, P: WorldPos3> WorldStep3d<'a, P> {
-    /// Returns a read-only view of the active [`StepSession`].
     #[inline]
-    pub fn session(&self) -> &StepSession {
+    fn raw_session(&self) -> &StepSession {
         self.session.as_ref().expect("active step session")
     }
 
     /// Returns the currently active stage ordinal (`stage_count()` once all stages finish).
     #[inline]
     pub fn current_stage(&self) -> usize {
-        self.session().current_stage()
+        self.raw_session().current_stage()
     }
 
     /// Returns the number of stages in this step plan.
     #[inline]
     pub fn stage_count(&self) -> usize {
-        self.session().stage_count()
+        self.raw_session().stage_count()
     }
 
-    /// Returns `true` once all stages have completed.
+    /// Returns `true` if a claimed work unit or batch was abandoned or an executor error aborted
+    /// this step.
+    #[inline]
+    pub fn is_aborted(&self) -> bool {
+        self.raw_session().is_aborted() || self.exec.failed.is_some()
+    }
+
+    /// Returns `true` once all physical stages have been executed through the bound executor.
     #[inline]
     pub fn is_complete(&self) -> bool {
-        self.session().finish()
+        self.raw_session().finish()
+            && !self.is_aborted()
+            && self.exec.executed_stages == STEP_PLAN.len()
     }
 
     /// Splits this pull-step into its [`StepSession`] and [`WorldStepExecutor3d`] so an external
     /// scheduler or fiber loop can call [`StepSession::poll_batch`] directly.
+    ///
+    /// Every claimed batch/unit must be executed through the returned [`WorldStepExecutor3d`];
+    /// skipping physical execution causes [`Self::finish_step`] to reject and roll back cleanly.
     #[inline]
     pub fn split(&mut self) -> (&StepSession, &mut WorldStepExecutor3d<'a, P>) {
         (
@@ -232,15 +286,25 @@ impl<'a, P: WorldPos3> WorldStep3d<'a, P> {
         }
     }
 
-    /// Drains any remaining stages (if not already complete), commits step outputs, and returns
-    /// the reusable [`StepSession`] to the world.
+    /// Drains any remaining stages (if not already complete), verifies every physical stage
+    /// actually executed through the bound executor, commits step outputs, and returns the
+    /// reusable [`StepSession`] to the world.
     pub fn finish_step(mut self) -> Res {
-        while self.continue_step()? {}
-        if self.session().is_aborted() {
-            self.exec.failed = Some(PhysicsError::InvalidParameter);
-            return Err(PhysicsError::InvalidParameter);
-        }
-        let result = self.exec.finish_commit();
+        let drain = (|| -> Res {
+            while self.continue_step()? {}
+            if self.raw_session().is_aborted() || self.exec.executed_stages != STEP_PLAN.len() {
+                self.exec.failed = Some(PhysicsError::InvalidParameter);
+                return Err(PhysicsError::InvalidParameter);
+            }
+            Ok(())
+        })();
+        let result = match drain {
+            Ok(()) => self.exec.finish_commit(),
+            Err(err) => {
+                let _ = self.exec.rollback_if_needed();
+                Err(err)
+            }
+        };
         if let Some(session) = self.session.take() {
             self.exec.world.session = session;
         }
@@ -262,6 +326,8 @@ impl<P: WorldPos3> Drop for WorldStep3d<'_, P> {
 impl<P: WorldPos3> World3dCore<P> {
     pub(super) fn needs_step_journal(&self, hooks: Option<&dyn PhysicsHooks3d>) -> bool {
         let journaled = hooks.is_some()
+            || self.combiners.friction.is_some()
+            || self.combiners.restitution.is_some()
             || !self.s.custom.is_empty()
             || self.limits.is_some()
             || self
@@ -373,20 +439,17 @@ impl<P: WorldPos3> World3dCore<P> {
     ) -> Res<WorldStep3d<'a, P>> {
         finite(dt.is_finite())?;
         check((1e-8..=1e3).contains(&dt))?;
-        let journaled = self.needs_step_journal(hooks);
+        // Always capture the reusable CoW checkpoint so dropping, aborting, or erroring a
+        // `WorldStep3d` on any world rolls back cleanly with zero steady-state heap allocations.
+        let journaled = true;
         let (saved_epoch, saved_kind, saved_dirty) = (self.epoch, self.epoch_kind, self.dirty);
-        let mut checkpoint = None;
-        let mut outer_cow = None;
-        if journaled {
-            let mut j = self.journal.take().unwrap_or_default();
-            self.capture_step_checkpoint(&mut j);
-            outer_cow = self.pools.cow_undo.replace(CowPoolUndo::default());
-            checkpoint = Some(j);
-        } else {
-            self.swap_outputs();
-        }
+        let mut j = self.journal.take().unwrap_or_default();
+        self.capture_step_checkpoint(&mut j);
+        let outer_cow = self.pools.cow_undo.replace(CowPoolUndo::default());
+        let checkpoint = Some(j);
+        let generation = self.s.tick;
         let mut session = ::core::mem::take(&mut self.session);
-        session.begin_step(self.s.tick, &STEP_PLAN);
+        session.begin_step(generation, &STEP_PLAN);
         let mut step = WorldStep3d {
             session: Some(session),
             exec: WorldStepExecutor3d {
@@ -396,6 +459,8 @@ impl<P: WorldPos3> World3dCore<P> {
                 filter,
                 hooks,
                 journaled,
+                generation,
+                executed_stages: 0,
                 failed: None,
                 checkpoint,
                 saved_epoch,

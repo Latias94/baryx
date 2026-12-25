@@ -6,8 +6,8 @@ use baryx_foundation::{
     hash::CanonicalHasher,
     id::IdPool,
     math::{
-        DVec3, Quat, Vec3, abs_f32, abs_f64, clamp_f64, flush_subnormal_f32, max_f64, sqrt_f32,
-        sqrt_f64,
+        DVec3, Quat, Vec3, abs_f32, abs_f64, clamp_f64, flush_subnormal_f32, max_f64, min_f64,
+        sqrt_f32, sqrt_f64,
     },
 };
 
@@ -317,6 +317,49 @@ impl PathConstraintPathHermite3d {
             pt.tangent = pt.tangent.flush_subnormal();
             pt.normal = n_unit.flush_subnormal();
         }
+        Self::finish_validated(points, is_loop)
+    }
+
+    /// Persistence-only constructor used by `BARYXWLD` decode.
+    ///
+    /// Validates already-canonicalized positions, tangents, and unit normals without re-normalizing
+    /// normals so persisted paths round-trip with 0-ULP drift.
+    pub(crate) fn from_persisted_points(
+        points: Vec<PathHermitePoint3d>,
+        is_loop: bool,
+    ) -> Result<Self, PhysicsError> {
+        if points.len() < 2 {
+            return Err(PhysicsError::InvalidParameter);
+        }
+        if points.len() > 65_536 {
+            return Err(PhysicsError::CapacityExceeded);
+        }
+        for pt in &points {
+            finite(pt.position.is_finite() && pt.tangent.is_finite() && pt.normal.is_finite())?;
+            check(
+                pt.position == pt.position.flush_subnormal()
+                    && pt.tangent == pt.tangent.flush_subnormal()
+                    && pt.normal == pt.normal.flush_subnormal(),
+            )?;
+            let t_sq = pt.tangent.length_squared();
+            let n_sq = pt.normal.length_squared();
+            check(
+                t_sq > 1.0e-12
+                    && t_sq.is_finite()
+                    && n_sq.is_finite()
+                    && abs_f32(n_sq - 1.0) <= 1.0e-3,
+            )?;
+            let t_unit = pt.tangent.normalize_or_zero();
+            let b_sq = t_unit.cross(pt.normal).length_squared();
+            check(b_sq > 1.0e-12 && b_sq.is_finite())?;
+        }
+        Self::finish_validated(points, is_loop)
+    }
+
+    fn finish_validated(
+        points: Vec<PathHermitePoint3d>,
+        is_loop: bool,
+    ) -> Result<Self, PhysicsError> {
         if is_loop {
             let first = points[0].position;
             let last = points[points.len() - 1].position;
@@ -401,14 +444,7 @@ impl PathConstraintPathHermite3d {
             return 0.0;
         }
         let out = if self.is_loop {
-            let mut w = f - floor_f64(f / max_t) * max_t;
-            if w < 0.0 {
-                w += max_t;
-            }
-            if w >= max_t {
-                w = 0.0;
-            }
-            w
+            wrap_f64(f, max_t)
         } else {
             clamp_f64(f, 0.0, max_t)
         };
@@ -419,44 +455,39 @@ impl PathConstraintPathHermite3d {
         let n = self.points.len();
         let segs = self.segment_count();
         if self.is_loop {
-            let max_t = segs as f64;
-            let mut w = fraction - floor_f64(fraction / max_t) * max_t;
-            if w < 0.0 {
-                w += max_t;
-            }
-            if w >= max_t {
-                w = 0.0;
-            }
-            let idx = (floor_f64(w) as usize).min(segs - 1);
+            let w = wrap_f64(fraction, segs as f64);
+            let idx = (w as usize).min(segs - 1);
             (idx, clamp_f64(w - idx as f64, 0.0, 1.0))
         } else if fraction <= 0.0 {
             (0, 0.0)
         } else if fraction >= segs as f64 {
             (n - 2, 1.0)
         } else {
-            let idx = (floor_f64(fraction) as usize).min(n - 2);
+            let idx = (fraction as usize).min(n - 2);
             (idx, clamp_f64(fraction - idx as f64, 0.0, 1.0))
         }
     }
 
-    /// Evaluates position, unit tangent, unit normal, and unit binormal at `fraction`.
-    pub fn evaluate(&self, fraction: f32) -> PathSample3d {
-        let (idx, t) = self.index_and_t(f64::from(fraction));
+    fn evaluate_frame_f64(&self, fraction: f64) -> (DVec3, DVec3, DVec3, DVec3) {
+        let (idx, t) = self.index_and_t(fraction);
         let p0 = self.points[idx];
         let p1 = self.points[(idx + 1) % self.points.len()];
         let (pos, raw_tan) = hermite_pos_tan(p0, p1, t);
         let tan_len = sqrt_f64(raw_tan.length_squared());
-        let tangent = if tan_len > 1.0e-12 {
-            (raw_tan / tan_len)
-                .sub_to_f32(DVec3::ZERO)
-                .flush_subnormal()
+        let t_d = if tan_len > 1.0e-12 {
+            raw_tan / tan_len
         } else {
-            p0.tangent.normalize_or_zero().flush_subnormal()
+            let p0t = dvec(p0.tangent);
+            let l = sqrt_f64(p0t.length_squared());
+            if l > 1.0e-12 {
+                p0t / l
+            } else {
+                DVec3::new(1.0, 0.0, 0.0)
+            }
         };
         let n0 = dvec(p0.normal);
         let n1 = dvec(p1.normal);
         let n_interp = n0 * (1.0 - t) + n1 * t;
-        let t_d = dvec(tangent);
         let raw_bi = t_d.cross(n_interp);
         let bi_len = sqrt_f64(raw_bi.length_squared());
         let binormal_d = if bi_len > 1.0e-12 {
@@ -472,81 +503,179 @@ impl PathConstraintPathHermite3d {
         };
         let normal_d = binormal_d.cross(t_d);
         let normal_len = sqrt_f64(normal_d.length_squared());
-        let normal = if normal_len > 1.0e-12 {
-            (normal_d / normal_len)
-                .sub_to_f32(DVec3::ZERO)
-                .flush_subnormal()
+        let normal_d = if normal_len > 1.0e-12 {
+            normal_d / normal_len
         } else {
-            Vec3::Y
+            DVec3::new(0.0, 1.0, 0.0)
         };
-        let binormal = binormal_d.sub_to_f32(DVec3::ZERO).flush_subnormal();
+        (pos, t_d, normal_d, binormal_d)
+    }
+
+    /// Evaluates position, unit tangent, unit normal, and unit binormal at `fraction`.
+    pub fn evaluate(&self, fraction: f32) -> PathSample3d {
+        let (pos, t_d, normal_d, binormal_d) = self.evaluate_frame_f64(f64::from(fraction));
         PathSample3d {
             position: pos.sub_to_f32(DVec3::ZERO).flush_subnormal(),
-            tangent,
-            normal,
-            binormal,
+            tangent: t_d.sub_to_f32(DVec3::ZERO).flush_subnormal(),
+            normal: normal_d.sub_to_f32(DVec3::ZERO).flush_subnormal(),
+            binormal: binormal_d.sub_to_f32(DVec3::ZERO).flush_subnormal(),
         }
     }
 
-    /// Computes cumulative arc length in metres from fraction `0.0` to `fraction`.
-    pub fn arc_length_at_fraction(&self, fraction: f32) -> f32 {
+    /// Evaluates the path frame Darboux angular velocity per unit arc length (rad/m) in
+    /// path-local coordinates at `fraction`, such that `q(s + ds) ≈ exp(darboux * ds) * q(s)`.
+    pub fn darboux_rate(&self, fraction: f32) -> Vec3 {
+        if self.total_length <= 1.0e-9 || !fraction.is_finite() {
+            return Vec3::ZERO;
+        }
+        let s = self.arc_length_at_fraction_f64(f64::from(fraction));
+        let ds = clamp_f64(self.total_length * 1.0e-4, 1.0e-5, 1.0e-2);
+        let (s0, s1, span) = if self.is_loop {
+            (
+                wrap_f64(s - ds, self.total_length),
+                wrap_f64(s + ds, self.total_length),
+                2.0 * ds,
+            )
+        } else {
+            let lo = max_f64(0.0, s - ds);
+            let hi = min_f64(self.total_length, s + ds);
+            (lo, hi, hi - lo)
+        };
+        if span <= 1.0e-12 {
+            return Vec3::ZERO;
+        }
+        let (_, t0, n0, b0) = self.evaluate_frame_f64(self.fraction_at_arc_length_f64(s0));
+        let (_, t1, n1, b1) = self.evaluate_frame_f64(self.fraction_at_arc_length_f64(s1));
+        // Relative left-rotation matrix dR = R1 * R0^T where R = [t, n, b].
+        let r00 = t1.x * t0.x + n1.x * n0.x + b1.x * b0.x;
+        let r11 = t1.y * t0.y + n1.y * n0.y + b1.y * b0.y;
+        let r22 = t1.z * t0.z + n1.z * n0.z + b1.z * b0.z;
+        let r21 = t1.z * t0.y + n1.z * n0.y + b1.z * b0.y;
+        let r12 = t1.y * t0.z + n1.y * n0.z + b1.y * b0.z;
+        let r02 = t1.x * t0.z + n1.x * n0.z + b1.x * b0.z;
+        let r20 = t1.z * t0.x + n1.z * n0.x + b1.z * b0.x;
+        let r10 = t1.y * t0.x + n1.y * n0.x + b1.y * b0.x;
+        let r01 = t1.x * t0.y + n1.x * n0.y + b1.x * b0.y;
+        let v = DVec3::new(r21 - r12, r02 - r20, r10 - r01);
+        let v_len = sqrt_f64(v.length_squared());
+        if v_len <= 1.0e-15 {
+            return Vec3::ZERO;
+        }
+        let sin_t = clamp_f64(0.5 * v_len, 0.0, 1.0);
+        let cos_t = clamp_f64(0.5 * (r00 + r11 + r22 - 1.0), -1.0, 1.0);
+        let theta = atan2_pos_f64(sin_t, cos_t);
+        let omega = v * (theta / (v_len * span));
+        omega.sub_to_f32(DVec3::ZERO).flush_subnormal()
+    }
+
+    pub(crate) fn arc_length_at_fraction_f64(&self, f: f64) -> f64 {
         let segs = self.segment_count();
         let max_t = segs as f64;
-        let f = f64::from(fraction);
         if !f.is_finite() {
             return 0.0;
         }
         let clamped = if self.is_loop {
-            let mut w = f - floor_f64(f / max_t) * max_t;
-            if w < 0.0 {
-                w += max_t;
-            }
-            if w >= max_t {
-                w = 0.0;
-            }
-            w
+            wrap_f64(f, max_t)
         } else {
             if f <= 0.0 {
                 return 0.0;
             }
             if f >= max_t {
-                return self.total_length();
+                return self.total_length;
             }
             f
         };
-        let idx = (floor_f64(clamped) as usize).min(segs - 1);
+        let idx = (clamped as usize).min(segs - 1);
         let t = clamp_f64(clamped - idx as f64, 0.0, 1.0);
         let scaled = t * ARC_SUBDIVS as f64;
-        let sub = (floor_f64(scaled) as usize).min(ARC_SUBDIVS - 1);
+        let sub = (scaled as usize).min(ARC_SUBDIVS - 1);
         let table_idx = idx * ARC_SUBDIVS + sub;
         let t0 = sub as f64 / ARC_SUBDIVS as f64;
         let p0 = self.points[idx];
         let p1 = self.points[(idx + 1) % self.points.len()];
-        let s = self.arc_table[table_idx] + integrate_segment_arc_length(p0, p1, t0, t);
-        flush_subnormal_f32(s as f32)
+        self.arc_table[table_idx] + integrate_segment_arc_length(p0, p1, t0, t)
     }
 
-    /// Computes the path fraction corresponding to arc length `arc_length` in metres.
-    pub fn fraction_at_arc_length(&self, arc_length: f32) -> f32 {
-        let s_raw = f64::from(arc_length);
+    /// Maps a validated limit bound `f in [0, max_fraction]` to non-wrapping arc length in
+    /// `[0, total_length]` so `hi_f == max_fraction` maps to `total_length` (never `0.0`).
+    pub(crate) fn limit_arc_length_f64(&self, limit_f: f32) -> f64 {
+        let max_t = self.segment_count() as f64;
+        let f = f64::from(limit_f);
+        if !f.is_finite() || f <= 0.0 {
+            0.0
+        } else if f >= max_t {
+            self.total_length
+        } else {
+            self.arc_length_at_fraction_f64(f)
+        }
+    }
+
+    /// Classifies `cur_s` against arc-length limits `[lo_s, hi_s]` (with `0 <= lo_s <= hi_s <= L`).
+    ///
+    /// On closed loops, outside-arc positions are classified by shortest signed cyclic arc
+    /// distance to `lo_s` vs `hi_s`, ensuring solver limits and sleep classification agree.
+    pub(crate) fn classify_limit_arc(&self, cur_s_raw: f64, lo_f: f32, hi_f: f32) -> LimitArcClass {
+        let lo_s = self.limit_arc_length_f64(lo_f);
+        let hi_s = self.limit_arc_length_f64(hi_f);
+        if lo_f == hi_f {
+            let mut err = cur_s_raw - lo_s;
+            if self.is_loop && self.total_length > 0.0 {
+                err = wrap_signed_f64(err, self.total_length);
+            }
+            return LimitArcClass::Locked(err as f32);
+        }
+        if !self.is_loop || self.total_length <= 0.0 {
+            let lower = cur_s_raw - lo_s;
+            let upper = cur_s_raw - hi_s;
+            if lower < 0.0 {
+                LimitArcClass::Below(lower as f32)
+            } else if upper > 0.0 {
+                LimitArcClass::Above(upper as f32)
+            } else {
+                LimitArcClass::Inside {
+                    dist_lo: lower as f32,
+                    dist_hi: (-upper) as f32,
+                }
+            }
+        } else {
+            let total = self.total_length;
+            let s = wrap_f64(cur_s_raw, total);
+            if s >= lo_s && s <= hi_s {
+                LimitArcClass::Inside {
+                    dist_lo: (s - lo_s) as f32,
+                    dist_hi: (hi_s - s) as f32,
+                }
+            } else {
+                // `s` is strictly in the forbidden complement arc of length `total - (hi_s - lo_s)`.
+                // Distance moving forward (+t) to `lo_s` vs backward (-t) to `hi_s`:
+                let d_lo = wrap_f64(lo_s - s, total);
+                let d_hi = wrap_f64(s - hi_s, total);
+                if d_lo <= d_hi {
+                    LimitArcClass::Below((-d_lo) as f32)
+                } else {
+                    LimitArcClass::Above(d_hi as f32)
+                }
+            }
+        }
+    }
+
+    /// Computes cumulative arc length in metres from fraction `0.0` to `fraction`.
+    pub fn arc_length_at_fraction(&self, fraction: f32) -> f32 {
+        flush_subnormal_f32(self.arc_length_at_fraction_f64(f64::from(fraction)) as f32)
+    }
+
+    fn fraction_at_arc_length_f64(&self, s_raw: f64) -> f64 {
         if !s_raw.is_finite() || self.total_length <= 0.0 {
             return 0.0;
         }
         let s = if self.is_loop {
-            let mut w = s_raw - floor_f64(s_raw / self.total_length) * self.total_length;
-            if w < 0.0 {
-                w += self.total_length;
-            }
-            if w >= self.total_length {
-                w = 0.0;
-            }
-            w
+            wrap_f64(s_raw, self.total_length)
         } else {
             if s_raw <= 0.0 {
                 return 0.0;
             }
             if s_raw >= self.total_length {
-                return self.max_fraction();
+                return self.segment_count() as f64;
             }
             s_raw
         };
@@ -558,7 +687,7 @@ impl PathConstraintPathHermite3d {
             return if self.is_loop {
                 0.0
             } else {
-                self.max_fraction()
+                self.segment_count() as f64
             };
         }
         let lo = hi - 1;
@@ -589,22 +718,22 @@ impl PathConstraintPathHermite3d {
             }
             t = clamp_f64(t - err / speed, t0, t1);
         }
-        flush_subnormal_f32((seg as f64 + t) as f32)
+        seg as f64 + t
+    }
+
+    /// Computes the path fraction corresponding to arc length `arc_length` in metres.
+    pub fn fraction_at_arc_length(&self, arc_length: f32) -> f32 {
+        flush_subnormal_f32(self.fraction_at_arc_length_f64(f64::from(arc_length)) as f32)
     }
 
     /// Shortest signed arc-length displacement from `target_fraction` to `current_fraction`
     /// (`current - target`, wrapped to `[-L/2, +L/2]` on loops).
     pub fn signed_arc_delta(&self, current_fraction: f32, target_fraction: f32) -> f32 {
-        let s_cur = f64::from(self.arc_length_at_fraction(current_fraction));
-        let s_tgt = f64::from(self.arc_length_at_fraction(target_fraction));
+        let s_cur = self.arc_length_at_fraction_f64(f64::from(current_fraction));
+        let s_tgt = self.arc_length_at_fraction_f64(f64::from(target_fraction));
         let mut diff = s_cur - s_tgt;
         if self.is_loop && self.total_length > 0.0 {
-            let half = 0.5 * self.total_length;
-            if diff > half {
-                diff -= self.total_length;
-            } else if diff < -half {
-                diff += self.total_length;
-            }
+            diff = wrap_signed_f64(diff, self.total_length);
         }
         flush_subnormal_f32(diff as f32)
     }
@@ -612,9 +741,10 @@ impl PathConstraintPathHermite3d {
     /// Projects `position` (in path-local coordinates) onto the closest point of the spline,
     /// returning its path fraction in `[0, max_fraction]`.
     ///
-    /// Uses deterministic multi-sample seeding plus bisection and safeguarded Newton-Raphson in
-    /// `f64` with zero heap allocations. Near-exact distance ties prefer proximity to
-    /// `fraction_hint`.
+    /// Uses Bézier convex-hull AABB culling, exact Rolle-theorem degree-5 stationary-point
+    /// isolation (guaranteed to find paired extrema within narrow intervals), and safeguarded
+    /// Newton-Raphson + golden-section polishing in `f64` with zero heap allocations. Near-exact
+    /// distance ties prefer proximity to `fraction_hint`.
     pub fn closest_point(&self, position: Vec3, fraction_hint: f32) -> f32 {
         if !position.is_finite() {
             return self.normalize_fraction(fraction_hint);
@@ -634,51 +764,150 @@ impl PathConstraintPathHermite3d {
 
         let mut best_t = 0.0_f64;
         let mut best_d2 = f64::INFINITY;
-        let mut consider = |cand_t: f64, d2: f64| {
-            if !best_d2.is_finite() {
-                best_d2 = d2;
-                best_t = cand_t;
+        let consider = |best_t: &mut f64, best_d2: &mut f64, cand_t: f64, d2: f64| {
+            if !d2.is_finite() {
                 return;
             }
-            let tie_tol = 1.0e-10 * max_f64(1.0, best_d2);
-            if d2 + tie_tol < best_d2
-                || (abs_f64(d2 - best_d2) <= tie_tol && hint_dist(cand_t) < hint_dist(best_t))
+            if !best_d2.is_finite() {
+                *best_d2 = d2;
+                *best_t = cand_t;
+                return;
+            }
+            let tie_tol = 1.0e-10 * max_f64(1.0, *best_d2);
+            if d2 + tie_tol < *best_d2
+                || (abs_f64(d2 - *best_d2) <= tie_tol && hint_dist(cand_t) < hint_dist(*best_t))
             {
-                best_d2 = d2;
-                best_t = cand_t;
+                *best_d2 = d2;
+                *best_t = cand_t;
             }
         };
 
-        const COARSE: usize = 8;
+        // Seed tight upper bound at hint and all control points so Bézier AABB culling is sharp.
+        {
+            let (h_idx, h_t) = self.index_and_t(hint);
+            let (hp, _) = hermite_pos_tan(self.points[h_idx], self.points[(h_idx + 1) % n], h_t);
+            consider(
+                &mut best_t,
+                &mut best_d2,
+                hint,
+                (hp - query).length_squared(),
+            );
+            for (seg, &p0) in self.points.iter().enumerate().take(segs) {
+                consider(
+                    &mut best_t,
+                    &mut best_d2,
+                    seg as f64,
+                    (dvec(p0.position) - query).length_squared(),
+                );
+            }
+            if !self.is_loop {
+                let last = self.points[n - 1];
+                consider(
+                    &mut best_t,
+                    &mut best_d2,
+                    segs as f64,
+                    (dvec(last.position) - query).length_squared(),
+                );
+            }
+        }
+
         for seg in 0..segs {
             let p0 = self.points[seg];
             let p1 = self.points[(seg + 1) % n];
-            let p0_rel = PathHermitePoint3d {
-                position: p0.position,
-                ..p0
-            };
-            let eval_rel = |t: f64| -> (DVec3, DVec3) {
-                let (pos, tan) = hermite_pos_tan(p0_rel, p1, t);
-                (pos - query, tan)
-            };
-            // Check segment endpoints and 8 uniform intervals for sign changes + local minima.
-            let mut prev_t = 0.0_f64;
-            let (prev_p, prev_tan) = eval_rel(0.0);
-            let mut prev_ddt = prev_p.dot(prev_tan);
-            consider(seg as f64, prev_p.length_squared());
-            for k in 1..=COARSE {
-                let cur_t = k as f64 / COARSE as f64;
-                let (cur_p, cur_tan) = eval_rel(cur_t);
-                let cur_ddt = cur_p.dot(cur_tan);
-                consider(seg as f64 + cur_t, cur_p.length_squared());
 
-                // Refine any bracket containing a derivative sign change (or near-minimum).
-                let bracketed =
-                    (prev_ddt <= 0.0 && cur_ddt >= 0.0) || (prev_ddt >= 0.0 && cur_ddt <= 0.0);
-                if bracketed {
+            // Exact cubic Bézier convex-hull AABB lower-bound cull in query-relative f64 coords.
+            let a = dvec(p0.position) - query;
+            let m0 = dvec(p0.tangent);
+            let b = dvec(p1.position) - query;
+            let m1 = dvec(p1.tangent);
+            let c1 = a + m0 * (1.0 / 3.0);
+            let c2 = b - m1 * (1.0 / 3.0);
+            let lo_x = min_f64(min_f64(a.x, c1.x), min_f64(c2.x, b.x));
+            let hi_x = max_f64(max_f64(a.x, c1.x), max_f64(c2.x, b.x));
+            let lo_y = min_f64(min_f64(a.y, c1.y), min_f64(c2.y, b.y));
+            let hi_y = max_f64(max_f64(a.y, c1.y), max_f64(c2.y, b.y));
+            let lo_z = min_f64(min_f64(a.z, c1.z), min_f64(c2.z, b.z));
+            let hi_z = max_f64(max_f64(a.z, c1.z), max_f64(c2.z, b.z));
+            let dx = max_f64(0.0, max_f64(lo_x, -hi_x));
+            let dy = max_f64(0.0, max_f64(lo_y, -hi_y));
+            let dz = max_f64(0.0, max_f64(lo_z, -hi_z));
+            let lb_d2 = dx * dx + dy * dy + dz * dz;
+            let cull_tol = 1.0e-9 * max_f64(1.0, best_d2);
+            if lb_d2 > best_d2 + cull_tol {
+                continue;
+            }
+
+            // Degree-5 polynomial g(t) = (p(t) - q) · p'(t) = sum_{k=0..=5} c_k t^k.
+            // By Rolle's theorem, lifting real roots from quadratic g''' -> g'' -> g' -> g
+            // isolates EVERY stationary point of ||p(t) - q||^2 on [0, 1] regardless of how
+            // closely paired extrema lie.
+            let r0 = a;
+            let r1 = m0;
+            let r2 = a * -3.0 + m0 * -2.0 + b * 3.0 - m1;
+            let r3 = a * 2.0 + m0 + b * -2.0 + m1;
+            let coeffs = [
+                r0.dot(r1),
+                r1.dot(r1) + 2.0 * r0.dot(r2),
+                3.0 * (r1.dot(r2) + r0.dot(r3)),
+                2.0 * r2.dot(r2) + 4.0 * r1.dot(r3),
+                5.0 * r2.dot(r3),
+                3.0 * r3.dot(r3),
+            ];
+            let (crit_pts, crit_len) = isolate_degree5_monotone_intervals(coeffs);
+            for w in 0..crit_len.saturating_sub(1) {
+                let t_lo = crit_pts[w];
+                let t_hi = crit_pts[w + 1];
+                let (p_lo, tan_lo) = hermite_pos_tan(p0, p1, t_lo);
+                let (p_hi, tan_hi) = hermite_pos_tan(p0, p1, t_hi);
+                let rel_lo = p_lo - query;
+                let rel_hi = p_hi - query;
+                consider(
+                    &mut best_t,
+                    &mut best_d2,
+                    seg as f64 + t_lo,
+                    rel_lo.length_squared(),
+                );
+                consider(
+                    &mut best_t,
+                    &mut best_d2,
+                    seg as f64 + t_hi,
+                    rel_hi.length_squared(),
+                );
+                let ddt_lo = rel_lo.dot(tan_lo);
+                let ddt_hi = rel_hi.dot(tan_hi);
+                if (ddt_lo <= 0.0 && ddt_hi >= 0.0) || (ddt_lo >= 0.0 && ddt_hi <= 0.0) {
+                    let (t_ref, d2_ref) =
+                        refine_closest_on_interval(p0, p1, query, t_lo, t_hi, ddt_lo);
+                    consider(&mut best_t, &mut best_d2, seg as f64 + t_ref, d2_ref);
+                } else {
+                    // Also check golden-section minimum in case of near-degenerate ill-conditioned
+                    // stationary points inside this monotone bracket.
+                    let (t_gs, d2_gs) = golden_section_min(p0, p1, query, t_lo, t_hi);
+                    consider(&mut best_t, &mut best_d2, seg as f64 + t_gs, d2_gs);
+                }
+            }
+
+            // Belt-and-suspenders 32-interval scan + sign-change refinement for extreme numerical
+            // cancellation where monomial derivative roots lose precision.
+            const DENSE: usize = 32;
+            let mut prev_t = 0.0_f64;
+            let (p_start, tan_start) = hermite_pos_tan(p0, p1, 0.0);
+            let mut prev_ddt = (p_start - query).dot(tan_start);
+            for k in 1..=DENSE {
+                let cur_t = k as f64 / DENSE as f64;
+                let (cur_p, cur_tan) = hermite_pos_tan(p0, p1, cur_t);
+                let cur_rel = cur_p - query;
+                let cur_ddt = cur_rel.dot(cur_tan);
+                consider(
+                    &mut best_t,
+                    &mut best_d2,
+                    seg as f64 + cur_t,
+                    cur_rel.length_squared(),
+                );
+                if (prev_ddt <= 0.0 && cur_ddt >= 0.0) || (prev_ddt >= 0.0 && cur_ddt <= 0.0) {
                     let (t_ref, d2_ref) =
                         refine_closest_on_interval(p0, p1, query, prev_t, cur_t, prev_ddt);
-                    consider(seg as f64 + t_ref, d2_ref);
+                    consider(&mut best_t, &mut best_d2, seg as f64 + t_ref, d2_ref);
                 }
                 prev_t = cur_t;
                 prev_ddt = cur_ddt;
@@ -699,10 +928,219 @@ impl PathConstraintPathHermite3d {
     }
 }
 
+/// Classification of a position along a path relative to arc-length limits.
+#[derive(Copy, Clone, Debug)]
+pub(crate) enum LimitArcClass {
+    /// Equal lower and upper bounds (`lo_f == hi_f`); signed error relative to target.
+    Locked(f32),
+    /// Strictly inside `[lo_s, hi_s]` with nonnegative distances to lower and upper bounds.
+    Inside { dist_lo: f32, dist_hi: f32 },
+    /// Outside and closer to lower bound (`error < 0.0`).
+    Below(f32),
+    /// Outside and closer to upper bound (`error > 0.0`).
+    Above(f32),
+}
+
 #[inline]
-fn floor_f64(x: f64) -> f64 {
-    let i = x as i64 as f64;
-    if x < i { i - 1.0 } else { i }
+fn wrap_f64(val: f64, period: f64) -> f64 {
+    let mut w = val % period;
+    if w < 0.0 {
+        w += period;
+    }
+    if w >= period {
+        w = 0.0;
+    }
+    w
+}
+
+#[inline]
+fn wrap_signed_f64(diff: f64, period: f64) -> f64 {
+    let w = wrap_f64(diff, period);
+    let half = 0.5 * period;
+    if w > half { w - period } else { w }
+}
+
+/// Deterministic `f64` `atan2(sin_t, cos_t)` for `sin_t >= 0` in `[0, pi]` (no libm).
+fn atan2_pos_f64(sin_t: f64, cos_t: f64) -> f64 {
+    fn atan_unit(x: f64) -> f64 {
+        if x <= core::f64::consts::SQRT_2 - 1.0 {
+            let x2 = x * x;
+            let mut tail = 0.0_f64;
+            for i in (1..=20).rev() {
+                tail = 1.0 / (2 * i + 1) as f64 - x2 * tail;
+            }
+            x - x * x2 * tail
+        } else {
+            let z = (1.0 - x) / (1.0 + x);
+            let z2 = z * z;
+            let mut tail = 0.0_f64;
+            for i in (1..=20).rev() {
+                tail = 1.0 / (2 * i + 1) as f64 - z2 * tail;
+            }
+            core::f64::consts::FRAC_PI_4 - (z - z * z2 * tail)
+        }
+    }
+    if cos_t > -1.0 + 1.0e-15 {
+        let t = sin_t / (1.0 + cos_t);
+        if t <= 1.0 {
+            2.0 * atan_unit(t)
+        } else {
+            core::f64::consts::PI - 2.0 * atan_unit(1.0 / t)
+        }
+    } else {
+        core::f64::consts::PI
+    }
+}
+
+/// Evaluates polynomial `p(t) = sum_k c[k] t^k` via Horner's method.
+#[inline]
+fn eval_poly(c: &[f64], t: f64) -> f64 {
+    let mut acc = 0.0_f64;
+    for &coef in c.iter().rev() {
+        acc = acc * t + coef;
+    }
+    acc
+}
+
+/// Given a monotone polynomial on `[lo, hi]` with opposite endpoint signs, bisects its unique root.
+fn bisect_poly_root(c: &[f64], mut lo: f64, mut hi: f64, f_lo: f64) -> f64 {
+    let lo_neg = f_lo < 0.0;
+    for _ in 0..48 {
+        let mid = 0.5 * (lo + hi);
+        let f = eval_poly(c, mid);
+        if f == 0.0 {
+            return mid;
+        }
+        if (f < 0.0) == lo_neg {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    0.5 * (lo + hi)
+}
+
+/// Isolates all monotone sub-intervals of a degree-5 polynomial `g(t)` on `[0, 1]` by lifting
+/// real roots from `g'''` (quadratic) -> `g''` -> `g'`. Returns sorted endpoints `[0, r1, ..., 1]`.
+fn isolate_degree5_monotone_intervals(c: [f64; 6]) -> ([f64; 6], usize) {
+    // g'(t) = c1 + 2 c2 t + 3 c3 t^2 + 4 c4 t^3 + 5 c5 t^4
+    let d1 = [c[1], 2.0 * c[2], 3.0 * c[3], 4.0 * c[4], 5.0 * c[5]];
+    // g''(t) = 2 c2 + 6 c3 t + 12 c4 t^2 + 20 c5 t^3
+    let d2 = [2.0 * c[2], 6.0 * c[3], 12.0 * c[4], 20.0 * c[5]];
+    // g'''(t) = 6 c3 + 24 c4 t + 60 c5 t^2
+    let qa = 60.0 * c[5];
+    let qb = 24.0 * c[4];
+    let qc = 6.0 * c[3];
+
+    let mut pts = [0.0_f64; 6];
+    let mut len = 0usize;
+    pts[len] = 0.0;
+    len += 1;
+    // Closed-form real roots of quadratic g'''(t) inside (0, 1).
+    let mut r3 = [0.0_f64; 2];
+    let mut n3 = 0usize;
+    if abs_f64(qa) > 1.0e-18 {
+        let disc = qb * qb - 4.0 * qa * qc;
+        if disc >= 0.0 {
+            let sd = sqrt_f64(disc);
+            let q = -0.5 * (qb + if qb >= 0.0 { sd } else { -sd });
+            let cand0 = q / qa;
+            if cand0 > 0.0 && cand0 < 1.0 {
+                r3[n3] = cand0;
+                n3 += 1;
+            }
+            if abs_f64(q) > 1.0e-18 {
+                let cand1 = qc / q;
+                if cand1 > 0.0 && cand1 < 1.0 {
+                    r3[n3] = cand1;
+                    n3 += 1;
+                }
+            }
+        }
+    } else if abs_f64(qb) > 1.0e-18 {
+        let cand = -qc / qb;
+        if cand > 0.0 && cand < 1.0 {
+            r3[n3] = cand;
+            n3 += 1;
+        }
+    }
+    if n3 == 2 && r3[0] > r3[1] {
+        r3.swap(0, 1);
+    }
+    for &r in &r3[..n3] {
+        if r > pts[len - 1] + 1.0e-12 {
+            pts[len] = r;
+            len += 1;
+        }
+    }
+    pts[len] = 1.0;
+    len += 1;
+
+    // Lift roots from monotone brackets of `d2` (g''), then `d1` (g').
+    let lift = |poly: &[f64], prev_pts: &[f64; 6], prev_len: usize| -> ([f64; 6], usize) {
+        let mut next = [0.0_f64; 6];
+        let mut n_next = 0usize;
+        next[n_next] = 0.0;
+        n_next += 1;
+        for w in 0..prev_len - 1 {
+            let a = prev_pts[w];
+            let b = prev_pts[w + 1];
+            let fa = eval_poly(poly, a);
+            let fb = eval_poly(poly, b);
+            if (fa <= 0.0 && fb >= 0.0) || (fa >= 0.0 && fb <= 0.0) {
+                let root = bisect_poly_root(poly, a, b, fa);
+                if root > next[n_next - 1] + 1.0e-12 && root < 1.0 - 1.0e-12 && n_next < 5 {
+                    next[n_next] = root;
+                    n_next += 1;
+                }
+            }
+        }
+        next[n_next] = 1.0;
+        n_next += 1;
+        (next, n_next)
+    };
+
+    let (pts2, len2) = lift(&d2, &pts, len);
+    lift(&d1, &pts2, len2)
+}
+
+/// Deterministic golden-section minimization of `||p(t) - query||^2` on `[lo, hi]`.
+fn golden_section_min(
+    p0: PathHermitePoint3d,
+    p1: PathHermitePoint3d,
+    query: DVec3,
+    mut a: f64,
+    mut b: f64,
+) -> (f64, f64) {
+    const INV_PHI: f64 = 0.618_033_988_749_894_9;
+    let mut c = b - (b - a) * INV_PHI;
+    let mut d = a + (b - a) * INV_PHI;
+    let mut fc = (hermite_pos_tan(p0, p1, c).0 - query).length_squared();
+    let mut fd = (hermite_pos_tan(p0, p1, d).0 - query).length_squared();
+    for _ in 0..28 {
+        if fc < fd {
+            b = d;
+            d = c;
+            fd = fc;
+            c = b - (b - a) * INV_PHI;
+            fc = (hermite_pos_tan(p0, p1, c).0 - query).length_squared();
+        } else {
+            a = c;
+            c = d;
+            fc = fd;
+            d = a + (b - a) * INV_PHI;
+            fd = (hermite_pos_tan(p0, p1, d).0 - query).length_squared();
+        }
+    }
+    let mid = 0.5 * (a + b);
+    let fm = (hermite_pos_tan(p0, p1, mid).0 - query).length_squared();
+    if fc <= fm && fc <= fd {
+        (c, fc)
+    } else if fd <= fm {
+        (d, fd)
+    } else {
+        (mid, fm)
+    }
 }
 
 #[inline]

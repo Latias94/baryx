@@ -427,7 +427,7 @@ impl<P: WorldPos3> World3dCore<P> {
         out.clear();
         self.visit(a, f, true, |sh, b| {
             let d = sh.data();
-            let overlaps = match d.shape {
+            let overlaps = match d.shape.baked() {
                 Shape3d::HalfSpace(_) => planes::intersects(b, d, a, 0.),
                 _ => b
                     .position
@@ -616,7 +616,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 return;
             }
             let d = sh.data();
-            if let Shape3d::HalfSpace(h) = d.shape {
+            if let Shape3d::HalfSpace(h) = *d.shape.baked() {
                 let n = (b.rotation * d.local_transform.q)
                     .rotate(h.normal)
                     .normalize_or_zero();

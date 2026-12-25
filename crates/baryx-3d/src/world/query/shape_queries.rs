@@ -722,7 +722,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 }
                 let tb = Transform3 { p: Vec3::ZERO, q };
                 let other = desc.shape.compute_aabb(tb);
-                if !matches!(desc.shape, Shape3d::HalfSpace(_))
+                if !matches!(desc.shape.baked(), Shape3d::HalfSpace(_))
                     && !swept_interval(delta, d, bounds, other, leaf_max_t)
                 {
                     return None;
@@ -1303,7 +1303,7 @@ fn test_leaf_general(
 ) {
     let tb = Transform3 { p: Vec3::ZERO, q };
     let other = desc.shape.compute_aabb(tb);
-    if !matches!(desc.shape, Shape3d::HalfSpace(_))
+    if !matches!(desc.shape.baked(), Shape3d::HalfSpace(_))
         && !swept_interval(delta, d, bounds, other, leaf_max_t)
     {
         return;

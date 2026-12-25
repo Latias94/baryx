@@ -30,15 +30,37 @@ impl OffsetCenterOfMassShape3d {
         if matches!(inner.baked(), Shape3d::HalfSpace(_)) {
             return Err(PhysicsError::InvalidParameter);
         }
-        if let Shape3d::OffsetCenterOfMass(existing) = inner.as_ref() {
-            let combined = (existing.offset + offset).flush_subnormal();
-            if !combined.is_finite() {
-                return Err(PhysicsError::NonFinite);
+        match inner.as_ref() {
+            Shape3d::OffsetCenterOfMass(existing) => {
+                let combined = (existing.offset + offset).flush_subnormal();
+                if !combined.is_finite() {
+                    return Err(PhysicsError::NonFinite);
+                }
+                return Ok(Self {
+                    inner: existing.inner.clone(),
+                    offset: combined,
+                });
             }
-            return Ok(Self {
-                inner: existing.inner.clone(),
-                offset: combined,
-            });
+            Shape3d::Scaled(scaled) => {
+                if let Shape3d::OffsetCenterOfMass(existing) = scaled.shape() {
+                    // `scaled.shape()` already carries the scaled offset `s * o2`, so flattening
+                    // produces one `OffsetCOM(o1 + s * o2, Scaled(s, inner))` with a single
+                    // parallel-axis shift from base COM and canonical BARYXWLD encoding.
+                    let combined = (existing.offset + offset).flush_subnormal();
+                    if !combined.is_finite() {
+                        return Err(PhysicsError::NonFinite);
+                    }
+                    let stripped = crate::ScaledShape3d::from_baked(
+                        existing.inner.as_ref().clone(),
+                        scaled.scale(),
+                    )?;
+                    return Ok(Self {
+                        inner: Arc::new(Shape3d::Scaled(Arc::new(stripped))),
+                        offset: combined,
+                    });
+                }
+            }
+            _ => {}
         }
         Ok(Self {
             inner,
@@ -90,5 +112,61 @@ impl OffsetCenterOfMassShape3d {
         };
         let center = (base.center + self.offset).flush_subnormal();
         MassProperties3d::new(base.mass, center, inertia)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ScaledShape3d, Sphere3d};
+
+    #[test]
+    fn offset_com_flattens_through_scaled_and_cancels_parallel_axis() {
+        let sphere = Shape3d::Sphere(Sphere3d::try_new(1.0).unwrap());
+        let inner_com = Shape3d::OffsetCenterOfMass(Arc::new(
+            OffsetCenterOfMassShape3d::try_new(Arc::new(sphere), Vec3::new(0.0, 2.0, 0.0)).unwrap(),
+        ));
+        let scaled = Shape3d::Scaled(Arc::new(
+            ScaledShape3d::try_new(inner_com, Vec3::splat(2.0)).unwrap(),
+        ));
+        // Outer offset (0, -4, 0) exactly cancels scaled inner offset 2 * (0, 2, 0).
+        let flattened =
+            OffsetCenterOfMassShape3d::try_new(Arc::new(scaled), Vec3::new(0.0, -4.0, 0.0))
+                .unwrap();
+        assert_eq!(flattened.offset(), Vec3::ZERO);
+        let mp = flattened.mass_properties(1.0);
+        // Scaled sphere has radius R = 2.0, so I_xx = I_yy = I_zz = 0.4 * m * R^2.
+        let expected_i = 0.4 * mp.mass * 4.0;
+        assert!(mp.center.length() < 1e-6);
+        assert!(
+            (mp.inertia.xx - expected_i).abs() / expected_i < 1e-5,
+            "got Ixx={} expected {expected_i}",
+            mp.inertia.xx
+        );
+        assert!(
+            (mp.inertia.zz - expected_i).abs() / expected_i < 1e-5,
+            "got Izz={} expected {expected_i}",
+            mp.inertia.zz
+        );
+
+        // Non-canceling offsets: o2 = (0, 1, 0), s = 2, o1 = (0, 1, 0) => single shift of +3.
+        let sphere2 = Shape3d::Sphere(Sphere3d::try_new(1.0).unwrap());
+        let inner2 = Shape3d::OffsetCenterOfMass(Arc::new(
+            OffsetCenterOfMassShape3d::try_new(Arc::new(sphere2), Vec3::new(0.0, 1.0, 0.0))
+                .unwrap(),
+        ));
+        let scaled2 = Shape3d::Scaled(Arc::new(
+            ScaledShape3d::try_new(inner2, Vec3::splat(2.0)).unwrap(),
+        ));
+        let net3 = OffsetCenterOfMassShape3d::try_new(Arc::new(scaled2), Vec3::new(0.0, 1.0, 0.0))
+            .unwrap();
+        assert_eq!(net3.offset(), Vec3::new(0.0, 3.0, 0.0));
+        let mp3 = net3.mass_properties(1.0);
+        let expected_i3 = 0.4 * mp3.mass * 4.0 + mp3.mass * 9.0;
+        assert!(
+            (mp3.inertia.xx - expected_i3).abs() / expected_i3 < 1e-5,
+            "got Ixx={} expected {expected_i3}",
+            mp3.inertia.xx
+        );
     }
 }

@@ -1033,7 +1033,7 @@ impl<P: WorldPos3> World3dCore<P> {
     /// Replace geometry while preserving the handle.
     pub fn replace_shape(&mut self, id: ShapeId, shape: Shape3d) -> Res {
         check(
-            !matches!(shape.baked(), Shape3d::HalfSpace(_))
+            !matches!(shape.baked(), Shape3d::HalfSpace(_) | Shape3d::Empty(_))
                 || !self
                     .s
                     .ids
@@ -1122,9 +1122,15 @@ impl<P: WorldPos3> World3dCore<P> {
     /// Install or clear a world-level custom friction combiner callback.
     ///
     /// Takes precedence over per-shape [`CoefficientCombineRule`] and runs before
-    /// [`PhysicsHooks3d::modify_solver_contacts`].
+    /// [`PhysicsHooks3d::modify_solver_contacts`]. Wakes sleeping islands and articulation trees.
     pub fn set_friction_combiner(&mut self, combiner: Option<MaterialCombiner3d>) {
         self.combiners.friction = combiner;
+        let _ = self.wake_all();
+        for body in &mut self.s.sets.awake_set.sims {
+            body.sleep = 0.;
+        }
+        #[cfg(feature = "articulation")]
+        self.s.trees.wake_all();
         self.solver.invalidate_plan();
     }
     /// Returns the active world-level custom friction combiner, if any.
@@ -1134,9 +1140,15 @@ impl<P: WorldPos3> World3dCore<P> {
     /// Install or clear a world-level custom restitution combiner callback.
     ///
     /// Takes precedence over per-shape [`CoefficientCombineRule`] and runs before
-    /// [`PhysicsHooks3d::modify_solver_contacts`].
+    /// [`PhysicsHooks3d::modify_solver_contacts`]. Wakes sleeping islands and articulation trees.
     pub fn set_restitution_combiner(&mut self, combiner: Option<MaterialCombiner3d>) {
         self.combiners.restitution = combiner;
+        let _ = self.wake_all();
+        for body in &mut self.s.sets.awake_set.sims {
+            body.sleep = 0.;
+        }
+        #[cfg(feature = "articulation")]
+        self.s.trees.wake_all();
         self.solver.invalidate_plan();
     }
     /// Returns the active world-level custom restitution combiner, if any.
@@ -1214,9 +1226,10 @@ impl<P: WorldPos3> World3dCore<P> {
             .find(|j| j.id == id && matches!(j.desc.kind, JointKind3d::Path(_)))
             .map(|j| j.cache.phase)
     }
-    /// Locally modifies a rectangular window of [`HeightField3d`] sample heights in place
-    /// (copy-on-write for rollback snapshots), refits affected BVH4 bounds, refreshes broadphase
-    /// proxies, and wakes sleeping dynamic bodies overlapping the modified region.
+    /// Locally modifies a rectangular window of [`HeightField3d`] (or `Scaled(HeightField3d)`)
+    /// sample heights in place (copy-on-write for rollback snapshots), refits affected BVH4
+    /// bounds, refreshes broadphase proxies, and wakes sleeping dynamic bodies overlapping the
+    /// modified region.
     pub fn modify_heightfield_samples(
         &mut self,
         shape_id: ShapeId,
@@ -1230,76 +1243,193 @@ impl<P: WorldPos3> World3dCore<P> {
         let owner = sh.owner;
         let slot = self.s.editable(owner)?;
         let sim = *self.s.sim(slot);
-        let mut new_desc = sh.data().clone();
-        let Shape3d::HeightField(hf_arc) = &mut new_desc.shape else {
-            return Err(PhysicsError::InvalidParameter);
+        let filter = sh.data().filter;
+        let local_tf = sh.data().local_transform;
+        let hf = match &sh.data().shape {
+            Shape3d::HeightField(hf) => hf,
+            Shape3d::Scaled(sc) => match sc.shape() {
+                Shape3d::HeightField(hf) => hf,
+                _ => return Err(PhysicsError::InvalidParameter),
+            },
+            _ => return Err(PhysicsError::InvalidParameter),
         };
-        let local_dirty =
-            Arc::make_mut(hf_arc).try_modify_samples(start_row, start_col, rows, cols, heights)?;
-        self.commit_terrain_hot_update(shape_id, owner, slot, sim, new_desc, local_dirty)
+        let Some((local_dirty, new_local_bounds)) =
+            hf.preflight_modify_samples(start_row, start_col, rows, cols, heights)?
+        else {
+            return Ok(());
+        };
+        self.commit_terrain_hot_update(
+            shape_id,
+            owner,
+            slot,
+            sim,
+            filter,
+            local_tf,
+            &[local_dirty],
+            new_local_bounds,
+            |desc| match &mut desc.shape {
+                Shape3d::HeightField(hf_arc) => {
+                    Arc::make_mut(hf_arc)
+                        .try_modify_samples(start_row, start_col, rows, cols, heights)?;
+                    Ok(())
+                }
+                Shape3d::Scaled(sc_arc) => {
+                    Arc::make_mut(sc_arc).try_modify_heightfield_samples(
+                        start_row, start_col, rows, cols, heights,
+                    )?;
+                    Ok(())
+                }
+                _ => Err(PhysicsError::InvalidParameter),
+            },
+        )
     }
-    /// Locally modifies solid/empty occupancy of [`VoxelGrid3d`] cells in place (copy-on-write
-    /// for rollback snapshots), refits affected BVH4 blocks, refreshes broadphase proxies, and
-    /// wakes sleeping dynamic bodies overlapping the modified region.
+    /// Locally modifies solid/empty occupancy of [`VoxelGrid3d`] (or `Scaled(VoxelGrid3d)`) cells
+    /// in place (copy-on-write for rollback snapshots), refits affected BVH4 blocks, refreshes
+    /// broadphase proxies, and wakes sleeping dynamic bodies overlapping each modified cluster.
     pub fn modify_voxel_cells(&mut self, shape_id: ShapeId, edits: &[([u32; 3], bool)]) -> Res {
         let sh = self.s.shape(shape_id)?;
         let owner = sh.owner;
         let slot = self.s.editable(owner)?;
         let sim = *self.s.sim(slot);
-        let mut new_desc = sh.data().clone();
-        let Shape3d::Voxels(vg_arc) = &mut new_desc.shape else {
-            return Err(PhysicsError::InvalidParameter);
+        let filter = sh.data().filter;
+        let local_tf = sh.data().local_transform;
+        let vg = match &sh.data().shape {
+            Shape3d::Voxels(vg) => vg,
+            Shape3d::Scaled(sc) => match sc.shape() {
+                Shape3d::Voxels(vg) => vg,
+                _ => return Err(PhysicsError::InvalidParameter),
+            },
+            _ => return Err(PhysicsError::InvalidParameter),
         };
-        let local_dirty = Arc::make_mut(vg_arc).try_modify_cells(edits)?;
-        self.commit_terrain_hot_update(shape_id, owner, slot, sim, new_desc, local_dirty)
+        let Some((dirty_regions, new_local_bounds)) = vg.preflight_modify_cells(edits)? else {
+            return Ok(());
+        };
+        self.commit_terrain_hot_update(
+            shape_id,
+            owner,
+            slot,
+            sim,
+            filter,
+            local_tf,
+            &dirty_regions,
+            new_local_bounds,
+            |desc| match &mut desc.shape {
+                Shape3d::Voxels(vg_arc) => {
+                    Arc::make_mut(vg_arc).try_modify_cells(edits)?;
+                    Ok(())
+                }
+                Shape3d::Scaled(sc_arc) => {
+                    Arc::make_mut(sc_arc).try_modify_voxel_cells(edits)?;
+                    Ok(())
+                }
+                _ => Err(PhysicsError::InvalidParameter),
+            },
+        )
     }
+    #[allow(clippy::too_many_arguments)]
     fn commit_terrain_hot_update(
         &mut self,
         shape_id: ShapeId,
         owner: BodyId,
         slot: BodySlot,
         sim: BodySim3d<P>,
-        new_desc: ShapeDesc3d,
-        local_dirty: Aabb3,
+        filter: CollisionFilter,
+        local_tf: Transform3,
+        dirty_regions: &[Aabb3],
+        new_local_bounds: Aabb3,
+        mutate: impl FnOnce(&mut ShapeDesc3d) -> Res,
     ) -> Res {
-        self.validate_bounds(&sim, &new_desc)?;
-        let world_dirty = if local_dirty.intersects(local_dirty) {
-            let tf = pose(&sim, sim.position, &new_desc);
-            let mut rel = Aabb3::EMPTY;
-            for x in [local_dirty.min.x, local_dirty.max.x] {
-                for y in [local_dirty.min.y, local_dirty.max.y] {
-                    for z in [local_dirty.min.z, local_dirty.max.z] {
+        let tf = Transform3 {
+            p: sim.rotation.rotate(local_tf.p),
+            q: sim.rotation * local_tf.q,
+        };
+        let transform_aabb = |local: Aabb3| -> Aabb3 {
+            let mut out = Aabb3::EMPTY;
+            for x in [local.min.x, local.max.x] {
+                for y in [local.min.y, local.max.y] {
+                    for z in [local.min.z, local.max.z] {
                         let pt = tf.transform_point(Vec3::new(x, y, z));
-                        rel = rel.union(Aabb3::new(pt, pt));
+                        out = out.union(Aabb3::new(pt, pt));
                     }
                 }
             }
-            let pad = Vec3::splat(max_f32(self.s.config.speculative_distance, 0.05));
-            let world_box = sim
-                .position
-                .conservative_world_aabb(Aabb3::new(rel.min - pad, rel.max + pad));
-            finite(world_box.min.is_finite() && world_box.max.is_finite())?;
-            Some(world_box)
-        } else {
-            None
+            out
         };
+        // Validate proposed world bounds BEFORE mutating any terrain state.
+        let proposed_rel = transform_aabb(new_local_bounds);
+        let pad_proxy = Vec3::splat(self.s.config.speculative_distance * 0.5);
+        let proposed_world = sim.position.conservative_world_aabb(Aabb3::new(
+            proposed_rel.min - pad_proxy,
+            proposed_rel.max + pad_proxy,
+        ));
+        finite(proposed_world.min.is_finite() && proposed_world.max.is_finite())?;
+        if !proposed_world.intersects(proposed_world) {
+            return Err(PhysicsError::DegenerateShape);
+        }
+
         self.broad.static_wakes.clear();
-        if let Some(area) = world_dirty {
-            self.collect_overlaps(area, new_desc.filter);
+        if slot.set_index != SET_DISABLED {
+            let pad = Vec3::splat(max_f32(self.s.config.speculative_distance, 0.05));
+            let has_sleeping = !self.s.sets.sleeping_directory().is_empty();
+            if has_sleeping && self.broad.cold_changed {
+                self.inactive.flush_sparse_bounds();
+            }
+            for &local_dirty in dirty_regions {
+                if !local_dirty.intersects(local_dirty) {
+                    continue;
+                }
+                let rel = transform_aabb(local_dirty);
+                let rel_padded = Aabb3::new(rel.min - pad, rel.max + pad);
+                let world_box = sim.position.conservative_world_aabb(rel_padded);
+                finite(world_box.min.is_finite() && world_box.max.is_finite())?;
+                if has_sleeping {
+                    self.inactive.snapshot().query_aabb_with(
+                        world_box,
+                        filter,
+                        self.s.config.simd_mode,
+                        |i| {
+                            let other = self.s.by_index(i);
+                            if let Ok(other_slot) = self.s.slot(other.owner)
+                                && other_slot.set_index >= FIRST_SLEEPING_SET
+                                && filter.matches(other.data().filter)
+                                && self.s.bounds(other).intersects(world_box)
+                            {
+                                // Re-verify exact overlap in shared local origin (`sim.position`)
+                                // for `World3dF64` far-origin wake parity.
+                                let other_sim = self.s.sim(other_slot);
+                                let other_rel = other.data().shape.compute_aabb(pose(
+                                    other_sim,
+                                    sim.position,
+                                    other.data(),
+                                ));
+                                if other_rel.intersects(rel_padded) {
+                                    self.broad.static_wakes.push(other.owner);
+                                }
+                            }
+                        },
+                    );
+                }
+            }
+            self.plan_wakes()?;
         }
-        self.plan_wakes()?;
         self.preflight_body(owner)?;
-        if slot.set_index != SET_STATIC {
-            self.wake_body(owner)?;
+        if slot.set_index != SET_STATIC && slot.set_index != SET_DISABLED {
+            self.preflight_wake(owner)?;
         }
-        self.commit_wakes()?;
-        self.retire_contacts(owner, Some(shape_id));
-        self.shape_mut(shape_id)?.desc = Some(new_desc);
-        self.solver.invalidate_plan();
-        self.proxy(shape_id, true)?;
-        self.publish()?;
-        self.epoch = self.epoch.wrapping_add(1);
-        self.epoch_kind = QueryEpoch3d::Synced;
+        // Mutate terrain directly in place (true CoW; avoids cloning ShapeDesc3d beforehand).
+        mutate(self.shape_mut(shape_id)?.desc.as_mut().ok_or(BAD)?)?;
+        if slot.set_index != SET_DISABLED {
+            if slot.set_index != SET_STATIC {
+                self.wake_body(owner)?;
+            }
+            self.commit_wakes()?;
+            self.retire_contacts(owner, Some(shape_id));
+            self.solver.invalidate_plan();
+            self.proxy(shape_id, true)?;
+            self.publish()?;
+            self.epoch = self.epoch.wrapping_add(1);
+            self.epoch_kind = QueryEpoch3d::Synced;
+        }
         Ok(())
     }
     /// Retire a body, its joints, and every attached instance.

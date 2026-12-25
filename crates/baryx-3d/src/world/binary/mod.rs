@@ -516,11 +516,18 @@ fn encode_v04_state<P: WorldPos3>(w: &mut BinaryWriter<'_>, s: &State<P>) -> Res
         }
     }
     let has_rules = !non_default_rules.is_empty();
-    if !has_paths && !has_rules {
+    #[cfg(feature = "articulation")]
+    let non_default_tree_rules = s.trees.non_default_combine_rules();
+    #[cfg(feature = "articulation")]
+    let has_tree_rules = !non_default_tree_rules.is_empty();
+    #[cfg(not(feature = "articulation"))]
+    let has_tree_rules = false;
+
+    if !has_paths && !has_rules && !has_tree_rules {
         return Ok(());
     }
     w.u32(STATE_V04_TAG)?;
-    w.u32(u32::from(has_paths) | (u32::from(has_rules) << 1))?;
+    w.u32(u32::from(has_paths) | (u32::from(has_rules) << 1) | (u32::from(has_tree_rules) << 2))?;
     if has_paths {
         pool(w, &s.paths.ids)?;
         w.u64(s.paths.entries.len() as u64)?;
@@ -545,6 +552,16 @@ fn encode_v04_state<P: WorldPos3>(w: &mut BinaryWriter<'_>, s: &State<P>) -> Res
             w.u8(rest)?;
         }
     }
+    #[cfg(feature = "articulation")]
+    if has_tree_rules {
+        w.u64(non_default_tree_rules.len() as u64)?;
+        for (ei, si, fric, rest) in non_default_tree_rules {
+            w.u32(ei)?;
+            w.u32(si)?;
+            w.u8(fric)?;
+            w.u8(rest)?;
+        }
+    }
     Ok(())
 }
 
@@ -560,15 +577,22 @@ fn decode_v04_state<P: WorldPos3>(
         return Err(PhysicsError::BinaryMalformed);
     }
     let flags = r.u32()?;
-    if flags == 0 || (flags & !3) != 0 {
+    #[cfg(feature = "articulation")]
+    let allowed_flags = 0b111u32;
+    #[cfg(not(feature = "articulation"))]
+    let allowed_flags = 0b011u32;
+    if flags == 0 || (flags & !allowed_flags) != 0 {
         return Err(PhysicsError::BinaryMalformed);
     }
     if flags & 1 != 0 {
-        let ids = pool_read(r, l.max_joints.max(1024))?;
-        let n = records(r, l.max_joints.max(1024), 1)?;
-        check(n >= ids.high_water_mark())?;
+        let ids = pool_read(r, l.max_joints)?;
+        let n = records(r, l.max_joints, 1)?;
+        if n != ids.high_water_mark() {
+            return Err(PhysicsError::BinaryMalformed);
+        }
         let mut entries = vec_reserve(n)?;
         let mut live = 0usize;
+        let mut total_path_points = 0usize;
         for i in 0..n {
             let present = flag(r)?;
             let generation = ids.generation_of(i as u32).unwrap_or(0);
@@ -577,13 +601,19 @@ fn decode_v04_state<P: WorldPos3>(
                 live += 1;
                 let is_loop = flag(r)?;
                 let pt_count = records(r, l.max_vertices.min(65_536), 36)?;
+                total_path_points = total_path_points
+                    .checked_add(pt_count)
+                    .ok_or(PhysicsError::CapacityExceeded)?;
+                if total_path_points > l.max_vertices {
+                    return Err(PhysicsError::CapacityExceeded);
+                }
                 let mut pts = vec_reserve(pt_count)?;
                 for _ in 0..pt_count {
                     pts.push(PathHermitePoint3d::new(v3r(r)?, v3r(r)?, v3r(r)?));
                 }
-                entries.push(Some(Arc::new(PathConstraintPathHermite3d::try_new(
-                    pts, is_loop,
-                )?)));
+                entries.push(Some(Arc::new(
+                    PathConstraintPathHermite3d::from_persisted_points(pts, is_loop)?,
+                )));
             } else {
                 entries.push(None);
             }
@@ -617,6 +647,27 @@ fn decode_v04_state<P: WorldPos3>(
             let desc = sh.desc.as_mut().ok_or(PhysicsError::BinaryMalformed)?;
             desc.friction_combine_rule = fric;
             desc.restitution_combine_rule = rest;
+        }
+    }
+    #[cfg(feature = "articulation")]
+    if flags & 4 != 0 {
+        let n = records(r, l.max_shapes, 10)?;
+        check(n > 0)?;
+        let mut prev_key: Option<(u32, u32)> = None;
+        for _ in 0..n {
+            let ei = r.u32()?;
+            let si = r.u32()?;
+            check(prev_key.is_none_or(|p| p < (ei, si)))?;
+            prev_key = Some((ei, si));
+            let fric =
+                CoefficientCombineRule::from_u8(r.u8()?).ok_or(PhysicsError::BinaryMalformed)?;
+            let rest =
+                CoefficientCombineRule::from_u8(r.u8()?).ok_or(PhysicsError::BinaryMalformed)?;
+            check(
+                fric != CoefficientCombineRule::DEFAULT_FRICTION
+                    || rest != CoefficientCombineRule::DEFAULT_RESTITUTION,
+            )?;
+            s.trees.apply_combine_rule(ei, si, fric, rest)?;
         }
     }
     Ok(())
@@ -730,7 +781,11 @@ impl<P: WorldPos3 + BinaryKind> World3dCore<P> {
             return Err(PhysicsError::BinaryMalformed);
         }
         s.config.simd_mode = self.s.config.simd_mode;
-        let mut staged = Self { s, ..Self::new() };
+        let mut staged = Self {
+            s,
+            combiners: self.combiners,
+            ..Self::new()
+        };
         validate::restore(&mut staged, budget, limits)?;
         for e in &staged.s.sensors.prev {
             let sensor = staged.s.shape(e.sensor_shape)?;
@@ -743,5 +798,98 @@ impl<P: WorldPos3 + BinaryKind> World3dCore<P> {
         }
         outputs::decode(out, &mut staged, limits)?;
         extensions::commit(self, staged, ext, digest, limits)
+    }
+}
+
+#[cfg(test)]
+mod v04_binary_tests {
+    use super::*;
+
+    fn sample_path(pts: usize) -> Arc<PathConstraintPathHermite3d> {
+        let mut points = Vec::with_capacity(pts);
+        for i in 0..pts {
+            points.push(PathHermitePoint3d::new(
+                Vec3::new(i as f32, 0.0, 0.0),
+                Vec3::X,
+                Vec3::Y,
+            ));
+        }
+        Arc::new(PathConstraintPathHermite3d::try_new(points, false).unwrap())
+    }
+
+    #[test]
+    fn decode_v04_enforces_max_joints_cumulative_vertices_and_rejects_trailing_none() {
+        let mut w = World3d::new();
+        w.register_path(sample_path(3)).unwrap();
+        w.register_path(sample_path(3)).unwrap();
+
+        let mut encoded = Vec::new();
+        encode_v04_state(&mut BinaryWriter::new(&mut encoded), &w.s).unwrap();
+
+        // 1. max_joints = 1 must reject 2 paths (no `.max(1024)` floor!).
+        let mut s_low_joints = World3d::new().s;
+        let low_joints = BinaryLimits {
+            max_joints: 1,
+            ..BinaryLimits::default()
+        };
+        assert_eq!(
+            decode_v04_state(
+                &mut BinaryReader::new(&encoded),
+                low_joints,
+                &mut s_low_joints
+            ),
+            Err(PhysicsError::CapacityExceeded)
+        );
+
+        // 2. Cumulative total_path_points = 6 > max_vertices = 5 must reject even though each
+        //    individual path has 3 <= 5 vertices.
+        let mut s_low_verts = World3d::new().s;
+        let low_verts = BinaryLimits {
+            max_vertices: 5,
+            ..BinaryLimits::default()
+        };
+        assert_eq!(
+            decode_v04_state(
+                &mut BinaryReader::new(&encoded),
+                low_verts,
+                &mut s_low_verts
+            ),
+            Err(PhysicsError::CapacityExceeded)
+        );
+
+        // 3. Trailing `None` entry (`n == ids.high_water_mark() + 1`) must be rejected.
+        let mut padded = Vec::new();
+        {
+            let mut bw = BinaryWriter::new(&mut padded);
+            bw.u32(STATE_V04_TAG).unwrap();
+            bw.u32(1).unwrap();
+            pool(&mut bw, &w.s.paths.ids).unwrap();
+            let hwm = w.s.paths.ids.high_water_mark();
+            assert_eq!(hwm, 2);
+            bw.u64((hwm + 1) as u64).unwrap();
+            for entry in &w.s.paths.entries {
+                bw.u8(entry.is_some() as u8).unwrap();
+                if let Some(p) = entry {
+                    bw.u8(p.is_loop() as u8).unwrap();
+                    bw.u64(p.points().len() as u64).unwrap();
+                    for pt in p.points() {
+                        v3w(&mut bw, pt.position).unwrap();
+                        v3w(&mut bw, pt.tangent).unwrap();
+                        v3w(&mut bw, pt.normal).unwrap();
+                    }
+                }
+            }
+            // Spurious trailing `None` padding byte beyond `high_water_mark`.
+            bw.u8(0).unwrap();
+        }
+        let mut s_pad = World3d::new().s;
+        assert_eq!(
+            decode_v04_state(
+                &mut BinaryReader::new(&padded),
+                BinaryLimits::default(),
+                &mut s_pad,
+            ),
+            Err(PhysicsError::BinaryMalformed)
+        );
     }
 }

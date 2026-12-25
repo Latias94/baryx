@@ -363,6 +363,8 @@ struct PatchCold<const W: usize> {
     soft_mass_scale: Column<W>,
     soft_impulse_scale: Column<W>,
     incoming: [Column<W>; 4],
+    propagate_lambda: Column<W>,
+    propagate_twist_load: Column<W>,
     approach: Column<W>,
     restitution: Column<W>,
     measure: Column<W>,
@@ -690,7 +692,13 @@ impl<const W: usize> Patch<W> {
             }
             if c.restitution > 0. {
                 cold.restitution.0[i] = c.restitution;
+                cold.propagate_lambda.0[i] = 0.;
+                cold.propagate_twist_load.0[i] = 0.;
                 self.has_restitution = true;
+            } else {
+                cold.restitution.0[i] = 0.;
+                cold.propagate_lambda.0[i] = 0.;
+                cold.propagate_twist_load.0[i] = 0.;
             }
             if c.speed != 0. {
                 cold.speed.0[i] = c.speed;
@@ -1856,6 +1864,16 @@ fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W: usize>(
         if !c.has_restitution {
             return;
         }
+        if iter == 0
+            && let Some(cold_mut) = c.cold.as_deref_mut()
+        {
+            for (i, &is_active) in active.iter().enumerate() {
+                if is_active {
+                    cold_mut.propagate_lambda.0[i] = 0.0;
+                    cold_mut.propagate_twist_load.0[i] = 0.0;
+                }
+            }
+        }
         let Some(cold) = c.cold.as_deref() else {
             return;
         };
@@ -1882,6 +1900,7 @@ fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W: usize>(
         let mut sum_ra = zero;
         let mut sum_rb = zero;
         let mut sum_vn = z;
+        let mut sum_arm = z;
         let mut hit_count = z;
         let mut max_speed = z;
         let mut any_hit = z.gt(one);
@@ -1902,6 +1921,7 @@ fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W: usize>(
             sum_ra = sum_ra + x * w;
             sum_rb = sum_rb + y * w;
             sum_vn = sum_vn + (-vn).when(closing, z);
+            sum_arm = sum_arm + c.points[k].arm.read(s).when(closing, z);
             hit_count = hit_count + w;
             max_speed = max_speed.max((-vn).when(closing, z));
         }
@@ -1912,6 +1932,7 @@ fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W: usize>(
         let avg_ra = sum_ra * inv_n;
         let avg_rb = sum_rb * inv_n;
         let avg_speed = sum_vn * inv_n;
+        let avg_arm = sum_arm * inv_n;
         let k_eff = a.point_normal_inv_mass(b, n, avg_ra, avg_rb);
         let valid = s.mask_and(any_hit, k_eff.gt(z));
         if !s.any_true(valid) {
@@ -1922,6 +1943,7 @@ fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W: usize>(
             .flush();
         a.impulse_pair_masked(b, avg_ra, avg_rb, n * dp, valid);
         let dp_l = dp.lanes::<W>();
+        let arm_l = avg_arm.lanes::<W>();
         let spd_l = max_speed.lanes::<W>();
         let valid_l = one.when(valid, z).lanes::<W>();
         let Some(cold_mut) = c.cold.as_deref_mut() else {
@@ -1931,7 +1953,11 @@ fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W: usize>(
             if !active[i] || valid_l[i] == 0.0 {
                 continue;
             }
-            c.peak.0[i] = max_f32(c.peak.0[i], dp_l[i]);
+            let total_prop = flush_subnormal_f32(cold_mut.propagate_lambda.0[i] + dp_l[i]);
+            cold_mut.propagate_lambda.0[i] = total_prop;
+            cold_mut.propagate_twist_load.0[i] =
+                flush_subnormal_f32(cold_mut.propagate_twist_load.0[i] + dp_l[i] * arm_l[i]);
+            c.peak.0[i] = max_f32(c.peak.0[i], total_prop);
             if c.any_measure {
                 cold_mut.approach.0[i] = max_f32(cold_mut.approach.0[i], spd_l[i]);
             }
@@ -1950,7 +1976,7 @@ fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W: usize>(
     }
     if pass == Pass::Finish {
         if iter == 0 {
-            if !c.has_restitution {
+            if cfg.enable_restitution_propagation || !c.has_restitution {
                 return;
             }
             let Some(cold) = c.cold.as_deref() else {
@@ -2050,6 +2076,32 @@ fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W: usize>(
             if s.any_true(hit) {
                 let dp = (-(m * v_rel)).max(z).when(hit, z).flush();
                 a.impulse_pair_masked(b, x, y, n * dp, hit);
+            }
+        }
+        // Clear propagated-bounce-only friction warm cache after Relax so velocities retain the
+        // bounce friction impulse while the next substep/tick never warm-starts stale separation drag.
+        if cfg.enable_restitution_propagation
+            && c.has_restitution
+            && let Some(cold_mut) = c.cold.as_deref_mut()
+        {
+            for (i, &is_active) in active.iter().enumerate() {
+                if !is_active || cold_mut.propagate_lambda.0[i] <= 0.0 {
+                    continue;
+                }
+                let mut remaining_load = 0.0;
+                for pt in c.points.iter().take(count) {
+                    remaining_load += pt.lambda.0[i];
+                }
+                if remaining_load <= 0.0 {
+                    c.tangent_u.0[i] = 0.0;
+                    c.tangent_v.0[i] = 0.0;
+                    c.spin.0[i] = 0.0;
+                    if c.has_rolling {
+                        cold_mut.roll.set(i, Vec3::ZERO);
+                    }
+                }
+                cold_mut.propagate_lambda.0[i] = 0.0;
+                cold_mut.propagate_twist_load.0[i] = 0.0;
             }
         }
         return;
@@ -2348,10 +2400,20 @@ fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W: usize>(
     }
     // Push must retract stale friction before the pose is integrated. Only
     // Relax solves for new friction, using the same combined yield surface.
+    // When Pass::Propagate already applied a normal bounce impulse, carry it
+    // into Relax as a friction cone floor (`max(lambda, propagate_lambda)`).
     let tx = c.tangent_u.read(s);
     let ty = c.tangent_v.read(s);
     let friction = c.friction.read(s);
-    let slide_cap = friction_limit(load, friction);
+    let friction_load = if relax
+        && c.has_restitution
+        && let Some(cold) = c.cold.as_deref()
+    {
+        load.max(cold.propagate_lambda.read(s))
+    } else {
+        load
+    };
+    let slide_cap = friction_limit(friction_load, friction);
     if !relax {
         let spin = c.spin.read(s);
         let has_spin = c.resistance && s.any_true(s.mask_not(spin.eq(z)));
@@ -2455,10 +2517,15 @@ fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W: usize>(
     for (k, &l) in lambda.iter().enumerate().take(count) {
         twist_load = twist_load + c.points[k].arm.read(s) * l;
     }
+    if c.has_restitution
+        && let Some(cold) = c.cold.as_deref()
+    {
+        twist_load = twist_load.max(cold.propagate_twist_load.read(s));
+    }
     let patch_cap = remaining * friction_limit(twist_load, friction);
     let cap = if c.has_twist {
         if let Some(cold) = c.cold.as_deref() {
-            friction_limit(load, cold.twist.read(s)) + patch_cap
+            friction_limit(friction_load, cold.twist.read(s)) + patch_cap
         } else {
             patch_cap
         }
@@ -2484,7 +2551,7 @@ fn patch_contact<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W: usize>(
         return;
     };
     let roll = cold.roll.read(s);
-    let roll_cap = friction_limit(load, cold.rolling.read(s));
+    let roll_cap = friction_limit(friction_load, cold.rolling.read(s));
     let (r, _) = plane(
         u,
         v,
@@ -3979,6 +4046,129 @@ impl<const W: usize> Default for Pack<W> {
         }
     }
 }
+#[inline(always)]
+fn contact_pass_early_out(pass: Pass, iter: u32, bounce: bool, cfg: SolverConfig) -> bool {
+    (pass == Pass::Finish && iter == 0 && (!bounce || cfg.enable_restitution_propagation))
+        || (pass == Pass::Propagate && !bounce)
+}
+
+#[inline(always)]
+fn contact_pass_uses_pose(pass: Pass, step: u32, iter: u32) -> bool {
+    (pass == Pass::Push && step != 0)
+        || pass == Pass::Relax
+        || (pass == Pass::Warm && step != 0)
+        || (pass == Pass::Finish && iter != 0)
+        || (pass == Pass::Propagate && step != 0)
+}
+
+/// Shared contact-patch execution kernel used by both the fast gang path (`run_contact`) and
+/// the overflow / custom-constraint / articulation path (`Batch::run`), guaranteeing 0-bit
+/// parity across all scheduling paths.
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn solve_contact_patches<S: Simd, C: ContactMass<S>, A: SideA<S, C>, const W: usize>(
+    s: S,
+    p: &mut Patches<W>,
+    body_a: &Mass<W>,
+    body_b: &Mass<W>,
+    h_col: &Column<W>,
+    len: usize,
+    x: &mut [BodyState3d; W],
+    y: &mut [BodyState3d; W],
+    pass: Pass,
+    step: u32,
+    iter: u32,
+    cfg: SolverConfig,
+    active: &[bool; W],
+    cold: bool,
+) {
+    let pose = contact_pass_uses_pose(pass, step, iter);
+    let mut a = A::gather(s, body_a, x, pose);
+    let mut b = ContactBody::<S, C>::gather(s, body_b, y, pose);
+    let h = h_col.read(s);
+    for c in ::core::iter::once(&mut p.first).chain(&mut p.extra[..p.extra_len]) {
+        if cold {
+            if c.any_measure && step > 0 {
+                let n = c.normal.read(s);
+                let z = X::splat(s, 0.);
+                let one = X::splat(s, 1.);
+                let (da, db, translation) = if pose {
+                    (a.rotate_inv(n), b.rotate(n, true), n.dot(a.sub_p(b.p)))
+                } else {
+                    (n, n, z)
+                };
+                let mut base = c.base.read(s);
+                if pose
+                    && c.has_skin_radius
+                    && let Some(cold_cols) = c.cold.as_deref()
+                {
+                    base = base
+                        + cold_cols.rad_b.read(s) * (db.dot(n) - one)
+                        + cold_cols.rad_a.read(s) * (da.dot(n) - one);
+                }
+                let gap = Gap {
+                    translation,
+                    da,
+                    db,
+                    base,
+                };
+                let mut speeds = [z; 4];
+                for (k, pt) in c.points.iter().take(c.max_points).enumerate() {
+                    let (ra, rb) = pt.arms(s);
+                    let l = pt.lambda.read(s);
+                    let v = n.dot(a.rel_vel(&b, ra, rb));
+                    let g = gap.at(ra, rb);
+                    let live = c.count.read(s).gt(X::splat(s, k as f32));
+                    let mid_hit =
+                        s.mask_and(live, s.mask_and(l.eq(z), s.mask_not((g + v * h).gt(z))));
+                    speeds[k] = (-v).max(z).when(mid_hit, z);
+                }
+                c.record_point_speeds(&speeds, active);
+            }
+            for i in 0..len {
+                if !active[i] {
+                    continue;
+                }
+                c.tangent_u.0[i] = 0.;
+                c.tangent_v.0[i] = 0.;
+                if c.has_rolling
+                    && let Some(cold_cols) = c.cold.as_deref_mut()
+                {
+                    cold_cols.roll.set(i, Vec3::ZERO);
+                }
+                c.spin.0[i] = 0.;
+                for pt in &mut c.points {
+                    pt.lambda.0[i] = 0.;
+                }
+            }
+        }
+        patch_contact(s, c, &mut a, &mut b, pass, step, iter, h, cfg, active, pose);
+        // Rolling drag and the contact-plane impulse share angular DOFs.
+        // Refine this coupled system locally before releasing the batch.
+        if pass == Pass::Relax
+            && c.has_rolling
+            && let Some(cold_cols) = c.cold.as_deref()
+        {
+            let refine = from_fn(|i| active[i] && cold_cols.rolling.0[i] > 0. && c.count.0[i] > 1.);
+            if refine.iter().any(|&v| v) {
+                a.scatter(x, active);
+                b.scatter(y, active);
+                for _ in 0..3 {
+                    patch_contact(
+                        s, c, &mut a, &mut b, pass, step, iter, h, cfg, &refine, pose,
+                    );
+                }
+                a.scatter(x, &refine);
+                b.scatter(y, &refine);
+                a = A::gather(s, body_a, x, pose);
+                b = ContactBody::<S, C>::gather(s, body_b, y, pose);
+            }
+        }
+    }
+    a.scatter(x, active);
+    b.scatter(y, active);
+}
+
 impl<const W: usize> Batch<W, Patches<W>> {
     #[allow(clippy::too_many_arguments)]
     #[cfg_attr(not(debug_assertions), inline(always))]
@@ -3998,7 +4188,7 @@ impl<const W: usize> Batch<W, Patches<W>> {
         if self.uniform && !enabled(self.rate[0]) {
             return;
         }
-        if ((pass == Pass::Finish && iter == 0) || pass == Pass::Propagate) && !self.bounce {
+        if contact_pass_early_out(pass, iter, self.bounce, cfg) {
             return;
         }
         let mut active = [false; W];
@@ -4006,99 +4196,22 @@ impl<const W: usize> Batch<W, Patches<W>> {
             *lane = i < self.len && !self.invalid[i] && (self.uniform || enabled(self.rate[i]));
         }
         let cold = !cfg.enable_warm_starting && pass == Pass::Push && iter == 0;
-        let pose = (pass == Pass::Push && step != 0)
-            || pass == Pass::Relax
-            || (pass == Pass::Warm && step != 0)
-            || (pass == Pass::Finish && iter != 0)
-            || (pass == Pass::Propagate && step != 0);
-        let mut a = A::gather(s, &self.a, x, pose);
-        let mut b = ContactBody::<S, C>::gather(s, &self.b, y, pose);
-        let h = self.h.read(s);
-        let p = &mut self.data;
-        for c in ::core::iter::once(&mut p.first).chain(&mut p.extra[..p.extra_len]) {
-            if cold {
-                if c.any_measure && step > 0 {
-                    let n = c.normal.read(s);
-                    let z = X::splat(s, 0.);
-                    let one = X::splat(s, 1.);
-                    let (da, db, translation) = if pose {
-                        (a.rotate_inv(n), b.rotate(n, true), n.dot(a.sub_p(b.p)))
-                    } else {
-                        (n, n, z)
-                    };
-                    let mut base = c.base.read(s);
-                    if pose
-                        && c.has_skin_radius
-                        && let Some(cold_cols) = c.cold.as_deref()
-                    {
-                        base = base
-                            + cold_cols.rad_b.read(s) * (db.dot(n) - one)
-                            + cold_cols.rad_a.read(s) * (da.dot(n) - one);
-                    }
-                    let gap = Gap {
-                        translation,
-                        da,
-                        db,
-                        base,
-                    };
-                    let mut speeds = [z; 4];
-                    for (k, pt) in c.points.iter().take(c.max_points).enumerate() {
-                        let (ra, rb) = pt.arms(s);
-                        let l = pt.lambda.read(s);
-                        let v = n.dot(a.rel_vel(&b, ra, rb));
-                        let g = gap.at(ra, rb);
-                        let live = c.count.read(s).gt(X::splat(s, k as f32));
-                        let mid_hit =
-                            s.mask_and(live, s.mask_and(l.eq(z), s.mask_not((g + v * h).gt(z))));
-                        speeds[k] = (-v).max(z).when(mid_hit, z);
-                    }
-                    c.record_point_speeds(&speeds, &active);
-                }
-                for i in 0..self.len {
-                    if !active[i] {
-                        continue;
-                    }
-                    c.tangent_u.0[i] = 0.;
-                    c.tangent_v.0[i] = 0.;
-                    if c.has_rolling
-                        && let Some(cold_cols) = c.cold.as_deref_mut()
-                    {
-                        cold_cols.roll.set(i, Vec3::ZERO);
-                    }
-                    c.spin.0[i] = 0.;
-                    for pt in &mut c.points {
-                        pt.lambda.0[i] = 0.;
-                    }
-                }
-            }
-            patch_contact(
-                s, c, &mut a, &mut b, pass, step, iter, h, cfg, &active, pose,
-            );
-            // Rolling drag and the contact-plane impulse share angular DOFs.
-            // Refine this coupled system locally before releasing the batch.
-            if pass == Pass::Relax
-                && c.has_rolling
-                && let Some(cold_cols) = c.cold.as_deref()
-            {
-                let refine =
-                    from_fn(|i| active[i] && cold_cols.rolling.0[i] > 0. && c.count.0[i] > 1.);
-                if refine.iter().any(|&v| v) {
-                    a.scatter(x, &active);
-                    b.scatter(y, &active);
-                    for _ in 0..3 {
-                        patch_contact(
-                            s, c, &mut a, &mut b, pass, step, iter, h, cfg, &refine, pose,
-                        );
-                    }
-                    a.scatter(x, &refine);
-                    b.scatter(y, &refine);
-                    a = A::gather(s, &self.a, x, pose);
-                    b = ContactBody::<S, C>::gather(s, &self.b, y, pose);
-                }
-            }
-        }
-        a.scatter(x, &active);
-        b.scatter(y, &active);
+        solve_contact_patches::<S, C, A, W>(
+            s,
+            &mut self.data,
+            &self.a,
+            &self.b,
+            &self.h,
+            self.len,
+            x,
+            y,
+            pass,
+            step,
+            iter,
+            cfg,
+            &active,
+            cold,
+        );
     }
 }
 impl<const W: usize, D: Rows<W>> Batch<W, D> {
@@ -4197,104 +4310,16 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
             }
             return;
         }
-        if pass == Pass::Finish && iter == 0 && !self.bounce {
+        if contact_pass_early_out(pass, iter, self.bounce, cfg) {
             return;
         }
         if D::KIND == Kind::Contact {
-            let pose = (pass == Pass::Push && step != 0)
-                || pass == Pass::Relax
-                || (pass == Pass::Warm && step != 0)
-                || (pass == Pass::Finish && iter != 0);
-            let mut a = DynSideA::<S, FullMass<S>>::gather(s, &self.a, x, pose);
-            let mut b = ContactBody::<S, FullMass<S>>::gather(s, &self.b, y, pose);
-            let h = self.h.read(s);
             if let View::Contact(p) = self.data.view() {
-                for c in ::core::iter::once(&mut p.first).chain(&mut p.extra[..p.extra_len]) {
-                    if cold {
-                        if c.any_measure && step > 0 {
-                            let n = c.normal.read(s);
-                            let z = X::splat(s, 0.);
-                            let one = X::splat(s, 1.);
-                            let (da, db, translation) = if pose {
-                                (a.rotate_inv(n), b.rotate(n, true), n.dot(a.sub_p(b.p)))
-                            } else {
-                                (n, n, z)
-                            };
-                            let mut base = c.base.read(s);
-                            if pose
-                                && c.has_skin_radius
-                                && let Some(cold_cols) = c.cold.as_deref()
-                            {
-                                base = base
-                                    + cold_cols.rad_b.read(s) * (db.dot(n) - one)
-                                    + cold_cols.rad_a.read(s) * (da.dot(n) - one);
-                            }
-                            let gap = Gap {
-                                translation,
-                                da,
-                                db,
-                                base,
-                            };
-                            let mut speeds = [z; 4];
-                            for (k, pt) in c.points.iter().take(c.max_points).enumerate() {
-                                let (ra, rb) = pt.arms(s);
-                                let l = pt.lambda.read(s);
-                                let v = n.dot(a.rel_vel(&b, ra, rb));
-                                let g = gap.at(ra, rb);
-                                let live = c.count.read(s).gt(X::splat(s, k as f32));
-                                let mid_hit = s.mask_and(
-                                    live,
-                                    s.mask_and(l.eq(z), s.mask_not((g + v * h).gt(z))),
-                                );
-                                speeds[k] = (-v).max(z).when(mid_hit, z);
-                            }
-                            c.record_point_speeds(&speeds, &active);
-                        }
-                        for i in 0..self.len {
-                            if !active[i] {
-                                continue;
-                            }
-                            c.tangent_u.0[i] = 0.;
-                            c.tangent_v.0[i] = 0.;
-                            if c.has_rolling
-                                && let Some(cold_cols) = c.cold.as_deref_mut()
-                            {
-                                cold_cols.roll.set(i, Vec3::ZERO);
-                            }
-                            c.spin.0[i] = 0.;
-                            for pt in &mut c.points {
-                                pt.lambda.0[i] = 0.;
-                            }
-                        }
-                    }
-                    patch_contact(
-                        s, c, &mut a, &mut b, pass, step, iter, h, cfg, &active, pose,
-                    );
-                    if pass == Pass::Relax
-                        && c.has_rolling
-                        && let Some(cold_cols) = c.cold.as_deref()
-                    {
-                        let refine = from_fn(|i| {
-                            active[i] && cold_cols.rolling.0[i] > 0. && c.count.0[i] > 1.
-                        });
-                        if refine.iter().any(|&v| v) {
-                            a.scatter(x, &active);
-                            b.scatter(y, &active);
-                            for _ in 0..3 {
-                                patch_contact(
-                                    s, c, &mut a, &mut b, pass, step, iter, h, cfg, &refine, pose,
-                                );
-                            }
-                            a.scatter(x, &refine);
-                            b.scatter(y, &refine);
-                            a = DynSideA::<S, FullMass<S>>::gather(s, &self.a, x, pose);
-                            b = ContactBody::<S, FullMass<S>>::gather(s, &self.b, y, pose);
-                        }
-                    }
-                }
+                solve_contact_patches::<S, FullMass<S>, DynSideA<S, FullMass<S>>, W>(
+                    s, p, &self.a, &self.b, &self.h, self.len, x, y, pass, step, iter, cfg,
+                    &active, cold,
+                );
             }
-            a.scatter(x, &active);
-            b.scatter(y, &active);
             return;
         }
         let mut a = Body::gather(s, &self.a, x, true);
@@ -4472,9 +4497,11 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
             let (friction, restitution) = if CUSTOM {
                 (0.0, 0.0)
             } else {
-                hooks::combine_material_coeffs(
+                hooks::combine_material_coeffs_ordered(
+                    sha.id,
                     da,
                     sha.sqrt_friction,
+                    shb.id,
                     db,
                     shb.sqrt_friction,
                     combiners,
@@ -5741,7 +5768,9 @@ impl<P: WorldPos3> Context<'_, P> {
                             dispatch_pass!(Relax, step, i);
                         }
                         if any_bounce {
-                            dispatch_pass!(Finish, step, 0);
+                            if !cfg.enable_restitution_propagation {
+                                dispatch_pass!(Finish, step, 0);
+                            }
                             dispatch_pass!(Finish, step, 1);
                         }
                     }
@@ -5830,7 +5859,11 @@ impl<P: WorldPos3> Context<'_, P> {
                 let mut cursor = 0;
                 #[cfg(feature = "articulation")]
                 let mut tree_pass = |states: &mut [BodyState3d], stage| -> Res {
-                    if TREES && pass != Pass::Propagate {
+                    if TREES
+                        && !(pass == Pass::Finish
+                            && iter == 0
+                            && cfg.enable_restitution_propagation)
+                    {
                         trees.run_until(&mut cursor, stage, states, cfg, pass, iter)?;
                     }
                     Ok(())
@@ -5858,7 +5891,8 @@ impl<P: WorldPos3> Context<'_, P> {
                     if pass == Pass::Finish
                         && (r.kind != Kind::Contact
                             || (iter == 0
-                                && !contacts.items[r.first..r.end].iter().any(|c| c.bounce)))
+                                && (cfg.enable_restitution_propagation
+                                    || !contacts.items[r.first..r.end].iter().any(|c| c.bounce))))
                     {
                         continue;
                     }
@@ -5927,8 +5961,12 @@ impl<P: WorldPos3> Context<'_, P> {
                 },
             )?;
             // Custom and tree stages also perform substep preparation.
+            #[cfg(feature = "articulation")]
+            let any_bounce_prop = pack.any_bounce || (TREES && trees.has_bounce());
+            #[cfg(not(feature = "articulation"))]
+            let any_bounce_prop = pack.any_bounce;
             if cfg.enable_restitution_propagation
-                && pack.any_bounce
+                && any_bounce_prop
                 && cfg.restitution_iterations > 0
             {
                 for i in 0..cfg.restitution_iterations {
@@ -6098,7 +6136,8 @@ impl<P: WorldPos3> Context<'_, P> {
                 0,
             )?;
             #[cfg(feature = "articulation")]
-            let any_bounce_finish = pack.any_bounce || (TREES && trees.any_bounced);
+            let any_bounce_finish =
+                pack.any_bounce || (TREES && (trees.any_bounced || trees.has_bounce()));
             #[cfg(not(feature = "articulation"))]
             let any_bounce_finish = pack.any_bounce;
             if any_bounce_finish {
