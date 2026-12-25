@@ -11,7 +11,10 @@ struct SleepFlags {
 mod activity;
 mod binary;
 mod boxes;
+mod bvh;
 mod ccd;
+mod commands;
+pub use commands::*;
 pub(crate) mod extension;
 mod hooks;
 mod inspect;
@@ -51,7 +54,7 @@ use baryx_core::scheduler::TaskScheduler;
 // Avoid staging a parallel narrow phase and dependent color sweeps on small worlds.
 const PARALLEL_WORLD_BODIES: usize = 1024;
 use baryx_core::solver_sets::{BodySlot, BodyType, SolverConfig, body_flags};
-use baryx_foundation::bvh::{Bvh4BuildScratch2d, Bvh4Leaf2d, Bvh4Tree2d, CollisionFilter, Ray2d};
+use baryx_foundation::bvh::{Bvh4Leaf2d, CollisionFilter, Ray2d};
 use baryx_foundation::cow::PagedCowVec;
 use baryx_foundation::error::PhysicsError;
 use baryx_foundation::fp_guard::DeterministicFpGuard;
@@ -140,6 +143,7 @@ pub struct World2dSnapshot {
     valid: bool,
     extensions: Vec<extension::Payload>,
     step_index: u64,
+    prev_substep_h: f32,
     gravity: Vec2,
     config: SolverConfig,
     /// Tier-0 CoW structural body slots (`Arc` pages shared unless bodies are added/removed).
@@ -158,6 +162,7 @@ pub struct World2dSnapshot {
     shapes: Vec<ShapeRecord2d>,
     joints: Vec<JointRecord2d>,
     active: Vec<usize>,
+    unstepped_start_asleep: Vec<u32>,
     sleeping_contacts: Vec<ContactRecord2d>,
     changed_statics: Vec<usize>,
     contacts: Vec<ContactRecord2d>,
@@ -201,6 +206,7 @@ pub struct World2d {
     empty_roots: reconcile::EmptyRoots,
     extensions: Extensions,
     step_index: u64,
+    prev_substep_h: f32,
     gravity: Vec2,
     config: SolverConfig,
     /// Tier-0 CoW structural directory (mutated only on create/destroy/attach/detach).
@@ -219,6 +225,7 @@ pub struct World2d {
     shapes: Vec<ShapeRecord2d>,
     joints: Vec<JointRecord2d>,
     active: Vec<usize>,
+    unstepped_start_asleep: Vec<u32>,
     sleeping_contacts: Vec<ContactRecord2d>,
     changed_statics: Vec<usize>,
     contacts: Vec<ContactRecord2d>,
@@ -236,13 +243,15 @@ pub struct World2d {
     sweep_hits: Vec<ccd::Impact>,
     sweep_followups: Vec<ccd::Impact>,
     sweep_blocked: Vec<bool>,
+    sweep_sensor_hits: Vec<ccd::SensorSweepHit>,
+    final_solid_time: Vec<f32>,
     one_way_count: usize,
     epoch: u64,
     epoch_kind: QueryEpoch2d,
     /// Static trees rebuild lazily when static fixtures change.
-    static_bvh: Bvh4Tree2d,
-    awake_bvh: Bvh4Tree2d,
-    sleeping_bvh: Bvh4Tree2d,
+    static_bvh: bvh::DynamicBvh4_2d,
+    awake_bvh: bvh::DynamicBvh4_2d,
+    sleeping_bvh: bvh::DynamicBvh4_2d,
     sleeping_bvh_dirty: bool,
     dense: Vec<u32>,
     active_joints: Vec<usize>,
@@ -254,7 +263,10 @@ pub struct World2d {
     /// Pre-allocated scratch buffers keeping `step()` allocation-free in steady state.
     static_leaves_scratch: Vec<Bvh4Leaf2d>,
     awake_leaves_scratch: Vec<Bvh4Leaf2d>,
-    bvh_scratch: Bvh4BuildScratch2d,
+    bvh_scratch: bvh::DynamicBvhScratch2d,
+    moved_awake_shapes: Vec<u32>,
+    moved_mask: Vec<bool>,
+    hook_cache: Vec<(ContactKey2d, SolverContact2d)>,
     pair_cache: Vec<(u32, u32)>,
     pairs_dirty: bool,
     candidate_pairs: Vec<(u32, u32)>,
@@ -283,6 +295,7 @@ impl World2d {
     fn from_validated(gravity: Vec2, config: SolverConfig) -> Self {
         Self {
             step_index: 0,
+            prev_substep_h: 0.0,
             gravity,
             config,
             empty_roots: Default::default(),
@@ -298,6 +311,7 @@ impl World2d {
             shapes: Vec::new(),
             joints: Vec::new(),
             active: Vec::new(),
+            unstepped_start_asleep: Vec::new(),
             sleeping_contacts: Vec::new(),
             changed_statics: Vec::new(),
             contacts: Vec::new(),
@@ -319,8 +333,10 @@ impl World2d {
             sweep_hits: Vec::new(),
             sweep_followups: Vec::new(),
             sweep_blocked: Vec::new(),
-            static_bvh: Bvh4Tree2d::default(),
-            awake_bvh: Bvh4Tree2d::default(),
+            sweep_sensor_hits: Vec::new(),
+            final_solid_time: Vec::new(),
+            static_bvh: bvh::DynamicBvh4_2d::default(),
+            awake_bvh: bvh::DynamicBvh4_2d::default(),
             static_bvh_dirty: true,
             awake_bvh_dirty: true,
             dense: Vec::new(),
@@ -328,11 +344,14 @@ impl World2d {
             excluded_joints: Vec::new(),
             joints_dirty: true,
             wake_queue: Vec::new(),
-            sleeping_bvh: Default::default(),
+            sleeping_bvh: bvh::DynamicBvh4_2d::default(),
             sleeping_bvh_dirty: false,
             static_leaves_scratch: Vec::new(),
             awake_leaves_scratch: Vec::new(),
-            bvh_scratch: Bvh4BuildScratch2d::default(),
+            bvh_scratch: bvh::DynamicBvhScratch2d::default(),
+            moved_awake_shapes: Vec::new(),
+            moved_mask: Vec::new(),
+            hook_cache: Vec::new(),
             pair_cache: Vec::new(),
             pairs_dirty: true,
             candidate_pairs: Vec::new(),
@@ -537,6 +556,7 @@ impl World2d {
             b.ang_vel = 0.;
             b.sleep_next = index;
             b.island_root = index;
+            self.unstepped_start_asleep.push(index);
             self.sleeping_bvh_dirty = true;
         } else if desc.body_type != BodyType::Static {
             if self.active.last().is_some_and(|&last| last > idx) {
@@ -555,6 +575,8 @@ impl World2d {
             return Err(PhysicsError::InvalidHandle);
         }
         let b_idx = body_id.index as usize;
+        self.unstepped_start_asleep
+            .retain(|&idx| idx != body_id.index);
         self.wake_body_internal(b_idx);
         self.remove_body_edges(b_idx);
         self.joints_dirty = true;
@@ -703,7 +725,10 @@ impl World2d {
         body.first_shape = index;
         self.bodies[b_idx] = body;
         Arc::make_mut(&mut self.shape_revision);
+        let is_sensor = shape.is_sensor;
         self.shapes[s_idx] = shape;
+        let b_copy = self.bodies[b_idx];
+        self.bodies[b_idx].max_extent = self.compute_body_max_extent(&b_copy);
 
         if let Some(slot) = self.body_slots.get_mut(b_idx) {
             slot.shape_count += 1;
@@ -711,15 +736,19 @@ impl World2d {
 
         if body_type == BodyType::Static {
             self.wake_joint_neighbors(body_id);
-            if self.has_sleeping_dynamic_shape() {
+            if !is_sensor && self.has_sleeping_dynamic_shape() {
                 self.changed_statics.push(b_idx);
             }
             self.static_bvh_dirty = true;
         } else if body.awake {
             self.awake_bvh_dirty = true;
             self.wake_body_internal(b_idx);
-        } else {
+        } else if self.unstepped_start_asleep.contains(&body_id.index) {
             self.sleeping_bvh_dirty = true;
+        } else {
+            // Auto-slept or manually-slept dynamic body gained a fixture: wake it (`M3-P0-6`).
+            self.wake_body_internal(b_idx);
+            self.awake_bvh_dirty = true;
         }
         Ok(ShapeId::from_raw(index, generation))
     }
@@ -1120,7 +1149,6 @@ impl World2d {
         mut positions: Option<WorldPositions<'_>>,
         isolated: &[BodyId],
     ) -> Result<(), PhysicsError> {
-        let callbacks = filter.is_some();
         let filter = filter.unwrap_or(&AllowAllContactFilter);
         if !self.targets.is_empty() {
             self.drive_targets(dt)?;
@@ -1201,25 +1229,29 @@ impl World2d {
         self.check_static_edits(filter);
         if active_kinematics != 0 {
             self.wake_swept_sleepers(dt);
-            for &ji in &self.active_joints {
-                let j = &self.joints[ji].desc;
-                for (a, b) in [(j.body_a, j.body_b), (j.body_b, j.body_a)] {
-                    let i = a.index as usize;
-                    let source = &self.bodies[i];
-                    if self
-                        .body_slots
-                        .get(i)
-                        .is_some_and(|s| s.body_type() == BodyType::Kinematic)
-                        && (source.teleported
-                            || source.lin_vel != Vec2::ZERO
-                            || source.ang_vel != 0.)
-                    {
-                        self.wake_queue.push(b.index as usize);
+        }
+        for &ji in &self.active_joints {
+            let j = &self.joints[ji].desc;
+            for (a, b) in [(j.body_a, j.body_b), (j.body_b, j.body_a)] {
+                let ia = a.index as usize;
+                let ib = b.index as usize;
+                let source = &self.bodies[ia];
+                if !source.awake || self.bodies[ib].awake {
+                    continue;
+                }
+                let wake_partner = match self.body_slots.get(ia).map(|s| s.body_type()) {
+                    Some(BodyType::Dynamic) => true,
+                    Some(BodyType::Kinematic) => {
+                        source.teleported || source.lin_vel != Vec2::ZERO || source.ang_vel != 0.
                     }
+                    _ => false,
+                };
+                if wake_partner {
+                    self.wake_queue.push(ib);
                 }
             }
-            self.flush_wakes();
         }
+        self.flush_wakes();
         if self.awake_bvh_dirty {
             self.resume_contacts();
             self.rebuild_broadphase();
@@ -1230,34 +1262,32 @@ impl World2d {
         // Stage 2: Narrowphase & sorted $O(C + P)$ merge-join persistence with warm-start matching.
         self.prune_passages(true);
         self.prune_latches();
+        self.hook_cache.clear();
         self.update_contacts_narrowphase(filter, scheduler)?;
-        if callbacks {
-            self.review_supports(filter);
-        }
-        if let Some(hooks) = hooks {
-            self.modify_contacts(hooks)?;
-        }
-        // The previous table also covers supports rejected by the pair filter.
-        let mut current = 0;
-        for i in 0..self.next_contacts.len() {
-            let old = &self.next_contacts[i];
-            if old.is_sensor || !old.touching {
-                continue;
-            }
-            while current < self.contacts.len() && self.contacts[current].key < old.key {
-                current += 1
-            }
-            if self.contacts.get(current).is_none_or(|c| c.key != old.key) {
-                let (a, b) = (old.body_a, old.body_b);
-                self.wake_body_internal(a.index as usize);
-                self.wake_body_internal(b.index as usize);
-            }
-        }
-        // A new impact can wake a whole component. Rejoin the previous sorted
-        // table before rebuilding its manifolds so warm starts and events survive.
+        // A new impact or withdrawn support can wake a whole component. Rejoin the previous
+        // sorted table before rebuilding manifolds so warm starts, hooks (cached per pair),
+        // and BVH coherence survive across wake retries (`M3-P1-7`).
         loop {
+            if let Some(hooks) = hooks {
+                self.modify_contacts(hooks)?;
+            }
+            let mut current = 0;
+            for i in 0..self.next_contacts.len() {
+                let old = &self.next_contacts[i];
+                if old.is_sensor || !old.touching {
+                    continue;
+                }
+                while current < self.contacts.len() && self.contacts[current].key < old.key {
+                    current += 1
+                }
+                if self.contacts.get(current).is_none_or(|c| c.key != old.key) {
+                    let (a, b) = (old.body_a, old.body_b);
+                    self.wake_body_internal(a.index as usize);
+                    self.wake_body_internal(b.index as usize);
+                }
+            }
             self.wake_from_contacts();
-            if !self.awake_bvh_dirty || callbacks {
+            if !self.awake_bvh_dirty {
                 break;
             }
             core::mem::swap(&mut self.contacts, &mut self.next_contacts);
@@ -1329,6 +1359,7 @@ impl World2d {
         let post_warm_digest = solve_2d_step(
             tick,
             dt,
+            self.prev_substep_h,
             self.gravity,
             &self.config,
             &mut self.bodies,
@@ -1366,6 +1397,13 @@ impl World2d {
             self.update_awake_bounds();
         }
         self.rebuild_broadphase();
+        let total_substeps = self
+            .config
+            .substeps
+            .saturating_add(self.config.extra_substeps)
+            .max(1);
+        self.prev_substep_h = dt / (total_substeps as f32);
+        self.unstepped_start_asleep.clear();
         self.step_index = tick;
 
         Ok(())
@@ -1377,6 +1415,7 @@ impl World2d {
         self.extensions.capture(&mut dst.extensions);
         dst.ignored.clone_from(&self.ignored);
         dst.step_index = self.step_index;
+        dst.prev_substep_h = self.prev_substep_h;
         dst.gravity = self.gravity;
         dst.config = self.config;
         dst.body_slots.restore_from(&self.body_slots);
@@ -1397,6 +1436,8 @@ impl World2d {
         dst.passages.clone_from(&self.passages);
         dst.latches.clone_from(&self.latches);
         dst.active.clone_from(&self.active);
+        dst.unstepped_start_asleep
+            .clone_from(&self.unstepped_start_asleep);
         self.copy_live_contacts(&mut dst.sleeping_contacts, &self.sleeping_contacts);
         dst.changed_statics.clone_from(&self.changed_statics);
         self.copy_live_contacts(&mut dst.contacts, &self.contacts);
@@ -1416,6 +1457,7 @@ impl World2d {
         self.extensions.restore(&snapshot.extensions)?;
         self.ignored.clone_from(&snapshot.ignored);
         self.step_index = snapshot.step_index;
+        self.prev_substep_h = snapshot.prev_substep_h;
         self.gravity = snapshot.gravity;
         self.config = snapshot.config;
         self.body_slots.restore_from(&snapshot.body_slots);
@@ -1443,6 +1485,8 @@ impl World2d {
         self.removals.invalidate();
         self.removals.retired = false;
         self.active.clone_from(&snapshot.active);
+        self.unstepped_start_asleep
+            .clone_from(&snapshot.unstepped_start_asleep);
         self.sleeping_contacts
             .clone_from(&snapshot.sleeping_contacts);
         self.changed_statics.clone_from(&snapshot.changed_statics);
@@ -1523,18 +1567,28 @@ impl World2d {
                 test(i as u32, ray.max_t);
             }
         } else {
-            let mut limit = ray.max_t;
+            let origin_f64 = DVec2::new(f64::from(ray.origin.x), f64::from(ray.origin.y));
+            let mut limit = f64::from(ray.max_t);
             for tree in [&self.static_bvh, &self.sleeping_bvh, &self.awake_bvh] {
-                let hit = tree.cast_ray_bounded(
-                    ray,
+                let mut tree_limit = limit;
+                tree.cast_ray_slab(
+                    origin_f64,
+                    ray.dir,
                     limit,
+                    0.0,
                     filter.collision,
-                    self.config.simd_mode,
-                    |leaf, _, max_t| test(leaf.leaf_id, max_t),
+                    |leaf, _, cur_limit| {
+                        let max_f32 = baryx_foundation::math::narrow_up_f32(cur_limit);
+                        let t = f64::from(test(leaf.leaf_id, max_f32)?);
+                        if t < tree_limit {
+                            tree_limit = t;
+                        }
+                        Some(t)
+                    },
                 );
-                // Ordered predicates must still see the original candidate stream.
-                if CLOSEST && let Some(hit) = hit {
-                    limit = hit.t;
+                // Ordered predicates must still see the original candidate stream across trees.
+                if CLOSEST && tree_limit < limit {
+                    limit = tree_limit;
                 }
             }
         }
@@ -1660,6 +1714,34 @@ impl World2d {
         }
     }
 
+    pub(super) fn compute_body_max_extent(&self, b: &BodyData2d) -> f32 {
+        let mut max_ext = 0.0f32;
+        let mut cursor = b.first_shape;
+        while let Some(s) = self.shapes.get(cursor as usize) {
+            if s.alive {
+                let aabb = s.shape.compute_aabb(s.local_transform);
+                let ext = (aabb.max - b.local_center)
+                    .abs()
+                    .max((aabb.min - b.local_center).abs())
+                    .length();
+                if ext.is_finite() {
+                    max_ext = max_f32(max_ext, ext);
+                }
+            }
+            cursor = s.next_body_shape;
+        }
+        max_ext
+    }
+
+    pub(super) fn recompute_all_max_extents(&mut self) {
+        for i in 0..self.bodies.len() {
+            if self.body_slots.get(i).is_some_and(|s| s.is_alive()) {
+                let b_copy = self.bodies[i];
+                self.bodies[i].max_extent = self.compute_body_max_extent(&b_copy);
+            }
+        }
+    }
+
     fn wake_body_internal(&mut self, idx: usize) {
         if let Some(slot) = self.body_slots.get(idx)
             && slot.is_alive()
@@ -1678,6 +1760,9 @@ impl World2d {
                     body.awake = true;
                     body.sleep_time = 0.;
                     let next = core::mem::replace(&mut body.sleep_next, u32::MAX);
+                    if !self.unstepped_start_asleep.is_empty() {
+                        self.unstepped_start_asleep.retain(|&u| u != member as u32);
+                    }
                     self.push_active(member);
                     member = next as usize;
                     if member == idx {
@@ -1923,6 +2008,9 @@ impl World2d {
     ) -> Option<ContactRecord2d> {
         let sa = &self.shapes[key.shape_a as usize];
         let sb = &self.shapes[key.shape_b as usize];
+        if sa.is_sensor && sb.is_sensor {
+            return None;
+        }
         let (sid_a, sid_b) = self.allowed_pair(key, filter)?;
         let ba_idx = sa.body_id.index as usize;
         let bb_idx = sb.body_id.index as usize;
@@ -2122,6 +2210,7 @@ impl World2d {
         scratch.reuse_joint_graph = reuse;
         scratch.need_sweep = self.one_way_count != 0;
         scratch.dynamic_awake_bodies.clear();
+        scratch.awake_allow_fast_rot.clear();
         scratch.awake_states.clear();
         scratch.readonly_states.clear();
         scratch.readonly_states.push(BodyState2d::default()); // Index 0 = static dummy.
@@ -2156,9 +2245,11 @@ impl World2d {
                 }
                 BodyType::Dynamic => {
                     if b.awake {
-                        scratch.need_sweep |= slot.flags() & body_flags::IS_BULLET != 0;
+                        let is_bullet = slot.flags() & body_flags::IS_BULLET != 0;
+                        scratch.need_sweep |= is_bullet;
                         let awake_idx = scratch.awake_states.len() as u32;
                         scratch.dynamic_awake_bodies.push(idx as u32);
+                        scratch.awake_allow_fast_rot.push(is_bullet);
                         scratch.awake_states.push(BodyState2d {
                             lin_vel: b.lin_vel,
                             ang_vel: b.ang_vel,
@@ -2256,10 +2347,16 @@ impl World2d {
         hooks: Option<&dyn PhysicsHooks2d>,
         mut positions: Option<WorldPositions<'_>>,
     ) -> Result<(), PhysicsError> {
-        let lin_sq_thresh = self.config.sleep_linear_threshold * self.config.sleep_linear_threshold;
+        let lin_thresh = self.config.sleep_linear_threshold;
         let ang_thresh = self.config.sleep_angular_threshold;
-        let resting = |b: &BodyData2d| {
-            b.lin_vel.length_squared() <= lin_sq_thresh && abs_f32(b.ang_vel) <= ang_thresh
+        let inv_dt = 1.0 / dt;
+        let resting = |b: &BodyData2d, delta_pos: Vec2, delta_rot: Rot2| {
+            let max_vel = b.lin_vel.length() + abs_f32(b.ang_vel) * b.max_extent;
+            let rot_chord =
+                baryx_foundation::math::sqrt_f32(max_f32(0.0, 2.0 * (1.0 - delta_rot.cos)));
+            let max_delta = delta_pos.length() + rot_chord * b.max_extent;
+            let sleep_vel = max_f32(max_vel, 0.5 * inv_dt * max_delta);
+            sleep_vel <= lin_thresh && abs_f32(b.ang_vel) <= ang_thresh
         };
 
         self.resolve_sweeps(dt, filter, hooks)?;
@@ -2322,7 +2419,7 @@ impl World2d {
             let allow_sleep = self.config.enable_sleeping
                 && self.dense[idx] != u32::MAX
                 && (slot.flags() & body_flags::ENABLE_SLEEP) != 0;
-            if allow_sleep && resting(b) && {
+            if allow_sleep && resting(b, delta_pos, delta_rot) && {
                 let flags = self.sleep_flags[self.islands.island_root(self.dense[idx]) as usize];
                 !flags.driven
                     && (flags.supported || self.gravity == Vec2::ZERO || b.gravity_scale == 0.)
@@ -2768,7 +2865,12 @@ fn validate_joint_kind(kind: &JointKind2d) -> Result<(), PhysicsError> {
             {
                 return Err(PhysicsError::NonFinite);
             }
-            if max_motor_torque < 0.0 || (enable_limit && lower_angle > upper_angle) {
+            if max_motor_torque < 0.0
+                || (enable_limit
+                    && (lower_angle > upper_angle
+                        || abs_f32(lower_angle) > core::f32::consts::PI
+                        || abs_f32(upper_angle) > core::f32::consts::PI))
+            {
                 return Err(PhysicsError::InvalidParameter);
             }
         }
@@ -3128,8 +3230,8 @@ impl World2dF64 {
         self.inner.sync_queries();
     }
 
-    /// Raycast relative to each authoritative fixture position. Rebase long rays
-    /// just before the fixture bounds to preserve the local intersection distance.
+    /// Raycast relative to each authoritative fixture position using conservative `f64`-slab
+    /// BVH traversal with dynamic `limit` tightening (`M4-P0-5`, `M4-P1-7`).
     pub fn cast_ray_f64(
         &self,
         world_origin: DVec2,
@@ -3137,24 +3239,66 @@ impl World2dF64 {
         max_t: f32,
         filter: impl Into<QueryFilter2d>,
     ) -> Option<WorldRayHit2dF64> {
-        if !world_origin.is_finite() || !dir.is_finite() || !max_t.is_finite() || max_t < 0. {
+        self.cast_ray_f64_impl::<true>(
+            world_origin,
+            dir,
+            f64::from(max_t),
+            filter.into(),
+            |_, _| true,
+        )
+    }
+
+    /// Raycast relative to each authoritative fixture position with a read-only predicate
+    /// and `f64` maximum distance.
+    pub fn cast_ray_f64_with_predicate<P>(
+        &self,
+        world_origin: DVec2,
+        dir: Vec2,
+        max_t: f64,
+        filter: impl Into<QueryFilter2d>,
+        predicate: P,
+    ) -> Option<WorldRayHit2dF64>
+    where
+        P: FnMut(ShapeId, BodyId) -> bool,
+    {
+        self.cast_ray_f64_impl::<false>(world_origin, dir, max_t, filter.into(), predicate)
+    }
+
+    fn cast_ray_f64_impl<const CLOSEST: bool>(
+        &self,
+        world_origin: DVec2,
+        dir: Vec2,
+        max_t: f64,
+        filter: QueryFilter2d,
+        mut predicate: impl FnMut(ShapeId, BodyId) -> bool,
+    ) -> Option<WorldRayHit2dF64> {
+        if !world_origin.is_finite()
+            || !dir.is_finite()
+            || (dir.x == 0.0 && dir.y == 0.0)
+            || !max_t.is_finite()
+            || max_t < 0.0
+        {
             return None;
         }
-        let filter = filter.into();
         let direction = RayDirection2d::new(dir);
         let mut best: Option<WorldRayHit2dF64> = None;
         let dx = f64::from(dir.x);
         let dy = f64::from(dir.y);
-        let mut limit = f64::from(max_t);
-        let mut test = |i: u32| {
+        let mut limit = max_t;
+        let mut test = |i: u32, cur_limit: f64| -> Option<f64> {
             let s = &self.inner.shapes[i as usize];
             if !s.alive || !filter.accepts(&self.inner, i, s) {
-                return;
+                return None;
             }
             let bi = s.body_id.index as usize;
             let b = &self.inner.bodies[bi];
             if b.quarantined {
-                return;
+                return None;
+            }
+            let generation = self.inner.shape_ids.generation_of(i)?;
+            let shape_id = ShapeId::from_raw(i, generation);
+            if !predicate(shape_id, s.body_id) {
+                return None;
             }
             let tf = Transform2 {
                 p: Vec2::ZERO,
@@ -3177,23 +3321,19 @@ impl World2dF64 {
                     }
                 }
             }
-            if base > limit {
-                return;
+            if base > cur_limit {
+                return None;
             }
             let origin = Vec2::new((x + dx * base) as f32, (y + dy * base) as f32);
-            let max_t = baryx_foundation::math::narrow_up_f32(limit - base);
-            if let Some(hit) = direction.cast(&s.shape, tf, origin, max_t) {
-                let t = base + f64::from(hit.t);
-                let Some(generation) = self.inner.shape_ids.generation_of(i) else {
-                    return;
-                };
-                let shape_id = ShapeId::from_raw(i, generation);
-                if t > limit
-                    || (t == limit && best.is_some_and(|old| old.shape_id.raw() <= shape_id.raw()))
-                {
-                    return;
-                }
-                limit = t;
+            let local_max_t = baryx_foundation::math::narrow_up_f32(cur_limit - base);
+            let hit = direction.cast(&s.shape, tf, origin, local_max_t)?;
+            let t = base + f64::from(hit.t);
+            if t > cur_limit
+                || (t == cur_limit && best.is_some_and(|old| old.shape_id.raw() <= shape_id.raw()))
+            {
+                return None;
+            }
+            if best.is_none_or(|old| (t, shape_id.raw()) < (old.t, old.shape_id.raw())) {
                 best = Some(WorldRayHit2dF64 {
                     started_inside: base == 0. && point_in_shape_2d(&s.shape, tf, origin),
                     t,
@@ -3204,38 +3344,49 @@ impl World2dF64 {
                     user_data: s.user_data,
                 });
             }
+            Some(t)
         };
-        // Pad the segment for local-frame rounding on both endpoints. A dirty
-        // index cannot be used to prune a newly reused fixture slot.
-        let start = world_origin.sub_to_f32(self.origin);
-        let end = DVec2::new(
-            world_origin.x + dx * f64::from(max_t),
-            world_origin.y + dy * f64::from(max_t),
-        )
-        .sub_to_f32(self.origin);
-        let pad = (start.abs() + end.abs() + Vec2::splat(1.)) * (4. * f32::EPSILON);
-        let area = Aabb2::new(start.min(end) - pad, start.max(end) + pad);
+        let local_origin = DVec2::new(
+            world_origin.x - self.origin.x,
+            world_origin.y - self.origin.y,
+        );
         if self.inner.static_bvh_dirty
             || self.inner.sleeping_bvh_dirty
             || self.inner.awake_bvh_dirty
-            || !area.min.is_finite()
-            || !area.max.is_finite()
+            || !local_origin.is_finite()
         {
             for i in 0..self.inner.shapes.len() {
-                test(i as u32)
+                if let Some(t) = test(i as u32, limit)
+                    && t < limit
+                {
+                    limit = t;
+                }
             }
         } else {
+            let rel_pad = 8.0 * f64::from(f32::EPSILON);
             for tree in [
                 &self.inner.static_bvh,
                 &self.inner.sleeping_bvh,
                 &self.inner.awake_bvh,
             ] {
-                tree.query_aabb_with(
-                    area,
+                let mut tree_limit = limit;
+                tree.cast_ray_slab(
+                    local_origin,
+                    dir,
+                    limit,
+                    rel_pad,
                     filter.collision,
-                    self.inner.config.simd_mode,
-                    &mut test,
-                )
+                    |leaf, _, cur_limit| {
+                        let t = test(leaf.leaf_id, cur_limit)?;
+                        if t < tree_limit {
+                            tree_limit = t;
+                        }
+                        Some(t)
+                    },
+                );
+                if CLOSEST && tree_limit < limit {
+                    limit = tree_limit;
+                }
             }
         }
         best

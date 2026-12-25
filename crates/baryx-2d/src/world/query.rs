@@ -8,6 +8,37 @@ use baryx_geom2d::{
 };
 type Res<T> = Result<T, PhysicsError>;
 
+/// Back-face handling policy for 2D shape casts (`M5-P1-4`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BackFaceMode2d {
+    /// Collide with both front and back faces (default).
+    #[default]
+    CollideWithBackFaces,
+    /// Ignore hits on the back face of one-sided surfaces.
+    IgnoreBackFaces,
+}
+
+/// Optional parameters for 2D shape casts (`M5-P1-4`, `M5-P1-6`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShapeCastOptions2d {
+    /// Extra isotropic convex radius added to the swept query shape (`>= 0.0`, meters).
+    pub extra_convex_radius: f32,
+    /// Back-face filtering policy.
+    pub back_face_mode: BackFaceMode2d,
+    /// Weld internal seams across adjacent coplanar fixtures (`true` by default).
+    pub weld_internal_edges: bool,
+}
+
+impl Default for ShapeCastOptions2d {
+    fn default() -> Self {
+        Self {
+            extra_convex_radius: 0.0,
+            back_face_mode: BackFaceMode2d::CollideWithBackFaces,
+            weld_internal_edges: true,
+        }
+    }
+}
+
 /// Bilateral collision masks and additional instance selection.
 #[derive(Clone, Copy, Debug)]
 pub struct QueryFilter2d {
@@ -416,8 +447,9 @@ fn aligned_overlap(a: &Shape2d, ta: Transform2, b: &Shape2d, tb: Transform2) -> 
 
 fn face(shape: &Shape2d, tf: Transform2, n: Vec2) -> bool {
     let n = tf.q.inv_rotate(n);
-    let parallel = |v: Vec2| abs_f32(v.dot(n)) >= 0.99999;
-    let flat = |a: Vec2, b: Vec2| abs_f32((b - a).normalize_or_zero().dot(n)) < 1e-5;
+    // Match Jolt's cos(1 deg) = 0.99985 / sin(1 deg) = 0.0175 tolerance (`M4-P2-2`).
+    let parallel = |v: Vec2| abs_f32(v.dot(n)) >= 0.99985;
+    let flat = |a: Vec2, b: Vec2| abs_f32((b - a).normalize_or_zero().dot(n)) < 0.0175;
     match shape.primitive() {
         Shape2d::Box(_) => parallel(Vec2::X) || parallel(Vec2::Y),
         Shape2d::Polygon(p) => p.normals().iter().copied().any(parallel),
@@ -426,6 +458,223 @@ fn face(shape: &Shape2d, tf: Transform2, n: Vec2) -> bool {
         Shape2d::Capsule(c) => flat(c.a, c.b),
         _ => false,
     }
+}
+
+fn inflate_shape_2d(shape: &Shape2d, extra: f32) -> Res<Shape2d> {
+    if !extra.is_finite() {
+        return Err(PhysicsError::NonFinite);
+    }
+    if extra < 0.0 {
+        return Err(PhysicsError::InvalidParameter);
+    }
+    if extra == 0.0 {
+        return Ok(shape.clone());
+    }
+    let inflated = match shape.primitive() {
+        Shape2d::Circle(c) => Shape2d::Circle(baryx_geom2d::Circle2d {
+            center: c.center,
+            radius: c.radius + extra,
+        }),
+        Shape2d::Capsule(c) => Shape2d::Capsule(baryx_geom2d::Capsule2d {
+            a: c.a,
+            b: c.b,
+            radius: c.radius + extra,
+        }),
+        Shape2d::Box(b) => {
+            let mut p = b.to_polygon();
+            p.radius = extra;
+            Shape2d::Polygon(p)
+        }
+        Shape2d::Polygon(p) => {
+            let mut p = *p;
+            p.radius += extra;
+            Shape2d::Polygon(p)
+        }
+        _ => return Err(PhysicsError::InvalidParameter),
+    };
+    inflated.validate()?;
+    Ok(inflated)
+}
+
+#[derive(Clone, Copy)]
+struct SweepSample2d {
+    hit: ShapeCastHit2d,
+    shape_idx: u32,
+    material: u16,
+    layer: u32,
+    is_face: bool,
+    target_aabb: Aabb2,
+}
+
+const SWEEP_INLINE_CAP: usize = 16;
+
+struct InlineSamples {
+    inline: [Option<SweepSample2d>; SWEEP_INLINE_CAP],
+    len: usize,
+    spill: Vec<SweepSample2d>,
+}
+
+impl InlineSamples {
+    fn new() -> Self {
+        Self {
+            inline: [None; SWEEP_INLINE_CAP],
+            len: 0,
+            spill: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, item: SweepSample2d) {
+        if self.len < SWEEP_INLINE_CAP {
+            self.inline[self.len] = Some(item);
+            self.len += 1;
+        } else {
+            self.spill.push(item);
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &SweepSample2d> {
+        self.inline[..self.len]
+            .iter()
+            .flatten()
+            .chain(self.spill.iter())
+    }
+
+    /// Sorts all collected samples in canonical `(fraction, cmp_cast_hit_2d)` order without
+    /// heap allocation whenever `len <= SWEEP_INLINE_CAP`.
+    fn sort_by_fraction(&mut self) {
+        if self.spill.is_empty() {
+            self.inline[..self.len]
+                .sort_unstable_by(|a, b| cmp_cast_hit_2d(&a.unwrap().hit, &b.unwrap().hit));
+        } else {
+            // Spill already allocated; pull inline items into spill for one contiguous sort.
+            let mut all = Vec::with_capacity(self.len + self.spill.len());
+            for item in self.inline[..self.len].iter().flatten() {
+                all.push(*item);
+            }
+            all.extend_from_slice(&self.spill);
+            all.sort_unstable_by(|a, b| cmp_cast_hit_2d(&a.hit, &b.hit));
+            self.len = 0;
+            self.spill = all;
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CoplanarPatch2d {
+    normal: Vec2,
+    plane_d: f32,
+    witness: Vec2,
+    fraction: f32,
+    shape_idx: u32,
+    material: u16,
+    layer: u32,
+    aabb: Aabb2,
+}
+
+struct InlinePatches {
+    inline: [Option<CoplanarPatch2d>; SWEEP_INLINE_CAP],
+    len: usize,
+    spill: Vec<CoplanarPatch2d>,
+}
+
+impl InlinePatches {
+    fn new() -> Self {
+        Self {
+            inline: [None; SWEEP_INLINE_CAP],
+            len: 0,
+            spill: Vec::new(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0 && self.spill.is_empty()
+    }
+
+    fn push(&mut self, patch: CoplanarPatch2d) {
+        if self.len < SWEEP_INLINE_CAP {
+            self.inline[self.len] = Some(patch);
+            self.len += 1;
+        } else {
+            self.spill.push(patch);
+        }
+    }
+
+    fn check_and_extend(&mut self, e: &SweepSample2d, d: Vec2) -> bool {
+        let mut hidden = false;
+        let check = |p: &mut CoplanarPatch2d| -> bool {
+            if is_hidden_by_patch(e, p, d) {
+                // Extend the contiguous coplanar patch footprint across this welded tile
+                // if the tile does not protrude above the supporting plane (`M5-P1-4`).
+                if aabb_support_dot(e.target_aabb, p.normal) <= p.plane_d + 2.0e-4 {
+                    p.aabb = p.aabb.union(e.target_aabb);
+                }
+                true
+            } else {
+                false
+            }
+        };
+        for slot in self.inline[..self.len].iter_mut().flatten() {
+            if check(slot) {
+                hidden = true;
+            }
+        }
+        for slot in &mut self.spill {
+            if check(slot) {
+                hidden = true;
+            }
+        }
+        hidden
+    }
+}
+
+#[inline]
+fn aabb_support_dot(aabb: Aabb2, n: Vec2) -> f32 {
+    let x = if n.x >= 0.0 { aabb.max.x } else { aabb.min.x };
+    let y = if n.y >= 0.0 { aabb.max.y } else { aabb.min.y };
+    x * n.x + y * n.y
+}
+
+fn is_hidden_by_patch(e: &SweepSample2d, f: &CoplanarPatch2d, d: Vec2) -> bool {
+    if e.shape_idx == f.shape_idx
+        || e.material != f.material
+        || e.layer != f.layer
+        || e.hit.fraction < f.fraction
+        || e.hit.status == ShapeCastStatus2d::IterationCap
+    {
+        return false;
+    }
+    let n = f.normal;
+    // Must lie on the supporting face's plane and touch its (possibly chain-extended) footprint.
+    if abs_f32(e.hit.witness_target.dot(n) - f.plane_d) > 2.0e-4 {
+        return false;
+    }
+    let seam_pad = Vec2::splat(2.0e-3);
+    let fp_min = f.aabb.min - seam_pad;
+    let fp_max = f.aabb.max + seam_pad;
+    let w = e.hit.witness_target;
+    if w.x < fp_min.x || w.x > fp_max.x || w.y < fp_min.y || w.y > fp_max.y {
+        return false;
+    }
+    let cos = n.dot(e.hit.contact_normal);
+    let delta = e.hit.witness_target - f.witness;
+    let tangent = e.hit.contact_normal - n * cos;
+    // Case 1: oblique corner/edge hit leaning back into the coplanar supporting patch.
+    if !e.is_face
+        && cos > 1.0e-5
+        && tangent.length_squared() > 1.0e-12
+        && tangent.dot(delta) <= 1.0e-6
+    {
+        return true;
+    }
+    // Case 2: flush box-vs-box vertical seam hit where target does not protrude above face plane.
+    if abs_f32(cos) <= 1.0e-3
+        && e.hit.contact_normal.dot(d) < 0.0
+        && d.dot(n) <= 1.0e-4
+        && aabb_support_dot(e.target_aabb, n) <= f.plane_d + 2.0e-4
+    {
+        return true;
+    }
+    false
 }
 macro_rules! queries {
     ($world:ty,$point:ty,$transform:ty) => {
@@ -501,6 +750,18 @@ macro_rules! queries {
             ) -> Res<Option<WorldShapeCastHit2d<$point>>> {
                 self.cast_shape_with_collector(a, tf, d, filter, |_| true)
             }
+            /// Cast with explicit radius inflation, back-face mode, and seam welding options.
+            pub fn cast_shape_with_options(
+                &self,
+                a: &Shape2d,
+                tf: $transform,
+                d: Vec2,
+                filter: QueryFilter2d,
+                options: ShapeCastOptions2d,
+                accept: impl FnMut(&WorldShapeCastHit2d<$point>) -> bool,
+            ) -> Res<Option<WorldShapeCastHit2d<$point>>> {
+                self.sweep(a, tf, d, 0., filter, options, accept)
+            }
             /// Reject unwanted candidates during the same BVH walk. Predicate order is unspecified.
             pub fn cast_shape_with_collector(
                 &self,
@@ -510,7 +771,7 @@ macro_rules! queries {
                 filter: QueryFilter2d,
                 accept: impl FnMut(&WorldShapeCastHit2d<$point>) -> bool,
             ) -> Res<Option<WorldShapeCastHit2d<$point>>> {
-                self.sweep(a, tf, d, 0., filter, accept)
+                self.sweep(a, tf, d, 0., filter, ShapeCastOptions2d::default(), accept)
             }
             /// Signed counterclockwise rotation about the query origin, bounded to 64 samples.
             pub fn cast_shape_nonlinear(
@@ -521,7 +782,15 @@ macro_rules! queries {
                 angle: f32,
                 filter: QueryFilter2d,
             ) -> Res<Option<WorldShapeCastHit2d<$point>>> {
-                self.sweep(a, tf, d, angle, filter, |_| true)
+                self.sweep(
+                    a,
+                    tf,
+                    d,
+                    angle,
+                    filter,
+                    ShapeCastOptions2d::default(),
+                    |_| true,
+                )
             }
             /// Reject candidates during a sweep with signed counterclockwise rotation.
             pub fn cast_shape_nonlinear_with_collector(
@@ -533,8 +802,17 @@ macro_rules! queries {
                 filter: QueryFilter2d,
                 accept: impl FnMut(&WorldShapeCastHit2d<$point>) -> bool,
             ) -> Res<Option<WorldShapeCastHit2d<$point>>> {
-                self.sweep(a, tf, d, angle, filter, accept)
+                self.sweep(
+                    a,
+                    tf,
+                    d,
+                    angle,
+                    filter,
+                    ShapeCastOptions2d::default(),
+                    accept,
+                )
             }
+            #[allow(clippy::too_many_arguments)]
             fn sweep(
                 &self,
                 a: &Shape2d,
@@ -542,6 +820,7 @@ macro_rules! queries {
                 d: Vec2,
                 angle: f32,
                 filter: QueryFilter2d,
+                options: ShapeCastOptions2d,
                 mut accept: impl FnMut(&WorldShapeCastHit2d<$point>) -> bool,
             ) -> Res<Option<WorldShapeCastHit2d<$point>>> {
                 let frame = self.frame(tf.p);
@@ -555,24 +834,35 @@ macro_rules! queries {
                 ) {
                     return Err(PhysicsError::InvalidParameter);
                 }
-                let mut bounds = a.compute_aabb(ta);
+                let inflated_storage;
+                let query_shape = if options.extra_convex_radius != 0.0 {
+                    inflated_storage = inflate_shape_2d(a, options.extra_convex_radius)?;
+                    &inflated_storage
+                } else {
+                    a
+                };
+                let mut bounds = query_shape.compute_aabb(ta);
                 if angle != 0. {
                     let r = Vec2::splat((bounds.min.abs() + bounds.max.abs()).length());
                     bounds = Aabb2::new(-r, r)
                 }
                 let bounds = bounds.union(Aabb2::new(bounds.min + d, bounds.max + d));
-                let mut best = None;
-                let mut result = None;
+                let weld = options.weld_internal_edges && angle == 0.0;
+                let d_tol = 1.0e-4 * max_f32(1.0, d.length());
+                let mut best: Option<ShapeCastHit2d> = None;
+                let mut result: Option<WorldShapeCastHit2d<$point>> = None;
+                let mut accepted = InlineSamples::new();
+                let mut grazing_faces = InlineSamples::new();
                 frame.visit(Some(bounds), filter, |id, s, tb| {
                     let offset = frame.offset(s);
                     let face_hit = if angle == 0. && tb.q == Rot2::IDENTITY {
-                        capsule_face_hit(a, ta, d, &s.shape, offset)
+                        capsule_face_hit(query_shape, ta, d, &s.shape, offset)
                     } else {
                         None
                     };
                     if let Some(mut h) = face_hit.or_else(|| {
                         cast_relative_2d(
-                            a,
+                            query_shape,
                             ta,
                             Vec2::ZERO,
                             d,
@@ -586,18 +876,102 @@ macro_rules! queries {
                             64,
                         )
                     }) {
+                        if options.back_face_mode == BackFaceMode2d::IgnoreBackFaces && h.back_face
+                        {
+                            return;
+                        }
                         h.target_id = id.raw();
                         let candidate = lift(tf.p, id, s, h);
-                        if accept(&candidate)
-                            && best
+                        let is_face = face(&s.shape, tb, h.contact_normal);
+                        if accept(&candidate) {
+                            if weld {
+                                accepted.push(SweepSample2d {
+                                    hit: h,
+                                    shape_idx: id.index,
+                                    material: s.material,
+                                    layer: s.filter.memberships,
+                                    is_face,
+                                    target_aabb: s.shape.compute_aabb(tb),
+                                });
+                            } else if best
                                 .as_ref()
                                 .is_none_or(|old| cmp_cast_hit_2d(&h, old).is_lt())
+                            {
+                                best = Some(h);
+                                result = Some(candidate);
+                            }
+                        } else if weld
+                            && is_face
+                            && s.one_way.is_none()
+                            && !matches!(
+                                h.status,
+                                ShapeCastStatus2d::IterationCap | ShapeCastStatus2d::Separating
+                            )
+                            && abs_f32(h.contact_normal.dot(d)) <= d_tol
                         {
-                            best = Some(h);
-                            result = Some(candidate)
+                            grazing_faces.push(SweepSample2d {
+                                hit: h,
+                                shape_idx: id.index,
+                                material: s.material,
+                                layer: s.filter.memberships,
+                                is_face: true,
+                                target_aabb: s.shape.compute_aabb(tb),
+                            });
                         }
                     }
                 })?;
+                if weld {
+                    accepted.sort_by_fraction();
+                    let mut patches = InlinePatches::new();
+                    for f in grazing_faces.iter() {
+                        patches.push(CoplanarPatch2d {
+                            normal: f.hit.surface_normal,
+                            plane_d: f.hit.witness_target.dot(f.hit.surface_normal),
+                            witness: f.hit.witness_target,
+                            fraction: f.hit.fraction,
+                            shape_idx: f.shape_idx,
+                            material: f.material,
+                            layer: f.layer,
+                            aabb: f.target_aabb,
+                        });
+                    }
+                    for f in accepted.iter() {
+                        if f.is_face
+                            && !matches!(
+                                f.hit.status,
+                                ShapeCastStatus2d::IterationCap | ShapeCastStatus2d::Separating
+                            )
+                        {
+                            patches.push(CoplanarPatch2d {
+                                normal: f.hit.surface_normal,
+                                plane_d: f.hit.witness_target.dot(f.hit.surface_normal),
+                                witness: f.hit.witness_target,
+                                fraction: f.hit.fraction,
+                                shape_idx: f.shape_idx,
+                                material: f.material,
+                                layer: f.layer,
+                                aabb: f.target_aabb,
+                            });
+                        }
+                    }
+                    for sample in accepted.iter() {
+                        if !patches.is_empty() && patches.check_and_extend(sample, d) {
+                            continue;
+                        }
+                        if best
+                            .as_ref()
+                            .is_none_or(|old| cmp_cast_hit_2d(&sample.hit, old).is_lt())
+                        {
+                            let id = ShapeId::from_raw(
+                                (sample.hit.target_id >> 32) as u32,
+                                sample.hit.target_id as u32,
+                            );
+                            let s = &frame.world.shapes[sample.shape_idx as usize];
+                            best = Some(sample.hit);
+                            result = Some(lift(tf.p, id, s, sample.hit));
+                        }
+                    }
+                }
                 Ok(result)
             }
             /// Collect every manifold point, sorted by signed separation then stable identity.
@@ -712,37 +1086,94 @@ macro_rules! queries {
                 out.sort_unstable_by_key(|id| id.raw());
                 Ok(())
             }
-            /// Nearest boundary across all matching shapes.
+            /// Nearest boundary across all matching shapes using bounded best-first BVH pruning (`M4-P1-6`).
             pub fn project_point(
                 &self,
                 p: $point,
                 filter: QueryFilter2d,
             ) -> Res<Option<WorldPointProjection2d<$point>>> {
+                self.project_point_within(p, f32::INFINITY, filter)
+            }
+            /// Nearest boundary within `max_distance` (`>= 0.0`, or `f32::INFINITY` for unbounded).
+            pub fn project_point_within(
+                &self,
+                p: $point,
+                max_distance: f32,
+                filter: QueryFilter2d,
+            ) -> Res<Option<WorldPointProjection2d<$point>>> {
                 let frame = self.frame(p);
+                frame.ready()?;
+                if filter.body_types & !7 != 0 || max_distance.is_nan() || max_distance < 0.0 {
+                    return Err(PhysicsError::InvalidParameter);
+                }
+                let w = frame.world;
+                let unrestricted = filter.body_types == 7
+                    && filter.sensor_mode == SensorMode::Include
+                    && filter.exclude_body.is_none()
+                    && filter.exclude_shape.is_none()
+                    && filter.excluded_bodies == [None; 4];
+                let rel_pad = if frame.positions.is_some() {
+                    8.0 * f64::from(f32::EPSILON)
+                } else {
+                    0.0
+                };
+                let query_local = DVec2::new(f64::from(frame.local.x), f64::from(frame.local.y));
                 let mut best: Option<WorldPointProjection2d<$point>> = None;
-                frame.visit(None, filter, |id, s, tf| {
-                    let h =
-                        project_point_2d(&s.shape, tf, Vec2::ZERO, frame.world.config.simd_mode);
-                    if h.distance.is_finite()
-                        && best.is_none_or(|old| {
-                            h.distance
-                                .total_cmp(&old.distance)
-                                .then(id.raw().cmp(&old.shape.raw()))
-                                .is_lt()
-                        })
-                    {
-                        best = Some(WorldPointProjection2d {
-                            body: s.body_id,
-                            shape: id,
-                            subshape: h.subshape,
-                            material: s.material,
-                            point: p.shifted(h.point),
-                            normal: h.normal,
-                            inside: h.inside,
-                            distance: h.distance,
-                        })
-                    }
-                })?;
+                let mut best_d2 = if max_distance.is_finite() {
+                    let md = f64::from(max_distance);
+                    md * md
+                } else {
+                    f64::INFINITY
+                };
+                for tree in [&w.static_bvh, &w.sleeping_bvh, &w.awake_bvh] {
+                    best_d2 = tree.project_point_best_first(
+                        query_local,
+                        rel_pad,
+                        best_d2,
+                        filter.collision,
+                        |leaf, _| {
+                            let index = leaf.leaf_id;
+                            let s = &w.shapes[index as usize];
+                            if !unrestricted && !filter.accepts(w, index, s) {
+                                return None;
+                            }
+                            let generation = w.shape_ids.generation_of(index)?;
+                            let id = ShapeId::from_raw(index, generation);
+                            let bi = s.body_id.index as usize;
+                            let tf = compose_transform_2d(
+                                Transform2 {
+                                    p: frame.position(bi),
+                                    q: w.bodies[bi].transform.q,
+                                },
+                                s.local_transform,
+                            );
+                            let h = project_point_2d(&s.shape, tf, Vec2::ZERO, w.config.simd_mode);
+                            if h.distance.is_finite()
+                                && h.distance <= max_distance
+                                && best.is_none_or(|old| {
+                                    h.distance
+                                        .total_cmp(&old.distance)
+                                        .then(id.raw().cmp(&old.shape.raw()))
+                                        .is_lt()
+                                })
+                            {
+                                best = Some(WorldPointProjection2d {
+                                    body: s.body_id,
+                                    shape: id,
+                                    subshape: h.subshape,
+                                    material: s.material,
+                                    point: p.shifted(h.point),
+                                    normal: h.normal,
+                                    inside: h.inside,
+                                    distance: h.distance,
+                                });
+                                let d = f64::from(h.distance);
+                                return Some(d * d);
+                            }
+                            None
+                        },
+                    );
+                }
                 Ok(best)
             }
         }

@@ -193,12 +193,21 @@ impl World2d {
             }
         }
         if s.one_way != surface {
+            let owner = s.body_id;
+            let owner_idx = owner.index as usize;
+            let tf = compose_transform_2d(self.bodies[owner_idx].transform, s.local_transform);
+            let bounds = s.shape.compute_aabb(tf);
             self.one_way_count -= usize::from(s.one_way.is_some());
             self.one_way_count += usize::from(surface.is_some());
             Arc::make_mut(&mut self.shape_revision);
             s.one_way = surface;
             self.passages.retain(|p| p.surface != id);
-            self.wake_sleepers(false);
+            let pad = Vec2::splat(max_f32(
+                self.config.speculative_distance,
+                self.config.linear_slop,
+            ));
+            self.wake_shape_contact_neighbors(id);
+            self.wake_sleepers_in_aabb(Aabb2::new(bounds.min - pad, bounds.max + pad));
         }
         Ok(())
     }
@@ -305,41 +314,83 @@ impl World2d {
         hooks: &dyn PhysicsHooks2d,
     ) -> Result<(), PhysicsError> {
         self.disabled_pairs.clear();
-        for ordered in [false, true] {
-            for c in &mut self.contacts {
-                if c.is_sensor || !c.has_manifold {
-                    continue;
-                }
-                let pair = ContactContext2d {
-                    a: (c.shape_a, c.body_a),
-                    b: (c.shape_b, c.body_b),
-                    normal: c.manifold.normal,
-                    continuous: false,
-                };
-                let mut out = SolverContact2d {
-                    friction: c.friction,
-                    restitution: c.restitution,
-                    tangent_velocity: c.tangent_speed,
-                    enabled: true,
-                    latch_state: latch_value(&self.latches, c.shape_a, c.shape_b),
-                };
-                if ordered {
-                    let mut latch = out.latch_state;
-                    hooks.ordered_pre_solve(pair, &mut out, &mut latch);
-                    out.latch_state = latch;
-                } else {
-                    hooks.modify_solver_contacts(pair, &mut out);
-                }
-                out.validate()?;
-                set_latch(&mut self.latches, c.shape_a, c.shape_b, out.latch_state);
+        let cached_len = self.hook_cache.len();
+        // Pass 1: Tier-2 `modify_solver_contacts` on uncached solid pairs; replay cached pairs.
+        for c in &mut self.contacts {
+            if c.is_sensor || !c.has_manifold {
+                continue;
+            }
+            if let Ok(ci) = self.hook_cache[..cached_len].binary_search_by_key(&c.key, |e| e.0) {
+                let out = self.hook_cache[ci].1;
                 c.friction = out.friction;
                 c.restitution = out.restitution;
                 c.tangent_speed = out.tangent_velocity;
                 if !out.enabled {
                     c.has_manifold = false;
-                    self.disabled_pairs.push(c.key)
+                    self.disabled_pairs.push(c.key);
                 }
+                continue;
             }
+            let pair = ContactContext2d {
+                a: (c.shape_a, c.body_a),
+                b: (c.shape_b, c.body_b),
+                normal: c.manifold.normal,
+                continuous: false,
+            };
+            let mut out = SolverContact2d {
+                friction: c.friction,
+                restitution: c.restitution,
+                tangent_velocity: c.tangent_speed,
+                enabled: true,
+                latch_state: latch_value(&self.latches, c.shape_a, c.shape_b),
+            };
+            hooks.modify_solver_contacts(pair, &mut out);
+            out.validate()?;
+            set_latch(&mut self.latches, c.shape_a, c.shape_b, out.latch_state);
+            c.friction = out.friction;
+            c.restitution = out.restitution;
+            c.tangent_speed = out.tangent_velocity;
+            if !out.enabled {
+                c.has_manifold = false;
+                self.disabled_pairs.push(c.key);
+            }
+            self.hook_cache.push((c.key, out));
+        }
+        // Pass 2: Tier-3 `ordered_pre_solve` only for pairs newly evaluated in Pass 1.
+        if self.hook_cache.len() > cached_len {
+            let mut cursor = cached_len;
+            for c in &mut self.contacts {
+                while cursor < self.hook_cache.len() && self.hook_cache[cursor].0 < c.key {
+                    cursor += 1;
+                }
+                if cursor >= self.hook_cache.len() || self.hook_cache[cursor].0 != c.key {
+                    continue;
+                }
+                if !c.is_sensor && c.has_manifold {
+                    let pair = ContactContext2d {
+                        a: (c.shape_a, c.body_a),
+                        b: (c.shape_b, c.body_b),
+                        normal: c.manifold.normal,
+                        continuous: false,
+                    };
+                    let mut out = self.hook_cache[cursor].1;
+                    let mut latch = out.latch_state;
+                    hooks.ordered_pre_solve(pair, &mut out, &mut latch);
+                    out.latch_state = latch;
+                    out.validate()?;
+                    set_latch(&mut self.latches, c.shape_a, c.shape_b, out.latch_state);
+                    c.friction = out.friction;
+                    c.restitution = out.restitution;
+                    c.tangent_speed = out.tangent_velocity;
+                    if !out.enabled {
+                        c.has_manifold = false;
+                        self.disabled_pairs.push(c.key);
+                    }
+                    self.hook_cache[cursor].1 = out;
+                }
+                cursor += 1;
+            }
+            self.hook_cache.sort_unstable_by_key(|e| e.0);
         }
         self.disabled_pairs.sort_unstable();
         self.contacts.retain(|c| c.is_sensor || c.has_manifold);

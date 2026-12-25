@@ -382,11 +382,12 @@ fn failed_hook_retry_keeps_begin_end_and_sensor_exit() {
 #[test]
 fn disabled_support_wakes_sleeping_box() {
     let mut w = World2d::new();
-    add(&mut w, BodyDesc2d::static_at(V::ZERO), platform());
+    let (floor, _) = add(&mut w, BodyDesc2d::static_at(V::ZERO), platform());
     let (b, _) = add(&mut w, BodyDesc2d::dynamic_at(V::Y * 0.75), rect(0.5, 0.5));
     advance(&mut w, 180);
     assert_eq!(w.is_body_awake(b), Some(false));
     let y = w.body_transform(b).unwrap().p.y;
+    w.wake_touching(floor).unwrap();
     w.step_with_hooks(
         DT,
         &InlineScheduler,

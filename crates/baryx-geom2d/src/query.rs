@@ -1,7 +1,9 @@
 //! Analytic 2D shape raycasts and point-containment queries (ADR-0005, ADR-0006).
 
 use baryx_foundation::bvh::Ray2d;
-use baryx_foundation::math::{Transform2, Vec2, abs_f32, clamp_f32, min_f32, sqrt_f32};
+use baryx_foundation::math::{
+    Transform2, Vec2, abs_f32, clamp_f32, clamp_f64, max_f32, min_f32, min_f64, sqrt_f32,
+};
 
 use crate::shape::{Capsule2d, Circle2d, ConvexPolygon2d, Segment2d, Shape2d};
 
@@ -25,27 +27,28 @@ pub fn raycast_shape_2d(shape: &Shape2d, tf: Transform2, ray: Ray2d) -> Option<S
 #[derive(Clone, Copy, Debug)]
 pub struct RayDirection2d {
     dir: Vec2,
-    length: f32,
-    inverse: f32,
+    length: f64,
     unit: Vec2,
 }
 impl RayDirection2d {
-    /// Normalize once while retaining the caller's original parameterization.
+    /// Normalize once in a scale-invariant manner while retaining the caller's parameterization.
     #[inline]
     pub fn new(dir: Vec2) -> Self {
-        let squared = dir.length_squared();
-        let length = if squared <= 1.0e-20 {
-            0.
-        } else {
-            sqrt_f32(squared)
-        };
-        let inverse = if length == 0. { 0. } else { 1. / length };
-        Self {
-            dir,
-            length,
-            inverse,
-            unit: dir * inverse,
+        let scale = max_f32(abs_f32(dir.x), abs_f32(dir.y));
+        if !scale.is_finite() || scale == 0.0 {
+            return Self {
+                dir,
+                length: 0.0,
+                unit: Vec2::ZERO,
+            };
         }
+        let inv_scale = 1.0 / scale;
+        let sx = dir.x * inv_scale;
+        let sy = dir.y * inv_scale;
+        let norm = sqrt_f32((sx * sx) + (sy * sy));
+        let unit = Vec2::new(sx / norm, sy / norm);
+        let length = (scale as f64) * (norm as f64);
+        Self { dir, length, unit }
     }
     /// Test a fixture with a per-candidate origin and distance limit.
     #[inline]
@@ -81,14 +84,14 @@ impl RayDirection2d {
         if !origin.is_finite() || !self.dir.is_finite() || !max_t.is_finite() || max_t < 0.0 {
             return None;
         }
-        if self.length == 0. {
+        if self.length == 0.0 {
             return point_in_shape_2d(shape, tf, origin).then_some(ShapeRayHit2d {
                 t: 0.0,
                 normal: Vec2::Y,
                 point: origin,
             });
         }
-        let scaled_max_t = min_f32(max_t * self.length, f32::MAX);
+        let scaled_max_t = min_f64((max_t as f64) * self.length, f32::MAX as f64) as f32;
 
         let local_origin = tf.q.inv_rotate(origin - tf.p);
         let local_dir = tf.q.inv_rotate(self.unit);
@@ -117,11 +120,16 @@ impl RayDirection2d {
             ),
         }?;
 
-        let t = clamp_f32(local_hit.t * self.inverse, 0.0, max_t);
+        let t_f64 = clamp_f64((local_hit.t as f64) / self.length, 0.0, max_t as f64);
+        let t = t_f64 as f32;
+        let point = Vec2::new(
+            ((origin.x as f64) + (self.dir.x as f64) * t_f64) as f32,
+            ((origin.y as f64) + (self.dir.y as f64) * t_f64) as f32,
+        );
         Some(ShapeRayHit2d {
             t,
             normal: tf.q.rotate(local_hit.normal).normalize_or_zero(),
-            point: origin + self.dir * t,
+            point,
         })
     }
 }
@@ -235,18 +243,20 @@ fn raycast_circle(c: Circle2d, origin: Vec2, unit_dir: Vec2, max_t: f32) -> Opti
 // comparisons, including the bottom/right/top/left priority at corners.
 #[inline]
 fn raycast_box(h: Vec2, o: Vec2, d: Vec2, max_t: f32) -> Option<LocalRayHit> {
-    let mut lower = 0.;
-    let mut upper = max_t;
+    let mut lower = 0.0_f64;
+    let mut upper = max_t as f64;
     let mut normal = Vec2::Y;
     let mut face = |num: f32, den: f32, n: Vec2| {
-        if abs_f32(den) <= 1.0e-20 {
-            return num >= 0.;
+        if den == 0.0 {
+            return num >= 0.0;
         }
-        if den < 0. && num < lower * den {
-            lower = num / den;
+        let num64 = num as f64;
+        let den64 = den as f64;
+        if den < 0.0 && num64 < lower * den64 {
+            lower = num64 / den64;
             normal = n;
-        } else if den > 0. && num < upper * den {
-            upper = num / den;
+        } else if den > 0.0 && num64 < upper * den64 {
+            upper = num64 / den64;
         }
         upper >= lower
     };
@@ -255,7 +265,10 @@ fn raycast_box(h: Vec2, o: Vec2, d: Vec2, max_t: f32) -> Option<LocalRayHit> {
         && face(h.y - o.y, d.y, Vec2::Y)
         && face(h.x + o.x, -d.x, Vec2::new(-1., 0.))
     {
-        Some(LocalRayHit { t: lower, normal })
+        Some(LocalRayHit {
+            t: lower as f32,
+            normal,
+        })
     } else {
         None
     }
@@ -313,22 +326,26 @@ fn raycast_polygon(
         return best;
     }
 
-    let mut lower = 0.0f32;
-    let mut upper = max_t;
+    let mut lower = 0.0f64;
+    let mut upper = max_t as f64;
     let mut hit_index: Option<usize> = None;
 
     for i in 0..verts.len() {
         let num = norms[i].dot(verts[i] - origin);
         let den = norms[i].dot(unit_dir);
-        if abs_f32(den) <= 1.0e-20 {
+        if den == 0.0 {
             if num < 0.0 {
                 return None;
             }
-        } else if den < 0.0 && num < lower * den {
-            lower = num / den;
-            hit_index = Some(i);
-        } else if den > 0.0 && num < upper * den {
-            upper = num / den;
+        } else {
+            let num64 = num as f64;
+            let den64 = den as f64;
+            if den < 0.0 && num64 < lower * den64 {
+                lower = num64 / den64;
+                hit_index = Some(i);
+            } else if den > 0.0 && num64 < upper * den64 {
+                upper = num64 / den64;
+            }
         }
         if upper < lower {
             return None;
@@ -338,7 +355,10 @@ fn raycast_polygon(
         Some(idx) => norms[idx],
         None => Vec2::Y,
     };
-    Some(LocalRayHit { t: lower, normal })
+    Some(LocalRayHit {
+        t: lower as f32,
+        normal,
+    })
 }
 
 fn raycast_segment(
@@ -358,20 +378,26 @@ fn raycast_segment(
     if one_sided && denom >= 0.0 {
         return None;
     }
-    if abs_f32(denom) <= 1.0e-20 {
+    if denom == 0.0 {
         return None;
     }
-    let t = normal.dot(seg.a - origin) / denom;
-    if t < 0.0 || t > max_t {
+    let t64 = (normal.dot(seg.a - origin) as f64) / (denom as f64);
+    if !(0.0..=(max_t as f64)).contains(&t64) {
         return None;
     }
-    let hit = origin + unit_dir * t;
+    let hit = Vec2::new(
+        ((origin.x as f64) + (unit_dir.x as f64) * t64) as f32,
+        ((origin.y as f64) + (unit_dir.y as f64) * t64) as f32,
+    );
     let u = (hit - seg.a).dot(e) / e_len_sq;
     if !(0.0..=1.0).contains(&u) {
         return None;
     }
     let out_n = if denom < 0.0 { normal } else { -normal };
-    Some(LocalRayHit { t, normal: out_n })
+    Some(LocalRayHit {
+        t: t64 as f32,
+        normal: out_n,
+    })
 }
 
 fn raycast_capsule(c: Capsule2d, origin: Vec2, unit_dir: Vec2, max_t: f32) -> Option<LocalRayHit> {

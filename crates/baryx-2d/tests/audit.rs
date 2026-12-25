@@ -556,6 +556,7 @@ fn hybrid_rotation_preserves_offset_com_below_local_ulp() {
             p,
             BodyDesc2d {
                 angular_velocity: 4.0,
+                is_bullet: true,
                 ..BodyDesc2d::dynamic_at(Vec2::ZERO)
             },
         )

@@ -89,6 +89,49 @@ impl World2d {
         }
         self.set_body_velocity(id, v, w)
     }
+    /// Apply a continuous scalar torque (N*m) for the next step.
+    pub fn apply_torque(&mut self, id: BodyId, torque: f32) -> Res {
+        if !torque.is_finite() {
+            return Err(PhysicsError::NonFinite);
+        }
+        let i = self.dynamic_index(id)?;
+        let next = self.bodies[i].torque + torque;
+        if !next.is_finite() {
+            return Err(PhysicsError::NonFinite);
+        }
+        self.bodies[i].torque = next;
+        self.wake_body_internal(i);
+        Ok(())
+    }
+    /// Apply an instantaneous angular impulse (N*m*s).
+    pub fn apply_angular_impulse(&mut self, id: BodyId, impulse: f32) -> Res {
+        if !impulse.is_finite() {
+            return Err(PhysicsError::NonFinite);
+        }
+        let i = self.dynamic_index(id)?;
+        let inv_i = self.bodies[i].inv_inertia;
+        let next = self.bodies[i].ang_vel + impulse * inv_i;
+        if !next.is_finite() {
+            return Err(PhysicsError::NonFinite);
+        }
+        self.bodies[i].ang_vel = flush_subnormal_f32(next);
+        self.wake_body_internal(i);
+        Ok(())
+    }
+    /// Wake a live body (and its sleeping island, if any).
+    pub fn wake_body(&mut self, id: BodyId) -> Res {
+        let i = self.body_index(id)?;
+        self.wake_body_internal(i);
+        Ok(())
+    }
+    /// Wake every sleeping body currently touching or jointed to `id`
+    /// (for example, after dynamically changing a filter or hook predicate).
+    pub fn wake_touching(&mut self, id: BodyId) -> Res {
+        let _ = self.body_index(id)?;
+        self.wake_contact_neighbors(id);
+        self.wake_joint_neighbors(id);
+        Ok(())
+    }
     fn change_flag(&mut self, id: BodyId, flag: u32, enabled: bool) -> Res {
         let i = self.dynamic_index(id)?;
         let slot = self
@@ -195,6 +238,8 @@ impl World2d {
         } else {
             1. / inertia
         };
+        let b_copy = *b;
+        self.bodies[i].max_extent = self.compute_body_max_extent(&b_copy);
         Ok(())
     }
     fn update_membership(&mut self, id: BodyId, ty: BodyType, enabled: bool) -> Res {
@@ -231,6 +276,13 @@ impl World2d {
                     }) {
                         return Err(PhysicsError::DegenerateShape);
                     }
+                    if core::iter::successors(Some(head), |s| {
+                        self.shapes.get(s.next_body_shape as usize)
+                    })
+                    .any(|s| s.one_way.is_some())
+                    {
+                        return Err(PhysicsError::InvalidParameter);
+                    }
                     self.recompute_body_mass(&mut b, head, true)?;
                 } else {
                     b.mass = 1.;
@@ -245,10 +297,24 @@ impl World2d {
                     }
                 }
             }
+            b.max_extent = self.compute_body_max_extent(&b);
         }
         self.wake_body_internal(i);
         self.wake_contact_neighbors(id);
+        self.wake_joint_neighbors(id);
+        self.unstepped_start_asleep.retain(|&idx| idx != id.index);
         self.resume_contacts();
+        for c in self.contacts.iter_mut().chain(&mut self.sleeping_contacts) {
+            if !c.retired && (c.body_a == id || c.body_b == id) {
+                if c.touching {
+                    emit_pending_end(&mut self.pending_lifecycle_events, c);
+                }
+                c.retired = true;
+                self.removals.retired = true;
+            }
+        }
+        self.compact_contacts();
+        self.pending_lifecycle_events.sort_canonical();
         self.cancel_target(id);
         self.active.retain(|&j| j != i);
         self.changed_statics.retain(|&j| j != i);
@@ -357,6 +423,7 @@ impl World2d {
                 b.sleep_next = next;
                 next = k as u32;
             }
+            self.unstepped_start_asleep.retain(|&idx| idx != k as u32);
         }
         self.bodies[root as usize].sleep_next = next;
         self.active.retain(|&k| self.bodies[k].awake);

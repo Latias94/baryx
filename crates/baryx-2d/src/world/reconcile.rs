@@ -143,6 +143,7 @@ impl World2d {
             self.wake_body_internal(i);
         }
         self.cancel_target(id);
+        let old_transform = self.bodies[i].transform;
         let b = &mut self.bodies[i];
         if moved {
             b.transform = Transform2 { p: pose.p, q };
@@ -155,7 +156,172 @@ impl World2d {
         }
         b.lin_vel = v;
         b.ang_vel = w;
+        if moved
+            && !self.bodies[i].awake
+            && self.soft_reconciled_sleeper_needs_wake(id, i, old_transform)
+        {
+            self.wake_body_internal(i);
+        }
         Ok(ReconcileOutcome::SoftReconciled)
+    }
+
+    /// Checks whether a soft-reconciled sleeping dynamic body transitioned any sensor overlap,
+    /// penetrated an existing support deeper than before (beyond `linear_slop`), or struck a new
+    /// static/sleeping collider (`M3-P1-6`).
+    fn soft_reconciled_sleeper_needs_wake(
+        &self,
+        id: BodyId,
+        bi: usize,
+        old_transform: Transform2,
+    ) -> bool {
+        let slop = self.config.linear_slop;
+        // 1. Check existing parked/active contacts & sensors incident to `id`.
+        for c in self.sleeping_contacts.iter().chain(&self.contacts) {
+            if c.retired || (c.body_a != id && c.body_b != id) {
+                continue;
+            }
+            let sa = &self.shapes[c.key.shape_a as usize];
+            let sb = &self.shapes[c.key.shape_b as usize];
+            if !sa.alive || !sb.alive {
+                continue;
+            }
+            let body_tf = |body_id: BodyId, use_old: bool| {
+                if use_old && body_id == id {
+                    old_transform
+                } else {
+                    self.bodies[body_id.index as usize].transform
+                }
+            };
+            let tf_a = compose_transform_2d(body_tf(sa.body_id, false), sa.local_transform);
+            let tf_b = compose_transform_2d(body_tf(sb.body_id, false), sb.local_transform);
+            let m = collide_shapes_2d(
+                &sa.shape,
+                tf_a,
+                &sb.shape,
+                tf_b,
+                if c.is_sensor { 0.0 } else { slop },
+            );
+            if c.is_sensor {
+                let touching = m.point_count > 0 && m.points().iter().any(|p| p.separation <= 0.0);
+                if touching != c.touching {
+                    return true;
+                }
+            } else {
+                let new_min_sep = m
+                    .points()
+                    .iter()
+                    .map(|p| p.separation)
+                    .fold(f32::INFINITY, min_f32);
+                if new_min_sep < -slop {
+                    let old_tf_a =
+                        compose_transform_2d(body_tf(sa.body_id, true), sa.local_transform);
+                    let old_tf_b =
+                        compose_transform_2d(body_tf(sb.body_id, true), sb.local_transform);
+                    let old_m = collide_shapes_2d(&sa.shape, old_tf_a, &sb.shape, old_tf_b, slop);
+                    let old_min_sep = old_m
+                        .points()
+                        .iter()
+                        .map(|p| p.separation)
+                        .fold(f32::INFINITY, min_f32);
+                    if new_min_sep < min_f32(old_min_sep - 1.0e-4, -slop) {
+                        return true;
+                    }
+                }
+            }
+        }
+        // 2. Check for new overlaps against static or sleeping bodies at the updated pose.
+        let body = &self.bodies[bi];
+        let pad = Vec2::splat(slop);
+        let has_existing = |key: ContactKey2d| {
+            self.sleeping_contacts
+                .iter()
+                .chain(&self.contacts)
+                .any(|c| !c.retired && c.key == key)
+        };
+        let mut s_id = body.first_shape;
+        while let Some(s) = self.shapes.get(s_id as usize) {
+            if !s.alive {
+                s_id = s.next_body_shape;
+                continue;
+            }
+            let tf_s = compose_transform_2d(body.transform, s.local_transform);
+            let aabb_s = s.shape.compute_aabb(tf_s);
+            let query_aabb = Aabb2::new(aabb_s.min - pad, aabb_s.max + pad);
+            let test_other = |other: u32| -> bool {
+                let o = &self.shapes[other as usize];
+                let oj = o.body_id.index as usize;
+                if !o.alive
+                    || oj == bi
+                    || (s.is_sensor && o.is_sensor)
+                    || !s.filter.matches(o.filter)
+                    || self.ignored.contains(id, o.body_id)
+                {
+                    return false;
+                }
+                let ob = &self.bodies[oj];
+                if ob.disabled || ob.quarantined || ob.awake {
+                    return false;
+                }
+                let key = ContactKey2d::new(s_id, other);
+                if has_existing(key) {
+                    return false;
+                }
+                let tf_o = compose_transform_2d(ob.transform, o.local_transform);
+                if !o.shape.compute_aabb(tf_o).intersects(query_aabb) {
+                    return false;
+                }
+                let is_sensor = s.is_sensor || o.is_sensor;
+                let m = collide_shapes_2d(
+                    &s.shape,
+                    tf_s,
+                    &o.shape,
+                    tf_o,
+                    if is_sensor { 0.0 } else { slop },
+                );
+                if is_sensor {
+                    m.point_count > 0 && m.points().iter().any(|p| p.separation <= 0.0)
+                } else {
+                    m.point_count > 0 && m.points().iter().any(|p| p.separation <= slop)
+                }
+            };
+            if self.static_bvh_dirty || self.sleeping_bvh_dirty {
+                for other in 0..self.shapes.len() {
+                    if test_other(other as u32) {
+                        return true;
+                    }
+                }
+            } else {
+                let mut hit = false;
+                self.static_bvh.query_aabb_with(
+                    query_aabb,
+                    s.filter,
+                    self.config.simd_mode,
+                    |other| {
+                        if !hit && test_other(other) {
+                            hit = true;
+                        }
+                    },
+                );
+                if hit {
+                    return true;
+                }
+                self.sleeping_bvh.query_aabb_with(
+                    query_aabb,
+                    s.filter,
+                    self.config.simd_mode,
+                    |other| {
+                        if !hit && test_other(other) {
+                            hit = true;
+                        }
+                    },
+                );
+                if hit {
+                    return true;
+                }
+            }
+            s_id = s.next_body_shape;
+        }
+        false
     }
 }
 

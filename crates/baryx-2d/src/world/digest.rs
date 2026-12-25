@@ -25,6 +25,9 @@ impl World2d {
         h.push_u64(self.step_index);
         h.push_vec2(self.gravity)?;
         if exact {
+            if self.prev_substep_h > 0.0 {
+                h.push_f32(self.prev_substep_h)?;
+            }
             self.extensions.hash(h)?;
             hash_config(h, &self.config)?;
             for pool in [&self.body_ids, &self.shape_ids, &self.joint_ids] {

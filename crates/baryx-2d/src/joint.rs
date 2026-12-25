@@ -2,7 +2,10 @@
 
 use baryx_core::solver_sets::Softness;
 use baryx_foundation::id::BodyId;
-use baryx_foundation::math::{Rot2, SymMat2, Vec2, atan2, clamp_f32, flush_subnormal_f32, max_f32};
+use baryx_foundation::math::{
+    Rot2, SymMat2, Vec2, abs_f32, atan2, clamp_f32, flush_subnormal_f32, max_f32,
+};
+use core::f32::consts::TAU;
 
 use crate::body::{BodyData2d, BodyState2d};
 
@@ -187,6 +190,121 @@ impl JointDesc2d {
             user_data: 0,
         }
     }
+
+    /// Returns `true` if this joint has an active motor drive or unresolved positional/limit
+    /// residual beyond `tol` that must keep its island awake.
+    pub(crate) fn prevents_sleep(&self, ba: &BodyData2d, bb: &BodyData2d, tol: f32) -> bool {
+        let (pa, qa) = (ba.transform.p, ba.transform.q);
+        let (pb, qb) = (bb.transform.p, bb.transform.q);
+        let tol_sq = tol * tol;
+        match self.kind {
+            JointKind2d::Revolute {
+                local_anchor_a,
+                local_anchor_b,
+                reference_angle,
+                enable_limit,
+                lower_angle,
+                upper_angle,
+                enable_motor,
+                motor_speed,
+                max_motor_torque,
+            } => {
+                let gap = (pb + qb.rotate(local_anchor_b)) - (pa + qa.rotate(local_anchor_a));
+                if gap.length_squared() > tol_sq {
+                    return true;
+                }
+                if enable_motor && motor_speed != 0.0 && max_motor_torque > 0.0 {
+                    return true;
+                }
+                if enable_limit {
+                    if lower_angle == upper_angle {
+                        if abs_f32(relative_angle_error(qa, qb, reference_angle + lower_angle))
+                            > tol
+                        {
+                            return true;
+                        }
+                    } else {
+                        let angle = relative_angle_error(qa, qb, reference_angle);
+                        let (lo, hi) = angular_limit_gaps(angle, lower_angle, upper_angle);
+                        if lo < -tol || hi < -tol {
+                            return true;
+                        }
+                    }
+                }
+                false
+            }
+            JointKind2d::Distance {
+                local_anchor_a,
+                local_anchor_b,
+                length,
+                min_length,
+                max_length,
+            } => {
+                let dist =
+                    ((pb + qb.rotate(local_anchor_b)) - (pa + qa.rotate(local_anchor_a))).length();
+                if min_length >= max_length {
+                    abs_f32(dist - length) > tol
+                } else {
+                    dist < (min_length - tol) || dist > (max_length + tol)
+                }
+            }
+            JointKind2d::Weld {
+                local_anchor_a,
+                local_anchor_b,
+                reference_angle,
+            } => {
+                let gap = (pb + qb.rotate(local_anchor_b)) - (pa + qa.rotate(local_anchor_a));
+                gap.length_squared() > tol_sq
+                    || abs_f32(relative_angle_error(qa, qb, reference_angle)) > tol
+            }
+            JointKind2d::Prismatic {
+                local_anchor_a,
+                local_anchor_b,
+                local_axis_a,
+                reference_angle,
+                enable_limit,
+                lower_translation,
+                upper_translation,
+                enable_motor,
+                motor_speed,
+                max_motor_force,
+            } => {
+                let d = (pb + qb.rotate(local_anchor_b)) - (pa + qa.rotate(local_anchor_a));
+                let axis = qa.rotate(local_axis_a).normalize_or_zero();
+                let perp = Vec2::new(-axis.y, axis.x);
+                if abs_f32(perp.dot(d)) > tol
+                    || abs_f32(relative_angle_error(qa, qb, reference_angle)) > tol
+                {
+                    return true;
+                }
+                if enable_motor && motor_speed != 0.0 && max_motor_force > 0.0 {
+                    return true;
+                }
+                if enable_limit {
+                    let trans = axis.dot(d);
+                    if trans < (lower_translation - tol) || trans > (upper_translation + tol) {
+                        return true;
+                    }
+                }
+                false
+            }
+            JointKind2d::Motor {
+                linear_offset,
+                angular_offset,
+                max_force,
+                max_torque,
+                correction_factor,
+            } => {
+                if correction_factor <= 0.0 {
+                    return false;
+                }
+                let lin_err = pb - (pa + qa.rotate(linear_offset));
+                let ang_err = abs_f32(relative_angle_error(qa, qb, angular_offset));
+                (max_force > 0.0 && lin_err.length_squared() > tol_sq)
+                    || (max_torque > 0.0 && ang_err > tol)
+            }
+        }
+    }
 }
 
 /// Flat Tier-1 POD persistent joint state indexed by `JointId.index`.
@@ -235,6 +353,7 @@ pub(crate) struct PreparedJoint2d {
     pub base_q_a: Rot2,
     pub base_q_b: Rot2,
     pub softness: Softness,
+    pub is_soft: bool,
     pub kind: JointKind2d,
     pub linear_impulse: Vec2,
     pub angular_impulse: f32,
@@ -259,9 +378,32 @@ fn relative_angle_error(q_a: Rot2, q_b: Rot2, target_angle: f32) -> f32 {
     relative_angle(q_target, q_b)
 }
 
+/// Signed distances `(above_lower, below_upper)` from angular limits `[l, u]` (supporting
+/// branch-cut straddling when `l > u`). Both values are `>= 0.0` strictly inside the allowed arc.
+#[inline(always)]
+pub(crate) fn angular_limit_gaps(x: f32, l: f32, u: f32) -> (f32, f32) {
+    let width = if l > u { (u - l) + TAU } else { u - l };
+    let mut d = x - l;
+    if d < 0.0 {
+        d += TAU;
+    }
+    if d > width && (TAU - d) < (d - width) {
+        d -= TAU;
+    }
+    (d, width - d)
+}
+
 // A unilateral cache is valid only on the side that generated its sign.
 fn active_limit(impulse: f32, value: f32, lower: f32, upper: f32) -> bool {
     lower >= upper || (value <= lower && impulse >= 0.0) || (value >= upper && impulse <= 0.0)
+}
+
+fn active_angular_limit(impulse: f32, angle: f32, lower: f32, upper: f32) -> bool {
+    if lower == upper {
+        return true;
+    }
+    let (lo, hi) = angular_limit_gaps(angle, lower, upper);
+    (lo <= 0.0 && impulse >= 0.0) || (hi <= 0.0 && impulse <= 0.0)
 }
 
 // Wide pin batches keep only unconstrained rigid revolute joints. Both the
@@ -437,7 +579,8 @@ impl PreparedJoint2d {
         let r_a0 = body_a.transform.q.rotate(loc_a - body_a.local_center);
         let r_b0 = body_b.transform.q.rotate(loc_b - body_b.local_center);
         let base_delta_c = body_b.world_center - body_a.world_center;
-        let softness = if record.desc.hertz > 0.0 {
+        let is_soft = record.desc.hertz > 0.0;
+        let softness = if is_soft {
             Softness::from_hertz_zeta(record.desc.hertz, record.desc.damping_ratio, h)
         } else {
             rigid_softness(h)
@@ -462,6 +605,7 @@ impl PreparedJoint2d {
             base_q_a: body_a.transform.q,
             base_q_b: body_b.transform.q,
             softness,
+            is_soft,
             kind: record.desc.kind,
             linear_impulse: record.linear_impulse * warm_start_scale,
             angular_impulse: record.angular_impulse * warm_start_scale,
@@ -491,7 +635,7 @@ impl PreparedJoint2d {
                 ..
             } => {
                 if !enable_limit
-                    || !active_limit(
+                    || !active_angular_limit(
                         self.limit_impulse,
                         relative_angle_error(
                             (sa.delta_rot * self.base_q_a).normalize(),
@@ -604,12 +748,13 @@ impl PreparedJoint2d {
         let mass = self.inv_mass_a + self.inv_mass_b;
         let va = sa.lin_vel + Vec2::new(-sa.ang_vel * ra.y, sa.ang_vel * ra.x);
         let vb = sb.lin_vel + Vec2::new(-sb.ang_vel * rb.y, sb.ang_vel * rb.x);
-        let soft = if use_bias {
+        let use_soft = use_bias || self.is_soft;
+        let soft = if use_soft {
             self.softness
         } else {
             Softness::RIGID
         };
-        let bias = if use_bias {
+        let bias = if use_soft {
             ((dc + rb) - ra) * (soft.mass_scale * soft.bias_rate)
         } else {
             Vec2::ZERO
@@ -671,14 +816,15 @@ impl PreparedJoint2d {
                 if enable_limit && axial_mass > 0.0 {
                     let qa = (sa.delta_rot * self.base_q_a).normalize();
                     let qb = (sb.delta_rot * self.base_q_b).normalize();
-                    let (gap, upper) = if lower_angle >= upper_angle {
+                    let (gap, upper) = if lower_angle == upper_angle {
                         (
                             relative_angle_error(qa, qb, reference_angle + lower_angle),
                             None,
                         )
                     } else {
                         let angle = relative_angle_error(qa, qb, reference_angle);
-                        (angle - lower_angle, Some(upper_angle - angle))
+                        let (lo, hi) = angular_limit_gaps(angle, lower_angle, upper_angle);
+                        (lo, Some(hi))
                     };
                     let impulse = solve_limit(
                         &mut self.limit_impulse,
@@ -688,7 +834,7 @@ impl PreparedJoint2d {
                         upper,
                         self.softness,
                         h,
-                        use_bias,
+                        use_bias || self.is_soft,
                     );
                     sa.ang_vel -= i_a * impulse;
                     sb.ang_vel += i_b * impulse;
@@ -734,7 +880,7 @@ impl PreparedJoint2d {
                     upper,
                     self.softness,
                     h,
-                    use_bias,
+                    use_bias || self.is_soft,
                 );
                 let p = axis * applied;
                 sa.lin_vel -= p * m_a;
@@ -750,7 +896,8 @@ impl PreparedJoint2d {
                 if inv_i_sum > 0.0 {
                     let axial_mass = 1.0 / inv_i_sum;
                     let cdot_ang = sb.ang_vel - sa.ang_vel;
-                    let (bias, ms, is) = if use_bias {
+                    let use_soft = use_bias || self.is_soft;
+                    let (bias, ms, is) = if use_soft {
                         let c_ang = relative_angle_error(
                             (sa.delta_rot * self.base_q_a).normalize(),
                             (sb.delta_rot * self.base_q_b).normalize(),
@@ -789,7 +936,8 @@ impl PreparedJoint2d {
                 let axis = q_a.rotate(local_axis_a).normalize_or_zero();
                 let perp = Vec2::new(-axis.y, axis.x);
                 let d = (dc + r_b) - r_a;
-                let (ms, is) = if use_bias {
+                let use_soft = use_bias || self.is_soft;
+                let (ms, is) = if use_soft {
                     (self.softness.mass_scale, self.softness.impulse_scale)
                 } else {
                     (1.0, 0.0)
@@ -800,7 +948,7 @@ impl PreparedJoint2d {
                 if inv_i_sum > 0.0 {
                     let axial_mass = 1.0 / inv_i_sum;
                     let cdot_ang = sb.ang_vel - sa.ang_vel;
-                    let bias = if use_bias {
+                    let bias = if use_soft {
                         let c_ang = relative_angle_error(
                             q_a,
                             (sb.delta_rot * self.base_q_b).normalize(),
@@ -825,7 +973,7 @@ impl PreparedJoint2d {
                     let c_perp = perp.dot(d);
                     let cdot_perp =
                         perp.dot(sb.lin_vel - sa.lin_vel) + (s2 * sb.ang_vel) - (s1 * sa.ang_vel);
-                    let bias = if use_bias {
+                    let bias = if use_soft {
                         self.softness.mass_scale * self.softness.bias_rate * c_perp
                     } else {
                         0.0
@@ -875,7 +1023,7 @@ impl PreparedJoint2d {
                             upper,
                             self.softness,
                             h,
-                            use_bias,
+                            use_soft,
                         );
                         let p = axis * dp;
                         sa.lin_vel -= p * m_a;

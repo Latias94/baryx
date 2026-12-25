@@ -89,7 +89,11 @@ impl ShapeCastHit2d {
             target_id: 0,
             subshape,
             feature: p.feature_id,
-            status: ShapeCastStatus2d::ZeroMotion,
+            status: if p.separation < 0.0 {
+                ShapeCastStatus2d::InitialOverlap
+            } else {
+                ShapeCastStatus2d::ZeroMotion
+            },
             back_face: false,
         })
     }
@@ -159,23 +163,26 @@ pub fn solve_planes_2d(planes: &[ConstraintPlane2d], velocity: Vec2, max_velocit
         return Vec2::ZERO;
     }
     let cap = max_velocity.abs();
-    let limits = [(Vec2::X, cap.x), (Vec2::Y, cap.y)];
+    let mut cap_planes = [ConstraintPlane2d::fixed(Vec2::ZERO); 4];
+    let mut cap_count = 0usize;
+    for (n, c) in [(Vec2::X, cap.x), (Vec2::Y, cap.y)] {
+        if c < f32::MAX {
+            cap_planes[cap_count] = ConstraintPlane2d {
+                normal: n,
+                offset: -c,
+            };
+            cap_planes[cap_count + 1] = ConstraintPlane2d {
+                normal: -n,
+                offset: -c,
+            };
+            cap_count += 2;
+        }
+    }
     let constraints = || {
         planes
             .iter()
             .copied()
-            .chain(limits.into_iter().flat_map(|(n, c)| {
-                [
-                    ConstraintPlane2d {
-                        normal: n,
-                        offset: -c,
-                    },
-                    ConstraintPlane2d {
-                        normal: -n,
-                        offset: -c,
-                    },
-                ]
-            }))
+            .chain(cap_planes[..cap_count].iter().copied())
             .filter_map(|p| {
                 let n = wide(p.normal);
                 let scale = max_f64(n.x.abs(), n.y.abs());
@@ -192,15 +199,36 @@ pub fn solve_planes_2d(planes: &[ConstraintPlane2d], velocity: Vec2, max_velocit
         if !v.is_finite() {
             return;
         }
-        // Allow only dot-product roundoff, then repair the residual in wide precision.
-        for (n, o) in constraints() {
-            let deficit = o - n.dot(v);
-            if deficit > 0. {
-                let magnitude = o.abs() + (n.x * v.x).abs() + (n.y * v.y).abs();
-                if deficit > 32. * f64::EPSILON * magnitude {
-                    return;
+        // Allow only dot-product roundoff, repair in wide precision, then re-verify
+        // that repairing a later constraint did not push `v` outside an earlier one.
+        let mut nudged = false;
+        for _ in 0..2 {
+            let mut repaired = false;
+            for (n, o) in constraints() {
+                let deficit = o - n.dot(v);
+                if deficit > 0. {
+                    let magnitude = o.abs() + (n.x * v.x).abs() + (n.y * v.y).abs();
+                    if deficit > 32. * f64::EPSILON * magnitude {
+                        return;
+                    }
+                    v = v.add(n.scale(deficit / n.norm2()));
+                    repaired = true;
+                    nudged = true;
                 }
-                v = v.add(n.scale(deficit / n.norm2()));
+            }
+            if !repaired {
+                break;
+            }
+        }
+        if nudged {
+            for (n, o) in constraints() {
+                let deficit = o - n.dot(v);
+                if deficit > 0. {
+                    let magnitude = o.abs() + (n.x * v.x).abs() + (n.y * v.y).abs();
+                    if deficit > 32. * f64::EPSILON * magnitude {
+                        return;
+                    }
+                }
             }
         }
         let d = v.sub(input).norm2();
@@ -223,21 +251,52 @@ pub fn solve_planes_2d(planes: &[ConstraintPlane2d], velocity: Vec2, max_velocit
             }
         }
     }
+    if !cost.is_finite() {
+        return Vec2::ZERO;
+    }
     // Nearest rounding can put a boundary solution just outside a wall.
-    // Prefer a feasible corner of its f32 rounding cell when one exists.
+    // Prefer a feasible corner of its f32 rounding cell (or 1-ULP ring) when one exists.
     let mut rounded = best.narrow().min(cap).max(-cap).flush_subnormal();
-    let feasible = |v| constraints().all(|(n, o)| n.dot(wide(v)) >= o);
+    let feasible = |v: Vec2| {
+        v.is_finite()
+            && abs_f32(v.x) <= cap.x
+            && abs_f32(v.y) <= cap.y
+            && constraints().all(|(n, o)| n.dot(wide(v)) >= o)
+    };
     if !feasible(rounded) {
-        let ends = |x| [narrow_down_f32(x), narrow_up_f32(x)];
+        let mut found = false;
         let mut error = f64::INFINITY;
-        for x in ends(best.x) {
-            for y in ends(best.y) {
+        let lo_x = narrow_down_f32(best.x);
+        let hi_x = narrow_up_f32(best.x);
+        let lo_y = narrow_down_f32(best.y);
+        let hi_y = narrow_up_f32(best.y);
+        for x in [lo_x, hi_x] {
+            for y in [lo_y, hi_y] {
                 let v = Vec2::new(x, y).flush_subnormal();
                 let diff = wide(v).sub(best).norm2();
                 if diff < error && feasible(v) {
                     rounded = v;
                     error = diff;
+                    found = true;
                 }
+            }
+        }
+        if !found {
+            let xs = [lo_x.next_down(), lo_x, hi_x, hi_x.next_up()];
+            let ys = [lo_y.next_down(), lo_y, hi_y, hi_y.next_up()];
+            for x in xs {
+                for y in ys {
+                    let v = Vec2::new(x, y).flush_subnormal();
+                    let diff = wide(v).sub(best).norm2();
+                    if diff < error && feasible(v) {
+                        rounded = v;
+                        error = diff;
+                        found = true;
+                    }
+                }
+            }
+            if !found && feasible(Vec2::ZERO) {
+                rounded = Vec2::ZERO;
             }
         }
     }

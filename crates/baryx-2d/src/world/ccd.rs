@@ -5,6 +5,19 @@ use baryx_geom2d::{
     MIN_SHAPE_THICKNESS_2D, ShapeCastHit2d, ShapeCastStatus2d, cast_relative_2d, cmp_cast_hit_2d,
 };
 #[derive(Clone, Copy, Debug)]
+pub(super) struct SensorSweepHit {
+    pub toi: f32,
+    pub moving_body: u32,
+    pub other_body: u32,
+    pub sensor_shape: ShapeId,
+    pub visitor_shape: ShapeId,
+    pub sensor_body: BodyId,
+    pub visitor_body: BodyId,
+    pub sensor_idx: u32,
+    pub visitor_idx: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
 pub(super) struct Impact {
     hit: ShapeCastHit2d,
     a: ShapeId,
@@ -212,12 +225,17 @@ impl World2d {
         hooks: Option<&dyn PhysicsHooks2d>,
     ) -> Result<(), PhysicsError> {
         let fast_thresh = max_f32(self.config.speculative_distance, self.config.linear_slop);
-        let fast_thresh_sq = fast_thresh * fast_thresh;
         let has_fast = self
             .solver_scratch
-            .awake_states
+            .dynamic_awake_bodies
             .iter()
-            .any(|st| st.delta_pos.length_squared() > fast_thresh_sq);
+            .any(|&body_idx| {
+                let i = body_idx as usize;
+                let (st, angular_travel) = self.motion(i);
+                let tip_travel = st.delta_pos.length()
+                    + min_f32(2.0, angular_travel) * self.bodies[i].max_extent;
+                tip_travel > fast_thresh
+            });
         if !self.solver_scratch.need_sweep
             && !has_fast
             && self.solver_scratch.readonly_states.len() == 1
@@ -247,9 +265,13 @@ impl World2d {
         }
         self.sweep_blocked.clear();
         self.sweep_blocked.resize(self.bodies.len(), false);
+        self.final_solid_time.clear();
+        self.final_solid_time.resize(self.bodies.len(), 1.0);
         let mut bullets = 0;
         let mut hits = core::mem::take(&mut self.sweep_hits);
         hits.clear();
+        let mut sensor_hits = core::mem::take(&mut self.sweep_sensor_hits);
+        sensor_hits.clear();
         for &id in &self.solver_scratch.dynamic_awake_bodies {
             let i = id as usize;
             let bullet = self
@@ -260,7 +282,9 @@ impl World2d {
             if !st.delta_pos.is_finite() {
                 continue;
             }
-            let fast_static = !bullet && st.delta_pos.length_squared() > fast_thresh_sq;
+            let tip_travel =
+                st.delta_pos.length() + min_f32(2.0, angular_travel) * self.bodies[i].max_extent;
+            let fast_static = !bullet && tip_travel > fast_thresh;
             if !bullet && !fast_static && self.one_way_count == 0 && kin_pad == 0. {
                 continue;
             }
@@ -286,7 +310,7 @@ impl World2d {
                 elapsed: 0.,
                 last: None,
             };
-            self.collect_impacts(i, path, &opt, &mut hits);
+            self.collect_impacts(i, path, &opt, &mut hits, Some(&mut sensor_hits));
         }
         Self::sort_hits(&mut hits);
         self.sweep_hits = hits;
@@ -308,6 +332,7 @@ impl World2d {
             let slot = decode_state_index(self.solver_scratch.body_to_encoded[i]);
             let mut st = self.solver_scratch.awake_states[slot];
             let t = hit.hit.fraction;
+            self.final_solid_time[i] = min_f32(self.final_solid_time[i], t);
             let free = st.delta_pos;
             clamp_pose(&mut st, t);
             let mut target = self.motion(j).0;
@@ -322,6 +347,7 @@ impl World2d {
                 .is_some_and(|s| s.body_type() == BodyType::Dynamic)
             {
                 self.sweep_blocked[j] = true;
+                self.final_solid_time[j] = min_f32(self.final_solid_time[j], t);
                 let enc = self.solver_scratch.body_to_encoded[j];
                 if is_dynamic_state(enc) {
                     if !hit.frozen_target {
@@ -400,49 +426,175 @@ impl World2d {
             }
         }
         if let Some(region) = region {
-            self.limit_carried_pairs(region, 2. * max_f32(dynamic_pad, kin_pad), filter, hooks)?;
+            self.limit_carried_pairs(region, kin_pad, filter, hooks)?;
         }
+        // Emit continuous pseudo-hit sensor events (`M4-P0-2`) filtered by finalized solid TOI.
+        if !sensor_hits.is_empty() {
+            sensor_hits.sort_unstable_by(|a, b| {
+                a.sensor_shape
+                    .raw()
+                    .cmp(&b.sensor_shape.raw())
+                    .then(a.visitor_shape.raw().cmp(&b.visitor_shape.raw()))
+                    .then(a.toi.to_bits().cmp(&b.toi.to_bits()))
+            });
+            sensor_hits.dedup_by(|b, a| {
+                a.sensor_shape == b.sensor_shape && a.visitor_shape == b.visitor_shape
+            });
+            sensor_hits.sort_unstable_by(|a, b| {
+                a.toi
+                    .to_bits()
+                    .cmp(&b.toi.to_bits())
+                    .then(a.sensor_shape.raw().cmp(&b.sensor_shape.raw()))
+                    .then(a.visitor_shape.raw().cmp(&b.visitor_shape.raw()))
+            });
+            for sh in &sensor_hits {
+                let solid_limit = min_f32(
+                    self.final_solid_time[sh.moving_body as usize],
+                    self.final_solid_time[sh.other_body as usize],
+                );
+                if sh.toi >= solid_limit {
+                    continue;
+                }
+                let key = ContactKey2d::new(sh.sensor_idx, sh.visitor_idx);
+                if self
+                    .contacts
+                    .binary_search_by_key(&key, |c| c.key)
+                    .is_ok_and(|idx| self.contacts[idx].touching)
+                {
+                    continue;
+                }
+                let end_tf = |shape_idx: u32| {
+                    let s = &self.shapes[shape_idx as usize];
+                    let bi = s.body_id.index as usize;
+                    let b = &self.bodies[bi];
+                    let st = self.motion(bi).0;
+                    let q = (st.delta_rot * b.transform.q).normalize() * s.local_transform.q;
+                    Transform2 {
+                        p: b.world_center + st.delta_pos + q.rotate(arm(s, b)),
+                        q,
+                    }
+                };
+                let ss = &self.shapes[sh.sensor_idx as usize];
+                let sv = &self.shapes[sh.visitor_idx as usize];
+                let end_m = collide_shapes_2d(
+                    &ss.shape,
+                    end_tf(sh.sensor_idx),
+                    &sv.shape,
+                    end_tf(sh.visitor_idx),
+                    0.0,
+                );
+                let end_touching =
+                    end_m.point_count > 0 && end_m.points().iter().any(|p| p.separation <= 0.0);
+                if !end_touching {
+                    self.events.sensors.push(SensorEvent {
+                        sensor_shape: sh.sensor_shape,
+                        visitor_shape: sh.visitor_shape,
+                        sensor_body: sh.sensor_body,
+                        visitor_body: sh.visitor_body,
+                        entered: true,
+                    });
+                    self.events.sensors.push(SensorEvent {
+                        sensor_shape: sh.sensor_shape,
+                        visitor_shape: sh.visitor_shape,
+                        sensor_body: sh.sensor_body,
+                        visitor_body: sh.visitor_body,
+                        entered: false,
+                    });
+                }
+            }
+        }
+        self.sweep_sensor_hits = sensor_hits;
         Ok(())
     }
 
     // Motion of a prescribed support can close a whole chain of gaps after
     // the discrete rows were built. Limit excess *normal* displacement at
-    // the proposed poses, distributing it by inverse mass. No second impulse
-    // or truncation of the bodies' tangential motion is needed.
+    // the proposed poses, distributing it by inverse mass, using per-pair
+    // swept bounds and static-wall containment (`M4-P1-1`).
     fn limit_carried_pairs(
         &mut self,
         region: Aabb2,
-        pad: f32,
+        kin_pad: f32,
         filter: &dyn PureParallelContactFilter,
         hooks: Option<&dyn PhysicsHooks2d>,
     ) -> Result<(), PhysicsError> {
         let mut pairs = core::mem::take(&mut self.candidate_pairs);
         let base = pairs.len();
-        let pad = Vec2::splat(pad);
+        let spec_pad = Vec2::splat(max_f32(
+            self.config.speculative_distance,
+            self.config.linear_slop,
+        ));
+        // Compute local carried pad ONLY over non-bullet shapes near `region` so distant
+        // bullets never bloat queries into O(N^2) all-pairs (`M4-P1-1`).
+        let mut local_pad = kin_pad;
+        let rough_region = Aabb2::new(
+            region.min - Vec2::splat(kin_pad) - spec_pad,
+            region.max + Vec2::splat(kin_pad) + spec_pad,
+        );
+        for leaf in &self.awake_leaves_scratch {
+            let s = &self.shapes[leaf.leaf_id as usize];
+            if s.is_sensor || s.one_way.is_some() {
+                continue;
+            }
+            let bi = s.body_id.index as usize;
+            if self
+                .body_slots
+                .get(bi)
+                .is_some_and(|slot| slot.flags() & body_flags::IS_BULLET != 0)
+            {
+                continue;
+            }
+            let (st, travel) = self.motion(bi);
+            let swept = bounds(s.aabb, self.bodies[bi].world_center, st.delta_pos, travel);
+            if rough_region.intersects(swept) {
+                let p = st.delta_pos.length()
+                    + min_f32(travel, 2.0) * radius(s.aabb, self.bodies[bi].world_center);
+                local_pad = max_f32(local_pad, p);
+            }
+        }
+        let query_pad = Vec2::splat(local_pad) + spec_pad;
+        let active_region = Aabb2::new(region.min - query_pad, region.max + query_pad);
+
         for leaf in &self.awake_leaves_scratch {
             let a = leaf.leaf_id;
             let sa = &self.shapes[a as usize];
             if sa.is_sensor || sa.one_way.is_some() {
                 continue;
             }
-            let area = Aabb2::new(leaf.bounds.min - pad, leaf.bounds.max + pad);
-            if !region.intersects(area) {
+            let bi_a = sa.body_id.index as usize;
+            if self
+                .body_slots
+                .get(bi_a)
+                .is_some_and(|slot| slot.flags() & body_flags::IS_BULLET != 0)
+            {
                 continue;
             }
+            let (st_a, travel_a) = self.motion(bi_a);
+            let swept_a = bounds(
+                sa.aabb,
+                self.bodies[bi_a].world_center,
+                st_a.delta_pos,
+                travel_a,
+            );
+            let swept_a_pad = Aabb2::new(swept_a.min - spec_pad, swept_a.max + spec_pad);
+            if !active_region.intersects(swept_a_pad) {
+                continue;
+            }
+            let search_a = Aabb2::new(swept_a_pad.min - query_pad, swept_a_pad.max + query_pad);
             self.awake_bvh
-                .query_aabb_with(area, sa.filter, self.config.simd_mode, |b| {
+                .query_aabb_with(search_a, sa.filter, self.config.simd_mode, |b| {
                     if a >= b {
                         return;
                     }
                     let sb = &self.shapes[b as usize];
+                    let bi_b = sb.body_id.index as usize;
                     let key = ContactKey2d::new(a, b);
                     if sb.is_sensor
-                        || [sa, sb].iter().any(|s| {
-                            self.body_slots
-                                .get(s.body_id.index as usize)
-                                .is_some_and(|slot| slot.flags() & body_flags::IS_BULLET != 0)
-                        })
                         || sb.one_way.is_some()
+                        || self
+                            .body_slots
+                            .get(bi_b)
+                            .is_some_and(|slot| slot.flags() & body_flags::IS_BULLET != 0)
                         || self.allowed_pair(key, filter).is_none()
                     {
                         return;
@@ -450,10 +602,54 @@ impl World2d {
                     if hooks.is_some() && self.disabled_pairs.binary_search(&key).is_ok() {
                         return;
                     }
+                    let (st_b, travel_b) = self.motion(bi_b);
+                    let swept_b = bounds(
+                        sb.aabb,
+                        self.bodies[bi_b].world_center,
+                        st_b.delta_pos,
+                        travel_b,
+                    );
+                    if !swept_a_pad.intersects(swept_b) {
+                        return;
+                    }
                     pairs.push((a, b));
                 });
+            // Static-wall crusher containment: include static walls overlapping a carried dynamic
+            // body's swept bounds so kinematic pistons cannot shove boxes through static walls.
+            if is_dynamic_state(self.solver_scratch.body_to_encoded[bi_a]) {
+                self.static_bvh.query_aabb_with(
+                    swept_a_pad,
+                    sa.filter,
+                    self.config.simd_mode,
+                    |b| {
+                        let sb = &self.shapes[b as usize];
+                        let key = ContactKey2d::new(a, b);
+                        if sb.is_sensor
+                            || sb.one_way.is_some()
+                            || !swept_a_pad.intersects(sb.aabb)
+                            || self.allowed_pair(key, filter).is_none()
+                        {
+                            return;
+                        }
+                        if hooks.is_some() && self.disabled_pairs.binary_search(&key).is_ok() {
+                            return;
+                        }
+                        pairs.push((key.shape_a, key.shape_b));
+                    },
+                );
+            }
         }
         pairs[base..].sort_unstable();
+        if pairs.len() > base {
+            let mut write = base + 1;
+            for read in (base + 1)..pairs.len() {
+                if pairs[read] != pairs[write - 1] {
+                    pairs[write] = pairs[read];
+                    write += 1;
+                }
+            }
+            pairs.truncate(write);
+        }
         if let Some(hooks) = hooks {
             for &(a, b) in &pairs[base..] {
                 let sa = &self.shapes[a as usize];
@@ -494,54 +690,69 @@ impl World2d {
         }
         for _ in 0..8 {
             let mut worst = 0.;
-            for &(a, b) in &pairs[base..] {
-                if hooks.is_some()
-                    && self
-                        .disabled_pairs
-                        .binary_search(&ContactKey2d::new(a, b))
-                        .is_ok()
-                {
-                    continue;
-                }
-                let (sa, sb) = (&self.shapes[a as usize], &self.shapes[b as usize]);
-                let pose = |s: &ShapeRecord2d| {
-                    let i = s.body_id.index as usize;
-                    let body = &self.bodies[i];
-                    let st = self.motion(i).0;
-                    let q = st.delta_rot * body.transform.q * s.local_transform.q;
-                    let tf = Transform2 {
-                        p: body.world_center + st.delta_pos + q.rotate(arm(s, body)),
-                        q,
-                    };
-                    (tf, self.solver_scratch.body_to_encoded[i], body.inv_mass)
-                };
-                let (ta, i, ma) = pose(sa);
-                let (tb, j, mb) = pose(sb);
-                if ma + mb == 0.
-                    || !sa
-                        .shape
-                        .compute_aabb(ta)
-                        .intersects(sb.shape.compute_aabb(tb))
-                {
-                    continue;
-                }
-                let patch = collide_shapes_2d(&sa.shape, ta, &sb.shape, tb, 0.);
-                let depth = patch
-                    .points()
-                    .iter()
-                    .map(|p| -p.separation)
-                    .fold(0., max_f32);
-                let excess =
-                    depth - penetration_budget(&sa.shape, &sb.shape, self.config.linear_slop);
-                if excess > 0. {
-                    worst = max_f32(worst, excess);
-                    let shift = patch.normal * (excess / (ma + mb));
-                    let states = &mut self.solver_scratch.awake_states;
-                    if is_dynamic_state(i) {
-                        states[decode_state_index(i)].delta_pos -= shift * ma;
+            // Solve movable pairs first, then static-wall containment pairs last so static world
+            // geometry always acts as an impenetrable boundary under kinematic crushes (`M4-P1-1`).
+            for static_pass in [false, true] {
+                for &(a, b) in &pairs[base..] {
+                    if hooks.is_some()
+                        && self
+                            .disabled_pairs
+                            .binary_search(&ContactKey2d::new(a, b))
+                            .is_ok()
+                    {
+                        continue;
                     }
-                    if is_dynamic_state(j) {
-                        states[decode_state_index(j)].delta_pos += shift * mb;
+                    let (sa, sb) = (&self.shapes[a as usize], &self.shapes[b as usize]);
+                    let has_static = self
+                        .body_slots
+                        .get(sa.body_id.index as usize)
+                        .is_some_and(|s| s.body_type() == BodyType::Static)
+                        || self
+                            .body_slots
+                            .get(sb.body_id.index as usize)
+                            .is_some_and(|s| s.body_type() == BodyType::Static);
+                    if has_static != static_pass {
+                        continue;
+                    }
+                    let pose = |s: &ShapeRecord2d| {
+                        let i = s.body_id.index as usize;
+                        let body = &self.bodies[i];
+                        let st = self.motion(i).0;
+                        let q = st.delta_rot * body.transform.q * s.local_transform.q;
+                        let tf = Transform2 {
+                            p: body.world_center + st.delta_pos + q.rotate(arm(s, body)),
+                            q,
+                        };
+                        (tf, self.solver_scratch.body_to_encoded[i], body.inv_mass)
+                    };
+                    let (ta, i, ma) = pose(sa);
+                    let (tb, j, mb) = pose(sb);
+                    if ma + mb == 0.
+                        || !sa
+                            .shape
+                            .compute_aabb(ta)
+                            .intersects(sb.shape.compute_aabb(tb))
+                    {
+                        continue;
+                    }
+                    let patch = collide_shapes_2d(&sa.shape, ta, &sb.shape, tb, 0.);
+                    let depth = patch
+                        .points()
+                        .iter()
+                        .map(|p| -p.separation)
+                        .fold(0., max_f32);
+                    let excess =
+                        depth - penetration_budget(&sa.shape, &sb.shape, self.config.linear_slop);
+                    if excess > 0. {
+                        worst = max_f32(worst, excess);
+                        let shift = patch.normal * (excess / (ma + mb));
+                        let states = &mut self.solver_scratch.awake_states;
+                        if is_dynamic_state(i) {
+                            states[decode_state_index(i)].delta_pos -= shift * ma;
+                        }
+                        if is_dynamic_state(j) {
+                            states[decode_state_index(j)].delta_pos += shift * mb;
+                        }
                     }
                 }
             }
@@ -628,13 +839,17 @@ impl World2d {
         path: Motion,
         opt: &SweepOptions<'_>,
         hits: &mut Vec<Impact>,
+        mut sensor_hits: Option<&mut Vec<SensorSweepHit>>,
     ) {
         let body = self.bodies[idx];
         let mut cursor = body.first_shape;
         while let Some(moving) = self.shapes.get(cursor as usize) {
             let id = cursor;
             cursor = moving.next_body_shape;
-            if !moving.alive || moving.is_sensor {
+            if !moving.alive {
+                continue;
+            }
+            if moving.is_sensor && (sensor_hits.is_none() || (!opt.bullet && !opt.fast_static)) {
                 continue;
             }
             let sweep = path.fixture(id, moving, &body);
@@ -644,13 +859,8 @@ impl World2d {
                 path.delta,
                 opt.angular_travel,
             );
-            let mut visit = |other| {
-                if let Some(hit) = self.fixture_impact(sweep, other, opt) {
-                    hits.push(hit)
-                }
-            };
-            let mut query = |id| {
-                let candidate = &self.shapes[id as usize];
+            let mut query = |other| {
+                let candidate = &self.shapes[other as usize];
                 let i = candidate.body_id.index as usize;
                 let st = self.motion(i).0;
                 let q = st.delta_rot * self.bodies[i].transform.q * candidate.local_transform.q;
@@ -665,7 +875,21 @@ impl World2d {
                 {
                     return;
                 }
-                visit(id);
+                if moving.is_sensor ^ candidate.is_sensor {
+                    if let Some(sh_out) = sensor_hits.as_deref_mut()
+                        && (opt.bullet || opt.fast_static)
+                        && let Some(sh) = self.sensor_sweep_hit(idx, sweep, other, opt)
+                    {
+                        sh_out.push(sh);
+                    }
+                    return;
+                }
+                if moving.is_sensor {
+                    return;
+                }
+                if let Some(hit) = self.fixture_impact(sweep, other, opt) {
+                    hits.push(hit);
+                }
             };
             if opt.bullet || opt.fast_static || self.one_way_count != 0 {
                 self.static_bvh.query_aabb_with(
@@ -690,6 +914,76 @@ impl World2d {
                 query,
             );
         }
+    }
+
+    fn sensor_sweep_hit(
+        &self,
+        moving_body: usize,
+        sweep: FixtureSweep,
+        other: u32,
+        opt: &SweepOptions<'_>,
+    ) -> Option<SensorSweepHit> {
+        let moving = &self.shapes[sweep.id as usize];
+        let target = &self.shapes[other as usize];
+        let ti = target.body_id.index as usize;
+        if target.body_id == moving.body_id || moving.is_sensor == target.is_sensor {
+            return None;
+        }
+        let key = ContactKey2d::new(sweep.id, other);
+        let (sid_a, sid_b) = self.allowed_pair(key, opt.filter)?;
+        let (motion, _) = self.motion(ti);
+        let tb = &self.bodies[ti];
+        let target_arm = arm(target, tb);
+        let q = tb.transform.q * target.local_transform.q;
+        let rel = sweep.delta - motion.delta_pos;
+        let relative_center = DVec2::new(
+            tb.world_center.x as f64 - sweep.pivot.p.x as f64,
+            tb.world_center.y as f64 - sweep.pivot.p.y as f64,
+        );
+        let hit = cast_relative_2d(
+            &moving.shape,
+            sweep.pivot,
+            sweep.offset,
+            rel,
+            sweep.angle,
+            &target.shape,
+            relative_center,
+            q,
+            target_arm,
+            motion.signed_angle,
+            1.0,
+            64,
+        )?;
+        if hit.status != ShapeCastStatus2d::Hit || hit.fraction >= 1.0 {
+            return None;
+        }
+        let (sensor_idx, visitor_idx, sensor_shape, visitor_shape, sensor_body, visitor_body) =
+            if moving.is_sensor {
+                let (sm, st) = if sweep.id == key.shape_a {
+                    (sid_a, sid_b)
+                } else {
+                    (sid_b, sid_a)
+                };
+                (sweep.id, other, sm, st, moving.body_id, target.body_id)
+            } else {
+                let (st, sm) = if other == key.shape_a {
+                    (sid_a, sid_b)
+                } else {
+                    (sid_b, sid_a)
+                };
+                (other, sweep.id, st, sm, target.body_id, moving.body_id)
+            };
+        Some(SensorSweepHit {
+            toi: hit.fraction,
+            moving_body: moving_body as u32,
+            other_body: ti as u32,
+            sensor_shape,
+            visitor_shape,
+            sensor_body,
+            visitor_body,
+            sensor_idx,
+            visitor_idx,
+        })
     }
 
     // A moving support may carry us into another obstacle. Sweep that
@@ -735,7 +1029,7 @@ impl World2d {
             };
             let mut hits = core::mem::take(&mut self.sweep_followups);
             hits.clear();
-            self.collect_impacts(i, path, opt, &mut hits);
+            self.collect_impacts(i, path, opt, &mut hits, None);
             Self::sort_hits(&mut hits);
             self.sweep_followups = hits;
             let mut best = None;
