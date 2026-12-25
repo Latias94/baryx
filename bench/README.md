@@ -94,6 +94,30 @@ a threaded host. A local pass covers only the verified host backends.
 | **D10 — Far Chunk Raycast** | 50 km ray distinguishing `1 mm`-spaced surfaces across `>= 200` chunks (incl. negative coords & ties): error `<= 0.25 mm`. |
 | **D11 — Miri Soundness** | `cargo +nightly miri` passes mini-step solver, duplicate-index rejection, static dummy lanes, and concurrent batch scatter. |
 
+## Extension & v0.4 Stability-Gated Benchmarks (`--suite extensions`)
+
+Run `cargo run --locked --release --manifest-path bench/Cargo.toml -- --suite extensions [--scale quick|full] [--extension ID ...] [--json]`.
+Every simulation workload enforces steady-state zero heap allocations (`peak_calls == 0`, except offline cooking/codec workloads `E9`, `E10`, and `V1`) and physical stability bounds before timing numbers qualify.
+
+| ID | Workload | Stability & Quality Gate |
+| --- | --- | --- |
+| **E1** | `CharacterVirtual3d` Crowd (stairs, ramp, moving platform) | Stair climb `> 0.45 m`, ramp rise `> 0.15 m`, penetration `< 10 mm`, platform drift `< 25 mm`, `0` steady-state allocs. |
+| **E2** | Mixed Vehicle Fleet (wheeled + motorcycle + tracked on heightfield) | All wheels grounded & loaded, upright `> 0.8`, bounded slip & KE, `0` steady-state allocs. |
+| **E3** | `RagdollPool3d` Dynamic + ActiveDrive Humanoids | Anchor error `< 50 mm`, active elbow tracks target vs passive fall, `0` steady-state allocs. |
+| **E4** | XPBD Cloth Sheets under Wind | Max edge strain `< 5%`, bounded dihedral bend, visible wind sway, `0` steady-state allocs. |
+| **E5** | Volumetric Tetrahedral Soft Bodies | Volume drift `< 2%`, `0` inverted tets, rebound `> 0.5 m/s`, `0` steady-state allocs. |
+| **E6** | Two-Way Rigid-Soft Coupling + Rollback | Rebound/impulse/deflection verified, penetration `< 30 mm`, `0` replay mismatches, `0` allocs. |
+| **E7** | Multi-Shape 3D Buoyancy & Fluid Drag | Draft error `< 2%`, zero passive drag energy gain, `0` steady-state allocs. |
+| **E8** | Multi-Span Breakable Bridge + Rollback | Compressive impact precedes breaks, deterministic replay tick & events, `0` steady-state allocs. |
+| **E9** | Offline `baryx-vhacd` Voxel Decomposition | `>= 90%` concavity reduction across corpus, bit-identical repeated cooks. |
+| **E10** | `BARYXWLD` Binary State Codec & Forked Replay | `0` re-encode diff bytes, `0` replay mismatches after decode, positive MiB/s throughput. |
+| **E11** | Anime Hair & Multi-Layer Pleated Skirt (`soft::anime_secondary_motion`) | `LocalSpaceConfig3d` sprint + spin + high kick, `TaperedCapsule` body proxies, 2-layer `cloth_anisotropic` + `VertexWeightMap3d` multilayer self-collision, Cosserat twin-tails (`gravity_preload_factor` + `AngleLimit3d`): body penetration `<= 2 mm`, strand stretch `< 2%`, `0` replay mismatches, `0` steady-state allocs. |
+| **E12** | Vehicle v0.4 Pacejka / Aero / ABS + Heavy-on-Light Rubble (`controllers::vehicle_v04`) | `PacejkaTireParams`, `AeroSettings` (downforce load delta `> 1,500 N` at speed), `AbsTcsEscAssist` hooks, `load_sensitivity`/`pneumatic_trail`, `rubble_mass_ratio_threshold` over dynamic rubble: no chassis sink (`y in (0.45, 1.35)`), finite wheels, `0` replay mismatches, `0` steady-state allocs. |
+| **E13** | Active `PhysicsControl` Ragdoll + RNEA Gravity Comp + Multibody IK (`controllers::active_ragdoll_v04`) | Humanoid `ArticulatedRagdoll3d` + `PhysicsControlSettings3d` (World-Space + Parent-Space PD + native RNEA `gravity_compensation` / `feedforward_tau`) + two-handed `ClosedLoopJoint3d` + fixed 3-link arm sag `< 1 mm` + `solve_ik_target` error `< 1 mm`, pivot sep `< 20 mm`, `0` replay mismatches, `0` steady-state allocs. |
+| **E14** | Reelback Deep Rollback Ring (`rigid::deep_rollback`) | `World3d` with `reserve_rollback_capacity(..., 36)` holding `36` live `World3dSnapshot` slots under continuous sleep/wake churn + capture/restore/replay cycles: `0` `CapacityExceeded`, `0` replay mismatches, `0` steady-state allocs. |
+| **E15** | Core v0.4 Rigid / Joint / Explosion Showcase (`rigid::core_v04_showcase`) | 3D 5-ball Newton's cradle (`enable_restitution_propagation`, transfer `>= 90%`), `PathConstraintPathHermite3d` coaster (`< 5 mm` error), `TaperedCylinder3d` + `OffsetCenterOfMassShape3d` roly-poly recovery (`up.y > 0.95`), occluded `explode_3d`, and 2D `WheelJoint2d` + `Chain2d` hill climb: `0` replay mismatches, `0` steady-state allocs. |
+| **V1** | `baryx-vhacd` `MeshCut` vs `Voxel` Quality & Through-Hole Gate (`vhacd::meshcut_quality_gate`) | Hollow torus + doorway arch corpus: `FastSimdSat` tier (`V, F, E <= 128`), `0` false ray hits through holes, `MeshCut` volume bloat strictly below `Voxel`, and exact `CookedCompoundBlob` roundtrip. |
+
 ## Cross-Engine Differential Oracle (`--diff-oracle`)
 
 `physics-compare --diff-oracle` runs deterministic SplitMix64-seeded randomized 3D and 2D physics

@@ -1,6 +1,10 @@
 use super::*;
 use baryx::foundation::math::sin_cos;
-use baryx_vhacd::{VhacdOutput, VhacdParams, decompose_mesh};
+use baryx::geom3d::{
+    ConvexHull3d, HullDispatchTier, MAX_FAST_HULL_EDGES, MAX_FAST_HULL_FACES,
+    MAX_FAST_HULL_VERTICES, raycast_shape_3d,
+};
+use baryx_vhacd::{CookedCompoundBlob, DecomposeMode, VhacdOutput, VhacdParams, decompose_mesh};
 use std::f32::consts::TAU;
 
 #[derive(Default)]
@@ -139,4 +143,234 @@ pub(super) fn cook(scale: Scale) -> ExtensionRecord {
     metrics.push(("min_unsplit_concavity", baseline));
     metrics.push(("max_hulls", peak_hulls as f64));
     m.finish("E9", true, metrics)
+}
+
+impl Mesh {
+    fn block_f32(&mut self, lo: [f32; 3], hi: [f32; 3]) {
+        let base = self.vertices.len() as u32;
+        for i in 0..8 {
+            let coord = |k: usize| if i & (1 << k) == 0 { lo[k] } else { hi[k] };
+            self.vertices.push(Vec3::new(coord(0), coord(1), coord(2)));
+        }
+        for [a, b, c, d] in [
+            [0, 4, 6, 2],
+            [1, 3, 7, 5],
+            [0, 1, 5, 4],
+            [2, 6, 7, 3],
+            [0, 2, 3, 1],
+            [4, 5, 7, 6],
+        ] {
+            self.triangles.extend([
+                [base + a, base + b, base + c],
+                [base + a, base + c, base + d],
+            ]);
+        }
+    }
+
+    fn signed_volume(&self) -> f64 {
+        let mut sum = 0.0;
+        for &[i0, i1, i2] in &self.triangles {
+            let a = DVec3::from(self.vertices[i0 as usize]);
+            let b = DVec3::from(self.vertices[i1 as usize]);
+            let c = DVec3::from(self.vertices[i2 as usize]);
+            sum += a.dot(b.cross(c));
+        }
+        (sum / 6.0).abs()
+    }
+
+    fn doorway_arch() -> (Self, f64) {
+        let mut m = Self::default();
+        m.block_f32([0.0, 0.0, 0.0], [0.45, 4.7, 0.9]);
+        m.block_f32([4.55, 0.0, 0.0], [5.0, 4.7, 0.9]);
+        m.block_f32([0.45, 4.25, 0.0], [4.55, 4.7, 0.9]);
+        let exact = 2.0 * (0.45 * 4.7 * 0.9) + (4.1 * 0.45 * 0.9);
+        (m, exact)
+    }
+
+    fn hollow_torus(major_r: f32, minor_r: f32, major_seg: u32, minor_seg: u32) -> (Self, f64) {
+        let mut m = Self::default();
+        for i in 0..minor_seg {
+            let (s, c) = sin_cos(TAU * i as f32 / minor_seg as f32);
+            let r = major_r + minor_r * c;
+            let z = minor_r * s;
+            for j in 0..major_seg {
+                let (y, x) = sin_cos(TAU * j as f32 / major_seg as f32);
+                m.vertices.push(Vec3::new(x * r, y * r, z));
+                let k = (i + 1) % minor_seg;
+                let l = (j + 1) % major_seg;
+                m.triangles
+                    .push([i * major_seg + j, i * major_seg + l, k * major_seg + j]);
+                m.triangles
+                    .push([k * major_seg + j, i * major_seg + l, k * major_seg + l]);
+            }
+        }
+        let vol = m.signed_volume();
+        (m, vol)
+    }
+}
+
+fn hulls_identical(a: &[ConvexHull3d], b: &[ConvexHull3d]) -> bool {
+    let bits = |v: &Vec3| [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()];
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| {
+            x.vertices()
+                .iter()
+                .map(bits)
+                .eq(y.vertices().iter().map(bits))
+                && x.faces() == y.faces()
+                && x.half_edges() == y.half_edges()
+                && x.unit_mass() == y.unit_mass()
+        })
+}
+
+fn all_fast_simd_sat(hulls: &[ConvexHull3d]) -> bool {
+    !hulls.is_empty()
+        && hulls.iter().all(|h| {
+            h.tier() == HullDispatchTier::FastSimdSat
+                && h.vertices().len() <= MAX_FAST_HULL_VERTICES
+                && h.faces().len() <= MAX_FAST_HULL_FACES
+                && h.half_edges().len() / 2 <= MAX_FAST_HULL_EDGES
+        })
+}
+
+fn ray_hits_any(hulls: &[ConvexHull3d], origin: Vec3, dir: Vec3, max_t: f32) -> bool {
+    let ray = Ray3d { origin, dir, max_t };
+    hulls.iter().any(|h| {
+        raycast_shape_3d(
+            &Shape3d::ConvexHull(h.clone().into()),
+            Transform3::IDENTITY,
+            ray,
+            SimdMode::Scalar4,
+        )
+        .is_some()
+    })
+}
+
+pub(super) fn meshcut_quality_gate(scale: Scale) -> ExtensionRecord {
+    let (torus, torus_vol) = Mesh::hollow_torus(
+        2.0,
+        0.65,
+        scale.size(16, 24) as u32,
+        scale.size(10, 14) as u32,
+    );
+    let (arch, arch_vol) = Mesh::doorway_arch();
+
+    let torus_voxel_params = VhacdParams {
+        mode: DecomposeMode::Voxel,
+        resolution: scale.size(16, 20) as u32,
+        max_convex_hulls: 16,
+        enforce_fast_sat_tier: true,
+        ..Default::default()
+    };
+    let torus_cut_params = VhacdParams {
+        mode: DecomposeMode::MeshCut,
+        max_convex_hulls: 16,
+        hausdorff_threshold: 0.04,
+        enforce_fast_sat_tier: true,
+        ..Default::default()
+    };
+    let arch_voxel_params = VhacdParams {
+        mode: DecomposeMode::Voxel,
+        resolution: 16,
+        max_convex_hulls: 8,
+        enforce_fast_sat_tier: true,
+        ..Default::default()
+    };
+    let arch_cut_params = VhacdParams {
+        mode: DecomposeMode::MeshCut,
+        max_convex_hulls: 8,
+        hausdorff_threshold: 0.03,
+        enforce_fast_sat_tier: true,
+        ..Default::default()
+    };
+
+    let torus_voxel = torus.decompose(&torus_voxel_params);
+    let arch_voxel = arch.decompose(&arch_voxel_params);
+    let torus_cut_ref = torus.decompose(&torus_cut_params);
+    let arch_cut_ref = arch.decompose(&arch_cut_params);
+
+    let mut m = Meter::default();
+    let repeats = scale.size(2, 4);
+    for _ in 0..repeats {
+        let t_cut = m.sample(|| torus.decompose(&torus_cut_params));
+        m.check(identical(&torus_cut_ref, &t_cut));
+        let a_cut = m.sample(|| arch.decompose(&arch_cut_params));
+        m.check(identical(&arch_cut_ref, &a_cut));
+    }
+
+    let mut false_hits = 0usize;
+    for offset in [
+        Vec3::ZERO,
+        Vec3::new(0.4, 0.0, 0.0),
+        Vec3::new(-0.4, 0.0, 0.0),
+        Vec3::new(0.0, 0.4, 0.0),
+        Vec3::new(0.0, -0.4, 0.0),
+    ] {
+        let origin = offset + Vec3::new(0.0, 0.0, -3.0);
+        false_hits += usize::from(ray_hits_any(&torus_voxel.hulls, origin, Vec3::Z, 6.0));
+        false_hits += usize::from(ray_hits_any(&torus_cut_ref.hulls, origin, Vec3::Z, 6.0));
+    }
+    for x in [1.2_f32, 2.5, 3.8] {
+        for y in [0.5_f32, 2.0, 3.5] {
+            let origin = Vec3::new(x, y, -2.0);
+            false_hits += usize::from(ray_hits_any(&arch_voxel.hulls, origin, Vec3::Z, 4.0));
+            false_hits += usize::from(ray_hits_any(&arch_cut_ref.hulls, origin, Vec3::Z, 4.0));
+        }
+    }
+    let solid_hits_ok = ray_hits_any(
+        &torus_cut_ref.hulls,
+        Vec3::new(2.0, 0.0, -3.0),
+        Vec3::Z,
+        6.0,
+    ) && ray_hits_any(
+        &arch_cut_ref.hulls,
+        Vec3::new(0.25, 2.0, -2.0),
+        Vec3::Z,
+        4.0,
+    ) && ray_hits_any(
+        &arch_cut_ref.hulls,
+        Vec3::new(2.5, 4.45, -2.0),
+        Vec3::Z,
+        4.0,
+    );
+
+    let fast_sat_ok = all_fast_simd_sat(&torus_voxel.hulls)
+        && all_fast_simd_sat(&torus_cut_ref.hulls)
+        && all_fast_simd_sat(&arch_voxel.hulls)
+        && all_fast_simd_sat(&arch_cut_ref.hulls);
+
+    let torus_voxel_bloat = torus_voxel.total_volume / torus_vol;
+    let torus_cut_bloat = torus_cut_ref.total_volume / torus_vol;
+    let arch_voxel_bloat = arch_voxel.total_volume / arch_vol;
+    let arch_cut_bloat = arch_cut_ref.total_volume / arch_vol;
+
+    let torus_blob = CookedCompoundBlob::encode(&torus_cut_ref).unwrap();
+    let torus_rt = torus_blob.decode().unwrap();
+    let arch_blob = CookedCompoundBlob::encode(&arch_cut_ref).unwrap();
+    let arch_rt = arch_blob.decode().unwrap();
+    let blob_roundtrip_ok = hulls_identical(&torus_cut_ref.hulls, &torus_rt.hulls)
+        && hulls_identical(&arch_cut_ref.hulls, &arch_rt.hulls);
+
+    let passed = false_hits == 0
+        && solid_hits_ok
+        && fast_sat_ok
+        && blob_roundtrip_ok
+        && torus_cut_bloat < torus_voxel_bloat
+        && arch_cut_bloat < arch_voxel_bloat;
+
+    m.finish(
+        "V1",
+        passed,
+        vec![
+            ("torus_meshcut_bloat", torus_cut_bloat),
+            ("torus_voxel_bloat", torus_voxel_bloat),
+            ("arch_meshcut_bloat", arch_cut_bloat),
+            ("arch_voxel_bloat", arch_voxel_bloat),
+            ("false_hole_hits", false_hits as f64),
+            ("fast_sat_ok", f64::from(u8::from(fast_sat_ok))),
+            ("blob_roundtrip_ok", f64::from(u8::from(blob_roundtrip_ok))),
+            ("torus_hulls", torus_cut_ref.hulls.len() as f64),
+            ("arch_hulls", arch_cut_ref.hulls.len() as f64),
+        ],
+    )
 }

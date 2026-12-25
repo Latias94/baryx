@@ -15,6 +15,24 @@ fn main() -> ExitCode {
                 options.full = a == "--full";
                 options.soak = a == "--soak";
             }
+            "--scale" => {
+                let Some(scale) = args.next() else {
+                    return ExitCode::from(2);
+                };
+                match scale.to_ascii_lowercase().as_str() {
+                    "quick" => {
+                        quick = true;
+                        options.full = false;
+                        options.soak = false;
+                    }
+                    "full" => {
+                        quick = false;
+                        options.full = true;
+                        options.soak = false;
+                    }
+                    _ => return ExitCode::from(2),
+                }
+            }
             "--dump-parity" => options.dump_parity = true,
             "--lab-grid" => options.lab_grid = true,
             "--suite" => {
@@ -57,7 +75,7 @@ fn main() -> ExitCode {
             }
             _ => {
                 eprintln!(
-                    "baryx-bench [--quick|--soak|--full] [--gate b1 ... | --gate soak20k] [--soak-ticks N] [--suite extensions] [--extension E1 ...] [--json] [--profile] [--simd-compare] [--lab-grid|--dump-parity]"
+                    "baryx-bench [--quick|--soak|--full|--scale quick|full] [--gate b1 ... | --gate soak20k] [--soak-ticks N] [--suite extensions] [--extension E1 ...] [--json] [--profile] [--simd-compare] [--lab-grid|--dump-parity]"
                 );
                 return ExitCode::from(if a == "--help" { 0 } else { 2 });
             }

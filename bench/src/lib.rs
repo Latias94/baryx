@@ -29,7 +29,7 @@ pub use extensions::ExtensionRecord;
 
 pub use soak::{DEFAULT_SOAK_TICKS, SMOKE_SOAK_TICKS, SoakReport, SoakSample, run_soak};
 
-/// Run the compact E1-E9 extension smoke protocol.
+/// Run the compact E1-E15 and V1 extension smoke protocol.
 #[cfg(feature = "extensions")]
 pub fn extensions_smoke_records() -> Vec<ExtensionRecord> {
     extensions::smoke_records()
