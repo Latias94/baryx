@@ -32,17 +32,27 @@ share the same transform. Use `Shape3d::ConvexHull(hull.into())` for queries.
 
 | Parameter | Default | Accepted values and effect |
 | --- | --- | --- |
-| `resolution` | 40 | 16–128 cells on the longest axis. A cube uses 64,000 cells by default. |
+| `mode` | `Voxel` | `Voxel` (classic voxel-guided VHACD) or `MeshCut` (CoACD-style direct 3D mesh cutting with Hausdorff/Rv concavity and deterministic SplitMix64 MCTS lookahead). |
+| `resolution` | 40 | 16–128 cells on the longest axis (`Voxel` mode). A cube uses 64,000 cells by default. |
 | `max_voxels` | 2,097,152 | 1–2,097,152. Caps the whole grid, including empty space. |
 | `max_convex_hulls` | 16 | 1–256. A low limit can bridge gaps between islands. |
-| `concavity` | 0.0025 | 0–1. Per-part stopping threshold relative to the original digital convex volume. |
+| `concavity` | 0.0025 | 0–1. Per-part stopping threshold relative to the original digital convex volume (`Voxel` mode). |
 | `max_recursion_depth` | 10 | 0–16. Zero keeps the initial components before merging. |
-| `min_edge_length` | 2 | 1–128. Minimum projected span of either child in cells. |
+| `min_edge_length` | 2 | 1–128. Minimum projected span of either child in cells (`Voxel` mode). |
 | `max_vertices_per_hull` | 32 | 4–128. Enforced via conservative outer simplification so input geometry stays enclosed. |
 | `enforce_fast_sat_tier` | `true` | Enforce `HullDispatchTier::FastSimdSat` (`V, F, E <= 128`) on every cooked hull even when `max_vertices_per_hull > 44`. |
 | `fill_mode` | `FloodFill` | `FloodFill` (padded exterior flood), `SurfaceOnly` (26-connected shell), or `RaycastParity` (3-axis odd-even voting tolerant to pinhole cracks). |
 | `shrink_wrap` | `false` | Project hull corners onto each part's clipped triangle surface within one cell diagonal, guarded against slab escape and volume blowup/collapse. |
 | `convex_radius` | 0 | Finite nonnegative contact margin in input units. Excluded from mass. |
+| `mcts_iterations` | 48 | 1–512. Bounded deterministic MCTS lookahead iterations per split step (`MeshCut` mode). |
+| `mcts_max_depth` | 3 | 1–6. Maximum MCTS lookahead depth (`MeshCut` mode). |
+| `hausdorff_threshold` | 0.05 | 0–1. Normalized two-sided Hausdorff / `Rv` concavity stopping threshold (`MeshCut` mode). |
+
+Additional pipeline APIs:
+
+- `decompose_mesh_with_observer` / `decompose_trimesh_with_observer`: monotonic `[0.0, 1.0]` progress across `VhacdStage` and cooperative cancellation (`Ok(None)` when `VhacdObserver::on_progress` returns `false`).
+- `CookedCompoundBlob` / `encode_cooked_hulls` / `decode_cooked_hulls`: versioned `BARYXVHC` v1 little-endian binary cache with trailing 32-byte BLAKE3 integrity checksum and zero-panic bounded fallible decoding.
+- `sanitize_mesh`: deterministic `O(N log N)` spatial-grid vertex welding, degenerate/duplicate triangle removal, and boundary/non-manifold/T-junction diagnostics (`MeshDiagnostics`).
 
 Fast SAT requires at most 128 vertices, 128 faces and 128 undirected edges.
 With `enforce_fast_sat_tier: true` (the default), every cooked hull is simplified

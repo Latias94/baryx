@@ -1,6 +1,7 @@
 use crate::{
-    VhacdParams,
+    VhacdParams, VhacdStage,
     concavity::{Part, aabb_dist_sq, union_aabb},
+    observer::ProgressTracker,
 };
 use alloc::{collections::BTreeMap, vec::Vec};
 use baryx_foundation::math::DVec3;
@@ -80,15 +81,23 @@ fn merge_loop(
     target_hulls: usize,
     stop_threshold: Option<f64>,
     total: usize,
-) {
+    tracker: &mut ProgressTracker<'_>,
+    stage: VhacdStage,
+    prog_range: (f32, f32),
+) -> bool {
     let n = parts.len();
     if n <= 1 {
-        return;
+        return true;
     }
     let mut costs: BTreeMap<(usize, usize), i64> = BTreeMap::new();
     let mut active = n;
+    let expected = n.saturating_sub(target_hulls).max(1);
+    let mut done = 0usize;
 
     while active > 1 {
+        if !tracker.report_sub(prog_range.0, prog_range.1, done, expected, stage) {
+            return false;
+        }
         let pairs = candidate_pairs(parts, active);
         if pairs.is_empty() {
             break;
@@ -129,26 +138,48 @@ fn merge_loop(
 
         costs.retain(|&(a, b), _| a != i && b != i && a != j && b != j);
         active -= 1;
+        done += 1;
     }
     parts.retain(|p| !p.cells.is_empty());
     parts.sort_unstable_by_key(|p| p.cells[0]);
+    true
 }
 
 // Pre-merge excess disconnected islands down to `target_hulls` before splitting.
-pub(crate) fn reduce_to(parts: &mut Vec<Part>, target_hulls: usize) {
+pub(crate) fn reduce_to(
+    parts: &mut Vec<Part>,
+    target_hulls: usize,
+    tracker: &mut ProgressTracker<'_>,
+) -> bool {
     if parts.len() <= target_hulls {
-        return;
+        return true;
     }
-    merge_loop(parts, target_hulls, None, 1);
+    merge_loop(
+        parts,
+        target_hulls,
+        None,
+        1,
+        tracker,
+        VhacdStage::Split,
+        (0.35, 0.40),
+    )
 }
 
 // Stable slots preserve canonical pair indices. Only costs incident to the
 // surviving part change after a merge. Signed costs allow for overlapping hulls.
-pub(crate) fn reduce(parts: &mut Vec<Part>, total: usize, params: &VhacdParams) {
+pub(crate) fn reduce(
+    parts: &mut Vec<Part>,
+    total: usize,
+    params: &VhacdParams,
+    tracker: &mut ProgressTracker<'_>,
+) -> bool {
     merge_loop(
         parts,
         params.max_convex_hulls,
         Some(params.concavity * 0.5),
         total,
-    );
+        tracker,
+        VhacdStage::Merge,
+        (0.75, 0.90),
+    )
 }

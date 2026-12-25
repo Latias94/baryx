@@ -1,8 +1,9 @@
 use crate::{
-    ConvexHull3d, PhysicsError, Vec3, VhacdOutput, VhacdParams,
+    ConvexHull3d, PhysicsError, Vec3, VhacdOutput, VhacdParams, VhacdStage,
     concavity::{Part, aabb_dist_sq, union_aabb},
     hull::{compare_dvec3, hull_volume, simplify_outer_hull},
     input::Mesh,
+    observer::ProgressTracker,
 };
 use alloc::vec::Vec;
 use baryx_foundation::math::{DVec3, clamp_f64, flush_subnormal_f32, max_f64};
@@ -404,11 +405,16 @@ pub(crate) fn cook(
     total: usize,
     mesh: &Mesh,
     params: &VhacdParams,
-) -> Result<VhacdOutput, PhysicsError> {
+    tracker: &mut ProgressTracker<'_>,
+) -> Result<Option<VhacdOutput>, PhysicsError> {
     let mut survived: Vec<(Part, ConvexHull3d)> = Vec::with_capacity(parts.len());
     let mut failed: Vec<Part> = Vec::new();
+    let cook_total = parts.len();
 
-    for part in parts {
+    for (idx, part) in parts.into_iter().enumerate() {
+        if !tracker.report_sub(0.90, 0.99, idx, cook_total, VhacdStage::Cook) {
+            return Ok(None);
+        }
         match cook_part(&part, mesh, params) {
             Ok(hull) => survived.push((part, hull)),
             Err(PhysicsError::DegenerateShape) => failed.push(part),
@@ -460,12 +466,16 @@ pub(crate) fn cook(
         hulls.push(hull);
     }
 
-    Ok(VhacdOutput {
+    if !tracker.report(1.0, VhacdStage::Cook) {
+        return Ok(None);
+    }
+
+    Ok(Some(VhacdOutput {
         hulls,
         voxel_count,
         grid_dims: mesh.dims,
         voxel_size: mesh.max_cell_size() as f32,
         total_volume,
         total_concavity: error as f64 / total as f64,
-    })
+    }))
 }

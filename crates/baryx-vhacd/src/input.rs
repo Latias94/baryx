@@ -7,7 +7,10 @@ use baryx_geom3d::{MAX_FAST_HULL_VERTICES, MIN_SHAPE_THICKNESS_3D};
 impl VhacdParams {
     /// Checks scalar ranges and hard allocation limits independently of any mesh.
     pub fn validate(&self) -> Result<(), PhysicsError> {
-        if !self.concavity.is_finite() || !self.convex_radius.is_finite() {
+        if !self.concavity.is_finite()
+            || !self.convex_radius.is_finite()
+            || !self.hausdorff_threshold.is_finite()
+        {
             return Err(NonFinite);
         }
         if !(16..=128).contains(&self.resolution)
@@ -18,6 +21,9 @@ impl VhacdParams {
             || !(1..=128).contains(&self.min_edge_length)
             || !(4..=MAX_FAST_HULL_VERTICES).contains(&self.max_vertices_per_hull)
             || self.convex_radius < 0.0
+            || !(1..=512).contains(&self.mcts_iterations)
+            || !(1..=6).contains(&self.mcts_max_depth)
+            || !(0.0..=1.0).contains(&self.hausdorff_threshold)
         {
             return Err(InvalidParameter);
         }
