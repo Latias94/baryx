@@ -338,6 +338,10 @@ impl World2dF64 {
     pub fn wake_body(&mut self, id: BodyId) -> Result<(), PhysicsError> {
         self.inner.wake_body(id)
     }
+    /// Put a dynamic body's island to sleep (`sleeping == true`) or wake it (`sleeping == false`).
+    pub fn set_body_sleeping(&mut self, id: BodyId, sleeping: bool) -> Result<(), PhysicsError> {
+        self.inner.set_body_sleeping(id, sleeping)
+    }
     /// Wake every sleeping body currently touching or jointed to `id`.
     pub fn wake_touching(&mut self, id: BodyId) -> Result<(), PhysicsError> {
         self.inner.wake_touching(id)

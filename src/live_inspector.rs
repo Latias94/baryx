@@ -56,6 +56,10 @@ pub struct LiveInspectorBody {
     pub vel: [f32; 3],
     /// Local bounding half-extents `[hx, hy, hz]` (for 2D: `[hx, hy, 0.1]`).
     pub half_extents: [f32; 3],
+    /// World-space union shape AABB center `[cx, cy, cz]` (for 2D: `[cx, cy, 0.0]`).
+    pub center: [f32; 3],
+    /// World-space body center of mass `[mx, my, mz]` (for 2D: `[mx, my, 0.0]`).
+    pub com: [f32; 3],
 }
 
 /// Self-contained JSON-serializable Live Inspector frame (`v: 1`).
@@ -84,7 +88,7 @@ pub struct LiveInspectorFrame {
 impl LiveInspectorFrame {
     /// Serializes this frame into a canonical, deterministic JSON string without external crates.
     pub fn to_json(&self) -> String {
-        let mut out = String::with_capacity(256 + self.bodies.len().saturating_mul(160));
+        let mut out = String::with_capacity(256 + self.bodies.len().saturating_mul(220));
         self.write_json(&mut out);
         out
     }
@@ -158,6 +162,18 @@ impl LiveInspectorFrame {
             write_json_f32(out, b.half_extents[1]);
             out.push(',');
             write_json_f32(out, b.half_extents[2]);
+            out.push_str("],\"center\":[");
+            write_json_f32(out, b.center[0]);
+            out.push(',');
+            write_json_f32(out, b.center[1]);
+            out.push(',');
+            write_json_f32(out, b.center[2]);
+            out.push_str("],\"com\":[");
+            write_json_f32(out, b.com[0]);
+            out.push(',');
+            write_json_f32(out, b.com[1]);
+            out.push(',');
+            write_json_f32(out, b.com[2]);
             out.push_str("]}");
         }
         out.push_str("]}");
@@ -209,10 +225,27 @@ pub fn capture_live_frame_2d(
     fixed_dt: f32,
 ) -> Result<LiveInspectorFrame, baryx_foundation::error::PhysicsError> {
     use alloc::collections::BTreeMap;
+    use baryx_2d::{DebugDraw2d, DebugDrawFlags};
     use baryx_core::rollback::DigestMode;
     use baryx_core::solver_sets::BodyType;
     use baryx_foundation::id::BodyId;
     use baryx_foundation::math::{Aabb2, Vec2, atan2, max_f32, sin_cos};
+
+    struct ComSink2d {
+        coms: Vec<[f32; 3]>,
+        line_count: usize,
+    }
+    impl DebugDraw2d for ComSink2d {
+        fn line(&mut self, a: Vec2, b: Vec2, _color: u32) {
+            if self.line_count.is_multiple_of(2) {
+                let cx = ((f64::from(a.x) + f64::from(b.x)) * 0.5) as f32;
+                let cy = ((f64::from(a.y) + f64::from(b.y)) * 0.5) as f32;
+                self.coms.push([cx, cy, 0.0]);
+            }
+            self.line_count += 1;
+        }
+        fn point(&mut self, _p: Vec2, _size: f32, _color: u32) {}
+    }
 
     let digest = world.canonical_digest(DigestMode::ExactInternal)?;
     let prof = world.step_profile();
@@ -220,17 +253,39 @@ pub fn capture_live_frame_2d(
     let total_ns = prof.nanos.iter().copied().fold(0u64, u64::saturating_add);
     let broadphase_ns = prof.nanos[0].saturating_add(prof.nanos[6]);
 
-    // Compute local-space shape AABB union per body so half_extents remain rotation-invariant.
+    let mut com_sink = ComSink2d {
+        coms: Vec::with_capacity(stats.body_count),
+        line_count: 0,
+    };
+    world.debug_draw(
+        DebugDrawFlags {
+            center_of_mass: true,
+            ..Default::default()
+        },
+        &mut com_sink,
+    );
+
+    // Compute local-space shape AABB union per body so half_extents remain rotation-invariant
+    // and world-space union center matches offset shapes accurately.
     let mut local_bounds: BTreeMap<BodyId, Aabb2> = BTreeMap::new();
     world.visit_shapes(|_, owner, desc| {
         let aabb = desc.shape.compute_aabb(desc.local_transform);
-        local_bounds
-            .entry(owner)
-            .and_modify(|acc| *acc = acc.union(aabb))
-            .or_insert(aabb);
+        if aabb.min.x.is_finite()
+            && aabb.min.y.is_finite()
+            && aabb.max.x.is_finite()
+            && aabb.max.y.is_finite()
+            && aabb.max.x >= aabb.min.x
+            && aabb.max.y >= aabb.min.y
+        {
+            local_bounds
+                .entry(owner)
+                .and_modify(|acc| *acc = acc.union(aabb))
+                .or_insert(aabb);
+        }
     });
 
     let mut bodies = Vec::with_capacity(stats.body_count);
+    let mut body_idx = 0usize;
     world.visit_bodies(|id, tf| {
         let kind = match world.body_type(id).unwrap_or(BodyType::Static) {
             BodyType::Static => 0u8,
@@ -241,14 +296,27 @@ pub fn capture_live_frame_2d(
         let (lin, _) = world.body_velocity(id).unwrap_or((Vec2::ZERO, 0.0));
         let half_a = atan2(tf.q.sin, tf.q.cos) * 0.5;
         let (sz, cw) = sin_cos(half_a);
-        let half_extents = match local_bounds.get(&id) {
-            Some(b) if b.min.x.is_finite() && b.max.x.is_finite() && b.max.x >= b.min.x => [
-                max_f32((b.max.x - b.min.x) * 0.5, 0.02),
-                max_f32((b.max.y - b.min.y) * 0.5, 0.02),
-                0.1,
-            ],
-            _ => [0.25, 0.25, 0.1],
+        let (half_extents, center) = match local_bounds.get(&id) {
+            Some(b) => {
+                let local_mid = (b.min + b.max) * 0.5;
+                let world_mid = tf.p + tf.q.rotate(local_mid);
+                (
+                    [
+                        max_f32((b.max.x - b.min.x) * 0.5, 0.02),
+                        max_f32((b.max.y - b.min.y) * 0.5, 0.02),
+                        0.1,
+                    ],
+                    [world_mid.x, world_mid.y, 0.0],
+                )
+            }
+            None => ([0.25, 0.25, 0.1], [tf.p.x, tf.p.y, 0.0]),
         };
+        let com = com_sink
+            .coms
+            .get(body_idx)
+            .copied()
+            .unwrap_or([tf.p.x, tf.p.y, 0.0]);
+        body_idx += 1;
         bodies.push(LiveInspectorBody {
             id: id.raw(),
             kind,
@@ -257,6 +325,8 @@ pub fn capture_live_frame_2d(
             rot: [0.0, 0.0, sz, cw],
             vel: [lin.x, lin.y, 0.0],
             half_extents,
+            center,
+            com,
         });
     });
     bodies.sort_unstable_by_key(|b| b.id);
@@ -293,17 +363,43 @@ pub fn capture_live_frame_3d(
     fixed_dt: f32,
 ) -> Result<LiveInspectorFrame, baryx_foundation::error::PhysicsError> {
     use alloc::collections::BTreeMap;
-    use baryx_3d::Shape3d;
+    use baryx_3d::{DebugDraw3d, DebugDrawFlags, Shape3d};
     use baryx_core::rollback::DigestMode;
     use baryx_core::solver_sets::BodyType;
     use baryx_foundation::id::BodyId;
     use baryx_foundation::math::{Aabb3, Vec3, max_f32};
+
+    struct ComSink3d {
+        coms: Vec<[f32; 3]>,
+        line_count: usize,
+    }
+    impl DebugDraw3d for ComSink3d {
+        fn line(&mut self, a: Vec3, _b: Vec3, _color: u32) {
+            if self.line_count.is_multiple_of(3) {
+                self.coms.push([a.x, a.y, a.z]);
+            }
+            self.line_count += 1;
+        }
+        fn point(&mut self, _p: Vec3, _size: f32, _color: u32) {}
+    }
 
     let digest = world.state_digest(DigestMode::ExactInternal)?;
     let prof = world.step_profile();
     let stats = world.stats();
     let total_ns = prof.nanos.iter().copied().fold(0u64, u64::saturating_add);
     let broadphase_ns = prof.nanos[0].saturating_add(prof.nanos[8]);
+
+    let mut com_sink = ComSink3d {
+        coms: Vec::with_capacity(stats.body_count),
+        line_count: 0,
+    };
+    world.debug_draw(
+        DebugDrawFlags {
+            center_of_mass: true,
+            ..Default::default()
+        },
+        &mut com_sink,
+    );
 
     let mut local_bounds: BTreeMap<BodyId, Aabb3> = BTreeMap::new();
     let mut has_halfspace: BTreeMap<BodyId, bool> = BTreeMap::new();
@@ -313,7 +409,16 @@ pub fn capture_live_frame_3d(
             return;
         }
         let aabb = desc.shape.compute_aabb(desc.local_transform);
-        if aabb.min.x.is_finite() && aabb.max.x.is_finite() && aabb.max.x >= aabb.min.x {
+        if aabb.min.x.is_finite()
+            && aabb.min.y.is_finite()
+            && aabb.min.z.is_finite()
+            && aabb.max.x.is_finite()
+            && aabb.max.y.is_finite()
+            && aabb.max.z.is_finite()
+            && aabb.max.x >= aabb.min.x
+            && aabb.max.y >= aabb.min.y
+            && aabb.max.z >= aabb.min.z
+        {
             local_bounds
                 .entry(owner)
                 .and_modify(|acc| *acc = acc.union(aabb))
@@ -322,6 +427,7 @@ pub fn capture_live_frame_3d(
     });
 
     let mut bodies = Vec::with_capacity(stats.body_count);
+    let mut body_idx = 0usize;
     world.visit_bodies(|id, pose| {
         let kind = match world.body_type(id).unwrap_or(BodyType::Static) {
             BodyType::Static => 0u8,
@@ -330,15 +436,30 @@ pub fn capture_live_frame_3d(
         };
         let awake = world.is_body_awake(id).unwrap_or(false);
         let (lin, _) = world.body_velocity(id).unwrap_or((Vec3::ZERO, Vec3::ZERO));
-        let half_extents = match local_bounds.get(&id) {
-            Some(b) => [
-                max_f32((b.max.x - b.min.x) * 0.5, 0.02),
-                max_f32((b.max.y - b.min.y) * 0.5, 0.02),
-                max_f32((b.max.z - b.min.z) * 0.5, 0.02),
-            ],
-            None if has_halfspace.contains_key(&id) => [20.0, 0.1, 20.0],
-            None => [0.25, 0.25, 0.25],
+        let (half_extents, center) = match local_bounds.get(&id) {
+            Some(b) => {
+                let local_mid = (b.min + b.max) * 0.5;
+                let world_mid = pose.p + pose.q.rotate(local_mid);
+                (
+                    [
+                        max_f32((b.max.x - b.min.x) * 0.5, 0.02),
+                        max_f32((b.max.y - b.min.y) * 0.5, 0.02),
+                        max_f32((b.max.z - b.min.z) * 0.5, 0.02),
+                    ],
+                    [world_mid.x, world_mid.y, world_mid.z],
+                )
+            }
+            None if has_halfspace.contains_key(&id) => {
+                ([20.0, 0.1, 20.0], [pose.p.x, pose.p.y, pose.p.z])
+            }
+            None => ([0.25, 0.25, 0.25], [pose.p.x, pose.p.y, pose.p.z]),
         };
+        let com = com_sink
+            .coms
+            .get(body_idx)
+            .copied()
+            .unwrap_or([pose.p.x, pose.p.y, pose.p.z]);
+        body_idx += 1;
         bodies.push(LiveInspectorBody {
             id: id.raw(),
             kind,
@@ -347,6 +468,8 @@ pub fn capture_live_frame_3d(
             rot: [pose.q.x, pose.q.y, pose.q.z, pose.q.w],
             vel: [lin.x, lin.y, lin.z],
             half_extents,
+            center,
+            com,
         });
     });
     bodies.sort_unstable_by_key(|b| b.id);
@@ -382,12 +505,16 @@ mod ws_server {
     use alloc::{string::String, vec::Vec};
     use std::io::{self, Read, Write};
     use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+    use std::time::{Duration, Instant};
 
     const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
     const MAX_HANDSHAKE_BYTES: usize = 4096;
     const MAX_READ_BUF_BYTES: usize = 16_384;
+    const MAX_POLL_READ_BYTES: usize = 65_536;
     const MAX_OUTBOUND_QUEUE_BYTES: usize = 2 << 20;
     const DEFAULT_MAX_CLIENTS: usize = 16;
+    const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+    const CLOSING_TIMEOUT: Duration = Duration::from_secs(2);
 
     /// Pure safe Rust SHA-1 (FIPS 180-4) used exclusively for RFC 6455 `Sec-WebSocket-Accept`.
     fn sha1_digest(input: &[u8]) -> [u8; 20] {
@@ -523,6 +650,8 @@ mod ws_server {
     struct ClientConn {
         stream: TcpStream,
         state: ClientState,
+        connected_at: Instant,
+        closing_since: Option<Instant>,
         read_buf: Vec<u8>,
         write_buf: Vec<u8>,
         write_pos: usize,
@@ -533,10 +662,33 @@ mod ws_server {
             Self {
                 stream,
                 state: ClientState::Handshaking,
+                connected_at: Instant::now(),
+                closing_since: None,
                 read_buf: Vec::new(),
                 write_buf: Vec::new(),
                 write_pos: 0,
             }
+        }
+
+        fn has_pending_write(&self) -> bool {
+            self.write_pos < self.write_buf.len()
+        }
+
+        fn enter_closing(&mut self) {
+            self.state = ClientState::Closing;
+            if self.closing_since.is_none() {
+                self.closing_since = Some(Instant::now());
+            }
+        }
+
+        fn close_with_code(&mut self, code: u16) -> bool {
+            let mut close = Vec::new();
+            encode_ws_frame(0x8, &code.to_be_bytes(), &mut close);
+            if !self.enqueue(&close) || !self.flush_nonblocking() {
+                return false;
+            }
+            self.enter_closing();
+            true
         }
 
         fn enqueue(&mut self, data: &[u8]) -> bool {
@@ -573,34 +725,40 @@ mod ws_server {
         }
 
         fn poll_read(&mut self) -> bool {
+            if self.state == ClientState::Closing {
+                return true;
+            }
             let mut tmp = [0u8; 2048];
-            loop {
-                match self.stream.read(&mut tmp) {
+            let mut total_read = 0usize;
+            while total_read < MAX_POLL_READ_BYTES {
+                let space = MAX_READ_BUF_BYTES.saturating_sub(self.read_buf.len());
+                if space == 0 {
+                    return false;
+                }
+                let want = tmp.len().min(space).min(MAX_POLL_READ_BYTES - total_read);
+                match self.stream.read(&mut tmp[..want]) {
                     Ok(0) => return false,
                     Ok(n) => {
-                        let cap = if self.state == ClientState::Handshaking {
-                            MAX_HANDSHAKE_BYTES
-                        } else {
-                            MAX_READ_BUF_BYTES
+                        total_read += n;
+                        self.read_buf.extend_from_slice(&tmp[..n]);
+                        let ok = match self.state {
+                            ClientState::Handshaking => self.try_complete_handshake(),
+                            ClientState::Open => self.process_incoming_frames(),
+                            ClientState::Closing => return true,
                         };
-                        if self.read_buf.len().saturating_add(n) > cap {
+                        if !ok {
                             return false;
                         }
-                        self.read_buf.extend_from_slice(&tmp[..n]);
+                        if self.state == ClientState::Closing {
+                            return true;
+                        }
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(_) => return false,
                 }
             }
-
-            if self.state == ClientState::Handshaking {
-                return self.try_complete_handshake();
-            }
-            if self.state == ClientState::Open {
-                return self.process_incoming_frames();
-            }
-            false
+            true
         }
 
         fn try_complete_handshake(&mut self) -> bool {
@@ -610,16 +768,19 @@ mod ws_server {
                 .position(|w| w == b"\r\n\r\n")
                 .map(|i| i + 4)
             else {
-                return true;
+                return self.read_buf.len() <= MAX_HANDSHAKE_BYTES;
             };
+            if header_end > MAX_HANDSHAKE_BYTES {
+                return false;
+            }
             let Ok(req) = core::str::from_utf8(&self.read_buf[..header_end]) else {
                 return false;
             };
             let Some(accept) = parse_ws_upgrade_request(req) else {
-                let _ = self
-                    .stream
-                    .write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
-                return false;
+                let _ = self.enqueue(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+                let _ = self.flush_nonblocking();
+                self.enter_closing();
+                return true;
             };
 
             let mut resp = String::with_capacity(160);
@@ -649,18 +810,25 @@ mod ws_server {
                 }
                 let b0 = self.read_buf[0];
                 let b1 = self.read_buf[1];
+                let fin = (b0 & 0x80) != 0;
+                let rsv = b0 & 0x70;
                 let opcode = b0 & 0x0F;
                 let masked = (b1 & 0x80) != 0;
-                // RFC 6455 §5.1 requires all client-to-server frames to be masked.
-                if !masked {
-                    let mut close = Vec::new();
-                    encode_ws_frame(0x8, &1002u16.to_be_bytes(), &mut close);
-                    let _ = self.enqueue(&close);
-                    let _ = self.flush_nonblocking();
-                    return false;
+                // RFC 6455 §5.1 (client masking), §5.2 (RSV1-3 must be zero), §5.5 (control frames).
+                if !masked || rsv != 0 {
+                    return self.close_with_code(1002);
+                }
+                let valid_opcode = matches!(opcode, 0x0 | 0x1 | 0x2 | 0x8 | 0x9 | 0xA);
+                if !valid_opcode {
+                    return self.close_with_code(1002);
+                }
+                let is_control = opcode >= 0x8;
+                let raw_len = b1 & 0x7F;
+                if is_control && (!fin || raw_len > 125) {
+                    return self.close_with_code(1002);
                 }
                 let mut offset = 2usize;
-                let payload_len: usize = match b1 & 0x7F {
+                let payload_len: usize = match raw_len {
                     n @ 0..=125 => n as usize,
                     126 => {
                         if self.read_buf.len() < offset + 2 {
@@ -688,21 +856,21 @@ mod ws_server {
                         ]);
                         offset += 8;
                         let Ok(len) = usize::try_from(len) else {
-                            return false;
+                            return self.close_with_code(1009);
                         };
                         len
                     }
-                    _ => return false,
+                    _ => return self.close_with_code(1002),
                 };
-                if payload_len > MAX_READ_BUF_BYTES {
-                    return false;
-                }
                 let Some(frame_end) = offset
                     .checked_add(4)
                     .and_then(|n| n.checked_add(payload_len))
                 else {
-                    return false;
+                    return self.close_with_code(1009);
                 };
+                if frame_end > MAX_READ_BUF_BYTES {
+                    return self.close_with_code(1009);
+                }
                 if self.read_buf.len() < frame_end {
                     return true;
                 }
@@ -722,6 +890,9 @@ mod ws_server {
                 match opcode {
                     // Close
                     0x8 => {
+                        if payload.len() == 1 {
+                            return self.close_with_code(1002);
+                        }
                         let mut reply = Vec::new();
                         let code = if payload.len() >= 2 {
                             &payload[..2]
@@ -731,14 +902,11 @@ mod ws_server {
                         encode_ws_frame(0x8, code, &mut reply);
                         let _ = self.enqueue(&reply);
                         let _ = self.flush_nonblocking();
-                        self.state = ClientState::Closing;
-                        return false;
+                        self.enter_closing();
+                        return true;
                     }
                     // Ping -> Pong
                     0x9 => {
-                        if payload.len() > 125 {
-                            return false;
-                        }
                         let mut pong = Vec::new();
                         encode_ws_frame(0xA, &payload, &mut pong);
                         if !self.enqueue(&pong) || !self.flush_nonblocking() {
@@ -747,7 +915,7 @@ mod ws_server {
                     }
                     // Pong / Text / Binary / Continuation: ignore client payloads safely.
                     0x0 | 0x1 | 0x2 | 0xA => {}
-                    _ => return false,
+                    _ => return self.close_with_code(1002),
                 }
             }
         }
@@ -756,7 +924,15 @@ mod ws_server {
     fn parse_ws_upgrade_request(req: &str) -> Option<String> {
         let mut lines = req.split("\r\n");
         let request_line = lines.next()?;
-        if !request_line.starts_with("GET ") {
+        let mut req_parts = request_line.split(' ');
+        let method = req_parts.next()?;
+        let target = req_parts.next()?;
+        let version = req_parts.next()?;
+        if method != "GET"
+            || target.is_empty()
+            || version != "HTTP/1.1"
+            || req_parts.next().is_some()
+        {
             return None;
         }
         let mut has_upgrade = false;
@@ -771,7 +947,11 @@ mod ws_server {
             let (name, value) = line.split_once(':')?;
             let name = name.trim();
             let value = value.trim();
-            if name.eq_ignore_ascii_case("upgrade") && value.eq_ignore_ascii_case("websocket") {
+            if name.eq_ignore_ascii_case("upgrade")
+                && value
+                    .split(',')
+                    .any(|tok| tok.trim().eq_ignore_ascii_case("websocket"))
+            {
                 has_upgrade = true;
             } else if name.eq_ignore_ascii_case("connection")
                 && value
@@ -868,9 +1048,39 @@ mod ws_server {
                 }
             }
 
-            self.clients.retain_mut(|c| {
-                let alive = c.poll_read() && c.flush_nonblocking();
-                alive && c.state != ClientState::Closing
+            self.clients.retain_mut(|c| match c.state {
+                ClientState::Handshaking => {
+                    if c.connected_at.elapsed() >= HANDSHAKE_TIMEOUT {
+                        return false;
+                    }
+                    if !c.poll_read() || !c.flush_nonblocking() {
+                        return false;
+                    }
+                    if c.state == ClientState::Closing {
+                        return c.has_pending_write();
+                    }
+                    true
+                }
+                ClientState::Open => {
+                    if !c.poll_read() || !c.flush_nonblocking() {
+                        return false;
+                    }
+                    if c.state == ClientState::Closing {
+                        return c.has_pending_write();
+                    }
+                    true
+                }
+                ClientState::Closing => {
+                    if c.closing_since
+                        .is_some_and(|t| t.elapsed() >= CLOSING_TIMEOUT)
+                    {
+                        return false;
+                    }
+                    if !c.flush_nonblocking() {
+                        return false;
+                    }
+                    c.has_pending_write()
+                }
             });
 
             self.client_count()
@@ -897,7 +1107,8 @@ mod ws_server {
             let mut delivered = 0usize;
             self.clients.retain_mut(|c| {
                 if c.state != ClientState::Open {
-                    return c.state == ClientState::Handshaking;
+                    return c.state == ClientState::Handshaking
+                        || (c.state == ClientState::Closing && c.has_pending_write());
                 }
                 if !c.enqueue(&wire) || !c.flush_nonblocking() {
                     return false;
@@ -906,6 +1117,15 @@ mod ws_server {
                 true
             });
             delivered
+        }
+
+        #[cfg(test)]
+        pub(super) fn backdate_handshakes_for_test(&mut self, age: Duration) {
+            for c in &mut self.clients {
+                if c.state == ClientState::Handshaking {
+                    c.connected_at -= age;
+                }
+            }
         }
     }
 }
@@ -947,6 +1167,8 @@ mod tests {
                 rot: [0.0, 0.0, 0.0, 1.0],
                 vel: [0.0, -2.0, 0.0],
                 half_extents: [0.5, 0.5, 0.5],
+                center: [0.25, 1.5, 0.0],
+                com: [-0.0, 1.25, 0.0],
             }],
         };
         let json = frame.to_json();
@@ -954,6 +1176,8 @@ mod tests {
         assert!(json.contains("\"label\":\"demo \\\"quote\\\" \\\\slash\\nline\\t\\u0007\""));
         assert!(json.contains("\"fixed_dt\":0,"));
         assert!(json.contains("\"pos\":[0,1.5,0]"));
+        assert!(json.contains("\"center\":[0.25,1.5,0]"));
+        assert!(json.contains("\"com\":[0,1.25,0]"));
         assert!(!json.contains("NaN"));
         assert!(!json.contains("-0"));
     }
@@ -965,5 +1189,35 @@ mod tests {
             compute_websocket_accept("dGhlIHNhbXBsZSBub25jZQ=="),
             "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
         );
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn slowloris_handshake_timeout_evicts_stalled_client() {
+        use std::io::Write;
+        use std::net::TcpStream;
+        use std::time::Duration;
+
+        let mut server = LiveInspectorServer::bind("127.0.0.1:0").unwrap();
+        let addr = server.local_addr().unwrap();
+        let mut stalled = TcpStream::connect(addr).unwrap();
+        stalled.write_all(b"GET /inspector HTTP/1.1\r\n").unwrap();
+        stalled.flush().unwrap();
+
+        for _ in 0..200 {
+            server.accept_pending();
+            if server.pending_count() == 1 {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert_eq!(server.pending_count(), 1);
+        assert_eq!(server.client_count(), 0);
+
+        // Backdate handshake timestamp past the 5-second Slowloris cutoff -> evicted cleanly.
+        server.backdate_handshakes_for_test(Duration::from_secs(6));
+        server.accept_pending();
+        assert_eq!(server.pending_count(), 0);
+        assert_eq!(server.client_count(), 0);
     }
 }

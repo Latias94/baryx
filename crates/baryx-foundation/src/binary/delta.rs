@@ -635,11 +635,15 @@ fn write_quant_f32(w: &mut BinaryWriter<'_>, v: f32, frac_bits: u8) -> Result<()
 #[inline]
 fn read_quant_f32(r: &mut BinaryReader<'_>, frac_bits: u8) -> Result<f32, PhysicsError> {
     let q = read_signed_varint(r)?;
-    let v = dequantize_dyadic_i64(q, u32::from(frac_bits)) as f32;
-    if !v.is_finite() {
-        return Err(PhysicsError::NonFinite);
+    let raw = dequantize_dyadic_i64(q, u32::from(frac_bits)) as f32;
+    if !raw.is_finite() {
+        return Err(PhysicsError::BinaryMalformed);
     }
-    Ok(if v == 0.0 { 0.0 } else { v })
+    let v = if raw == 0.0 { 0.0 } else { raw };
+    if checked_quantize_dyadic_i64(f64::from(v), frac_bits) != Ok(q) {
+        return Err(PhysicsError::BinaryMalformed);
+    }
+    Ok(v)
 }
 
 #[inline]
@@ -1663,5 +1667,77 @@ mod tests {
             encode_delta_3d(&bad_reserved, &mut out),
             Err(PhysicsError::InvalidParameter)
         );
+    }
+
+    #[test]
+    fn non_canonical_i64_velocity_varints_are_rejected_on_decode() {
+        // Forge valid BLAKE3-authenticated BARYXDLT frames containing raw i64 velocity
+        // varints that either cannot re-encode (i64::MAX rounds to +2^63 in f32) or lose
+        // precision on f32 conversion ((1<<24)+1 rounds to 1<<24 in f32, mutating q).
+        for bad_q in [i64::MAX, (1i64 << 24) + 1, -((1i64 << 24) + 1)] {
+            // 2D angular velocity
+            let mut payload_2d = Vec::new();
+            {
+                let mut w = BinaryWriter::new(&mut payload_2d);
+                w.u64(BodyId::from_raw(0, 1).raw()).unwrap();
+                w.u8(ENTRY_HAS_ANGULAR_VELOCITY).unwrap();
+                write_signed_varint(&mut w, bad_q).unwrap();
+            }
+            let mut wire_2d = Vec::new();
+            finalize_delta_frame(
+                &mut wire_2d,
+                DeltaHeader {
+                    schema_major: DELTA_SCHEMA_MAJOR,
+                    schema_minor: DELTA_SCHEMA_MINOR,
+                    world_kind: WorldKind::World2d,
+                    quant: DeltaQuantConfig::default(),
+                    flags: 0,
+                    base_tick: 0,
+                    target_tick: 1,
+                    body_count: 1,
+                    removed_count: 0,
+                },
+                &payload_2d,
+            )
+            .unwrap();
+            assert_eq!(
+                decode_delta_2d(&wire_2d, DeltaLimits::default()),
+                Err(PhysicsError::BinaryMalformed),
+                "2D must reject non-canonical velocity varint q={bad_q}"
+            );
+
+            // 3D linear velocity
+            let mut payload_3d = Vec::new();
+            {
+                let mut w = BinaryWriter::new(&mut payload_3d);
+                w.u64(BodyId::from_raw(0, 1).raw()).unwrap();
+                w.u8(ENTRY_HAS_LINEAR_VELOCITY).unwrap();
+                write_signed_varint(&mut w, bad_q).unwrap();
+                write_signed_varint(&mut w, 0).unwrap();
+                write_signed_varint(&mut w, 0).unwrap();
+            }
+            let mut wire_3d = Vec::new();
+            finalize_delta_frame(
+                &mut wire_3d,
+                DeltaHeader {
+                    schema_major: DELTA_SCHEMA_MAJOR,
+                    schema_minor: DELTA_SCHEMA_MINOR,
+                    world_kind: WorldKind::World3d,
+                    quant: DeltaQuantConfig::default(),
+                    flags: 0,
+                    base_tick: 0,
+                    target_tick: 1,
+                    body_count: 1,
+                    removed_count: 0,
+                },
+                &payload_3d,
+            )
+            .unwrap();
+            assert_eq!(
+                decode_delta_3d(&wire_3d, DeltaLimits::default()),
+                Err(PhysicsError::BinaryMalformed),
+                "3D must reject non-canonical velocity varint q={bad_q}"
+            );
+        }
     }
 }

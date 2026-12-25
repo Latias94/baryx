@@ -16,10 +16,10 @@ use baryx_foundation::{
         DeltaFrame2d, DeltaFrame3d, DeltaLimits, DeltaPosition2d, DeltaPosition3d,
         DeltaQuantConfig, DeltaRotation3d, QuatPrecision, RecordingArchive, RecordingEncodeOptions,
         RecordingFrame, RecordingLimits, RecordingStepProfile, StreamChunkConfig,
-        StreamingRecordingReader, StreamingRecordingWriter, WorldKind, decode_delta_2d,
-        decode_delta_3d, decode_delta_header, decode_recording, decode_recording_owned,
-        decompress_block, encode_delta_2d, encode_delta_3d, encode_recording,
-        encode_recording_with_options,
+        StreamingRecordingReader, StreamingRecordingWriter, WorldKind, compress_block,
+        decode_delta_2d, decode_delta_3d, decode_delta_header, decode_recording,
+        decode_recording_owned, decompress_block, encode_delta_2d, encode_delta_3d,
+        encode_recording, encode_recording_with_options,
     },
     id::BodyId,
     math::{Rot2, Vec2},
@@ -229,7 +229,11 @@ pub fn fuzz_baryxrec_decode(data: &[u8]) {
         )
         .is_ok()
         {
-            let round = decode_recording_owned(&re_comp, limits).unwrap();
+            let round_limits = RecordingLimits {
+                max_total_bytes: limits.max_total_bytes.max(re_comp.len()).max(re_raw.len()),
+                ..limits
+            };
+            let round = decode_recording_owned(&re_comp, round_limits).unwrap();
             assert_eq!(round.archive, decoded.archive);
         }
     }
@@ -439,10 +443,20 @@ pub fn run_seed_harness_baryxrec() {
     }
     sw.finish().unwrap();
 
+    let mut bxlz_input = Vec::with_capacity(512);
+    bxlz_input.extend_from_slice(&[0x42; 128]);
+    for i in 0..192u8 {
+        bxlz_input.push(i.wrapping_mul(17));
+    }
+    bxlz_input.extend_from_slice(&[0x42; 128]);
+    let mut seed_bxlz = Vec::new();
+    compress_block(&bxlz_input, &mut seed_bxlz).unwrap();
+
     let mut rng = SeedRng(0x5EED_0006);
     mutate_and_fuzz(&seed_v1, &mut rng, fuzz_baryxrec_decode);
     mutate_and_fuzz(&seed_v2_comp, &mut rng, fuzz_baryxrec_decode);
     mutate_and_fuzz(&stream_bytes, &mut rng, fuzz_baryxrec_decode);
+    mutate_and_fuzz(&seed_bxlz, &mut rng, fuzz_baryxrec_decode);
 }
 
 /// Deterministic seed harness for `baryxdlt_decode`.

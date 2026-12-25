@@ -53,6 +53,8 @@ const STREAM_TAG_FOOTER: u8 = 0x00;
 const STREAM_TAG_CHUNK: u8 = 0x01;
 const STREAM_CHUNK_DOMAIN: &[u8] = b"BARYXSTR.chunk.v2";
 const STREAM_FOOTER_DOMAIN: &[u8] = b"BARYXSTR.footer.v2";
+#[cfg(feature = "std")]
+const STREAM_READ_CHUNK_BYTES: usize = 64 << 10;
 
 const MAX_LABEL_BYTES: usize = 256;
 const MAX_NOTE_BYTES: usize = 1024;
@@ -1151,6 +1153,7 @@ pub struct ChunkedRecordingDecoder<'a> {
     limits: RecordingLimits,
     bytes: &'a [u8],
     pos: usize,
+    logical_bytes_read: usize,
     expected_chunk_index: u32,
     frames_read: usize,
     prev_tick: Option<u64>,
@@ -1158,6 +1161,7 @@ pub struct ChunkedRecordingDecoder<'a> {
     current_chunk: Vec<RecordingFrame>,
     current_chunk_cursor: usize,
     finished: bool,
+    poisoned: bool,
 }
 
 impl<'a> ChunkedRecordingDecoder<'a> {
@@ -1213,6 +1217,7 @@ impl<'a> ChunkedRecordingDecoder<'a> {
             limits,
             bytes,
             pos: r.position(),
+            logical_bytes_read: 0,
             expected_chunk_index: 0,
             frames_read: 0,
             prev_tick: None,
@@ -1220,6 +1225,7 @@ impl<'a> ChunkedRecordingDecoder<'a> {
             current_chunk: Vec::new(),
             current_chunk_cursor: 0,
             finished: false,
+            poisoned: false,
         })
     }
 
@@ -1236,6 +1242,9 @@ impl<'a> ChunkedRecordingDecoder<'a> {
     /// Reads and validates the next frame incrementally, returning `Ok(None)` only after verifying
     /// the authenticated end-of-stream footer and zero trailing bytes.
     pub fn next_frame(&mut self) -> Result<Option<RecordingFrame>, PhysicsError> {
+        if self.poisoned {
+            return Err(PhysicsError::BinaryMalformed);
+        }
         loop {
             if self.current_chunk_cursor < self.current_chunk.len() {
                 let idx = self.current_chunk_cursor;
@@ -1249,7 +1258,12 @@ impl<'a> ChunkedRecordingDecoder<'a> {
             if self.finished {
                 return Ok(None);
             }
-            self.load_next_record()?;
+            if let Err(err) = self.load_next_record() {
+                self.current_chunk.clear();
+                self.current_chunk_cursor = 0;
+                self.poisoned = true;
+                return Err(err);
+            }
         }
     }
 
@@ -1308,6 +1322,9 @@ impl<'a> ChunkedRecordingDecoder<'a> {
                 if chunk_flags & !RECORDING_FLAG_COMPRESSED != 0 {
                     return Err(PhysicsError::BinarySchema);
                 }
+                if chunk_flags != (self.header.flags & RECORDING_FLAG_COMPRESSED) {
+                    return Err(PhysicsError::BinaryMalformed);
+                }
                 let frame_count = r.u32()? as usize;
                 if frame_count == 0 {
                     return Err(PhysicsError::BinaryMalformed);
@@ -1336,34 +1353,55 @@ impl<'a> ChunkedRecordingDecoder<'a> {
                     return Err(PhysicsError::BinaryChecksum);
                 }
 
+                let remaining_logical = self
+                    .limits
+                    .max_total_bytes
+                    .saturating_sub(self.logical_bytes_read);
                 let mut decompressed = Vec::new();
                 let raw_slice: &[u8] = if (chunk_flags & RECORDING_FLAG_COMPRESSED) != 0 {
-                    decompress_block(wire_payload, self.limits.max_total_bytes, &mut decompressed)?;
+                    decompress_block(wire_payload, remaining_logical, &mut decompressed)?;
                     &decompressed
                 } else {
+                    if wire_payload.len() > remaining_logical {
+                        return Err(PhysicsError::CapacityExceeded);
+                    }
                     wire_payload
                 };
+                let next_logical = self
+                    .logical_bytes_read
+                    .checked_add(raw_slice.len())
+                    .ok_or(PhysicsError::CapacityExceeded)?;
+                if next_logical > self.limits.max_total_bytes {
+                    return Err(PhysicsError::CapacityExceeded);
+                }
 
                 if frame_count > raw_slice.len() / 41 {
                     return Err(PhysicsError::BinaryMalformed);
                 }
-                self.current_chunk
+                let mut chunk_frames = Vec::new();
+                chunk_frames
                     .try_reserve(frame_count)
                     .map_err(|_| PhysicsError::CapacityExceeded)?;
+                let mut next_prev_tick = self.prev_tick;
                 let mut pr = BinaryReader::new(raw_slice);
                 for _ in 0..frame_count {
-                    let f = decode_frame_ref(&mut pr, true, self.limits, &mut self.prev_tick)?;
-                    self.current_chunk.push(f.to_owned());
+                    let f = decode_frame_ref(&mut pr, true, self.limits, &mut next_prev_tick)?;
+                    chunk_frames.push(f.to_owned());
                 }
                 if pr.remaining() != 0 {
                     return Err(PhysicsError::BinaryMalformed);
                 }
 
-                self.chain_hasher.update(&actual);
-                self.expected_chunk_index = self
+                let next_chunk_index = self
                     .expected_chunk_index
                     .checked_add(1)
                     .ok_or(PhysicsError::CapacityExceeded)?;
+                self.current_chunk = chunk_frames;
+                self.current_chunk_cursor = 0;
+                self.prev_tick = next_prev_tick;
+                self.logical_bytes_read = next_logical;
+                self.chain_hasher.update(&actual);
+                self.expected_chunk_index = next_chunk_index;
                 self.frames_read = new_total;
                 self.pos += r.position();
                 Ok(())
@@ -1578,6 +1616,48 @@ mod std_streaming {
         }
     }
 
+    fn read_wire_payload_bounded<R: Read>(
+        reader: &mut R,
+        wire_len: usize,
+        bytes_read: &mut usize,
+        max_total_bytes: usize,
+    ) -> Result<Vec<u8>, StreamingRecordingError> {
+        let final_total = bytes_read
+            .checked_add(wire_len)
+            .ok_or(PhysicsError::CapacityExceeded)?;
+        if final_total > max_total_bytes {
+            return Err(PhysicsError::CapacityExceeded.into());
+        }
+        let mut out = Vec::new();
+        if wire_len == 0 {
+            return Ok(out);
+        }
+        let scratch_len = wire_len.min(STREAM_READ_CHUNK_BYTES);
+        let mut scratch = Vec::new();
+        scratch
+            .try_reserve_exact(scratch_len)
+            .map_err(|_| PhysicsError::CapacityExceeded)?;
+        scratch.resize(scratch_len, 0);
+
+        let mut remaining = wire_len;
+        while remaining > 0 {
+            let want = remaining.min(scratch.len());
+            match reader.read(&mut scratch[..want]) {
+                Ok(0) => return Err(PhysicsError::BinaryMalformed.into()),
+                Ok(n) => {
+                    out.try_reserve(n)
+                        .map_err(|_| PhysicsError::CapacityExceeded)?;
+                    out.extend_from_slice(&scratch[..n]);
+                    *bytes_read += n;
+                    remaining -= n;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(StreamingRecordingError::Io(e)),
+            }
+        }
+        Ok(out)
+    }
+
     /// Bounded-RAM streaming reader decoding `BARYXSTR` v2 chunks incrementally from any [`Read`].
     pub struct StreamingRecordingReader<R: Read> {
         reader: R,
@@ -1585,6 +1665,7 @@ mod std_streaming {
         label: String,
         limits: RecordingLimits,
         bytes_read: usize,
+        logical_bytes_read: usize,
         expected_chunk_index: u32,
         frames_read: usize,
         prev_tick: Option<u64>,
@@ -1592,6 +1673,7 @@ mod std_streaming {
         current_chunk: Vec<RecordingFrame>,
         current_chunk_cursor: usize,
         finished: bool,
+        poisoned: bool,
     }
 
     impl<R: Read> StreamingRecordingReader<R> {
@@ -1681,6 +1763,7 @@ mod std_streaming {
                 label,
                 limits,
                 bytes_read,
+                logical_bytes_read: 0,
                 expected_chunk_index: 0,
                 frames_read: 0,
                 prev_tick: None,
@@ -1688,6 +1771,7 @@ mod std_streaming {
                 current_chunk: Vec::new(),
                 current_chunk_cursor: 0,
                 finished: false,
+                poisoned: false,
             })
         }
 
@@ -1704,6 +1788,9 @@ mod std_streaming {
         /// Reads and yields the next frame lazily, authenticating each chunk on demand and
         /// verifying the end-of-stream footer + zero trailing bytes before returning `Ok(None)`.
         pub fn next_frame(&mut self) -> Result<Option<RecordingFrame>, StreamingRecordingError> {
+            if self.poisoned {
+                return Err(PhysicsError::BinaryMalformed.into());
+            }
             loop {
                 if self.current_chunk_cursor < self.current_chunk.len() {
                     let idx = self.current_chunk_cursor;
@@ -1717,7 +1804,12 @@ mod std_streaming {
                 if self.finished {
                     return Ok(None);
                 }
-                self.load_next_record()?;
+                if let Err(err) = self.load_next_record() {
+                    self.current_chunk.clear();
+                    self.current_chunk_cursor = 0;
+                    self.poisoned = true;
+                    return Err(err);
+                }
             }
         }
 
@@ -1785,10 +1877,15 @@ mod std_streaming {
                     if &expected[13..45] != digest {
                         return Err(PhysicsError::BinaryChecksum.into());
                     }
-                    // Reject any trailing garbage after the authenticated footer.
+                    // Reject any trailing garbage after the authenticated footer (retrying EINTR).
                     let mut trailing = [0u8; 1];
-                    if self.reader.read(&mut trailing)? != 0 {
-                        return Err(PhysicsError::BinaryMalformed.into());
+                    loop {
+                        match self.reader.read(&mut trailing) {
+                            Ok(0) => break,
+                            Ok(_) => return Err(PhysicsError::BinaryMalformed.into()),
+                            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                            Err(e) => return Err(StreamingRecordingError::Io(e)),
+                        }
                     }
                     self.header.frame_count = total_frames;
                     self.finished = true;
@@ -1811,6 +1908,9 @@ mod std_streaming {
                     let chunk_flags = r.u32()?;
                     if chunk_flags & !RECORDING_FLAG_COMPRESSED != 0 {
                         return Err(PhysicsError::BinarySchema.into());
+                    }
+                    if chunk_flags != (self.header.flags & RECORDING_FLAG_COMPRESSED) {
+                        return Err(PhysicsError::BinaryMalformed.into());
                     }
                     let frame_count = r.u32()? as usize;
                     if frame_count == 0 {
@@ -1837,22 +1937,11 @@ mod std_streaming {
                         self.limits.max_total_bytes,
                     )?;
 
-                    // Check remaining budget before reserving wire_payload!
-                    if self
-                        .bytes_read
-                        .checked_add(wire_len)
-                        .is_none_or(|n| n > self.limits.max_total_bytes)
-                    {
-                        return Err(PhysicsError::CapacityExceeded.into());
-                    }
-                    let mut wire_payload = Vec::new();
-                    wire_payload
-                        .try_reserve_exact(wire_len)
-                        .map_err(|_| PhysicsError::CapacityExceeded)?;
-                    wire_payload.resize(wire_len, 0);
-                    read_exact_checked(
+                    // Read wire_len incrementally in bounded 64 KiB chunks so a truncated
+                    // header claiming a massive wire_len cannot OOM upfront.
+                    let wire_payload = read_wire_payload_bounded(
                         &mut self.reader,
-                        &mut wire_payload,
+                        wire_len,
                         &mut self.bytes_read,
                         self.limits.max_total_bytes,
                     )?;
@@ -1866,38 +1955,55 @@ mod std_streaming {
                         return Err(PhysicsError::BinaryChecksum.into());
                     }
 
+                    let remaining_logical = self
+                        .limits
+                        .max_total_bytes
+                        .saturating_sub(self.logical_bytes_read);
                     let mut decompressed = Vec::new();
                     let raw_slice: &[u8] = if (chunk_flags & RECORDING_FLAG_COMPRESSED) != 0 {
-                        decompress_block(
-                            &wire_payload,
-                            self.limits.max_total_bytes,
-                            &mut decompressed,
-                        )?;
+                        decompress_block(&wire_payload, remaining_logical, &mut decompressed)?;
                         &decompressed
                     } else {
+                        if wire_payload.len() > remaining_logical {
+                            return Err(PhysicsError::CapacityExceeded.into());
+                        }
                         &wire_payload
                     };
+                    let next_logical = self
+                        .logical_bytes_read
+                        .checked_add(raw_slice.len())
+                        .ok_or(PhysicsError::CapacityExceeded)?;
+                    if next_logical > self.limits.max_total_bytes {
+                        return Err(PhysicsError::CapacityExceeded.into());
+                    }
 
                     if frame_count > raw_slice.len() / 41 {
                         return Err(PhysicsError::BinaryMalformed.into());
                     }
-                    self.current_chunk
+                    let mut chunk_frames = Vec::new();
+                    chunk_frames
                         .try_reserve(frame_count)
                         .map_err(|_| PhysicsError::CapacityExceeded)?;
+                    let mut next_prev_tick = self.prev_tick;
                     let mut pr = BinaryReader::new(raw_slice);
                     for _ in 0..frame_count {
-                        let f = decode_frame_ref(&mut pr, true, self.limits, &mut self.prev_tick)?;
-                        self.current_chunk.push(f.to_owned());
+                        let f = decode_frame_ref(&mut pr, true, self.limits, &mut next_prev_tick)?;
+                        chunk_frames.push(f.to_owned());
                     }
                     if pr.remaining() != 0 {
                         return Err(PhysicsError::BinaryMalformed.into());
                     }
 
-                    self.chain_hasher.update(&actual);
-                    self.expected_chunk_index = self
+                    let next_chunk_index = self
                         .expected_chunk_index
                         .checked_add(1)
                         .ok_or(PhysicsError::CapacityExceeded)?;
+                    self.current_chunk = chunk_frames;
+                    self.current_chunk_cursor = 0;
+                    self.prev_tick = next_prev_tick;
+                    self.logical_bytes_read = next_logical;
+                    self.chain_hasher.update(&actual);
+                    self.expected_chunk_index = next_chunk_index;
                     self.frames_read = new_total;
                     Ok(())
                 }
@@ -2135,5 +2241,240 @@ mod tests {
             count += 1;
         }
         assert_eq!(count, 8);
+    }
+
+    #[test]
+    fn baryxstr_cumulative_decompressed_budget_rejects_multi_chunk_bomb() {
+        // Construct 4 highly-compressible chunks (~4 KiB logical each = ~16 KiB total)
+        // whose compressed wire size is tiny (< 1 KiB total), then decode with a 10 KiB
+        // max_total_bytes budget: each individual chunk fits, but cumulative bytes exceed it.
+        let mut writer = ChunkedRecordingWriter::try_new(
+            WorldKind::World2d,
+            1.0 / 60.0,
+            "bomb",
+            StreamChunkConfig {
+                frames_per_chunk: 1,
+                max_chunk_bytes: 1 << 20,
+                compress: true,
+            },
+        )
+        .unwrap();
+        for tick in 0..4u64 {
+            writer
+                .push_frame(RecordingFrame {
+                    tick,
+                    digest: [tick as u8; 32],
+                    world_state: Some(vec![0xAB; 4096]),
+                    note: None,
+                    commands: None,
+                    profile: None,
+                })
+                .unwrap();
+        }
+        let wire = writer.finish().unwrap();
+        assert!(
+            wire.len() < 1024,
+            "wire size {} should be small",
+            wire.len()
+        );
+
+        let tight = RecordingLimits {
+            max_frames: 64,
+            max_total_bytes: 10_000,
+            binary_limits: BinaryLimits::default(),
+        };
+        assert_eq!(
+            ChunkedRecordingDecoder::decode_all(&wire, tight),
+            Err(PhysicsError::CapacityExceeded)
+        );
+
+        #[cfg(feature = "std")]
+        {
+            let res = StreamingRecordingReader::new(std::io::Cursor::new(&wire), tight)
+                .and_then(|r| r.read_all());
+            assert!(matches!(
+                res,
+                Err(StreamingRecordingError::Physics(
+                    PhysicsError::CapacityExceeded
+                ))
+            ));
+        }
+    }
+
+    #[test]
+    fn baryxstr_chunk_flags_mismatch_and_mid_chunk_error_never_leak_frames() {
+        // 1. Header declares uncompressed (flags = 0), but chunk declares compressed flag.
+        let (header_bytes, header_csum) =
+            build_stream_header_bytes(WorldKind::World2d, 1.0 / 60.0, "flag-mismatch", false)
+                .unwrap();
+        let f0 = RecordingFrame::new(0, [0x11; 32]);
+        let (chunk_bytes, chunk_csum) = build_stream_chunk_bytes(0, &[f0], true).unwrap();
+        let mut chain = blake3::Hasher::new();
+        chain.update(&header_csum);
+        chain.update(&chunk_csum);
+        let footer = build_stream_footer_bytes(1, 1, chain);
+        let mut mismatch_stream = Vec::new();
+        mismatch_stream.extend_from_slice(&header_bytes);
+        mismatch_stream.extend_from_slice(&chunk_bytes);
+        mismatch_stream.extend_from_slice(&footer);
+
+        assert_eq!(
+            ChunkedRecordingDecoder::decode_all(&mismatch_stream, RecordingLimits::default()),
+            Err(PhysicsError::BinaryMalformed)
+        );
+        #[cfg(feature = "std")]
+        {
+            let res = StreamingRecordingReader::new(
+                std::io::Cursor::new(&mismatch_stream),
+                RecordingLimits::default(),
+            )
+            .and_then(|r| r.read_all());
+            assert!(matches!(
+                res,
+                Err(StreamingRecordingError::Physics(
+                    PhysicsError::BinaryMalformed
+                ))
+            ));
+        }
+
+        // 2. Mid-chunk error: frame 0 valid (tick=5), frame 1 invalid (non-monotonic tick=5)
+        // in the same authenticated chunk -> next_frame() fails AND subsequent next_frame()
+        // NEVER leaks frame 0!
+        let (hdr2, hdr2_csum) =
+            build_stream_header_bytes(WorldKind::World2d, 1.0 / 60.0, "mid-chunk", false).unwrap();
+        let mut raw_chunk = Vec::new();
+        {
+            let mut w = BinaryWriter::new(&mut raw_chunk);
+            encode_frame_into(&mut w, &RecordingFrame::new(5, [0xAA; 32]), true).unwrap();
+            encode_frame_into(&mut w, &RecordingFrame::new(5, [0xBB; 32]), true).unwrap();
+        }
+        let mut prefix = [0u8; STREAM_CHUNK_PREFIX_LEN];
+        prefix[0] = STREAM_TAG_CHUNK;
+        prefix[1..5].copy_from_slice(&0u32.to_le_bytes());
+        prefix[5..9].copy_from_slice(&0u32.to_le_bytes());
+        prefix[9..13].copy_from_slice(&2u32.to_le_bytes());
+        prefix[13..21].copy_from_slice(&(raw_chunk.len() as u64).to_le_bytes());
+        let mut ch = blake3::Hasher::new();
+        ch.update(STREAM_CHUNK_DOMAIN);
+        ch.update(&prefix);
+        ch.update(&raw_chunk);
+        let ch_csum = *ch.finalize().as_bytes();
+        let mut bad_chunk_stream = Vec::new();
+        bad_chunk_stream.extend_from_slice(&hdr2);
+        bad_chunk_stream.extend_from_slice(&prefix);
+        bad_chunk_stream.extend_from_slice(&ch_csum);
+        bad_chunk_stream.extend_from_slice(&raw_chunk);
+        let mut chain2 = blake3::Hasher::new();
+        chain2.update(&hdr2_csum);
+        chain2.update(&ch_csum);
+        bad_chunk_stream.extend_from_slice(&build_stream_footer_bytes(1, 2, chain2));
+
+        let mut dec =
+            ChunkedRecordingDecoder::new(&bad_chunk_stream, RecordingLimits::default()).unwrap();
+        assert_eq!(dec.next_frame(), Err(PhysicsError::BinaryMalformed));
+        // Subsequent call must stay poisoned and NEVER yield frame 0!
+        assert_eq!(dec.next_frame(), Err(PhysicsError::BinaryMalformed));
+
+        #[cfg(feature = "std")]
+        {
+            let mut sr = StreamingRecordingReader::new(
+                std::io::Cursor::new(&bad_chunk_stream),
+                RecordingLimits::default(),
+            )
+            .unwrap();
+            assert!(matches!(
+                sr.next_frame(),
+                Err(StreamingRecordingError::Physics(
+                    PhysicsError::BinaryMalformed
+                ))
+            ));
+            assert!(matches!(
+                sr.next_frame(),
+                Err(StreamingRecordingError::Physics(
+                    PhysicsError::BinaryMalformed
+                ))
+            ));
+        }
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn streaming_reader_truncated_250mib_wire_len_fails_without_oom_and_retries_eintr() {
+        // 1. Forge a valid header followed by a chunk claiming wire_len = 250 MiB, then EOF.
+        //    Default limits allow 256 MiB, so upfront resize(250 MiB) would allocate 250 MiB;
+        //    bounded chunked reads allocate <= 64 KiB and fail cleanly with BinaryMalformed.
+        let (hdr, _) =
+            build_stream_header_bytes(WorldKind::World3d, 1.0 / 60.0, "huge-trunc", false).unwrap();
+        let mut prefix = [0u8; STREAM_CHUNK_PREFIX_LEN];
+        prefix[0] = STREAM_TAG_CHUNK;
+        prefix[1..5].copy_from_slice(&0u32.to_le_bytes());
+        prefix[5..9].copy_from_slice(&0u32.to_le_bytes());
+        prefix[9..13].copy_from_slice(&1u32.to_le_bytes());
+        let claimed: u64 = 250 << 20;
+        prefix[13..21].copy_from_slice(&claimed.to_le_bytes());
+        let mut forged = Vec::new();
+        forged.extend_from_slice(&hdr);
+        forged.extend_from_slice(&prefix);
+        forged.extend_from_slice(&[0u8; 32]); // checksum placeholder, then immediate EOF
+
+        let mut reader = StreamingRecordingReader::new(
+            std::io::Cursor::new(&forged),
+            RecordingLimits::default(),
+        )
+        .unwrap();
+        assert!(matches!(
+            reader.next_frame(),
+            Err(StreamingRecordingError::Physics(
+                PhysicsError::BinaryMalformed
+            ))
+        ));
+
+        // 2. Reader that injects EINTR right before EOF probe after EOS footer succeeds!
+        struct EintrAtEofReader {
+            data: Vec<u8>,
+            pos: usize,
+            eintr_injected: bool,
+        }
+        impl std::io::Read for EintrAtEofReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.pos >= self.data.len() {
+                    if !self.eintr_injected {
+                        self.eintr_injected = true;
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::Interrupted,
+                            "simulated EINTR",
+                        ));
+                    }
+                    return Ok(0);
+                }
+                let n = buf.len().min(self.data.len() - self.pos);
+                buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+
+        let mut sink = Vec::new();
+        let mut w = StreamingRecordingWriter::try_new(
+            &mut sink,
+            WorldKind::World2d,
+            1.0 / 60.0,
+            "eintr",
+            StreamChunkConfig::default(),
+        )
+        .unwrap();
+        w.write_frame(RecordingFrame::new(0, [0x44; 32])).unwrap();
+        w.finish().unwrap();
+
+        let r = EintrAtEofReader {
+            data: sink,
+            pos: 0,
+            eintr_injected: false,
+        };
+        let dec = StreamingRecordingReader::new(r, RecordingLimits::default())
+            .unwrap()
+            .read_all()
+            .unwrap();
+        assert_eq!(dec.archive.frames.len(), 1);
     }
 }
