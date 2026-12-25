@@ -275,6 +275,34 @@ fn submerged_local_f64(
                 (t, w, wet_c, DVec3::ZERO)
             }
         }
+        Shape3d::TaperedCylinder(c) => {
+            let hh = f64::from(c.half_height);
+            let rt = f64::from(c.top_radius);
+            let rb = f64::from(c.bottom_radius);
+            let total = c.volume();
+            let full_c = DVec3::new(0.0, c.center_of_mass_y(), 0.0);
+            let cy = n.y;
+            let transverse = DVec3::new(n.x, 0.0, n.z);
+            let s = transverse.length();
+            let lo = baryx_foundation::math::min_f64(cy * hh - s * rt, -cy * hh - s * rb);
+            let hi = baryx_foundation::math::max_f64(cy * hh + s * rt, -cy * hh + s * rb);
+            if d <= lo {
+                (total, 0.0, full_c, full_c)
+            } else if d >= hi {
+                (total, total, full_c, full_c)
+            } else {
+                let slope = (rt - rb) / (2.0 * hh);
+                let v =
+                    Slices { c: cy, s, r: rb }.profile(0.0, 2.0 * hh, d + cy * hh, false, slope);
+                let wet_c = if v.x > 0.0 {
+                    DVec3::new(0.0, (v.y / v.x) - hh, 0.0)
+                        + transverse.normalize_or_zero() * (v.z / v.x)
+                } else {
+                    full_c
+                };
+                (total, v.x, wet_c, full_c)
+            }
+        }
         Shape3d::Capsule(c) => {
             let (a, b) = (wide(c.a), wide(c.b));
             let r = f64::from(c.radius);

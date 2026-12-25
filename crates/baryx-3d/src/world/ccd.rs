@@ -191,7 +191,7 @@ impl MovingShapes {
                 let sh = s.shape(id)?;
                 cursor = sh.next;
                 let d = sh.data();
-                if d.is_sensor {
+                if d.is_sensor || d.shape.is_empty() {
                     continue;
                 }
                 let origin = instance(b, d);
@@ -284,6 +284,7 @@ struct SweepScene<'a, P> {
     finals: &'a [BodyState3d],
     suppressed: &'a [(BodyId, BodyId)],
     filter: &'a dyn PureParallelContactFilter,
+    combiners: hooks::MaterialCombiners,
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -330,6 +331,9 @@ fn width(shape: &Shape3d) -> f32 {
         | Shape3d::Voxels(_) => f32::INFINITY,
         Shape3d::TaperedCapsule(c) => 2. * min_f32(c.radius_a, c.radius_b),
         Shape3d::Cylinder(c) => 2. * min_f32(c.radius, c.half_height),
+        Shape3d::TaperedCylinder(c) => {
+            2. * min_f32(max_f32(c.top_radius, c.bottom_radius), c.half_height)
+        }
         _ => geom::MIN_SHAPE_THICKNESS_3D,
     }
 }
@@ -379,6 +383,7 @@ impl Support<'_> {
             Shape3d::Capsule(x) => x.support(d),
             Shape3d::TaperedCapsule(x) => x.support(d),
             Shape3d::Cylinder(x) => x.support(d),
+            Shape3d::TaperedCylinder(x) => x.support(d),
             Shape3d::ConvexHull(x) => x.support(d),
             _ => return 0.,
         };
@@ -561,7 +566,7 @@ impl<P: WorldPos3> SweepScene<'_, P> {
             let a = self.s.shape(id)?;
             next = a.next;
             let da = a.data();
-            if da.is_sensor || da.shape.is_concave() {
+            if da.is_sensor || da.shape.is_concave() || da.shape.is_empty() {
                 continue;
             }
             let origin = instance(b, da);
@@ -627,9 +632,11 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                 // Sum of the pivot paths bounds relative translation and both
                 // angular arcs, even for opposing motion and full rotations.
                 let relative_sweep = swept.travel + travel.unwrap_or(0.);
-                if (!bullet && s.body_type() == BodyType::Dynamic)
+                if ((!bullet || !self.s.config.enable_dynamic_ccd)
+                    && s.body_type() == BodyType::Dynamic)
                     || (!bullet && dc.shape.is_concave() && relative_sweep < thresh)
                     || dc.is_sensor
+                    || dc.shape.is_empty()
                     || !da.filter.matches(dc.filter)
                     || self.s.ignored.contains(b.id, sh.owner)
                     || self
@@ -875,12 +882,19 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                         let material = if let Some((h, cache)) =
                             effects.as_mut().and_then(|e| e.hooks.as_mut())
                         {
-                            let contact = SolverContact3d::new(
+                            let contact = match SolverContact3d::new(
                                 a,
                                 c,
                                 if a.id == id { -hit.normal } else { hit.normal },
                                 hit.separation,
-                            );
+                                self.combiners,
+                            ) {
+                                Ok(c) => c,
+                                Err(e) => {
+                                    error = Some(e);
+                                    return;
+                                }
+                            };
                             let contact = match cache.apply(
                                 *h,
                                 contact,
@@ -904,7 +918,19 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                             }
                             contact
                         } else {
-                            SolverContact3d::new(a, c, hit.normal, hit.separation)
+                            match SolverContact3d::new(
+                                a,
+                                c,
+                                hit.normal,
+                                hit.separation,
+                                self.combiners,
+                            ) {
+                                Ok(c) => c,
+                                Err(e) => {
+                                    error = Some(e);
+                                    return;
+                                }
+                            }
                         };
                         let key = (id, sh.id, hit.subshape);
                         if time < fraction
@@ -1051,7 +1077,9 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                 self.inactive
                     .query_aabb_with(area, da.filter, mode, |i| test(i, None));
             }
-            if bullet || self.moving.kinematics.is_some_and(|a| a.intersects(area)) {
+            if (bullet && self.s.config.enable_dynamic_ccd)
+                || self.moving.kinematics.is_some_and(|a| a.intersects(area))
+            {
                 self.moving
                     .visit(self.awake, area, da.filter, mode, ordered, |i, travel| {
                         if i != id.index {
@@ -1065,7 +1093,11 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                     .visit(area, da.filter, mode, |i| test(i, None));
             }
             #[cfg(feature = "articulation")]
-            if bullet && push.is_none() && !self.s.trees.is_empty() {
+            if bullet
+                && self.s.config.enable_dynamic_ccd
+                && push.is_none()
+                && !self.s.trees.is_empty()
+            {
                 self.s
                     .trees
                     .ccd_links(area, origin, |link, sid, desc, tb| {
@@ -1125,6 +1157,13 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                         && best.as_ref().is_none_or(|old| key < old.key))
                                 {
                                     let normal = -h.contact_normal;
+                                    let (friction, restitution) = hooks::combine_material_coeffs(
+                                        da,
+                                        sqrt_f32(da.friction),
+                                        desc,
+                                        sqrt_f32(desc.friction),
+                                        self.combiners,
+                                    )?;
                                     let mut edit = SolverContact3d {
                                         shapes: [id, sid],
                                         bodies: [b.id, owner],
@@ -1133,8 +1172,8 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                         separation: h.separation,
                                         enabled: true,
                                         latch_state: 0,
-                                        friction: sqrt_f32(da.friction) * sqrt_f32(desc.friction),
-                                        restitution: max_f32(da.restitution, desc.restitution),
+                                        friction,
+                                        restitution,
                                         tangent_velocity: da.tangent_speed - desc.tangent_speed,
                                     };
                                     if let Some((hook, cache)) =
@@ -1371,7 +1410,8 @@ impl SweepHit {
             t.lin_vel = target_velocity;
             t.ang_vel = target_spin;
         }
-        let hit = (a.data().enable_hit_events || bsh.data().enable_hit_events) && speed > threshold;
+        let hit = (a.data().enable_hit_events || bsh.data().enable_hit_events)
+            && solver::meets_hit_event_threshold(s.config, speed);
         let (shapes, bodies) = if moving < target {
             ([moving, target], [b.id, bsh.owner])
         } else {
@@ -1430,7 +1470,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 let a = self.s.shapes.get(id.index as usize).ok_or(BAD)?;
                 cursor = a.next;
                 let da = a.data();
-                if da.is_sensor || da.shape.is_concave() {
+                if da.is_sensor || da.shape.is_concave() || da.shape.is_empty() {
                     continue;
                 }
                 let arm = b.rotation.rotate(da.local_transform.p - b.center);
@@ -1642,6 +1682,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 finals: &[],
                 suppressed: &b.suppressed,
                 filter,
+                combiners: self.combiners,
             };
             let awake = &self.s.sets.awake_set;
             for_each_dense_pair(
@@ -1955,7 +1996,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 let mass = n.dot(product(ma + mb, n));
                 if excess > 0. && mass > 0. {
                     if let Some(h) = hooks {
-                        let contact = SolverContact3d::new(a, b, n, -depth);
+                        let contact = SolverContact3d::new(a, b, n, -depth, self.combiners)?;
                         if !self
                             .broad
                             .hook_cache
@@ -2005,7 +2046,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 let sh = self.s.shape(id)?;
                 cursor = sh.next;
                 let d = sh.data();
-                if d.is_sensor || d.shape.is_concave() {
+                if d.is_sensor || d.shape.is_concave() || d.shape.is_empty() {
                     continue;
                 }
                 let ta = Transform3 {
@@ -2069,7 +2110,7 @@ impl<P: WorldPos3> World3dCore<P> {
                                 return;
                             }
                             if let Some(hook) = hooks {
-                                let edit = SolverContact3d::new(
+                                let edit = match SolverContact3d::new(
                                     a,
                                     b,
                                     if a.id == id {
@@ -2078,7 +2119,14 @@ impl<P: WorldPos3> World3dCore<P> {
                                         h.contact_normal
                                     },
                                     h.separation,
-                                );
+                                    self.combiners,
+                                ) {
+                                    Ok(e) => e,
+                                    Err(e) => {
+                                        error = Some(e);
+                                        return;
+                                    }
+                                };
                                 match self.broad.hook_cache.apply(
                                     hook,
                                     edit,
@@ -2238,6 +2286,7 @@ impl<P: WorldPos3> World3dCore<P> {
             finals: &self.broad.ccd.states,
             suppressed: &self.broad.suppressed,
             filter,
+            combiners: self.combiners,
         };
         let ordered = hooks.is_some() || !self.s.passage.surfaces.is_empty();
         let hit = scene.search(b, v, slot, ordered.then_some(&mut effects), push)?;

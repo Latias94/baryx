@@ -82,6 +82,36 @@ fn encode_joint_kind(w: &mut BinaryWriter<'_>, k: JointKind3d) -> Result<(), Phy
                 }
             }
         }
+        Path(pc) => {
+            w.u32(11)?;
+            idw(w, pc.path_id.raw())?;
+            w.u8(pc.rotation_mode as u8)?;
+            f32w(w, pc.max_friction_force)?;
+            encode_limit(w, pc.limits)?;
+            match pc.motor {
+                None => w.u8(0)?,
+                Some(PathMotor3d::Velocity {
+                    target_speed,
+                    max_force,
+                }) => {
+                    w.u8(1)?;
+                    f32w(w, target_speed)?;
+                    f32w(w, max_force)?;
+                }
+                Some(PathMotor3d::Position {
+                    target_fraction,
+                    frequency,
+                    damping_ratio,
+                    max_force,
+                }) => {
+                    w.u8(2)?;
+                    f32w(w, target_fraction)?;
+                    f32w(w, frequency)?;
+                    f32w(w, damping_ratio)?;
+                    f32w(w, max_force)?;
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -199,6 +229,35 @@ fn decode_joint_kind(r: &mut BinaryReader<'_>) -> Result<JointKind3d, PhysicsErr
                 twist_min,
                 twist_max,
                 motor,
+            })
+        }
+        11 => {
+            let raw_path = idr(r)?;
+            let path_id = PathId::from_raw((raw_path >> 32) as u32, raw_path as u32);
+            let rotation_mode =
+                PathRotationMode3d::from_u8(r.u8()?).ok_or(PhysicsError::BinaryMalformed)?;
+            let max_friction_force = f32r(r)?;
+            let limits = decode_limit(r)?;
+            let motor = match r.u8()? {
+                0 => None,
+                1 => Some(PathMotor3d::Velocity {
+                    target_speed: f32r(r)?,
+                    max_force: f32r(r)?,
+                }),
+                2 => Some(PathMotor3d::Position {
+                    target_fraction: f32r(r)?,
+                    frequency: f32r(r)?,
+                    damping_ratio: f32r(r)?,
+                    max_force: f32r(r)?,
+                }),
+                _ => return Err(PhysicsError::BinaryMalformed),
+            };
+            Path(PathConstraint3d {
+                path_id,
+                rotation_mode,
+                limits,
+                motor,
+                max_friction_force,
             })
         }
         _ => return Err(PhysicsError::BinaryMalformed),

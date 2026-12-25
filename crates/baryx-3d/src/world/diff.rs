@@ -751,6 +751,9 @@ fn shape_tag_3d(s: &Shape3d) -> u64 {
         Shape3d::HeightField(_) => 8,
         Shape3d::Voxels(_) => 9,
         Shape3d::Scaled(_) => 10,
+        Shape3d::TaperedCylinder(_) => 11,
+        Shape3d::OffsetCenterOfMass(_) => 12,
+        Shape3d::Empty(_) => 13,
     }
 }
 
@@ -834,6 +837,22 @@ fn diff_shape_slot_3d<P: WorldPos3>(
                 "restitution",
                 f32_bits(da.restitution),
                 f32_bits(db.restitution),
+            )
+        })
+        .or_else(|| {
+            check_shape(
+                id,
+                "friction_combine_rule",
+                da.friction_combine_rule as u64,
+                db.friction_combine_rule as u64,
+            )
+        })
+        .or_else(|| {
+            check_shape(
+                id,
+                "restitution_combine_rule",
+                da.restitution_combine_rule as u64,
+                db.restitution_combine_rule as u64,
             )
         })
         .or_else(|| {
@@ -924,6 +943,7 @@ fn joint_kind_tag_3d(k: JointKind3d) -> u64 {
         JointKind3d::RackAndPinion(_) => 8,
         JointKind3d::Pulley(_) => 9,
         JointKind3d::SwingTwist(_) => 10,
+        JointKind3d::Path(_) => 11,
     }
 }
 
@@ -1470,6 +1490,100 @@ fn diff_joint_kind_3d<P: WorldPos3>(
                 p2.ground_anchor_b.z.to_bits(),
             )
         }),
+        (JointKind3d::Path(p1), JointKind3d::Path(p2)) => {
+            check_joint(id, "path.path_id", p1.path_id.raw(), p2.path_id.raw())
+                .or_else(|| {
+                    check_joint(
+                        id,
+                        "path.rotation_mode",
+                        p1.rotation_mode as u64,
+                        p2.rotation_mode as u64,
+                    )
+                })
+                .or_else(|| {
+                    check_joint(
+                        id,
+                        "path.max_friction_force",
+                        f32_bits(p1.max_friction_force),
+                        f32_bits(p2.max_friction_force),
+                    )
+                })
+                .or_else(|| {
+                    let (lo1, hi1) = p1.limits.map_or((None, None), |(x, y)| (Some(x), Some(y)));
+                    let (lo2, hi2) = p2.limits.map_or((None, None), |(x, y)| (Some(x), Some(y)));
+                    check_joint(id, "path.limit.lo", opt_f32_bits(lo1), opt_f32_bits(lo2)).or_else(
+                        || check_joint(id, "path.limit.hi", opt_f32_bits(hi1), opt_f32_bits(hi2)),
+                    )
+                })
+                .or_else(|| {
+                    let tag = |m: Option<PathMotor3d>| match m {
+                        None => 0u64,
+                        Some(PathMotor3d::Velocity { .. }) => 1,
+                        Some(PathMotor3d::Position { .. }) => 2,
+                    };
+                    check_joint(id, "path.motor.kind", tag(p1.motor), tag(p2.motor)).or_else(|| {
+                        match (p1.motor, p2.motor) {
+                            (
+                                Some(PathMotor3d::Velocity {
+                                    target_speed: s1,
+                                    max_force: f1,
+                                }),
+                                Some(PathMotor3d::Velocity {
+                                    target_speed: s2,
+                                    max_force: f2,
+                                }),
+                            ) => check_joint(
+                                id,
+                                "path.motor.target_speed",
+                                f32_bits(s1),
+                                f32_bits(s2),
+                            )
+                            .or_else(|| {
+                                check_joint(id, "path.motor.max_force", f32_bits(f1), f32_bits(f2))
+                            }),
+                            (
+                                Some(PathMotor3d::Position {
+                                    target_fraction: t1,
+                                    frequency: hz1,
+                                    damping_ratio: z1,
+                                    max_force: f1,
+                                }),
+                                Some(PathMotor3d::Position {
+                                    target_fraction: t2,
+                                    frequency: hz2,
+                                    damping_ratio: z2,
+                                    max_force: f2,
+                                }),
+                            ) => check_joint(
+                                id,
+                                "path.motor.target_fraction",
+                                f32_bits(t1),
+                                f32_bits(t2),
+                            )
+                            .or_else(|| {
+                                check_joint(
+                                    id,
+                                    "path.motor.frequency",
+                                    f32_bits(hz1),
+                                    f32_bits(hz2),
+                                )
+                            })
+                            .or_else(|| {
+                                check_joint(
+                                    id,
+                                    "path.motor.damping_ratio",
+                                    f32_bits(z1),
+                                    f32_bits(z2),
+                                )
+                            })
+                            .or_else(|| {
+                                check_joint(id, "path.motor.max_force", f32_bits(f1), f32_bits(f2))
+                            }),
+                            _ => None,
+                        }
+                    })
+                })
+        }
         _ => None,
     }
 }

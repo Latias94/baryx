@@ -142,7 +142,7 @@ impl<P: WorldPos3> World3dCore<P> {
     ) -> Res<CompoundChildId> {
         let i = self.s.ids.compounds.index(h)?;
         let d = child.into();
-        check(!matches!(d.shape, Shape3d::HalfSpace(_)))?;
+        check(!matches!(d.shape.baked(), Shape3d::HalfSpace(_)))?;
         let mut result = None;
         self.transaction(|w| {
             let id = w.attach_shape(h.body, d)?;

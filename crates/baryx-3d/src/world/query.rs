@@ -153,7 +153,7 @@ impl QueryFilter3d {
         back_face_mode: BackFaceMode::CollideWithBackFaces,
         treat_convex_as_solid: true,
     };
-    fn validated(self) -> Res<Self> {
+    pub(super) fn validated(self) -> Res<Self> {
         check(self.body_types & !Self::ALL.body_types == 0)?;
         Ok(self)
     }

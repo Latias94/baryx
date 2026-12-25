@@ -1,4 +1,56 @@
 use super::*;
+/// Deterministic world-level callback overriding how two shapes' surface coefficients
+/// (friction or restitution) are combined into one contact coefficient.
+///
+/// Receives `(coeff_a, user_data_a, coeff_b, user_data_b)` in canonical shape order.
+/// Must be pure, deterministic, and return finite nonnegative values (`0.0..=1.0` for restitution).
+pub type MaterialCombiner3d = fn(f32, u64, f32, u64) -> f32;
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct MaterialCombiners {
+    pub friction: Option<MaterialCombiner3d>,
+    pub restitution: Option<MaterialCombiner3d>,
+}
+
+pub(super) fn combine_material_coeffs(
+    a: &ShapeDesc3d,
+    sqrt_fa: f32,
+    b: &ShapeDesc3d,
+    sqrt_fb: f32,
+    combiners: MaterialCombiners,
+) -> Res<(f32, f32)> {
+    let friction = if let Some(f) = combiners.friction {
+        let v = flush_subnormal_f32(f(a.friction, a.user_data, b.friction, b.user_data));
+        finite(v.is_finite())?;
+        check(v >= 0.0)?;
+        v
+    } else if a.friction_combine_rule == CoefficientCombineRule::DEFAULT_FRICTION
+        && b.friction_combine_rule == CoefficientCombineRule::DEFAULT_FRICTION
+    {
+        sqrt_fa * sqrt_fb
+    } else {
+        CoefficientCombineRule::resolve_friction(a.friction_combine_rule, b.friction_combine_rule)
+            .combine(a.friction, b.friction)
+    };
+    let restitution = if let Some(r) = combiners.restitution {
+        let v = flush_subnormal_f32(r(a.restitution, a.user_data, b.restitution, b.user_data));
+        finite(v.is_finite())?;
+        check((0.0..=1.0).contains(&v))?;
+        v
+    } else if a.restitution_combine_rule == CoefficientCombineRule::DEFAULT_RESTITUTION
+        && b.restitution_combine_rule == CoefficientCombineRule::DEFAULT_RESTITUTION
+    {
+        max_f32(a.restitution, b.restitution)
+    } else {
+        CoefficientCombineRule::resolve_restitution(
+            a.restitution_combine_rule,
+            b.restitution_combine_rule,
+        )
+        .combine(a.restitution, b.restitution)
+    };
+    Ok((friction, restitution))
+}
+
 /// Solver material overrides for one contact patch. Geometry is read-only to the solver.
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
@@ -32,9 +84,17 @@ impl SolverContact3d {
     pub fn contact_id(&self) -> [ShapeId; 2] {
         self.shapes
     }
-    pub(super) fn new(a: &ShapeSlot3d, b: &ShapeSlot3d, normal: Vec3, separation: f32) -> Self {
+    pub(super) fn new(
+        a: &ShapeSlot3d,
+        b: &ShapeSlot3d,
+        normal: Vec3,
+        separation: f32,
+        combiners: MaterialCombiners,
+    ) -> Res<Self> {
         let (x, y) = (a.data(), b.data());
-        Self {
+        let (friction, restitution) =
+            combine_material_coeffs(x, a.sqrt_friction, y, b.sqrt_friction, combiners)?;
+        Ok(Self {
             latch_state: 0,
             shapes: [a.id, b.id],
             bodies: [a.owner, b.owner],
@@ -42,11 +102,11 @@ impl SolverContact3d {
             articulation_links: [None; 2],
             normal,
             separation,
-            friction: sqrt_f32(x.friction) * sqrt_f32(y.friction),
-            restitution: max_f32(x.restitution, y.restitution),
+            friction,
+            restitution,
             tangent_velocity: x.tangent_speed - y.tangent_speed,
             enabled: true,
-        }
+        })
     }
     pub(super) fn validate(&self) -> Res {
         finite(
@@ -383,6 +443,7 @@ pub(super) fn modify<P: WorldPos3>(
     patches: &mut Vec<Manifold3d>,
     overrides: &mut Vec<SolverContact3d>,
     hooks: Option<&dyn PhysicsHooks3d>,
+    combiners: MaterialCombiners,
 ) -> Res {
     overrides.clear();
     let mut read = 0;
@@ -426,7 +487,7 @@ pub(super) fn modify<P: WorldPos3>(
                 .points()
                 .iter()
                 .fold(f32::INFINITY, |x, p| min_f32(x, p.separation));
-            let mut edit = SolverContact3d::new(a, b, patch.normal, gap);
+            let mut edit = SolverContact3d::new(a, b, patch.normal, gap, combiners)?;
             if !sensor && let Some(h) = hooks {
                 edit = cache.apply(
                     h,

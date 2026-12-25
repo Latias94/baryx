@@ -524,6 +524,9 @@ impl NarrowBlock {
             // The box SAT starts with three face tests in the relative frame.
             // Recomputing both world AABBs first duplicates the candidate test.
             let (left, right) = (da.shape.baked(), dc.shape.baked());
+            if left.is_empty() || right.is_empty() {
+                continue;
+            }
             let boxes = matches!((left, right), (Shape3d::Box(_), Shape3d::Box(_)));
             if !boxes
                 && !matches!(left, Shape3d::HalfSpace(_))
@@ -631,8 +634,8 @@ impl NarrowBlock {
                     });
                     if m.point_count == 4
                         && !boxes
-                        && (matches!(left, Shape3d::Cylinder(_))
-                            || matches!(right, Shape3d::Cylinder(_)))
+                        && (matches!(left, Shape3d::Cylinder(_) | Shape3d::TaperedCylinder(_))
+                            || matches!(right, Shape3d::Cylinder(_) | Shape3d::TaperedCylinder(_)))
                     {
                         // Cap clips are cyclic. Pair opposite rim witnesses to balance
                         // the torque of a normal load without changing feature IDs.
@@ -819,7 +822,7 @@ pub(super) struct Finalized<P> {
     quarantined: bool,
 }
 fn extent<P: WorldPos3>(b: &BodySim3d<P>, d: &ShapeDesc3d) -> f32 {
-    if d.is_sensor || matches!(d.shape, Shape3d::HalfSpace(_)) {
+    if d.is_sensor || matches!(d.shape.baked(), Shape3d::HalfSpace(_)) || d.shape.is_empty() {
         return 0.;
     }
     let a = d.shape.compute_aabb(d.local_transform);
@@ -977,9 +980,12 @@ impl<P: WorldPos3> World3dCore<P> {
     }
     pub(super) fn plan_static_shape(&mut self, b: BodySim3d<P>, shape: &ShapeDesc3d) -> Res {
         self.broad.static_wakes.clear();
-        if matches!(shape.shape, Shape3d::HalfSpace(_)) {
+        if matches!(shape.shape.baked(), Shape3d::HalfSpace(_)) {
             self.collect_plane_wakes(b, shape);
             return self.plan_wakes();
+        }
+        if shape.shape.is_empty() {
+            return Ok(());
         }
         self.collect_overlaps(
             proxy_bounds(&b, shape, self.s.config.speculative_distance),
@@ -997,8 +1003,11 @@ impl<P: WorldPos3> World3dCore<P> {
         while let Some(id) = cursor {
             let sh = self.s.shape(id)?;
             cursor = sh.next;
-            if matches!(sh.data().shape, Shape3d::HalfSpace(_)) {
+            if matches!(sh.data().shape.baked(), Shape3d::HalfSpace(_)) {
                 self.collect_plane_wakes(b, &sh.data().clone());
+                continue;
+            }
+            if sh.data().shape.is_empty() {
                 continue;
             }
             self.collect_overlaps(
@@ -1382,6 +1391,9 @@ impl<P: WorldPos3> World3dCore<P> {
                 while let Some(id) = cursor {
                     let sh = s.shape(id)?;
                     cursor = sh.next;
+                    if sh.data().shape.is_empty() {
+                        continue;
+                    }
                     let area = s.bounds(sh);
                     let mask = sh.data().filter;
                     let start = b.wake_pairs.len();
@@ -1471,6 +1483,7 @@ impl<P: WorldPos3> World3dCore<P> {
                     trees::Policy {
                         filter,
                         hooks,
+                        combiners: self.combiners,
                         pairs: pair_limit,
                     },
                     true,
@@ -1699,6 +1712,7 @@ impl<P: WorldPos3> World3dCore<P> {
                         &mut block.manifolds,
                         overrides,
                         hooks,
+                        self.combiners,
                     )?;
                 }
             }
@@ -2231,6 +2245,9 @@ impl<P: WorldPos3> World3dCore<P> {
                 while let Some(id) = next {
                     let sh = self.s.shape(id)?;
                     next = sh.next;
+                    if sh.data().shape.is_empty() {
+                        continue;
+                    }
                     dirty |= self.awake.try_update_proxy(
                         self.proxies_by_shape[sh.id.index as usize].ok_or(BAD)?,
                         proxy_bounds(&sim, sh.data(), c.speculative_distance),
@@ -2276,7 +2293,13 @@ impl<P: WorldPos3> World3dCore<P> {
                 }
                 let a = self.s.sim(sa);
                 let b = self.s.sim(sb);
-                if d.prevents_sleep(a, b, self.s.links[k].cache.phase, c.linear_slop) {
+                if d.prevents_sleep(
+                    a,
+                    b,
+                    self.s.links[k].cache.phase,
+                    c.linear_slop,
+                    &self.s.paths,
+                ) {
                     for slot in [sa, sb] {
                         if slot.set_index != SET_AWAKE {
                             continue;
@@ -2843,6 +2866,9 @@ impl<P: WorldPos3> World3dCore<P> {
         let mode = self.s.config.simd_mode;
         for &body in &self.s.continuous {
             let slot = self.s.slot(body)?;
+            if slot.body_type() == BodyType::Dynamic && !self.s.config.enable_dynamic_ccd {
+                continue;
+            }
             let b = self.s.sim(slot);
             let v = self.s.state(slot);
             let d = b
@@ -2864,7 +2890,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 let sh = self.s.shape(id)?;
                 cursor = sh.next;
                 let a = sh.data();
-                if a.is_sensor {
+                if a.is_sensor || a.shape.is_empty() {
                     continue;
                 }
                 let ta = pose(b, b.position, a);
@@ -2940,7 +2966,7 @@ impl<P: WorldPos3> World3dCore<P> {
                                     return;
                                 }
                                 if let Some(h) = hooks {
-                                    let edit = SolverContact3d::new(
+                                    let edit = match SolverContact3d::new(
                                         x,
                                         y,
                                         if x.id == id {
@@ -2949,7 +2975,14 @@ impl<P: WorldPos3> World3dCore<P> {
                                             -hit.contact_normal
                                         },
                                         hit.separation,
-                                    );
+                                        self.combiners,
+                                    ) {
+                                        Ok(edit) => edit,
+                                        Err(e) => {
+                                            error = Some(e);
+                                            return;
+                                        }
+                                    };
                                     match self.broad.hook_cache.apply(
                                         h,
                                         edit,

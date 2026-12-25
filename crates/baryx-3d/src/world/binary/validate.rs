@@ -94,11 +94,16 @@ fn bodies<P: WorldPos3>(world: &World3dCore<P>) -> Res {
             let d = sh.desc.as_ref().ok_or(BAD)?;
             validate_shape(&mut d.clone(), slot.body_type())?;
             world.validate_bounds(b, d)?;
-            let plane = matches!(d.shape, Shape3d::HalfSpace(_));
+            let plane = matches!(d.shape.baked(), Shape3d::HalfSpace(_));
+            let empty = d.shape.is_empty();
             if plane && slot.set_index == SET_STATIC {
                 planes.push(id);
             }
-            let owner = if plane || slot.set_index == SET_DISABLED || slot.flags() & MOUNTED != 0 {
+            let owner = if plane
+                || empty
+                || slot.set_index == SET_DISABLED
+                || slot.flags() & MOUNTED != 0
+            {
                 ProxyOwner::Disabled
             } else if slot.set_index == SET_AWAKE {
                 ProxyOwner::Awake
@@ -182,6 +187,10 @@ fn constraints<P: WorldPos3>(s: &State<P>) -> Res {
             check(ids.insert(j.id) && s.ids.joint.is_valid(j.id.index, j.id.generation))?;
             let mut d = j.desc;
             d.validate()?;
+            if let JointKind3d::Path(pc) = d.kind {
+                let path = s.paths.get(pc.path_id).ok_or(BAD)?;
+                pc.validate_against_path(path)?;
+            }
             check_partition(d.body_a, d.body_b)?;
         }
         let mut prev_key = None;

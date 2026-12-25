@@ -405,6 +405,10 @@ impl<P: WorldPos3> World3dCore<P> {
         let unchanged_kind = prev.kind == d.kind;
         let unchanged_frame = prev.frame == d.frame;
         d.validate()?;
+        if let JointKind3d::Path(pc) = d.kind {
+            let path = self.s.paths.get(pc.path_id).ok_or(BAD)?;
+            pc.validate_against_path(path)?;
+        }
         if unchanged_kind {
             d.kind = prev.kind;
         }

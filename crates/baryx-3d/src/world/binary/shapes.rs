@@ -97,6 +97,22 @@ pub(super) fn encode_shape(w: &mut BinaryWriter<'_>, s: &Shape3d) -> Result<(), 
             f32w(w, x.radius_a)?;
             f32w(w, x.radius_b)?;
         }
+        Shape3d::TaperedCylinder(x) => {
+            w.u32(11)?;
+            f32w(w, x.half_height)?;
+            f32w(w, x.top_radius)?;
+            f32w(w, x.bottom_radius)?;
+            f32w(w, x.convex_radius)?;
+        }
+        Shape3d::OffsetCenterOfMass(x) => {
+            w.u32(12)?;
+            v3w(w, x.offset())?;
+            encode_shape(w, x.inner())?;
+        }
+        Shape3d::Empty(x) => {
+            w.u32(13)?;
+            v3w(w, x.center_of_mass)?;
+        }
     }
     Ok(())
 }
@@ -104,9 +120,14 @@ pub(super) fn decode_shape(
     r: &mut BinaryReader<'_>,
     l: BinaryLimits,
 ) -> Result<Shape3d, PhysicsError> {
-    decode_geometry(r, l, true)
+    decode_geometry(r, l, true, true)
 }
-fn decode_geometry(r: &mut BinaryReader<'_>, l: BinaryLimits, allow_scaled: bool) -> Res<Shape3d> {
+fn decode_geometry(
+    r: &mut BinaryReader<'_>,
+    l: BinaryLimits,
+    allow_scaled: bool,
+    allow_offset_com: bool,
+) -> Res<Shape3d> {
     let allow_signed = !allow_scaled;
     match r.u32()? {
         0 => Ok(Shape3d::Sphere(Sphere3d {
@@ -193,7 +214,7 @@ fn decode_geometry(r: &mut BinaryReader<'_>, l: BinaryLimits, allow_scaled: bool
         }
         7 if allow_scaled => {
             let scale = v3r(r)?;
-            let baked = decode_geometry(r, l, false)?;
+            let baked = decode_geometry(r, l, false, allow_offset_com)?;
             Ok(Shape3d::Scaled(Arc::new(ScaledShape3d::from_baked(
                 baked, scale,
             )?)))
@@ -237,6 +258,20 @@ fn decode_geometry(r: &mut BinaryReader<'_>, l: BinaryLimits, allow_scaled: bool
             radius_a: f32r(r)?,
             radius_b: f32r(r)?,
         })),
+        11 => Ok(Shape3d::TaperedCylinder(TaperedCylinder3d::try_new(
+            f32r(r)?,
+            f32r(r)?,
+            f32r(r)?,
+            f32r(r)?,
+        )?)),
+        12 if allow_offset_com => {
+            let offset = v3r(r)?;
+            let inner = decode_geometry(r, l, allow_scaled, false)?;
+            Ok(Shape3d::OffsetCenterOfMass(Arc::new(
+                OffsetCenterOfMassShape3d::try_new(Arc::new(inner), offset)?,
+            )))
+        }
+        13 => Ok(Shape3d::Empty(EmptyShape3d::try_new(v3r(r)?)?)),
         _ => Err(PhysicsError::BinaryMalformed),
     }
 }
@@ -290,6 +325,8 @@ pub(in crate::world) fn decode_desc(
         density,
         friction,
         restitution,
+        friction_combine_rule: CoefficientCombineRule::DEFAULT_FRICTION,
+        restitution_combine_rule: CoefficientCombineRule::DEFAULT_RESTITUTION,
         rolling_resistance,
         tangent_speed,
         filter,
@@ -342,6 +379,7 @@ impl ShapeTable {
             Shape3d::HeightField(a) => Arc::as_ptr(a) as usize,
             Shape3d::Voxels(a) => Arc::as_ptr(a) as usize,
             Shape3d::Scaled(a) => Arc::as_ptr(a) as usize,
+            Shape3d::OffsetCenterOfMass(a) => Arc::as_ptr(a) as usize,
             _ => {
                 w.u32(u32::MAX)?;
                 return encode_shape(w, shape);

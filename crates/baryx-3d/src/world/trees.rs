@@ -38,6 +38,7 @@ struct Collider {
 pub(super) struct Policy<'a> {
     pub filter: &'a dyn PureParallelContactFilter,
     pub hooks: Option<&'a dyn PhysicsHooks3d>,
+    pub combiners: hooks::MaterialCombiners,
     pub pairs: usize,
 }
 
@@ -72,6 +73,9 @@ impl<P: WorldPos3> Entry<P> {
         let expand = Vec3::splat(pad);
         let mut total = Aabb3::EMPTY;
         for c in self.shapes.iter() {
+            if c.desc.shape.is_empty() {
+                continue;
+            }
             let pose = self.tree.link_world_pose(c.link)? * c.desc.local_transform;
             let b = c.desc.shape.compute_aabb(pose);
             let bounds = self

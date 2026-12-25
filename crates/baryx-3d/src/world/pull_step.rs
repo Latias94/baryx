@@ -1,0 +1,415 @@
+//! Pull-model step execution (`begin_step` / `continue_step` / `finish_step`) backed by
+//! [`StepSession::poll_batch`] with bit-exact parity to [`World3dCore::step`].
+use super::*;
+
+const STEP_PLAN: [StepStage; 4] = [
+    StepStage {
+        kind: TaskKind::BroadPhasePairs,
+        units: 1,
+    },
+    StepStage {
+        kind: TaskKind::NarrowPhaseCollide,
+        units: 1,
+    },
+    StepStage {
+        kind: TaskKind::SolverGang,
+        units: 1,
+    },
+    StepStage {
+        kind: TaskKind::FinalizeBodies,
+        units: 1,
+    },
+];
+
+/// Stage executor paired with [`StepSession`] inside [`WorldStep3d::split`].
+pub struct WorldStepExecutor3d<'a, P: WorldPos3 = Vec3> {
+    world: &'a mut World3dCore<P>,
+    dt: f32,
+    scheduler: &'a dyn TaskScheduler,
+    filter: &'a dyn PureParallelContactFilter,
+    hooks: Option<&'a dyn PhysicsHooks3d>,
+    journaled: bool,
+    failed: Option<PhysicsError>,
+    checkpoint: Option<Box<CoreCheckpoint3d<P>>>,
+    saved_epoch: u64,
+    saved_kind: QueryEpoch3d,
+    saved_dirty: bool,
+    outer_cow: Option<CowPoolUndo>,
+    committed: bool,
+}
+
+impl<P: WorldPos3> WorldStepExecutor3d<'_, P> {
+    /// Executes every unit in a claimed [`StepBatch`] in ascending order.
+    pub fn execute_batch(&mut self, batch: StepBatch<'_>) -> Res {
+        if let Some(err) = self.failed {
+            return Err(err);
+        }
+        let mut stage_err: Option<PhysicsError> = None;
+        batch.execute(|kind, _, _| {
+            if stage_err.is_none()
+                && let Err(e) = self.world.execute_step_stage(
+                    kind,
+                    self.dt,
+                    self.scheduler,
+                    self.filter,
+                    self.hooks,
+                )
+            {
+                stage_err = Some(e);
+            }
+        });
+        if let Some(e) = stage_err {
+            self.failed = Some(e);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Executes a single claimed [`StepWork`] unit.
+    pub fn execute_work(&mut self, work: StepWork<'_>) -> Res {
+        if let Some(err) = self.failed {
+            return Err(err);
+        }
+        let mut stage_err: Option<PhysicsError> = None;
+        work.execute(|kind, _, _| {
+            if let Err(e) = self.world.execute_step_stage(
+                kind,
+                self.dt,
+                self.scheduler,
+                self.filter,
+                self.hooks,
+            ) {
+                stage_err = Some(e);
+            }
+        });
+        if let Some(e) = stage_err {
+            self.failed = Some(e);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    fn rollback_if_needed(&mut self) -> Res {
+        if self.committed {
+            return Ok(());
+        }
+        self.committed = true;
+        if self.journaled {
+            let undo = self.world.pools.cow_undo.take().unwrap_or_default();
+            let mut result = Ok(());
+            if let Some(mut j) = self.checkpoint.take() {
+                match self.world.restore_core(&j.before, undo.original) {
+                    Ok(()) => {
+                        self.world.epoch = self.saved_epoch;
+                        self.world.epoch_kind = self.saved_kind;
+                        self.world.dirty = self.saved_dirty;
+                        self.world.moves.clone_from(&j.moves);
+                        self.world.broad.candidates.clone_from(&j.candidates);
+                    }
+                    Err(e) => result = Err(e),
+                }
+                ::core::mem::swap(&mut j.events, &mut self.world.events);
+                ::core::mem::swap(&mut j.log, &mut self.world.log);
+                self.world.release_checkpoint(&mut j);
+                self.world.journal = Some(j);
+            }
+            self.world.pools.cow_undo = self.outer_cow.take();
+            result
+        } else {
+            self.world.swap_outputs();
+            Ok(())
+        }
+    }
+
+    fn finish_commit(&mut self) -> Res {
+        if let Some(err) = self.failed {
+            let _ = self.rollback_if_needed();
+            return Err(err);
+        }
+        let commit_res = self.world.commit_step_stages(self.hooks);
+        if let Err(err) = commit_res {
+            self.failed = Some(err);
+            let _ = self.rollback_if_needed();
+            return Err(err);
+        }
+        self.committed = true;
+        if self.journaled {
+            let undo = self.world.pools.cow_undo.take().unwrap_or_default();
+            if let Some(parent) = &mut self.outer_cow
+                && parent.original.is_none()
+            {
+                parent.original = undo.original;
+            }
+            self.world.pools.cow_undo = self.outer_cow.take();
+            if let Some(mut j) = self.checkpoint.take() {
+                if self.world.s.tick == j.before.step_index() {
+                    ::core::mem::swap(&mut j.events, &mut self.world.events);
+                    ::core::mem::swap(&mut j.log, &mut self.world.log);
+                }
+                self.world.release_checkpoint(&mut j);
+                self.world.journal = Some(j);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Active pull-model simulation tick created by [`World3dCore::begin_step`] or
+/// [`World3dCore::begin_step_with_options`].
+///
+/// Advance with [`Self::continue_step`], [`Self::continue_step_batched`], or split out the
+/// underlying [`StepSession`] via [`Self::split`] to drive [`StepSession::poll_batch`] directly,
+/// then finalize with [`Self::finish_step`]. Dropping an unfinished `WorldStep3d` restores the
+/// world's reusable session buffer and rolls back transactional state.
+pub struct WorldStep3d<'a, P: WorldPos3 = Vec3> {
+    session: Option<StepSession>,
+    exec: WorldStepExecutor3d<'a, P>,
+}
+
+impl<'a, P: WorldPos3> WorldStep3d<'a, P> {
+    /// Returns a read-only view of the active [`StepSession`].
+    #[inline]
+    pub fn session(&self) -> &StepSession {
+        self.session.as_ref().expect("active step session")
+    }
+
+    /// Returns the currently active stage ordinal (`stage_count()` once all stages finish).
+    #[inline]
+    pub fn current_stage(&self) -> usize {
+        self.session().current_stage()
+    }
+
+    /// Returns the number of stages in this step plan.
+    #[inline]
+    pub fn stage_count(&self) -> usize {
+        self.session().stage_count()
+    }
+
+    /// Returns `true` once all stages have completed.
+    #[inline]
+    pub fn is_complete(&self) -> bool {
+        self.session().finish()
+    }
+
+    /// Splits this pull-step into its [`StepSession`] and [`WorldStepExecutor3d`] so an external
+    /// scheduler or fiber loop can call [`StepSession::poll_batch`] directly.
+    #[inline]
+    pub fn split(&mut self) -> (&StepSession, &mut WorldStepExecutor3d<'a, P>) {
+        (
+            self.session.as_ref().expect("active step session"),
+            &mut self.exec,
+        )
+    }
+
+    /// Claims and executes the next single unit of work.
+    ///
+    /// Returns `Ok(true)` if work was executed and more stages may remain, or `Ok(false)` once
+    /// all stages are complete.
+    pub fn continue_step(&mut self) -> Res<bool> {
+        self.continue_step_batched(1)
+    }
+
+    /// Claims and executes up to `max_units.max(1)` units from the active stage via
+    /// [`StepSession::poll_batch`].
+    ///
+    /// Returns `Ok(true)` if a batch was executed, or `Ok(false)` once all stages are complete.
+    pub fn continue_step_batched(&mut self, max_units: usize) -> Res<bool> {
+        if let Some(err) = self.exec.failed {
+            return Err(err);
+        }
+        let session = self.session.as_ref().expect("active step session");
+        match session.poll_batch(max_units) {
+            StepBatchPoll::Work(batch) => {
+                self.exec.execute_batch(batch)?;
+                Ok(true)
+            }
+            StepBatchPoll::Complete => Ok(false),
+            StepBatchPoll::Pending => Ok(true),
+            StepBatchPoll::Aborted => {
+                self.exec.failed = Some(PhysicsError::InvalidParameter);
+                Err(PhysicsError::InvalidParameter)
+            }
+        }
+    }
+
+    /// Drains any remaining stages (if not already complete), commits step outputs, and returns
+    /// the reusable [`StepSession`] to the world.
+    pub fn finish_step(mut self) -> Res {
+        while self.continue_step()? {}
+        if self.session().is_aborted() {
+            self.exec.failed = Some(PhysicsError::InvalidParameter);
+            return Err(PhysicsError::InvalidParameter);
+        }
+        let result = self.exec.finish_commit();
+        if let Some(session) = self.session.take() {
+            self.exec.world.session = session;
+        }
+        result
+    }
+}
+
+impl<P: WorldPos3> Drop for WorldStep3d<'_, P> {
+    fn drop(&mut self) {
+        if !self.exec.committed {
+            let _ = self.exec.rollback_if_needed();
+        }
+        if let Some(session) = self.session.take() {
+            self.exec.world.session = session;
+        }
+    }
+}
+
+impl<P: WorldPos3> World3dCore<P> {
+    pub(super) fn needs_step_journal(&self, hooks: Option<&dyn PhysicsHooks3d>) -> bool {
+        let journaled = hooks.is_some()
+            || !self.s.custom.is_empty()
+            || self.limits.is_some()
+            || self
+                .s
+                .queue
+                .first()
+                .is_some_and(|op| op.tick() <= self.s.tick);
+        #[cfg(feature = "articulation")]
+        let journaled = journaled || !self.s.trees.is_empty();
+        journaled
+    }
+
+    pub(super) fn prepare_step_stages(&mut self, dt: f32, journaled: bool) -> Res {
+        if self
+            .s
+            .queue
+            .first()
+            .is_some_and(|x| x.tick() <= self.s.tick)
+        {
+            self.commit_due(journaled)?;
+        }
+        #[cfg(feature = "articulation")]
+        if !self.s.trees.is_empty() {
+            self.preflight_trees(dt)?;
+        }
+        self.preflight_sleep(dt)?;
+        self.refresh_passage()?;
+        self.profile.begin();
+        self.events.clear_preserving_capacity();
+        self.log.clear();
+        Ok(())
+    }
+
+    pub(super) fn execute_step_stage(
+        &mut self,
+        kind: TaskKind,
+        dt: f32,
+        scheduler: &dyn TaskScheduler,
+        filter: &dyn PureParallelContactFilter,
+        hooks: Option<&dyn PhysicsHooks3d>,
+    ) -> Res {
+        match kind {
+            TaskKind::BroadPhasePairs => self.publish().map(|_| self.profile.mark(0)),
+            TaskKind::NarrowPhaseCollide => self.detect(dt, scheduler, filter, hooks),
+            TaskKind::SolverGang => self.solve(
+                dt,
+                scheduler,
+                #[cfg(feature = "articulation")]
+                trees::Policy {
+                    filter,
+                    hooks,
+                    combiners: self.combiners,
+                    pairs: self.limits.map_or(usize::MAX, |v| {
+                        v.2.saturating_sub(self.broad.candidates.len())
+                    }),
+                },
+            ),
+            _ => {
+                self.stage_moves();
+                self.finalize(dt, filter, scheduler, hooks)
+            }
+            .and_then(|_| {
+                self.profile.mark(7);
+                self.publish()?;
+                self.profile.mark(8);
+                Ok(())
+            }),
+        }
+    }
+
+    pub(super) fn commit_step_stages(&mut self, hooks: Option<&dyn PhysicsHooks3d>) -> Res {
+        if hooks.is_some() {
+            self.broad.hook_cache.commit(&mut self.s.passage);
+        }
+        self.refresh_passage()?;
+        self.s.pending.finish(&mut self.events);
+        self.s.sensors.publish_passes(&mut self.events);
+        self.epoch = self.epoch.wrapping_add(1);
+        self.s.tick = self.s.tick.wrapping_add(1);
+        self.epoch_kind = QueryEpoch3d::Committed;
+        self.finish_moves();
+        if self.s.config.enable_determinism_log {
+            self.log.record(
+                self.s.tick,
+                DeterminismStage::PostSleepAndEvents,
+                self.final_stage_digest()?,
+            );
+        }
+        self.profile.mark(9);
+        Ok(())
+    }
+
+    /// Starts a pull-model fixed tick using [`InlineScheduler`] and [`AllowAllContactFilter`].
+    ///
+    /// Produces a bit-identical simulation state to [`Self::step`] with zero steady-state heap
+    /// allocations.
+    pub fn begin_step(&mut self, dt: f32) -> Res<WorldStep3d<'_, P>> {
+        self.begin_step_with_options(dt, &InlineScheduler, &AllowAllContactFilter, None)
+    }
+
+    /// Starts a pull-model fixed tick with an explicit host scheduler, parallel pair filter, and
+    /// optional ordered physics hooks.
+    pub fn begin_step_with_options<'a>(
+        &'a mut self,
+        dt: f32,
+        scheduler: &'a dyn TaskScheduler,
+        filter: &'a dyn PureParallelContactFilter,
+        hooks: Option<&'a dyn PhysicsHooks3d>,
+    ) -> Res<WorldStep3d<'a, P>> {
+        finite(dt.is_finite())?;
+        check((1e-8..=1e3).contains(&dt))?;
+        let journaled = self.needs_step_journal(hooks);
+        let (saved_epoch, saved_kind, saved_dirty) = (self.epoch, self.epoch_kind, self.dirty);
+        let mut checkpoint = None;
+        let mut outer_cow = None;
+        if journaled {
+            let mut j = self.journal.take().unwrap_or_default();
+            self.capture_step_checkpoint(&mut j);
+            outer_cow = self.pools.cow_undo.replace(CowPoolUndo::default());
+            checkpoint = Some(j);
+        } else {
+            self.swap_outputs();
+        }
+        let mut session = ::core::mem::take(&mut self.session);
+        session.begin_step(self.s.tick, &STEP_PLAN);
+        let mut step = WorldStep3d {
+            session: Some(session),
+            exec: WorldStepExecutor3d {
+                world: self,
+                dt,
+                scheduler,
+                filter,
+                hooks,
+                journaled,
+                failed: None,
+                checkpoint,
+                saved_epoch,
+                saved_kind,
+                saved_dirty,
+                outer_cow,
+                committed: false,
+            },
+        };
+        if let Err(err) = step.exec.world.prepare_step_stages(dt, journaled) {
+            step.exec.failed = Some(err);
+            let _ = step.exec.rollback_if_needed();
+            return Err(err);
+        }
+        Ok(step)
+    }
+}

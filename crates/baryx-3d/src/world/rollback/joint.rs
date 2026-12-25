@@ -67,6 +67,41 @@ pub(super) fn hash_joint_links(h: &mut CanonicalHasher, links: &[Link]) -> Res {
                     }
                 }
             }
+            Path(pc) => {
+                h.push_u32(11);
+                h.push_u64(pc.path_id.raw());
+                h.push_u32(pc.rotation_mode as u32);
+                h.push_f32(pc.max_friction_force)?;
+                h.push_u32(pc.limits.is_some() as u32);
+                if let Some((lo, hi)) = pc.limits {
+                    h.push_f32(lo)?;
+                    h.push_f32(hi)?;
+                }
+                match pc.motor {
+                    None => h.push_u32(0),
+                    Some(PathMotor3d::Velocity {
+                        target_speed,
+                        max_force,
+                    }) => {
+                        h.push_u32(1);
+                        h.push_f32(target_speed)?;
+                        h.push_f32(max_force)?;
+                    }
+                    Some(PathMotor3d::Position {
+                        target_fraction,
+                        frequency,
+                        damping_ratio,
+                        max_force,
+                    }) => {
+                        h.push_u32(2);
+                        h.push_f32(target_fraction)?;
+                        h.push_f32(frequency)?;
+                        h.push_f32(damping_ratio)?;
+                        h.push_f32(max_force)?;
+                    }
+                }
+                h.push_f32(j.cache.phase)?;
+            }
             Spherical => h.push_u32(0),
             Fixed => h.push_u32(1),
             Distance(l, u) => {

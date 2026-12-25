@@ -135,16 +135,18 @@ impl ConvexSupport3d for InflatedSupport<'_> {
 }
 pub(crate) fn convex(s: &Shape3d, mode: SimdMode) -> Option<ShapeSupport<'_>> {
     Some(ShapeSupport::Primitive(match s {
-        Shape3d::HalfSpace(_) => return None,
+        Shape3d::HalfSpace(_) | Shape3d::Empty(_) => return None,
         Shape3d::TaperedCapsule(x) => {
             return Some(ShapeSupport::Taper(x, min_f32(x.radius_a, x.radius_b)));
         }
+        Shape3d::TaperedCylinder(x) => x,
         Shape3d::Sphere(x) => x,
         Shape3d::Capsule(x) => x,
         Shape3d::Box(x) => x,
         Shape3d::Cylinder(x) => x,
         Shape3d::ConvexHull(x) => return Some(ShapeSupport::Hull(x, mode)),
         Shape3d::Scaled(s) => return convex(s.shape(), mode),
+        Shape3d::OffsetCenterOfMass(o) => return convex(o.inner(), mode),
         Shape3d::HeightField(_) | Shape3d::Voxels(_) | Shape3d::TriMesh(_) => return None,
     }))
 }

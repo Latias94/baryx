@@ -230,6 +230,106 @@ impl VoxelGrid3d {
     pub fn local_aabb(&self) -> Aabb3 {
         self.bounds
     }
+    /// Locally updates voxel occupancy for `edits`, incrementally refits affected 4x4x4 BVH4
+    /// block leaves, and returns the local-space AABB enclosing all modified cells.
+    ///
+    /// Rejects out-of-bounds coordinates with [`PhysicsError::InvalidParameter`] and rejects
+    /// clearing the last remaining solid cell with [`PhysicsError::DegenerateShape`] without
+    /// mutating the grid.
+    pub fn try_modify_cells(&mut self, edits: &[([u32; 3], bool)]) -> Result<Aabb3, PhysicsError> {
+        use PhysicsError::*;
+        if edits.is_empty() {
+            return Ok(Aabb3::EMPTY);
+        }
+        let [nx, ny, nz] = self.dims;
+        for &([x, y, z], _) in edits {
+            if x >= nx || y >= ny || z >= nz {
+                return Err(InvalidParameter);
+            }
+        }
+        let mut next_occ = self.occupied.clone();
+        let mut dirty_bounds = Aabb3::EMPTY;
+        let mut dirty_blocks = Vec::new();
+        for &(cell, solid) in edits {
+            let bit = index(self.dims, cell) as usize;
+            if solid {
+                next_occ[bit / 8] |= 1u8 << (bit % 8);
+            } else {
+                next_occ[bit / 8] &= !(1u8 << (bit % 8));
+            }
+            dirty_bounds = dirty_bounds.union(self.cell_bounds(cell));
+            let push_block = |c: Cell, out: &mut Vec<u32>| {
+                if c[0] < nx && c[1] < ny && c[2] < nz {
+                    let origin = [
+                        (c[0] / BLOCK) * BLOCK,
+                        (c[1] / BLOCK) * BLOCK,
+                        (c[2] / BLOCK) * BLOCK,
+                    ];
+                    out.push(index(self.dims, origin));
+                }
+            };
+            push_block(cell, &mut dirty_blocks);
+            for face in 0..6 {
+                push_block(neighbor(cell, face), &mut dirty_blocks);
+            }
+        }
+        let count = (u64::from(nx) * u64::from(ny) * u64::from(nz)) as usize;
+        if count & 7 != 0 {
+            next_occ[count / 8] &= (1u8 << (count % 8)) - 1;
+        }
+        let ones: usize = next_occ.iter().map(|b| b.count_ones() as usize).sum();
+        if ones == 0 {
+            return Err(DegenerateShape);
+        }
+
+        dirty_blocks.sort_unstable();
+        dirty_blocks.dedup();
+
+        self.occupied = next_occ;
+        self.filled = ones == count;
+
+        // Retain untouched block leaves and recompute only affected 4x4x4 block leaves.
+        let mut leaves: Vec<Bvh4Leaf3d> = self
+            .blocks
+            .leaves()
+            .iter()
+            .copied()
+            .filter(|l| dirty_blocks.binary_search(&l.leaf_id).is_err())
+            .collect();
+        for &block_id in &dirty_blocks {
+            let origin = self.coords(block_id);
+            let mut bounds = Aabb3::EMPTY;
+            self.cells(origin, |c| {
+                if (0..6).any(|f| !self.solid(neighbor(c, f))) {
+                    bounds = bounds.union(self.cell_bounds(c));
+                }
+            });
+            if bounds.min.is_finite() {
+                leaves.push(Bvh4Leaf3d {
+                    bounds,
+                    leaf_id: block_id,
+                    tie_key: block_id.into(),
+                    filter: CollisionFilter::ALL,
+                });
+            }
+        }
+        leaves.sort_unstable_by_key(|l| l.tie_key);
+        let mut new_bounds = Aabb3::EMPTY;
+        for l in &leaves {
+            new_bounds = new_bounds.union(l.bounds);
+        }
+        if !new_bounds.min.is_finite()
+            || !new_bounds.max.is_finite()
+            || !(new_bounds.max - new_bounds.min)
+                .length_squared()
+                .is_finite()
+        {
+            return Err(NonFinite);
+        }
+        self.bounds = new_bounds;
+        self.blocks = Bvh4Tree3d::try_build_sah(leaves)?;
+        Ok(dirty_bounds)
+    }
     /// Conservative bounds of the transformed grid.
     pub fn world_aabb(&self, tf: Transform3) -> Aabb3 {
         grid_world_aabb(self.bounds, tf)

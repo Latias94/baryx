@@ -662,6 +662,7 @@ impl Motion<'_> {
             }
         };
         match b {
+            Shape3d::Empty(_) => {}
             Shape3d::HalfSpace(h) => {
                 if let Some(hit) = self.plane(*h) {
                     emit(hit)
@@ -794,7 +795,7 @@ impl<'a> Motion<'a> {
     ) -> Option<Self> {
         let shape = shape.baked();
         let extra = options.extra_convex_radius;
-        if matches!(shape, Shape3d::HalfSpace(_))
+        if matches!(shape, Shape3d::HalfSpace(_) | Shape3d::Empty(_))
             || shape.is_concave()
             || shape.validate().is_err()
             || !valid_tf(start)
@@ -1318,8 +1319,13 @@ pub fn project_point_bounded_3d(
         (q + n * r, n)
     };
     let (q, n) = match shape {
+        Shape3d::Empty(_) => return PointProjection3d::invalid(),
         Shape3d::HalfSpace(h) => (p - h.normal * (p.dot(h.normal) - h.offset), h.normal),
         Shape3d::TaperedCapsule(c) => {
+            let (x, n, _) = c.project(p);
+            (x, n)
+        }
+        Shape3d::TaperedCylinder(c) => {
             let (x, n, _) = c.project(p);
             (x, n)
         }
@@ -1392,6 +1398,9 @@ pub fn project_point_bounded_3d(
         }
         Shape3d::Scaled(s) => {
             return project_point_bounded_3d(s.shape(), tf, point, max_distance, mode);
+        }
+        Shape3d::OffsetCenterOfMass(o) => {
+            return project_point_bounded_3d(o.inner(), tf, point, max_distance, mode);
         }
         Shape3d::TriMesh(_) | Shape3d::HeightField(_) | Shape3d::Voxels(_) => {
             let p_local = crate::precision::rotate(tf.q.conjugate(), wide(point).sub(wide(tf.p)));
@@ -1471,6 +1480,9 @@ pub fn visit_pivot_hits_3d(
     if target_angular != Vec3::ZERO {
         motion.target_arm = target_arm;
         motion.target_angular = target_angular;
+        if matches!(b, Shape3d::Empty(_)) {
+            return;
+        }
         if matches!(b, Shape3d::HalfSpace(_)) {
             if target_angular.length().is_finite() && motion.radius.is_finite() {
                 motion.visit(b, emit);

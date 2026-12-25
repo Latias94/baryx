@@ -39,6 +39,7 @@ pub fn point_in_shape_3d(shape: &Shape3d, tf: Transform3, point: Vec3) -> bool {
             (wide(point) - wide(tf.p)).dot(wide(n)) <= h.offset as f64
         }
         Shape3d::TaperedCapsule(c) => c.project(p).2,
+        Shape3d::TaperedCylinder(c) => c.contains_local(p),
         Shape3d::Sphere(s) => (p - s.center).length_squared() <= s.radius * s.radius,
         Shape3d::Box(b) => {
             let d = p.abs() - b.half_extents;
@@ -68,7 +69,10 @@ pub fn point_in_shape_3d(shape: &Shape3d, tf: Transform3, point: Vec3) -> bool {
                 })
         }
         Shape3d::Scaled(s) => point_in_shape_3d(s.shape(), tf, point),
-        Shape3d::HeightField(_) | Shape3d::Voxels(_) | Shape3d::TriMesh(_) => false,
+        Shape3d::OffsetCenterOfMass(o) => point_in_shape_3d(o.inner(), tf, point),
+        Shape3d::Empty(_) | Shape3d::HeightField(_) | Shape3d::Voxels(_) | Shape3d::TriMesh(_) => {
+            false
+        }
     }
 }
 pub(crate) fn hull_edges(h: &ConvexHull3d) -> impl Iterator<Item = (Vec3, Vec3)> + '_ {
@@ -156,8 +160,10 @@ pub fn raycast_shape_3d_with_options(
         }
     } else {
         match shape {
+            Shape3d::Empty(_) => return None,
             Shape3d::HalfSpace(h) => slabs(o, d, [(h.normal, h.offset)])?,
             Shape3d::TaperedCapsule(c) => taper(o, d, *c)?,
+            Shape3d::TaperedCylinder(c) => c.raycast_local(o, d)?,
             Shape3d::Sphere(s) => sphere(o.sub(wide(s.center)), d, s.radius)?,
             Shape3d::Box(b) => {
                 let h = b.half_extents;
@@ -179,6 +185,9 @@ pub fn raycast_shape_3d_with_options(
             Shape3d::ConvexHull(h) => hull_hit(o, d, h)?,
             Shape3d::Scaled(s) => {
                 return raycast_shape_3d_with_options(s.shape(), tf, ray, options, simd_mode);
+            }
+            Shape3d::OffsetCenterOfMass(ocm) => {
+                return raycast_shape_3d_with_options(ocm.inner(), tf, ray, options, simd_mode);
             }
             Shape3d::HeightField(h) => {
                 return crate::raycast_heightfield_3d_with_options(h, tf, ray, ray.max_t, options);
@@ -298,6 +307,7 @@ fn convex_exit_hit(shape: &Shape3d, o: DVec3, d: DVec3, max_t: f64) -> Hit {
     let inv_d = d.scale(-1.0);
     let (inv_t, normal) = match shape {
         Shape3d::TaperedCapsule(c) => taper(end_local, inv_d, *c)?,
+        Shape3d::TaperedCylinder(c) => c.raycast_local(end_local, inv_d)?,
         Shape3d::Sphere(s) => sphere(end_local.sub(wide(s.center)), inv_d, s.radius)?,
         Shape3d::Box(b) => {
             let h = b.half_extents;

@@ -121,6 +121,31 @@ impl ScaledShape3d {
                 let r_xz = xz_radius_scale(s);
                 Shape3d::Cylinder(Cylinder3d::try_new(c.half_height * s.y, c.radius * r_xz)?)
             }
+            Shape3d::TaperedCylinder(c) if uniform_xz(scale) => {
+                let r_xz = xz_radius_scale(s);
+                let (top_r, bot_r) = if scale.y < 0.0 {
+                    (c.bottom_radius * r_xz, c.top_radius * r_xz)
+                } else {
+                    (c.top_radius * r_xz, c.bottom_radius * r_xz)
+                };
+                let cr_scale = baryx_foundation::math::min_f32(s.y, r_xz);
+                Shape3d::TaperedCylinder(crate::TaperedCylinder3d::try_new(
+                    c.half_height * s.y,
+                    top_r,
+                    bot_r,
+                    c.convex_radius * cr_scale,
+                )?)
+            }
+            Shape3d::OffsetCenterOfMass(o) => {
+                let inner_baked = Self::try_new(o.inner().as_ref().clone(), scale)?;
+                Shape3d::OffsetCenterOfMass(Arc::new(crate::OffsetCenterOfMassShape3d::try_new(
+                    Arc::new(inner_baked.shape),
+                    mul(o.offset()),
+                )?))
+            }
+            Shape3d::Empty(e) => {
+                Shape3d::Empty(crate::EmptyShape3d::try_new(mul(e.center_of_mass))?)
+            }
             Shape3d::ConvexHull(h) if h.radius() == 0. || uniform(scale) => {
                 let rs = uniform_radius_scale(s);
                 let v: Vec<_> = h.vertices().iter().copied().map(mul).collect();
@@ -161,18 +186,23 @@ impl ScaledShape3d {
             Shape3d::Sphere(_) | Shape3d::Capsule(_) | Shape3d::TaperedCapsule(_)
                 if uniform(scale) => {}
             Shape3d::HalfSpace(_)
+            | Shape3d::Empty(_)
             | Shape3d::Box(_)
             | Shape3d::HeightField(_)
             | Shape3d::Voxels(_)
             | Shape3d::TriMesh(_) => {}
-            Shape3d::Cylinder(_) if uniform_xz(scale) => {}
+            Shape3d::Cylinder(_) | Shape3d::TaperedCylinder(_) if uniform_xz(scale) => {}
+            Shape3d::OffsetCenterOfMass(o) => {
+                // Validate that the inner shape accepts this scale.
+                let _ = Self::from_baked(o.inner().as_ref().clone(), scale)?;
+            }
             Shape3d::ConvexHull(h) if h.radius() == 0. || uniform(scale) => {}
             _ => return Err(InvalidParameter),
         }
         Self::finish_baked(shape, scale)
     }
     fn finish_baked(shape: Shape3d, scale: Vec3) -> Result<Self, PhysicsError> {
-        if matches!(shape, Shape3d::HalfSpace(_)) {
+        if matches!(shape.baked(), Shape3d::HalfSpace(_) | Shape3d::Empty(_)) {
             shape.validate()?;
             return Ok(Self { shape, scale });
         }

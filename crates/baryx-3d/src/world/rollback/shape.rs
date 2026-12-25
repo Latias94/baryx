@@ -21,6 +21,13 @@ pub(in crate::world) fn hash_descriptor(h: &mut CanonicalHasher, d: &ShapeDesc3d
     h.push_u32(d.enable_hit_events as u32);
     h.push_u64(d.user_data);
     hash_shape(h, &d.shape)?;
+    if d.friction_combine_rule != CoefficientCombineRule::DEFAULT_FRICTION
+        || d.restitution_combine_rule != CoefficientCombineRule::DEFAULT_RESTITUTION
+    {
+        h.push_u32(u32::from_le_bytes(*b"CMBR"));
+        h.push_u32(d.friction_combine_rule as u32);
+        h.push_u32(d.restitution_combine_rule as u32);
+    }
     Ok(())
 }
 
@@ -37,6 +44,22 @@ pub(in crate::world) fn hash_shape(h: &mut CanonicalHasher, shape: &Shape3d) -> 
             h.push_vec3(c.b)?;
             h.push_f32(c.radius_a)?;
             h.push_f32(c.radius_b)?
+        }
+        Shape3d::TaperedCylinder(c) => {
+            h.push_u32(11);
+            h.push_f32(c.half_height)?;
+            h.push_f32(c.top_radius)?;
+            h.push_f32(c.bottom_radius)?;
+            h.push_f32(c.convex_radius)?
+        }
+        Shape3d::OffsetCenterOfMass(o) => {
+            h.push_u32(12);
+            h.push_vec3(o.offset())?;
+            hash_shape(h, o.inner())?
+        }
+        Shape3d::Empty(e) => {
+            h.push_u32(13);
+            h.push_vec3(e.center_of_mass)?
         }
         Shape3d::Sphere(v) => {
             h.push_u32(0);
