@@ -779,8 +779,8 @@ pub(crate) mod resident {
         let result = catch_unwind(AssertUnwindSafe(|| {
             // SAFETY: The dispatcher's stack borrow survives the join, including unwind.
             let callback = unsafe { &*job.callback };
+            let _fp = DeterministicFpGuard::enter();
             for i in (worker..job.count).step_by(job.stride) {
-                let _fp = DeterministicFpGuard::enter();
                 callback(i);
             }
         }));

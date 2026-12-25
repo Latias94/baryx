@@ -29,6 +29,8 @@ pub(super) struct CcdScratch {
     passed: Vec<(ShapeId, ShapeId)>,
     carried_bodies: Vec<bool>,
     carried: Vec<(ShapeId, ShapeId)>,
+    carried_moved: Vec<bool>,
+    carried_next: Vec<bool>,
 }
 
 #[derive(Default)]
@@ -526,7 +528,14 @@ impl<P: WorldPos3> SweepScene<'_, P> {
             };
             let bounds = da.shape.compute_aabb(ta);
             let w = min_component(bounds.max - bounds.min);
-            let sweep_static = bullet || d.length_squared() >= w * w * 0.0625;
+            let thresh = min_f32(
+                w * 0.25,
+                max_f32(
+                    self.s.config.speculative_distance,
+                    self.s.config.linear_slop,
+                ),
+            );
+            let sweep_static = bullet || d.length_squared() >= thresh * thresh;
             if !sweep_static && self.moving.kinematics.is_none() {
                 continue;
             }
@@ -563,6 +572,7 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                 let Ok(s) = self.s.slot(sh.owner) else { return };
                 let dc = sh.data();
                 if (!bullet && s.body_type() == BodyType::Dynamic)
+                    || (!bullet && dc.shape.is_concave() && d.length_squared() < w * w * 0.0625)
                     || dc.is_sensor
                     || !da.filter.matches(dc.filter)
                     || self.s.ignored.contains(b.id, sh.owner)
@@ -1328,8 +1338,14 @@ impl<P: WorldPos3> World3dCore<P> {
         let ordered = hooks.is_some() || !self.s.passage.surfaces.is_empty();
         let eligible = |id| {
             self.s.slot(id).is_ok_and(|slot| {
-                slot.body_type() == BodyType::Dynamic && slot.flags() & body_flags::IS_BULLET == 0
+                matches!(slot.body_type(), BodyType::Dynamic | BodyType::Kinematic)
+                    && slot.flags() & body_flags::IS_BULLET == 0
             })
+        };
+        let is_dynamic = |id| {
+            self.s
+                .slot(id)
+                .is_ok_and(|slot| slot.body_type() == BodyType::Dynamic)
         };
         for (leaf, &(i, _)) in moving.leaves.iter().zip(&moving.targets) {
             if !region.intersects(leaf.bounds) {
@@ -1339,6 +1355,7 @@ impl<P: WorldPos3> World3dCore<P> {
             if !eligible(a.owner) {
                 continue;
             }
+            let a_dyn = is_dynamic(a.owner);
             moving.visit(
                 self.awake.committed(),
                 leaf.bounds,
@@ -1350,6 +1367,7 @@ impl<P: WorldPos3> World3dCore<P> {
                     if a.id < b.id
                         && a.owner != b.owner
                         && eligible(b.owner)
+                        && (a_dyn || is_dynamic(b.owner))
                         && !self.s.ignored.contains(a.owner, b.owner)
                         && self
                             .broad
@@ -1370,18 +1388,45 @@ impl<P: WorldPos3> World3dCore<P> {
                 },
             );
         }
-        pairs.sort_unstable();
-        let states = &mut scratch.states;
-        for _ in 0..8 {
+        pairs.sort_unstable_by_key(|&(a, b)| {
+            let ka = self
+                .s
+                .shape(a)
+                .ok()
+                .and_then(|sh| self.s.slot(sh.owner).ok())
+                .is_some_and(|slot| slot.body_type() != BodyType::Dynamic);
+            let kb = self
+                .s
+                .shape(b)
+                .ok()
+                .and_then(|sh| self.s.slot(sh.owner).ok())
+                .is_some_and(|slot| slot.body_type() != BodyType::Dynamic);
+            (ka || kb, a, b)
+        });
+        let state_len = self.broad.ccd.states.len();
+        self.broad.ccd.carried_moved.clear();
+        self.broad.ccd.carried_moved.resize(state_len, true);
+        self.broad.ccd.carried_next.clear();
+        self.broad.ccd.carried_next.resize(state_len, false);
+        for iter in 0..12 {
             let mut worst = 0.;
-            for &(a, b) in pairs.iter() {
+            if iter > 0 {
+                self.broad.ccd.carried_next.fill(false);
+            }
+            for k in 0..self.broad.ccd.carried.len() {
+                let (a, b) = self.broad.ccd.carried[k];
                 let (a, b) = (self.s.shape(a)?, self.s.shape(b)?);
                 let (sa, sb) = (self.s.slot(a.owner)?, self.s.slot(b.owner)?);
+                let (i, j) = (sa.local_index as usize, sb.local_index as usize);
+                if iter > 0 && !self.broad.ccd.carried_moved[i] && !self.broad.ccd.carried_moved[j]
+                {
+                    continue;
+                }
                 let origin = self.s.sim(sa).com();
                 let pose = |slot: BodySlot, shape: &ShapeDesc3d| {
-                    let i = slot.local_index as usize;
+                    let idx = slot.local_index as usize;
                     let body = self.s.sim(slot);
-                    let state = states[i];
+                    let state = self.broad.ccd.states[idx];
                     let rotation = state.delta_rot * body.rotation;
                     let tf = Transform3 {
                         p: body.com().sub_to_f32(origin)
@@ -1389,14 +1434,10 @@ impl<P: WorldPos3> World3dCore<P> {
                             + rotation.rotate(shape.local_transform.p - body.center),
                         q: rotation * shape.local_transform.q,
                     };
-                    (
-                        tf,
-                        i,
-                        mask(Vec3::splat(body.inv_mass), slot.locked_axes().0),
-                    )
+                    (tf, mask(Vec3::splat(body.inv_mass), slot.locked_axes().0))
                 };
-                let (ta, i, ma) = pose(sa, a.data());
-                let (tb, j, mb) = pose(sb, b.data());
+                let (ta, ma) = pose(sa, a.data());
+                let (tb, mb) = pose(sb, b.data());
                 let (da, db) = (&a.data().shape, &b.data().shape);
                 if !da.compute_aabb(ta).intersects(db.compute_aabb(tb)) {
                     continue;
@@ -1424,13 +1465,25 @@ impl<P: WorldPos3> World3dCore<P> {
                     }
                     worst = max_f32(worst, excess);
                     let shift = n * (excess / mass);
-                    states[i].delta_pos -= product(ma, shift);
-                    states[j].delta_pos += product(mb, shift);
+                    let da_shift = product(ma, shift);
+                    let db_shift = product(mb, shift);
+                    if da_shift != Vec3::ZERO {
+                        self.broad.ccd.states[i].delta_pos -= da_shift;
+                        self.broad.ccd.carried_next[i] = true;
+                    }
+                    if db_shift != Vec3::ZERO {
+                        self.broad.ccd.states[j].delta_pos += db_shift;
+                        self.broad.ccd.carried_next[j] = true;
+                    }
                 }
             }
             if worst <= self.s.config.linear_slop {
                 break;
             }
+            ::core::mem::swap(
+                &mut self.broad.ccd.carried_moved,
+                &mut self.broad.ccd.carried_next,
+            );
         }
         Ok(())
     }

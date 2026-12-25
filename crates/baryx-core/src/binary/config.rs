@@ -9,8 +9,8 @@ use baryx_foundation::{
 /// Encodes every simulation-affecting SolverConfig field in a fixed order.
 pub fn encode_solver_config(out: &mut Vec<u8>, c: SolverConfig) -> Result<(), PhysicsError> {
     let mut w = BinaryWriter::new(out);
-    let min_parallel = u32::try_from(c.min_parallel_color_constraints)
-        .map_err(|_| PhysicsError::CapacityExceeded)?;
+    // World encoders persist the upper 32 bits of this usize in META.
+    let min_parallel = c.min_parallel_color_constraints as u32;
     for x in [
         c.substeps,
         c.extra_substeps,

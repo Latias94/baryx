@@ -50,7 +50,7 @@ pub(super) fn decode<P: WorldPos3>(
     s: &mut State<P>,
 ) -> Res {
     let mut last = None;
-    for _ in 0..count(r, l.max_bodies.saturating_mul(l.max_bodies))? {
+    for _ in 0..records(r, l.max_bodies.saturating_mul(l.max_bodies), 16)? {
         let pair = (body(r)?, body(r)?);
         s.slot(pair.0)?;
         s.slot(pair.1)?;
@@ -58,13 +58,14 @@ pub(super) fn decode<P: WorldPos3>(
         last = Some(pair);
         s.ignored.set(pair.0, pair.1, true);
     }
-    let mut planes = Vec::new();
-    for _ in 0..count(r, l.max_shapes)? {
+    let plane_count = records(r, l.max_shapes, 8)?;
+    let mut planes = vec_reserve(plane_count)?;
+    for _ in 0..plane_count {
         planes.push(shape_id(r)?);
     }
     let mut bindings = compound::Bindings::default();
     let mut bound = alloc::collections::BTreeSet::new();
-    for _ in 0..count(r, l.max_shapes)? {
+    for _ in 0..records(r, l.max_shapes, 28)? {
         let handle = CompoundHandle3d {
             body: body(r)?,
             ordinal: r.u32()?,
@@ -100,7 +101,7 @@ pub(super) fn decode<P: WorldPos3>(
     ids.planes = planes;
     ids.compounds = bindings;
     let mut p = ::core::mem::take(&mut s.passage);
-    for _ in 0..count(r, l.max_shapes)? {
+    for _ in 0..records(r, l.max_shapes, 28)? {
         let (a, b, n) = (shape_id(r)?, body(r)?, v3r(r)?);
         let sh = s.shape(a)?;
         let owner_slot = s.slot(b)?;
@@ -117,7 +118,7 @@ pub(super) fn decode<P: WorldPos3>(
     }
     let pairs = l.max_shapes.saturating_mul(l.max_shapes);
     for list in [&mut p.active, &mut p.requests] {
-        for _ in 0..count(r, pairs)? {
+        for _ in 0..records(r, pairs, 24)? {
             let x = (shape_id(r)?, body(r)?, shape_id(r)?);
             check(
                 p.surfaces.binary_search_by_key(&x.0, |y| y.0).is_ok()
@@ -127,7 +128,7 @@ pub(super) fn decode<P: WorldPos3>(
             list.push(x);
         }
     }
-    for _ in 0..count(r, pairs)? {
+    for _ in 0..records(r, pairs, 24)? {
         let pair = [shape_id(r)?, shape_id(r)?];
         let v = r.u64()?;
         check(v != 0 && pair[0] != pair[1] && p.latches.last().is_none_or(|x| x.0 < pair))?;

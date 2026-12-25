@@ -1065,3 +1065,20 @@ fn amplified_meta_rollback_budget_is_rejected() {
     let mut dst = World3d::new();
     assert!(dst.decode_binary_state(&bad_frame).is_err());
 }
+
+#[test]
+fn usize_max_min_parallel_color_constraints_round_trips() {
+    let cfg = SolverConfig {
+        min_parallel_color_constraints: usize::MAX,
+        ..SolverConfig::default()
+    };
+    let a = World3d::try_with_config(Vec3::new(0.0, -9.81, 0.0), cfg).unwrap();
+    let mut saved = Vec::new();
+    a.encode_binary_state(&mut saved).unwrap();
+    let mut b = World3d::new();
+    b.decode_binary_state(&saved).unwrap();
+    assert_eq!(b.config().min_parallel_color_constraints, usize::MAX);
+    let mut again = Vec::new();
+    b.encode_binary_state(&mut again).unwrap();
+    assert_eq!(saved, again);
+}

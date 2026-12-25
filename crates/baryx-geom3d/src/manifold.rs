@@ -2071,40 +2071,53 @@ impl MeshBox {
                 }
                 let u = n.dot(self.axes[(i + 1) % 3]);
                 let v = n.dot(self.axes[(i + 2) % 3]);
-                let mut raw =
-                    start.dot(n) - abs_f32(u) * h[(i + 1) % 3] - abs_f32(v) * h[(i + 2) % 3];
-                // Recompute cancellation-sensitive edge axes in f64. This is
-                // deliberately done before the early raw <= 0 rejection.
-                let edge64 = wide(p[(j + 1) % 3]) - wide(start);
-                let mut axis64 = wide(axis).cross(edge64);
-                if axis64.dot(wide(outward)) < 0. {
-                    axis64 = -axis64;
-                }
-                let len64 = crate::precision::sqrt(axis64.norm2());
-                if len64.is_finite() && len64 > 0. {
-                    let u64 = axis64.dot(wide(self.axes[(i + 1) % 3]));
-                    let v64 = axis64.dot(wide(self.axes[(i + 2) % 3]));
-                    let raw64 = wide(start).dot(axis64)
-                        - u64.abs() * h[(i + 1) % 3] as f64
-                        - v64.abs() * h[(i + 2) % 3] as f64;
-                    let f = (raw.abs() as f64 + (wide(start).abs().dot(DVec3::splat(1.))))
-                        * 64.
-                        * f64::EPSILON;
-                    if raw.abs() as f64 <= f || !raw.is_finite() {
-                        raw = (raw64 / len64) as f32;
-                    }
-                }
-                if raw <= 0. && (highest >= 0. || raw * raw >= highest * highest * len2) {
-                    continue;
-                }
-                let inv = 1. / baryx_foundation::math::sqrt_f32(len2);
-                let separation = raw * inv;
+                let start_dot = start.dot(n);
+                let raw = start_dot - abs_f32(u) * h[(i + 1) % 3] - abs_f32(v) * h[(i + 2) % 3];
+                let scale = abs_f32(start.x * n.x)
+                    + abs_f32(start.y * n.y)
+                    + abs_f32(start.z * n.z)
+                    + abs_f32(u) * h[(i + 1) % 3]
+                    + abs_f32(v) * h[(i + 2) % 3];
+                let (separation, unit_n) =
+                    if abs_f32(raw) <= scale * 64. * f32::EPSILON || !raw.is_finite() {
+                        // Recompute cancellation-sensitive edge axes in f64 with
+                        // identical outward orientation and single normalization.
+                        let edge64 = wide(p[(j + 1) % 3]) - wide(start);
+                        let mut axis64 = wide(axis).cross(edge64);
+                        if axis64.dot(wide(outward)) > 0. {
+                            axis64 = -axis64;
+                        }
+                        let len64 = crate::precision::sqrt(axis64.norm2());
+                        if len64.is_finite() && len64 > 0. {
+                            let inv64 = 1. / len64;
+                            let u64 = axis64.dot(wide(self.axes[(i + 1) % 3]));
+                            let v64 = axis64.dot(wide(self.axes[(i + 2) % 3]));
+                            let raw64 = wide(start).dot(axis64)
+                                - u64.abs() * h[(i + 1) % 3] as f64
+                                - v64.abs() * h[(i + 2) % 3] as f64;
+                            let unit = Vec3::new(
+                                (axis64.x * inv64) as f32,
+                                (axis64.y * inv64) as f32,
+                                (axis64.z * inv64) as f32,
+                            );
+                            ((raw64 * inv64) as f32, unit)
+                        } else {
+                            let inv = 1. / baryx_foundation::math::sqrt_f32(len2);
+                            (raw * inv, n * inv)
+                        }
+                    } else {
+                        if raw <= 0. && (highest >= 0. || raw * raw >= highest * highest * len2) {
+                            continue;
+                        }
+                        let inv = 1. / baryx_foundation::math::sqrt_f32(len2);
+                        (raw * inv, n * inv)
+                    };
                 if separation > limit {
                     return empty;
                 }
                 if separation > highest && u != 0. && v != 0. {
                     highest = separation;
-                    winner = Some((i, j, n * inv));
+                    winner = Some((i, j, unit_n));
                 }
             }
         }

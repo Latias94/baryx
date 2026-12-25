@@ -1699,13 +1699,16 @@ impl<P: WorldPos3> World3dCore<P> {
                                 && v.delta_rot != Quat::IDENTITY))
                         && !d.is_sensor
                     {
-                        // Same threshold as sweep(). Only skip traversal when a sweep
-                        // could not have reached its static-tree query.
+                        // Same threshold as sweep(). Close the velocity gap between
+                        // speculative_distance and 0.25 * shape width so falling non-bullets
+                        // never punch through static geometry in one tick.
                         let aabb = d.shape.compute_aabb(pose(sim, sim.position, d));
                         let size = aabb.max - aabb.min;
                         let width = min_f32(size.x, min_f32(size.y, size.z));
+                        let thresh =
+                            min_f32(width * 0.25, max_f32(c.speculative_distance, c.linear_slop));
                         if slot.flags() & body_flags::IS_BULLET != 0
-                            || v.delta_pos.length_squared() >= width * width * 0.0625
+                            || v.delta_pos.length_squared() >= thresh * thresh
                         {
                             continue;
                         }

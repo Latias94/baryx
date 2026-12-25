@@ -22,6 +22,7 @@ struct SweepOptions<'a> {
     filter: &'a dyn PureParallelContactFilter,
     hooks: Option<&'a dyn PhysicsHooks2d>,
     bullet: bool,
+    fast_static: bool,
     pad: Vec2,
     angular_travel: f32,
 }
@@ -192,7 +193,13 @@ impl World2d {
         let enc = scratch.body_to_encoded[index];
         let i = decode_state_index(enc);
         if is_dynamic_state(enc) {
-            (scratch.awake_states[i], scratch.awake_travel[i])
+            let st = scratch.awake_states[i];
+            let travel = scratch
+                .awake_travel
+                .get(i)
+                .copied()
+                .unwrap_or_else(|| abs_f32(st.signed_angle));
+            (st, travel)
         } else {
             (scratch.readonly_states[i], scratch.readonly_travel[i])
         }
@@ -204,7 +211,17 @@ impl World2d {
         filter: &dyn PureParallelContactFilter,
         hooks: Option<&dyn PhysicsHooks2d>,
     ) -> Result<(), PhysicsError> {
-        if !self.solver_scratch.need_sweep && self.solver_scratch.readonly_states.len() == 1 {
+        let fast_thresh = max_f32(self.config.speculative_distance, self.config.linear_slop);
+        let fast_thresh_sq = fast_thresh * fast_thresh;
+        let has_fast = self
+            .solver_scratch
+            .awake_states
+            .iter()
+            .any(|st| st.delta_pos.length_squared() > fast_thresh_sq);
+        if !self.solver_scratch.need_sweep
+            && !has_fast
+            && self.solver_scratch.readonly_states.len() == 1
+        {
             return Ok(());
         }
         // BVHs contain start poses. Include target travel even if neither
@@ -239,11 +256,12 @@ impl World2d {
                 .body_slots
                 .get(i)
                 .is_some_and(|s| s.flags() & body_flags::IS_BULLET != 0);
-            if !bullet && self.one_way_count == 0 && kin_pad == 0. {
-                continue;
-            }
             let (st, angular_travel) = self.motion(i);
             if !st.delta_pos.is_finite() {
+                continue;
+            }
+            let fast_static = !bullet && st.delta_pos.length_squared() > fast_thresh_sq;
+            if !bullet && !fast_static && self.one_way_count == 0 && kin_pad == 0. {
                 continue;
             }
             bullets += usize::from(bullet);
@@ -256,6 +274,7 @@ impl World2d {
                 filter,
                 hooks,
                 bullet,
+                fast_static,
                 pad,
                 angular_travel,
             };
@@ -292,7 +311,11 @@ impl World2d {
             let free = st.delta_pos;
             clamp_pose(&mut st, t);
             let mut target = self.motion(j).0;
-            hit.apply(&self.bodies[i], &mut st, &self.bodies[j], &mut target);
+            if let Some((impulse, approach)) =
+                hit.apply(&self.bodies[i], &mut st, &self.bodies[j], &mut target)
+            {
+                self.record_ccd_contact(hit, impulse, approach);
+            }
             if self
                 .body_slots
                 .get(j)
@@ -321,6 +344,7 @@ impl World2d {
                                 filter,
                                 hooks,
                                 bullet: false,
+                                fast_static: false,
                                 pad: Vec2::splat(kin_pad),
                                 angular_travel: 0.,
                             };
@@ -338,13 +362,16 @@ impl World2d {
                         encode_dynamic_state(scratch.awake_states.len() as u32);
                     scratch.dynamic_awake_bodies.push(j as u32);
                     scratch.awake_states.push(target);
-                    scratch.awake_travel.push(0.);
+                    if !scratch.awake_travel.is_empty() {
+                        scratch.awake_travel.push(0.);
+                    }
                 }
             } else {
                 let opt = SweepOptions {
                     filter,
                     hooks,
                     bullet: false,
+                    fast_static: false,
                     pad: Vec2::splat(kin_pad),
                     angular_travel: 0.,
                 };
@@ -358,6 +385,7 @@ impl World2d {
                     filter,
                     hooks,
                     bullet: true,
+                    fast_static: false,
                     pad: Vec2::splat(dynamic_pad),
                     angular_travel: 0.,
                 };
@@ -639,18 +667,22 @@ impl World2d {
                 }
                 visit(id);
             };
-            self.static_bvh.query_aabb_with(
-                swept,
-                moving.filter,
-                self.config.simd_mode,
-                &mut query,
-            );
-            self.sleeping_bvh.query_aabb_with(
-                swept,
-                moving.filter,
-                self.config.simd_mode,
-                &mut query,
-            );
+            if opt.bullet || opt.fast_static || self.one_way_count != 0 {
+                self.static_bvh.query_aabb_with(
+                    swept,
+                    moving.filter,
+                    self.config.simd_mode,
+                    &mut query,
+                );
+            }
+            if opt.bullet {
+                self.sleeping_bvh.query_aabb_with(
+                    swept,
+                    moving.filter,
+                    self.config.simd_mode,
+                    &mut query,
+                );
+            }
             self.awake_bvh.query_aabb_with(
                 Aabb2::new(swept.min - opt.pad, swept.max + opt.pad),
                 moving.filter,
@@ -722,7 +754,12 @@ impl World2d {
             st.delta_pos += delta * t;
             elapsed += t * (1. - elapsed);
             let j = self.shapes[impact.surface.index as usize].body_id.index as usize;
-            impact.apply(&self.bodies[i], st, &self.bodies[j], &mut self.motion(j).0);
+            let mut target = self.motion(j).0;
+            if let Some((impulse, approach)) =
+                impact.apply(&self.bodies[i], st, &self.bodies[j], &mut target)
+            {
+                self.record_ccd_contact(impact, impulse, approach);
+            }
             if delta.dot(impact.hit.contact_normal) < 0. {
                 break;
             }
@@ -773,6 +810,7 @@ impl World2d {
         let (motion, travel) = self.motion(ti);
         if last.is_none()
             && !opt.bullet
+            && !opt.fast_static
             && target.one_way.is_none()
             && motion.delta_pos == Vec2::ZERO
             && travel == 0.
@@ -1003,6 +1041,53 @@ impl World2d {
         }
         Ok(Some(impact))
     }
+
+    fn record_ccd_contact(&mut self, impact: Impact, impulse: f32, approach: f32) {
+        let key = ContactKey2d::new(impact.a.index, impact.b.index);
+        match self.contacts.binary_search_by_key(&key, |c| c.key) {
+            Ok(idx) => {
+                let c = &mut self.contacts[idx];
+                c.touching = true;
+                c.total_normal_impulse += impulse;
+                c.max_approach_speed = max_f32(c.max_approach_speed, approach);
+            }
+            Err(idx) => {
+                let (sa, sb) = (
+                    &self.shapes[impact.a.index as usize],
+                    &self.shapes[impact.b.index as usize],
+                );
+                let was_touching = self
+                    .next_contacts
+                    .binary_search_by_key(&key, |c| c.key)
+                    .ok()
+                    .is_some_and(|prev| self.next_contacts[prev].touching);
+                self.contacts.insert(
+                    idx,
+                    ContactRecord2d {
+                        retired: false,
+                        key,
+                        shape_a: impact.a,
+                        shape_b: impact.b,
+                        body_a: sa.body_id,
+                        body_b: sb.body_id,
+                        manifold: baryx_geom2d::Manifold2d::default(),
+                        friction: impact.material.friction,
+                        restitution: impact.material.restitution,
+                        rolling_resistance: max_f32(sa.rolling_resistance, sb.rolling_resistance),
+                        tangent_speed: impact.material.tangent_velocity,
+                        has_manifold: false,
+                        touching: true,
+                        was_touching,
+                        is_sensor: false,
+                        sensor_is_b: false,
+                        enable_hit_events: sa.enable_hit_events || sb.enable_hit_events,
+                        max_approach_speed: approach,
+                        total_normal_impulse: impulse,
+                    },
+                );
+            }
+        }
+    }
 }
 
 fn clamp_pose(st: &mut BodyState2d, t: f32) {
@@ -1012,7 +1097,13 @@ fn clamp_pose(st: &mut BodyState2d, t: f32) {
 }
 
 impl Impact {
-    fn apply(self, a: &BodyData2d, sa: &mut BodyState2d, b: &BodyData2d, sb: &mut BodyState2d) {
+    fn apply(
+        self,
+        a: &BodyData2d,
+        sa: &mut BodyState2d,
+        b: &BodyData2d,
+        sb: &mut BodyState2d,
+    ) -> Option<(f32, f32)> {
         let n = self.hit.contact_normal;
         let (r, rt) = (self.arm, self.target_arm);
         let speed = |sa: &BodyState2d, sb: &BodyState2d| {
@@ -1040,6 +1131,8 @@ impl Impact {
                 limit,
             );
             apply(sa, sb, tangent, jt);
+            return Some((impulse, -vn));
         }
+        None
     }
 }

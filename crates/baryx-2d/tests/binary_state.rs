@@ -912,3 +912,17 @@ fn min_thickness_scaled_shapes_and_negative_zero_round_trip() {
     a.set_gravity(Vec2::new(0.0, -9.81)).unwrap();
     assert_eq!(saved_neg_zero, bytes!(a));
 }
+
+#[test]
+fn usize_max_min_parallel_color_constraints_round_trips() {
+    let cfg = SolverConfig {
+        min_parallel_color_constraints: usize::MAX,
+        ..SolverConfig::default()
+    };
+    let a = World2d::try_with_config(Vec2::new(0.0, -9.81), cfg).unwrap();
+    let saved = bytes!(a);
+    let mut b = World2d::new();
+    b.decode_binary_state(&saved).unwrap();
+    assert_eq!(b.config().min_parallel_color_constraints, usize::MAX);
+    assert_eq!(saved, bytes!(b));
+}

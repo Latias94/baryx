@@ -2708,7 +2708,7 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
             let shb = s.shape(p.shapes[1])?;
             let (da, db) = (sha.data(), shb.data());
             let friction = sha.sqrt_friction * shb.sqrt_friction;
-            let ground = sa.body_type() == BodyType::Static || sb.body_type() == BodyType::Static;
+            let ground = sa.body_type() != BodyType::Dynamic || sb.body_type() != BodyType::Dynamic;
             let soft = prep.soft[rate.steps as usize].ok_or(BAD)?[ground as usize];
             // A mesh may promote from one to eight patches at the next tick.
             if (da.shape.is_concave() || db.shape.is_concave())

@@ -260,7 +260,7 @@ impl<P: WorldPos3> Trees<P> {
             shape_ids: pool_read(r, l.max_shapes)?,
             ..Self::default()
         };
-        let n = count(r, l.max_bodies)?;
+        let n = records(r, l.max_bodies, 864)?;
         check(n == t.ids.live_count())?;
         let mut remaining = l.max_bodies;
         let mut seen = BTreeSet::new();
@@ -270,7 +270,7 @@ impl<P: WorldPos3> Trees<P> {
             let origin = posr(r)?;
             let tree = read_tree(r, &mut remaining)?;
             let mut shapes = Vec::new();
-            for _ in 0..count(r, l.max_shapes)? {
+            for _ in 0..records(r, l.max_shapes, 24)? {
                 let id = shape_id(r)?;
                 let link = usize::try_from(r.u64()?).map_err(|_| BAD)?;
                 check(t.has_collider(id) && seen.insert(id) && link < tree.link_count())?;
@@ -287,7 +287,7 @@ impl<P: WorldPos3> Trees<P> {
             });
         }
         check(seen.len() == t.shape_ids.live_count())?;
-        for _ in 0..count(r, l.max_shapes.saturating_mul(l.max_shapes))? {
+        for _ in 0..records(r, l.max_shapes.saturating_mul(l.max_shapes), 64)? {
             let pair = [shape_id(r)?, shape_id(r)?];
             check(pair[0] != pair[1] && pair.iter().any(|&id| t.has_collider(id)))?;
             for id in pair {
@@ -313,7 +313,7 @@ impl<P: WorldPos3> Trees<P> {
             });
         }
         for list in [&mut s.passage.links, &mut s.passage.requested_links] {
-            for _ in 0..count(r, l.max_shapes.saturating_mul(l.max_bodies))? {
+            for _ in 0..records(r, l.max_shapes.saturating_mul(l.max_bodies), 24)? {
                 let platform = shape_id(r)?;
                 let id = ArticulationId(r.u32()?, r.u32()?);
                 let i = usize::try_from(r.u64()?).map_err(|_| BAD)?;
