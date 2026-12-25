@@ -243,6 +243,32 @@ impl ScaledShape3d {
     pub fn shape(&self) -> &Shape3d {
         &self.shape
     }
+    /// Locally modifies height samples on a scaled [`HeightField3d`] in place (copy-on-write on
+    /// shared `Arc` handles), returning the scaled local-space dirty AABB.
+    pub fn try_modify_heightfield_samples(
+        &mut self,
+        start_row: u32,
+        start_col: u32,
+        rows: u32,
+        cols: u32,
+        heights: &[f32],
+    ) -> Result<Aabb3, PhysicsError> {
+        let Shape3d::HeightField(hf_arc) = &mut self.shape else {
+            return Err(InvalidParameter);
+        };
+        Arc::make_mut(hf_arc).try_modify_samples(start_row, start_col, rows, cols, heights)
+    }
+    /// Locally modifies voxel occupancy on a scaled [`crate::VoxelGrid3d`] in place (copy-on-write
+    /// on shared `Arc` handles), returning the scaled local-space dirty AABB.
+    pub fn try_modify_voxel_cells(
+        &mut self,
+        edits: &[([u32; 3], bool)],
+    ) -> Result<Aabb3, PhysicsError> {
+        let Shape3d::Voxels(vg_arc) = &mut self.shape else {
+            return Err(InvalidParameter);
+        };
+        Arc::make_mut(vg_arc).try_modify_cells(edits)
+    }
     /// World bounds of the baked asset.
     pub fn world_aabb(&self, tf: Transform3) -> Aabb3 {
         self.shape.compute_aabb(tf)

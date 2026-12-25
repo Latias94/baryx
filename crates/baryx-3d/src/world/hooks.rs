@@ -12,7 +12,23 @@ pub(super) struct MaterialCombiners {
     pub restitution: Option<MaterialCombiner3d>,
 }
 
-pub(super) fn combine_material_coeffs(
+pub(super) fn combine_material_coeffs_ordered(
+    id_a: ShapeId,
+    a: &ShapeDesc3d,
+    sqrt_fa: f32,
+    id_b: ShapeId,
+    b: &ShapeDesc3d,
+    sqrt_fb: f32,
+    combiners: MaterialCombiners,
+) -> Res<(f32, f32)> {
+    if id_a <= id_b {
+        combine_material_coeffs(a, sqrt_fa, b, sqrt_fb, combiners)
+    } else {
+        combine_material_coeffs(b, sqrt_fb, a, sqrt_fa, combiners)
+    }
+}
+
+fn combine_material_coeffs(
     a: &ShapeDesc3d,
     sqrt_fa: f32,
     b: &ShapeDesc3d,
@@ -27,10 +43,22 @@ pub(super) fn combine_material_coeffs(
     } else if a.friction_combine_rule == CoefficientCombineRule::DEFAULT_FRICTION
         && b.friction_combine_rule == CoefficientCombineRule::DEFAULT_FRICTION
     {
-        sqrt_fa * sqrt_fb
+        let prod = sqrt_fa * sqrt_fb;
+        if prod.is_finite() { prod } else { f32::MAX }
     } else {
-        CoefficientCombineRule::resolve_friction(a.friction_combine_rule, b.friction_combine_rule)
-            .combine(a.friction, b.friction)
+        let raw = CoefficientCombineRule::resolve_friction(
+            a.friction_combine_rule,
+            b.friction_combine_rule,
+        )
+        .combine(a.friction, b.friction);
+        if raw.is_finite() {
+            raw
+        } else if raw.is_sign_positive() {
+            // Finite nonnegative Multiply overflow (e.g. 1e20 * 1e20) clamps cleanly.
+            f32::MAX
+        } else {
+            return Err(PhysicsError::NonFinite);
+        }
     };
     let restitution = if let Some(r) = combiners.restitution {
         let v = flush_subnormal_f32(r(a.restitution, a.user_data, b.restitution, b.user_data));
@@ -92,8 +120,15 @@ impl SolverContact3d {
         combiners: MaterialCombiners,
     ) -> Res<Self> {
         let (x, y) = (a.data(), b.data());
-        let (friction, restitution) =
-            combine_material_coeffs(x, a.sqrt_friction, y, b.sqrt_friction, combiners)?;
+        let (friction, restitution) = combine_material_coeffs_ordered(
+            a.id,
+            x,
+            a.sqrt_friction,
+            b.id,
+            y,
+            b.sqrt_friction,
+            combiners,
+        )?;
         Ok(Self {
             latch_state: 0,
             shapes: [a.id, b.id],

@@ -189,8 +189,8 @@ impl Row {
                 max_zero_f32(-self.gap - cfg.linear_slop) * 0.2 / h,
             )
         };
-        if self.gap <= cfg.linear_slop
-            && self.incoming > cfg.restitution_threshold
+        if (self.gap <= cfg.linear_slop || self.gap - self.incoming * h <= 0.0)
+            && self.incoming > 0.0
             && let Some((_, approach)) = &mut self.hit
         {
             *approach = max_f32(*approach, self.incoming);
@@ -201,8 +201,47 @@ impl Row {
             self.cache.angular,
         )
     }
+    fn solve_propagate<P: WorldPos3>(
+        &mut self,
+        v: &mut Velocities<'_, P>,
+        cfg: SolverConfig,
+        h: f32,
+        iter: u32,
+    ) -> Res<bool> {
+        if iter == 0 {
+            self.propagate_lambda = 0.0;
+        }
+        if self.bounce <= 0.0 {
+            return Ok(false);
+        }
+        let n = self.cache.n;
+        let vn = self.relative(v, false)?.dot(n);
+        let speed = -vn;
+        if speed <= cfg.restitution_threshold || self.gap + vn * h > 0.0 {
+            return Ok(false);
+        }
+        let k = self.inverse(v, n, false)?;
+        if k <= 0.0 || !k.is_finite() {
+            return Ok(false);
+        }
+        let dp = flush_subnormal_f32((1.0 + self.bounce) * speed / k);
+        if dp <= 0.0 || !dp.is_finite() {
+            return Ok(false);
+        }
+        self.apply(v, n * dp, Vec3::ZERO)?;
+        self.propagate_lambda = flush_subnormal_f32(self.propagate_lambda + dp);
+        self.peak_lambda = max_f32(self.peak_lambda, self.propagate_lambda);
+        if let Some((_, approach)) = &mut self.hit {
+            *approach = max_f32(*approach, speed);
+        }
+        self.cache.lambda = 0.0;
+        self.cache.tangent = Vec3::ZERO;
+        self.cache.angular = Vec3::ZERO;
+        self.bounced = true;
+        Ok(true)
+    }
     fn solve_velocity<P: WorldPos3>(&mut self, v: &mut Velocities<'_, P>, push: bool) -> Res {
-        if !push && self.gap > 0. && self.cache.lambda == 0. {
+        if !push && self.gap > 0. && self.cache.lambda == 0. && self.propagate_lambda == 0. {
             return Ok(());
         }
         let n = self.cache.n;
@@ -223,6 +262,11 @@ impl Row {
                 }
             }
         }
+        let friction_load = if !push {
+            max_f32(new, self.propagate_lambda)
+        } else {
+            new
+        };
         let slip = self.relative(v, false)? + self.conveyor;
         let t = slip - n * n.dot(slip);
         let dir = (-t).normalize_or_zero();
@@ -233,7 +277,7 @@ impl Row {
         {
             next -= t * (1. / k);
         }
-        next = capped(next, new * self.friction);
+        next = capped(next, friction_load * self.friction);
         self.apply(v, next - self.cache.tangent, Vec3::ZERO)?;
         self.cache.tangent = next;
         if self.roll > 0. || self.spin > 0. || self.cache.angular != Vec3::ZERO {
@@ -256,8 +300,8 @@ impl Row {
             {
                 spin -= twist / k;
             }
-            let next = capped(drag, new * self.roll)
-                + n * clamp_f32(spin, -new * self.spin, new * self.spin);
+            let next = capped(drag, friction_load * self.roll)
+                + n * clamp_f32(spin, -friction_load * self.spin, friction_load * self.spin);
             self.apply(v, Vec3::ZERO, next - self.cache.angular)?;
             self.cache.angular = next;
         }
@@ -271,6 +315,9 @@ impl Row {
     ) -> Res<bool> {
         let n = self.cache.n;
         if iter == 0 {
+            if cfg.enable_restitution_propagation {
+                return Ok(false);
+            }
             if self.gap <= cfg.linear_slop
                 && self.incoming > cfg.restitution_threshold
                 && self.bounce > 0.
@@ -304,6 +351,13 @@ impl Row {
                     self.peak_lambda = max_f32(self.peak_lambda, self.cache.lambda + delta);
                 }
             }
+        }
+        if cfg.enable_restitution_propagation && self.propagate_lambda > 0.0 {
+            if self.cache.lambda <= 0.0 {
+                self.cache.tangent = Vec3::ZERO;
+                self.cache.angular = Vec3::ZERO;
+            }
+            self.propagate_lambda = 0.0;
         }
         Ok(false)
     }
@@ -499,6 +553,7 @@ impl<P: WorldPos3> State<P> {
                 _ => Vec3::ZERO,
             };
             r.incoming = max_zero_f32(-(v0 - v1).dot(r.cache.n));
+            r.propagate_lambda = 0.;
             r.peak_lambda = 0.;
             r.bounced = false;
             r.cache.last_h = row_h;
@@ -533,6 +588,9 @@ impl<P: WorldPos3> State<P> {
     }
 }
 impl<P: WorldPos3> Trees<P> {
+    pub(in crate::world) fn has_bounce(&self) -> bool {
+        self.rows.iter().any(|r| r.bounce > 0.0)
+    }
     pub(in crate::world) fn sync_body_budgets(
         &self,
         cfg: SolverConfig,
@@ -579,7 +637,11 @@ impl<P: WorldPos3> Trees<P> {
                         self.any_bounced = true;
                     }
                 }
-                solver::Pass::Propagate => {}
+                solver::Pass::Propagate => {
+                    if row.solve_propagate(&mut v, cfg, h, iter)? {
+                        self.any_bounced = true;
+                    }
+                }
             }
             *cursor += 1;
         }
@@ -656,11 +718,7 @@ impl<P: WorldPos3> Trees<P> {
             self.cache.push(r.cache);
             if let Some(([body_a, body_b], approach_speed)) = r.hit
                 && r.peak_lambda > 0.
-                && if cfg.hit_event_speed_threshold > 0.0 {
-                    approach_speed >= cfg.hit_event_speed_threshold
-                } else {
-                    approach_speed > 0.
-                }
+                && solver::meets_hit_event_threshold(cfg, approach_speed)
             {
                 let [shape_a, shape_b] = r.cache.key.0;
                 events.contacts.push(ContactEvent {

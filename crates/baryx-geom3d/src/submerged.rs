@@ -658,7 +658,11 @@ impl Slices {
                     DVec3::new(area, y * area, moment)
                 };
                 let coarse = gauss(l, h, &slice);
-                let scale = DVec3::new(1., abs_f64(l) + abs_f64(h), r);
+                let max_r = baryx_foundation::math::max_f64(
+                    r,
+                    baryx_foundation::math::max_f64(abs_f64(r + slope * l), abs_f64(r + slope * h)),
+                );
+                let scale = DVec3::new(1., abs_f64(l) + abs_f64(h), max_r);
                 sum += refine(l, h, &slice, coarse, scale * (coarse.x * 2e-13), 10);
             }
         }

@@ -2145,7 +2145,10 @@ fn supporting_face_along(
         }
         Shape3d::TaperedCylinder(c) => {
             // Jolt TaperedCylinderShape::GetSupportingFace: 2-point generator when side is
-            // more aligned than caps, else 8-point cap polygon (aligned to tilt beyond 5 deg).
+            // more aligned than caps, else 8-point cap polygon (aligned to tilt beyond 5 deg),
+            // evaluated on the shrunken core and inflated by `c.convex_radius + extra_radius`.
+            let core = c.core_frustum();
+            let shift = outward_dir * (c.convex_radius + extra_radius);
             let xz_sq = d.x * d.x + d.z * d.z;
             let y_sq = d.y * d.y;
             let normal_xz = if xz_sq > 0.0 {
@@ -2154,11 +2157,13 @@ fn supporting_face_along(
                 Vec3::X
             };
             let side_n = c.side_normal_from_xz(normal_xz);
+            let y_top = core.y_top as f32;
+            let y_bot = core.y_bot as f32;
+            let r_top = core.r_top as f32;
+            let r_bot = core.r_bot as f32;
             if abs_f32(side_n.dot(d)) > abs_f32(d.y) {
-                out.push(world(tf, normal_xz * c.top_radius + Vec3::Y * c.half_height) + inflate);
-                out.push(
-                    world(tf, normal_xz * c.bottom_radius - Vec3::Y * c.half_height) + inflate,
-                );
+                out.push(world(tf, normal_xz * r_top + Vec3::Y * y_top) + shift);
+                out.push(world(tf, normal_xz * r_bot + Vec3::Y * y_bot) + shift);
             } else {
                 let u = if xz_sq > CYLINDER_TILT_ALIGN_TAN_SQ * y_sq {
                     normal_xz
@@ -2166,18 +2171,18 @@ fn supporting_face_along(
                     Vec3::X
                 };
                 if d.y >= 0.0 {
-                    if c.top_radius > 1.0e-3 {
+                    if r_top > 1.0e-3 {
                         let v = Vec3::new(u.z, 0.0, -u.x);
-                        let cap = Vec3::Y * c.half_height;
+                        let cap = Vec3::Y * y_top;
                         for &(cx, sy) in &OCT {
-                            out.push(world(tf, cap + (u * cx + v * sy) * c.top_radius) + inflate);
+                            out.push(world(tf, cap + (u * cx + v * sy) * r_top) + shift);
                         }
                     }
-                } else if c.bottom_radius > 1.0e-3 {
+                } else if r_bot > 1.0e-3 {
                     let v = Vec3::new(-u.z, 0.0, u.x);
-                    let cap = -Vec3::Y * c.half_height;
+                    let cap = Vec3::Y * y_bot;
                     for &(cx, sy) in &OCT {
-                        out.push(world(tf, cap + (u * cx + v * sy) * c.bottom_radius) + inflate);
+                        out.push(world(tf, cap + (u * cx + v * sy) * r_bot) + shift);
                     }
                 }
             }
@@ -2764,6 +2769,8 @@ fn plane_patch(
             }
         }
         Shape3d::TaperedCylinder(c) => {
+            let core = c.core_frustum();
+            let r_shift = d * (c.convex_radius + extra);
             let xz_sq = d.x * d.x + d.z * d.z;
             let y_sq = d.y * d.y;
             let normal_xz = if xz_sq > 0.0 {
@@ -2772,23 +2779,22 @@ fn plane_patch(
                 Vec3::X
             };
             let side_n = c.side_normal_from_xz(normal_xz);
+            let y_top = core.y_top as f32;
+            let y_bot = core.y_bot as f32;
+            let r_top = core.r_top as f32;
+            let r_bot = core.r_bot as f32;
             if abs_f32(side_n.dot(d)) > abs_f32(d.y) {
-                add(
-                    0,
-                    normal_xz * c.bottom_radius - Vec3::Y * c.half_height + inflate,
-                );
-                add(
-                    1,
-                    normal_xz * c.top_radius + Vec3::Y * c.half_height + inflate,
-                );
+                add(0, normal_xz * r_bot + Vec3::Y * y_bot + r_shift);
+                add(1, normal_xz * r_top + Vec3::Y * y_top + r_shift);
+                add(2, deepest);
             } else {
                 let (cap_y, cap_r) = if d.y >= 0.0 {
-                    (c.half_height, c.top_radius)
+                    (y_top, r_top)
                 } else {
-                    (-c.half_height, c.bottom_radius)
+                    (y_bot, r_bot)
                 };
                 if cap_r <= 1.0e-3 {
-                    add(0, Vec3::Y * cap_y + inflate);
+                    add(0, deepest);
                 } else {
                     let u = if xz_sq > CYLINDER_TILT_ALIGN_TAN_SQ * y_sq {
                         normal_xz
@@ -2798,8 +2804,11 @@ fn plane_patch(
                     let v = Vec3::new(-u.z, 0.0, u.x);
                     let end = Vec3::Y * cap_y;
                     for (i, &(cx, sy)) in OCT.iter().enumerate() {
-                        add(i, end + (u * cx + v * sy) * cap_r + inflate);
+                        add(i, end + (u * cx + v * sy) * cap_r + r_shift);
                     }
+                    // Always include the exact deepest support witness so small tilts below the
+                    // octagon alignment threshold never miss real circular-rim penetration.
+                    add(OCT.len(), deepest);
                 }
             }
         }

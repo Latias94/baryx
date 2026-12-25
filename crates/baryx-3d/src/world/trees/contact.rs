@@ -227,9 +227,11 @@ impl Patches<'_> {
             .points()
             .iter()
             .fold(f32::INFINITY, |v, p| min_f32(v, p.separation));
-        let (friction, restitution) = hooks::combine_material_coeffs(
+        let (friction, restitution) = hooks::combine_material_coeffs_ordered(
+            a.shape,
             a.desc,
             sqrt_f32(a.desc.friction),
+            b.shape,
             b.desc,
             sqrt_f32(b.desc.friction),
             self.policy.combiners,
@@ -273,6 +275,7 @@ impl Patches<'_> {
                 gap: p.separation,
                 target: 0.,
                 incoming: 0.,
+                propagate_lambda: 0.,
                 peak_lambda: 0.,
                 bounced: false,
                 friction: edit.friction,
@@ -667,7 +670,7 @@ impl<P: WorldPos3> World3dCore<P> {
             }
         }
         // 2. Sweep moving awake tree links against sleeping rigid bodies BEFORE rigid narrowphase.
-        if self.s.sets.sleeping_directory().is_empty() {
+        if !self.s.config.enable_dynamic_ccd || self.s.sets.sleeping_directory().is_empty() {
             return Ok(());
         }
         self.broad.static_wakes.clear();
@@ -752,9 +755,11 @@ impl<P: WorldPos3> World3dCore<P> {
                     // If hooks are active, defer waking to `tree_rows` + `wake_tree_contacts`
                     // when shapes already overlap, or skip if hooks reject swept contact.
                     if let Some(h) = hooks {
-                        let (friction, restitution) = match hooks::combine_material_coeffs(
+                        let (friction, restitution) = match hooks::combine_material_coeffs_ordered(
+                            c.id,
                             &c.desc,
                             sqrt_f32(c.desc.friction),
+                            other.id,
                             other.data(),
                             other.sqrt_friction,
                             self.combiners,
@@ -765,25 +770,31 @@ impl<P: WorldPos3> World3dCore<P> {
                                 return;
                             }
                         };
+                        let link_first = c.id < other.id;
+                        let mut sweep_n = d.normalize_or_zero();
+                        if sweep_n == Vec3::ZERO {
+                            sweep_n = Vec3::Y;
+                        }
                         let mut edit = SolverContact3d {
                             shapes: [sa, sb],
                             bodies: [ba, bb],
-                            articulation_links: if c.id < other.id {
+                            articulation_links: if link_first {
                                 [Some(link_id), None]
                             } else {
                                 [None, Some(link_id)]
                             },
-                            normal: d.normalize_or_zero(),
+                            normal: if link_first { sweep_n } else { -sweep_n },
                             separation: 0.,
                             enabled: true,
                             latch_state: self.s.passage.get([sa, sb]),
                             friction,
                             restitution,
-                            tangent_velocity: c.desc.tangent_speed - other.data().tangent_speed,
+                            tangent_velocity: if link_first {
+                                c.desc.tangent_speed - other.data().tangent_speed
+                            } else {
+                                other.data().tangent_speed - c.desc.tangent_speed
+                            },
                         };
-                        if edit.normal == Vec3::ZERO {
-                            edit.normal = Vec3::Y;
-                        }
                         h.modify_solver_contacts(&mut edit);
                         if let Err(err) = edit.validate() {
                             error = Some(err);

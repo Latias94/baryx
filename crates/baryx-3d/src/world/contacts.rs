@@ -1175,7 +1175,7 @@ impl<P: WorldPos3> World3dCore<P> {
             // A compound static body may support many unrelated islands. Merge
             // the old footprint with any proposed footprint before waking.
             let old = self.s.shape(shape)?;
-            if matches!(old.data().shape, Shape3d::HalfSpace(_)) {
+            if matches!(old.data().shape.baked(), Shape3d::HalfSpace(_)) {
                 self.collect_plane_wakes(*self.s.sim(slot), &old.data().clone())
             } else {
                 self.collect_overlaps(self.s.bounds(old), old.data().filter);

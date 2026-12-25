@@ -23,6 +23,9 @@ impl<P: WorldPos3> World3dCore<P> {
             let sh = self.s.shape(id)?;
             cursor = sh.next;
             let a = sh.data();
+            if a.shape.is_empty() {
+                continue;
+            }
             let area = proxy_bounds(&next, a, 0.);
             let mut found = false;
             let mut test = |i| {
@@ -99,6 +102,21 @@ impl<P: WorldPos3> World3dCore<P> {
             rotation(pose.q)?
         };
         self.validate_pose(&old, pose.p, q)?;
+        // Pre-validate every non-empty, non-plane shape has a live proxy BEFORE mutating pose or
+        // velocities so reconciliation fails atomically if internal proxy invariants are broken.
+        {
+            let mut check_cur = old.head;
+            while let Some(sid) = check_cur {
+                let sh = self.s.shape(sid)?;
+                check_cur = sh.next;
+                if !sh.data().shape.is_empty()
+                    && !matches!(sh.data().shape.baked(), Shape3d::HalfSpace(_))
+                    && self.proxies_by_shape[sid.index as usize].is_none()
+                {
+                    return Err(BAD);
+                }
+            }
+        }
         let bits = slot.locked_axes().0;
         let v = mask(lin_vel.flush_subnormal(), bits);
         let w = mask(ang_vel.flush_subnormal(), bits >> 3);
@@ -195,6 +213,12 @@ impl<P: WorldPos3> World3dCore<P> {
             let mut next = old.head;
             while let Some(id) = next {
                 let sh = self.s.shape(id)?;
+                next = sh.next;
+                if sh.data().shape.is_empty()
+                    || matches!(sh.data().shape.baked(), Shape3d::HalfSpace(_))
+                {
+                    continue;
+                }
                 let proxy = self.proxies_by_shape[id.index as usize].ok_or(BAD)?;
                 if tree.try_update_proxy(proxy, self.s.bounds(sh), Vec3::ZERO)? {
                     self.dirty = true;
@@ -203,7 +227,6 @@ impl<P: WorldPos3> World3dCore<P> {
                     tree.mark_proxy_moved(proxy)?;
                     self.broad.cold_changed |= !awake;
                 }
-                next = sh.next;
             }
         }
         Ok(ReconcileOutcome::SoftReconciled)

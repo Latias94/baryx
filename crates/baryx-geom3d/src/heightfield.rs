@@ -11,15 +11,294 @@ use crate::{
 use alloc::{vec, vec::Vec};
 use baryx_foundation::{
     bvh::{
-        Bvh4Leaf3d, Bvh4Tree3d, CHILD_INDEX_MASK, CollisionFilter, EMPTY_SLOT, IS_LEAF_BIT, Ray3d,
+        Bvh4Leaf3d, Bvh4Node3d, Bvh4Tree3d, CHILD_INDEX_MASK, CollisionFilter, EMPTY_SLOT,
+        IS_LEAF_BIT, Ray3d,
     },
     error::PhysicsError,
     math::{
         Aabb3, DVec3, Transform3, Vec3, flush_subnormal_f32, max_f32, max_f64, min_f32, min_f64,
     },
-    simd::SimdMode,
+    simd::{Simd4, Simd4Dispatch, SimdMode, dispatch_simd4},
 };
 const BLOCK: u32 = 4;
+
+/// Lazily initialized parent/lookup tables for O(dirty * depth) incremental BVH4 refitting.
+#[derive(Clone, Debug, Default)]
+struct TerrainBvh4Links {
+    /// `(parent_node_idx, child_slot)` for each leaf index.
+    leaf_parent: Vec<(u32, u8)>,
+    /// `(parent_node_idx, child_slot)` for each internal node (`u32::MAX` for root).
+    node_parent: Vec<(u32, u8)>,
+    /// Sorted `(leaf_id, leaf_idx)` mapping block IDs to dense leaf indices.
+    leaf_order: Vec<(u32, u32)>,
+}
+
+/// 4-wide terrain BVH4 built via binned SAH with O(dirty * depth) local leaf+ancestor AABB refit
+/// when block topology is unchanged.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TerrainBvh4 {
+    nodes: Vec<Bvh4Node3d>,
+    leaves: Vec<Bvh4Leaf3d>,
+    root_bounds: Aabb3,
+    links: Option<TerrainBvh4Links>,
+    rebuild_count: u64,
+    refit_count: u64,
+}
+
+impl TerrainBvh4 {
+    pub(crate) fn try_build_sah(leaves: Vec<Bvh4Leaf3d>) -> Result<Self, PhysicsError> {
+        let built = Bvh4Tree3d::try_build_sah(leaves)?;
+        let mut nodes = Vec::new();
+        nodes
+            .try_reserve_exact(built.nodes().len())
+            .map_err(|_| PhysicsError::CapacityExceeded)?;
+        nodes.extend_from_slice(built.nodes());
+        let mut stored_leaves = Vec::new();
+        stored_leaves
+            .try_reserve_exact(built.leaves().len())
+            .map_err(|_| PhysicsError::CapacityExceeded)?;
+        stored_leaves.extend_from_slice(built.leaves());
+        Ok(Self {
+            nodes,
+            leaves: stored_leaves,
+            root_bounds: built.root_bounds(),
+            links: None,
+            rebuild_count: 1,
+            refit_count: 0,
+        })
+    }
+
+    pub(crate) fn rebuild_from(&mut self, leaves: Vec<Bvh4Leaf3d>) -> Result<(), PhysicsError> {
+        let mut next = Self::try_build_sah(leaves)?;
+        next.rebuild_count = self.rebuild_count.saturating_add(1);
+        next.refit_count = self.refit_count;
+        *self = next;
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn nodes(&self) -> &[Bvh4Node3d] {
+        &self.nodes
+    }
+
+    #[inline]
+    pub(crate) fn leaves(&self) -> &[Bvh4Leaf3d] {
+        &self.leaves
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rebuild_count(&self) -> u64 {
+        self.rebuild_count
+    }
+
+    #[cfg(test)]
+    pub(crate) fn refit_count(&self) -> u64 {
+        self.refit_count
+    }
+
+    pub(crate) fn ensure_links(&mut self) -> Result<(), PhysicsError> {
+        if self.links.is_some() {
+            return Ok(());
+        }
+        let mut leaf_parent = Vec::new();
+        leaf_parent
+            .try_reserve_exact(self.leaves.len())
+            .map_err(|_| PhysicsError::CapacityExceeded)?;
+        leaf_parent.resize(self.leaves.len(), (u32::MAX, 0));
+
+        let mut node_parent = Vec::new();
+        node_parent
+            .try_reserve_exact(self.nodes.len())
+            .map_err(|_| PhysicsError::CapacityExceeded)?;
+        node_parent.resize(self.nodes.len(), (u32::MAX, 0));
+
+        let mut leaf_order = Vec::new();
+        leaf_order
+            .try_reserve_exact(self.leaves.len())
+            .map_err(|_| PhysicsError::CapacityExceeded)?;
+        for (i, leaf) in self.leaves.iter().enumerate() {
+            leaf_order.push((leaf.leaf_id, i as u32));
+        }
+        leaf_order.sort_unstable_by_key(|&(id, _)| id);
+
+        for (ni, node) in self.nodes.iter().enumerate() {
+            for (slot, &cid) in node.child_id.iter().enumerate() {
+                if cid == EMPTY_SLOT {
+                    continue;
+                }
+                let idx = (cid & CHILD_INDEX_MASK) as usize;
+                if cid & IS_LEAF_BIT != 0 {
+                    leaf_parent[idx] = (ni as u32, slot as u8);
+                } else {
+                    node_parent[idx] = (ni as u32, slot as u8);
+                }
+            }
+        }
+        self.links = Some(TerrainBvh4Links {
+            leaf_parent,
+            node_parent,
+            leaf_order,
+        });
+        Ok(())
+    }
+
+    pub(crate) fn has_leaf_id(&self, leaf_id: u32) -> bool {
+        if let Some(links) = &self.links {
+            links
+                .leaf_order
+                .binary_search_by_key(&leaf_id, |&(id, _)| id)
+                .is_ok()
+        } else {
+            self.leaves.iter().any(|l| l.leaf_id == leaf_id)
+        }
+    }
+
+    /// Refits only the specified `(leaf_id, new_bounds)` leaves and their ancestor paths to root
+    /// in place, performing zero SAH rebuilds.
+    pub(crate) fn refit_dirty_blocks(
+        &mut self,
+        updates: &[(u32, Aabb3)],
+    ) -> Result<(), PhysicsError> {
+        if updates.is_empty() || self.nodes.is_empty() {
+            return Ok(());
+        }
+        self.ensure_links()?;
+        let links = self.links.as_ref().expect("links initialized");
+        let mut any_updated = false;
+        for &(leaf_id, new_bounds) in updates {
+            let Ok(pos) = links
+                .leaf_order
+                .binary_search_by_key(&leaf_id, |&(id, _)| id)
+            else {
+                continue;
+            };
+            let leaf_idx = links.leaf_order[pos].1 as usize;
+            if self.leaves[leaf_idx].bounds == new_bounds {
+                continue;
+            }
+            self.leaves[leaf_idx].bounds = new_bounds;
+            any_updated = true;
+
+            let (mut node_idx, mut slot) = links.leaf_parent[leaf_idx];
+            let mut child_bounds = new_bounds;
+            while node_idx != u32::MAX {
+                let n = &mut self.nodes[node_idx as usize];
+                let s = slot as usize;
+                let unchanged = n.min_x[s] == child_bounds.min.x
+                    && n.min_y[s] == child_bounds.min.y
+                    && n.min_z[s] == child_bounds.min.z
+                    && n.max_x[s] == child_bounds.max.x
+                    && n.max_y[s] == child_bounds.max.y
+                    && n.max_z[s] == child_bounds.max.z;
+                if unchanged {
+                    break;
+                }
+                n.min_x[s] = child_bounds.min.x;
+                n.min_y[s] = child_bounds.min.y;
+                n.min_z[s] = child_bounds.min.z;
+                n.max_x[s] = child_bounds.max.x;
+                n.max_y[s] = child_bounds.max.y;
+                n.max_z[s] = child_bounds.max.z;
+
+                let mut merged = Aabb3::EMPTY;
+                for lane in 0..4 {
+                    if n.child_id[lane] != EMPTY_SLOT {
+                        merged = merged.union(Aabb3::new(
+                            Vec3::new(n.min_x[lane], n.min_y[lane], n.min_z[lane]),
+                            Vec3::new(n.max_x[lane], n.max_y[lane], n.max_z[lane]),
+                        ));
+                    }
+                }
+                let parent = links.node_parent[node_idx as usize];
+                if parent.0 == u32::MAX {
+                    self.root_bounds = merged;
+                    break;
+                }
+                node_idx = parent.0;
+                slot = parent.1;
+                child_bounds = merged;
+            }
+        }
+        if any_updated {
+            self.refit_count = self.refit_count.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn query_aabb_with<F>(&self, aabb: Aabb3, mode: SimdMode, mut visit: F)
+    where
+        F: FnMut(u32),
+    {
+        if self.nodes.is_empty()
+            || !aabb.min.is_finite()
+            || !aabb.max.is_finite()
+            || !self.root_bounds.intersects(aabb)
+        {
+            return;
+        }
+        struct TerrainOverlap<'a, F> {
+            nodes: &'a [Bvh4Node3d],
+            leaves: &'a [Bvh4Leaf3d],
+            aabb: Aabb3,
+            visit: &'a mut F,
+        }
+        impl<F: FnMut(u32)> Simd4Dispatch for TerrainOverlap<'_, F> {
+            type Output = ();
+            #[inline(always)]
+            fn call<S: Simd4>(self, s: S) {
+                let q_min_x = s.splat_f32(self.aabb.min.x);
+                let q_min_y = s.splat_f32(self.aabb.min.y);
+                let q_min_z = s.splat_f32(self.aabb.min.z);
+                let q_max_x = s.splat_f32(self.aabb.max.x);
+                let q_max_y = s.splat_f32(self.aabb.max.y);
+                let q_max_z = s.splat_f32(self.aabb.max.z);
+                let mut stack = [0u32; 128];
+                let mut sp = 1usize;
+                while sp != 0 {
+                    sp -= 1;
+                    let node = &self.nodes[stack[sp] as usize];
+                    let ox = s.mask_and(
+                        s.cmp_le(s.load_f32s(&node.min_x), q_max_x),
+                        s.cmp_ge(s.load_f32s(&node.max_x), q_min_x),
+                    );
+                    let oy = s.mask_and(
+                        s.cmp_le(s.load_f32s(&node.min_y), q_max_y),
+                        s.cmp_ge(s.load_f32s(&node.max_y), q_min_y),
+                    );
+                    let oz = s.mask_and(
+                        s.cmp_le(s.load_f32s(&node.min_z), q_max_z),
+                        s.cmp_ge(s.load_f32s(&node.max_z), q_min_z),
+                    );
+                    let mut mask = s.bitmask(s.mask_and(s.mask_and(ox, oy), oz));
+                    while mask != 0 {
+                        let lane = mask.trailing_zeros() as usize;
+                        mask &= mask - 1;
+                        let cid = node.child_id[lane];
+                        if cid == EMPTY_SLOT {
+                            continue;
+                        }
+                        let idx = (cid & CHILD_INDEX_MASK) as usize;
+                        if cid & IS_LEAF_BIT != 0 {
+                            (self.visit)(self.leaves[idx].leaf_id);
+                        } else if sp < stack.len() {
+                            stack[sp] = idx as u32;
+                            sp += 1;
+                        }
+                    }
+                }
+            }
+        }
+        dispatch_simd4(
+            mode,
+            TerrainOverlap {
+                nodes: &self.nodes,
+                leaves: &self.leaves,
+                aabb,
+                visit: &mut visit,
+            },
+        );
+    }
+}
 /// Samples advance in X within each Z row. The diagonal connects (x,z) to (x+1,z+1).
 /// Triangle zero follows origin, +Z, diagonal and one follows origin, diagonal, +X.
 /// Both face +Y before instance scaling. Holes reserve their IDs.
@@ -32,7 +311,7 @@ pub struct HeightField3d {
     holes: Option<Vec<u8>>,
     materials: Option<Vec<u16>>,
     angles: Vec<[i8; 3]>,
-    blocks: Bvh4Tree3d,
+    blocks: TerrainBvh4,
     bounds: Aabb3,
     mirrored: bool,
     back_face_mode: BackFaceMode,
@@ -94,7 +373,7 @@ impl HeightField3d {
             holes,
             materials,
             angles: Vec::new(),
-            blocks: Bvh4Tree3d::default(),
+            blocks: TerrainBvh4::default(),
             bounds: Aabb3::EMPTY,
             mirrored: false,
             back_face_mode: BackFaceMode::IgnoreBackFaces,
@@ -121,7 +400,7 @@ impl HeightField3d {
             holes: self.holes.clone(),
             materials: self.materials.clone(),
             angles: Vec::new(),
-            blocks: Bvh4Tree3d::default(),
+            blocks: TerrainBvh4::default(),
             bounds: Aabb3::EMPTY,
             mirrored: false,
             back_face_mode: self.back_face_mode,
@@ -182,7 +461,7 @@ impl HeightField3d {
                 }
             }
         }
-        self.blocks = Bvh4Tree3d::try_build_sah(leaves)?;
+        self.blocks = TerrainBvh4::try_build_sah(leaves)?;
         for z in 0..h {
             for x in 0..w {
                 self.recompute_cell_angles(x, z);
@@ -214,17 +493,19 @@ impl HeightField3d {
         }
     }
 
-    /// Locally updates a rectangular sub-grid of height samples, incrementally refits affected
-    /// dihedral edge angles and 4x4 BVH4 block leaves, and returns the local-space AABB
-    /// enclosing both pre-edit and post-edit affected terrain geometry.
-    pub fn try_modify_samples(
-        &mut self,
+    /// Read-only preflight for [`Self::try_modify_samples`].
+    ///
+    /// Validates coordinates, finiteness, and resulting grid bounds without mutating `self`.
+    /// Returns `Ok(None)` if all supplied samples match existing heights (no-op), or
+    /// `Ok(Some((dirty_local_aabb, new_total_local_aabb)))` when at least one sample changes.
+    pub fn preflight_modify_samples(
+        &self,
         start_row: u32,
         start_col: u32,
         rows: u32,
         cols: u32,
         heights: &[f32],
-    ) -> Result<Aabb3, PhysicsError> {
+    ) -> Result<Option<(Aabb3, Aabb3)>, PhysicsError> {
         use PhysicsError::*;
         if rows == 0 || cols == 0 {
             return Err(InvalidParameter);
@@ -239,8 +520,10 @@ impl HeightField3d {
         if heights.len() != expected {
             return Err(InvalidParameter);
         }
+        let mut any_changed = false;
         for (rz, row_slice) in heights.chunks_exact(cols as usize).enumerate() {
             let z = start_row + rz as u32;
+            let row_base = z as usize * self.cols as usize + start_col as usize;
             for (cx, &raw_h) in row_slice.iter().enumerate() {
                 if !raw_h.is_finite() {
                     return Err(NonFinite);
@@ -256,48 +539,34 @@ impl HeightField3d {
                 if !(p * 2.0).is_finite() {
                     return Err(NonFinite);
                 }
+                if self.heights[row_base + cx] != h {
+                    any_changed = true;
+                }
             }
         }
-
-        // Capture pre-edit local bounds across all vertices of affected cells.
-        let vx_lo = start_col.saturating_sub(1);
-        let vx_hi = end_col.min(self.cols - 1);
-        let vz_lo = start_row.saturating_sub(1);
-        let vz_hi = end_row.min(self.rows - 1);
-        let mut dirty_bounds = Aabb3::EMPTY;
-        for z in vz_lo..=vz_hi {
-            for x in vx_lo..=vx_hi {
-                let p = self.vertex(x, z);
-                dirty_bounds = dirty_bounds.union(Aabb3::new(p, p));
-            }
+        if !any_changed {
+            return Ok(None);
         }
 
-        // Write validated heights.
-        for (rz, row_slice) in heights.chunks_exact(cols as usize).enumerate() {
-            let z = (start_row + rz as u32) as usize;
-            let base = z * self.cols as usize + start_col as usize;
-            for (cx, &raw_h) in row_slice.iter().enumerate() {
-                self.heights[base + cx] = flush_subnormal_f32(raw_h);
-            }
-        }
-
-        // Union post-edit vertex bounds into the dirty region.
-        for z in vz_lo..=vz_hi {
-            for x in vx_lo..=vx_hi {
-                let p = self.vertex(x, z);
-                dirty_bounds = dirty_bounds.union(Aabb3::new(p, p));
-            }
-        }
-
-        // Recompute overall grid bounds accurately in a single pass.
+        // Compute proposed total bounds BEFORE any mutation so overflow fails atomically.
         let w = self.cols - 1;
         let h_cells = self.rows - 1;
+        let proposed_height = |x: u32, z: u32| -> f32 {
+            if z >= start_row && z < end_row && x >= start_col && x < end_col {
+                let idx = (z - start_row) as usize * cols as usize + (x - start_col) as usize;
+                flush_subnormal_f32(heights[idx])
+            } else {
+                self.heights[z as usize * self.cols as usize + x as usize]
+            }
+        };
         let mut min_y = f32::INFINITY;
         let mut max_y = f32::NEG_INFINITY;
-        for &val in &self.heights {
-            let y = flush_subnormal_f32(val * self.scale.y);
-            min_y = min_f32(min_y, y);
-            max_y = max_f32(max_y, y);
+        for z in 0..self.rows {
+            for x in 0..self.cols {
+                let y = flush_subnormal_f32(proposed_height(x, z) * self.scale.y);
+                min_y = min_f32(min_y, y);
+                max_y = max_f32(max_y, y);
+            }
         }
         let p00 = self.vertex(0, 0);
         let p11 = self.vertex(w, h_cells);
@@ -309,11 +578,79 @@ impl HeightField3d {
             Vec3::new(min_x, min_y, min_z),
             Vec3::new(max_x, max_y, max_z),
         );
-        if !(new_bounds.max - new_bounds.min)
-            .length_squared()
-            .is_finite()
+        if !new_bounds.min.is_finite()
+            || !new_bounds.max.is_finite()
+            || !(new_bounds.max - new_bounds.min)
+                .length_squared()
+                .is_finite()
         {
             return Err(NonFinite);
+        }
+
+        // Compute tight pre-edit + post-edit local dirty AABB across vertices of affected cells.
+        let vx_lo = start_col.saturating_sub(1);
+        let vx_hi = end_col.min(self.cols - 1);
+        let vz_lo = start_row.saturating_sub(1);
+        let vz_hi = end_row.min(self.rows - 1);
+        let mut dirty_bounds = Aabb3::EMPTY;
+        for z in vz_lo..=vz_hi {
+            for x in vx_lo..=vx_hi {
+                let p_old = self.vertex(x, z);
+                dirty_bounds = dirty_bounds.union(Aabb3::new(p_old, p_old));
+                let p_new = Vec3::new(
+                    x as f32 * self.scale.x,
+                    proposed_height(x, z) * self.scale.y,
+                    z as f32 * self.scale.z,
+                )
+                .flush_subnormal();
+                dirty_bounds = dirty_bounds.union(Aabb3::new(p_new, p_new));
+            }
+        }
+        Ok(Some((dirty_bounds, new_bounds)))
+    }
+
+    /// Locally updates a rectangular sub-grid of height samples atomically, incrementally refits
+    /// affected dihedral edge angles and 4x4 BVH4 block leaves + ancestor AABBs without a full
+    /// SAH rebuild, and returns the local-space AABB enclosing both pre-edit and post-edit
+    /// affected terrain geometry (or [`Aabb3::EMPTY`] if all samples were unchanged).
+    pub fn try_modify_samples(
+        &mut self,
+        start_row: u32,
+        start_col: u32,
+        rows: u32,
+        cols: u32,
+        heights: &[f32],
+    ) -> Result<Aabb3, PhysicsError> {
+        let Some((dirty_bounds, new_bounds)) =
+            self.preflight_modify_samples(start_row, start_col, rows, cols, heights)?
+        else {
+            return Ok(Aabb3::EMPTY);
+        };
+        let end_row = start_row + rows;
+        let end_col = start_col + cols;
+        let w = self.cols - 1;
+        let h_cells = self.rows - 1;
+
+        // Reserve parent links and dirty block buffer BEFORE mutating heights so failures are atomic.
+        self.blocks.ensure_links()?;
+        let bx_lo = (start_col.saturating_sub(1) / BLOCK) * BLOCK;
+        let bx_hi = end_col.min(w);
+        let bz_lo = (start_row.saturating_sub(1) / BLOCK) * BLOCK;
+        let bz_hi = end_row.min(h_cells);
+        let dirty_block_cap = ((bx_hi.saturating_sub(bx_lo)).div_ceil(BLOCK) as usize)
+            .saturating_mul((bz_hi.saturating_sub(bz_lo)).div_ceil(BLOCK) as usize);
+        let mut block_updates = Vec::new();
+        block_updates
+            .try_reserve(dirty_block_cap)
+            .map_err(|_| PhysicsError::CapacityExceeded)?;
+
+        // Commit validated heights and overall bounds.
+        for (rz, row_slice) in heights.chunks_exact(cols as usize).enumerate() {
+            let z = (start_row + rz as u32) as usize;
+            let base = z * self.cols as usize + start_col as usize;
+            for (cx, &raw_h) in row_slice.iter().enumerate() {
+                self.heights[base + cx] = flush_subnormal_f32(raw_h);
+            }
         }
         self.bounds = new_bounds;
 
@@ -328,27 +665,25 @@ impl HeightField3d {
             }
         }
 
-        // Refit only the affected 4x4 BVH4 block leaves, keeping untouched leaves intact.
-        let bx_lo = (start_col.saturating_sub(1) / BLOCK) * BLOCK;
-        let bx_hi = end_col.min(w);
-        let bz_lo = (start_row.saturating_sub(1) / BLOCK) * BLOCK;
-        let bz_hi = end_row.min(h_cells);
-        let mut leaves = self.blocks.leaves().to_vec();
-        for leaf in &mut leaves {
-            let x = leaf.leaf_id % w;
-            let z = leaf.leaf_id / w;
-            if x >= bx_lo && x < bx_hi && z >= bz_lo && z < bz_hi {
+        // Local leaf + ancestor AABB refit for only the affected 4x4 blocks (zero SAH rebuild).
+        for bz in (bz_lo..bz_hi).step_by(BLOCK as usize) {
+            for bx in (bx_lo..bx_hi).step_by(BLOCK as usize) {
+                let block_id = bz * w + bx;
+                if !self.blocks.has_leaf_id(block_id) {
+                    continue;
+                }
                 let mut b = Aabb3::EMPTY;
-                self.visit_block(leaf.leaf_id, |face| {
+                self.visit_block(block_id, |face| {
                     for v in face.vertices {
                         b = b.union(Aabb3::new(v, v));
                     }
                 });
-                leaf.bounds = b;
+                if b.min.is_finite() {
+                    block_updates.push((block_id, b));
+                }
             }
         }
-        leaves.sort_unstable_by_key(|l| l.tie_key);
-        self.blocks = Bvh4Tree3d::try_build_sah(leaves)?;
+        self.blocks.refit_dirty_blocks(&block_updates)?;
         Ok(dirty_bounds)
     }
     /// Sample row count along Z.
@@ -459,15 +794,14 @@ impl HeightField3d {
         }
     }
     pub(crate) fn visit(&self, b: Aabb3, mode: SimdMode, mut visit: impl FnMut(SurfaceTriangle)) {
-        self.blocks
-            .query_aabb_with(b, CollisionFilter::ALL, mode, |id| {
-                self.visit_block(id, |f| {
-                    let [p, q, r] = f.vertices;
-                    if b.intersects(Aabb3::new(p.min(q).min(r), p.max(q).max(r))) {
-                        visit(f)
-                    }
-                })
-            });
+        self.blocks.query_aabb_with(b, mode, |id| {
+            self.visit_block(id, |f| {
+                let [p, q, r] = f.vertices;
+                if b.intersects(Aabb3::new(p.min(q).min(r), p.max(q).max(r))) {
+                    visit(f)
+                }
+            })
+        });
     }
     /// Best-first BVH4 point projection bounded by `max_dist_sq`, zero allocations.
     pub(crate) fn project_point_bounded(
@@ -477,11 +811,17 @@ impl HeightField3d {
     ) -> Option<(f64, DVec3, Vec3, u32)> {
         let mut best_d2 = max_dist_sq;
         let mut best = None;
-        visit_bvh4_closest_point(&self.blocks, p, &mut best_d2, |block_id, limit_d2| {
-            self.visit_block(block_id, |f| {
-                project_triangle_into(p, f, limit_d2, &mut best);
-            });
-        });
+        visit_bvh4_nodes_closest_point(
+            self.blocks.nodes(),
+            self.blocks.leaves(),
+            p,
+            &mut best_d2,
+            |block_id, limit_d2| {
+                self.visit_block(block_id, |f| {
+                    project_triangle_into(p, f, limit_d2, &mut best);
+                });
+            },
+        );
         best.map(|(q, n, id)| (best_d2, q, n, id))
     }
     /// Distance-pruned best-first BVH4 soft-body vertex collision with single-sided triangle
@@ -498,25 +838,30 @@ impl HeightField3d {
             self.back_face_mode(),
         );
         let mut best_d2 = acc.best_d2;
-        visit_bvh4_closest_point(&self.blocks, p, &mut best_d2, |block_id, limit_d2| {
-            acc.best_d2 = *limit_d2;
-            self.visit_block(block_id, |f| {
-                acc.test_triangle(p, f);
-            });
-            *limit_d2 = acc.best_d2;
-        });
+        visit_bvh4_nodes_closest_point(
+            self.blocks.nodes(),
+            self.blocks.leaves(),
+            p,
+            &mut best_d2,
+            |block_id, limit_d2| {
+                acc.best_d2 = *limit_d2;
+                self.visit_block(block_id, |f| {
+                    acc.test_triangle(p, f);
+                });
+                *limit_d2 = acc.best_d2;
+            },
+        );
         acc.finish(p)
     }
 }
-/// Best-first squared-distance traversal over any `Bvh4Tree3d`, zero allocations.
-pub(crate) fn visit_bvh4_closest_point(
-    tree: &Bvh4Tree3d,
+/// Best-first squared-distance traversal over raw `Bvh4Node3d` / `Bvh4Leaf3d` slices.
+pub(crate) fn visit_bvh4_nodes_closest_point(
+    nodes: &[Bvh4Node3d],
+    leaves: &[Bvh4Leaf3d],
     p: DVec3,
     best_d2: &mut f64,
     mut visit_leaf: impl FnMut(u32, &mut f64),
 ) {
-    let nodes = tree.nodes();
-    let leaves = tree.leaves();
     if nodes.is_empty() {
         return;
     }
@@ -713,8 +1058,14 @@ impl TerrainRay {
     }
     // Traverse the existing BVH in f64. The f32 slab kernel treats very small
     // components as parallel and cannot represent the rebased ray exactly.
-    fn visit(&self, tree: &Bvh4Tree3d, index: usize, visit: &mut impl FnMut(u32)) {
-        let Some(node) = tree.nodes().get(index) else {
+    fn visit_nodes(
+        &self,
+        nodes: &[Bvh4Node3d],
+        leaves: &[Bvh4Leaf3d],
+        index: usize,
+        visit: &mut impl FnMut(u32),
+    ) {
+        let Some(node) = nodes.get(index) else {
             return;
         };
         'lane: for (i, child) in node.child_id.into_iter().enumerate() {
@@ -743,9 +1094,9 @@ impl TerrainRay {
             }
             let index = (child & CHILD_INDEX_MASK) as usize;
             if child & IS_LEAF_BIT != 0 {
-                visit(tree.leaves()[index].leaf_id);
+                visit(leaves[index].leaf_id);
             } else {
-                self.visit(tree, index, visit);
+                self.visit_nodes(nodes, leaves, index, visit);
             }
         }
     }
@@ -1031,7 +1382,7 @@ fn visit_ray(
                 m.bvh()
                     .query_aabb_with(bounds, CollisionFilter::ALL, SimdMode::Auto, test);
             } else {
-                traversal().visit(m.bvh(), 0, &mut test);
+                traversal().visit_nodes(m.bvh().nodes(), m.bvh().leaves(), 0, &mut test);
             }
         }
         RaySurface::Grid(grid) => {
@@ -1041,13 +1392,112 @@ fn visit_ray(
                 }
             };
             match grid {
-                Grid::Heights(h) => traversal().visit(&h.blocks, 0, &mut |id| {
-                    h.visit_block(id, |f| test(f.vertices, f.normal, f.id))
-                }),
-                Grid::Voxels(v) => traversal().visit(v.blocks(), 0, &mut |id| {
-                    v.visit_block(id, None, |f| test(f.vertices, f.normal, f.id))
-                }),
+                Grid::Heights(h) => {
+                    traversal().visit_nodes(h.blocks.nodes(), h.blocks.leaves(), 0, &mut |id| {
+                        h.visit_block(id, |f| test(f.vertices, f.normal, f.id))
+                    })
+                }
+                Grid::Voxels(v) => {
+                    traversal().visit_nodes(v.blocks().nodes(), v.blocks().leaves(), 0, &mut |id| {
+                        v.visit_block(id, None, |f| test(f.vertices, f.normal, f.id))
+                    })
+                }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod hot_update_tests {
+    use super::*;
+    use crate::{Shape3d, project_point_3d, raycast_heightfield_3d};
+    use alloc::vec;
+
+    #[test]
+    fn heightfield_hot_update_refits_locally_without_sah_rebuild() {
+        let rows = 17u32;
+        let cols = 17u32;
+        let heights = vec![0.0_f32; (rows * cols) as usize];
+        let mut hf =
+            HeightField3d::try_new(rows, cols, Vec3::splat(1.0), heights.clone(), None, None)
+                .unwrap();
+        assert_eq!(hf.blocks.rebuild_count(), 1);
+        assert_eq!(hf.blocks.refit_count(), 0);
+
+        // Unchanged sample edit is a pure no-op (no refit, empty dirty AABB).
+        let noop = hf.try_modify_samples(4, 4, 2, 2, &[0.0; 4]).unwrap();
+        assert!(!noop.intersects(noop));
+        assert_eq!(hf.blocks.rebuild_count(), 1);
+        assert_eq!(hf.blocks.refit_count(), 0);
+
+        // Mutate a 2x2 local window: must refit BVH4 locally without rebuilding SAH.
+        let dirty = hf
+            .try_modify_samples(6, 6, 2, 2, &[3.5, 4.0, 2.5, 3.0])
+            .unwrap();
+        assert!(dirty.intersects(dirty));
+        assert_eq!(hf.blocks.rebuild_count(), 1);
+        assert!(hf.blocks.refit_count() >= 1);
+
+        // Compare raycast & point projection against a freshly constructed HeightField3d.
+        let mut expected_heights = heights;
+        let patch = [3.5_f32, 4.0, 2.5, 3.0];
+        for rz in 0..2usize {
+            for cx in 0..2usize {
+                expected_heights[(6 + rz) * cols as usize + (6 + cx)] = patch[rz * 2 + cx];
+            }
+        }
+        let fresh =
+            HeightField3d::try_new(rows, cols, Vec3::splat(1.0), expected_heights, None, None)
+                .unwrap();
+        assert_eq!(hf.bounds, fresh.bounds);
+
+        let ray = Ray3d {
+            origin: Vec3::new(6.5, 10.0, 6.5),
+            dir: -Vec3::Y,
+            max_t: 20.0,
+        };
+        let hit_refit = raycast_heightfield_3d(&hf, Transform3::IDENTITY, ray, 20.0).unwrap();
+        let hit_fresh = raycast_heightfield_3d(&fresh, Transform3::IDENTITY, ray, 20.0).unwrap();
+        assert_eq!(hit_refit.t, hit_fresh.t);
+        assert_eq!(hit_refit.normal, hit_fresh.normal);
+
+        let shape_refit = Shape3d::HeightField(alloc::sync::Arc::new(hf));
+        let shape_fresh = Shape3d::HeightField(alloc::sync::Arc::new(fresh));
+        let p_refit = project_point_3d(
+            &shape_refit,
+            Transform3::IDENTITY,
+            Vec3::new(6.5, 8.0, 6.5),
+            SimdMode::Auto,
+        );
+        let p_fresh = project_point_3d(
+            &shape_fresh,
+            Transform3::IDENTITY,
+            Vec3::new(6.5, 8.0, 6.5),
+            SimdMode::Auto,
+        );
+        assert_eq!(p_refit.point, p_fresh.point);
+        assert_eq!(p_refit.distance, p_fresh.distance);
+    }
+
+    #[test]
+    fn heightfield_hot_update_atomic_on_non_finite() {
+        let mut hf =
+            HeightField3d::try_new(5, 5, Vec3::new(1.0, 10.0, 1.0), vec![1.0; 25], None, None)
+                .unwrap();
+        let before_heights = hf.heights.clone();
+        let before_bounds = hf.bounds;
+        assert_eq!(
+            hf.try_modify_samples(1, 1, 2, 2, &[2.0, f32::NAN, 3.0, 4.0]),
+            Err(PhysicsError::NonFinite)
+        );
+        assert_eq!(hf.heights, before_heights);
+        assert_eq!(hf.bounds, before_bounds);
+        // Overflow in scaled bounds must also fail atomically without mutating prior samples.
+        assert_eq!(
+            hf.try_modify_samples(1, 1, 2, 2, &[2.0, 3.0, 4.0, 1.0e38]),
+            Err(PhysicsError::NonFinite)
+        );
+        assert_eq!(hf.heights, before_heights);
+        assert_eq!(hf.bounds, before_bounds);
     }
 }

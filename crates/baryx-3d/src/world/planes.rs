@@ -9,7 +9,7 @@ pub(super) fn relative<P: WorldPos3>(
     desc: &ShapeDesc3d,
     origin: DVec3,
 ) -> Option<Shape3d> {
-    let Shape3d::HalfSpace(h) = desc.shape else {
+    let Shape3d::HalfSpace(h) = *desc.shape.baked() else {
         return None;
     };
     let normal = (body.rotation * desc.local_transform.q)
@@ -28,7 +28,7 @@ pub(super) fn intersects<P: WorldPos3>(
     area: Aabb3,
     margin: f32,
 ) -> bool {
-    let Shape3d::HalfSpace(h) = desc.shape else {
+    let Shape3d::HalfSpace(h) = *desc.shape.baked() else {
         return false;
     };
     let normal = (body.rotation * desc.local_transform.q)

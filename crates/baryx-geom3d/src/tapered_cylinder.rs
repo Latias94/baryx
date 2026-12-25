@@ -7,17 +7,324 @@ use crate::{
 use baryx_foundation::{
     error::PhysicsError,
     math::{
-        Aabb3, DVec3, Quat, SymMat3, Vec3, clamp_f64, flush_subnormal_f32, max_f32, min_f32,
-        sqrt_f32, sqrt_f64,
+        Aabb3, DVec3, Quat, SymMat3, Vec3, abs_f64, clamp_f64, flush_subnormal_f32, max_f32,
+        max_f64, min_f32, min_f64, sqrt_f32, sqrt_f64,
     },
 };
 use core::f64::consts::PI;
+
+/// Shrunken frustum core of a [`TaperedCylinder3d`] before Minkowski spherical dilation by
+/// `convex_radius`. When `convex_radius == 0.0`, equals the exact outer frustum.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CoreFrustum {
+    pub(crate) y_bot: f64,
+    pub(crate) y_top: f64,
+    pub(crate) r_bot: f64,
+    pub(crate) r_top: f64,
+    pub(crate) margin: f64,
+}
+
+impl CoreFrustum {
+    /// Exact local support point of the shrunken core frustum.
+    fn support_point(&self, dir: Vec3) -> Vec3 {
+        let dx = f64::from(dir.x);
+        let dy = f64::from(dir.y);
+        let dz = f64::from(dir.z);
+        let o = sqrt_f64(dx * dx + dz * dz);
+        let height = self.y_top - self.y_bot;
+        if o > 0.0 {
+            let inv_o = 1.0 / o;
+            let diff = (self.r_top - self.r_bot) * o + height * dy;
+            if diff > 0.0 {
+                Vec3::new(
+                    (self.r_top * dx * inv_o) as f32,
+                    self.y_top as f32,
+                    (self.r_top * dz * inv_o) as f32,
+                )
+                .flush_subnormal()
+            } else if diff < 0.0 {
+                Vec3::new(
+                    (self.r_bot * dx * inv_o) as f32,
+                    self.y_bot as f32,
+                    (self.r_bot * dz * inv_o) as f32,
+                )
+                .flush_subnormal()
+            } else if self.r_top == self.r_bot {
+                Vec3::new(
+                    (self.r_top * dx * inv_o) as f32,
+                    (0.5 * (self.y_top + self.y_bot)) as f32,
+                    (self.r_top * dz * inv_o) as f32,
+                )
+                .flush_subnormal()
+            } else if self.r_top >= self.r_bot {
+                Vec3::new(
+                    (self.r_top * dx * inv_o) as f32,
+                    self.y_top as f32,
+                    (self.r_top * dz * inv_o) as f32,
+                )
+                .flush_subnormal()
+            } else {
+                Vec3::new(
+                    (self.r_bot * dx * inv_o) as f32,
+                    self.y_bot as f32,
+                    (self.r_bot * dz * inv_o) as f32,
+                )
+                .flush_subnormal()
+            }
+        } else if dy > 0.0 {
+            Vec3::new(0.0, self.y_top as f32, 0.0).flush_subnormal()
+        } else if dy < 0.0 {
+            Vec3::new(0.0, self.y_bot as f32, 0.0).flush_subnormal()
+        } else {
+            Vec3::new(0.0, (0.5 * (self.y_top + self.y_bot)) as f32, 0.0).flush_subnormal()
+        }
+    }
+
+    /// Exact projection of `p` onto the shrunken core frustum in `f64`.
+    /// Returns `(closest_point, outward_unit_normal, inside)`.
+    fn project_f64(&self, p: DVec3) -> (DVec3, DVec3, bool) {
+        let yt = self.y_top;
+        let yb = self.y_bot;
+        let rt = self.r_top;
+        let rb = self.r_bot;
+        let rho = sqrt_f64(p.x * p.x + p.z * p.z);
+        let (rx, rz) = if rho > 0.0 {
+            (p.x / rho, p.z / rho)
+        } else {
+            (1.0, 0.0)
+        };
+        let height = yt - yb;
+        let dr = rt - rb;
+        // Degenerate single-point core (inscribed sphere limit).
+        if height <= 1.0e-12 && rt <= 1.0e-12 && rb <= 1.0e-12 {
+            let c = DVec3::new(0.0, 0.5 * (yt + yb), 0.0);
+            let delta = p.sub(c);
+            let n = if delta.norm2() > 0.0 {
+                delta.scale(1.0 / sqrt(delta.norm2()))
+            } else {
+                DVec3::new(0.0, 1.0, 0.0)
+            };
+            return (c, n, delta.norm2() == 0.0);
+        }
+        // Degenerate thin horizontal disk core (y_top == y_bot, r > 0).
+        if height <= 1.0e-12 {
+            let r_max = max_f64(rt, rb);
+            let yc = 0.5 * (yt + yb);
+            let qr = clamp_f64(rho, 0.0, r_max);
+            let q = DVec3::new(rx * qr, yc, rz * qr);
+            let delta = p.sub(q);
+            let inside = delta.norm2() == 0.0;
+            let n = if delta.norm2() > 0.0 {
+                delta.scale(1.0 / sqrt(delta.norm2()))
+            } else if p.y >= yc {
+                DVec3::new(0.0, 1.0, 0.0)
+            } else {
+                DVec3::new(0.0, -1.0, 0.0)
+            };
+            return (q, n, inside);
+        }
+
+        let side_len = sqrt_f64(dr * dr + height * height);
+        let n_side_r = height / side_len;
+        let n_side_y = -dr / side_len;
+
+        let d_top = p.y - yt;
+        let d_bot = yb - p.y;
+        let d_side = (rho - rb) * n_side_r + (p.y - yb) * n_side_y;
+
+        let inside = d_top <= 0.0 && d_bot <= 0.0 && d_side <= 0.0;
+        let side_normal = DVec3::new(rx * n_side_r, n_side_y, rz * n_side_r);
+
+        if inside {
+            let depth_top = -d_top;
+            let depth_bot = -d_bot;
+            let depth_side = -d_side;
+            if depth_top <= depth_bot && depth_top <= depth_side {
+                return (DVec3::new(p.x, yt, p.z), DVec3::new(0.0, 1.0, 0.0), true);
+            } else if depth_bot <= depth_side {
+                return (DVec3::new(p.x, yb, p.z), DVec3::new(0.0, -1.0, 0.0), true);
+            } else {
+                let qr = rho + depth_side * n_side_r;
+                let qy = p.y + depth_side * n_side_y;
+                return (DVec3::new(rx * qr, qy, rz * qr), side_normal, true);
+            }
+        }
+
+        let top_r = clamp_f64(rho, 0.0, rt);
+        let top_d2 = (rho - top_r) * (rho - top_r) + (p.y - yt) * (p.y - yt);
+
+        let bot_r = clamp_f64(rho, 0.0, rb);
+        let bot_d2 = (rho - bot_r) * (rho - bot_r) + (p.y - yb) * (p.y - yb);
+
+        let t_side = clamp_f64(
+            ((rho - rb) * dr + (p.y - yb) * height) / (side_len * side_len),
+            0.0,
+            1.0,
+        );
+        let side_r = rb + dr * t_side;
+        let side_y = yb + height * t_side;
+        let side_d2 = (rho - side_r) * (rho - side_r) + (p.y - side_y) * (p.y - side_y);
+
+        let (qr, qy, fallback_n) = if side_d2 <= top_d2 && side_d2 <= bot_d2 {
+            (side_r, side_y, side_normal)
+        } else if top_d2 <= bot_d2 {
+            (top_r, yt, DVec3::new(0.0, 1.0, 0.0))
+        } else {
+            (bot_r, yb, DVec3::new(0.0, -1.0, 0.0))
+        };
+        let q = DVec3::new(rx * qr, qy, rz * qr);
+        let delta = p.sub(q);
+        let n = if delta.norm2() > 0.0 {
+            delta.scale(1.0 / sqrt(delta.norm2()))
+        } else {
+            fallback_n
+        };
+        (q, n, false)
+    }
+
+    /// Exact local-space ray intersection for a sharp frustum (`margin == 0`).
+    fn raycast_sharp(&self, o: DVec3, d: DVec3) -> Option<(f64, Vec3)> {
+        let yt = self.y_top;
+        let yb = self.y_bot;
+        let rt = self.r_top;
+        let rb = self.r_bot;
+        let height = yt - yb;
+        let y_eps = 1.0e-9 * max_f64(1.0, height);
+        let mut best: Option<(f64, Vec3)> = None;
+        let mut keep = |cand: Option<(f64, Vec3)>| {
+            if let Some((t, _)) = cand
+                && t.is_finite()
+                && t >= 0.0
+                && best.is_none_or(|(b, _)| t < b)
+            {
+                best = cand;
+            }
+        };
+
+        // Top and bottom planar caps.
+        if d.y < 0.0 && rt > 0.0 {
+            let t = (yt - o.y) / d.y;
+            if t >= 0.0 {
+                let p = o.add(d.scale(t));
+                if p.x * p.x + p.z * p.z <= rt * rt {
+                    keep(Some((t, Vec3::Y)));
+                }
+            }
+        } else if d.y > 0.0 && rb > 0.0 {
+            let t = (yb - o.y) / d.y;
+            if t >= 0.0 {
+                let p = o.add(d.scale(t));
+                if p.x * p.x + p.z * p.z <= rb * rb {
+                    keep(Some((t, -Vec3::Y)));
+                }
+            }
+        }
+
+        // Explicit cone apex tests when top_radius == 0 or bottom_radius == 0 so axial rays
+        // cannot miss due to catastrophic discriminant cancellation at b^2 - a*c == 0.
+        let d_len2 = d.norm2();
+        if d_len2 > 0.0 {
+            if rt == 0.0 && d.y <= 0.0 {
+                let apex = DVec3::new(0.0, yt, 0.0);
+                let rel = apex.sub(o);
+                let t_ap = rel.dot(d) / d_len2;
+                if t_ap >= 0.0 {
+                    let miss2 = o.add(d.scale(t_ap)).sub(apex).norm2();
+                    if miss2 <= 1.0e-18 * max_f64(1.0, rel.norm2()) {
+                        let n = if d.x * d.x + d.z * d.z <= 1.0e-18 * d_len2 {
+                            Vec3::Y
+                        } else {
+                            let radial_in = DVec3::new(-d.x, 0.0, -d.z);
+                            let side_slope = rb / height;
+                            let r_len = sqrt_f64(radial_in.norm2());
+                            DVec3::new(radial_in.x, side_slope * r_len, radial_in.z).unit()
+                        };
+                        keep(Some((t_ap, n)));
+                    }
+                }
+            }
+            if rb == 0.0 && d.y >= 0.0 {
+                let apex = DVec3::new(0.0, yb, 0.0);
+                let rel = apex.sub(o);
+                let t_ap = rel.dot(d) / d_len2;
+                if t_ap >= 0.0 {
+                    let miss2 = o.add(d.scale(t_ap)).sub(apex).norm2();
+                    if miss2 <= 1.0e-18 * max_f64(1.0, rel.norm2()) {
+                        let n = if d.x * d.x + d.z * d.z <= 1.0e-18 * d_len2 {
+                            -Vec3::Y
+                        } else {
+                            let radial_in = DVec3::new(-d.x, 0.0, -d.z);
+                            let side_slope = rt / height;
+                            let r_len = sqrt_f64(radial_in.norm2());
+                            DVec3::new(radial_in.x, -side_slope * r_len, radial_in.z).unit()
+                        };
+                        keep(Some((t_ap, n)));
+                    }
+                }
+            }
+        }
+
+        if height <= 1.0e-12 {
+            return best;
+        }
+
+        // Conical/frustum side surface: x(t)^2 + z(t)^2 = r(y(t))^2, y(t) in [yb, yt].
+        let slope = (rt - rb) / height;
+        let r0 = rb + slope * (o.y - yb);
+        let k = slope * d.y;
+        let a = d.x * d.x + d.z * d.z - k * k;
+        let b = o.x * d.x + o.z * d.z - r0 * k;
+        let c = o.x * o.x + o.z * o.z - r0 * r0;
+
+        let mut test_root = |t: f64| {
+            if !t.is_finite() || t < 0.0 {
+                return;
+            }
+            let p = o.add(d.scale(t));
+            if p.y < yb - y_eps || p.y > yt + y_eps {
+                return;
+            }
+            let radial = sqrt_f64(p.x * p.x + p.z * p.z);
+            let n_d = if radial > 1.0e-12 {
+                DVec3::new(p.x, -slope * radial, p.z)
+            } else if rt == 0.0 && p.y >= 0.5 * (yb + yt) {
+                DVec3::new(0.0, 1.0, 0.0)
+            } else if rb == 0.0 && p.y <= 0.5 * (yb + yt) {
+                DVec3::new(0.0, -1.0, 0.0)
+            } else {
+                DVec3::new(1.0, 0.0, 0.0)
+            };
+            if n_d.dot(d) <= 0.0 {
+                keep(Some((t, n_d.unit())));
+            }
+        };
+
+        let disc = b * b - a * c;
+        let disc_scale = max_f64(b * b, abs_f64(a * c));
+        if disc >= -1.0e-12 * disc_scale {
+            let sd = sqrt(max_f64(0.0, disc));
+            if a == 0.0 {
+                if b != 0.0 {
+                    test_root(-0.5 * c / b);
+                }
+            } else {
+                let q = if b < 0.0 { -b + sd } else { -b - sd };
+                test_root(q / a);
+                if q != 0.0 {
+                    test_root(c / q);
+                }
+            }
+        }
+        best
+    }
+}
 
 /// Right circular frustum along local Y with bottom cap at `-half_height` and top cap at
 /// `+half_height`.
 ///
 /// Supports equal radii (reducing to a regular cylinder), `top_radius == 0.0` (upright cone),
-/// and `bottom_radius == 0.0` (inverted cone).
+/// `bottom_radius == 0.0` (inverted cone), and genuine Minkowski spherical rounding via
+/// `convex_radius` (inset frustum core dilated by a sphere of radius `convex_radius`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TaperedCylinder3d {
     /// Half-height along local Y (`>= MIN_SHAPE_THICKNESS_3D * 0.5`).
@@ -26,7 +333,7 @@ pub struct TaperedCylinder3d {
     pub top_radius: f32,
     /// Bottom cap radius at `y = -half_height` (`>= 0.0`).
     pub bottom_radius: f32,
-    /// Nonnegative convex rounding margin (`0.0 <= convex_radius <= min(half_height, max_radius)`).
+    /// Nonnegative convex rounding margin (`0.0 <= convex_radius <= inradius`).
     pub convex_radius: f32,
 }
 
@@ -62,6 +369,55 @@ impl TaperedCylinder3d {
         Self::try_new(half_height, 0.0, bottom_radius, 0.0)
     }
 
+    /// Computes the inset core frustum so `MinkowskiSum(core, Sphere(convex_radius))` is tangent
+    /// to the outer frustum's caps and slanted wall.
+    pub(crate) fn core_frustum(&self) -> CoreFrustum {
+        let h = f64::from(self.half_height);
+        let rt = f64::from(self.top_radius);
+        let rb = f64::from(self.bottom_radius);
+        let r = f64::from(self.convex_radius);
+        if r <= 0.0 {
+            return CoreFrustum {
+                y_bot: -h,
+                y_top: h,
+                r_bot: rb,
+                r_top: rt,
+                margin: 0.0,
+            };
+        }
+        let height = 2.0 * h;
+        let dr = rt - rb;
+        let side_len = sqrt_f64(dr * dr + height * height);
+        let n_r = height / side_len;
+        let n_y = -dr / side_len;
+
+        let mut y_top = h - r;
+        let mut r_top = rt - r * (1.0 - n_y) / n_r;
+        if r_top < 0.0 {
+            r_top = 0.0;
+            if n_y > 0.0 {
+                y_top = h + (rt * n_r - r) / n_y;
+            }
+        }
+
+        let mut y_bot = -h + r;
+        let mut r_bot = rb - r * (1.0 + n_y) / n_r;
+        if r_bot < 0.0 {
+            r_bot = 0.0;
+            if n_y < 0.0 {
+                y_bot = -h + (rb * n_r - r) / n_y;
+            }
+        }
+
+        CoreFrustum {
+            y_bot,
+            y_top,
+            r_bot,
+            r_top,
+            margin: r,
+        }
+    }
+
     /// Revalidates all public fields.
     pub fn validate(&self) -> Result<(), PhysicsError> {
         if !self.half_height.is_finite()
@@ -83,13 +439,24 @@ impl TaperedCylinder3d {
         if self.convex_radius < 0.0 || self.convex_radius > min_f32(self.half_height, max_r) {
             return Err(PhysicsError::InvalidParameter);
         }
+        if self.convex_radius > 0.0 {
+            let core = self.core_frustum();
+            if !core.y_bot.is_finite()
+                || !core.y_top.is_finite()
+                || !core.r_bot.is_finite()
+                || !core.r_top.is_finite()
+                || core.y_bot > core.y_top + 1.0e-7
+            {
+                return Err(PhysicsError::InvalidParameter);
+            }
+        }
         Ok(())
     }
 
-    /// Returns a regular [`Cylinder3d`] when both cap radii match exactly.
+    /// Returns a regular [`Cylinder3d`] when both cap radii match exactly and `convex_radius == 0`.
     #[inline]
     pub(crate) fn simple(self) -> Option<Shape3d> {
-        if self.top_radius == self.bottom_radius {
+        if self.top_radius == self.bottom_radius && self.convex_radius == 0.0 {
             Some(Shape3d::Cylinder(Cylinder3d {
                 half_height: self.half_height,
                 radius: self.top_radius,
@@ -133,71 +500,39 @@ impl TaperedCylinder3d {
         f64::from(self.bottom_radius) * (1.0 - u) + f64::from(self.top_radius) * u
     }
 
-    /// Exact analytic support point on the frustum surface along local direction `dir`.
+    /// Exact analytic support point on the outer surface (shrunken core + spherical
+    /// `convex_radius` dilation) along local direction `dir`.
     pub fn support_point(&self, dir: Vec3) -> Vec3 {
-        let dx = f64::from(dir.x);
-        let dy = f64::from(dir.y);
-        let dz = f64::from(dir.z);
-        let o = sqrt_f64(dx * dx + dz * dz);
-        let h = f64::from(self.half_height);
-        let rt = f64::from(self.top_radius);
-        let rb = f64::from(self.bottom_radius);
-        if o > 0.0 {
-            let inv_o = 1.0 / o;
-            let diff = (rt - rb) * o + (2.0 * h) * dy;
-            if diff > 0.0 {
-                Vec3::new(
-                    (rt * dx * inv_o) as f32,
-                    self.half_height,
-                    (rt * dz * inv_o) as f32,
-                )
-                .flush_subnormal()
-            } else if diff < 0.0 {
-                Vec3::new(
-                    (rb * dx * inv_o) as f32,
-                    -self.half_height,
-                    (rb * dz * inv_o) as f32,
-                )
-                .flush_subnormal()
-            } else if self.top_radius == self.bottom_radius {
-                Vec3::new((rt * dx * inv_o) as f32, 0.0, (rt * dz * inv_o) as f32).flush_subnormal()
-            } else if rt >= rb {
-                Vec3::new(
-                    (rt * dx * inv_o) as f32,
-                    self.half_height,
-                    (rt * dz * inv_o) as f32,
-                )
-                .flush_subnormal()
-            } else {
-                Vec3::new(
-                    (rb * dx * inv_o) as f32,
-                    -self.half_height,
-                    (rb * dz * inv_o) as f32,
-                )
-                .flush_subnormal()
-            }
-        } else if dy > 0.0 {
-            Vec3::new(0.0, self.half_height, 0.0)
-        } else if dy < 0.0 {
-            Vec3::new(0.0, -self.half_height, 0.0)
+        let core = self.core_frustum();
+        let base = core.support_point(dir);
+        if self.convex_radius > 0.0 {
+            let n = dir.normalize_or_zero();
+            (base + n * self.convex_radius).flush_subnormal()
         } else {
-            Vec3::ZERO
+            base
         }
     }
 
-    /// Tight rotated local bounds (before adding translation `tf.p`).
+    /// Tight rotated local bounds (before adding translation `tf.p`), accounting for Minkowski
+    /// `convex_radius` rounding.
     pub(crate) fn rotated_bounds(&self, q: Quat) -> Aabb3 {
+        let core = self.core_frustum();
         let [ex, ey, ez] = [Vec3::X, Vec3::Y, Vec3::Z].map(|v| q.rotate(v));
-        let top_c = ey * self.half_height;
-        let bot_c = -top_c;
+        let top_c = ey * (core.y_top as f32);
+        let bot_c = ey * (core.y_bot as f32);
         let disk_ext = Vec3::new(
             sqrt_f32(ex.x * ex.x + ez.x * ez.x),
             sqrt_f32(ex.y * ex.y + ez.y * ez.y),
             sqrt_f32(ex.z * ex.z + ez.z * ez.z),
         );
-        let et = disk_ext * self.top_radius;
-        let eb = disk_ext * self.bottom_radius;
-        Aabb3::new(top_c - et, top_c + et).union(Aabb3::new(bot_c - eb, bot_c + eb))
+        let et = disk_ext * (core.r_top as f32);
+        let eb = disk_ext * (core.r_bot as f32);
+        let mut b = Aabb3::new(top_c - et, top_c + et).union(Aabb3::new(bot_c - eb, bot_c + eb));
+        if self.convex_radius > 0.0 {
+            let pad = Vec3::splat(self.convex_radius);
+            b = Aabb3::new(b.min - pad, b.max + pad);
+        }
+        b
     }
 
     /// Exact analytic mass, center of mass, and principal inertia tensor about the COM.
@@ -236,186 +571,180 @@ impl TaperedCylinder3d {
         )
     }
 
-    /// Exact containment check in local space (inclusive of boundary).
+    /// Exact containment check in local space (inclusive of boundary), honoring `convex_radius`.
     pub(crate) fn contains_local(&self, p: Vec3) -> bool {
-        let h = f64::from(self.half_height);
-        let py = f64::from(p.y);
-        if py < -h || py > h {
-            return false;
+        if self.convex_radius <= 0.0 {
+            let h = f64::from(self.half_height);
+            let py = f64::from(p.y);
+            if py < -h || py > h {
+                return false;
+            }
+            let r = self.radius_at_y(py);
+            let px = f64::from(p.x);
+            let pz = f64::from(p.z);
+            return px * px + pz * pz <= r * r;
         }
-        let r = self.radius_at_y(py);
-        let px = f64::from(p.x);
-        let pz = f64::from(p.z);
-        px * px + pz * pz <= r * r
+        let core = self.core_frustum();
+        let pd = wide(p);
+        let (q, _, inside_core) = core.project_f64(pd);
+        inside_core || pd.sub(q).norm2() <= core.margin * core.margin
     }
 
-    /// Closest boundary point, outward unit normal, and containment flag in local space.
+    /// Closest boundary point, outward unit normal, and containment flag in local space,
+    /// honoring Minkowski `convex_radius` dilation.
     pub(crate) fn project(&self, p: Vec3) -> (Vec3, Vec3, bool) {
-        let h = f64::from(self.half_height);
-        let rt = f64::from(self.top_radius);
-        let rb = f64::from(self.bottom_radius);
-        let px = f64::from(p.x);
-        let py = f64::from(p.y);
-        let pz = f64::from(p.z);
-        let rho = sqrt_f64(px * px + pz * pz);
-        let (rx, rz) = if rho > 0.0 {
-            (px / rho, pz / rho)
-        } else {
-            (1.0, 0.0)
-        };
-        let dr = rt - rb;
-        let height = 2.0 * h;
-        let side_len = sqrt_f64(dr * dr + height * height);
-        let n_side_r = height / side_len;
-        let n_side_y = -dr / side_len;
-
-        let d_top = py - h;
-        let d_bot = -h - py;
-        let d_side = (rho - rb) * n_side_r + (py + h) * n_side_y;
-
-        let inside = d_top <= 0.0 && d_bot <= 0.0 && d_side <= 0.0;
-        let side_normal = Vec3::new(
-            (rx * n_side_r) as f32,
-            n_side_y as f32,
-            (rz * n_side_r) as f32,
-        )
-        .normalize_or_zero();
-
-        if inside {
-            let depth_top = -d_top;
-            let depth_bot = -d_bot;
-            let depth_side = -d_side;
-            if depth_top <= depth_bot && depth_top <= depth_side {
-                return (Vec3::new(p.x, self.half_height, p.z), Vec3::Y, true);
-            } else if depth_bot <= depth_side {
-                return (Vec3::new(p.x, -self.half_height, p.z), -Vec3::Y, true);
-            } else {
-                let qr = rho + depth_side * n_side_r;
-                let qy = py + depth_side * n_side_y;
-                return (
-                    Vec3::new((rx * qr) as f32, qy as f32, (rz * qr) as f32).flush_subnormal(),
-                    side_normal,
-                    true,
-                );
-            }
+        let core = self.core_frustum();
+        let pd = wide(p);
+        let (q_core, n_core, inside_core) = core.project_f64(pd);
+        if core.margin <= 0.0 {
+            let q = q_core.narrow().flush_subnormal();
+            let n = unit_or(if inside_core { q - p } else { p - q }, n_core.unit());
+            return (q, n, inside_core);
         }
-
-        // Exterior: minimum distance to the 3 meridian boundary segments:
-        // 1) top cap (0, +h) -> (rt, +h)
-        // 2) bottom cap (0, -h) -> (rb, -h)
-        // 3) slanted side (rb, -h) -> (rt, +h)
-        let top_r = clamp_f64(rho, 0.0, rt);
-        let top_d2 = (rho - top_r) * (rho - top_r) + (py - h) * (py - h);
-
-        let bot_r = clamp_f64(rho, 0.0, rb);
-        let bot_d2 = (rho - bot_r) * (rho - bot_r) + (py + h) * (py + h);
-
-        let t_side = clamp_f64(
-            ((rho - rb) * dr + (py + h) * height) / (side_len * side_len),
-            0.0,
-            1.0,
-        );
-        let side_r = rb + dr * t_side;
-        let side_y = -h + height * t_side;
-        let side_d2 = (rho - side_r) * (rho - side_r) + (py - side_y) * (py - side_y);
-
-        let (qr, qy, fallback_n) = if side_d2 <= top_d2 && side_d2 <= bot_d2 {
-            (side_r, side_y, side_normal)
-        } else if top_d2 <= bot_d2 {
-            (top_r, h, Vec3::Y)
+        if inside_core {
+            let q = q_core
+                .add(n_core.scale(core.margin))
+                .narrow()
+                .flush_subnormal();
+            return (q, n_core.unit(), true);
+        }
+        let delta = pd.sub(q_core);
+        let d2 = delta.norm2();
+        let n_d = if d2 > 0.0 {
+            delta.scale(1.0 / sqrt(d2))
         } else {
-            (bot_r, -h, -Vec3::Y)
+            n_core
         };
-        let q = Vec3::new((rx * qr) as f32, qy as f32, (rz * qr) as f32).flush_subnormal();
-        let n = unit_or(p - q, fallback_n);
-        (q, n, false)
+        let q = q_core
+            .add(n_d.scale(core.margin))
+            .narrow()
+            .flush_subnormal();
+        let inside = d2 <= core.margin * core.margin;
+        (q, n_d.unit(), inside)
     }
 
-    /// Exact local-space ray intersection for a ray starting outside the frustum.
+    /// Exact local-space ray intersection for a ray starting outside the frustum, honoring
+    /// Minkowski `convex_radius` rounding and exact cone-apex incidence.
     pub(crate) fn raycast_local(&self, o: DVec3, d: DVec3) -> Option<(f64, Vec3)> {
-        let h = f64::from(self.half_height);
-        let rt = f64::from(self.top_radius);
-        let rb = f64::from(self.bottom_radius);
-        let mut best: Option<(f64, Vec3)> = None;
-        let mut keep = |cand: Option<(f64, Vec3)>| {
-            if let Some((t, _)) = cand
-                && t.is_finite()
-                && t >= 0.0
-                && best.is_none_or(|(b, _)| t < b)
-            {
-                best = cand;
-            }
-        };
+        let core = self.core_frustum();
+        if core.margin <= 0.0 {
+            return core.raycast_sharp(o, d);
+        }
+        let d_len2 = d.norm2();
+        if d_len2 <= 0.0 || !d_len2.is_finite() {
+            return None;
+        }
+        let d_len = sqrt(d_len2);
+        let inv_d_len = 1.0 / d_len;
+        let r = core.margin;
 
-        // Top and bottom planar caps.
-        if d.y < 0.0 && rt > 0.0 {
-            let t = (h - o.y) / d.y;
-            if t >= 0.0 {
-                let p = o.add(d.scale(t));
-                if p.x * p.x + p.z * p.z <= rt * rt {
-                    keep(Some((t, Vec3::Y)));
+        // Clip ray against local AABB of MinkowskiSum(core, Sphere(r)) in f64.
+        let max_rad = max_f64(core.r_top, core.r_bot) + r;
+        let lo = [-max_rad, core.y_bot - r, -max_rad];
+        let hi = [max_rad, core.y_top + r, max_rad];
+        let mut t_lo = 0.0_f64;
+        let mut t_hi = f64::INFINITY;
+        for (oi, di, l, h) in [
+            (o.x, d.x, lo[0], hi[0]),
+            (o.y, d.y, lo[1], hi[1]),
+            (o.z, d.z, lo[2], hi[2]),
+        ] {
+            if di == 0.0 {
+                if oi < l || oi > h {
+                    return None;
                 }
-            }
-        } else if d.y > 0.0 && rb > 0.0 {
-            let t = (-h - o.y) / d.y;
-            if t >= 0.0 {
-                let p = o.add(d.scale(t));
-                if p.x * p.x + p.z * p.z <= rb * rb {
-                    keep(Some((t, -Vec3::Y)));
+            } else {
+                let a = (l - oi) / di;
+                let b = (h - oi) / di;
+                let (e0, e1) = if a <= b { (a, b) } else { (b, a) };
+                t_lo = max_f64(t_lo, e0);
+                t_hi = min_f64(t_hi, e1);
+                if t_lo > t_hi {
+                    return None;
                 }
             }
         }
+        if !t_hi.is_finite() {
+            return None;
+        }
 
-        // Conical/frustum side surface: x(t)^2 + z(t)^2 = r(y(t))^2, y(t) in [-h, +h].
-        let slope = (rt - rb) / (2.0 * h);
-        let r0 = rb + slope * (o.y + h);
-        let k = slope * d.y;
-        let a = d.x * d.x + d.z * d.z - k * k;
-        let b = o.x * d.x + o.z * d.z - r0 * k;
-        let c = o.x * o.x + o.z * o.z - r0 * r0;
-
-        let mut test_root = |t: f64| {
-            if !t.is_finite() || t < 0.0 {
-                return;
-            }
+        // Convex 1-Lipschitz distance function g(t) = dist(o + t*d, core) - r.
+        let eval = |t: f64| -> (f64, DVec3) {
             let p = o.add(d.scale(t));
-            if p.y < -h || p.y > h {
-                return;
-            }
-            let radial = sqrt_f64(p.x * p.x + p.z * p.z);
-            let n_d = if radial > 1.0e-12 {
-                DVec3::new(p.x, -slope * radial, p.z)
-            } else if rt == 0.0 && p.y >= 0.0 {
-                DVec3::Y
-            } else if rb == 0.0 && p.y <= 0.0 {
-                DVec3::new(0.0, -1.0, 0.0)
+            let (q, n, inside) = core.project_f64(p);
+            if inside {
+                (-r, n)
             } else {
-                DVec3::X
-            };
-            if n_d.dot(d) <= 0.0 {
-                keep(Some((t, n_d.unit())));
+                let delta = p.sub(q);
+                let dist = sqrt(delta.norm2());
+                let out_n = if dist > 0.0 {
+                    delta.scale(1.0 / dist)
+                } else {
+                    n
+                };
+                (dist - r, out_n)
             }
         };
 
-        let disc = b * b - a * c;
-        if disc >= 0.0 {
-            if a == 0.0 {
-                if b != 0.0 {
-                    test_root(-0.5 * c / b);
+        let tol = 1.0e-12 * max_f64(1.0, max_f64(max_rad, core.y_top - core.y_bot));
+        let mut t = t_lo;
+        // Phase 1: fast exact sphere-tracing (guaranteed never to overshoot convex surface).
+        for _ in 0..32 {
+            let (sd, n) = eval(t);
+            if sd <= tol {
+                if n.dot(d) <= 1.0e-9 * d_len {
+                    return Some((t, n.unit()));
                 }
-            } else {
-                let q = if b < 0.0 {
-                    -b + sqrt(disc)
-                } else {
-                    -b - sqrt(disc)
-                };
-                test_root(q / a);
-                if q != 0.0 {
-                    test_root(c / q);
-                }
+                return None;
+            }
+            // Convexity early-out: if already moving away from core, g(t) strictly increases.
+            if n.dot(d) >= 0.0 {
+                return None;
+            }
+            t += sd * inv_d_len;
+            if t > t_hi + tol * inv_d_len {
+                return None;
             }
         }
-        best
+
+        // Phase 2 (grazing tangency fallback): g(t) is convex on [t, t_hi], so its derivative
+        // g'(t) = n(t) · d is monotonically non-decreasing. Bisect g'(t) = 0 to find the
+        // exact closest point along the ray, then bisect the entry root if g(t_min) <= 0.
+        let mut a = t;
+        let mut b = t_hi;
+        for _ in 0..54 {
+            let mid = 0.5 * (a + b);
+            let (sd, n) = eval(mid);
+            if sd <= 0.0 {
+                // Strictly inside or on surface: bracketed entry root on [t, mid]!
+                b = mid;
+                break;
+            }
+            if n.dot(d) < 0.0 {
+                a = mid;
+            } else {
+                b = mid;
+            }
+        }
+        let (sd_end, _) = eval(b);
+        if sd_end > tol {
+            return None;
+        }
+        // Bisect root g(t) = 0 on [t, b] where g(t) > 0 and g(b) <= tol.
+        let mut lo_t = t;
+        let mut hi_t = b;
+        for _ in 0..54 {
+            let mid = 0.5 * (lo_t + hi_t);
+            let (sd, _) = eval(mid);
+            if sd > 0.0 {
+                lo_t = mid;
+            } else {
+                hi_t = mid;
+            }
+        }
+        let hit_t = 0.5 * (lo_t + hi_t);
+        let (_, n) = eval(hit_t);
+        Some((hit_t, n.unit()))
     }
 
     /// Outward side normal for a given horizontal unit direction `(nx, 0, nz)`.
@@ -427,7 +756,11 @@ impl TaperedCylinder3d {
 
 impl ConvexSupport3d for TaperedCylinder3d {
     fn support(&self, dir: Vec3) -> Vec3 {
-        self.support_point(dir)
+        self.core_frustum().support_point(dir)
+    }
+
+    fn radius(&self) -> f32 {
+        self.convex_radius
     }
 
     fn is_valid(&self) -> bool {
@@ -501,16 +834,37 @@ mod tests {
 
     #[test]
     fn tapered_cylinder_support_raycast_projection_buoyancy_and_collision() {
-        let tc = TaperedCylinder3d::try_new(1.0, 0.25, 1.0, 0.02).unwrap();
-        let shape = Shape3d::TaperedCylinder(tc);
+        // Sharp frustum (`try_sharp` => convex_radius == 0.0) preserves exact sharp corners.
+        let sharp = TaperedCylinder3d::try_sharp(1.0, 0.25, 1.0).unwrap();
+        let sharp_shape = Shape3d::TaperedCylinder(sharp);
         let tf = Transform3::IDENTITY;
 
-        // Support checks.
-        assert_eq!(tc.support_point(Vec3::Y), Vec3::new(0.0, 1.0, 0.0));
-        assert_eq!(tc.support_point(-Vec3::Y), Vec3::new(0.0, -1.0, 0.0));
-        assert_eq!(tc.support_point(Vec3::X), Vec3::new(1.0, -1.0, 0.0));
-        let p_up = tc.support_point(Vec3::new(0.1, 1.0, 0.0));
+        assert_eq!(sharp.support_point(Vec3::Y), Vec3::new(0.0, 1.0, 0.0));
+        assert_eq!(sharp.support_point(-Vec3::Y), Vec3::new(0.0, -1.0, 0.0));
+        assert_eq!(sharp.support_point(Vec3::X), Vec3::new(1.0, -1.0, 0.0));
+        let p_up = sharp.support_point(Vec3::new(0.1, 1.0, 0.0));
         assert!((p_up - Vec3::new(0.25, 1.0, 0.0)).length() < 1.0e-5);
+
+        // Rounded frustum (`convex_radius = 0.08`) has genuine Minkowski-rounded corners:
+        // flat top/bottom caps still sit at +/-half_height, while the sharp bottom rim corner
+        // (1.0, -1.0, 0.0) is outside the rounded surface.
+        let tc = TaperedCylinder3d::try_new(1.0, 0.25, 1.0, 0.08).unwrap();
+        let shape = Shape3d::TaperedCylinder(tc);
+        assert!((tc.support_point(Vec3::Y) - Vec3::new(0.0, 1.0, 0.0)).length() < 1.0e-5);
+        assert!((tc.support_point(-Vec3::Y) - Vec3::new(0.0, -1.0, 0.0)).length() < 1.0e-5);
+        let sup_x = tc.support_point(Vec3::X);
+        assert!(sup_x.x < 1.0 - 1.0e-3 && sup_x.y > -1.0 + 0.07, "{sup_x:?}");
+        assert!(point_in_shape_3d(
+            &sharp_shape,
+            tf,
+            Vec3::new(0.99, -0.99, 0.0)
+        ));
+        assert!(!point_in_shape_3d(&shape, tf, Vec3::new(0.99, -0.99, 0.0)));
+        // Slanted wall midpoint still lies on the exact outer wall.
+        let side_n = tc.side_normal_from_xz(Vec3::X);
+        let wall_mid = Vec3::new(0.625, 0.0, 0.0);
+        assert!(point_in_shape_3d(&shape, tf, wall_mid - side_n * 1.0e-4));
+        assert!(!point_in_shape_3d(&shape, tf, wall_mid + side_n * 1.0e-3));
 
         // Containment & projection.
         assert!(point_in_shape_3d(&shape, tf, Vec3::ZERO));
@@ -520,40 +874,117 @@ mod tests {
         assert!(abs_f32(proj.distance - 1.0) < 1.0e-5);
         assert!((proj.normal - Vec3::Y).length() < 1.0e-5);
 
-        // Raycast from side (y = 0 => radius = 0.625).
+        // Raycast from side (y = 0 => radius = 0.625 on both sharp and rounded walls).
         let ray = Ray3d {
             origin: Vec3::new(3.0, 0.0, 0.0),
             dir: -Vec3::X,
             max_t: 10.0,
         };
-        let hit = raycast_shape_3d(&shape, tf, ray, SimdMode::Auto).unwrap();
-        assert!(abs_f32(hit.t - (3.0 - 0.625)) < 1.0e-5, "{hit:?}");
-        assert!(hit.normal.x > 0.0 && hit.normal.y > 0.0);
+        for s in [&sharp_shape, &shape] {
+            let hit = raycast_shape_3d(s, tf, ray, SimdMode::Auto).unwrap();
+            assert!(abs_f32(hit.t - (3.0 - 0.625)) < 1.0e-4, "{hit:?}");
+            assert!(hit.normal.x > 0.0 && hit.normal.y > 0.0);
 
-        // Interior exit raycast.
-        let exit = raycast_shape_3d_with_options(
-            &shape,
-            tf,
-            Ray3d {
-                origin: Vec3::ZERO,
-                dir: Vec3::X,
-                max_t: 10.0,
-            },
-            RayCastOptions3d {
-                treat_convex_as_solid: false,
-                ..Default::default()
-            },
+            // Interior exit raycast.
+            let exit = raycast_shape_3d_with_options(
+                s,
+                tf,
+                Ray3d {
+                    origin: Vec3::ZERO,
+                    dir: Vec3::X,
+                    max_t: 10.0,
+                },
+                RayCastOptions3d {
+                    treat_convex_as_solid: false,
+                    ..Default::default()
+                },
+                SimdMode::Auto,
+            )
+            .unwrap();
+            assert!(exit.back_face);
+            assert!(abs_f32(exit.t - 0.625) < 1.0e-4, "{exit:?}");
+        }
+
+        // Axial cone apex raycasts (both Gemini's (0.3, 0.7) and Codex's (1.5, 1.0) + inverted).
+        for (h, r) in [(0.3_f32, 0.7_f32), (1.5_f32, 1.0_f32)] {
+            let upright = Shape3d::TaperedCylinder(TaperedCylinder3d::try_cone(h, r).unwrap());
+            let hit = raycast_shape_3d(
+                &upright,
+                tf,
+                Ray3d {
+                    origin: Vec3::new(0.0, h + 3.0, 0.0),
+                    dir: -Vec3::Y,
+                    max_t: 10.0,
+                },
+                SimdMode::Auto,
+            )
+            .expect("axial ray must hit upright cone apex");
+            assert!(abs_f32(hit.t - 3.0) < 1.0e-5, "{hit:?}");
+            assert!((hit.normal - Vec3::Y).length() < 1.0e-5);
+
+            let inverted =
+                Shape3d::TaperedCylinder(TaperedCylinder3d::try_new(h, r, 0.0, 0.0).unwrap());
+            let inv_hit = raycast_shape_3d(
+                &inverted,
+                tf,
+                Ray3d {
+                    origin: Vec3::new(0.0, -h - 3.0, 0.0),
+                    dir: Vec3::Y,
+                    max_t: 10.0,
+                },
+                SimdMode::Auto,
+            )
+            .expect("axial ray must hit inverted cone apex");
+            assert!(abs_f32(inv_hit.t - 3.0) < 1.0e-5, "{inv_hit:?}");
+            assert!((inv_hit.normal + Vec3::Y).length() < 1.0e-5);
+        }
+
+        // Tilted TaperedCylinder3d vs HalfSpace3d with real ~2.76 mm rim penetration must never
+        // return an empty manifold.
+        let floor_plane = Shape3d::HalfSpace(crate::HalfSpace3d::try_new(Vec3::Y, 0.0).unwrap());
+        let tilt = Quat::from_axis_angle(Vec3::Z, 0.04)
+            * Quat::from_axis_angle(Vec3::Y, ::core::f32::consts::FRAC_PI_8);
+        let probe_tc = TaperedCylinder3d::try_sharp(0.5, 0.4, 1.0).unwrap();
+        let lowest = tilt
+            .rotate(probe_tc.support_point(tilt.inv_rotate(-Vec3::Y)))
+            .y;
+        let tc_tf = Transform3 {
+            p: Vec3::new(0.0, -lowest - 0.00276, 0.0),
+            q: tilt,
+        };
+        let plane_m = collide_shapes_3d(
+            &Shape3d::TaperedCylinder(probe_tc),
+            tc_tf,
+            &floor_plane,
+            Transform3::IDENTITY,
+            0.0,
             SimdMode::Auto,
+        );
+        assert!(plane_m.point_count >= 1, "tilted frustum missed HalfSpace");
+        assert!(
+            plane_m.points().iter().any(|p| p.separation < -0.0025),
+            "expected ~2.76mm penetration, got {plane_m:?}"
+        );
+
+        // Buoyancy half-immersed up to y = 0 matches lower frustum volume (and inverted cone).
+        let wet = submerged_volume_3d(&sharp_shape, tf, Vec3::ZERO, Vec3::Y).unwrap();
+        let lower = TaperedCylinder3d::try_sharp(0.5, 0.625, 1.0).unwrap();
+        assert!((wet.total_volume - sharp.volume()).abs() < 1.0e-6);
+        assert!((wet.submerged_volume - lower.volume()).abs() < 1.0e-6);
+
+        let inv_cone =
+            Shape3d::TaperedCylinder(TaperedCylinder3d::try_new(1.0, 1.0, 0.0, 0.0).unwrap());
+        let inv_wet = submerged_volume_3d(
+            &inv_cone,
+            Transform3 {
+                p: Vec3::ZERO,
+                q: Quat::from_axis_angle(Vec3::Z, 0.5),
+            },
+            Vec3::ZERO,
+            Vec3::Y,
         )
         .unwrap();
-        assert!(exit.back_face);
-        assert!(abs_f32(exit.t - 0.625) < 1.0e-5);
-
-        // Buoyancy half-immersed up to y = 0 matches lower frustum volume.
-        let wet = submerged_volume_3d(&shape, tf, Vec3::ZERO, Vec3::Y).unwrap();
-        let lower = TaperedCylinder3d::try_sharp(0.5, 0.625, 1.0).unwrap();
-        assert!((wet.total_volume - tc.volume()).abs() < 1.0e-6);
-        assert!((wet.submerged_volume - lower.volume()).abs() < 1.0e-6);
+        assert!(inv_wet.submerged_volume > 0.0 && inv_wet.submerged_volume < inv_wet.total_volume);
 
         // Collision against box floor yields multi-point cap contact.
         let floor = Shape3d::Box(Box3d::try_new(Vec3::new(5.0, 0.5, 5.0)).unwrap());
