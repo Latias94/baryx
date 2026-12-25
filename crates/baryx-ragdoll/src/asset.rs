@@ -257,6 +257,7 @@ struct Asset {
     depths: Vec<u32>,
     priorities: Vec<u32>,
     creation_order: Vec<usize>,
+    additional_creation_order: Vec<usize>,
     prioritized: bool,
     stabilized: bool,
     additional: Vec<AdditionalJointDesc3d>,
@@ -361,6 +362,7 @@ impl RagdollAsset3d {
             depths,
             priorities,
             creation_order,
+            additional_creation_order: Vec::new(),
             prioritized: false,
             stabilized: false,
             additional: Vec::new(),
@@ -383,6 +385,11 @@ impl RagdollAsset3d {
         });
         asset.creation_order = order;
         asset.prioritized = true;
+        asset.additional_creation_order = compute_additional_creation_order(
+            &asset.additional,
+            &asset.priorities,
+            asset.prioritized,
+        );
         Ok(Self(Arc::new(asset)))
     }
 
@@ -405,6 +412,10 @@ impl RagdollAsset3d {
     /// Child bone indices (`1..bones().len()`) in constraint creation / solver submission order.
     pub fn constraint_creation_order(&self) -> &[usize] {
         &self.0.creation_order
+    }
+
+    pub(crate) fn additional_joint_creation_order(&self) -> &[usize] {
+        &self.0.additional_creation_order
     }
 
     /// Returns `true` if `bone` is `ancestor` or lies strictly inside `ancestor`'s subtree.
@@ -575,6 +586,11 @@ impl RagdollAsset3d {
             )?;
             asset.additional.push(desc);
         }
+        asset.additional_creation_order = compute_additional_creation_order(
+            &asset.additional,
+            &asset.priorities,
+            asset.prioritized,
+        );
         Ok(Self(Arc::new(asset)))
     }
 
@@ -604,6 +620,24 @@ impl RagdollAsset3d {
         }
         Ok(())
     }
+}
+
+fn compute_additional_creation_order(
+    additional: &[AdditionalJointDesc3d],
+    priorities: &[u32],
+    prioritized: bool,
+) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..additional.len()).collect();
+    if prioritized {
+        order.sort_by(|&a, &b| {
+            let ja = additional[a];
+            let jb = additional[b];
+            let pa = priorities[ja.bone_a].min(priorities[ja.bone_b]);
+            let pb = priorities[jb.bone_a].min(priorities[jb.bone_b]);
+            pb.cmp(&pa).then_with(|| a.cmp(&b))
+        });
+    }
+    order
 }
 
 fn compute_bone_depths(bones: &[RagdollBoneDesc3d]) -> Vec<u32> {

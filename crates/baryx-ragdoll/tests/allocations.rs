@@ -24,6 +24,8 @@ fn warmed_pool_operations_reuse_storage() {
     fifty_cycle_spawn_simulate_park_respawn_zero_alloc();
     #[cfg(feature = "articulation")]
     rnea_and_ik_steady_state_zero_alloc();
+    #[cfg(feature = "articulation")]
+    articulated_step_control_steady_state_zero_alloc();
 }
 
 struct RejectRestore;
@@ -462,5 +464,63 @@ fn rnea_and_ik_steady_state_zero_alloc() {
         COUNTER.counts(),
         before,
         "RNEA / IK allocated in steady state"
+    );
+}
+
+#[cfg(feature = "articulation")]
+fn articulated_step_control_steady_state_zero_alloc() {
+    use baryx_ragdoll::{
+        ArticulatedRagdoll3d, BoneControl3d, PhysicsControlSettings3d, RagdollDrive3d,
+        WorldSpaceControl3d,
+    };
+
+    let dt = 1.0 / 120.0;
+    let mut world = World3d::new();
+    let asset = RagdollAsset3d::humanoid_preset().unwrap();
+    let origin = BodyPose3d::new(Vec3::Y * 2.0, Quat::IDENTITY);
+    let mut poses = vec![origin; asset.bones().len()];
+    asset.write_bind_poses(origin, &mut poses).unwrap();
+    let local_bind: Vec<_> = asset.bones().iter().map(|b| b.bind_pose).collect();
+    let mut bone_controls = vec![BoneControl3d::default(); asset.bones().len()];
+    bone_controls[5].gravity_compensation_scale = 0.0;
+    let mut art = ArticulatedRagdoll3d::spawn_with_control(
+        &mut world,
+        asset,
+        origin,
+        false,
+        &[],
+        &[],
+        PhysicsControlSettings3d {
+            enabled: true,
+            gravity_compensation: 1.0,
+            world_controls: vec![WorldSpaceControl3d::upright_pelvis()],
+            bone_controls,
+        },
+    )
+    .unwrap();
+    art.set_world_control_poses(&poses).unwrap();
+    let gains = RagdollDrive3d {
+        stiffness: 600.0,
+        damping: 40.0,
+        max_torque: 160.0,
+    };
+    for _ in 0..4 {
+        art.apply_hit_reaction(&mut world, 2, Vec3::new(0.0, 0.0, 5.0), 0.7, 0.2)
+            .unwrap();
+        art.step_control(&mut world, &local_bind, gains, dt)
+            .unwrap();
+    }
+    let before = COUNTER.counts();
+    for _ in 0..32 {
+        art.set_world_control_poses(&poses).unwrap();
+        art.apply_hit_reaction(&mut world, 2, Vec3::new(0.0, 0.0, 2.0), 0.5, 0.1)
+            .unwrap();
+        art.step_control(&mut world, &local_bind, gains, dt)
+            .unwrap();
+    }
+    assert_eq!(
+        COUNTER.counts(),
+        before,
+        "ArticulatedRagdoll3d::step_control allocated in steady state"
     );
 }

@@ -863,6 +863,7 @@ pub type World3dF64CoreCheckpoint = CoreCheckpoint3d<DVec3>;
 pub struct CoreCheckpoint3d<P: WorldPos3> {
     pub(super) before: Snapshot<P>,
     empty: State<P>,
+    spare_cold: Option<Arc<Sets<P>>>,
     #[cfg(feature = "articulation")]
     empty_topology: trees::EmptyTopology,
     pub(super) events: StepEvents,
@@ -944,7 +945,10 @@ impl<P: WorldPos3> World3dCore<P> {
         d.chunks.clone_from(&empty.chunks);
         d.paths.clone_from(&empty.paths);
         recycle_ids(&mut d.ids, &empty.ids, &mut self.spare_ids);
-        d.cold.clone_from(&empty.cold);
+        let old_cold = ::core::mem::replace(&mut d.cold, empty.cold.clone());
+        if Arc::strong_count(&old_cold) == 1 && !Arc::ptr_eq(&old_cold, &empty.cold) {
+            j.spare_cold = Some(old_cold);
+        }
         ::core::mem::replace(&mut d.slots, empty.slots.clone())
             .recycle_into(&mut self.pools.cow.body);
         ::core::mem::replace(&mut d.users, empty.users.clone())
@@ -966,6 +970,24 @@ impl<P: WorldPos3> World3dCore<P> {
     ) -> Res<T> {
         let snap = &mut j.before;
         self.s.copy_to(&mut snap.s, &mut self.pools);
+        if preserve_reads {
+            let mut spare = j.spare_cold.take().unwrap_or_default();
+            if let Some(cold) = Arc::get_mut(&mut spare) {
+                cold.static_set
+                    .sims
+                    .clone_from(&self.s.cold.static_set.sims);
+                cold.static_set
+                    .body_indices
+                    .clone_from(&self.s.cold.static_set.body_indices);
+                cold.disabled_set
+                    .sims
+                    .clone_from(&self.s.cold.disabled_set.sims);
+                cold.disabled_set
+                    .body_indices
+                    .clone_from(&self.s.cold.disabled_set.body_indices);
+            }
+            snap.s.cold = spare;
+        }
         snap.limits = self.limits;
         snap.pages = self.pages;
         snap.cold_changed = self.broad.cold_changed;
