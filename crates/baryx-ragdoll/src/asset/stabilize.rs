@@ -11,6 +11,9 @@ pub struct StabilizeParams {
     pub max_mass_ratio: f32,
     /// Upper bound on the multiplier for the smallest principal moment (at least one).
     pub max_inertia_scale: f32,
+    /// Minimum principal-moment isotropy ratio (`0.0..=1.0`) applied to leaf/end-effector bones
+    /// (e.g. hands/feet) so thin distal capsules resist spin blowup under high-speed impacts.
+    pub end_effector_inertia_ratio: f32,
 }
 impl Default for StabilizeParams {
     fn default() -> Self {
@@ -18,22 +21,37 @@ impl Default for StabilizeParams {
             min_mass_ratio: 0.8,
             max_mass_ratio: 1.2,
             max_inertia_scale: 2.,
+            end_effector_inertia_ratio: 0.25,
+        }
+    }
+}
+impl StabilizeParams {
+    /// Stricter mass-ratio and end-effector inertia stabilization tuned for extreme
+    /// 100:1 mass-ratio ragdolls subjected to high-speed projectile impacts.
+    pub const fn high_impact() -> Self {
+        Self {
+            min_mass_ratio: 0.85,
+            max_mass_ratio: 1.15,
+            max_inertia_scale: 4.0,
+            end_effector_inertia_ratio: 0.5,
         }
     }
 }
 
 impl RagdollAsset3d {
     /// Return a mass-preserving variant with bounded adjacent mass ratios. The reverse pass
-    /// raises small principal moments toward the sum of the children's largest moments.
+    /// raises small principal moments toward the sum of the descendant subtree's moments
+    /// and enforces an end-effector isotropy floor on leaf limbs.
     /// Collider density and geometry remain the authored values.
     pub fn stabilized(&self, params: StabilizeParams) -> Res<Self> {
         let StabilizeParams {
             min_mass_ratio: lo,
             max_mass_ratio: hi,
             max_inertia_scale: cap,
+            end_effector_inertia_ratio: ee_ratio,
         } = params;
-        finite([lo, hi, cap].into_iter().all(f32::is_finite))?;
-        check(lo > 0. && lo <= hi && cap >= 1.)?;
+        finite([lo, hi, cap, ee_ratio].into_iter().all(f32::is_finite))?;
+        check(lo > 0. && lo <= hi && cap >= 1. && (0.0..=1.0).contains(&ee_ratio))?;
         let mut asset = (*self.0).clone();
         let mut weights = vec![1_f64; asset.bones.len()];
         let mut total = 0.;
@@ -47,6 +65,12 @@ impl RagdollAsset3d {
         }
         let scale = total / weights.iter().sum::<f64>();
         let mut children = vec![0_f32; weights.len()];
+        let mut has_child = vec![false; weights.len()];
+        for bone in &asset.bones {
+            if let Some(parent) = bone.parent {
+                has_child[parent] = true;
+            }
+        }
         for (i, m) in asset.masses.iter_mut().enumerate().rev() {
             let mass = flush_subnormal_f32((weights[i] * scale) as f32);
             finite(mass.is_finite())?;
@@ -54,7 +78,13 @@ impl RagdollAsset3d {
             let (axes, mut moments) = principal(m.inertia);
             moments = moments * (mass / m.mass);
             let smallest = min_f32(moments.x, min_f32(moments.y, moments.z));
-            let floor = min_f32(cap * smallest, children[i]);
+            let largest = max_f32(moments.x, max_f32(moments.y, moments.z));
+            let target_floor = if has_child[i] {
+                children[i]
+            } else {
+                largest * ee_ratio
+            };
+            let floor = min_f32(cap * smallest, target_floor);
             moments = Vec3::new(
                 max_f32(floor, moments.x),
                 max_f32(floor, moments.y),
@@ -63,7 +93,7 @@ impl RagdollAsset3d {
             finite(moments.is_finite())?;
             check(smallest > 0.)?;
             if let Some(parent) = asset.bones[i].parent {
-                children[parent] += max_f32(moments.x, max_f32(moments.y, moments.z));
+                children[parent] += max_f32(moments.x, max_f32(moments.y, moments.z)) + children[i];
             }
             m.mass = mass;
             m.inv_mass = 1. / mass;

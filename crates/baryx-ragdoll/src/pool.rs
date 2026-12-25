@@ -5,10 +5,15 @@ use baryx_3d::{
     Vec3, World3dCore, WorldPos3,
 };
 use baryx_foundation::hash::CanonicalHasher;
+use baryx_foundation::math::flush_subnormal_f32;
 
+use crate::control::{HitReactionBlend3d, PhysicsControlSettings3d, clamp_vec3_len};
 use crate::drive::{MotorMass, Target};
-use crate::math::{Res, check, finite, read_poses, sample_velocity, timestep, transform};
-use crate::state::{PoolExtension, PoolState, SlotState};
+use crate::math::{
+    Res, check, finite, read_poses, rotation, sample_velocity, timestep, transform,
+    validate_position,
+};
+use crate::state::{PoolExtension, PoolState, SlotState, StateGuard};
 use crate::{RagdollAsset3d, RagdollCollisionFilter, RagdollJointLimits3d, RagdollMode};
 
 const DEFAULT_EXTENSION_ID: u32 = u32::from_le_bytes(*b"RAG3");
@@ -28,14 +33,49 @@ impl RagdollInstance3d {
         &self.bodies
     }
 
-    /// Inboard joints in child order (bone one first), followed by additional joints.
+    /// Initial inboard joints in child order (bone one first), followed by additional joints.
+    /// When limbs may have been detached and reattached, prefer [`Self::live_joint_id`].
     pub fn joint_ids(&self) -> &[JointId] {
         &self.joints
     }
 
-    /// Reports the current mode, including changes made by restoring a world snapshot.
+    /// Returns the rollback-authoritative live joint handle at `joint_index`, or `None` if detached.
+    pub fn live_joint_id(&self, joint_index: usize) -> Option<JointId> {
+        if joint_index >= self.joints.len() {
+            return None;
+        }
+        self.state.lock().live_joint(joint_index)
+    }
+
+    /// Reports the current slot mode, including changes made by restoring a world snapshot.
     pub fn mode(&self) -> RagdollMode {
         self.state.mode()
+    }
+
+    /// Reports the active mode of an individual bone (supporting partial ragdolls).
+    pub fn bone_mode(&self, bone_index: usize) -> Option<RagdollMode> {
+        if bone_index >= self.bodies.len() {
+            return None;
+        }
+        Some(self.state.lock().bone_mode(bone_index))
+    }
+
+    /// Returns `true` when individual subtrees of this slot run in different modes.
+    pub fn is_partial(&self) -> bool {
+        self.state.lock().is_partial()
+    }
+
+    /// Returns `true` when `bone_index`'s inboard joint has been detached or broken.
+    pub fn is_limb_detached(&self, bone_index: usize) -> Option<bool> {
+        if bone_index >= self.bodies.len() {
+            return None;
+        }
+        Some(self.state.is_detached_atomic(bone_index))
+    }
+
+    /// Returns the currently active localized hit-reaction blend state for this slot.
+    pub fn hit_reaction(&self) -> HitReactionBlend3d {
+        self.state.lock().hit_reaction()
     }
 
     /// Writes current bone transforms into an exactly sized output slice.
@@ -102,16 +142,25 @@ impl RagdollInstance3d {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn sync_motors<P: WorldPos3>(
         &self,
         world: &mut World3dCore<P>,
-        mode: RagdollMode,
         masses: &[MotorMass],
+        control: &PhysicsControlSettings3d,
+        hit: HitReactionBlend3d,
+        bone_mode: impl Fn(usize) -> RagdollMode,
+        live_joint: impl Fn(usize) -> Option<JointId>,
         target: impl Fn(usize) -> Target,
     ) -> Res {
+        let hit_active = hit.is_active();
+        let hit_stiff = hit.stiffness_scale();
+        let hit_damp = hit.damping_scale();
         for (index, &mass) in masses.iter().enumerate() {
             let child = index + 1;
-            let id = self.joints[index];
+            let Some(id) = live_joint(index) else {
+                continue;
+            };
             let JointKind3d::SwingTwist(st) = world
                 .joint_desc(id)
                 .ok_or(PhysicsError::InvalidHandle)?
@@ -119,7 +168,18 @@ impl RagdollInstance3d {
             else {
                 return Err(PhysicsError::InvalidParameter);
             };
-            let desired = if let Some(g) = mode.drive() {
+            let mode = bone_mode(child);
+            let desired = if let Some(mut g) = mode.drive() {
+                if control.enabled {
+                    let bc = control.bone_control(child);
+                    g.stiffness = flush_subnormal_f32(g.stiffness * bc.stiffness_scale);
+                    g.damping = flush_subnormal_f32(g.damping * bc.damping_scale);
+                    g.max_torque = flush_subnormal_f32(g.max_torque * bc.max_torque_scale);
+                }
+                if hit_active && self.asset.is_in_subtree(child, hit.bone_index) {
+                    g.stiffness = flush_subnormal_f32(g.stiffness * hit_stiff);
+                    g.damping = flush_subnormal_f32(g.damping * hit_damp);
+                }
                 let bone = &self.asset.bones()[child];
                 let joint = bone.joint.ok_or(PhysicsError::InvalidParameter)?;
                 let parent = bone.parent.ok_or(PhysicsError::InvalidParameter)?;
@@ -202,6 +262,11 @@ pub struct RagdollPool3d<P: WorldPos3 = Vec3> {
     velocity_scratch: Vec<(Vec3, Vec3)>,
     motor_mass: Vec<MotorMass>,
     target_scratch: Vec<Target>,
+    controls: Vec<PhysicsControlSettings3d>,
+    world_targets: Vec<Vec<(BodyPose3d<P>, Vec3, Vec3)>>,
+    grav_force_scratch: Vec<Vec3>,
+    grav_moment_scratch: Vec<Vec3>,
+    joint_scratch: Vec<Option<JointId>>,
 }
 
 impl<P: WorldPos3> RagdollPool3d<P> {
@@ -258,7 +323,7 @@ impl<P: WorldPos3> RagdollPool3d<P> {
         let state = world.try_core_transaction(&mut checkpoint, |world| {
             for _ in 0..capacity {
                 let instance = create_slot(world, &asset, &bind, &target_scratch)?;
-                filter.add_slot(&asset, &instance.bodies);
+                filter.add_slot(&asset, &instance.bodies, &instance.state);
                 slots.push(instance.state.clone());
                 instances.push(instance);
             }
@@ -279,6 +344,13 @@ impl<P: WorldPos3> RagdollPool3d<P> {
             .enumerate()
             .filter_map(|(i, b)| Some(MotorMass::new(&asset, b.parent?, i, b.joint?)))
             .collect();
+        let joint_count = bone_count - 1 + asset.additional_joints().len();
+        let default_targets: Vec<_> = bind
+            .iter()
+            .map(|&pose| (pose, Vec3::ZERO, Vec3::ZERO))
+            .collect();
+        let controls = vec![PhysicsControlSettings3d::default(); capacity];
+        let world_targets = vec![default_targets; capacity];
         Ok(Self {
             asset,
             instances,
@@ -289,6 +361,11 @@ impl<P: WorldPos3> RagdollPool3d<P> {
             velocity_scratch: vec![(Vec3::ZERO, Vec3::ZERO); bone_count],
             motor_mass,
             target_scratch,
+            controls,
+            world_targets,
+            grav_force_scratch: vec![Vec3::ZERO; bone_count],
+            grav_moment_scratch: vec![Vec3::ZERO; bone_count],
+            joint_scratch: vec![None; joint_count],
         })
     }
 
@@ -312,6 +389,111 @@ impl<P: WorldPos3> RagdollPool3d<P> {
         &self.filter
     }
 
+    /// Configures dual-space `PhysicsControl` (world-space balance, parent-space per-bone gains,
+    /// and gravity-compensation feedforward) for `slot`.
+    pub fn set_physics_control(&mut self, slot: usize, settings: PhysicsControlSettings3d) -> Res {
+        check(slot < self.instances.len())?;
+        self.controls[slot] = settings.validated(self.asset.bones().len())?;
+        Ok(())
+    }
+
+    /// Borrows the current `PhysicsControlSettings3d` for `slot`.
+    pub fn physics_control(&self, slot: usize) -> Option<&PhysicsControlSettings3d> {
+        self.controls.get(slot)
+    }
+
+    /// Updates the desired world-space target pose and velocity for a bone controlled by
+    /// [`crate::WorldSpaceControl3d`] without allocating.
+    pub fn set_world_control_target(
+        &mut self,
+        slot: usize,
+        bone_index: usize,
+        mut pose: BodyPose3d<P>,
+        linear_vel: Vec3,
+        angular_vel: Vec3,
+    ) -> Res {
+        let targets = self
+            .world_targets
+            .get_mut(slot)
+            .ok_or(PhysicsError::InvalidHandle)?;
+        let dst = targets
+            .get_mut(bone_index)
+            .ok_or(PhysicsError::InvalidParameter)?;
+        validate_position(pose.p)?;
+        pose.q = rotation(pose.q)?;
+        finite(linear_vel.is_finite() && angular_vel.is_finite())?;
+        *dst = (
+            pose,
+            linear_vel.flush_subnormal(),
+            angular_vel.flush_subnormal(),
+        );
+        Ok(())
+    }
+
+    /// Updates all bone world-space control targets from a world-space animation pose slice.
+    pub fn set_world_control_poses(&mut self, slot: usize, poses: &[BodyPose3d<P>]) -> Res {
+        let targets = self
+            .world_targets
+            .get_mut(slot)
+            .ok_or(PhysicsError::InvalidHandle)?;
+        check(poses.len() == targets.len())?;
+        for (dst, &pose) in targets.iter_mut().zip(poses) {
+            validate_position(pose.p)?;
+            let q = rotation(pose.q)?;
+            *dst = (BodyPose3d::new(pose.p, q), Vec3::ZERO, Vec3::ZERO);
+        }
+        Ok(())
+    }
+
+    /// Applies an impact impulse to `bone_index` and temporarily relaxes parent-space stiffness
+    /// across the struck subtree, smoothly recovering back to full control over `recovery_seconds`.
+    pub fn apply_hit_reaction(
+        &mut self,
+        world: &mut World3dCore<P>,
+        slot: usize,
+        bone_index: usize,
+        impulse: Vec3,
+        relax_strength: f32,
+        recovery_seconds: f32,
+    ) -> Res {
+        let instance = self
+            .instances
+            .get(slot)
+            .ok_or(PhysicsError::InvalidHandle)?;
+        check(instance.mode() != RagdollMode::Parked)?;
+        finite(impulse.is_finite())?;
+        let hit = HitReactionBlend3d::new_active(
+            bone_index,
+            self.asset.bones().len(),
+            relax_strength,
+            recovery_seconds,
+        )?;
+        let body = instance.bodies[bone_index];
+        let state = instance.state.lock();
+        let control = &self.controls[slot];
+        world.try_core_transaction(&mut self.checkpoint, |world| {
+            if state.bone_mode(bone_index) != RagdollMode::Kinematic {
+                world.apply_impulse(body, impulse.flush_subnormal())?;
+            }
+            instance.sync_motors(
+                world,
+                &self.motor_mass,
+                control,
+                hit,
+                |b| state.bone_mode(b),
+                |j| state.live_joint(j),
+                |b| state.target(b),
+            )
+        })?;
+        state.set_hit_reaction(hit);
+        Ok(())
+    }
+
+    /// Returns the currently active localized hit-reaction state for `slot`.
+    pub fn hit_reaction(&self, slot: usize) -> Option<HitReactionBlend3d> {
+        self.instances.get(slot).map(|inst| inst.hit_reaction())
+    }
+
     /// Activates the lowest-numbered vacant slot, or returns `CapacityExceeded`.
     pub fn spawn(
         &mut self,
@@ -333,8 +515,8 @@ impl<P: WorldPos3> RagdollPool3d<P> {
     /// Snaps a slot to the current world-space animation poses and transfers animation velocity.
     ///
     /// Both samples must be in bone order and exactly sized. The angular delta is the shortest
-    /// arc, in world coordinates. Use this also for an animated-to-dynamic handoff on a live slot.
-    /// Validation or world errors leave the activation uncommitted.
+    /// arc, in world coordinates. Any detached limbs are cleanly restored and reattached with
+    /// zero residual warm-start impulses.
     pub fn activate(
         &mut self,
         world: &mut World3dCore<P>,
@@ -371,24 +553,71 @@ impl<P: WorldPos3> RagdollPool3d<P> {
                 };
         }
 
-        // Resuming a single body in place needs just one preflighted migration.
-        // A checkpoint would share the disabled set and force a cold copy on every resume.
-        if let &[body] = instance.body_ids()
+        let state = instance.state.lock();
+        let needs_reattach = state.any_detached()
+            || (0..instance.joints.len()).any(|j| {
+                state
+                    .live_joint(j)
+                    .is_none_or(|id| world.joint_desc(id).is_none())
+            });
+        for (idx, dst) in self.joint_scratch.iter_mut().enumerate() {
+            *dst = state.live_joint(idx);
+        }
+        let control = &self.controls[slot];
+
+        // Preflight whether we can resume a parked slot in place without a checkpoint clone
+        // of `ColdDirectory` (a checkpoint shares the disabled set Arc and forces `Arc::make_mut`
+        // allocations on every `spawn`/`park` cycle).
+        let target_type = body_type(mode);
+        let can_resume_in_place = !needs_reattach
             && !self.asset.is_stabilized()
-            && world.is_body_enabled(body) == Some(false)
-            && world.body_type(body) == Some(body_type(mode))
-            && instance.pose(world, 0)? == current[0]
-        {
-            world.set_body_enabled(body, true)?;
-            world.clear_body_forces(body)?;
-            // The body is now awake and both velocities have already passed validation.
-            let (linear, angular) = self.velocity_scratch[0];
-            world.set_body_linear_velocity(body, linear)?;
-            world.set_body_angular_velocity(body, angular)?;
+            && instance.bodies.iter().enumerate().all(|(i, &body)| {
+                let bone = &self.asset.bones()[i];
+                let pose = current[i];
+                let local_aabb = bone.shape.compute_aabb(
+                    Transform3 {
+                        p: Vec3::ZERO,
+                        q: pose.q.normalize().canonical_hemisphere(),
+                    } * bone.shape_local_pose,
+                );
+                let bounds = pose.p.conservative_world_aabb(local_aabb);
+                bounds.min.is_finite()
+                    && bounds.max.is_finite()
+                    && world.is_body_enabled(body) == Some(false)
+                    && world.body_type(body) == Some(target_type)
+            })
+            && (0..self.motor_mass.len()).all(|j| {
+                self.joint_scratch[j]
+                    .and_then(|id| world.joint_desc(id))
+                    .is_some_and(|d| matches!(d.kind, JointKind3d::SwingTwist(_)))
+            });
+
+        if can_resume_in_place {
+            for (&body, pose) in instance.bodies.iter().zip(current) {
+                if world.body_transform(body) != Some(*pose) {
+                    world.set_body_transform(body, pose.p, pose.q)?;
+                }
+            }
+            for (&body, &(linear, angular)) in instance.bodies.iter().zip(&self.velocity_scratch) {
+                world.set_body_enabled(body, true)?;
+                world.clear_body_forces(body)?;
+                world.set_body_linear_velocity(body, linear)?;
+                world.set_body_angular_velocity(body, angular)?;
+            }
+            instance.sync_motors(
+                world,
+                &self.motor_mass,
+                control,
+                HitReactionBlend3d::default(),
+                |_| mode,
+                |j| self.joint_scratch[j],
+                |i| self.target_scratch[i],
+            )?;
         } else {
+            let joint_scratch = &mut self.joint_scratch;
             world.try_core_transaction(&mut self.checkpoint, |world| {
                 for (&body, pose) in instance.bodies.iter().zip(current) {
-                    world.set_body_type(body, body_type(mode))?;
+                    world.set_body_type(body, target_type)?;
                     world.set_body_transform(body, pose.p, pose.q)?;
                 }
                 for (index, (&body, &(linear, angular))) in instance
@@ -403,12 +632,45 @@ impl<P: WorldPos3> RagdollPool3d<P> {
                     world.set_body_linear_velocity(body, linear)?;
                     world.set_body_angular_velocity(body, angular)?;
                 }
-                instance.sync_motors(world, mode, &self.motor_mass, |i| self.target_scratch[i])
+                if needs_reattach {
+                    restore_slot_joints(world, &self.asset, &instance.bodies, joint_scratch)?;
+                    for &(a, b) in self.asset.disabled_pairs() {
+                        world.ignore_body_pair(instance.bodies[a], instance.bodies[b])?;
+                    }
+                    for &jid in joint_scratch.iter().flatten() {
+                        world.reset_joint_warm_start(jid)?;
+                    }
+                }
+                instance.sync_motors(
+                    world,
+                    &self.motor_mass,
+                    control,
+                    HitReactionBlend3d::default(),
+                    |_| mode,
+                    |j| joint_scratch[j],
+                    |i| self.target_scratch[i],
+                )
             })?;
         }
-        let state = instance.state.lock();
         state.set_targets(&self.target_scratch);
         state.set_mode(mode);
+        state.set_hit_reaction(HitReactionBlend3d::default());
+        if needs_reattach {
+            for bone in 0..self.asset.bones().len() {
+                state.set_detached(bone, false);
+            }
+            for (idx, &jid) in self.joint_scratch.iter().enumerate() {
+                state.set_live_joint(idx, jid);
+            }
+        }
+        drop(state);
+        for (dst, &pose) in self.world_targets[slot].iter_mut().zip(current) {
+            *dst = (
+                BodyPose3d::new(pose.p, pose.q.normalize().canonical_hemisphere()),
+                Vec3::ZERO,
+                Vec3::ZERO,
+            );
+        }
         Ok(())
     }
 
@@ -417,8 +679,8 @@ impl<P: WorldPos3> RagdollPool3d<P> {
         self.set_mode(world, slot, RagdollMode::Parked)
     }
 
-    /// Changes a live slot's mode without snapping poses. Use [Self::activate] to unpark or
-    /// to transfer velocity directly from a fresh animation sample.
+    /// Changes a live slot's mode uniformly without snapping poses. Use [Self::activate] to unpark
+    /// or to transfer velocity directly from a fresh animation sample.
     pub fn set_mode(&mut self, world: &mut World3dCore<P>, slot: usize, mode: RagdollMode) -> Res {
         let instance = self
             .instances
@@ -426,12 +688,17 @@ impl<P: WorldPos3> RagdollPool3d<P> {
             .ok_or(PhysicsError::InvalidHandle)?;
         let mode = mode.validated()?;
         let old = instance.mode();
+        let state = instance.state.lock();
+        let was_partial = state.is_partial();
         check(old != RagdollMode::Parked || old == mode)?;
         let parking = mode == RagdollMode::Parked;
-        let migrate = !parking && body_type(old) != body_type(mode);
+        let mut any_migrate = false;
         for (index, &body) in instance.bodies.iter().enumerate() {
             let pose = instance.pose(world, index)?;
+            let old_bone = state.bone_mode(index);
+            let migrate = !parking && body_type(old_bone) != body_type(mode);
             if migrate {
+                any_migrate = true;
                 let (linear, angular) = world
                     .body_velocity(body)
                     .ok_or(PhysicsError::InvalidHandle)?;
@@ -447,57 +714,261 @@ impl<P: WorldPos3> RagdollPool3d<P> {
                 self.velocity_scratch[index] = (adjusted, angular);
             }
         }
-        if old == mode {
+        if old == mode && !was_partial {
             return Ok(());
         }
-        // Disabling a body clears pending force and torque in the same migration.
-        // Clearing separately first would lose loads if the migration failed.
-        if parking
-            && let &[body] = instance.body_ids()
-            && world.is_body_awake(body) == Some(true)
-        {
-            // A single awake body can be disabled atomically by the world itself.
-            world.set_body_enabled(body, false)?;
+        let control = &self.controls[slot];
+        let hit = if parking {
+            HitReactionBlend3d::default()
         } else {
-            let state = instance.state.lock();
+            state.hit_reaction()
+        };
+        // Disabling awake bodies clears pending force and torque in place without
+        // cloning `ColdDirectory` when all slot bodies are already live and awake.
+        if parking
+            && instance
+                .bodies
+                .iter()
+                .all(|&body| world.is_body_awake(body) == Some(true))
+        {
+            for &body in instance.bodies.iter() {
+                world.set_body_enabled(body, false)?;
+            }
+        } else {
             world.try_core_transaction(&mut self.checkpoint, |world| {
                 for (index, &body) in instance.bodies.iter().enumerate() {
                     if parking {
                         world.set_body_enabled(body, false)?;
                     } else {
+                        let migrate = body_type(state.bone_mode(index)) != body_type(mode);
                         if migrate {
                             world.set_body_type(body, body_type(mode))?;
                         }
                         apply_mass(world, &self.asset, index, body, mode)?;
-                        if !migrate {
-                            continue;
+                        if migrate {
+                            world.set_body_linear_velocity(body, self.velocity_scratch[index].0)?;
                         }
-                        world.set_body_linear_velocity(body, self.velocity_scratch[index].0)?;
                     }
                 }
+                let _ = any_migrate;
                 if !parking {
-                    instance.sync_motors(world, mode, &self.motor_mass, |i| state.target(i))?;
+                    instance.sync_motors(
+                        world,
+                        &self.motor_mass,
+                        control,
+                        hit,
+                        |_| mode,
+                        |j| state.live_joint(j),
+                        |i| state.target(i),
+                    )?;
                 }
                 Ok(())
             })?;
         }
-        instance.state.lock().set_mode(mode);
+        state.set_mode(mode);
+        if parking {
+            state.set_hit_reaction(HitReactionBlend3d::default());
+        }
         Ok(())
     }
 
-    /// Discard every joint warm start in a slot, including passive loop braces.
+    /// Switches the simulation mode of the subtree rooted at `bone_index` for partial ragdoll
+    /// simulation (e.g., kinematic lower body with dynamic or active-drive upper body).
+    ///
+    /// Preserves exact center-of-mass velocities across `Kinematic <-> Dynamic` transitions
+    /// without velocity spikes.
+    pub fn set_subtree_mode(
+        &mut self,
+        world: &mut World3dCore<P>,
+        slot: usize,
+        bone_index: usize,
+        mode: RagdollMode,
+    ) -> Res {
+        let instance = self
+            .instances
+            .get(slot)
+            .ok_or(PhysicsError::InvalidHandle)?;
+        let mode = mode.validated()?;
+        check(
+            mode != RagdollMode::Parked
+                && instance.mode() != RagdollMode::Parked
+                && bone_index < self.asset.bones().len(),
+        )?;
+        let state = instance.state.lock();
+        let control = &self.controls[slot];
+        let hit = state.hit_reaction();
+        for (index, &body) in instance.bodies.iter().enumerate() {
+            if !self.asset.is_in_subtree(index, bone_index) {
+                continue;
+            }
+            let pose = instance.pose(world, index)?;
+            let old_bone = state.bone_mode(index);
+            if body_type(old_bone) != body_type(mode) {
+                let (linear, angular) = world
+                    .body_velocity(body)
+                    .ok_or(PhysicsError::InvalidHandle)?;
+                let shift =
+                    angular.cross(pose.q.rotate(self.asset.mass_properties()[index].center));
+                let adjusted = if body_type(mode) == BodyType::Dynamic {
+                    linear + shift
+                } else {
+                    linear - shift
+                }
+                .flush_subnormal();
+                finite(adjusted.is_finite())?;
+                self.velocity_scratch[index] = (adjusted, angular);
+            }
+        }
+        world.try_core_transaction(&mut self.checkpoint, |world| {
+            for (index, &body) in instance.bodies.iter().enumerate() {
+                if !self.asset.is_in_subtree(index, bone_index) {
+                    continue;
+                }
+                let old_bone = state.bone_mode(index);
+                let migrate = body_type(old_bone) != body_type(mode);
+                if migrate {
+                    world.set_body_type(body, body_type(mode))?;
+                }
+                apply_mass(world, &self.asset, index, body, mode)?;
+                if migrate {
+                    world.set_body_linear_velocity(body, self.velocity_scratch[index].0)?;
+                }
+            }
+            instance.sync_motors(
+                world,
+                &self.motor_mass,
+                control,
+                hit,
+                |b| {
+                    if self.asset.is_in_subtree(b, bone_index) {
+                        mode
+                    } else {
+                        state.bone_mode(b)
+                    }
+                },
+                |j| state.live_joint(j),
+                |i| state.target(i),
+            )
+        })?;
+        for index in 0..self.asset.bones().len() {
+            if self.asset.is_in_subtree(index, bone_index) {
+                state.set_bone_mode(index, mode);
+            }
+        }
+        Ok(())
+    }
+
+    /// Configures breakable inboard joint force (N) and torque (N m) thresholds for `bone_index`.
+    /// When the joint breaks during a world step, cross-cut torso collisions are automatically
+    /// re-enabled on the next [`Self::prepare_step`] / [`Self::step`].
+    pub fn set_limb_break_thresholds(
+        &mut self,
+        world: &mut World3dCore<P>,
+        slot: usize,
+        bone_index: usize,
+        break_force: Option<f32>,
+        break_torque: Option<f32>,
+    ) -> Res {
+        let instance = self
+            .instances
+            .get(slot)
+            .ok_or(PhysicsError::InvalidHandle)?;
+        check(bone_index > 0 && bone_index < self.asset.bones().len())?;
+        let jid = instance
+            .state
+            .lock()
+            .live_joint(bone_index - 1)
+            .ok_or(PhysicsError::InvalidHandle)?;
+        world.set_joint_break_thresholds(jid, break_force, break_torque)
+    }
+
+    /// Cleanly detaches the limb rooted at `bone_index` (`> 0`), removing its inboard constraint
+    /// (and any loop braces crossing the cut) and re-enabling collisions between the detached
+    /// subtree and the rest of the body. Fully rollback-safe and restored on `park -> spawn`.
+    pub fn detach_limb(
+        &mut self,
+        world: &mut World3dCore<P>,
+        slot: usize,
+        bone_index: usize,
+    ) -> Res {
+        let instance = self
+            .instances
+            .get(slot)
+            .ok_or(PhysicsError::InvalidHandle)?;
+        check(
+            bone_index > 0
+                && bone_index < self.asset.bones().len()
+                && instance.mode() != RagdollMode::Parked,
+        )?;
+        let state = instance.state.lock();
+        if state.is_detached(bone_index) {
+            return Ok(());
+        }
+        let tree_joints = self.asset.bones().len() - 1;
+        let inboard = state.live_joint(bone_index - 1);
+        for (idx, dst) in self.joint_scratch.iter_mut().enumerate() {
+            *dst = state.live_joint(idx);
+        }
+        let joint_scratch = &mut self.joint_scratch;
+        world.try_core_transaction(&mut self.checkpoint, |world| {
+            if let Some(jid) = inboard
+                && world.joint_desc(jid).is_some()
+            {
+                world.destroy_joint(jid)?;
+            }
+            joint_scratch[bone_index - 1] = None;
+            for (k, brace) in self.asset.additional_joints().iter().enumerate() {
+                let in_a = self.asset.is_in_subtree(brace.bone_a, bone_index);
+                let in_b = self.asset.is_in_subtree(brace.bone_b, bone_index);
+                if in_a != in_b {
+                    if let Some(jid) = joint_scratch[tree_joints + k]
+                        && world.joint_desc(jid).is_some()
+                    {
+                        world.destroy_joint(jid)?;
+                    }
+                    joint_scratch[tree_joints + k] = None;
+                }
+            }
+            for &(a, b) in self.asset.disabled_pairs() {
+                let in_a = self.asset.is_in_subtree(a, bone_index);
+                let in_b = self.asset.is_in_subtree(b, bone_index);
+                if in_a != in_b {
+                    world.remove_ignored_body_pair(instance.bodies[a], instance.bodies[b])?;
+                }
+            }
+            Ok(())
+        })?;
+        state.set_detached(bone_index, true);
+        for (idx, &jid) in self.joint_scratch.iter().enumerate() {
+            state.set_live_joint(idx, jid);
+        }
+        Ok(())
+    }
+
+    /// Returns whether `bone_index` in `slot` is currently detached.
+    pub fn is_limb_detached(&self, slot: usize, bone_index: usize) -> Option<bool> {
+        self.instances.get(slot)?.is_limb_detached(bone_index)
+    }
+
+    /// Discard every live joint warm start in a slot, including passive loop braces.
     pub fn reset_warm_start(&self, world: &mut World3dCore<P>, slot: usize) -> Res {
         let instance = self
             .instances
             .get(slot)
             .ok_or(PhysicsError::InvalidHandle)?;
-        for &joint in instance.joint_ids() {
-            world.reset_joint_warm_start(joint)?;
+        let state = instance.state.lock();
+        for idx in 0..instance.joints.len() {
+            if let Some(joint) = state.live_joint(idx)
+                && world.joint_desc(joint).is_some()
+            {
+                world.reset_joint_warm_start(joint)?;
+            }
         }
         Ok(())
     }
 
-    /// Sweep from live poses without snapping, even if the animation samples drift.
+    /// Sweep kinematic bones from live poses without snapping, even if animation samples drift.
+    /// In partial ragdoll mode, only bones currently set to [`RagdollMode::Kinematic`] are swept.
     /// Pass the same time interval to the next world step.
     pub fn drive_kinematic_to(
         &mut self,
@@ -510,24 +981,28 @@ impl<P: WorldPos3> RagdollPool3d<P> {
             .instances
             .get(slot)
             .ok_or(PhysicsError::InvalidHandle)?;
+        let state = instance.state.lock();
         check(
-            instance.mode() == RagdollMode::Kinematic
+            state.has_any_kinematic()
+                && instance.mode() != RagdollMode::Parked
                 && target_poses.len() == instance.bodies.len(),
         )?;
         timestep(dt)?;
         self.commands.clear(world.step_index());
         for (i, &to) in target_poses.iter().enumerate() {
+            if state.bone_mode(i) != RagdollMode::Kinematic {
+                continue;
+            }
             sample_velocity(instance.pose(world, i)?, to, Vec3::ZERO, dt)?;
             self.commands
                 .push(instance.bodies[i], BodyWrite3d::Target(to.p, to.q));
         }
+        drop(state);
         world.apply_batch_ordered(core::slice::from_mut(&mut self.commands))
     }
 
-    /// Validate both animation samples and sweep from the live pose to the current sample.
+    /// Validate both animation samples and sweep kinematic bones from the live pose to `current`.
     /// Use activation for a cut to a different starting pose.
-    /// Pass the same time interval to the next world step. The engine includes the sweep
-    /// velocity in contacts and ends the step at the exact target transforms.
     pub fn drive_kinematic(
         &mut self,
         world: &mut World3dCore<P>,
@@ -540,9 +1015,9 @@ impl<P: WorldPos3> RagdollPool3d<P> {
         self.drive_kinematic_to(world, slot, current, dt)
     }
 
-    /// Caches parent-local animation targets for an active slot. Translations are validated
-    /// but do not change the joint offsets, and the root is not driven. Targets are projected
-    /// into each joint's admissible swing/twist or hinge range before use.
+    /// Caches parent-local animation targets for a slot with at least one active-drive bone.
+    /// Translations are validated but do not change the joint offsets, and the root is not driven.
+    /// Targets are projected into each joint's admissible swing/twist or hinge range before use.
     pub fn set_active_target(&mut self, slot: usize, local_poses: &[Transform3]) -> Res {
         self.cache_targets(slot, None, local_poses, 1.)
     }
@@ -570,8 +1045,9 @@ impl<P: WorldPos3> RagdollPool3d<P> {
             .instances
             .get(slot)
             .ok_or(PhysicsError::InvalidHandle)?;
+        let guard = instance.state.lock();
         check(
-            instance.mode().drive().is_some()
+            guard.has_any_active_drive()
                 && current.len() == self.asset.bones().len()
                 && previous.is_none_or(|p| p.len() == current.len()),
         )?;
@@ -582,35 +1058,99 @@ impl<P: WorldPos3> RagdollPool3d<P> {
                 .joint
                 .map_or(Target::default(), |j| j.sample(prev, q, dt));
         }
-        instance.state.lock().set_targets(&self.target_scratch);
+        guard.set_targets(&self.target_scratch);
         Ok(())
     }
 
-    /// Publish changed motor targets once before stepping the world. Native joint rows
-    /// solve both motors and limits on every substep. Passive slots need no preparation.
+    /// Publish changed motor targets, evaluate dual-space `PhysicsControl` balance forces and
+    /// gravity compensation torques, and advance hit-reaction recovery timers once before stepping.
     pub fn prepare_step(&mut self, world: &mut World3dCore<P>, dt: f32) -> Res {
         world.try_core_transaction(&mut self.checkpoint, |world| {
-            Self::prepare(world, dt, &self.instances, &self.state, &self.motor_mass)
+            Self::prepare(
+                world,
+                dt,
+                &self.asset,
+                &self.instances,
+                &self.state,
+                &self.motor_mass,
+                &self.controls,
+                &self.world_targets,
+                &mut self.grav_force_scratch,
+                &mut self.grav_moment_scratch,
+            )
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prepare(
         world: &mut World3dCore<P>,
         dt: f32,
+        asset: &RagdollAsset3d,
         instances: &[RagdollInstance3d],
         state: &PoolState,
         mass: &[MotorMass],
+        controls: &[PhysicsControlSettings3d],
+        world_targets: &[Vec<(BodyPose3d<P>, Vec3, Vec3)>],
+        grav_force_scratch: &mut [Vec3],
+        grav_moment_scratch: &mut [Vec3],
     ) -> Res {
         timestep(dt)?;
         let tick = world.step_index();
         check(state.prepared_tick() != Some(tick))?;
-        for instance in instances {
+        let gravity = world.gravity();
+        for (slot_idx, instance) in instances.iter().enumerate() {
             for &body in instance.body_ids() {
                 world.body_type(body).ok_or(PhysicsError::InvalidHandle)?;
             }
-            if instance.mode().drive().is_some() {
-                let slot = instance.state.lock();
-                instance.sync_motors(world, slot.mode(), mass, |i| slot.target(i))?;
+            if instance.mode() == RagdollMode::Parked {
+                continue;
+            }
+            let slot = instance.state.lock();
+            sync_broken_joints(world, asset, instance, &slot)?;
+            let control = &controls[slot_idx];
+            let mut hit = slot.hit_reaction();
+            let had_hit = hit.is_active();
+            if slot.has_any_active_drive() || had_hit {
+                instance.sync_motors(
+                    world,
+                    mass,
+                    control,
+                    hit,
+                    |b| slot.bone_mode(b),
+                    |j| slot.live_joint(j),
+                    |i| slot.target(i),
+                )?;
+            }
+            if control.enabled {
+                if control.gravity_compensation > 0.0 && gravity != Vec3::ZERO {
+                    apply_gravity_compensation(
+                        world,
+                        asset,
+                        instance,
+                        &slot,
+                        control,
+                        hit,
+                        gravity,
+                        grav_force_scratch,
+                        grav_moment_scratch,
+                    )?;
+                }
+                if !control.world_controls.is_empty() {
+                    apply_world_controls(
+                        world,
+                        asset,
+                        instance,
+                        &slot,
+                        control,
+                        &world_targets[slot_idx],
+                        hit,
+                        gravity,
+                    )?;
+                }
+            }
+            if had_hit {
+                hit.advance(dt);
+                slot.set_hit_reaction(hit);
             }
         }
         state.set_prepared_tick(Some(tick));
@@ -632,7 +1172,18 @@ impl<P: WorldPos3> RagdollPool3d<P> {
     ) -> Res {
         let previous = self.state.prepared_tick();
         let result = world.try_core_transaction(&mut self.checkpoint, |world| {
-            Self::prepare(world, dt, &self.instances, &self.state, &self.motor_mass)?;
+            Self::prepare(
+                world,
+                dt,
+                &self.asset,
+                &self.instances,
+                &self.state,
+                &self.motor_mass,
+                &self.controls,
+                &self.world_targets,
+                &mut self.grav_force_scratch,
+                &mut self.grav_moment_scratch,
+            )?;
             world.step_with_scheduler(dt, scheduler)
         });
         if result.is_err() {
@@ -641,6 +1192,234 @@ impl<P: WorldPos3> RagdollPool3d<P> {
         }
         result
     }
+}
+
+fn sync_broken_joints<P: WorldPos3>(
+    world: &mut World3dCore<P>,
+    asset: &RagdollAsset3d,
+    instance: &RagdollInstance3d,
+    slot: &StateGuard<'_>,
+) -> Res {
+    let tree_joints = asset.bones().len() - 1;
+    for idx in 0..tree_joints {
+        let bone = idx + 1;
+        if slot.is_detached(bone) {
+            continue;
+        }
+        if let Some(jid) = slot.live_joint(idx)
+            && world.joint_desc(jid).is_none()
+        {
+            slot.set_detached(bone, true);
+            slot.set_live_joint(idx, None);
+            for &(a, b) in asset.disabled_pairs() {
+                if asset.is_in_subtree(a, bone) != asset.is_in_subtree(b, bone) {
+                    world.remove_ignored_body_pair(instance.bodies[a], instance.bodies[b])?;
+                }
+            }
+        }
+    }
+    for k in 0..asset.additional_joints().len() {
+        let idx = tree_joints + k;
+        if let Some(jid) = slot.live_joint(idx)
+            && world.joint_desc(jid).is_none()
+        {
+            slot.set_live_joint(idx, None);
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_gravity_compensation<P: WorldPos3>(
+    world: &mut World3dCore<P>,
+    asset: &RagdollAsset3d,
+    instance: &RagdollInstance3d,
+    slot: &StateGuard<'_>,
+    control: &PhysicsControlSettings3d,
+    hit: HitReactionBlend3d,
+    gravity: Vec3,
+    force_acc: &mut [Vec3],
+    moment_acc: &mut [Vec3],
+) -> Res {
+    force_acc.fill(Vec3::ZERO);
+    moment_acc.fill(Vec3::ZERO);
+    let bones = asset.bones();
+    let masses = asset.mass_properties();
+    let hit_active = hit.is_active();
+    let hit_scale = hit.stiffness_scale();
+    for i in (1..bones.len()).rev() {
+        let mode = slot.bone_mode(i);
+        if mode == RagdollMode::Kinematic || mode == RagdollMode::Parked {
+            continue;
+        }
+        let bone = &bones[i];
+        let (Some(parent), Some(joint)) = (bone.parent, bone.joint) else {
+            continue;
+        };
+        let pose_i = instance.pose(world, i)?;
+        let com_i = pose_i.p.add_f32(pose_i.q.rotate(masses[i].center));
+        let pivot_i = pose_i.p.add_f32(pose_i.q.rotate(joint.child_frame.p));
+        let weight_cancel = -gravity * masses[i].mass;
+        let total_f = weight_cancel + force_acc[i];
+        let total_m = com_i.sub_to_f32(pivot_i).cross(weight_cancel) + moment_acc[i];
+        if slot.is_detached(i) {
+            continue;
+        }
+        if parent > 0
+            && !slot.is_detached(parent)
+            && let Some(parent_joint) = bones[parent].joint
+        {
+            let pose_p = instance.pose(world, parent)?;
+            let pivot_p = pose_p
+                .p
+                .add_f32(pose_p.q.rotate(parent_joint.child_frame.p));
+            force_acc[parent] += total_f;
+            moment_acc[parent] += total_m + pivot_i.sub_to_f32(pivot_p).cross(total_f);
+        }
+        let mut scale =
+            control.gravity_compensation * control.bone_control(i).gravity_compensation_scale;
+        if hit_active && asset.is_in_subtree(i, hit.bone_index) {
+            scale *= hit_scale;
+        }
+        if scale <= 0.0 {
+            continue;
+        }
+        let mut tau = total_m * scale;
+        let st = joint.limits.settings();
+        if st.normal_half_cone_angle == 0.0 && st.plane_half_cone_angle == 0.0 {
+            let axis = pose_i.q.rotate(joint.child_frame.q.rotate(Vec3::X));
+            tau = axis * tau.dot(axis);
+        }
+        if joint.drive.max_torque > 0.0 {
+            tau = clamp_vec3_len(tau, joint.drive.max_torque);
+        }
+        tau = tau.flush_subnormal();
+        if tau != Vec3::ZERO {
+            world.apply_torque(instance.bodies[i], tau)?;
+            if slot.bone_mode(parent) != RagdollMode::Kinematic {
+                world.apply_torque(instance.bodies[parent], -tau)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_world_controls<P: WorldPos3>(
+    world: &mut World3dCore<P>,
+    asset: &RagdollAsset3d,
+    instance: &RagdollInstance3d,
+    slot: &StateGuard<'_>,
+    control: &PhysicsControlSettings3d,
+    targets: &[(BodyPose3d<P>, Vec3, Vec3)],
+    hit: HitReactionBlend3d,
+    gravity: Vec3,
+) -> Res {
+    let total_mass: f32 = asset
+        .mass_properties()
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| {
+            let m = slot.bone_mode(i);
+            m != RagdollMode::Kinematic && m != RagdollMode::Parked
+        })
+        .map(|(_, m)| m.mass)
+        .sum();
+    let hit_active = hit.is_active();
+    let hit_scale = hit.stiffness_scale();
+    for ctrl in &control.world_controls {
+        let i = ctrl.bone_index;
+        let mode = slot.bone_mode(i);
+        if mode == RagdollMode::Kinematic || mode == RagdollMode::Parked {
+            continue;
+        }
+        let body = instance.bodies[i];
+        let pose = instance.pose(world, i)?;
+        let (lin_vel, ang_vel) = world
+            .body_velocity(body)
+            .ok_or(PhysicsError::InvalidHandle)?;
+        let (target_pose, target_lin, target_ang) = targets[i];
+        let relax_scale = if hit_active && asset.is_in_subtree(i, hit.bone_index) {
+            hit_scale
+        } else {
+            1.0
+        };
+        let (force, torque) = ctrl.evaluate(
+            pose,
+            lin_vel,
+            ang_vel,
+            target_pose,
+            target_lin,
+            target_ang,
+            gravity,
+            total_mass,
+            relax_scale,
+        );
+        if force != Vec3::ZERO {
+            world.apply_force(body, force)?;
+        }
+        if torque != Vec3::ZERO {
+            world.apply_torque(body, torque)?;
+        }
+    }
+    Ok(())
+}
+
+fn tree_joint_desc(asset: &RagdollAsset3d, bodies: &[BodyId], child: usize) -> Res<JointDesc3d> {
+    let bone = &asset.bones()[child];
+    let (Some(parent), Some(joint)) = (bone.parent, bone.joint) else {
+        return Err(PhysicsError::InvalidParameter);
+    };
+    let mut desc = JointDesc3d::swing_twist(
+        bodies[parent],
+        bodies[child],
+        joint.frame(),
+        joint.limits.settings(),
+    );
+    if asset.has_constraint_priorities() {
+        let min_prio = asset
+            .constraint_priorities()
+            .iter()
+            .copied()
+            .min()
+            .unwrap_or(0);
+        let rank = asset.constraint_priorities()[child].saturating_sub(min_prio);
+        desc.extra_solver_iterations = (4 + rank * 2).min(16);
+    } else {
+        desc.extra_solver_iterations = 2;
+    }
+    Ok(desc)
+}
+
+fn restore_slot_joints<P: WorldPos3>(
+    world: &mut World3dCore<P>,
+    asset: &RagdollAsset3d,
+    bodies: &[BodyId],
+    joint_scratch: &mut [Option<JointId>],
+) -> Res {
+    let tree_joints = asset.bones().len() - 1;
+    for &child in asset.constraint_creation_order() {
+        let idx = child - 1;
+        let alive = joint_scratch[idx].is_some_and(|id| world.joint_desc(id).is_some());
+        if !alive {
+            let desc = tree_joint_desc(asset, bodies, child)?;
+            joint_scratch[idx] = Some(world.create_joint(desc)?);
+        }
+    }
+    for (k, brace) in asset.additional_joints().iter().enumerate() {
+        let idx = tree_joints + k;
+        let alive = joint_scratch[idx].is_some_and(|id| world.joint_desc(id).is_some());
+        if !alive {
+            let desc = JointDesc3d::swing_twist(
+                bodies[brace.bone_a],
+                bodies[brace.bone_b],
+                brace.frame,
+                brace.limits.settings(),
+            );
+            joint_scratch[idx] = Some(world.create_joint(desc)?);
+        }
+    }
+    Ok(())
 }
 
 fn apply_mass<P: WorldPos3>(
@@ -688,7 +1467,9 @@ fn create_slot<P: WorldPos3>(
     targets: &[Target],
 ) -> Res<RagdollInstance3d> {
     let mut bodies = Vec::with_capacity(bind.len());
-    let mut joints = Vec::with_capacity(bind.len() - 1 + asset.additional_joints().len());
+    let tree_joints = bind.len() - 1;
+    let total_joints = tree_joints + asset.additional_joints().len();
+    let mut joints = vec![JointId::NULL; total_joints];
     for (bone, pose) in asset.bones().iter().zip(bind) {
         let mut desc = BodyDesc3d::dynamic_at(pose.p);
         desc.rotation = pose.q;
@@ -699,27 +1480,41 @@ fn create_slot<P: WorldPos3>(
         apply_mass(world, asset, bodies.len(), body, RagdollMode::Dynamic)?;
         bodies.push(body);
     }
-    for (child, bone) in asset.bones().iter().enumerate() {
-        let (Some(parent), Some(joint)) = (bone.parent, bone.joint) else {
-            continue;
-        };
-        let mut desc = JointDesc3d::swing_twist(
-            bodies[parent],
-            bodies[child],
-            joint.frame(),
-            joint.limits.settings(),
-        );
-        desc.extra_solver_iterations = 2;
-        joints.push(world.create_joint(desc)?);
+    for &child in asset.constraint_creation_order() {
+        let desc = tree_joint_desc(asset, &bodies, child)?;
+        joints[child - 1] = world.create_joint(desc)?;
     }
-    for brace in asset.additional_joints() {
-        let desc = JointDesc3d::swing_twist(
-            bodies[brace.bone_a],
-            bodies[brace.bone_b],
-            brace.frame,
-            brace.limits.settings(),
-        );
-        joints.push(world.create_joint(desc)?);
+    if asset.has_constraint_priorities() && !asset.additional_joints().is_empty() {
+        let prio = asset.constraint_priorities();
+        let mut add_order: Vec<usize> = (0..asset.additional_joints().len()).collect();
+        add_order.sort_by(|&a, &b| {
+            let ja = asset.additional_joints()[a];
+            let jb = asset.additional_joints()[b];
+            let pa = prio[ja.bone_a].min(prio[ja.bone_b]);
+            let pb = prio[jb.bone_a].min(prio[jb.bone_b]);
+            pb.cmp(&pa).then_with(|| a.cmp(&b))
+        });
+        for k in add_order {
+            let brace = asset.additional_joints()[k];
+            let mut desc = JointDesc3d::swing_twist(
+                bodies[brace.bone_a],
+                bodies[brace.bone_b],
+                brace.frame,
+                brace.limits.settings(),
+            );
+            desc.extra_solver_iterations = 4;
+            joints[tree_joints + k] = world.create_joint(desc)?;
+        }
+    } else {
+        for (k, brace) in asset.additional_joints().iter().enumerate() {
+            let desc = JointDesc3d::swing_twist(
+                bodies[brace.bone_a],
+                bodies[brace.bone_b],
+                brace.frame,
+                brace.limits.settings(),
+            );
+            joints[tree_joints + k] = world.create_joint(desc)?;
+        }
     }
     for &(a, b) in asset.disabled_pairs() {
         world.ignore_body_pair(bodies[a], bodies[b])?;
@@ -727,11 +1522,12 @@ fn create_slot<P: WorldPos3>(
     for &body in &bodies {
         world.set_body_enabled(body, false)?;
     }
+    let state = Arc::new(SlotState::new(targets, &joints));
     Ok(RagdollInstance3d {
         asset: asset.clone(),
         bodies: bodies.into(),
         joints: joints.into_boxed_slice(),
-        state: Arc::new(SlotState::new(targets)),
+        state,
     })
 }
 
@@ -790,6 +1586,12 @@ fn topology_digest(asset: &RagdollAsset3d, instances: &[RagdollInstance3d]) -> R
         }
         for &joint in instance.joint_ids() {
             hash.push_u64(joint.raw());
+        }
+    }
+    if asset.has_constraint_priorities() {
+        hash.push_u32(0x5052_494F);
+        for &p in asset.constraint_priorities() {
+            hash.push_u32(p);
         }
     }
     Ok(hash.finalize())

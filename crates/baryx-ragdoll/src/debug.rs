@@ -110,15 +110,15 @@ impl<P: WorldPos3> RagdollPool3d<P> {
             if mode == RagdollMode::Parked {
                 continue;
             }
-            let bone_color = match mode {
-                RagdollMode::Dynamic => BONE_DYNAMIC,
-                RagdollMode::ActiveDrive { .. } => BONE_ACTIVE,
-                RagdollMode::Kinematic => BONE_KINEMATIC,
-                RagdollMode::Parked => continue,
-            };
             let bodies = inst.body_ids();
-            let joints = inst.joint_ids();
             for (i, bone) in bones.iter().enumerate() {
+                let bone_mode = inst.bone_mode(i).unwrap_or(mode);
+                let bone_color = match bone_mode {
+                    RagdollMode::Dynamic => BONE_DYNAMIC,
+                    RagdollMode::ActiveDrive { .. } => BONE_ACTIVE,
+                    RagdollMode::Kinematic => BONE_KINEMATIC,
+                    RagdollMode::Parked => continue,
+                };
                 let Some(pose) = world.body_transform(bodies[i]) else {
                     continue;
                 };
@@ -128,6 +128,9 @@ impl<P: WorldPos3> RagdollPool3d<P> {
                     draw_triad(p, pose.q, 0.14, sink);
                     continue;
                 };
+                if inst.is_limb_detached(i) == Some(true) {
+                    continue;
+                }
                 let Some(parent_pose) = world.body_transform(bodies[parent_idx]) else {
                     continue;
                 };
@@ -154,7 +157,7 @@ impl<P: WorldPos3> RagdollPool3d<P> {
                         draw_hinge_arc(pivot_p, pivot_q, lo, hi, 0.18, sink);
                     }
 
-                    if let Some(&jid) = joints.get(i - 1)
+                    if let Some(jid) = inst.live_joint_id(i - 1)
                         && let Some(desc) = world.joint_desc(jid)
                         && let JointKind3d::SwingTwist(live_st) = desc.kind
                         && let Some(motor) = live_st.motor

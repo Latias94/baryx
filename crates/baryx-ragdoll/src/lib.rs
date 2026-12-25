@@ -55,6 +55,7 @@
 extern crate alloc;
 
 mod asset;
+mod control;
 mod debug;
 mod drive;
 mod filter;
@@ -73,6 +74,10 @@ pub use articulated::ArticulatedRagdoll3d;
 pub use asset::{
     AdditionalJointDesc3d, RagdollAsset3d, RagdollBoneDesc3d, RagdollDrive3d, RagdollJointDesc3d,
     RagdollJointLimits3d, RagdollMaterial3d, StabilizeParams,
+};
+pub use control::{
+    BoneControl3d, ClosedLoopEndpoint3d, ClosedLoopJoint3d, HitReactionBlend3d,
+    PhysicsControlSettings3d, WorldSpaceControl3d, attach_closed_loop_joint,
 };
 pub use filter::RagdollCollisionFilter;
 pub use pool::{RagdollInstance3d, RagdollPool3d};
