@@ -14,6 +14,7 @@ static COUNTER: CountingSystem = CountingSystem::new();
 #[test]
 fn warmed_vehicle_step_snapshot_and_restore_do_not_allocate() {
     warmed_motorcycle_and_tracks();
+    warmed_dynamic_support();
     for mode in [
         WheelProbeMode::Raycast,
         WheelProbeMode::SphereCast,
@@ -151,6 +152,50 @@ fn warmed_motorcycle_and_tracks() {
     let before = COUNTER.counts();
     for _ in 0..64 {
         tick();
+    }
+    assert_eq!(COUNTER.counts(), before);
+}
+
+fn warmed_dynamic_support() {
+    let mut w = World3d::new();
+    w.reserve_rollback_capacity(8, 8, 16, 12).unwrap();
+    let mut spawn = |body, half| {
+        let id = w.create_body(body).unwrap();
+        let mut hull = ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(half).unwrap()));
+        hull.density = 600.;
+        w.attach_shape(id, hull).unwrap();
+        id
+    };
+    spawn(
+        BodyDesc3d::static_at(-Vec3::Y * 0.5),
+        Vec3::new(20., 0.5, 20.),
+    );
+    let plank = spawn(
+        BodyDesc3d::dynamic_at(Vec3::Y * 0.1),
+        Vec3::new(4., 0.1, 8.),
+    );
+    let mut body = BodyDesc3d::dynamic_at(Vec3::Y * 0.86);
+    body.enable_sleep = false;
+    let id = spawn(body, Vec3::new(0.8, 0.2, 1.4));
+    let desc = VehicleDesc3d::new(
+        [(-0.8, 1.), (0.8, 1.), (-0.8, -1.), (0.8, -1.)]
+            .map(|(x, z)| WheelDesc3d::new(Vec3::new(x, 0., z)))
+            .into(),
+    );
+    let mut c = VehicleController3d::register(&mut w, 3, id, desc).unwrap();
+    let mut snap = World3dSnapshot::default();
+    let mut run = || {
+        c.step(&mut w, 1. / 60., Default::default()).unwrap();
+        assert_eq!(c.wheel_state(0).unwrap().contact_body, Some(plank));
+        w.capture_snapshot(&mut snap);
+        w.restore_snapshot(&snap).unwrap();
+    };
+    for _ in 0..64 {
+        run()
+    }
+    let before = COUNTER.counts();
+    for _ in 0..64 {
+        run()
     }
     assert_eq!(COUNTER.counts(), before);
 }

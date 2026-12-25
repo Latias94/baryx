@@ -134,9 +134,11 @@ fn probe_and_vehicle_digests_agree_across_backends_and_workers() {
             .collect::<Vec<_>>()
     };
     let scalar = run(SimdMode::Scalar4, 1);
-    assert_eq!(run(SimdMode::Wide4, 4), scalar);
-    #[cfg(target_arch = "x86_64")]
-    assert_eq!(run(SimdMode::Avx2, 16), scalar);
+    for workers in 1..=16 {
+        assert_eq!(run(SimdMode::Wide4, workers), scalar);
+        #[cfg(target_arch = "x86_64")]
+        assert_eq!(run(SimdMode::Avx2, workers), scalar);
+    }
 }
 
 #[cfg(feature = "f64-world")]
@@ -172,6 +174,11 @@ fn f64_vehicle_preserves_local_travel_and_replays_at_fifty_kilometres() {
             3.0e-5,
         );
 
+        let mut registry = CustomConstraintRegistry3d::new();
+        car.register_codec(&mut registry).unwrap();
+        let mut bytes = Vec::new();
+        w.encode_binary_state_with_registry(&mut bytes, &registry)
+            .unwrap();
         let mut snap = World3dF64Snapshot::default();
         w.capture_snapshot(&mut snap);
         let run = |w: &mut World3dF64, car: &mut VehicleController3d<DVec3>| {
@@ -181,6 +188,9 @@ fn f64_vehicle_preserves_local_travel_and_replays_at_fifty_kilometres() {
             (digest(w), car.wheel_state(0).unwrap())
         };
         let first = run(&mut w, &mut car);
+        w.decode_binary_state_with_registry(&bytes, &registry)
+            .unwrap();
+        assert_eq!(run(&mut w, &mut car), first);
         w.restore_snapshot(&snap).unwrap();
         assert_eq!(car.wheel_state(0).unwrap(), wheel);
         assert_eq!(run(&mut w, &mut car), first);
@@ -244,6 +254,8 @@ fn final_checkpoint_includes_this_ticks_wheel_loads() {
     let load = car.wheel_state(0).unwrap().suspension_force;
     assert!(load > 0.);
     w.step(DT).unwrap();
+    let load = car.wheel_state(0).unwrap().suspension_force;
+    assert!(load > 0.);
     let expected = w.last_determinism_log().entries().to_vec();
     assert_eq!(
         expected.last().unwrap().stage,

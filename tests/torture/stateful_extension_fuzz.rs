@@ -718,14 +718,24 @@ fn run_extension_fuzz_seed(seed: u64, ops: usize) {
             // 14: BARYXWLD in-place roundtrip checkpoint + byte-identical re-encode.
             14 => {
                 let mut bytes = Vec::new();
-                world.encode_binary_state(&mut bytes).unwrap();
+                let mut registry = baryx::d3::CustomConstraintRegistry3d::new();
+                car.register_codec(&mut registry).unwrap();
+                bike.register_codec(&mut registry).unwrap();
+                tank.register_codec(&mut registry).unwrap();
+                world
+                    .encode_binary_state_with_registry(&mut bytes, &registry)
+                    .unwrap();
                 let before = (
                     world.state_digest(DigestMode::ExactInternal).unwrap(),
                     softbody.state_digest(),
                 );
-                world.decode_binary_state(&bytes).unwrap();
+                world
+                    .decode_binary_state_with_registry(&bytes, &registry)
+                    .unwrap();
                 let mut reencoded = Vec::new();
-                world.encode_binary_state(&mut reencoded).unwrap();
+                world
+                    .encode_binary_state_with_registry(&mut reencoded, &registry)
+                    .unwrap();
                 assert_eq!(
                     reencoded, bytes,
                     "seed={seed} op={op}: BARYXWLD re-encode mismatch"

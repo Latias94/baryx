@@ -142,7 +142,8 @@ fn hard_landings_compress_the_bump_stops_and_recover_ride_height() {
             car.step(&mut w, DT, VehicleInput::default()).unwrap();
             let wheel = car.wheel_state(0).unwrap();
             hit_bump_stop |= wheel.grounded
-                && wheel.compression > suspension.rest_length - suspension.min_length;
+                && wheel.suspension_length <= suspension.min_length + 1e-4
+                || wheel.bump_impulse > 0.;
             assert!(position(&w, &car).y > 0.2, "{mode:?}");
             assert!(velocity(&w, &car).y < 3.0, "{mode:?}");
         }
@@ -297,8 +298,7 @@ fn service_brakes_cancel_pending_lateral_force() {
     let mut w = world();
     floor(&mut w);
     let mut chassis = BodyDesc3d::dynamic_at(Vec3::Y * RIDE);
-    // Isolate static friction from suspension roll and require the trial to
-    // use the same substep damping as the committed force.
+    // Isolate static friction from suspension roll during damped substeps.
     chassis.fixed_rotation = true;
     chassis.linear_damping = 0.4;
     let mut car = car(&mut w, chassis, settings(WheelProbeMode::Raycast));

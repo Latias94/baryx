@@ -1,0 +1,608 @@
+//! Ordered vehicle blocks. The extension owns tick-boundary state, including
+//! prepared contacts. Only the host row cache survives between solves here.
+use crate::{
+    Result, VehicleDesc3d,
+    desc::MAX_WHEELS,
+    drivetrain::Drivetrain,
+    mobility::Motion,
+    patch::{Patch, budget, ellipse},
+    require,
+    state::{Controls, Frame, SharedState},
+};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
+use baryx_3d::{
+    BodyId, ConstraintStageContext, CustomConstraintRegistry3d, DecodedConstraint3d,
+    UserConstraint, UserConstraint3d, UserConstraintCodec3d, Vec3, World3dCore, WorldPos3,
+};
+use baryx_foundation::{
+    hash::CanonicalHasher,
+    math::{Vec2, abs_f32, atan2, clamp_f32, max_f32, max_zero_f32, sin_cos},
+};
+use core::{
+    any::Any,
+    sync::atomic::{AtomicU32, Ordering},
+};
+
+const BATCH: usize = 14;
+const STRIDE: usize = 4;
+// Roll, three linear pivot/gravity components, and cone.
+const BODY_ROWS: usize = 5;
+
+#[derive(Clone)]
+pub(crate) struct Binding<P> {
+    pub shared: Arc<SharedState<P>>,
+    pub chassis: BodyId,
+    pub desc: Arc<VehicleDesc3d>,
+    pub drive: Drivetrain,
+    pub tracks: bool,
+}
+impl<P: WorldPos3 + 'static> Binding<P> {
+    pub fn install(&self, w: &mut World3dCore<P>) -> Result {
+        for first in (0..self.desc.wheels.len()).step_by(BATCH) {
+            w.register_user_constraint(self.block(first))?;
+        }
+        Ok(())
+    }
+    pub fn register(&self, r: &mut CustomConstraintRegistry3d) -> Result {
+        r.register(self.clone())
+    }
+    fn block(&self, first: usize) -> VehicleConstraint<P> {
+        VehicleConstraint {
+            binding: self.clone(),
+            first,
+            end: (first + BATCH).min(self.desc.wheels.len()),
+            work: Box::new(Work {
+                frame: Frame::new(self.desc.engine.idle_rpm),
+                drive: self.drive,
+                patches: [Patch::default(); MAX_WHEELS],
+                velocity: [0.; 64],
+                support: [0; MAX_WHEELS],
+                live: AtomicU32::new(0),
+                active: false,
+            }),
+        }
+    }
+}
+// A receiving controller supplies its own local binding. The model fingerprint
+// is verified before any detached block may refer to the receiving extension.
+impl<P: WorldPos3 + 'static> UserConstraintCodec3d for Binding<P> {
+    fn codec_id(&self) -> u32 {
+        self.shared.id
+    }
+    fn schema_version(&self) -> u32 {
+        u32::from_le_bytes(*b"VEH2")
+    }
+    fn validate_payload(&self, b: &[u8]) -> Result {
+        require(
+            b.len() == 33
+                && b[..32] == self.shared.config
+                && usize::from(b[32]) < self.desc.wheels.len()
+                && usize::from(b[32]).is_multiple_of(BATCH),
+        )
+    }
+    fn encode_payload(&self, object: &dyn Any, out: &mut Vec<u8>) -> Result<bool> {
+        let Some(v) = object.downcast_ref::<VehicleConstraint<P>>() else {
+            return Ok(false);
+        };
+        if !Arc::ptr_eq(&self.shared, &v.binding.shared) {
+            return Ok(false);
+        }
+        out.extend_from_slice(&self.shared.config);
+        out.push(v.first as u8);
+        Ok(true)
+    }
+    fn decode_payload(&self, bodies: &[BodyId], b: &[u8]) -> Result<DecodedConstraint3d> {
+        self.validate_payload(b)?;
+        require(bodies == [self.chassis])?;
+        Ok(DecodedConstraint3d::new(self.block(usize::from(b[32]))))
+    }
+}
+struct Work<P> {
+    frame: Frame<P>,
+    drive: Drivetrain,
+    patches: [Patch; MAX_WHEELS],
+    velocity: [f32; 64],
+    support: [usize; MAX_WHEELS],
+    // The host filters stale dynamic IDs between probing and island binding.
+    // Its Jacobian visits identify the actual participants before solve_rows.
+    live: AtomicU32,
+    active: bool,
+}
+struct VehicleConstraint<P> {
+    binding: Binding<P>,
+    first: usize,
+    end: usize,
+    work: Box<Work<P>>,
+}
+impl<P: WorldPos3 + 'static> Clone for VehicleConstraint<P> {
+    fn clone(&self) -> Self {
+        self.binding.block(self.first)
+    }
+    fn clone_from(&mut self, src: &Self) {
+        self.binding = src.binding.clone();
+        self.first = src.first;
+        self.end = src.end;
+        self.work.active = false;
+    }
+}
+impl<P: WorldPos3 + 'static> UserConstraint3d for VehicleConstraint<P> {
+    fn row_count(&self) -> usize {
+        self.base() + if self.first == 0 { BODY_ROWS } else { 0 }
+    }
+    fn block_order(&self) -> u32 {
+        self.binding.shared.id
+    }
+    fn prevents_sleep(&self) -> bool {
+        let Ok(f) = self.binding.shared.load() else {
+            return true;
+        };
+        f.setup.drive_active > 0.
+            || f.shift_time > 0.
+            || f.drivetrain.engine_rpm > self.binding.desc.engine.idle_rpm + 1.
+            || f.wheels[..self.binding.desc.wheels.len()]
+                .iter()
+                .any(|w| abs_f32(w.angular_velocity) > 0.17)
+    }
+    fn dynamic_support_bodies(&self, out: &mut Vec<BodyId>) {
+        // All batches share one island and time grid, even with split terrain.
+        if let Ok(f) = self.binding.shared.load() {
+            for (c, w) in f
+                .corners
+                .iter()
+                .zip(f.wheels)
+                .take(self.binding.desc.wheels.len())
+            {
+                if c.dynamic > 0.
+                    && let Some(id) = w.contact_body
+                    && !out.contains(&id)
+                {
+                    out.push(id);
+                }
+            }
+        }
+    }
+    fn jacobian(&self, row: usize, body: BodyId) -> (Vec3, Vec3) {
+        let zero = (Vec3::ZERO, Vec3::ZERO);
+        if !self.work.active {
+            return zero;
+        }
+        let chassis = body == self.binding.chassis;
+        let f = &self.work.frame;
+        if row >= self.base() {
+            return if !chassis {
+                zero
+            } else {
+                match row - self.base() {
+                    0 => (Vec3::ZERO, f.setup.roll_axis),
+                    1 => (Vec3::X, Vec3::ZERO),
+                    2 => (Vec3::Y, Vec3::ZERO),
+                    3 => (Vec3::Z, Vec3::ZERO),
+                    _ => (Vec3::ZERO, f.setup.cone_axis),
+                }
+            };
+        }
+        let i = self.first + row / STRIDE;
+        let c = f.corners[i];
+        let w = f.wheels[i];
+        if !w.grounded || (!chassis && w.contact_body != Some(body)) {
+            return zero;
+        }
+        if !chassis && row.is_multiple_of(STRIDE) {
+            self.work.live.fetch_or(1 << i, Ordering::Relaxed);
+        }
+        let n = match row % STRIDE {
+            0 | 1 => w.contact_normal,
+            2 => c.forward,
+            _ => c.right,
+        };
+        if chassis {
+            (n, c.arm.cross(n))
+        } else {
+            (-n, c.ground_arm.cross(-n))
+        }
+    }
+    fn row_velocity(&mut self, i: usize, v: f32) {
+        self.work.velocity[i] = v;
+    }
+    fn encode_deterministic(&self, h: &mut CanonicalHasher) -> Result {
+        h.push_u32(self.binding.shared.id);
+        h.push_u32(self.first as u32);
+        Ok(())
+    }
+}
+impl<P: WorldPos3 + 'static> UserConstraint for VehicleConstraint<P> {
+    fn bodies(&self) -> &[BodyId] {
+        core::slice::from_ref(&self.binding.chassis)
+    }
+    fn prepare_step(&mut self, ctx: &mut ConstraintStageContext<'_>) {
+        self.work.active = false;
+        let Ok(f) = self.binding.shared.load() else {
+            ctx.rows_mut()[0].bias = f32::NAN;
+            return;
+        };
+        if f.prepared_tick != Some(ctx.step) || f.setup.dt <= 0. {
+            ctx.rows_mut().fill(Default::default());
+            return;
+        }
+        self.work.active = true;
+        *self.work.live.get_mut() = 0;
+        self.work.frame = f;
+        self.work.drive = self.binding.drive;
+        self.work
+            .import_spin(self.binding.tracks, self.binding.desc.wheels.len());
+        for i in self.first..self.end {
+            let f = &self.work.frame;
+            let c = f.corners[i];
+            let w = f.wheels[i];
+            let r = if self.binding.tracks {
+                1.
+            } else {
+                self.binding.desc.wheels[i].radius
+            };
+            self.work.patches[i] = Patch::new(
+                c,
+                f.setup.chassis,
+                w.contact_normal,
+                r,
+                self.work.drive.wheel(i).inertia,
+            );
+            self.work.support[i] = (self.first..i)
+                .find(|&j| f.wheels[j].contact_body == w.contact_body)
+                .unwrap_or(i);
+        }
+    }
+    fn prepare_substep(&mut self, ctx: &mut ConstraintStageContext<'_>) {
+        if !self.work.active {
+            return;
+        }
+        let step = ctx.substep;
+        let rows = ctx.rows_mut();
+        for (k, i) in (self.first..self.end).enumerate() {
+            let p = &mut self.work.patches[i];
+            let w = self.work.frame.wheels[i];
+            let c = self.work.frame.corners[i];
+            let row = &mut rows[k * STRIDE..][..STRIDE];
+            if !w.grounded || (step == 0 && (c.warm == 0. || c.dynamic > 0.)) {
+                row.fill(Default::default());
+            }
+            // Never replay impact, motor or brake impulses. Only the persistent
+            // spring and projected passive lateral impulse are safe to seed.
+            row[1].impulse = 0.;
+            row[2].impulse = 0.;
+            row[3].impulse = ellipse(
+                Vec2::new(0., row[3].impulse),
+                budget(w.grip, row[0].impulse),
+            )
+            .y;
+            p.spring = 0.;
+            p.stop = 0.;
+            p.tire = Vec2::ZERO;
+        }
+        rows[self.base()..].fill(Default::default());
+    }
+    fn warm_start(&mut self, ctx: &mut ConstraintStageContext<'_>) {
+        if !self.work.active {
+            return;
+        }
+        for (k, i) in (self.first..self.end).enumerate() {
+            let p = &mut self.work.patches[i];
+            p.spring = ctx.rows()[k * STRIDE].impulse;
+            p.tire.y = ctx.rows()[k * STRIDE + 3].impulse;
+        }
+    }
+    fn solve_rows(&mut self, ctx: &mut ConstraintStageContext<'_>) {
+        if self.work.active && self.solve(ctx).is_err() {
+            ctx.rows_mut()[0].bias = f32::NAN;
+        }
+    }
+    fn store_impulses(&mut self, ctx: &ConstraintStageContext<'_>) {
+        if !self.work.active {
+            return;
+        }
+        let dt = self.work.frame.setup.dt;
+        let final_step = (ctx.substep as f32 + 1.5) * ctx.h > dt;
+        for i in self.first..self.end {
+            let p = &mut self.work.patches[i];
+            let c = self.work.frame.corners[i];
+            if c.alignment > 0. {
+                p.travel += p.normal_speed * ctx.h / c.alignment;
+            }
+            p.total_stop += p.stop;
+            p.total += Vec3::new(p.tire.x, p.normal(), p.tire.y);
+        }
+        if !final_step {
+            return;
+        }
+        if self.split()
+            && let Ok(f) = self.binding.shared.load()
+        {
+            self.work.frame = f;
+        }
+        let base = self.base();
+        let frame = &mut self.work.frame;
+        for i in self.first..self.end {
+            let p = self.work.patches[i];
+            let w = &mut frame.wheels[i];
+            let d = self.binding.desc.wheels[i];
+            // export_spin already wrote all shared axes after the last solve.
+            w.bump_impulse = p.total_stop;
+            let angle = w.spin_angle + w.angular_velocity * dt;
+            w.spin_angle = if abs_f32(angle) > core::f32::consts::PI {
+                let (s, c) = sin_cos(angle);
+                atan2(s, c)
+            } else {
+                angle
+            };
+            if w.grounded {
+                let speed = w.angular_velocity * d.radius;
+                let reference = max_f32(abs_f32(p.speed.x), d.tire.static_speed);
+                w.longitudinal_slip = (speed - p.speed.x) / max_f32(reference, abs_f32(speed));
+                w.lateral_slip = atan2(p.speed.y, reference);
+                w.suspension_force = p.total.y / dt;
+                let j = ellipse(
+                    Vec2::new(p.total.x / dt, p.total.z / dt),
+                    budget(w.grip, w.suspension_force),
+                );
+                w.longitudinal_force = j.x;
+                w.lateral_force = j.y;
+            }
+        }
+        if self.first == 0
+            && let Controls::Motorcycle(_, ref mut lean) = frame.controls
+        {
+            lean.active = frame.setup.lean_limit > 0.
+                && self.work.patches[..2].iter().all(|p| p.normal() > 0.);
+            lean.torque = ctx.rows()[base].impulse / ctx.h;
+        }
+        self.binding.shared.store(frame);
+    }
+}
+impl<P: WorldPos3> Work<P> {
+    fn import_spin(&mut self, tracks: bool, n: usize) {
+        let f = &self.frame;
+        for i in 0..n {
+            let axis = self.drive.wheel_mut(i);
+            axis.angular_velocity = if tracks {
+                if i < n / 2 {
+                    f.setup.belt_left
+                } else {
+                    f.setup.belt_right
+                }
+            } else {
+                f.wheels[i].angular_velocity
+            };
+            axis.limit = f.corners[i].brake;
+            axis.impulse = f.corners[i].brake_used;
+        }
+    }
+    fn export_spin(&mut self, desc: &VehicleDesc3d, tracks: bool) {
+        let n = desc.wheels.len();
+        if tracks {
+            self.frame.setup.belt_left = self.drive.wheel(0).angular_velocity;
+            self.frame.setup.belt_right = self.drive.wheel(n / 2).angular_velocity;
+        }
+        for (i, d) in desc.wheels.iter().enumerate() {
+            let axis = self.drive.wheel(i);
+            self.frame.wheels[i].angular_velocity = if tracks {
+                axis.angular_velocity / d.radius
+            } else {
+                axis.angular_velocity
+            };
+            self.frame.corners[i].brake_used = axis.impulse;
+        }
+    }
+}
+impl<P: WorldPos3 + 'static> VehicleConstraint<P> {
+    fn base(&self) -> usize {
+        (self.end - self.first) * STRIDE
+    }
+    fn split(&self) -> bool {
+        self.binding.desc.wheels.len() > BATCH
+    }
+    fn solve(&mut self, ctx: &mut ConstraintStageContext<'_>) -> Result {
+        let base = self.base();
+        let split = self.split();
+        let desc = &self.binding.desc;
+        let n = desc.wheels.len();
+        let tracks = self.binding.tracks;
+        let work = &mut *self.work;
+        if split {
+            work.frame = self.binding.shared.load()?;
+            work.import_spin(tracks, n);
+        }
+        let live = *work.live.get_mut();
+        for i in self.first..self.end {
+            if work.frame.corners[i].dynamic > 0. && live & (1 << i) == 0 {
+                let wheel = &mut work.frame.wheels[i];
+                *wheel = crate::WheelState3d {
+                    angular_velocity: wheel.angular_velocity,
+                    spin_angle: wheel.spin_angle,
+                    steer_angle: wheel.steer_angle,
+                    world_wheel_transform: wheel.world_wheel_transform,
+                    suspension_length: desc.wheels[i].suspension.max_length,
+                    ..Default::default()
+                };
+                work.frame.corners[i] = Default::default();
+            }
+        }
+        let f = &work.frame;
+        let setup = f.setup;
+        let mass = setup.chassis;
+        let push = ctx.use_bias;
+        let h = ctx.h;
+        let rows = ctx.rows_mut();
+        let mut chassis = Motion::default();
+        let mut supports = [Motion::default(); MAX_WHEELS];
+        let mut transfer = [0.; MAX_WHEELS];
+
+        // In-block PGS updates use the current host Jv. Accumulate only this
+        // pass's changes locally, then let the host scatter the row deltas.
+        for sweep in 0..6 {
+            for bar in &desc.anti_roll_bars {
+                let (l, r) = (bar.left, bar.right);
+                let a = f.corners[l];
+                let b = f.corners[r];
+                if !f.wheels[l].grounded || !f.wheels[r].grounded {
+                    continue;
+                }
+                let diff = |i: usize| {
+                    let p = work.patches[i];
+                    let c = f.corners[i];
+                    c.compression - p.travel - h * p.normal_speed / c.alignment
+                };
+                let inverse = work.patches[l].normal_inverse + work.patches[r].normal_inverse;
+                let rate = bar.stiffness / (1. + bar.stiffness * h * h * inverse);
+                let t = clamp_f32(
+                    rate * (diff(l) - diff(r)),
+                    -max_zero_f32(a.load),
+                    max_zero_f32(b.load),
+                );
+                transfer[l] = t;
+                transfer[r] = -t;
+            }
+            let mut pivot = Vec3::ZERO;
+            let mut load = 0.;
+            for (k, i) in (self.first..self.end).enumerate() {
+                let wheel = f.wheels[i];
+                if !wheel.grounded {
+                    continue;
+                }
+                let c = f.corners[i];
+                let normal = wheel.contact_normal;
+                let ground = &mut supports[work.support[i]];
+                let speed = work.velocity[k * STRIDE]
+                    + normal.dot(chassis.at(c.arm) - ground.at(c.ground_arm) - c.prescribed);
+                let p = &mut work.patches[i];
+                let j = normal
+                    * p.suspension(
+                        c,
+                        speed,
+                        transfer[i],
+                        h,
+                        push,
+                        setup.push_limit,
+                        desc.wheels[i].suspension.bump_stop_compliance,
+                    );
+                chassis.add(mass, c.arm, j);
+                ground.add(c.ground, c.ground_arm, -j);
+                pivot += c.arm * p.normal();
+                load += p.normal();
+            }
+            if self.first == 0 {
+                let roll = setup.roll_axis;
+                let inertia = mass.angular.mul_vec3(roll);
+                let mobility = roll.dot(inertia);
+                let old = rows[base].impulse;
+                let rate = work.velocity[base] + roll.dot(chassis.w) - mobility * old;
+                let limit =
+                    if setup.lean_limit > 0. && work.patches[..2].iter().all(|p| p.normal() > 0.) {
+                        setup.lean_limit * h
+                    } else {
+                        0.
+                    };
+                let j = clamp_f32(
+                    (setup.lean_spring - setup.lean_damping * rate) * h
+                        / (1. + setup.lean_damping * h * mobility),
+                    -limit,
+                    limit,
+                );
+                rows[base].impulse = j;
+                chassis.w += inertia * (j - old);
+                // Cancel the roll-induced motion of the loaded contact line.
+                let dv = if load > 0. {
+                    setup.gravity_delta * h - (inertia * j).cross(pivot * (1. / load))
+                } else {
+                    setup.gravity_delta * h
+                };
+                for (index, (delta, inv, axis)) in [
+                    (dv.x, mass.linear.x, Vec3::X),
+                    (dv.y, mass.linear.y, Vec3::Y),
+                    (dv.z, mass.linear.z, Vec3::Z),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let row = &mut rows[base + 1 + index];
+                    let next = if inv > 0. { delta / inv } else { 0. };
+                    chassis.v += axis * ((next - row.impulse) * inv);
+                    row.impulse = next;
+                }
+                let axis = setup.cone_axis;
+                let inv = mass.angular.mul_vec3(axis);
+                let k = axis.dot(inv);
+                if k > 0. {
+                    let row = &mut rows[base + 4];
+                    let target = if push {
+                        baryx_foundation::math::min_f32(setup.cone_error * 0.25 / h, 4.)
+                    } else {
+                        0.
+                    };
+                    let next = max_zero_f32(
+                        row.impulse + (target - work.velocity[base + 4] - axis.dot(chassis.w)) / k,
+                    );
+                    chassis.w += inv * (next - row.impulse);
+                    row.impulse = next;
+                }
+            }
+            for ordinal in 0..self.end - self.first {
+                let k = if sweep % 2 == 0 {
+                    ordinal
+                } else {
+                    self.end - self.first - 1 - ordinal
+                };
+                let i = self.first + k;
+                let w = f.wheels[i];
+                if !w.grounded {
+                    continue;
+                }
+                let c = f.corners[i];
+                let ground = &mut supports[work.support[i]];
+                let delta = chassis.at(c.arm) - ground.at(c.ground_arm) - c.prescribed;
+                let velocity = Vec2::new(
+                    work.velocity[k * STRIDE + 2] + delta.dot(c.forward),
+                    work.velocity[k * STRIDE + 3] + delta.dot(c.right),
+                );
+                let p = &mut work.patches[i];
+                let d = desc.wheels[i];
+                let change = p.solve_tire(
+                    velocity,
+                    d,
+                    work.drive.wheel_mut(i),
+                    if tracks { 1. } else { d.radius },
+                    budget(w.grip, p.normal()),
+                )?;
+                let j = c.forward * change.x + c.right * change.y;
+                chassis.add(mass, c.arm, j);
+                ground.add(c.ground, c.ground_arm, -j);
+                if tracks {
+                    work.drive
+                        .sync(n / 2, [setup.shaft_left, setup.shaft_right]);
+                }
+            }
+        }
+        for (k, i) in (self.first..self.end).enumerate() {
+            let p = &mut work.patches[i];
+            let c = f.corners[i];
+            if !f.wheels[i].grounded {
+                continue;
+            }
+            let v = chassis.at(c.arm) - supports[work.support[i]].at(c.ground_arm) - c.prescribed;
+            p.speed = Vec2::new(
+                work.velocity[k * STRIDE + 2] + v.dot(c.forward),
+                work.velocity[k * STRIDE + 3] + v.dot(c.right),
+            );
+            p.normal_speed = work.velocity[k * STRIDE] + v.dot(f.wheels[i].contact_normal);
+            for (row, j) in rows[k * STRIDE..]
+                .iter_mut()
+                .zip([p.spring, p.stop, p.tire.x, p.tire.y])
+            {
+                row.impulse = j;
+            }
+        }
+        work.export_spin(desc, tracks);
+        if split {
+            self.binding.shared.store(&work.frame);
+        }
+        Ok(())
+    }
+}
