@@ -833,10 +833,34 @@ struct PaddedAtomicBool(AtomicBool);
 #[cfg(feature = "std")]
 #[repr(align(64))]
 #[derive(Default)]
-struct BarrierPark {
+pub(crate) struct BarrierPark {
     parked: AtomicUsize,
     lock: std::sync::Mutex<()>,
     wake: std::sync::Condvar,
+}
+
+#[cfg(feature = "std")]
+impl BarrierPark {
+    /// Pre-initializes lazily-boxed OS synchronization primitives (e.g., macOS `OnceBox`
+    /// `pthread_mutex_t` / `pthread_cond_t`) so steady-state steps never allocate on park/wake.
+    pub(crate) fn warm(&self) {
+        let _guard = self
+            .lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.wake.notify_all();
+    }
+
+    #[inline(always)]
+    fn wake_if_parked(&self) {
+        if self.parked.load(Ordering::SeqCst) != 0 {
+            let _guard = self
+                .lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.wake.notify_all();
+        }
+    }
 }
 
 #[derive(Default)]
@@ -844,23 +868,6 @@ struct BarrierSlot {
     next: PaddedAtomicUsize,
     arrived: PaddedAtomicUsize,
     sense: PaddedAtomicBool,
-    #[cfg(feature = "std")]
-    park: BarrierPark,
-}
-
-impl BarrierSlot {
-    #[cfg(feature = "std")]
-    #[inline(always)]
-    fn wake_if_parked(&self) {
-        if self.park.parked.load(Ordering::SeqCst) != 0 {
-            let _guard = self
-                .park
-                .lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            self.park.wake.notify_all();
-        }
-    }
 }
 
 struct GangShared<T, U, A, B, C, E> {
@@ -877,11 +884,13 @@ struct GangShared<T, U, A, B, C, E> {
 }
 
 impl<T, U, A, B, C, E> GangShared<T, U, A, B, C, E> {
-    fn abort(&self) {
+    fn abort(&self, #[cfg(feature = "std")] parks: Option<&[BarrierPark; 2]>) {
         self.aborted.store(true, Ordering::SeqCst);
         #[cfg(feature = "std")]
-        for slot in &self.barriers {
-            slot.wake_if_parked();
+        if let Some(parks) = parks {
+            for park in parks {
+                park.wake_if_parked();
+            }
         }
     }
 }
@@ -909,6 +918,8 @@ enum GangMode<'a> {
 /// coalesced serial stage primitives with zero `unsafe` required in caller crates.
 pub struct GangWorker<'a, T, U, A, B, C, E> {
     shared: &'a GangShared<T, U, A, B, C, E>,
+    #[cfg(feature = "std")]
+    parks: Option<&'a [BarrierPark; 2]>,
     mode: GangMode<'a>,
     worker_id: usize,
     phase: usize,
@@ -925,6 +936,9 @@ where
     C: Send,
 {
     fn abort(&self) {
+        #[cfg(feature = "std")]
+        self.shared.abort(self.parks);
+        #[cfg(not(feature = "std"))]
         self.shared.abort();
     }
 
@@ -942,7 +956,9 @@ where
             slot.next.0.store(0, Ordering::Relaxed);
             slot.sense.0.store(my_sense, Ordering::SeqCst);
             #[cfg(feature = "std")]
-            slot.wake_if_parked();
+            if let Some(parks) = self.parks {
+                parks[idx].wake_if_parked();
+            }
             !self.shared.aborted.load(Ordering::Acquire)
         } else {
             let max_spins = if cfg!(miri) { 0u32 } else { 8192u32 };
@@ -957,26 +973,24 @@ where
                     continue;
                 }
                 #[cfg(feature = "std")]
-                {
-                    let mut guard = slot
-                        .park
+                if let Some(parks) = self.parks {
+                    let park = &parks[idx];
+                    let mut guard = park
                         .lock
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    slot.park.parked.fetch_add(1, Ordering::SeqCst);
+                    park.parked.fetch_add(1, Ordering::SeqCst);
                     while slot.sense.0.load(Ordering::SeqCst) != my_sense
                         && !self.shared.aborted.load(Ordering::SeqCst)
                     {
-                        guard = slot
-                            .park
+                        guard = park
                             .wake
                             .wait(guard)
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
                     }
-                    slot.park.parked.fetch_sub(1, Ordering::SeqCst);
+                    park.parked.fetch_sub(1, Ordering::SeqCst);
                     break;
                 }
-                #[cfg(not(feature = "std"))]
                 core::hint::spin_loop();
             }
             !self.shared.aborted.load(Ordering::Acquire)
@@ -1479,6 +1493,8 @@ where
         let _fp = DeterministicFpGuard::enter();
         let mut gang = GangWorker {
             shared: &shared,
+            #[cfg(feature = "std")]
+            parks: None,
             mode: GangMode::Inline,
             worker_id: 0,
             phase: 0,
@@ -1489,11 +1505,15 @@ where
     }
     #[cfg(feature = "std")]
     {
-        struct AbortOnUnwind<'a, T, U, A, B, C, E>(&'a GangShared<T, U, A, B, C, E>, bool);
+        struct AbortOnUnwind<'a, T, U, A, B, C, E>(
+            &'a GangShared<T, U, A, B, C, E>,
+            &'a [BarrierPark; 2],
+            bool,
+        );
         impl<T, U, A, B, C, E> Drop for AbortOnUnwind<'_, T, U, A, B, C, E> {
             fn drop(&mut self) {
-                if self.1 {
-                    self.0.abort();
+                if self.2 {
+                    self.0.abort(Some(self.1));
                 }
             }
         }
@@ -1513,15 +1533,21 @@ where
         let result_slot = ResultSlot(UnsafeCell::new(Ok(())));
 
         scheduler.scope_workers(TaskKind::SolverGang, workers, &|worker_id| {
-            if resident::active_gang_workers() != workers {
+            let (active_workers, parks_ptr) = resident::active_gang();
+            if active_workers != workers || parks_ptr.is_null() {
                 return;
             }
+            // SAFETY: `parks_ptr` points to `resident::Shared::gang_parks` on the currently
+            // active `ResidentThreadPool`, which remains alive and exclusively dispatched for
+            // the entire duration of this `scope_workers` callback.
+            let parks = unsafe { &*parks_ptr };
             if worker_id == 0 {
                 ran_persistent.store(true, Ordering::Relaxed);
             }
-            let mut guard = AbortOnUnwind(&shared, true);
+            let mut guard = AbortOnUnwind(&shared, parks, true);
             let mut gang = GangWorker {
                 shared: &shared,
+                parks: Some(parks),
                 mode: GangMode::Persistent,
                 worker_id,
                 phase: 0,
@@ -1530,7 +1556,7 @@ where
             };
             let res = body(&mut gang);
             if res.is_err() {
-                shared.abort();
+                shared.abort(Some(parks));
             } else {
                 // Ensure any trailing serial work on worker 0 completes before gang exit.
                 gang.flush_serial();
@@ -1541,7 +1567,7 @@ where
                     result_slot.write(res);
                 }
             }
-            guard.1 = false;
+            guard.2 = false;
         });
         if ran_persistent.load(Ordering::Relaxed) {
             return result_slot.0.into_inner();
@@ -1549,6 +1575,8 @@ where
     }
     let mut gang = GangWorker {
         shared: &shared,
+        #[cfg(feature = "std")]
+        parks: None,
         mode: GangMode::Fallback(scheduler),
         worker_id: 0,
         phase: 0,
@@ -1562,7 +1590,7 @@ where
 // private together so safe callers cannot retain a callback or forge a completion.
 #[cfg(feature = "std")]
 pub(crate) mod resident {
-    use super::DeterministicFpGuard;
+    use super::{BarrierPark, DeterministicFpGuard};
     use alloc::{boxed::Box, sync::Arc, vec::Vec};
     use std::{
         panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
@@ -1584,15 +1612,16 @@ pub(crate) mod resident {
         sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     };
     std::thread_local! {
-        static ACTIVE_GANG: Cell<usize> = const { Cell::new(0) };
+        static ACTIVE_GANG: Cell<(usize, *const [BarrierPark; 2])> =
+            const { Cell::new((0, core::ptr::null())) };
     }
-    struct GangGuard(usize);
+    struct GangGuard((usize, *const [BarrierPark; 2]));
     impl Drop for GangGuard {
         fn drop(&mut self) {
             ACTIVE_GANG.with(|c| c.set(self.0));
         }
     }
-    pub(crate) fn active_gang_workers() -> usize {
+    pub(crate) fn active_gang() -> (usize, *const [BarrierPark; 2]) {
         ACTIVE_GANG.with(Cell::get)
     }
 
@@ -1608,6 +1637,10 @@ pub(crate) mod resident {
         wake: Condvar,
     }
     impl Signal {
+        fn warm(&self) {
+            let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+            self.wake.notify_all();
+        }
         fn notify(&self) {
             if self.parked.load(Ordering::SeqCst) != 0 {
                 let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1641,6 +1674,7 @@ pub(crate) mod resident {
     struct Shared {
         // Short dispatches signal and join only participating helpers.
         ready: [Signal; super::MAX_WORKERS],
+        gang_parks: [BarrierPark; 2],
         booted: Signal,
         remaining: Signal,
         shutdown: AtomicBool,
@@ -1668,12 +1702,12 @@ pub(crate) mod resident {
             // SAFETY: The dispatcher's stack borrow survives the join, including unwind.
             let callback = unsafe { &*job.callback };
             let _fp = DeterministicFpGuard::enter();
-            let gang_size = if job.stride > 1 && job.count == job.stride {
-                job.stride
+            let gang_ctx = if job.stride > 1 && job.count == job.stride {
+                (job.stride, &shared.gang_parks as *const [BarrierPark; 2])
             } else {
-                0
+                (0, core::ptr::null())
             };
-            let _gang = GangGuard(ACTIVE_GANG.with(|c| c.replace(gang_size)));
+            let _gang = GangGuard(ACTIVE_GANG.with(|c| c.replace(gang_ctx)));
             for i in (worker..job.count).step_by(job.stride) {
                 callback(i);
             }
@@ -1719,6 +1753,19 @@ pub(crate) mod resident {
         pub(crate) fn new(count: usize) -> Self {
             let count = count.clamp(1, super::MAX_WORKERS);
             let shared = Arc::new(Shared::default());
+            // Pre-initialize all resident OS mutex/condvar boxes (e.g., macOS OnceBox)
+            // before returning so steady-state solver steps never allocate on contention.
+            for park in &shared.gang_parks {
+                park.warm();
+            }
+            shared.remaining.warm();
+            for ready in &shared.ready[1..count] {
+                ready.warm();
+            }
+            let dispatch = Mutex::new(());
+            {
+                let _g = dispatch.lock().unwrap_or_else(PoisonError::into_inner);
+            }
             let mut threads = Vec::with_capacity(count);
             for worker in 1..count {
                 let shared = shared.clone();
@@ -1734,7 +1781,7 @@ pub(crate) mod resident {
             Self {
                 threads,
                 shared,
-                dispatch: Mutex::new(()),
+                dispatch,
             }
         }
         pub(crate) fn count(&self) -> usize {
