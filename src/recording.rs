@@ -86,7 +86,7 @@ fn validate_note(note: Option<&str>) -> Result<Option<String>, PhysicsError> {
 #[cfg(feature = "2d")]
 mod d2_rec {
     use super::*;
-    use baryx_2d::{World2d, World2dSnapshot, WorldStateDiff2d, diff_world_state_2d};
+    use baryx_2d::{World2d, WorldStateDiff2d, diff_world_state_2d};
     use baryx_core::scheduler::InlineScheduler;
 
     /// Records `World2d` ticks into a BLAKE3-authenticated `BARYXREC` v1 stream.
@@ -94,7 +94,6 @@ mod d2_rec {
     pub struct WorldRecorder2d {
         archive: RecordingArchive,
         keyframe_interval: u64,
-        scratch_snapshot: World2dSnapshot,
     }
 
     impl WorldRecorder2d {
@@ -109,7 +108,6 @@ mod d2_rec {
                     frames: Vec::new(),
                 },
                 keyframe_interval: 1,
-                scratch_snapshot: World2dSnapshot::default(),
             })
         }
 
@@ -149,8 +147,7 @@ mod d2_rec {
             embed_keyframe: bool,
         ) -> Result<(), PhysicsError> {
             let note = validate_note(note)?;
-            world.capture_snapshot(&mut self.scratch_snapshot);
-            let tick = self.scratch_snapshot.tick();
+            let tick = world.step_index();
             if self
                 .archive
                 .frames

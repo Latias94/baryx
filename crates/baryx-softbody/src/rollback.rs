@@ -155,17 +155,20 @@ impl Shared {
         self.write(f);
     }
 
+    fn has_tears(&self) -> bool {
+        self.words[self.edges.start..]
+            .iter()
+            .any(|w| w.load(Ordering::Relaxed) != 0)
+    }
+
     pub fn hash(&self, h: &mut CanonicalHasher) {
         for w in self.config.as_chunks::<4>().0 {
             h.push_u32(u32::from_le_bytes(*w));
         }
         let _guard = self.lock();
-        // The original digest implicitly represents an intact mesh. The wire image always
-        // includes the full suffix, and any nonzero word commits all three masks to the hash.
-        let end = if self.words[self.edges.start..]
-            .iter()
-            .any(|w| w.load(Ordering::Relaxed) != 0)
-        {
+        // Intact meshes omit the all-zero tear suffix to stay bit-compatible with v0.3.0.
+        // Any nonzero tear mask word commits all three masks to both the digest and Tier-1 wire image.
+        let end = if self.has_tears() {
             self.words.len()
         } else {
             self.edges.start
@@ -497,19 +500,31 @@ impl<P: WorldPos3> WorldExtension for Extension<P> {
     }
 
     fn capture_tier1(&self, out: &mut Vec<u8>) {
+        // Reserve full torn capacity upfront so intact <-> torn transitions never reallocate.
         out.reserve(32 + 4 * self.shared.words.len());
         out.extend_from_slice(&self.shared.config);
         let _guard = self.shared.lock();
-        for w in self.shared.read() {
+        let end = if self.shared.has_tears() {
+            self.shared.words.len()
+        } else {
+            self.shared.edges.start
+        };
+        for w in self.shared.read().take(end) {
             out.extend_from_slice(&w.to_le_bytes());
         }
     }
 
     fn restore_tier1(&mut self, bytes: &[u8]) -> Result {
-        require(
-            bytes.len() == 32 + 4 * self.shared.words.len()
-                && bytes.starts_with(&self.shared.config),
-        )?;
+        let base_len = 32 + 4 * self.shared.edges.start;
+        let full_len = 32 + 4 * self.shared.words.len();
+        let has_suffix = if bytes.len() == base_len {
+            false
+        } else if full_len > base_len && bytes.len() == full_len {
+            true
+        } else {
+            return Err(baryx_3d::PhysicsError::InvalidParameter);
+        };
+        require(bytes.starts_with(&self.shared.config))?;
         let mut words = bytes[32..]
             .as_chunks::<4>()
             .0
@@ -518,10 +533,32 @@ impl<P: WorldPos3> WorldExtension for Extension<P> {
             .map(u32::from_le_bytes);
         self.scratch.decode(words.clone());
         self.scratch.validate()?;
+        if has_suffix {
+            // Canonical intact payloads omit an all-zero tear suffix; reject noncanonical zero tails.
+            let any_torn = self
+                .scratch
+                .torn_edges
+                .iter()
+                .chain(&self.scratch.torn_bends)
+                .chain(&self.scratch.torn_faces)
+                .any(|&w| w != 0);
+            require(any_torn)?;
+        }
         // Reject noncanonical tags, narrowing overflow and unused payload bits.
+        let expected_words = if has_suffix {
+            self.shared.words.len()
+        } else {
+            self.shared.edges.start
+        };
+        let mut emitted = 0usize;
         let mut valid = true;
-        self.scratch.encode(|w| valid &= words.next() == Some(w));
-        require(valid)?;
+        self.scratch.encode(|w| {
+            if emitted < expected_words {
+                valid &= words.next() == Some(w);
+            }
+            emitted += 1;
+        });
+        require(valid && words.next().is_none())?;
         self.shared.store(&self.scratch);
         Ok(())
     }
@@ -664,11 +701,18 @@ mod tests {
         shared.store(&frame);
         let mut cut = Vec::new();
         ext.capture_tier1(&mut cut);
-        assert_eq!(clean.len(), cut.len());
+        assert!(clean.len() < cut.len());
         assert_eq!(frame.torn_bends, [1]); // Side of the face, not the hinge itself.
         assert_eq!(frame.torn_faces, [2]);
+        // Noncanonical all-zero tear suffix must be rejected without modifying live state.
+        let mut zero_suffix = clean.clone();
+        zero_suffix.resize(cut.len(), 0);
+        assert_eq!(
+            ext.restore_tier1(&zero_suffix),
+            Err(PhysicsError::InvalidParameter)
+        );
         for offset in [shared.edges.start, shared.bends.start, shared.faces.start] {
-            let mut invalid = clean.clone();
+            let mut invalid = cut.clone();
             invalid[32 + offset * 4 + 3] |= 0x80;
             assert_eq!(
                 ext.restore_tier1(&invalid),
