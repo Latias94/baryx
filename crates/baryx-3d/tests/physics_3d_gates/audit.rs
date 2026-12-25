@@ -242,7 +242,7 @@ fn command_overflow_is_atomic_and_retryable() {
         let before = digest(&w);
         let mut buffers = [CommandBuffer3d::new(0, 0, 1), CommandBuffer3d::new(0, 0, 2)];
         let new = buffers[0].create_body(BodyDesc3d::default());
-        buffers[0].push(b, op);
+        buffers[0].push(b, op.clone());
         buffers[1].push(b, op);
         assert_eq!(
             w.apply_batch_ordered(&mut buffers),

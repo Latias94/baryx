@@ -1,14 +1,14 @@
 //! Immutable voxel terrain with a BVH4 over exposed 4 by 4 by 4 cell blocks.
 use crate::{
-    MIN_SHAPE_THICKNESS_3D,
-    heightfield::grid_world_aabb,
+    BackFaceMode, MIN_SHAPE_THICKNESS_3D,
+    heightfield::{grid_world_aabb, project_triangle_into, visit_bvh4_closest_point},
     trimesh::{SurfaceTriangle, dihedral},
 };
 use alloc::{vec, vec::Vec};
 use baryx_foundation::{
     bvh::{Bvh4Leaf3d, Bvh4Tree3d, CHILD_INDEX_MASK, CollisionFilter},
     error::PhysicsError,
-    math::{Aabb3, Transform3, Vec3},
+    math::{Aabb3, DVec3, Transform3, Vec3},
     simd::SimdMode,
 };
 
@@ -29,6 +29,7 @@ pub struct VoxelGrid3d {
     bounds: Aabb3,
     mirrored: bool,
     filled: bool,
+    back_face_mode: BackFaceMode,
 }
 
 fn capacity(dims: Cell) -> Result<u32, PhysicsError> {
@@ -104,15 +105,28 @@ impl VoxelGrid3d {
         Self::try_new(dims, voxel_size, bits, None)
     }
 
+    /// Returns a shallow clone with a different back-face collision policy.
+    pub fn with_back_face_mode(&self, mode: BackFaceMode) -> Self {
+        let mut copy = self.clone();
+        copy.back_face_mode = mode;
+        copy
+    }
+    /// Default back-face collision policy for this voxel grid (`IgnoreBackFaces` by default).
+    pub fn back_face_mode(&self) -> BackFaceMode {
+        self.back_face_mode
+    }
+
     /// Bakes a signed component-wise scale, preserving cell and triangle IDs.
     pub fn scaled(&self, s: Vec3) -> Result<Self, PhysicsError> {
         let v = self.voxel_size;
-        Self::bake(
+        let mut out = Self::bake(
             self.dims,
             Vec3::new(v.x * s.x, v.y * s.y, v.z * s.z),
             self.occupied.clone(),
             self.materials.clone(),
-        )
+        )?;
+        out.back_face_mode = self.back_face_mode;
+        Ok(out)
     }
 
     fn bake(
@@ -159,6 +173,7 @@ impl VoxelGrid3d {
             blocks: Bvh4Tree3d::default(),
             bounds: Aabb3::EMPTY,
             mirrored: (voxel_size.x < 0.) ^ (voxel_size.y < 0.) ^ (voxel_size.z < 0.),
+            back_face_mode: BackFaceMode::IgnoreBackFaces,
         };
         let mut leaves = Vec::new();
         let [nx, ny, nz] = dims;
@@ -380,11 +395,13 @@ impl VoxelGrid3d {
                     } else {
                         [0; 3]
                     };
+                    let sub_id = 12 * index(self.dims, c) + u32::from(2 * face + tri);
                     visit(SurfaceTriangle {
                         vertices,
                         normal: self.normal(face),
                         angles,
-                        id: 12 * index(self.dims, c) + u32::from(2 * face + tri),
+                        id: sub_id,
+                        tri_idx: sub_id,
                     });
                 }
             }
@@ -395,6 +412,21 @@ impl VoxelGrid3d {
             .query_aabb_with(b, CollisionFilter::ALL, mode, |id| {
                 self.visit_block(id, Some(b), &mut visit)
             });
+    }
+    /// Best-first BVH4 point projection bounded by `max_dist_sq`, zero allocations.
+    pub(crate) fn project_point_bounded(
+        &self,
+        p: DVec3,
+        max_dist_sq: f64,
+    ) -> Option<(f64, DVec3, Vec3, u32)> {
+        let mut best_d2 = max_dist_sq;
+        let mut best = None;
+        visit_bvh4_closest_point(&self.blocks, p, &mut best_d2, |block_id, limit_d2| {
+            self.visit_block(block_id, None, |f| {
+                project_triangle_into(p, f, limit_d2, &mut best);
+            });
+        });
+        best.map(|(q, n, id)| (best_d2, q, n, id))
     }
     /// Visits every exposed triangle with its packed ID in block traversal order.
     pub fn visit_triangles(&self, mut visit: impl FnMut(u32, [Vec3; 3])) {

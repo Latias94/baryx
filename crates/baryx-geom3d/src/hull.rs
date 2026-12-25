@@ -55,6 +55,8 @@ pub struct ConvexHull3d {
     planes: Vec<Plane3>,
     faces: Vec<HullFace>,
     half_edges: Vec<HullHalfEdge>,
+    edge_ids: Vec<u8>,
+    vertex_edge: Vec<u16>,
     centroid: Vec3,
     inscribed_radius: f32,
     radius: f32,
@@ -150,10 +152,21 @@ impl ConvexHull3d {
         if vertices.len() < 4 || vertices.len() + polygons.len() != count / 2 + 2 {
             return Err(DegenerateShape);
         }
+        let mut vmin = vertices[0];
+        let mut vmax = vertices[0];
+        for &p in &vertices[1..] {
+            vmin = vmin.min(p);
+            vmax = vmax.max(p);
+        }
+        let abs_max = vmin.abs().max(vmax.abs());
+        let max_extent = abs_max.x + abs_max.y + abs_max.z;
+        let plane_tol = max_f32(2.0e-5, 16.0 * f32::EPSILON * max_extent);
+
         let mut faces = Vec::new();
         let mut planes = Vec::new();
         let mut half_edges = Vec::with_capacity(count);
         let mut directed = BTreeMap::new();
+        let mut vertex_edge = vec![u16::MAX; vertices.len()];
         for (face, poly) in polygons.iter().enumerate() {
             let first = half_edges.len();
             let n = poly.len();
@@ -170,8 +183,12 @@ impl ConvexHull3d {
                         .sub(wide(origin))
                         .cross(wide(vertices[b]).sub(wide(origin))),
                 );
-                if directed.insert((a, b), half_edges.len()).is_some() {
+                let he_idx = half_edges.len();
+                if directed.insert((a, b), he_idx).is_some() {
                     return Err(DegenerateShape);
+                }
+                if vertex_edge[a] == u16::MAX {
+                    vertex_edge[a] = he_idx as u16;
                 }
                 half_edges.push(HullHalfEdge {
                     origin: a as u16,
@@ -189,7 +206,7 @@ impl ConvexHull3d {
             for &p in &vertices {
                 // Test against the unrounded plane, including its defining vertices.
                 let d = (area.dot(wide(origin).sub(wide(p))) * inv_area) as f32;
-                if d < -2.0e-5 {
+                if d < -plane_tol {
                     return Err(DegenerateShape);
                 }
                 width = max_f32(width, d)
@@ -208,6 +225,17 @@ impl ConvexHull3d {
         }
         for (&(a, b), &i) in &directed {
             half_edges[i].twin = *directed.get(&(b, a)).ok_or(DegenerateShape)? as u16
+        }
+        let mut edge_ids = vec![0u8; half_edges.len()];
+        let mut next_edge_id = 0usize;
+        for i in 0..half_edges.len() {
+            let twin = half_edges[i].twin as usize;
+            if i < twin {
+                let id = next_edge_id.min(u8::MAX as usize) as u8;
+                edge_ids[i] = id;
+                edge_ids[twin] = id;
+                next_edge_id += 1;
+            }
         }
         let unit_mass = integrate(&vertices, &polygons);
         if unit_mass.mass <= 0.0 {
@@ -237,6 +265,8 @@ impl ConvexHull3d {
             planes,
             faces,
             half_edges,
+            edge_ids,
+            vertex_edge,
             centroid,
             inscribed_radius,
             radius,
@@ -279,6 +309,61 @@ impl ConvexHull3d {
     /// Cached solid mass properties at unit density.
     pub fn unit_mass(&self) -> MassProperties3d {
         self.unit_mass
+    }
+    /// Dense undirected edge index for a half-edge (`0..128` for `FastSimdSat` hulls).
+    #[inline]
+    pub(crate) fn undirected_edge_id(&self, half_edge: usize) -> u8 {
+        self.edge_ids[half_edge]
+    }
+    /// Box3D-style vertex-rooted incident face lookup: finds the deepest support vertex along
+    /// `-local_ref_normal`, picks the incident edge most perpendicular to `local_ref_normal`,
+    /// then chooses the adjacent face most anti-parallel to `local_ref_normal`.
+    pub(crate) fn find_incident_face(&self, local_ref_normal: Vec3, mode: SimdMode) -> usize {
+        let (v_idx, origin) = self.support_vertex_simd(-local_ref_normal, mode);
+        let start = self.vertex_edge[v_idx];
+        if start == u16::MAX {
+            let mut best = 0;
+            let mut best_dot = self.planes[0].normal.dot(local_ref_normal);
+            for (j, plane) in self.planes.iter().enumerate().skip(1) {
+                let d = plane.normal.dot(local_ref_normal);
+                if d < best_dot {
+                    best_dot = d;
+                    best = j;
+                }
+            }
+            return best;
+        }
+        let mut min_edge = start;
+        let mut min_proj = f32::INFINITY;
+        let mut edge_idx = start;
+        let max_walk = self.half_edges.len();
+        for _ in 0..max_walk {
+            let e = self.half_edges[edge_idx as usize];
+            let twin = self.half_edges[e.twin as usize];
+            let axis = (self.vertices[twin.origin as usize] - origin).normalize_or_zero();
+            if axis != Vec3::ZERO {
+                let proj = abs_f32(axis.dot(local_ref_normal));
+                if proj < min_proj {
+                    min_proj = proj;
+                    min_edge = edge_idx;
+                }
+            }
+            edge_idx = twin.next;
+            if edge_idx == start {
+                break;
+            }
+        }
+        let e = self.half_edges[min_edge as usize];
+        let twin = self.half_edges[e.twin as usize];
+        let f1 = e.face as usize;
+        let f2 = twin.face as usize;
+        if self.planes[f1].normal.dot(local_ref_normal)
+            < self.planes[f2].normal.dot(local_ref_normal)
+        {
+            f1
+        } else {
+            f2
+        }
     }
     /// Maximizes the local dot product, taking the first vertex on exact ties.
     pub fn support_vertex_simd(&self, dir: Vec3, mode: SimdMode) -> (usize, Vec3) {
@@ -437,7 +522,15 @@ impl Triangle {
     }
 }
 fn quick_hull(v: &[Vec3]) -> Result<Vec<Vec<usize>>, PhysicsError> {
-    const EPS: f32 = 1.0e-6;
+    let mut vmin = v[0];
+    let mut vmax = v[0];
+    for &p in &v[1..] {
+        vmin = vmin.min(p);
+        vmax = vmax.max(p);
+    }
+    let abs_max = vmin.abs().max(vmax.abs());
+    let max_extent = abs_max.x + abs_max.y + abs_max.z;
+    let eps = max_f32(1.0e-6, 4.0 * f32::EPSILON * max_extent);
     let farthest = |score: &dyn Fn(Vec3) -> f32| {
         let mut best = (0, 0.0);
         for (i, &p) in v.iter().enumerate() {
@@ -453,7 +546,7 @@ fn quick_hull(v: &[Vec3]) -> Result<Vec<Vec<usize>>, PhysicsError> {
     let (c, _) = farthest(&|p| (p - v[a]).cross(v[b] - v[a]).length_squared());
     let base = Triangle::new(v, [a, b, c])?;
     let (d, height) = farthest(&|p| abs_f32(base.distance(v, p)));
-    if height < EPS {
+    if height < eps {
         return Err(DegenerateShape);
     }
     let mut tris = Vec::new();
@@ -473,7 +566,7 @@ fn quick_hull(v: &[Vec3]) -> Result<Vec<Vec<usize>>, PhysicsError> {
     while cursor < tris.len() {
         let face = tris[cursor];
         let (eye, gap) = farthest(&|p| face.distance(v, p));
-        if gap <= EPS {
+        if gap <= eps {
             cursor += 1;
             continue;
         }
@@ -483,7 +576,7 @@ fn quick_hull(v: &[Vec3]) -> Result<Vec<Vec<usize>>, PhysicsError> {
         used[eye] = true;
         let mut horizon = BTreeMap::new();
         tris.retain(|t| {
-            if t.distance(v, v[eye]) > EPS {
+            if t.distance(v, v[eye]) > eps {
                 t.toggle(&mut horizon);
                 false
             } else {
@@ -506,7 +599,7 @@ fn quick_hull(v: &[Vec3]) -> Result<Vec<Vec<usize>>, PhysicsError> {
             if seed.normal.dot(t.normal) > 0.99999
                 && t.ids
                     .iter()
-                    .all(|&i| abs_f32(seed.distance(v, v[i])) <= EPS)
+                    .all(|&i| abs_f32(seed.distance(v, v[i])) <= eps)
             {
                 t.toggle(&mut edges);
                 false
@@ -535,7 +628,7 @@ fn quick_hull(v: &[Vec3]) -> Result<Vec<Vec<usize>>, PhysicsError> {
             let x = v[poly[(i + n - 1) % n]];
             let y = v[poly[i]];
             let z = v[poly[(i + 1) % n]];
-            if (y - x).cross(z - x).length() > EPS * (z - x).length() {
+            if (y - x).cross(z - x).length() > eps * (z - x).length() {
                 corners.push(poly[i])
             }
         }
@@ -737,12 +830,11 @@ mod cloud_tests {
             if y > 2.0 {
                 assert_eq!(m.point_count, 0)
             } else {
-                assert_eq!(m.point_count, 1);
+                assert_eq!(m.point_count, 4);
                 assert!(m.normal.y > 0.9999, "{m:?}");
-                assert!(
-                    abs_f32(m.points[0].separation - (y - 2.0)) < 1.0e-5,
-                    "{m:?}"
-                )
+                for p in m.points() {
+                    assert!(abs_f32(p.separation - (y - 2.0)) < 1.0e-5, "{m:?}");
+                }
             }
         }
         let ball = Shape3d::Sphere(Sphere3d::try_new(0.25).unwrap());

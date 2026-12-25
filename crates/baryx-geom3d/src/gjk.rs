@@ -117,6 +117,22 @@ impl ConvexSupport3d for ShapeSupport<'_> {
         }
     }
 }
+/// Stack-only convex support dilated by an extra spherical radius (e.g. character padding).
+pub(crate) struct InflatedSupport<'a> {
+    pub(crate) inner: ShapeSupport<'a>,
+    pub(crate) extra: f32,
+}
+impl ConvexSupport3d for InflatedSupport<'_> {
+    fn support(&self, d: Vec3) -> Vec3 {
+        self.inner.support(d)
+    }
+    fn radius(&self) -> f32 {
+        self.inner.radius() + self.extra
+    }
+    fn is_valid(&self) -> bool {
+        self.inner.is_valid() && self.extra.is_finite() && self.extra >= 0.0
+    }
+}
 pub(crate) fn convex(s: &Shape3d, mode: SimdMode) -> Option<ShapeSupport<'_>> {
     Some(ShapeSupport::Primitive(match s {
         Shape3d::HalfSpace(_) => return None,
@@ -164,6 +180,8 @@ impl Pair<'_> {
             n: 1,
         };
         let mut closest = start;
+        let mut last_lower = f64::INFINITY;
+        let mut exhausted = true;
         for _ in 0..40 {
             let v = wide(closest.p);
             let d2 = v.norm2();
@@ -174,24 +192,59 @@ impl Pair<'_> {
             let tol2 = (32.0 * f64::EPSILON) * (32.0 * f64::EPSILON) * scale2;
             if d2 <= tol2 || simplex.n == 4 {
                 closest.p = Vec3::ZERO;
+                exhausted = false;
                 break;
             }
             let next = self.sample(-closest.p)?;
             // A repeated support only proves separation when the supporting
             // plane has a positive minimum projection along the closest vector.
             let lower = v.dot(wide(next.p));
+            last_lower = lower;
             if lower > tol2 && d2 - lower <= 1.0e-6 * d2 {
+                exhausted = false;
                 break;
             }
             if simplex.v[..simplex.n].iter().any(|s| s.p == next.p) {
                 if lower <= tol2 {
                     closest.p = Vec3::ZERO;
                 }
+                exhausted = false;
                 break;
             }
+            // Monotone progress guard with backup simplex (Box3D / Jolt).
+            let backup_simplex = simplex;
+            let backup_closest = closest;
             simplex.v[simplex.n] = next;
             simplex.n += 1;
-            closest = simplex.reduce();
+            let next_closest = simplex.reduce();
+            let next_d2 = wide(next_closest.p).norm2();
+            if next_closest.p == Vec3::ZERO || simplex.n == 4 {
+                closest = next_closest;
+                closest.p = Vec3::ZERO;
+                exhausted = false;
+                break;
+            }
+            if next_d2 >= d2 * (1.0 - 4.0 * f64::EPSILON) {
+                simplex = backup_simplex;
+                closest = backup_closest;
+                if lower <= tol2 {
+                    closest.p = Vec3::ZERO;
+                }
+                exhausted = false;
+                break;
+            }
+            closest = next_closest;
+        }
+        if exhausted {
+            let d2 = wide(closest.p).norm2();
+            let scale2 = simplex.v[..simplex.n]
+                .iter()
+                .map(|s| wide(s.p).norm2())
+                .fold(0.0, max_f64);
+            let tol2 = (32.0 * f64::EPSILON) * (32.0 * f64::EPSILON) * scale2;
+            if d2 <= tol2 || last_lower <= tol2 {
+                closest.p = Vec3::ZERO;
+            }
         }
         Some((simplex, closest))
     }
@@ -342,11 +395,16 @@ pub fn distance(
 }
 
 const MAX_POINTS: usize = 64;
+const MAX_FACES: usize = 512;
+const MAX_HORIZON: usize = 128;
 #[derive(Clone, Copy, Default)]
 struct Face {
-    ids: [usize; 3],
+    ids: [u8; 3],
+    adj: [u16; 3],
+    adj_edge: [u8; 3],
     n: Vec3,
     d: f32,
+    removed: bool,
 }
 impl Face {
     fn build(v: &[Vertex], mut ids: [usize; 3], inside: Vec3) -> Option<Self> {
@@ -357,22 +415,35 @@ impl Face {
         }
         if wide(n).dot(wide(inside).sub(wide(a))) > 0.0 {
             n = -n;
-            ids.swap(0, 1)
+            ids.swap(0, 1);
+        }
+        let d = wide(n).dot(wide(a)) as f32;
+        if !d.is_finite() {
+            return None;
         }
         Some(Self {
-            ids,
+            ids: [ids[0] as u8, ids[1] as u8, ids[2] as u8],
+            adj: [u16::MAX; 3],
+            adj_edge: [0; 3],
             n,
-            d: wide(n).dot(wide(a)) as f32,
+            d,
+            removed: false,
         })
     }
     fn witness(self, v: &[Vertex]) -> Vertex {
-        let [a, b, c] = self.ids.map(|i| v[i]);
+        let [a, b, c] = self.ids.map(|i| v[i as usize]);
         Simplex {
             v: [a, b, c, a],
             n: 3,
         }
         .reduce()
     }
+}
+fn link_faces(faces: &mut [Face], f1: usize, e1: usize, f2: usize, e2: usize) {
+    faces[f1].adj[e1] = f2 as u16;
+    faces[f1].adj_edge[e1] = e2 as u8;
+    faces[f2].adj[e2] = f1 as u16;
+    faces[f2].adj_edge[e2] = e1 as u8;
 }
 // Complete a line/triangle simplex with orthogonal supports. Prefer an interior tetrahedron
 // over one with the origin exactly on a face, as in coaxial cylinder contacts.
@@ -426,9 +497,9 @@ fn seed(pair: &Pair<'_>, s: Simplex) -> Option<[Vertex; 4]> {
     best
 }
 // For lower-dimensional cores or an ill-conditioned seed, bound penetration
-// by the shallowest sampled support plane. A simplex normal also covers
-// oblique planar cores, where the core depth should be exactly zero.
-fn support_depth(pair: &Pair<'_>, s: Simplex) -> Option<(Vec3, Vertex)> {
+// by the shallowest sampled support plane. Reject separated cores (`d < 0`)
+// and construct collinear midpoint witnesses on the overlap slab.
+fn support_depth(pair: &Pair<'_>, mut s: Simplex) -> Option<(Vec3, Vertex)> {
     let [line, normal, side] = s.basis();
     let mut best = None;
     let mut depth = f32::INFINITY;
@@ -443,14 +514,36 @@ fn support_depth(pair: &Pair<'_>, s: Simplex) -> Option<(Vec3, Vertex)> {
     ] {
         for n in [axis, -axis] {
             let v = pair.sample(n)?;
-            let d = n.dot(v.p);
+            let d = wide(n).dot(wide(v.p)) as f32;
+            if d < 0.0 {
+                // Mathematical separating axis: cores do not overlap.
+                return None;
+            }
             if d < depth {
                 depth = d;
                 best = Some((n, v));
             }
         }
     }
-    best
+    let (n, raw) = best?;
+    // Project an interior overlap point from the GJK simplex onto both support planes
+    // so the returned witnesses are collinear along `n` (zero phantom transverse torque).
+    let overlap = s.reduce();
+    let mid = wide(overlap.a).add(wide(overlap.b)).scale(0.5);
+    let wn = wide(n);
+    let perp = mid.sub(wn.scale(mid.dot(wn)));
+    let ha = wn.dot(wide(raw.a));
+    let hb = wn.dot(wide(raw.b));
+    let wa = perp.add(wn.scale(ha)).narrow();
+    let wb = perp.add(wn.scale(hb)).narrow();
+    Some((
+        n,
+        Vertex {
+            p: wa - wb,
+            a: wa,
+            b: wb,
+        },
+    ))
 }
 // Smooth, symmetric cores can exhaust the budget approximating a circle by
 // chords. Use a tighter support plane only if moving B to it actually brings
@@ -472,75 +565,218 @@ fn refine_depth(pair: &Pair<'_>, s: Simplex, lower: f32, upper: f32) -> Option<(
     contact.p = shift;
     Some((n, contact))
 }
-fn epa(pair: &Pair<'_>, s: Simplex) -> Option<(Vec3, Vertex)> {
-    let initial = seed(pair, s)?;
+#[derive(Clone, Copy)]
+enum EpaOutcome {
+    Hit(Vec3, Vertex),
+    Separated,
+    Failed,
+}
+fn epa(pair: &Pair<'_>, s: Simplex) -> EpaOutcome {
+    let Some(initial) = seed(pair, s) else {
+        return EpaOutcome::Failed;
+    };
     let mut v = [Vertex::default(); MAX_POINTS];
     v[..4].copy_from_slice(&initial);
     let inside = initial.iter().fold(Vec3::ZERO, |p, x| p + x.p) * 0.25;
-    let mut faces = [Face::default(); 2 * MAX_POINTS];
-    let mut count = 4;
+    let mut faces = [Face::default(); MAX_FACES];
+    let mut count = 4usize;
     for (i, ids) in [[0, 1, 2], [0, 2, 3], [0, 3, 1], [1, 3, 2]]
         .into_iter()
         .enumerate()
     {
-        faces[i] = Face::build(&v, ids, inside)?
+        let Some(f) = Face::build(&v, ids, inside) else {
+            return EpaOutcome::Failed;
+        };
+        if f.d < -1.0e-5 {
+            return EpaOutcome::Failed;
+        }
+        faces[i] = f;
     }
-    let mut upper = f32::INFINITY;
-    for i in 4..=MAX_POINTS {
-        let mut face = *faces[..count].first()?;
-        for &f in &faces[..count] {
-            if f.d < face.d {
-                face = f
-            }
-        }
-        let next = pair.sample(face.n)?;
-        let result = || Some((face.n, face.witness(&v)));
-        let height = next.p.dot(face.n);
-        upper = min_f32(upper, height);
-        if i == MAX_POINTS {
-            return refine_depth(pair, s, face.d, upper).or_else(result);
-        }
-        if height - face.d <= 1.0e-6 * max_f32(1.0, face.d) || v[..i].iter().any(|x| x.p == next.p)
-        {
-            return result();
-        }
-        let mut horizon = [(0, 0); MAX_POINTS * 3];
-        let mut len = 0;
-        let mut kept = 0;
-        for j in 0..count {
-            let f = faces[j];
-            if f.n.dot(next.p) <= f.d {
-                faces[kept] = f;
-                kept += 1;
-                continue;
-            }
-            let [a, b, c] = f.ids;
-            for (x, y) in [(a, b), (b, c), (c, a)] {
-                if let Some(k) = horizon[..len].iter().position(|&e| e == (y, x)) {
-                    len -= 1;
-                    horizon[k] = horizon[len]
-                } else {
-                    if len == horizon.len() {
-                        return result();
+    // Wire the 6 twin-edge pairs of the initial tetrahedron by matching directed edges.
+    for f1 in 0..4 {
+        for e1 in 0..3 {
+            let u1 = faces[f1].ids[e1];
+            let v1 = faces[f1].ids[(e1 + 1) % 3];
+            for f2 in (f1 + 1)..4 {
+                for e2 in 0..3 {
+                    let u2 = faces[f2].ids[e2];
+                    let v2 = faces[f2].ids[(e2 + 1) % 3];
+                    if u1 == v2 && v1 == u2 {
+                        link_faces(&mut faces, f1, e1, f2, e2);
                     }
-                    horizon[len] = (x, y);
-                    len += 1
                 }
             }
         }
-        if len == 0 || kept + len > faces.len() {
-            return result();
-        }
-        v[i] = next;
-        count = kept;
-        for &(a, b) in &horizon[..len] {
-            if let Some(f) = Face::build(&v, [a, b, i], inside) {
-                faces[count] = f;
-                count += 1
+    }
+    let mut upper = f32::INFINITY;
+    let mut last_good: Option<(Vec3, Vertex)> = None;
+    for i in 4..=MAX_POINTS {
+        let mut best_idx = None;
+        let mut best_d = f32::INFINITY;
+        for (idx, f) in faces[..count].iter().enumerate() {
+            if !f.removed && f.d >= -1.0e-6 && f.d < best_d {
+                best_d = f.d;
+                best_idx = Some(idx);
             }
         }
+        let Some(face_idx) = best_idx else {
+            return last_good.map_or(EpaOutcome::Failed, |(n, w)| EpaOutcome::Hit(n, w));
+        };
+        let face = faces[face_idx];
+        let current = (face.n, face.witness(&v));
+        last_good = Some(current);
+        let Some(next) = pair.sample(face.n) else {
+            return EpaOutcome::Hit(current.0, current.1);
+        };
+        let height = wide(face.n).dot(wide(next.p)) as f32;
+        // Jolt separating-axis exit: if support along outward normal is negative, cores don't overlap.
+        if height < -1.0e-6 {
+            return EpaOutcome::Separated;
+        }
+        upper = min_f32(upper, height);
+        if i == MAX_POINTS {
+            if let Some((n, w)) = refine_depth(pair, s, max_f32(0.0, face.d), upper) {
+                return EpaOutcome::Hit(n, w);
+            }
+            return EpaOutcome::Hit(current.0, current.1);
+        }
+        let face_d = max_f32(0.0, face.d);
+        if height - face_d <= 1.0e-6 * max_f32(1.0, face_d) || v[..i].iter().any(|x| x.p == next.p)
+        {
+            return EpaOutcome::Hit(current.0, current.1);
+        }
+
+        // Connected twin-edge flood-fill starting strictly from `face_idx`.
+        let mut visited = [false; MAX_FACES];
+        let mut queue = [0u16; MAX_FACES];
+        let mut q_head = 0usize;
+        let mut q_tail = 1usize;
+        queue[0] = face_idx as u16;
+        visited[face_idx] = true;
+        let mut raw_horizon = [(0u8, 0u8, 0u16, 0u8); MAX_HORIZON];
+        let mut raw_len = 0usize;
+        let mut valid_flood = true;
+
+        while q_head < q_tail {
+            let cur = queue[q_head] as usize;
+            q_head += 1;
+            let cf = faces[cur];
+            for e in 0..3 {
+                let nb = cf.adj[e] as usize;
+                if nb >= count || faces[nb].removed {
+                    valid_flood = false;
+                    break;
+                }
+                if visited[nb] {
+                    continue;
+                }
+                let nf = faces[nb];
+                let nf_dot = wide(nf.n).dot(wide(next.p));
+                let nf_tol = 1.0e-7 * max_f64(1.0, (nf.d as f64).abs());
+                if nf_dot > nf.d as f64 + nf_tol {
+                    visited[nb] = true;
+                    queue[q_tail] = nb as u16;
+                    q_tail += 1;
+                } else {
+                    if raw_len == raw_horizon.len() {
+                        valid_flood = false;
+                        break;
+                    }
+                    let u = cf.ids[e];
+                    let w_idx = cf.ids[(e + 1) % 3];
+                    raw_horizon[raw_len] = (u, w_idx, nb as u16, cf.adj_edge[e]);
+                    raw_len += 1;
+                }
+            }
+            if !valid_flood {
+                break;
+            }
+        }
+        if !valid_flood || raw_len < 3 || count + raw_len > MAX_FACES {
+            return EpaOutcome::Hit(current.0, current.1);
+        }
+
+        // Order horizon edges into a single simple closed loop `a_0 -> a_1 -> ... -> a_0`.
+        let mut ordered = [(0u8, 0u8, 0u16, 0u8); MAX_HORIZON];
+        let mut used_edge = [false; MAX_HORIZON];
+        ordered[0] = raw_horizon[0];
+        used_edge[0] = true;
+        let mut simple_loop = true;
+        for step in 1..raw_len {
+            let need_u = ordered[step - 1].1;
+            let mut found_next = None;
+            for k in 1..raw_len {
+                if !used_edge[k] && raw_horizon[k].0 == need_u {
+                    if found_next.is_some() {
+                        simple_loop = false;
+                        break;
+                    }
+                    found_next = Some(k);
+                }
+            }
+            let Some(k) = found_next else {
+                simple_loop = false;
+                break;
+            };
+            ordered[step] = raw_horizon[k];
+            used_edge[k] = true;
+        }
+        if !simple_loop || ordered[raw_len - 1].1 != ordered[0].0 {
+            return EpaOutcome::Hit(current.0, current.1);
+        }
+
+        // Stage all new faces before mutating the polytope; abort cleanly on degeneracy or defect.
+        v[i] = next;
+        let mut staged = [Face::default(); MAX_HORIZON];
+        let mut has_defect = false;
+        let mut all_built = true;
+        for k in 0..raw_len {
+            let (a, b, _, _) = ordered[k];
+            let Some(f) = Face::build(&v, [a as usize, b as usize, i], inside) else {
+                all_built = false;
+                break;
+            };
+            // Verify orientation matches horizon `(a -> b -> i)` and origin is not in front.
+            if f.ids[0] != a || f.ids[1] != b || f.d < -1.0e-5 {
+                has_defect = true;
+                break;
+            }
+            staged[k] = f;
+        }
+        if !all_built {
+            return EpaOutcome::Hit(current.0, current.1);
+        }
+        if has_defect {
+            // Jolt defect verification: confirm normal is not 180-deg inverted.
+            if let Some(opp) = pair.sample(-face.n) {
+                let opp_dot = wide(-face.n).dot(wide(opp.p)) as f32;
+                if opp_dot < height && opp_dot >= 0.0 {
+                    // Use the shallower opposite-side plane via collinear witnesses.
+                    if let Some((sn, sw)) = support_depth(pair, s) {
+                        return EpaOutcome::Hit(sn, sw);
+                    }
+                }
+            }
+            return EpaOutcome::Hit(current.0, current.1);
+        }
+
+        // Commit: mark removed faces, append new faces, and stitch all base + radial twin edges.
+        for &rm in &queue[..q_tail] {
+            faces[rm as usize].removed = true;
+        }
+        let base_idx = count;
+        faces[base_idx..(base_idx + raw_len)].copy_from_slice(&staged[..raw_len]);
+        count += raw_len;
+        for (k, &(_, _, out_face, out_edge)) in ordered.iter().enumerate().take(raw_len) {
+            let cur_f = base_idx + k;
+            let next_f = base_idx + (k + 1) % raw_len;
+            // Edge 0 of cur_f is (a -> b), opposite out_edge of out_face.
+            link_faces(&mut faces, cur_f, 0, out_face as usize, out_edge as usize);
+            // Edge 1 of cur_f is (b -> i), opposite edge 2 (i -> b) of next_f.
+            link_faces(&mut faces, cur_f, 1, next_f, 2);
+        }
     }
-    None
+    last_good.map_or(EpaOutcome::Failed, |(n, w)| EpaOutcome::Hit(n, w))
 }
 /// Generates a single A-to-B contact. Separated cores use GJK witnesses and margins directly.
 /// Intersecting cores expand a closed polytope with at most 64 support vertices.
@@ -562,10 +798,16 @@ pub fn collide_convex_gjk_epa(
     let (n, v) = if closest.p != Vec3::ZERO {
         (unit_or(-closest.p, Vec3::X), closest)
     } else {
-        let Some(hit) = epa(&pair, simplex).or_else(|| support_depth(&pair, simplex)) else {
-            return m;
-        };
-        hit
+        match epa(&pair, simplex) {
+            EpaOutcome::Hit(n, v) => (n, v),
+            EpaOutcome::Separated => return m,
+            EpaOutcome::Failed => {
+                let Some(hit) = support_depth(&pair, simplex) else {
+                    return m;
+                };
+                hit
+            }
+        }
     };
     m.normal = n.flush_subnormal();
     let (a_tf, b_tf) = crate::relative_pair(ta, tb);

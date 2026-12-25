@@ -170,6 +170,8 @@ fn box_ball_overlap(b: Box3d, tb: Transform3, s: Sphere3d, ts: Transform3) -> Op
     (gap.abs() > pad).then_some(gap < 0.)
 }
 
+const FACE_ALIGN_COS: f32 = 0.99985;
+
 struct SweepAcc<'a> {
     first: Option<(ShapeCastHit3d, u16, u32)>,
     local: Option<[(ShapeCastHit3d, u16, u32); 16]>,
@@ -203,7 +205,7 @@ impl<'a> SweepAcc<'a> {
         tightened: &mut Option<f32>,
     ) {
         const INLINE: usize = 16;
-        let is_face = hit.contact_normal.dot(hit.surface_normal) >= 0.99999;
+        let is_face = hit.contact_normal.dot(hit.surface_normal) >= FACE_ALIGN_COS;
         if closest_linear {
             let next_limit = if is_face {
                 narrow_up_f32(hit.precise_fraction)
@@ -227,7 +229,7 @@ impl<'a> SweepAcc<'a> {
             && self.local.is_none()
             && let Some((prev, _, _)) = self.first
         {
-            let prev_is_face = prev.contact_normal.dot(prev.surface_normal) >= 0.99999;
+            let prev_is_face = prev.contact_normal.dot(prev.surface_normal) >= FACE_ALIGN_COS;
             if prev_is_face && hit.fraction > prev.fraction {
                 return;
             }
@@ -272,6 +274,53 @@ fn box_surface_normal(contact_normal: Vec3, q: Quat) -> Vec3 {
     };
     if q == Quat::IDENTITY { s } else { q.rotate(s) }
 }
+
+fn hull_surface_normal(hull: &ConvexHull3d, contact_normal: Vec3, q: Quat) -> Vec3 {
+    let n = if q == Quat::IDENTITY {
+        contact_normal
+    } else {
+        q.inv_rotate(contact_normal)
+    };
+    let planes = hull.planes();
+    let mut best = planes[0].normal;
+    let mut best_dot = best.dot(n);
+    for p in &planes[1..] {
+        let d = p.normal.dot(n);
+        if d > best_dot {
+            best_dot = d;
+            best = p.normal;
+        }
+    }
+    if q == Quat::IDENTITY {
+        best
+    } else {
+        q.rotate(best)
+    }
+}
+
+#[inline(always)]
+fn shape_surface_normal(shape: &Shape3d, contact_normal: Vec3, q: Quat) -> Option<Vec3> {
+    match shape.baked() {
+        Shape3d::Box(_) => Some(box_surface_normal(contact_normal, q)),
+        Shape3d::ConvexHull(hull) => Some(hull_surface_normal(hull, contact_normal, q)),
+        _ => None,
+    }
+}
+
+fn resolve_shape_options(
+    f: QueryFilter3d,
+    mut options: ShapeQueryOptions3d,
+) -> Res<ShapeQueryOptions3d> {
+    finite(options.extra_convex_radius.is_finite())?;
+    check(options.extra_convex_radius >= 0.0)?;
+    if let Some(mv) = options.active_edge_movement_direction {
+        finite(mv.is_finite())?;
+    }
+    if options.back_face_mode.is_none() && f.back_face_mode == BackFaceMode::IgnoreBackFaces {
+        options.back_face_mode = Some(BackFaceMode::IgnoreBackFaces);
+    }
+    Ok(options)
+}
 impl<P: WorldPos3> World3dCore<P> {
     /// Linear convex sweep over the entire displacement.
     pub fn cast_shape(
@@ -281,14 +330,26 @@ impl<P: WorldPos3> World3dCore<P> {
         d: Vec3,
         f: impl Into<QueryFilter3d>,
     ) -> Res<Option<WorldShapeCastHit3d<P>>> {
+        self.cast_shape_with_options(a, t, d, f, ShapeQueryOptions3d::default())
+    }
+    /// Linear convex sweep honoring extra convex radius, active-edge movement direction, and back-face mode.
+    pub fn cast_shape_with_options(
+        &self,
+        a: &Shape3d,
+        t: impl Into<BodyPose3d<P>>,
+        d: Vec3,
+        f: impl Into<QueryFilter3d>,
+        options: ShapeQueryOptions3d,
+    ) -> Res<Option<WorldShapeCastHit3d<P>>> {
         let t = t.into();
         let f = f.into();
+        let options = resolve_shape_options(f, options)?;
         if !self.dirty
             && [d.x, d.y, d.z].iter().all(|&v| {
                 v == 0.0 || (abs_f32(v) > 1.0e-20 && abs_f32(v) <= 1.0 / f32::MIN_POSITIVE)
             })
         {
-            return self.cast_shape_closest_linear(a, t, d, f);
+            return self.cast_shape_closest_linear(a, t, d, f, options);
         }
         self.cast_shape_impl(
             a,
@@ -296,6 +357,7 @@ impl<P: WorldPos3> World3dCore<P> {
             d,
             Vec3::ZERO,
             f,
+            options,
             &mut ShapeCastScratch3d::default(),
             None::<fn(&WorldShapeCastHit3d<P>) -> bool>,
         )
@@ -307,12 +369,14 @@ impl<P: WorldPos3> World3dCore<P> {
         t: BodyPose3d<P>,
         d: Vec3,
         f: QueryFilter3d,
+        options: ShapeQueryOptions3d,
     ) -> Res<Option<WorldShapeCastHit3d<P>>> {
         let ta = start(a, t)?;
         finite(d.is_finite())?;
         let f = f.validated()?;
-        let rounded_box = geom::LinearRoundedBoxSweep3d::new(a, ta, d);
-        let bounds = match a.baked() {
+        let rounded_box =
+            geom::LinearRoundedBoxSweep3d::new_with_extra(a, ta, d, options.extra_convex_radius);
+        let raw_bounds = match a.baked() {
             Shape3d::Sphere(s) if ta.q == Quat::IDENTITY => {
                 let r = Vec3::splat(s.radius);
                 Aabb3::new(s.center - r, s.center + r)
@@ -323,6 +387,8 @@ impl<P: WorldPos3> World3dCore<P> {
             }
             _ => a.compute_aabb(ta),
         };
+        let extra_pad = Vec3::splat(options.extra_convex_radius);
+        let bounds = Aabb3::new(raw_bounds.min - extra_pad, raw_bounds.max + extra_pad);
         let origin = t.p.to_dvec3();
         let q0 = t.p.conservative_world_aabb(bounds);
         let q1 = Aabb3::from_f64_offset(bounds, origin.offset(d));
@@ -383,6 +449,7 @@ impl<P: WorldPos3> World3dCore<P> {
                     delta,
                     q,
                     leaf_max_t,
+                    options,
                     simd_mode,
                     acc,
                     &mut tightened,
@@ -459,6 +526,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 d,
                 Vec3::ZERO,
                 f,
+                options,
                 &mut ShapeCastScratch3d::default(),
                 None::<fn(&WorldShapeCastHit3d<P>) -> bool>,
             );
@@ -503,6 +571,30 @@ impl<P: WorldPos3> World3dCore<P> {
     ) -> Res<Option<WorldShapeCastHit3d<P>>> {
         self.cast_shape_nonlinear_with_collector(a, t, d, angular, f, |_| true)
     }
+    /// Rotating sweep honoring extra convex radius, active-edge movement direction, and back-face mode.
+    #[allow(clippy::too_many_arguments)]
+    pub fn cast_shape_nonlinear_with_options(
+        &self,
+        a: &Shape3d,
+        t: impl Into<BodyPose3d<P>>,
+        d: Vec3,
+        angular: Vec3,
+        f: impl Into<QueryFilter3d>,
+        options: ShapeQueryOptions3d,
+    ) -> Res<Option<WorldShapeCastHit3d<P>>> {
+        let f = f.into();
+        let options = resolve_shape_options(f, options)?;
+        self.cast_shape_impl(
+            a,
+            t.into(),
+            d,
+            angular,
+            f,
+            options,
+            &mut ShapeCastScratch3d::default(),
+            None::<fn(&WorldShapeCastHit3d<P>) -> bool>,
+        )
+    }
     /// Reject individual primitives during a rotating sweep, before internal-edge removal.
     pub fn cast_shape_nonlinear_with_collector(
         &self,
@@ -536,7 +628,9 @@ impl<P: WorldPos3> World3dCore<P> {
         scratch: &mut ShapeCastScratch3d,
         accept: impl FnMut(&WorldShapeCastHit3d<P>) -> bool,
     ) -> Res<Option<WorldShapeCastHit3d<P>>> {
-        self.cast_shape_impl(a, t.into(), d, angular, f.into(), scratch, Some(accept))
+        let f = f.into();
+        let options = resolve_shape_options(f, ShapeQueryOptions3d::default())?;
+        self.cast_shape_impl(a, t.into(), d, angular, f, options, scratch, Some(accept))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -547,15 +641,22 @@ impl<P: WorldPos3> World3dCore<P> {
         d: Vec3,
         angular: Vec3,
         f: QueryFilter3d,
+        options: ShapeQueryOptions3d,
         scratch: &mut ShapeCastScratch3d,
         mut accept: Option<impl FnMut(&WorldShapeCastHit3d<P>) -> bool>,
     ) -> Res<Option<WorldShapeCastHit3d<P>>> {
         let ta = start(a, t)?;
         finite(d.is_finite() && angular.length_squared().is_finite())?;
         let rounded_box = (angular == Vec3::ZERO)
-            .then(|| geom::LinearRoundedBoxSweep3d::new(a, ta, d))
+            .then(|| {
+                geom::LinearRoundedBoxSweep3d::new_with_extra(a, ta, d, options.extra_convex_radius)
+            })
             .flatten();
         let mut bounds = a.compute_aabb(ta);
+        if options.extra_convex_radius > 0.0 {
+            let pad = Vec3::splat(options.extra_convex_radius);
+            bounds = Aabb3::new(bounds.min - pad, bounds.max + pad);
+        }
         if angular != Vec3::ZERO {
             let r = Vec3::splat(bounds.min.abs().max(bounds.max.abs()).length());
             bounds = Aabb3::new(-r, r);
@@ -595,8 +696,8 @@ impl<P: WorldPos3> World3dCore<P> {
                 let mut tightened = None;
                 let mut record = |mut hit: ShapeCastHit3d| {
                     hit.target_id = sh.id.raw();
-                    if matches!(desc.shape.baked(), Shape3d::Box(_)) {
-                        hit.surface_normal = box_surface_normal(hit.contact_normal, q);
+                    if let Some(sn) = shape_surface_normal(&desc.shape, hit.contact_normal, q) {
+                        hit.surface_normal = sn;
                     }
                     if let Some(accept) = &mut accept
                         && !accept(&cast_sample(t.p, origin, sh, hit))
@@ -626,7 +727,7 @@ impl<P: WorldPos3> World3dCore<P> {
                 {
                     return None;
                 }
-                geom::visit_wide_cast_hits_3d(
+                geom::visit_wide_cast_hits_3d_with_options(
                     a,
                     ta,
                     d,
@@ -634,6 +735,7 @@ impl<P: WorldPos3> World3dCore<P> {
                     &desc.shape,
                     delta,
                     q,
+                    options,
                     simd_mode,
                     record,
                 );
@@ -718,11 +820,11 @@ impl<P: WorldPos3> World3dCore<P> {
         };
         let mut best = None;
         for (hit, m, l) in hits() {
-            if hit.contact_normal.dot(hit.surface_normal) < 0.99999
+            if hit.contact_normal.dot(hit.surface_normal) < FACE_ALIGN_COS
                 && hits().any(|(face, mat, layer)| {
                     if m != mat
                         || l != layer
-                        || face.contact_normal.dot(face.surface_normal) < 0.99999
+                        || face.contact_normal.dot(face.surface_normal) < FACE_ALIGN_COS
                     {
                         return false;
                     }
@@ -773,10 +875,34 @@ impl<P: WorldPos3> World3dCore<P> {
         scratch: &mut ContactCollector3d,
         out: &mut Vec<WorldShapeCastHit3d<P>>,
     ) -> Res {
+        self.collide_shape_with_options(
+            a,
+            t,
+            margin,
+            f,
+            ShapeQueryOptions3d::default(),
+            scratch,
+            out,
+        )
+    }
+    /// Gather contacts honoring extra convex radius, active-edge movement direction, and back-face mode.
+    #[allow(clippy::too_many_arguments)]
+    pub fn collide_shape_with_options(
+        &self,
+        a: &Shape3d,
+        t: impl Into<BodyPose3d<P>>,
+        margin: f32,
+        f: impl Into<QueryFilter3d>,
+        options: ShapeQueryOptions3d,
+        scratch: &mut ContactCollector3d,
+        out: &mut Vec<WorldShapeCastHit3d<P>>,
+    ) -> Res {
         let t = t.into();
         let ta = start(a, t)?;
         finite(margin.is_finite())?;
         check(margin >= 0.)?;
+        let f = f.into().validated()?;
+        let options = resolve_shape_options(f, options)?;
         let bounds = match a.baked() {
             Shape3d::Sphere(s) if ta.q == Quat::IDENTITY => {
                 let r = Vec3::splat(s.radius);
@@ -788,19 +914,20 @@ impl<P: WorldPos3> World3dCore<P> {
             }
             _ => a.compute_aabb(ta),
         };
-        let pad = Vec3::splat(margin);
+        let pad = Vec3::splat(margin + options.extra_convex_radius);
         let area =
             t.p.conservative_world_aabb(Aabb3::new(bounds.min - pad, bounds.max + pad));
-        self.visit(area, f.into().validated()?, true, |sh, b| {
+        self.visit(area, f, true, |sh, b| {
             let desc = sh.data();
             let plane = planes::relative(b, desc, t.p.to_dvec3());
             let (shape, tb) = relative_shape(b, t.p, desc, plane.as_ref());
-            geom::manifold::visit_oriented_patches_3d(
+            geom::manifold::visit_oriented_patches_3d_with_options(
                 a,
                 ta,
                 shape,
                 tb,
                 margin,
+                options,
                 self.s.config.simd_mode,
                 |sub, m, n, back| {
                     for i in 0..m.point_count as usize {
@@ -810,7 +937,7 @@ impl<P: WorldPos3> World3dCore<P> {
                             hit.back_face = back;
                             let mat = sample(t.p, sh, hit).material;
                             let layer = desc.filter.memberships;
-                            if hit.contact_normal.dot(-n) < 0.99999 {
+                            if hit.contact_normal.dot(-n) < FACE_ALIGN_COS {
                                 scratch.edges.add_edge(hit, mat, layer)
                             } else {
                                 scratch.edges.add_face(hit, mat, layer)
@@ -820,9 +947,10 @@ impl<P: WorldPos3> World3dCore<P> {
                 },
             );
         });
-        scratch
-            .edges
-            .flush((bounds.max - bounds.min).length() * 0.5, &mut scratch.hits);
+        scratch.edges.flush(
+            (bounds.max - bounds.min).length() * 0.5 + options.extra_convex_radius,
+            &mut scratch.hits,
+        );
         out.clear();
         for &hit in &scratch.hits {
             out.push(sample(
@@ -863,7 +991,7 @@ impl<P: WorldPos3> World3dCore<P> {
         out.sort_unstable();
         Ok(())
     }
-    /// Nearest boundary within a finite search radius.
+    /// Nearest boundary within a finite search radius (best-first BVH pruned, zero alloc).
     pub fn project_point(
         &self,
         p: P,
@@ -872,35 +1000,189 @@ impl<P: WorldPos3> World3dCore<P> {
     ) -> Res<Option<WorldPointProjection3d<P>>> {
         finite(valid_pos(p) && radius.is_finite())?;
         check(radius >= 0.)?;
-        let pad = Vec3::splat(radius);
-        let mut best = None;
-        self.visit(
-            p.conservative_world_aabb(Aabb3::new(-pad, pad)),
-            f.into().validated()?,
-            true,
-            |sh, b| {
-                let desc = sh.data();
-                let plane = planes::relative(b, desc, p.to_dvec3());
-                let (shape, tf) = relative_shape(b, p, desc, plane.as_ref());
-                let x = geom::project_point_3d(shape, tf, Vec3::ZERO, self.s.config.simd_mode);
-                if x.distance <= radius
-                    && best.as_ref().is_none_or(|old: &WorldPointProjection3d<P>| {
-                        (x.distance, sh.id, x.subshape) < (old.distance, old.shape, old.subshape)
-                    })
+        let f = f.into().validated()?;
+        let p_dvec = p.to_dvec3();
+        let mode = self.s.config.simd_mode;
+        let mut best: Option<WorldPointProjection3d<P>> = None;
+        let mut best_dist = radius;
+
+        let mut test_shape = |sh: &ShapeSlot3d, b: &BodySim3d<P>, limit: &mut f32| {
+            let desc = sh.data();
+            let plane = planes::relative(b, desc, p_dvec);
+            let (shape, tf) = relative_shape(b, p, desc, plane.as_ref());
+            let x = geom::project_point_bounded_3d(shape, tf, Vec3::ZERO, *limit, mode);
+            if x.distance <= *limit
+                && best.as_ref().is_none_or(|old| {
+                    (x.distance, sh.id, x.subshape) < (old.distance, old.shape, old.subshape)
+                })
+            {
+                *limit = x.distance;
+                best = Some(WorldPointProjection3d {
+                    body: sh.owner,
+                    shape: sh.id,
+                    subshape: x.subshape,
+                    point: p.add_f32(x.point),
+                    normal: x.normal,
+                    distance: x.distance,
+                    inside: x.inside,
+                });
+            }
+        };
+
+        for &id in &self.s.ids.planes {
+            let sh = self.s.by_index(id.index);
+            if let Ok(slot) = self.s.slot(sh.owner)
+                && f.accepts(sh, slot)
+            {
+                test_shape(sh, self.s.sim(slot), &mut best_dist);
+            }
+        }
+
+        if self.dirty {
+            for i in 0..self.s.ids.shape.high_water_mark() {
+                let sh = self.s.by_index(i as u32);
+                if self.proxies_by_shape[i].is_some()
+                    && aabb_dist_sq_f64(p_dvec, self.s.bounds(sh))
+                        <= f64::from(best_dist).next_up() * f64::from(best_dist).next_up()
+                    && let Ok(slot) = self.s.slot(sh.owner)
+                    && f.accepts(sh, slot)
                 {
-                    best = Some(WorldPointProjection3d {
-                        body: sh.owner,
-                        shape: sh.id,
-                        subshape: x.subshape,
-                        point: p.add_f32(x.point),
-                        normal: x.normal,
-                        distance: x.distance,
-                        inside: x.inside,
-                    });
+                    test_shape(sh, self.s.sim(slot), &mut best_dist);
                 }
-            },
-        );
+            }
+        } else {
+            for tree in [self.awake.committed(), self.inactive.committed()] {
+                visit_bvh4_closest_point(tree, p_dvec, f.collision, &mut best_dist, |leaf, lim| {
+                    let sh = self.s.by_index(leaf.leaf_id);
+                    if let Some(&slot) = self.s.slots.get(sh.owner.index as usize)
+                        && f.accepts(sh, slot)
+                    {
+                        test_shape(sh, self.s.sim(slot), lim);
+                    }
+                });
+            }
+        }
+
+        if !self.s.chunks.entries.is_empty() {
+            visit_bvh4_closest_point(
+                &self.s.chunks.tree,
+                p_dvec,
+                f.collision,
+                &mut best_dist,
+                |chunk_leaf, lim| {
+                    let c = &self.s.chunks.entries[chunk_leaf.leaf_id as usize];
+                    let local_p = DVec3::new(
+                        p_dvec.x - c.blas.origin.x,
+                        p_dvec.y - c.blas.origin.y,
+                        p_dvec.z - c.blas.origin.z,
+                    );
+                    visit_bvh4_closest_point(
+                        &c.blas.tree,
+                        local_p,
+                        f.collision,
+                        lim,
+                        |leaf, lim| {
+                            let Some(id) = c.shape(leaf.leaf_id) else {
+                                return;
+                            };
+                            let sh = self.s.by_index(id.index);
+                            if let Ok(slot) = self.s.slot(sh.owner)
+                                && f.accepts(sh, slot)
+                            {
+                                test_shape(sh, self.s.sim(slot), lim);
+                            }
+                        },
+                    );
+                },
+            );
+        }
+
         Ok(best)
+    }
+}
+
+#[inline(always)]
+fn aabb_dist_sq_f64(p: DVec3, a: Aabb3) -> f64 {
+    let dx = max_f64(max_f64(a.min.x as f64 - p.x, 0.0), p.x - a.max.x as f64);
+    let dy = max_f64(max_f64(a.min.y as f64 - p.y, 0.0), p.y - a.max.y as f64);
+    let dz = max_f64(max_f64(a.min.z as f64 - p.z, 0.0), p.z - a.max.z as f64);
+    dx * dx + dy * dy + dz * dz
+}
+
+fn visit_bvh4_closest_point<F>(
+    tree: &Bvh4Tree3d,
+    origin: DVec3,
+    filter: CollisionFilter,
+    limit: &mut f32,
+    mut visit_leaf: F,
+) where
+    F: FnMut(&Bvh4Leaf3d, &mut f32),
+{
+    let nodes = tree.nodes();
+    if nodes.is_empty() || !tree.root_filter().matches(filter) {
+        return;
+    }
+    let leaves = tree.leaves();
+    let max_d2 = |r: f32| {
+        let up = f64::from(r).next_up();
+        up * up
+    };
+    if aabb_dist_sq_f64(origin, tree.root_bounds()) > max_d2(*limit) {
+        return;
+    }
+    let mut stack = [(0usize, 0.0_f64); 128];
+    let mut sp = 1usize;
+    stack[0] = (0, 0.0);
+
+    while sp > 0 {
+        sp -= 1;
+        let (node_idx, node_d2) = stack[sp];
+        let mut cur_max_d2 = max_d2(*limit);
+        if node_d2 > cur_max_d2 {
+            continue;
+        }
+        let node = &nodes[node_idx];
+        let mut cands = [(0u32, 0.0_f64); 4];
+        let mut count = 0usize;
+        for slot in 0..4 {
+            let cid = node.child_id[slot];
+            if cid == EMPTY_SLOT || (node.memberships[slot] & filter.filters) == 0 {
+                continue;
+            }
+            let aabb = Aabb3::new(
+                Vec3::new(node.min_x[slot], node.min_y[slot], node.min_z[slot]),
+                Vec3::new(node.max_x[slot], node.max_y[slot], node.max_z[slot]),
+            );
+            let d2 = aabb_dist_sq_f64(origin, aabb);
+            if d2 <= cur_max_d2 {
+                cands[count] = (cid, d2);
+                count += 1;
+            }
+        }
+        for i in 1..count {
+            let item = cands[i];
+            let mut j = i;
+            while j > 0 && cands[j - 1].1 > item.1 {
+                cands[j] = cands[j - 1];
+                j -= 1;
+            }
+            cands[j] = item;
+        }
+        for &(cid, d2) in &cands[..count] {
+            if (cid & IS_LEAF_BIT) != 0 && d2 <= cur_max_d2 {
+                let leaf = &leaves[(cid & CHILD_INDEX_MASK) as usize];
+                if leaf.filter.matches(filter) {
+                    visit_leaf(leaf, limit);
+                    cur_max_d2 = max_d2(*limit);
+                }
+            }
+        }
+        for &(cid, d2) in cands[..count].iter().rev() {
+            if (cid & IS_LEAF_BIT) == 0 && d2 <= cur_max_d2 && sp < stack.len() {
+                stack[sp] = ((cid & CHILD_INDEX_MASK) as usize, d2);
+                sp += 1;
+            }
+        }
     }
 }
 
@@ -969,7 +1251,7 @@ struct ClosestLinearAcc {
 impl ClosestLinearAcc {
     #[inline(always)]
     fn record(&mut self, hit: ShapeCastHit3d, tightened: &mut Option<f32>) {
-        let is_face = hit.contact_normal.dot(hit.surface_normal) >= 0.99999;
+        let is_face = hit.contact_normal.dot(hit.surface_normal) >= FACE_ALIGN_COS;
         let next_limit = if is_face {
             narrow_up_f32(hit.precise_fraction)
         } else {
@@ -986,7 +1268,7 @@ impl ClosestLinearAcc {
             *tightened = Some(self.limit_f32);
         }
         if let Some(prev) = self.best {
-            let prev_is_face = prev.contact_normal.dot(prev.surface_normal) >= 0.99999;
+            let prev_is_face = prev.contact_normal.dot(prev.surface_normal) >= FACE_ALIGN_COS;
             if prev_is_face && hit.fraction > prev.fraction {
                 return;
             }
@@ -1014,6 +1296,7 @@ fn test_leaf_general(
     delta: DVec3,
     q: Quat,
     leaf_max_t: f64,
+    options: ShapeQueryOptions3d,
     simd_mode: SimdMode,
     acc: &mut ClosestLinearAcc,
     tightened: &mut Option<f32>,
@@ -1025,7 +1308,7 @@ fn test_leaf_general(
     {
         return;
     }
-    geom::visit_wide_cast_hits_3d(
+    geom::visit_wide_cast_hits_3d_with_options(
         a,
         ta,
         d,
@@ -1033,11 +1316,12 @@ fn test_leaf_general(
         &desc.shape,
         delta,
         q,
+        options,
         simd_mode,
         |mut hit| {
             hit.target_id = sh.id.raw();
-            if matches!(desc.shape.baked(), Shape3d::Box(_)) {
-                hit.surface_normal = box_surface_normal(hit.contact_normal, q);
+            if let Some(sn) = shape_surface_normal(&desc.shape, hit.contact_normal, q) {
+                hit.surface_normal = sn;
             }
             acc.record(hit, tightened);
         },

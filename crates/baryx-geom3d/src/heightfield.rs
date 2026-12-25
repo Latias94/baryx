@@ -1,8 +1,9 @@
 //! Regular terrain with a BVH4 over 4 by 4 cell blocks.
 use crate::{
-    MIN_SHAPE_THICKNESS_3D, Manifold3d, Shape3d, ShapeRayHit3d, local,
-    manifold::triangle_patch,
-    precision::{Vector64, outward, rotate, wide},
+    BackFaceMode, MIN_SHAPE_THICKNESS_3D, Manifold3d, RayCastOptions3d, Shape3d, ShapeRayHit3d,
+    local,
+    manifold::triangle_patch_with_options,
+    precision::{Vector64, closest_segment, outward, rotate, wide},
     relative_pair,
     trimesh::{SurfaceTriangle, dihedral, triangle_normal},
     unit_or, valid_tf,
@@ -34,6 +35,7 @@ pub struct HeightField3d {
     blocks: Bvh4Tree3d,
     bounds: Aabb3,
     mirrored: bool,
+    back_face_mode: BackFaceMode,
 }
 impl HeightField3d {
     /// Row-major local height samples before scaling.
@@ -95,8 +97,19 @@ impl HeightField3d {
             blocks: Bvh4Tree3d::default(),
             bounds: Aabb3::EMPTY,
             mirrored: false,
+            back_face_mode: BackFaceMode::IgnoreBackFaces,
         }
         .bake()
+    }
+    /// Returns a shallow clone with a different back-face collision policy.
+    pub fn with_back_face_mode(&self, mode: BackFaceMode) -> Self {
+        let mut copy = self.clone();
+        copy.back_face_mode = mode;
+        copy
+    }
+    /// Default back-face collision policy for this heightfield (`IgnoreBackFaces` by default).
+    pub fn back_face_mode(&self) -> BackFaceMode {
+        self.back_face_mode
     }
     /// Returns a scaled copy of this heightfield, supporting axis reflections.
     pub fn scaled(&self, s: Vec3) -> Result<Self, PhysicsError> {
@@ -111,6 +124,7 @@ impl HeightField3d {
             blocks: Bvh4Tree3d::default(),
             bounds: Aabb3::EMPTY,
             mirrored: false,
+            back_face_mode: self.back_face_mode,
         };
         let d = grid.scale;
         grid.mirrored = (d.x < 0.) ^ (d.y < 0.) ^ (d.z < 0.);
@@ -288,6 +302,7 @@ impl HeightField3d {
             id,
             normal: triangle_normal(vertices),
             angles: self.angles[id as usize],
+            tri_idx: id,
         })
     }
     fn visit_block(&self, id: u32, mut visit: impl FnMut(SurfaceTriangle)) {
@@ -313,6 +328,132 @@ impl HeightField3d {
                     }
                 })
             });
+    }
+    /// Best-first BVH4 point projection bounded by `max_dist_sq`, zero allocations.
+    pub(crate) fn project_point_bounded(
+        &self,
+        p: DVec3,
+        max_dist_sq: f64,
+    ) -> Option<(f64, DVec3, Vec3, u32)> {
+        let mut best_d2 = max_dist_sq;
+        let mut best = None;
+        visit_bvh4_closest_point(&self.blocks, p, &mut best_d2, |block_id, limit_d2| {
+            self.visit_block(block_id, |f| {
+                project_triangle_into(p, f, limit_d2, &mut best);
+            });
+        });
+        best.map(|(q, n, id)| (best_d2, q, n, id))
+    }
+}
+/// Best-first squared-distance traversal over any `Bvh4Tree3d`, zero allocations.
+pub(crate) fn visit_bvh4_closest_point(
+    tree: &Bvh4Tree3d,
+    p: DVec3,
+    best_d2: &mut f64,
+    mut visit_leaf: impl FnMut(u32, &mut f64),
+) {
+    let nodes = tree.nodes();
+    let leaves = tree.leaves();
+    if nodes.is_empty() {
+        return;
+    }
+    let mut stack = [(0.0_f64, 0u32); 128];
+    stack[0] = (0.0, 0);
+    let mut sp = 1usize;
+    while sp != 0 {
+        sp -= 1;
+        let (node_d2, child) = stack[sp];
+        if node_d2 > *best_d2 {
+            continue;
+        }
+        let idx = (child & CHILD_INDEX_MASK) as usize;
+        if child & IS_LEAF_BIT != 0 {
+            visit_leaf(leaves[idx].leaf_id, best_d2);
+            continue;
+        }
+        let node = &nodes[idx];
+        let base = sp;
+        for l in 0..4 {
+            let cid = node.child_id[l];
+            if cid == EMPTY_SLOT {
+                continue;
+            }
+            let dx = max_f64(
+                0.0,
+                max_f64(node.min_x[l] as f64 - p.x, p.x - node.max_x[l] as f64),
+            );
+            let dy = max_f64(
+                0.0,
+                max_f64(node.min_y[l] as f64 - p.y, p.y - node.max_y[l] as f64),
+            );
+            let dz = max_f64(
+                0.0,
+                max_f64(node.min_z[l] as f64 - p.z, p.z - node.max_z[l] as f64),
+            );
+            let d2 = dx * dx + dy * dy + dz * dz;
+            if d2 <= *best_d2 && sp < stack.len() {
+                let mut pos = sp;
+                while pos > base && stack[pos - 1].0 < d2 {
+                    stack[pos] = stack[pos - 1];
+                    pos -= 1;
+                }
+                stack[pos] = (d2, cid);
+                sp += 1;
+            }
+        }
+    }
+}
+pub(crate) fn project_triangle_into(
+    p: DVec3,
+    f: SurfaceTriangle,
+    best_d2: &mut f64,
+    best: &mut Option<(DVec3, Vec3, u32)>,
+) {
+    let [a, b, c] = f.vertices.map(wide);
+    let dx = max_f64(
+        0.0,
+        max_f64(
+            min_f64(a.x, min_f64(b.x, c.x)) - p.x,
+            p.x - max_f64(a.x, max_f64(b.x, c.x)),
+        ),
+    );
+    let dy = max_f64(
+        0.0,
+        max_f64(
+            min_f64(a.y, min_f64(b.y, c.y)) - p.y,
+            p.y - max_f64(a.y, max_f64(b.y, c.y)),
+        ),
+    );
+    let dz = max_f64(
+        0.0,
+        max_f64(
+            min_f64(a.z, min_f64(b.z, c.z)) - p.z,
+            p.z - max_f64(a.z, max_f64(b.z, c.z)),
+        ),
+    );
+    if dx * dx + dy * dy + dz * dz > *best_d2 {
+        return;
+    }
+    let edges = [(a, b), (b, c), (c, a)];
+    let n = crate::trimesh::area_vector(f.vertices);
+    let mut test = |q: DVec3| {
+        let delta = p.sub(q);
+        let d = delta.norm2();
+        if d <= *best_d2 && best.is_none_or(|(_, _, old_id)| (d, f.id) < (*best_d2, old_id)) {
+            *best_d2 = d;
+            *best = Some((q, if d == 0.0 { f.normal } else { delta.unit() }, f.id));
+        }
+    };
+    if n.norm2() > 0.0
+        && edges
+            .iter()
+            .all(|&(u, v)| v.sub(u).cross(p.sub(u)).dot(n) >= 0.0)
+    {
+        test(p.sub(n.scale(p.sub(a).dot(n) / n.norm2())));
+    } else {
+        for (u, v) in edges {
+            test(closest_segment(u, v, p));
+        }
     }
 }
 pub(crate) fn grid_world_aabb(b: Aabb3, tf: Transform3) -> Aabb3 {
@@ -453,7 +594,17 @@ pub fn raycast_heightfield_3d(
     ray: Ray3d,
     max_t: f32,
 ) -> Option<ShapeRayHit3d> {
-    raycast_grid_3d(Grid::Heights(hf), tf, ray, max_t)
+    raycast_heightfield_3d_with_options(hf, tf, ray, max_t, RayCastOptions3d::default())
+}
+/// Raycast against a heightfield honoring `options.back_face_mode`.
+pub fn raycast_heightfield_3d_with_options(
+    hf: &HeightField3d,
+    tf: Transform3,
+    ray: Ray3d,
+    max_t: f32,
+    options: RayCastOptions3d,
+) -> Option<ShapeRayHit3d> {
+    raycast_grid_3d(Grid::Heights(hf), tf, ray, max_t, options.back_face_mode)
 }
 /// Two-sided raycast against exposed faces. Equal times prefer the lowest packed ID.
 pub fn raycast_voxels_3d(
@@ -462,13 +613,24 @@ pub fn raycast_voxels_3d(
     ray: Ray3d,
     max_t: f32,
 ) -> Option<ShapeRayHit3d> {
-    raycast_grid_3d(Grid::Voxels(grid), tf, ray, max_t)
+    raycast_voxels_3d_with_options(grid, tf, ray, max_t, RayCastOptions3d::default())
+}
+/// Raycast against exposed voxel faces honoring `options.back_face_mode`.
+pub fn raycast_voxels_3d_with_options(
+    grid: &crate::VoxelGrid3d,
+    tf: Transform3,
+    ray: Ray3d,
+    max_t: f32,
+    options: RayCastOptions3d,
+) -> Option<ShapeRayHit3d> {
+    raycast_grid_3d(Grid::Voxels(grid), tf, ray, max_t, options.back_face_mode)
 }
 fn raycast_grid_3d(
     grid: Grid<'_>,
     tf: Transform3,
     ray: Ray3d,
     max_t: f32,
+    back_face_mode: BackFaceMode,
 ) -> Option<ShapeRayHit3d> {
     if !valid_tf(tf)
         || !ray.origin.is_finite()
@@ -480,20 +642,21 @@ fn raycast_grid_3d(
     }
     let max_t = min_f32(ray.max_t, max_t);
     let limit = max_t as f64 + (max_t as f64 - max_t.next_down() as f64) * 0.5;
-    let mut best: Option<(f64, u32, Vec3)> = None;
+    let mut best: Option<(f64, u32, Vec3, bool)> = None;
     visit_ray(
         RaySurface::Grid(grid),
         tf,
         wide(ray.origin),
         ray.dir,
         limit,
-        |t, n, id| {
-            if best.is_none_or(|(old, i, _)| (t, id) < (old, i)) {
-                best = Some((t, id, n));
+        back_face_mode,
+        |t, n, id, back| {
+            if best.is_none_or(|(old, i, _, _)| (t, id) < (old, i)) {
+                best = Some((t, id, n, back));
             }
         },
     );
-    let (time, id, n) = best?;
+    let (time, id, n, back_face) = best?;
 
     Some(ShapeRayHit3d {
         t: min_f32(time as f32, max_t) + 0.,
@@ -501,6 +664,7 @@ fn raycast_grid_3d(
         point: wide(ray.origin).add(wide(ray.dir).scale(time)).narrow(),
         subshape_id: id,
         triangle_index: Some(id),
+        back_face,
     })
 }
 /// Replaces output with per-triangle patches in packed ID order. Normals follow the
@@ -555,8 +719,22 @@ fn collide_shape_grid_3d(
     });
     let pad = Vec3::splat(margin);
     let bounds = Aabb3::new(b.min - pad, b.max + pad);
+    let back_face_mode = match grid {
+        Grid::Heights(h) => h.back_face_mode(),
+        Grid::Voxels(v) => v.back_face_mode(),
+    };
     let patch = |f: SurfaceTriangle| {
-        let m = triangle_patch(a.baked(), ta, f, tb, margin, mode);
+        let m = triangle_patch_with_options(
+            a.baked(),
+            ta,
+            f,
+            tb,
+            margin,
+            mode,
+            back_face_mode,
+            None,
+            0.0,
+        );
         if m.point_count > 0 {
             out.push((f.id, m.translated(origin)))
         }
@@ -575,16 +753,45 @@ pub fn visit_surface_ray_3d(
     origin: DVec3,
     dir: Vec3,
     limit: f64,
-    emit: impl FnMut(f64, Vec3, u32),
+    mut emit: impl FnMut(f64, Vec3, u32),
+) {
+    visit_surface_ray_3d_with_mode(
+        shape,
+        tf,
+        origin,
+        dir,
+        limit,
+        BackFaceMode::CollideWithBackFaces,
+        |t, n, id, _| emit(t, n, id),
+    );
+}
+/// Visit each intersected mesh or grid primitive honoring `back_face_mode` and reporting `back_face`.
+pub fn visit_surface_ray_3d_with_mode(
+    shape: &Shape3d,
+    tf: Transform3,
+    origin: DVec3,
+    dir: Vec3,
+    limit: f64,
+    back_face_mode: BackFaceMode,
+    emit: impl FnMut(f64, Vec3, u32, bool),
 ) {
     match shape.baked() {
-        Shape3d::TriMesh(m) => visit_ray(RaySurface::Mesh(m), tf, origin, dir, limit, emit),
+        Shape3d::TriMesh(m) => visit_ray(
+            RaySurface::Mesh(m),
+            tf,
+            origin,
+            dir,
+            limit,
+            back_face_mode,
+            emit,
+        ),
         Shape3d::HeightField(h) => visit_ray(
             RaySurface::Grid(Grid::Heights(h)),
             tf,
             origin,
             dir,
             limit,
+            back_face_mode,
             emit,
         ),
         Shape3d::Voxels(v) => visit_ray(
@@ -593,6 +800,7 @@ pub fn visit_surface_ray_3d(
             origin,
             dir,
             limit,
+            back_face_mode,
             emit,
         ),
         _ => {}
@@ -608,7 +816,8 @@ fn visit_ray(
     o: DVec3,
     d: Vec3,
     limit: f64,
-    mut emit: impl FnMut(f64, Vec3, u32),
+    back_face_mode: BackFaceMode,
+    mut emit: impl FnMut(f64, Vec3, u32, bool),
 ) {
     if !valid_tf(tf) || !o.is_finite() || !d.is_finite() || !limit.is_finite() || limit < 0. {
         return;
@@ -635,12 +844,12 @@ fn visit_ray(
         limit,
     };
     let mut report = |time, normal, id| {
-        let n = if wide(normal).dot(dir) > 0. {
-            -normal
-        } else {
-            normal
-        };
-        emit(time, unit_or(tf.q.rotate(n), Vec3::Y), id);
+        let back = wide(normal).dot(dir) > 0.;
+        if back && back_face_mode == BackFaceMode::IgnoreBackFaces {
+            return;
+        }
+        let n = if back { -normal } else { normal };
+        emit(time, unit_or(tf.q.rotate(n), Vec3::Y), id, back);
     };
     let traversal = || TerrainRay {
         dir: dir.scale(1. / scale),

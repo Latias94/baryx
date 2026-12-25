@@ -659,8 +659,21 @@ fn folded_mesh(rise: f32, width: f32, strip: f32) -> Shape3d {
 #[test]
 fn scaled_sliver_below_minimum_altitude_is_rejected() {
     let mesh = folded_mesh(0., 2., 0.01);
+    // Valid sub-5mm bevel triangles remain accepted; only degenerate/collapsed areas fail.
+    assert!(ScaledShape3d::try_new(mesh.clone(), Vec3::new(0.2, 3., 0.5)).is_ok());
+    let collapsed = Shape3d::TriMesh(Arc::new(
+        TriMesh3d::try_new(
+            vec![
+                Vec3::ZERO,
+                Vec3::new(1e-17, 0.0, 0.0),
+                Vec3::new(0.0, 1e-17, 0.0),
+            ],
+            vec![[0, 1, 2]],
+        )
+        .unwrap(),
+    ));
     assert!(matches!(
-        ScaledShape3d::try_new(mesh, Vec3::new(0.2, 3., 0.5)),
+        ScaledShape3d::try_new(collapsed, Vec3::splat(1e-4)),
         Err(baryx_foundation::error::PhysicsError::DegenerateShape)
     ));
 }

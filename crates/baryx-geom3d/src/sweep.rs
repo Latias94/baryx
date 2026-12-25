@@ -1,10 +1,13 @@
 //! Bounded conservative advancement, geometric projections and moving-query contacts.
 use crate::precision::{Vector64, rotate, sqrt, wide};
 use crate::{
-    Box3d, FeatureId3d, HeightField3d, Manifold3d, Shape3d, collide_shapes_3d,
-    gjk::{ConvexSupport3d, cast_core, convex},
+    BackFaceMode, Box3d, FeatureId3d, HeightField3d, Manifold3d, Shape3d, ShapeQueryOptions3d,
+    gjk::{ConvexSupport3d, InflatedSupport, cast_core, convex},
     local,
-    manifold::{segment_point, triangle_patch},
+    manifold::{
+        collide_shapes_3d, collide_shapes_3d_with_options, segment_point,
+        triangle_patch_with_options,
+    },
     point_in_shape_3d,
     trimesh::SurfaceTriangle,
     unit_or, valid_tf, world,
@@ -181,32 +184,45 @@ pub fn solve_planes_3d(planes: &[ConstraintPlane3d], velocity: Vec3, max_velocit
         return Vec3::ZERO;
     }
     let cap = max_velocity.abs();
-    let limits = [(Vec3::X, cap.x), (Vec3::Y, cap.y), (Vec3::Z, cap.z)];
-    let constraints = || {
-        planes
-            .iter()
-            .copied()
-            .chain(limits.into_iter().flat_map(|(n, c)| {
-                [
-                    ConstraintPlane3d {
-                        normal: n,
-                        offset: -c,
-                    },
-                    ConstraintPlane3d {
-                        normal: -n,
-                        offset: -c,
-                    },
-                ]
-            }))
-            .filter_map(|p| {
-                let n = wide(p.normal);
-                let scale = max_f64(n.x.abs(), max_f64(n.y.abs(), n.z.abs()));
-                (scale > 0.).then(|| (n.scale(1. / scale), p.offset as f64 / scale))
-            })
+    // Skip dummy `+-f32::MAX` cap planes so uncapped solves avoid 6.5x wasted O(N^3) work.
+    const UNBOUNDED_CAP: f32 = f32::MAX * 0.5;
+    let mut stack_buf = [(DVec3::ZERO, 0.0_f64); 64];
+    let mut heap_buf: Vec<(DVec3, f64)> = Vec::new();
+    let mut stack_len = 0usize;
+    let mut push_plane = |normal: Vec3, offset: f32| {
+        let n = wide(normal);
+        let scale = max_f64(n.x.abs(), max_f64(n.y.abs(), n.z.abs()));
+        if scale <= 0.0 {
+            return;
+        }
+        let item = (n.scale(1.0 / scale), offset as f64 / scale);
+        if heap_buf.is_empty() && stack_len < stack_buf.len() {
+            stack_buf[stack_len] = item;
+            stack_len += 1;
+        } else {
+            if heap_buf.is_empty() {
+                heap_buf.extend_from_slice(&stack_buf[..stack_len]);
+            }
+            heap_buf.push(item);
+        }
+    };
+    for &p in planes {
+        push_plane(p.normal, p.offset);
+    }
+    for (n, c) in [(Vec3::X, cap.x), (Vec3::Y, cap.y), (Vec3::Z, cap.z)] {
+        if c < UNBOUNDED_CAP {
+            push_plane(n, -c);
+            push_plane(-n, -c);
+        }
+    }
+    let all: &[(DVec3, f64)] = if heap_buf.is_empty() {
+        &stack_buf[..stack_len]
+    } else {
+        &heap_buf
     };
     let input = wide(velocity);
-    if constraints().all(|(n, o)| n.dot(input) >= o) {
-        return velocity.flush_subnormal();
+    if all.iter().all(|&(n, o)| n.dot(input) >= o) {
+        return velocity.min(cap).max(-cap).flush_subnormal();
     }
     let mut best = DVec3::ZERO;
     let mut cost = f64::INFINITY;
@@ -214,15 +230,31 @@ pub fn solve_planes_3d(planes: &[ConstraintPlane3d], velocity: Vec3, max_velocit
         if !v.is_finite() {
             return;
         }
-        // Allow only dot-product roundoff, then repair the residual in wide precision.
-        for (n, o) in constraints() {
-            let deficit = o - n.dot(v);
-            if deficit > 0. {
-                let magnitude = o.abs() + (n.x * v.x).abs() + (n.y * v.y).abs() + (n.z * v.z).abs();
-                if deficit > 32. * f64::EPSILON * magnitude {
-                    return;
+        // Allow only dot-product roundoff, repair in wide precision (up to 2 passes),
+        // then strictly re-verify every earlier constraint so nudging cannot violate one.
+        for _pass in 0..2 {
+            let mut repaired = false;
+            for &(n, o) in all {
+                let deficit = o - n.dot(v);
+                if deficit > 0.0 {
+                    let magnitude =
+                        o.abs() + (n.x * v.x).abs() + (n.y * v.y).abs() + (n.z * v.z).abs();
+                    if deficit > 32.0 * f64::EPSILON * magnitude {
+                        return;
+                    }
+                    v = v.add(n.scale(deficit / n.norm2()));
+                    repaired = true;
                 }
-                v = v.add(n.scale(deficit / n.norm2()));
+            }
+            if !repaired {
+                break;
+            }
+        }
+        for &(n, o) in all {
+            let deficit = o - n.dot(v);
+            let magnitude = o.abs() + (n.x * v.x).abs() + (n.y * v.y).abs() + (n.z * v.z).abs();
+            if deficit > 32.0 * f64::EPSILON * magnitude {
+                return;
             }
         }
         let d = v.sub(input).norm2();
@@ -231,54 +263,95 @@ pub fn solve_planes_3d(planes: &[ConstraintPlane3d], velocity: Vec3, max_velocit
             cost = d;
         }
     };
-    for (i, (n, h)) in constraints().enumerate() {
+    for (i, &(n, h)) in all.iter().enumerate() {
         // Build the tangent component directly to avoid cancellation near rest.
         let tangent = n.cross(input.cross(n));
-        consider(tangent.add(n.scale(h)).scale(1. / n.norm2()));
-        for (j, (m, k)) in constraints().take(i).enumerate() {
+        consider(tangent.add(n.scale(h)).scale(1.0 / n.norm2()));
+        for (j, &(m, k)) in all[..i].iter().enumerate() {
             let line = n.cross(m);
             let denom = line.norm2();
-            if denom == 0. {
+            if denom == 0.0 {
                 continue;
             }
             // The intersection line's point nearest zero, plus the free velocity along it.
             let rhs = m.cross(line).scale(h).add(line.cross(n).scale(k));
-            consider(rhs.add(line.scale(line.dot(input))).scale(1. / denom));
-            for (l, r) in constraints().take(j) {
+            consider(rhs.add(line.scale(line.dot(input))).scale(1.0 / denom));
+            for &(l, r) in &all[..j] {
                 let det = line.dot(l);
-                if det != 0. {
+                if det != 0.0 {
                     consider(
                         m.cross(l)
                             .scale(h)
                             .add(l.cross(n).scale(k))
                             .add(line.scale(r))
-                            .scale(1. / det),
+                            .scale(1.0 / det),
                     );
                 }
             }
         }
     }
+    if !cost.is_finite() {
+        return Vec3::ZERO;
+    }
     // Nearest rounding can put a boundary solution just outside a wall.
-    // Prefer a feasible corner of its f32 rounding cell when one exists.
-    let mut rounded = best.narrow().min(cap).max(-cap).flush_subnormal();
-    let feasible = |v| constraints().all(|(n, o)| n.dot(wide(v)) >= o);
-    if !feasible(rounded) {
+    // Search the immediate f32 rounding cell, then small inward ULP nudges if needed.
+    let feasible = |v: Vec3| {
+        v.x.abs() <= cap.x
+            && v.y.abs() <= cap.y
+            && v.z.abs() <= cap.z
+            && all.iter().all(|&(n, o)| n.dot(wide(v)) >= o)
+    };
+    let rounded = best.narrow().min(cap).max(-cap).flush_subnormal();
+    if feasible(rounded) {
+        return rounded;
+    }
+    let search_cell = |center: DVec3| -> Option<Vec3> {
         let ends = |x| [narrow_down_f32(x), narrow_up_f32(x)];
+        let mut best_v = None;
         let mut error = f64::INFINITY;
-        for x in ends(best.x) {
-            for y in ends(best.y) {
-                for z in ends(best.z) {
+        for x in ends(center.x) {
+            for y in ends(center.y) {
+                for z in ends(center.z) {
                     let v = Vec3::new(x, y, z).flush_subnormal();
                     let diff = wide(v).sub(best).norm2();
                     if diff < error && feasible(v) {
-                        rounded = v;
+                        best_v = Some(v);
                         error = diff;
                     }
                 }
             }
         }
+        best_v
+    };
+    if let Some(v) = search_cell(best) {
+        return v;
     }
-    rounded
+    // Nudge slightly inward along violated constraint normals in increasing f32 ULP steps.
+    let ulp = max_f64(
+        1.0e-7,
+        max_f64(best.x.abs(), max_f64(best.y.abs(), best.z.abs())) * f32::EPSILON as f64,
+    );
+    let mut probe = best;
+    for step in [1.0, 2.0, 4.0, 8.0] {
+        let mut push = DVec3::ZERO;
+        for &(n, o) in all {
+            if n.dot(probe) < o + step * ulp {
+                push = push.add(n.scale(1.0 / sqrt(n.norm2())));
+            }
+        }
+        let plen = sqrt(push.norm2());
+        if plen > 0.0 {
+            probe = best.add(push.scale(step * ulp / plen));
+            if let Some(v) = search_cell(probe) {
+                return v;
+            }
+        }
+    }
+    if feasible(Vec3::ZERO) {
+        Vec3::ZERO
+    } else {
+        rounded
+    }
 }
 /// Moving-query scratch. Retain across all target bodies and flush once. The caller
 /// identifies supporting face hits and candidate edge/vertex hits explicitly.
@@ -433,6 +506,41 @@ pub fn cast_shape_nonlinear_3d(
     );
     best
 }
+/// Linear convex cast against a solid or a triangle surface honoring `options`.
+#[allow(clippy::too_many_arguments)]
+pub fn cast_shape_3d_with_options(
+    a: &Shape3d,
+    ta: Transform3,
+    d: Vec3,
+    b: &Shape3d,
+    tb: Transform3,
+    max_fraction: f32,
+    options: ShapeQueryOptions3d,
+    mode: SimdMode,
+) -> Option<ShapeCastHit3d> {
+    let mut best = None;
+    visit_cast_hits_3d_with_options(
+        a,
+        ta,
+        d,
+        Vec3::ZERO,
+        b,
+        tb,
+        max_fraction,
+        64,
+        options,
+        mode,
+        |hit| {
+            if best
+                .as_ref()
+                .is_none_or(|old| cmp_cast_hit_3d(&hit, old).is_lt())
+            {
+                best = Some(hit);
+            }
+        },
+    );
+    best
+}
 /// Visit every candidate primitive so rejecting one triangle cannot hide its neighbors.
 #[allow(clippy::too_many_arguments)]
 pub fn visit_cast_hits_3d(
@@ -447,12 +555,51 @@ pub fn visit_cast_hits_3d(
     mode: SimdMode,
     emit: impl FnMut(ShapeCastHit3d),
 ) {
+    visit_cast_hits_3d_with_options(
+        a,
+        ta,
+        d,
+        angular,
+        b,
+        tb,
+        max_fraction,
+        max_iterations,
+        ShapeQueryOptions3d::default(),
+        mode,
+        emit,
+    )
+}
+/// Visit every candidate primitive honoring `options` (`back_face_mode`, `extra_convex_radius`,
+/// and `active_edge_movement_direction`).
+#[allow(clippy::too_many_arguments)]
+pub fn visit_cast_hits_3d_with_options(
+    a: &Shape3d,
+    ta: Transform3,
+    d: Vec3,
+    angular: Vec3,
+    b: &Shape3d,
+    tb: Transform3,
+    max_fraction: f32,
+    max_iterations: u32,
+    options: ShapeQueryOptions3d,
+    mode: SimdMode,
+    emit: impl FnMut(ShapeCastHit3d),
+) {
     let b = b.baked();
     if b.validate().is_err() {
         return;
     }
-    let Some(motion) = Motion::new(a, ta, d, angular, tb, max_fraction, max_iterations, mode)
-    else {
+    let Some(motion) = Motion::new_with_options(
+        a,
+        ta,
+        d,
+        angular,
+        tb,
+        max_fraction,
+        max_iterations,
+        options,
+        mode,
+    ) else {
         return;
     };
     motion.visit(b, emit)
@@ -502,8 +649,15 @@ pub fn cast_shape_about_pivot_3d(
 impl Motion<'_> {
     fn visit(&self, b: &Shape3d, mut emit: impl FnMut(ShapeCastHit3d)) {
         let mode = self.mode;
+        let default_bf = match b {
+            Shape3d::HeightField(h) => h.back_face_mode(),
+            Shape3d::Voxels(v) => v.back_face_mode(),
+            Shape3d::TriMesh(m) => m.back_face_mode(),
+            _ => BackFaceMode::CollideWithBackFaces,
+        };
+        let bf_mode = self.options.back_face_mode.unwrap_or(default_bf);
         let face = |f: SurfaceTriangle| {
-            if let Some(hit) = self.advance(&f.vertices, None, Some(f)) {
+            if let Some(hit) = self.advance(&f.vertices, None, Some(f), bf_mode) {
                 emit(hit)
             }
         };
@@ -519,10 +673,13 @@ impl Motion<'_> {
             Shape3d::Box(cube)
                 if self.angular == Vec3::ZERO && self.target_angular == Vec3::ZERO =>
             {
-                if let Some(sweep) =
-                    LinearRoundedBoxSweep3d::new_unchecked(self.shape, self.start, self.d)
-                    && let Some(hit) =
-                        sweep.cast_box(*cube, self.target_position, self.target.q, self.end as f64)
+                if let Some(sweep) = LinearRoundedBoxSweep3d::new_with_extra(
+                    self.shape,
+                    self.start,
+                    self.d,
+                    self.options.extra_convex_radius,
+                ) && let Some(hit) =
+                    sweep.cast_box(*cube, self.target_position, self.target.q, self.end as f64)
                 {
                     if let Some(hit) = hit {
                         emit(hit);
@@ -530,14 +687,14 @@ impl Motion<'_> {
                     return;
                 }
                 if let Some(target) = convex(b, mode)
-                    && let Some(hit) = self.advance(&target, Some(b), None)
+                    && let Some(hit) = self.advance(&target, Some(b), None, bf_mode)
                 {
                     emit(hit);
                 }
             }
             _ => {
                 if let Some(target) = convex(b, mode)
-                    && let Some(hit) = self.advance(&target, Some(b), None)
+                    && let Some(hit) = self.advance(&target, Some(b), None, bf_mode)
                 {
                     emit(hit)
                 }
@@ -557,7 +714,10 @@ pub fn cast_shape_heightfield_3d(
 ) -> Option<ShapeCastHit3d> {
     let motion = Motion::new(a, ta, d, Vec3::ZERO, tb, max_fraction, 64, mode)?;
     let mut best = None;
-    hf.visit(motion.bounds(), mode, |f| motion.test_face(f, &mut best));
+    let bf = hf.back_face_mode();
+    hf.visit(motion.bounds(), mode, |f| {
+        motion.test_face(f, bf, &mut best)
+    });
     best
 }
 /// Linear convex cast against exposed voxel faces.
@@ -572,7 +732,10 @@ pub fn cast_shape_voxels_3d(
 ) -> Option<ShapeCastHit3d> {
     let motion = Motion::new(a, ta, d, Vec3::ZERO, tb, max_fraction, 64, mode)?;
     let mut best = None;
-    grid.visit(motion.bounds(), mode, |f| motion.test_face(f, &mut best));
+    let bf = grid.back_face_mode();
+    grid.visit(motion.bounds(), mode, |f| {
+        motion.test_face(f, bf, &mut best)
+    });
     best
 }
 const EPS: f32 = 2.0e-6;
@@ -591,6 +754,7 @@ struct Motion<'a> {
     mode: SimdMode,
     radius: f32,
     arm: Vec3,
+    options: ShapeQueryOptions3d,
 }
 impl<'a> Motion<'a> {
     #[allow(clippy::too_many_arguments)]
@@ -604,7 +768,32 @@ impl<'a> Motion<'a> {
         iterations: u32,
         mode: SimdMode,
     ) -> Option<Self> {
+        Self::new_with_options(
+            shape,
+            start,
+            d,
+            angular,
+            target,
+            end,
+            iterations,
+            ShapeQueryOptions3d::default(),
+            mode,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_options(
+        shape: &'a Shape3d,
+        start: Transform3,
+        d: Vec3,
+        angular: Vec3,
+        target: Transform3,
+        end: f32,
+        iterations: u32,
+        options: ShapeQueryOptions3d,
+        mode: SimdMode,
+    ) -> Option<Self> {
         let shape = shape.baked();
+        let extra = options.extra_convex_radius;
         if matches!(shape, Shape3d::HalfSpace(_))
             || shape.is_concave()
             || shape.validate().is_err()
@@ -612,13 +801,15 @@ impl<'a> Motion<'a> {
             || !valid_tf(target)
             || !d.is_finite()
             || !angular.is_finite()
+            || !extra.is_finite()
+            || extra < 0.0
             || !(0.0..=1.).contains(&end)
             || iterations == 0
         {
             return None;
         }
         let b = shape.compute_aabb(Transform3::default());
-        let radius = b.min.abs().max(b.max.abs()).length();
+        let radius = b.min.abs().max(b.max.abs()).length() + extra;
         if !(angular.length() * radius).is_finite() {
             return None;
         }
@@ -637,6 +828,7 @@ impl<'a> Motion<'a> {
             mode,
             radius,
             arm: Vec3::ZERO,
+            options,
         })
     }
     fn bounds(&self) -> Aabb3 {
@@ -650,11 +842,13 @@ impl<'a> Motion<'a> {
             .sub(self.target_position)
             .sub(wide(self.arm));
         let end = start.add(wide(self.d).scale(self.end as f64));
+        let extra = Vec3::splat(self.options.extra_convex_radius);
         let bounds = if self.angular == Vec3::ZERO {
-            self.shape.compute_aabb(Transform3 {
+            let b = self.shape.compute_aabb(Transform3 {
                 p: Vec3::ZERO,
                 q: q * self.start.q,
-            })
+            });
+            Aabb3::new(b.min - extra, b.max + extra)
         } else {
             let e = Vec3::splat(self.radius);
             Aabb3::new(-e, e)
@@ -672,8 +866,13 @@ impl<'a> Motion<'a> {
         }
         swept
     }
-    fn test_face(&self, f: SurfaceTriangle, best: &mut Option<ShapeCastHit3d>) {
-        if let Some(h) = self.advance(&f.vertices, None, Some(f))
+    fn test_face(
+        &self,
+        f: SurfaceTriangle,
+        back_face_mode: BackFaceMode,
+        best: &mut Option<ShapeCastHit3d>,
+    ) {
+        if let Some(h) = self.advance(&f.vertices, None, Some(f), back_face_mode)
             && best
                 .as_ref()
                 .is_none_or(|old| cmp_cast_hit_3d(&h, old).is_lt())
@@ -682,7 +881,10 @@ impl<'a> Motion<'a> {
         }
     }
     fn plane(&self, h: crate::HalfSpace3d) -> Option<ShapeCastHit3d> {
-        let shape = convex(self.shape, self.mode)?;
+        let shape = InflatedSupport {
+            inner: convex(self.shape, self.mode)?,
+            extra: self.options.extra_convex_radius,
+        };
         let n = unit_or(self.target.q.rotate(h.normal), Vec3::Y);
         let angle = self.angular.length();
         let motion = wide(self.d);
@@ -775,8 +977,12 @@ impl<'a> Motion<'a> {
         b: &dyn ConvexSupport3d,
         solid: Option<&Shape3d>,
         face: Option<SurfaceTriangle>,
+        back_face_mode: BackFaceMode,
     ) -> Option<ShapeCastHit3d> {
-        let a = convex(self.shape, self.mode)?;
+        let a = InflatedSupport {
+            inner: convex(self.shape, self.mode)?,
+            extra: self.options.extra_convex_radius,
+        };
         let angle = self.angular.length();
         let target_angle = self.target_angular.length();
         // A centered sphere only sweeps its pivot arm. Keep the full spatial
@@ -853,9 +1059,27 @@ impl<'a> Motion<'a> {
             let mut unresolved = false;
             if gap <= EPS * 4. {
                 let m = if let Some(f) = face {
-                    triangle_patch(self.shape, qa, f, tb, EPS * 4., self.mode)
+                    triangle_patch_with_options(
+                        self.shape,
+                        qa,
+                        f,
+                        tb,
+                        EPS * 4.,
+                        self.mode,
+                        back_face_mode,
+                        self.options.active_edge_movement_direction,
+                        self.options.extra_convex_radius,
+                    )
                 } else {
-                    collide_shapes_3d(self.shape, qa, solid?, tb, EPS * 4., self.mode)
+                    collide_shapes_3d_with_options(
+                        self.shape,
+                        qa,
+                        solid?,
+                        tb,
+                        EPS * 4.,
+                        self.options,
+                        self.mode,
+                    )
                 };
                 let speed =
                     |anchor| (-m.normal).dot(self.d + self.angular.cross(arm + world(qa, anchor)));
@@ -939,6 +1163,9 @@ impl<'a> Motion<'a> {
                 }
             }
             let back = face.is_some_and(|f| tb.q.rotate(f.normal).dot(n) < 0.);
+            if back && back_face_mode == BackFaceMode::IgnoreBackFaces {
+                return None;
+            }
             let surface = face.map_or(n, |f| {
                 let r = tb.q.rotate(f.normal);
                 if back { -r } else { r }
@@ -1016,9 +1243,26 @@ pub fn project_point_3d(
     shape: &Shape3d,
     tf: Transform3,
     point: Vec3,
-    _mode: SimdMode,
+    mode: SimdMode,
 ) -> PointProjection3d {
-    if !valid_tf(tf) || !point.is_finite() || shape.validate().is_err() {
+    project_point_bounded_3d(shape, tf, point, f32::INFINITY, mode)
+}
+/// Projects onto the nearest boundary within `max_distance` using best-first QBVH/BVH pruning
+/// on concave meshes, heightfields, and voxel grids (steady-state zero allocations).
+/// Returns an invalid projection (`distance == f32::INFINITY`) if nothing lies within `max_distance`.
+pub fn project_point_bounded_3d(
+    shape: &Shape3d,
+    tf: Transform3,
+    point: Vec3,
+    max_distance: f32,
+    mode: SimdMode,
+) -> PointProjection3d {
+    if !valid_tf(tf)
+        || !point.is_finite()
+        || max_distance.is_nan()
+        || max_distance < 0.0
+        || shape.validate().is_err()
+    {
         return PointProjection3d::invalid();
     }
     let p = local(tf, point);
@@ -1100,57 +1344,36 @@ pub fn project_point_3d(
                 rounded(closest, h.radius(), n)
             }
         }
-        Shape3d::Scaled(s) => return project_point_3d(s.shape(), tf, point, _mode),
+        Shape3d::Scaled(s) => {
+            return project_point_bounded_3d(s.shape(), tf, point, max_distance, mode);
+        }
         Shape3d::TriMesh(_) | Shape3d::HeightField(_) | Shape3d::Voxels(_) => {
-            let p = crate::precision::rotate(tf.q.conjugate(), wide(point).sub(wide(tf.p)));
-            let mut best = (f64::INFINITY, p, Vec3::Y);
-            let mut subshape = 0;
-            let mut project = |f: SurfaceTriangle| {
-                let [a, b, c] = f.vertices.map(wide);
-                let edges = [(a, b), (b, c), (c, a)];
-                let n = crate::trimesh::area_vector(f.vertices);
-                let mut test = |q: DVec3| {
-                    let delta = p.sub(q);
-                    let d = delta.norm2();
-                    if (d, f.id) < (best.0, subshape) {
-                        best = (d, q, if d == 0. { f.normal } else { delta.unit() });
-                        subshape = f.id;
-                    }
-                };
-                // The face Voronoi region is the intersection of the three inward
-                // half-spaces. Outside it, minimize over the closed boundary.
-                if n.norm2() > 0.
-                    && edges
-                        .iter()
-                        .all(|&(u, v)| v.sub(u).cross(p.sub(u)).dot(n) >= 0.)
-                {
-                    test(p.sub(n.scale(p.sub(a).dot(n) / n.norm2())));
-                } else {
-                    for (u, v) in edges {
-                        test(crate::precision::closest_segment(u, v, p));
-                    }
-                }
+            let p_local = crate::precision::rotate(tf.q.conjugate(), wide(point).sub(wide(tf.p)));
+            let max_d2 = if max_distance.is_finite() {
+                let md = max_distance as f64;
+                (md * md).next_up()
+            } else {
+                f64::INFINITY
             };
-            match shape {
-                Shape3d::TriMesh(m) => {
-                    for i in 0..m.indices().len() {
-                        project(m.face(i))
-                    }
-                }
-                Shape3d::HeightField(h) => h.visit(h.local_aabb(), _mode, project),
-                Shape3d::Voxels(v) => v.visit(v.local_aabb(), _mode, project),
-                _ => (),
-            }
-            let distance = crate::precision::sqrt(best.0) as f32;
-            let point = crate::precision::rotate(tf.q, best.1)
+            let hit = match shape {
+                Shape3d::TriMesh(m) => m.project_point_bounded(p_local, max_d2, mode),
+                Shape3d::HeightField(h) => h.project_point_bounded(p_local, max_d2),
+                Shape3d::Voxels(v) => v.project_point_bounded(p_local, max_d2),
+                _ => None,
+            };
+            let Some((best_d2, best_q, best_n, subshape)) = hit else {
+                return PointProjection3d::invalid();
+            };
+            let distance = crate::precision::sqrt(best_d2) as f32;
+            let point = crate::precision::rotate(tf.q, best_q)
                 .add(wide(tf.p))
                 .narrow();
-            if !point.is_finite() || !distance.is_finite() {
+            if !point.is_finite() || !distance.is_finite() || distance > max_distance {
                 return PointProjection3d::invalid();
             }
             return PointProjection3d {
                 point,
-                normal: unit_or(tf.q.rotate(best.2), Vec3::Y),
+                normal: unit_or(tf.q.rotate(best_n), Vec3::Y),
                 distance: flush_subnormal_f32(distance),
                 inside: false,
                 subshape,
@@ -1159,7 +1382,7 @@ pub fn project_point_3d(
     };
     let distance = (q - p).length();
     let q = world(tf, q);
-    if !q.is_finite() || !distance.is_finite() {
+    if !q.is_finite() || !distance.is_finite() || distance > max_distance {
         return PointProjection3d::invalid();
     }
     PointProjection3d {
@@ -1234,11 +1457,39 @@ pub fn visit_wide_cast_hits_3d(
     mode: SimdMode,
     emit: impl FnMut(ShapeCastHit3d),
 ) {
+    visit_wide_cast_hits_3d_with_options(
+        a,
+        ta,
+        d,
+        angular,
+        b,
+        target,
+        q,
+        ShapeQueryOptions3d::default(),
+        mode,
+        emit,
+    );
+}
+/// Like [visit_wide_cast_hits_3d], honoring `options` (`back_face_mode`, `extra_convex_radius`,
+/// and `active_edge_movement_direction`).
+#[allow(clippy::too_many_arguments)]
+pub fn visit_wide_cast_hits_3d_with_options(
+    a: &Shape3d,
+    ta: Transform3,
+    d: Vec3,
+    angular: Vec3,
+    b: &Shape3d,
+    target: DVec3,
+    q: Quat,
+    options: ShapeQueryOptions3d,
+    mode: SimdMode,
+    emit: impl FnMut(ShapeCastHit3d),
+) {
     let b = b.baked();
     if b.validate().is_err() {
         return;
     }
-    let Some(mut motion) = Motion::new(
+    let Some(mut motion) = Motion::new_with_options(
         a,
         ta,
         d,
@@ -1249,6 +1500,7 @@ pub fn visit_wide_cast_hits_3d(
         },
         1.,
         64,
+        options,
         mode,
     ) else {
         return;
@@ -1283,17 +1535,39 @@ impl LinearRoundedBoxSweep3d {
     /// Returns `None` for other shape families or invalid transforms/displacements.
     #[inline]
     pub fn new(shape: &Shape3d, start: Transform3, d: Vec3) -> Option<Self> {
+        Self::new_with_extra(shape, start, d, 0.0)
+    }
+
+    /// Prepares a validated linear sweep with an extra convex inflation radius.
+    #[inline]
+    pub fn new_with_extra(
+        shape: &Shape3d,
+        start: Transform3,
+        d: Vec3,
+        extra_convex_radius: f32,
+    ) -> Option<Self> {
         let shape = shape.baked();
-        if shape.validate().is_err() || !valid_tf(start) || !d.is_finite() {
+        if shape.validate().is_err()
+            || !valid_tf(start)
+            || !d.is_finite()
+            || !extra_convex_radius.is_finite()
+            || extra_convex_radius < 0.0
+        {
             return None;
         }
-        Self::new_unchecked(shape, start, d)
+        Self::new_unchecked(shape, start, d, extra_convex_radius)
     }
 
     #[inline]
-    fn new_unchecked(shape: &Shape3d, start: Transform3, d: Vec3) -> Option<Self> {
+    fn new_unchecked(
+        shape: &Shape3d,
+        start: Transform3,
+        d: Vec3,
+        extra_convex_radius: f32,
+    ) -> Option<Self> {
         let start_p = wide(start.p);
         let identity_q = start.q == Quat::IDENTITY;
+        let extra = f64::from(extra_convex_radius);
         let (
             start_center,
             local_half_segment,
@@ -1314,7 +1588,7 @@ impl LinearRoundedBoxSweep3d {
                     start_p.add(offset),
                     DVec3::ZERO,
                     false,
-                    f64::from(s.radius),
+                    f64::from(s.radius) + extra,
                     None,
                     None,
                 )
@@ -1329,7 +1603,7 @@ impl LinearRoundedBoxSweep3d {
                 } else {
                     rotate(start.q, mid)
                 };
-                let r = f64::from(c.radius);
+                let r = f64::from(c.radius) + extra;
                 if half == DVec3::ZERO {
                     (start_p.add(offset), DVec3::ZERO, false, r, None, None)
                 } else {
@@ -2030,7 +2304,7 @@ mod tests {
         let b = Shape3d::Box(cube);
         let motion = Motion::new(a, ta, d, Vec3::ZERO, tb, end, 128, SimdMode::Scalar4)?;
         let target = convex(&b, SimdMode::Scalar4)?;
-        motion.advance(&target, Some(&b), None)
+        motion.advance(&target, Some(&b), None, BackFaceMode::CollideWithBackFaces)
     }
 
     fn check_against_oracle(

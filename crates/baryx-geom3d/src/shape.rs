@@ -22,6 +22,56 @@ pub const MAX_FAST_HULL_EDGES: usize = 128;
 /// Absolute minimum shape thickness (`0.005 m`) used for thin-shape validation (ADR-0006, ADR-0011).
 pub const MIN_SHAPE_THICKNESS_3D: f32 = 0.005;
 
+/// Controls how one-sided triangle surfaces handle contacts, sweeps, and raycasts from behind.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+pub enum BackFaceMode {
+    /// Ignore reverse-side hits and keep straddling bodies pushing outward from the front side.
+    IgnoreBackFaces,
+    /// Treat triangle surfaces as two-sided, flipping normals on reverse-side hits.
+    #[default]
+    CollideWithBackFaces,
+}
+
+/// Options controlling 3D raycast back-face culling and solid-interior behavior.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct RayCastOptions3d {
+    /// Whether reverse-side triangle hits are ignored or reported.
+    pub back_face_mode: BackFaceMode,
+    /// When `true`, rays starting inside a convex solid hit at `t = 0`.
+    /// When `false`, rays starting inside a convex solid continue to the exit surface (`t > 0`).
+    pub treat_convex_as_solid: bool,
+}
+
+impl Default for RayCastOptions3d {
+    fn default() -> Self {
+        Self {
+            back_face_mode: BackFaceMode::CollideWithBackFaces,
+            treat_convex_as_solid: true,
+        }
+    }
+}
+
+/// Options controlling 3D shape-cast and collide-shape queries.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShapeQueryOptions3d {
+    /// Optional override for reverse-side triangle surface handling (`None` uses the surface default).
+    pub back_face_mode: Option<BackFaceMode>,
+    /// Non-negative convex inflation added to the query shape during casts or contacts.
+    pub extra_convex_radius: f32,
+    /// Optional world-space movement hint for active-edge normal fixup when grazing concave seams.
+    pub active_edge_movement_direction: Option<Vec3>,
+}
+
+impl Default for ShapeQueryOptions3d {
+    fn default() -> Self {
+        Self {
+            back_face_mode: None,
+            extra_convex_radius: 0.0,
+            active_edge_movement_direction: None,
+        }
+    }
+}
+
 /// Dispatch tier for convex polyhedra based on Euler triple limits `(V, F, E) <= 128`.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum HullDispatchTier {

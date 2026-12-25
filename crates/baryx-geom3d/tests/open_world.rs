@@ -556,8 +556,8 @@ fn nonuniform_reflection_recomputes_dihedral_and_inverse_transpose() {
         vec![[0, 1, 2], [1, 0, 3]],
     )
     .unwrap();
-    // Even a shallow convex fold must support a contact along its ridge.
-    assert!(mesh.edge_angles()[0][0] > 0);
+    // A 2.86 degree convex fold is below the 5 degree active-edge threshold and starts smooth.
+    assert_eq!(mesh.edge_angles()[0][0], -1);
     let scaled =
         ScaledShape3d::try_new(Shape3d::TriMesh(Arc::new(mesh)), V::new(-1., 20., 1.)).unwrap();
     let Shape3d::TriMesh(m) = scaled.shape() else {

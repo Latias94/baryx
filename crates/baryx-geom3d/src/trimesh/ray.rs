@@ -4,6 +4,7 @@ use super::{
     qbvh::{Accel, EMPTY, LEAF, Node, Packet, STACK, xyz},
 };
 use crate::{
+    BackFaceMode,
     precision::{Vector64, rotate, wide},
     unit_or, valid_tf,
 };
@@ -21,6 +22,7 @@ struct Cast<'a> {
     pad: [f32; 3],
     reciprocal: [f32; 3],
     accurate: bool,
+    back_face_mode: BackFaceMode,
 }
 impl TriMesh3d {
     /// Closest two-sided hit in the original ray parameterization. Returns
@@ -33,6 +35,26 @@ impl TriMesh3d {
         limit: f64,
         mode: SimdMode,
     ) -> Option<(f64, Vec3, u32)> {
+        let (t, n, id, _) = self.closest_ray_f64_with_mode(
+            tf,
+            origin,
+            dir,
+            limit,
+            BackFaceMode::CollideWithBackFaces,
+            mode,
+        )?;
+        Some((t, n, id))
+    }
+    /// Closest hit honoring `back_face_mode`. Returns `(t, oriented_world_normal, original_subshape_id, back_face)`.
+    pub fn closest_ray_f64_with_mode(
+        &self,
+        tf: Transform3,
+        origin: DVec3,
+        dir: Vec3,
+        limit: f64,
+        back_face_mode: BackFaceMode,
+        mode: SimdMode,
+    ) -> Option<(f64, Vec3, u32, bool)> {
         if !valid_tf(tf)
             || !origin.is_finite()
             || !dir.is_finite()
@@ -47,20 +69,22 @@ impl TriMesh3d {
         } else {
             (rotate(inv, origin.sub(wide(tf.p))), rotate(inv, wide(dir)))
         };
-        let (t, n, i) = self.closest_local(o, d, limit, mode)?;
+        let (t, n, i, back) = self.closest_local_with_mode(o, d, limit, back_face_mode, mode)?;
         Some((
             t,
             unit_or(tf.q.rotate(n), Vec3::Y),
             self.originals[i as usize],
+            back,
         ))
     }
-    pub(crate) fn closest_local(
+    pub(crate) fn closest_local_with_mode(
         &self,
         origin: DVec3,
         dir: DVec3,
         limit: f64,
+        back_face_mode: BackFaceMode,
         mode: SimdMode,
-    ) -> Option<(f64, Vec3, u32)> {
+    ) -> Option<(f64, Vec3, u32, bool)> {
         let d = [dir.x, dir.y, dir.z];
         let mut axis = 0;
         for k in 1..3 {
@@ -97,10 +121,12 @@ impl TriMesh3d {
                 pad,
                 reciprocal: d.map(|v| if v == 0. { 0. } else { (1. / v) as f32 }),
                 accurate,
+                back_face_mode,
             },
         )?;
         let n = self.normals[i as usize];
-        Some((t, if wide(n).dot(dir) > 0. { -n } else { n }, i))
+        let back = wide(n).dot(dir) > 0.;
+        Some((t, if back { -n } else { n }, i, back))
     }
 }
 impl Cast<'_> {
@@ -287,6 +313,11 @@ impl Simd4Dispatch for Cast<'_> {
                 while mask != 0 {
                     let l = mask.trailing_zeros() as usize;
                     mask &= mask - 1;
+                    if self.back_face_mode == BackFaceMode::IgnoreBackFaces
+                        && wide(p.normal(l)).dot(self.dir) > 0.0
+                    {
+                        continue;
+                    }
                     let i = p.ids[l];
                     if let Some(t) = self.triangle(p.vertices(l))
                         && best.is_none_or(|(_, old)| {
