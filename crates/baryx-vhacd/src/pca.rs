@@ -220,6 +220,35 @@ pub(crate) fn from_triangles(tris: &[[Vec3; 3]]) -> PrincipalAxes {
     jacobi_eigen(cov)
 }
 
+/// Exact area-weighted surface covariance over canonically sorted `DVec3` triangles.
+pub(crate) fn from_dvec3_triangles(tris: &[[DVec3; 3]]) -> PrincipalAxes {
+    let mut total_area = 0.0;
+    let mut weighted_mean = DVec3::ZERO;
+    for &[a, b, c] in tris {
+        let area = 0.5 * (b - a).cross(c - a).length();
+        total_area += area;
+        weighted_mean += (a + b + c) * (area / 3.0);
+    }
+    if total_area <= 0.0 || !total_area.is_finite() {
+        return PrincipalAxes::IDENTITY;
+    }
+    let mean = weighted_mean / total_area;
+    let mut cov = [[0.0; 3]; 3];
+    for &[a, b, c] in tris {
+        let area = 0.5 * (b - a).cross(c - a).length();
+        let w = area / 12.0;
+        let da = a - mean;
+        let db = b - mean;
+        let dc = c - mean;
+        let dm = (da + db + dc) / 3.0;
+        add_outer(&mut cov, da, w);
+        add_outer(&mut cov, db, w);
+        add_outer(&mut cov, dc, w);
+        add_outer(&mut cov, dm, 9.0 * w);
+    }
+    jacobi_eigen(cov)
+}
+
 /// Physical-space covariance over lexicographically sorted voxel cells.
 pub(crate) fn from_cells(cells: &[Cell], cell_size: DVec3) -> PrincipalAxes {
     if cells.is_empty() {

@@ -1,4 +1,7 @@
-use crate::{VhacdParams, concavity::Part, input::Mesh, pca, voxelize::Cell};
+use crate::{
+    VhacdParams, VhacdStage, concavity::Part, input::Mesh, observer::ProgressTracker, pca,
+    voxelize::Cell,
+};
 use alloc::vec::Vec;
 use baryx_foundation::math::{DVec3, abs_f64, max_f64, min_f64};
 use core::cmp::Reverse;
@@ -453,7 +456,13 @@ fn best_cut(
     best
 }
 
-pub(crate) fn refine(parts: &mut Vec<Part>, total: usize, mesh: &Mesh, params: &VhacdParams) {
+pub(crate) fn refine(
+    parts: &mut Vec<Part>,
+    total: usize,
+    mesh: &Mesh,
+    params: &VhacdParams,
+    tracker: &mut ProgressTracker<'_>,
+) -> bool {
     // Allow over-splitting up to 2 * max_convex_hulls (and up to 3x initial islands capped
     // at 96 when initial disconnected islands exceed max_convex_hulls) before merge::reduce.
     let split_limit = if params.max_convex_hulls <= 1 {
@@ -467,6 +476,9 @@ pub(crate) fn refine(parts: &mut Vec<Part>, total: usize, mesh: &Mesh, params: &
         (2 * params.max_convex_hulls).min(256)
     };
     while parts.len() < split_limit {
+        if !tracker.report_sub(0.35, 0.75, parts.len(), split_limit, VhacdStage::Split) {
+            return false;
+        }
         let dig_pick = parts
             .iter()
             .enumerate()
@@ -532,4 +544,5 @@ pub(crate) fn refine(parts: &mut Vec<Part>, total: usize, mesh: &Mesh, params: &
         }
     }
     parts.sort_unstable_by_key(|p| p.cells[0]);
+    true
 }

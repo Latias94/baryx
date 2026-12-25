@@ -33,7 +33,7 @@ pub(crate) fn label(
 
 fn expand_bits_8(v: u32) -> u32 {
     let mut x = v & 0xFF;
-    x = (x | (x << 8)) & 0x00F0_0F0F;
+    x = (x | (x << 8)) & 0x0000_F00F;
     x = (x | (x << 4)) & 0x030C_30C3;
     x = (x | (x << 2)) & 0x0924_9249;
     x
