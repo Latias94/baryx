@@ -228,6 +228,13 @@ pub(crate) struct ColorPairs {
     joints: [JointPairs; OVERFLOW_COLOR_INDEX],
 }
 
+/// Maximum deterministic linear speed for dynamic 2D bodies (Box2D v3 `B2_MAX_LINEAR_SPEED`).
+pub(crate) const MAX_LINEAR_SPEED_2D: f32 = 400.0;
+/// Maximum per-step angular rotation for ordinary non-bullet dynamic 2D bodies (Box2D v3 `B2_MAX_ROTATION`).
+pub(crate) const MAX_ANGULAR_ROTATION_PER_STEP_2D: f32 = core::f32::consts::FRAC_PI_4;
+/// Maximum per-step angular rotation for fast-rotating bullet 2D bodies (`IS_BULLET`).
+pub(crate) const MAX_BULLET_ROTATION_PER_STEP_2D: f32 = core::f32::consts::TAU;
+
 /// Pre-allocated solver scratch workspace reused across steps (zero steady-state heap allocations).
 #[derive(Clone, Debug)]
 pub(crate) struct ScratchSolver2d {
@@ -238,6 +245,7 @@ pub(crate) struct ScratchSolver2d {
     // state makes each gather/scatter operand exactly 32 bytes.
     pub awake_travel: Vec<f32>,
     pub readonly_travel: Vec<f32>,
+    pub awake_allow_fast_rot: Vec<bool>,
     pub target_angles: Vec<(usize, f32)>,
     pub body_to_encoded: Vec<u32>,
     pub need_sweep: bool,
@@ -258,6 +266,7 @@ impl Default for ScratchSolver2d {
             readonly_states: Vec::new(),
             awake_travel: Vec::new(),
             readonly_travel: Vec::new(),
+            awake_allow_fast_rot: Vec::new(),
             target_angles: Vec::new(),
             body_to_encoded: Vec::new(),
             need_sweep: false,
@@ -272,11 +281,45 @@ impl Default for ScratchSolver2d {
     }
 }
 
-/// Deterministic trig-free 2D rotation integration (Box2D v3 `b2IntegrateRotation`).
+/// Deterministic trig-free 2D rotation integration (Box2D v3 `b2IntegrateRotation`),
+/// normalized scale-invariantly so extreme finite `delta_angle` never overflows `c*c + s*s` to `NaN`.
 #[inline(always)]
 pub(crate) fn integrate_rotation_2d(q: Rot2, delta_angle: f32) -> Rot2 {
+    if !delta_angle.is_finite() {
+        return Rot2 {
+            cos: f32::NAN,
+            sin: f32::NAN,
+        };
+    }
     let c = q.cos - (delta_angle * q.sin);
     let s = q.sin + (delta_angle * q.cos);
+    let m = max_f32(abs_f32(c), abs_f32(s));
+    if !m.is_finite() {
+        // Re-evaluate scaled by `1 / |delta_angle|` when `delta_angle` itself overflowed `q`.
+        let inv = 1.0 / abs_f32(delta_angle);
+        let cs = q.cos * inv - (delta_angle * inv) * q.sin;
+        let ss = q.sin * inv + (delta_angle * inv) * q.cos;
+        let len = sqrt_f32((cs * cs) + (ss * ss));
+        return if len > 1.0e-20 {
+            let k = 1.0 / len;
+            Rot2 {
+                cos: cs * k,
+                sin: ss * k,
+            }
+        } else {
+            Rot2::IDENTITY
+        };
+    }
+    if m > 1.0e15 {
+        let inv_m = 1.0 / m;
+        let cs = c * inv_m;
+        let ss = s * inv_m;
+        let inv = 1.0 / sqrt_f32((cs * cs) + (ss * ss));
+        return Rot2 {
+            cos: cs * inv,
+            sin: ss * inv,
+        };
+    }
     let len = sqrt_f32((c * c) + (s * s));
     if len > 1.0e-20 {
         let inv = 1.0 / len;
@@ -287,6 +330,37 @@ pub(crate) fn integrate_rotation_2d(q: Rot2, delta_angle: f32) -> Rot2 {
     } else {
         Rot2::IDENTITY
     }
+}
+
+#[inline(always)]
+fn clamp_linear_speed_2d(v: Vec2, max_speed: f32) -> Vec2 {
+    if !v.is_finite() {
+        return v;
+    }
+    let m = max_f32(abs_f32(v.x), abs_f32(v.y));
+    // Leave near-FLT_MAX numeric-overflow bombs untouched so the quarantine firewall catches them,
+    // while clamping all physical and extreme-squeeze velocities smoothly to `max_speed`.
+    if m <= max_speed * 0.707_106_77 || m > 1.0e35 {
+        return v;
+    }
+    let inv_m = 1.0 / m;
+    let sx = v.x * inv_m;
+    let sy = v.y * inv_m;
+    let norm = sqrt_f32((sx * sx) + (sy * sy));
+    if m * norm > max_speed {
+        let scale = max_speed / norm;
+        Vec2::new(sx * scale, sy * scale)
+    } else {
+        v
+    }
+}
+
+#[inline(always)]
+fn clamp_angular_speed_2d(w: f32, max_ang_speed: f32) -> f32 {
+    if !w.is_finite() {
+        return w;
+    }
+    clamp_f32(w, -max_ang_speed, max_ang_speed)
 }
 
 #[inline(always)]
@@ -313,6 +387,18 @@ pub(crate) fn integrate_position_2d(st: &mut BodyState2d, h: f32) -> f32 {
     let dw = h * st.ang_vel;
     st.delta_rot = integrate_rotation_2d(st.delta_rot, dw);
     dw
+}
+
+#[inline(always)]
+fn integrate_dynamic_position_2d(
+    st: &mut BodyState2d,
+    travel: &mut f32,
+    h: f32,
+    max_ang_speed: f32,
+) {
+    st.lin_vel = clamp_linear_speed_2d(st.lin_vel, MAX_LINEAR_SPEED_2D);
+    st.ang_vel = clamp_angular_speed_2d(st.ang_vel, max_ang_speed);
+    integrate_sweep_2d(st, travel, h);
 }
 
 #[inline(always)]
@@ -468,7 +554,8 @@ impl SimdDispatch for WarmStart2dKernel<'_> {
 }
 
 /// Branchless exact 2×2 SPD LCP solver for `K * x - b >= 0, x >= 0, x^T (K*x - b) = 0`,
-/// matching Box2D's 4-case active-set block solver with bit-exact SIMD parity across W8/W4/Scalar.
+/// matching Box2D's 4-case active-set block solver with explicit `empty` detection and sequential
+/// Gauss-Seidel fallback so `f32` boundary rounding never silently zeroes both normal impulses.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn solve_block_lcp_2x2_simd<S: Simd>(
@@ -507,12 +594,24 @@ fn solve_block_lcp_2x2_simd<S: Simd>(
         s.cmp_ge(s.sub(s.mul(k01, c3_x1), b0), zero),
     );
 
+    // Case 4: both inactive (`b0 <= 0 && b1 <= 0`).
+    let empty = s.mask_and(s.cmp_le(b0, zero), s.cmp_le(b1, zero));
+    let solved = s.mask_or(empty, s.mask_or(ok1, s.mask_or(ok2, ok3)));
+
     // Priority select: Case 1 -> Case 2 -> Case 3 -> Case 4 (0, 0).
     let x1_34 = s.select(ok3, c3_x1, zero);
     let x0_234 = s.select(ok2, c2_x0, zero);
     let x1_234 = s.select(ok2, zero, x1_34);
-    let x0 = s.select(ok1, c1_x0, x0_234);
-    let x1 = s.select(ok1, c1_x1, x1_234);
+    let mut x0 = s.select(ok1, c1_x0, x0_234);
+    let mut x1 = s.select(ok1, c1_x1, x1_234);
+
+    // Rounding hole fallback: sequential projected Gauss-Seidel never drops support to (0, 0).
+    if s.any_true(s.mask_not(solved)) {
+        let fb_x0 = s.max_zero(c2_x0);
+        let fb_x1 = s.max_zero(s.mul(s.sub(b1, s.mul(k01, fb_x0)), inv_k11));
+        x0 = s.select(solved, x0, fb_x0);
+        x1 = s.select(solved, x1, fb_x1);
+    }
     (x0, x1)
 }
 
@@ -542,7 +641,12 @@ fn solve_block_lcp_2x2_scalar(
     if c3_x1 >= 0.0 && ((k01 * c3_x1) - b0) >= 0.0 {
         return (0.0, c3_x1);
     }
-    (0.0, 0.0)
+    if b0 <= 0.0 && b1 <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let fb_x0 = max_f32(c2_x0, 0.0);
+    let fb_x1 = max_f32((b1 - (k01 * fb_x0)) * inv_k11, 0.0);
+    (fb_x0, fb_x1)
 }
 
 struct PushContacts2dKernel<'a> {
@@ -1185,6 +1289,7 @@ fn write_scalar_state(encoded: u32, val: BodyState2d, awake: &mut [BodyState2d])
 pub(crate) fn solve_2d_step(
     step_index: u64,
     dt: f32,
+    prev_substep_h: f32,
     gravity: Vec2,
     config: &SolverConfig,
     bodies: &mut [BodyData2d],
@@ -1199,6 +1304,9 @@ pub(crate) fn solve_2d_step(
     let substeps = config.substeps + config.extra_substeps;
     let h = dt / (substeps as f32);
     let inv_h = 1.0 / h;
+    let inv_dt = 1.0 / dt;
+    let max_ang_speed_normal = MAX_ANGULAR_ROTATION_PER_STEP_2D * inv_dt;
+    let max_ang_speed_bullet = MAX_BULLET_ROTATION_PER_STEP_2D * inv_dt;
     let simd_level = SimdLevel::resolve(config.simd_mode);
 
     let dyn_softness = Softness::from_hertz_zeta_with_cap(
@@ -1213,10 +1321,12 @@ pub(crate) fn solve_2d_step(
         h,
         0.25,
     );
-    let warm_scale = if config.enable_warm_starting {
-        1.0
-    } else {
+    let warm_scale = if !config.enable_warm_starting {
         0.0
+    } else if prev_substep_h > 0.0 {
+        min_f32(h / prev_substep_h, 4.0)
+    } else {
+        1.0
     };
 
     let mut bounce = [false; GRAPH_COLOR_COUNT - 1];
@@ -1488,11 +1598,8 @@ pub(crate) fn solve_2d_step(
         extensions.clear_impulses()
     }
     extensions.run(Stage::Step, step_index, 0, h, scratch, bodies)?;
-    let sweep = scratch.need_sweep || scratch.readonly_states.len() > 1;
-    if sweep {
-        scratch.awake_travel.clear();
-        scratch.awake_travel.resize(scratch.awake_states.len(), 0.);
-    }
+    scratch.awake_travel.clear();
+    scratch.awake_travel.resize(scratch.awake_states.len(), 0.);
     scratch.readonly_travel.clear();
     scratch
         .readonly_travel
@@ -1629,32 +1736,27 @@ pub(crate) fn solve_2d_step(
             extensions.run(Stage::Push, step_index, substep, h, scratch, bodies)?;
         }
         // The normalized increment (1, h*w) rotates by atan2(h*w, 1).
-        if sweep {
-            for_each_dense_pair(
-                &mut scratch.awake_states,
-                &mut scratch.awake_travel,
-                grain,
-                TaskKind::SolverGang,
-                scheduler,
-                |_, states, travel| {
-                    for (st, path) in states.iter_mut().zip(travel) {
-                        integrate_sweep_2d(st, path, h);
-                    }
-                },
-            )?;
-        } else {
-            for_each_dense_chunk(
-                &mut scratch.awake_states,
-                grain,
-                TaskKind::SolverGang,
-                scheduler,
-                |_, states| {
-                    for st in states {
-                        integrate_position_2d(st, h);
-                    }
-                },
-            )?;
-        }
+        // Always track signed angular travel and enforce velocity clamps after Push.
+        let fast_rot = &scratch.awake_allow_fast_rot;
+        for_each_dense_pair(
+            &mut scratch.awake_states,
+            &mut scratch.awake_travel,
+            grain,
+            TaskKind::SolverGang,
+            scheduler,
+            |base, states, travel| {
+                for ((st, path), &allow_fast) in
+                    states.iter_mut().zip(travel).zip(&fast_rot[base..])
+                {
+                    let max_ang = if allow_fast {
+                        max_ang_speed_bullet
+                    } else {
+                        max_ang_speed_normal
+                    };
+                    integrate_dynamic_position_2d(st, path, h, max_ang);
+                }
+            },
+        )?;
         let mut start = 1;
         for &(index, angle) in &scratch.target_angles {
             for i in start..index {
@@ -2125,4 +2227,82 @@ fn restitution_overflow_2d(
     }
     write_scalar_state(oc.encoded_a, sa, awake);
     write_scalar_state(oc.encoded_b, sb, awake);
+}
+
+#[cfg(test)]
+mod block_lcp_tests {
+    use super::*;
+    use baryx_foundation::simd::SimdMode;
+
+    struct BlockLcpSimdHarness {
+        k00: f32,
+        k11: f32,
+        k01: f32,
+        b0: f32,
+        b1: f32,
+    }
+
+    impl SimdDispatch for BlockLcpSimdHarness {
+        type Output = (f32, f32);
+        fn call<S: Simd>(self, s: S) -> (f32, f32) {
+            let det = self.k00 * self.k11 - self.k01 * self.k01;
+            let inv_det = 1.0 / det;
+            let (x0, x1) = solve_block_lcp_2x2_simd(
+                s,
+                s.splat_f32(self.k00),
+                s.splat_f32(self.k01),
+                s.splat_f32(self.k11),
+                s.splat_f32(1.0 / self.k00),
+                s.splat_f32(1.0 / self.k11),
+                s.splat_f32(inv_det),
+                s.splat_f32(self.b0),
+                s.splat_f32(self.b1),
+            );
+            let mut o0 = [0.0f32; WIDE];
+            let mut o1 = [0.0f32; WIDE];
+            s.store_f32s(x0, &mut o0[..S::LANES]);
+            s.store_f32s(x1, &mut o1[..S::LANES]);
+            (o0[0], o1[0])
+        }
+    }
+
+    /// M2-02 exact counterexample where unconstrained + single-point branches all fail `>= 0`
+    /// under f32 rounding and the old solver silently dropped both impulses to `(0, 0)`.
+    #[test]
+    fn m2_02_block_lcp_2x2_never_drops_nonzero_impulse_on_scalar_and_simd() {
+        let k00 = 47.135_723_f32;
+        let k11 = 53.798_016_f32;
+        let k01 = 16.361_28_f32;
+        let b0 = 21.919_321_f32;
+        let b1 = 7.608_415_f32;
+        let det = k00 * k11 - k01 * k01;
+        let inv_det = 1.0 / det;
+        let (sx0, sx1) =
+            solve_block_lcp_2x2_scalar(k00, k01, k11, 1.0 / k00, 1.0 / k11, inv_det, b0, b1);
+        assert!(
+            sx0 > 0.4 && sx1 >= 0.0,
+            "scalar LCP dropped impulse: ({sx0}, {sx1})"
+        );
+        let r0 = k00 * sx0 + k01 * sx1 - b0;
+        let r1 = k01 * sx0 + k11 * sx1 - b1;
+        assert!(
+            r0.abs() < 1.0e-4 && r1 >= -1.0e-4,
+            "invalid LCP residual: ({r0}, {r1})"
+        );
+
+        for mode in [SimdMode::Scalar4, SimdMode::Wide4, SimdMode::Auto] {
+            let (vx0, vx1) = dispatch_simd(
+                SimdLevel::resolve(mode),
+                BlockLcpSimdHarness {
+                    k00,
+                    k11,
+                    k01,
+                    b0,
+                    b1,
+                },
+            );
+            assert_eq!(vx0.to_bits(), sx0.to_bits(), "mode={mode:?}");
+            assert_eq!(vx1.to_bits(), sx1.to_bits(), "mode={mode:?}");
+        }
+    }
 }

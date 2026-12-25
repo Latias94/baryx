@@ -217,6 +217,9 @@ pub(crate) struct BodyData2d {
     pub first_shape: u32,
     /// Number of live attached joints with `collide_connected == false` (O(1) narrowphase fast-path).
     pub non_colliding_joint_count: u32,
+    /// Derived maximum local radius of attached shapes around `local_center` (meters).
+    /// Used for extent-scaled sleep and rotational fast-static CCD checks; recomputed on shape/mass edits.
+    pub max_extent: f32,
 }
 
 impl Default for BodyData2d {
@@ -246,6 +249,7 @@ impl Default for BodyData2d {
             quarantined: false,
             first_shape: u32::MAX,
             non_colliding_joint_count: 0,
+            max_extent: 0.0,
         }
     }
 }

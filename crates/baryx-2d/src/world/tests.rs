@@ -650,3 +650,174 @@ fn derived_load_overflow_does_not_modify_the_body() {
         before
     );
 }
+
+#[test]
+fn m3_p1_9_incremental_bvh_refit_avoids_full_rebuild_and_rebalances_on_drift() {
+    let mut w = World2d::try_with_config(
+        Vec2::ZERO,
+        SolverConfig {
+            enable_sleeping: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut bodies = Vec::new();
+    for i in 0..128 {
+        let x = (i % 16) as f32 * 3.0;
+        let y = (i / 16) as f32 * 3.0;
+        let b = w
+            .create_body(BodyDesc2d::dynamic_at(Vec2::new(x, y)))
+            .unwrap();
+        w.attach_shape(b, circle()).unwrap();
+        bodies.push(b);
+    }
+    w.step(1.0 / 60.0, &InlineScheduler).unwrap();
+    let builds_after_init = w.awake_bvh.rebuild_count();
+
+    // Move a single body faster than fat margin for 10 steps: must refit incrementally without full SAH rebuilds.
+    w.set_body_velocity(bodies[0], Vec2::new(8.0, 0.0), 0.0)
+        .unwrap();
+    for _ in 0..10 {
+        w.step(1.0 / 60.0, &InlineScheduler).unwrap();
+    }
+    assert_eq!(
+        w.awake_bvh.rebuild_count(),
+        builds_after_init,
+        "single mover should refit incrementally without full SAH rebuild"
+    );
+
+    // Drive a subset monotonically across a 400m span so SAH ancestor perimeter bloats past 1.5x.
+    for (i, &b) in bodies.iter().enumerate().take(12) {
+        let dir = if i % 2 == 0 {
+            Vec2::new(300.0, 250.0)
+        } else {
+            Vec2::new(-300.0, -250.0)
+        };
+        w.set_body_velocity(b, dir, 0.0).unwrap();
+    }
+    for _ in 0..30 {
+        w.step(1.0 / 60.0, &InlineScheduler).unwrap();
+    }
+    assert!(
+        w.awake_bvh.rebuild_count() > builds_after_init,
+        "SAH watchdog must trigger rebalance after spatial scrambling"
+    );
+}
+
+#[cfg(feature = "f64-world")]
+#[test]
+fn m4_p0_5_world2d_f64_raycast_visits_sublinear_leaves_and_matches_bruteforce() {
+    let origin = DVec2::new(100_000.1234567, 100_000.9876543);
+    let mut w = World2dF64::try_with_origin(origin, Vec2::ZERO, SolverConfig::default()).unwrap();
+    let mut shapes = Vec::new();
+    for gx in 0..32 {
+        for gy in 0..32 {
+            let pos = DVec2::new(origin.x + gx as f64 * 4.0, origin.y + gy as f64 * 4.0);
+            let b = w
+                .create_body_f64(pos, BodyDesc2d::static_at(Vec2::ZERO))
+                .unwrap();
+            let s = w
+                .attach_shape(
+                    b,
+                    ShapeDesc2d::new(Shape2d::Box(
+                        baryx_geom2d::Box2d::try_new(Vec2::splat(0.5)).unwrap(),
+                    )),
+                )
+                .unwrap();
+            shapes.push(s);
+        }
+    }
+    w.sync_queries();
+
+    let ray_origin = DVec2::new(origin.x - 10.0, origin.y + 6.0 * 4.0);
+    let dir = Vec2::new(1.0, 0.03).normalize_or_zero();
+    let max_t = 300.0;
+
+    let mut visited = 0usize;
+    let pred_hit = w
+        .cast_ray_f64_with_predicate(ray_origin, dir, max_t, QueryFilter2d::ALL, |_, _| {
+            visited += 1;
+            true
+        })
+        .expect("f64 diagonal ray should hit grid");
+    assert!(
+        visited < 64,
+        "expected O(log N) leaf visits on 1024-box grid, visited {visited}"
+    );
+
+    let closest = w
+        .cast_ray_f64(ray_origin, dir, max_t as f32, QueryFilter2d::ALL)
+        .unwrap();
+    assert_eq!(closest.shape_id, pred_hit.shape_id);
+    assert!((closest.t - pred_hit.t).abs() < 1.0e-9);
+    // Expected hit is column 0, row 6 (x = origin.x - 0.5 => dist ~ 9.5).
+    assert_eq!(closest.shape_id, shapes[6]);
+}
+
+#[test]
+fn m4_p1_6_bounded_project_point_visits_sublinear_leaves_and_matches_bruteforce() {
+    let mut w = World2d::new();
+    for gx in 0..32 {
+        for gy in 0..32 {
+            let b = w
+                .create_body(BodyDesc2d::static_at(Vec2::new(
+                    gx as f32 * 4.0,
+                    gy as f32 * 4.0,
+                )))
+                .unwrap();
+            w.attach_shape(
+                b,
+                ShapeDesc2d::new(Shape2d::Box(
+                    baryx_geom2d::Box2d::try_new(Vec2::splat(0.5)).unwrap(),
+                )),
+            )
+            .unwrap();
+        }
+    }
+    w.sync_queries();
+
+    let query = Vec2::new(20.8, 12.1);
+    let mut leaf_visits = 0usize;
+    w.static_bvh.project_point_best_first(
+        DVec2::new(f64::from(query.x), f64::from(query.y)),
+        0.0,
+        f64::INFINITY,
+        CollisionFilter::ALL,
+        |leaf, _| {
+            leaf_visits += 1;
+            let s = &w.shapes[leaf.leaf_id as usize];
+            let b = &w.bodies[s.body_id.index as usize];
+            let tf = compose_transform_2d(
+                Transform2 {
+                    p: b.transform.p - query,
+                    q: b.transform.q,
+                },
+                s.local_transform,
+            );
+            let h = baryx_geom2d::project_point_2d(&s.shape, tf, Vec2::ZERO, w.config.simd_mode);
+            let d = f64::from(h.distance);
+            Some(d * d)
+        },
+    );
+    assert!(
+        leaf_visits < 40,
+        "expected O(log N) project_point leaf visits on 1024-box grid, visited {leaf_visits}"
+    );
+
+    let proj = w.project_point(query, QueryFilter2d::ALL).unwrap().unwrap();
+    // Nearest box is centered at (20, 12) with half_extents 0.5 -> right face x = 20.5, dist = 0.3.
+    assert!((proj.distance - 0.3).abs() < 1.0e-5);
+    assert!((proj.point - Vec2::new(20.5, 12.1)).length() < 1.0e-5);
+
+    // Bounded max_distance smaller than 0.3 returns None; larger returns exact same hit.
+    assert!(
+        w.project_point_within(query, 0.2, QueryFilter2d::ALL)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        w.project_point_within(query, 0.5, QueryFilter2d::ALL)
+            .unwrap(),
+        Some(proj)
+    );
+}

@@ -170,6 +170,9 @@ fn encode_meta(
         write_dvec2(&mut mw, o)?;
     }
     mw.u32(((w.config.min_parallel_color_constraints as u64) >> 32) as u32)?;
+    if w.prev_substep_h > 0.0 {
+        mw.finite_f32(w.prev_substep_h)?;
+    }
     append_section(out, META, 1, &m)
 }
 fn section<'a>(
@@ -247,6 +250,15 @@ fn decode_into(
     config.min_parallel_color_constraints =
         usize::try_from((high << 32) | config.min_parallel_color_constraints as u64)
             .map_err(|_| PhysicsError::CapacityExceeded)?;
+    let prev_substep_h = if !legacy && r.remaining() == 4 {
+        let h = r.finite_f32()?;
+        if h <= 0.0 {
+            return Err(PhysicsError::BinaryMalformed);
+        }
+        h
+    } else {
+        0.0
+    };
     if tick == u64::MAX || f64_world != has_origin || r.remaining() != 0 {
         return Err(PhysicsError::BinaryMalformed);
     }
@@ -259,6 +271,7 @@ fn decode_into(
 
     let mut world = World2d::from_validated(gravity, config);
     world.step_index = tick;
+    world.prev_substep_h = prev_substep_h;
     world.body_ids = body_ids;
     world.shape_ids = shape_ids;
     world.joint_ids = joint_ids;
@@ -307,6 +320,21 @@ fn restore_topology(
     constraints::decode(section(sections, CONSTRAINTS, limits)?, world, limits)?;
     islands::decode(section(sections, ISLANDS, limits)?, world)?;
     validate::topology(world, origin, &positions)?;
+    world.recompute_all_max_extents();
+    if world.step_index == 0 {
+        for (i, b) in world.bodies.iter().enumerate() {
+            if !b.awake
+                && !b.disabled
+                && !b.quarantined
+                && world
+                    .body_slots
+                    .get(i)
+                    .is_some_and(|s| s.is_alive() && s.body_type() == BodyType::Dynamic)
+            {
+                world.unstepped_start_asleep.push(i as u32);
+            }
+        }
+    }
     world.one_way_count = world
         .shapes
         .iter()

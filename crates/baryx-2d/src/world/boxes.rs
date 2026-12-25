@@ -100,9 +100,25 @@ pub(super) fn collide(
     let (Shape2d::Box(ba), Shape2d::Box(bb)) = (a, b) else {
         return generic();
     };
-    let ra = Rect::new(ta, ba.half_extents);
-    let rb = Rect::new(tb, bb.half_extents);
-    let aligned = ta.q == Rot2::IDENTITY && tb.q == Rot2::IDENTITY;
+    let origin = ta.p;
+    let rebased = origin != Vec2::ZERO;
+    let (ta_rel, tb_rel) = if rebased {
+        (
+            Transform2 {
+                p: Vec2::ZERO,
+                q: ta.q,
+            },
+            Transform2 {
+                p: tb.p - origin,
+                q: tb.q,
+            },
+        )
+    } else {
+        (ta, tb)
+    };
+    let ra = Rect::new(ta_rel, ba.half_extents);
+    let rb = Rect::new(tb_rel, bb.half_extents);
+    let aligned = ta_rel.q == Rot2::IDENTITY && tb_rel.q == Rot2::IDENTITY;
     let (ia, da) = ra.face(&rb, aligned);
     if da > margin {
         return Manifold2d::default();
@@ -110,6 +126,11 @@ pub(super) fn collide(
     let (ib, db) = rb.face(&ra, aligned);
     if db > margin {
         return Manifold2d::default();
+    }
+    // Defer separated speculative corner pairs (`> 0.1 * linear_slop`) to the generic polygon
+    // path so Box2D v3's vertex-vertex diagonal normal override applies identically.
+    if margin > 0. && max_f32(da, db) > 0.0005 {
+        return generic();
     }
     let flip = db > 0.98 * da + 0.001;
     let (reference, incident, i) = if flip { (&rb, &ra, ib) } else { (&ra, &rb, ia) };
@@ -140,10 +161,11 @@ pub(super) fn collide(
         let separation = n.dot(p) - plane;
         if separation <= margin {
             let projected = p - n * separation;
+            let mid = (projected + p) * 0.5;
             m.points[m.point_count as usize] = ManifoldPoint2d {
                 local_anchor_a: reference.tf.q.inv_rotate(projected - reference.tf.p),
                 local_anchor_b: incident.tf.q.inv_rotate(p - incident.tf.p),
-                point: (projected + p) * 0.5,
+                point: if rebased { mid + origin } else { mid },
                 separation,
                 feature_id: FeatureId::new(i as u8, id as u8, false),
                 ..Default::default()

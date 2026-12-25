@@ -56,6 +56,7 @@ impl World2d {
         let mut t = core::mem::take(&mut self.trial);
         let publication = (
             self.step_index,
+            self.prev_substep_h,
             self.epoch,
             self.epoch_kind,
             self.static_bvh_dirty,
@@ -152,6 +153,7 @@ impl World2d {
             self.rebuild_broadphase();
             (
                 self.step_index,
+                self.prev_substep_h,
                 self.epoch,
                 self.epoch_kind,
                 self.static_bvh_dirty,

@@ -977,7 +977,11 @@ impl World2d {
             .iter_mut()
             .find(|s| s.active && s.schema.id == id && s.schema.count > 0)
             .ok_or(PhysicsError::InvalidHandle)?;
+        for &b in &slot.schema.bodies {
+            self.wake_queue.push(b.index as usize);
+        }
         slot.remove();
+        self.flush_wakes();
         Ok(())
     }
 }

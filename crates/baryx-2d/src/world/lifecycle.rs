@@ -207,24 +207,44 @@ impl World2d {
             }
         }
         Arc::make_mut(&mut self.shape_revision);
+        body.max_extent = self.compute_body_max_extent(&body);
         self.bodies[bi] = body;
+        let affected_aabb = if self.shapes[i].alive {
+            old.aabb.union(self.shapes[i].aabb)
+        } else {
+            old.aabb
+        };
+        let wake_pad = Vec2::splat(max_f32(
+            self.config.speculative_distance,
+            self.config.linear_slop,
+        ));
+        let wake_area = Aabb2::new(affected_aabb.min - wake_pad, affected_aabb.max + wake_pad);
         self.one_way_count -= usize::from(old.one_way.is_some());
         self.passages.retain(|p| {
             p.surface != id && p.trigger != Some(id) && !(p.trigger.is_none() && p.body == owner)
         });
         self.latches.retain(|l| l.a != id && l.b != id);
         self.prune_passages(true);
-        self.wake_sleepers(false);
+        if kind == BodyType::Static {
+            self.wake_shape_contact_neighbors(id);
+        } else {
+            self.wake_body_internal(bi);
+            self.wake_contact_neighbors(owner);
+            self.wake_joint_neighbors(owner);
+        }
+        self.wake_sleepers_in_aabb(wake_area);
         self.resume_contacts();
-        self.contacts.retain(|c| {
-            if c.shape_a != id && c.shape_b != id {
-                return true;
-            }
-            if c.touching {
-                emit_pending_end(&mut self.pending_lifecycle_events, c)
-            }
-            false
-        });
+        for list in [&mut self.contacts, &mut self.sleeping_contacts] {
+            list.retain(|c| {
+                if c.shape_a != id && c.shape_b != id {
+                    return true;
+                }
+                if !c.retired && c.touching {
+                    emit_pending_end(&mut self.pending_lifecycle_events, c)
+                }
+                false
+            });
+        }
         self.pending_lifecycle_events.sort_canonical();
         if kind == BodyType::Static {
             self.static_bvh_dirty = true
@@ -276,6 +296,35 @@ impl World2dF64 {
     /// Apply a linear impulse.
     pub fn apply_impulse(&mut self, id: BodyId, v: Vec2) -> Result<(), PhysicsError> {
         self.inner.apply_impulse(id, v)
+    }
+    /// Apply a world-space impulse at an authoritative world point.
+    pub fn apply_impulse_at_point(
+        &mut self,
+        id: BodyId,
+        impulse: Vec2,
+        world_point: DVec2,
+    ) -> Result<(), PhysicsError> {
+        if !world_point.is_finite() {
+            return Err(PhysicsError::NonFinite);
+        }
+        let local_pt = world_point.sub_to_f32(self.origin);
+        self.inner.apply_impulse_at_point(id, impulse, local_pt)
+    }
+    /// Apply a continuous scalar torque for the next step.
+    pub fn apply_torque(&mut self, id: BodyId, torque: f32) -> Result<(), PhysicsError> {
+        self.inner.apply_torque(id, torque)
+    }
+    /// Apply an instantaneous angular impulse.
+    pub fn apply_angular_impulse(&mut self, id: BodyId, impulse: f32) -> Result<(), PhysicsError> {
+        self.inner.apply_angular_impulse(id, impulse)
+    }
+    /// Wake a live body and its sleeping island.
+    pub fn wake_body(&mut self, id: BodyId) -> Result<(), PhysicsError> {
+        self.inner.wake_body(id)
+    }
+    /// Wake every sleeping body currently touching or jointed to `id`.
+    pub fn wake_touching(&mut self, id: BodyId) -> Result<(), PhysicsError> {
+        self.inner.wake_touching(id)
     }
     /// Set acceleration due to gravity.
     pub fn set_gravity(&mut self, g: Vec2) -> Result<(), PhysicsError> {
