@@ -154,6 +154,30 @@ fn warmed_motorcycle_and_tracks() {
         tick();
     }
     assert_eq!(COUNTER.counts(), before);
+
+    #[derive(Default)]
+    struct Sink {
+        lines: usize,
+        points: usize,
+    }
+    impl DebugDraw3d for Sink {
+        fn line(&mut self, a: Vec3, b: Vec3, _: u32) {
+            assert!(a.is_finite() && b.is_finite());
+            self.lines += 1;
+        }
+        fn point(&mut self, p: Vec3, size: f32, _: u32) {
+            assert!(p.is_finite() && size.is_finite());
+            self.points += 1;
+        }
+    }
+    let mut sink = Sink::default();
+    let before_draw = COUNTER.counts();
+    for _ in 0..16 {
+        b.debug_draw_relative_to(&w, Vec3::ZERO, &mut sink);
+        t.debug_draw_relative_to(&w, Vec3::ZERO, &mut sink);
+    }
+    assert_eq!(COUNTER.counts(), before_draw);
+    assert!(sink.lines > 0 && sink.points > 0);
 }
 
 fn warmed_dynamic_support() {
@@ -198,4 +222,27 @@ fn warmed_dynamic_support() {
         run()
     }
     assert_eq!(COUNTER.counts(), before);
+
+    #[derive(Default)]
+    struct CarSink {
+        lines: usize,
+        points: usize,
+    }
+    impl DebugDraw3d for CarSink {
+        fn line(&mut self, a: Vec3, b: Vec3, _: u32) {
+            assert!(a.is_finite() && b.is_finite());
+            self.lines += 1;
+        }
+        fn point(&mut self, p: Vec3, size: f32, _: u32) {
+            assert!(p.is_finite() && size.is_finite());
+            self.points += 1;
+        }
+    }
+    let mut car_sink = CarSink::default();
+    let before_draw = COUNTER.counts();
+    for _ in 0..16 {
+        c.debug_draw_relative_to(&w, Vec3::ZERO, &mut car_sink);
+    }
+    assert_eq!(COUNTER.counts(), before_draw);
+    assert!(car_sink.lines > 0 && car_sink.points > 0);
 }

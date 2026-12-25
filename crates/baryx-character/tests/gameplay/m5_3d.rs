@@ -1825,7 +1825,7 @@ fn manual_update_walk_stairs_stick_to_floor_climbs_four_steps() {
         world.step(DT).unwrap();
         if player.ground_body().is_some_and(|id| stairs.contains(&id)) && player.position().x > 1.0
         {
-            max_climb = max_climb.max(player.position().y - start.y);
+            max_climb = baryx_foundation::math::max_f32(max_climb, player.position().y - start.y);
         }
     }
     assert!(

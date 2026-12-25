@@ -120,8 +120,9 @@ pub use world::{
     QueryView3d, ShapeCastScratch3d, Snapshot, SolverContact3d, StaticChunkBlob3d, StaticChunkId,
     StaticMeshSource3d, StepProfile3d, UserConstraint, UserConstraint3d, UserConstraintCodec3d,
     UserConstraintId, World3d, World3dCore, World3dCoreCheckpoint, World3dSnapshot,
-    WorldPointProjection3d, WorldRayHit3d, WorldShapeCastHit3d, prepare_static_chunk_heightfield,
-    prepare_static_chunk_mesh, prepare_static_chunk_voxels, solve_tgs_row,
+    WorldPointProjection3d, WorldRayHit3d, WorldShapeCastHit3d, WorldStateDiff3d, WorldStats3d,
+    diff_world_state_3d, prepare_static_chunk_heightfield, prepare_static_chunk_mesh,
+    prepare_static_chunk_voxels, solve_tgs_row,
 };
 pub use world::{BuoyancyResult3d, BuoyancySurface3d, BuoyancyWakePolicy};
 #[cfg(feature = "f64-world")]
@@ -144,7 +145,7 @@ pub use world::{BuoyancySurface3dF64, World3dF64, World3dF64CoreCheckpoint, Worl
 /// ```
 mod private_records {}
 
-pub use baryx_core::{DebugDrawFlags, SensorMode};
+pub use baryx_core::{DebugColorMode, DebugDrawFlags, SensorMode};
 /// Common world, descriptor and query types for host applications.
 pub mod prelude {
     pub use crate::*;

@@ -333,8 +333,8 @@ pub struct MotorcycleTelemetry3d<P = Vec3> {
 /// Rear-driven motorcycle with a bounded roll spring and transient counter-steering.
 /// Positive steer requests a right turn and a right lean (negative rotation about +Z).
 pub struct MotorcycleController3d<P: WorldPos3 = Vec3> {
-    vehicle: VehicleController3d<P>,
-    desc: MotorcycleDesc3d,
+    pub(crate) vehicle: VehicleController3d<P>,
+    pub(crate) desc: MotorcycleDesc3d,
 }
 controller_api!(
     MotorcycleController3d,

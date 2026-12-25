@@ -88,6 +88,7 @@ extern crate alloc;
 
 mod constraint;
 mod controller;
+mod debug;
 mod desc;
 mod drivetrain;
 mod mobility;

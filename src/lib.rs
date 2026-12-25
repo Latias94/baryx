@@ -116,3 +116,40 @@ pub use baryx_2d::geom as geom2d;
 #[cfg(feature = "3d")]
 pub use baryx_3d::geom as geom3d;
 pub use baryx_foundation::math;
+
+#[cfg(test)]
+mod wave4b_reexport_tests {
+    #[test]
+    fn root_exposes_debug_draw_stats_profile_and_diff_apis() {
+        let _: crate::core::DebugColorMode = crate::core::DebugColorMode::MotionType;
+        let _: crate::core::DebugDrawFlags = crate::core::DebugDrawFlags::ALL;
+        #[cfg(feature = "2d")]
+        {
+            let _: crate::d2::DebugColorMode = crate::d2::DebugColorMode::Island;
+            let _ = ::core::any::type_name::<crate::d2::StepProfile2d>();
+            let _ = ::core::any::type_name::<crate::d2::WorldStats2d>();
+            let _ = ::core::any::type_name::<crate::d2::WorldStateDiff2d>();
+            let _: fn(
+                &crate::d2::World2d,
+                &crate::d2::World2d,
+            ) -> Option<crate::d2::WorldStateDiff2d> = crate::d2::diff_world_state_2d;
+            #[cfg(feature = "f64-world")]
+            {
+                let _: fn(
+                    &crate::d2::World2dF64,
+                    &crate::d2::World2dF64,
+                ) -> Option<crate::d2::WorldStateDiff2d> = crate::d2::diff_world_state_2d_f64;
+            }
+        }
+        #[cfg(feature = "3d")]
+        {
+            let _: crate::d3::DebugColorMode = crate::d3::DebugColorMode::ShapeType;
+            let _ = ::core::any::type_name::<crate::d3::WorldStats3d>();
+            let _ = ::core::any::type_name::<crate::d3::WorldStateDiff3d>();
+            let _: fn(
+                &crate::d3::World3d,
+                &crate::d3::World3d,
+            ) -> Option<crate::d3::WorldStateDiff3d> = crate::d3::diff_world_state_3d;
+        }
+    }
+}

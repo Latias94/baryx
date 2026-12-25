@@ -265,8 +265,8 @@ pub struct TrackedVehicleTelemetry3d<P = Vec3> {
 /// Skid-steered vehicle with a shared spin and brake budget per track.
 /// Roadwheel indices run front to rear, first on the left and then on the right.
 pub struct TrackedVehicleController3d<P: WorldPos3 = Vec3> {
-    vehicle: VehicleController3d<P>,
-    desc: TrackedVehicleDesc3d,
+    pub(crate) vehicle: VehicleController3d<P>,
+    pub(crate) desc: TrackedVehicleDesc3d,
 }
 controller_api!(
     TrackedVehicleController3d,

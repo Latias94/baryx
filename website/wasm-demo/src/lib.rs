@@ -208,6 +208,7 @@ pub extern "C" fn render_debug(flags: u32, yaw: f32, pitch: f32, dist: f32) {
             contacts: flags & 1 != 0,
             aabbs: flags & 2 != 0,
             bvh: flags & 4 != 0,
+            ..Default::default()
         };
         let g = &mut d.geometry;
         g.lines.clear();

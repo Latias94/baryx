@@ -56,6 +56,8 @@
 extern crate alloc;
 
 #[cfg(any(feature = "2d", feature = "3d"))]
+mod debug;
+#[cfg(any(feature = "2d", feature = "3d"))]
 mod motion;
 #[cfg(any(feature = "2d", feature = "3d"))]
 mod state;

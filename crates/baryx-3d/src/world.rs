@@ -30,6 +30,8 @@ mod trees;
 pub use trees::*;
 mod custom;
 pub use custom::*;
+mod diff;
+pub use diff::*;
 mod hooks;
 pub use hooks::*;
 mod inspect;

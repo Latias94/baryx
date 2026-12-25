@@ -1,5 +1,8 @@
 use super::*;
-use crate::DebugDrawFlags;
+use crate::{DebugColorMode, DebugDrawFlags};
+use ::core::f32::consts::{PI, TAU};
+use baryx_core::solver_sets::{BodyType, FIRST_SLEEPING_SET, SET_AWAKE, SET_DISABLED, SET_STATIC};
+
 /// Immediate-mode debug geometry sink. Colors are packed RGBA, most significant byte first.
 pub trait DebugDraw3d {
     /// Draw a line segment in world units.
@@ -7,14 +10,211 @@ pub trait DebugDraw3d {
     /// Draw a marker with a screen-space diameter.
     fn point(&mut self, p: Vec3, size: f32, color: u32);
 }
-const BODY: u32 = 0x57c4ffff;
+
+/// Live entity, constraint, island, broadphase, and streaming counters for a 3D world.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct WorldStats3d {
+    /// Total live rigid bodies (static + kinematic + dynamic + disabled).
+    pub body_count: usize,
+    /// Live enabled static bodies.
+    pub static_body_count: usize,
+    /// Live enabled kinematic bodies.
+    pub kinematic_body_count: usize,
+    /// Live enabled dynamic bodies (awake + sleeping).
+    pub dynamic_body_count: usize,
+    /// Live enabled awake dynamic bodies.
+    pub awake_dynamic_body_count: usize,
+    /// Live enabled sleeping dynamic bodies.
+    pub sleeping_dynamic_body_count: usize,
+    /// Live disabled bodies.
+    pub disabled_body_count: usize,
+    /// Total live rigid shapes (solid + sensor).
+    pub shape_count: usize,
+    /// Live sensor shapes.
+    pub sensor_shape_count: usize,
+    /// Live rigid joints (awake + sleeping).
+    pub joint_count: usize,
+    /// Live reduced-coordinate articulation trees (zero when `articulation` feature is disabled).
+    pub articulation_count: usize,
+    /// Live cached contact pairs (awake + sleeping).
+    pub contact_pair_count: usize,
+    /// Total manifold contact points across all live contact pairs.
+    pub contact_point_count: usize,
+    /// Live awake dynamic simulation islands.
+    pub awake_island_count: usize,
+    /// Live sleeping simulation islands.
+    pub sleeping_island_count: usize,
+    /// Published 4-wide BVH internal nodes across awake, inactive, and static chunk trees.
+    pub broadphase_node_count: usize,
+    /// Loaded static streaming chunks.
+    pub static_chunk_count: usize,
+}
+
+const BODY_STATIC: u32 = 0x90a4aeff;
+const BODY_KINEMATIC: u32 = 0xc792eaff;
+const BODY_DYNAMIC: u32 = 0x57c4ffff;
+const BODY_AWAKE: u32 = 0x5ee08aff;
+const BODY_SLEEPING: u32 = 0x5c7aa8ff;
+const BODY_DISABLED: u32 = 0x666e78ff;
+
+const SHAPE_HALFSPACE: u32 = 0x90a4aeff;
+const SHAPE_SPHERE: u32 = 0x4fc3f7ff;
+const SHAPE_BOX: u32 = 0x81c784ff;
+const SHAPE_CAPSULE: u32 = 0xba68c8ff;
+const SHAPE_TAPERED: u32 = 0x9575cdff;
+const SHAPE_CYLINDER: u32 = 0x4db6acff;
+const SHAPE_HULL: u32 = 0xffd54fff;
+const SHAPE_TRIMESH: u32 = 0xff8a65ff;
+const SHAPE_HEIGHTFIELD: u32 = 0xaed581ff;
+const SHAPE_VOXELS: u32 = 0xf06292ff;
+
 const SENSOR: u32 = 0xffb040ff;
 const CONTACT: u32 = 0xff4660ff;
+const CONTACT_IMPULSE: u32 = 0xff7b29ff;
 const JOINT: u32 = 0x78ee88ff;
+const JOINT_LIMIT: u32 = 0xffd166ff;
+const VELOCITY: u32 = 0xffe066ff;
+const AXIS_X: u32 = 0xff5555ff;
+const AXIS_Y: u32 = 0x55ee77ff;
+const AXIS_Z: u32 = 0x5599ffff;
+#[cfg(feature = "articulation")]
+const ARTICULATION_BONE: u32 = 0x38dffaff;
+#[cfg(feature = "articulation")]
+const ARTICULATION_AXIS: u32 = 0xffd166ff;
 const BOUNDS: u32 = 0xad94ffff;
 const TREE: u32 = 0x8095a580;
 
+const PALETTE: [u32; 16] = [
+    0x4fc3f7ff, 0x81c784ff, 0xffd54fff, 0xff8a65ff, 0xba68c8ff, 0x4db6acff, 0xf06292ff, 0xaed581ff,
+    0x64b5f6ff, 0xffb74dff, 0x9575cdff, 0x4dd0e1ff, 0xe57373ff, 0xdce775ff, 0x7986cbff, 0xa1887fff,
+];
+
+const DYNAMIC_COLOR_MASK: u32 = (1u32 << 24) - 1;
+const STATIC_COLOR_MASK: u32 = 0x7F00_0000;
+
+/// Zero-allocation stack-backed greedy 32-color assigner mirroring `ConstraintGraph`.
+struct LocalGraphColorer {
+    masks: [u32; 256],
+}
+
+impl LocalGraphColorer {
+    fn new() -> Self {
+        Self { masks: [0; 256] }
+    }
+
+    fn assign(&mut self, dyn_a: Option<u32>, dyn_b: Option<u32>) -> usize {
+        match (dyn_a, dyn_b) {
+            (Some(a), Some(b)) if a != b => {
+                let ia = (a as usize) & 255;
+                let ib = (b as usize) & 255;
+                let free = !(self.masks[ia] | self.masks[ib]) & DYNAMIC_COLOR_MASK;
+                if free == 0 {
+                    31
+                } else {
+                    let bit = free & free.wrapping_neg();
+                    self.masks[ia] |= bit;
+                    self.masks[ib] |= bit;
+                    bit.trailing_zeros() as usize
+                }
+            }
+            (Some(a), None) | (None, Some(a)) => {
+                let ia = (a as usize) & 255;
+                let free = !self.masks[ia] & STATIC_COLOR_MASK;
+                if free == 0 {
+                    31
+                } else {
+                    let color = 31 - free.leading_zeros();
+                    self.masks[ia] |= 1u32 << color;
+                    color as usize
+                }
+            }
+            _ => 31,
+        }
+    }
+}
+
 impl<P: WorldPos3> World3dCore<P> {
+    /// Collect live body, shape, joint, articulation, contact, island, broadphase, and chunk
+    /// counters without heap allocation.
+    pub fn stats(&self) -> WorldStats3d {
+        let mut s = WorldStats3d::default();
+        for i in 0..self.s.ids.body.high_water_mark() {
+            let Some(&slot) = self.s.slots.get(i) else {
+                continue;
+            };
+            if !slot.is_alive() {
+                continue;
+            }
+            s.body_count += 1;
+            if slot.set_index == SET_DISABLED {
+                s.disabled_body_count += 1;
+                continue;
+            }
+            match slot.body_type() {
+                BodyType::Static => s.static_body_count += 1,
+                BodyType::Kinematic => s.kinematic_body_count += 1,
+                BodyType::Dynamic => {
+                    s.dynamic_body_count += 1;
+                    if slot.set_index == SET_AWAKE {
+                        s.awake_dynamic_body_count += 1;
+                    } else {
+                        s.sleeping_dynamic_body_count += 1;
+                    }
+                }
+            }
+        }
+        for i in 0..self.s.ids.shape.high_water_mark() {
+            let sh = self.s.by_index(i as u32);
+            if !sh.id.is_null() {
+                s.shape_count += 1;
+                if sh.data().is_sensor {
+                    s.sensor_shape_count += 1;
+                }
+            }
+        }
+        s.joint_count = self.s.links.len();
+        for slab in self.s.sets.sleeping_directory().iter().flatten() {
+            s.joint_count += slab.joints.len();
+        }
+        #[cfg(feature = "articulation")]
+        {
+            s.articulation_count = self.s.trees.len();
+        }
+        for c in ::core::iter::once(&self.s.contacts).chain(
+            self.s
+                .sets
+                .sleeping_directory()
+                .iter()
+                .flatten()
+                .map(|slab| &slab.contacts),
+        ) {
+            s.contact_pair_count += c.len();
+            for pair in c.live_pairs() {
+                for w in c.warm(pair) {
+                    s.contact_point_count += w.count;
+                }
+            }
+        }
+        s.awake_island_count = self.islands.count_islands_matching(|body_idx| {
+            self.s
+                .slots
+                .get(body_idx as usize)
+                .is_some_and(|slot| slot.is_alive() && slot.body_type() == BodyType::Dynamic)
+        });
+        s.sleeping_island_count = self
+            .s
+            .sets
+            .sleeping_directory()
+            .iter()
+            .filter(|slab| slab.is_some())
+            .count();
+        s.broadphase_node_count = self.awake.committed().nodes().len()
+            + self.inactive.committed().nodes().len()
+            + self.s.chunks.tree.nodes().len();
+        s.static_chunk_count = self.s.chunks.entries.len();
+        s
+    }
+
     /// Visit every live rigid body, including disabled and frozen bodies.
     pub fn visit_bodies(&self, mut f: impl FnMut(BodyId, BodyPose3d<P>)) {
         for i in 0..self.s.ids.body.high_water_mark() {
@@ -53,6 +253,13 @@ impl<P: WorldPos3> World3dCore<P> {
         self.visit_relative_contacts(P::default(), f);
     }
     fn visit_relative_contacts(&self, o: P, mut f: impl FnMut(ShapeId, ShapeId, &Manifold3d)) {
+        self.visit_relative_contacts_with_bodies(o, |sa, sb, _, _, m| f(sa, sb, m));
+    }
+    fn visit_relative_contacts_with_bodies(
+        &self,
+        o: P,
+        mut f: impl FnMut(ShapeId, ShapeId, BodyId, BodyId, &Manifold3d),
+    ) {
         for c in ::core::iter::once(&self.s.contacts).chain(
             self.s
                 .sets
@@ -87,7 +294,13 @@ impl<P: WorldPos3> World3dCore<P> {
                         p.normal_impulse = w.lambda[i];
                         p.feature_id = FeatureId3d(w.ids[i]);
                     }
-                    f(pair.shapes[0], pair.shapes[1], &m);
+                    f(
+                        pair.shapes[0],
+                        pair.shapes[1],
+                        pair.bodies[0],
+                        pair.bodies[1],
+                        &m,
+                    );
                 }
             }
         }
@@ -106,7 +319,16 @@ impl<P: WorldPos3> World3dCore<P> {
     }
     /// Emit selected layers relative to the world origin.
     pub fn debug_draw(&self, flags: DebugDrawFlags, sink: &mut dyn DebugDraw3d) {
-        self.debug_draw_relative_to(P::default(), flags, sink);
+        self.debug_draw_relative_to_in_bounds(P::default(), None, flags, sink);
+    }
+    /// Emit selected layers relative to the world origin, culling geometry outside `bounds`.
+    pub fn debug_draw_in_bounds(
+        &self,
+        bounds: Option<Aabb3>,
+        flags: DebugDrawFlags,
+        sink: &mut dyn DebugDraw3d,
+    ) {
+        self.debug_draw_relative_to_in_bounds(P::default(), bounds, flags, sink);
     }
     /// Subtract the camera origin before narrowing poses and contact witnesses to f32.
     /// BVH bounds are conservative f32 world bounds and retain their original rounding.
@@ -116,26 +338,115 @@ impl<P: WorldPos3> World3dCore<P> {
         flags: DebugDrawFlags,
         sink: &mut dyn DebugDraw3d,
     ) {
-        if flags.bodies {
-            self.visit_bodies(|_, p| sink.point(p.p.sub_to_f32(origin), 3., BODY));
+        self.debug_draw_relative_to_in_bounds(origin, None, flags, sink);
+    }
+    /// Subtract the camera `origin` before narrowing poses and contact witnesses to `f32`,
+    /// optionally culling geometry outside `bounds` (specified in the `origin`-relative `f32` frame).
+    pub fn debug_draw_relative_to_in_bounds(
+        &self,
+        origin: P,
+        clip: Option<Aabb3>,
+        flags: DebugDrawFlags,
+        sink: &mut dyn DebugDraw3d,
+    ) {
+        if flags.bodies || flags.center_of_mass || flags.velocities {
+            for i in 0..self.s.ids.body.high_water_mark() {
+                let Some(&slot) = self.s.slots.get(i) else {
+                    continue;
+                };
+                if !slot.is_alive() {
+                    continue;
+                }
+                let b = self.s.sim(slot);
+                let p = b.position.sub_to_f32(origin);
+                if flags.bodies && point_in_bounds_3d(clip, p) {
+                    sink.point(p, 3.0, self.body_color(slot, b.id, flags.color_mode));
+                }
+                let com = b.com().sub_to_f32(origin);
+                if flags.center_of_mass && point_in_bounds_3d(clip, com) {
+                    draw_triad_3d(com, b.rotation, 0.15, sink);
+                }
+                if flags.velocities {
+                    let v = self.s.state(slot).lin_vel;
+                    if v.length_squared() > 1e-12 {
+                        let tip = com + v * 0.25;
+                        if seg_in_bounds_3d(clip, com, tip) {
+                            draw_arrow_3d(com, tip, VELOCITY, sink);
+                        }
+                    }
+                }
+            }
         }
         if flags.bodies || flags.sensors || flags.aabbs {
             self.visit_shapes(|_, id, d| {
-                let Ok(s) = self.s.slot(id) else { return };
-                let tf = pose(self.s.sim(s), origin, d);
-                if flags.aabbs && !matches!(d.shape, Shape3d::HalfSpace(_)) {
-                    bounds(d.shape.compute_aabb(tf), BOUNDS, sink);
+                let Ok(slot) = self.s.slot(id) else { return };
+                let tf = pose(self.s.sim(slot), origin, d);
+                if let Shape3d::HalfSpace(h) = d.shape.baked() {
+                    if let Some(box_b) = clip {
+                        let n = tf.q.rotate(h.normal);
+                        let p0 = tf.transform_point(h.normal * h.offset);
+                        let farthest = Vec3::new(
+                            if n.x >= 0.0 { box_b.max.x } else { box_b.min.x },
+                            if n.y >= 0.0 { box_b.max.y } else { box_b.min.y },
+                            if n.z >= 0.0 { box_b.max.z } else { box_b.min.z },
+                        );
+                        if (farthest - p0).dot(n) < 0.0 {
+                            return;
+                        }
+                    }
+                } else {
+                    let shape_aabb = d.shape.compute_aabb(tf);
+                    if !aabb_in_bounds_3d(clip, shape_aabb) {
+                        return;
+                    }
+                    if flags.aabbs {
+                        draw_bounds_3d(shape_aabb, BOUNDS, sink);
+                    }
                 }
-                if if d.is_sensor {
+                let draw_wire = if d.is_sensor {
                     flags.sensors
                 } else {
                     flags.bodies
-                } {
-                    wire(&d.shape, tf, if d.is_sensor { SENSOR } else { BODY }, sink);
+                };
+                if draw_wire {
+                    let color = self.shape_color(slot, id, &d.shape, d.is_sensor, flags.color_mode);
+                    wire(&d.shape, tf, color, sink);
                 }
             });
         }
-        if flags.joints {
+
+        let mut colorer = LocalGraphColorer::new();
+        let dyn_body = |id: BodyId| -> Option<u32> {
+            let slot = self.s.slot(id).ok()?;
+            (slot.body_type() == BodyType::Dynamic && slot.set_index != SET_DISABLED)
+                .then_some(id.index)
+        };
+
+        if flags.contacts || flags.contact_impulses {
+            self.visit_relative_contacts_with_bodies(origin, |_, _, ba, bb, m| {
+                let color = if flags.graph_colors {
+                    let c = colorer.assign(dyn_body(ba), dyn_body(bb));
+                    PALETTE[c % PALETTE.len()]
+                } else {
+                    CONTACT
+                };
+                for p in m.points() {
+                    if !point_in_bounds_3d(clip, p.point) {
+                        continue;
+                    }
+                    if flags.contacts {
+                        sink.point(p.point, 4.0, color);
+                        sink.line(p.point, p.point + m.normal * 0.25, color);
+                    }
+                    if flags.contact_impulses && p.normal_impulse > 0.0 {
+                        let len = clamp_f32(p.normal_impulse * 0.1, 0.05, 2.0);
+                        draw_arrow_3d(p.point, p.point + m.normal * len, CONTACT_IMPULSE, sink);
+                    }
+                }
+            });
+        }
+
+        if flags.joints || flags.joint_limits {
             self.visit_joints(|_, j| {
                 let (Some(a), Some(b)) =
                     (self.body_transform(j.body_a), self.body_transform(j.body_b))
@@ -147,41 +458,394 @@ impl<P: WorldPos3> World3dCore<P> {
                     x + a.q.rotate(j.frame.local_anchor_a),
                     y + b.q.rotate(j.frame.local_anchor_b),
                 );
-                sink.line(x, p, JOINT);
-                sink.line(p, q, JOINT);
-                sink.line(q, y, JOINT);
-                sink.point(p, 4., JOINT);
-                sink.point(q, 4., JOINT);
-            });
-        }
-        if flags.contacts {
-            self.visit_relative_contacts(origin, |_, _, m| {
-                for p in m.points() {
-                    sink.point(p.point, 4., CONTACT);
-                    sink.line(p.point, p.point + m.normal * 0.25, CONTACT);
+                let joint_aabb = Aabb3::new(
+                    x.min(y).min(p).min(q) - Vec3::splat(0.5),
+                    x.max(y).max(p).max(q) + Vec3::splat(0.5),
+                );
+                let color = if flags.graph_colors {
+                    let c = colorer.assign(dyn_body(j.body_a), dyn_body(j.body_b));
+                    PALETTE[c % PALETTE.len()]
+                } else {
+                    JOINT
+                };
+                if !aabb_in_bounds_3d(clip, joint_aabb) {
+                    return;
+                }
+                if flags.joints {
+                    sink.line(x, p, color);
+                    sink.line(p, q, color);
+                    sink.line(q, y, color);
+                    sink.point(p, 4.0, color);
+                    sink.point(q, 4.0, color);
+                }
+                if flags.joint_limits {
+                    let qa = a.q * j.frame.local_rot_a;
+                    let qb = b.q * j.frame.local_rot_b;
+                    draw_joint_limits_3d(p, q, qa, qb, j.kind, sink);
                 }
             });
         }
+
+        #[cfg(feature = "articulation")]
+        if flags.articulations {
+            self.debug_draw_articulations(origin, clip, flags, sink);
+        }
+
         if flags.bvh {
+            let offset = origin.sub_to_f32(P::default());
             self.visit_bvh_nodes(|n| {
                 for i in 0..4 {
                     if n.child_id[i] != EMPTY_SLOT {
-                        let offset = origin.sub_to_f32(P::default());
-                        bounds(
-                            Aabb3::new(
-                                Vec3::new(n.min_x[i], n.min_y[i], n.min_z[i]) - offset,
-                                Vec3::new(n.max_x[i], n.max_y[i], n.max_z[i]) - offset,
-                            ),
-                            TREE,
-                            sink,
+                        let b = Aabb3::new(
+                            Vec3::new(n.min_x[i], n.min_y[i], n.min_z[i]) - offset,
+                            Vec3::new(n.max_x[i], n.max_y[i], n.max_z[i]) - offset,
                         );
+                        if aabb_in_bounds_3d(clip, b) {
+                            draw_bounds_3d(b, TREE, sink);
+                        }
                     }
                 }
             });
         }
     }
+
+    fn body_color(&self, slot: BodySlot, id: BodyId, mode: DebugColorMode) -> u32 {
+        match mode {
+            DebugColorMode::MotionType => match slot.body_type() {
+                BodyType::Static => BODY_STATIC,
+                BodyType::Kinematic => BODY_KINEMATIC,
+                BodyType::Dynamic => BODY_DYNAMIC,
+            },
+            DebugColorMode::SleepState => {
+                if slot.set_index == SET_DISABLED {
+                    BODY_DISABLED
+                } else if slot.set_index == SET_STATIC {
+                    BODY_STATIC
+                } else if slot.set_index == SET_AWAKE {
+                    BODY_AWAKE
+                } else {
+                    BODY_SLEEPING
+                }
+            }
+            DebugColorMode::Island => {
+                if slot.set_index == SET_STATIC
+                    || slot.set_index == SET_DISABLED
+                    || slot.body_type() != BodyType::Dynamic
+                {
+                    BODY_STATIC
+                } else if slot.set_index >= FIRST_SLEEPING_SET {
+                    PALETTE[(slot.set_index as usize) % PALETTE.len()]
+                } else {
+                    let isl = self.islands.island_of(id.index).unwrap_or(id.index);
+                    PALETTE[(isl as usize) % PALETTE.len()]
+                }
+            }
+            DebugColorMode::ShapeType => BODY_DYNAMIC,
+        }
+    }
+
+    fn shape_color(
+        &self,
+        slot: BodySlot,
+        id: BodyId,
+        shape: &Shape3d,
+        is_sensor: bool,
+        mode: DebugColorMode,
+    ) -> u32 {
+        if is_sensor {
+            return SENSOR;
+        }
+        match mode {
+            DebugColorMode::ShapeType => shape_type_color_3d(shape),
+            _ => self.body_color(slot, id, mode),
+        }
+    }
+
+    #[cfg(feature = "articulation")]
+    fn debug_draw_articulations(
+        &self,
+        origin: P,
+        clip: Option<Aabb3>,
+        flags: DebugDrawFlags,
+        sink: &mut dyn DebugDraw3d,
+    ) {
+        let count = self.s.trees.len();
+        for ei in 0..count {
+            let (_id, tree_origin, tree, sleeping, _, _cached_aabb, shape_count) =
+                self.s.trees.entry_parts(ei);
+            let rel_origin = tree_origin.sub_to_f32(origin);
+            let bone_color = if sleeping {
+                BODY_SLEEPING
+            } else {
+                ARTICULATION_BONE
+            };
+            for li in 0..tree.links.len() {
+                let link = &tree.links[li];
+                let state = &tree.states[li];
+                let p = rel_origin + state.world.p;
+                let q = state.world.q;
+                let in_clip = point_in_bounds_3d(clip, p);
+                if in_clip {
+                    draw_triad_3d(p, q, 0.15, sink);
+                }
+                if li > 0 {
+                    let parent_p = rel_origin + tree.states[link.parent].world.p;
+                    if seg_in_bounds_3d(clip, parent_p, p) {
+                        sink.line(parent_p, p, bone_color);
+                    }
+                    if in_clip {
+                        match link.joint {
+                            ArticulationJoint::Revolute { axis, .. }
+                            | ArticulationJoint::Prismatic { axis, .. } => {
+                                let dir = q.rotate(axis).normalize_or_zero();
+                                draw_arrow_3d(p, p + dir * 0.28, ARTICULATION_AXIS, sink);
+                            }
+                            ArticulationJoint::Spherical { swing_limit, .. } => {
+                                let dir = q.rotate(Vec3::X);
+                                draw_arrow_3d(p, p + dir * 0.25, ARTICULATION_AXIS, sink);
+                                if flags.joint_limits
+                                    && let Some(cone) = swing_limit
+                                {
+                                    let parent_q = tree.states[link.parent].world.q * link.rest.q;
+                                    draw_swing_cone_3d(p, parent_q, q, cone, cone, 0.3, sink);
+                                }
+                            }
+                            ArticulationJoint::Fixed => {}
+                        }
+                    }
+                }
+            }
+            if flags.bodies {
+                for si in 0..shape_count {
+                    let (_, link_idx, desc) = self.s.trees.entry_shape(ei, si);
+                    let mut tf = tree.states[link_idx].world * desc.local_transform;
+                    tf.p += rel_origin;
+                    let aabb = desc.shape.compute_aabb(tf);
+                    if aabb_in_bounds_3d(clip, aabb) {
+                        wire(&desc.shape, tf, bone_color, sink);
+                    }
+                }
+            }
+        }
+    }
 }
-fn bounds(b: Aabb3, color: u32, sink: &mut dyn DebugDraw3d) {
+
+fn shape_type_color_3d(shape: &Shape3d) -> u32 {
+    match shape {
+        Shape3d::Scaled(s) => shape_type_color_3d(s.shape()),
+        Shape3d::HalfSpace(_) => SHAPE_HALFSPACE,
+        Shape3d::Sphere(_) => SHAPE_SPHERE,
+        Shape3d::Box(_) => SHAPE_BOX,
+        Shape3d::Capsule(_) => SHAPE_CAPSULE,
+        Shape3d::TaperedCapsule(_) => SHAPE_TAPERED,
+        Shape3d::Cylinder(_) => SHAPE_CYLINDER,
+        Shape3d::ConvexHull(_) => SHAPE_HULL,
+        Shape3d::TriMesh(_) => SHAPE_TRIMESH,
+        Shape3d::HeightField(_) => SHAPE_HEIGHTFIELD,
+        Shape3d::Voxels(_) => SHAPE_VOXELS,
+    }
+}
+
+fn point_in_bounds_3d(clip: Option<Aabb3>, p: Vec3) -> bool {
+    clip.is_none_or(|b| {
+        p.x >= b.min.x
+            && p.x <= b.max.x
+            && p.y >= b.min.y
+            && p.y <= b.max.y
+            && p.z >= b.min.z
+            && p.z <= b.max.z
+    })
+}
+
+fn aabb_in_bounds_3d(clip: Option<Aabb3>, a: Aabb3) -> bool {
+    clip.is_none_or(|b| a.intersects(b))
+}
+
+fn seg_in_bounds_3d(clip: Option<Aabb3>, a: Vec3, b: Vec3) -> bool {
+    clip.is_none_or(|box_b| Aabb3::new(a.min(b), a.max(b)).intersects(box_b))
+}
+
+fn draw_triad_3d(p: Vec3, q: Quat, len: f32, sink: &mut dyn DebugDraw3d) {
+    sink.line(p, p + q.rotate(Vec3::X * len), AXIS_X);
+    sink.line(p, p + q.rotate(Vec3::Y * len), AXIS_Y);
+    sink.line(p, p + q.rotate(Vec3::Z * len), AXIS_Z);
+}
+
+fn draw_arrow_3d(from: Vec3, to: Vec3, color: u32, sink: &mut dyn DebugDraw3d) {
+    sink.line(from, to, color);
+    let d = to - from;
+    let len = d.length();
+    if len > 1e-5 {
+        let dir = d * (1.0 / len);
+        let side = dir
+            .cross(if abs_f32(dir.x) < 0.9 {
+                Vec3::X
+            } else {
+                Vec3::Z
+            })
+            .normalize_or_zero();
+        let head = min_f32(len * 0.25, 0.12);
+        let base = to - dir * head;
+        sink.line(to, base + side * (head * 0.45), color);
+        sink.line(to, base - side * (head * 0.45), color);
+    }
+}
+
+fn draw_angle_arc_3d(
+    origin: Vec3,
+    axis: Vec3,
+    ref_dir: Vec3,
+    lo: f32,
+    hi: f32,
+    radius: f32,
+    sink: &mut dyn DebugDraw3d,
+) {
+    let lo_q = Quat::from_axis_angle(axis, lo);
+    let hi_q = Quat::from_axis_angle(axis, hi);
+    let lo_dir = lo_q.rotate(ref_dir);
+    let hi_dir = hi_q.rotate(ref_dir);
+    sink.line(origin, origin + lo_dir * radius, JOINT_LIMIT);
+    sink.line(origin, origin + hi_dir * radius, JOINT_LIMIT);
+    let span = if lo > hi { (hi - lo) + TAU } else { hi - lo };
+    let steps = 16usize;
+    let mut prev = origin + lo_dir * radius;
+    for i in 1..=steps {
+        let ang = lo + span * (i as f32 / steps as f32);
+        let next = origin + Quat::from_axis_angle(axis, ang).rotate(ref_dir) * radius;
+        sink.line(prev, next, JOINT_LIMIT);
+        prev = next;
+    }
+}
+
+fn draw_swing_cone_3d(
+    apex: Vec3,
+    qa: Quat,
+    qb: Quat,
+    normal_half: f32,
+    plane_half: f32,
+    length: f32,
+    sink: &mut dyn DebugDraw3d,
+) {
+    let sn = sin(0.5 * clamp_f32(normal_half, 0.0, PI));
+    let sp = sin(0.5 * clamp_f32(plane_half, 0.0, PI));
+    let rim_point = |phi: f32| -> Vec3 {
+        let (s, c) = sin_cos(phi);
+        let sy = sp * c;
+        let sz = sn * s;
+        let sq = sy * sy + sz * sz;
+        let sw = sqrt_f32(max_f32(0.0, 1.0 - sq));
+        let q_swing = Quat::from_xyzw(0.0, sy, sz, sw).normalize();
+        apex + qa.rotate(q_swing.rotate(Vec3::X)) * length
+    };
+    let steps = 24usize;
+    let mut prev = rim_point(0.0);
+    for i in 1..=steps {
+        let phi = i as f32 * (TAU / steps as f32);
+        let next = rim_point(phi);
+        sink.line(prev, next, JOINT_LIMIT);
+        prev = next;
+    }
+    for k in 0..4 {
+        let phi = k as f32 * (TAU * 0.25);
+        sink.line(apex, rim_point(phi), JOINT_LIMIT);
+    }
+    // Current child twist axis
+    sink.line(apex, apex + qb.rotate(Vec3::X) * (length * 0.9), JOINT);
+}
+
+fn draw_joint_limits_3d(
+    p: Vec3,
+    q: Vec3,
+    qa: Quat,
+    qb: Quat,
+    kind: JointKind3d,
+    sink: &mut dyn DebugDraw3d,
+) {
+    match kind {
+        JointKind3d::Revolute(Some((lo, hi)), _) => {
+            let axis = qa.rotate(Vec3::X);
+            let ref_y = qa.rotate(Vec3::Y);
+            draw_arrow_3d(p, p + axis * 0.25, AXIS_X, sink);
+            draw_angle_arc_3d(p, axis, ref_y, lo, hi, 0.35, sink);
+            sink.line(p, p + qb.rotate(Vec3::Y) * 0.3, JOINT);
+        }
+        JointKind3d::Prismatic(Some((lo, hi)), _) => {
+            let axis = qa.rotate(Vec3::X);
+            let tick = qa.rotate(Vec3::Y) * 0.08;
+            let a_pt = p + axis * lo;
+            let b_pt = p + axis * hi;
+            sink.line(a_pt, b_pt, JOINT_LIMIT);
+            sink.line(a_pt - tick, a_pt + tick, JOINT_LIMIT);
+            sink.line(b_pt - tick, b_pt + tick, JOINT_LIMIT);
+            sink.point(q, 3.0, JOINT_LIMIT);
+        }
+        JointKind3d::Distance(min_d, max_d) => {
+            let dir = (q - p).normalize_or_zero();
+            let dir = if dir == Vec3::ZERO { Vec3::X } else { dir };
+            let side = dir
+                .cross(if abs_f32(dir.x) < 0.9 {
+                    Vec3::X
+                } else {
+                    Vec3::Z
+                })
+                .normalize_or_zero()
+                * 0.06;
+            let lo_pt = p + dir * min_d;
+            let hi_pt = p + dir * max_d;
+            sink.line(lo_pt, hi_pt, JOINT_LIMIT);
+            sink.line(lo_pt - side, lo_pt + side, JOINT_LIMIT);
+            sink.line(hi_pt - side, hi_pt + side, JOINT_LIMIT);
+        }
+        JointKind3d::SwingTwist(st) => {
+            draw_swing_cone_3d(
+                p,
+                qa,
+                qb,
+                st.normal_half_cone_angle,
+                st.plane_half_cone_angle,
+                0.35,
+                sink,
+            );
+            if let AngularLimitRange3d::Limited(lo, hi) =
+                normalize_angular_limits(st.twist_min, st.twist_max)
+            {
+                draw_angle_arc_3d(
+                    p,
+                    qa.rotate(Vec3::X),
+                    qa.rotate(Vec3::Y),
+                    lo,
+                    hi,
+                    0.22,
+                    sink,
+                );
+            }
+        }
+        JointKind3d::Generic6Dof(axes) => {
+            let basis = [Vec3::X, Vec3::Y, Vec3::Z];
+            for (k, &axis_rule) in axes[..3].iter().enumerate() {
+                if let JointAxis3d::Limited(lo, hi) = axis_rule {
+                    let dir = qa.rotate(basis[k]);
+                    let perp = qa.rotate(basis[(k + 1) % 3]) * 0.06;
+                    let a_pt = p + dir * lo;
+                    let b_pt = p + dir * hi;
+                    sink.line(a_pt, b_pt, JOINT_LIMIT);
+                    sink.line(a_pt - perp, a_pt + perp, JOINT_LIMIT);
+                    sink.line(b_pt - perp, b_pt + perp, JOINT_LIMIT);
+                }
+            }
+            for (k, &axis_rule) in axes[3..6].iter().enumerate() {
+                if let JointAxis3d::Limited(lo, hi) = axis_rule {
+                    let axis = qa.rotate(basis[k]);
+                    let ref_dir = qa.rotate(basis[(k + 1) % 3]);
+                    draw_angle_arc_3d(p, axis, ref_dir, lo, hi, 0.28, sink);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn draw_bounds_3d(b: Aabb3, color: u32, sink: &mut dyn DebugDraw3d) {
     box_edges(b, |a, b| sink.line(a, b, color));
 }
 fn box_edges(b: Aabb3, mut line: impl FnMut(Vec3, Vec3)) {
@@ -203,7 +867,7 @@ fn box_edges(b: Aabb3, mut line: impl FnMut(Vec3, Vec3)) {
 fn ring(c: Vec3, x: Vec3, y: Vec3, line: &mut impl FnMut(Vec3, Vec3)) {
     let mut last = c + x;
     for i in 1..=24 {
-        let (s, t) = sin_cos(i as f32 * (::core::f32::consts::TAU / 24.));
+        let (s, t) = sin_cos(i as f32 * (TAU / 24.0));
         let p = c + x * t + y * s;
         line(last, p);
         last = p;
@@ -211,7 +875,8 @@ fn ring(c: Vec3, x: Vec3, y: Vec3, line: &mut impl FnMut(Vec3, Vec3)) {
 }
 fn wire(shape: &Shape3d, tf: Transform3, color: u32, sink: &mut dyn DebugDraw3d) {
     let mut line = |a, b| sink.line(tf.transform_point(a), tf.transform_point(b), color);
-    match shape.baked() {
+    match shape {
+        Shape3d::Scaled(s) => wire(s.shape(), tf, color, sink),
         Shape3d::HalfSpace(h) => {
             let p = h.normal * h.offset;
             let x = h
@@ -230,7 +895,7 @@ fn wire(shape: &Shape3d, tf: Transform3, color: u32, sink: &mut dyn DebugDraw3d)
             let length = v.length();
             let dr = c.radius_b - c.radius_a;
             if length <= abs_f32(dr) {
-                let (center, radius) = if dr > 0. {
+                let (center, radius) = if dr > 0.0 {
                     (c.b, c.radius_b)
                 } else {
                     (c.a, c.radius_a)
@@ -252,15 +917,15 @@ fn wire(shape: &Shape3d, tf: Transform3, color: u32, sink: &mut dyn DebugDraw3d)
                 .normalize_or_zero();
             let y = axis.cross(x);
             let k = dr / length;
-            let s = sqrt_f32(1. - k * k);
+            let s = sqrt_f32(1.0 - k * k);
             for (p, r, pole) in [(c.a, c.radius_a, -axis), (c.b, c.radius_b, axis)] {
                 ring(p - axis * (r * k), x * (s * r), y * (s * r), &mut line);
                 for dir in [x, y, -x, -y] {
                     let n = dir * s - axis * k;
                     let mut last = p + n * r;
                     for i in 1..=12 {
-                        let t = i as f32 / 12.;
-                        let next = p + (n * (1. - t) + pole * t).normalize_or_zero() * r;
+                        let t = i as f32 / 12.0;
+                        let next = p + (n * (1.0 - t) + pole * t).normalize_or_zero() * r;
                         line(last, next);
                         last = next;
                     }
@@ -278,7 +943,7 @@ fn wire(shape: &Shape3d, tf: Transform3, color: u32, sink: &mut dyn DebugDraw3d)
             }
         }
         Shape3d::Capsule(_) | Shape3d::Cylinder(_) => {
-            let (a, b, r, round) = match shape.baked() {
+            let (a, b, r, round) = match shape {
                 Shape3d::Capsule(c) => (c.a, c.b, c.radius, true),
                 Shape3d::Cylinder(c) => (
                     -Vec3::Y * c.half_height,
@@ -308,7 +973,7 @@ fn wire(shape: &Shape3d, tf: Transform3, color: u32, sink: &mut dyn DebugDraw3d)
                     for v in [x, y] {
                         let mut last = c + v;
                         for i in 1..=12 {
-                            let (s, t) = sin_cos(i as f32 * (::core::f32::consts::PI / 12.));
+                            let (s, t) = sin_cos(i as f32 * (PI / 12.0));
                             let p = c + v * t + n * (s * r);
                             line(last, p);
                             last = p;
@@ -345,8 +1010,8 @@ fn wire(shape: &Shape3d, tf: Transform3, color: u32, sink: &mut dyn DebugDraw3d)
             line(c, a);
         }),
         Shape3d::HeightField(h) => {
-            for z in 0..h.rows() - 1 {
-                for x in 0..h.cols() - 1 {
+            for z in 0..h.rows().saturating_sub(1) {
+                for x in 0..h.cols().saturating_sub(1) {
                     for t in 0..2 {
                         if let Some([a, b, c]) = h.triangle(x, z, t) {
                             line(a, b);
@@ -357,6 +1022,5 @@ fn wire(shape: &Shape3d, tf: Transform3, color: u32, sink: &mut dyn DebugDraw3d)
                 }
             }
         }
-        Shape3d::Scaled(_) => {}
     }
 }

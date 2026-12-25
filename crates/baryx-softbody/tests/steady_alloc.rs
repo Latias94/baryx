@@ -95,4 +95,58 @@ fn step_capture_restore_reuse_storage() {
         let after = COUNTER.counts();
         assert_eq!(before, after, "parallel={parallel}");
     }
+
+    // Verify zero-allocation debug_draw_relative_to across cloth, tetrahedral cube, and skinned backstop.
+    let mut w_skin = World3d::new();
+    let skinned_asset = SoftBodyAsset3d::cloth_grid(3, 3, 0.15, 0.02, 1e-5, 0.001)
+        .unwrap()
+        .with_skinned_constraints(vec![
+            SkinnedConstraint3d::new(0, 0.0, 0.0, 0.0),
+            SkinnedConstraint3d::new(4, 0.25, 0.05, 0.2),
+        ])
+        .unwrap();
+    let rest_skin = skinned_asset.rest_positions().to_vec();
+    let mut skinned = SoftBodyController3d::register(
+        &mut w_skin,
+        3,
+        skinned_asset,
+        BodyPose3d::new(Vec3::new(-2.0, 1.0, 0.0), Quat::IDENTITY),
+        Default::default(),
+    )
+    .unwrap();
+    skinned
+        .update_skinned_targets(
+            &[
+                Vec3::new(-2.0, 1.0, 0.0) + rest_skin[0],
+                Vec3::new(-2.0, 1.0, 0.0) + rest_skin[4],
+            ],
+            &[Vec3::Z, Vec3::Z],
+        )
+        .unwrap();
+    skinned.step(&mut w_skin, 1.0 / 60.0).unwrap();
+
+    #[derive(Default)]
+    struct SbSink {
+        lines: usize,
+        points: usize,
+    }
+    impl DebugDraw3d for SbSink {
+        fn line(&mut self, a: Vec3, b: Vec3, _: u32) {
+            assert!(a.is_finite() && b.is_finite());
+            self.lines += 1;
+        }
+        fn point(&mut self, p: Vec3, size: f32, _: u32) {
+            assert!(p.is_finite() && size.is_finite());
+            self.points += 1;
+        }
+    }
+    let mut sink = SbSink::default();
+    let before_draw = COUNTER.counts();
+    for _ in 0..16 {
+        sheet.debug_draw_relative_to(Vec3::Y * 0.9, &mut sink);
+        cube.debug_draw_relative_to(Vec3::ZERO, &mut sink);
+        skinned.debug_draw_relative_to(Vec3::ZERO, &mut sink);
+    }
+    assert_eq!(COUNTER.counts(), before_draw);
+    assert!(sink.lines > 0 && sink.points > 0);
 }
