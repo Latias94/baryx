@@ -133,7 +133,7 @@ fn reject_invalid_parameters_before_cooking() {
 }
 
 #[test]
-fn excessive_islands_fail_before_pair_scoring() {
+fn excessive_islands_precluster_deterministically() {
     let mut vertices = Vec::new();
     let mut triangles = Vec::new();
     for i in 0..513 {
@@ -146,8 +146,9 @@ fn excessive_islands_fail_before_pair_scoring() {
         fill_mode: baryx_vhacd::FillMode::SurfaceOnly,
         ..Default::default()
     };
-    assert_eq!(
-        decompose_mesh(&vertices, &triangles, &params).unwrap_err(),
-        CapacityExceeded
-    );
+    let a = decompose_mesh(&vertices, &triangles, &params).unwrap();
+    let b = decompose_mesh(&vertices, &triangles, &params).unwrap();
+    assert!(!a.hulls.is_empty() && a.hulls.len() <= params.max_convex_hulls);
+    assert_eq!(a.hulls.len(), b.hulls.len());
+    assert_eq!(a.total_volume.to_bits(), b.total_volume.to_bits());
 }

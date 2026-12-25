@@ -38,53 +38,53 @@ share the same transform. Use `Shape3d::ConvexHull(hull.into())` for queries.
 | `concavity` | 0.0025 | 0–1. Per-part stopping threshold relative to the original digital convex volume. |
 | `max_recursion_depth` | 10 | 0–16. Zero keeps the initial components before merging. |
 | `min_edge_length` | 2 | 1–128. Minimum projected span of either child in cells. |
-| `max_vertices_per_hull` | 32 | 4–128. Lower values reduce detail and can cut off corners. |
-| `fill_mode` | `FloodFill` | Fill sealed regions, including enclosed voids. Use `SurfaceOnly` for open meshes. |
-| `shrink_wrap` | false | Snap to the nearest referenced vertex within one voxel diagonal. Failed cooks retry with grid corners. |
+| `max_vertices_per_hull` | 32 | 4–128. Enforced via conservative outer simplification so input geometry stays enclosed. |
+| `enforce_fast_sat_tier` | `true` | Enforce `HullDispatchTier::FastSimdSat` (`V, F, E <= 128`) on every cooked hull even when `max_vertices_per_hull > 44`. |
+| `fill_mode` | `FloodFill` | `FloodFill` (padded exterior flood), `SurfaceOnly` (26-connected shell), or `RaycastParity` (3-axis odd-even voting tolerant to pinhole cracks). |
+| `shrink_wrap` | `false` | Project hull corners onto each part's clipped triangle surface within one cell diagonal, guarded against slab escape and volume blowup/collapse. |
 | `convex_radius` | 0 | Finite nonnegative contact margin in input units. Excluded from mass. |
 
 Fast SAT requires at most 128 vertices, 128 faces and 128 undirected edges.
-The default vertex budget guarantees all three. Larger budgets can produce
-`HullDispatchTier::LargeGjkEpa`. Check `hull.tier()` when choosing a budget.
+With `enforce_fast_sat_tier: true` (the default), every cooked hull is simplified
+conservatively from the outside until all three Euler caps satisfy `FastSimdSat`.
+Set `enforce_fast_sat_tier: false` to opt into `HullDispatchTier::LargeGjkEpa`
+for high-vertex convex shells.
 
 ## How the approximation works
 
-1. Compute the referenced bounds and center a cubic-cell grid around them.
-   Test each triangle against candidate boxes on all 13 SAT axes. Touching
-   counts as intersection, so features narrower than a cell may close up.
-2. In solid mode, flood exterior empty cells from all six sides. Label occupied
-   components with the same fixed neighbor order (−X, +X, −Y, +Y, −Z, +Z).
-3. Extract row endpoints, take planar convex boundaries and build the spatial
-   envelope with integer predicates. Count lattice centers inside the convex
-   hull of occupied centers by clipping integer scanlines. This avoids charging
-   a convex sphere for the staircase along its voxel boundary.
-4. Split the highest-error part first. Test axis-aligned cuts and a principal
-   direction from fixed-count covariance power iteration. Candidate planes
-   sample quartiles and sharp changes in cross-section. Ties use score bits,
-   axis and plane index. Greedy merges minimize added error with stable pair
-   indices until the count fits and no increase below half the threshold remains.
-5. Start with a tetrahedron and add farthest exterior corners up to the vertex
-   budget. Optionally snap, then cook with `ConvexHull3d::try_from_points`.
-   Output order follows the lexicographically first occupied XYZ cell per part.
-
-`voxel_count` counts occupied cells after filling. For a set of occupied cells
-`S`, let `H(S)` count lattice centers inside its digital convex envelope.
-`total_concavity` is the sum of `H(part) - occupied(part)` divided by `H(all)`.
-It measures the partition before vertex reduction and snapping. Zero means no
-missing cell centers at this resolution. It does not certify exact mesh coverage.
-`total_volume` integrates the final polyhedral cores in `f64` using translated
-face triangles. Overlaps contribute to each core separately.
+1. Validate indices, skip zero-area sliver triangles, and canonically sort the
+   surviving triangles for bit-exact permutation and winding invariance. Compute
+   a deterministic 3×3 symmetric Jacobi PCA frame and adopt it whenever it
+   tightens the bounding box. When aspect ratio exceeds `8:1`, allocate an
+   anisotropic voxel grid distributing resolution across thin axes.
+2. Rasterize triangles in the local grid frame:
+   - `FloodFill` pads the grid by one exterior sentinel ring (`+2` per axis) and
+     floods exterior empty cells uniformly before unpadding.
+   - `SurfaceOnly` keeps intersected cells and uses 26-connectivity so diagonal
+     walls do not shatter into 1-voxel specks.
+   - `RaycastParity` casts 3-axis Simulation-of-Simplicity scanlines and takes a
+     majority vote (`>= 2` of 3 axes) so pinhole cracks stay solid.
+3. Label connected components (pre-clustering `> 64` islands deterministically
+   along a 3D Morton curve) and associate each triangle with its component.
+4. Recursively split the highest-error part across `[X, Y, Z, pca1, pca2, pca3]`
+   (plus 45° symmetry bisectors when eigenvalues tie), over-splitting up to
+   `2 * max_convex_hulls` before merging. Accepted cuts clip each part's exact
+   mesh polygons and record half-space slabs.
+5. Greedily merge spatially neighboring parts (`K` closest AABBs plus touching
+   pairs) down to `<= max_convex_hulls`.
+6. Cook each part with conservative outer hull simplification (exact `f64`
+   half-space clipping and outward-pushed vertex hulls, picking the tighter
+   conservative bound), optional per-part surface-aware `shrink_wrap` guarded by
+   `[0.5x, 1.05x]` volume and slab bounds, and graceful recovery of thin
+   sub-parts by absorbing degenerate slivers into their nearest neighbor.
 
 ## Limits and errors
 
-The grid budget is checked before rasterization. A grid uses one byte per cell
-plus a three-byte-per-cell flood queue. Additional storage covers input vertices,
-partitions, boundary geometry and a bounded pair-cost table. Input limits are
-1,048,576 vertices, 1,048,576 triangles and 512 connected components.
+Input limits are 1,048,576 vertices and 1,048,576 triangles; disconnected island
+counts above 64 are pre-clustered spatially rather than failing.
 
 - `NonFinite` covers NaN or infinite coordinates and parameters.
 - `InvalidParameter` covers out-of-range settings and invalid indices.
-- `CapacityExceeded` covers input, component and grid budget overruns.
-- `DegenerateShape` covers empty input, zero-area triangles, flat solid bounds
-  and rejected solids. Geometry requires a minimum thickness of 0.005 input
-  units. For a thin open sheet, choose a voxel size that meets this limit.
+- `CapacityExceeded` covers input vertex/triangle and grid budget overruns.
+- `DegenerateShape` covers empty input, meshes where zero valid triangles
+  survive, flat solid bounds, and meshes that cannot form any cookable volume.
