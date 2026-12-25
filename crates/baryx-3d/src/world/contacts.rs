@@ -768,10 +768,15 @@ impl Broad {
                 let mut hits = Vec::new();
                 hits.try_reserve_exact(BLOCK)
                     .map_err(|_| PhysicsError::CapacityExceeded)?;
+                let mut seams = Vec::new();
+                seams
+                    .try_reserve_exact(BLOCK)
+                    .map_err(|_| PhysicsError::CapacityExceeded)?;
                 self.blocks.push(NarrowBlock {
                     manifolds,
                     mesh,
                     hits,
+                    seams,
                     ..Default::default()
                 });
             }
@@ -785,6 +790,7 @@ impl Broad {
         if self.candidate_mask.capacity() < pairs {
             reserve(&mut self.candidate_mask, pairs)?;
         }
+        reserve(&mut self.seams, pairs.saturating_mul(8))?;
         Ok(n)
     }
     pub(super) fn modified(&self, index: usize) -> &SolverContact3d {

@@ -2975,6 +2975,7 @@ impl<const W: usize> Mass<W> {
 struct Patches<const W: usize> {
     first: Patch<W>,
     extra: Vec<Patch<W>>,
+    extra_len: usize,
 }
 struct Joints<const W: usize> {
     kind: Kind,
@@ -3349,7 +3350,8 @@ fn refresh_batches<const W: usize, D: Rows<W>>(
                 && b.inv_i == SymMat3::ZERO;
             match batch.data.view() {
                 View::Contact(p) => {
-                    for patch in ::core::iter::once(&mut p.first).chain(&mut p.extra) {
+                    for patch in ::core::iter::once(&mut p.first).chain(&mut p.extra[..p.extra_len])
+                    {
                         patch.refresh_mass(i, &a, &b, static_a, static_b);
                     }
                 }
@@ -3793,7 +3795,7 @@ impl<const W: usize> Batch<W, Patches<W>> {
         let mut b = ContactBody::<S, C>::gather(s, &self.b, y, pose);
         let h = self.h.read(s);
         let p = &mut self.data;
-        for c in ::core::iter::once(&mut p.first).chain(&mut p.extra) {
+        for c in ::core::iter::once(&mut p.first).chain(&mut p.extra[..p.extra_len]) {
             if cold {
                 if c.any_measure && step > 0 {
                     let n = c.normal.read(s);
@@ -3984,7 +3986,7 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
             let mut b = ContactBody::<S, FullMass<S>>::gather(s, &self.b, y, pose);
             let h = self.h.read(s);
             if let View::Contact(p) = self.data.view() {
-                for c in ::core::iter::once(&mut p.first).chain(&mut p.extra) {
+                for c in ::core::iter::once(&mut p.first).chain(&mut p.extra[..p.extra_len]) {
                     if cold {
                         if c.any_measure && step > 0 {
                             let n = c.normal.read(s);
@@ -4128,7 +4130,7 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
         batch.isotropic = batch.len > 0;
         if let View::Contact(p) = batch.data.view() {
             p.first.reset(batch.len);
-            p.extra.clear();
+            p.extra_len = 0;
         }
         if rebuild && batch.len < W {
             for i in batch.len..W {
@@ -4247,10 +4249,22 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
             let ground = sa.body_type() != BodyType::Dynamic || sb.body_type() != BodyType::Dynamic;
             let soft = prep.soft[rate.steps as usize].ok_or(BAD)?[ground as usize];
             // A mesh may promote from one to eight patches at the next tick.
+            // Pre-size both the retained Patch slots and their cold-column boxes
+            // so mid-run slab promotions perform zero heap allocations.
             if (da.shape.is_concave() || db.shape.is_concave())
                 && let View::Contact(data) = batch.data.view()
             {
-                reserve(&mut data.extra, 7)?;
+                if data.extra.len() < 7 {
+                    reserve(&mut data.extra, 7)?;
+                    while data.extra.len() < 7 {
+                        data.extra.push(Patch::default());
+                    }
+                }
+                for extra in &mut data.extra[..7] {
+                    if extra.cold.is_none() {
+                        extra.cold = Some(Box::default());
+                    }
+                }
             }
             for (t, w) in s.contacts.warm(p).iter().enumerate() {
                 let m = broad.manifold(p.start + t);
@@ -4365,10 +4379,12 @@ impl<const W: usize, D: Rows<W>> Batch<W, D> {
                     if t == 0 {
                         p.first.pack(i, &c);
                     } else {
-                        if p.extra.len() < t {
-                            let mut extra = Patch::default();
-                            extra.reset(batch.len);
-                            p.extra.push(extra);
+                        while p.extra_len < t {
+                            if p.extra.len() <= p.extra_len {
+                                p.extra.push(Patch::default());
+                            }
+                            p.extra[p.extra_len].reset(batch.len);
+                            p.extra_len += 1;
                         }
                         p.extra[t - 1].pack(i, &c);
                     }
@@ -4647,12 +4663,9 @@ impl<const W: usize, D: Rows<W>> Storage<W, D> {
                         }
                     } else {
                         let lane_h = b.h.0[i];
-                        for (w, c) in s
-                            .contacts
-                            .warm_mut(k)
-                            .iter_mut()
-                            .zip(::core::iter::once(&data.first).chain(&data.extra))
-                        {
+                        for (w, c) in s.contacts.warm_mut(k).iter_mut().zip(
+                            ::core::iter::once(&data.first).chain(&data.extra[..data.extra_len]),
+                        ) {
                             valid &= c.write_warm(i, lane_h, w);
                             peak = max_f32(peak, c.peak.0[i]);
                             if c.any_measure
