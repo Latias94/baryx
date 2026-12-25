@@ -119,12 +119,12 @@ fn portable_trace() {
         }
     }
     // One fixed reference shared by native and wasm32, including the rigid host.
-    // Updated after verim's 1-div first-octant Remez atan2 (max_ulp = 2).
+    // Updated after flat v1 unconditional asset/config hashing and section_mask layout.
     assert_eq!(
         h.finalize(),
         [
-            224, 103, 123, 154, 5, 251, 70, 209, 215, 71, 46, 133, 149, 162, 183, 217, 80, 27, 222,
-            140, 15, 148, 214, 168, 167, 128, 29, 112, 209, 164, 125, 251
+            42, 73, 231, 237, 194, 134, 200, 169, 45, 242, 54, 245, 115, 151, 251, 55, 87, 73, 160,
+            168, 195, 238, 63, 194, 23, 20, 6, 20, 20, 166, 244, 6
         ]
     );
 }

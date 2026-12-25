@@ -30,17 +30,18 @@ const FLAG_SLEEPING: u32 = 1 << 0;
 const FLAG_SKINNED_INIT: u32 = 1 << 1;
 const FLAG_SKINNED_HAS_PREV: u32 = 1 << 2;
 
-const V04_SENTINEL: u32 = 0x5630_3400; // "V04\0"
-const SEC_LOCAL_SPACE: u32 = 1 << 0;
-const SEC_RODS: u32 = 1 << 1;
-const SEC_LOCAL_COLLIDERS: u32 = 1 << 2;
-const SEC_WIND_ZONES: u32 = 1 << 3;
-const SEC_LOD: u32 = 1 << 4;
-const SEC_PLASTICITY: u32 = 1 << 5;
-const SEC_VERTEX_SPLIT: u32 = 1 << 6;
-const SEC_ANIM_TARGETS: u32 = 1 << 7;
-const SEC_FRAME_META: u32 = 1 << 8;
-const ALL_V04_SECTIONS: u32 = SEC_LOCAL_SPACE
+const SEC_TEARS: u32 = 1 << 0;
+const SEC_LOCAL_SPACE: u32 = 1 << 1;
+const SEC_RODS: u32 = 1 << 2;
+const SEC_LOCAL_COLLIDERS: u32 = 1 << 3;
+const SEC_WIND_ZONES: u32 = 1 << 4;
+const SEC_LOD: u32 = 1 << 5;
+const SEC_PLASTICITY: u32 = 1 << 6;
+const SEC_VERTEX_SPLIT: u32 = 1 << 7;
+const SEC_ANIM_TARGETS: u32 = 1 << 8;
+const SEC_FRAME_META: u32 = 1 << 9;
+const ALL_SECTIONS: u32 = SEC_TEARS
+    | SEC_LOCAL_SPACE
     | SEC_RODS
     | SEC_LOCAL_COLLIDERS
     | SEC_WIND_ZONES
@@ -63,7 +64,7 @@ pub(crate) struct Shared {
     locked: AtomicBool,
     words: Vec<AtomicU32>,
     live_len: AtomicU32,
-    v04_mask: AtomicU32,
+    section_mask: AtomicU32,
     active_particles: AtomicU32,
     active_edges: AtomicU32,
     local_collider_count: AtomicU32,
@@ -74,6 +75,7 @@ pub(crate) struct Shared {
     lod_blend_bits: AtomicU32,
     lod_interval: AtomicU32,
     sec_offsets: [AtomicU32; 9],
+    base_words: usize,
     base_particles: usize,
     base_edges: usize,
     extra_edge_capacity: usize,
@@ -118,11 +120,11 @@ impl SharedDebugReader<'_> {
     }
 
     pub fn bend_torn(&self, i: usize) -> bool {
-        self.shared.bit(self.shared.bends.start, i)
+        self.shared.tear_bit(self.shared.bends.start, i)
     }
 
     pub fn face_torn(&self, i: usize) -> bool {
-        self.shared.bit(self.shared.faces.start, i)
+        self.shared.tear_bit(self.shared.faces.start, i)
     }
 
     #[inline]
@@ -186,11 +188,11 @@ impl SharedDebugReader<'_> {
     }
 }
 
-fn max_v04_wire_words<P>(a: &SoftBodyAsset3d, f: &Frame<P>) -> usize {
+fn max_wire_words<P>(a: &SoftBodyAsset3d, f: &Frame<P>) -> usize {
     let base_words =
         HEADER_WORDS + f.base_particles * PARTICLE_STRIDE + f.skinned_curr.len() * SKINNED_STRIDE;
+    let mask_word = 1;
     let tear_words = f.torn_edges.len() + f.torn_bends.len() + f.torn_faces.len();
-    let v04_header = 2;
     let sec_local = LOCAL_SPACE_WORDS;
     let sec_rods = a.rods.len() * 7; // quat(4) + ang_vel(3)
     let sec_colliders = 1 + f.max_local_colliders * LocalColliderState::WORDS_PER_ENTRY;
@@ -212,8 +214,8 @@ fn max_v04_wire_words<P>(a: &SoftBodyAsset3d, f: &Frame<P>) -> usize {
     let sec_anim = 1 + f.base_particles * 6;
     let sec_meta = FRAME_META_WORDS;
     base_words
+        + mask_word
         + tear_words
-        + v04_header
         + sec_local
         + sec_rods
         + sec_colliders
@@ -232,13 +234,14 @@ impl Shared {
         asset: Arc<SoftBodyAsset3d>,
         frame: &Frame<P>,
     ) -> Self {
-        let start = HEADER_WORDS
+        let base_words = HEADER_WORDS
             + frame.base_particles * PARTICLE_STRIDE
             + frame.skinned_curr.len() * SKINNED_STRIDE;
-        let edges = start..start + frame.torn_edges.len();
+        let tear_start = base_words + 1;
+        let edges = tear_start..tear_start + frame.torn_edges.len();
         let bends = edges.end..edges.end + frame.torn_bends.len();
         let faces = bends.end..bends.end + frame.torn_faces.len();
-        let max_words = max_v04_wire_words(&asset, frame);
+        let max_words = max_wire_words(&asset, frame);
         let words: Vec<AtomicU32> = (0..max_words).map(|_| AtomicU32::new(0)).collect();
         let shared = Self {
             id,
@@ -246,7 +249,7 @@ impl Shared {
             locked: AtomicBool::new(false),
             words,
             live_len: AtomicU32::new(0),
-            v04_mask: AtomicU32::new(0),
+            section_mask: AtomicU32::new(0),
             active_particles: AtomicU32::new(frame.active_particles as u32),
             active_edges: AtomicU32::new(frame.active_edges as u32),
             local_collider_count: AtomicU32::new(frame.local_collider_count as u32),
@@ -271,6 +274,7 @@ impl Shared {
             lod_blend_bits: AtomicU32::new(frame.lod_blend.to_bits()),
             lod_interval: AtomicU32::new(frame.lod_step_interval),
             sec_offsets: core::array::from_fn(|_| AtomicU32::new(0)),
+            base_words,
             base_particles: frame.base_particles,
             base_edges: frame.base_edges,
             extra_edge_capacity: frame.extra_edge_capacity,
@@ -302,13 +306,7 @@ impl Shared {
     pub fn load<P: WorldPos3>(&self, f: &mut Frame<P>) -> Result {
         let _guard = self.lock();
         let len = self.live_len.load(Ordering::Relaxed) as usize;
-        let res = f.decode_canonical(
-            &self.asset,
-            self.edges.start,
-            self.faces.end,
-            len,
-            self.read_live(),
-        );
+        let res = f.decode_canonical(&self.asset, len, self.read_live());
         debug_assert!(res.is_ok(), "Shared canonical load failed: {res:?}");
         res
     }
@@ -316,14 +314,14 @@ impl Shared {
     fn write<P: WorldPos3>(&self, f: &Frame<P>) {
         let mut i = 0usize;
         let mut offsets = [0u32; 9];
-        let mask = f.v04_section_mask(&self.asset);
+        let mask = f.section_mask(&self.asset);
         f.encode_canonical(&self.asset, mask, &mut offsets, |v| {
             self.words[i].store(v, Ordering::Relaxed);
             i += 1;
         });
         debug_assert!(i <= self.words.len());
         self.live_len.store(i as u32, Ordering::Relaxed);
-        self.v04_mask.store(mask, Ordering::Relaxed);
+        self.section_mask.store(mask, Ordering::Relaxed);
         self.active_particles
             .store(f.active_particles as u32, Ordering::Relaxed);
         self.active_edges
@@ -355,13 +353,7 @@ impl Shared {
     pub fn publish<P: WorldPos3>(&self, f: &Frame<P>, backup: &mut Frame<P>) -> Result {
         let _guard = self.lock();
         let len = self.live_len.load(Ordering::Relaxed) as usize;
-        let res = backup.decode_canonical(
-            &self.asset,
-            self.edges.start,
-            self.faces.end,
-            len,
-            self.read_live(),
-        );
+        let res = backup.decode_canonical(&self.asset, len, self.read_live());
         debug_assert!(
             res.is_ok(),
             "Shared canonical backup decode failed: {res:?}"
@@ -394,6 +386,13 @@ impl Shared {
             return false;
         }
         self.words[idx].load(Ordering::Relaxed) & (1 << (i % 32)) != 0
+    }
+
+    fn tear_bit(&self, start: usize, i: usize) -> bool {
+        if (self.section_mask.load(Ordering::Relaxed) & SEC_TEARS) == 0 {
+            return false;
+        }
+        self.bit(start, i)
     }
 
     /// Offsets inside `SEC_VERTEX_SPLIT` (caller holds `self.lock()` and verified `SEC_VERTEX_SPLIT` bit).
@@ -429,9 +428,9 @@ impl Shared {
             return false;
         }
         if i < self.base_edges {
-            return self.bit(self.edges.start, i);
+            return self.tear_bit(self.edges.start, i);
         }
-        let mask = self.v04_mask.load(Ordering::Relaxed);
+        let mask = self.section_mask.load(Ordering::Relaxed);
         if (mask & SEC_VERTEX_SPLIT) != 0 {
             let (_, _, _, _, _, _, extra_torn_off, _) = self.split_layout_locked();
             return self.bit(extra_torn_off, i - self.base_edges);
@@ -448,7 +447,7 @@ impl Shared {
         if self.is_edge_disabled_locked(i) {
             return true;
         }
-        let mask = self.v04_mask.load(Ordering::Relaxed);
+        let mask = self.section_mask.load(Ordering::Relaxed);
         if (mask & SEC_VERTEX_SPLIT) != 0 {
             let (_, _, _, _, _, _, _, split_marks_off) = self.split_layout_locked();
             return self.bit(split_marks_off, i);
@@ -458,24 +457,23 @@ impl Shared {
 
     pub fn is_face_torn(&self, i: usize) -> bool {
         let _guard = self.lock();
-        self.bit(self.faces.start, i)
+        self.tear_bit(self.faces.start, i)
     }
 
-    fn count(&self, range: Range<usize>) -> usize {
+    fn tear_count(&self, range: Range<usize>) -> usize {
         let _guard = self.lock();
-        let len = self.live_len.load(Ordering::Relaxed) as usize;
-        if range.end > len {
+        if (self.section_mask.load(Ordering::Relaxed) & SEC_TEARS) == 0 {
             return 0;
         }
         count_bits(self.words[range].iter().map(|w| w.load(Ordering::Relaxed)))
     }
 
     pub fn torn_edge_count(&self) -> usize {
-        self.count(self.edges.clone())
+        self.tear_count(self.edges.clone())
     }
 
     pub fn torn_face_count(&self) -> usize {
-        self.count(self.faces.clone())
+        self.tear_count(self.faces.clone())
     }
 
     pub fn is_sleeping(&self) -> bool {
@@ -587,7 +585,7 @@ impl Shared {
     }
 
     fn load_anim_target_locked(&self, index: usize) -> Vec3 {
-        let mask = self.v04_mask.load(Ordering::Relaxed);
+        let mask = self.section_mask.load(Ordering::Relaxed);
         if (mask & SEC_ANIM_TARGETS) != 0 && index < self.base_particles {
             let off = self.sec_offsets[7].load(Ordering::Relaxed) as usize;
             return self.load_vec3(off + 1 + index * 3);
@@ -627,7 +625,7 @@ impl Shared {
     }
 
     fn load_face_locked(&self, face_index: usize) -> [usize; 3] {
-        let mask = self.v04_mask.load(Ordering::Relaxed);
+        let mask = self.section_mask.load(Ordering::Relaxed);
         if (mask & SEC_VERTEX_SPLIT) != 0 {
             let (_, _, _, _, faces_off, _, _, _) = self.split_layout_locked();
             let base = faces_off + face_index * 3;
@@ -642,7 +640,7 @@ impl Shared {
     }
 
     fn load_edge_locked(&self, edge_index: usize) -> [usize; 2] {
-        let mask = self.v04_mask.load(Ordering::Relaxed);
+        let mask = self.section_mask.load(Ordering::Relaxed);
         if (mask & SEC_VERTEX_SPLIT) != 0 {
             let (_, _, _, _, _, edges_off, _, _) = self.split_layout_locked();
             let base = edges_off + edge_index * 2;
@@ -656,7 +654,7 @@ impl Shared {
     }
 
     fn load_bend_locked(&self, bend_index: usize) -> [usize; 4] {
-        let mask = self.v04_mask.load(Ordering::Relaxed);
+        let mask = self.section_mask.load(Ordering::Relaxed);
         if (mask & SEC_VERTEX_SPLIT) != 0 {
             let (_, _, _, _, _, _, extra_torn_off, _) = self.split_layout_locked();
             let bends_off = extra_torn_off + self.extra_edge_capacity.div_ceil(32);
@@ -922,7 +920,7 @@ impl Shared {
     pub fn edge_rest_length(&self, edge_index: usize) -> Result<f32> {
         require(edge_index < self.asset.distances.len())?;
         let _guard = self.lock();
-        let mask = self.v04_mask.load(Ordering::Relaxed);
+        let mask = self.section_mask.load(Ordering::Relaxed);
         if (mask & SEC_PLASTICITY) != 0 {
             let off = self.sec_offsets[5].load(Ordering::Relaxed) as usize;
             let edge_n = self.words[off].load(Ordering::Relaxed) as usize;
@@ -938,7 +936,7 @@ impl Shared {
     pub fn bend_rest_angle(&self, bend_index: usize) -> Result<f32> {
         require(bend_index < self.asset.bends.len())?;
         let _guard = self.lock();
-        let mask = self.v04_mask.load(Ordering::Relaxed);
+        let mask = self.section_mask.load(Ordering::Relaxed);
         if (mask & SEC_PLASTICITY) != 0 {
             let off = self.sec_offsets[5].load(Ordering::Relaxed) as usize;
             let edge_n = self.words[off].load(Ordering::Relaxed) as usize;
@@ -954,7 +952,7 @@ impl Shared {
 
     pub fn total_mass(&self) -> f32 {
         let _guard = self.lock();
-        let mask = self.v04_mask.load(Ordering::Relaxed);
+        let mask = self.section_mask.load(Ordering::Relaxed);
         let active_n = self.active_particles.load(Ordering::Relaxed) as usize;
         let def_w = self.asset.default_inv_mass;
         let eff_w = |pin_tag: u32, raw_w: f32| -> f32 {
@@ -1094,7 +1092,7 @@ impl Shared {
 
         let mut best: Option<(f64, usize, [f32; 3], Vec3, bool)> = None;
         for face_index in 0..faces.len() {
-            if self.bit(self.faces.start, face_index) {
+            if self.tear_bit(self.faces.start, face_index) {
                 continue;
             }
             let [i0, i1, i2] = self.load_face_locked(face_index);
@@ -1234,13 +1232,7 @@ impl<P: WorldPos3> WorldExtension for Extension<P> {
         let _guard = self.shared.lock();
         let f = &mut self.scratch;
         let len = self.shared.live_len.load(Ordering::Relaxed) as usize;
-        f.decode_canonical(
-            &self.shared.asset,
-            self.shared.edges.start,
-            self.shared.faces.end,
-            len,
-            self.shared.read_live(),
-        )?;
+        f.decode_canonical(&self.shared.asset, len, self.shared.read_live())?;
         let shift = |pos: P| {
             let p = pos.to_dvec3();
             P::from_dvec3(DVec3::new(p.x - delta.x, p.y - delta.y, p.z - delta.z))
@@ -1259,7 +1251,7 @@ impl<P: WorldPos3> WorldExtension for Extension<P> {
     }
 
     fn capture_tier1(&self, out: &mut Vec<u8>) {
-        // Reserve full capacity upfront so intact <-> torn <-> v0.4 transitions never reallocate.
+        // Reserve full capacity upfront so optional section transitions never reallocate.
         out.reserve(32 + 4 * self.shared.words.len());
         out.extend_from_slice(&self.shared.config);
         let _guard = self.shared.lock();
@@ -1274,12 +1266,7 @@ impl<P: WorldPos3> WorldExtension for Extension<P> {
         }
         require(bytes.starts_with(&self.shared.config))?;
         let word_count = (bytes.len() - 32) / 4;
-        let base_words = self.shared.edges.start;
-        let tear_end = self.shared.faces.end;
-        let is_v03_intact = word_count == base_words;
-        let is_v03_torn = tear_end > base_words && word_count == tear_end;
-        let is_v04 = word_count >= tear_end + 2;
-        require(is_v03_intact || is_v03_torn || is_v04)?;
+        require(word_count > self.shared.base_words && word_count <= self.shared.words.len())?;
 
         let mut words = bytes[32..]
             .as_chunks::<4>()
@@ -1288,31 +1275,11 @@ impl<P: WorldPos3> WorldExtension for Extension<P> {
             .copied()
             .map(u32::from_le_bytes);
 
-        self.scratch.decode_canonical(
-            &self.shared.asset,
-            base_words,
-            tear_end,
-            word_count,
-            words.clone(),
-        )?;
+        self.scratch
+            .decode_canonical(&self.shared.asset, word_count, words.clone())?;
         self.scratch.validate()?;
 
-        if is_v03_torn {
-            // Canonical intact payloads omit an all-zero tear suffix; reject noncanonical zero tails.
-            let f = &mut self.scratch;
-            require(f.torn_edges.iter().any(|&w| w != 0))?;
-            f.torn_faces.fill(0);
-            f.torn_bends.fill(0);
-            for (i, &word) in f.torn_edges.iter().enumerate() {
-                let mut bits = word;
-                while bits != 0 {
-                    let edge = i * 32 + bits.trailing_zeros() as usize;
-                    self.tears
-                        .mark_dependents(edge, &mut f.torn_faces, &mut f.torn_bends);
-                    bits &= bits - 1;
-                }
-            }
-        } else if is_v04 && !self.scratch.split_dirty {
+        if !self.scratch.split_dirty {
             // When vertex-split has not rewritten faces/bends, tear dependencies remain exact;
             // unconditionally rebuild from torn_edges to reject forged torn faces/bends even when
             // torn_edges is all zeros.
@@ -1331,12 +1298,7 @@ impl<P: WorldPos3> WorldExtension for Extension<P> {
         }
 
         // Reject noncanonical tags, unused payload bits, forged masks, and narrowing overflow.
-        let mask = self.scratch.v04_section_mask(&self.shared.asset);
-        if is_v04 {
-            require(mask != 0)?;
-        } else {
-            require(mask == 0)?;
-        }
+        let mask = self.scratch.section_mask(&self.shared.asset);
         let mut dummy_offsets = [0u32; 9];
         let mut valid = true;
         self.scratch
@@ -1433,8 +1395,11 @@ impl<I: Iterator<Item = u32>> WordReader<I> {
 }
 
 impl<P: WorldPos3> Frame<P> {
-    pub(crate) fn v04_section_mask(&self, a: &SoftBodyAsset3d) -> u32 {
+    pub(crate) fn section_mask(&self, a: &SoftBodyAsset3d) -> u32 {
         let mut mask = 0u32;
+        if self.has_any_tears() {
+            mask |= SEC_TEARS;
+        }
         if self.local_frame_active || self.local_space != self.default_local_space {
             mask |= SEC_LOCAL_SPACE;
         }
@@ -1463,9 +1428,7 @@ impl<P: WorldPos3> Frame<P> {
         if self.anim_targets_active {
             mask |= SEC_ANIM_TARGETS;
         }
-        let meta_non_default =
-            xyzw(self.initial_rot) != xyzw(Quat::IDENTITY) || xyz(self.recenter_offset) != [0; 3];
-        if meta_non_default && (mask != 0 || a.has_v04_data() || self.has_v04_config) {
+        if xyzw(self.initial_rot) != xyzw(Quat::IDENTITY) || xyz(self.recenter_offset) != [0; 3] {
             mask |= SEC_FRAME_META;
         }
         mask
@@ -1482,7 +1445,7 @@ impl<P: WorldPos3> Frame<P> {
     fn encode_canonical(
         &self,
         _a: &SoftBodyAsset3d,
-        v04_mask: u32,
+        section_mask: u32,
         offsets: &mut [u32; 9],
         emit_raw: impl FnMut(u32),
     ) {
@@ -1491,7 +1454,6 @@ impl<P: WorldPos3> Frame<P> {
             emit: emit_raw,
         };
 
-        // --- v0.3 Base Section (100% byte-identical!) ---
         out.push_dvec3(self.origin);
         let tick = self.tick.unwrap_or_default();
         out.push(self.tick.is_some() as u32);
@@ -1536,22 +1498,15 @@ impl<P: WorldPos3> Frame<P> {
             }
         }
 
-        let emit_tears = v04_mask != 0 || self.has_any_tears();
-        if emit_tears {
+        out.push(section_mask);
+
+        if (section_mask & SEC_TEARS) != 0 {
             for mask in [&self.torn_edges, &self.torn_bends, &self.torn_faces] {
                 out.push_slice(mask.iter().copied());
             }
         }
 
-        if v04_mask == 0 {
-            return;
-        }
-
-        // --- v0.4 Canonical Extension Suffix ---
-        out.push(V04_SENTINEL);
-        out.push(v04_mask);
-
-        if (v04_mask & SEC_LOCAL_SPACE) != 0 {
+        if (section_mask & SEC_LOCAL_SPACE) != 0 {
             offsets[0] = out.pos;
             out.push((self.local_frame_active as u32) | ((self.ref_has_delta as u32) << 1));
             for v in [
@@ -1572,7 +1527,7 @@ impl<P: WorldPos3> Frame<P> {
             out.push_slice(xyz(self.ref_ang_vel));
         }
 
-        if (v04_mask & SEC_RODS) != 0 {
+        if (section_mask & SEC_RODS) != 0 {
             offsets[1] = out.pos;
             for r in 0..self.rod_rotations.len() {
                 out.push_slice(xyzw(self.rod_rotations[r]));
@@ -1580,7 +1535,7 @@ impl<P: WorldPos3> Frame<P> {
             }
         }
 
-        if (v04_mask & SEC_LOCAL_COLLIDERS) != 0 {
+        if (section_mask & SEC_LOCAL_COLLIDERS) != 0 {
             offsets[2] = out.pos;
             out.push(self.local_collider_count as u32);
             for c in &self.local_colliders[..self.local_collider_count] {
@@ -1588,7 +1543,7 @@ impl<P: WorldPos3> Frame<P> {
             }
         }
 
-        if (v04_mask & SEC_WIND_ZONES) != 0 {
+        if (section_mask & SEC_WIND_ZONES) != 0 {
             offsets[3] = out.pos;
             out.push(self.wind_zone_count as u32);
             out.push(flush_subnormal_f32(self.wind_time).to_bits());
@@ -1597,7 +1552,7 @@ impl<P: WorldPos3> Frame<P> {
             }
         }
 
-        if (v04_mask & SEC_LOD) != 0 {
+        if (section_mask & SEC_LOD) != 0 {
             offsets[4] = out.pos;
             out.push(flush_subnormal_f32(self.lod_blend).to_bits());
             out.push(self.lod_step_interval);
@@ -1605,7 +1560,7 @@ impl<P: WorldPos3> Frame<P> {
             out.push(flush_subnormal_f32(self.lod_dt_accum).to_bits());
         }
 
-        if (v04_mask & SEC_PLASTICITY) != 0 {
+        if (section_mask & SEC_PLASTICITY) != 0 {
             offsets[5] = out.pos;
             out.push(self.plastic_edge_rest.len() as u32);
             out.push(self.plastic_bend_rest.len() as u32);
@@ -1617,7 +1572,7 @@ impl<P: WorldPos3> Frame<P> {
             }
         }
 
-        if (v04_mask & SEC_VERTEX_SPLIT) != 0 {
+        if (section_mask & SEC_VERTEX_SPLIT) != 0 {
             offsets[6] = out.pos;
             out.push(self.active_particles as u32);
             out.push(self.active_edges as u32);
@@ -1664,7 +1619,7 @@ impl<P: WorldPos3> Frame<P> {
             }
         }
 
-        if (v04_mask & SEC_ANIM_TARGETS) != 0 {
+        if (section_mask & SEC_ANIM_TARGETS) != 0 {
             offsets[7] = out.pos;
             out.push(self.anim_targets_has_prev as u32);
             for &p in &self.anim_targets_curr {
@@ -1675,7 +1630,7 @@ impl<P: WorldPos3> Frame<P> {
             }
         }
 
-        if (v04_mask & SEC_FRAME_META) != 0 {
+        if (section_mask & SEC_FRAME_META) != 0 {
             offsets[8] = out.pos;
             out.push_slice(xyzw(self.initial_rot));
             out.push_slice(xyz(self.recenter_offset));
@@ -1685,11 +1640,13 @@ impl<P: WorldPos3> Frame<P> {
     fn decode_canonical(
         &mut self,
         a: &SoftBodyAsset3d,
-        base_words: usize,
-        tear_end: usize,
         total_words: usize,
         words: impl Iterator<Item = u32>,
     ) -> Result {
+        let base_words = HEADER_WORDS
+            + self.base_particles * PARTICLE_STRIDE
+            + self.skinned_curr.len() * SKINNED_STRIDE;
+        require(total_words > base_words)?;
         let mut rd = WordReader {
             remaining: total_words,
             iter: words,
@@ -1726,36 +1683,25 @@ impl<P: WorldPos3> Frame<P> {
             self.skinned_normals[k] = rd.next_vec3();
         }
 
-        let canonical_v04_meta = total_words > tear_end || a.has_v04_data() || self.has_v04_config;
-        if total_words == base_words {
-            self.torn_edges.fill(0);
-            self.torn_bends.fill(0);
-            self.torn_faces.fill(0);
-            self.reset_v04_section_defaults(a, canonical_v04_meta);
-            return Ok(());
-        }
+        self.reset_optional_sections(a);
+        let section_mask = rd.next_u32();
+        require((section_mask & !ALL_SECTIONS) == 0)?;
 
-        for mask in [
-            &mut self.torn_edges,
-            &mut self.torn_bends,
-            &mut self.torn_faces,
-        ] {
-            for dst in mask {
-                *dst = rd.next_u32();
+        if (section_mask & SEC_TEARS) != 0 {
+            let tear_words = self.torn_edges.len() + self.torn_bends.len() + self.torn_faces.len();
+            require(tear_words > 0 && rd.remaining >= tear_words)?;
+            for mask in [
+                &mut self.torn_edges,
+                &mut self.torn_bends,
+                &mut self.torn_faces,
+            ] {
+                for dst in mask {
+                    *dst = rd.next_u32();
+                }
             }
         }
 
-        self.reset_v04_section_defaults(a, canonical_v04_meta);
-        if total_words == tear_end {
-            return Ok(());
-        }
-
-        require(rd.remaining >= 2)?;
-        let sentinel = rd.next_u32();
-        let v04_mask = rd.next_u32();
-        require(sentinel == V04_SENTINEL && v04_mask != 0 && (v04_mask & !ALL_V04_SECTIONS) == 0)?;
-
-        if (v04_mask & SEC_LOCAL_SPACE) != 0 {
+        if (section_mask & SEC_LOCAL_SPACE) != 0 {
             require(rd.remaining >= LOCAL_SPACE_WORDS)?;
             let ls_flags = rd.next_u32();
             require((ls_flags & !0b11) == 0)?;
@@ -1777,7 +1723,7 @@ impl<P: WorldPos3> Frame<P> {
             self.ref_ang_vel = rd.next_vec3();
         }
 
-        if (v04_mask & SEC_RODS) != 0 {
+        if (section_mask & SEC_RODS) != 0 {
             let need = self.rod_rotations.len() * 7;
             require(need > 0 && rd.remaining >= need)?;
             for r in 0..self.rod_rotations.len() {
@@ -1788,7 +1734,7 @@ impl<P: WorldPos3> Frame<P> {
             return Err(baryx_3d::PhysicsError::InvalidParameter);
         }
 
-        if (v04_mask & SEC_LOCAL_COLLIDERS) != 0 {
+        if (section_mask & SEC_LOCAL_COLLIDERS) != 0 {
             require(rd.remaining >= 1)?;
             let count = rd.next_u32() as usize;
             require(
@@ -1802,7 +1748,7 @@ impl<P: WorldPos3> Frame<P> {
             }
         }
 
-        if (v04_mask & SEC_WIND_ZONES) != 0 {
+        if (section_mask & SEC_WIND_ZONES) != 0 {
             require(rd.remaining >= 2)?;
             let count = rd.next_u32() as usize;
             self.wind_time = f32::from_bits(rd.next_u32());
@@ -1817,7 +1763,7 @@ impl<P: WorldPos3> Frame<P> {
             }
         }
 
-        if (v04_mask & SEC_LOD) != 0 {
+        if (section_mask & SEC_LOD) != 0 {
             require(rd.remaining >= LOD_WORDS)?;
             self.lod_blend = f32::from_bits(rd.next_u32());
             self.lod_step_interval = rd.next_u32();
@@ -1825,7 +1771,7 @@ impl<P: WorldPos3> Frame<P> {
             self.lod_dt_accum = f32::from_bits(rd.next_u32());
         }
 
-        if (v04_mask & SEC_PLASTICITY) != 0 {
+        if (section_mask & SEC_PLASTICITY) != 0 {
             require(rd.remaining >= 2)?;
             let edge_n = rd.next_u32() as usize;
             let bend_n = rd.next_u32() as usize;
@@ -1845,7 +1791,7 @@ impl<P: WorldPos3> Frame<P> {
             }
         }
 
-        if (v04_mask & SEC_VERTEX_SPLIT) != 0 {
+        if (section_mask & SEC_VERTEX_SPLIT) != 0 {
             require(self.split_capacity > 0 && rd.remaining >= 2)?;
             let active_p = rd.next_u32() as usize;
             let active_e = rd.next_u32() as usize;
@@ -1924,7 +1870,7 @@ impl<P: WorldPos3> Frame<P> {
             }
         }
 
-        if (v04_mask & SEC_ANIM_TARGETS) != 0 {
+        if (section_mask & SEC_ANIM_TARGETS) != 0 {
             let need = 1 + self.base_particles * 6;
             require(rd.remaining >= need)?;
             let hp = rd.next_u32();
@@ -1939,7 +1885,7 @@ impl<P: WorldPos3> Frame<P> {
             }
         }
 
-        if (v04_mask & SEC_FRAME_META) != 0 {
+        if (section_mask & SEC_FRAME_META) != 0 {
             require(rd.remaining >= FRAME_META_WORDS)?;
             self.initial_rot = rd.next_quat();
             self.recenter_offset = rd.next_vec3();
@@ -1993,11 +1939,24 @@ mod tests {
         assert!(clean.len() < cut.len());
         assert_eq!(frame.torn_bends, [1]); // Side of the face, not the hinge itself.
         assert_eq!(frame.torn_faces, [2]);
-        // Noncanonical all-zero tear suffix must be rejected without modifying live state.
+        // Noncanonical all-zero tear section (SEC_TEARS set with zero words) and trailing bytes
+        // must be rejected without modifying live state.
         let mut zero_suffix = clean.clone();
         zero_suffix.resize(cut.len(), 0);
         assert_eq!(
             ext.restore_tier1(&zero_suffix),
+            Err(PhysicsError::InvalidParameter)
+        );
+        let mask_off = 32 + shared.base_words * 4;
+        zero_suffix[mask_off..mask_off + 4].copy_from_slice(&SEC_TEARS.to_le_bytes());
+        assert_eq!(
+            ext.restore_tier1(&zero_suffix),
+            Err(PhysicsError::InvalidParameter)
+        );
+        let mut unknown_bit = clean.clone();
+        unknown_bit[mask_off..mask_off + 4].copy_from_slice(&(1u32 << 31).to_le_bytes());
+        assert_eq!(
+            ext.restore_tier1(&unknown_bit),
             Err(PhysicsError::InvalidParameter)
         );
         for offset in [shared.edges.start, shared.bends.start, shared.faces.start] {
@@ -2092,7 +2051,7 @@ mod tests {
             mutate(&asset, &mut frame);
             frame.validate().unwrap();
             assert_eq!(
-                frame.v04_section_mask(&asset),
+                frame.section_mask(&asset),
                 expected_mask,
                 "expected single section mask {expected_mask:#x}"
             );
@@ -2101,7 +2060,7 @@ mod tests {
             let mut snap = Vec::new();
             ext.capture_tier1(&mut snap);
             let total_words = (snap.len() - 32) / 4;
-            let payload_words = total_words - shared.faces.end - 2;
+            let payload_words = total_words - shared.base_words - 1;
 
             // Restore back to clean, then restore single-section snapshot, then re-capture!
             ext.restore_tier1(&clean).unwrap();
@@ -2243,21 +2202,37 @@ mod tests {
             });
         assert_eq!(pl_words, 2 + cloth.distances.len() + cloth.bends.len());
 
-        // 7. SEC_VERTEX_SPLIT alone
+        // 7. SEC_VERTEX_SPLIT (with any tears recorded via SEC_TEARS when hinges break)
         let vs_cfg = SoftBodyConfig3d {
             tear_mode: TearMode::VertexSplit,
             max_split_vertices: 4,
             ..Default::default()
         };
-        let vs_words =
-            verify_single_section(cloth.clone(), id_pose, vs_cfg, SEC_VERTEX_SPLIT, &|a, f| {
-                let mut scratch = crate::tearing::VertexSplitScratch::new(
-                    a.particle_count() + f.split_capacity,
-                    a.faces.len(),
-                );
-                assert!(split_vertex_at_edge(a, f, &mut scratch, 4));
-            });
-        assert!(vs_words > 0);
+        let (mut vs_frame, vs_shared, mut vs_ext) = make_pair(cloth.clone(), id_pose, vs_cfg);
+        let mut vs_clean = Vec::new();
+        vs_ext.capture_tier1(&mut vs_clean);
+        let mut vs_scratch = crate::tearing::VertexSplitScratch::new(
+            cloth.particle_count() + vs_frame.split_capacity,
+            cloth.faces.len(),
+        );
+        assert!(split_vertex_at_edge(
+            &cloth,
+            &mut vs_frame,
+            &mut vs_scratch,
+            4
+        ));
+        vs_frame.validate().unwrap();
+        let vs_mask = vs_frame.section_mask(&cloth);
+        assert_ne!(vs_mask & SEC_VERTEX_SPLIT, 0);
+        assert_eq!(vs_mask & !(SEC_TEARS | SEC_VERTEX_SPLIT), 0);
+        vs_shared.store(&vs_frame);
+        let mut vs_snap = Vec::new();
+        vs_ext.capture_tier1(&mut vs_snap);
+        vs_ext.restore_tier1(&vs_clean).unwrap();
+        vs_ext.restore_tier1(&vs_snap).unwrap();
+        let mut vs_re = Vec::new();
+        vs_ext.capture_tier1(&mut vs_re);
+        assert_eq!(vs_re, vs_snap);
 
         // 8. SEC_ANIM_TARGETS alone
         let anim_words = verify_single_section(
@@ -2274,22 +2249,22 @@ mod tests {
         );
         assert_eq!(anim_words, 1 + cloth.particle_count() * 6);
 
-        // 9. SEC_FRAME_META alone (v0.4 config + non-identity initial_rot, no other section active)
-        let meta_cfg = SoftBodyConfig3d {
-            tear_mode: TearMode::VertexSplit,
-            max_split_vertices: 4,
-            ..Default::default()
-        };
-        let meta_words =
-            verify_single_section(cloth, id_pose, meta_cfg, SEC_FRAME_META, &|_, f| {
+        // 9. SEC_FRAME_META alone (default config + non-identity initial_rot, no other section active)
+        let meta_words = verify_single_section(
+            cloth,
+            id_pose,
+            SoftBodyConfig3d::default(),
+            SEC_FRAME_META,
+            &|_, f| {
                 f.initial_rot =
                     Quat::from_axis_angle(Vec3::Y, core::f32::consts::FRAC_PI_2).normalize();
-            });
+            },
+        );
         assert_eq!(meta_words, FRAME_META_WORDS);
     }
 
     #[test]
-    fn hostile_tier1_v04_forgeries_are_rejected_without_publishing() {
+    fn hostile_tier1_forgeries_are_rejected_without_publishing() {
         use crate::{TearMode, tearing::split_vertex_at_edge};
         use baryx_3d::Vec3;
 
@@ -2297,7 +2272,7 @@ mod tests {
             let off = 32 + word_idx * 4;
             bytes[off..off + 4].copy_from_slice(&val.to_le_bytes());
         };
-        let read_word = |bytes: &[u8], word_idx: usize| -> u32 {
+        let read_word = |bytes: &mut [u8], word_idx: usize| -> u32 {
             let off = 32 + word_idx * 4;
             u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap())
         };
@@ -2340,7 +2315,7 @@ mod tests {
         };
 
         // A. SEC_LOCAL_SPACE forgeries: non-unit ref_rot/prev_ref_rot & ref_has_delta when inactive,
-        //    AND forged torn_faces / torn_bends while torn_edges == 0 in a v0.4 (!split_dirty) payload!
+        //    AND forged torn_faces / torn_bends while torn_edges == 0 in a (!split_dirty) payload!
         frame.local_frame_active = true;
         frame.ref_has_delta = true;
         frame.ref_step_dt = 1.0 / 60.0;
@@ -2351,7 +2326,7 @@ mod tests {
         ext.capture_tier1(&mut ls_snap);
         ext.restore_tier1(&clean).unwrap();
 
-        let ls_start = shared.faces.end + 2;
+        let ls_start = shared.base_words + 1;
         // 1. Non-unit ref_rot (offset +13..+17 inside SEC_LOCAL_SPACE: flags(1)+6 f32+ref_pos(6) = 13)
         let mut bad_ref_rot = ls_snap.clone();
         patch_word(&mut bad_ref_rot, ls_start + 13, 2.0f32.to_bits());
@@ -2367,9 +2342,19 @@ mod tests {
         patch_word(&mut bad_delta_flag, ls_start, 0b10);
         assert_rejected(&mut ext, &bad_delta_flag, &clean);
 
-        // 4. Forged torn_faces & torn_bends while torn_edges is all-zeros in v0.4 !split_dirty!
+        // 4. Forged torn_faces & torn_bends while torn_edges is all-zeros in !split_dirty!
+        let tear_words = shared.faces.end - shared.edges.start;
         for off in [shared.faces.start, shared.bends.start] {
-            let mut forged_tear = ls_snap.clone();
+            let mut forged_tear = Vec::with_capacity(ls_snap.len() + tear_words * 4);
+            let split_byte = 32 + (shared.base_words + 1) * 4;
+            forged_tear.extend_from_slice(&ls_snap[..split_byte]);
+            forged_tear.resize(split_byte + tear_words * 4, 0);
+            forged_tear.extend_from_slice(&ls_snap[split_byte..]);
+            patch_word(
+                &mut forged_tear,
+                shared.base_words,
+                SEC_TEARS | SEC_LOCAL_SPACE,
+            );
             patch_word(&mut forged_tear, off, 1);
             assert_rejected(&mut ext, &forged_tear, &clean);
         }
@@ -2386,7 +2371,7 @@ mod tests {
         ext.capture_tier1(&mut lod_snap);
         ext.restore_tier1(&clean).unwrap();
 
-        let lod_start = shared.faces.end + 2;
+        let lod_start = shared.base_words + 1;
         // 1. lod_tick_accum == lod_step_interval (3 >= 3)
         let mut bad_accum = lod_snap.clone();
         patch_word(&mut bad_accum, lod_start + 2, 3);
@@ -2413,7 +2398,7 @@ mod tests {
         ext.capture_tier1(&mut meta_snap);
         ext.restore_tier1(&clean).unwrap();
 
-        let meta_start = shared.faces.end + 2;
+        let meta_start = shared.base_words + 1;
         let mut bad_init_rot = meta_snap.clone();
         patch_word(&mut bad_init_rot, meta_start, 3.0f32.to_bits());
         assert_rejected(&mut ext, &bad_init_rot, &clean);
@@ -2428,13 +2413,13 @@ mod tests {
         assert!(split_vertex_at_edge(&asset, &mut vs_frame, &mut scratch, 4));
         assert!(vs_frame.active_edges > vs_frame.base_edges);
         shared.store(&vs_frame);
+        let vs_start = shared.sec_offsets[6].load(Ordering::Relaxed) as usize;
         let mut vs_snap = Vec::new();
         ext.capture_tier1(&mut vs_snap);
         ext.restore_tier1(&clean).unwrap();
 
-        let vs_start = shared.faces.end + 2;
-        let active_p = read_word(&vs_snap, vs_start) as usize;
-        let active_e = read_word(&vs_snap, vs_start + 1) as usize;
+        let active_p = read_word(&mut vs_snap, vs_start) as usize;
+        let active_e = read_word(&mut vs_snap, vs_start + 1) as usize;
         let spare_p = active_p - vs_frame.base_particles;
         let faces_off = vs_start + 2 + spare_p * SPARE_PARTICLE_STRIDE + vs_frame.base_particles;
         let edges_off = faces_off + vs_frame.dyn_faces.len() * 3;
@@ -2444,13 +2429,13 @@ mod tests {
 
         // 1. Duplicate vertex in dyn_faces ([v0, v0, v2])
         let mut dup_face = vs_snap.clone();
-        let f0 = read_word(&dup_face, faces_off);
+        let f0 = read_word(&mut dup_face, faces_off);
         patch_word(&mut dup_face, faces_off + 1, f0);
         assert_rejected(&mut ext, &dup_face, &clean);
 
         // 2. Duplicate vertex in dyn_edges ([e0, e0])
         let mut dup_edge = vs_snap.clone();
-        let e0 = read_word(&dup_edge, edges_off);
+        let e0 = read_word(&mut dup_edge, edges_off);
         patch_word(&mut dup_edge, edges_off + 1, e0);
         assert_rejected(&mut ext, &dup_edge, &clean);
 
@@ -2467,7 +2452,7 @@ mod tests {
         // 5. Duplicate vertex in dyn_bends ([b0, b0, b2, b3])
         if !vs_frame.dyn_bends.is_empty() {
             let mut dup_bend = vs_snap.clone();
-            let b0 = read_word(&dup_bend, bends_off);
+            let b0 = read_word(&mut dup_bend, bends_off);
             patch_word(&mut dup_bend, bends_off + 1, b0);
             assert_rejected(&mut ext, &dup_bend, &clean);
         }

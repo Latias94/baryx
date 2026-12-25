@@ -9,8 +9,6 @@ use baryx_foundation::{
 };
 
 /// Optional per-vertex simulation attribute arrays attached to [`SoftBodyAsset3d`].
-///
-/// Leaving this unset preserves v0.3 asset fingerprints and behavior bit-identically.
 #[derive(Clone, Debug, PartialEq)]
 pub struct VertexWeightMap3d {
     /// Per-vertex aerodynamic drag multiplier (`>= 0.0`, default `1.0`).

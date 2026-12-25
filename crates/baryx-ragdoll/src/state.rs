@@ -15,7 +15,6 @@ use crate::{
 };
 
 const HIT_INACTIVE_BONE: u32 = u32::MAX;
-const EXTENDED_DIGEST_TAG: u32 = 0x5733_5247;
 const WORLD_CONTROL_WORDS: usize = 12;
 const BONE_CONTROL_WORDS: usize = 4;
 const WORLD_TARGET_WORDS: usize = 16;
@@ -678,7 +677,7 @@ pub(crate) struct SlotState {
     bone_modes: Box<[AtomicU32]>,
     detached: Box<[AtomicU32]>,
     live_joints: Box<[AtomicU32]>,
-    initial_joints: Box<[JointId]>,
+    joint_count: usize,
     hit_reaction: [AtomicU32; 4],
     control: ControlStorage,
 }
@@ -715,7 +714,7 @@ impl SlotState {
             bone_modes,
             detached,
             live_joints,
-            initial_joints: joints.into(),
+            joint_count: joints.len(),
             hit_reaction: [
                 AtomicU32::new(HIT_INACTIVE_BONE),
                 AtomicU32::new(0),
@@ -800,7 +799,7 @@ impl SlotState {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn decode_extended(
+    fn decode_details(
         &self,
         bytes: &mut &[u8],
         slot_mode: RagdollMode,
@@ -808,10 +807,8 @@ impl SlotState {
         is_f64: bool,
         detached_scratch: &mut [bool],
         seen_joint_indices: &mut Vec<u32>,
-    ) -> Res<bool> {
+    ) -> Res {
         let guard = write.then(|| self.lock());
-        let mut slot_extended = false;
-        let slot_words = slot_mode.words();
         for bone in 0..self.bone_count {
             let mode_words = take_words(bytes)?;
             let parsed = RagdollMode::from_words(mode_words);
@@ -820,9 +817,6 @@ impl SlotState {
                 check(parsed == RagdollMode::Parked)?;
             } else {
                 check(parsed != RagdollMode::Parked)?;
-            }
-            if mode_words != slot_words {
-                slot_extended = true;
             }
             if let Some(guard) = &guard {
                 guard.set_bone_mode(bone, parsed);
@@ -837,15 +831,12 @@ impl SlotState {
             check(flag <= 1 && (bone != 0 || flag == 0))?;
             let det = flag != 0;
             *slot_det = det;
-            if det {
-                slot_extended = true;
-            }
             if let Some(guard) = &guard {
                 guard.set_detached(bone, det);
             }
         }
         let tree_joints = self.bone_count.saturating_sub(1);
-        for joint_idx in 0..self.initial_joints.len() {
+        for joint_idx in 0..self.joint_count {
             let index = take_u32(bytes)?;
             let generation = take_u32(bytes)?;
             let id = JointId::from_raw(index, generation);
@@ -863,9 +854,6 @@ impl SlotState {
                 check(detached_scratch[joint_idx + 1] == id.is_null())?;
             }
             let opt = (!id.is_null()).then_some(id);
-            if opt != Some(self.initial_joints[joint_idx]) {
-                slot_extended = true;
-            }
             if let Some(guard) = &guard {
                 guard.set_live_joint(joint_idx, opt);
             }
@@ -875,21 +863,17 @@ impl SlotState {
         if slot_mode == RagdollMode::Parked {
             check(!hit.is_active())?;
         }
-        if hit.is_active() {
-            slot_extended = true;
-        }
         if let Some(guard) = &guard {
             guard.set_hit_reaction(hit);
         }
         let control_mode = take_u32(bytes)?;
         check(control_mode <= 1)?;
         if control_mode == 1 {
-            slot_extended = true;
             self.control.decode(bytes, write, true, is_f64)?;
         } else if write {
             self.control.reset_to_default();
         }
-        Ok(slot_extended)
+        Ok(())
     }
 }
 
@@ -1039,42 +1023,10 @@ impl StateGuard<'_> {
         &self.0.control
     }
 
-    pub(crate) fn has_extended_state(&self) -> bool {
-        if self.is_partial()
-            || self.any_detached()
-            || self.hit_reaction().is_active()
-            || self.0.control.has_control_payload()
-        {
-            return true;
-        }
-        for (idx, &initial) in self.0.initial_joints.iter().enumerate() {
-            if self.live_joint(idx) != Some(initial) {
-                return true;
-            }
-        }
-        false
-    }
-
-    fn reset_extended_to_default(&self) {
-        let mode = self.mode();
-        for bone in 0..self.0.bone_count {
-            self.set_bone_mode(bone, mode);
-            self.set_detached(bone, false);
-        }
-        for (idx, &initial) in self.0.initial_joints.iter().enumerate() {
-            self.set_live_joint(idx, Some(initial));
-        }
-        self.set_hit_reaction(HitReactionBlend3d::default());
-        self.0.control.reset_to_default();
-    }
-
     fn visit(&self, mut write: impl FnMut(u32)) {
         for word in &self.0.words {
             write(word.load(Ordering::Relaxed));
         }
-    }
-
-    fn visit_extended(&self, mut write: impl FnMut(u32)) {
         for word in &self.0.bone_modes {
             write(word.load(Ordering::Relaxed));
         }
@@ -1233,7 +1185,6 @@ pub(crate) struct PoolExtension {
     pub(crate) topology: [u8; 32],
     pub(crate) state: Arc<PoolState>,
     pub(crate) is_f64: bool,
-    pub(crate) slot_modes_scratch: Vec<RagdollMode>,
     pub(crate) detached_scratch: Vec<bool>,
     pub(crate) seen_joint_indices: Vec<u32>,
 }
@@ -1253,7 +1204,6 @@ impl PoolExtension {
             topology,
             state,
             is_f64,
-            slot_modes_scratch: alloc::vec![RagdollMode::Parked; slot_count],
             detached_scratch: alloc::vec![false; bone_count],
             seen_joint_indices: Vec::with_capacity(slot_count.saturating_mul(joint_count)),
         }
@@ -1266,29 +1216,17 @@ impl WorldExtension for PoolExtension {
     }
 
     fn schema_version(&self) -> u32 {
-        3
+        1
     }
 
     fn capture_tier1(&self, out: &mut Vec<u8>) {
-        let extended = self
-            .state
-            .slots
-            .iter()
-            .any(|slot| slot.lock().has_extended_state());
         out.extend_from_slice(&self.topology);
         for word in tick_words(self.state.prepared_tick()) {
             out.extend_from_slice(&word.to_le_bytes());
         }
-        out.extend_from_slice(&u32::from(extended).to_le_bytes());
         for slot in &self.state.slots {
             slot.lock()
                 .visit(|word| out.extend_from_slice(&word.to_le_bytes()));
-        }
-        if extended {
-            for slot in &self.state.slots {
-                slot.lock()
-                    .visit_extended(|word| out.extend_from_slice(&word.to_le_bytes()));
-            }
         }
     }
 
@@ -1298,45 +1236,29 @@ impl WorldExtension for PoolExtension {
             .ok_or(PhysicsError::InvalidParameter)?;
         check(topology == &self.topology)?;
         let mut bytes = bytes;
-        let [present, lo, hi, flags] = take_words(&mut bytes)?;
-        check(flags <= 1)?;
+        let [present, lo, hi] = take_array::<3>(&mut bytes)?;
         let tick = (present != 0).then_some(u64::from(lo) | (u64::from(hi) << 32));
         check(tick_words(tick) == [present, lo, hi])?;
         for write in [false, true] {
             let mut cursor = bytes;
-            for (slot_idx, slot) in self.state.slots.iter().enumerate() {
-                let parsed = slot.decode(&mut cursor, write)?;
-                if !write {
-                    self.slot_modes_scratch[slot_idx] = parsed;
-                }
+            if !write {
+                self.seen_joint_indices.clear();
             }
-            if flags == 1 {
-                if !write {
-                    self.seen_joint_indices.clear();
-                }
-                let mut any_extended = false;
-                for (slot_idx, slot) in self.state.slots.iter().enumerate() {
-                    let slot_ext = slot.decode_extended(
-                        &mut cursor,
-                        self.slot_modes_scratch[slot_idx],
-                        write,
-                        self.is_f64,
-                        &mut self.detached_scratch,
-                        &mut self.seen_joint_indices,
-                    )?;
-                    any_extended |= slot_ext;
-                }
-                if !write {
-                    // Reject non-canonical `flags == 1` when every extended field equals defaults.
-                    check(any_extended)?;
-                    // Enforce uniqueness of all live joint slot indices across the entire pool.
-                    self.seen_joint_indices.sort_unstable();
-                    check(self.seen_joint_indices.windows(2).all(|w| w[0] < w[1]))?;
-                }
-            } else if write {
-                for slot in &self.state.slots {
-                    slot.lock().reset_extended_to_default();
-                }
+            for slot in &self.state.slots {
+                let slot_mode = slot.decode(&mut cursor, write)?;
+                slot.decode_details(
+                    &mut cursor,
+                    slot_mode,
+                    write,
+                    self.is_f64,
+                    &mut self.detached_scratch,
+                    &mut self.seen_joint_indices,
+                )?;
+            }
+            if !write {
+                // Enforce uniqueness of all live joint slot indices across the entire pool.
+                self.seen_joint_indices.sort_unstable();
+                check(self.seen_joint_indices.windows(2).all(|w| w[0] < w[1]))?;
             }
             check(cursor.is_empty())?;
         }
@@ -1345,11 +1267,6 @@ impl WorldExtension for PoolExtension {
     }
 
     fn encode_deterministic(&self, hasher: &mut CanonicalHasher) {
-        let extended = self
-            .state
-            .slots
-            .iter()
-            .any(|slot| slot.lock().has_extended_state());
         for &word in self.topology.as_chunks::<4>().0 {
             hasher.push_u32(u32::from_le_bytes(word));
         }
@@ -1358,12 +1275,6 @@ impl WorldExtension for PoolExtension {
         }
         for slot in &self.state.slots {
             slot.lock().visit(|word| hasher.push_u32(word));
-        }
-        if extended {
-            hasher.push_u32(EXTENDED_DIGEST_TAG);
-            for slot in &self.state.slots {
-                slot.lock().visit_extended(|word| hasher.push_u32(word));
-            }
         }
     }
 
@@ -1458,11 +1369,7 @@ impl ArticulatedGuard<'_> {
         }
     }
 
-    pub(crate) fn has_active_state(&self) -> bool {
-        self.hit_reaction().is_active() || self.0.control.has_control_payload()
-    }
-
-    fn visit_active(&self, mut write: impl FnMut(u32)) {
+    fn visit(&self, mut write: impl FnMut(u32)) {
         for word in &self.0.hit_reaction {
             write(word.load(Ordering::Relaxed));
         }
@@ -1495,36 +1402,21 @@ impl WorldExtension for ArticulatedExtension {
 
     fn capture_tier1(&self, out: &mut Vec<u8>) {
         let guard = self.state.lock();
-        let active = guard.has_active_state();
         out.extend_from_slice(&self.topology);
-        out.extend_from_slice(&u32::from(active).to_le_bytes());
-        if active {
-            guard.visit_active(|word| out.extend_from_slice(&word.to_le_bytes()));
-        }
+        guard.visit(|word| out.extend_from_slice(&word.to_le_bytes()));
     }
 
     fn restore_tier1(&mut self, bytes: &[u8]) -> Res {
-        let (topology, rest) = bytes
+        let (topology, cursor) = bytes
             .split_first_chunk::<32>()
             .ok_or(PhysicsError::InvalidParameter)?;
         check(topology == &self.topology)?;
-        let mut cursor = rest;
-        let flags = take_u32(&mut cursor)?;
-        check(flags <= 1)?;
-        if flags == 0 {
-            check(cursor.is_empty())?;
-            let guard = self.state.lock();
-            guard.set_hit_reaction(HitReactionBlend3d::default());
-            guard.control().reset_to_default();
-            return Ok(());
-        }
         for write in [false, true] {
             let mut c = cursor;
             let hit_words = take_words(&mut c)?;
             let hit = decode_hit_reaction(hit_words, self.state.bone_count)?;
             let control_mode = take_u32(&mut c)?;
             check(control_mode <= 1)?;
-            check(hit.is_active() || control_mode == 1)?;
             let guard = write.then(|| self.state.lock());
             if let Some(guard) = &guard {
                 guard.set_hit_reaction(hit);
@@ -1543,14 +1435,10 @@ impl WorldExtension for ArticulatedExtension {
 
     fn encode_deterministic(&self, hasher: &mut CanonicalHasher) {
         let guard = self.state.lock();
-        let active = guard.has_active_state();
         for &word in self.topology.as_chunks::<4>().0 {
             hasher.push_u32(u32::from_le_bytes(word));
         }
-        hasher.push_u32(u32::from(active));
-        if active {
-            guard.visit_active(|word| hasher.push_u32(word));
-        }
+        guard.visit(|word| hasher.push_u32(word));
     }
 
     fn on_shift_origin_3d(&mut self, delta: DVec3) -> Res {
@@ -1582,7 +1470,38 @@ mod tier1_validation_tests {
         out.extend_from_slice(&v.to_le_bytes());
     }
 
-    fn build_flags1_payload(
+    fn push_slot_v1(
+        out: &mut Vec<u8>,
+        slot_mode: RagdollMode,
+        bone_modes: [RagdollMode; 2],
+        detached: [u32; 2],
+        live_joint: JointId,
+    ) {
+        for w in slot_mode.words() {
+            write_u32(out, w);
+        }
+        for _ in 0..2 {
+            for w in target_words(Target::default()) {
+                write_u32(out, w);
+            }
+        }
+        for bm in bone_modes {
+            for w in bm.words() {
+                write_u32(out, w);
+            }
+        }
+        for d in detached {
+            write_u32(out, d);
+        }
+        write_u32(out, live_joint.index);
+        write_u32(out, live_joint.generation);
+        for w in encode_hit_reaction(HitReactionBlend3d::default()) {
+            write_u32(out, w);
+        }
+        write_u32(out, 0); // control_mode = 0
+    }
+
+    fn build_v1_payload(
         ext: &PoolExtension,
         slot_mode: RagdollMode,
         bone_modes: [RagdollMode; 2],
@@ -1594,54 +1513,36 @@ mod tier1_validation_tests {
         for w in tick_words(None) {
             write_u32(&mut out, w);
         }
-        write_u32(&mut out, 1); // flags = 1
-        // Base section
-        for w in slot_mode.words() {
-            write_u32(&mut out, w);
-        }
-        for _ in 0..2 {
-            for w in target_words(Target::default()) {
-                write_u32(&mut out, w);
-            }
-        }
-        // Extended section
-        for bm in bone_modes {
-            for w in bm.words() {
-                write_u32(&mut out, w);
-            }
-        }
-        for d in detached {
-            write_u32(&mut out, d);
-        }
-        write_u32(&mut out, live_joint.index);
-        write_u32(&mut out, live_joint.generation);
-        for w in encode_hit_reaction(HitReactionBlend3d::default()) {
-            write_u32(&mut out, w);
-        }
-        write_u32(&mut out, 0); // control_mode = 0
+        push_slot_v1(&mut out, slot_mode, bone_modes, detached, live_joint);
         out
     }
 
     #[test]
-    fn restore_tier1_enforces_canonical_flags_parked_parity_detachment_and_joint_uniqueness() {
+    fn restore_tier1_flat_v1_enforces_parked_parity_detachment_control_and_joint_uniqueness() {
         let mut ext = make_ext(1);
         let init_j = JointId::from_raw(0, 1);
 
-        // 1. Non-canonical flags==1 with all extended fields at default must be rejected.
-        let all_default = build_flags1_payload(
+        // 1. Flat v1 default parked payload round-trips identically with capture_tier1.
+        let all_default = build_v1_payload(
             &ext,
             RagdollMode::Parked,
             [RagdollMode::Parked, RagdollMode::Parked],
             [0, 0],
             init_j,
         );
+        let mut captured = Vec::new();
+        ext.capture_tier1(&mut captured);
+        assert_eq!(captured, all_default);
+        ext.restore_tier1(&all_default).unwrap();
+
+        // 2. Truncated payload (missing per-bone/joint/control flat tail) must be rejected.
         assert_eq!(
-            ext.restore_tier1(&all_default),
+            ext.restore_tier1(&all_default[..all_default.len() - 4]),
             Err(PhysicsError::InvalidParameter)
         );
 
-        // 2. Parked slot with a non-Parked bone mode must be rejected.
-        let parked_mismatch = build_flags1_payload(
+        // 3. Parked slot with a non-Parked bone mode must be rejected.
+        let parked_mismatch = build_v1_payload(
             &ext,
             RagdollMode::Parked,
             [RagdollMode::Parked, RagdollMode::Dynamic],
@@ -1653,8 +1554,8 @@ mod tier1_validation_tests {
             Err(PhysicsError::InvalidParameter)
         );
 
-        // 3. Live slot with a Parked bone mode must be rejected.
-        let live_with_parked_bone = build_flags1_payload(
+        // 4. Live slot with a Parked bone mode must be rejected.
+        let live_with_parked_bone = build_v1_payload(
             &ext,
             RagdollMode::Dynamic,
             [RagdollMode::Dynamic, RagdollMode::Parked],
@@ -1666,8 +1567,8 @@ mod tier1_validation_tests {
             Err(PhysicsError::InvalidParameter)
         );
 
-        // 4. detached[1] == true while live_joints[0].is_some() must be rejected.
-        let detached_with_live_joint = build_flags1_payload(
+        // 5. detached[1] == true while live_joints[0].is_some() must be rejected.
+        let detached_with_live_joint = build_v1_payload(
             &ext,
             RagdollMode::Dynamic,
             [RagdollMode::Dynamic, RagdollMode::Dynamic],
@@ -1679,8 +1580,8 @@ mod tier1_validation_tests {
             Err(PhysicsError::InvalidParameter)
         );
 
-        // 5. Even (dead) live joint generation must be rejected.
-        let even_gen = build_flags1_payload(
+        // 6. Even (dead) live joint generation must be rejected.
+        let even_gen = build_v1_payload(
             &ext,
             RagdollMode::Dynamic,
             [RagdollMode::Dynamic, RagdollMode::Dynamic],
@@ -1692,8 +1593,8 @@ mod tier1_validation_tests {
             Err(PhysicsError::InvalidParameter)
         );
 
-        // 6. Non-canonical null (non-zero index, generation 0) must be rejected.
-        let non_canonical_null = build_flags1_payload(
+        // 7. Non-canonical null (non-zero index, generation 0) must be rejected.
+        let non_canonical_null = build_v1_payload(
             &ext,
             RagdollMode::Dynamic,
             [RagdollMode::Dynamic, RagdollMode::Dynamic],
@@ -1705,8 +1606,8 @@ mod tier1_validation_tests {
             Err(PhysicsError::InvalidParameter)
         );
 
-        // 7. Valid detached payload succeeds.
-        let valid_detached = build_flags1_payload(
+        // 8. Valid detached payload succeeds and round-trips identically.
+        let valid_detached = build_v1_payload(
             &ext,
             RagdollMode::Dynamic,
             [RagdollMode::Dynamic, RagdollMode::Dynamic],
@@ -1714,40 +1615,48 @@ mod tier1_validation_tests {
             JointId::NULL,
         );
         ext.restore_tier1(&valid_detached).unwrap();
+        captured.clear();
+        ext.capture_tier1(&mut captured);
+        assert_eq!(captured, valid_detached);
 
-        // 8. Duplicate live joint index across two slots must be rejected.
+        // 9. Non-canonical control_mode == 1 with all-default control payload must be rejected.
+        let mut bad_ctrl = all_default.clone();
+        let ctrl_off = bad_ctrl.len() - 4;
+        bad_ctrl[ctrl_off..].copy_from_slice(&1u32.to_le_bytes());
+        // enabled=0, gravity_compensation=0, wc_count=0, has_bc=0, explicit=0, 2 default world_targets
+        for _ in 0..5 {
+            write_u32(&mut bad_ctrl, 0);
+        }
+        for _ in 0..2 {
+            for w in encode_world_target(
+                BodyPose3d::new(DVec3::ZERO, Quat::IDENTITY),
+                Vec3::ZERO,
+                Vec3::ZERO,
+            ) {
+                write_u32(&mut bad_ctrl, w);
+            }
+        }
+        assert_eq!(
+            ext.restore_tier1(&bad_ctrl),
+            Err(PhysicsError::InvalidParameter)
+        );
+
+        // 10. Duplicate live joint index across two slots must be rejected.
         let mut ext2 = make_ext(2);
         let mut dup = Vec::new();
         dup.extend_from_slice(&ext2.topology);
         for w in tick_words(None) {
             write_u32(&mut dup, w);
         }
-        write_u32(&mut dup, 1);
         for _ in 0..2 {
-            for w in RagdollMode::Dynamic.words() {
-                write_u32(&mut dup, w);
-            }
-            for _ in 0..2 {
-                for w in target_words(Target::default()) {
-                    write_u32(&mut dup, w);
-                }
-            }
-        }
-        for _ in 0..2 {
-            for _ in 0..2 {
-                for w in RagdollMode::Dynamic.words() {
-                    write_u32(&mut dup, w);
-                }
-            }
-            write_u32(&mut dup, 0);
-            write_u32(&mut dup, 0);
             // Both slots claim joint index 0!
-            write_u32(&mut dup, 0);
-            write_u32(&mut dup, 1);
-            for w in encode_hit_reaction(HitReactionBlend3d::default()) {
-                write_u32(&mut dup, w);
-            }
-            write_u32(&mut dup, 0);
+            push_slot_v1(
+                &mut dup,
+                RagdollMode::Dynamic,
+                [RagdollMode::Dynamic, RagdollMode::Dynamic],
+                [0, 0],
+                JointId::from_raw(0, 1),
+            );
         }
         assert_eq!(
             ext2.restore_tier1(&dup),
