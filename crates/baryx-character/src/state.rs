@@ -3,18 +3,35 @@ use baryx_foundation::{
     error::PhysicsError,
     hash::CanonicalHasher,
     id::{BodyId, ShapeId},
-    math::{canonicalize_zero_f32, sin_cos},
+    math::{canonicalize_zero_f32, max_f32, sin_cos},
 };
 use core::{
     array,
+    cmp::Ordering as CmpOrdering,
     hint::spin_loop,
     ops::{Add, Mul, Neg, Sub},
     sync::atomic::{AtomicBool, AtomicU32, Ordering},
 };
 
 pub(crate) type Result<T = ()> = core::result::Result<T, PhysicsError>;
-pub(crate) const STATE_VERSION: u32 = 1;
+pub(crate) const STATE_VERSION: u32 = 2;
 pub(crate) const MAX_SHARED_PROFILES: usize = 64;
+/// Hard cap on decision-affecting active contacts retained in rollback state.
+pub const MAX_ACTIVE_CONTACTS: usize = 32;
+
+pub(crate) const CONTACT_FLAG_SENSOR: u32 = 1 << 0;
+pub(crate) const CONTACT_FLAG_CAN_PUSH: u32 = 1 << 1;
+pub(crate) const CONTACT_FLAG_CAN_RECEIVE: u32 = 1 << 2;
+pub(crate) const CONTACT_FLAG_HAD_COLLISION: u32 = 1 << 3;
+pub(crate) const CONTACT_FLAG_ALL: u32 = CONTACT_FLAG_SENSOR
+    | CONTACT_FLAG_CAN_PUSH
+    | CONTACT_FLAG_CAN_RECEIVE
+    | CONTACT_FLAG_HAD_COLLISION;
+
+pub(crate) const RUNTIME_FLAG_MAX_HITS_EXCEEDED: u32 = 1 << 0;
+pub(crate) const RUNTIME_FLAG_PROXY_SHAPE_DIRTY: u32 = 1 << 1;
+pub(crate) const RUNTIME_FLAG_ALL: u32 =
+    RUNTIME_FLAG_MAX_HITS_EXCEEDED | RUNTIME_FLAG_PROXY_SHAPE_DIRTY;
 
 pub(crate) struct SpinLock(AtomicBool);
 
@@ -89,13 +106,13 @@ impl AtomicProfiles {
     }
 }
 
-fn write_digest_words(dst: &[AtomicU32; 8], digest: [u8; 32]) {
+pub(crate) fn write_digest_words(dst: &[AtomicU32; 8], digest: [u8; 32]) {
     for (slot, chunk) in dst.iter().zip(digest.as_chunks::<4>().0) {
         slot.store(u32::from_le_bytes(*chunk), Ordering::Relaxed);
     }
 }
 
-fn read_digest_words(src: &[AtomicU32; 8]) -> [u8; 32] {
+pub(crate) fn read_digest_words(src: &[AtomicU32; 8]) -> [u8; 32] {
     let mut out = [0u8; 32];
     for (index, word) in src.iter().enumerate() {
         out[index * 4..(index + 1) * 4]
@@ -238,6 +255,124 @@ impl Default for UpdateSettings {
     }
 }
 
+/// Local-space half-space bounding the foot region eligible for ground support.
+///
+/// A contact witness transformed into character-local coordinates `local_p` is accepted
+/// as potential ground support when `normal.dot(local_p) <= offset`.
+///
+/// For example, on a default vertical capsule (`a = -0.5 Y`, `b = +0.5 Y`, `radius = 0.3`),
+/// `SupportingPlane::try_new(Vec3::Y, -0.5)` accepts only the lower foot hemisphere and
+/// rejects upper-hemisphere or chin contacts.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SupportingPlane<V> {
+    /// Unit normal pointing away from the supporting foot region (typically local `+Y`).
+    pub normal: V,
+    /// Signed offset along `normal`: local points with `normal.dot(p) <= offset` qualify.
+    pub offset: f32,
+}
+
+impl<V> SupportingPlane<V> {
+    /// Creates a supporting plane from an outward normal and signed offset.
+    /// Validation runs when constructing settings or calling `set_supporting_volume`.
+    pub const fn new(normal: V, offset: f32) -> Self {
+        Self { normal, offset }
+    }
+
+    pub(crate) fn validate(self) -> Result<Self>
+    where
+        V: Vector,
+    {
+        finite(self.normal.finite() && self.offset.is_finite())?;
+        check((self.normal.dot(self.normal) - 1.).abs() <= 1e-4)?;
+        Ok(Self {
+            normal: self.normal.unit(),
+            offset: self.offset,
+        })
+    }
+
+    pub(crate) fn accepts(self, local_point: V, tolerance: f32) -> bool
+    where
+        V: Vector,
+    {
+        self.normal.dot(local_point) <= self.offset + tolerance
+    }
+
+    pub(crate) fn write(self, out: &mut impl Write)
+    where
+        V: Vector,
+    {
+        self.normal.write(out);
+        out.float(self.offset);
+    }
+
+    pub(crate) fn read(input: &mut Read<'_>) -> Result<Self>
+    where
+        V: Vector,
+    {
+        let normal = V::read(input)?;
+        let offset = input.float()?;
+        Self { normal, offset }.validate()
+    }
+}
+
+/// Per-contact interaction permissions returned by [`CharacterContactListener::contact_settings`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CharacterContactSettings {
+    /// Whether this contact may block or push the character during locomotion.
+    pub can_push_character: bool,
+    /// Whether the character may apply lateral or weight impulses to this target body.
+    pub can_receive_impulses: bool,
+}
+
+impl Default for CharacterContactSettings {
+    fn default() -> Self {
+        Self {
+            can_push_character: true,
+            can_receive_impulses: true,
+        }
+    }
+}
+
+/// Optional per-contact policy hooks mirroring Jolt's `CharacterContactListener`.
+///
+/// All methods default to no-ops; use [`DefaultContactListener`] (or the plain `update` /
+/// `extended_update` methods) for zero-overhead default behavior.
+pub trait CharacterContactListener<V, P = V> {
+    /// Return `false` to ignore a contact completely (for example, team doors or 3D one-way floors).
+    fn validate(&mut self, _contact: &CharacterContact<V, P>) -> bool {
+        true
+    }
+
+    /// Optionally adjust the target surface velocity seen by the character
+    /// (for example, directional 3D conveyors or moving treadmills).
+    fn adjust_body_velocity(
+        &mut self,
+        _contact: &CharacterContact<V, P>,
+        _linear_velocity: &mut V,
+    ) {
+    }
+
+    /// Return whether this contact blocks the character and/or receives push impulses.
+    fn contact_settings(&mut self, _contact: &CharacterContact<V, P>) -> CharacterContactSettings {
+        CharacterContactSettings::default()
+    }
+
+    /// Called after solving a blocking contact; may inspect or adjust `new_character_velocity`.
+    fn on_contact_solve(
+        &mut self,
+        _contact: &CharacterContact<V, P>,
+        _character_velocity: V,
+        _new_character_velocity: &mut V,
+    ) {
+    }
+}
+
+/// Zero-cost contact listener accepting all solid contacts with standard push permissions.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DefaultContactListener;
+
+impl<V, P> CharacterContactListener<V, P> for DefaultContactListener {}
+
 /// The character's relationship to the last published query epoch.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u32)]
@@ -253,13 +388,15 @@ pub enum GroundState {
     InAir,
 }
 
-/// A supporting contact with normals pointing from the target toward the character.
+/// A character contact with normals pointing from the target toward the character.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CharacterContact<V, P = V> {
-    /// Target body.
+    /// Target rigid body (`BodyId::NULL` when `peer` is `Some`).
     pub body: BodyId,
-    /// Target fixture or instance.
+    /// Target fixture or instance (`ShapeId::NULL` when `peer` is `Some`).
     pub shape: ShapeId,
+    /// Target peer character identifier for character-vs-character contacts.
+    pub peer: Option<u64>,
     /// Target primitive within the shape.
     pub subshape: u32,
     /// Surface material, or zero for untagged geometry.
@@ -270,10 +407,18 @@ pub struct CharacterContact<V, P = V> {
     pub normal: V,
     /// Oriented geometric surface normal used for slope decisions.
     pub surface_normal: V,
-    /// Rigid-body point velocity at the witness, including angular motion.
+    /// Effective surface velocity at the witness, including carrier, conveyor, and listener adjustments.
     pub velocity: V,
     /// Signed distance in meters, negative for penetration.
     pub separation: f32,
+    /// Whether the target shape is a non-solid sensor trigger.
+    pub is_sensor: bool,
+    /// Whether this contact may block or push the character.
+    pub can_push_character: bool,
+    /// Whether the character may apply reaction or weight impulses to this target.
+    pub can_receive_impulses: bool,
+    /// Whether this contact actively constrained motion during the latest update.
+    pub had_collision: bool,
 }
 
 impl<V, P> CharacterContact<V, P> {
@@ -283,6 +428,189 @@ impl<V, P> CharacterContact<V, P> {
             body: self.body,
         }
     }
+
+    pub(crate) fn flags_bits(&self) -> u32 {
+        (u32::from(self.is_sensor) * CONTACT_FLAG_SENSOR)
+            | (u32::from(self.can_push_character) * CONTACT_FLAG_CAN_PUSH)
+            | (u32::from(self.can_receive_impulses) * CONTACT_FLAG_CAN_RECEIVE)
+            | (u32::from(self.had_collision) * CONTACT_FLAG_HAD_COLLISION)
+    }
+
+    pub(crate) fn identity_key(&self) -> (bool, u64, u64, u64, u32, bool) {
+        (
+            self.peer.is_some(),
+            self.body.raw(),
+            self.shape.raw(),
+            self.peer.unwrap_or(0),
+            self.subshape,
+            self.is_sensor,
+        )
+    }
+
+    pub(crate) fn write(&self, out: &mut impl Write)
+    where
+        V: Vector,
+        P: Position<V>,
+    {
+        out.wide(self.body.raw());
+        out.wide(self.shape.raw());
+        out.word(u32::from(self.peer.is_some()));
+        out.wide(self.peer.unwrap_or(0));
+        out.word(self.subshape);
+        out.word(self.material);
+        self.position.write(out);
+        self.normal.write(out);
+        self.surface_normal.write(out);
+        self.velocity.write(out);
+        out.float(self.separation);
+        out.word(self.flags_bits());
+    }
+
+    pub(crate) fn read(input: &mut Read<'_>) -> Result<Self>
+    where
+        V: Vector,
+        P: Position<V>,
+    {
+        let body = read_body(input.wide()?);
+        let shape = read_shape(input.wide()?);
+        let has_peer = input.word()?;
+        check(has_peer <= 1)?;
+        let peer_raw = input.wide()?;
+        let peer = if has_peer != 0 {
+            check(body.is_null() && shape.is_null())?;
+            Some(peer_raw)
+        } else {
+            check(peer_raw == 0)?;
+            if !live_body(body) || !live_shape(shape) {
+                return Err(PhysicsError::InvalidHandle);
+            }
+            None
+        };
+        let subshape = input.word()?;
+        let material = input.word()?;
+        let position = P::read(input)?;
+        let normal = V::read(input)?;
+        let surface_normal = V::read(input)?;
+        let velocity = V::read(input)?;
+        let separation = input.float()?;
+        let flags = input.word()?;
+        check(flags & !CONTACT_FLAG_ALL == 0)?;
+        let is_sensor = flags & CONTACT_FLAG_SENSOR != 0;
+        let can_push_character = flags & CONTACT_FLAG_CAN_PUSH != 0;
+        let can_receive_impulses = flags & CONTACT_FLAG_CAN_RECEIVE != 0;
+        let had_collision = flags & CONTACT_FLAG_HAD_COLLISION != 0;
+        if is_sensor {
+            check(!can_push_character && !can_receive_impulses)?;
+        }
+        check(
+            (normal.dot(normal) - 1.).abs() <= 1e-4
+                && (surface_normal.dot(surface_normal) - 1.).abs() <= 1e-4,
+        )?;
+        Ok(Self {
+            body,
+            shape,
+            peer,
+            subshape,
+            material,
+            position,
+            normal,
+            surface_normal,
+            velocity,
+            separation,
+            is_sensor,
+            can_push_character,
+            can_receive_impulses,
+            had_collision,
+        })
+    }
+}
+
+/// Bounded, deterministically sorted decision-affecting contact cache included in rollback snapshots.
+#[derive(Clone, Debug)]
+pub(crate) struct ActiveContacts<V, P> {
+    pub(crate) entries: Vec<CharacterContact<V, P>>,
+}
+
+impl<V, P> Default for ActiveContacts<V, P> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<V, P> ActiveContacts<V, P> {
+    pub(crate) fn new() -> Self {
+        let mut entries = Vec::new();
+        let _ = entries.try_reserve_exact(MAX_ACTIVE_CONTACTS);
+        Self { entries }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    pub(crate) fn as_slice(&self) -> &[CharacterContact<V, P>] {
+        &self.entries
+    }
+}
+
+impl<V: Vector, P: Position<V>> ActiveContacts<V, P> {
+    pub(crate) fn record(&mut self, contact: CharacterContact<V, P>) {
+        let key = contact.identity_key();
+        if let Some(existing) = self
+            .entries
+            .iter_mut()
+            .find(|old| old.identity_key() == key)
+        {
+            let had = existing.had_collision || contact.had_collision;
+            if contact.separation < existing.separation {
+                *existing = contact;
+            }
+            existing.had_collision = had;
+            return;
+        }
+        if self.entries.len() < MAX_ACTIVE_CONTACTS {
+            self.entries.push(contact);
+            return;
+        }
+        // Deterministic overflow rule: keep solid contacts before sensors, and deeper/closer
+        // contacts before farther ones, breaking ties by canonical identity key.
+        let worst = self
+            .entries
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| cmp_active_priority(a, b))
+            .map(|(index, _)| index);
+        if let Some(index) = worst
+            && cmp_active_priority(&contact, &self.entries[index]).is_lt()
+        {
+            self.entries[index] = contact;
+        }
+    }
+
+    pub(crate) fn canonicalize(&mut self) {
+        self.entries
+            .sort_unstable_by_key(CharacterContact::identity_key);
+    }
+
+    pub(crate) fn rebase(&mut self, shift: impl Fn(P) -> P) -> Result {
+        for contact in &self.entries {
+            finite(shift(contact.position).finite())?;
+        }
+        for contact in &mut self.entries {
+            contact.position = shift(contact.position);
+        }
+        Ok(())
+    }
+}
+
+fn cmp_active_priority<V, P>(
+    a: &CharacterContact<V, P>,
+    b: &CharacterContact<V, P>,
+) -> CmpOrdering {
+    a.is_sensor
+        .cmp(&b.is_sensor)
+        .then_with(|| a.separation.total_cmp(&b.separation))
+        .then_with(|| a.identity_key().cmp(&b.identity_key()))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -418,6 +746,9 @@ pub(crate) trait Vector:
     const ZERO: Self;
     fn dot(self, rhs: Self) -> f32;
     fn length(self) -> f32;
+    fn length_squared(self) -> f32 {
+        self.dot(self)
+    }
     fn unit(self) -> Self;
     fn clean(self) -> Self;
     fn finite(self) -> bool;
@@ -563,6 +894,183 @@ impl<P: baryx_3d::WorldPos3> Position<baryx_3d::Vec3> for P {
     }
 }
 
+/// Immutable structural parameters hashed into `config_digest`.
+#[derive(Clone, Copy)]
+pub(crate) struct StaticConfig {
+    pub(crate) predictive: f32,
+    pub(crate) recovery: f32,
+    pub(crate) sweeps: u32,
+    pub(crate) constraints: usize,
+    pub(crate) min_time: f32,
+    pub(crate) tolerance: f32,
+    pub(crate) padding: f32,
+    pub(crate) max_hits: usize,
+    pub(crate) reduction_cos: f32,
+    pub(crate) step_test: f32,
+    pub(crate) min_step_forward: f32,
+    pub(crate) cos_angle_forward_contact: f32,
+}
+
+impl StaticConfig {
+    pub(crate) fn validate(self) -> Result<Self> {
+        finite(
+            [
+                self.predictive,
+                self.recovery,
+                self.min_time,
+                self.tolerance,
+                self.padding,
+                self.reduction_cos,
+                self.step_test,
+                self.min_step_forward,
+                self.cos_angle_forward_contact,
+                self.padding + self.tolerance + self.predictive,
+            ]
+            .into_iter()
+            .all(f32::is_finite),
+        )?;
+        check(
+            self.predictive >= 0.
+                && (0.0..=1.0).contains(&self.recovery)
+                && (1..=64).contains(&self.sweeps)
+                && (1..=16).contains(&self.constraints)
+                && self.min_time >= 0.
+                && self.tolerance > 0.
+                && self.padding >= 0.
+                && (1..=256).contains(&self.max_hits)
+                && (0.0..=1.0).contains(&self.reduction_cos)
+                && self.step_test >= 0.
+                && self.min_step_forward >= 0.
+                && (-1.0..=1.0).contains(&self.cos_angle_forward_contact),
+        )?;
+        Ok(self)
+    }
+
+    pub(crate) fn write(self, out: &mut impl Write) {
+        for value in [
+            self.predictive,
+            self.recovery,
+            self.min_time,
+            self.tolerance,
+            self.padding,
+            self.reduction_cos,
+            self.step_test,
+            self.min_step_forward,
+            self.cos_angle_forward_contact,
+        ] {
+            out.float(value);
+        }
+        for value in [self.sweeps, self.constraints as u32, self.max_hits as u32] {
+            out.word(value);
+        }
+    }
+}
+
+/// Mutable locomotion parameters snapshotted inside [`Runtime`].
+#[derive(Clone, Copy)]
+pub(crate) struct DynamicTuning<V> {
+    pub(crate) up: V,
+    pub(crate) slope_cos: f32,
+    pub(crate) mass: f32,
+    pub(crate) max_strength: f32,
+    pub(crate) shape_offset: V,
+    pub(crate) supporting_volume: Option<SupportingPlane<V>>,
+    pub(crate) step_up: V,
+    pub(crate) step_extra: V,
+    pub(crate) snap: V,
+}
+
+impl<V: Vector> DynamicTuning<V> {
+    pub(crate) fn validate(self, allow_zero_up: bool) -> Result<Self> {
+        finite(
+            [self.slope_cos, self.mass, self.max_strength]
+                .into_iter()
+                .all(f32::is_finite)
+                && (1.0 / self.mass).is_finite()
+                && [
+                    self.up,
+                    self.shape_offset,
+                    self.step_up,
+                    self.step_extra,
+                    self.snap,
+                ]
+                .into_iter()
+                .all(|value| value.finite() && value.dot(value).is_finite()),
+        )?;
+        check(
+            (allow_zero_up && self.up == V::ZERO || (self.up.dot(self.up) - 1.).abs() <= 1e-4)
+                && self.slope_cos > 0.
+                && self.slope_cos <= 1.
+                && self.mass > 0.
+                && self.max_strength >= 0.,
+        )?;
+        let supporting_volume = self
+            .supporting_volume
+            .map(SupportingPlane::validate)
+            .transpose()?;
+        let mut checked = self;
+        checked.up = checked.up.unit();
+        checked.shape_offset = checked.shape_offset.clean();
+        checked.supporting_volume = supporting_volume;
+        if checked.up != V::ZERO {
+            for directed in [self.step_up, -self.step_extra, -self.snap] {
+                check(
+                    directed.dot(checked.up) >= 0.
+                        && directed.lateral(checked.up).length() <= 1e-4 * directed.length(),
+                )?;
+            }
+        }
+        Ok(checked)
+    }
+
+    pub(crate) fn write(self, out: &mut impl Write) {
+        self.up.write(out);
+        out.float(self.slope_cos);
+        out.float(self.mass);
+        out.float(self.max_strength);
+        self.shape_offset.write(out);
+        if let Some(plane) = self.supporting_volume {
+            out.word(1);
+            plane.write(out);
+        } else {
+            out.word(0);
+        }
+        self.step_up.write(out);
+        self.step_extra.write(out);
+        self.snap.write(out);
+    }
+
+    pub(crate) fn read(input: &mut Read<'_>, allow_zero_up: bool) -> Result<Self> {
+        let up = V::read(input)?;
+        let slope_cos = input.float()?;
+        let mass = input.float()?;
+        let max_strength = input.float()?;
+        let shape_offset = V::read(input)?;
+        let has_plane = input.word()?;
+        check(has_plane <= 1)?;
+        let supporting_volume = if has_plane != 0 {
+            Some(SupportingPlane::read(input)?)
+        } else {
+            None
+        };
+        let step_up = V::read(input)?;
+        let step_extra = V::read(input)?;
+        let snap = V::read(input)?;
+        Self {
+            up,
+            slope_cos,
+            mass,
+            max_strength,
+            shape_offset,
+            supporting_volume,
+            step_up,
+            step_extra,
+            snap,
+        }
+        .validate(allow_zero_up)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Runtime<V, P> {
     pub(crate) position: P,
@@ -571,10 +1079,13 @@ pub(crate) struct Runtime<V, P> {
     pub(crate) support: Option<CharacterContact<V, P>>,
     pub(crate) profile: CharacterShapeId,
     pub(crate) departed: Option<Surface>,
+    pub(crate) params: DynamicTuning<V>,
+    pub(crate) max_hits_exceeded: bool,
+    pub(crate) proxy_shape_dirty: bool,
 }
 
 impl<V: Vector, P: Position<V>> Runtime<V, P> {
-    pub(crate) fn new(position: P) -> Self {
+    pub(crate) fn new(position: P, params: DynamicTuning<V>) -> Self {
         Self {
             position,
             velocity: V::ZERO,
@@ -582,7 +1093,19 @@ impl<V: Vector, P: Position<V>> Runtime<V, P> {
             support: None,
             profile: CharacterShapeId(0),
             departed: None,
+            params,
+            max_hits_exceeded: false,
+            proxy_shape_dirty: false,
         }
+    }
+
+    pub(crate) fn tuning(&self, static_cfg: StaticConfig) -> Tuning<V> {
+        Tuning::from_parts(static_cfg, self.params)
+    }
+
+    pub(crate) fn flags_bits(&self) -> u32 {
+        (u32::from(self.max_hits_exceeded) * RUNTIME_FLAG_MAX_HITS_EXCEEDED)
+            | (u32::from(self.proxy_shape_dirty) * RUNTIME_FLAG_PROXY_SHAPE_DIRTY)
     }
 
     pub(crate) fn detach(&mut self) {
@@ -613,84 +1136,24 @@ impl<V: Vector, P: Position<V>> Runtime<V, P> {
     pub(crate) fn write_with(
         &self,
         out: &mut impl Write,
+        active: &[CharacterContact<V, P>],
         digest_of: impl Fn(CharacterShapeId) -> [u8; 32],
     ) {
+        self.params.write(out);
+        out.word(self.flags_bits());
         self.position.write(out);
         self.velocity.write(out);
         out.word(self.ground as u32);
         out.word(self.profile.0);
         out.signature(digest_of(self.profile));
         if let Some(contact) = self.support {
-            out.wide(contact.body.raw());
-            out.wide(contact.shape.raw());
-            out.word(contact.subshape);
-            out.word(contact.material);
-            contact.position.write(out);
-            contact.normal.write(out);
-            contact.surface_normal.write(out);
-            contact.velocity.write(out);
-            out.float(contact.separation);
+            contact.write(out);
         }
         Surface::write_optional(self.departed, out);
-    }
-
-    pub(crate) fn read_with(
-        input: &mut Read<'_>,
-        digest_of: impl Fn(CharacterShapeId) -> Option<[u8; 32]>,
-        cfg: Tuning<V>,
-    ) -> Result<Self> {
-        let position = P::read(input)?;
-        let velocity = V::read(input)?;
-        let ground = match input.word()? {
-            0 => GroundState::OnGround,
-            1 => GroundState::OnSteepGround,
-            2 => GroundState::NotSupported,
-            3 => GroundState::InAir,
-            _ => return Err(PhysicsError::InvalidParameter),
-        };
-        let profile = CharacterShapeId(input.word()?);
-        let signature = input.take::<32>()?;
-        check(digest_of(profile).is_some_and(|expected| expected == signature))?;
-        let support = if matches!(ground, GroundState::OnGround | GroundState::OnSteepGround) {
-            let body = read_body(input.wide()?);
-            let shape = read_shape(input.wide()?);
-            if !live_body(body) || !live_shape(shape) {
-                return Err(PhysicsError::InvalidHandle);
-            }
-            let contact = CharacterContact {
-                body,
-                shape,
-                subshape: input.word()?,
-                material: input.word()?,
-                position: P::read(input)?,
-                normal: V::read(input)?,
-                surface_normal: V::read(input)?,
-                velocity: V::read(input)?,
-                separation: input.float()?,
-            };
-            check(
-                [contact.normal, contact.surface_normal]
-                    .into_iter()
-                    .all(|normal| {
-                        (normal.dot(normal) - 1.).abs() <= 1e-4 && normal.dot(cfg.up) > 1e-3
-                    })
-                    && cfg.steep(contact.surface_normal) == (ground == GroundState::OnSteepGround)
-                    && cfg.in_support_band(contact.separation),
-            )?;
-            Some(contact)
-        } else {
-            None
-        };
-        let departed = Surface::read_optional(input)?;
-        check(departed.is_none() || support.is_none())?;
-        Ok(Self {
-            position,
-            velocity,
-            ground,
-            support,
-            profile,
-            departed,
-        })
+        out.word(active.len() as u32);
+        for contact in active {
+            contact.write(out);
+        }
     }
 }
 
@@ -708,6 +1171,8 @@ pub(crate) struct Tuning<V> {
     pub(crate) slope_cos: f32,
     pub(crate) inverse_mass: f32,
     pub(crate) max_strength: f32,
+    pub(crate) shape_offset: V,
+    pub(crate) supporting_volume: Option<SupportingPlane<V>>,
     pub(crate) predictive: f32,
     pub(crate) recovery: f32,
     pub(crate) sweeps: u32,
@@ -719,101 +1184,65 @@ pub(crate) struct Tuning<V> {
     pub(crate) reduction_cos: f32,
     pub(crate) step_up: V,
     pub(crate) step_test: f32,
+    pub(crate) min_step_forward: f32,
+    pub(crate) cos_angle_forward_contact: f32,
     pub(crate) step_extra: V,
     pub(crate) snap: V,
 }
 
 impl<V: Vector> Tuning<V> {
+    pub(crate) fn from_parts(s: StaticConfig, d: DynamicTuning<V>) -> Self {
+        Self {
+            up: d.up,
+            slope_cos: d.slope_cos,
+            inverse_mass: 1.0 / d.mass,
+            max_strength: d.max_strength,
+            shape_offset: d.shape_offset,
+            supporting_volume: d.supporting_volume,
+            predictive: s.predictive,
+            recovery: s.recovery,
+            sweeps: s.sweeps,
+            constraints: s.constraints,
+            min_time: s.min_time,
+            tolerance: s.tolerance,
+            padding: s.padding,
+            max_hits: s.max_hits,
+            reduction_cos: s.reduction_cos,
+            step_up: d.step_up,
+            step_test: s.step_test,
+            min_step_forward: s.min_step_forward,
+            cos_angle_forward_contact: s.cos_angle_forward_contact,
+            step_extra: d.step_extra,
+            snap: d.snap,
+        }
+    }
+
     pub(crate) fn new_slope(angle: f32) -> Result<f32> {
         finite(angle.is_finite())?;
         check((0.0..core::f32::consts::FRAC_PI_2).contains(&angle))?;
         Ok(sin_cos(angle).1)
     }
 
-    pub(crate) fn validate(self, allow_zero_up: bool) -> Result<Self> {
-        finite(
-            [
-                self.inverse_mass,
-                self.max_strength,
-                self.predictive,
-                self.recovery,
-                self.min_time,
-                self.tolerance,
-                self.padding,
-                self.reduction_cos,
-                self.step_test,
-                self.padding + self.tolerance + self.predictive,
-            ]
-            .into_iter()
-            .all(f32::is_finite)
-                && [self.up, self.step_up, self.step_extra, self.snap]
-                    .into_iter()
-                    .all(|value| value.finite() && value.dot(value).is_finite()),
-        )?;
-        check(
-            (allow_zero_up && self.up == V::ZERO || (self.up.dot(self.up) - 1.).abs() <= 1e-4)
-                && self.inverse_mass > 0.
-                && self.max_strength >= 0.
-                && self.predictive >= 0.
-                && (0.0..=1.0).contains(&self.recovery)
-                && (1..=64).contains(&self.sweeps)
-                && (1..=16).contains(&self.constraints)
-                && self.min_time >= 0.
-                && self.tolerance > 0.
-                && self.padding >= 0.
-                && (1..=256).contains(&self.max_hits)
-                && (0.0..=1.0).contains(&self.reduction_cos)
-                && self.step_test >= 0.,
-        )?;
-        let mut checked = self;
-        checked.up = checked.up.unit();
-        if checked.up != V::ZERO {
-            for directed in [self.step_up, -self.step_extra, -self.snap] {
-                check(
-                    directed.dot(checked.up) >= 0.
-                        && directed.lateral(checked.up).length() <= 1e-4 * directed.length(),
-                )?;
-            }
-        }
-        Ok(checked)
-    }
-
     pub(crate) fn band(self) -> f32 {
         self.padding + self.tolerance
     }
 
+    /// One-sided support distance bound (`P0-1`): deep floor penetration remains grounded
+    /// while constraint pushout resolves negative depth.
     pub(crate) fn in_support_band(self, separation: f32) -> bool {
-        separation.abs() <= self.band()
+        separation <= self.band()
     }
+
     pub(crate) fn margin(self) -> f32 {
         self.band() + self.predictive
+    }
+
+    pub(crate) fn recovery_budget(self, shape_radius: f32) -> f32 {
+        max_f32(self.margin(), max_f32(shape_radius, 0.25)) * self.recovery
     }
 
     pub(crate) fn steep(self, normal: V) -> bool {
         let alignment = normal.dot(self.up);
         self.up != V::ZERO && (alignment <= 1e-3 || alignment < self.slope_cos)
-    }
-
-    pub(crate) fn write(self, out: &mut impl Write) {
-        for value in [self.up, self.step_up, self.step_extra, self.snap] {
-            value.write(out);
-        }
-        for value in [
-            self.slope_cos,
-            self.inverse_mass,
-            self.max_strength,
-            self.predictive,
-            self.recovery,
-            self.min_time,
-            self.tolerance,
-            self.padding,
-            self.reduction_cos,
-            self.step_test,
-        ] {
-            out.float(value);
-        }
-        for value in [self.sweeps, self.constraints as u32, self.max_hits as u32] {
-            out.word(value);
-        }
     }
 }

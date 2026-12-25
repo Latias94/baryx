@@ -121,7 +121,14 @@ fn rotating_platform_preserves_radius_local_position_and_heading_for_ten_seconds
     world.sync_queries();
     let start = Vec2::new(2., 0.82);
     let local = start + Vec2::Y * 0.25;
-    let mut player = CharacterVirtual2d::new(CharacterSettings2d::default(), start).unwrap();
+    let mut player = CharacterVirtual2d::new(
+        CharacterSettings2d {
+            follow_platform_rotation: true,
+            ..Default::default()
+        },
+        start,
+    )
+    .unwrap();
     let mut commands = CharacterCommandBuffer2d::default();
     for tick in 0..600 {
         let omega = if tick / 16 % 2 == 0 { 1.2 } else { -1.2 };
@@ -151,7 +158,14 @@ fn target_driven_platform_carries_translation_rotation_and_point_velocity() {
     world.sync_queries();
     let start = Vec2::new(2., 0.82);
     let local = start + Vec2::Y * 0.25;
-    let mut player = CharacterVirtual2d::new(CharacterSettings2d::default(), start).unwrap();
+    let mut player = CharacterVirtual2d::new(
+        CharacterSettings2d {
+            follow_platform_rotation: true,
+            ..Default::default()
+        },
+        start,
+    )
+    .unwrap();
     let mut commands = CharacterCommandBuffer2d::default();
     walk(&mut player, &world, DT, Vec2::ZERO, &mut commands);
     for tick in 1..=180 {
@@ -387,7 +401,8 @@ fn shrinking_at_the_edge_clears_support_and_preserves_world_velocity() {
     );
     world.step(DT, &InlineScheduler).unwrap();
     assert_eq!(player.ground_body(), Some(body));
-    assert!(player.can_walk_stairs(Vec2::X));
+    assert_eq!(player.ground_state(), GroundState2d::OnGround);
+    assert!(!player.can_walk_stairs(Vec2::X));
     let velocity = player.linear_velocity();
     assert!(
         player
@@ -425,10 +440,11 @@ fn supported_one_way_character() -> (CharacterVirtual2d, Vec<u8>, BodyId, ShapeI
 #[test]
 fn full_length_corrupt_support_payloads_are_rejected_atomically() {
     let (mut player, good, body, shape) = supported_one_way_character();
-    let support = good.len() - 24 - 60;
-    let normal = support + 32;
-    let surface_normal = normal + 8;
-    let separation = support + 56;
+    // v2 2D f32 layout: header(76) + ignored(16) + params(56) + flags(4) + pos(8) + vel(8) + ground(4) + profile(4) + digest(32) = 208.
+    let support = 208;
+    let normal = support + 44;
+    let surface_normal = support + 52;
+    let separation = support + 68;
     let ignore_body = 4 + 32 + 32 + 8;
     let mut ignored = body.raw().to_le_bytes().to_vec();
     ignored.extend_from_slice(&shape.raw().to_le_bytes());
@@ -439,7 +455,6 @@ fn full_length_corrupt_support_payloads_are_rejected_atomically() {
         (surface_normal + 4, (-1_f32).to_le_bytes().to_vec()),
         (surface_normal, steep),
         (separation, 1_f32.to_le_bytes().to_vec()),
-        (separation, (-1_f32).to_le_bytes().to_vec()),
         (ignore_body, ignored),
     ];
     player.set_position(Vec2::new(2., 3.)).unwrap();
@@ -503,7 +518,7 @@ fn controller_one_way_rules_and_snapshots_reject_impossible_handles() {
         );
 
         let (mut player, good, _, _) = supported_one_way_character();
-        let support = good.len() - 24 - 60;
+        let support = 208;
         let ignore_body = 4 + 32 + 32 + 8;
         for (offset, raw) in [
             (support, body.raw()),

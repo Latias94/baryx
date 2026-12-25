@@ -47,3 +47,7 @@ macro_rules! filter_contract {
 mod d2;
 #[cfg(feature = "3d")]
 mod d3;
+#[cfg(feature = "2d")]
+mod m5_2d;
+#[cfg(feature = "3d")]
+mod m5_3d;
