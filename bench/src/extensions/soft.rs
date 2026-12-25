@@ -146,7 +146,9 @@ pub(super) fn coupling(scale: Scale) -> ExtensionRecord {
     let mut w = scene();
     let mut sheets = Vec::new();
     let mut loads = Vec::new();
-    let asset = Asset::cloth_grid(11, 11, 0.14, 0.012, 1e-5, 0.001).unwrap();
+    // Signed dihedral bend compliance has SI units rad^2/(N*m) ~= isometric_m_per_N / spacing^2
+    // (0.001 / 0.14^2 ~= 0.05), matching `crates/baryx-softbody/tests/coupling.rs`.
+    let asset = Asset::cloth_grid(11, 11, 0.14, 0.012, 1e-5, 0.05).unwrap();
     let config = Config {
         gravity_scale: 0.,
         iterations: 4,
