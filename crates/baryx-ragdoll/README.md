@@ -1,42 +1,50 @@
 # baryx-ragdoll
 
-`no_std` + `alloc` ragdolls for Baryx 3D. A validated, parent-first `RagdollAsset3d`
-defines the collider, bind transform and joint frames for each bone. Use the 14-bone humanoid
-preset as a starting point or build an asset from authored skeleton data.
+Build a parent-first skeleton with `RagdollAsset3d::new` or start with the 14-bone
+`humanoid_preset`. Both backends support `no_std` with `alloc`.
 
-## Maximal coordinates (default)
+## Authoring
 
-- Create the pool before capturing gameplay snapshots. All bodies, colliders and joints are
-  created once; parking puts limbs into the world's disabled set without releasing IDs.
-  Treat pool handles and their topology as belonging to that world for its lifetime.
-- Use `activate` for an atomic animation handoff, with two world-space pose samples in bone
-  order. Dynamic limbs inherit the sampled center-of-mass velocity. Kinematic limbs inherit
-  the bone origin velocity. Both use shortest-arc angular velocity. Changing mobility with
-  `set_mode` preserves the instantaneous velocity at the bone origin. Use
-  `drive_kinematic` to sweep to an animation target on the next step or `set_active_target`
-  to track parent-local rotations with torque-limited PD. These motors do not balance or pin
-  the pelvis; supply a stable target stance or host balance controller if you need locomotion.
-- Use `pool.step`, or call each pool's `prepare_step` once and step the world with a combined
-  `RagdollCollisionFilter`. Call `include` when assembling the filter, not during the step.
-  Native rows enforce pivots, hinges and twist bounds. The circular swing limit in this
-  backend is a speculative angular impulse sampled once per tick, so it can deflect during
-  impacts. Use smaller timesteps or the articulation backend for tighter constraints.
-- World snapshots include pool occupancy, mode and cached motor targets. Suppressed pairs
-  are immutable and checked against the snapshot topology. Targets are joint-relative, so
-  origin shifts need no ragdoll cache update. Multi-write transitions use a reusable
-  `CoreCheckpoint3d`. They leave unrelated extensions untouched, restore events and the
-  determinism log on error, and release shared pages, directories and cold roots on return.
-  Editing the disabled set inside a transaction can still copy cold storage. A single awake
-  limb can park and resume in place with unchanged mobility without that copy. Steady-state
-  pose readback and replay reuse buffers.
+- Call `stabilized(Default::default())` to redistribute mass while preserving the total.
+  By default the child-to-parent ratio stays between 0.8 and 1.2. The reverse pass
+  raises small principal moments up to twice the original minimum after mass scaling.
+  `mass_properties()` returns the resulting bone-local tensors. This is opt-in.
+- `with_auto_disabled_overlaps(metres)` adds bind-pose intersections and nearby pairs to
+  the parent-child and author-specified exclusions. The pool calls `ignore_body_pair`
+  for each slot. Plain world stepping and binary restores retain these exclusions.
+  `RagdollCollisionFilter` remains available for hosts that query pairs separately.
+- Use `EllipticalSwingTwist` for different normal and plane half angles. A full
+  `[-π, π]` twist interval permits continuous rotation. Append passive cross-braces
+  with `with_additional_joints`. Their IDs follow the tree joints in each slot.
+- `local_to_world_poses` composes parent-local poses with a spawn frame. For
+  `f64-world` readback, subtract a nearby render origin before narrowing positions.
+  `SkeletonMapper` gathers and scatters model-space poses using precomputed bind
+  offsets, leaving unmapped render bones untouched.
 
-## Optional backends and precision
+## Pooled rigid bodies
 
-- `articulation` adds `ArticulatedRagdoll3d`: a floating pelvis, spherical/revolute links,
-  link colliders, native pose motors and world-managed snapshots. The native articulation
-  channel omits all same-tree contacts. Its link mass API preserves the collider's mass, COM,
-  and diagonal moments in the pivot frame, but cannot represent off-diagonal inertia there.
-  The O(N) bound applies to internal tree dynamics, not contact coupling or target updates.
-- `f64-world` adds support for `World3dF64` without changing the f32 API. Use
-  `read_world_poses_relative_to` to subtract a high-precision render origin before narrowing
-  translations to the f32 skinning format.
+Create pools before taking snapshots. Keep their bodies, shapes and joint topology intact.
+`activate` snaps a slot and transfers velocity from two world-space samples. Use
+`drive_kinematic_to` for continuous sweeps from the live pose. `park` retains all IDs.
+Changing mobility preserves bone-origin velocity and restores stabilized dynamic masses.
+`reset_warm_start` clears joint impulses after a discontinuous correction.
+
+Use `set_active_target` for a stationary pose or `set_active_target_with_velocity` for
+consecutive parent-local samples. Call `pool.step`, or prepare each active pool once
+and then step the world once. Native swing-twist joints solve motors, pivots and stops
+on every substep. The motor uses separate swing and twist torque caps and converts PD
+gains to frequency and damping ratio using the bone tensors. The root floats freely.
+Unchanged motor commands leave sleeping islands alone.
+
+Pool extension schema 3 includes angular velocities alongside target orientations.
+Restore into a world with matching registered pools and topology. Earlier pool payloads
+are incompatible. Reuse pose, command and snapshot buffers for steady-state operation.
+
+## Reduced coordinates
+
+The `articulation` feature adds `ArticulatedRagdoll3d`. Its floating tree uses full
+central inertia tensors and quaternion ball drives. `spawn_with_options` accepts a
+self-collision flag and per-child armature, damping and friction. The tree honors
+asset exclusions. Use the rigid pool for elliptical cones and closed loops, which the
+native tree cannot represent. Native target writes wake the tree, so stop sending
+unchanged targets at rest.

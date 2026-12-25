@@ -226,22 +226,40 @@ fn high_precision_active_ragdoll_readback_and_rollback_do_not_allocate() {
     let mut target: Vec<_> = asset.bones().iter().map(|bone| bone.bind_pose).collect();
     let mut output = vec![Transform3::IDENTITY; count];
     let mut snapshot = World3dF64Snapshot::default();
+    let mut last = target.clone();
+    last[5].q = Quat::from_axis_angle(Vec3::X, -0.55);
+    let mapper = baryx_ragdoll::SkeletonMapper::new(
+        &asset,
+        asset.bind_poses(),
+        &(0..count).collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let mut mapped = target.clone();
+    let mut initial = World3dF64Snapshot::default();
+    world.capture_snapshot(&mut initial);
     let mut frame = 0;
-    let mut advance = || {
+    let mut advance = |world: &mut World3dF64| {
         frame += 1;
         let angle = if frame % 2 == 0 { -0.55 } else { -0.42 };
         target[5].q = Quat::from_axis_angle(Vec3::X, angle);
-        pool.set_active_target(0, &target).unwrap();
-        pool.step(&mut world, DT).unwrap();
+        pool.set_active_target_with_velocity(0, &last, &target, DT)
+            .unwrap();
+        last.copy_from_slice(&target);
+        mapper.render_to_physics(&target, &mut mapped).unwrap();
+        mapper.physics_to_render(&mapped, &mut output).unwrap();
+        asset
+            .local_to_world_poses(start, &target, &mut previous)
+            .unwrap();
+        pool.step(world, DT).unwrap();
         world.capture_snapshot(&mut snapshot);
         world.restore_snapshot(&snapshot).unwrap();
         let instance = pool.instance(0).unwrap();
         instance
-            .read_world_poses_relative_to(&world, origin, &mut output)
+            .read_world_poses_relative_to(world, origin, &mut output)
             .unwrap();
         assert!(output[0].p.x > 0.0 && output[0].p.y.is_finite());
         instance
-            .read_local_bone_poses_relative_to(&world, origin, &mut output)
+            .read_local_bone_poses_relative_to(world, origin, &mut output)
             .unwrap();
         assert!((output[1].p - asset.bones()[1].bind_pose.p).length() < 1e-3);
         assert!(
@@ -250,12 +268,15 @@ fn high_precision_active_ragdoll_readback_and_rollback_do_not_allocate() {
                 .should_collide_bodies(root, instance.body_ids()[1])
         );
     };
-    for _ in 0..32 {
-        advance();
+    // Warm both the initial run and the rewind path before measuring complete replays.
+    for run in 0..4 {
+        let before = COUNTER.counts();
+        for _ in 0..128 {
+            advance(&mut world);
+        }
+        world.restore_snapshot(&initial).unwrap();
+        if run >= 2 {
+            assert_eq!(COUNTER.counts(), before);
+        }
     }
-    let before = COUNTER.counts();
-    for _ in 0..96 {
-        advance();
-    }
-    assert_eq!(COUNTER.counts(), before);
 }

@@ -402,11 +402,12 @@ fn impulses_and_contacts_match_simd_widths_and_worker_counts() {
     };
     let reference = run(SimdMode::Scalar4, 1);
     for mode in [
+        SimdMode::Scalar4,
         SimdMode::Wide4,
         #[cfg(target_arch = "x86_64")]
         SimdMode::Avx2,
     ] {
-        for workers in [1, 2, 8, 16] {
+        for workers in 1..=16 {
             assert_eq!(
                 reference,
                 run(mode, workers),
