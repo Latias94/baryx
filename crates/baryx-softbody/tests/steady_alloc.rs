@@ -154,7 +154,15 @@ fn step_capture_restore_reuse_storage() {
     let mut w4 = World3d::new();
     w4.reserve_rollback_capacity(4, 4, 8, 8).unwrap();
 
-    // 1. Anisotropic cloth with VertexSplit + Plasticity + LocalSpace + LocalColliders + WindZones + ProxySkinning.
+    // 1. Anisotropic cloth with VertexSplit + Plasticity + LocalSpace + LocalColliders + WindZones + ProxySkinning + RigidCoupling.
+    let floor4 = w4.create_body(BodyDesc3d::static_at(Vec3::ZERO)).unwrap();
+    w4.attach_shape(
+        floor4,
+        ShapeDesc3d::new(Shape3d::HalfSpace(
+            HalfSpace3d::try_new(Vec3::Y, -0.6).unwrap(),
+        )),
+    )
+    .unwrap();
     let cloth4_asset = SoftBodyAsset3d::cloth_anisotropic(
         4, 4, 0.1, 0.1, 0.02, 1e-5, 2e-4, 1e-4, 1e-3, 5e-3, None,
     )
@@ -178,7 +186,7 @@ fn step_capture_restore_reuse_storage() {
         SoftBodyConfig3d {
             substeps: 2,
             iterations: 2,
-            enable_rigid_coupling: false,
+            enable_rigid_coupling: true,
             enable_self_collision: true,
             enable_surface_self_collision: true,
             tear_mode: TearMode::VertexSplit,
@@ -310,6 +318,7 @@ fn step_capture_restore_reuse_storage() {
         hair4
             .interpolate_render_strands(&hair_bind, &mut render_hair)
             .unwrap();
+        cloth4.debug_draw_relative_to(Vec3::ZERO, &mut sink);
     };
 
     // Warm up snapshot ring and trigger a vertex-split tear during steady loop too!

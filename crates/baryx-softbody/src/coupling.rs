@@ -1,6 +1,9 @@
 use crate::{
-    Result, SoftBodyAsset3d, SoftBodyConfig3d, finite, require,
-    state::{Frame, Pin, is_bit_set},
+    Result, SoftBodyAsset3d, SoftBodyConfig3d, finite,
+    local_space::SubstepFrameDelta,
+    require,
+    state::{Frame, Pin, effective_split_capacity, is_bit_set},
+    tearing::base_vertex,
 };
 use alloc::vec::Vec;
 use baryx_3d::{
@@ -118,27 +121,37 @@ struct CachedBody<P> {
     body_type: BodyType,
     was_awake: bool,
     start_pos_world: P,
+    // World-oriented kinematics relative to `f.origin` (exact World3d integration frame).
     start_pos: Vec3,
     start_com: Vec3,
     start_rot: Quat,
     start_lin_vel: Vec3,
     start_ang_vel: Vec3,
-    prev_pos: Vec3,
-    prev_rot: Quat,
-    cur_pos: Vec3,
-    cur_rot: Quat,
+    cur_pos_w: Vec3,
+    cur_com_w: Vec3,
+    cur_rot_w: Quat,
+    lin_vel_w: Vec3,
+    ang_vel_w: Vec3,
     local_com: Vec3,
-    cur_com: Vec3,
-    lin_vel: Vec3,
-    ang_vel: Vec3,
     gravity_accel: Vec3,
     kin_target: Option<(Vec3, Quat)>,
     inv_mass: Vec3,
     start_inv_i: SymMat3,
-    cur_inv_i: SymMat3,
+    cur_inv_i_w: SymMat3,
     accum_lin_impulse: Vec3,
     accum_ang_impulse: Vec3,
     has_impulse: bool,
+    // Current substep simulation-space view (identical to `*_w` when `!local_frame_active`,
+    // transformed into interpolated `(ref_p_u, ref_q_u)` when `local_frame_active`).
+    prev_pos: Vec3,
+    prev_rot: Quat,
+    cur_pos: Vec3,
+    cur_com: Vec3,
+    cur_rot: Quat,
+    lin_vel: Vec3,
+    ang_vel: Vec3,
+    cur_inv_mass: SymMat3,
+    cur_inv_i: SymMat3,
 }
 
 impl<P: WorldPos3> CachedBody<P> {
@@ -151,14 +164,55 @@ impl<P: WorldPos3> CachedBody<P> {
         let dw_acc = self.start_inv_i.mul_vec3(self.accum_ang_impulse);
         let v_init = self.start_lin_vel + dv_acc;
         let w_init = self.start_ang_vel + dw_acc;
-        self.lin_vel = v_init + self.gravity_accel * t;
-        self.ang_vel = w_init;
+        self.lin_vel_w = v_init + self.gravity_accel * t;
+        self.ang_vel_w = w_init;
         // Matches World3d's symplectic Euler integration over substeps of size h.
-        self.cur_com = self.start_com + v_init * t + self.gravity_accel * (0.5 * t * (t + h));
-        self.cur_rot = self.start_rot.integrate_angular_velocity(w_init, t);
-        self.cur_pos = self.cur_com - self.cur_rot.rotate(self.local_com);
-        let dq = self.cur_rot * self.start_rot.conjugate();
-        self.cur_inv_i = SymMat3::rotate_sym(Mat3::from_quat(dq), self.start_inv_i);
+        self.cur_com_w = self.start_com + v_init * t + self.gravity_accel * (0.5 * t * (t + h));
+        self.cur_rot_w = self.start_rot.integrate_angular_velocity(w_init, t);
+        self.cur_pos_w = self.cur_com_w - self.cur_rot_w.rotate(self.local_com);
+        let dq = self.cur_rot_w * self.start_rot.conjugate();
+        self.cur_inv_i_w = SymMat3::rotate_sym(Mat3::from_quat(dq), self.start_inv_i);
+    }
+
+    #[inline]
+    fn sync_sim_view(&mut self, local_frame_active: bool, ref_p_u: Vec3, ref_q_u: Quat) {
+        if !local_frame_active {
+            self.cur_pos = self.cur_pos_w;
+            self.cur_com = self.cur_com_w;
+            self.cur_rot = self.cur_rot_w;
+            self.lin_vel = self.lin_vel_w;
+            self.ang_vel = self.ang_vel_w;
+            self.cur_inv_i = self.cur_inv_i_w;
+            self.cur_inv_mass = SymMat3 {
+                xx: self.inv_mass.x,
+                yy: self.inv_mass.y,
+                zz: self.inv_mass.z,
+                xy: 0.0,
+                xz: 0.0,
+                yz: 0.0,
+            };
+        } else {
+            let q_inv = ref_q_u.conjugate();
+            let rot_inv = Mat3::from_quat(q_inv);
+            self.cur_pos = q_inv.rotate(self.cur_pos_w - ref_p_u);
+            self.cur_com = q_inv.rotate(self.cur_com_w - ref_p_u);
+            self.cur_rot = (q_inv * self.cur_rot_w).normalize();
+            self.lin_vel = q_inv.rotate(self.lin_vel_w);
+            self.ang_vel = q_inv.rotate(self.ang_vel_w);
+            self.cur_inv_i = SymMat3::rotate_sym(rot_inv, self.cur_inv_i_w);
+            // Rotate world diagonal axis-locked inverse mass into substep local frame: R^T M^{-1} R.
+            self.cur_inv_mass = SymMat3::rotate_sym(
+                rot_inv,
+                SymMat3 {
+                    xx: self.inv_mass.x,
+                    yy: self.inv_mass.y,
+                    zz: self.inv_mass.z,
+                    xy: 0.0,
+                    xz: 0.0,
+                    yz: 0.0,
+                },
+            );
+        }
     }
 }
 
@@ -190,10 +244,17 @@ pub(crate) struct CollidingShapeCache<P: WorldPos3> {
     shapes: Vec<CachedShape>,
     pin_rows: Vec<PinRow>,
     cmd_buf: CommandBuffer3d<P>,
+    local_frame_active: bool,
+    ref_prev_offset: Vec3,
+    ref_prev_rot: Quat,
+    ref_curr_rot: Quat,
+    ref_p_u: Vec3,
+    ref_q_u: Quat,
 }
 
 impl<P: WorldPos3> CollidingShapeCache<P> {
     pub fn new(extension_id: u32, a: &SoftBodyAsset3d, c: SoftBodyConfig3d) -> Result<Self> {
+        let max_n = a.particle_count() + effective_split_capacity(a, c)?;
         let mut bvh_shapes = Vec::new();
         bvh_shapes
             .try_reserve(64)
@@ -207,21 +268,28 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
             .try_reserve(64)
             .map_err(|_| PhysicsError::CapacityExceeded)?;
         let mut pin_rows = Vec::new();
-        pin_rows
-            .try_reserve(a.particle_count().min(256))
-            .map_err(|_| PhysicsError::CapacityExceeded)?;
+        if c.enable_rigid_coupling {
+            pin_rows
+                .try_reserve(max_n)
+                .map_err(|_| PhysicsError::CapacityExceeded)?;
+        }
         let mut cmd_buf = CommandBuffer3d::new(0, 0, u64::from(extension_id));
         for _ in 0..16 {
             cmd_buf.push(BodyId::NULL, BodyWrite3d::Wake);
         }
         cmd_buf.clear(0);
-        let _ = c;
         Ok(Self {
             bvh_shapes,
             bodies,
             shapes,
             pin_rows,
             cmd_buf,
+            local_frame_active: false,
+            ref_prev_offset: Vec3::ZERO,
+            ref_prev_rot: Quat::IDENTITY,
+            ref_curr_rot: Quat::IDENTITY,
+            ref_p_u: Vec3::ZERO,
+            ref_q_u: Quat::IDENTITY,
         })
     }
 
@@ -265,6 +333,28 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
         self.bodies.clear();
         self.shapes.clear();
         self.pin_rows.clear();
+        self.local_frame_active = f.local_frame_active;
+        if f.local_frame_active {
+            self.ref_prev_offset = if f.ref_has_delta {
+                f.prev_ref_pos.sub_to_f32(f.origin)
+            } else {
+                Vec3::ZERO
+            };
+            self.ref_prev_rot = if f.ref_has_delta {
+                f.prev_ref_rot
+            } else {
+                f.ref_rot
+            };
+            self.ref_curr_rot = f.ref_rot;
+            self.ref_p_u = self.ref_prev_offset;
+            self.ref_q_u = self.ref_prev_rot;
+        } else {
+            self.ref_prev_offset = Vec3::ZERO;
+            self.ref_prev_rot = Quat::IDENTITY;
+            self.ref_curr_rot = Quat::IDENTITY;
+            self.ref_p_u = Vec3::ZERO;
+            self.ref_q_u = Quat::IDENTITY;
+        }
 
         if !c.enable_rigid_coupling {
             return Ok(());
@@ -289,6 +379,8 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
         }
 
         // 2. Compute predicted world AABB of the soft body for the full tick.
+        //    When local_frame_active, cover BOTH start-of-tick world positions, rotated/mid-step
+        //    positions, and inertia/gravity-shifted end-of-tick positions.
         let g_eff = world.gravity() * c.gravity_scale;
         let g_disp = g_eff * (0.5 * dt * dt);
         let mut lo = Vec3::splat(f32::INFINITY);
@@ -298,36 +390,58 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
         } else {
             a.radii.as_slice()
         };
-        for i in 0..active_n {
-            let pad = Vec3::splat(radii[i] + c.collision_margin + c.triangle_thickness);
-            let p0 = if f.local_frame_active {
-                f.ref_rot.rotate(f.x[i])
-            } else {
-                f.x[i]
-            };
-            let v0 = if f.local_frame_active {
-                f.ref_rot.rotate(f.velocity[i])
-            } else {
-                f.velocity[i]
-            };
-            let p1 = if matches!(f.pins[i], Pin::Fixed(_)) {
-                p0
-            } else {
-                p0 + v0 * dt + g_disp
-            };
-            lo = lo.min(p0 - pad).min(p1 - pad);
-            hi = hi.max(p0 + pad).max(p1 + pad);
-        }
-        if f.skinned_initialized {
-            let pad = Vec3::splat(a.max_radius + c.collision_margin);
-            for &sp in &f.skinned_curr {
-                let sp_w = if f.local_frame_active {
-                    f.ref_rot.rotate(sp)
+        if !f.local_frame_active {
+            for i in 0..active_n {
+                let pad = Vec3::splat(radii[i] + c.collision_margin + c.triangle_thickness);
+                let p0 = f.x[i];
+                let p1 = if matches!(f.pins[i], Pin::Fixed(_)) {
+                    p0
                 } else {
-                    sp
+                    p0 + f.velocity[i] * dt + g_disp
                 };
-                lo = lo.min(sp_w - pad);
-                hi = hi.max(sp_w + pad);
+                lo = lo.min(p0 - pad).min(p1 - pad);
+                hi = hi.max(p0 + pad).max(p1 + pad);
+            }
+            if f.skinned_initialized {
+                let pad = Vec3::splat(a.max_radius + c.collision_margin);
+                for &sp in &f.skinned_curr {
+                    lo = lo.min(sp - pad);
+                    hi = hi.max(sp + pad);
+                }
+            }
+        } else {
+            let prev_off = self.ref_prev_offset;
+            let q0 = self.ref_prev_rot;
+            let q1 = self.ref_curr_rot;
+            let q_mid = q0.slerp(q1, 0.5);
+            let dq = q0.inv_mul(q1);
+            let half_sin = Vec3::new(dq.x, dq.y, dq.z).length();
+            let arc_factor = min_f32(1.0, half_sin * half_sin);
+            for i in 0..active_n {
+                let r_arc = f.x[i].length() * arc_factor;
+                let pad = Vec3::splat(radii[i] + c.collision_margin + c.triangle_thickness + r_arc);
+                let p_prev = prev_off + q0.rotate(f.x[i]);
+                let p_mid = prev_off * 0.5 + q_mid.rotate(f.x[i]);
+                let p_curr = q1.rotate(f.x[i]);
+                lo = lo.min(p_prev - pad).min(p_mid - pad).min(p_curr - pad);
+                hi = hi.max(p_prev + pad).max(p_mid + pad).max(p_curr + pad);
+                if !matches!(f.pins[i], Pin::Fixed(_)) {
+                    let v_prev = q0.rotate(f.velocity[i]);
+                    let v_curr = q1.rotate(f.velocity[i]);
+                    let p_prev_pred = p_prev + v_prev * dt + g_disp;
+                    let p_curr_pred = p_curr + v_curr * dt + g_disp;
+                    lo = lo.min(p_prev_pred - pad).min(p_curr_pred - pad);
+                    hi = hi.max(p_prev_pred + pad).max(p_curr_pred + pad);
+                }
+            }
+            if f.skinned_initialized {
+                let pad = Vec3::splat(a.max_radius + c.collision_margin);
+                for (&sp_prev, &sp_curr) in f.skinned_prev.iter().zip(&f.skinned_curr) {
+                    let w0 = prev_off + q0.rotate(sp_prev);
+                    let w1 = q1.rotate(sp_curr);
+                    lo = lo.min(w0 - pad).min(w1 - pad);
+                    hi = hi.max(w0 + pad).max(w1 + pad);
+                }
             }
         }
         if !lo.is_finite() || !hi.is_finite() {
@@ -488,29 +602,16 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
         self.pin_rows
             .sort_unstable_by_key(|p| (p.body_id, p.particle));
 
-        // 6. Populate rigid body kinematic/dynamic state and exact mass/COM/inertia properties.
-        let local_rot_inv = if f.local_frame_active {
-            Some(f.ref_rot.conjugate())
-        } else {
-            None
-        };
+        // 6. Populate rigid body kinematic/dynamic state and exact mass/COM/inertia properties
+        //    in world-oriented coordinates relative to `f.origin`, then initialize substep u=0 view.
         for rb in &mut self.bodies {
             let pose0 = view
                 .body_transform(rb.id)
                 .ok_or(PhysicsError::InvalidHandle)?;
             let btype = view.body_type(rb.id).ok_or(PhysicsError::InvalidHandle)?;
             let was_awake = view.is_body_awake(rb.id) == Some(true);
-            let raw_start_pos = pose0.p.sub_to_f32(f.origin);
-            let start_pos = if let Some(q_inv) = local_rot_inv {
-                q_inv.rotate(raw_start_pos)
-            } else {
-                raw_start_pos
-            };
-            let start_rot = if let Some(q_inv) = local_rot_inv {
-                (q_inv * pose0.q).normalize()
-            } else {
-                pose0.q
-            };
+            let start_pos = pose0.p.sub_to_f32(f.origin);
+            let start_rot = pose0.q;
             finite(start_pos.is_finite())?;
 
             rb.body_type = btype;
@@ -521,83 +622,66 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
             rb.start_rot = start_rot;
             rb.start_lin_vel = Vec3::ZERO;
             rb.start_ang_vel = Vec3::ZERO;
-            rb.prev_pos = start_pos;
-            rb.prev_rot = start_rot;
-            rb.cur_pos = start_pos;
-            rb.cur_rot = start_rot;
+            rb.cur_pos_w = start_pos;
+            rb.cur_com_w = start_pos;
+            rb.cur_rot_w = start_rot;
+            rb.lin_vel_w = Vec3::ZERO;
+            rb.ang_vel_w = Vec3::ZERO;
             rb.local_com = Vec3::ZERO;
-            rb.cur_com = start_pos;
-            rb.lin_vel = Vec3::ZERO;
-            rb.ang_vel = Vec3::ZERO;
             rb.gravity_accel = Vec3::ZERO;
             rb.kin_target = None;
             rb.inv_mass = Vec3::ZERO;
             rb.start_inv_i = SymMat3::ZERO;
-            rb.cur_inv_i = SymMat3::ZERO;
+            rb.cur_inv_i_w = SymMat3::ZERO;
             rb.accum_lin_impulse = Vec3::ZERO;
             rb.accum_ang_impulse = Vec3::ZERO;
             rb.has_impulse = false;
-
-            let to_sim_vec = |v: Vec3| -> Vec3 {
-                if let Some(q_inv) = local_rot_inv {
-                    q_inv.rotate(v)
-                } else {
-                    v
-                }
-            };
 
             match btype {
                 BodyType::Static => {}
                 BodyType::Kinematic => {
                     if let Some(target) = view.pending_kinematic_target(rb.id) {
-                        let raw_end = target.p.sub_to_f32(f.origin);
-                        let end_pos = to_sim_vec(raw_end);
-                        let end_rot = if let Some(q_inv) = local_rot_inv {
-                            (q_inv * target.q).normalize()
-                        } else {
-                            target.q
-                        };
+                        let end_pos = target.p.sub_to_f32(f.origin);
+                        let end_rot = target.q;
                         finite(end_pos.is_finite())?;
                         rb.kin_target = Some((end_pos, end_rot));
                         let (lv, av) = view.try_predicted_step_velocity(rb.id, dt)?;
-                        rb.start_lin_vel = to_sim_vec(lv);
-                        rb.start_ang_vel = to_sim_vec(av);
-                        rb.lin_vel = rb.start_lin_vel;
-                        rb.ang_vel = rb.start_ang_vel;
+                        rb.start_lin_vel = lv;
+                        rb.start_ang_vel = av;
+                        rb.lin_vel_w = lv;
+                        rb.ang_vel_w = av;
                     } else if was_awake {
                         let (lv, av) = view.body_velocity(rb.id).unwrap_or_default();
-                        rb.start_lin_vel = to_sim_vec(lv);
-                        rb.start_ang_vel = to_sim_vec(av);
-                        rb.lin_vel = rb.start_lin_vel;
-                        rb.ang_vel = rb.start_ang_vel;
+                        rb.start_lin_vel = lv;
+                        rb.start_ang_vel = av;
+                        rb.lin_vel_w = lv;
+                        rb.ang_vel_w = av;
                     }
                 }
                 BodyType::Dynamic => {
                     let (com_offset, inv_mass, inv_i) =
                         probe_dynamic_mass_properties(world, rb.id, pose0.p)?;
                     rb.local_com = pose0.q.inv_rotate(com_offset);
-                    rb.start_com = start_pos + to_sim_vec(com_offset);
-                    rb.cur_com = rb.start_com;
+                    rb.start_com = start_pos + com_offset;
+                    rb.cur_com_w = rb.start_com;
                     rb.inv_mass = inv_mass;
-                    let sim_inv_i = if let Some(q_inv) = local_rot_inv {
-                        SymMat3::rotate_sym(Mat3::from_quat(q_inv), inv_i)
-                    } else {
-                        inv_i
-                    };
-                    rb.start_inv_i = sim_inv_i;
-                    rb.cur_inv_i = sim_inv_i;
+                    rb.start_inv_i = inv_i;
+                    rb.cur_inv_i_w = inv_i;
                     if was_awake {
                         let (lv, av) = view.body_velocity(rb.id).unwrap_or_default();
-                        rb.start_lin_vel = to_sim_vec(lv);
-                        rb.start_ang_vel = to_sim_vec(av);
-                        rb.lin_vel = rb.start_lin_vel;
-                        rb.ang_vel = rb.start_ang_vel;
+                        rb.start_lin_vel = lv;
+                        rb.start_ang_vel = av;
+                        rb.lin_vel_w = lv;
+                        rb.ang_vel_w = av;
                         let g_scale = view.body_gravity_scale(rb.id).unwrap_or(0.0);
                         let locks = view.body_locked_axes(rb.id).unwrap_or(LockedAxes3d::NONE);
-                        rb.gravity_accel = to_sim_vec(mask_translation(world_g * g_scale, locks));
+                        rb.gravity_accel = mask_translation(world_g * g_scale, locks);
                     }
                 }
             }
+            rb.sync_sim_view(self.local_frame_active, self.ref_p_u, self.ref_q_u);
+            rb.prev_pos = rb.cur_pos;
+            rb.prev_rot = rb.cur_rot;
         }
         Ok(())
     }
@@ -617,30 +701,53 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
             start_rot: Quat::IDENTITY,
             start_lin_vel: Vec3::ZERO,
             start_ang_vel: Vec3::ZERO,
-            prev_pos: Vec3::ZERO,
-            prev_rot: Quat::IDENTITY,
-            cur_pos: Vec3::ZERO,
-            cur_rot: Quat::IDENTITY,
+            cur_pos_w: Vec3::ZERO,
+            cur_com_w: Vec3::ZERO,
+            cur_rot_w: Quat::IDENTITY,
+            lin_vel_w: Vec3::ZERO,
+            ang_vel_w: Vec3::ZERO,
             local_com: Vec3::ZERO,
-            cur_com: Vec3::ZERO,
-            lin_vel: Vec3::ZERO,
-            ang_vel: Vec3::ZERO,
             gravity_accel: Vec3::ZERO,
             kin_target: None,
             inv_mass: Vec3::ZERO,
             start_inv_i: SymMat3::ZERO,
-            cur_inv_i: SymMat3::ZERO,
+            cur_inv_i_w: SymMat3::ZERO,
             accum_lin_impulse: Vec3::ZERO,
             accum_ang_impulse: Vec3::ZERO,
             has_impulse: false,
+            prev_pos: Vec3::ZERO,
+            prev_rot: Quat::IDENTITY,
+            cur_pos: Vec3::ZERO,
+            cur_com: Vec3::ZERO,
+            cur_rot: Quat::IDENTITY,
+            lin_vel: Vec3::ZERO,
+            ang_vel: Vec3::ZERO,
+            cur_inv_mass: SymMat3::ZERO,
+            cur_inv_i: SymMat3::ZERO,
         });
         idx
     }
 
-    /// Advances cached rigid body predicted poses to substep time `t = step * h`.
+    /// Advances cached rigid body predicted poses to substep time `t = step * h`,
+    /// projecting into the substep-interpolated reference frame `(ref_p(u), ref_q(u))` when active.
     pub fn advance_substep(&mut self, step: u32, substeps: u32, h: f32) {
         let u = step as f32 / substeps as f32;
         let t = step as f32 * h;
+        if self.local_frame_active {
+            self.ref_p_u = if step == substeps {
+                Vec3::ZERO
+            } else {
+                self.ref_prev_offset * (1.0 - u)
+            };
+            self.ref_q_u = if step == substeps {
+                self.ref_curr_rot
+            } else {
+                self.ref_prev_rot.slerp(self.ref_curr_rot, u)
+            };
+        }
+        let local_active = self.local_frame_active;
+        let ref_p = self.ref_p_u;
+        let ref_q = self.ref_q_u;
         for rb in &mut self.bodies {
             rb.prev_pos = rb.cur_pos;
             rb.prev_rot = rb.cur_rot;
@@ -648,17 +755,17 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
                 BodyType::Static => {}
                 BodyType::Kinematic => {
                     if let Some((end_p, end_q)) = rb.kin_target {
-                        rb.cur_pos = rb.start_pos + (end_p - rb.start_pos) * u;
-                        rb.cur_rot = if step == substeps {
+                        rb.cur_pos_w = rb.start_pos + (end_p - rb.start_pos) * u;
+                        rb.cur_rot_w = if step == substeps {
                             end_q
                         } else {
                             rb.start_rot.slerp(end_q, u)
                         };
-                        rb.cur_com = rb.cur_pos;
+                        rb.cur_com_w = rb.cur_pos_w;
                     } else if rb.was_awake {
-                        rb.cur_pos = rb.start_pos + rb.start_lin_vel * t;
-                        rb.cur_rot = rb.start_rot.integrate_angular_velocity(rb.start_ang_vel, t);
-                        rb.cur_com = rb.cur_pos;
+                        rb.cur_pos_w = rb.start_pos + rb.start_lin_vel * t;
+                        rb.cur_rot_w = rb.start_rot.integrate_angular_velocity(rb.start_ang_vel, t);
+                        rb.cur_com_w = rb.cur_pos_w;
                     }
                 }
                 BodyType::Dynamic => {
@@ -667,6 +774,7 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
                     }
                 }
             }
+            rb.sync_sim_view(local_active, ref_p, ref_q);
         }
     }
 
@@ -678,6 +786,9 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
             return Ok(());
         }
         let t = step as f32 * h;
+        let local_active = self.local_frame_active;
+        let ref_p = self.ref_p_u;
+        let ref_q = self.ref_q_u;
         for pr in &self.pin_rows {
             let i = pr.particle;
             let w_p = w[i];
@@ -696,11 +807,16 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
             // Position compliance K_pos = (w_p * h) * I + t * (M_inv + [r2]x^T I^-1 [r2]x)
             // because tick-end impulse flush shifts v(0+) and integrates over `t` in World3d::step.
             let col = |e: Vec3| {
-                let k_rb = Vec3::new(
-                    e.x * rb.inv_mass.x,
-                    e.y * rb.inv_mass.y,
-                    e.z * rb.inv_mass.z,
-                ) + rb.cur_inv_i.mul_vec3(r2.cross(e)).cross(r2);
+                let lin = if local_active {
+                    rb.cur_inv_mass.mul_vec3(e)
+                } else {
+                    Vec3::new(
+                        e.x * rb.inv_mass.x,
+                        e.y * rb.inv_mass.y,
+                        e.z * rb.inv_mass.z,
+                    )
+                };
+                let k_rb = lin + rb.cur_inv_i.mul_vec3(r2.cross(e)).cross(r2);
                 e * (w_p * h) + k_rb * t
             };
             let cx = col(Vec3::X);
@@ -723,10 +839,16 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
 
             let j_rb = -j;
             let l_rb = r2.cross(j_rb);
-            rb.accum_lin_impulse += j_rb;
-            rb.accum_ang_impulse += l_rb;
+            if local_active {
+                rb.accum_lin_impulse += ref_q.rotate(j_rb);
+                rb.accum_ang_impulse += ref_q.rotate(l_rb);
+            } else {
+                rb.accum_lin_impulse += j_rb;
+                rb.accum_ang_impulse += l_rb;
+            }
             rb.has_impulse = true;
             rb.sync_dynamic_pose(t, h);
+            rb.sync_sim_view(local_active, ref_p, ref_q);
         }
         Ok(())
     }
@@ -744,6 +866,7 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
         f: &mut Frame<P>,
         w: &[f32],
         h: f32,
+        frame_delta: SubstepFrameDelta,
         manifold: &mut SoftBodyManifold3d,
     ) -> Result {
         if !c.enable_rigid_coupling || self.shapes.is_empty() {
@@ -753,22 +876,37 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
         let restitution_threshold = -2.0 * (world.gravity() * c.gravity_scale).length() * h;
 
         let active_n = f.active_particles;
+        let base_n = f.base_particles;
         let radii = if f.split_dirty {
             f.dyn_radii.as_slice()
         } else {
             a.radii.as_slice()
         };
-        let local_ref_rot = if f.local_frame_active {
-            Some(f.ref_rot)
-        } else {
-            None
-        };
+        let local_active = self.local_frame_active;
+        let ref_p = self.ref_p_u;
+        let ref_q = self.ref_q_u;
+        let local_ref_rot = local_active.then_some(ref_q);
+        let ls_cfg = f.local_space;
         for i in 0..active_n {
             if matches!(f.pins[i], Pin::Fixed(_) | Pin::Body(_, _)) || w[i] <= 0.0 {
                 continue;
             }
             let r = radii[i] + c.collision_margin;
             let mut solid_hits = 0usize;
+
+            // World velocity of particle i expressed in substep local axes.
+            let v_frame_extra = if local_active && frame_delta.has_motion {
+                let w_inf = a.weight_map.as_ref().map_or(1.0, |wm| {
+                    wm.world_transform_influence[base_vertex(i, base_n, &f.split_parent)]
+                });
+                let inf = clamp_f32(w_inf, 0.0, 1.0);
+                let k_lin = clamp_f32(ls_cfg.linear_inertia_scale * inf, 0.0, 1.0);
+                let k_ang = clamp_f32(ls_cfg.angular_inertia_scale * inf, 0.0, 1.0);
+                frame_delta.frame_lin_vel_local * (1.0 - k_lin)
+                    + frame_delta.frame_ang_vel_local.cross(f.x[i]) * (1.0 - k_ang)
+            } else {
+                Vec3::ZERO
+            };
 
             for cs_idx in 0..self.shapes.len() {
                 let cs = self.shapes[cs_idx];
@@ -782,6 +920,7 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
                         rb,
                         cs.local_tf,
                         f.origin,
+                        ref_p,
                         local_ref_rot,
                         f.x[i],
                         r,
@@ -836,7 +975,12 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
                 } else {
                     rb.lin_vel + rb.ang_vel.cross(r2)
                 };
-                let v_rel = f.velocity[i] - v_rb;
+                let v_part = if local_active && frame_delta.has_motion {
+                    f.velocity[i] + v_frame_extra
+                } else {
+                    f.velocity[i]
+                };
+                let v_rel = v_part - v_rb;
                 let vn = v_rel.dot(n);
                 let v_tan = v_rel - n * vn;
                 let vt_len = v_tan.length();
@@ -847,9 +991,13 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
                         return 0.0;
                     }
                     let rxn = r2.cross(dir);
-                    let lin = dir.x * dir.x * rb.inv_mass.x
-                        + dir.y * dir.y * rb.inv_mass.y
-                        + dir.z * dir.z * rb.inv_mass.z;
+                    let lin = if local_active {
+                        dir.dot(rb.cur_inv_mass.mul_vec3(dir))
+                    } else {
+                        dir.x * dir.x * rb.inv_mass.x
+                            + dir.y * dir.y * rb.inv_mass.y
+                            + dir.z * dir.z * rb.inv_mass.z
+                    };
                     let ang = rxn.dot(rb.cur_inv_i.mul_vec3(rxn));
                     (lin + ang) * cs.inv_mass_scale_rigid
                 };
@@ -884,14 +1032,33 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
                     if dyn_active {
                         let j_rb = -j_total * cs.inv_mass_scale_rigid;
                         let l_rb = r2.cross(j_rb);
-                        rb.lin_vel += Vec3::new(
-                            j_rb.x * rb.inv_mass.x,
-                            j_rb.y * rb.inv_mass.y,
-                            j_rb.z * rb.inv_mass.z,
-                        );
-                        rb.ang_vel += rb.cur_inv_i.mul_vec3(l_rb);
-                        rb.accum_lin_impulse += j_rb;
-                        rb.accum_ang_impulse += l_rb;
+                        if local_active {
+                            let j_rb_w = ref_q.rotate(j_rb);
+                            let l_rb_w = ref_q.rotate(l_rb);
+                            rb.lin_vel_w += Vec3::new(
+                                j_rb_w.x * rb.inv_mass.x,
+                                j_rb_w.y * rb.inv_mass.y,
+                                j_rb_w.z * rb.inv_mass.z,
+                            );
+                            rb.ang_vel_w += rb.cur_inv_i_w.mul_vec3(l_rb_w);
+                            rb.lin_vel = ref_q.inv_rotate(rb.lin_vel_w);
+                            rb.ang_vel = ref_q.inv_rotate(rb.ang_vel_w);
+                            rb.accum_lin_impulse += j_rb_w;
+                            rb.accum_ang_impulse += l_rb_w;
+                        } else {
+                            let dv = Vec3::new(
+                                j_rb.x * rb.inv_mass.x,
+                                j_rb.y * rb.inv_mass.y,
+                                j_rb.z * rb.inv_mass.z,
+                            );
+                            let dw = rb.cur_inv_i.mul_vec3(l_rb);
+                            rb.lin_vel += dv;
+                            rb.ang_vel += dw;
+                            rb.lin_vel_w = rb.lin_vel;
+                            rb.ang_vel_w = rb.ang_vel;
+                            rb.accum_lin_impulse += j_rb;
+                            rb.accum_ang_impulse += l_rb;
+                        }
                         rb.has_impulse = true;
                     }
                 }
@@ -1040,11 +1207,17 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
                     + bary[2] * bary[2] * w[i2])
                     * cs.inv_mass_scale_soft;
                 let dyn_active = rb.body_type == BodyType::Dynamic && cs.inv_mass_scale_rigid > 0.0;
+                let local_active = self.local_frame_active;
+                let ref_q = self.ref_q_u;
                 let w_rb_n = if dyn_active {
                     let rxn = r2.cross(n_hit);
-                    let lin = n_hit.x * n_hit.x * rb.inv_mass.x
-                        + n_hit.y * n_hit.y * rb.inv_mass.y
-                        + n_hit.z * n_hit.z * rb.inv_mass.z;
+                    let lin = if local_active {
+                        n_hit.dot(rb.cur_inv_mass.mul_vec3(n_hit))
+                    } else {
+                        n_hit.x * n_hit.x * rb.inv_mass.x
+                            + n_hit.y * n_hit.y * rb.inv_mass.y
+                            + n_hit.z * n_hit.z * rb.inv_mass.z
+                    };
                     let ang = rxn.dot(rb.cur_inv_i.mul_vec3(rxn));
                     (lin + ang) * cs.inv_mass_scale_rigid
                 } else {
@@ -1078,18 +1251,43 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
                 if dyn_active {
                     let j_rb = -j_vec * cs.inv_mass_scale_rigid;
                     let l_rb = r2.cross(j_rb);
-                    let dv = Vec3::new(
-                        j_rb.x * rb.inv_mass.x,
-                        j_rb.y * rb.inv_mass.y,
-                        j_rb.z * rb.inv_mass.z,
-                    );
-                    rb.lin_vel += dv;
-                    rb.ang_vel += rb.cur_inv_i.mul_vec3(l_rb);
-                    // Pull predicted center back to the impact surface for subsequent substeps.
-                    rb.cur_com -= n_hit * (push_scale * w_rb_n);
-                    rb.cur_pos = rb.cur_com - rb.cur_rot.rotate(rb.local_com);
-                    rb.accum_lin_impulse += j_rb;
-                    rb.accum_ang_impulse += l_rb;
+                    if local_active {
+                        let j_rb_w = ref_q.rotate(j_rb);
+                        let l_rb_w = ref_q.rotate(l_rb);
+                        rb.lin_vel_w += Vec3::new(
+                            j_rb_w.x * rb.inv_mass.x,
+                            j_rb_w.y * rb.inv_mass.y,
+                            j_rb_w.z * rb.inv_mass.z,
+                        );
+                        rb.ang_vel_w += rb.cur_inv_i_w.mul_vec3(l_rb_w);
+                        rb.lin_vel = ref_q.inv_rotate(rb.lin_vel_w);
+                        rb.ang_vel = ref_q.inv_rotate(rb.ang_vel_w);
+                        let shift_sim = n_hit * (push_scale * w_rb_n);
+                        rb.cur_com -= shift_sim;
+                        rb.cur_pos = rb.cur_com - rb.cur_rot.rotate(rb.local_com);
+                        rb.cur_com_w -= ref_q.rotate(shift_sim);
+                        rb.cur_pos_w = rb.cur_com_w - rb.cur_rot_w.rotate(rb.local_com);
+                        rb.accum_lin_impulse += j_rb_w;
+                        rb.accum_ang_impulse += l_rb_w;
+                    } else {
+                        let dv = Vec3::new(
+                            j_rb.x * rb.inv_mass.x,
+                            j_rb.y * rb.inv_mass.y,
+                            j_rb.z * rb.inv_mass.z,
+                        );
+                        let dw = rb.cur_inv_i.mul_vec3(l_rb);
+                        rb.lin_vel += dv;
+                        rb.ang_vel += dw;
+                        rb.lin_vel_w = rb.lin_vel;
+                        rb.ang_vel_w = rb.ang_vel;
+                        // Pull predicted center back to the impact surface for subsequent substeps.
+                        rb.cur_com -= n_hit * (push_scale * w_rb_n);
+                        rb.cur_pos = rb.cur_com - rb.cur_rot.rotate(rb.local_com);
+                        rb.cur_com_w = rb.cur_com;
+                        rb.cur_pos_w = rb.cur_pos;
+                        rb.accum_lin_impulse += j_rb;
+                        rb.accum_ang_impulse += l_rb;
+                    }
                     rb.has_impulse = true;
                 }
                 manifold.record(SoftBodyParticleContact3d {
@@ -1108,13 +1306,9 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
         Ok(())
     }
 
-    /// Flushes accumulated rigid-body impulses ONCE at tick end via `CommandBuffer3d`.
+    /// Flushes accumulated world-space rigid-body impulses ONCE at tick end via `CommandBuffer3d`.
     /// Resting loads on sleeping dynamic bodies below the host sleep threshold do not wake them.
-    pub fn flush_impulses(
-        &mut self,
-        world: &mut World3dCore<P>,
-        local_ref_rot: Option<Quat>,
-    ) -> Result {
+    pub fn flush_impulses(&mut self, world: &mut World3dCore<P>) -> Result {
         self.cmd_buf.clear(world.step_index());
         let sleep_lin = world.config().sleep_linear_threshold;
         let sleep_ang = world.config().sleep_angular_threshold;
@@ -1138,16 +1332,8 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
                     continue;
                 }
             }
-            let lin_imp = if let Some(q) = local_ref_rot {
-                q.rotate(rb.accum_lin_impulse).flush_subnormal()
-            } else {
-                rb.accum_lin_impulse
-            };
-            let ang_imp = if let Some(q) = local_ref_rot {
-                q.rotate(rb.accum_ang_impulse).flush_subnormal()
-            } else {
-                rb.accum_ang_impulse
-            };
+            let lin_imp = rb.accum_lin_impulse.flush_subnormal();
+            let ang_imp = rb.accum_ang_impulse.flush_subnormal();
             if lin_imp != Vec3::ZERO {
                 self.cmd_buf.push(rb.id, BodyWrite3d::Impulse(lin_imp));
                 has_writes = true;
@@ -1171,6 +1357,7 @@ fn collide_vertex_against_cached<P: WorldPos3>(
     rb: &CachedBody<P>,
     local_tf: Transform3,
     soft_origin: P,
+    ref_p_u: Vec3,
     local_ref_rot: Option<Quat>,
     vertex_local: Vec3,
     vertex_radius: f32,
@@ -1178,30 +1365,25 @@ fn collide_vertex_against_cached<P: WorldPos3>(
     simd_mode: baryx_3d::SimdMode,
 ) -> Option<SoftBodyVertexHit3d> {
     if let Shape3d::HalfSpace(hs) = shape.baked() {
-        let q_sim = rb.cur_rot * local_tf.q;
-        let q_world = if let Some(ref_q) = local_ref_rot {
-            (ref_q * q_sim).normalize()
-        } else {
-            q_sim
-        };
+        let q_world = rb.cur_rot_w * local_tf.q;
         let n_world = q_world.rotate(hs.normal).normalize_or_zero();
         if n_world == Vec3::ZERO {
             return None;
         }
-        // Rebase HalfSpace in f64 relative to soft_origin so 50 km f64-world planes stay exact.
-        let disp_sim = (rb.cur_pos - rb.start_pos) + rb.cur_rot.rotate(local_tf.p);
-        let disp = if let Some(ref_q) = local_ref_rot {
-            ref_q.rotate(disp_sim)
-        } else {
-            disp_sim
-        };
+        // Rebase HalfSpace in f64 relative to substep reference origin so 50 km f64-world planes stay exact.
+        let disp = (rb.cur_pos_w - rb.start_pos) + rb.cur_rot_w.rotate(local_tf.p);
         let v_world_rel = if let Some(ref_q) = local_ref_rot {
             ref_q.rotate(vertex_local)
         } else {
             vertex_local
         };
         let plane_origin = rb.start_pos_world.to_dvec3().offset(disp);
-        let delta_origin = soft_origin.to_dvec3() - plane_origin;
+        let soft_origin_u = if local_ref_rot.is_some() {
+            soft_origin.to_dvec3().offset(ref_p_u)
+        } else {
+            soft_origin.to_dvec3()
+        };
+        let delta_origin = soft_origin_u - plane_origin;
         let sd = (delta_origin.x * f64::from(n_world.x)
             + delta_origin.y * f64::from(n_world.y)
             + delta_origin.z * f64::from(n_world.z)

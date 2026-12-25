@@ -1062,7 +1062,7 @@ fn layer4_neo_hookean_fem_ten_percent_compression_recovers_without_inversion() {
     let cur_vol: f32 = asset
         .neo_hookean_tets()
         .iter()
-        .map(|t| t.det_f(pos) * t.rest_volume)
+        .map(|t| t.det_f(pos).unwrap() * t.rest_volume)
         .sum();
     let recovery = cur_vol / rest_vol;
     assert!(
@@ -1300,13 +1300,16 @@ fn layer4_wind_zones_hair_clumping_grid_proxy_skinning_and_lod() {
         for _ in 0..30 {
             ctrl.step(&mut w, DT).unwrap();
         }
-        // Every movable vertex must be kept in front of the backstop plane (`z >= 0.08 - 0.01 - 1e-3`)
-        // AND pulled forward toward the animated pose by AnimDrive!
+        // Every movable vertex must remain strictly outside its backstop exclusion sphere
+        // (radius 0.10 m centered at `target - normal * (0.01 + 0.10)`) and held forward
+        // against the -30 m/s wind by AnimDrive + backstop!
         for i in 4..n {
             let p = ctrl.particle_position(i).unwrap();
+            let center = targets[i] - normals[i] * (0.01 + 0.10);
+            let sphere_dist = (p - center).length();
             assert!(
-                p.z >= 0.068,
-                "backstop + AnimDrive failed to block -Z penetration at v={i}: z={}",
+                sphere_dist >= 0.10 - 1e-5 && p.z >= 0.065,
+                "backstop + AnimDrive failed to block -Z penetration at v={i}: z={}, sphere_dist={sphere_dist}",
                 p.z
             );
         }

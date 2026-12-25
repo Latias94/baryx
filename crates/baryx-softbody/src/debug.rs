@@ -29,28 +29,30 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
     /// between batches of primitives.
     pub fn debug_draw_relative_to(&self, origin: P, sink: &mut dyn DebugDraw3d) {
         let asset = self.asset();
-        let n = asset.particle_count();
+        let base_n = asset.particle_count();
+        let active_n = self.shared.active_particle_count();
+        let active_edges = self.shared.active_edge_count();
         self.shared.debug_batches(
             origin,
-            n,
+            base_n,
             asset.faces.len(),
-            |r, i| (!r.face_torn(i)).then(|| asset.faces[i].map(|v| r.x(v))),
+            |r, i| (!r.face_torn(i)).then(|| r.face(i).map(|v| r.x(v))),
             |[a, b, c]| sink.triangle(a, b, c, SURFACE),
         );
         self.shared.debug_batches(
             origin,
-            n,
-            asset.distances.len(),
-            |r, i| (!r.edge_torn(i)).then(|| asset.distances[i].vertices.map(|v| r.x(v))),
+            base_n,
+            active_edges,
+            |r, i| (i < r.active_edges && !r.edge_disabled(i)).then(|| r.edge(i).map(|v| r.x(v))),
             |[a, b]| sink.line(a, b, EDGE_STRUCTURAL),
         );
         self.shared.debug_batches(
             origin,
-            n,
+            base_n,
             asset.bends.len(),
             |r, i| {
                 (!r.bend_torn(i)).then(|| {
-                    let [_, _, a, b] = asset.bends[i].vertices;
+                    let [_, _, a, b] = r.bend(i);
                     (r.x(a), r.x(b))
                 })
             },
@@ -59,7 +61,7 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
 
         self.shared.debug_batches(
             origin,
-            n,
+            base_n,
             asset.rods.len(),
             |r, i| Some(asset.rods[i].vertices.map(|v| r.x(v))),
             |[a, b]| sink.line(a, b, EDGE_STRUCTURAL),
@@ -68,7 +70,7 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
         const TET_EDGES: [(usize, usize); 6] = [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)];
         self.shared.debug_batches(
             origin,
-            n,
+            base_n,
             asset.neo_hookean_tets.len() * TET_EDGES.len(),
             |r, edge| {
                 let t = &asset.neo_hookean_tets[edge / TET_EDGES.len()];
@@ -79,14 +81,15 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
         );
         self.shared.debug_batches(
             origin,
-            n,
+            base_n,
             asset.volumes.len() * TET_EDGES.len(),
             |r, edge| {
                 let t = &asset.volumes[edge / TET_EDGES.len()];
                 let (i, j) = TET_EDGES[edge % TET_EDGES.len()];
                 let (u, v) = (t.vertices[i], t.vertices[j]);
                 let torn = asset.vert_edges.row(u).iter().any(|&id| {
-                    r.edge_torn(id as usize) && asset.distances[id as usize].vertices.contains(&v)
+                    r.edge_disabled(id as usize)
+                        && asset.distances[id as usize].vertices.contains(&v)
                 });
                 (!torn).then(|| (r.x(u), r.x(v)))
             },
@@ -95,9 +98,12 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
 
         self.shared.debug_batches(
             origin,
-            n,
-            n,
+            base_n,
+            active_n,
             |r, i| {
+                if i >= r.active_particles {
+                    return None;
+                }
                 let tag = r.pin_tag(i);
                 Some((r.x(i), tag, (tag == 1).then(|| r.pin_anchor(i)), r.sleeping))
             },
@@ -132,7 +138,7 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
 
         self.shared.debug_batches(
             origin,
-            n,
+            base_n,
             asset.skinned.len(),
             |r, k| {
                 r.skinned_init.then(|| {

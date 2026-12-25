@@ -220,6 +220,7 @@ pub struct SoftBodyAsset3d {
     pub(crate) rods: Vec<RodStretchShear3d>,
     pub(crate) rod_bends: Vec<RodBendTwist3d>,
     pub(crate) hair_strands: Vec<HairStrandMeta>,
+    pub(crate) rod_to_strand: Vec<u32>,
     pub(crate) strand_fractions: Vec<f32>,
     pub(crate) angle_limits: Vec<AngleLimit3d>,
     pub(crate) neo_hookean_tets: Vec<NeoHookeanTet3d>,
@@ -343,7 +344,7 @@ pub(crate) fn grid(dims: &[usize], spacing: f32, mass: f32) -> Result<usize> {
     Ok(n)
 }
 
-const MAX_PARTICLES: usize = 1 << 20;
+pub(crate) const MAX_PARTICLES: usize = 1 << 20;
 
 fn validate_vertices<const N: usize>(v: [usize; N], n: usize) -> Result {
     require(
@@ -498,6 +499,7 @@ impl SoftBodyAsset3d {
             rods: Vec::new(),
             rod_bends: Vec::new(),
             hair_strands: Vec::new(),
+            rod_to_strand: Vec::new(),
             strand_fractions: Vec::new(),
             angle_limits: Vec::new(),
             neo_hookean_tets: Vec::new(),
@@ -880,6 +882,23 @@ impl SoftBodyAsset3d {
                     && t.inv_rest_matrix.z_axis.is_finite(),
             )?;
             require(t.rest_volume > 0.0 && t.mu > 0.0 && t.lambda > 0.0)?;
+            // Validate rest geometry positivity and consistency of rest_volume & inv_rest_matrix.
+            let expected = NeoHookeanTet3d::from_lame(t.vertices, &self.rest, t.mu, t.lambda)?;
+            let vol_tol = max_f32(1e-5, 1e-2 * expected.rest_volume);
+            require(abs_f32(t.rest_volume - expected.rest_volume) <= vol_tol)?;
+            let pts = t.vertices.map(|i| self.rest[i]);
+            let dm = baryx_foundation::math::Mat3 {
+                x_axis: pts[1] - pts[0],
+                y_axis: pts[2] - pts[0],
+                z_axis: pts[3] - pts[0],
+            };
+            let prod_x = dm.mul_vec3(t.inv_rest_matrix.x_axis) - Vec3::X;
+            let prod_y = dm.mul_vec3(t.inv_rest_matrix.y_axis) - Vec3::Y;
+            let prod_z = dm.mul_vec3(t.inv_rest_matrix.z_axis) - Vec3::Z;
+            let max_abs = |v: Vec3| max_f32(abs_f32(v.x), max_f32(abs_f32(v.y), abs_f32(v.z)));
+            let err = max_f32(max_f32(max_abs(prod_x), max_abs(prod_y)), max_abs(prod_z));
+            finite(err.is_finite())?;
+            require(err < 1e-2)?;
         }
         let hops = anchor_hops(n, &self.weights, &self.adj_offsets, &self.adj_neighbors);
         self.neo_hookean_colors = batches_ordered(n, &hops, tets.iter().map(|t| t.vertices));
@@ -895,7 +914,12 @@ impl SoftBodyAsset3d {
     /// Preallocates up to `max_split_vertices` spare vertex slots for zero-allocation
     /// [`crate::TearMode::VertexSplit`] tearing.
     pub fn with_max_split_vertices(mut self, max_split_vertices: usize) -> Result<Self> {
-        if self.rest.len().saturating_add(max_split_vertices) > MAX_PARTICLES {
+        let total = self
+            .rest
+            .len()
+            .checked_add(max_split_vertices)
+            .ok_or(PhysicsError::CapacityExceeded)?;
+        if total > MAX_PARTICLES {
             return Err(PhysicsError::CapacityExceeded);
         }
         self.max_split_vertices = max_split_vertices;

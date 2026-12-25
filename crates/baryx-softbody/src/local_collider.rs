@@ -74,19 +74,21 @@ impl LocalColliderShape3d {
         match self {
             Self::Sphere { center, radius } => {
                 finite(center.is_finite() && radius.is_finite())?;
+                let radius = flush_subnormal_f32(radius);
                 require(radius >= 0.0)?;
                 Ok(Self::Sphere {
                     center: center.flush_subnormal(),
-                    radius: flush_subnormal_f32(radius),
+                    radius,
                 })
             }
             Self::Capsule { a, b, radius } => {
                 finite(a.is_finite() && b.is_finite() && radius.is_finite())?;
+                let radius = flush_subnormal_f32(radius);
                 require(radius >= 0.0)?;
                 Ok(Self::Capsule {
                     a: a.flush_subnormal(),
                     b: b.flush_subnormal(),
-                    radius: flush_subnormal_f32(radius),
+                    radius,
                 })
             }
             Self::TaperedCapsule {
@@ -98,12 +100,14 @@ impl LocalColliderShape3d {
                 finite(
                     a.is_finite() && b.is_finite() && radius_a.is_finite() && radius_b.is_finite(),
                 )?;
+                let radius_a = flush_subnormal_f32(radius_a);
+                let radius_b = flush_subnormal_f32(radius_b);
                 require(radius_a >= 0.0 && radius_b >= 0.0)?;
                 Ok(Self::TaperedCapsule {
                     a: a.flush_subnormal(),
                     b: b.flush_subnormal(),
-                    radius_a: flush_subnormal_f32(radius_a),
-                    radius_b: flush_subnormal_f32(radius_b),
+                    radius_a,
+                    radius_b,
                 })
             }
             Self::Plane { normal, offset } => {
@@ -117,21 +121,113 @@ impl LocalColliderShape3d {
             }
             Self::InsideSphere { center, radius } => {
                 finite(center.is_finite() && radius.is_finite())?;
+                let radius = flush_subnormal_f32(radius);
                 require(radius > 0.0)?;
                 Ok(Self::InsideSphere {
                     center: center.flush_subnormal(),
-                    radius: flush_subnormal_f32(radius),
+                    radius,
                 })
             }
             Self::InsideCapsule { a, b, radius } => {
                 finite(a.is_finite() && b.is_finite() && radius.is_finite())?;
+                let radius = flush_subnormal_f32(radius);
                 require(radius > 0.0)?;
                 Ok(Self::InsideCapsule {
                     a: a.flush_subnormal(),
                     b: b.flush_subnormal(),
-                    radius: flush_subnormal_f32(radius),
+                    radius,
                 })
             }
+        }
+    }
+
+    /// Validates a decoded shape strictly in-place without re-normalizing unit vectors
+    /// (preventing 1-ULP normal drift on Tier-1 capture -> restore -> capture roundtrips).
+    pub(crate) fn validate_decoded(self) -> Result {
+        let is_canon = |v: f32| v.is_finite() && flush_subnormal_f32(v).to_bits() == v.to_bits();
+        let is_canon_v = |v: Vec3| is_canon(v.x) && is_canon(v.y) && is_canon(v.z);
+        match self {
+            Self::Sphere { center, radius } => {
+                finite(center.is_finite() && radius.is_finite())?;
+                require(is_canon_v(center) && is_canon(radius) && radius >= 0.0)
+            }
+            Self::Capsule { a, b, radius } => {
+                finite(a.is_finite() && b.is_finite() && radius.is_finite())?;
+                require(is_canon_v(a) && is_canon_v(b) && is_canon(radius) && radius >= 0.0)
+            }
+            Self::TaperedCapsule {
+                a,
+                b,
+                radius_a,
+                radius_b,
+            } => {
+                finite(
+                    a.is_finite() && b.is_finite() && radius_a.is_finite() && radius_b.is_finite(),
+                )?;
+                require(
+                    is_canon_v(a)
+                        && is_canon_v(b)
+                        && is_canon(radius_a)
+                        && is_canon(radius_b)
+                        && radius_a >= 0.0
+                        && radius_b >= 0.0,
+                )
+            }
+            Self::Plane { normal, offset } => {
+                finite(normal.is_finite() && offset.is_finite())?;
+                require(
+                    is_canon_v(normal)
+                        && is_canon(offset)
+                        && abs_f32(normal.length_squared() - 1.0) < 1e-2,
+                )
+            }
+            Self::InsideSphere { center, radius } => {
+                finite(center.is_finite() && radius.is_finite())?;
+                require(is_canon_v(center) && is_canon(radius) && radius > 0.0)
+            }
+            Self::InsideCapsule { a, b, radius } => {
+                finite(a.is_finite() && b.is_finite() && radius.is_finite())?;
+                require(is_canon_v(a) && is_canon_v(b) && is_canon(radius) && radius > 0.0)
+            }
+        }
+    }
+
+    /// Translates this shape by `shift` in simulation space (preserving unit plane normals bit-for-bit).
+    pub(crate) fn translated(self, shift: Vec3) -> Self {
+        match self {
+            Self::Sphere { center, radius } => Self::Sphere {
+                center: (center + shift).flush_subnormal(),
+                radius,
+            },
+            Self::Capsule { a, b, radius } => Self::Capsule {
+                a: (a + shift).flush_subnormal(),
+                b: (b + shift).flush_subnormal(),
+                radius,
+            },
+            Self::TaperedCapsule {
+                a,
+                b,
+                radius_a,
+                radius_b,
+            } => Self::TaperedCapsule {
+                a: (a + shift).flush_subnormal(),
+                b: (b + shift).flush_subnormal(),
+                radius_a,
+                radius_b,
+            },
+            Self::Plane { normal, offset } => Self::Plane {
+                normal,
+                offset: flush_subnormal_f32(offset + normal.dot(shift)),
+            },
+            Self::InsideSphere { center, radius } => Self::InsideSphere {
+                center: (center + shift).flush_subnormal(),
+                radius,
+            },
+            Self::InsideCapsule { a, b, radius } => Self::InsideCapsule {
+                a: (a + shift).flush_subnormal(),
+                b: (b + shift).flush_subnormal(),
+                radius,
+            },
         }
     }
 
@@ -409,8 +505,14 @@ impl LocalColliderShape3d {
                         (r_hat * cos_a + u * sin_a).normalize_or_zero()
                     } else if dist > 1e-12 {
                         d * (1.0 / dist)
+                    } else if t <= 0.0 {
+                        // Degenerate center of endpoint `a` cap: outward axial direction `-u`
+                        // guarantees exact single-shot projection to `signed_distance >= 0`.
+                        -u
                     } else {
-                        build_orthonormal_basis(u).0
+                        // Degenerate center of endpoint `b` cap: outward axial direction `+u`
+                        // guarantees exact single-shot projection to `signed_distance >= 0`.
+                        u
                     };
                     let n = if normal == Vec3::ZERO {
                         Vec3::Y
@@ -699,13 +801,15 @@ impl LocalColliderState {
         let friction = f32::from_bits(next());
         let curr_shape = decode_shape(next)?;
         let prev_shape = decode_shape(next)?;
+        finite(friction.is_finite())?;
+        require(friction >= 0.0 && flush_subnormal_f32(friction).to_bits() == friction.to_bits())?;
+        curr_shape.validate_decoded()?;
+        prev_shape.validate_decoded()?;
         let curr = LocalCollider3d {
             shape: curr_shape,
             collision_group,
             friction,
-        }
-        .validated()?;
-        let prev_shape = prev_shape.validated()?;
+        };
         Ok(Self { curr, prev_shape })
     }
 }
@@ -769,8 +873,87 @@ fn decode_shape(next: &mut impl FnMut() -> u32) -> Result<LocalColliderShape3d> 
     }
 }
 
-/// Projects all movable particles against interpolated local proxy colliders (position pass).
+/// Maximum distinct local-collider contacts cached per particle per substep for
+/// split-impulse velocity resolution and Coulomb friction (zero heap allocations).
+pub(crate) const MAX_LOCAL_CONTACTS_PER_PARTICLE: usize = 4;
+
+/// Cached per-particle contact recorded during local-collider position projection so
+/// post-velocity split-impulse resolution applies exact normal cancellation and Coulomb friction.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LocalColliderContact {
+    pub collider_idx: u16,
+    pub normal: Vec3,
+    pub param_t: f32,
+}
+
+impl LocalColliderContact {
+    pub const EMPTY: Self = Self {
+        collider_idx: u16::MAX,
+        normal: Vec3::ZERO,
+        param_t: 0.0,
+    };
+}
+
+/// Projects all movable particles against interpolated local proxy colliders (position pass),
+/// recording cumulative position pushout (for split-impulse velocity derivation) and active
+/// contact normals/parameters for post-velocity friction.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn project_local_colliders_positions(
+    colliders: &[LocalColliderState],
+    alpha: f32,
+    x: &mut [Vec3],
+    w: &[f32],
+    radii: &[f32],
+    margin: f32,
+    push_accum: &mut [Vec3],
+    contacts: &mut [[LocalColliderContact; MAX_LOCAL_CONTACTS_PER_PARTICLE]],
+    contact_counts: &mut [u8],
+    collider_mask: impl Fn(usize) -> u32,
+) {
+    if colliders.is_empty() {
+        return;
+    }
+    for (i, pos) in x.iter_mut().enumerate() {
+        if w[i] <= 0.0 {
+            continue;
+        }
+        let mask = collider_mask(i);
+        if mask == 0 {
+            continue;
+        }
+        let r = radii[i] + margin;
+        for (ci, c) in colliders.iter().enumerate() {
+            if (c.curr.collision_group & mask) == 0 {
+                continue;
+            }
+            let shape = LocalColliderShape3d::lerp(c.prev_shape, c.curr.shape, alpha);
+            if let Some((normal, depth, param_t)) = shape.evaluate_contact(*pos, r) {
+                let push = normal * depth;
+                *pos = (*pos + push).flush_subnormal();
+                push_accum[i] = (push_accum[i] + push).flush_subnormal();
+                let cid = ci as u16;
+                let cnt = contact_counts[i] as usize;
+                if let Some(slot) = contacts[i][..cnt]
+                    .iter_mut()
+                    .find(|entry| entry.collider_idx == cid)
+                {
+                    slot.normal = normal;
+                    slot.param_t = param_t;
+                } else if cnt < MAX_LOCAL_CONTACTS_PER_PARTICLE {
+                    contacts[i][cnt] = LocalColliderContact {
+                        collider_idx: cid,
+                        normal,
+                        param_t,
+                    };
+                    contact_counts[i] = (cnt + 1) as u8;
+                }
+            }
+        }
+    }
+}
+
+/// Pure position clearance pass against local proxy colliders (used after multilayer re-projection).
+pub(crate) fn project_local_colliders_clearance(
     colliders: &[LocalColliderState],
     alpha: f32,
     x: &mut [Vec3],
@@ -803,25 +986,44 @@ pub(crate) fn project_local_colliders_positions(
     }
 }
 
-/// Split-impulse post-velocity local collider projection + normal velocity cancel + Coulomb friction.
+/// Split-impulse post-velocity local collider resolution: cancels incoming normal velocity and
+/// applies true Coulomb friction using contacts captured during position projection (plus any
+/// new penetration introduced after velocity derivation), incorporating carried frame velocity.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_local_colliders_velocity(
     colliders: &[LocalColliderState],
     alpha: f32,
     tick_dt: f32,
-    h: f32,
     x: &mut [Vec3],
     vel: &mut [Vec3],
     w: &[f32],
     radii: &[f32],
     margin: f32,
+    contacts: &[[LocalColliderContact; MAX_LOCAL_CONTACTS_PER_PARTICLE]],
+    contact_counts: &[u8],
     collider_mask: impl Fn(usize) -> u32,
+    carried_vel: impl Fn(usize, Vec3) -> Vec3,
 ) {
     if colliders.is_empty() {
         return;
     }
     let inv_dt = if tick_dt > 1e-12 { 1.0 / tick_dt } else { 0.0 };
-    let inv_h = if h > 1e-12 { 1.0 / h } else { 0.0 };
+    let apply_impulse = |v: &mut Vec3, normal: Vec3, v_surf: Vec3, friction: f32| {
+        let v_rel = *v - v_surf;
+        let vn = v_rel.dot(normal);
+        if vn < 0.0 {
+            let v_norm = normal * vn;
+            let v_tan = v_rel - v_norm;
+            let vt_len = v_tan.length();
+            let mut dv = -v_norm;
+            if vt_len > 1e-10 && friction > 0.0 {
+                let frac = min_f32(1.0, friction * (-vn) / vt_len);
+                dv -= v_tan * frac;
+            }
+            *v = (*v + dv).flush_subnormal();
+        }
+    };
+
     for i in 0..x.len() {
         if w[i] <= 0.0 {
             continue;
@@ -831,32 +1033,47 @@ pub(crate) fn resolve_local_colliders_velocity(
             continue;
         }
         let r = radii[i] + margin;
-        for c in colliders {
+        let cnt = contact_counts[i] as usize;
+
+        // 1. Resolve all contacts captured during Step 2 position projection (before x was projected to depth == 0).
+        for entry in &contacts[i][..cnt] {
+            let ci = entry.collider_idx as usize;
+            if ci >= colliders.len() {
+                continue;
+            }
+            let c = &colliders[ci];
+            let v_surf_local = LocalColliderShape3d::surface_velocity(
+                c.prev_shape,
+                c.curr.shape,
+                entry.param_t,
+                inv_dt,
+            );
+            let v_surf = (v_surf_local + carried_vel(i, x[i])).flush_subnormal();
+            apply_impulse(&mut vel[i], entry.normal, v_surf, c.curr.friction);
+        }
+
+        // 2. Pure position clearance + velocity impulse for any residual/new penetration
+        //    introduced by LRA/Skinned/Pin::Body/rigid contacts after Step 2.
+        for (ci, c) in colliders.iter().enumerate() {
             if (c.curr.collision_group & mask) == 0 {
                 continue;
             }
             let shape = LocalColliderShape3d::lerp(c.prev_shape, c.curr.shape, alpha);
             if let Some((normal, depth, param_t)) = shape.evaluate_contact(x[i], r) {
                 x[i] = (x[i] + normal * depth).flush_subnormal();
-                let v_surf = LocalColliderShape3d::surface_velocity(
-                    c.prev_shape,
-                    c.curr.shape,
-                    param_t,
-                    inv_dt,
-                );
-                let v_rel = vel[i] - v_surf;
-                let vn = v_rel.dot(normal);
-                if vn < 0.0 {
-                    let v_norm = normal * vn;
-                    let v_tan = v_rel - v_norm;
-                    let vt_len = v_tan.length();
-                    let mut dv = -v_norm;
-                    if vt_len > 1e-10 && c.curr.friction > 0.0 {
-                        let frac =
-                            min_f32(1.0, c.curr.friction * max_f32(-vn, depth * inv_h) / vt_len);
-                        dv -= v_tan * frac;
-                    }
-                    vel[i] = (vel[i] + dv).flush_subnormal();
+                let cid = ci as u16;
+                let already_resolved = contacts[i][..cnt]
+                    .iter()
+                    .any(|entry| entry.collider_idx == cid);
+                if !already_resolved {
+                    let v_surf_local = LocalColliderShape3d::surface_velocity(
+                        c.prev_shape,
+                        c.curr.shape,
+                        param_t,
+                        inv_dt,
+                    );
+                    let v_surf = (v_surf_local + carried_vel(i, x[i])).flush_subnormal();
+                    apply_impulse(&mut vel[i], normal, v_surf, c.curr.friction);
                 }
             }
         }
