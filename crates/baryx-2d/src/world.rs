@@ -10,6 +10,11 @@ struct SleepFlags {
 
 mod activity;
 mod binary;
+mod breakage;
+mod buoyancy;
+pub use buoyancy::*;
+mod compound;
+pub use compound::CompoundHandle2d;
 mod boxes;
 mod bvh;
 mod ccd;
@@ -80,7 +85,7 @@ use crate::body::{
     BodyData2d, BodyDesc2d, BodyMoveRecord2d, BodyState2d, ShapeDesc2d, ShapeRecord2d,
 };
 use crate::contact::{ContactKey2d, ContactRecord2d};
-use crate::joint::{JointDesc2d, JointKind2d, JointRecord2d};
+use crate::joint::{BreakableJointDesc2d, JointDesc2d, JointKind2d, JointRecord2d};
 use crate::solver::{ScratchSolver2d, solve_2d_step};
 
 /// Exact raycast hit returned by [`World2d::cast_ray`].
@@ -161,6 +166,7 @@ pub struct World2dSnapshot {
     // Geometry and descriptors change only at topology boundaries. AABB caches
     // are rebuilt on restore and never participate in a snapshot digest.
     shape_revision: Arc<()>,
+    compounds: Arc<compound::Bindings>,
     shapes: Vec<ShapeRecord2d>,
     joints: Vec<JointRecord2d>,
     active: Vec<usize>,
@@ -224,6 +230,7 @@ pub struct World2d {
     // Geometry and descriptors change only at topology boundaries. AABB caches
     // are rebuilt on restore and never participate in a snapshot digest.
     shape_revision: Arc<()>,
+    compounds: Arc<compound::Bindings>,
     shapes: Vec<ShapeRecord2d>,
     joints: Vec<JointRecord2d>,
     active: Vec<usize>,
@@ -372,6 +379,7 @@ impl World2d {
             bodies: Vec::new(),
             targets: Vec::new(),
             shape_revision: Arc::default(),
+            compounds: Arc::default(),
             shapes: Vec::new(),
             joints: Vec::new(),
             active: Vec::new(),
@@ -661,6 +669,9 @@ impl World2d {
                 && self.shapes[l.b.index as usize].body_id != body_id
         });
         self.ignored.retire(body_id);
+        if !self.compounds.0.is_empty() {
+            Arc::make_mut(&mut self.compounds).retire(body_id);
+        }
         self.extensions.destroy(body_id);
         self.cancel_target(body_id);
         Arc::make_mut(&mut self.shape_revision);
@@ -792,11 +803,16 @@ impl World2d {
         Arc::make_mut(&mut self.shape_revision);
         let is_sensor = shape.is_sensor;
         self.shapes[s_idx] = shape;
-        let b_copy = self.bodies[b_idx];
-        self.bodies[b_idx].max_extent = self.compute_body_max_extent(&b_copy);
+        self.finish_attach(body_id, body_type, is_sensor, 1);
+        Ok(ShapeId::from_raw(index, generation))
+    }
+    fn finish_attach(&mut self, body_id: BodyId, body_type: BodyType, is_sensor: bool, count: u32) {
+        let b_idx = body_id.index as usize;
+        let body = self.bodies[b_idx];
+        self.bodies[b_idx].max_extent = self.compute_body_max_extent(&body);
 
         if let Some(slot) = self.body_slots.get_mut(b_idx) {
-            slot.shape_count += 1;
+            slot.shape_count += count;
         }
 
         if body_type == BodyType::Static {
@@ -815,11 +831,15 @@ impl World2d {
             self.wake_body_internal(b_idx);
             self.awake_bvh_dirty = true;
         }
-        Ok(ShapeId::from_raw(index, generation))
     }
 
     /// Creates a 2D constraint joint connecting `desc.body_a` and `desc.body_b`.
-    pub fn create_joint(&mut self, desc: JointDesc2d) -> Result<JointId, PhysicsError> {
+    pub fn create_joint(
+        &mut self,
+        desc: impl Into<BreakableJointDesc2d>,
+    ) -> Result<JointId, PhysicsError> {
+        let desc = desc.into();
+        desc.validate_limits()?;
         if desc.body_a == desc.body_b
             || !self
                 .body_ids
@@ -1213,6 +1233,7 @@ impl World2d {
                 &[],
             )?;
         }
+        self.commit_breakage()?;
         self.targets.clear();
         self.record_stage_digest(
             self.step_index,
@@ -1477,6 +1498,7 @@ impl World2d {
             &mut self.extensions,
             scheduler,
         )?;
+        self.collect_breakage();
         self.joint_topology_len = cacheable.then_some(self.active.len());
         let total_substeps = self
             .config
@@ -1547,6 +1569,7 @@ impl World2d {
         self.body_ids.copy_into(&mut dst.body_ids);
         self.shape_ids.copy_into(&mut dst.shape_ids);
         self.joint_ids.copy_into(&mut dst.joint_ids);
+        dst.compounds.clone_from(&self.compounds);
 
         dst.bodies.clear();
         dst.bodies.extend_from_slice(&self.bodies);
@@ -1589,6 +1612,7 @@ impl World2d {
         snapshot.body_ids.copy_into(&mut self.body_ids);
         snapshot.shape_ids.copy_into(&mut self.shape_ids);
         snapshot.joint_ids.copy_into(&mut self.joint_ids);
+        self.compounds.clone_from(&snapshot.compounds);
 
         self.bodies.clear();
         self.bodies.extend_from_slice(&snapshot.bodies);
@@ -3233,7 +3257,10 @@ impl World2dF64 {
 
     /// Creates a 2D constraint joint between two bodies.
     #[inline]
-    pub fn create_joint(&mut self, desc: JointDesc2d) -> Result<JointId, PhysicsError> {
+    pub fn create_joint(
+        &mut self,
+        desc: impl Into<BreakableJointDesc2d>,
+    ) -> Result<JointId, PhysicsError> {
         self.inner.create_joint(desc)
     }
 

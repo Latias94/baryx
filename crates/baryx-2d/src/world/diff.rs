@@ -484,6 +484,49 @@ fn diff_world_2d_core(
         }
     }
 
+    if let Some(d) = check_bits_global(
+        "compounds.len",
+        a.compounds.0.len() as u64,
+        b.compounds.0.len() as u64,
+    ) {
+        return Some(d);
+    }
+    for (x, y) in a.compounds.0.iter().zip(&b.compounds.0) {
+        for (field, l, r) in [
+            ("compound.body", x.handle.body.raw(), y.handle.body.raw()),
+            (
+                "compound.ordinal",
+                x.handle.ordinal as u64,
+                y.handle.ordinal as u64,
+            ),
+            ("compound.epoch", x.ids.epoch(), y.ids.epoch()),
+            (
+                "compound.slots",
+                x.shapes.len() as u64,
+                y.shapes.len() as u64,
+            ),
+        ] {
+            if let Some(d) = check_bits_global(field, l, r) {
+                return Some(d);
+            }
+        }
+        for (i, (l, r)) in x.shapes.iter().zip(&y.shapes).enumerate() {
+            if let Some(d) = check_bits_global(
+                "compound.generation",
+                x.ids.generations()[i] as u64,
+                y.ids.generations()[i] as u64,
+            )
+            .or_else(|| {
+                check_bits_global(
+                    "compound.shape",
+                    l.map_or(0, |s| s.raw()),
+                    r.map_or(0, |s| s.raw()),
+                )
+            }) {
+                return Some(d);
+            }
+        }
+    }
     // Joints
     let joint_count_a = a.joints.iter().filter(|j| j.alive).count();
     let joint_count_b = b.joints.iter().filter(|j| j.alive).count();
@@ -855,6 +898,22 @@ fn diff_joint_record_2d(
                 "kind",
                 joint_kind_tag_2d(da.kind),
                 joint_kind_tag_2d(db.kind),
+            )
+        })
+        .or_else(|| {
+            check_bits_joint(
+                id,
+                "break_force",
+                f32_bits(da.break_force.unwrap_or(0.)),
+                f32_bits(db.break_force.unwrap_or(0.)),
+            )
+        })
+        .or_else(|| {
+            check_bits_joint(
+                id,
+                "break_torque",
+                f32_bits(da.break_torque.unwrap_or(0.)),
+                f32_bits(db.break_torque.unwrap_or(0.)),
             )
         })
         .or_else(|| check_bits_joint(id, "hertz", f32_bits(da.hertz), f32_bits(db.hertz)))

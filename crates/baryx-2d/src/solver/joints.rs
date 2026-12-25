@@ -1,6 +1,6 @@
 //! Color-local rigid pin batches and scalar joint stages.
 use super::*;
-use crate::joint::{JointKind2d, rigid_pin, rigid_softness};
+use crate::joint::{JointKind2d, ReactionPeak, rigid_pin, rigid_softness};
 use baryx_core::disjoint::{
     VerifiedColorPairs, for_each_dense_chunk, for_each_dense_pair,
     run_verified_color_stage_with_grain,
@@ -152,6 +152,8 @@ impl JointStage<'_> {
                         pair.0[pin.len..].fill(STATIC_DUMMY_ENCODED);
                         pair.1[pin.len..].fill(STATIC_DUMMY_ENCODED);
                     }
+                    pin.h = self.h;
+                    pin.track = false;
                     for i in 0..pin.len {
                         let record = &joints[pin.index[i] as usize];
                         let a = record.desc.body_a.index as usize;
@@ -263,9 +265,44 @@ impl Pass {
             Self::Push => joint.solve(a, b, h, true),
             Self::Relax => joint.solve(a, b, h, false),
         }
+        if joint.peak.enabled && !matches!(self, Self::Warm) {
+            let drive = joint.motor_impulse + joint.limit_impulse;
+            let (p, t) = match joint.kind {
+                JointKind2d::Prismatic { .. } => (
+                    Vec2::new(joint.linear_impulse.x, drive),
+                    joint.angular_impulse,
+                ),
+                JointKind2d::Revolute { .. } => (joint.linear_impulse, drive),
+                _ => (joint.linear_impulse, joint.angular_impulse),
+            };
+            joint.peak.record(p, t, h);
+        }
     }
 }
 
+impl ScratchSolver2d {
+    pub(crate) fn visit_reactions(&self, mut f: impl FnMut(u32, ReactionPeak)) {
+        for pin in &self.pins.batches {
+            if pin.track {
+                for i in 0..pin.len {
+                    if pin.peak[i].enabled {
+                        f(pin.index[i], pin.peak[i]);
+                    }
+                }
+            }
+        }
+        for j in self
+            .joint_colors
+            .iter()
+            .flat_map(|c| &c.scalar)
+            .chain(&self.overflow_joints)
+        {
+            if j.peak.enabled {
+                f(j.joint_index, j.peak);
+            }
+        }
+    }
+}
 impl PinStorage {
     pub(super) fn clear_impulses(&mut self) {
         for pin in &mut self.batches {
@@ -335,6 +372,9 @@ struct Pins {
     dy: Column,
     px: Column,
     py: Column,
+    peak: [ReactionPeak; WIDE],
+    h: f32,
+    track: bool,
     index: [u32; WIDE],
     len: usize,
 }
@@ -365,6 +405,8 @@ impl Pins {
             } else {
                 warm
             };
+        self.peak[i] = ReactionPeak::new(&record.desc);
+        self.track |= self.peak[i].enabled;
         self.ma[i] = a.inv_mass;
         self.mb[i] = b.inv_mass;
         self.ia[i] = a.inv_inertia;
@@ -515,6 +557,13 @@ impl<const WARM: bool, const PUSH: bool> SimdDispatch for PinKernel<'_, WARM, PU
                     s.store_f32s(s.add(z, s.mul(ib, tb)), &mut b.w[off..]);
                     off += S::LANES;
                 }
+                if !WARM && pin.track {
+                    for i in 0..pin.len {
+                        if pin.peak[i].enabled {
+                            pin.peak[i].record(Vec2::new(pin.px[i], pin.py[i]), 0., pin.h);
+                        }
+                    }
+                }
                 pack_velocities_8(sa, &a.vx, &a.vy, &a.w);
                 pack_velocities_8(sb, &b.vx, &b.vy, &b.w);
             },
@@ -564,7 +613,8 @@ mod tests {
                         BodyId::from_raw(i, 1),
                         Vec2::new(0.5, 0.12),
                         Vec2::new(-0.43, 0.21),
-                    ),
+                    )
+                    .into(),
                     linear_impulse: Vec2::new(f * 0.02, -0.3),
                     alive: true,
                     ..Default::default()
