@@ -64,11 +64,13 @@ mod solver;
 pub mod world;
 
 pub use baryx_geom2d::{
-    ConstraintPlane2d, InternalEdgeRemovingCollector2d, ScaledShape2d, ShapeCastHit2d,
-    ShapeCastStatus2d, solve_planes_2d,
+    CompoundChild2d, CompoundChildId, ConstraintPlane2d, FluidLine2d,
+    InternalEdgeRemovingCollector2d, MutableCompoundShape2d, ScaledShape2d, ShapeCastHit2d,
+    ShapeCastStatus2d, SubmergedArea2d, solve_planes_2d, submerged_area_2d,
+    submerged_area_relative_2d,
 };
 pub use body::{BodyDesc2d, BodyMoveRecord2d, ShapeDesc2d};
-pub use joint::{JointDesc2d, JointKind2d};
+pub use joint::{BreakableJointDesc2d, JointDesc2d, JointKind2d};
 pub use world::*;
 
 pub use baryx_core::dim::Dim2f32;

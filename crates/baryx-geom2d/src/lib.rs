@@ -39,6 +39,10 @@
 
 extern crate alloc;
 
+mod compound;
+mod submerged;
+pub use compound::*;
+pub use submerged::*;
 pub mod manifold;
 mod precision;
 pub mod query;

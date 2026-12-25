@@ -206,6 +206,9 @@ impl World2d {
                 }
             }
             self.shape_ids.free(id.index, id.generation);
+            if !self.compounds.0.is_empty() {
+                Arc::make_mut(&mut self.compounds).detach(owner, id);
+            }
             if let Some(slot) = self.body_slots.get_mut(bi) {
                 slot.shape_count -= 1;
             }

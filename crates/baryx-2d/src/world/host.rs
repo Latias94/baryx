@@ -522,7 +522,7 @@ pub struct JointDrive2d {
 }
 impl World2d {
     /// Borrow the live joint descriptor without waking either endpoint.
-    pub fn joint_desc(&self, id: JointId) -> Option<&JointDesc2d> {
+    pub fn joint_desc(&self, id: JointId) -> Option<&BreakableJointDesc2d> {
         if !self.joint_ids.is_valid(id.index, id.generation) {
             return None;
         }
@@ -531,7 +531,13 @@ impl World2d {
             .filter(|j| j.alive)
             .map(|j| &j.desc)
     }
-    fn edit_joint(&mut self, id: JointId, d: JointDesc2d, motor: bool, limits: bool) -> Res {
+    fn edit_joint(
+        &mut self,
+        id: JointId,
+        d: BreakableJointDesc2d,
+        motor: bool,
+        limits: bool,
+    ) -> Res {
         let old = self.joint_desc(id).ok_or(PhysicsError::InvalidHandle)?;
         if !d.hertz.is_finite() || !d.damping_ratio.is_finite() {
             return Err(PhysicsError::NonFinite);
@@ -545,6 +551,7 @@ impl World2d {
         {
             return Err(PhysicsError::InvalidParameter);
         }
+        d.validate_limits()?;
         validate_joint_kind(&d.kind)?;
         let j = &mut self.joints[id.index as usize];
         j.desc = d;
@@ -657,8 +664,8 @@ impl World2d {
     }
     /// Replace targets, offsets, motor budgets and compliance on an existing joint.
     /// Copy the current descriptor and preserve its kind, endpoints and collision policy.
-    pub fn set_joint_parameters(&mut self, id: JointId, d: JointDesc2d) -> Res {
-        self.edit_joint(id, d, true, true)
+    pub fn set_joint_parameters(&mut self, id: JointId, d: impl Into<BreakableJointDesc2d>) -> Res {
+        self.edit_joint(id, d.into(), true, true)
     }
     /// Update frequency in Hz and dimensionless damping ratio.
     pub fn set_joint_softness(&mut self, id: JointId, hertz: f32, damping_ratio: f32) -> Res {

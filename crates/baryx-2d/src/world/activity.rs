@@ -404,6 +404,9 @@ impl World2d {
                 edge(c.body_a, c.body_b, false);
             }
         }
+        for e in &self.events.broken_joints {
+            edge(e.body_a, e.body_b, true);
+        }
         let tol = max_f32(self.config.linear_slop, 1.0e-3);
         for &i in &self.active_joints {
             let j = &self.joints[i].desc;

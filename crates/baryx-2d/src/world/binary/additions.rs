@@ -1,0 +1,152 @@
+//! Optional v1 tail. Worlds without these records retain their original frame.
+use super::*;
+use PhysicsError::{BinaryMalformed, InvalidHandle};
+use baryx_core::events::JointBrokenEvent;
+pub(super) const TAG: u32 = u32::from_le_bytes(*b"JCP2");
+pub(super) fn encode(world: &World2d, out: &mut Vec<u8>) -> Result<(), PhysicsError> {
+    let limits = world
+        .joints
+        .iter()
+        .enumerate()
+        .filter(|(_, j)| j.alive && j.desc.breakable());
+    let n = limits.clone().count();
+    if n == 0 && world.compounds.0.is_empty() && world.broken_joints().is_empty() {
+        return Ok(());
+    }
+    let mut bytes = Vec::new();
+    let mut w = BinaryWriter::new(&mut bytes);
+    write_len(&mut w, n)?;
+    for (i, j) in limits {
+        w.u32(i as u32)?;
+        for x in [j.desc.break_force, j.desc.break_torque] {
+            w.u32(x.unwrap_or(0.).to_bits())?;
+        }
+    }
+    write_len(&mut w, world.compounds.0.len())?;
+    for b in &world.compounds.0 {
+        w.u64(b.handle.body.raw())?;
+        w.u32(b.handle.ordinal)?;
+        pool(&mut w, &b.ids)?;
+        for id in b.shapes.iter().flatten() {
+            w.u64(id.raw())?;
+        }
+    }
+    write_len(&mut w, world.broken_joints().len())?;
+    for e in world.broken_joints() {
+        w.u64(e.joint_id.raw())?;
+        w.u64(e.body_a.raw())?;
+        w.u64(e.body_b.raw())?;
+        w.finite_f32(e.force)?;
+        w.finite_f32(e.torque)?;
+    }
+    append_section(out, TAG, 1, &bytes)
+}
+pub(super) fn decode(
+    bytes: &[u8],
+    world: &mut World2d,
+    limits: BinaryLimits,
+) -> Result<(), PhysicsError> {
+    let mut r = BinaryReader::new(bytes);
+    let n = count(&mut r, world.joint_ids.live_count(), 12)?;
+    let mut prev = None;
+    for _ in 0..n {
+        let i = r.u32()?;
+        if prev.is_some_and(|x| x >= i) {
+            return Err(BinaryMalformed);
+        }
+        prev = Some(i);
+        let j = world
+            .joints
+            .get_mut(i as usize)
+            .filter(|j| j.alive)
+            .ok_or(InvalidHandle)?;
+        for target in [&mut j.desc.break_force, &mut j.desc.break_torque] {
+            let bits = r.u32()?;
+            *target = (bits != 0).then(|| f32::from_bits(bits));
+        }
+        j.desc.validate_limits()?;
+        if !j.desc.breakable() {
+            return Err(BinaryMalformed);
+        }
+    }
+    let bindings = count(&mut r, limits.max_shapes, 28)?;
+    let mut seen = alloc::vec![false;world.shapes.len()];
+    let mut budget = limits.max_shapes;
+    for _ in 0..bindings {
+        let body = body_handle(r.u64()?);
+        let ordinal = r.u32()?;
+        let handle = CompoundHandle2d { body, ordinal };
+        let list = &mut Arc::make_mut(&mut world.compounds).0;
+        if !world.body_ids.is_valid(body.index, body.generation)
+            || list.last().is_some_and(|b| b.handle >= handle)
+            || list
+                .last()
+                .filter(|b| b.handle.body == body)
+                .map_or(0, |b| b.handle.ordinal as u64 + 1)
+                != ordinal as u64
+        {
+            return Err(InvalidHandle);
+        }
+        let (epoch, gens) = pool_data(&mut r, budget)?;
+        budget -= gens.len();
+        let ids = baryx_foundation::id::IdPool::from_binary(epoch, &gens)?;
+        let mut shapes = Vec::with_capacity(gens.len());
+        for g in gens {
+            if g & 1 == 0 {
+                shapes.push(None);
+                continue;
+            }
+            let id = shape_handle(r.u64()?);
+            if !world.shape_ids.is_valid(id.index, id.generation)
+                || world.shapes[id.index as usize].body_id != body
+                || core::mem::replace(&mut seen[id.index as usize], true)
+            {
+                return Err(InvalidHandle);
+            }
+            shapes.push(Some(id));
+        }
+        list.push(compound::Binding {
+            handle,
+            ids,
+            shapes,
+        });
+    }
+    let events = count(&mut r, world.joints.len(), 32)?;
+    if n == 0 && bindings == 0 && events == 0 {
+        return Err(BinaryMalformed);
+    }
+    for _ in 0..events {
+        let bits = r.u64()?;
+        let joint_id = JointId::from_raw((bits >> 32) as u32, bits as u32);
+        let body_a = body_handle(r.u64()?);
+        let body_b = body_handle(r.u64()?);
+        let force = r.finite_f32()?;
+        let torque = r.finite_f32()?;
+        validate::historical(&world.joint_ids, joint_id.index, joint_id.generation)?;
+        for b in [body_a, body_b] {
+            validate::historical(&world.body_ids, b.index, b.generation)?;
+        }
+        if world
+            .joint_ids
+            .is_valid(joint_id.index, joint_id.generation)
+            || body_a == body_b
+            || force < 0.
+            || torque < 0.
+            || (force == 0. && torque == 0.)
+            || world
+                .broken_joints()
+                .last()
+                .is_some_and(|e| e.joint_id.index >= joint_id.index)
+        {
+            return Err(BinaryMalformed);
+        }
+        world.events.broken_joints.push(JointBrokenEvent {
+            joint_id,
+            body_a,
+            body_b,
+            force,
+            torque,
+        });
+    }
+    finish(&r)
+}

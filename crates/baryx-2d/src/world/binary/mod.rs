@@ -12,6 +12,7 @@ use baryx_foundation::{
     simd::SimdMode,
 };
 
+mod additions;
 mod bodies;
 mod constraints;
 mod islands;
@@ -107,7 +108,7 @@ fn shape_handle(raw: u64) -> ShapeId {
     ShapeId::from_raw((raw >> 32) as u32, raw as u32)
 }
 
-fn pool(w: &mut BinaryWriter<'_>, p: &IdPool) -> Result<(), PhysicsError> {
+fn pool(w: &mut BinaryWriter<'_>, p: &baryx_foundation::id::IdPool) -> Result<(), PhysicsError> {
     w.u64(p.epoch())?;
     write_len(w, p.generations().len())?;
     for &g in p.generations() {
@@ -116,6 +117,10 @@ fn pool(w: &mut BinaryWriter<'_>, p: &IdPool) -> Result<(), PhysicsError> {
     Ok(())
 }
 fn pool_read(r: &mut BinaryReader<'_>, limit: usize) -> Result<IdPool, PhysicsError> {
+    let (epoch, generations) = pool_data(r, limit)?;
+    IdPool::from_binary(epoch, &generations)
+}
+fn pool_data(r: &mut BinaryReader<'_>, limit: usize) -> Result<(u64, Vec<u32>), PhysicsError> {
     let epoch = r.u64()?;
     let count = count(r, limit.min(baryx_core::MAX_DENSE_SLOTS), 4)?;
     let mut generations = Vec::new();
@@ -135,7 +140,7 @@ fn pool_read(r: &mut BinaryReader<'_>, limit: usize) -> Result<IdPool, PhysicsEr
     if epoch != expected {
         return Err(PhysicsError::InvalidHandle);
     }
-    IdPool::from_binary(epoch, &generations)
+    Ok((epoch, generations))
 }
 fn encode_meta(
     w: &World2d,
@@ -288,6 +293,13 @@ fn decode_into(
         restore_topology(&mut world, &mut sections, limits, origin)?
     };
     let ext = section(&mut sections, EXTENSIONS, limits)?;
+    if !legacy && sections.remaining() != 0 {
+        additions::decode(
+            section(&mut sections, additions::TAG, limits)?,
+            &mut world,
+            limits,
+        )?;
+    }
     finish(&sections)?;
     world.extensions = receiver.extensions.clone();
     world
@@ -401,6 +413,7 @@ fn encode_all(
     section.clear();
     w.extensions.capture_binary(&mut section)?;
     append_section(&mut payload, EXTENSIONS, 1, &section)?;
+    additions::encode(w, &mut payload)?;
     encode_frame(
         out,
         if origin.is_some() {

@@ -474,6 +474,11 @@ pub enum Shape2d {
 }
 
 impl Shape2d {
+    /// Whether this primitive is an open, zero-area collision surface.
+    pub fn is_surface(&self) -> bool {
+        matches!(self.primitive(), Self::Segment(_) | Self::ChainSegment(_))
+    }
+
     /// Returns the baked primitive. Scaled assets cannot contain other scaled assets.
     pub fn primitive(&self) -> &Self {
         if let Self::Scaled(s) = self {

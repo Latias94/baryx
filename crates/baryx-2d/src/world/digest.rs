@@ -162,6 +162,10 @@ impl World2d {
                 }
             }
         }
+        if !self.compounds.0.is_empty() {
+            h.push_u32(u32::from_le_bytes(*b"COMP"));
+            self.compounds.hash(h);
+        }
         for (idx, j) in self.joints.iter().enumerate().filter(|(_, j)| j.alive) {
             h.push_u32(idx as u32);
             h.push_u64(j.desc.body_a.raw());
@@ -171,6 +175,11 @@ impl World2d {
             h.push_f32(j.desc.damping_ratio)?;
             h.push_u32(u32::from(j.desc.collide_connected));
             h.push_u64(j.desc.user_data);
+            if j.desc.breakable() {
+                h.push_u32(u32::from_le_bytes(*b"BRK2"));
+                h.push_u32(j.desc.break_force.unwrap_or(0.).to_bits());
+                h.push_u32(j.desc.break_torque.unwrap_or(0.).to_bits());
+            }
             h.push_vec2(j.linear_impulse)?;
             h.push_f32(j.angular_impulse)?;
             h.push_f32(j.motor_impulse)?;
@@ -271,6 +280,13 @@ pub(super) fn hash_events(h: &mut CanonicalHasher, events: &StepEvents) {
         h.push_u64(e.sensor_body.raw());
         h.push_u64(e.visitor_body.raw());
         h.push_u32(u32::from(e.entered));
+    }
+    for e in &events.broken_joints {
+        h.push_u64(e.joint_id.raw());
+        h.push_u64(e.body_a.raw());
+        h.push_u64(e.body_b.raw());
+        let _ = h.push_f32(e.force);
+        let _ = h.push_f32(e.torque);
     }
     h.push_u64(events.quarantined.len() as u64);
     for e in &events.quarantined {

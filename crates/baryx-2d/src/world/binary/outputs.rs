@@ -53,7 +53,7 @@ pub(super) fn encode(
         }
         w.u8(e.entered as u8)?;
     }
-    // 2D only quarantines non-finite state and has no joint break policy.
+    // Broken joints are stored in the optional topology section.
     write_len(&mut w, events.quarantined.len())?;
     for e in &events.quarantined {
         w.u64(e.body_id.raw())?;

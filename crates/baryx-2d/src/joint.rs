@@ -112,7 +112,79 @@ pub struct JointDesc2d {
     pub user_data: u64,
 }
 
+/// A [JointDesc2d] with optional reaction limits. Kept separate so existing
+/// exhaustive descriptor literals remain valid. Both forms can be passed to create_joint.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BreakableJointDesc2d {
+    /// Joint geometry and drive parameters.
+    pub joint: JointDesc2d,
+    /// Maximum force in newtons, or no force limit.
+    pub break_force: Option<f32>,
+    /// Maximum torque in newton metres, or no torque limit.
+    pub break_torque: Option<f32>,
+}
+impl core::ops::Deref for BreakableJointDesc2d {
+    type Target = JointDesc2d;
+    fn deref(&self) -> &JointDesc2d {
+        &self.joint
+    }
+}
+impl core::ops::DerefMut for BreakableJointDesc2d {
+    fn deref_mut(&mut self) -> &mut JointDesc2d {
+        &mut self.joint
+    }
+}
+impl From<JointDesc2d> for BreakableJointDesc2d {
+    fn from(joint: JointDesc2d) -> Self {
+        Self {
+            joint,
+            break_force: None,
+            break_torque: None,
+        }
+    }
+}
+impl BreakableJointDesc2d {
+    /// Whether either threshold is configured.
+    pub fn breakable(&self) -> bool {
+        self.break_force.is_some() || self.break_torque.is_some()
+    }
+    /// Set the force limit in newtons.
+    pub fn with_break_force(mut self, force: f32) -> Self {
+        self.break_force = Some(force);
+        self
+    }
+    /// Set the torque limit in newton metres.
+    pub fn with_break_torque(mut self, torque: f32) -> Self {
+        self.break_torque = Some(torque);
+        self
+    }
+    pub(crate) fn validate_limits(&self) -> Result<(), baryx_foundation::error::PhysicsError> {
+        use baryx_foundation::error::PhysicsError;
+        for x in [self.break_force, self.break_torque].into_iter().flatten() {
+            if !x.is_finite() {
+                return Err(PhysicsError::NonFinite);
+            }
+            if x <= 0. {
+                return Err(PhysicsError::InvalidParameter);
+            }
+        }
+        Ok(())
+    }
+}
 impl JointDesc2d {
+    /// Plain descriptors have no reaction limits.
+    pub fn breakable(&self) -> bool {
+        false
+    }
+    /// Add a force limit in newtons, validated at creation.
+    pub fn with_break_force(self, force: f32) -> BreakableJointDesc2d {
+        BreakableJointDesc2d::from(self).with_break_force(force)
+    }
+    /// Add a torque limit in newton metres, validated at creation.
+    pub fn with_break_torque(self, torque: f32) -> BreakableJointDesc2d {
+        BreakableJointDesc2d::from(self).with_break_torque(torque)
+    }
+
     /// Creates a revolute (hinge) joint descriptor with sensible rigid defaults.
     #[inline]
     pub fn revolute(
@@ -313,7 +385,7 @@ pub(crate) struct JointRecord2d {
     /// Whether this joint slot is alive.
     pub alive: bool,
     /// Joint definition.
-    pub desc: JointDesc2d,
+    pub desc: BreakableJointDesc2d,
     /// Cached linear warm-start impulse.
     pub linear_impulse: Vec2,
     /// Cached angular/weld warm-start impulse.
@@ -328,7 +400,7 @@ impl Default for JointRecord2d {
     fn default() -> Self {
         Self {
             alive: false,
-            desc: JointDesc2d::revolute(BodyId::NULL, BodyId::NULL, Vec2::ZERO, Vec2::ZERO),
+            desc: JointDesc2d::revolute(BodyId::NULL, BodyId::NULL, Vec2::ZERO, Vec2::ZERO).into(),
             linear_impulse: Vec2::ZERO,
             angular_impulse: 0.0,
             motor_impulse: 0.0,
@@ -337,10 +409,37 @@ impl Default for JointRecord2d {
     }
 }
 
+/// Worker-local reaction maxima. Cleared on prepare, independent of warm starts.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ReactionPeak {
+    pub enabled: bool,
+    pub force: f32,
+    pub torque: f32,
+}
+impl ReactionPeak {
+    pub fn new(desc: &BreakableJointDesc2d) -> Self {
+        Self {
+            enabled: desc.breakable(),
+            ..Self::default()
+        }
+    }
+    pub fn record(&mut self, p: Vec2, t: f32, h: f32) {
+        let force = flush_subnormal_f32(p.length() / h);
+        let torque = flush_subnormal_f32(abs_f32(t) / h);
+        if force.is_finite() && torque.is_finite() {
+            self.force = max_f32(self.force, force);
+            self.torque = max_f32(self.torque, torque);
+        } else {
+            self.force = f32::INFINITY;
+        }
+    }
+}
+
 /// Transient substep-prepared 2D joint data.
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct PreparedJoint2d {
     pub joint_index: u32,
+    pub peak: ReactionPeak,
     pub encoded_a: u32,
     pub encoded_b: u32,
     pub inv_mass_a: f32,
@@ -617,6 +716,7 @@ impl PreparedJoint2d {
         };
         Self {
             joint_index,
+            peak: ReactionPeak::new(&record.desc),
             encoded_a,
             encoded_b,
             inv_mass_a: body_a.inv_mass,

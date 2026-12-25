@@ -278,7 +278,8 @@ fn joint_read(r: &mut BinaryReader<'_>) -> Result<JointRecord2d, PhysicsError> {
             damping_ratio: r.finite_f32()?,
             collide_connected: read_bool(r)?,
             user_data: r.u64()?,
-        },
+        }
+        .into(),
         linear_impulse: read_vec2(r)?,
         angular_impulse: r.finite_f32()?,
         motor_impulse: r.finite_f32()?,
