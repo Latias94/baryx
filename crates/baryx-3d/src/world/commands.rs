@@ -1,9 +1,9 @@
 use super::*;
 /// A single ordered ECS update. Positions use the world's native precision.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 #[non_exhaustive]
 pub enum BodyWrite3d<P = Vec3> {
-    /// Teleport body origin.
+    /// Teleport body origin without deriving velocity from the jump.
     Pose(P, Quat),
     /// Prescribe the next kinematic pose.
     Target(P, Quat),
@@ -13,10 +13,24 @@ pub enum BodyWrite3d<P = Vec3> {
     Force(Vec3),
     /// Apply a centre impulse.
     Impulse(Vec3),
+    /// Apply a world-space impulse at a world-space point, inducing linear and angular velocity change.
+    ImpulseAtPoint {
+        /// Linear impulse in world space.
+        impulse: Vec3,
+        /// Application point in world space.
+        point: P,
+    },
     /// Add torque for one tick.
     Torque(Vec3),
     /// Apply a world-frame angular impulse.
     AngularImpulse(Vec3),
+    /// Replace the geometry of an attached shape (`None` targets the body's primary shape).
+    SetShape {
+        /// Optional target shape handle belonging to this body; `None` selects the primary shape.
+        shape_id: Option<ShapeId>,
+        /// Replacement collision geometry.
+        shape: Shape3d,
+    },
     /// Explicitly activate the owning island.
     Wake,
 }
@@ -84,26 +98,58 @@ impl<P: WorldPos3> World3dCore<P> {
             plan.users.push(i / 512);
         }
         for buffer in buffers {
-            for &(id, op) in &buffer.writes {
-                let BodyRef3d::Live(id) = id else { continue };
+            for (id, op) in &buffer.writes {
+                let BodyRef3d::Live(id) = *id else { continue };
                 let slot = self.s.slot(id)?;
                 plan.wake(&self.s, slot)?;
-                if let BodyWrite3d::Pose(p, q) = op {
-                    if let Some(list) = self.broad.supports.get(id.index as usize) {
-                        for &key in list {
-                            plan.wake(&self.s, self.s.slot(key)?)?;
+                match op {
+                    BodyWrite3d::Pose(p, q) => {
+                        if let Some(list) = self.broad.supports.get(id.index as usize) {
+                            for &key in list {
+                                plan.wake(&self.s, self.s.slot(key)?)?;
+                            }
+                        }
+                        if slot.set_index == SET_STATIC {
+                            let mut sim = *self.s.sim(slot);
+                            plan.body(&self.s, &sim)?;
+                            sim.position = *p;
+                            sim.rotation = rotation(*q)?;
+                            self.collect_static_body(sim)?;
+                            for &key in &self.broad.static_wakes {
+                                plan.wake(&self.s, self.s.slot(key)?)?;
+                            }
                         }
                     }
-                    if slot.set_index == SET_STATIC {
-                        let mut sim = *self.s.sim(slot);
+                    BodyWrite3d::SetShape { shape_id, shape } => {
+                        let sim = *self.s.sim(slot);
                         plan.body(&self.s, &sim)?;
-                        sim.position = p;
-                        sim.rotation = rotation(q)?;
-                        self.collect_static_body(sim)?;
-                        for &key in &self.broad.static_wakes {
-                            plan.wake(&self.s, self.s.slot(key)?)?;
+                        if slot.set_index == SET_STATIC {
+                            if let Some(list) = self.broad.supports.get(id.index as usize) {
+                                for &key in list {
+                                    plan.wake(&self.s, self.s.slot(key)?)?;
+                                }
+                            }
+                            let sid = match *shape_id {
+                                Some(sid) => sid,
+                                None => sim.head.ok_or(BAD)?,
+                            };
+                            let mut d = self.s.shape(sid)?.data().clone();
+                            d.shape = shape.clone();
+                            self.broad.static_wakes.clear();
+                            if matches!(d.shape, Shape3d::HalfSpace(_)) {
+                                self.collect_plane_wakes(sim, &d);
+                            } else {
+                                self.collect_overlaps(
+                                    proxy_bounds(&sim, &d, self.s.config.speculative_distance),
+                                    d.filter,
+                                );
+                            }
+                            for &key in &self.broad.static_wakes {
+                                plan.wake(&self.s, self.s.slot(key)?)?;
+                            }
                         }
                     }
+                    _ => {}
                 }
             }
         }
@@ -136,8 +182,8 @@ impl<P: WorldPos3> World3dCore<P> {
                     .writes
                     .push(Some((sim, BodyState3d::default(), bits)));
             }
-            for &(id, op) in &b.writes {
-                let (ty, k) = match id {
+            for (id, op) in &b.writes {
+                let (ty, k, live_id) = match *id {
                     BodyRef3d::Live(i) => {
                         let s = self.s.editable(i)?;
                         check(s.set_index != SET_DISABLED)?;
@@ -147,38 +193,42 @@ impl<P: WorldPos3> World3dCore<P> {
                             self.s.state(s),
                             s.locked_axes().0,
                         ));
-                        (s.body_type(), k)
+                        (s.body_type(), k, Some(i))
                     }
-                    BodyRef3d::Deferred(i) => (b.creates.get(i).ok_or(BAD)?.body_type, base + i),
+                    BodyRef3d::Deferred(i) => {
+                        (b.creates.get(i).ok_or(BAD)?.body_type, base + i, None)
+                    }
                 };
                 let (mut sim, mut state, bits) = self.pools.writes[k].ok_or(BAD)?;
                 match op {
                     Pose(p, q) => {
-                        finite(valid_pos(p))?;
-                        let q = rotation(q)?;
-                        self.validate_pose(&sim, p, q)?;
-                        sim.position = p;
+                        finite(valid_pos(*p))?;
+                        let q = rotation(*q)?;
+                        self.validate_pose(&sim, *p, q)?;
+                        sim.position = *p;
                         sim.rotation = q;
                         sim.target = None;
                     }
                     Target(p, q) => {
                         check(ty == BodyType::Kinematic)?;
-                        sim.target = Some(self.locked_target(&sim, bits, p, q)?);
+                        sim.target = Some(self.locked_target(&sim, bits, *p, *q)?);
                     }
                     Velocity(v, w) => {
                         finite(v.is_finite() && w.is_finite())?;
                         check(ty != BodyType::Static)?;
-                        state.lin_vel = mask(v, bits);
-                        state.ang_vel = mask(w, bits >> 3);
+                        state.lin_vel = mask(*v, bits);
+                        state.ang_vel = mask(*w, bits >> 3);
                     }
                     Force(v) | Torque(v) | Impulse(v) | AngularImpulse(v) => {
                         finite(v.is_finite())?;
                         check(ty == BodyType::Dynamic)?;
                         match op {
-                            Force(v) => sim.force += v,
-                            Torque(v) => sim.torque += v,
-                            Impulse(v) => state.lin_vel += product(v, sim.rigid(bits).inv_mass),
-                            AngularImpulse(v) => state.ang_vel += sim.rigid(bits).inv_i.mul_vec3(v),
+                            Force(v) => sim.force += *v,
+                            Torque(v) => sim.torque += *v,
+                            Impulse(v) => state.lin_vel += product(*v, sim.rigid(bits).inv_mass),
+                            AngularImpulse(v) => {
+                                state.ang_vel += sim.rigid(bits).inv_i.mul_vec3(*v)
+                            }
                             _ => {}
                         }
                         finite(
@@ -187,6 +237,43 @@ impl<P: WorldPos3> World3dCore<P> {
                                 && state.lin_vel.is_finite()
                                 && state.ang_vel.is_finite(),
                         )?;
+                    }
+                    ImpulseAtPoint { impulse, point } => {
+                        finite(impulse.is_finite() && valid_pos(*point))?;
+                        check(ty == BodyType::Dynamic)?;
+                        let lever = point.sub_to_f32(sim.com());
+                        let r = sim.rigid(bits);
+                        state.lin_vel += product(*impulse, r.inv_mass);
+                        state.ang_vel += r.inv_i.mul_vec3(lever.cross(*impulse));
+                        finite(
+                            lever.is_finite()
+                                && state.lin_vel.is_finite()
+                                && state.ang_vel.is_finite(),
+                        )?;
+                    }
+                    SetShape { shape_id, shape } => {
+                        let owner = live_id.ok_or(BAD)?;
+                        let sid = match *shape_id {
+                            Some(sid) => {
+                                check(self.s.shape(sid)?.owner == owner)?;
+                                sid
+                            }
+                            None => sim.head.ok_or(BAD)?,
+                        };
+                        check(
+                            !matches!(shape, Shape3d::HalfSpace(_))
+                                || !self
+                                    .s
+                                    .ids
+                                    .compounds
+                                    .0
+                                    .iter()
+                                    .any(|c| c.shapes.iter().flatten().any(|&x| x == sid)),
+                        )?;
+                        let mut d = self.s.shape(sid)?.data().clone();
+                        d.shape = shape.clone();
+                        validate_shape(&mut d, ty)?;
+                        self.validate_bounds(&sim, &d)?;
                     }
                     Wake => {}
                 }
@@ -211,22 +298,35 @@ impl<P: WorldPos3> World3dCore<P> {
                 for &d in &b.creates {
                     b.staged.push(world.create_body(d)?);
                 }
-                for &(id, op) in &b.writes {
-                    let id = match id {
+                for (id, op) in &b.writes {
+                    let id = match *id {
                         BodyRef3d::Live(id) => id,
                         BodyRef3d::Deferred(i) => *b.staged.get(i).ok_or(BAD)?,
                     };
                     match op {
-                        Pose(p, q) => world.set_body_transform(id, p, q)?,
-                        Target(p, q) => world.set_kinematic_target(id, p, q)?,
+                        Pose(p, q) => world.set_body_transform(id, *p, *q)?,
+                        Target(p, q) => world.set_kinematic_target(id, *p, *q)?,
                         Velocity(v, w) => {
-                            world.set_body_linear_velocity(id, v)?;
-                            world.set_body_angular_velocity(id, w)?;
+                            world.set_body_linear_velocity(id, *v)?;
+                            world.set_body_angular_velocity(id, *w)?;
                         }
-                        Force(v) => world.apply_force(id, v)?,
-                        Torque(v) => world.apply_torque(id, v)?,
-                        Impulse(v) => world.apply_impulse(id, v)?,
-                        AngularImpulse(v) => world.apply_angular_impulse(id, v)?,
+                        Force(v) => world.apply_force(id, *v)?,
+                        Torque(v) => world.apply_torque(id, *v)?,
+                        Impulse(v) => world.apply_impulse(id, *v)?,
+                        ImpulseAtPoint { impulse, point } => {
+                            world.apply_impulse_at_point(id, *impulse, *point)?;
+                        }
+                        AngularImpulse(v) => world.apply_angular_impulse(id, *v)?,
+                        SetShape { shape_id, shape } => {
+                            let sid = match *shape_id {
+                                Some(sid) => {
+                                    check(world.s.shape(sid)?.owner == id)?;
+                                    sid
+                                }
+                                None => world.s.sim(world.s.slot(id)?).head.ok_or(BAD)?,
+                            };
+                            world.replace_shape(sid, shape.clone())?;
+                        }
                         Wake => world.wake_body(id)?,
                     }
                 }

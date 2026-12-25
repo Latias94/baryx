@@ -1,6 +1,6 @@
 //! Scale-invariant raycasts and local point predicates for built-in shapes.
 use crate::{
-    ConvexHull3d, Shape3d, local,
+    ConvexHull3d, RayCastOptions3d, Shape3d, local,
     manifold::segment_point,
     precision::{Vector64, sqrt, wide},
     unit_or, valid_tf,
@@ -24,6 +24,8 @@ pub struct ShapeRayHit3d {
     pub triangle_index: Option<u32>,
     /// Stable original triangle ordinal or packed terrain triangle ID. Zero for solids.
     pub subshape_id: u32,
+    /// True when the intersection hit the reverse side of a triangle or exited a convex solid.
+    pub back_face: bool,
 }
 /// Tests containment including boundaries. Open triangle surfaces have no solid interior.
 pub fn point_in_shape_3d(shape: &Shape3d, tf: Transform3, point: Vec3) -> bool {
@@ -102,6 +104,16 @@ pub fn raycast_shape_3d(
     ray: Ray3d,
     simd_mode: SimdMode,
 ) -> Option<ShapeRayHit3d> {
+    raycast_shape_3d_with_options(shape, tf, ray, RayCastOptions3d::default(), simd_mode)
+}
+/// Casts a ray honoring `options.back_face_mode` and `options.treat_convex_as_solid`.
+pub fn raycast_shape_3d_with_options(
+    shape: &Shape3d,
+    tf: Transform3,
+    ray: Ray3d,
+    options: RayCastOptions3d,
+    simd_mode: SimdMode,
+) -> Option<ShapeRayHit3d> {
     if !ray.origin.is_finite()
         || !ray.dir.is_finite()
         || !ray.max_t.is_finite()
@@ -111,16 +123,19 @@ pub fn raycast_shape_3d(
     {
         return None;
     }
+    let shape = shape.baked();
     let abs = ray.dir.abs();
     let scale = max_f32(abs.x, max_f32(abs.y, abs.z));
     if scale == 0.0 {
-        return point_in_shape_3d(shape, tf, ray.origin).then_some(ShapeRayHit3d {
-            point: ray.origin,
-            t: 0.0,
-            normal: Vec3::Y,
-            triangle_index: None,
-            subshape_id: 0,
-        });
+        return (options.treat_convex_as_solid && point_in_shape_3d(shape, tf, ray.origin))
+            .then_some(ShapeRayHit3d {
+                point: ray.origin,
+                t: 0.0,
+                normal: Vec3::Y,
+                triangle_index: None,
+                subshape_id: 0,
+                back_face: false,
+            });
     }
     let scaled = Vec3::new(ray.dir.x / scale, ray.dir.y / scale, ray.dir.z / scale);
     let len = scaled.length();
@@ -131,8 +146,14 @@ pub fn raycast_shape_3d(
     let o = inv_rotate(wide(ray.origin).sub(wide(tf.p)));
     let d = inv_rotate(wide(ray.dir));
     let mut triangle_index = None;
+    let mut back_face = false;
     let (t, n) = if point_in_shape_3d(shape, tf, ray.origin) {
-        (0.0, -tf.q.inv_rotate(dir))
+        if options.treat_convex_as_solid {
+            (0.0, -tf.q.inv_rotate(dir))
+        } else {
+            back_face = true;
+            convex_exit_hit(shape, o, d, ray.max_t as f64)?
+        }
     } else {
         match shape {
             Shape3d::HalfSpace(h) => slabs(o, d, [(h.normal, h.offset)])?,
@@ -154,48 +175,27 @@ pub fn raycast_shape_3d(
                 )?
             }
             Shape3d::Capsule(c) => capsule(o, d, c.a, c.b, c.radius)?,
-            Shape3d::Cylinder(c) => {
-                let h = c.half_height as f64;
-                let r = c.radius;
-                let mut best = barrel(o, d, wide(Vec3::Y), -h, h, r);
-                if d.y != 0.0 {
-                    let sign = if d.y < 0.0 { 1.0 } else { -1.0 };
-                    let t = (sign * h - o.y) / d.y;
-                    let p = o.add(d.scale(t));
-                    if t >= 0.0 && p.x * p.x + p.z * p.z <= r as f64 * r as f64 {
-                        keep(&mut best, Some((t, Vec3::Y * sign as f32)))
-                    }
-                }
-                best?
+            Shape3d::Cylinder(c) => cylinder_hit(o, d, *c)?,
+            Shape3d::ConvexHull(h) => hull_hit(o, d, h)?,
+            Shape3d::Scaled(s) => {
+                return raycast_shape_3d_with_options(s.shape(), tf, ray, options, simd_mode);
             }
-            Shape3d::ConvexHull(h) => {
-                if h.radius() == 0.0 {
-                    slabs(o, d, h.planes().iter().map(|p| (p.normal, p.offset)))?
-                } else {
-                    // Offset face interiors, cylindrical edges and spherical vertex patches.
-                    let mut best = None;
-                    for (i, p) in h.planes().iter().enumerate() {
-                        let normal = wide(p.normal);
-                        let denom = normal.dot(d);
-                        if denom < 0.0 {
-                            let t = (h.radius() as f64 + p.offset as f64 - normal.dot(o)) / denom;
-                            if t >= 0.0 && in_face(h, i, o.add(d.scale(t)).narrow()) {
-                                keep(&mut best, Some((t, p.normal)))
-                            }
-                        }
-                    }
-                    for (a, b) in hull_edges(h) {
-                        keep(&mut best, capsule(o, d, a, b, h.radius()))
-                    }
-                    best?
-                }
+            Shape3d::HeightField(h) => {
+                return crate::raycast_heightfield_3d_with_options(h, tf, ray, ray.max_t, options);
             }
-            Shape3d::Scaled(s) => return s.raycast(tf, ray, simd_mode),
-            Shape3d::HeightField(h) => return crate::raycast_heightfield_3d(h, tf, ray, ray.max_t),
-            Shape3d::Voxels(v) => return crate::raycast_voxels_3d(v, tf, ray, ray.max_t),
+            Shape3d::Voxels(v) => {
+                return crate::raycast_voxels_3d_with_options(v, tf, ray, ray.max_t, options);
+            }
             Shape3d::TriMesh(m) => {
-                let (t, n, i) = m.closest_local(o, d, ray.max_t as f64, simd_mode)?;
+                let (t, n, i, back) = m.closest_local_with_mode(
+                    o,
+                    d,
+                    ray.max_t as f64,
+                    options.back_face_mode,
+                    simd_mode,
+                )?;
                 triangle_index = Some(i);
+                back_face = back;
                 (t, n)
             }
         }
@@ -212,7 +212,115 @@ pub fn raycast_shape_3d(
             _ => 0,
         },
         triangle_index,
+        back_face,
     })
+}
+fn cylinder_hit(o: DVec3, d: DVec3, c: crate::Cylinder3d) -> Hit {
+    let h = c.half_height as f64;
+    let r = c.radius;
+    let mut best = barrel(o, d, wide(Vec3::Y), -h, h, r);
+    if d.y != 0.0 {
+        let sign = if d.y < 0.0 { 1.0 } else { -1.0 };
+        let t = (sign * h - o.y) / d.y;
+        let p = o.add(d.scale(t));
+        if t >= 0.0 && p.x * p.x + p.z * p.z <= r as f64 * r as f64 {
+            keep(&mut best, Some((t, Vec3::Y * sign as f32)))
+        }
+    }
+    best
+}
+fn hull_hit(o: DVec3, d: DVec3, h: &ConvexHull3d) -> Hit {
+    if h.radius() == 0.0 {
+        slabs(o, d, h.planes().iter().map(|p| (p.normal, p.offset)))
+    } else {
+        // Offset face interiors, cylindrical edges and spherical vertex patches.
+        let mut best = None;
+        for (i, p) in h.planes().iter().enumerate() {
+            let normal = wide(p.normal);
+            let denom = normal.dot(d);
+            if denom < 0.0 {
+                let t = (h.radius() as f64 + p.offset as f64 - normal.dot(o)) / denom;
+                if t >= 0.0 && in_face(h, i, o.add(d.scale(t)).narrow()) {
+                    keep(&mut best, Some((t, p.normal)))
+                }
+            }
+        }
+        for (a, b) in hull_edges(h) {
+            keep(&mut best, capsule(o, d, a, b, h.radius()))
+        }
+        best
+    }
+}
+/// Exact exit intersection for a ray starting inside a convex solid (Jolt inverted-ray method).
+fn convex_exit_hit(shape: &Shape3d, o: DVec3, d: DVec3, max_t: f64) -> Hit {
+    if let Shape3d::HalfSpace(h) = shape {
+        let speed = wide(h.normal).dot(d);
+        if speed > 0.0 {
+            let t = (h.offset as f64 - wide(h.normal).dot(o)) / speed;
+            if t >= 0.0 && t <= max_t {
+                return Some((t, h.normal));
+            }
+        }
+        return None;
+    }
+    let bounds = shape.compute_aabb(Transform3::IDENTITY);
+    if !bounds.min.is_finite() || !bounds.max.is_finite() {
+        return None;
+    }
+    // Find a point strictly outside the convex shape's AABB along the ray (clamped to max_t).
+    let mut t_far = f64::INFINITY;
+    for (ox, dx, lo, hi) in [
+        (o.x, d.x, bounds.min.x as f64, bounds.max.x as f64),
+        (o.y, d.y, bounds.min.y as f64, bounds.max.y as f64),
+        (o.z, d.z, bounds.min.z as f64, bounds.max.z as f64),
+    ] {
+        if dx > 0.0 {
+            t_far = min_f64(t_far, (hi - ox) / dx);
+        } else if dx < 0.0 {
+            t_far = min_f64(t_far, (lo - ox) / dx);
+        }
+    }
+    let d_len = sqrt(d.norm2());
+    if !t_far.is_finite() || d_len <= 0.0 {
+        return None;
+    }
+    let span = (bounds.max - bounds.min).length() as f64;
+    let margin_t = (span + 1.0) / d_len;
+    let start_t = min_f64(
+        max_t,
+        baryx_foundation::math::max_f64(0.0, t_far) + margin_t,
+    );
+    let end_local = o.add(d.scale(start_t));
+    // If the clamped end point is still strictly inside the solid, the ray never exits within max_t.
+    if point_in_shape_3d(shape, Transform3::IDENTITY, end_local.narrow()) {
+        return None;
+    }
+    let inv_d = d.scale(-1.0);
+    let (inv_t, normal) = match shape {
+        Shape3d::TaperedCapsule(c) => taper(end_local, inv_d, *c)?,
+        Shape3d::Sphere(s) => sphere(end_local.sub(wide(s.center)), inv_d, s.radius)?,
+        Shape3d::Box(b) => {
+            let h = b.half_extents;
+            slabs(
+                end_local,
+                inv_d,
+                [
+                    (Vec3::X, h.x),
+                    (-Vec3::X, h.x),
+                    (Vec3::Y, h.y),
+                    (-Vec3::Y, h.y),
+                    (Vec3::Z, h.z),
+                    (-Vec3::Z, h.z),
+                ],
+            )?
+        }
+        Shape3d::Capsule(c) => capsule(end_local, inv_d, c.a, c.b, c.radius)?,
+        Shape3d::Cylinder(c) => cylinder_hit(end_local, inv_d, *c)?,
+        Shape3d::ConvexHull(h) => hull_hit(end_local, inv_d, h)?,
+        _ => return None,
+    };
+    let exit_t = start_t - inv_t;
+    (exit_t >= 0.0 && exit_t <= max_t).then_some((exit_t, normal))
 }
 type Hit = Option<(f64, Vec3)>;
 fn keep(best: &mut Hit, candidate: Hit) {

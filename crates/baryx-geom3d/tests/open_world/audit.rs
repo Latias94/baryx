@@ -281,16 +281,22 @@ fn scaled_triangle_altitude() {
         a + V::new(0.015625, 0.018, 0.),
     ]);
     assert!(ScaledShape3d::try_new(m, V::splat(1.)).is_ok());
+    // Valid non-degenerate sub-5mm bevel triangles remain supported (no artificial 5mm rejection).
     let thin = triangle([
         a,
         a + V::new(0.03125, 0.0625, 0.),
         a + V::new(0.015625, 0.022, 0.),
     ]);
-    assert!(ScaledShape3d::try_new(thin, V::splat(1.)).is_err());
-    // The true altitude is about 0.00445. Rounding the foot first gives 0.0078125.
+    assert!(ScaledShape3d::try_new(thin, V::splat(1.)).is_ok());
     let a = V::new(200000., 65536., 0.);
     let thin = triangle([a, a + V::new(0.109375, 0.0078125, 0.), a + V::X * 0.0625]);
-    assert!(ScaledShape3d::try_new(thin, V::splat(1.)).is_err());
+    assert!(ScaledShape3d::try_new(thin, V::splat(1.)).is_ok());
+    // Truly collapsed zero-area scaled triangles are still rejected.
+    let tiny = triangle([V::ZERO, V::new(1e-17, 0., 0.), V::new(0., 1e-17, 0.)]);
+    assert!(matches!(
+        ScaledShape3d::try_new(tiny, V::splat(1e-4)),
+        Err(baryx_foundation::error::PhysicsError::DegenerateShape)
+    ));
 }
 #[test]
 fn scaled_mesh_encloses_vertices() {

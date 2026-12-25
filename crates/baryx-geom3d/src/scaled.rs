@@ -1,8 +1,8 @@
 //! Immutable local diagonal scaling. Baryx owns reflection and winding reversal.
-use crate::precision::{Vector64, closest_segment, wide};
+use crate::precision::{Vector64, sqrt};
 use crate::{
-    Box3d, Capsule3d, Cylinder3d, HeightField3d, MIN_SHAPE_THICKNESS_3D, Manifold3d,
-    MassProperties3d, Shape3d, ShapeCastHit3d, ShapeRayHit3d, Sphere3d, TriMesh3d, cast_shape_3d,
+    Box3d, Capsule3d, Cylinder3d, HalfSpace3d, HeightField3d, Manifold3d, MassProperties3d,
+    Shape3d, ShapeCastHit3d, ShapeRayHit3d, Sphere3d, TriMesh3d, cast_shape_3d,
     cast_shape_heightfield_3d, collide_shape_3d, collide_shape_heightfield_3d,
     raycast_heightfield_3d, raycast_shape_3d,
 };
@@ -10,7 +10,7 @@ use alloc::{sync::Arc, vec::Vec};
 use baryx_foundation::{
     bvh::Ray3d,
     error::PhysicsError::{self, *},
-    math::{Aabb3, Transform3, Vec3},
+    math::{Aabb3, DVec3, Transform3, Vec3, max_f32},
     simd::SimdMode,
 };
 fn check(s: Vec3) -> Result<(), PhysicsError> {
@@ -26,14 +26,35 @@ fn check(s: Vec3) -> Result<(), PhysicsError> {
 fn odd(s: Vec3) -> bool {
     (s.x < 0.) ^ (s.y < 0.) ^ (s.z < 0.)
 }
+/// Matches Jolt's `cScaleToleranceSq = 1e-8` relative axis agreement.
+fn near_equal_scale(a: f32, b: f32) -> bool {
+    let d = a - b;
+    let m = max_f32(a, b);
+    d * d <= 1.0e-8 * m * m
+}
 fn uniform(s: Vec3) -> bool {
     let a = s.abs();
-    a.x == a.y && a.y == a.z
+    near_equal_scale(a.x, a.y) && near_equal_scale(a.y, a.z) && near_equal_scale(a.x, a.z)
+}
+fn uniform_xz(s: Vec3) -> bool {
+    let a = s.abs();
+    near_equal_scale(a.x, a.z)
+}
+fn uniform_radius_scale(s: Vec3) -> f32 {
+    if s.x == s.y && s.y == s.z {
+        s.x
+    } else {
+        (s.x + s.y + s.z) * (1.0 / 3.0)
+    }
+}
+fn xz_radius_scale(s: Vec3) -> f32 {
+    if s.x == s.z { s.x } else { (s.x + s.z) * 0.5 }
 }
 /// Bakes an exact transformed solid or surface once. Face construction from scaled
 /// vertices implements the normalized inverse-transpose normal transform. Spheres,
-/// capsules and rounded hulls require uniform absolute scale. Cylinders require
-/// matching X and Z magnitudes. No ellipsoid approximation is used.
+/// capsules and rounded hulls require uniform absolute scale (within `1e-8` squared
+/// relative tolerance). Cylinders require matching X and Z magnitudes. Nested scaled
+/// shapes and half-spaces compose cleanly. No ellipsoid approximation is used.
 #[derive(Clone, Debug)]
 pub struct ScaledShape3d {
     shape: Shape3d,
@@ -44,66 +65,91 @@ impl ScaledShape3d {
     pub fn try_new(shape: Shape3d, scale: Vec3) -> Result<Self, PhysicsError> {
         check(scale)?;
         shape.validate()?;
+        if let Shape3d::Scaled(inner) = shape {
+            let combined = Vec3::new(
+                inner.scale.x * scale.x,
+                inner.scale.y * scale.y,
+                inner.scale.z * scale.z,
+            )
+            .flush_subnormal();
+            check(combined)?;
+            let baked = Self::try_new(inner.shape.clone(), scale)?;
+            return Self::finish_baked(baked.shape, combined);
+        }
         let s = scale.abs();
         let mul =
             |p: Vec3| Vec3::new(p.x * scale.x, p.y * scale.y, p.z * scale.z).flush_subnormal();
-        let shape =
-            match shape {
-                Shape3d::TaperedCapsule(c) if uniform(scale) => {
-                    Shape3d::TaperedCapsule(crate::TaperedCapsule3d::try_new(
-                        mul(c.a),
-                        mul(c.b),
-                        c.radius_a * s.x,
-                        c.radius_b * s.x,
-                    )?)
+        let shape = match shape {
+            Shape3d::HalfSpace(h) => {
+                // x' = S x => n · (S^-1 x') <= offset => (S^-1 n) · x' <= offset.
+                let inv_t = DVec3::new(
+                    h.normal.x as f64 / scale.x as f64,
+                    h.normal.y as f64 / scale.y as f64,
+                    h.normal.z as f64 / scale.z as f64,
+                );
+                let len = sqrt(inv_t.norm2());
+                if !len.is_finite() || len <= 0.0 {
+                    return Err(DegenerateShape);
                 }
-                Shape3d::Sphere(c) if uniform(scale) => {
-                    Shape3d::Sphere(Sphere3d::try_new_at(mul(c.center), c.radius * s.x)?)
-                }
-                Shape3d::Box(b) => Shape3d::Box(Box3d::try_new(mul(b.half_extents).abs())?),
-                Shape3d::Capsule(c) if uniform(scale) => Shape3d::Capsule(
-                    Capsule3d::try_from_segment(mul(c.a), mul(c.b), c.radius * s.x)?,
-                ),
-                Shape3d::Cylinder(c) if s.x == s.z => {
-                    Shape3d::Cylinder(Cylinder3d::try_new(c.half_height * s.y, c.radius * s.x)?)
-                }
-                Shape3d::ConvexHull(h) if h.radius() == 0. || uniform(scale) => {
-                    let v: Vec<_> = h.vertices().iter().copied().map(mul).collect();
-                    Shape3d::ConvexHull(Arc::new(h.scaled(v, h.radius() * s.x, odd(scale))?))
-                }
-                Shape3d::HeightField(h) => Shape3d::HeightField(Arc::new(h.scaled(scale)?)),
-                Shape3d::Voxels(v) => Shape3d::Voxels(Arc::new(v.scaled(scale)?)),
-                Shape3d::TriMesh(m) => {
-                    let v: Vec<_> = m.vertices().iter().copied().map(mul).collect();
-                    let mut ids = m.indices().to_vec();
-                    let mut ghosts: Vec<_> = m.ghosts.iter().map(|t| t.map(mul)).collect();
-                    if odd(scale) {
-                        for t in &mut ids {
-                            t.swap(1, 2)
-                        }
-                        for g in &mut ghosts {
-                            g.swap(1, 2)
-                        }
+                let offset = (h.offset as f64 / len) as f32;
+                let normal = inv_t.scale(1.0 / len).narrow();
+                Shape3d::HalfSpace(HalfSpace3d::try_new(normal, offset)?)
+            }
+            Shape3d::TaperedCapsule(c) if uniform(scale) => {
+                let rs = uniform_radius_scale(s);
+                Shape3d::TaperedCapsule(crate::TaperedCapsule3d::try_new(
+                    mul(c.a),
+                    mul(c.b),
+                    c.radius_a * rs,
+                    c.radius_b * rs,
+                )?)
+            }
+            Shape3d::Sphere(c) if uniform(scale) => {
+                let rs = uniform_radius_scale(s);
+                Shape3d::Sphere(Sphere3d::try_new_at(mul(c.center), c.radius * rs)?)
+            }
+            Shape3d::Box(b) => Shape3d::Box(Box3d::try_new(mul(b.half_extents).abs())?),
+            Shape3d::Capsule(c) if uniform(scale) => {
+                let rs = uniform_radius_scale(s);
+                Shape3d::Capsule(Capsule3d::try_from_segment(
+                    mul(c.a),
+                    mul(c.b),
+                    c.radius * rs,
+                )?)
+            }
+            Shape3d::Cylinder(c) if uniform_xz(scale) => {
+                let r_xz = xz_radius_scale(s);
+                Shape3d::Cylinder(Cylinder3d::try_new(c.half_height * s.y, c.radius * r_xz)?)
+            }
+            Shape3d::ConvexHull(h) if h.radius() == 0. || uniform(scale) => {
+                let rs = uniform_radius_scale(s);
+                let v: Vec<_> = h.vertices().iter().copied().map(mul).collect();
+                Shape3d::ConvexHull(Arc::new(h.scaled(v, h.radius() * rs, odd(scale))?))
+            }
+            Shape3d::HeightField(h) => Shape3d::HeightField(Arc::new(h.scaled(scale)?)),
+            Shape3d::Voxels(v) => Shape3d::Voxels(Arc::new(v.scaled(scale)?)),
+            Shape3d::TriMesh(m) => {
+                let v: Vec<_> = m.vertices().iter().copied().map(mul).collect();
+                let mut ids = m.indices().to_vec();
+                let mut ghosts: Vec<_> = m.ghosts.iter().map(|t| t.map(mul)).collect();
+                if odd(scale) {
+                    for t in &mut ids {
+                        t.swap(1, 2)
                     }
-                    for t in &ids {
-                        let [a, b, c] = t.map(|i| v[i as usize]);
-                        for (p, q, r) in [(a, b, c), (b, c, a), (c, a, b)] {
-                            let segment = closest_segment(wide(q), wide(r), wide(p));
-                            let min = MIN_SHAPE_THICKNESS_3D as f64;
-                            if wide(p).sub(segment).norm2() < min * min {
-                                return Err(DegenerateShape);
-                            }
-                        }
+                    for g in &mut ghosts {
+                        g.swap(1, 2)
                     }
-                    let mut baked = TriMesh3d::try_new_with_ghost_halo(v, ids, ghosts)?;
-                    if baked.indices().len() != m.indices().len() {
-                        return Err(DegenerateShape);
-                    }
-                    baked.originals.clone_from(&m.originals);
-                    Shape3d::TriMesh(Arc::new(baked))
                 }
-                _ => return Err(InvalidParameter),
-            };
+                let mut baked = TriMesh3d::try_new_with_ghost_halo(v, ids, ghosts)?;
+                if baked.indices().len() != m.indices().len() {
+                    return Err(DegenerateShape);
+                }
+                baked.originals.clone_from(&m.originals);
+                baked = baked.with_back_face_mode(m.back_face_mode());
+                Shape3d::TriMesh(Arc::new(baked))
+            }
+            _ => return Err(InvalidParameter),
+        };
         Self::finish_baked(shape, scale)
     }
     /// Constructs a scaled shape directly from already-baked local geometry and
@@ -111,21 +157,25 @@ impl ScaledShape3d {
     pub fn from_baked(shape: Shape3d, scale: Vec3) -> Result<Self, PhysicsError> {
         check(scale)?;
         shape.validate()?;
-        let s = scale.abs();
         match &shape {
             Shape3d::Sphere(_) | Shape3d::Capsule(_) | Shape3d::TaperedCapsule(_)
                 if uniform(scale) => {}
-            Shape3d::Box(_)
+            Shape3d::HalfSpace(_)
+            | Shape3d::Box(_)
             | Shape3d::HeightField(_)
             | Shape3d::Voxels(_)
             | Shape3d::TriMesh(_) => {}
-            Shape3d::Cylinder(_) if s.x == s.z => {}
+            Shape3d::Cylinder(_) if uniform_xz(scale) => {}
             Shape3d::ConvexHull(h) if h.radius() == 0. || uniform(scale) => {}
             _ => return Err(InvalidParameter),
         }
         Self::finish_baked(shape, scale)
     }
     fn finish_baked(shape: Shape3d, scale: Vec3) -> Result<Self, PhysicsError> {
+        if matches!(shape, Shape3d::HalfSpace(_)) {
+            shape.validate()?;
+            return Ok(Self { shape, scale });
+        }
         let b = shape.compute_aabb(Transform3::default());
         if !b.min.is_finite() || !b.max.is_finite() || !(b.max - b.min).length_squared().is_finite()
         {

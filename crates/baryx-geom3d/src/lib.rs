@@ -65,9 +65,11 @@ pub use heightfield::*;
 pub use hull::{ConvexHull3d, HullFace, HullHalfEdge, Plane3};
 pub use manifold::{
     FeatureId3d, Manifold3d, ManifoldPoint3d, collide_shape_trimesh_3d, collide_shapes_3d,
-    collide_surface_3d,
+    collide_shapes_3d_with_options, collide_surface_3d, collide_surface_3d_with_options,
 };
-pub use query::{ShapeRayHit3d, point_in_shape_3d, raycast_shape_3d};
+pub use query::{
+    ShapeRayHit3d, point_in_shape_3d, raycast_shape_3d, raycast_shape_3d_with_options,
+};
 pub use scaled::*;
 pub use shape::*;
 pub use submerged::{FluidPlane3d, SubmergedVolume3d, submerged_volume_3d};

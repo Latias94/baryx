@@ -104,6 +104,8 @@ pub struct UnifiedRayHit3d<P = Vec3> {
     pub normal: Vec3,
     /// Origin belongs to the solid, including its boundary.
     pub started_inside: bool,
+    /// True when the ray struck the reverse side of a surface or exited a convex solid.
+    pub back_face: bool,
     /// Collider identity, including link callback handles.
     pub shape_id: ShapeId,
     /// Collider metadata.
@@ -174,27 +176,41 @@ impl<P: WorldPos3> World3dCore<P> {
         filter: impl Into<QueryFilter3d>,
     ) -> Res<Option<UnifiedRayHit3d<P>>> {
         let f = filter.into();
-        let mut best = None;
-        let mut record = |h: UnifiedRayHit3d<P>| {
-            if best.as_ref().is_none_or(|old: &UnifiedRayHit3d<P>| {
-                (h.t, h.target, h.shape_id) < (old.t, old.target, old.shape_id)
-            }) {
-                best = Some(h);
+        let mut best: Option<UnifiedRayHit3d<P>> = None;
+        fn record_unified<P: WorldPos3>(
+            best: &mut Option<UnifiedRayHit3d<P>>,
+            h: UnifiedRayHit3d<P>,
+        ) {
+            if best
+                .as_ref()
+                .is_none_or(|old| (h.t, h.target, h.shape_id) < (old.t, old.target, old.shape_id))
+            {
+                *best = Some(h);
             }
-        };
-        self.cast_ray_f64_with_collector(origin, dir, max_t, f, |h| {
-            record(UnifiedRayHit3d {
-                target: QueryTarget3d::RigidBody(h.body_id),
-                t: h.t,
-                point: h.point,
-                normal: h.normal,
-                started_inside: h.started_inside,
-                shape_id: h.shape_id,
-                user_data: h.user_data,
-            });
-            true
+        }
+        self.cast_ray_f64_with_control(origin, dir, max_t, f, |h| {
+            record_unified(
+                &mut best,
+                UnifiedRayHit3d {
+                    target: QueryTarget3d::RigidBody(h.body_id),
+                    t: h.t,
+                    point: h.point,
+                    normal: h.normal,
+                    started_inside: h.started_inside,
+                    back_face: h.back_face,
+                    shape_id: h.shape_id,
+                    user_data: h.user_data,
+                },
+            );
+            CastControl3d::Clip(h.t)
         })?;
+        let ray_opts = RayCastOptions3d {
+            back_face_mode: f.back_face_mode,
+            treat_convex_as_solid: f.treat_convex_as_solid,
+        };
+        let fallback_normal = -query::dir_unit(dir);
         self.filtered_links(origin, f, |id, c, tf, relative| {
+            let cur_limit = best.map_or(max_t, |old| old.t);
             let target = QueryTarget3d::ArticulationLink(id);
             let local = Transform3 {
                 p: Vec3::ZERO,
@@ -207,37 +223,69 @@ impl<P: WorldPos3> World3dCore<P> {
                 _ => None,
             };
             let bounds = exact.unwrap_or_else(|| c.desc.shape.compute_aabb(local));
-            let Some((entry, n)) = query::slab_entry(DVec3::ZERO, dir, max_t, relative, bounds)
+            let Some((entry, enter_n, exit, exit_n, inside)) =
+                query::slab_interval(DVec3::ZERO, dir, cur_limit, relative, bounds)
             else {
                 return;
             };
             if exact.is_some() {
-                let t = entry;
-                record(UnifiedRayHit3d {
-                    target,
-                    t,
-                    point: P::from_dvec3(origin + dir.to_dvec3() * t),
-                    normal: if n == Vec3::ZERO {
-                        -dir.normalize_or_zero()
+                let (t, normal, started_inside, back_face) = if inside {
+                    if f.treat_convex_as_solid {
+                        (
+                            0.0,
+                            if enter_n == Vec3::ZERO {
+                                fallback_normal
+                            } else {
+                                enter_n
+                            },
+                            true,
+                            false,
+                        )
+                    } else if exit <= cur_limit {
+                        (exit, exit_n, false, true)
                     } else {
-                        n
+                        return;
+                    }
+                } else {
+                    (
+                        entry,
+                        if enter_n == Vec3::ZERO {
+                            fallback_normal
+                        } else {
+                            enter_n
+                        },
+                        false,
+                        false,
+                    )
+                };
+                record_unified(
+                    &mut best,
+                    UnifiedRayHit3d {
+                        target,
+                        t,
+                        point: P::from_dvec3(origin + dir.to_dvec3() * t),
+                        normal,
+                        started_inside,
+                        back_face,
+                        shape_id: c.id,
+                        user_data: c.desc.user_data,
                     },
-                    started_inside: t == 0.,
-                    shape_id: c.id,
-                    user_data: c.desc.user_data,
-                });
+                );
                 return;
             }
             // Back off in the local frame only after the exact range test.
             let span = bounds.max - bounds.min;
             let radius = max_f32(span.x, max_f32(span.y, span.z));
             let speed = dir.abs();
-            let offset = max_f64(
-                0.,
-                entry
-                    - f64::from(radius * (16. * f32::EPSILON))
-                        / f64::from(max_f32(speed.x, max_f32(speed.y, speed.z))),
-            );
+            let max_speed = max_f32(speed.x, max_f32(speed.y, speed.z));
+            let offset = if inside {
+                0.0
+            } else {
+                max_f64(
+                    0.,
+                    entry - f64::from(radius * (16. * f32::EPSILON)) / f64::from(max_speed),
+                )
+            };
             let along = |t| {
                 DVec3::new(
                     f64::from(dir.x) * t,
@@ -248,30 +296,39 @@ impl<P: WorldPos3> World3dCore<P> {
             let ray = Ray3d {
                 origin: along(offset).sub_to_f32(relative),
                 dir,
-                max_t: min_f32(((max_t - offset) as f32).next_up(), f32::MAX),
+                max_t: min_f32(((cur_limit - offset) as f32).next_up(), f32::MAX),
             };
-            if let Some(h) =
-                geom::raycast_shape_3d(&c.desc.shape, local, ray, self.s.config.simd_mode)
-            {
+            if let Some(h) = geom::raycast_shape_3d_with_options(
+                &c.desc.shape,
+                local,
+                ray,
+                ray_opts,
+                self.s.config.simd_mode,
+            ) {
                 let t = offset + f64::from(h.t);
-                if t > max_t {
+                if t > cur_limit {
                     return;
                 }
                 let d = along(t);
-                record(UnifiedRayHit3d {
-                    target,
-                    t,
-                    point: P::from_dvec3(DVec3::new(
-                        origin.x + d.x,
-                        origin.y + d.y,
-                        origin.z + d.z,
-                    )),
-                    normal: h.normal,
-                    started_inside: t == 0.
-                        && geom::point_in_shape_3d(&c.desc.shape, local, ray.origin),
-                    shape_id: c.id,
-                    user_data: c.desc.user_data,
-                });
+                record_unified(
+                    &mut best,
+                    UnifiedRayHit3d {
+                        target,
+                        t,
+                        point: P::from_dvec3(DVec3::new(
+                            origin.x + d.x,
+                            origin.y + d.y,
+                            origin.z + d.z,
+                        )),
+                        normal: h.normal,
+                        started_inside: f.treat_convex_as_solid
+                            && t == 0.
+                            && geom::point_in_shape_3d(&c.desc.shape, local, ray.origin),
+                        back_face: h.back_face,
+                        shape_id: c.id,
+                        user_data: c.desc.user_data,
+                    },
+                );
             }
         })?;
         Ok(best)

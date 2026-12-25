@@ -1,16 +1,17 @@
 //! Indexed triangle surfaces with baked active edges and a local-space BVH4.
-use crate::precision::{Vector64, wide};
+use crate::BackFaceMode;
+use crate::precision::{Vector64, sqrt, wide};
 use alloc::{sync::Arc, vec, vec::Vec};
 mod qbvh;
 mod ray;
 use baryx_foundation::{
     bvh::{Bvh4Leaf3d, Bvh4Tree3d, CHILD_INDEX_MASK, CollisionFilter},
     error::PhysicsError,
-    math::{Aabb3, DVec3, Vec3, acos, clamp_f32},
+    math::{Aabb3, DVec3, Vec3, acos, clamp_f32, min_f64, sin_cos},
 };
 pub use qbvh::MeshCandidateCache3d;
 
-/// Immutable two-sided triangle soup. Indices and leaf IDs refer to the compacted triangles.
+/// Immutable triangle soup with baked active edges, vertex-cone adjacency, and a local BVH4.
 #[derive(Clone, Debug)]
 pub struct TriMesh3d {
     vertices: Vec<Vec3>,
@@ -19,6 +20,7 @@ pub struct TriMesh3d {
     edge_angles: Vec<[i8; 3]>,
     bvh: Bvh4Tree3d,
     accel: Arc<qbvh::Accel>,
+    back_face_mode: BackFaceMode,
     pub(crate) originals: Vec<u32>,
     pub(crate) ghosts: Vec<[Vec3; 3]>,
 }
@@ -27,9 +29,10 @@ impl TriMesh3d {
     pub fn try_new(vertices: Vec<Vec3>, indices: Vec<[u32; 3]>) -> Result<Self, PhysicsError> {
         Self::try_new_with_ghost_halo(vertices, indices, Vec::new())
     }
-    /// Bakes oppositely wound neighbors sharing exact local endpoint coordinates.
-    /// Ghost faces participate only in adjacency. At non-manifold edges the largest
-    /// normal dot product wins, with real faces then input order breaking ties.
+    /// Bakes oppositely wound neighbors sharing local endpoint coordinates (including UV-split
+    /// duplicate vertices within quantized weld tolerance). Ghost faces participate only in
+    /// adjacency. At non-manifold edges the largest normal dot product wins, with real faces
+    /// then input order breaking ties.
     pub fn try_new_with_ghost_halo(
         mut vertices: Vec<Vec3>,
         mut indices: Vec<[u32; 3]>,
@@ -67,9 +70,9 @@ impl TriMesh3d {
         }
         let mut normals = Vec::new();
         let mut leaves = Vec::new();
-        let mut edges = Vec::new();
         let mut originals = Vec::new();
         let mut next_id = 0;
+        let mut min_edge_sq = f64::INFINITY;
         indices.retain(|&ids| {
             let original = next_id;
             next_id += 1;
@@ -77,6 +80,12 @@ impl TriMesh3d {
             let normal = triangle_normal([a, b, c]);
             if normal == Vec3::ZERO {
                 return false;
+            }
+            for (p, q) in [(a, b), (b, c), (c, a)] {
+                let d2 = wide(q).sub(wide(p)).norm2();
+                if d2 > 0.0 {
+                    min_edge_sq = min_f64(min_edge_sq, d2);
+                }
             }
             let tri = normals.len();
             normals.push(normal);
@@ -87,10 +96,6 @@ impl TriMesh3d {
                 tie_key: tri as u64,
                 filter: CollisionFilter::ALL,
             });
-            for e in 0..3 {
-                let (u, v) = (ids[e], ids[(e + 1) % 3]);
-                edges.push(((u.min(v), u.max(v)), tri, e, u < v))
-            }
             true
         });
         if normals.is_empty() {
@@ -99,11 +104,66 @@ impl TriMesh3d {
         if normals.iter().any(|n| !n.is_finite()) {
             return Err(PhysicsError::NonFinite);
         }
+        // Coordinate-keyed spatial vertex clustering welds UV/normal-split duplicate vertices
+        // for edge adjacency without mutating the caller's vertex or index buffers.
+        let weld_tol = if min_edge_sq.is_finite() {
+            min_f64(1.0e-5, 1.0e-4 * sqrt(min_edge_sq))
+        } else {
+            0.0
+        };
+        let weld_tol_sq = weld_tol * weld_tol;
+        let mut order: Vec<u32> = (0..vertices.len() as u32).collect();
+        order.sort_unstable_by(|&a, &b| {
+            let va = vertices[a as usize];
+            let vb = vertices[b as usize];
+            (va.x + 0.0)
+                .total_cmp(&(vb.x + 0.0))
+                .then((va.y + 0.0).total_cmp(&(vb.y + 0.0)))
+                .then((va.z + 0.0).total_cmp(&(vb.z + 0.0)))
+                .then(a.cmp(&b))
+        });
+        let mut canon = vec![u32::MAX; vertices.len()];
+        for i in 0..order.len() {
+            let vi = order[i] as usize;
+            if canon[vi] != u32::MAX {
+                continue;
+            }
+            let cid = order[i];
+            canon[vi] = cid;
+            let pi = wide(vertices[vi]);
+            let mut j = i + 1;
+            while j < order.len() {
+                let vj = order[j] as usize;
+                let pj = wide(vertices[vj]);
+                if pj.x - pi.x > weld_tol {
+                    break;
+                }
+                if canon[vj] == u32::MAX && pj.sub(pi).norm2() <= weld_tol_sq {
+                    canon[vj] = cid;
+                }
+                j += 1;
+            }
+        }
+        let mut edges = Vec::with_capacity(indices.len() * 3);
+        for (tri, &ids) in indices.iter().enumerate() {
+            for e in 0..3 {
+                let (u, v) = (ids[e], ids[(e + 1) % 3]);
+                let (cu, cv) = (canon[u as usize], canon[v as usize]);
+                if cu != cv {
+                    edges.push(((cu.min(cv), cu.max(cv)), tri, e, cu < cv, u, v));
+                }
+            }
+        }
         let mut edge_angles = vec![[0; 3]; indices.len()];
         let mut halo = alloc::collections::BTreeMap::new();
-        let key = |v: Vec3| [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()];
+        let key = |v: Vec3| {
+            [
+                (v.x + 0.0).to_bits(),
+                (v.y + 0.0).to_bits(),
+                (v.z + 0.0).to_bits(),
+            ]
+        };
         if !ghosts.is_empty() {
-            // Match endpoints by value without welding distinct real vertex indices.
             for &points in &ghosts {
                 let normal = triangle_normal(points);
                 if normal == Vec3::ZERO {
@@ -120,17 +180,15 @@ impl TriMesh3d {
         }
         edges.sort_unstable();
         for group in edges.chunk_by(|a, b| a.0 == b.0) {
-            for &((a, b), i, e, forward) in group {
-                let dir = vertices[b as usize] - vertices[a as usize];
-                let dir = if forward { dir } else { -dir };
+            for &(_, i, e, forward, u, v) in group {
+                let dir = vertices[v as usize] - vertices[u as usize];
                 // Only oppositely wound neighbors bound an exterior sector. At T-junctions
                 // prefer the shallowest continuation, so a branch cannot activate a flat seam.
                 let mut nearest = -2.0;
                 let local = group
                     .iter()
-                    .filter_map(|&(_, j, _, other)| (forward != other).then_some(j));
-                let (x, y) = if forward { (a, b) } else { (b, a) };
-                let neighbors = halo.get(&(key(vertices[x as usize]), key(vertices[y as usize])));
+                    .filter_map(|&(_, j, _, other, _, _)| (forward != other).then_some(j));
+                let neighbors = halo.get(&(key(vertices[u as usize]), key(vertices[v as usize])));
                 for j in local.chain(neighbors.into_iter().flatten().copied()) {
                     let cos = clamp_f32(normals[i].dot(normals[j]), -1.0, 1.0);
                     if cos <= nearest {
@@ -149,6 +207,7 @@ impl TriMesh3d {
             &indices,
             &normals,
             &edge_angles,
+            &canon,
         ));
         Ok(Self {
             originals,
@@ -159,7 +218,18 @@ impl TriMesh3d {
             edge_angles,
             bvh,
             accel,
+            back_face_mode: BackFaceMode::CollideWithBackFaces,
         })
+    }
+    /// Returns a shallow clone sharing cooked buffers with a different back-face policy.
+    pub fn with_back_face_mode(&self, mode: BackFaceMode) -> Self {
+        let mut copy = self.clone();
+        copy.back_face_mode = mode;
+        copy
+    }
+    /// Default back-face collision policy for this mesh.
+    pub fn back_face_mode(&self) -> BackFaceMode {
+        self.back_face_mode
     }
     /// Original input triangle ordinal before degenerate face removal.
     pub fn original_subshape_id(&self, compacted_tri: u32) -> Option<u32> {
@@ -170,6 +240,7 @@ impl TriMesh3d {
         let mut mesh =
             Self::try_new_with_ghost_halo(self.vertices.clone(), self.indices.clone(), ghosts)?;
         mesh.originals.clone_from(&self.originals);
+        mesh.back_face_mode = self.back_face_mode;
         Ok(mesh)
     }
     /// Non-colliding adjacency supplied at cook time.
@@ -207,13 +278,17 @@ impl TriMesh3d {
     pub(crate) fn triangle(&self, i: usize) -> [Vec3; 3] {
         self.indices[i].map(|id| self.vertices[id as usize])
     }
-    pub(crate) fn face(&self, i: usize) -> SurfaceTriangle {
-        SurfaceTriangle {
-            vertices: self.triangle(i),
-            normal: self.normals[i],
-            angles: self.edge_angles[i],
-            id: self.originals[i],
-        }
+    /// Checks whether a local-space outward contact normal lies inside the Voronoi cone of
+    /// all triangles sharing the canonical vertex of compacted triangle `tri_idx` corner `corner`.
+    pub(crate) fn is_in_vertex_cone(
+        &self,
+        compacted_tri: u32,
+        corner: usize,
+        outward_normal: Vec3,
+        backside: bool,
+    ) -> bool {
+        self.accel
+            .is_in_vertex_cone(self, compacted_tri, corner, outward_normal, backside)
     }
 }
 pub(crate) fn triangle_normal(points: [Vec3; 3]) -> Vec3 {
@@ -242,7 +317,7 @@ pub(crate) fn area_vector(points: [Vec3; 3]) -> DVec3 {
 pub(crate) fn dihedral(a: Vec3, b: Vec3, dir: Vec3) -> i8 {
     let cos = clamp_f32(a.dot(b), -1.0, 1.0);
     let turn = wide(a).cross(wide(b)).dot(wide(dir));
-    if cos >= 0.996 && turn <= 0. {
+    if cos >= 0.996 {
         -1
     } else if cos <= -0.999848 {
         0
@@ -251,12 +326,19 @@ pub(crate) fn dihedral(a: Vec3, b: Vec3, dir: Vec3) -> i8 {
         if turn < 0.0 { -angle } else { angle }
     }
 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum EdgeFilterResult {
+    Keep,
+    SnapToFace,
+    Skip,
+}
 #[derive(Clone, Copy, Default)]
 pub(crate) struct SurfaceTriangle {
     pub vertices: [Vec3; 3],
     pub normal: Vec3,
     pub angles: [i8; 3],
     pub id: u32,
+    pub tri_idx: u32,
 }
 impl SurfaceTriangle {
     fn barycentric(&self, p: Vec3) -> [f64; 3] {
@@ -269,37 +351,97 @@ impl SurfaceTriangle {
     pub(crate) fn contains_projection(&self, p: Vec3) -> bool {
         self.barycentric(p).iter().all(|&w| w >= -1.0e-6)
     }
-    // A vertex with any active incident edge remains active. Only folds reverse
-    // their classification on the back side, never boundaries or smooth seams.
-    pub(crate) fn on_inactive_edge(&self, p: Vec3, backside: bool) -> bool {
-        let mut active_mask = 0;
-        for (edge, code) in self.angles.into_iter().enumerate() {
-            if code != -1 && (if backside { code <= 0 } else { code >= 0 }) {
-                active_mask |= 1 << edge;
-            }
-        }
-        if active_mask == 0b111 {
-            return false;
-        }
+    /// Returns the corner index (`0..3`) if `p` lies within vertex tolerance of a triangle vertex.
+    pub(crate) fn vertex_corner(&self, p: Vec3) -> Option<usize> {
         let [u, v, w] = self.barycentric(p);
+        const ONE_MINUS_EPS: f64 = 1.0 - 1.0e-4;
+        if u > ONE_MINUS_EPS {
+            Some(0)
+        } else if v > ONE_MINUS_EPS {
+            Some(1)
+        } else if w > ONE_MINUS_EPS {
+            Some(2)
+        } else {
+            None
+        }
+    }
+    /// Classifies an outward contact normal (triangle-to-body, in triangle local space) against
+    /// this triangle's baked edge dihedrals and vertex Voronoi cones.
+    pub(crate) fn classify_contact_normal(
+        &self,
+        p: Vec3,
+        outward_normal: Vec3,
+        backside: bool,
+    ) -> EdgeFilterResult {
         const EPS: f64 = 1.0e-4;
         const ONE_MINUS_EPS: f64 = 1.0 - EPS;
-        let colliding_mask = if u > ONE_MINUS_EPS {
-            0b101
+        const NEIGHBOR_TOL: f32 = 0.0175; // ~1 degree (Box3D B3_NEIGHBOR_TOLERANCE)
+
+        let [u, v, w] = self.barycentric(p);
+        let (edges, edge_count) = if u > ONE_MINUS_EPS {
+            ([0usize, 2], 2)
         } else if v > ONE_MINUS_EPS {
-            0b011
+            ([1usize, 0], 2)
         } else if w > ONE_MINUS_EPS {
-            0b110
+            ([2usize, 1], 2)
         } else if u < EPS {
-            0b010
+            ([1usize, 0], 1)
         } else if v < EPS {
-            0b100
+            ([2usize, 0], 1)
         } else if w < EPS {
-            0b001
+            ([0usize, 0], 1)
         } else {
-            return false;
+            return EdgeFilterResult::Keep;
         };
-        (active_mask & colliding_mask) == 0
+
+        let n_face = if backside { -self.normal } else { self.normal };
+        let mut any_active = false;
+        let mut violated_convex = false;
+        let mut violated_inactive = false;
+
+        for &e in &edges[..edge_count] {
+            let code = self.angles[e];
+            let eff = if code == 0 || code == -1 {
+                code
+            } else if backside {
+                -code
+            } else {
+                code
+            };
+            let raw_edge = (self.vertices[(e + 1) % 3] - self.vertices[e]).normalize_or_zero();
+            if raw_edge == Vec3::ZERO {
+                continue;
+            }
+            let d_edge = if backside { -raw_edge } else { raw_edge };
+            let out_in_plane = d_edge.cross(n_face);
+
+            if eff == 0 {
+                // Open boundary or back-to-back fold: unrestricted active edge.
+                any_active = true;
+            } else if eff < 0 {
+                // Smooth seam (-1) or concave fold (< -1).
+                if edge_count == 1 || outward_normal.dot(out_in_plane) > NEIGHBOR_TOL {
+                    violated_inactive = true;
+                }
+            } else {
+                // Active convex fold: reconstruct neighbor tangent from stored dihedral magnitude.
+                any_active = true;
+                let theta = (eff as f32) * (core::f32::consts::PI / 126.0);
+                let (sin_t, cos_t) = sin_cos(theta);
+                let t_neighbor = out_in_plane * cos_t - n_face * sin_t;
+                if outward_normal.dot(t_neighbor) > NEIGHBOR_TOL {
+                    violated_convex = true;
+                }
+            }
+        }
+
+        if !any_active || violated_inactive {
+            EdgeFilterResult::SnapToFace
+        } else if violated_convex {
+            EdgeFilterResult::Skip
+        } else {
+            EdgeFilterResult::Keep
+        }
     }
 }
 #[cfg(test)]

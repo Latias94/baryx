@@ -43,7 +43,8 @@ fn scaled_shapes_and_surface_rejection() {
             .unwrap()
             .into(),
     );
-    assert!(ScaledShape3d::try_new(scaled.clone(), Vec3::splat(1.)).is_err());
+    let nested = ScaledShape3d::try_new(scaled.clone(), Vec3::splat(2.)).unwrap();
+    assert_eq!(nested.scale(), Vec3::new(2., 4., 6.));
     let id = w.attach_shape(b, ShapeDesc3d::new(scaled)).unwrap();
     assert!((w.inverse_mass_at_point(b, Vec3::ZERO, Vec3::X).unwrap() - 1. / 6.).abs() < 1e-6);
     assert_eq!(
@@ -846,8 +847,32 @@ fn reverse_grid_contact_reports_initial_overlap() {
         ShapeDesc3d::new(Shape3d::HeightField(grid().into())),
     );
     let mut out = Vec::new();
+    // Default HeightField3d uses IgnoreBackFaces: straddling bodies recover upward, fully-behind cull.
     w.collide_shape(&ball().shape, at(-0.49), 0., ALL, &mut out)
         .unwrap();
+    assert!(!out.is_empty());
+    assert!(
+        out.iter()
+            .all(|h| !h.back_face && h.contact_normal.y > 0.99)
+    );
+    w.collide_shape(&ball().shape, at(-0.6), 0., ALL, &mut out)
+        .unwrap();
+    assert!(out.is_empty());
+    // Explicit two-sided mode still reports reverse-side initial overlap.
+    let mut scratch = ContactCollector3d::default();
+    w.collide_shape_with_options(
+        &ball().shape,
+        at(-0.49),
+        0.,
+        ALL,
+        ShapeQueryOptions3d {
+            back_face_mode: Some(BackFaceMode::CollideWithBackFaces),
+            ..Default::default()
+        },
+        &mut scratch,
+        &mut out,
+    )
+    .unwrap();
     assert!(!out.is_empty());
     assert!(
         out.iter()

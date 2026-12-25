@@ -1,12 +1,14 @@
 //! Runtime-only acceleration. V1 keeps the original SAH tree and compact IDs.
 use super::{SurfaceTriangle, TriMesh3d};
+use crate::precision::{Vector64, closest_segment, wide};
 use alloc::{
     sync::{Arc, Weak},
+    vec,
     vec::Vec,
 };
 use baryx_foundation::{
     bvh::{Bvh4Tree3d, CollisionFilter},
-    math::{Aabb3, Vec3},
+    math::{Aabb3, DVec3, Vec3, max_f64},
     simd::{Simd4, Simd4Dispatch, SimdMode, dispatch_simd4},
 };
 
@@ -42,7 +44,7 @@ impl Packet {
             .each_ref()
             .map(|p| Vec3::new(p[0][l], p[1][l], p[2][l]))
     }
-    fn normal(&self, l: usize) -> Vec3 {
+    pub(super) fn normal(&self, l: usize) -> Vec3 {
         Vec3::new(self.normal[0][l], self.normal[1][l], self.normal[2][l])
     }
     fn overlaps<S: Simd4>(&self, s: S, b: Aabb3, plane: bool) -> u32 {
@@ -84,6 +86,10 @@ pub(super) struct Accel {
     pub packets: Vec<Packet>,
     base: [f32; 3],
     step: [f32; 3],
+    // Runtime CSR vertex-fan index keyed by canonical spatial vertex ID for vertex Voronoi cones.
+    canon: Vec<u32>,
+    fan_offset: Vec<u32>,
+    fan_tris: Vec<u32>,
 }
 impl Accel {
     pub fn build(
@@ -92,6 +98,7 @@ impl Accel {
         indices: &[[u32; 3]],
         normals: &[Vec3],
         angles: &[[i8; 3]],
+        canon: &[u32],
     ) -> Self {
         let root = tree.root_bounds();
         let base = xyz(root.min);
@@ -104,11 +111,36 @@ impl Accel {
             }
         });
         let n = indices.len().div_ceil(4);
+        let mut counts = vec![0u32; vertices.len()];
+        for &tri in indices {
+            for &v in &tri {
+                counts[canon[v as usize] as usize] += 1;
+            }
+        }
+        let mut fan_offset = Vec::with_capacity(vertices.len() + 1);
+        let mut total = 0u32;
+        for &c in &counts {
+            fan_offset.push(total);
+            total += c;
+        }
+        fan_offset.push(total);
+        let mut cursor = fan_offset.clone();
+        let mut fan_tris = vec![0u32; total as usize];
+        for (tri_idx, &tri) in indices.iter().enumerate() {
+            for &v in &tri {
+                let cv = canon[v as usize] as usize;
+                fan_tris[cursor[cv] as usize] = tri_idx as u32;
+                cursor[cv] += 1;
+            }
+        }
         let mut out = Self {
             base,
             step,
             nodes: Vec::with_capacity(n / 3 + 12),
             packets: Vec::with_capacity(n),
+            canon: canon.to_vec(),
+            fan_offset,
+            fan_tris,
         };
         // Both cached and uncached visits are subsequences of this legacy order.
         let mut level = Vec::with_capacity(n);
@@ -195,6 +227,51 @@ impl Accel {
         };
         (decode(node.lo[k]), decode(node.hi[k]))
     }
+    pub fn is_in_vertex_cone(
+        &self,
+        mesh: &TriMesh3d,
+        compacted_tri: u32,
+        corner: usize,
+        outward_normal: Vec3,
+        backside: bool,
+    ) -> bool {
+        const TOL: f32 = 0.0175;
+        const TOL_SQ: f32 = TOL * TOL;
+        let Some(tri_ids) = mesh.indices.get(compacted_tri as usize) else {
+            return true;
+        };
+        let cv = self.canon[tri_ids[corner] as usize] as usize;
+        let start = self.fan_offset[cv] as usize;
+        let end = self.fan_offset[cv + 1] as usize;
+        for &fan_tri in &self.fan_tris[start..end] {
+            let fan_idx = fan_tri as usize;
+            let f_ids = mesh.indices[fan_idx];
+            let Some(k) = (0..3).find(|&c| self.canon[f_ids[c] as usize] as usize == cv) else {
+                continue;
+            };
+            let v_center = mesh.vertices[f_ids[k] as usize];
+            let v_next = mesh.vertices[f_ids[(k + 1) % 3] as usize];
+            let v_prev = mesh.vertices[f_ids[(k + 2) % 3] as usize];
+            for e_vec in [v_next - v_center, v_prev - v_center] {
+                let lean = outward_normal.dot(e_vec);
+                if lean > 0.0 && lean * lean > TOL_SQ * e_vec.length_squared() {
+                    return false;
+                }
+            }
+            let fan_n = if backside {
+                -mesh.normals[fan_idx]
+            } else {
+                mesh.normals[fan_idx]
+            };
+            let prev_edge = (k + 2) % 3;
+            if (mesh.edge_angles[fan_idx][k] == 0 || mesh.edge_angles[fan_idx][prev_edge] == 0)
+                && outward_normal.dot(fan_n) < -TOL
+            {
+                return false;
+            }
+        }
+        true
+    }
     fn visit<S: Simd4>(&self, s: S, b: Aabb3, mut visit: impl FnMut(u32)) {
         let mut stack = [0; STACK];
         stack[0] = (self.nodes.len() - 1) as u32;
@@ -263,6 +340,7 @@ impl<F: FnMut(SurfaceTriangle)> Simd4Dispatch for Query<'_, F> {
                     normal: p.normal(l),
                     angles: p.angles[l],
                     id: mesh.originals[p.ids[l] as usize],
+                    tri_idx: p.ids[l],
                 });
             }
         };
@@ -293,6 +371,143 @@ impl<F: FnMut(SurfaceTriangle)> Simd4Dispatch for Query<'_, F> {
         };
     }
 }
+struct ProjectQuery<'a> {
+    mesh: &'a TriMesh3d,
+    p: DVec3,
+    max_dist_sq: f64,
+}
+impl Simd4Dispatch for ProjectQuery<'_> {
+    type Output = Option<(f64, DVec3, Vec3, u32)>;
+    fn call<S: Simd4>(self, s: S) -> Self::Output {
+        let tree = &self.mesh.accel;
+        if tree.nodes.is_empty() {
+            return None;
+        }
+        let p = self.p;
+        let p_arr = [p.x, p.y, p.z];
+        let mut best_d2 = self.max_dist_sq;
+        let mut best_q = p;
+        let mut best_n = Vec3::Y;
+        let mut best_id = u32::MAX;
+        let mut found = false;
+
+        let mut stack = [(0.0_f64, 0u32); STACK];
+        stack[0] = (0.0, (tree.nodes.len() - 1) as u32);
+        let mut len = 1usize;
+
+        while len != 0 {
+            len -= 1;
+            let (node_d2, id) = stack[len];
+            if node_d2 > best_d2 {
+                continue;
+            }
+            if id & LEAF != 0 {
+                let packet = &tree.packets[(id & !LEAF) as usize];
+                let mut mask = packet.valid;
+                while mask != 0 {
+                    let l = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let verts = packet.vertices(l);
+                    let [a, b, c] = verts.map(wide);
+                    // Tight per-triangle AABB lower bound before exact Voronoi projection.
+                    let bmin = [
+                        baryx_foundation::math::min_f64(
+                            a.x,
+                            baryx_foundation::math::min_f64(b.x, c.x),
+                        ),
+                        baryx_foundation::math::min_f64(
+                            a.y,
+                            baryx_foundation::math::min_f64(b.y, c.y),
+                        ),
+                        baryx_foundation::math::min_f64(
+                            a.z,
+                            baryx_foundation::math::min_f64(b.z, c.z),
+                        ),
+                    ];
+                    let bmax = [
+                        max_f64(a.x, max_f64(b.x, c.x)),
+                        max_f64(a.y, max_f64(b.y, c.y)),
+                        max_f64(a.z, max_f64(b.z, c.z)),
+                    ];
+                    let mut box_d2 = 0.0;
+                    for k in 0..3 {
+                        let d = max_f64(0.0, max_f64(bmin[k] - p_arr[k], p_arr[k] - bmax[k]));
+                        box_d2 += d * d;
+                    }
+                    if box_d2 > best_d2 {
+                        continue;
+                    }
+                    let orig_id = self.mesh.originals[packet.ids[l] as usize];
+                    let face_n = packet.normal(l);
+                    let edges = [(a, b), (b, c), (c, a)];
+                    let area_n = crate::trimesh::area_vector(verts);
+                    let mut test = |q: DVec3| {
+                        let delta = p.sub(q);
+                        let d = delta.norm2();
+                        if d <= best_d2 && (!found || (d, orig_id) < (best_d2, best_id)) {
+                            best_d2 = d;
+                            best_q = q;
+                            best_n = if d == 0.0 { face_n } else { delta.unit() };
+                            best_id = orig_id;
+                            found = true;
+                        }
+                    };
+                    if area_n.norm2() > 0.0
+                        && edges
+                            .iter()
+                            .all(|&(u, v)| v.sub(u).cross(p.sub(u)).dot(area_n) >= 0.0)
+                    {
+                        test(p.sub(area_n.scale(p.sub(a).dot(area_n) / area_n.norm2())));
+                    } else {
+                        for (u, v) in edges {
+                            test(closest_segment(u, v, p));
+                        }
+                    }
+                }
+            } else {
+                let node = &tree.nodes[id as usize];
+                let mut child_d2 = [0.0_f64; 4];
+                let mut lo_arr = [[0.0_f32; 4]; 3];
+                let mut hi_arr = [[0.0_f32; 4]; 3];
+                for k in 0..3 {
+                    let (lo, hi) = tree.slab(s, node, k);
+                    s.store_f32s(lo, &mut lo_arr[k]);
+                    s.store_f32s(hi, &mut hi_arr[k]);
+                }
+                let base = len;
+                for l in 0..4 {
+                    if node.child[l] == EMPTY {
+                        continue;
+                    }
+                    let mut d2 = 0.0;
+                    for k in 0..3 {
+                        let d = max_f64(
+                            0.0,
+                            max_f64(
+                                lo_arr[k][l] as f64 - p_arr[k],
+                                p_arr[k] - hi_arr[k][l] as f64,
+                            ),
+                        );
+                        d2 += d * d;
+                    }
+                    child_d2[l] = d2;
+                    if d2 <= best_d2 {
+                        // Insertion sort farthest-first so nearest child sits on top of the stack.
+                        let mut pos = len;
+                        while pos > base && stack[pos - 1].0 < d2 {
+                            stack[pos] = stack[pos - 1];
+                            pos -= 1;
+                        }
+                        stack[pos] = (d2, node.child[l]);
+                        len += 1;
+                    }
+                }
+                let _ = child_d2;
+            }
+        }
+        found.then_some((best_d2, best_q, best_n, best_id))
+    }
+}
 impl TriMesh3d {
     pub(crate) fn visit_packets(
         &self,
@@ -312,6 +527,22 @@ impl TriMesh3d {
                 emit,
             },
         );
+    }
+    /// Best-first QBVH point projection bounded by `max_dist_sq`, zero allocations.
+    pub(crate) fn project_point_bounded(
+        &self,
+        p: DVec3,
+        max_dist_sq: f64,
+        mode: SimdMode,
+    ) -> Option<(f64, DVec3, Vec3, u32)> {
+        dispatch_simd4(
+            mode,
+            ProjectQuery {
+                mesh: self,
+                p,
+                max_dist_sq,
+            },
+        )
     }
 }
 
