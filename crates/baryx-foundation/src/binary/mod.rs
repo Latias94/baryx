@@ -1,11 +1,13 @@
 //! Deterministic, versioned little-endian framing for world state archives.
 #![warn(missing_docs)]
+pub mod compress;
 pub mod delta;
 mod frame;
 mod limits;
 mod reader;
 pub mod recording;
 mod writer;
+pub use compress::{COMPRESS_MAGIC, compress_block, decompress_block};
 pub use delta::{
     BodyDelta2d, BodyDelta3d, BodyDeltaFlags, DELTA_HEADER_LEN, DELTA_MAGIC, DELTA_SCHEMA_MAJOR,
     DELTA_SCHEMA_MINOR, DeltaFrame2d, DeltaFrame3d, DeltaHeader, DeltaLimits, DeltaPosition2d,
@@ -19,10 +21,17 @@ pub use frame::{
 pub use limits::BinaryLimits;
 pub use reader::BinaryReader;
 pub use recording::{
-    RECORDING_MAGIC, RECORDING_SCHEMA_MAJOR, RECORDING_SCHEMA_MINOR, RecordingArchive,
-    RecordingArchiveRef, RecordingDivergence, RecordingFrame, RecordingFrameRef, RecordingHeader,
-    RecordingLimits, decode_recording, encode_recording, find_first_divergence,
+    ChunkedRecordingDecoder, ChunkedRecordingWriter, DecodedRecording, MAX_RECORDING_DT,
+    MIN_RECORDING_DT, RECORDING_FLAG_COMPRESSED, RECORDING_FLAG_HAS_COMMANDS,
+    RECORDING_FLAG_HAS_PROFILES, RECORDING_MAGIC, RECORDING_SCHEMA_MAJOR, RECORDING_SCHEMA_MINOR,
+    RECORDING_STEP_PROFILE_BYTES, RECORDING_V2_SCHEMA_MAJOR, RECORDING_V2_SCHEMA_MINOR,
+    RecordingArchive, RecordingArchiveRef, RecordingDivergence, RecordingEncodeOptions,
+    RecordingFrame, RecordingFrameRef, RecordingHeader, RecordingLimits, RecordingStepProfile,
+    STREAM_RECORDING_MAGIC, StreamChunkConfig, decode_recording, decode_recording_owned,
+    encode_recording, encode_recording_with_options, find_first_divergence,
 };
+#[cfg(feature = "std")]
+pub use recording::{StreamingRecordingError, StreamingRecordingReader, StreamingRecordingWriter};
 pub use writer::BinaryWriter;
 /// World precision and dimension marker carried by a state frame.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
