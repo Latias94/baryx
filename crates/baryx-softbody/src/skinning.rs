@@ -2,10 +2,10 @@
 
 use crate::{Result, SoftBodyAsset3d, SoftBodyController3d, finite, require, state::is_bit_set};
 use alloc::{vec, vec::Vec};
-use baryx_3d::{Vec3, WorldPos3};
+use baryx_3d::{DVec3, Vec3, WorldPos3};
 use baryx_foundation::{
     hash::CanonicalHasher,
-    math::{clamp_f32, flush_subnormal_f32, max_f32, min_f32, sqrt_f32},
+    math::{clamp_f32, clamp_f64, flush_subnormal_f32, max_f32, min_f32, sqrt_f32, sqrt_f64},
 };
 
 /// Optional per-vertex simulation attribute arrays attached to [`SoftBodyAsset3d`].
@@ -131,37 +131,83 @@ pub struct ClothProxySkinning3d {
 
 impl ClothProxySkinning3d {
     /// Binds each vertex in `render_rest_positions` to the closest rest-pose triangle in
-    /// `asset.faces()`, recording exact barycentric weights and signed normal offset.
+    /// `asset.faces()`, recording affine in-plane barycentric weights (preserving exact rest
+    /// reconstruction for boundary overhang vertices) and signed normal offset.
     pub fn bind(asset: &SoftBodyAsset3d, render_rest_positions: &[Vec3]) -> Result<Self> {
         require(!asset.faces.is_empty())?;
         let mut bindings = Vec::with_capacity(render_rest_positions.len());
         for &rp in render_rest_positions {
             finite(rp.is_finite())?;
-            let mut best_d2 = f32::INFINITY;
-            let mut best = ClothRenderBinding3d {
-                face_index: 0,
-                barycentric: [1.0, 0.0, 0.0],
-                normal_offset: 0.0,
-            };
+            let rp64 = DVec3::from(rp);
+            let mut best_d2 = f64::INFINITY;
+            let mut best_fi = 0usize;
+            let mut best_clamped = [1.0_f32, 0.0, 0.0];
             for (fi, &[i0, i1, i2]) in asset.faces.iter().enumerate() {
                 let a = asset.rest[i0];
                 let b = asset.rest[i1];
                 let c = asset.rest[i2];
                 let (bary, closest) = closest_barycentric(rp, a, b, c);
-                let delta = rp - closest;
-                let d2 = delta.length_squared();
+                let delta = rp64 - DVec3::from(closest);
+                let d2 = (delta.x * delta.x + delta.y * delta.y) + delta.z * delta.z;
                 if d2 < best_d2 {
                     best_d2 = d2;
-                    let n = (b - a).cross(c - a).normalize_or_zero();
-                    let offset = if n != Vec3::ZERO { delta.dot(n) } else { 0.0 };
-                    best = ClothRenderBinding3d {
-                        face_index: fi as u32,
-                        barycentric: bary,
-                        normal_offset: flush_subnormal_f32(offset),
-                    };
+                    best_fi = fi;
+                    best_clamped = bary;
                 }
             }
-            bindings.push(best);
+            let [i0, i1, i2] = asset.faces[best_fi];
+            let a = DVec3::from(asset.rest[i0]);
+            let b = DVec3::from(asset.rest[i1]);
+            let c = DVec3::from(asset.rest[i2]);
+            let e1 = b - a;
+            let e2 = c - a;
+            let n_raw = DVec3::new(
+                e1.y * e2.z - e1.z * e2.y,
+                e1.z * e2.x - e1.x * e2.z,
+                e1.x * e2.y - e1.y * e2.x,
+            );
+            let n_len_sq = (n_raw.x * n_raw.x + n_raw.y * n_raw.y) + n_raw.z * n_raw.z;
+            let (barycentric, normal_offset) = if n_len_sq > 1e-24 {
+                let inv_n = 1.0 / sqrt_f64(n_len_sq);
+                let n = DVec3::new(n_raw.x * inv_n, n_raw.y * inv_n, n_raw.z * inv_n);
+                let ap = rp64 - a;
+                let offset = (ap.x * n.x + ap.y * n.y) + ap.z * n.z;
+                let r = DVec3::new(
+                    ap.x - n.x * offset,
+                    ap.y - n.y * offset,
+                    ap.z - n.z * offset,
+                );
+                let d00 = (e1.x * e1.x + e1.y * e1.y) + e1.z * e1.z;
+                let d01 = (e1.x * e2.x + e1.y * e2.y) + e1.z * e2.z;
+                let d11 = (e2.x * e2.x + e2.y * e2.y) + e2.z * e2.z;
+                let d20 = (r.x * e1.x + r.y * e1.y) + r.z * e1.z;
+                let d21 = (r.x * e2.x + r.y * e2.y) + r.z * e2.z;
+                let denom = d00 * d11 - d01 * d01;
+                if denom > 1e-24 {
+                    let inv_den = 1.0 / denom;
+                    let v = (d11 * d20 - d01 * d21) * inv_den;
+                    let w = (d00 * d21 - d01 * d20) * inv_den;
+                    let u = 1.0 - v - w;
+                    let bu = flush_subnormal_f32(u as f32);
+                    let bv = flush_subnormal_f32(v as f32);
+                    let bw = flush_subnormal_f32(w as f32);
+                    let off = flush_subnormal_f32(offset as f32);
+                    if bu.is_finite() && bv.is_finite() && bw.is_finite() && off.is_finite() {
+                        ([bu, bv, bw], off)
+                    } else {
+                        (best_clamped, 0.0)
+                    }
+                } else {
+                    (best_clamped, flush_subnormal_f32(offset as f32))
+                }
+            } else {
+                (best_clamped, 0.0)
+            };
+            bindings.push(ClothRenderBinding3d {
+                face_index: best_fi as u32,
+                barycentric,
+                normal_offset,
+            });
         }
         Ok(Self { bindings })
     }
@@ -231,21 +277,103 @@ pub(crate) fn closest_barycentric(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> ([f32; 
     }
 }
 
+const CELL_BIAS: i64 = 1 << 20;
+const CELL_LO: i64 = -CELL_BIAS;
+const CELL_HI: i64 = CELL_BIAS - 1;
+
 #[inline]
-fn floor_cell(v: f32) -> i32 {
-    let i = v as i32;
-    if v < i as f32 { i - 1 } else { i }
+pub(crate) fn floor_cell_clamped(v: f32) -> i64 {
+    let x = clamp_f64(f64::from(v), CELL_LO as f64, CELL_HI as f64);
+    let i = x as i64;
+    if x < i as f64 { i - 1 } else { i }
 }
 
 #[inline]
-fn cell_key(cx: i32, cy: i32, cz: i32) -> u64 {
-    const BIAS: i32 = 1 << 20;
-    const LO: i32 = -BIAS;
-    const HI: i32 = BIAS - 1;
-    let ux = ((cx.clamp(LO, HI) + BIAS) as u64) & 0x1F_FFFF;
-    let uy = ((cy.clamp(LO, HI) + BIAS) as u64) & 0x1F_FFFF;
-    let uz = ((cz.clamp(LO, HI) + BIAS) as u64) & 0x1F_FFFF;
+pub(crate) fn cell_key_clamped(cx: i64, cy: i64, cz: i64) -> u64 {
+    let ux = ((cx.clamp(CELL_LO, CELL_HI) + CELL_BIAS) as u64) & 0x1F_FFFF;
+    let uy = ((cy.clamp(CELL_LO, CELL_HI) + CELL_BIAS) as u64) & 0x1F_FFFF;
+    let uz = ((cz.clamp(CELL_LO, CELL_HI) + CELL_BIAS) as u64) & 0x1F_FFFF;
     (ux << 42) | (uy << 21) | uz
+}
+
+/// Checks whether particles `i` and `j` should be excluded from self-collision because they are
+/// currently topologically adjacent (static or dynamic edges/faces) or split siblings sharing the
+/// same original base vertex.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn are_self_collision_excluded(
+    asset: &SoftBodyAsset3d,
+    i: usize,
+    j: usize,
+    base_n: usize,
+    split_dirty: bool,
+    split_parent: &[u32],
+    dyn_edges: &[[u32; 2]],
+    active_edges: usize,
+    base_edges: usize,
+    torn_edges: &[u32],
+    dyn_extra_torn_edges: &[u32],
+    dyn_faces: &[[u32; 3]],
+    torn_faces: &[u32],
+    torn: bool,
+) -> bool {
+    if !split_dirty {
+        return i < base_n
+            && j < base_n
+            && asset.are_adjacent(i, j)
+            && (!torn || asset.still_adjacent(i, j, torn_edges, torn_faces));
+    }
+    let bi = if i < base_n {
+        i
+    } else {
+        split_parent[i - base_n] as usize
+    };
+    let bj = if j < base_n {
+        j
+    } else {
+        split_parent[j - base_n] as usize
+    };
+    // Fresh and existing split siblings share the same original vertex and never blast apart.
+    if bi == bj {
+        return true;
+    }
+    // Dynamic splits never connect vertices whose original base vertices were non-adjacent.
+    if !asset.are_adjacent(bi, bj) {
+        return false;
+    }
+    let i32_v = i as u32;
+    let j32_v = j as u32;
+    for &ei in asset.vert_edges.row(bi) {
+        let edge = ei as usize;
+        if !is_bit_set(torn_edges, edge) {
+            let [a, b] = dyn_edges[edge];
+            if (a == i32_v && b == j32_v) || (a == j32_v && b == i32_v) {
+                return true;
+            }
+        }
+    }
+    for (edge, &[a, b]) in dyn_edges
+        .iter()
+        .enumerate()
+        .take(active_edges)
+        .skip(base_edges)
+    {
+        if !is_bit_set(dyn_extra_torn_edges, edge - base_edges)
+            && ((a == i32_v && b == j32_v) || (a == j32_v && b == i32_v))
+        {
+            return true;
+        }
+    }
+    for &fi in asset.vert_faces.row(bi) {
+        let face = fi as usize;
+        if !is_bit_set(torn_faces, face) {
+            let tri = dyn_faces[face];
+            if tri.contains(&i32_v) && tri.contains(&j32_v) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Multilayer cloth priority self-collision (vertex-vertex + vertex-triangle surface separation).
@@ -260,8 +388,13 @@ pub(crate) fn multilayer_self_collision(
     w: &[f32],
     radii: &[f32],
     active_n: usize,
+    split_dirty: bool,
+    dyn_edges: &[[u32; 2]],
+    active_edges: usize,
+    base_edges: usize,
     faces: &[[u32; 3]],
     torn_edges: &[u32],
+    dyn_extra_torn_edges: &[u32],
     torn_faces: &[u32],
     split_parent: &[u32],
     cells: &mut Vec<(u64, u32)>,
@@ -284,6 +417,10 @@ pub(crate) fn multilayer_self_collision(
             .as_ref()
             .map_or(0, |wm| wm.cloth_layer[base_idx(v)])
     };
+    let has_multilayer = asset
+        .weight_map
+        .as_ref()
+        .is_some_and(VertexWeightMap3d::has_multilayer);
 
     // 1. Compute smoothed outward vertex normals from non-torn triangles (0 allocs).
     for n in &mut vertex_normals[..active_n] {
@@ -304,17 +441,24 @@ pub(crate) fn multilayer_self_collision(
     }
 
     // 2. Spatial-hash vertex-vertex separation with layer priority.
+    // Size the grid cell to cover the full cross-layer back_limit search radius when multilayer is active.
     let torn = torn_edges.iter().chain(torn_faces).any(|&word| word != 0);
-    let cell_size = max_f32(2.0 * asset.max_radius, 1e-4);
-    let inv_cell = 1.0 / cell_size;
+    let max_d = 2.0 * asset.max_radius;
+    let vv_cell_size = if has_multilayer {
+        let max_back = max_f32(3.0 * max_d, 0.06);
+        max_f32(sqrt_f32(max_d * max_d + max_back * max_back), 1e-4)
+    } else {
+        max_f32(max_d, 1e-4)
+    };
+    let inv_cell = 1.0 / vv_cell_size;
 
     cells.clear();
     for (i, &p) in x[..active_n].iter().enumerate() {
         cells.push((
-            cell_key(
-                floor_cell(p.x * inv_cell),
-                floor_cell(p.y * inv_cell),
-                floor_cell(p.z * inv_cell),
+            cell_key_clamped(
+                floor_cell_clamped(p.x * inv_cell),
+                floor_cell_clamped(p.y * inv_cell),
+                floor_cell_clamped(p.z * inv_cell),
             ),
             i as u32,
         ));
@@ -323,14 +467,20 @@ pub(crate) fn multilayer_self_collision(
 
     for i in 0..active_n {
         let pi = x[i];
-        let cx = floor_cell(pi.x * inv_cell);
-        let cy = floor_cell(pi.y * inv_cell);
-        let cz = floor_cell(pi.z * inv_cell);
+        let cx = floor_cell_clamped(pi.x * inv_cell);
+        let cy = floor_cell_clamped(pi.y * inv_cell);
+        let cz = floor_cell_clamped(pi.z * inv_cell);
         let li = layer_of(i);
-        for dx in -1..=1 {
-            for dy in -1..=1 {
-                for dz in -1..=1 {
-                    let key = cell_key(cx + dx, cy + dy, cz + dz);
+        let x_lo = (cx - 1).max(CELL_LO);
+        let x_hi = (cx + 1).min(CELL_HI);
+        let y_lo = (cy - 1).max(CELL_LO);
+        let y_hi = (cy + 1).min(CELL_HI);
+        let z_lo = (cz - 1).max(CELL_LO);
+        let z_hi = (cz + 1).min(CELL_HI);
+        for nx in x_lo..=x_hi {
+            for ny in y_lo..=y_hi {
+                for nz in z_lo..=z_hi {
+                    let key = cell_key_clamped(nx, ny, nz);
                     let mut idx = cells.partition_point(|&(k, _)| k < key);
                     while idx < cells.len() && cells[idx].0 == key {
                         let j = cells[idx].1 as usize;
@@ -340,10 +490,22 @@ pub(crate) fn multilayer_self_collision(
                         }
                         let lj = layer_of(j);
                         if li == lj
-                            && i < base_n
-                            && j < base_n
-                            && asset.are_adjacent(i, j)
-                            && (!torn || asset.still_adjacent(i, j, torn_edges, torn_faces))
+                            && are_self_collision_excluded(
+                                asset,
+                                i,
+                                j,
+                                base_n,
+                                split_dirty,
+                                split_parent,
+                                dyn_edges,
+                                active_edges,
+                                base_edges,
+                                torn_edges,
+                                dyn_extra_torn_edges,
+                                faces,
+                                torn_faces,
+                                torn,
+                            )
                         {
                             continue;
                         }
@@ -395,24 +557,193 @@ pub(crate) fn multilayer_self_collision(
         }
     }
 
-    // 3. Vertex-vs-Triangle surface separation with strict layer-priority outward recovery.
+    // 3. Vertex-vs-Triangle surface separation with strict bidirectional layer-priority outward recovery.
     if faces.is_empty() {
         return;
     }
-    let tri_cell_size = max_f32(4.0 * asset.max_radius, 0.04);
+    let max_back_rec = max_f32(4.0 * max_d, 0.08);
+    let tri_cell_size = max_f32(max_d + max_back_rec, 0.08);
     let inv_tri_cell = 1.0 / tri_cell_size;
     cells.clear();
     for (i, &p) in x[..active_n].iter().enumerate() {
         cells.push((
-            cell_key(
-                floor_cell(p.x * inv_tri_cell),
-                floor_cell(p.y * inv_tri_cell),
-                floor_cell(p.z * inv_tri_cell),
+            cell_key_clamped(
+                floor_cell_clamped(p.x * inv_tri_cell),
+                floor_cell_clamped(p.y * inv_tri_cell),
+                floor_cell_clamped(p.z * inv_tri_cell),
             ),
             i as u32,
         ));
     }
     cells.sort_unstable();
+
+    let resolve_vertex_tri = |x: &mut [Vec3],
+                              v: usize,
+                              a: usize,
+                              b: usize,
+                              c: usize,
+                              n_tri: Vec3,
+                              tri_min_l: u8,
+                              tri_max_l: u8| {
+        if v == a || v == b || v == c {
+            return;
+        }
+        let lv = layer_of(v);
+        if lv >= tri_min_l
+            && lv <= tri_max_l
+            && (are_self_collision_excluded(
+                asset,
+                v,
+                a,
+                base_n,
+                split_dirty,
+                split_parent,
+                dyn_edges,
+                active_edges,
+                base_edges,
+                torn_edges,
+                dyn_extra_torn_edges,
+                faces,
+                torn_faces,
+                torn,
+            ) || are_self_collision_excluded(
+                asset,
+                v,
+                b,
+                base_n,
+                split_dirty,
+                split_parent,
+                dyn_edges,
+                active_edges,
+                base_edges,
+                torn_edges,
+                dyn_extra_torn_edges,
+                faces,
+                torn_faces,
+                torn,
+            ) || are_self_collision_excluded(
+                asset,
+                v,
+                c,
+                base_n,
+                split_dirty,
+                split_parent,
+                dyn_edges,
+                active_edges,
+                base_edges,
+                torn_edges,
+                dyn_extra_torn_edges,
+                faces,
+                torn_faces,
+                torn,
+            ))
+        {
+            return;
+        }
+        let pv = x[v];
+        let (bary, closest) = closest_barycentric(pv, x[a], x[b], x[c]);
+        let thickness = radii[v] + (radii[a] * bary[0] + radii[b] * bary[1] + radii[c] * bary[2]);
+        let delta = pv - closest;
+
+        if lv > tri_max_l {
+            // Outer cloth vertex vs inner lining triangle: strictly enforce
+            // positive outward normal clearance (+n_tri)!
+            let sd = delta.dot(n_tri);
+            let tan_sq = (delta - n_tri * sd).length_squared();
+            let back_recovery = max_f32(4.0 * thickness, 0.08);
+            if tan_sq <= thickness * thickness && sd < thickness && sd > -back_recovery {
+                let push = thickness - sd;
+                let w_v = w[v];
+                let w_t = (bary[0] * bary[0] * w[a]
+                    + bary[1] * bary[1] * w[b]
+                    + bary[2] * bary[2] * w[c])
+                    * 0.25;
+                let w_sum = w_v + w_t;
+                if w_sum > 1e-20 {
+                    let scale = push / w_sum;
+                    if w_v > 0.0 {
+                        x[v] = (x[v] + n_tri * (scale * w_v)).flush_subnormal();
+                    }
+                    if w_t > 0.0 {
+                        let ts = scale * 0.25;
+                        if w[a] > 0.0 {
+                            x[a] = (x[a] - n_tri * (ts * bary[0] * w[a])).flush_subnormal();
+                        }
+                        if w[b] > 0.0 {
+                            x[b] = (x[b] - n_tri * (ts * bary[1] * w[b])).flush_subnormal();
+                        }
+                        if w[c] > 0.0 {
+                            x[c] = (x[c] - n_tri * (ts * bary[2] * w[c])).flush_subnormal();
+                        }
+                    }
+                }
+            }
+        } else if lv < tri_min_l {
+            // Symmetric inner lining vertex vs outer cloth triangle: enforce inner vertex
+            // stays on the `-n_tri` side of the outer surface, preferring pushing the outer
+            // triangle outward along `+n_tri`!
+            let sd = delta.dot(n_tri);
+            let tan_sq = (delta - n_tri * sd).length_squared();
+            let back_recovery = max_f32(4.0 * thickness, 0.08);
+            if tan_sq <= thickness * thickness && sd > -thickness && sd < back_recovery {
+                let push = sd + thickness;
+                let w_out =
+                    bary[0] * bary[0] * w[a] + bary[1] * bary[1] * w[b] + bary[2] * bary[2] * w[c];
+                let w_in = w[v] * 0.25;
+                let w_sum = w_out + w_in;
+                if w_sum > 1e-20 {
+                    let scale = push / w_sum;
+                    if w_out > 0.0 {
+                        if w[a] > 0.0 {
+                            x[a] = (x[a] + n_tri * (scale * bary[0] * w[a])).flush_subnormal();
+                        }
+                        if w[b] > 0.0 {
+                            x[b] = (x[b] + n_tri * (scale * bary[1] * w[b])).flush_subnormal();
+                        }
+                        if w[c] > 0.0 {
+                            x[c] = (x[c] + n_tri * (scale * bary[2] * w[c])).flush_subnormal();
+                        }
+                    }
+                    if w_in > 0.0 {
+                        x[v] = (x[v] - n_tri * (scale * 0.25 * w[v])).flush_subnormal();
+                    }
+                }
+            }
+        } else {
+            let d2 = delta.length_squared();
+            if d2 < thickness * thickness {
+                let dist = sqrt_f32(d2);
+                let n_sep = if dist > 1e-12 {
+                    delta * (1.0 / dist)
+                } else {
+                    n_tri
+                };
+                let push = thickness - dist;
+                let w_v = w[v];
+                let w_t =
+                    bary[0] * bary[0] * w[a] + bary[1] * bary[1] * w[b] + bary[2] * bary[2] * w[c];
+                let w_sum = w_v + w_t;
+                if w_sum > 1e-20 {
+                    let scale = push / w_sum;
+                    if w_v > 0.0 {
+                        x[v] = (x[v] + n_sep * (scale * w_v)).flush_subnormal();
+                    }
+                    if w[a] > 0.0 {
+                        x[a] = (x[a] - n_sep * (scale * bary[0] * w[a])).flush_subnormal();
+                    }
+                    if w[b] > 0.0 {
+                        x[b] = (x[b] - n_sep * (scale * bary[1] * w[b])).flush_subnormal();
+                    }
+                    if w[c] > 0.0 {
+                        x[c] = (x[c] - n_sep * (scale * bary[2] * w[c])).flush_subnormal();
+                    }
+                }
+            }
+        }
+    };
+
+    const MAX_LARGE_TRI_FALLBACK_CHECKS: usize = 262_144;
+    let mut fallback_checks = 0usize;
 
     for (fi, &tri) in faces.iter().enumerate() {
         if is_bit_set(torn_faces, fi) {
@@ -428,125 +759,62 @@ pub(crate) fn multilayer_self_collision(
             continue;
         }
         let n_tri = n_raw * (1.0 / area2);
-        let tri_layer = layer_of(a).min(layer_of(b)).min(layer_of(c));
+        let la = layer_of(a);
+        let lb = layer_of(b);
+        let lc = layer_of(c);
+        let tri_min_l = la.min(lb).min(lc);
+        let tri_max_l = la.max(lb).max(lc);
         let tri_r = max_f32(radii[a], max_f32(radii[b], radii[c]));
-        let pad = Vec3::splat(max_f32(tri_r + asset.max_radius, 0.05));
+        let max_thick = tri_r + asset.max_radius;
+        let back_pad = max_f32(4.0 * max_thick, 0.08);
+        let pad = Vec3::splat(max_thick + back_pad);
         let lo = pa.min(pb).min(pc) - pad;
         let hi = pa.max(pb).max(pc) + pad;
 
-        let cx0 = floor_cell(lo.x * inv_tri_cell);
-        let cy0 = floor_cell(lo.y * inv_tri_cell);
-        let cz0 = floor_cell(lo.z * inv_tri_cell);
-        let cx1 = floor_cell(hi.x * inv_tri_cell);
-        let cy1 = floor_cell(hi.y * inv_tri_cell);
-        let cz1 = floor_cell(hi.z * inv_tri_cell);
-        // Bound cell traversal per triangle so degenerate stretched faces stay O(1).
-        if (cx1 - cx0) > 6 || (cy1 - cy0) > 6 || (cz1 - cz0) > 6 {
-            continue;
-        }
+        let cx0 = floor_cell_clamped(lo.x * inv_tri_cell);
+        let cy0 = floor_cell_clamped(lo.y * inv_tri_cell);
+        let cz0 = floor_cell_clamped(lo.z * inv_tri_cell);
+        let cx1 = floor_cell_clamped(hi.x * inv_tri_cell);
+        let cy1 = floor_cell_clamped(hi.y * inv_tri_cell);
+        let cz1 = floor_cell_clamped(hi.z * inv_tri_cell);
 
-        for cx in cx0..=cx1 {
-            for cy in cy0..=cy1 {
-                for cz in cz0..=cz1 {
-                    let key = cell_key(cx, cy, cz);
-                    let mut idx = cells.partition_point(|&(k, _)| k < key);
-                    while idx < cells.len() && cells[idx].0 == key {
-                        let v = cells[idx].1 as usize;
-                        idx += 1;
-                        if v == a || v == b || v == c {
-                            continue;
-                        }
-                        let lv = layer_of(v);
-                        if lv == tri_layer
-                            && v < base_n
-                            && (a < base_n && asset.are_adjacent(v, a)
-                                || b < base_n && asset.are_adjacent(v, b)
-                                || c < base_n && asset.are_adjacent(v, c))
-                        {
-                            continue;
-                        }
-                        let pv = x[v];
-                        let (bary, closest) = closest_barycentric(pv, x[a], x[b], x[c]);
-                        let thickness = radii[v]
-                            + (radii[a] * bary[0] + radii[b] * bary[1] + radii[c] * bary[2]);
-                        let delta = pv - closest;
+        let sx = (cx1 - cx0 + 1).max(0);
+        let sy_span = (cy1 - cy0 + 1).max(0);
+        let sz_span = (cz1 - cz0 + 1).max(0);
+        let use_grid = sx <= 8
+            && sy_span <= 8
+            && sz_span <= 8
+            && sx.saturating_mul(sy_span).saturating_mul(sz_span) <= 216;
 
-                        if lv > tri_layer {
-                            // Outer cloth vertex vs inner lining triangle: strictly enforce
-                            // positive outward normal clearance (+n_tri)!
-                            let sd = delta.dot(n_tri);
-                            let tan_sq = (delta - n_tri * sd).length_squared();
-                            let back_recovery = max_f32(4.0 * thickness, 0.08);
-                            if tan_sq <= thickness * thickness
-                                && sd < thickness
-                                && sd > -back_recovery
-                            {
-                                let push = thickness - sd;
-                                let w_v = w[v];
-                                let w_t = (bary[0] * bary[0] * w[a]
-                                    + bary[1] * bary[1] * w[b]
-                                    + bary[2] * bary[2] * w[c])
-                                    * 0.25;
-                                let w_sum = w_v + w_t;
-                                if w_sum > 1e-20 {
-                                    let scale = push / w_sum;
-                                    if w_v > 0.0 {
-                                        x[v] = (x[v] + n_tri * (scale * w_v)).flush_subnormal();
-                                    }
-                                    if w_t > 0.0 {
-                                        let ts = scale * 0.25;
-                                        if w[a] > 0.0 {
-                                            x[a] = (x[a] - n_tri * (ts * bary[0] * w[a]))
-                                                .flush_subnormal();
-                                        }
-                                        if w[b] > 0.0 {
-                                            x[b] = (x[b] - n_tri * (ts * bary[1] * w[b]))
-                                                .flush_subnormal();
-                                        }
-                                        if w[c] > 0.0 {
-                                            x[c] = (x[c] - n_tri * (ts * bary[2] * w[c]))
-                                                .flush_subnormal();
-                                        }
-                                    }
-                                }
-                            }
-                        } else if lv == tri_layer {
-                            let d2 = delta.length_squared();
-                            if d2 < thickness * thickness {
-                                let dist = sqrt_f32(d2);
-                                let n_sep = if dist > 1e-12 {
-                                    delta * (1.0 / dist)
-                                } else {
-                                    n_tri
-                                };
-                                let push = thickness - dist;
-                                let w_v = w[v];
-                                let w_t = bary[0] * bary[0] * w[a]
-                                    + bary[1] * bary[1] * w[b]
-                                    + bary[2] * bary[2] * w[c];
-                                let w_sum = w_v + w_t;
-                                if w_sum > 1e-20 {
-                                    let scale = push / w_sum;
-                                    if w_v > 0.0 {
-                                        x[v] = (x[v] + n_sep * (scale * w_v)).flush_subnormal();
-                                    }
-                                    if w[a] > 0.0 {
-                                        x[a] = (x[a] - n_sep * (scale * bary[0] * w[a]))
-                                            .flush_subnormal();
-                                    }
-                                    if w[b] > 0.0 {
-                                        x[b] = (x[b] - n_sep * (scale * bary[1] * w[b]))
-                                            .flush_subnormal();
-                                    }
-                                    if w[c] > 0.0 {
-                                        x[c] = (x[c] - n_sep * (scale * bary[2] * w[c]))
-                                            .flush_subnormal();
-                                    }
-                                }
-                            }
+        if use_grid {
+            for cx in cx0..=cx1 {
+                for cy in cy0..=cy1 {
+                    for cz in cz0..=cz1 {
+                        let key = cell_key_clamped(cx, cy, cz);
+                        let mut idx = cells.partition_point(|&(k, _)| k < key);
+                        while idx < cells.len() && cells[idx].0 == key {
+                            let v = cells[idx].1 as usize;
+                            idx += 1;
+                            resolve_vertex_tri(x, v, a, b, c, n_tri, tri_min_l, tri_max_l);
                         }
                     }
                 }
+            }
+        } else if active_n <= 4096 || fallback_checks < MAX_LARGE_TRI_FALLBACK_CHECKS {
+            // Large proxy triangle: bounded direct AABB vertex scan instead of silently skipping.
+            fallback_checks = fallback_checks.saturating_add(active_n);
+            for v in 0..active_n {
+                let pv = x[v];
+                if pv.x < lo.x
+                    || pv.x > hi.x
+                    || pv.y < lo.y
+                    || pv.y > hi.y
+                    || pv.z < lo.z
+                    || pv.z > hi.z
+                {
+                    continue;
+                }
+                resolve_vertex_tri(x, v, a, b, c, n_tri, tri_min_l, tri_max_l);
             }
         }
     }

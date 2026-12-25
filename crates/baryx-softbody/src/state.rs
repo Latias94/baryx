@@ -1,10 +1,11 @@
 use crate::{
-    LocalSpaceConfig3d, PlasticityConfig3d, Result, SoftBodyAsset3d, SoftBodyConfig3d, TearMode,
-    WindZone3d, finite, local_collider::LocalColliderState, require,
+    LocalColliderShape3d, LocalSpaceConfig3d, PlasticityConfig3d, Result, SoftBodyAsset3d,
+    SoftBodyConfig3d, TearMode, WindZone3d, asset::MAX_PARTICLES, finite,
+    local_collider::LocalColliderState, require,
 };
 use alloc::{vec, vec::Vec};
-use baryx_3d::{BodyId, BodyPose3d, Quat, Vec3, WorldPos3};
-use baryx_foundation::math::abs_f32;
+use baryx_3d::{BodyId, BodyPose3d, PhysicsError, Quat, Vec3, WorldPos3};
+use baryx_foundation::math::{abs_f32, flush_subnormal_f32};
 
 #[inline]
 pub(crate) fn is_bit_set(words: &[u32], i: usize) -> bool {
@@ -39,14 +40,52 @@ pub(crate) enum Pin {
     Body(BodyId, Vec3),
 }
 
-/// Computes the effective preallocated spare vertex capacity for an asset + config pair.
-pub(crate) fn effective_split_capacity(a: &SoftBodyAsset3d, c: SoftBodyConfig3d) -> usize {
+/// Flushes subnormals on all four quaternion components for canonical bit storage.
+#[inline]
+pub(crate) fn flush_quat(q: Quat) -> Quat {
+    Quat::from_xyzw(
+        flush_subnormal_f32(q.x),
+        flush_subnormal_f32(q.y),
+        flush_subnormal_f32(q.z),
+        flush_subnormal_f32(q.w),
+    )
+}
+
+/// Computes and bounds the effective preallocated spare vertex capacity for an asset + config pair.
+pub(crate) fn effective_split_capacity(a: &SoftBodyAsset3d, c: SoftBodyConfig3d) -> Result<usize> {
     let cap = a.max_split_vertices.max(c.max_split_vertices);
-    if c.tear_mode == TearMode::VertexSplit && cap == 0 {
+    let cap = if c.tear_mode == TearMode::VertexSplit && cap == 0 {
         a.particle_count()
     } else {
         cap
+    };
+    let total_particles = a
+        .particle_count()
+        .checked_add(cap)
+        .ok_or(PhysicsError::CapacityExceeded)?;
+    if total_particles > MAX_PARTICLES {
+        return Err(PhysicsError::CapacityExceeded);
     }
+    let _ = extra_edge_capacity_for(a.distances.len(), cap)?;
+    Ok(cap)
+}
+
+/// Computes and bounds the preallocated spare seam edge capacity for `split_capacity`.
+pub(crate) fn extra_edge_capacity_for(base_edges: usize, split_capacity: usize) -> Result<usize> {
+    if split_capacity == 0 {
+        return Ok(0);
+    }
+    let extra = split_capacity
+        .checked_mul(6)
+        .ok_or(PhysicsError::CapacityExceeded)?
+        .max(16);
+    let total = base_edges
+        .checked_add(extra)
+        .ok_or(PhysicsError::CapacityExceeded)?;
+    if total > (u32::MAX as usize) / 4 {
+        return Err(PhysicsError::CapacityExceeded);
+    }
+    Ok(extra)
 }
 
 /// Persistent cross-tick simulation state encoded into Tier-1 rollback snapshots.
@@ -75,7 +114,10 @@ pub(crate) struct Frame<P> {
     tear_counts: [usize; 3],
     pub base_particles: usize,
     pub base_edges: usize,
+    pub spawn_rot: Quat,
+    pub has_v04_config: bool,
     pub initial_rot: Quat,
+    pub recenter_offset: Vec3,
     pub default_local_space: LocalSpaceConfig3d,
     pub max_local_colliders: usize,
     pub max_wind_zones: usize,
@@ -115,6 +157,7 @@ pub(crate) struct Frame<P> {
     pub lod_blend: f32,
     pub lod_step_interval: u32,
     pub lod_tick_accum: u32,
+    pub lod_dt_accum: f32,
 
     // 6. Plasticity rest lengths/angles
     pub plastic_edge_rest: Vec<f32>,
@@ -133,6 +176,7 @@ pub(crate) struct Frame<P> {
     pub dyn_edge_comp: Vec<f32>,
     pub dyn_extra_torn_edges: Vec<u32>,
     pub dyn_bends: Vec<[u32; 4]>,
+    pub split_edge_marks: Vec<u32>,
 
     // 8. Full-mesh animation targets (for AnimDrive & LOD blend without explicit skinned rows)
     pub anim_targets_active: bool,
@@ -143,16 +187,12 @@ pub(crate) struct Frame<P> {
 
 impl<P: WorldPos3> Frame<P> {
     pub fn new(a: &SoftBodyAsset3d, pose: BodyPose3d<P>, c: SoftBodyConfig3d) -> Result<Self> {
-        let q = pose.q.normalize();
+        let q = flush_quat(pose.q.normalize());
         let base_n = a.particle_count();
-        let split_capacity = effective_split_capacity(a, c);
+        let split_capacity = effective_split_capacity(a, c)?;
         let max_n = base_n + split_capacity;
         let base_edges = a.distances.len();
-        let extra_edge_capacity = if split_capacity > 0 {
-            split_capacity.saturating_mul(6).max(16)
-        } else {
-            0
-        };
+        let extra_edge_capacity = extra_edge_capacity_for(base_edges, split_capacity)?;
 
         let mut x = Vec::with_capacity(max_n);
         for &p in &a.rest {
@@ -199,6 +239,7 @@ impl<P: WorldPos3> Frame<P> {
             dyn_edge_comp,
             dyn_extra_torn_edges,
             dyn_bends,
+            split_edge_marks,
         ) = if split_capacity > 0 {
             let mut inv_m = Vec::with_capacity(max_n);
             inv_m.extend_from_slice(&a.weights);
@@ -240,9 +281,11 @@ impl<P: WorldPos3> Frame<P> {
                 dc,
                 vec![0u32; extra_edge_capacity.div_ceil(32)],
                 db,
+                vec![0u32; total_edges.div_ceil(32)],
             )
         } else {
             (
+                Vec::new(),
                 Vec::new(),
                 Vec::new(),
                 Vec::new(),
@@ -278,7 +321,10 @@ impl<P: WorldPos3> Frame<P> {
             tear_counts: [base_edges, a.bends.len(), a.faces.len()],
             base_particles: base_n,
             base_edges,
+            spawn_rot: q,
+            has_v04_config: c.has_v04_config(),
             initial_rot: q,
+            recenter_offset: Vec3::ZERO,
             default_local_space: c.local_space,
             max_local_colliders: c.max_local_colliders,
             max_wind_zones: c.max_wind_zones,
@@ -312,6 +358,7 @@ impl<P: WorldPos3> Frame<P> {
             lod_blend: 1.0,
             lod_step_interval: 1,
             lod_tick_accum: 0,
+            lod_dt_accum: 0.0,
             plastic_edge_rest,
             plastic_bend_rest,
             active_particles: base_n,
@@ -326,6 +373,7 @@ impl<P: WorldPos3> Frame<P> {
             dyn_edge_comp,
             dyn_extra_torn_edges,
             dyn_bends,
+            split_edge_marks,
             anim_targets_active: false,
             anim_targets_has_prev: false,
             anim_targets_curr,
@@ -342,7 +390,13 @@ impl<P: WorldPos3> Frame<P> {
 
     /// Resets dynamic topology, plasticity, and v0.4 optional fields to their initial defaults
     /// (used when restoring a v0.3 snapshot or omitting inactive sections during Tier-1 restore).
-    pub fn reset_v04_section_defaults(&mut self, a: &SoftBodyAsset3d) {
+    pub fn reset_v04_section_defaults(&mut self, a: &SoftBodyAsset3d, canonical_v04_meta: bool) {
+        self.initial_rot = if canonical_v04_meta {
+            Quat::IDENTITY
+        } else {
+            self.spawn_rot
+        };
+        self.recenter_offset = Vec3::ZERO;
         self.local_frame_active = false;
         self.local_space = self.default_local_space;
         self.ref_pos = self.origin;
@@ -360,6 +414,7 @@ impl<P: WorldPos3> Frame<P> {
         self.lod_blend = 1.0;
         self.lod_step_interval = 1;
         self.lod_tick_accum = 0;
+        self.lod_dt_accum = 0.0;
 
         self.reset_plasticity_to_asset(a);
         self.reset_vertex_split_to_asset(a);
@@ -417,6 +472,7 @@ impl<P: WorldPos3> Frame<P> {
         self.dyn_edge_rest[self.base_edges..].fill(0.0);
         self.dyn_edge_comp[self.base_edges..].fill(0.0);
         self.dyn_extra_torn_edges.fill(0);
+        self.split_edge_marks.fill(0);
         for (dst, b) in self.dyn_bends.iter_mut().zip(&a.bends) {
             *dst = b.vertices.map(|v| v as u32);
         }
@@ -435,10 +491,12 @@ impl<P: WorldPos3> Frame<P> {
                 .any(|(&r, b)| r.to_bits() != b.rest_angle.to_bits())
     }
 
-    /// Shifts `origin` by `delta` and rebases ALL local-space positions and histories by `-delta`,
-    /// leaving `Pin::Body` body-local anchors untouched.
+    /// Shifts `origin` by `delta` and rebases ALL local-space positions, local colliders,
+    /// and histories by `-delta`, tracking cumulative `recenter_offset` while leaving `Pin::Body`
+    /// body-local anchors untouched.
     pub fn recenter_local(&mut self, delta: Vec3) {
         self.origin = self.origin.add_f32(delta);
+        self.recenter_offset = (self.recenter_offset + delta).flush_subnormal();
         for p in &mut self.x[..self.active_particles] {
             *p = (*p - delta).flush_subnormal();
         }
@@ -460,6 +518,10 @@ impl<P: WorldPos3> Frame<P> {
             for p in &mut self.anim_targets_prev {
                 *p = (*p - delta).flush_subnormal();
             }
+        }
+        for c in &mut self.local_colliders[..self.local_collider_count] {
+            c.curr.shape = LocalColliderShape3d::translated(c.curr.shape, -delta);
+            c.prev_shape = LocalColliderShape3d::translated(c.prev_shape, -delta);
         }
     }
 
@@ -495,7 +557,7 @@ impl<P: WorldPos3> Frame<P> {
         if self.local_frame_active {
             a.rest[base_i]
         } else {
-            self.initial_rot.rotate(a.rest[base_i]).flush_subnormal()
+            (self.initial_rot.rotate(a.rest[base_i]) - self.recenter_offset).flush_subnormal()
         }
     }
 
@@ -516,8 +578,20 @@ impl<P: WorldPos3> Frame<P> {
                 && self.local_collider_count <= self.max_local_colliders
                 && self.wind_zone_count <= self.max_wind_zones
                 && (0.0..=1.0).contains(&self.lod_blend)
-                && self.lod_step_interval >= 1,
+                && self.lod_step_interval >= 1
+                && self.lod_tick_accum < self.lod_step_interval
+                && ((self.lod_step_interval > 1 && self.lod_blend > 0.0)
+                    || (self.lod_tick_accum == 0 && self.lod_dt_accum == 0.0))
+                && (self.lod_tick_accum > 0 || self.lod_dt_accum == 0.0),
         )?;
+        if !self.local_frame_active {
+            require(
+                !self.ref_has_delta
+                    && self.ref_step_dt == 0.0
+                    && self.ref_lin_vel == Vec3::ZERO
+                    && self.ref_ang_vel == Vec3::ZERO,
+            )?;
+        }
         self.local_space.validate()?;
 
         let point = |p: Vec3| p.is_finite() && self.origin.add_f32(p).to_dvec3().is_finite();
@@ -530,9 +604,14 @@ impl<P: WorldPos3> Frame<P> {
                 && self.skinned_scale.is_finite()
                 && self.skinned_scale >= 0.0
                 && self.lod_blend.is_finite()
+                && self.lod_dt_accum.is_finite()
+                && self.lod_dt_accum >= 0.0
+                && (self.lod_tick_accum == 0 || self.lod_dt_accum > 0.0)
                 && self.wind_time.is_finite()
+                && self.recenter_offset.is_finite()
                 && self.ref_pos.to_dvec3().is_finite()
                 && self.prev_ref_pos.to_dvec3().is_finite()
+                && self.initial_rot.is_finite()
                 && self.ref_rot.is_finite()
                 && self.prev_ref_rot.is_finite()
                 && self.ref_step_dt.is_finite()
@@ -551,16 +630,20 @@ impl<P: WorldPos3> Frame<P> {
                 && self.skinned_curr.iter().all(|&p| point(p))
                 && self.skinned_prev.iter().all(|&p| point(p))
                 && self.skinned_normals.iter().all(|n| n.is_finite())
+                && self.rod_rotations.iter().all(|q| q.is_finite())
+                && self.rod_ang_vel.iter().all(|v| v.is_finite())
+                && self.plastic_edge_rest.iter().all(|&r| r.is_finite())
+                && self.plastic_bend_rest.iter().all(|r| r.is_finite()),
+        )?;
+        require(
+            abs_f32(self.initial_rot.dot(self.initial_rot) - 1.0) < 1e-2
+                && abs_f32(self.ref_rot.dot(self.ref_rot) - 1.0) < 1e-2
+                && abs_f32(self.prev_ref_rot.dot(self.prev_ref_rot) - 1.0) < 1e-2
                 && self
                     .rod_rotations
                     .iter()
-                    .all(|q| q.is_finite() && abs_f32(q.dot(*q) - 1.0) < 1e-2)
-                && self.rod_ang_vel.iter().all(|v| v.is_finite())
-                && self
-                    .plastic_edge_rest
-                    .iter()
-                    .all(|&r| r.is_finite() && r > 0.0)
-                && self.plastic_bend_rest.iter().all(|r| r.is_finite()),
+                    .all(|q| abs_f32(q.dot(*q) - 1.0) < 1e-2)
+                && self.plastic_edge_rest.iter().all(|&r| r > 0.0),
         )?;
         if self.anim_targets_active {
             finite(
@@ -580,18 +663,46 @@ impl<P: WorldPos3> Frame<P> {
                     && self.split_parent[..(n - self.base_particles)]
                         .iter()
                         .all(|&p| (p as usize) < self.base_particles)
-                    && self
-                        .dyn_faces
-                        .iter()
-                        .all(|tri| tri.iter().all(|&v| (v as usize) < n))
+                    && self.dyn_faces.iter().all(|&[a, b, c]| {
+                        (a as usize) < n
+                            && (b as usize) < n
+                            && (c as usize) < n
+                            && a != b
+                            && b != c
+                            && c != a
+                    })
                     && self.dyn_edges[..self.active_edges]
                         .iter()
-                        .all(|e| (e[0] as usize) < n && (e[1] as usize) < n)
-                    && self
-                        .dyn_bends
+                        .all(|&[u, v]| (u as usize) < n && (v as usize) < n && u != v)
+                    && self.dyn_edge_rest[..self.active_edges]
                         .iter()
-                        .all(|b| b.iter().all(|&v| (v as usize) < n)),
+                        .all(|&r| r.is_finite() && r > 0.0)
+                    && self.dyn_edge_comp[..self.active_edges]
+                        .iter()
+                        .all(|&c| c.is_finite() && c >= 0.0)
+                    && self.dyn_bends.iter().all(|&[a, b, c, d]| {
+                        (a as usize) < n
+                            && (b as usize) < n
+                            && (c as usize) < n
+                            && (d as usize) < n
+                            && a != b
+                            && a != c
+                            && a != d
+                            && b != c
+                            && b != d
+                            && c != d
+                    }),
             )?;
+            let total_cap_edges = self.base_edges + self.extra_edge_capacity;
+            if !self.split_edge_marks.is_empty() {
+                if !total_cap_edges.is_multiple_of(32) {
+                    let last = total_cap_edges / 32;
+                    require(self.split_edge_marks[last] >> (total_cap_edges % 32) == 0)?;
+                }
+                for idx in self.active_edges..total_cap_edges {
+                    require(!is_bit_set(&self.split_edge_marks, idx))?;
+                }
+            }
         }
         Ok(())
     }

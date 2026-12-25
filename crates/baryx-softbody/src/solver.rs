@@ -6,19 +6,28 @@ use crate::{
         HairGridScratch, apply_hair_global_pose, derive_rod_angular_velocities, integrate_rods,
         rod_world_influence, solve_angle_limits, solve_cosserat_rods,
     },
-    local_collider::{project_local_colliders_positions, resolve_local_colliders_velocity},
-    local_space::SubstepFrameDelta,
-    skinning::multilayer_self_collision,
-    state::{Frame, Pin, effective_split_capacity, is_bit_set, mark_edge_torn},
+    local_collider::{
+        LocalColliderContact, MAX_LOCAL_CONTACTS_PER_PARTICLE, project_local_colliders_clearance,
+        project_local_colliders_positions, resolve_local_colliders_velocity,
+    },
+    local_space::{FrameMotionPlan, SubstepFrameDelta},
+    skinning::{
+        are_self_collision_excluded, cell_key_clamped, floor_cell_clamped,
+        multilayer_self_collision,
+    },
+    state::{
+        Frame, Pin, effective_split_capacity, extra_edge_capacity_for, is_bit_set, mark_edge_torn,
+    },
     tearing::{
-        VertexSplitScratch, apply_plasticity, base_vertex, is_dyn_edge_torn, split_vertex_at_edge,
+        VertexSplitScratch, apply_plasticity, base_vertex, is_dyn_edge_torn, is_edge_split_or_torn,
+        split_vertex_at_edge,
     },
     wind::sample_wind_zones,
 };
 use alloc::{vec, vec::Vec};
 use baryx_3d::{DVec3, Quat, TaskScheduler, Vec3, World3dCore, WorldPos3};
 use baryx_foundation::{
-    math::{abs_f32, max_f32, min_f32, powf, sqrt_f32, sqrt_f64},
+    math::{abs_f32, ceil_f32, flush_subnormal_f32, max_f32, min_f32, powf, sqrt_f32, sqrt_f64},
     simd::{SimdLevel, dispatch_simd},
 };
 
@@ -34,8 +43,6 @@ pub(crate) struct Solver<P: WorldPos3> {
     lambda: [Vec<f32>; 3],
     lambda_rod_ss: Vec<Vec3>,
     lambda_rod_bt: Vec<Vec3>,
-    lambda_nh_d: Vec<f32>,
-    lambda_nh_h: Vec<f32>,
     dist_out: Vec<distance::Output>,
     bend_out: Vec<bending::Output>,
     vol_out: Vec<volume::Output>,
@@ -43,6 +50,9 @@ pub(crate) struct Solver<P: WorldPos3> {
     self_cells: Vec<(u64, u32)>,
     vertex_normals: Vec<Vec3>,
     face_cache: Vec<[u32; 3]>,
+    local_col_push: Vec<Vec3>,
+    local_col_contacts: Vec<[LocalColliderContact; MAX_LOCAL_CONTACTS_PER_PARTICLE]>,
+    local_col_contact_counts: Vec<u8>,
     hair_grid: HairGridScratch,
     pub(crate) split_scratch: VertexSplitScratch,
     pub(crate) manifold: SoftBodyManifold3d,
@@ -52,13 +62,9 @@ pub(crate) struct Solver<P: WorldPos3> {
 impl<P: WorldPos3> Solver<P> {
     pub fn new(extension_id: u32, a: &SoftBodyAsset3d, c: SoftBodyConfig3d) -> Result<Self> {
         let base_n = a.particle_count();
-        let split_cap = effective_split_capacity(a, c);
+        let split_cap = effective_split_capacity(a, c)?;
         let max_n = base_n + split_cap;
-        let extra_edges = if split_cap > 0 {
-            split_cap.saturating_mul(6).max(16)
-        } else {
-            0
-        };
+        let extra_edges = extra_edge_capacity_for(a.distances.len(), split_cap)?;
         let mut self_cells = Vec::new();
         let mut vertex_normals = Vec::new();
         let mut face_cache = Vec::new();
@@ -78,11 +84,26 @@ impl<P: WorldPos3> Solver<P> {
             }
         }
         let mut manifold = SoftBodyManifold3d::default();
-        manifold
-            .contacts
-            .try_reserve(base_n.min(256) * c.max_rigid_contacts_per_particle)
-            .map_err(|_| baryx_3d::PhysicsError::CapacityExceeded)?;
-        let lra_n = if a.lra.is_empty() { 0 } else { base_n };
+        if c.enable_rigid_coupling {
+            let cap = max_n
+                .checked_mul(c.max_rigid_contacts_per_particle)
+                .ok_or(baryx_3d::PhysicsError::CapacityExceeded)?;
+            manifold
+                .contacts
+                .try_reserve(cap)
+                .map_err(|_| baryx_3d::PhysicsError::CapacityExceeded)?;
+        }
+        let lra_n = if a.lra.is_empty() { 0 } else { max_n };
+        let (local_col_push, local_col_contacts, local_col_contact_counts) =
+            if c.max_local_colliders > 0 {
+                (
+                    vec![Vec3::ZERO; max_n],
+                    vec![[LocalColliderContact::EMPTY; MAX_LOCAL_CONTACTS_PER_PARTICLE]; max_n],
+                    vec![0u8; max_n],
+                )
+            } else {
+                (Vec::new(), Vec::new(), Vec::new())
+            };
         let hair_grid = HairGridScratch::new(a, c.hair_grid);
         let split_scratch = if split_cap > 0 {
             VertexSplitScratch::new(max_n, a.faces.len())
@@ -103,8 +124,6 @@ impl<P: WorldPos3> Solver<P> {
             ],
             lambda_rod_ss: vec![Vec3::ZERO; a.rods.len()],
             lambda_rod_bt: vec![Vec3::ZERO; a.rod_bends.len()],
-            lambda_nh_d: vec![0.0; a.neo_hookean_tets.len()],
-            lambda_nh_h: vec![0.0; a.neo_hookean_tets.len()],
             dist_out: distance::scratch(a),
             bend_out: bending::scratch(a),
             vol_out: volume::scratch(a),
@@ -112,6 +131,9 @@ impl<P: WorldPos3> Solver<P> {
             self_cells,
             vertex_normals,
             face_cache,
+            local_col_push,
+            local_col_contacts,
+            local_col_contact_counts,
             hair_grid,
             split_scratch,
             manifold,
@@ -147,34 +169,40 @@ impl<P: WorldPos3> Solver<P> {
                 f.rod_ang_vel[r] = Vec3::ZERO;
             }
             f.lod_tick_accum = 0;
+            f.lod_dt_accum = 0.0;
             f.prev_ref_pos = f.ref_pos;
             f.prev_ref_rot = f.ref_rot;
+            f.ref_lin_vel = Vec3::ZERO;
+            f.ref_ang_vel = Vec3::ZERO;
             f.ref_has_delta = false;
             commit_local_collider_prevs(f);
             commit_skinned_prevs(f);
             return Ok(());
         }
 
-        let eff_dt = if f.lod_step_interval > 1 {
-            f.lod_tick_accum += 1;
-            if f.lod_tick_accum < f.lod_step_interval {
+        let (eff_dt, eff_substeps) = if f.lod_step_interval > 1 {
+            let next_ticks = f.lod_tick_accum.saturating_add(1);
+            let accum_dt = flush_subnormal_f32(f.lod_dt_accum + dt);
+            if next_ticks < f.lod_step_interval {
+                // Preserve last-solved reference frame, collider, and animation histories across
+                // skipped ticks so full motion and real elapsed time are integrated cleanly on solve.
+                f.lod_tick_accum = next_ticks;
+                f.lod_dt_accum = accum_dt;
                 self.manifold.clear();
-                f.prev_ref_pos = f.ref_pos;
-                f.prev_ref_rot = f.ref_rot;
-                f.ref_has_delta = false;
-                commit_local_collider_prevs(f);
-                commit_skinned_prevs(f);
                 return Ok(());
             }
             f.lod_tick_accum = 0;
-            min_f32(dt * (f.lod_step_interval as f32), 0.1)
+            f.lod_dt_accum = 0.0;
+            let min_for_stability = ceil_f32(accum_dt / 0.025) as u32;
+            let substeps = c.substeps.max(min_for_stability).min(4096);
+            (accum_dt, substeps)
         } else {
-            dt
+            (dt, c.substeps)
         };
 
         let level = SimdLevel::resolve(world.config().simd_mode);
         let gravity = world.gravity();
-        let h = eff_dt / c.substeps as f32;
+        let h = eff_dt / eff_substeps as f32;
         let hh = h * h;
 
         // Wake automatically if host gravity changed or active external/v0.4 drivers exist.
@@ -221,29 +249,24 @@ impl<P: WorldPos3> Solver<P> {
         let has_wind_zones = f.wind_zone_count > 0;
         let has_local_colliders = f.local_collider_count > 0;
 
-        // Precompute per-substep clamped local-space frame delta (ZERO when local_frame_active == false).
-        let frame_delta = if f.local_frame_active && f.ref_has_delta {
+        // Precompute clamped SE(3) local-space motion plan (ZERO when local_frame_active == false).
+        let motion_plan = if f.local_frame_active && f.ref_has_delta {
             let world_dp = f.ref_pos.sub_to_f32(f.prev_ref_pos);
-            let ref_dt = if f.ref_step_dt > 1e-12 {
+            let ref_dt = if f.lod_step_interval == 1 && f.ref_step_dt > 1e-12 {
                 f.ref_step_dt
             } else {
                 eff_dt
             };
-            SubstepFrameDelta::compute(
+            FrameMotionPlan::compute(
                 world_dp,
                 f.prev_ref_rot,
                 f.ref_rot,
                 ref_dt,
-                c.substeps,
+                eff_substeps,
                 f.local_space,
             )
         } else {
-            SubstepFrameDelta::ZERO
-        };
-        let induced_wind_local = if f.local_frame_active {
-            frame_delta.induced_wind(f.local_space)
-        } else {
-            Vec3::ZERO
+            FrameMotionPlan::ZERO
         };
 
         let g_accel_world = gravity * c.gravity_scale;
@@ -254,11 +277,14 @@ impl<P: WorldPos3> Solver<P> {
             self.refresh_components(a, f);
         }
 
-        for step in 1..=c.substeps {
+        let mut last_frame_delta = SubstepFrameDelta::ZERO;
+        for step in 1..=eff_substeps {
             let active_n = f.active_particles;
             self.sync_weights(a, f);
 
-            // 0. Local-space moving reference frame inertial delta transform (per substep for smooth sweep!).
+            // 0. Exact SE(3) consecutive substep relative frame delta T_s^{-1} * T_{s-1}.
+            let frame_delta = motion_plan.substep(step);
+            last_frame_delta = frame_delta;
             if frame_delta.has_motion {
                 let ls_cfg = f.local_space;
                 for i in 0..active_n {
@@ -286,14 +312,27 @@ impl<P: WorldPos3> Solver<P> {
             if !f.rod_rotations.is_empty() {
                 self.prev_rod_rot.copy_from_slice(&f.rod_rotations);
             }
-            self.coupling.advance_substep(step, c.substeps, h);
+            self.coupling.advance_substep(step, eff_substeps, h);
 
-            let sub_alpha = step as f32 / c.substeps as f32;
+            let sub_alpha = step as f32 / eff_substeps as f32;
+            let q_sub = if f.local_frame_active {
+                if step == eff_substeps || !f.ref_has_delta {
+                    f.ref_rot
+                } else {
+                    f.prev_ref_rot.slerp(f.ref_rot, sub_alpha)
+                }
+            } else {
+                Quat::IDENTITY
+            };
             let g_accel_sub = if f.local_frame_active {
-                let q_sub = f.prev_ref_rot.slerp(f.ref_rot, sub_alpha);
                 q_sub.inv_rotate(g_accel_world).flush_subnormal()
             } else {
                 g_accel_world
+            };
+            let induced_wind_local = if f.local_frame_active {
+                frame_delta.induced_wind(f.local_space)
+            } else {
+                Vec3::ZERO
             };
 
             // 1. Apply gravity, aerodynamic drag/lift (per-face or per-particle, with wind zones & weight map),
@@ -315,7 +354,7 @@ impl<P: WorldPos3> Solver<P> {
                 f.wind_time += h;
             }
             let base_wind_local = if f.local_frame_active {
-                f.ref_rot.inv_rotate(f.wind) + induced_wind_local
+                q_sub.inv_rotate(f.wind) + induced_wind_local
             } else {
                 f.wind
             };
@@ -349,6 +388,8 @@ impl<P: WorldPos3> Solver<P> {
                     &f.x[..active_n],
                     &mut f.velocity[..active_n],
                     &self.weights[..active_n],
+                    f.initial_rot,
+                    f.local_frame_active,
                     h,
                 );
             }
@@ -378,14 +419,16 @@ impl<P: WorldPos3> Solver<P> {
                 integrate_rods(a, &mut f.rod_rotations, &mut f.rod_ang_vel, h);
             }
 
-            // Zero per-substep XPBD Lagrange multipliers.
+            // Zero per-substep XPBD Lagrange multipliers and local-collider split-impulse scratch.
             for l in &mut self.lambda {
                 l.fill(0.0);
             }
             self.lambda_rod_ss.fill(Vec3::ZERO);
             self.lambda_rod_bt.fill(Vec3::ZERO);
-            self.lambda_nh_d.fill(0.0);
-            self.lambda_nh_h.fill(0.0);
+            if has_local_colliders {
+                self.local_col_push[..active_n].fill(Vec3::ZERO);
+                self.local_col_contact_counts[..active_n].fill(0);
+            }
 
             // 2. XPBD internal constraint iterations.
             let skin_alpha = if f.skinned_has_prev { sub_alpha } else { 1.0 };
@@ -394,6 +437,13 @@ impl<P: WorldPos3> Solver<P> {
             } else {
                 1.0
             };
+
+            // Apply AnimDrive attraction ONCE per substep (independent of constraint iteration count)
+            // before constraint iterations so distance, volume, LRA, backstop, and collider limits
+            // are strictly preserved.
+            if has_weight_map {
+                apply_anim_drive_positions(a, f, &self.weights, anim_alpha, skin_alpha, h);
+            }
 
             for iter in 0..c.iterations {
                 if !a.distances.is_empty() {
@@ -464,9 +514,7 @@ impl<P: WorldPos3> Solver<P> {
                         asset: a,
                         x: &mut f.x[..active_n],
                         weights: &self.weights[..active_n],
-                        lambda_d: &mut self.lambda_nh_d,
-                        lambda_h: &mut self.lambda_nh_h,
-                        hh,
+                        hh_iter: hh / (c.iterations.max(1) as f32),
                         out: &self.nh_out,
                         scheduler,
                     }
@@ -487,6 +535,8 @@ impl<P: WorldPos3> Solver<P> {
                         &a.angle_limits,
                         &mut f.x[..active_n],
                         &self.weights[..active_n],
+                        f.initial_rot,
+                        f.local_frame_active,
                         hh,
                     );
                 }
@@ -508,9 +558,6 @@ impl<P: WorldPos3> Solver<P> {
                 if !a.skinned.is_empty() && f.skinned_initialized {
                     apply_skinned(a, f, skin_alpha);
                 }
-                if has_weight_map {
-                    apply_anim_drive_positions(a, f, &self.weights, anim_alpha, skin_alpha, h);
-                }
                 if c.enable_self_collision {
                     if has_multilayer_or_surface_self {
                         if iter + 1 == c.iterations {
@@ -530,8 +577,13 @@ impl<P: WorldPos3> Solver<P> {
                                 &self.weights,
                                 radii,
                                 active_n,
+                                f.split_dirty,
+                                &f.dyn_edges,
+                                f.active_edges,
+                                f.base_edges,
                                 faces_slice,
                                 &f.torn_edges,
+                                &f.dyn_extra_torn_edges,
                                 &f.torn_faces,
                                 &f.split_parent,
                                 &mut self.self_cells,
@@ -555,6 +607,9 @@ impl<P: WorldPos3> Solver<P> {
                         &self.weights[..active_n],
                         radii,
                         c.collision_margin,
+                        &mut self.local_col_push[..active_n],
+                        &mut self.local_col_contacts[..active_n],
+                        &mut self.local_col_contact_counts[..active_n],
                         |i| vertex_collider_mask(a, base_n, &f.split_parent, i),
                     );
                 }
@@ -572,17 +627,25 @@ impl<P: WorldPos3> Solver<P> {
             }
 
             // 4. Derive XPBD velocities BEFORE rigid/local contact position pushout (Split-Impulse!).
+            //    Subtract pure local-collider position depenetration pushout so deep overlaps never
+            //    inject velocity spikes while preserving exact incoming velocity for Coulomb friction.
             let inv_h = 1.0 / h;
             for i in 0..active_n {
                 f.x[i] = f.x[i].flush_subnormal();
                 if matches!(f.pins[i], Pin::Fixed(_)) {
                     f.velocity[i] = Vec3::ZERO;
                 } else {
-                    f.velocity[i] = ((f.x[i] - self.previous[i]) * inv_h).flush_subnormal();
+                    let raw_dx = f.x[i] - self.previous[i];
+                    let vel_dx = if has_local_colliders {
+                        raw_dx - self.local_col_push[i]
+                    } else {
+                        raw_dx
+                    };
+                    f.velocity[i] = (vel_dx * inv_h).flush_subnormal();
                 }
             }
             if has_weight_map {
-                apply_anim_drive_damping(a, f, &self.weights, eff_dt, h);
+                apply_anim_drive_damping(a, f, &self.weights, frame_delta, eff_dt, h);
             }
             if !f.rod_rotations.is_empty() {
                 derive_rod_angular_velocities(
@@ -595,8 +658,16 @@ impl<P: WorldPos3> Solver<P> {
             }
 
             // 5. Split-Impulse rigid & local collider contact pushout + independent velocity/friction.
-            self.coupling
-                .solve_contacts(world, a, c, f, &self.weights, h, &mut self.manifold)?;
+            self.coupling.solve_contacts(
+                world,
+                a,
+                c,
+                f,
+                &self.weights,
+                h,
+                frame_delta,
+                &mut self.manifold,
+            )?;
 
             if has_local_colliders {
                 let radii = if f.split_dirty {
@@ -604,17 +675,31 @@ impl<P: WorldPos3> Solver<P> {
                 } else {
                     a.radii.as_slice()
                 };
+                let ls_cfg = f.local_space;
+                let local_active = f.local_frame_active;
+                let split_parent = &f.split_parent;
                 resolve_local_colliders_velocity(
                     &f.local_colliders[..f.local_collider_count],
                     sub_alpha,
                     eff_dt,
-                    h,
                     &mut f.x[..active_n],
                     &mut f.velocity[..active_n],
                     &self.weights[..active_n],
                     radii,
                     c.collision_margin,
-                    |i| vertex_collider_mask(a, base_n, &f.split_parent, i),
+                    &self.local_col_contacts[..active_n],
+                    &self.local_col_contact_counts[..active_n],
+                    |i| vertex_collider_mask(a, base_n, split_parent, i),
+                    |i, pos| {
+                        if local_active && frame_delta.has_motion {
+                            let w_inf = a.weight_map.as_ref().map_or(1.0, |wm| {
+                                wm.world_transform_influence[base_vertex(i, base_n, split_parent)]
+                            });
+                            frame_delta.carried_velocity(pos, ls_cfg, w_inf)
+                        } else {
+                            Vec3::ZERO
+                        }
+                    },
                 );
                 // Re-project multilayer self-collision once after local collider pushout so outer
                 // skirts never slip inside inner linings when pushed by a kicking thigh capsule!
@@ -630,15 +715,20 @@ impl<P: WorldPos3> Solver<P> {
                         &self.weights,
                         radii,
                         active_n,
+                        f.split_dirty,
+                        &f.dyn_edges,
+                        f.active_edges,
+                        f.base_edges,
                         faces_slice,
                         &f.torn_edges,
+                        &f.dyn_extra_torn_edges,
                         &f.torn_faces,
                         &f.split_parent,
                         &mut self.self_cells,
                         &mut self.vertex_normals,
                     );
                     // One final strict local collider clearance pass guarantees < 1e-6 m body penetration.
-                    project_local_colliders_positions(
+                    project_local_colliders_clearance(
                         &f.local_colliders[..f.local_collider_count],
                         sub_alpha,
                         &mut f.x[..active_n],
@@ -669,8 +759,10 @@ impl<P: WorldPos3> Solver<P> {
             f.validate()?;
 
             // 8. Sample final positions for strain-based tearing (Bitset or VertexSplit).
+            //    Measure elastic strain from current plastic rest length when plasticity is active.
             if c.max_edge_strain > 0.0 {
                 let before = self.tear_events.len();
+                let has_plastic = !f.plastic_edge_rest.is_empty();
                 match c.tear_mode {
                     TearMode::Bitset => {
                         for (i, e) in a.distances.iter().enumerate() {
@@ -678,8 +770,16 @@ impl<P: WorldPos3> Solver<P> {
                                 continue;
                             }
                             let [u, v] = e.vertices;
+                            let rest_len = if has_plastic {
+                                f.plastic_edge_rest[i]
+                            } else {
+                                e.rest_length
+                            };
+                            if rest_len <= 0.0 {
+                                continue;
+                            }
                             let d = DVec3::from(f.x[v]) - DVec3::from(f.x[u]);
-                            let strain = sqrt_f64(d.dot(d)) / f64::from(e.rest_length) - 1.0;
+                            let strain = sqrt_f64(d.dot(d)) / f64::from(rest_len) - 1.0;
                             let strain_f32 = min_f32(strain as f32, f32::MAX);
                             if strain > f64::from(c.max_edge_strain)
                                 && strain_f32 > c.max_edge_strain
@@ -696,16 +796,20 @@ impl<P: WorldPos3> Solver<P> {
                     TearMode::VertexSplit => {
                         let edge_limit = f.active_edges;
                         for i in 0..edge_limit {
-                            if is_dyn_edge_torn(f, i) {
+                            if is_edge_split_or_torn(f, i) {
                                 continue;
                             }
                             let [u, v] = f.dyn_edges[i].map(|k| k as usize);
                             let rest_len = if i < f.base_edges {
-                                a.distances[i].rest_length
+                                if has_plastic {
+                                    f.plastic_edge_rest[i]
+                                } else {
+                                    a.distances[i].rest_length
+                                }
                             } else {
                                 f.dyn_edge_rest[i]
                             };
-                            if rest_len <= 1e-12 {
+                            if rest_len <= 0.0 {
                                 continue;
                             }
                             let d = DVec3::from(f.x[v]) - DVec3::from(f.x[u]);
@@ -724,7 +828,7 @@ impl<P: WorldPos3> Solver<P> {
                         }
                     }
                 }
-                if self.tear_events.len() != before && step < c.substeps && !a.lra.is_empty() {
+                if self.tear_events.len() != before && step < eff_substeps && !a.lra.is_empty() {
                     self.refresh_components(a, f);
                 }
             }
@@ -733,15 +837,21 @@ impl<P: WorldPos3> Solver<P> {
         self.tear_events
             .sort_unstable_by_key(|event| event.edge_index);
 
-        // Tick-end: flush accumulated rigid-body impulses ONCE via CommandBuffer3d.
-        let flush_rot = f.local_frame_active.then_some(f.ref_rot);
-        self.coupling.flush_impulses(world, flush_rot)?;
+        // Tick-end: flush accumulated world-space rigid-body impulses ONCE via CommandBuffer3d.
+        self.coupling.flush_impulses(world)?;
 
-        // Commit moving reference frame, local colliders, and skinning histories.
+        // Commit moving reference frame, last-solved carried velocities, local colliders, and skinning histories.
         if f.local_frame_active {
             f.prev_ref_pos = f.ref_pos;
             f.prev_ref_rot = f.ref_rot;
             f.ref_has_delta = false;
+            if motion_plan.has_motion {
+                f.ref_lin_vel = last_frame_delta.frame_lin_vel_local;
+                f.ref_ang_vel = last_frame_delta.frame_ang_vel_local;
+            } else {
+                f.ref_lin_vel = Vec3::ZERO;
+                f.ref_ang_vel = Vec3::ZERO;
+            }
         }
         commit_local_collider_prevs(f);
         commit_skinned_prevs(f);
@@ -830,13 +940,52 @@ impl<P: WorldPos3> Solver<P> {
     }
 
     fn refresh_components(&mut self, a: &SoftBodyAsset3d, f: &Frame<P>) {
-        if f.torn_edges.iter().all(|&w| w == 0) {
-            self.lra_component.fill(1);
+        if f.split_dirty {
+            // Deterministic zero-allocation Union-Find over live dynamic edges `dyn_edges[..active_edges]`.
+            let n = f.active_particles;
+            let parent = &mut self.lra_component[..n];
+            for (v, slot) in parent.iter_mut().enumerate() {
+                *slot = v as u32;
+            }
+            let find = |p: &mut [u32], mut x: usize| -> usize {
+                while p[x] as usize != x {
+                    let gp = p[p[x] as usize];
+                    p[x] = gp;
+                    x = gp as usize;
+                }
+                x
+            };
+            for ei in 0..f.active_edges {
+                if is_dyn_edge_torn(f, ei) {
+                    continue;
+                }
+                let [u, v] = f.dyn_edges[ei].map(|k| k as usize);
+                let ru = find(parent, u);
+                let rv = find(parent, v);
+                if ru != rv {
+                    if ru < rv {
+                        parent[rv] = ru as u32;
+                    } else {
+                        parent[ru] = rv as u32;
+                    }
+                }
+            }
+            for v in 0..n {
+                let r = find(parent, v);
+                parent[v] = r as u32 + 1;
+            }
             return;
         }
-        a.distance_components(&mut self.lra_component, &mut self.lra_queue, |edge| {
-            is_bit_set(&f.torn_edges, edge)
-        });
+        let base_n = f.base_particles;
+        if f.torn_edges.iter().all(|&w| w == 0) {
+            self.lra_component[..base_n].fill(1);
+            return;
+        }
+        a.distance_components(
+            &mut self.lra_component[..base_n],
+            &mut self.lra_queue,
+            |edge| is_bit_set(&f.torn_edges, edge),
+        );
     }
 }
 
@@ -1002,11 +1151,13 @@ fn apply_anim_drive_positions<P>(
     }
 }
 
-/// Applies per-vertex `AnimDrive` velocity damping toward live skinned target velocity.
+/// Applies per-vertex `AnimDrive` velocity damping toward live skinned target velocity,
+/// incorporating carried frame velocity in local-space mode so damping matches `v_stored`.
 fn apply_anim_drive_damping<P>(
     a: &SoftBodyAsset3d,
     f: &mut Frame<P>,
     w: &[f32],
+    frame_delta: SubstepFrameDelta,
     tick_dt: f32,
     h: f32,
 ) {
@@ -1015,17 +1166,25 @@ fn apply_anim_drive_damping<P>(
     };
     let inv_dt = if tick_dt > 1e-12 { 1.0 / tick_dt } else { 0.0 };
     let dt_ratio = max_f32(1e-6, h * 60.0);
+    let carried_for = |i: usize, pos: Vec3| -> Vec3 {
+        if f.local_frame_active && frame_delta.has_motion {
+            frame_delta.carried_velocity(pos, f.local_space, wm.world_transform_influence[i])
+        } else {
+            Vec3::ZERO
+        }
+    };
     if f.anim_targets_active {
         for i in 0..f.base_particles {
             let kd = wm.anim_drive_damping[i];
             if kd <= 0.0 || w[i] <= 0.0 || !matches!(f.pins[i], Pin::Free) {
                 continue;
             }
-            let v_target = if f.anim_targets_has_prev {
+            let v_local = if f.anim_targets_has_prev {
                 (f.anim_targets_curr[i] - f.anim_targets_prev[i]) * inv_dt
             } else {
                 Vec3::ZERO
             };
+            let v_target = (v_local + carried_for(i, f.x[i])).flush_subnormal();
             let k_sub = if kd >= 1.0 {
                 1.0
             } else {
@@ -1040,11 +1199,12 @@ fn apply_anim_drive_damping<P>(
             if kd <= 0.0 || w[i] <= 0.0 || !matches!(f.pins[i], Pin::Free) {
                 continue;
             }
-            let v_target = if f.skinned_has_prev {
+            let v_local = if f.skinned_has_prev {
                 (f.skinned_curr[idx] - f.skinned_prev[idx]) * inv_dt
             } else {
                 Vec3::ZERO
             };
+            let v_target = (v_local + carried_for(i, f.x[i])).flush_subnormal();
             let k_sub = if kd >= 1.0 {
                 1.0
             } else {
@@ -1344,33 +1504,17 @@ fn apply_pressure<P>(
     }
 }
 
-#[inline]
-fn floor_cell(v: f32) -> i32 {
-    let i = v as i32;
-    if v < i as f32 { i - 1 } else { i }
-}
-
-#[inline]
-fn cell_key(cx: i32, cy: i32, cz: i32) -> u64 {
-    const BIAS: i32 = 1 << 20;
-    const LO: i32 = -BIAS;
-    const HI: i32 = BIAS - 1;
-    let ux = ((cx.clamp(LO, HI) + BIAS) as u64) & 0x1F_FFFF;
-    let uy = ((cy.clamp(LO, HI) + BIAS) as u64) & 0x1F_FFFF;
-    let uz = ((cz.clamp(LO, HI) + BIAS) as u64) & 0x1F_FFFF;
-    (ux << 42) | (uy << 21) | uz
-}
-
 /// Deterministic sorted spatial-hash self-collision with 1-ring topological neighbor exclusion
-/// and zero steady-state allocations (exact v0.3 path).
+/// (including dynamic split neighbors and fresh split siblings) and zero steady-state allocations.
 fn self_contacts_spatial_hash<P>(
     a: &SoftBodyAsset3d,
     f: &mut Frame<P>,
     w: &[f32],
     cells: &mut Vec<(u64, u32)>,
 ) {
+    const CELL_LO: i64 = -(1_i64 << 20);
+    const CELL_HI: i64 = (1_i64 << 20) - 1;
     let n = f.active_particles;
-    let x = &mut f.x[..n];
     if n < 2 || a.max_radius <= 0.0 {
         return;
     }
@@ -1383,38 +1527,60 @@ fn self_contacts_spatial_hash<P>(
     let inv_cell = 1.0 / cell_size;
 
     cells.clear();
-    for (i, &p) in x.iter().enumerate() {
-        let cx = floor_cell(p.x * inv_cell);
-        let cy = floor_cell(p.y * inv_cell);
-        let cz = floor_cell(p.z * inv_cell);
-        cells.push((cell_key(cx, cy, cz), i as u32));
+    for (i, &p) in f.x[..n].iter().enumerate() {
+        let cx = floor_cell_clamped(p.x * inv_cell);
+        let cy = floor_cell_clamped(p.y * inv_cell);
+        let cz = floor_cell_clamped(p.z * inv_cell);
+        cells.push((cell_key_clamped(cx, cy, cz), i as u32));
     }
     cells.sort_unstable();
 
-    let radii = if f.split_dirty {
+    let split_dirty = f.split_dirty;
+    let base_n = f.base_particles;
+    let active_edges = f.active_edges;
+    let base_edges = f.base_edges;
+    let radii = if split_dirty {
         f.dyn_radii.as_slice()
     } else {
         a.radii.as_slice()
     };
 
     for i in 0..n {
-        let pi = x[i];
-        let cx = floor_cell(pi.x * inv_cell);
-        let cy = floor_cell(pi.y * inv_cell);
-        let cz = floor_cell(pi.z * inv_cell);
-        for dx in -1..=1 {
-            for dy in -1..=1 {
-                for dz in -1..=1 {
-                    let key = cell_key(cx + dx, cy + dy, cz + dz);
+        let pi = f.x[i];
+        let cx = floor_cell_clamped(pi.x * inv_cell);
+        let cy = floor_cell_clamped(pi.y * inv_cell);
+        let cz = floor_cell_clamped(pi.z * inv_cell);
+        let x_lo = (cx - 1).max(CELL_LO);
+        let x_hi = (cx + 1).min(CELL_HI);
+        let y_lo = (cy - 1).max(CELL_LO);
+        let y_hi = (cy + 1).min(CELL_HI);
+        let z_lo = (cz - 1).max(CELL_LO);
+        let z_hi = (cz + 1).min(CELL_HI);
+        for nx in x_lo..=x_hi {
+            for ny in y_lo..=y_hi {
+                for nz in z_lo..=z_hi {
+                    let key = cell_key_clamped(nx, ny, nz);
                     let mut idx = cells.partition_point(|&(k, _)| k < key);
                     while idx < cells.len() && cells[idx].0 == key {
                         let j = cells[idx].1 as usize;
                         idx += 1;
                         if j <= i
-                            || (i < f.base_particles
-                                && j < f.base_particles
-                                && a.are_adjacent(i, j)
-                                && (!torn || a.still_adjacent(i, j, &f.torn_edges, &f.torn_faces)))
+                            || are_self_collision_excluded(
+                                a,
+                                i,
+                                j,
+                                base_n,
+                                split_dirty,
+                                &f.split_parent,
+                                &f.dyn_edges,
+                                active_edges,
+                                base_edges,
+                                &f.torn_edges,
+                                &f.dyn_extra_torn_edges,
+                                &f.dyn_faces,
+                                &f.torn_faces,
+                                torn,
+                            )
                         {
                             continue;
                         }
@@ -1422,7 +1588,7 @@ fn self_contacts_spatial_hash<P>(
                         if sum <= 0.0 {
                             continue;
                         }
-                        let r = x[j] - x[i];
+                        let r = f.x[j] - f.x[i];
                         let d = radii[i] + radii[j];
                         if r.length_squared() < d * d {
                             let len = r.length();
@@ -1432,8 +1598,8 @@ fn self_contacts_spatial_hash<P>(
                                 Vec3::X
                             };
                             let corr = n_dir * ((d - len) / sum);
-                            x[i] -= corr * w[i];
-                            x[j] += corr * w[j];
+                            f.x[i] -= corr * w[i];
+                            f.x[j] += corr * w[j];
                         }
                     }
                 }

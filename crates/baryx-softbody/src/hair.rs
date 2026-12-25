@@ -3,12 +3,12 @@
 
 use crate::{Result, SoftBodyAsset3d, finite, require};
 use alloc::{vec, vec::Vec};
-use baryx_3d::{Quat, Vec3};
+use baryx_3d::{DVec3, PhysicsError, Quat, Vec3};
 use baryx_foundation::{
     hash::CanonicalHasher,
     math::{
         Mat3, abs_f32, atan2, build_orthonormal_basis, clamp_f32, flush_subnormal_f32, max_f32,
-        min_f32, powf, sqrt_f32,
+        max_f64, min_f32, powf, sqrt_f32, sqrt_f64,
     },
 };
 use core::f32::consts::PI;
@@ -334,14 +334,23 @@ impl CosseratRodConstraint3d {
         )?;
         require(stretch_compliance >= 0.0 && bend_compliance >= 0.0 && inertia_multiplier > 0.0)?;
         let n = rest.len();
+        let m = inv_masses.len();
         for &v in vertices {
-            require(v < n)?;
+            require(v < n && v < m)?;
+            finite(rest[v].is_finite() && inv_masses[v].is_finite())?;
+            require(inv_masses[v] >= 0.0)?;
         }
         let segs = vertices.len() - 1;
+        base_rod_index
+            .checked_add(segs)
+            .ok_or(PhysicsError::CapacityExceeded)?;
         let mut bishops = Vec::with_capacity(segs);
         let mut lengths = Vec::with_capacity(segs);
         for k in 0..segs {
-            let edge = rest[vertices[k + 1]] - rest[vertices[k]];
+            let v0 = vertices[k];
+            let v1 = vertices[k + 1];
+            require(v0 != v1)?;
+            let edge = rest[v1] - rest[v0];
             let len = edge.length();
             finite(len.is_finite())?;
             require(len > 1e-6)?;
@@ -361,6 +370,7 @@ impl CosseratRodConstraint3d {
             let len = lengths[k];
             let rod_inv_mass =
                 min_f32(inv_masses[v0], inv_masses[v1]) / (inertia_multiplier * len * len);
+            finite(rod_inv_mass.is_finite())?;
             let ss = RodStretchShear3d {
                 vertices: [v0, v1],
                 rest_length: len,
@@ -512,19 +522,22 @@ impl RenderStrandBinding3d {
 
         let k = max_influences.min(guide_n);
         let mut influences = Vec::with_capacity(render_rest_positions.len());
-        let mut best: [(f32, usize); 4] = [(f32::INFINITY, usize::MAX); 4];
+        let mut best: [(f64, usize); 4] = [(f64::INFINITY, usize::MAX); 4];
 
         for &rp in render_rest_positions {
             finite(rp.is_finite())?;
-            best.fill((f32::INFINITY, usize::MAX));
+            let rp64 = DVec3::from(rp);
+            best.fill((f64::INFINITY, usize::MAX));
             for (gv, &gp) in asset.rest.iter().enumerate() {
-                let d2 = (rp - gp).length_squared();
-                if d2 < best[k - 1].0 {
+                let dr = rp64 - DVec3::from(gp);
+                let d2 = (dr.x * dr.x + dr.y * dr.y) + dr.z * dr.z;
+                if best[k - 1].1 == usize::MAX || d2 < best[k - 1].0 {
                     best[k - 1] = (d2, gv);
                     // Insertion sort keeps ascending (d2, gv) deterministically.
                     let mut j = k - 1;
                     while j > 0
-                        && (best[j].0 < best[j - 1].0
+                        && (best[j - 1].1 == usize::MAX
+                            || best[j].0 < best[j - 1].0
                             || (best[j].0 == best[j - 1].0 && best[j].1 < best[j - 1].1))
                     {
                         best.swap(j, j - 1);
@@ -534,30 +547,41 @@ impl RenderStrandBinding3d {
             }
 
             let mut row = [RenderVertexInfluence3d::EMPTY; 4];
-            let mut total_w = 0.0_f32;
+            let mut weights64 = [0.0_f64; 4];
+            let mut total_w = 0.0_f64;
             for slot in 0..k {
                 let (d2, gv) = best[slot];
+                require(gv < guide_n)?;
                 let rod_idx = vertex_to_rod[gv];
                 let bishop = if rod_idx != RenderVertexInfluence3d::NO_INFLUENCE {
                     asset.rods[rod_idx as usize].bishop
                 } else {
                     Quat::IDENTITY
                 };
-                let local_offset = bishop.inv_rotate(rp - asset.rest[gv]).flush_subnormal();
-                let dist = sqrt_f32(max_f32(0.0, d2));
+                let raw_delta = rp - asset.rest[gv];
+                finite(raw_delta.is_finite())?;
+                let local_offset = bishop.inv_rotate(raw_delta).flush_subnormal();
+                finite(local_offset.is_finite())?;
+                let dist = sqrt_f64(max_f64(0.0, d2));
                 let w = 1.0 / (dist + 1.0e-5);
+                weights64[slot] = w;
                 total_w += w;
                 row[slot] = RenderVertexInfluence3d {
                     guide_vertex: gv as u32,
                     guide_rod: rod_idx,
                     local_offset,
-                    weight: w,
+                    weight: 0.0,
                 };
             }
-            if total_w > 0.0 {
+            if total_w > 0.0 && total_w.is_finite() {
                 let inv = 1.0 / total_w;
-                for inf in &mut row[..k] {
-                    inf.weight = flush_subnormal_f32(inf.weight * inv);
+                for slot in 0..k {
+                    row[slot].weight = flush_subnormal_f32((weights64[slot] * inv) as f32);
+                }
+            } else {
+                let uniform = 1.0 / (k as f32);
+                for inf in row.iter_mut().take(k) {
+                    inf.weight = uniform;
                 }
             }
             influences.push(row);
@@ -640,6 +664,8 @@ pub(crate) struct HairGridScratch {
     dims: [usize; 3],
     bounds_min: Vec3,
     bounds_scale: Vec3,
+    rest_anchor: Vec3,
+    has_pinned_anchors: bool,
     cells: Vec<[f32; 4]>,
     neutral_density: Vec<f32>,
 }
@@ -651,6 +677,8 @@ impl HairGridScratch {
                 dims: [0, 0, 0],
                 bounds_min: Vec3::ZERO,
                 bounds_scale: Vec3::ZERO,
+                rest_anchor: Vec3::ZERO,
+                has_pinned_anchors: false,
                 cells: Vec::new(),
                 neutral_density: Vec::new(),
             };
@@ -676,10 +704,27 @@ impl HairGridScratch {
             (dims[1] - 1) as f32 / extent.y,
             (dims[2] - 1) as f32 / extent.z,
         );
+        let mut pin_sum = Vec3::ZERO;
+        let mut pin_count = 0usize;
+        let mut all_sum = Vec3::ZERO;
+        for (i, &p) in asset.rest.iter().enumerate() {
+            all_sum += p;
+            if asset.weights[i] == 0.0 {
+                pin_sum += p;
+                pin_count += 1;
+            }
+        }
+        let (rest_anchor, has_pinned_anchors) = if pin_count > 0 {
+            (pin_sum * (1.0 / pin_count as f32), true)
+        } else {
+            (all_sum * (1.0 / asset.rest.len() as f32), false)
+        };
         let mut grid = Self {
             dims,
             bounds_min: lo,
             bounds_scale,
+            rest_anchor,
+            has_pinned_anchors,
             cells: vec![[0.0; 4]; total],
             neutral_density: vec![0.0; total],
         };
@@ -741,6 +786,11 @@ impl HairGridScratch {
     /// Accumulates particle velocities and densities into the 3D grid, normalizes, and blends
     /// each movable particle's velocity toward the local neighborhood average plus optional
     /// neutral-density restoration force (0 heap allocations, deterministic order).
+    ///
+    /// When `!local_frame_active`, transforms queries into the asset's rest frame accounting for
+    /// `initial_rot` and live root/centroid translation so rotated or translating world-space hair
+    /// stays aligned with its rest density field.
+    #[allow(clippy::too_many_arguments)]
     pub fn apply(
         &mut self,
         cfg: HairGridConfig3d,
@@ -748,6 +798,8 @@ impl HairGridScratch {
         x: &[Vec3],
         vel: &mut [Vec3],
         w: &[f32],
+        initial_rot: Quat,
+        local_frame_active: bool,
         h: f32,
     ) {
         if !cfg.enabled || self.cells.is_empty() {
@@ -757,13 +809,46 @@ impl HairGridScratch {
         let sy = self.dims[0];
         let sz = self.dims[0] * self.dims[1];
 
+        let live_anchor = if local_frame_active {
+            Vec3::ZERO
+        } else {
+            let base_n = asset.rest.len().min(x.len());
+            let mut sum = Vec3::ZERO;
+            let mut cnt = 0usize;
+            if self.has_pinned_anchors {
+                for i in 0..base_n {
+                    if asset.weights[i] == 0.0 {
+                        sum += x[i];
+                        cnt += 1;
+                    }
+                }
+            }
+            if cnt > 0 {
+                sum * (1.0 / cnt as f32)
+            } else if base_n > 0 {
+                for &p in &x[..base_n] {
+                    sum += p;
+                }
+                sum * (1.0 / base_n as f32)
+            } else {
+                Vec3::ZERO
+            }
+        };
+        let to_grid = |p: Vec3| -> Vec3 {
+            if local_frame_active {
+                p
+            } else {
+                (self.rest_anchor + initial_rot.inv_rotate(p - live_anchor)).flush_subnormal()
+            }
+        };
+
         // 1. Deterministic trilinear accumulation in canonical particle index order.
         for i in 0..x.len() {
             if w[i] <= 0.0 {
                 continue;
             }
             let mass = 1.0 / w[i];
-            let (base, f) = self.pos_to_cell(x[i]);
+            let (base, f) = self.pos_to_cell(to_grid(x[i]));
             let fx = [1.0 - f.x, f.x];
             let fy = [1.0 - f.y, f.y];
             let fz = [1.0 - f.z, f.z];
@@ -798,7 +883,7 @@ impl HairGridScratch {
             if w[i] <= 0.0 {
                 continue;
             }
-            let (base, f) = self.pos_to_cell(x[i]);
+            let (base, f) = self.pos_to_cell(to_grid(x[i]));
             let fx = [1.0 - f.x, f.x];
             let fy = [1.0 - f.y, f.y];
             let fz = [1.0 - f.z, f.z];
@@ -832,7 +917,7 @@ impl HairGridScratch {
                 let dd101 = dd(sz + 1);
                 let dd011 = dd(sz + sy);
                 let dd111 = dd(sz + sy + 1);
-                let force = Vec3::new(
+                let force_grid = Vec3::new(
                     fy[0] * fz[0] * (dd000 - dd100)
                         + fy[1] * fz[0] * (dd010 - dd110)
                         + fy[0] * fz[1] * (dd001 - dd101)
@@ -846,6 +931,11 @@ impl HairGridScratch {
                         + fx[0] * fy[1] * (dd010 - dd011)
                         + fx[1] * fy[1] * (dd110 - dd111),
                 );
+                let force = if local_frame_active {
+                    force_grid
+                } else {
+                    initial_rot.rotate(force_grid)
+                };
                 vel[i] = (vel[i] + force * (cfg.density_force_factor * h * w[i])).flush_subnormal();
             }
         }
@@ -997,6 +1087,20 @@ pub(crate) fn build_hair_strands_asset(strands: &[HairStrandDesc3d]) -> Result<S
                 );
             }
 
+            // Clamped root segment (`rod 0` has `inv_mass == 0`): compensate full 3D stretch+shear
+            // deflection `alpha_s * down_force[0]` directly into `bishops[0]` and `unloaded_len[0]`,
+            // ensuring horizontal single-segment strands also achieve near-zero static gravity sag.
+            if weights[v_start] == 0.0 && desc.material.stretch_compliance > 0.0 {
+                let target_vec = (desc.positions[1] - desc.positions[0])
+                    - down_force[0] * desc.material.stretch_compliance;
+                let target_len = target_vec.length();
+                if target_len > seg_lens[0] * 0.5 && target_len.is_finite() {
+                    unloaded_len[0] = target_len;
+                    bishops[0] =
+                        parallel_transport_bishop(bishops[0], target_vec * (1.0 / target_len));
+                }
+            }
+
             let mut cum_torque = Vec3::ZERO;
             for k in (1..segs).rev() {
                 let edge_vec = desc.positions[k + 1] - desc.positions[k];
@@ -1005,9 +1109,9 @@ pub(crate) fn build_hair_strands_asset(strands: &[HairStrandDesc3d]) -> Result<S
                 let omega_mod = (bishops[k - 1].conjugate() * bishops[k]).normalize();
                 // Exact Cosserat XPBD torque equilibrium:
                 // StretchShear produces delta_q = q_k * (0, 2 * w_rod * h^2 * q_k^-1 * tau).
-                // BendTwist produces delta_q = -w_rod * (h^2 / alpha_b) * q_{k-1} * c_vec.
-                // Canceling gives c_vec = omega_mod * (0, 2 * alpha_b * q_k^-1 * tau_cum),
-                // so omega0 = omega_mod - c_vec = omega_mod * (1, -2 * alpha_b * q_k^-1 * tau_cum).
+                // BendTwist produces delta_q = -w_rod * (h^2 / alpha_b) * q_k * Im(omega0* * omega).
+                // Canceling gives Im(omega0* * omega_mod) = 2 * alpha_b * q_k^-1 * tau_cum,
+                // so omega0 = omega_mod * (w_fix, -r_clamped).
                 let r_local = bishops[k].inv_rotate(cum_torque) * (2.0 * alpha_b);
                 let r_len = r_local.length();
                 let r_clamped = if r_len > 0.85 {
@@ -1091,7 +1195,14 @@ pub(crate) fn build_hair_strands_asset(strands: &[HairStrandDesc3d]) -> Result<S
     if !angle_limits.is_empty() {
         asset = asset.with_angle_limits(angle_limits)?;
     }
+    let mut rod_to_strand = vec![u32::MAX; asset.rods.len()];
+    for (s_idx, meta) in strand_metas.iter().enumerate() {
+        let start = meta.rod_start as usize;
+        let end = (start + meta.rod_count as usize).min(rod_to_strand.len());
+        rod_to_strand[start..end].fill(s_idx as u32);
+    }
     asset.hair_strands = strand_metas;
+    asset.rod_to_strand = rod_to_strand;
     asset.strand_fractions = strand_fractions;
     Ok(asset)
 }
@@ -1169,7 +1280,7 @@ pub(crate) fn solve_cosserat_rods(
         }
     }
 
-    // 2. Rod bend-twist constraints (Kugelstadt & Schoemer Eq. 40, XPBD).
+    // 2. Rod bend-twist constraints (shortest-arc Lie-group relative error q_err = omega0* * omega).
     for (b_idx, bt) in bends.iter().enumerate() {
         let [r0, r1] = bt.rods;
         let w0 = rods[r0].inv_mass;
@@ -1182,35 +1293,33 @@ pub(crate) fn solve_cosserat_rods(
         let q0 = rod_rot[r0];
         let q1 = rod_rot[r1];
         let omega = q0.conjugate() * q1;
-        let omega0 = if omega.dot(bt.omega0) < 0.0 {
-            -bt.omega0
-        } else {
-            bt.omega0
-        };
-        let c = Vec3::new(omega.x - omega0.x, omega.y - omega0.y, omega.z - omega0.z);
+        let mut q_err = bt.omega0.conjugate() * omega;
+        if q_err.w < 0.0 {
+            q_err = -q_err;
+        }
+        let c = Vec3::new(q_err.x, q_err.y, q_err.z);
         let dl = (-c - lambda_bt[b_idx] * alpha_tilde) * (1.0 / denom);
         lambda_bt[b_idx] += dl;
 
-        // delta_omega = -dl (imaginary part only; scalar part vanishes per Eq. 39-40).
-        let delta_omega = Quat::from_xyzw(-dl.x, -dl.y, -dl.z, 0.0);
         if w0 > 0.0 {
-            let dq0 = q1 * delta_omega;
+            let d0_body = bt.omega0.rotate(dl);
+            let dq0 = q0 * Quat::from_xyzw(d0_body.x, d0_body.y, d0_body.z, 0.0);
             let next0 = Quat::from_xyzw(
-                q0.x + w0 * dq0.x,
-                q0.y + w0 * dq0.y,
-                q0.z + w0 * dq0.z,
-                q0.w + w0 * dq0.w,
+                q0.x - w0 * dq0.x,
+                q0.y - w0 * dq0.y,
+                q0.z - w0 * dq0.z,
+                q0.w - w0 * dq0.w,
             )
             .normalize();
             rod_rot[r0] = if next0.dot(q0) < 0.0 { -next0 } else { next0 };
         }
         if w1 > 0.0 {
-            let dq1 = q0 * delta_omega;
+            let dq1 = q1 * Quat::from_xyzw(dl.x, dl.y, dl.z, 0.0);
             let next1 = Quat::from_xyzw(
-                q1.x - w1 * dq1.x,
-                q1.y - w1 * dq1.y,
-                q1.z - w1 * dq1.z,
-                q1.w - w1 * dq1.w,
+                q1.x + w1 * dq1.x,
+                q1.y + w1 * dq1.y,
+                q1.z + w1 * dq1.z,
+                q1.w + w1 * dq1.w,
             )
             .normalize();
             rod_rot[r1] = if next1.dot(q1) < 0.0 { -next1 } else { next1 };
@@ -1257,7 +1366,14 @@ pub(crate) fn solve_cosserat_rods(
 }
 
 /// Applies per-bone angular cone limits clamping child bone direction within `max_angle`.
-pub(crate) fn solve_angle_limits(limits: &[AngleLimit3d], x: &mut [Vec3], w: &[f32], hh: f32) {
+pub(crate) fn solve_angle_limits(
+    limits: &[AngleLimit3d],
+    x: &mut [Vec3],
+    w: &[f32],
+    initial_rot: Quat,
+    local_frame_active: bool,
+    hh: f32,
+) {
     if limits.is_empty() {
         return;
     }
@@ -1266,24 +1382,34 @@ pub(crate) fn solve_angle_limits(limits: &[AngleLimit3d], x: &mut [Vec3], w: &[f
         if wc <= 0.0 {
             continue;
         }
-        let ref_axis = if lim.parent == lim.vertex {
+        let rest_axis = if local_frame_active {
             lim.rest_axis
+        } else {
+            initial_rot.rotate(lim.rest_axis).normalize_or_zero()
+        };
+        let rest_parent_axis = if local_frame_active {
+            lim.rest_parent_axis
+        } else {
+            initial_rot.rotate(lim.rest_parent_axis).normalize_or_zero()
+        };
+        let ref_axis = if lim.parent == lim.vertex {
+            rest_axis
         } else {
             let cur_parent = (x[lim.vertex] - x[lim.parent]).normalize_or_zero();
             if cur_parent == Vec3::ZERO {
-                lim.rest_axis
+                rest_axis
             } else {
                 // Rotate rest_axis by minimal rotation from rest_parent_axis to cur_parent.
-                let cross = lim.rest_parent_axis.cross(cur_parent);
+                let cross = rest_parent_axis.cross(cur_parent);
                 let sin_a = cross.length();
-                let cos_a = clamp_f32(lim.rest_parent_axis.dot(cur_parent), -1.0, 1.0);
+                let cos_a = clamp_f32(rest_parent_axis.dot(cur_parent), -1.0, 1.0);
                 if sin_a > 1e-6 {
                     let q = Quat::from_axis_angle(cross * (1.0 / sin_a), atan2(sin_a, cos_a));
-                    q.rotate(lim.rest_axis).normalize_or_zero()
+                    q.rotate(rest_axis).normalize_or_zero()
                 } else if cos_a < 0.0 {
-                    -lim.rest_axis
+                    -rest_axis
                 } else {
-                    lim.rest_axis
+                    rest_axis
                 }
             }
         };
@@ -1430,24 +1556,20 @@ pub(crate) fn derive_rod_angular_velocities(
 
 #[inline]
 fn strand_angular_damping(asset: &SoftBodyAsset3d, rod_idx: usize) -> f32 {
-    for meta in &asset.hair_strands {
-        let start = meta.rod_start as usize;
-        if rod_idx >= start && rod_idx < start + meta.rod_count as usize {
-            return meta.angular_damping;
-        }
-    }
-    2.0
+    asset
+        .rod_to_strand
+        .get(rod_idx)
+        .and_then(|&s| asset.hair_strands.get(s as usize))
+        .map_or(2.0, |meta| meta.angular_damping)
 }
 
 #[inline]
 fn strand_max_angular_velocity(asset: &SoftBodyAsset3d, rod_idx: usize) -> f32 {
-    for meta in &asset.hair_strands {
-        let start = meta.rod_start as usize;
-        if rod_idx >= start && rod_idx < start + meta.rod_count as usize {
-            return meta.max_angular_velocity;
-        }
-    }
-    50.0
+    asset
+        .rod_to_strand
+        .get(rod_idx)
+        .and_then(|&s| asset.hair_strands.get(s as usize))
+        .map_or(50.0, |meta| meta.max_angular_velocity)
 }
 
 /// Checks if a single rod's world-transform influence should use its endpoints' weight map.

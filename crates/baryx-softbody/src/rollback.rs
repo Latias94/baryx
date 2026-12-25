@@ -39,6 +39,7 @@ const SEC_LOD: u32 = 1 << 4;
 const SEC_PLASTICITY: u32 = 1 << 5;
 const SEC_VERTEX_SPLIT: u32 = 1 << 6;
 const SEC_ANIM_TARGETS: u32 = 1 << 7;
+const SEC_FRAME_META: u32 = 1 << 8;
 const ALL_V04_SECTIONS: u32 = SEC_LOCAL_SPACE
     | SEC_RODS
     | SEC_LOCAL_COLLIDERS
@@ -46,10 +47,12 @@ const ALL_V04_SECTIONS: u32 = SEC_LOCAL_SPACE
     | SEC_LOD
     | SEC_PLASTICITY
     | SEC_VERTEX_SPLIT
-    | SEC_ANIM_TARGETS;
+    | SEC_ANIM_TARGETS
+    | SEC_FRAME_META;
 
-const LOCAL_SPACE_WORDS: usize = 34;
-const LOD_WORDS: usize = 3;
+const LOCAL_SPACE_WORDS: usize = 33;
+const LOD_WORDS: usize = 4;
+const FRAME_META_WORDS: usize = 7; // initial_rot(4) + recenter_offset(3)
 const SPARE_PARTICLE_STRIDE: usize = 15; // tag, body.idx, body.gen, x(3), vel(3), anchor(3), inv_mass, radius, parent
 
 // Only the controller and the host extension access this fixed wire image.
@@ -63,12 +66,17 @@ pub(crate) struct Shared {
     v04_mask: AtomicU32,
     active_particles: AtomicU32,
     active_edges: AtomicU32,
+    local_collider_count: AtomicU32,
     local_frame_active: AtomicBool,
     ref_rot_bits: [AtomicU32; 4],
+    initial_rot_bits: [AtomicU32; 4],
+    recenter_offset_bits: [AtomicU32; 3],
     lod_blend_bits: AtomicU32,
     lod_interval: AtomicU32,
-    sec_offsets: [AtomicU32; 8],
+    sec_offsets: [AtomicU32; 9],
     base_particles: usize,
+    base_edges: usize,
+    extra_edge_capacity: usize,
     edges: Range<usize>,
     bends: Range<usize>,
     faces: Range<usize>,
@@ -85,6 +93,8 @@ impl Drop for Guard<'_> {
 pub(crate) struct SharedDebugReader<'a> {
     shared: &'a Shared,
     particle_count: usize,
+    pub active_particles: usize,
+    pub active_edges: usize,
     shift: DVec3,
     local_frame_active: bool,
     ref_rot: Quat,
@@ -103,8 +113,8 @@ impl SharedDebugReader<'_> {
         (self.shift + DVec3::from(oriented)).sub_to_f32(DVec3::ZERO)
     }
 
-    pub fn edge_torn(&self, i: usize) -> bool {
-        self.shared.bit(self.shared.edges.start, i)
+    pub fn edge_disabled(&self, i: usize) -> bool {
+        self.shared.is_edge_disabled_locked(i)
     }
 
     pub fn bend_torn(&self, i: usize) -> bool {
@@ -116,32 +126,42 @@ impl SharedDebugReader<'_> {
     }
 
     #[inline]
+    pub fn face(&self, face_index: usize) -> [usize; 3] {
+        self.shared.load_face_locked(face_index)
+    }
+
+    #[inline]
+    pub fn edge(&self, edge_index: usize) -> [usize; 2] {
+        self.shared.load_edge_locked(edge_index)
+    }
+
+    #[inline]
+    pub fn bend(&self, bend_index: usize) -> [usize; 4] {
+        self.shared.load_bend_locked(bend_index)
+    }
+
+    #[inline]
     pub fn x(&self, index: usize) -> Vec3 {
-        if index < self.shared.base_particles {
-            self.relative(HEADER_WORDS + index * PARTICLE_STRIDE + PARTICLE_X_OFFSET)
-        } else {
-            let local = self.shared.load_particle_x_locked(index);
-            let oriented = if self.local_frame_active {
-                self.ref_rot.rotate(local)
-            } else {
-                local
-            };
-            (self.shift + DVec3::from(oriented)).sub_to_f32(DVec3::ZERO)
-        }
+        let oriented = self.shared.load_oriented_x_locked(index);
+        (self.shift + DVec3::from(oriented)).sub_to_f32(DVec3::ZERO)
     }
 
     #[inline]
     pub fn pin_tag(&self, index: usize) -> u32 {
-        if index < self.shared.base_particles {
-            self.shared.words[HEADER_WORDS + index * PARTICLE_STRIDE].load(Ordering::Relaxed)
-        } else {
-            0
-        }
+        self.shared.load_pin_tag_locked(index)
     }
 
     #[inline]
     pub fn pin_anchor(&self, index: usize) -> Vec3 {
-        self.relative(HEADER_WORDS + index * PARTICLE_STRIDE + PARTICLE_ANCHOR_OFFSET)
+        if index < self.shared.base_particles {
+            self.relative(HEADER_WORDS + index * PARTICLE_STRIDE + PARTICLE_ANCHOR_OFFSET)
+        } else {
+            let split_off = self.shared.sec_offsets[6].load(Ordering::Relaxed) as usize;
+            let spare_idx = index - self.shared.base_particles;
+            self.relative(
+                split_off + 2 + spare_idx * SPARE_PARTICLE_STRIDE + PARTICLE_ANCHOR_OFFSET,
+            )
+        }
     }
 
     #[inline]
@@ -185,10 +205,12 @@ fn max_v04_wire_words<P>(a: &SoftBodyAsset3d, f: &Frame<P>) -> usize {
             + f.extra_edge_capacity * 2
             + f.dyn_extra_torn_edges.len()
             + f.dyn_bends.len() * 4
+            + f.split_edge_marks.len()
     } else {
         0
     };
     let sec_anim = 1 + f.base_particles * 6;
+    let sec_meta = FRAME_META_WORDS;
     base_words
         + tear_words
         + v04_header
@@ -200,6 +222,7 @@ fn max_v04_wire_words<P>(a: &SoftBodyAsset3d, f: &Frame<P>) -> usize {
         + sec_plast
         + sec_split
         + sec_anim
+        + sec_meta
 }
 
 impl Shared {
@@ -226,6 +249,7 @@ impl Shared {
             v04_mask: AtomicU32::new(0),
             active_particles: AtomicU32::new(frame.active_particles as u32),
             active_edges: AtomicU32::new(frame.active_edges as u32),
+            local_collider_count: AtomicU32::new(frame.local_collider_count as u32),
             local_frame_active: AtomicBool::new(frame.local_frame_active),
             ref_rot_bits: [
                 AtomicU32::new(frame.ref_rot.x.to_bits()),
@@ -233,10 +257,23 @@ impl Shared {
                 AtomicU32::new(frame.ref_rot.z.to_bits()),
                 AtomicU32::new(frame.ref_rot.w.to_bits()),
             ],
+            initial_rot_bits: [
+                AtomicU32::new(frame.initial_rot.x.to_bits()),
+                AtomicU32::new(frame.initial_rot.y.to_bits()),
+                AtomicU32::new(frame.initial_rot.z.to_bits()),
+                AtomicU32::new(frame.initial_rot.w.to_bits()),
+            ],
+            recenter_offset_bits: [
+                AtomicU32::new(frame.recenter_offset.x.to_bits()),
+                AtomicU32::new(frame.recenter_offset.y.to_bits()),
+                AtomicU32::new(frame.recenter_offset.z.to_bits()),
+            ],
             lod_blend_bits: AtomicU32::new(frame.lod_blend.to_bits()),
             lod_interval: AtomicU32::new(frame.lod_step_interval),
             sec_offsets: core::array::from_fn(|_| AtomicU32::new(0)),
             base_particles: frame.base_particles,
+            base_edges: frame.base_edges,
+            extra_edge_capacity: frame.extra_edge_capacity,
             edges,
             bends,
             faces,
@@ -262,38 +299,50 @@ impl Shared {
         self.words[..len].iter().map(|v| v.load(Ordering::Relaxed))
     }
 
-    pub fn load<P: WorldPos3>(&self, f: &mut Frame<P>) {
+    pub fn load<P: WorldPos3>(&self, f: &mut Frame<P>) -> Result {
         let _guard = self.lock();
         let len = self.live_len.load(Ordering::Relaxed) as usize;
-        let _ = f.decode_canonical(
+        let res = f.decode_canonical(
             &self.asset,
             self.edges.start,
             self.faces.end,
             len,
             self.read_live(),
         );
+        debug_assert!(res.is_ok(), "Shared canonical load failed: {res:?}");
+        res
     }
 
     fn write<P: WorldPos3>(&self, f: &Frame<P>) {
         let mut i = 0usize;
-        let mut offsets = [0u32; 8];
+        let mut offsets = [0u32; 9];
         let mask = f.v04_section_mask(&self.asset);
         f.encode_canonical(&self.asset, mask, &mut offsets, |v| {
             self.words[i].store(v, Ordering::Relaxed);
             i += 1;
         });
+        debug_assert!(i <= self.words.len());
         self.live_len.store(i as u32, Ordering::Relaxed);
         self.v04_mask.store(mask, Ordering::Relaxed);
         self.active_particles
             .store(f.active_particles as u32, Ordering::Relaxed);
         self.active_edges
             .store(f.active_edges as u32, Ordering::Relaxed);
+        self.local_collider_count
+            .store(f.local_collider_count as u32, Ordering::Relaxed);
         self.local_frame_active
             .store(f.local_frame_active, Ordering::Relaxed);
         self.ref_rot_bits[0].store(f.ref_rot.x.to_bits(), Ordering::Relaxed);
         self.ref_rot_bits[1].store(f.ref_rot.y.to_bits(), Ordering::Relaxed);
         self.ref_rot_bits[2].store(f.ref_rot.z.to_bits(), Ordering::Relaxed);
         self.ref_rot_bits[3].store(f.ref_rot.w.to_bits(), Ordering::Relaxed);
+        self.initial_rot_bits[0].store(f.initial_rot.x.to_bits(), Ordering::Relaxed);
+        self.initial_rot_bits[1].store(f.initial_rot.y.to_bits(), Ordering::Relaxed);
+        self.initial_rot_bits[2].store(f.initial_rot.z.to_bits(), Ordering::Relaxed);
+        self.initial_rot_bits[3].store(f.initial_rot.w.to_bits(), Ordering::Relaxed);
+        self.recenter_offset_bits[0].store(f.recenter_offset.x.to_bits(), Ordering::Relaxed);
+        self.recenter_offset_bits[1].store(f.recenter_offset.y.to_bits(), Ordering::Relaxed);
+        self.recenter_offset_bits[2].store(f.recenter_offset.z.to_bits(), Ordering::Relaxed);
         self.lod_blend_bits
             .store(f.lod_blend.to_bits(), Ordering::Relaxed);
         self.lod_interval
@@ -303,17 +352,23 @@ impl Shared {
         }
     }
 
-    pub fn publish<P: WorldPos3>(&self, f: &Frame<P>, backup: &mut Frame<P>) {
+    pub fn publish<P: WorldPos3>(&self, f: &Frame<P>, backup: &mut Frame<P>) -> Result {
         let _guard = self.lock();
         let len = self.live_len.load(Ordering::Relaxed) as usize;
-        let _ = backup.decode_canonical(
+        let res = backup.decode_canonical(
             &self.asset,
             self.edges.start,
             self.faces.end,
             len,
             self.read_live(),
         );
+        debug_assert!(
+            res.is_ok(),
+            "Shared canonical backup decode failed: {res:?}"
+        );
+        res?;
         self.write(f);
+        Ok(())
     }
 
     pub fn store<P: WorldPos3>(&self, f: &Frame<P>) {
@@ -341,9 +396,64 @@ impl Shared {
         self.words[idx].load(Ordering::Relaxed) & (1 << (i % 32)) != 0
     }
 
+    /// Offsets inside `SEC_VERTEX_SPLIT` (caller holds `self.lock()` and verified `SEC_VERTEX_SPLIT` bit).
+    fn split_layout_locked(&self) -> (usize, usize, usize, usize, usize, usize, usize, usize) {
+        let split_off = self.sec_offsets[6].load(Ordering::Relaxed) as usize;
+        let active_p = self.words[split_off].load(Ordering::Relaxed) as usize;
+        let active_e = self.words[split_off + 1].load(Ordering::Relaxed) as usize;
+        let spare_p = active_p - self.base_particles;
+        let extra_e = active_e - self.base_edges;
+        let base_im_off = split_off + 2 + spare_p * SPARE_PARTICLE_STRIDE;
+        let faces_off = base_im_off + self.base_particles;
+        let edges_off = faces_off + self.asset.faces.len() * 3;
+        let extra_props_off = edges_off + active_e * 2;
+        let extra_torn_off = extra_props_off + extra_e * 2;
+        let extra_torn_words = self.extra_edge_capacity.div_ceil(32);
+        let bends_off = extra_torn_off + extra_torn_words;
+        let split_marks_off = bends_off + self.asset.bends.len() * 4;
+        (
+            split_off,
+            active_p,
+            active_e,
+            base_im_off,
+            faces_off,
+            edges_off,
+            extra_torn_off,
+            split_marks_off,
+        )
+    }
+
+    fn is_edge_disabled_locked(&self, i: usize) -> bool {
+        let active_e = self.active_edges.load(Ordering::Relaxed) as usize;
+        if i >= active_e {
+            return false;
+        }
+        if i < self.base_edges {
+            return self.bit(self.edges.start, i);
+        }
+        let mask = self.v04_mask.load(Ordering::Relaxed);
+        if (mask & SEC_VERTEX_SPLIT) != 0 {
+            let (_, _, _, _, _, _, extra_torn_off, _) = self.split_layout_locked();
+            return self.bit(extra_torn_off, i - self.base_edges);
+        }
+        false
+    }
+
     pub fn is_edge_torn(&self, i: usize) -> bool {
         let _guard = self.lock();
-        self.bit(self.edges.start, i)
+        let active_e = self.active_edges.load(Ordering::Relaxed) as usize;
+        if i >= active_e {
+            return false;
+        }
+        if self.is_edge_disabled_locked(i) {
+            return true;
+        }
+        let mask = self.v04_mask.load(Ordering::Relaxed);
+        if (mask & SEC_VERTEX_SPLIT) != 0 {
+            let (_, _, _, _, _, _, _, split_marks_off) = self.split_layout_locked();
+            return self.bit(split_marks_off, i);
+        }
+        false
     }
 
     pub fn is_face_torn(&self, i: usize) -> bool {
@@ -378,6 +488,16 @@ impl Shared {
         self.active_particles.load(Ordering::Relaxed) as usize
     }
 
+    pub fn active_edge_count(&self) -> usize {
+        let _guard = self.lock();
+        self.active_edges.load(Ordering::Relaxed) as usize
+    }
+
+    pub fn local_collider_count(&self) -> usize {
+        let _guard = self.lock();
+        self.local_collider_count.load(Ordering::Relaxed) as usize
+    }
+
     pub fn lod_state(&self) -> SoftBodyLod3d {
         let _guard = self.lock();
         SoftBodyLod3d {
@@ -405,6 +525,33 @@ impl Shared {
         )
     }
 
+    fn load_initial_rot_locked(&self) -> Quat {
+        Quat::from_xyzw(
+            f32::from_bits(self.initial_rot_bits[0].load(Ordering::Relaxed)),
+            f32::from_bits(self.initial_rot_bits[1].load(Ordering::Relaxed)),
+            f32::from_bits(self.initial_rot_bits[2].load(Ordering::Relaxed)),
+            f32::from_bits(self.initial_rot_bits[3].load(Ordering::Relaxed)),
+        )
+    }
+
+    fn load_recenter_offset_locked(&self) -> Vec3 {
+        Vec3::new(
+            f32::from_bits(self.recenter_offset_bits[0].load(Ordering::Relaxed)),
+            f32::from_bits(self.recenter_offset_bits[1].load(Ordering::Relaxed)),
+            f32::from_bits(self.recenter_offset_bits[2].load(Ordering::Relaxed)),
+        )
+    }
+
+    fn load_pin_tag_locked(&self, index: usize) -> u32 {
+        if index < self.base_particles {
+            self.words[HEADER_WORDS + index * PARTICLE_STRIDE].load(Ordering::Relaxed)
+        } else {
+            let split_off = self.sec_offsets[6].load(Ordering::Relaxed) as usize;
+            let spare_idx = index - self.base_particles;
+            self.words[split_off + 2 + spare_idx * SPARE_PARTICLE_STRIDE].load(Ordering::Relaxed)
+        }
+    }
+
     fn load_particle_x_locked(&self, index: usize) -> Vec3 {
         if index < self.base_particles {
             self.load_vec3(HEADER_WORDS + index * PARTICLE_STRIDE + PARTICLE_X_OFFSET)
@@ -425,13 +572,13 @@ impl Shared {
         }
     }
 
-    fn load_blended_local_x_locked(&self, index: usize, initial_rot: Quat) -> Vec3 {
+    fn load_blended_local_x_locked(&self, index: usize) -> Vec3 {
         let sim_x = self.load_particle_x_locked(index);
         let blend = f32::from_bits(self.lod_blend_bits.load(Ordering::Relaxed));
         if blend >= 1.0 {
             return sim_x;
         }
-        let anim_x = self.load_anim_target_locked(index, initial_rot);
+        let anim_x = self.load_anim_target_locked(index);
         if blend <= 0.0 {
             anim_x
         } else {
@@ -439,7 +586,7 @@ impl Shared {
         }
     }
 
-    fn load_anim_target_locked(&self, index: usize, initial_rot: Quat) -> Vec3 {
+    fn load_anim_target_locked(&self, index: usize) -> Vec3 {
         let mask = self.v04_mask.load(Ordering::Relaxed);
         if (mask & SEC_ANIM_TARGETS) != 0 && index < self.base_particles {
             let off = self.sec_offsets[7].load(Ordering::Relaxed) as usize;
@@ -464,14 +611,14 @@ impl Shared {
         if self.local_frame_active.load(Ordering::Relaxed) {
             self.asset.rest[base_idx]
         } else {
-            initial_rot
-                .rotate(self.asset.rest[base_idx])
-                .flush_subnormal()
+            let initial_rot = self.load_initial_rot_locked();
+            let recenter = self.load_recenter_offset_locked();
+            (initial_rot.rotate(self.asset.rest[base_idx]) - recenter).flush_subnormal()
         }
     }
 
-    fn load_oriented_x_locked(&self, index: usize, initial_rot: Quat) -> Vec3 {
-        let local = self.load_blended_local_x_locked(index, initial_rot);
+    fn load_oriented_x_locked(&self, index: usize) -> Vec3 {
+        let local = self.load_blended_local_x_locked(index);
         if self.local_frame_active.load(Ordering::Relaxed) {
             self.load_ref_rot_locked().rotate(local).flush_subnormal()
         } else {
@@ -482,11 +629,7 @@ impl Shared {
     fn load_face_locked(&self, face_index: usize) -> [usize; 3] {
         let mask = self.v04_mask.load(Ordering::Relaxed);
         if (mask & SEC_VERTEX_SPLIT) != 0 {
-            let split_off = self.sec_offsets[6].load(Ordering::Relaxed) as usize;
-            let active_p = self.words[split_off].load(Ordering::Relaxed) as usize;
-            let spare_count = active_p - self.base_particles;
-            let faces_off =
-                split_off + 2 + spare_count * SPARE_PARTICLE_STRIDE + self.base_particles;
+            let (_, _, _, _, faces_off, _, _, _) = self.split_layout_locked();
             let base = faces_off + face_index * 3;
             [
                 self.words[base].load(Ordering::Relaxed) as usize,
@@ -495,6 +638,37 @@ impl Shared {
             ]
         } else {
             self.asset.faces[face_index]
+        }
+    }
+
+    fn load_edge_locked(&self, edge_index: usize) -> [usize; 2] {
+        let mask = self.v04_mask.load(Ordering::Relaxed);
+        if (mask & SEC_VERTEX_SPLIT) != 0 {
+            let (_, _, _, _, _, edges_off, _, _) = self.split_layout_locked();
+            let base = edges_off + edge_index * 2;
+            [
+                self.words[base].load(Ordering::Relaxed) as usize,
+                self.words[base + 1].load(Ordering::Relaxed) as usize,
+            ]
+        } else {
+            self.asset.distances[edge_index].vertices
+        }
+    }
+
+    fn load_bend_locked(&self, bend_index: usize) -> [usize; 4] {
+        let mask = self.v04_mask.load(Ordering::Relaxed);
+        if (mask & SEC_VERTEX_SPLIT) != 0 {
+            let (_, _, _, _, _, _, extra_torn_off, _) = self.split_layout_locked();
+            let bends_off = extra_torn_off + self.extra_edge_capacity.div_ceil(32);
+            let base = bends_off + bend_index * 4;
+            [
+                self.words[base].load(Ordering::Relaxed) as usize,
+                self.words[base + 1].load(Ordering::Relaxed) as usize,
+                self.words[base + 2].load(Ordering::Relaxed) as usize,
+                self.words[base + 3].load(Ordering::Relaxed) as usize,
+            ]
+        } else {
+            self.asset.bends[bend_index].vertices
         }
     }
 
@@ -517,6 +691,8 @@ impl Shared {
                 let reader = SharedDebugReader {
                     shared: self,
                     particle_count,
+                    active_particles: self.active_particles.load(Ordering::Relaxed) as usize,
+                    active_edges: self.active_edges.load(Ordering::Relaxed) as usize,
                     shift: self.load_origin::<P>().to_dvec3() - origin.to_dvec3(),
                     local_frame_active: self.local_frame_active.load(Ordering::Relaxed),
                     ref_rot: self.load_ref_rot_locked(),
@@ -560,10 +736,10 @@ impl Shared {
         )
     }
 
-    pub fn particle_position<P: WorldPos3>(&self, index: usize, initial_rot: Quat) -> P {
+    pub fn particle_position<P: WorldPos3>(&self, index: usize) -> P {
         let _guard = self.lock();
         let origin = self.load_origin::<P>();
-        let x = self.load_oriented_x_locked(index, initial_rot);
+        let x = self.load_oriented_x_locked(index);
         origin.add_f32(x)
     }
 
@@ -577,24 +753,24 @@ impl Shared {
         }
     }
 
-    pub fn read_positions<P: WorldPos3>(&self, out: &mut [P], initial_rot: Quat) -> Result<usize> {
+    pub fn read_positions<P: WorldPos3>(&self, out: &mut [P]) -> Result<usize> {
         let _guard = self.lock();
         let count = self.active_particles.load(Ordering::Relaxed) as usize;
         require(out.len() >= count)?;
         let origin = self.load_origin::<P>();
         for (i, dst) in out[..count].iter_mut().enumerate() {
-            let x = self.load_oriented_x_locked(i, initial_rot);
+            let x = self.load_oriented_x_locked(i);
             *dst = origin.add_f32(x);
         }
         Ok(count)
     }
 
-    pub fn read_local_positions(&self, out: &mut [Vec3], initial_rot: Quat) -> Result<usize> {
+    pub fn read_local_positions(&self, out: &mut [Vec3]) -> Result<usize> {
         let _guard = self.lock();
         let count = self.active_particles.load(Ordering::Relaxed) as usize;
         require(out.len() >= count)?;
         for (i, dst) in out[..count].iter_mut().enumerate() {
-            *dst = self.load_blended_local_x_locked(i, initial_rot);
+            *dst = self.load_blended_local_x_locked(i);
         }
         Ok(count)
     }
@@ -620,7 +796,6 @@ impl Shared {
         &self,
         origin: P,
         out: &mut [Vec3],
-        initial_rot: Quat,
     ) -> Result<usize> {
         let _guard = self.lock();
         let count = self.active_particles.load(Ordering::Relaxed) as usize;
@@ -629,7 +804,7 @@ impl Shared {
         let shift = frame_origin.to_dvec3() - origin.to_dvec3();
         finite(shift.is_finite())?;
         for i in 0..count {
-            let x = self.load_oriented_x_locked(i, initial_rot);
+            let x = self.load_oriented_x_locked(i);
             let rel = DVec3::new(
                 shift.x + f64::from(x.x),
                 shift.y + f64::from(x.y),
@@ -639,7 +814,7 @@ impl Shared {
             finite(rel.is_finite())?;
         }
         for (i, dst) in out[..count].iter_mut().enumerate() {
-            let x = self.load_oriented_x_locked(i, initial_rot);
+            let x = self.load_oriented_x_locked(i);
             *dst = DVec3::new(
                 shift.x + f64::from(x.x),
                 shift.y + f64::from(x.y),
@@ -675,7 +850,6 @@ impl Shared {
         &self,
         binding: &RenderStrandBinding3d,
         out: &mut [P],
-        initial_rot: Quat,
     ) -> Result<usize> {
         let count = binding.render_vertex_count();
         require(out.len() >= count)?;
@@ -683,6 +857,7 @@ impl Shared {
         let origin = self.load_origin::<P>();
         let local_active = self.local_frame_active.load(Ordering::Relaxed);
         let ref_q = self.load_ref_rot_locked();
+        let initial_rot = self.load_initial_rot_locked();
         let rod_off = self.sec_offsets[1].load(Ordering::Relaxed) as usize;
         let has_rods = !self.asset.rods.is_empty() && rod_off > 0;
         let guide_n = self.active_particles.load(Ordering::Relaxed) as usize;
@@ -695,11 +870,13 @@ impl Shared {
                 }
                 let gv = inf.guide_vertex as usize;
                 require(gv < guide_n)?;
-                let gpos = self.load_blended_local_x_locked(gv, initial_rot);
+                let gpos = self.load_blended_local_x_locked(gv);
                 let grot = if has_rods && (inf.guide_rod as usize) < self.asset.rods.len() {
                     self.load_quat(rod_off + (inf.guide_rod as usize) * 7)
-                } else {
+                } else if local_active {
                     Quat::IDENTITY
+                } else {
+                    initial_rot
                 };
                 accum += (gpos + grot.rotate(inf.local_offset)) * inf.weight;
             }
@@ -717,7 +894,6 @@ impl Shared {
         &self,
         skinning: &ClothProxySkinning3d,
         out: &mut [P],
-        initial_rot: Quat,
     ) -> Result<usize> {
         let count = skinning.render_vertex_count();
         require(out.len() >= count)?;
@@ -728,9 +904,9 @@ impl Shared {
             let fi = b.face_index as usize;
             require(fi < face_count)?;
             let [i0, i1, i2] = self.load_face_locked(fi);
-            let p0 = self.load_oriented_x_locked(i0, initial_rot);
-            let p1 = self.load_oriented_x_locked(i1, initial_rot);
-            let p2 = self.load_oriented_x_locked(i2, initial_rot);
+            let p0 = self.load_oriented_x_locked(i0);
+            let p1 = self.load_oriented_x_locked(i1);
+            let p2 = self.load_oriented_x_locked(i2);
             let base = p0 * b.barycentric[0] + p1 * b.barycentric[1] + p2 * b.barycentric[2];
             let pos = if b.normal_offset != 0.0 {
                 let n = (p1 - p0).cross(p2 - p0).normalize_or_zero();
@@ -780,34 +956,44 @@ impl Shared {
         let _guard = self.lock();
         let mask = self.v04_mask.load(Ordering::Relaxed);
         let active_n = self.active_particles.load(Ordering::Relaxed) as usize;
-        let mut sum = 0.0_f32;
+        let def_w = self.asset.default_inv_mass;
+        let eff_w = |pin_tag: u32, raw_w: f32| -> f32 {
+            match pin_tag {
+                1 => 0.0,
+                _ if raw_w == 0.0 => def_w,
+                _ => raw_w,
+            }
+        };
+        let mut sum = 0.0_f64;
         if (mask & SEC_VERTEX_SPLIT) != 0 {
-            let split_off = self.sec_offsets[6].load(Ordering::Relaxed) as usize;
+            let (split_off, _, _, base_im_off, _, _, _, _) = self.split_layout_locked();
             let spare_count = active_n - self.base_particles;
-            let base_im_off = split_off + 2 + spare_count * SPARE_PARTICLE_STRIDE;
             for i in 0..self.base_particles {
-                let w = f32::from_bits(self.words[base_im_off + i].load(Ordering::Relaxed));
+                let raw_w = f32::from_bits(self.words[base_im_off + i].load(Ordering::Relaxed));
+                let w = eff_w(self.load_pin_tag_locked(i), raw_w);
                 if w > 0.0 {
-                    sum += 1.0 / w;
+                    sum += 1.0 / f64::from(w);
                 }
             }
             for s in 0..spare_count {
-                let w = f32::from_bits(
+                let raw_w = f32::from_bits(
                     self.words[split_off + 2 + s * SPARE_PARTICLE_STRIDE + 12]
                         .load(Ordering::Relaxed),
                 );
+                let w = eff_w(self.load_pin_tag_locked(self.base_particles + s), raw_w);
                 if w > 0.0 {
-                    sum += 1.0 / w;
+                    sum += 1.0 / f64::from(w);
                 }
             }
         } else {
-            for &w in &self.asset.weights {
+            for (i, &raw_w) in self.asset.weights.iter().enumerate() {
+                let w = eff_w(self.load_pin_tag_locked(i), raw_w);
                 if w > 0.0 {
-                    sum += 1.0 / w;
+                    sum += 1.0 / f64::from(w);
                 }
             }
         }
-        sum
+        sum as f32
     }
 
     pub fn read_active_faces(&self, out: &mut [[usize; 3]]) -> Result<usize> {
@@ -820,16 +1006,14 @@ impl Shared {
         Ok(count)
     }
 
-    pub fn min_neo_hookean_det_f(&self, initial_rot: Quat) -> Option<f32> {
+    pub fn min_neo_hookean_det_f(&self) -> Option<f32> {
         if self.asset.neo_hookean_tets.is_empty() {
             return None;
         }
         let _guard = self.lock();
         let mut min_det = f32::INFINITY;
         for tet in &self.asset.neo_hookean_tets {
-            let p = tet
-                .vertices
-                .map(|i| self.load_blended_local_x_locked(i, initial_rot));
+            let p = tet.vertices.map(|i| self.load_blended_local_x_locked(i));
             let ds = baryx_foundation::math::Mat3 {
                 x_axis: p[1] - p[0],
                 y_axis: p[2] - p[0],
@@ -847,16 +1031,16 @@ impl Shared {
         Some(min_det)
     }
 
-    pub fn world_aabb<P: WorldPos3>(&self, radii: &[f32], margin: f32, initial_rot: Quat) -> Aabb3 {
+    pub fn world_aabb<P: WorldPos3>(&self, radii: &[f32], margin: f32) -> Aabb3 {
         let _guard = self.lock();
         let origin = self.load_origin::<P>();
         let count = self.active_particles.load(Ordering::Relaxed) as usize;
-        let first_x = self.load_oriented_x_locked(0, initial_rot);
+        let first_x = self.load_oriented_x_locked(0);
         let mut lo = first_x;
         let mut hi = first_x;
         let split_off = self.sec_offsets[6].load(Ordering::Relaxed) as usize;
         for i in 0..count {
-            let x = self.load_oriented_x_locked(i, initial_rot);
+            let x = self.load_oriented_x_locked(i);
             let r = if let Some(&rad) = radii.get(i) {
                 rad
             } else {
@@ -880,7 +1064,6 @@ impl Shared {
         ray_origin: P,
         dir: Vec3,
         max_t: f32,
-        initial_rot: Quat,
     ) -> Result<Option<SoftBodyRayHit3d<P>>> {
         finite(ray_origin.to_dvec3().is_finite() && dir.is_finite() && max_t.is_finite())?;
         require(dir != Vec3::ZERO && max_t >= 0.0)?;
@@ -898,10 +1081,10 @@ impl Shared {
         let mut best_t = f64::from(max_t);
 
         // Coarse local AABB slab reject before scanning triangles.
-        let mut lo = self.load_oriented_x_locked(0, initial_rot);
+        let mut lo = self.load_oriented_x_locked(0);
         let mut hi = lo;
         for i in 1..count {
-            let p = self.load_oriented_x_locked(i, initial_rot);
+            let p = self.load_oriented_x_locked(i);
             lo = lo.min(p);
             hi = hi.max(p);
         }
@@ -915,9 +1098,9 @@ impl Shared {
                 continue;
             }
             let [i0, i1, i2] = self.load_face_locked(face_index);
-            let p0 = self.load_oriented_x_locked(i0, initial_rot);
-            let p1 = self.load_oriented_x_locked(i1, initial_rot);
-            let p2 = self.load_oriented_x_locked(i2, initial_rot);
+            let p0 = self.load_oriented_x_locked(i0);
+            let p1 = self.load_oriented_x_locked(i1);
+            let p2 = self.load_oriented_x_locked(i2);
 
             let a = DVec3::new(f64::from(p0.x), f64::from(p0.y), f64::from(p0.z));
             let b = DVec3::new(f64::from(p1.x), f64::from(p1.y), f64::from(p1.z));
@@ -1067,6 +1250,9 @@ impl<P: WorldPos3> WorldExtension for Extension<P> {
             f.ref_pos = shift(f.ref_pos);
             f.prev_ref_pos = shift(f.prev_ref_pos);
         }
+        for z in &mut f.wind_zones[..f.wind_zone_count] {
+            z.shift_origin(delta)?;
+        }
         f.validate()?;
         self.shared.write(f);
         Ok(())
@@ -1127,19 +1313,19 @@ impl<P: WorldPos3> WorldExtension for Extension<P> {
                 }
             }
         } else if is_v04 && !self.scratch.split_dirty {
-            // When vertex-split has not rewritten faces/bends, tear dependencies remain exact.
+            // When vertex-split has not rewritten faces/bends, tear dependencies remain exact;
+            // unconditionally rebuild from torn_edges to reject forged torn faces/bends even when
+            // torn_edges is all zeros.
             let f = &mut self.scratch;
-            if f.torn_edges.iter().any(|&w| w != 0) {
-                f.torn_faces.fill(0);
-                f.torn_bends.fill(0);
-                for (i, &word) in f.torn_edges.iter().enumerate() {
-                    let mut bits = word;
-                    while bits != 0 {
-                        let edge = i * 32 + bits.trailing_zeros() as usize;
-                        self.tears
-                            .mark_dependents(edge, &mut f.torn_faces, &mut f.torn_bends);
-                        bits &= bits - 1;
-                    }
+            f.torn_faces.fill(0);
+            f.torn_bends.fill(0);
+            for (i, &word) in f.torn_edges.iter().enumerate() {
+                let mut bits = word;
+                while bits != 0 {
+                    let edge = i * 32 + bits.trailing_zeros() as usize;
+                    self.tears
+                        .mark_dependents(edge, &mut f.torn_faces, &mut f.torn_bends);
+                    bits &= bits - 1;
                 }
             }
         }
@@ -1151,7 +1337,7 @@ impl<P: WorldPos3> WorldExtension for Extension<P> {
         } else {
             require(mask == 0)?;
         }
-        let mut dummy_offsets = [0u32; 8];
+        let mut dummy_offsets = [0u32; 9];
         let mut valid = true;
         self.scratch
             .encode_canonical(&self.shared.asset, mask, &mut dummy_offsets, |w| {
@@ -1261,7 +1447,11 @@ impl<P: WorldPos3> Frame<P> {
         if self.wind_zone_count > 0 {
             mask |= SEC_WIND_ZONES;
         }
-        if self.lod_blend != 1.0 || self.lod_step_interval != 1 || self.lod_tick_accum != 0 {
+        if self.lod_blend != 1.0
+            || self.lod_step_interval != 1
+            || self.lod_tick_accum != 0
+            || self.lod_dt_accum != 0.0
+        {
             mask |= SEC_LOD;
         }
         if self.has_plasticity_delta(a) {
@@ -1272,6 +1462,11 @@ impl<P: WorldPos3> Frame<P> {
         }
         if self.anim_targets_active {
             mask |= SEC_ANIM_TARGETS;
+        }
+        let meta_non_default =
+            xyzw(self.initial_rot) != xyzw(Quat::IDENTITY) || xyz(self.recenter_offset) != [0; 3];
+        if meta_non_default && (mask != 0 || a.has_v04_data() || self.has_v04_config) {
+            mask |= SEC_FRAME_META;
         }
         mask
     }
@@ -1288,7 +1483,7 @@ impl<P: WorldPos3> Frame<P> {
         &self,
         _a: &SoftBodyAsset3d,
         v04_mask: u32,
-        offsets: &mut [u32; 8],
+        offsets: &mut [u32; 9],
         emit_raw: impl FnMut(u32),
     ) {
         let mut out = WordEmitter {
@@ -1407,6 +1602,7 @@ impl<P: WorldPos3> Frame<P> {
             out.push(flush_subnormal_f32(self.lod_blend).to_bits());
             out.push(self.lod_step_interval);
             out.push(self.lod_tick_accum);
+            out.push(flush_subnormal_f32(self.lod_dt_accum).to_bits());
         }
 
         if (v04_mask & SEC_PLASTICITY) != 0 {
@@ -1463,6 +1659,9 @@ impl<P: WorldPos3> Frame<P> {
             for &b in &self.dyn_bends {
                 out.push_slice(b);
             }
+            for &w in &self.split_edge_marks {
+                out.push(w);
+            }
         }
 
         if (v04_mask & SEC_ANIM_TARGETS) != 0 {
@@ -1474,6 +1673,12 @@ impl<P: WorldPos3> Frame<P> {
             for &p in &self.anim_targets_prev {
                 out.push_slice(xyz(p));
             }
+        }
+
+        if (v04_mask & SEC_FRAME_META) != 0 {
+            offsets[8] = out.pos;
+            out.push_slice(xyzw(self.initial_rot));
+            out.push_slice(xyz(self.recenter_offset));
         }
     }
 
@@ -1521,11 +1726,12 @@ impl<P: WorldPos3> Frame<P> {
             self.skinned_normals[k] = rd.next_vec3();
         }
 
+        let canonical_v04_meta = total_words > tear_end || a.has_v04_data() || self.has_v04_config;
         if total_words == base_words {
             self.torn_edges.fill(0);
             self.torn_bends.fill(0);
             self.torn_faces.fill(0);
-            self.reset_v04_section_defaults(a);
+            self.reset_v04_section_defaults(a, canonical_v04_meta);
             return Ok(());
         }
 
@@ -1539,7 +1745,7 @@ impl<P: WorldPos3> Frame<P> {
             }
         }
 
-        self.reset_v04_section_defaults(a);
+        self.reset_v04_section_defaults(a, canonical_v04_meta);
         if total_words == tear_end {
             return Ok(());
         }
@@ -1616,6 +1822,7 @@ impl<P: WorldPos3> Frame<P> {
             self.lod_blend = f32::from_bits(rd.next_u32());
             self.lod_step_interval = rd.next_u32();
             self.lod_tick_accum = rd.next_u32();
+            self.lod_dt_accum = f32::from_bits(rd.next_u32());
         }
 
         if (v04_mask & SEC_PLASTICITY) != 0 {
@@ -1656,7 +1863,8 @@ impl<P: WorldPos3> Frame<P> {
                 + active_e * 2
                 + extra_e * 2
                 + self.dyn_extra_torn_edges.len()
-                + self.dyn_bends.len() * 4;
+                + self.dyn_bends.len() * 4
+                + self.split_edge_marks.len();
             require(rd.remaining >= need)?;
             self.active_particles = active_p;
             self.active_edges = active_e;
@@ -1695,6 +1903,9 @@ impl<P: WorldPos3> Frame<P> {
             for dst in &mut self.dyn_bends {
                 *dst = [rd.next_u32(), rd.next_u32(), rd.next_u32(), rd.next_u32()];
             }
+            for dst in &mut self.split_edge_marks {
+                *dst = rd.next_u32();
+            }
             if !self.extra_edge_capacity.is_multiple_of(32) && !self.dyn_extra_torn_edges.is_empty()
             {
                 let last = self.extra_edge_capacity / 32;
@@ -1702,6 +1913,14 @@ impl<P: WorldPos3> Frame<P> {
             }
             for idx in extra_e..self.extra_edge_capacity {
                 require(!is_bit_set(&self.dyn_extra_torn_edges, idx))?;
+            }
+            let total_cap_edges = self.base_edges + self.extra_edge_capacity;
+            if !total_cap_edges.is_multiple_of(32) && !self.split_edge_marks.is_empty() {
+                let last = total_cap_edges / 32;
+                require(self.split_edge_marks[last] >> (total_cap_edges % 32) == 0)?;
+            }
+            for idx in active_e..total_cap_edges {
+                require(!is_bit_set(&self.split_edge_marks, idx))?;
             }
         }
 
@@ -1718,6 +1937,12 @@ impl<P: WorldPos3> Frame<P> {
             for dst in &mut self.anim_targets_prev {
                 *dst = rd.next_vec3();
             }
+        }
+
+        if (v04_mask & SEC_FRAME_META) != 0 {
+            require(rd.remaining >= FRAME_META_WORDS)?;
+            self.initial_rot = rd.next_quat();
+            self.recenter_offset = rd.next_vec3();
         }
 
         require(rd.remaining == 0)?;
@@ -1830,5 +2055,421 @@ mod tests {
         }
         ext.restore_tier1(&cut).unwrap();
         assert_eq!(shared.torn_edge_count(), 1);
+    }
+
+    #[test]
+    fn single_section_tier1_roundtrips_and_local_space_33_word_layout() {
+        use crate::{
+            HairStrandDesc3d, LocalCollider3d, LocalSpaceConfig3d, PlasticityConfig3d, TearMode,
+            WindZone3d, tearing::split_vertex_at_edge,
+        };
+        use baryx_3d::Vec3;
+
+        let make_pair = |asset: Arc<SoftBodyAsset3d>,
+                         pose: BodyPose3d<Vec3>,
+                         cfg: SoftBodyConfig3d|
+         -> (Frame<Vec3>, Arc<Shared>, Extension<Vec3>) {
+            let frame = Frame::new(&asset, pose, cfg).unwrap();
+            let shared = Arc::new(Shared::new(1, [0x5A; 32], asset.clone(), &frame));
+            let ext = Extension {
+                shared: shared.clone(),
+                tears: asset.tears.clone(),
+                scratch: frame.clone(),
+            };
+            (frame, shared, ext)
+        };
+
+        let verify_single_section = |asset: Arc<SoftBodyAsset3d>,
+                                     pose: BodyPose3d<Vec3>,
+                                     cfg: SoftBodyConfig3d,
+                                     expected_mask: u32,
+                                     mutate: &dyn Fn(&SoftBodyAsset3d, &mut Frame<Vec3>)|
+         -> usize {
+            let (mut frame, shared, mut ext) = make_pair(asset.clone(), pose, cfg);
+            let mut clean = Vec::new();
+            ext.capture_tier1(&mut clean);
+
+            mutate(&asset, &mut frame);
+            frame.validate().unwrap();
+            assert_eq!(
+                frame.v04_section_mask(&asset),
+                expected_mask,
+                "expected single section mask {expected_mask:#x}"
+            );
+            shared.store(&frame);
+
+            let mut snap = Vec::new();
+            ext.capture_tier1(&mut snap);
+            let total_words = (snap.len() - 32) / 4;
+            let payload_words = total_words - shared.faces.end - 2;
+
+            // Restore back to clean, then restore single-section snapshot, then re-capture!
+            ext.restore_tier1(&clean).unwrap();
+            ext.restore_tier1(&snap).unwrap();
+            let mut re = Vec::new();
+            ext.capture_tier1(&mut re);
+            assert_eq!(re, snap, "single-section mask {expected_mask:#x} drifted");
+            payload_words
+        };
+
+        let cloth = Arc::new(
+            SoftBodyAsset3d::cloth_grid(3, 3, 0.2, 0.02, 1e-4, 1e-3)
+                .unwrap()
+                .with_max_split_vertices(4)
+                .unwrap(),
+        );
+        let id_pose = BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY);
+
+        // 1. SEC_LOCAL_SPACE alone — must emit EXACTLY LOCAL_SPACE_WORDS (33) words!
+        let ls_words = verify_single_section(
+            cloth.clone(),
+            id_pose,
+            SoftBodyConfig3d::default(),
+            SEC_LOCAL_SPACE,
+            &|_, f| {
+                f.local_frame_active = true;
+                f.ref_has_delta = true;
+                f.local_space = LocalSpaceConfig3d {
+                    linear_inertia_scale: 0.4,
+                    angular_inertia_scale: 0.6,
+                    max_frame_linear_velocity: 12.0,
+                    max_frame_angular_velocity: 8.0,
+                    induced_wind_scale: 0.25,
+                };
+                f.ref_step_dt = 1.0 / 60.0;
+                f.ref_pos = Vec3::new(1.0, 2.0, 3.0);
+                f.ref_rot = Quat::from_axis_angle(Vec3::Y, 0.5).normalize();
+                f.prev_ref_pos = Vec3::new(0.5, 2.0, 3.0);
+                f.prev_ref_rot = Quat::IDENTITY;
+                f.ref_lin_vel = Vec3::new(30.0, 0.0, 0.0);
+                f.ref_ang_vel = Vec3::new(0.0, 1.5, 0.0);
+            },
+        );
+        assert_eq!(ls_words, LOCAL_SPACE_WORDS);
+        assert_eq!(LOCAL_SPACE_WORDS, 33);
+
+        // 2. SEC_RODS alone
+        let hair_desc = HairStrandDesc3d::new(
+            (0..4)
+                .map(|k| Vec3::new(0.0, -(k as f32) * 0.1, 0.0))
+                .collect(),
+            0.01,
+        );
+        let hair = Arc::new(SoftBodyAsset3d::hair_strands(&[hair_desc]).unwrap());
+        let rod_words = verify_single_section(
+            hair.clone(),
+            id_pose,
+            SoftBodyConfig3d::default(),
+            SEC_RODS,
+            &|_, f| {
+                f.rod_rotations[0] = Quat::from_axis_angle(Vec3::Z, 0.3).normalize();
+                f.rod_ang_vel[0] = Vec3::new(0.1, -0.2, 0.3);
+            },
+        );
+        assert_eq!(rod_words, hair.rods.len() * 7);
+
+        // 3. SEC_LOCAL_COLLIDERS alone
+        let col_words = verify_single_section(
+            cloth.clone(),
+            id_pose,
+            SoftBodyConfig3d::default(),
+            SEC_LOCAL_COLLIDERS,
+            &|_, f| {
+                let c = LocalCollider3d::plane(Vec3::new(1.0, 1.0, 0.0), 0.25)
+                    .validated()
+                    .unwrap();
+                f.local_colliders[0] = LocalColliderState {
+                    curr: c,
+                    prev_shape: c.shape,
+                };
+                f.local_collider_count = 1;
+            },
+        );
+        assert_eq!(col_words, 1 + LocalColliderState::WORDS_PER_ENTRY);
+
+        // 4. SEC_WIND_ZONES alone
+        let wz_words = verify_single_section(
+            cloth.clone(),
+            id_pose,
+            SoftBodyConfig3d::default(),
+            SEC_WIND_ZONES,
+            &|_, f| {
+                f.wind_zones[0] = WindZone3d::Vortex {
+                    center: Vec3::new(0.2, 0.1, 0.0),
+                    axis: Vec3::new(1.0, 1.0, 0.0),
+                    tangential_speed: 6.0,
+                    inward_pull: 1.0,
+                    radius: 1.5,
+                }
+                .validated()
+                .unwrap();
+                f.wind_zone_count = 1;
+                f.wind_time = 0.25;
+            },
+        );
+        assert_eq!(wz_words, 2 + WindZone3d::WORDS_PER_ENTRY);
+
+        // 5. SEC_LOD alone
+        let lod_words = verify_single_section(
+            cloth.clone(),
+            id_pose,
+            SoftBodyConfig3d::default(),
+            SEC_LOD,
+            &|_, f| {
+                f.lod_blend = 0.75;
+                f.lod_step_interval = 4;
+                f.lod_tick_accum = 2;
+                f.lod_dt_accum = 2.0 / 60.0;
+            },
+        );
+        assert_eq!(lod_words, LOD_WORDS);
+
+        // 6. SEC_PLASTICITY alone
+        let pl_cfg = SoftBodyConfig3d {
+            plasticity: PlasticityConfig3d {
+                yield_strain: 0.05,
+                yield_angle: 0.1,
+                creep_rate: 4.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let pl_words =
+            verify_single_section(cloth.clone(), id_pose, pl_cfg, SEC_PLASTICITY, &|_, f| {
+                f.plastic_edge_rest[0] *= 1.15;
+                if !f.plastic_bend_rest.is_empty() {
+                    f.plastic_bend_rest[0] += 0.2;
+                }
+            });
+        assert_eq!(pl_words, 2 + cloth.distances.len() + cloth.bends.len());
+
+        // 7. SEC_VERTEX_SPLIT alone
+        let vs_cfg = SoftBodyConfig3d {
+            tear_mode: TearMode::VertexSplit,
+            max_split_vertices: 4,
+            ..Default::default()
+        };
+        let vs_words =
+            verify_single_section(cloth.clone(), id_pose, vs_cfg, SEC_VERTEX_SPLIT, &|a, f| {
+                let mut scratch = crate::tearing::VertexSplitScratch::new(
+                    a.particle_count() + f.split_capacity,
+                    a.faces.len(),
+                );
+                assert!(split_vertex_at_edge(a, f, &mut scratch, 4));
+            });
+        assert!(vs_words > 0);
+
+        // 8. SEC_ANIM_TARGETS alone
+        let anim_words = verify_single_section(
+            cloth.clone(),
+            id_pose,
+            SoftBodyConfig3d::default(),
+            SEC_ANIM_TARGETS,
+            &|_, f| {
+                f.anim_targets_active = true;
+                f.anim_targets_has_prev = true;
+                f.anim_targets_curr[0] = Vec3::new(0.0, 0.1, 0.2);
+                f.anim_targets_prev[0] = Vec3::new(0.0, 0.05, 0.1);
+            },
+        );
+        assert_eq!(anim_words, 1 + cloth.particle_count() * 6);
+
+        // 9. SEC_FRAME_META alone (v0.4 config + non-identity initial_rot, no other section active)
+        let meta_cfg = SoftBodyConfig3d {
+            tear_mode: TearMode::VertexSplit,
+            max_split_vertices: 4,
+            ..Default::default()
+        };
+        let meta_words =
+            verify_single_section(cloth, id_pose, meta_cfg, SEC_FRAME_META, &|_, f| {
+                f.initial_rot =
+                    Quat::from_axis_angle(Vec3::Y, core::f32::consts::FRAC_PI_2).normalize();
+            });
+        assert_eq!(meta_words, FRAME_META_WORDS);
+    }
+
+    #[test]
+    fn hostile_tier1_v04_forgeries_are_rejected_without_publishing() {
+        use crate::{TearMode, tearing::split_vertex_at_edge};
+        use baryx_3d::Vec3;
+
+        let patch_word = |bytes: &mut [u8], word_idx: usize, val: u32| {
+            let off = 32 + word_idx * 4;
+            bytes[off..off + 4].copy_from_slice(&val.to_le_bytes());
+        };
+        let read_word = |bytes: &[u8], word_idx: usize| -> u32 {
+            let off = 32 + word_idx * 4;
+            u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap())
+        };
+
+        let asset = Arc::new(
+            SoftBodyAsset3d::cloth_grid(3, 3, 0.2, 0.02, 1e-4, 1e-3)
+                .unwrap()
+                .with_max_split_vertices(4)
+                .unwrap(),
+        );
+        let cfg = SoftBodyConfig3d {
+            tear_mode: TearMode::VertexSplit,
+            max_split_vertices: 4,
+            ..Default::default()
+        };
+        let mut frame =
+            Frame::new(&asset, BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY), cfg).unwrap();
+        let shared = Arc::new(Shared::new(7, [0x33; 32], asset.clone(), &frame));
+        let mut ext = Extension {
+            shared: shared.clone(),
+            tears: asset.tears.clone(),
+            scratch: frame.clone(),
+        };
+
+        let mut clean = Vec::new();
+        ext.capture_tier1(&mut clean);
+
+        let assert_rejected = |ext: &mut Extension<Vec3>, forged: &[u8], baseline: &[u8]| {
+            assert_eq!(
+                ext.restore_tier1(forged),
+                Err(PhysicsError::InvalidParameter),
+                "hostile Tier-1 payload must be rejected"
+            );
+            let mut live = Vec::new();
+            ext.capture_tier1(&mut live);
+            assert_eq!(
+                live, baseline,
+                "rejected payload must not mutate live state"
+            );
+        };
+
+        // A. SEC_LOCAL_SPACE forgeries: non-unit ref_rot/prev_ref_rot & ref_has_delta when inactive,
+        //    AND forged torn_faces / torn_bends while torn_edges == 0 in a v0.4 (!split_dirty) payload!
+        frame.local_frame_active = true;
+        frame.ref_has_delta = true;
+        frame.ref_step_dt = 1.0 / 60.0;
+        frame.ref_rot = Quat::IDENTITY;
+        frame.prev_ref_rot = Quat::IDENTITY;
+        shared.store(&frame);
+        let mut ls_snap = Vec::new();
+        ext.capture_tier1(&mut ls_snap);
+        ext.restore_tier1(&clean).unwrap();
+
+        let ls_start = shared.faces.end + 2;
+        // 1. Non-unit ref_rot (offset +13..+17 inside SEC_LOCAL_SPACE: flags(1)+6 f32+ref_pos(6) = 13)
+        let mut bad_ref_rot = ls_snap.clone();
+        patch_word(&mut bad_ref_rot, ls_start + 13, 2.0f32.to_bits());
+        assert_rejected(&mut ext, &bad_ref_rot, &clean);
+
+        // 2. Non-unit prev_ref_rot (offset +23..+27: +13+4+6 = 23)
+        let mut bad_prev_rot = ls_snap.clone();
+        patch_word(&mut bad_prev_rot, ls_start + 23, 2.0f32.to_bits());
+        assert_rejected(&mut ext, &bad_prev_rot, &clean);
+
+        // 3. ref_has_delta=true while local_frame_active=false (ls_flags = 0b10)
+        let mut bad_delta_flag = ls_snap.clone();
+        patch_word(&mut bad_delta_flag, ls_start, 0b10);
+        assert_rejected(&mut ext, &bad_delta_flag, &clean);
+
+        // 4. Forged torn_faces & torn_bends while torn_edges is all-zeros in v0.4 !split_dirty!
+        for off in [shared.faces.start, shared.bends.start] {
+            let mut forged_tear = ls_snap.clone();
+            patch_word(&mut forged_tear, off, 1);
+            assert_rejected(&mut ext, &forged_tear, &clean);
+        }
+
+        // B. SEC_LOD forgeries: tick_accum >= interval, interval==1 with accum>0, frozen with accum>0
+        let mut lod_frame =
+            Frame::new(&asset, BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY), cfg).unwrap();
+        lod_frame.lod_blend = 0.5;
+        lod_frame.lod_step_interval = 3;
+        lod_frame.lod_tick_accum = 1;
+        lod_frame.lod_dt_accum = 1.0 / 60.0;
+        shared.store(&lod_frame);
+        let mut lod_snap = Vec::new();
+        ext.capture_tier1(&mut lod_snap);
+        ext.restore_tier1(&clean).unwrap();
+
+        let lod_start = shared.faces.end + 2;
+        // 1. lod_tick_accum == lod_step_interval (3 >= 3)
+        let mut bad_accum = lod_snap.clone();
+        patch_word(&mut bad_accum, lod_start + 2, 3);
+        assert_rejected(&mut ext, &bad_accum, &clean);
+
+        // 2. lod_step_interval == 1 with non-zero tick_accum
+        let mut bad_int1 = lod_snap.clone();
+        patch_word(&mut bad_int1, lod_start + 1, 1);
+        patch_word(&mut bad_int1, lod_start + 2, 1);
+        assert_rejected(&mut ext, &bad_int1, &clean);
+
+        // 3. lod_blend == 0.0 (frozen) with non-zero tick_accum / dt_accum
+        let mut bad_frozen = lod_snap.clone();
+        patch_word(&mut bad_frozen, lod_start, 0.0f32.to_bits());
+        assert_rejected(&mut ext, &bad_frozen, &clean);
+
+        // C. SEC_FRAME_META forgery: non-unit initial_rot
+        let mut meta_frame =
+            Frame::new(&asset, BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY), cfg).unwrap();
+        meta_frame.initial_rot =
+            Quat::from_axis_angle(Vec3::Y, core::f32::consts::FRAC_PI_2).normalize();
+        shared.store(&meta_frame);
+        let mut meta_snap = Vec::new();
+        ext.capture_tier1(&mut meta_snap);
+        ext.restore_tier1(&clean).unwrap();
+
+        let meta_start = shared.faces.end + 2;
+        let mut bad_init_rot = meta_snap.clone();
+        patch_word(&mut bad_init_rot, meta_start, 3.0f32.to_bits());
+        assert_rejected(&mut ext, &bad_init_rot, &clean);
+
+        // D. SEC_VERTEX_SPLIT forgeries: dyn_edge_rest <= 0, dyn_edge_comp < 0, duplicate vertices
+        let mut vs_frame =
+            Frame::new(&asset, BodyPose3d::new(Vec3::ZERO, Quat::IDENTITY), cfg).unwrap();
+        let mut scratch = crate::tearing::VertexSplitScratch::new(
+            asset.particle_count() + vs_frame.split_capacity,
+            asset.faces.len(),
+        );
+        assert!(split_vertex_at_edge(&asset, &mut vs_frame, &mut scratch, 4));
+        assert!(vs_frame.active_edges > vs_frame.base_edges);
+        shared.store(&vs_frame);
+        let mut vs_snap = Vec::new();
+        ext.capture_tier1(&mut vs_snap);
+        ext.restore_tier1(&clean).unwrap();
+
+        let vs_start = shared.faces.end + 2;
+        let active_p = read_word(&vs_snap, vs_start) as usize;
+        let active_e = read_word(&vs_snap, vs_start + 1) as usize;
+        let spare_p = active_p - vs_frame.base_particles;
+        let faces_off = vs_start + 2 + spare_p * SPARE_PARTICLE_STRIDE + vs_frame.base_particles;
+        let edges_off = faces_off + vs_frame.dyn_faces.len() * 3;
+        let extra_params_off = edges_off + active_e * 2;
+        let extra_torn_off = extra_params_off + (active_e - vs_frame.base_edges) * 2;
+        let bends_off = extra_torn_off + vs_frame.dyn_extra_torn_edges.len();
+
+        // 1. Duplicate vertex in dyn_faces ([v0, v0, v2])
+        let mut dup_face = vs_snap.clone();
+        let f0 = read_word(&dup_face, faces_off);
+        patch_word(&mut dup_face, faces_off + 1, f0);
+        assert_rejected(&mut ext, &dup_face, &clean);
+
+        // 2. Duplicate vertex in dyn_edges ([e0, e0])
+        let mut dup_edge = vs_snap.clone();
+        let e0 = read_word(&dup_edge, edges_off);
+        patch_word(&mut dup_edge, edges_off + 1, e0);
+        assert_rejected(&mut ext, &dup_edge, &clean);
+
+        // 3. dyn_edge_rest <= 0.0 on extra edge
+        let mut zero_rest = vs_snap.clone();
+        patch_word(&mut zero_rest, extra_params_off, 0.0f32.to_bits());
+        assert_rejected(&mut ext, &zero_rest, &clean);
+
+        // 4. dyn_edge_comp < 0.0 on extra edge
+        let mut neg_comp = vs_snap.clone();
+        patch_word(&mut neg_comp, extra_params_off + 1, (-1e-4f32).to_bits());
+        assert_rejected(&mut ext, &neg_comp, &clean);
+
+        // 5. Duplicate vertex in dyn_bends ([b0, b0, b2, b3])
+        if !vs_frame.dyn_bends.is_empty() {
+            let mut dup_bend = vs_snap.clone();
+            let b0 = read_word(&dup_bend, bends_off);
+            patch_word(&mut dup_bend, bends_off + 1, b0);
+            assert_rejected(&mut ext, &dup_bend, &clean);
+        }
     }
 }

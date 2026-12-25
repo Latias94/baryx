@@ -8,7 +8,7 @@ use alloc::{vec, vec::Vec};
 use baryx_3d::Vec3;
 use baryx_foundation::{
     hash::CanonicalHasher,
-    math::{abs_f32, clamp_f32, flush_subnormal_f32, max_f32, min_f32},
+    math::{abs_f32, clamp_f32, flush_subnormal_f32, min_f32},
 };
 use core::f32::consts::{PI, TAU};
 
@@ -135,6 +135,12 @@ pub(crate) struct VertexSplitScratch {
     neighbor_sides: Vec<u8>,
     /// Side assignment (`0`, `1`, or `u8::MAX` if not incident) for each face during the current split.
     face_sides: Vec<u8>,
+    /// Preallocated BFS queue of incident faces for topological fan connectivity checks.
+    fan_queue: Vec<u32>,
+    /// Preallocated visited flags per face for fan connectivity checks.
+    fan_visited: Vec<u8>,
+    /// Preallocated incident face list around candidate vertex `s`.
+    incident_faces: Vec<u32>,
 }
 
 impl VertexSplitScratch {
@@ -142,6 +148,9 @@ impl VertexSplitScratch {
         Self {
             neighbor_sides: vec![0; max_particles],
             face_sides: vec![u8::MAX; face_count],
+            fan_queue: Vec::with_capacity(face_count),
+            fan_visited: vec![0; face_count],
+            incident_faces: Vec::with_capacity(face_count),
         }
     }
 }
@@ -152,13 +161,19 @@ impl VertexSplitScratch {
 /// Conserves exact total mass (`mass_a + mass_b == mass_orig`), keeps manifold triangle topology
 /// cleanly separated across the crack plane, duplicates crack-seam boundary edges into preallocated
 /// spare edge slots, and tears straddling dihedral hinges. Falls back to severing `edge_index`
-/// cleanly if no spare vertex slot remains or neither endpoint has a splittable fan.
+/// cleanly (marking dependent dynamic faces and bends) if no spare vertex/edge slot remains or
+/// neither endpoint has a topologically connected splittable fan.
 pub(crate) fn is_dyn_edge_torn<P>(f: &Frame<P>, edge_index: usize) -> bool {
     if edge_index < f.base_edges {
         is_bit_set(&f.torn_edges, edge_index)
     } else {
         is_bit_set(&f.dyn_extra_torn_edges, edge_index - f.base_edges)
     }
+}
+
+pub(crate) fn is_edge_split_or_torn<P>(f: &Frame<P>, edge_index: usize) -> bool {
+    is_dyn_edge_torn(f, edge_index)
+        || (!f.split_edge_marks.is_empty() && is_bit_set(&f.split_edge_marks, edge_index))
 }
 
 pub(crate) fn set_dyn_edge_torn<P>(f: &mut Frame<P>, edge_index: usize) {
@@ -169,23 +184,72 @@ pub(crate) fn set_dyn_edge_torn<P>(f: &mut Frame<P>, edge_index: usize) {
     }
 }
 
+/// Severs `edge_index` and marks all dependent faces and dihedral bends cleanly.
+/// When `f.split_dirty` is true, computes dependencies symmetrically from live `dyn_faces` /
+/// `dyn_edges` / `dyn_bends` for both base edges and duplicated seam edges.
+pub(crate) fn mark_dyn_edge_torn_with_dependents<P>(
+    asset: &SoftBodyAsset3d,
+    f: &mut Frame<P>,
+    edge_index: usize,
+) -> bool {
+    if edge_index >= f.active_edges || is_dyn_edge_torn(f, edge_index) {
+        return false;
+    }
+    if !f.split_dirty && edge_index < asset.distances.len() {
+        return mark_edge_torn(asset, f, edge_index);
+    }
+    set_dyn_edge_torn(f, edge_index);
+    let [u, v] = f.dyn_edges[edge_index];
+    let face_n = f.dyn_faces.len();
+    for fi in 0..face_n {
+        if !is_bit_set(&f.torn_faces, fi) {
+            let tri = f.dyn_faces[fi];
+            if tri.contains(&u) && tri.contains(&v) {
+                set_bit(&mut f.torn_faces, fi);
+            }
+        }
+    }
+    for bi in 0..f.dyn_bends.len() {
+        if is_bit_set(&f.torn_bends, bi) {
+            continue;
+        }
+        let [e0, e1, opp0, opp1] = f.dyn_bends[bi];
+        let is_hinge = (e0 == u && e1 == v) || (e0 == v && e1 == u);
+        if is_hinge {
+            set_bit(&mut f.torn_bends, bi);
+            continue;
+        }
+        let wing_matches = |w: u32| -> bool {
+            let wing = [e0, e1, w];
+            if !(wing.contains(&u) && wing.contains(&v)) {
+                return false;
+            }
+            // Match TearAdjacency: break hinge when a side edge of an existing wing face tears.
+            (0..face_n).any(|fi| {
+                let tri = f.dyn_faces[fi];
+                tri.contains(&e0) && tri.contains(&e1) && tri.contains(&w)
+            })
+        };
+        if wing_matches(opp0) || wing_matches(opp1) {
+            set_bit(&mut f.torn_bends, bi);
+        }
+    }
+    true
+}
+
 pub(crate) fn split_vertex_at_edge<P>(
     asset: &SoftBodyAsset3d,
     f: &mut Frame<P>,
     scratch: &mut VertexSplitScratch,
     edge_index: usize,
 ) -> bool {
-    if edge_index >= f.active_edges || is_dyn_edge_torn(f, edge_index) {
+    if edge_index >= f.active_edges || is_edge_split_or_torn(f, edge_index) {
         return false;
     }
     let [u, v] = f.dyn_edges[edge_index].map(|i| i as usize);
     let max_particles = f.x.len();
     if f.active_particles >= max_particles {
-        if edge_index < asset.distances.len() {
-            return mark_edge_torn(asset, f, edge_index);
-        }
-        set_dyn_edge_torn(f, edge_index);
-        return true;
+        return mark_dyn_edge_torn_with_dependents(asset, f, edge_index);
     }
 
     // Order candidate vertices deterministically: prefer movable vertices, higher face valence,
@@ -201,23 +265,18 @@ pub(crate) fn split_vertex_at_edge<P>(
         }
 
         if !f.dyn_faces.is_empty() {
-            if try_split_triangle_fan(asset, f, scratch, s, n_crack) {
+            if try_split_triangle_fan(asset, f, scratch, s, n_crack, edge_index) {
                 f.split_dirty = true;
                 return true;
             }
-        } else if try_split_edge_fan(f, s, other) {
+        } else if try_split_edge_fan(f, s, other, edge_index) {
             f.split_dirty = true;
             return true;
         }
     }
 
-    // Fallback when neither endpoint can split (e.g. boundary tip or both pinned): sever edge.
-    if edge_index < asset.distances.len() {
-        mark_edge_torn(asset, f, edge_index)
-    } else {
-        set_dyn_edge_torn(f, edge_index);
-        true
-    }
+    // Fallback when neither endpoint can split (e.g. boundary tip, disconnected fan, capacity, or both pinned).
+    mark_dyn_edge_torn_with_dependents(asset, f, edge_index)
 }
 
 fn order_split_candidates<P>(f: &Frame<P>, u: usize, v: usize) -> [(usize, usize); 2] {
@@ -241,24 +300,59 @@ fn order_split_candidates<P>(f: &Frame<P>, u: usize, v: usize) -> [(usize, usize
     }
 }
 
+/// Checks whether two triangles incident to `s32` share an edge `(s32, w)` with `w != s32`.
+#[inline]
+fn share_fan_edge(t0: [u32; 3], t1: [u32; 3], s32: u32) -> bool {
+    for &v in &t0 {
+        if v != s32 && t1.contains(&v) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Computes `f64`-checked mass split `(inv_m0, inv_m1)` before any frame state mutation.
+#[inline]
+fn preflight_mass_split(inv_m_orig_f32: f32, frac0: f32) -> Option<(f32, f32)> {
+    let inv_m_orig = f64::from(inv_m_orig_f32);
+    if !inv_m_orig.is_finite() || inv_m_orig <= 0.0 {
+        return None;
+    }
+    let m_orig = 1.0 / inv_m_orig;
+    let m0 = m_orig * f64::from(frac0);
+    let m1 = m_orig - m0;
+    if !(m0 > 0.0 && m1 > 0.0 && m0.is_finite() && m1.is_finite()) {
+        return None;
+    }
+    let inv_m0 = flush_subnormal_f32((1.0 / m0) as f32);
+    let inv_m1 = flush_subnormal_f32((1.0 / m1) as f32);
+    if inv_m0.is_finite() && inv_m0 > 0.0 && inv_m1.is_finite() && inv_m1 > 0.0 {
+        Some((inv_m0, inv_m1))
+    } else {
+        None
+    }
+}
+
 fn try_split_triangle_fan<P>(
     asset: &SoftBodyAsset3d,
     f: &mut Frame<P>,
     scratch: &mut VertexSplitScratch,
     s: usize,
     n_crack: Vec3,
+    edge_index: usize,
 ) -> bool {
+    if f.active_particles >= f.x.len() {
+        return false;
+    }
     let s32 = s as u32;
     let base_n = asset.particle_count();
     let face_n = f.dyn_faces.len();
     scratch.face_sides[..face_n].fill(u8::MAX);
     scratch.neighbor_sides[..f.active_particles].fill(0);
+    scratch.incident_faces.clear();
 
-    let mut count0 = 0usize;
-    let mut count1 = 0usize;
-    let mut area0 = 0.0_f32;
-    let mut area1 = 0.0_f32;
-
+    // 1. Gather incident faces and initial geometric half-plane classification.
+    let mut best_side1_face: Option<(usize, f32)> = None;
     for fi in 0..face_n {
         if is_bit_set(&f.torn_faces, fi) {
             continue;
@@ -267,12 +361,103 @@ fn try_split_triangle_fan<P>(
         if !tri.contains(&s32) {
             continue;
         }
+        scratch.incident_faces.push(fi as u32);
         let [a, b, c] = tri.map(|i| i as usize);
         let centroid = (f.x[a] + f.x[b] + f.x[c]) * (1.0 / 3.0);
-        let side = u8::from((centroid - f.x[s]).dot(n_crack) > 0.0);
+        let proj = (centroid - f.x[s]).dot(n_crack);
+        let side = u8::from(proj > 0.0);
         scratch.face_sides[fi] = side;
+        if side == 1 && best_side1_face.is_none_or(|(bf, bp)| proj > bp || (proj == bp && fi < bf))
+        {
+            best_side1_face = Some((fi, proj));
+        }
+    }
 
-        // Rest area for mass partitioning (falls back to current area if rest indices are split).
+    let Some((seed1, _)) = best_side1_face else {
+        return false;
+    };
+
+    // 2. Enforce topological fan connectivity: extract one single edge-connected side-1 wedge
+    //    starting from `seed1`; return any disconnected side-1 islands to side 0, then verify
+    //    side 0 is non-empty and forms one single edge-connected component around `s`.
+    for &fi_u32 in &scratch.incident_faces {
+        scratch.fan_visited[fi_u32 as usize] = 0;
+    }
+    scratch.fan_queue.clear();
+    scratch.fan_queue.push(seed1 as u32);
+    scratch.fan_visited[seed1] = 1;
+    let mut head = 0;
+    while head < scratch.fan_queue.len() {
+        let cur = scratch.fan_queue[head] as usize;
+        head += 1;
+        let t_cur = f.dyn_faces[cur];
+        for &cand_u32 in &scratch.incident_faces {
+            let cand = cand_u32 as usize;
+            if scratch.face_sides[cand] == 1
+                && scratch.fan_visited[cand] == 0
+                && share_fan_edge(t_cur, f.dyn_faces[cand], s32)
+            {
+                scratch.fan_visited[cand] = 1;
+                scratch.fan_queue.push(cand_u32);
+            }
+        }
+    }
+    for &fi_u32 in &scratch.incident_faces {
+        let fi = fi_u32 as usize;
+        if scratch.face_sides[fi] == 1 && scratch.fan_visited[fi] == 0 {
+            scratch.face_sides[fi] = 0;
+        }
+    }
+
+    // Verify side 0 is non-empty and edge-connected around `s` (no bow-tie non-manifold split).
+    let mut seed0 = None;
+    let mut total_side0 = 0usize;
+    for &fi_u32 in &scratch.incident_faces {
+        let fi = fi_u32 as usize;
+        scratch.fan_visited[fi] = 0;
+        if scratch.face_sides[fi] == 0 {
+            total_side0 += 1;
+            if seed0.is_none() {
+                seed0 = Some(fi);
+            }
+        }
+    }
+    let Some(seed0) = seed0 else {
+        return false;
+    };
+    scratch.fan_queue.clear();
+    scratch.fan_queue.push(seed0 as u32);
+    scratch.fan_visited[seed0] = 1;
+    let mut head0 = 0;
+    while head0 < scratch.fan_queue.len() {
+        let cur = scratch.fan_queue[head0] as usize;
+        head0 += 1;
+        let t_cur = f.dyn_faces[cur];
+        for &cand_u32 in &scratch.incident_faces {
+            let cand = cand_u32 as usize;
+            if scratch.face_sides[cand] == 0
+                && scratch.fan_visited[cand] == 0
+                && share_fan_edge(t_cur, f.dyn_faces[cand], s32)
+            {
+                scratch.fan_visited[cand] = 1;
+                scratch.fan_queue.push(cand_u32);
+            }
+        }
+    }
+    if scratch.fan_queue.len() != total_side0 {
+        return false;
+    }
+
+    // 3. Accumulate areas and neighbor side masks from the verified connected fan partition.
+    let mut count0 = 0usize;
+    let mut count1 = 0usize;
+    let mut area0 = 0.0_f32;
+    let mut area1 = 0.0_f32;
+    for &fi_u32 in &scratch.incident_faces {
+        let fi = fi_u32 as usize;
+        let tri = f.dyn_faces[fi];
+        let [a, b, c] = tri.map(|i| i as usize);
+        let side = scratch.face_sides[fi];
         let ra = asset.rest[base_vertex(a, base_n, &f.split_parent)];
         let rb = asset.rest[base_vertex(b, base_n, &f.split_parent)];
         let rc = asset.rest[base_vertex(c, base_n, &f.split_parent)];
@@ -290,36 +475,58 @@ fn try_split_triangle_fan<P>(
             }
         }
     }
-
     if count0 == 0 || count1 == 0 {
         return false;
     }
 
-    // Allocate spare vertex slot cleanly (zero heap allocation).
-    let v_new = f.active_particles;
-    let v_new32 = v_new as u32;
-    f.active_particles += 1;
+    // 4. Atomic preflight: verify spare edge capacity AND finite f64 mass split BEFORE any mutation!
+    let edge_count_before = f.active_edges;
+    let mut needed_extra_edges = 0usize;
+    for ei in 0..edge_count_before {
+        if is_dyn_edge_torn(f, ei) {
+            continue;
+        }
+        let [a, b] = f.dyn_edges[ei];
+        if a == s32 || b == s32 {
+            let other = if a == s32 { b } else { a } as usize;
+            if scratch.neighbor_sides[other] == 0b11 {
+                needed_extra_edges += 1;
+            }
+        }
+    }
+    if edge_count_before
+        .checked_add(needed_extra_edges)
+        .is_none_or(|total| total > f.dyn_edges.len())
+    {
+        return false;
+    }
 
-    // Exact mass conservation: mass_0 + mass_1 == mass_orig.
-    let m_orig = 1.0 / f.dyn_inv_mass[s];
     let total_area = area0 + area1;
     let frac0 = if total_area > 1e-12 {
         clamp_f32(area0 / total_area, 0.1, 0.9)
     } else {
         clamp_f32(count0 as f32 / (count0 + count1) as f32, 0.1, 0.9)
     };
-    let m0 = m_orig * frac0;
-    let m1 = m_orig - m0;
-    f.dyn_inv_mass[s] = flush_subnormal_f32(1.0 / m0);
-    f.dyn_inv_mass[v_new] = flush_subnormal_f32(1.0 / m1);
+    let Some((inv_m0, inv_m1)) = preflight_mass_split(f.dyn_inv_mass[s], frac0) else {
+        return false;
+    };
+
+    // 5. Commit spare vertex slot cleanly (zero heap allocation; all preflights succeeded).
+    let v_new = f.active_particles;
+    let v_new32 = v_new as u32;
+    f.active_particles += 1;
+
+    f.dyn_inv_mass[s] = inv_m0;
+    f.dyn_inv_mass[v_new] = inv_m1;
     f.x[v_new] = f.x[s];
     f.velocity[v_new] = f.velocity[s];
     f.pins[v_new] = Pin::Free;
     f.dyn_radii[v_new] = f.dyn_radii[s];
     f.split_parent[v_new - base_n] = base_vertex(s, base_n, &f.split_parent) as u32;
 
-    // 1. Rewrite side-1 incident triangles from `s` -> `v_new` (manifold intact, zero deleted tris).
-    for fi in 0..face_n {
+    // Rewrite side-1 incident triangles from `s` -> `v_new` (manifold intact, zero deleted tris).
+    for &fi_u32 in &scratch.incident_faces {
+        let fi = fi_u32 as usize;
         if scratch.face_sides[fi] == 1 {
             for vert in &mut f.dyn_faces[fi] {
                 if *vert == s32 {
@@ -329,8 +536,7 @@ fn try_split_triangle_fan<P>(
         }
     }
 
-    // 2. Rewrite edges touching `s` and duplicate crack-seam boundary edges into spare edge slots.
-    let edge_count_before = f.active_edges;
+    // Rewrite edges touching `s` and duplicate crack-seam boundary edges into spare edge slots.
     for ei in 0..edge_count_before {
         if is_dyn_edge_torn(f, ei) {
             continue;
@@ -351,15 +557,13 @@ fn try_split_triangle_fan<P>(
                     }
                 }
                 // Crack-seam edge shared by BOTH side 0 and side 1: keep `(s, other)` for side 0
-                // and duplicate `(v_new, other)` for side 1 so both sides remain intact!
+                // and duplicate `(v_new, other)` for side 1 (preflight guaranteed capacity).
                 0b11 => {
-                    if f.active_edges < f.dyn_edges.len() {
-                        let dup = f.active_edges;
-                        f.active_edges += 1;
-                        f.dyn_edges[dup] = if a == s32 { [v_new32, b] } else { [a, v_new32] };
-                        f.dyn_edge_rest[dup] = f.dyn_edge_rest[ei];
-                        f.dyn_edge_comp[dup] = f.dyn_edge_comp[ei];
-                    }
+                    let dup = f.active_edges;
+                    f.active_edges += 1;
+                    f.dyn_edges[dup] = if a == s32 { [v_new32, b] } else { [a, v_new32] };
+                    f.dyn_edge_rest[dup] = f.dyn_edge_rest[ei];
+                    f.dyn_edge_comp[dup] = f.dyn_edge_comp[ei];
                 }
                 // Non-face edge (e.g. shear diagonal touching `s`): classify by direction relative to crack plane.
                 _ => {
@@ -390,7 +594,7 @@ fn try_split_triangle_fan<P>(
         }
     }
 
-    // 3. Rewrite incident dihedral bend hinges and sever hinges that straddle across the crack.
+    // Rewrite incident dihedral bend hinges and sever hinges that straddle across the crack.
     for bi in 0..f.dyn_bends.len() {
         if is_bit_set(&f.torn_bends, bi) {
             continue;
@@ -401,13 +605,12 @@ fn try_split_triangle_fan<P>(
         }
         let [e0, e1, opp0, opp1] = bend;
         let find_side = |t: [u32; 3]| -> Option<u8> {
-            for fi in 0..face_n {
-                if scratch.face_sides[fi] != u8::MAX
-                    && f.dyn_faces[fi].iter().all(|&x| {
-                        let mapped = if x == v_new32 { s32 } else { x };
-                        t.contains(&mapped)
-                    })
-                {
+            for &fi_u32 in &scratch.incident_faces {
+                let fi = fi_u32 as usize;
+                if f.dyn_faces[fi].iter().all(|&x| {
+                    let mapped = if x == v_new32 { s32 } else { x };
+                    t.contains(&mapped)
+                }) {
                     return Some(scratch.face_sides[fi]);
                 }
             }
@@ -430,13 +633,19 @@ fn try_split_triangle_fan<P>(
         }
     }
 
+    if !f.split_edge_marks.is_empty() {
+        set_bit(&mut f.split_edge_marks, edge_index);
+    }
     true
 }
 
-fn try_split_edge_fan<P>(f: &mut Frame<P>, s: usize, other: usize) -> bool {
+fn try_split_edge_fan<P>(f: &mut Frame<P>, s: usize, other: usize, edge_index: usize) -> bool {
+    if f.active_particles >= f.x.len() {
+        return false;
+    }
     let s32 = s as u32;
     let other32 = other as u32;
-    let base_n = f.x.len() - f.split_parent.len();
+    let base_n = f.base_particles;
     let mut c0 = 0usize;
     let mut c1 = 0usize;
     for ei in 0..f.active_edges {
@@ -456,15 +665,16 @@ fn try_split_edge_fan<P>(f: &mut Frame<P>, s: usize, other: usize) -> bool {
     if c0 == 0 || c1 == 0 {
         return false;
     }
+    let Some((inv_m0, inv_m1)) = preflight_mass_split(f.dyn_inv_mass[s], 0.5) else {
+        return false;
+    };
+
     let v_new = f.active_particles;
     let v_new32 = v_new as u32;
     f.active_particles += 1;
 
-    let m_orig = 1.0 / f.dyn_inv_mass[s];
-    let m0 = m_orig * 0.5;
-    let m1 = m_orig - m0;
-    f.dyn_inv_mass[s] = flush_subnormal_f32(1.0 / m0);
-    f.dyn_inv_mass[v_new] = flush_subnormal_f32(1.0 / m1);
+    f.dyn_inv_mass[s] = inv_m0;
+    f.dyn_inv_mass[v_new] = inv_m1;
     f.x[v_new] = f.x[s];
     f.velocity[v_new] = f.velocity[s];
     f.pins[v_new] = Pin::Free;
@@ -483,6 +693,9 @@ fn try_split_edge_fan<P>(f: &mut Frame<P>, s: usize, other: usize) -> bool {
                 }
             }
         }
+    }
+    if !f.split_edge_marks.is_empty() {
+        set_bit(&mut f.split_edge_marks, edge_index);
     }
     true
 }
@@ -564,12 +777,7 @@ pub(crate) fn apply_plasticity<P>(
                 continue;
             };
             let curr_rest = f.plastic_bend_rest[i];
-            let mut dev = angle - curr_rest;
-            if dev > PI {
-                dev -= TAU;
-            } else if dev < -PI {
-                dev += TAU;
-            }
+            let dev = wrap_angle_pi(angle - curr_rest);
             if abs_f32(dev) <= cfg.yield_angle {
                 continue;
             }
@@ -578,12 +786,28 @@ pub(crate) fn apply_plasticity<P>(
             } else {
                 -cfg.yield_angle
             };
-            let target = curr_rest + (dev - signed_yield);
+            let step = (dev - signed_yield) * blend;
             let init_rest = asset.bends[i].rest_angle;
-            let lo = max_f32(-PI, init_rest - cfg.max_bend_deviation);
-            let hi = min_f32(PI, init_rest + cfg.max_bend_deviation);
-            let next = clamp_f32(curr_rest + (target - curr_rest) * blend, lo, hi);
+            let cur_from_init = wrap_angle_pi(curr_rest - init_rest);
+            let next_from_init = clamp_f32(
+                cur_from_init + step,
+                -cfg.max_bend_deviation,
+                cfg.max_bend_deviation,
+            );
+            let next = wrap_angle_pi(init_rest + next_from_init);
             f.plastic_bend_rest[i] = flush_subnormal_f32(next);
         }
     }
+}
+
+/// Wraps an angle difference continuously onto `(-PI, PI]`.
+#[inline]
+fn wrap_angle_pi(mut a: f32) -> f32 {
+    while a > PI {
+        a -= TAU;
+    }
+    while a <= -PI {
+        a += TAU;
+    }
+    a
 }
