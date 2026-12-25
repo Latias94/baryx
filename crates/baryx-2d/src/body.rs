@@ -1,5 +1,6 @@
 //! 2D rigid-body, shape attachment, solver-state, and ECS move-record types (ADR-0004, ADR-0008).
 
+use baryx_core::CoefficientCombineRule;
 use baryx_core::solver_sets::BodyType;
 use baryx_foundation::bvh::CollisionFilter;
 use baryx_foundation::id::BodyId;
@@ -274,6 +275,10 @@ pub(crate) struct ShapeRecord2d {
     pub friction: f32,
     /// Surface restitution.
     pub restitution: f32,
+    /// Per-shape friction combine rule (default `GeometricMean` = v0.3 parity).
+    pub friction_combine_rule: CoefficientCombineRule,
+    /// Per-shape restitution combine rule (default `Max` = v0.3 parity).
+    pub restitution_combine_rule: CoefficientCombineRule,
     /// Rolling resistance.
     pub rolling_resistance: f32,
     /// Surface tangent conveyor speed.
@@ -307,6 +312,8 @@ impl Default for ShapeRecord2d {
             density: 1.0,
             friction: 0.6,
             restitution: 0.0,
+            friction_combine_rule: CoefficientCombineRule::DEFAULT_FRICTION,
+            restitution_combine_rule: CoefficientCombineRule::DEFAULT_RESTITUTION,
             rolling_resistance: 0.0,
             tangent_speed: 0.0,
             filter: CollisionFilter::ALL,

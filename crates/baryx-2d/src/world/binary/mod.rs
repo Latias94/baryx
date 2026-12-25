@@ -18,6 +18,7 @@ mod constraints;
 mod islands;
 mod outputs;
 mod shapes;
+mod v04;
 mod validate;
 
 pub(super) fn finish(r: &BinaryReader<'_>) -> Result<(), PhysicsError> {
@@ -191,6 +192,17 @@ fn section<'a>(
     let len = read_len(r, limits.max_total_bytes)?;
     r.bytes(len)
 }
+fn any_section<'a>(
+    r: &mut BinaryReader<'a>,
+    limits: BinaryLimits,
+) -> Result<(u32, &'a [u8]), PhysicsError> {
+    let tag = r.u32()?;
+    if r.u16()? != 1 || r.u16()? != 0 {
+        return Err(PhysicsError::BinaryMalformed);
+    }
+    let len = read_len(r, limits.max_total_bytes)?;
+    Ok((tag, r.bytes(len)?))
+}
 
 struct Staged {
     world: World2d,
@@ -209,10 +221,21 @@ fn decode_into(
     bytes: &[u8],
     limits: BinaryLimits,
     expected: WorldKind,
+    registry: &CustomConstraintRegistry2d,
 ) -> Result<Staged, PhysicsError> {
     let _guard = DeterministicFpGuard::enter();
     let frame = decode_frame(bytes, expected, limits)?;
-    if frame.required_capabilities != capabilities(&receiver.extensions) {
+    let known_caps = capability::EXTENSIONS | capability::CUSTOM_CONSTRAINTS;
+    if (frame.required_capabilities & !known_caps) != 0 {
+        return Err(PhysicsError::BinaryCapabilityMissing);
+    }
+    let want_ext = !receiver.extensions.is_empty();
+    if ((frame.required_capabilities & capability::EXTENSIONS) != 0) != want_ext {
+        return Err(PhysicsError::BinaryCapabilityMissing);
+    }
+    if receiver.extensions.has_blocks()
+        && (frame.required_capabilities & capability::CUSTOM_CONSTRAINTS) == 0
+    {
         return Err(PhysicsError::BinaryCapabilityMissing);
     }
     let mut sections = BinaryReader::new(frame.payload);
@@ -294,17 +317,31 @@ fn decode_into(
     };
     let ext = section(&mut sections, EXTENSIONS, limits)?;
     if !legacy && sections.remaining() != 0 {
-        additions::decode(
-            section(&mut sections, additions::TAG, limits)?,
-            &mut world,
-            limits,
-        )?;
+        let (tag, body) = any_section(&mut sections, limits)?;
+        if tag == additions::TAG {
+            additions::decode(body, &mut world, limits)?;
+            if sections.remaining() != 0 {
+                v04::decode(
+                    section(&mut sections, v04::TAG, limits)?,
+                    &mut world,
+                    limits,
+                    registry,
+                )?;
+            }
+        } else if tag == v04::TAG {
+            v04::decode(body, &mut world, limits, registry)?;
+        } else {
+            return Err(PhysicsError::BinaryMalformed);
+        }
     }
     finish(&sections)?;
     world.extensions = receiver.extensions.clone();
     world
         .extensions
         .restore_binary(ext, &world.body_ids, limits)?;
+    if frame.required_capabilities != capabilities(&world.extensions, &world.custom) {
+        return Err(PhysicsError::BinaryCapabilityMissing);
+    }
     #[cfg(not(feature = "f64-world"))]
     let _ = (positions, hybrid);
     Ok(Staged {
@@ -368,14 +405,15 @@ fn restore_topology(
     )?;
     Ok((positions, hybrid))
 }
-fn capabilities(ext: &Extensions) -> u32 {
-    if ext.is_empty() {
-        0
-    } else if ext.has_blocks() {
-        capability::EXTENSIONS | capability::CUSTOM_CONSTRAINTS
-    } else {
-        capability::EXTENSIONS
+fn capabilities(ext: &Extensions, custom: &custom::Custom2d) -> u32 {
+    let mut caps = 0u32;
+    if !ext.is_empty() {
+        caps |= capability::EXTENSIONS;
     }
+    if ext.has_blocks() || !custom.is_empty() {
+        caps |= capability::CUSTOM_CONSTRAINTS;
+    }
+    caps
 }
 fn encode_all(
     w: &World2d,
@@ -383,6 +421,7 @@ fn encode_all(
     origin: Option<DVec2>,
     #[cfg(feature = "f64-world")] hybrid: Option<&World2dF64>,
     digest: [u8; 32],
+    registry: &CustomConstraintRegistry2d,
 ) -> Result<(), PhysicsError> {
     #[cfg(feature = "f64-world")]
     let positions = hybrid.map(|h| h.world_positions.as_slice());
@@ -414,6 +453,7 @@ fn encode_all(
     w.extensions.capture_binary(&mut section)?;
     append_section(&mut payload, EXTENSIONS, 1, &section)?;
     additions::encode(w, &mut payload)?;
+    v04::encode(w, &mut payload, registry)?;
     encode_frame(
         out,
         if origin.is_some() {
@@ -421,7 +461,7 @@ fn encode_all(
         } else {
             WorldKind::World2d
         },
-        capabilities(&w.extensions),
+        capabilities(&w.extensions, &w.custom),
         &payload,
     )
 }
@@ -430,6 +470,15 @@ impl World2d {
     /// SIMD dispatch is local to the receiving world. Register matching extensions
     /// in the same order before loading.
     pub fn encode_binary_state(&self, out: &mut Vec<u8>) -> Result<(), PhysicsError> {
+        self.encode_binary_state_with_registry(out, &CustomConstraintRegistry2d::new())
+    }
+    /// Encodes a deterministic authenticated BARYXWLD v1 frame, serializing any registered
+    /// [`CustomConstraint2d`] blocks through `registry`.
+    pub fn encode_binary_state_with_registry(
+        &self,
+        out: &mut Vec<u8>,
+        registry: &CustomConstraintRegistry2d,
+    ) -> Result<(), PhysicsError> {
         encode_all(
             self,
             out,
@@ -437,6 +486,7 @@ impl World2d {
             #[cfg(feature = "f64-world")]
             None,
             self.canonical_digest(DigestMode::ExactInternal)?,
+            registry,
         )
     }
     /// Decodes a state frame using default defensive limits.
@@ -449,8 +499,31 @@ impl World2d {
         bytes: &[u8],
         limits: BinaryLimits,
     ) -> Result<(), PhysicsError> {
+        self.decode_binary_state_with_registry_and_limits(
+            bytes,
+            &CustomConstraintRegistry2d::new(),
+            limits,
+        )
+    }
+    /// Decodes a state frame transactionally using `registry` for [`CustomConstraint2d`] codecs
+    /// and default defensive limits.
+    pub fn decode_binary_state_with_registry(
+        &mut self,
+        bytes: &[u8],
+        registry: &CustomConstraintRegistry2d,
+    ) -> Result<(), PhysicsError> {
+        self.decode_binary_state_with_registry_and_limits(bytes, registry, BinaryLimits::default())
+    }
+    /// Decodes a state frame transactionally using `registry` for [`CustomConstraint2d`] codecs
+    /// and explicit defensive `limits`.
+    pub fn decode_binary_state_with_registry_and_limits(
+        &mut self,
+        bytes: &[u8],
+        registry: &CustomConstraintRegistry2d,
+        limits: BinaryLimits,
+    ) -> Result<(), PhysicsError> {
         let limits = limits.validate()?;
-        let staged = decode_into(self, bytes, limits, WorldKind::World2d)?;
+        let staged = decode_into(self, bytes, limits, WorldKind::World2d, registry)?;
         if staged.world.canonical_digest(DigestMode::ExactInternal)? != staged.digest {
             return Err(PhysicsError::BinaryMalformed);
         }
@@ -464,12 +537,22 @@ impl World2dF64 {
     /// SIMD dispatch is local to the receiving world. Register matching extensions
     /// in the same order before loading.
     pub fn encode_binary_state(&self, out: &mut Vec<u8>) -> Result<(), PhysicsError> {
+        self.encode_binary_state_with_registry(out, &CustomConstraintRegistry2d::new())
+    }
+    /// Encodes a deterministic authenticated BARYXWLD v1 frame with the authoritative origin,
+    /// serializing any registered [`CustomConstraint2d`] blocks through `registry`.
+    pub fn encode_binary_state_with_registry(
+        &self,
+        out: &mut Vec<u8>,
+        registry: &CustomConstraintRegistry2d,
+    ) -> Result<(), PhysicsError> {
         encode_all(
             &self.inner,
             out,
             Some(self.origin),
             Some(self),
             self.canonical_digest(DigestMode::ExactInternal)?,
+            registry,
         )
     }
     /// Decodes a state frame using default defensive limits.
@@ -482,8 +565,31 @@ impl World2dF64 {
         bytes: &[u8],
         limits: BinaryLimits,
     ) -> Result<(), PhysicsError> {
+        self.decode_binary_state_with_registry_and_limits(
+            bytes,
+            &CustomConstraintRegistry2d::new(),
+            limits,
+        )
+    }
+    /// Decodes a state frame transactionally using `registry` for [`CustomConstraint2d`] codecs
+    /// and default defensive limits.
+    pub fn decode_binary_state_with_registry(
+        &mut self,
+        bytes: &[u8],
+        registry: &CustomConstraintRegistry2d,
+    ) -> Result<(), PhysicsError> {
+        self.decode_binary_state_with_registry_and_limits(bytes, registry, BinaryLimits::default())
+    }
+    /// Decodes a state frame transactionally using `registry` for [`CustomConstraint2d`] codecs
+    /// and explicit defensive `limits`.
+    pub fn decode_binary_state_with_registry_and_limits(
+        &mut self,
+        bytes: &[u8],
+        registry: &CustomConstraintRegistry2d,
+        limits: BinaryLimits,
+    ) -> Result<(), PhysicsError> {
         let limits = limits.validate()?;
-        let decoded = decode_into(&self.inner, bytes, limits, WorldKind::World2dF64)?;
+        let decoded = decode_into(&self.inner, bytes, limits, WorldKind::World2dF64, registry)?;
         let staged = Self {
             inner: decoded.world,
             origin: decoded.origin.ok_or(PhysicsError::BinaryMalformed)?,

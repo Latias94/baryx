@@ -410,10 +410,22 @@ impl World2d {
         let tol = max_f32(self.config.linear_slop, 1.0e-3);
         for &i in &self.active_joints {
             let j = &self.joints[i].desc;
+            if matches!(j.kind, JointKind2d::Filter) {
+                continue;
+            }
             let ba = &self.bodies[j.body_a.index as usize];
             let bb = &self.bodies[j.body_b.index as usize];
             let driven = j.prevents_sleep(ba, bb, tol);
             edge(j.body_a, j.body_b, driven);
+        }
+        for id in self.custom.sleep_preventing_bodies() {
+            let d = self.dense[id.index as usize];
+            if d != u32::MAX {
+                let r = self.islands.island_root(d);
+                if let Some(flags) = self.sleep_flags.get_mut(r as usize) {
+                    flags.driven = true;
+                }
+            }
         }
     }
 
@@ -452,6 +464,12 @@ impl World2d {
             );
         }
         self.extensions.connect(
+            &mut self.islands,
+            &self.body_slots,
+            &self.bodies,
+            &self.dense,
+        );
+        self.custom.connect(
             &mut self.islands,
             &self.body_slots,
             &self.bodies,

@@ -39,9 +39,13 @@
 
 extern crate alloc;
 
+mod chain;
 mod compound;
+pub mod decomp;
 mod submerged;
+pub use chain::build_chain_segments_2d;
 pub use compound::*;
+pub use decomp::{decompose_polygon_2d, decompose_polygon_2d_with_radius};
 pub use submerged::*;
 pub mod manifold;
 mod precision;

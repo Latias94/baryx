@@ -66,11 +66,12 @@ pub mod world;
 pub use baryx_geom2d::{
     CompoundChild2d, CompoundChildId, ConstraintPlane2d, FluidLine2d,
     InternalEdgeRemovingCollector2d, MutableCompoundShape2d, ScaledShape2d, ShapeCastHit2d,
-    ShapeCastStatus2d, SubmergedArea2d, solve_planes_2d, submerged_area_2d,
+    ShapeCastStatus2d, SubmergedArea2d, build_chain_segments_2d, decompose_polygon_2d,
+    decompose_polygon_2d_with_radius, solve_planes_2d, submerged_area_2d,
     submerged_area_relative_2d,
 };
 pub use body::{BodyDesc2d, BodyMoveRecord2d, ShapeDesc2d};
-pub use joint::{BreakableJointDesc2d, JointDesc2d, JointKind2d};
+pub use joint::{BreakableJointDesc2d, JointDesc2d, JointKind2d, JointSpring2d};
 pub use world::*;
 
 pub use baryx_core::dim::Dim2f32;
@@ -104,7 +105,9 @@ pub use baryx_core::rollback::DigestMode;
 /// ```
 mod private_records {}
 
-pub use baryx_core::{DebugColorMode, DebugDrawFlags, DebugShapeMode, SensorMode};
+pub use baryx_core::{
+    CoefficientCombineRule, DebugColorMode, DebugDrawFlags, DebugShapeMode, SensorMode,
+};
 /// Common world, descriptor and query types for host applications.
 pub mod prelude {
     pub use crate::*;

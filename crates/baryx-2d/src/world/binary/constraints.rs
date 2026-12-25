@@ -87,6 +87,57 @@ fn kind_write(w: &mut BinaryWriter<'_>, k: JointKind2d) -> Result<(), PhysicsErr
             w.finite_f32(max_torque)?;
             w.finite_f32(correction_factor)
         }
+        JointKind2d::Wheel {
+            local_anchor_a,
+            local_anchor_b,
+            local_axis_a,
+            enable_limit,
+            lower_translation,
+            upper_translation,
+            enable_motor,
+            motor_speed,
+            max_motor_torque,
+            spring_hertz,
+            spring_damping_ratio,
+        } => {
+            w.u8(5)?;
+            write_vec2(w, local_anchor_a)?;
+            write_vec2(w, local_anchor_b)?;
+            write_vec2(w, local_axis_a)?;
+            w.u8(enable_limit as u8)?;
+            w.finite_f32(lower_translation)?;
+            w.finite_f32(upper_translation)?;
+            w.u8(enable_motor as u8)?;
+            w.finite_f32(motor_speed)?;
+            w.finite_f32(max_motor_torque)?;
+            w.finite_f32(spring_hertz)?;
+            w.finite_f32(spring_damping_ratio)
+        }
+        JointKind2d::Filter => w.u8(6),
+        JointKind2d::Mover {
+            target_linear_velocity,
+            max_force,
+        } => {
+            w.u8(7)?;
+            write_vec2(w, target_linear_velocity)?;
+            write_vec2(w, max_force)
+        }
+        JointKind2d::Pogo {
+            local_anchor_a,
+            local_anchor_b,
+            local_axis_a,
+            rest_length,
+            spring_hertz,
+            spring_damping_ratio,
+        } => {
+            w.u8(8)?;
+            write_vec2(w, local_anchor_a)?;
+            write_vec2(w, local_anchor_b)?;
+            write_vec2(w, local_axis_a)?;
+            w.finite_f32(rest_length)?;
+            w.finite_f32(spring_hertz)?;
+            w.finite_f32(spring_damping_ratio)
+        }
     }
 }
 fn kind_read(r: &mut BinaryReader<'_>) -> Result<JointKind2d, PhysicsError> {
@@ -132,6 +183,32 @@ fn kind_read(r: &mut BinaryReader<'_>) -> Result<JointKind2d, PhysicsError> {
             max_force: r.finite_f32()?,
             max_torque: r.finite_f32()?,
             correction_factor: r.finite_f32()?,
+        },
+        5 => JointKind2d::Wheel {
+            local_anchor_a: read_vec2(r)?,
+            local_anchor_b: read_vec2(r)?,
+            local_axis_a: read_vec2(r)?,
+            enable_limit: read_bool(r)?,
+            lower_translation: r.finite_f32()?,
+            upper_translation: r.finite_f32()?,
+            enable_motor: read_bool(r)?,
+            motor_speed: r.finite_f32()?,
+            max_motor_torque: r.finite_f32()?,
+            spring_hertz: r.finite_f32()?,
+            spring_damping_ratio: r.finite_f32()?,
+        },
+        6 => JointKind2d::Filter,
+        7 => JointKind2d::Mover {
+            target_linear_velocity: read_vec2(r)?,
+            max_force: read_vec2(r)?,
+        },
+        8 => JointKind2d::Pogo {
+            local_anchor_a: read_vec2(r)?,
+            local_anchor_b: read_vec2(r)?,
+            local_axis_a: read_vec2(r)?,
+            rest_length: r.finite_f32()?,
+            spring_hertz: r.finite_f32()?,
+            spring_damping_ratio: r.finite_f32()?,
         },
         _ => return Err(PhysicsError::BinaryMalformed),
     })
@@ -284,6 +361,8 @@ fn joint_read(r: &mut BinaryReader<'_>) -> Result<JointRecord2d, PhysicsError> {
         angular_impulse: r.finite_f32()?,
         motor_impulse: r.finite_f32()?,
         limit_impulse: r.finite_f32()?,
+        spring: None,
+        spring_impulse: 0.0,
     })
 }
 
@@ -340,7 +419,7 @@ pub(super) fn decode(
     limits: BinaryLimits,
 ) -> Result<(), PhysicsError> {
     let mut r = BinaryReader::new(bytes);
-    let joints = count(&mut r, limits.max_joints, 74)?;
+    let joints = count(&mut r, limits.max_joints, 55)?;
     if joints != world.joint_ids.high_water_mark() {
         return Err(PhysicsError::BinaryMalformed);
     }

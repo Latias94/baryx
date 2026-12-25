@@ -726,6 +726,22 @@ fn diff_shape_record_2d(
             )
         })
         .or_else(|| check_bits_shape(id, "material", u64::from(a.material), u64::from(b.material)))
+        .or_else(|| {
+            check_bits_shape(
+                id,
+                "friction_combine_rule",
+                a.friction_combine_rule as u64,
+                b.friction_combine_rule as u64,
+            )
+        })
+        .or_else(|| {
+            check_bits_shape(
+                id,
+                "restitution_combine_rule",
+                a.restitution_combine_rule as u64,
+                b.restitution_combine_rule as u64,
+            )
+        })
         .or_else(|| check_bits_shape(id, "user_data", a.user_data, b.user_data))
         .or_else(|| diff_shape_geometry_2d(id, &a.shape, &b.shape))
 }
@@ -881,6 +897,10 @@ fn joint_kind_tag_2d(k: JointKind2d) -> u64 {
         JointKind2d::Weld { .. } => 2,
         JointKind2d::Prismatic { .. } => 3,
         JointKind2d::Motor { .. } => 4,
+        JointKind2d::Wheel { .. } => 5,
+        JointKind2d::Filter => 6,
+        JointKind2d::Mover { .. } => 7,
+        JointKind2d::Pogo { .. } => 8,
     }
 }
 
@@ -1156,7 +1176,197 @@ fn diff_joint_record_2d(
                 return Some(d);
             }
         }
+        (
+            JointKind2d::Wheel {
+                local_anchor_a: la1,
+                local_anchor_b: lb1,
+                local_axis_a: ax1,
+                enable_limit: el1,
+                lower_translation: lo1,
+                upper_translation: hi1,
+                enable_motor: em1,
+                motor_speed: ms1,
+                max_motor_torque: mt1,
+                spring_hertz: sh1,
+                spring_damping_ratio: sd1,
+            },
+            JointKind2d::Wheel {
+                local_anchor_a: la2,
+                local_anchor_b: lb2,
+                local_axis_a: ax2,
+                enable_limit: el2,
+                lower_translation: lo2,
+                upper_translation: hi2,
+                enable_motor: em2,
+                motor_speed: ms2,
+                max_motor_torque: mt2,
+                spring_hertz: sh2,
+                spring_damping_ratio: sd2,
+            },
+        ) => {
+            if let Some(d) =
+                check_bits_joint(id, "local_anchor_a.x", f32_bits(la1.x), f32_bits(la2.x))
+                    .or_else(|| {
+                        check_bits_joint(id, "local_anchor_a.y", f32_bits(la1.y), f32_bits(la2.y))
+                    })
+                    .or_else(|| {
+                        check_bits_joint(id, "local_anchor_b.x", f32_bits(lb1.x), f32_bits(lb2.x))
+                    })
+                    .or_else(|| {
+                        check_bits_joint(id, "local_anchor_b.y", f32_bits(lb1.y), f32_bits(lb2.y))
+                    })
+                    .or_else(|| {
+                        check_bits_joint(id, "local_axis_a.x", f32_bits(ax1.x), f32_bits(ax2.x))
+                    })
+                    .or_else(|| {
+                        check_bits_joint(id, "local_axis_a.y", f32_bits(ax1.y), f32_bits(ax2.y))
+                    })
+                    .or_else(|| {
+                        check_bits_joint(id, "enable_limit", u64::from(el1), u64::from(el2))
+                    })
+                    .or_else(|| {
+                        check_bits_joint(id, "lower_translation", f32_bits(lo1), f32_bits(lo2))
+                    })
+                    .or_else(|| {
+                        check_bits_joint(id, "upper_translation", f32_bits(hi1), f32_bits(hi2))
+                    })
+                    .or_else(|| {
+                        check_bits_joint(id, "enable_motor", u64::from(em1), u64::from(em2))
+                    })
+                    .or_else(|| check_bits_joint(id, "motor_speed", f32_bits(ms1), f32_bits(ms2)))
+                    .or_else(|| {
+                        check_bits_joint(id, "max_motor_torque", f32_bits(mt1), f32_bits(mt2))
+                    })
+                    .or_else(|| check_bits_joint(id, "spring_hertz", f32_bits(sh1), f32_bits(sh2)))
+                    .or_else(|| {
+                        check_bits_joint(id, "spring_damping_ratio", f32_bits(sd1), f32_bits(sd2))
+                    })
+            {
+                return Some(d);
+            }
+        }
+        (
+            JointKind2d::Mover {
+                target_linear_velocity: tv1,
+                max_force: mf1,
+            },
+            JointKind2d::Mover {
+                target_linear_velocity: tv2,
+                max_force: mf2,
+            },
+        ) => {
+            if let Some(d) = check_bits_joint(
+                id,
+                "target_linear_velocity.x",
+                f32_bits(tv1.x),
+                f32_bits(tv2.x),
+            )
+            .or_else(|| {
+                check_bits_joint(
+                    id,
+                    "target_linear_velocity.y",
+                    f32_bits(tv1.y),
+                    f32_bits(tv2.y),
+                )
+            })
+            .or_else(|| check_bits_joint(id, "max_force.x", f32_bits(mf1.x), f32_bits(mf2.x)))
+            .or_else(|| check_bits_joint(id, "max_force.y", f32_bits(mf1.y), f32_bits(mf2.y)))
+            {
+                return Some(d);
+            }
+        }
+        (
+            JointKind2d::Pogo {
+                local_anchor_a: la1,
+                local_anchor_b: lb1,
+                local_axis_a: ax1,
+                rest_length: rl1,
+                spring_hertz: sh1,
+                spring_damping_ratio: sd1,
+            },
+            JointKind2d::Pogo {
+                local_anchor_a: la2,
+                local_anchor_b: lb2,
+                local_axis_a: ax2,
+                rest_length: rl2,
+                spring_hertz: sh2,
+                spring_damping_ratio: sd2,
+            },
+        ) => {
+            if let Some(d) =
+                check_bits_joint(id, "local_anchor_a.x", f32_bits(la1.x), f32_bits(la2.x))
+                    .or_else(|| {
+                        check_bits_joint(id, "local_anchor_a.y", f32_bits(la1.y), f32_bits(la2.y))
+                    })
+                    .or_else(|| {
+                        check_bits_joint(id, "local_anchor_b.x", f32_bits(lb1.x), f32_bits(lb2.x))
+                    })
+                    .or_else(|| {
+                        check_bits_joint(id, "local_anchor_b.y", f32_bits(lb1.y), f32_bits(lb2.y))
+                    })
+                    .or_else(|| {
+                        check_bits_joint(id, "local_axis_a.x", f32_bits(ax1.x), f32_bits(ax2.x))
+                    })
+                    .or_else(|| {
+                        check_bits_joint(id, "local_axis_a.y", f32_bits(ax1.y), f32_bits(ax2.y))
+                    })
+                    .or_else(|| check_bits_joint(id, "rest_length", f32_bits(rl1), f32_bits(rl2)))
+                    .or_else(|| check_bits_joint(id, "spring_hertz", f32_bits(sh1), f32_bits(sh2)))
+                    .or_else(|| {
+                        check_bits_joint(id, "spring_damping_ratio", f32_bits(sd1), f32_bits(sd2))
+                    })
+            {
+                return Some(d);
+            }
+        }
         _ => {}
+    }
+
+    if let Some(d) = check_bits_joint(
+        id,
+        "spring.present",
+        u64::from(a.spring.is_some()),
+        u64::from(b.spring.is_some()),
+    ) {
+        return Some(d);
+    }
+    if let (Some(sa), Some(sb)) = (a.spring, b.spring)
+        && let Some(d) =
+            check_bits_joint(id, "spring.hertz", f32_bits(sa.hertz), f32_bits(sb.hertz))
+                .or_else(|| {
+                    check_bits_joint(
+                        id,
+                        "spring.damping_ratio",
+                        f32_bits(sa.damping_ratio),
+                        f32_bits(sb.damping_ratio),
+                    )
+                })
+                .or_else(|| {
+                    check_bits_joint(
+                        id,
+                        "spring.target",
+                        f32_bits(sa.target),
+                        f32_bits(sb.target),
+                    )
+                })
+                .or_else(|| {
+                    check_bits_joint(
+                        id,
+                        "spring.max_effort_present",
+                        u64::from(sa.max_effort.is_some()),
+                        u64::from(sb.max_effort.is_some()),
+                    )
+                })
+                .or_else(|| {
+                    check_bits_joint(
+                        id,
+                        "spring.max_effort",
+                        f32_bits(sa.max_effort.unwrap_or(0.0)),
+                        f32_bits(sb.max_effort.unwrap_or(0.0)),
+                    )
+                })
+    {
+        return Some(d);
     }
 
     check_bits_joint(
@@ -1195,6 +1405,14 @@ fn diff_joint_record_2d(
             "limit_impulse",
             f32_bits(a.limit_impulse),
             f32_bits(b.limit_impulse),
+        )
+    })
+    .or_else(|| {
+        check_bits_joint(
+            id,
+            "spring_impulse",
+            f32_bits(a.spring_impulse),
+            f32_bits(b.spring_impulse),
         )
     })
 }

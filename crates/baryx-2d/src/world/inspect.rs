@@ -431,8 +431,19 @@ impl World2d {
                         local_anchor_a,
                         local_anchor_b,
                         ..
+                    }
+                    | JointKind2d::Wheel {
+                        local_anchor_a,
+                        local_anchor_b,
+                        ..
+                    }
+                    | JointKind2d::Pogo {
+                        local_anchor_a,
+                        local_anchor_b,
+                        ..
                     } => (local_anchor_a, local_anchor_b),
                     JointKind2d::Motor { linear_offset, .. } => (linear_offset, Vec2::ZERO),
+                    JointKind2d::Filter | JointKind2d::Mover { .. } => (Vec2::ZERO, Vec2::ZERO),
                 };
                 let (p, q) = (a.p + a.q.rotate(x), b.p + b.q.rotate(y));
                 let joint_aabb = Aabb2::new(
@@ -663,6 +674,13 @@ fn draw_joint_limits_2d(
             sink.line(p, p + cur_dir * (r * 0.85), JOINT);
         }
         JointKind2d::Prismatic {
+            local_axis_a,
+            enable_limit: true,
+            lower_translation,
+            upper_translation,
+            ..
+        }
+        | JointKind2d::Wheel {
             local_axis_a,
             enable_limit: true,
             lower_translation,

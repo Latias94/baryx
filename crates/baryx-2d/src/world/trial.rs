@@ -10,6 +10,7 @@ pub(super) struct StepTrial {
     latches: Vec<hooks::ContactLatch>,
     islands: IslandTracker,
     payloads: Vec<extension::Payload>,
+    custom: custom::Custom2d,
     isolated: Vec<BodyId>,
     wake: Vec<BodyId>,
     events: StepEvents,
@@ -73,6 +74,9 @@ impl World2d {
         if self.extensions.has_blocks() {
             self.extensions.capture(&mut t.payloads)
         }
+        if !self.custom.is_empty() {
+            self.custom.copy_to(&mut t.custom);
+        }
         t.isolated.clear();
         t.wake.clear();
         t.swap_outputs(self);
@@ -111,7 +115,8 @@ impl World2d {
                     }
                 }
                 for event in &self.events.quarantined {
-                    if self.extensions.affected(event.body_id)
+                    if (self.extensions.affected(event.body_id)
+                        || self.custom.affected(event.body_id))
                         && !t.isolated.contains(&event.body_id)
                     {
                         t.isolated.push(event.body_id)
@@ -122,6 +127,9 @@ impl World2d {
                 }
             }
             self.extensions.abort_trial(&t.payloads);
+            if !t.custom.is_empty() || !self.custom.is_empty() {
+                t.custom.copy_to(&mut self.custom);
+            }
             self.active.clone_from(&t.active);
             self.changed_statics.clone_from(&t.changed_statics);
             self.dense.clear();

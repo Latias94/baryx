@@ -179,6 +179,8 @@ fn record_read(
         density,
         friction,
         restitution,
+        friction_combine_rule: baryx_core::CoefficientCombineRule::DEFAULT_FRICTION,
+        restitution_combine_rule: baryx_core::CoefficientCombineRule::DEFAULT_RESTITUTION,
         rolling_resistance,
         tangent_speed,
         filter,

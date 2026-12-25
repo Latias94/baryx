@@ -134,6 +134,16 @@ impl World2d {
             h.push_u32(u32::from(s.is_sensor));
             h.push_u32(u32::from(s.enable_hit_events));
             h.push_u64(s.user_data);
+            if s.friction_combine_rule != baryx_core::CoefficientCombineRule::DEFAULT_FRICTION
+                || s.restitution_combine_rule
+                    != baryx_core::CoefficientCombineRule::DEFAULT_RESTITUTION
+            {
+                h.push_u32(u32::from_le_bytes(*b"CMB2"));
+                h.push_u32(
+                    u32::from(s.friction_combine_rule as u8)
+                        | (u32::from(s.restitution_combine_rule as u8) << 8),
+                );
+            }
         }
         h.push_u64(self.latches.len() as u64);
         for l in &self.latches {
@@ -184,6 +194,21 @@ impl World2d {
             h.push_f32(j.angular_impulse)?;
             h.push_f32(j.motor_impulse)?;
             h.push_f32(j.limit_impulse)?;
+            if let Some(sp) = j.spring {
+                h.push_u32(u32::from_le_bytes(*b"SPR2"));
+                h.push_f32(sp.hertz)?;
+                h.push_f32(sp.damping_ratio)?;
+                h.push_f32(sp.target)?;
+                h.push_u32(u32::from(sp.max_effort.is_some()));
+                if let Some(m) = sp.max_effort {
+                    h.push_f32(m)?;
+                }
+                h.push_f32(j.spring_impulse)?;
+            }
+        }
+        if !self.custom.is_empty() {
+            h.push_u32(u32::from_le_bytes(*b"CST2"));
+            self.custom.hash(h)?;
         }
         h.push_u64(self.islands.islands().len() as u64);
         for island in self.islands.islands() {
@@ -483,6 +508,59 @@ fn hash_joint_kind(h: &mut CanonicalHasher, kind: JointKind2d) -> Result<(), Phy
             h.push_f32(max_force)?;
             h.push_f32(max_torque)?;
             h.push_f32(correction_factor)?;
+        }
+        JointKind2d::Wheel {
+            local_anchor_a,
+            local_anchor_b,
+            local_axis_a,
+            enable_limit,
+            lower_translation,
+            upper_translation,
+            enable_motor,
+            motor_speed,
+            max_motor_torque,
+            spring_hertz,
+            spring_damping_ratio,
+        } => {
+            h.push_u32(5);
+            h.push_vec2(local_anchor_a)?;
+            h.push_vec2(local_anchor_b)?;
+            h.push_vec2(local_axis_a)?;
+            h.push_u32(u32::from(enable_limit));
+            h.push_f32(lower_translation)?;
+            h.push_f32(upper_translation)?;
+            h.push_u32(u32::from(enable_motor));
+            h.push_f32(motor_speed)?;
+            h.push_f32(max_motor_torque)?;
+            h.push_f32(spring_hertz)?;
+            h.push_f32(spring_damping_ratio)?;
+        }
+        JointKind2d::Filter => {
+            h.push_u32(6);
+        }
+        JointKind2d::Mover {
+            target_linear_velocity,
+            max_force,
+        } => {
+            h.push_u32(7);
+            h.push_vec2(target_linear_velocity)?;
+            h.push_vec2(max_force)?;
+        }
+        JointKind2d::Pogo {
+            local_anchor_a,
+            local_anchor_b,
+            local_axis_a,
+            rest_length,
+            spring_hertz,
+            spring_damping_ratio,
+        } => {
+            h.push_u32(8);
+            h.push_vec2(local_anchor_a)?;
+            h.push_vec2(local_anchor_b)?;
+            h.push_vec2(local_axis_a)?;
+            h.push_f32(rest_length)?;
+            h.push_f32(spring_hertz)?;
+            h.push_f32(spring_damping_ratio)?;
         }
     }
     Ok(())

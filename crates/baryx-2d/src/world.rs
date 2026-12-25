@@ -13,6 +13,8 @@ mod binary;
 mod breakage;
 mod buoyancy;
 pub use buoyancy::*;
+mod chain;
+pub use chain::*;
 mod compound;
 pub use compound::CompoundHandle2d;
 mod boxes;
@@ -20,9 +22,16 @@ mod bvh;
 mod ccd;
 mod commands;
 pub use commands::*;
+pub(crate) mod custom;
+pub use custom::{
+    CustomConstraint2d, CustomConstraintRegistry2d, DecodedConstraint2d,
+    MAX_USER_CONSTRAINT_ROWS_2D, UserConstraintCodec2d, UserConstraintId, solve_tgs_row,
+};
 mod diff;
 pub use diff::*;
 pub(crate) mod extension;
+mod forces;
+pub use forces::*;
 mod hooks;
 mod inspect;
 mod lifecycle;
@@ -31,6 +40,8 @@ mod host;
 pub use host::JointDrive2d;
 mod prediction;
 use prediction::KinematicTarget;
+mod pull_step;
+pub use pull_step::StepStatus2d;
 mod query;
 mod reconcile;
 pub use baryx_core::{BodyChangeFlags, ReconcileOutcome, ReconcilePolicy};
@@ -86,7 +97,20 @@ use crate::body::{
 };
 use crate::contact::{ContactKey2d, ContactRecord2d};
 use crate::joint::{BreakableJointDesc2d, JointDesc2d, JointKind2d, JointRecord2d};
-use crate::solver::{ScratchSolver2d, solve_2d_step};
+use crate::solver::ScratchSolver2d;
+
+/// Deterministic world-level callback combining two shapes' surface coefficients:
+/// `(value_a, material_a, value_b, material_b) -> combined_value`.
+pub type MaterialCombinerFn = Arc<dyn Fn(f32, u32, f32, u32) -> f32 + Send + Sync>;
+
+#[derive(Clone)]
+struct Combiner2d(MaterialCombinerFn);
+
+impl core::fmt::Debug for Combiner2d {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("MaterialCombinerFn(..)")
+    }
+}
 
 /// Exact raycast hit returned by [`World2d::cast_ray`].
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -150,6 +174,7 @@ pub struct World2dSnapshot {
     valid: bool,
     bvh_dirty: (bool, bool, bool),
     extensions: Vec<extension::Payload>,
+    custom: custom::Custom2d,
     step_index: u64,
     prev_substep_h: f32,
     gravity: Vec2,
@@ -214,6 +239,10 @@ impl RollbackSnapshot for World2dSnapshot {
 pub struct World2d {
     empty_roots: reconcile::EmptyRoots,
     extensions: Extensions,
+    custom: custom::Custom2d,
+    friction_combiner: Option<Combiner2d>,
+    restitution_combiner: Option<Combiner2d>,
+    pull_step: pull_step::PullStepState2d,
     step_index: u64,
     prev_substep_h: f32,
     gravity: Vec2,
@@ -399,6 +428,10 @@ impl World2d {
             undo: Default::default(),
             islands: IslandTracker::new(),
             extensions: Extensions::default(),
+            custom: custom::Custom2d::default(),
+            friction_combiner: None,
+            restitution_combiner: None,
+            pull_step: pull_step::PullStepState2d::default(),
             epoch: 0,
             epoch_kind: QueryEpoch2d::Committed,
             one_way_count: 0,
@@ -674,6 +707,7 @@ impl World2d {
             Arc::make_mut(&mut self.compounds).retire(body_id);
         }
         self.extensions.destroy(body_id);
+        self.custom.remove_body(body_id);
         self.cancel_target(body_id);
         Arc::make_mut(&mut self.shape_revision);
         // Detach owned shapes in O(k) via intrusive per-body shape list.
@@ -767,6 +801,8 @@ impl World2d {
             density: desc.density,
             friction: desc.friction,
             restitution: desc.restitution,
+            friction_combine_rule: baryx_core::CoefficientCombineRule::DEFAULT_FRICTION,
+            restitution_combine_rule: baryx_core::CoefficientCombineRule::DEFAULT_RESTITUTION,
             rolling_resistance: desc.rolling_resistance,
             tangent_speed: desc.tangent_speed,
             filter: desc.filter,
@@ -857,6 +893,9 @@ impl World2d {
         if desc.hertz < 0.0 || desc.damping_ratio < 0.0 {
             return Err(PhysicsError::InvalidParameter);
         }
+        if matches!(desc.kind, JointKind2d::Filter) && desc.collide_connected {
+            return Err(PhysicsError::InvalidParameter);
+        }
         validate_joint_kind(&desc.kind)?;
 
         let (index, generation) = self.joint_ids.try_alloc()?;
@@ -872,6 +911,8 @@ impl World2d {
             angular_impulse: 0.0,
             motor_impulse: 0.0,
             limit_impulse: 0.0,
+            spring: None,
+            spring_impulse: 0.0,
         };
         if !desc.collide_connected {
             self.bodies[desc.body_a.index as usize].non_colliding_joint_count += 1;
@@ -1206,6 +1247,9 @@ impl World2d {
         hooks: Option<&dyn PhysicsHooks2d>,
         mut positions: Option<WorldPositions<'_>>,
     ) -> Result<(), PhysicsError> {
+        if self.pull_step.is_active() {
+            return Err(PhysicsError::InvalidParameter);
+        }
         if !dt.is_finite() || !self.gravity.is_finite() {
             return Err(PhysicsError::NonFinite);
         }
@@ -1216,7 +1260,7 @@ impl World2d {
         let _fp_guard = DeterministicFpGuard::enter();
 
         self.compact_contacts();
-        if hooks.is_some() || self.extensions.has_blocks() {
+        if hooks.is_some() || self.extensions.has_blocks() || !self.custom.is_empty() {
             self.step_trial(
                 dt,
                 scheduler,
@@ -1243,17 +1287,16 @@ impl World2d {
         );
         Ok(())
     }
-    fn advance(
+
+    fn step_stage_broadphase(
         &mut self,
+        tick: u64,
         dt: f32,
-        scheduler: &dyn TaskScheduler,
-        filter: Option<&dyn PureParallelContactFilter>,
-        hooks: Option<&dyn PhysicsHooks2d>,
-        mut positions: Option<WorldPositions<'_>>,
+        filter: &dyn PureParallelContactFilter,
+        positions: Option<&WorldPositions<'_>>,
         isolated: &[BodyId],
     ) -> Result<(), PhysicsError> {
         self.profile.begin();
-        let filter = filter.unwrap_or(&AllowAllContactFilter);
         if !self.targets.is_empty() {
             self.drive_targets(dt)?;
         }
@@ -1262,7 +1305,6 @@ impl World2d {
         self.moved_bodies.clear();
         self.last_log.clear();
 
-        let tick = self.step_index + 1;
         // Count during validation so a rollback, retry or slot reuse cannot leave
         // a stale count. Only parked dynamics can join the active set below.
         let mut active_kinematics = 0usize;
@@ -1324,6 +1366,12 @@ impl World2d {
             &self.body_slots,
             &mut self.wake_queue,
         )?;
+        self.custom.refresh_supports(
+            &self.body_ids,
+            &self.body_slots,
+            &self.bodies,
+            &mut self.wake_queue,
+        );
         self.flush_wakes();
         if self.joints_dirty {
             self.resume_contacts();
@@ -1363,8 +1411,18 @@ impl World2d {
         self.gather_pairs();
         self.profile.broadphase_pairs = self.candidate_pairs.len();
         self.profile.mark(0);
-        self.record_stage_digest(tick, DeterminismStage::BroadPhasePairs, positions.as_ref());
+        self.record_stage_digest(tick, DeterminismStage::BroadPhasePairs, positions);
+        Ok(())
+    }
 
+    fn step_stage_narrowphase(
+        &mut self,
+        tick: u64,
+        filter: &dyn PureParallelContactFilter,
+        hooks: Option<&dyn PhysicsHooks2d>,
+        scheduler: &dyn TaskScheduler,
+        positions: Option<&WorldPositions<'_>>,
+    ) -> Result<(), PhysicsError> {
         // Stage 2: Narrowphase & sorted $O(C + P)$ merge-join persistence with warm-start matching.
         self.prune_passages(true);
         self.prune_latches();
@@ -1418,12 +1476,17 @@ impl World2d {
         self.profile.narrowphase_manifolds = active_manifolds;
         self.profile.max_penetration = max_penetration;
         self.profile.mark(1);
-        self.record_stage_digest(
-            tick,
-            DeterminismStage::NarrowPhaseManifolds,
-            positions.as_ref(),
-        );
+        self.record_stage_digest(tick, DeterminismStage::NarrowPhaseManifolds, positions);
+        Ok(())
+    }
 
+    fn step_stage_islands_and_prepare(
+        &mut self,
+        tick: u64,
+        dt: f32,
+        scheduler: &dyn TaskScheduler,
+        positions: Option<&WorldPositions<'_>>,
+    ) -> Result<(bool, crate::solver::PreparedStep2d), PhysicsError> {
         // Stage 3: Persistent island connectivity & wake propagation across touching contacts/joints.
         self.refresh_joints();
         if self.awake_bvh_dirty {
@@ -1433,14 +1496,13 @@ impl World2d {
         for (d, &i) in self.active.iter().enumerate() {
             self.dense[i] = d as u32;
         }
-        // With no contact edges, sleeping or extensions, the sorted active
+        // With no contact edges, sleeping, extensions, or custom constraints, the sorted active
         // slots and the joint list completely determine islands and colors.
-        // Removal, type changes, wakes, joint edits and restore all force
-        // refresh_joints, which invalidates the cache. Appends change length.
         let cacheable = !self.config.enable_sleeping
             && self.contacts.is_empty()
             && !self.active_joints.is_empty()
             && self.extensions.is_empty()
+            && self.custom.is_empty()
             && self.events.quarantined.is_empty();
         let reuse = cacheable && self.joint_topology_len == Some(self.active.len());
         self.joint_topology_len = None;
@@ -1453,37 +1515,47 @@ impl World2d {
         // Stage 4: Build awake solver states + 32-color `ConstraintGraph`.
         self.build_constraint_graph_and_states(reuse)?;
         self.extensions.reserve(&mut self.graph, &self.dense)?;
+        let total_substeps = self
+            .config
+            .substeps
+            .saturating_add(self.config.extra_substeps)
+            .max(1);
+        let substep_h = dt / (total_substeps as f32);
+        self.custom.prepare(
+            &self.body_ids,
+            &self.body_slots,
+            &self.bodies,
+            &self.dense,
+            &self.solver_scratch,
+            &mut self.graph,
+            tick,
+            substep_h,
+            self.config.enable_warm_starting,
+        )?;
         self.profile.awake_bodies = self.solver_scratch.dynamic_awake_bodies.len();
         self.profile.active_joints = self.active_joints.len();
         self.profile.mark(3);
-        self.record_stage_digest(
-            tick,
-            DeterminismStage::IslandsAndColoring,
-            positions.as_ref(),
-        );
+        self.record_stage_digest(tick, DeterminismStage::IslandsAndColoring, positions);
 
-        // Stage 5: TGS Soft wide-SIMD substep solver.
         if self.undo.recording {
             for &ji in &self.active_joints {
                 self.undo.joints.push((ji, self.joints[ji]));
             }
-            if let Some(p) = &positions {
+            if let Some(p) = positions {
                 for &i in &self.active {
                     self.undo.positions.push((i, p.positions[i]));
                 }
             }
         }
         let inline = baryx_core::scheduler::InlineScheduler;
-        // Small dependent colors incur a barrier per sweep. Preserve direct
-        // dispatch for independent pairs governed by the configured cutoff.
-        let scheduler: &dyn TaskScheduler = if self.active.len() < PARALLEL_WORLD_BODIES
+        let solver_scheduler: &dyn TaskScheduler = if self.active.len() < PARALLEL_WORLD_BODIES
             && (!self.graph.color(1).contacts.is_empty() || !self.graph.color(1).joints.is_empty())
         {
             &inline
         } else {
             scheduler
         };
-        let post_warm_digest = solve_2d_step(
+        let prep = crate::solver::prepare_2d_step(
             tick,
             dt,
             self.prev_substep_h,
@@ -1491,14 +1563,28 @@ impl World2d {
             &self.config,
             &mut self.bodies,
             &self.shapes,
-            &mut self.contacts,
-            &mut self.joints,
+            &self.contacts,
+            &self.joints,
             &self.graph,
             &mut self.solver_scratch,
             &mut self.pairs_by_color,
             &mut self.extensions,
-            scheduler,
+            solver_scheduler,
         )?;
+        Ok((cacheable, prep))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_stage_finalize_and_republish(
+        &mut self,
+        tick: u64,
+        dt: f32,
+        cacheable: bool,
+        post_warm_digest: [u8; 32],
+        filter: &dyn PureParallelContactFilter,
+        hooks: Option<&dyn PhysicsHooks2d>,
+        positions: Option<WorldPositions<'_>>,
+    ) -> Result<(), PhysicsError> {
         self.collect_breakage();
         self.joint_topology_len = cacheable.then_some(self.active.len());
         let total_substeps = self
@@ -1514,13 +1600,7 @@ impl World2d {
         }
 
         // Stage 6: Finalize transforms, CCD, output quarantine, sleep timers, events, MovedBodies.
-        self.finalize_step(
-            tick,
-            dt,
-            filter,
-            hooks,
-            positions.as_mut().map(WorldPositions::borrow),
-        )?;
+        self.finalize_step(tick, dt, filter, hooks, positions)?;
         self.prune_passages(false);
         self.prune_latches();
         self.pending_lifecycle_events.clear_preserving_capacity();
@@ -1552,8 +1632,69 @@ impl World2d {
         self.unstepped_start_asleep.clear();
         self.step_index = tick;
         self.profile.mark(6);
-
         Ok(())
+    }
+
+    fn advance(
+        &mut self,
+        dt: f32,
+        scheduler: &dyn TaskScheduler,
+        filter: Option<&dyn PureParallelContactFilter>,
+        hooks: Option<&dyn PhysicsHooks2d>,
+        mut positions: Option<WorldPositions<'_>>,
+        isolated: &[BodyId],
+    ) -> Result<(), PhysicsError> {
+        let filter = filter.unwrap_or(&AllowAllContactFilter);
+        let tick = self.step_index + 1;
+        self.step_stage_broadphase(tick, dt, filter, positions.as_ref(), isolated)?;
+        self.step_stage_narrowphase(tick, filter, hooks, scheduler, positions.as_ref())?;
+        let (cacheable, mut prep) =
+            self.step_stage_islands_and_prepare(tick, dt, scheduler, positions.as_ref())?;
+
+        // Stage 5: TGS Soft wide-SIMD substep solver.
+        let inline = baryx_core::scheduler::InlineScheduler;
+        let solver_scheduler: &dyn TaskScheduler = if self.active.len() < PARALLEL_WORLD_BODIES
+            && (!self.graph.color(1).contacts.is_empty() || !self.graph.color(1).joints.is_empty())
+        {
+            &inline
+        } else {
+            scheduler
+        };
+        let substeps = prep.substeps;
+        crate::solver::solve_2d_substep_range(
+            &mut prep,
+            0..substeps,
+            &self.config,
+            &mut self.bodies,
+            &self.graph,
+            &mut self.solver_scratch,
+            &self.pairs_by_color,
+            &mut self.extensions,
+            &mut self.custom,
+            solver_scheduler,
+        )?;
+        let post_warm_digest = crate::solver::finish_2d_step(
+            &prep,
+            &self.config,
+            &mut self.bodies,
+            &mut self.contacts,
+            &mut self.joints,
+            &self.graph,
+            &mut self.solver_scratch,
+            &self.pairs_by_color,
+            &mut self.extensions,
+            &mut self.custom,
+            solver_scheduler,
+        )?;
+        self.step_stage_finalize_and_republish(
+            tick,
+            dt,
+            cacheable,
+            post_warm_digest,
+            filter,
+            hooks,
+            positions.as_mut().map(WorldPositions::borrow),
+        )
     }
 
     /// Captures a Two-Tier CoW rollback snapshot in-place into `dst` (**0 steady-state allocations**).
@@ -1565,6 +1706,7 @@ impl World2d {
             self.awake_bvh_dirty,
         );
         self.extensions.capture(&mut dst.extensions);
+        self.custom.copy_to(&mut dst.custom);
         dst.ignored.clone_from(&self.ignored);
         dst.step_index = self.step_index;
         dst.prev_substep_h = self.prev_substep_h;
@@ -1627,6 +1769,8 @@ impl World2d {
             return Err(PhysicsError::InvalidHandle);
         }
         self.extensions.restore(&snapshot.extensions)?;
+        snapshot.custom.copy_to(&mut self.custom);
+        self.pull_step.reset();
         self.ignored.clone_from(&snapshot.ignored);
         self.step_index = snapshot.step_index;
         self.prev_substep_h = snapshot.prev_substep_h;
@@ -2169,6 +2313,71 @@ impl World2d {
             .then_some((sid_a, sid_b))
     }
 
+    pub(super) fn mix_contact_material(
+        &self,
+        a: &ShapeRecord2d,
+        b: &ShapeRecord2d,
+    ) -> SolverContact2d {
+        use baryx_core::CoefficientCombineRule;
+        let friction = if let Some(cb) = &self.friction_combiner {
+            let raw = (cb.0)(
+                a.friction,
+                u32::from(a.material),
+                b.friction,
+                u32::from(b.material),
+            );
+            if raw.is_finite() {
+                flush_subnormal_f32(max_f32(raw, 0.0))
+            } else {
+                0.0
+            }
+        } else if a.friction_combine_rule == CoefficientCombineRule::DEFAULT_FRICTION
+            && b.friction_combine_rule == CoefficientCombineRule::DEFAULT_FRICTION
+        {
+            ContactRecord2d::mix_friction(a.friction, b.friction)
+        } else {
+            CoefficientCombineRule::resolve_friction(
+                a.friction_combine_rule,
+                b.friction_combine_rule,
+            )
+            .combine(a.friction, b.friction)
+        };
+        let restitution = if let Some(cb) = &self.restitution_combiner {
+            let raw = (cb.0)(
+                a.restitution,
+                u32::from(a.material),
+                b.restitution,
+                u32::from(b.material),
+            );
+            if raw.is_finite() {
+                flush_subnormal_f32(baryx_foundation::math::clamp_f32(raw, 0.0, 1.0))
+            } else {
+                0.0
+            }
+        } else if a.restitution_combine_rule == CoefficientCombineRule::DEFAULT_RESTITUTION
+            && b.restitution_combine_rule == CoefficientCombineRule::DEFAULT_RESTITUTION
+        {
+            ContactRecord2d::mix_restitution(a.restitution, b.restitution)
+        } else {
+            CoefficientCombineRule::resolve_restitution(
+                a.restitution_combine_rule,
+                b.restitution_combine_rule,
+            )
+            .combine(a.restitution, b.restitution)
+        };
+        SolverContact2d {
+            friction,
+            restitution,
+            tangent_velocity: baryx_foundation::math::clamp_f32(
+                a.tangent_speed + b.tangent_speed,
+                -f32::MAX,
+                f32::MAX,
+            ),
+            enabled: true,
+            latch_state: 0,
+        }
+    }
+
     #[inline]
     fn contact_for_pair(
         &self,
@@ -2261,7 +2470,7 @@ impl World2d {
         let was_touching = prev_rec.is_some_and(|p| p.touching);
 
         if !is_sensor || touching {
-            let mixed = SolverContact2d::mixed(sa, sb);
+            let mixed = self.mix_contact_material(sa, sb);
             return Some(ContactRecord2d {
                 retired: false,
                 key,
@@ -2482,7 +2691,7 @@ impl World2d {
 
         for &ji in &self.active_joints {
             let j = &self.joints[ji];
-            if !j.alive {
+            if !j.alive || matches!(j.desc.kind, JointKind2d::Filter) {
                 continue;
             }
             let ba = j.desc.body_a.index as usize;
@@ -2724,6 +2933,7 @@ impl World2d {
                     joint.angular_impulse = 0.0;
                     joint.motor_impulse = 0.0;
                     joint.limit_impulse = 0.0;
+                    joint.spring_impulse = 0.0;
                 }
             }
         }
@@ -2834,8 +3044,13 @@ impl World2d {
             if c.is_sensor {
                 continue;
             }
+            let hit_threshold = if self.config.hit_event_speed_threshold > 0.0 {
+                self.config.hit_event_speed_threshold
+            } else {
+                self.config.restitution_threshold
+            };
             if c.enable_hit_events
-                && c.max_approach_speed >= self.config.restitution_threshold
+                && c.max_approach_speed >= hit_threshold
                 && c.total_normal_impulse > 0.0
             {
                 self.events.contacts.push(ContactEvent {
@@ -3128,6 +3343,77 @@ fn validate_joint_kind(kind: &JointKind2d) -> Result<(), PhysicsError> {
                 return Err(PhysicsError::InvalidParameter);
             }
         }
+        JointKind2d::Wheel {
+            local_anchor_a,
+            local_anchor_b,
+            local_axis_a,
+            enable_limit,
+            lower_translation,
+            upper_translation,
+            motor_speed,
+            max_motor_torque,
+            spring_hertz,
+            spring_damping_ratio,
+            ..
+        } => {
+            if !local_anchor_a.is_finite()
+                || !local_anchor_b.is_finite()
+                || !local_axis_a.is_finite()
+                || !lower_translation.is_finite()
+                || !upper_translation.is_finite()
+                || !motor_speed.is_finite()
+                || !max_motor_torque.is_finite()
+                || !spring_hertz.is_finite()
+                || !spring_damping_ratio.is_finite()
+            {
+                return Err(PhysicsError::NonFinite);
+            }
+            if local_axis_a.length_squared() < 1.0e-8
+                || max_motor_torque < 0.0
+                || spring_hertz < 0.0
+                || spring_damping_ratio < 0.0
+                || (enable_limit && lower_translation > upper_translation)
+            {
+                return Err(PhysicsError::InvalidParameter);
+            }
+        }
+        JointKind2d::Filter => {}
+        JointKind2d::Mover {
+            target_linear_velocity,
+            max_force,
+        } => {
+            if !target_linear_velocity.is_finite() || !max_force.is_finite() {
+                return Err(PhysicsError::NonFinite);
+            }
+            if max_force.x < 0.0 || max_force.y < 0.0 {
+                return Err(PhysicsError::InvalidParameter);
+            }
+        }
+        JointKind2d::Pogo {
+            local_anchor_a,
+            local_anchor_b,
+            local_axis_a,
+            rest_length,
+            spring_hertz,
+            spring_damping_ratio,
+        } => {
+            if !local_anchor_a.is_finite()
+                || !local_anchor_b.is_finite()
+                || !local_axis_a.is_finite()
+                || !rest_length.is_finite()
+                || !spring_hertz.is_finite()
+                || !spring_damping_ratio.is_finite()
+            {
+                return Err(PhysicsError::NonFinite);
+            }
+            if local_axis_a.length_squared() < 1.0e-8
+                || rest_length < 0.0
+                || spring_hertz < 0.0
+                || spring_damping_ratio < 0.0
+            {
+                return Err(PhysicsError::InvalidParameter);
+            }
+        }
     }
     Ok(())
 }
@@ -3317,6 +3603,92 @@ impl World2dF64 {
     ) -> Result<(), PhysicsError> {
         self.inner
             .set_joint_collide_connected(id, collide_connected)
+    }
+
+    /// Updates per-shape friction and restitution [`baryx_core::CoefficientCombineRule`]s in place.
+    #[inline]
+    pub fn set_shape_combine_rules(
+        &mut self,
+        id: ShapeId,
+        friction_rule: baryx_core::CoefficientCombineRule,
+        restitution_rule: baryx_core::CoefficientCombineRule,
+    ) -> Result<(), PhysicsError> {
+        self.inner
+            .set_shape_combine_rules(id, friction_rule, restitution_rule)
+    }
+
+    /// Installs or clears a world-level custom friction combiner callback.
+    #[inline]
+    pub fn set_friction_combiner(&mut self, combiner: Option<MaterialCombinerFn>) {
+        self.inner.set_friction_combiner(combiner);
+    }
+
+    /// Installs or clears a world-level custom restitution combiner callback.
+    #[inline]
+    pub fn set_restitution_combiner(&mut self, combiner: Option<MaterialCombinerFn>) {
+        self.inner.set_restitution_combiner(combiner);
+    }
+
+    /// Configures or clears a unified [`crate::joint::JointSpring2d`] on a live `Revolute`,
+    /// `Prismatic`, or `Distance` joint.
+    #[inline]
+    pub fn set_joint_spring(
+        &mut self,
+        id: JointId,
+        spring: Option<crate::joint::JointSpring2d>,
+    ) -> Result<(), PhysicsError> {
+        self.inner.set_joint_spring(id, spring)
+    }
+
+    /// Updates the target angle/translation/length of an active [`crate::joint::JointSpring2d`].
+    #[inline]
+    pub fn set_joint_spring_target(
+        &mut self,
+        id: JointId,
+        target: f32,
+    ) -> Result<(), PhysicsError> {
+        self.inner.set_joint_spring_target(id, target)
+    }
+
+    /// Updates the maximum effort cap of an active [`crate::joint::JointSpring2d`].
+    #[inline]
+    pub fn set_joint_spring_limits(
+        &mut self,
+        id: JointId,
+        max_effort: Option<f32>,
+    ) -> Result<(), PhysicsError> {
+        self.inner.set_joint_spring_limits(id, max_effort)
+    }
+
+    /// Sets or clears a hinge, slider, or wheel motor.
+    #[inline]
+    pub fn set_joint_drive(
+        &mut self,
+        id: JointId,
+        drive: Option<JointDrive2d>,
+    ) -> Result<(), PhysicsError> {
+        self.inner.set_joint_drive(id, drive)
+    }
+
+    /// Updates distance bounds or optional hinge, slider, or wheel limits.
+    #[inline]
+    pub fn set_joint_limits(
+        &mut self,
+        id: JointId,
+        limits: Option<(f32, f32)>,
+    ) -> Result<(), PhysicsError> {
+        self.inner.set_joint_limits(id, limits)
+    }
+
+    /// Updates frequency in Hz and dimensionless damping ratio of a live joint.
+    #[inline]
+    pub fn set_joint_softness(
+        &mut self,
+        id: JointId,
+        hertz: f32,
+        damping_ratio: f32,
+    ) -> Result<(), PhysicsError> {
+        self.inner.set_joint_softness(id, hertz, damping_ratio)
     }
 
     /// Teleports `body_id` to an authoritative `f64` world transform.
@@ -3630,24 +4002,7 @@ impl World2dF64 {
     pub fn moved_bodies_f64(&self) -> &[BodyMoveRecord2d<WorldTransform2F64>] {
         &self.moves
     }
-    fn step_hybrid(
-        &mut self,
-        dt: f32,
-        scheduler: &dyn TaskScheduler,
-        filter: Option<&dyn PureParallelContactFilter>,
-        hooks: Option<&dyn PhysicsHooks2d>,
-    ) -> Result<(), PhysicsError> {
-        self.inner.step_internal(
-            dt,
-            scheduler,
-            filter,
-            hooks,
-            Some(WorldPositions {
-                origin: self.origin,
-                positions: &mut self.world_positions,
-                previous: &mut self.previous,
-            }),
-        )?;
+    pub(super) fn publish_moves_f64(&mut self) {
         self.moves.clear();
         self.moves.extend(self.inner.moved_bodies().iter().map(|m| {
             let i = m.body_id.index as usize;
@@ -3668,6 +4023,27 @@ impl World2dF64 {
                 teleported: m.teleported,
             }
         }));
+    }
+
+    fn step_hybrid(
+        &mut self,
+        dt: f32,
+        scheduler: &dyn TaskScheduler,
+        filter: Option<&dyn PureParallelContactFilter>,
+        hooks: Option<&dyn PhysicsHooks2d>,
+    ) -> Result<(), PhysicsError> {
+        self.inner.step_internal(
+            dt,
+            scheduler,
+            filter,
+            hooks,
+            Some(WorldPositions {
+                origin: self.origin,
+                positions: &mut self.world_positions,
+                previous: &mut self.previous,
+            }),
+        )?;
+        self.publish_moves_f64();
         Ok(())
     }
 

@@ -210,7 +210,10 @@ pub(super) fn topology(
                 joint_counts[id.index as usize] += u32::from(!d.collide_connected);
             }
         }
-        if d.hertz < 0. || d.damping_ratio < 0. {
+        if d.hertz < 0.
+            || d.damping_ratio < 0.
+            || (matches!(d.kind, JointKind2d::Filter) && d.collide_connected)
+        {
             return Err(InvalidParameter);
         }
         validate_joint_kind(&d.kind)?;

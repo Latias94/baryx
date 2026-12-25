@@ -289,7 +289,7 @@ impl World2d {
                 continue;
             }
             bullets += usize::from(bullet);
-            let pad = Vec2::splat(if bullet {
+            let pad = Vec2::splat(if bullet && self.config.enable_dynamic_ccd {
                 max_f32(kin_pad, dynamic_pad)
             } else {
                 kin_pad
@@ -674,7 +674,7 @@ impl World2d {
                     normal: patch.normal,
                     continuous: false,
                 };
-                let mut out = SolverContact2d::mixed(sa, sb);
+                let mut out = self.mix_contact_material(sa, sb);
                 out.latch_state = hooks::latch_value(&self.latches, sid_a, sid_b);
                 hooks.modify_solver_contacts(pair, &mut out);
                 let mut latch = out.latch_state;
@@ -899,7 +899,7 @@ impl World2d {
                     &mut query,
                 );
             }
-            if opt.bullet {
+            if opt.bullet && self.config.enable_dynamic_ccd {
                 self.sleeping_bvh.query_aabb_with(
                     swept,
                     moving.filter,
@@ -1087,7 +1087,8 @@ impl World2d {
         if target.is_sensor
             || Some(other) == last
             || target.body_id == moving.body_id
-            || (slot.body_type() == BodyType::Dynamic && !opt.bullet)
+            || (slot.body_type() == BodyType::Dynamic
+                && (!opt.bullet || !self.config.enable_dynamic_ccd))
         {
             return None;
         }
@@ -1280,7 +1281,7 @@ impl World2d {
             }
         }
         hit.target_id = surface.raw();
-        let material = SolverContact2d::mixed(
+        let material = self.mix_contact_material(
             &self.shapes[a.index as usize],
             &self.shapes[b.index as usize],
         );

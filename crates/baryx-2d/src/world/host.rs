@@ -184,6 +184,7 @@ impl World2d {
                 *j = JointRecord2d {
                     alive: true,
                     desc: j.desc,
+                    spring: j.spring,
                     ..Default::default()
                 };
             }
@@ -458,10 +459,16 @@ impl World2d {
         for c in self.contacts.iter().filter(|c| c.touching && !c.is_sensor) {
             graph.union_dynamic(c.body_a.index, c.body_b.index);
         }
-        if self.extensions.has_blocks() {
+        if self.extensions.has_blocks() || !self.custom.is_empty() {
             let indices: Vec<_> = (0..self.bodies.len() as u32).collect();
-            self.extensions
-                .connect(&mut graph, &self.body_slots, &self.bodies, &indices);
+            if self.extensions.has_blocks() {
+                self.extensions
+                    .connect(&mut graph, &self.body_slots, &self.bodies, &indices);
+            }
+            if !self.custom.is_empty() {
+                self.custom
+                    .connect(&mut graph, &self.body_slots, &self.bodies, &indices);
+            }
         }
         graph.finalize(true);
         let root = graph.island_root(id.index);
@@ -573,6 +580,7 @@ impl World2d {
         if motor && limits {
             j.linear_impulse = Vec2::ZERO;
             j.angular_impulse = 0.;
+            j.spring_impulse = 0.;
         }
         if limits && matches!(j.desc.kind, JointKind2d::Distance { .. }) {
             j.linear_impulse = Vec2::ZERO;
@@ -623,20 +631,8 @@ impl World2d {
         self.shapes[i].restitution = restitution;
         self.shapes[i].rolling_resistance = rolling_resistance;
         self.shapes[i].tangent_speed = tangent_speed;
-        for list in [&mut self.contacts, &mut self.sleeping_contacts] {
-            for c in list.iter_mut() {
-                if !c.retired && (c.shape_a == id || c.shape_b == id) {
-                    let sa = &self.shapes[c.shape_a.index as usize];
-                    let sb = &self.shapes[c.shape_b.index as usize];
-                    let mixed = SolverContact2d::mixed(sa, sb);
-                    c.friction = mixed.friction;
-                    c.restitution = mixed.restitution;
-                    c.rolling_resistance =
-                        ContactRecord2d::mix_rolling(sa.rolling_resistance, sb.rolling_resistance);
-                    c.tangent_speed = mixed.tangent_velocity;
-                }
-            }
-        }
+        Arc::make_mut(&mut self.shape_revision);
+        self.refresh_shape_contacts(id);
         if body_type == BodyType::Static {
             self.wake_shape_contact_neighbors(id);
         } else {
@@ -647,9 +643,151 @@ impl World2d {
         self.resume_contacts();
         Ok(())
     }
+
+    fn refresh_shape_contacts(&mut self, id: ShapeId) {
+        for i in 0..self.contacts.len() {
+            let c = self.contacts[i];
+            if !c.retired && (c.shape_a == id || c.shape_b == id) {
+                let sa = &self.shapes[c.shape_a.index as usize];
+                let sb = &self.shapes[c.shape_b.index as usize];
+                let mixed = self.mix_contact_material(sa, sb);
+                let roll =
+                    ContactRecord2d::mix_rolling(sa.rolling_resistance, sb.rolling_resistance);
+                let dst = &mut self.contacts[i];
+                dst.friction = mixed.friction;
+                dst.restitution = mixed.restitution;
+                dst.rolling_resistance = roll;
+                dst.tangent_speed = mixed.tangent_velocity;
+            }
+        }
+        for i in 0..self.sleeping_contacts.len() {
+            let c = self.sleeping_contacts[i];
+            if !c.retired && (c.shape_a == id || c.shape_b == id) {
+                let sa = &self.shapes[c.shape_a.index as usize];
+                let sb = &self.shapes[c.shape_b.index as usize];
+                let mixed = self.mix_contact_material(sa, sb);
+                let roll =
+                    ContactRecord2d::mix_rolling(sa.rolling_resistance, sb.rolling_resistance);
+                let dst = &mut self.sleeping_contacts[i];
+                dst.friction = mixed.friction;
+                dst.restitution = mixed.restitution;
+                dst.rolling_resistance = roll;
+                dst.tangent_speed = mixed.tangent_velocity;
+            }
+        }
+    }
+
+    fn refresh_all_contacts_material(&mut self) {
+        for i in 0..self.contacts.len() {
+            let c = self.contacts[i];
+            if !c.retired {
+                let sa = &self.shapes[c.shape_a.index as usize];
+                let sb = &self.shapes[c.shape_b.index as usize];
+                let mixed = self.mix_contact_material(sa, sb);
+                let dst = &mut self.contacts[i];
+                dst.friction = mixed.friction;
+                dst.restitution = mixed.restitution;
+                dst.tangent_speed = mixed.tangent_velocity;
+            }
+        }
+        for i in 0..self.sleeping_contacts.len() {
+            let c = self.sleeping_contacts[i];
+            if !c.retired {
+                let sa = &self.shapes[c.shape_a.index as usize];
+                let sb = &self.shapes[c.shape_b.index as usize];
+                let mixed = self.mix_contact_material(sa, sb);
+                let dst = &mut self.sleeping_contacts[i];
+                dst.friction = mixed.friction;
+                dst.restitution = mixed.restitution;
+                dst.tangent_speed = mixed.tangent_velocity;
+            }
+        }
+    }
+
+    /// Updates per-shape friction and restitution [`baryx_core::CoefficientCombineRule`]s in place
+    /// without retiring existing contacts.
+    pub fn set_shape_combine_rules(
+        &mut self,
+        id: ShapeId,
+        friction_rule: baryx_core::CoefficientCombineRule,
+        restitution_rule: baryx_core::CoefficientCombineRule,
+    ) -> Res {
+        if !self.shape_ids.is_valid(id.index, id.generation) {
+            return Err(PhysicsError::InvalidHandle);
+        }
+        let i = id.index as usize;
+        if !self.shapes.get(i).is_some_and(|s| s.alive) {
+            return Err(PhysicsError::InvalidHandle);
+        }
+        let owner = self.shapes[i].body_id;
+        let bi = owner.index as usize;
+        if self.bodies[bi].quarantined {
+            return Err(PhysicsError::NonFinite);
+        }
+        let body_type = self
+            .body_slots
+            .get(bi)
+            .ok_or(PhysicsError::InvalidHandle)?
+            .body_type();
+        self.shapes[i].friction_combine_rule = friction_rule;
+        self.shapes[i].restitution_combine_rule = restitution_rule;
+        Arc::make_mut(&mut self.shape_revision);
+        self.refresh_shape_contacts(id);
+        if body_type == BodyType::Static {
+            self.wake_shape_contact_neighbors(id);
+        } else {
+            self.wake_body_internal(bi);
+            self.wake_contact_neighbors(owner);
+            self.wake_joint_neighbors(owner);
+        }
+        self.resume_contacts();
+        Ok(())
+    }
+
+    /// Returns `(friction_combine_rule, restitution_combine_rule)` for a live shape.
+    pub fn shape_combine_rules(
+        &self,
+        id: ShapeId,
+    ) -> Option<(
+        baryx_core::CoefficientCombineRule,
+        baryx_core::CoefficientCombineRule,
+    )> {
+        if !self.shape_ids.is_valid(id.index, id.generation) {
+            return None;
+        }
+        let s = self.shapes.get(id.index as usize).filter(|s| s.alive)?;
+        Some((s.friction_combine_rule, s.restitution_combine_rule))
+    }
+
+    /// Installs or clears a deterministic world-level custom friction combiner callback
+    /// `(friction_a, material_a, friction_b, material_b) -> combined_friction`.
+    ///
+    /// When installed, it overrides per-shape friction combine rules; outputs are sanitized to
+    /// finite non-negative values.
+    pub fn set_friction_combiner(&mut self, combiner: Option<MaterialCombinerFn>) {
+        self.friction_combiner = combiner.map(Combiner2d);
+        self.refresh_all_contacts_material();
+        self.wake_sleepers(false);
+        self.resume_contacts();
+    }
+
+    /// Installs or clears a deterministic world-level custom restitution combiner callback
+    /// `(restitution_a, material_a, restitution_b, material_b) -> combined_restitution`.
+    ///
+    /// When installed, it overrides per-shape restitution combine rules; outputs are clamped to
+    /// `[0.0, 1.0]`.
+    pub fn set_restitution_combiner(&mut self, combiner: Option<MaterialCombinerFn>) {
+        self.restitution_combiner = combiner.map(Combiner2d);
+        self.refresh_all_contacts_material();
+        self.wake_sleepers(false);
+        self.resume_contacts();
+    }
     /// Toggle endpoint collision suppression on a live joint without destroying or recreating it.
     pub fn set_joint_collide_connected(&mut self, id: JointId, collide_connected: bool) -> Res {
         let old = *self.joint_desc(id).ok_or(PhysicsError::InvalidHandle)?;
+        if matches!(old.kind, JointKind2d::Filter) && collide_connected {
+            return Err(PhysicsError::InvalidParameter);
+        }
         if old.collide_connected == collide_connected {
             return Ok(());
         }
@@ -690,7 +828,74 @@ impl World2d {
         d.damping_ratio = damping_ratio;
         self.set_joint_parameters(id, d)
     }
-    /// Set a hinge or slider motor. Pass None to disable it.
+    /// Configures or clears a unified damped [`crate::joint::JointSpring2d`] on a live
+    /// `Revolute`, `Prismatic`, or `Distance` joint without altering its limits or motor.
+    pub fn set_joint_spring(
+        &mut self,
+        id: JointId,
+        spring: Option<crate::joint::JointSpring2d>,
+    ) -> Res {
+        let old = *self.joint_desc(id).ok_or(PhysicsError::InvalidHandle)?;
+        let is_distance = match old.kind {
+            JointKind2d::Revolute { .. } | JointKind2d::Prismatic { .. } => false,
+            JointKind2d::Distance { .. } => true,
+            _ => return Err(PhysicsError::InvalidParameter),
+        };
+        if let Some(sp) = spring {
+            sp.validate(is_distance)?;
+        }
+        let j = &mut self.joints[id.index as usize];
+        j.spring = spring;
+        j.spring_impulse = 0.0;
+        self.wake_body_internal(old.body_a.index as usize);
+        self.wake_body_internal(old.body_b.index as usize);
+        self.joints_dirty = true;
+        Ok(())
+    }
+
+    /// Returns the unified [`crate::joint::JointSpring2d`] configured on `id`, if any.
+    pub fn joint_spring(&self, id: JointId) -> Option<crate::joint::JointSpring2d> {
+        if !self.joint_ids.is_valid(id.index, id.generation) {
+            return None;
+        }
+        self.joints
+            .get(id.index as usize)
+            .filter(|j| j.alive)
+            .and_then(|j| j.spring)
+    }
+
+    /// Updates the target angle (rad), translation (m), or length (m) of an active
+    /// [`crate::joint::JointSpring2d`] on `id`, preserving its warm-start impulse.
+    pub fn set_joint_spring_target(&mut self, id: JointId, target: f32) -> Res {
+        let old = *self.joint_desc(id).ok_or(PhysicsError::InvalidHandle)?;
+        let is_distance = matches!(old.kind, JointKind2d::Distance { .. });
+        let mut sp = self.joints[id.index as usize]
+            .spring
+            .ok_or(PhysicsError::InvalidParameter)?;
+        sp.target = target;
+        sp.validate(is_distance)?;
+        self.joints[id.index as usize].spring = Some(sp);
+        self.wake_body_internal(old.body_a.index as usize);
+        self.wake_body_internal(old.body_b.index as usize);
+        Ok(())
+    }
+
+    /// Updates the optional maximum force/torque cap of an active [`crate::joint::JointSpring2d`].
+    pub fn set_joint_spring_limits(&mut self, id: JointId, max_effort: Option<f32>) -> Res {
+        let old = *self.joint_desc(id).ok_or(PhysicsError::InvalidHandle)?;
+        let is_distance = matches!(old.kind, JointKind2d::Distance { .. });
+        let mut sp = self.joints[id.index as usize]
+            .spring
+            .ok_or(PhysicsError::InvalidParameter)?;
+        sp.max_effort = max_effort;
+        sp.validate(is_distance)?;
+        self.joints[id.index as usize].spring = Some(sp);
+        self.wake_body_internal(old.body_a.index as usize);
+        self.wake_body_internal(old.body_b.index as usize);
+        Ok(())
+    }
+
+    /// Set a hinge, slider, or wheel motor. Pass None to disable it.
     pub fn set_joint_drive(&mut self, id: JointId, drive: Option<JointDrive2d>) -> Res {
         let mut d = *self
             .breakable_joint_desc(id)
@@ -707,6 +912,12 @@ impl World2d {
                 motor_speed,
                 max_motor_force: budget,
                 ..
+            }
+            | JointKind2d::Wheel {
+                enable_motor,
+                motor_speed,
+                max_motor_torque: budget,
+                ..
             } => {
                 *enable_motor = drive.is_some();
                 if let Some(v) = drive {
@@ -718,7 +929,7 @@ impl World2d {
         }
         self.edit_joint(id, d, true, false)
     }
-    /// Update distance bounds or optional hinge/slider limits. Equal distance bounds set a rest length.
+    /// Update distance bounds or optional hinge/slider/wheel limits. Equal distance bounds set a rest length.
     pub fn set_joint_limits(&mut self, id: JointId, limits: Option<(f32, f32)>) -> Res {
         let mut d = *self
             .breakable_joint_desc(id)
@@ -731,6 +942,12 @@ impl World2d {
                 ..
             }
             | JointKind2d::Prismatic {
+                enable_limit,
+                lower_translation: l,
+                upper_translation: u,
+                ..
+            }
+            | JointKind2d::Wheel {
                 enable_limit,
                 lower_translation: l,
                 upper_translation: u,

@@ -1,0 +1,1044 @@
+//! Symmetric 3D-style registry-backed custom 2D constraints (`CustomConstraint2d`,
+//! `CustomConstraintRegistry2d`, `UserConstraintCodec2d`, `UserConstraintId`, `solve_tgs_row`).
+//!
+//! Coexists cleanly alongside the existing `WorldExtension`-based [`UserConstraint2d`] API so zero
+//! SemVer breaks occur and v0.3 golden frames remain byte-for-byte identical when unused.
+
+use super::*;
+use alloc::boxed::Box;
+use alloc::vec;
+pub use baryx_core::extension::{ConstraintRow, ConstraintStageContext, UserConstraint};
+use baryx_core::graph::SolverOwner;
+use baryx_foundation::binary::{BinaryLimits, BinaryReader, BinaryWriter};
+use baryx_foundation::math::clamp_f32;
+use core::any::Any;
+
+/// Maximum number of scalar constraint rows supported per [`CustomConstraint2d`] block.
+pub const MAX_USER_CONSTRAINT_ROWS_2D: usize = 64;
+
+/// Apply one TGS Projected Gauss-Seidel step to a [`ConstraintRow`] using its effective mass,
+/// softness (`mass_scale`, `bias_rate`, `impulse_scale`), and clamp bounds.
+///
+/// Pass `use_bias = true` in `Push` (`ctx.use_bias`) and `use_bias = false` in `Relax` (zero-bias
+/// velocity relaxation). Returns the applied impulse delta.
+pub fn solve_tgs_row(row: &mut ConstraintRow, velocity: f32, use_bias: bool) -> f32 {
+    if row.effective_mass <= 0.0 || !row.effective_mass.is_finite() {
+        return 0.0;
+    }
+    let old = row.impulse;
+    let delta = if use_bias {
+        -(velocity + row.bias) * row.effective_mass * row.softness.mass_scale
+            - old * row.softness.impulse_scale
+    } else {
+        -velocity * row.effective_mass
+    };
+    let next = clamp_f32(old + delta, row.min_impulse, row.max_impulse);
+    row.impulse = next;
+    next - old
+}
+
+/// Stable registration key for a [`CustomConstraint2d`] block. Never reused along one timeline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Ord, PartialOrd, Hash)]
+pub struct UserConstraintId(pub(super) u64);
+
+/// Registry-backed 2D K-body custom constraint mirroring `baryx_3d::UserConstraint3d`.
+///
+/// Solved inside every TGS Soft substep alongside built-in contacts and joints, rollback-safe via
+/// `Clone` / `clone_from`, and serializable in `BARYXWLD` frames via [`CustomConstraintRegistry2d`].
+pub trait CustomConstraint2d: UserConstraint + Send + Sync {
+    /// Stable execution order within a dynamic or ground pass. Ties break by registration ID.
+    fn block_order(&self) -> u32 {
+        0
+    }
+    /// Whether this constraint keeps its participating islands awake (default `true`).
+    fn prevents_sleep(&self) -> bool {
+        true
+    }
+    /// Appends transient dynamic support bodies coupled to this constraint (e.g. dynamic ground
+    /// beneath a 2D vehicle wheel). Destroying a support never destroys this constraint.
+    fn dynamic_support_bodies(&self, _out: &mut Vec<BodyId>) {}
+    /// Opt into sequential `solve_row` calls instead of batch `solve_rows`.
+    fn sequential_rows(&self) -> bool {
+        false
+    }
+    /// Update one accumulated impulse using `Jv` after previous rows.
+    fn solve_row(&mut self, _row: usize, _velocity: f32, _ctx: &mut ConstraintStageContext<'_>) {}
+    /// Number of scalar rows in this ordered block (`1..=MAX_USER_CONSTRAINT_ROWS_2D`).
+    fn row_count(&self) -> usize {
+        1
+    }
+    /// Linear and angular Jacobians `(J_lin, J_ang)` about the center of mass of `body`.
+    fn jacobian(&self, row: usize, body: BodyId) -> (Vec2, f32);
+    /// Receives `Jv` before `solve_rows` when `sequential_rows() == false`.
+    fn row_velocity(&mut self, _row: usize, _velocity: f32) {}
+    /// Encodes all deterministic state outside the engine-owned row cache.
+    fn encode_deterministic(&self, h: &mut CanonicalHasher) -> Result<(), PhysicsError>;
+}
+
+/// Versioned host codec registration for serializing a [`CustomConstraint2d`] in `BARYXWLD` frames.
+pub trait UserConstraintCodec2d: Send + Sync {
+    /// Stable codec identifier.
+    fn codec_id(&self) -> u32;
+    /// Schema version understood by this codec.
+    fn schema_version(&self) -> u32;
+    /// Validates a detached Tier-1 payload before committing a decoded frame.
+    fn validate_payload(&self, bytes: &[u8]) -> Result<(), PhysicsError>;
+    /// Encodes application state for matching concrete types; returns `Ok(false)` otherwise.
+    fn encode_payload(&self, _object: &dyn Any, _out: &mut Vec<u8>) -> Result<bool, PhysicsError> {
+        Ok(false)
+    }
+    /// Reconstructs a cloneable custom constraint block from `bodies` and `bytes`.
+    fn decode_payload(
+        &self,
+        _bodies: &[BodyId],
+        _bytes: &[u8],
+    ) -> Result<DecodedConstraint2d, PhysicsError> {
+        Err(PhysicsError::BinaryCapabilityMissing)
+    }
+}
+
+/// Registry authorizing versioned custom-constraint payloads in 2D binary state frames.
+#[derive(Default)]
+pub struct CustomConstraintRegistry2d {
+    codecs: Vec<Box<dyn UserConstraintCodec2d>>,
+}
+
+impl CustomConstraintRegistry2d {
+    /// Creates an empty codec registry.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers a codec, rejecting duplicate `(codec_id, schema_version)` pairs.
+    pub fn register<T: UserConstraintCodec2d + 'static>(
+        &mut self,
+        codec: T,
+    ) -> Result<(), PhysicsError> {
+        if self.codecs.iter().any(|x| {
+            x.codec_id() == codec.codec_id() && x.schema_version() == codec.schema_version()
+        }) {
+            return Err(PhysicsError::DuplicateOrderKey);
+        }
+        self.codecs.push(Box::new(codec));
+        Ok(())
+    }
+}
+
+/// Type-erased custom constraint returned by [`UserConstraintCodec2d::decode_payload`].
+pub struct DecodedConstraint2d(Box<dyn Erased2d>);
+
+impl DecodedConstraint2d {
+    /// Wraps the same concrete type used for live registration.
+    pub fn new<T: CustomConstraint2d + Clone + 'static>(value: T) -> Self {
+        Self(Box::new(value))
+    }
+}
+
+trait Erased2d: CustomConstraint2d {
+    fn duplicate(&self) -> Box<dyn Erased2d>;
+    fn copy_into(&self, dst: &mut Box<dyn Erased2d>);
+    fn any(&mut self) -> &mut dyn Any;
+    fn as_any(&self) -> &dyn Any;
+}
+
+impl<T: CustomConstraint2d + Clone + 'static> Erased2d for T {
+    fn duplicate(&self) -> Box<dyn Erased2d> {
+        Box::new(self.clone())
+    }
+    fn copy_into(&self, dst: &mut Box<dyn Erased2d>) {
+        if let Some(t) = dst.any().downcast_mut::<T>() {
+            t.clone_from(self);
+        } else {
+            *dst = self.duplicate();
+        }
+    }
+    fn any(&mut self) -> &mut dyn Any {
+        self
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Endpoint2d {
+    body: BodyId,
+    encoded: u32,
+    inv_mass: f32,
+    inv_inertia: f32,
+    dynamic: bool,
+}
+
+struct CustomBlock2d {
+    id: UserConstraintId,
+    ordinal: u32,
+    object: Box<dyn Erased2d>,
+    rows: Vec<ConstraintRow>,
+    candidate: Vec<ConstraintRow>,
+    before: Vec<f32>,
+    count: usize,
+    supports: Vec<BodyId>,
+    owners: Vec<SolverOwner>,
+    ends: Vec<Endpoint2d>,
+    h: f32,
+}
+
+impl Clone for CustomBlock2d {
+    fn clone(&self) -> Self {
+        Self {
+            id: self.id,
+            ordinal: self.ordinal,
+            object: self.object.duplicate(),
+            rows: self.rows.clone(),
+            candidate: vec![ConstraintRow::default(); self.count],
+            before: vec![0.0; self.count],
+            count: self.count,
+            supports: self.supports.clone(),
+            owners: Vec::new(),
+            ends: Vec::new(),
+            h: 0.0,
+        }
+    }
+    fn clone_from(&mut self, other: &Self) {
+        self.id = other.id;
+        self.ordinal = other.ordinal;
+        self.rows.clone_from(&other.rows);
+        self.candidate.resize(other.count, ConstraintRow::default());
+        self.before.resize(other.count, 0.0);
+        self.count = other.count;
+        self.supports.clone_from(&other.supports);
+        self.owners.clear();
+        self.ends.clear();
+        self.h = 0.0;
+        other.object.copy_into(&mut self.object);
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum CustomStage {
+    Warm,
+    Push,
+    Relax,
+    Store,
+}
+
+#[derive(Default)]
+pub(crate) struct Custom2d {
+    next: u64,
+    blocks: Vec<CustomBlock2d>,
+    spare: Vec<CustomBlock2d>,
+    order: Vec<(bool, u32, u64, usize)>,
+}
+
+impl Clone for Custom2d {
+    fn clone(&self) -> Self {
+        Self {
+            next: self.next,
+            blocks: self.blocks.clone(),
+            spare: Vec::new(),
+            order: Vec::new(),
+        }
+    }
+}
+
+impl core::fmt::Debug for Custom2d {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Custom2d")
+            .field("next", &self.next)
+            .field("blocks", &self.blocks.len())
+            .finish()
+    }
+}
+
+impl Custom2d {
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.blocks.is_empty()
+    }
+
+    pub(crate) fn copy_to(&self, dst: &mut Self) {
+        dst.next = self.next;
+        while dst.blocks.len() > self.blocks.len() {
+            if let Some(b) = dst.blocks.pop() {
+                dst.spare.push(b);
+            }
+        }
+        for (i, b) in self.blocks.iter().enumerate() {
+            if i == dst.blocks.len() {
+                if let Some(k) = dst
+                    .spare
+                    .iter()
+                    .position(|x| x.object.as_any().type_id() == b.object.as_any().type_id())
+                {
+                    dst.blocks.push(dst.spare.swap_remove(k));
+                } else {
+                    dst.blocks.push(b.clone());
+                    continue;
+                }
+            }
+            dst.blocks[i].clone_from(b);
+        }
+        dst.order.clear();
+    }
+
+    pub(crate) fn hash(&self, h: &mut CanonicalHasher) -> Result<(), PhysicsError> {
+        h.push_u64(self.next);
+        h.push_u64(self.blocks.len() as u64);
+        for b in &self.blocks {
+            h.push_u64(b.id.0);
+            h.push_u32(b.ordinal);
+            h.push_u64(b.object.bodies().len() as u64);
+            for id in b.object.bodies() {
+                h.push_u64(id.raw());
+            }
+            h.push_u32(b.count as u32);
+            for r in &b.rows[..b.count] {
+                for x in [
+                    r.impulse,
+                    r.effective_mass,
+                    r.bias,
+                    r.min_impulse,
+                    r.max_impulse,
+                    r.softness.mass_scale,
+                    r.softness.bias_rate,
+                    r.softness.impulse_scale,
+                ] {
+                    h.push_f32(x)?;
+                }
+            }
+            b.object.encode_deterministic(h)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn remove_body(&mut self, id: BodyId) {
+        for i in (0..self.blocks.len()).rev() {
+            if self.blocks[i].object.bodies().contains(&id) {
+                self.blocks.remove(i).object.on_removed();
+            } else {
+                self.blocks[i].supports.retain(|&s| s != id);
+            }
+        }
+    }
+
+    pub(crate) fn affected(&self, id: BodyId) -> bool {
+        self.blocks
+            .iter()
+            .any(|b| b.object.bodies().contains(&id) || b.supports.contains(&id))
+    }
+
+    pub(super) fn refresh_supports(
+        &mut self,
+        body_ids: &IdPool,
+        body_slots: &PagedCowVec<BodySlot, 256>,
+        bodies: &[BodyData2d],
+        wake_queue: &mut Vec<usize>,
+    ) {
+        for b in &mut self.blocks {
+            b.supports.clear();
+            let permanent = b.object.bodies();
+            let any_disabled = permanent.iter().any(|&id| {
+                !body_ids.is_valid(id.index, id.generation) || bodies[id.index as usize].disabled
+            });
+            if any_disabled {
+                continue;
+            }
+            b.object.dynamic_support_bodies(&mut b.supports);
+            b.supports.retain(|&id| {
+                !permanent.contains(&id)
+                    && body_ids.is_valid(id.index, id.generation)
+                    && !bodies[id.index as usize].disabled
+                    && !bodies[id.index as usize].quarantined
+                    && body_slots
+                        .get(id.index as usize)
+                        .is_some_and(|s| s.body_type() == BodyType::Dynamic)
+            });
+            b.supports.sort_unstable_by_key(|id| id.raw());
+            b.supports.dedup();
+            // Wake coupled sleeping partners across permanent and transient dynamic members.
+            let any_awake = permanent
+                .iter()
+                .chain(b.supports.iter())
+                .any(|&id| bodies[id.index as usize].awake);
+            if any_awake {
+                for &id in permanent.iter().chain(b.supports.iter()) {
+                    let i = id.index as usize;
+                    if !bodies[i].awake
+                        && !bodies[i].disabled
+                        && body_slots
+                            .get(i)
+                            .is_some_and(|s| s.body_type() == BodyType::Dynamic)
+                    {
+                        wake_queue.push(i);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn connect(
+        &self,
+        islands: &mut IslandTracker,
+        body_slots: &PagedCowVec<BodySlot, 256>,
+        bodies: &[BodyData2d],
+        dense: &[u32],
+    ) {
+        for b in &self.blocks {
+            let mut first = None;
+            for &id in b.object.bodies().iter().chain(b.supports.iter()) {
+                let i = id.index as usize;
+                if body_slots
+                    .get(i)
+                    .is_some_and(|s| s.body_type() == BodyType::Dynamic)
+                    && !bodies[i].disabled
+                    && !bodies[i].quarantined
+                {
+                    let d = dense[i];
+                    if d != u32::MAX {
+                        islands.union_dynamic(*first.get_or_insert(d), d);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn sleep_preventing_bodies(&self) -> impl Iterator<Item = BodyId> + '_ {
+        self.blocks
+            .iter()
+            .filter(|b| b.object.prevents_sleep())
+            .flat_map(|b| b.object.bodies().iter().chain(b.supports.iter()).copied())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prepare(
+        &mut self,
+        body_ids: &IdPool,
+        body_slots: &PagedCowVec<BodySlot, 256>,
+        bodies: &[BodyData2d],
+        dense: &[u32],
+        scratch: &ScratchSolver2d,
+        graph: &mut ConstraintGraph,
+        tick: u64,
+        h: f32,
+        enable_warm_starting: bool,
+    ) -> Result<(), PhysicsError> {
+        self.order.clear();
+        for (index, b) in self.blocks.iter_mut().enumerate() {
+            b.owners.clear();
+            b.ends.clear();
+            let permanent = b.object.bodies();
+            let disabled = permanent.iter().any(|&id| {
+                !body_ids.is_valid(id.index, id.generation)
+                    || bodies[id.index as usize].disabled
+                    || bodies[id.index as usize].quarantined
+            });
+            if disabled {
+                continue;
+            }
+            validate_custom_dependencies(b.object.as_ref(), body_ids, body_slots, &mut b.owners)?;
+            b.owners.clear();
+
+            let mut active = false;
+            for &body in permanent {
+                let i = body.index as usize;
+                let slot = body_slots.get(i).ok_or(PhysicsError::InvalidHandle)?;
+                let is_dyn = slot.body_type() == BodyType::Dynamic;
+                let enc = scratch.body_to_encoded[i];
+                if is_dyn && is_dynamic_state(enc) {
+                    active = true;
+                    let owner = SolverOwner::Rigid(dense[i]);
+                    if !b.owners.contains(&owner) {
+                        b.owners.push(owner);
+                    }
+                }
+                b.ends.push(Endpoint2d {
+                    body,
+                    encoded: enc,
+                    inv_mass: bodies[i].inv_mass,
+                    inv_inertia: bodies[i].inv_inertia,
+                    dynamic: is_dyn && is_dynamic_state(enc),
+                });
+            }
+            if !active {
+                continue;
+            }
+            for &support in &b.supports {
+                let i = support.index as usize;
+                if !body_ids.is_valid(support.index, support.generation)
+                    || bodies[i].disabled
+                    || bodies[i].quarantined
+                {
+                    continue;
+                }
+                let enc = scratch.body_to_encoded[i];
+                if !is_dynamic_state(enc) {
+                    continue;
+                }
+                let owner = SolverOwner::Rigid(dense[i]);
+                if !b.owners.contains(&owner) {
+                    b.owners.push(owner);
+                }
+                b.ends.push(Endpoint2d {
+                    body: support,
+                    encoded: enc,
+                    inv_mass: bodies[i].inv_mass,
+                    inv_inertia: bodies[i].inv_inertia,
+                    dynamic: true,
+                });
+            }
+            b.h = h;
+            graph.try_reserve_color_owners(&b.owners)?;
+            if b.invalid(&scratch.awake_states) {
+                b.clear();
+                continue;
+            }
+            self.order
+                .push((b.owners.len() == 1, b.ordinal, b.id.0, index));
+        }
+        self.order.sort_unstable();
+        for &(_, _, _, index) in &self.order {
+            let b = &mut self.blocks[index];
+            if !enable_warm_starting {
+                b.clear();
+            }
+            b.candidate.resize(b.count, ConstraintRow::default());
+            b.candidate[..b.count].copy_from_slice(&b.rows[..b.count]);
+            b.object.prepare_step(&mut ConstraintStageContext::new(
+                tick,
+                0,
+                b.h,
+                b.ordinal,
+                false,
+                &mut b.candidate[..b.count],
+            ));
+            validate_custom_rows(&b.candidate[..b.count])?;
+            b.rows[..b.count].copy_from_slice(&b.candidate[..b.count]);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn clear_impulses(&mut self) {
+        for b in &mut self.blocks {
+            b.clear();
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run(
+        &mut self,
+        awake_states: &mut [BodyState2d],
+        readonly_states: &[BodyState2d],
+        tick: u64,
+        step: u32,
+        phase: CustomStage,
+        warm: bool,
+    ) -> Result<(), PhysicsError> {
+        if self.order.is_empty() {
+            return Ok(());
+        }
+        for &(_, _, _, index) in &self.order {
+            let b = &mut self.blocks[index];
+            if b.invalid(awake_states) {
+                b.clear();
+                continue;
+            }
+            let count = b.count;
+            b.candidate.resize(count, ConstraintRow::default());
+            b.candidate[..count].copy_from_slice(&b.rows[..count]);
+            let apply_bias = matches!(phase, CustomStage::Push);
+            match phase {
+                CustomStage::Warm => {
+                    b.object.prepare_substep(&mut ConstraintStageContext::new(
+                        tick,
+                        step,
+                        b.h,
+                        b.ordinal,
+                        apply_bias,
+                        &mut b.candidate[..count],
+                    ));
+                    validate_custom_rows(&b.candidate[..count])?;
+                    if !warm {
+                        b.rows[..count].copy_from_slice(&b.candidate[..count]);
+                        b.clear();
+                        continue;
+                    }
+                    b.object.warm_start(&mut ConstraintStageContext::new(
+                        tick,
+                        step,
+                        b.h,
+                        b.ordinal,
+                        apply_bias,
+                        &mut b.candidate[..count],
+                    ));
+                    validate_custom_rows(&b.candidate[..count])?;
+                    for i in 0..count {
+                        let imp = b.candidate[i].impulse;
+                        b.scatter(i, imp, awake_states)?;
+                    }
+                }
+                CustomStage::Push | CustomStage::Relax if b.object.sequential_rows() => {
+                    b.before.resize(count, 0.0);
+                    for i in 0..count {
+                        let velocity = b.velocity(i, awake_states, readonly_states)?;
+                        for j in 0..count {
+                            b.before[j] = b.candidate[j].impulse;
+                        }
+                        b.object.solve_row(
+                            i,
+                            velocity,
+                            &mut ConstraintStageContext::new(
+                                tick,
+                                step,
+                                b.h,
+                                b.ordinal,
+                                apply_bias,
+                                &mut b.candidate[..count],
+                            ),
+                        );
+                        validate_custom_rows(&b.candidate[..count])?;
+                        if !(0..count).all(|j| j == i || b.candidate[j].impulse == b.before[j]) {
+                            return Err(PhysicsError::InvalidParameter);
+                        }
+                        let delta = b.candidate[i].impulse - b.before[i];
+                        b.scatter(i, delta, awake_states)?;
+                    }
+                }
+                CustomStage::Push | CustomStage::Relax => {
+                    for i in 0..count {
+                        let v = b.velocity(i, awake_states, readonly_states)?;
+                        b.object.row_velocity(i, v);
+                    }
+                    b.object.solve_rows(&mut ConstraintStageContext::new(
+                        tick,
+                        step,
+                        b.h,
+                        b.ordinal,
+                        apply_bias,
+                        &mut b.candidate[..count],
+                    ));
+                    validate_custom_rows(&b.candidate[..count])?;
+                    for i in 0..count {
+                        let delta = b.candidate[i].impulse - b.rows[i].impulse;
+                        b.scatter(i, delta, awake_states)?;
+                    }
+                }
+                CustomStage::Store => {
+                    b.object.store_impulses(&ConstraintStageContext::new(
+                        tick,
+                        step,
+                        b.h,
+                        b.ordinal,
+                        apply_bias,
+                        &mut b.candidate[..count],
+                    ));
+                    continue;
+                }
+            }
+            b.rows[..count].copy_from_slice(&b.candidate[..count]);
+        }
+        Ok(())
+    }
+
+    pub(in crate::world) fn encode_binary(
+        &self,
+        w: &mut BinaryWriter<'_>,
+        reg: &CustomConstraintRegistry2d,
+    ) -> Result<(), PhysicsError> {
+        w.u64(self.next)?;
+        w.u64(self.blocks.len() as u64)?;
+        let mut payload = Vec::new();
+        for b in &self.blocks {
+            let mut found = None;
+            for codec in &reg.codecs {
+                payload.clear();
+                if codec.encode_payload(b.object.as_any(), &mut payload)? {
+                    found = Some(codec);
+                    break;
+                }
+            }
+            let codec = found.ok_or(PhysicsError::BinaryCapabilityMissing)?;
+            codec.validate_payload(&payload)?;
+            w.u32(codec.codec_id())?;
+            w.u32(codec.schema_version())?;
+            w.u64(b.id.0)?;
+            w.u32(b.ordinal)?;
+            w.u64(b.object.bodies().len() as u64)?;
+            for id in b.object.bodies() {
+                w.u64(id.raw())?;
+            }
+            w.u64(b.count as u64)?;
+            for row in &b.rows[..b.count] {
+                for f in [
+                    row.impulse,
+                    row.effective_mass,
+                    row.bias,
+                    row.min_impulse,
+                    row.max_impulse,
+                    row.softness.mass_scale,
+                    row.softness.bias_rate,
+                    row.softness.impulse_scale,
+                ] {
+                    w.finite_f32(f)?;
+                }
+            }
+            w.u64(payload.len() as u64)?;
+            w.bytes(&payload)?;
+        }
+        Ok(())
+    }
+
+    pub(in crate::world) fn decode_binary(
+        r: &mut BinaryReader<'_>,
+        limits: BinaryLimits,
+        reg: &CustomConstraintRegistry2d,
+        world: &World2d,
+    ) -> Result<Self, PhysicsError> {
+        let next = r.u64()?;
+        let n = binary::count(r, limits.max_joints, 60)?;
+        let mut blocks = Vec::new();
+        blocks
+            .try_reserve(n)
+            .map_err(|_| PhysicsError::CapacityExceeded)?;
+        for _ in 0..n {
+            let key = (r.u32()?, r.u32()?);
+            let codec = reg
+                .codecs
+                .iter()
+                .find(|x| (x.codec_id(), x.schema_version()) == key)
+                .ok_or(PhysicsError::BinaryCapabilityMissing)?;
+            let id = UserConstraintId(r.u64()?);
+            let ordinal = r.u32()?;
+            if id.0 >= next
+                || blocks
+                    .last()
+                    .is_some_and(|b: &CustomBlock2d| b.id.0 >= id.0)
+            {
+                return Err(PhysicsError::BinaryMalformed);
+            }
+            let body_count = binary::count(r, limits.max_bodies, 8)?;
+            let mut ids = Vec::new();
+            ids.try_reserve(body_count)
+                .map_err(|_| PhysicsError::CapacityExceeded)?;
+            let mut dynamic = false;
+            for _ in 0..body_count {
+                let raw = r.u64()?;
+                let bid = BodyId::from_raw((raw >> 32) as u32, raw as u32);
+                if ids.contains(&bid) || !world.body_ids.is_valid(bid.index, bid.generation) {
+                    return Err(PhysicsError::InvalidHandle);
+                }
+                dynamic |= world
+                    .body_slots
+                    .get(bid.index as usize)
+                    .is_some_and(|s| s.body_type() == BodyType::Dynamic);
+                ids.push(bid);
+            }
+            if !dynamic {
+                return Err(PhysicsError::InvalidParameter);
+            }
+            let nr = binary::read_len(r, MAX_USER_CONSTRAINT_ROWS_2D)?;
+            if nr == 0 {
+                return Err(PhysicsError::BinaryMalformed);
+            }
+            let mut rows = vec![ConstraintRow::default(); nr];
+            for row in &mut rows {
+                row.impulse = r.finite_f32()?;
+                row.effective_mass = r.finite_f32()?;
+                row.bias = r.finite_f32()?;
+                row.min_impulse = r.finite_f32()?;
+                row.max_impulse = r.finite_f32()?;
+                row.softness.mass_scale = r.finite_f32()?;
+                row.softness.bias_rate = r.finite_f32()?;
+                row.softness.impulse_scale = r.finite_f32()?;
+            }
+            validate_custom_rows(&rows)?;
+            let len = binary::read_len(r, limits.max_total_bytes)?;
+            let bytes = r.bytes(len)?;
+            codec.validate_payload(bytes)?;
+            let object = codec.decode_payload(&ids, bytes)?.0;
+            if object.bodies() != ids || object.row_count() != nr || object.block_order() != ordinal
+            {
+                return Err(PhysicsError::InvalidParameter);
+            }
+            let mut owners = Vec::new();
+            validate_custom_dependencies(
+                object.as_ref(),
+                &world.body_ids,
+                &world.body_slots,
+                &mut owners,
+            )?;
+            blocks.push(CustomBlock2d {
+                id,
+                ordinal,
+                object,
+                rows,
+                candidate: vec![ConstraintRow::default(); nr],
+                before: vec![0.0; nr],
+                count: nr,
+                supports: Vec::new(),
+                owners,
+                ends: Vec::new(),
+                h: 0.0,
+            });
+        }
+        Ok(Self {
+            next,
+            blocks,
+            spare: Vec::new(),
+            order: Vec::new(),
+        })
+    }
+}
+
+impl CustomBlock2d {
+    fn invalid(&self, awake: &[BodyState2d]) -> bool {
+        self.ends.iter().any(|e| {
+            e.dynamic && {
+                let st = awake[decode_state_index(e.encoded)];
+                !st.lin_vel.is_finite()
+                    || !st.ang_vel.is_finite()
+                    || !st.delta_pos.is_finite()
+                    || !st.delta_rot.is_finite()
+            }
+        })
+    }
+    fn clear(&mut self) {
+        for row in &mut self.rows {
+            row.impulse = 0.0;
+        }
+    }
+    fn velocity(
+        &self,
+        row: usize,
+        awake: &[BodyState2d],
+        readonly: &[BodyState2d],
+    ) -> Result<f32, PhysicsError> {
+        let mut v = 0.0f32;
+        for e in &self.ends {
+            let st = if e.dynamic {
+                awake[decode_state_index(e.encoded)]
+            } else {
+                readonly[decode_state_index(e.encoded)]
+            };
+            let (j_lin, j_ang) = self.object.jacobian(row, e.body);
+            if !j_lin.is_finite() || !j_ang.is_finite() {
+                return Err(PhysicsError::NonFinite);
+            }
+            v += j_lin.dot(st.lin_vel) + (j_ang * st.ang_vel);
+        }
+        if !v.is_finite() {
+            return Err(PhysicsError::NonFinite);
+        }
+        Ok(v)
+    }
+    fn scatter(
+        &self,
+        row: usize,
+        impulse: f32,
+        awake: &mut [BodyState2d],
+    ) -> Result<(), PhysicsError> {
+        if !impulse.is_finite() {
+            return Err(PhysicsError::NonFinite);
+        }
+        for e in &self.ends {
+            if !e.dynamic {
+                continue;
+            }
+            let (j_lin, j_ang) = self.object.jacobian(row, e.body);
+            if !j_lin.is_finite() || !j_ang.is_finite() {
+                return Err(PhysicsError::NonFinite);
+            }
+            let st = &mut awake[decode_state_index(e.encoded)];
+            st.lin_vel += j_lin * (e.inv_mass * impulse);
+            st.ang_vel += e.inv_inertia * (j_ang * impulse);
+            if !st.lin_vel.is_finite() || !st.ang_vel.is_finite() {
+                return Err(PhysicsError::NonFinite);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn validate_custom_dependencies(
+    object: &dyn CustomConstraint2d,
+    body_ids: &IdPool,
+    body_slots: &PagedCowVec<BodySlot, 256>,
+    owners: &mut Vec<SolverOwner>,
+) -> Result<(), PhysicsError> {
+    object.collect_dependencies(owners);
+    for owner in owners.iter() {
+        let SolverOwner::Rigid(i) = *owner else {
+            return Err(PhysicsError::InvalidParameter);
+        };
+        let id = object
+            .bodies()
+            .iter()
+            .find(|b| b.index == i)
+            .ok_or(PhysicsError::InvalidHandle)?;
+        if !body_ids.is_valid(id.index, id.generation) {
+            return Err(PhysicsError::InvalidHandle);
+        }
+        if body_slots
+            .get(id.index as usize)
+            .is_none_or(|s| s.body_type() != BodyType::Dynamic)
+        {
+            return Err(PhysicsError::InvalidParameter);
+        }
+    }
+    Ok(())
+}
+
+fn validate_custom_rows(rows: &[ConstraintRow]) -> Result<(), PhysicsError> {
+    for r in rows {
+        if ![
+            r.impulse,
+            r.effective_mass,
+            r.bias,
+            r.min_impulse,
+            r.max_impulse,
+            r.softness.mass_scale,
+            r.softness.bias_rate,
+            r.softness.impulse_scale,
+        ]
+        .into_iter()
+        .all(f32::is_finite)
+        {
+            return Err(PhysicsError::NonFinite);
+        }
+        if r.min_impulse > r.max_impulse {
+            return Err(PhysicsError::InvalidParameter);
+        }
+    }
+    Ok(())
+}
+
+impl World2d {
+    /// Registers a registry-serializable K-body [`CustomConstraint2d`] block.
+    /// At least one declared body must be dynamic.
+    pub fn register_custom_constraint<T: CustomConstraint2d + Clone + 'static>(
+        &mut self,
+        object: T,
+    ) -> Result<UserConstraintId, PhysicsError> {
+        let count = object.row_count();
+        if !(1..=MAX_USER_CONSTRAINT_ROWS_2D).contains(&count) {
+            return Err(PhysicsError::InvalidParameter);
+        }
+        let bodies = object.bodies();
+        let mut dynamic = false;
+        for (i, &id) in bodies.iter().enumerate() {
+            if bodies[..i].contains(&id) || !self.body_ids.is_valid(id.index, id.generation) {
+                return Err(PhysicsError::InvalidHandle);
+            }
+            dynamic |= self
+                .body_slots
+                .get(id.index as usize)
+                .is_some_and(|s| s.body_type() == BodyType::Dynamic);
+        }
+        if !dynamic {
+            return Err(PhysicsError::InvalidParameter);
+        }
+        let mut owners = Vec::new();
+        validate_custom_dependencies(&object, &self.body_ids, &self.body_slots, &mut owners)?;
+
+        let id = UserConstraintId(self.custom.next);
+        let next = id.0.checked_add(1).ok_or(PhysicsError::CapacityExceeded)?;
+        for &bid in bodies {
+            self.wake_body_internal(bid.index as usize);
+        }
+        self.custom.next = next;
+        self.custom.blocks.push(CustomBlock2d {
+            id,
+            ordinal: object.block_order(),
+            object: Box::new(object),
+            rows: vec![ConstraintRow::default(); count],
+            candidate: vec![ConstraintRow::default(); count],
+            before: vec![0.0; count],
+            count,
+            supports: Vec::new(),
+            owners,
+            ends: Vec::new(),
+            h: 0.0,
+        });
+        Ok(id)
+    }
+
+    /// Removes a previously registered [`CustomConstraint2d`] block and invokes `on_removed`.
+    pub fn remove_custom_constraint(&mut self, id: UserConstraintId) -> Result<(), PhysicsError> {
+        let pos = self
+            .custom
+            .blocks
+            .iter()
+            .position(|b| b.id == id)
+            .ok_or(PhysicsError::InvalidHandle)?;
+        let mut block = self.custom.blocks.remove(pos);
+        for &bid in block.object.bodies() {
+            self.wake_queue.push(bid.index as usize);
+        }
+        block.object.on_removed();
+        self.flush_wakes();
+        Ok(())
+    }
+
+    /// Borrows a live registered [`CustomConstraint2d`] by ID and concrete type.
+    pub fn custom_constraint<T: CustomConstraint2d + 'static>(
+        &self,
+        id: UserConstraintId,
+    ) -> Option<&T> {
+        self.custom
+            .blocks
+            .iter()
+            .find(|b| b.id == id)?
+            .object
+            .as_any()
+            .downcast_ref()
+    }
+
+    /// Mutably borrows a live registered [`CustomConstraint2d`] by ID and concrete type.
+    pub fn custom_constraint_mut<T: CustomConstraint2d + 'static>(
+        &mut self,
+        id: UserConstraintId,
+    ) -> Option<&mut T> {
+        self.custom
+            .blocks
+            .iter_mut()
+            .find(|b| b.id == id)?
+            .object
+            .any()
+            .downcast_mut()
+    }
+}
+
+#[cfg(feature = "f64-world")]
+impl World2dF64 {
+    /// Registers a registry-serializable K-body [`CustomConstraint2d`] block.
+    #[inline]
+    pub fn register_custom_constraint<T: CustomConstraint2d + Clone + 'static>(
+        &mut self,
+        object: T,
+    ) -> Result<UserConstraintId, PhysicsError> {
+        self.inner.register_custom_constraint(object)
+    }
+
+    /// Removes a previously registered [`CustomConstraint2d`] block.
+    #[inline]
+    pub fn remove_custom_constraint(&mut self, id: UserConstraintId) -> Result<(), PhysicsError> {
+        self.inner.remove_custom_constraint(id)
+    }
+
+    /// Borrows a live registered [`CustomConstraint2d`] by ID and concrete type.
+    #[inline]
+    pub fn custom_constraint<T: CustomConstraint2d + 'static>(
+        &self,
+        id: UserConstraintId,
+    ) -> Option<&T> {
+        self.inner.custom_constraint(id)
+    }
+
+    /// Mutably borrows a live registered [`CustomConstraint2d`] by ID and concrete type.
+    #[inline]
+    pub fn custom_constraint_mut<T: CustomConstraint2d + 'static>(
+        &mut self,
+        id: UserConstraintId,
+    ) -> Option<&mut T> {
+        self.inner.custom_constraint_mut(id)
+    }
+}

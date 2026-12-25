@@ -36,19 +36,6 @@ pub struct SolverContact2d {
     pub latch_state: u32,
 }
 impl SolverContact2d {
-    pub(super) fn mixed(a: &ShapeRecord2d, b: &ShapeRecord2d) -> Self {
-        Self {
-            friction: ContactRecord2d::mix_friction(a.friction, b.friction),
-            restitution: ContactRecord2d::mix_restitution(a.restitution, b.restitution),
-            tangent_velocity: baryx_foundation::math::clamp_f32(
-                a.tangent_speed + b.tangent_speed,
-                -f32::MAX,
-                f32::MAX,
-            ),
-            enabled: true,
-            latch_state: 0,
-        }
-    }
     pub(super) fn validate(self) -> Result<(), PhysicsError> {
         if !self.friction.is_finite()
             || !self.tangent_velocity.is_finite()

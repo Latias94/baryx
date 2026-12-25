@@ -48,6 +48,81 @@ impl World2d {
             !b.disabled && !b.quarantined
         })
     }
+    /// Sets the linear and angular velocities of a kinematic body so it reaches `target` in `dt`
+    /// seconds (`Box2D v3` `b2Body_SetTargetTransform`), waking touching or jointed bodies when
+    /// the resulting motion exceeds the configured sleep thresholds.
+    ///
+    /// Unlike [`Self::set_kinematic_target`], this drives the body purely through its velocity and
+    /// does not snap its pose at end-of-step; call with the stationary pose to stop smoothly so
+    /// resting dynamic riders can fall asleep.
+    pub fn set_body_target_transform(
+        &mut self,
+        id: BodyId,
+        target: Transform2,
+        dt: f32,
+    ) -> Res<()> {
+        if !target.p.is_finite() || !target.q.is_finite() || !dt.is_finite() {
+            return Err(PhysicsError::NonFinite);
+        }
+        let current = self.body_transform(id).ok_or(PhysicsError::InvalidHandle)?;
+        self.set_body_target_transform_core(id, target.p - current.p, target.q, dt)
+    }
+
+    fn set_body_target_transform_core(
+        &mut self,
+        id: BodyId,
+        delta_origin: Vec2,
+        target_rot: Rot2,
+        dt: f32,
+    ) -> Res<()> {
+        let i = id.index as usize;
+        let slot = *self.body_slots.get(i).ok_or(PhysicsError::InvalidHandle)?;
+        if slot.body_type() != BodyType::Kinematic
+            || self.bodies[i].disabled
+            || self.bodies[i].quarantined
+        {
+            return Err(PhysicsError::InvalidParameter);
+        }
+        if !delta_origin.is_finite() || !target_rot.is_finite() || !dt.is_finite() {
+            return Err(PhysicsError::NonFinite);
+        }
+        if dt <= 0.0 || !(1.0 / dt).is_finite() || (target_rot.cos == 0.0 && target_rot.sin == 0.0)
+        {
+            return Err(PhysicsError::InvalidParameter);
+        }
+        let fixed_rot = (slot.flags() & body_flags::FIXED_ROTATION) != 0;
+        let b = self.bodies[i];
+        let q_target = if fixed_rot {
+            b.transform.q
+        } else {
+            target_rot.normalize()
+        };
+        let delta_center =
+            delta_origin + (q_target.rotate(b.local_center) - b.transform.q.rotate(b.local_center));
+        let inv_dt = 1.0 / dt;
+        let lin_vel = (delta_center * inv_dt).flush_subnormal();
+        let ang_vel = if fixed_rot {
+            0.0
+        } else {
+            flush_subnormal_f32(crate::joint::relative_angle(b.transform.q, q_target) * inv_dt)
+        };
+        if !lin_vel.is_finite() || !ang_vel.is_finite() {
+            return Err(PhysicsError::NonFinite);
+        }
+        self.cancel_target(id);
+        self.bodies[i].lin_vel = lin_vel;
+        self.bodies[i].ang_vel = ang_vel;
+        let max_vel = lin_vel.length() + abs_f32(ang_vel) * b.max_extent;
+        if max_vel > self.config.sleep_linear_threshold
+            || abs_f32(ang_vel) > self.config.sleep_angular_threshold
+        {
+            self.wake_body_internal(i);
+            self.wake_contact_neighbors(id);
+            self.wake_joint_neighbors(id);
+        }
+        Ok(())
+    }
+
     /// Prescribe the next kinematic end pose. Fixed rotation keeps the current orientation.
     /// A successful step consumes the target and stops the body. Teleporting cancels it.
     pub fn set_kinematic_target(&mut self, id: BodyId, p: Vec2, q: Rot2) -> Res<()> {
@@ -209,6 +284,24 @@ impl World2d {
 }
 #[cfg(feature = "f64-world")]
 impl World2dF64 {
+    /// Sets the linear and angular velocities of a kinematic body so it reaches `target`
+    /// (in authoritative `f64` world coordinates) in `dt` seconds, waking touching or jointed
+    /// bodies when the resulting motion exceeds the configured sleep thresholds.
+    pub fn set_body_target_transform(
+        &mut self,
+        id: BodyId,
+        target: WorldTransform2F64,
+        dt: f32,
+    ) -> Res<()> {
+        if !target.p.is_finite() || !target.q.is_finite() || !dt.is_finite() {
+            return Err(PhysicsError::NonFinite);
+        }
+        let current = self.body_transform(id).ok_or(PhysicsError::InvalidHandle)?;
+        let delta_origin = target.p.sub_to_f32(current.p);
+        self.inner
+            .set_body_target_transform_core(id, delta_origin, target.q, dt)
+    }
+
     /// Prescribe the next kinematic end pose in authoritative world coordinates.
     pub fn set_kinematic_target(&mut self, id: BodyId, p: DVec2, q: Rot2) -> Res<()> {
         let current = self.body_transform(id).ok_or(PhysicsError::InvalidHandle)?;

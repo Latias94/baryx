@@ -48,18 +48,17 @@ pub(super) struct JointStage<'a> {
 }
 
 impl JointStage<'_> {
-    pub(super) fn prepare<'a>(
+    pub(super) fn prepare_data(
         self,
         graph: &ConstraintGraph,
-        pin_pairs: &'a mut Vec<([u32; WIDE], [u32; WIDE])>,
-        pairs: &'a mut [JointPairs; OVERFLOW_COLOR_INDEX],
+        pin_pairs: &mut Vec<([u32; WIDE], [u32; WIDE])>,
+        pairs: &mut [JointPairs; OVERFLOW_COLOR_INDEX],
         scratch: &mut ScratchSolver2d,
         bodies: &[BodyData2d],
         joints: &[JointRecord2d],
-    ) -> Result<[Option<JointProof<'a>>; OVERFLOW_COLOR_INDEX], PhysicsError> {
+    ) -> Result<(), PhysicsError> {
         // The graph guarantees disjoint owners within each color. Run the
         // two partitions in sequence, each with its own checked batch view.
-        let mut proofs = core::array::from_fn(|_| None);
         scratch.overflow_joints.clear();
         let encoded = &scratch.body_to_encoded;
         let prepare_scalar = |ji: u32| {
@@ -105,7 +104,7 @@ impl JointStage<'_> {
                 pair.scalar.clear();
                 let mut count = 0;
                 for &ji in indices {
-                    if rigid_pin(&joints[ji as usize].desc) {
+                    if rigid_pin(&joints[ji as usize]) {
                         let batch = start + count / WIDE;
                         let lane = count % WIDE;
                         if pins.batches.len() == batch {
@@ -165,6 +164,16 @@ impl JointStage<'_> {
                 }
             },
         )?;
+        Ok(())
+    }
+
+    pub(super) fn verify_proofs<'a>(
+        graph: &ConstraintGraph,
+        pin_pairs: &'a [([u32; WIDE], [u32; WIDE])],
+        pairs: &'a [JointPairs; OVERFLOW_COLOR_INDEX],
+        scratch: &mut ScratchSolver2d,
+    ) -> Result<[Option<JointProof<'a>>; OVERFLOW_COLOR_INDEX], PhysicsError> {
+        let mut proofs = core::array::from_fn(|_| None);
         let dynamic = scratch.awake_states.len();
         let readonly = scratch.readonly_states.len();
         for (c, pair) in pairs.iter().enumerate() {
@@ -186,6 +195,20 @@ impl JointStage<'_> {
             }
         }
         Ok(proofs)
+    }
+
+    #[cfg(test)]
+    pub(super) fn prepare<'a>(
+        self,
+        graph: &ConstraintGraph,
+        pin_pairs: &'a mut Vec<([u32; WIDE], [u32; WIDE])>,
+        pairs: &'a mut [JointPairs; OVERFLOW_COLOR_INDEX],
+        scratch: &mut ScratchSolver2d,
+        bodies: &[BodyData2d],
+        joints: &[JointRecord2d],
+    ) -> Result<[Option<JointProof<'a>>; OVERFLOW_COLOR_INDEX], PhysicsError> {
+        self.prepare_data(graph, pin_pairs, pairs, scratch, bodies, joints)?;
+        Self::verify_proofs(graph, pin_pairs, pairs, scratch)
     }
 
     pub(super) fn run(
@@ -266,13 +289,33 @@ impl Pass {
             Self::Relax => joint.solve(a, b, h, false),
         }
         if joint.peak.enabled && !matches!(self, Self::Warm) {
-            let drive = joint.motor_impulse + joint.limit_impulse;
+            let drive = if joint.spring.is_some() {
+                joint.motor_impulse + joint.limit_impulse + joint.spring_impulse
+            } else {
+                joint.motor_impulse + joint.limit_impulse
+            };
             let (p, t) = match joint.kind {
                 JointKind2d::Prismatic { .. } => (
                     Vec2::new(joint.linear_impulse.x, drive),
                     joint.angular_impulse,
                 ),
                 JointKind2d::Revolute { .. } => (joint.linear_impulse, drive),
+                JointKind2d::Distance { .. } => (
+                    if joint.spring.is_some() {
+                        Vec2::new(joint.linear_impulse.x + joint.spring_impulse, 0.0)
+                    } else {
+                        joint.linear_impulse
+                    },
+                    joint.angular_impulse,
+                ),
+                JointKind2d::Wheel { .. } => (
+                    Vec2::new(
+                        joint.linear_impulse.x,
+                        joint.linear_impulse.y + joint.limit_impulse,
+                    ),
+                    joint.motor_impulse,
+                ),
+                JointKind2d::Filter => (Vec2::ZERO, 0.0),
                 _ => (joint.linear_impulse, joint.angular_impulse),
             };
             joint.peak.record(p, t, h);

@@ -40,7 +40,7 @@ impl Default for ShapeCastOptions2d {
 }
 
 /// Bilateral collision masks and additional instance selection.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct QueryFilter2d {
     /// Bilateral category masks.
     pub collision: CollisionFilter,
