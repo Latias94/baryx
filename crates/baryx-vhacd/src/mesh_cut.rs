@@ -87,17 +87,6 @@ fn cbrt_f64(x: f64) -> f64 {
 }
 
 #[inline]
-fn floor_to_i64(x: f64) -> i64 {
-    const LIMIT: f64 = 4.5e15;
-    if !x.is_finite() {
-        return 0;
-    }
-    let c = clamp_f64(x, -LIMIT, LIMIT);
-    let i = c as i64;
-    if (i as f64) > c { i - 1 } else { i }
-}
-
-#[inline]
 fn canonical_dvec3(v: DVec3) -> DVec3 {
     DVec3::new(
         canonicalize_zero_f64(v.x),
@@ -144,126 +133,146 @@ fn aabb_dist_sq_dvec3(a: (DVec3, DVec3), b: (DVec3, DVec3)) -> f64 {
     d2
 }
 
-// --- One-Shot Spatial Vertex Welding (Input Only, No HashMap) ---
+// --- Exact Coordinate Deduplication (Input Indexing Only; Fuzzy Welding Lives in `sanitize_mesh`) ---
 
-fn weld_dvec3_points(points: &[DVec3], tol: f64) -> (Vec<DVec3>, Vec<u32>) {
+fn dedup_exact_dvec3_points(points: &[DVec3]) -> (Vec<DVec3>, Vec<u32>) {
     let n = points.len();
     if n == 0 {
         return (Vec::new(), Vec::new());
     }
-    let mut order: Vec<usize> = (0..n).collect();
-    order.sort_unstable_by(|&a, &b| compare_dvec3(&points[a], &points[b]).then(a.cmp(&b)));
+    let mut order: Vec<(DVec3, usize)> = points
+        .iter()
+        .enumerate()
+        .map(|(i, &p)| (canonical_dvec3(p), i))
+        .collect();
+    order.sort_unstable_by(|a, b| compare_dvec3(&a.0, &b.0).then(a.1.cmp(&b.1)));
 
-    let cell_size = max_f64(tol, 1.0e-12);
-    let inv_cell = 1.0 / cell_size;
-    let tol_sq = tol * tol;
-
-    let mut min_p = DVec3::splat(f64::MAX);
-    for &p in points {
-        min_p = min_p.min(p);
-    }
-    let cell_of = |p: DVec3| -> [i64; 3] {
-        let d = (p - min_p) * inv_cell;
-        [floor_to_i64(d.x), floor_to_i64(d.y), floor_to_i64(d.z)]
-    };
-
-    let mut grid: BTreeMap<[i64; 3], Vec<usize>> = BTreeMap::new();
-    let mut reps: Vec<DVec3> = Vec::new();
+    let mut reps: Vec<DVec3> = Vec::with_capacity(n);
     let mut remap = vec![0u32; n];
-
-    for idx in order {
-        let p = canonical_dvec3(points[idx]);
-        let c = cell_of(p);
-        let mut best: Option<(f64, usize)> = None;
-        for dx in -1..=1 {
-            for dy in -1..=1 {
-                for dz in -1..=1 {
-                    let key = [c[0] + dx, c[1] + dy, c[2] + dz];
-                    if let Some(bucket) = grid.get(&key) {
-                        for &rid in bucket {
-                            let d2 = (p - reps[rid]).length_squared();
-                            if d2 <= tol_sq {
-                                let replace = match best {
-                                    None => true,
-                                    Some((bd2, bid)) => d2 < bd2 || (d2 == bd2 && rid < bid),
-                                };
-                                if replace {
-                                    best = Some((d2, rid));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        let cid = if let Some((_, rid)) = best {
-            rid
+    for (p, idx) in order {
+        if let Some(last) = reps.last()
+            && compare_dvec3(last, &p).is_eq()
+        {
+            remap[idx] = (reps.len() - 1) as u32;
         } else {
-            let rid = reps.len();
+            remap[idx] = reps.len() as u32;
             reps.push(p);
-            grid.entry(c).or_default().push(rid);
-            rid
-        };
-        remap[idx] = cid as u32;
+        }
     }
-
     (reps, remap)
 }
 
-// --- Indexed Mesh & Disjoint Set Union ---
+// --- Indexed Mesh, Generation-Stamped Compactor & Disjoint Set Union ---
 
 /// Compact, canonically ordered, winding-invariant indexed triangle mesh in centered `DVec3`.
+///
+/// `is_cap` runs in lockstep with `tris` (`is_cap.len() == tris.len()`) and marks synthetic
+/// cross-section cap triangles created by plane cuts so re-merging two split children cancels
+/// opposing internal cap walls and keeps closed solids watertight.
 #[derive(Clone)]
 struct IndexedMesh {
     verts: Vec<DVec3>,
     tris: Vec<[u32; 3]>,
+    is_cap: Vec<bool>,
 }
 
-impl IndexedMesh {
-    /// Compacts `verts` to only referenced vertices, sorted canonically, with sorted unique `tris`.
-    fn compact(verts: &[DVec3], tris: &[[u32; 3]]) -> Self {
+/// Reusable `O(sum |V_k|)` generation-stamped vertex compactor avoiding `O(K * V)` scans
+/// across multi-island extractions.
+struct CompactScratch {
+    stamp: Vec<u32>,
+    remap: Vec<u32>,
+    generation: u32,
+    kept: Vec<(DVec3, usize)>,
+}
+
+impl CompactScratch {
+    fn new(vert_count: usize) -> Self {
+        Self {
+            stamp: vec![0u32; vert_count],
+            remap: vec![0u32; vert_count],
+            generation: 0,
+            kept: Vec::new(),
+        }
+    }
+
+    fn compact_tagged(&mut self, verts: &[DVec3], tris: &[([u32; 3], bool)]) -> IndexedMesh {
         if tris.is_empty() || verts.is_empty() {
-            return Self {
-                verts: Vec::new(),
-                tris: Vec::new(),
-            };
+            return IndexedMesh::empty();
         }
-        let mut used = vec![false; verts.len()];
-        for &[a, b, c] in tris {
-            used[a as usize] = true;
-            used[b as usize] = true;
-            used[c as usize] = true;
+        if self.stamp.len() < verts.len() {
+            self.stamp.resize(verts.len(), 0);
+            self.remap.resize(verts.len(), 0);
         }
-        let mut kept: Vec<(DVec3, usize)> = Vec::new();
-        for (idx, &u) in used.iter().enumerate() {
-            if u {
-                kept.push((canonical_dvec3(verts[idx]), idx));
+        self.generation = self.generation.wrapping_add(1);
+        if self.generation == 0 {
+            self.stamp.fill(0);
+            self.generation = 1;
+        }
+        let g = self.generation;
+        self.kept.clear();
+
+        for &([a, b, c], _) in tris {
+            for idx in [a as usize, b as usize, c as usize] {
+                if self.stamp[idx] != g {
+                    self.stamp[idx] = g;
+                    self.kept.push((canonical_dvec3(verts[idx]), idx));
+                }
             }
         }
-        kept.sort_unstable_by(|a, b| compare_dvec3(&a.0, &b.0).then(a.1.cmp(&b.1)));
+        self.kept
+            .sort_unstable_by(|x, y| compare_dvec3(&x.0, &y.0).then(x.1.cmp(&y.1)));
 
-        let mut remap = vec![u32::MAX; verts.len()];
-        let mut out_verts = Vec::with_capacity(kept.len());
-        for (new_id, (v, old_idx)) in kept.into_iter().enumerate() {
-            remap[old_idx] = new_id as u32;
+        let mut out_verts = Vec::with_capacity(self.kept.len());
+        for (new_id, &(v, old_idx)) in self.kept.iter().enumerate() {
+            self.remap[old_idx] = new_id as u32;
             out_verts.push(v);
         }
 
-        let mut out_tris = Vec::with_capacity(tris.len());
-        for &[a, b, c] in tris {
-            let na = remap[a as usize];
-            let nb = remap[b as usize];
-            let nc = remap[c as usize];
+        let mut tagged: Vec<([u32; 3], bool)> = Vec::with_capacity(tris.len());
+        for &([a, b, c], is_cap) in tris {
+            let na = self.remap[a as usize];
+            let nb = self.remap[b as usize];
+            let nc = self.remap[c as usize];
             if na != nb && nb != nc && nc != na {
-                out_tris.push(sort_tri_ids([na, nb, nc]));
+                tagged.push((sort_tri_ids([na, nb, nc]), is_cap));
             }
         }
-        out_tris.sort_unstable();
-        out_tris.dedup();
-        Self {
+        // Sort by triangle IDs then `is_cap` (`false < true`) so surface triangles win over caps.
+        tagged.sort_unstable_by(|x, y| x.0.cmp(&y.0).then(x.1.cmp(&y.1)));
+
+        let mut out_tris = Vec::with_capacity(tagged.len());
+        let mut out_caps = Vec::with_capacity(tagged.len());
+        for (tri, is_cap) in tagged {
+            if out_tris.last() != Some(&tri) {
+                out_tris.push(tri);
+                out_caps.push(is_cap);
+            }
+        }
+        IndexedMesh {
             verts: out_verts,
             tris: out_tris,
+            is_cap: out_caps,
         }
+    }
+}
+
+impl IndexedMesh {
+    fn empty() -> Self {
+        Self {
+            verts: Vec::new(),
+            tris: Vec::new(),
+            is_cap: Vec::new(),
+        }
+    }
+
+    /// Compacts `verts` to only referenced vertices, sorted canonically, with sorted unique `tris`.
+    fn compact(verts: &[DVec3], tris: &[[u32; 3]]) -> Self {
+        if tris.is_empty() || verts.is_empty() {
+            return Self::empty();
+        }
+        let tagged: Vec<([u32; 3], bool)> = tris.iter().map(|&t| (t, false)).collect();
+        let mut scratch = CompactScratch::new(verts.len());
+        scratch.compact_tagged(verts, &tagged)
     }
 
     fn aabb(&self) -> (DVec3, DVec3) {
@@ -316,20 +325,22 @@ impl Dsu {
     }
 }
 
-/// `O(V + T)` connected-component extraction directly on indexed vertices (zero welding!).
-fn extract_indexed_components(verts: &[DVec3], tris: &[[u32; 3]]) -> Vec<IndexedMesh> {
-    if tris.is_empty() {
+/// `O(V + T + sum(|V_k| log |V_k| + |T_k| log |T_k|))` connected-component extraction
+/// directly on indexed vertices using a reusable generation-stamped compactor.
+fn extract_indexed_components(verts: &[DVec3], tris: &[([u32; 3], bool)]) -> Vec<IndexedMesh> {
+    if tris.is_empty() || verts.is_empty() {
         return Vec::new();
     }
     let mut dsu = Dsu::new(verts.len());
-    for &[a, b, c] in tris {
+    for &([a, b, c], _) in tris {
         dsu.union(a, b);
         dsu.union(b, c);
     }
 
-    let first_root = dsu.find(tris[0][0]);
-    if tris.iter().all(|&[a, _, _]| dsu.find(a) == first_root) {
-        let single = IndexedMesh::compact(verts, tris);
+    let mut scratch = CompactScratch::new(verts.len());
+    let first_root = dsu.find(tris[0].0[0]);
+    if tris.iter().all(|&([a, _, _], _)| dsu.find(a) == first_root) {
+        let single = scratch.compact_tagged(verts, tris);
         return if single.tris.is_empty() {
             Vec::new()
         } else {
@@ -337,15 +348,15 @@ fn extract_indexed_components(verts: &[DVec3], tris: &[[u32; 3]]) -> Vec<Indexed
         };
     }
 
-    let mut groups: BTreeMap<u32, Vec<[u32; 3]>> = BTreeMap::new();
-    for &tri in tris {
-        let r = dsu.find(tri[0]);
-        groups.entry(r).or_default().push(tri);
+    let mut groups: BTreeMap<u32, Vec<([u32; 3], bool)>> = BTreeMap::new();
+    for &entry in tris {
+        let r = dsu.find(entry.0[0]);
+        groups.entry(r).or_default().push(entry);
     }
 
     let mut comps: Vec<IndexedMesh> = groups
         .into_values()
-        .map(|g| IndexedMesh::compact(verts, &g))
+        .map(|g| scratch.compact_tagged(verts, &g))
         .filter(|m| !m.tris.is_empty())
         .collect();
     comps.sort_unstable_by(|a, b| {
@@ -366,50 +377,117 @@ fn morton3(cx: u32, cy: u32, cz: u32) -> u32 {
     expand_bits_8(cx) | (expand_bits_8(cy) << 1) | (expand_bits_8(cz) << 2)
 }
 
+/// Merges two `IndexedMesh` instances with exact coordinate deduplication and cancels
+/// matching synthetic cap triangles shared across the two children so re-merged closed
+/// solids stay watertight manifolds without internal faces.
 fn merge_two_indexed(a: &IndexedMesh, b: &IndexedMesh) -> IndexedMesh {
-    let mut verts = Vec::with_capacity(a.verts.len() + b.verts.len());
-    verts.extend_from_slice(&a.verts);
+    let total_v = a.verts.len() + b.verts.len();
     let offset = a.verts.len() as u32;
-    verts.extend_from_slice(&b.verts);
-    let mut tris = Vec::with_capacity(a.tris.len() + b.tris.len());
-    tris.extend_from_slice(&a.tris);
-    for &[i0, i1, i2] in &b.tris {
-        tris.push([i0 + offset, i1 + offset, i2 + offset]);
+    let mut order: Vec<(DVec3, usize)> = Vec::with_capacity(total_v);
+    for (i, &v) in a.verts.iter().enumerate() {
+        order.push((canonical_dvec3(v), i));
     }
-    // Exact dedup of identical vertex coordinates (e.g. shared cut boundary vertices) via sort.
-    let mut order: Vec<(DVec3, usize)> = verts
-        .iter()
-        .enumerate()
-        .map(|(i, &v)| (canonical_dvec3(v), i))
-        .collect();
+    for (i, &v) in b.verts.iter().enumerate() {
+        order.push((canonical_dvec3(v), a.verts.len() + i));
+    }
     order.sort_unstable_by(|x, y| compare_dvec3(&x.0, &y.0).then(x.1.cmp(&y.1)));
 
-    let mut out_verts: Vec<DVec3> = Vec::with_capacity(verts.len());
-    let mut remap = vec![0u32; verts.len()];
+    let mut dedup_verts: Vec<DVec3> = Vec::with_capacity(total_v);
+    let mut remap = vec![0u32; total_v];
     for (v, old_i) in order {
-        if let Some(last) = out_verts.last()
+        if let Some(last) = dedup_verts.last()
             && compare_dvec3(last, &v).is_eq()
         {
-            remap[old_i] = (out_verts.len() - 1) as u32;
+            remap[old_i] = (dedup_verts.len() - 1) as u32;
         } else {
-            remap[old_i] = out_verts.len() as u32;
-            out_verts.push(v);
+            remap[old_i] = dedup_verts.len() as u32;
+            dedup_verts.push(v);
         }
     }
-    let mut out_tris = Vec::with_capacity(tris.len());
-    for [i0, i1, i2] in tris {
+
+    // Tag each remapped triangle with `(tri, side, is_cap)` where `side` is `0` for `a`, `1` for `b`.
+    let mut entries: Vec<([u32; 3], u8, bool)> = Vec::with_capacity(a.tris.len() + b.tris.len());
+    for (&[i0, i1, i2], &cap) in a.tris.iter().zip(&a.is_cap) {
         let na = remap[i0 as usize];
         let nb = remap[i1 as usize];
         let nc = remap[i2 as usize];
         if na != nb && nb != nc && nc != na {
-            out_tris.push(sort_tri_ids([na, nb, nc]));
+            entries.push((sort_tri_ids([na, nb, nc]), 0, cap));
         }
     }
-    out_tris.sort_unstable();
-    out_tris.dedup();
+    for (&[i0, i1, i2], &cap) in b.tris.iter().zip(&b.is_cap) {
+        let na = remap[(i0 + offset) as usize];
+        let nb = remap[(i1 + offset) as usize];
+        let nc = remap[(i2 + offset) as usize];
+        if na != nb && nb != nc && nc != na {
+            entries.push((sort_tri_ids([na, nb, nc]), 1, cap));
+        }
+    }
+    entries.sort_unstable();
+
+    let mut out_tris: Vec<[u32; 3]> = Vec::with_capacity(entries.len());
+    let mut out_caps: Vec<bool> = Vec::with_capacity(entries.len());
+    let mut idx = 0usize;
+    while idx < entries.len() {
+        let tri = entries[idx].0;
+        let mut a_surf = false;
+        let mut a_cap = false;
+        let mut b_surf = false;
+        let mut b_cap = false;
+        while idx < entries.len() && entries[idx].0 == tri {
+            match (entries[idx].1, entries[idx].2) {
+                (0, false) => a_surf = true,
+                (0, true) => a_cap = true,
+                (_, false) => b_surf = true,
+                (_, true) => b_cap = true,
+            }
+            idx += 1;
+        }
+        if a_surf || b_surf {
+            out_tris.push(tri);
+            out_caps.push(false);
+        } else if a_cap && b_cap {
+            // Matching synthetic cap faces from both split children cancel out completely.
+        } else {
+            out_tris.push(tri);
+            out_caps.push(true);
+        }
+    }
+
+    // Drop any vertices orphaned by cap cancellation while preserving canonical vertex order.
+    let mut used = vec![false; dedup_verts.len()];
+    for &[i0, i1, i2] in &out_tris {
+        used[i0 as usize] = true;
+        used[i1 as usize] = true;
+        used[i2 as usize] = true;
+    }
+    if used.iter().all(|&u| u) {
+        return IndexedMesh {
+            verts: dedup_verts,
+            tris: out_tris,
+            is_cap: out_caps,
+        };
+    }
+
+    let mut v_remap = vec![0u32; dedup_verts.len()];
+    let mut out_verts = Vec::with_capacity(dedup_verts.len());
+    for (old_i, (v, is_used)) in dedup_verts.into_iter().zip(used).enumerate() {
+        if is_used {
+            v_remap[old_i] = out_verts.len() as u32;
+            out_verts.push(v);
+        }
+    }
+    for tri in &mut out_tris {
+        *tri = sort_tri_ids([
+            v_remap[tri[0] as usize],
+            v_remap[tri[1] as usize],
+            v_remap[tri[2] as usize],
+        ]);
+    }
     IndexedMesh {
         verts: out_verts,
         tris: out_tris,
+        is_cap: out_caps,
     }
 }
 
@@ -458,21 +536,22 @@ fn precluster_mesh_morton(
 
     let mut opt: Vec<Option<IndexedMesh>> = comps.into_iter().map(Some).collect();
     let mut out = Vec::with_capacity(target);
+    let mut scratch = CompactScratch::new(0);
     for g in 0..target {
         let start = g * n / target;
         let end = (g + 1) * n / target;
         let mut group_verts = Vec::new();
-        let mut group_tris = Vec::new();
+        let mut group_tris: Vec<([u32; 3], bool)> = Vec::new();
         for &(_, idx) in &order[start..end] {
             if let Some(m) = opt[idx].take() {
                 let base = group_verts.len() as u32;
                 group_verts.extend(m.verts);
-                for [a, b, c] in m.tris {
-                    group_tris.push([a + base, b + base, c + base]);
+                for ([a, b, c], cap) in m.tris.into_iter().zip(m.is_cap) {
+                    group_tris.push(([a + base, b + base, c + base], cap));
                 }
             }
         }
-        let compact = IndexedMesh::compact(&group_verts, &group_tris);
+        let compact = scratch.compact_tagged(&group_verts, &group_tris);
         if !compact.tris.is_empty() {
             out.push(compact);
         }
@@ -615,37 +694,57 @@ impl F64Hull {
             let p_eye = pts[eye];
             used[eye] = true;
 
+            let mut visible = vec![false; faces.len()];
             let mut horizon: BTreeMap<(usize, usize), ()> = BTreeMap::new();
-            orphans.clear();
-
-            let mut surviving = Vec::with_capacity(faces.len());
-            for face in faces {
-                if face.normal.dot(p_eye) > face.offset + eps {
-                    orphans.extend(face.outside.into_iter().filter(|&id| !used[id]));
+            for (fi, face) in faces.iter().enumerate() {
+                // Match `QhFace::new` subtraction order to avoid 1-ULP visibility mismatches.
+                if face.normal.dot(p_eye) - face.offset > eps {
+                    visible[fi] = true;
                     let [i, j, k] = face.tri;
                     for (u, v) in [(i, j), (j, k), (k, i)] {
                         if horizon.remove(&(v, u)).is_none() {
                             horizon.insert((u, v), ());
                         }
                     }
-                } else {
-                    surviving.push(face);
                 }
             }
 
             if horizon.len() < 3 {
-                faces = surviving;
-                break;
+                // Preserve intact closed `faces` instead of dropping visible faces.
+                continue;
+            }
+            orphans.clear();
+            for (fi, face) in faces.iter().enumerate() {
+                if visible[fi] {
+                    orphans.extend(face.outside.iter().copied().filter(|&id| !used[id]));
+                }
             }
             orphans.sort_unstable();
             orphans.dedup();
 
-            faces = surviving;
+            let mut new_faces = Vec::with_capacity(horizon.len());
+            let mut all_valid = true;
             for ((u, v), ()) in horizon {
                 if let Some(nf) = QhFace::new([u, v, eye], interior, pts, &orphans, eps) {
-                    faces.push(nf);
+                    new_faces.push(nf);
+                } else {
+                    all_valid = false;
+                    break;
                 }
             }
+            if !all_valid {
+                // Preserve intact closed `faces` if any horizon cap face is degenerate.
+                continue;
+            }
+
+            let mut surviving = Vec::with_capacity(faces.len() + new_faces.len());
+            for (fi, face) in faces.into_iter().enumerate() {
+                if !visible[fi] {
+                    surviving.push(face);
+                }
+            }
+            surviving.extend(new_faces);
+            faces = surviving;
         }
 
         if faces.len() < 4 {
@@ -683,11 +782,54 @@ impl F64Hull {
         })
     }
 
-    fn from_points(raw_points: &[DVec3], max_verts: usize) -> Option<Self> {
-        let mut pts = raw_points.to_vec();
-        pts.sort_unstable_by(compare_dvec3);
-        pts.dedup();
-        Self::from_unique_sorted(&pts, max_verts)
+    /// Conservative axis-aligned bounding-box hull used during forced budget merges when
+    /// extreme aspect ratios exceed `F64Hull::from_unique_sorted`'s cubic volume ratio floor.
+    fn from_aabb_fallback(lo: DVec3, hi: DVec3) -> Option<Self> {
+        let span = hi - lo;
+        if !span.is_finite() || span.x <= 0.0 || span.y <= 0.0 || span.z <= 0.0 {
+            return None;
+        }
+        let volume = span.x * span.y * span.z;
+        if !volume.is_finite() || volume <= 0.0 {
+            return None;
+        }
+        let mut corners = [DVec3::ZERO; 8];
+        for (i, c) in corners.iter_mut().enumerate() {
+            *c = canonical_dvec3(DVec3::new(
+                if i & 1 == 0 { lo.x } else { hi.x },
+                if i & 2 == 0 { lo.y } else { hi.y },
+                if i & 4 == 0 { lo.z } else { hi.z },
+            ));
+        }
+        let planes = vec![
+            (-DVec3::X, -lo.x),
+            (DVec3::X, hi.x),
+            (-DVec3::Y, -lo.y),
+            (DVec3::Y, hi.y),
+            (-DVec3::Z, -lo.z),
+            (DVec3::Z, hi.z),
+        ];
+        let quads = [
+            [0, 4, 6, 2],
+            [1, 3, 7, 5],
+            [0, 1, 5, 4],
+            [2, 6, 7, 3],
+            [0, 2, 3, 1],
+            [4, 5, 7, 6],
+        ];
+        let mut faces = Vec::with_capacity(12);
+        for [a, b, c, d] in quads {
+            faces.push([corners[a], corners[b], corners[c]]);
+            faces.push([corners[a], corners[c], corners[d]]);
+        }
+        let mut verts = corners.to_vec();
+        verts.sort_unstable_by(compare_dvec3);
+        Some(Self {
+            verts,
+            planes,
+            faces,
+            volume,
+        })
     }
 }
 
@@ -895,11 +1037,26 @@ impl TriBvh {
 
 // --- Deterministic Stratified Sampling & Winding-Invariant Manifold Volume ---
 
-fn sample_tris_stratified(tris: &[[DVec3; 3]], budget: usize) -> Vec<DVec3> {
+#[derive(Default)]
+struct ConcavityScratch {
+    areas: Vec<f64>,
+    samples: Vec<DVec3>,
+    bvh_stack: Vec<u32>,
+    combined_pts: Vec<DVec3>,
+}
+
+fn sample_tris_stratified_into(
+    tris: &[[DVec3; 3]],
+    budget: usize,
+    areas: &mut Vec<f64>,
+    samples: &mut Vec<DVec3>,
+) {
+    areas.clear();
+    samples.clear();
     if tris.is_empty() || budget == 0 {
-        return Vec::new();
+        return;
     }
-    let mut areas = Vec::with_capacity(tris.len());
+    areas.reserve(tris.len());
     let mut total_area = 0.0;
     for &[a, b, c] in tris {
         let area = 0.5 * (b - a).cross(c - a).length();
@@ -907,7 +1064,7 @@ fn sample_tris_stratified(tris: &[[DVec3; 3]], budget: usize) -> Vec<DVec3> {
         areas.push(total_area);
     }
     if total_area <= 0.0 || !total_area.is_finite() {
-        return Vec::new();
+        return;
     }
 
     const BARY: [(f64, f64); 7] = [
@@ -920,7 +1077,7 @@ fn sample_tris_stratified(tris: &[[DVec3; 3]], budget: usize) -> Vec<DVec3> {
         (0.10, 0.45),
     ];
 
-    let mut samples = Vec::with_capacity(budget);
+    samples.reserve(budget);
     let step = total_area / budget as f64;
     let mut ti = 0usize;
     let mut face_hits = 0usize;
@@ -941,6 +1098,12 @@ fn sample_tris_stratified(tris: &[[DVec3; 3]], budget: usize) -> Vec<DVec3> {
         let [a, b, c] = tris[ti];
         samples.push(a * u + b * v + c * w);
     }
+}
+
+fn sample_tris_stratified(tris: &[[DVec3; 3]], budget: usize) -> Vec<DVec3> {
+    let mut areas = Vec::new();
+    let mut samples = Vec::new();
+    sample_tris_stratified_into(tris, budget, &mut areas, &mut samples);
     samples
 }
 
@@ -1151,13 +1314,14 @@ fn compute_part_concavity(
     max_f64(h_concavity, rv_concavity)
 }
 
-/// Zero-allocation pair concavity evaluation reusing cached BVHs of `pa` and `pb`.
+/// Zero-allocation pair concavity evaluation reusing cached BVHs and merge scratch buffers.
 fn compute_pair_concavity(
     pa: &MeshPart,
     pb: &MeshPart,
     hull: &F64Hull,
     global_diag: f64,
     sample_budget: usize,
+    scratch: &mut ConcavityScratch,
 ) -> f64 {
     if global_diag <= 0.0 {
         return 0.0;
@@ -1183,12 +1347,16 @@ fn compute_pair_concavity(
         }
     }
 
-    let hull_samples = sample_tris_stratified(&hull.faces, sample_budget);
-    let mut stack = Vec::with_capacity(32);
+    sample_tris_stratified_into(
+        &hull.faces,
+        sample_budget,
+        &mut scratch.areas,
+        &mut scratch.samples,
+    );
     let mut max_rev_sq = 0.0;
-    for &q in &hull_samples {
-        let da = pa.bvh.dist_sq(q, &mut stack);
-        let db = pb.bvh.dist_sq(q, &mut stack);
+    for &q in &scratch.samples {
+        let da = pa.bvh.dist_sq(q, &mut scratch.bvh_stack);
+        let db = pb.bvh.dist_sq(q, &mut scratch.bvh_stack);
         let d2 = min_f64(da, db);
         if d2 > max_rev_sq && d2 < f64::MAX * 0.5 {
             max_rev_sq = d2;
@@ -1274,7 +1442,9 @@ fn bridge_hole(outer: &mut Vec<usize>, hole: &[usize], pts: &[[f64; 2]], scale: 
         return false;
     };
     let m = pts[m_vid];
-    let eps = 1.0e-9 * max_f64(scale, 1.0);
+    let eps = 1.0e-9 * scale;
+    let area_eps = eps * eps;
+    const T_EPS: f64 = 1.0e-9;
 
     let n = outer.len();
     let mut best_x = f64::MAX;
@@ -1302,7 +1472,7 @@ fn bridge_hole(outer: &mut Vec<usize>, hole: &[usize], pts: &[[f64; 2]], scale: 
             continue;
         }
         let t = (m[1] - a[1]) / dy;
-        if !(-eps..=1.0 + eps).contains(&t) {
+        if !(-T_EPS..=1.0 + T_EPS).contains(&t) {
             continue;
         }
         let ix = a[0] + (b[0] - a[0]) * clamp_f64(t, 0.0, 1.0);
@@ -1329,7 +1499,7 @@ fn bridge_hole(outer: &mut Vec<usize>, hole: &[usize], pts: &[[f64; 2]], scale: 
     let mut override_pos: Option<usize> = None;
 
     let area_mip = cross2(m, i_pt, p_pt);
-    if abs_f64(area_mip) > eps * eps {
+    if abs_f64(area_mip) > area_eps {
         let (ta, tb, tc) = if area_mip > 0.0 {
             (m, i_pt, p_pt)
         } else {
@@ -1342,16 +1512,16 @@ fn bridge_hole(outer: &mut Vec<usize>, hole: &[usize], pts: &[[f64; 2]], scale: 
             let prev = pts[outer[(idx + n - 1) % n]];
             let curr = pts[outer[idx]];
             let next = pts[outer[(idx + 1) % n]];
-            if cross2(prev, curr, next) >= eps {
+            if cross2(prev, curr, next) >= area_eps {
                 continue;
             }
-            if !point_in_tri_2d(curr, ta, tb, tc, eps) {
+            if !point_in_tri_2d(curr, ta, tb, tc, area_eps) {
                 continue;
             }
             let dx = curr[0] - m[0];
             let dy = curr[1] - m[1];
             let d2 = dx * dx + dy * dy;
-            if d2 <= eps * eps {
+            if d2 <= area_eps {
                 continue;
             }
             let cos_ang = dx / sqrt_f64(d2);
@@ -1378,111 +1548,244 @@ fn bridge_hole(outer: &mut Vec<usize>, hole: &[usize], pts: &[[f64; 2]], scale: 
     true
 }
 
+/// Reflex-aware ear-clipping triangulator (`O(M)` on convex loops, `O(M * R)` on general loops).
 fn ear_clip_indexed(
-    mut ring: Vec<usize>,
+    ring: Vec<usize>,
     pts2: &[[f64; 2]],
     global_ids: &[u32],
     verts: &[DVec3],
     scale: f64,
     out_tris: &mut Vec<[u32; 3]>,
 ) {
-    let eps = 1.0e-9 * max_f64(scale * scale, 1.0e-12);
-    let max_iters = ring.len().saturating_mul(ring.len()).saturating_add(16);
+    let n0 = ring.len();
+    if n0 < 3 {
+        return;
+    }
+    let area_eps = 1.0e-12 * scale * scale;
+    let area_eps_sq = area_eps * area_eps;
+    let dist_eps_sq = (1.0e-9 * scale) * (1.0e-9 * scale);
+    let denom_floor = 1.0e-30 * scale * scale;
+
+    // Doubly-linked circular list over `0..n0` for O(1) ear removal and reflex maintenance.
+    let mut prev_of: Vec<usize> = (0..n0)
+        .map(|i| if i == 0 { n0 - 1 } else { i - 1 })
+        .collect();
+    let mut next_of: Vec<usize> = (0..n0)
+        .map(|i| if i + 1 == n0 { 0 } else { i + 1 })
+        .collect();
+
+    // Dense reflex-slot set (`cross2 <= area_eps`) with O(1) insert/remove.
+    let mut reflex_slots: Vec<usize> = Vec::new();
+    let mut reflex_pos: Vec<usize> = vec![usize::MAX; n0];
+
+    let is_slot_reflex = |slot: usize, prev_of: &[usize], next_of: &[usize]| -> bool {
+        let p = ring[prev_of[slot]];
+        let c = ring[slot];
+        let n = ring[next_of[slot]];
+        p == c || c == n || p == n || cross2(pts2[p], pts2[c], pts2[n]) <= area_eps
+    };
+
+    let set_reflex =
+        |slot: usize, now_reflex: bool, reflex_slots: &mut Vec<usize>, reflex_pos: &mut [usize]| {
+            let cur_pos = reflex_pos[slot];
+            if now_reflex {
+                if cur_pos == usize::MAX {
+                    reflex_pos[slot] = reflex_slots.len();
+                    reflex_slots.push(slot);
+                }
+            } else if cur_pos != usize::MAX {
+                if let Some(last_slot) = reflex_slots.pop()
+                    && cur_pos < reflex_slots.len()
+                {
+                    reflex_slots[cur_pos] = last_slot;
+                    reflex_pos[last_slot] = cur_pos;
+                }
+                reflex_pos[slot] = usize::MAX;
+            }
+        };
+
+    for slot in 0..n0 {
+        if is_slot_reflex(slot, &prev_of, &next_of) {
+            set_reflex(slot, true, &mut reflex_slots, &mut reflex_pos);
+        }
+    }
+
+    let remove_slot = |slot: usize,
+                       prev_of: &mut [usize],
+                       next_of: &mut [usize],
+                       reflex_slots: &mut Vec<usize>,
+                       reflex_pos: &mut [usize]|
+     -> (usize, usize) {
+        let p = prev_of[slot];
+        let n = next_of[slot];
+        next_of[p] = n;
+        prev_of[n] = p;
+        set_reflex(slot, false, reflex_slots, reflex_pos);
+        let p_ref = is_slot_reflex(p, prev_of, next_of);
+        set_reflex(p, p_ref, reflex_slots, reflex_pos);
+        let n_ref = is_slot_reflex(n, prev_of, next_of);
+        set_reflex(n, n_ref, reflex_slots, reflex_pos);
+        (p, n)
+    };
+
+    let mut remaining = n0;
+    let mut cursor = 0usize;
+    let max_iters = n0.saturating_mul(2).saturating_add(16);
     let mut iters = 0usize;
+    const HIGH_QUALITY_EAR: f64 = 0.05;
+    const WINDOW_AFTER_FOUND: usize = 8;
 
-    while ring.len() > 3 && iters < max_iters {
+    while remaining > 3 && iters < max_iters {
         iters += 1;
-        let m = ring.len();
-        let mut best_ear: Option<(f64, usize)> = None;
 
-        for i in 0..m {
-            let prev = ring[(i + m - 1) % m];
-            let curr = ring[i];
-            let next = ring[(i + 1) % m];
+        let mut best_ear: Option<(f64, usize)> = None;
+        let mut degenerated = false;
+        let mut cur = cursor;
+        let mut steps_after_found = 0usize;
+        let scan_limit = remaining;
+
+        for _ in 0..scan_limit {
+            let p_slot = prev_of[cur];
+            let n_slot = next_of[cur];
+            let prev = ring[p_slot];
+            let curr = ring[cur];
+            let next = ring[n_slot];
+
             if prev == curr || curr == next || prev == next {
-                ring.remove(i);
-                best_ear = None;
+                let (_, next_after) = remove_slot(
+                    cur,
+                    &mut prev_of,
+                    &mut next_of,
+                    &mut reflex_slots,
+                    &mut reflex_pos,
+                );
+                remaining -= 1;
+                cursor = next_after;
+                degenerated = true;
                 break;
             }
-            let a = pts2[prev];
-            let b = pts2[curr];
-            let c = pts2[next];
-            let area2 = cross2(a, b, c);
-            if area2 <= eps {
-                continue;
+
+            if reflex_pos[cur] == usize::MAX {
+                let a = pts2[prev];
+                let b = pts2[curr];
+                let c = pts2[next];
+                let area2 = cross2(a, b, c);
+                if area2 > area_eps {
+                    let mut contains_reflex = false;
+                    for &r_slot in &reflex_slots {
+                        if r_slot == p_slot || r_slot == cur || r_slot == n_slot {
+                            continue;
+                        }
+                        let r_vid = ring[r_slot];
+                        if r_vid == prev || r_vid == curr || r_vid == next {
+                            continue;
+                        }
+                        let p = pts2[r_vid];
+                        if (p[0] - a[0]) * (p[0] - a[0]) + (p[1] - a[1]) * (p[1] - a[1])
+                            <= dist_eps_sq
+                            || (p[0] - b[0]) * (p[0] - b[0]) + (p[1] - b[1]) * (p[1] - b[1])
+                                <= dist_eps_sq
+                            || (p[0] - c[0]) * (p[0] - c[0]) + (p[1] - c[1]) * (p[1] - c[1])
+                                <= dist_eps_sq
+                        {
+                            continue;
+                        }
+                        if point_in_tri_2d(p, a, b, c, area_eps) {
+                            contains_reflex = true;
+                            break;
+                        }
+                    }
+
+                    if !contains_reflex {
+                        let ab2 = (b[0] - a[0]) * (b[0] - a[0]) + (b[1] - a[1]) * (b[1] - a[1]);
+                        let bc2 = (c[0] - b[0]) * (c[0] - b[0]) + (c[1] - b[1]) * (c[1] - b[1]);
+                        let ca2 = (a[0] - c[0]) * (a[0] - c[0]) + (a[1] - c[1]) * (a[1] - c[1]);
+                        let quality = area2 / max_f64(ab2 + bc2 + ca2, denom_floor);
+                        if best_ear.is_none_or(|(bq, _)| quality > bq) {
+                            best_ear = Some((quality, cur));
+                        }
+                        if reflex_slots.is_empty() || quality >= HIGH_QUALITY_EAR {
+                            break;
+                        }
+                    }
+                }
             }
-            let mut contains_other = false;
-            for &vid in &ring {
-                if vid == prev || vid == curr || vid == next {
-                    continue;
-                }
-                let p = pts2[vid];
-                if (p[0] - a[0]) * (p[0] - a[0]) + (p[1] - a[1]) * (p[1] - a[1]) <= eps
-                    || (p[0] - b[0]) * (p[0] - b[0]) + (p[1] - b[1]) * (p[1] - b[1]) <= eps
-                    || (p[0] - c[0]) * (p[0] - c[0]) + (p[1] - c[1]) * (p[1] - c[1]) <= eps
-                {
-                    continue;
-                }
-                if point_in_tri_2d(p, a, b, c, eps) {
-                    contains_other = true;
+
+            if best_ear.is_some() {
+                steps_after_found += 1;
+                if steps_after_found >= WINDOW_AFTER_FOUND {
                     break;
                 }
             }
-            if contains_other {
-                continue;
-            }
-            let ab2 = (b[0] - a[0]) * (b[0] - a[0]) + (b[1] - a[1]) * (b[1] - a[1]);
-            let bc2 = (c[0] - b[0]) * (c[0] - b[0]) + (c[1] - b[1]) * (c[1] - b[1]);
-            let ca2 = (a[0] - c[0]) * (a[0] - c[0]) + (a[1] - c[1]) * (a[1] - c[1]);
-            let quality = area2 / max_f64(ab2 + bc2 + ca2, 1.0e-20);
-            if best_ear.is_none_or(|(bq, _)| quality > bq) {
-                best_ear = Some((quality, i));
-            }
+            cur = n_slot;
         }
 
-        if let Some((_, ear_i)) = best_ear {
-            let m = ring.len();
-            let g0 = global_ids[ring[(ear_i + m - 1) % m]];
-            let g1 = global_ids[ring[ear_i]];
-            let g2 = global_ids[ring[(ear_i + 1) % m]];
+        if degenerated {
+            continue;
+        }
+
+        if let Some((_, ear_slot)) = best_ear {
+            let p_slot = prev_of[ear_slot];
+            let n_slot = next_of[ear_slot];
+            let g0 = global_ids[ring[p_slot]];
+            let g1 = global_ids[ring[ear_slot]];
+            let g2 = global_ids[ring[n_slot]];
             if g0 != g1
                 && g1 != g2
                 && g2 != g0
                 && tri_area_sq(verts[g0 as usize], verts[g1 as usize], verts[g2 as usize])
-                    > eps * eps
+                    > area_eps_sq
             {
                 out_tris.push(sort_tri_ids([g0, g1, g2]));
             }
-            ring.remove(ear_i);
-        } else if ring.len() == m {
-            let mut drop_i = None;
+            let (_, next_after) = remove_slot(
+                ear_slot,
+                &mut prev_of,
+                &mut next_of,
+                &mut reflex_slots,
+                &mut reflex_pos,
+            );
+            remaining -= 1;
+            // Advance by two slots to clip alternating ears around smooth curves.
+            cursor = next_of[next_after];
+        } else {
+            let mut drop_slot = cursor;
             let mut best_abs = f64::MAX;
-            for i in 0..m {
-                let prev = pts2[ring[(i + m - 1) % m]];
-                let curr = pts2[ring[i]];
-                let next = pts2[ring[(i + 1) % m]];
-                let a2 = abs_f64(cross2(prev, curr, next));
+            let mut s = cursor;
+            for _ in 0..remaining {
+                let p = pts2[ring[prev_of[s]]];
+                let c = pts2[ring[s]];
+                let n = pts2[ring[next_of[s]]];
+                let a2 = abs_f64(cross2(p, c, n));
                 if a2 < best_abs {
                     best_abs = a2;
-                    drop_i = Some(i);
+                    drop_slot = s;
                 }
+                s = next_of[s];
             }
-            if let Some(di) = drop_i {
-                ring.remove(di);
-            } else {
-                break;
-            }
+            let (_, next_after) = remove_slot(
+                drop_slot,
+                &mut prev_of,
+                &mut next_of,
+                &mut reflex_slots,
+                &mut reflex_pos,
+            );
+            remaining -= 1;
+            cursor = next_after;
         }
     }
 
-    if ring.len() == 3 {
-        let g0 = global_ids[ring[0]];
-        let g1 = global_ids[ring[1]];
-        let g2 = global_ids[ring[2]];
+    if remaining == 3 {
+        let s0 = cursor;
+        let s1 = next_of[s0];
+        let s2 = next_of[s1];
+        let g0 = global_ids[ring[s0]];
+        let g1 = global_ids[ring[s1]];
+        let g2 = global_ids[ring[s2]];
         if g0 != g1
             && g1 != g2
             && g2 != g0
-            && tri_area_sq(verts[g0 as usize], verts[g1 as usize], verts[g2 as usize]) > eps * eps
+            && tri_area_sq(verts[g0 as usize], verts[g1 as usize], verts[g2 as usize]) > area_eps_sq
         {
             out_tris.push(sort_tri_ids([g0, g1, g2]));
         }
@@ -1491,7 +1794,7 @@ fn ear_clip_indexed(
 
 /// Fast indexed cross-section capper: scans ONLY edges with both endpoints on the cut plane!
 fn cap_open_plane_boundary_indexed(
-    side_tris: &[[u32; 3]],
+    side_tris: &[([u32; 3], bool)],
     verts: &[DVec3],
     on_plane: &[bool],
     normal: DVec3,
@@ -1501,7 +1804,7 @@ fn cap_open_plane_boundary_indexed(
         return Vec::new();
     }
     let mut plane_edge_counts: BTreeMap<(u32, u32), u32> = BTreeMap::new();
-    for &[a, b, c] in side_tris {
+    for &([a, b, c], _) in side_tris {
         let pa = on_plane[a as usize];
         let pb = on_plane[b as usize];
         let pc = on_plane[c as usize];
@@ -1547,7 +1850,7 @@ fn cap_open_plane_boundary_indexed(
 
     let mut visited = vec![false; global_ids.len()];
     let mut loops: Vec<(Vec<usize>, f64)> = Vec::new();
-    let min_area = 1.0e-10 * max_f64(extent * extent, 1.0e-8);
+    let min_area = 1.0e-10 * extent * extent;
 
     for (start_local, &start_gid) in global_ids.iter().enumerate() {
         if visited[start_local] {
@@ -1659,19 +1962,19 @@ fn cap_open_plane_boundary_indexed(
 // --- Exact Indexed 3D Triangle-Plane Clipping & Coplanar Patch Routing ---
 
 fn route_coplanar_indexed(
-    coplanar: &[[u32; 3]],
-    neg_tris: &mut Vec<[u32; 3]>,
-    pos_tris: &mut Vec<[u32; 3]>,
+    coplanar: &[([u32; 3], bool)],
+    neg_tris: &mut Vec<([u32; 3], bool)>,
+    pos_tris: &mut Vec<([u32; 3], bool)>,
     on_plane: &[bool],
 ) {
     if coplanar.is_empty() {
         return;
     }
 
-    let collect_plane_edges = |tris: &[[u32; 3]]| -> (BTreeSet<(u32, u32)>, BTreeSet<u32>) {
+    let collect_plane_edges = |tris: &[([u32; 3], bool)]| -> (BTreeSet<(u32, u32)>, BTreeSet<u32>) {
         let mut edges = BTreeSet::new();
         let mut vset = BTreeSet::new();
-        for &[a, b, c] in tris {
+        for &([a, b, c], _) in tris {
             let pa = on_plane[a as usize];
             let pb = on_plane[b as usize];
             let pc = on_plane[c as usize];
@@ -1701,7 +2004,7 @@ fn route_coplanar_indexed(
     let (pos_edges, pos_verts) = collect_plane_edges(pos_tris);
 
     let mut edge_to_cop: BTreeMap<(u32, u32), Vec<usize>> = BTreeMap::new();
-    for (t, &[a, b, c]) in coplanar.iter().enumerate() {
+    for (t, &([a, b, c], _)) in coplanar.iter().enumerate() {
         for (u, v) in [(a, b), (b, c), (c, a)] {
             if u != v {
                 let key = if u < v { (u, v) } else { (v, u) };
@@ -1725,7 +2028,7 @@ fn route_coplanar_indexed(
         let mut edge_cnt: BTreeMap<(u32, u32), u32> = BTreeMap::new();
         let mut patch_verts = BTreeSet::new();
         for &t in &patch_tris {
-            let [a, b, c] = coplanar[t];
+            let [a, b, c] = coplanar[t].0;
             patch_verts.insert(a);
             patch_verts.insert(b);
             patch_verts.insert(c);
@@ -1802,7 +2105,7 @@ fn clip_and_split_indexed(
     extent: f64,
     cap_boundaries: bool,
 ) -> Option<(Vec<IndexedMesh>, Vec<IndexedMesh>)> {
-    let eps = 1.0e-6 * max_f64(extent, 1.0);
+    let eps = 1.0e-6 * extent;
     let mut dists = Vec::with_capacity(mesh.verts.len());
     let mut any_neg = false;
     let mut any_pos = false;
@@ -1823,19 +2126,28 @@ fn clip_and_split_indexed(
     let mut on_plane: Vec<bool> = dists.iter().map(|&d| abs_f64(d) <= eps).collect();
     let mut edge_cuts: BTreeMap<(u32, u32), u32> = BTreeMap::new();
 
-    let mut neg_tris: Vec<[u32; 3]> = Vec::with_capacity(mesh.tris.len() / 2 + 8);
-    let mut pos_tris: Vec<[u32; 3]> = Vec::with_capacity(mesh.tris.len() / 2 + 8);
-    let mut coplanar: Vec<[u32; 3]> = Vec::new();
+    let mut neg_tris: Vec<([u32; 3], bool)> = Vec::with_capacity(mesh.tris.len() / 2 + 8);
+    let mut pos_tris: Vec<([u32; 3], bool)> = Vec::with_capacity(mesh.tris.len() / 2 + 8);
+    let mut coplanar: Vec<([u32; 3], bool)> = Vec::new();
+    // `tri_area_sq` has dimension length^4 (area^2), so compare against `area_eps^2`.
     let area_eps = eps * eps;
+    let area_eps_sq = area_eps * area_eps;
 
     let mut get_cut =
         |u: u32, v: u32, cut_verts: &mut Vec<DVec3>, on_plane: &mut Vec<bool>| -> u32 {
             let key = if u < v { (u, v) } else { (v, u) };
+            let du = dists[key.0 as usize];
+            let dv = dists[key.1 as usize];
+            // Short-circuit endpoints already on the cut plane so indexed topology never cracks.
+            if abs_f64(du) <= eps {
+                return key.0;
+            }
+            if abs_f64(dv) <= eps {
+                return key.1;
+            }
             if let Some(&id) = edge_cuts.get(&key) {
                 return id;
             }
-            let du = dists[key.0 as usize];
-            let dv = dists[key.1 as usize];
             let t = clamp_f64(du / (du - dv), 0.0, 1.0);
             let p = canonical_dvec3(
                 cut_verts[key.0 as usize]
@@ -1848,7 +2160,7 @@ fn clip_and_split_indexed(
             id
         };
 
-    for &[i0, i1, i2] in &mesh.tris {
+    for (&[i0, i1, i2], &tri_is_cap) in mesh.tris.iter().zip(&mesh.is_cap) {
         let d0 = dists[i0 as usize];
         let d1 = dists[i1 as usize];
         let d2 = dists[i2 as usize];
@@ -1856,11 +2168,11 @@ fn clip_and_split_indexed(
         let max_d = max_f64(d0, max_f64(d1, d2));
 
         if max_d <= eps && min_d >= -eps {
-            coplanar.push([i0, i1, i2]);
+            coplanar.push(([i0, i1, i2], tri_is_cap));
         } else if max_d <= eps {
-            neg_tris.push([i0, i1, i2]);
+            neg_tris.push(([i0, i1, i2], tri_is_cap));
         } else if min_d >= -eps {
-            pos_tris.push([i0, i1, i2]);
+            pos_tris.push(([i0, i1, i2], tri_is_cap));
         } else {
             let tri = [i0, i1, i2];
             let td = [d0, d1, d2];
@@ -1908,9 +2220,9 @@ fn clip_and_split_indexed(
                             cut_verts[poly[0] as usize],
                             cut_verts[poly[1] as usize],
                             cut_verts[poly[2] as usize],
-                        ) > area_eps
+                        ) > area_eps_sq
                     {
-                        dst.push(sort_tri_ids([poly[0], poly[1], poly[2]]));
+                        dst.push((sort_tri_ids([poly[0], poly[1], poly[2]]), tri_is_cap));
                     }
                 } else if len == 4 {
                     let d02 = (cut_verts[poly[2] as usize] - cut_verts[poly[0] as usize])
@@ -1930,9 +2242,9 @@ fn clip_and_split_indexed(
                                 cut_verts[a as usize],
                                 cut_verts[b as usize],
                                 cut_verts[c as usize],
-                            ) > area_eps
+                            ) > area_eps_sq
                         {
-                            dst.push(sort_tri_ids([a, b, c]));
+                            dst.push((sort_tri_ids([a, b, c]), tri_is_cap));
                         }
                     }
                 }
@@ -1951,8 +2263,8 @@ fn clip_and_split_indexed(
             cap_open_plane_boundary_indexed(&neg_tris, &cut_verts, &on_plane, normal, extent);
         let pos_caps =
             cap_open_plane_boundary_indexed(&pos_tris, &cut_verts, &on_plane, normal, extent);
-        neg_tris.extend(neg_caps);
-        pos_tris.extend(pos_caps);
+        neg_tris.extend(neg_caps.into_iter().map(|t| (t, true)));
+        pos_tris.extend(pos_caps.into_iter().map(|t| (t, true)));
     }
 
     let neg_comps = extract_indexed_components(&cut_verts, &neg_tris);
@@ -1977,6 +2289,55 @@ struct MeshPart {
 }
 
 impl MeshPart {
+    fn from_hull(
+        mesh: IndexedMesh,
+        aabb: (DVec3, DVec3),
+        hull: F64Hull,
+        depth: u32,
+        global_diag: f64,
+        sample_budget: usize,
+        compute_rv: bool,
+    ) -> Self {
+        let bvh = Arc::new(TriBvh::build(&mesh));
+        let concavity =
+            compute_part_concavity(&mesh, &bvh, &hull, global_diag, sample_budget, compute_rv);
+        Self {
+            mesh,
+            bvh,
+            aabb,
+            hull_verts: hull.verts,
+            hull_volume: hull.volume,
+            concavity,
+            depth,
+        }
+    }
+
+    fn try_build(
+        mesh: IndexedMesh,
+        depth: u32,
+        global_diag: f64,
+        sample_budget: usize,
+        hull_vert_cap: usize,
+        compute_rv: bool,
+    ) -> Result<Self, IndexedMesh> {
+        if mesh.tris.is_empty() || mesh.verts.len() < 4 {
+            return Err(mesh);
+        }
+        let aabb = mesh.aabb();
+        let Some(hull) = F64Hull::from_unique_sorted(&mesh.verts, hull_vert_cap) else {
+            return Err(mesh);
+        };
+        Ok(Self::from_hull(
+            mesh,
+            aabb,
+            hull,
+            depth,
+            global_diag,
+            sample_budget,
+            compute_rv,
+        ))
+    }
+
     fn build(
         mesh: IndexedMesh,
         depth: u32,
@@ -1985,29 +2346,153 @@ impl MeshPart {
         hull_vert_cap: usize,
         compute_rv: bool,
     ) -> Option<Self> {
-        if mesh.tris.is_empty() || mesh.verts.len() < 4 {
-            return None;
-        }
-        let aabb = mesh.aabb();
-        let hull = F64Hull::from_unique_sorted(&mesh.verts, hull_vert_cap)?;
-        let bvh = Arc::new(TriBvh::build(&mesh));
-        let concavity =
-            compute_part_concavity(&mesh, &bvh, &hull, global_diag, sample_budget, compute_rv);
-        Some(Self {
+        Self::try_build(
             mesh,
-            bvh,
-            aabb,
-            hull_verts: hull.verts,
-            hull_volume: hull.volume,
-            concavity,
             depth,
-        })
+            global_diag,
+            sample_budget,
+            hull_vert_cap,
+            compute_rv,
+        )
+        .ok()
+    }
+
+    /// Builds a `MeshPart`, falling back to a conservative AABB `F64Hull` when extreme
+    /// aspect ratios fail `F64Hull::from_unique_sorted`'s cubic volume ratio check.
+    fn build_with_aabb_fallback(
+        mesh: IndexedMesh,
+        depth: u32,
+        global_diag: f64,
+        sample_budget: usize,
+        hull_vert_cap: usize,
+        compute_rv: bool,
+    ) -> Option<Self> {
+        match Self::try_build(
+            mesh,
+            depth,
+            global_diag,
+            sample_budget,
+            hull_vert_cap,
+            compute_rv,
+        ) {
+            Ok(part) => Some(part),
+            Err(mesh) => {
+                if mesh.tris.is_empty() || mesh.verts.len() < 4 {
+                    return None;
+                }
+                let aabb = mesh.aabb();
+                let hull = F64Hull::from_aabb_fallback(aabb.0, aabb.1)?;
+                Some(Self::from_hull(
+                    mesh,
+                    aabb,
+                    hull,
+                    depth,
+                    global_diag,
+                    sample_budget,
+                    compute_rv,
+                ))
+            }
+        }
     }
 
     #[inline]
     fn canonical_key(&self) -> DVec3 {
         self.mesh.min_vertex()
     }
+}
+
+/// Builds `MeshPart`s from `comps` without ever silently dropping non-empty components.
+///
+/// Any unbuildable flat/thin component is absorbed into the nearest buildable sibling (or all
+/// unbuildable components are combined together if none builds alone). Returns `None` if any
+/// geometry still cannot be enclosed in a 3D hull.
+fn build_parts_retaining_all(
+    comps: Vec<IndexedMesh>,
+    depth: u32,
+    global_diag: f64,
+    sample_budget: usize,
+    hull_vert_cap: usize,
+    compute_rv: bool,
+    allow_aabb_fallback: bool,
+) -> Option<Vec<MeshPart>> {
+    let mut buildable: Vec<MeshPart> = Vec::with_capacity(comps.len());
+    let mut unbuildable: Vec<IndexedMesh> = Vec::new();
+
+    for comp in comps {
+        if comp.tris.is_empty() {
+            continue;
+        }
+        match MeshPart::try_build(
+            comp,
+            depth,
+            global_diag,
+            sample_budget,
+            hull_vert_cap,
+            compute_rv,
+        ) {
+            Ok(part) => buildable.push(part),
+            Err(mesh) => unbuildable.push(mesh),
+        }
+    }
+
+    let rebuild = |mesh: IndexedMesh| -> Option<MeshPart> {
+        if allow_aabb_fallback {
+            MeshPart::build_with_aabb_fallback(
+                mesh,
+                depth,
+                global_diag,
+                sample_budget,
+                hull_vert_cap,
+                compute_rv,
+            )
+        } else {
+            MeshPart::build(
+                mesh,
+                depth,
+                global_diag,
+                sample_budget,
+                hull_vert_cap,
+                compute_rv,
+            )
+        }
+    };
+
+    if buildable.is_empty() {
+        if unbuildable.is_empty() {
+            return None;
+        }
+        let mut iter = unbuildable.into_iter();
+        let mut combined = iter.next()?;
+        for extra in iter {
+            combined = merge_two_indexed(&combined, &extra);
+        }
+        return Some(vec![rebuild(combined)?]);
+    }
+
+    for extra in unbuildable {
+        let extra_aabb = extra.aabb();
+        let mut order: Vec<(u64, usize)> = buildable
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (aabb_dist_sq_dvec3(p.aabb, extra_aabb).to_bits(), i))
+            .collect();
+        order.sort_unstable();
+
+        let mut absorbed = false;
+        for (_, idx) in order {
+            let combined = merge_two_indexed(&buildable[idx].mesh, &extra);
+            if let Some(rebuilt) = rebuild(combined) {
+                buildable[idx] = rebuilt;
+                absorbed = true;
+                break;
+            }
+        }
+        if !absorbed {
+            return None;
+        }
+    }
+
+    Some(buildable)
 }
 
 #[derive(Clone, Copy)]
@@ -2070,7 +2555,7 @@ fn candidate_planes_for_part(mesh: &IndexedMesh, extent: f64) -> Vec<CutPlane> {
     }
 
     let mut out: Vec<CutPlane> = Vec::with_capacity(28);
-    let min_span = 1.0e-4 * max_f64(extent, 1.0);
+    let min_span = 1.0e-4 * extent;
 
     for n in dirs {
         let mut lo = f64::MAX;
@@ -2198,19 +2683,25 @@ fn eval_split_parts(
         ctx.extent,
         ctx.cap_boundaries,
     )?;
-    let mut children = Vec::with_capacity(neg_comps.len() + pos_comps.len());
-    for comp in neg_comps.into_iter().chain(pos_comps) {
-        if let Some(child) = MeshPart::build(
-            comp,
-            part.depth + 1,
-            ctx.global_diag,
-            sample_budget,
-            hull_vert_cap,
-            compute_rv,
-        ) {
-            children.push(child);
-        }
-    }
+    let mut children = build_parts_retaining_all(
+        neg_comps,
+        part.depth + 1,
+        ctx.global_diag,
+        sample_budget,
+        hull_vert_cap,
+        compute_rv,
+        false,
+    )?;
+    let pos_children = build_parts_retaining_all(
+        pos_comps,
+        part.depth + 1,
+        ctx.global_diag,
+        sample_budget,
+        hull_vert_cap,
+        compute_rv,
+        false,
+    )?;
+    children.extend(pos_children);
     if children.len() < 2 {
         return None;
     }
@@ -2244,7 +2735,7 @@ fn mcts_select_cut(
         return None;
     }
 
-    let root_vol = max_f64(root_part.hull_volume, 1.0e-12);
+    let root_vol = root_part.hull_volume;
     let max_depth = params.mcts_max_depth.max(1);
     let iterations = params.mcts_iterations.max(1) as usize;
     let threshold = params.hausdorff_threshold;
@@ -2269,7 +2760,7 @@ fn mcts_select_cut(
     const UCT_C: f64 = 0.25;
 
     for iter in 0..iterations {
-        if iter % 4 == 0 && tracker.is_cancelled() {
+        if iter % 4 == 0 && tracker.check_cancel(VhacdStage::Split) {
             return None;
         }
 
@@ -2502,6 +2993,21 @@ fn candidate_merge_pairs(parts: &[Option<MeshPart>], active: usize) -> Vec<(usiz
     pairs
 }
 
+fn all_active_pairs(parts: &[Option<MeshPart>]) -> Vec<(usize, usize)> {
+    let mut pairs = Vec::new();
+    for (i, a) in parts.iter().enumerate() {
+        if a.is_none() {
+            continue;
+        }
+        for (j, b) in parts.iter().enumerate().skip(i + 1) {
+            if b.is_some() {
+                pairs.push((i, j));
+            }
+        }
+    }
+    pairs
+}
+
 fn merge_mesh_parts(
     parts: Vec<MeshPart>,
     global_diag: f64,
@@ -2518,83 +3024,113 @@ fn merge_mesh_parts(
     let mut merges_done = 0usize;
     // Cache (approx_concavity, vol_overhead, exact_rejected) per active pair.
     let mut costs: BTreeMap<(usize, usize), (f64, f64, bool)> = BTreeMap::new();
+    let mut scratch = ConcavityScratch::default();
+    let vol_eps = 1.0e-7 * global_diag * global_diag * global_diag;
+
+    let build_pair_hull = |pa: &MeshPart,
+                           pb: &MeshPart,
+                           allow_aabb_fallback: bool,
+                           scratch: &mut ConcavityScratch|
+     -> Option<F64Hull> {
+        scratch.combined_pts.clear();
+        scratch.combined_pts.extend_from_slice(&pa.hull_verts);
+        scratch.combined_pts.extend_from_slice(&pb.hull_verts);
+        scratch.combined_pts.sort_unstable_by(compare_dvec3);
+        scratch.combined_pts.dedup();
+        if let Some(hull) = F64Hull::from_unique_sorted(&scratch.combined_pts, 64) {
+            Some(hull)
+        } else if allow_aabb_fallback {
+            let lo = pa.aabb.0.min(pb.aabb.0);
+            let hi = pa.aabb.1.max(pb.aabb.1);
+            F64Hull::from_aabb_fallback(lo, hi)
+        } else {
+            None
+        }
+    };
 
     while active > 1 {
         if !tracker.report_sub(0.75, 0.90, merges_done, total_merges, VhacdStage::Merge) {
             return None;
         }
-        let pairs = candidate_merge_pairs(&slots, active);
+        let mut pairs = candidate_merge_pairs(&slots, active);
         if pairs.is_empty() {
             break;
         }
 
         let forced = active > params.max_convex_hulls;
-        let mut best: Option<(f64, f64, usize, usize)> = None;
+        let mut expanded_all = active <= 16;
+        let best = loop {
+            let mut best_cand: Option<(f64, f64, usize, usize)> = None;
 
-        for (i, j) in pairs {
-            let (mut conc, vol_over, rejected) = *costs.entry((i, j)).or_insert_with(|| {
-                let pa = slots[i].as_ref().expect("active slot");
-                let pb = slots[j].as_ref().expect("active slot");
-                let mut combined_pts =
-                    Vec::with_capacity(pa.hull_verts.len() + pb.hull_verts.len());
-                combined_pts.extend_from_slice(&pa.hull_verts);
-                combined_pts.extend_from_slice(&pb.hull_verts);
-                let Some(hull) = F64Hull::from_points(&combined_pts, 64) else {
-                    return (1.0, f64::MAX, true);
+            for &(i, j) in &pairs {
+                let (Some(pa), Some(pb)) = (slots[i].as_ref(), slots[j].as_ref()) else {
+                    continue;
                 };
-                let vol_over = max_f64(hull.volume - pa.hull_volume - pb.hull_volume, 0.0);
-                // Defer BVH Hausdorff scoring during forced budget reduction where minimum
-                // excess volume governs spatial compactness.
-                let c = if forced {
-                    -1.0
+                let (mut conc, vol_over, rejected) = if let Some(&cached) = costs.get(&(i, j)) {
+                    cached
                 } else {
-                    compute_pair_concavity(pa, pb, &hull, global_diag, 48)
-                };
-                (c, vol_over, false)
-            });
-
-            if !forced && rejected {
-                continue;
-            }
-            if !forced && conc < 0.0 {
-                // Transitioned from forced phase to quality-preserving phase: compute pair concavity now.
-                let pa = slots[i].as_ref().expect("active slot");
-                let pb = slots[j].as_ref().expect("active slot");
-                let mut combined_pts =
-                    Vec::with_capacity(pa.hull_verts.len() + pb.hull_verts.len());
-                combined_pts.extend_from_slice(&pa.hull_verts);
-                combined_pts.extend_from_slice(&pb.hull_verts);
-                conc = if let Some(hull) = F64Hull::from_points(&combined_pts, 64) {
-                    compute_pair_concavity(pa, pb, &hull, global_diag, 48)
-                } else {
-                    1.0
-                };
-                costs.insert((i, j), (conc, vol_over, false));
-            }
-
-            let replace = match best {
-                None => true,
-                Some((bc, bv, bi, bj)) => {
-                    if forced {
-                        // Forced budget reduction: minimize excess bounding volume first so
-                        // spatially compact neighbors merge cleanly without scene-wide overlap.
-                        vol_over < bv - 1.0e-7
-                            || (abs_f64(vol_over - bv) <= 1.0e-7
-                                && (conc < bc - 1.0e-7
-                                    || (abs_f64(conc - bc) <= 1.0e-7 && (i, j) < (bi, bj))))
+                    let entry = if let Some(hull) = build_pair_hull(pa, pb, forced, &mut scratch) {
+                        let vol_over = max_f64(hull.volume - pa.hull_volume - pb.hull_volume, 0.0);
+                        // Defer BVH Hausdorff scoring during forced budget reduction where minimum
+                        // excess volume governs spatial compactness.
+                        let c = if forced {
+                            -1.0
+                        } else {
+                            compute_pair_concavity(pa, pb, &hull, global_diag, 48, &mut scratch)
+                        };
+                        (c, vol_over, false)
                     } else {
-                        // Quality-preserving simplification: minimize concavity, then volume overhead.
-                        conc < bc - 1.0e-7
-                            || (abs_f64(conc - bc) <= 1.0e-7
-                                && (vol_over < bv - 1.0e-7
-                                    || (abs_f64(vol_over - bv) <= 1.0e-7 && (i, j) < (bi, bj))))
+                        (1.0, f64::MAX, true)
+                    };
+                    costs.insert((i, j), entry);
+                    entry
+                };
+
+                if rejected {
+                    continue;
+                }
+                if !forced && conc < 0.0 {
+                    // Transitioned from forced phase to quality-preserving phase: compute pair concavity now.
+                    if let Some(hull) = build_pair_hull(pa, pb, false, &mut scratch) {
+                        conc = compute_pair_concavity(pa, pb, &hull, global_diag, 48, &mut scratch);
+                        costs.insert((i, j), (conc, vol_over, false));
+                    } else {
+                        costs.insert((i, j), (1.0, f64::MAX, true));
+                        continue;
                     }
                 }
-            };
-            if replace {
-                best = Some((conc, vol_over, i, j));
+
+                let replace = match best_cand {
+                    None => true,
+                    Some((bc, bv, bi, bj)) => {
+                        if forced {
+                            // Forced budget reduction: minimize excess bounding volume first so
+                            // spatially compact neighbors merge cleanly without scene-wide overlap.
+                            vol_over < bv - vol_eps
+                                || (abs_f64(vol_over - bv) <= vol_eps
+                                    && (conc < bc - 1.0e-7
+                                        || (abs_f64(conc - bc) <= 1.0e-7 && (i, j) < (bi, bj))))
+                        } else {
+                            // Quality-preserving simplification: minimize concavity, then volume overhead.
+                            conc < bc - 1.0e-7
+                                || (abs_f64(conc - bc) <= 1.0e-7
+                                    && (vol_over < bv - vol_eps
+                                        || (abs_f64(vol_over - bv) <= vol_eps
+                                            && (i, j) < (bi, bj))))
+                        }
+                    }
+                };
+                if replace {
+                    best_cand = Some((conc, vol_over, i, j));
+                }
             }
-        }
+
+            if best_cand.is_some() || !forced || expanded_all {
+                break best_cand;
+            }
+            pairs = all_active_pairs(&slots);
+            expanded_all = true;
+        };
 
         let Some((best_conc, best_vol, i, j)) = best else {
             break;
@@ -2603,23 +3139,36 @@ fn merge_mesh_parts(
             break;
         }
 
-        let (combined_mesh, merged_depth) = {
-            let pa = slots[i].as_ref().expect("active slot");
-            let pb = slots[j].as_ref().expect("active slot");
-            (
-                merge_two_indexed(&pa.mesh, &pb.mesh),
-                pa.depth.min(pb.depth),
-            )
+        let Some((combined_mesh, merged_depth)) =
+            slots[i].as_ref().zip(slots[j].as_ref()).map(|(pa, pb)| {
+                (
+                    merge_two_indexed(&pa.mesh, &pb.mesh),
+                    pa.depth.min(pb.depth),
+                )
+            })
+        else {
+            break;
         };
 
-        let merged = MeshPart::build(
-            combined_mesh,
-            merged_depth,
-            global_diag,
-            EXACT_SAMPLE_BUDGET,
-            192,
-            true,
-        );
+        let merged = if forced {
+            MeshPart::build_with_aabb_fallback(
+                combined_mesh,
+                merged_depth,
+                global_diag,
+                EXACT_SAMPLE_BUDGET,
+                192,
+                true,
+            )
+        } else {
+            MeshPart::build(
+                combined_mesh,
+                merged_depth,
+                global_diag,
+                EXACT_SAMPLE_BUDGET,
+                192,
+                true,
+            )
+        };
         if let Some(m) = merged {
             if !forced && m.concavity > params.hausdorff_threshold {
                 // Exact Hausdorff + Rv verification rejected this optional merge; mark pair and continue.
@@ -2632,10 +3181,8 @@ fn merge_mesh_parts(
             active -= 1;
             merges_done += 1;
         } else {
+            // Mark unbuildable pair rejected and continue trying remaining pairs even in forced mode.
             costs.insert((i, j), (1.0, f64::MAX, true));
-            if forced {
-                break;
-            }
         }
     }
 
@@ -2653,12 +3200,40 @@ fn cook_mesh_part(
 ) -> Result<ConvexHull3d, PhysicsError> {
     let radius = flush_subnormal_f32(params.convex_radius);
     let world_pts: Vec<DVec3> = part.mesh.verts.iter().map(|&v| v + center).collect();
-    simplify_outer_hull(
+    match simplify_outer_hull(
         &world_pts,
         params.max_vertices_per_hull,
         params.enforce_fast_sat_tier,
         radius,
-    )
+    ) {
+        Ok(hull) => Ok(hull),
+        Err(DegenerateShape) => {
+            let hull_world: Vec<DVec3> = part.hull_verts.iter().map(|&v| v + center).collect();
+            if let Ok(hull) = simplify_outer_hull(
+                &hull_world,
+                params.max_vertices_per_hull,
+                params.enforce_fast_sat_tier,
+                radius,
+            ) {
+                return Ok(hull);
+            }
+            let (lo, hi) = (part.aabb.0 + center, part.aabb.1 + center);
+            let aabb_corners: [DVec3; 8] = core::array::from_fn(|i| {
+                DVec3::new(
+                    if i & 1 == 0 { lo.x } else { hi.x },
+                    if i & 2 == 0 { lo.y } else { hi.y },
+                    if i & 4 == 0 { lo.z } else { hi.z },
+                )
+            });
+            simplify_outer_hull(
+                &aabb_corners,
+                params.max_vertices_per_hull,
+                params.enforce_fast_sat_tier,
+                radius,
+            )
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Executes CoACD-style direct mesh cutting with cooperative observer cancellation.
@@ -2734,16 +3309,16 @@ pub(crate) fn decompose(
     }
 
     let center = (world_lo + world_hi) * 0.5;
-    let weld_eps = 1.0e-5 * max_f64(extent, 1.0);
 
-    // One-shot spatial weld into compact indexed mesh representation!
+    // Exact coordinate deduplication into compact indexed mesh representation
+    // (fuzzy tolerance welding belongs exclusively to explicit `sanitize_mesh`).
     let mut flat_pts = Vec::with_capacity(raw_tris.len() * 3);
     for tri in &raw_tris {
         for &v in tri {
             flat_pts.push(canonical_dvec3(DVec3::from(v) - center));
         }
     }
-    let (welded_verts, remap) = weld_dvec3_points(&flat_pts, weld_eps);
+    let (dedup_verts, remap) = dedup_exact_dvec3_points(&flat_pts);
     let mut indexed_tris = Vec::with_capacity(raw_tris.len());
     for t in 0..raw_tris.len() {
         let a = remap[t * 3];
@@ -2753,7 +3328,7 @@ pub(crate) fn decompose(
             indexed_tris.push(sort_tri_ids([a, b, c]));
         }
     }
-    let root_mesh = IndexedMesh::compact(&welded_verts, &indexed_tris);
+    let root_mesh = IndexedMesh::compact(&dedup_verts, &indexed_tris);
     if root_mesh.tris.is_empty() {
         return Err(DegenerateShape);
     }
@@ -2775,7 +3350,13 @@ pub(crate) fn decompose(
         return Ok(None);
     }
 
-    let mut comps = extract_indexed_components(&root_mesh.verts, &root_mesh.tris);
+    let root_tagged: Vec<([u32; 3], bool)> = root_mesh
+        .tris
+        .iter()
+        .zip(&root_mesh.is_cap)
+        .map(|(&t, &c)| (t, c))
+        .collect();
+    let mut comps = extract_indexed_components(&root_mesh.verts, &root_tagged);
     if comps.is_empty() {
         return Err(DegenerateShape);
     }
@@ -2792,12 +3373,9 @@ pub(crate) fn decompose(
         comps = precluster_mesh_morton(comps, local_lo, span, precluster_target);
     }
 
-    let mut parts: Vec<MeshPart> = Vec::with_capacity(comps.len());
-    for comp in comps {
-        if let Some(p) = MeshPart::build(comp, 0, global_diag, EXACT_SAMPLE_BUDGET, 192, true) {
-            parts.push(p);
-        }
-    }
+    let mut parts =
+        build_parts_retaining_all(comps, 0, global_diag, EXACT_SAMPLE_BUDGET, 192, true, true)
+            .ok_or(DegenerateShape)?;
     if parts.is_empty() {
         return Err(DegenerateShape);
     }
@@ -2894,7 +3472,8 @@ pub(crate) fn decompose(
         }
     }
 
-    // Recover thin sliver sub-parts by absorbing them into nearest surviving neighbor.
+    // Recover thin sliver sub-parts by absorbing them into nearest surviving neighbor;
+    // never silently discard valid geometry.
     if survived.is_empty() {
         if failed.len() <= 1 {
             return Err(DegenerateShape);
@@ -2904,7 +3483,7 @@ pub(crate) fn decompose(
         for f in iter {
             combined_mesh = merge_two_indexed(&combined_mesh, &f.mesh);
         }
-        let combined = MeshPart::build(
+        let combined = MeshPart::build_with_aabb_fallback(
             combined_mesh,
             0,
             global_diag,
@@ -2916,32 +3495,63 @@ pub(crate) fn decompose(
         let hull = cook_mesh_part(&combined, center, params)?;
         survived.push((combined, hull));
     } else if !failed.is_empty() {
+        let mut unabsorbed: Vec<MeshPart> = Vec::new();
         for sliver in failed {
-            let Some((best_idx, _)) =
-                survived
-                    .iter()
-                    .enumerate()
-                    .min_by(|&(ai, (ah, _)), &(bi, (bh, _))| {
-                        aabb_dist_sq_dvec3(ah.aabb, sliver.aabb)
-                            .total_cmp(&aabb_dist_sq_dvec3(bh.aabb, sliver.aabb))
-                            .then(ai.cmp(&bi))
-                    })
-            else {
-                continue;
-            };
-            let combined_mesh = merge_two_indexed(&survived[best_idx].0.mesh, &sliver.mesh);
-            if let Some(merged) = MeshPart::build(
+            let mut order: Vec<(u64, usize)> = survived
+                .iter()
+                .enumerate()
+                .map(|(idx, (part, _))| (aabb_dist_sq_dvec3(part.aabb, sliver.aabb).to_bits(), idx))
+                .collect();
+            order.sort_unstable();
+
+            let mut absorbed = false;
+            for (_, idx) in order {
+                let combined_mesh = merge_two_indexed(&survived[idx].0.mesh, &sliver.mesh);
+                if let Some(merged) = MeshPart::build_with_aabb_fallback(
+                    combined_mesh,
+                    survived[idx].0.depth,
+                    global_diag,
+                    EXACT_SAMPLE_BUDGET,
+                    192,
+                    true,
+                ) && let Ok(hull) = cook_mesh_part(&merged, center, params)
+                {
+                    survived[idx] = (merged, hull);
+                    absorbed = true;
+                    break;
+                }
+            }
+            if !absorbed {
+                unabsorbed.push(sliver);
+            }
+        }
+        if !unabsorbed.is_empty() {
+            // Last-resort whole-mesh union so no uncookable sliver is ever silently dropped.
+            let mut all_meshes = survived.into_iter().map(|(p, _)| p.mesh);
+            let mut combined_mesh = all_meshes.next().ok_or(DegenerateShape)?;
+            for m in all_meshes {
+                combined_mesh = merge_two_indexed(&combined_mesh, &m);
+            }
+            for sliver in unabsorbed {
+                combined_mesh = merge_two_indexed(&combined_mesh, &sliver.mesh);
+            }
+            let combined = MeshPart::build_with_aabb_fallback(
                 combined_mesh,
-                survived[best_idx].0.depth,
+                0,
                 global_diag,
                 EXACT_SAMPLE_BUDGET,
                 192,
                 true,
-            ) && let Ok(hull) = cook_mesh_part(&merged, center, params)
-            {
-                survived[best_idx] = (merged, hull);
-            }
+            )
+            .ok_or(DegenerateShape)?;
+            let hull = cook_mesh_part(&combined, center, params)?;
+            survived = vec![(combined, hull)];
         }
+    }
+
+    // Hard budget invariant: never return `Ok` with more hulls than requested.
+    if survived.len() > params.max_convex_hulls {
+        return Err(DegenerateShape);
     }
 
     // Canonical local-space ordering: invariant to input permutation, winding, and translation!
@@ -2977,6 +3587,57 @@ pub(crate) fn decompose(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use baryx_foundation::math::sin_cos;
+
+    fn unit_cube_indexed() -> IndexedMesh {
+        let verts = vec![
+            DVec3::new(0.0, 0.0, 0.0),
+            DVec3::new(1.0, 0.0, 0.0),
+            DVec3::new(0.0, 1.0, 0.0),
+            DVec3::new(1.0, 1.0, 0.0),
+            DVec3::new(0.0, 0.0, 1.0),
+            DVec3::new(1.0, 0.0, 1.0),
+            DVec3::new(0.0, 1.0, 1.0),
+            DVec3::new(1.0, 1.0, 1.0),
+        ];
+        let mut tris = Vec::new();
+        for [a, b, c, d] in [
+            [0u32, 4, 6, 2],
+            [1, 3, 7, 5],
+            [0, 1, 5, 4],
+            [2, 6, 7, 3],
+            [0, 2, 3, 1],
+            [4, 5, 7, 6],
+        ] {
+            tris.push([a, b, c]);
+            tris.push([a, c, d]);
+        }
+        IndexedMesh::compact(&verts, &tris)
+    }
+
+    fn assert_watertight_manifold(mesh: &IndexedMesh) {
+        let mut edges: BTreeMap<(u32, u32), u32> = BTreeMap::new();
+        for &[a, b, c] in &mesh.tris {
+            assert!(a != b && b != c && c != a);
+            for (u, v) in [(a, b), (b, c), (c, a)] {
+                let key = if u < v { (u, v) } else { (v, u) };
+                *edges.entry(key).or_insert(0) += 1;
+            }
+        }
+        assert!(!edges.is_empty());
+        for (&edge, &uses) in &edges {
+            assert_eq!(uses, 2, "edge {edge:?} used {uses} times (expected 2)");
+        }
+        // Also verify no duplicate vertex coordinates exist in `mesh.verts`.
+        for w in mesh.verts.windows(2) {
+            assert!(
+                compare_dvec3(&w[0], &w[1]).is_lt(),
+                "duplicate or unsorted vertex: {:?} vs {:?}",
+                w[0],
+                w[1]
+            );
+        }
+    }
 
     #[test]
     fn morton_expand_bits_8_is_exact_for_all_bits() {
@@ -2992,5 +3653,295 @@ mod tests {
             let y = cbrt_f64(r * r * r);
             assert!(abs_f64(y - r) <= 1.0e-12 * max_f64(r, 1.0));
         }
+    }
+
+    #[test]
+    fn finding2_clip_preserves_1mm_bridge_triangles() {
+        // Two 1 m boxes connected by a 1 mm x 1 mm x 20 mm bridge spanning x in [0.49, 0.51].
+        let mut verts = Vec::new();
+        let mut tris = Vec::new();
+        let mut add_box = |lo: DVec3, hi: DVec3| {
+            let base = verts.len() as u32;
+            for i in 0..8 {
+                verts.push(DVec3::new(
+                    if i & 1 == 0 { lo.x } else { hi.x },
+                    if i & 2 == 0 { lo.y } else { hi.y },
+                    if i & 4 == 0 { lo.z } else { hi.z },
+                ));
+            }
+            for [a, b, c, d] in [
+                [0u32, 4, 6, 2],
+                [1, 3, 7, 5],
+                [0, 1, 5, 4],
+                [2, 6, 7, 3],
+                [0, 2, 3, 1],
+                [4, 5, 7, 6],
+            ] {
+                tris.push([base + a, base + b, base + c]);
+                tris.push([base + a, base + c, base + d]);
+            }
+        };
+        add_box(DVec3::new(0.0, 0.0, 0.0), DVec3::new(0.49, 1.0, 1.0));
+        add_box(DVec3::new(0.51, 0.0, 0.0), DVec3::new(1.0, 1.0, 1.0));
+        // 1 mm x 1 mm cross-section bridge with 1 mm x 1 mm cap triangles on x = 0.4995..0.5005.
+        add_box(DVec3::new(0.499, 0.5, 0.5), DVec3::new(0.501, 0.501, 0.501));
+
+        let (dedup, remap) = dedup_exact_dvec3_points(&verts);
+        let mapped: Vec<[u32; 3]> = tris
+            .iter()
+            .map(|&[a, b, c]| [remap[a as usize], remap[b as usize], remap[c as usize]])
+            .collect();
+        let mesh = IndexedMesh::compact(&dedup, &mapped);
+
+        // Cut right across the 1 mm x 1 mm bridge at x = 0.500 (so clipped bridge triangles have
+        // area 0.5 * 0.001 * 0.001 = 5e-7 m^2, tri_area_sq = 2.5e-13 << 1e-12!).
+        let (neg, pos) = clip_and_split_indexed(&mesh, DVec3::X, 0.5, 1.0, true)
+            .expect("cut through 1mm bridge must succeed");
+        let neg_bridge = neg.iter().any(|m| {
+            let (lo, hi) = m.aabb();
+            lo.x >= 0.498 && hi.x <= 0.5001
+        });
+        let pos_bridge = pos.iter().any(|m| {
+            let (lo, hi) = m.aabb();
+            lo.x >= 0.4999 && hi.x <= 0.502
+        });
+        assert!(
+            neg_bridge && pos_bridge,
+            "1 mm x 1 mm bridge triangles must survive clipping on both sides"
+        );
+    }
+
+    #[test]
+    fn finding5_cut_through_existing_vertices_and_edges_stays_watertight() {
+        let cube = unit_cube_indexed();
+        assert_watertight_manifold(&cube);
+        let orig_vol = closed_manifold_volume_indexed(&cube).expect("cube is closed");
+        assert!(abs_f64(orig_vol - 1.0) <= 1.0e-12);
+
+        // Diagonal plane `x - y = 0` passes directly through 4 existing cube corners and 2 edges!
+        let normal = DVec3::new(FRAC_1_SQRT_2, -FRAC_1_SQRT_2, 0.0);
+        let (neg, pos) = clip_and_split_indexed(&cube, normal, 0.0, 1.0, true)
+            .expect("diagonal cut through existing edges must succeed");
+        assert_eq!(neg.len(), 1);
+        assert_eq!(pos.len(), 1);
+        assert_watertight_manifold(&neg[0]);
+        assert_watertight_manifold(&pos[0]);
+
+        let vn = closed_manifold_volume_indexed(&neg[0]).expect("neg half closed");
+        let vp = closed_manifold_volume_indexed(&pos[0]).expect("pos half closed");
+        assert!(abs_f64(vn - 0.5) <= 1.0e-12, "neg vol={vn}");
+        assert!(abs_f64(vp - 0.5) <= 1.0e-12, "pos vol={vp}");
+    }
+
+    #[test]
+    fn finding6_ear_clip_high_tessellation_convex_and_annular_loops() {
+        // 1. Smooth convex 360-gon (M = 360): O(M) clipping and exact area.
+        let m_convex = 360usize;
+        let mut pts2 = Vec::with_capacity(m_convex);
+        let mut verts = Vec::with_capacity(m_convex);
+        let mut gids = Vec::with_capacity(m_convex);
+        for i in 0..m_convex {
+            let ang = (core::f32::consts::TAU * i as f32) / m_convex as f32;
+            let (s, c) = sin_cos(ang);
+            let x = f64::from(c);
+            let y = f64::from(s);
+            pts2.push([x, y]);
+            verts.push(DVec3::new(x, y, 0.0));
+            gids.push(i as u32);
+        }
+        let ring: Vec<usize> = (0..m_convex).collect();
+        let expected_area = poly_signed_area(&ring, &pts2);
+        let mut out_tris = Vec::new();
+        ear_clip_indexed(ring, &pts2, &gids, &verts, 2.0, &mut out_tris);
+        assert_eq!(out_tris.len(), m_convex - 2);
+        let tri_area: f64 = out_tris
+            .iter()
+            .map(|&[a, b, c]| {
+                sqrt_f64(tri_area_sq(
+                    verts[a as usize],
+                    verts[b as usize],
+                    verts[c as usize],
+                ))
+            })
+            .sum();
+        assert!(
+            abs_f64(tri_area - expected_area) <= 1.0e-9,
+            "convex 360-gon area mismatch: {tri_area} vs {expected_area}"
+        );
+
+        // 2. Smooth annular ring with hole (outer 320-gon + inner 120-gon -> 442 bridged verts).
+        let m_out = 320usize;
+        let m_in = 120usize;
+        let mut a_pts2 = Vec::with_capacity(m_out + m_in);
+        let mut a_verts = Vec::with_capacity(m_out + m_in);
+        let mut a_gids = Vec::with_capacity(m_out + m_in);
+        for i in 0..m_out {
+            let ang = (core::f32::consts::TAU * i as f32) / m_out as f32;
+            let (s, c) = sin_cos(ang);
+            let (x, y) = (2.0 * f64::from(c), 2.0 * f64::from(s));
+            a_pts2.push([x, y]);
+            a_verts.push(DVec3::new(x, y, 0.0));
+            a_gids.push(i as u32);
+        }
+        for i in 0..m_in {
+            let ang = (core::f32::consts::TAU * i as f32) / m_in as f32;
+            let (s, c) = sin_cos(ang);
+            let (x, y) = (1.0 * f64::from(c), 1.0 * f64::from(s));
+            a_pts2.push([x, y]);
+            a_verts.push(DVec3::new(x, y, 0.0));
+            a_gids.push((m_out + i) as u32);
+        }
+        let mut outer: Vec<usize> = (0..m_out).collect();
+        let mut hole: Vec<usize> = (m_out..m_out + m_in).collect();
+        let expected_annulus = poly_signed_area(&outer, &a_pts2) - poly_signed_area(&hole, &a_pts2);
+        hole.reverse(); // CW hole for bridging
+        assert!(bridge_hole(&mut outer, &hole, &a_pts2, 4.0));
+        let mut ann_tris = Vec::new();
+        ear_clip_indexed(outer, &a_pts2, &a_gids, &a_verts, 4.0, &mut ann_tris);
+        assert_eq!(ann_tris.len(), m_out + m_in);
+        let ann_area: f64 = ann_tris
+            .iter()
+            .map(|&[a, b, c]| {
+                sqrt_f64(tri_area_sq(
+                    a_verts[a as usize],
+                    a_verts[b as usize],
+                    a_verts[c as usize],
+                ))
+            })
+            .sum();
+        assert!(
+            abs_f64(ann_area - expected_annulus) <= 1.0e-8,
+            "annulus 440-gon area mismatch: {ann_area} vs {expected_annulus}"
+        );
+    }
+
+    #[test]
+    fn finding7_f64_hull_remains_closed_manifold_on_dense_sphere() {
+        let mut pts = Vec::new();
+        for i in 0..16 {
+            let theta = (core::f32::consts::PI * (i as f32 + 0.5)) / 16.0;
+            let (st, ct) = sin_cos(theta);
+            for j in 0..24 {
+                let phi = (core::f32::consts::TAU * j as f32) / 24.0;
+                let (sp, cp) = sin_cos(phi);
+                pts.push(canonical_dvec3(DVec3::new(
+                    f64::from(st * cp),
+                    f64::from(st * sp),
+                    f64::from(ct),
+                )));
+            }
+        }
+        pts.sort_unstable_by(compare_dvec3);
+        pts.dedup();
+        let hull = F64Hull::from_unique_sorted(&pts, 128).expect("sphere hull must build");
+        assert!(hull.volume > 3.5 && hull.volume < 4.3);
+
+        // Verify closed manifold topology: every undirected edge belongs to exactly 2 faces.
+        let mut edge_counts: BTreeMap<([u64; 3], [u64; 3]), u32> = BTreeMap::new();
+        let key_pt = |p: DVec3| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()];
+        for &[a, b, c] in &hull.faces {
+            for (u, v) in [(a, b), (b, c), (c, a)] {
+                let ku = key_pt(u);
+                let kv = key_pt(v);
+                let edge = if ku < kv { (ku, kv) } else { (kv, ku) };
+                *edge_counts.entry(edge).or_insert(0) += 1;
+            }
+        }
+        for &cnt in edge_counts.values() {
+            assert_eq!(cnt, 2, "F64Hull must be a closed manifold");
+        }
+    }
+
+    #[test]
+    fn finding8_cut_then_merge_cancels_internal_caps_and_stays_watertight() {
+        let cube = unit_cube_indexed();
+        // Test both an axis-aligned cut and a diagonal cut through existing vertices.
+        for (normal, offset) in [
+            (DVec3::X, 0.5),
+            (DVec3::new(FRAC_1_SQRT_2, -FRAC_1_SQRT_2, 0.0), 0.0),
+        ] {
+            let (neg, pos) =
+                clip_and_split_indexed(&cube, normal, offset, 1.0, true).expect("cut must succeed");
+            assert_eq!(neg.len(), 1);
+            assert_eq!(pos.len(), 1);
+            assert!(neg[0].is_cap.iter().any(|&c| c));
+            assert!(pos[0].is_cap.iter().any(|&c| c));
+            assert_watertight_manifold(&neg[0]);
+            assert_watertight_manifold(&pos[0]);
+
+            let remerged = merge_two_indexed(&neg[0], &pos[0]);
+            assert!(
+                remerged.is_cap.iter().all(|&c| !c),
+                "re-merged children must not retain internal cap faces"
+            );
+            assert_watertight_manifold(&remerged);
+            let vol = closed_manifold_volume_indexed(&remerged)
+                .expect("re-merged cube must remain a closed orientable manifold");
+            assert!(
+                abs_f64(vol - 1.0) <= 1.0e-12,
+                "re-merged cube volume {vol} != 1.0"
+            );
+        }
+    }
+
+    #[test]
+    fn finding9_multi_island_compaction_scales_linearly() {
+        // 1,500 disconnected tetrahedra (6,000 vertices) compacted via reusable CompactScratch.
+        let k = 1500usize;
+        let mut verts = Vec::with_capacity(k * 4);
+        let mut tris = Vec::with_capacity(k * 4);
+        for i in 0..k {
+            let base = verts.len() as u32;
+            let o = DVec3::new((i % 50) as f64 * 3.0, (i / 50) as f64 * 3.0, 0.0);
+            verts.push(o);
+            verts.push(o + DVec3::X);
+            verts.push(o + DVec3::Y);
+            verts.push(o + DVec3::Z);
+            for t in [[0, 1, 2], [0, 2, 3], [0, 3, 1], [1, 2, 3]] {
+                tris.push(([base + t[0], base + t[1], base + t[2]], false));
+            }
+        }
+        let comps = extract_indexed_components(&verts, &tris);
+        assert_eq!(comps.len(), k);
+        assert!(
+            comps
+                .iter()
+                .all(|c| c.verts.len() == 4 && c.tris.len() == 4)
+        );
+    }
+
+    #[test]
+    fn finding12_pair_concavity_reuses_scratch_buffers() {
+        let cube_a = unit_cube_indexed();
+        let cube_b = IndexedMesh {
+            verts: cube_a
+                .verts
+                .iter()
+                .map(|&v| v + DVec3::new(2.0, 0.0, 0.0))
+                .collect(),
+            tris: cube_a.tris.clone(),
+            is_cap: cube_a.is_cap.clone(),
+        };
+        let pa = MeshPart::build(cube_a, 0, 4.0, 24, 64, false).expect("part a");
+        let pb = MeshPart::build(cube_b, 0, 4.0, 24, 64, false).expect("part b");
+
+        let mut scratch = ConcavityScratch::default();
+        scratch.combined_pts.extend_from_slice(&pa.hull_verts);
+        scratch.combined_pts.extend_from_slice(&pb.hull_verts);
+        scratch.combined_pts.sort_unstable_by(compare_dvec3);
+        scratch.combined_pts.dedup();
+        let hull = F64Hull::from_unique_sorted(&scratch.combined_pts, 64).expect("pair hull");
+
+        let c1 = compute_pair_concavity(&pa, &pb, &hull, 4.0, 48, &mut scratch);
+        let cap_areas = scratch.areas.capacity();
+        let cap_samples = scratch.samples.capacity();
+        let cap_stack = scratch.bvh_stack.capacity();
+        assert!(cap_areas > 0 && cap_samples >= 48 && cap_stack > 0);
+
+        let c2 = compute_pair_concavity(&pa, &pb, &hull, 4.0, 48, &mut scratch);
+        assert_eq!(c1.to_bits(), c2.to_bits());
+        assert_eq!(scratch.areas.capacity(), cap_areas);
+        assert_eq!(scratch.samples.capacity(), cap_samples);
+        assert_eq!(scratch.bvh_stack.capacity(), cap_stack);
     }
 }

@@ -10,7 +10,7 @@ use baryx_foundation::{
     bvh::Ray3d,
     error::PhysicsError::*,
     hash::CanonicalHasher,
-    math::{DVec3, Transform3, Vec3, sin_cos},
+    math::{DVec3, Transform3, Vec3, max_f64, sin_cos},
     simd::SimdMode,
 };
 use baryx_geom3d::{
@@ -1229,4 +1229,326 @@ fn layer6_budget_and_hostile_inputs() {
             CapacityExceeded
         );
     }
+}
+
+// =============================================================================
+// LAYER 7: Cross-Audit P1/P2 Regression Suite
+// =============================================================================
+
+fn point_covered_by_any_hull(hulls: &[ConvexHull3d], p: Vec3, tol: f32) -> bool {
+    hulls
+        .iter()
+        .any(|h| h.planes().iter().all(|pl| pl.separation(p) <= tol))
+}
+
+#[test]
+fn audit_finding1_small_solid_next_to_far_solid_preserved() {
+    // 0.005-side cube near origin + unit cube at x = 1000: exact indexing must NOT weld
+    // away the small solid with a global extent-proportional weld tolerance.
+    let mut m = MeshFixture::default();
+    m.add_box([0.0, 0.0, 0.0], [0.005, 0.005, 0.005]);
+    m.add_box([1000.0, 0.0, 0.0], [1001.0, 1.0, 1.0]);
+
+    let params = VhacdParams {
+        mode: DecomposeMode::MeshCut,
+        max_convex_hulls: 4,
+        ..Default::default()
+    };
+    let out = decompose_mesh(&m.vertices, &m.triangles, &params).unwrap();
+    assert_valid_output(&out, &params);
+    assert_eq!(
+        out.hulls.len(),
+        2,
+        "both the 0.005-side cube and the far unit cube must survive as distinct hulls"
+    );
+    for &v in &m.vertices {
+        assert!(
+            point_covered_by_any_hull(&out.hulls, v, 1.0e-3),
+            "vertex {v:?} was dropped or uncovered by output hulls"
+        );
+    }
+    assert!(ray_hits_any_hull(
+        &out.hulls,
+        Vec3::new(0.0025, 0.0025, -1.0),
+        Vec3::Z,
+        2.0
+    ));
+    assert!(ray_hits_any_hull(
+        &out.hulls,
+        Vec3::new(1000.5, 0.5, -1.0),
+        Vec3::Z,
+        2.0
+    ));
+}
+
+#[test]
+fn audit_finding2_and_11_uniform_scaling_invariance_1x_vs_001x_and_1mm_bridge() {
+    // Uniform scaling invariance (1.0x vs 0.01x): thick L-bracket where 0.01x arms are 0.008 m
+    // (> MIN_SHAPE_THICKNESS_3D = 0.005 m). Removing `< 1.0` scale floors and fixing `tri_area_sq`
+    // dimensions yields matching hull count, relative volume, and concavity across 100x scale.
+    let mut base = MeshFixture::default();
+    base.add_box([0.0, 0.0, 0.0], [0.8, 4.0, 0.8]);
+    base.add_box([0.8, 0.0, 0.0], [4.0, 0.8, 0.8]);
+
+    let scale = 0.01_f32;
+    let scaled_verts: Vec<Vec3> = base.vertices.iter().map(|&v| v * scale).collect();
+
+    let params = VhacdParams {
+        mode: DecomposeMode::MeshCut,
+        max_convex_hulls: 8,
+        hausdorff_threshold: 0.03,
+        ..Default::default()
+    };
+    let out_1x = decompose_mesh(&base.vertices, &base.triangles, &params).unwrap();
+    let out_001x = decompose_mesh(&scaled_verts, &base.triangles, &params).unwrap();
+    assert_valid_output(&out_1x, &params);
+    assert_valid_output(&out_001x, &params);
+
+    assert_eq!(
+        out_1x.hulls.len(),
+        out_001x.hulls.len(),
+        "hull count diverged between 1.0x ({}) and 0.01x ({})",
+        out_1x.hulls.len(),
+        out_001x.hulls.len()
+    );
+    let expected_vol = out_1x.total_volume * (scale as f64).powi(3);
+    let rel_err = (out_001x.total_volume - expected_vol).abs() / max_f64(expected_vol, 1.0e-18);
+    assert!(
+        rel_err <= 1.0e-4,
+        "0.01x scaled volume mismatch: got {}, expected {expected_vol} (rel_err={rel_err})",
+        out_001x.total_volume
+    );
+    assert!(
+        (out_1x.total_concavity - out_001x.total_concavity).abs() <= 1.0e-4,
+        "concavity diverged between 1.0x ({}) and 0.01x ({})",
+        out_1x.total_concavity,
+        out_001x.total_concavity
+    );
+
+    // 1 mm x 1 mm connecting bridge between two blocks stays covered through decomposition.
+    let mut bridged = MeshFixture::default();
+    bridged.add_box([0.0, 0.0, 0.0], [0.499, 0.5, 0.5]);
+    bridged.add_box([0.501, 0.0, 0.0], [1.0, 0.5, 0.5]);
+    bridged.add_box([0.499, 0.25, 0.25], [0.501, 0.251, 0.251]);
+    let bridge_params = VhacdParams {
+        mode: DecomposeMode::MeshCut,
+        max_convex_hulls: 4,
+        hausdorff_threshold: 0.02,
+        ..Default::default()
+    };
+    let out_bridge = decompose_mesh(&bridged.vertices, &bridged.triangles, &bridge_params).unwrap();
+    assert_valid_output(&out_bridge, &bridge_params);
+    for &v in &bridged.vertices {
+        assert!(
+            point_covered_by_any_hull(&out_bridge.hulls, v, 2.0e-3),
+            "1 mm bridge mesh vertex {v:?} uncovered"
+        );
+    }
+}
+
+#[test]
+fn audit_finding3_unbuildable_triangle_absorbed_not_dropped() {
+    // Unit tetrahedron + separate non-zero triangle at z = 2.
+    let verts = [
+        Vec3::new(0.0, 0.0, 0.0),
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+        Vec3::new(0.0, 0.0, 2.0),
+        Vec3::new(1.0, 0.0, 2.0),
+        Vec3::new(0.0, 1.0, 2.0),
+    ];
+    let tris = [[0, 1, 2], [0, 2, 3], [0, 3, 1], [1, 2, 3], [4, 5, 6]];
+
+    for max_hulls in [1usize, 4] {
+        let params = VhacdParams {
+            mode: DecomposeMode::MeshCut,
+            max_convex_hulls: max_hulls,
+            ..Default::default()
+        };
+        let out = decompose_mesh(&verts, &tris, &params).unwrap();
+        assert_valid_output(&out, &params);
+        if max_hulls == 1 {
+            assert_eq!(out.hulls.len(), 1);
+        }
+        for &v in &verts {
+            assert!(
+                point_covered_by_any_hull(&out.hulls, v, 1.0e-3),
+                "max_hulls={max_hulls}: vertex {v:?} was silently dropped!"
+            );
+        }
+    }
+
+    // Purely flat tilted triangle (non-zero 3D AABB, zero 3D volume) must return DegenerateShape.
+    let flat_v = [
+        Vec3::new(0.0, 0.0, 0.0),
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(0.0, 1.0, 1.0),
+    ];
+    assert_eq!(
+        decompose_mesh(
+            &flat_v,
+            &[[0, 1, 2]],
+            &VhacdParams {
+                mode: DecomposeMode::MeshCut,
+                ..Default::default()
+            }
+        )
+        .unwrap_err(),
+        DegenerateShape
+    );
+}
+
+#[test]
+fn audit_finding4_extreme_aspect_forced_merge_respects_max_convex_hulls() {
+    // Exact Codex counterexample: two identical tetrahedra at x = -500_000 and +500_000
+    // with max_convex_hulls = 1 where combined aspect ratio exceeds 1e6:1.
+    let base_tet = [
+        Vec3::new(0.0, 0.0, 0.0),
+        Vec3::new(20.0, 0.75, 0.75),
+        Vec3::new(40.0, 0.75, 0.0),
+        Vec3::new(60.0, 0.0, 0.75),
+    ];
+    let mut verts = Vec::with_capacity(8);
+    let mut tris = Vec::with_capacity(8);
+    for shift_x in [-500_000.0_f32, 500_000.0_f32] {
+        let base = verts.len() as u32;
+        for v in base_tet {
+            verts.push(v + Vec3::new(shift_x, 0.0, 0.0));
+        }
+        tris.extend([
+            [base, base + 1, base + 2],
+            [base, base + 2, base + 3],
+            [base, base + 3, base + 1],
+            [base + 1, base + 2, base + 3],
+        ]);
+    }
+
+    let params = VhacdParams {
+        mode: DecomposeMode::MeshCut,
+        max_convex_hulls: 1,
+        ..Default::default()
+    };
+    let out = decompose_mesh(&verts, &tris, &params).unwrap();
+    assert_valid_output(&out, &params);
+    assert_eq!(out.hulls.len(), 1);
+    for &v in &verts {
+        assert!(
+            point_covered_by_any_hull(&out.hulls, v, 1.0),
+            "vertex {v:?} uncovered by forced-merge hull"
+        );
+    }
+}
+
+#[test]
+fn audit_finding10_mid_mcts_cooperative_cancellation() {
+    // With max_convex_hulls = 2 and max_recursion_depth = 1, only ONE MCTS cut can run.
+    // Cancelling on the 3rd Split callback triggers inside `mcts_select_cut` itself!
+    struct MidMctsCancelObserver {
+        split_calls: usize,
+        reached_post_split: bool,
+        events: Vec<(f32, VhacdStage)>,
+    }
+    impl VhacdObserver for MidMctsCancelObserver {
+        fn on_progress(&mut self, fraction: f32, stage: VhacdStage) -> bool {
+            self.events.push((fraction, stage));
+            if matches!(stage, VhacdStage::Merge | VhacdStage::Cook) {
+                self.reached_post_split = true;
+            }
+            if stage == VhacdStage::Split {
+                self.split_calls += 1;
+                if self.split_calls >= 3 {
+                    return false;
+                }
+            }
+            true
+        }
+    }
+
+    let torus = build_torus(2.0, 0.65, 20, 12);
+    let params = VhacdParams {
+        mode: DecomposeMode::MeshCut,
+        max_convex_hulls: 2,
+        max_recursion_depth: 1,
+        mcts_iterations: 256,
+        hausdorff_threshold: 0.01,
+        ..Default::default()
+    };
+    let mut obs = MidMctsCancelObserver {
+        split_calls: 0,
+        reached_post_split: false,
+        events: Vec::new(),
+    };
+    let res =
+        decompose_mesh_with_observer(&torus.vertices, &torus.triangles, &params, &mut obs).unwrap();
+    assert!(res.is_none(), "mid-MCTS cancellation must return Ok(None)");
+    assert_eq!(obs.split_calls, 3);
+    assert!(
+        !obs.reached_post_split,
+        "cancellation must abort inside MCTS before reaching Merge/Cook"
+    );
+    for w in obs.events.windows(2) {
+        assert!(w[0].0 <= w[1].0, "progress must remain monotonic");
+    }
+}
+
+#[test]
+fn audit_finding11_sanitizer_extreme_outlier_and_zero_tol_t_junction() {
+    // 1. Extreme-coordinate outlier (`+/- 1e25`) must adapt grid cell size and avoid O(N^2)
+    // bucket collapse while still welding nearby pairs cleanly.
+    let mut verts = Vec::with_capacity(2004);
+    for i in 0..1000 {
+        let x = i as f32 * 0.01;
+        verts.push(Vec3::new(x, 0.0, 0.0));
+        verts.push(Vec3::new(x + 1.0e-5, 0.0, 0.0)); // welds with previous!
+    }
+    verts.push(Vec3::new(-1.0e25, 0.0, 0.0));
+    verts.push(Vec3::new(1.0e25, 0.0, 0.0));
+    let params = SanitizeParams {
+        weld_tolerance: 1.0e-4,
+        min_triangle_area: 0.0,
+        t_junction_tolerance: 0.0,
+        remove_duplicate_faces: true,
+    };
+    let (out_v, _, diag) = sanitize_mesh(&verts, &[], &params).unwrap();
+    assert_eq!(diag.welded_vertices, 1000);
+    assert_eq!(out_v.len(), 1002);
+
+    // 2. Zero-tolerance T-junction check detects exact collinear interior vertices (including
+    // non-dyadic t = 1/7!) while excluding off-edge vertices and endpoint coincidences.
+    let tj_verts = vec![
+        Vec3::new(0.0, 0.0, 0.0),    // 0
+        Vec3::new(7.0, 0.0, 0.0),    // 1
+        Vec3::new(0.0, 2.0, 0.0),    // 2
+        Vec3::new(1.0, 0.0, 0.0),    // 3: exact collinear at t = 1/7 on edge (0, 1)!
+        Vec3::new(3.5, 0.0, 0.0),    // 4: exact midpoint at t = 1/2 on edge (0, 1)!
+        Vec3::new(2.0, -1.0, 0.0),   // 5
+        Vec3::new(5.0, 1.0e-4, 0.0), // 6: slightly off edge -> must NOT count at tol = 0.0!
+        Vec3::new(5.0, -1.0, 0.0),   // 7
+    ];
+    let tj_tris = vec![
+        [0, 1, 2], // creates edge (0, 1)
+        [3, 5, 4], // references interior vertices 3 and 4
+        [4, 7, 6], // references off-edge vertex 6
+    ];
+    let zero_tol_params = SanitizeParams {
+        weld_tolerance: 0.0,
+        min_triangle_area: 0.0,
+        t_junction_tolerance: 0.0,
+        remove_duplicate_faces: true,
+    };
+    let (_, _, tj_diag) = sanitize_mesh(&tj_verts, &tj_tris, &zero_tol_params).unwrap();
+    assert_eq!(
+        tj_diag.t_junction_count, 2,
+        "zero-tolerance T-junction check must detect exact vertices 3 and 4 on edge (0, 1)"
+    );
+    let loose_tol_params = SanitizeParams {
+        t_junction_tolerance: 2.0e-4,
+        ..zero_tol_params
+    };
+    let (_, _, tj_diag_loose) = sanitize_mesh(&tj_verts, &tj_tris, &loose_tol_params).unwrap();
+    assert_eq!(
+        tj_diag_loose.t_junction_count, 3,
+        "positive tolerance 2e-4 should additionally catch off-edge vertex 6 at y = 1e-4"
+    );
 }

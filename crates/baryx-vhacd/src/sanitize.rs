@@ -24,7 +24,13 @@ pub struct SanitizeParams {
     /// Defaults to `1.0e-10`.
     pub min_triangle_area: f32,
     /// Maximum point-to-segment distance for reporting T-junction candidates (`>= 0.0`).
-    /// Defaults to `1.0e-4`.
+    ///
+    /// A surviving vertex `p` is reported against an edge `(a, b)` when `p` projects strictly
+    /// into the open segment `0 < t < 1`, stays strictly farther than `t_junction_tolerance`
+    /// from both endpoints `a` and `b` (edges of length `<= 2 * t_junction_tolerance` are
+    /// therefore excluded), and lies within `t_junction_tolerance` of the segment.
+    /// When set to `0.0`, exact collinear vertices strictly inside the open segment `(a, b)`
+    /// are still detected. Defaults to `1.0e-4`.
     pub t_junction_tolerance: f32,
     /// Remove duplicate triangles sharing the same canonical vertex set. Defaults to `true`.
     pub remove_duplicate_faces: bool,
@@ -81,8 +87,10 @@ pub struct MeshDiagnostics {
     pub boundary_edges: usize,
     /// Number of undirected edges referenced by more than 2 surviving triangles.
     pub non_manifold_edges: usize,
-    /// Number of `(edge, vertex)` T-junction candidates where a surviving vertex lies
-    /// strictly inside another surviving edge within `t_junction_tolerance`.
+    /// Number of `(edge, vertex)` T-junction candidates where a surviving vertex projects
+    /// strictly inside another surviving edge (`0 < t < 1`), stays strictly farther than
+    /// `t_junction_tolerance` from both endpoints, and lies within `t_junction_tolerance` of
+    /// the edge (including exact collinear interior vertices when `t_junction_tolerance == 0.0`).
     pub t_junction_count: usize,
 }
 
@@ -142,13 +150,24 @@ fn weld_vertices(vertices: &[Vec3], tol: f32) -> (Vec<Vec3>, Vec<u32>, usize) {
 
     let tol_f64 = tol as f64;
     let tol_sq = tol_f64 * tol_f64;
-    let cell_size = max_f64(tol_f64, 1.0e-12);
-    let inv_cell = 1.0 / cell_size;
 
     let mut min_p = DVec3::splat(f64::MAX);
+    let mut max_p = DVec3::splat(f64::MIN);
     for &p in &clean {
-        min_p = min_p.min(DVec3::from(p));
+        let dp = DVec3::from(p);
+        min_p = min_p.min(dp);
+        max_p = max_p.max(dp);
     }
+    let span = max_p - min_p;
+    let max_span = max_f64(span.x, max_f64(span.y, span.z));
+    const MAX_GRID_CELLS: f64 = 4.0e15;
+    let mut cell_size = max_f64(tol_f64, 1.0e-12);
+    if !max_span.is_finite() {
+        cell_size = max_f64(cell_size, 1.0e30);
+    } else if max_span / cell_size > MAX_GRID_CELLS {
+        cell_size = max_span / MAX_GRID_CELLS;
+    }
+    let inv_cell = 1.0 / cell_size;
 
     let cell_of = |p: DVec3| -> [i64; 3] {
         let d = (p - min_p) * inv_cell;
@@ -170,7 +189,15 @@ fn weld_vertices(vertices: &[Vec3], tol: f32) -> (Vec<Vec3>, Vec<u32>, usize) {
                 for dz in -1..=1 {
                     let key = [c[0] + dx, c[1] + dy, c[2] + dz];
                     if let Some(bucket) = grid.get(&key) {
-                        for &rep_id in bucket {
+                        // `order` visits points in non-decreasing `x`, so every bucket's
+                        // representatives are sorted by `x` ascending. Walking in reverse
+                        // lets us stop as soon as `p.x - rep.x > tol`, preventing O(N^2)
+                        // bucket scans even when extreme outliers enlarge `cell_size`.
+                        for &rep_id in bucket.iter().rev() {
+                            let dx_coord = p.x - reps[rep_id].x;
+                            if dx_coord * dx_coord > tol_sq {
+                                break;
+                            }
                             let d2 = (p - reps[rep_id]).length_squared();
                             if d2 <= tol_sq {
                                 let replace = match best_rep {
@@ -357,16 +384,23 @@ impl PointBvh {
                         continue;
                     }
                     let ap = p - a;
-                    let t = ap.dot(ab) / len_sq;
-                    if t <= 0.0 || t >= 1.0 {
+                    let dot = ap.dot(ab);
+                    if dot <= 0.0 || dot >= len_sq {
                         continue;
                     }
                     if ap.length_squared() <= tol_sq || (p - b).length_squared() <= tol_sq {
                         continue;
                     }
-                    let proj = a + ab * t;
-                    if (p - proj).length_squared() <= tol_sq {
-                        found += 1;
+                    if tol == 0.0 {
+                        if ap.cross(ab).length_squared() == 0.0 {
+                            found += 1;
+                        }
+                    } else {
+                        let t = dot / len_sq;
+                        let proj = a + ab * t;
+                        if (p - proj).length_squared() <= tol_sq {
+                            found += 1;
+                        }
                     }
                 }
             } else {
@@ -492,8 +526,9 @@ pub fn sanitize_mesh(
         }
     }
 
-    // Detect T-junctions using a deterministic vertex BVH.
-    if params.t_junction_tolerance > 0.0 && !edge_uses.is_empty() && out_verts.len() >= 3 {
+    // Detect T-junctions using a deterministic vertex BVH (including exact collinear
+    // open-interval vertices when `t_junction_tolerance == 0.0`).
+    if !edge_uses.is_empty() && out_verts.len() >= 3 {
         let bvh = PointBvh::build(&out_verts);
         let tol = params.t_junction_tolerance as f64;
         let mut stack = Vec::with_capacity(32);
