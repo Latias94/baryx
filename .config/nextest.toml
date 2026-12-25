@@ -4,10 +4,17 @@ max-threads = 1
 [test-groups.soak]
 max-threads = 2
 
+[test-groups.torture]
+max-threads = 2
+
 [profile.default]
 retries = 0
 fail-fast = true
 slow-timeout = { period = "30s", terminate-after = 4 }
+
+[[profile.default.overrides]]
+filter = 'test(/worker_parity|combined_arms/)'
+test-group = 'torture'
 
 [[profile.default.overrides]]
 filter = 'test(/soak|fuzz_long/)'
@@ -18,9 +25,18 @@ slow-timeout = { period = "60s", terminate-after = 5 }
 default-filter = 'not test(/soak|fuzz_long|repro_wasm/)'
 slow-timeout = { period = "15s", terminate-after = 3 }
 
+[[profile.fast.overrides]]
+filter = 'test(/worker_parity|combined_arms/)'
+test-group = 'torture'
+slow-timeout = { period = "30s", terminate-after = 3 }
+
 [profile.ci]
 fail-fast = false
 slow-timeout = { period = "45s", terminate-after = 4 }
+
+[[profile.ci.overrides]]
+filter = 'test(/worker_parity|combined_arms/)'
+test-group = 'torture'
 
 [[profile.ci.overrides]]
 filter = 'test(/soak|fuzz_long/)'
