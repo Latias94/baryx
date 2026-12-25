@@ -1,0 +1,49 @@
+---
+title: "快速入门 · 3D"
+description: "基于盒体半尺寸搭建堆叠结构，并观察每个物理步发布的位姿变更流。"
+---
+import Preview from '../../../../components/Preview.astro';
+
+基于盒体半尺寸搭建堆叠结构，并观察每个物理步发布的位姿变更。
+
+<Preview name="pyramid-3d" flow="堆叠立方体|接触求解|读取变更" />
+
+## 规划堆叠参数
+
+| 参数 | 数值 | 原因 |
+| --- | --- | --- |
+| 半尺寸（half-extents） | 各轴 0.5 m | 构成边长 1 m 的单位立方体 |
+| 层间距 | 1 m | 相邻立方体表面恰好相贴 |
+| 子步数（substeps） | 默认为 4 | 增高堆叠前建议从此默认值起步 |
+
+## 模拟五层堆叠
+
+1. 启用 `3d` 特性，将地面上表面放在高度 0 处。
+2. 将每个立方体的中心置于对应层底面上方 0.5 m 处。若把首层中心放在 0 处，会导致初始深度穿模。
+3. 运行程序，对比位姿变更流首帧与末帧的输出。
+
+```rust
+use baryx::d3::*;
+
+fn main() -> Result<(), PhysicsError> {
+    let mut w = World3d::new();
+    let floor = w.create_body(BodyDesc3d::static_at(-Vec3::Y * 0.25))?;
+    let slab = Box3d::try_new(Vec3::new(4., 0.25, 4.))?;
+    w.attach_shape(floor, ShapeDesc3d::new(Shape3d::Box(slab)))?;
+    for layer in 0..5 {
+        let center = Vec3::Y * (layer as f32 + 0.5);
+        let id = w.create_body(BodyDesc3d::dynamic_at(center))?;
+        let cube = Box3d::try_new(Vec3::splat(0.5))?;
+        w.attach_shape(id, ShapeDesc3d::new(Shape3d::Box(cube)))?;
+    }
+    for _ in 0..120 {
+        w.step(1. / 60.)?;
+        for m in w.moved_bodies() {
+            println!("{:?} at {:?}", m.body_id, m.pose.p);
+        }
+    }
+    Ok(())
+}
+```
+
+位姿变更流不再有输出，可能意味着整摞立方体已经进入休眠状态。可通过 `w.body_count()` 确认刚体数量，也可以前往[在线演练场](/baryx/zh-cn/showcase/playground/)对比 **3D 50-High Tower** 场景。

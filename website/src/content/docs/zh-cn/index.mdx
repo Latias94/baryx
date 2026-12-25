@@ -1,0 +1,25 @@
+---
+title: Baryx
+description: 用 Rust 构建确定性 2D 与 3D 物理模拟，并在浏览器中即时回溯与重放。
+template: splash
+---
+import Playground from '../../../components/Playground.astro';
+
+<div class="splash">
+  <div>
+    <p class="kicker">Baryx / Rust 物理引擎</p>
+    <h1>相同输入。<br/><em>相同物理。</em></h1>
+    <p class="intro">用 Rust 构建 2D 或 3D 物理世界。跨 CPU 架构推进模拟、回溯碰撞过程，并通过 BLAKE3 摘要校验每一次重放。</p>
+    <nav class="actions" aria-label="探索 Baryx">
+      <a href="/baryx/zh-cn/getting-started/installation/">快速开始 →</a>
+      <a href="/baryx/zh-cn/showcase/playground/">体验在线 WASM 演练场</a>
+      <a href="/baryx/api/baryx/">API 文档 ↗</a>
+    </nav>
+  </div>
+  <Playground mini />
+</div>
+<div class="features">
+  <a href="/baryx/zh-cn/simulation/worlds-and-stepping/"><span class="feature-id">01 / 模拟</span><strong>单一固定步长</strong>追踪刚体从创建、TGS Soft 接触求解到渲染变换的完整流程。</a>
+  <a href="/baryx/zh-cn/extensions/character-virtual/"><span class="feature-id">02 / 控制</span><strong>从阶梯到悬挂</strong>为角色提供移动平台，调校车辆轮胎，或驱动布娃娃趋向目标姿态。</a>
+  <a href="/baryx/zh-cn/determinism/rollback-snapshots/"><span class="feature-id">03 / 回溯</span><strong>重放延迟输入</strong>在快照间共享冷状态，并在纠偏后比对同一物理帧的状态。</a>
+</div>

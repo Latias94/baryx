@@ -1,0 +1,74 @@
+---
+title: "浮力与可破坏复合体"
+description: "使用 BuoyancySurface3d 施加平面静水浮力与阻力，并借助 MutableCompoundShape3d 动态剥离刚体子形状。"
+---
+import Preview from '../../../../components/Preview.astro';
+
+`BuoyancySurface3d` 可针对任意流体平面精确计算刚体的浸没体积与浮心位置，而 `MutableCompoundShape3d` 允许在运行中的刚体上直接新增、平移或剥离子碰撞体，无需销毁并重建整个实体。
+
+<Preview name="buoyancy-raft" flow="浸没体积|浮力与阻尼|剥离子部件" />
+
+## 静水浮力平面
+
+`BuoyancySurface3d` 是由宿主侧持有的值对象，用于表示当前物理世界坐标系下的流体平面。若通过 `shift_origin` 执行浮原点平移，请在同一物理步同步调用一次 `surface.shift_origin(delta)?`。
+
+| 字段 | 默认值 | 作用 |
+| --- | --- | --- |
+| `fluid_density` | 必填 | 流体密度，单位 kg/m³（淡水约为 `1000.0`） |
+| `fluid_velocity` | `Vec3::ZERO` | 世界空间下的水流速度，单位 m/s |
+| `linear_drag` | `0.0` | 施加在浮心处的无量纲线性阻力阻尼 |
+| `angular_drag` | `0.0` | 抑制流体中翻滚/偏航旋转的无量纲角阻力阻尼 |
+| `buoyancy_scale` | `1.0` | 浮力上推冲量的缩放倍率 |
+
+调用 `world.query_buoyancy(body, &surface)` 可在不改动速度的前提下查询 `submerged_volume`、`submerged_fraction` 与 `center_of_buoyancy`；在 `world.step(dt)` 之前调用 `world.apply_buoyancy_impulse(body, &surface, dt)` 则会施加静水浮力及能量有界的流体阻力。
+
+## 运行时可破坏复合体
+
+构造一份 `MutableCompoundShape3d` 描述符（或使用 `MutableCompoundShape3d::from_hulls` 直接由凸分解凸包组生成），通过 `world.attach_mutable_compound(body, &desc)?` 挂载到刚体后，即可在运行时动态变更各部件：
+
+- `world.add_compound_child(handle, child)`：挂载新的凸包或传感器子形状。
+- `world.remove_compound_child(handle, child_id)`：仅移除受损部件，原子重算质量与转动惯量，并唤醒周边邻近刚体。
+- `world.update_compound_child_transform(handle, child_id, tf)`：在不改变句柄的情况下移动部件的局部变换。
+- `world.compound_child_shape_id(handle, child_id)`：将子部件解析为普通 `ShapeId`，便于关联接触事件与射线检测结果。
+
+## 让木筏漂浮并剥离浮筒
+
+```rust
+use baryx::d3::*;
+
+fn main() -> Result<(), PhysicsError> {
+    let mut world = World3d::new();
+    let mut water = BuoyancySurface3d::try_new(Vec3::ZERO, Vec3::Y, 1000.0)?;
+    water.linear_drag = 2.0;
+    water.angular_drag = 2.5;
+
+    let mut compound = MutableCompoundShape3d::new();
+    let deck = Shape3d::Box(Box3d::try_new(Vec3::new(1.2, 0.14, 0.8))?);
+    let pontoon = Shape3d::Box(Box3d::try_new(Vec3::new(0.4, 0.22, 0.35))?);
+    compound.add_child(deck, Transform3::IDENTITY, 450.0)?;
+    compound.add_child(pontoon.clone(), Transform3 { p: Vec3::new(-1.0, -0.18, 0.0), q: Quat::IDENTITY }, 250.0)?;
+    let right_pontoon = compound.add_child(
+        pontoon,
+        Transform3 { p: Vec3::new(1.0, -0.18, 0.0), q: Quat::IDENTITY },
+        250.0,
+    )?;
+
+    let raft = world.create_body(BodyDesc3d::dynamic_at(Vec3::new(0.0, 0.5, 0.0)))?;
+    let handle = world.attach_mutable_compound(raft, &compound)?;
+
+    let dt = 1.0 / 60.0;
+    for tick in 0..120 {
+        if tick == 60 {
+            world.remove_compound_child(handle, right_pontoon)?;
+        }
+        world.apply_buoyancy_impulse(raft, &water, dt)?;
+        world.step(dt)?;
+    }
+
+    let result = world.query_buoyancy(raft, &water)?;
+    assert!(result.submerged_fraction > 0.1 && result.submerged_fraction < 0.9);
+    Ok(())
+}
+```
+
+对于双精度开放大世界（`f64-world`），可将 `BuoyancySurface3dF64` 与 `World3dF64` 配套使用。参见 [buoyancy_and_destruction.rs](https://github.com/Latias94/baryx/blob/main/examples/buoyancy_and_destruction.rs)，了解将剥离后的浮筒生成为独立漂浮碎片的完整场景。

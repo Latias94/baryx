@@ -1,0 +1,40 @@
+---
+title: "故障排查指南"
+description: "在调整全局求解器参数之前，先将异常现象复现并缩窄到单个碰撞对或单个物理孤岛。"
+---
+import Preview from '../../../../components/Preview.astro';
+
+在调整全局求解器参数之前，请先将异常现象精简为单个碰撞对或单个物理孤岛。
+
+<Preview name="pyramid-3d" flow="最小复现|单变量调整|量化漂移" />
+
+## 症状与测量项对照表
+
+| 异常现象 | 默认值或基准参考 | 首要排查项 |
+| --- | --- | --- |
+| 重物下陷或穿透 | 4 个子步 | 检查密度、物理单位与初始重叠；尝试在相同步频下提高至 8 个子步。 |
+| 堆叠体持续振荡 | 接触柔度 30 Hz，阻尼比 10 | 确认已恢复热启动（Warm Starting），并测量尾端漂移量。 |
+| 物理孤岛永不休眠 | 0.05 m/s、0.05 rad/s、0.5 s | 排查是否存在重复唤醒调用、持续发力的电机或支撑面微幅运动。 |
+| 胶囊体在接缝处卡住 | 间隙余量 0.02 m | 检查网格三角形绕序、共享顶点以及分块边界对齐情况。 |
+| 射线检测返回距离为零 | 实心体内部或边界上 | 检查 `started_inside` 标志，并在发射射线前排除所属自身刚体。 |
+| 场景查询漏检刚体 | 已发布查询树 | 场景修改后确认已调用 `sync_queries`，并核查传感器过滤设置。 |
+| 动态刚体不受重力影响 | 需要满足 `inv_mass > 0` | 至少挂载一个正密度实体碰撞形状（或调用 `set_body_mass_properties`）；仅含传感器或空挂载的动态刚体按设计质量为零。 |
+| 跨主机或回滚不同步 | 32 字节 `ExactInternal` BLAKE3 | 离线加载双端 `BARYXWLD` 数据帧，调用 `diff_world_state_3d` / `diff_world_state_2d` 定位首个 1-ULP 字段差异。 |
+| 意外的 CPU 尖峰 | `WorldStats` + `StepProfile` | 检查 `world.stats()`（`awake_dynamic_body_count`、`awake_island_count`、`contact_pair_count`）并配合 `set_profile_clock` 查看 `world.step_profile()`。 |
+
+## 验证大质量比堆叠
+
+1. 构建一个精简、可复现的最小场景，在相同步进区间内记录穿透深度、顶层刚体漂移与步进耗时。
+2. 捕获或重建完全一致的初始状态，每次仅修改一个参数。排查持续漂移时应暂时禁用休眠。
+3. 重新启用休眠并验证正式发布配置，同时评估增加子步数带来的性能开销。
+
+```rust
+use baryx::d3::*;
+
+fn diagnostic_world(substeps: u32) -> Result<World3d, PhysicsError> {
+    let config = SolverConfig { substeps, enable_sleeping: false, ..Default::default() };
+    World3d::try_with_config(-Vec3::Y * 9.81, config)
+}
+```
+
+B7 基准门禁分别针对 100:1 与 1,000:1 质量比设定了要求，其中后者允许显式配置最多 16 个子步。这些阈值对应特定的参考夹具，请务必使用项目自身的转动惯量、碰撞几何体与步长进行实测验证。详见[基准测试方法论](/baryx/zh-cn/benchmarks/overview/)。

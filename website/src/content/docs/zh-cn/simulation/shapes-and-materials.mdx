@@ -1,0 +1,60 @@
+---
+title: "形状与材质"
+description: "每个挂载的碰撞体都归属单一刚体并对应一份描述符。将多个碰撞体挂载到同一刚体即可构成复合刚体。"
+---
+import Preview from '../../../../components/Preview.astro';
+
+每个挂载的碰撞体都归属单一刚体并对应一份描述符。将多个碰撞体挂载到同一刚体即可构成复合刚体。
+
+<Preview name="tumbler-2d" flow="局部偏移|挂载碰撞体|复合刚体" />
+
+## 几何形状与接触响应
+
+2D 与 3D 均支持单刚体挂载多个形状：每个 `ShapeId` 唯一标识一个实例，并独立持有碰撞过滤、局部变换与材质参数。在 3D 中，还可以预先通过 **`MutableCompoundShape3d`**（`add_child`、`from_hulls`、`attach_mutable_compound`、`add_compound_child`、`remove_compound_child`、`update_compound_child_transform`）组装可动态编辑的多部件复合凸包，用于运行时破坏拆分或 VHACD 凸分解复合体——详见[浮力与可破坏复合体](/baryx/zh-cn/simulation/buoyancy-and-destruction/)。
+
+| 3D 形状 | 动态 / 静态 | 特性亮点 |
+| --- | --- | --- |
+| `Sphere3d`、`Box3d`、`Capsule3d`、`Cylinder3d` | 两者皆可 | 解析基础图元与高速 SAT 窄相检测 |
+| `TaperedCapsule3d` | 两者皆可 | 两端不等半径的锥形胶囊凸包（`try_new`、`try_vertical`），支持解析转动惯量 |
+| `ConvexHull3d` | 两者皆可 | 零 EPA 的 `FastSimdSat` 快速路径（`V, F, E <= 128`），超规模时自动回退至 `LargeGjkEpa` |
+| `HalfSpace3d` | 仅静态 | 无限大半空间平面（`normal.dot(p) <= offset`），不参与有限 BVH 树构建 |
+| `TriMesh3d`、`HeightField3d`、`VoxelGrid3d` | 仅静态 | 支持有效边的 QBVH4 三角网格、带孔洞地形高度场与 `4×4×4` 分块 BVH 体素世界 |
+| `ScaledShape3d` | 与子形状一致 | 烘焙缩放包装（在支持的地形/凸包上兼容带符号镜像翻转） |
+
+| 描述符字段 | 默认值 | 作用 |
+| --- | --- | --- |
+| `density` | 1 | 实体碰撞体据此计算质量与惯量 |
+| `friction` | 0.6 | 抑制切向滑移的摩擦系数 |
+| `restitution` | 0 | 超过速度阈值时的弹跳恢复系数 |
+| `rolling_resistance` | 0 | 抑制滚动的滚动阻力 |
+| `is_sensor` | false | 开启后作为触发器传感器，不产生接触冲量 |
+
+> **运行时修改材质与零质量动态刚体**：`World2d` 与 `World3d` 均支持原地调用 **`set_shape_material`**，在不淘汰活跃接触点、不触发虚假 `End`/`Begin` 事件抖动的前提下，动态调整摩擦、弹性、滚动阻力与传送带切向速度。若动态刚体未挂载实体碰撞体（或仅挂载 `density == 0` 的传感器，且未通过 `set_body_mass_properties` 显式覆写质量属性），则其质量为零，不会在重力下加速。
+
+## 组装双部件复合体
+
+1. 在目标质心处创建动态刚体；使用盒体半尺寸构造基础形状。
+2. 在资产构造阶段烘焙缩放。`ScaledShape3d::try_new` 会拒绝不支持的组合，请在插入几何前处理其错误。
+3. 在刚体局部坐标系中为各部件设置偏移并分别调参；调整密度后注意检查合成质心位置。
+
+```rust
+use baryx::d3::*;
+
+fn hull(w: &mut World3d) -> Result<BodyId, PhysicsError> {
+    let base = Shape3d::Box(Box3d::try_new(Vec3::splat(0.5))?);
+    let baked = ScaledShape3d::try_new(base, Vec3::new(1., 0.5, 2.))?;
+    let shape = Shape3d::Scaled(baked.into());
+    let body = w.create_body(BodyDesc3d::dynamic_at(Vec3::Y))?;
+    for x in [-0.6, 0.6] {
+        let mut part = ShapeDesc3d::new(shape.clone());
+        part.local_transform.p = Vec3::X * x;
+        part.friction = 0.8;
+        w.attach_shape(body, part)?;
+    }
+    Ok(body)
+}
+```
+
+## 地形、体素、有效边与背面策略
+
+对于不规则静态表面请使用 `TriMesh3d`，采样地形网格使用 `HeightField3d`，无限解析地面使用 `HalfSpace3d`，方块状 3D 占据网格则使用 **`VoxelGrid3d`**（内置 6 面内部面剔除、12 边共面缝隙抑制、可选逐体素 `u16` 材质 ID、`4×4×4` 分块 BVH4 加速，以及带符号 `ScaledShape3d` 镜像）。有效边（Active edges）机制可将外露边界和锐利特征棱与内部共面三角形接缝区分开来。在场景查询与角色控制器上，可通过 **`BackFaceMode`** 控制三角形单面或双面碰撞行为（`BackFaceMode::IgnoreBackFaces` 与 `BackFaceMode::CollideWithBackFaces`，2D 对应 `BackFaceMode2d`）。构建网格时请共享顶点索引并保持绕序一致——重复边界与裂缝仍可能钩住高速滑过的胶囊体。在接入[流式大世界地形](/baryx/zh-cn/determinism/large-worlds/)前，建议先用浅角度扫掠测试接缝平顺性。

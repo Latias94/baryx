@@ -15,6 +15,21 @@ import Playground from '../../../components/Playground.astro';
 
 The display shows the first 64 bits of the exact internal BLAKE3 digest. The WASM smoke test compares all 256 bits. The character and cloth scenes include controller state. Camera motion alone leaves physics unchanged.
 
+## View modes, presets & shortcuts
+
+Switch the **View** mode between **Solid** (shaded surfaces with crease outlines that dim automatically when overlays are active), **X-Ray** (translucent surfaces for inspecting internal joints and broadphase bounds), and **Wire** (wireframe edges). Toggle **Bodies** to hide rigid-body geometry while keeping diagnostic overlays visible.
+
+Use the five quick diagnostic presets—**Clean** (Solid + Motion colors), **Contacts** (Contacts + Impulses), **Islands** (color by Island ID), **Joints** (X-Ray + Limits + COM axes), and **Broadphase** (X-Ray + AABBs + BVH)—or mix individual overlay layers freely. The dynamic color legend below the viewport updates automatically to match the active **Color** mode and every enabled overlay.
+
+| Shortcut | Action |
+| --- | --- |
+| `Space` | Play / Pause simulation |
+| `S` / `.` | Step one fixed tick |
+| `R` | Reset the current scene |
+| `1` / `2` / `3` | Switch view mode: `Solid` / `X-Ray` / `Wire` |
+| `B` | Toggle `Bodies` geometry visibility |
+| `C` | Toggle between `Contacts` and `Clean` presets |
+
 ## What to watch
 
 | Scene | Experiment |

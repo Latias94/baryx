@@ -1,0 +1,93 @@
+---
+title: "调试绘制与运行时统计"
+description: "收集按状态着色的视锥裁剪调试几何体、零堆分配扩展叠加层，以及实时世界统计与耗时画像。"
+---
+import Preview from '../../../../components/Preview.astro';
+
+从 2D/3D 物理世界及玩法扩展中收集按语义着色、经视锥体裁剪的即时模式调试几何体，并读取零堆分配的模拟计数器与分阶段步进耗时画像。
+
+<Preview name="ecs_custom_scheduler" flow="着色与图元模式|视锥体裁剪|投影至像素" />
+
+## 选择图元模式、着色方案与诊断图层
+
+`DebugDrawFlags` 用于选择刚体渲染形态（`DebugShapeMode`）、着色调色板（`DebugColorMode`）以及各独立诊断图层。所有颜色均采用紧缩 RGBA 格式（`0xRRGGBBAA`）。
+
+| `DebugShapeMode` | 为 `bodies` / `sensors` 输出的图元 |
+| --- | --- |
+| `Wireframe` *（默认）* | 仅通过 `line()` 输出线框轮廓 |
+| `Solid` | 通过 `triangle()` 输出朝外逆时针（CCW）实心三角形，不输出形状线框 |
+| `SolidWithWireframe` | 同时输出实心三角形与线框轮廓（例如 X-Ray 透视或着色叠加描边） |
+
+| `DebugColorMode` | 刚体着色依据 |
+| --- | --- |
+| `MotionType` *（默认）* | 按静态、运动学、动态与禁用四类运动属性区分 |
+| `SleepState` | 区分活跃与休眠中的动态刚体 |
+| `Island` | 按物理孤岛分配确定性调色板，便于验证孤岛拆分与唤醒传播 |
+| `ShapeType` | 区分解析基本体、凸包、三角网格、高度场、体素与半空间 |
+
+| 图层开关 | 诊断内容 |
+| --- | --- |
+| `bodies`、`sensors` | 碰撞夹具线框和/或实心三角形（含镜像翻转的 `ScaledShape`）以及触发器体积 |
+| `center_of_mass`、`velocities` | 刚体质心三轴/十字标以及按比例缩放的线速度箭头 |
+| `joints`、`joint_limits` | 关节锚点连线，外加铰链圆弧、滑块轨道与 `SwingTwist` 椭圆摆动锥 |
+| `contacts`、`contact_impulses` | 接触流形见证点、法向量以及按冲量幅值缩放的反作用力向量 |
+| `graph_colors`、`articulations` | 32 色并行求解器图着色分配结果，以及 Featherstone 减坐标连杆骨骼与关节轴 |
+| `aabbs`、`bvh` | 宽相包围盒（AABB）与 4 路 BVH 层级节点 |
+
+## 复用接收器、边界裁剪与扩展叠加层
+
+1. 每帧复用同一个 `DebugDraw2d` / `DebugDraw3d` 接收器缓冲区，确保稳态调试叠加层收集零堆分配。实现 `triangle` 为可选项（默认空操作，方便纯线框接收器使用）；实现后，`DebugDraw3d::triangle` 会收到朝外逆时针（CCW）三角形（`(b - a).cross(c - a)`），`DebugDraw2d::triangle` 会收到逆时针 2D 填充三角形。
+2. 在大世界场景中，对 `World2dF64`、`World3d` 与 `World3dF64` 调用 `debug_draw_relative_to`（或 `debug_draw_relative_to_in_bounds(render_origin, Some(visible_aabb), flags, &mut sink)`），先扣除相机原点再窄化为 `f32`，并直接跳过视锥外的离屏刚体。
+3. 玩法扩展支持通过各自的零分配 `debug_draw` / `debug_draw_relative_to` 方法直接绘制到同一个接收器中（包括 `CharacterVirtual2d`/`3d`、`VehicleController3d`、`MotorcycleController3d`、`TrackedVehicleController3d`、`SoftBodyController3d`、`RagdollPool3d` 与 `ArticulatedRagdoll3d`）。
+
+```rust
+use baryx::core::{DebugColorMode, DebugShapeMode};
+use baryx::{d2::{DebugDraw2d, Vec2}, d3::*};
+
+#[derive(Default)]
+struct Overlay {
+    lines: Vec<(Vec3, Vec3, u32)>,
+    markers: Vec<(Vec3, f32, u32)>,
+    tris: Vec<(Vec3, Vec3, Vec3, u32)>,
+}
+impl DebugDraw3d for Overlay {
+    fn line(&mut self, a: Vec3, b: Vec3, c: u32) { self.lines.push((a, b, c)); }
+    fn point(&mut self, p: Vec3, s: f32, c: u32) { self.markers.push((p, s, c)); }
+    fn triangle(&mut self, a: Vec3, b: Vec3, c: Vec3, rgba: u32) {
+        self.tris.push((a, b, c, rgba));
+    }
+}
+fn xy(p: Vec2) -> Vec3 { Vec3::new(p.x, p.y, 0.) }
+impl DebugDraw2d for Overlay {
+    fn line(&mut self, a: Vec2, b: Vec2, c: u32) { self.lines.push((xy(a), xy(b), c)); }
+    fn point(&mut self, p: Vec2, s: f32, c: u32) { self.markers.push((xy(p), s, c)); }
+    fn triangle(&mut self, a: Vec2, b: Vec2, c: Vec2, rgba: u32) {
+        self.tris.push((xy(a), xy(b), xy(c), rgba));
+    }
+}
+fn draw(w: &World3d, camera: Vec3, overlay: &mut Overlay) {
+    overlay.lines.clear();
+    overlay.markers.clear();
+    overlay.tris.clear();
+    let layers = DebugDrawFlags {
+        color_mode: DebugColorMode::Island,
+        shape_mode: DebugShapeMode::Solid,
+        velocities: true,
+        joint_limits: true,
+        contact_impulses: true,
+        bvh: false,
+        aabbs: false,
+        ..DebugDrawFlags::ALL
+    };
+    let frustum = Aabb3::new(Vec3::splat(-30.), Vec3::splat(30.));
+    w.debug_draw_relative_to_in_bounds(camera, Some(frustum), layers, overlay);
+    let stats = w.stats();
+    let _summary = (stats.awake_dynamic_body_count, stats.awake_island_count, stats.contact_pair_count);
+}
+```
+
+## 实时统计与步进耗时画像
+
+调用 `world.stats()`（`WorldStats2d` / `WorldStats3d`）即可零分配读取活跃/休眠刚体数、物理孤岛数、形状数、传感器数、关节数、接触对数与 BVH 节点数。步进完成后可读取 `world.step_profile()`（`StepProfile2d` / `StepProfile3d`）——并按需通过 `set_profile_clock` 注入单调纳秒级时钟回调——以观测各管线阶段耗时，且绝不影响模拟确定性。
+
+如需绘制自定义图元，可使用 `visit_bodies`、`visit_shapes`、`visit_joints`、`visit_contact_manifolds` 与 `visit_bvh_nodes`；亦可运行 [debug_and_diagnostics.rs](https://github.com/Latias94/baryx/blob/main/examples/debug_and_diagnostics.rs)，或在[交互式演练场](/baryx/zh-cn/showcase/playground/)中实时切换渲染模式、着色方案、预设场景与各诊断图层。

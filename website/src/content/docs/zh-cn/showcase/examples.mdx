@@ -1,0 +1,12 @@
+---
+title: "Rust 示例画廊"
+description: "从仓库根目录运行 20 个精选示例程序、预览录屏效果，或直接跳转进入在线 WASM 演练场。"
+---
+
+import Gallery from '../../../../components/Gallery.astro';
+
+可在仓库根目录直接运行任意示例，或点击卡片上的 **在线体验 ↗** 直接在浏览器 WASM 演练场中打开对应场景。
+
+<Gallery />
+
+门面 crate `baryx` 默认同时启用 2D 与 3D 维度。每条命令都会按需附加所需的玩法扩展、双精度或关节树特性；`verim` 示例则在独立的 `verim` 包内运行。

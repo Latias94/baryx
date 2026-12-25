@@ -1,0 +1,46 @@
+---
+title: "刚体"
+description: "BodyId 将槽位索引与代际计数（generation）绑定在一起。跨物理帧持有实体引用时请保留完整句柄。"
+---
+import Preview from '../../../../components/Preview.astro';
+
+`BodyId` 将槽位索引与代际计数（generation）绑定在一起。跨物理帧引用实体时，请始终保存完整句柄。
+
+<Preview name="pyramid-3d" flow="创建刚体|挂载质量|唤醒并施力" />
+
+## 选择运动模型
+
+静态刚体（Static）用于固定场景几何；运动学刚体（Kinematic）遵循外部指定的运动轨迹，例如通过 `set_kinematic_target` 驱动的升降梯；动态刚体（Dynamic）受重力、冲量与接触力影响，其挂载的实体碰撞体决定质量与转动惯量。
+
+| 动态刚体描述符字段 | 默认值 | 用途 |
+| --- | --- | --- |
+| `start_asleep` | false | 为初始即处于静止接触状态的场景道具开启休眠 |
+| `enable_sleep` | true | 允许静止物理岛自动休眠失活 |
+| `gravity_scale` | 1 | 按比例缩放该刚体所受重力加速度 |
+| `is_bullet` | false | 选择性启用连续碰撞检测（CCD） |
+
+## 释放道具
+
+1. 在已有持有者身旁以已知静止位姿创建一个道具刚体，传入当前世界中有效的 `owner` 句柄。
+2. 释放瞬间先屏蔽两者碰撞，再唤醒道具并施加冲量。
+3. 待两者分离后再恢复碰撞对。刚体销毁后若只复用裸槽位索引，可能会误操作到新生成的其他实体。
+
+```rust
+use baryx::d3::*;
+
+fn release(w: &mut World3d, owner: BodyId) -> Result<BodyId, PhysicsError> {
+    let mut desc = BodyDesc3d::dynamic_at(Vec3::Y);
+    desc.start_asleep = true;
+    let prop = w.create_body(desc)?;
+    let shape = Shape3d::Sphere(Sphere3d::try_new(0.25)?);
+    w.attach_shape(prop, ShapeDesc3d::new(shape))?;
+    w.ignore_body_pair(prop, owner)?;
+    w.set_body_sleeping(prop, false)?;
+    w.set_body_damping(prop, 0.05, 0.1)?;
+    w.set_body_gravity_scale(prop, 1.)?;
+    w.apply_impulse(prop, Vec3::X)?;
+    Ok(prop)
+}
+```
+
+两者脱离接触后调用 `w.remove_ignored_body_pair(prop, owner)?`。刚体对碰撞豁免是对称关系，且会随快照捕获一并持久化。若瞄准射线需要穿过持有者本身，请额外配合场景查询过滤器使用。

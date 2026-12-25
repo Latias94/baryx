@@ -1,0 +1,47 @@
+---
+title: "场景查询"
+description: "射线检测追踪单个点，形状扫掠探测沿路径移动的体积，重叠查询则报告指定位姿处的空间占据。"
+---
+import Preview from '../../../../components/Preview.astro';
+
+射线检测追踪单个点，形状扫掠探测沿路径移动的体积，重叠查询则报告指定位姿处的空间占据。
+
+<Preview name="character-stairs" flow="同步 BVH|过滤并投射|检查命中信息" />
+
+## 筛选候选对象
+
+| `QueryFilter3d::ALL` 字段 | 默认值 | 含义 |
+| --- | --- | --- |
+| `sensor_mode` | `SensorMode::Include` | 仅查实体时用 `Exclude`，仅查触发器时用 `Only` |
+| `exclude_body` | `None` | 跳过某个所属刚体上的全部碰撞体 |
+| `excluded_bodies` | 4 个空槽位 | `exclude_bodies` 会替换这些槽位，传入超长切片将返回错误 |
+| `body_types` | 7 | 同时包含静态、运动学与动态刚体 |
+
+## 前向探测
+
+1. 调用 `sync_queries` 发布待生效的几何修改，并按完整代际句柄排除角色控制器及其挂载道具。
+2. 以单位方向向量与有限最大距离投射射线；使用命中法线前先检查 `started_inside`。
+3. 沿位移向量扫掠凸体形状，并在高频查询时复用重叠结果的接收缓冲区。
+
+```rust
+use baryx::d3::*;
+
+fn probe(w: &mut World3d, skip: &[BodyId], hits: &mut Vec<ShapeId>)
+    -> Result<(), PhysicsError>
+{
+    w.sync_queries()?;
+    let mut filter = QueryFilter3d::ALL.exclude_bodies(skip)?;
+    filter.sensor_mode = SensorMode::Exclude;
+    let ray = Ray3d { origin: Vec3::Y, dir: Vec3::X, max_t: 5. };
+    if let Some(hit) = w.cast_ray(ray, filter)? {
+        println!("Inside solid? {}", hit.started_inside);
+    }
+    let ball = Shape3d::Sphere(Sphere3d::try_new(0.2)?);
+    let pose = BodyPose3d::new(Vec3::Y, Quat::IDENTITY);
+    let _first = w.cast_shape(&ball, pose, Vec3::X * 5., filter)?;
+    hits.clear();
+    w.overlap_shape(&ball, pose, filter, hits)
+}
+```
+
+当起点位于实心几何内部或表面上时，查询可能返回 `t == 0` 的命中并附带回退法线；而三角网格表面本身并不代表封闭实心体积。启用 `articulation` 特性后，请使用 `cast_ray_all_targets` 或 `cast_shape_all_targets`，并通过匹配 `QueryTarget3d` 区分普通刚体与多体链节（link），不要混用链节标识与刚体句柄。

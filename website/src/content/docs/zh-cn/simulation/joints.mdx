@@ -1,0 +1,58 @@
+---
+title: "关节与马达"
+description: "关节用于关联两个刚体的局部坐标系。限位用来约束自由度范围，驱动则在力矩/推力预算内追踪目标相对速度。"
+---
+import Preview from '../../../../components/Preview.astro';
+
+关节用于关联两个刚体的局部坐标系。限位用来约束自由度范围，驱动则在力矩或推力预算内追踪目标相对速度。
+
+<Preview name="joints-bridge" flow="局部坐标系|限位与驱动|求解锚点" />
+
+## 选择约束类型
+
+| 运动形式 | 2D | 3D |
+| --- | --- | --- |
+| 铰链 / 滑动 | `Revolute`、`Prismatic` | `Revolute`、`Prismatic` |
+| 定距约束 | `Distance` | `Distance` |
+| 刚性连接 | `Weld` | `Fixed` |
+| 动力驱动 | `Motor` | `Motor` |
+| 球铰自由旋转 | `Revolute` | `Spherical` |
+| 椭圆锥摆动 + 扭转限位 | — | `SwingTwist`（`SwingTwistJoint3d`，可选配 `AngularMotor3d`） |
+| 机械传动耦合 | —（由宿主逻辑实现） | 内置 `Gear`、`RackAndPinion`、`Pulley` |
+| 逐轴独立规则 | 组合多个基础约束实现 | `Generic6Dof`（先线性 XYZ，后角向 XYZ） |
+| 可断裂阈值 | — | `with_break_force`、`with_break_torque`、`world.broken_joints()`（`JointBrokenEvent`） |
+
+| `JointDesc3d` 配置项 | 默认值 | 单位 |
+| --- | --- | --- |
+| `hertz` | 0（刚性求解） | Hz（软约束频率上限为子步频率的 1/8） |
+| `zeta` | 1 | 相对临界阻尼比 |
+| `collide_connected` | false | 相连刚体对碰撞过滤 |
+| `break_force` / `break_torque` | `None` | 峰值反作用力/力矩断裂阈值，单位 N / N·m（3D） |
+| `extra_substeps` | 0 | 附加求解子步数 |
+
+`World2d` 与 `World3d` 均支持在运行时调用 **`set_joint_collide_connected(id, enabled)`**，无需销毁并重建关节即可动态切换相连两端刚体的碰撞屏蔽状态。
+
+## 驱动铰链关节
+
+1. 传入两个不同的刚体句柄，并选择在世界空间中重合的局部锚点。3D 铰链（Revolute）与滑块（Prismatic）的默认作用轴均为局部 X 轴。
+2. 建议从对齐的局部坐标系起步（下方示例假设两刚体原点重合）。角度限位使用弧度，滑块限位使用米。
+3. 提高目标速度前先设定合理的力矩上限。对支持限位或驱动的关节传入 `None` 即可清除对应设置。
+
+```rust
+use baryx::d3::*;
+
+fn hinge(w: &mut World3d, a: BodyId, b: BodyId) -> Result<JointId, PhysicsError> {
+    let frame = JointFrame3d::default();
+    let id = w.create_joint(JointDesc3d::revolute(a, b, frame, None, None))?;
+    w.set_joint_limits(id, Some((-0.8, 0.8)))?;
+    w.set_joint_drive(id, Some(JointDrive3d { speed: 1., max_effort: 8. }))?;
+    w.set_joint_softness(id, 12., 1.)?;
+    Ok(id)
+}
+```
+
+拉高柔度频率无法弥补锚点放置偏差。软约束求解器会将频率上限钳制在子步频率的八分之一（例如 60 Hz 步进 × 4 子步时上限为 30 Hz）。调硬重型关节链之前，应先适当增加子步数并实测锚点误差；若马达持续顶向限位止挡，只会白白耗尽其出力预算。
+
+## 机械耦合、`SwingTwist` 与可断裂关节（3D）
+
+`baryx-3d` 原生内置齿轮/齿条/滑轮等机械耦合关节（`JointDesc3d::gear`、`JointDesc3d::rack_and_pinion`、`JointDesc3d::pulley`）、椭圆锥摆动与扭转约束（`JointDesc3d::swing_twist` / `swing_twist_from_axes` 配合 `SwingTwistJoint3d`），以及基于 `.with_break_force(newtons)` 与 `.with_break_torque(newton_meters)` 的断裂阈值机制。在 `world.step(dt)` 之后可通过 `world.broken_joints()` 读取断裂事件（`JointBrokenEvent`）。完整可运行示例参见 [breakable_and_mechanical_joints.rs](https://github.com/Latias94/baryx/blob/main/examples/breakable_and_mechanical_joints.rs)。

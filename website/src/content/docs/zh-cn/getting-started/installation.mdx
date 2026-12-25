@@ -1,0 +1,57 @@
+---
+title: "安装"
+description: "选择物理维度、按需启用扩展特性，并检查浏览器 WebAssembly 构建目标。"
+---
+
+Baryx 支持 **Rust 1.88+**（单独使用 `verim` 支持 **Rust 1.85+**）与 edition 2024；仓库 workspace 开发与 CI 通过 `rust-toolchain.toml` 锁定 `1.100.0`。新建二进制项目时可先同时启用 2D 与 3D 维度，并在联机各端锁定一致的 `baryx` 版本。
+
+```sh
+cargo new falling-ball
+cd falling-ball
+cargo add baryx
+```
+
+也可以直接在 `Cargo.toml` 中引入门面 crate：
+
+```toml
+[dependencies]
+baryx = "0.2"
+```
+
+## 选择依赖
+
+| 使用场景 | Crate 或特性（feature） | 提供的能力 |
+| --- | --- | --- |
+| 同时使用 2D 与 3D | `baryx` 默认特性 | 启用 `std`、`2d`、`3d` 以及 `d2` / `d3` 模块 |
+| 单一物理引擎 | `baryx-2d` 或 `baryx-3d` | 仅包含对应维度引擎及其几何库 |
+| 离线碰撞检测 | `baryx-geom2d`、`baryx-geom3d` | 独立几何与碰撞查询，不引入物理世界 |
+| 基础设施层 | `baryx-foundation`、`baryx-core` | 句柄、过滤规则、并行调度与回滚基础设施 |
+| 确定性数学库 | `verim` | 零堆分配数学库、SIMD 抽象与网络量化 |
+| 运动学角色 | `character` | 为已启用的维度提供虚拟角色控制器 |
+| 轮式、摩托与履带载具 | `vehicle` | 启用 3D 悬挂系统、摩托车倾角平衡与履带负重轮 |
+| 骨骼链 | `ragdoll`，可选 `articulation` | 3D 布娃娃对象池与缩减坐标关节树 |
+| 布料与可变形网格 | `softbody` | 确定性 XPBD 布料与四面体软体，支持刚软双向耦合 |
+| 离线凸分解 | `vhacd` | 纯 Rust 体素 VHACD，烘焙生成可直接走 SAT 的 `ConvexHull3d` 凸包组 |
+
+启用 `f64-world` 可额外获得双精度位置坐标的物理世界。需要与外部类型互转或内存布局互操作时，可启用 `glam` 与 `bytemuck`。由于 Cargo 特性会在整个依赖图中统一合并，如意外引入了另一维度，可用 `cargo tree -e features` 排查来源。
+
+运行时将 `SolverConfig::enable_determinism_log` 设为 `true` 即可记录确定性检查点，任何包含物理世界的特性组合均支持此功能。
+
+## 构建 WebAssembly
+
+1. 若仅需 2D 应用，可将 `[dependencies]` 中的门面依赖替换为如下配置：
+
+```toml
+baryx = { version = "0.2", default-features = false, features = ["2d"] }
+```
+
+2. 安装目标工具链并检查编译：
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo check --target wasm32-unknown-unknown
+```
+
+3. 接下来可阅读 [2D 快速入门](/baryx/zh-cn/getting-started/quickstart-2d/)，或恢复默认特性体验 [3D 快速入门](/baryx/zh-cn/getting-started/quickstart-3d/)。
+
+所有 workspace 库 crate 均声明 `#![no_std]`。物理引擎依赖 `alloc`，因此在裸机宿主环境下需自行提供全局分配器。浏览器演示使用 Rust 目标默认分配器、单线程运行，并通过纯 C ABI 导出接口。

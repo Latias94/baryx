@@ -1,0 +1,66 @@
+---
+title: "虚拟角色控制器"
+description: "基于场景查询移动胶囊体。控制器在提交任何刚体写入前，先完成贴面滑动、支撑判定与台阶攀爬求解。"
+---
+import Preview from '../../../../components/Preview.astro';
+
+基于场景查询移动胶囊体。控制器在提交任何刚体写入前，先完成贴面滑动、支撑判定与台阶攀爬求解。
+
+<Preview name="character-stairs" flow="胶囊体扫掠|支撑判定|登阶或滑动" />
+
+## 核心概念
+
+虚拟角色控制器自行持有其运动状态。向其传入相对于支撑面的速度，移动平台即可自然带动角色随行。可选的运动学（Kinematic）内部刚体可为其他物体提供碰撞夹具，该刚体由宿主负责管理。
+
+| `CharacterSettings3d` | 默认值 | 检查要点 |
+| --- | --- | --- |
+| 胶囊体半径 / 半段长 | 0.3 / 0.5 m | 在平坦地面上时中心距地 0.8 m |
+| `max_slope_angle` | 50°（弧度制） | 更陡峭的表面可能触发滑落 |
+| `character_padding` | 0.02 m | 拐角附近的间隙余量 |
+| `step_up` | Y 轴 +0.4 m | 向上试探登阶的净空高度 |
+| `step_forward_test` | 0.15 m | 最小前向支撑探测距离 |
+| `stick_to_floor_step_down` | Y 轴 −0.5 m | 下坡吸附地面的最大落差距离 |
+| `max_num_hits` | 32 | 高密度网格场景可能需要调大容量 |
+
+## 跨越路缘台阶
+
+启用 `character` 与 `3d` 特性，并通过根门面 crate 运行以下示例。
+
+1. 在地面上放置一道 20 cm 高的路缘台阶，并预留足够的助跑距离以建立稳定支撑。
+2. 同步查询视图，设置相对速度并调用 `extended_update`。默认的 `UpdateSettings` 同时启用了登阶试探与贴地吸附。
+3. 在查询视图借用结束后提交缓冲的推力写入，推进物理步进并检查最终的中心高度。
+
+```rust
+use baryx::{character::{CharacterVirtual3d, UpdateSettings}, d3::*};
+
+fn main() -> Result<(), PhysicsError> {
+    let mut w = World3d::new();
+    for (x, y, half) in [(0., -0.2, Vec3::new(6., 0.2, 2.)),
+                         (1., 0.1, Vec3::new(1., 0.1, 2.))] {
+        let slab = w.create_body(BodyDesc3d::static_at(Vec3::new(x, y, 0.)))?;
+        let shape = Shape3d::Box(Box3d::try_new(half)?);
+        w.attach_shape(slab, ShapeDesc3d::new(shape))?;
+    }
+    let start = Vec3::new(-1., 0.8, 0.);
+    let mut actor = CharacterVirtual3d::new(Default::default(), start)?;
+    let mut writes = CommandBuffer3d::new(0, 0, 1);
+    let dt = 1. / 60.;
+    for tick in 0..60 {
+        writes.clear(tick);
+        w.sync_queries()?;
+        actor.set_relative_velocity(Vec3::X * 2.)?;
+        actor.extended_update(dt, -Vec3::Y * 9.81, UpdateSettings::default(),
+                              &w.query_view()?, &mut writes)?;
+        w.apply_batch_ordered(std::slice::from_mut(&mut writes))?;
+        w.step(dt)?;
+    }
+    assert!(actor.position().y > 0.95);
+    Ok(())
+}
+```
+
+## 支撑状态诊断
+
+结合 `ground_state()` 与 `ground_normal()` 排查支撑状态。一次有效的登阶抬升仍需上方净空与可站立的落脚面；盲目增大抬升高度可能导致控制器爬上预期之外的障碍物。遇到“幽灵边（ghost edges）”卡顿问题时，请先核查共享三角形索引以及分块边界处的高度一致性，再考虑增大 `character_padding`。
+
+对于电梯等移动平台，需在发布场景查询前设置运动学目标位姿，并在角色随平台静止时停止相对运动。可在[交互式演练场](/baryx/zh-cn/showcase/playground/)中体验 **3D Character Stairs** 演示。使用 `capture_state` 捕获宿主侧控制器状态，并与物理世界快照一并恢复。

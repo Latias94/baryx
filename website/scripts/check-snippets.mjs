@@ -29,10 +29,19 @@ const collect = (file, label) => {
     collect(target, label + '_inc');
   }
 };
-for (const name of readdirSync(docs, { recursive: true }).sort()) {
-  if (!name.endsWith('.mdx')) continue;
-  const label = name.slice(0, -4).replace(/[^a-z0-9]/g, '_');
-  collect(resolve(docs, name), label);
+const toModIdent = name => {
+  const clean = name
+    .slice(0, -4)
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+  return /^[a-z]/.test(clean) ? clean : 'doc_' + clean;
+};
+const files = readdirSync(docs, { recursive: true })
+  .filter(name => name.endsWith('.mdx'))
+  .sort((a, b) => a.replaceAll('\\', '/').localeCompare(b.replaceAll('\\', '/')));
+for (const name of files) {
+  collect(resolve(docs, name), toModIdent(name));
 }
 if (modules.length < 2) throw Error('No Rust examples found');
 writeFileSync(resolve(dir, 'src/lib.rs'), modules.join('\n'));

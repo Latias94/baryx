@@ -1,0 +1,77 @@
+---
+title: "离线凸分解（VHACD）"
+description: "以纯 Rust 离线将凹三角网格烘焙为适配 FastSimdSat 窄相管线的 ConvexHull3d 复合体。"
+---
+import Preview from '../../../../components/Preview.astro';
+
+`baryx-vhacd`（在 `baryx` 中启用 `vhacd` 特性即可引入）基于纯 `#![no_std]` + `alloc` Rust（`#![forbid(unsafe_code)]`）将带索引的凹三角网格确定性地分解为一组 `ConvexHull3d` 凸包实体。建议在资产烘焙阶段离线运行分解并缓存产物，供运行时刚体直接加载。
+
+<Preview name="voxel-vhacd" flow="体素化与填充|切分与合并|FastSimdSat 凸包" />
+
+## 烘焙参数
+
+向 `decompose_mesh(vertices, indices, &params)` 传入三角面汤，或向 `decompose_trimesh(&mesh, &params)` 传入已有 `TriMesh3d`。所有烘焙出的凸包均保留输入坐标系，确保各部件可直接共享同一个刚体变换。
+
+| `VhacdParams` 字段 | 默认值 | 作用说明 |
+| --- | --- | --- |
+| `resolution` | `40` | 最长轴方向上的体素单元分辨率（`16..=128`） |
+| `max_voxels` | `2,097,152` | 体素网格总单元数的硬上限 |
+| `max_convex_hulls` | `16` | 最大烘焙凸包数量（`1..=256`） |
+| `concavity` | `0.0025` | 停止切分的凹度阈值（占未切分数字凸包体积的比例） |
+| `max_vertices_per_hull` | `32` | 单个凸包的保守外包顶点数上限（`4..=128`） |
+| `enforce_fast_sat_tier` | `true` | 强制保证每个凸包均满足 `HullDispatchTier::FastSimdSat`（`V, F, E <= 128`） |
+| `fill_mode` | `FloodFill` | 体素填充模式：`FloodFill`、`SurfaceOnly`（26 邻域薄壳）或 `RaycastParity`（容忍裂缝） |
+| `shrink_wrap` | `false` | 在体积与薄片护栏约束下，将凸包角点投影回各部件的裁剪表面 |
+| `convex_radius` | `0.0` | 非负碰撞外扩边距（不计入核心质量属性） |
+
+保持默认的 `enforce_fast_sat_tier: true`，可确保每个烘焙凸包都命中 Baryx 的零 EPA 8-bit SIMD SAT 窄相高速路径，而不会回退至 `HullDispatchTier::LargeGjkEpa`。
+
+## 将凹拱门烘焙为动态复合体
+
+```rust
+use baryx::d3::*;
+use baryx::geom3d::HullDispatchTier;
+use baryx::vhacd::{FillMode, VhacdParams, decompose_mesh};
+
+fn append_box(verts: &mut Vec<Vec3>, tris: &mut Vec<[u32; 3]>, min: Vec3, max: Vec3) {
+    let b = verts.len() as u32;
+    verts.extend([
+        Vec3::new(min.x, min.y, min.z), Vec3::new(max.x, min.y, min.z),
+        Vec3::new(max.x, max.y, min.z), Vec3::new(min.x, max.y, min.z),
+        Vec3::new(min.x, min.y, max.z), Vec3::new(max.x, min.y, max.z),
+        Vec3::new(max.x, max.y, max.z), Vec3::new(min.x, max.y, max.z),
+    ]);
+    for f in [
+        [0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7], [0, 1, 5], [0, 5, 4],
+        [3, 7, 6], [3, 6, 2], [0, 4, 7], [0, 7, 3], [1, 2, 6], [1, 6, 5],
+    ] {
+        tris.push([b + f[0], b + f[1], b + f[2]]);
+    }
+}
+
+fn main() -> Result<(), PhysicsError> {
+    let (mut verts, mut tris) = (Vec::new(), Vec::new());
+    append_box(&mut verts, &mut tris, Vec3::new(-1.2, 0.0, -0.4), Vec3::new(-0.6, 1.8, 0.4));
+    append_box(&mut verts, &mut tris, Vec3::new(0.6, 0.0, -0.4), Vec3::new(1.2, 1.8, 0.4));
+    append_box(&mut verts, &mut tris, Vec3::new(-1.2, 1.3, -0.4), Vec3::new(1.2, 1.9, 0.4));
+
+    let params = VhacdParams {
+        resolution: 28,
+        max_convex_hulls: 8,
+        enforce_fast_sat_tier: true,
+        fill_mode: FillMode::FloodFill,
+        ..Default::default()
+    };
+    let output = decompose_mesh(&verts, &tris, &params)?;
+    assert!(output.hulls.len() >= 2);
+    assert!(output.hulls.iter().all(|h| h.tier() == HullDispatchTier::FastSimdSat));
+
+    let mut world = World3d::new();
+    let compound = MutableCompoundShape3d::from_hulls(&output.hulls)?;
+    let arch = world.create_body(BodyDesc3d::dynamic_at(Vec3::Y))?;
+    world.attach_mutable_compound(arch, &compound)?;
+    Ok(())
+}
+```
+
+将 VHACD 拱门与 `VoxelGrid3d` 体素地形组合、并让动态刚体滚动穿过拱门洞口的完整示例参见 [voxel_and_vhacd.rs](https://github.com/Latias94/baryx/blob/main/examples/voxel_and_vhacd.rs)。

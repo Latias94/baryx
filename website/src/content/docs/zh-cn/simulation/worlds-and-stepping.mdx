@@ -1,0 +1,45 @@
+---
+title: "物理世界与步进"
+description: "单个物理步将有序的游戏逻辑输入与对外发布的模拟结果清晰解耦。"
+---
+import Preview from '../../../../components/Preview.astro';
+
+单个物理步将有序的游戏逻辑输入与对外发布的模拟结果清晰解耦。
+
+<Preview name="pyramid-3d" flow="写入命令|推进一步|读取位姿变更" />
+
+## 固定步长与任务调度
+
+| 配置项 | 默认值 | 调优建议 |
+| --- | --- | --- |
+| `substeps` | 4 | 面对刚度要求高的堆叠时可适当增加求解子步数 |
+| `enable_warm_starting` | true | 在相邻物理步间保留冲量热启动缓存 |
+| `enable_sleeping` | true | 让静止物理岛退出活跃求解以节省开销 |
+| `simd_mode` | `Auto` | 选择当前平台支持的 SIMD 后端 |
+
+调用 `World2d::step` 时需要显式传入调度器，也可以使用 `step_default`；`World3d::step` 默认以内联方式单线程运行。对外公开的物理任务调度 trait 为 `TaskScheduler`。调度器负责控制并发执行方式，而 `CommandBuffer3d` 则确保来自游戏逻辑的写入操作保持稳定、确定的顺序。
+
+## 提交单生产者命令
+
+1. 在宿主循环中累加渲染帧耗时，并以固定时间增量（如 1/60 s）推进物理模拟；渲染层对最近两次物理位姿做插值显示。
+2. 为每条命令流分配稳定的生产者键（producer key）。重复键可能导致整批命令被拒绝。后续物理步可调用 `clear` 复用同一个缓冲区。
+3. 步进成功后读取 `moved_bodies`，在再次修改物理世界前拷贝渲染器所需的变换数据。
+
+```rust
+use baryx::d3::*;
+
+fn advance(w: &mut World3d, body: BodyId, jobs: &dyn TaskScheduler)
+    -> Result<(), PhysicsError>
+{
+    let mut input = CommandBuffer3d::new(w.step_index(), 0, 42);
+    input.push(body, BodyWrite3d::Force(Vec3::X * 10.));
+    w.apply_batch_ordered(&mut [input])?;
+    w.step_with_scheduler(1. / 60., jobs)?;
+    for change in w.moved_bodies() {
+        println!("{:?} {:?}", change.body_id, change.pose);
+    }
+    Ok(())
+}
+```
+
+切忌将渲染卡顿累积成单次超大步长。应限制单帧追赶的最大步数，并与网络时钟协同处理时间丢失。详见 [ECS 集成指南](/baryx/zh-cn/recipes/ecs-integration/)。

@@ -1,0 +1,58 @@
+---
+title: "写时复制快照与回滚"
+description: "在应用输入前保存状态快照，向前预测模拟，并在收到延迟修正时从最早受影响的步进精确重放。"
+---
+import Preview from '../../../../components/Preview.astro';
+
+在应用输入前保存状态快照，向前预测模拟，并在收到延迟修正时从最早受影响的步进精确重放。
+
+<Preview name="rollback-replay" flow="捕获第 N 步|预测第 N + 1 步|恢复并重放" />
+
+## 两级分层状态架构
+
+Tier 0 通过写时复制（Copy-on-Write，CoW）根指针共享未被修改的冷数据页，仅在后续发生写入时按需触发私有拷贝。Tier 1 则将活跃状态与已注册扩展载荷复制到可复用的槽位缓冲区中。状态摘要方面，`Semantic` 覆盖可观测运动状态，而 `ExactInternal` 额外涵盖求解器内部历史数据，用于排查回放分歧。
+
+| 预算项 | 参考负载或目标指标 | 注意事项 |
+| --- | --- | --- |
+| 环形缓冲区（Ring） | D3 门禁中为 16 个槽位 | 依据最大延迟输入窗口按需设定 |
+| D4 单槽拷贝量 | ≤ 750,000 字节/槽 | 4,900 个盒体，90% 处于休眠状态 |
+| D5 捕获 / 恢复耗时 | p99 各自 ≤ 0.5 ms | 参考目标，实际耗时视硬件而定 |
+| 稳态堆分配 | 预分配并预热后为零 | 拓扑变动与被保留的页面需预留冗余容量 |
+
+## 重放一次预测模拟
+
+1. 在捕获快照前注册全部扩展。调用 `reserve_rollback_capacity` 预留池容量，并在典型接触负载下预热每个快照槽位，可通过 `estimated_tier1_bytes` 检查单槽估算字节数。
+2. 在 GGPO 风格的网络循环中，于应用第 N 步输入之前保存第 N 步状态，并为每个环形槽位标记完整步进号（Tick）以检测回绕覆写。
+3. 恢复快照，按相同顺序重新提交命令并模拟至当前步。完全相同的输入应复现逐比特一致的摘要；若输入发生变化，则会生成修正后的权威参考轨迹。
+
+```rust
+use baryx::d3::*;
+
+fn main() -> Result<(), PhysicsError> {
+    let mut w = World3d::new();
+    let ball = w.create_body(BodyDesc3d::dynamic_at(Vec3::Y))?;
+    let sphere = Shape3d::Sphere(Sphere3d::try_new(0.5)?);
+    w.attach_shape(ball, ShapeDesc3d::new(sphere))?;
+    let mut slot = World3dSnapshot::default();
+    w.capture_snapshot(&mut slot);
+    let simulate = |w: &mut World3d| {
+        w.apply_impulse(ball, Vec3::X)?;
+        for _ in 0..8 { w.step(1. / 60.)?; }
+        w.state_digest(DigestMode::ExactInternal)
+    };
+    let expected = simulate(&mut w)?;
+    w.restore_snapshot(&slot)?;
+    assert_eq!(simulate(&mut w)?, expected);
+    Ok(())
+}
+```
+
+在 2D 场景中对应使用 `World2dSnapshot`、`try_restore_snapshot` 与 `canonical_digest`。触发回滚时，请同步倒回宿主侧输入队列、控制器状态与事件去重状态，并在重模拟期间抑制重复的表现层特效。
+
+## CoW 页面回收、客户端纠偏与二进制同步
+
+- **回收被淘汰的快照**：向 `RollbackRing::capture_slot_for_step_with` 和 `truncate_after_with` 传入 `|old| world.recycle_snapshot(old)`，让独占的 CoW 页面与休眠分片（Sleeping Slabs）立即归还对象池，避免堆内存抖动。
+- **非破坏性客户端纠偏**：使用 `world.reconcile_body_state(id, pose, v, w, ReconcilePolicy::default())` 与 `snapshot.body_change_flags(&world, id)` 应用小幅度权威修正，而不会清除接触热启动（Warm-start）冲量。
+- **中途加入与存读档**：使用 `encode_binary_state` / `decode_binary_state`（`BARYXWLD` v1）序列化完整的物理世界与已注册扩展状态。
+
+完整细节请参阅[二进制持久化与网络同步](/baryx/zh-cn/determinism/binary-persistence-and-netcode/)，或在演练场中直接体验[在线回放与倒带演示](/baryx/zh-cn/showcase/playground/)。

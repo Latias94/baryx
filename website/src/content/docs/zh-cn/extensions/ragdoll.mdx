@@ -1,0 +1,64 @@
+---
+title: "主动布娃娃"
+description: "布娃娃对象池在游玩前预先分配刚体与关节。支持在被动倒地与局部姿态驱动之间无缝切换槽位状态。"
+---
+import Preview from '../../../../components/Preview.astro';
+
+布娃娃对象池在游玩前预先分配刚体与关节。支持在被动倒地与局部姿态驱动之间无缝切换槽位状态。
+
+<Preview name="ragdoll-active" flow="绑定骨骼|激活槽位|驱动关节" />
+
+## 核心概念
+
+`RagdollMode::Dynamic` 将骨骼完全交由物理接触与关节限位驱动；`Kinematic` 跟随动画位姿运动；`ActiveDrive` 则施加带上限约束的比例与阻尼力矩以追踪目标姿态。处于停放（Parked）状态的槽位会保留其内部句柄，供后续零分配复用。
+
+| 参数 | 默认值或教程示例值 | 调优建议 |
+| --- | --- | --- |
+| 槽位数量 | 示例为 1（必填） | 在开启回滚前按峰值并发数预留 |
+| 模式 | 生成前为停放态 | 建议从被动动力学开始调试 |
+| `stiffness` | 示例为 1,400 | 若肢体抖动或振荡则适当下调 |
+| `damping` | 示例为 75 | 抑制关节间的相对角运动 |
+| `max_torque` | 示例为 290 | 限制发生碰撞时的姿态纠偏力矩上限 |
+| 步长 | 示例为 1/120 s | 更改步频后需重新校验驱动增益 |
+
+## 对比两种倒地表现
+
+1. 启用 `ragdoll` 特性，生成用于交接的世界空间绑定姿态（Bind Poses）。前后两帧姿态一致即意味着动画交接初速度为零。
+2. 注册布娃娃对象池，生成一个动态槽位并捕获初始世界快照，观察纯被动倒地过程。
+3. 恢复快照并切换至主动驱动模式，随后设置**局部（local）**目标姿态，在相同步数下对比两者的状态差异。
+
+```rust
+use baryx::{d3::*, ragdoll::*};
+
+fn main() -> Result<(), PhysicsError> {
+    let mut w = World3d::new();
+    let floor = w.create_body(BodyDesc3d::static_at(-Vec3::Y * 0.25))?;
+    let slab = Box3d::try_new(Vec3::new(6., 0.25, 6.))?;
+    w.attach_shape(floor, ShapeDesc3d::new(Shape3d::Box(slab)))?;
+    let asset = RagdollAsset3d::humanoid_preset()?;
+    let root = BodyPose3d::new(Vec3::Y * 2., Quat::IDENTITY);
+    let mut poses = vec![root; asset.bones().len()];
+    asset.write_bind_poses(root, &mut poses)?;
+    let mut local: Vec<_> = asset.bones().iter().map(|b| b.bind_pose).collect();
+    local[5].q = Quat::from_axis_angle(Vec3::X, -0.55);
+    let mut pool = RagdollPool3d::new(&mut w, asset, 1, root)?;
+    let dt = 1. / 120.;
+    let slot = pool.spawn(&mut w, RagdollMode::Dynamic, &poses, &poses, dt)?;
+    let mut start = World3dSnapshot::default();
+    w.capture_snapshot(&mut start);
+    for _ in 0..120 { pool.step(&mut w, dt)?; }
+    println!("Passive {:?}", w.state_digest(DigestMode::Semantic)?);
+    w.restore_snapshot(&start)?;
+    pool.set_mode(&mut w, slot, RagdollMode::ActiveDrive {
+        stiffness: 1400., damping: 75., max_torque: 290.,
+    })?;
+    pool.set_active_target(slot, &local)?;
+    for _ in 0..120 { pool.step(&mut w, dt)?; }
+    println!("Active {:?}", w.state_digest(DigestMode::Semantic)?);
+    Ok(())
+}
+```
+
+## 平衡控制与减坐标多体
+
+仅靠局部关节电机无法让自由悬空的根骨骼自行保持直立；若需要角色保持站立，须由宿主程序额外提供平衡力。对象池的 `step` 已内置骨骼间碰撞过滤与摆动限位。启用 `articulation` 特性后，还可使用基于减坐标多体/铰接树实现的 `ArticulatedRagdoll3d` 替代方案——请在捕获快照前完成铰接树构建，并配合[统一场景查询](/baryx/zh-cn/simulation/scene-queries/)拾取具体连杆。

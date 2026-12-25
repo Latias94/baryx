@@ -1,0 +1,40 @@
+---
+title: "Verim 确定性数学库"
+description: "独立引入 Verim，获取零堆分配的确定性数学内核与紧凑的网络量化表示。"
+---
+import Preview from '../../../../components/Preview.astro';
+
+独立引入 Verim，获取零堆分配的确定性数学内核与紧凑的网络量化表示。
+
+<Preview name="verim_simd_parity" flow="归一化|压缩旋转|解码并校验" />
+
+## 选择合适的表示
+
+`verim` 是一个零强制依赖的 `no_std` crate，即便启用 `std` 也依然保持零堆分配。对于所有受支持的算子内核，其跨后端一致契约为 `Scalar4 == Sse2 == Avx2 == Neon == Wasm128`。请统一使用 `verim::math` 构造模拟输入，并在原生工作线程上进入浮点环境护卫（Floating-point Guard）。
+
+| API | 字节数或默认值 | 权衡取舍 |
+| --- | --- | --- |
+| `SimdMode::Auto` | 默认调度策略 | 取决于编译目标与硬件能力 |
+| `pack_quat_smallest_three_u32` | 4 字节 | 角度精度较低，带宽占用最小 |
+| `pack_quat_smallest_three_u64` | 8 字节 | 保留更高的旋转精度 |
+| `pack_vec3_u16` | 6 字节 | 需收发双方预先约定各轴边界范围 |
+
+## 传输一个旋转姿态
+
+1. 引入与物理引擎同一 Git 修订版本的 `verim`，构造单位四元数旋转。
+2. 在收发两端采用相同的编解码器与字节序，传输压缩后的整数。
+3. 对解码后的运动结果在容差范围内做校验，并对跨后端一致性摘要做精确等值比对。
+
+```rust
+use verim::{Quat, Vec3, parity_digest, quant, simd::SimdMode};
+
+fn main() {
+    let q = Quat::from_axis_angle(Vec3::Y, 0.5);
+    let wire = quant::pack_quat_smallest_three_u32(q).to_le_bytes();
+    let decoded = quant::unpack_quat_smallest_three_u32(u32::from_le_bytes(wire));
+    assert!((decoded.rotate(Vec3::X) - q.rotate(Vec3::X)).length() < 0.01);
+    assert_eq!(parity_digest(SimdMode::Auto), parity_digest(SimdMode::Scalar4));
+}
+```
+
+量化不可避免会损失信息。请务必在所有对等节点进入物理模拟前，以完全一致的方式对权威输入做统一量化，或仅将压缩编码保留给表现层同步。[本地快照](/baryx/zh-cn/determinism/rollback-snapshots/)则应始终保持全精度。另请参阅 [Verim API 文档](/baryx/api/verim/)。

@@ -1,0 +1,44 @@
+---
+title: "快速入门 · 2D"
+description: "让一个圆盘落到地面上，并在 1 秒后读取其静止位姿。"
+---
+import Preview from '../../../../components/Preview.astro';
+
+让一个圆盘落到地面上，并在 1 秒后读取其位姿。
+
+<Preview name="tumbler-2d" flow="圆盘与地面|60 次固定步长|静止位姿" />
+
+## 设定尺度
+
+| 参数 | 数值 | 含义 |
+| --- | --- | --- |
+| 半径 | 0.5 m | 本例圆盘的半径 |
+| 地面半高 | 0.25 m | 中心置于 −0.25，使上表面恰好位于零高度 |
+| 摩擦 / 弹性恢复系数 | 0.6 / 0 | 形状默认材质参数 |
+
+## 运行下落模拟
+
+1. 启用 `2d` 特性，并将下方代码粘贴到 `src/main.rs`。分别为地面和圆球创建独立刚体。
+2. 挂载对应的碰撞体（fixture），并使用内联调度器推进物理世界。
+3. 运行 `cargo run`。圆球中心应稳定停在距地面约一个半径的高度附近（允许存在微小的接触容差）。
+
+```rust
+use baryx::d2::*;
+
+fn main() -> Result<(), PhysicsError> {
+    let mut w = World2d::new();
+    let floor = w.create_body(BodyDesc2d::static_at(Vec2::new(0., -0.25)))?;
+    let slab = Box2d::try_new(Vec2::new(5., 0.25))?;
+    w.attach_shape(floor, ShapeDesc2d::new(Shape2d::Box(slab)))?;
+    let ball = w.create_body(BodyDesc2d::dynamic_at(Vec2::Y * 3.))?;
+    let disk = Shape2d::Circle(Circle2d::try_new(0.5)?);
+    w.attach_shape(ball, ShapeDesc2d::new(disk))?;
+    for _ in 0..60 {
+        w.step(1. / 60., &InlineScheduler)?;
+    }
+    println!("{:?}", w.body_transform(ball));
+    Ok(())
+}
+```
+
+可以尝试在挂载形状前将弹性恢复系数（restitution）设为 0.7，观察弹跳效果并与[形状默认参数](/baryx/zh-cn/simulation/shapes-and-materials/)对照。

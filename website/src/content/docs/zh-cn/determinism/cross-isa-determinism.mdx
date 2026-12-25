@@ -1,0 +1,58 @@
+---
+title: "跨 ISA 零比特确定性"
+description: "在两种不同后端上重放相同的有序输入，并在每一步后逐比特比对精确的世界状态。"
+---
+import Preview from '../../../../components/Preview.astro';
+
+在两种不同后端上重放相同的有序输入，并在每一步后逐比特比对精确的世界状态。
+
+<Preview name="verim_simd_parity" flow="输入日志|SIMD 分发|逐比特比对" />
+
+## 固定不变的契约
+
+确定性在 Baryx 中始终默认开启，无需在 `simd` 特性与 `determinism` 特性之间二选一。更宽的向量通道只改变单次并行的计算量，而在 1 至 16 个工作线程范围内，约束排序、图着色与规约顺序必须始终保持完全一致。这也约束了底层指令的选择范围——引擎主动规避了融合乘加（FMA）与随平台变化的超越函数实现。
+
+| 后端 | 通道宽度 | 可用平台 |
+| --- | --- | --- |
+| `Scalar4` | 4 | 可移植参考后端 |
+| `Sse2` | 4 | x86-64 基线 |
+| `Avx2` | 8 | 支持 AVX2 的 x86-64 处理器 |
+| `Neon` | 4 | AArch64 |
+| `Wasm128` | 4 | 启用 SIMD128 的 WebAssembly |
+
+## 对比两路模拟结果
+
+1. 确保两路模拟使用完全相同的 crate 版本、资产字节流、步进间隔、插入顺序与求解器配置。`SimdMode::Auto` 为默认调度模式。
+2. 仅让 SIMD 调度后端作为唯一变量，向两个物理世界喂入相同数据，并比对完整的 32 字节 BLAKE3 状态摘要。
+3. 若出现分歧，立即停在首个失配的步进处。从两端分别导出 `BARYXWLD` 快照，将解码后的两个世界传入 **`diff_world_state_3d(&a, &b)`**（或 `diff_world_state_2d` / `diff_world_state_2d_f64`），即可离线精确定位首个产生差异的刚体、坐标轴、速度、形状、关节、接触或忽略碰撞对，粒度直达 1-ULP 原始比特位（`a_bits` 对比 `b_bits`）。在两端同时将 `SolverConfig::enable_determinism_log` 设为 `true` 重放，还可进一步锁定最先分叉的内部阶段。
+
+```rust
+use baryx::d3::*;
+
+fn sample(mode: SimdMode) -> Result<Vec<[u8; 32]>, PhysicsError> {
+    let cfg = SolverConfig { simd_mode: mode, ..Default::default() };
+    let mut w = World3d::try_with_config(-Vec3::Y * 9.81, cfg)?;
+    for i in 0..12 {
+        let id = w.create_body(BodyDesc3d::dynamic_at(Vec3::X * i as f32))?;
+        let shape = Shape3d::Sphere(Sphere3d::try_new(0.51)?);
+        w.attach_shape(id, ShapeDesc3d::new(shape))?;
+    }
+    let mut out = Vec::new();
+    for _ in 0..10 {
+        w.step(1. / 60.)?;
+        out.push(w.state_digest(DigestMode::ExactInternal)?);
+    }
+    Ok(out)
+}
+
+fn main() -> Result<(), PhysicsError> {
+    assert_eq!(sample(SimdMode::Scalar4)?, sample(SimdMode::Auto)?);
+    Ok(())
+}
+```
+
+本机回退路径有可能让两次调用实际命中同一后端，因此请务必记录运行时的真实调度后端。如需跨主机验证，请在各台机器上执行以下命令，并按门禁项、分支与检查点比对输出的 `parity_v1` 记录：
+
+```sh
+cargo run --locked --release --manifest-path bench/Cargo.toml -- --dump-parity
+```

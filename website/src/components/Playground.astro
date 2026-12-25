@@ -1,84 +1,85 @@
 ---
 const { mini = false } = Astro.props;
+const zh = (Astro.currentLocale ?? '').toLowerCase() === 'zh-cn';
 ---
-<physics-lab class:list={['lab', {mini}]}>
+<physics-lab class:list={['lab', {mini}]} data-lang={zh ? 'zh-CN' : 'en'}>
   <div class="lab-head">
     <span class="signal">WASM</span>
-    <select aria-label="Scene">
-      <option value="pyramid">3D Pyramid</option>
-      <option value="tower">3D 50-High Tower</option>
-      <option value="tumbler">2D Tumbler</option>
-      <option value="character">3D Character Stairs</option>
-      <option value="ragdoll">3D Active Ragdoll</option>
-      <option value="rollback">Rollback &amp; Determinism</option>
-      <option value="vehicle">3D Vehicle</option>
-      <option value="joints">3D Joint Bridge</option>
-      <option value="8">SoftBody Cloth</option>
-      <option value="9">Buoyancy</option>
-      <option value="10">Breakable Bridge</option>
-      <option value="11">Voxel World</option>
+    <select aria-label={zh ? '选择场景' : 'Scene'}>
+      <option value="pyramid">{zh ? '3D 金字塔' : '3D Pyramid'}</option>
+      <option value="tower">{zh ? '3D 50 层高塔' : '3D 50-High Tower'}</option>
+      <option value="tumbler">{zh ? '2D 旋转滚筒' : '2D Tumbler'}</option>
+      <option value="character">{zh ? '3D 角色爬梯' : '3D Character Stairs'}</option>
+      <option value="ragdoll">{zh ? '3D 主动布娃娃' : '3D Active Ragdoll'}</option>
+      <option value="rollback">{zh ? '回滚与确定性' : 'Rollback & Determinism'}</option>
+      <option value="vehicle">{zh ? '3D 载具悬挂' : '3D Vehicle'}</option>
+      <option value="joints">{zh ? '3D 关节吊桥' : '3D Joint Bridge'}</option>
+      <option value="8">{zh ? '软体布料' : 'SoftBody Cloth'}</option>
+      <option value="9">{zh ? '流体浮力' : 'Buoyancy'}</option>
+      <option value="10">{zh ? '可断裂吊桥' : 'Breakable Bridge'}</option>
+      <option value="11">{zh ? '体素地形' : 'Voxel World'}</option>
     </select>
     <span class="rate">60 Hz</span>
   </div>
   <div class="viewport">
-    <canvas aria-label="Live physics simulation. Drag to orbit, scroll to zoom, click to launch."></canvas>
-    <span class="hint">Drag to orbit · Scroll to zoom · Click to launch</span>
-    <span class="loading" role="status">Loading physics…</span>
+    <canvas aria-label={zh ? '实时物理模拟。拖动旋转视角，滚轮缩放，点击发射物体。' : 'Live physics simulation. Drag to orbit, scroll to zoom, click to launch.'}></canvas>
+    <span class="hint">{zh ? '拖动旋转 · 滚轮缩放 · 点击发射' : 'Drag to orbit · Scroll to zoom · Click to launch'}</span>
+    <span class="loading" role="status">{zh ? '正在加载物理引擎…' : 'Loading physics…'}</span>
   </div>
-  <div class="legend" aria-label="Color legend"></div>
+  <div class="legend" aria-label={zh ? '图例说明' : 'Color legend'}></div>
   <div class="telemetry">
-    <span>Tick <b data-tick>0</b></span>
-    <span>Bodies <b data-count>0</b></span>
-    <span class="debug-only">Awake <b data-awake>0</b></span>
-    <span class="debug-only">Sleep <b data-sleeping>0</b></span>
-    <span class="debug-only">Islands <b data-islands>0</b></span>
-    <span class="debug-only">Contacts <b data-contacts>0</b></span>
+    <span>{zh ? '步数' : 'Tick'} <b data-tick>0</b></span>
+    <span>{zh ? '刚体' : 'Bodies'} <b data-count>0</b></span>
+    <span class="debug-only">{zh ? '活跃' : 'Awake'} <b data-awake>0</b></span>
+    <span class="debug-only">{zh ? '休眠' : 'Sleep'} <b data-sleeping>0</b></span>
+    <span class="debug-only">{zh ? '物理岛' : 'Islands'} <b data-islands>0</b></span>
+    <span class="debug-only">{zh ? '接触' : 'Contacts'} <b data-contacts>0</b></span>
     <span>BLAKE3 <b data-digest>—</b></span>
   </div>
   <div class="controls">
-    <button data-play>Pause</button><button data-step>Step</button><button data-reset>Reset</button>
-    <button data-spawn>Spawn</button><button data-pose hidden>Enable motors</button>
+    <button data-play title={zh ? '暂停 / 继续 (Space)' : 'Pause / Play (Space)'}>{zh ? '暂停' : 'Pause'}</button><button data-step title={zh ? '单步推进 (S / .)' : 'Step one tick (S or .)'}>{zh ? '单步' : 'Step'}</button><button data-reset title={zh ? '重置场景 (R)' : 'Reset scene (R)'}>{zh ? '重置' : 'Reset'}</button>
+    <button data-spawn>{zh ? '发射' : 'Spawn'}</button><button data-pose hidden>{zh ? '开启电机' : 'Enable motors'}</button>
   </div>
   <div class="controls debug">
     <div class="debug-row debug-primary">
-      <label class="mode-select">View
-        <select data-view aria-label="View mode">
-          <option value="1" selected>Solid</option>
-          <option value="2">X-Ray</option>
-          <option value="0">Wire</option>
+      <label class="mode-select" title={zh ? '视图模式 (1/2/3)' : 'View mode (1/2/3)'}>{zh ? '视图' : 'View'}
+        <select data-view aria-label={zh ? '视图模式' : 'View mode'}>
+          <option value="1" selected>{zh ? '实体' : 'Solid'}</option>
+          <option value="2">{zh ? '透视' : 'X-Ray'}</option>
+          <option value="0">{zh ? '线框' : 'Wire'}</option>
         </select>
       </label>
-      <label class="mode-select color-mode">Color
-        <select data-color aria-label="Color mode">
-          <option value="0" selected>Motion</option>
-          <option value="1">Sleep</option>
-          <option value="2">Island</option>
-          <option value="3">Shape</option>
+      <label class="mode-select color-mode">{zh ? '配色' : 'Color'}
+        <select data-color aria-label={zh ? '配色模式' : 'Color mode'}>
+          <option value="0" selected>{zh ? '运动类型' : 'Motion'}</option>
+          <option value="1">{zh ? '休眠状态' : 'Sleep'}</option>
+          <option value="2">{zh ? '物理岛' : 'Island'}</option>
+          <option value="3">{zh ? '形状类型' : 'Shape'}</option>
         </select>
       </label>
-      <div class="presets" role="group" aria-label="Diagnostic presets">
-        <button type="button" data-preset="clean" class="active" aria-pressed="true">Clean</button>
-        <button type="button" data-preset="contacts" aria-pressed="false">Contacts</button>
-        <button type="button" data-preset="islands" aria-pressed="false">Islands</button>
-        <button type="button" data-preset="joints" aria-pressed="false">Joints</button>
-        <button type="button" data-preset="broadphase" aria-pressed="false">Broadphase</button>
+      <div class="presets" role="group" aria-label={zh ? '诊断预设' : 'Diagnostic presets'}>
+        <button type="button" data-preset="clean" class="active" aria-pressed="true" title={zh ? '纯净预设 (C 切换接触)' : 'Clean preset (C toggles Contacts)'}>{zh ? '纯净' : 'Clean'}</button>
+        <button type="button" data-preset="contacts" aria-pressed="false" title={zh ? '接触预设 (C)' : 'Contacts preset (C)'}>{zh ? '接触' : 'Contacts'}</button>
+        <button type="button" data-preset="islands" aria-pressed="false">{zh ? '物理岛' : 'Islands'}</button>
+        <button type="button" data-preset="joints" aria-pressed="false">{zh ? '关节' : 'Joints'}</button>
+        <button type="button" data-preset="broadphase" aria-pressed="false">{zh ? '宽相' : 'Broadphase'}</button>
       </div>
     </div>
     <div class="debug-row debug-layers">
-      <label title="Rigid body and virtual scene geometry"><input type="checkbox" data-bodies checked /> Bodies</label>
-      <label title="Contact witnesses and surface normals"><input type="checkbox" value="1" /> Contacts</label>
-      <label title="Contact normal impulse arrows"><input type="checkbox" value="32" /> Impulses</label>
-      <label title="Body linear velocity arrows"><input type="checkbox" value="8" /> Velocities</label>
-      <label title="Joint angular arcs, rails, and swing cones"><input type="checkbox" value="16" /> Limits</label>
-      <label title="Color contacts and joints by solver graph color"><input type="checkbox" value="64" /> Graph</label>
-      <label title="Center-of-mass local axes"><input type="checkbox" value="128" /> COM</label>
-      <label title="Tight shape AABBs"><input type="checkbox" value="2" /> AABBs</label>
-      <label title="Broadphase 4-wide BVH bounds"><input type="checkbox" value="4" /> BVH</label>
+      <label title={zh ? '刚体与虚拟场景几何体 (B)' : 'Rigid body and virtual scene geometry (B)'}><input type="checkbox" data-bodies checked /> {zh ? '形体' : 'Bodies'}</label>
+      <label title={zh ? '接触点与表面法线' : 'Contact witnesses and surface normals'}><input type="checkbox" value="1" /> {zh ? '接触' : 'Contacts'}</label>
+      <label title={zh ? '接触法向冲量箭头' : 'Contact normal impulse arrows'}><input type="checkbox" value="32" /> {zh ? '冲量' : 'Impulses'}</label>
+      <label title={zh ? '刚体线速度箭头' : 'Body linear velocity arrows'}><input type="checkbox" value="8" /> {zh ? '速度' : 'Velocities'}</label>
+      <label title={zh ? '关节角度弧、滑轨与摆动锥限位' : 'Joint angular arcs, rails, and swing cones'}><input type="checkbox" value="16" /> {zh ? '限位' : 'Limits'}</label>
+      <label title={zh ? '按求解器图着色渲染接触与关节' : 'Color contacts and joints by solver graph color'}><input type="checkbox" value="64" /> {zh ? '图着色' : 'Graph'}</label>
+      <label title={zh ? '质心局部坐标轴' : 'Center-of-mass local axes'}><input type="checkbox" value="128" /> {zh ? '质心' : 'COM'}</label>
+      <label title={zh ? '形状紧密包围盒 (AABB)' : 'Tight shape AABBs'}><input type="checkbox" value="2" /> {zh ? '包围盒' : 'AABBs'}</label>
+      <label title={zh ? '宽相 4 路 BVH 边界' : 'Broadphase 4-wide BVH bounds'}><input type="checkbox" value="4" /> {zh ? '宽相树' : 'BVH'}</label>
     </div>
   </div>
   <div class="controls snapshot">
-    <button data-capture>Capture snapshot</button><button data-restore disabled>Restore</button>
-    <output aria-live="polite">No saved tick</output>
+    <button data-capture>{zh ? '捕获快照' : 'Capture snapshot'}</button><button data-restore disabled>{zh ? '回滚恢复' : 'Restore'}</button>
+    <output aria-live="polite">{zh ? '未保存快照' : 'No saved tick'}</output>
   </div>
 </physics-lab>
 <script>

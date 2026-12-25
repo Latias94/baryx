@@ -1,0 +1,84 @@
+---
+title: "二进制持久化与网络同步"
+description: "以规范的 BARYXWLD v1 帧格式序列化完整模拟状态，在不破坏热启动的前提下执行客户端预测纠偏，并零分配回收 CoW 快照。"
+---
+
+将两级写时复制（CoW）[回滚快照](/baryx/zh-cn/determinism/rollback-snapshots/)与规范的 `BARYXWLD` v1 二进制持久化相结合，可用于中途加入（Late-join）全量同步、游戏存读档以及非破坏性客户端预测纠偏。
+
+## 规范的 `BARYXWLD` v1 持久化
+
+2D 与 3D 物理世界（`World2d`、`World2dF64`、`World3d`、`World3dF64`）均可将完整的权威状态——包括刚体、碰撞形状、关节、休眠孤岛、接触热启动冲量、带代际版本号的 ID 池以及已注册扩展——序列化为单一确定性的 `BARYXWLD` v1 数据帧：
+
+- `world.encode_binary_state(&mut bytes)` 写出以魔数 `b"BARYXWLD"` 开头的规范小端序二进制帧。
+- `world.decode_binary_state(&bytes)`（处理不可信网络载荷时请使用 `decode_binary_state_with_limits(&bytes, limits)`）以事务语义恢复目标世界；若载荷损坏或超出限额，目标世界会保持原样不被破坏。
+- 将该数据帧解码至全新的对等节点世界后，不仅可得到 0-bit 一致的 `state_digest(DigestMode::ExactInternal)`，后续步进也保持逐比特精确同步。
+
+## 非破坏性客户端纠偏
+
+当预测刚体收到权威服务端的纠偏数据时，应避免直接调用 `set_body_transform` 瞬移——那样会丢弃接触热启动冲量并唤醒整堆休眠刚体。推荐改用 `world.reconcile_body_state(id, pose, lin_vel, ang_vel, policy)`：
+
+| `ReconcileOutcome` | 含义 |
+| --- | --- |
+| `Skipped` | 有效状态已在休眠与速度容差范围内一致，无需修正 |
+| `SoftReconciled` | 偏差位于 `position_snap_threshold` 与 `rotation_snap_threshold` 阈值内；保留接触热启动冲量并增量更新宽相代理 |
+| `Teleported` | 超出阈值（或设置了 `preserve_warm_start: false`）；干净重置失效的旧接触 |
+
+无需恢复快照即可通过 `snapshot.body_change_flags(&world, id)` 将保留快照与当前活跃世界进行差异比对，获得 `BodyChangeFlags::{POSE, VELOCITY, SLEEP, TOPOLOGY, CREATED, DESTROYED}` 变更标志。
+
+## 在 `RollbackRing` 中回收 CoW 快照
+
+在 `RollbackRing` 中淘汰旧快照或截断预测分支时，请向 `capture_slot_for_step_with` 和 `truncate_after_with` 传入 `|old| world.recycle_snapshot(old)`。此举会立即将独占的 CoW 页面与休眠分片归还世界对象池，同时保持热缓冲区常驻以实现稳态零堆分配。
+
+## 中途加入同步与平滑纠偏
+
+```rust
+use baryx::core::rollback::RollbackRing;
+use baryx::core::{BodyChangeFlags, ReconcileOutcome, ReconcilePolicy};
+use baryx::d3::*;
+
+fn main() -> Result<(), PhysicsError> {
+    let mut server = World3d::new();
+    let ball = server.create_body(BodyDesc3d::dynamic_at(Vec3::Y * 2.0))?;
+    server.attach_shape(ball, ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.4)?)))?;
+    for _ in 0..15 {
+        server.step(1.0 / 60.0)?;
+    }
+
+    // 编码权威服务端状态，并同步给中途加入的客户端。
+    let mut bytes = Vec::new();
+    server.encode_binary_state(&mut bytes)?;
+    assert_eq!(&bytes[..8], b"BARYXWLD");
+
+    let mut client = World3d::new();
+    client.decode_binary_state(&bytes)?;
+    assert_eq!(
+        client.state_digest(DigestMode::ExactInternal)?,
+        server.state_digest(DigestMode::ExactInternal)?
+    );
+
+    // 通过 CoW 页面回收机制向 RollbackRing 捕获快照，并与推进后的状态做差异检测。
+    let mut ring = RollbackRing::<World3dSnapshot>::try_with_capacity(8)?;
+    let slot = ring.capture_slot_for_step_with(client.step_index(), |old| {
+        client.recycle_snapshot(old);
+    });
+    client.capture_snapshot(slot);
+    client.step(1.0 / 60.0)?;
+    let flags = ring.find_step(15).unwrap().body_change_flags(&client, ball);
+    assert!(flags.contains(BodyChangeFlags::POSE));
+
+    // 小幅权威纠偏不会破坏已有的接触热启动冲量。
+    let pose = client.body_transform(ball).unwrap();
+    let (v, w) = client.body_velocity(ball).unwrap();
+    let outcome = client.reconcile_body_state(
+        ball,
+        BodyPose3d::new(pose.p + Vec3::new(0.02, 0.0, 0.0), pose.q),
+        v,
+        w,
+        ReconcilePolicy::default(),
+    )?;
+    assert_eq!(outcome, ReconcileOutcome::SoftReconciled);
+    Ok(())
+}
+```
+
+完整的中途加入、客户端平滑纠偏与倒带重放循环参见 [binary_persistence_and_reconcile.rs](https://github.com/Latias94/baryx/blob/main/examples/binary_persistence_and_reconcile.rs)。

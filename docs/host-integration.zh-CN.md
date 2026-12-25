@@ -1,0 +1,282 @@
+# 宿主引擎集成最佳实践
+
+将 Baryx（`baryx-2d`、`baryx-3d` 及玩法扩展模块）集成至自研游戏引擎、ECS 调度器、动画/IK 管线或回滚网络同步（rollback netcode）主循环的实用工程规范。
+
+## 标准固定步长帧序
+
+将所有物理写操作集中在单一确定性固定步长阶段（`dt = 1.0 / 60.0`）内执行，对可变帧增量做上限裁剪，并限制追帧子步（catch-up sub-ticks）次数。所有世界、控制器与对象池类型均实现 `Send + Sync + 'static`，可直接作为 ECS 资源存放。
+
+```text
+1. 固定步长累加器（dt = 1/60，限制追帧步数）
+2. 暂存运动学平台目标位姿，并提交到期的静态地形区块
+3. 若上一步之后发生过拓扑或目标变更，调用 sync_queries()
+4. 只读并发查询阶段（&QueryView3d）：
+   - AI / 玩法射线检测与形状扫掠
+   - 动画足部 IK（foot-IK）探针
+   - CharacterVirtual3d::extended_update(..., &query_view, &mut commands)
+   （在修改世界之前释放 QueryView3d 借用）
+5. apply_batch_ordered(&mut command_buffers)
+6. 推进仿真：
+   - step_with_scheduler(dt, &scheduler)，或
+   - 在同一世界上组合调用 RagdollPool3d / VehicleController3d 钩子
+7. 稀疏宿主写回：
+   - 读取 moved_bodies()（在 prev_pose -> pose 间插值；若 record.teleported 为真则立即重置）
+   - 消费确定性有序的 world.events()
+   - 按 render_origin 相对坐标读回布娃娃姿态，随后执行次级动画（头发/布料）
+```
+
+- **查询纪元规范（Query epoch discipline）**：`world.sync_queries()?` 返回一个借用的 `QueryView3d<'_, P>`（其 `Deref` 目标为 `&World3dCore<P>`）。可在多个并行只读系统之间自由共享该不可变借用，随后在调用 `apply_batch_ordered`、`step` 或任何会修改世界的扩展方法之前将其释放。
+- **避免全实体遍历扫描**：遍历 `world.moved_bodies()` 而非世界中的全部刚体。休眠刚体与静态刚体不会产生任何移动记录。将完整的宿主实体标识位存入 `BodyDesc3d::user_data`，并在写回变换前校验实体存活状态。
+- **渲染插值与瞬移处理**：使用固定步长余数 `alpha` 在 `record.prev_pose` 与 `record.pose` 之间平滑插值。当 `record.teleported` 为 `true`——或刚刚完成回滚快照恢复时——直接贴合视觉变换并重置插值基准，防止物体在画面上拖影拉丝。
+
+## 大世界与相对渲染原点桥接
+
+根据地图半径预先选定一种坐标系策略：
+
+| 策略 | 权威世界类型 | 适用场景 | 宿主边界规则 |
+| --- | --- | --- | --- |
+| **双精度世界 + 渲染原点** | `World3dF64` / `World2dF64`（`f64-world`） | 无缝开放世界（> 约 2 km）、流式地形区块 | 将 `render_origin: DVec3` 对齐到 2 的整数次幂米级网格（如 256 m）；先在 `f64` 中做减法，再收窄为 `f32`。 |
+| **浮动原点重定位（Rebase）** | `World3d` / `World2d`（`f32`） | 偏好 `f32` 存储的单区世界 | 在共享固定 tick 调用 `world.shift_origin(delta)?`，并在同一 tick 事务中同步平移角色、载具、渲染器与导航目标。 |
+
+将 `World3dF64` 桥接到 `f32` 渲染器或动画运行时时：
+
+- **将 `render_origin` 对齐至 2 的幂**（如 `256.0` 或 `512.0` 米）。2 的幂在 IEEE-754 浮点数中可精确表示，因此重定位原点不会引入任何亚毫米级舍入漂移。
+- **跨边界的查询计算全程保持 `f64`**：调用 `cast_ray_f64` 或 `cast_shape` 前在 `f64` 中加上 `render_origin`；拿到结果后先在 `f64` 中从 `hit.point` / `hit.witness_target` 减去 `render_origin`，再收窄到 `f32`。
+- **优先使用内置相对原点读取接口**：调用 `RagdollInstance3d::read_world_poses_relative_to`、`RagdollInstance3d::read_local_bone_poses_relative_to`（以及 `ArticulatedRagdoll3d` 的对应接口）与 `world.debug_draw_relative_to(render_origin, flags, &mut sink)`，不要把原始 `DVec3` 直接强转为 `Vec3`。
+
+## 空间查询语义与常见陷阱
+
+以下 4 类容易被忽略的查询边界行为若未妥善处理，往往会在宿主适配层埋下隐患：
+
+| 查询情形 | Baryx 契约 | 推荐宿主处理方式 |
+| --- | --- | --- |
+| **射线起点位于实体内部** | `cast_ray` / `cast_ray_f64` 返回 `started_inside == true`、`t == 0.0`、`point == origin`，以及回退法线 `-dir`。 | 对于在台阶边缘可能轻微嵌入地面的足部 IK 或坡度探针，检查 `hit.started_inside` 并调用 `view.project_point(origin, radius, filter)?` 以恢复真实的外向表面点与法线。 |
+| **形状扫掠比例与状态** | `cast_shape` 接收位移 `d = unit_dir * max_dist`，返回 `[0, 1]` 区间内的 `precise_fraction` 与 5 种 `ShapeCastStatus` 枚举之一。 | 先防卫 `max_dist == 0.0`。将 `Hit`、`InitialOverlap` 与 `ZeroMotion` 视为阻挡命中；将 `Separating` 视为未命中；对 `IterationCap` 采取保守处理。坡度对齐优先使用 `hit.surface_normal` 而非 `hit.contact_normal` 以免台阶棱角把脚向外踢偏，并在薄双面几何上检查 `hit.back_face`。 |
+| **排除多刚体自身骨架** | `QueryFilter3d` 支持 1 个 `exclude_body` 外加最多 4 个内联 `excluded_bodies`（通过 `.exclude_bodies(&ids)?`）。 | 对于包含内层刚体与 12–20 根骨骼布娃娃/受击盒的角色，可将受击盒隔离到专用的 `CollisionFilter` 层级位以便 BVH 剪枝，或使用 `cast_ray_f64_with_collector` / `cast_shape_with_collector` 仅剔除角色自身的 `body_ids()`，同时保留对其他角色的命中。在密集场景（> 16 个有效命中）中通过 `cast_shape_with_scratch` 复用 `ShapeCastScratch3d` 以实现稳态零分配。 |
+| **刚体 vs `ArticulationTree`** | `cast_ray` 与 `cast_shape` 仅查询刚体；约化坐标铰接体位于独立的查询通道。 | 默认查询会自动忽略 `ArticulatedRagdoll3d` 连杆。当射线或扫掠需要同时命中铰接桥、起重机或铰接布娃娃连杆时，使用 `cast_ray_articulation` / `cast_shape_articulation` 或统一接口 `cast_ray_all_targets` / `cast_shape_all_targets`（`QueryTarget3d`）。 |
+
+下面这份自包含适配器示例组合了 `256 m` 二次幂对齐的 `render_origin`、`started_inside` 投影回退、`ShapeCastStatus` 分流处理以及可复用的扫掠暂存缓冲区：
+
+```rust
+use baryx::d3::*;
+use baryx::geom3d::ShapeCastStatus;
+
+struct RenderOriginBridge {
+    origin: DVec3,
+    scratch: ShapeCastScratch3d,
+}
+
+impl RenderOriginBridge {
+    fn rebase_if_needed(&mut self, focus_world: DVec3, snap_meters: f64) -> Option<Vec3> {
+        let next = DVec3::new(
+            (focus_world.x / snap_meters).floor() * snap_meters,
+            (focus_world.y / snap_meters).floor() * snap_meters,
+            (focus_world.z / snap_meters).floor() * snap_meters,
+        );
+        let delta = next - self.origin;
+        if delta == DVec3::ZERO {
+            return None;
+        }
+        self.origin = next;
+        Some(Vec3::new(delta.x as f32, delta.y as f32, delta.z as f32))
+    }
+
+    fn probe_ground(
+        &self,
+        view: &QueryView3d<'_, DVec3>,
+        local_origin: Vec3,
+        max_dist: f32,
+        exclude: &[BodyId],
+    ) -> Result<Option<(Vec3, Vec3)>, PhysicsError> {
+        let filter = QueryFilter3d::ALL.exclude_bodies(exclude)?;
+        let world_origin = self.origin + local_origin.to_dvec3();
+        let Some(hit) = view.cast_ray_f64(world_origin, -Vec3::Y, max_dist as f64, filter)? else {
+            return Ok(None);
+        };
+        if hit.started_inside {
+            if let Some(proj) = view.project_point(world_origin, 0.5, filter)? {
+                let d = proj.point - self.origin;
+                return Ok(Some((Vec3::new(d.x as f32, d.y as f32, d.z as f32), proj.normal)));
+            }
+        }
+        let d = hit.point - self.origin;
+        Ok(Some((Vec3::new(d.x as f32, d.y as f32, d.z as f32), hit.normal)))
+    }
+
+    fn sweep_foot(
+        &mut self,
+        view: &QueryView3d<'_, DVec3>,
+        radius: f32,
+        local_origin: Vec3,
+        delta: Vec3,
+        exclude: &[BodyId],
+    ) -> Result<Option<(f32, Vec3)>, PhysicsError> {
+        let shape = Shape3d::Sphere(Sphere3d::try_new(radius)?);
+        let world_origin = self.origin + local_origin.to_dvec3();
+        let filter = QueryFilter3d::ALL.exclude_bodies(exclude)?;
+        let hit = view.cast_shape_with_scratch(
+            &shape,
+            BodyPose3d::new(world_origin, Quat::IDENTITY),
+            delta,
+            filter,
+            &mut self.scratch,
+            |_| true,
+        )?;
+        Ok(hit.and_then(|h| match h.status {
+            ShapeCastStatus::Hit | ShapeCastStatus::InitialOverlap | ShapeCastStatus::ZeroMotion => {
+                Some(((h.precise_fraction * delta.length() as f64) as f32, h.surface_normal))
+            }
+            ShapeCastStatus::Separating | ShapeCastStatus::IterationCap => None,
+        }))
+    }
+}
+
+fn main() -> Result<(), PhysicsError> {
+    let mut world = World3dF64::new();
+    let ground = world.create_body(BodyDesc3d::static_at(DVec3::new(50_000.0, -0.5, 0.0)))?;
+    world.attach_shape(
+        ground,
+        ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::new(20.0, 0.5, 20.0))?)),
+    )?;
+    let mut bridge = RenderOriginBridge {
+        origin: DVec3::ZERO,
+        scratch: ShapeCastScratch3d::default(),
+    };
+    let shift = bridge.rebase_if_needed(DVec3::new(50_000.0, 0.0, 0.0), 256.0);
+    assert!(shift.is_some());
+
+    let view = world.sync_queries()?;
+    let local_probe = Vec3::new((50_000.0 - bridge.origin.x) as f32, 1.0, 0.0);
+    let (p, n) = bridge.probe_ground(&view, local_probe, 2.0, &[])?.expect("ground hit");
+    assert!(p.y.abs() < 1e-3 && n.y > 0.99);
+    let (dist, surf_n) = bridge
+        .sweep_foot(&view, 0.15, local_probe, -Vec3::Y * 2.0, &[])?
+        .expect("sweep hit");
+    assert!((dist - 0.85).abs() < 1e-2 && surf_n.y > 0.99);
+    Ok(())
+}
+```
+
+## 角色、布娃娃与动画系统交接
+
+保持玩法物理与视觉动画的职责边界清晰解耦：
+
+- **不要将 `CharacterVirtual3d::ground_position()` 直接用作足部 IK 目标。** 在楼梯与陡峭台阶边缘处，胶囊体底部悬于踏板之上。应改用 `character.ground_state()`（`GroundState::OnGround` 对比 `InAir` / `NotSupported`）控制锁脚开关，并通过上方的查询桥接投射专用的足部射线或球体扫掠。
+- **将 `character.relative_velocity()` 输入移动状态机与动作匹配（motion matching）。** `relative_velocity()` 已自动扣除脚下支撑平台的携带速度，因此站在移动电梯或甲板上的角色会自然保持待机，而不会原地播放奔跑循环。
+- **使用 `BodyId::raw()` 作为承载物键值。** `BodyId::raw()` 以规范布局将 `(index, generation)` 打包为 `u64`，可与 `world.body_type(id)`（`Static` 对比 `Kinematic` / `Dynamic`）自然配合。若承载系统还需搭乘 `ArticulationLinkId`，请通过一张轻量的宿主承载映射表统一映射 `QueryTarget3d` 的两种变体，不要复用或魔改 `BodyId` 原始比特位。
+- **将视觉骨架映射到更精简的布娃娃骨骼子集。** 在渲染骨架（60–150 根骨骼）与布娃娃（12–20 根骨骼）之间维护一张双向索引映射表。将 `read_local_bone_poses_relative_to` 写回动画姿态时，仅应用子骨骼旋转并保留绑定态（rest）骨长，避免细微的关节柔度把蒙皮网格拉长变形。
+- **闭环布娃娃状态切换**：
+  1. *动画 → 布娃娃*：将连续两帧动画世界姿态采样 `(previous, current, dt)` 传入 `RagdollPool3d::spawn` 或 `activate`，使四肢准确继承线速度与角速度。
+  2. *主动布娃娃（Active Ragdoll）*：通过 `set_active_target` 写入 IK 后的局部目标姿态，步进对象池，按相对 `render_origin` 读回姿态，并将布娃娃骨骼胶囊作为外部碰撞体交给次级弹簧/头发/布料解算器。
+  3. *布娃娃 → 动画*：捕获最终物理姿态作为宿主惯性化（inertialization）/混合的起始姿态，随后调用 `pool.park(&mut world, slot)` 回收槽位，实现零堆内存抖动。
+
+## 数学库互操作、Cargo 特性与线程规范
+
+- **干净的 `glam` Feature 统一**：`baryx` 的可选 `glam` feature 仅以 `default-features = false, features = ["nostd-libm", "f64"]` 拉入 `glam`，因此启用 `baryx/glam` 不会把 `libm` 传染给渲染器侧对 `glam` 的使用。宿主既可启用 `baryx/glam` 获得 `From`/`Into` 转换，也可在边界直接拷贝字段。
+- **MSRV 与 `no_std`**：`verim` 支持 Rust `1.85+`，零强制依赖且无堆分配器需求（非常适合用于共享网络同步或动画数学 crate）。完整的 `baryx` 工作区在 `#![no_std]` + `alloc` 下支持 Rust `1.88+`。
+- **将 `DeterministicFpGuard` 作用域收窄到最小**：Baryx 在内部通过 RAII 守卫管理浮点控制标志。不要在无关的渲染、音频或第三方数学代码期间一直持有 `DeterministicFpGuard`。
+- **自定义 `TaskScheduler` 不变量**：确保每个逻辑工作索引 `0..n` 恰好执行一次，在返回前 join 全部工作线程，避免可能导致线程池饥饿的嵌套阻塞派发，并按确定性键 `(tick, phase, producer)` 对每份 `CommandBuffer` 排序——绝不能依赖工作线程的完成顺序。
+
+## 内存安全与 Unsafe 隔离
+
+工作区 13 个库中的 11 个——包括 `baryx`、`baryx-foundation`、两个几何 crate、两个物理引擎、`baryx-vhacd` 以及全部 4 个玩法扩展——均强制开启 `#![forbid(unsafe_code)]`，并由 CI 中的 `ci/check_boundaries.py` 持续校验。库代码中的 `unsafe` 仅严格收口于 `verim`（`simd/` 硬件内建指令与 `fp_guard/` MXCSR/FPCR 守卫）以及 `baryx-core`（在 `DisjointVerifier` 唯一性证明之后的 `disjoint` 图着色 `&[UnsafeCell<T>]` 原始指针散射写入，外加 `ResidentThreadPool`），并持续在 Miri 下接受审计（`cargo +nightly miri test --locked --lib -p verim -p baryx-core`）。
+
+## 回滚、状态校正与二进制持久化清单
+
+在场景加载阶段预先分配 `World3dSnapshot` 槽位（或 `RollbackRing`）、`RagdollPool3d` 容量、`CharacterVirtual3d` 状态缓冲区以及 `ShapeCastScratch3d`，从而确保稳态步进、快照捕获、状态恢复与空间查询全程零堆分配。
+
+- **优先使用注册式控制器，自动融入回滚与 `BARYXWLD` 同步**：`CharacterVirtual3d::register(&mut world, ext_id, settings, pos)`（以及 `CharacterVirtual2d::register`）、`VehicleController3d::register`、`MotorcycleController3d::register`、`TrackedVehicleController3d::register`、`SoftBodyController3d::register` 和 `RagdollPool3d` 会直接作为世界扩展挂载，使 `World3dSnapshot`、`shift_origin` 以及 `encode_binary_state` / `decode_binary_state`（`BARYXWLD` v1）自动完成同步。未注册的 `CharacterVirtual3d::new(...)` 句柄仍然可以通过显式 `capture_state` / `restore_state` 使用。
+- **及时回收被淘汰的 CoW 快照**：向 `RollbackRing::capture_slot_for_step_with` 与 `truncate_after_with` 传入 `|old| world.recycle_snapshot(old)`，立即归还独占 CoW 页与休眠内存块（sleeping slabs）。
+- **在不抹除热启动的前提下校正权威纠偏**：通过 `world.reconcile_body_state(id, pose, lin_vel, ang_vel, ReconcilePolicy::default())`（返回 `ReconcileOutcome::SoftReconciled` 或 `Teleported`）应用服务器的小幅状态偏差，并用 `snapshot.body_change_flags(&world, id)`（`BodyChangeFlags`）比对保留检查点的差异。
+- **使用 `BARYXWLD` v1 同步中途加入节点**：调用 `world.encode_binary_state(&mut bytes)` 与 `peer.decode_binary_state(&bytes)`（对不可信网络帧使用 `decode_binary_state_with_limits`），实现 `DigestMode::ExactInternal` 0 比特偏差一致。
+
+```rust
+use baryx::character::{CharacterSettings3d, CharacterVirtual3d, UpdateSettings};
+use baryx::core::{ReconcileOutcome, ReconcilePolicy};
+use baryx::d3::*;
+
+fn main() -> Result<(), PhysicsError> {
+    let mut world = World3d::new();
+    let floor = world.create_body(BodyDesc3d::static_at(Vec3::new(0.0, -0.5, 0.0)))?;
+    world.attach_shape(
+        floor,
+        ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::new(10.0, 0.5, 10.0))?)),
+    )?;
+    let crate_id = world.create_body(BodyDesc3d::dynamic_at(Vec3::new(2.0, 0.5, 0.0)))?;
+    world.attach_shape(
+        crate_id,
+        ShapeDesc3d::new(Shape3d::Box(Box3d::try_new(Vec3::splat(0.5))?)),
+    )?;
+    // 注册 CharacterVirtual3d，使 World3dSnapshot 与 BARYXWLD 自动跟踪其状态。
+    let mut player = CharacterVirtual3d::register(
+        &mut world,
+        1,
+        CharacterSettings3d::default(),
+        Vec3::new(0.0, 1.0, 0.0),
+    )?;
+    let mut commands = CommandBuffer3d::new(0, 0, 1);
+    let mut world_snap = World3dSnapshot::default();
+
+    // 1. 在同一精确 tick 同时捕获世界与已注册控制器的快照。
+    let _ = world.sync_queries()?;
+    world.capture_snapshot(&mut world_snap);
+
+    // 2. 推进一个标准 tick：查询 -> 释放视图 -> 提交命令 -> 步进。
+    let dt = 1.0 / 60.0;
+    let step_once = |world: &mut World3d,
+                     player: &mut CharacterVirtual3d,
+                     commands: &mut CommandBuffer3d,
+                     tick: u64|
+     -> Result<(), PhysicsError> {
+        commands.clear(tick);
+        player.set_relative_velocity(Vec3::new(3.0, 0.0, 0.0))?;
+        {
+            let view = world.query_view()?;
+            player.extended_update(dt, -Vec3::Y * 9.81, UpdateSettings::default(), &view, commands)?;
+        }
+        world.apply_batch_ordered(std::slice::from_mut(commands))?;
+        world.step(dt)
+    };
+
+    step_once(&mut world, &mut player, &mut commands, 1)?;
+    let predicted_pos = player.position();
+    let predicted_digest = world.state_digest(DigestMode::ExactInternal)?;
+
+    // 3. 验证 BARYXWLD v1 中途加入二进制状态的往返一致性。
+    let mut wire = Vec::new();
+    world.encode_binary_state(&mut wire)?;
+    assert_eq!(&wire[..8], b"BARYXWLD");
+
+    // 4. 对小幅动态刚体偏差执行软校正，同时保留接触热启动。
+    let pose = world.body_transform(crate_id).unwrap();
+    let (v, w) = world.body_velocity(crate_id).unwrap();
+    let outcome = world.reconcile_body_state(
+        crate_id,
+        BodyPose3d::new(pose.p + Vec3::new(0.02, 0.0, 0.0), pose.q),
+        v,
+        w,
+        ReconcilePolicy::default(),
+    )?;
+    assert_eq!(outcome, ReconcileOutcome::SoftReconciled);
+
+    // 5. 回滚世界（已注册角色自动同步回滚），重新同步查询并重放。
+    world.restore_snapshot(&world_snap)?;
+    let _ = world.sync_queries()?;
+    step_once(&mut world, &mut player, &mut commands, 1)?;
+
+    assert_eq!(player.position(), predicted_pos);
+    assert_eq!(world.state_digest(DigestMode::ExactInternal)?, predicted_digest);
+    Ok(())
+}
+```
+
+- **在 `restore_snapshot` 之后重置宿主缓存**：丢弃陈旧的 `moved_bodies()` 增量，重置视觉插值基准（`prev_pose = pose`），并且绝不要复用在已废弃推测时间线上创建的 `BodyId`。
+- **保持玩法输入确定性**：在任何会发射力、冲量或 `CommandBuffer` 指令的玩法系统中，使用 `verim::math` 替代平台 `libm`，并避免依赖 `HashMap` 遍历顺序。
+
+## 诊断、调试绘制与 1-ULP 离线差异定位
+
+- **分色、实体/线框与视锥裁剪调试叠加层**：在 `DebugDrawFlags` 上选择 `DebugColorMode::{MotionType, SleepState, Island, ShapeType}` 与 `DebugShapeMode::{Wireframe, Solid, SolidWithWireframe}`（实现默认空操作的 `DebugDraw2d::triangle` / `DebugDraw3d::triangle` 回调，即可渲染外向逆时针绕序 CCW 着色几何体，消除背面边线杂乱感），并按需启用诊断图层（`center_of_mass`、`velocities`、`joint_limits`、`contact_impulses`、`graph_colors`、`articulations`）。通过 `debug_draw_relative_to_in_bounds(render_origin, Some(visible_aabb), flags, &mut sink)` 传入相对相机原点与可见视锥包围盒（在 `World2dF64`、`World3d` 和 `World3dF64` 上接口对称），在大世界下依然保持清晰且复杂度为 O(visible)。
+- **零分配扩展模块叠加层**：使用 `CharacterVirtual2d`/`3d::debug_draw_relative_to`、`VehicleController3d`/`MotorcycleController3d`/`TrackedVehicleController3d::debug_draw_relative_to`、`SoftBodyController3d::debug_draw_relative_to` 与 `RagdollPool3d`/`ArticulatedRagdoll3d::debug_draw_relative_to` 将玩法控制器与刚体世界同屏绘制——在接收器（sink）预热后全程零堆分配。
+- **零分配统计计数与分阶段耗时剖析**：读取 `world.stats()`（`WorldStats2d` / `WorldStats3d`）实时查看活跃/休眠刚体、孤岛、接触点、形状、关节与 BVH 节点数量；配合可选的单调纳秒时钟（`set_profile_clock`）读取 `world.step_profile()`（`StepProfile2d` / `StepProfile3d`），在不改动任何仿真比特的前提下获取各阶段耗时。
+- **单次调用精准定位回滚或跨主机失步**：当两个节点在 `DigestMode::ExactInternal` 上出现分歧时，离线加载两份 `BARYXWLD` 快照并调用 `diff_world_state_2d(&a, &b)` / `diff_world_state_2d_f64(&a, &b)` / `diff_world_state_3d(&a, &b)`，即可精确定位首个出现差异的刚体、坐标轴、速度、形状、关节、接触点或忽略配对，直至精确的 `a_bits` / `b_bits`。
+- **运行时原地调参且无接触闪烁**：`World2d` 与 `World3d` 均支持 `set_shape_material(...)`（原地更新摩擦系数、弹性恢复系数、阻尼阻力与传送带切向速度，不会淘汰活跃接触点，也不会触发多余的 `End`/`Begin` 事件对）以及无需拆建关节的 `set_joint_collide_connected(joint, enabled)`。注意：零质量的动态刚体（未挂载实体形状，或仅挂载零密度传感器且未调用 `set_body_mass_properties`）不会在重力下产生加速度。

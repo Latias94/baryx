@@ -1,0 +1,82 @@
+---
+title: "轮式载具"
+description: "底盘为独立刚体，各虚拟车轮通过几何探测采样路面，并将悬架压缩量与轮胎滑移转化为作用力。"
+---
+import Preview from '../../../../components/Preview.astro';
+
+底盘为独立刚体，各虚拟车轮通过几何探测采样路面，并将悬架压缩量与轮胎滑移转化为作用力。
+
+<Preview name="vehicle-3d" flow="路面探测|悬架与轮胎力|驱动底盘" />
+
+## 核心概念
+
+坐标系约定为 +Z 向前、+Y 向上、+X 向右。路面探测从悬架硬点（Hardpoint）发出：射线（`Raycast`）开销最低，球体扫掠（`SphereCast`）可平滑过渡路缘石，圆柱扫掠（`CylinderCast`）则能准确体现轮胎宽度。请勿将虚拟车轮包含在底盘碰撞体中。
+
+| 参数项 | 默认值 | 调校效果 |
+| --- | --- | --- |
+| `radius` / `width` | 0.35 / 0.22 m | 探测净空尺寸 |
+| `probe` | `Raycast` | 应对路缘石时可对比 `SphereCast` 与 `CylinderCast` |
+| 静止 / 最小 / 最大长度 | 0.4 / 0.12 / 0.55 m | 硬点至轮毂的悬架行程 |
+| 弹簧刚度 | 32,000 N/m | 单轮载荷下的静态压缩量 |
+| 压缩 / 回弹阻尼 | 3,400 / 4,200 N·s/m | 抑制悬架压缩与回弹速度 |
+| 轮胎摩擦系数 | 1 | 纵向与横向共享的摩擦圆上限 |
+| `steer` | `false` | 按车轮逐个启用转向 |
+
+## 驱动后轮轴
+
+1. 启用 `vehicle` 特性。添加平坦路面，并为盒状底盘碰撞体配置与体积相匹配的密度。
+2. 为一对前轮开启转向，并将一对后轮接入开放式差速器（Open Differential）。差速器决定哪些车轮获得发动机扭矩，每个车轮最多只能归属一个差速器。
+3. 在捕获快照前完成载具注册。先让底盘在重力下回落稳定，随后在每个固定步长中提供相同的油门与转向输入。
+
+```rust
+use baryx::{d3::*, vehicle::*};
+
+fn main() -> Result<(), PhysicsError> {
+    let mut w = World3d::new();
+    let road = w.create_body(BodyDesc3d::static_at(-Vec3::Y * 0.5))?;
+    let surface = Box3d::try_new(Vec3::new(50., 0.5, 50.))?;
+    w.attach_shape(road, ShapeDesc3d::new(Shape3d::Box(surface)))?;
+    let car = w.create_body(BodyDesc3d::dynamic_at(Vec3::Y))?;
+    let hull = Box3d::try_new(Vec3::new(0.8, 0.2, 1.5))?;
+    let mut chassis = ShapeDesc3d::new(Shape3d::Box(hull));
+    chassis.density = 625.;
+    w.attach_shape(car, chassis)?;
+    let wheels = [(-0.8, 1.2), (0.8, 1.2), (-0.8, -1.2), (0.8, -1.2)]
+        .map(|(x, z)| {
+            let mut wheel = WheelDesc3d::new(Vec3::new(x, 0., z));
+            wheel.steer = z > 0.;
+            wheel
+        });
+    let mut desc = VehicleDesc3d::new(wheels.into());
+    desc.differentials.push(DifferentialDesc {
+        left: 2, right: 3, kind: DifferentialKind::Open, torque_share: 1.,
+    });
+    let mut controller = VehicleController3d::register(&mut w, 1, car, desc)?;
+    for tick in 0..180 {
+        let mut input = VehicleInput::default();
+        if tick >= 90 {
+            input.throttle = 0.6;
+            input.steer = 0.2;
+        }
+        controller.step(&mut w, 1. / 60., input)?;
+    }
+    println!("Front load in N: {}", controller.wheel_state(0)?.suspension_force);
+    Ok(())
+}
+```
+
+## 调校顺序
+
+在提高轮胎抓地力之前，先检查满载状态下的离地间隙。悬架触底会将载荷直接冲击到底盘碰撞体上。若底盘持续振荡，可逐步增大阻尼，随后测试制动叠加转向时的表现——复合滑移可能会耗尽轮胎的摩擦圆预算。场景中存在多辆载具时，请先依次对每辆载具调用 `prepare_step`，再统一推进一次物理世界；单个控制器的便捷方法 `step` 内部已包含推进世界的调用。
+
+## 摩托车、履带载具与 `f64-world`
+
+`baryx-vehicle` 内置三类载具控制器，共享同一套悬架探测、轮胎接触、快照回滚与浮原点重定位机制：
+
+| 控制器（`f32`） | `f64-world` 别名 | 转向与传动模型 |
+| --- | --- | --- |
+| `VehicleController3d` | `VehicleController3dF64` | 多轮阿克曼/平行转向、差速器、变速箱与防倾杆 |
+| `MotorcycleController3d` | `MotorcycleController3dF64` | 前后串联悬架、后轮驱动、限幅侧倾弹簧与瞬态反打转向（`MotorcycleDesc3d`、`MotorcycleInput3d`、`MotorcycleTelemetry3d`） |
+| `TrackedVehicleController3d` | `TrackedVehicleController3dF64` | 两侧独立 `2..=16` 个负重轮组，支持差速滑移转向与原地中心转向（`TrackedVehicleDesc3d`、`TrackedVehicleInput3d::from_throttle_steer`、`TrackedVehicleTelemetry3d`） |
+
+注册到同一物理世界的每辆载具都应分配唯一且稳定的 `extension_id`，每步先逐个调用 `prepare_step`（或 `prepare_stored`），再统一执行一次 `world.step(dt)`。多载具爬坡与压弯转向的完整示例参见 [motorcycle_and_tracked.rs](https://github.com/Latias94/baryx/blob/main/examples/motorcycle_and_tracked.rs)。

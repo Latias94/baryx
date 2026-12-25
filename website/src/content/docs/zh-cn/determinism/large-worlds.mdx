@@ -1,0 +1,54 @@
+---
+title: "大世界坐标与地形流式加载"
+description: "合理选择坐标精度并在固定步进边界调度地形分块变更，让远离原点处的微小运动依然精准可见。"
+---
+import Preview from '../../../../components/Preview.astro';
+
+合理选择坐标精度并在固定步进边界调度地形分块变更，让远离原点处的微小运动依然精准可见。
+
+<Preview name="large-world-f64" flow="后台准备分块|按步进排队|提交并查询" />
+
+## 选择合适的坐标体系
+
+| 世界类型 | 位置精度 | 局部求解 | 代价与约束 |
+| --- | --- | --- | --- |
+| `World3d` | 默认 `f32` | `f32` | 大跨度场景需定期重设浮原点 |
+| `World3dF64` | 启用 `f64-world` 后为 `f64` | `f32` | 权威坐标存储宽度更宽 |
+| `World2dF64` | 双精度位置 API | `f32` 局部运动 | 需维护局部渲染参考系 |
+
+启用 `f64-world` 特性只会增量追加双精度类型，不会改变现有 `World3d` 的签名。若采用浮原点方案，请在所有节点约定的公共步进调用 `world.shift_origin(delta)?`，并在宿主侧累加被扣除的偏移量；同时须在同一事务内平移缓存的渲染位置与导航目标。一旦发生过 `f32` 舍入，事后再做原点重定位无法挽回已经损失的精度细节。
+
+## 流式挂载高度场地形
+
+1. 启用 `3d` 与 `f64-world` 特性。在宿主侧定义辅助函数 `prepare_static_batch`。引擎内置了 `prepare_static_chunk_heightfield`、`prepare_static_chunk_voxels` 与 `prepare_static_chunk_mesh` 三个静态分块预处理入口。
+2. 在 I/O 工作线程上构建不可变静态分块数据包（Blob），确保权威生效步进号、分块键（Chunk Key）与修订号独立于后台任务的实际完成顺序。
+3. 在物理世界主线程上提交到期批次，并在读取前刷新场景查询视图。
+
+```rust
+use baryx::d3::*;
+use std::sync::Arc;
+
+fn prepare_static_batch() -> Result<Vec<Arc<StaticChunkBlob3d>>, PhysicsError> {
+    let mut out = Vec::new();
+    for x in [50_000., 50_002.] {
+        let grid = HeightField3d::try_new(3, 3, Vec3::splat(1.), vec![0.; 9], None, None)?;
+        out.push(prepare_static_chunk_heightfield(grid, DVec3::new(x, 0., 0.))?);
+    }
+    Ok(out)
+}
+
+fn main() -> Result<(), PhysicsError> {
+    let task = std::thread::spawn(prepare_static_batch);
+    let mut w = World3dF64::new();
+    let chunks = task.join().expect("terrain worker failed")?;
+    for (key, blob) in chunks.into_iter().enumerate() {
+        w.queue_static_chunk_mount(0, key as u64, 1, blob)?;
+    }
+    w.commit_static_chunks()?;
+    w.sync_queries()?;
+    assert!(w.static_chunk(0).is_some());
+    Ok(())
+}
+```
+
+在线上游戏中请尽早触发后台加载；若某个地形分块错过预定生效步进，所有对等节点必须以一致的策略同步等待或重新排期。任何重复的排序键，以及落后于已提交水位线（Watermark）的操作，都会被引擎拒绝。

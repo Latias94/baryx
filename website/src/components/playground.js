@@ -2,10 +2,38 @@
 const heights = [4, 10, 0, 1.5, 1, 2.3, 1.0, 2.2, 2.4, 0, 2.2, 1];
 const distances = [15, 30, 15, 15, 5.2, 9, 15, 14, 9, 14, 12, 20];
 const views = {
-  8: {yaw: 0.53, pitch: 0.56, action: 'Fire sphere', hint: 'Click the cloth to fire a sphere downward'},
-  9: {yaw: 0.25, pitch: 0.32, action: 'Drop crate', hint: 'Click the water to drop a wooden crate'},
-  10: {yaw: 0.18, pitch: 0.26, action: 'Drop weight', hint: 'Click the span to overload its hinges'},
-  11: {yaw: 0.48, pitch: 0.61, action: 'Fire cannonball', hint: 'Click to fire · Shift-click a terrace to dig'},
+  8: {
+    yaw: 0.53,
+    pitch: 0.56,
+    action: 'Fire sphere',
+    actionZh: '发射球体',
+    hint: 'Click the cloth to fire a sphere downward',
+    hintZh: '点击布料向下发射球体',
+  },
+  9: {
+    yaw: 0.25,
+    pitch: 0.32,
+    action: 'Drop crate',
+    actionZh: '投放木箱',
+    hint: 'Click the water to drop a wooden crate',
+    hintZh: '点击水面投放木箱',
+  },
+  10: {
+    yaw: 0.18,
+    pitch: 0.26,
+    action: 'Drop weight',
+    actionZh: '投放重物',
+    hint: 'Click the span to overload its hinges',
+    hintZh: '点击桥面压载测试铰链断裂',
+  },
+  11: {
+    yaw: 0.48,
+    pitch: 0.61,
+    action: 'Fire cannonball',
+    actionZh: '发射炮弹',
+    hint: 'Click to fire · Shift-click a terrace to dig',
+    hintZh: '点击发射 · Shift+点击台地挖掘',
+  },
 };
 const hex = word => (word >>> 0).toString(16).padStart(8, '0');
 
@@ -24,37 +52,37 @@ const PRESETS = {
 
 const COLOR_LEGENDS = [
   [
-    { color: '#57c4ff', label: 'Dynamic' },
-    { color: '#90a4ae', label: 'Static' },
-    { color: '#c792ea', label: 'Kinematic' },
+    { color: '#57c4ff', label: 'Dynamic', zh: '动态' },
+    { color: '#90a4ae', label: 'Static', zh: '静态' },
+    { color: '#c792ea', label: 'Kinematic', zh: '运动学' },
   ],
   [
-    { color: '#5ee08a', label: 'Awake' },
-    { color: '#5c7aa8', label: 'Sleeping' },
-    { color: '#90a4ae', label: 'Static' },
+    { color: '#5ee08a', label: 'Awake', zh: '活跃' },
+    { color: '#5c7aa8', label: 'Sleeping', zh: '休眠' },
+    { color: '#90a4ae', label: 'Static', zh: '静态' },
   ],
   [
-    { color: 'linear-gradient(135deg,#4fc3f7,#81c784,#ffd54f,#ba68c8)', label: 'Island ID' },
-    { color: '#90a4ae', label: 'Static' },
+    { color: 'linear-gradient(135deg,#4fc3f7,#81c784,#ffd54f,#ba68c8)', label: 'Island ID', zh: '物理岛 ID' },
+    { color: '#90a4ae', label: 'Static', zh: '静态' },
   ],
   [
-    { color: '#81c784', label: 'Box' },
-    { color: '#4fc3f7', label: 'Sphere' },
-    { color: '#ba68c8', label: 'Capsule' },
-    { color: '#4db6ac', label: 'Cylinder' },
-    { color: '#f06292', label: 'Voxel' },
+    { color: '#81c784', label: 'Box', zh: '立方体' },
+    { color: '#4fc3f7', label: 'Sphere', zh: '球体' },
+    { color: '#ba68c8', label: 'Capsule', zh: '胶囊' },
+    { color: '#4db6ac', label: 'Cylinder', zh: '圆柱' },
+    { color: '#f06292', label: 'Voxel', zh: '体素' },
   ],
 ];
 
 const OVERLAY_LEGENDS = [
-  { bit: 1,   color: '#ff4660', label: 'Contacts' },
-  { bit: 32,  color: '#ff7b29', label: 'Impulses' },
-  { bit: 8,   color: '#ffe066', label: 'Velocities' },
-  { bit: 16,  color: '#ffd166', label: 'Limits' },
-  { bit: 64,  color: 'linear-gradient(135deg,#4fc3f7,#ffd54f,#ba68c8,#4dd0e1)', label: 'Graph' },
-  { bit: 128, color: 'linear-gradient(90deg,#ff5555 0 33%,#55ee77 33% 66%,#5599ff 66%)', label: 'COM' },
-  { bit: 2,   color: '#ad94ff', label: 'AABBs' },
-  { bit: 4,   color: '#8095a5', label: 'BVH' },
+  { bit: 1,   color: '#ff4660', label: 'Contacts', zh: '接触' },
+  { bit: 32,  color: '#ff7b29', label: 'Impulses', zh: '冲量' },
+  { bit: 8,   color: '#ffe066', label: 'Velocities', zh: '速度' },
+  { bit: 16,  color: '#ffd166', label: 'Limits', zh: '限位' },
+  { bit: 64,  color: 'linear-gradient(135deg,#4fc3f7,#ffd54f,#ba68c8,#4dd0e1)', label: 'Graph', zh: '图着色' },
+  { bit: 128, color: 'linear-gradient(90deg,#ff5555 0 33%,#55ee77 33% 66%,#5599ff 66%)', label: 'COM', zh: '质心' },
+  { bit: 2,   color: '#ad94ff', label: 'AABBs', zh: '包围盒' },
+  { bit: 4,   color: '#8095a5', label: 'BVH', zh: '宽相树' },
 ];
 
 const OVERLAY_COLORS = new Set([
@@ -92,7 +120,7 @@ function rgbaWithFactor(rgba, factor) {
   return `rgba(${r},${g},${b},${a.toFixed(3)})`;
 }
 
-function renderLegend(container, colorMode, showBodies, layerBits) {
+function renderLegend(container, colorMode, showBodies, layerBits, zh) {
   if (!container) return;
   container.replaceChildren();
   const appendItem = (color, label) => {
@@ -106,7 +134,7 @@ function renderLegend(container, colorMode, showBodies, layerBits) {
   };
   if (showBodies) {
     for (const entry of COLOR_LEGENDS[colorMode] ?? COLOR_LEGENDS[0]) {
-      appendItem(entry.color, entry.label);
+      appendItem(entry.color, zh ? entry.zh : entry.label);
     }
   }
   const activeOverlays = OVERLAY_LEGENDS.filter(entry => (layerBits & entry.bit) !== 0);
@@ -117,12 +145,14 @@ function renderLegend(container, colorMode, showBodies, layerBits) {
     container.append(sep);
   }
   for (const entry of activeOverlays) {
-    appendItem(entry.color, entry.label);
+    appendItem(entry.color, zh ? entry.zh : entry.label);
   }
   if (!showBodies && !activeOverlays.length) {
     const muted = document.createElement('span');
     muted.className = 'legend-muted';
-    muted.textContent = 'Bodies hidden · enable an overlay or Bodies';
+    muted.textContent = zh
+      ? '形体已隐藏 · 请开启叠加层或形体'
+      : 'Bodies hidden · enable an overlay or Bodies';
     container.append(muted);
   }
 }
@@ -379,9 +409,12 @@ class PhysicsLab extends HTMLElement {
     const presetButtons = [...this.querySelectorAll('[data-preset]')];
     const overlayLayers = [...this.querySelectorAll('.debug-layers input[type="checkbox"][value]')];
     const mini = this.classList.contains('mini');
+    const zh = this.dataset.lang === 'zh-CN';
     const fail = error => {
       status.hidden = false;
-      status.textContent = 'Simulation stopped. Reload to retry.';
+      status.textContent = zh
+        ? '物理模拟已停止，请刷新页面重试。'
+        : 'Simulation stopped. Reload to retry.';
       console.error(error);
     };
     let api;
@@ -406,20 +439,23 @@ class PhysicsLab extends HTMLElement {
       return { view, color, bodies, layers };
     }
 
+    function matchesPreset(state, preset) {
+      return !!preset
+        && preset.view === state.view
+        && preset.color === state.color
+        && preset.bodies === state.bodies
+        && preset.layers === state.layers;
+    }
+
     function syncDebugChrome() {
       if (mini) return;
       const state = currentDebugState();
       for (const btn of presetButtons) {
-        const preset = PRESETS[btn.dataset.preset];
-        const match = !!preset
-          && preset.view === state.view
-          && preset.color === state.color
-          && preset.bodies === state.bodies
-          && preset.layers === state.layers;
+        const match = matchesPreset(state, PRESETS[btn.dataset.preset]);
         btn.classList.toggle('active', match);
         btn.setAttribute('aria-pressed', match ? 'true' : 'false');
       }
-      renderLegend(legendEl, state.color, state.bodies, state.layers);
+      renderLegend(legendEl, state.color, state.bodies, state.layers, zh);
     }
 
     function applyPreset(name) {
@@ -437,12 +473,17 @@ class PhysicsLab extends HTMLElement {
 
     function play(on) {
       running = on;
-      button('play').textContent = on ? 'Pause' : 'Play';
+      button('play').textContent = zh ? (on ? '暂停' : '继续') : (on ? 'Pause' : 'Play');
       elapsed = 0;
     }
     function command(ok) {
       dirty = true;
-      if (!ok) { play(false); find('output').textContent = 'Command rejected. Reset to restart.'; }
+      if (!ok) {
+        play(false);
+        find('output').textContent = zh
+          ? '指令被拒绝，请点击重置。'
+          : 'Command rejected. Reset to restart.';
+      }
       return ok;
     }
     function reset(syncUrl = false) {
@@ -459,11 +500,15 @@ class PhysicsLab extends HTMLElement {
       distance = targetDistance = distances[id];
       button('pose').hidden = id !== 4;
       button('restore').disabled = true;
-      button('spawn').textContent = view?.action ?? (id === 5 ? 'Perturb' : 'Spawn');
-      find('output').textContent = 'No saved tick';
-      const hint = view?.hint ?? (id === 2 ? 'Click to add a shape · Scroll to zoom' : 'Drag to orbit · Scroll to zoom · Click to launch');
-      find('.hint').textContent = hint;
-      canvas.setAttribute('aria-label', 'Live physics simulation. ' + hint);
+      button('spawn').textContent = zh
+        ? (view?.actionZh ?? (id === 5 ? '施加扰动' : '发射'))
+        : (view?.action ?? (id === 5 ? 'Perturb' : 'Spawn'));
+      find('output').textContent = zh ? '未保存快照' : 'No saved tick';
+      const baseHint = zh
+        ? (view?.hintZh ?? (id === 2 ? '点击添加刚体 · 滚轮缩放' : '拖动旋转 · 滚轮缩放 · 点击发射'))
+        : (view?.hint ?? (id === 2 ? 'Click to add a shape · Scroll to zoom' : 'Drag to orbit · Scroll to zoom · Click to launch'));
+      find('.hint').textContent = mini ? baseHint : baseHint + ' · Space · R · 1/2/3';
+      canvas.setAttribute('aria-label', (zh ? '实时物理模拟。' : 'Live physics simulation. ') + baseHint);
       play(running);
     }
     if (!mini) {
@@ -483,12 +528,16 @@ class PhysicsLab extends HTMLElement {
       if (!command(api.capture_snapshot())) return;
       saved = digest();
       button('restore').disabled = false;
-      find('output').textContent = 'Tick ' + api.get_tick() + ' · ' + saved;
+      find('output').textContent = (zh ? '第 ' + api.get_tick() + ' 步' : 'Tick ' + api.get_tick()) + ' · ' + saved;
     };
     button('restore').onclick = () => {
       play(false);
-      if (command(api.restore_snapshot())) find('output').textContent =
-        (saved === digest() ? 'Matched ' : 'Mismatch with ') + saved;
+      if (command(api.restore_snapshot())) {
+        const matched = saved === digest();
+        find('output').textContent = (zh
+          ? (matched ? '校验一致 ' : '校验不一致 ')
+          : (matched ? 'Matched ' : 'Mismatch with ')) + saved;
+      }
     };
     const onDebugChange = () => { syncDebugChrome(); dirty = true; };
     for (const layer of overlayLayers) layer.onchange = onDebugChange;
@@ -499,6 +548,41 @@ class PhysicsLab extends HTMLElement {
       btn.onclick = () => applyPreset(btn.dataset.preset);
     }
     syncDebugChrome();
+
+    const onKeyDown = e => {
+      if (mini || !visible || e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return;
+      const active = document.activeElement;
+      if (active && (/^(INPUT|TEXTAREA|SELECT)$/.test(active.tagName) || active.isContentEditable)) return;
+      if (e.code === 'Space' || e.key === ' ') {
+        e.preventDefault();
+        if (!e.repeat) play(!running);
+      } else if (e.key === 's' || e.key === 'S' || e.key === '.') {
+        e.preventDefault();
+        play(false);
+        command(api.step_scene());
+      } else if (e.key === 'r' || e.key === 'R') {
+        e.preventDefault();
+        if (!e.repeat) reset(false);
+      } else if (e.key === '1' || e.key === '2' || e.key === '3') {
+        if (!viewSelect) return;
+        e.preventDefault();
+        viewSelect.value = e.key === '3' ? '0' : e.key;
+        onDebugChange();
+      } else if (e.key === 'b' || e.key === 'B') {
+        if (!bodiesToggle) return;
+        e.preventDefault();
+        if (!e.repeat) {
+          bodiesToggle.checked = !bodiesToggle.checked;
+          onDebugChange();
+        }
+      } else if (e.key === 'c' || e.key === 'C') {
+        e.preventDefault();
+        if (!e.repeat) {
+          applyPreset(matchesPreset(currentDebugState(), PRESETS.contacts) ? 'clean' : 'contacts');
+        }
+      }
+    };
+    if (!mini) window.addEventListener('keydown', onKeyDown);
 
     canvas.onpointerdown = e => {
       if (!e.isPrimary) return;
@@ -568,7 +652,10 @@ class PhysicsLab extends HTMLElement {
           if (islands) islands.textContent = api.get_island_count();
           if (contacts) contacts.textContent = api.get_contact_count();
           button('digest').textContent = digest();
-          button('pose').textContent = api.pose_active() ? 'Disable motors' : 'Enable motors';
+          const activePose = api.pose_active();
+          button('pose').textContent = zh
+            ? (activePose ? '关闭电机' : '开启电机')
+            : (activePose ? 'Disable motors' : 'Enable motors');
           dirty = false;
         }
       }
@@ -576,7 +663,12 @@ class PhysicsLab extends HTMLElement {
     }
     function run(time) { try { animate(time); } catch (error) { fail(error); } }
     frame = requestAnimationFrame(run);
-    this.dispose = () => { cancelAnimationFrame(frame); observer.disconnect(); resize.disconnect(); };
+    this.dispose = () => {
+      cancelAnimationFrame(frame);
+      observer.disconnect();
+      resize.disconnect();
+      if (!mini) window.removeEventListener('keydown', onKeyDown);
+    };
   }
   disconnectedCallback() { this.dispose?.(); }
 }

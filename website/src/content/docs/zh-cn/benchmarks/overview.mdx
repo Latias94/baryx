@@ -1,0 +1,141 @@
+---
+title: "基准测试方法"
+description: "在七款物理引擎间同步对比步进耗时与稳定性门槛，并从仓库根目录完整复现同一套测试场景。"
+---
+
+只有在刚体停留在场景预期位置的前提下，更快的步进速度才有实际意义。[跨引擎基准测试框架](https://github.com/Latias94/baryx/tree/main/bench/compare)通过同一套 C17 场景生成器、统一命令流和独立的双精度稳定性验证器（oracle），驱动七列物理引擎（Baryx 2D/3D、Rapier 2D/3D 0.36.1 simd8、PhysX 5.1.3 TGS、Jolt 5.7.0 deterministic、Box3D 0.2.0 与 Box2D 3.3.0）。所有模拟统一采用 `f32`、60 Hz 固定步长、摩擦系数 0.6、零弹性恢复、零阻尼以及 −9.81 m/s² 重力（CCD 场景重力为 0 m/s²）。
+
+**如何阅读以下表格**
+- **数值越低越快**（模拟耗时为每步 `p50 / p99 ms`；空间查询为每次 `ns`；`verim` 为每项 `ns`）。
+- **`FAIL` 表示该次运行未通过稳定性验证门槛**，而非程序崩溃：意味着引擎超出了统一的穿透深度、漂移量、关节误差、子弹穿墙或休眠分区阈值（例如堆叠穿透 `≤ 10 mm` 且漂移 `≤ 0.1 m`，或零穿模）。未达标项不参与加粗最快成绩评选。
+- **测试环境**：Windows x64、8C/16T AVX2、Rust 1.100.0、空闲 CPU 顺序执行 Release 构建（核心配置：60 帧预热、120 帧计时、60 帧收尾验证，9 组每组 10,000 次空间查询；Baryx `v0.2.0` 取三次顺序运行中位数，其余对比引擎基线在同一机器与同一测试框架下采集）。
+
+## 稳定性通过率汇总
+
+比较纯速度之前，先看各引擎在共享 Tier-1 稳定性门槛负载（模拟 + 查询）中的通过数量：
+
+| 维度 | Tier-1 负载数 | Baryx | Box3D / Box2D | PhysX 5.1.3 TGS | Jolt 5.7.0 | Rapier 0.36.1 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **2D** | 10 | **8 / 10 (第 1)** | 6 / 10 (Box2D 3.3.0) | — | — | 4 / 10 |
+| **3D** | 16 | **12 / 16 (第 1)** | 10 / 16 (Box3D 0.2.0) | 9 / 16 | 8 / 16 | 8 / 16 |
+
+## 3D 物理模拟（每步 `p50 / p99 ms`，未注明处均为 8 线程）
+
+| 场景 | 测试内容 | Baryx 3D | Rapier 3D 0.36.1 | PhysX 5.1.3 TGS | Jolt 5.7.0 | Box3D 0.2.0 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `3D-JointGrid-10k` | 100×100 类布料关节网格，19.8k 关节 | 6.63 / 8.71 | FAIL | FAIL | FAIL | **4.01 / 5.66** |
+| `3D-OneIsland-4k` | 单一强耦合 4k 刚体关节岛 | **2.47 / 3.26** | 2.81 / 3.84 | FAIL | FAIL | 3.04 / 6.69 |
+| `3D-ManyIslands-4k` | 256 个独立岛、4,096 刚体、6.4k 关节 | 2.06 / 2.83 | 1.31 / 2.23 | 1.23 / 1.84 | **1.13 / 1.70** | 1.39 / 1.99 |
+| `3D-Pyramid-5k` | 16 层金字塔，5,000 个盒体 | 4.19 / 5.19 | 3.93 / 5.21 | 2.62 / 3.78 | 3.93 / 4.93 | **1.96 / 3.23** |
+| `3D-Sleeping-50k` (1T) | 50,000 个休眠刚体 + 200 个活跃刚体 | 0.256 / 0.468 | FAIL | 0.514 / 0.960 | 0.544 / 0.887 | **0.104 / 0.247** |
+| `3D-HeavyOnLight-100` | 256 组堆叠，100:1 极端质量比 | **0.363 / 0.656** | FAIL | FAIL | FAIL | FAIL |
+| `3D-CCD-Wall` (1T) | 10,000 颗高速子弹冲击 20 mm 薄墙 | 21.67 / 21.67 | FAIL | 29.17 / 29.17 | **9.59 / 9.59** | FAIL |
+| `3D-MeshDrop-4k` | 4,096 个盒体落向 32k 三角面地形 | 5.91 / 7.60 | 2.01 / 7.07 | 1.49 / 2.83 | FAIL | **0.81 / 1.18** |
+
+**3D 关键细节**
+- **3D 通过率独自领跑（`12 / 16`）与 8 宽 3D 刚性关节求解器**：将 8 宽 SIMD 刚性关节求解器移植至 `baryx-3d` 后，不仅一举通过 `3D-JointGrid-10k`（8T 下 `6.63 / 8.71 ms`，锚点 RMS 误差 9.76 mm / 最大误差 22.03 mm——Rapier3D、PhysX 与 Jolt 均未通过），更在 `3D-OneIsland-4k` 取得五款 3D 引擎最快成绩（8T 下 **`2.47 / 3.26 ms`**，领先 Rapier3D `2.81 ms` 与 Box3D `3.04 ms`），同时将 `3D-ManyIslands-4k` 的 p99 耗时降低 20%（`2.06 / 2.83 ms`）。
+- **量化 QBVH4 三角网格提速**：将 `CookedMeshBlob` 切换为 64 字节量化 4 宽 QBVH4，并结合 4 三角形 SIMD 预筛选与专用 Box-Triangle SAT 后，`3D-MeshDrop-4k` 8T 中位耗时缩短 **2.14×**（`12.64 ms → 5.91 ms`，收尾穿透 0.030 mm，0 逃逸），`3D-RayMesh-128k` 缩短 **1.69×**（`639.7 ns → 379.5 ns`）。
+- **堆叠精度与冷状态扩展性**：在 `3D-Pyramid-5k` 中，Baryx 将峰值堆叠穿透控制在 **1.04 mm**（对比 Box3D 3.13 mm、Rapier3D 3.16 mm、PhysX 7.22 mm、Jolt 7.43 mm）。在 `3D-Sleeping-50k` 中，Baryx（`0.256 / 0.468 ms`）比 PhysX 与 Jolt 快约 2×。
+- **四项全引擎极限压测场景**（`3D-Stacks-5k`、`3D-Tumbler-2k`、`3D-MixedMesh-2k`、`3D-RainChurn-2k`）：五款 3D 引擎在这四项中均未达到严苛的核心质量门槛。但在 `3D-Stacks-5k`（100 座 50 层高盒体塔）上，Baryx 录得五款引擎中最高精度（**7.13 mm** 穿透 / **0.177 m** 漂移，对比 Box3D 与 Rapier3D 的 27.3 mm / 0.688 m、PhysX TGS 的 63.6 mm / 2.32 m 以及 Jolt 的 66.0 mm / 7.06 m）。
+
+## 2D 物理模拟（每步 `p50 / p99 ms`）
+
+| 场景 | 线程数 | 测试内容 | Baryx 2D | Rapier 2D 0.36.1 | Box2D 3.3.0 |
+| --- | ---: | --- | ---: | ---: | ---: |
+| `2D-JointGrid-10k` | 1T | 19.8k 旋转铰链关节 | **2.46 / 3.89** | FAIL | 6.04 / 10.26 |
+| `2D-JointGrid-10k` | 8T | 19.8k 旋转铰链关节（并行） | **1.09 / 1.70** | FAIL | 1.44 / 2.23 |
+| `2D-Pyramid-500` | 1T | 32 层金字塔，528 个盒体 | 0.274 / 0.561 | 0.345 / 0.540 | **0.166 / 0.276** |
+| `2D-Sleeping-10k` | 1T | 10,000 个休眠刚体 + 200 个活跃刚体 | 0.057 / 0.163 | FAIL | **0.035 / 0.086** |
+| `2D-HeavyOnLight-100` | 1T | 256 组堆叠，100:1 质量比 | **0.140 / 0.271** | FAIL | FAIL |
+| `2D-CCD-Wall` | 1T | 10,000 个高速圆盘冲击薄墙 | **23.08 / 23.08** | FAIL | FAIL |
+
+Baryx 2D 在通过率上位居所有 2D 引擎之首（`8 / 10`），在每一项通过的模拟场景中均快于 Rapier2D，并在 `2D-JointGrid-10k` 上于 **单线程（快 2.46×）与 8 线程（快 1.32×）** 同时领先 Box2D 3.3.0。
+
+## 空间查询（每次查询 `ns`，单线程，所有引擎零误差匹配）
+
+| 场景 | 负载规模 | Baryx | Rapier 0.36.1 | PhysX 5.1.3 | Jolt 5.7.0 | Box3D / Box2D |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `3D-Raycast-50k` | 50k 静态形状上 10k 次射线检测 | 388.6 | **363.8** | 382.4 | 440.1 | 698.8 |
+| `3D-BoxOverlap-50k` | 50k 静态形状上 10k 次 AABB 重叠 | 485.3 | 440.0 | **419.7** | 851.0 | 744.1 |
+| `3D-CapsuleSweep-50k` | 50k 静态形状上 10k 次胶囊扫掠 | 1212.6 | 1468.3 | **683.5** | 712.9 | 1424.7 |
+| `3D-RayMesh-128k` | 128k 三角面地形上 10k 次射线检测 | 379.5 | 361.6 | **296.3** | 369.3 | 450.6 |
+| `2D-Raycast-10k` | 10k 静态形状上 10k 次射线检测 | **237.4** | 256.8 | — | — | 332.4 |
+| `2D-BoxOverlap-10k` | 10k 静态形状上 10k 次 AABB 重叠 | 214.2 | **179.2** | — | — | 441.9 |
+| `2D-CapsuleSweep-10k` | 10k 静态形状上 10k 次胶囊扫掠 | 679.9 | 618.8 | — | — | **521.9** |
+
+## 玩法扩展与持久化（`E1–E10`，Release Full，单线程）
+
+基于真实 `World3d` 与扩展模块的端到端负载（`cargo run --locked --release --manifest-path bench/Cargo.toml --all-features -- --suite extensions`），同步检验物理稳定性、稳态零堆分配（E1–E8）与比特精确回放门槛：
+
+| 编号 | 测试负载 | 门禁 | p50 / p99 ms | 稳态分配次数 | 关键验证指标 |
+| --- | --- | :---: | ---: | ---: | --- |
+| `E1` | 256 个 `CharacterVirtual3d` 攀爬阶梯与斜坡 | PASS | 2.24 / 4.69 | **0** | 爬升 0.998 m，穿透 0.000 mm |
+| `E2` | 24 辆载具（轮式、摩托与履带车静止起步） | PASS | 10.02 / 12.28 | **0** | 三类载具全部正常加速（`min_forward ≥ 2.06 m/s`） |
+| `E3` | 24 个对象池布娃娃（被动坠落 vs `ActiveDrive`） | PASS | 6.48 / 8.96 | **0** | 主动驱动误差 `0.024 rad` vs 被动 `0.850 rad` |
+| `E4` | 900 质点 XPBD 布料帘幕（`baryx-softbody`） | PASS | 2.18 / 3.05 | **0** | 最大拉伸应变 `1.46%`，弯曲误差 `1.3e-4` |
+| `E5` | 1,296 四面体 Neo-Hookean 弹性软体 | PASS | 3.48 / 5.59 | **0** | `0` 次单元翻转，体积漂移 `0.33%` |
+| `E6` | 刚软双向耦合落球 + CoW 快照回滚 | PASS | 1.73 / 2.19 | **0** | 穿透 `0.40 mm`，`0` 处回放偏差 |
+| `E7` | 64 个漂浮刚体（`BuoyancySurface3d`） | PASS | 3.34 / 4.76 | **0** | 吃水误差 `2e-6`，被动阻尼零能量增益（`0.0 J`） |
+| `E8` | 18 块桥板可断裂吊桥（24 次断裂 + 回滚） | PASS | 0.085 / 0.455 | **0** | 精确对齐 `replay_tick == impact_tick == 25` |
+| `E9` | 离线纯 Rust `baryx-vhacd`（拱门/U 形/座椅/圆环） | PASS | 2.30 / 69.78 | 离线烘焙 | 100% 凹度消减，≤ 11 个可走 SAT 的凸包 |
+| `E10` | `BARYXWLD` v1 二进制存读档（256 刚体 + 布料） | PASS | 1.60 / 2.19 | 存/读档 | 编码 **228.3 MiB/s**、解码 **199.7 MiB/s**，`0` 差异且 `0` 回放偏差 |
+
+## Verim 数学库（`verim-bench`）
+
+批处理模式下的每项中位耗时 **ns**（每批 16,384 项，x86-64 AVX2 空闲 CPU Release 采集，`Scalar4 == Sse2 == Avx2 == Neon` `parity: true`）。由于 `verim` 同时涵盖线性代数、宽 SIMD 超越函数与网络量化，每个子类别仅与提供同类能力的库横向对比。
+
+### 线性代数（`f32`，标量批处理对比 `glam` 与 `nalgebra`）
+
+`verim` 保证跨指令集比特一致（禁用 FMA，零平台 `libm` 依赖），采用 4 字节对齐的 `#[repr(C)]` 布局，在 `normalize_or_zero` 中对溢出与次正规向量自动缩放保护，并在病态矩阵求逆 `Mat4::inverse_or_zero` 时自动回退到 `f64`。对比的 `glam 0.34.4` 使用 16 字节对齐 SSE 并在 `slerp` 中调用宿主 `libm::acos`；`nalgebra 0.35.0` 使用不做零值检查的 `normalize()`。
+
+| 计算核（`f32`） | verim（确定性） | glam 0.34.4 | nalgebra 0.35.0 | 备注 |
+| --- | ---: | ---: | ---: | --- |
+| `Vec3::normalize_or_zero` | 1.693 | **1.294** | —（`1.308` glam `normalize`） | 溢出与次正规数安全 |
+| `Vec3` 点积 + 叉积 + 归一化 | 2.936 | 2.123（`normalize_or_zero`） | **1.784**（`normalize`） | `nalgebra` 未做零向量保护 |
+| `Quat` 乘法 + 旋转 `Vec3` | 3.862 | 4.375 | **2.456** | 快于 `glam` |
+| `Quat::slerp` | 27.523 | **19.143** | 27.022 | 与 `nalgebra` 持平；零 `libm` |
+| `Mat4` 乘法 | 4.731 | **4.291** | 6.881 | 比 `nalgebra` 快 1.45× |
+| `Mat4` 求逆（`inverse_or_zero`） | 9.710 | **7.548** | 33.815 | 比 `nalgebra` 快 3.48×；内置 `f64` 回退 |
+
+### 确定性超越函数（`f32`，1× 标量 / 4× SSE2 / 8× AVX2 对比 `std` libm）
+
+同时对比 **1× 标量**（同等宽度）与 **4× / 8× 宽 SIMD** 相对标量 `std`（`libm`）的表现。各后端每条 SIMD 通道均输出完全比特一致的结果；对全部 2³² 个 `f32` 位型的穷举扫描已验证 `Scalar4`、`Sse2` 与 `Avx2` 在全部 11 个一元 SIMD 核上 0 比特差异（`sqrt_f32 = 0 ULP`，`acos`/`exp`/`exp2`/`ln` ≤ 1 ULP，`sin`/`cos`/`asin`/`log2` ≤ 2 ULP，`atan` ≤ 3 ULP）。
+
+| 计算核（`f32`） | verim 标量（1×） | verim SSE2（4×） | verim AVX2（8×） | `std` f32（`libm`，1×） | AVX2 相对 `std` | 最大 ULP |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `sin_cos` | 8.026 | 1.744 | **0.921** | 11.990 | **13.0×** | ≤ 2（基准集为 1） |
+| `atan2` | 2.256 | 2.384 | **1.150** | 16.090 | **14.0×** | ≤ 3 |
+| `exp` | 1.759 | 1.442 | **0.844** | 2.467 | **2.9×** | ≤ 1 |
+| `ln` | 1.640 | 2.078 | 2.273 | 2.924 | **1.8×**（1× 标量） | ≤ 1 |
+| `powf` | 18.940 | 5.067 | **2.956** | 6.602 | **2.2×** | 基准集为 1 |
+
+### 四元数网络量化（`verim::quant`，最小三元素编码）
+
+| 格式 | 线缆字节数 | 打包（ns/op） | 解包（ns/op） |
+| --- | --- | ---: | ---: |
+| `pack/unpack_quat_smallest_three_u32` | 4 字节 | **12.886** | **6.637** |
+| `pack/unpack_quat_smallest_three_u64` | 8 字节 | **12.103** | **6.156** |
+
+## 复现对比基准
+
+1. 指定外部 Cargo target 目录，并在空闲 CPU 上逐个单独运行以下 Release 进程（可选 PhysX 构建需本机配备 C++ 工具链）：
+
+```sh
+cargo run --locked --release --manifest-path bench/Cargo.toml --all-features -- --suite extensions
+cargo run --locked --release --manifest-path bench/compare/Cargo.toml --bin verim-bench
+cargo run --locked --release --manifest-path bench/compare/Cargo.toml --bin physics-compare -- --engine all
+cargo run --locked --release --manifest-path bench/compare/Cargo.toml --features physx --bin physics-compare -- --engine physx
+```
+
+2. 对于 C/C++ 原生对比引擎，请按[原生源码准备说明](https://github.com/Latias94/baryx/blob/main/bench/compare/README.md#native-sources)提供 Jolt、Box3D 与 Box2D 源码检出，然后构建并导出 JSON：
+
+```powershell
+$build = Join-Path $env:CARGO_TARGET_DIR native
+cmake -S bench/compare-native -B $build
+cmake --build $build --config Release --parallel
+& "$build/Release/jolt_bench.exe" --json
+& "$build/Release/box3d_bench.exe" --json
+& "$build/Release/box2d_bench.exe" --json
+```
+
+3. 使用 `python bench/compare/tools/report.py` 汇总 JSON 报告；传入 `--soak` 可切换为 300 帧预热与 1,800 帧长时压测。关于跨指令集一致性校验日志，另请参阅[跨指令集确定性](/baryx/zh-cn/determinism/cross-isa-determinism/)。

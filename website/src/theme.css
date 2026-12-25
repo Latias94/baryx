@@ -24,6 +24,8 @@
   --amber: #995000;
 }
 .site-title { letter-spacing: -.045em; color: var(--sl-color-white); }
+starlight-lang-select label { --sl-select-width: 8.25em; }
+starlight-lang-select select { white-space: nowrap; }
 .sl-markdown-content :is(th,td) { padding: .65rem .9rem; font-size: .93rem; }
 .sl-markdown-content th { background: var(--sl-color-bg-nav); }
 .sl-markdown-content :is(h1,h2,h3), h1 { letter-spacing: -.036em; }
@@ -75,22 +77,23 @@ html:has(.splash) .content-panel { border: 0; }
 .viewport { position: relative; background: radial-gradient(ellipse at 50% 55%,#112c3b,#070f19 78%); }
 .lab canvas { cursor: grab; display: block; height: clamp(19rem,54vh,35rem); width: 100%; touch-action: none; }
 .lab canvas:active { cursor: grabbing; }
-.hint, .loading { position: absolute; left: 0; width: 100%; text-align: center; pointer-events: none; }
+.hint, .loading { position: absolute; left: 0; width: 100%; text-align: center; pointer-events: none; padding-inline: .75rem; }
 .hint { bottom: .7rem; color: #b1c6d1; font-size: .77rem; text-shadow: 0 1px 2px #000; }
 .loading { top: 46%; color: #ffbe69; }
-.legend { display: flex; align-items: center; flex-wrap: wrap; gap: .32rem .75rem; padding: .36rem 1rem; background: #09131d; border-top: 1px solid #1b2f3d; font-size: .72rem; line-height: 1.3; color: #a7c2d0; }
+.legend { display: flex; align-items: center; flex-wrap: wrap; min-width: 0; gap: .32rem .75rem; padding: .4rem 1rem; background: #09131d; border-top: 1px solid #1b2f3d; font-size: .72rem; line-height: 1.45; color: #a7c2d0; overflow-wrap: anywhere; }
 .legend-item { display: inline-flex; align-items: center; gap: .32rem; white-space: nowrap; }
 .legend .swatch { display: inline-block; width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; box-shadow: 0 0 0 1px rgba(255,255,255,.18); }
-.legend-sep { width: 1px; height: .75rem; background: #264052; }
-.legend-muted { color: #7e98a8; }
-.telemetry { justify-content: space-between; color: #a4bcca; background: #09131d; border-block: 1px solid #223846; font-variant-numeric: tabular-nums; }
-.telemetry span { white-space: nowrap; }
+.legend-sep { width: 1px; height: .75rem; flex-shrink: 0; background: #264052; }
+.legend-muted { color: #7e98a8; white-space: normal; }
+.telemetry { justify-content: space-between; min-width: 0; color: #a4bcca; background: #09131d; border-block: 1px solid #223846; font-variant-numeric: tabular-nums; }
+.telemetry span { white-space: nowrap; max-width: 100%; }
 .telemetry b { color: #85e7f4; }
-.telemetry [data-digest], .lab output { color: #ffbf68; }
+.telemetry [data-digest], .lab output { color: #ffbf68; overflow-wrap: anywhere; }
+.lab output { min-width: 0; }
 .controls label { display: inline-flex; gap: .35rem; align-items: center; cursor: pointer; }
 .controls input { accent-color: #72eaf4; }
 .controls.debug { flex-direction: column; align-items: stretch; padding-block: .55rem; border-top: 1px solid #1b2f3d; background: #0a151f; gap: .48rem; font-size: .79rem; }
-.controls.debug .debug-row { display: flex; align-items: center; flex-wrap: wrap; gap: .45rem .68rem; }
+.controls.debug .debug-row { display: flex; align-items: center; flex-wrap: wrap; min-width: 0; gap: .45rem .68rem; }
 .controls.debug .debug-layers { padding-top: .42rem; border-top: 1px solid #162836; }
 .controls.debug label { white-space: nowrap; color: #b7d0de; }
 .controls.debug .mode-select { color: #8ca8b8; gap: .4rem; }
@@ -107,10 +110,19 @@ html:has(.splash) .content-panel { border: 0; }
   .splash .intro { max-width: 58ch; }
   .controls.debug .presets { margin-left: 0; }
 }
+@media(max-width: 42rem) {
+  .controls.debug .presets { margin-left: 0; flex-basis: 100%; }
+  .telemetry { justify-content: flex-start; gap: .4rem .85rem; }
+}
 @media(max-width: 32rem) {
-  .lab-head, .controls, .telemetry, .legend { gap: .5rem; padding: .6rem; }
+  .lab-head, .controls, .telemetry, .legend { gap: .45rem .55rem; padding: .6rem; }
   .lab .rate { display: none; }
   .lab .hint { font-size: .69rem; }
   .lab button { padding: .42rem .55rem; }
-  .lab-head select { width: calc(100% - 4.5rem); }
+  .lab-head select { flex: 1 1 0; min-width: 0; width: auto; }
+  .telemetry { font-size: .74rem; gap: .35rem .7rem; }
+  .telemetry span:has([data-digest]) { white-space: normal; }
+  .legend { font-size: .71rem; line-height: 1.45; gap: .3rem .6rem; }
+  .controls.debug .debug-row { gap: .4rem .55rem; }
+  .controls.debug .presets button { padding: .24rem .48rem; font-size: .73rem; }
 }

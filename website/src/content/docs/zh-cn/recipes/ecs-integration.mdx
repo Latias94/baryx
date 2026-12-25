@@ -1,0 +1,54 @@
+---
+title: "ECS 引擎集成"
+description: "让各引擎任务独立并行收集物理写入命令，并在每个固定步进后仅稀疏发布位姿发生变化的实体变换。"
+---
+import Preview from '../../../../components/Preview.astro';
+
+让各引擎任务独立并行收集物理写入命令，并在每个固定步进后仅稀疏发布位姿发生变化的实体变换。
+
+<Preview name="ecs_custom_scheduler" flow="ECS 并行生产|有序批量提交|稀疏位姿回写" />
+
+## 明确边界所有权
+
+将物理世界托管为单一宿主资源（Resource）。在 Bevy 等 ECS 框架中，应按“命令收集 → 独占物理步进 → 稀疏回写”的顺序在固定调度阶段排布系统。可将完整实体位编码存入 `BodyDesc3d::user_data`，并在编辑可能已销毁的实体前先校验代际版本号（Generation）与所有权归属。
+
+| 契约项 | 默认值或范围 | 潜在风险 |
+| --- | --- | --- |
+| `user_data` | 0 | 回写前必须分配唯一的实体映射 |
+| `TaskScheduler` | 默认内联，1–16 工作线程 | 返回前必须等待所有逻辑工作单元全部汇合 |
+| 命令缓冲键 | 步进号、阶段、生产者 ID | 严禁以多线程任务完成顺序决定提交顺序 |
+| `BodyMoveRecord3d` | 包含上一帧与当前帧位姿 | 刚体发生瞬移后务必重置渲染插值 |
+
+## 适配引擎任务调度器
+
+1. 在宿主侧定义实现 `TaskScheduler` 的 `PhysicsScheduler`。下方适配器在 `std` 环境下委托给引擎内置的作用域线程调度器，实际接入时可按需替换为引擎常驻线程池。
+2. 为每个生产者分配独立的 `CommandBuffer3d` 收集写入，待有序批量提交成功后再解析延迟创建的刚体句柄。
+3. 将移动记录映射为宿主自定义的 `MovedBodyTransform` 类型，借助 `prev_pose` 完成帧间渲染插值，同时保留未移动实体不动。
+
+```rust
+use baryx::d3::*;
+
+struct PhysicsScheduler(ScopedThreadScheduler);
+impl TaskScheduler for PhysicsScheduler {
+    fn worker_count(&self) -> usize { self.0.worker_count() }
+    fn scope_workers(&self, kind: TaskKind, n: usize, f: &(dyn Fn(usize) + Send + Sync)) {
+        self.0.scope_workers(kind, n, f);
+    }
+}
+struct MovedBodyTransform { entity: u64, pose: BodyPose3d }
+
+fn tick(w: &mut World3d, input: &mut [CommandBuffer3d], out: &mut Vec<MovedBodyTransform>)
+    -> Result<(), PhysicsError>
+{
+    w.apply_batch_ordered(input)?;
+    let jobs = PhysicsScheduler(ScopedThreadScheduler::new(4));
+    w.step_with_scheduler(1. / 60., &jobs)?;
+    out.clear();
+    out.extend(w.moved_bodies().iter().map(|m| MovedBodyTransform {
+        entity: m.user_data, pose: m.pose,
+    }));
+    Ok(())
+}
+```
+
+自定义工作线程必须正确建立确定性浮点控制环境，并确保每个逻辑索引只执行且恰好执行一次。求解器工作组（Solver Gangs）要求所有线程能够并发推进，切勿嵌套阻塞式任务以免耗尽线程池。触发状态回滚后，务必先刷新宿主侧缓存视图，再消费新的增量移动记录。
