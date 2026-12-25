@@ -1,4 +1,4 @@
-# ADR-0020: Independent `verim` Release Cadence, `BARYXDLT`, `BARYXREC` v2, and Live Inspector
+# ADR-0020: Independent `verim` Release Cadence, `BARYXDLT`, `BARYXREC` / `BARYXSTR` v1, and Live Inspector
 
 - **Status**: Accepted
 - **Date**: 2026-12-25
@@ -11,7 +11,7 @@
   1-division `atan2` / `powf` / `sin_cos` optimizations).
 - Networked hosts need compact quantized body-delta synchronization (`BARYXDLT`) alongside full
   `BARYXWLD` snapshots, while studio debugging requires per-frame `StepProfile` telemetry, optional
-  command-stream recording (`BARYXREC` v2), and live out-of-process inspection over WebSocket
+  command-stream recording (`BARYXREC` v1 / `BARYXSTR` v1), and live out-of-process inspection over WebSocket
   without linking a GUI into headless game servers.
 
 ## Decision Outcome
@@ -27,21 +27,23 @@
    - Separate `CowPagePool::try_reserve_pages_only` from `try_reserve_directories` and derive
      directory root counts via `dir_budget(pages)` inside `reserve_rollback_capacity` so deep
      multi-page rollback rings never exhaust directory slots or fall back to heap allocations.
-3. **Quantized delta sync (`BARYXDLT`), `BARYXREC` v1/v2 archives & `BARYXSTR` v2 streams**:
+3. **Quantized delta sync (`BARYXDLT`), `BARYXREC` v1 archives & `BARYXSTR` v1 streams**:
    - Standardize `BARYXDLT` v1 in `baryx-foundation::binary::delta` (`DeltaFrame2d` /
      `DeltaFrame3d`, dyadic fixed-point positions, `pack_rot2_u16`, `QuatPrecision::{Bits32,
      Bits64}`, `DeltaLimits`) with BLAKE3 integrity framing.
-   - Distinguish two recording container formats unified on read by `decode_recording_owned`:
-     - **`BARYXREC` v1/v2 single-archive container (`b"BARYXREC"`)**: v1 stores per-tick digests,
-       optional `BARYXWLD` keyframes, and UTF-8 notes; v2 adds optional command streams
+   - Standardize two recording container formats on schema `1.0`, unified on read by
+     `decode_recording_owned`:
+     - **`BARYXREC` v1 single-archive container (`b"BARYXREC"`)**: stores per-tick digests,
+       optional `BARYXWLD` keyframes, UTF-8 notes, optional deterministic command streams
        (`RECORDING_FLAG_HAS_COMMANDS`), 64-byte `RecordingStepProfile` payloads
        (`RECORDING_FLAG_HAS_PROFILES`), and deterministic `BXLZ` block compression
-       (`RECORDING_FLAG_COMPRESSED`). Uncompressed single-archive v1/v2 streams support zero-copy
-       borrowed decoding via `decode_recording`.
-     - **`BARYXSTR` v2 streaming chunked container (`b"BARYXSTR"`)**: bounded-RAM incremental
+       (`RECORDING_FLAG_COMPRESSED`). Uncompressed single-archive `BARYXREC` v1 streams support
+       zero-copy borrowed decoding via `decode_recording`.
+     - **`BARYXSTR` v1 streaming chunked container (`b"BARYXSTR"`)**: bounded-RAM incremental
        writer/reader (`ChunkedRecordingWriter` / `StreamingRecordingWriter` and
-       `ChunkedRecordingDecoder` / `StreamingRecordingReader`) emitting authenticated chunks and a
-       final stream-digest EOS footer, decoded seamlessly alongside `BARYXREC` v1/v2 by
+       `ChunkedRecordingDecoder` / `StreamingRecordingReader`) emitting domain-separated
+       BLAKE3-authenticated chunks (`BARYXSTR.chunk.v1`) and a final stream-digest EOS footer
+       (`BARYXSTR.footer.v1`), decoded seamlessly alongside `BARYXREC` v1 by
        `decode_recording_owned` and the browser Replayer.
 4. **Live WebSocket Inspector protocol (`LiveInspectorFrame` v1)**:
    - Define a minimal JSON wire schema (`v: 1`, `dim`, `tick`, `digest`, `label`, `fixed_dt`,

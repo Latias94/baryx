@@ -1,10 +1,10 @@
-//! Deterministic, BLAKE3-authenticated offline recording container (`BARYXREC` v1 / v2)
-//! and bounded-RAM streaming chunked container (`BARYXSTR` v2).
+//! Deterministic, BLAKE3-authenticated offline recording container (`BARYXREC` v1)
+//! and bounded-RAM streaming chunked container (`BARYXSTR` v1).
 //!
 //! Each archive captures a monotonically increasing sequence of simulation ticks for one
 //! [`WorldKind`], storing the canonical 256-bit `ExactInternal` BLAKE3 state digest on every
 //! recorded frame alongside optional embedded `BARYXWLD` keyframes, short UTF-8 annotations,
-//! and (in v2) per-frame deterministic host command payloads, embedded [`RecordingStepProfile`]
+//! optional per-frame deterministic host command payloads, embedded [`RecordingStepProfile`]
 //! diagnostics, and optional deterministic `BXLZ` block compression.
 //!
 //! Two recordings from independent peers can be scanned in $O(N)$ time without decoding world
@@ -20,29 +20,24 @@ use crate::{
 };
 use alloc::{string::String, vec::Vec};
 
-/// Fixed 8-byte wire magic for Baryx single-archive offline recordings (`v1` and `v2`).
+/// Fixed 8-byte wire magic for Baryx single-archive offline recordings (`v1`).
 pub const RECORDING_MAGIC: &[u8; 8] = b"BARYXREC";
-/// Fixed 8-byte wire magic for Baryx streaming chunked recordings (`v2`).
+/// Fixed 8-byte wire magic for Baryx streaming chunked recordings (`v1`).
 pub const STREAM_RECORDING_MAGIC: &[u8; 8] = b"BARYXSTR";
 
-/// Major recording container schema version for v1.0 backwards-compatible archives.
+/// Major recording container schema version for `BARYXREC` v1.0 and `BARYXSTR` v1.0.
 pub const RECORDING_SCHEMA_MAJOR: u16 = 1;
-/// Minor recording container schema version for v1.0 backwards-compatible archives.
+/// Minor recording container schema version for `BARYXREC` v1.0 and `BARYXSTR` v1.0.
 pub const RECORDING_SCHEMA_MINOR: u16 = 0;
 
-/// Major recording container schema version for v2.0 archives (commands, profiles, compression).
-pub const RECORDING_V2_SCHEMA_MAJOR: u16 = 2;
-/// Minor recording container schema version for v2.0 archives.
-pub const RECORDING_V2_SCHEMA_MINOR: u16 = 0;
-
-/// Container flag (`v2`): payload is compressed with deterministic `BXLZ` block coding.
+/// Container flag: payload is compressed with deterministic `BXLZ` block coding.
 pub const RECORDING_FLAG_COMPRESSED: u32 = 1 << 0;
-/// Container flag (`v2`): at least one frame carries a deterministic command-stream payload.
+/// Container flag: at least one frame carries a deterministic command-stream payload.
 pub const RECORDING_FLAG_HAS_COMMANDS: u32 = 1 << 1;
-/// Container flag (`v2`): at least one frame carries an embedded [`RecordingStepProfile`].
+/// Container flag: at least one frame carries an embedded [`RecordingStepProfile`].
 pub const RECORDING_FLAG_HAS_PROFILES: u32 = 1 << 2;
 
-const KNOWN_V2_FLAGS: u32 =
+const KNOWN_FLAGS: u32 =
     RECORDING_FLAG_COMPRESSED | RECORDING_FLAG_HAS_COMMANDS | RECORDING_FLAG_HAS_PROFILES;
 
 const HEADER_LEN: usize = 69;
@@ -51,8 +46,8 @@ const STREAM_CHUNK_PREFIX_LEN: usize = 21; // 1 tag + 4 idx + 4 flags + 4 frame_
 const STREAM_FOOTER_LEN: usize = 45; // 1 tag + 4 total_chunks + 8 total_frames + 32 stream_digest
 const STREAM_TAG_FOOTER: u8 = 0x00;
 const STREAM_TAG_CHUNK: u8 = 0x01;
-const STREAM_CHUNK_DOMAIN: &[u8] = b"BARYXSTR.chunk.v2";
-const STREAM_FOOTER_DOMAIN: &[u8] = b"BARYXSTR.footer.v2";
+const STREAM_CHUNK_DOMAIN: &[u8] = b"BARYXSTR.chunk.v1";
+const STREAM_FOOTER_DOMAIN: &[u8] = b"BARYXSTR.footer.v1";
 #[cfg(feature = "std")]
 const STREAM_READ_CHUNK_BYTES: usize = 64 << 10;
 
@@ -71,11 +66,10 @@ const FRAME_FLAG_WORLD_STATE: u8 = 1 << 0;
 const FRAME_FLAG_NOTE: u8 = 1 << 1;
 const FRAME_FLAG_COMMANDS: u8 = 1 << 2;
 const FRAME_FLAG_PROFILE: u8 = 1 << 3;
-const KNOWN_V1_FRAME_FLAGS: u8 = FRAME_FLAG_WORLD_STATE | FRAME_FLAG_NOTE;
-const KNOWN_V2_FRAME_FLAGS: u8 =
+const KNOWN_FRAME_FLAGS: u8 =
     FRAME_FLAG_WORLD_STATE | FRAME_FLAG_NOTE | FRAME_FLAG_COMMANDS | FRAME_FLAG_PROFILE;
 
-/// Per-frame timing and solver diagnostic snapshot embedded in `BARYXREC` v2 frames.
+/// Per-frame timing and solver diagnostic snapshot embedded in `BARYXREC` / `BARYXSTR` v1 frames.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct RecordingStepProfile {
     /// Broadphase / tree maintenance time in microseconds.
@@ -169,10 +163,8 @@ impl RecordingStepProfile {
 /// Encoding options for [`encode_recording_with_options`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RecordingEncodeOptions {
-    /// Compress the archive payload using deterministic `BXLZ` block compression (`v2` only).
+    /// Compress the archive payload using deterministic `BXLZ` block compression.
     pub compress: bool,
-    /// Force `BARYXREC` v2.0 schema even when no frame carries commands, profiles, or compression.
-    pub force_v2: bool,
 }
 
 /// Defensive bounds enforced before allocating or iterating over untrusted `BARYXREC`/`BARYXSTR` bytes.
@@ -210,16 +202,16 @@ impl RecordingLimits {
     }
 }
 
-/// Validated metadata header of a `BARYXREC` v1/v2 or `BARYXSTR` v2 recording.
+/// Validated metadata header of a `BARYXREC` v1 or `BARYXSTR` v1 recording.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RecordingHeader {
-    /// Major schema version (`1` or `2`).
+    /// Major schema version (`1`).
     pub schema_major: u16,
     /// Minor schema version (`0`).
     pub schema_minor: u16,
     /// World dimension and position precision recorded in this stream.
     pub world_kind: WorldKind,
-    /// Container feature flags (`0` in v1; `RECORDING_FLAG_*` bitmask in v2).
+    /// Container feature flags (`RECORDING_FLAG_*` bitmask).
     pub flags: u32,
     /// Fixed simulation timestep in seconds (`> 0.0`, finite).
     pub fixed_dt: f32,
@@ -238,9 +230,9 @@ pub struct RecordingFrame {
     pub world_state: Option<Vec<u8>>,
     /// Optional short UTF-8 annotation (e.g. input/event marker, `<= 1024` bytes).
     pub note: Option<String>,
-    /// Optional canonical binary command stream applied to produce `tick` (`v2`).
+    /// Optional canonical binary command stream applied to produce `tick`.
     pub commands: Option<Vec<u8>>,
-    /// Optional embedded step profile and world diagnostics captured at `tick` (`v2`).
+    /// Optional embedded step profile and world diagnostics captured at `tick`.
     pub profile: Option<RecordingStepProfile>,
 }
 
@@ -281,9 +273,9 @@ pub struct RecordingFrameRef<'a> {
     pub world_state: Option<&'a [u8]>,
     /// Optional borrowed UTF-8 note slice.
     pub note: Option<&'a str>,
-    /// Optional borrowed deterministic command-stream payload (`v2`).
+    /// Optional borrowed deterministic command-stream payload.
     pub commands: Option<&'a [u8]>,
-    /// Optional embedded step profile diagnostics (`v2`).
+    /// Optional embedded step profile diagnostics.
     pub profile: Option<RecordingStepProfile>,
 }
 
@@ -314,7 +306,7 @@ pub struct RecordingArchive {
     pub frames: Vec<RecordingFrame>,
 }
 
-/// Owned validated recording decoded from `BARYXREC` v1/v2 (including compressed) or `BARYXSTR` v2.
+/// Owned validated recording decoded from `BARYXREC` v1 (including compressed) or `BARYXSTR` v1.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DecodedRecording {
     /// Validated wire header.
@@ -527,11 +519,7 @@ fn validate_frame_for_encode(
     Ok(())
 }
 
-fn encode_frame_into(
-    w: &mut BinaryWriter<'_>,
-    frame: &RecordingFrame,
-    allow_v2: bool,
-) -> Result<(), PhysicsError> {
+fn encode_frame_into(w: &mut BinaryWriter<'_>, frame: &RecordingFrame) -> Result<(), PhysicsError> {
     w.u64(frame.tick)?;
     w.bytes(&frame.digest)?;
     let mut flags = 0u8;
@@ -541,10 +529,10 @@ fn encode_frame_into(
     if frame.note.is_some() {
         flags |= FRAME_FLAG_NOTE;
     }
-    if allow_v2 && frame.commands.is_some() {
+    if frame.commands.is_some() {
         flags |= FRAME_FLAG_COMMANDS;
     }
-    if allow_v2 && frame.profile.is_some() {
+    if frame.profile.is_some() {
         flags |= FRAME_FLAG_PROFILE;
     }
     w.u8(flags)?;
@@ -556,21 +544,18 @@ fn encode_frame_into(
         w.u32(note.len() as u32)?;
         w.bytes(note.as_bytes())?;
     }
-    if allow_v2 {
-        if let Some(cmds) = &frame.commands {
-            w.u32(cmds.len() as u32)?;
-            w.bytes(cmds)?;
-        }
-        if let Some(profile) = &frame.profile {
-            profile.encode(w)?;
-        }
+    if let Some(cmds) = &frame.commands {
+        w.u32(cmds.len() as u32)?;
+        w.bytes(cmds)?;
+    }
+    if let Some(profile) = &frame.profile {
+        profile.encode(w)?;
     }
     Ok(())
 }
 
 fn decode_frame_ref<'a>(
     p: &mut BinaryReader<'a>,
-    is_v2: bool,
     limits: RecordingLimits,
     prev_tick: &mut Option<u64>,
 ) -> Result<RecordingFrameRef<'a>, PhysicsError> {
@@ -585,12 +570,7 @@ fn decode_frame_ref<'a>(
         .try_into()
         .map_err(|_| PhysicsError::BinaryMalformed)?;
     let fflags = p.u8()?;
-    let allowed = if is_v2 {
-        KNOWN_V2_FRAME_FLAGS
-    } else {
-        KNOWN_V1_FRAME_FLAGS
-    };
-    if fflags & !allowed != 0 {
+    if fflags & !KNOWN_FRAME_FLAGS != 0 {
         return Err(PhysicsError::BinaryMalformed);
     }
     let world_state = if fflags & FRAME_FLAG_WORLD_STATE != 0 {
@@ -636,19 +616,15 @@ fn decode_frame_ref<'a>(
     })
 }
 
-/// Encodes a [`RecordingArchive`] into a BLAKE3-authenticated `BARYXREC` byte stream.
-///
-/// Emits canonical `BARYXREC` v1.0 when no frame uses v2 features (`commands` or `profile`),
-/// and automatically upgrades to canonical `BARYXREC` v2.0 when any frame carries commands
-/// or an embedded [`RecordingStepProfile`].
+/// Encodes a [`RecordingArchive`] into a BLAKE3-authenticated `BARYXREC` v1.0 byte stream.
 ///
 /// The destination buffer `out` is replaced atomically only after full validation succeeds.
 pub fn encode_recording(archive: &RecordingArchive, out: &mut Vec<u8>) -> Result<(), PhysicsError> {
     encode_recording_with_options(archive, RecordingEncodeOptions::default(), out)
 }
 
-/// Encodes a [`RecordingArchive`] into a BLAKE3-authenticated `BARYXREC` byte stream with
-/// explicit v2 options (such as deterministic `BXLZ` compression).
+/// Encodes a [`RecordingArchive`] into a BLAKE3-authenticated `BARYXREC` v1.0 byte stream with
+/// explicit options (such as deterministic `BXLZ` compression).
 ///
 /// The destination buffer `out` is replaced atomically only after full validation succeeds.
 pub fn encode_recording_with_options(
@@ -674,22 +650,16 @@ pub fn encode_recording_with_options(
         has_profiles |= frame.profile.is_some();
     }
 
-    let use_v2 = options.compress || options.force_v2 || has_commands || has_profiles;
-    let (schema_major, schema_minor, flags) = if use_v2 {
-        let mut f = 0u32;
-        if options.compress {
-            f |= RECORDING_FLAG_COMPRESSED;
-        }
-        if has_commands {
-            f |= RECORDING_FLAG_HAS_COMMANDS;
-        }
-        if has_profiles {
-            f |= RECORDING_FLAG_HAS_PROFILES;
-        }
-        (RECORDING_V2_SCHEMA_MAJOR, RECORDING_V2_SCHEMA_MINOR, f)
-    } else {
-        (RECORDING_SCHEMA_MAJOR, RECORDING_SCHEMA_MINOR, 0u32)
-    };
+    let mut flags = 0u32;
+    if options.compress {
+        flags |= RECORDING_FLAG_COMPRESSED;
+    }
+    if has_commands {
+        flags |= RECORDING_FLAG_HAS_COMMANDS;
+    }
+    if has_profiles {
+        flags |= RECORDING_FLAG_HAS_PROFILES;
+    }
 
     let mut raw_payload = Vec::new();
     {
@@ -697,7 +667,7 @@ pub fn encode_recording_with_options(
         w.u32(archive.label.len() as u32)?;
         w.bytes(archive.label.as_bytes())?;
         for frame in &archive.frames {
-            encode_frame_into(&mut w, frame, use_v2)?;
+            encode_frame_into(&mut w, frame)?;
         }
     }
 
@@ -717,8 +687,8 @@ pub fn encode_recording_with_options(
         .try_reserve(total)
         .map_err(|_| PhysicsError::CapacityExceeded)?;
     bytes.extend_from_slice(RECORDING_MAGIC);
-    bytes.extend_from_slice(&schema_major.to_le_bytes());
-    bytes.extend_from_slice(&schema_minor.to_le_bytes());
+    bytes.extend_from_slice(&RECORDING_SCHEMA_MAJOR.to_le_bytes());
+    bytes.extend_from_slice(&RECORDING_SCHEMA_MINOR.to_le_bytes());
     bytes.push(archive.world_kind as u8);
     bytes.extend_from_slice(&flags.to_le_bytes());
     bytes.extend_from_slice(&canonical_f32_bits(archive.fixed_dt).to_le_bytes());
@@ -756,14 +726,12 @@ fn validate_recording_header(
     }
     let schema_major = r.u16()?;
     let schema_minor = r.u16()?;
-    let is_v2 = match (schema_major, schema_minor) {
-        (RECORDING_SCHEMA_MAJOR, RECORDING_SCHEMA_MINOR) => false,
-        (RECORDING_V2_SCHEMA_MAJOR, RECORDING_V2_SCHEMA_MINOR) => true,
-        _ => return Err(PhysicsError::BinarySchema),
-    };
+    if schema_major != RECORDING_SCHEMA_MAJOR || schema_minor != RECORDING_SCHEMA_MINOR {
+        return Err(PhysicsError::BinarySchema);
+    }
     let world_kind = WorldKind::from_u8(r.u8()?)?;
     let flags = r.u32()?;
-    if (!is_v2 && flags != 0) || (is_v2 && (flags & !KNOWN_V2_FLAGS) != 0) {
+    if (flags & !KNOWN_FLAGS) != 0 {
         return Err(PhysicsError::BinarySchema);
     }
     let fixed_dt = r.finite_f32()?;
@@ -808,7 +776,6 @@ fn parse_uncompressed_payload<'a>(
     payload: &'a [u8],
     limits: RecordingLimits,
 ) -> Result<RecordingArchiveRef<'a>, PhysicsError> {
-    let is_v2 = header.schema_major == RECORDING_V2_SCHEMA_MAJOR;
     let frame_count =
         usize::try_from(header.frame_count).map_err(|_| PhysicsError::CapacityExceeded)?;
 
@@ -833,7 +800,7 @@ fn parse_uncompressed_payload<'a>(
     let mut any_commands = false;
     let mut any_profiles = false;
     for _ in 0..frame_count {
-        let frame = decode_frame_ref(&mut p, is_v2, limits, &mut prev_tick)?;
+        let frame = decode_frame_ref(&mut p, limits, &mut prev_tick)?;
         any_commands |= frame.commands.is_some();
         any_profiles |= frame.profile.is_some();
         frames.push(frame);
@@ -841,12 +808,10 @@ fn parse_uncompressed_payload<'a>(
     if p.remaining() != 0 {
         return Err(PhysicsError::BinaryMalformed);
     }
-    if is_v2 {
-        let header_has_cmds = (header.flags & RECORDING_FLAG_HAS_COMMANDS) != 0;
-        let header_has_profs = (header.flags & RECORDING_FLAG_HAS_PROFILES) != 0;
-        if header_has_cmds != any_commands || header_has_profs != any_profiles {
-            return Err(PhysicsError::BinaryMalformed);
-        }
+    let header_has_cmds = (header.flags & RECORDING_FLAG_HAS_COMMANDS) != 0;
+    let header_has_profs = (header.flags & RECORDING_FLAG_HAS_PROFILES) != 0;
+    if header_has_cmds != any_commands || header_has_profs != any_profiles {
+        return Err(PhysicsError::BinaryMalformed);
     }
 
     Ok(RecordingArchiveRef {
@@ -856,9 +821,9 @@ fn parse_uncompressed_payload<'a>(
     })
 }
 
-/// Validates and decodes an uncompressed `BARYXREC` v1 or v2 byte stream into zero-copy frame views.
+/// Validates and decodes an uncompressed `BARYXREC` v1 byte stream into zero-copy frame views.
 ///
-/// For compressed `BARYXREC` v2 archives (`RECORDING_FLAG_COMPRESSED`) or `BARYXSTR` streaming
+/// For compressed `BARYXREC` v1 archives (`RECORDING_FLAG_COMPRESSED`) or `BARYXSTR` v1 streaming
 /// archives, use [`decode_recording_owned`] (this zero-copy decoder returns
 /// [`PhysicsError::BinaryCapabilityMissing`] for compressed blobs).
 pub fn decode_recording<'a>(
@@ -873,8 +838,8 @@ pub fn decode_recording<'a>(
     parse_uncompressed_payload(header, payload, limits)
 }
 
-/// Validates and decodes any `BARYXREC` v1/v2 (uncompressed or `BXLZ`-compressed) or
-/// `BARYXSTR` v2 chunked streaming archive into an owned [`DecodedRecording`].
+/// Validates and decodes any `BARYXREC` v1 (uncompressed or `BXLZ`-compressed) or
+/// `BARYXSTR` v1 chunked streaming archive into an owned [`DecodedRecording`].
 pub fn decode_recording_owned(
     bytes: &[u8],
     limits: RecordingLimits,
@@ -948,8 +913,8 @@ fn build_stream_header_bytes(
     out.try_reserve(total)
         .map_err(|_| PhysicsError::CapacityExceeded)?;
     out.extend_from_slice(STREAM_RECORDING_MAGIC);
-    out.extend_from_slice(&RECORDING_V2_SCHEMA_MAJOR.to_le_bytes());
-    out.extend_from_slice(&RECORDING_V2_SCHEMA_MINOR.to_le_bytes());
+    out.extend_from_slice(&RECORDING_SCHEMA_MAJOR.to_le_bytes());
+    out.extend_from_slice(&RECORDING_SCHEMA_MINOR.to_le_bytes());
     out.push(world_kind as u8);
     out.extend_from_slice(&flags.to_le_bytes());
     out.extend_from_slice(&canonical_f32_bits(fixed_dt).to_le_bytes());
@@ -972,7 +937,7 @@ fn build_stream_chunk_bytes(
     {
         let mut w = BinaryWriter::new(&mut raw);
         for frame in frames {
-            encode_frame_into(&mut w, frame, true)?;
+            encode_frame_into(&mut w, frame)?;
         }
     }
     let wire_payload = if compress {
@@ -1030,7 +995,7 @@ fn build_stream_footer_bytes(
     out
 }
 
-/// `#![no_std]` incremental chunked writer producing BLAKE3-authenticated `BARYXSTR` v2 bytes.
+/// `#![no_std]` incremental chunked writer producing BLAKE3-authenticated `BARYXSTR` v1 bytes.
 #[derive(Clone, Debug)]
 pub struct ChunkedRecordingWriter {
     config: StreamChunkConfig,
@@ -1145,7 +1110,7 @@ impl ChunkedRecordingWriter {
     }
 }
 
-/// `#![no_std]` incremental slice decoder for `BARYXSTR` v2 chunked recordings.
+/// `#![no_std]` incremental slice decoder for `BARYXSTR` v1 chunked recordings.
 #[derive(Clone, Debug)]
 pub struct ChunkedRecordingDecoder<'a> {
     header: RecordingHeader,
@@ -1177,7 +1142,7 @@ impl<'a> ChunkedRecordingDecoder<'a> {
         }
         let schema_major = r.u16()?;
         let schema_minor = r.u16()?;
-        if schema_major != RECORDING_V2_SCHEMA_MAJOR || schema_minor != RECORDING_V2_SCHEMA_MINOR {
+        if schema_major != RECORDING_SCHEMA_MAJOR || schema_minor != RECORDING_SCHEMA_MINOR {
             return Err(PhysicsError::BinarySchema);
         }
         let world_kind = WorldKind::from_u8(r.u8()?)?;
@@ -1385,7 +1350,7 @@ impl<'a> ChunkedRecordingDecoder<'a> {
                 let mut next_prev_tick = self.prev_tick;
                 let mut pr = BinaryReader::new(raw_slice);
                 for _ in 0..frame_count {
-                    let f = decode_frame_ref(&mut pr, true, self.limits, &mut next_prev_tick)?;
+                    let f = decode_frame_ref(&mut pr, self.limits, &mut next_prev_tick)?;
                     chunk_frames.push(f.to_owned());
                 }
                 if pr.remaining() != 0 {
@@ -1440,7 +1405,7 @@ impl<'a> ChunkedRecordingDecoder<'a> {
     }
 }
 
-/// `std::io::{Read, Write}` streaming chunked recording reader and writer (`BARYXSTR` v2).
+/// `std::io::{Read, Write}` streaming chunked recording reader and writer (`BARYXSTR` v1).
 #[cfg(feature = "std")]
 mod std_streaming {
     use super::*;
@@ -1478,7 +1443,7 @@ mod std_streaming {
         }
     }
 
-    /// Bounded-RAM streaming writer emitting BLAKE3-authenticated `BARYXSTR` v2 chunks into any [`Write`].
+    /// Bounded-RAM streaming writer emitting BLAKE3-authenticated `BARYXSTR` v1 chunks into any [`Write`].
     pub struct StreamingRecordingWriter<W: Write> {
         writer: W,
         config: StreamChunkConfig,
@@ -1658,7 +1623,7 @@ mod std_streaming {
         Ok(out)
     }
 
-    /// Bounded-RAM streaming reader decoding `BARYXSTR` v2 chunks incrementally from any [`Read`].
+    /// Bounded-RAM streaming reader decoding `BARYXSTR` v1 chunks incrementally from any [`Read`].
     pub struct StreamingRecordingReader<R: Read> {
         reader: R,
         header: RecordingHeader,
@@ -1677,7 +1642,7 @@ mod std_streaming {
     }
 
     impl<R: Read> StreamingRecordingReader<R> {
-        /// Reads and authenticates the `BARYXSTR` v2 stream header under defensive `limits`.
+        /// Reads and authenticates the `BARYXSTR` v1 stream header under defensive `limits`.
         pub fn new(
             mut reader: R,
             limits: RecordingLimits,
@@ -1698,9 +1663,7 @@ mod std_streaming {
             }
             let schema_major = r.u16()?;
             let schema_minor = r.u16()?;
-            if schema_major != RECORDING_V2_SCHEMA_MAJOR
-                || schema_minor != RECORDING_V2_SCHEMA_MINOR
-            {
+            if schema_major != RECORDING_SCHEMA_MAJOR || schema_minor != RECORDING_SCHEMA_MINOR {
                 return Err(PhysicsError::BinarySchema.into());
             }
             let world_kind = WorldKind::from_u8(r.u8()?)?;
@@ -1987,7 +1950,7 @@ mod std_streaming {
                     let mut next_prev_tick = self.prev_tick;
                     let mut pr = BinaryReader::new(raw_slice);
                     for _ in 0..frame_count {
-                        let f = decode_frame_ref(&mut pr, true, self.limits, &mut next_prev_tick)?;
+                        let f = decode_frame_ref(&mut pr, self.limits, &mut next_prev_tick)?;
                         chunk_frames.push(f.to_owned());
                     }
                     if pr.remaining() != 0 {
@@ -2096,7 +2059,7 @@ mod tests {
     }
 
     #[test]
-    fn roundtrip_v2_with_commands_profile_and_compression() {
+    fn roundtrip_v1_with_commands_profile_and_compression() {
         let profile = RecordingStepProfile {
             broadphase_us: 120,
             narrowphase_us: 240,
@@ -2125,14 +2088,15 @@ mod tests {
         let archive = RecordingArchive {
             world_kind: WorldKind::World2d,
             fixed_dt: 1.0 / 60.0,
-            label: "v2-peer".to_string(),
+            label: "v1-full-peer".to_string(),
             frames,
         };
 
         let mut raw_bytes = Vec::new();
         encode_recording(&archive, &mut raw_bytes).unwrap();
         let dec_raw = decode_recording(&raw_bytes, RecordingLimits::default()).unwrap();
-        assert_eq!(dec_raw.header.schema_major, RECORDING_V2_SCHEMA_MAJOR);
+        assert_eq!(dec_raw.header.schema_major, RECORDING_SCHEMA_MAJOR);
+        assert_eq!(dec_raw.header.schema_minor, RECORDING_SCHEMA_MINOR);
         assert_eq!(
             dec_raw.header.flags,
             RECORDING_FLAG_HAS_COMMANDS | RECORDING_FLAG_HAS_PROFILES
@@ -2143,10 +2107,7 @@ mod tests {
         let mut comp_bytes = Vec::new();
         encode_recording_with_options(
             &archive,
-            RecordingEncodeOptions {
-                compress: true,
-                force_v2: true,
-            },
+            RecordingEncodeOptions { compress: true },
             &mut comp_bytes,
         )
         .unwrap();
@@ -2156,7 +2117,52 @@ mod tests {
             Err(PhysicsError::BinaryCapabilityMissing)
         );
         let dec_comp = decode_recording_owned(&comp_bytes, RecordingLimits::default()).unwrap();
+        assert_eq!(dec_comp.header.schema_major, RECORDING_SCHEMA_MAJOR);
+        assert_eq!(dec_comp.header.schema_minor, RECORDING_SCHEMA_MINOR);
+        assert_eq!(
+            dec_comp.header.flags,
+            RECORDING_FLAG_COMPRESSED | RECORDING_FLAG_HAS_COMMANDS | RECORDING_FLAG_HAS_PROFILES
+        );
         assert_eq!(dec_comp.archive, archive);
+
+        // Schema major 2 (and any non-1.0 version) must be rejected with BinarySchema.
+        let mut bad_major = raw_bytes.clone();
+        bad_major[8..10].copy_from_slice(&2u16.to_le_bytes());
+        assert_eq!(
+            decode_recording(&bad_major, RecordingLimits::default()),
+            Err(PhysicsError::BinarySchema)
+        );
+        assert_eq!(
+            decode_recording_owned(&bad_major, RecordingLimits::default()),
+            Err(PhysicsError::BinarySchema)
+        );
+
+        // Unknown header flag bits must be rejected with BinarySchema.
+        let mut bad_flags = raw_bytes.clone();
+        bad_flags[13..17].copy_from_slice(&(1u32 << 31).to_le_bytes());
+        assert_eq!(
+            decode_recording(&bad_flags, RecordingLimits::default()),
+            Err(PhysicsError::BinarySchema)
+        );
+
+        // Mismatched HAS_COMMANDS/HAS_PROFILES flag vs frame contents must be rejected.
+        let plain = RecordingArchive {
+            world_kind: WorldKind::World2d,
+            fixed_dt: 1.0 / 60.0,
+            label: "plain".to_string(),
+            frames: vec![RecordingFrame::new(0, [0x42; 32])],
+        };
+        let mut mismatched = Vec::new();
+        encode_recording(&plain, &mut mismatched).unwrap();
+        mismatched[13..17].copy_from_slice(&RECORDING_FLAG_HAS_COMMANDS.to_le_bytes());
+        let mut h = blake3::Hasher::new();
+        h.update(&mismatched[..37]);
+        h.update(&mismatched[HEADER_LEN..]);
+        mismatched[37..HEADER_LEN].copy_from_slice(h.finalize().as_bytes());
+        assert_eq!(
+            decode_recording(&mismatched, RecordingLimits::default()),
+            Err(PhysicsError::BinaryMalformed)
+        );
     }
 
     #[test]
@@ -2186,8 +2192,22 @@ mod tests {
         }
         let bytes = writer.finish().unwrap();
         let decoded = decode_recording_owned(&bytes, RecordingLimits::default()).unwrap();
+        assert_eq!(decoded.header.schema_major, RECORDING_SCHEMA_MAJOR);
+        assert_eq!(decoded.header.schema_minor, RECORDING_SCHEMA_MINOR);
         assert_eq!(decoded.archive.frames.len(), 10);
         assert_eq!(decoded.archive.label, "chunk-stream");
+
+        // Schema major 2 must be rejected for BARYXSTR streams.
+        let mut bad_major = bytes.clone();
+        bad_major[8..10].copy_from_slice(&2u16.to_le_bytes());
+        assert_eq!(
+            ChunkedRecordingDecoder::new(&bad_major, RecordingLimits::default()).unwrap_err(),
+            PhysicsError::BinarySchema
+        );
+        assert_eq!(
+            decode_recording_owned(&bad_major, RecordingLimits::default()),
+            Err(PhysicsError::BinarySchema)
+        );
 
         // Flip a byte inside chunk payload -> checksum failure.
         let mut tampered = bytes.clone();
@@ -2234,6 +2254,8 @@ mod tests {
         let mut reader =
             StreamingRecordingReader::new(std::io::Cursor::new(&sink), RecordingLimits::default())
                 .unwrap();
+        assert_eq!(reader.header().schema_major, RECORDING_SCHEMA_MAJOR);
+        assert_eq!(reader.header().schema_minor, RECORDING_SCHEMA_MINOR);
         let mut count = 0u64;
         while let Some(frame) = reader.next_frame().unwrap() {
             assert_eq!(frame.tick, count);
@@ -2241,6 +2263,17 @@ mod tests {
             count += 1;
         }
         assert_eq!(count, 8);
+
+        // Schema major 2 must be rejected with BinarySchema.
+        let mut bad_major = sink.clone();
+        bad_major[8..10].copy_from_slice(&2u16.to_le_bytes());
+        assert!(matches!(
+            StreamingRecordingReader::new(
+                std::io::Cursor::new(&bad_major),
+                RecordingLimits::default()
+            ),
+            Err(StreamingRecordingError::Physics(PhysicsError::BinarySchema))
+        ));
     }
 
     #[test]
@@ -2345,8 +2378,8 @@ mod tests {
         let mut raw_chunk = Vec::new();
         {
             let mut w = BinaryWriter::new(&mut raw_chunk);
-            encode_frame_into(&mut w, &RecordingFrame::new(5, [0xAA; 32]), true).unwrap();
-            encode_frame_into(&mut w, &RecordingFrame::new(5, [0xBB; 32]), true).unwrap();
+            encode_frame_into(&mut w, &RecordingFrame::new(5, [0xAA; 32])).unwrap();
+            encode_frame_into(&mut w, &RecordingFrame::new(5, [0xBB; 32])).unwrap();
         }
         let mut prefix = [0u8; STREAM_CHUNK_PREFIX_LEN];
         prefix[0] = STREAM_TAG_CHUNK;

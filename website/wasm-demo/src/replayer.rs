@@ -1,4 +1,4 @@
-//! Dual-peer `BARYXREC` v1/v2 & `BARYXSTR` v2 offline recording loader, seeker, 1-ULP diff inspector, and renderer.
+//! Dual-peer `BARYXREC` v1 & `BARYXSTR` v1 offline recording loader, seeker, 1-ULP diff inspector, and renderer.
 
 use crate::decode_debug_flags;
 use crate::draw::Geometry;
@@ -2432,14 +2432,14 @@ mod tests {
     }
 
     #[test]
-    fn v2_compressed_command_stream_and_embedded_profile_seek_exactly() {
+    fn compressed_command_stream_and_embedded_profile_seek_exactly() {
         use baryx::recording::{RecordedCommand2d, RecordingStepProfile};
         let dt = 1.0 / 60.0;
         let mut world = World2d::new();
         let body = world
             .create_body(BodyDesc2d::dynamic_at(Vec2::ZERO))
             .unwrap();
-        let mut rec = WorldRecorder2d::try_new(dt, "v2-stream")
+        let mut rec = WorldRecorder2d::try_new(dt, "v1-stream")
             .unwrap()
             .with_keyframe_interval(100)
             .with_compression(true)
@@ -2475,10 +2475,7 @@ mod tests {
         let mut bytes = Vec::new();
         baryx::recording::encode_recording_with_options(
             &archive,
-            baryx::recording::RecordingEncodeOptions {
-                compress: true,
-                ..Default::default()
-            },
+            baryx::recording::RecordingEncodeOptions { compress: true },
             &mut bytes,
         )
         .unwrap();
@@ -2490,7 +2487,7 @@ mod tests {
         let s = summary_str();
         assert!(
             s.contains("\"profile\":{\"broadphase_us\":11,\"narrowphase_us\":22,\"solver_us\":33,\"total_us\":77}"),
-            "expected embedded v2 profile in summary: {s}"
+            "expected embedded profile in summary: {s}"
         );
     }
 
@@ -2577,8 +2574,8 @@ mod tests {
         };
         let dt = 1.0 / 60.0;
 
-        // 1. Uncompressed single-archive BARYXREC keeps Slice zero-copy storage;
-        //    compressed v2 and BARYXSTR fall back to Owned storage.
+        // 1. Uncompressed single-archive BARYXREC v1 keeps Slice zero-copy storage;
+        //    compressed BARYXREC v1 and BARYXSTR v1 fall back to Owned storage.
         let mut w = World2d::new();
         w.create_body(BodyDesc2d::dynamic_at(Vec2::ZERO)).unwrap();
         let mut rec = WorldRecorder2d::try_new(dt, "zc").unwrap();
@@ -2595,14 +2592,8 @@ mod tests {
         ));
 
         let mut compressed = Vec::new();
-        rec.encode_with_options(
-            RecordingEncodeOptions {
-                compress: true,
-                force_v2: true,
-            },
-            &mut compressed,
-        )
-        .unwrap();
+        rec.encode_with_options(RecordingEncodeOptions { compress: true }, &mut compressed)
+            .unwrap();
         let track_comp = LoadedTrack::from_bytes(compressed).unwrap();
         assert!(matches!(
             track_comp.frames[0].world_state,

@@ -9,7 +9,7 @@ import Replayer from '../../../../components/Replayer.astro';
 
 ## 双端 1-ULP 失步诊断流程
 
-1. **在 Rust 端离线录制**：使用 `baryx::recording` 中的 `WorldRecorder2d` 或 `WorldRecorder3d` 记录每个固定步长的 256 位 `ExactInternal` BLAKE3 摘要、内嵌 `BARYXWLD` 关键帧，以及可选命令流与 `RecordingStepProfile` 耗时，导出经 BLAKE3 全帧认证的 `BARYXREC` v1/v2 归档（或 `BARYXSTR` v2 流式分段）文件。
+1. **在 Rust 端离线录制**：使用 `baryx::recording` 中的 `WorldRecorder2d` 或 `WorldRecorder3d` 记录每个固定步长的 256 位 `ExactInternal` BLAKE3 摘要、内嵌 `BARYXWLD` 关键帧，以及可选命令流与 `RecordingStepProfile` 耗时，导出经 BLAKE3 全帧认证的 `BARYXREC` v1 归档（或 `BARYXSTR` v1 流式分段）文件。
 2. **加载双端录制文件**：点击顶部 **加载节点 A** / **加载节点 B**（或直接将 `.baryxrec` 文件拖入视口），也可以直接切换上方三个内置演示样本，并通过 **导出 A** / **导出 B** 下载到本地检查。
 3. **直达首个失步根因**：点击 **跳至首分歧**（快捷键 `F`）即可直达 256 位 BLAKE3 摘要首次分叉的精确步数。下方诊断面板会展示精确的刚体/接触/关节句柄、字段名、原始十六进制位型与 ULP 差值；视口在 **双端叠加对比** 模式下以珊瑚红线框叠加节点 B 叠影、黄色矢量显示位移差，并用琥珀色外框标出首个分歧刚体。
 

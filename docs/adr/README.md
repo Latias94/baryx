@@ -24,4 +24,4 @@ changes refine or supersede them via a new numbered ADR.
 | [ADR-0017](0017-deterministic-xpbd-softbody-and-two-way-coupling.md) | Deterministic XPBD SoftBody and Two-Way Rigid Coupling | Accepted |
 | [ADR-0018](0018-deterministic-offline-vhacd-convex-decomposition.md) | Deterministic Pure-Rust Offline VHACD Convex Decomposition | Accepted |
 | [ADR-0019](0019-secondary-motion-and-cosserat-hair.md) | Local-Space Secondary Motion, Cosserat Hair Rods, and Multilayer Cloth | Accepted |
-| [ADR-0020](0020-verim-independent-release-and-baryxrec-v2.md) | Independent `verim` Release Cadence, `BARYXDLT`, `BARYXREC` v2, and Live Inspector | Accepted |
+| [ADR-0020](0020-verim-independent-release-and-baryxrec-recording.md) | Independent `verim` Release Cadence, `BARYXDLT`, `BARYXREC` / `BARYXSTR` v1, and Live Inspector | Accepted |

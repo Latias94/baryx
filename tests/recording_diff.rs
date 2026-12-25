@@ -546,20 +546,20 @@ mod softbody_recording_tests {
 }
 
 // ============================================================================
-// BARYXREC v2: Command-Stream Recording, Embedded StepProfile, Compression,
-// Streaming Chunked I/O, and Chaos/Atomicity Integration Tests
+// BARYXREC v1 & BARYXSTR v1: Command-Stream Recording, Embedded StepProfile,
+// Compression, Streaming Chunked I/O, and Chaos/Atomicity Integration Tests
 // ============================================================================
 
 #[cfg(feature = "2d")]
-mod v2_recording_2d_tests {
+mod command_stream_recording_2d_tests {
     use super::*;
     use baryx::core::rollback::DigestMode;
     use baryx::d2::prelude as d2;
     use baryx::recording::{
         RECORDING_FLAG_COMPRESSED, RECORDING_FLAG_HAS_COMMANDS, RECORDING_FLAG_HAS_PROFILES,
-        RECORDING_V2_SCHEMA_MAJOR, RecordedCommand2d, RecordingEncodeOptions, StreamChunkConfig,
-        WorldRecorder2d, WorldReplayer2d, compress_block, decode_recording_owned, decompress_block,
-        diff_recordings_2d,
+        RECORDING_SCHEMA_MAJOR, RECORDING_SCHEMA_MINOR, RecordedCommand2d, RecordingEncodeOptions,
+        StreamChunkConfig, WorldRecorder2d, WorldReplayer2d, compress_block,
+        decode_recording_owned, decompress_block, diff_recordings_2d,
     };
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -637,7 +637,7 @@ mod v2_recording_2d_tests {
     fn sparse_1000_frame_2d_command_stream_random_seek_0_bit_parity_and_compression() {
         let dt = 1.0 / 60.0;
         let (mut world, _ground, anchor, runner, initial_joint) = build_2d_arena();
-        let mut recorder = WorldRecorder2d::try_new(dt, "v2-2d-1000")
+        let mut recorder = WorldRecorder2d::try_new(dt, "v1-2d-1000")
             .unwrap()
             .with_keyframe_interval(100)
             .with_profile_capture(true);
@@ -761,13 +761,7 @@ mod v2_recording_2d_tests {
         let raw_bytes = recorder.to_bytes().unwrap();
         let mut comp_bytes = Vec::new();
         recorder
-            .encode_with_options(
-                RecordingEncodeOptions {
-                    compress: true,
-                    force_v2: true,
-                },
-                &mut comp_bytes,
-            )
+            .encode_with_options(RecordingEncodeOptions { compress: true }, &mut comp_bytes)
             .unwrap();
         let chunked_bytes = recorder
             .to_chunked_bytes(StreamChunkConfig {
@@ -779,23 +773,28 @@ mod v2_recording_2d_tests {
 
         assert!(
             comp_bytes.len() < raw_bytes.len(),
-            "expected compressed v2 ({}) < uncompressed v2 ({})",
+            "expected compressed v1 ({}) < uncompressed v1 ({})",
             comp_bytes.len(),
             raw_bytes.len()
         );
 
         let rep_raw = WorldReplayer2d::from_bytes(&raw_bytes).unwrap();
-        assert_eq!(rep_raw.header().schema_major, RECORDING_V2_SCHEMA_MAJOR);
+        assert_eq!(rep_raw.header().schema_major, RECORDING_SCHEMA_MAJOR);
+        assert_eq!(rep_raw.header().schema_minor, RECORDING_SCHEMA_MINOR);
         assert_eq!(
             rep_raw.header().flags,
             RECORDING_FLAG_HAS_COMMANDS | RECORDING_FLAG_HAS_PROFILES
         );
         let rep_comp = WorldReplayer2d::from_bytes(&comp_bytes).unwrap();
+        assert_eq!(rep_comp.header().schema_major, RECORDING_SCHEMA_MAJOR);
+        assert_eq!(rep_comp.header().schema_minor, RECORDING_SCHEMA_MINOR);
         assert_eq!(
             rep_comp.header().flags,
             RECORDING_FLAG_COMPRESSED | RECORDING_FLAG_HAS_COMMANDS | RECORDING_FLAG_HAS_PROFILES
         );
         let rep_chunked = WorldReplayer2d::from_bytes(&chunked_bytes).unwrap();
+        assert_eq!(rep_chunked.header().schema_major, RECORDING_SCHEMA_MAJOR);
+        assert_eq!(rep_chunked.header().schema_minor, RECORDING_SCHEMA_MINOR);
 
         // Confirm keyframes are truly sparse (only every 100th frame: 10 keyframes total).
         let kf_count = (0..1000)
@@ -837,16 +836,16 @@ mod v2_recording_2d_tests {
     }
 
     #[test]
-    fn v2_sparse_2d_diff_compression_streaming_and_chaos_atomicity() {
+    fn sparse_2d_diff_compression_streaming_and_chaos_atomicity() {
         let dt = 1.0 / 60.0;
         let (mut wa, _, _, runner_a, _) = build_2d_arena();
         let (mut wb, _, _, runner_b, _) = build_2d_arena();
 
-        let mut rec_a = WorldRecorder2d::try_new(dt, "sparse-v2-a")
+        let mut rec_a = WorldRecorder2d::try_new(dt, "sparse-v1-a")
             .unwrap()
             .with_keyframe_interval(20)
             .with_compression(true);
-        let mut rec_b = WorldRecorder2d::try_new(dt, "sparse-v2-b")
+        let mut rec_b = WorldRecorder2d::try_new(dt, "sparse-v1-b")
             .unwrap()
             .with_keyframe_interval(20)
             .with_compression(true);
@@ -885,10 +884,10 @@ mod v2_recording_2d_tests {
         let bytes_a = rec_a.to_bytes().unwrap();
         let bytes_b = rec_b.to_bytes().unwrap();
 
-        // Dual-peer diff works directly on compressed sparse v2 command streams!
+        // Dual-peer diff works directly on compressed sparse v1 command streams!
         let report = diff_recordings_2d(&bytes_a, &bytes_b)
             .unwrap()
-            .expect("expected sparse v2 diff report");
+            .expect("expected sparse v1 diff report");
         assert_eq!(report.diff_error, None);
         assert!(report.state_diff.is_some());
         assert_eq!(report.note_b.as_deref(), Some("perturbed"));
@@ -913,13 +912,19 @@ mod v2_recording_2d_tests {
             PhysicsError::BinaryMalformed
         );
 
-        // Unsupported schema version
-        let mut bad_ver = bytes_a.clone();
-        bad_ver[8..10].copy_from_slice(&99u16.to_le_bytes());
-        assert_eq!(
-            WorldReplayer2d::from_bytes(&bad_ver).unwrap_err(),
-            PhysicsError::BinarySchema
-        );
+        // Unsupported schema versions (including retired major version 2)
+        for bad_major in [2u16, 99u16] {
+            let mut bad_ver = bytes_a.clone();
+            bad_ver[8..10].copy_from_slice(&bad_major.to_le_bytes());
+            assert_eq!(
+                WorldReplayer2d::from_bytes(&bad_ver).unwrap_err(),
+                PhysicsError::BinarySchema
+            );
+            assert_eq!(
+                decode_recording_owned(&bad_ver, RecordingLimits::default()),
+                Err(PhysicsError::BinarySchema)
+            );
+        }
 
         // Unknown header flags
         let mut bad_flags = bytes_a.clone();
@@ -970,14 +975,14 @@ mod v2_recording_2d_tests {
 }
 
 #[cfg(feature = "3d")]
-mod v2_recording_3d_tests {
+mod command_stream_recording_3d_tests {
     use super::*;
     use baryx::core::rollback::DigestMode;
     use baryx::d3::prelude as d3;
     use baryx::recording::{
-        RECORDING_V2_SCHEMA_MAJOR, RecordedCommand3d, RecordingEncodeOptions, StreamChunkConfig,
-        StreamingRecordingReader, StreamingWorldRecorder3d, WorldRecorder3d, WorldReplayer3d,
-        decode_recording_owned,
+        RECORDING_SCHEMA_MAJOR, RECORDING_SCHEMA_MINOR, RecordedCommand3d, RecordingEncodeOptions,
+        StreamChunkConfig, StreamingRecordingReader, StreamingWorldRecorder3d, WorldRecorder3d,
+        WorldReplayer3d, decode_recording_owned,
     };
     use std::io::Cursor;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1058,7 +1063,7 @@ mod v2_recording_3d_tests {
     fn sparse_1000_frame_3d_command_stream_random_seek_0_bit_parity_and_streaming() {
         let dt = 1.0 / 60.0;
         let (mut world, ground, anchor, runner) = build_3d_arena();
-        let mut recorder = WorldRecorder3d::try_new(dt, "v2-3d-1000")
+        let mut recorder = WorldRecorder3d::try_new(dt, "v1-3d-1000")
             .unwrap()
             .with_keyframe_interval(100)
             .with_profile_capture(true);
@@ -1167,18 +1172,13 @@ mod v2_recording_3d_tests {
         let raw_bytes = recorder.to_bytes().unwrap();
         let mut comp_bytes = Vec::new();
         recorder
-            .encode_with_options(
-                RecordingEncodeOptions {
-                    compress: true,
-                    force_v2: true,
-                },
-                &mut comp_bytes,
-            )
+            .encode_with_options(RecordingEncodeOptions { compress: true }, &mut comp_bytes)
             .unwrap();
         assert!(comp_bytes.len() < raw_bytes.len());
 
         let rep_comp = WorldReplayer3d::from_bytes(&comp_bytes).unwrap();
-        assert_eq!(rep_comp.header().schema_major, RECORDING_V2_SCHEMA_MAJOR);
+        assert_eq!(rep_comp.header().schema_major, RECORDING_SCHEMA_MAJOR);
+        assert_eq!(rep_comp.header().schema_minor, RECORDING_SCHEMA_MINOR);
         let kf_count = (0..1000)
             .filter(|&i| rep_comp.frame(i).unwrap().world_state.is_some())
             .count();
@@ -1248,8 +1248,22 @@ mod v2_recording_3d_tests {
             StreamingRecordingReader::new(Cursor::new(&stream_buf), RecordingLimits::default())
                 .unwrap();
         let decoded = reader.read_all().unwrap();
+        assert_eq!(decoded.header.schema_major, RECORDING_SCHEMA_MAJOR);
+        assert_eq!(decoded.header.schema_minor, RECORDING_SCHEMA_MINOR);
         assert_eq!(decoded.archive.frames.len(), 25);
         assert_eq!(decoded.archive.label, "stream-3d");
+
+        // Retired schema major 2 must be rejected for BARYXSTR streams too.
+        let mut bad_stream_ver = stream_buf.clone();
+        bad_stream_ver[8..10].copy_from_slice(&2u16.to_le_bytes());
+        assert_eq!(
+            decode_recording_owned(&bad_stream_ver, RecordingLimits::default()),
+            Err(PhysicsError::BinarySchema)
+        );
+        assert_eq!(
+            WorldReplayer3d::from_bytes(&bad_stream_ver).unwrap_err(),
+            PhysicsError::BinarySchema
+        );
 
         let replayer = WorldReplayer3d::from_decoded(decoded, RecordingLimits::default()).unwrap();
         let mut probe = d3::World3d::new();

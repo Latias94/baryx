@@ -10,7 +10,7 @@ for untrusted binary decoders and degenerate geometry pipelines:
 | `convex_hull_points` | `ConvexHull3d::try_from_points` | Hostile point clouds (NaN, Inf, slivers, duplicates, extreme scales, coplanar planes) |
 | `vhacd_decompose` | `baryx_vhacd::decompose_mesh` | Small bounded-resolution triangle soups across all `FillMode` policies |
 | `gjk_epa_clouds` | `collide_convex_gjk_epa`, `closest_points`, `collide_shapes_3d` | Degenerate & overlapping hull/primitive clouds and arbitrary orientations |
-| `baryxrec_decode` | `decode_recording`, `decode_recording_owned`, `decompress_block`, `StreamingRecordingReader` | Untrusted `BARYXREC` v1/v2 archives, `BXLZ` compressed payloads, and `BARYXSTR` chunked streams |
+| `baryxrec_decode` | `decode_recording`, `decode_recording_owned`, `decompress_block`, `StreamingRecordingReader` | Untrusted `BARYXREC` v1 archives, `BXLZ` compressed payloads, and `BARYXSTR` v1 chunked streams |
 | `baryxdlt_decode` | `decode_delta_header`, `decode_delta_2d`, `decode_delta_3d` | Untrusted `BARYXDLT` v1 quantized delta frames (plus canonical byte-exact re-encode parity) |
 | `baryxvhc_decode` | `CookedCompoundBlob::decode_bytes` | Untrusted `BARYXVHC` v1 cooked VHACD compound hull caches and BLAKE3 checksums |
 
