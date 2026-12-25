@@ -418,36 +418,28 @@ fn decode_state3<P: WorldPos3>(
     })
 }
 type Sections<'a> = (&'a [u8], &'a [u8], &'a [u8], &'a [u8], &'a [u8]);
+fn section<'a>(
+    r: &mut BinaryReader<'a>,
+    expected_tag: u32,
+    expected_version: u16,
+) -> Res<&'a [u8]> {
+    if r.u32()? != expected_tag || r.u16()? != expected_version || r.u16()? != 0 {
+        return Err(PhysicsError::BinaryMalformed);
+    }
+    let n = usize::try_from(r.u64()?).map_err(|_| PhysicsError::CapacityExceeded)?;
+    r.bytes(n)
+}
 fn sections(payload: &[u8]) -> Res<Sections<'_>> {
     let mut r = BinaryReader::new(payload);
-    let mut m = None;
-    let mut s = None;
-    let mut e = None;
-    let mut o = None;
-    let mut t = None;
-    while r.remaining() != 0 {
-        let tag = r.u32()?;
-        if r.u16()? != (if tag == STATE { 2 } else { 1 }) || r.u16()? != 0 {
-            return Err(PhysicsError::BinaryMalformed);
-        }
-        let n = usize::try_from(r.u64()?).map_err(|_| PhysicsError::CapacityExceeded)?;
-        let b = r.bytes(n)?;
-        match tag {
-            OUTPUTS if o.is_none() => o = Some(b),
-            SHAPETABLE if t.is_none() => t = Some(b),
-            META if m.is_none() => m = Some(b),
-            STATE if s.is_none() => s = Some(b),
-            EXTENSIONS if e.is_none() => e = Some(b),
-            _ => return Err(PhysicsError::BinaryMalformed),
-        }
+    let m = section(&mut r, META, 1)?;
+    let s = section(&mut r, STATE, 2)?;
+    let t = section(&mut r, SHAPETABLE, 1)?;
+    let o = section(&mut r, OUTPUTS, 1)?;
+    let e = section(&mut r, EXTENSIONS, 1)?;
+    if r.remaining() != 0 {
+        return Err(PhysicsError::BinaryMalformed);
     }
-    Ok((
-        m.ok_or(PhysicsError::BinaryMalformed)?,
-        s.ok_or(PhysicsError::BinaryMalformed)?,
-        e.ok_or(PhysicsError::BinaryMalformed)?,
-        o.ok_or(PhysicsError::BinaryMalformed)?,
-        t.ok_or(PhysicsError::BinaryMalformed)?,
-    ))
+    Ok((m, s, e, o, t))
 }
 fn encode_meta<P: WorldPos3>(w: &World3dCore<P>, out: &mut Vec<u8>) -> Result<(), PhysicsError> {
     let mut x = BinaryWriter::new(out);

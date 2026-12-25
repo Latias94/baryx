@@ -15,11 +15,15 @@
 //! - `physics_invariants` covers per-tick progress, penetration, rolling, settling and seeded CCD scenarios.
 //! - `physics_laws`: analytical kinematics, restitution energy bounds, momentum, friction, and
 //!   optional `f64-world` large-coordinate precision parity.
+//! - `binary_compat_fuzz`: frozen `BARYXWLD` v1 golden compatibility corpus, header/section
+//!   framing matrix, `BARYXMSH` hostile mesh corpus, OOM-bomb bounds, real-extension atomicity,
+//!   and deterministic BLAKE3-reframed hostile mutation fuzzing.
 
 #![cfg(all(feature = "std", feature = "2d", feature = "3d"))]
 #![forbid(unsafe_code)]
 
 mod behavior_zoo;
+mod binary_compat_fuzz;
 mod ccd_dynamics;
 mod command_buffer;
 mod contact_mechanics;
