@@ -474,6 +474,17 @@ pub struct SolverConfig {
     pub max_contact_push_speed: f32,
     /// Minimum normal approach speed (m/s) before restitution activates (default: `1.0`).
     pub restitution_threshold: f32,
+    /// Minimum normal approach speed (m/s) required to emit a `ContactEventKind::Hit`
+    /// event when `enable_hit_events` is set (default: `0.0`, matching v0.3 behavior).
+    pub hit_event_speed_threshold: f32,
+    /// Enables multi-pass restitution impulse propagation through touching chains (e.g.
+    /// Newton's cradle) when set to `true` (default: `false`, preserving v0.3 bit-parity).
+    pub enable_restitution_propagation: bool,
+    /// Number of restitution propagation passes when [`Self::enable_restitution_propagation`]
+    /// is enabled (default: `1`, valid `1..=64`).
+    pub restitution_iterations: u32,
+    /// Enables dynamic continuous collision detection sweeps (default: `true`, matching v0.3).
+    pub enable_dynamic_ccd: bool,
     /// Speculative contact margin in meters (default: `0.02`).
     pub speculative_distance: f32,
     /// Linear slop tolerance in meters (default: `0.005`).
@@ -495,6 +506,33 @@ pub struct SolverConfig {
 }
 
 impl SolverConfig {
+    /// Returns `true` when all v0.4 additive solver fields remain at their v0.3 defaults.
+    #[inline]
+    pub fn has_default_v04_extensions(&self) -> bool {
+        self.hit_event_speed_threshold == 0.0
+            && !self.enable_restitution_propagation
+            && self.restitution_iterations == 1
+            && self.enable_dynamic_ccd
+    }
+
+    /// Appends any non-default v0.4 solver options to a canonical state hasher.
+    ///
+    /// Writes nothing when [`Self::has_default_v04_extensions`] is `true`, keeping all v0.3
+    /// golden digests byte-for-byte identical.
+    pub fn hash_v04_extensions(
+        &self,
+        h: &mut baryx_foundation::hash::CanonicalHasher,
+    ) -> Result<(), PhysicsError> {
+        if !self.has_default_v04_extensions() {
+            h.push_u32(u32::from_le_bytes(*b"CV04"));
+            h.push_f32(self.hit_event_speed_threshold)?;
+            h.push_u32(u32::from(self.enable_restitution_propagation));
+            h.push_u32(self.restitution_iterations);
+            h.push_u32(u32::from(self.enable_dynamic_ccd));
+        }
+        Ok(())
+    }
+
     /// Check the shared solver parameter ranges before changing a world.
     pub fn validate(&self) -> Result<(), PhysicsError> {
         let a = [
@@ -503,6 +541,7 @@ impl SolverConfig {
             self.static_hertz_multiplier,
             self.max_contact_push_speed,
             self.restitution_threshold,
+            self.hit_event_speed_threshold,
             self.speculative_distance,
             self.linear_slop,
             self.sleep_linear_threshold,
@@ -516,7 +555,8 @@ impl SolverConfig {
             && self.static_hertz_multiplier > 0.
             && (1..=64).contains(&self.substeps)
             && self.extra_substeps <= 64
-            && self.extra_solver_iterations <= 64)
+            && self.extra_solver_iterations <= 64
+            && (1..=64).contains(&self.restitution_iterations))
         {
             return Err(PhysicsError::InvalidParameter);
         }
@@ -535,6 +575,10 @@ impl Default for SolverConfig {
             static_hertz_multiplier: 2.0,
             max_contact_push_speed: 3.0,
             restitution_threshold: 1.0,
+            hit_event_speed_threshold: 0.0,
+            enable_restitution_propagation: false,
+            restitution_iterations: 1,
+            enable_dynamic_ccd: true,
             speculative_distance: 0.02,
             linear_slop: 0.005,
             sleep_linear_threshold: 0.05,

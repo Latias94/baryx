@@ -224,6 +224,10 @@ impl StepWork<'_> {
     pub fn generation(&self) -> u64 {
         self.generation
     }
+    /// Execution phase classification for this claimed unit.
+    pub fn kind(&self) -> TaskKind {
+        self.kind
+    }
     /// Stage ordinal in the plan.
     pub fn stage(&self) -> usize {
         self.stage
@@ -252,6 +256,88 @@ impl Drop for StepWork<'_> {
             self.aborted.store(true, Ordering::Release);
         }
     }
+}
+/// A contiguous range of pull-claimed units belonging to one stage and generation.
+///
+/// Built for external job systems and async/fiber executors that want to amortize atomic
+/// claims and [`DeterministicFpGuard`] entry across a batch of work units. Like [`StepWork`],
+/// dropping a batch before [`Self::execute`] completes (or unwinding mid-batch) aborts the
+/// generation without advancing the stage barrier.
+#[must_use = "Execute each claimed batch exactly once to release the next stage"]
+pub struct StepBatch<'a> {
+    sync: &'a StageSync,
+    aborted: &'a AtomicBool,
+    completed: bool,
+    kind: TaskKind,
+    stage: usize,
+    start: usize,
+    end: usize,
+    generation: u64,
+}
+impl StepBatch<'_> {
+    /// Stable session generation supplied by the host.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+    /// Execution phase classification for every unit in this batch.
+    pub fn kind(&self) -> TaskKind {
+        self.kind
+    }
+    /// Stage ordinal in the plan.
+    pub fn stage(&self) -> usize {
+        self.stage
+    }
+    /// Contiguous half-open unit range `start..end` owned exclusively by this claim.
+    pub fn range(&self) -> core::ops::Range<usize> {
+        self.start..self.end
+    }
+    /// Number of claimed work units (`>= 1`).
+    pub fn len(&self) -> usize {
+        self.end - self.start
+    }
+    /// Always `false` for a live claimed batch (`len() >= 1`).
+    pub fn is_empty(&self) -> bool {
+        self.start == self.end
+    }
+    /// Enters deterministic FP mode once for the batch, executes every unit in ascending index
+    /// order, and publishes completion atomically on return.
+    pub fn execute(mut self, mut run: impl FnMut(TaskKind, usize, usize)) {
+        if self.aborted.load(Ordering::Acquire) {
+            return;
+        }
+        let count = self.len();
+        self.sync.started.fetch_add(count, Ordering::Release);
+        {
+            let _fp = DeterministicFpGuard::enter();
+            for index in self.start..self.end {
+                if self.aborted.load(Ordering::Acquire) {
+                    return;
+                }
+                run(self.kind, self.stage, index);
+            }
+        }
+        self.sync.completed.fetch_add(count, Ordering::Release);
+        self.completed = true;
+    }
+}
+impl Drop for StepBatch<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.aborted.store(true, Ordering::Release);
+        }
+    }
+}
+/// A nonblocking attempt to claim a contiguous batch of units from the current stage.
+#[must_use]
+pub enum StepBatchPoll<'a> {
+    /// A contiguous batch of claimed units ready to execute.
+    Work(StepBatch<'a>),
+    /// All currently available work in the active stage is in flight. Yield to the executor.
+    Pending,
+    /// A claim was abandoned or unwound. Begin a new generation to resume.
+    Aborted,
+    /// All stages have completed.
+    Complete,
 }
 /// A nonblocking attempt to advance the current step.
 #[must_use]
@@ -289,9 +375,80 @@ impl StepSession {
         *self.current.get_mut() = 0;
         *self.aborted.get_mut() = false;
     }
+    /// Returns the host-supplied session generation.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+    /// Returns the number of stages in the active plan.
+    pub fn stage_count(&self) -> usize {
+        self.stages.len()
+    }
+    /// Returns the descriptor for stage `index`, if in range.
+    pub fn stage(&self, index: usize) -> Option<StepStage> {
+        self.stages.get(index).map(|s| s.0)
+    }
+    /// Returns the currently active stage ordinal (`stage_count()` once complete).
+    pub fn current_stage(&self) -> usize {
+        self.current.load(Ordering::Acquire)
+    }
+    /// Returns `true` if a claim in this generation was dropped or unwound.
+    pub fn is_aborted(&self) -> bool {
+        self.aborted.load(Ordering::Acquire)
+    }
     /// Returns counters for an existing stage.
     pub fn stage_sync(&self, index: usize) -> Option<&StageSync> {
         self.stages.get(index).map(|s| &s.1)
+    }
+    /// Tries to claim a contiguous batch of up to `max_units.max(1)` units from the active stage,
+    /// skipping completed or empty stages with acquire ordering.
+    pub fn poll_batch(&self, max_units: usize) -> StepBatchPoll<'_> {
+        let max_units = max_units.max(1);
+        loop {
+            if self.aborted.load(Ordering::Acquire) {
+                return StepBatchPoll::Aborted;
+            }
+            let stage = self.current.load(Ordering::Acquire);
+            let Some((desc, sync)) = self.stages.get(stage) else {
+                return StepBatchPoll::Complete;
+            };
+            let mut cur = sync.claimed.load(Ordering::Relaxed);
+            let claimed = loop {
+                if cur >= desc.units {
+                    break None;
+                }
+                let end = cur.saturating_add(max_units).min(desc.units);
+                match sync.claimed.compare_exchange_weak(
+                    cur,
+                    end,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(prev) => break Some((prev, end)),
+                    Err(actual) => cur = actual,
+                }
+            };
+            if let Some((start, end)) = claimed {
+                return StepBatchPoll::Work(StepBatch {
+                    sync,
+                    aborted: &self.aborted,
+                    completed: false,
+                    kind: desc.kind,
+                    stage,
+                    start,
+                    end,
+                    generation: self.generation,
+                });
+            }
+            if sync.completed.load(Ordering::Acquire) != desc.units {
+                return StepBatchPoll::Pending;
+            }
+            let _ = self.current.compare_exchange(
+                stage,
+                stage + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
     }
     /// Tries to claim one unit, skipping completed or empty stages with acquire ordering.
     pub fn poll_work(&self) -> StepPoll<'_> {
@@ -345,6 +502,27 @@ impl StepSession {
         self.stages[self.current.load(Ordering::Acquire)..]
             .iter()
             .all(|(desc, s)| s.completed.load(Ordering::Acquire) == desc.units)
+    }
+    /// Helps drain a step synchronously in batches of up to `batch_size.max(1)` units per claim.
+    /// Returns `false` if claims remain outstanding or the generation was aborted.
+    pub fn drain_batched(
+        &self,
+        scheduler: &dyn TaskScheduler,
+        batch_size: usize,
+        run: impl Fn(TaskKind, usize, usize) + Send + Sync,
+    ) -> bool {
+        let help = |_: usize| {
+            while let StepBatchPoll::Work(batch) = self.poll_batch(batch_size) {
+                batch.execute(&run);
+            }
+        };
+        scheduler.scope_workers(
+            TaskKind::SolverGang,
+            scheduler.worker_count().clamp(1, MAX_WORKERS),
+            &help,
+        );
+        help(0);
+        self.finish()
     }
     /// Helps drain a step synchronously. Returns false for outstanding claims or an aborted step.
     pub fn drain(
@@ -590,5 +768,120 @@ mod tests {
             sum.fetch_add(1, Ordering::Relaxed);
         });
         assert_eq!(sum.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn poll_batch_claims_contiguous_ranges_and_respects_stage_barriers() {
+        let plan = [
+            StepStage {
+                kind: TaskKind::IslandSplit,
+                units: 0,
+            },
+            StepStage {
+                kind: TaskKind::NarrowPhaseCollide,
+                units: 5,
+            },
+            StepStage {
+                kind: TaskKind::FinalizeBodies,
+                units: 3,
+            },
+        ];
+        let session = StepSession::new(42, &plan);
+        assert_eq!(session.generation(), 42);
+        assert_eq!(session.stage_count(), 3);
+        assert_eq!(session.stage(1), Some(plan[1]));
+        assert!(!session.is_aborted());
+
+        let StepBatchPoll::Work(b1) = session.poll_batch(3) else {
+            panic!("expected first batch");
+        };
+        assert_eq!(b1.generation(), 42);
+        assert_eq!(b1.kind(), TaskKind::NarrowPhaseCollide);
+        assert_eq!(b1.stage(), 1);
+        assert_eq!(b1.range(), 0..3);
+        assert_eq!(b1.len(), 3);
+        assert!(!b1.is_empty());
+
+        let StepBatchPoll::Work(b2) = session.poll_batch(3) else {
+            panic!("expected second batch");
+        };
+        assert_eq!(b2.range(), 3..5);
+        assert!(matches!(session.poll_batch(2), StepBatchPoll::Pending));
+
+        let mut seen = Vec::new();
+        b2.execute(|kind, stage, index| {
+            assert_eq!(kind, TaskKind::NarrowPhaseCollide);
+            seen.push((stage, index));
+        });
+        assert_eq!(session.stage_sync(1).unwrap().progress(), (5, 2, 2));
+        assert!(matches!(session.poll_batch(2), StepBatchPoll::Pending));
+
+        b1.execute(|_, stage, index| seen.push((stage, index)));
+        assert_eq!(session.stage_sync(1).unwrap().progress(), (5, 5, 5));
+
+        assert!(
+            session.drain_batched(&InlineScheduler, 2, |kind, stage, index| {
+                assert_eq!(kind, TaskKind::FinalizeBodies);
+                assert_eq!(stage, 2);
+                assert!(index < 3);
+            })
+        );
+        assert!(matches!(session.poll_batch(2), StepBatchPoll::Complete));
+        assert_eq!(session.current_stage(), 3);
+        seen.sort_unstable();
+        assert_eq!(seen, [(1, 0), (1, 1), (1, 2), (1, 3), (1, 4)]);
+    }
+
+    #[test]
+    fn dropped_batch_aborts_generation_and_cancels_remaining_claims() {
+        let plan = [StepStage {
+            kind: TaskKind::SolverGang,
+            units: 6,
+        }];
+        let mut session = StepSession::new(9, &plan);
+        let StepBatchPoll::Work(b1) = session.poll_batch(2) else {
+            panic!();
+        };
+        let StepBatchPoll::Work(b2) = session.poll_batch(2) else {
+            panic!();
+        };
+        drop(b1);
+        assert!(session.is_aborted());
+        b2.execute(|_, _, _| panic!("cancelled batch must not execute"));
+        assert!(matches!(session.poll_batch(2), StepBatchPoll::Aborted));
+        assert!(!session.finish());
+
+        session.begin_step(10, &plan);
+        assert!(!session.is_aborted());
+        assert!(session.drain_batched(&InlineScheduler, 4, |_, _, _| {}));
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn batched_drain_matches_resident_pool_across_worker_counts() {
+        let workers = if cfg!(miri) {
+            &[1usize, 2][..]
+        } else {
+            &[1, 2, 4, 8][..]
+        };
+        for &n in workers {
+            let pool = ResidentThreadPool::new(n);
+            let plan = [
+                StepStage {
+                    kind: TaskKind::NarrowPhaseCollide,
+                    units: 17,
+                },
+                StepStage {
+                    kind: TaskKind::FinalizeBodies,
+                    units: 19,
+                },
+            ];
+            let session = StepSession::new(1, &plan);
+            let sum = AtomicUsize::new(0);
+            assert!(session.drain_batched(&pool, 4, |_, stage, idx| {
+                sum.fetch_add((stage + 1) * (idx + 1), Ordering::Relaxed);
+            }));
+            assert_eq!(sum.load(Ordering::Relaxed), 153 + 2 * 190);
+        }
     }
 }

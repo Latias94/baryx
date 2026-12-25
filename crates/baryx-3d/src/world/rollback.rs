@@ -97,18 +97,29 @@ impl<P: WorldPos3> State<P> {
         d.pending.copy_from(&self.pending);
     }
 }
+const MIN_RESERVED_DIRECTORIES: usize = 17;
+
+#[inline]
+fn dir_budget(pages: usize) -> usize {
+    // Reserve at least `pages + 2` directories (floored at 17) so a host holding up to
+    // `pages` distinct snapshots retains headroom for the live world, transactional
+    // `step()`/`try_core_transaction()` checkpoints, and `WritePlan` preflight probes.
+    pages.saturating_add(2).max(MIN_RESERVED_DIRECTORIES)
+}
+
 impl CowPools {
     fn reserve(&mut self, bodies: usize, shapes: usize, pages: usize) -> Res {
-        self.budget = pages;
+        let dirs = dir_budget(pages);
         self.body.try_reserve_pages(pages)?;
         self.shape.try_reserve_pages(pages)?;
         self.user.try_reserve_pages(pages)?;
         self.body
-            .try_reserve_directories(17, bodies.div_ceil(256))?;
+            .try_reserve_directories(dirs, bodies.div_ceil(256))?;
         self.shape
-            .try_reserve_directories(17, shapes.div_ceil(256))?;
+            .try_reserve_directories(dirs, shapes.div_ceil(256))?;
         self.user
-            .try_reserve_directories(17, bodies.div_ceil(512))?;
+            .try_reserve_directories(dirs, bodies.div_ceil(512))?;
+        self.budget = pages;
         self.widths = (
             bodies.div_ceil(256),
             shapes.div_ceil(256),
@@ -235,9 +246,10 @@ impl<P: WorldPos3> World3dCore<P> {
         self.journal = Some(journal);
         reserved?;
         self.s.sets.try_reserve_sleeping_vacancies(bodies)?;
-        reserve(&mut self.pools.roots, 17)?;
-        reserve(&mut self.pools.sleep, pages)?;
-        while self.pools.roots.len() < 17 {
+        let dirs = dir_budget(pages);
+        reserve(&mut self.pools.roots, dirs.saturating_add(2))?;
+        reserve(&mut self.pools.sleep, pages.saturating_add(1))?;
+        while self.pools.roots.len() < dirs {
             let mut root = Vec::new();
             reserve(&mut root, bodies)?;
             self.pools.roots.push(Arc::new(root));
@@ -338,6 +350,24 @@ impl<P: WorldPos3> World3dCore<P> {
             {
                 pools.reserve(snap.s.slots.len(), snap.s.shapes.len(), snap.pages)?;
             }
+            let dirs = dir_budget(snap.pages);
+            let body_cap = snap
+                .limits
+                .map_or(snap.s.slots.len(), |(bodies, _, _)| bodies);
+            if self.pools.roots.capacity() < dirs.saturating_add(2) {
+                reserve(&mut self.pools.roots, dirs.saturating_add(2))?;
+                while self.pools.roots.len() < dirs {
+                    let mut root = Vec::new();
+                    reserve(&mut root, body_cap)?;
+                    self.pools.roots.push(Arc::new(root));
+                }
+            }
+            if self.pools.sleep.capacity() < snap.pages.saturating_add(1) {
+                reserve(&mut self.pools.sleep, snap.pages.saturating_add(1))?;
+                while self.pools.sleep.len() < snap.pages {
+                    self.pools.sleep.push(Arc::default());
+                }
+            }
             next = Some(pools);
         } else if snap.limits.is_some() {
             let cow = &mut self.pools.cow;
@@ -348,9 +378,10 @@ impl<P: WorldPos3> World3dCore<P> {
                 snap.s.users.page_count(),
             );
             if widths.0 > b || widths.1 > s || widths.2 > u {
-                cow.body.try_reserve_directories(17, widths.0)?;
-                cow.shape.try_reserve_directories(17, widths.1)?;
-                cow.user.try_reserve_directories(17, widths.2)?;
+                let dirs = dir_budget(snap.pages);
+                cow.body.try_reserve_directories(dirs, widths.0)?;
+                cow.shape.try_reserve_directories(dirs, widths.1)?;
+                cow.user.try_reserve_directories(dirs, widths.2)?;
                 cow.widths = (b.max(widths.0), s.max(widths.1), u.max(widths.2));
             }
         }
@@ -611,6 +642,7 @@ impl<P: WorldPos3> World3dCore<P> {
             ] {
                 h.push_f32(v)?;
             }
+            c.hash_v04_extensions(&mut h)?;
             for pool in [&s.ids.body, &s.ids.shape, &s.ids.joint, &s.chunks.ids] {
                 h.push_u64(pool.epoch());
                 h.push_u64(pool.high_water_mark() as u64);

@@ -33,15 +33,17 @@ impl<T: Clone + Default, const N: usize> CowPagePool<T, N> {
         Self::default()
     }
 
-    /// Ensures at least count spare pages and one directory that can hold them.
-    /// Vector capacity and allocation errors return [PhysicsError::CapacityExceeded].
-    /// Individual Arc allocations and T::default remain infallible APIs on stable Rust.
+    /// Ensures at least `count` spare pages are pre-allocated in the pool.
+    ///
+    /// Reserves page storage only without allocating or widening directories; call
+    /// [`Self::try_reserve_directories`] separately to configure directory count and width.
+    /// Vector capacity and allocation errors return [`PhysicsError::CapacityExceeded`].
+    /// Individual `Arc` allocations and `T::default` remain infallible APIs on stable Rust.
     pub fn try_reserve_pages(&mut self, count: usize) -> Result<(), PhysicsError> {
         core::alloc::Layout::array::<[T; N]>(count).map_err(|_| CapacityExceeded)?;
         self.pages
             .try_reserve(count.saturating_sub(self.pages.len()))
             .map_err(|_| CapacityExceeded)?;
-        self.try_reserve_directories(1, count)?;
         while self.pages.len() < count {
             self.pages
                 .push(Arc::new(core::array::from_fn(|_| T::default())));
@@ -404,6 +406,7 @@ mod tests {
         let mut live = PagedCowVec::<u32, 4>::new();
         let mut narrow = CowPagePool::new();
         narrow.try_reserve_pages(1).unwrap();
+        narrow.try_reserve_directories(1, 1).unwrap();
         let len = (narrow.roots[0].capacity() + 1) * 4;
         live.try_resize_default(len).unwrap();
         let mut pool = CowPagePool::new();
@@ -479,7 +482,15 @@ mod tests {
             (0, 0, 0)
         );
         pool.try_reserve_pages(2).unwrap();
-        assert_eq!((pool.pages.len(), pool.roots.len()), (2, 1));
+        assert_eq!(
+            (pool.pages.len(), pool.roots.len(), pool.root_width),
+            (2, 0, 0)
+        );
+        pool.try_reserve_directories(1, 2).unwrap();
+        assert_eq!(
+            (pool.pages.len(), pool.roots.len(), pool.root_width),
+            (2, 1, 2)
+        );
         assert_eq!(
             pool.try_reserve_directories(1, usize::MAX),
             Err(CapacityExceeded)
@@ -601,5 +612,74 @@ mod tests {
         live.restore_from_pooled(&snapshot, &mut pool);
         assert_eq!(pool.pages.len(), 1);
         assert_eq!(pool.roots.len(), 1);
+    }
+
+    #[test]
+    fn try_reserve_pages_does_not_inflate_root_width_or_drop_initial_root() {
+        // Reproduce Reelback's exact scenario: small world (`width == 1`), large `pages == 64`
+        // budget, and 36+ simultaneous held snapshots recycling directories continuously.
+        let mut live = PagedCowVec::<u32, 256>::new();
+        live.try_resize_default(10).unwrap();
+        assert_eq!(live.page_count(), 1);
+        let initial_root_ptr = Arc::as_ptr(&live.pages);
+
+        let mut pool = CowPagePool::<u32, 256>::new();
+        pool.try_reserve_pages(64).unwrap();
+        assert_eq!(
+            (pool.pages.len(), pool.roots.len(), pool.root_width),
+            (64, 0, 0)
+        );
+
+        pool.try_reserve_directories(64, live.page_count()).unwrap();
+        assert_eq!(pool.root_width, 1);
+        assert_eq!(pool.roots.len(), 64);
+
+        // Hold 36 distinct snapshots in a rotating ring and recycle the oldest every step.
+        let mut ring: Vec<PagedCowVec<u32, 256>> = Vec::new();
+        for step in 0u32..160 {
+            let snap = live.clone();
+            if ring.len() < 36 {
+                ring.push(snap);
+            } else {
+                let evicted = core::mem::replace(&mut ring[(step as usize) % 36], snap);
+                evicted.recycle_into(&mut pool);
+            }
+            *live
+                .try_get_mut_pooled((step as usize) % 10, &mut pool)
+                .unwrap()
+                .unwrap() = step + 1;
+        }
+
+        // Recycle all remaining held snapshots; every single directory slot must be recovered,
+        // including the initial root created before `try_reserve_pages`.
+        for snap in ring.drain(..) {
+            snap.recycle_into(&mut pool);
+        }
+        assert_eq!(pool.roots.len(), 64);
+        assert_eq!(pool.pages.len(), 64);
+        assert!(
+            Arc::as_ptr(&live.pages) == initial_root_ptr
+                || pool
+                    .roots
+                    .iter()
+                    .any(|r| Arc::as_ptr(r) == initial_root_ptr),
+            "initial root must be retained in steady state, never dropped due to inflated root_width"
+        );
+    }
+
+    #[test]
+    fn try_reserve_pages_zero_leaves_directory_budget_untouched() {
+        let mut pool = CowPagePool::<u32, 4>::new();
+        pool.try_reserve_pages(0).unwrap();
+        assert_eq!(
+            (
+                pool.pages.len(),
+                pool.roots.len(),
+                pool.page_limit,
+                pool.root_limit,
+                pool.root_width
+            ),
+            (0, 0, 0, 0, 0)
+        );
     }
 }
