@@ -357,8 +357,10 @@ assert.equal(api.replayer_first_diff_index(), 16, 'preset 0 first diff at tick 1
 let rep0 = readReplayerSummary();
 assert.equal(rep0.tick, 16);
 assert.equal(rep0.digestMatch, false);
+assert.equal(rep0.compareState, 'mismatch');
 assert.equal(rep0.diffField, 'position.x');
 assert.equal(rep0.ulp, 1);
+assert(rep0.maxPosDelta > 1e-8 && rep0.maxPosDelta < 1e-5, `preset 0 tick 16 1-ULP delta lost: ${rep0.maxPosDelta}`);
 checkReplayerGeometry('replayer-preset-0-first-diff');
 assert.equal(api.replayer_seek(10), 1);
 assert.equal(readReplayerSummary().digestMatch, true, 'preset 0 before tick 16 matches');
@@ -367,23 +369,47 @@ let rep0Late = readReplayerSummary();
 assert(rep0Late.maxPosDelta > 0.05, `preset 0 expected cascading drift, got ${rep0Late.maxPosDelta}`);
 checkReplayerGeometry('replayer-preset-0-late');
 
-// Export A & B bytes from WASM and re-upload through staging pointers.
+// Export A (121 frames) & B (121 frames) from preset 0, plus preset 1 (91 frames) for unequal-length check.
 const exportedA = new Uint8Array(api.memory.buffer, api.replayer_export_a_ptr(), api.replayer_export_a_len()).slice();
 const exportedB = new Uint8Array(api.memory.buffer, api.replayer_export_b_ptr(), api.replayer_export_b_len()).slice();
 assert(exportedA.length > 69 && exportedB.length > 69, 'exported BARYXREC sizes');
+
+// Preset 1: 3D 0-bit exact parity control (91 frames).
+assert.equal(api.replayer_load_demo(1), 1, 'replayer preset 1');
+assert.equal(api.replayer_first_diff_index(), -1, 'preset 1 must have 0 divergences');
+assert.equal(readReplayerSummary().digestMatch, true);
+assert.equal(readReplayerSummary().compareState, 'match');
+checkReplayerGeometry('replayer-preset-1', false);
+const exportedShort = new Uint8Array(api.memory.buffer, api.replayer_export_a_ptr(), api.replayer_export_a_len()).slice();
+
+// Cross-track unequal-length check: A=121 frames, B=91 frames -> index 95 must report missing_peer_b and empty peer_mode=2.
 const ptrA = api.replayer_staging_ptr(exportedA.length);
 new Uint8Array(api.memory.buffer, ptrA, exportedA.length).set(exportedA);
 assert.equal(api.replayer_commit_a(), 1, 're-import Peer A');
+const ptrShort = api.replayer_staging_ptr(exportedShort.length);
+new Uint8Array(api.memory.buffer, ptrShort, exportedShort.length).set(exportedShort);
+assert.equal(api.replayer_commit_b(), 1, 'import shorter Peer B');
+assert.equal(api.replayer_frame_count(), 121, 'timeline must span longer track');
+assert.equal(api.replayer_seek(95), 1, 'seek past shorter B end');
+let repUnequal = readReplayerSummary();
+assert.equal(repUnequal.digestMatch, false, 'missing B frame must not report match');
+assert.equal(repUnequal.compareState, 'missing_peer_b');
+api.replayer_render(VIEW_SOLID, 2);
+assert.equal(api.replayer_tri_count(), 0, 'peer_mode=2 missing B must draw 0 tris');
+assert.equal(api.replayer_line_count(), 0, 'peer_mode=2 missing B must draw 0 lines');
+
+// Atomic invalid upload preserves prior session.
+const badBytes = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
+const ptrBad = api.replayer_staging_ptr(badBytes.length);
+new Uint8Array(api.memory.buffer, ptrBad, badBytes.length).set(badBytes);
+assert.equal(api.replayer_commit_a(), 0, 'invalid upload rejected');
+assert.equal(api.replayer_frame_count(), 121, 'invalid upload preserved prior session');
+
+// Re-import matching pair B (121 frames) and confirm tick 16 divergence.
 const ptrB = api.replayer_staging_ptr(exportedB.length);
 new Uint8Array(api.memory.buffer, ptrB, exportedB.length).set(exportedB);
 assert.equal(api.replayer_commit_b(), 1, 're-import Peer B');
 assert.equal(api.replayer_first_diff_index(), 16, 're-imported first diff');
-
-// Preset 1: 3D 0-bit exact parity control.
-assert.equal(api.replayer_load_demo(1), 1, 'replayer preset 1');
-assert.equal(api.replayer_first_diff_index(), -1, 'preset 1 must have 0 divergences');
-assert.equal(readReplayerSummary().digestMatch, true);
-checkReplayerGeometry('replayer-preset-1', false);
 
 // Preset 2: 2D ledge clip +1 ULP butterfly desync at tick 16.
 assert.equal(api.replayer_load_demo(2), 1, 'replayer preset 2');
@@ -392,8 +418,9 @@ assert.equal(api.replayer_first_diff_index(), 16, 'preset 2 first diff at tick 1
 let rep2 = readReplayerSummary();
 assert.equal(rep2.diffField, 'position.x');
 assert.equal(rep2.ulp, 1);
+assert(rep2.maxPosDelta > 1e-8 && rep2.maxPosDelta < 1e-5, `preset 2 tick 16 1-ULP delta lost: ${rep2.maxPosDelta}`);
 assert.equal(api.replayer_seek(115), 1);
 let rep2Late = readReplayerSummary();
 assert(rep2Late.maxPosDelta > 1.0, `preset 2 expected >1m cascading drift, got ${rep2Late.maxPosDelta}`);
 checkReplayerGeometry('replayer-preset-2');
-console.log('BARYXREC DUAL-PEER DIFF REPLAYER WASM SMOKE PASSED (3 PRESETS + ROUNDTRIP).');
+console.log('BARYXREC DUAL-PEER DIFF REPLAYER WASM SMOKE PASSED (3 PRESETS + UNEQUAL + ATOMIC + ROUNDTRIP).');

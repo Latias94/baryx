@@ -1,4 +1,4 @@
-import { hex, paintDebugBuffers, renderLegend } from './canvas-renderer.js';
+import { effectiveCameraDistance, hex, paintDebugBuffers, renderLegend } from './canvas-renderer.js';
 
 // Camera targets are the centers of the initial stacks, in metres.
 const heights = [4, 10, 0, 1.5, 1, 2.3, 1.0, 2.2, 2.4, 0, 2.2, 1];
@@ -47,7 +47,8 @@ const PRESETS = {
 };
 
 function paint(canvas, api, id, yaw, pitch, distance, flags) {
-  api.render_debug(flags, yaw, pitch, distance);
+  const effDistance = effectiveCameraDistance(canvas, distance, id);
+  api.render_debug(flags, yaw, pitch, effDistance);
   paintDebugBuffers(
     canvas,
     api.memory.buffer,
@@ -59,10 +60,9 @@ function paint(canvas, api, id, yaw, pitch, distance, flags) {
       pointPtr: api.point_buf_ptr(),
       pointCount: api.point_count(),
     },
-    { yaw, pitch, distance, targetY: heights[id] },
+    { yaw, pitch, distance: effDistance, targetY: heights[id] },
     {
       is2d: id === 2,
-      sceneId: id,
       flags,
       showGrid: id !== 9 && id !== 11,
       floorY: id === 9 ? -2.99 : 0.005,

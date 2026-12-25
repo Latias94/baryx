@@ -205,21 +205,41 @@ jobs:
               set +e
               cargo run --locked --release --manifest-path bench/Cargo.toml -- --soak --gate b1 --gate b2 --gate b6 --gate d3 | tee benchmark-results/core-soak.log
               rc_core=${PIPESTATUS[0]}
+              cargo run --locked --release --manifest-path bench/Cargo.toml -- --soak --gate soak20k | tee benchmark-results/soak-20k.log
+              rc_soak20k=${PIPESTATUS[0]}
               cargo run --locked --release --manifest-path bench/compare/Cargo.toml --bin physics-compare -- --engine baryx --soak --json > benchmark-results/results.json
               rc_cmp=$?
               cargo test --locked --release --all-features --test torture soak_cross_extension_worker_parity_1_to_16 -- --nocapture | tee benchmark-results/torture-soak.log
               rc_torture=${PIPESTATUS[0]}
               set -e
               "$PYTHON" bench/compare/tools/report.py benchmark-results/results.json -o benchmark-results/summary.md
+              set +e
+              "$PYTHON" - <<'PY'
+          import json, pathlib, sys
+          data = json.loads(pathlib.Path("benchmark-results/results.json").read_text(encoding="utf-8"))
+          rows = [r for r in data.get("results", []) if str(r.get("engine", "")).startswith("baryx")]
+          if not rows:
+              print("ERROR: physics-compare --engine baryx --soak produced 0 Baryx rows", file=sys.stderr)
+              sys.exit(1)
+          bad = [r for r in rows if r.get("status") != "passed"]
+          if bad:
+              for r in bad:
+                  print(f"ERROR: soak quality failure: {r.get('engine')} {r.get('scene')} {r.get('threads')}T status={r.get('status')}", file=sys.stderr)
+              sys.exit(1)
+          print(f"Verified {len(rows)} Baryx soak rows all passed quality gate.")
+          PY
+              rc_quality=$?
+              set -e
               {
                 echo ""
                 echo "## Soak Gate Outcomes"
                 echo ""
                 echo "- Core soak (\`b1\`, \`b2\`, \`b6\`, \`d3\`): exit code \`${rc_core}\`"
-                echo "- Cross-engine Baryx soak (\`physics-compare --soak\`): exit code \`${rc_cmp}\`"
+                echo "- 20,000-tick open-world soak (\`soak20k\`): exit code \`${rc_soak20k}\`"
+                echo "- Cross-engine Baryx soak (\`physics-compare --soak\`): exit code \`${rc_cmp}\`, quality gate \`${rc_quality}\`"
                 echo "- Cross-extension 1..=16 worker parity soak: exit code \`${rc_torture}\`"
               } >> benchmark-results/summary.md
-              if [ "$rc_core" -ne 0 ] || [ "$rc_cmp" -ne 0 ] || [ "$rc_torture" -ne 0 ]; then
+              if [ "$rc_core" -ne 0 ] || [ "$rc_soak20k" -ne 0 ] || [ "$rc_cmp" -ne 0 ] || [ "$rc_quality" -ne 0 ] || [ "$rc_torture" -ne 0 ]; then
                 exit 1
               fi
               ;;

@@ -23,6 +23,10 @@ pub const RECORDING_SCHEMA_MINOR: u16 = 0;
 const HEADER_LEN: usize = 69;
 const MAX_LABEL_BYTES: usize = 256;
 const MAX_NOTE_BYTES: usize = 1024;
+/// Minimum allowed fixed simulation timestep in seconds (matches `World2d` / `World3d`).
+pub const MIN_RECORDING_DT: f32 = 1.0e-8;
+/// Maximum allowed fixed simulation timestep in seconds (matches `World2d` / `World3d`).
+pub const MAX_RECORDING_DT: f32 = 1.0e3;
 const FRAME_FLAG_WORLD_STATE: u8 = 1 << 0;
 const FRAME_FLAG_NOTE: u8 = 1 << 1;
 
@@ -248,7 +252,9 @@ pub fn encode_recording(archive: &RecordingArchive, out: &mut Vec<u8>) -> Result
     if !archive.fixed_dt.is_finite() {
         return Err(PhysicsError::NonFinite);
     }
-    if archive.fixed_dt <= 0.0 || archive.label.len() > MAX_LABEL_BYTES {
+    if !(MIN_RECORDING_DT..=MAX_RECORDING_DT).contains(&archive.fixed_dt)
+        || archive.label.len() > MAX_LABEL_BYTES
+    {
         return Err(PhysicsError::InvalidParameter);
     }
     let mut prev_tick: Option<u64> = None;
@@ -351,7 +357,7 @@ pub fn decode_recording<'a>(
         return Err(PhysicsError::BinarySchema);
     }
     let fixed_dt = r.finite_f32()?;
-    if fixed_dt <= 0.0 {
+    if !(MIN_RECORDING_DT..=MAX_RECORDING_DT).contains(&fixed_dt) {
         return Err(PhysicsError::BinaryMalformed);
     }
     let frame_count_u64 = r.u64()?;

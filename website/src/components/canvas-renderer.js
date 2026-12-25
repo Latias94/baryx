@@ -119,6 +119,17 @@ export function renderLegend(container, colorMode, showBodies, layerBits, zh, ex
 }
 
 /**
+ * Computes the effective camera distance for a viewport, applying narrow-screen zoom-out
+ * compensation once so WASM ray picking and Canvas projection always agree.
+ */
+export function effectiveCameraDistance(canvas, distance, sceneId = -1) {
+  if (sceneId < 8) return distance;
+  const { width: w, height: h } = canvas.getBoundingClientRect();
+  if (!w || !h) return distance;
+  return distance * Math.max(1, 1.35 * Math.min(w, h) / w);
+}
+
+/**
  * Renders packed WASM Geometry buffers (`tris`, `lines`, `points`) with flat dual-light shading,
  * automatic crease lines, X-Ray translucency, and overlay auto-dimming.
  */
@@ -129,17 +140,15 @@ export function paintDebugBuffers(canvas, memory, buffers, camera, opts) {
   const width = Math.round(w * ratio), height = Math.round(h * ratio);
   if (!width || !height) return;
 
-  let { yaw, pitch, distance, targetY = 0 } = camera;
+  const { yaw, pitch, distance, targetY = 0 } = camera;
   const {
     is2d = false,
-    sceneId = -1,
     flags = 0,
     showGrid = true,
     floorY = 0.005,
     forceOverlayDim = false,
   } = opts;
 
-  if (sceneId >= 8) distance *= Math.max(1, 1.35 * Math.min(w, h) / w);
   if (width !== canvas.width || height !== canvas.height) {
     canvas.width = width;
     canvas.height = height;

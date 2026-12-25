@@ -3,20 +3,24 @@
 use crate::decode_debug_flags;
 use crate::draw::Geometry;
 use baryx::core::rollback::DigestMode;
-use baryx::foundation::binary::WorldKind;
+use baryx::core::scheduler::InlineScheduler;
+use baryx::foundation::binary::{BinaryLimits, WorldKind};
+use baryx::foundation::error::PhysicsError;
 use baryx::recording::{
-    RecordingDivergence, RecordingLimits, WorldRecorder2d, WorldRecorder3d, WorldReplayer2d,
-    WorldReplayer3d, decode_recording, find_first_divergence, ulp_distance_f32,
+    RecordingLimits, WorldRecorder2d, WorldRecorder3d, decode_recording, ulp_distance_f32,
+    ulp_distance_f64,
 };
 use baryx_2d::{
-    BodyDesc2d, BodyId as BodyId2d, Box2d, DebugDraw2d, DebugDrawFlags, Shape2d, ShapeDesc2d, Vec2,
-    World2d, WorldStateDiff2d, diff_world_state_2d,
+    BodyDesc2d, BodyId as BodyId2d, Box2d, DebugDraw2d, DebugDrawFlags, Shape2d, ShapeDesc2d,
+    ShapeId as ShapeId2d, Vec2, World2d, World2dSnapshot, WorldStateDiff2d, diff_world_state_2d,
 };
 use baryx_3d::{
-    BodyDesc3d, BodyId as BodyId3d, Box3d, DebugDraw3d, Shape3d, ShapeDesc3d, Vec3, World3d,
-    WorldStateDiff3d, diff_world_state_3d,
+    BodyDesc3d, BodyId as BodyId3d, Box3d, CustomConstraintRegistry3d, DebugDraw3d, Shape3d,
+    ShapeDesc3d, ShapeId as ShapeId3d, Vec3, World3d, World3dSnapshot, WorldStateDiff3d,
+    diff_world_state_3d,
 };
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 const MAX_UPLOAD_BYTES: usize = 64 << 20;
@@ -39,113 +43,388 @@ impl WorldSlot {
     }
 }
 
+#[derive(Clone)]
+struct CachedFrame {
+    tick: u64,
+    digest: [u8; 32],
+    blob_range: Option<(usize, usize)>,
+    note: Option<String>,
+}
+
 struct LoadedTrack {
     bytes: Vec<u8>,
-    world: WorldSlot,
     kind: WorldKind,
-    frame_count: usize,
+    fixed_dt: f32,
+    label: String,
+    frames: Vec<CachedFrame>,
+    metadata_only: bool,
+    world: WorldSlot,
     loaded_index: Option<usize>,
 }
 
 impl LoadedTrack {
-    fn from_bytes(bytes: Vec<u8>) -> Option<Self> {
-        let parsed = decode_recording(&bytes, RecordingLimits::default()).ok()?;
+    fn from_bytes(bytes: Vec<u8>) -> Result<Self, &'static str> {
+        let parsed = decode_recording(&bytes, RecordingLimits::default()).map_err(|e| match e {
+            PhysicsError::BinaryChecksum => "BARYXREC checksum mismatch",
+            PhysicsError::BinarySchema => "Unsupported BARYXREC schema or world kind",
+            PhysicsError::CapacityExceeded => "BARYXREC archive exceeds defensive limits",
+            _ => "Malformed BARYXREC archive",
+        })?;
         let kind = parsed.header.world_kind;
-        let frame_count = parsed.frames.len();
-        if frame_count == 0 {
-            return None;
+        let fixed_dt = parsed.header.fixed_dt;
+        let label = parsed.label.to_string();
+        if parsed.frames.is_empty() {
+            return Err("BARYXREC archive contains zero frames");
         }
-        let world = WorldSlot::new(kind)?;
-        Some(Self {
+        let world = WorldSlot::new(kind)
+            .ok_or("Web Replayer currently supports World2d and World3d f32 recordings")?;
+
+        let base_ptr = bytes.as_ptr() as usize;
+        let mut has_any_keyframe = false;
+        let frames: Vec<CachedFrame> = parsed
+            .frames
+            .iter()
+            .map(|f| {
+                let blob_range = f.world_state.map(|s| {
+                    has_any_keyframe = true;
+                    let start = s.as_ptr() as usize - base_ptr;
+                    (start, start + s.len())
+                });
+                CachedFrame {
+                    tick: f.tick,
+                    digest: f.digest,
+                    blob_range,
+                    note: f.note.map(str::to_string),
+                }
+            })
+            .collect();
+
+        let mut track = Self {
             bytes,
-            world,
             kind,
-            frame_count,
+            fixed_dt,
+            label,
+            frames,
+            metadata_only: !has_any_keyframe,
+            world,
             loaded_index: None,
-        })
+        };
+        // Eagerly validate that frame 0 restores cleanly when keyframes are present, so tracks
+        // requiring unregistered extensions are rejected atomically before replacing active state.
+        if !track.metadata_only {
+            track.seek(0)?;
+        }
+        Ok(track)
     }
 
-    fn seek(&mut self, index: usize) -> Option<u64> {
-        if index >= self.frame_count {
-            return None;
+    fn frame_count(&self) -> usize {
+        self.frames.len()
+    }
+
+    fn nearest_keyframe_at_or_before(&self, index: usize) -> Option<usize> {
+        let limit = index.min(self.frames.len().saturating_sub(1));
+        (0..=limit)
+            .rev()
+            .find(|&i| self.frames[i].blob_range.is_some())
+    }
+
+    fn restore_verified(&mut self, index: usize) -> Result<u64, &'static str> {
+        if index >= self.frames.len() {
+            return Err("Frame index out of range");
+        }
+        if self.metadata_only {
+            self.loaded_index = Some(index);
+            return Ok(self.frames[index].tick);
         }
         if self.loaded_index == Some(index) {
-            let parsed = decode_recording(&self.bytes, RecordingLimits::default()).ok()?;
-            return Some(parsed.frames[index].tick);
+            return Ok(self.frames[index].tick);
         }
-        let tick = match &mut self.world {
-            WorldSlot::D2(w) => {
-                let rep = WorldReplayer2d::from_bytes(&self.bytes).ok()?;
-                rep.restore_frame(index, w).ok()?
+
+        let target_tick = self.frames[index].tick;
+        let target_digest = self.frames[index].digest;
+        let fixed_dt = self.fixed_dt;
+
+        // Fast path: sequential forward playback from an already-verified preceding frame without
+        // a keyframe on the target tick (avoids re-decoding the earlier keyframe).
+        if self.frames[index].blob_range.is_none()
+            && self.loaded_index.is_some_and(|prev| prev + 1 == index)
+        {
+            let prev_tick = self.frames[index - 1].tick;
+            let delta = target_tick.saturating_sub(prev_tick);
+            if delta > 0 && delta <= 64 {
+                let fast_ok = match &mut self.world {
+                    WorldSlot::D2(w) => {
+                        let mut backup = World2dSnapshot::default();
+                        w.capture_snapshot(&mut backup);
+                        let res = (|| -> Result<(), PhysicsError> {
+                            for _ in 0..delta {
+                                w.step(fixed_dt, &InlineScheduler)?;
+                            }
+                            if w.step_index() != target_tick
+                                || w.canonical_digest(DigestMode::ExactInternal)? != target_digest
+                            {
+                                return Err(PhysicsError::BinaryChecksum);
+                            }
+                            Ok(())
+                        })();
+                        if res.is_err() {
+                            let _ = w.restore_snapshot(&backup);
+                        }
+                        res.is_ok()
+                    }
+                    WorldSlot::D3(w) => {
+                        let mut backup = World3dSnapshot::default();
+                        w.capture_snapshot(&mut backup);
+                        let res = (|| -> Result<(), PhysicsError> {
+                            for _ in 0..delta {
+                                w.step_with_scheduler(fixed_dt, &InlineScheduler)?;
+                            }
+                            if w.step_index() != target_tick
+                                || w.state_digest(DigestMode::ExactInternal)? != target_digest
+                            {
+                                return Err(PhysicsError::BinaryChecksum);
+                            }
+                            Ok(())
+                        })();
+                        if res.is_err() {
+                            let _ = w.restore_snapshot(&backup);
+                        }
+                        res.is_ok()
+                    }
+                };
+                if fast_ok {
+                    self.loaded_index = Some(index);
+                    return Ok(target_tick);
+                }
             }
-            WorldSlot::D3(w) => {
-                let rep = WorldReplayer3d::from_bytes(&self.bytes).ok()?;
-                rep.restore_frame(index, w).ok()?
+        }
+
+        let kf_idx = self
+            .nearest_keyframe_at_or_before(index)
+            .ok_or("No preceding BARYXWLD keyframe for requested frame")?;
+        let kf_tick = self.frames[kf_idx].tick;
+        let kf_digest = self.frames[kf_idx].digest;
+        let (start, end) = self.frames[kf_idx]
+            .blob_range
+            .ok_or("Missing BARYXWLD keyframe blob")?;
+        let blob = &self.bytes[start..end];
+        let delta_ticks = target_tick.saturating_sub(kf_tick);
+        let limits = BinaryLimits::default();
+
+        let err_label = |e: PhysicsError| -> &'static str {
+            match e {
+                PhysicsError::BinaryCapabilityMissing => {
+                    "Keyframe requires registered extension unavailable in Web Replayer"
+                }
+                PhysicsError::BinaryChecksum => {
+                    "Sparse replay digest diverged from recorded frame (missing host input)"
+                }
+                PhysicsError::BinarySchema => "Unsupported BARYXWLD schema in keyframe",
+                PhysicsError::CapacityExceeded => "Keyframe exceeds Web Replayer memory limits",
+                _ => "Failed to decode BARYXWLD keyframe",
             }
         };
+
+        match &mut self.world {
+            WorldSlot::D2(w) => {
+                let mut backup = World2dSnapshot::default();
+                w.capture_snapshot(&mut backup);
+                let outcome = (|| -> Result<(), PhysicsError> {
+                    w.decode_binary_state_with_limits(blob, limits)?;
+                    if w.step_index() != kf_tick {
+                        return Err(PhysicsError::BinaryMalformed);
+                    }
+                    if w.canonical_digest(DigestMode::ExactInternal)? != kf_digest {
+                        return Err(PhysicsError::BinaryChecksum);
+                    }
+                    for _ in 0..delta_ticks {
+                        w.step(fixed_dt, &InlineScheduler)?;
+                    }
+                    if w.step_index() != target_tick {
+                        return Err(PhysicsError::BinaryMalformed);
+                    }
+                    if w.canonical_digest(DigestMode::ExactInternal)? != target_digest {
+                        return Err(PhysicsError::BinaryChecksum);
+                    }
+                    Ok(())
+                })();
+                if let Err(e) = outcome {
+                    let _ = w.restore_snapshot(&backup);
+                    return Err(err_label(e));
+                }
+            }
+            WorldSlot::D3(w) => {
+                let mut backup = World3dSnapshot::default();
+                w.capture_snapshot(&mut backup);
+                let registry = CustomConstraintRegistry3d::new();
+                let outcome = (|| -> Result<(), PhysicsError> {
+                    w.decode_binary_state_with_registry_and_limits(blob, &registry, limits)?;
+                    if w.step_index() != kf_tick {
+                        return Err(PhysicsError::BinaryMalformed);
+                    }
+                    if w.state_digest(DigestMode::ExactInternal)? != kf_digest {
+                        return Err(PhysicsError::BinaryChecksum);
+                    }
+                    for _ in 0..delta_ticks {
+                        w.step_with_scheduler(fixed_dt, &InlineScheduler)?;
+                    }
+                    if w.step_index() != target_tick {
+                        return Err(PhysicsError::BinaryMalformed);
+                    }
+                    if w.state_digest(DigestMode::ExactInternal)? != target_digest {
+                        return Err(PhysicsError::BinaryChecksum);
+                    }
+                    Ok(())
+                })();
+                if let Err(e) = outcome {
+                    let _ = w.restore_snapshot(&backup);
+                    return Err(err_label(e));
+                }
+            }
+        }
         self.loaded_index = Some(index);
-        Some(tick)
+        Ok(target_tick)
+    }
+
+    fn seek(&mut self, index: usize) -> Result<u64, &'static str> {
+        self.restore_verified(index)
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DivergenceKind {
+    None,
+    Digest,
+    Tick,
+    Length,
+    Timestep,
+    WorldKind,
+}
+
+impl DivergenceKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Digest => "digest",
+            Self::Tick => "tick",
+            Self::Length => "length",
+            Self::Timestep => "timestep",
+            Self::WorldKind => "world_kind",
+        }
+    }
+}
+
 struct ReplayerState {
     staging: Vec<u8>,
     peer_a: Option<LoadedTrack>,
     peer_b: Option<LoadedTrack>,
     current_index: usize,
+    divergence_kind: DivergenceKind,
     first_diff_index: i32,
-    first_diff_tick: i32,
+    first_diff_tick: Option<u64>,
     summary_json: Vec<u8>,
+    last_error: Vec<u8>,
     geometry: Geometry,
     cam_height: f32,
     cam_distance: f32,
     primary_diff_body: Option<u64>,
 }
 
+impl Default for ReplayerState {
+    fn default() -> Self {
+        Self {
+            staging: Vec::new(),
+            peer_a: None,
+            peer_b: None,
+            current_index: 0,
+            divergence_kind: DivergenceKind::None,
+            first_diff_index: -1,
+            first_diff_tick: None,
+            summary_json: Vec::new(),
+            last_error: Vec::new(),
+            geometry: Geometry::default(),
+            cam_height: 2.0,
+            cam_distance: 13.0,
+            primary_diff_body: None,
+        }
+    }
+}
+
 impl ReplayerState {
+    fn set_error(&mut self, msg: &str) {
+        self.last_error.clear();
+        self.last_error.extend_from_slice(msg.as_bytes());
+    }
+
+    fn clear_error(&mut self) {
+        self.last_error.clear();
+    }
+
+    fn total_frame_count(&self) -> usize {
+        let len_a = self.peer_a.as_ref().map_or(0, LoadedTrack::frame_count);
+        let len_b = self.peer_b.as_ref().map_or(0, LoadedTrack::frame_count);
+        len_a.max(len_b)
+    }
+
     fn recompute_divergence(&mut self) {
+        self.divergence_kind = DivergenceKind::None;
         self.first_diff_index = -1;
-        self.first_diff_tick = -1;
+        self.first_diff_tick = None;
         let (Some(a), Some(b)) = (&self.peer_a, &self.peer_b) else {
             return;
         };
-        let (Ok(da), Ok(db)) = (
-            decode_recording(&a.bytes, RecordingLimits::default()),
-            decode_recording(&b.bytes, RecordingLimits::default()),
-        ) else {
+        if a.kind != b.kind {
+            self.divergence_kind = DivergenceKind::WorldKind;
+            self.first_diff_index = 0;
+            self.first_diff_tick = Some(a.frames[0].tick);
             return;
-        };
-        if let Some(div) = find_first_divergence(&da, &db) {
-            match div {
-                RecordingDivergence::DigestMismatch {
-                    frame_index, tick, ..
-                }
-                | RecordingDivergence::TickMismatch {
-                    frame_index,
-                    tick_a: tick,
-                    ..
-                } => {
-                    self.first_diff_index = frame_index as i32;
-                    self.first_diff_tick = tick as i32;
-                }
-                RecordingDivergence::LengthMismatch { frames_a, frames_b } => {
-                    let idx = frames_a.min(frames_b);
-                    self.first_diff_index = idx as i32;
-                    self.first_diff_tick = idx as i32;
-                }
-                _ => {
-                    self.first_diff_index = 0;
-                    self.first_diff_tick = 0;
-                }
+        }
+        let dt_a = canonical_f32_bits(a.fixed_dt);
+        let dt_b = canonical_f32_bits(b.fixed_dt);
+        if dt_a != dt_b {
+            self.divergence_kind = DivergenceKind::Timestep;
+            self.first_diff_index = 0;
+            self.first_diff_tick = Some(a.frames[0].tick);
+            return;
+        }
+        let shared = a.frames.len().min(b.frames.len());
+        for i in 0..shared {
+            let fa = &a.frames[i];
+            let fb = &b.frames[i];
+            if fa.tick != fb.tick {
+                self.divergence_kind = DivergenceKind::Tick;
+                self.first_diff_index = i as i32;
+                self.first_diff_tick = Some(fa.tick);
+                return;
             }
+            if fa.digest != fb.digest {
+                self.divergence_kind = DivergenceKind::Digest;
+                self.first_diff_index = i as i32;
+                self.first_diff_tick = Some(fa.tick);
+                return;
+            }
+        }
+        if a.frames.len() != b.frames.len() {
+            let longer_tick = if a.frames.len() > shared {
+                a.frames[shared].tick
+            } else {
+                b.frames[shared].tick
+            };
+            self.divergence_kind = DivergenceKind::Length;
+            self.first_diff_index = shared as i32;
+            self.first_diff_tick = Some(longer_tick);
         }
     }
 
     fn compute_camera_framing(&mut self) {
         self.cam_height = 2.0;
         self.cam_distance = 13.0;
-        let Some(a) = &self.peer_a else { return };
+        let track = self
+            .peer_a
+            .as_ref()
+            .filter(|t| !t.metadata_only)
+            .or_else(|| self.peer_b.as_ref().filter(|t| !t.metadata_only));
+        let Some(a) = track else { return };
         match &a.world {
             WorldSlot::D2(w) => {
                 let mut min_y = f32::INFINITY;
@@ -188,18 +467,33 @@ impl ReplayerState {
     }
 
     fn seek(&mut self, index: usize) -> bool {
-        let Some(a) = &mut self.peer_a else {
+        let total = self.total_frame_count();
+        if total == 0 {
+            self.set_error("No recording loaded");
             return false;
-        };
-        let clamped = index.min(a.frame_count.saturating_sub(1));
-        if a.seek(clamped).is_none() {
+        }
+        let clamped = index.min(total - 1);
+        let prev_a = self.peer_a.as_ref().and_then(|t| t.loaded_index);
+
+        if let Some(a) = &mut self.peer_a
+            && clamped < a.frame_count()
+            && let Err(msg) = a.seek(clamped)
+        {
+            self.set_error(msg);
             return false;
         }
         if let Some(b) = &mut self.peer_b
-            && clamped < b.frame_count
+            && clamped < b.frame_count()
+            && let Err(msg) = b.seek(clamped)
         {
-            let _ = b.seek(clamped);
+            // Roll back Peer A to its previous frame so A and B stay transactionally consistent.
+            if let (Some(a), Some(pa)) = (&mut self.peer_a, prev_a) {
+                let _ = a.seek(pa);
+            }
+            self.set_error(msg);
+            return false;
         }
+        self.clear_error();
         self.current_index = clamped;
         self.rebuild_summary();
         true
@@ -208,25 +502,101 @@ impl ReplayerState {
     fn rebuild_summary(&mut self) {
         self.summary_json.clear();
         self.primary_diff_body = None;
-        let Some(a) = &self.peer_a else { return };
-        let Ok(arc_a) = decode_recording(&a.bytes, RecordingLimits::default()) else {
+        let total_frames = self.total_frame_count();
+        if total_frames == 0 {
             return;
-        };
-        let idx = self.current_index.min(arc_a.frames.len().saturating_sub(1));
-        let fa = arc_a.frames[idx];
-        let arc_b = self
-            .peer_b
+        }
+        let idx = self.current_index.min(total_frames - 1);
+        let fa = self.peer_a.as_ref().and_then(|a| a.frames.get(idx));
+        let fb = self.peer_b.as_ref().and_then(|b| b.frames.get(idx));
+
+        let active_tick = fa
+            .map(|f| f.tick)
+            .or_else(|| fb.map(|f| f.tick))
+            .unwrap_or(0);
+        let next_tick_delta = self
+            .peer_a
             .as_ref()
-            .and_then(|b| decode_recording(&b.bytes, RecordingLimits::default()).ok());
-        let fb = arc_b.as_ref().and_then(|b| b.frames.get(idx).copied());
+            .and_then(|a| {
+                a.frames
+                    .get(idx)
+                    .zip(a.frames.get(idx + 1))
+                    .map(|(cur, nxt)| nxt.tick.saturating_sub(cur.tick))
+            })
+            .or_else(|| {
+                self.peer_b.as_ref().and_then(|b| {
+                    b.frames
+                        .get(idx)
+                        .zip(b.frames.get(idx + 1))
+                        .map(|(cur, nxt)| nxt.tick.saturating_sub(cur.tick))
+                })
+            })
+            .unwrap_or(1)
+            .max(1);
 
-        let digest_a = hex32(&fa.digest);
+        let is_2d = self
+            .peer_a
+            .as_ref()
+            .or(self.peer_b.as_ref())
+            .is_some_and(|t| t.kind == WorldKind::World2d);
+        let fixed_dt = self
+            .peer_a
+            .as_ref()
+            .or(self.peer_b.as_ref())
+            .map_or(1.0 / 60.0, |t| t.fixed_dt);
+        let fixed_dt_b = self.peer_b.as_ref().map(|t| t.fixed_dt);
+        let metadata_only = self.peer_a.as_ref().is_some_and(|t| t.metadata_only)
+            || self.peer_b.as_ref().is_some_and(|t| t.metadata_only);
+
+        let digest_a = fa.map(|f| hex32(&f.digest)).unwrap_or_default();
         let digest_b = fb.map(|f| hex32(&f.digest)).unwrap_or_default();
-        let digest_match = fb.is_none_or(|f| f.digest == fa.digest);
-        let is_2d = a.kind == WorldKind::World2d;
 
-        let (bodies, awake, sleeping, islands, contacts) = match &a.world {
-            WorldSlot::D2(w) => {
+        let has_b_track = self.peer_b.is_some();
+        let has_a_frame = fa.is_some();
+        let has_b_frame = fb.is_some();
+        let timestep_mismatch = self.divergence_kind == DivergenceKind::Timestep;
+
+        let compare_state = if !has_b_track {
+            if metadata_only {
+                "metadata_only"
+            } else {
+                "single_peer"
+            }
+        } else if timestep_mismatch {
+            "timestep_mismatch"
+        } else if !has_a_frame {
+            "missing_peer_a"
+        } else if !has_b_frame {
+            "missing_peer_b"
+        } else if let (Some(a_f), Some(b_f)) = (fa, fb) {
+            if a_f.tick == b_f.tick && a_f.digest == b_f.digest {
+                if metadata_only {
+                    "metadata_only"
+                } else {
+                    "match"
+                }
+            } else {
+                "mismatch"
+            }
+        } else {
+            "mismatch"
+        };
+
+        let digest_match = matches!(compare_state, "match" | "single_peer")
+            || (compare_state == "metadata_only"
+                && fa
+                    .zip(fb)
+                    .is_none_or(|(a_f, b_f)| a_f.tick == b_f.tick && a_f.digest == b_f.digest));
+
+        let stats_track = if has_a_frame && self.peer_a.as_ref().is_some_and(|t| !t.metadata_only) {
+            self.peer_a.as_ref()
+        } else if has_b_frame && self.peer_b.as_ref().is_some_and(|t| !t.metadata_only) {
+            self.peer_b.as_ref()
+        } else {
+            None
+        };
+        let (bodies, awake, sleeping, islands, contacts) = match stats_track.map(|t| &t.world) {
+            Some(WorldSlot::D2(w)) => {
                 let s = w.stats();
                 (
                     s.body_count,
@@ -236,7 +606,7 @@ impl ReplayerState {
                     s.contact_point_count,
                 )
             }
-            WorldSlot::D3(w) => {
+            Some(WorldSlot::D3(w)) => {
                 let s = w.stats();
                 (
                     s.body_count,
@@ -246,6 +616,7 @@ impl ReplayerState {
                     s.contact_point_count,
                 )
             }
+            None => (0, 0, 0, 0, 0),
         };
 
         let mut divergent_bodies = 0u32;
@@ -257,27 +628,36 @@ impl ReplayerState {
         let mut b_bits_str = String::new();
         let mut ulp_str = String::from("null");
 
-        if let Some(b) = &self.peer_b
-            && idx < b.frame_count
+        if timestep_mismatch {
+            diff_kind = "TimestepMismatch";
+            diff_target = String::from("Header");
+            diff_field = String::from("fixed_dt");
+            let a_bits = canonical_f32_bits(fixed_dt);
+            let b_bits = canonical_f32_bits(fixed_dt_b.unwrap_or(fixed_dt));
+            let _ = write!(a_bits_str, "0x{a_bits:08x}");
+            let _ = write!(b_bits_str, "0x{b_bits:08x}");
+            if let Some(u) = ulp_distance_f32(a_bits, b_bits) {
+                ulp_str = u.to_string();
+            }
+        } else if !has_a_frame && has_b_frame {
+            diff_kind = "MissingPeerA";
+            diff_target = String::from("Peer A");
+            diff_field = String::from("frame");
+        } else if has_a_frame && has_b_track && !has_b_frame {
+            diff_kind = "MissingPeerB";
+            diff_target = String::from("Peer B");
+            diff_field = String::from("frame");
+        } else if let (Some(a), Some(b)) = (&self.peer_a, &self.peer_b)
+            && has_a_frame
+            && has_b_frame
+            && !a.metadata_only
+            && !b.metadata_only
         {
             match (&a.world, &b.world) {
                 (WorldSlot::D3(wa), WorldSlot::D3(wb)) => {
-                    wa.visit_bodies(|id, pa| {
-                        if let Some(pb) = wb.body_transform(id) {
-                            let dp = (pb.p - pa.p).length();
-                            let dq = (pb.q.x - pa.q.x) * (pb.q.x - pa.q.x)
-                                + (pb.q.y - pa.q.y) * (pb.q.y - pa.q.y)
-                                + (pb.q.z - pa.q.z) * (pb.q.z - pa.q.z)
-                                + (pb.q.w - pa.q.w) * (pb.q.w - pa.q.w);
-                            let vel_diff = wa.body_velocity(id) != wb.body_velocity(id);
-                            if dp > 0.0 || dq > 0.0 || vel_diff {
-                                divergent_bodies += 1;
-                                max_pos_delta = verim::math::max_f32(max_pos_delta, dp);
-                            }
-                        } else {
-                            divergent_bodies += 1;
-                        }
-                    });
+                    let (count, max_dp) = count_divergent_bodies_3d(wa, wb);
+                    divergent_bodies = count;
+                    max_pos_delta = max_dp;
                     if let Some(d) = diff_world_state_3d(wa, wb) {
                         format_diff_3d(
                             d,
@@ -289,23 +669,15 @@ impl ReplayerState {
                             &mut b_bits_str,
                             &mut ulp_str,
                         );
+                    } else if compare_state == "mismatch" {
+                        diff_kind = "Unclassified";
+                        diff_target = String::from("Internal / Config / Extension state");
                     }
                 }
                 (WorldSlot::D2(wa), WorldSlot::D2(wb)) => {
-                    wa.visit_bodies(|id, pa| {
-                        if let Some(pb) = wb.body_transform(id) {
-                            let dp = (pb.p - pa.p).length();
-                            let dr = verim::math::abs_f32(pb.q.cos - pa.q.cos)
-                                + verim::math::abs_f32(pb.q.sin - pa.q.sin);
-                            let vel_diff = wa.body_velocity(id) != wb.body_velocity(id);
-                            if dp > 0.0 || dr > 0.0 || vel_diff {
-                                divergent_bodies += 1;
-                                max_pos_delta = verim::math::max_f32(max_pos_delta, dp);
-                            }
-                        } else {
-                            divergent_bodies += 1;
-                        }
-                    });
+                    let (count, max_dp) = count_divergent_bodies_2d(wa, wb);
+                    divergent_bodies = count;
+                    max_pos_delta = max_dp;
                     if let Some(d) = diff_world_state_2d(wa, wb) {
                         format_diff_2d(
                             d,
@@ -317,39 +689,69 @@ impl ReplayerState {
                             &mut b_bits_str,
                             &mut ulp_str,
                         );
+                    } else if compare_state == "mismatch" {
+                        diff_kind = "Unclassified";
+                        diff_target = String::from("Internal / Config / Extension state");
                     }
                 }
                 _ => {}
             }
+        } else if compare_state == "mismatch" && metadata_only {
+            diff_kind = "MetadataOnly";
+            diff_target = String::from("Digest-only archive (no BARYXWLD keyframes)");
         }
 
-        let mut json = String::with_capacity(512);
+        let first_diff_tick_num = self
+            .first_diff_tick
+            .map_or(-1_i64, |t| t.min(i64::MAX as u64) as i64);
+        let first_diff_tick_str = self
+            .first_diff_tick
+            .map(|t| t.to_string())
+            .unwrap_or_default();
+
+        let mut json = String::with_capacity(768);
         let _ = write!(
             json,
-            "{{\"index\":{},\"frameCount\":{},\"tick\":{},\"is2d\":{},\"fixedDt\":{:.6},\
-             \"labelA\":\"{}\",\"labelB\":\"{}\",\"hasB\":{},\
+            "{{\"index\":{},\"frameCount\":{},\"frameCountA\":{},\"frameCountB\":{},\
+             \"tick\":{},\"tickStr\":\"{}\",\"nextTickDelta\":{},\
+             \"is2d\":{},\"fixedDt\":{},\"fixedDtB\":{},\
+             \"labelA\":\"{}\",\"labelB\":\"{}\",\
+             \"hasA\":{},\"hasB\":{},\"hasAFrame\":{},\"hasBFrame\":{},\"metadataOnly\":{},\
              \"digestA\":\"{}\",\"digestB\":\"{}\",\"digestMatch\":{},\
-             \"firstDiffIndex\":{},\"firstDiffTick\":{},\
+             \"compareState\":\"{}\",\"divergenceKind\":\"{}\",\
+             \"firstDiffIndex\":{},\"firstDiffTick\":{},\"firstDiffTickStr\":\"{}\",\
              \"noteA\":\"{}\",\"noteB\":\"{}\",\
              \"bodies\":{},\"awake\":{},\"sleeping\":{},\"islands\":{},\"contacts\":{},\
-             \"divergentBodies\":{},\"maxPosDelta\":{:.6},\
+             \"divergentBodies\":{},\"maxPosDelta\":{},\
              \"diffKind\":\"{}\",\"diffTarget\":\"{}\",\"diffField\":\"{}\",\
              \"aBits\":\"{}\",\"bBits\":\"{}\",\"ulp\":{}}}",
             idx,
-            a.frame_count,
-            fa.tick,
+            total_frames,
+            self.peer_a.as_ref().map_or(0, LoadedTrack::frame_count),
+            self.peer_b.as_ref().map_or(0, LoadedTrack::frame_count),
+            active_tick,
+            active_tick,
+            next_tick_delta,
             is_2d,
-            arc_a.header.fixed_dt,
-            escape_json(arc_a.label),
-            escape_json(arc_b.as_ref().map_or("", |b| b.label)),
-            self.peer_b.is_some(),
+            fixed_dt,
+            fixed_dt_b.map_or_else(|| String::from("null"), |v| format!("{v}")),
+            escape_json(self.peer_a.as_ref().map_or("", |a| a.label.as_str())),
+            escape_json(self.peer_b.as_ref().map_or("", |b| b.label.as_str())),
+            self.peer_a.is_some(),
+            has_b_track,
+            has_a_frame,
+            has_b_frame,
+            metadata_only,
             digest_a,
             digest_b,
             digest_match,
+            compare_state,
+            self.divergence_kind.as_str(),
             self.first_diff_index,
-            self.first_diff_tick,
-            escape_json(fa.note.unwrap_or("")),
-            escape_json(fb.and_then(|f| f.note).unwrap_or("")),
+            first_diff_tick_num,
+            first_diff_tick_str,
+            escape_json(fa.and_then(|f| f.note.as_deref()).unwrap_or("")),
+            escape_json(fb.and_then(|f| f.note.as_deref()).unwrap_or("")),
             bodies,
             awake,
             sleeping,
@@ -371,37 +773,234 @@ impl ReplayerState {
         self.geometry.lines.clear();
         self.geometry.points.clear();
         self.geometry.tris.clear();
-        let Some(a) = &self.peer_a else { return };
-        let is_2d = a.kind == WorldKind::World2d;
+        let is_2d = self
+            .peer_a
+            .as_ref()
+            .or(self.peer_b.as_ref())
+            .is_some_and(|t| t.kind == WorldKind::World2d);
         let flags = decode_debug_flags(raw_flags, is_2d);
+        let has_a_frame = self
+            .peer_a
+            .as_ref()
+            .is_some_and(|a| !a.metadata_only && self.current_index < a.frame_count());
         let has_b_frame = self
             .peer_b
             .as_ref()
-            .is_some_and(|b| self.current_index < b.frame_count);
+            .is_some_and(|b| !b.metadata_only && self.current_index < b.frame_count());
 
         match peer_mode {
-            1 => draw_world_slot(&a.world, flags, &mut self.geometry),
-            2 if has_b_frame => {
-                if let Some(b) = &self.peer_b {
+            1 => {
+                if has_a_frame && let Some(a) = &self.peer_a {
+                    draw_world_slot(&a.world, flags, &mut self.geometry);
+                }
+            }
+            2 => {
+                // Strictly render Peer B only — NEVER fall back to Peer A when B lacks this frame.
+                if has_b_frame && let Some(b) = &self.peer_b {
                     draw_world_slot(&b.world, flags, &mut self.geometry);
                 }
             }
             _ => {
-                // Mode 0: Dual diff overlay — Peer A rendered normally, Peer B divergent bodies
-                // overlaid as bright coral wireframe ghosts + yellow displacement vectors.
-                draw_world_slot(&a.world, flags, &mut self.geometry);
-                if has_b_frame && let Some(b) = &self.peer_b {
-                    draw_diff_overlay(
-                        &a.world,
-                        &b.world,
-                        self.primary_diff_body,
-                        &mut self.geometry,
-                    );
+                if has_a_frame && let Some(a) = &self.peer_a {
+                    draw_world_slot(&a.world, flags, &mut self.geometry);
+                    if has_b_frame && let Some(b) = &self.peer_b {
+                        draw_diff_overlay(
+                            &a.world,
+                            &b.world,
+                            self.primary_diff_body,
+                            &mut self.geometry,
+                        );
+                    }
+                } else if has_b_frame && let Some(b) = &self.peer_b {
+                    draw_world_slot(&b.world, flags, &mut self.geometry);
                 }
             }
         }
         self.geometry.finalize_tri_edges();
     }
+}
+
+fn canonical_f32_bits(v: f32) -> u32 {
+    (if v == 0.0 { 0.0 } else { v }).to_bits()
+}
+
+fn body_shapes_differ_3d(wa: &World3d, wb: &World3d, owner: BodyId3d) -> bool {
+    let mut sa: Vec<(ShapeId3d, ShapeDesc3d)> = Vec::new();
+    let mut sb: Vec<(ShapeId3d, ShapeDesc3d)> = Vec::new();
+    wa.visit_shapes(|id, b, desc| {
+        if b == owner {
+            sa.push((id, desc.clone()));
+        }
+    });
+    wb.visit_shapes(|id, b, desc| {
+        if b == owner {
+            sb.push((id, desc.clone()));
+        }
+    });
+    if sa.len() != sb.len() {
+        return true;
+    }
+    sa.sort_by_key(|(id, _)| id.raw());
+    sb.sort_by_key(|(id, _)| id.raw());
+    sa.iter().zip(&sb).any(|((ia, da), (ib, db))| {
+        ia != ib
+            || da.local_transform != db.local_transform
+            || da.friction.to_bits() != db.friction.to_bits()
+            || da.restitution.to_bits() != db.restitution.to_bits()
+            || da.density.to_bits() != db.density.to_bits()
+            || da.is_sensor != db.is_sensor
+            || da.filter != db.filter
+            || shape3d_geom_differs(&da.shape, &db.shape)
+    })
+}
+
+fn shape3d_geom_differs(a: &Shape3d, b: &Shape3d) -> bool {
+    match (a, b) {
+        (Shape3d::Sphere(x), Shape3d::Sphere(y)) => {
+            x.center != y.center || x.radius.to_bits() != y.radius.to_bits()
+        }
+        (Shape3d::Box(x), Shape3d::Box(y)) => x.half_extents != y.half_extents,
+        (Shape3d::Capsule(x), Shape3d::Capsule(y)) => {
+            x.a != y.a || x.b != y.b || x.radius.to_bits() != y.radius.to_bits()
+        }
+        (Shape3d::Cylinder(x), Shape3d::Cylinder(y)) => {
+            x.half_height.to_bits() != y.half_height.to_bits()
+                || x.radius.to_bits() != y.radius.to_bits()
+        }
+        _ => {
+            a.compute_aabb(baryx_3d::Transform3::IDENTITY)
+                != b.compute_aabb(baryx_3d::Transform3::IDENTITY)
+        }
+    }
+}
+
+fn body_shapes_differ_2d(wa: &World2d, wb: &World2d, owner: BodyId2d) -> bool {
+    let mut sa: Vec<(ShapeId2d, ShapeDesc2d)> = Vec::new();
+    let mut sb: Vec<(ShapeId2d, ShapeDesc2d)> = Vec::new();
+    wa.visit_shapes(|id, b, desc| {
+        if b == owner {
+            sa.push((id, desc.clone()));
+        }
+    });
+    wb.visit_shapes(|id, b, desc| {
+        if b == owner {
+            sb.push((id, desc.clone()));
+        }
+    });
+    if sa.len() != sb.len() {
+        return true;
+    }
+    sa.sort_by_key(|(id, _)| id.raw());
+    sb.sort_by_key(|(id, _)| id.raw());
+    sa.iter().zip(&sb).any(|((ia, da), (ib, db))| {
+        ia != ib
+            || da.local_transform != db.local_transform
+            || da.friction.to_bits() != db.friction.to_bits()
+            || da.restitution.to_bits() != db.restitution.to_bits()
+            || da.density.to_bits() != db.density.to_bits()
+            || da.is_sensor != db.is_sensor
+            || da.filter != db.filter
+            || shape2d_geom_differs(&da.shape, &db.shape)
+    })
+}
+
+fn shape2d_geom_differs(a: &Shape2d, b: &Shape2d) -> bool {
+    match (a, b) {
+        (Shape2d::Circle(x), Shape2d::Circle(y)) => {
+            x.center != y.center || x.radius.to_bits() != y.radius.to_bits()
+        }
+        (Shape2d::Box(x), Shape2d::Box(y)) => x.half_extents != y.half_extents,
+        (Shape2d::Capsule(x), Shape2d::Capsule(y)) => {
+            x.a != y.a || x.b != y.b || x.radius.to_bits() != y.radius.to_bits()
+        }
+        (Shape2d::Segment(x), Shape2d::Segment(y)) => x.a != y.a || x.b != y.b,
+        (Shape2d::Polygon(x), Shape2d::Polygon(y)) => {
+            x.count != y.count
+                || x.radius.to_bits() != y.radius.to_bits()
+                || x.vertices[..x.count as usize] != y.vertices[..y.count as usize]
+        }
+        _ => {
+            a.compute_aabb(baryx_2d::Transform2::IDENTITY)
+                != b.compute_aabb(baryx_2d::Transform2::IDENTITY)
+        }
+    }
+}
+
+fn body_diverges_3d(wa: &World3d, wb: &World3d, id: BodyId3d) -> (bool, f32) {
+    match (wa.body_transform(id), wb.body_transform(id)) {
+        (Some(pa), Some(pb)) => {
+            let dp = (pb.p - pa.p).length();
+            let pos_diff = pa.p.x.to_bits() != pb.p.x.to_bits()
+                || pa.p.y.to_bits() != pb.p.y.to_bits()
+                || pa.p.z.to_bits() != pb.p.z.to_bits();
+            let rot_diff = pa.q.x.to_bits() != pb.q.x.to_bits()
+                || pa.q.y.to_bits() != pb.q.y.to_bits()
+                || pa.q.z.to_bits() != pb.q.z.to_bits()
+                || pa.q.w.to_bits() != pb.q.w.to_bits();
+            let vel_diff = wa.body_velocity(id) != wb.body_velocity(id);
+            let shape_diff = body_shapes_differ_3d(wa, wb, id);
+            (pos_diff || rot_diff || vel_diff || shape_diff, dp)
+        }
+        _ => (true, 0.0),
+    }
+}
+
+fn body_diverges_2d(wa: &World2d, wb: &World2d, id: BodyId2d) -> (bool, f32) {
+    match (wa.body_transform(id), wb.body_transform(id)) {
+        (Some(pa), Some(pb)) => {
+            let dp = (pb.p - pa.p).length();
+            let pos_diff =
+                pa.p.x.to_bits() != pb.p.x.to_bits() || pa.p.y.to_bits() != pb.p.y.to_bits();
+            let rot_diff = pa.q.cos.to_bits() != pb.q.cos.to_bits()
+                || pa.q.sin.to_bits() != pb.q.sin.to_bits();
+            let vel_diff = wa.body_velocity(id) != wb.body_velocity(id);
+            let shape_diff = body_shapes_differ_2d(wa, wb, id);
+            (pos_diff || rot_diff || vel_diff || shape_diff, dp)
+        }
+        _ => (true, 0.0),
+    }
+}
+
+fn count_divergent_bodies_3d(wa: &World3d, wb: &World3d) -> (u32, f32) {
+    let mut ids = BTreeSet::new();
+    wa.visit_bodies(|id, _| {
+        ids.insert(id.raw());
+    });
+    wb.visit_bodies(|id, _| {
+        ids.insert(id.raw());
+    });
+    let mut count = 0u32;
+    let mut max_dp = 0.0_f32;
+    for raw in ids {
+        let id = BodyId3d::from_raw((raw >> 32) as u32, raw as u32);
+        let (div, dp) = body_diverges_3d(wa, wb, id);
+        if div {
+            count += 1;
+            max_dp = verim::math::max_f32(max_dp, dp);
+        }
+    }
+    (count, max_dp)
+}
+
+fn count_divergent_bodies_2d(wa: &World2d, wb: &World2d) -> (u32, f32) {
+    let mut ids = BTreeSet::new();
+    wa.visit_bodies(|id, _| {
+        ids.insert(id.raw());
+    });
+    wb.visit_bodies(|id, _| {
+        ids.insert(id.raw());
+    });
+    let mut count = 0u32;
+    let mut max_dp = 0.0_f32;
+    for raw in ids {
+        let id = BodyId2d::from_raw((raw >> 32) as u32, raw as u32);
+        let (div, dp) = body_diverges_2d(wa, wb, id);
+        if div {
+            count += 1;
+            max_dp = verim::math::max_f32(max_dp, dp);
+        }
+    }
+    (count, max_dp)
 }
 
 fn draw_world_slot(slot: &WorldSlot, flags: DebugDrawFlags, g: &mut Geometry) {
@@ -451,6 +1050,30 @@ fn draw_box_wire_2d(g: &mut Geometry, min: Vec2, max: Vec2, color: u32) {
     DebugDraw2d::line(g, d, a, color);
 }
 
+fn draw_ring_3d(g: &mut Geometry, center: Vec3, u: Vec3, v: Vec3, r: f32, color: u32) {
+    const SEG: usize = 16;
+    let step = core::f32::consts::TAU / SEG as f32;
+    let mut prev = center + u * r;
+    for i in 1..=SEG {
+        let (s, c) = verim::math::sin_cos(i as f32 * step);
+        let cur = center + u * (c * r) + v * (s * r);
+        DebugDraw3d::line(g, prev, cur, color);
+        prev = cur;
+    }
+}
+
+fn ortho_basis(axis: Vec3) -> (Vec3, Vec3) {
+    let n = axis.normalize_or_zero();
+    let ref_v = if verim::math::abs_f32(n.y) < 0.9 {
+        Vec3::Y
+    } else {
+        Vec3::X
+    };
+    let u = n.cross(ref_v).normalize_or_zero();
+    let v = n.cross(u);
+    (u, v)
+}
+
 fn draw_shape_wire_3d(g: &mut Geometry, shape: &Shape3d, tf: baryx_3d::Transform3, color: u32) {
     match shape {
         Shape3d::Box(b) => {
@@ -483,10 +1106,57 @@ fn draw_shape_wire_3d(g: &mut Geometry, shape: &Shape3d, tf: baryx_3d::Transform
                 DebugDraw3d::line(g, pts[u], pts[v], color);
             }
         }
+        Shape3d::Sphere(s) => {
+            let c = tf.transform_point(s.center);
+            let ax = tf.q.rotate(Vec3::X);
+            let ay = tf.q.rotate(Vec3::Y);
+            let az = tf.q.rotate(Vec3::Z);
+            draw_ring_3d(g, c, ax, ay, s.radius, color);
+            draw_ring_3d(g, c, ay, az, s.radius, color);
+            draw_ring_3d(g, c, az, ax, s.radius, color);
+        }
+        Shape3d::Capsule(cap) => {
+            let wa = tf.transform_point(cap.a);
+            let wb = tf.transform_point(cap.b);
+            let axis = wb - wa;
+            let (u, v) = if axis.length_squared() > 1e-12 {
+                ortho_basis(axis)
+            } else {
+                (tf.q.rotate(Vec3::X), tf.q.rotate(Vec3::Z))
+            };
+            draw_ring_3d(g, wa, u, v, cap.radius, color);
+            draw_ring_3d(g, wb, u, v, cap.radius, color);
+            for dir in [u, -u, v, -v] {
+                DebugDraw3d::line(g, wa + dir * cap.radius, wb + dir * cap.radius, color);
+            }
+        }
+        Shape3d::Cylinder(cyl) => {
+            let top = tf.transform_point(Vec3::new(0.0, cyl.half_height, 0.0));
+            let bot = tf.transform_point(Vec3::new(0.0, -cyl.half_height, 0.0));
+            let u = tf.q.rotate(Vec3::X);
+            let v = tf.q.rotate(Vec3::Z);
+            draw_ring_3d(g, top, u, v, cyl.radius, color);
+            draw_ring_3d(g, bot, u, v, cyl.radius, color);
+            for dir in [u, -u, v, -v] {
+                DebugDraw3d::line(g, top + dir * cyl.radius, bot + dir * cyl.radius, color);
+            }
+        }
         _ => {
             let aabb = shape.compute_aabb(tf);
             draw_box_wire_3d(g, aabb.min, aabb.max, color);
         }
+    }
+}
+
+fn draw_circle_2d(g: &mut Geometry, center: Vec2, radius: f32, color: u32) {
+    const SEG: usize = 20;
+    let step = core::f32::consts::TAU / SEG as f32;
+    let mut prev = center + Vec2::new(radius, 0.0);
+    for i in 1..=SEG {
+        let (s, c) = verim::math::sin_cos(i as f32 * step);
+        let cur = center + Vec2::new(c * radius, s * radius);
+        DebugDraw2d::line(g, prev, cur, color);
+        prev = cur;
     }
 }
 
@@ -503,6 +1173,42 @@ fn draw_shape_wire_2d(g: &mut Geometry, shape: &Shape2d, tf: baryx_2d::Transform
             .map(|p| tf.transform_point(p));
             for (u, v) in [(0, 1), (1, 2), (2, 3), (3, 0)] {
                 DebugDraw2d::line(g, pts[u], pts[v], color);
+            }
+        }
+        Shape2d::Circle(c) => {
+            draw_circle_2d(g, tf.transform_point(c.center), c.radius, color);
+        }
+        Shape2d::Capsule(cap) => {
+            let wa = tf.transform_point(cap.a);
+            let wb = tf.transform_point(cap.b);
+            let d = wb - wa;
+            let n = if d.length_squared() > 1e-12 {
+                let u = d.normalize_or_zero();
+                Vec2::new(-u.y, u.x)
+            } else {
+                Vec2::Y
+            };
+            DebugDraw2d::line(g, wa + n * cap.radius, wb + n * cap.radius, color);
+            DebugDraw2d::line(g, wa - n * cap.radius, wb - n * cap.radius, color);
+            draw_circle_2d(g, wa, cap.radius, color);
+            draw_circle_2d(g, wb, cap.radius, color);
+        }
+        Shape2d::Segment(seg) => {
+            DebugDraw2d::line(
+                g,
+                tf.transform_point(seg.a),
+                tf.transform_point(seg.b),
+                color,
+            );
+        }
+        Shape2d::Polygon(poly) => {
+            let n = poly.count as usize;
+            if n >= 3 {
+                for i in 0..n {
+                    let a = tf.transform_point(poly.vertices[i]);
+                    let b = tf.transform_point(poly.vertices[(i + 1) % n]);
+                    DebugDraw2d::line(g, a, b, color);
+                }
             }
         }
         _ => {
@@ -525,20 +1231,11 @@ fn draw_diff_overlay(
             {
                 return;
             }
-            // Only draw coral wireframe ghosts for bodies that actually diverge between Peer A and Peer B.
             wb.visit_shapes(|_, owner, desc| {
                 let Some(pb) = wb.body_transform(owner) else {
                     return;
                 };
-                let diverges = match wa.body_transform(owner) {
-                    Some(pa) => {
-                        pa.p != pb.p
-                            || pa.q != pb.q
-                            || wa.body_velocity(owner) != wb.body_velocity(owner)
-                    }
-                    None => true,
-                };
-                if !diverges {
+                if !body_diverges_3d(wa, wb, owner).0 {
                     return;
                 }
                 let tf = baryx_3d::Transform3 {
@@ -585,15 +1282,7 @@ fn draw_diff_overlay(
                 let Some(pb) = wb.body_transform(owner) else {
                     return;
                 };
-                let diverges = match wa.body_transform(owner) {
-                    Some(pa) => {
-                        pa.p != pb.p
-                            || pa.q != pb.q
-                            || wa.body_velocity(owner) != wb.body_velocity(owner)
-                    }
-                    None => true,
-                };
-                if !diverges {
+                if !body_diverges_2d(wa, wb, owner).0 {
                     return;
                 }
                 let tf = baryx_2d::Transform2 {
@@ -634,6 +1323,109 @@ fn draw_diff_overlay(
     }
 }
 
+#[derive(Clone, Copy)]
+enum FieldValueKind {
+    F32,
+    F64,
+    U64,
+    Int,
+}
+
+fn classify_diff_field(field: &str) -> FieldValueKind {
+    match field {
+        "origin.x" | "origin.y" | "origin.z" => FieldValueKind::F64,
+        "user_data" | "body_a" | "body_b" | "body_id" | "owner" | "collider.id"
+        | "compound.body" | "compound.shape" | "shape.geometry" | "island_root" => {
+            FieldValueKind::U64
+        }
+        "awake"
+        | "sleeping"
+        | "disabled"
+        | "quarantined"
+        | "body_type"
+        | "flags"
+        | "locked_axes"
+        | "set_index"
+        | "shape_count"
+        | "link_count"
+        | "point_count"
+        | "manifold_count"
+        | "polygon.count"
+        | "point.feature_id"
+        | "touching"
+        | "is_sensor"
+        | "enable_hit_events"
+        | "enable_limit"
+        | "enable_motor"
+        | "collide_connected"
+        | "kind"
+        | "shape.kind"
+        | "filter.memberships"
+        | "filter.filters"
+        | "cache.phase"
+        | "cache.rows"
+        | "collider.link"
+        | "compound.epoch"
+        | "compound.generation"
+        | "compound.ordinal"
+        | "compound.slots"
+        | "compounds.len"
+        | "generic6dof.axis"
+        | "pulley.allow_slack"
+        | "swing_twist.has_motor"
+        | "material"
+        | "articulation" => FieldValueKind::Int,
+        _ => FieldValueKind::F32,
+    }
+}
+
+fn format_typed_bits(
+    field: &str,
+    a_bits: u64,
+    b_bits: u64,
+    a_bits_s: &mut String,
+    b_bits_s: &mut String,
+    ulp_s: &mut String,
+) {
+    match classify_diff_field(field) {
+        FieldValueKind::F64 => {
+            let _ = write!(a_bits_s, "0x{a_bits:016x}");
+            let _ = write!(b_bits_s, "0x{b_bits:016x}");
+            if let Some(u) = ulp_distance_f64(a_bits, b_bits) {
+                *ulp_s = u.to_string();
+            }
+        }
+        FieldValueKind::U64 => {
+            let _ = write!(a_bits_s, "0x{a_bits:016x}");
+            let _ = write!(b_bits_s, "0x{b_bits:016x}");
+        }
+        FieldValueKind::Int => {
+            if a_bits > u32::MAX as u64 || b_bits > u32::MAX as u64 {
+                let _ = write!(a_bits_s, "0x{a_bits:016x}");
+                let _ = write!(b_bits_s, "0x{b_bits:016x}");
+            } else {
+                let _ = write!(a_bits_s, "{a_bits}");
+                let _ = write!(b_bits_s, "{b_bits}");
+            }
+        }
+        FieldValueKind::F32 => {
+            // Safety guard: never truncate a 64-bit value if upper 32 bits are nonzero.
+            if a_bits > u32::MAX as u64 || b_bits > u32::MAX as u64 {
+                let _ = write!(a_bits_s, "0x{a_bits:016x}");
+                let _ = write!(b_bits_s, "0x{b_bits:016x}");
+            } else {
+                let a32 = a_bits as u32;
+                let b32 = b_bits as u32;
+                let _ = write!(a_bits_s, "0x{a32:08x}");
+                let _ = write!(b_bits_s, "0x{b32:08x}");
+                if let Some(u) = ulp_distance_f32(a32, b32) {
+                    *ulp_s = u.to_string();
+                }
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn format_diff_3d(
     d: WorldStateDiff3d,
@@ -646,6 +1438,23 @@ fn format_diff_3d(
     ulp_s: &mut String,
 ) {
     match d {
+        WorldStateDiff3d::StepIndex { a, b } => {
+            *kind = "StepIndex";
+            target.push_str("World");
+            field.push_str("step_index");
+            let _ = write!(a_bits_s, "{a}");
+            let _ = write!(b_bits_s, "{b}");
+        }
+        WorldStateDiff3d::GlobalField {
+            field: f,
+            a_bits,
+            b_bits,
+        } => {
+            *kind = "GlobalField";
+            target.push_str("World");
+            field.push_str(f);
+            format_typed_bits(f, a_bits, b_bits, a_bits_s, b_bits_s, ulp_s);
+        }
         WorldStateDiff3d::BodyPosition {
             id,
             field: f,
@@ -657,11 +1466,7 @@ fn format_diff_3d(
             *kind = "BodyPosition";
             let _ = write!(target, "Body({}:{})", id.index, id.generation);
             field.push_str(f);
-            let _ = write!(a_bits_s, "0x{:08x}", a_bits as u32);
-            let _ = write!(b_bits_s, "0x{:08x}", b_bits as u32);
-            if let Some(u) = ulp_distance_f32(a_bits as u32, b_bits as u32) {
-                *ulp_s = u.to_string();
-            }
+            format_typed_bits(f, a_bits, b_bits, a_bits_s, b_bits_s, ulp_s);
         }
         WorldStateDiff3d::BodyField {
             id,
@@ -673,13 +1478,29 @@ fn format_diff_3d(
             *kind = "BodyField";
             let _ = write!(target, "Body({}:{})", id.index, id.generation);
             field.push_str(f);
-            let _ = write!(a_bits_s, "0x{:08x}", a_bits as u32);
-            let _ = write!(b_bits_s, "0x{:08x}", b_bits as u32);
-            if is_f32_field(f)
-                && let Some(u) = ulp_distance_f32(a_bits as u32, b_bits as u32)
-            {
-                *ulp_s = u.to_string();
-            }
+            format_typed_bits(f, a_bits, b_bits, a_bits_s, b_bits_s, ulp_s);
+        }
+        WorldStateDiff3d::ShapeField {
+            id,
+            field: f,
+            a_bits,
+            b_bits,
+        } => {
+            *kind = "ShapeField";
+            let _ = write!(target, "Shape({}:{})", id.index, id.generation);
+            field.push_str(f);
+            format_typed_bits(f, a_bits, b_bits, a_bits_s, b_bits_s, ulp_s);
+        }
+        WorldStateDiff3d::JointField {
+            id,
+            field: f,
+            a_bits,
+            b_bits,
+        } => {
+            *kind = "JointField";
+            let _ = write!(target, "Joint({}:{})", id.index, id.generation);
+            field.push_str(f);
+            format_typed_bits(f, a_bits, b_bits, a_bits_s, b_bits_s, ulp_s);
         }
         WorldStateDiff3d::ContactField {
             shapes,
@@ -694,23 +1515,14 @@ fn format_diff_3d(
                 shapes[0].index, shapes[0].generation, shapes[1].index, shapes[1].generation
             );
             field.push_str(f);
-            let _ = write!(a_bits_s, "0x{:08x}", a_bits as u32);
-            let _ = write!(b_bits_s, "0x{:08x}", b_bits as u32);
-            if let Some(u) = ulp_distance_f32(a_bits as u32, b_bits as u32) {
-                *ulp_s = u.to_string();
-            }
+            format_typed_bits(f, a_bits, b_bits, a_bits_s, b_bits_s, ulp_s);
         }
-        WorldStateDiff3d::JointField {
-            id,
-            field: f,
-            a_bits,
-            b_bits,
-        } => {
-            *kind = "JointField";
-            let _ = write!(target, "Joint({}:{})", id.index, id.generation);
-            field.push_str(f);
-            let _ = write!(a_bits_s, "0x{:08x}", a_bits as u32);
-            let _ = write!(b_bits_s, "0x{:08x}", b_bits as u32);
+        WorldStateDiff3d::BodyCount { a, b } => {
+            *kind = "BodyCount";
+            target.push_str("World");
+            field.push_str("body_count");
+            let _ = write!(a_bits_s, "{a}");
+            let _ = write!(b_bits_s, "{b}");
         }
         other => {
             *kind = "WorldDiff";
@@ -731,6 +1543,23 @@ fn format_diff_2d(
     ulp_s: &mut String,
 ) {
     match d {
+        WorldStateDiff2d::StepIndex { a, b } => {
+            *kind = "StepIndex";
+            target.push_str("World");
+            field.push_str("step_index");
+            let _ = write!(a_bits_s, "{a}");
+            let _ = write!(b_bits_s, "{b}");
+        }
+        WorldStateDiff2d::GlobalField {
+            field: f,
+            a_bits,
+            b_bits,
+        } => {
+            *kind = "GlobalField";
+            target.push_str("World");
+            field.push_str(f);
+            format_typed_bits(f, a_bits, b_bits, a_bits_s, b_bits_s, ulp_s);
+        }
         WorldStateDiff2d::BodyField {
             id,
             field: f,
@@ -741,13 +1570,29 @@ fn format_diff_2d(
             *kind = "BodyField";
             let _ = write!(target, "Body({}:{})", id.index, id.generation);
             field.push_str(f);
-            let _ = write!(a_bits_s, "0x{:08x}", a_bits as u32);
-            let _ = write!(b_bits_s, "0x{:08x}", b_bits as u32);
-            if is_f32_field(f)
-                && let Some(u) = ulp_distance_f32(a_bits as u32, b_bits as u32)
-            {
-                *ulp_s = u.to_string();
-            }
+            format_typed_bits(f, a_bits, b_bits, a_bits_s, b_bits_s, ulp_s);
+        }
+        WorldStateDiff2d::ShapeField {
+            id,
+            field: f,
+            a_bits,
+            b_bits,
+        } => {
+            *kind = "ShapeField";
+            let _ = write!(target, "Shape({}:{})", id.index, id.generation);
+            field.push_str(f);
+            format_typed_bits(f, a_bits, b_bits, a_bits_s, b_bits_s, ulp_s);
+        }
+        WorldStateDiff2d::JointField {
+            id,
+            field: f,
+            a_bits,
+            b_bits,
+        } => {
+            *kind = "JointField";
+            let _ = write!(target, "Joint({}:{})", id.index, id.generation);
+            field.push_str(f);
+            format_typed_bits(f, a_bits, b_bits, a_bits_s, b_bits_s, ulp_s);
         }
         WorldStateDiff2d::ContactField {
             shapes,
@@ -762,26 +1607,20 @@ fn format_diff_2d(
                 shapes[0].index, shapes[0].generation, shapes[1].index, shapes[1].generation
             );
             field.push_str(f);
-            let _ = write!(a_bits_s, "0x{:08x}", a_bits as u32);
-            let _ = write!(b_bits_s, "0x{:08x}", b_bits as u32);
-            if let Some(u) = ulp_distance_f32(a_bits as u32, b_bits as u32) {
-                *ulp_s = u.to_string();
-            }
+            format_typed_bits(f, a_bits, b_bits, a_bits_s, b_bits_s, ulp_s);
+        }
+        WorldStateDiff2d::BodyCount { a, b } => {
+            *kind = "BodyCount";
+            target.push_str("World");
+            field.push_str("body_count");
+            let _ = write!(a_bits_s, "{a}");
+            let _ = write!(b_bits_s, "{b}");
         }
         other => {
             *kind = "WorldDiff";
             let _ = write!(target, "{other:?}");
         }
     }
-}
-
-fn is_f32_field(f: &str) -> bool {
-    f.starts_with("position.")
-        || f.starts_with("rotation.")
-        || f.starts_with("linear_velocity.")
-        || f.starts_with("angular_velocity")
-        || f.starts_with("sleep")
-        || f.starts_with("inv_mass")
 }
 
 fn hex32(bytes: &[u8; 32]) -> String {
@@ -836,7 +1675,6 @@ fn build_demo_3d(inject_desync: bool) -> Option<(Vec<u8>, Vec<u8>)> {
         ledge_shape.restitution = 0.1;
         w.attach_shape(ledge, ledge_shape).ok()?;
 
-        // Target 3D box pyramid positioned below the right side of the ledge.
         for row in 0..3usize {
             let cols = 3 - row;
             for col in 0..cols {
@@ -853,7 +1691,6 @@ fn build_demo_3d(inject_desync: bool) -> Option<(Vec<u8>, Vec<u8>)> {
             }
         }
 
-        // Falling striker cube positioned directly above the ledge boundary (x = 1.5).
         let striker = w
             .create_body(BodyDesc3d::dynamic_at(Vec3::new(edge_x, 5.1, 0.0)))
             .ok()?;
@@ -866,13 +1703,13 @@ fn build_demo_3d(inject_desync: bool) -> Option<(Vec<u8>, Vec<u8>)> {
 
     let (mut wa, target_a) = make()?;
     let (mut wb, target_b) = make()?;
-    let mut rec_a = WorldRecorder3d::try_new(dt, "peer-a-x86-avx2").ok()?;
+    let mut rec_a = WorldRecorder3d::try_new(dt, "peer-a-reference").ok()?;
     let mut rec_b = WorldRecorder3d::try_new(
         dt,
         if inject_desync {
             "peer-b-desync-1ulp"
         } else {
-            "peer-b-wasm-simd128"
+            "peer-b-control"
         },
     )
     .ok()?;
@@ -920,7 +1757,6 @@ fn build_demo_2d_desync() -> Option<(Vec<u8>, Vec<u8>)> {
         )
         .ok()?;
 
-        // Elevated 2D static ledge ending at exact x = 1.0 (top at y = 3.25).
         let ledge = w
             .create_body(BodyDesc2d::static_at(Vec2::new(0.0, 3.0)))
             .ok()?;
@@ -1012,18 +1848,38 @@ pub extern "C" fn replayer_staging_ptr(len: u32) -> *mut u8 {
 pub extern "C" fn replayer_commit_a() -> u32 {
     with_replayer(|r| {
         let bytes = core::mem::take(&mut r.staging);
-        let Some(track) = LoadedTrack::from_bytes(bytes) else {
-            return 0;
+        let track = match LoadedTrack::from_bytes(bytes) {
+            Ok(t) => t,
+            Err(msg) => {
+                r.set_error(msg);
+                return 0;
+            }
         };
-        let kind = track.kind;
-        r.peer_a = Some(track);
-        if r.peer_b.as_ref().is_some_and(|b| b.kind != kind) {
-            r.peer_b = None;
-        }
+        let prev_a = r.peer_a.replace(track);
+        let prev_b = if r
+            .peer_b
+            .as_ref()
+            .is_some_and(|b| b.kind != r.peer_a.as_ref().unwrap().kind)
+        {
+            r.peer_b.take()
+        } else {
+            None
+        };
+        let prev_idx = r.current_index;
         r.recompute_divergence();
-        let ok = r.seek(0);
+        if !r.seek(0) {
+            // Roll back completely on error.
+            r.peer_a = prev_a;
+            if prev_b.is_some() {
+                r.peer_b = prev_b;
+            }
+            r.current_index = prev_idx;
+            r.recompute_divergence();
+            r.rebuild_summary();
+            return 0;
+        }
         r.compute_camera_framing();
-        u32::from(ok)
+        1
     })
 }
 
@@ -1031,27 +1887,43 @@ pub extern "C" fn replayer_commit_a() -> u32 {
 pub extern "C" fn replayer_commit_b() -> u32 {
     with_replayer(|r| {
         let bytes = core::mem::take(&mut r.staging);
-        let Some(track) = LoadedTrack::from_bytes(bytes) else {
-            return 0;
+        let track = match LoadedTrack::from_bytes(bytes) {
+            Ok(t) => t,
+            Err(msg) => {
+                r.set_error(msg);
+                return 0;
+            }
         };
         if r.peer_a.as_ref().is_some_and(|a| a.kind != track.kind) {
+            r.set_error("Peer B WorldKind does not match Peer A");
             return 0;
         }
         if r.peer_a.is_none() {
             r.peer_a = Some(track);
             r.recompute_divergence();
-            let ok = r.seek(0);
+            if !r.seek(0) {
+                r.peer_a = None;
+                return 0;
+            }
             r.compute_camera_framing();
-            return u32::from(ok);
+            return 1;
         }
-        r.peer_b = Some(track);
+        let prev_b = r.peer_b.replace(track);
+        let prev_idx = r.current_index;
         r.recompute_divergence();
         let target = if r.first_diff_index >= 0 {
-            r.first_diff_index as usize
+            (r.first_diff_index as usize).min(r.total_frame_count().saturating_sub(1))
         } else {
-            r.current_index
+            r.current_index.min(r.total_frame_count().saturating_sub(1))
         };
-        u32::from(r.seek(target))
+        if !r.seek(target) {
+            r.peer_b = prev_b;
+            r.current_index = prev_idx;
+            r.recompute_divergence();
+            r.rebuild_summary();
+            return 0;
+        }
+        1
     })
 }
 
@@ -1060,7 +1932,12 @@ pub extern "C" fn replayer_clear_b() -> u32 {
     with_replayer(|r| {
         r.peer_b = None;
         r.recompute_divergence();
-        r.rebuild_summary();
+        let clamped = r.current_index.min(r.total_frame_count().saturating_sub(1));
+        if r.peer_a.is_some() {
+            let _ = r.seek(clamped);
+        } else {
+            r.rebuild_summary();
+        }
         1
     })
 }
@@ -1077,10 +1954,11 @@ pub extern "C" fn replayer_load_demo(preset: u32) -> u32 {
         return 0;
     };
     with_replayer(|r| {
-        let (Some(ta), Some(tb)) = (
+        let (Ok(ta), Ok(tb)) = (
             LoadedTrack::from_bytes(bytes_a),
             LoadedTrack::from_bytes(bytes_b),
         ) else {
+            r.set_error("Failed to initialize built-in demo archive");
             return 0;
         };
         r.peer_a = Some(ta);
@@ -1109,7 +1987,7 @@ pub extern "C" fn replayer_render(flags: u32, peer_mode: u32) {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn replayer_frame_count() -> u32 {
-    with_replayer(|r| r.peer_a.as_ref().map_or(0, |a| a.frame_count as u32))
+    with_replayer(|r| r.total_frame_count() as u32)
 }
 
 #[unsafe(no_mangle)]
@@ -1118,6 +1996,7 @@ pub extern "C" fn replayer_is_2d() -> u32 {
         u32::from(
             r.peer_a
                 .as_ref()
+                .or(r.peer_b.as_ref())
                 .is_some_and(|a| a.kind == WorldKind::World2d),
         )
     })
@@ -1146,6 +2025,16 @@ pub extern "C" fn replayer_summary_ptr() -> *const u8 {
 #[unsafe(no_mangle)]
 pub extern "C" fn replayer_summary_len() -> u32 {
     with_replayer(|r| r.summary_json.len() as u32)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn replayer_last_error_ptr() -> *const u8 {
+    with_replayer(|r| r.last_error.as_ptr())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn replayer_last_error_len() -> u32 {
+    with_replayer(|r| r.last_error.len() as u32)
 }
 
 #[unsafe(no_mangle)]
@@ -1210,20 +2099,111 @@ pub extern "C" fn replayer_tri_count() -> u32 {
 mod tests {
     use super::*;
 
+    fn summary_str() -> String {
+        with_replayer(|r| String::from_utf8(r.summary_json.clone()).unwrap())
+    }
+
     #[test]
-    fn butterfly_1_ulp_presets_diverge_visibly() {
+    fn butterfly_1_ulp_presets_diverge_visibly_and_preserve_tiny_delta() {
         for preset in [0u32, 2u32] {
             assert_eq!(replayer_load_demo(preset), 1);
             assert_eq!(replayer_first_diff_index(), 16);
-            assert_eq!(replayer_seek(115), 1);
-            let s = with_replayer(|r| String::from_utf8(r.summary_json.clone()).unwrap());
+            let s16 = summary_str();
             assert!(
-                !s.contains("\"maxPosDelta\":0.000000"),
-                "preset {preset} did not visibly diverge by tick 115: {s}"
+                !s16.contains("\"maxPosDelta\":0,"),
+                "preset {preset} tick 16 truncated 1-ULP delta to zero: {s16}"
             );
-            println!("preset {preset} tick 115: {s}");
+            assert!(s16.contains("\"compareState\":\"mismatch\""), "{s16}");
+            assert!(s16.contains("\"ulp\":1"), "{s16}");
+
+            assert_eq!(replayer_seek(115), 1);
+            let s115 = summary_str();
+            assert!(
+                !s115.contains("\"maxPosDelta\":0,"),
+                "preset {preset} did not visibly diverge by tick 115: {s115}"
+            );
         }
         assert_eq!(replayer_load_demo(1), 1);
         assert_eq!(replayer_first_diff_index(), -1);
+        let s1 = summary_str();
+        assert!(s1.contains("\"compareState\":\"match\""), "{s1}");
+    }
+
+    #[test]
+    fn unequal_length_tracks_report_missing_peer_and_empty_b_only_view() {
+        let (a_long, _) = build_demo_3d(true).unwrap(); // 121 frames
+        let (b_short, _) = build_demo_3d(false).unwrap(); // 91 frames
+
+        // A longer (121), B shorter (91).
+        with_replayer(|r| r.staging = a_long.clone());
+        assert_eq!(replayer_commit_a(), 1);
+        with_replayer(|r| r.staging = b_short.clone());
+        assert_eq!(replayer_commit_b(), 1);
+        assert_eq!(replayer_frame_count(), 121);
+        assert_eq!(replayer_seek(95), 1);
+        let s = summary_str();
+        assert!(s.contains("\"digestMatch\":false"), "{s}");
+        assert!(s.contains("\"compareState\":\"missing_peer_b\""), "{s}");
+        assert!(s.contains("\"hasBFrame\":false"), "{s}");
+        // Peer B only mode MUST emit zero geometry instead of drawing Peer A.
+        replayer_render(1 << 11, 2);
+        assert_eq!(replayer_tri_count(), 0);
+        assert_eq!(replayer_line_count(), 0);
+
+        // Reversed: A shorter (91), B longer (121) — timeline MUST reach index 112.
+        with_replayer(|r| r.staging = b_short);
+        assert_eq!(replayer_commit_a(), 1);
+        with_replayer(|r| r.staging = a_long);
+        assert_eq!(replayer_commit_b(), 1);
+        assert_eq!(replayer_frame_count(), 121);
+        assert_eq!(replayer_seek(112), 1);
+        let s2 = summary_str();
+        assert!(s2.contains("\"index\":112"), "{s2}");
+        assert!(s2.contains("\"compareState\":\"missing_peer_a\""), "{s2}");
+        assert!(s2.contains("\"hasAFrame\":false"), "{s2}");
+        replayer_render(1 << 11, 1);
+        assert_eq!(replayer_tri_count(), 0);
+    }
+
+    #[test]
+    fn u64_user_data_is_not_truncated_and_b_only_bodies_are_counted() {
+        let dt = 1.0 / 60.0;
+        let mut wa = World2d::new();
+        let mut wb = World2d::new();
+        let mut desc_a = BodyDesc2d::dynamic_at(Vec2::ZERO);
+        desc_a.user_data = 0;
+        let mut desc_b = BodyDesc2d::dynamic_at(Vec2::ZERO);
+        desc_b.user_data = 1u64 << 32;
+        wa.create_body(desc_a).unwrap();
+        wb.create_body(desc_b).unwrap();
+
+        let mut ra = WorldRecorder2d::try_new(dt, "a").unwrap();
+        let mut rb = WorldRecorder2d::try_new(dt, "b").unwrap();
+        ra.record_frame(&wa, None).unwrap();
+        rb.record_frame(&wb, None).unwrap();
+
+        with_replayer(|r| r.staging = ra.to_bytes().unwrap());
+        assert_eq!(replayer_commit_a(), 1);
+        with_replayer(|r| r.staging = rb.to_bytes().unwrap());
+        assert_eq!(replayer_commit_b(), 1);
+        let s = summary_str();
+        assert!(s.contains("\"aBits\":\"0x0000000000000000\""), "{s}");
+        assert!(s.contains("\"bBits\":\"0x0000000100000000\""), "{s}");
+        assert!(s.contains("\"ulp\":null"), "{s}");
+
+        // B has an extra body not in A -> divergentBodies >= 1.
+        let mut wc = World2d::new();
+        let mut wd = World2d::new();
+        wc.create_body(BodyDesc2d::static_at(Vec2::ZERO)).unwrap();
+        wd.create_body(BodyDesc2d::static_at(Vec2::ZERO)).unwrap();
+        wd.create_body(BodyDesc2d::dynamic_at(Vec2::new(2.0, 0.0)))
+            .unwrap();
+        let (count, _) = count_divergent_bodies_2d(&wc, &wd);
+        assert_eq!(count, 1);
+
+        // Invalid upload must preserve prior active session atomically.
+        with_replayer(|r| r.staging = b"NOT_A_VALID_BARYXREC".to_vec());
+        assert_eq!(replayer_commit_a(), 0);
+        assert_eq!(replayer_frame_count(), 1);
     }
 }

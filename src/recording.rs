@@ -1,10 +1,9 @@
 //! Offline deterministic recording (`BARYXREC` v1), seeking playback, and dual-peer 1-ULP diffing.
 //!
 //! Records monotonically increasing simulation ticks alongside canonical 256-bit `ExactInternal`
-//! BLAKE3 digests and embedded `BARYXWLD` keyframes. Two recordings from independent peers (for
-//! example, x86-64 AVX2 vs. WebAssembly or AArch64 NEON) can be compared offline to pinpoint the
-//! exact first diverging tick and first bit-level [`baryx_2d::WorldStateDiff2d`] /
-//! [`baryx_3d::WorldStateDiff3d`] field.
+//! BLAKE3 digests and embedded `BARYXWLD` keyframes. Two recordings from independent peers can be
+//! compared offline to pinpoint the exact first diverging tick and first bit-level
+//! `WorldStateDiff2d` / `WorldStateDiff3d` field.
 
 extern crate alloc;
 
@@ -17,9 +16,10 @@ use baryx_foundation::binary::WorldKind;
 use baryx_foundation::error::PhysicsError;
 
 pub use baryx_foundation::binary::recording::{
-    RECORDING_MAGIC, RECORDING_SCHEMA_MAJOR, RECORDING_SCHEMA_MINOR, RecordingArchive,
-    RecordingArchiveRef, RecordingDivergence, RecordingFrame, RecordingFrameRef, RecordingHeader,
-    RecordingLimits, decode_recording, encode_recording, find_first_divergence,
+    MAX_RECORDING_DT, MIN_RECORDING_DT, RECORDING_MAGIC, RECORDING_SCHEMA_MAJOR,
+    RECORDING_SCHEMA_MINOR, RecordingArchive, RecordingArchiveRef, RecordingDivergence,
+    RecordingFrame, RecordingFrameRef, RecordingHeader, RecordingLimits, decode_recording,
+    encode_recording, find_first_divergence,
 };
 
 /// Computes the exact IEEE-754 ULP distance between two canonical `f32` bit patterns,
@@ -68,7 +68,7 @@ fn validate_recorder_params(fixed_dt: f32, label: &str) -> Result<(), PhysicsErr
     if !fixed_dt.is_finite() {
         return Err(PhysicsError::NonFinite);
     }
-    if fixed_dt <= 0.0 || label.len() > 256 {
+    if !(MIN_RECORDING_DT..=MAX_RECORDING_DT).contains(&fixed_dt) || label.len() > 256 {
         return Err(PhysicsError::InvalidParameter);
     }
     Ok(())
@@ -86,7 +86,7 @@ fn validate_note(note: Option<&str>) -> Result<Option<String>, PhysicsError> {
 #[cfg(feature = "2d")]
 mod d2_rec {
     use super::*;
-    use baryx_2d::{World2d, WorldStateDiff2d, diff_world_state_2d};
+    use baryx_2d::{World2d, World2dSnapshot, WorldStateDiff2d, diff_world_state_2d};
     use baryx_core::scheduler::InlineScheduler;
 
     /// Records `World2d` ticks into a BLAKE3-authenticated `BARYXREC` v1 stream.
@@ -114,6 +114,9 @@ mod d2_rec {
         /// Sets how often embedded `BARYXWLD` keyframes are written (`1` = every recorded frame).
         ///
         /// The first recorded frame always carries a keyframe regardless of `interval`.
+        /// When recording worlds that receive external host inputs between keyframes, call
+        /// [`Self::record_keyframe`] on input ticks or replay via
+        /// [`WorldReplayer2d::restore_frame_with_stepper`].
         pub fn with_keyframe_interval(mut self, interval: u64) -> Self {
             self.keyframe_interval = interval.max(1);
             self
@@ -256,14 +259,35 @@ mod d2_rec {
             self.archive.find_tick(tick)
         }
 
-        /// Restores `world` to recorded frame `index`, decoding the nearest preceding `BARYXWLD`
-        /// keyframe and stepping deterministically with `fixed_dt` if `index` is not itself a
-        /// keyframe. Returns the restored tick index.
+        /// Atomically restores `world` to recorded frame `index`, decoding the nearest preceding
+        /// `BARYXWLD` keyframe, stepping deterministically with `fixed_dt`, and verifying both
+        /// `step_index()` and the 256-bit `ExactInternal` digest against the recorded frame.
+        ///
+        /// If decoding, stepping, or digest verification fails (for example, because external host
+        /// inputs occurred between sparse keyframes), `world` is rolled back to its prior state
+        /// and an error (`BinaryChecksum` on replay divergence) is returned.
         pub fn restore_frame(
             &self,
             index: usize,
             world: &mut World2d,
         ) -> Result<u64, PhysicsError> {
+            self.restore_frame_with_stepper(index, world, |w, _next_tick, dt| {
+                w.step(dt, &InlineScheduler)
+            })
+        }
+
+        /// Like [`Self::restore_frame`], but delegates each intermediate tick between the nearest
+        /// preceding keyframe and `index` to `stepper(world, target_step_tick, fixed_dt)` so
+        /// callers can replay deterministic external inputs or extension controllers.
+        pub fn restore_frame_with_stepper<F>(
+            &self,
+            index: usize,
+            world: &mut World2d,
+            mut stepper: F,
+        ) -> Result<u64, PhysicsError>
+        where
+            F: FnMut(&mut World2d, u64, f32) -> Result<(), PhysicsError>,
+        {
             let target = self
                 .archive
                 .frames
@@ -275,12 +299,35 @@ mod d2_rec {
                 .ok_or(PhysicsError::BinaryMalformed)?;
             let kf = self.archive.frames[kf_idx];
             let blob = kf.world_state.ok_or(PhysicsError::BinaryMalformed)?;
-            world.decode_binary_state_with_limits(blob, self.limits.binary_limits)?;
-            let delta_ticks = target.tick.saturating_sub(kf.tick);
-            for _ in 0..delta_ticks {
-                world.step(self.archive.header.fixed_dt, &InlineScheduler)?;
+
+            let mut backup = World2dSnapshot::default();
+            world.capture_snapshot(&mut backup);
+
+            let outcome = (|| -> Result<u64, PhysicsError> {
+                world.decode_binary_state_with_limits(blob, self.limits.binary_limits)?;
+                if world.step_index() != kf.tick {
+                    return Err(PhysicsError::BinaryMalformed);
+                }
+                if world.canonical_digest(DigestMode::ExactInternal)? != kf.digest {
+                    return Err(PhysicsError::BinaryChecksum);
+                }
+                let delta_ticks = target.tick.saturating_sub(kf.tick);
+                for offset in 1..=delta_ticks {
+                    stepper(world, kf.tick + offset, self.archive.header.fixed_dt)?;
+                }
+                if world.step_index() != target.tick {
+                    return Err(PhysicsError::BinaryMalformed);
+                }
+                if world.canonical_digest(DigestMode::ExactInternal)? != target.digest {
+                    return Err(PhysicsError::BinaryChecksum);
+                }
+                Ok(target.tick)
+            })();
+
+            if outcome.is_err() {
+                let _ = world.restore_snapshot(&backup);
             }
-            Ok(target.tick)
+            outcome
         }
     }
 
@@ -291,6 +338,10 @@ mod d2_rec {
         pub divergence: RecordingDivergence,
         /// Exact bit-level world state difference at the first diverging frame, when decodable.
         pub state_diff: Option<WorldStateDiff2d>,
+        /// Reason field-level restoration did not produce a state diff (for example,
+        /// [`PhysicsError::BinaryCapabilityMissing`] for unregistered extensions or
+        /// [`PhysicsError::BinaryChecksum`] when sparse frames require external host inputs).
+        pub diff_error: Option<PhysicsError>,
         /// Optional annotation on peer A at the diverging frame.
         pub note_a: Option<String>,
         /// Optional annotation on peer B at the diverging frame.
@@ -312,17 +363,35 @@ mod d2_rec {
         b_bytes: &[u8],
         limits: RecordingLimits,
     ) -> Result<Option<RecordingDiffReport2d>, PhysicsError> {
+        let mut wa = World2d::new();
+        let mut wb = World2d::new();
+        diff_recordings_2d_with_worlds(a_bytes, b_bytes, &mut wa, &mut wb, limits)
+    }
+
+    /// Compares two 2D `BARYXREC` v1 recordings using caller-provided preconfigured worlds (for
+    /// example, worlds with registered rollback extensions).
+    ///
+    /// Frame-level `divergence`, `note_a`, and `note_b` are preserved even if restoring either
+    /// world fails (for example, due to missing extension capability or sparse non-keyframe
+    /// inputs); the failure reason is surfaced in [`RecordingDiffReport2d::diff_error`].
+    pub fn diff_recordings_2d_with_worlds(
+        a_bytes: &[u8],
+        b_bytes: &[u8],
+        world_a: &mut World2d,
+        world_b: &mut World2d,
+        limits: RecordingLimits,
+    ) -> Result<Option<RecordingDiffReport2d>, PhysicsError> {
         let ra = WorldReplayer2d::from_bytes_with_limits(a_bytes, limits)?;
         let rb = WorldReplayer2d::from_bytes_with_limits(b_bytes, limits)?;
         let Some(divergence) = find_first_divergence(ra.archive(), rb.archive()) else {
             return Ok(None);
         };
-        let (state_diff, note_a, note_b) = match divergence {
+        let (state_diff, diff_error, note_a, note_b) = match divergence {
             RecordingDivergence::DigestMismatch { frame_index, .. }
             | RecordingDivergence::TickMismatch { frame_index, .. } => {
                 let fa = ra.frame(frame_index);
                 let fb = rb.frame(frame_index);
-                let diff = if ra
+                let (diff, err) = if ra
                     .archive()
                     .nearest_keyframe_at_or_before(frame_index)
                     .is_some()
@@ -331,25 +400,29 @@ mod d2_rec {
                         .nearest_keyframe_at_or_before(frame_index)
                         .is_some()
                 {
-                    let mut wa = World2d::new();
-                    let mut wb = World2d::new();
-                    ra.restore_frame(frame_index, &mut wa)?;
-                    rb.restore_frame(frame_index, &mut wb)?;
-                    diff_world_state_2d(&wa, &wb)
+                    match ra
+                        .restore_frame(frame_index, world_a)
+                        .and_then(|_| rb.restore_frame(frame_index, world_b))
+                    {
+                        Ok(_) => (diff_world_state_2d(world_a, world_b), None),
+                        Err(e) => (None, Some(e)),
+                    }
                 } else {
-                    None
+                    (None, None)
                 };
                 (
                     diff,
+                    err,
                     fa.and_then(|f| f.note.map(str::to_string)),
                     fb.and_then(|f| f.note.map(str::to_string)),
                 )
             }
-            _ => (None, None, None),
+            _ => (None, None, None, None),
         };
         Ok(Some(RecordingDiffReport2d {
             divergence,
             state_diff,
+            diff_error,
             note_a,
             note_b,
         }))
@@ -359,14 +432,16 @@ mod d2_rec {
 #[cfg(feature = "2d")]
 pub use d2_rec::{
     RecordingDiffReport2d, WorldRecorder2d, WorldReplayer2d, diff_recordings_2d,
-    diff_recordings_2d_with_limits,
+    diff_recordings_2d_with_limits, diff_recordings_2d_with_worlds,
 };
 
 /// 3D offline recording, playback, and dual-peer diffing helpers.
 #[cfg(feature = "3d")]
 mod d3_rec {
     use super::*;
-    use baryx_3d::{CustomConstraintRegistry3d, World3d, WorldStateDiff3d, diff_world_state_3d};
+    use baryx_3d::{
+        CustomConstraintRegistry3d, World3d, World3dSnapshot, WorldStateDiff3d, diff_world_state_3d,
+    };
     use baryx_core::scheduler::InlineScheduler;
 
     /// Records `World3d` ticks into a BLAKE3-authenticated `BARYXREC` v1 stream.
@@ -394,6 +469,9 @@ mod d3_rec {
         /// Sets how often embedded `BARYXWLD` keyframes are written (`1` = every recorded frame).
         ///
         /// The first recorded frame always carries a keyframe regardless of `interval`.
+        /// When recording worlds that receive external host inputs or extension controller steps
+        /// between keyframes, call [`Self::record_keyframe`] on input ticks or replay via
+        /// [`WorldReplayer3d::restore_frame_with_registry_and_stepper`].
         pub fn with_keyframe_interval(mut self, interval: u64) -> Self {
             self.keyframe_interval = interval.max(1);
             self
@@ -547,9 +625,9 @@ mod d3_rec {
             self.archive.find_tick(tick)
         }
 
-        /// Restores `world` to recorded frame `index`, decoding the nearest preceding `BARYXWLD`
-        /// keyframe and stepping deterministically with `fixed_dt` if `index` is not itself a
-        /// keyframe. Returns the restored tick index.
+        /// Atomically restores `world` to recorded frame `index`, decoding the nearest preceding
+        /// `BARYXWLD` keyframe, stepping deterministically with `fixed_dt`, and verifying both
+        /// `step_index()` and the 256-bit `ExactInternal` digest against the recorded frame.
         pub fn restore_frame(
             &self,
             index: usize,
@@ -558,13 +636,34 @@ mod d3_rec {
             self.restore_frame_with_registry(index, world, &CustomConstraintRegistry3d::new())
         }
 
-        /// Restores `world` to recorded frame `index` using an explicit custom-constraint registry.
+        /// Atomically restores `world` to recorded frame `index` using an explicit custom-constraint
+        /// registry.
         pub fn restore_frame_with_registry(
             &self,
             index: usize,
             world: &mut World3d,
             registry: &CustomConstraintRegistry3d,
         ) -> Result<u64, PhysicsError> {
+            self.restore_frame_with_registry_and_stepper(
+                index,
+                world,
+                registry,
+                |w, _next_tick, dt| w.step_with_scheduler(dt, &InlineScheduler),
+            )
+        }
+
+        /// Like [`Self::restore_frame_with_registry`], but delegates each intermediate tick
+        /// between the nearest preceding keyframe and `index` to `stepper(world, target_step_tick, fixed_dt)`.
+        pub fn restore_frame_with_registry_and_stepper<F>(
+            &self,
+            index: usize,
+            world: &mut World3d,
+            registry: &CustomConstraintRegistry3d,
+            mut stepper: F,
+        ) -> Result<u64, PhysicsError>
+        where
+            F: FnMut(&mut World3d, u64, f32) -> Result<(), PhysicsError>,
+        {
             let target = self
                 .archive
                 .frames
@@ -576,16 +675,39 @@ mod d3_rec {
                 .ok_or(PhysicsError::BinaryMalformed)?;
             let kf = self.archive.frames[kf_idx];
             let blob = kf.world_state.ok_or(PhysicsError::BinaryMalformed)?;
-            world.decode_binary_state_with_registry_and_limits(
-                blob,
-                registry,
-                self.limits.binary_limits,
-            )?;
-            let delta_ticks = target.tick.saturating_sub(kf.tick);
-            for _ in 0..delta_ticks {
-                world.step_with_scheduler(self.archive.header.fixed_dt, &InlineScheduler)?;
+
+            let mut backup = World3dSnapshot::default();
+            world.capture_snapshot(&mut backup);
+
+            let outcome = (|| -> Result<u64, PhysicsError> {
+                world.decode_binary_state_with_registry_and_limits(
+                    blob,
+                    registry,
+                    self.limits.binary_limits,
+                )?;
+                if world.step_index() != kf.tick {
+                    return Err(PhysicsError::BinaryMalformed);
+                }
+                if world.state_digest(DigestMode::ExactInternal)? != kf.digest {
+                    return Err(PhysicsError::BinaryChecksum);
+                }
+                let delta_ticks = target.tick.saturating_sub(kf.tick);
+                for offset in 1..=delta_ticks {
+                    stepper(world, kf.tick + offset, self.archive.header.fixed_dt)?;
+                }
+                if world.step_index() != target.tick {
+                    return Err(PhysicsError::BinaryMalformed);
+                }
+                if world.state_digest(DigestMode::ExactInternal)? != target.digest {
+                    return Err(PhysicsError::BinaryChecksum);
+                }
+                Ok(target.tick)
+            })();
+
+            if outcome.is_err() {
+                let _ = world.restore_snapshot(&backup);
             }
-            Ok(target.tick)
+            outcome
         }
     }
 
@@ -596,6 +718,10 @@ mod d3_rec {
         pub divergence: RecordingDivergence,
         /// Exact bit-level world state difference at the first diverging frame, when decodable.
         pub state_diff: Option<WorldStateDiff3d>,
+        /// Reason field-level restoration did not produce a state diff (for example,
+        /// [`PhysicsError::BinaryCapabilityMissing`] for unregistered extensions or
+        /// [`PhysicsError::BinaryChecksum`] when sparse frames require external host inputs).
+        pub diff_error: Option<PhysicsError>,
         /// Optional annotation on peer A at the diverging frame.
         pub note_a: Option<String>,
         /// Optional annotation on peer B at the diverging frame.
@@ -624,17 +750,36 @@ mod d3_rec {
         registry: &CustomConstraintRegistry3d,
         limits: RecordingLimits,
     ) -> Result<Option<RecordingDiffReport3d>, PhysicsError> {
+        let mut wa = World3d::new();
+        let mut wb = World3d::new();
+        diff_recordings_3d_with_worlds(a_bytes, b_bytes, &mut wa, &mut wb, registry, limits)
+    }
+
+    /// Compares two 3D `BARYXREC` v1 recordings using caller-provided preconfigured worlds (for
+    /// example, worlds with registered `SoftBodyController3d`, `VehicleController3d`, or other
+    /// rollback extensions).
+    ///
+    /// Frame-level `divergence`, `note_a`, and `note_b` are preserved even if restoring either
+    /// world fails; the failure reason is surfaced in [`RecordingDiffReport3d::diff_error`].
+    pub fn diff_recordings_3d_with_worlds(
+        a_bytes: &[u8],
+        b_bytes: &[u8],
+        world_a: &mut World3d,
+        world_b: &mut World3d,
+        registry: &CustomConstraintRegistry3d,
+        limits: RecordingLimits,
+    ) -> Result<Option<RecordingDiffReport3d>, PhysicsError> {
         let ra = WorldReplayer3d::from_bytes_with_limits(a_bytes, limits)?;
         let rb = WorldReplayer3d::from_bytes_with_limits(b_bytes, limits)?;
         let Some(divergence) = find_first_divergence(ra.archive(), rb.archive()) else {
             return Ok(None);
         };
-        let (state_diff, note_a, note_b) = match divergence {
+        let (state_diff, diff_error, note_a, note_b) = match divergence {
             RecordingDivergence::DigestMismatch { frame_index, .. }
             | RecordingDivergence::TickMismatch { frame_index, .. } => {
                 let fa = ra.frame(frame_index);
                 let fb = rb.frame(frame_index);
-                let diff = if ra
+                let (diff, err) = if ra
                     .archive()
                     .nearest_keyframe_at_or_before(frame_index)
                     .is_some()
@@ -643,25 +788,30 @@ mod d3_rec {
                         .nearest_keyframe_at_or_before(frame_index)
                         .is_some()
                 {
-                    let mut wa = World3d::new();
-                    let mut wb = World3d::new();
-                    ra.restore_frame_with_registry(frame_index, &mut wa, registry)?;
-                    rb.restore_frame_with_registry(frame_index, &mut wb, registry)?;
-                    diff_world_state_3d(&wa, &wb)
+                    match ra
+                        .restore_frame_with_registry(frame_index, world_a, registry)
+                        .and_then(|_| {
+                            rb.restore_frame_with_registry(frame_index, world_b, registry)
+                        }) {
+                        Ok(_) => (diff_world_state_3d(world_a, world_b), None),
+                        Err(e) => (None, Some(e)),
+                    }
                 } else {
-                    None
+                    (None, None)
                 };
                 (
                     diff,
+                    err,
                     fa.and_then(|f| f.note.map(str::to_string)),
                     fb.and_then(|f| f.note.map(str::to_string)),
                 )
             }
-            _ => (None, None, None),
+            _ => (None, None, None, None),
         };
         Ok(Some(RecordingDiffReport3d {
             divergence,
             state_diff,
+            diff_error,
             note_a,
             note_b,
         }))
@@ -671,5 +821,5 @@ mod d3_rec {
 #[cfg(feature = "3d")]
 pub use d3_rec::{
     RecordingDiffReport3d, WorldRecorder3d, WorldReplayer3d, diff_recordings_3d,
-    diff_recordings_3d_with_limits,
+    diff_recordings_3d_with_limits, diff_recordings_3d_with_worlds,
 };
