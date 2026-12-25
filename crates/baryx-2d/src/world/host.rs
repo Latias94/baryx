@@ -566,6 +566,95 @@ impl World2d {
         self.joints_dirty = true;
         Ok(())
     }
+    /// Update friction, restitution, rolling resistance, and conveyor tangent speed in place
+    /// without retiring existing contacts or resetting warm-start impulses.
+    pub fn set_shape_material(
+        &mut self,
+        id: ShapeId,
+        friction: f32,
+        restitution: f32,
+        rolling_resistance: f32,
+        tangent_speed: f32,
+    ) -> Res {
+        if !self.shape_ids.is_valid(id.index, id.generation) {
+            return Err(PhysicsError::InvalidHandle);
+        }
+        let i = id.index as usize;
+        if !self.shapes.get(i).is_some_and(|s| s.alive) {
+            return Err(PhysicsError::InvalidHandle);
+        }
+        if !friction.is_finite()
+            || !restitution.is_finite()
+            || !rolling_resistance.is_finite()
+            || !tangent_speed.is_finite()
+        {
+            return Err(PhysicsError::NonFinite);
+        }
+        if friction < 0.0 || !(0.0..=1.0).contains(&restitution) || rolling_resistance < 0.0 {
+            return Err(PhysicsError::InvalidParameter);
+        }
+        let owner = self.shapes[i].body_id;
+        let bi = owner.index as usize;
+        if self.bodies[bi].quarantined {
+            return Err(PhysicsError::NonFinite);
+        }
+        let body_type = self
+            .body_slots
+            .get(bi)
+            .ok_or(PhysicsError::InvalidHandle)?
+            .body_type();
+        self.shapes[i].friction = friction;
+        self.shapes[i].restitution = restitution;
+        self.shapes[i].rolling_resistance = rolling_resistance;
+        self.shapes[i].tangent_speed = tangent_speed;
+        for list in [&mut self.contacts, &mut self.sleeping_contacts] {
+            for c in list.iter_mut() {
+                if !c.retired && (c.shape_a == id || c.shape_b == id) {
+                    let sa = &self.shapes[c.shape_a.index as usize];
+                    let sb = &self.shapes[c.shape_b.index as usize];
+                    let mixed = SolverContact2d::mixed(sa, sb);
+                    c.friction = mixed.friction;
+                    c.restitution = mixed.restitution;
+                    c.rolling_resistance =
+                        ContactRecord2d::mix_rolling(sa.rolling_resistance, sb.rolling_resistance);
+                    c.tangent_speed = mixed.tangent_velocity;
+                }
+            }
+        }
+        if body_type == BodyType::Static {
+            self.wake_shape_contact_neighbors(id);
+        } else {
+            self.wake_body_internal(bi);
+            self.wake_contact_neighbors(owner);
+            self.wake_joint_neighbors(owner);
+        }
+        self.resume_contacts();
+        Ok(())
+    }
+    /// Toggle endpoint collision suppression on a live joint without destroying or recreating it.
+    pub fn set_joint_collide_connected(&mut self, id: JointId, collide_connected: bool) -> Res {
+        let old = *self.joint_desc(id).ok_or(PhysicsError::InvalidHandle)?;
+        if old.collide_connected == collide_connected {
+            return Ok(());
+        }
+        let ba = old.body_a.index as usize;
+        let bb = old.body_b.index as usize;
+        self.joints[id.index as usize].desc.collide_connected = collide_connected;
+        if collide_connected {
+            self.bodies[ba].non_colliding_joint_count =
+                self.bodies[ba].non_colliding_joint_count.saturating_sub(1);
+            self.bodies[bb].non_colliding_joint_count =
+                self.bodies[bb].non_colliding_joint_count.saturating_sub(1);
+        } else {
+            self.bodies[ba].non_colliding_joint_count += 1;
+            self.bodies[bb].non_colliding_joint_count += 1;
+        }
+        self.joints_dirty = true;
+        self.wake_body_internal(ba);
+        self.wake_body_internal(bb);
+        self.resume_contacts();
+        Ok(())
+    }
     /// Replace targets, offsets, motor budgets and compliance on an existing joint.
     /// Copy the current descriptor and preserve its kind, endpoints and collision policy.
     pub fn set_joint_parameters(&mut self, id: JointId, d: JointDesc2d) -> Res {

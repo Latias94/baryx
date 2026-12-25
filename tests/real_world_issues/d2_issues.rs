@@ -1189,3 +1189,215 @@ fn rapier_1097_moving_disabled_body_and_dt_bounds_2d() {
     world.step_default(1e-6).unwrap();
     let _ = sqrt_f32(1.0);
 }
+
+// 17. Upstream: Box2D #872 (LC-04, 2D)
+#[test]
+fn box2d_872_set_shape_material_conveyor_zero_contact_flicker_2d() {
+    let mut world = World2d::try_with_config(GRAVITY_2D, SolverConfig::default()).unwrap();
+    let floor = world
+        .create_body(BodyDesc2d::static_at(Vec2::new(0.0, -0.5)))
+        .unwrap();
+    let mut floor_sd = ShapeDesc2d::new(rect(100.0, 0.5));
+    floor_sd.friction = 0.0;
+    floor_sd.tangent_speed = 0.0;
+    let floor_shape = world.attach_shape(floor, floor_sd).unwrap();
+
+    let crate_id = world
+        .create_body(BodyDesc2d::dynamic_at(Vec2::new(0.0, 0.52)))
+        .unwrap();
+    let mut crate_sd = ShapeDesc2d::new(rect(0.5, 0.5));
+    crate_sd.friction = 0.6;
+    let crate_shape = world.attach_shape(crate_id, crate_sd).unwrap();
+
+    let mut begin_count = 0usize;
+    let mut end_count = 0usize;
+    for _ in 0..90 {
+        world.step_default(DT).unwrap();
+        for e in &world.events().contacts {
+            match e.kind {
+                ContactEventKind::Begin => begin_count += 1,
+                ContactEventKind::End => end_count += 1,
+                ContactEventKind::Hit { .. } => {}
+            }
+        }
+    }
+    assert_eq!(begin_count, 1, "crate should establish one floor contact");
+    assert_eq!(end_count, 0);
+    assert_eq!(
+        world.is_body_awake(crate_id),
+        Some(false),
+        "resting crate on stationary floor should sleep cleanly"
+    );
+
+    // Turning on conveyor speed and friction in place wakes the sleeping crate and accelerates it
+    // without ever emitting a spurious End/Begin contact flicker.
+    let frictions = [0.4_f32, 0.65, 0.85, 0.55, 0.9, 0.7];
+    for tick in 0..60 {
+        let mu = frictions[tick % frictions.len()];
+        world
+            .set_shape_material(floor_shape, mu, 0.0, 0.0, 4.0)
+            .unwrap();
+        world
+            .set_shape_material(crate_shape, 0.7 + 0.05 * ((tick % 3) as f32), 0.0, 0.0, 0.0)
+            .unwrap();
+        world.step_default(DT).unwrap();
+        for e in &world.events().contacts {
+            assert!(
+                !matches!(e.kind, ContactEventKind::Begin | ContactEventKind::End),
+                "Box2D #872 (2D): set_shape_material emitted contact flicker on tick {tick}: {e:?}"
+            );
+        }
+    }
+
+    let (vel, _) = world.body_velocity(crate_id).unwrap();
+    let pos = world.body_transform(crate_id).unwrap().p;
+    assert!(
+        abs_f32(vel.x) > 2.0 && abs_f32(pos.x) > 1.0,
+        "Box2D #872 (2D): crate failed to wake and accelerate on conveyor: vel={vel:?} pos={pos:?}"
+    );
+    // Reject invalid material inputs atomically.
+    assert_eq!(
+        world.set_shape_material(floor_shape, -0.1, 0.0, 0.0, 0.0),
+        Err(PhysicsError::InvalidParameter)
+    );
+    assert_eq!(
+        world.set_shape_material(floor_shape, 0.5, f32::NAN, 0.0, 0.0),
+        Err(PhysicsError::NonFinite)
+    );
+}
+
+// 18. Upstream: Box2D #1046, Rapier #866 (LC-06, 2D)
+#[test]
+fn box2d_1046_rapier_866_set_joint_collide_connected_runtime_toggle_2d() {
+    use baryx::d2::DigestMode;
+
+    let mut world = World2d::try_with_config(
+        Vec2::ZERO,
+        SolverConfig {
+            enable_sleeping: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let a = world
+        .create_body(BodyDesc2d::dynamic_at(Vec2::new(-0.3, 0.0)))
+        .unwrap();
+    let b = world
+        .create_body(BodyDesc2d::dynamic_at(Vec2::new(0.3, 0.0)))
+        .unwrap();
+    world
+        .attach_shape(a, ShapeDesc2d::new(rect(0.5, 0.5)))
+        .unwrap();
+    world
+        .attach_shape(b, ShapeDesc2d::new(rect(0.5, 0.5)))
+        .unwrap();
+
+    // Start with collide_connected = false: overlapping jointed boxes must NOT separate or contact.
+    let mut jd = JointDesc2d::distance(a, b, Vec2::ZERO, Vec2::ZERO, 0.6);
+    jd.hertz = 2.0;
+    jd.damping_ratio = 0.5;
+    jd.collide_connected = false;
+    let joint = world.create_joint(jd).unwrap();
+
+    for _ in 0..10 {
+        world.step_default(DT).unwrap();
+        assert!(
+            world.events().contacts.is_empty(),
+            "collide_connected=false must suppress contacts"
+        );
+    }
+    let sep_suppressed =
+        abs_f32(world.body_transform(b).unwrap().p.x - world.body_transform(a).unwrap().p.x);
+    assert!(
+        sep_suppressed < 0.7,
+        "overlapping boxes should remain nested while collide_connected=false: sep={sep_suppressed}"
+    );
+
+    // Enable collide_connected at runtime: boxes must generate Begin contact and push apart.
+    world.set_joint_collide_connected(joint, true).unwrap();
+    assert!(world.joint_desc(joint).unwrap().collide_connected);
+    let mut saw_begin = false;
+    for _ in 0..20 {
+        world.step_default(DT).unwrap();
+        if world
+            .events()
+            .contacts
+            .iter()
+            .any(|e| e.kind == ContactEventKind::Begin)
+        {
+            saw_begin = true;
+        }
+    }
+    assert!(
+        saw_begin,
+        "Box2D #1046 (2D): enabling collide_connected failed to establish contact"
+    );
+    let sep_enabled =
+        abs_f32(world.body_transform(b).unwrap().p.x - world.body_transform(a).unwrap().p.x);
+    assert!(
+        sep_enabled > 0.9,
+        "Box2D #1046 (2D): enabling collide_connected failed to separate overlapping boxes: sep={sep_enabled}"
+    );
+
+    // Verify binary state round-trip preserves non_colliding_joint_count cleanly in both states,
+    // then flip back to false and confirm clean contact End + binary validity.
+    let mut bytes_true = Vec::new();
+    world.encode_binary_state(&mut bytes_true).unwrap();
+    let mut roundtrip = World2d::new();
+    roundtrip.decode_binary_state(&bytes_true).unwrap();
+    assert_eq!(
+        world.canonical_digest(DigestMode::ExactInternal).unwrap(),
+        roundtrip
+            .canonical_digest(DigestMode::ExactInternal)
+            .unwrap()
+    );
+
+    // Push them back into overlap, step once to guarantee live contact, then suppress again.
+    world
+        .set_body_transform(
+            a,
+            Transform2 {
+                p: Vec2::new(-0.3, 0.0),
+                q: Rot2::IDENTITY,
+            },
+        )
+        .unwrap();
+    world
+        .set_body_transform(
+            b,
+            Transform2 {
+                p: Vec2::new(0.3, 0.0),
+                q: Rot2::IDENTITY,
+            },
+        )
+        .unwrap();
+    world.step_default(DT).unwrap();
+    world.set_joint_collide_connected(joint, false).unwrap();
+    assert!(!world.joint_desc(joint).unwrap().collide_connected);
+    let mut saw_end = false;
+    for _ in 0..5 {
+        world.step_default(DT).unwrap();
+        if world
+            .events()
+            .contacts
+            .iter()
+            .any(|e| e.kind == ContactEventKind::End)
+        {
+            saw_end = true;
+        }
+    }
+    assert!(
+        saw_end,
+        "Box2D #1046 / Rapier #866 (2D): suppressing collide_connected failed to emit End"
+    );
+    let mut bytes_false = Vec::new();
+    world.encode_binary_state(&mut bytes_false).unwrap();
+    let mut roundtrip2 = World2d::new();
+    roundtrip2.decode_binary_state(&bytes_false).unwrap();
+    assert_eq!(
+        world.canonical_digest(DigestMode::ExactInternal).unwrap(),
+        roundtrip2
+            .canonical_digest(DigestMode::ExactInternal)
+            .unwrap()
+    );
+}

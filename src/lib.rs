@@ -26,6 +26,10 @@
 //! use baryx::d3::prelude::*;
 //! let mut world = World3d::new();
 //! let id = world.create_body(BodyDesc3d::dynamic_at(Vec3::Y))?;
+//! world.attach_shape(
+//!     id,
+//!     ShapeDesc3d::new(Shape3d::Sphere(Sphere3d::try_new(0.5)?)),
+//! )?;
 //! world.step(1.0 / 60.0)?;
 //! assert_eq!(world.moved_bodies()[0].body_id, id);
 //! # Ok(()) }

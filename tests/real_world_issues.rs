@@ -2,11 +2,13 @@
 //!
 //! Translates curated production bugs harvested from Box2D v3, Rapier (2D & 3D), JoltPhysics,
 //! Box3D, and Baryx cross-engine audits into permanent quantitative oracles:
-//! - `d2_issues`: 16 landed 2D studio regressions (rolling sink, joint-before-contact solve order,
+//! - `d2_issues`: 18 landed 2D studio regressions (rolling sink, joint-before-contact solve order,
 //!   empty/sensor-only gravity, sensor mass preservation, teleport+sleep contact retirement,
 //!   degenerate chain ghost caps, aligned-box 2-point stability, `f64` slender polygon inertia,
 //!   flat box sweep normals, shallow-angle capsules, slack `Distance` symmetry, ghost-free chains,
-//!   sensor Begin/End bookending, kinematic crushers, `CharacterVirtual2d`, disabled-body BVH).
+//!   sensor Begin/End bookending, kinematic crushers, `CharacterVirtual2d`, disabled-body BVH,
+//!   in-place `set_shape_material` zero-flicker conveyor/friction edits, and runtime
+//!   `set_joint_collide_connected` toggle & replay).
 //! - `d3_issues`: 27 landed 3D studio regressions (rolling sphere/capsule zero-sink, tiny `SymMat3`
 //!   PD & rotation, 200 m needle triangle vs Cylinder/TaperedCapsule, `ShapeCast` initial overlap &
 //!   degenerate tris, capsule inertia formula, joint CoM shift & wide SIMD offset-CoM, `HalfSpace`
@@ -21,10 +23,6 @@
 //!   CCD, dynamic ferry `VehicleController3d` coupling/sleep/removal, and native `SwingTwist`
 //!   stabilized `RagdollPool3d` drive/park/replay).
 //! - `immune_lockins`: 8 standalone lock-in tests guarding invariants across 2D & 3D.
-//!
-//! Pending `baryx-2d` API parity follow-up (Wave R2.2 landed these mutators on `World3d` only):
-//! - LC-04 (2D): `World2d::set_shape_material` in-place friction/conveyor edit with zero `End`/`Begin` flicker (`Box2D #872`)
-//! - LC-06 (2D): `World2d::set_joint_collide_connected` runtime toggle (`Box2D #1046`, `Rapier #866`)
 
 #![cfg(all(
     feature = "std",

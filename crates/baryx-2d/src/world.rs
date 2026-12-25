@@ -3243,6 +3243,32 @@ impl World2dF64 {
         self.inner.destroy_joint(joint_id)
     }
 
+    /// Updates shape friction, restitution, rolling resistance, and conveyor tangent speed in place
+    /// without retiring existing contacts.
+    #[inline]
+    pub fn set_shape_material(
+        &mut self,
+        id: ShapeId,
+        friction: f32,
+        restitution: f32,
+        rolling_resistance: f32,
+        tangent_speed: f32,
+    ) -> Result<(), PhysicsError> {
+        self.inner
+            .set_shape_material(id, friction, restitution, rolling_resistance, tangent_speed)
+    }
+
+    /// Toggles endpoint collision suppression on a live joint without destroying it.
+    #[inline]
+    pub fn set_joint_collide_connected(
+        &mut self,
+        id: JointId,
+        collide_connected: bool,
+    ) -> Result<(), PhysicsError> {
+        self.inner
+            .set_joint_collide_connected(id, collide_connected)
+    }
+
     /// Teleports `body_id` to an authoritative `f64` world transform.
     pub fn set_body_transform_f64(
         &mut self,
