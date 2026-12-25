@@ -1,5 +1,9 @@
 use super::*;
-pub(super) fn encode_stream<P: WorldPos3>(w: &mut BinaryWriter<'_>, s: &State<P>) -> Res {
+pub(super) fn encode_stream<P: WorldPos3>(
+    w: &mut BinaryWriter<'_>,
+    s: &State<P>,
+    table: &mut ShapeTable,
+) -> Res {
     w.u64(s.queue.len() as u64)?;
     for op in &s.queue {
         let (order, blob) = op.binary_parts();
@@ -10,7 +14,7 @@ pub(super) fn encode_stream<P: WorldPos3>(w: &mut BinaryWriter<'_>, s: &State<P>
         if let Some(b) = blob {
             let (o, sh) = b.binary_parts();
             d3w(w, o)?;
-            encode_shape(w, sh)?;
+            table.write(w, sh)?;
         }
     }
     w.u8(s.watermark.is_some() as u8)?;
@@ -46,7 +50,7 @@ pub(super) fn encode_stream<P: WorldPos3>(w: &mut BinaryWriter<'_>, s: &State<P>
             w.u64(*rev)?;
             let (o, sh) = b.binary_parts();
             d3w(w, o)?;
-            encode_shape(w, sh)?;
+            table.write(w, sh)?;
         }
     }
     Ok(())
@@ -55,6 +59,7 @@ pub(super) fn decode_stream<P: WorldPos3>(
     r: &mut BinaryReader<'_>,
     l: BinaryLimits,
     s: &mut State<P>,
+    table: &[Shape3d],
 ) -> Res {
     let qn = records(r, l.max_shapes, 25)?;
     let mut queue = vec_reserve(qn)?;
@@ -62,7 +67,7 @@ pub(super) fn decode_stream<P: WorldPos3>(
         let order = (r.u64()?, r.u64()?, r.u64()?);
         let blob = if flag(r)? {
             let o = d3r(r)?;
-            let shape = decode_shape(r, l)?;
+            let shape = read_ref(r, l, table)?;
             Some(StaticChunkBlob3d::binary_new(o, shape)?)
         } else {
             None
@@ -116,7 +121,7 @@ pub(super) fn decode_stream<P: WorldPos3>(
             let k = r.u64()?;
             let rev = r.u64()?;
             let so = d3r(r)?;
-            let sh = decode_shape(r, l)?;
+            let sh = read_ref(r, l, table)?;
             Some((k, rev, StaticChunkBlob3d::binary_new(so, sh)?))
         } else {
             None

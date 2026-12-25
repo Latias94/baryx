@@ -123,7 +123,7 @@ fn predicted_motion_respects_mobility_locks_and_point_arms() {
     desc.locked_axes = LockedAxes3d(1);
     desc.linear_velocity = Vec3::Y;
     desc.angular_velocity = Vec3::Z * 2.;
-    let id = w.create_body(desc).unwrap();
+    let (id, _) = add(&mut w, desc, ball());
     let ground = floor(&mut w);
     let view = w.sync_queries().unwrap();
     let before = digest(&view);

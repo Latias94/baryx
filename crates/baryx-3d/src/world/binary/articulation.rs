@@ -204,33 +204,13 @@ fn read_tree(r: &mut BinaryReader<'_>, remaining: &mut usize) -> Res<Articulatio
             damping: dynamics.damping,
             friction: dynamics.friction,
         };
-        if i > 0 || n == 6 {
-            inertia.inverse(6)?;
-            art::link_min_inertia_at_com(&link)?;
-        }
-        let expected_x = if i == 0 {
-            SpatialMat6::default()
-        } else {
-            let mut local = rest;
-            match joint {
-                Joint::Fixed => (),
-                Joint::Revolute { axis, .. } => {
-                    local.q = rotation(local.q * Quat::from_axis_angle(axis, coords.position))?;
-                }
-                Joint::Prismatic { axis, .. } => {
-                    let p = local.transform_point(axis * coords.position);
-                    if !p.is_finite() {
-                        return Err(PhysicsError::NonFinite);
-                    }
-                    local.p = p.flush_subnormal();
-                }
-                Joint::Spherical { .. } => {
-                    local.q = rotation(local.q * coords.orientation)?;
-                }
-            }
-            SpatialMat6::x(local)
+        let state = art::State {
+            joint: coords,
+            world,
+            x,
+            v,
         };
-        check(x.0 == expected_x.0)?;
+        link.verify_state(state, if i == 0 { None } else { Some(t.states[parent]) })?;
         links.push(link);
         t.states.push(art::State {
             joint: coords,
@@ -240,6 +220,9 @@ fn read_tree(r: &mut BinaryReader<'_>, remaining: &mut usize) -> Res<Articulatio
         });
     }
     t.links = Arc::new(links);
+    let bounds = (t.max_mass, t.min_mass_moment);
+    t.recompute_mass_bounds()?;
+    check(bounds == (t.max_mass, t.min_mass_moment))?;
     t.reset_binary_scratch();
     Ok(t)
 }
@@ -250,7 +233,12 @@ impl<P: WorldPos3> Trees<P> {
     pub(in crate::world) fn has_collider(&self, id: ShapeId) -> bool {
         self.shape_ids.is_valid(id.index, !id.generation)
     }
-    pub(in crate::world) fn encode(&self, w: &mut BinaryWriter<'_>, pass: &hooks::Passage) -> Res {
+    pub(in crate::world) fn encode(
+        &self,
+        w: &mut BinaryWriter<'_>,
+        pass: &hooks::Passage,
+        table: &mut ShapeTable,
+    ) -> Res {
         pool(w, &self.ids)?;
         pool(w, &self.shape_ids)?;
         w.u64(self.entries.len() as u64)?;
@@ -265,7 +253,7 @@ impl<P: WorldPos3> Trees<P> {
             for c in e.shapes.iter() {
                 w.u64(c.id.raw())?;
                 w.u64(c.link as u64)?;
-                encode_desc(w, &c.desc)?;
+                encode_desc(w, &c.desc, table)?;
             }
         }
         w.u64(self.cache.len() as u64)?;
@@ -296,6 +284,7 @@ impl<P: WorldPos3> Trees<P> {
         r: &mut BinaryReader<'_>,
         l: BinaryLimits,
         s: &mut State<P>,
+        table: &[Shape3d],
     ) -> Res {
         let mut t = Self {
             ids: pool_read(r, l.max_bodies)?,
@@ -319,7 +308,7 @@ impl<P: WorldPos3> Trees<P> {
                 let id = shape_id(r)?;
                 let link = usize::try_from(r.u64()?).map_err(|_| BAD)?;
                 check(t.has_collider(id) && seen.insert(id) && link < tree.link_count())?;
-                let desc = decode_desc(r, l)?;
+                let desc = decode_desc(r, l, table)?;
                 validate_shape(&mut desc.clone(), BodyType::Dynamic)?;
                 check(!desc.is_sensor)?;
                 shapes.push(Collider { id, link, desc });

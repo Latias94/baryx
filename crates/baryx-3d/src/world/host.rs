@@ -151,8 +151,8 @@ impl<P: WorldPos3> World3dCore<P> {
         self.dynamic_slot(id)?;
         let s = self.movable(id)?;
         let b = self.s.sim_mut(s);
-        b.linear_damping = linear;
-        b.angular_damping = angular;
+        b.linear_damping = flush_subnormal_f32(linear);
+        b.angular_damping = flush_subnormal_f32(angular);
         Ok(())
     }
     /// Set the body's gravity multiplier and wake its sleeping component.
@@ -210,15 +210,20 @@ impl<P: WorldPos3> World3dCore<P> {
         check(
             mass > 0.
                 && (1. / mass).is_finite()
-                && inertia.xx > 0.
-                && inertia.xx * inertia.yy > inertia.xy * inertia.xy
+                && inertia.is_positive_definite_f64()
                 && inv.zz > 0.
                 && finite_tensor(inv),
         )?;
         finite(self.shifted_velocity(s, center).is_finite())?;
         self.invalidate(id, None)?;
         let s = self.s.slot(id)?;
-        self.commit_mass(s, (center, 1. / mass, inertia));
+        let value = (center, 1. / mass, inertia);
+        let table = &mut Arc::make_mut(&mut self.s.ids).overrides;
+        match table.binary_search_by_key(&id, |x| x.0) {
+            Ok(i) => table[i].1 = value,
+            Err(i) => table.insert(i, (id, value)),
+        }
+        self.commit_mass(s, value);
         self.proxies(s, true)
     }
     /// Park an entire connected dynamic component immediately, or wake its sleeping set.
@@ -230,28 +235,18 @@ impl<P: WorldPos3> World3dCore<P> {
         if slot.set_index >= FIRST_SLEEPING_SET {
             return Ok(());
         }
-        let s = &self.s;
-        let edges = || {
-            s.contacts
-                .live_pairs()
-                .filter(|p| p.sensor.is_none())
-                .map(|p| (p.bodies[0].index, p.bodies[1].index))
-                .chain(
-                    s.links
-                        .iter()
-                        .map(|j| (j.desc.body_a.index, j.desc.body_b.index)),
-                )
-                .chain(s.custom.edges(s))
-        };
-        while self.islands.next_split().is_some() {
-            self.islands.split_one_island(edges());
-        }
-        for (a, b) in edges() {
-            self.islands.link_bodies(a, b);
-        }
-        let root = self.islands.island_of(id.index).ok_or(BAD)?;
+        self.sleep_components()?;
+        let graph = &self.broad.sleep_graph;
+        let root = graph.island_of(id.index).ok_or(BAD)?;
         let mut members = Vec::new();
-        self.islands.visit_bodies(root, |i| members.push(i));
+        graph.visit_bodies(root, |i| members.push(i));
+        check(
+            !self
+                .s
+                .custom
+                .sleep_preventing_bodies()
+                .any(|b| graph.island_of(b.index) == Some(root)),
+        )?;
         for &i in &members {
             let s = *self.s.slots.get(i as usize).ok_or(BAD)?;
             check(s.body_type() == BodyType::Dynamic && s.flags() & body_flags::ENABLE_SLEEP != 0)?;

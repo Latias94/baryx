@@ -630,6 +630,92 @@ pub(crate) struct State {
     pub(crate) x: SpatialMat6,
     pub(crate) v: SpatialVec6,
 }
+
+impl Link {
+    fn configure_motion(&mut self) {
+        let link = self;
+        match link.joint {
+            Fixed => (),
+            Revolute { axis, .. } | Prismatic { axis, .. } => {
+                link.n = 1;
+                let angular = matches!(link.joint, Revolute { .. });
+                link.st.0[0] = SpatialVec6 {
+                    angular: if angular { axis } else { Vec3::ZERO },
+                    linear: if angular { Vec3::ZERO } else { axis },
+                }
+                .wide();
+            }
+            Spherical { .. } => {
+                link.n = 3;
+                for (i, row) in link.st.0.iter_mut().enumerate().take(3) {
+                    row[i] = 1.;
+                }
+            }
+        }
+    }
+    pub(crate) fn verify_state(&self, state: State, parent: Option<State>) -> Checked<()> {
+        let mut expected = Link {
+            joint: self.joint,
+            ..Link::default()
+        };
+        expected.configure_motion();
+        if parent.is_none() && self.n == 6 {
+            expected.n = 6;
+            for (i, row) in expected.st.0.iter_mut().enumerate().take(6) {
+                row[i] = 1.;
+            }
+        }
+        if expected.n != self.n || expected.st.0 != self.st.0 {
+            return Err(INVALID);
+        }
+        if let Some(p) = parent {
+            let mut fk = state;
+            fk.refresh(self, p)?;
+            // Recentring translates world positions independently.
+            let scale = 1. + p.world.p.length() + self.rest.p.length() + state.world.p.length();
+            let error = (fk.world.p - state.world.p).length();
+            if fk.x.0 != state.x.0
+                || fk.world.q != state.world.q
+                || !error.is_finite()
+                || error > 16. * f32::EPSILON * scale
+                || fk.v != state.v
+            {
+                return Err(INVALID);
+            }
+        } else {
+            if state.x.0 != SpatialMat6::default().0 {
+                return Err(INVALID);
+            }
+            if self.n == 0 {
+                return if self.inertia.0 == SpatialMat6::default().0
+                    && state.v == SpatialVec6::default()
+                {
+                    Ok(())
+                } else {
+                    Err(INVALID)
+                };
+            }
+        }
+        // Symmetric elimination with strictly positive pivots.
+        let mut m = self.inertia.0;
+        for k in 0..6 {
+            if !m[k][k].is_finite() || m[k][k] <= 0. {
+                return Err(INVALID);
+            }
+            for i in k + 1..6 {
+                if self.inertia.0[i][k] != self.inertia.0[k][i] {
+                    return Err(INVALID);
+                }
+                for j in k + 1..6 {
+                    m[i][j] -= m[i][k] / m[k][k] * m[k][j];
+                }
+            }
+        }
+        self.inertia.inverse(6)?;
+        link_min_inertia_at_com(self)?;
+        Ok(())
+    }
+}
 impl State {
     fn point_velocity(self, p: Vec3, v: SpatialVec6) -> Checked<Vec3> {
         let w = v.rotate(self.world.q);
@@ -999,24 +1085,7 @@ impl ArticulationTree {
             friction: dynamics.friction,
             ..Link::default()
         };
-        match joint {
-            Fixed => (),
-            Revolute { axis, .. } | Prismatic { axis, .. } => {
-                link.n = 1;
-                let angular = matches!(joint, Revolute { .. });
-                link.st.0[0] = SpatialVec6 {
-                    angular: if angular { axis } else { Vec3::ZERO },
-                    linear: if angular { Vec3::ZERO } else { axis },
-                }
-                .wide();
-            }
-            Spherical { .. } => {
-                link.n = 3;
-                for (i, row) in link.st.0.iter_mut().enumerate().take(3) {
-                    row[i] = 1.;
-                }
-            }
-        }
+        link.configure_motion();
         let mut state = State {
             joint: initial,
             ..State::default()
@@ -1077,7 +1146,7 @@ impl ArticulationTree {
         self.ab_cache_valid = false;
         self.recompute_mass_bounds()
     }
-    fn recompute_mass_bounds(&mut self) -> Checked<()> {
+    pub(crate) fn recompute_mass_bounds(&mut self) -> Checked<()> {
         let mut max_mass = 0.0f64;
         let mut min_mass_moment = f64::MAX;
         for l in self.links.iter().skip(1) {

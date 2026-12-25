@@ -127,6 +127,7 @@ impl Custom {
         Ok(Self {
             next,
             blocks,
+            spare: Vec::new(),
             order: Vec::new(),
         })
     }

@@ -13,6 +13,7 @@ use baryx_core::{
 use foundation::{bvh::*, cow::*, hash::*, id::IdPool, math::*, simd::*};
 use geom::Manifold3d;
 mod buoyancy;
+mod sensors;
 pub use buoyancy::*;
 mod commands;
 pub use commands::*;
@@ -110,6 +111,7 @@ struct Ids {
     // Shared by State::copy_to along with the shape allocator.
     planes: Vec<ShapeId>,
     compounds: compound::Bindings,
+    overrides: Vec<(BodyId, (Vec3, f32, SymMat3))>,
     body: IdPool,
     shape: IdPool,
     joint: IdPool,
@@ -176,6 +178,7 @@ struct State<P> {
     links: Vec<Link>,
     contacts: Contacts,
     pending: PendingEvents,
+    sensors: sensors::SensorTable,
 }
 impl<P: WorldPos3> State<P> {
     fn editable(&self, id: BodyId) -> Res<BodySlot> {
@@ -261,12 +264,14 @@ struct Pools<P> {
     writes: Vec<Option<(BodySim3d<P>, BodyState3d, u8)>>,
     plan: WritePlan,
     cow: CowPools,
+    spare_cow: Option<CowPools>,
     cow_undo: Option<CowPoolUndo>,
     sleep: Vec<Arc<SleepingIslandSlab3d<P>>>,
     freezing: Vec<Arc<SleepingIslandSlab3d<P>>>,
 }
 #[derive(Default)]
 struct CowPools {
+    budget: usize,
     widths: (usize, usize, usize),
     body: CowPagePool<BodySlot, 256>,
     shape: CowPagePool<ShapeSlot3d, 256>,
@@ -276,6 +281,7 @@ struct CowPools {
 struct CowPoolUndo {
     original: Option<CowPools>,
 }
+type OwnerCheck = fn(&[u8], &dyn Fn(BodyId) -> bool) -> Res;
 /// Shared implementation for the two supported position types.
 pub struct World3dCore<P: WorldPos3> {
     s: State<P>,
@@ -292,6 +298,7 @@ pub struct World3dCore<P: WorldPos3> {
     events: StepEvents,
     log: DeterminismLog,
     extensions: Vec<Box<dyn WorldExtension + Send + Sync>>,
+    owner_checks: Vec<Option<OwnerCheck>>,
     session: StepSession,
     solver: solver::Scratch<P>,
     profile: StepProfile3d,
@@ -333,6 +340,7 @@ impl<P: WorldPos3> Default for World3dCore<P> {
             events: Default::default(),
             log: Default::default(),
             extensions: Vec::new(),
+            owner_checks: Vec::new(),
             session: StepSession::default(),
             solver: Default::default(),
             profile: Default::default(),
@@ -623,8 +631,8 @@ impl<P: WorldPos3> World3dCore<P> {
                 position: d.position,
                 rotation,
                 gravity_scale: d.gravity_scale,
-                linear_damping: d.linear_damping,
-                angular_damping: d.angular_damping,
+                linear_damping: flush_subnormal_f32(d.linear_damping),
+                angular_damping: flush_subnormal_f32(d.angular_damping),
                 steps: d.extra_substeps,
                 iters: d.extra_solver_iterations,
                 ..Default::default()
@@ -671,8 +679,10 @@ impl<P: WorldPos3> World3dCore<P> {
         let keep = if let Some(p) = p {
             if let Some(bounds) = bounds
                 && tree.proxy(p).is_some_and(|old| old.filter == filter)
-                && tree.try_update_proxy(p, bounds, Vec3::ZERO)?
             {
+                if !tree.try_update_proxy(p, bounds, Vec3::ZERO)? {
+                    tree.mark_proxy_moved(p)?;
+                }
                 true
             } else {
                 tree.remove_proxy(p);
@@ -743,11 +753,15 @@ impl<P: WorldPos3> World3dCore<P> {
             if d.shape.is_concave() {
                 return Err(PhysicsError::ConcaveDynamicBody);
             }
+            if d.is_sensor && d.density == 0. {
+                return Ok(());
+            }
             let props = d.shape.compute_mass_properties(d.density);
             finite(
                 props.mass.is_finite() && finite_tensor(props.inertia) && props.center.is_finite(),
             )?;
             check(props.mass > 0. && props.inv_mass.is_finite())?;
+
             if d.is_sensor {
                 return Ok(());
             }
@@ -819,6 +833,11 @@ impl<P: WorldPos3> World3dCore<P> {
             s.locked_axes().0,
         )
     }
+    fn clear_mass_override(&mut self, id: BodyId) {
+        if let Ok(i) = self.s.ids.overrides.binary_search_by_key(&id, |x| x.0) {
+            Arc::make_mut(&mut self.s.ids).overrides.remove(i);
+        }
+    }
     fn commit_mass(&mut self, s: BodySlot, mass: (Vec3, f32, SymMat3)) {
         if s.body_type() == BodyType::Dynamic
             && s.set_index == SET_AWAKE
@@ -880,6 +899,13 @@ impl<P: WorldPos3> World3dCore<P> {
         let mass = self.proposed_mass(s, s.body_type(), None, Some(&d))?;
         if standalone && s.set_index == SET_STATIC {
             self.plan_static_shape(*self.s.sim(s), &d)?;
+            // Building an initial scene must preserve explicitly parked bodies
+            // regardless of whether the floor or the stack was inserted first.
+            if self.s.tick == 0 && !matches!(d.shape, Shape3d::HalfSpace(_)) {
+                self.broad
+                    .static_wakes
+                    .retain(|id| self.s.slot(*id).is_ok_and(|s| self.s.sim(s).sleep > 0.));
+            }
         }
         self.preflight_attach(owner)?;
         if standalone && s.set_index == SET_STATIC {
@@ -904,6 +930,8 @@ impl<P: WorldPos3> World3dCore<P> {
         if self.proxies_by_shape.len() <= i as usize {
             self.proxies_by_shape.resize(i as usize + 1, None);
         }
+        self.clear_mass_override(owner);
+        self.s.sensors.register(id, d.is_sensor);
         let next = self.s.sim(s).head;
         *self.shape_mut(id)? = ShapeSlot3d {
             sqrt_friction: sqrt_f32(d.friction),
@@ -957,6 +985,8 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         self.s.passage.detach(id, owner);
         Arc::make_mut(&mut self.s.ids).compounds.detach(owner, id);
+        self.clear_mass_override(owner);
+        self.s.sensors.register(id, false);
         *self.shape_mut(id)? = Default::default();
         Arc::make_mut(&mut self.s.ids)
             .shape
@@ -979,6 +1009,8 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         self.preflight_body(owner)?;
         self.invalidate(owner, Some(id))?;
+        self.clear_mass_override(owner);
+        self.s.sensors.register(id, d.is_sensor);
         let slot = self.shape_mut(id)?;
         slot.sqrt_friction = sqrt_f32(d.friction);
         slot.desc = Some(d);
@@ -1023,12 +1055,23 @@ impl<P: WorldPos3> World3dCore<P> {
         twist: f32,
         rolling: f32,
     ) -> Res {
-        self.edit(id, |d| {
-            d.friction = friction;
-            d.restitution = restitution;
-            d.twist_resistance = twist;
-            d.rolling_resistance = rolling
-        })
+        let shape = self.s.shape(id)?;
+        let owner = shape.owner;
+        let mut d = shape.data().clone();
+        d.friction = friction;
+        d.restitution = restitution;
+        d.twist_resistance = twist;
+        d.rolling_resistance = rolling;
+        validate_shape(&mut d, self.s.editable(owner)?.body_type())?;
+        self.preflight_body(owner)?;
+        self.plan_dependents(owner)?;
+        self.wake_body(owner)?;
+        self.wake_dependents(owner)?;
+        let sh = self.shape_mut(id)?;
+        sh.sqrt_friction = sqrt_f32(friction);
+        sh.desc = Some(d);
+        self.solver.invalidate_plan();
+        Ok(())
     }
     /// Set volumetric density and recompute inertia.
     pub fn set_shape_density(&mut self, id: ShapeId, v: f32) -> Res {
@@ -1104,6 +1147,7 @@ impl<P: WorldPos3> World3dCore<P> {
             self.dirty = true;
             self.broad.cold_changed |= !awake;
             self.s.register_plane(sh, false);
+            self.s.sensors.register(sh, false);
             self.s.passage.detach(sh, id);
             *self.shape_mut(sh)? = Default::default();
             Arc::make_mut(&mut self.s.ids)
@@ -1128,6 +1172,9 @@ impl<P: WorldPos3> World3dCore<P> {
             self.s.pending_moves.remove(i);
         }
         self.s.ignored.retire(id);
+        Arc::make_mut(&mut self.s.ids)
+            .overrides
+            .retain(|x| x.0 != id);
         Arc::make_mut(&mut self.s.ids).compounds.retire(id);
         self.s.custom.remove_body(id, &mut self.islands);
         self.s.passage.remove_body(id);
@@ -1150,7 +1197,21 @@ impl<P: WorldPos3> World3dCore<P> {
                 cursor = sh.next;
             }
         }
-        let mass = self.proposed_mass(s, ty, None, None)?;
+        let mass = if ty == s.body_type() {
+            None
+        } else {
+            let calculated = self.proposed_mass(s, ty, None, None)?;
+            Some(if ty == BodyType::Dynamic {
+                self.s
+                    .ids
+                    .overrides
+                    .iter()
+                    .find(|x| x.0 == id)
+                    .map_or(calculated, |x| x.1)
+            } else {
+                calculated
+            })
+        };
         if enabled && ty == BodyType::Static {
             self.plan_static_body(*b)?;
         }
@@ -1177,7 +1238,9 @@ impl<P: WorldPos3> World3dCore<P> {
         s.set_body_type(ty);
         self.put(s, b, st)?;
         let s = self.s.slot(id)?;
-        self.commit_mass(s, mass);
+        if let Some(mass) = mass {
+            self.commit_mass(s, mass);
+        }
         if s.set_index == SET_STATIC {
             self.commit_wakes()?;
         }
@@ -1328,8 +1391,8 @@ impl<P: WorldPos3> World3dCore<P> {
             let l = st.lin_vel + product(v, r.inv_mass);
             let a = st.ang_vel + r.inv_i.mul_vec3(torque);
             finite(l.is_finite() && a.is_finite())?;
-            st.lin_vel = l;
-            st.ang_vel = a;
+            st.lin_vel = l.flush_subnormal();
+            st.ang_vel = a.flush_subnormal();
         } else {
             finite((b.force + v).is_finite() && (b.torque + torque).is_finite())?;
             b.force += v;
@@ -1439,7 +1502,16 @@ impl<P: WorldPos3> World3dCore<P> {
     /// Toggle endpoint collision suppression.
     pub fn set_joint_collide_connected(&mut self, id: JointId, v: bool) -> Res {
         let i = self.joint_index(id)?;
-        self.s.links[i].desc.collide_connected = v;
+        let d = self.s.links[i].desc;
+        if d.collide_connected != v {
+            self.preflight_wake(d.body_a)?;
+            self.preflight_wake(d.body_b)?;
+            self.wake_body(d.body_a)?;
+            self.wake_body(d.body_b)?;
+            self.s.links[i].desc.collide_connected = v;
+            self.broad.relink = true;
+            self.solver.invalidate_plan();
+        }
         Ok(())
     }
     /// Step synchronously on the calling thread.
@@ -1598,6 +1670,7 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         self.refresh_passage()?;
         self.s.pending.finish(&mut self.events);
+        self.s.sensors.publish_passes(&mut self.events);
         self.epoch = self.epoch.wrapping_add(1);
         self.s.tick = self.s.tick.wrapping_add(1);
         self.epoch_kind = QueryEpoch3d::Committed;
@@ -1711,13 +1784,13 @@ fn validate_shape(d: &mut ShapeDesc3d, ty: BodyType) -> Res {
             .all(|x| x.is_finite()),
     )?;
     check(
-        d.density > 0.0
+        (d.density > 0.0 || (d.is_sensor && d.density == 0.))
             && (0.0..=1.0).contains(&d.restitution)
             && d.friction >= 0.0
             && d.rolling_resistance >= 0.0
             && d.twist_resistance >= 0.0,
     )?;
-    if ty == BodyType::Dynamic {
+    if ty == BodyType::Dynamic && !d.is_sensor {
         let m = d.shape.compute_mass_properties(d.density);
         finite(finite_tensor(m.inertia) && m.mass.is_finite() && m.center.is_finite())?;
         check(m.mass > 0.0 && (1.0 / m.mass).is_finite())?;

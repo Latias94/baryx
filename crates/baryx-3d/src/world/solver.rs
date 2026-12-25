@@ -2526,7 +2526,8 @@ impl<P: WorldPos3> World3dCore<P> {
         let mut r = Budget {
             bits,
             h,
-            linear: self.s.gravity * b.gravity_scale + product(b.force, rigid.inv_mass),
+            linear: self.s.gravity * (if b.inv_mass > 0. { b.gravity_scale } else { 0. })
+                + product(b.force, rigid.inv_mass),
             angular: rigid.inv_i.mul_vec3(b.torque),
             ..Default::default()
         };
@@ -2553,7 +2554,8 @@ impl<P: WorldPos3> World3dCore<P> {
         let steps = cfg.substeps + cfg.extra_substeps.max(b.steps);
         let mut r = Budget {
             h: dt / steps as f32,
-            linear: self.s.gravity * b.gravity_scale + Vec3::ZERO,
+            linear: self.s.gravity * (if b.inv_mass > 0. { b.gravity_scale } else { 0. })
+                + Vec3::ZERO,
             bits: slot.locked_axes().0,
             kinematic: slot.body_type() == BodyType::Kinematic,
             bullet: slot.flags() & body_flags::IS_BULLET != 0,
@@ -4680,6 +4682,10 @@ impl<const W: usize, D: Rows<W>> Storage<W, D> {
                                 .data()
                                 .enable_hit_events)
                     {
+                        if !s.contacts.pairs[k].touching {
+                            s.contacts.pairs[k].touching = true;
+                            s.contacts.pairs[k].event(events, ContactEventKind::Begin);
+                        }
                         s.contacts.pairs[k].event(
                             events,
                             ContactEventKind::Hit {
@@ -5928,11 +5934,12 @@ impl<P: WorldPos3> World3dCore<P> {
         };
         self.profile.splits = 0;
         while g.next_split().is_some() {
-            g.split_one_island(edges());
+            g.split_one_island([]);
+            self.broad.relink = true;
             self.profile.splits += 1;
         }
-        // Splits replay surviving edges internally. New endpoints, wake,
-        // restore and new constraints require a fresh ordered linking pass.
+        // Expand every dirty component first. Replay the surviving edges once
+        // for the whole batch, including newly created or woken endpoints.
         self.profile.links = 0;
         if ::core::mem::take(&mut self.broad.relink) {
             for (a, b) in edges() {
@@ -5992,7 +5999,10 @@ impl<P: WorldPos3> World3dCore<P> {
         for (k, l) in s.links.iter().enumerate() {
             let d = l.desc;
             let [a, b] = topology.joints[k].slots;
-            if a.set_index >= SET_DISABLED || b.set_index >= SET_DISABLED {
+            if a.set_index >= SET_DISABLED
+                || b.set_index >= SET_DISABLED
+                || (a.body_type() != BodyType::Dynamic && b.body_type() != BodyType::Dynamic)
+            {
                 continue;
             }
             let (ids, n) = owners(a, b);
@@ -6154,7 +6164,8 @@ impl<P: WorldPos3> World3dCore<P> {
                             h,
                             steps,
                             iters: y + 1,
-                            linear: gravity * b.gravity_scale + product(b.force, inv_mass),
+                            linear: gravity * (if b.inv_mass > 0. { b.gravity_scale } else { 0. })
+                                + product(b.force, inv_mass),
                             angular: inv_i.mul_vec3(b.torque),
                             inv_i,
                             local_inv_i,
@@ -6246,7 +6257,8 @@ impl<P: WorldPos3> World3dCore<P> {
                     h,
                     steps,
                     iters: y + 1,
-                    linear: gravity * b.gravity_scale + product(b.force, inv_mass),
+                    linear: gravity * (if b.inv_mass > 0. { b.gravity_scale } else { 0. })
+                        + product(b.force, inv_mass),
                     angular: inv_i.mul_vec3(b.torque),
                     inv_i,
                     local_inv_i,

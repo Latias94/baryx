@@ -26,9 +26,15 @@ pub(super) struct CcdScratch {
     hits: Vec<Res<Option<SweepHit>>>,
     order: BinaryHeap<Reverse<SweepOrder>>,
     clamped: Vec<bool>,
+    solid_time: Vec<f32>,
+    moving_sensors: Vec<ShapeId>,
+    sensor_candidates: Vec<ShapeId>,
+    versions: Vec<u32>,
+    pushes: Vec<Option<SweepHit>>,
     passed: Vec<(ShapeId, ShapeId)>,
     carried_bodies: Vec<bool>,
     carried: Vec<(ShapeId, ShapeId)>,
+    before_projection: Vec<Vec3>,
     carried_moved: Vec<bool>,
     carried_next: Vec<bool>,
 }
@@ -106,15 +112,15 @@ fn swept_shape(
         if !sphere_at_pivot && rotation != q {
             let r = *radius
                 .get_or_insert_with(|| (base.min + arm).abs().max((base.max + arm).abs()).length());
-            let turn = rotation * q.conjugate();
-            let sin2 = Vec3::new(turn.x, turn.y, turn.z).length_squared();
+            let arc = rotation * q.conjugate();
+            let sin2 = Vec3::new(arc.x, arc.y, arc.z).length_squared();
             let offset = rotation.rotate(arm) - arm;
             local = shape.compute_aabb(Transform3 {
                 p: offset,
                 q: rotation * start,
             });
             pad = r * (sin2 + 8. * f32::EPSILON);
-            out.travel += 2. * r * sqrt_f32(sin2) + pad;
+            out.travel += r * turn(q, rotation).length();
         }
         let endpoint = Aabb3::new(local.min + next, local.max + next);
         let span = previous.union(endpoint);
@@ -144,7 +150,7 @@ impl MovingShapes {
         &mut self,
         s: &State<P>,
         solver: &Scratch<P>,
-        ordered: bool,
+        _ordered: bool,
         committed: Option<&Bvh4Tree3d>,
     ) -> Res {
         let awake = &s.sets.awake_set;
@@ -188,7 +194,7 @@ impl MovingShapes {
                 self.targets.push((id.index, swept.travel));
             }
         }
-        if !ordered && self.leaves.len() > LINEAR_TARGETS {
+        if self.leaves.len() > LINEAR_TARGETS {
             if committed.is_some_and(|tree| inflation.fits_tree(tree)) {
                 self.by_shape.clear();
                 self.by_shape.resize(s.shapes.len(), usize::MAX);
@@ -210,7 +216,7 @@ impl MovingShapes {
         area: Aabb3,
         filter: CollisionFilter,
         mode: SimdMode,
-        ordered: bool,
+        _ordered: bool,
         mut visit: impl FnMut(u32, f32),
     ) {
         let expanded = self.reuse.as_ref().map(|r| r.search_area(area));
@@ -223,7 +229,7 @@ impl MovingShapes {
                     visit(shape, self.targets[i].1);
                 }
             });
-        } else if expanded.is_none() && !ordered && self.leaves.len() > LINEAR_TARGETS {
+        } else if expanded.is_none() && self.leaves.len() > LINEAR_TARGETS {
             self.tree.query_aabb_with(area, filter, mode, |i| {
                 let (shape, travel) = self.targets[i as usize];
                 visit(shape, travel);
@@ -249,6 +255,9 @@ struct SweepScene<'a, P> {
     inactive: &'a Bvh4Tree3d,
     awake: &'a Bvh4Tree3d,
     moving: &'a MovingShapes,
+    versions: &'a [u32],
+    cutoffs: &'a [f32],
+    finals: &'a [BodyState3d],
     suppressed: &'a [(BodyId, BodyId)],
     filter: &'a dyn PureParallelContactFilter,
 }
@@ -275,6 +284,11 @@ struct SweepHit {
     lever: Vec3,
     normal: Vec3,
     bounce: f32,
+    friction: f32,
+    tangent_speed: f32,
+    target_version: u32,
+    #[cfg(feature = "articulation")]
+    link: Option<ArticulationLinkId>,
 }
 
 fn min_component(v: Vec3) -> f32 {
@@ -507,7 +521,12 @@ impl<P: WorldPos3> SweepScene<'_, P> {
             .map(|h| self.s.shape(h.key.1).map(|s| s.owner))
             .transpose()?;
         let ordered = effects.is_some();
-        if !bullet && d == Vec3::ZERO && self.moving.kinematics.is_none() {
+        if !bullet
+            && d == Vec3::ZERO
+            && v.delta_rot == Quat::IDENTITY
+            && path.is_empty()
+            && self.moving.kinematics.is_none()
+        {
             return Ok(None);
         }
         let mut next = b.head;
@@ -535,10 +554,6 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                     self.s.config.linear_slop,
                 ),
             );
-            let sweep_static = bullet || d.length_squared() >= thresh * thresh;
-            if !sweep_static && self.moving.kinematics.is_none() {
-                continue;
-            }
             let arm = b.rotation.rotate(da.local_transform.p - b.center);
             let end = [
                 push.map_or((d, v.delta_rot), |h| h.motion),
@@ -557,6 +572,12 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                     path
                 },
             );
+            let sweep_static = bullet
+                || d.length_squared() >= thresh * thresh
+                || (v.delta_rot != Quat::IDENTITY && swept.travel >= thresh);
+            if !sweep_static && self.moving.kinematics.is_none() {
+                continue;
+            }
             let area = Aabb3::from_f64_offset(swept.bounds, origin);
             let mode = self.s.config.simd_mode;
             let mut test = |i, travel: Option<f32>| {
@@ -571,8 +592,19 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                 }
                 let Ok(s) = self.s.slot(sh.owner) else { return };
                 let dc = sh.data();
+                let j = s.local_index as usize;
+                let version = if s.set_index == SET_AWAKE {
+                    self.versions.get(j).copied().unwrap_or(0)
+                } else {
+                    0
+                };
+                let target = self.s.state(s);
+                let stopped = (version != 0).then(|| (self.cutoffs[j], self.finals[j]));
+                // Sum of the pivot paths bounds relative translation and both
+                // angular arcs, even for opposing motion and full rotations.
+                let relative_sweep = swept.travel + travel.unwrap_or(0.);
                 if (!bullet && s.body_type() == BodyType::Dynamic)
-                    || (!bullet && dc.shape.is_concave() && d.length_squared() < w * w * 0.0625)
+                    || (!bullet && dc.shape.is_concave() && relative_sweep < thresh)
                     || dc.is_sensor
                     || !da.filter.matches(dc.filter)
                     || self.s.ignored.contains(b.id, sh.owner)
@@ -629,12 +661,11 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                         self.s
                             .shape(h.key.1)
                             .and_then(|p| self.s.slot(p.owner))
-                            .is_ok_and(|ps| ps.body_type() == BodyType::Dynamic)
+                            .is_ok_and(|ps| ps.body_type() != BodyType::Kinematic)
                     })
                 {
                     return;
                 }
-                let target = self.s.state(s);
                 if target.flags != 0 {
                     return;
                 }
@@ -654,12 +685,24 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                 let mut prev = push.map_or((Vec3::ZERO, Quat::IDENTITY), |h| h.motion);
                 let mut i = 1;
                 let mut j = 1;
+                let sample_target = |index, t| {
+                    if let Some((cut, final_state)) = stopped
+                        && t >= cut
+                    {
+                        return (final_state.delta_pos, final_state.delta_rot);
+                    }
+                    sample_path(target_path, index, t, target.delta_pos, target.delta_rot)
+                };
+                let mut cut = stopped.map_or(1., |x| x.0);
+                if cut <= t0 {
+                    cut = 1.;
+                }
                 let mut other_prev = (Vec3::ZERO, Quat::IDENTITY);
                 if push.is_some() && t0 < 1. {
                     while j < target_path.len() && j as f32 / target_path.len() as f32 <= t0 {
                         j += 1;
                     }
-                    other_prev = sample_path(target_path, j, t0, target.delta_pos);
+                    other_prev = sample_target(j, t0);
                 }
                 let mut grid = ::core::iter::from_fn(move || {
                     if i > path.len().max(1) || j > target_path.len().max(1) {
@@ -667,16 +710,19 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                     }
                     let a_end = i as f32 / path.len().max(1) as f32;
                     let b_end = j as f32 / target_path.len().max(1) as f32;
-                    let t1 = min_f32(a_end, b_end);
+                    let t1 = min_f32(cut, min_f32(a_end, b_end));
+                    if t1 == cut {
+                        cut = 1.;
+                    }
                     let pose = if let Some(h) = push {
                         (
                             h.motion.0 + h.carry * ((t1 - h.time) / (1. - h.time)),
                             h.motion.1,
                         )
                     } else {
-                        sample_path(path, i, t1, d)
+                        sample_path(path, i, t1, d, v.delta_rot)
                     };
-                    let other = sample_path(target_path, j, t1, target.delta_pos);
+                    let other = sample_target(j, t1);
                     if t1 == a_end {
                         i += 1;
                     }
@@ -746,7 +792,13 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                             let u = if hit.capped && bullet && s.body_type() != BodyType::Dynamic {
                                 hit.fraction
                             } else {
-                                let plane_query = matches!(dc.shape.baked(), Shape3d::HalfSpace(_))
+                                let plane_query = (matches!(
+                                    dc.shape.baked(),
+                                    Shape3d::HalfSpace(_)
+                                        | Shape3d::Box(_)
+                                        | Shape3d::TriMesh(_)
+                                        | Shape3d::HeightField(_)
+                                ) && target_spin == Vec3::ZERO)
                                     .then_some(Support {
                                         shape: &da.shape,
                                         arm,
@@ -781,7 +833,7 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                             (u, rb)
                         };
                         let time = t0 + (t1 - t0) * advance;
-                        let restitution = if let Some((h, cache)) =
+                        let material = if let Some((h, cache)) =
                             effects.as_mut().and_then(|e| e.hooks.as_mut())
                         {
                             let contact = SolverContact3d::new(
@@ -811,9 +863,9 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                             if !contact.enabled {
                                 return;
                             }
-                            contact.restitution
+                            contact
                         } else {
-                            max_f32(da.restitution, dc.restitution)
+                            SolverContact3d::new(a, c, hit.normal, hit.separation)
                         };
                         let key = (id, sh.id, hit.subshape);
                         if time < fraction
@@ -821,14 +873,27 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                 && best.as_ref().is_none_or(|old: &SweepHit| key < old.key))
                         {
                             fraction = time;
-                            let (mut motion, target_motion) = at(advance);
-                            if !bullet {
-                                motion.1 = v.delta_rot;
-                            }
+                            let (motion, target_motion) = at(advance);
                             // A prescribed target keeps moving. Sweep the remaining
                             // tangent too, so a support cannot pin an otherwise free body.
                             let mut target_carry = Vec3::ZERO;
-                            let carry = if s.body_type() == BodyType::Kinematic && !hit.capped {
+                            // A capped rotation must stop. Translation tangent to a
+                            // separating face of a fixed convex box remains safe.
+                            let planar_cap = hit.capped
+                                && !bullet
+                                && s.body_type() == BodyType::Static
+                                && matches!(
+                                    dc.shape.baked(),
+                                    Shape3d::Box(_) | Shape3d::HalfSpace(_)
+                                )
+                                && {
+                                    let n = tb.q.inv_rotate(hit.normal).abs();
+                                    max_f32(n.x, max_f32(n.y, n.z)) > 1. - 4. * f32::EPSILON
+                                };
+                            let carry = if s.body_type() != BodyType::Dynamic
+                                && (!hit.capped || planar_cap)
+                                && push.is_none()
+                            {
                                 let remaining = target.delta_pos - target_motion.0
                                     + (target.delta_rot * target_motion.1.conjugate())
                                         .rotate(support_arm)
@@ -843,6 +908,7 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                     free
                                 }
                             } else if s.body_type() == BodyType::Dynamic
+                                && version == 0
                                 && !hit.capped
                                 && push.is_none()
                                 && hit.normal.dot(motion.0 - target_motion.0).abs() <= budget
@@ -870,6 +936,9 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                 Vec3::ZERO
                             };
                             best = Some(SweepHit {
+                                target_version: version,
+                                #[cfg(feature = "articulation")]
+                                link: None,
                                 key,
                                 time,
                                 capped: hit.capped,
@@ -879,7 +948,9 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                 target_carry,
                                 target_lever,
                                 lever: r,
-                                bounce: restitution,
+                                bounce: material.restitution,
+                                friction: material.friction,
+                                tangent_speed: material.tangent_velocity,
                                 normal: -hit.normal,
                             });
                         }
@@ -951,6 +1022,115 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                 self.s
                     .chunks
                     .visit(area, da.filter, mode, |i| test(i, None));
+            }
+            #[cfg(feature = "articulation")]
+            if bullet && push.is_none() && !self.s.trees.is_empty() {
+                self.s
+                    .trees
+                    .ccd_links(area, origin, |link, sid, desc, tb| {
+                        let owner = link.0.body();
+                        if !da.filter.matches(desc.filter)
+                            || !self.filter.should_collide(
+                                id,
+                                b.id,
+                                da.user_data,
+                                sid,
+                                owner,
+                                desc.user_data,
+                            )
+                        {
+                            return Ok(());
+                        }
+                        let samples = if path.is_empty() { &end[1..] } else { path };
+                        let mut prev = (Vec3::ZERO, Quat::IDENTITY);
+                        for (k, &(p, q)) in samples.iter().enumerate() {
+                            let t = k as f32 / samples.len() as f32;
+                            if t >= fraction {
+                                break;
+                            }
+                            let r = prev.1.rotate(arm);
+                            let spin = turn(prev.1, q);
+                            let start = Transform3 {
+                                p: prev.0 + (r - arm),
+                                q: prev.1 * ta.q,
+                            };
+                            let mut result = None;
+                            geom::visit_pivot_hits_3d(
+                                &da.shape,
+                                start,
+                                p - prev.0,
+                                spin,
+                                r,
+                                &desc.shape,
+                                tb,
+                                Vec3::ZERO,
+                                Vec3::ZERO,
+                                min_f32(1., (fraction - t) * samples.len() as f32),
+                                mode,
+                                |h| {
+                                    if matches!(
+                                        h.status,
+                                        ShapeCastStatus::Hit | ShapeCastStatus::IterationCap
+                                    ) {
+                                        result = Some(h);
+                                    }
+                                },
+                            );
+                            if let Some(h) = result {
+                                let time = (k as f32 + h.fraction) / samples.len() as f32;
+                                let key = (id, sid, h.subshape);
+                                if time < fraction
+                                    || (time == fraction
+                                        && best.as_ref().is_none_or(|old| key < old.key))
+                                {
+                                    let normal = -h.contact_normal;
+                                    let mut edit = SolverContact3d {
+                                        shapes: [id, sid],
+                                        bodies: [b.id, owner],
+                                        articulation_links: [None, Some(link)],
+                                        normal,
+                                        separation: h.separation,
+                                        enabled: true,
+                                        latch_state: 0,
+                                        friction: sqrt_f32(da.friction) * sqrt_f32(desc.friction),
+                                        restitution: max_f32(da.restitution, desc.restitution),
+                                        tangent_velocity: da.tangent_speed - desc.tangent_speed,
+                                    };
+                                    if let Some((hook, cache)) =
+                                        effects.as_mut().and_then(|x| x.hooks.as_mut())
+                                    {
+                                        edit = cache.apply_link(*hook, edit, 0)?;
+                                    }
+                                    if edit.enabled {
+                                        fraction = time;
+                                        let motion = (
+                                            prev.0 + (p - prev.0) * h.fraction,
+                                            rotate_by(prev.1, spin, h.fraction),
+                                        );
+                                        best = Some(SweepHit {
+                                            time,
+                                            key,
+                                            motion,
+                                            normal,
+                                            link: Some(link),
+                                            target_version: 0,
+                                            capped: h.status == ShapeCastStatus::IterationCap,
+                                            lever: arm + h.witness_query - motion.0,
+                                            carry: Vec3::ZERO,
+                                            target_motion: (Vec3::ZERO, Quat::IDENTITY),
+                                            target_carry: Vec3::ZERO,
+                                            target_lever: Vec3::ZERO,
+                                            bounce: edit.restitution,
+                                            friction: edit.friction,
+                                            tangent_speed: edit.tangent_velocity,
+                                        });
+                                    }
+                                }
+                            }
+                            prev = (p, q);
+                        }
+                        Ok(())
+                    })?;
             }
         }
         error.map_or(Ok(best), Err)
@@ -1051,10 +1231,13 @@ impl SweepHit {
         if self.capped {
             return Ok(None);
         }
-        let t = other
-            .as_deref()
-            .copied()
-            .unwrap_or_else(|| s.state(target_slot));
+        let t = other.as_deref().copied().unwrap_or_else(|| {
+            if self.target_version != 0 {
+                BodyState3d::default()
+            } else {
+                s.state(target_slot)
+            }
+        });
         let n = self.normal;
         let speed = n.dot(
             v.lin_vel + v.ang_vel.cross(self.lever)
@@ -1063,7 +1246,7 @@ impl SweepHit {
         if speed <= 0. {
             return Ok(None);
         }
-        let response = |b: &BodySim3d<P>, slot: BodySlot, rotation: Quat, lever: Vec3| {
+        let response = |b: &BodySim3d<P>, slot: BodySlot, rotation: Quat, lever: Vec3, n: Vec3| {
             let rigid = BodySim3d {
                 rotation: rotation * b.rotation,
                 ..*b
@@ -1074,13 +1257,14 @@ impl SweepHit {
             let angular = rigid.inv_i.mul_vec3(torque);
             (linear, angular, n.dot(linear) + torque.dot(angular))
         };
-        let (linear, angular, ma) = response(b, slot, self.motion.1, self.lever);
+        let (linear, angular, ma) = response(b, slot, self.motion.1, self.lever, n);
         let (target_linear, target_angular, mb) = if other.is_some() {
             response(
                 s.sim(target_slot),
                 target_slot,
                 self.target_motion.1,
                 self.target_lever,
+                n,
             )
         } else {
             (Vec3::ZERO, Vec3::ZERO, 0.)
@@ -1096,10 +1280,39 @@ impl SweepHit {
         let threshold = s.config.restitution_threshold;
         let e = if speed > threshold { self.bounce } else { 0. };
         let impulse = (1.0 + e) * speed / mass;
-        let velocity = v.lin_vel - linear * impulse;
-        let spin = v.ang_vel - angular * impulse;
-        let target_velocity = t.lin_vel + target_linear * impulse;
-        let target_spin = t.ang_vel + target_angular * impulse;
+        let mut velocity = v.lin_vel - linear * impulse;
+        let mut spin = v.ang_vel - angular * impulse;
+        let mut target_velocity = t.lin_vel + target_linear * impulse;
+        let mut target_spin = t.ang_vel + target_angular * impulse;
+        if self.friction > 0. {
+            let slip = v.lin_vel + v.ang_vel.cross(self.lever)
+                - t.lin_vel
+                - t.ang_vel.cross(self.target_lever);
+            let tangent = (slip - n * n.dot(slip)).normalize_or_zero();
+            let (la, wa, ka) = response(b, slot, self.motion.1, self.lever, tangent);
+            let (lb, wb, kb) = if other.is_some() {
+                response(
+                    s.sim(target_slot),
+                    target_slot,
+                    self.target_motion.1,
+                    self.target_lever,
+                    tangent,
+                )
+            } else {
+                (Vec3::ZERO, Vec3::ZERO, 0.)
+            };
+            if ka + kb > 0. {
+                let cap = self.friction * impulse;
+                let jt = max_f32(
+                    -cap,
+                    min_f32(cap, (slip.dot(tangent) - self.tangent_speed) / (ka + kb)),
+                );
+                velocity -= la * jt;
+                spin -= wa * jt;
+                target_velocity += lb * jt;
+                target_spin += wb * jt;
+            }
+        }
         if !impulse.is_finite()
             || !velocity.is_finite()
             || !spin.is_finite()
@@ -1131,6 +1344,205 @@ impl SweepHit {
 }
 
 impl<P: WorldPos3> World3dCore<P> {
+    // The discrete table owns endpoint overlaps. Only publish complete passes
+    // through a sensor on the open interval preceding the first solid impact.
+    pub(super) fn sensor_sweeps(
+        &mut self,
+        filter: &dyn PureParallelContactFilter,
+        staged: bool,
+    ) -> Res {
+        if self.s.sensors.ids.is_empty() {
+            return Ok(());
+        }
+        let mode = self.s.config.simd_mode;
+        let limit = self.limits.map_or(baryx_core::MAX_DENSE_SLOTS, |v| v.2);
+        let moving = &mut self.broad.ccd.moving_sensors;
+        moving.clear();
+        for &sensor in &self.s.sensors.ids {
+            let sh = self.s.shape(sensor)?;
+            if self.s.slot(sh.owner)?.set_index == SET_AWAKE
+                || matches!(sh.data().shape.baked(), Shape3d::HalfSpace(_))
+            {
+                moving.push(sensor);
+            }
+        }
+        let candidates = &mut self.broad.ccd.sensor_candidates;
+        for (i, b) in self.s.sets.awake_set.sims.iter().enumerate() {
+            let slot = self.s.slot(b.id)?;
+            if slot.body_type() != BodyType::Dynamic {
+                continue;
+            }
+            let v = if staged {
+                self.broad.ccd.states[i]
+            } else {
+                self.s.state(slot)
+            };
+            let path = self.solver.path(i);
+            let cutoff = self.broad.ccd.solid_time[i];
+            if cutoff <= 0. || v.flags != 0 {
+                continue;
+            }
+            let mut cursor = b.head;
+            while let Some(id) = cursor {
+                let a = self.s.shapes.get(id.index as usize).ok_or(BAD)?;
+                cursor = a.next;
+                let da = a.data();
+                if da.is_sensor || da.shape.is_concave() {
+                    continue;
+                }
+                let arm = b.rotation.rotate(da.local_transform.p - b.center);
+                let origin = instance(b, da);
+                let base = b.rotation * da.local_transform.q;
+                let initial = Transform3 {
+                    p: Vec3::ZERO,
+                    q: base,
+                };
+                let bounds = da.shape.compute_aabb(initial);
+                let end = [(v.delta_pos, v.delta_rot)];
+                let path = if path.is_empty() { &end[..] } else { path };
+                let swept = swept_shape(&da.shape, base, arm, bounds, path);
+                if slot.flags() & body_flags::IS_BULLET == 0
+                    && swept.travel
+                        < min_f32(
+                            min_component(bounds.max - bounds.min) * 0.25,
+                            max_f32(
+                                self.s.config.speculative_distance,
+                                self.s.config.linear_slop,
+                            ),
+                        )
+                {
+                    continue;
+                }
+                let area = Aabb3::from_f64_offset(swept.bounds, origin);
+                candidates.clear();
+                self.inactive
+                    .committed()
+                    .query_aabb_with(area, da.filter, mode, |i| {
+                        let sh = self.s.by_index(i);
+                        if sh.data().is_sensor {
+                            candidates.push(sh.id);
+                        }
+                    });
+                candidates.sort_unstable();
+                for &sensor in candidates.iter().chain(moving.iter()) {
+                    let sh = self.s.shape(sensor)?;
+                    let ds = sh.data();
+                    let ss = self.s.slot(sh.owner)?;
+                    if sh.owner == b.id
+                        || ss.set_index == SET_DISABLED
+                        || !da.filter.matches(ds.filter)
+                        || self.s.ignored.contains(b.id, sh.owner)
+                        || self
+                            .broad
+                            .suppressed
+                            .binary_search(&sorted(b.id, sh.owner))
+                            .is_ok()
+                        || self
+                            .s
+                            .sensors
+                            .prev
+                            .binary_search_by_key(&(sensor, id), sensors::key)
+                            .is_ok()
+                    {
+                        continue;
+                    }
+                    if ss.set_index != SET_AWAKE
+                        && !matches!(ds.shape.baked(), Shape3d::HalfSpace(_))
+                        && !area.intersects(self.s.bounds(sh))
+                    {
+                        continue;
+                    }
+                    let (x, y) = if id < sensor { (a, sh) } else { (sh, a) };
+                    if !filter.should_collide(
+                        x.id,
+                        x.owner,
+                        x.data().user_data,
+                        y.id,
+                        y.owner,
+                        y.data().user_data,
+                    ) {
+                        continue;
+                    }
+                    let target = self.s.sim(ss);
+                    let tb = relative_instance(target, ds, origin);
+                    let final_target = if ss.set_index == SET_AWAKE {
+                        &self.finalized[ss.local_index as usize]
+                            .as_ref()
+                            .ok_or(BAD)?
+                            .sim
+                    } else {
+                        target
+                    };
+                    let final_source = &self.finalized[i].as_ref().ok_or(BAD)?.sim;
+                    if geom::overlap_shape_3d(
+                        &da.shape,
+                        relative_instance(final_source, da, origin),
+                        &ds.shape,
+                        relative_instance(final_target, ds, origin),
+                        mode,
+                    ) {
+                        continue;
+                    }
+                    let other_arm = target.rotation.rotate(ds.local_transform.p - target.center);
+                    let delta = final_target.com().sub_to_f32(target.com());
+                    let spin = turn(target.rotation, final_target.rotation);
+                    let mut prev = (Vec3::ZERO, Quat::IDENTITY);
+                    let mut time = cutoff;
+                    for (index, &(p, q)) in path.iter().enumerate() {
+                        let t = index as f32 / path.len() as f32;
+                        if t >= time {
+                            break;
+                        }
+                        let dt = 1. / path.len() as f32;
+                        let r = prev.1.rotate(arm);
+                        let start = Transform3 {
+                            p: prev.0 + (r - arm),
+                            q: prev.1 * base,
+                        };
+                        let rot = rotate_by(Quat::IDENTITY, spin, t);
+                        let rt = rot.rotate(other_arm);
+                        let other = Transform3 {
+                            p: tb.p + delta * t + (rt - other_arm),
+                            q: rot * tb.q,
+                        };
+                        geom::visit_pivot_hits_3d(
+                            &da.shape,
+                            start,
+                            p - prev.0 - delta * dt,
+                            turn(prev.1, q),
+                            r,
+                            &ds.shape,
+                            other,
+                            spin * dt,
+                            rt,
+                            min_f32(1., (time - t) / dt),
+                            mode,
+                            |hit| {
+                                if hit.status == ShapeCastStatus::Hit {
+                                    time = min_f32(time, t + dt * hit.fraction);
+                                }
+                            },
+                        );
+                        prev = (p, q);
+                    }
+                    let e = SensorEvent {
+                        sensor_shape: sensor,
+                        visitor_shape: id,
+                        sensor_body: sh.owner,
+                        visitor_body: b.id,
+                        entered: true,
+                    };
+                    if time < cutoff {
+                        if self.s.sensors.passes.len() >= limit {
+                            return Err(PhysicsError::CapacityExceeded);
+                        }
+                        self.s.sensors.passes.push((time, e));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
     pub(super) fn stage_sweeps(
         &mut self,
         filter: &dyn PureParallelContactFilter,
@@ -1138,9 +1550,18 @@ impl<P: WorldPos3> World3dCore<P> {
         hooks: Option<&dyn PhysicsHooks3d>,
     ) -> Res<bool> {
         self.broad.ccd.moving.clear();
+        let n = self.s.sets.awake_set.sims.len();
+        let scratch = &mut self.broad.ccd;
+        scratch.versions.clear();
+        scratch.versions.resize(n, 0);
+        scratch.solid_time.clear();
+        scratch.solid_time.resize(n, 1.);
+
         if !self.solver.tracks.kinematic && !self.solver.tracks.bullets {
             return Ok(false);
         }
+        scratch.pushes.clear();
+        scratch.pushes.resize(n, None);
         // Host edits and passage latches are observed in their original order.
         let ordered = hooks.is_some() || !self.s.passage.surfaces.is_empty();
         self.broad.ccd.moving.prepare(
@@ -1173,6 +1594,9 @@ impl<P: WorldPos3> World3dCore<P> {
                 inactive: self.inactive.committed(),
                 awake: self.awake.committed(),
                 moving: &b.ccd.moving,
+                versions: &[],
+                cutoffs: &[],
+                finals: &[],
                 suppressed: &b.suppressed,
                 filter,
             };
@@ -1216,9 +1640,30 @@ impl<P: WorldPos3> World3dCore<P> {
             if self.broad.ccd.clamped[i] && !entry.secondary {
                 continue;
             }
-            let hit = self.broad.ccd.hits[i]?.ok_or(BAD)?;
+            let Some(hit) = self.broad.ccd.hits[i]? else {
+                continue;
+            };
+            if hit.key != entry.key || hit.time.to_bits() != entry.time {
+                continue;
+            }
             let b = self.s.sets.awake_set.sims[i];
             let mut v = self.broad.ccd.states[i];
+            if let Ok(sh) = self.s.shape(hit.key.1)
+                && let target = self.s.slot(sh.owner)?
+                && target.set_index == SET_AWAKE
+                && self.broad.ccd.versions[target.local_index as usize] != hit.target_version
+            {
+                // Only the retained source interval is eligible for a fresh cast.
+                let push = self.broad.ccd.pushes[i];
+                let next = self.search_ordered(&b, &v, filter, hooks, push.as_ref())?;
+                self.broad.ccd.hits[i] = Ok(next);
+                if let Some(h) = next {
+                    self.broad.ccd.order.push(h.order(i, entry.secondary));
+                } else if let Some(h) = push {
+                    self.broad.ccd.states[i].delta_pos = h.motion.0 + h.carry;
+                }
+                continue;
+            }
             // Recast any remaining motion from the contact pose so sliding or
             // being carried cannot move a bullet through a second obstacle.
             let blocker = if !entry.secondary && hit.carry != Vec3::ZERO && hit.time < 1. {
@@ -1230,7 +1675,10 @@ impl<P: WorldPos3> World3dCore<P> {
                 self.broad.ccd.carried_bodies[i] = true;
             }
             self.commit_hit(hit, &b, &mut v)?;
+            self.broad.ccd.versions[i] += 1;
+            self.broad.ccd.solid_time[i] = min_f32(self.broad.ccd.solid_time[i], hit.time);
             if let Some(stop) = blocker {
+                self.broad.ccd.pushes[i] = Some(hit);
                 self.broad.ccd.hits[i] = Ok(Some(stop));
                 self.broad.ccd.order.push(stop.order(i, true));
             } else if !entry.secondary {
@@ -1249,6 +1697,9 @@ impl<P: WorldPos3> World3dCore<P> {
                     let tv = self.broad.ccd.states[j];
                     let target_push = SweepHit {
                         key: (hit.key.1, hit.key.0, 0),
+                        target_version: 0,
+                        #[cfg(feature = "articulation")]
+                        link: None,
                         time: hit.time,
                         capped: false,
                         motion: hit.target_motion,
@@ -1259,10 +1710,13 @@ impl<P: WorldPos3> World3dCore<P> {
                         target_lever: hit.lever,
                         normal: -hit.normal,
                         bounce: hit.bounce,
+                        friction: hit.friction,
+                        tangent_speed: -hit.tangent_speed,
                     };
                     if let Some(stop) =
                         self.search_ordered(&tb, &tv, filter, hooks, Some(&target_push))?
                     {
+                        self.broad.ccd.pushes[j] = Some(target_push);
                         self.broad.ccd.hits[j] = Ok(Some(stop));
                         self.broad.ccd.order.push(stop.order(j, true));
                     } else {
@@ -1404,6 +1858,11 @@ impl<P: WorldPos3> World3dCore<P> {
             (ka || kb, a, b)
         });
         let state_len = self.broad.ccd.states.len();
+        let scratch = &mut self.broad.ccd;
+        scratch.before_projection.clear();
+        scratch
+            .before_projection
+            .extend(scratch.states.iter().map(|v| v.delta_pos));
         self.broad.ccd.carried_moved.clear();
         self.broad.ccd.carried_moved.resize(state_len, true);
         self.broad.ccd.carried_next.clear();
@@ -1485,10 +1944,170 @@ impl<P: WorldPos3> World3dCore<P> {
                 &mut self.broad.ccd.carried_next,
             );
         }
+        // Projection can drive a chain beyond its original swept bounds.
+        // Static containment takes precedence over a prescribed pusher.
+        for i in 0..state_len {
+            let start = self.broad.ccd.before_projection[i];
+            let v = self.broad.ccd.states[i];
+            let delta = v.delta_pos - start;
+            if delta == Vec3::ZERO {
+                continue;
+            }
+            let body = self.s.sets.awake_set.sims[i];
+            let rotation = v.delta_rot * body.rotation;
+            let origin = body.com().to_dvec3().offset(start);
+            let mut cursor = body.head;
+            let mut fraction = 1.;
+            while let Some(id) = cursor {
+                let sh = self.s.shape(id)?;
+                cursor = sh.next;
+                let d = sh.data();
+                if d.is_sensor || d.shape.is_concave() {
+                    continue;
+                }
+                let ta = Transform3 {
+                    p: rotation.rotate(d.local_transform.p - body.center),
+                    q: rotation * d.local_transform.q,
+                };
+                let bb = d.shape.compute_aabb(ta);
+                let area = Aabb3::from_f64_offset(
+                    bb.union(Aabb3::new(bb.min + delta, bb.max + delta)),
+                    origin,
+                );
+                let mut error = None;
+                let mut test = |j| {
+                    let other = self.s.by_index(j);
+                    let dc = other.data();
+                    let Ok(slot) = self.s.slot(other.owner) else {
+                        return;
+                    };
+                    if slot.body_type() != BodyType::Static
+                        || dc.is_sensor
+                        || !dc.filter.matches(d.filter)
+                        || self.s.ignored.contains(body.id, other.owner)
+                        || self
+                            .broad
+                            .suppressed
+                            .binary_search(&sorted(body.id, other.owner))
+                            .is_ok()
+                    {
+                        return;
+                    }
+                    let (a, b) = if sh.id < other.id {
+                        (sh, other)
+                    } else {
+                        (other, sh)
+                    };
+                    if !filter.should_collide(
+                        a.id,
+                        a.owner,
+                        a.data().user_data,
+                        b.id,
+                        b.owner,
+                        b.data().user_data,
+                    ) {
+                        return;
+                    }
+                    let tb = relative_instance(self.s.sim(slot), dc, origin);
+                    geom::visit_pivot_hits_3d(
+                        &d.shape,
+                        ta,
+                        delta,
+                        Vec3::ZERO,
+                        Vec3::ZERO,
+                        &dc.shape,
+                        tb,
+                        Vec3::ZERO,
+                        Vec3::ZERO,
+                        fraction,
+                        mode,
+                        |h| {
+                            if delta.dot(h.contact_normal) >= 0. || h.fraction >= fraction {
+                                return;
+                            }
+                            if let Some(hook) = hooks {
+                                let edit = SolverContact3d::new(
+                                    a,
+                                    b,
+                                    if a.id == id {
+                                        -h.contact_normal
+                                    } else {
+                                        h.contact_normal
+                                    },
+                                    h.separation,
+                                );
+                                match self.broad.hook_cache.apply(
+                                    hook,
+                                    edit,
+                                    0,
+                                    self.s.passage.get(edit.shapes),
+                                ) {
+                                    Ok(e) if !e.enabled => return,
+                                    Err(e) => {
+                                        error = Some(e);
+                                        return;
+                                    }
+                                    _ => (),
+                                }
+                            }
+                            fraction = h.fraction;
+                        },
+                    );
+                };
+                self.inactive
+                    .committed()
+                    .query_aabb_with(area, d.filter, mode, &mut test);
+                for plane in &self.s.ids.planes {
+                    test(plane.index);
+                }
+                self.s.chunks.visit(area, d.filter, mode, test);
+                if let Some(e) = error {
+                    return Err(e);
+                }
+            }
+            if fraction < 1. {
+                self.broad.ccd.states[i].delta_pos = start + delta * fraction;
+            }
+        }
         Ok(())
     }
 
     fn commit_hit(&mut self, hit: SweepHit, b: &BodySim3d<P>, v: &mut BodyState3d) -> Res {
+        #[cfg(feature = "articulation")]
+        if let Some(link) = hit.link {
+            (v.delta_pos, v.delta_rot) = hit.motion;
+            if hit.capped {
+                return Ok(());
+            }
+            let n = hit.normal.normalize_or_zero();
+            if n == Vec3::ZERO {
+                return Ok(());
+            }
+            let p = b.com().add_f32(v.delta_pos + hit.lever);
+            let (velocity, other_mass) = self.s.trees.ccd_response(link, p, n)?;
+            let speed = (v.lin_vel + v.ang_vel.cross(hit.lever) - velocity).dot(n);
+            let rigid = BodySim3d {
+                rotation: v.delta_rot * b.rotation,
+                ..*b
+            }
+            .rigid(self.s.slot(b.id)?.locked_axes().0);
+            let linear = product(rigid.inv_mass, n);
+            let axis = hit.lever.cross(n);
+            let angular = rigid.inv_i.mul_vec3(axis);
+            let mass = other_mass + linear.dot(n) + angular.dot(axis);
+            if speed > 0. && mass > 0. {
+                let bounce = if speed > self.s.config.restitution_threshold {
+                    hit.bounce
+                } else {
+                    0.
+                };
+                let impulse = (1. + bounce) * speed / mass;
+                self.apply_articulation_link_impulse(link, p, n * impulse, Vec3::ZERO)?;
+                v.lin_vel -= linear * impulse;
+                v.ang_vel -= angular * impulse;
+            }
+            return Ok(());
+        }
         let target = self.s.shape(hit.key.1)?.owner;
         let mut slot = self.s.slot(target)?;
         let other = if slot.body_type() == BodyType::Dynamic {
@@ -1500,14 +2119,20 @@ impl<P: WorldPos3> World3dCore<P> {
                 self.broad.ccd.hits.resize(n, Ok(None));
                 self.broad.ccd.carried_bodies.resize(n, false);
                 self.broad.ccd.clamped.resize(n, false);
+                self.broad.ccd.versions.resize(n, 0);
+                self.broad.ccd.solid_time.resize(n, 1.);
+                self.broad.ccd.pushes.resize(n, None);
             }
             let j = slot.local_index as usize;
             if self.broad.ccd.clamped[j] {
-                (v.delta_pos, v.delta_rot) = hit.motion;
-                return Ok(());
+                // A versioned recast sees the stopped endpoint as immovable.
+                None
+            } else {
+                self.broad.ccd.clamped[j] = true;
+                self.broad.ccd.versions[j] += 1;
+                self.broad.ccd.solid_time[j] = hit.time;
+                Some(&mut self.broad.ccd.states[j])
             }
-            self.broad.ccd.clamped[j] = true;
-            Some(&mut self.broad.ccd.states[j])
         } else {
             None
         };
@@ -1531,7 +2156,15 @@ impl<P: WorldPos3> World3dCore<P> {
     ) -> Res {
         // With no tracked bullets or kinematics only static hits are possible.
         if let Some(hit) = self.search_ordered(b, v, filter, hooks, None)? {
+            self.broad.ccd.solid_time[self.s.slot(b.id)?.local_index as usize] = hit.time;
             self.commit_hit(hit, b, v)?;
+            if hit.carry != Vec3::ZERO && hit.time < 1. {
+                if let Some(stop) = self.search_ordered(b, v, filter, hooks, Some(&hit))? {
+                    self.commit_hit(stop, b, v)?;
+                } else {
+                    v.delta_pos += hit.carry;
+                }
+            }
         }
         Ok(())
     }
@@ -1557,6 +2190,9 @@ impl<P: WorldPos3> World3dCore<P> {
             inactive: self.inactive.committed(),
             awake: self.awake.committed(),
             moving: &self.broad.ccd.moving,
+            versions: &self.broad.ccd.versions,
+            cutoffs: &self.broad.ccd.solid_time,
+            finals: &self.broad.ccd.states,
             suppressed: &self.broad.suppressed,
             filter,
         };
@@ -1595,9 +2231,12 @@ impl<P: WorldPos3> World3dCore<P> {
 }
 
 // Interpolate only within a single bounded solver increment.
-fn sample_path(path: &[(Vec3, Quat)], index: usize, t: f32, d: Vec3) -> (Vec3, Quat) {
+fn sample_path(path: &[(Vec3, Quat)], index: usize, t: f32, d: Vec3, rot: Quat) -> (Vec3, Quat) {
     if path.is_empty() {
-        return (d * t, Quat::IDENTITY);
+        return (
+            d * t,
+            rotate_by(Quat::IDENTITY, turn(Quat::IDENTITY, rot), t),
+        );
     }
     if t == 0. {
         return (Vec3::ZERO, Quat::IDENTITY);

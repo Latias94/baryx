@@ -9,6 +9,73 @@ impl<P: WorldPos3> Snapshot<P> {
 }
 
 impl<P: WorldPos3> World3dCore<P> {
+    fn new_sleep_overlap(&mut self, old: BodySim3d<P>, position: P, rotation: Quat) -> Res<bool> {
+        if self.broad.cold_changed {
+            self.inactive.flush_sparse_bounds();
+        }
+        let next = BodySim3d {
+            position,
+            rotation,
+            ..old
+        };
+        let mut cursor = old.head;
+        while let Some(id) = cursor {
+            let sh = self.s.shape(id)?;
+            cursor = sh.next;
+            let a = sh.data();
+            let area = proxy_bounds(&next, a, 0.);
+            let mut found = false;
+            let mut test = |i| {
+                let other = self.s.by_index(i);
+                let d = other.data();
+                if found
+                    || other.owner == old.id
+                    || !a.filter.matches(d.filter)
+                    || self.s.ignored.contains(old.id, other.owner)
+                {
+                    return;
+                }
+                let Ok(slot) = self.s.slot(other.owner) else {
+                    return;
+                };
+                if slot.body_type() != BodyType::Static && !d.is_sensor && !a.is_sensor {
+                    return;
+                }
+                let tb = pose(self.s.sim(slot), position, d);
+                let overlaps = |body| {
+                    geom::overlap_shape_3d(
+                        &a.shape,
+                        pose(body, position, a),
+                        &d.shape,
+                        tb,
+                        self.s.config.simd_mode,
+                    )
+                };
+                found = overlaps(&next) && !overlaps(&old);
+            };
+            self.inactive.committed().query_aabb_with(
+                area,
+                a.filter,
+                self.s.config.simd_mode,
+                &mut test,
+            );
+            for plane in &self.s.ids.planes {
+                test(plane.index);
+            }
+            for sensor in &self.s.sensors.ids {
+                if self.s.slot(self.s.shape(*sensor)?.owner)?.set_index == SET_AWAKE {
+                    test(sensor.index);
+                }
+            }
+            self.s
+                .chunks
+                .visit(area, a.filter, self.s.config.simd_mode, test);
+            if found {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
     /// Correct a dynamic or kinematic body, preserving contact history inside
     /// the policy tolerances. Velocities respect axis locks. Parked islands
     /// have no velocity buffer, so sub-threshold noise is treated as rest.
@@ -51,7 +118,10 @@ impl<P: WorldPos3> World3dCore<P> {
         }
         let state = self.s.state(slot);
         let moved = old.position != pose.p || old.rotation != q;
-        let wake = !policy.preserve_sleep
+        let wake = (moved
+            && slot.set_index >= FIRST_SLEEPING_SET
+            && self.new_sleep_overlap(old, pose.p, q)?)
+            || !policy.preserve_sleep
             || (v - state.lin_vel).length() > policy.wake_velocity_threshold
             || (w - state.ang_vel).length() > policy.wake_velocity_threshold;
         if !moved
@@ -128,6 +198,9 @@ impl<P: WorldPos3> World3dCore<P> {
                 let proxy = self.proxies_by_shape[id.index as usize].ok_or(BAD)?;
                 if tree.try_update_proxy(proxy, self.s.bounds(sh), Vec3::ZERO)? {
                     self.dirty = true;
+                    self.broad.cold_changed |= !awake;
+                } else {
+                    tree.mark_proxy_moved(proxy)?;
                     self.broad.cold_changed |= !awake;
                 }
                 next = sh.next;

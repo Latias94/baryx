@@ -28,6 +28,13 @@ pub(super) fn encode_shape(w: &mut BinaryWriter<'_>, s: &Shape3d) -> Result<(), 
             for &p in x.vertices() {
                 v3w(w, p)?;
             }
+            let (indices, counts) = x.face_loops_flat();
+            for list in [indices, counts] {
+                w.u64(list.len() as u64)?;
+                for i in list {
+                    w.u16(i)?;
+                }
+            }
         }
         Shape3d::TriMesh(x) => {
             w.u32(5)?;
@@ -129,15 +136,16 @@ fn decode_geometry(r: &mut BinaryReader<'_>, l: BinaryLimits, allow_scaled: bool
             for _ in 0..n {
                 p.push(v3r(r)?);
             }
-            if n == 8
-                && rad == 0.
-                && let Ok(h) = ConvexHull3d::from_box(p[7])
-                && h.vertices() == p
-            {
-                return Ok(Shape3d::ConvexHull(Arc::new(h)));
-            }
+            let mut list = || -> Res<Vec<u16>> {
+                let count = records(r, n.saturating_mul(6), 2)?;
+                let mut values = vec_reserve(count)?;
+                for _ in 0..count {
+                    values.push(r.u16()?);
+                }
+                Ok(values)
+            };
             Ok(Shape3d::ConvexHull(Arc::new(
-                ConvexHull3d::try_from_points(&p, rad)?,
+                ConvexHull3d::from_verified_topology(&p, &list()?, &list()?, rad)?,
             )))
         }
         5 => {
@@ -235,6 +243,7 @@ fn decode_geometry(r: &mut BinaryReader<'_>, l: BinaryLimits, allow_scaled: bool
 pub(in crate::world) fn encode_desc(
     w: &mut BinaryWriter<'_>,
     d: &ShapeDesc3d,
+    table: &mut ShapeTable,
 ) -> Result<(), PhysicsError> {
     tfw(w, d.local_transform)?;
     for x in [
@@ -252,11 +261,12 @@ pub(in crate::world) fn encode_desc(
     w.u8(d.is_sensor as u8)?;
     w.u8(d.enable_hit_events as u8)?;
     w.u64(d.user_data)?;
-    encode_shape(w, &d.shape)
+    table.write(w, &d.shape)
 }
 pub(in crate::world) fn decode_desc(
     r: &mut BinaryReader<'_>,
     l: BinaryLimits,
+    table: &[Shape3d],
 ) -> Result<ShapeDesc3d, PhysicsError> {
     let local_transform = tfr(r)?;
     let twist_resistance = f32r(r)?;
@@ -272,7 +282,7 @@ pub(in crate::world) fn decode_desc(
     let is_sensor = flag(r)?;
     let enable_hit_events = flag(r)?;
     let user_data = r.u64()?;
-    let shape = decode_shape(r, l)?;
+    let shape = read_ref(r, l, table)?;
     let d = ShapeDesc3d {
         shape,
         local_transform,
@@ -316,4 +326,61 @@ fn mesh_limits(bytes: &[u8], l: BinaryLimits) -> Res {
         }
     }
     Ok(())
+}
+
+// Lookup only. IDs and bytes follow first encounter, independent of allocation order.
+#[derive(Default)]
+pub(in crate::world) struct ShapeTable {
+    lookup: alloc::collections::BTreeMap<usize, u32>,
+    data: Vec<u8>,
+}
+impl ShapeTable {
+    pub(super) fn write(&mut self, w: &mut BinaryWriter<'_>, shape: &Shape3d) -> Res {
+        let addr = match shape {
+            Shape3d::ConvexHull(a) => Arc::as_ptr(a) as usize,
+            Shape3d::TriMesh(a) => Arc::as_ptr(a) as usize,
+            Shape3d::HeightField(a) => Arc::as_ptr(a) as usize,
+            Shape3d::Voxels(a) => Arc::as_ptr(a) as usize,
+            Shape3d::Scaled(a) => Arc::as_ptr(a) as usize,
+            _ => {
+                w.u32(u32::MAX)?;
+                return encode_shape(w, shape);
+            }
+        };
+        let next = u32::try_from(self.lookup.len()).map_err(|_| BAD)?;
+        let id = *self.lookup.entry(addr).or_insert(next);
+        if id == next {
+            encode_shape(&mut BinaryWriter::new(&mut self.data), shape)?;
+        }
+        w.u32(id)
+    }
+    pub(super) fn bytes(self) -> Res<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut w = BinaryWriter::new(&mut out);
+        w.u64(self.lookup.len() as u64)?;
+        w.bytes(&self.data)?;
+        Ok(out)
+    }
+}
+pub(super) fn read_table(data: &[u8], l: BinaryLimits) -> Res<Vec<Shape3d>> {
+    let r = &mut BinaryReader::new(data);
+    let n = records(r, l.max_shapes, 16)?;
+    let mut table = vec_reserve(n)?;
+    for _ in 0..n {
+        let shape = decode_shape(r, l)?;
+        shape.validate()?;
+        table.push(shape);
+    }
+    check(r.remaining() == 0)?;
+    Ok(table)
+}
+pub(super) fn read_ref(
+    r: &mut BinaryReader<'_>,
+    l: BinaryLimits,
+    table: &[Shape3d],
+) -> Res<Shape3d> {
+    match r.u32()? {
+        u32::MAX => decode_shape(r, l),
+        i => table.get(i as usize).cloned().ok_or(BAD),
+    }
 }

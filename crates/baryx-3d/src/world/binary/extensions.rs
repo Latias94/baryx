@@ -33,6 +33,11 @@ pub(super) fn commit<P: WorldPos3>(
     {
         return Err(PhysicsError::BinaryCapabilityMissing);
     }
+    for (check, record) in world.owner_checks.iter().zip(&records) {
+        if let Some(validate) = check {
+            validate(&record.payload, &|id| staged.s.slot(id).is_ok())?;
+        }
+    }
     staged.extensions = ::core::mem::take(&mut world.extensions);
     if let Err(error) = staged.edit_extensions(|i, e| e.restore_tier1(&records[i].payload)) {
         world.extensions = staged.extensions;
@@ -61,6 +66,7 @@ pub(super) fn commit<P: WorldPos3>(
         }
         return Err(error);
     }
+    staged.owner_checks = ::core::mem::take(&mut world.owner_checks);
     *world = staged;
     Ok(())
 }

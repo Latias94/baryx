@@ -241,6 +241,41 @@ impl<P: WorldPos3> World3dCore<P> {
     // The immutable source retains the complete halo. Snapshot instance pages
     // hold only the neighbors whose triangles are present on this timeline.
     pub(super) fn refresh_halos(&mut self) -> Res {
+        fn key(t: [DVec3; 3]) -> [[u64; 3]; 3] {
+            let [a, b, c] =
+                t.map(|p| [p.x, p.y, p.z].map(|v| if v == 0. { 0 } else { v.to_bits() }));
+            [a, b, c].min([b, c, a]).min([c, a, b])
+        }
+        // Only index faces requested by a boundary. Cyclic rotations preserve winding.
+        let mut boundary = Vec::new();
+        for c in &self.s.chunks.entries {
+            if let Some((_, _, blob)) = &c.stream
+                && let Shape3d::TriMesh(m) = &blob.shape
+            {
+                boundary.extend(
+                    m.ghost_halo()
+                        .iter()
+                        .map(|t| (key(t.map(|v| c.blas.origin.offset(v))), c.id, false)),
+                );
+            }
+        }
+        if boundary.is_empty() {
+            return Ok(());
+        }
+        boundary.sort_unstable_by_key(|r| r.0);
+        for c in &self.s.chunks.entries {
+            if let Some((_, _, blob)) = &c.stream
+                && let Shape3d::TriMesh(m) = &blob.shape
+            {
+                for t in m.indices() {
+                    let face = key(t.map(|i| c.blas.origin.offset(m.vertices()[i as usize])));
+                    let i = boundary.partition_point(|r| r.0 < face);
+                    for r in boundary[i..].iter_mut().take_while(|r| r.0 == face) {
+                        r.2 |= r.1 != c.id;
+                    }
+                }
+            }
+        }
         for i in 0..self.s.chunks.entries.len() {
             let c = &self.s.chunks.entries[i];
             let Some((_, _, source)) = &c.stream else {
@@ -256,22 +291,13 @@ impl<P: WorldPos3> World3dCore<P> {
             let mut active = Vec::new();
             for &face in mesh.ghost_halo() {
                 let vertices = face.map(|v| c.blas.origin.offset(v));
-                if self.s.chunks.entries.iter().any(|other| {
-                    if other.id == c.id {
-                        return false;
-                    }
-                    let Some((_, _, blob)) = &other.stream else {
-                        return false;
-                    };
-                    let Shape3d::TriMesh(m) = &blob.shape else {
-                        return false;
-                    };
-                    m.indices().iter().any(|tri| {
-                        tri.iter().all(|&k| {
-                            vertices.contains(&other.blas.origin.offset(m.vertices()[k as usize]))
-                        })
-                    })
-                }) {
+                let k = key(vertices);
+                let start = boundary.partition_point(|r| r.0 < k);
+                if boundary[start..]
+                    .iter()
+                    .take_while(|r| r.0 == k)
+                    .any(|r| r.1 == c.id && r.2)
+                {
                     active.push(face);
                 }
             }

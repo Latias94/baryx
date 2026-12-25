@@ -207,6 +207,7 @@ impl Clone for Block {
 pub(super) struct Custom {
     next: u64,
     blocks: Vec<Block>,
+    spare: Vec<Block>,
     order: Vec<(bool, u32, u64, usize)>,
 }
 impl Custom {
@@ -223,7 +224,26 @@ impl Custom {
     }
     pub fn copy_to(&self, d: &mut Self) {
         d.next = self.next;
-        d.blocks.clone_from(&self.blocks);
+        while d.blocks.len() > self.blocks.len() {
+            if let Some(b) = d.blocks.pop() {
+                d.spare.push(b);
+            }
+        }
+        for (i, b) in self.blocks.iter().enumerate() {
+            if i == d.blocks.len() {
+                if let Some(k) = d
+                    .spare
+                    .iter()
+                    .position(|x| x.object.as_any().type_id() == b.object.as_any().type_id())
+                {
+                    d.blocks.push(d.spare.swap_remove(k));
+                } else {
+                    d.blocks.push(b.clone());
+                    continue;
+                }
+            }
+            d.blocks[i].clone_from(b);
+        }
         d.order.clear();
     }
     pub fn hash(&self, h: &mut CanonicalHasher) -> Res {
