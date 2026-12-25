@@ -1641,6 +1641,7 @@ pub(crate) mod resident {
     struct Shared {
         // Short dispatches signal and join only participating helpers.
         ready: [Signal; super::MAX_WORKERS],
+        booted: Signal,
         remaining: Signal,
         shutdown: AtomicBool,
         job: UnsafeCell<Option<Job>>,
@@ -1683,6 +1684,11 @@ pub(crate) mod resident {
         }
     }
     fn run(worker: usize, shared: &Shared) {
+        // Complete per-thread TLS initialization before signaling startup completion
+        // so steady-state zero-allocation loops never observe delayed worker boot.
+        let _ = ACTIVE_GANG.with(Cell::get);
+        shared.booted.value.fetch_add(1, Ordering::SeqCst);
+        shared.booted.notify();
         let mut seen = 0;
         let mut spins = 0;
         loop {
@@ -1720,6 +1726,10 @@ pub(crate) mod resident {
                     break;
                 };
                 threads.push(handle);
+            }
+            let spawned = threads.len();
+            if spawned > 0 {
+                shared.booted.wait(0, |v| v < spawned);
             }
             Self {
                 threads,
