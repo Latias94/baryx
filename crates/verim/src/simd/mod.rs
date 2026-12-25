@@ -450,6 +450,22 @@ pub trait Simd4: Simd {
     ) -> (Self::F32s, Self::F32s, Self::F32s, Self::F32s);
 }
 
+/// Internal in-register 4-lane shuffle helpers backing `Mat4` arithmetic without stack spills.
+pub(crate) trait Simd4Ext: Simd4 {
+    /// Broadcasts lane `LANE` (`0..4`) across all four lanes in register.
+    fn splat_lane<const LANE: usize>(self, a: Self::F32s) -> Self::F32s;
+    /// Permutes `[x, y, z, w]` to `[z, z, x, x]`.
+    fn swizzle_zzxx(self, a: Self::F32s) -> Self::F32s;
+    /// Permutes `[x, y, z, w]` to `[w, w, y, y]`.
+    fn swizzle_wwyy(self, a: Self::F32s) -> Self::F32s;
+    /// Permutes `[x, y, z, w]` to `[y, x, w, z]`.
+    fn swizzle_yxwz(self, a: Self::F32s) -> Self::F32s;
+    /// Permutes `[x, y, z, w]` to `[z, w, x, y]`.
+    fn swizzle_zwxy(self, a: Self::F32s) -> Self::F32s;
+    /// Extracts lane 0 as a scalar `f32`.
+    fn lane0(self, a: Self::F32s) -> f32;
+}
+
 /// Whole-stage generic dispatch functor invoked inside a single target-feature boundary.
 ///
 /// Implementations **must** annotate [`SimdDispatch::call`] (and inner SIMD helpers) with
@@ -494,6 +510,65 @@ pub trait Simd4Dispatch {
     fn call<S: Simd4>(self, simd: S) -> Self::Output;
 }
 
+/// Single-lane IEEE-754 exact `f32` square root for callers that have already proved `x >= 0.0`
+/// (including `±0.0` and `+inf`, never negative non-zero or `NaN`).
+///
+/// Avoids the redundant sign check and XMM↔GPR NaN-masking round-trip on hot paths such as
+/// vector normalization and quaternion interpolation while returning bit-identical IEEE-754 bits.
+#[inline(always)]
+pub(crate) fn sqrt_f32_nonneg(x: f32) -> f32 {
+    debug_assert!(x >= 0.0, "sqrt_f32_nonneg requires non-negative input");
+    #[cfg(feature = "std")]
+    {
+        x.sqrt()
+    }
+    #[cfg(all(
+        not(feature = "std"),
+        target_arch = "wasm32",
+        target_feature = "simd128",
+        not(miri)
+    ))]
+    {
+        use core::arch::wasm32::{f32x4_extract_lane, f32x4_splat, f32x4_sqrt};
+        f32x4_extract_lane::<0>(f32x4_sqrt(f32x4_splat(x)))
+    }
+    #[cfg(all(
+        not(feature = "std"),
+        target_arch = "x86_64",
+        target_feature = "sse",
+        not(miri)
+    ))]
+    {
+        // SAFETY: `target_feature = "sse"` is guaranteed by the cfg predicate on `x86_64`.
+        unsafe {
+            use core::arch::x86_64::{_mm_cvtss_f32, _mm_set_ss, _mm_sqrt_ss};
+            _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(x)))
+        }
+    }
+    #[cfg(all(
+        not(feature = "std"),
+        target_arch = "aarch64",
+        target_feature = "neon",
+        not(miri)
+    ))]
+    {
+        // SAFETY: `target_feature = "neon"` is guaranteed by the cfg predicate on `aarch64`.
+        unsafe {
+            use core::arch::aarch64::{vdupq_n_f32, vgetq_lane_f32, vsqrtq_f32};
+            vgetq_lane_f32::<0>(vsqrtq_f32(vdupq_n_f32(x)))
+        }
+    }
+    #[cfg(all(
+        not(feature = "std"),
+        not(all(target_arch = "wasm32", target_feature = "simd128", not(miri))),
+        not(all(target_arch = "x86_64", target_feature = "sse", not(miri))),
+        not(all(target_arch = "aarch64", target_feature = "neon", not(miri)))
+    ))]
+    {
+        scalar::sqrt_f32_portable(x)
+    }
+}
+
 /// Single-lane IEEE-754 exact `f32` square root using a single hardware instruction when
 /// available in `#![no_std]` and falling back to a single-lane portable loop otherwise (ADR-0014).
 #[inline(always)]
@@ -503,52 +578,7 @@ pub(crate) fn sqrt_f32_fast(x: f32) -> f32 {
     // Feed a non-negative argument so hardware `sqrt` never generates target-specific NaN bits
     // (e.g. x86 `0xffc0_0000`) and LLVM cannot fold the branch back into raw `sqrtss`.
     let safe_x = if valid { x } else { 0.0 };
-    #[cfg(feature = "std")]
-    let r = safe_x.sqrt();
-    #[cfg(all(
-        not(feature = "std"),
-        target_arch = "wasm32",
-        target_feature = "simd128",
-        not(miri)
-    ))]
-    let r = {
-        use core::arch::wasm32::{f32x4_extract_lane, f32x4_splat, f32x4_sqrt};
-        f32x4_extract_lane::<0>(f32x4_sqrt(f32x4_splat(safe_x)))
-    };
-    #[cfg(all(
-        not(feature = "std"),
-        target_arch = "x86_64",
-        target_feature = "sse",
-        not(miri)
-    ))]
-    let r = {
-        // SAFETY: `target_feature = "sse"` is guaranteed by the cfg predicate on `x86_64`.
-        unsafe {
-            use core::arch::x86_64::{_mm_cvtss_f32, _mm_set_ss, _mm_sqrt_ss};
-            _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(safe_x)))
-        }
-    };
-    #[cfg(all(
-        not(feature = "std"),
-        target_arch = "aarch64",
-        target_feature = "neon",
-        not(miri)
-    ))]
-    let r = {
-        // SAFETY: `target_feature = "neon"` is guaranteed by the cfg predicate on `aarch64`.
-        unsafe {
-            use core::arch::aarch64::{vdupq_n_f32, vgetq_lane_f32, vsqrtq_f32};
-            vgetq_lane_f32::<0>(vsqrtq_f32(vdupq_n_f32(safe_x)))
-        }
-    };
-    #[cfg(all(
-        not(feature = "std"),
-        not(all(target_arch = "wasm32", target_feature = "simd128", not(miri))),
-        not(all(target_arch = "x86_64", target_feature = "sse", not(miri))),
-        not(all(target_arch = "aarch64", target_feature = "neon", not(miri)))
-    ))]
-    let r = scalar::sqrt_f32_portable(safe_x);
-
+    let r = sqrt_f32_nonneg(safe_x);
     let mask = 0_u32.wrapping_sub(u32::from(valid));
     f32::from_bits((r.to_bits() & mask) | (QNAN_BITS & !mask))
 }

@@ -221,6 +221,119 @@ fn transpose_4x4_matches_between_scalar_and_wide4() {
     assert_eq!(wide4[3][3], (-0.0_f32).to_bits());
 }
 
+#[test]
+fn simd4_ext_swizzles_match_scalar_bit_for_bit() {
+    use super::{Scalar4Token, Simd4Ext};
+    fn eval<S: Simd4Ext>(s: S, input: [f32; 4]) -> ([[u32; 4]; 8], u32) {
+        let v = s.load_f32s(&input);
+        let ops = [
+            s.splat_lane::<0>(v),
+            s.splat_lane::<1>(v),
+            s.splat_lane::<2>(v),
+            s.splat_lane::<3>(v),
+            s.swizzle_zzxx(v),
+            s.swizzle_wwyy(v),
+            s.swizzle_yxwz(v),
+            s.swizzle_zwxy(v),
+        ];
+        let mut out = [[0u32; 4]; 8];
+        for (dst, reg) in out.iter_mut().zip(ops) {
+            s.store_u32s(s.f32_to_bits(reg), dst);
+        }
+        (out, s.lane0(v).to_bits())
+    }
+
+    let sample = [-0.0_f32, 1.5, -2.25, f32::from_bits(1)];
+    let expected = eval(Scalar4Token, sample);
+    assert_eq!(
+        expected.0[4],
+        [sample[2], sample[2], sample[0], sample[0]].map(f32::to_bits)
+    );
+    assert_eq!(
+        expected.0[5],
+        [sample[3], sample[3], sample[1], sample[1]].map(f32::to_bits)
+    );
+    assert_eq!(
+        expected.0[6],
+        [sample[1], sample[0], sample[3], sample[2]].map(f32::to_bits)
+    );
+    assert_eq!(
+        expected.0[7],
+        [sample[2], sample[3], sample[0], sample[1]].map(f32::to_bits)
+    );
+    assert_eq!(expected.1, (-0.0_f32).to_bits());
+
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(miri)))]
+    assert_eq!(eval(super::Sse2Token, sample), expected);
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+    assert_eq!(eval(super::NeonToken, sample), expected);
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+    assert_eq!(eval(super::Wasm128Token, sample), expected);
+}
+
+#[test]
+fn sqrt_f32_nonneg_matches_sqrt_f32_on_all_nonneg_boundaries() {
+    for x in [
+        0.0_f32,
+        -0.0,
+        f32::from_bits(1),
+        f32::from_bits(0x007f_ffff),
+        f32::MIN_POSITIVE,
+        crate::SUBNORMAL_FLUSH_THRESHOLD,
+        0.25,
+        0.5,
+        1.0,
+        2.0,
+        1024.0,
+        f32::MAX,
+        f32::INFINITY,
+    ] {
+        assert_eq!(
+            super::sqrt_f32_nonneg(x).to_bits(),
+            crate::sqrt_f32(x).to_bits(),
+            "x={x:?}"
+        );
+    }
+}
+
+#[test]
+fn mat4_mul_single_nan_and_opposite_inf_canonicalization_matches_scalar() {
+    use super::Scalar4Token;
+    use crate::math::{Mat4, Vec4};
+    let bits = |m: Mat4| m.to_cols_array().map(f32::to_bits);
+    let base = Mat4::IDENTITY;
+    for lane in 0..16 {
+        let mut arr = Mat4::IDENTITY.to_cols_array();
+        arr[lane] = f32::from_bits(0xffc0_1234);
+        let with_nan = Mat4::from_cols_array(&arr);
+        let prod = with_nan * base;
+        assert_eq!(
+            bits(prod),
+            bits(Mat4::mul_mat4_with(Scalar4Token, with_nan, base))
+        );
+        assert_eq!(prod.to_cols_array()[lane].to_bits(), f32::NAN.to_bits());
+    }
+    // Opposite infinities produced by finite overflow across different columns trigger the cold
+    // NaN check via `(+inf) + (-inf)` and must preserve `+/-inf` and `-0.0` unchanged.
+    let a = Mat4::from_cols(
+        Vec4::new(f32::MAX, -0.0, 1.0, 2.0),
+        Vec4::new(f32::MAX, 0.0, 3.0, 4.0),
+        Vec4::Z,
+        Vec4::W,
+    );
+    let b = Mat4::from_cols(
+        Vec4::new(2.0, -0.0, -0.0, -0.0),
+        Vec4::new(0.0, -2.0, 0.0, 0.0),
+        Vec4::Z,
+        Vec4::W,
+    );
+    let prod = a * b;
+    assert_eq!(bits(prod), bits(Mat4::mul_mat4_with(Scalar4Token, a, b)));
+    assert_eq!(prod.x_axis.x, f32::INFINITY);
+    assert_eq!(prod.y_axis.x, f32::NEG_INFINITY);
+    assert_eq!(prod.x_axis.y.to_bits(), (-0.0_f32).to_bits());
+}
+
 struct CheckedSqrt;
 
 impl SimdDispatch for CheckedSqrt {

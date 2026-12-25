@@ -2,7 +2,7 @@
 
 use core::arch::aarch64::*;
 
-use super::{Simd, Simd4, SimdLevel, sealed};
+use super::{Simd, Simd4, Simd4Ext, SimdLevel, sealed};
 
 /// Zero-sized capability token for baseline `aarch64` NEON (`W4`).
 #[derive(Copy, Clone, Debug, Default)]
@@ -349,5 +349,57 @@ impl Simd4 for NeonToken {
                 vzip2q_f32(t1, t3),
             )
         }
+    }
+}
+
+impl Simd4Ext for NeonToken {
+    #[inline(always)]
+    fn splat_lane<const LANE: usize>(self, a: Self::F32s) -> Self::F32s {
+        const { assert!(LANE < 4, "splat_lane index must be in 0..4") };
+        // SAFETY: The module is compiled only when the target guarantees NEON.
+        unsafe {
+            match LANE {
+                0 => vdupq_laneq_f32::<0>(a),
+                1 => vdupq_laneq_f32::<1>(a),
+                2 => vdupq_laneq_f32::<2>(a),
+                _ => vdupq_laneq_f32::<3>(a),
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn swizzle_zzxx(self, a: Self::F32s) -> Self::F32s {
+        // SAFETY: The module is compiled only when the target guarantees NEON.
+        unsafe {
+            let zwxy = vextq_f32::<2>(a, a);
+            vtrn1q_f32(zwxy, zwxy)
+        }
+    }
+
+    #[inline(always)]
+    fn swizzle_wwyy(self, a: Self::F32s) -> Self::F32s {
+        // SAFETY: The module is compiled only when the target guarantees NEON.
+        unsafe {
+            let zwxy = vextq_f32::<2>(a, a);
+            vtrn2q_f32(zwxy, zwxy)
+        }
+    }
+
+    #[inline(always)]
+    fn swizzle_yxwz(self, a: Self::F32s) -> Self::F32s {
+        // SAFETY: The module is compiled only when the target guarantees NEON.
+        unsafe { vrev64q_f32(a) }
+    }
+
+    #[inline(always)]
+    fn swizzle_zwxy(self, a: Self::F32s) -> Self::F32s {
+        // SAFETY: The module is compiled only when the target guarantees NEON.
+        unsafe { vextq_f32::<2>(a, a) }
+    }
+
+    #[inline(always)]
+    fn lane0(self, a: Self::F32s) -> f32 {
+        // SAFETY: The module is compiled only when the target guarantees NEON.
+        unsafe { vgetq_lane_f32::<0>(a) }
     }
 }

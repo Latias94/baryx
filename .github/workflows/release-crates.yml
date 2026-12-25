@@ -5,11 +5,11 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Workspace tag (vX.Y.Z or a prerelease such as vX.Y.Z-rc.1)
+        description: Release tag — workspace (vX.Y.Z) or standalone verim (verim-vX.Y.Z), with optional prerelease
         type: string
         required: true
       dry_run:
-        description: Validate CI and build all packages without tagging or publishing
+        description: Validate CI and build target package(s) without tagging or publishing
         type: boolean
         default: false
 
@@ -31,6 +31,9 @@ jobs:
     permissions:
       actions: read
       contents: read
+    outputs:
+      scope: ${{ steps.bind.outputs.scope }}
+      version: ${{ steps.bind.outputs.version }}
     steps:
       - &checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -39,7 +42,9 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Bind the release tag to the workspace and exact candidate
+      - name: Bind the release tag to the target crate(s) and exact candidate
+        id: bind
+        shell: bash
         run: |
           python3 - <<'PY'
           import os, re, tomllib
@@ -48,19 +53,35 @@ jobs:
           tag = os.environ["RELEASE_TAG"]
           number = r"(?:0|[1-9][0-9]*)"
           part = rf"(?:{number}|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
-          if not re.fullmatch(rf"v{number}\.{number}\.{number}(?:-{part}(?:\.{part})*)?", tag):
-              raise SystemExit("Expected vX.Y.Z with an optional SemVer prerelease")
+          match = re.fullmatch(rf"(?P<prefix>verim-)?v(?P<version>{number}\.{number}\.{number}(?:-{part}(?:\.{part})*)?)", tag)
+          if not match:
+              raise SystemExit("Expected vX.Y.Z or verim-vX.Y.Z with an optional SemVer prerelease")
+          scope = "verim" if match.group("prefix") else "baryx"
+          version = match.group("version")
+
           if os.environ["GITHUB_REF"] not in ("refs/heads/main", f"refs/tags/{tag}"):
               raise SystemExit("Dispatch from main or the matching release tag")
-          workspace = tomllib.loads(Path("Cargo.toml").read_text())["workspace"]
-          if workspace["package"]["version"] != tag[1:]:
-              raise SystemExit("Release tag does not match the workspace version")
+
+          if scope == "verim":
+              manifest = tomllib.loads(Path("crates/verim/Cargo.toml").read_text(encoding="utf-8"))
+              pkg_version = manifest["package"]["version"]
+              if pkg_version != version:
+                  raise SystemExit(f"Release tag {tag} does not match crates/verim/Cargo.toml version {pkg_version}")
+          else:
+              workspace = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))["workspace"]
+              ws_version = workspace["package"]["version"]
+              if ws_version != version:
+                  raise SystemExit(f"Release tag {tag} does not match workspace version {ws_version}")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"scope={scope}\n")
+              fh.write(f"version={version}\n")
           PY
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           if [[ "$GITHUB_REF" != refs/heads/main ]] || git show-ref --verify --quiet "refs/tags/$RELEASE_TAG"; then
             test "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")" = "$GITHUB_SHA"
           fi
-          python3 tools/publish.py --check-changelog "${RELEASE_TAG#v}"
+          python3 tools/publish.py --tag "$RELEASE_TAG" --check-changelog "$(python3 -c 'import os; t=os.environ["RELEASE_TAG"]; print(t[len("verim-v"):] if t.startswith("verim-v") else t[1:])')"
 
       - name: Require successful exact-SHA CI on main
         env:
@@ -80,19 +101,34 @@ jobs:
           tool: cargo-deny
 
       - name: Check boundaries, dependencies and release plan
+        env:
+          RELEASE_SCOPE: ${{ steps.bind.outputs.scope }}
         shell: bash
         run: |
           python3 ci/check_boundaries.py
           cargo deny check
-          python3 tools/publish.py --plan-only --expected-version "${RELEASE_TAG#v}" |
+          python3 tools/publish.py --tag "$RELEASE_TAG" --plan-only |
             tee "$RUNNER_TEMP/plan.json"
-          jq -e '(.crates | length) == 13 and .crates[0] == "verim" and .crates[-1] == "baryx"' "$RUNNER_TEMP/plan.json"
+          if [[ "$RELEASE_SCOPE" == "verim" ]]; then
+            jq -e '.crates == ["verim"]' "$RUNNER_TEMP/plan.json"
+          else
+            jq -e '((.crates | length) == 13 and .crates[0] == "verim" and .crates[-1] == "baryx") or ((.crates | length) == 12 and (.crates | index("verim") == null) and .crates[-1] == "baryx")' "$RUNNER_TEMP/plan.json"
+          fi
 
       # Verify sources together before packaging to support unpublished path dependencies.
-      - name: Check all features and assemble every crate, including on dry runs
+      - name: Check all features and assemble target crate(s), including on dry runs
+        env:
+          RELEASE_SCOPE: ${{ steps.bind.outputs.scope }}
+        shell: bash
         run: |
-          cargo check --locked --workspace --all-features
-          cargo package --locked --workspace --no-verify
+          if [[ "$RELEASE_SCOPE" == "verim" ]]; then
+            cargo check --locked -p verim --all-features
+            cargo check --locked -p verim --no-default-features
+            cargo package --locked -p verim --no-verify
+          else
+            cargo check --locked --workspace --all-features
+            cargo package --locked --workspace --no-verify
+          fi
 
   publish-crates:
     needs: validate
@@ -105,9 +141,12 @@ jobs:
       id-token: write
     steps:
       - name: Initialize journal before tag reservation and authentication
+        env:
+          RELEASE_SCOPE: ${{ needs.validate.outputs.scope }}
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
         run: |
-          jq -n --arg sha "$GITHUB_SHA" --arg version "${RELEASE_TAG#v}" \
-            '{sha: $sha, version: $version, status: "not-started", crates: {}}' > "$RUNNER_TEMP/publication-journal.json"
+          jq -n --arg sha "$GITHUB_SHA" --arg scope "$RELEASE_SCOPE" --arg version "$RELEASE_VERSION" \
+            '{sha: $sha, scope: $scope, version: $version, status: "not-started", crates: {}}' > "$RUNNER_TEMP/publication-journal.json"
 
       - *checkout
       - *toolchain
@@ -140,12 +179,12 @@ jobs:
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.crates-io.outputs.token }}
         run: >-
-          python3 tools/publish.py --yes --no-verify --publish-timeout 300
+          python3 tools/publish.py --tag "$RELEASE_TAG" --yes --no-verify --publish-timeout 300
           --journal "$RUNNER_TEMP/publication-journal.json"
 
       - name: Retain publication journal
         if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22960fa4ae0e9646cd9 # v7.0.2
         with:
           name: publication-journal-${{ github.sha }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/publication-journal.json
@@ -164,10 +203,12 @@ jobs:
       - *toolchain
 
       - name: Verify all published versions on the sparse index
-        run: python3 tools/publish.py --verify-published --index-timeout 300
+        run: python3 tools/publish.py --tag "$RELEASE_TAG" --verify-published --index-timeout 300
 
       - name: Extract changelog section
-        run: python3 tools/publish.py --extract-notes "${RELEASE_TAG#v}" --output "$RUNNER_TEMP/release-notes.md"
+        env:
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+        run: python3 tools/publish.py --tag "$RELEASE_TAG" --extract-notes "$RELEASE_VERSION" --output "$RUNNER_TEMP/release-notes.md"
 
       - *verify-tag
       - uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
@@ -176,4 +217,4 @@ jobs:
           target_commitish: ${{ github.sha }}
           name: ${{ inputs.tag }}
           body_path: ${{ runner.temp }}/release-notes.md
-          prerelease: ${{ contains(inputs.tag, '-') }}
+          prerelease: ${{ contains(needs.validate.outputs.version, '-') }}

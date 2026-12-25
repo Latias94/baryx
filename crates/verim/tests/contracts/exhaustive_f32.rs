@@ -17,7 +17,7 @@ use std::time::Instant;
 use verim::fp_guard::DeterministicFpGuard;
 use verim::math::{
     acos, acos_simd, asin_simd, atan_simd, ceil_f32, exp_simd, exp2_simd, floor_f32, ln_simd,
-    log2_simd, round_rne_f32, sin_cos_simd, sqrt_f32, tan_simd, trunc_f32,
+    log2_simd, round_rne_f32, sin_cos, sin_cos_simd, sqrt_f32, tan_simd, trunc_f32,
 };
 use verim::simd::{Simd, SimdDispatch, SimdLevel, SimdMode, dispatch_simd};
 
@@ -265,7 +265,22 @@ fn verify_chunk(
         let x = inputs[i];
         let xb = x.to_bits();
 
-        // Scalar single-branch `acos` and `sqrt_f32` must match SIMD bit-for-bit everywhere.
+        // Scalar single-lane `sin_cos`, `acos`, and `sqrt_f32` must match SIMD bit-for-bit.
+        let (scalar_sin, scalar_cos) = sin_cos(x);
+        assert_eq!(
+            scalar_sin.to_bits(),
+            scalar_out.sin[i],
+            "scalar sin mismatch on 0x{xb:08x} ({x:?}): scalar=0x{:08x}, simd=0x{:08x}",
+            scalar_sin.to_bits(),
+            scalar_out.sin[i]
+        );
+        assert_eq!(
+            scalar_cos.to_bits(),
+            scalar_out.cos[i],
+            "scalar cos mismatch on 0x{xb:08x} ({x:?}): scalar=0x{:08x}, simd=0x{:08x}",
+            scalar_cos.to_bits(),
+            scalar_out.cos[i]
+        );
         let scalar_acos = acos(x).to_bits();
         assert_eq!(
             scalar_acos, scalar_out.acos[i],
@@ -579,5 +594,75 @@ fn exhaustive_f32_all_4_billion_patterns() {
         merged.log2.max_ulp <= 2,
         "log2 max ULP {}",
         merged.log2.max_ulp
+    );
+}
+
+#[test]
+#[ignore = "exhaustive 2^30 [0, 1] atan2 four-octant sweep (~2-5s in release)"]
+fn exhaustive_atan2_all_unit_ratios_four_octants() {
+    use verim::math::atan2;
+
+    let started = Instant::now();
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    // Cover every binary32 value in [0.0, 1.0]: bit patterns 0x0000_0000..=0x3f80_0000.
+    let end_bits: u32 = 1.0_f32.to_bits() + 1;
+    let block: u32 = 1 << 16;
+    let total_blocks = end_bits.div_ceil(block) as u64;
+    let next_block = AtomicU64::new(0);
+
+    let worst = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(threads);
+        for _ in 0..threads {
+            let next_ref = &next_block;
+            handles.push(scope.spawn(move || {
+                let _guard = DeterministicFpGuard::enter();
+                let mut stat = UlpStat::default();
+                loop {
+                    let blk = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if blk >= total_blocks {
+                        break;
+                    }
+                    let start = (blk as u32) * block;
+                    let stop = start.saturating_add(block).min(end_bits);
+                    for bits in start..stop {
+                        let r = f32::from_bits(bits);
+                        let rd = f64::from(r);
+                        // Test all 4 octant reconstructions: (r, 1), (1, r), (1, -r), (r, -1).
+                        for (y, x, ref_angle) in [
+                            (r, 1.0_f32, rd.atan2(1.0) as f32),
+                            (1.0_f32, r, 1.0_f64.atan2(rd) as f32),
+                            (1.0_f32, -r, 1.0_f64.atan2(-rd) as f32),
+                            (r, -1.0_f32, rd.atan2(-1.0) as f32),
+                        ] {
+                            stat.record(bits, atan2(y, x), ref_angle);
+                        }
+                    }
+                }
+                stat
+            }));
+        }
+        let mut all = UlpStat::default();
+        for handle in handles {
+            all.merge(handle.join().expect("atan2 worker panicked"));
+        }
+        all
+    });
+
+    println!(
+        "\n=== exhaustive atan2 [0, 1] x 4 octants ({threads}T, {:.2?}): max_ulp={} worst_r=0x{:08x} ({:?}) got=0x{:08x} ref=0x{:08x} ===",
+        started.elapsed(),
+        worst.max_ulp,
+        worst.worst_input_bits,
+        f32::from_bits(worst.worst_input_bits),
+        worst.worst_got_bits,
+        worst.worst_ref_bits,
+    );
+    assert!(
+        worst.max_ulp <= 2,
+        "atan2 max ULP {} exceeded 2 at r=0x{:08x}",
+        worst.max_ulp,
+        worst.worst_input_bits
     );
 }

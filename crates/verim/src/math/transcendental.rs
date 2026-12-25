@@ -38,8 +38,13 @@ const LOG_POLY: [f64; 7] = [
 ];
 
 #[inline(always)]
-fn horner(x: f64, [leading, rest @ ..]: [f64; 7]) -> f64 {
-    rest.into_iter().fold(leading, |sum, coeff| sum * x + coeff)
+fn estrin7(x: f64, [c6, c5, c4, c3, c2, c1, c0]: [f64; 7]) -> f64 {
+    let x2 = x * x;
+    let x4 = x2 * x2;
+    let p0 = c0 + c1 * x;
+    let p1 = c2 + c3 * x;
+    let p2 = c4 + c5 * x;
+    (p0 + p1 * x2) + (p2 + c6 * x2) * x4
 }
 
 #[inline]
@@ -58,7 +63,7 @@ fn exp2_wide(x: f64) -> f32 {
     const RNE_MAGIC: f64 = 6_755_399_441_055_744.0;
     let integer = (x + RNE_MAGIC) - RNE_MAGIC;
     let fraction = x - integer;
-    let mantissa = 1.0 + fraction * horner(fraction, EXP2_POLY);
+    let mantissa = 1.0 + fraction * estrin7(fraction, EXP2_POLY);
     // The scale is an exact, normal binary64 power of two even when the result is
     // subnormal in binary32. The final conversion performs the binary32 rounding.
     let scale = f64::from_bits(((integer as i32 + 1023) as u64) << 52);
@@ -90,7 +95,7 @@ fn log2_wide(x: f32) -> f64 {
         exponent += 1;
     }
     let u = (mantissa - 1.0) / (mantissa + 1.0);
-    f64::from(exponent) + (2.0 * LOG2_E) * (u * horner(u * u, LOG_POLY))
+    f64::from(exponent) + (2.0 * LOG2_E) * (u * estrin7(u * u, LOG_POLY))
 }
 
 #[inline(always)]
@@ -279,7 +284,30 @@ pub fn ln_simd<S: Simd>(s: S, x: S::F32s) -> S::F32s {
 /// A zero exponent or a base of one returns one, including with a NaN counterpart. Finite
 /// negative nonzero bases require integer exponents. Odd integer exponents preserve the
 /// negative sign of the base, even on underflow or overflow.
+#[inline]
 pub fn powf(x: f32, y: f32) -> f32 {
+    if (f32::MIN_POSITIVE..f32::INFINITY).contains(&x) && abs_f32(y) < f32::INFINITY {
+        return pow_normal_positive(x, y);
+    }
+    powf_slow(x, y)
+}
+
+#[inline(always)]
+fn pow_normal_positive(x: f32, y: f32) -> f32 {
+    // Carry into the exponent at the first binary32 significand *above*
+    // sqrt(2), matching `powf_simd` bit-for-bit.
+    const CUTOFF: u32 = 0x0035_04f4;
+    let shifted = x.to_bits().wrapping_add(0x0080_0000 - CUTOFF);
+    let biased = shifted >> 23;
+    let fraction = shifted & 0x007f_ffff;
+    let m = f32::from_bits(fraction.wrapping_add(0x3f00_0000 + CUTOFF));
+    let e = (biased as i32 - 127) as f32;
+    pow_reduced(m, e, y)
+}
+
+#[cold]
+#[inline(never)]
+fn powf_slow(x: f32, y: f32) -> f32 {
     if y == 0.0 || x == 1.0 {
         return 1.0;
     }
@@ -320,7 +348,7 @@ pub fn powf(x: f32, y: f32) -> f32 {
 fn pow_reduced(m: f32, exponent: f32, y: f32) -> f32 {
     let m = f64::from(m);
     let u = (m - 1.0) / (m + 1.0);
-    let log = f64::from(exponent) + (2.0 * LOG2_E) * (u * horner(u * u, LOG_POLY));
+    let log = f64::from(exponent) + (2.0 * LOG2_E) * (u * estrin7(u * u, LOG_POLY));
     let z = f64::from(y) * log;
     // Saturation at these exact powers also handles gradual underflow. The
     // low bits of the biased RNE result supply the binary64 exponent directly.
@@ -330,7 +358,7 @@ fn pow_reduced(m: f32, exponent: f32, y: f32) -> f32 {
     let rounded = z + BIAS;
     let f = z - (rounded - BIAS);
     let scale = f64::from_bits(rounded.to_bits().wrapping_add(1023) << 52);
-    ((1.0 + f * horner(f, EXP2_POLY)) * scale) as f32
+    ((1.0 + f * estrin7(f, EXP2_POLY)) * scale) as f32
 }
 
 /// Applies [powf] independently to each SIMD lane with identical bits, binary64 range reduction,
@@ -356,10 +384,19 @@ pub fn powf_simd<S: Simd>(s: S, x: S::F32s, y: S::F32s) -> S::F32s {
         r
     };
     let (m, e, powers) = (lanes(m), lanes(e), lanes(y));
-    // Simd has no f64 registers. Keep this fixed-size map branch-free so
-    // LLVM packs it into two groups of four doubles on AVX2 (pairs on SSE2).
-    let mut results: [f32; crate::simd::MAX_SIMD_LANES] =
-        core::array::from_fn(|i| pow_reduced(m[i], e[i], powers[i]));
+    // Simd has no f64 registers. Keep fixed-width arrays branch-free so LLVM
+    // packs 4 lanes into two f64x2 vectors (SSE2/NEON/Wasm128) or 8 lanes into
+    // two f64x4 vectors (AVX2) without evaluating unused padding lanes.
+    let mut results = [0.0; crate::simd::MAX_SIMD_LANES];
+    if S::LANES == 4 {
+        let r4: [f32; 4] = core::array::from_fn(|i| pow_reduced(m[i], e[i], powers[i]));
+        results[0] = r4[0];
+        results[1] = r4[1];
+        results[2] = r4[2];
+        results[3] = r4[3];
+    } else {
+        results = core::array::from_fn(|i| pow_reduced(m[i], e[i], powers[i]));
+    }
     let exceptions = s.bitmask(s.mask_not(valid));
     if exceptions != 0 {
         repair_powers(&mut results, lanes(x), powers, exceptions);

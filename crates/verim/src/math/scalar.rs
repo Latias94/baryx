@@ -97,6 +97,13 @@ pub fn sqrt_f32(x: f32) -> f32 {
     crate::simd::sqrt_f32_fast(x)
 }
 
+/// Internal IEEE-754 exact `f32` square root for values already proved `>= 0.0` (never negative
+/// non-zero or `NaN`), avoiding redundant sign checks and XMM↔GPR NaN-masking on hot paths.
+#[inline(always)]
+pub(crate) fn sqrt_f32_nonneg(x: f32) -> f32 {
+    crate::simd::sqrt_f32_nonneg(x)
+}
+
 /// Correctly rounded IEEE-754 binary64 square root using an integer significand.
 ///
 /// Preserves both zero signs and positive infinity. Negative inputs and NaNs return a canonical

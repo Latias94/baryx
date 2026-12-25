@@ -2,7 +2,7 @@
 
 use core::arch::wasm32::*;
 
-use super::{Simd, Simd4, SimdLevel, sealed};
+use super::{Simd, Simd4, Simd4Ext, SimdLevel, sealed};
 
 /// Zero-sized capability token for compile-time `wasm32` `simd128` (`W4`).
 #[derive(Copy, Clone, Debug, Default)]
@@ -297,5 +297,43 @@ impl Simd4 for Wasm128Token {
             u32x4_shuffle::<0, 1, 4, 5>(t2, t3),
             u32x4_shuffle::<2, 3, 6, 7>(t2, t3),
         )
+    }
+}
+
+impl Simd4Ext for Wasm128Token {
+    #[inline(always)]
+    fn splat_lane<const LANE: usize>(self, a: Self::F32s) -> Self::F32s {
+        const { assert!(LANE < 4, "splat_lane index must be in 0..4") };
+        match LANE {
+            0 => u32x4_shuffle::<0, 0, 0, 0>(a, a),
+            1 => u32x4_shuffle::<1, 1, 1, 1>(a, a),
+            2 => u32x4_shuffle::<2, 2, 2, 2>(a, a),
+            _ => u32x4_shuffle::<3, 3, 3, 3>(a, a),
+        }
+    }
+
+    #[inline(always)]
+    fn swizzle_zzxx(self, a: Self::F32s) -> Self::F32s {
+        u32x4_shuffle::<2, 2, 0, 0>(a, a)
+    }
+
+    #[inline(always)]
+    fn swizzle_wwyy(self, a: Self::F32s) -> Self::F32s {
+        u32x4_shuffle::<3, 3, 1, 1>(a, a)
+    }
+
+    #[inline(always)]
+    fn swizzle_yxwz(self, a: Self::F32s) -> Self::F32s {
+        u32x4_shuffle::<1, 0, 3, 2>(a, a)
+    }
+
+    #[inline(always)]
+    fn swizzle_zwxy(self, a: Self::F32s) -> Self::F32s {
+        u32x4_shuffle::<2, 3, 0, 1>(a, a)
+    }
+
+    #[inline(always)]
+    fn lane0(self, a: Self::F32s) -> f32 {
+        f32x4_extract_lane::<0>(a)
     }
 }

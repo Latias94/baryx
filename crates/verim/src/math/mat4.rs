@@ -5,7 +5,7 @@ use core::ops::Mul;
 use super::{
     Mat3, Quat, Transform3, Vec3, Vec4, abs_f32, abs_f64, canonicalize_zero_f32, sqrt_f64, tan,
 };
-use crate::simd::Simd4;
+use crate::simd::{Simd4, Simd4Ext};
 
 // Use the existing four-lane tokens, including on AVX2 hosts. Their loads allow
 // unaligned storage; Vec4 only guarantees f32 alignment.
@@ -379,11 +379,18 @@ impl Mat4 {
     }
 
     #[inline(always)]
-    pub(crate) fn mul_vec4_with<S: Simd4>(s: S, a: Self, v: Vec4) -> Vec4 {
+    pub(crate) fn mul_vec4_with<S: Simd4Ext>(s: S, a: Self, v: Vec4) -> Vec4 {
         let load = |c: Vec4| s.load_f32s(&[c.x, c.y, c.z, c.w]);
         let [x, y, z, w] = [a.x_axis, a.y_axis, a.z_axis, a.w_axis].map(load);
-        let xy = s.add(s.mul(x, s.splat_f32(v.x)), s.mul(y, s.splat_f32(v.y)));
-        let zw = s.add(s.mul(z, s.splat_f32(v.z)), s.mul(w, s.splat_f32(v.w)));
+        let col = load(v);
+        let xy = s.add(
+            s.mul(x, s.splat_lane::<0>(col)),
+            s.mul(y, s.splat_lane::<1>(col)),
+        );
+        let zw = s.add(
+            s.mul(z, s.splat_lane::<2>(col)),
+            s.mul(w, s.splat_lane::<3>(col)),
+        );
         let sum = s.add(xy, zw);
         // Opposite infinities from overflowing products can produce different
         // NaN signs even when all input components are finite.
@@ -391,25 +398,45 @@ impl Mat4 {
     }
 
     #[inline(always)]
-    pub(crate) fn mul_mat4_with<S: Simd4>(s: S, a: Self, b: Self) -> Self {
+    pub(crate) fn mul_mat4_with<S: Simd4Ext>(s: S, a: Self, b: Self) -> Self {
         let load = |v: Vec4| s.load_f32s(&[v.x, v.y, v.z, v.w]);
         let [x, y, z, w] = [a.x_axis, a.y_axis, a.z_axis, a.w_axis].map(load);
         let product = |v: Vec4| {
-            let xy = s.add(s.mul(x, s.splat_f32(v.x)), s.mul(y, s.splat_f32(v.y)));
-            let zw = s.add(s.mul(z, s.splat_f32(v.z)), s.mul(w, s.splat_f32(v.w)));
-            let sum = s.add(xy, zw);
-            Self::store_column(s, s.select(s.cmp_eq(sum, sum), sum, s.splat_f32(f32::NAN)))
+            let col = load(v);
+            let xy = s.add(
+                s.mul(x, s.splat_lane::<0>(col)),
+                s.mul(y, s.splat_lane::<1>(col)),
+            );
+            let zw = s.add(
+                s.mul(z, s.splat_lane::<2>(col)),
+                s.mul(w, s.splat_lane::<3>(col)),
+            );
+            s.add(xy, zw)
         };
+        let mut c0 = product(b.x_axis);
+        let mut c1 = product(b.y_axis);
+        let mut c2 = product(b.z_axis);
+        let mut c3 = product(b.w_axis);
+        // Any NaN in any column propagates through the lane-wise sum; opposite infinities
+        // also enter this inline rare path where only actual NaN lanes are canonicalized.
+        let check = s.add(s.add(c0, c1), s.add(c2, c3));
+        if s.bitmask(s.cmp_eq(check, check)) != 0xf {
+            let nan = s.splat_f32(f32::NAN);
+            c0 = s.select(s.cmp_eq(c0, c0), c0, nan);
+            c1 = s.select(s.cmp_eq(c1, c1), c1, nan);
+            c2 = s.select(s.cmp_eq(c2, c2), c2, nan);
+            c3 = s.select(s.cmp_eq(c3, c3), c3, nan);
+        }
         Self::from_cols(
-            product(b.x_axis),
-            product(b.y_axis),
-            product(b.z_axis),
-            product(b.w_axis),
+            Self::store_column(s, c0),
+            Self::store_column(s, c1),
+            Self::store_column(s, c2),
+            Self::store_column(s, c3),
         )
     }
 
     #[inline(always)]
-    pub(crate) fn inverse_with<S: Simd4>(s: S, m: Self) -> Self {
+    pub(crate) fn inverse_with<S: Simd4Ext>(s: S, m: Self) -> Self {
         let load = |v: Vec4| s.load_f32s(&[v.x, v.y, v.z, v.w]);
         let (a, b, c, d) = s.transpose_4x4(
             load(m.x_axis),
@@ -417,53 +444,73 @@ impl Mat4 {
             load(m.z_axis),
             load(m.w_axis),
         );
-        // For each omitted row, expand down Y, X, W, Z respectively. The first
-        // two lanes need ZW minors, the last two XY minors.
-        let [a, b, c, d] = [a, b, c, d].map(|v| Self::store_column(s, v));
-        let minor = |i: Vec4, j: Vec4| {
-            let left = |v: Vec4| s.load_f32s(&[v.z, v.z, v.x, v.x]);
-            let right = |v: Vec4| s.load_f32s(&[v.w, v.w, v.y, v.y]);
-            s.sub(s.mul(left(i), right(j)), s.mul(left(j), right(i)))
-        };
-        let (ab, ac, ad) = (minor(a, b), minor(a, c), minor(a, d));
-        let (bc, bd, cd) = (minor(b, c), minor(b, d), minor(c, d));
-        let [p, q, r, t] = [a, b, c, d].map(|v| s.load_f32s(&[v.y, v.x, v.w, v.z]));
-        let cofactor = |x, y, z| s.add(s.sub(x, y), z);
-        let x = cofactor(s.mul(q, cd), s.mul(r, bd), s.mul(t, bc));
-        let y = cofactor(s.mul(p, cd), s.mul(r, ad), s.mul(t, ac));
-        let z = cofactor(s.mul(p, bd), s.mul(q, ad), s.mul(t, ab));
-        let w = cofactor(s.mul(p, bc), s.mul(q, ac), s.mul(r, ab));
-        let terms = Self::store_column(s, s.mul(x, s.load_f32s(&[a.x, a.y, a.z, a.w])));
-        let det = (terms.x - terms.y) + (terms.z - terms.w);
-
-        // Keep the scale of each column in [2^-30, 2^30] so products of four
-        // column maxima stay normal, and route matrices with |det| <= bound / 1024
-        // (loss of >10 bits of precision in binary32) to the exact binary64 fallback.
+        // Keep all four transposed rows in SIMD registers and evaluate the six 2x2
+        // minors in two stages so peak live vectors stay within 16 XMM registers.
+        let (p, q, r, t) = (
+            s.swizzle_yxwz(a),
+            s.swizzle_yxwz(b),
+            s.swizzle_yxwz(c),
+            s.swizzle_yxwz(d),
+        );
         let maxima = s.max(s.max(s.abs(p), s.abs(q)), s.max(s.abs(r), s.abs(t)));
         let bounded = s.mask_and(
             s.cmp_ge(maxima, s.splat_f32(1.0 / 1_073_741_824.0)),
             s.cmp_le(maxima, s.splat_f32(1_073_741_824.0)),
         );
-        let maxima = Self::store_column(s, maxima);
-        let bound = (maxima.x * maxima.y) * (maxima.z * maxima.w);
+        let pair_prod = s.mul(maxima, s.swizzle_yxwz(maxima));
+        let bound = s.lane0(s.mul(pair_prod, s.swizzle_zwxy(pair_prod)));
+
+        let minor = |u, v| {
+            s.sub(
+                s.mul(s.swizzle_zzxx(u), s.swizzle_wwyy(v)),
+                s.mul(s.swizzle_zzxx(v), s.swizzle_wwyy(u)),
+            )
+        };
+        let cd = minor(c, d);
+        let bd = minor(b, d);
+        let bc = minor(b, c);
+
+        let cofactor = |u, v, w| s.add(s.sub(u, v), w);
+        let x = cofactor(s.mul(q, cd), s.mul(r, bd), s.mul(t, bc));
+
+        // det = (terms.x - terms.y) + (terms.z - terms.w) evaluated in-register.
+        let terms = s.mul(x, a);
+        let diff = s.sub(terms, s.swizzle_yxwz(terms));
+        let det = s.lane0(s.add(diff, s.swizzle_zwxy(diff)));
+
+        // Keep the scale of each column in [2^-30, 2^30] so products of four
+        // column maxima stay normal, and route matrices with |det| <= bound / 1024
+        // (loss of >10 bits of precision in binary32) to the exact binary64 fallback.
         if !(s.bitmask(bounded) == 0xf && abs_f32(det) > (1.0 / 1024.0) * bound && det.is_normal())
         {
             return m.inverse_or_zero_f64();
         }
+
+        // Consume cd/bd/bc before forming A-row minors to keep register pressure low.
+        let y0 = s.mul(p, cd);
+        let z0 = s.mul(p, bd);
+        let w0 = s.mul(p, bc);
+
+        let ad = minor(a, d);
+        let ac = minor(a, c);
+        let ab = minor(a, b);
+
+        let y = cofactor(y0, s.mul(r, ad), s.mul(t, ac));
+        let z = cofactor(z0, s.mul(q, ad), s.mul(t, ab));
+        let w = cofactor(w0, s.mul(q, ac), s.mul(r, ab));
+
+        const ALT_SIGN_BITS: [u32; 4] = [0, 0x8000_0000, 0, 0x8000_0000];
         let inv = 1.0 / det;
-        let sign = s.load_f32s(&[inv, -inv, inv, -inv]);
+        let sign = s.bits_to_f32(
+            s.bit_xor_u32(s.f32_to_bits(s.splat_f32(inv)), s.load_u32s(&ALT_SIGN_BITS)),
+        );
+        let neg_sign = s.neg(sign);
         let scale = |v, f| s.canonicalize_zero(s.mul(v, f));
-        let [x, y, z, w] = [
-            scale(x, sign),
-            scale(y, s.neg(sign)),
-            scale(z, sign),
-            scale(w, s.neg(sign)),
-        ];
         Self::from_cols(
-            Self::store_column(s, x),
-            Self::store_column(s, y),
-            Self::store_column(s, z),
-            Self::store_column(s, w),
+            Self::store_column(s, scale(x, sign)),
+            Self::store_column(s, scale(y, neg_sign)),
+            Self::store_column(s, scale(z, sign)),
+            Self::store_column(s, scale(w, neg_sign)),
         )
     }
 

@@ -61,20 +61,36 @@ fn quat_sqrt(value: f64) -> f64 {
 
 #[inline(always)]
 fn pack_quat<const BITS: u32>(q: Quat) -> u64 {
-    let values = [q.x, q.y, q.z, q.w];
-    let [x, y, z, w] = values.map(f64::from);
+    let x = f64::from(q.x);
+    let y = f64::from(q.y);
+    let z = f64::from(q.z);
+    let w = f64::from(q.w);
     let length_squared = ((x * x + y * y) + z * z) + w * w;
     if !(length_squared > 0.0 && length_squared.is_finite()) {
         return 3; // Identity, omitting W.
     }
     // Unsigned magnitudes retain the first maximum even for subnormals.
-    let [ax, ay, az, aw] = values.map(|v| v.to_bits() & 0x7fff_ffff);
+    let bx = q.x.to_bits();
+    let by = q.y.to_bits();
+    let bz = q.z.to_bits();
+    let bw = q.w.to_bits();
+    let ax = bx & 0x7fff_ffff;
+    let ay = by & 0x7fff_ffff;
+    let az = bz & 0x7fff_ffff;
+    let aw = bw & 0x7fff_ffff;
     let xy = usize::from(ax < ay);
     let zw = 2 + usize::from(az < aw);
-    let largest = if ax.max(ay) < az.max(aw) { zw } else { xy };
+    let use_zw = ax.max(ay) < az.max(aw);
+    let largest = if use_zw { zw } else { xy };
+    let xy_bits = if ax < ay { by } else { bx };
+    let zw_bits = if az < aw { bw } else { bz };
+    let omitted_bits = if use_zw { zw_bits } else { xy_bits };
+    let a = if largest == 0 { y } else { x };
+    let b = if largest <= 1 { z } else { y };
+    let c = if largest <= 2 { w } else { z };
     let max_code = (1_u32 << (BITS - 1)) - 1;
     let scale = (f64::from(max_code) * SQRT_2) / quat_sqrt(length_squared);
-    let sign = u64::from(values[largest].to_bits() & 0x8000_0000) << 32;
+    let sign = u64::from(omitted_bits & 0x8000_0000) << 32;
     let scale = f64::from_bits(scale.to_bits() | sign);
     let encode = |v: f64| {
         // Retained magnitudes are bounded by length / sqrt(2). At this bias
@@ -82,8 +98,6 @@ fn pack_quat<const BITS: u32>(q: Quat) -> u64 {
         const BIAS: f64 = 6_755_399_441_055_744.0;
         (BIAS + v * scale).to_bits() & ((1_u64 << BITS) - 1)
     };
-    let keep = |i: usize| f64::from(values[i + usize::from(i >= largest)]);
-    let (a, b, c) = (keep(0), keep(1), keep(2));
     largest as u64 | (encode(a) << 2) | (encode(b) << (2 + BITS)) | (encode(c) << (2 + 2 * BITS))
 }
 
@@ -115,16 +129,22 @@ fn unpack_quat<const BITS: u32>(bits: u64) -> Quat {
         [a * scale, b * scale, c * scale, 0.0]
     }
     .map(|v| v as f32);
-    // Start with the retained components in order, then overwrite the
-    // omitted slot. Each of the two inner positions has only two candidates.
-    let mut values = [
-        a,
-        if largest == 0 { a } else { b },
-        if largest == 3 { c } else { b },
-        c,
-    ];
-    values[largest as usize] = omitted;
-    let [x, y, z, w] = values;
+    let x = if largest == 0 { omitted } else { a };
+    let y = if largest == 1 {
+        omitted
+    } else if largest == 0 {
+        a
+    } else {
+        b
+    };
+    let z = if largest == 2 {
+        omitted
+    } else if largest == 3 {
+        c
+    } else {
+        b
+    };
+    let w = if largest == 3 { omitted } else { c };
     Quat::from_xyzw(x, y, z, w)
 }
 

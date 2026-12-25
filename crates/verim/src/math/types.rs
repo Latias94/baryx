@@ -4,9 +4,9 @@ use core::ops::{Add, AddAssign, Mul, Neg, Sub, SubAssign};
 
 use super::scalar::{
     SUBNORMAL_FLUSH_THRESHOLD, abs_f32, abs_f64, canonicalize_zero_f32, flush_subnormal_f32,
-    lerp_f32, max_f32, min_f32, narrow_down_f32, narrow_up_f32, sqrt_f32,
+    lerp_f32, max_f32, min_f32, narrow_down_f32, narrow_up_f32, sqrt_f32, sqrt_f32_nonneg,
 };
-use super::trig::{acos, atan2, sin_cos, slerp_sines};
+use super::trig::{acos, atan2, sin_cos, sin_cos_first_quadrant, slerp_sines};
 
 /// 2D single-precision vector (`#[repr(C)]` layout matching `glam::Vec2`).
 #[repr(C)]
@@ -69,20 +69,36 @@ impl Vec2 {
     #[inline(always)]
     pub fn normalize_or_zero(self) -> Self {
         let len_sq = self.length_squared();
-        if len_sq.is_finite() && len_sq > SUBNORMAL_FLUSH_THRESHOLD {
-            return self * (1.0 / sqrt_f32(len_sq));
+        if len_sq > SUBNORMAL_FLUSH_THRESHOLD && len_sq < f32::INFINITY {
+            return self * (1.0 / sqrt_f32_nonneg(len_sq));
         }
-        let scale = max_f32(abs_f32(self.x), abs_f32(self.y));
-        if !self.is_finite() || scale == 0.0 {
+        let packed = Self::normalize_slow_factors(self.x, self.y);
+        if packed == 0 {
             return Self::ZERO;
+        }
+        let scale = f32::from_bits(packed as u32);
+        let inv_len = f32::from_bits((packed >> 32) as u32);
+        Self::new(
+            flush_subnormal_f32((self.x / scale) * inv_len),
+            flush_subnormal_f32((self.y / scale) * inv_len),
+        )
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn normalize_slow_factors(x: f32, y: f32) -> u64 {
+        let scale = max_f32(abs_f32(x), abs_f32(y));
+        if !(x.is_finite() && y.is_finite()) || scale == 0.0 {
+            return 0;
         }
         // Divide directly: the reciprocal of a near-MAX scale can be subnormal.
-        let scaled = Self::new(self.x / scale, self.y / scale);
-        let len = scaled.length();
+        let scaled = Self::new(x / scale, y / scale);
+        let len = sqrt_f32_nonneg(scaled.length_squared());
         if scale <= SUBNORMAL_FLUSH_THRESHOLD / len {
-            return Self::ZERO;
+            return 0;
         }
-        (scaled * (1.0 / len)).flush_subnormal()
+        let inv_len = 1.0 / len;
+        u64::from(scale.to_bits()) | (u64::from(inv_len.to_bits()) << 32)
     }
 
     /// Component-wise deterministic minimum.
@@ -259,20 +275,37 @@ impl Vec3 {
     #[inline(always)]
     pub fn normalize_or_zero(self) -> Self {
         let len_sq = self.length_squared();
-        if len_sq.is_finite() && len_sq > SUBNORMAL_FLUSH_THRESHOLD {
-            return self * (1.0 / sqrt_f32(len_sq));
+        if len_sq > SUBNORMAL_FLUSH_THRESHOLD && len_sq < f32::INFINITY {
+            return self * (1.0 / sqrt_f32_nonneg(len_sq));
         }
-        let scale = max_f32(max_f32(abs_f32(self.x), abs_f32(self.y)), abs_f32(self.z));
-        if !self.is_finite() || scale == 0.0 {
+        let packed = Self::normalize_slow_factors(self.x, self.y, self.z);
+        if packed == 0 {
             return Self::ZERO;
+        }
+        let scale = f32::from_bits(packed as u32);
+        let inv_len = f32::from_bits((packed >> 32) as u32);
+        Self::new(
+            flush_subnormal_f32((self.x / scale) * inv_len),
+            flush_subnormal_f32((self.y / scale) * inv_len),
+            flush_subnormal_f32((self.z / scale) * inv_len),
+        )
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn normalize_slow_factors(x: f32, y: f32, z: f32) -> u64 {
+        let scale = max_f32(max_f32(abs_f32(x), abs_f32(y)), abs_f32(z));
+        if !(x.is_finite() && y.is_finite() && z.is_finite()) || scale == 0.0 {
+            return 0;
         }
         // Divide directly: the reciprocal of a near-MAX scale can be subnormal.
-        let scaled = Self::new(self.x / scale, self.y / scale, self.z / scale);
-        let len = scaled.length();
+        let scaled = Self::new(x / scale, y / scale, z / scale);
+        let len = sqrt_f32_nonneg(scaled.length_squared());
         if scale <= SUBNORMAL_FLUSH_THRESHOLD / len {
-            return Self::ZERO;
+            return 0;
         }
-        (scaled * (1.0 / len)).flush_subnormal()
+        let inv_len = 1.0 / len;
+        u64::from(scale.to_bits()) | (u64::from(inv_len.to_bits()) << 32)
     }
 
     /// Component-wise deterministic minimum.
@@ -453,25 +486,40 @@ impl Vec4 {
     #[inline]
     pub fn normalize_or_zero(self) -> Self {
         let len_sq = self.length_squared();
-        if len_sq.is_finite() && len_sq > SUBNORMAL_FLUSH_THRESHOLD {
-            return (self * (1.0 / sqrt_f32(len_sq))).flush_subnormal();
+        if len_sq > SUBNORMAL_FLUSH_THRESHOLD && len_sq < f32::INFINITY {
+            return (self * (1.0 / sqrt_f32_nonneg(len_sq))).flush_subnormal();
         }
-        let a = self.abs();
-        let scale = max_f32(max_f32(a.x, a.y), max_f32(a.z, a.w));
-        if !self.is_finite() || scale == 0.0 {
+        let packed = Self::normalize_slow_factors(self.x, self.y, self.z, self.w);
+        if packed == 0 {
             return Self::ZERO;
         }
-        let scaled = Self::new(
-            self.x / scale,
-            self.y / scale,
-            self.z / scale,
-            self.w / scale,
+        let scale = f32::from_bits(packed as u32);
+        let inv_len = f32::from_bits((packed >> 32) as u32);
+        Self::new(
+            flush_subnormal_f32((self.x / scale) * inv_len),
+            flush_subnormal_f32((self.y / scale) * inv_len),
+            flush_subnormal_f32((self.z / scale) * inv_len),
+            flush_subnormal_f32((self.w / scale) * inv_len),
+        )
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn normalize_slow_factors(x: f32, y: f32, z: f32, w: f32) -> u64 {
+        let scale = max_f32(
+            max_f32(abs_f32(x), abs_f32(y)),
+            max_f32(abs_f32(z), abs_f32(w)),
         );
-        let len = scaled.length();
-        if scale <= SUBNORMAL_FLUSH_THRESHOLD / len {
-            return Self::ZERO;
+        if !(x.is_finite() && y.is_finite() && z.is_finite() && w.is_finite()) || scale == 0.0 {
+            return 0;
         }
-        (scaled * (1.0 / len)).flush_subnormal()
+        let scaled = Self::new(x / scale, y / scale, z / scale, w / scale);
+        let len = sqrt_f32_nonneg(scaled.length_squared());
+        if scale <= SUBNORMAL_FLUSH_THRESHOLD / len {
+            return 0;
+        }
+        let inv_len = 1.0 / len;
+        u64::from(scale.to_bits()) | (u64::from(inv_len.to_bits()) << 32)
     }
 
     /// Interpolates component-wise with [lerp_f32], preserving exact endpoints.
@@ -1001,14 +1049,16 @@ impl Quat {
         let dot = self.dot(rhs);
         let (a, b) = self.shortest_arc(rhs, dot);
         let aligned_dot = abs_f32(dot);
-        let (left, right) = if aligned_dot >= 0.9995 {
-            (1.0 - t, t)
-        } else {
+        let (left, right) = if aligned_dot < 0.9995 {
             let theta = Self::interpolation_angle(aligned_dot);
-            let (sin_t, cos_t) = sin_cos(t * theta);
-            let sin_theta = sqrt_f32(1.0 - aligned_dot * aligned_dot);
+            let (sin_t, cos_t) = sin_cos_first_quadrant(t * theta);
+            let sin_theta = sqrt_f32_nonneg(1.0 - aligned_dot * aligned_dot);
             // The common positive divisor cancels in the final normalization.
             (sin_theta * cos_t - aligned_dot * sin_t, sin_t)
+        } else if aligned_dot >= 0.9995 {
+            (1.0 - t, t)
+        } else {
+            return Self::IDENTITY;
         };
         a.normalized_blend(b, left, right)
     }
@@ -1039,7 +1089,7 @@ impl Quat {
         let p1 = 0.149_762_29 + z * 0.092_961_7;
         let p2 = 0.033_462_778 + z * 0.151_079_5;
         let p3 = -0.180_172_43 + z * 0.219_347_97;
-        sqrt_f32(z) * ((p0 + z2 * p1) + (z2 * z2) * (p2 + z2 * p3))
+        sqrt_f32_nonneg(z) * ((p0 + z2 * p1) + (z2 * z2) * (p2 + z2 * p3))
     }
 
     #[inline]
@@ -1078,8 +1128,9 @@ impl Quat {
             w: (self.w * a) + (rhs.w * b),
         };
         let len_sq = q.dot(q);
-        if len_sq.is_finite() && len_sq > SUBNORMAL_FLUSH_THRESHOLD {
-            let v = (Vec4::new(q.x, q.y, q.z, q.w) * (1.0 / sqrt_f32(len_sq))).flush_subnormal();
+        if len_sq > SUBNORMAL_FLUSH_THRESHOLD && len_sq < f32::INFINITY {
+            let v =
+                (Vec4::new(q.x, q.y, q.z, q.w) * (1.0 / sqrt_f32_nonneg(len_sq))).flush_subnormal();
             Self::from_xyzw(v.x, v.y, v.z, v.w)
         } else {
             q.normalize()

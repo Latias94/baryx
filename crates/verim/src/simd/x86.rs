@@ -2,7 +2,7 @@
 
 use core::arch::x86_64::*;
 
-use super::{Simd, Simd4, SimdDispatch, SimdLevel, sealed};
+use super::{Simd, Simd4, Simd4Ext, SimdDispatch, SimdLevel, sealed};
 
 /// Zero-sized capability token for baseline `x86_64` SSE2 (`W4`).
 #[derive(Copy, Clone, Debug, Default)]
@@ -344,6 +344,52 @@ impl Simd4 for Sse2Token {
                 _mm_movehl_ps(t3, t2),
             )
         }
+    }
+}
+
+impl Simd4Ext for Sse2Token {
+    #[inline(always)]
+    fn splat_lane<const LANE: usize>(self, a: Self::F32s) -> Self::F32s {
+        const { assert!(LANE < 4, "splat_lane index must be in 0..4") };
+        // SAFETY: The module is compiled only when the target guarantees SSE2.
+        unsafe {
+            match LANE {
+                0 => _mm_shuffle_ps::<0x00>(a, a),
+                1 => _mm_shuffle_ps::<0x55>(a, a),
+                2 => _mm_shuffle_ps::<0xAA>(a, a),
+                _ => _mm_shuffle_ps::<0xFF>(a, a),
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn swizzle_zzxx(self, a: Self::F32s) -> Self::F32s {
+        // SAFETY: The module is compiled only when the target guarantees SSE2.
+        unsafe { _mm_shuffle_ps::<0b00_00_10_10>(a, a) }
+    }
+
+    #[inline(always)]
+    fn swizzle_wwyy(self, a: Self::F32s) -> Self::F32s {
+        // SAFETY: The module is compiled only when the target guarantees SSE2.
+        unsafe { _mm_shuffle_ps::<0b01_01_11_11>(a, a) }
+    }
+
+    #[inline(always)]
+    fn swizzle_yxwz(self, a: Self::F32s) -> Self::F32s {
+        // SAFETY: The module is compiled only when the target guarantees SSE2.
+        unsafe { _mm_shuffle_ps::<0b10_11_00_01>(a, a) }
+    }
+
+    #[inline(always)]
+    fn swizzle_zwxy(self, a: Self::F32s) -> Self::F32s {
+        // SAFETY: The module is compiled only when the target guarantees SSE2.
+        unsafe { _mm_shuffle_ps::<0b01_00_11_10>(a, a) }
+    }
+
+    #[inline(always)]
+    fn lane0(self, a: Self::F32s) -> f32 {
+        // SAFETY: The module is compiled only when the target guarantees SSE2.
+        unsafe { _mm_cvtss_f32(a) }
     }
 }
 

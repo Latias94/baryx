@@ -1,6 +1,6 @@
 //! Portable 4-lane scalar SIMD backend (`Scalar4Token`, 100% safe, Miri & oracle baseline).
 
-use super::{Simd, Simd4, SimdLevel, sealed};
+use super::{Simd, Simd4, Simd4Ext, SimdLevel, sealed};
 use crate::math::{abs_f32, max_f32, max_zero_f32, min_f32};
 
 /// Zero-sized capability token for the portable 4-lane scalar backend.
@@ -536,5 +536,38 @@ impl Simd4 for Scalar4Token {
             F32x4Scalar([r0.0[2], r1.0[2], r2.0[2], r3.0[2]]),
             F32x4Scalar([r0.0[3], r1.0[3], r2.0[3], r3.0[3]]),
         )
+    }
+}
+
+impl Simd4Ext for Scalar4Token {
+    #[inline(always)]
+    fn splat_lane<const LANE: usize>(self, a: Self::F32s) -> Self::F32s {
+        const { assert!(LANE < 4, "splat_lane index must be in 0..4") };
+        F32x4Scalar([a.0[LANE]; 4])
+    }
+
+    #[inline(always)]
+    fn swizzle_zzxx(self, a: Self::F32s) -> Self::F32s {
+        F32x4Scalar([a.0[2], a.0[2], a.0[0], a.0[0]])
+    }
+
+    #[inline(always)]
+    fn swizzle_wwyy(self, a: Self::F32s) -> Self::F32s {
+        F32x4Scalar([a.0[3], a.0[3], a.0[1], a.0[1]])
+    }
+
+    #[inline(always)]
+    fn swizzle_yxwz(self, a: Self::F32s) -> Self::F32s {
+        F32x4Scalar([a.0[1], a.0[0], a.0[3], a.0[2]])
+    }
+
+    #[inline(always)]
+    fn swizzle_zwxy(self, a: Self::F32s) -> Self::F32s {
+        F32x4Scalar([a.0[2], a.0[3], a.0[0], a.0[1]])
+    }
+
+    #[inline(always)]
+    fn lane0(self, a: Self::F32s) -> f32 {
+        a.0[0]
     }
 }
