@@ -6482,11 +6482,6 @@ impl<P: WorldPos3> World3dCore<P> {
                 request(b.id, b.steps, b.iters);
             }
         }
-        #[cfg(feature = "articulation")]
-        if s.trees.any_awake() {
-            s.trees
-                .sync_body_budgets(cfg, |id, extra| request(id, extra, 0));
-        }
         if !reuse {
             for (k, p) in topology.contacts.iter().enumerate() {
                 if p.sensor.is_some() {
@@ -6531,6 +6526,10 @@ impl<P: WorldPos3> World3dCore<P> {
             let result = blocks.prepare(s, graph, g, dt);
             s.custom = blocks;
             result?;
+        }
+        #[cfg(feature = "articulation")]
+        if s.trees.any_awake() {
+            s.trees.sync_connected_budgets(cfg, g);
         }
         if !reuse {
             graph.sort_mesh_contacts();

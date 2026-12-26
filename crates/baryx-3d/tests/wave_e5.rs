@@ -812,3 +812,31 @@ fn p2_6_transverse_moving_link_relative_toi() {
     let expected = 0.5 * (1. - 0.2 * std::f32::consts::FRAC_1_SQRT_2);
     assert!((fraction.unwrap() - expected).abs() < 1e-4);
 }
+
+#[test]
+fn p2_6_bullet_intercepts_transverse_moving_link_end_to_end() {
+    let mut w = world();
+    let tree = floating(-Vec3::Y, Vec3::Y * 120., Vec3::ZERO);
+    let id = w.create_articulation(tree).unwrap();
+    let link = w.articulation_link(id, 0).unwrap();
+    let shape = ball(0.1);
+    w.attach_articulation_shape(link, shape.clone()).unwrap();
+
+    let mut bullet_desc = BodyDesc3d::dynamic_at(-Vec3::X);
+    bullet_desc.linear_velocity = Vec3::X * 120.;
+    bullet_desc.is_bullet = true;
+    let bullet = w.create_body(bullet_desc).unwrap();
+    w.attach_shape(bullet, shape).unwrap();
+
+    w.step(H).unwrap();
+    let bp = w.body_transform(bullet).unwrap().p;
+    // Endpoints without mid-step sweep would be (+1, 0, 0) and (0, +1, 0), missing completely.
+    // With swept link CCD, the bullet stops at impact fraction ~0.4293 (x ~ -0.1414).
+    let expected_x = -1. + 2. * 0.5 * (1. - 0.2 * std::f32::consts::FRAC_1_SQRT_2);
+    assert!(
+        (bp.x - expected_x).abs() < 0.02,
+        "bullet tunneled past transverse moving link: pos={bp:?}, expected_x={expected_x}"
+    );
+    let bv = w.body_velocity(bullet).unwrap().0;
+    assert!(bv.x < 110., "bullet velocity was not deflected: {bv:?}");
+}

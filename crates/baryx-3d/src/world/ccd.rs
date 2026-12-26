@@ -1105,7 +1105,7 @@ impl<P: WorldPos3> SweepScene<'_, P> {
             {
                 self.s
                     .trees
-                    .ccd_links(area, origin, |link, sid, desc, tb| {
+                    .ccd_link_sweeps(area, origin, |link, sid, desc, tb0, tb1| {
                         let owner = link.0.body();
                         if !da.filter.matches(desc.filter)
                             || !self.filter.should_collide(
@@ -1120,9 +1120,12 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                             return Ok(());
                         }
                         let samples = if path.is_empty() { &end[1..] } else { path };
+                        let inv_n = 1. / samples.len() as f32;
+                        let target_delta = tb1.p - tb0.p;
+                        let target_spin = turn(tb0.q, tb1.q);
                         let mut prev = (Vec3::ZERO, Quat::IDENTITY);
                         for (k, &(p, q)) in samples.iter().enumerate() {
-                            let t = k as f32 / samples.len() as f32;
+                            let t = k as f32 * inv_n;
                             if t >= fraction {
                                 break;
                             }
@@ -1132,16 +1135,22 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                 p: prev.0 + (r - arm),
                                 q: prev.1 * ta.q,
                             };
+                            let target_step = target_delta * inv_n;
+                            let relative = (p - prev.0) - target_step;
+                            let other = Transform3 {
+                                p: tb0.p + target_delta * t,
+                                q: rotate_by(tb0.q, target_spin, t),
+                            };
                             let mut result = None;
                             geom::visit_pivot_hits_3d(
                                 &da.shape,
                                 start,
-                                p - prev.0,
+                                relative,
                                 spin,
                                 r,
                                 &desc.shape,
-                                tb,
-                                Vec3::ZERO,
+                                other,
+                                target_spin * inv_n,
                                 Vec3::ZERO,
                                 min_f32(1., (fraction - t) * samples.len() as f32),
                                 mode,
@@ -1155,7 +1164,7 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                 },
                             );
                             if let Some(h) = result {
-                                let time = (k as f32 + h.fraction) / samples.len() as f32;
+                                let time = (k as f32 + h.fraction) * inv_n;
                                 let key = (id, sid, h.subshape);
                                 if time < fraction
                                     || (time == fraction
@@ -1221,7 +1230,9 @@ impl<P: WorldPos3> SweepScene<'_, P> {
                                             link: Some(link),
                                             target_version: 0,
                                             capped: h.status == ShapeCastStatus::IterationCap,
-                                            lever: arm + h.witness_query - motion.0,
+                                            lever: arm + h.witness_query
+                                                - prev.0
+                                                - relative * h.fraction,
                                             carry: Vec3::ZERO,
                                             target_motion: (Vec3::ZERO, Quat::IDENTITY),
                                             target_carry: Vec3::ZERO,

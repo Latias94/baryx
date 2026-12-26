@@ -246,7 +246,6 @@ impl<P: WorldPos3> Trees<P> {
         }
         Ok(())
     }
-    #[allow(dead_code)] // Consumed by the moving-target CCD pass after integration.
     pub(super) fn ccd_link_sweeps(
         &self,
         area: Aabb3,
@@ -277,26 +276,6 @@ impl<P: WorldPos3> Trees<P> {
                     q: frame.q * local.q,
                 };
                 visit(ArticulationLinkId(e.id, c.link), c.id, &c.desc, start, end)?;
-            }
-        }
-        Ok(())
-    }
-    pub(super) fn ccd_links(
-        &self,
-        area: Aabb3,
-        origin: DVec3,
-        mut visit: impl FnMut(ArticulationLinkId, ShapeId, &ShapeDesc3d, Transform3) -> Res,
-    ) -> Res {
-        for e in &self.entries {
-            if !e.cached_aabb.intersects(area) {
-                continue;
-            }
-            for c in e.shapes.iter() {
-                let mut t = e.tree.link_world_pose(c.link)? * c.desc.local_transform;
-                t.p = host::subtract(e.origin.to_dvec3(), origin)
-                    .offset(t.p)
-                    .sub_to_f32(DVec3::ZERO);
-                visit(ArticulationLinkId(e.id, c.link), c.id, &c.desc, t)?;
             }
         }
         Ok(())

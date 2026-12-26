@@ -686,7 +686,6 @@ impl<P: WorldPos3> Trees<P> {
             }
         }
     }
-    #[allow(dead_code)] // Direct graph interface for the coordinated solver call site.
     pub(in crate::world) fn sync_connected_budgets(
         &mut self,
         cfg: SolverConfig,
