@@ -136,7 +136,12 @@ impl StrandGradient3d {
 pub struct HairMaterial3d {
     /// Root-to-tip gravity multiplier (`0.0` = weightless, `1.0` = full gravity).
     pub gravity_factor: StrandGradient3d,
-    /// Base bend/twist compliance (`>= 0.0`, inverse stiffness).
+    /// Base bend/twist compliance in physical SI units (`>= 0.0`, inverse torsional stiffness).
+    ///
+    /// At static equilibrium each joint bends by `dtheta = 4 * bend_compliance * torque`
+    /// (`bend_compliance = segment_length / (4 * EI)` for flexural rigidity `EI`).
+    /// For typical `0.01 kg/vertex` hair locks, `0.05..=0.30` yields silky, flowing motion;
+    /// values near `1e-5` correspond to rigid metal wire (`EI ~ 1000 N*m^2`).
     pub bend_compliance: f32,
     /// 4-stop bend compliance multiplier interpolated at `0%`, `33%`, `66%`, and `100%` length.
     pub bend_compliance_multiplier: [f32; 4],
@@ -170,17 +175,17 @@ pub struct HairMaterial3d {
 impl Default for HairMaterial3d {
     fn default() -> Self {
         Self {
-            gravity_factor: StrandGradient3d::new(0.2, 1.0, 0.0, 1.0),
-            bend_compliance: 1.0e-5,
-            bend_compliance_multiplier: [1.0, 1.0, 1.0, 1.0],
+            gravity_factor: StrandGradient3d::new(0.25, 1.0, 0.0, 1.0),
+            bend_compliance: 0.06,
+            bend_compliance_multiplier: [0.25, 1.0, 2.5, 4.0],
             stretch_compliance: 1.0e-7,
             global_pose_stiffness: StrandGradient3d::constant(0.0),
             gravity_preload_factor: 0.0,
-            radius: StrandGradient3d::constant(0.005),
-            world_transform_influence: StrandGradient3d::new(0.0, 1.0, 0.0, 1.0),
+            radius: StrandGradient3d::constant(0.008),
+            world_transform_influence: StrandGradient3d::new(0.15, 0.95, 0.0, 1.0),
             inertia_multiplier: 10.0,
             linear_damping_scale: 1.0,
-            angular_damping: 2.0,
+            angular_damping: 1.5,
             max_angular_velocity: 50.0,
             angle_limit: None,
             enable_lra: true,
@@ -190,6 +195,91 @@ impl Default for HairMaterial3d {
 }
 
 impl HairMaterial3d {
+    /// Preset for long flowing anime / character hair locks (`~0.01 kg/vertex`).
+    pub const fn silky_hair() -> Self {
+        Self {
+            gravity_factor: StrandGradient3d::new(0.35, 1.0, 0.0, 1.0),
+            bend_compliance: 0.18,
+            bend_compliance_multiplier: [0.25, 1.0, 2.5, 4.5],
+            stretch_compliance: 1.0e-6,
+            global_pose_stiffness: StrandGradient3d::new(0.01, 0.0, 0.0, 0.25),
+            gravity_preload_factor: 0.15,
+            radius: StrandGradient3d::new(0.012, 0.008, 0.0, 1.0),
+            world_transform_influence: StrandGradient3d::new(0.20, 0.95, 0.0, 1.0),
+            inertia_multiplier: 10.0,
+            linear_damping_scale: 0.65,
+            angular_damping: 0.8,
+            max_angular_velocity: 50.0,
+            angle_limit: Some(1.45),
+            enable_lra: true,
+            collider_mask: u32::MAX,
+        }
+    }
+
+    /// Preset for short forehead bangs that bounce lightly while preserving modeled silhouette.
+    pub const fn anime_bangs() -> Self {
+        Self {
+            gravity_factor: StrandGradient3d::new(0.20, 0.75, 0.0, 1.0),
+            bend_compliance: 0.08,
+            bend_compliance_multiplier: [0.25, 0.8, 1.6, 2.5],
+            stretch_compliance: 1.0e-6,
+            global_pose_stiffness: StrandGradient3d::new(0.045, 0.012, 0.0, 1.0),
+            gravity_preload_factor: 0.55,
+            radius: StrandGradient3d::new(0.012, 0.008, 0.0, 1.0),
+            world_transform_influence: StrandGradient3d::new(0.18, 0.80, 0.0, 1.0),
+            inertia_multiplier: 10.0,
+            linear_damping_scale: 0.75,
+            angular_damping: 1.0,
+            max_angular_velocity: 50.0,
+            angle_limit: Some(0.95),
+            enable_lra: true,
+            collider_mask: u32::MAX,
+        }
+    }
+
+    /// Preset for flowing silk ribbons and twin-tails with continuous twist framing.
+    pub const fn ribbon() -> Self {
+        Self {
+            gravity_factor: StrandGradient3d::new(0.30, 1.0, 0.0, 1.0),
+            bend_compliance: 0.12,
+            bend_compliance_multiplier: [0.3, 1.0, 2.0, 3.0],
+            stretch_compliance: 1.0e-7,
+            global_pose_stiffness: StrandGradient3d::constant(0.0),
+            gravity_preload_factor: 0.0,
+            radius: StrandGradient3d::constant(0.008),
+            world_transform_influence: StrandGradient3d::new(0.15, 0.90, 0.0, 1.0),
+            inertia_multiplier: 10.0,
+            linear_damping_scale: 0.8,
+            angular_damping: 1.2,
+            max_angular_velocity: 50.0,
+            angle_limit: Some(1.45),
+            enable_lra: true,
+            collider_mask: u32::MAX,
+        }
+    }
+
+    /// Calibrates uniform Cosserat bend compliance `seg_len / (4 * ei)` matching an
+    /// Euler-Bernoulli elastic beam of flexural rigidity `ei` (`N * m^2`).
+    pub fn cantilever(ei: f32, seg_len: f32) -> Self {
+        Self {
+            gravity_factor: StrandGradient3d::constant(0.0),
+            bend_compliance: seg_len / (4.0 * ei),
+            bend_compliance_multiplier: [1.0, 1.0, 1.0, 1.0],
+            stretch_compliance: 1.0e-8,
+            global_pose_stiffness: StrandGradient3d::constant(0.0),
+            gravity_preload_factor: 0.0,
+            radius: StrandGradient3d::constant(0.005),
+            world_transform_influence: StrandGradient3d::constant(1.0),
+            inertia_multiplier: 10.0,
+            linear_damping_scale: 4.0,
+            angular_damping: 6.0,
+            max_angular_velocity: 50.0,
+            angle_limit: None,
+            enable_lra: false,
+            collider_mask: u32::MAX,
+        }
+    }
+
     /// Evaluates the 4-stop bend compliance at strand fraction `fraction in [0, 1]`.
     #[inline]
     pub fn bend_compliance_at(&self, fraction: f32) -> f32 {
@@ -252,6 +342,12 @@ pub struct HairStrandDesc3d {
     pub mass_per_vertex: f32,
     /// Whether the root vertex (`index 0`) starts pinned (default `true`).
     pub pin_root: bool,
+    /// When `true` (and `pin_root == true`), rigidly clamps segment 0's Bishop frame to its rest
+    /// tangent (`rods[0].inv_mass = 0.0`, matching cantilevered beams and dense scalp grooms).
+    /// When `false` (default), segment 0 pivots smoothly as a ball-joint anchored to its rest
+    /// orientation via an elastic Cosserat root bend-twist spring (matching rigged VRM / Unity /
+    /// Unreal anime hair bone chains without a rigid root kink).
+    pub clamp_root_tangent: bool,
     /// Material controls for gravity, bending, global pose, preload, radius, and inertia.
     pub material: HairMaterial3d,
     /// Gravity vector in local strand rest space used when `material.gravity_preload_factor > 0.0`
@@ -260,12 +356,14 @@ pub struct HairStrandDesc3d {
 }
 
 impl HairStrandDesc3d {
-    /// Creates a new strand descriptor with default [`HairMaterial3d`] and `-9.81 Y` initial gravity.
+    /// Creates a new strand descriptor with default [`HairMaterial3d`], elastic root pivoting
+    /// (`clamp_root_tangent = false`), and `-9.81 Y` initial gravity.
     pub fn new(positions: Vec<Vec3>, mass_per_vertex: f32) -> Self {
         Self {
             positions,
             mass_per_vertex,
             pin_root: true,
+            clamp_root_tangent: false,
             material: HairMaterial3d::default(),
             initial_gravity: Vec3::new(0.0, -9.81, 0.0),
         }
@@ -460,9 +558,16 @@ pub(crate) struct HairStrandMeta {
     pub vertex_count: u32,
     pub rod_start: u32,
     pub rod_count: u32,
+    pub bend_start: u32,
+    pub bend_count: u32,
     pub global_pose_stiffness: StrandGradient3d,
     pub angular_damping: f32,
     pub max_angular_velocity: f32,
+    /// Optional Cosserat root bend-twist compliance anchoring `rods[rod_start]` to
+    /// `root_target_bishop` when `pin_root && !clamp_root_tangent`.
+    pub root_bend_compliance: Option<f32>,
+    /// Rest/preloaded target Bishop frame for `rods[rod_start]` in asset local space.
+    pub root_target_bishop: Quat,
 }
 
 /// Weighted attachment of a high-density render hair vertex to one simulated guide vertex/rod.
@@ -1008,6 +1113,7 @@ pub(crate) fn build_hair_strands_asset(strands: &[HairStrandDesc3d]) -> Result<S
         let m = desc.positions.len();
         let v_start = rest.len();
         let r_start = rods.len();
+        let b_start = rod_bends.len();
         let inv_m = 1.0 / desc.mass_per_vertex;
 
         // Measure arc-length fractions along the strand.
@@ -1059,10 +1165,12 @@ pub(crate) fn build_hair_strands_asset(strands: &[HairStrandDesc3d]) -> Result<S
 
         // Exact static-equilibrium gravity preload compensation:
         // Backward induction computes cumulative gravitational moment across each joint k and
-        // shifts the unloaded Darboux quaternion omega0_k so the modeled pose carries gravity with
-        // near-zero sag!
+        // shifts the unloaded Darboux quaternion omega0_k (and elastic root anchor when
+        // `!clamp_root_tangent`) so the modeled pose carries gravity with near-zero sag!
         let mut preload_omega0 = vec![Quat::IDENTITY; segs];
         let mut unloaded_len = seg_lens.clone();
+        let elastic_root = desc.pin_root && !desc.clamp_root_tangent;
+        let mut root_target_bishop = bishops[0];
         if desc.material.gravity_preload_factor > 0.0 && desc.initial_gravity.length_squared() > 0.0
         {
             let mut down_force = vec![Vec3::ZERO; segs];
@@ -1083,7 +1191,7 @@ pub(crate) fn build_hair_strands_asset(strands: &[HairStrandDesc3d]) -> Result<S
                 );
             }
 
-            // Clamped root segment (`rod 0` has `inv_mass == 0`): compensate full 3D stretch+shear
+            // Both elastic and clamped root segments need full 3D shear compensation
             // deflection `alpha_s * down_force[0]` directly into `bishops[0]` and `unloaded_len[0]`,
             // ensuring horizontal single-segment strands also achieve near-zero static gravity sag.
             if weights[v_start] == 0.0 && desc.material.stretch_compliance > 0.0 {
@@ -1094,6 +1202,7 @@ pub(crate) fn build_hair_strands_asset(strands: &[HairStrandDesc3d]) -> Result<S
                     unloaded_len[0] = target_len;
                     bishops[0] =
                         parallel_transport_bishop(bishops[0], target_vec * (1.0 / target_len));
+                    root_target_bishop = bishops[0];
                 }
             }
 
@@ -1121,6 +1230,24 @@ pub(crate) fn build_hair_strands_asset(strands: &[HairStrandDesc3d]) -> Result<S
                 let delta_q = Quat::from_xyzw(-r_clamped.x, -r_clamped.y, -r_clamped.z, w_fix);
                 preload_omega0[k] = (omega_mod * delta_q).normalize();
             }
+
+            // Elastic root joint (`pin_root && !clamp_root_tangent`): compensate total gravitational
+            // torque across segment 0 into `root_target_bishop` using the exact same equilibrium law.
+            if elastic_root {
+                let edge_vec0 = desc.positions[1] - desc.positions[0];
+                cum_torque += edge_vec0.cross(down_force[0]);
+                let alpha_b0 = desc.material.bend_compliance_at(local_fracs[0]);
+                let r_local = bishops[0].inv_rotate(cum_torque) * (2.0 * alpha_b0);
+                let r_len = r_local.length();
+                let r_clamped = if r_len > 0.85 {
+                    r_local * (0.85 / r_len)
+                } else {
+                    r_local
+                };
+                let w_fix = sqrt_f32(max_f32(0.0, 1.0 - r_clamped.length_squared()));
+                let delta_q = Quat::from_xyzw(-r_clamped.x, -r_clamped.y, -r_clamped.z, w_fix);
+                root_target_bishop = (bishops[0] * delta_q).normalize();
+            }
         } else {
             for k in 1..segs {
                 preload_omega0[k] = (bishops[k - 1].conjugate() * bishops[k]).normalize();
@@ -1134,8 +1261,12 @@ pub(crate) fn build_hair_strands_asset(strands: &[HairStrandDesc3d]) -> Result<S
             let v1 = v_start + k + 1;
             let len = seg_lens[k];
             lra_dist += len;
-            let rod_inv_mass =
-                min_f32(weights[v0], weights[v1]) / (desc.material.inertia_multiplier * len * len);
+            let w_eff = if k == 0 && elastic_root {
+                weights[v1]
+            } else {
+                min_f32(weights[v0], weights[v1])
+            };
+            let rod_inv_mass = w_eff / (desc.material.inertia_multiplier * len * len);
             rods.push(RodStretchShear3d {
                 vertices: [v0, v1],
                 rest_length: unloaded_len[k],
@@ -1167,9 +1298,14 @@ pub(crate) fn build_hair_strands_asset(strands: &[HairStrandDesc3d]) -> Result<S
             vertex_count: m as u32,
             rod_start: r_start as u32,
             rod_count: segs as u32,
+            bend_start: b_start as u32,
+            bend_count: segs.saturating_sub(1) as u32,
             global_pose_stiffness: desc.material.global_pose_stiffness,
             angular_damping: desc.material.angular_damping,
             max_angular_velocity: desc.material.max_angular_velocity,
+            root_bend_compliance: elastic_root
+                .then(|| desc.material.bend_compliance_at(local_fracs[0])),
+            root_target_bishop,
         });
     }
 
@@ -1214,156 +1350,252 @@ fn imag_mul_quat(v: Vec3, q: Quat) -> Quat {
     )
 }
 
+/// Solves a single Cosserat rod stretch-shear constraint (Kugelstadt & Schoemer Eq. 37, XPBD).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn solve_one_stretch_shear(
+    r_idx: usize,
+    rod: &RodStretchShear3d,
+    x: &mut [Vec3],
+    w: &[f32],
+    rod_rot: &mut [Quat],
+    lambda_ss: &mut [Vec3],
+    inv_hh: f32,
+) {
+    let [v0, v1] = rod.vertices;
+    let w0 = w[v0];
+    let w1 = w[v1];
+    let w_rod = rod.inv_mass;
+    let l = rod.rest_length;
+    let alpha_tilde = rod.compliance * inv_hh;
+    let denom = w0 + w1 + 4.0 * w_rod * l * l + alpha_tilde;
+    if denom <= 1e-30 {
+        return;
+    }
+    let q = rod_rot[r_idx];
+    let d3 = q.rotate(Vec3::Z);
+    let c = (x[v1] - x[v0]) - d3 * l;
+    let dl = (-c - lambda_ss[r_idx] * alpha_tilde) * (1.0 / denom);
+    lambda_ss[r_idx] += dl;
+
+    if w0 > 0.0 {
+        x[v0] = (x[v0] - dl * w0).flush_subnormal();
+    }
+    if w1 > 0.0 {
+        x[v1] = (x[v1] + dl * w1).flush_subnormal();
+    }
+    if w_rod > 0.0 {
+        // q * e3_bar = q * (0, 0, -1, 0) = (-qy, qx, -qw, qz)
+        let q_e3_bar = Quat::from_xyzw(-q.y, q.x, -q.w, q.z);
+        let dq = imag_mul_quat(dl, q_e3_bar);
+        let s = 2.0 * w_rod * l;
+        let next_q = Quat::from_xyzw(
+            q.x - s * dq.x,
+            q.y - s * dq.y,
+            q.z - s * dq.z,
+            q.w - s * dq.w,
+        )
+        .normalize();
+        // Keep quaternion sign continuous across updates.
+        rod_rot[r_idx] = if next_q.dot(q) < 0.0 { -next_q } else { next_q };
+    }
+}
+
+/// Solves a single Cosserat rod bend-twist constraint (shortest-arc Lie-group XPBD).
+#[inline]
+fn solve_one_bend_twist(
+    b_idx: usize,
+    bt: &RodBendTwist3d,
+    rods: &[RodStretchShear3d],
+    rod_rot: &mut [Quat],
+    lambda_bt: &mut [Vec3],
+    inv_hh: f32,
+) {
+    let [r0, r1] = bt.rods;
+    let w0 = rods[r0].inv_mass;
+    let w1 = rods[r1].inv_mass;
+    let alpha_tilde = bt.compliance * inv_hh;
+    let denom = w0 + w1 + alpha_tilde;
+    if denom <= 1e-30 || (w0 == 0.0 && w1 == 0.0) {
+        return;
+    }
+    let q0 = rod_rot[r0];
+    let q1 = rod_rot[r1];
+    let omega = q0.conjugate() * q1;
+    let mut q_err = bt.omega0.conjugate() * omega;
+    if q_err.w < 0.0 {
+        q_err = -q_err;
+    }
+    let c = Vec3::new(q_err.x, q_err.y, q_err.z);
+    let dl = (-c - lambda_bt[b_idx] * alpha_tilde) * (1.0 / denom);
+    lambda_bt[b_idx] += dl;
+
+    if w0 > 0.0 {
+        let d0_body = bt.omega0.rotate(dl);
+        let dq0 = q0 * Quat::from_xyzw(d0_body.x, d0_body.y, d0_body.z, 0.0);
+        let next0 = Quat::from_xyzw(
+            q0.x - w0 * dq0.x,
+            q0.y - w0 * dq0.y,
+            q0.z - w0 * dq0.z,
+            q0.w - w0 * dq0.w,
+        )
+        .normalize();
+        rod_rot[r0] = if next0.dot(q0) < 0.0 { -next0 } else { next0 };
+    }
+    if w1 > 0.0 {
+        let dq1 = q1 * Quat::from_xyzw(dl.x, dl.y, dl.z, 0.0);
+        let next1 = Quat::from_xyzw(
+            q1.x + w1 * dq1.x,
+            q1.y + w1 * dq1.y,
+            q1.z + w1 * dq1.z,
+            q1.w + w1 * dq1.w,
+        )
+        .normalize();
+        rod_rot[r1] = if next1.dot(q1) < 0.0 { -next1 } else { next1 };
+    }
+}
+
+/// Solves a single elastic root bend-twist anchor tying `rod_rot[r0]` to fixed scalp frame `q_parent`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn solve_root_bend_twist(
+    s_idx: usize,
+    r0: usize,
+    q_parent: Quat,
+    compliance: f32,
+    rods: &[RodStretchShear3d],
+    rod_rot: &mut [Quat],
+    lambda_root_bt: &mut [Vec3],
+    inv_hh: f32,
+) {
+    let w1 = rods[r0].inv_mass;
+    let alpha_tilde = compliance * inv_hh;
+    let denom = w1 + alpha_tilde;
+    if denom <= 1e-30 || w1 <= 0.0 {
+        return;
+    }
+    let q1 = rod_rot[r0];
+    let mut q_err = q_parent.conjugate() * q1;
+    if q_err.w < 0.0 {
+        q_err = -q_err;
+    }
+    let c = Vec3::new(q_err.x, q_err.y, q_err.z);
+    let dl = (-c - lambda_root_bt[s_idx] * alpha_tilde) * (1.0 / denom);
+    lambda_root_bt[s_idx] += dl;
+
+    let dq1 = q1 * Quat::from_xyzw(dl.x, dl.y, dl.z, 0.0);
+    let next1 = Quat::from_xyzw(
+        q1.x + w1 * dq1.x,
+        q1.y + w1 * dq1.y,
+        q1.z + w1 * dq1.z,
+        q1.w + w1 * dq1.w,
+    )
+    .normalize();
+    rod_rot[r0] = if next1.dot(q1) < 0.0 { -next1 } else { next1 };
+}
+
 /// Solves Cosserat rod stretch-shear and bend-twist XPBD constraints deterministically.
 ///
-/// Uses stitched traversal (stretch-shear followed by bend-twist) so tension and curvature
-/// propagate cleanly down hair strands with bit-exact scalar-equivalent results across all
-/// SIMD backends and worker counts.
+/// For structured [`SoftBodyAsset3d::hair_strands`], uses true Pedersen SIGGRAPH 2022 per-strand
+/// stitched traversal (`SS(k+1)` -> `SS(k)` -> `BT(k, k+1)`, matching Jolt `HairUpdateStrands.hlsl`)
+/// plus optional elastic root bend-twist anchors so tension and curvature propagate cleanly down
+/// hair chains with bit-exact scalar-equivalent results across all SIMD backends and worker counts.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn solve_cosserat_rods(
-    rods: &[RodStretchShear3d],
-    bends: &[RodBendTwist3d],
+    asset: &SoftBodyAsset3d,
     x: &mut [Vec3],
     w: &[f32],
     rod_rot: &mut [Quat],
     lambda_ss: &mut [Vec3],
     lambda_bt: &mut [Vec3],
+    lambda_root_bt: &mut [Vec3],
+    initial_rot: Quat,
+    local_frame_active: bool,
     hh: f32,
 ) {
+    let rods = &asset.rods;
+    let bends = &asset.rod_bends;
     if rods.is_empty() || hh <= 1e-30 {
         return;
     }
     let inv_hh = 1.0 / hh;
 
-    // 1. Rod stretch-shear constraints (Kugelstadt & Schoemer Eq. 37, XPBD).
-    for (r_idx, rod) in rods.iter().enumerate() {
-        let [v0, v1] = rod.vertices;
-        let w0 = w[v0];
-        let w1 = w[v1];
-        let w_rod = rod.inv_mass;
-        let l = rod.rest_length;
-        let alpha_tilde = rod.compliance * inv_hh;
-        let denom = w0 + w1 + 4.0 * w_rod * l * l + alpha_tilde;
-        if denom <= 1e-30 {
-            continue;
+    // Fast structured per-strand stitched path (Pedersen SIGGRAPH 2022 / Jolt HairUpdateStrands).
+    if !asset.hair_strands.is_empty() {
+        for (s_idx, meta) in asset.hair_strands.iter().enumerate() {
+            let r_start = meta.rod_start as usize;
+            let rod_count = meta.rod_count as usize;
+            let b_start = meta.bend_start as usize;
+            let bend_count = meta.bend_count as usize;
+            if rod_count == 0 || r_start + rod_count > rods.len() {
+                continue;
+            }
+            if let Some(root_comp) = meta.root_bend_compliance
+                && w[rods[r_start].vertices[0]] == 0.0
+            {
+                let q_parent = if local_frame_active {
+                    meta.root_target_bishop
+                } else {
+                    (initial_rot * meta.root_target_bishop).normalize()
+                };
+                solve_root_bend_twist(
+                    s_idx,
+                    r_start,
+                    q_parent,
+                    root_comp,
+                    rods,
+                    rod_rot,
+                    lambda_root_bt,
+                    inv_hh,
+                );
+            }
+            if rod_count == 1 {
+                solve_one_stretch_shear(r_start, &rods[r_start], x, w, rod_rot, lambda_ss, inv_hh);
+            } else {
+                let pairs = (rod_count - 1).min(bend_count);
+                for k in 0..pairs {
+                    let r0 = r_start + k;
+                    let r1 = r0 + 1;
+                    let b_idx = b_start + k;
+                    solve_one_stretch_shear(r1, &rods[r1], x, w, rod_rot, lambda_ss, inv_hh);
+                    solve_one_stretch_shear(r0, &rods[r0], x, w, rod_rot, lambda_ss, inv_hh);
+                    if b_idx < bends.len() {
+                        solve_one_bend_twist(
+                            b_idx,
+                            &bends[b_idx],
+                            rods,
+                            rod_rot,
+                            lambda_bt,
+                            inv_hh,
+                        );
+                    }
+                }
+                // Trailing stretch-shear projection keeps segment lengths tight after final bend-twist.
+                for k in 0..rod_count {
+                    let r_idx = r_start + k;
+                    solve_one_stretch_shear(r_idx, &rods[r_idx], x, w, rod_rot, lambda_ss, inv_hh);
+                }
+            }
         }
-        let q = rod_rot[r_idx];
-        let d3 = q.rotate(Vec3::Z);
-        let c = (x[v1] - x[v0]) - d3 * l;
-        let dl = (-c - lambda_ss[r_idx] * alpha_tilde) * (1.0 / denom);
-        lambda_ss[r_idx] += dl;
-
-        if w0 > 0.0 {
-            x[v0] = (x[v0] - dl * w0).flush_subnormal();
-        }
-        if w1 > 0.0 {
-            x[v1] = (x[v1] + dl * w1).flush_subnormal();
-        }
-        if w_rod > 0.0 {
-            // q * e3_bar = q * (0, 0, -1, 0) = (-qy, qx, -qw, qz)
-            let q_e3_bar = Quat::from_xyzw(-q.y, q.x, -q.w, q.z);
-            let dq = imag_mul_quat(dl, q_e3_bar);
-            let s = 2.0 * w_rod * l;
-            let next_q = Quat::from_xyzw(
-                q.x - s * dq.x,
-                q.y - s * dq.y,
-                q.z - s * dq.z,
-                q.w - s * dq.w,
-            )
-            .normalize();
-            // Keep quaternion sign continuous across updates.
-            rod_rot[r_idx] = if next_q.dot(q) < 0.0 { -next_q } else { next_q };
-        }
+        return;
     }
 
-    // 2. Rod bend-twist constraints (shortest-arc Lie-group relative error q_err = omega0* * omega).
+    // Generic fallback for manually constructed arbitrary Cosserat rod graphs (`with_cosserat_rods`).
+    for (r_idx, rod) in rods.iter().enumerate() {
+        solve_one_stretch_shear(r_idx, rod, x, w, rod_rot, lambda_ss, inv_hh);
+    }
     for (b_idx, bt) in bends.iter().enumerate() {
-        let [r0, r1] = bt.rods;
-        let w0 = rods[r0].inv_mass;
-        let w1 = rods[r1].inv_mass;
-        let alpha_tilde = bt.compliance * inv_hh;
-        let denom = w0 + w1 + alpha_tilde;
-        if denom <= 1e-30 || (w0 == 0.0 && w1 == 0.0) {
-            continue;
-        }
-        let q0 = rod_rot[r0];
-        let q1 = rod_rot[r1];
-        let omega = q0.conjugate() * q1;
-        let mut q_err = bt.omega0.conjugate() * omega;
-        if q_err.w < 0.0 {
-            q_err = -q_err;
-        }
-        let c = Vec3::new(q_err.x, q_err.y, q_err.z);
-        let dl = (-c - lambda_bt[b_idx] * alpha_tilde) * (1.0 / denom);
-        lambda_bt[b_idx] += dl;
-
-        if w0 > 0.0 {
-            let d0_body = bt.omega0.rotate(dl);
-            let dq0 = q0 * Quat::from_xyzw(d0_body.x, d0_body.y, d0_body.z, 0.0);
-            let next0 = Quat::from_xyzw(
-                q0.x - w0 * dq0.x,
-                q0.y - w0 * dq0.y,
-                q0.z - w0 * dq0.z,
-                q0.w - w0 * dq0.w,
-            )
-            .normalize();
-            rod_rot[r0] = if next0.dot(q0) < 0.0 { -next0 } else { next0 };
-        }
-        if w1 > 0.0 {
-            let dq1 = q1 * Quat::from_xyzw(dl.x, dl.y, dl.z, 0.0);
-            let next1 = Quat::from_xyzw(
-                q1.x + w1 * dq1.x,
-                q1.y + w1 * dq1.y,
-                q1.z + w1 * dq1.z,
-                q1.w + w1 * dq1.w,
-            )
-            .normalize();
-            rod_rot[r1] = if next1.dot(q1) < 0.0 { -next1 } else { next1 };
-        }
+        solve_one_bend_twist(b_idx, bt, rods, rod_rot, lambda_bt, inv_hh);
     }
-
-    // 3. Stitched trailing stretch-shear projection so segment lengths stay tight after bend-twist.
     for (r_idx, rod) in rods.iter().enumerate() {
-        let [v0, v1] = rod.vertices;
-        let w0 = w[v0];
-        let w1 = w[v1];
-        let w_rod = rod.inv_mass;
-        let l = rod.rest_length;
-        let alpha_tilde = rod.compliance * inv_hh;
-        let denom = w0 + w1 + 4.0 * w_rod * l * l + alpha_tilde;
-        if denom <= 1e-30 {
-            continue;
-        }
-        let q = rod_rot[r_idx];
-        let d3 = q.rotate(Vec3::Z);
-        let c = (x[v1] - x[v0]) - d3 * l;
-        let dl = (-c - lambda_ss[r_idx] * alpha_tilde) * (1.0 / denom);
-        lambda_ss[r_idx] += dl;
-        if w0 > 0.0 {
-            x[v0] = (x[v0] - dl * w0).flush_subnormal();
-        }
-        if w1 > 0.0 {
-            x[v1] = (x[v1] + dl * w1).flush_subnormal();
-        }
-        if w_rod > 0.0 {
-            let q_e3_bar = Quat::from_xyzw(-q.y, q.x, -q.w, q.z);
-            let dq = imag_mul_quat(dl, q_e3_bar);
-            let s = 2.0 * w_rod * l;
-            let next_q = Quat::from_xyzw(
-                q.x - s * dq.x,
-                q.y - s * dq.y,
-                q.z - s * dq.z,
-                q.w - s * dq.w,
-            )
-            .normalize();
-            rod_rot[r_idx] = if next_q.dot(q) < 0.0 { -next_q } else { next_q };
-        }
+        solve_one_stretch_shear(r_idx, rod, x, w, rod_rot, lambda_ss, inv_hh);
     }
 }
 
 /// Applies per-bone angular cone limits clamping child bone direction within `max_angle`.
 pub(crate) fn solve_angle_limits(
     limits: &[AngleLimit3d],
+    mut lambda: Option<&mut [f32]>,
     x: &mut [Vec3],
     w: &[f32],
     initial_rot: Quat,
@@ -1373,10 +1605,32 @@ pub(crate) fn solve_angle_limits(
     if limits.is_empty() {
         return;
     }
-    for lim in limits {
+    // A root-to-tip chain must carry a pivot correction to its next endpoint.
+    // Otherwise each hard cone correction stretches the following segment.
+    let mut carry: Option<(usize, Vec3)> = None;
+    // Omitting multipliers requests a hard-only split position pass.
+    for (index, lim) in limits.iter().enumerate() {
+        let mut hard = 0.0;
+        let l = if let Some(values) = lambda.as_deref_mut() {
+            &mut values[index]
+        } else {
+            if lim.compliance > 0.0 {
+                carry = None;
+                continue;
+            }
+            &mut hard
+        };
+        let inherited = carry.take();
         let wc = w[lim.child];
         if wc <= 0.0 {
             continue;
+        }
+        let old = x[lim.child];
+        if let Some((pivot, offset)) = inherited
+            && pivot == lim.vertex
+        {
+            x[lim.child] = (old + offset).flush_subnormal();
+            carry = Some((lim.child, offset));
         }
         let rest_axis = if local_frame_active {
             lim.rest_axis
@@ -1403,7 +1657,13 @@ pub(crate) fn solve_angle_limits(
                     let q = Quat::from_axis_angle(cross * (1.0 / sin_a), atan2(sin_a, cos_a));
                     q.rotate(rest_axis).normalize_or_zero()
                 } else if cos_a < 0.0 {
-                    -rest_axis
+                    let axis = build_orthonormal_basis(lim.rest_parent_axis).0;
+                    let axis = if local_frame_active {
+                        axis
+                    } else {
+                        initial_rot.rotate(axis)
+                    };
+                    axis * (2.0 * axis.dot(rest_axis)) - rest_axis
                 } else {
                     rest_axis
                 }
@@ -1422,30 +1682,31 @@ pub(crate) fn solve_angle_limits(
         let sin_t = cross.length();
         let cos_t = clamp_f32(ref_axis.dot(dir), -1.0, 1.0);
         let theta = atan2(sin_t, cos_t);
-        if theta <= lim.max_angle {
+        let excess = theta - lim.max_angle;
+        let w_ang = wc / (len * len);
+        let alpha = lim.compliance / max_f32(hh, 1e-20);
+        let next = max_f32(0.0, *l + (excess - alpha * *l) / (w_ang + alpha));
+        let angle = (next - *l) * w_ang;
+        *l = next;
+        if angle == 0.0 {
             continue;
         }
-        let excess = theta - lim.max_angle;
-        let stiff = if lim.compliance > 0.0 {
-            let alpha = lim.compliance / max_f32(hh, 1e-20);
-            wc / (wc + alpha)
-        } else {
-            1.0
-        };
         let rot_axis = if sin_t > 1e-6 {
             cross * (1.0 / sin_t)
         } else {
             build_orthonormal_basis(ref_axis).0
         };
-        let q = Quat::from_axis_angle(rot_axis, -excess * stiff);
+        let q = Quat::from_axis_angle(rot_axis, -angle);
         let new_dir = q.rotate(dir).normalize_or_zero();
         x[lim.child] = (x[lim.vertex] + new_dir * len).flush_subnormal();
+        carry = Some((lim.child, x[lim.child] - old));
     }
 }
 
 /// Applies root-to-tip rest-pose global stiffness restoration to hair strands.
 pub(crate) fn apply_hair_global_pose(
     asset: &SoftBodyAsset3d,
+    rotations: &mut [Quat],
     x: &mut [Vec3],
     w: &[f32],
     initial_rot: Quat,
@@ -1484,6 +1745,14 @@ pub(crate) fn apply_hair_global_pose(
                 initial_rot.rotate(asset.rest[i]) + root_offset
             };
             x[i] = x[i].lerp(rest_p, k).flush_subnormal();
+            let r = meta.rod_start as usize + i - start - 1;
+            let bishop = asset.rods[r].bishop;
+            let target = if local_frame_active {
+                bishop
+            } else {
+                (initial_rot * bishop).normalize()
+            };
+            rotations[r] = rotations[r].slerp(target, k);
         }
     }
 }

@@ -6,10 +6,7 @@ use crate::{
         HairGridScratch, apply_hair_global_pose, derive_rod_angular_velocities, integrate_rods,
         rod_world_influence, solve_angle_limits, solve_cosserat_rods,
     },
-    local_collider::{
-        LocalColliderContact, MAX_LOCAL_CONTACTS_PER_PARTICLE, project_local_colliders_clearance,
-        project_local_colliders_positions, resolve_local_colliders_velocity,
-    },
+    local_collider::{project_local_colliders_clearance, resolve_local_colliders_velocity},
     local_space::{FrameMotionPlan, SubstepFrameDelta},
     skinning::{
         are_self_collision_excluded, cell_key_clamped, floor_cell_clamped,
@@ -17,10 +14,10 @@ use crate::{
     },
     state::{
         Frame, Pin, effective_split_capacity, extra_edge_capacity_for, is_bit_set, mark_edge_torn,
+        set_bit,
     },
     tearing::{
-        VertexSplitScratch, apply_plasticity, base_vertex, is_dyn_edge_torn, is_edge_split_or_torn,
-        split_vertex_at_edge,
+        VertexSplitScratch, apply_plasticity, base_vertex, is_dyn_edge_torn, split_vertex_at_edge,
     },
     wind::sample_wind_zones,
 };
@@ -35,14 +32,19 @@ const AUTO_RECENTER_THRESHOLD_SQ: f32 = 64.0; // 8.0 metres
 
 pub(crate) struct Solver<P: WorldPos3> {
     pub(crate) tear_events: Vec<SoftBodyTearEvent>,
+    emitted_edges: Vec<u32>,
     lra_queue: Vec<usize>,
     lra_component: Vec<u32>,
     weights: Vec<f32>,
+    aero_velocity: Vec<Vec3>,
     previous: Vec<Vec3>,
     prev_rod_rot: Vec<Quat>,
     lambda: [Vec<f32>; 3],
+    lambda_nh: Vec<[f64; 2]>,
+    lambda_angle: Vec<f32>,
     lambda_rod_ss: Vec<Vec3>,
     lambda_rod_bt: Vec<Vec3>,
+    lambda_rod_root_bt: Vec<Vec3>,
     dist_out: Vec<distance::Output>,
     bend_out: Vec<bending::Output>,
     vol_out: Vec<volume::Output>,
@@ -50,9 +52,6 @@ pub(crate) struct Solver<P: WorldPos3> {
     self_cells: Vec<(u64, u32)>,
     vertex_normals: Vec<Vec3>,
     face_cache: Vec<[u32; 3]>,
-    local_col_push: Vec<Vec3>,
-    local_col_contacts: Vec<[LocalColliderContact; MAX_LOCAL_CONTACTS_PER_PARTICLE]>,
-    local_col_contact_counts: Vec<u8>,
     hair_grid: HairGridScratch,
     pub(crate) split_scratch: VertexSplitScratch,
     pub(crate) manifold: SoftBodyManifold3d,
@@ -94,16 +93,6 @@ impl<P: WorldPos3> Solver<P> {
                 .map_err(|_| baryx_3d::PhysicsError::CapacityExceeded)?;
         }
         let lra_n = if a.lra.is_empty() { 0 } else { max_n };
-        let (local_col_push, local_col_contacts, local_col_contact_counts) =
-            if c.max_local_colliders > 0 {
-                (
-                    vec![Vec3::ZERO; max_n],
-                    vec![[LocalColliderContact::EMPTY; MAX_LOCAL_CONTACTS_PER_PARTICLE]; max_n],
-                    vec![0u8; max_n],
-                )
-            } else {
-                (Vec::new(), Vec::new(), Vec::new())
-            };
         let hair_grid = HairGridScratch::new(a, c.hair_grid);
         let split_scratch = if split_cap > 0 {
             VertexSplitScratch::new(max_n, a.faces.len())
@@ -112,9 +101,18 @@ impl<P: WorldPos3> Solver<P> {
         };
         Ok(Self {
             tear_events: Vec::with_capacity(a.distances.len() + extra_edges),
+            emitted_edges: vec![
+                0;
+                if split_cap > 0 {
+                    (a.distances.len() + extra_edges).div_ceil(32)
+                } else {
+                    0
+                }
+            ],
             lra_queue: Vec::with_capacity(lra_n),
             lra_component: vec![0; lra_n],
             weights: vec![0.0; max_n],
+            aero_velocity: vec![Vec3::ZERO; if a.rods.is_empty() { 0 } else { max_n }],
             previous: vec![Vec3::ZERO; max_n],
             prev_rod_rot: vec![Quat::IDENTITY; a.rods.len()],
             lambda: [
@@ -122,8 +120,11 @@ impl<P: WorldPos3> Solver<P> {
                 vec![0.0; a.bends.len()],
                 vec![0.0; a.volumes.len()],
             ],
+            lambda_nh: vec![[0.0; 2]; a.neo_hookean_tets.len()],
+            lambda_angle: vec![0.0; a.angle_limits.len()],
             lambda_rod_ss: vec![Vec3::ZERO; a.rods.len()],
             lambda_rod_bt: vec![Vec3::ZERO; a.rod_bends.len()],
+            lambda_rod_root_bt: vec![Vec3::ZERO; a.hair_strands.len()],
             dist_out: distance::scratch(a),
             bend_out: bending::scratch(a),
             vol_out: volume::scratch(a),
@@ -131,9 +132,6 @@ impl<P: WorldPos3> Solver<P> {
             self_cells,
             vertex_normals,
             face_cache,
-            local_col_push,
-            local_col_contacts,
-            local_col_contact_counts,
             hair_grid,
             split_scratch,
             manifold,
@@ -183,7 +181,10 @@ impl<P: WorldPos3> Solver<P> {
         let (eff_dt, eff_substeps) = if f.lod_step_interval > 1 {
             let next_ticks = f.lod_tick_accum.saturating_add(1);
             let accum_dt = flush_subnormal_f32(f.lod_dt_accum + dt);
-            if next_ticks < f.lod_step_interval {
+            // Bound skipped rotation to a quarter turn so the shortest arc retains its sign.
+            let turning = f.local_frame_active
+                && abs_f32(f.prev_ref_rot.dot(f.ref_rot)) <= core::f32::consts::FRAC_1_SQRT_2;
+            if next_ticks < f.lod_step_interval && !turning {
                 // Preserve last-solved reference frame, collider, and animation histories across
                 // skipped ticks so full motion and real elapsed time are integrated cleanly on solve.
                 f.lod_tick_accum = next_ticks;
@@ -277,6 +278,7 @@ impl<P: WorldPos3> Solver<P> {
             self.refresh_components(a, f);
         }
 
+        self.emitted_edges.fill(0);
         let mut last_frame_delta = SubstepFrameDelta::ZERO;
         for step in 1..=eff_substeps {
             let active_n = f.active_particles;
@@ -329,12 +331,6 @@ impl<P: WorldPos3> Solver<P> {
             } else {
                 g_accel_world
             };
-            let induced_wind_local = if f.local_frame_active {
-                frame_delta.induced_wind(f.local_space)
-            } else {
-                Vec3::ZERO
-            };
-
             // 1. Apply gravity, aerodynamic drag/lift (per-face or per-particle, with wind zones & weight map),
             //    ideal-gas pressure, and 3D hair clumping grid.
             for i in 0..active_n {
@@ -353,30 +349,40 @@ impl<P: WorldPos3> Solver<P> {
             if has_wind_zones {
                 f.wind_time += h;
             }
-            let base_wind_local = if f.local_frame_active {
-                q_sub.inv_rotate(f.wind) + induced_wind_local
+            let offset = if f.local_frame_active && f.ref_has_delta {
+                f.prev_ref_pos.sub_to_f32(f.ref_pos) * (1.0 - sub_alpha)
             } else {
-                f.wind
+                Vec3::ZERO
+            };
+            let air = AirFrame {
+                q: q_sub,
+                origin: f.origin.to_dvec3().offset(offset),
+                delta: frame_delta,
             };
 
             if !a.faces.is_empty() {
                 if c.aerodynamic_drag > 0.0 || c.aerodynamic_lift > 0.0 {
                     if !f.local_frame_active && !has_weight_map && !has_wind_zones && !f.split_dirty
                     {
-                        // Exact unchanged v0.3 aerodynamic path (0-bit parity).
+                        // Unweighted world-space face path.
                         apply_face_aerodynamics_v03(a, c, f, &self.weights, h);
                     } else {
-                        apply_face_aerodynamics_v04(a, c, f, &self.weights, base_wind_local, h);
+                        apply_face_aerodynamics_v04(a, c, f, &self.weights, &air, h);
                     }
                 }
                 if c.pressure > 0.0 {
                     apply_pressure(a, c, f, &self.weights, h);
                 }
-            } else if base_wind_local != Vec3::ZERO || has_wind_zones {
+            }
+            if !a.rods.is_empty() {
+                apply_rod_drag(a, c, f, &self.weights, &air, &mut self.aero_velocity, h);
+            } else if a.faces.is_empty()
+                && (f.wind != Vec3::ZERO || has_wind_zones || f.local_frame_active)
+            {
                 if !f.local_frame_active && !has_weight_map && !has_wind_zones {
                     apply_particle_wind_v03(f, &self.weights, c, h);
                 } else {
-                    apply_particle_wind_v04(a, f, &self.weights, c, base_wind_local, h);
+                    apply_particle_wind_v04(a, f, &self.weights, c, &air, h);
                 }
             }
 
@@ -419,17 +425,15 @@ impl<P: WorldPos3> Solver<P> {
                 integrate_rods(a, &mut f.rod_rotations, &mut f.rod_ang_vel, h);
             }
 
-            // Zero per-substep XPBD Lagrange multipliers and local-collider split-impulse scratch.
+            // Zero per-substep XPBD Lagrange multipliers.
             for l in &mut self.lambda {
                 l.fill(0.0);
             }
+            self.lambda_nh.fill([0.0; 2]);
+            self.lambda_angle.fill(0.0);
             self.lambda_rod_ss.fill(Vec3::ZERO);
             self.lambda_rod_bt.fill(Vec3::ZERO);
-            if has_local_colliders {
-                self.local_col_push[..active_n].fill(Vec3::ZERO);
-                self.local_col_contact_counts[..active_n].fill(0);
-            }
-
+            self.lambda_rod_root_bt.fill(Vec3::ZERO);
             // 2. XPBD internal constraint iterations.
             let skin_alpha = if f.skinned_has_prev { sub_alpha } else { 1.0 };
             let anim_alpha = if f.anim_targets_has_prev {
@@ -455,6 +459,11 @@ impl<P: WorldPos3> Solver<P> {
                             plastic_rest: (!f.plastic_edge_rest.is_empty())
                                 .then_some(f.plastic_edge_rest.as_slice()),
                             split_parent: &f.split_parent,
+                            rest_rot: if f.local_frame_active {
+                                Quat::IDENTITY
+                            } else {
+                                f.initial_rot
+                            },
                             asset: a,
                             x: &mut f.x[..active_n],
                             weights: &self.weights[..active_n],
@@ -466,6 +475,13 @@ impl<P: WorldPos3> Solver<P> {
                     );
                     if f.active_edges > f.base_edges {
                         distance::solve_extra_edges(
+                            &a.rest,
+                            if f.local_frame_active {
+                                Quat::IDENTITY
+                            } else {
+                                f.initial_rot
+                            },
+                            &f.split_parent,
                             f.base_edges,
                             f.active_edges,
                             &f.dyn_edges,
@@ -510,19 +526,23 @@ impl<P: WorldPos3> Solver<P> {
                     .run();
                 }
                 if !a.neo_hookean_tets.is_empty() {
-                    neo_hookean::Pass {
-                        asset: a,
-                        x: &mut f.x[..active_n],
-                        weights: &self.weights[..active_n],
-                        hh_iter: hh / (c.iterations.max(1) as f32),
-                        out: &self.nh_out,
-                        scheduler,
-                    }
-                    .run();
+                    dispatch_simd(
+                        level,
+                        neo_hookean::Pass {
+                            asset: a,
+                            x: &mut f.x[..active_n],
+                            weights: &self.weights[..active_n],
+                            hh,
+                            lambda: &mut self.lambda_nh,
+                            out: &self.nh_out,
+                            scheduler,
+                        },
+                    );
                 }
                 if !a.hair_strands.is_empty() && iter == 0 {
                     apply_hair_global_pose(
                         a,
+                        &mut f.rod_rotations,
                         &mut f.x[..active_n],
                         &self.weights[..active_n],
                         f.initial_rot,
@@ -530,25 +550,17 @@ impl<P: WorldPos3> Solver<P> {
                         h,
                     );
                 }
-                if !a.angle_limits.is_empty() {
-                    solve_angle_limits(
-                        &a.angle_limits,
-                        &mut f.x[..active_n],
-                        &self.weights[..active_n],
-                        f.initial_rot,
-                        f.local_frame_active,
-                        hh,
-                    );
-                }
                 if !a.rods.is_empty() {
                     solve_cosserat_rods(
-                        &a.rods,
-                        &a.rod_bends,
+                        a,
                         &mut f.x[..active_n],
                         &self.weights[..active_n],
                         &mut f.rod_rotations,
                         &mut self.lambda_rod_ss,
                         &mut self.lambda_rod_bt,
+                        &mut self.lambda_rod_root_bt,
+                        f.initial_rot,
+                        f.local_frame_active,
                         hh,
                     );
                 }
@@ -558,59 +570,18 @@ impl<P: WorldPos3> Solver<P> {
                 if !a.skinned.is_empty() && f.skinned_initialized {
                     apply_skinned(a, f, skin_alpha);
                 }
-                if c.enable_self_collision {
-                    if has_multilayer_or_surface_self {
-                        if iter + 1 == c.iterations {
-                            let radii = if f.split_dirty {
-                                f.dyn_radii.as_slice()
-                            } else {
-                                a.radii.as_slice()
-                            };
-                            let faces_slice = if f.split_dirty {
-                                f.dyn_faces.as_slice()
-                            } else {
-                                self.face_cache.as_slice()
-                            };
-                            multilayer_self_collision(
-                                a,
-                                &mut f.x,
-                                &self.weights,
-                                radii,
-                                active_n,
-                                f.split_dirty,
-                                &f.dyn_edges,
-                                f.active_edges,
-                                f.base_edges,
-                                faces_slice,
-                                &f.torn_edges,
-                                &f.dyn_extra_torn_edges,
-                                &f.torn_faces,
-                                &f.split_parent,
-                                &mut self.self_cells,
-                                &mut self.vertex_normals,
-                            );
-                        }
-                    } else {
-                        self_contacts_spatial_hash(a, f, &self.weights, &mut self.self_cells);
-                    }
+                if c.enable_self_collision && !has_multilayer_or_surface_self {
+                    self_contacts_spatial_hash(a, f, &self.weights, &mut self.self_cells);
                 }
-                if has_local_colliders {
-                    let radii = if f.split_dirty {
-                        f.dyn_radii.as_slice()
-                    } else {
-                        a.radii.as_slice()
-                    };
-                    project_local_colliders_positions(
-                        &f.local_colliders[..f.local_collider_count],
-                        sub_alpha,
+                if !a.angle_limits.is_empty() {
+                    solve_angle_limits(
+                        &a.angle_limits,
+                        Some(&mut self.lambda_angle),
                         &mut f.x[..active_n],
                         &self.weights[..active_n],
-                        radii,
-                        c.collision_margin,
-                        &mut self.local_col_push[..active_n],
-                        &mut self.local_col_contacts[..active_n],
-                        &mut self.local_col_contact_counts[..active_n],
-                        |i| vertex_collider_mask(a, base_n, &f.split_parent, i),
+                        f.initial_rot,
+                        f.local_frame_active,
+                        hh,
                     );
                 }
             }
@@ -627,8 +598,6 @@ impl<P: WorldPos3> Solver<P> {
             }
 
             // 4. Derive XPBD velocities BEFORE rigid/local contact position pushout (Split-Impulse!).
-            //    Subtract pure local-collider position depenetration pushout so deep overlaps never
-            //    inject velocity spikes while preserving exact incoming velocity for Coulomb friction.
             let inv_h = 1.0 / h;
             for i in 0..active_n {
                 f.x[i] = f.x[i].flush_subnormal();
@@ -636,12 +605,7 @@ impl<P: WorldPos3> Solver<P> {
                     f.velocity[i] = Vec3::ZERO;
                 } else {
                     let raw_dx = f.x[i] - self.previous[i];
-                    let vel_dx = if has_local_colliders {
-                        raw_dx - self.local_col_push[i]
-                    } else {
-                        raw_dx
-                    };
-                    f.velocity[i] = (vel_dx * inv_h).flush_subnormal();
+                    f.velocity[i] = (raw_dx * inv_h).flush_subnormal();
                 }
             }
             if has_weight_map {
@@ -687,8 +651,6 @@ impl<P: WorldPos3> Solver<P> {
                     &self.weights[..active_n],
                     radii,
                     c.collision_margin,
-                    &self.local_col_contacts[..active_n],
-                    &self.local_col_contact_counts[..active_n],
                     |i| vertex_collider_mask(a, base_n, split_parent, i),
                     |i, pos| {
                         if local_active && frame_delta.has_motion {
@@ -701,43 +663,70 @@ impl<P: WorldPos3> Solver<P> {
                         }
                     },
                 );
-                // Re-project multilayer self-collision once after local collider pushout so outer
-                // skirts never slip inside inner linings when pushed by a kicking thigh capsule!
-                if has_multilayer_or_surface_self {
-                    let faces_slice = if f.split_dirty {
-                        f.dyn_faces.as_slice()
-                    } else {
-                        self.face_cache.as_slice()
-                    };
-                    multilayer_self_collision(
-                        a,
-                        &mut f.x,
-                        &self.weights,
-                        radii,
-                        active_n,
-                        f.split_dirty,
-                        &f.dyn_edges,
-                        f.active_edges,
-                        f.base_edges,
-                        faces_slice,
-                        &f.torn_edges,
-                        &f.dyn_extra_torn_edges,
-                        &f.torn_faces,
-                        &f.split_parent,
-                        &mut self.self_cells,
-                        &mut self.vertex_normals,
-                    );
-                    // One final strict local collider clearance pass guarantees < 1e-6 m body penetration.
-                    project_local_colliders_clearance(
-                        &f.local_colliders[..f.local_collider_count],
-                        sub_alpha,
-                        &mut f.x[..active_n],
-                        &self.weights[..active_n],
-                        radii,
-                        c.collision_margin,
-                        |i| vertex_collider_mask(a, base_n, &f.split_parent, i),
-                    );
-                }
+            }
+            // Surface recovery must not contribute to the next substep's velocity.
+            if has_multilayer_or_surface_self {
+                let radii = if f.split_dirty {
+                    &f.dyn_radii
+                } else {
+                    &a.radii
+                };
+                let faces_slice = if f.split_dirty {
+                    f.dyn_faces.as_slice()
+                } else {
+                    self.face_cache.as_slice()
+                };
+                multilayer_self_collision(
+                    a,
+                    &mut f.x,
+                    &self.weights,
+                    radii,
+                    active_n,
+                    f.split_dirty,
+                    &f.dyn_edges,
+                    f.active_edges,
+                    f.base_edges,
+                    faces_slice,
+                    &f.torn_edges,
+                    &f.dyn_extra_torn_edges,
+                    &f.torn_faces,
+                    &f.split_parent,
+                    &mut self.self_cells,
+                    &mut self.vertex_normals,
+                );
+            }
+            // Reconcile hard cones after split position corrections. Conflicting
+            // limits yield to final body clearance without another friction impulse.
+            let repair_cones = !a.angle_limits.is_empty()
+                && (has_local_colliders
+                    || has_multilayer_or_surface_self
+                    || !self.manifold.contacts.is_empty());
+            if repair_cones {
+                solve_angle_limits(
+                    &a.angle_limits,
+                    None,
+                    &mut f.x[..active_n],
+                    &self.weights[..active_n],
+                    f.initial_rot,
+                    f.local_frame_active,
+                    hh,
+                );
+            }
+            if has_local_colliders && (repair_cones || has_multilayer_or_surface_self) {
+                let radii = if f.split_dirty {
+                    &f.dyn_radii
+                } else {
+                    &a.radii
+                };
+                project_local_colliders_clearance(
+                    &f.local_colliders[..f.local_collider_count],
+                    sub_alpha,
+                    &mut f.x[..active_n],
+                    &self.weights[..active_n],
+                    radii,
+                    c.collision_margin,
+                    |i| vertex_collider_mask(a, base_n, &f.split_parent, i),
+                );
             }
 
             // 6. Clamp maximum linear particle velocity to prevent transient energy cascades.
@@ -796,7 +785,7 @@ impl<P: WorldPos3> Solver<P> {
                     TearMode::VertexSplit => {
                         let edge_limit = f.active_edges;
                         for i in 0..edge_limit {
-                            if is_edge_split_or_torn(f, i) {
+                            if is_dyn_edge_torn(f, i) || is_bit_set(&self.emitted_edges, i) {
                                 continue;
                             }
                             let [u, v] = f.dyn_edges[i].map(|k| k as usize);
@@ -819,6 +808,7 @@ impl<P: WorldPos3> Solver<P> {
                                 && strain_f32 > c.max_edge_strain
                                 && split_vertex_at_edge(a, f, &mut self.split_scratch, i)
                             {
+                                set_bit(&mut self.emitted_edges, i);
                                 self.tear_events.push(SoftBodyTearEvent {
                                     edge_index: i,
                                     vertices: [u, v],
@@ -971,8 +961,11 @@ impl<P: WorldPos3> Solver<P> {
                 }
             }
             for v in 0..n {
-                let r = find(parent, v);
-                parent[v] = r as u32 + 1;
+                // Complete path compression before converting to one-based IDs.
+                parent[v] = find(parent, v) as u32;
+            }
+            for id in parent {
+                *id += 1;
             }
             return;
         }
@@ -1020,25 +1013,43 @@ fn vertex_collider_mask(a: &SoftBodyAsset3d, base_n: usize, split_parent: &[u32]
     })
 }
 
+/// Visit an authored vertex and its active split descendants in stable index order.
+fn descendants(
+    vertex: usize,
+    base: usize,
+    active: usize,
+    parents: &[u32],
+) -> impl Iterator<Item = usize> + '_ {
+    core::iter::once(vertex)
+        .chain((base..active).filter(move |&i| parents[i - base] as usize == vertex))
+}
+
 /// Applies unilateral LRA clamps ONLY when `anchor` is currently pinned and `vertex` is movable.
 fn apply_lra<P>(a: &SoftBodyAsset3d, f: &mut Frame<P>, w: &[f32], component: &[u32]) {
     for (i, row) in a.lra.iter().enumerate() {
-        if matches!(f.pins[row.anchor], Pin::Free)
-            || !matches!(f.pins[row.vertex], Pin::Free)
-            || (is_bit_set(&a.lra_graph_connected, i)
-                && (component[row.anchor] == 0 || component[row.vertex] != component[row.anchor]))
-            || w[row.vertex] <= 0.0
-        {
-            continue;
-        }
-        let anchor_pos = f.x[row.anchor];
-        let delta = f.x[row.vertex] - anchor_pos;
-        let d2 = delta.length_squared();
-        let max_d = row.max_distance;
-        if d2 > max_d * max_d {
-            let d = sqrt_f32(d2);
-            if d > 1e-20 {
-                f.x[row.vertex] = anchor_pos + delta * (max_d / d);
+        for vi in descendants(
+            row.vertex,
+            f.base_particles,
+            f.active_particles,
+            &f.split_parent,
+        ) {
+            if matches!(f.pins[row.anchor], Pin::Free)
+                || !matches!(f.pins[vi], Pin::Free)
+                || ((vi >= f.base_particles || is_bit_set(&a.lra_graph_connected, i))
+                    && (component[row.anchor] == 0 || component[vi] != component[row.anchor]))
+                || w[vi] <= 0.0
+            {
+                continue;
+            }
+            let anchor_pos = f.x[row.anchor];
+            let delta = f.x[vi] - anchor_pos;
+            let d2 = delta.length_squared();
+            let max_d = row.max_distance;
+            if d2 > max_d * max_d {
+                let d = sqrt_f32(d2);
+                if d > 1e-20 {
+                    f.x[vi] = anchor_pos + delta * (max_d / d);
+                }
             }
         }
     }
@@ -1049,57 +1060,63 @@ fn apply_lra<P>(a: &SoftBodyAsset3d, f: &mut Frame<P>, w: &[f32], component: &[u
 fn apply_skinned<P>(a: &SoftBodyAsset3d, f: &mut Frame<P>, alpha: f32) {
     let scale = f.skinned_scale;
     for (k, row) in a.skinned.iter().enumerate() {
-        let vi = row.vertex;
-        if !matches!(f.pins[vi], Pin::Free) {
-            continue;
-        }
-        let skin_pos = f.skinned_prev[k].lerp(f.skinned_curr[k], alpha);
-        let max_dist = if row.max_distance >= f32::MAX * 0.5 || scale == 0.0 {
-            if scale == 0.0 { 0.0 } else { f32::MAX }
-        } else {
-            min_f32(row.max_distance * scale, f32::MAX)
-        };
+        for vi in descendants(
+            row.vertex,
+            f.base_particles,
+            f.active_particles,
+            &f.split_parent,
+        ) {
+            if !matches!(f.pins[vi], Pin::Free) {
+                continue;
+            }
+            let skin_pos = f.skinned_prev[k].lerp(f.skinned_curr[k], alpha);
+            let max_dist = if row.max_distance >= f32::MAX * 0.5 || scale == 0.0 {
+                if scale == 0.0 { 0.0 } else { f32::MAX }
+            } else {
+                min_f32(row.max_distance * scale, f32::MAX)
+            };
 
-        if max_dist <= 0.0 {
-            f.x[vi] = skin_pos;
-            continue;
-        }
+            if max_dist <= 0.0 {
+                f.x[vi] = skin_pos;
+                continue;
+            }
 
-        // Backstop exclusion sphere (or exact plane when `backstop_radius >= 1e5`).
-        if row.backstop_radius > 0.0 && row.backstop_distance < max_dist {
-            let normal = f.skinned_normals[k];
-            if normal.length_squared() > 1e-12 {
-                let r = row.backstop_radius;
-                if r >= 1.0e5 {
-                    let plane_pt = skin_pos - normal * row.backstop_distance;
-                    let sd = (f.x[vi] - plane_pt).dot(normal);
-                    if sd < 0.0 {
-                        f.x[vi] = (f.x[vi] - normal * sd).flush_subnormal();
-                    }
-                } else {
-                    let center = skin_pos - normal * (row.backstop_distance + r);
-                    let delta = f.x[vi] - center;
-                    let d2 = delta.length_squared();
-                    if d2 < r * r {
-                        let d = sqrt_f32(d2);
-                        f.x[vi] = if d > 1e-20 {
-                            center + delta * (r / d)
-                        } else {
-                            center + normal * r
-                        };
+            // Backstop exclusion sphere (or exact plane when `backstop_radius >= 1e5`).
+            if row.backstop_radius > 0.0 && row.backstop_distance < max_dist {
+                let normal = f.skinned_normals[k];
+                if normal.length_squared() > 1e-12 {
+                    let r = row.backstop_radius;
+                    if r >= 1.0e5 {
+                        let plane_pt = skin_pos - normal * row.backstop_distance;
+                        let sd = (f.x[vi] - plane_pt).dot(normal);
+                        if sd < 0.0 {
+                            f.x[vi] = (f.x[vi] - normal * sd).flush_subnormal();
+                        }
+                    } else {
+                        let center = skin_pos - normal * (row.backstop_distance + r);
+                        let delta = f.x[vi] - center;
+                        let d2 = delta.length_squared();
+                        if d2 < r * r {
+                            let d = sqrt_f32(d2);
+                            f.x[vi] = if d > 1e-20 {
+                                center + delta * (r / d)
+                            } else {
+                                center + normal * r
+                            };
+                        }
                     }
                 }
             }
-        }
 
-        // Outer max-distance sphere clamp around `skin_pos`.
-        if max_dist < f32::MAX {
-            let delta = f.x[vi] - skin_pos;
-            let d2 = delta.length_squared();
-            if d2 > max_dist * max_dist {
-                let d = sqrt_f32(d2);
-                if d > 1e-20 {
-                    f.x[vi] = skin_pos + delta * (max_dist / d);
+            // Outer max-distance sphere clamp around `skin_pos`.
+            if max_dist < f32::MAX {
+                let delta = f.x[vi] - skin_pos;
+                let d2 = delta.length_squared();
+                if d2 > max_dist * max_dist {
+                    let d = sqrt_f32(d2);
+                    if d > 1e-20 {
+                        f.x[vi] = skin_pos + delta * (max_dist / d);
+                    }
                 }
             }
         }
@@ -1120,12 +1137,13 @@ fn apply_anim_drive_positions<P>(
     };
     let dt_ratio = max_f32(1e-6, h * 60.0);
     if f.anim_targets_active {
-        for i in 0..f.base_particles {
-            let k = wm.anim_drive_stiffness[i];
+        for i in 0..f.active_particles {
+            let bi = base_vertex(i, f.base_particles, &f.split_parent);
+            let k = wm.anim_drive_stiffness[bi];
             if k <= 0.0 || w[i] <= 0.0 || !matches!(f.pins[i], Pin::Free) {
                 continue;
             }
-            let target = f.anim_targets_prev[i].lerp(f.anim_targets_curr[i], anim_alpha);
+            let target = f.anim_targets_prev[bi].lerp(f.anim_targets_curr[bi], anim_alpha);
             let k_sub = if k >= 1.0 {
                 1.0
             } else {
@@ -1135,18 +1153,20 @@ fn apply_anim_drive_positions<P>(
         }
     } else if f.skinned_initialized {
         for (idx, row) in a.skinned.iter().enumerate() {
-            let i = row.vertex;
-            let k = wm.anim_drive_stiffness[i];
-            if k <= 0.0 || w[i] <= 0.0 || !matches!(f.pins[i], Pin::Free) {
-                continue;
+            let bi = row.vertex;
+            for i in descendants(bi, f.base_particles, f.active_particles, &f.split_parent) {
+                let k = wm.anim_drive_stiffness[bi];
+                if k <= 0.0 || w[i] <= 0.0 || !matches!(f.pins[i], Pin::Free) {
+                    continue;
+                }
+                let target = f.skinned_prev[idx].lerp(f.skinned_curr[idx], skin_alpha);
+                let k_sub = if k >= 1.0 {
+                    1.0
+                } else {
+                    1.0 - powf(1.0 - k, dt_ratio)
+                };
+                f.x[i] = f.x[i].lerp(target, k_sub).flush_subnormal();
             }
-            let target = f.skinned_prev[idx].lerp(f.skinned_curr[idx], skin_alpha);
-            let k_sub = if k >= 1.0 {
-                1.0
-            } else {
-                1.0 - powf(1.0 - k, dt_ratio)
-            };
-            f.x[i] = f.x[i].lerp(target, k_sub).flush_subnormal();
         }
     }
 }
@@ -1174,17 +1194,18 @@ fn apply_anim_drive_damping<P>(
         }
     };
     if f.anim_targets_active {
-        for i in 0..f.base_particles {
-            let kd = wm.anim_drive_damping[i];
+        for i in 0..f.active_particles {
+            let bi = base_vertex(i, f.base_particles, &f.split_parent);
+            let kd = wm.anim_drive_damping[bi];
             if kd <= 0.0 || w[i] <= 0.0 || !matches!(f.pins[i], Pin::Free) {
                 continue;
             }
             let v_local = if f.anim_targets_has_prev {
-                (f.anim_targets_curr[i] - f.anim_targets_prev[i]) * inv_dt
+                (f.anim_targets_curr[bi] - f.anim_targets_prev[bi]) * inv_dt
             } else {
                 Vec3::ZERO
             };
-            let v_target = (v_local + carried_for(i, f.x[i])).flush_subnormal();
+            let v_target = (v_local + carried_for(bi, f.x[i])).flush_subnormal();
             let k_sub = if kd >= 1.0 {
                 1.0
             } else {
@@ -1194,28 +1215,30 @@ fn apply_anim_drive_damping<P>(
         }
     } else if f.skinned_initialized {
         for (idx, row) in a.skinned.iter().enumerate() {
-            let i = row.vertex;
-            let kd = wm.anim_drive_damping[i];
-            if kd <= 0.0 || w[i] <= 0.0 || !matches!(f.pins[i], Pin::Free) {
-                continue;
+            let bi = row.vertex;
+            for i in descendants(bi, f.base_particles, f.active_particles, &f.split_parent) {
+                let kd = wm.anim_drive_damping[bi];
+                if kd <= 0.0 || w[i] <= 0.0 || !matches!(f.pins[i], Pin::Free) {
+                    continue;
+                }
+                let v_local = if f.skinned_has_prev {
+                    (f.skinned_curr[idx] - f.skinned_prev[idx]) * inv_dt
+                } else {
+                    Vec3::ZERO
+                };
+                let v_target = (v_local + carried_for(bi, f.x[i])).flush_subnormal();
+                let k_sub = if kd >= 1.0 {
+                    1.0
+                } else {
+                    1.0 - powf(1.0 - kd, dt_ratio)
+                };
+                f.velocity[i] = f.velocity[i].lerp(v_target, k_sub).flush_subnormal();
             }
-            let v_local = if f.skinned_has_prev {
-                (f.skinned_curr[idx] - f.skinned_prev[idx]) * inv_dt
-            } else {
-                Vec3::ZERO
-            };
-            let v_target = (v_local + carried_for(i, f.x[i])).flush_subnormal();
-            let k_sub = if kd >= 1.0 {
-                1.0
-            } else {
-                1.0 - powf(1.0 - kd, dt_ratio)
-            };
-            f.velocity[i] = f.velocity[i].lerp(v_target, k_sub).flush_subnormal();
         }
     }
 }
 
-/// Exact v0.3 per-face aerodynamic drag + lift (preserved bit-identically when v0.4 drivers are inactive).
+/// World-space face aerodynamics without local drivers.
 fn apply_face_aerodynamics_v03<P>(
     a: &SoftBodyAsset3d,
     c: SoftBodyConfig3d,
@@ -1258,7 +1281,7 @@ fn apply_face_aerodynamics_v03<P>(
         let f_drag = -v_rel * drag_factor;
 
         let n_perp = n - v_hat * cos_theta;
-        let f_lift = n_perp * (half_rho * c.aerodynamic_lift * area * speed * speed * cos_theta);
+        let f_lift = -n_perp * (half_rho * c.aerodynamic_lift * area * speed * speed * cos_theta);
 
         let impulse_drag = f_drag * (h / 3.0);
         let impulse_lift = f_lift * (h / 3.0);
@@ -1285,6 +1308,82 @@ fn apply_face_aerodynamics_v03<P>(
     }
 }
 
+struct AirFrame {
+    origin: DVec3,
+    q: Quat,
+    delta: SubstepFrameDelta,
+}
+
+impl AirFrame {
+    fn wind<P>(&self, f: &Frame<P>, point: Vec3) -> Vec3 {
+        let mut wind = f.wind;
+        if f.wind_zone_count > 0 {
+            let p = self.origin.offset(self.q.rotate(point));
+            wind += sample_wind_zones(&f.wind_zones[..f.wind_zone_count], p, f.wind_time);
+        }
+        self.q.inv_rotate(wind)
+    }
+
+    fn velocity<P>(&self, a: &SoftBodyAsset3d, f: &Frame<P>, i: usize) -> Vec3 {
+        // Fixed pins store zero local velocity. Free particles include the inertial carry.
+        let local = if matches!(f.pins[i], Pin::Fixed(_)) {
+            Vec3::ZERO
+        } else {
+            f.velocity[i]
+                - self.delta.carried_velocity(
+                    f.x[i],
+                    f.local_space,
+                    vertex_world_influence(a, f, i),
+                )
+        };
+        local - self.delta.induced_wind(f.local_space)
+    }
+}
+
+/// Integrate the normal pressure on a cylinder. Sample every segment before applying
+/// impulses so neighboring segments see the same incoming endpoint velocities.
+fn apply_rod_drag<P>(
+    a: &SoftBodyAsset3d,
+    c: SoftBodyConfig3d,
+    f: &mut Frame<P>,
+    w: &[f32],
+    air: &AirFrame,
+    vel: &mut [Vec3],
+    h: f32,
+) {
+    let k = 0.5 * c.air_density * c.aerodynamic_drag;
+    if k <= 0.0 {
+        return;
+    }
+    for (i, v) in vel[..f.active_particles].iter_mut().enumerate() {
+        *v = air.velocity(a, f, i);
+    }
+    for rod in &a.rods {
+        let [i, j] = rod.vertices;
+        let edge = f.x[j] - f.x[i];
+        let len = edge.length();
+        if len <= 1e-10 {
+            continue;
+        }
+        let tangent = edge * (1.0 / len);
+        let rel = (vel[i] + vel[j]) * 0.5 - air.wind(f, (f.x[i] + f.x[j]) * 0.5);
+        let perp = rel - tangent * rel.dot(tangent);
+        let area = (a.radii[i] + a.radii[j]) * len;
+        let drag = a
+            .weight_map
+            .as_ref()
+            .map_or(1.0, |m| (m.drag[i] + m.drag[j]) * 0.5);
+        let impulse = 0.5 * h * k * drag * area * perp.length();
+        // Cap the shared impulse, retaining the 50/50 split even for unequal masses.
+        let max_w = max_f32(w[i], w[j]);
+        if max_w > 0.0 {
+            let half = perp * min_f32(0.5 / max_w, impulse);
+            f.velocity[i] -= half * w[i];
+            f.velocity[j] -= half * w[j];
+        }
+    }
+}
+
 /// v0.4 per-face aerodynamics supporting local reference frames, wind zones, induced wind,
 /// per-vertex drag/lift weight maps, and split-vertex faces.
 fn apply_face_aerodynamics_v04<P: WorldPos3>(
@@ -1292,14 +1391,14 @@ fn apply_face_aerodynamics_v04<P: WorldPos3>(
     c: SoftBodyConfig3d,
     f: &mut Frame<P>,
     w: &[f32],
-    base_wind_local: Vec3,
+    air: &AirFrame,
     h: f32,
 ) {
     let half_rho = 0.5 * c.air_density;
     if half_rho <= 0.0 {
         return;
     }
-    let zones = &f.wind_zones[..f.wind_zone_count];
+
     let wm = a.weight_map.as_ref();
     let base_n = f.base_particles;
     let face_count = a.faces.len();
@@ -1325,23 +1424,8 @@ fn apply_face_aerodynamics_v04<P: WorldPos3>(
         let area = 0.5 * area2;
         let n = cross * (1.0 / area2);
 
-        let mut wind_local = base_wind_local;
-        if !zones.is_empty() {
-            let centroid = (f.x[i0] + f.x[i1] + f.x[i2]) * (1.0 / 3.0);
-            let oriented = if f.local_frame_active {
-                f.ref_rot.rotate(centroid)
-            } else {
-                centroid
-            };
-            let world_p = f.origin.to_dvec3().offset(oriented);
-            let zw = sample_wind_zones(zones, world_p, f.wind_time);
-            wind_local += if f.local_frame_active {
-                f.ref_rot.inv_rotate(zw)
-            } else {
-                zw
-            };
-        }
-
+        let centroid = (f.x[i0] + f.x[i1] + f.x[i2]) * (1.0 / 3.0);
+        let wind_local = air.wind(f, centroid);
         let (drag_mult, lift_mult) = if let Some(wm) = wm {
             let b0 = base_vertex(i0, base_n, &f.split_parent);
             let b1 = base_vertex(i1, base_n, &f.split_parent);
@@ -1354,8 +1438,8 @@ fn apply_face_aerodynamics_v04<P: WorldPos3>(
             (1.0, 1.0)
         };
 
-        let v_tri = (f.velocity[i0] + f.velocity[i1] + f.velocity[i2]) * (1.0 / 3.0);
-        let v_rel = v_tri - wind_local;
+        let rel = [i0, i1, i2].map(|i| air.velocity(a, f, i) - wind_local);
+        let v_rel = (rel[0] + rel[1] + rel[2]) * (1.0 / 3.0);
         let speed = v_rel.length();
         if speed < 1e-10 {
             continue;
@@ -1372,20 +1456,20 @@ fn apply_face_aerodynamics_v04<P: WorldPos3>(
         let f_drag = -v_rel * drag_factor;
 
         let n_perp = n - v_hat * cos_theta;
-        let f_lift = n_perp
+        let f_lift = -n_perp
             * (half_rho * (c.aerodynamic_lift * lift_mult) * area * speed * speed * cos_theta);
 
         let impulse_drag = f_drag * (h / 3.0);
         let impulse_lift = f_lift * (h / 3.0);
 
-        for i in [i0, i1, i2] {
+        for (i, v_rel_i) in [i0, i1, i2].into_iter().zip(rel) {
             let wi = w[i];
             if wi <= 0.0 {
                 continue;
             }
             let mut dv_drag = impulse_drag * wi;
             let dv_drag_len = dv_drag.length();
-            let v_rel_i = f.velocity[i] - wind_local;
+
             let max_dv = v_rel_i.length();
             if dv_drag_len > max_dv && dv_drag_len > 1e-20 {
                 dv_drag = dv_drag * (max_dv / dv_drag_len);
@@ -1419,44 +1503,30 @@ fn apply_particle_wind_v03<P>(f: &mut Frame<P>, w: &[f32], c: SoftBodyConfig3d, 
     }
 }
 
-/// Passive particle wind drag for faceless hair strands / ribbons with wind zones & weight map.
+/// Passive particle wind drag for unstructured point clouds with wind zones & weight map.
 fn apply_particle_wind_v04<P: WorldPos3>(
     a: &SoftBodyAsset3d,
     f: &mut Frame<P>,
     w: &[f32],
     c: SoftBodyConfig3d,
-    base_wind_local: Vec3,
+    air: &AirFrame,
     h: f32,
 ) {
     let base_k = max_f32(0.0, c.aerodynamic_drag * c.air_density * 0.1);
     if base_k <= 0.0 {
         return;
     }
-    let zones = &f.wind_zones[..f.wind_zone_count];
+
     let wm = a.weight_map.as_ref();
     let base_n = f.base_particles;
     for i in 0..f.active_particles {
         if w[i] <= 0.0 {
             continue;
         }
-        let mut wind_local = base_wind_local;
-        if !zones.is_empty() {
-            let oriented = if f.local_frame_active {
-                f.ref_rot.rotate(f.x[i])
-            } else {
-                f.x[i]
-            };
-            let world_p = f.origin.to_dvec3().offset(oriented);
-            let zw = sample_wind_zones(zones, world_p, f.wind_time);
-            wind_local += if f.local_frame_active {
-                f.ref_rot.inv_rotate(zw)
-            } else {
-                zw
-            };
-        }
+        let wind_local = air.wind(f, f.x[i]);
         let drag_m = wm.map_or(1.0, |m| m.drag[base_vertex(i, base_n, &f.split_parent)]);
         let k = base_k * drag_m;
-        let v_rel = f.velocity[i] - wind_local;
+        let v_rel = air.velocity(a, f, i) - wind_local;
         let speed = v_rel.length();
         if speed > 1e-10 && k > 0.0 {
             let factor = min_f32(1.0, k * speed * h * w[i]);

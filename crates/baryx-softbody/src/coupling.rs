@@ -749,8 +749,17 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
         let ref_p = self.ref_p_u;
         let ref_q = self.ref_q_u;
         for rb in &mut self.bodies {
-            rb.prev_pos = rb.cur_pos;
-            rb.prev_rot = rb.cur_rot;
+            // Express both sweep endpoints in the same substep axes.
+            rb.prev_pos = if local_active {
+                ref_q.inv_rotate(rb.cur_pos_w - ref_p)
+            } else {
+                rb.cur_pos
+            };
+            rb.prev_rot = if local_active {
+                ref_q.inv_mul(rb.cur_rot_w)
+            } else {
+                rb.cur_rot
+            };
             match rb.body_type {
                 BodyType::Static => {}
                 BodyType::Kinematic => {
@@ -1079,7 +1088,17 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
 
         // 3. Moving-rigid vs surface-face CCD so fast bullets cannot slip between mesh vertices.
         if !a.faces.is_empty() {
-            self.solve_face_ccd(world, a, c, f, w, h, restitution_threshold, manifold)?;
+            self.solve_face_ccd(
+                world,
+                a,
+                c,
+                f,
+                w,
+                h,
+                frame_delta,
+                restitution_threshold,
+                manifold,
+            )?;
         }
         Ok(())
     }
@@ -1093,6 +1112,7 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
         f: &mut Frame<P>,
         w: &[f32],
         h: f32,
+        frame_delta: SubstepFrameDelta,
         restitution_threshold: f32,
         manifold: &mut SoftBodyManifold3d,
     ) -> Result {
@@ -1150,8 +1170,39 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
                 let p0 = f.x[i0];
                 let p1 = f.x[i1];
                 let p2 = f.x[i2];
-                let tri_lo = p0.min(p1).min(p2);
-                let tri_hi = p0.max(p1).max(p2);
+                let [v0, v1, v2] = [i0, i1, i2].map(|i| {
+                    let v_frame_extra = if self.local_frame_active && frame_delta.has_motion {
+                        let inf = a.weight_map.as_ref().map_or(1.0, |wm| {
+                            wm.world_transform_influence
+                                [base_vertex(i, f.base_particles, &f.split_parent)]
+                        });
+                        let carried = if w[i] > 0.0 {
+                            frame_delta.carried_velocity(f.x[i], f.local_space, inf)
+                        } else {
+                            Vec3::ZERO
+                        };
+                        frame_delta.frame_lin_vel_local
+                            + frame_delta.frame_ang_vel_local.cross(f.x[i])
+                            - carried
+                    } else {
+                        Vec3::ZERO
+                    };
+                    f.velocity[i] + v_frame_extra
+                });
+                let v_avg = (v0 + v1 + v2) * (1.0 / 3.0);
+                let p0_start = p0 - v_avg * h;
+                let tri_lo = p0
+                    .min(p1)
+                    .min(p2)
+                    .min(p0_start)
+                    .min(p1 - v_avg * h)
+                    .min(p2 - v_avg * h);
+                let tri_hi = p0
+                    .max(p1)
+                    .max(p2)
+                    .max(p0_start)
+                    .max(p1 - v_avg * h)
+                    .max(p2 - v_avg * h);
                 if tri_hi.x < sweep_lo.x
                     || tri_lo.x > sweep_hi.x
                     || tri_hi.y < sweep_lo.y
@@ -1167,7 +1218,7 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
                     continue;
                 }
                 let n_face = cross * (1.0 / area2);
-                let v_avg = (f.velocity[i0] + f.velocity[i1] + f.velocity[i2]) * (1.0 / 3.0);
+
                 let rel_disp = disp - v_avg * h;
                 let dir_dot = rel_disp.dot(n_face);
                 let (n_hit, speed_along) = if dir_dot >= 0.0 {
@@ -1179,14 +1230,14 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
                     continue;
                 }
                 // Check whether the swept sphere approaches or crosses the triangle plane.
-                let d0 = (s0 - p0).dot(n_hit);
-                let d1 = (s0 + rel_disp - p0).dot(n_hit);
+                let d0 = (s0 - p0_start).dot(n_hit);
+                let d1 = (s1 - p0).dot(n_hit);
                 // Sphere was on the incoming side (or touching) and penetrated/crossed during h.
-                if d0 > r_eff || d1 < -r_eff {
+                if d0 > 0.0 || d1 < -r_eff {
                     continue;
                 }
                 let t_plane = clamp_f32(-d0 / speed_along, 0.0, 1.0);
-                let q = s0 + rel_disp * t_plane;
+                let q = s1 - rel_disp * (1.0 - t_plane);
                 let (bary, closest) = closest_barycentric_on_triangle(q, p0, p1, p2);
                 if (q - closest).length_squared() > r_eff * r_eff {
                     continue;
@@ -1195,8 +1246,7 @@ impl<P: WorldPos3> CollidingShapeCache<P> {
                 let rb = &mut self.bodies[cs.body_idx];
                 let r2 = closest - rb.cur_com;
                 let v_rb = rb.lin_vel + rb.ang_vel.cross(r2);
-                let v_tri =
-                    f.velocity[i0] * bary[0] + f.velocity[i1] * bary[1] + f.velocity[i2] * bary[2];
+                let v_tri = v0 * bary[0] + v1 * bary[1] + v2 * bary[2];
                 let vn = (v_tri - v_rb).dot(n_hit);
                 if vn >= 0.0 {
                     continue;

@@ -107,17 +107,9 @@ fn build_hair_asset() -> Result<SoftBodyAsset3d, PhysicsError> {
         let positions: Vec<Vec3> = (0..=5).map(|k| root + dir * (k as f32 * 0.09)).collect();
         let mut desc = HairStrandDesc3d::new(positions, 0.012);
         desc.material = HairMaterial3d {
-            gravity_factor: StrandGradient3d::new(0.35, 1.0, 0.0, 1.0),
-            bend_compliance: 4.0e-5,
-            bend_compliance_multiplier: [0.4, 0.8, 1.3, 2.0],
-            stretch_compliance: 1.0e-7,
-            global_pose_stiffness: StrandGradient3d::new(0.18, 0.02, 0.0, 1.0),
             gravity_preload_factor: 0.75,
-            radius: StrandGradient3d::new(0.012, 0.008, 0.0, 1.0),
-            world_transform_influence: StrandGradient3d::new(0.15, 0.90, 0.0, 1.0),
             angle_limit: Some(1.05),
-            enable_lra: true,
-            ..Default::default()
+            ..HairMaterial3d::silky_hair()
         };
         strands.push(desc);
     }

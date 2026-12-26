@@ -1,7 +1,7 @@
 use crate::SoftBodyAsset3d;
 use crate::state::is_bit_set;
 use alloc::vec::Vec;
-use baryx_3d::{DVec3, TaskScheduler, Vec3};
+use baryx_3d::{DVec3, Quat, TaskScheduler, Vec3};
 use baryx_core::scheduler::TaskKind;
 use baryx_foundation::{
     fp_guard::DeterministicFpGuard,
@@ -30,6 +30,7 @@ pub(crate) struct Pass<'a> {
     pub torn_edges: &'a [u32],
     pub dyn_edges: Option<&'a [[u32; 2]]>,
     pub plastic_rest: Option<&'a [f32]>,
+    pub rest_rot: Quat,
     pub split_parent: &'a [u32],
     pub x: &'a mut [Vec3],
     pub weights: &'a [f32],
@@ -108,7 +109,9 @@ impl SimdDispatch for Pass<'_> {
                         let base_n = self.asset.rest.len();
                         let bi = base_v(i, base_n, self.split_parent);
                         let bj = base_v(j, base_n, self.split_parent);
-                        let rest_vec = self.asset.rest[bj] - self.asset.rest[bi];
+                        let rest_vec = self
+                            .rest_rot
+                            .rotate(self.asset.rest[bj] - self.asset.rest[bi]);
                         let rest_len = rest_vec.length();
                         let fb = if rest_len > 1e-20 {
                             rest_vec * (1.0 / rest_len)
@@ -217,6 +220,9 @@ impl SimdDispatch for Pass<'_> {
 /// Deterministic serial XPBD pass for crack-seam duplicate edges created by `TearMode::VertexSplit`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn solve_extra_edges(
+    rest: &[Vec3],
+    rest_rot: Quat,
+    split_parent: &[u32],
     base_edges: usize,
     active_edges: usize,
     dyn_edges: &[[u32; 2]],
@@ -249,7 +255,13 @@ pub(crate) fn solve_extra_edges(
         let dir = if len > 1e-20 {
             r * (1.0 / len)
         } else {
-            Vec3::X
+            let [bi, bj] = [i, j].map(|v| base_v(v, rest.len(), split_parent));
+            let dir = rest_rot.rotate(rest[bj] - rest[bi]).normalize_or_zero();
+            if dir == Vec3::ZERO {
+                rest_rot.rotate(Vec3::X)
+            } else {
+                dir
+            }
         };
         let corr = dir * dl;
         lambda[id] += dl;

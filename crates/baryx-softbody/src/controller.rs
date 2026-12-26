@@ -10,7 +10,7 @@ use crate::{
     rollback::{Extension, Shared},
     solver::Solver,
     state::{Frame, Pin, effective_split_capacity, is_bit_set, mark_edge_torn},
-    tearing::{base_vertex, is_edge_split_or_torn, split_vertex_at_edge},
+    tearing::{base_vertex, is_dyn_edge_torn, split_vertex_at_edge},
     wind::DEFAULT_MAX_WIND_ZONES,
 };
 use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
@@ -323,9 +323,73 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
         Ok(())
     }
 
+    fn enter_local_frame(&mut self) -> Result {
+        // Convert existing world-oriented local offsets into the initial reference orientation.
+        let q0_inv = self.frame.initial_rot.conjugate();
+        let active_n = self.frame.active_particles;
+        for i in 0..active_n {
+            self.frame.x[i] = q0_inv
+                .rotate(self.frame.x[i] + self.frame.recenter_offset)
+                .flush_subnormal();
+            self.frame.velocity[i] = q0_inv.rotate(self.frame.velocity[i]).flush_subnormal();
+            if let Pin::Fixed(ref mut fp) = self.frame.pins[i] {
+                *fp = q0_inv
+                    .rotate(*fp + self.frame.recenter_offset)
+                    .flush_subnormal();
+            }
+        }
+        for p in &mut self.frame.skinned_curr {
+            *p = q0_inv
+                .rotate(*p + self.frame.recenter_offset)
+                .flush_subnormal();
+        }
+        for p in &mut self.frame.skinned_prev {
+            *p = q0_inv
+                .rotate(*p + self.frame.recenter_offset)
+                .flush_subnormal();
+        }
+        for n in &mut self.frame.skinned_normals {
+            *n = q0_inv.rotate(*n).flush_subnormal();
+        }
+        if self.frame.anim_targets_active {
+            for p in &mut self.frame.anim_targets_curr {
+                *p = q0_inv
+                    .rotate(*p + self.frame.recenter_offset)
+                    .flush_subnormal();
+            }
+            for p in &mut self.frame.anim_targets_prev {
+                *p = q0_inv
+                    .rotate(*p + self.frame.recenter_offset)
+                    .flush_subnormal();
+            }
+        }
+        if self.frame.local_collider_count > 0
+            && (q0_inv != Quat::IDENTITY || self.frame.recenter_offset != Vec3::ZERO)
+        {
+            let tf = Transform3 {
+                p: q0_inv.rotate(self.frame.recenter_offset),
+                q: q0_inv,
+            };
+            for c in &mut self.frame.local_colliders[..self.frame.local_collider_count] {
+                c.curr.shape = c.curr.shape.transformed(tf).validated()?;
+                c.prev_shape = c.prev_shape.transformed(tf).validated()?;
+            }
+        }
+        for r in 0..self.frame.rod_rotations.len() {
+            self.frame.rod_rotations[r] = (q0_inv * self.frame.rod_rotations[r]).normalize();
+            self.frame.rod_ang_vel[r] = q0_inv.rotate(self.frame.rod_ang_vel[r]).flush_subnormal();
+        }
+        self.frame.recenter_offset = Vec3::ZERO;
+        self.frame.local_frame_active = true;
+        self.frame.wake();
+        Ok(())
+    }
+
     /// Runs the soft body inside a character's moving local reference frame `transform`,
     /// transmitting linear and angular inertia according to [`LocalSpaceConfig3d`] and
     /// per-vertex `world_transform_influence` over timestep `dt`.
+    /// The first call establishes the spawn pose without inferring a velocity. Supply the
+    /// initial pose before streaming motion samples to include the first moving interval.
     pub fn set_reference_frame(&mut self, transform: BodyPose3d<P>, dt: f32) -> Result {
         let _fp = DeterministicFpGuard::enter();
         finite(
@@ -339,52 +403,9 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
         self.shared.load(&mut self.frame)?;
 
         if !self.frame.local_frame_active {
-            // Convert existing world-oriented local offsets into the initial reference orientation.
-            let q0_inv = self.frame.initial_rot.conjugate();
-            let active_n = self.frame.active_particles;
-            for i in 0..active_n {
-                self.frame.x[i] = q0_inv.rotate(self.frame.x[i]).flush_subnormal();
-                self.frame.velocity[i] = q0_inv.rotate(self.frame.velocity[i]).flush_subnormal();
-                if let Pin::Fixed(ref mut fp) = self.frame.pins[i] {
-                    *fp = q0_inv.rotate(*fp).flush_subnormal();
-                }
-            }
-            for p in &mut self.frame.skinned_curr {
-                *p = q0_inv.rotate(*p).flush_subnormal();
-            }
-            for p in &mut self.frame.skinned_prev {
-                *p = q0_inv.rotate(*p).flush_subnormal();
-            }
-            for n in &mut self.frame.skinned_normals {
-                *n = q0_inv.rotate(*n).flush_subnormal();
-            }
-            if self.frame.anim_targets_active {
-                for p in &mut self.frame.anim_targets_curr {
-                    *p = q0_inv.rotate(*p).flush_subnormal();
-                }
-                for p in &mut self.frame.anim_targets_prev {
-                    *p = q0_inv.rotate(*p).flush_subnormal();
-                }
-            }
-            if self.frame.local_collider_count > 0 && q0_inv != Quat::IDENTITY {
-                let tf = Transform3 {
-                    p: Vec3::ZERO,
-                    q: q0_inv,
-                };
-                for c in &mut self.frame.local_colliders[..self.frame.local_collider_count] {
-                    c.curr.shape = c.curr.shape.transformed(tf).validated()?;
-                    c.prev_shape = c.prev_shape.transformed(tf).validated()?;
-                }
-            }
-            for r in 0..self.frame.rod_rotations.len() {
-                self.frame.rod_rotations[r] = (q0_inv * self.frame.rod_rotations[r]).normalize();
-                self.frame.rod_ang_vel[r] =
-                    q0_inv.rotate(self.frame.rod_ang_vel[r]).flush_subnormal();
-            }
-            self.frame.prev_ref_pos = self.frame.origin;
-            self.frame.prev_ref_rot = self.frame.initial_rot;
-            self.frame.recenter_offset = Vec3::ZERO;
-            self.frame.local_frame_active = true;
+            self.enter_local_frame()?;
+            self.frame.prev_ref_pos = transform.p;
+            self.frame.prev_ref_rot = q;
         }
 
         let world_dp = transform.p.sub_to_f32(self.frame.prev_ref_pos);
@@ -421,47 +442,9 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
 
         let active_n = self.frame.active_particles;
         if !self.frame.local_frame_active {
-            let q0_inv = self.frame.initial_rot.conjugate();
-            for i in 0..active_n {
-                self.frame.x[i] = q0_inv.rotate(self.frame.x[i]).flush_subnormal();
-                self.frame.velocity[i] = Vec3::ZERO;
-                if let Pin::Fixed(ref mut fp) = self.frame.pins[i] {
-                    *fp = q0_inv.rotate(*fp).flush_subnormal();
-                }
-            }
-            for p in &mut self.frame.skinned_curr {
-                *p = q0_inv.rotate(*p).flush_subnormal();
-            }
-            for p in &mut self.frame.skinned_prev {
-                *p = q0_inv.rotate(*p).flush_subnormal();
-            }
-            for n in &mut self.frame.skinned_normals {
-                *n = q0_inv.rotate(*n).flush_subnormal();
-            }
-            if self.frame.anim_targets_active {
-                for p in &mut self.frame.anim_targets_curr {
-                    *p = q0_inv.rotate(*p).flush_subnormal();
-                }
-                for p in &mut self.frame.anim_targets_prev {
-                    *p = q0_inv.rotate(*p).flush_subnormal();
-                }
-            }
-            if self.frame.local_collider_count > 0 && q0_inv != Quat::IDENTITY {
-                let tf = Transform3 {
-                    p: Vec3::ZERO,
-                    q: q0_inv,
-                };
-                for c in &mut self.frame.local_colliders[..self.frame.local_collider_count] {
-                    c.curr.shape = c.curr.shape.transformed(tf).validated()?;
-                    c.prev_shape = c.prev_shape.transformed(tf).validated()?;
-                }
-            }
-            for r in 0..self.frame.rod_rotations.len() {
-                self.frame.rod_rotations[r] = (q0_inv * self.frame.rod_rotations[r]).normalize();
-                self.frame.rod_ang_vel[r] = Vec3::ZERO;
-            }
-            self.frame.recenter_offset = Vec3::ZERO;
-            self.frame.local_frame_active = true;
+            self.enter_local_frame()?;
+            self.frame.velocity[..active_n].fill(Vec3::ZERO);
+            self.frame.rod_ang_vel.fill(Vec3::ZERO);
         } else {
             // Strip last-solved carried linear AND angular inertial velocities from particles and rods
             // so teleporting out of a sprint or spin causes zero fling (and calling on_teleport without
@@ -504,6 +487,8 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
         self.frame.prev_ref_pos = transform.p;
         self.frame.ref_rot = q;
         self.frame.prev_ref_rot = q;
+        self.frame.lod_tick_accum = 0;
+        self.frame.lod_dt_accum = 0.0;
         self.frame.ref_step_dt = 0.0;
         self.frame.ref_lin_vel = Vec3::ZERO;
         self.frame.ref_ang_vel = Vec3::ZERO;
@@ -525,6 +510,23 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
         self.shared.read_local_positions(out)
     }
 
+    // Collider inputs always use asset coordinates. Only world-mode storage is oriented
+    // and shifted, just like particle positions. Undo both when entering local mode.
+    fn collider_to_sim(&self, shape: LocalColliderShape3d) -> Result<LocalColliderShape3d> {
+        if self.frame.local_frame_active {
+            return Ok(shape);
+        }
+        let tf = Transform3 {
+            p: -self.frame.recenter_offset,
+            q: self.frame.initial_rot,
+        };
+        if tf.q == Quat::IDENTITY && tf.p == Vec3::ZERO {
+            return Ok(shape);
+        }
+        shape.transformed(tf).validated()
+    }
+
+    /// All shapes are supplied in character (asset) coordinates, even before frame activation.
     /// Replaces the controller's lightweight local proxy collider list (zero allocations up to
     /// `config.max_local_colliders`). Preserves previous collider poses for smooth substep sweeping
     /// when length and shape variant tags match the existing list.
@@ -537,11 +539,6 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
             let _ = c.validated()?;
         }
         self.shared.load(&mut self.frame)?;
-        let shift = if !self.frame.local_frame_active {
-            -self.frame.recenter_offset
-        } else {
-            Vec3::ZERO
-        };
         let preserve_prev = colliders.len() == self.frame.local_collider_count
             && colliders
                 .iter()
@@ -550,9 +547,7 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
         let lod_pending = self.frame.lod_tick_accum > 0;
         for (i, &c) in colliders.iter().enumerate() {
             let mut validated = c.validated()?;
-            if shift != Vec3::ZERO {
-                validated.shape = LocalColliderShape3d::translated(validated.shape, shift);
-            }
+            validated.shape = self.collider_to_sim(validated.shape)?;
             let prev_shape = if preserve_prev {
                 if lod_pending {
                     self.frame.local_colliders[i].prev_shape
@@ -573,7 +568,7 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
         Ok(())
     }
 
-    /// Updates the shape/pose of local proxy collider `index` in-place while retaining its
+    /// Updates the asset-local shape/pose of proxy collider `index` in-place while retaining its
     /// previous tick pose for smooth substep sweeping (zero allocations).
     pub fn update_local_collider_pose(
         &mut self,
@@ -583,9 +578,7 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
         let mut validated = shape.validated()?;
         self.shared.load(&mut self.frame)?;
         require(index < self.frame.local_collider_count)?;
-        if !self.frame.local_frame_active && self.frame.recenter_offset != Vec3::ZERO {
-            validated = LocalColliderShape3d::translated(validated, -self.frame.recenter_offset);
-        }
+        validated = self.collider_to_sim(validated)?;
         let lod_pending = self.frame.lod_tick_accum > 0;
         let entry = &mut self.frame.local_colliders[index];
         if entry.curr.shape.tag() == validated.tag() {
@@ -757,7 +750,7 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
         let mut count = 0;
         let edge_limit = self.frame.active_edges;
         for i in 0..edge_limit {
-            if is_edge_split_or_torn(&self.frame, i) {
+            if is_dyn_edge_torn(&self.frame, i) {
                 continue;
             }
             let verts = if self.frame.split_dirty || i >= self.frame.base_edges {
@@ -801,7 +794,7 @@ impl<P: WorldPos3 + 'static> SoftBodyController3d<P> {
         Ok(count)
     }
 
-    /// Whether this distance constraint has been cut or split. Out-of-range indices return false.
+    /// Whether this distance constraint was severed. Rewritten live segments remain cuttable. Out-of-range indices return false.
     pub fn is_edge_torn(&self, edge_index: usize) -> bool {
         self.shared.is_edge_torn(edge_index)
     }
