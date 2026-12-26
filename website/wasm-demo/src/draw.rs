@@ -1,11 +1,13 @@
 use crate::{
     Res,
     car2d::Car2d,
-    scenes::{Anime, BASIN_ORIGIN, SKIRT_COLS, SKIRT_LAYER_VERTS},
+    scenes::{
+        Anime, BASIN_ORIGIN, HAIR_LOCK_SEGS, HAIR_TWIN_SEGS, SKIRT_COLS, SKIRT_LAYER_VERTS,
+        SKIRT_ROWS, anime_leg_joints,
+    },
 };
 use baryx_2d::{DebugDraw2d, Vec2};
 use baryx_3d::{DebugDraw3d, PhysicsError, Quat, Shape3d, ShapeId, Vec3, VoxelGrid3d, World3d};
-use baryx_softbody::LocalColliderShape3d;
 use baryx_vehicle::VehicleController3d;
 use verim::math::{abs_f32, max_f32, sin_cos};
 
@@ -622,8 +624,8 @@ impl Geometry {
                         DebugDraw2d::line(self, prev, tf_w.p, spring_color);
                     }
                     // Cross spokes show wheel spin clearly.
-                    let rx = tf_w.q.rotate(Vec2::X * 0.36);
-                    let ry = tf_w.q.rotate(Vec2::Y * 0.36);
+                    let rx = tf_w.q.rotate(Vec2::X * 0.40);
+                    let ry = tf_w.q.rotate(Vec2::Y * 0.40);
                     DebugDraw2d::line(self, tf_w.p - rx, tf_w.p + rx, spoke_color);
                     DebugDraw2d::line(self, tf_w.p - ry, tf_w.p + ry, spoke_color);
                     DebugDraw2d::point(self, tf_w.p, 4.5, spring_color);
@@ -774,83 +776,183 @@ impl Geometry {
             let draw_solid = flags.shape_mode.draws_solid();
             let draw_wire = flags.shape_mode.draws_wireframe();
 
-            // 1. Mannequin proxy limbs (head, torso, thighs, shins, arms).
-            let body_col = 0xc5d8_e6ff;
-            let limb_col = 0x8fa8_bcff;
-            for (idx, col) in anime.proxies[..4].iter().enumerate() {
-                let c = if idx < 2 { body_col } else { limb_col };
-                match col.shape {
-                    LocalColliderShape3d::TaperedCapsule {
-                        a,
-                        b,
-                        radius_a,
-                        radius_b,
-                    } => {
-                        let (wa, wb) = (world_pt(a), world_pt(b));
-                        if draw_solid {
-                            self.tapered_capsule_solid(wa, wb, radius_a, radius_b, c);
-                        }
-                        if draw_wire {
-                            self.tapered_capsule_wire(wa, wb, radius_a, radius_b, c);
-                        }
-                    }
-                    LocalColliderShape3d::Sphere { center, radius } => {
-                        let wc = world_pt(center);
-                        if draw_solid {
-                            self.sphere_solid(wc, radius, 0xf2df_d7ff);
-                        }
-                        if draw_wire {
-                            self.tapered_capsule_wire(wc, wc, radius, radius, 0xf2df_d7ff);
-                        }
-                    }
-                    _ => {}
+            // Palette: crisp stylized anime sailor-idol silhouette.
+            let skin = 0xffe3_d3ff;
+            let blouse = 0xf4f7_ffff;
+            let navy = 0x243b_6bff;
+            let bow_coral = 0xff54_7cff;
+            let hair_cap = 0x30d4_e8ff;
+            let hair_bang = 0x4ae6_f6ff;
+            let eye_navy = 0x1e2e_5cff;
+            let sock_white = 0xf0f4_ffff;
+            let shoe_navy = 0x2434_54ff;
+            let wire_col = 0x89b0_ccff;
+
+            let draw_limb = |g: &mut Self, a: Vec3, b: Vec3, ra: f32, rb: f32, col: u32| {
+                let (wa, wb) = (world_pt(a), world_pt(b));
+                if draw_solid {
+                    g.tapered_capsule_solid(wa, wb, ra, rb, col);
+                }
+                if draw_wire {
+                    g.tapered_capsule_wire(wa, wb, ra, rb, wire_col);
+                }
+            };
+
+            // 1. Stylized torso: cinched waist + sailor blouse + navy sailor collar + chest bow + neck.
+            draw_limb(
+                self,
+                Vec3::new(0.0, 0.01, 0.0),
+                Vec3::new(0.0, 0.21, 0.0),
+                0.086,
+                0.072,
+                blouse,
+            );
+            draw_limb(
+                self,
+                Vec3::new(0.0, 0.21, 0.0),
+                Vec3::new(0.0, 0.42, 0.0),
+                0.074,
+                0.098,
+                blouse,
+            );
+            // Sailor shoulder yoke / collar.
+            draw_limb(
+                self,
+                Vec3::new(-0.115, 0.40, -0.01),
+                Vec3::new(0.115, 0.40, -0.01),
+                0.044,
+                0.044,
+                navy,
+            );
+            // Back sailor collar flap + front coral sailor ribbon bow.
+            if draw_solid {
+                let c_tl = world_pt(Vec3::new(0.11, 0.42, -0.06));
+                let c_tr = world_pt(Vec3::new(-0.11, 0.42, -0.06));
+                let c_bl = world_pt(Vec3::new(0.10, 0.27, -0.105));
+                let c_br = world_pt(Vec3::new(-0.10, 0.27, -0.105));
+                self.push_tri(c_tl, c_tr, c_br, navy, TRI_EDGE_DOUBLE_SIDED | 1 | 2);
+                self.push_tri(c_tl, c_br, c_bl, navy, TRI_EDGE_DOUBLE_SIDED | 2 | 4);
+                // Front sailor V-collar accent + coral chest bow.
+                let v_l = world_pt(Vec3::new(0.085, 0.42, 0.085));
+                let v_r = world_pt(Vec3::new(-0.085, 0.42, 0.085));
+                let v_mid = world_pt(Vec3::new(0.0, 0.30, 0.112));
+                self.push_tri(v_l, v_r, v_mid, navy, TRI_EDGE_DOUBLE_SIDED | 1 | 2);
+                let b_c = world_pt(Vec3::new(0.0, 0.31, 0.118));
+                let b_lt = world_pt(Vec3::new(0.065, 0.34, 0.125));
+                let b_lb = world_pt(Vec3::new(0.055, 0.24, 0.122));
+                let b_rt = world_pt(Vec3::new(-0.065, 0.34, 0.125));
+                let b_rb = world_pt(Vec3::new(-0.055, 0.24, 0.122));
+                self.push_tri(b_c, b_lt, b_lb, bow_coral, TRI_EDGE_DOUBLE_SIDED | 1 | 2);
+                self.push_tri(b_c, b_rb, b_rt, bow_coral, TRI_EDGE_DOUBLE_SIDED | 1 | 2);
+            }
+            // Slender porcelain neck.
+            draw_limb(
+                self,
+                Vec3::new(0.0, 0.43, 0.0),
+                Vec3::new(0.0, 0.52, 0.0),
+                0.035,
+                0.031,
+                skin,
+            );
+
+            // 2. Head, sculpted cyan hair crown + bangs + front anime eyes + coral-gold hair ties.
+            let head_c = Vec3::new(0.0, 0.62, 0.0);
+            let w_head = world_pt(head_c);
+            if draw_solid {
+                self.sphere_solid(w_head, 0.116, skin);
+                // Stylized cyan hair cap (slightly offset up & back so porcelain face shines on +Z).
+                self.sphere_solid(world_pt(Vec3::new(0.0, 0.648, -0.024)), 0.122, hair_cap);
+                // Sculpted front fringe bangs framing the forehead.
+                for &(bx, by_tip, bw) in &[
+                    (-0.062_f32, 0.625_f32, 0.032_f32),
+                    (-0.020, 0.615, 0.030),
+                    (0.022, 0.618, 0.030),
+                    (0.062, 0.628, 0.032),
+                ] {
+                    let top_l = world_pt(Vec3::new(bx - bw * 0.65, 0.728, 0.088));
+                    let top_r = world_pt(Vec3::new(bx + bw * 0.65, 0.728, 0.088));
+                    let tip = world_pt(Vec3::new(bx, by_tip, 0.122));
+                    self.push_tri(top_l, top_r, tip, hair_bang, TRI_EDGE_DOUBLE_SIDED | 1 | 2);
+                }
+                // Crisp front-facing anime eyes + twin-tail scrunchies.
+                for side in [-1.0_f32, 1.0_f32] {
+                    self.sphere_solid(
+                        world_pt(Vec3::new(0.042 * side, 0.608, 0.106)),
+                        0.017,
+                        eye_navy,
+                    );
+                    self.sphere_solid(
+                        world_pt(Vec3::new(0.046 * side, 0.614, 0.119)),
+                        0.006,
+                        0xffff_ffff,
+                    );
+                    // Coral-pink scrunchie at each twin-tail root.
+                    self.sphere_solid(
+                        world_pt(Vec3::new(0.124 * side, 0.672, -0.042)),
+                        0.034,
+                        bow_coral,
+                    );
                 }
             }
+            if draw_wire {
+                self.tapered_capsule_wire(w_head, w_head, 0.116, 0.116, wire_col);
+            }
 
-            // Visual lower legs (shins) and swinging arms for clear rhythmic silhouette.
+            // 3. Articulated arms (puff-sleeve upper arm + slender skin forearm) & slender legs
+            //    (strictly inside the wider physics leg capsules -> guaranteed zero skirt clipping).
             for (side, pitch) in [
-                (-1.0_f32, anime.left_leg_pitch),
-                (1.0_f32, anime.right_leg_pitch),
+                (1.0_f32, anime.left_leg_pitch),
+                (-1.0_f32, anime.right_leg_pitch),
             ] {
-                let hip = Vec3::new(0.08 * side, -0.02, 0.0);
-                let (sp, cp) = sin_cos(pitch);
-                let knee = hip + Vec3::new(0.0, -cp, sp) * 0.40;
-                let shin_bend = max_f32(0.0, pitch) * 0.85;
-                let (ss, cs) = sin_cos(pitch - shin_bend);
-                let ankle = knee + Vec3::new(0.0, -cs, ss) * 0.42;
-                let (wk, wa) = (world_pt(knee), world_pt(ankle));
-                if draw_solid {
-                    self.tapered_capsule_solid(wk, wa, 0.050, 0.038, 0x455a_6eff);
-                }
-                if draw_wire {
-                    self.tapered_capsule_wire(wk, wa, 0.050, 0.038, 0x627c_94ff);
-                }
+                let (hip, knee, ankle) = anime_leg_joints(side, pitch);
+                // Split thigh into 2 segments so Canvas 2D centroid depth-sorting stays razor-sharp.
+                let mid_thigh = hip.lerp(knee, 0.5);
+                draw_limb(self, hip, mid_thigh, 0.048, 0.042, skin);
+                draw_limb(self, mid_thigh, knee, 0.042, 0.036, skin);
+                // Upper shin skin + white knee-high sock + navy Mary-Jane shoe.
+                let sock_top = knee.lerp(ankle, 0.24);
+                draw_limb(self, knee, sock_top, 0.035, 0.033, skin);
+                draw_limb(self, sock_top, ankle, 0.033, 0.025, sock_white);
+                let toe = ankle + Vec3::new(0.0, -0.022, 0.068);
+                draw_limb(
+                    self,
+                    ankle + Vec3::new(0.0, -0.018, -0.018),
+                    toe,
+                    0.029,
+                    0.025,
+                    shoe_navy,
+                );
 
-                // Swinging arms counter-phase to legs.
-                let shoulder = Vec3::new(0.16 * side, 0.41, 0.0);
-                let (sa, ca) = sin_cos(-side * anime.arm_swing);
-                let hand = shoulder + Vec3::new(0.05 * side, -ca * 0.46, sa * 0.46);
-                let (ws, wh) = (world_pt(shoulder), world_pt(hand));
-                if draw_solid {
-                    self.tapered_capsule_solid(ws, wh, 0.042, 0.032, 0xb7cc_dcff);
-                }
-                if draw_wire {
-                    self.tapered_capsule_wire(ws, wh, 0.042, 0.032, 0xb7cc_dcff);
-                }
+                // Articulated swinging arm (white puff sleeve + graceful elbow bend + hand).
+                let shoulder = Vec3::new(0.140 * side, 0.405, 0.0);
+                let arm_ang = -side * anime.arm_swing;
+                let (sa, ca) = sin_cos(arm_ang);
+                let elbow = shoulder + Vec3::new(0.045 * side, -ca * 0.23, sa * 0.23);
+                let (sf, cf) = sin_cos(arm_ang + 0.32);
+                let hand = elbow + Vec3::new(0.025 * side, -cf * 0.22, sf * 0.22);
+                draw_limb(self, shoulder, elbow, 0.038, 0.028, blouse);
+                draw_limb(self, elbow, hand, 0.026, 0.020, skin);
             }
 
-            // 2. 2-layer pleated skirt (inner pearl lining + outer sakura pleated skirt).
+            // 4. 2-layer pleated skirt (inner cream petticoat + outer sakura pleated skirt + white hem).
             let skirt_faces = anime.skirt.asset().faces().to_vec();
             let skirt_pos = anime.skirt.particle_positions().to_vec();
+            let hem_row_start = (SKIRT_ROWS - 2) * SKIRT_COLS;
             if draw_solid {
                 for (fi, &[a, b, c]) in skirt_faces.iter().enumerate() {
                     let is_outer = a >= SKIRT_LAYER_VERTS;
                     let col = if !is_outer {
-                        0xdad4_ffff
-                    } else if ((a - SKIRT_LAYER_VERTS) % SKIRT_COLS + (fi & 1)).is_multiple_of(2) {
-                        0xff6f_9eff
+                        0xfff0_f6ff
                     } else {
-                        0xff96_b9ff
+                        let local_v = a - SKIRT_LAYER_VERTS;
+                        if local_v >= hem_row_start {
+                            // Crisp pastel-white hem stripe highlighting skirt silhouette & folds.
+                            0xffe6_f2ff
+                        } else if (local_v % SKIRT_COLS + (fi & 1)).is_multiple_of(2) {
+                            0xff6e_9eff
+                        } else {
+                            0xff99_bdff
+                        }
                     };
                     self.push_tri(
                         skirt_pos[a],
@@ -867,13 +969,13 @@ impl Geometry {
                     let col = if a >= SKIRT_LAYER_VERTS {
                         0xff7a_a8ff
                     } else {
-                        0xc4bc_ffff
+                        0xd8cc_ffff
                     };
                     DebugDraw3d::line(self, skirt_pos[a], skirt_pos[b], col);
                 }
             }
 
-            // 3. Anisotropic flowing back waist ribbon (`cloth_anisotropic`).
+            // 5. Anisotropic flowing golden-coral back waist ribbon (`cloth_anisotropic`).
             let ribbon_faces = anime.ribbon.asset().faces().to_vec();
             let ribbon_pos = anime.ribbon.particle_positions().to_vec();
             if draw_solid {
@@ -882,7 +984,7 @@ impl Geometry {
                         ribbon_pos[a],
                         ribbon_pos[b],
                         ribbon_pos[c],
-                        0xffc4_5eff,
+                        0xffbe_55ff,
                         TRI_EDGE_DOUBLE_SIDED | 1 | 2,
                     );
                 }
@@ -890,45 +992,79 @@ impl Geometry {
             if draw_wire {
                 for e in anime.ribbon.asset().distance_constraints() {
                     let [a, b] = e.vertices;
-                    DebugDraw3d::line(self, ribbon_pos[a], ribbon_pos[b], 0xffc4_5eff);
+                    DebugDraw3d::line(self, ribbon_pos[a], ribbon_pos[b], 0xffbe_55ff);
                 }
             }
 
-            // 4. Cosserat rod twin-tails & side-locks rendered as tapered 3D ribbons using Bishop frames.
+            // 6. Cosserat rod twin-tails, cheek side-locks & back hair rendered as volumetric
+            //    3D V-folded tapered strands using Bishop frames (visible from every orbit angle).
             let rods = anime.hair.asset().rod_stretch_shear_constraints().to_vec();
             let hair_pos = anime.hair.particle_positions().to_vec();
             let mut rod_rots = vec![Quat::IDENTITY; rods.len()];
             let _ = anime.hair.read_rod_rotations(&mut rod_rots);
 
+            let twin_end = HAIR_TWIN_SEGS * 2;
+            let lock_end = twin_end + HAIR_LOCK_SEGS * 2;
             for (ri, rod) in rods.iter().enumerate() {
                 let [v0, v1] = rod.vertices;
                 let p0 = hair_pos[v0];
                 let p1 = hair_pos[v1];
-                let is_twintail = ri < 18;
-                let col = if is_twintail {
-                    0x45ef_f5ff
+                let (seg_idx, seg_total, base_w, ridge_h, col) = if ri < twin_end {
+                    let local_i = ri % HAIR_TWIN_SEGS;
+                    let frac = local_i as f32 / HAIR_TWIN_SEGS as f32;
+                    let c = if frac < 0.35 {
+                        0x38e4_f4ff
+                    } else if frac < 0.72 {
+                        0x49ee_f8ff
+                    } else {
+                        0x7ce8_ffff
+                    };
+                    (local_i, HAIR_TWIN_SEGS, 0.048_f32, 0.022_f32, c)
+                } else if ri < lock_end {
+                    let local_i = (ri - twin_end) % HAIR_LOCK_SEGS;
+                    (local_i, HAIR_LOCK_SEGS, 0.026, 0.011, 0x52e6_f8ff)
                 } else {
-                    0x72d8_ffff
+                    let local_i = ri - lock_end;
+                    let total = rods.len() - lock_end;
+                    (local_i, total.max(1), 0.052, 0.016, 0x2ec8_e0ff)
                 };
+
                 if draw_solid {
+                    let f0 = seg_idx as f32 / seg_total as f32;
+                    let f1 = (seg_idx + 1) as f32 / seg_total as f32;
+                    // Smooth taper down to a crisp pointed anime hair tip.
+                    let t0 = 1.0 - 0.82 * f0 * f0;
+                    let t1 = 1.0 - 0.88 * f1 * f1;
                     let side = rod_rots[ri].rotate(Vec3::X);
-                    let w0 = if is_twintail { 0.036 } else { 0.022 };
-                    let w1 = if is_twintail { 0.028 } else { 0.016 };
-                    let l0 = p0 - side * w0;
-                    let r0 = p0 + side * w0;
-                    let l1 = p1 - side * w1;
-                    let r1 = p1 + side * w1;
-                    self.push_tri(l0, r0, r1, col, TRI_EDGE_DOUBLE_SIDED | 1 | 2);
-                    self.push_tri(l0, r1, l1, col, TRI_EDGE_DOUBLE_SIDED | 2 | 4);
+                    let up = rod_rots[ri].rotate(Vec3::Y);
+                    let w0 = base_w * t0;
+                    let w1 = base_w * t1;
+                    let h0 = ridge_h * t0;
+                    let h1 = ridge_h * t1;
+
+                    let l0 = p0 - side * w0 - up * (h0 * 0.35);
+                    let r0 = p0 + side * w0 - up * (h0 * 0.35);
+                    let m0 = p0 + up * h0;
+                    let l1 = p1 - side * w1 - up * (h1 * 0.35);
+                    let r1 = p1 + side * w1 - up * (h1 * 0.35);
+                    let m1 = p1 + up * h1;
+
+                    // Left facet + right facet of the 3D V-folded strand so it never vanishes edge-on.
+                    self.push_tri(l0, m0, m1, col, TRI_EDGE_DOUBLE_SIDED | 1 | 2);
+                    self.push_tri(l0, m1, l1, col, TRI_EDGE_DOUBLE_SIDED | 2 | 4);
+                    self.push_tri(m0, r0, r1, col, TRI_EDGE_DOUBLE_SIDED | 1 | 2);
+                    self.push_tri(m0, r1, m1, col, TRI_EDGE_DOUBLE_SIDED | 2 | 4);
                 }
                 if draw_wire {
                     DebugDraw3d::line(self, p0, p1, col);
                 }
             }
-            // Golden hair-tie markers at the twin-tail roots.
-            for &root_idx in &[0usize, 10usize] {
+            // Golden accents centered on the two twin-tail scrunchies.
+            let left_root = 0usize;
+            let right_root = HAIR_TWIN_SEGS + 1;
+            for root_idx in [left_root, right_root] {
                 if let Some(&p) = hair_pos.get(root_idx) {
-                    DebugDraw3d::point(self, p, 5.5, 0xffcf_5cff);
+                    DebugDraw3d::point(self, p, 5.5, 0xffd2_5aff);
                 }
             }
         }

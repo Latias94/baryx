@@ -470,10 +470,10 @@ pub(super) fn anime_secondary_motion(scale: Scale) -> ExtensionRecord {
             .collect();
         let mut desc = HairStrandDesc3d::new(pts, 0.01);
         desc.material.radius = StrandGradient3d::new(0.01, 0.008, 0.0, 1.0);
-        desc.material.bend_compliance = 0.14;
+        desc.material.bend_compliance = 0.18;
         desc.material.stretch_compliance = 1.0e-8;
         desc.material.gravity_preload_factor = 0.5;
-        desc.material.world_transform_influence = StrandGradient3d::new(0.1, 0.6, 0.0, 1.0);
+        desc.material.world_transform_influence = StrandGradient3d::new(0.35, 0.95, 0.0, 1.0);
         desc.material.angle_limit = Some(angle_limit_rad);
         desc.material.enable_lra = true;
         desc
@@ -508,6 +508,13 @@ pub(super) fn anime_secondary_motion(scale: Scale) -> ExtensionRecord {
         },
     )
     .unwrap();
+    let hair_local_space = LocalSpaceConfig3d {
+        linear_inertia_scale: 0.75,
+        angular_inertia_scale: 0.75,
+        max_frame_linear_velocity: 18.0,
+        max_frame_angular_velocity: 18.0,
+        induced_wind_scale: 0.0,
+    };
     let mut hair = Soft::register(
         &mut w,
         2,
@@ -516,9 +523,9 @@ pub(super) fn anime_secondary_motion(scale: Scale) -> ExtensionRecord {
         Config {
             substeps: 6,
             iterations: 6,
-            damping: 2.0,
+            damping: 0.5,
             enable_rigid_coupling: false,
-            local_space,
+            local_space: hair_local_space,
             ..Default::default()
         },
     )

@@ -76,6 +76,7 @@ html:has(.splash) .content-panel { border: 0; }
 .rate { margin-left: auto; color: #9cb5c2; }
 .viewport { position: relative; background: radial-gradient(ellipse at 50% 55%,#112c3b,#070f19 78%); }
 .lab canvas { cursor: grab; display: block; height: clamp(19rem,54vh,35rem); width: 100%; touch-action: none; }
+.lab canvas.vrm-canvas { position: absolute; inset: 0; height: 100%; width: 100%; pointer-events: none; }
 .lab canvas:active { cursor: grabbing; }
 .hint, .loading { position: absolute; left: 0; width: 100%; text-align: center; pointer-events: none; padding-inline: .75rem; }
 .hint { bottom: .7rem; color: #b1c6d1; font-size: .77rem; text-shadow: 0 1px 2px #000; }

@@ -1,8 +1,8 @@
 import { effectiveCameraDistance, hex, paintDebugBuffers, renderLegend } from './canvas-renderer.js';
 
 // Camera targets are the centers of the initial stacks, in metres.
-const heights = [4, 10, 0, 1.5, 1, 2.3, 1.0, 2.2, 2.4, 0, 2.2, 1, 1.05, 1.1];
-const distances = [15, 30, 15, 15, 5.2, 9, 15, 14, 9, 14, 12, 20, 4.3, 15.5];
+const heights = [4, 10, 0, 1.5, 1, 2.3, 1.0, 2.2, 2.4, 0, 2.2, 1, 0.90, 1.1];
+const distances = [15, 30, 15, 15, 5.2, 9, 15, 14, 9, 14, 12, 20, 3.25, 15.5];
 const views = {
   4: {
     poseOn: 'Enable motors',
@@ -43,8 +43,8 @@ const views = {
     hintZh: '点击发射 · Shift+点击台地挖掘',
   },
   12: {
-    yaw: 0.42,
-    pitch: 0.22,
+    yaw: 0.28,
+    pitch: 0.14,
     action: 'Wind Gust',
     actionZh: '阵风脉冲',
     poseOn: 'Spin Gust',
@@ -103,8 +103,10 @@ function paint(canvas, api, id, yaw, pitch, distance, flags) {
 
 class PhysicsLab extends HTMLElement {
   async connectedCallback() {
-    const find = selector => this.querySelector(selector);
+    const host = this;
+    const find = selector => host.querySelector(selector);
     const button = key => find('[data-' + key + ']');
+    const viewport = find('.viewport');
     const canvas = find('canvas'), scene = find('.lab-head select'), status = find('.loading');
     const viewSelect = find('[data-view]');
     const colorSelect = find('[data-color]');
@@ -132,7 +134,50 @@ class PhysicsLab extends HTMLElement {
     let id, yaw, pitch, distance, targetYaw, targetPitch, targetDistance, drag;
     let running = !matchMedia('(prefers-reduced-motion: reduce)').matches;
     let visible = false, dirty = true, previous = 0, elapsed = 0, frame, saved;
-    const digest = () => hex(api.get_digest_hi()) + hex(api.get_digest_lo());
+    let vrmStage = null;
+    let vrmBooting = false;
+    const usingVrm = () => id === 12 && Boolean(vrmStage?.ready && vrmStage?.active);
+    const stepCurrent = () => (usingVrm() ? (vrmStage.step() ? 1 : 0) : api.step_scene());
+    const digest = () => (usingVrm() ? vrmStage.digestHex() : (hex(api.get_digest_hi()) + hex(api.get_digest_lo())));
+
+    function ensureVrmStage() {
+      if (vrmStage) {
+        if (vrmStage.ready) {
+          vrmStage.setActive(true);
+          vrmStage.resetPhysics();
+          status.hidden = true;
+          dirty = true;
+        }
+        return;
+      }
+      if (vrmBooting || !api.vrm_begin_init) return;
+      vrmBooting = true;
+      status.hidden = false;
+      status.textContent = zh
+        ? '正在加载 CC0 二次元 VRM 模型与 Baryx 软体骨骼…'
+        : 'Loading CC0 anime VRM model & Baryx softbody rig…';
+      import('./vrm-anime-stage.js').then(async ({ VrmAnimeStage }) => {
+        if (!host.isConnected) return;
+        vrmStage = new VrmAnimeStage(viewport, api, { zh });
+        const ok = await vrmStage.waitReady();
+        vrmBooting = false;
+        if (!host.isConnected) return;
+        if (ok && id === 12) {
+          vrmStage.setActive(true);
+          status.hidden = true;
+          button('restore').disabled = true;
+          find('output').textContent = zh ? '未保存快照' : 'No saved tick';
+          dirty = true;
+        } else {
+          vrmStage.setActive(false);
+          if (id === 12) status.hidden = true;
+        }
+      }).catch(err => {
+        vrmBooting = false;
+        console.error(err);
+        if (id === 12) status.hidden = true;
+      });
+    }
 
     function currentDebugState() {
       if (mini) return { view: 1, color: 0, bodies: true, layers: 0 };
@@ -193,6 +238,12 @@ class PhysicsLab extends HTMLElement {
     function reset(syncUrl = false) {
       id = scene.selectedIndex;
       if (!command(api.init_scene(id))) return;
+      if (id === 12) {
+        ensureVrmStage();
+      } else {
+        vrmStage?.setActive(false);
+        status.hidden = true;
+      }
       if (syncUrl && !mini && scene.value) {
         const url = new URL(location.href);
         url.searchParams.set('scene', scene.value);
@@ -224,19 +275,26 @@ class PhysicsLab extends HTMLElement {
     }
     scene.onchange = () => reset(true);
     button('play').onclick = () => play(!running);
-    button('step').onclick = () => { play(false); command(api.step_scene()); };
+    button('step').onclick = () => { play(false); command(stepCurrent()); };
     button('reset').onclick = () => reset(false);
-    button('spawn').onclick = () => command(api.trigger_toolbar_spawn ? api.trigger_toolbar_spawn() : api.spawn_object(0, 0));
-    button('pose').onclick = () => command(api.toggle_pose());
+    button('spawn').onclick = () => command(
+      usingVrm()
+        ? (vrmStage.triggerWindGust() ? 1 : 0)
+        : (api.trigger_toolbar_spawn ? api.trigger_toolbar_spawn() : api.spawn_object(0, 0)),
+    );
+    button('pose').onclick = () => command(usingVrm() ? (vrmStage.toggleSpinGust() ? 1 : 0) : api.toggle_pose());
     button('capture').onclick = () => {
-      if (!command(api.capture_snapshot())) return;
+      const ok = usingVrm() ? (vrmStage.captureSnapshot() ? 1 : 0) : api.capture_snapshot();
+      if (!command(ok)) return;
       saved = digest();
       button('restore').disabled = false;
-      find('output').textContent = (zh ? '第 ' + api.get_tick() + ' 步' : 'Tick ' + api.get_tick()) + ' · ' + saved;
+      const tk = usingVrm() ? vrmStage.getTick() : api.get_tick();
+      find('output').textContent = (zh ? '第 ' + tk + ' 步' : 'Tick ' + tk) + ' · ' + saved;
     };
     button('restore').onclick = () => {
       play(false);
-      if (command(api.restore_snapshot())) {
+      const ok = usingVrm() ? (vrmStage.restoreSnapshot() ? 1 : 0) : api.restore_snapshot();
+      if (command(ok)) {
         const matched = saved === digest();
         find('output').textContent = (zh
           ? (matched ? '校验一致 ' : '校验不一致 ')
@@ -263,7 +321,7 @@ class PhysicsLab extends HTMLElement {
       } else if (e.key === 's' || e.key === 'S' || e.key === '.') {
         e.preventDefault();
         play(false);
-        command(api.step_scene());
+        command(stepCurrent());
       } else if (e.key === 'r' || e.key === 'R') {
         e.preventDefault();
         if (!e.repeat) reset(false);
@@ -306,9 +364,13 @@ class PhysicsLab extends HTMLElement {
     canvas.onpointerup = e => {
       if (!drag || !e.isPrimary) return;
       if (!drag.moved) {
-        const b = canvas.getBoundingClientRect(), f = Math.min(b.width, b.height) * 1.15;
-        const action = id === 11 && e.shiftKey ? api.excavate : api.spawn_object;
-        command(action((e.clientX - b.left - b.width / 2) / f, (b.top + b.height / 2 - e.clientY) / f));
+        if (usingVrm()) {
+          command(vrmStage.triggerWindGust() ? 1 : 0);
+        } else {
+          const b = canvas.getBoundingClientRect(), f = Math.min(b.width, b.height) * 1.15;
+          const action = id === 11 && e.shiftKey ? api.excavate : api.spawn_object;
+          command(action((e.clientX - b.left - b.width / 2) / f, (b.top + b.height / 2 - e.clientY) / f));
+        }
       }
       drag = null;
     };
@@ -329,7 +391,7 @@ class PhysicsLab extends HTMLElement {
         if (running) {
           elapsed += dt;
           while (elapsed >= 1 / 60) {
-            if (!command(api.step_scene())) break;
+            if (!command(stepCurrent())) break;
             elapsed -= 1 / 60;
           }
           if (mini && !drag) targetYaw += dt * 0.11;
@@ -346,17 +408,32 @@ class PhysicsLab extends HTMLElement {
             | ((state.color & 3) << 9)
             | ((state.view & 3) << 11)
             | (state.bodies ? 0 : (1 << 13));
-          paint(canvas, api, id, yaw, pitch, distance, flags);
-          button('tick').textContent = api.get_tick();
-          button('count').textContent = api.get_body_count();
-          const awake = button('awake'), sleeping = button('sleeping');
-          const islands = button('islands'), contacts = button('contacts');
-          if (awake) awake.textContent = api.get_awake_count();
-          if (sleeping) sleeping.textContent = api.get_sleeping_count();
-          if (islands) islands.textContent = api.get_island_count();
-          if (contacts) contacts.textContent = api.get_contact_count();
+          if (usingVrm()) {
+            const ctx = canvas.getContext('2d');
+            if (ctx) ctx.clearRect(0, 0, canvas.width, canvas.height);
+            const effDist = effectiveCameraDistance(canvas, distance, id);
+            vrmStage.render(yaw, pitch, effDist, heights[id], state.view, state.bodies, state.layers !== 0);
+            button('tick').textContent = vrmStage.getTick();
+            button('count').textContent = 1;
+            const awake = button('awake'), sleeping = button('sleeping');
+            const islands = button('islands'), contacts = button('contacts');
+            if (awake) awake.textContent = 0;
+            if (sleeping) sleeping.textContent = 0;
+            if (islands) islands.textContent = 0;
+            if (contacts) contacts.textContent = 0;
+          } else {
+            paint(canvas, api, id, yaw, pitch, distance, flags);
+            button('tick').textContent = api.get_tick();
+            button('count').textContent = api.get_body_count();
+            const awake = button('awake'), sleeping = button('sleeping');
+            const islands = button('islands'), contacts = button('contacts');
+            if (awake) awake.textContent = api.get_awake_count();
+            if (sleeping) sleeping.textContent = api.get_sleeping_count();
+            if (islands) islands.textContent = api.get_island_count();
+            if (contacts) contacts.textContent = api.get_contact_count();
+          }
           button('digest').textContent = digest();
-          const activePose = api.pose_active();
+          const activePose = usingVrm() ? vrmStage.spinActive() : api.pose_active();
           const v = views[id];
           button('pose').textContent = zh
             ? (activePose ? (v?.poseOffZh ?? '关闭电机') : (v?.poseOnZh ?? '开启电机'))
@@ -372,6 +449,7 @@ class PhysicsLab extends HTMLElement {
       cancelAnimationFrame(frame);
       observer.disconnect();
       resize.disconnect();
+      vrmStage?.dispose();
       if (!mini) window.removeEventListener('keydown', onKeyDown);
     };
   }

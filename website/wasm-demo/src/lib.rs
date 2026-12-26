@@ -4,6 +4,7 @@ mod draw;
 mod replayer;
 mod scenes;
 mod tumbler;
+mod vrm_bridge;
 use baryx::foundation::hash::CanonicalHasher;
 use baryx_2d::Vec2;
 use baryx_3d::{
@@ -105,6 +106,7 @@ impl Demo {
                     h.push_u32(u32::from(a.spin_gust));
                     h.push_u32(a.gust_ticks);
                     h.push_u32(a.spin_angle.to_bits());
+                    h.push_u32(a.wind_tick);
                     h.finalize()
                 } else {
                     world
@@ -210,7 +212,7 @@ fn interact_inner(d: &mut Demo, x: f32, y: f32, dig: bool) -> Res {
             let (sp, cp) = sin_cos(pitch);
             let dir = Vec3::new(-sy * cp, -sp, -cy * cp);
             let center = [
-                4., 10., 0., 1.5, 1., 2.3, 1.0, 2.2, 2.4, 0., 2.2, 1., 1.05, 1.1,
+                4., 10., 0., 1.5, 1., 2.3, 1.0, 2.2, 2.4, 0., 2.2, 1., 0.96, 1.1,
             ][d.id as usize];
             let target = Vec3::Y * center
                 + (Vec3::new(cy, 0., -sy) * x + Vec3::new(-sy * sp, cp, -cy * sp) * y) * dist;
@@ -1676,7 +1678,7 @@ mod tests {
 
         let mut checked_capsules = 0usize;
         let mut checked_spheres = 0usize;
-        for (idx, col) in anime.proxies[..4].iter().enumerate() {
+        for (idx, col) in anime.proxies[..7].iter().enumerate() {
             let mut g = Geometry::default();
             match col.shape {
                 LocalColliderShape3d::TaperedCapsule {
@@ -1704,15 +1706,15 @@ mod tests {
                     let vol = signed_volume(&g.tris);
                     assert!(
                         vol > 1e-4,
-                        "proxy {idx} head sphere must have positive CCW signed volume, got {vol}"
+                        "proxy {idx} sphere must have positive CCW signed volume, got {vol}"
                     );
                     checked_spheres += 1;
                 }
                 _ => {}
             }
         }
-        assert_eq!(checked_capsules, 3, "expected torso + 2 thighs");
-        assert_eq!(checked_spheres, 1, "expected head sphere");
+        assert_eq!(checked_capsules, 5, "expected torso + 2 thighs + 2 shins");
+        assert_eq!(checked_spheres, 2, "expected pelvis + head spheres");
 
         // Degenerate a == b tapered capsule must also use right-handed basis (u x v = +n).
         let mut g_deg = Geometry::default();
@@ -1721,6 +1723,192 @@ mod tests {
         assert!(
             vol_deg > 1e-3,
             "degenerate tapered capsule must have positive CCW signed volume, got {vol_deg}"
+        );
+    }
+
+    #[test]
+    fn scene_12_hair_and_skirt_genuinely_flow_without_leg_clipping() {
+        use crate::scenes::{
+            HAIR_TWIN_SEGS, SKIRT_COLS, SKIRT_LAYER_VERTS, SKIRT_ROWS, anime_leg_joints,
+        };
+
+        // Signed distance from point `p` to tapered capsule `(a, ra) -> (b, rb)`.
+        let tapered_capsule_clearance = |p: Vec3, a: Vec3, b: Vec3, ra: f32, rb: f32| -> f32 {
+            let ab = b - a;
+            let len_sq = ab.length_squared();
+            let t = if len_sq > 1e-12 {
+                clamp_f32((p - a).dot(ab) / len_sq, 0.0, 1.0)
+            } else {
+                0.0
+            };
+            let closest = a + ab * t;
+            let r = ra + (rb - ra) * t;
+            (p - closest).length() - r
+        };
+
+        let mut s = Space::new(12).unwrap();
+        let to_local = |tf: baryx_3d::BodyPose3d, p: Vec3| tf.q.conjugate().rotate(p - tf.p);
+
+        let left_tip_idx = HAIR_TWIN_SEGS;
+        let right_tip_idx = 2 * HAIR_TWIN_SEGS + 1;
+        let hem_start = SKIRT_LAYER_VERTS + (SKIRT_ROWS - 1) * SKIRT_COLS;
+        let hem_end = SKIRT_LAYER_VERTS + SKIRT_ROWS * SKIRT_COLS;
+
+        let init_tf = s.anime.as_ref().unwrap().frame;
+        let init_hair_l = to_local(
+            init_tf,
+            s.anime.as_mut().unwrap().hair.particle_positions()[left_tip_idx],
+        );
+        let init_hair_r = to_local(
+            init_tf,
+            s.anime.as_mut().unwrap().hair.particle_positions()[right_tip_idx],
+        );
+        let init_hem: Vec<Vec3> = s.anime.as_mut().unwrap().skirt.particle_positions()
+            [hem_start..hem_end]
+            .iter()
+            .map(|&p| to_local(init_tf, p))
+            .collect();
+
+        let mut max_hair_swing = 0.0_f32;
+        let mut max_skirt_swing = 0.0_f32;
+        let mut min_leg_clearance = f32::INFINITY;
+
+        for t in 0..150u32 {
+            s.step(t).unwrap();
+            let anime = s.anime.as_mut().unwrap();
+            let tf = anime.frame;
+            let lp = anime.left_leg_pitch;
+            let rp = anime.right_leg_pitch;
+
+            let hl = to_local(tf, anime.hair.particle_positions()[left_tip_idx]);
+            let hr = to_local(tf, anime.hair.particle_positions()[right_tip_idx]);
+            max_hair_swing = max_f32(max_hair_swing, (hl - init_hair_l).length());
+            max_hair_swing = max_f32(max_hair_swing, (hr - init_hair_r).length());
+
+            let skirt_pos = anime.skirt.particle_positions();
+            for (k, &p) in skirt_pos[hem_start..hem_end].iter().enumerate() {
+                let lp_v = to_local(tf, p);
+                max_skirt_swing = max_f32(max_skirt_swing, (lp_v - init_hem[k]).length());
+            }
+
+            // Check EVERY skirt vertex against all 4 rendered visual leg segments (thighs + shins).
+            let (l_hip, l_knee, l_ankle) = anime_leg_joints(1.0, lp);
+            let (r_hip, r_knee, r_ankle) = anime_leg_joints(-1.0, rp);
+            let visual_legs = [
+                (l_hip, l_knee, 0.048_f32, 0.036_f32),
+                (r_hip, r_knee, 0.048, 0.036),
+                (l_knee, l_ankle, 0.035, 0.025),
+                (r_knee, r_ankle, 0.035, 0.025),
+            ];
+            for &p in skirt_pos {
+                let loc = to_local(tf, p);
+                for &(a, b, ra, rb) in &visual_legs {
+                    let clr = tapered_capsule_clearance(loc, a, b, ra, rb);
+                    if clr < min_leg_clearance {
+                        min_leg_clearance = clr;
+                    }
+                }
+            }
+        }
+
+        assert!(
+            max_hair_swing >= 0.25,
+            "twin-tail tips barely moved in local space: max_hair_swing={max_hair_swing:.4} m"
+        );
+        assert!(
+            max_skirt_swing >= 0.08,
+            "skirt hem barely swayed in local space: max_skirt_swing={max_skirt_swing:.4} m"
+        );
+        assert!(
+            min_leg_clearance >= 0.012,
+            "skirt vertex clipped visual leg capsule: min_leg_clearance={min_leg_clearance:.4} m"
+        );
+    }
+
+    #[test]
+    fn scene_13_car_never_stalls_or_gets_stuck_upright_across_1200_ticks() {
+        let mut car = Car2d::new().unwrap();
+        let mut prev_x = car.world.body_transform(car.chassis).unwrap().p.x;
+        let mut total_travel = 0.0_f32;
+        let mut consecutive_tilted = 0u32;
+        let mut max_consecutive_tilted = 0u32;
+        let mut consecutive_stalled = 0u32;
+        let mut max_consecutive_stalled = 0u32;
+
+        for t in 0..1200u32 {
+            if t == 300 {
+                car.toggle_boost().unwrap();
+            }
+            if matches!(t, 180 | 420 | 680 | 920) {
+                car.explode_near_car(t).unwrap();
+            }
+            car.step(t).unwrap();
+
+            let pose = car.world.body_transform(car.chassis).unwrap();
+            let (v, _) = car.world.body_velocity(car.chassis).unwrap();
+            assert!(pose.p.is_finite() && pose.q.cos.is_finite() && pose.q.sin.is_finite());
+
+            total_travel += verim::math::abs_f32(pose.p.x - prev_x);
+            prev_x = pose.p.x;
+
+            if pose.q.cos < 0.35 {
+                consecutive_tilted += 1;
+                max_consecutive_tilted = max_consecutive_tilted.max(consecutive_tilted);
+            } else {
+                consecutive_tilted = 0;
+            }
+            if verim::math::abs_f32(v.x) < 0.25 {
+                consecutive_stalled += 1;
+                max_consecutive_stalled = max_consecutive_stalled.max(consecutive_stalled);
+            } else {
+                consecutive_stalled = 0;
+            }
+        }
+
+        assert!(
+            max_consecutive_tilted <= 90,
+            "car stayed tilted/vertical too long: {max_consecutive_tilted} ticks"
+        );
+        assert!(
+            max_consecutive_stalled <= 75,
+            "car stalled too long: {max_consecutive_stalled} ticks"
+        );
+        assert!(
+            total_travel >= 35.0,
+            "car barely drove across 1200 ticks: total_travel={total_travel:.2} m"
+        );
+
+        // Explicitly pitch the car onto its vertical 90-deg bumper and verify rapid self-righting!
+        let mut upright_car = Car2d::new().unwrap();
+        let cur = upright_car
+            .world
+            .body_transform(upright_car.chassis)
+            .unwrap();
+        upright_car
+            .world
+            .set_body_transform(
+                upright_car.chassis,
+                baryx_2d::Transform2 {
+                    p: cur.p + Vec2::new(0.0, 0.35),
+                    q: baryx_2d::Rot2::from_radians(std::f32::consts::FRAC_PI_2),
+                },
+            )
+            .unwrap();
+        let mut recovered = false;
+        for t in 0..90u32 {
+            upright_car.step(t).unwrap();
+            let p = upright_car
+                .world
+                .body_transform(upright_car.chassis)
+                .unwrap();
+            if p.q.cos > 0.85 {
+                recovered = true;
+                break;
+            }
+        }
+        assert!(
+            recovered,
+            "car stuck at 90-degree vertical bumper stand failed to self-right within 90 ticks"
         );
     }
 }

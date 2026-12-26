@@ -1193,6 +1193,20 @@ impl DynamicBvh4_3d {
         });
         self.active.push(id);
         self.pending.push(id);
+        // Pre-reserve per-frame dirty/moved queues during topology insertion so steady-state
+        // `refit_pending()` never triggers a late Vec realloc when all active proxies move together.
+        let need = self.active.len();
+        if self.back_dirty.capacity() < need {
+            self.back_dirty
+                .reserve(need.saturating_sub(self.back_dirty.len()));
+        }
+        if self.moved.capacity() < need {
+            self.moved.reserve(need.saturating_sub(self.moved.len()));
+        }
+        if self.moved_leaves.capacity() < need {
+            self.moved_leaves
+                .reserve(need.saturating_sub(self.moved_leaves.len()));
+        }
         self.topology_dirty = true;
         Ok(id)
     }
@@ -1361,6 +1375,9 @@ impl DynamicBvh4_3d {
         other.leaves.clone_from(&t.leaves);
         other.filters.clone_from(&t.filters);
         self.back_dirty.clear();
+        if self.back_dirty.capacity() < self.active.len() {
+            self.back_dirty.reserve(self.active.len());
+        }
         self.quality_cost = tree_cost(&self.front);
         self.dirty_paths = 0;
         debug_assert!(tree_depth(&self.front) <= 20);
@@ -1382,6 +1399,9 @@ impl DynamicBvh4_3d {
         if Arc::get_mut(back).is_none() {
             *back = Arc::new((*self.front).clone());
             self.back_dirty.clear();
+            if self.back_dirty.capacity() < self.active.len() {
+                self.back_dirty.reserve(self.active.len());
+            }
         }
         let Storage::Dynamic(t) = Self::writable_tree(back) else {
             return;

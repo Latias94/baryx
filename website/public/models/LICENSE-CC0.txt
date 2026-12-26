@@ -1,0 +1,12 @@
+Sendagaya Shino (千駄ヶ谷 篠) VRM Model — CC0 1.0 Public Domain
+
+- Original model: VRoid Studio official beta sample character "Sendagaya Shino"
+  (Pixiv Inc. / VRoid Project, embedded VRM metadata: `licenseName: "CC0"`).
+- Official license reference:
+  https://vroid.pixiv.help/hc/en-us/articles/4402614652569-Do-VRoid-Studio-s-sample-models-come-with-conditions-of-use-
+  https://creativecommons.org/publicdomain/zero/1.0/
+- Modifications for web delivery:
+  Embedded textures were downsampled to <= 512 px (JPEG for opaque maps, PNG for alpha maps)
+  and the embedded 2048 px preview thumbnail was reduced to 64 px to cut download size
+  from 15.07 MB to 1.52 MB gzipped. All meshes, MToon materials, humanoid bones, and
+  hair/skirt secondary bone chains remain intact and are driven live by Baryx `baryx-softbody`.

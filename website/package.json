@@ -7,11 +7,13 @@
     "dev": "npm run build:wasm && astro dev",
     "build": "npm run build:wasm && astro build",
     "preview": "astro preview",
-    "test:wasm": "node scripts/smoke.mjs",
+    "test:wasm": "node scripts/smoke.mjs && node scripts/test-vrm-headless.mjs",
     "test:docs": "node scripts/check-snippets.mjs"
   },
   "dependencies": {
     "@astrojs/starlight": "0.34.3",
-    "astro": "5.7.13"
+    "@pixiv/three-vrm": "^3.7.0",
+    "astro": "5.7.13",
+    "three": "^0.188.0"
   }
 }

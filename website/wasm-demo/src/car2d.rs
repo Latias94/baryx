@@ -25,15 +25,19 @@ pub struct Car2d {
     pub dir: i8,
     pub boost: bool,
     pub blasts: Vec<Blast2d>,
+    pub stall_ticks: u16,
+    pub tilt_ticks: u16,
     saved_dir: i8,
     saved_boost: bool,
     saved_blasts: Vec<Blast2d>,
+    saved_stall_ticks: u16,
+    saved_tilt_ticks: u16,
 }
 
 fn terrain_height(x: f32) -> f32 {
-    let (s1, _) = sin_cos(x * 0.42);
-    let (_, c2) = sin_cos(x * 0.88);
-    let base = 0.55 * s1 + 0.28 * c2;
+    let (s1, _) = sin_cos(x * 0.38);
+    let (_, c2) = sin_cos(x * 0.76);
+    let base = 0.44 * s1 + 0.20 * c2;
     let abs_x = abs_f32(x);
     let rim = if abs_x > 7.6 {
         let u = abs_x - 7.6;
@@ -82,7 +86,7 @@ impl Car2d {
         terrain_pts.push(Vec2::new(10.05, curb_top));
 
         let ground_mat = ChainMaterial2d {
-            friction: 1.25,
+            friction: 1.35,
             restitution: 0.05,
             ..Default::default()
         };
@@ -91,26 +95,26 @@ impl Car2d {
             &ChainDesc2d::open(terrain_pts.clone()).with_material(ground_mat),
         )?;
 
-        // Sleek 2-part dynamic chassis (lower frame + upper cabin).
+        // Wide low-CG 2-part dynamic off-road buggy (heavy lower skidplate + light roll-cage cabin).
         let start_x = -5.6_f32;
-        let start_y = terrain_height(start_x) + 1.18;
+        let start_y = terrain_height(start_x) + 1.15;
         let mut chassis_desc = BodyDesc2d::dynamic_at(Vec2::new(start_x, start_y));
-        chassis_desc.linear_damping = 0.12;
-        chassis_desc.angular_damping = 0.6;
+        chassis_desc.linear_damping = 0.10;
+        chassis_desc.angular_damping = 0.75;
         let chassis = world.create_body(chassis_desc)?;
 
-        let mut lower = ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::new(1.18, 0.26))?));
-        lower.density = 1.8;
-        lower.friction = 0.4;
+        let mut lower = ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::new(1.32, 0.22))?));
+        lower.density = 3.2;
+        lower.friction = 0.35;
         world.attach_shape(chassis, lower)?;
 
-        let mut cabin = ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::new(0.56, 0.20))?));
-        cabin.local_transform.p = Vec2::new(-0.12, 0.42);
-        cabin.density = 0.7;
-        cabin.friction = 0.35;
+        let mut cabin = ShapeDesc2d::new(Shape2d::Box(Box2d::try_new(Vec2::new(0.56, 0.18))?));
+        cabin.local_transform.p = Vec2::new(-0.14, 0.34);
+        cabin.density = 0.26;
+        cabin.friction = 0.30;
         world.attach_shape(chassis, cabin)?;
 
-        let wheel_mounts = [Vec2::new(-0.84, -0.44), Vec2::new(0.84, -0.44)];
+        let wheel_mounts = [Vec2::new(-0.92, -0.44), Vec2::new(0.92, -0.44)];
         let mut wheels = [chassis, chassis];
         let mut wheel_joints = [JointId::NULL, JointId::NULL];
         for (idx, &mount) in wheel_mounts.iter().enumerate() {
@@ -118,9 +122,9 @@ impl Car2d {
                 BodyDesc2d::dynamic_at(Vec2::new(start_x + mount.x, start_y + mount.y));
             w_desc.angular_damping = 0.15;
             let wheel = world.create_body(w_desc)?;
-            let mut tire = ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.40)?));
+            let mut tire = ShapeDesc2d::new(Shape2d::Circle(Circle2d::try_new(0.44)?));
             tire.density = 1.4;
-            tire.friction = 1.55;
+            tire.friction = 1.70;
             tire.restitution = 0.08;
             world.attach_shape(wheel, tire)?;
 
@@ -131,38 +135,38 @@ impl Car2d {
                 ..
             } = &mut jdesc.kind
             {
-                *spring_hertz = 5.4;
-                *spring_damping_ratio = 0.68;
+                *spring_hertz = 4.6;
+                *spring_damping_ratio = 0.58;
             }
             let jid = world.create_joint(jdesc)?;
-            world.set_joint_limits(jid, Some((-0.34, 0.28)))?;
+            world.set_joint_limits(jid, Some((-0.42, 0.28)))?;
             wheels[idx] = wheel;
             wheel_joints[idx] = jid;
         }
 
-        // Dynamic props (crates and boulders) resting on the hills for suspension + blast play.
+        // Light, spaced-out smashable props (sized under tire radius so wheels roll smoothly over them).
         for &(px, is_crate) in &[
-            (-2.1_f32, true),
-            (-1.2, false),
-            (0.6, true),
-            (1.4, true),
-            (3.6, false),
-            (5.4, true),
+            (-3.0_f32, true),
+            (-0.9, false),
+            (1.2, true),
+            (3.1, false),
+            (5.0, true),
+            (6.5, false),
         ] {
-            let py = terrain_height(px) + 0.55;
+            let py = terrain_height(px) + 0.45;
             let mut prop = BodyDesc2d::dynamic_at(Vec2::new(px, py));
-            prop.linear_damping = 0.15;
-            prop.angular_damping = 0.25;
+            prop.linear_damping = 0.20;
+            prop.angular_damping = 1.4;
             let id = world.create_body(prop)?;
             let shape = if is_crate {
-                Shape2d::Box(Box2d::try_new(Vec2::splat(0.28))?)
+                Shape2d::Box(Box2d::try_new(Vec2::splat(0.21))?)
             } else {
-                Shape2d::Circle(Circle2d::try_new(0.27)?)
+                Shape2d::Circle(Circle2d::try_new(0.23)?)
             };
             let mut sd = ShapeDesc2d::new(shape);
-            sd.density = 0.75;
-            sd.friction = 0.6;
-            sd.restitution = 0.2;
+            sd.density = 0.42;
+            sd.friction = 0.45;
+            sd.restitution = 0.24;
             world.attach_shape(id, sd)?;
         }
 
@@ -177,9 +181,13 @@ impl Car2d {
             dir: 1,
             boost: false,
             blasts: Vec::new(),
+            stall_ticks: 0,
+            tilt_ticks: 0,
             saved_dir: 1,
             saved_boost: false,
             saved_blasts: Vec::new(),
+            saved_stall_ticks: 0,
+            saved_tilt_ticks: 0,
         };
         car.apply_motor()?;
         Ok(car)
@@ -187,8 +195,8 @@ impl Car2d {
 
     fn apply_motor(&mut self) -> Res {
         // Negative omega spins CW, propelling the car in +X.
-        let base_speed = if self.boost { 22.0 } else { 13.5 };
-        let max_effort = if self.boost { 88.0 } else { 46.0 };
+        let base_speed = if self.boost { 21.5 } else { 13.5 };
+        let max_effort = if self.boost { 85.0 } else { 48.0 };
         let omega = -(self.dir as f32) * base_speed;
         for &jid in &self.wheel_joints {
             self.world.set_joint_drive(
@@ -204,18 +212,70 @@ impl Car2d {
 
     pub fn step(&mut self, tick: u32) -> Res {
         if let Some(pose) = self.world.body_transform(self.chassis) {
-            if pose.p.x > 6.8 && self.dir > 0 {
+            let turn_x = if self.boost { 5.4 } else { 6.4 };
+            if pose.p.x > turn_x && self.dir > 0 {
                 self.dir = -1;
                 self.apply_motor()?;
-            } else if pose.p.x < -6.8 && self.dir < 0 {
+            } else if pose.p.x < -turn_x && self.dir < 0 {
                 self.dir = 1;
                 self.apply_motor()?;
             }
-            // Gentle righting torque if a blast flips the buggy upside down.
-            if pose.q.cos < -0.15 {
-                let torque = if pose.q.sin >= 0.0 { -16.0 } else { 16.0 };
-                self.world
-                    .apply_angular_impulse(self.chassis, torque * DT)?;
+            let (lin_v, ang_v) = self
+                .world
+                .body_velocity(self.chassis)
+                .unwrap_or((Vec2::ZERO, 0.0));
+
+            // Proportional tilt righting whenever pitched beyond ~44 deg (including 90 deg vertical stands).
+            if pose.q.cos < 0.72 {
+                if pose.q.cos < 0.0 {
+                    let sign = if pose.q.sin >= 0.0 { -1.0 } else { 1.0 };
+                    let torque = sign * 72.0 - ang_v * 4.0;
+                    self.world
+                        .apply_angular_impulse(self.chassis, torque * DT)?;
+                } else {
+                    let torque = -44.0 * pose.q.sin - ang_v * 4.5;
+                    self.world
+                        .apply_angular_impulse(self.chassis, torque * DT)?;
+                }
+            }
+
+            // Crisp self-righting jack pulse if pitched past ~70 deg for 0.42 s (breaks roof friction / 90 deg balance).
+            if pose.q.cos < 0.35 {
+                self.tilt_ticks = self.tilt_ticks.saturating_add(1);
+                if self.tilt_ticks >= 25 {
+                    let sign = if pose.q.sin >= 0.0 { -1.0 } else { 1.0 };
+                    self.world
+                        .apply_impulse(self.chassis, Vec2::new(-pose.p.x * 0.25, 13.5))?;
+                    self.world
+                        .apply_angular_impulse(self.chassis, sign * 11.5)?;
+                    self.tilt_ticks = 0;
+                }
+            } else {
+                self.tilt_ticks = 0;
+            }
+
+            // Anti-stall recovery: if horizontal speed stalls for 0.75 s, unstick & reverse direction.
+            if abs_f32(lin_v.x) < 0.45 {
+                self.stall_ticks = self.stall_ticks.saturating_add(1);
+                if self.stall_ticks >= 45 {
+                    self.dir = if pose.p.x > 4.0 {
+                        -1
+                    } else if pose.p.x < -4.0 {
+                        1
+                    } else {
+                        -self.dir
+                    };
+                    self.apply_motor()?;
+                    let hop = Vec2::new(self.dir as f32 * 5.0, 4.8);
+                    self.world.apply_impulse(self.chassis, hop)?;
+                    if pose.q.cos < 0.85 {
+                        let sign = if pose.q.sin >= 0.0 { -1.0 } else { 1.0 };
+                        self.world.apply_angular_impulse(self.chassis, sign * 9.5)?;
+                    }
+                    self.stall_ticks = 0;
+                }
+            } else {
+                self.stall_ticks = 0;
             }
         }
         self.world.step(DT, &InlineScheduler)?;
@@ -293,6 +353,8 @@ impl Car2d {
         self.saved_dir = self.dir;
         self.saved_boost = self.boost;
         self.saved_blasts.clone_from(&self.blasts);
+        self.saved_stall_ticks = self.stall_ticks;
+        self.saved_tilt_ticks = self.tilt_ticks;
     }
 
     pub fn restore(&mut self) -> Res {
@@ -300,6 +362,8 @@ impl Car2d {
         self.dir = self.saved_dir;
         self.boost = self.saved_boost;
         self.blasts.clone_from(&self.saved_blasts);
+        self.stall_ticks = self.saved_stall_ticks;
+        self.tilt_ticks = self.saved_tilt_ticks;
         Ok(())
     }
 
@@ -311,6 +375,8 @@ impl Car2d {
         }
         h.push_u32(u32::from(self.boost));
         h.push_u32(if self.dir > 0 { 1 } else { 0 });
+        h.push_u32(u32::from(self.stall_ticks));
+        h.push_u32(u32::from(self.tilt_ticks));
         Ok(h.finalize())
     }
 }

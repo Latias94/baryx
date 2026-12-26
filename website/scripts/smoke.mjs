@@ -625,3 +625,67 @@ function makeMockCanvas(w, h) {
   );
 }
 console.log('REPLAYER STEP_PROFILE + LIVE INSPECTOR CONTRACT SMOKE PASSED.');
+
+// Verify VRM Secondary-Motion WASM Bridge (hair Cosserat rods + coupled skirt ring + 0-bit rollback).
+{
+  assert.equal(api.vrm_begin_init(), 1);
+  const writeF32 = vals => {
+    const ptr = api.vrm_staging_f32_ptr(vals.length);
+    new Float32Array(api.memory.buffer, ptr, vals.length).set(vals);
+  };
+  writeF32([
+    0.08, 0.04, -0.10,
+    0.09, -0.02, -0.11,
+    0.09, -0.09, -0.12,
+    0.10, -0.16, -0.13,
+    0.10, -0.23, -0.14,
+  ]);
+  assert.equal(api.vrm_add_chain(0, 5), 1, 'vrm hair chain');
+  const skirtRoots = [];
+  for (let i = 0; i < 6; i++) {
+    const a = (i / 6) * Math.PI * 2;
+    const s = Math.sin(a), c = Math.cos(a);
+    skirtRoots.push([0.11 * s, -0.08, 0.11 * c]);
+    writeF32([
+      0.11 * s, -0.08, 0.11 * c,
+      0.15 * s, -0.22, 0.15 * c,
+      0.19 * s, -0.36, 0.19 * c,
+    ]);
+    assert.equal(api.vrm_add_chain(1, 3), 1, 'vrm skirt chain ' + i);
+  }
+  writeF32([0, 1.42, 0, 0, 0, 0, 1, 0, 0.93, 0, 0, 0, 0, 1]);
+  assert.equal(api.vrm_finalize_init(), 1);
+  assert.equal(api.vrm_vert_count(), 5 + 18);
+
+  const vrmDigest = () => Array.from({ length: 8 }, (_, k) => api.vrm_digest_word(k) >>> 0);
+  const stepVrm = t => {
+    const ang = t * 0.06 + api.vrm_spin_angle();
+    const qy = Math.sin(ang * 0.5), qw = Math.cos(ang * 0.5);
+    const frame = [0, 1.42, 0, 0, qy, 0, qw, 0, 0.93, 0, 0, qy, 0, qw];
+    for (const [rx, ry, rz] of skirtRoots) {
+      const ca = Math.cos(ang), sa = Math.sin(ang);
+      frame.push(rx * ca + rz * sa, 0.93 + ry, -rx * sa + rz * ca);
+    }
+    frame.push(0, 0, 0.06, 0, 0, 0, 0, 0.11, 0); // head sphere
+    frame.push(1, 0.08, -0.04, 0, 0.08, -0.40, 0.12, 0.09, 0.07); // left thigh
+    writeF32(frame);
+    assert.equal(api.vrm_step(1, 1), 1, 'vrm_step ' + t);
+  };
+  for (let t = 0; t < 20; t++) stepVrm(t);
+  assert.equal(api.vrm_capture_snapshot(), 1);
+  const saved = vrmDigest();
+  assert.equal(api.vrm_toggle_spin_gust(), 1);
+  assert.equal(api.vrm_trigger_wind_gust(), 1);
+  for (let t = 20; t < 45; t++) stepVrm(t);
+  const gusted = vrmDigest();
+  assert.notDeepEqual(gusted, saved);
+  assert.equal(api.vrm_restore_snapshot(), 1);
+  assert.deepEqual(vrmDigest(), saved);
+  assert.equal(api.vrm_toggle_spin_gust(), 1);
+  assert.equal(api.vrm_trigger_wind_gust(), 1);
+  for (let t = 20; t < 45; t++) stepVrm(t);
+  assert.deepEqual(vrmDigest(), gusted);
+  const out = new Float32Array(api.memory.buffer, api.vrm_out_positions_ptr(), api.vrm_out_positions_len());
+  assert(out.length === 23 * 3 && out.every(Number.isFinite));
+}
+console.log('VRM SECONDARY-MOTION WASM BRIDGE SMOKE PASSED.');

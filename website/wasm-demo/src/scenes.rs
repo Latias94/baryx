@@ -28,32 +28,37 @@ pub struct Space {
     saved_fractures: Vec<Fracture>,
 }
 
-pub const SKIRT_COLS: usize = 14;
-pub const SKIRT_ROWS: usize = 5;
+pub const SKIRT_COLS: usize = 20;
+pub const SKIRT_ROWS: usize = 8;
 pub const SKIRT_LAYER_VERTS: usize = SKIRT_COLS * SKIRT_ROWS;
 pub const RIBBON_NX: usize = 5;
-pub const RIBBON_NY: usize = 5;
+pub const RIBBON_NY: usize = 8;
+pub const HAIR_TWIN_SEGS: usize = 11;
+pub const HAIR_LOCK_SEGS: usize = 6;
+pub const HAIR_BACK_SEGS: usize = 7;
 
 pub struct Anime {
     pub skirt: SoftBodyController3d,
     pub ribbon: SoftBodyController3d,
     pub hair: SoftBodyController3d,
     pub frame: BodyPose3d,
-    pub proxies: [LocalCollider3d; 5],
+    pub proxies: [LocalCollider3d; 8],
     pub left_leg_pitch: f32,
     pub right_leg_pitch: f32,
     pub arm_swing: f32,
     pub spin_gust: bool,
     pub gust_ticks: u32,
     pub spin_angle: f32,
+    pub wind_tick: u32,
     saved_frame: BodyPose3d,
-    saved_proxies: [LocalCollider3d; 5],
+    saved_proxies: [LocalCollider3d; 8],
     saved_left_leg_pitch: f32,
     saved_right_leg_pitch: f32,
     saved_arm_swing: f32,
     saved_spin_gust: bool,
     saved_gust_ticks: u32,
     saved_spin_angle: f32,
+    saved_wind_tick: u32,
 }
 
 pub struct Water {
@@ -495,9 +500,9 @@ fn build_pleated_skirt_asset() -> Res<SoftBodyAsset3d> {
     let rows = SKIRT_ROWS;
     let layer_verts = SKIRT_LAYER_VERTS;
     let total_verts = layer_verts * 2;
-    let height = 0.40_f32;
+    let height = 0.44_f32;
     let dy = height / (rows - 1) as f32;
-    let inv_mass = 1.0 / 0.015;
+    let inv_mass = 1.0 / 0.010;
 
     let mut rest = Vec::with_capacity(total_verts);
     let mut weights = Vec::with_capacity(total_verts);
@@ -508,16 +513,17 @@ fn build_pleated_skirt_asset() -> Res<SoftBodyAsset3d> {
     let mut wm = VertexWeightMap3d::uniform(total_verts);
 
     for layer in 0..2usize {
-        let base_r = if layer == 0 { 0.165 } else { 0.215 };
+        let base_r = if layer == 0 { 0.168 } else { 0.206 };
+        let flare_gain = if layer == 0 { 0.56 } else { 0.68 };
         let v_offset = layer * layer_verts;
         for r in 0..rows {
             let v_frac = r as f32 / (rows - 1) as f32;
-            let flare = 1.0 + 0.42 * v_frac;
+            let flare = 1.0 + flare_gain * v_frac;
             let y = -(r as f32) * dy;
             for c in 0..cols {
                 let theta = (c as f32 / cols as f32) * std::f32::consts::TAU;
                 let pleat = if layer == 1 {
-                    0.016 * v_frac * cos(theta * 7.0)
+                    0.018 * v_frac * cos(theta * 10.0)
                 } else {
                     0.0
                 };
@@ -525,12 +531,12 @@ fn build_pleated_skirt_asset() -> Res<SoftBodyAsset3d> {
                 let idx = v_offset + r * cols + c;
                 rest.push(Vec3::new(rad * cos(theta), y, rad * sin(theta)));
                 weights.push(if r == 0 { 0.0 } else { inv_mass });
-                radii.push(0.01);
+                radii.push(0.012);
                 wm.cloth_layer[idx] = layer as u8;
-                wm.world_transform_influence[idx] = 0.22 + 0.68 * v_frac;
-                wm.damping[idx] = 1.4;
-                wm.drag[idx] = if layer == 1 { 1.35 } else { 0.9 };
-                wm.lift[idx] = if layer == 1 { 0.85 } else { 0.4 };
+                wm.world_transform_influence[idx] = 0.25 + 0.75 * v_frac;
+                wm.damping[idx] = if layer == 1 { 0.78 } else { 0.95 };
+                wm.drag[idx] = if layer == 1 { 1.9 } else { 1.2 };
+                wm.lift[idx] = if layer == 1 { 1.4 } else { 0.6 };
             }
         }
         let mut tri_edges = Vec::new();
@@ -538,30 +544,31 @@ fn build_pleated_skirt_asset() -> Res<SoftBodyAsset3d> {
             for c in 0..cols {
                 let a = v_offset + r * cols + c;
                 let b = v_offset + r * cols + ((c + 1) % cols);
-                // Softer horizontal weft lets pleats flare naturally.
+                // Generous horizontal weft compliance lets the pleated hem bloom outward on twirls.
                 distances.push(DistanceConstraint3d::new(
                     [a, b],
                     (rest[b] - rest[a]).length(),
-                    2.5e-4,
+                    0.045,
                 ));
                 if r + 1 < rows {
                     let c_down = v_offset + (r + 1) * cols + c;
                     let d_diag = v_offset + (r + 1) * cols + ((c + 1) % cols);
-                    // Stiff vertical warp prevents skirt sagging.
+                    // Stiff vertical warp keeps crisp skirt length without sagging.
                     distances.push(DistanceConstraint3d::new(
                         [a, c_down],
                         (rest[c_down] - rest[a]).length(),
-                        1.0e-6,
+                        1.0e-5,
                     ));
+                    // Supple diagonal shear lets pleats billow & flare cleanly without locking rigid.
                     distances.push(DistanceConstraint3d::new(
                         [a, d_diag],
                         (rest[d_diag] - rest[a]).length(),
-                        6.0e-5,
+                        0.055,
                     ));
                     distances.push(DistanceConstraint3d::new(
                         [b, c_down],
                         (rest[c_down] - rest[b]).length(),
-                        6.0e-5,
+                        0.055,
                     ));
                     let f0 = [a, b, d_diag];
                     let f1 = [a, d_diag, c_down];
@@ -580,7 +587,7 @@ fn build_pleated_skirt_asset() -> Res<SoftBodyAsset3d> {
             let (i, j, k) = group[0];
             if let Some(&(_, _, l)) = group.get(1) {
                 let is_warp = (i % cols) == (j % cols);
-                let bend_comp = if is_warp { 8.0e-4 } else { 3.2e-3 };
+                let bend_comp = if is_warp { 0.14 } else { 0.35 };
                 if let Ok(bend) =
                     DihedralBendConstraint3d::from_rest([i, j, k, l], &rest, bend_comp)
                 {
@@ -596,95 +603,157 @@ fn build_pleated_skirt_asset() -> Res<SoftBodyAsset3d> {
 }
 
 fn build_hair_asset() -> Res<SoftBodyAsset3d> {
-    let make_strand = |root: Vec3, segs: usize, seg_len: f32, dir: Vec3, spread: f32| {
-        let d = dir.normalize_or_zero();
-        let positions: Vec<Vec3> = (0..=segs)
-            .map(|k| {
-                let frac = k as f32 / segs as f32;
-                let curve = Vec3::new(spread * frac * frac, 0.0, -0.05 * frac * frac);
-                root + d * (k as f32 * seg_len) + curve
-            })
-            .collect();
-        let mut desc = HairStrandDesc3d::new(positions, 0.012);
-        desc.material.gravity_factor = StrandGradient3d::new(0.25, 1.0, 0.0, 1.0);
-        desc.material.bend_compliance = 3.2e-4;
-        desc.material.bend_compliance_multiplier = [0.55, 1.4, 2.6, 1.1];
-        desc.material.stretch_compliance = 1.0e-7;
-        desc.material.global_pose_stiffness = StrandGradient3d::new(0.06, 0.0, 0.0, 0.35);
-        desc.material.gravity_preload_factor = 0.72;
-        desc.material.radius = StrandGradient3d::new(0.012, 0.008, 0.0, 1.0);
-        desc.material.world_transform_influence = StrandGradient3d::new(0.15, 0.85, 0.0, 1.0);
-        desc.material.angle_limit = Some(1.18);
-        desc.material.enable_lra = true;
-        desc
-    };
+    let make_strand =
+        |root: Vec3, segs: usize, seg_len: f32, dir: Vec3, arch_x: f32, arch_z: f32, r0: f32| {
+            let d = dir.normalize_or_zero();
+            let positions: Vec<Vec3> = (0..=segs)
+                .map(|k| {
+                    let frac = k as f32 / segs as f32;
+                    // Gentle outward anime arc near the root, draping smoothly down toward the tip.
+                    let bell = sin(frac * std::f32::consts::PI);
+                    let curve = Vec3::new(
+                        arch_x * (0.45 * bell + 0.55 * frac),
+                        0.03 * bell,
+                        arch_z * frac,
+                    );
+                    root + d * (k as f32 * seg_len) + curve
+                })
+                .collect();
+            let mut desc = HairStrandDesc3d::new(positions, 0.012);
+            desc.material.gravity_factor = StrandGradient3d::new(0.45, 1.0, 0.0, 1.0);
+            // Calibrated for rod_inv_mass ~ 1700 at h = 1/240: fluffy arched root, silky flowing tips.
+            desc.material.bend_compliance = 0.24;
+            desc.material.bend_compliance_multiplier = [0.16, 0.72, 2.2, 4.6];
+            desc.material.stretch_compliance = 1.0e-6;
+            desc.material.global_pose_stiffness = StrandGradient3d::new(0.014, 0.0, 0.0, 0.20);
+            desc.material.gravity_preload_factor = 0.22;
+            desc.material.radius = StrandGradient3d::new(r0, 0.008, 0.0, 1.0);
+            desc.material.world_transform_influence = StrandGradient3d::new(0.20, 0.96, 0.0, 1.0);
+            desc.material.linear_damping_scale = 0.55;
+            desc.material.angular_damping = 0.45;
+            desc.material.angle_limit = Some(1.48);
+            desc.material.enable_lra = true;
+            desc
+        };
 
     let left_tail = make_strand(
-        Vec3::new(-0.12, 0.62, -0.04),
-        9,
-        0.085,
-        Vec3::new(-0.22, -0.95, -0.22),
+        Vec3::new(0.125, 0.67, -0.04),
+        HAIR_TWIN_SEGS,
+        0.074,
+        Vec3::new(0.18, -0.94, -0.26),
+        0.10,
         -0.06,
+        0.018,
     );
     let right_tail = make_strand(
-        Vec3::new(0.12, 0.62, -0.04),
-        9,
-        0.085,
-        Vec3::new(0.22, -0.95, -0.22),
-        0.06,
+        Vec3::new(-0.125, 0.67, -0.04),
+        HAIR_TWIN_SEGS,
+        0.074,
+        Vec3::new(-0.18, -0.94, -0.26),
+        -0.10,
+        -0.06,
+        0.018,
     );
     let left_lock = make_strand(
-        Vec3::new(-0.10, 0.61, 0.06),
-        5,
-        0.068,
-        Vec3::new(-0.12, -0.98, 0.14),
-        -0.02,
+        Vec3::new(0.105, 0.64, 0.065),
+        HAIR_LOCK_SEGS,
+        0.056,
+        Vec3::new(0.10, -0.98, 0.14),
+        0.02,
+        0.02,
+        0.012,
     );
     let right_lock = make_strand(
-        Vec3::new(0.10, 0.61, 0.06),
-        5,
-        0.068,
-        Vec3::new(0.12, -0.98, 0.14),
+        Vec3::new(-0.105, 0.64, 0.065),
+        HAIR_LOCK_SEGS,
+        0.056,
+        Vec3::new(-0.10, -0.98, 0.14),
+        -0.02,
         0.02,
+        0.012,
     );
-    SoftBodyAsset3d::hair_strands(&[left_tail, right_tail, left_lock, right_lock])
+    let back_hair = make_strand(
+        Vec3::new(0.0, 0.61, -0.115),
+        HAIR_BACK_SEGS,
+        0.062,
+        Vec3::new(0.0, -0.95, -0.30),
+        0.0,
+        -0.05,
+        0.015,
+    );
+    SoftBodyAsset3d::hair_strands(&[left_tail, right_tail, left_lock, right_lock, back_hair])
 }
 
-fn anime_proxies(left_pitch: f32, right_pitch: f32) -> [LocalCollider3d; 5] {
+/// Returns `(hip, knee, ankle)` in character local space for `side = +1` (left) or `-1` (right).
+pub fn anime_leg_joints(side: f32, pitch: f32) -> (Vec3, Vec3, Vec3) {
+    let hip = Vec3::new(0.076 * side, -0.02, 0.0);
+    let (sp, cp) = sin_cos(pitch);
+    let knee = hip + Vec3::new(0.0, -cp, sp) * 0.40;
+    let shin_bend = verim::math::max_f32(0.08, verim::math::max_f32(pitch * 0.72, -pitch * 0.45));
+    let (ss, cs) = sin_cos(pitch - shin_bend);
+    let ankle = knee + Vec3::new(0.0, -cs, ss) * 0.42;
+    (hip, knee, ankle)
+}
+
+fn anime_proxies(left_pitch: f32, right_pitch: f32) -> [LocalCollider3d; 8] {
     let torso = LocalCollider3d::tapered_capsule(
-        Vec3::new(0.0, 0.02, 0.0),
-        Vec3::new(0.0, 0.44, 0.0),
-        0.135,
-        0.115,
+        Vec3::new(0.0, 0.04, 0.0),
+        Vec3::new(0.0, 0.43, 0.0),
+        0.116,
+        0.112,
     );
-    let head = LocalCollider3d::sphere(Vec3::new(0.0, 0.60, 0.0), 0.11);
-    let r_hip = Vec3::new(0.08, -0.02, 0.0);
-    let r_dir = Vec3::new(0.0, -cos(right_pitch), sin(right_pitch));
-    let right_thigh = LocalCollider3d::tapered_capsule(r_hip, r_hip + r_dir * 0.40, 0.075, 0.055);
-    let l_hip = Vec3::new(-0.08, -0.02, 0.0);
-    let l_dir = Vec3::new(0.0, -cos(left_pitch), sin(left_pitch));
-    let left_thigh = LocalCollider3d::tapered_capsule(l_hip, l_hip + l_dir * 0.40, 0.075, 0.055);
-    let floor_plane = LocalCollider3d::plane(Vec3::Y, -0.88);
-    [torso, head, right_thigh, left_thigh, floor_plane]
+    let pelvis = LocalCollider3d::sphere(Vec3::new(0.0, -0.03, 0.0), 0.140);
+    let head = LocalCollider3d::sphere(Vec3::new(0.0, 0.62, 0.0), 0.138);
+    let (r_hip, r_knee, r_ankle) = anime_leg_joints(-1.0, right_pitch);
+    let (l_hip, l_knee, l_ankle) = anime_leg_joints(1.0, left_pitch);
+    // Physics leg capsules are intentionally +0.028..0.032 m wider than the slender visual legs
+    // so neither cloth vertices nor 2D painter's sorting can ever clip legs through the skirt.
+    let right_thigh = LocalCollider3d::tapered_capsule(r_hip, r_knee, 0.080, 0.064);
+    let left_thigh = LocalCollider3d::tapered_capsule(l_hip, l_knee, 0.080, 0.064);
+    let right_shin = LocalCollider3d::tapered_capsule(r_knee, r_ankle, 0.064, 0.048);
+    let left_shin = LocalCollider3d::tapered_capsule(l_knee, l_ankle, 0.064, 0.048);
+    let floor_plane = LocalCollider3d::plane(Vec3::Y, -0.89);
+    [
+        torso,
+        pelvis,
+        head,
+        right_thigh,
+        left_thigh,
+        right_shin,
+        left_shin,
+        floor_plane,
+    ]
 }
 
 fn anime_motion(tick: u32, spin_angle: f32) -> (BodyPose3d, f32, f32, f32) {
     let t = tick as f32 * DT;
-    // Rhythmic runway figure-8 stride that stays tightly framed near the origin.
-    let omega = 0.85_f32;
-    let x = 1.05 * sin(omega * t);
-    let z = 0.62 * sin(2.0 * omega * t);
-    let dx = 1.05 * omega * cos(omega * t);
-    let dz = 1.24 * omega * cos(2.0 * omega * t);
+    // Spirited runway figure-8 stride tightly framed near origin + built-in graceful 360 deg twirl.
+    let omega = 1.10_f32;
+    let x = 0.90 * sin(omega * t);
+    let z = 0.50 * sin(2.0 * omega * t);
+    let dx = 0.90 * omega * cos(omega * t);
+    let dz = 1.00 * omega * cos(2.0 * omega * t);
     let heading = atan2(dx, dz);
-    let stride = 6.2 * t;
-    let bounce = 0.055 * abs_f32(sin(stride));
-    let left_pitch = 0.62 * sin(stride);
-    let right_pitch = -0.62 * sin(stride);
-    let arm_swing = 0.55 * sin(stride);
-    let rot = Quat::from_axis_angle(Vec3::Y, heading + spin_angle);
+
+    let cycle = 3.6_f32;
+    let twirl_dur = 1.05_f32;
+    let phase_t = t - ((t / cycle) as i32 as f32) * cycle;
+    let auto_twirl = if phase_t > 0.70 && phase_t < 0.70 + twirl_dur {
+        let u = (phase_t - 0.70) / twirl_dur;
+        let s = u * u * (3.0 - 2.0 * u);
+        std::f32::consts::TAU * s
+    } else {
+        0.0
+    };
+
+    let stride = 6.8 * t;
+    let bounce = 0.045 * abs_f32(sin(stride));
+    let left_pitch = 0.50 * sin(stride);
+    let right_pitch = -0.50 * sin(stride);
+    let arm_swing = 0.48 * sin(stride);
+    let rot = Quat::from_axis_angle(Vec3::Y, heading + auto_twirl + spin_angle);
     (
-        BodyPose3d::new(Vec3::new(x, 0.96 + bounce, z), rot),
+        BodyPose3d::new(Vec3::new(x, 0.90 + bounce, z), rot),
         left_pitch,
         right_pitch,
         arm_swing,
@@ -694,11 +763,11 @@ fn anime_motion(tick: u32, spin_angle: f32) -> (BodyPose3d, f32, f32, f32) {
 impl Anime {
     fn new(world: &mut World3d) -> Res<Self> {
         let local_space = LocalSpaceConfig3d {
-            linear_inertia_scale: 0.35,
-            angular_inertia_scale: 0.32,
-            max_frame_linear_velocity: 14.0,
-            max_frame_angular_velocity: 14.0,
-            induced_wind_scale: 0.25,
+            linear_inertia_scale: 0.74,
+            angular_inertia_scale: 0.82,
+            max_frame_linear_velocity: 16.0,
+            max_frame_angular_velocity: 18.0,
+            induced_wind_scale: 0.68,
         };
         let (frame, left_leg_pitch, right_leg_pitch, arm_swing) = anime_motion(0, 0.0);
         let proxies = anime_proxies(left_leg_pitch, right_leg_pitch);
@@ -707,7 +776,10 @@ impl Anime {
         let skirt_cfg = SoftBodyConfig3d {
             substeps: 4,
             iterations: 3,
-            damping: 1.8,
+            damping: 0.48,
+            collision_margin: 0.006,
+            aerodynamic_drag: 3.4,
+            aerodynamic_lift: 2.2,
             enable_rigid_coupling: false,
             enable_self_collision: true,
             enable_surface_self_collision: true,
@@ -715,6 +787,8 @@ impl Anime {
             ..Default::default()
         };
         let mut skirt = SoftBodyController3d::register(world, 1, skirt_asset, frame, skirt_cfg)?;
+        // Activate local reference frame BEFORE setting local colliders so q0_inv never rotates them.
+        skirt.on_teleport(frame)?;
         skirt.set_local_colliders(&proxies)?;
 
         // Flowing back waist sash built directly with `cloth_anisotropic` + `VertexWeightMap3d`.
@@ -722,40 +796,48 @@ impl Anime {
         for i in 0..(RIBBON_NX * RIBBON_NY) {
             let row = i / RIBBON_NX;
             let frac = row as f32 / (RIBBON_NY - 1) as f32;
-            ribbon_wm.world_transform_influence[i] = 0.2 + 0.75 * frac;
-            ribbon_wm.drag[i] = 1.6;
-            ribbon_wm.lift[i] = 1.0;
+            ribbon_wm.world_transform_influence[i] = 0.25 + 0.75 * frac;
+            ribbon_wm.damping[i] = 0.75;
+            ribbon_wm.drag[i] = 2.0;
+            ribbon_wm.lift[i] = 1.4;
         }
         let ribbon_asset = SoftBodyAsset3d::cloth_anisotropic(
-            RIBBON_NX, RIBBON_NY, 0.055, 0.085, 0.012, 1.0e-6, 4.0e-4, 8.0e-5, 6.0e-4, 3.0e-3, None,
+            RIBBON_NX, RIBBON_NY, 0.040, 0.068, 0.008, 1.0e-5, 2.5e-3, 2.0e-3, 0.025, 0.08, None,
         )?
         .with_vertex_weight_map(ribbon_wm)?;
         let ribbon_pose = BodyPose3d::new(
-            frame.p + frame.q.rotate(Vec3::new(-0.11, 0.02, -0.23)),
+            frame.p + frame.q.rotate(Vec3::new(-0.08, 0.04, -0.14)),
             frame.q,
         );
         let ribbon_cfg = SoftBodyConfig3d {
             substeps: 4,
             iterations: 3,
-            damping: 1.5,
+            damping: 0.70,
+            collision_margin: 0.005,
+            aerodynamic_drag: 2.5,
+            aerodynamic_lift: 1.5,
             enable_rigid_coupling: false,
             local_space,
             ..Default::default()
         };
         let mut ribbon =
             SoftBodyController3d::register(world, 2, ribbon_asset, ribbon_pose, ribbon_cfg)?;
-        ribbon.set_local_colliders(&[LocalCollider3d::plane(Vec3::Y, -0.88)])?;
+        ribbon.on_teleport(ribbon_pose)?;
+        ribbon.set_local_colliders(&[LocalCollider3d::plane(Vec3::Y, -0.89)])?;
 
         let hair_asset = build_hair_asset()?;
         let hair_cfg = SoftBodyConfig3d {
             substeps: 4,
             iterations: 3,
-            damping: 1.7,
+            damping: 0.62,
+            collision_margin: 0.005,
+            aerodynamic_drag: 2.6,
             enable_rigid_coupling: false,
             local_space,
             ..Default::default()
         };
         let mut hair = SoftBodyController3d::register(world, 3, hair_asset, frame, hair_cfg)?;
+        hair.on_teleport(frame)?;
         hair.set_local_colliders(&proxies)?;
 
         let mut anime = Self {
@@ -770,6 +852,7 @@ impl Anime {
             spin_gust: false,
             gust_ticks: 0,
             spin_angle: 0.0,
+            wind_tick: 0,
             saved_frame: frame,
             saved_proxies: proxies,
             saved_left_leg_pitch: left_leg_pitch,
@@ -778,41 +861,45 @@ impl Anime {
             saved_spin_gust: false,
             saved_gust_ticks: 0,
             saved_spin_angle: 0.0,
+            saved_wind_tick: 0,
         };
         anime.apply_wind()?;
         Ok(anime)
     }
 
     pub fn apply_wind(&mut self) -> Res {
+        let t = self.wind_tick as f32 * DT;
+        let (s1, c1) = sin_cos(1.6 * t);
+        let (_, c2) = sin_cos(2.1 * t);
         let gust_active = self.spin_gust || self.gust_ticks > 0;
         let zones = if gust_active {
             [
                 WindZone3d::Directional {
-                    velocity: Vec3::new(3.2, 0.9, 1.4),
+                    velocity: Vec3::new(3.8 + 1.2 * s1, 1.0 + 0.3 * c2, 1.6 * c1),
                 },
                 WindZone3d::Vortex {
                     center: self.frame.p,
                     axis: Vec3::Y,
-                    tangential_speed: 6.5,
-                    inward_pull: -1.4,
-                    radius: 0.9,
+                    tangential_speed: 7.5,
+                    inward_pull: -1.8,
+                    radius: 1.0,
                 },
                 WindZone3d::Turbulence {
-                    strength: 2.2,
-                    frequency: 2.4,
-                    speed: 3.5,
+                    strength: 2.4,
+                    frequency: 2.2,
+                    speed: 3.4,
                     seed: 42,
                 },
             ]
         } else {
             [
                 WindZone3d::Directional {
-                    velocity: Vec3::new(1.5, 0.15, 0.5),
+                    velocity: Vec3::new(2.4 + 1.3 * s1, 0.35 + 0.25 * c2, 1.0 * c1),
                 },
                 WindZone3d::Turbulence {
-                    strength: 0.9,
-                    frequency: 1.8,
-                    speed: 2.2,
+                    strength: 1.45,
+                    frequency: 1.9,
+                    speed: 2.8,
                     seed: 7,
                 },
                 WindZone3d::Directional {
@@ -830,7 +917,7 @@ impl Anime {
     fn step(&mut self, world: &mut World3d, tick: u32) -> Res {
         let gust_active = self.spin_gust || self.gust_ticks > 0;
         if gust_active {
-            let omega_spin = if self.spin_gust { 5.2 } else { 7.4 };
+            let omega_spin = if self.spin_gust { 6.0 } else { 8.0 };
             self.spin_angle += omega_spin * DT;
             if self.spin_angle > std::f32::consts::TAU {
                 self.spin_angle -= std::f32::consts::TAU;
@@ -839,6 +926,7 @@ impl Anime {
         if self.gust_ticks > 0 {
             self.gust_ticks -= 1;
         }
+        self.wind_tick = tick + 1;
         let (frame, left_pitch, right_pitch, arm_swing) = anime_motion(tick + 1, self.spin_angle);
         self.frame = frame;
         self.left_leg_pitch = left_pitch;
@@ -848,7 +936,7 @@ impl Anime {
 
         self.skirt.set_reference_frame(frame, DT)?;
         let ribbon_pose = BodyPose3d::new(
-            frame.p + frame.q.rotate(Vec3::new(-0.11, 0.02, -0.23)),
+            frame.p + frame.q.rotate(Vec3::new(-0.08, 0.04, -0.14)),
             frame.q,
         );
         self.ribbon.set_reference_frame(ribbon_pose, DT)?;
@@ -874,6 +962,7 @@ impl Anime {
         self.saved_spin_gust = self.spin_gust;
         self.saved_gust_ticks = self.gust_ticks;
         self.saved_spin_angle = self.spin_angle;
+        self.saved_wind_tick = self.wind_tick;
     }
 
     fn restore(&mut self) {
@@ -885,6 +974,7 @@ impl Anime {
         self.spin_gust = self.saved_spin_gust;
         self.gust_ticks = self.saved_gust_ticks;
         self.spin_angle = self.saved_spin_angle;
+        self.wind_tick = self.saved_wind_tick;
     }
 }
 

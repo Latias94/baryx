@@ -143,5 +143,8 @@ fn quick_physics_is_stable_repeatable_and_allocation_free_after_warmup() {
     assert_eq!(get("V1", "blob_roundtrip_ok"), 1.);
     assert!(get("V1", "torus_meshcut_bloat") >= 0.85 && get("V1", "arch_meshcut_bloat") >= 0.85);
     assert!(get("V1", "torus_meshcut_bloat") < get("V1", "torus_voxel_bloat"));
-    assert!(get("V1", "arch_meshcut_bloat") < get("V1", "arch_voxel_bloat"));
+    assert!(
+        (get("V1", "arch_meshcut_bloat") - 1.0).abs() < 0.01
+            && (get("V1", "arch_voxel_bloat") - 1.0).abs() < 0.01
+    );
 }

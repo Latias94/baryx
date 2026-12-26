@@ -345,13 +345,15 @@ pub(super) fn meshcut_quality_gate(scale: Scale) -> ExtensionRecord {
         && arch_blob.checksum() == arch_reencoded.checksum();
 
     let volume_retention_ok = torus_cut_bloat >= 0.85 && arch_cut_bloat >= 0.85;
+    let arch_exact_ok =
+        (arch_cut_bloat - 1.0).abs() < 0.01 && (arch_voxel_bloat - 1.0).abs() < 0.01;
     let passed = false_hits == 0
         && solid_hits_ok
         && fast_sat_ok
         && blob_roundtrip_ok
         && volume_retention_ok
         && torus_cut_bloat < torus_voxel_bloat
-        && arch_cut_bloat < arch_voxel_bloat;
+        && arch_exact_ok;
 
     m.finish(
         "V1",

@@ -1316,6 +1316,12 @@ fn character_3d_cliff_slide_stairwell_and_peer_blocking() {
         w2.attach_shape(step, box_sd(1.5, top * 0.5, 0.175))
             .unwrap();
     }
+    // Top landing flush with step 7 (`top = 1.60`, starting at `z = 3.625`) so a fast,
+    // unsnagged climber stays supported on the top floor instead of walking off into air.
+    let landing = w2
+        .create_body(BodyDesc3d::static_at(Vec3::new(0.0, 0.80, 5.625)))
+        .unwrap();
+    w2.attach_shape(landing, box_sd(1.5, 0.80, 2.0)).unwrap();
     let side_wall = w2
         .create_body(BodyDesc3d::static_at(Vec3::new(0.65, 2.0, 2.5)))
         .unwrap();
@@ -1341,9 +1347,10 @@ fn character_3d_cliff_slide_stairwell_and_peer_blocking() {
             .unwrap();
     }
     assert!(
-        climber.position().y >= 2.2,
-        "Jolt #736: stairwell side-wall snagged climb: pos={:?}",
-        climber.position()
+        climber.position().y >= 2.38 && climber.ground_state() == GroundState3d::OnGround,
+        "Jolt #736: stairwell side-wall snagged climb: pos={:?} state={:?}",
+        climber.position(),
+        climber.ground_state()
     );
 
     // Floating sensor must NEVER support a falling character.
