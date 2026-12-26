@@ -6,7 +6,9 @@ use baryx_foundation::math::*;
 use core::hint::select_unpredictable as select;
 
 // Allow for roundoff when a rank-deficient K = J M^-1 J^T was formed in f32.
-const TOL: f64 = 8.0 * f32::EPSILON as f64;
+// Bound cancellation in a normalized minor by the rounding of its f32
+// entries. Multiplying this again by the dimension drops real translation.
+const TOL: f64 = f32::EPSILON as f64;
 
 // Guard the zero-rank denominator.
 fn reciprocal(x: f64, active: bool) -> f64 {
@@ -65,6 +67,58 @@ fn adjugate([a, b, c, d, e, f]: [f64; 6]) -> [f64; 6] {
         b * c - a * e,
         a * d - b * b,
     ]
+}
+
+/// Anchor rows with free translation have a strictly positive lower bound.
+/// Form the rotational Gram terms in f64 before adding translation, then
+/// factor K = L D L^T. Only locked rows can require a minimum-norm solve.
+pub(crate) fn anchor_inverse(
+    linear: Vec3,
+    arms: [Vec3; 2],
+    tensors: [SymMat3; 2],
+) -> Option<SymMat3> {
+    if linear.x <= 0. || linear.y <= 0. || linear.z <= 0. {
+        return None;
+    }
+    let [mut a, mut d, mut f] = [linear.x, linear.y, linear.z].map(f64::from);
+    let (mut b, mut c, mut e) = (0., 0., 0.);
+    for (r, i) in arms.into_iter().zip(tensors) {
+        let [xx, xy, xz, yy, yz, zz] = [i.xx, i.xy, i.xz, i.yy, i.yz, i.zz].map(f64::from);
+        let mul = |v: DVec3| {
+            DVec3::new(
+                xx * v.x + xy * v.y + xz * v.z,
+                xy * v.x + yy * v.y + yz * v.z,
+                xz * v.x + yz * v.y + zz * v.z,
+            )
+        };
+        let r = DVec3::ZERO.offset(r);
+        let [x, y, z] = [DVec3::X, DVec3::Y, DVec3::Z].map(|axis| r.cross(axis));
+        let [ix, iy, iz] = [x, y, z].map(mul);
+        a += x.dot(ix);
+        b += x.dot(iy);
+        c += x.dot(iz);
+        d += y.dot(iy);
+        e += y.dot(iz);
+        f += z.dot(iz);
+    }
+    let l10 = b / a;
+    let l20 = c / a;
+    let d1 = d - l10 * b;
+    let e1 = e - l20 * b;
+    let l21 = e1 / d1;
+    let d2 = f - l20 * c - l21 * e1;
+    if !(a > 0. && d1 > 0. && d2 > 0.) {
+        return None;
+    }
+    let u = l10 * l21 - l20;
+    Some(SymMat3 {
+        xx: narrow(1. / a + l10 * l10 / d1 + u * u / d2),
+        xy: narrow(-l10 / d1 - u * l21 / d2),
+        xz: narrow(u / d2),
+        yy: narrow(1. / d1 + l21 * l21 / d2),
+        yz: narrow(-l21 / d2),
+        zz: narrow(1. / d2),
+    })
 }
 
 /// Returns the Moore-Penrose inverse of a finite PSD spatial response.
@@ -152,6 +206,39 @@ mod tests {
             assert!((m.mul_vec3(k.mul_vec3(axis)) - axis).length() < 1e-6);
         }
     }
+    #[test]
+    fn oblique_translation_survives_equilibration() {
+        for (a, b, d) in [(1048577., -1048576., 1048577.), (1., 0., 2097153.)] {
+            let k = SymMat3 {
+                xx: a,
+                xy: b,
+                yy: d,
+                zz: 2097153.,
+                ..SymMat3::ZERO
+            };
+            let m = solve_spd3(k);
+            let t = solve_spd2(SymMat2 {
+                xx: a,
+                xy: b,
+                yy: d,
+            });
+            let planar = SymMat3 {
+                xx: t.xx,
+                xy: t.xy,
+                yy: t.yy,
+                ..SymMat3::ZERO
+            };
+            for axis in [Vec3::X, Vec3::Y, Vec3::X + Vec3::Y] {
+                let v = k.mul_vec3(axis);
+                for inv in [m, planar] {
+                    let x = inv.mul_vec3(v);
+                    assert!((x - axis).length() < 1e-5);
+                    assert!((k.mul_vec3(x) - v).length() < v.length() * 1e-5);
+                }
+            }
+        }
+    }
+
     #[test]
     fn tangent_ranks_and_null_loads() {
         assert_eq!(solve_spd2(SymMat2::default()), SymMat2::default());

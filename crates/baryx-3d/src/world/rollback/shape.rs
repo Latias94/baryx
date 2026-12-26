@@ -96,6 +96,9 @@ pub(in crate::world) fn hash_shape(h: &mut CanonicalHasher, shape: &Shape3d) -> 
         }
         Shape3d::Voxels(v) => {
             h.push_u32(8);
+            h.push_u32(u32::from(
+                v.back_face_mode() == geom::BackFaceMode::CollideWithBackFaces,
+            ));
             for n in v.dims() {
                 h.push_u32(n);
             }
@@ -114,6 +117,9 @@ pub(in crate::world) fn hash_shape(h: &mut CanonicalHasher, shape: &Shape3d) -> 
         }
         Shape3d::HeightField(v) => {
             h.push_u32(6);
+            h.push_u32(u32::from(
+                v.back_face_mode() == geom::BackFaceMode::CollideWithBackFaces,
+            ));
             h.push_u32(v.rows());
             h.push_u32(v.cols());
             h.push_vec3(v.scale())?;
@@ -128,6 +134,9 @@ pub(in crate::world) fn hash_shape(h: &mut CanonicalHasher, shape: &Shape3d) -> 
         }
         Shape3d::TriMesh(v) => {
             h.push_u32(5);
+            h.push_u32(u32::from(
+                v.back_face_mode() == geom::BackFaceMode::CollideWithBackFaces,
+            ));
             h.push_u64(v.ghost_halo().len() as u64);
             for &p in v.ghost_halo().iter().flatten() {
                 h.push_vec3(p)?;

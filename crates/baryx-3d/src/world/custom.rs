@@ -743,44 +743,33 @@ impl<P: WorldPos3> World3dCore<P> {
         {
             self.broad.relink = true;
         }
-        self.broad.static_wakes.clear();
-        for b in &self.s.custom.blocks {
-            if b.supports.is_empty() {
-                continue;
-            }
-            let perm_awake = b.object.bodies().iter().any(|&id| {
-                self.s
-                    .slot(id)
-                    .is_ok_and(|s| s.body_type() == BodyType::Dynamic && s.set_index == SET_AWAKE)
-            });
-            let sup_awake = b.supports.iter().any(|&id| {
-                self.s
-                    .slot(id)
-                    .is_ok_and(|s| s.body_type() == BodyType::Dynamic && s.set_index == SET_AWAKE)
-            });
-            if perm_awake && !sup_awake {
-                for &id in &b.supports {
-                    if self
-                        .s
-                        .slot(id)
-                        .is_ok_and(|s| s.set_index >= FIRST_SLEEPING_SET)
-                    {
-                        self.broad.static_wakes.push(id);
-                    }
-                }
-            } else if sup_awake && !perm_awake {
-                for &id in b.object.bodies() {
-                    if self
-                        .s
-                        .slot(id)
-                        .is_ok_and(|s| s.set_index >= FIRST_SLEEPING_SET)
-                    {
-                        self.broad.static_wakes.push(id);
-                    }
-                }
-            }
+        self.close_support_wakes()
+    }
+
+    // A contact or tree may wake another block after the initial support query.
+    pub(super) fn close_support_wakes(&mut self) -> Res {
+        if self.s.custom.is_empty() {
+            return Ok(());
         }
-        if !self.broad.static_wakes.is_empty() {
+        loop {
+            self.broad.static_wakes.clear();
+            for b in &self.s.custom.blocks {
+                let members = b.object.bodies().iter().chain(&b.supports).copied();
+                if members.clone().any(|id| {
+                    self.s.slot(id).is_ok_and(|s| {
+                        s.body_type() == BodyType::Dynamic && s.set_index == SET_AWAKE
+                    })
+                }) {
+                    self.broad.static_wakes.extend(members.filter(|&id| {
+                        self.s
+                            .slot(id)
+                            .is_ok_and(|s| s.set_index >= FIRST_SLEEPING_SET)
+                    }));
+                }
+            }
+            if self.broad.static_wakes.is_empty() {
+                break;
+            }
             self.plan_wakes()?;
             self.commit_wakes()?;
             self.broad.relink = true;

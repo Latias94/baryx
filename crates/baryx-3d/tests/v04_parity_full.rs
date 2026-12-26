@@ -441,10 +441,15 @@ fn tapered_cylinder_offset_com_roly_poly_and_empty_shape_oracles() {
     let expected_vol =
         (1.0_f64 / 3.0) * ::core::f64::consts::PI * 2.0 * (0.4 * 0.4 + 0.4 * 0.8 + 0.8 * 0.8);
     assert!(
-        (frustum.volume() - expected_vol).abs() < 1.0e-5,
-        "frustum volume {} != {expected_vol}",
-        frustum.volume()
+        (TaperedCylinder3d::try_new(1.0, 0.4, 0.8, 0.0)
+            .unwrap()
+            .volume()
+            - expected_vol)
+            .abs()
+            < 1.0e-5
     );
+    // Rounded rims remove material from the sharp analytical frustum.
+    assert!((frustum.volume() - 2.344_920_426).abs() < 1.0e-7);
     let cone = TaperedCylinder3d::try_new(1.0, 0.0, 0.6, 0.0).unwrap();
     let expected_cone = (1.0_f64 / 3.0) * ::core::f64::consts::PI * 2.0 * 0.6 * 0.6;
     assert!((cone.volume() - expected_cone).abs() < 1.0e-5);

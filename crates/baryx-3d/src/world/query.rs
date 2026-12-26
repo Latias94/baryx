@@ -688,6 +688,28 @@ impl<P: WorldPos3> World3dCore<P> {
                 );
                 return;
             }
+            if matches!(d.shape.baked(), Shape3d::Sphere(_) | Shape3d::Capsule(_)) {
+                if let Some((t, n, inside)) = round_ray(
+                    d.shape.baked(),
+                    tf.q,
+                    o - origin,
+                    dir,
+                    f.treat_convex_as_solid,
+                ) {
+                    emit(
+                        on_hit,
+                        sh,
+                        t,
+                        n,
+                        0,
+                        inside && !f.treat_convex_as_solid,
+                        inside && f.treat_convex_as_solid,
+                        limit,
+                        stop,
+                    );
+                }
+                return;
+            }
             if let Shape3d::Box(cube) = d.shape.baked()
                 && tf.q == Quat::IDENTITY
             {
@@ -748,7 +770,8 @@ impl<P: WorldPos3> World3dCore<P> {
             {
                 let t = offset + f64::from(hit.t);
                 if t <= *limit {
-                    let started_inside = f.treat_convex_as_solid
+                    let started_inside = inside
+                        && f.treat_convex_as_solid
                         && t == 0.0
                         && geom::point_in_shape_3d(&d.shape, tf, ray.origin);
                     emit(
@@ -1341,6 +1364,65 @@ fn relative_shape<'a, P: WorldPos3>(
         None => (&desc.shape, pose(body, origin, desc)),
     }
 }
+// Solve both hemispheres and the finite cylindrical band in the instance
+// frame, keeping the origin and root parameters in double precision.
+fn round_ray(
+    shape: &Shape3d,
+    q: Quat,
+    o: DVec3,
+    dir: Vec3,
+    solid: bool,
+) -> Option<(f64, Vec3, bool)> {
+    let (a, b, r) = match shape {
+        Shape3d::Sphere(s) => (s.center, s.center, s.radius),
+        Shape3d::Capsule(c) => (c.a, c.b, c.radius),
+        _ => return None,
+    };
+    let p = o - q.rotate(a).to_dvec3();
+    let axis = q.rotate(b - a).to_dvec3();
+    let d = dir.to_dvec3();
+    let len = axis.length();
+    let u = if len > 0. { axis / len } else { DVec3::ZERO };
+    let radius = f64::from(r);
+    let inside = (p - u * clamp_f64(p.dot(u), 0., len)).length_squared() <= radius * radius;
+    if inside && solid {
+        return Some((0., -dir_unit(dir), true));
+    }
+    let mut best = f64::INFINITY;
+    let mut normal = Vec3::ZERO;
+    for region in 0..if len == 0. { 1 } else { 3 } {
+        let (v, w) = match region {
+            0 => (p, d),
+            1 => (p - axis, d),
+            _ => (p - u * p.dot(u), d - u * d.dot(u)),
+        };
+        let dd = w.dot(w);
+        if dd == 0. {
+            continue;
+        }
+        let mid = -v.dot(w) / dd;
+        let rem = radius * radius - (v + w * mid).length_squared();
+        if rem < 0. {
+            continue;
+        }
+        let half = sqrt_f64(rem / dd);
+        let t = if inside { mid + half } else { mid - half };
+        if !(0.0..best).contains(&t) {
+            continue;
+        }
+        let h = (p + d * t).dot(u);
+        if match region {
+            0 => h <= 0.,
+            1 => h >= len,
+            _ => (0.0..=len).contains(&h),
+        } {
+            best = t;
+            normal = (v + w * t).sub_to_f32(DVec3::ZERO).normalize_or_zero();
+        }
+    }
+    best.is_finite().then_some((best, normal, inside))
+}
+
 pub(super) fn slab_interval(
     o: DVec3,
     d: Vec3,

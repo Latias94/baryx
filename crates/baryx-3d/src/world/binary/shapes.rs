@@ -38,12 +38,18 @@ pub(super) fn encode_shape(w: &mut BinaryWriter<'_>, s: &Shape3d) -> Result<(), 
         }
         Shape3d::TriMesh(x) => {
             w.u32(5)?;
+            w.u8(u8::from(
+                x.back_face_mode() == geom::BackFaceMode::CollideWithBackFaces,
+            ))?;
             let blob = CookedMeshBlob::cook(x);
             w.u64(blob.to_bytes().len() as u64)?;
             w.bytes(blob.to_bytes())?;
         }
         Shape3d::HeightField(x) => {
             w.u32(6)?;
+            w.u8(u8::from(
+                x.back_face_mode() == geom::BackFaceMode::CollideWithBackFaces,
+            ))?;
             w.u32(x.rows())?;
             w.u32(x.cols())?;
             v3w(w, x.scale())?;
@@ -68,6 +74,9 @@ pub(super) fn encode_shape(w: &mut BinaryWriter<'_>, s: &Shape3d) -> Result<(), 
         }
         Shape3d::Voxels(x) => {
             w.u32(8)?;
+            w.u8(u8::from(
+                x.back_face_mode() == geom::BackFaceMode::CollideWithBackFaces,
+            ))?;
             for n in x.dims() {
                 w.u32(n)?;
             }
@@ -128,7 +137,6 @@ fn decode_geometry(
     allow_scaled: bool,
     allow_offset_com: bool,
 ) -> Res<Shape3d> {
-    let allow_signed = !allow_scaled;
     match r.u32()? {
         0 => Ok(Shape3d::Sphere(Sphere3d {
             center: v3r(r)?,
@@ -170,19 +178,17 @@ fn decode_geometry(
             )))
         }
         5 => {
+            let mode = back_face_mode(r)?;
             let len = count(r, l.max_total_bytes)?;
             let bytes = r.bytes(len)?;
-            mesh_limits(bytes, l)?;
-            let mesh = CookedMeshBlob::load_bytes(bytes)?;
-            Ok(Shape3d::TriMesh(Arc::new(mesh)))
+            let mesh = CookedMeshBlob::load_bytes_with_limits(bytes, l)?;
+            Ok(Shape3d::TriMesh(Arc::new(mesh.with_back_face_mode(mode))))
         }
         6 => {
+            let mode = back_face_mode(r)?;
             let rows = r.u32()?;
             let cols = r.u32()?;
             let scale = v3r(r)?;
-            if !allow_signed && scale != scale.abs() {
-                return Err(PhysicsError::InvalidParameter);
-            }
             let ns = r.limited_records(BinaryLimitKind::Vertices, l.max_vertices, 4)?;
             let mut h = vec_reserve(ns)?;
             for _ in 0..ns {
@@ -210,7 +216,7 @@ fn decode_geometry(
                     scale.z.signum(),
                 ))?;
             }
-            Ok(Shape3d::HeightField(Arc::new(hf)))
+            Ok(Shape3d::HeightField(Arc::new(hf.with_back_face_mode(mode))))
         }
         7 if allow_scaled => {
             let scale = v3r(r)?;
@@ -220,11 +226,9 @@ fn decode_geometry(
             )?)))
         }
         8 => {
+            let mode = back_face_mode(r)?;
             let d = [r.u32()?, r.u32()?, r.u32()?];
             let size = v3r(r)?;
-            if !allow_signed && size != size.abs() {
-                return Err(PhysicsError::InvalidParameter);
-            }
             let nb = r.limited_records(BinaryLimitKind::Vertices, l.max_vertices, 1)?;
             let raw_bits = r.bytes(nb)?;
             let mut bits = vec_reserve(raw_bits.len())?;
@@ -246,7 +250,7 @@ fn decode_geometry(
             if size != size.abs() {
                 grid = grid.scaled(Vec3::new(size.x.signum(), size.y.signum(), size.z.signum()))?;
             }
-            Ok(Shape3d::Voxels(Arc::new(grid)))
+            Ok(Shape3d::Voxels(Arc::new(grid.with_back_face_mode(mode))))
         }
         9 => Ok(Shape3d::HalfSpace(HalfSpace3d {
             normal: v3r(r)?,
@@ -344,34 +348,12 @@ pub(in crate::world) fn decode_desc(
     Ok(d)
 }
 
-// Preflight the BARYXMSH v1 section directory before the verified loader
-// allocates its vertex, triangle, original-ID and ghost arrays.
-fn mesh_limits(bytes: &[u8], l: BinaryLimits) -> Res {
-    let mut r = BinaryReader::new(bytes);
-    r.bytes(48)?;
-    let n = r.u32()? as usize;
-    check((7..=8).contains(&n))?;
-    for (i, width) in [12, 12, 4, 12, 3, 128, 44, 36]
-        .into_iter()
-        .take(n)
-        .enumerate()
-    {
-        r.bytes(8)?;
-        let len = r.u32()? as usize;
-        r.u32()?;
-        let max = match i {
-            0 => l.max_vertices,
-            5 => l.max_triangles.saturating_mul(2),
-            _ => l.max_triangles,
-        };
-        let kind = if i == 0 {
-            BinaryLimitKind::Vertices
-        } else {
-            BinaryLimitKind::Triangles
-        };
-        check_limit(kind, len / width, max)?;
-    }
-    Ok(())
+fn back_face_mode(r: &mut BinaryReader<'_>) -> Res<geom::BackFaceMode> {
+    Ok(if flag(r)? {
+        geom::BackFaceMode::CollideWithBackFaces
+    } else {
+        geom::BackFaceMode::IgnoreBackFaces
+    })
 }
 
 // Lookup only. IDs and bytes follow first encounter, independent of allocation order.
