@@ -159,3 +159,66 @@ fn vehicle_surface_feedback_rollback_and_air_control() {
             .any(|e| e.kind == SuspensionBottomOut)
     );
 }
+
+#[test]
+fn vehicle_trimesh_per_triangle_surface_materials() {
+    let mut world = World3d::try_with_config(Vec3::ZERO, SolverConfig::default()).unwrap();
+    // Two coplanar triangles covering x in [-4, 0] (material 11) and [0, 4] (material 22).
+    let verts = vec![
+        Vec3::new(-4.0, 0.0, -4.0),
+        Vec3::new(0.0, 0.0, -4.0),
+        Vec3::new(4.0, 0.0, -4.0),
+        Vec3::new(-4.0, 0.0, 4.0),
+        Vec3::new(0.0, 0.0, 4.0),
+        Vec3::new(4.0, 0.0, 4.0),
+    ];
+    let tris = vec![[0, 3, 1], [1, 3, 4], [1, 4, 2], [2, 4, 5]];
+    let mesh = baryx_3d::TriMesh3d::try_new(verts, tris)
+        .unwrap()
+        .with_triangle_materials(vec![11, 11, 22, 22])
+        .unwrap();
+    let floor = world
+        .create_body(BodyDesc3d::static_at(Vec3::ZERO))
+        .unwrap();
+    world
+        .attach_shape(floor, ShapeDesc3d::new(Shape3d::TriMesh(Arc::new(mesh))))
+        .unwrap();
+    let chassis = world
+        .create_body(BodyDesc3d::dynamic_at(Vec3::Y * 0.65))
+        .unwrap();
+    let mut hull = ShapeDesc3d::new(Shape3d::Box(
+        Box3d::try_new(Vec3::new(0.8, 0.2, 1.5)).unwrap(),
+    ));
+    hull.density = 600.0;
+    world.attach_shape(chassis, hull).unwrap();
+    let wheels = [(-0.8, -1.0), (0.8, -1.0), (-0.8, 1.0), (0.8, 1.0)]
+        .map(|(x, z)| WheelDesc3d::new(Vec3::new(x, 0.0, z)));
+    let mut desc = VehicleDesc3d::new(wheels.into());
+    desc.surface_table = Some(Arc::new(
+        VehicleSurfaceTable3d::new(
+            vec![
+                VehicleSurface3d {
+                    material_id: 11,
+                    effect_id: 110,
+                    longitudinal_grip: 0.3,
+                    ..Default::default()
+                },
+                VehicleSurface3d {
+                    material_id: 22,
+                    effect_id: 220,
+                    longitudinal_grip: 1.0,
+                    ..Default::default()
+                },
+            ],
+            Default::default(),
+        )
+        .unwrap(),
+    ));
+    let mut car = VehicleController3d::register(&mut world, 5, chassis, desc).unwrap();
+    car.step(&mut world, DT, VehicleInput::default()).unwrap();
+    // Left wheels (x = -0.8) hit material 11 -> effect_id 110; right wheels (x = +0.8) hit 22 -> 220.
+    assert_eq!(car.wheel_state(0).unwrap().effect_id, 110);
+    assert_eq!(car.wheel_state(2).unwrap().effect_id, 110);
+    assert_eq!(car.wheel_state(1).unwrap().effect_id, 220);
+    assert_eq!(car.wheel_state(3).unwrap().effect_id, 220);
+}

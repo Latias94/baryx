@@ -484,6 +484,7 @@ fn run_extension_fuzz_seed(seed: u64, ops: usize) {
                     handbrake: 0.0,
                     steer: rng.f32_signed(0.7),
                     gear: None,
+                    ..Default::default()
                 };
                 bike_in = MotorcycleInput3d {
                     throttle: rng.f32_unit(),

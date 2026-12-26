@@ -518,6 +518,14 @@ pub(crate) fn shape_material<P: WorldPos3>(
         Shape3d::HeightField(grid) => grid
             .decode_subshape_id(subshape)
             .map_or(0, |(x, z, _)| u32::from(grid.cell_material(x, z))),
+        Shape3d::TriMesh(mesh) if !mesh.triangle_materials().is_empty() => {
+            let mat = mesh.triangle_material(subshape);
+            if mat != 0 {
+                u32::from(mat)
+            } else {
+                desc.user_data as u32
+            }
+        }
         _ => desc.user_data as u32,
     }
 }
