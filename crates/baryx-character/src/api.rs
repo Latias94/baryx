@@ -26,7 +26,7 @@ macro_rules! character_settings {
             pub max_slope_angle: f32,
             /// Virtual mass in kilograms, used for dynamic pushes and gravitational support weight.
             pub mass: f32,
-            /// Total lateral push force budget in newtons. Zero disables pushing.
+            /// Total lateral push force budget in newtons. Zero leaves support weight intact.
             pub max_strength: f32,
             /// Local-space offset applied to the collision shape relative to `position()`.
             pub shape_offset: $vec,
@@ -35,7 +35,7 @@ macro_rules! character_settings {
             pub supporting_volume: Option<SupportingPlane<$vec>>,
             /// Extra contact search distance beyond the resting band (default 0.1 m).
             pub predictive_contact_distance: f32,
-            /// Fraction of penetration recovered per iteration, in `[0, 1]`.
+            /// Fraction of penetration recovered per 1/60 s, in `[0, 1]`.
             pub penetration_recovery_speed: f32,
             /// Maximum motion sweeps and recovery passes, in `[1, 64]`.
             pub max_collision_iterations: u32,
@@ -55,7 +55,7 @@ macro_rules! character_settings {
             pub step_up: $vec,
             /// Forward distance to probe past a rounded stair lip when the initial landing is steep.
             pub step_forward_test: f32,
-            /// Minimum forward step length used during automatic stair climbing (default 0.02 m).
+            /// Minimum forward probe for automatic stair climbing (default 0.02 m).
             pub walk_stairs_min_step_forward: f32,
             /// Minimum cosine between desired direction and opposing steep contact normal for stair steering (default cos 75°).
             pub walk_stairs_cos_angle_forward_contact: f32,
@@ -131,9 +131,12 @@ macro_rules! character_settings {
                     ($zero_up && up == <$vec>::ZERO) || (up.length_squared() - 1.).abs() <= 1e-4,
                 )?;
                 self.up = up;
-                self.step_up = up * self.step_up.length();
-                self.step_down_extra = -up * self.step_down_extra.length();
-                self.stick_to_floor_step_down = -up * self.stick_to_floor_step_down.length();
+                // Zero up suspends the assists without discarding their configured lengths.
+                if up != <$vec>::ZERO {
+                    self.step_up = up * self.step_up.length();
+                    self.step_down_extra = -up * self.step_down_extra.length();
+                    self.stick_to_floor_step_down = -up * self.stick_to_floor_step_down.length();
+                }
                 Ok(self)
             }
 
@@ -342,9 +345,11 @@ macro_rules! controller_accessors {
             self.sync_from_shared();
             let mut next = self.state.params;
             next.up = unit_up;
-            next.step_up = unit_up * next.step_up.length();
-            next.step_extra = -unit_up * next.step_extra.length();
-            next.snap = -unit_up * next.snap.length();
+            if unit_up != <$vec>::ZERO {
+                next.step_up = unit_up * next.step_up.length();
+                next.step_extra = -unit_up * next.step_extra.length();
+                next.snap = -unit_up * next.snap.length();
+            }
             let validated = next.validate($zero_up)?;
             self.state.params = validated;
             self.reset_support();

@@ -199,9 +199,9 @@ fn target_driven_platform_carries_translation_yaw_and_point_velocity() {
                 .unwrap();
         }
         let view = world.query_view().unwrap();
-        let expected_velocity = view
-            .try_predicted_velocity_at_point(platform, controller.ground_position(), DT)
-            .unwrap();
+        let expected_velocity =
+            (target + rotation.rotate(local) - controller.position()) * (1. / DT);
+
         controller
             .update(DT, GRAVITY, &view, &mut commands)
             .unwrap();
@@ -295,8 +295,8 @@ fn slow_penetration_recovery_applies_even_small_corrections() {
     let mut controller = CharacterVirtual3d::new(settings, Vec3::Y * 0.798).unwrap();
     let mut commands = CommandBuffer3d::default();
     walk(&mut controller, &world, DT, Vec3::ZERO, &mut commands);
-    assert!(controller.position().y > 0.7984);
-    for _ in 0..10 {
+    close_vec(controller.position(), Vec3::Y * 0.7981, 2e-6);
+    for _ in 0..65 {
         walk(&mut controller, &world, DT, Vec3::ZERO, &mut commands);
     }
     close_vec(controller.position(), Vec3::Y * 0.799, 2e-6);
