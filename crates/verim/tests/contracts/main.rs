@@ -4,6 +4,7 @@ mod double_precision;
 mod exhaustive_f32;
 mod graphics;
 mod math_hot_path_parity;
+mod nan_and_slice;
 mod quantization;
 mod scalar;
 
@@ -38,13 +39,13 @@ fn parity_digest_matches_all_available_backends() {
     }
     #[cfg(target_arch = "x86_64")]
     assert_eq!(parity_digest(SimdMode::Avx2), baseline);
-    assert_eq!(baseline, 0xca11_2fd6_544c_c6e8);
+    assert_eq!(baseline, 0x3c70_ddd0_9aec_fda7);
 }
 
 #[test]
 fn binary64_digest_matches_all_available_backends() {
     let reference = verim::parity_digest_f64(SimdMode::Scalar4);
-    assert_eq!(reference, 0x462c_30ad_3943_5842);
+    assert_eq!(reference, 0xaa2e_6373_e160_5cbe);
     for mode in [SimdMode::Wide4, SimdMode::Auto] {
         assert_eq!(verim::parity_digest_f64(mode), reference);
     }

@@ -96,6 +96,26 @@ impl DQuat {
         }
     }
 
+    /// Normalizes `self` when finite and `||self||^2 > min_len_sq`, returning the all-zero
+    /// quaternion `(0, 0, 0, 0)` otherwise (including when `min_len_sq` is negative or non-finite).
+    ///
+    /// Use [`Self::normalize_or_identity_eps`] if degenerate inputs should fall back to
+    /// [`Self::IDENTITY`].
+    pub fn normalize_or_zero_eps(self, min_len_sq: f64) -> Self {
+        Self::from_components(self.components().normalize_or_zero_eps(min_len_sq))
+    }
+
+    /// Normalizes `self` when finite and `||self||^2 > min_len_sq`, returning [`Self::IDENTITY`]
+    /// otherwise (including when `min_len_sq` is negative or non-finite).
+    pub fn normalize_or_identity_eps(self, min_len_sq: f64) -> Self {
+        let v = self.components().normalize_or_zero_eps(min_len_sq);
+        if v == DVec4::ZERO {
+            Self::IDENTITY
+        } else {
+            Self::from_components(v)
+        }
+    }
+
     /// Negates the imaginary part. For a unit quaternion this undoes the rotation.
     pub const fn conjugate(self) -> Self {
         Self::from_xyzw(-self.x, -self.y, -self.z, self.w)

@@ -1,16 +1,210 @@
-//! Binary64 spatial and homogeneous vectors.
+//! Binary64 spatial and homogeneous vectors (`DVec2`, `DVec3`, `DVec4`).
+
 use super::{
-    DVec3, abs_f64, canonicalize_zero_f64, clamp_f64, lerp_f64, max_f64, min_f64, sqrt_f64,
+    Vec2, Vec3, abs_f64, canonicalize_zero_f64, clamp_f64, lerp_f64, max_f64, min_f64, sqrt_f64,
 };
 use core::ops::{Add, AddAssign, Div, DivAssign, Mul, MulAssign, Neg, Sub, SubAssign};
 
+/// 2D double-precision world position (`#[repr(C)]` matching `glam::DVec2`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "bytemuck", derive(bytemuck::Pod, bytemuck::Zeroable))]
+pub struct DVec2 {
+    /// X world coordinate.
+    pub x: f64,
+    /// Y world coordinate.
+    pub y: f64,
+}
+
+impl DVec2 {
+    /// Zero 2D world position.
+    pub const ZERO: Self = Self { x: 0.0, y: 0.0 };
+    /// All-ones 2D vector `(1.0, 1.0)`.
+    pub const ONE: Self = Self { x: 1.0, y: 1.0 };
+
+    /// Creates a new `DVec2`.
+    #[inline(always)]
+    pub const fn new(x: f64, y: f64) -> Self {
+        Self { x, y }
+    }
+
+    /// Broadcasts `v` across both lanes.
+    #[inline(always)]
+    pub const fn splat(v: f64) -> Self {
+        Self { x: v, y: v }
+    }
+
+    /// Subtracts `origin` in `f64` and demotes the local displacement to `Vec2`.
+    #[inline(always)]
+    pub fn sub_to_f32(self, origin: Self) -> Vec2 {
+        Vec2::new((self.x - origin.x) as f32, (self.y - origin.y) as f32)
+    }
+
+    /// Offsets a world position by a local `f32` vector.
+    #[inline(always)]
+    pub fn offset(self, delta: Vec2) -> Self {
+        Self::new(self.x + (delta.x as f64), self.y + (delta.y as f64))
+    }
+
+    /// Returns `true` if both coordinates are finite.
+    #[inline(always)]
+    pub fn is_finite(self) -> bool {
+        self.x.is_finite() && self.y.is_finite()
+    }
+
+    /// Returns a unit vector when `self` is finite and `x^2 + y^2 > min_len_sq`, or
+    /// [`Self::ZERO`] otherwise (including when `min_len_sq` is negative or non-finite).
+    ///
+    /// Rescales by `max(|x|, |y|)` before taking the square root so micro-scale vectors,
+    /// normalized RL observations, and astronomical coordinates normalize without intermediate
+    /// overflow or underflow. Passing `min_len_sq = 0.0` normalizes every finite nonzero vector.
+    #[inline]
+    pub fn normalize_or_zero_eps(self, min_len_sq: f64) -> Self {
+        if !min_len_sq.is_finite() || min_len_sq < 0.0 {
+            return Self::ZERO;
+        }
+        let scale = max_f64(abs_f64(self.x), abs_f64(self.y));
+        if scale == 0.0 || !self.is_finite() {
+            return Self::ZERO;
+        }
+        let sx = self.x / scale;
+        let sy = self.y / scale;
+        let scaled_len = sqrt_f64(sx * sx + sy * sy);
+        if min_len_sq > 0.0 && scale <= sqrt_f64(min_len_sq) / scaled_len {
+            return Self::ZERO;
+        }
+        Self::new(
+            canonicalize_zero_f64(sx / scaled_len),
+            canonicalize_zero_f64(sy / scaled_len),
+        )
+    }
+}
+
+impl From<Vec2> for DVec2 {
+    #[inline(always)]
+    fn from(v: Vec2) -> Self {
+        Self::new(v.x as f64, v.y as f64)
+    }
+}
+
+impl Add for DVec2 {
+    type Output = Self;
+    #[inline(always)]
+    fn add(self, rhs: Self) -> Self {
+        Self::new(self.x + rhs.x, self.y + rhs.y)
+    }
+}
+
+impl AddAssign for DVec2 {
+    #[inline(always)]
+    fn add_assign(&mut self, rhs: Self) {
+        self.x += rhs.x;
+        self.y += rhs.y;
+    }
+}
+
+impl Sub for DVec2 {
+    type Output = Self;
+    #[inline(always)]
+    fn sub(self, rhs: Self) -> Self {
+        Self::new(self.x - rhs.x, self.y - rhs.y)
+    }
+}
+
+impl SubAssign for DVec2 {
+    #[inline(always)]
+    fn sub_assign(&mut self, rhs: Self) {
+        self.x -= rhs.x;
+        self.y -= rhs.y;
+    }
+}
+
+impl Neg for DVec2 {
+    type Output = Self;
+    #[inline(always)]
+    fn neg(self) -> Self {
+        Self::new(-self.x, -self.y)
+    }
+}
+
+impl Mul<f64> for DVec2 {
+    type Output = Self;
+    #[inline(always)]
+    fn mul(self, rhs: f64) -> Self {
+        Self::new(self.x * rhs, self.y * rhs)
+    }
+}
+
+/// 3D double-precision world position (`#[repr(C)]` matching `glam::DVec3`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "bytemuck", derive(bytemuck::Pod, bytemuck::Zeroable))]
+pub struct DVec3 {
+    /// X world coordinate.
+    pub x: f64,
+    /// Y world coordinate.
+    pub y: f64,
+    /// Z world coordinate.
+    pub z: f64,
+}
+
 impl DVec3 {
+    /// Zero 3D world position.
+    pub const ZERO: Self = Self {
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+    };
+    /// All-ones 3D vector `(1.0, 1.0, 1.0)`.
+    pub const ONE: Self = Self {
+        x: 1.0,
+        y: 1.0,
+        z: 1.0,
+    };
     /// Unit X vector.
     pub const X: Self = Self::new(1.0, 0.0, 0.0);
     /// Unit Y vector.
     pub const Y: Self = Self::new(0.0, 1.0, 0.0);
     /// Unit Z vector.
     pub const Z: Self = Self::new(0.0, 0.0, 1.0);
+
+    /// Creates a new `DVec3`.
+    #[inline(always)]
+    pub const fn new(x: f64, y: f64, z: f64) -> Self {
+        Self { x, y, z }
+    }
+
+    /// Broadcasts `v` across all three lanes.
+    #[inline(always)]
+    pub const fn splat(v: f64) -> Self {
+        Self { x: v, y: v, z: v }
+    }
+
+    /// Subtracts `origin` in `f64` and demotes the local displacement to `Vec3`.
+    #[inline(always)]
+    pub fn sub_to_f32(self, origin: Self) -> Vec3 {
+        Vec3::new(
+            (self.x - origin.x) as f32,
+            (self.y - origin.y) as f32,
+            (self.z - origin.z) as f32,
+        )
+    }
+
+    /// Offsets a world position by a local `f32` vector.
+    #[inline(always)]
+    pub fn offset(self, delta: Vec3) -> Self {
+        Self::new(
+            self.x + (delta.x as f64),
+            self.y + (delta.y as f64),
+            self.z + (delta.z as f64),
+        )
+    }
+
+    /// Returns `true` if all three coordinates are finite.
+    #[inline(always)]
+    pub fn is_finite(self) -> bool {
+        self.x.is_finite() && self.y.is_finite() && self.z.is_finite()
+    }
 
     /// Returns the dot product in X, Y, Z order.
     #[inline]
@@ -26,6 +220,13 @@ impl DVec3 {
             self.z * rhs.x - self.x * rhs.z,
             self.x * rhs.y - self.y * rhs.x,
         )
+    }
+}
+
+impl From<Vec3> for DVec3 {
+    #[inline(always)]
+    fn from(v: Vec3) -> Self {
+        Self::new(v.x as f64, v.y as f64, v.z as f64)
     }
 }
 
@@ -171,6 +372,30 @@ macro_rules! impl_vector {
                 }
                 let scaled = self / scale;
                 let unit = scaled / sqrt_f64(scaled.length_squared());
+                Self::new($(canonicalize_zero_f64(unit.$c)),+)
+            }
+
+            /// Returns a unit vector when `self` is finite and `||self||^2 > min_len_sq`, or
+            /// [`Self::ZERO`] otherwise (including when `min_len_sq` is negative or non-finite).
+            ///
+            /// Rescales by the largest component magnitude before taking the square root so
+            /// micro-scale vectors, normalized RL observations, and astronomical coordinates
+            /// normalize without intermediate overflow or underflow. Passing `min_len_sq = 0.0`
+            /// matches [`Self::normalize_or_zero`] bit-for-bit.
+            pub fn normalize_or_zero_eps(self, min_len_sq: f64) -> Self {
+                if !min_len_sq.is_finite() || min_len_sq < 0.0 {
+                    return Self::ZERO;
+                }
+                let scale = self.max_abs();
+                if scale == 0.0 || !self.is_finite() {
+                    return Self::ZERO;
+                }
+                let scaled = self / scale;
+                let scaled_len = sqrt_f64(scaled.length_squared());
+                if min_len_sq > 0.0 && scale <= sqrt_f64(min_len_sq) / scaled_len {
+                    return Self::ZERO;
+                }
+                let unit = scaled / scaled_len;
                 Self::new($(canonicalize_zero_f64(unit.$c)),+)
             }
         }

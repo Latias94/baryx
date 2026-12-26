@@ -9,6 +9,7 @@ mod double;
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 mod neon;
 mod scalar;
+mod slice;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 mod wasm;
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
@@ -22,6 +23,12 @@ pub use double::{MAX_SIMD64_LANES, Scalar2Token, Simd64, Simd64Kernel, dispatch_
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 pub use neon::NeonToken;
 pub use scalar::{F32x4Scalar, Mask4Scalar, Scalar4Token, U32x4Scalar};
+pub use slice::{
+    SimdBinaryOp, SimdUnaryOp, SliceLengthMismatch, atan2_slice, dot_f32, dot_f32_simd, exp_slice,
+    ln_slice, map_f32_in_place, map_f32_in_place_simd, map_f32_slice, map_f32_slice_simd,
+    powf_slice, sin_cos_slice, sqrt_slice, sum_f32, sum_f32_simd, sum_sq_f32, sum_sq_f32_simd,
+    zip_map_f32_slice, zip_map_f32_slice_simd,
+};
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 pub use wasm::Wasm128Token;
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
@@ -319,12 +326,24 @@ pub trait Simd: sealed::Sealed + Copy + Clone + Send + Sync + Debug + 'static {
     }
 
     /// Branchless deterministic software subnormal flush (`|a| < 1e-20 -> +0.0`).
+    ///
+    /// Uses the MKS physics threshold [`crate::math::SUBNORMAL_FLUSH_THRESHOLD`]. For micro-scale
+    /// geometry, normalized RL observations, or astronomical scales, use
+    /// [`Self::flush_subnormal_eps`].
     #[inline(always)]
     fn flush_subnormal(self, a: Self::F32s) -> Self::F32s {
-        let tiny = self.cmp_lt(
-            self.abs(a),
-            self.splat_f32(crate::math::SUBNORMAL_FLUSH_THRESHOLD),
-        );
+        self.flush_subnormal_eps(a, self.splat_f32(crate::math::SUBNORMAL_FLUSH_THRESHOLD))
+    }
+
+    /// Branchless deterministic subnormal flush with an explicit per-lane `threshold`
+    /// (`|a| < threshold -> +0.0`).
+    ///
+    /// Serves micro-scale geometry, normalized RL observation spaces, and astronomical coordinate
+    /// domains without assuming the MKS `1e-20` threshold. Lanes where `a` or `threshold` is
+    /// `NaN`, or where `threshold <= 0.0`, preserve `a`.
+    #[inline(always)]
+    fn flush_subnormal_eps(self, a: Self::F32s, threshold: Self::F32s) -> Self::F32s {
+        let tiny = self.cmp_lt(self.abs(a), threshold);
         self.select(tiny, self.splat_f32(0.0), a)
     }
 

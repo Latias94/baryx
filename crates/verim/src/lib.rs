@@ -1,8 +1,11 @@
 //! Deterministic math for simulations that must replay the same inputs on different CPUs.
 //!
-//! Use [math] for individual vectors, rotations and transforms, [simd] for batches,
-//! and [quant] for compact network messages. You can use `verim` independently of
-//! the Baryx physics engine.
+//! Use [math] for individual vectors, rotations and transforms (including domain-agnostic
+//! `_eps` threshold overloads), [simd] for generic batches, Virtual 8-Lane slice reducers
+//! ([sum_f32], [sum_sq_f32], [dot_f32]), and safe-domain transcendental slice maps
+//! ([sin_cos_slice], [atan2_slice], [exp_slice], [ln_slice], [powf_slice], [sqrt_slice]), and
+//! [quant] for optional wire quantization. You can use `verim` independently of the Baryx
+//! physics engine.
 //!
 //! For double-precision transforms, use [DVec3], [DVec4], [DQuat], [DMat3] and [DMat4].
 //! These types keep intermediate calculations in binary64 until an explicit conversion.
@@ -122,3 +125,9 @@ pub mod simd;
 
 pub use math::*;
 pub use parity::{parity_digest, parity_digest_f64};
+pub use simd::{
+    SimdBinaryOp, SimdUnaryOp, SliceLengthMismatch, atan2_slice, dot_f32, dot_f32_simd, exp_slice,
+    ln_slice, map_f32_in_place, map_f32_in_place_simd, map_f32_slice, map_f32_slice_simd,
+    powf_slice, sin_cos_slice, sqrt_slice, sum_f32, sum_f32_simd, sum_sq_f32, sum_sq_f32_simd,
+    zip_map_f32_slice, zip_map_f32_slice_simd,
+};

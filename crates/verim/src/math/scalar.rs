@@ -48,6 +48,9 @@ pub fn canonicalize_zero_f64(x: f64) -> f64 {
 /// Flushes tiny magnitudes below [`SUBNORMAL_FLUSH_THRESHOLD`] to `+0.0` deterministically.
 ///
 /// Prevents native x86/ARM subnormal microcode stalls while preserving `FTZ=0` parity with WASM.
+/// The default `1e-20` threshold targets MKS physics coordinates; for micro-scale geometry,
+/// normalized RL observation spaces, or astronomical coordinates, use
+/// [`flush_subnormal_f32_eps`].
 ///
 /// ```
 /// use verim::flush_subnormal_f32;
@@ -57,11 +60,43 @@ pub fn canonicalize_zero_f64(x: f64) -> f64 {
 /// ```
 #[inline(always)]
 pub fn flush_subnormal_f32(x: f32) -> f32 {
-    if abs_f32(x) < SUBNORMAL_FLUSH_THRESHOLD {
-        0.0
-    } else {
-        x
-    }
+    flush_subnormal_f32_eps(x, SUBNORMAL_FLUSH_THRESHOLD)
+}
+
+/// Flushes binary32 magnitudes strictly below `threshold` (`|x| < threshold`) to `+0.0`.
+///
+/// Unlike [`flush_subnormal_f32`], which hardcodes the MKS physics threshold `1e-20`, this
+/// explicit-threshold entry point supports micro-scale domains, normalized RL observation spaces,
+/// and astronomical coordinates (for example `threshold = f32::MIN_POSITIVE` to flush only true
+/// IEEE-754 subnormals). When `threshold <= 0.0` or `threshold.is_nan()`, `x` is returned
+/// unchanged. `NaN` inputs are never flushed to zero.
+///
+/// ```
+/// use verim::flush_subnormal_f32_eps;
+///
+/// assert_eq!(flush_subnormal_f32_eps(1.0e-25, 1.0e-30), 1.0e-25);
+/// assert_eq!(flush_subnormal_f32_eps(-1.0e-35, 1.0e-30).to_bits(), 0.0_f32.to_bits());
+/// ```
+#[inline(always)]
+pub fn flush_subnormal_f32_eps(x: f32, threshold: f32) -> f32 {
+    if abs_f32(x) < threshold { 0.0 } else { x }
+}
+
+/// Flushes binary64 magnitudes strictly below `threshold` (`|x| < threshold`) to `+0.0`.
+///
+/// Serves micro-scale, normalized RL observation, and astronomical coordinate domains where a
+/// fixed MKS threshold (`1e-20`) is inappropriate. When `threshold <= 0.0` or
+/// `threshold.is_nan()`, `x` is returned unchanged. `NaN` inputs are never flushed to zero.
+///
+/// ```
+/// use verim::flush_subnormal_f64_eps;
+///
+/// assert_eq!(flush_subnormal_f64_eps(1.0e-25, 1.0e-30), 1.0e-25);
+/// assert_eq!(flush_subnormal_f64_eps(-1.0e-35, 1.0e-30).to_bits(), 0.0_f64.to_bits());
+/// ```
+#[inline(always)]
+pub fn flush_subnormal_f64_eps(x: f64, threshold: f64) -> f64 {
+    if abs_f64(x) < threshold { 0.0 } else { x }
 }
 
 /// Canonical deterministic minimum matching SSE2 `_mm_min_ps(a, b)` semantics (`a < b ? a : b`).

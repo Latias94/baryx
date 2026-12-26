@@ -2,12 +2,45 @@
 
 **Bit-exact math for Rust simulations, from scalar reference code to eight SIMD lanes.**
 
-Use `verim` on its own for lockstep games, rollback clients, animation pipelines, and offline replay checks.
-It is `#![no_std]` with zero mandatory dependencies, no `alloc` (even with `std` enabled), and **MSRV 1.85** (Edition 2024).
-Its deterministic kernels use separate multiply and add operations, with no FMA or
-platform `libm` calls. Optional conversions let rendering code use its own math types.
+Use `verim` on its own for lockstep games, rollback clients, animation pipelines, RL environments,
+and offline replay verification. It is `#![no_std]` with zero mandatory dependencies, zero heap
+allocation (even with `std` enabled), and **MSRV 1.85** (Edition 2024). Its deterministic kernels
+use separate multiply and add operations, with no hardware FMA and no platform `libm` calls.
+Optional conversions let rendering code keep using `glam` at the frame boundary.
 
 [API reference](https://docs.rs/verim) · [Runnable parity check](https://github.com/Latias94/baryx/blob/main/crates/verim/examples/verim_simd_parity.rs) · [Benchmark harness](https://github.com/Latias94/baryx/tree/main/bench/compare)
+
+## Cross-ISA Determinism Contract & Verification Matrix
+
+| Input / Operation Class | Contract Guarantee | Cross-ISA Verification |
+| --- | --- | --- |
+| **Finite, `±0.0`, subnormals, `±Inf`** | **0-bit exact** across `Scalar4`, `Sse2`, `Avx2 (W8)`, `Neon`, and `Wasm128` under `DeterministicFpGuard` (`FTZ=0, DAZ=0, RNE`, zero FMA, exact IEEE `div`/`sqrt`). | Exhaustive 2³² sweep on all 11 unary `f32` SIMD kernels + CI matrix (`x86_64`, `aarch64` NEON, and `wasm32-wasip1` `Wasm128` via `wasmtime`). |
+| **`NaN` inputs (`+qNaN` `0x7FC0_0000`, `-qNaN` `0xFFC0_0000`, `±payload`)** | Transcendentals, `sqrt`, `Simd64::{div, sqrt}`, `dot3_f64`, `Mat4::{mul_vec4, mul_mat4}`, and slice reducers converge to canonical `f32::NAN` / `f64::NAN`. Dual-sign `±qNaN` escape guards prevent NaN sign bits from leaking into diverging finite values or wire codes. | Dual-sign `±qNaN` & `±payload` probes in `parity_digest`, `parity_digest_f64`, and `nan_sign_does_not_escape_into_finite_values`. |
+| **Horizontal slice reductions (`sum_f32`, `sum_sq_f32`, `dot_f32`)** | **Virtual 8-Lane (`BLOCK = 8`) reduction tree** (`W8` uses 1 × 8-lane accumulator; `W4`/`Scalar4` use 2 × 4-lane accumulators) initialized to `-0.0` with inactive tail lanes masked to `-0.0`, folded in identical order `((b0 + b2) + (b1 + b3))`. Bit-exact for every slice length `0..=N`. | Verified for every length `0..=65`, signed-zero preservation, cancellation, and non-multiple-of-8 corpus slices across all backends. |
+| **Batch elementwise maps (`sin_cos_slice`, `atan2_slice`, `exp_slice`, `ln_slice`, `powf_slice`, `sqrt_slice`)** | Safe-domain tail padding (`1.0`) prevents dummy lanes from triggering domain NaNs, Payne-Hanek fallbacks, or subnormal penalties while producing lane-by-lane bits identical to scalar kernels. | Verified across `Scalar4`, `Wide4`, `Auto`, and `Wasm128` for partial and multi-chunk slice lengths. |
+
+## Standard Layered Integration Pattern (Simulation -> `glam` Render)
+
+Keep the deterministic tick in `verim` under `DeterministicFpGuard`, then convert at zero cost to
+`glam` (`features = ["glam"]`) once per rendered frame:
+
+```rust
+use verim::{
+    Mat4, Quat, Vec3, dot_f32, fp_guard::DeterministicFpGuard, simd::SimdMode, sin_cos_slice,
+};
+
+fn tick_and_build_render_matrix(angles: &[f32], weights: &[f32]) -> glam::Mat4 {
+    let _fp = DeterministicFpGuard::enter();
+    let mut sines = [0.0_f32; 8];
+    let mut cosines = [0.0_f32; 8];
+    let n = angles.len().min(8);
+    sin_cos_slice(SimdMode::Auto, &angles[..n], &mut sines[..n], &mut cosines[..n]).unwrap();
+    let heading = dot_f32(SimdMode::Auto, &sines[..n], &weights[..n]).unwrap();
+    let pose = Quat::from_axis_angle(Vec3::Y, heading);
+    let model = Mat4::from_rotation_translation(pose, Vec3::new(2.0, 0.0, -4.0));
+    model.into() // Zero-cost conversion to `glam::Mat4` at the render boundary.
+}
+```
 
 ## Quickstart
 
@@ -27,10 +60,66 @@ let model = Mat4::from_rotation_translation(pose, position);
 assert_eq!(model.transform_point3(Vec3::ZERO), position);
 ```
 
-Use `Vec2`, `Vec3` and `Vec4` for components, `Rot2` and `Quat` for rotations,
-`Transform2` and `Transform3` for rigid poses, and `Aabb2` and `Aabb3` for bounds.
-`Mat4` uses column vectors and right-handed projections with depth in `[0, 1]`.
-Scalar functions and generic SIMD kernels (including transcendental math and animation/bit-packing helpers `i32_to_f32`, `sar_i32`, `neg_if`, `is_finite`, and `active_lanes_mask`) are exported through `verim::math`, `verim::simd`, and at the crate root.
+Use `Vec2`, `Vec3`, and `Vec4` for single-precision vectors, `DVec2`, `DVec3`, and `DVec4` for
+binary64 coordinates, `Rot2`, `Quat`, and `DQuat` for rotations, `Transform2`, `Transform3`,
+`WorldTransform2F64`, and `WorldTransform3F64` for rigid poses, and `Aabb2`/`Aabb3` for bounds.
+`Mat4` and `DMat4` use column vectors and right-handed projections with clip-space depth in `[0, 1]`.
+
+## Virtual 8-Lane Reducers & SoA Slice Helpers
+
+For Structure-of-Arrays (SoA) data, `verim` provides 100% safe, zero-allocation slice reducers and
+maps at both `verim::simd` and the crate root:
+
+- **Virtual 8-Lane Reducers** (width-invariant `W8 == W4 == Scalar4` for every length `0..=N`):
+  `sum_f32`, `sum_sq_f32`, `dot_f32` (plus `#[inline(always)]` `*_simd` forms for inside an active
+  `SimdDispatch` stage).
+- **Safe-Domain Batch Slice Maps**:
+  `sin_cos_slice`, `atan2_slice`, `exp_slice`, `ln_slice`, `powf_slice`, `sqrt_slice`, plus generic
+  `map_f32_slice`, `map_f32_in_place`, and `zip_map_f32_slice` over `SimdUnaryOp` / `SimdBinaryOp`.
+
+```rust
+use verim::{dot_f32, simd::SimdMode, sin_cos_slice, sum_f32, sum_sq_f32};
+
+let xs = [-1.5_f32, 0.25, 0.5, 1.0, -0.75, 2.0, -0.0, 0.125, 3.0];
+let ys = [0.5_f32, 2.0, -1.0, 1.5, 0.25, -0.5, 0.0, 4.0, -0.25];
+assert_eq!(sum_f32(SimdMode::Auto, &xs).to_bits(), sum_f32(SimdMode::Scalar4, &xs).to_bits());
+assert_eq!(sum_sq_f32(SimdMode::Auto, &xs).to_bits(), sum_sq_f32(SimdMode::Scalar4, &xs).to_bits());
+assert_eq!(
+    dot_f32(SimdMode::Auto, &xs, &ys).unwrap().to_bits(),
+    dot_f32(SimdMode::Scalar4, &xs, &ys).unwrap().to_bits(),
+);
+
+let mut out_sin = [0.0_f32; 9];
+let mut out_cos = [0.0_f32; 9];
+sin_cos_slice(SimdMode::Auto, &xs, &mut out_sin, &mut out_cos).unwrap();
+```
+
+## Domain-Agnostic Threshold Overloads (`_eps`)
+
+Default `flush_subnormal_f32`, `Simd::flush_subnormal`, `Simd64::flush_subnormal`, and
+`normalize_or_zero()` use `SUBNORMAL_FLUSH_THRESHOLD = 1e-20`, which is tuned for MKS physics
+simulations (meters, kilograms, seconds) to prevent native subnormal microcode stalls while
+preserving `FTZ=0` parity with WebAssembly.
+
+For **micro-scale geometry**, **normalized RL observation spaces**, or **astronomical coordinates**,
+use the explicit-threshold `_eps` entry points without altering MKS defaults:
+
+- `flush_subnormal_f32_eps(x, threshold)` / `flush_subnormal_f64_eps(x, threshold)`
+- `Simd::flush_subnormal_eps(a, threshold)` / `Simd64::flush_subnormal_eps(a, threshold)`
+- `normalize_or_zero_eps(min_len_sq)` on `Vec2`, `Vec3`, `Vec4`, `Quat`, `DVec2`, `DVec3`, `DVec4`,
+  and `DQuat` (plus `normalize_or_identity_eps(min_len_sq)` on `Quat` and `DQuat`).
+
+Passing `min_len_sq = 0.0` normalizes every finite nonzero vector (including subnormals) using
+overflow- and underflow-safe rescaling. Negative or non-finite thresholds safely return zero.
+
+```rust
+use verim::{Vec3, flush_subnormal_f32_eps};
+
+let micro = Vec3::new(1.0e-25, 0.0, 0.0);
+assert_eq!(micro.normalize_or_zero(), Vec3::ZERO); // MKS 1e-20 floor
+assert_eq!(micro.normalize_or_zero_eps(0.0), Vec3::X); // Micro-scale preserved
+assert_eq!(flush_subnormal_f32_eps(1.0e-25, 1.0e-30), 1.0e-25);
+```
 
 ### Fixed-size Serde tuples
 
@@ -87,9 +176,10 @@ assert_eq!(reference, parity_digest(SimdMode::Wide4));
 assert_eq!(reference, parity_digest(SimdMode::Auto));
 ```
 
-The measured digest was `0xca112fd6544cc6e8`. Parity compares the bits from verim
-backends. Other libraries may round differently. The parity digest uses FNV-1a and
-is separate from the physics world's BLAKE3 state digest.
+The measured binary32 corpus digest is `0x3c70ddd09aecfda7`. Parity compares the bits from `verim`
+backends across native x86-64, AArch64 NEON, and WebAssembly SIMD128 (`wasmtime`). Other libraries
+may round differently. The parity digest uses FNV-1a and is separate from a physics world's BLAKE3
+state digest.
 
 ### Binary64 batches
 
@@ -120,17 +210,24 @@ assert_eq!(parity_digest_f64(SimdMode::Wide4), reference);
 assert_eq!(parity_digest_f64(SimdMode::Auto), reference);
 ```
 
-The binary64 corpus digest is `0x462c30ad39435842`. It includes signed zeros,
-subnormals, the flush threshold, coordinates near 10 million, and finite extremes.
-`mul_add_separate` rounds twice. Only an explicit `flush_subnormal` maps magnitudes
-below `1e-20` to positive zero. Both `min` and `max` choose the second operand on ties
-and unordered comparisons.
+The binary64 corpus digest is `0xaa2e6373e1605cbe`. It includes signed zeros,
+subnormals, the flush threshold, explicit `_eps` flushing, coordinates near 10 million,
+infinities, dual-sign `±qNaN` probes, and finite extremes. `mul_add_separate` rounds twice.
+Only an explicit `flush_subnormal` / `flush_subnormal_eps` maps tiny magnitudes to positive zero.
+Both `min` and `max` choose the second operand on ties and unordered comparisons.
 
-## Four bytes per orientation
+## Optional Wire & Sorting Utilities (`quant` & `embed_index`)
 
-`quant` stores the three smaller quaternion components and the index of the omitted
-component. Both signs of an orientation have one encoding. Send little-endian bytes
-and compare orientations by absolute dot product after this lossy round trip.
+Beyond core deterministic math and SIMD kernels, `verim` includes two self-contained utilities
+that simulations can opt into without pulling extra crates:
+
+- **`quant` (wire quantization)**: 32-bit and 64-bit smallest-three quaternion packing, uniform
+  `u16`/`u32` and symmetric unit `i16` grids, XYZ `u16` triples, and semi-open `i64` dyadic
+  lattices (`quantize_dyadic_i64`) for deterministic snapshots and rollback netcode.
+- **`Simd::embed_index` / `Simd::min_index` (argmin sorting utility)**: embeds a 7-bit lane index
+  into the low mantissa bits of non-negative `f32` keys so horizontal `min_index` recovers the
+  winning lane index in a few instructions without branchy argmin tracking (useful for SAT axis
+  selection, BVH candidate sorting, and argmin queries).
 
 ```rust
 use verim::{Quat, Vec3, quant};
@@ -140,9 +237,6 @@ let bytes = quant::pack_quat_smallest_three_u32(pose).to_le_bytes();
 let received = quant::unpack_quat_smallest_three_u32(u32::from_le_bytes(bytes));
 assert!(pose.dot(received).abs() > 0.99999);
 ```
-
-A 64-bit smallest-three format is available for higher precision. Scalar grids and
-XYZ triples of `u16` require matching bounds on both peers.
 
 ## Performance
 

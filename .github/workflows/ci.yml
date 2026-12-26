@@ -149,6 +149,68 @@ jobs:
           cargo check --locked --target x86_64-unknown-none -p verim --no-default-features
           cargo check --locked --target aarch64-unknown-none-softfloat -p verim --no-default-features
 
+  verim-cross-isa:
+    name: verim cross-ISA parity (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - *checkout
+      - *toolchain
+
+      - name: Install wasm32-wasip1 target
+        run: rustup target add wasm32-wasip1
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v0-rust
+          shared-key: ci-${{ matrix.os }}-verim-cross-isa
+          cache-workspace-crates: false
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: false
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasmtime
+
+      - name: Test verim natively
+        run: cargo test --locked -p verim --all-features
+
+      - name: Verify native vs Wasm128 bit-exact parity digests
+        shell: bash
+        run: |
+          set -euo pipefail
+          native_out="$(cargo run --locked -p verim --example verim_simd_parity)"
+          echo "=== Native (${{ matrix.os }}) ==="
+          echo "$native_out"
+          native_f32="$(printf '%s\n' "$native_out" | awk -F= '/^parity_f32=/{print $2}')"
+          native_f64="$(printf '%s\n' "$native_out" | awk -F= '/^parity_f64=/{print $2}')"
+
+          wasm_out="$(
+            RUSTFLAGS="-C target-feature=+simd128" \
+            CARGO_TARGET_WASM32_WASIP1_RUNNER=wasmtime \
+            cargo run --locked --target wasm32-wasip1 -p verim --example verim_simd_parity
+          )"
+          echo "=== Wasm128 via wasmtime (${{ matrix.os }}) ==="
+          echo "$wasm_out"
+          wasm_f32="$(printf '%s\n' "$wasm_out" | awk -F= '/^parity_f32=/{print $2}')"
+          wasm_f64="$(printf '%s\n' "$wasm_out" | awk -F= '/^parity_f64=/{print $2}')"
+
+          test -n "$native_f32" && test -n "$native_f64"
+          if [ "$native_f32" != "$wasm_f32" ]; then
+            echo "ERROR: parity_f32 mismatch: native=$native_f32 vs wasm128=$wasm_f32" >&2
+            exit 1
+          fi
+          if [ "$native_f64" != "$wasm_f64" ]; then
+            echo "ERROR: parity_f64 mismatch: native=$native_f64 vs wasm128=$wasm_f64" >&2
+            exit 1
+          fi
+          echo "OK: native == Wasm128 (f32=$native_f32, f64=$native_f64)"
+
   msrv:
     name: MSRV (verim 1.85, workspace 1.88)
     runs-on: ubuntu-latest

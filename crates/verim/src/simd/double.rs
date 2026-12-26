@@ -135,9 +135,22 @@ pub trait Simd64: sealed::Sealed + Copy + Send + Sync + core::fmt::Debug + 'stat
     }
 
     /// Maps magnitudes strictly below `1e-20` to positive zero.
+    ///
+    /// Uses the MKS physics threshold (`1e-20`). For micro-scale, normalized RL observation, or
+    /// astronomical coordinate domains, use [`Self::flush_subnormal_eps`].
     #[inline(always)]
     fn flush_subnormal(self, a: Self::F64s) -> Self::F64s {
-        self.select(self.lt(self.abs(a), self.splat(1e-20)), self.splat(0.), a)
+        self.flush_subnormal_eps(a, self.splat(1e-20))
+    }
+
+    /// Maps magnitudes strictly below `threshold` (`|a| < threshold`) to positive zero.
+    ///
+    /// Serves micro-scale, normalized RL observation, and astronomical coordinate domains without
+    /// hardcoding the MKS `1e-20` threshold. Lanes where `a` or `threshold` is `NaN`, or where
+    /// `threshold <= 0.0`, preserve `a`.
+    #[inline(always)]
+    fn flush_subnormal_eps(self, a: Self::F64s, threshold: Self::F64s) -> Self::F64s {
+        self.select(self.lt(self.abs(a), threshold), self.splat(0.), a)
     }
 }
 

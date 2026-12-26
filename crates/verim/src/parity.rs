@@ -5,9 +5,12 @@ use core::f32::consts::{FRAC_PI_2, PI};
 use crate::fp_guard::DeterministicFpGuard;
 use crate::math::*;
 use crate::quant::*;
-use crate::simd::{MAX_SIMD_LANES, Simd, SimdDispatch, SimdLevel, SimdMode, dispatch_simd};
+use crate::simd::{
+    MAX_SIMD_LANES, Simd, SimdDispatch, SimdLevel, SimdMode, atan2_slice, dispatch_simd, dot_f32,
+    exp_slice, ln_slice, powf_slice, sin_cos_slice, sqrt_slice, sum_f32, sum_sq_f32,
+};
 
-const INPUTS: [f32; 32] = [
+const INPUTS: [f32; 40] = [
     0.0,
     -0.0,
     f32::from_bits(1),
@@ -40,13 +43,61 @@ const INPUTS: [f32; 32] = [
     f32::INFINITY,
     f32::NEG_INFINITY,
     f32::from_bits(0xff80_0123),
+    f32::from_bits(0x7fc0_0000),
+    f32::from_bits(0xffc0_0000),
+    f32::from_bits(0x7f80_0123),
+    -f32::from_bits(1),
+    f32::MIN_POSITIVE,
+    1.0e-20,
+    -1.0e-20,
+    next_down_f32(1.0e-20),
+];
+
+const SLICE_A: [f32; 31] = [
+    0.0,
+    -0.0,
+    0.125,
+    -0.25,
+    0.5,
+    -0.75,
+    1.0,
+    -1.5,
+    2.25,
+    -3.125,
+    FRAC_PI_2,
+    -PI,
+    10.5,
+    -20.25,
+    1024.0,
+    -2048.0,
+    1.0e-5,
+    -1.0e-5,
+    1.0e-15,
+    -1.0e-15,
+    f32::MIN_POSITIVE,
+    -f32::MIN_POSITIVE,
+    0.375,
+    -0.625,
+    4.0,
+    -4.0,
+    1.0e5,
+    -1.0e5,
+    0.875,
+    -0.125,
+    7.5,
+];
+
+const SLICE_B: [f32; 31] = [
+    -0.0, 0.0, 1.0, 0.5, -0.25, 0.75, 1.5, -2.0, 0.25, 3.0, -1.25, 2.5, 0.125, -0.5, 0.0625, 1.25,
+    2.0, -1.5, 0.5, -0.5, 4.0, -4.0, 1.75, 0.25, -0.75, 0.75, 1.0e-3, -1.0e-3, 0.5, 2.25, -0.375,
 ];
 
 /// Evaluates a fixed corpus and returns an FNV-1a digest of the little-endian result bits.
 ///
-/// Includes trigonometry, exponentials, powers, square roots, rounding, quaternion interpolation,
-/// matrices, and quantization. The selected mode follows [SimdLevel::resolve] and the digest is
-/// independent of lane width. Compare digests produced by the same version of this crate.
+/// Includes trigonometry, exponentials, powers, square roots, rounding, dual-sign `±qNaN` probes,
+/// Virtual 8-Lane slice reductions, batch slice maps, quaternion interpolation, matrices, and
+/// quantization. The selected mode follows [SimdLevel::resolve] and the digest is independent of
+/// lane width. Compare digests produced by the same version of this crate.
 pub fn parity_digest(mode: SimdMode) -> u64 {
     let _guard = DeterministicFpGuard::enter();
     let mut digest = dispatch_simd(SimdLevel::resolve(mode), TrigAndExp);
@@ -60,6 +111,7 @@ pub fn parity_digest(mode: SimdMode) -> u64 {
                 trunc_f32(x),
                 round_rne_f32(x),
                 lerp_f32(-1.0, x, 0.375),
+                flush_subnormal_f32_eps(x, 1.0e-30),
             ]
             .map(|v| if v.is_nan() { f32::NAN } else { v }),
         );
@@ -73,10 +125,57 @@ pub fn parity_digest(mode: SimdMode) -> u64 {
         2.0,
         f64::MAX,
         f64::INFINITY,
-        f64::NAN,
+        f64::from_bits(0x7ff8_0000_0000_0000),
+        f64::from_bits(0xfff8_0000_0000_0000),
     ] {
         digest.bytes(sqrt_f64(x).to_bits().to_le_bytes());
     }
+
+    // Virtual 8-Lane Reducers and safe-domain slice maps across non-multiple-of-8 lengths.
+    let mut out_sin = [0.0_f32; 31];
+    let mut out_cos = [0.0_f32; 31];
+    let mut out_tmp = [0.0_f32; 31];
+    for len in [0_usize, 1, 3, 5, 7, 8, 9, 13, 17, 31] {
+        let a = &SLICE_A[..len];
+        let b = &SLICE_B[..len];
+        digest.f32s([
+            sum_f32(mode, a),
+            sum_sq_f32(mode, a),
+            dot_f32(mode, a, b).unwrap_or(f32::NAN),
+        ]);
+        if sin_cos_slice(mode, a, &mut out_sin[..len], &mut out_cos[..len]).is_ok() {
+            digest.f32s(out_sin[..len].iter().copied());
+            digest.f32s(out_cos[..len].iter().copied());
+        }
+        if atan2_slice(mode, a, b, &mut out_tmp[..len]).is_ok() {
+            digest.f32s(out_tmp[..len].iter().copied());
+        }
+        if exp_slice(mode, a, &mut out_tmp[..len]).is_ok() {
+            digest.f32s(out_tmp[..len].iter().copied());
+        }
+        if ln_slice(mode, a, &mut out_tmp[..len]).is_ok() {
+            digest.f32s(out_tmp[..len].iter().copied());
+        }
+        if powf_slice(mode, a, b, &mut out_tmp[..len]).is_ok() {
+            digest.f32s(out_tmp[..len].iter().copied());
+        }
+        if sqrt_slice(mode, a, &mut out_tmp[..len]).is_ok() {
+            digest.f32s(out_tmp[..len].iter().copied());
+        }
+    }
+    // Canonical NaN and signed-zero reduction probes.
+    let neg_zeros = [-0.0_f32; 9];
+    let pos_zeros = [0.0_f32; 9];
+    let pos_qnan = [1.0, f32::from_bits(0x7fc0_0000), -2.0];
+    let neg_qnan = [1.0, f32::from_bits(0xffc0_0000), -2.0];
+    let inf_cancel = [f32::INFINITY, 1.0, f32::NEG_INFINITY];
+    digest.f32s([
+        sum_f32(mode, &neg_zeros),
+        dot_f32(mode, &pos_zeros, &neg_zeros).unwrap_or(f32::NAN),
+        sum_f32(mode, &pos_qnan),
+        sum_f32(mode, &neg_qnan),
+        sum_f32(mode, &inf_cancel),
+    ]);
 
     let q = Quat::from_axis_angle(Vec3::X, 0.625);
     let r = Quat::from_axis_angle(Vec3::Z, 1.75);
@@ -152,6 +251,7 @@ impl SimdDispatch for TrigAndExp {
                 log2_simd(s, x),
                 ln_simd(s, x),
                 powf_simd(s, x, other),
+                s.sqrt(x),
             ];
             let bits = results.map(|v| {
                 let mut bits = [0; MAX_SIMD_LANES];
@@ -218,30 +318,50 @@ impl crate::simd::Simd64Kernel for Binary64 {
             f64::MAX,
             2.,
             -0.375,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::from_bits(0x7ff8_0000_0000_0000),
+            f64::from_bits(0xfff8_0000_0000_0000),
         ];
         let y = s.splat(1. - f64::EPSILON);
+        let eps = s.splat(1.0e-30);
         for chunk in inputs.chunks_exact(S::LANES) {
             let x = s.from_array(core::array::from_fn(|i| {
                 chunk.get(i).copied().unwrap_or(0.)
             }));
-            let results = [
-                s.add(x, y),
-                s.sub(x, y),
-                s.mul(x, y),
+            // Ops with canonical NaN contracts are hashed verbatim without extra normalization.
+            let canonical_results = [
                 s.div(x, s.splat(3.)),
                 s.sqrt(s.abs(x)),
                 s.sqrt(x),
+                crate::simd::dot3_f64(s, [x, y, x], [y, y, s.splat(-0.5)]),
+            ]
+            .map(|v| s.to_array(v));
+            // Raw IEEE ops have unspecified NaN payload/sign across ISAs (e.g. Wasm128); normalize
+            // NaN lanes before hashing while preserving all finite, signed-zero, and infinity bits.
+            let raw_results = [
+                s.add(x, y),
+                s.sub(x, y),
+                s.mul(x, y),
                 s.min(x, s.splat(0.)),
                 s.max(s.splat(0.), x),
                 s.neg_if(s.lt(x, y), x),
                 s.flush_subnormal(x),
+                s.flush_subnormal_eps(x, eps),
                 s.mul_add_separate(x, y, s.splat(-1.)),
-                crate::simd::dot3_f64(s, [x, y, x], [y, y, s.splat(-0.5)]),
             ]
             .map(|v| s.to_array(v));
             for lane in 0..S::LANES {
-                for result in &results {
+                for result in &canonical_results {
                     digest.bytes(result[lane].to_le_bytes());
+                }
+                for result in &raw_results {
+                    let value = if result[lane].is_nan() {
+                        f64::NAN
+                    } else {
+                        result[lane]
+                    };
+                    digest.bytes(value.to_le_bytes());
                 }
             }
         }

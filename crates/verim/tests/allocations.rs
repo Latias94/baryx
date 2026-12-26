@@ -15,7 +15,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use verim::simd::SimdMode;
 
 #[cfg(all(feature = "std", feature = "glam", feature = "bytemuck"))]
-use verim::{DMat4, DQuat, DVec3, Mat4, Quat, Transform3, Vec3, parity_digest, quant};
+use verim::{
+    DMat4, DQuat, DVec2, DVec3, Mat4, Quat, Transform3, Vec3, atan2_slice, dot_f32, exp_slice,
+    ln_slice, parity_digest, powf_slice, quant, sin_cos_slice, sqrt_slice, sum_f32, sum_sq_f32,
+};
 
 struct CountingSystem(AtomicUsize);
 
@@ -51,13 +54,30 @@ fn full_feature_api_allocates_zero_bytes() {
     for mode in [SimdMode::Scalar4, SimdMode::Wide4, SimdMode::Auto] {
         assert_eq!(
             verim::parity_digest_f64(black_box(mode)),
-            0x462c_30ad_3943_5842
+            0xaa2e_6373_e160_5cbe
         );
         #[cfg(all(feature = "std", feature = "glam", feature = "bytemuck"))]
         black_box(parity_digest(black_box(mode)));
     }
     #[cfg(all(feature = "std", feature = "glam", feature = "bytemuck"))]
     {
+        let xs = [0.25_f32, -0.5, 1.0, 1.5, 2.0, -3.0, 0.75, 4.0, 0.125];
+        let ys = [1.0_f32, 0.5, -0.25, 2.0, 0.5, 1.25, -0.75, 0.25, 3.0];
+        let mut out_a = [0.0_f32; 9];
+        let mut out_b = [0.0_f32; 9];
+        black_box(sum_f32(SimdMode::Auto, black_box(&xs)));
+        black_box(sum_sq_f32(SimdMode::Auto, black_box(&xs)));
+        black_box(dot_f32(SimdMode::Auto, black_box(&xs), black_box(&ys)).unwrap());
+        sin_cos_slice(SimdMode::Auto, &xs, &mut out_a, &mut out_b).unwrap();
+        atan2_slice(SimdMode::Auto, &xs, &ys, &mut out_a).unwrap();
+        exp_slice(SimdMode::Auto, &xs, &mut out_a).unwrap();
+        ln_slice(SimdMode::Auto, &xs, &mut out_a).unwrap();
+        powf_slice(SimdMode::Auto, &xs, &ys, &mut out_a).unwrap();
+        sqrt_slice(SimdMode::Auto, &xs, &mut out_a).unwrap();
+        black_box((out_a, out_b));
+        black_box(Vec3::new(1.0e-15, 0.0, 0.0).normalize_or_zero_eps(1.0e-36));
+        black_box(DVec2::new(1.0e-15, 0.0).normalize_or_zero_eps(1.0e-36));
+
         let transform = Transform3 {
             p: black_box(Vec3::new(1.0, 2.0, 3.0)),
             q: Quat::from_axis_angle(Vec3::Y, black_box(0.625)),
