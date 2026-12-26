@@ -1502,13 +1502,19 @@ struct LimitSolverScratch {
 impl LimitSolverScratch {
     fn reserve_for(&mut self, links: &[Link]) {
         let n = links.len();
-        let active_cap = n.saturating_sub(1);
-        let dofs: usize = links.iter().skip(1).map(|l| l.n).sum();
         self.active_links.clear();
+        self.basis.clear();
+        if n <= 1 {
+            self.col_base.clear();
+            self.link_slot.clear();
+            self.acc_tau.clear();
+            return;
+        }
+        let active_cap = n - 1;
+        let dofs: usize = links.iter().skip(1).map(|l| l.n).sum();
         self.active_links.reserve(active_cap);
         self.col_base.resize(n, usize::MAX);
         self.link_slot.resize(n, usize::MAX);
-        self.basis.clear();
         self.basis.reserve(dofs.saturating_mul(active_cap));
         self.acc_tau.resize(n, [0.0; 3]);
     }

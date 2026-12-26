@@ -1740,15 +1740,18 @@ impl<S: Simd> Sweep<S> {
     fn update_relax(&self, v: X<S>, d: X<S>, m: X<S>, old: X<S>) -> X<S> {
         let s = self.h.0;
         let z = X::splat(s, 0.);
-        // A touching witness (`d <= 0`) or one engaged in Push that stopped within
-        // f32 integration roundoff (`old > 0 && d <= 1e-4`) resolves remaining
-        // closing speed cleanly without bias. A genuinely separated airborne witness
-        // may unload stale load but never gains new compressive impulse mid-air.
+        // Keep the continuous Box2D v3 speculative bias `max(0, d / h)` across
+        // `d = 0`. A touching witness (`d <= 0`) or one engaged in Push within
+        // f32 integration roundoff (`old > 0 && d <= 1e-4`) solves freely; a
+        // genuinely separated airborne witness may unload stale load but never
+        // gains new compressive impulse mid-air.
+        let spec = d.gt(z);
+        let bias = (d / self.h).when(spec, z);
         let engaged = s.mask_or(
-            s.mask_not(d.gt(z)),
+            s.mask_not(spec),
             s.mask_and(old.gt(z), s.mask_not(d.gt(X::splat(s, 1e-4)))),
         );
-        let next = (old - m * (v + (d / self.h).when(s.mask_not(engaged), z))).max(z);
+        let next = (old - m * (v + bias)).max(z);
         next.when(engaged, next.min(old)).when(m.gt(z), z).flush()
     }
     #[inline(always)]
@@ -1775,11 +1778,7 @@ impl<S: Simd> Sweep<S> {
         let d = gap.at(x, y);
         let spec = d.gt(z);
         let bias = if relax {
-            let engaged = s.mask_or(
-                s.mask_not(spec),
-                s.mask_and(old.gt(z), s.mask_not(d.gt(X::splat(s, 1e-4)))),
-            );
-            (d / self.h).when(s.mask_not(engaged), z)
+            (d / self.h).when(spec, z)
         } else {
             (d / self.h).when(spec, (d * self.rate).max(self.limit))
         };
