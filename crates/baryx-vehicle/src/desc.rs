@@ -680,11 +680,11 @@ impl Default for SteeringSettings {
 /// Inputs for one fixed vehicle tick.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct VehicleInput {
-    /// Airborne local X command, saturated to [-1,1].
+    /// Airborne local X command, saturated to `[-1, 1]`.
     pub air_pitch: f32,
-    /// Airborne local Z command, saturated to [-1,1].
+    /// Airborne local Z command, saturated to `[-1, 1]`.
     pub air_roll: f32,
-    /// Airborne local Y command, saturated to [-1,1].
+    /// Airborne local Y command, saturated to `[-1, 1]`.
     pub air_yaw: f32,
     /// Throttle in [0, 1], or [-1, 1] with automatic reverse and no gear selection.
     pub throttle: f32,

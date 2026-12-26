@@ -9,11 +9,11 @@ use baryx_foundation::math::{flush_subnormal_f32, max_f32, min_f32};
 /// Independent visual and solver weights in render-bone order.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BoneBlend3d {
-    /// Visual physics contribution in [0,1].
+    /// Visual physics contribution in `[0, 1]`.
     pub physics_weight: f32,
-    /// Joint stiffness multiplier in [0,1].
+    /// Joint stiffness multiplier in `[0, 1]`.
     pub drive_weight: f32,
-    /// Joint damping multiplier in [0,1].
+    /// Joint damping multiplier in `[0, 1]`.
     pub damping_weight: f32,
     /// Linear recovery in weight units per second. Zero holds the mask.
     pub recovery_rate: f32,
